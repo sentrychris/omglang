@@ -25,7 +25,6 @@ alloc SYS_NANOSLEEP := 35
 alloc SYS_GETPID := 39
 alloc SYS_SOCKET := 41
 alloc SYS_CONNECT := 42
-alloc SYS_ACCEPT := 43
 alloc SYS_SENDTO := 44
 alloc SYS_BIND := 49
 alloc SYS_LISTEN := 50
@@ -34,20 +33,25 @@ alloc SYS_SETSOCKOPT := 54
 alloc SYS_FORK := 57
 alloc SYS_EXECVE := 59
 alloc SYS_WAIT4 := 61
+alloc SYS_KILL := 62
 alloc SYS_FCNTL := 72
 alloc SYS_GETCWD := 79
+alloc SYS_CHDIR := 80
 alloc SYS_RENAME := 82
 alloc SYS_MKDIR := 83
 alloc SYS_UNLINK := 87
 alloc SYS_READLINK := 89
 alloc SYS_CHMOD := 90
+alloc SYS_FCHMOD := 91
 alloc SYS_GETRLIMIT := 97
 alloc SYS_GETUID := 102
 alloc SYS_SETSID := 112
+alloc SYS_RT_SIGTIMEDWAIT := 128
 alloc SYS_SETRLIMIT := 160
 alloc SYS_GETDENTS64 := 217
 alloc SYS_CLOCK_GETTIME := 228
 alloc SYS_EXIT_GROUP := 231
+alloc SYS_ACCEPT4 := 288
 alloc SYS_SIGNALFD4 := 289
 alloc SYS_PIPE2 := 293
 alloc SYS_GETRANDOM := 318
@@ -58,6 +62,9 @@ alloc EAGAIN := 11
 alloc EACCES := 13
 alloc EEXIST := 17
 alloc ENOTDIR := 20
+alloc EPIPE := 32
+alloc EADDRINUSE := 98
+alloc ECONNREFUSED := 111
 alloc E_NO_HOST := 1000        # ours: a host name that cannot be resolved
 
 alloc O_CREAT := 64
@@ -215,10 +222,13 @@ proc os_getcwd() {
 proc os_err_text(code) {
     if code == 1 { return "Operation not permitted" }
     if code == 2 { return "No such file or directory" }
+    if code == 3 { return "No such process" }
     if code == 4 { return "Interrupted system call" }
     if code == 5 { return "Input/output error" }
+    if code == 7 { return "Argument list too long" }
     if code == 8 { return "Exec format error" }
     if code == 9 { return "Bad file descriptor" }
+    if code == 10 { return "No child processes" }
     if code == 11 { return "Resource temporarily unavailable" }
     if code == 12 { return "Cannot allocate memory" }
     if code == 13 { return "Permission denied" }
@@ -235,6 +245,7 @@ proc os_err_text(code) {
     if code == 36 { return "File name too long" }
     if code == 39 { return "Directory not empty" }
     if code == 40 { return "Too many levels of symbolic links" }
+    if code == 97 { return "Address family not supported by protocol" }
     if code == 98 { return "Address already in use" }
     if code == 99 { return "Cannot assign requested address" }
     if code == 101 { return "Network is unreachable" }
@@ -252,14 +263,16 @@ proc os_is_abs(path) {
 
 # Open a file: kind 0 to read, 1 to write from empty, 2 to append,
 # 3 to read and write, 4 to read and write from empty. Returns the
-# descriptor or a negative errno.
+# descriptor or a negative errno. O_CLOEXEC, here and on sockets: a
+# program that this one starts does not get the descriptor. It would
+# keep a pipe or a connection open that this program has closed.
 proc os_open(path, kind) {
     alloc flags := 0
     if kind == 1 { flags := 1 | O_CREAT | O_TRUNC }
     if kind == 2 { flags := 1 | O_CREAT | O_APPEND }
     if kind == 3 { flags := 2 }
     if kind == 4 { flags := 2 | O_CREAT | O_TRUNC }
-    return os_sys3(SYS_OPEN, path + S_DATA, flags, 438)
+    return os_sys3(SYS_OPEN, path + S_DATA, flags | O_CLOEXEC, 438)
 }
 
 proc os_close(fd) {
@@ -554,6 +567,12 @@ proc os_subprocess(list, argv) {
         rt_spawn_error := exec_errno
         return -1
     }
+    return os_exit_code(status)
+}
+
+# The exit code in what wait4 reports: 128 + the signal's number when a
+# signal ended the process.
+proc os_exit_code(status) {
     alloc sig := status & 127
     if sig == 0 {
         return (status >> 8) & 255
@@ -564,20 +583,310 @@ proc os_subprocess(list, argv) {
     return -1
 }
 
-alloc os_reaping := 0
+# The children fork() made. A program does not wait for them, so the
+# ones that have ended are cleared away here, each time it makes another.
+# (Telling the system to do that would also lose the exit codes of
+# processes that are waited for.)
+alloc os_kids := 0
+alloc os_kids_n := 0
+alloc os_kids_cap := 0
 
-# fork(): 0 in the child, the child's id in the parent. Children are
-# not waited for, so the system is told to clear them away itself.
-proc os_fork() {
-    if os_reaping == 0 {
-        os_reaping := 1
-        alloc act := rt_alloc(32)
-        __memset(act, 0, 32)
-        __poke64(act, 1)                     # SIG_IGN
-        __syscall(SYS_RT_SIGACTION, 17, act, 0, 8, 0, 0)    # SIGCHLD
-        rt_free(act, 32)
+proc os_kids_clear() {
+    alloc i := 0
+    loop i < os_kids_n {
+        if __syscall(SYS_WAIT4, __peek64(os_kids + i * 8), 0, 1, 0, 0, 0) != 0 {
+            os_kids_n := os_kids_n - 1
+            __poke64(os_kids + i * 8, __peek64(os_kids + os_kids_n * 8))
+        } else {
+            i := i + 1
+        }
     }
-    return os_sys1(SYS_FORK, 0)
+    return 0
+}
+
+# fork(): 0 in the child, the child's id in the parent.
+proc os_fork() {
+    os_kids_clear()
+    if os_kids_n == os_kids_cap {
+        alloc cap := os_kids_cap * 2 + 16
+        alloc bigger := rt_alloc(cap * 8)
+        __memcpy(bigger, os_kids, os_kids_n * 8)
+        if os_kids != 0 {
+            rt_free(os_kids, os_kids_cap * 8)
+        }
+        os_kids := bigger
+        os_kids_cap := cap
+    }
+    alloc pid := os_sys1(SYS_FORK, 0)
+    if pid > 0 {
+        __poke64(os_kids + os_kids_n * 8, pid)
+        os_kids_n := os_kids_n + 1
+    }
+    if pid == 0 {
+        os_kids_n := 0
+    }
+    return pid
+}
+
+# --- programs with streams of their own ---------------------------------------------
+
+# A descriptor that is not one of the first three, which a child gets
+# replaced.
+proc os_above_std(fd) {
+    if fd < 0 or fd > 2 {
+        return fd
+    }
+    alloc r := os_sys3(SYS_FCNTL, fd, 1030, 3)              # F_DUPFD_CLOEXEC
+    os_close(fd)
+    return r
+}
+
+# The environment of a child: ours, changed as the dict `env` says
+# (0: not at all). The array has room for `size` bytes, and the texts
+# that are new are kept in `texts`, a list.
+alloc os_env_size := 0
+
+proc os_env_with(env, texts) {
+    if env == 0 {
+        return os_envp
+    }
+    alloc count := 0
+    loop __peek64(os_envp + count * 8) != 0 {
+        count := count + 1
+    }
+    alloc entries := __peek64(env + D_ENTRIES)
+    alloc used := __peek64(env + D_USED)
+    os_env_size := (count + used + 1) * 8
+    alloc envp := rt_alloc(os_env_size)
+    alloc n := 0
+    alloc i := 0
+    loop i < count {
+        alloc ent := __peek64(os_envp + i * 8)
+        alloc len := 0
+        loop __peek8(ent + len) != 0 and __peek8(ent + len) != 61 {
+            len := len + 1
+        }
+        alloc name := rt_str_from(ent, len)
+        if rt_dict_find(env, name, rt_str_hash(name)) == 0 {
+            __poke64(envp + n * 8, ent)
+            n := n + 1
+        }
+        rt_drop(T_STR, name)
+        i := i + 1
+    }
+    i := 0
+    loop i < used {
+        alloc e := entries + i * 32
+        if __peek64(e) != 0 and __peek64(e + 24) == T_STR {
+            alloc b := rt_buf_new()
+            rt_buf_str(b, __peek64(e))
+            rt_buf_byte(b, 61)
+            rt_buf_str(b, __peek64(e + 16))
+            alloc text := rt_buf_finish(b)
+            rt_list_push(texts, T_STR, text)
+            __poke64(envp + n * 8, text + S_DATA)
+            n := n + 1
+        }
+        i := i + 1
+    }
+    __poke64(envp + n * 8, 0)
+    return envp
+}
+
+# Start argv with its three streams as `io` says (see rt_io in
+# builtins.omg), in the directory `dir` and with the environment `env`
+# (0: ours). Returns the process, or a negative errno, with what it was
+# about in rt_start_stage.
+proc os_process_start(list, argv, io, dir, env) {
+    alloc mem := rt_alloc(16)
+    alloc r := 0
+    alloc i := 0
+    loop i < 3 and r >= 0 {
+        alloc rec := io + i * IO_SIZE
+        alloc kind := __peek64(rec)
+        alloc out := i > 0
+        alloc fd := -1
+        if kind == IO_PIPE {
+            r := os_sys2(SYS_PIPE2, mem, O_CLOEXEC)
+            if r == 0 {
+                fd := __peek32(mem + out * 4)
+                __poke64(rec + IO_OURS, __peek32(mem + 4 - out * 4))
+            }
+        } elif kind == IO_NULL {
+            fd := os_sys3(SYS_OPEN, "/dev/null" + S_DATA, out | O_CLOEXEC, 0)
+        } elif kind == IO_READ or kind == IO_WRITE or kind == IO_APPEND {
+            fd := os_open(__peek64(rec + IO_VALUE), kind - IO_READ)
+        } elif kind == IO_FD {
+            fd := os_sys3(SYS_FCNTL, __peek64(rec + IO_VALUE), 1030, 3)
+        }
+        if kind != IO_SHARE and kind != IO_STDOUT and r >= 0 {
+            r := os_above_std(fd)
+            __poke64(rec + IO_CHILD, r)
+        }
+        if r < 0 {
+            rt_start_stage := i + 1
+        }
+        i := i + 1
+    }
+    alloc texts := rt_list_new()
+    alloc envp := os_env_with(env, texts)
+    alloc wr := -1
+    alloc rd := -1
+    if r >= 0 {
+        r := os_sys2(SYS_PIPE2, mem, O_CLOEXEC)
+        if r == 0 {
+            rd := __peek32(mem)
+            wr := os_above_std(__peek32(mem + 4))
+            r := os_sys1(SYS_FORK, 0)
+        }
+        if r == 0 {
+            # The child. What goes wrong here is written to the pipe, which
+            # closes by itself when the program starts.
+            os_sig_release()
+            i := 0
+            loop i < 3 {
+                alloc rec := io + i * IO_SIZE
+                if __peek64(rec) == IO_STDOUT {
+                    os_sys2(SYS_DUP2, 1, i)
+                } elif __peek64(rec) != IO_SHARE {
+                    os_sys2(SYS_DUP2, __peek64(rec + IO_CHILD), i)
+                }
+                i := i + 1
+            }
+            alloc e := 0
+            alloc stage := 0
+            if dir != 0 {
+                e := os_sys1(SYS_CHDIR, dir + S_DATA)
+                stage := 4
+            }
+            if e == 0 {
+                os_envp := envp            # its PATH says where to look
+                e := os_execvp(argv, envp)
+                stage := 0
+            }
+            __poke32(mem, 0 - e)
+            __poke32(mem + 4, stage)
+            os_sys3(SYS_WRITE, wr, mem, 8)
+            os_sys1(SYS_EXIT_GROUP, 127)
+        }
+        if wr >= 0 { os_close(wr) }
+        if r > 0 and os_read(rd, mem, 8) == 8 {
+            loop __syscall(SYS_WAIT4, r, 0, 0, 0, 0, 0) == 0 - EINTR {
+            }
+            r := 0 - __peek32(mem)
+            rt_start_stage := __peek32(mem + 4)
+        }
+        if rd >= 0 { os_close(rd) }
+    }
+    i := 0
+    loop i < 3 {
+        alloc rec := io + i * IO_SIZE
+        if __peek64(rec + IO_CHILD) >= 0 {
+            os_close(__peek64(rec + IO_CHILD))
+        }
+        if r < 0 and __peek64(rec + IO_OURS) >= 0 {
+            os_close(__peek64(rec + IO_OURS))
+        }
+        i := i + 1
+    }
+    if env != 0 {
+        rt_free(envp, os_env_size)
+    }
+    rt_drop(T_LIST, texts)
+    rt_free(mem, 16)
+    rt_start_pid := r
+    return r
+}
+
+# Has process p ended? Waits up to `timeout` milliseconds (negative:
+# without limit). Returns 1 with its exit code at `out`, 0 when it is
+# still running, or a negative errno.
+proc os_process_wait(p, timeout, out) {
+    alloc look := timeout >= 0
+    alloc nap := 1
+    loop true {
+        __poke64(out, 0)
+        alloc r := __syscall(SYS_WAIT4, p, out, look, 0, 0, 0)     # 1: WNOHANG
+        if r == p {
+            __poke64(out, os_exit_code(__peek32(out)))
+            return 1
+        }
+        if r < 0 and r != 0 - EINTR {
+            return r
+        }
+        if look {
+            if timeout == 0 {
+                return 0
+            }
+            if nap > timeout {
+                nap := timeout
+            }
+            os_sleep_ms(nap)
+            timeout := timeout - nap
+            if nap < 8 {
+                nap := nap * 2
+            }
+        }
+    }
+    return 0
+}
+
+# Ask process p to end (SIGTERM), or end it (SIGKILL).
+proc os_process_stop(p, force) {
+    alloc sig := 15
+    if force {
+        sig := 9
+    }
+    return os_sys2(SYS_KILL, p, sig)
+}
+
+proc os_process_forget(p) {
+    return 0
+}
+
+# Our ends of a child's streams. They are descriptors like any other,
+# except that writing to one that nobody reads any more must be an
+# error to report, not a signal that ends the program: SIGPIPE is held
+# back meanwhile, and taken away when it came.
+proc os_pipe_read(fd, p, n, nowait) {
+    return os_read(fd, p, n)
+}
+
+proc os_pipe_write(fd, p, n, nowait) {
+    alloc mem := rt_alloc(48)
+    __poke64(mem, 4096)                                     # SIGPIPE
+    __syscall(SYS_RT_SIGPROCMASK, 0, mem, mem + 8, 8, 0, 0)
+    alloc sent := 0
+    alloc r := 0
+    loop n > 0 {
+        r := os_sys3(SYS_WRITE, fd, p, n)
+        if r >= 0 {
+            p := p + r
+            n := n - r
+            sent := sent + r
+        } elif r != 0 - EINTR {
+            break
+        }
+    }
+    if r == 0 - EPIPE {
+        __poke64(mem + 16, 0)
+        __poke64(mem + 24, 0)
+        __syscall(SYS_RT_SIGTIMEDWAIT, mem, 0, mem + 16, 8, 0, 0)
+    }
+    __syscall(SYS_RT_SIGPROCMASK, 2, mem + 8, 0, 8, 0, 0)
+    rt_free(mem, 48)
+    if r < 0 and r != 0 - EAGAIN {
+        return r
+    }
+    return sent
+}
+
+proc os_pipe_close(fd) {
+    return os_close(fd)
+}
+
+proc os_pipe_nonblocking(fd, on, reading) {
+    return os_tcp_nonblocking(fd, on)
 }
 
 # --- requests to stop ------------------------------------------------------------
@@ -1104,7 +1413,7 @@ proc os_tcp_listen(host, port) {
     if sa == 0 {
         return 0 - E_NO_HOST
     }
-    alloc s := os_sys3(SYS_SOCKET, 2, 1, 0)
+    alloc s := os_sys3(SYS_SOCKET, 2, 1 | O_CLOEXEC, 0)
     if s >= 0 {
         alloc one := rt_alloc(16)
         __poke32(one, 1)
@@ -1120,6 +1429,62 @@ proc os_tcp_listen(host, port) {
         }
     }
     rt_free(sa, 16)
+    return s
+}
+
+# The address of a socket that is a file on this machine: 112 bytes.
+proc os_unix_addr(path) {
+    alloc sa := rt_alloc(112)
+    __memset(sa, 0, 112)
+    __poke16(sa, 1)                              # AF_UNIX
+    __memcpy(sa + 2, path + S_DATA, __peek64(path + S_BYTES))
+    return sa
+}
+
+proc os_unix_connect(path) {
+    alloc s := os_sys3(SYS_SOCKET, 1, 1 | O_CLOEXEC, 0)
+    if s < 0 {
+        return s
+    }
+    alloc sa := os_unix_addr(path)
+    alloc r := os_sys3(SYS_CONNECT, s, sa, 110)
+    rt_free(sa, 112)
+    if r < 0 {
+        os_close(s)
+        return r
+    }
+    return s
+}
+
+proc os_unix_listen(path) {
+    alloc s := os_sys3(SYS_SOCKET, 1, 1 | O_CLOEXEC, 0)
+    if s < 0 {
+        return s
+    }
+    # bind gives the file the permissions the socket has: 0600, so that
+    # there is no moment at which another user can connect.
+    os_sys2(SYS_FCHMOD, s, 384)
+    alloc sa := os_unix_addr(path)
+    alloc r := os_sys3(SYS_BIND, s, sa, 110)
+    if r == 0 - EADDRINUSE and (os_mode(path + S_DATA) & 61440) == 49152 {
+        # A socket's file stays when its server ends. When nobody answers
+        # there, it is one of those, and makes way.
+        alloc other := os_unix_connect(path)
+        if other >= 0 {
+            os_close(other)
+        } elif other == 0 - ECONNREFUSED {
+            os_unlink(path)
+            r := os_sys3(SYS_BIND, s, sa, 110)
+        }
+    }
+    rt_free(sa, 112)
+    if r == 0 {
+        r := os_sys2(SYS_LISTEN, s, 511)
+    }
+    if r < 0 {
+        os_close(s)
+        return r
+    }
     return s
 }
 
@@ -1143,7 +1508,7 @@ proc os_tcp_tune(s) {
 
 proc os_tcp_accept(s) {
     loop true {
-        alloc r := os_sys3(SYS_ACCEPT, s, 0, 0)
+        alloc r := __syscall(SYS_ACCEPT4, s, 0, 0, O_CLOEXEC, 0, 0)
         if r != 0 - EINTR {
             if r >= 0 {
                 os_tcp_tune(r)
@@ -1159,7 +1524,7 @@ proc os_tcp_connect(host, port) {
     if sa == 0 {
         return 0 - E_NO_HOST
     }
-    alloc s := os_sys3(SYS_SOCKET, 2, 1, 0)
+    alloc s := os_sys3(SYS_SOCKET, 2, 1 | O_CLOEXEC, 0)
     if s >= 0 {
         alloc r := os_sys3(SYS_CONNECT, s, sa, 16)
         if r < 0 {
@@ -1229,6 +1594,8 @@ proc os_tcp_peer(s) {
         text := rt_peer_v4(sa + 4, port)
     } elif r == 0 and __peek16(sa) == 10 {                  # AF_INET6
         text := rt_peer_v6(sa + 8, port)
+    } elif r == 0 and __peek16(sa) == 1 {                   # AF_UNIX
+        text := rt_str_from_c("unix" + S_DATA)
     }
     rt_free(sa, 32)
     return text
@@ -1249,8 +1616,9 @@ proc os_poll_size(n) {
     return (n + 1) * 8
 }
 
-# Entry i: wait for socket s to be readable (want 1) or writable (2).
-proc os_poll_set(arr, i, s, want) {
+# Entry i: wait for descriptor s to be readable (want 1) or writable
+# (2). It need not be a socket here; `sock` says if it is, for Windows.
+proc os_poll_set(arr, i, s, want, sock) {
     __poke32(arr + i * 8, s)
     if want == 1 {
         __poke16(arr + i * 8 + 4, POLLIN)
@@ -1302,15 +1670,23 @@ proc os_poll_got(arr, i) {
 # A window is opened by speaking the X11 protocol to the display server
 # over a socket, with no library in between. What is here is the least
 # that shows pictures and hears keys: connect and authenticate, create
-# and map one window, PutImage for the pixels, and the four kinds of
-# event the runtime cares about. Requests and events are little-endian
+# and map windows, PutImage for the pixels, and the few kinds of event
+# the runtime cares about. All windows share one connection, which is
+# made for the first and closed with the last; what the server says about
+# a window the program is not asking about is kept until it does ask
+# (xw_stash). Requests and events are little-endian
 # records whose layouts are in the protocol specification ("X Window
 # System Protocol", X.Org); the numbers below are from there.
 
 alloc xw_fd := -1
-alloc xw_lost := 0             # the server went away and nobody has been told yet
-alloc xw_wid := 0
-alloc xw_gc := 0
+alloc xw_seq := 0              # requests sent so far; replies and errors name theirs
+alloc xw_root := 0
+# Things on the server get their numbers here, from a range that it gives
+# each program: xw_base + 1 is a window that is never shown and owns the
+# clipboard, + 2 the graphics context, + 3 the font with the pointer
+# shapes, + 3 + kind a shape, and from + 16 on the windows.
+alloc xw_base := 0
+alloc xw_opened := 0           # windows opened on this connection
 alloc xw_depth := 0
 alloc xw_maxreq := 0           # longest request the server takes, in 4-byte units
 alloc xw_kmin := 0             # first key code
@@ -1320,8 +1696,6 @@ alloc xw_keys := 0             # the keyboard mapping: 4 bytes per symbol
 alloc xw_keys_size := 0
 alloc xw_proto := 0            # the atom WM_PROTOCOLS
 alloc xw_delete := 0           # the atom WM_DELETE_WINDOW
-alloc xw_w := 0
-alloc xw_h := 0
 alloc xw_q := 0                # a page for building requests and reading events
 alloc xw_extra := 0            # the tail of the last reply
 alloc xw_extra_size := 0
@@ -1331,42 +1705,89 @@ alloc xw_clip := 0             # the atoms CLIPBOARD and TARGETS, and one of our
 alloc xw_targets := 0
 alloc xw_sel_prop := 0
 alloc xw_clip_text := 0        # the text this program put on the clipboard, while it is the one there
-alloc xw_cursor_font := 0
-alloc xw_cursors := 0          # which pointer shapes have been made: a bit each
-alloc xw_pend := 0             # events read while waiting for something else
+alloc xw_cursors := 0          # which pointer shapes have been made: a bit each, bit 0 for the font
+alloc xw_pend := 0             # events kept for later
 alloc xw_pend_n := 0
-alloc xw_pend_at := 0
-alloc XW_PEND_MAX := 256
+alloc XW_PEND_MAX := 1024
 
 proc xw_pad(n) {
     return (n + 3) & -4
 }
 
+# The connection has ended, and with it every window that is still open.
 proc xw_drop() {
     if xw_fd >= 0 {
         os_close(xw_fd)
     }
     xw_fd := -1
     xw_pend_n := 0
-    xw_pend_at := 0
-    xw_cursor_font := 0
     xw_cursors := 0
+    xw_opened := 0
     if xw_clip_text != 0 {
         rt_drop(T_STR, xw_clip_text)
         xw_clip_text := 0
     }
+    alloc i := 0
+    loop i < WIN_MAX {
+        alloc win := rt_wins + i * WIN_SIZE
+        if __peek64(win + WIN_ID) != 0 {
+            __poke64(win + WIN_ID, 0)
+            __poke64(win + WIN_LOST, 1)
+        }
+        i := i + 1
+    }
     return 0
 }
 
-# Keep the event at p (32 bytes) for os_win_event to hand out later.
+# Which window the event at p is about; 0 for an error, a reply, and the
+# events that concern the program as a whole.
+proc xw_whose(p) {
+    alloc code := __peek8(p) & 127
+    if code >= 2 and code <= 6 { return __peek32(p + 12) }       # keys, buttons, the pointer
+    if code == 12 or code == 33 { return __peek32(p + 4) }       # Expose, ClientMessage
+    if code == 17 or code == 22 { return __peek32(p + 8) }       # DestroyNotify, ConfigureNotify
+    return 0
+}
+
+# Take kept event number i out of the row.
+proc xw_unstash(i) {
+    xw_pend_n := xw_pend_n - 1
+    loop i < xw_pend_n {
+        __memcpy(xw_pend + i * 32, xw_pend + i * 32 + 32, 32)
+        i := i + 1
+    }
+    return 0
+}
+
+# Keep the event at p (32 bytes) for os_win_event to hand out later. Of
+# several places the pointer was at, or sizes the window had, with
+# nothing in between, the last will do.
 proc xw_stash(p) {
+    alloc id := xw_whose(p)
+    if id != 0 and rt_win_by_id(id) == 0 {
+        return 0                                 # its window is closed
+    }
     if xw_pend == 0 {
         xw_pend := os_alloc(XW_PEND_MAX * 32)
     }
-    if xw_pend_n < XW_PEND_MAX {
-        __memcpy(xw_pend + xw_pend_n * 32, p, 32)
-        xw_pend_n := xw_pend_n + 1
+    alloc code := __peek8(p) & 127
+    if code == 6 or code == 22 {
+        alloc i := xw_pend_n - 1
+        loop i >= 0 and xw_whose(xw_pend + i * 32) != id {
+            i := i - 1
+        }
+        if i >= 0 {
+            if (__peek8(xw_pend + i * 32) & 127) == code {
+                __memcpy(xw_pend + i * 32, p, 32)
+                return 0
+            }
+        }
     }
+    if xw_pend_n == XW_PEND_MAX {
+        xw_unstash(0)                            # nobody has asked for a long time
+    }
+    __memcpy(xw_pend + xw_pend_n * 32, p, 32)
+    xw_pend_n := xw_pend_n + 1
     return 0
 }
 
@@ -1389,24 +1810,56 @@ proc xw_send(p, n) {
     }
     if os_tcp_write(xw_fd, p, n) < 0 {
         xw_drop()
-        xw_lost := 1
         return -1
+    }
+    return 0
+}
+
+# Send the first piece of a request, or all of it. Any more goes out
+# with xw_send.
+proc xw_request(p, n) {
+    xw_seq := xw_seq + 1
+    return xw_send(p, n)
+}
+
+# Pass over `more` bytes, the tail of a reply that nobody waits for.
+proc xw_skip(more) {
+    loop more > 0 {
+        alloc step := more
+        if step > 4096 {
+            step := 4096
+        }
+        if xw_read(xw_q, step) < 0 {
+            return -1
+        }
+        more := more - step
     }
     return 0
 }
 
 # Wait for the reply to the request just sent: its first 32 bytes go to
 # p, the rest to xw_extra. Events that arrive first are kept for
-# os_win_event. 0, or -1 when the server answered with an error or
-# went away.
+# os_win_event, and an error that an earlier request caused is passed
+# over: it is about a window that has gone in the meantime. 0, or -1 when
+# the server answered with an error or went away.
 proc xw_reply(p) {
-    loop true {
+    loop xw_fd >= 0 {
         if xw_read(p, 32) < 0 {
             return -1
         }
         alloc kind := __peek8(p)
+        alloc ours := __peek16(p + 2) == (xw_seq & 65535)
         if kind == 0 {
-            return -1
+            if ours {
+                return -1
+            }
+            continue
+        }
+        if kind == 1 and not ours {
+            if xw_skip(__peek32(p + 4) * 4) < 0 {
+                return -1
+            }
+            continue
         }
         if kind == 1 {
             alloc more := __peek32(p + 4) * 4
@@ -1437,7 +1890,7 @@ proc xw_atom(name) {
     __poke16(q + 2, 2 + xw_pad(n) // 4)
     __poke16(q + 4, n)
     __memcpy(q + 8, name + S_DATA, n)
-    xw_send(q, 8 + xw_pad(n))
+    xw_request(q, 8 + xw_pad(n))
     if xw_reply(q) < 0 {
         return 0
     }
@@ -1458,7 +1911,7 @@ proc xw_property_on(wid, prop, type, format, p, n) {
     __poke32(q + 12, type)
     __poke8(q + 16, format)
     __poke32(q + 20, n)
-    xw_send(q, 24)
+    xw_request(q, 24)
     if bytes > 0 {
         xw_send(p, bytes)
     }
@@ -1467,11 +1920,6 @@ proc xw_property_on(wid, prop, type, format, p, n) {
         xw_send(q + 24, xw_pad(bytes) - bytes)
     }
     return 0
-}
-
-# Set a property of the window.
-proc xw_property(prop, type, format, p, n) {
-    return xw_property_on(xw_wid, prop, type, format, p, n)
 }
 
 # Connect to display number `num` on this machine: the socket is a file
@@ -1569,6 +2017,66 @@ proc xw_cookie(num, file) {
     return found
 }
 
+# The characters that X had key symbols for before Unicode, one page
+# after another, in the order of the symbols: from number 161 on where
+# nothing else is said, and a space for a number that means nothing.
+proc xw_old_page(page) {
+    if page == 1 { return "Ą˘Ł ĽŚ  ŠŞŤŹ ŽŻ ą˛ł ľśˇ šşťź˝žżŔ  Ă ĹĆ Č Ę Ě  ĎĐŃŇ  Ő  ŘŮ Ű  Ţ ŕ  ă ĺć č ę ě  ďđńň  ő  řů ű  ţ˙" }    # Latin-2
+    if page == 2 { return "Ħ    Ĥ  İ ĞĴ    ħ    ĥ  ı ğĵ        ĊĈ              Ġ  Ĝ    ŬŜ      ċĉ              ġ  ĝ    ŭŝ" }    # Latin-3
+    if page == 3 { return "ĸŖ ĨĻ   ĒĢŦ      ŗ ĩļ   ēģŧŊ ŋĀ      Į    Ė  Ī ŅŌĶ     Ų   ŨŪ ā      į    ė  ī ņōķ     ų   ũū" }    # Latin-4, from 162
+    if page == 4 { return "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜" }    # Katakana
+    if page == 6 { return "ђѓёєѕіїјљњћќґўџ№ЂЃЁЄЅІЇЈЉЊЋЌҐЎЏюабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ" }    # Cyrillic
+    if page == 7 { return "ΆΈΉΊΪ ΌΎΫ Ώ  ΅― άέήίϊΐόύϋΰώ     ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣ ΤΥΦΧΨΩ       αβγδεζηθικλμνξοπρσςτυφχψω" }    # Greek
+    if page == 10 { return "        —– ␣ …‥⅓⅔⅕⅖⅗⅘⅙⅚℅  ‒〈.〉    ⅛⅜⅝⅞  ™☓ ◁▷○▯‘’“”℞‰′″ ✝ ▬◀▶●▮◦▫▭△▽☆•▪▲▼☜☞♣♦♥ ✠†‡✓✗♯♭♂♀☎⌕℗‸‚„" }    # signs for printers
+    if page == 19 { return "ŒœŸ" }    # Latin-9, from 188
+    return ""
+}
+
+# A key symbol from those times: the number of its character in the
+# runtime's numbering, or 0.
+proc xw_old_key(sym) {
+    alloc page := sym >> 8
+    alloc low := sym & 255
+    alloc c := 0
+    if sym == 8364 {
+        c := 8364                                # the euro sign
+    } elif page == 5 {                           # Arabic
+        if low >= 193 and low <= 218 { c := 1569 + low - 193 }
+        if low >= 224 and low <= 242 { c := 1600 + low - 224 }
+        if low == 172 or low == 187 or low == 191 { c := 1376 + low }
+    } elif page == 12 {                          # Hebrew
+        if low >= 224 and low <= 250 { c := 1488 + low - 224 }
+    } elif page == 13 {                          # Thai
+        if low >= 161 and low <= 218 { c := 3585 + low - 161 }
+        if low >= 223 and low <= 249 { c := 3647 + low - 223 }
+    } else {
+        alloc text := xw_old_page(page)
+        alloc p := text + S_DATA
+        alloc end := p + __peek64(text + S_BYTES)
+        alloc at := 161
+        if page == 3 { at := 162 }
+        if page == 19 { at := 188 }
+        # Step over the characters before it: a byte from 128 to 191 goes
+        # on with the one before.
+        loop p < end and (at < low or (__peek8(p) & 192) == 128) {
+            p := p + 1
+            if p < end {
+                if (__peek8(p) & 192) != 128 { at := at + 1 }
+            }
+        }
+        if p >= end or at != low { return 0 }
+        c := __peek8(p)
+        if c >= 224 {
+            c := ((c & 15) << 12) | ((__peek8(p + 1) & 63) << 6) | (__peek8(p + 2) & 63)
+        } elif c >= 192 {
+            c := ((c & 31) << 6) | (__peek8(p + 1) & 63)
+        }
+        if c == 32 { return 0 }
+    }
+    if c == 0 { return 0 }
+    return 16777216 + c
+}
+
 # Which key a key symbol is, in the runtime's own numbering (see
 # rt_win_key_name): the character for the printable ones, 256 and up
 # for the rest, 0 for a key that is not reported.
@@ -1579,7 +2087,7 @@ proc xw_key(sym) {
     # from 16777216 up are Unicode already.
     if sym >= 160 and sym <= 255 { return 16777216 + sym }
     if sym >= 16777216 + 160 and sym <= 16777216 + 1114111 { return sym }
-    if sym == 8364 { return 16777216 + 8364 }    # the euro sign
+    if sym > 255 and sym <= 8364 { return xw_old_key(sym) }
     if sym >= 65456 and sym <= 65465 { return 48 + sym - 65456 }    # the number pad
     if sym == 65450 { return 42 }
     if sym == 65451 { return 43 }
@@ -1623,7 +2131,7 @@ proc xw_load_keys() {
     __poke16(q + 2, 2)
     __poke8(q + 4, xw_kmin)
     __poke8(q + 5, xw_kcount)
-    xw_send(q, 8)
+    xw_request(q, 8)
     xw_kper := 0
     if xw_reply(q) == 0 {
         xw_kper := __peek8(q + 1)
@@ -1640,8 +2148,9 @@ proc xw_load_keys() {
     return 0
 }
 
-# Open the window. Returns 0, or a string that says what went wrong.
-proc os_win_open(title, w, h) {
+# Connect to the X server. Returns 0, or a string that says what went
+# wrong.
+proc xw_connect() {
     alloc d := os_getenv("DISPLAY=")
     if d == 0 {
         return "DISPLAY is not set, so there is no X server to show a window on"
@@ -1676,7 +2185,7 @@ proc os_win_open(title, w, h) {
         return "cannot reach the X server that DISPLAY names"
     }
     xw_fd := s
-    xw_lost := 0
+    xw_seq := 0
     if xw_q == 0 {
         xw_q := os_alloc(4096)
     }
@@ -1737,7 +2246,7 @@ proc os_win_open(title, w, h) {
     # Offsets below are those of the whole reply, of which rep holds
     # everything after the first 8 bytes.
     alloc r := rep - 8
-    alloc id_base := __peek32(r + 12)
+    xw_base := __peek32(r + 12)
     alloc vendor := __peek16(r + 24)
     xw_maxreq := __peek16(r + 26)
     alloc nformats := __peek8(r + 29)
@@ -1746,7 +2255,7 @@ proc os_win_open(title, w, h) {
     xw_kcount := __peek8(r + 35) - xw_kmin + 1
     alloc formats := r + 40 + xw_pad(vendor)
     alloc screen := formats + nformats * 8
-    alloc root := __peek32(screen)
+    xw_root := __peek32(screen)
     xw_depth := __peek8(screen + 38)
     alloc bpp := 0
     i := 0
@@ -1761,9 +2270,6 @@ proc os_win_open(title, w, h) {
         xw_drop()
         return "the display is not one of 24-bit colour, which is all this knows how to draw on"
     }
-    xw_wid := id_base + 1
-    xw_gc := id_base + 2
-
     # Names the window manager goes by.
     xw_proto := xw_atom("WM_PROTOCOLS")
     xw_delete := xw_atom("WM_DELETE_WINDOW")
@@ -1772,16 +2278,48 @@ proc os_win_open(title, w, h) {
     xw_clip := xw_atom("CLIPBOARD")
     xw_targets := xw_atom("TARGETS")
     xw_sel_prop := xw_atom("OMG_SELECTION")
-    alloc net_name := xw_net_name
-    alloc utf8 := xw_utf8
 
     xw_load_keys()
 
     __memset(q, 0, 40)
+    __poke8(q, 1)                                # CreateWindow: the one for the clipboard
+    __poke16(q + 2, 8)
+    __poke32(q + 4, xw_base + 1)
+    __poke32(q + 8, xw_root)
+    __poke16(q + 16, 1)
+    __poke16(q + 18, 1)
+    __poke16(q + 22, 2)                          # InputOnly
+    xw_request(q, 32)
+
+    __memset(q, 0, 16)
+    __poke8(q, 55)                               # CreateGC
+    __poke16(q + 2, 4)
+    __poke32(q + 4, xw_base + 2)
+    __poke32(q + 8, xw_root)
+    xw_request(q, 16)
+    if xw_fd < 0 {
+        return "the X server closed the connection"
+    }
+    return 0
+}
+
+# Open a window. Returns 0, or a string that says what went wrong.
+proc os_win_open(win, title, w, h) {
+    if xw_fd < 0 {
+        alloc err := xw_connect()
+        if err != 0 {
+            return err
+        }
+    }
+    alloc q := xw_q
+    alloc id := xw_base + 16 + xw_opened % 1000000
+    xw_opened := xw_opened + 1
+
+    __memset(q, 0, 40)
     __poke8(q, 1)                                # CreateWindow, depth as the parent's
     __poke16(q + 2, 10)
-    __poke32(q + 4, xw_wid)
-    __poke32(q + 8, root)
+    __poke32(q + 4, id)
+    __poke32(q + 8, xw_root)
     __poke16(q + 16, w)
     __poke16(q + 18, h)
     __poke16(q + 22, 1)                          # InputOutput
@@ -1789,38 +2327,25 @@ proc os_win_open(title, w, h) {
     __poke32(q + 32, 0)                          # black
     # KeyPress | KeyRelease | ButtonPress | ButtonRelease | PointerMotion | Exposure | StructureNotify
     __poke32(q + 36, 163919)
-    xw_send(q, 40)
+    xw_request(q, 40)
 
-    alloc tn := __peek64(title + S_BYTES)
-    if tn > 1024 {
-        tn := 1024
-    }
-    xw_property(39, 31, 8, title + S_DATA, tn)   # WM_NAME, of type STRING
-    if net_name != 0 and utf8 != 0 {
-        xw_property(net_name, utf8, 8, title + S_DATA, tn)
-    }
+    __poke64(win + WIN_ID, id)
+    os_win_title(win, title)
     if xw_proto != 0 and xw_delete != 0 {
         # ask to be told, not killed, when the user closes the window
         alloc cell := rt_alloc(16)
         __poke32(cell, xw_delete)
-        xw_property(xw_proto, 4, 32, cell, 1)    # of type ATOM
+        xw_property_on(id, xw_proto, 4, 32, cell, 1)    # of type ATOM
         rt_free(cell, 16)
     }
-
-    __memset(q, 0, 16)
-    __poke8(q, 55)                               # CreateGC
-    __poke16(q + 2, 4)
-    __poke32(q + 4, xw_gc)
-    __poke32(q + 8, xw_wid)
-    xw_send(q, 16)
 
     __memset(q, 0, 8)
     __poke8(q, 8)                                # MapWindow
     __poke16(q + 2, 2)
-    __poke32(q + 4, xw_wid)
-    xw_send(q, 8)
-    xw_w := w
-    xw_h := h
+    __poke32(q + 4, id)
+    xw_request(q, 8)
+    __poke64(win + WIN_SYS_W, w)
+    __poke64(win + WIN_SYS_H, h)
     if xw_fd < 0 {
         return "the X server closed the connection"
     }
@@ -1830,14 +2355,15 @@ proc os_win_open(title, w, h) {
 # Put w x h pixels (4 bytes each) at the top left of the window. One
 # request cannot carry more than xw_maxreq words, so a large picture
 # goes in bands.
-proc os_win_blit(buf, w, h) {
+proc os_win_blit(win, buf, w, h) {
     alloc q := xw_q
+    alloc id := __peek64(win + WIN_ID)
     alloc band := (xw_maxreq - 6) // w
     if band < 1 {
         return 0
     }
     alloc y := 0
-    loop y < h and xw_fd >= 0 {
+    loop y < h and id != 0 and xw_fd >= 0 {
         alloc rows := h - y
         if rows > band {
             rows := band
@@ -1845,8 +2371,8 @@ proc os_win_blit(buf, w, h) {
         __poke8(q, 72)                           # PutImage
         __poke8(q + 1, 2)                        # ZPixmap
         __poke16(q + 2, 6 + rows * w)
-        __poke32(q + 4, xw_wid)
-        __poke32(q + 8, xw_gc)
+        __poke32(q + 4, id)
+        __poke32(q + 8, xw_base + 2)
         __poke16(q + 12, w)
         __poke16(q + 14, rows)
         __poke16(q + 16, 0)
@@ -1854,7 +2380,7 @@ proc os_win_blit(buf, w, h) {
         __poke8(q + 20, 0)
         __poke8(q + 21, xw_depth)
         __poke16(q + 22, 0)
-        xw_send(q, 24)
+        xw_request(q, 24)
         xw_send(buf + y * w * 4, rows * w * 4)
         y := y + rows
     }
@@ -1956,33 +2482,35 @@ proc xw_selection_request(q) {
     if ok {
         __poke32(q + 32, prop)
     }
-    return xw_send(q, 44)
+    return xw_request(q, 44)
 }
 
-# The next thing that happened, without waiting: 0 nothing, 1 a key
-# (its number in out, then what was held down with it: 1 Shift, 2 Ctrl,
-# 4 Alt, added up), 2 the window is to close, 3 it changed size (width
-# and height in out), 4 it needs painting again, 5 the pointer moved
+# The next thing that happened to a window, without waiting: 0 nothing, 1
+# a key (its number in out, then what was held down with it: 1 Shift, 2
+# Ctrl, 4 Alt, added up) and 9 one let go, 2 the window is to close, 3 it
+# changed size (width and height in out), 5 the pointer moved
 # (x and y in out), 6 a mouse button went down and 7 up (x, y and the
 # button: 1 left, 2 middle, 3 right), 8 the wheel turned (x, y, and 1
-# for a notch away from the user or -1 for one towards).
-proc os_win_event(out) {
+# for a notch away from the user or -1 for one towards). Any window that
+# has to be painted again is, whichever the program asks about.
+proc os_win_event(win, out) {
     alloc q := xw_q
+    alloc at := 0                                # kept events that were looked at
     loop true {
-        if xw_fd < 0 {
-            if xw_lost {
-                xw_lost := 0
-                return 2
-            }
-            return 0
+        alloc id := __peek64(win + WIN_ID)
+        if id == 0 {
+            alloc lost := __peek64(win + WIN_LOST)
+            __poke64(win + WIN_LOST, 0)
+            return lost * 2
         }
-        if xw_pend_at < xw_pend_n {
-            __memcpy(q, xw_pend + xw_pend_at * 32, 32)
-            xw_pend_at := xw_pend_at + 1
-            if xw_pend_at == xw_pend_n {
-                xw_pend_at := 0
-                xw_pend_n := 0
+        if at < xw_pend_n {
+            __memcpy(q, xw_pend + at * 32, 32)
+            alloc whose := xw_whose(q)
+            if whose != id and whose != 0 and (__peek8(q) & 127) != 12 {
+                at := at + 1
+                continue
             }
+            xw_unstash(at)
         } else {
             __poke32(q, xw_fd)
             __poke16(q + 4, POLLIN)
@@ -1992,23 +2520,20 @@ proc os_win_event(out) {
             }
             if xw_read(q, 32) < 0 {
                 xw_drop()
-                return 2
+                continue
+            }
+            alloc whose := xw_whose(q)
+            if whose != id and whose != 0 and (__peek8(q) & 127) != 12 {
+                xw_stash(q)
+                at := xw_pend_n
+                continue
             }
         }
         alloc code := __peek8(q) & 127
         if code == 1 {
-            # a reply nobody waits for: skip its tail
-            alloc more := __peek32(q + 4) * 4
-            loop more > 0 {
-                alloc step := more
-                if step > 4096 {
-                    step := 4096
-                }
-                if xw_read(q, step) < 0 {
-                    xw_drop()
-                    return 2
-                }
-                more := more - step
+            # a reply nobody waits for
+            if xw_skip(__peek32(q + 4) * 4) < 0 {
+                xw_drop()
             }
         } elif code == 2 or code == 3 {          # KeyPress, KeyRelease
             alloc key := xw_key_of(q)
@@ -2039,15 +2564,16 @@ proc os_win_event(out) {
                 return 8
             }
         } elif code == 12 {                      # Expose
-            if __peek16(q + 16) == 0 {
-                return 4
+            alloc bare := rt_win_by_id(__peek32(q + 4))
+            if bare != 0 and __peek16(q + 16) == 0 {
+                rt_win_paint(bare)
             }
         } elif code == 22 {                      # ConfigureNotify
             alloc nw := __peek16(q + 20)
             alloc nh := __peek16(q + 22)
-            if (nw != xw_w or nh != xw_h) and nw > 0 and nh > 0 {
-                xw_w := nw
-                xw_h := nh
+            if (nw != __peek64(win + WIN_SYS_W) or nh != __peek64(win + WIN_SYS_H)) and nw > 0 and nh > 0 {
+                __poke64(win + WIN_SYS_W, nw)
+                __poke64(win + WIN_SYS_H, nh)
                 __poke64(out, nw)
                 __poke64(out + 8, nh)
                 return 3
@@ -2057,10 +2583,8 @@ proc os_win_event(out) {
                 return 2
             }
         } elif code == 17 {                      # DestroyNotify: someone else closed it
-            if __peek32(q + 8) == xw_wid {
-                xw_drop()
-                return 2
-            }
+            __poke64(win + WIN_ID, 0)
+            return 2
         } elif code == 34 {                      # MappingNotify
             if __peek8(q + 4) == 1 {
                 xw_load_keys()
@@ -2078,69 +2602,80 @@ proc os_win_event(out) {
 }
 
 # Give the window a new title.
-proc os_win_title(title) {
-    if xw_fd < 0 {
+proc os_win_title(win, title) {
+    alloc id := __peek64(win + WIN_ID)
+    if id == 0 {
         return 0
     }
     alloc tn := __peek64(title + S_BYTES)
     if tn > 1024 {
         tn := 1024
     }
-    xw_property(39, 31, 8, title + S_DATA, tn)   # WM_NAME, of type STRING
+    xw_property_on(id, 39, 31, 8, title + S_DATA, tn)    # WM_NAME, of type STRING
     if xw_net_name != 0 and xw_utf8 != 0 {
-        xw_property(xw_net_name, xw_utf8, 8, title + S_DATA, tn)
+        xw_property_on(id, xw_net_name, xw_utf8, 8, title + S_DATA, tn)
     }
     return 0
 }
 
-# The shape of the pointer over the window: 0 the usual arrow, 1 a
-# hand, 2 the bar that marks text. The shapes are glyphs of the font
+# The glyph for a pointer shape (see rt_win_shape), in the font that
 # every X server has under the name "cursor".
-proc os_win_cursor(kind) {
-    if xw_fd < 0 {
+proc xw_glyph(kind) {
+    if kind == 1 { return 60 }                   # hand2
+    if kind == 2 { return 152 }                  # xterm
+    if kind == 3 { return 150 }                  # watch
+    if kind == 4 { return 52 }                   # fleur
+    if kind == 5 { return 108 }                  # sb_h_double_arrow
+    if kind == 6 { return 116 }                  # sb_v_double_arrow
+    if kind == 7 { return 14 }                   # bottom_right_corner
+    return 12                                    # bottom_left_corner
+}
+
+# The shape of the pointer over the window; 0 is the usual arrow.
+proc os_win_cursor(win, kind) {
+    alloc id := __peek64(win + WIN_ID)
+    if id == 0 {
         return 0
     }
     alloc q := xw_q
+    alloc font := xw_base + 3
     alloc cid := 0
     if kind != 0 {
-        if xw_cursor_font == 0 {
-            xw_cursor_font := xw_wid + 2
+        if xw_cursors == 0 {
+            xw_cursors := 1
             __memset(q, 0, 20)
             __poke8(q, 45)                       # OpenFont
             __poke16(q + 2, 5)
-            __poke32(q + 4, xw_cursor_font)
+            __poke32(q + 4, font)
             __poke16(q + 8, 6)
             __memcpy(q + 12, "cursor" + S_DATA, 6)
-            xw_send(q, 20)
+            xw_request(q, 20)
         }
-        cid := xw_wid + 2 + kind
+        cid := font + kind
         if (xw_cursors & (1 << kind)) == 0 {
             xw_cursors := xw_cursors | (1 << kind)
-            alloc glyph := 60                    # a hand
-            if kind == 2 {
-                glyph := 152                     # the text bar
-            }
+            alloc glyph := xw_glyph(kind)
             __memset(q, 0, 32)
             __poke8(q, 94)                       # CreateGlyphCursor
             __poke16(q + 2, 8)
             __poke32(q + 4, cid)
-            __poke32(q + 8, xw_cursor_font)
-            __poke32(q + 12, xw_cursor_font)
+            __poke32(q + 8, font)
+            __poke32(q + 12, font)
             __poke16(q + 16, glyph)
             __poke16(q + 18, glyph + 1)
             __poke16(q + 26, 65535)              # black on white
             __poke16(q + 28, 65535)
             __poke16(q + 30, 65535)
-            xw_send(q, 32)
+            xw_request(q, 32)
         }
     }
     __memset(q, 0, 16)
     __poke8(q, 2)                                # ChangeWindowAttributes
     __poke16(q + 2, 4)
-    __poke32(q + 4, xw_wid)
+    __poke32(q + 4, id)
     __poke32(q + 8, 16384)                       # the cursor
     __poke32(q + 12, cid)
-    xw_send(q, 16)
+    xw_request(q, 16)
     return 0
 }
 
@@ -2148,7 +2683,7 @@ proc os_win_cursor(kind) {
 # none or its owner does not answer within a second. The owner is
 # asked to put the text in a property of our window (ConvertSelection),
 # says when it has (SelectionNotify), and the property is then read.
-proc os_clip_get() {
+proc os_clip_get(win) {
     if xw_fd < 0 or xw_clip == 0 or xw_utf8 == 0 {
         return rt_str_alloc(0)
     }
@@ -2160,11 +2695,11 @@ proc os_clip_get() {
     __memset(q, 0, 24)
     __poke8(q, 24)                               # ConvertSelection
     __poke16(q + 2, 6)
-    __poke32(q + 4, xw_wid)
+    __poke32(q + 4, xw_base + 1)
     __poke32(q + 8, xw_clip)
     __poke32(q + 12, xw_utf8)
     __poke32(q + 16, xw_sel_prop)
-    xw_send(q, 24)
+    xw_request(q, 24)
     alloc until := os_time_ms() + 1000
     alloc prop := 0
     loop xw_fd >= 0 {
@@ -2184,7 +2719,6 @@ proc os_clip_get() {
         }
         if xw_read(q, 32) < 0 {
             xw_drop()
-            xw_lost := 1
             return rt_str_alloc(0)
         }
         alloc code := __peek8(q) & 127
@@ -2193,12 +2727,7 @@ proc os_clip_get() {
             break
         }
         if code == 1 {
-            alloc more := __peek32(q + 4) * 4
-            if more > 0 {
-                alloc junk := rt_alloc(more)
-                xw_read(junk, more)
-                rt_free(junk, more)
-            }
+            xw_skip(__peek32(q + 4) * 4)
         } elif code != 0 {
             xw_stash(q)
         }
@@ -2210,10 +2739,10 @@ proc os_clip_get() {
     __poke8(q, 20)                               # GetProperty, and delete it
     __poke8(q + 1, 1)
     __poke16(q + 2, 6)
-    __poke32(q + 4, xw_wid)
+    __poke32(q + 4, xw_base + 1)
     __poke32(q + 8, prop)
     __poke32(q + 20, 1048576)                    # up to 4 MiB
-    xw_send(q, 24)
+    xw_request(q, 24)
     if xw_reply(q) < 0 {
         return rt_str_alloc(0)
     }
@@ -2224,9 +2753,9 @@ proc os_clip_get() {
     return rt_str_from(xw_extra, n)
 }
 
-# Put a text on the clipboard: say the window owns it, and keep the
-# text for whoever asks (xw_selection_request).
-proc os_clip_set(text) {
+# Put a text on the clipboard: say that this program owns it, and keep
+# the text for whoever asks (xw_selection_request).
+proc os_clip_set(win, text) {
     if xw_fd < 0 or xw_clip == 0 {
         return 0
     }
@@ -2239,15 +2768,39 @@ proc os_clip_set(text) {
     __memset(q, 0, 16)
     __poke8(q, 22)                               # SetSelectionOwner
     __poke16(q + 2, 4)
-    __poke32(q + 4, xw_wid)
+    __poke32(q + 4, xw_base + 1)
     __poke32(q + 8, xw_clip)
-    xw_send(q, 16)
+    xw_request(q, 16)
     return 0
 }
 
-proc os_win_close() {
-    xw_drop()
-    xw_lost := 0
+proc os_win_close(win) {
+    alloc id := __peek64(win + WIN_ID)
+    if id == 0 {
+        return 0
+    }
+    __poke64(win + WIN_ID, 0)
+    alloc i := 0
+    loop i < WIN_MAX and __peek64(rt_wins + i * WIN_SIZE + WIN_ID) == 0 {
+        i := i + 1
+    }
+    if i == WIN_MAX {
+        return xw_drop()                         # it was the last
+    }
+    alloc q := xw_q
+    __memset(q, 0, 8)
+    __poke8(q, 4)                                # DestroyWindow
+    __poke16(q + 2, 2)
+    __poke32(q + 4, id)
+    xw_request(q, 8)
+    i := 0
+    loop i < xw_pend_n {
+        if xw_whose(xw_pend + i * 32) == id {
+            xw_unstash(i)
+        } else {
+            i := i + 1
+        }
+    }
     return 0
 }
 

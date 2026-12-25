@@ -1,0 +1,148 @@
+;;;omg
+
+# std/process.omg: run other programs, feed them, and keep what they say.
+#
+#   import "std/process" as process
+#
+#   alloc r := process.run(["git", "status"], {})
+#   if r.code == 0 { emit r.stdout } else { emit r.stderr }
+#
+#   # ls | wc -l
+#   emit process.pipeline([["ls"], ["wc", "-l"]], {}).stdout
+#
+# These wait until the programs have ended. To go on in the meantime, use
+# the builtins below them: process_start, process_wait, process_stop, and
+# tcp_read, tcp_write and tcp_poll on the pipes.
+#
+# Options, all of them optional:
+#
+#   input       what the first program reads: a string or a list of bytes
+#   stdin       otherwise, as in process_start ("null", "<path", a handle)
+#   stdout      where the output goes, when it is not to be kept
+#   stderr      the same for errors; "stdout" puts them with the output
+#   dir, env    the directory to start in, and changes to the environment
+#   timeout_ms  stop the programs when they take longer than this
+#   bytes       true: stdout and stderr as lists of bytes, not as text
+#
+# The result: `code` (of the last program), `codes` (of each), `stdout`,
+# `stderr` ("" for what was not kept) and `timed_out`.
+
+proc _options(options) {
+    alloc known := ["input", "stdin", "stdout", "stderr", "dir", "env", "timeout_ms", "bytes"]
+    for name in dict_keys(options) {
+        alloc ok := false
+        for k in known { ok := ok or k == name }
+        if not ok { _omg_vm_value_error_handle(f"process: there is no option '{name}'") }
+    }
+    if has_key(options, "input") and has_key(options, "stdin") {
+        _omg_vm_value_error_handle("process: 'input' and 'stdin' cannot both be given")
+    }
+}
+
+# Write `data` to the pipe `into`, and read from the pipes `froms` until
+# all have ended, all at the same time: none of the programs then waits
+# for another for ever. Appends what comes to the lists in `kept`,
+# as strings (which may begin or end in the middle of a character).
+# Returns false when the time was up first. Closes the pipes it got to
+# the end of, and puts none in their place.
+proc _talk(pipes, data, kept, deadline) {
+    alloc sent := 0
+    if pipes[0] != none { tcp_nonblocking(pipes[0], true) }
+    loop true {
+        alloc reads := [pipes[i] for i in 1..length(pipes) if pipes[i] != none]
+        alloc writes := pipes[0] == none ? [] : [pipes[0]]
+        if length(reads) + length(writes) == 0 { return true }
+        alloc left := -1
+        if deadline != none {
+            left := deadline - time_ms()
+            if left <= 0 { return false }
+        }
+        alloc ready := tcp_poll(reads, writes, left)
+        if length(ready[1]) > 0 {
+            alloc done := false
+            try {
+                sent := sent + tcp_write(pipes[0], data, sent)
+                done := sent >= length(data)
+            } except e {
+                done := true        # it does not want to read any more
+            }
+            if done {
+                tcp_close(pipes[0])
+                pipes[0] := none
+            }
+        }
+        for h in ready[0] {
+            alloc got := tcp_read(h, 65536)
+            for i in 1..length(pipes) {
+                if pipes[i] != h { continue }
+                if length(got) == 0 {
+                    tcp_close(h)
+                    pipes[i] := none
+                } else {
+                    append(kept[i], bytes_to_string(got))
+                }
+            }
+        }
+    }
+}
+
+# Run several programs at once, each reading what the one before it
+# writes, as `a | b | c` does in a shell. `commands` is a list with a
+# list of strings for each.
+proc pipeline(commands, options) {
+    _options(options)
+    alloc n := length(commands)
+    if n == 0 { _omg_vm_value_error_handle("process: a pipeline needs a command") }
+    alloc deadline := none
+    if has_key(options, "timeout_ms") { deadline := time_ms() + options.timeout_ms }
+    alloc started := []
+    # Ours: the input, the output, and the errors of each program.
+    alloc pipes := list_repeat(none, n + 2)
+    alloc kept := [[] for i in 0..n + 2]
+    alloc between := none
+    alloc codes := []
+    alloc in_time := false
+    try {
+        for i in 0..n {
+            alloc o := {}
+            if i > 0 { o.stdin := between } elif has_key(options, "input") { o.stdin := "pipe" } elif has_key(options, "stdin") { o.stdin := options.stdin }
+            o.stdout := i == n - 1 and has_key(options, "stdout") ? options.stdout : "pipe"
+            o.stderr := has_key(options, "stderr") ? options.stderr : "pipe"
+            if has_key(options, "dir") { o.dir := options.dir }
+            if has_key(options, "env") { o.env := options.env }
+            alloc p := process_start(commands[i], o)
+            append(started, p.process)
+            if i == 0 { pipes[0] := p.stdin }
+            pipes[2 + i] := p.stderr
+            if between != none { tcp_close(between) }
+            between := none
+            if i == n - 1 { pipes[1] := p.stdout } else { between := p.stdout }
+        }
+        in_time := _talk(pipes, has_key(options, "input") ? to_bytes(options.input) : [], kept, deadline)
+        for p in started {
+            alloc code := none
+            if in_time { code := process_wait(p, deadline == none ? -1 : (deadline > time_ms() ? deadline - time_ms() : 0)) }
+            if code == none {
+                in_time := false
+                process_stop(p, true)
+                code := process_wait(p, -1)
+            }
+            append(codes, code)
+        }
+    } finally {
+        # After an error, nothing stays behind.
+        for h in pipes + [between] { if h != none { tcp_close(h) } }
+        for i in length(codes)..length(started) {
+            process_stop(started[i], true)
+            process_wait(started[i], -1)
+        }
+    }
+    alloc errors := []
+    for i in 2..n + 2 { errors := errors + kept[i] }
+    alloc text := [list_join(kept[1], ""), list_join(errors, "")]
+    if has_key(options, "bytes") and options.bytes { text := [to_bytes(text[0]), to_bytes(text[1])] }
+    return {code: codes[n - 1], codes: codes, stdout: text[0], stderr: text[1], timed_out: not in_time}
+}
+
+# Run one program and wait for it.
+proc run(argv, options) { return pipeline([argv], options) }

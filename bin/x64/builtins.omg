@@ -557,7 +557,7 @@ proc bi_freeze(t, v) {
         return rt_type_error("freeze() expects a dict (type mismatch)")
     }
     rt_tag := T_DICT
-    if __peek64(v + D_FROZEN) {
+    if __peek32(v + D_FROZEN) {
         __poke64(v, __peek64(v) + 1)
         return v
     }
@@ -572,7 +572,7 @@ proc bi_freeze(t, v) {
         }
         i := i + 1
     }
-    __poke64(d + D_FROZEN, 1)
+    __poke32(d + D_FROZEN, 1)
     return d
 }
 
@@ -600,14 +600,16 @@ proc bi_dict_keys(t, v) {
     return l
 }
 
-# has_key(d, k): false for anything that is not a dict.
+# has_key(d, k): false for anything that is not a dict. An object has
+# the methods of its class.
 proc bi_has_key(t, v, kt, k) {
     rt_tag := T_BOOL
     if t != T_DICT {
         return 0
     }
     if kt == T_STR {
-        return rt_dict_find(v, k, rt_str_hash(k)) != 0
+        alloc h := rt_str_hash(k)
+        return rt_dict_find(v, k, h) != 0 or rt_method_of(v, k, h) != 0
     }
     alloc key := rt_to_str(kt, k)
     alloc found := rt_dict_find(v, key, rt_str_hash(key)) != 0
@@ -619,7 +621,7 @@ proc bi_dict_delete(dt, d, kt, k) {
     if dt != T_DICT {
         return rt_type_error("dict_delete() expects a dict")
     }
-    if __peek64(d + D_FROZEN) != 0 {
+    if __peek32(d + D_FROZEN) != 0 {
         return rt_frozen_error()
     }
     rt_tag := T_BOOL
@@ -909,20 +911,13 @@ proc bi_list_join(pt, parts, st, sep) {
 
 # --- errors and leaving ----------------------------------------------------------
 
+# `raise(v)` and `panic(v)` compile to RAISE; these are for call_builtin.
 proc bi_panic(t, v) {
-    if t != T_STR {
-        return rt_type_error("panic() expects a string (type mismatch)")
-    }
-    __poke64(v, __peek64(v) + 1)
-    return rt_throw("RuntimeError", v)
+    return rt_raise(t, v, 0, 0)
 }
 
 proc bi_raise(t, v) {
-    if t != T_STR {
-        return rt_type_error("raise() expects a string (type mismatch)")
-    }
-    __poke64(v, __peek64(v) + 1)
-    return rt_throw("RuntimeError", v)
+    return rt_raise(t, v, 0, 0)
 }
 
 proc bi_exit_with_error(t, v) {
@@ -966,6 +961,20 @@ proc bi_getpid() {
 proc bi_platform() {
     rt_tag := T_STR
     return os_platform()
+}
+
+# method_self(p): the object of a method that was taken from one
+# (`obj.m`), or none for any other value. Also only for call_builtin:
+# the VM asks, to find out what calling the value passes along.
+proc bi_method_self(tag, v) {
+    if tag != T_CLOSURE or __peek64(v + C_NPARAMS) != BOUND {
+        rt_tag := T_NONE
+        return 0
+    }
+    alloc obj := __peek64(__peek64(v + C_CAPS) + 8)
+    rt_inc(T_DICT, obj)
+    rt_tag := T_DICT
+    return obj
 }
 
 proc bi_executable_path() {
@@ -1080,6 +1089,292 @@ proc bi_subprocess(t, v) {
     }
     rt_tag := T_INT
     return code
+}
+
+# --- programs with streams of their own ---------------------------------------------
+#
+# What process_start is told about the three streams of the child: three
+# records of IO_SIZE bytes. [0] an IO_ number [IO_VALUE] the path or the
+# descriptor that goes with it; the system layer fills in [IO_CHILD] the
+# end that the child gets and [IO_OURS] the end of a pipe that this
+# program keeps, -1 when there is none.
+
+alloc IO_SIZE := 32
+alloc IO_VALUE := 8
+alloc IO_CHILD := 16
+alloc IO_OURS := 24
+
+alloc IO_SHARE := 0            # the stream this program has itself
+alloc IO_PIPE := 1
+alloc IO_NULL := 2
+alloc IO_READ := 3             # these three open a path
+alloc IO_WRITE := 4
+alloc IO_APPEND := 5
+alloc IO_FD := 6               # another handle of this program
+alloc IO_STDOUT := 7           # for errors: where the output goes
+
+# What os_process_start was doing when it failed: 0 starting the
+# program, 1 to 3 opening that stream, 4 entering the directory.
+alloc rt_start_stage := 0
+alloc rt_start_pid := 0
+
+# Handle PROC_BASE + 1 + i is entry i of 8 bytes: the system's process
+# + 1, or 0 when free.
+alloc rt_procs := 0
+alloc PROCS_MAX := 1024
+alloc PROC_BASE := 131072
+
+# Entry i of a stream's option: `name` is stdin, stdout or stderr.
+proc rt_io_option(rec, i, name, t, v) {
+    if t == T_NONE {
+        return 0
+    }
+    if t == T_INT {
+        alloc wrong := H_READ
+        if i == 0 {
+            wrong := H_WRITE
+        }
+        __poke64(rec + IO_VALUE, rt_stream(v, wrong, "process_start"))
+        __poke64(rec, IO_FD)
+        return 0
+    }
+    if t != T_STR {
+        return rt_type_error("process_start: a stream is a string, a handle or none")
+    }
+    if rt_str_eq(v, "pipe") {
+        __poke64(rec, IO_PIPE)
+        return 0
+    }
+    if rt_str_eq(v, "null") {
+        __poke64(rec, IO_NULL)
+        return 0
+    }
+    if i == 2 and rt_str_eq(v, "stdout") {
+        __poke64(rec, IO_STDOUT)
+        return 0
+    }
+    # A sign and a path: "<path", ">path" and ">>path", as in a shell.
+    alloc p := v + S_DATA
+    alloc n := __peek64(v + S_BYTES)
+    alloc at := 0
+    alloc kind := 0
+    if i == 0 and __peek8(p) == 60 {
+        kind := IO_READ
+        at := 1
+    } elif i > 0 and __peek8(p) == 62 {
+        kind := IO_WRITE
+        at := 1
+        if __peek8(p + 1) == 62 {
+            kind := IO_APPEND
+            at := 2
+        }
+    }
+    loop __peek8(p + at) == 32 {
+        at := at + 1
+    }
+    if kind == 0 or at >= n {
+        return rt_throw3("ValueError", "process_start: ", T_STR, name, " can be \"pipe\", \"null\", a path after < or >, a handle or none")
+    }
+    alloc path := rt_str_from(p + at, n - at)
+    __poke64(rec, kind)
+    __poke64(rec + IO_VALUE, rt_resolve(path))
+    rt_drop(T_STR, path)
+    return 0
+}
+
+proc rt_env_check(env) {
+    alloc e := __peek64(env + D_ENTRIES)
+    alloc end := e + __peek64(env + D_USED) * 32
+    loop e < end {
+        alloc name := __peek64(e)
+        alloc t := __peek64(e + 24)
+        if name != 0 {
+            if t != T_STR and t != T_NONE {
+                return rt_type_error("process_start: the values of env are strings or none")
+            }
+            alloc n := __peek64(name + S_BYTES)
+            alloc bad := n == 0 or rt_str_has_nul(name)
+            alloc i := 0
+            loop i < n {
+                if __peek8(name + S_DATA + i) == 61 {
+                    bad := 1
+                }
+                i := i + 1
+            }
+            if bad or (t == T_STR and rt_str_has_nul(__peek64(e + 16))) {
+                return rt_value_error("process_start: env has a name or a value that cannot be")
+            }
+        }
+        e := e + 32
+    }
+    return 0
+}
+
+# process_start(argv, options): start a program and go on. Returns a
+# dict: `process` for process_wait and process_stop, `pid`, and under
+# `stdin`, `stdout` and `stderr` our ends of the pipes, or none.
+proc bi_process_start(lt, l, ot, opts) {
+    if ot != T_DICT {
+        return rt_type_error("process_start() expects (argv: [str], options: dict)")
+    }
+    alloc argv := rt_argv(lt, l, "process_start()")
+    alloc io := rt_alloc(IO_SIZE * 3)
+    alloc dir := 0
+    alloc env := 0
+    alloc i := 0
+    loop i < 3 {
+        __poke64(io + i * IO_SIZE, IO_SHARE)
+        __poke64(io + i * IO_SIZE + IO_CHILD, -1)
+        __poke64(io + i * IO_SIZE + IO_OURS, -1)
+        i := i + 1
+    }
+    alloc e := __peek64(opts + D_ENTRIES)
+    alloc end := e + __peek64(opts + D_USED) * 32
+    loop e < end {
+        alloc key := __peek64(e)
+        alloc v := __peek64(e + 16)
+        alloc t := __peek64(e + 24)
+        if key == 0 {
+            # a deleted entry
+        } elif rt_str_eq(key, "stdin") {
+            rt_io_option(io, 0, key, t, v)
+        } elif rt_str_eq(key, "stdout") {
+            rt_io_option(io + IO_SIZE, 1, key, t, v)
+        } elif rt_str_eq(key, "stderr") {
+            rt_io_option(io + IO_SIZE * 2, 2, key, t, v)
+        } elif rt_str_eq(key, "dir") {
+            if t != T_STR and t != T_NONE {
+                return rt_type_error("process_start: dir is a string or none")
+            }
+            if t == T_STR {
+                dir := rt_resolve(v)
+            }
+        } elif rt_str_eq(key, "env") {
+            if t != T_DICT and t != T_NONE {
+                return rt_type_error("process_start: env is a dict or none")
+            }
+            if t == T_DICT {
+                rt_env_check(v)
+                env := v
+            }
+        } else {
+            return rt_throw2("ValueError", "process_start: there is no option ", T_STR, key)
+        }
+        e := e + 32
+    }
+    if rt_procs == 0 {
+        rt_procs := rt_alloc(PROCS_MAX * 8)
+        __memset(rt_procs, 0, PROCS_MAX * 8)
+    }
+    alloc h := 0
+    loop h < PROCS_MAX and __peek64(rt_procs + h * 8) != 0 {
+        h := h + 1
+    }
+    if h == PROCS_MAX {
+        return rt_value_error("process_start: too many processes that nobody waited for")
+    }
+    rt_out_flush()
+    rt_start_stage := 0
+    alloc p := os_process_start(l, argv, io, dir, env)
+    if p < 0 {
+        alloc what := "process_start: cannot start"
+        alloc name := __peek64(__peek64(l + L_ITEMS))
+        if rt_start_stage == 4 {
+            what := "process_start: cannot enter"
+            name := dir
+        } elif rt_start_stage > 0 {
+            alloc rec := io + (rt_start_stage - 1) * IO_SIZE
+            what := "process_start: cannot open"
+            name := 0
+            if __peek64(rec) >= IO_READ and __peek64(rec) <= IO_APPEND {
+                name := __peek64(rec + IO_VALUE)
+            }
+        }
+        return rt_os_error(what, name, 0 - p)
+    }
+    __poke64(rt_procs + h * 8, p + 1)
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "process", T_INT, PROC_BASE + h + 1)
+    rt_dict_put(d, "pid", T_INT, rt_start_pid)
+    i := 0
+    loop i < 3 {
+        alloc rec := io + i * IO_SIZE
+        alloc name := "stdin"
+        alloc kind := H_WRITE
+        if i > 0 {
+            name := "stdout"
+            kind := H_READ
+        }
+        if i == 2 {
+            name := "stderr"
+        }
+        if __peek64(rec + IO_OURS) >= 0 {
+            rt_dict_put(d, name, T_INT, rt_sock_new(__peek64(rec + IO_OURS), kind))
+        } else {
+            rt_dict_put(d, name, T_NONE, 0)
+        }
+        if __peek64(rec) >= IO_READ and __peek64(rec) <= IO_APPEND {
+            rt_drop(T_STR, __peek64(rec + IO_VALUE))
+        }
+        i := i + 1
+    }
+    if dir != 0 {
+        rt_drop(T_STR, dir)
+    }
+    rt_free(io, IO_SIZE * 3)
+    rt_free(argv, 8 * (__peek64(l + L_LEN) + 1))
+    rt_tag := T_DICT
+    return d
+}
+
+# The entry of a process that has not been waited for.
+proc rt_proc_entry(h, what) {
+    h := h - PROC_BASE
+    if rt_procs == 0 or h < 1 or h > PROCS_MAX or __peek64(rt_procs + (h - 1) * 8) == 0 {
+        return rt_throw("ValueError", rt_str_concat(what, ": no such process, or its exit code was already given"))
+    }
+    return rt_procs + (h - 1) * 8
+}
+
+# process_wait(p, timeout_ms): the exit code of a process once it has
+# ended, as subprocess gives it, or none when it is still running after
+# that time. A negative timeout waits without limit; 0 only looks.
+proc bi_process_wait(pt, h, tt, timeout) {
+    if pt != T_INT or tt != T_INT {
+        return rt_type_error("process_wait() expects (process: int, timeout_ms: int)")
+    }
+    alloc e := rt_proc_entry(h, "process_wait")
+    rt_out_flush()
+    alloc cell := rt_alloc(16)
+    alloc r := os_process_wait(__peek64(e) - 1, timeout, cell)
+    alloc code := __peek64(cell)
+    rt_free(cell, 16)
+    if r == 0 {
+        rt_tag := T_NONE
+        return 0
+    }
+    os_process_forget(__peek64(e) - 1)
+    __poke64(e, 0)
+    if r < 0 {
+        return rt_os_error("process_wait", 0, 0 - r)
+    }
+    rt_tag := T_INT
+    return code
+}
+
+# process_stop(p, force): ask a process to end, or with a true `force`
+# end it. It still has to be waited for.
+proc bi_process_stop(pt, h, ft, force) {
+    if pt != T_INT {
+        return rt_type_error("process_stop() expects (process: int, force: bool)")
+    }
+    alloc e := rt_proc_entry(h, "process_stop")
+    alloc r := os_process_stop(__peek64(e) - 1, rt_truthy(ft, force))
+    if r < 0 {
+        return rt_os_error("process_stop", 0, 0 - r)
+    }
+    rt_tag := T_NONE
+    return 0
 }
 
 # --- paths and files -----------------------------------------------------------------
@@ -1693,10 +1988,12 @@ proc bi_pty_resize(t, fd, rt, rows, ct, cols) {
     return 0
 }
 
-# --- TCP ---------------------------------------------------------------------------------
+# --- sockets and pipes ------------------------------------------------------------
 #
-# Handle h (1 and up) is entry h - 1 of 16 bytes: the system's socket
-# + 1 (0 when free) and 1 for a listener, 0 for a connection.
+# Handle SOCK_BASE + 1 + i is entry i of 16 bytes: the system's
+# descriptor + 1 (0 when free) and what it is, an H_ number. The
+# handles of files start at 1, so that a handle says which it is, and
+# tcp_poll, tcp_read and tcp_write take both.
 #
 # A socket starts out blocking: a call on it waits until it can be
 # done. tcp_nonblocking(h, true) changes that for one socket. From
@@ -1707,8 +2004,16 @@ proc bi_pty_resize(t, fd, rt, rows, ct, cols) {
 
 alloc rt_socks := 0
 alloc SOCKS_MAX := 4096
+alloc SOCK_BASE := 65536
 
-proc rt_sock_new(sock, listener) {
+alloc H_CONN := 0
+alloc H_LISTENER := 1
+alloc H_READ := 2              # a pipe that this program reads
+alloc H_WRITE := 3             # a pipe that this program writes
+alloc H_FILE := 4
+alloc H_NOWAIT := 16           # added to a pipe's kind by tcp_nonblocking
+
+proc rt_sock_new(sock, kind) {
     if rt_socks == 0 {
         rt_socks := rt_alloc(SOCKS_MAX * 16)
         __memset(rt_socks, 0, SOCKS_MAX * 16)
@@ -1718,20 +2023,59 @@ proc rt_sock_new(sock, listener) {
         h := h + 1
     }
     if h == SOCKS_MAX {
-        os_tcp_close(sock)
+        if kind > H_LISTENER {
+            os_pipe_close(sock)
+        } else {
+            os_tcp_close(sock)
+        }
         return rt_value_error("too many open sockets")
     }
     __poke64(rt_socks + h * 16, sock + 1)
-    __poke64(rt_socks + h * 16 + 8, listener)
-    return h + 1
+    __poke64(rt_socks + h * 16 + 8, kind)
+    return SOCK_BASE + h + 1
 }
 
-# The entry of an open handle of either kind, or 0.
+# The entry of an open socket or pipe, or 0.
 proc rt_sock_find(h) {
+    h := h - SOCK_BASE
     if rt_socks == 0 or h < 1 or h > SOCKS_MAX or __peek64(rt_socks + (h - 1) * 16) == 0 {
         return 0
     }
     return rt_socks + (h - 1) * 16
+}
+
+# The system's descriptor of handle h, a socket, a pipe or a file, or
+# -1. What it is goes to rt_stream_kind.
+alloc rt_stream_kind := 0
+
+proc rt_stream_find(h) {
+    alloc e := rt_sock_find(h)
+    if e != 0 {
+        rt_stream_kind := __peek64(e + 8)
+        return __peek64(e) - 1
+    }
+    if rt_files == 0 or h < 1 or h > FILES_MAX {
+        return -1
+    }
+    rt_stream_kind := H_FILE
+    return __peek64(rt_files + (h - 1) * 16) - 1
+}
+
+# The same for a handle that bytes have to go through. `wrong` is the
+# kind of pipe that cannot do what the builtin `what` is for.
+proc rt_stream(h, wrong, what) {
+    alloc fd := rt_stream_find(h)
+    if fd == -1 {
+        return rt_throw("ValueError", rt_str_concat(what, ": invalid tcp handle"))
+    }
+    alloc kind := rt_stream_kind & 15
+    if kind == H_LISTENER {
+        return rt_throw("ValueError", rt_str_concat(what, ": handle is a listener, not a stream"))
+    }
+    if kind == wrong {
+        return rt_throw("ValueError", rt_str_concat(what, ": the pipe goes the other way"))
+    }
+    return fd
 }
 
 # The entry of a handle that must be a listener (1) or a connection
@@ -1742,6 +2086,9 @@ proc rt_sock_entry(h, listener, what) {
         return rt_throw("ValueError", rt_str_concat(what, ": invalid tcp handle"))
     }
     if __peek64(e + 8) != listener {
+        if __peek64(e + 8) > H_LISTENER {
+            return rt_throw("ValueError", rt_str_concat(what, ": handle is a pipe, not a socket"))
+        }
         if listener {
             return rt_throw("ValueError", rt_str_concat(what, ": handle is a stream, not a listener"))
         }
@@ -1762,12 +2109,35 @@ proc rt_port_check(port, what) {
     return 0
 }
 
+# The path in a host of the form "unix:<path>", resolved and owned, or 0
+# for any other host. The port of such a socket means nothing.
+proc rt_unix_path(host, what) {
+    alloc n := __peek64(host + S_BYTES)
+    if n < 5 or __memcmp(host + S_DATA, "unix:" + S_DATA, 5) != 0 {
+        return 0
+    }
+    alloc path := rt_str_from(host + S_DATA + 5, n - 5)
+    alloc full := rt_resolve(path)
+    if n == 5 or rt_str_has_nul(path) or __peek64(full + S_BYTES) > 107 {
+        return rt_throw("ValueError", rt_str_concat(what, ": the path of a socket has 1 to 107 bytes"))
+    }
+    rt_drop(T_STR, path)
+    return full
+}
+
 proc bi_tcp_listen(ht, host, pt, port) {
     if ht != T_STR or pt != T_INT {
         return rt_type_error("tcp_listen() expects (host: str, port: int)")
     }
     rt_port_check(port, "tcp_listen")
-    alloc s := os_tcp_listen(host, port)
+    alloc path := rt_unix_path(host, "tcp_listen")
+    alloc s := 0
+    if path != 0 {
+        s := os_unix_listen(path)
+        rt_drop(T_STR, path)
+    } else {
+        s := os_tcp_listen(host, port)
+    }
     if s < 0 {
         return rt_os_error("tcp_listen: cannot bind", host, 0 - s)
     }
@@ -1800,7 +2170,14 @@ proc bi_tcp_connect(ht, host, pt, port) {
         return rt_type_error("tcp_connect() expects (host: str, port: int)")
     }
     rt_port_check(port, "tcp_connect")
-    alloc s := os_tcp_connect(host, port)
+    alloc path := rt_unix_path(host, "tcp_connect")
+    alloc s := 0
+    if path != 0 {
+        s := os_unix_connect(path)
+        rt_drop(T_STR, path)
+    } else {
+        s := os_tcp_connect(host, port)
+    }
     if s < 0 {
         return rt_os_error("tcp_connect: cannot connect to", host, 0 - s)
     }
@@ -1808,9 +2185,35 @@ proc bi_tcp_connect(ht, host, pt, port) {
     return rt_sock_new(s, 0)
 }
 
-# tcp_read(h, max): up to max bytes as a list; an empty list once the
-# other side has closed; false when the socket is non-blocking and
-# nothing has arrived yet.
+# Bytes out of and into any handle that rt_stream gave, as os_tcp_read
+# and os_tcp_write do it for a socket.
+proc rt_stream_read(fd, kind, p, n) {
+    if kind == H_CONN {
+        return os_tcp_read(fd, p, n)
+    }
+    if kind == H_FILE {
+        return os_read(fd, p, n)
+    }
+    return os_pipe_read(fd, p, n, kind & H_NOWAIT)
+}
+
+proc rt_stream_write(fd, kind, p, n) {
+    if kind == H_CONN {
+        return os_tcp_write(fd, p, n)
+    }
+    if kind == H_FILE {
+        alloc r := os_write_all(fd, p, n)
+        if r < 0 {
+            return r
+        }
+        return n
+    }
+    return os_pipe_write(fd, p, n, kind & H_NOWAIT)
+}
+
+# tcp_read(h, max): up to max bytes as a list, as soon as there are
+# any; an empty list once the other side has closed; false when the
+# handle is non-blocking and nothing has arrived yet.
 proc bi_tcp_read(t, h, mt, max) {
     if t != T_INT or mt != T_INT {
         return rt_type_error("tcp_read() expects (handle: int, max_bytes: int)")
@@ -1818,10 +2221,11 @@ proc bi_tcp_read(t, h, mt, max) {
     if max < 0 {
         return rt_value_error("tcp_read: max_bytes must be non-negative")
     }
-    alloc e := rt_sock_entry(h, 0, "tcp_read")
+    alloc fd := rt_stream(h, H_WRITE, "tcp_read")
+    alloc kind := rt_stream_kind
     alloc b := rt_buf_new()
     rt_buf_reserve(b, max + 1)
-    alloc got := os_tcp_read(__peek64(e) - 1, __peek64(b), max)
+    alloc got := rt_stream_read(fd, kind, __peek64(b), max)
     if got < 0 {
         rt_free(__peek64(b), __peek64(b + 16))
         rt_free(b, 24)
@@ -1844,20 +2248,21 @@ proc rt_tcp_write(t, h, dt, data, off) {
     if t != T_INT or (dt != T_STR and dt != T_LIST and dt != T_BYTES) {
         return rt_type_error("tcp_write() expects (handle: int, data: str | [int])")
     }
-    alloc e := rt_sock_entry(h, 0, "tcp_write")
+    alloc fd := rt_stream(h, H_READ, "tcp_write")
+    alloc kind := rt_stream_kind
     alloc r := 0
     if dt == T_STR {
         alloc total := __peek64(data + S_BYTES)
         if off < 0 or off > total {
             return rt_value_error("tcp_write: offset is outside the data")
         }
-        r := os_tcp_write(__peek64(e) - 1, data + S_DATA + off, total - off)
+        r := rt_stream_write(fd, kind, data + S_DATA + off, total - off)
     } elif dt == T_BYTES {
         alloc total := __peek64(data + L_LEN)
         if off < 0 or off > total {
             return rt_value_error("tcp_write: offset is outside the data")
         }
-        r := os_tcp_write(__peek64(e) - 1, __peek64(data + L_ITEMS) + off, total - off)
+        r := rt_stream_write(fd, kind, __peek64(data + L_ITEMS) + off, total - off)
     } else {
         alloc n := __peek64(data + L_LEN)
         if off < 0 or off > n {
@@ -1876,7 +2281,7 @@ proc rt_tcp_write(t, h, dt, data, off) {
             __poke8(buf + i - off, b)
             i := i + 1
         }
-        r := os_tcp_write(__peek64(e) - 1, buf, n - off)
+        r := rt_stream_write(fd, kind, buf, n - off)
         rt_free(buf, size)
     }
     if r < 0 {
@@ -1905,14 +2310,18 @@ proc bi_tcp_close(t, h) {
     if e == 0 {
         return rt_value_error("invalid tcp handle")
     }
-    os_tcp_close(__peek64(e) - 1)
+    if __peek64(e + 8) > H_LISTENER {
+        os_pipe_close(__peek64(e) - 1)
+    } else {
+        os_tcp_close(__peek64(e) - 1)
+    }
     __poke64(e, 0)
     rt_tag := T_NONE
     return 0
 }
 
-# tcp_nonblocking(h, on): choose whether calls on this socket (a
-# listener or a connection) wait.
+# tcp_nonblocking(h, on): choose whether calls on this socket or pipe
+# wait.
 proc bi_tcp_nonblocking(t, h, ot, on) {
     if t != T_INT {
         return rt_type_error("tcp_nonblocking() expects (handle: int, on: bool)")
@@ -1921,7 +2330,15 @@ proc bi_tcp_nonblocking(t, h, ot, on) {
     if e == 0 {
         return rt_value_error("tcp_nonblocking: invalid tcp handle")
     }
-    alloc r := os_tcp_nonblocking(__peek64(e) - 1, rt_truthy(ot, on))
+    on := rt_truthy(ot, on)
+    alloc kind := __peek64(e + 8) & 15
+    alloc r := 0
+    if kind > H_LISTENER {
+        r := os_pipe_nonblocking(__peek64(e) - 1, on, kind == H_READ)
+        __poke64(e + 8, kind + on * H_NOWAIT)
+    } else {
+        r := os_tcp_nonblocking(__peek64(e) - 1, on)
+    }
     if r < 0 {
         return rt_os_error("tcp_nonblocking", 0, 0 - r)
     }
@@ -2005,10 +2422,10 @@ proc rt_peer_v6(p, port) {
     return rt_buf_finish(b)
 }
 
-# tcp_poll(reads, writes, timeout_ms): wait until one of the sockets in
+# tcp_poll(reads, writes, timeout_ms): wait until one of the handles in
 # `reads` has something to take (data, the end of the stream, or for a
 # listener a connection), or one in `writes` has room to send, or the
-# time is up. A negative timeout waits without limit; 0 only looks.
+# time is up. They can be sockets, pipes and open files. A negative timeout waits without limit; 0 only looks.
 # Returns [readable, writable]: the handles that are ready, in the
 # order they were given. A socket in trouble is reported as ready, so
 # that the read or write that follows finds out. Returns early, with
@@ -2029,19 +2446,19 @@ proc bi_tcp_poll(rt, reads, wt, writes, tt, timeout) {
         if i >= nr {
             it := __peek64(writes + L_ITEMS) + (i - nr) * 16
         }
-        alloc e := 0
+        alloc fd := -1
         if __peek64(it + 8) == T_INT {
-            e := rt_sock_find(__peek64(it))
+            fd := rt_stream_find(__peek64(it))
         }
-        if e == 0 {
+        if fd == -1 {
             rt_free(arr, size)
             return rt_value_error("tcp_poll: invalid tcp handle")
         }
-        if i < nr {
-            os_poll_set(arr, i, __peek64(e) - 1, 1)
-        } else {
-            os_poll_set(arr, i, __peek64(e) - 1, 2)
+        alloc want := 1
+        if i >= nr {
+            want := 2
         }
+        os_poll_set(arr, i, fd, want, rt_stream_kind <= H_LISTENER)
         i := i + 1
     }
     rt_out_flush()
@@ -2083,29 +2500,74 @@ proc bi_interrupted() {
 
 # --- a window ----------------------------------------------------------------
 #
-# One window that shows a picture the program hands over as numbers.
-# The system layer (os_win_*) only knows how to open a window, put a
-# block of pixels in it and say what the user did; everything else is
-# here, the same on every system.
+# Windows that show pictures the program hands over as numbers. The
+# system layer (os_win_*) only knows how to open a window, put a block
+# of pixels in it and say what the user did; everything else is here,
+# the same on every system.
 #
-# The pixel block is rt_win_w * rt_win_h entries of four bytes: blue,
-# green, red and one unused, which is the form both X11 and Windows
-# take as it comes.
+# A window is a record in the block at rt_wins, and its handle is the
+# number of the record, from 1. The first half is used here, the second
+# half belongs to the system layer. The pixel block is width * height
+# entries of four bytes: blue, green, red and one unused, which is the
+# form both X11 and Windows take as it comes.
 
-alloc rt_win_on := 0
-alloc rt_win_w := 0            # size of the inside of the window
-alloc rt_win_h := 0
-alloc rt_win_buf := 0
-alloc rt_win_buf_size := 0
-alloc rt_win_drawn := 0        # the block holds a picture
+alloc WIN_MAX := 64
+alloc WIN_SIZE := 128
+alloc WIN_ON := 0              # the record is in use
+alloc WIN_W := 8               # size of the inside of the window
+alloc WIN_H := 16
+alloc WIN_BUF := 24            # the pixel block, and its size
+alloc WIN_BUF_SIZE := 32
+alloc WIN_DRAWN := 40          # the block holds a picture
+alloc WIN_ID := 64             # the window as the system names it, 0 once it is gone
+alloc WIN_LOST := 72           # it went away, and the program has not been told
+alloc WIN_SYS_W := 80          # its size as the system last gave it
+alloc WIN_SYS_H := 88
+alloc WIN_SYS_1 := 96          # two more for the system layer
+alloc WIN_SYS_2 := 104
+alloc WIN_SYS_KEEP := 112      # and one that outlives the window
+
+alloc rt_wins := 0
 alloc rt_win_cell := 0         # four words for os_win_event to fill
 
-proc rt_win_check(t, h, what) {
+# The record of a window, from what the program gave for one.
+proc rt_win_get(t, h, what) {
     if t != T_INT {
         return rt_throw("TypeError", rt_str_concat(what, " expects a window"))
     }
-    if h != 1 or rt_win_on == 0 {
+    if rt_wins == 0 or h < 1 or h > WIN_MAX {
         return rt_throw("ValueError", rt_str_concat(what, ": no such window"))
+    }
+    alloc win := rt_wins + (h - 1) * WIN_SIZE
+    if __peek64(win + WIN_ON) == 0 {
+        return rt_throw("ValueError", rt_str_concat(what, ": no such window"))
+    }
+    return win
+}
+
+# The open window that the system calls `id`, or 0.
+proc rt_win_by_id(id) {
+    if rt_wins == 0 or id == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < WIN_MAX {
+        alloc win := rt_wins + i * WIN_SIZE
+        if __peek64(win + WIN_ID) == id {
+            return win
+        }
+        i := i + 1
+    }
+    return 0
+}
+
+# Show the picture that was drawn last once more: part of the window had
+# been covered.
+proc rt_win_paint(win) {
+    alloc w := __peek64(win + WIN_W)
+    alloc h := __peek64(win + WIN_H)
+    if __peek64(win + WIN_DRAWN) and __peek64(win + WIN_BUF_SIZE) == w * h * 4 {
+        os_win_blit(win, __peek64(win + WIN_BUF), w, h)
     }
     return 0
 }
@@ -2119,23 +2581,30 @@ proc bi_window_open(tt, title, wt, w, ht, h) {
     if w < 1 or h < 1 or w > 16384 or h > 16384 {
         return rt_value_error("window_open: the size must be between 1 and 16384 pixels each way")
     }
-    if rt_win_on {
-        return rt_value_error("window_open: a window is already open (one at a time)")
+    if rt_wins == 0 {
+        rt_wins := os_alloc(WIN_MAX * WIN_SIZE)
+        __memset(rt_wins, 0, WIN_MAX * WIN_SIZE)
+        rt_win_cell := rt_alloc(32)
+    }
+    alloc i := 0
+    loop i < WIN_MAX and __peek64(rt_wins + i * WIN_SIZE + WIN_ON) {
+        i := i + 1
+    }
+    if i == WIN_MAX {
+        return rt_value_error("window_open: too many open windows")
     }
     rt_out_flush()
-    alloc err := os_win_open(title, w, h)
+    alloc win := rt_wins + i * WIN_SIZE
+    __memset(win, 0, WIN_SYS_KEEP)
+    alloc err := os_win_open(win, title, w, h)
     if err != 0 {
         return rt_throw("ValueError", rt_str_concat("window_open: ", err))
     }
-    if rt_win_cell == 0 {
-        rt_win_cell := rt_alloc(32)
-    }
-    rt_win_on := 1
-    rt_win_w := w
-    rt_win_h := h
-    rt_win_drawn := 0
+    __poke64(win + WIN_ON, 1)
+    __poke64(win + WIN_W, w)
+    __poke64(win + WIN_H, h)
     rt_tag := T_INT
-    return 1
+    return i + 1
 }
 
 # window_draw(win, pixels, width): show a picture. `pixels` is a list
@@ -2144,7 +2613,7 @@ proc bi_window_open(tt, title, wt, w, ht, h) {
 # The picture is scaled to fit the window, keeping its shape, and
 # centred, with black around it.
 proc bi_window_draw(t, h, pt, pixels, wt, sw) {
-    rt_win_check(t, h, "window_draw()")
+    alloc win := rt_win_get(t, h, "window_draw()")
     if pt != T_LIST or wt != T_INT {
         return rt_type_error("window_draw() expects (window, pixels: [int], width: int)")
     }
@@ -2153,15 +2622,17 @@ proc bi_window_draw(t, h, pt, pixels, wt, sw) {
         return rt_value_error("window_draw: the pixels do not make whole rows of the given width")
     }
     alloc sh := n // sw
-    alloc ww := rt_win_w
-    alloc wh := rt_win_h
+    alloc ww := __peek64(win + WIN_W)
+    alloc wh := __peek64(win + WIN_H)
     alloc size := ww * wh * 4
-    if rt_win_buf_size != size {
-        if rt_win_buf != 0 {
-            rt_free(rt_win_buf, rt_win_buf_size)
+    alloc buf := __peek64(win + WIN_BUF)
+    if __peek64(win + WIN_BUF_SIZE) != size {
+        if buf != 0 {
+            rt_free(buf, __peek64(win + WIN_BUF_SIZE))
         }
-        rt_win_buf := rt_alloc(size)
-        rt_win_buf_size := size
+        buf := rt_alloc(size)
+        __poke64(win + WIN_BUF, buf)
+        __poke64(win + WIN_BUF_SIZE, size)
     }
     # the largest rectangle of the picture's shape that fits
     alloc dw := ww
@@ -2175,7 +2646,7 @@ proc bi_window_draw(t, h, pt, pixels, wt, sw) {
     alloc ox := (ww - dw) // 2
     alloc oy := (wh - dh) // 2
     if dw != ww or dh != wh {
-        __memset(rt_win_buf, 0, size)
+        __memset(buf, 0, size)
     }
     alloc items := __peek64(pixels + L_ITEMS)
     alloc step := (sw << 16) // dw
@@ -2183,7 +2654,7 @@ proc bi_window_draw(t, h, pt, pixels, wt, sw) {
     alloc y := 0
     loop y < dh {
         alloc src := items + (y * sh // dh) * sw * 16
-        alloc dst := rt_win_buf + ((oy + y) * ww + ox) * 4
+        alloc dst := buf + ((oy + y) * ww + ox) * 4
         alloc x := 0
         if dw == sw {
             loop x < dw {
@@ -2209,8 +2680,8 @@ proc bi_window_draw(t, h, pt, pixels, wt, sw) {
     if bad != T_INT {
         return rt_type_error("window_draw() expects every pixel to be an integer")
     }
-    rt_win_drawn := 1
-    os_win_blit(rt_win_buf, ww, wh)
+    __poke64(win + WIN_DRAWN, 1)
+    os_win_blit(win, buf, ww, wh)
     rt_tag := T_NONE
     return 0
 }
@@ -2264,19 +2735,12 @@ proc rt_win_key_name(code) {
 # ["wheel", x, y, turn], ["resize", width, height] or ["close"]
 # (the user asked for the window to go away).
 proc bi_window_poll(t, h) {
-    rt_win_check(t, h, "window_poll()")
+    alloc win := rt_win_get(t, h, "window_poll()")
     loop true {
-        alloc kind := os_win_event(rt_win_cell)
+        alloc kind := os_win_event(win, rt_win_cell)
         if kind == 0 {
             rt_tag := T_BOOL
             return 0
-        }
-        if kind == 4 {
-            # the system wants the window painted again
-            if rt_win_drawn and rt_win_buf_size == rt_win_w * rt_win_h * 4 {
-                os_win_blit(rt_win_buf, rt_win_w, rt_win_h)
-            }
-            continue
         }
         alloc ev := rt_list_alloc(4)
         rt_tag := T_LIST
@@ -2311,12 +2775,12 @@ proc bi_window_poll(t, h) {
             }
             return ev
         }
-        rt_win_w := __peek64(rt_win_cell)
-        rt_win_h := __peek64(rt_win_cell + 8)
-        rt_win_drawn := 0
+        __poke64(win + WIN_W, __peek64(rt_win_cell))
+        __poke64(win + WIN_H, __peek64(rt_win_cell + 8))
+        __poke64(win + WIN_DRAWN, 0)
         rt_list_push(ev, T_STR, "resize")
-        rt_list_push(ev, T_INT, rt_win_w)
-        rt_list_push(ev, T_INT, rt_win_h)
+        rt_list_push(ev, T_INT, __peek64(rt_win_cell))
+        rt_list_push(ev, T_INT, __peek64(rt_win_cell + 8))
         return ev
     }
     return 0
@@ -2324,31 +2788,43 @@ proc bi_window_poll(t, h) {
 
 # window_title(win, title): give the window a new title.
 proc bi_window_title(t, h, tt, title) {
-    rt_win_check(t, h, "window_title()")
+    alloc win := rt_win_get(t, h, "window_title()")
     if tt != T_STR {
         return rt_type_error("window_title() expects (window, title: str)")
     }
-    os_win_title(title)
+    os_win_title(win, title)
     rt_tag := T_NONE
     return 0
 }
 
+# The number of a pointer shape, or -1 for a name that is none.
+proc rt_win_shape(name) {
+    if rt_str_eq(name, "arrow") { return 0 }
+    if rt_str_eq(name, "hand") { return 1 }
+    if rt_str_eq(name, "text") { return 2 }
+    if rt_str_eq(name, "wait") { return 3 }
+    if rt_str_eq(name, "move") { return 4 }
+    if rt_str_eq(name, "size-h") { return 5 }
+    if rt_str_eq(name, "size-v") { return 6 }
+    if rt_str_eq(name, "size-down") { return 7 }
+    if rt_str_eq(name, "size-up") { return 8 }
+    return -1
+}
+
 # window_cursor(win, shape): the shape of the pointer over the window:
-# "arrow", "hand" or "text".
+# "arrow", "hand", "text", "wait", "move", or for an edge that can be
+# dragged "size-h" (left and right), "size-v" (up and down), "size-down"
+# (along \) and "size-up" (along /).
 proc bi_window_cursor(t, h, st, shape) {
-    rt_win_check(t, h, "window_cursor()")
+    alloc win := rt_win_get(t, h, "window_cursor()")
     if st != T_STR {
         return rt_type_error("window_cursor() expects (window, shape: str)")
     }
-    if rt_str_eq(shape, "arrow") {
-        os_win_cursor(0)
-    } elif rt_str_eq(shape, "hand") {
-        os_win_cursor(1)
-    } elif rt_str_eq(shape, "text") {
-        os_win_cursor(2)
-    } else {
-        return rt_value_error("window_cursor: the shape must be \"arrow\", \"hand\" or \"text\"")
+    alloc kind := rt_win_shape(shape)
+    if kind < 0 {
+        return rt_value_error("window_cursor: the shape must be \"arrow\", \"hand\", \"text\", \"wait\", \"move\", \"size-h\", \"size-v\", \"size-down\" or \"size-up\"")
     }
+    os_win_cursor(win, kind)
     rt_tag := T_NONE
     return 0
 }
@@ -2356,18 +2832,18 @@ proc bi_window_cursor(t, h, st, shape) {
 # clipboard_get(win): the text on the system's clipboard; "" when it
 # holds none.
 proc bi_clipboard_get(t, h) {
-    rt_win_check(t, h, "clipboard_get()")
+    alloc win := rt_win_get(t, h, "clipboard_get()")
     rt_tag := T_STR
-    return os_clip_get()
+    return os_clip_get(win)
 }
 
 # clipboard_set(win, text): put a text on the system's clipboard.
 proc bi_clipboard_set(t, h, tt, text) {
-    rt_win_check(t, h, "clipboard_set()")
+    alloc win := rt_win_get(t, h, "clipboard_set()")
     if tt != T_STR {
         return rt_type_error("clipboard_set() expects (window, text: str)")
     }
-    os_clip_set(text)
+    os_clip_set(win, text)
     rt_tag := T_NONE
     return 0
 }
@@ -2411,14 +2887,12 @@ proc bi_random_bytes(t, n) {
 }
 
 proc bi_window_close(t, h) {
-    rt_win_check(t, h, "window_close()")
-    os_win_close()
-    if rt_win_buf != 0 {
-        rt_free(rt_win_buf, rt_win_buf_size)
-        rt_win_buf := 0
-        rt_win_buf_size := 0
+    alloc win := rt_win_get(t, h, "window_close()")
+    os_win_close(win)
+    if __peek64(win + WIN_BUF) != 0 {
+        rt_free(__peek64(win + WIN_BUF), __peek64(win + WIN_BUF_SIZE))
     }
-    rt_win_on := 0
+    __memset(win, 0, WIN_SYS_KEEP)
     rt_tag := T_NONE
     return 0
 }
@@ -3074,6 +3548,7 @@ proc bi_ffi_call(ft, fn_ptr, st, sig, at, args) {
 
 alloc FFI_CB_MAX := 64
 alloc FFI_CB_STRIDE := 128
+alloc FFI_CB_ABUF := 144
 alloc rt_ffi_cb_table := 0
 alloc rt_ffi_cb_err := 0
 alloc rt_ffi_call_depth := 0
@@ -3140,27 +3615,37 @@ proc rt_ffi_cb_make_err(kind, msg) {
     return rt_buf_finish(b)
 }
 
+# What to call for a callback: the code address, the closure and, if that
+# is a method, the object it takes first (or 0) go to `out_pair`. As in
+# rt_call_prep, but a mistake is a number (not 0) and not an error.
 proc rt_ffi_cb_resolve(tag, v, argc, out_pair) {
-    if tag == T_DICT {
-        alloc k := "__call__"
-        alloc kh := rt_str_hash(k)
-        alloc hops := 0
-        alloc de := 0
-        loop tag == T_DICT {
-            if hops >= 16 {
-                return 2
-            }
-            de := rt_dict_find(v, k, kh)
-            if de == 0 {
+    alloc hops := 0
+    alloc obj := 0
+    loop tag == T_DICT {
+        if hops >= 16 {
+            return 2
+        }
+        alloc de := rt_dict_find(v, "__call__", rt_hash_call)
+        if de == 0 {
+            obj := v
+            v := rt_dict_callee(obj)
+            if v == 0 {
                 return 1
             }
+            tag := T_CLOSURE
+        } else {
             v := __peek64(de + 16)
             tag := __peek64(de + 24)
-            hops := hops + 1
         }
+        hops := hops + 1
     }
+    if tag == T_CLOSURE and obj == 0 and __peek64(v + C_NPARAMS) == BOUND {
+        obj := __peek64(__peek64(v + C_CAPS) + 8)
+        v := __peek64(__peek64(v + C_CAPS + 8) + 8)
+    }
+    __poke64(out_pair + 16, obj)
     if tag == T_CLOSURE {
-        alloc exp := __peek64(v + C_NPARAMS)
+        alloc exp := __peek64(v + C_NPARAMS) - (obj != 0)
         if exp != argc {
             __poke64(out_pair, exp)
             __poke64(out_pair + 8, __peek64(v + C_NAME))
@@ -3196,11 +3681,11 @@ proc bi_ffi_callback(st, sig, ft, fn) {
     if st != T_STR {
         return rt_type_error("ffi_callback() expects (sig: str, fn: callable)")
     }
-    alloc scratch := rt_alloc(64)
-    __memset(scratch, 0, 64)
+    alloc scratch := rt_alloc(72)
+    __memset(scratch, 0, 72)
     alloc parsed := rt_ffi_parse_sig(sig, scratch)
     if parsed < 0 {
-        rt_free(scratch, 64)
+        rt_free(scratch, 72)
         if parsed == -1 { return rt_value_error("ffi_callback: signature must have '<ret>:<args>' format") }
         if parsed == -2 { return rt_value_error("ffi_callback: unknown return type in signature") }
         if parsed == -3 { return rt_value_error("ffi_callback: at most 6 arguments are supported") }
@@ -3212,7 +3697,7 @@ proc bi_ffi_callback(st, sig, ft, fn) {
     if rc != 0 {
         alloc exp := __peek64(scratch + 48)
         alloc nm := __peek64(scratch + 56)
-        rt_free(scratch, 64)
+        rt_free(scratch, 72)
         if rc == 2 { return rt_type_error("ffi_callback: __call__ chain too deep") }
         if rc == 3 { return rt_type_error("ffi_callback: function is not defined") }
         if rc == 4 { return rt_arity_error(nm, exp, argc) }
@@ -3232,7 +3717,7 @@ proc bi_ffi_callback(st, sig, ft, fn) {
         i := i + 1
     }
     if slot < 0 {
-        rt_free(scratch, 64)
+        rt_free(scratch, 72)
         return rt_value_error("ffi_callback: all 64 callback slots are in use")
     }
     alloc addr := __ffi_cb_addr(slot)
@@ -3251,7 +3736,7 @@ proc bi_ffi_callback(st, sig, ft, fn) {
     __poke64(sp + 88, addr)
     __poke64(sp + 96, 0)
     __poke64(sp + 104, 0)
-    rt_free(scratch, 64)
+    rt_free(scratch, 72)
     rt_tag := T_INT
     return addr
 }
@@ -3308,16 +3793,14 @@ proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
     alloc ret_ty := __peek64(sp + 24)
     alloc argc := __peek64(sp + 32)
 
-    # Scratch buffer (128 bytes):
-    #   [0..47]    tags[0..5]
-    #   [48..95]   vals[0..5]
-    #   [96..103]  ret_tag
-    #   [104..119] out_pair (code_addr, closure)
-    alloc abuf := rt_alloc(128)
-    __memset(abuf, 0, 128)
-    alloc rc := rt_ffi_cb_resolve(fn_tag, fn_val, argc, abuf + 104)
+    # Scratch buffer: the arguments' tags and values, seven of each with
+    # the object of a method, then the result's tag, then what
+    # rt_ffi_cb_resolve finds.
+    alloc abuf := rt_alloc(FFI_CB_ABUF)
+    __memset(abuf, 0, FFI_CB_ABUF)
+    alloc rc := rt_ffi_cb_resolve(fn_tag, fn_val, argc, abuf + 120)
     if rc != 0 {
-        rt_free(abuf, 128)
+        rt_free(abuf, FFI_CB_ABUF)
         if rc == 2 {
             rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: __call__ chain too deep"))
         } elif rc == 3 {
@@ -3329,8 +3812,9 @@ proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
         }
         return 0
     }
-    alloc code_addr := __peek64(abuf + 104)
-    alloc closure := __peek64(abuf + 112)
+    alloc code_addr := __peek64(abuf + 120)
+    alloc closure := __peek64(abuf + 128)
+    alloc obj := __peek64(abuf + 136)
 
     # Retain fn and closure locally across callback in case callback frees itself.
     rt_inc(fn_tag, fn_val)
@@ -3338,6 +3822,15 @@ proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
         rt_inc(T_CLOSURE, closure)
     }
 
+    alloc tags := abuf
+    alloc vals := abuf + 56
+    if obj != 0 {
+        rt_inc(T_DICT, obj)
+        __poke64(tags, T_DICT)
+        __poke64(vals, obj)
+        tags := tags + 8
+        vals := vals + 8
+    }
     alloc gp_i := 0
     alloc fp_i := 0
     alloc i := 0
@@ -3354,8 +3847,8 @@ proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
             if aty == FFI_F32 {
                 fraw := __f32_to_f64(fraw & 4294967295)
             }
-            __poke64(abuf + i * 8, T_FLOAT)
-            __poke64(abuf + 48 + i * 8, fraw)
+            __poke64(tags + i * 8, T_FLOAT)
+            __poke64(vals + i * 8, fraw)
         } else {
             alloc graw := 0
             if is_sysv == 0 {
@@ -3366,11 +3859,11 @@ proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
             }
             if aty == FFI_STR {
                 if graw == 0 {
-                    __poke64(abuf + i * 8, T_NONE)
-                    __poke64(abuf + 48 + i * 8, 0)
+                    __poke64(tags + i * 8, T_NONE)
+                    __poke64(vals + i * 8, 0)
                 } else {
-                    __poke64(abuf + i * 8, T_STR)
-                    __poke64(abuf + 48 + i * 8, rt_str_from_c(graw))
+                    __poke64(tags + i * 8, T_STR)
+                    __poke64(vals + i * 8, rt_str_from_c(graw))
                 }
             } else {
                 alloc iv := graw
@@ -3380,16 +3873,16 @@ proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
                 elif aty == FFI_U16 { iv := graw & 65535 }
                 elif aty == FFI_I32 { iv := (graw << 32) >> 32 }
                 elif aty == FFI_U32 { iv := graw & 4294967295 }
-                __poke64(abuf + i * 8, T_INT)
-                __poke64(abuf + 48 + i * 8, iv)
+                __poke64(tags + i * 8, T_INT)
+                __poke64(vals + i * 8, iv)
             }
         }
         i := i + 1
     }
 
-    alloc rv := __ffi_cb_call_omg(code_addr, closure, abuf, abuf + 48, argc, abuf + 96)
-    alloc rt := __peek64(abuf + 96)
-    rt_free(abuf, 128)
+    alloc rv := __ffi_cb_call_omg(code_addr, closure, abuf, abuf + 56, argc + (obj != 0), abuf + 112)
+    alloc rt := __peek64(abuf + 112)
+    rt_free(abuf, FFI_CB_ABUF)
     if closure != 0 {
         rt_drop(T_CLOSURE, closure)
     }
@@ -3567,12 +4060,16 @@ proc rt_bi_init() {
     rt_bi_add("print", bi_print, 1)
     rt_bi_add("getpid", bi_getpid, 0)
     rt_bi_add("platform", bi_platform, 0)
+    rt_bi_add("method_self", bi_method_self, 1)
     rt_bi_add("executable_path", bi_executable_path, 0)
     rt_bi_add("env_get", bi_env_get, 1)
     rt_bi_add("time_ms", bi_time_ms, 0)
     rt_bi_add("sleep_ms", bi_sleep_ms, 1)
     rt_bi_add("fork", bi_fork, 0)
     rt_bi_add("subprocess", bi_subprocess, 1)
+    rt_bi_add("process_start", bi_process_start, 2)
+    rt_bi_add("process_wait", bi_process_wait, 2)
+    rt_bi_add("process_stop", bi_process_stop, 2)
     rt_bi_add("file_open", bi_file_open, 2)
     rt_bi_add("file_read", bi_file_read_1, 1)
     rt_bi_add("file_read", bi_file_read_2, 2)

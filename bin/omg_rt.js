@@ -149,6 +149,13 @@ function _omg_str_cmp(a, b) {
     return i < la ? 1 : (j < lb ? -1 : 0);
 }
 
+// An Int as it is; anything else is a TypeError with this message. For
+// what does not convert its arguments.
+function omg_want_int(v, message) {
+    if (typeof v !== 'bigint') omg_panic('TypeError', message);
+    return v;
+}
+
 function omg_as_int(v) {
     if (typeof v === 'bigint') return v;
     if (typeof v === 'boolean') return v ? 1n : 0n;
@@ -344,6 +351,22 @@ function omg_cell_store(cell, name, v) {
 
 // === to_string + emit ======================================================
 
+// The text of a Float: the fewest digits that read back as the same
+// number, in plain decimal from 0.0001 up to (not including) 10^17, and
+// outside of that with an exponent. JavaScript finds the same digits, but
+// draws the lines elsewhere and spells some of it differently.
+function omg_float_text(v) {
+    if (v !== v) return 'nan';
+    if (v === 0) return Object.is(v, -0) ? '-0.0' : '0.0';
+    const mag = Math.abs(v);
+    if (mag === Infinity) return v < 0 ? '-inf' : 'inf';
+    if (mag >= 1e-4 && mag < 1e17) {
+        const s = v.toString();
+        return s.includes('.') ? s : s + '.0';
+    }
+    return v.toExponential().replace(/e([+-])(\d)$/, 'e$10$2');
+}
+
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
@@ -352,12 +375,7 @@ function omg_to_string(v, seen) {
     if (typeof v === 'string') return v;
     if (typeof v === 'bigint') return v.toString();
     if (typeof v === 'number') {
-        // Match OMG's float printing: integer-valued floats print
-        // with a trailing ".0", scientific for very small/large.
-        if (Number.isFinite(v) && Number.isInteger(v) && Math.abs(v) < 1e16) {
-            return v.toFixed(1);
-        }
-        return v.toString();
+        return omg_float_text(v);
     }
     if (Array.isArray(v)) {
         // `seen` holds the containers on the current path, so a list
@@ -397,6 +415,16 @@ function omg_print(v) {
         omg_panic('TypeError', 'print() expects a string');
     }
     _omg_print_raw(v);
+}
+
+// Writing to a pipe in node returns before the pipe has taken everything,
+// and process.exit throws the rest away. Make a write wait instead, so
+// that a slow reader gets all a program said before it ended.
+if (typeof process !== 'undefined') {
+    for (const stream of [process.stdout, process.stderr]) {
+        const handle = stream && stream._handle;
+        if (handle && typeof handle.setBlocking === 'function') handle.setBlocking(true);
+    }
 }
 
 // === Stack helper for compound emit ========================================
@@ -448,16 +476,17 @@ function omg_mul(a, b) {
 // and the Rust VM. BigInt operands are widened. Use `//` (omg_floor_div)
 // for integer division.
 function omg_div(a, b) {
-    const bd = omg_as_float(b);
+    // Both operands have to be numbers before a zero counts.
+    const ad = omg_as_float(a), bd = omg_as_float(b);
     if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-    return omg_as_float(a) / bd;
+    return ad / bd;
 }
 
 function omg_floor_div(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
-        const bd = omg_as_float(b);
+        const ad = omg_as_float(a), bd = omg_as_float(b);
         if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-        return Math.floor(omg_as_float(a) / bd);
+        return Math.floor(ad / bd);
     }
     const x = omg_as_int(a), y = omg_as_int(b);
     if (y === 0n) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
@@ -468,9 +497,8 @@ function omg_floor_div(a, b) {
 
 function omg_mod(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
-        const bd = omg_as_float(b);
+        const ad = omg_as_float(a), bd = omg_as_float(b);
         if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-        const ad = omg_as_float(a);
         return ad - Math.floor(ad / bd) * bd;
     }
     const x = omg_as_int(a), y = omg_as_int(b);
@@ -514,6 +542,7 @@ function omg_values_equal(a, b) {
     if (typeof a !== typeof b && !(Array.isArray(a) && Array.isArray(b)) && !(a instanceof Map && b instanceof Map)) {
         return false;
     }
+    if (a === b) return true;
     if (Array.isArray(a) && Array.isArray(b)) {
         if (a.length !== b.length) return false;
         for (let i = 0; i < a.length; i++) {
@@ -529,7 +558,9 @@ function omg_values_equal(a, b) {
         }
         return true;
     }
-    return a === b;
+    // The same method of equal objects.
+    return typeof a === 'function' && typeof b === 'function' && a.__omg_method !== undefined &&
+        a.__omg_method === b.__omg_method && omg_values_equal(a.__omg_self, b.__omg_self);
 }
 
 function omg_eq(a, b) { return omg_values_equal(a, b); }
@@ -618,8 +649,7 @@ function omg_index(base, idx) {
     }
     if (base instanceof Map) {
         const key = (typeof idx === 'string') ? idx : omg_to_string(idx);
-        if (!base.has(key)) omg_panic('KeyError', "Key '" + key + "' not found");
-        return base.get(key);
+        return omg_dict_get(base, key);
     }
     // Same wording as the Rust VM.
     omg_panic('TypeError', omg_to_string(base) + ' is not indexable');
@@ -665,8 +695,8 @@ function omg_slice(base, start_v, end_v) {
         omg_panic('TypeError', 'cannot slice value');
     }
 
-    let start = (start_v === null) ? 0 : Number(omg_as_int(start_v));
-    let end   = (end_v   === null) ? n : Number(omg_as_int(end_v));
+    let start = (start_v === null) ? 0 : Number(omg_want_int(start_v, 'slice bounds must be integers'));
+    let end   = (end_v   === null) ? n : Number(omg_want_int(end_v, 'slice bounds must be integers'));
     if (start < 0) start += n;
     if (end   < 0) end   += n;
     if (start < 0) start = 0;
@@ -679,11 +709,55 @@ function omg_slice(base, start_v, end_v) {
     return base.slice(start, end);
 }
 
+// === Classes ===============================================================
+//
+// An instance is a Map with its fields and, under "__class__", its class: a
+// Map whose "__methods__" has every method by name. A method takes the
+// object as its first argument. A field comes before a method of the same
+// name.
+
+// The method `name` of an object, or null.
+function omg_method_of(d, name) {
+    const cls = d.get('__class__');
+    if (!(cls instanceof Map)) return null;
+    const methods = cls.get('__methods__');
+    if (!(methods instanceof Map)) return null;
+    const m = methods.get(name);
+    return (typeof m === 'function') ? m : null;
+}
+
+// The method m of the object d as a value.
+function omg_bind(d, m) {
+    const bound = (...args) => m(d, ...args);
+    bound.__omg_name = m.__omg_name;
+    bound.__omg_self = d;
+    bound.__omg_method = m;
+    return bound;
+}
+
+// method_self(p): the object of a method that was taken from one, or
+// none. Only for call_builtin: the VM asks.
+function omg_method_self(p) {
+    return (typeof p === 'function' && p.__omg_self) || null;
+}
+
+// d[key] for a string key.
+function omg_dict_get(d, key) {
+    const v = d.get(key);
+    if (v !== undefined || d.has(key)) return v;
+    const m = omg_method_of(d, key);
+    if (m !== null) return omg_bind(d, m);
+    omg_panic('KeyError', "Key '" + key + "' not found");
+}
+
+// What `base.name(...)` calls with base as its first argument, or null
+// when it is not a method (then the value of the field is called).
+function omg_find_method(base, name) {
+    return (base instanceof Map && !base.has(name)) ? omg_method_of(base, name) : null;
+}
+
 function omg_attr(base, name) {
-    if (base instanceof Map) {
-        if (!base.has(name)) omg_panic('KeyError', "Key '" + name + "' not found");
-        return base.get(name);
-    }
+    if (base instanceof Map) return omg_dict_get(base, name);
     omg_panic('TypeError', 'cannot read attribute of value');
 }
 
@@ -808,7 +882,10 @@ function omg_pow(a, b) {
         }
         return res;
     }
-    return Math.pow(omg_as_float(a), omg_as_float(b));
+    const x = omg_as_float(a), y = omg_as_float(b);
+    /* C's pow() gives 1 here, JavaScript's gives NaN. */
+    if (x === 1 || (x === -1 && Math.abs(y) === Infinity)) return 1;
+    return Math.pow(x, y);
 }
 function omg_log(v) {
     const x = omg_as_float(v);
@@ -820,12 +897,12 @@ function omg_cos(v) { return Math.cos(omg_as_float(v)); }
 function omg_tan(v) { return Math.tan(omg_as_float(v)); }
 
 function omg_hex(n) {
-    let i = omg_as_int(n);
+    const i = omg_want_int(n, 'hex() expects one integer');
     if (i < 0n) return '-' + (-i).toString(16);
     return i.toString(16);
 }
 function omg_binary(n, w) {
-    const i = omg_as_int(n);
+    const i = omg_want_int(n, 'binary() expects one or two integers');
     if (w === undefined) {
         return i < 0n ? '-' + (-i).toString(2) : i.toString(2);
     }
@@ -833,16 +910,18 @@ function omg_binary(n, w) {
     // `width` and zero-padded — binary(-1, 8) is "11111111" and
     // binary(300, 8) is "00101100". Values are 64-bit, so widths past
     // 64 only add leading zeros.
-    const width = Number(omg_as_int(w));
+    const width = Number(omg_want_int(w, 'binary() expects one or two integers'));
     if (width <= 0) omg_panic('ValueError', 'binary() width must be positive');
     if (width > 4096) omg_panic('ValueError', 'binary() width ' + width + ' is too large (max 4096)');
     return BigInt.asUintN(Math.min(width, 64), i).toString(2).padStart(width, '0');
 }
 
+// freeze(d): a copy of the dict that cannot be changed.
 function omg_freeze(d) {
     if (!(d instanceof Map)) omg_panic('TypeError', 'freeze() expects a dict');
-    d.__omg_frozen = true;
-    return d;
+    const out = new Map(d);
+    out.__omg_frozen = true;
+    return out;
 }
 
 function omg_dict_keys(d) {
@@ -853,13 +932,12 @@ function omg_dict_keys(d) {
 // has_key(d, k) -> bool. Non-throwing key probe; the OMG-on-OMG VM's
 // lookup hot path used to call `try { d[k] }` per access. The key is
 // stringified (matching OMG's d[i] dict-index behaviour for int keys),
-// and non-dict containers cleanly return false so `is_vm_none` /
-// `is_vm_closure` can probe arbitrary values without a try/except
-// wrapper.
+// and non-dict containers cleanly return false, so that any value can
+// be asked without a try/except around it.
 function omg_has_key(d, k) {
     if (!(d instanceof Map)) return false;
     const key_str = (typeof k === 'string') ? k : omg_to_string(k);
-    return d.has(key_str);
+    return d.has(key_str) || omg_method_of(d, key_str) !== null;
 }
 
 function omg_dict_delete(d, k) {
@@ -1058,7 +1136,7 @@ function omg_float_bits(s) {
     return new DataView(buf).getBigInt64(0, true);
 }
 function omg_bits_to_float(i) {
-    const bi = omg_as_int(i);
+    const bi = omg_want_int(i, 'bits_to_float() expects one integer');
     const buf = new ArrayBuffer(8);
     new DataView(buf).setBigInt64(0, bi, true);
     return new DataView(buf).getFloat64(0, true);
@@ -1478,6 +1556,9 @@ const _omg_builtins = {
     pty_close: omg_pty_close,
     pty_resize: omg_pty_resize,
     subprocess: omg_subprocess,
+    process_start: omg_process_start,
+    process_wait: omg_process_wait,
+    process_stop: omg_process_stop,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
     env_get: omg_env_get,
@@ -1516,6 +1597,8 @@ const _omg_builtins = {
     ffi_write: omg_ffi_write,
     ffi_callback: omg_ffi_callback,
     ffi_callback_free: omg_ffi_callback_free,
+    fork: omg_fork,
+    method_self: omg_method_self,
 };
 
 // === Real-time terminal I/O (Node) =======================================
@@ -1572,6 +1655,15 @@ function omg_stdin_read_key() {
 // its turn, and an OMG program is one straight run. These exist so
 // that a program which mentions them still translates; calling one is
 // an error the program can catch.
+function omg_process_start(_argv, _options) {
+    omg_panic('RuntimeError', 'process_start is not supported in the JS runtime');
+}
+function omg_process_wait(_p, _timeout) {
+    omg_panic('RuntimeError', 'process_wait is not supported in the JS runtime');
+}
+function omg_process_stop(_p, _force) {
+    omg_panic('RuntimeError', 'process_stop is not supported in the JS runtime');
+}
 function omg_tcp_listen(_host, _port) {
     omg_panic('RuntimeError', 'tcp_listen is not supported in the JS runtime');
 }
@@ -1713,6 +1805,9 @@ function omg_ffi_write(_ptr, _kind, _offset, _val) {
 function omg_ffi_callback(_sig, _fn) {
     omg_panic('ValueError', 'ffi_callback is not supported in the JS runtime');
 }
+function omg_fork() {
+    omg_panic('RuntimeError', 'fork is not supported in the JS runtime');
+}
 function omg_ffi_callback_free(_ptr) {
     omg_panic('ValueError', 'ffi_callback_free is not supported in the JS runtime');
 }
@@ -1739,9 +1834,17 @@ function omg_call_builtin(name, args) {
     }
     const fn = Object.prototype.hasOwnProperty.call(_omg_builtins, name) ? _omg_builtins[name] : null;
     if (!fn) omg_panic('TypeError', 'unknown builtin: ' + name);
+    // The functions say how many arguments they take; these take one
+    // more when it is given.
+    const spare = _omg_builtins_spare.has(name) ? 1 : 0;
+    const most = fn.length;
+    if (args.length > most || args.length < most - spare) {
+        omg_panic('TypeError', name + '() does not take ' + args.length + ' argument(s)');
+    }
     return fn(...args);
 }
 _omg_builtins.call_builtin = omg_call_builtin;
+const _omg_builtins_spare = new Set(['binary', 'file_read', 'list_pop', 'str_find', 'tcp_write']);
 
 // === Closure helper =======================================================
 
@@ -1768,9 +1871,15 @@ function omg_unwrap_callable(v) {
     let hops = 0;
     while (v instanceof Map) {
         if (hops >= 16) omg_panic('TypeError', '__call__ chain too deep');
-        if (!v.has('__call__')) omg_panic('TypeError', 'cannot call non-function value');
-        v = v.get('__call__');
         hops++;
+        if (v.has('__call__')) {
+            v = v.get('__call__');
+            continue;
+        }
+        // A method of the object, or what makes instances of the class.
+        const m = omg_method_of(v, '__call__') || v.get('__new__');
+        if (typeof m !== 'function') omg_panic('TypeError', 'cannot call non-function value');
+        return omg_bind(v, m);
     }
     return v;
 }
