@@ -19,6 +19,9 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | [`svg.omg`](svg.omg) | Reads and draws SVG |
 | [`path.omg`](path.omg) | Outlines as SVG writes them: curves, strokes, dashes, how long they are, and from there to pixels |
 | [`layer.omg`](layer.omg) | Pictures with colours in fractions and their own see-through parts: gradients, patterns, blurring, mixing |
+| [`gradients.omg`](gradients.omg) | Colours that run into one another: along a line, out from a point, around one |
+| [`shadows.omg`](shadows.omg) | Shadows of boxes, soft or sharp, behind them and into them |
+| [`filters.omg`](filters.omg) | A layer made soft, grey, darker and so on, as CSS has it |
 | [`round.omg`](round.omg) | Boxes with round corners, each in its own way: filled, as a frame, and as a hole for other things |
 | [`colors.omg`](colors.omg) | Colours as CSS writes them |
 | [`png.omg`](png.omg) | Packs a picture into a small PNG file |
