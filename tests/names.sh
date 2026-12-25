@@ -122,9 +122,9 @@ else
 fi
 
 # The end.
-nm_worker=$(ps -o pid= --ppid "$nm_two_pid" | head -n 1)
-nm_worker=$(ps -o pid= --ppid "${nm_worker:-$nm_two_pid}" | head -n 1)
-kill "${nm_worker:-0}" 2> /dev/null
+nm_worker=$(pgrep -P "$nm_two_pid" | head -n 1)
+nm_worker=$(pgrep -P "${nm_worker:-$nm_two_pid}" | head -n 1)
+[ -n "$nm_worker" ] && kill "$nm_worker"
 wait "$nm_two_pid" 2> /dev/null
 assert_eq "when the part that does the work ends, so does the rest" "1 namesd: the part that does the work has ended" \
     "$? $(tail -n 1 "$NM/two/log")"
