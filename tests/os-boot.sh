@@ -43,7 +43,8 @@
 #      without, restart, and go off when somebody presses the power button.
 #  13. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#  14. The test can fail: a kernel that is broken on purpose is reported.
+#  14. An installed disk with two systems starts the right one.
+#  15. The test can fail: a kernel that is broken on purpose is reported.
 #
 # These parts run side by side (OMG_TEST_JOBS), and some of them start several
 # machines at once.
@@ -233,7 +234,7 @@ for osb_p in utest ubad ufiles; do
     osb_add+=(--add "$OSB_W/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/programs" 2>&1)
-assert_contains "and with more programs on it" "18 files" "$osb_build"
+assert_contains "and with more programs on it" "20 files" "$osb_build"
 
 # With programs that use the whole terminal, for the machine of osb_terminal.
 osb_add=()
@@ -243,7 +244,7 @@ for osb_p in tests/fixtures/os/uterm.omg tools/nano.omg examples/games/tetris.om
     osb_add+=(--add "$OSB_W/$osb_name")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/terminal" 2>&1)
-assert_contains "and with full-screen programs on it" "18 files" "$osb_build"
+assert_contains "and with full-screen programs on it" "20 files" "$osb_build"
 
 # With programs that start programs, for the machine of osb_spawn. Two are in
 # raw mode and can make any system call. That mode has no import, so what they
@@ -268,13 +269,13 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((29 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((31 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/uinit.omg" "$OSB_W/uinit" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/uinit=bin/init" "$OSB_W/first" 2>&1)
-assert_contains "and with a first program on it" "16 files" "$osb_build"
+assert_contains "and with a first program on it" "18 files" "$osb_build"
 
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
@@ -1440,7 +1441,7 @@ for osb_p in umounts ublock; do
     osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "18 files" "$osb_build"
+assert_contains "an image with programs for that" "20 files" "$osb_build"
 
 # osb_fsck <image> <MiB where it starts> <MiB>: what fsck.fat says about a
 # partition, without its version and the line that counts the files.
@@ -1670,6 +1671,127 @@ tr -d '\r' < "$OSB_LOG" | grep -q 'OMG OS is installed'
 assert_eq "the power goes before it is ready" "1" "$?"
 assert_eq "and then no computer starts from half of it" "0 0" \
     "$(head -c 1048576 "$osb_d/new.img" | tr -d '\0' | wc -c) $(tail -c 1048576 "$osb_d/new.img" | tr -d '\0' | wc -c)"
+}
+
+# === Two systems on a disk ==================================================
+# osb_choose <bios or uefi> <name> [word...]: a disk with a system in both of its
+# slots, changed by the words, is started until something says which of them runs.
+# Leaves "<name>: <system and seconds on trial>, <the record after that>".
+#
+#   0=5,1,2,0,0,40    the first copy of the record: its number, the slot that works,
+#   1=...             the one to be tried, tried, failed, seconds. The second copy
+#   hurt0 hurt1       a copy with one bit that is wrong
+#   empty1 empty2     nothing is in that slot
+#   nowrite           the record cannot be written
+#   noread            the kernel in slot 2 cannot be read
+#   menu              somebody holds a key, and then chooses 2
+osb_choose() {
+    local how="$1" name="$2" word d file="disk" i
+    shift 2
+    d="$OSB_W/choose/$how-$name"
+    mkdir -p "$d"
+    cp --sparse=always "$OSB_W/choose/disk.img" "$d/disk.img"
+    for word in "$@"; do
+        case "$word" in
+            [01]=*) "$OSB_W/record" new "$d/record" $(printf '%s' "${word#*=}" | tr , ' ')
+                osb_sector "$d" "$d/record" $((16 + 16 * ${word%%=*})) ;;
+            hurt?) dd if="$d/disk.img" of="$d/record" bs=512 skip=$((2064 + 16 * ${word#hurt})) count=1 status=none
+                printf '\001' | dd of="$d/record" bs=1 seek=100 conv=notrunc status=none
+                osb_sector "$d" "$d/record" $((16 + 16 * ${word#hurt})) ;;
+            empty?) osb_sector "$d" /dev/zero $((16384 * ${word#empty}))
+                osb_sector "$d" /dev/zero $((16384 * ${word#empty} + 4096)) ;;
+            nowrite) file="broken"
+                printf '[inject-error]\nevent = "write_aio"\niotype = "write"\nerrno = "5"\nsector = "%s"\n' 2064 2080 > "$d/broken" ;;
+            noread) file="broken"
+                printf '[inject-error]\nevent = "read_aio"\nerrno = "5"\nsector = "%s"\n' 34916 39012 > "$d/broken" ;;
+        esac
+    done
+    set -- -M q35
+    [ "$how" = bios ] || set -- "$@" -bios "$osb_ovmf"
+    if [ "$file" = broken ]; then
+        set -- "$@" -drive "if=none,id=os,format=raw,rerror=report,werror=report,file.driver=blkdebug,file.config=$d/broken,file.image.filename=$d/disk.img"
+    else
+        set -- "$@" -drive "if=none,id=os,format=raw,file=$d/disk.img"
+    fi
+    osb_start "choose-$how-$name" - "$@" -device ide-hd,drive=os,bus=ide.0
+    if [ "$word" = menu ]; then
+        for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+            grep -q '^Press 1 or 2' "$OSB_LOG" && break
+            osb_monitor "sendkey spc 20"
+            sleep 0.1
+        done
+        sleep 0.3
+        osb_monitor "sendkey 2 20"
+    fi
+    osb_until '^\[OMG-OS\] This is system \|^\[BOOT\] FATAL: there is no system'
+    osb_stop
+    printf '%s: %s, %s\n' "$name" \
+        "$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[OMG-OS\] This is system \([12]\)$/\1/p; s/^\[OMG-OS\] This is system \([12]\), on trial for \([0-9]*\) .*/\1 \2/p; s/^\[BOOT\] FATAL: there is no system.*/none/p' | head -n 1)" \
+        "$("$OSB_W/record" show "$d/disk.img")" > "$OSB_W/choose/$how-$name.res"
+    rm -rf "$d"
+}
+
+# osb_until <pattern> [count]: osb_wait, where a panic or a fatal error is part of it.
+osb_until() {
+    local i
+    for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+        [ "$(grep -c -- "$1" "$OSB_LOG")" -ge "${2:-1}" ] && return 0
+        kill -0 "$OSB_PID" 2>/dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+
+osb_sector() {
+    dd if="$2" of="$1/disk.img" bs=512 seek=$((2048 + $3)) count=1 conv=notrunc status=none
+}
+
+osb_part_choose() {
+section "OMG-OS: which of two systems is started"
+"$OMG_NATIVE" --build tools/os/install/install.omg "$OSB_W/install-tool" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
+mkdir -p "$OSB_W/choose"
+"$OSB_W/install-tool" --from "$osb_img" --image "$OSB_W/choose/disk.img" --size 160M >/dev/null 2>&1
+assert_eq "a disk is made" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/disk.img")"
+# The same in slot 2, and no record.
+dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/disk.img" bs=1M skip=9 seek=17 count=8 conv=notrunc status=none
+osb_sector "$OSB_W/choose" /dev/zero 16
+osb_sector "$OSB_W/choose" /dev/zero 32
+
+# The chooser for a BIOS and the one for UEFI have to come to the same conclusions.
+cat > "$OSB_W/choose/table" <<'EOS'
+first; 1, 1 0 0 0 0; 0=5,1,0,0,0,0 1=4,2,0,0,0,0
+second; 2, 2 0 0 0 0; 0=4,1,0,0,0,0 1=5,2,0,0,0,0
+hurt; 2, 2 0 0 0 0; 0=6,1,0,0,0,0 1=5,2,0,0,0,0 hurt0
+norecord; 1, no record; 0=6,2,0,0,0,0 1=5,2,0,0,0,0 hurt0 hurt1
+trial; 2 40, 1 2 1 0 40; 0=5,1,2,0,0,40 1=4,1,0,0,0,0
+trial1; 1 65535, 2 1 1 0 65535; 0=4,2,0,0,0,0 1=5,2,1,0,0,65535
+tried; 1, 1 0 0 2 40; 0=5,1,2,1,0,40 1=4,1,2,0,0,40
+notthere; 1, 1 2 1 0 40; 0=5,1,2,0,0,40 empty2
+gone; 1, 2 0 0 0 0; 0=5,2,0,0,0,0 empty2
+nowrite; 1, 1 2 0 0 40; 0=5,1,2,0,0,40 nowrite
+nothing; none, 1 0 0 0 0; 0=5,1,0,0,0,0 empty1 empty2
+noread; 1, *; 0=5,1,2,0,0,40 noread
+menu; 2, 1 2 0 0 40; 0=5,1,2,0,0,40 menu
+EOS
+for osb_how in bios ${osb_ovmf:+uefi}; do
+    for osb_half in 0 1; do
+        awk -v half="$osb_half" 'NR % 2 == half' "$OSB_W/choose/table" > "$OSB_W/choose/$osb_half"
+        while IFS=';' read -r osb_name _ osb_words <&3; do
+            osb_choose "$osb_how" "$osb_name" $osb_words
+        done 3< "$OSB_W/choose/$osb_half" &
+    done
+    wait
+    while IFS=';' read -r osb_name osb_want _; do
+        osb_got=$(cat "$OSB_W/choose/$osb_how-$osb_name.res" 2>&1)
+        # The star of `noread` stands for anything.
+        if [[ "$osb_got" == "$osb_name:"$osb_want ]]; then
+            pass "$osb_how, $osb_got"
+        else
+            fail "$osb_how, $osb_name:$osb_want" "$osb_got $(osb_tail "$OSB_W/choose-$osb_how-$osb_name.log")"
+        fi
+    done < "$OSB_W/choose/table"
+done
 }
 
 # === A disk with a GPT ======================================================
@@ -2054,7 +2176,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi

@@ -110,7 +110,7 @@ osi_check "installer: installed" "and says that the disk may be erased"
 osi_quit
 
 assert_contains "nothing is wrong with the new disk" "0 problems" "$("$OSI_W/image" check "$OSI_W/new.img" 2>&1)"
-assert_eq "nothing of Ada's is on it, nor a password" "bin/ etc/ usr/ hostname localtime timezone" \
+assert_eq "nothing of Ada's is on it, nor a password" "bin -> /system/now/bin etc/ system/ usr -> /system/now/usr hostname localtime timezone" \
     "$({ "$OSI_W/image" ls "$OSI_W/new.img"; "$OSI_W/image" ls "$OSI_W/new.img" /etc; } | sed 's/  .*//' | tr '\n' ' ' | sed 's/ $//')"
 "$OSI_W/image" get "$OSI_W/new.img" etc/hostname "$OSI_W/hostname" > /dev/null 2>&1
 assert_eq "the new computer has its name" "attic" "$(cat "$OSI_W/hostname" 2> /dev/null)"

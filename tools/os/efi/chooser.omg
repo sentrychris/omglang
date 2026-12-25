@@ -1,0 +1,324 @@
+# tools/os/efi/chooser.omg
+#
+# \EFI\BOOT\BOOTX64.EFI of an installed disk. There are two copies of the system on
+# it, its slots 1 and 2, and this starts one of them
+# (docs/adr/0012-updates-that-can-be-undone.md). No update changes this file, or
+# anything else in the partition that the firmware reads.
+#
+# The one for a BIOS is build_chooser in build_os.omg, where the record that both
+# read is described. They have to come to the same conclusions from it.
+#
+# The slots are in the partition in front of the one with this file, which is where a
+# BIOS starts from. In the second half of a slot is what UEFI starts: loader.omg with
+# the kernel. The firmware loads it from memory.
+
+alloc BLOCK_LOW        := 0x11D26459964E5B21    # EFI_BLOCK_IO_PROTOCOL
+alloc BLOCK_HIGH       := 0x3B7269C9A000398E
+alloc BIO_MEDIA        := 8             # offsets in it
+alloc BIO_READ         := 24
+alloc BIO_WRITE        := 32
+alloc BIO_FLUSH        := 40
+alloc BM_ID            := 0             # and in what it says about the disk
+alloc BM_BLOCK         := 12
+alloc ST_CONIN         := 48
+alloc IN_KEY           := 8             # in the text input protocol
+
+alloc PART_SECTORS     := 65_536        # as in install/engine.omg
+alloc SLOT_SECTORS     := 16_384
+alloc SLOT_EFI         := 4_096         # from there on is what we start
+alloc EFI_MOST         := 2_097_152
+alloc PIECE            := 256           # sectors read at once
+alloc PE_SIZE          := 0xD0          # where build_efi_file puts the size of the file
+
+alloc REC_SERIAL       := 12            # build_chooser says what is what
+alloc REC_WORKS        := 16
+alloc REC_TRY          := 17
+alloc REC_TRIED        := 18
+alloc REC_FAILED       := 19
+alloc REC_WAIT         := 20
+alloc REC_NAMES        := 32
+alloc REC_NAME         := 24
+alloc REC_SUM          := 508
+
+alloc c_disk           := 0             # the protocol to read the whole disk with
+alloc c_first          := 0             # where the partition with the slots begins
+alloc c_mem            := 0             # three sectors: the copies, and one read back
+alloc c_keys           := 0             # the firmware's text input
+alloc c_from           := 0             # the handle that this file was read from
+
+# === The Disk ===============================================================
+
+# The disk that the partition with this file is on, whole. Its device path is the
+# part of ours in front of the partition.
+proc find_disk() {
+    alloc loaded := loaded_image(e_image)
+    if loaded == 0 {
+        return 0
+    }
+    c_from := __peek64(loaded + LI_DEVICE)
+    alloc path := device_path(c_from)
+    alloc node := partition_node(path)
+    if node == 0 or node - path > 2048 {
+        return 0
+    }
+    c_first := __peek64(node + HD_START) - PART_SECTORS
+    alloc copy := c_mem + 2048
+    __memcpy(copy, path, node - path)
+    __poke32(copy + (node - path), 0x0004FF7F)              # the end of a path
+    alloc guid := e_out + 32
+    __poke64(guid, BLOCK_LOW)
+    __poke64(guid + 8, BLOCK_HIGH)
+    __poke64(e_out, copy)
+    if __wincall3(__peek64(e_boot + BS_LOCATE_PATH), guid, e_out, e_out + 8) != 0 {
+        return 0
+    }
+    if __peek8(__peek64(e_out)) != 0x7F {
+        return 0
+    }
+    c_disk := interface_of(__peek64(e_out + 8), BLOCK_LOW, BLOCK_HIGH)
+    if c_disk == 0 {
+        return 0
+    }
+    return __peek32(__peek64(c_disk + BIO_MEDIA) + BM_BLOCK) == 512
+}
+
+# Read or write (BIO_READ, BIO_WRITE) sectors, counted from the beginning of the
+# partition. Returns 1 when that worked.
+proc move(how, sector, count, at) {
+    alloc id := __peek32(__peek64(c_disk + BIO_MEDIA) + BM_ID)
+    return __wincall5(__peek64(c_disk + how), c_disk, id, c_first + sector, count * 512, at) == 0
+}
+
+# === The Record =============================================================
+
+proc crc32(p, n) {
+    alloc c := 0xFFFFFFFF
+    alloc i := 0
+    loop i < n {
+        c := c ^ __peek8(p + i)
+        alloc k := 0
+        loop k < 8 {
+            if (c & 1) != 0 {
+                c := (c >> 1) ^ 0xEDB88320
+            } else {
+                c := c >> 1
+            }
+            k += 1
+        }
+        i += 1
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+proc copy_at(i) {
+    if i == 0 {
+        return 16
+    }
+    return 32
+}
+
+proc is_record(r) {
+    if __peek64(r) != 0x53544F4C53474D4F or __peek32(r + 8) != 1 {      # "OMGSLOTS"
+        return 0
+    }
+    return __peek32(r + REC_SUM) == crc32(r, REC_SUM)
+}
+
+# The one of the two copies that counts, or 0.
+proc find_record() {
+    alloc best := 0
+    alloc i := 0
+    loop i < 2 {
+        alloc r := c_mem + i * 512
+        if move(BIO_READ, copy_at(i), 1, r) != 0 and is_record(r) != 0 {
+            if best == 0 {
+                best := r
+            } elif __peek32(r + REC_SERIAL) > __peek32(best + REC_SERIAL) {
+                best := r
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+# Write the record over the older copy. Returns 1 when it is on the disk.
+proc save(r) {
+    alloc sector := copy_at(r == c_mem)
+    __poke32(r + REC_SERIAL, __peek32(r + REC_SERIAL) + 1)
+    __poke32(r + REC_SUM, crc32(r, REC_SUM))
+    if move(BIO_WRITE, sector, 1, r) == 0 {
+        return 0
+    }
+    if __wincall1(__peek64(c_disk + BIO_FLUSH), c_disk) != 0 {
+        return 0
+    }
+    alloc back := c_mem + 1024
+    __memset(back, 0, 512)
+    return move(BIO_READ, sector, 1, back) != 0 and __memcmp(back, r, 512) == 0
+}
+
+# === Starting One ===========================================================
+
+# Returns only when that did not work.
+proc start(slot, trial) {
+    alloc at := slot * SLOT_SECTORS + SLOT_EFI
+    alloc head := c_mem + 1024
+    if move(BIO_READ, at, 1, head) == 0 {
+        return 0
+    }
+    alloc size := __peek32(head + PE_SIZE)
+    if __peek16(head) != 0x5A4D or __peek32(head + 0x3C) != 0x80 or size < 4096 or size > EFI_MOST {
+        return 0
+    }
+    alloc file := alloc_low(size)
+    if file == 0 {
+        return 0
+    }
+    alloc sectors := __lsr(size + 511, 9)
+    alloc done := 0
+    loop done < sectors {
+        alloc n := sectors - done
+        if n > PIECE {
+            n := PIECE
+        }
+        if move(BIO_READ, at + done, n, file + done * 512) == 0 {
+            return 0
+        }
+        done += n
+    }
+    __poke64(e_out, 0)
+    if __wincall6(__peek64(e_boot + BS_LOAD), 0, e_image, device_path(c_from), file, size, e_out) != 0 {
+        return 0
+    }
+    alloc child := __peek64(e_out)
+    alloc loaded := loaded_image(child)
+    if loaded == 0 {
+        return 0
+    }
+    # It comes from memory, but has to find the disk again.
+    __poke64(loaded + LI_DEVICE, c_from)
+    alloc said := c_mem + 1536
+    __poke64(said, SAID_MAGIC)
+    __poke16(said + SAID_SLOT, slot)
+    __poke16(said + SAID_TRIAL, trial)
+    __poke64(loaded + LI_OPTIONS, said)
+    __poke32(loaded + LI_OPTIONS_SIZE, SAID_SIZE)
+    say("[BOOT] Starting system ")
+    say_dec(slot)
+    say_nl()
+    __wincall3(__peek64(e_boot + BS_START), child, 0, 0)
+    return 0
+}
+
+# Start a slot that is known to work, or else the other one.
+proc start_either(slot) {
+    start(slot, 0)
+    say("[BOOT] This system cannot be started")
+    say_nl()
+    start(3 - slot, 0)
+    return give_up("there is no system to start")
+}
+
+# === Asking =================================================================
+
+# The key that has been pressed, or 0.
+proc key() {
+    __poke64(e_out, 0)
+    if c_keys == 0 {
+        return 0
+    }
+    if __wincall2(__peek64(c_keys + IN_KEY), c_keys, e_out) != 0 {
+        return 0
+    }
+    return __peek16(e_out + 2)
+}
+
+# Whether a key is held down: looked at for a fifth of a second.
+proc key_held() {
+    alloc tries := 20
+    loop tries > 0 {
+        if key() != 0 {
+            return 1
+        }
+        __wincall1(__peek64(e_boot + BS_STALL), 10_000)
+        tries -= 1
+    }
+    return 0
+}
+
+proc say_name(r, slot) {
+    say("  ")
+    say_dec(slot)
+    say("  ")
+    alloc p := r + REC_NAMES + (slot - 1) * REC_NAME
+    alloc end := p + REC_NAME - 1
+    loop p < end and __peek8(p) != 0 {
+        say_char(__peek8(p))
+        p += 1
+    }
+    return say_nl()
+}
+
+# What is in the two slots, and a key for each. Returns the slot.
+proc menu(r) {
+    say_nl()
+    say("Press 1 or 2 to start this system once:")
+    say_nl()
+    say_name(r, 1)
+    say_name(r, 2)
+    loop 1 {
+        alloc k := key()
+        if k == 49 or k == 50 {
+            return k - 48
+        }
+        __wincall1(__peek64(e_boot + BS_STALL), 10_000)
+    }
+    return 0
+}
+
+# === Choosing ===============================================================
+
+proc efi_main() {
+    alloc frame := __rbp()
+    start_up(frame)
+    c_keys := __peek64(__peek64(frame + EF_SYSTAB) + ST_CONIN)
+    c_mem := alloc_low(8192)
+    if c_mem == 0 {
+        give_up("no memory below 4 GiB")
+    }
+    if find_disk() == 0 {
+        give_up("this is not the disk of an installed system")
+    }
+    alloc r := find_record()
+    if r == 0 {
+        say("[BOOT] Nothing says which system works")
+        say_nl()
+        start_either(1)
+    }
+    if key_held() != 0 {
+        start_either(menu(r))
+    }
+    alloc tried := __peek8(r + REC_TRY)
+    if tried != 0 and __peek8(r + REC_TRIED) == 0 {
+        # Write down that it has been tried, first of all. Where that cannot be
+        # written it is not tried, or it would be tried for ever.
+        __poke8(r + REC_TRIED, 1)
+        if save(r) != 0 {
+            say("[BOOT] A new system is tried")
+            say_nl()
+            start(tried, __peek16(r + REC_WAIT))
+            say("[BOOT] This system cannot be started")
+            say_nl()
+        }
+    } elif tried != 0 {
+        # It was tried, and has not said since that it works.
+        say("[BOOT] The new system did not prove itself: back to the one before")
+        say_nl()
+        __poke8(r + REC_FAILED, tried)
+        __poke8(r + REC_TRY, 0)
+        __poke8(r + REC_TRIED, 0)
+        save(r)
+    }
+    return start_either(__peek8(r + REC_WORKS))
+}

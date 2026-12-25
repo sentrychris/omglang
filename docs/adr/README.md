@@ -17,6 +17,7 @@ replaced it.
 | [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 | [9](0009-an-installed-disk.md) | An installed disk has a GPT, two ways to start, and one OMGFS | accepted; built |
 | [10](0010-users-and-logging-in.md) | Users, passwords and logging in | accepted; built |
+| [12](0012-updates-that-can-be-undone.md) | Two systems on a disk; an update is tried once and has to prove itself | accepted; built |
 | [13](0013-optional-types.md) | Types may be written, and what is written holds | accepted; built |
 | [14](0014-revoked-certificates.md) | The browser looks for revoked certificates on the authorities' lists | accepted; built |
 | [16](0016-workers-are-copies.md) | Work on several processors is done by copies of the program | accepted; built |

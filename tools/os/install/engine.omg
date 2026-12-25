@@ -2,15 +2,19 @@
 
 # tools/os/install/engine.omg
 #
-# Puts OMG OS on a disk. Asks nothing and prints nothing: install.omg does that.
+# Puts OMG OS on a disk, or repairs the one that is on it. Asks nothing and prints
+# nothing: install.omg does that.
 #
 # A disk that OMG OS starts from by itself has a GPT with three partitions
 # (docs/adr/0009-an-installed-disk.md):
 #
-#   1  for a BIOS     8 MiB, stage 2 and the kernel at its beginning. The other half
-#                     is for a second kernel.
+#   1  the start      32 MiB, with room for two kernels: ../update/slots.omg
 #   2  for UEFI       64 MiB, a FAT32 with /EFI/BOOT/BOOTX64.EFI
 #   3  the files      the rest, OMGFS
+#
+# The files of the system are in /system/1, and an update goes to /system/2
+# (docs/adr/0012-updates-that-can-be-undone.md). /bin and /usr are links to the
+# one of the two that was started, which the kernel calls /system/now.
 #
 # The first sector has stage 1, which knows where partition 1 is. That sector and
 # the table are written last, so a computer that is switched off half way through
@@ -18,24 +22,26 @@
 
 import "table.omg" as table
 import "fat32.omg" as fat32
+import "look.omg" as look
 import "../omgfs.omg" as fs
+import "../update/release.omg" as release
+import "../update/slots.omg" as slots
 import "../../lib/zones.omg" as zones
 import "../../lib/clock.omg" as clock
 
 alloc SECTOR := 512
 alloc MIB := 1_048_576
 alloc BIOS_FIRST := 2048
-alloc BIOS_COUNT := 16_384
-alloc EFI_FIRST := BIOS_FIRST + BIOS_COUNT
+alloc EFI_FIRST := BIOS_FIRST + slots.COUNT
 alloc EFI_COUNT := 131_072
 alloc FILES_FIRST := EFI_FIRST + EFI_COUNT
 alloc FILES_MOST := 1 << 32             # sectors, 2 TiB: the kernel keeps 64 MiB in memory for that
 alloc SPARE := 32 * MIB                 # room for the first files of the person
+alloc EFI_WHEN := 1_798_156_800         # what the files in the partition for UEFI are dated
 
 alloc STAGE1_NEXT := 432                # as in build_os.omg
 alloc STAGE1_MAX := 440
-alloc BIOS_FILE := "/usr/lib/boot/bios.bin"
-alloc EFI_FILE := "/usr/lib/boot/bootx64.efi"
+alloc BOOT_DIR := "/usr/lib/boot/"
 
 # --- the system to install ----------------------------------------------------------
 
@@ -44,6 +50,7 @@ alloc EFI_FILE := "/usr/lib/boot/bootx64.efi"
 # The directories that are the system's are copied, and nothing that belongs to a
 # machine or a person.
 alloc PARTS := ["/bin", "/usr"]
+alloc NOW := "/system/now"              # in it are those of the system that was started
 
 # The one that is running, or that is in the directory `root`.
 proc system_here(root) {
@@ -51,7 +58,8 @@ proc system_here(root) {
     alloc todo := PARTS[:]
     loop length(todo) > 0 {
         alloc path := list_pop(todo)
-        alloc info := file_info(root + path, false)
+        # The two themselves are links on an installed disk.
+        alloc info := file_info(root + path, path in PARTS)
         if info == none { continue }
         if info.kind == "link" {
             append(files, {path: path, size: 0, link: link_target(root + path)})
@@ -72,15 +80,23 @@ proc system_here(root) {
     }
 }
 
-# The one in a disk image as build_os.omg makes it.
+# The one in a disk image: as build_os.omg makes it, or of an installed disk, and then
+# the one of its two systems that works.
 proc system_in(disk) {
     alloc found := [p for p in table.read(disk).parts if disk.read(p.first * SECTOR, 7) == string_bytes("OMGFS02")]
     if length(found) == 0 { panic("there is no OMG OS in it") }
     alloc v := fs.open(disk, found[0].first * SECTOR)
+    alloc top := ""
+    if fs.find(v, "/system") >= 0 {
+        alloc rec := slots.read(disk, BIOS_FIRST * SECTOR)
+        top := home(rec == none ? 1 : rec.works)
+    }
     alloc files := []
     for i in 1..v.entries {
         if fs.kind(v, i) != fs.FILE and fs.kind(v, i) != fs.LINK { continue }
         alloc path := fs.full_path(v, i)
+        if path[:length(top)] != top { continue }
+        path := path[length(top):]
         for part in PARTS {
             if path[:length(part) + 1] != part + "/" { continue }
             if fs.kind(v, i) == fs.LINK {
@@ -189,10 +205,10 @@ proc settings(name, zone) {
 
 # --- installing ---------------------------------------------------------------------
 
-# How many bytes a disk has to have for this system.
+# How many bytes a disk has to have for this system, and later the next one.
 proc room_needed(system) {
     # The table of a small OMGFS takes a 64th of it.
-    alloc files := (total(system, fs.BLOCK) + SPARE) * 64 // 62 + MIB
+    alloc files := (2 * total(system, fs.BLOCK) + SPARE) * 64 // 62 + MIB
     return FILES_FIRST * SECTOR + files + MIB
 }
 
@@ -203,17 +219,28 @@ proc disk_fault(disk, system) {
     return ""
 }
 
-# The two files that a disk starts from, {bios, efi}, or an error when this system
-# has none. Ask before anything is erased.
+# The files that a disk starts from, or an error when this system has none: `bios` and
+# `efi` for a slot, and `choose_bios` and `choose_efi`, which choose one of the slots.
+# Ask before anything is erased.
 proc boot_files(system) {
-    alloc bios := whole(system, BIOS_FILE)
-    alloc efi := whole(system, EFI_FILE)
-    if length(bios) < 17 * SECTOR or length(bios) > SECTOR + BIOS_COUNT * SECTOR // 2 or bios[510] != 0x55 or bios[511] != 0xAA {
-        panic(f"{BIOS_FILE} is damaged")
+    alloc f := {
+        bios: whole(system, BOOT_DIR + "bios.bin"), efi: whole(system, BOOT_DIR + "bootx64.efi"),
+        choose_bios: whole(system, BOOT_DIR + "choose.bin"), choose_efi: whole(system, BOOT_DIR + "choose.efi")
     }
-    if fs.get64(bios, STAGE1_NEXT) != 1 { panic(f"{BIOS_FILE} is not what it should be") }
-    if length(efi) < 1024 or efi[0] != 77 or efi[1] != 90 { panic(f"{EFI_FILE} is damaged") }
-    return {bios: bios, efi: efi}
+    alloc wrong := slots.fault(f.bios, f.efi)
+    if wrong != "" { panic(BOOT_DIR + wrong) }
+    if fs.get64(f.bios, STAGE1_NEXT) != 1 { panic(BOOT_DIR + "bios.bin is not what it should be") }
+    if length(f.choose_bios) != 8 * SECTOR { panic(BOOT_DIR + "choose.bin is damaged") }
+    if length(f.choose_efi) < 1024 or f.choose_efi[0] != 77 { panic(BOOT_DIR + "choose.efi is damaged") }
+    return f
+}
+
+# What the system says about itself, {name, when}.
+proc release_of(system) {
+    for file in system.files {
+        if file.path == release.FILE { return release.of(bytes_to_string(whole(system, file.path))) }
+    }
+    return release.of("")
 }
 
 # Put `system` on the disk. `more` are further files, a dict of paths and bytes. The
@@ -226,7 +253,6 @@ proc install(disk, system, more, when, say) {
     if fault != "" { panic(fault) }
     alloc sectors := disk.size // SECTOR
     alloc boot := boot_files(system)
-    alloc bios := boot.bios
     alloc all := total(system, 1)
 
     # First of all what is there now, both tables of it.
@@ -241,20 +267,61 @@ proc install(disk, system, more, when, say) {
         disk.write(at, b)
         append(written, [at, b])
     }
-    write(BIOS_FIRST * SECTOR, bios[SECTOR:])
-    fat32.make({write: write}, EFI_FIRST, EFI_COUNT, "EFI", {"/EFI/BOOT/BOOTX64.EFI": boot.efi}, when)
+    alloc start := BIOS_FIRST * SECTOR
+    write(start, boot.choose_bios)
+    slots.write_both(disk, start, slots.fresh(1, release_of(system).name))
+    slots.fill(disk, start, 1, boot.bios, boot.efi)
+    for [at, b] in _efi_partition(boot, random_bytes(4)) { write(at, b) }
 
-    alloc room := (sectors - FILES_FIRST - table.BACK) // 2048 * 2048
-    if room > FILES_MOST { room := FILES_MOST }
-    alloc v := fs.format(disk, FILES_FIRST * SECTOR, room * SECTOR // fs.BLOCK, when)
+    alloc v := fs.format(disk, FILES_FIRST * SECTOR, room(sectors) * SECTOR // fs.BLOCK, when)
+    _links(v, when)
+    _copy_all(v, system, home(1), when, all, say)
+    for path, content in more { fs.write(v, path, content, when) }
+    fs.commit(v)
+
+    # A bad disk is found now, and not some day.
+    _compare(disk, system, home(1), more, all, say)
+    _compare_all(disk, written)
+
+    # Now, and not before, it is a disk that something starts from.
+    alloc tables := _tables(sectors, boot)
+    for [at, b] in tables { disk.write(at, b) }
+    _compare_all(disk, tables)
+    say("Done", all, all)
+    return none
+}
+
+# Where slot n has its files.
+proc home(slot) { return f"/system/{slot}" }
+
+# Sectors for the files on a disk of `sectors`.
+proc room(sectors) {
+    alloc n := (sectors - FILES_FIRST - table.BACK) // 2048 * 2048
+    return n > FILES_MOST ? FILES_MOST : n
+}
+
+# /bin and /usr are those of the system that was started.
+proc _links(v, when) {
+    for part in PARTS {
+        alloc there := fs.find(v, part)
+        if there >= 0 {
+            if fs.kind(v, there) == fs.LINK and fs.target(v, there) == NOW + part { continue }
+            panic(f"{part} is not what it should be")
+        }
+        fs.link(v, part, NOW + part, when)
+    }
+    return none
+}
+
+proc _copy_all(v, system, to, when, all, say) {
     alloc done := 0
     for file in system.files {
         if "link" in file {
-            fs.link(v, file.path, file.link, when)
+            fs.link(v, to + file.path, file.link, when)
             continue
         }
         alloc f := system.open(file)
-        fs.write_from(v, file.path, file.size, file.mode & 0o777, when, proc(n) {
+        fs.write_from(v, to + file.path, file.size, file.mode & 0o777, when, proc(n) {
             alloc b := f.next(n)
             if length(b) != n { panic(f"{file.path} changed or cannot be read") }
             done += n
@@ -263,29 +330,154 @@ proc install(disk, system, more, when, say) {
         })
         f.close()
     }
-    for path, content in more { fs.write(v, path, content, when) }
-    fs.commit(v)
+    return none
+}
 
-    # A bad disk is found now, and not some day.
-    _compare(disk, system, more, all, say)
-    _compare_all(disk, written)
+# The partition for UEFI, as a list of [place, bytes]. It is always the same for the
+# same chooser and number, so repair() can tell whether it is in order.
+proc _efi_partition(boot, number) {
+    alloc out := []
+    fat32.make({write: proc(at, b) { append(out, [at, b]) }}, EFI_FIRST, EFI_COUNT, "EFI",
+        {"/EFI/BOOT/BOOTX64.EFI": boot.choose_efi}, EFI_WHEN, number)
+    return out
+}
 
-    # Now, and not before, it is a disk that something starts from.
+# The first sector and the tables, those at the end of the disk first.
+proc _tables(sectors, boot) {
     alloc made := table.make(sectors, [
-        {type: table.BIOS_BOOT, name: "OMG OS boot", first: BIOS_FIRST, count: BIOS_COUNT},
+        {type: table.BIOS_BOOT, name: "OMG OS boot", first: BIOS_FIRST, count: slots.COUNT},
         {type: table.EFI_SYSTEM, name: "EFI system", first: EFI_FIRST, count: EFI_COUNT},
-        {type: table.OMG_OS, name: "OMG OS", first: FILES_FIRST, count: room},
+        {type: table.OMG_OS, name: "OMG OS", first: FILES_FIRST, count: room(sectors)},
     ])
-    bytes_copy(bios, 0, made.front, 0, STAGE1_MAX)
-    fs.put64(made.front, STAGE1_NEXT, BIOS_FIRST)
-    alloc tables := [[(sectors - table.BACK) * SECTOR, made.back], [0, made.front]]
-    for [at, b] in tables { disk.write(at, b) }
-    _compare_all(disk, tables)
+    bytes_copy(_stage1(boot), 0, made.front, 0, STAGE1_MAX)
+    return [[(sectors - table.BACK) * SECTOR, made.back], [0, made.front]]
+}
+
+proc _stage1(boot) {
+    alloc b := boot.bios[:STAGE1_MAX]
+    fs.put64(b, STAGE1_NEXT, BIOS_FIRST)
+    return b
+}
+
+# --- repairing ----------------------------------------------------------------------
+
+alloc OTHERS := "it is used for something else now"
+
+# "" or why the system on this disk cannot be repaired: what is ours to keep, the
+# files of the person, has to be whole.
+proc repair_fault(disk) {
+    if disk.size < FILES_FIRST * SECTOR + MIB or disk.read(FILES_FIRST * SECTOR, 7) != string_bytes("OMGFS02") {
+        return "there is no installed OMG OS on it"
+    }
+    # The files of an old system stay where they were when a disk is divided for
+    # another one.
+    alloc parts := table.read(disk).parts
+    if length(parts) == 0 {
+        if not (look.content(disk, 0, disk.size) in ["", "something unknown"]) { return OTHERS }
+    } else {
+        # The last one may have another size: a disk can be copied to a larger one.
+        alloc places := [p.nr == 3 ? [p.first] : [p.first, p.count] for p in parts]
+        if places != [[BIOS_FIRST, slots.COUNT], [EFI_FIRST, EFI_COUNT], [FILES_FIRST]] { return OTHERS }
+    }
+    try {
+        alloc wrong := fs.check(fs.open(disk, FILES_FIRST * SECTOR))
+        return length(wrong) == 0 ? "" : f"its files are damaged: {wrong[0]}"
+    } except e {
+        return f"its files are damaged: {fs.reason(e)}"
+    }
+}
+
+# Put `system` beside the one that is on the disk, and start the disk from it. All that
+# belongs to the machine and its people stays, and so does the other system: its slot
+# is the one that the record says works, which is not true any more, but it may be
+# wanted. What a disk starts from is written again where it is not as it should be.
+proc repair(disk, system, when, say) {
+    alloc fault := repair_fault(disk)
+    if fault != "" { panic(fault) }
+    alloc sectors := disk.size // SECTOR
+    alloc boot := boot_files(system)
+    alloc all := total(system, 1)
+    alloc start := BIOS_FIRST * SECTOR
+    alloc v := fs.open(disk, FILES_FIRST * SECTOR)
+    alloc name := release_of(system).name
+
+    # As for an update (../update/apply.omg): until all of it is there, nothing says
+    # that it can be started.
+    alloc rec := slots.read(disk, start)
+    alloc slot := rec == none ? (fs.find(v, home(1)) < 0 ? 1 : 2) : 3 - rec.works
+    if rec != none {
+        rec.trying := 0
+        rec.tried := false
+        rec.names[slot - 1] := "empty"
+        slots.write_both(disk, start, rec)
+    }
+    slots.clear(disk, start, slot)
+    say("Clearing", 0, all)
+    _remove(v, fs.find(v, home(slot)))
+    fs.commit(v)
+    # Now its blocks are free.
+    fs.check(v)
+    if fs.free_blocks(v) * fs.BLOCK < total(system, fs.BLOCK) + MIB { panic("there is not enough room for a system on it") }
+    _links(v, when)
+    _copy_all(v, system, home(slot), when, all, say)
+    fs.commit(v)
+    _compare(disk, system, home(slot), {}, all, say)
+    slots.fill(disk, start, slot, boot.bios, boot.efi)
+
+    if rec == none {
+        rec := slots.fresh(slot, name)
+    } else {
+        rec.works := slot
+        rec.names[slot - 1] := name
+        rec.failed := 0
+    }
+    slots.write_both(disk, start, rec)
+    _renew(disk, [[start, boot.choose_bios]])
+    _renew(disk, _efi_partition(boot, disk.read(EFI_FIRST * SECTOR + fat32.NUMBER, 4)))
+    if not _tables_whole(disk, sectors) { _renew(disk, _tables(sectors, boot)) }
+    _renew(disk, [[0, _stage1(boot) + disk.read(STAGE1_MAX, SECTOR - STAGE1_MAX)]])
     say("Done", all, all)
     return none
 }
 
-alloc bad := "the disk does not keep what is written to it"
+proc _remove(v, idx) {
+    if idx < 0 { return none }
+    if fs.kind(v, idx) == fs.DIR {
+        for inner in fs.children(v, idx) { _remove(v, inner) }
+    }
+    return fs.remove(v, idx)
+}
+
+# Write what is not on the disk already, all of it when a part of it is not.
+proc _renew(disk, list) {
+    for [at, b] in list {
+        if disk.read(at, length(b)) != b {
+            for [place, bytes] in list { disk.write(place, bytes) }
+            _compare_all(disk, list)
+            return none
+        }
+    }
+    return none
+}
+
+# Our three partitions, on a disk of `sectors`.
+proc _places(sectors) {
+    return [[BIOS_FIRST, slots.COUNT], [EFI_FIRST, EFI_COUNT], [FILES_FIRST, room(sectors)]]
+}
+
+# Whether both tables have them.
+proc _tables_whole(disk, sectors) {
+    alloc want := _places(sectors)
+    for at in [1, sectors - 1] {
+        alloc parts := none
+        try { parts := table.gpt_at(disk, at) } except e { }
+        if parts == none or [[p.first, p.count] for p in parts] != want { return false }
+    }
+    alloc first := disk.read(0, SECTOR)
+    return first[510] == 0x55 and first[511] == 0xAA and first[450] == 0xEE
+}
+
+alloc bad := slots.bad
 
 proc _compare_all(disk, written) {
     for [at, b] in written {
@@ -294,11 +486,15 @@ proc _compare_all(disk, written) {
 }
 
 # Read all files back.
-proc _compare(disk, system, more, all, say) {
+proc _compare(disk, system, to, more, all, say) {
     alloc v := fs.open(disk, FILES_FIRST * SECTOR)
     alloc done := 0
+    for part in PARTS {
+        alloc entry := fs.find(v, part)
+        if entry < 0 or fs.kind(v, entry) != fs.LINK or fs.target(v, entry) != NOW + part { panic(f"{bad} ({part})") }
+    }
     for file in system.files {
-        alloc entry := fs.find(v, file.path)
+        alloc entry := fs.find(v, to + file.path)
         if entry < 0 { panic(f"{bad} ({file.path})") }
         if "link" in file {
             if fs.target(v, entry) != file.link { panic(f"{bad} ({file.path})") }

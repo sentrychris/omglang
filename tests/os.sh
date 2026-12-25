@@ -7,7 +7,7 @@
 #    exact 20 MiB / 20 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS 2 superblock at
-#    LBA 2048, all 15 files by way of the file table, the EFI system
+#    LBA 2048, all 17 files by way of the file table, the EFI system
 #    partition at LBA 32768 with a BOOTX64.EFI that holds the same kernel, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
@@ -340,9 +340,11 @@ proc main() {
         ["sysinfo.omg", "cpu_mhz()"],
         ["about", "It is a compiled OMG program"],
         ["fetch", "give a file name to save"],
-        ["omg-install", "To go on, type: erase"],
+        ["omg-install", "To go on, type: "],
         ["bios.bin", "[BOOT] Stage 2"],
         ["bootx64.efi", "UEFI loader"],
+        ["choose.bin", "Press 1 or 2 to start this system once"],
+        ["choose.efi", "Press 1 or 2 to start this system once"],
     ]
     alloc fs_err := ""
     alloc active_cnt := 0
@@ -361,7 +363,7 @@ proc main() {
         alloc ent := places[exp_name] * 128
         alloc parent := 0
         if exp_name in ["about", "fetch", "omg-install"] { parent := places["bin"] }
-        if exp_name in ["bios.bin", "bootx64.efi"] { parent := places["boot"] }
+        if exp_name in ["bios.bin", "bootx64.efi", "choose.bin", "choose.efi"] { parent := places["boot"] }
         alloc fsize := u32_le(table, ent + 8)
         alloc start := u32_le(table, ent + 40)
         if u32_le(table, ent + 4) != parent or fsize == 0 or u32_le(table, ent + 16) == 0 {
@@ -494,7 +496,7 @@ check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS 2 superblock at LBA 2048 (3840 blocks of 4096 bytes, 30 for the file table)" "$verify_out"
-check_verify_tag omgfs_files "All 15 files are in the file table, with their contents where it says" "$verify_out"
+check_verify_tag omgfs_files "All 17 files are in the file table, with their contents where it says" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 602/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 check_verify_tag efi         "The FAT16 partition has a BOOTX64.EFI for UEFI with the same kernel" "$verify_out"
@@ -644,7 +646,7 @@ FS_OFF=$((2048 * 512))
 
 # How much is free depends on the size of the programs on it.
 OS_NEW=$(image check "$OS_W/files.img")
-assert_eq "a new image has 15 files and nothing wrong" "15 files, 4 directories, N KiB free, 0 problems" \
+assert_eq "a new image has 17 files and nothing wrong" "17 files, 4 directories, N KiB free, 0 problems" \
     "$(printf '%s\n' "$OS_NEW" | sed 's/[0-9]* KiB/N KiB/')"
 image put "$OS_W/files.img" "$OS_W/large.bin" some/where/large.bin
 image put "$OS_W/files.img" "$OS_W/short.txt"
@@ -664,7 +666,7 @@ assert_contains "a directory with something in it stays" "is not empty" "$(image
 assert_contains "a file that is not there is an error" "there is no nothing.txt" "$(image rm "$OS_W/files.img" nothing.txt)"
 image link "$OS_W/files.img" ../../short.txt some/where/link
 assert_contains "a link is shown with what it leads to" "link -> ../../short.txt" "$(image ls "$OS_W/files.img" some/where)"
-assert_contains "check counts it" "17 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
+assert_contains "check counts it" "19 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
 assert_contains "it has no contents of its own" "is a link to ../../short.txt" "$(image get "$OS_W/files.img" some/where/link "$OS_W/link.txt")"
 assert_contains "and is not written over" "is a link to ../../short.txt" "$(image put "$OS_W/files.img" "$OS_W/short.txt" some/where/link)"
 assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_W/files.img" x short.txt)"
@@ -819,13 +821,15 @@ assert_contains "nothing is wrong with the files" ", 0 problems" "$(image check 
 # its own from /etc/hostname.
 for file in bin/about bin/omg-install usr/lib/boot/bios.bin; do
     image get "$OS_W/omgos.img" "$file" "$OS_W/was"
-    image get "$OS_W/disk.img" "$file" "$OS_W/is"
+    image get "$OS_W/disk.img" "system/1/$file" "$OS_W/is"
     if [ -s "$OS_W/was" ] && cmp -s "$OS_W/was" "$OS_W/is"; then
         pass "/$file is there"
     else
         fail "/$file is there" "$(ls -l "$OS_W/was" "$OS_W/is" 2>&1)"
     fi
 done
+assert_eq "and /bin and /usr lead to the system that is running" "bin -> /system/now/bin,usr -> /system/now/usr" \
+    "$(image ls "$OS_W/disk.img" | grep -- '->' | paste -sd, -)"
 image get "$OS_W/disk.img" etc/hostname "$OS_W/is"
 assert_eq "the computer has its name" "attic" "$(cat "$OS_W/is")"
 image get "$OS_W/disk.img" etc/timezone "$OS_W/is"
@@ -847,11 +851,11 @@ if ! command -v sfdisk >/dev/null || ! command -v fsck.fat >/dev/null; then
 else
     assert_eq "sfdisk finds nothing wrong with the partitions" "No errors detected." \
         "$(sfdisk --verify "$OS_W/disk.img" 2>&1 | sed -n 2p)"
-    assert_eq "for a BIOS, for UEFI, and for the files" "2048 16384 21686148-6449-6E6F-744E-656564454649
-18432 131072 C12A7328-F81F-11D2-BA4B-00A0C93EC93B
-149504 258048 EDA1483A-C765-4D17-A9D8-7F614E070F28" \
+    assert_eq "for a BIOS, for UEFI, and for the files" "2048 65536 21686148-6449-6E6F-744E-656564454649
+67584 131072 C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+198656 208896 EDA1483A-C765-4D17-A9D8-7F614E070F28" \
         "$(sfdisk -d "$OS_W/disk.img" 2>/dev/null | sed -n 's/.*start= *\([0-9]*\), size= *\([0-9]*\), type=\([^,]*\),.*/\1 \2 \3/p')"
-    dd if="$OS_W/disk.img" of="$OS_W/efi.img" bs=1M skip=9 count=64 2>/dev/null
+    dd if="$OS_W/disk.img" of="$OS_W/efi.img" bs=1M skip=33 count=64 2>/dev/null
     if out=$(fsck.fat -n "$OS_W/efi.img" 2>&1); then
         pass "fsck.fat finds nothing wrong with the EFI partition"
     else

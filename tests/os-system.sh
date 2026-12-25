@@ -43,7 +43,7 @@ oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$
 assert_eq "a disk is built from a list" "0" "$?"
 assert_eq "it is as large as it should be" "$((24 * 1048576))" "$(wc -c < "$OSS_W/small.img" | tr -d ' ')"
 assert_contains "nothing is wrong with it" "0 problems" "$(oss_image check "$OSS_W/small.img" 2>&1)"
-for path in bin/one tools/init tools/service etc/readme extra; do
+for path in bin/one tools/init tools/service etc/readme extra usr/lib/os-release; do
     oss_image get "$OSS_W/small.img" "$path" "$OSS_W/got" > /dev/null 2>&1 || echo "$path is missing"
 done > "$OSS_W/missing"
 assert_eq "everything from the list is on it" "" "$(cat "$OSS_W/missing")"

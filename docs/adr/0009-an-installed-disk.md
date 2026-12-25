@@ -1,6 +1,8 @@
 # 9. How a disk with OMG OS on it is divided
 
-Accepted, December 2026.
+Accepted, December 2026. [Decision 12](0012-updates-that-can-be-undone.md)
+made the first partition 32 MiB, with room for two systems, and `/bin` and
+`/usr` links into one of them. The numbers here are those of today.
 
 ## Context
 
@@ -14,12 +16,10 @@ usable when the system is replaced by a newer one (backlog item I3).
 
 An installed disk has a GPT and three partitions:
 
-1. **BIOS boot**, 8 MiB from sector 2,048: stage 2, and the kernel 15
-   sectors after its beginning. It is twice as large as needed. A new
-   kernel can go into the free half, and one write of one sector, stage 1,
-   changes which half counts.
-2. **EFI system**, 64 MiB, FAT32, with the loader and the kernel in one
-   file, `\EFI\BOOT\BOOTX64.EFI`.
+1. **BIOS boot**, 32 MiB from sector 2,048: a program that chooses one of
+   two slots, and the slots, each with the kernel for a BIOS and for UEFI.
+2. **EFI system**, 64 MiB, FAT32, with one file,
+   `\EFI\BOOT\BOOTX64.EFI`, which chooses in the same way.
 3. **OMGFS**, the rest, with a partition type of its own,
    `eda1483a-c765-4d17-a9d8-7f614e070f28`.
 
@@ -29,9 +29,8 @@ The loader tells the kernel which disk it came from by a GUID, the one of
 the GPT or of the EFI partition, and the kernel takes the files on that
 disk, not the first OMGFS that it finds.
 
-The files a disk is made from, `/usr/lib/boot/bios.bin` and
-`bootx64.efi`, are part of the system. So a running system can install
-itself, without its own image.
+The files a disk is made from, in `/usr/lib/boot`, are part of the system.
+So a running system can install itself, without its own image.
 
 Installing copies `/bin` and `/usr` and nothing else. The disk gets its
 table and stage 1 last.
@@ -51,8 +50,8 @@ table and stage 1 last.
 
 ## Consequences
 
-- A disk with fewer than about 110 MB is too small.
-- 72 MiB are not for files, half of the first 8 for later.
+- A disk has to have room for two systems and about 100 MiB more.
+- 97 MiB are not for files.
 - The type GUID and the numbers above are in `install/table.omg`,
   `install/engine.omg` and `kernel/mount.omg`, and a disk in the field
   keeps them: they can only be added to.
