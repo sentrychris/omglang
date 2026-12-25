@@ -333,6 +333,9 @@ Key properties:
 - **Per-instance defaults**: `alloc tags := []` inside a class body
   creates a fresh list for every new instance (no shared mutable-default
   trap), evaluated in parent-to-child order before `init`.
+- **Hooks**: `alloc on_click := none` in a class can become `proc
+  on_click()` in one that extends it. The lower class decides what a
+  name is.
 - **Inherited `init`**: if a subclass omits `proc init`, it inherits its
   nearest parent's constructor automatically.
 - **First-class & callable**: classes are runtime values (you can assign
