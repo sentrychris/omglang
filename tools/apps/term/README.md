@@ -92,7 +92,6 @@ that it left in the background still has the terminal.
 | `keys.omg` | what a program is sent for keys, the mouse and pasted text |
 | `boxes.omg` | lines, corners, blocks and braille |
 | `colors.omg` | the 256 colours, for a dark and a light background |
-| `width.omg` | how many cells a character takes |
 | `program.omg` | a program with a terminal of its own |
 
 `screen.omg` and `view.omg` know nothing of programs, so another window
