@@ -3434,11 +3434,7 @@ proc cc_name_own(params, declared, body, sig) {
         if name in params or in_types == false and cc_always_set(body, name) {
             continue
         }
-        if outer != false and (in_types or cc_first_touch(body, name) == 2) {
-            own[name] := outer
-        } else {
-            own[name] := "__mod_" + list_join(list_repeat("0", length(cc_local_scopes)), "") + "__" + name
-        }
+        own[name] := "__mod_" + list_join(list_repeat("0", length(cc_local_scopes)), "") + "__" + name
     }
     return own
 }
@@ -3694,11 +3690,13 @@ proc cc_emit_expect(type, what, node) {
             panic("SyntaxError: There is no type '" + c[1] + "'. It is called '" + TYPE_OTHER_NAMES[c[1]] + "' on line " + c[2] + " in " + cc_current_file)
         }
     }
-    if node != false and cc_kinds_of(node) & (255 - type[0]) == 0 {
+    alloc classes := type[1]
+    # The classes are looked up for every value, so that a type with a class
+    # that is not there is an error whatever is stored.
+    if length(classes) == 0 and node != false and cc_kinds_of(node) & (255 - type[0]) == 0 {
         return false
     }
     alloc text := what + " must be " + type[4]
-    alloc classes := type[1]
     if length(classes) == 0 {
         cc_emit(["EXPECT", [text, type[0]]])
         return false
@@ -4039,13 +4037,25 @@ proc cc_declare_local(name) {
 # What a branch that is left out declares is still the proc's own.
 proc cc_declare_dropped(stmt) {
     if length(cc_local_scopes) > 1 {
-        alloc names := dict_keys(cc_collect_declared(stmt, {}))
-        alloc i := 0
-        alloc n := length(names)
-        loop i < n {
-            cc_declare_local(names[i])
-            i := i + 1
-        }
+        cc_declare_all_in(stmt)
+    }
+}
+
+proc cc_declare_all_in(stmt) {
+    alloc names := dict_keys(cc_collect_declared(stmt, {}))
+    alloc i := 0
+    alloc n := length(names)
+    loop i < n {
+        cc_declare_local(names[i])
+        i := i + 1
+    }
+}
+
+proc cc_declare_all_dropped(blocks) {
+    alloc i := 0
+    loop i < length(blocks) {
+        cc_declare_dropped(blocks[i])
+        i := i + 1
     }
 }
 
@@ -7003,9 +7013,9 @@ proc cc_resolve_import_path(raw_path, from_file) {
 
 # A module's own code runs once, at the top level, where its variables are
 # globals. That is where the first import of it stands, unless that is in
-# a proc: then it runs before the statement at the top level which has the
-# proc. So this comes before each of those. `inside`: is `node`, a piece of
-# the tree, part of a proc?
+# a proc or a loop: then it runs before the statement at the top level which
+# has the proc or loop. So this comes before each of those. `inside`: is
+# `node`, a piece of the tree, part of a proc or a loop?
 proc cc_load_for_procs(node, inside) {
     if type_of(node) != 5 or length(node) == 0 {
         return false
@@ -7020,7 +7030,7 @@ proc cc_load_for_procs(node, inside) {
             }
             return false
         }
-        if node[0] == "func" or node[0] == "anon_func" or node[0] == "class" {
+        if node[0] == "func" or node[0] == "anon_func" or node[0] == "class" or node[0] == "loop" or node[0] == "for" {
             inside := true
         }
     }
@@ -7393,12 +7403,36 @@ proc cc_compile_for_range(stmt) {
     return false
 }
 
-proc cc_compile_finally_copy(fin_body, compiled_flag) {
+# The scope that a `finally` block is compiled in: what is declared above it
+# in the text. A copy of the block may stand further up, where a `return`
+# leaves the `try`, or come after another copy, and means the same there.
+proc cc_finally_scope(try_body, exc_name, exc_body) {
+    alloc top := length(cc_local_scopes) - 1
+    alloc scope := cc_local_scopes[top]
+    cc_local_scopes[top] := {**scope}
+    cc_declare_all_in(try_body)
+    if exc_name != false {
+        cc_declare_local(exc_name)
+    }
+    if exc_body != false {
+        cc_declare_all_in(exc_body)
+    }
+    alloc above := cc_local_scopes[top]
+    cc_local_scopes[top] := scope
+    return above
+}
+
+# A copy of a `finally` block, where `above` is what cc_finally_scope gave.
+proc cc_compile_finally_copy(fin_body, compiled_flag, above) {
     alloc saved_skip := cc_skip_top_dup_check
     if compiled_flag[0] {
         cc_skip_top_dup_check := true
     }
+    alloc top := length(cc_local_scopes) - 1
+    alloc scope := cc_local_scopes[top]
+    cc_local_scopes[top] := {**above}
     compile_block_node(fin_body)
+    cc_local_scopes[top] := scope
     compiled_flag[0] := true
     cc_skip_top_dup_check := saved_skip
 }
@@ -8427,8 +8461,10 @@ proc compile_stmt(stmt) {
         }
         # Constant-condition dead-branch elimination: drop always-false
         # branches and promote the first always-true branch to the final
-        # unconditional else.
+        # unconditional else. What a dropped one declares is still declared
+        # above the branches after it.
         alloc live_cases := []
+        alloc dropped := []
         alloc i := 0
         alloc n := length(cases)
         alloc hit_true := false
@@ -8436,17 +8472,19 @@ proc compile_stmt(stmt) {
             alloc c := cases[i]
             alloc ct := cc_const_truthy(c[0])
             if ct == 0 {
-                # Always false: skip dead branch completely.
+                append(dropped, c[1])
             } elif ct == 1 {
                 else_block := c[1]
                 hit_true := true
             } else {
-                append(live_cases, c)
+                append(live_cases, [c[0], c[1], dropped])
+                dropped := []
             }
             i := i + 1
         }
         alloc nl := length(live_cases)
         if nl == 0 {
+            cc_declare_all_dropped(dropped)
             if else_block != false {
                 compile_block_node(else_block)
             }
@@ -8457,6 +8495,7 @@ proc compile_stmt(stmt) {
         i := 0
         loop i < nl {
             alloc lc := live_cases[i]
+            cc_declare_all_dropped(lc[2])
             compile_expr(lc[0])
             alloc jf := cc_placeholder("JUMP_IF_FALSE")
             compile_block_node(lc[1])
@@ -8465,6 +8504,7 @@ proc compile_stmt(stmt) {
             cc_patch(jf, length(cc_code))
             i := i + 1
         }
+        cc_declare_all_dropped(dropped)
         if else_block != false {
             compile_block_node(else_block)
         }
@@ -8666,9 +8706,10 @@ proc compile_stmt(stmt) {
         alloc target_try := cc_try_depth
         alloc outer_handler_idx := cc_placeholder("SETUP_EXCEPT")
         alloc compiled_flag := [false]
+        alloc above := cc_finally_scope(try_body, exc_name, exc_body)
         # A new list, not append: while the copies of a finally block for a
         # `return` are compiled, two names hold the old one (cur_fin).
-        cc_finally_stack := cc_finally_stack + [[fin_body, length(cc_break_stack), target_try, try_line, compiled_flag]]
+        cc_finally_stack := cc_finally_stack + [[fin_body, length(cc_break_stack), target_try, try_line, compiled_flag, above]]
         cc_try_depth := cc_try_depth + 1
         if exc_body == false {
             compile_block_node(try_body)
@@ -8693,16 +8734,17 @@ proc compile_stmt(stmt) {
         cc_try_depth := cc_try_depth - 1
         cc_finally_stack := cc_finally_stack[0:length(cc_finally_stack) - 1]
         cc_emit_simple("POP_BLOCK")
-        cc_compile_finally_copy(fin_body, compiled_flag)
+        cc_compile_finally_copy(fin_body, compiled_flag, above)
         alloc j_fin_end := cc_placeholder("JUMP")
         cc_patch(outer_handler_idx, length(cc_code))
         alloc fin_err_var := "__fin_e_" + cc_next_tmp()
         cc_current_line := try_line
         cc_declare_local(fin_err_var)
         cc_emit(["STORE_LOCAL", cc_resolve_store(fin_err_var)])
-        cc_compile_finally_copy(fin_body, compiled_flag)
+        cc_compile_finally_copy(fin_body, compiled_flag, above)
         cc_emit_reraise(fin_err_var, try_line)
         cc_patch(j_fin_end, length(cc_code))
+        cc_declare_all_in(fin_body)
         return false
     }
     if kind == "func" {
@@ -8837,7 +8879,7 @@ proc compile_stmt(stmt) {
                 cur_fin := cur_fin[0:top_idx]
                 cc_try_depth := cur_try
                 cc_finally_stack := cur_fin
-                cc_compile_finally_copy(entry[0], entry[4])
+                cc_compile_finally_copy(entry[0], entry[4], entry[5])
             }
             cc_emit_pop_blocks(cur_try)
             cc_try_depth := saved_try
@@ -8878,7 +8920,7 @@ proc compile_stmt(stmt) {
             cur_fin := cur_fin[0:top_idx]
             cc_try_depth := cur_try
             cc_finally_stack := cur_fin
-            cc_compile_finally_copy(entry[0], entry[4])
+            cc_compile_finally_copy(entry[0], entry[4], entry[5])
         }
         cc_emit_pop_blocks(cur_try - dest_try)
         cc_try_depth := saved_try
@@ -8910,7 +8952,7 @@ proc compile_stmt(stmt) {
             cur_fin := cur_fin[0:top_idx]
             cc_try_depth := cur_try
             cc_finally_stack := cur_fin
-            cc_compile_finally_copy(entry[0], entry[4])
+            cc_compile_finally_copy(entry[0], entry[4], entry[5])
         }
         cc_emit_pop_blocks(cur_try - dest_try)
         cc_try_depth := saved_try
