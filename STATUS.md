@@ -22,8 +22,8 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 
 - **The language is the strong half.** It compiles itself, runs four
   ways, and starts a program as machine code in a millisecond. Its weak
-  spots are errors that are found only when a program runs, and no way to
-  use more than one core.
+  spots are errors that are found only when a program runs, and no way for
+  one program to use more than one core.
 - **The operating system runs ordinary programs.** It starts from BIOS and
   UEFI, can be installed on a disk, asks who will use it, and shows a
   desktop on which each program is a process of its own. It
@@ -71,7 +71,7 @@ reference: the same file runs on both and must print the same.
 | Physical memory | 3 | All of it, up to 512 GiB by design; tried with 5 GiB | |
 | Memory protection | 3 | Each program in ring 3 in memory of its own; no page is both writable and executable, stacks have guard pages; the suite breaks these rules on purpose | The old desktop inside the kernel can still do anything (K11) |
 | Interrupts and timer | 3 | Message interrupts for disks, USB and network; PCs without the old timer | |
-| Scheduler | 2 | Preemptive, round robin; floating-point registers are saved | One core (K8) |
+| Scheduler | 3 | Preemptive, up to 16 processor cores under one kernel lock; `os-boot` starts up to 80 programs on 2, 3, 4 and 20 cores; a sleep ends within a third of a millisecond | Files, network and pipes wait for one another; no program can be tied to a core |
 | Processes and system calls | 3 | About 145 of Linux's calls: `fork`, `execve`, pipes, terminals, sessions, signals with handlers, job control. GNU bash and busybox run. 500 rounds of random calls by hand | No threads, no files mapped into memory (K28) |
 | Faults | 3 | A fault ends the program that made it, says what and where, and the rest goes on | |
 | ACPI, power | 3 | Switches off through the tables on both boards; the power button is heard; damaged tables are refused | No sleep, no battery |

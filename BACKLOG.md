@@ -30,7 +30,7 @@ and waiting for its pull request. Finished items move to
 | Lane | Now | Then |
 | ---- | --- | ---- |
 | L | L16, L9 | L22, L11 |
-| K | K8 | K28 |
+| K | K28 | |
 | D | K24 | K27 |
 | G | G18, K11 | G19 |
 | I | I3, I4, I6 | |
@@ -61,7 +61,6 @@ and waiting for its pull request. Finished items move to
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K8 | L | taken | **More than one core**, with one lock for the kernel at first |
 | K11 | M | taken | **The desktop leaves the kernel.** The new one starts through `/bin/init` on a disk made by `build_system.omg` (`tests/run.sh os-system`). Done when `gui.omg`, `apps_ext.omg` and the small interpreter `omg_vm.omg` are deleted, and killing any application leaves the others running |
 | K28 | L | open | **Threads and files in memory.** What C programs of others miss most: `clone` for threads with `futex`, `mmap` of a file, hard links. Decide first which programs are worth it, since programs in OMG need none of these |
 | K29 | M | open | **A review of its security by somebody else.** Passwords, the login service, `admin` and the checks on system calls were attacked only by those who wrote them and by another thread of this project |

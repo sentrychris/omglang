@@ -61,6 +61,9 @@ requests have the rest.
 - OMG OS runs ordinary programs built with `omg`, unchanged, in user mode,
   and static C programs, bash and busybox among them: about 145 of
   Linux's system calls, signals, job control, terminals, `/proc` (#149).
+- OMG OS uses up to 16 processor cores
+  ([ADR 6](docs/adr/0006-several-cores.md)), and a program that sleeps for
+  a millisecond gets up after about one, not ten (#157).
 - OMG OS has a file system with folders, owners and an order of writes
   that survives losing power, reads and writes FAT disks, and finds USB
   sticks when they are plugged in (#149).
