@@ -257,6 +257,8 @@ A program can take over the screen, which is how a window server can be an ordin
 
 A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, and a program cannot `chdir` there.
 
+If the disk has a program `/bin/init`, the kernel starts it as `/bin/init --boot` when the desktop is up. It is there to start everything else. It has process number 1, which no other program ever gets, no input, and what it prints appears in the terminal and on COM1. As on Linux, no signal ends it, not even one from itself; it only gets those that it holds back to read them. The programs it starts are ordinary ones, and a program whose parent has ended has no parent (`getppid` gives 0): `/bin/init` does not get to see those. When it ends or crashes, all other programs are ended, and the desktop of the kernel, with its terminal, is what is left. The option `init=none` on the [kernel command line](#kernel-command-line) leaves it out.
+
 The kernel answers these Linux system calls, which are the ones the OMG runtime needs and what else belongs to them:
 
 - Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (`/proc/self/exe` only), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
@@ -585,6 +587,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
 | `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8, and look up the names that arrive on UDP port 9 |
+| `init=none` | `/bin/init` is not started, if there is one |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.

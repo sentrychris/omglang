@@ -38,9 +38,10 @@
 #      back to the firmware.
 #  10. HD Audio: QEMU records what the machine plays, and tests/os/tones.omg says
 #      which notes are in the recording.
-#  11. A fault in the kernel itself stops the machine and says why, on COM1
+#  11. A program that the kernel starts as the first one, /bin/init.
+#  12. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#  12. The test can fail: a kernel that is broken on purpose is reported.
+#  13. The test can fail: a kernel that is broken on purpose is reported.
 #
 # These parts run side by side (OMG_TEST_JOBS), and some of them start several
 # machines at once.
@@ -211,6 +212,12 @@ done
 "$OMG_NATIVE" --build tests/fixtures/os/uspawn.omg "$OSB_W/uspawn" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" --add "$OSB_W/uspawn=bin/uspawn" "$OSB_W/spawn" 2>&1)
 assert_contains "and with programs that start programs on it" "16 files" "$osb_build"
+
+# And with a program that takes the place of /bin/init, for the one of osb_first.
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
+"$OMG_NATIVE" --build --raw "$OSB_W/uinit.omg" "$OSB_W/uinit" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/uinit=bin/init" "$OSB_W/first" 2>&1)
+assert_contains "and with a first program on it" "13 files" "$osb_build"
 
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
@@ -526,9 +533,32 @@ osb_picture() {
     sleep 0.4
 }
 
+# This one starts /bin/init, first with nothing on the kernel's command line that
+# makes the terminal write to COM1, then with that, then not at all. Its results go
+# to first.res.
+osb_first() {
+    osb_start first "$OSB_W/first.img" -snapshot "${osb_audio[@]}"
+    osb_seen "the kernel starts /bin/init" '^\[OMG-OS\] Started /bin/init$'
+    osb_seen "and says when it has ended" '^\[OMG-OS\] /bin/init has ended, exit code 7$'
+    osb_stop
+    osb_start first-term "$OSB_W/first.img" -snapshot "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_seen "the terminal says so too" '^\[TERM\] init (pid 1) ended, exit code 7$'
+    osb_wait '^\[TERM\] have been ended too'
+    osb_expect "and is there to go on with" "eval emit 6*7" '^\[TERM\] 42$'
+    osb_type ps
+    osb_expect "started by hand it is a program like others" "init" '^\[TERM\] init (pid [0-9]*) ended, exit code 5$'
+    osb_stop
+    osb_start first-none "$OSB_W/first.img" -snapshot "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial init=none"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_expect "init=none leaves it out" "eval emit 6*7" '^\[TERM\] 42$'
+    osb_stop
+}
+
 # This one is about the screen, the keyboard and the mouse as files. Its results
 # go to screen.res.
-osb_devices() {
+osb_takeover() {
     local i
     osb_start screen "$OSB_W/spawn.img" -snapshot "${osb_audio[@]}" \
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
@@ -758,7 +788,7 @@ assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$
 # === Screen, keyboard and mouse as files ====================================
 osb_part_screen() {
 section "OMG-OS: the screen, the keyboard and the mouse as files"
-osb_devices > "$OSB_W/screen.res"
+osb_takeover > "$OSB_W/screen.res"
 osb_log="$OSB_W/screen.log"
 osb_report screen 8
 assert_eq "its calls give what they should, and the keys and the mouse too" "$(cat tests/fixtures/os/uscreen.expected)" \
@@ -778,6 +808,21 @@ for osb_p in ended crashed freed; do
 done > "$OSB_W/gone.txt"
 assert_eq "the desktop is back when it ends, crashes or is stopped" "" "$(cat "$OSB_W/gone.txt")"
 assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+}
+
+# === The first program ======================================================
+osb_part_first() {
+section "OMG-OS: /bin/init"
+osb_first > "$OSB_W/first.res"
+osb_log="$OSB_W/first.log"
+osb_report first 6
+assert_eq "it is process 1, and only exit ends it" "$(cat tests/fixtures/os/uinit.expected)" \
+    "$(tr -d '\r' < "$osb_log" | sed -n '/^\[OMG-OS\] Started/,/^\[OMG-OS\] .bin.init has ended/{/^\[/!p}')"
+osb_log="$OSB_W/first-term.log"
+assert_eq "no program is left after it" "" "$(osb_shown ps | grep init | grep -v DEAD)"
+assert_eq "with init=none it was not started" "" "$(grep 'Started\|init (pid' "$OSB_W/first-none.log")"
+assert_eq "no fault was the kernel's" "" \
+    "$(grep -h '^\[FAULT\]\|^\[PANIC\]' "$OSB_W/first.log" "$osb_log" "$OSB_W/first-none.log")"
 }
 
 # === The terminal ===========================================================
@@ -1318,7 +1363,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen terminal files machines sata nvme usb sticks power network uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks power network uefi sound panic broken
 
 trap - PIPE
 fi
