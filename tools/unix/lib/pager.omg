@@ -1,0 +1,775 @@
+;;;omg
+
+# tools/unix/lib/pager.omg: long texts one screen after the other, for less
+# and more
+#
+# What comes through a pipe is read only as far as it is looked at. The keys
+# then come from the terminal itself: see `apart` at the end.
+
+import "cmd.omg" as cmd
+import "pattern.omg" as pattern
+import "../../lib/width.omg" as width
+
+alloc USAGE := "[-EFINRSXinsq] [-p PATTERN] [-x COLUMNS] [+COMMAND] [FILE]..."
+
+alloc LONG := {"QUIT-AT-EOF": "E", "quit-at-eof": "e", "quit-if-one-screen": "F", "RAW-CONTROL-CHARS": "R", "raw-control-chars": "r",
+    "chop-long-lines": "S", "LINE-NUMBERS": "N", "line-numbers": "n", "ignore-case": "i", "IGNORE-CASE": "I", "no-init": "X",
+    "squeeze-blank-lines": "s", "pattern": "p", "tabs": "x", "quiet": "q", "silent": "q", "LONG-PROMPT": "M", "long-prompt": "m"}
+
+alloc HELP := "  q               ends
+
+  space f PgDn    a screen further          b PgUp          a screen back
+  d               half a screen further     u               half a screen back
+  Enter j Down    a line further            k Up            a line back
+  g Home          to the beginning          G End           to the end
+  Right Left      sideways, with -S
+  A number in front says how many lines, or for g and G which line.
+  50p or 50%      to the middle of the text
+
+  /pattern        looks for it, further on  ?pattern        looks back
+  n               the next one              N               the one before
+  mx              remembers this place as x 'x              goes back to it
+
+  F               goes on reading at the end, until Ctrl+C
+  :n :p           the next file, the one before
+  =               which file, and which lines of it
+  -N -S -i -I -R  line numbers, long lines cut off, small letters for all,
+                  capital letters or not, colours as they are: on and off
+
+  This help ends with q."
+
+# What can be set with options, and changed with - and a letter.
+alloc set := {N: false, S: false, i: false, I: false, R: false, s: false, F: false, X: false, E: false, tab: 8, more: false}
+
+# The screen: `rows` for text, without the last one. `top` is the first row
+# that is shown, as [line, which row of it]; `left` how many columns are cut
+# off at the left side.
+alloc st := {names: [], at: 0, rows: 23, columns: 80, top: [0, 0], left: 0, re: none, back: false, marks: {}, said: "", keys: none,
+    cache: {}, cached: 0, hinted: false, half: 0, files: {}}
+
+# The file that is shown. `lines` has those that are read, `part` the one that
+# has not ended, and `h` is none once there is no more.
+alloc doc := {h: none, lines: [], part: [], name: "", blank: false, kept: none, small: false}
+
+# --- reading -----------------------------------------------------------------
+
+proc add_line(b) {
+    if length(b) > 0 and b[length(b) - 1] == 13 { b := b[:length(b) - 1] }
+    if set.s and length(b) == 0 and doc.blank { return none }
+    doc.blank := length(b) == 0
+    append(doc.lines, b)
+    return none
+}
+
+# One more piece, if there is one within so many ms. Returns whether it is
+# worth asking again.
+proc read_more(ms) {
+    if doc.h == none { return false }
+    if length(tcp_poll([doc.h], [], ms)[0]) == 0 { return true }
+    alloc b := none
+    try { b := cmd.piece(doc.h) } except e { b := to_bytes([]) }
+    if length(b) == 0 {
+        if length(doc.part) > 0 {
+            add_line(cmd.join(doc.part))
+            doc.part := []
+        }
+        doc.kept := doc.h
+        doc.h := none
+        return false
+    }
+    alloc from := 0
+    for i, c in b {
+        if c != 10 { continue }
+        if length(doc.part) > 0 {
+            append(doc.part, b[from:i])
+            add_line(cmd.join(doc.part))
+            doc.part := []
+        } else {
+            add_line(b[from:i])
+        }
+        from := i + 1
+    }
+    if from < length(b) { append(doc.part, b[from:]) }
+    return true
+}
+
+# Reads until there is a line n (counted from 0), or all of it with n < 0.
+# Ctrl+C or q ends the waiting. Returns whether the line is there.
+proc need(n) {
+    alloc told := false
+    loop (n < 0 or n >= length(doc.lines)) and doc.h != none {
+        alloc before := length(doc.lines)
+        read_more(200)
+        if doc.h != none and st.keys != none and (length(doc.lines) == before or n < 0) {
+            if not told and n < 0 { status("reading; Ctrl+C ends it") }
+            told := true
+            alloc k := stdin_read_key()
+            if k == "\x03" or k == "q" {
+                st.said := "stopped"
+                if k == "q" and n >= 0 { leave(0) }
+                break
+            }
+        }
+    }
+    return n >= 0 and n < length(doc.lines)
+}
+
+# How long the text is can be said once all of it is read: so all of a file
+# that is not large, and of a pipe what has come already.
+proc ahead() {
+    alloc most := doc.small ? 64 : 1
+    loop most > 0 and doc.h != none and length(tcp_poll([doc.h], [], 0)[0]) > 0 {
+        read_more(0)
+        most -= 1
+    }
+    return none
+}
+
+proc open_file(n) {
+    st.at := n
+    if doc.h != none and doc.name != "-" { file_close(doc.h) }
+    if doc.kept != none and doc.name != "-" { file_close(doc.kept) }
+    alloc name := st.names[n]
+    doc.name := name
+    doc.lines := []
+    doc.part := []
+    doc.blank := false
+    doc.h := none
+    doc.kept := none
+    doc.small := false
+    st.top := [0, 0]
+    st.left := 0
+    forget()
+    if name == "-" {
+        # what came through a pipe cannot be read twice
+        if has_key(st.files, "-") {
+            doc.lines := st.files["-"].lines
+            doc.h := st.files["-"].h
+        } else {
+            alloc handed := env_get("OMG_LESS_PIPE")
+            doc.h := file_open(handed == none ? "/dev/fd/0" : f"/dev/fd/{handed}", "rb")
+        }
+        return true
+    }
+    alloc about := none
+    try { about := file_info(name, true) } except e { }
+    if about == none {
+        st.said := f"{name}: No such file or directory"
+        return false
+    }
+    if about.kind == "dir" {
+        st.said := f"{name} is a directory"
+        return false
+    }
+    doc.small := about.kind == "file" and about.size < 1048576
+    try { doc.h := file_open(name, "rb") } except e {
+        st.said := f"{name}: {cmd.why(e)}"
+        return false
+    }
+    return true
+}
+
+# --- lines into rows ---------------------------------------------------------
+
+proc forget() {
+    st.cache := {}
+    st.cached := 0
+    return none
+}
+
+# Where the pattern is in these bytes: [[from, to], ...]
+proc places(b) {
+    alloc out := []
+    if st.re == none or not pattern.found(st.re, b) { return out }
+    alloc at := 0
+    loop at <= length(b) {
+        alloc got := pattern.find(st.re, b, at)
+        if got == none { break }
+        if got[1] > got[0] { append(out, got) }
+        at := got[1] > got[0] ? got[1] : got[1] + 1
+    }
+    return out
+}
+
+# The rows that a line takes, each as text with its colours, which end with
+# it.
+proc rows_of(n) {
+    alloc key := f"{n}"
+    if has_key(st.cache, key) { return st.cache[key] }
+    if st.cached > 3000 { forget() }
+    alloc b := doc.lines[n]
+    alloc found := places(b)
+    alloc front := set.N ? 8 : 0
+    alloc room := st.columns - front > 4 ? st.columns - front : 4
+    alloc out := []
+    alloc row := []
+    alloc column := 0
+    alloc from := set.S ? st.left : 0
+    alloc colour := ""                 # what the text itself has asked for
+    alloc marked := false
+    alloc at := 0                      # the place in the bytes
+    alloc k := 0                       # the next find
+    alloc text := bytes_to_string(b)
+    alloc cut := false
+    alloc end := proc() {
+        if marked or colour != "" { append(row, "\x1b[0m") }
+        append(out, (front == 0 ? "" : (length(out) == 0 ? cmd.pad_left(f"{n + 1}", 7) + " " : "        ")) + list_join(row, ""))
+        row := []
+        if colour != "" { append(row, colour) }
+        if marked { append(row, "\x1b[7m") }
+        return none
+    }
+    alloc put := proc(sign, wide) {
+        if column + wide - from > room {
+            if set.S {
+                cut := true
+                return none
+            }
+            end()
+            column := 0
+        }
+        if column >= from { append(row, sign) }
+        column += wide
+        return none
+    }
+    alloc i := 0
+    alloc size := length(text)
+    loop i < size and not cut {
+        alloc c := text[i]
+        alloc code := ascii(c)
+        alloc inside := k < length(found) and at >= found[k][0] and at < found[k][1]
+        if inside != marked {
+            append(row, inside ? "\x1b[7m" : "\x1b[0m" + colour)
+            marked := inside
+        }
+        i += 1
+        at += code < 0x80 ? 1 : (code < 0x800 ? 2 : (code < 0x10000 ? 3 : 4))
+        if k < length(found) and at >= found[k][1] { k += 1 }
+        if code >= 32 and code != 127 {
+            put(c, width.of(code))
+        } elif c == "\t" {
+            alloc to := column + set.tab - column % set.tab
+            loop column < to and not cut {
+                alloc before := column
+                put(" ", 1)
+                # a new row: the rest of the tab is not carried over
+                if column <= before { break }
+            }
+        } elif c == "\x1b" and set.R and i < size and text[i] == "[" {
+            alloc j := i + 1
+            loop j < size and (text[j] < "@" or text[j] > "~") { j += 1 }
+            if j < size and text[j] == "m" {
+                alloc what := text[i + 1:j]
+                colour := what == "" or what == "0" ? "" : colour + f"\x1b[{what}m"
+                append(row, f"\x1b[{what}m" + (marked ? "\x1b[7m" : ""))
+            }
+            at += j + 1 - i
+            i := j + 1
+        } else {
+            alloc sign := c == "\x1b" ? "ESC" : "^" + (code == 127 ? "?" : chr(code + 64))
+            if not marked { append(row, "\x1b[7m") }
+            for one in sign { put(one, 1) }
+            if not marked { append(row, "\x1b[0m" + colour) }
+        }
+    }
+    end()
+    st.cache[key] := out
+    st.cached += 1
+    return out
+}
+
+# --- places ------------------------------------------------------------------
+
+# n rows further. Returns the place, and how many there were.
+proc further(place, n) {
+    alloc [line, row] := place
+    alloc moved := 0
+    loop moved < n {
+        if not need(line) { break }
+        alloc rows := length(rows_of(line))
+        if row + 1 < rows { row += 1 } elif need(line + 1) {
+            line += 1
+            row := 0
+        } else {
+            break
+        }
+        moved += 1
+    }
+    return [[line, row], moved]
+}
+
+proc before(place, n) {
+    alloc [line, row] := place
+    loop n > 0 {
+        if row > 0 { row -= 1 } elif line > 0 {
+            line -= 1
+            row := length(rows_of(line)) - 1
+        } else {
+            break
+        }
+        n -= 1
+    }
+    return [line, row]
+}
+
+proc is_before(a, b) { return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]) }
+
+# Where the last screen begins.
+proc last_top() {
+    alloc n := length(doc.lines)
+    if n == 0 { return [0, 0] }
+    return before([n - 1, length(rows_of(n - 1)) - 1], st.rows - 1)
+}
+
+# Is the last row of the text on the screen?
+proc at_end() {
+    alloc [_, moved] := further(st.top, st.rows)
+    return moved < st.rows and doc.h == none
+}
+
+proc go_down(n) {
+    alloc [place, _] := further(st.top, n)
+    alloc [_, seen] := further(place, st.rows - 1)
+    if seen < st.rows - 1 {
+        alloc last := last_top()
+        place := is_before(last, st.top) ? st.top : last
+    }
+    st.top := place
+    return none
+}
+
+# To a line, which comes first on the screen if there is enough behind it.
+proc go_to(line) {
+    need(line)
+    if line >= length(doc.lines) { line := length(doc.lines) - 1 }
+    st.top := [line < 0 ? 0 : line, 0]
+    alloc [_, seen] := further(st.top, st.rows - 1)
+    if seen < st.rows - 1 { st.top := last_top() }
+    return none
+}
+
+# --- the screen --------------------------------------------------------------
+
+proc size() {
+    alloc now := terminal_size(1) ?? [24, 80]
+    alloc [rows, columns] := [now[0] > 1 ? now[0] - 1 : 1, now[1] > 0 ? now[1] : 80]
+    if rows == st.rows and columns == st.columns { return false }
+    st.rows := rows
+    st.columns := columns
+    forget()
+    if st.top[0] < length(doc.lines) and st.top[1] >= length(rows_of(st.top[0])) { st.top := [st.top[0], 0] }
+    return true
+}
+
+proc status(text) {
+    cmd.text(f"\x1b[{st.rows + 1};1H\x1b[K\x1b[7m{text}\x1b[0m")
+    cmd.flush()
+    return none
+}
+
+proc draw() {
+    alloc out := ["\x1b[?25l\x1b[H"]
+    alloc place := st.top
+    alloc shown := 0
+    alloc last := st.top[0]
+    loop shown < st.rows and need(place[0]) {
+        # cleared first: behind a row that is full there is no place to clear
+        append(out, "\x1b[K" + rows_of(place[0])[place[1]] + "\r\n")
+        last := place[0]
+        shown += 1
+        alloc [next, moved] := further(place, 1)
+        if moved == 0 { break }
+        place := next
+    }
+    for _ in shown..st.rows { append(out, "\x1b[K~\r\n") }
+    cmd.text(list_join(out, ""))
+    ahead()
+    if st.said != "" {
+        status(st.said)
+        st.said := ""
+    } else {
+        alloc total := length(doc.lines)
+        alloc name := doc.name == "-" ? "" : doc.name + " "
+        if length(st.names) > 1 { name := name + f"({st.at + 1} of {length(st.names)}) " }
+        alloc end := doc.h == none and last + 1 >= total and place[1] + 1 >= (total > 0 ? length(rows_of(total - 1)) : 1)
+        alloc all := doc.h == none ? f" of {total}" + (total > 0 ? f", {(last + 1) * 100 // total}%" : "") : ""
+        alloc hint := st.hinted ? "" : "  (h helps, q ends)"
+        if set.more {
+            status(f"--More--{doc.h == none and total > 0 ? f"({(last + 1) * 100 // total}%)" : ""}")
+        } else {
+            alloc text := name + (total == 0 ? "empty" : f"{st.top[0] + 1}-{last + 1}{all}") + (end ? " (END)" : "") + hint
+            status(length(text) >= st.columns ? text[:st.columns - 1] : text)
+        }
+        st.hinted := true
+    }
+    cmd.text("\x1b[?25h")
+    cmd.flush()
+    return none
+}
+
+proc leave(code) {
+    stdin_set_raw(false)
+    cmd.text(set.X ? "\r\x1b[K" : f"\x1b[{st.rows + 1};1H\x1b[K\x1b[?1049l")
+    cmd.finish(code)
+}
+
+# --- keys --------------------------------------------------------------------
+
+# The next key, by its name if it has one. While nobody types, the size of the
+# screen is looked at now and then.
+proc key() {
+    loop true {
+        alloc k := stdin_read_key()
+        if k == false {
+            tcp_poll([st.keys], [], 500)
+            if terminal_size(1) == none { cmd.finish(1) }
+            if size() { draw() }
+            continue
+        }
+        if k != "\x1b" { return k }
+        alloc rest := ""
+        alloc tries := 0
+        loop tries < 5 {
+            alloc more := stdin_read_key()
+            if more == false {
+                tcp_poll([st.keys], [], 10)
+                tries += 1
+                continue
+            }
+            rest += more
+            if length(rest) > 1 and more >= "@" and more <= "~" { break }
+        }
+        alloc names := {"[A": "up", "OA": "up", "[B": "down", "OB": "down", "[C": "right", "OC": "right", "[D": "left", "OD": "left",
+            "[5~": "pageup", "[6~": "pagedown", "[H": "home", "OH": "home", "[1~": "home", "[7~": "home", "[F": "end", "OF": "end",
+            "[4~": "end", "[8~": "end", "v": "pageup"}
+        return has_key(names, rest) ? names[rest] : "escape"
+    }
+}
+
+# A line that is typed behind `sign`, or none when somebody gave up.
+proc typed(sign) {
+    alloc text := ""
+    loop true {
+        cmd.text(f"\x1b[{st.rows + 1};1H\x1b[K{sign}{text}")
+        cmd.flush()
+        alloc k := key()
+        if k == "\r" or k == "\n" { return text }
+        if k == "\x03" or k == "escape" { return none }
+        if k == "\x7f" or k == "\x08" {
+            if text == "" { return none }
+            text := text[:length(text) - 1]
+        } elif k == "\x15" {
+            text := ""
+        } elif length(k) == 1 and k >= " " {
+            text += k
+        }
+    }
+}
+
+# --- looking for something ---------------------------------------------------
+
+proc compiled(text) {
+    alloc small := true
+    for c in text { small := small and not (c >= "A" and c <= "Z") }
+    # a mistake in the pattern ends a command; here it is only said
+    try {
+        return pattern.compile([string_bytes(text)], {extended: true, fold: set.I or (set.i and small)})
+    } except e { }
+    return none
+}
+
+# The nth line with it, behind or before the first one on the screen.
+proc look(times, back) {
+    if st.re == none {
+        st.said := "nothing was looked for yet"
+        return none
+    }
+    alloc line := st.top[0]
+    loop times > 0 {
+        line += back ? -1 : 1
+        if line < 0 or (not back and not need(line)) {
+            if st.said == "" { st.said := "not found" }
+            return none
+        }
+        if pattern.found(st.re, doc.lines[line]) { times -= 1 }
+    }
+    go_to(line)
+    return none
+}
+
+proc search(back) {
+    alloc text := typed(back ? "?" : "/")
+    if text == none { return none }
+    if text != "" {
+        alloc re := compiled(text)
+        if re == none {
+            st.said := f"'{text}' is no pattern"
+            return none
+        }
+        st.re := re
+        forget()
+    }
+    st.back := back
+    look(1, back)
+    return none
+}
+
+# --- all of it ---------------------------------------------------------------
+
+proc switch_file(by) {
+    alloc to := st.at + by
+    if to < 0 or to >= length(st.names) {
+        st.said := by > 0 ? "this is the last file" : "this is the first file"
+        return false
+    }
+    if doc.name == "-" {
+        st.files["-"] := {lines: doc.lines, h: doc.h}
+        doc.h := none
+        doc.kept := none
+    }
+    open_file(to)
+    return true
+}
+
+proc show_help() {
+    cmd.text("\x1b[H\x1b[J" + list_join([line[:st.columns] for line in cmd.fields_of(HELP, "\n")[:st.rows]], "\r\n"))
+    status("q ends this help")
+    loop true {
+        if key() in ["q", "\r", " ", "\x03", "escape", "h"] { return none }
+    }
+}
+
+# New lines at the end are shown as they come.
+proc follow() {
+    need(-1)
+    st.top := last_top()
+    draw()
+    status("waiting for more; Ctrl+C ends it")
+    if doc.h == none { doc.h := doc.kept }
+    loop doc.h != none {
+        alloc before := length(doc.lines)
+        read_more(100)
+        # the end of a file is only the end for now
+        if doc.h == none and doc.name != "-" {
+            doc.h := doc.kept
+            sleep_ms(200)
+        }
+        if length(doc.lines) > before {
+            st.cache := {}
+            st.top := last_top()
+            draw()
+            status("waiting for more; Ctrl+C ends it")
+        }
+        alloc k := stdin_read_key()
+        if k == "\x03" or k == "q" { break }
+    }
+    return none
+}
+
+proc toggle() {
+    alloc k := key()
+    if k not in ["N", "S", "i", "I", "R"] {
+        st.said := f"there is no option -{length(k) == 1 and k >= " " ? k : "?"} here"
+        return none
+    }
+    set[k] := not set[k]
+    forget()
+    st.left := 0
+    st.top := [st.top[0], 0]
+    st.said := {"N": "line numbers", "S": "long lines are cut off", "i": "small letters are for all", "I": "capital letters do not matter", "R": "colours"}[k] + (set[k] ? ": on" : ": off")
+    return none
+}
+
+# Shows a file until somebody has seen enough.
+proc session() {
+    alloc count := ""
+    loop true {
+        if count == "" { draw() } else { status(":" + count) }
+        alloc k := key()
+        if k >= "0" and k <= "9" and length(k) == 1 and (k != "0" or count != "") {
+            count := length(count) < 9 ? count + k : count
+            continue
+        }
+        alloc n := count == "" ? none : int(count)
+        count := ""
+        match k {
+            case "q", "Q", "\x03" { return 0 }
+            case " ", "f", "\x06", "\x16", "pagedown" {
+                if at_end() and (set.E or set.more) {
+                    if st.at + 1 == length(st.names) { return 0 }
+                    switch_file(1)
+                } else {
+                    go_down(n ?? st.rows)
+                }
+            }
+            case "b", "\x02", "pageup" { st.top := before(st.top, n ?? st.rows) }
+            case "d", "\x04" {
+                if n != none { st.half := n }
+                go_down(st.half > 0 ? st.half : (st.rows + 1) // 2)
+            }
+            case "u", "\x15" {
+                if n != none { st.half := n }
+                st.top := before(st.top, st.half > 0 ? st.half : (st.rows + 1) // 2)
+            }
+            case "j", "e", "\r", "\n", "\x0e", "\x05", "down" {
+                if at_end() and set.more { return 0 }
+                go_down(n ?? 1)
+            }
+            case "k", "y", "\x10", "\x0b", "\x19", "up" { st.top := before(st.top, n ?? 1) }
+            case "g", "<", "home" { go_to(n == none ? 0 : n - 1) }
+            case "G", ">", "end" {
+                if n == none {
+                    need(-1)
+                    st.top := last_top()
+                } else {
+                    go_to(n - 1)
+                }
+            }
+            case "p", "%" {
+                need(-1)
+                go_to(length(doc.lines) * (n ?? 0) // 100)
+            }
+            case "right" {
+                if set.S {
+                    st.left += n ?? st.columns // 2
+                    forget()
+                }
+            }
+            case "left" {
+                st.left := st.left > (n ?? st.columns // 2) ? st.left - (n ?? st.columns // 2) : 0
+                forget()
+            }
+            case "/" { search(false) }
+            case "?" { search(true) }
+            case "n" { look(n ?? 1, st.back) }
+            case "N" { look(n ?? 1, not st.back) }
+            case "m" { st.marks[key()] := st.top }
+            case "'" {
+                alloc mark := key()
+                if has_key(st.marks, mark) { st.top := st.marks[mark] } else { st.said := "there is no such mark" }
+            }
+            case "F" { follow() }
+            case "h", "H" { show_help() }
+            case "-" {
+                status("-")
+                toggle()
+            }
+            case "=", "\x07" {
+                st.said := f"{doc.name == "-" ? "what came through the pipe" : doc.name}, line {st.top[0] + 1}" + (doc.h == none ? f" of {length(doc.lines)}" : "")
+            }
+            case ":" {
+                status(":")
+                alloc then := key()
+                if then == "n" { switch_file(n ?? 1) } elif then == "p" { switch_file(0 - (n ?? 1)) } elif then == "q" { return 0 } else { st.said := "only :n, :p and :q are known" }
+            }
+            case "Z" { if key() == "Z" { return 0 } }
+        }
+    }
+}
+
+# Nobody looks at it, so all of it goes on as it is.
+proc pass_on(names) {
+    for name in names {
+        alloc h := cmd.open(name)
+        if h == none { continue }
+        loop true {
+            alloc b := cmd.piece(h)
+            if length(b) == 0 { break }
+            cmd.put(b)
+        }
+        cmd.close(h)
+    }
+    return none
+}
+
+# The text comes through standard input, where the keys come from otherwise.
+# So this program starts itself once more, with the terminal as standard input
+# and the pipe at another descriptor.
+proc apart() {
+    alloc h := file_open("/dev/fd/0", "rb")
+    alloc p := none
+    try {
+        p := process_start([executable_path(), *args[1:]], {stdin: "</dev/tty", fds: {"9": h}, env: {OMG_LESS_PIPE: "9"}})
+    } except e {
+        cmd.fail(f"the terminal cannot be read: {cmd.why(e)}")
+    }
+    cmd.finish(process_wait(p.process, -1))
+}
+
+proc main(more) {
+    cmd.st.usage := USAGE
+    set.more := more
+    set.X := more
+    alloc words := []
+    for one in cmd.fields_of(env_get("LESS") ?? "", " ") {
+        if one != "" and not more { append(words, one[0] == "-" ? one : "-" + one) }
+    }
+    alloc first := []
+    for w in args[1:] {
+        if length(w) > 1 and w[0] == "+" { append(first, w[1:]) } else { append(words, w) }
+    }
+    alloc o := cmd.parse(words, "EeFRrSNniIXsp:x:qMmfcdlu", LONG)
+    set.N := o.N > 0
+    set.S := o.S > 0
+    set.i := o.i > 0
+    set.I := o.I > 0
+    set.R := o.R + o.r > 0
+    set.s := o.s > 0
+    set.F := o.F > 0
+    set.E := o.E + o.e > 0
+    set.X := set.X or o.X > 0
+    if o.x != none {
+        set.tab := cmd.number(o.x, "tabs")
+        if set.tab == 0 { cmd.fail("tabs lead at least one column on") }
+    }
+    if o.p != none { append(first, "/" + o.p) }
+    alloc piped := not cmd.is_terminal(0)
+    st.names := length(o.rest) > 0 ? o.rest : ["-"]
+    if length(o.rest) == 0 and not piped and env_get("OMG_LESS_PIPE") == none { cmd.bad_usage("which file?") }
+    if not cmd.is_terminal(1) {
+        pass_on(st.names)
+        return none
+    }
+    if piped { apart() }
+    st.keys := file_open("/dev/fd/0", "rb")
+    size()
+    # begins with the first that can be read
+    alloc wrong := []
+    loop not open_file(length(wrong)) {
+        append(wrong, st.said)
+        if length(wrong) == length(st.names) {
+            for one in wrong { cmd.complain(one) }
+            cmd.finish(1)
+        }
+    }
+    st.said := list_join(wrong, "; ")
+    stdin_set_raw(true)
+    if set.F and length(st.names) == 1 {
+        # one that fits on the screen is only printed
+        alloc [_, moved] := further([0, 0], st.rows)
+        if moved < st.rows and doc.h == none {
+            stdin_set_raw(false)
+            for n in 0..length(doc.lines) {
+                for row in rows_of(n) { cmd.line(row) }
+            }
+            return none
+        }
+    }
+    if not set.X { cmd.text("\x1b[?1049h") }
+    for command in first {
+        if command[0] == "/" and length(command) > 1 {
+            st.re := compiled(command[1:])
+            if st.re == none { st.said := f"'{command[1:]}' is no pattern" } elif not need(0) or not pattern.found(st.re, doc.lines[0]) { look(1, false) }
+        } elif command == "G" {
+            need(-1)
+            st.top := last_top()
+        } elif command == "F" {
+            follow()
+        } elif cmd.digits(command) {
+            go_to(int(command) - 1)
+        }
+    }
+    alloc code := session()
+    leave(code)
+    return none
+}
