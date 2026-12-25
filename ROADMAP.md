@@ -14,8 +14,7 @@ unchanged, and much of what a system needs exists as OMG programs in
 player. So the shortest way to a useful OS is to make those programs run
 well on it, not to write smaller copies of them inside the kernel. What
 is left between here and a system that somebody can use every day is real
-hardware, a review of its security, a file system that stays as it is,
-and a first release.
+hardware, a review of its security, and a first release.
 
 ## Milestones
 
@@ -89,8 +88,8 @@ seen in QEMU only. T9 needs a person with a machine.*
 - **Done when** somebody who does not know the project has installed it
   from a published file, kept data on it, and updated it.
 
-*Items: K31 (before anything is released), I3, I4, I6 to I9, K29, L16, T6.
-Done: I1, I2, I5, K20, K21.*
+*Items: I4, I7 to I10, K29, L16, T6.
+Done: I1, I2, I3, I5, I6, K20, K21, K31.*
 
 ## The language, alongside
 
