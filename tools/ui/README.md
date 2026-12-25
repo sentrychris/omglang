@@ -133,6 +133,11 @@ to the server itself, in [`xwindow.omg`](xwindow.omg); elsewhere, and with
 nothing can be dragged from them to other programs, and they do not know
 dead keys: `´` and `e` make é in the others, on any desktop.
 
+The others also answer when a desktop asks whether the program is still
+there (`_NET_WM_PING`). They do so in `win.turn()`: whoever works for more
+than a few seconds without it is taken for a program that hangs, and the
+user is offered to end it.
+
 ## The keyboard
 
 | Keys | |

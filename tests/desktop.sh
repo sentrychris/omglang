@@ -8,6 +8,7 @@
 #             moves, resizes, minimises, copies, pastes and closes. What
 #             the server says about the windows, single pixels of the
 #             screen, and all that each program was told, have to be right.
+#   silent    a program that stops answering, and one that starts again
 #   protocol  a program that speaks the protocol itself: who is let in,
 #             what is refused, what a shell can see and do, and thousands
 #             of random requests that must not hurt anybody else.
@@ -42,7 +43,7 @@ dt_build() {
 # dt_run <script>: run it on a server of its own, which picks a display
 # that is free. Everything it printed goes to <script>.out.
 dt_run() {
-    sed -e "s|ECHO|$DT/echo|" -e "s|LOGS|$DT|" -e "s|PROTOCOL|$DT/protocol.sh|" -e "s|INNER|$DT/inner.sh|" \
+    sed -e "s|ECHO|$DT/echo|" -e "s|LOGS|$DT|" -e "s|PROTOCOL|$DT/protocol.sh|" -e "s|INNER|$DT/inner.sh|" -e "s|HANG|$DT/hang|" -e "s|WAKE|$(command -v touch)|" \
         "tests/desktop/$1.script" > "$DT/$1.script"
     "${@:2}" --script "$DT/$1.script" 2>&1 | grep --line-buffered -v '^DISPLAY=' > "$DT/$1.out"
 }
@@ -77,7 +78,13 @@ else
     dt_build server tools/desktop/server/server.omg
     dt_build echo tests/desktop/echo.omg
     dt_build protocol tests/desktop/protocol.omg
+    dt_build hang tests/desktop/hang.omg
 
+    dt_build pulse tests/desktop/pulse.omg
+    assert_contains "which programs do not answer, by a clock that jumps" "PASS [pulse]" "$("$DT/pulse" 2>&1)"
+
+    # this one waits most of the time
+    dt_run silent "$DT/server" &
     dt_run user "$DT/server"
     assert_eq "a user with two windows: what the server says" \
         "$(cat tests/desktop/user.expected)" "$(cat "$DT/user.out")"
@@ -99,6 +106,10 @@ else
         "$(cat tests/desktop/protocol.expected)" "$(cat "$DT/protocol.said")"
     assert_eq "the protocol: what the server says" \
         "$(sort tests/desktop/protocol-server.expected)" "$(sort "$DT/protocol.out")"
+
+    wait
+    assert_eq "a program that does not answer" \
+        "$(cat tests/desktop/silent.expected)" "$(cat "$DT/silent.out")"
 
     printf '#!/bin/sh\nexec "%s" --window --size 640x400 --run "%s" inner 200 100 208040 "%s"\n' \
         "$DT/server" "$DT/echo" "$DT/inner" > "$DT/inner.sh"
