@@ -1,0 +1,398 @@
+;;;omg
+
+# tools/apps/logs/pages.omg
+#
+# What the window of the log viewer shows and does, apart from logs.omg
+# so that tests/monitor/monitor_test.omg can drive it with no window on a
+# screen:
+#
+#     alloc v := Viewer(win, "/var/log", ["/tmp/build.log"])
+#     win.show(v.root)
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lib/utf8.omg" as utf8
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "../../ui/icons.omg" as icons
+import "../../ui/lists.omg" as lists
+import "tail.omg" as tail
+
+alloc MOST := 4000000              # bytes of a log that are read when it is opened
+alloc TOO_MANY := 200000           # with more lines than this it is opened again
+alloc LOOK := 5000                 # how often to look for new logs, in ms
+alloc SHOWS := ["All lines", "Warnings and errors", "Errors"]
+
+# --- the lines ----------------------------------------------------------------------------
+
+# Lines of a log, in the order they have in it. `log` is a tail.Log, and
+# a row is the number of a line there.
+class Lines extends lists.Rows {
+    alloc row := 20
+    alloc many := true
+    alloc rows_high := 12
+    alloc on_moving := none        # proc(), when it begins or ends to stay at the end
+
+    proc init(name, fn) {
+        super.init()
+        self.name := name
+        self.fn := fn
+        self.log := none
+        self.levels := []          # how bad each is, -1 when nobody has asked yet
+        self.words := []           # what is looked for, in small letters
+        self.least := 0            # and how bad it has to be
+        self.moving := true        # does it stay at the end when lines come?
+    }
+
+    # Another log, or the same read again.
+    proc set_log(log) {
+        self.log := log
+        self.levels := []
+        self.choose_all()
+        self.to_end()
+        return none
+    }
+    # Look for these words and levels.
+    proc look_for(words, least) {
+        self.words := words
+        self.least := least
+        alloc was := self.at
+        self.choose_all()
+        if has_key(self.place, was) { self.set_at(was) } else { self.to_end() }
+        return none
+    }
+
+    proc choose_all() {
+        self.at := -1
+        self.from := -1
+        self.picked := {}
+        self.hot_row := -1
+        self.set_order([])
+        self.top := 0
+        self.add_from(0)
+        return none
+    }
+    # The lines from number `first` on are new.
+    proc add_from(first) {
+        alloc end := self.at_end()
+        alloc lines := self.log == none ? [] : self.log.lines
+        list_truncate(self.levels, first < length(self.levels) ? first : length(self.levels))
+        loop length(self.order) > 0 and self.order[length(self.order) - 1] >= first {
+            dict_delete(self.place, list_pop(self.order))
+        }
+        for i in first..length(lines) {
+            append(self.levels, -1)
+            if self.wanted(i) {
+                self.place[i] := length(self.order)
+                append(self.order, i)
+            }
+        }
+        self.changed()
+        if end { self.to_end() }
+        return none
+    }
+    proc wanted(i) {
+        if self.least > 0 and self.level(i) < self.least { return false }
+        if length(self.words) > 0 {
+            alloc text := core.lower(self.log.lines[i])
+            for w in self.words {
+                if str_find(text, w) < 0 { return false }
+            }
+        }
+        return true
+    }
+    proc level(i) {
+        if self.levels[i] < 0 { self.levels[i] := tail.level_of(self.log.lines[i]) }
+        return self.levels[i]
+    }
+
+    # Is the last line in sight? Then new ones move the others up.
+    proc at_end() {
+        alloc v := self.view()
+        return self.moving or self.top + v[3] >= self.full_h() - theme.px(self.row) // 2
+    }
+    proc to_end() {
+        self.moving := true
+        self.roll_to(self.full_h())
+        return none
+    }
+    proc arrange() {
+        super.arrange()
+        if self.moving { super.roll_to(self.full_h()) }
+        return none
+    }
+    # Whoever scrolls up wants to read, and whoever scrolls down to the
+    # last line wants to see the next ones.
+    proc roll_to(at) {
+        super.roll_to(at)
+        if self.h > 0 {
+            alloc was := self.moving
+            self.moving := self.top + self.view()[3] >= self.full_h() - theme.px(self.row) // 2
+            if was != self.moving and self.on_moving != none { self.on_moving() }
+        }
+        return none
+    }
+
+    proc text_of(i) { return self.log.lines[i] }
+    proc states() {
+        alloc out := super.states()
+        if self.moving { append(out, "following") }
+        return out
+    }
+    proc key(name, held) {
+        if held == core.CTRL and (name == "c" or name == "C") {
+            self.copy()
+            return true
+        }
+        if self.at < 0 and held == 0 and length(self.order) > 0 {
+            # No line is chosen: begin with those that are seen, not with the
+            # first of a hundred thousand.
+            alloc high := theme.px(self.row)
+            alloc page := self.view()[3]
+            alloc end := length(self.order) - 1
+            if name == "pageup" { self.roll_to(self.top - page + high)  return true }
+            if name == "pagedown" { self.roll_to(self.top + page - high)  return true }
+            if name == "up" { self.choose(self.order[core.least_of(end, (self.top + page) // high - 1)], 0)  return true }
+            if name == "down" { self.choose(self.order[core.least_of(end, (self.top + high - 1) // high)], 0)  return true }
+        }
+        return super.key(name, held)
+    }
+    proc picked_text(most) {
+        alloc p := self.picks()
+        return list_join([self.log.lines[i] for i in p[0:most]], "\n")
+    }
+    proc copy() {
+        if self.win != none and length(self.picks()) > 0 { self.win.copy(self.picked_text(TOO_MANY)) }
+        return none
+    }
+
+    # Which characters of a line are looked for: [[from, to], ...].
+    proc found(cps) {
+        alloc out := []
+        alloc text := core.lower(utf8.encode(cps))
+        for w in self.words {
+            alloc n := length(w)
+            alloc at := str_find(text, w)
+            loop at >= 0 {
+                append(out, [at, at + n])
+                at := str_find(text, w, at + n)
+            }
+        }
+        return out
+    }
+    proc paint_cells(i, x, y, w, h, ink, muted) {
+        alloc c := theme.color
+        alloc f := theme.font("code")
+        alloc side := theme.px(24)
+        alloc level := self.level(i)
+        alloc size := theme.px(14)
+        if level == tail.ERROR { icons.draw("error", x + theme.px(5), y + (h - size) // 2, size, c.danger) }
+        if level == tail.WARNING { icons.draw("warning", x + theme.px(5), y + (h - size) // 2, size, c.warning) }
+        # no more than can be seen: a line may have 100,000 characters
+        alloc each := letters.advance(f, 48)
+        alloc room := w - side - theme.px(6)
+        alloc text := self.log.lines[i]
+        alloc cps := utf8.cps(text[0:floor(room / each) + 2])
+        for m in self.found(cps) {
+            alloc x0 := x + side + floor(m[0] * each)
+            alloc x1 := core.least_of(x + w, x + side + ceil(m[1] * each))
+            canvas.fill(x0, y + h - theme.px(3), x1 - x0, theme.px(2), c.accent)
+        }
+        return core.text_in(cps, "code", x + side, y, room, h, "start", ink)
+    }
+}
+
+# --- the window ------------------------------------------------------------------------------
+
+proc thousands(n) {
+    return n < 1000 ? f"{n}" : thousands(n // 1000) + "," + f"{1000 + n % 1000}"[1:]
+}
+
+proc ago(ms) {
+    alloc s := ms // 1000
+    if s < 60 { return "now" }
+    if s < 3600 { return f"{s // 60} min" }
+    if s < 86400 { return f"{s // 3600} h" }
+    return f"{s // 86400} d"
+}
+
+class Viewer {
+    # folder: where logs are. files: others to show, which come first.
+    proc init(win, folder, files) {
+        self.win := win
+        self.folder := folder
+        self.files := files[:]
+        self.inside := []              # what logs_in() found
+        self.logs := []                # those in the list: {path, name, size, changed}
+        self.log := none               # the one that is shown, a tail.Log
+        self.asks := ui.open_file      # what asks for another one
+        self.make()
+        self.look()
+        if length(self.logs) > 0 {
+            self.list.set_at(0)
+            self.open(self.logs[0].path)
+        }
+        win.every(1000, proc() { self.turn() })
+        win.every(LOOK, proc() { self.look() })
+    }
+
+    proc make() {
+        self.list := ui.set(ui.List("Logs", [], proc(l) {
+            if l.at >= 0 { self.open(self.logs[l.at].path) }
+            }), {empty: "There are no logs.", rows_high: 12})
+        self.find := ui.set(ui.Field("Find", "", proc(f) { self.search() }), {hint: "Show lines with these words", icon: "search", grow: 1})
+        self.show := ui.set(ui.Choice("Show", SHOWS, 0, proc(at) { self.search() }), {width: 180})
+        self.newest := ui.set(ui.Button("Newest", proc() { self.lines.to_end() }), {icon: "down", tip: "Go to the end and stay there"})
+        self.lines := ui.set(Lines("Lines", proc(l) { self.tell() }), {grow: 1})
+        self.lines.on_moving := proc() { self.tell() }
+        self.lines.menu := proc() { return [ui.set(ui.item("Copy", "Ctrl+C", proc() { self.lines.copy() }), {icon: "copy"})] }
+        # Lines are cut short in the list. Here they are whole.
+        self.whole := ui.set(ui.Area("Chosen lines", "", none), {readonly: true, kind: "code", rows_high: 4, hint: "Choose a line to see all of it here"})
+        self.status := ui.set(ui.Label(""), {kind: "small", color: "muted", grow: 1})
+        self.follows := ui.set(ui.Label(""), {kind: "small", color: "muted"})
+        alloc right := ui.set(ui.Column([
+            ui.Row([self.find, self.show, self.newest]),
+            ui.set(ui.Split(self.lines, self.whole), {upright: true, part: 0.78, grow: 1})
+            ]), {gap: 10})
+        self.root := ui.set(ui.Column([
+            ui.MenuBar([
+                ["File", [
+                    ui.set(ui.item("Open...", "Ctrl+O", proc() { self.ask() }), {icon: "open"}),
+                    ui.line(),
+                    ui.item("Quit", "Ctrl+Q", proc() { self.win.quit() })
+                ]],
+                ["View", proc() {
+                    return [
+                        ui.item("Find", "Ctrl+F", proc() { self.win.set_focus(self.find) }),
+                        ui.item("Newest", "Ctrl+End", proc() { self.lines.to_end() }),
+                        ui.line(),
+                        *[ui.set(ui.item(s, "", proc() {
+                            self.show.set_at(i)
+                            self.search()
+                            }), {on: self.show.at == i}) for i, s in SHOWS]
+                    ]
+                }]
+            ]),
+            ui.set(ui.Box(ui.set(ui.Split(self.list, right), {part: 0.27})), {pad: 12, grow: 1}),
+            ui.set(ui.Box(ui.Row([self.status, self.follows])), {pad: 6, fill: "head"})
+            ]), {gap: 0})
+        return none
+    }
+
+    # --- which logs there are ---
+
+    # Called every few seconds: services come and go, and so do their logs.
+    proc look() {
+        self.inside := tail.logs_in(self.folder, 3, self.inside)
+        alloc logs := []
+        alloc have := {}
+        for path in self.files {
+            try {
+                append(logs, {path: path, name: path, size: file_size(path), changed: file_mtime(path)})
+                have[path] := true
+            } except e { }
+        }
+        for l in self.inside {
+            if not has_key(have, l.path) { append(logs, l) }
+        }
+        self.logs := logs
+        alloc now := time_ms()
+        alloc items := [{text: l.name, icon: "", note: ago(now - l.changed)} for l in logs]
+        if items != self.list.items {
+            self.list.set_items(items)
+            self.mark()
+            if self.list.hot { self.list.hot_row := self.list.under(self.win.mouse[0], self.win.mouse[1]) }
+        }
+        if self.log == none and length(logs) > 0 {
+            self.open(logs[0].path)
+            self.mark()
+        }
+        return none
+    }
+    # The log that is shown is the one that is chosen in the list, which
+    # does not scroll for it.
+    proc mark() {
+        self.list.at := -1
+        for i, l in self.logs {
+            if self.log != none and l.path == self.log.path { self.list.at := i }
+        }
+        self.list.from := self.list.at
+        return self.list.damage()
+    }
+
+    proc ask() {
+        self.asks(self.win, {title: "Open a log", folder: self.folder, kinds: [["All files", []], ["Logs", [".log"]]]}, proc(path) { self.add(path) })
+        return none
+    }
+    proc add(path) {
+        if not file_exists(path) or is_dir(path) {
+            ui.message(self.win, "There is no such file", path, "warning")
+            return none
+        }
+        self.files := [path, *[p for p in self.files if p != path]]
+        self.look()
+        self.open(path)
+        self.mark()
+        self.list.show_row(self.list.at)
+        return none
+    }
+
+    # --- one of them ---
+
+    proc open(path) {
+        if self.log != none and self.log.path == path { return none }
+        self.log := tail.Log(path, MOST)
+        self.lines.set_log(self.log)
+        self.tell()
+        return none
+    }
+
+    # Called every second: what has been written since?
+    proc turn() {
+        if self.log == none { return none }
+        alloc n := self.log.more()
+        if n >= 0 and length(self.log.lines) > TOO_MANY {
+            self.log.load()
+            n := -1
+        }
+        if n < 0 {
+            self.lines.set_log(self.log)
+        } elif n < length(self.log.lines) {
+            self.lines.add_from(n)
+        } else {
+            return none
+        }
+        self.tell()
+        return none
+    }
+
+    proc search() {
+        alloc typed := core.lower(self.find.text())
+        alloc words := []
+        alloc from := 0
+        loop from < length(typed) {
+            alloc to := str_find(typed, " ", from)
+            if to < 0 { to := length(typed) }
+            if to > from { append(words, typed[from:to]) }
+            from := to + 1
+        }
+        self.lines.look_for(words, self.show.at)
+        self.tell()
+        return none
+    }
+
+    # What is said around the lines.
+    proc tell() {
+        alloc text := self.lines.picked_text(200)
+        if text != self.whole.text() { self.whole.set_text(text) }
+        self.follows.set_text(self.log == none ? "" : (self.lines.moving ? "New lines appear by themselves" : "Newest goes to the end"))
+        if self.log == none { return none }
+        alloc all := length(self.log.lines)
+        alloc seen := length(self.lines.order)
+        self.lines.empty := all > 0 ? "No line is like that." : (self.log.wrong != "" ? "This log cannot be read. Perhaps it is only for the administrator." : "Nothing is in this log.")
+        alloc n := seen == all ? thousands(all) : f"{thousands(seen)} of {thousands(all)}"
+        self.status.set_text(f"{n} {all == 1 ? "line" : "lines"} in {self.log.path}{self.log.cut ? ", older ones are left out" : ""}")
+        return none
+    }
+}

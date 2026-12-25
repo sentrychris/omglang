@@ -1,0 +1,342 @@
+;;;omg
+
+# tools/apps/monitor/pages.omg
+#
+# What the window of the system monitor shows and does. It is apart from
+# monitor.omg so that tests/monitor/monitor_test.omg can drive it with no
+# window on a screen, a /proc of its own, and nobody harmed:
+#
+#     alloc m := Monitor(win, system.System(""), system.kill)
+#     win.show(m.root)
+#
+# The last one is what ends a process: see system.omg.
+
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+import "system.omg" as system
+import "graph.omg" as graph
+
+alloc KEEP := 3600000              # an hour of samples
+alloc SPANS := [["1 minute", 60000], ["10 minutes", 600000], ["1 hour", 3600000]]
+alloc MEMORY := [["Used", "memory"], ["Swap", "swap"]]
+alloc PACES := [["Every second", 1000], ["Every 2 seconds", 2000], ["Every 5 seconds", 5000], ["Paused", 0]]
+
+# A table in which the Delete key means something.
+class Processes extends ui.Table {
+    alloc on_delete := none
+    proc key(name, held) {
+        if name == "delete" and self.on_delete != none and self.at >= 0 {
+            self.on_delete(held == core.SHIFT)
+            return true
+        }
+        return super.key(name, held)
+    }
+}
+
+# A graph and what stands over it. All want the same room, whatever they
+# have to say, so that they line up.
+class Panel extends ui.Column {
+    alloc gap := 6
+    alloc grow := 1
+    proc wide() { return [theme.px(190), theme.px(340)] }
+}
+
+proc plural(n, one, many) { return n == 1 ? f"1 {one}" : f"{n} {many}" }
+
+class Monitor {
+    proc init(win, sys, kill) {
+        self.win := win
+        self.sys := sys
+        self.kill := kill
+        self.samples := []
+        self.pace := 1000
+        self.timer := 0
+        self.with_kernel := false
+        self.span := 0
+        self.shown := []               # the processes in the table, a dict for each row
+        self.graphs := []
+        self.keys := {}
+        self.make()
+        self.sys.read(win.now())
+        self.sample()
+        self.refresh()
+        self.set_pace(1000)
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        self.find := ui.set(ui.Field("Find", "", proc(f) { self.fill_table() }), {hint: "Name, command, user or number", icon: "search", grow: 1})
+        alloc columns := [
+            ui.column("Name", 0),
+            ui.column("User", 100),
+            ui.set(ui.column("Processor", 96), {align: "end", show: graph.percent_fine}),
+            ui.set(ui.column("Memory", 90), {align: "end", show: graph.size}),
+            ui.set(ui.column("Number", 84), {align: "end"})
+        ]
+        self.table := ui.set(Processes("Processes", columns, [], proc(t) { self.picked() }), {grow: 1})
+        # the busiest first
+        self.table.sort_by := 2
+        self.table.sort_down := true
+        self.table.on_open := proc(t) { self.details() }
+        self.table.on_delete := proc(force) { self.end_it(force) }
+        self.table.menu := proc() { return self.actions(true) }
+        self.stop := ui.set(ui.Button("End...", proc() { self.end_it(false) }), {enabled: false, tip: "End the chosen process"})
+        alloc processes := ui.set(ui.Column([ui.Row([self.find, self.stop]), self.table]), {gap: 10})
+
+        alloc spans := ui.set(ui.Choice("Time shown", [s[0] for s in SPANS], 0, proc(at) { self.set_span(at) }), {width: 130})
+        self.bars := graph.Bars("Each processor")
+        self.each := ui.set(ui.Row([ui.set(ui.Label("each"), {kind: "small", color: "muted", place: "end", width: 56}), ui.set(self.bars, {grow: 1})]), {gap: 6})
+        alloc cpu := self.panel("Processors", [["", "cpu"]], graph.percent, 1.0, 1)
+        cpu.add(self.each)
+        alloc resources := ui.set(ui.Column([
+            ui.set(ui.Row([cpu, self.panel("Memory", MEMORY, graph.percent, 1.0, 1)]), {gap: 24, grow: 1}),
+            ui.set(ui.Row([
+                self.panel("Network", [["Received", "in_rate"], ["Sent", "out_rate"]], graph.rate, 0, 10000),
+                self.panel("Disks", [["Read", "read_rate"], ["Written", "write_rate"]], graph.rate, 0, 100000)
+                ]), {gap: 24, grow: 1}),
+            ui.Row([ui.Space(), ui.set(ui.Label("Time shown"), {color: "muted"}), spans])
+            ]), {gap: 16})
+
+        self.tabs := ui.Tabs([["Processes", processes], ["Resources", resources]])
+        self.tabs.on_change := proc(at) { self.refresh() }
+        self.count := ui.set(ui.Label(""), {kind: "small", color: "muted", grow: 1})
+        self.machine := ui.set(ui.Label(""), {kind: "small", color: "muted"})
+        self.root := ui.set(ui.Column([
+            self.menus(),
+            ui.set(ui.Box(self.tabs), {pad: 16, grow: 1}),
+            ui.set(ui.Box(ui.Row([self.count, self.machine])), {pad: 6, fill: "head"})
+            ]), {gap: 0})
+        return none
+    }
+
+    # A graph under its name, with what the lines mean and are now.
+    proc panel(name, lines, show, top, least) {
+        alloc g := ui.set(graph.Graph(name, lines, self.samples), {show_value: show, top: top, least_top: least, grow: 1})
+        append(self.graphs, g)
+        alloc head := [ui.set(ui.Label(name), {kind: "strong"}), ui.Space()]
+        for i, l in lines {
+            alloc k := graph.Key(l[0], length(lines) > 1 ? i : -1)
+            self.keys[l[1]] := k
+            append(head, k)
+        }
+        return Panel([ui.set(ui.Row(head), {gap: 14}), g])
+    }
+
+    proc menus() {
+        return ui.MenuBar([
+            ["Process", proc() { return [*self.actions(false), ui.line(), ui.item("Quit", "Ctrl+Q", proc() { self.win.quit() })] }],
+            ["View", proc() {
+                return [
+                    ui.item("Processes", "Alt+1", proc() { self.tabs.turn_to(0) }),
+                    ui.item("Resources", "Alt+2", proc() { self.tabs.turn_to(1) }),
+                    ui.line(),
+                    ui.tick("Parts of the kernel", self.with_kernel, proc(on) {
+                        self.with_kernel := on
+                        self.fill_table()
+                    }),
+                    ui.more("Read again", [self.pace_item(p) for p in PACES]),
+                    ui.item("Read now", "F5", proc() { self.turn() }),
+                    ui.item("Find", "Ctrl+F", proc() {
+                        self.tabs.turn_to(0)
+                        self.win.set_focus(self.find)
+                    })
+                ]
+            }]
+        ])
+    }
+    proc pace_item(p) { return ui.set(ui.item(p[0], "", proc() { self.set_pace(p[1]) }), {on: self.pace == p[1]}) }
+
+    # What can be done with the chosen process. The keys are those of the
+    # table: in the bar they would work while somebody types a name.
+    proc actions(keys) {
+        alloc p := self.current()
+        alloc can := p != none and p.kernel == false
+        return [
+            ui.set(ui.item("Details...", keys ? "Enter" : "", proc() { self.details() }), {enabled: p != none}),
+            ui.set(ui.item("End...", keys ? "Del" : "", proc() { self.end_it(false) }), {enabled: can}),
+            ui.set(ui.item("End by force...", keys ? "Shift+Del" : "", proc() { self.end_it(true) }), {enabled: can})
+        ]
+    }
+
+    # --- time goes by ---
+
+    proc set_pace(ms) {
+        self.pace := ms
+        if self.timer != 0 { self.win.cancel(self.timer) }
+        self.timer := ms == 0 ? 0 : self.win.every(ms, proc() { self.turn() })
+        return none
+    }
+    proc set_span(at) {
+        self.span := at
+        for g in self.graphs {
+            g.span := SPANS[at][1]
+            g.damage()
+        }
+        return none
+    }
+
+    proc turn() {
+        # The kernel counts in hundredths of a second. Over a shorter time
+        # than this, F5 twice, the shares would be nonsense.
+        if abs(self.win.now() - self.sys.at) < 150 { return none }
+        self.sys.read(self.win.now())
+        self.sample()
+        self.refresh()
+        return none
+    }
+
+    # The first reading only knows what has been counted since the machine
+    # was started, so it is no sample.
+    proc sample() {
+        alloc s := self.sys
+        alloc m := s.memory
+        if s.turns < 2 { return none }
+        alloc at := self.win.now()
+        alloc n := length(self.samples)
+        # The clock was set back: what is older cannot be drawn beside this.
+        if n > 0 and at < self.samples[n - 1].at { list_truncate(self.samples, 0) }
+        append(self.samples, {
+            at: at,
+            cpu: s.cpu,
+            memory: m.total > 0 ? m.used * 1.0 / m.total : 0.0,
+            swap: m.swap > 0 ? m.swap_used * 1.0 / m.swap : 0.0,
+            in_rate: s.net.in_rate, out_rate: s.net.out_rate,
+            read_rate: s.disk.read_rate, write_rate: s.disk.write_rate
+        })
+        loop self.samples[0].at < at - KEEP - 5000 { list_pop(self.samples, 0) }
+        return none
+    }
+
+    # Show what was read, on the page that is seen.
+    proc refresh() {
+        alloc s := self.sys
+        if self.tabs.pages[0].shown { self.fill_table() } else { self.fill_graphs() }
+        alloc mine := length([p for p in s.procs if p.kernel == false])
+        self.count.set_text(f"{plural(mine, "process", "processes")}, processors {graph.percent(s.cpu)}, memory {graph.size(s.memory.used)} of {graph.size(s.memory.total)}")
+        alloc about := []
+        if s.host != "" { append(about, s.host) }
+        if s.kernel != "" { append(about, s.kernel) }
+        append(about, f"up {graph.span_text(s.up)}")
+        self.machine.set_text(list_join(about, ", "))
+        return none
+    }
+
+    proc fill_graphs() {
+        alloc s := self.sys
+        alloc m := s.memory
+        alloc k := self.keys
+        k.cpu.set_text(length(s.cores) == 0 ? graph.percent(s.cpu) : f"{graph.percent(s.cpu)} of {plural(length(s.cores), "processor", "processors")}")
+        k.memory.set_text(f"{graph.size(m.used)} of {graph.size(m.total)}")
+        k.swap.set_text(f"{graph.size(m.swap_used)} of {graph.size(m.swap)}")
+        # without swap there is only one line, which needs no colour to know it by
+        k.swap.show(m.swap > 0)
+        self.graphs[1].lines := m.swap > 0 ? MEMORY : MEMORY[0:1]
+        k.in_rate.set_text(graph.rate(s.net.in_rate))
+        k.out_rate.set_text(graph.rate(s.net.out_rate))
+        k.read_rate.set_text(graph.rate(s.disk.read_rate))
+        k.write_rate.set_text(graph.rate(s.disk.write_rate))
+        self.bars.set_shares(s.cores)
+        self.each.show(length(s.cores) > 1)
+        for g in self.graphs { g.damage() }
+        return none
+    }
+
+    # --- the processes ---
+
+    proc wanted(p, parts) {
+        if p.kernel and self.with_kernel == false { return false }
+        if length(parts) == 0 { return true }
+        alloc text := core.lower(f"{p.name} {p.command} {p.user} {p.pid}")
+        for each in parts {
+            if str_find(text, each) < 0 { return false }
+        }
+        return true
+    }
+
+    # The rows are new each time, but the same process stays chosen, and
+    # the table stays where it was scrolled to.
+    proc fill_table() {
+        alloc t := self.table
+        alloc was := self.current()
+        alloc typed := string_bytes(core.lower(self.find.text()))
+        alloc parts := system.words(typed, 0, length(typed))
+        self.shown := [p for p in self.sys.procs if self.wanted(p, parts)]
+        t.at := -1
+        if was != none {
+            for i, p in self.shown {
+                if p.key == was.key { t.at := i }
+            }
+        }
+        alloc at := t.at
+        t.empty := length(self.sys.procs) > 0 ? "No process is called that." : "This system has no /proc, which is where processes are listed."
+        t.set_rows([[p.name, p.user, p.cpu, p.memory, p.pid] for p in self.shown])
+        t.at := at
+        t.from := at
+        if t.hot { t.hot_row := t.under(self.win.mouse[0], self.win.mouse[1]) }
+        self.picked()
+        return none
+    }
+
+    proc current() {
+        alloc at := self.table.at
+        return at >= 0 and at < length(self.shown) ? self.shown[at] : none
+    }
+    proc picked() {
+        alloc p := self.current()
+        self.stop.enable(p != none and p.kernel == false)
+        return none
+    }
+
+    proc details() {
+        alloc p := self.current()
+        if p == none { return none }
+        alloc up := self.sys.up - p.start * 1.0 / system.TICKS
+        alloc parent := none
+        for each in self.sys.procs {
+            if each.pid == p.parent { parent := each }
+        }
+        alloc rows := [
+            ["Number", f"{p.pid}"],
+            ["User", p.user],
+            ["State", p.state],
+            ["Processor", graph.percent_fine(p.cpu)],
+            ["Time used", graph.span_text(p.ticks // system.TICKS)],
+            ["Memory", graph.size(p.memory)],
+            ["Threads", f"{p.threads}"],
+            ["Running for", graph.span_text(core.most_of(0, up))],
+            ["Started by", parent == none ? "nobody that is still there" : f"{parent.name} ({parent.pid})"]
+        ]
+        alloc grid := ui.set(ui.Grid([[ui.set(ui.Label(r[0]), {color: "muted"}), ui.Label(r[1])] for r in rows]), {columns: [0, 1], gap: 6})
+        alloc kids := [grid]
+        if p.command != "" {
+            append(kids, ui.labelled(ui.set(ui.Area("Command", p.command, none), {readonly: true, kind: "code", rows_high: 3, width: 420})))
+        } else {
+            append(kids, ui.set(ui.paragraph(p.kernel ? "A part of the kernel. It cannot be ended." : "It tells no command."), {color: "muted"}))
+        }
+        ui.dialog(self.win, p.name, ui.set(ui.Column(kids), {gap: 14}), [["Close", none, "primary"]], none)
+        return none
+    }
+
+    # Ask, and end the process that is chosen now, whatever is chosen when
+    # the answer comes.
+    proc end_it(force) {
+        alloc p := self.current()
+        if p == none or p.kernel { return none }
+        alloc says := force ? "It gets no chance to save anything or to clean up." : "It is asked to end, and may save its work first. If it does not, end it by force."
+        if p.pid == 1 { says := "Everything else on this machine was started by it, and may end with it. " + says }
+        if p.pid == getpid() { says := "That is this window. " + says }
+        ui.confirm(self.win, force ? f"End {p.name} by force?" : f"End {p.name}?", says, "End", true, proc() { self.end_now(p, force) })
+        return none
+    }
+    proc end_now(p, force) {
+        if self.sys.alive(p) {
+            alloc wrong := self.kill(p.pid, force)
+            if wrong != "" { ui.message(self.win, f"{p.name} is still running", wrong, "error") }
+        }
+        # Most have gone by then. The table should not wait for its turn.
+        self.win.after(200, proc() { self.turn() })
+        return none
+    }
+}

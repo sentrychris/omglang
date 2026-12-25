@@ -1,0 +1,539 @@
+;;;omg
+
+# tools/apps/monitor/system.omg
+#
+# What the machine is doing, read from the files that Linux makes up in
+# /proc, and OMG OS too. README.md lists which files and which numbers
+# in them.
+#
+#     alloc sys := System("")          # "" for "/", or a folder with a proc/ in it
+#     sys.read(time_ms())              # and again, a second later
+#     emit sys.cpu                     # 0.25: a quarter of all processors was busy
+#     for p in sys.procs { emit f"{p.pid} {p.name} {p.cpu}" }
+#
+# The files count from the start of the machine or the process, so what
+# happens right now is the difference between two readings. After the
+# first one everything of that kind is 0.
+#
+# A file that is missing leaves its numbers as they are at the start:
+# nothing here fails because a system has less to tell. A process may
+# end between two files that are read about it, and its name may hold
+# anything, even ") R 1 (".
+
+import "std/process" as process
+import "std/str" as str
+import "../../lib/utf8.omg" as utf8
+
+alloc SECTOR := 512                # what /proc/diskstats counts in, whatever the disk has
+alloc TICKS := 100                 # a second in /proc/PID/stat; the same on every Linux for x86-64
+alloc KERNEL := 0x200000           # the flag of a process that is a part of the kernel
+alloc LOOK_AGAIN := 10000          # after so many ms the user and command are read again
+
+alloc STATES := {
+    R: "running",
+    S: "waiting",
+    D: "waiting for a device",
+    T: "stopped",
+    t: "stopped",
+    Z: "ended",
+    X: "ended",
+    I: "idle"
+}
+
+# All of a file as bytes, at most `most` of them. Files in /proc say that
+# they are empty, and some give only a part at a time.
+proc slurp(path, most) {
+    alloc f := file_open(path, "rb")
+    alloc out := to_bytes([])
+    try {
+        loop length(out) < most {
+            alloc b := file_read(f, most - length(out))
+            if length(b) == 0 { break }
+            out := length(out) == 0 ? b : out + b
+        }
+    } finally {
+        file_close(f)
+    }
+    return out
+}
+
+# The same, but nothing at all when it cannot be read.
+proc try_slurp(path, most) {
+    try {
+        return slurp(path, most)
+    } except e {
+        return to_bytes([])
+    }
+}
+
+# A string from bytes that may not be UTF-8, on one line.
+proc clean(b) {
+    alloc plain := true
+    for i, c in b {
+        if c < 32 or c == 127 { b[i] := 32 }
+        if c >= 128 { plain := false }
+    }
+    return plain ? bytes_to_string(b) : utf8.encode(utf8.decode_range(b, 0, length(b)))
+}
+
+# The numbers in b[from:to], at most `most`. What is no number ends
+# them, and so does one that is too large.
+proc numbers(b, from, to, most) {
+    alloc out := []
+    alloc i := from
+    loop i < to and length(out) < most {
+        loop i < to and (b[i] == 32 or b[i] == 9) { i += 1 }
+        if i >= to { break }
+        alloc minus := b[i] == 45
+        if minus { i += 1 }
+        alloc n := 0
+        alloc digits := 0
+        loop i < to and b[i] >= 48 and b[i] <= 57 and digits < 18 {
+            n := n * 10 + b[i] - 48
+            digits += 1
+            i += 1
+        }
+        if digits == 0 or i < to and b[i] != 32 and b[i] != 9 { break }
+        append(out, minus ? 0 - n : n)
+    }
+    return out
+}
+
+# [from, to] of every line.
+proc lines_of(b) {
+    alloc out := []
+    alloc from := 0
+    for i, c in b {
+        if c == 10 {
+            append(out, [from, i])
+            from := i + 1
+        }
+    }
+    if from < length(b) { append(out, [from, length(b)]) }
+    return out
+}
+
+# The words in b[from:to].
+proc words(b, from, to) {
+    alloc out := []
+    alloc start := -1
+    for i in from..to {
+        alloc blank := b[i] == 32 or b[i] == 9
+        if blank and start >= 0 {
+            append(out, clean(b[start:i]))
+            start := -1
+        }
+        if not blank and start < 0 { start := i }
+    }
+    if start >= 0 { append(out, clean(b[start:to])) }
+    return out
+}
+
+# Where byte c is first in b[from:to], or -1.
+proc place(b, c, from, to) {
+    for i in from..to {
+        if b[i] == c { return i }
+    }
+    return -1
+}
+
+proc is_number(s) {
+    if s == "" { return false }
+    for c in string_bytes(s) {
+        if c < 48 or c > 57 { return false }
+    }
+    return true
+}
+
+proc starts(s, with) { return s[0:length(with)] == with }
+
+# What comes after the last "/".
+proc last_part(path) {
+    alloc b := string_bytes(path)
+    alloc i := length(b)
+    loop i > 0 and b[i - 1] != 47 { i -= 1 }
+    return bytes_to_string(b[i:])
+}
+
+# How much a count has grown. One that is smaller than before began
+# again: a network card that was taken out and put back.
+proc grown(now, before) { return now > before ? now - before : 0 }
+
+class System {
+    # Processors. 1.0 is all of one, or of all together, busy.
+    alloc cpu := 0.0
+    alloc cores := []              # the same for each
+    alloc model := ""              # what the processor is called
+
+    # Memory, in bytes
+    alloc memory := {total: 0, used: 0, cache: 0, swap: 0, swap_used: 0}
+
+    # What went over the network and to and from disks: bytes a second,
+    # and since the machine was started
+    alloc net := {in_rate: 0.0, out_rate: 0.0, in_all: 0, out_all: 0}
+    alloc disk := {read_rate: 0.0, write_rate: 0.0, read_all: 0, write_all: 0}
+
+    alloc turns := 0               # how often everything was read
+    alloc up := 0                  # how long it has been running, in seconds
+    alloc load := 0.0              # processes that ran or wanted to, the last minute
+    alloc host := ""
+    alloc kernel := ""             # "Linux 6.8.0"
+
+    # Dicts with pid, parent, name, command, user, state, threads, cpu (a
+    # share of all processors), memory (bytes), start (in ticks since the
+    # machine's), kernel (is it a part of it?), key (never given twice)
+    alloc procs := []
+
+    proc init(root) {
+        self.root := root
+        self.known := {}           # key -> its dict
+        self.ticks := {}           # name of a processor -> [busy, all]
+        self.flows := {}           # network card or disk -> [in, out]
+        self.at := none            # when it was read
+        self.page := 4096
+        self.users := self.read_users()
+        self.real := {}            # network card -> is it one?
+        self.once()
+    }
+
+    proc path(name) { return f"{self.root}/{name}" }
+
+    # What does not change while the machine runs.
+    proc once() {
+        self.host := clean(try_slurp(self.path("proc/sys/kernel/hostname"), 256))
+        self.host := first_word(self.host)
+        alloc kind := first_word(clean(try_slurp(self.path("proc/sys/kernel/ostype"), 256)))
+        alloc release := first_word(clean(try_slurp(self.path("proc/sys/kernel/osrelease"), 256)))
+        self.kernel := release == "" ? kind : f"{kind} {release}"
+        alloc b := try_slurp(self.path("proc/cpuinfo"), 8192)
+        for l in lines_of(b) {
+            alloc colon := place(b, 58, l[0], l[1])
+            if colon < 0 { continue }
+            alloc key := words(b, l[0], colon)
+            if key == ["model", "name"] {
+                self.model := list_join(words(b, colon + 1, l[1]), " ")
+                break
+            }
+        }
+        # Memory of processes is counted in pages.
+        b := try_slurp(self.path("proc/self/smaps"), 4096)
+        for l2 in lines_of(b) {
+            alloc w := words(b, l2[0], l2[1])
+            if length(w) == 3 and w[0] == "KernelPageSize:" and is_number(w[1]) and int(w[1]) > 0 {
+                self.page := int(w[1]) * 1024
+                break
+            }
+        }
+        return none
+    }
+
+    proc read_users() {
+        alloc out := {}
+        alloc b := try_slurp(self.path("etc/passwd"), 1048576)
+        for l in lines_of(b) {
+            alloc one := place(b, 58, l[0], l[1])
+            alloc two := one < 0 ? -1 : place(b, 58, one + 1, l[1])
+            alloc three := two < 0 ? -1 : place(b, 58, two + 1, l[1])
+            if three > 0 {
+                alloc id := clean(b[two + 1:three])
+                if not has_key(out, id) { out[id] := clean(b[l[0]:one]) }
+            }
+        }
+        return out
+    }
+
+    # Read everything again. `now` is the time in ms.
+    proc read(now) {
+        alloc ms := self.at == none ? 0 : now - self.at
+        alloc total := self.read_cpu()
+        self.read_memory()
+        self.read_net(ms)
+        self.read_disks(ms)
+        alloc b := try_slurp(self.path("proc/uptime"), 256)
+        alloc n := first_word(clean(b))
+        if n != "" { self.up := as_float(n) }
+        b := try_slurp(self.path("proc/loadavg"), 256)
+        n := first_word(clean(b))
+        if n != "" { self.load := as_float(n) }
+        self.read_procs(now, total)
+        self.at := now
+        self.turns += 1
+        return none
+    }
+
+    # Returns how many ticks of all processors together went by.
+    proc read_cpu() {
+        alloc b := try_slurp(self.path("proc/stat"), 1048576)
+        alloc seen := {}
+        alloc cores := []
+        alloc total := 0
+        for l in lines_of(b) {
+            if l[1] - l[0] < 4 or b[l[0]] != 99 or b[l[0] + 1] != 112 or b[l[0] + 2] != 117 { break }     # "cpu"
+            alloc space := place(b, 32, l[0], l[1])
+            if space < 0 { break }
+            alloc name := bytes_to_string(b[l[0]:space])
+            # user, nice, system, idle, waiting for a disk, two kinds of
+            # interrupts, taken by the host. What follows is in user already.
+            alloc n := numbers(b, space, l[1], 8)
+            if length(n) < 4 { break }
+            alloc all := 0
+            for each in n { all += each }
+            alloc busy := all - n[3] - (length(n) > 4 ? n[4] : 0)
+            alloc share := 0.0
+            if has_key(self.ticks, name) {
+                alloc before := self.ticks[name]
+                alloc went := grown(all, before[1])
+                if went > 0 { share := smaller(grown(busy, before[0]) / went, 1.0) }
+                if name == "cpu" { total := went }
+            }
+            seen[name] := [busy, all]
+            if name == "cpu" {
+                self.cpu := share
+            } else {
+                append(cores, share)
+            }
+        }
+        self.ticks := seen
+        self.cores := cores
+        return total
+    }
+
+    proc read_memory() {
+        alloc b := try_slurp(self.path("proc/meminfo"), 65536)
+        alloc m := {}
+        for l in lines_of(b) {
+            alloc colon := place(b, 58, l[0], l[1])
+            if colon > 0 {
+                alloc n := numbers(b, colon + 1, l[1], 1)
+                if length(n) == 1 { m[clean(b[l[0]:colon])] := n[0] * 1024 }
+            }
+        }
+        proc of(key) { return has_key(m, key) ? m[key] : 0 }
+        alloc total := of("MemTotal")
+        if total == 0 { return none }
+        # What programs can have without anything being moved to swap. Old
+        # systems do not say, and then what is free or a copy of a file
+        # comes close.
+        alloc free := has_key(m, "MemAvailable") ? of("MemAvailable") : of("MemFree") + of("Buffers") + of("Cached")
+        self.memory := {
+            total: total,
+            used: grown(total, free),
+            cache: of("Buffers") + of("Cached") + of("SReclaimable"),
+            swap: of("SwapTotal"),
+            swap_used: grown(of("SwapTotal"), of("SwapFree"))
+        }
+        return none
+    }
+
+    # Is this a network card, and not something made up by the system,
+    # whose bytes go through a card as well? Without a /sys nobody knows.
+    proc is_card(name) {
+        if not has_key(self.real, name) { self.real[name] := file_exists(self.path(f"sys/class/net/{name}/device")) }
+        return self.real[name]
+    }
+
+    proc read_net(ms) {
+        alloc b := try_slurp(self.path("proc/net/dev"), 1048576)
+        alloc list := []
+        for l in lines_of(b) {
+            alloc colon := place(b, 58, l[0], l[1])
+            if colon < 0 { continue }                         # the two lines of the head
+            alloc name := list_join(words(b, l[0], colon), " ")
+            alloc n := numbers(b, colon + 1, l[1], 9)
+            if length(n) == 9 and name != "lo" { append(list, [name, n[0], n[8]]) }
+        }
+        alloc cards := [x for x in list if self.is_card(x[0])]
+        alloc r := self.flow("net", length(cards) > 0 ? cards : list, ms)
+        self.net := {in_rate: r[0], out_rate: r[1], in_all: r[2], out_all: r[3]}
+        return none
+    }
+
+    proc read_disks(ms) {
+        alloc b := try_slurp(self.path("proc/diskstats"), 1048576)
+        alloc found := {}
+        for l in lines_of(b) {
+            alloc w := words(b, l[0], l[1])
+            if length(w) < 10 or not is_number(w[5]) or not is_number(w[9]) { continue }
+            alloc name := w[2]
+            # Disks made of a file, of memory or of other disks: the same
+            # bytes again.
+            if starts(name, "loop") or starts(name, "ram") or starts(name, "zram") or starts(name, "dm-") or starts(name, "md") { continue }
+            found[name] := [int(w[5]) * SECTOR, int(w[9]) * SECTOR]
+        }
+        alloc list := []
+        for name2, n in found {
+            if not is_part(name2, found) { append(list, [name2, n[0], n[1]]) }
+        }
+        alloc r := self.flow("disk", list, ms)
+        self.disk := {read_rate: r[0], write_rate: r[1], read_all: r[2], write_all: r[3]}
+        return none
+    }
+
+    # list holds [name, in, out] counted from the start. Returns both
+    # sums a second, and in all.
+    proc flow(kind, list, ms) {
+        alloc went := [0, 0]
+        alloc all := [0, 0]
+        for x in list {
+            alloc key := f"{kind} {x[0]}"
+            if has_key(self.flows, key) {
+                went[0] := went[0] + grown(x[1], self.flows[key][0])
+                went[1] := went[1] + grown(x[2], self.flows[key][1])
+            }
+            self.flows[key] := [x[1], x[2]]
+            all[0] := all[0] + x[1]
+            all[1] := all[1] + x[2]
+        }
+        if ms <= 0 { return [0.0, 0.0, all[0], all[1]] }
+        return [went[0] * 1000.0 / ms, went[1] * 1000.0 / ms, all[0], all[1]]
+    }
+
+    proc read_procs(now, total) {
+        alloc names := []
+        try {
+            names := read_dir(self.path("proc"))
+        } except e { }
+        alloc seen := {}
+        alloc list := []
+        for name in names {
+            if not is_number(name) { continue }
+            alloc p := none
+            try {
+                p := self.read_proc(name, now, total)
+            } except e2 { }                    # it has ended since
+            if p != none and not has_key(seen, p.key) {
+                seen[p.key] := p
+                append(list, p)
+            }
+        }
+        self.known := seen
+        self.procs := list
+        return none
+    }
+
+    # /proc/PID/stat is "PID (NAME) STATE PARENT ...", and the name ends at
+    # the last ")". Returns [name, state, numbers]: the parent is number
+    # 0, flags 5, ticks 10 and 11, threads 16, start 18, pages 20.
+    proc stat_of(name) {
+        alloc b := slurp(self.path(f"proc/{name}/stat"), 4096)
+        alloc open := place(b, 40, 0, length(b))
+        alloc close := length(b) - 1
+        loop close > open and b[close] != 41 { close -= 1 }
+        if open < 0 or close <= open or close + 4 > length(b) { return none }
+        alloc n := numbers(b, close + 3, length(b), 21)
+        if length(n) < 21 { return none }
+        return [clean(b[open + 1:close]), clean(b[close + 2:close + 3]), n]
+    }
+
+    proc read_proc(name, now, total) {
+        alloc stat := self.stat_of(name)
+        if stat == none { return none }
+        alloc short := stat[0]
+        alloc letter := stat[1]
+        alloc n := stat[2]
+        alloc key := f"{name}.{n[18]}"
+        alloc p := has_key(self.known, key) ? self.known[key] : none
+        alloc ticks := n[10] + n[11]
+        if p == none {
+            # One that was not there at the last reading has used all of its
+            # time since.
+            p := {key: key, pid: int(name), start: n[18], ticks: self.at == none ? ticks : 0, short: "", looked: 0,
+                name: "", command: "", user: "", parent: 0, state: "", threads: 0, cpu: 0.0, memory: 0, kernel: false}
+        }
+        p.state := has_key(STATES, letter) ? STATES[letter] : letter
+        p.parent := n[0]
+        p.kernel := (n[5] & KERNEL) != 0
+        p.threads := n[16]
+        p.cpu := total > 0 ? smaller(grown(ticks, p.ticks) / total, 1.0) : 0.0
+        p.ticks := ticks
+        p.memory := n[20] > 0 ? n[20] * self.page : 0
+        if p.short != short or now - p.looked >= LOOK_AGAIN or now < p.looked {
+            # A process can become another program, and another user's.
+            p.short := short
+            p.looked := now
+            self.look_at(p, name)
+        }
+        return p
+    }
+
+    proc look_at(p, name) {
+        alloc b := try_slurp(self.path(f"proc/{name}/cmdline"), 4096)
+        alloc n := length(b)
+        loop n > 0 and (b[n - 1] == 0 or b[n - 1] == 32) { n -= 1 }
+        alloc end := place(b, 0, 0, n)
+        alloc first := last_part(clean(b[0:end < 0 ? n : end]))
+        p.command := clean(b[0:n])
+        # The kernel keeps 15 bytes of a name. The command has the rest.
+        p.name := length(string_bytes(p.short)) >= 15 and starts(first, p.short) ? first : p.short
+        alloc s := try_slurp(self.path(f"proc/{name}/status"), 8192)
+        for l in lines_of(s) {
+            if l[1] - l[0] > 4 and s[l[0]] == 85 and s[l[0] + 1] == 105 and s[l[0] + 2] == 100 and s[l[0] + 3] == 58 {      # "Uid:"
+                alloc ids := numbers(s, l[0] + 4, l[1], 2)
+                if length(ids) == 2 { p.user := self.user_name(f"{ids[1]}") }
+                break
+            }
+        }
+        return none
+    }
+
+    proc user_name(id) { return has_key(self.users, id) ? self.users[id] : id }
+
+    # The process with this key as it is now, or none if it has ended.
+    proc find(key) { return has_key(self.known, key) ? self.known[key] : none }
+
+    # Is it still there, asked right now? Its number may belong to another
+    # one by the time that somebody has pushed a button.
+    proc alive(p) {
+        try {
+            alloc stat := self.stat_of(f"{p.pid}")
+            return stat != none and stat[2][18] == p.start
+        } except e {
+            return false
+        }
+    }
+}
+
+# Ask a process to end, or end it `by_force`. Returns "", or why that was
+# not possible. OMG has no call for this yet, but `kill` is a program on
+# most systems, and a part of the shell on all others.
+proc kill(pid, by_force) {
+    alloc sign := by_force ? "-KILL" : "-TERM"
+    alloc r := none
+    for argv in [["kill", sign, f"{pid}"], ["sh", "-c", f"kill {sign} {pid}"]] {
+        try {
+            r := process.run(argv, {timeout_ms: 5000})
+            break
+        } except e { }
+    }
+    if r == none { return "This system has no kill command." }
+    if r.code == 0 { return "" }
+    alloc why := str.trim(r.stderr)
+    return why == "" ? f"kill ended with {r.code}." : why
+}
+
+proc smaller(a, b) { return a < b ? a : b }
+
+proc first_word(s) {
+    alloc b := string_bytes(s)
+    alloc w := words(b, 0, length(b))
+    return length(w) > 0 ? w[0] : ""
+}
+
+proc as_float(s) {
+    try {
+        return float(s)
+    } except e {
+        return 0.0
+    }
+}
+
+# Is this a part of a disk that is in `names` too: sda1 of sda,
+# nvme0n1p2 of nvme0n1?
+proc is_part(name, names) {
+    alloc b := string_bytes(name)
+    alloc n := length(b)
+    loop n > 0 and b[n - 1] >= 48 and b[n - 1] <= 57 { n -= 1 }
+    if n == length(b) or n == 0 { return false }
+    if has_key(names, bytes_to_string(b[0:n])) { return true }
+    return b[n - 1] == 112 and has_key(names, bytes_to_string(b[0:n - 1]))
+}

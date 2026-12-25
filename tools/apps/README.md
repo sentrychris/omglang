@@ -10,3 +10,5 @@ so they look and work alike.
 | [`term/`](term/README.md) | a terminal, for a shell and for programs like nano and vim (Linux) |
 | [`settings/`](settings/README.md) | the settings of the desktop: look, keyboard, date and time, the network |
 | [`files/`](files/README.md) | a file manager: folders, a bin, a search, and what opens which file |
+| [`logs/`](logs/README.md) | a log viewer, which shows new lines as they come |
+| [`monitor/`](monitor/README.md) | a system monitor: processes, processors, memory, network, disks |

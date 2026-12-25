@@ -46,6 +46,7 @@ BESIDE=(
     desktop-shell
     drag
     init
+    monitor
     gb
     gba
     process
