@@ -95,20 +95,20 @@ and otherwise one of:
 | ----- | ------- |
 | `["key", name, held]` | A key went down. |
 | `["keyup", name, held]` | A key came up again. |
-| `["move", x, y]` | The pointer moved over the window. |
-| `["down", x, y, button]` | A mouse button went down: 1 the left one, 2 the middle, 3 the right. |
-| `["up", x, y, button]` | It came up again. |
-| `["wheel", x, y, turn]` | The wheel turned: 1 for a notch away from the user, -1 for one towards. |
+| `["move", x, y, held]` | The pointer moved over the window. |
+| `["down", x, y, button, held]` | A mouse button went down: 1 the left one, 2 the middle, 3 the right. |
+| `["up", x, y, button, held]` | It came up again. |
+| `["wheel", x, y, turn, held]` | The wheel turned: 1 for a notch away from the user, -1 for one towards. |
 | `["resize", width, height]` | The window has a new size. The picture has already been fitted to it. |
 | `["close"]` | The user closed the window. It is gone: stop drawing. |
 
 Keys that print are named by their character: `"a"`, `"A"` with Shift,
 `"7"`, `"."`, `"é"`. The others are `"space"`, `"enter"`, `"escape"`,
-`"tab"`, `"backspace"`, `"delete"`, `"left"`, `"right"`, `"up"`,
+`"tab"`, `"backspace"`, `"insert"`, `"delete"`, `"left"`, `"right"`, `"up"`,
 `"down"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"` and `"f1"` to
-`"f12"`. `held` says what was held down with the key: 1 for Shift, 2
-for Ctrl, 4 for Alt, added up, so Ctrl and `l` together is
-`["key", "l", 2]`.
+`"f12"`. `held` says what was held down with the key or the mouse: 1
+for Shift, 2 for Ctrl, 4 for Alt, added up, so Ctrl and `l` together is
+`["key", "l", 2]`, and a click with Shift `["down", x, y, 1, 1]`.
 
 `x` and `y` count pixels of the window from its top left corner. They
 are places in the picture too when the picture is the size of the

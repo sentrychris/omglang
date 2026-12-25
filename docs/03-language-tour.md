@@ -599,8 +599,11 @@ or a byte list from a binary handle),
 `file_read(h, max)` (at most `max` bytes), `file_write(h, data)`,
 `file_close(h)`,
 `file_exists(p)`, `file_size(p)`, `file_mtime(p)` (ms since 1970),
-`file_info(p)` (a dict with `kind`, `size`, `mtime` and `mode`, or
-`none`; `file_info(p, true)` follows a link),
+`file_set_mtime(p, ms)`,
+`file_info(p)` (a dict with `kind`, `size`, `mtime`, `mode`, `uid`,
+`gid` and `links`, or `none`; `file_info(p, true)` follows a link),
+`make_link(target, p)` (a link at `p` that leads to `target`),
+`link_target(p)` (what a link leads to),
 `is_dir(p)`, `read_dir(p)` (sorted list of names),
 `make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
 `file_remove(p)` (delete a file or a link),
@@ -611,11 +614,18 @@ mask before, and `umask()` only tells it),
 `file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
 Windows it only checks that the file exists)
 
+What cannot be done is a `ValueError`, also when there is no more room:
+`file_write`, `file_close`, `emit` and `print` raise one when the disk
+is full, and a file that cannot be read is not an empty one. (`emit` in
+JavaScript cannot raise it. There the program ends with a message and
+exit code 1.)
+
 **Errors**
 `panic(msg)`, `raise(msg)`, `exit_with_error(msg)`
 
 **Networking**
-`tcp_listen(host, port)`, `tcp_accept(listener)`, `tcp_connect(host, port)`,
+`tcp_listen(host, port)`, `tcp_accept(listener)`, `tcp_connect(host, port)`
+and `tcp_connect(host, port, ms)` (waits no longer than `ms`),
 `tcp_read(h, max)` (a byte list; empty once the other side has closed),
 `tcp_write(h, data)` and `tcp_write(h, data, offset)` (return the bytes
 sent), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`),
@@ -629,8 +639,9 @@ server built on them.
 **A window**
 `window_open(title, width, height)`, `window_draw(win, pixels, width)`
 (one int per pixel, `red * 65536 + green * 256 + blue`, scaled to fit),
-`window_poll(win)` (`false`, or `["key", name, held]`, `["move", x, y]`,
-`["down", x, y, button]`, `["up", x, y, button]`, `["wheel", x, y, turn]`,
+`window_poll(win)` (`false`, or `["key", name, held]`,
+`["move", x, y, held]`, `["down", x, y, button, held]`,
+`["up", x, y, button, held]`, `["wheel", x, y, turn, held]`,
 `["resize", w, h]`, `["close"]`), `window_title(win, title)`,
 `window_cursor(win, shape)`, `clipboard_get(win)`,
 `clipboard_set(win, text)`, `window_close(win)`. A program can have
@@ -655,6 +666,8 @@ that cannot be started raises a catchable `ValueError`),
 `process_start(argv, options)`, `process_wait(process, timeout_ms)`,
 `process_stop(process, force)`,
 `process_kill(pid, force)` (see [Starting programs](#starting-programs)),
+`terminal_size(n)` (`[rows, columns]` of the terminal behind stdin (0),
+stdout (1) or stderr (2), or `none` when that is no terminal),
 `exit(code)`, `getpid()`, `env_get(name)` (environment variable string or `none`),
 `executable_path()` (absolute path of the
 native OMG executable running the program, or `false` when there is
@@ -714,6 +727,7 @@ The options of `process_start`, all of them optional:
 | `dir` | the directory to start in |
 | `env` | a dict of changes to the environment it inherits; `none` as a value takes a name away |
 | `group` | `true` puts it in a process group of its own, so that Ctrl-C in the terminal ends your program and not this one |
+| `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below. Not on Windows |
 | `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
 
 A stream that is not named is the one your program has. A handle is one
@@ -741,6 +755,15 @@ that `getpid()` and `pid` give, and `process_kill(-pid, force)` to every
 process of the group that began with that one (see `group`; not on
 Windows). It returns `false` when there is no such process, and raises a
 `ValueError` when the process belongs to somebody else.
+
+With `pty` the program has a terminal of its own, as in a terminal
+window: 24 rows of 80 columns, or the size you name. The result then has
+its other end under `pty`, for `pty_read` (what the program showed, `""`
+when there is nothing new, `false` once it is over), `pty_write` (what
+is typed; it returns how much was taken, 0 when the program takes no
+more for now), `pty_resize(p.pty, rows, columns)` and `pty_close`. `TERM`
+is `xterm-256color` unless `env` says otherwise. `pty_spawn(argv)` is the
+short form, and gives only that end.
 
 A pipe holds only so much. A program that writes a lot to one pipe while
 nobody empties the other waits for ever, so when both are in use wait

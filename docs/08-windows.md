@@ -104,7 +104,7 @@ places where Windows shows through.
 | Sockets | The `tcp_*` builtins, `tcp_poll` included, behave as elsewhere, so the [HTTP server](09-http-server.md) serves many connections at once here too. |
 | A window | The `window_` builtins work as on Linux. An executable that uses them imports `user32.dll` and `gdi32.dll` beside `kernel32.dll`; others do not. While the user drags or resizes a window the program waits inside `window_poll`. See [10-video.md](10-video.md). |
 | Sound | The `audio_` builtins work as on Linux, through the `waveOut` functions of `winmm.dll`, which only an executable that uses them imports. See [10-video.md](10-video.md#sound). |
-| `pty_spawn`, `pty_write` | Raise a catchable `ValueError`. `pty_read` returns `false`; `pty_close` and `pty_resize` do nothing. |
+| `pty_spawn`, `pty_write`, `process_start` with `pty` | Raise a catchable `ValueError`. `pty_read` returns `false`; `pty_close` and `pty_resize` do nothing. |
 | Paths | `/` and `\` both work as separators, and `C:\dir` and `\\server\share` are absolute. `current_dir` and `executable_path()` are spelled the way Windows spells them, with backslashes. |
 | Files | Always bytes. Nothing turns `\n` into `\r\n` on the way out or back on the way in, for files or for standard input and output. |
 | Text | Strings are UTF-8. Paths, command lines and arguments are converted to and from UTF-16 where they meet Windows, so non-ASCII file names and arguments work. |
@@ -113,7 +113,8 @@ places where Windows shows through.
 | `process_start`, `process_stop` | As `subprocess()`. Windows has no way to ask a program to end that every program hears, so `process_stop` ends it at once; the exit code is 143, or 137 with `force`, as on Linux. With `group: true` the program gets a console process group of its own, which Ctrl-C does not reach and Ctrl-Break does. There are no descriptors above 2 to hand on, so a handle in `fds` raises ValueError. |
 | `process_kill` | Ends one process at once, as `process_stop` does. A negative number, elsewhere a process group, is a `ValueError`. |
 | `umask` | Always 0: Windows has nothing like it. |
-| `file_info`, `chmod` | The only permission Windows keeps is the one to write, so `mode` is `0o666`, `0o444` for a file that is read-only, and `0o777` for a directory. A directory mounted at a path counts as a link. |
+| `file_info`, `chmod` | The only permission Windows keeps is the one to write, so `mode` is `0o666`, `0o444` for a file that is read-only, and `0o777` for a directory. A directory mounted at a path counts as a link. `uid` and `gid` are 0 and `links` is 1. |
+| `make_link` | Needs the right to make links, which administrators have and everybody has in Developer Mode; otherwise a catchable `ValueError`. A link to a directory is taken away with `remove_dir`, one to a file with `file_remove`. |
 | `/dev/stdin`, `/dev/stdout`, `/dev/stderr` | `file_open` knows these three names. No other path below `/dev` means anything here. |
 | `"unix:<path>"` sockets | Work on Windows 10 (version 1803) and later. The programs at both ends have to be on the same machine. |
 | `--build` | Adds `.exe` to the output name if it is missing. |

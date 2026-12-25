@@ -708,6 +708,23 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'alloc h := file_open("notes.txt", "w")\nfile_close(h)\nalloc age := time_ms() - file_mtime("notes.txt")\nemit age < 5000               # → true'
     }),
     b({
+        name: 'file_set_mtime',
+        category: 'Files',
+        signatures: ['file_set_mtime(path, ms)'],
+        params: [
+            { name: 'path', doc: 'A file or directory.' },
+            { name: 'ms', doc: 'Milliseconds since 1970, as `time_ms()` and `file_mtime(path)` give them.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Sets when a file was last written.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: there is nothing at the path, or it belongs to somebody else.'],
+        see: ['file_mtime', 'file_info'],
+        example: 'file_set_mtime("copy.txt", file_mtime("notes.txt"))',
+        runnable: false
+    }),
+    b({
         name: 'file_info',
         category: 'Files',
         signatures: ['file_info(path)', 'file_info(path, follow)'],
@@ -717,7 +734,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 1, maxArgs: 2,
         summary: 'What is at a path: its kind, size, age and permissions.',
-        returns: 'A dict with `kind` (`"file"`, `"dir"`, `"link"` or `"other"`), `size` in bytes, `mtime` in milliseconds since 1970 and `mode`, the permission bits. `none` when nothing is there.',
+        returns: 'A dict with `kind` (`"file"`, `"dir"`, `"link"` or `"other"`), `size` in bytes, `mtime` in milliseconds since 1970, `mode`, the permission bits, `uid` and `gid`, its owner and group, and `links`, how many names it has. `none` when nothing is there.',
         returnType: 'dict',
         see: ['is_dir', 'file_size', 'file_mtime', 'chmod'],
         example: 'emit file_info(".").kind               # → dir\nemit file_info("no/such/file") == none  # → true'
@@ -773,6 +790,38 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         raises: ['ValueError: it is not empty, not a directory, or not there.'],
         see: ['make_dir', 'file_remove'],
         example: 'make_dir("build/tmp")\nremove_dir("build/tmp")\nemit is_dir("build/tmp")      # → false'
+    }),
+    b({
+        name: 'make_link',
+        category: 'Files',
+        signatures: ['make_link(target, path)'],
+        params: [
+            { name: 'target', doc: 'Where the link leads. It is kept as it is written: a relative path counts from the directory of the link. Nothing has to be there.' },
+            { name: 'path', doc: 'Where the link is made.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Makes a symbolic link.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: there is something at the path already, or a link cannot be made there.'],
+        platform: 'On Windows it needs the right to make links, which everybody has in Developer Mode.',
+        see: ['link_target', 'file_info'],
+        example: 'make_link("notes.txt", "latest")\nemit link_target("latest")   # → notes.txt',
+        runnable: false
+    }),
+    b({
+        name: 'link_target',
+        category: 'Files',
+        signatures: ['link_target(path)'],
+        params: [{ name: 'path', doc: 'A link.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'What a symbolic link leads to, as it was written.',
+        returns: 'A string.',
+        returnType: 'string',
+        raises: ['ValueError: there is no link at the path.'],
+        see: ['make_link', 'file_info'],
+        example: 'if file_info("latest").kind == "link" {\n    emit link_target("latest")\n}',
+        runnable: false
     }),
     b({
         name: 'disk_space',
@@ -904,6 +953,18 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'list',
         see: ['stdin_read'],
         example: '# omg size.omg < photo.jpg\nalloc data := stdin_read_bytes()\nemit length(data) + " bytes"'
+    }),
+    b({
+        name: 'terminal_size',
+        category: 'Console',
+        signatures: ['terminal_size(stream)'],
+        params: [{ name: 'stream', doc: '0 for standard input, 1 for standard output, 2 for standard error.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'How large the terminal behind one of the three streams is.',
+        returns: '`[rows, columns]`, or `none` when the stream is no terminal.',
+        returnType: 'list',
+        see: ['stdin_set_raw'],
+        example: 'alloc size := terminal_size(1)\nemit size == none ? "no terminal" : size[1] + " columns"'
     }),
     b({
         name: 'stdin_set_raw',
@@ -1050,12 +1111,12 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         signatures: ['process_start(argv, options)'],
         params: [
             { name: 'argv', doc: 'A list of strings: the program, then its arguments.' },
-            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env`, `group` and `fds`, all optional.' }
+            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env`, `group`, `fds` and `pty`, all optional.' }
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Starts another program, with streams of its own, and goes on.',
-        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
-        returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`.',
+        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. `pty: true`, or `pty: [rows, columns]`, gives it a terminal of its own instead of streams (not on Windows). Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
+        returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`. With the option `pty` also `pty`, for `pty_read` and the others.',
         returnType: 'dict',
         raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],
         example: 'alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe"})\ntcp_write(p.stdin, "b\\na\\n")\ntcp_close(p.stdin)\nemit bytes_to_string(tcp_read(p.stdout, 100))\ntcp_close(p.stdout)\nprocess_wait(p.process, -1)',
@@ -1165,7 +1226,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         params: [{ name: 'argv', doc: 'A list of strings: the program, then its arguments.' }],
         minArgs: 1, maxArgs: 1,
         summary: 'Starts a program inside a pseudo-terminal and returns a handle to it.',
-        details: 'The program believes it is talking to a terminal. Read what it prints with `pty_read`, type into it with `pty_write`.',
+        details: 'The program believes it is talking to a terminal. Read what it prints with `pty_read`, type into it with `pty_write`. `process_start` with the option `pty` does the same with a directory, an environment and a size.',
         returns: 'An int handle.',
         returnType: 'int',
         raises: ['ValueError: the program cannot be started.'],
@@ -1198,7 +1259,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         minArgs: 2, maxArgs: 2,
         summary: 'Sends text to the program, as if it had been typed.',
         see: ['pty_spawn'],
-        returns: 'The number of bytes written.',
+        returns: 'The number of bytes that were taken; 0 when the program takes no more for now.',
         example: 'pty_write(sh, "ls -la\\n")',
         runnable: false
     }),
@@ -1265,16 +1326,17 @@ export const BUILTINS: readonly BuiltinDoc[] = [
     b({
         name: 'tcp_connect',
         category: 'Networking',
-        signatures: ['tcp_connect(host, port)'],
+        signatures: ['tcp_connect(host, port)', 'tcp_connect(host, port, ms)'],
         params: [
             { name: 'host', doc: 'An address such as `"127.0.0.1"`.' },
-            { name: 'port', doc: 'The port number.' }
+            { name: 'port', doc: 'The port number.' },
+            { name: 'ms', doc: 'How long to wait for an answer at most, in milliseconds. Without it that can take minutes.' }
         ],
-        minArgs: 2, maxArgs: 2,
+        minArgs: 2, maxArgs: 3,
         summary: 'Opens a TCP connection to another machine or program.',
         returns: 'An int handle.',
         returnType: 'int',
-        raises: ['ValueError: the connection cannot be made.'],
+        raises: ['ValueError: the connection cannot be made, or not in time.'],
         see: ['tcp_read', 'tcp_write'],
         example: 'alloc conn := tcp_connect("127.0.0.1", 8080)\ntcp_write(conn, "GET / HTTP/1.0\\r\\n\\r\\n")\nemit bytes_to_string(tcp_read(conn, 4096))\ntcp_close(conn)',
         runnable: false
@@ -1417,8 +1479,8 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         params: [{ name: 'window', doc: 'A handle from `window_open`.' }],
         minArgs: 1, maxArgs: 1,
         summary: 'The next thing that happened to the window, without waiting.',
-        details: 'Call it until it returns `false`, every few milliseconds: it is also what keeps the window alive. Keys are named by their character (`"a"`, `"A"`, `"."`), or `"space"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"delete"`, `"left"`, `"right"`, `"up"`, `"down"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"`, `"f1"` to `"f12"`.',
-        returns: '`false` when nothing happened, or a list: `["key", name, held]` / `["keyup", name, held]` (`held` adds up 1 for Shift, 2 for Ctrl, 4 for Alt), `["move", x, y]`, `["down", x, y, button]` and `["up", x, y, button]` (button 1 left, 2 middle, 3 right), `["wheel", x, y, turn]` (1 a notch away from the user, -1 towards), `["resize", width, height]`, or `["close"]` when the user closed the window.',
+        details: 'Call it until it returns `false`, every few milliseconds: it is also what keeps the window alive. Keys are named by their character (`"a"`, `"A"`, `"."`), or `"space"`, `"enter"`, `"escape"`, `"tab"`, `"backspace"`, `"insert"`, `"delete"`, `"left"`, `"right"`, `"up"`, `"down"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"`, `"f1"` to `"f12"`.',
+        returns: '`false` when nothing happened, or a list: `["key", name, held]` / `["keyup", name, held]` (`held` adds up 1 for Shift, 2 for Ctrl, 4 for Alt), `["move", x, y, held]`, `["down", x, y, button, held]` and `["up", x, y, button, held]` (button 1 left, 2 middle, 3 right), `["wheel", x, y, turn, held]` (1 a notch away from the user, -1 towards), `["resize", width, height]`, or `["close"]` when the user closed the window.',
         example: 'alloc win := window_open("press q", 200, 100)\nalloc open := true\nloop open {\n    alloc ev := window_poll(win)\n    loop ev != false {\n        if ev[0] == "close" or (ev[0] == "key" and ev[1] == "q") {\n            open := false\n        }\n        ev := window_poll(win)\n    }\n    sleep_ms(10)\n}\nwindow_close(win)',
         runnable: false,
         see: ['window_open', 'window_draw']
