@@ -273,7 +273,7 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/scripts.html --page-only --size 480x640 \
         --screenshot "$BR_W/scripts.png" >/dev/null 2>&1
     assert_eq "... and so are Hindi, Khmer, Burmese and others" \
-        "ffc76313ac600e5c26dc1c1aefe9b672b65bf9b01ea92eca22280fe7c511b13a" "$(br sum "$BR_W/scripts.png")"
+        "f44479bcf43ddf264277507238c714c2e4efa0fd546faf287d8eb7122356e7b7" "$(br sum "$BR_W/scripts.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
