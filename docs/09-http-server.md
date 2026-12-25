@@ -391,13 +391,13 @@ sharing it, the server built with `omg --build`:
 | A small file, 50 connections kept alive           | 22,500 |
 | A route, a new connection for every request       | 26,300 |
 | The same, built through C (`--target c`)          | 13,000 |
-| The same, interpreted (`omg app.omg`)             | 800 |
+| The same, interpreted (`omg --vm app.omg`)        | 800 |
 
 A 300 KB file goes out about 10,000 times a second, which is 3 GB a
 second: the pieces of a file are byte lists from `file_read` to
 `tcp_write`, so sending one is a copy. (With ordinary lists it was
-68 MB a second.) Build a server before putting load on it: interpreted
-is for trying things.
+68 MB a second.) `omg app.omg` runs machine code too, so it is as fast as
+the built server.
 
 ## The builtins underneath
 

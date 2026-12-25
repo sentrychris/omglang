@@ -3,7 +3,7 @@
 <!-- {% raw %} (this page shows template tags; keep the website from acting on them) -->
 
 A reference for agents who must write correct OMG on the first try.
-Everything here was checked by running it with `bin/omg` (the VM) and
+Everything here was checked by running it with `bin/omg --vm` and
 with a built executable. Where the back ends differ, it says so; the
 full list is in [known-issues.md](known-issues.md). The grammar lives
 in `src/compiler.omg` (`tokenize`, `parse_*`), and that file wins over

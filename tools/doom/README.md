@@ -39,7 +39,7 @@ Examples:
 ./omgdoom --screenshot shot.ppm --level 1 --fire --step 12
 ```
 
-> **Note:** Running through the bytecode interpreter (`bin/omg tools/doom/omgdoom.omg`) works too, but interactive play is intended with a native `--build` executable (which exceeds **1,000+ FPS** headless on x86-64).
+> **Note:** `bin/omg tools/doom/omgdoom.omg` runs the same machine code without a build (on x86-64 Linux and Windows). On the bytecode interpreter (`--vm`) the game works too, but is far too slow to play.
 
 ## Controls
 

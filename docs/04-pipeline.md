@@ -23,7 +23,7 @@ Save as `/tmp/trace.omg`.
                                                │
                           ┌────────────────────┴────────────────────┐
                           │                                         │
-                          ▼  (interpreted)                          ▼  (built)
+                          ▼  (omg --vm)                             ▼  (omg --build)
                    ┌────────────┐                            ┌─────────────┐
                    │     vm     │ ──▶ output                 │ native-x64  │◀── the runtime
                    └────────────┘                            └──────┬──────┘    (OMG source,
@@ -34,7 +34,10 @@ Save as `/tmp/trace.omg`.
 ```
 
 The `vm` and `native-x64` paths are **alternatives**, not sequential.
-From bytecode, you pick one. There are three artefacts you can
+From bytecode, you pick one. Plain `omg foo.omg` is the right-hand path
+without the file: the code goes into memory and uses the runtime that
+`omg` is itself running on
+([compilation-pipeline.md](compilation-pipeline.md#starting-over-in-the-same-process)). There are three artefacts you can
 inspect: source, bytecode (`.omgb`) and the executable. Tokens and AST
 exist in memory only, and so does everything inside the back end:
 there is no assembly file and no object file in between.
@@ -144,7 +147,7 @@ Two compiler lowering rules are worth knowing when reading `--disasm`:
 
 ## Stage 4 (option A) — Run via VM
 
-If you `omg /tmp/trace.omg`, this is where execution happens. The VM walks
+If you `omg --vm /tmp/trace.omg`, this is where execution happens. The VM walks
 the bytecode and updates a value stack:
 
 ```
@@ -439,8 +442,8 @@ runtime's source, which happens every time.
 You might wonder why the back ends don't work from the AST. Two
 reasons:
 
-1. **The VM** wants bytecode for dispatch, and running a program with
-   no build step is the everyday case.
+1. **The VM** wants bytecode for dispatch, and it is what runs the REPL
+   and every system the machine-code back end does not cover.
 2. **The back ends** are much simpler to write against bytecode (a flat
    instruction stream) than against an AST (a tree with arbitrary
    shape). One compiler feeds four consumers: the VM, x86-64, C and

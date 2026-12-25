@@ -169,7 +169,8 @@ scripts/build.sh
 
 echo ';;;omg
 emit square(7)' > /tmp/sq.omg
-bin/omg /tmp/sq.omg                               # 49, interpreted
+bin/omg /tmp/sq.omg                               # 49, machine code in memory
+bin/omg --vm /tmp/sq.omg                          # 49, interpreted
 bin/omg --build /tmp/sq.omg /tmp/sq && /tmp/sq    # 49, built
 bin/omg --emit-js /tmp/sq.omg /tmp/sq.js && node /tmp/sq.js
 ```
@@ -188,7 +189,7 @@ CI fails until the two match `cc_builtins`.
 - Forgetting the allowlist (Step A): `square` compiles as a regular
   function call and you'll see `UndefinedIdentError: square`.
 - Forgetting `rt_bi_add` (Step B): a built executable works, and
-  `omg foo.omg` says the builtin does not exist, because the VM goes
+  `omg --vm foo.omg` says the builtin does not exist, because the VM goes
   through `call_builtin`.
 - Forgetting `omg_call_builtin` (Step C): the mirror image on the C
   route. Direct calls work; `call_builtin("square", ...)` fails.

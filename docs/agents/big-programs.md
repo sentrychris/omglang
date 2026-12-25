@@ -9,8 +9,9 @@ work.
 
 General rules for all of them:
 
-- Build them for real use (`bin/omg --build ...`). On the VM they run,
-  but hundreds of times slower.
+- `bin/omg tools/...` runs machine code, and a build saves the time the
+  compiler needs (1.3 s for the browser, less for the others). On the VM
+  (`--vm`) they run, but hundreds of times slower.
 - A built program that is still running blocks a rebuild of the same
   file ("Text file busy"): `pkill -x <name>` first.
 - Unconditional, unreassigned, unshadowed top-level import calls
@@ -41,7 +42,7 @@ An HTTP/1.1 server library: one process, one loop around `tcp_poll`,
 non-blocking sockets, routes with `:params`, static files with ranges
 and caching headers, keep-alive, limits and timeouts, answers that
 come later or in pieces, a clean stop on Ctrl-C (`interrupted()`).
-About 45,000 requests a second built, about 800 on the VM.
+About 45,000 requests a second, about 800 on the VM.
 
 ```omg
 import "tools/lib/http.omg" as http     # path relative to this file

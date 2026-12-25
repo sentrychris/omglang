@@ -12,7 +12,8 @@ explanations for people: [`docs/02-architecture.md`](../02-architecture.md),
 ## The pipeline
 
 ```
-foo.omg ──compiler.omg──► bytecode (.omgb) ──┬─► vm.omg              run now (omg foo.omg, REPL)
+foo.omg ──compiler.omg──► bytecode (.omgb) ──┬─► vm.omg              run now (omg --vm foo.omg, REPL)
+                                             ├─► native-x64.omg      run now (omg foo.omg): machine code in memory
                                              ├─► native-x64.omg      ELF or PE, x64 runtime linked in
                                              ├─► native-c.omg + cc   C with omg_rt.h pasted in
                                              └─► native-js.omg       JS with omg_rt.js pasted in
@@ -26,7 +27,8 @@ starts another program (`cc`).
 
 | Mode | Procs |
 | ---- | ----- |
-| `omg f.omg` | `run_omg_source`: `cc.compile_source`, then the VM |
+| `omg f.omg` | `run_omg_source`: `cc.compile_parts`, then `run_as_machine_code`; the VM if that returns |
+| `omg --vm f.omg` | the same on the VM (`use_vm`); also `--vm f.omgb` and `--vm -e` |
 | `omg f.omgb` | `run_omgb` |
 | `omg -e` / `--eval` | `run_source_text(code, "<eval>", args)` |
 | `omg --fmt [--check]` | `fmt_files` → `fmt_source` (4-space brace/bracket/paren-aware formatter; `--check` exits 1 if any file differs) |
@@ -240,7 +242,7 @@ instructions. Stacks grow by doubling (`vm_grown`). Closures are dicts
 `{__omg_closure__: [name, captured, bare_name]}`. Guest arithmetic is
 host arithmetic, and the VM has no builtins of its own: BUILTIN goes
 through `call_builtin` to the host runtime. That is why a new builtin
-needs `rt_bi_add` in the x64 runtime to work under `omg f.omg`. For
+needs `rt_bi_add` in the x64 runtime to work under `omg --vm f.omg`. For
 `ffi_callback`, `src/vm.omg` wraps the guest callable in a host-level
 re-entrant callback wrapper that invokes the VM interpreter on each
 native C call-in (supporting `qsort`, Win32 `WndProc`, `EnumWindows`,
@@ -398,7 +400,7 @@ working. The product site rewrites five `let` header lines of
 
 ## Debugging a wrong answer
 
-1. Run it on the VM: `bin/omg f.omg`. If the VM is right and a build is
+1. Run it on the VM: `bin/omg --vm f.omg`. If the VM is right and a build is
    wrong, the bug is in a back end or its runtime.
 2. `bin/omg --disasm f.omg` shows the bytecode.
 3. Compare all four ways (script in

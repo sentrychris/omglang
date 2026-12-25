@@ -16,7 +16,7 @@ Explore a hand-crafted & procedural **64 × 40 × 64** Japanese alpine sanctuary
 
 ## Quick Start
 
-Run directly on the OMG bytecode VM (Windows x86-64):
+Run it without a build (Windows x86-64):
 
 ```powershell
 # Launch live interactive 3D OpenGL window (960x540 @ 60 FPS + Japanese Koto audio)

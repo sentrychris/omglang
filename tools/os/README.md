@@ -15,7 +15,7 @@ OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build`
 From the repository root:
 
 ```sh
-# Linux / macOS (directly on the OMG bytecode VM)
+# Linux / macOS
 bin/omg tools/os/build_os.omg omgos
 
 # Windows

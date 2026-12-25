@@ -31,7 +31,7 @@ lands in all four in one change, with a test that runs on all four.
 2. `src/runtime/x64/builtins.omg`: a raw-mode proc `bi_<name>` (or
    `bi_<name>_<argc>` per argument count when it is overloaded), **and**
    an `rt_bi_add("<name>", bi_<name>, argc)` line in `rt_bi_init`.
-   Without that line the VM (`omg f.omg`) cannot reach it. If it needs
+   Without that line the VM (`omg --vm f.omg`) cannot reach it. If it needs
    the system, add `os_*` procs to both `linux.omg` and `windows.omg`.
 3. `src/runtime/omg_rt.h`: the C function, **and** its entry in
    `omg_call_builtin`; then a case in `emit_builtin` in

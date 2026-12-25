@@ -359,8 +359,9 @@ decoding took 23.4 ms a picture, drawing 7.3 ms
 2 pictures were decoded but not drawn, to keep up
 ```
 
-Run interpreted (`omg tools/video/play.omg clip.mp4`) it works, but
-far too slowly for anything larger than a postage stamp: build it.
+`omg tools/video/play.omg clip.mp4` plays it without a build. On the
+interpreter (`--vm`) it works, but far too slowly for anything larger
+than a postage stamp.
 
 The player is 830 lines. Without the timing it is a few modules put
 together:

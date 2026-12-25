@@ -17,20 +17,21 @@ what it is for, see [toolchain.md](toolchain.md).)
                             │ compiled to bytecode, which is then
                             ▼
        ┌────────────────────────────────────┐
-       │  interpreted: src/vm.omg           │     Two ways to
-       │  runs it straight away             │ ◄── execute OMG
-       │  (`omg foo.omg`, the REPL)         │     bytecode.
-       └────────────────────────────────────┘     Pick one.
+       │  machine code: a back end turns it │     Run at once, in
+       │  into x86-64 instructions, in      │ ◄── this process, or an
+       │  memory (`omg foo.omg`) or in a    │     executable that
+       │  file (`omg --build`)              │     needs no `omg`.
+       └────────────────────────────────────┘
                             or
        ┌────────────────────────────────────┐
-       │  built: a back end turns it into   │     The other way:
-       │  x86-64 machine code and writes    │ ◄── an executable
-       │  the executable (`omg --build`)    │     with no VM in it.
+       │  interpreted: src/vm.omg           │     The REPL, `--vm`, and
+       │  walks through it                  │ ◄── every system without
+       │                                    │     x86-64 code.
        └────────────────────────────────────┘
 ```
 
 Both live in the same program, `omg`. And `omg` is itself an OMG
-program that went down the second path: `omg --build src/omg.omg`.
+program that went down the first path: `omg --build src/omg.omg`.
 
 ## Who does what
 
@@ -39,13 +40,14 @@ program that went down the second path: `omg --build src/omg.omg`.
 | Editing source           | A `.omg` text file            |
 | Check: `omg --check`     | `compiler.omg` (inside `omg`) statically checking undefined names and static-module exports/arities without running |
 | `.omg` → `.omgb`         | `compiler.omg` (inside `omg`, as machine code), lowering modern syntax to existing opcodes and static top-level import calls directly to `CALL`/`TCALL`, with a linear-time bytecode writer (~11× faster than the earlier quadratic one) |
-| Run: `omg foo.omg`       | `vm.omg` (inside `omg`, as machine code) interpreting the bytecode |
+| Run: `omg foo.omg`       | `native-x64.omg` (inside `omg`) turning the bytecode into machine code in memory, then your program in the same process ([how](compilation-pipeline.md#starting-over-in-the-same-process)) |
+| Run: `omg --vm foo.omg`, the REPL | `vm.omg` (inside `omg`, as machine code) interpreting the bytecode |
 | Build: `omg --build`     | `native-x64.omg` (inside `omg`) turning the bytecode, plus the runtime, into an executable |
 | Running what was built   | Your program as machine code, with the OMG runtime. No VM, no `omg`. |
 
 On systems the machine-code back end does not cover (macOS, ARM) the
 build row reads: `native-c.omg` writes C, and `cc` compiles it. There
-`omg` itself was built the same way.
+`omg` itself was built the same way, and `omg foo.omg` interprets.
 
 ## The three back ends
 
@@ -129,7 +131,7 @@ twice and compare.
 
 A smaller version of the same idea covers the compiler alone:
 `omg --compile src/compiler.omg` (the compiler as machine code) and
-`omg src/omg.omg --compile src/compiler.omg` (the compiler interpreted
+`omg --vm src/omg.omg --compile src/compiler.omg` (the compiler interpreted
 by `vm.omg`) must write the same bytecode.
 
 ## What's *not* OMG

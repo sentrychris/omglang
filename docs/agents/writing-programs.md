@@ -12,18 +12,20 @@ bin/omg --check prog.omg          # static-check names and module calls without 
 bin/omg --fmt --check prog.omg    # check formatting (drop --check to format in place)
 bin/omg -e 'emit 2 ** 10'         # evaluate an inline snippet
 bin/omg --test [path...]          # discover and run *_test.omg files
-bin/omg prog.omg a b              # run on the VM; args is [prog.omg, a, b]
+bin/omg prog.omg a b              # compile in memory and run; args is [prog.omg, a, b]
+bin/omg --vm prog.omg a b         # the same on the bytecode interpreter
 bin/omg --build prog.omg prog     # one static executable, no runtime needed
 ./prog a b
 bin/omg --build prog.omg prog.exe --target windows-x64   # cross-build
 bin/omg --emit-js prog.omg prog.js && node prog.js a b   # JavaScript
 ```
 
-The VM starts instantly and gives tracebacks with line numbers; use it
-while writing. A built executable is what you ship, and it is much
-faster: a loop of three million Int operations takes about 4 s on the
-VM and about 11 ms built (about 0.4 s as JavaScript under node). Programs that use sockets, windows or sound do
-not work as JavaScript.
+`omg prog.omg` starts in a millisecond or two, runs machine code (on
+x86-64 Linux and Windows) and gives tracebacks with line numbers; use it
+while writing. A built executable is what you ship. A loop of three
+million Int operations takes about 11 ms either way, about 4 s on the VM
+and about 0.4 s as JavaScript under node. Programs that use sockets,
+windows or sound do not work as JavaScript.
 
 ## Shape of a program
 
@@ -349,7 +351,7 @@ This is what the repository's own tests do:
 ```sh
 f=prog.omg
 bin/omg --check "$f"
-bin/omg "$f" > /tmp/vm.txt
+bin/omg --vm "$f" > /tmp/vm.txt
 bin/omg --build "$f" /tmp/prog && /tmp/prog > /tmp/x64.txt
 bin/omg --emit-js "$f" /tmp/prog.js && node /tmp/prog.js > /tmp/js.txt
 bin/omg --build "$f" /tmp/progc --target c && /tmp/progc > /tmp/c.txt   # needs cc
@@ -361,8 +363,9 @@ and run `bin/omg --test [path...]` to discover and execute `*_test.omg` suites.
 
 ## Speed
 
-- Build it. A machine-code build runs number loops hundreds of times
-  faster than the VM. The x86-64 back end compiles each proc twice and
+- `omg prog.omg` and a build run the same machine code. The VM (`--vm`,
+  and any `omg` built through C) is hundreds of times slower on number
+  loops: build there. The x86-64 back end compiles each proc twice and
   runs a fast version that assumes Ints, falling back when a guess is
   wrong; code inside procs benefits, top-level code does not. Put hot
   loops in procs.

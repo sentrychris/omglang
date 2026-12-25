@@ -5,24 +5,25 @@ A developer-oriented walk through what happens when you type
 OMG") but the moving parts are worth knowing if you're going to hack
 on the compiler, the VM or the build.
 
-> This page covers the **interpreted path**: `omg foo.omg`, with no
-> build step. The other path, `omg --build`, turns the same bytecode
-> into an executable; [04-pipeline.md](04-pipeline.md) follows a
-> program down both. For a one-page map of every part, see
+> This page covers `omg foo.omg`, with no build step. `omg --build`
+> turns the same bytecode into an executable;
+> [04-pipeline.md](04-pipeline.md) follows a program down that path and
+> through the VM. For a one-page map of every part, see
 > [`toolchain.md`](toolchain.md).
 
 ## The cast
 
-Three pieces of code are involved. All three are OMG source, and all
-three are inside `bin/omg` as machine code:
+Four pieces of code are involved. All of them are OMG source, and all
+of them are inside `bin/omg` as machine code:
 
 | Piece            | Lives in                                   | Job |
 | ---------------- | ------------------------------------------ | --- |
-| **The driver**   | [`src/omg.omg`](../src/omg.omg)            | Reads the command line, calls the other two |
+| **The driver**   | [`src/omg.omg`](../src/omg.omg)            | Reads the command line, calls the others |
 | **The compiler** | [`src/compiler.omg`](../src/compiler.omg)  | Source text to bytecode |
-| **The VM**       | [`src/vm.omg`](../src/vm.omg)              | Executes bytecode |
+| **The x86-64 back end** | [`src/backends/native-x64.omg`](../src/backends/native-x64.omg) | Bytecode to machine code |
+| **The VM**       | [`src/vm.omg`](../src/vm.omg)              | Executes bytecode where machine code cannot be used, and with `--vm` |
 
-The driver imports the other two as modules (`import "compiler.omg" as
+The driver imports the others as modules (`import "compiler.omg" as
 cc`, `import "vm.omg" as vm`). When `omg` was built, all of them were
 compiled together into one executable, and unconditional top-level module
 calls (`cc.compile_source(...)`, `vm.run()`) lower directly to `CALL`/`TCALL`
@@ -38,7 +39,7 @@ with no dict-lookup overhead.
                   │
                   ▼
    ┌─────────────────────────────┐
-   │ 2. cc.compile_source(...)   │
+   │ 2. cc.compile_parts(...)    │
    │    lexes, parses and        │
    │    generates code. Imports  │
    │    are read and compiled    │
@@ -51,25 +52,60 @@ with no dict-lookup overhead.
                   │
                   ▼
    ┌─────────────────────────────┐
-   │ 3. The driver loads them    │
-   │    into the VM and seeds    │
-   │    the three globals every  │
-   │    program gets: args,      │
-   │    module_file, current_dir.│
+   │ 3. nx.generate_hosted(...)  │
+   │    turns them into machine  │
+   │    code that uses the       │
+   │    runtime `omg` is itself  │
+   │    running on.              │
    └──────────────┬──────────────┘
                   │
                   ▼
    ┌─────────────────────────────┐
-   │ 4. vm.run() executes your   │
+   │ 4. The code is put into     │
+   │    memory and the process   │
+   │    starts over with it.     │
+   │    From here on it is your  │
    │    program.                 │
    └─────────────────────────────┘
 ```
 
 One process, no temporary files, nothing else started. The glue is
-`run_omg_source` in `omg.omg`, about twenty lines.
+`run_omg_source` and `run_as_machine_code` in `omg.omg`.
 
-`omg foo.omgb` skips step 2: the file is read and decoded
-(`vm.parse_bytecode`) and execution starts at step 3.
+`omg foo.omgb` skips step 2: the file is read and decoded, and step 3
+follows.
+
+### Starting over in the same process
+
+An executable that `omg --build` writes has a copy of the runtime in it,
+and compiling that copy is most of what a build of a small program costs:
+about 100 ms. `omg foo.omg` needs no copy, because the process has a
+runtime already, the one the compiler is running on. So the generated
+code is only your program's, and its calls lead into the image of `omg`.
+Three builtins of the x86-64 runtime do the part that generated code
+cannot do for itself (they are reached through `call_builtin` and are not
+part of the language; see "Another program" in
+[`builtins.omg`](../src/runtime/x64/builtins.omg)):
+
+- `native_image` says where every proc and global of the runtime is. The
+  generator writes the table when it builds a program that asks for it,
+  which is only `omg`;
+- `native_place` finds memory within two gigabytes of the runtime, as far
+  as one instruction can reach;
+- `native_start` copies the code there, makes it executable and no longer
+  writable, gives back the memory the compiler used, sets the stack to
+  where it was when the process began, and jumps to the first
+  instruction. The runtime's globals are initialised again, as in any
+  program that starts.
+
+So `args`, the working directory, standard input and the exit code are
+your program's own, and `executable_path()` is `omg`.
+
+The VM takes over when one of these steps is not possible: in an `omg`
+that was built through C (macOS, ARM), in the browser, and on a system
+that refuses memory for code. `omg --vm foo.omg` asks for it. The results
+are the same; [known-issues.md](agents/known-issues.md) lists the few
+differences.
 
 ### What the VM is
 
@@ -92,16 +128,18 @@ runs the compiler inside a `try`, so you see
 `SyntaxError: Unexpected token ... on line 12 in /path/foo.omg` and
 not a traceback through the compiler's own source.
 
-A runtime error that nothing catches leaves the VM with a pending
-error and a traceback built from the source map of *your* program;
-the driver prints it and exits with 1.
+A runtime error that nothing catches prints a traceback with the files
+and lines of *your* program, and the exit code is 1. Machine code finds
+them in tables that the generator puts beside the program, the VM in the
+source map of the bytecode.
 
 ## The other commands
 
 | Command | What happens |
 | ------- | ------------ |
-| `omg <script.omg>`             | Compile in memory, run on the VM. |
-| `omg <script.omgb>`            | Decode, run on the VM. |
+| `omg <script.omg>`             | Compile to machine code in memory and run it. |
+| `omg <script.omgb>`            | The same from bytecode. |
+| `omg --vm <script>`            | Run either of them on the VM. |
 | `omg --check <file.omg>`       | Static-check undefined names and static-module exports/arities without running. |
 | `omg --compile <in> <out>`     | Compile, write the bytecode to a file. |
 | `omg --disasm <file>`          | Compile if needed, print the instructions. |
@@ -118,14 +156,16 @@ programs takes a fraction of a second:
 
 | What | Time |
 | ---- | ---- |
-| `omg examples/hello_world.omg` (compile and run) | ~2 ms |
+| `omg examples/hello_world.omg` (compile and run) | ~1 ms |
+| `omg tools/db/omgdb.omg` (2,900 lines with its modules) | ~27 ms |
+| `omg tools/browser/browser.omg` (the largest program here) | ~1.3 s, about half of it machine code |
 | Compile `tools/test-all.omg` and the 14 tools it imports | ~40 ms |
 | Compile `src/compiler.omg` (~4,600 lines) | ~60 ms |
 | Compile `src/omg.omg` and everything it imports (the toolchain) | ~0.1 s |
 
-Running a program on the VM is slower than running it built, by a
-factor that depends on the program; tight integer loops show the
-biggest gap. That is what `--build` is for.
+The program itself then runs as fast as a built one. On the VM it is
+slower by a factor that depends on the program: loops of whole numbers
+show the biggest gap, 200 to 700 times.
 
 ## The compiler compiling itself
 
@@ -140,7 +180,7 @@ Here the compiler runs as machine code. It can also be run
 passing it the same request:
 
 ```sh
-omg src/omg.omg --compile src/compiler.omg /tmp/b.omgb
+omg --vm src/omg.omg --compile src/compiler.omg /tmp/b.omgb
 cmp /tmp/a.omgb /tmp/b.omgb && echo byte-identical
 ```
 
@@ -237,7 +277,7 @@ inside an expression. The SSG was the first program that did.
 ## Files to read if you're hacking on this
 
 - [`src/omg.omg`](../src/omg.omg) — the driver: argument handling,
-  `run_omg_source`, the REPL, `--build`.
+  `run_omg_source`, `run_as_machine_code`, the REPL, `--build`.
 - [`src/compiler.omg`](../src/compiler.omg) — the compiler. Walk it
   top to bottom: lexer → parser → code generator → bytecode writer.
 - [`src/vm.omg`](../src/vm.omg) — the VM: decoder, `step_inner`

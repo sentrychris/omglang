@@ -61,7 +61,8 @@ Run them from the repository root. Nothing needs installing on Linux
 or Windows x86-64.
 
 ```sh
-bin/omg foo.omg [args...]           # compile and run (on the VM)
+bin/omg foo.omg [args...]           # compile to machine code in memory and run
+bin/omg --vm foo.omg [args...]      # run on the bytecode interpreter
 bin/omg                             # REPL
 bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
@@ -120,7 +121,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | ---- | ---------- |
 | `src/omg.omg` | The `omg` command: driver, REPL, `--build` and friends |
 | `src/compiler.omg` | Lexer, parser, code generator, `.omgb` writer. One file, no imports, no `try`, no closures, by design |
-| `src/vm.omg` | The bytecode interpreter behind `omg foo.omg` and the REPL |
+| `src/vm.omg` | The bytecode interpreter behind `omg --vm`, the REPL and every system without x86-64 code |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
 | `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js` |
