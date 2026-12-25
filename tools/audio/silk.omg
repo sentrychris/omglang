@@ -22,6 +22,8 @@ proc most(v) { return v > 0x7FFFFFFF ? 0x7FFFFFFF : v < -0x80000000 ? -0x8000000
 proc short(v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v }
 proc low16(v) { return ((v + 32768) & 0xFFFF) - 32768 }
 proc size(v) { return v < 0 ? 0 - v : v }
+# v * 2 ^ n, or the most that ends in so many zeros
+proc up(v, n) { return between(v, -0x80000000 >> n, 0x7FFFFFFF >> n) << n }
 proc between(v, a, b) { return v < a ? a : v > b ? b : v }
 
 # How many bits are free in 32 before v, less one for the sign.
@@ -35,7 +37,7 @@ proc inverse(b, q) {
     alloc err := ((1 << 29) - ((n * inv) >> 16)) << 3
     alloc r := wrap((inv << 16) + ((err * inv) >> 16))
     alloc less := 61 - free - q
-    return less <= 0 ? most(r << (0 - less)) : less < 32 ? r >> less : 0
+    return less <= 0 ? up(r, 0 - less) : less < 32 ? r >> less : 0
 }
 
 # about a * 2 ^ q / b
@@ -49,7 +51,7 @@ proc ratio(a, b, q) {
     n := wrap(n - (((d * r) >> 32) << 3))
     r := wrap(r + ((n * inv) >> 16))
     alloc less := 29 + free_a - free_b - q
-    return less < 0 ? most(r << (0 - less)) : less < 32 ? r >> less : 0
+    return less < 0 ? up(r, 0 - less) : less < 32 ? r >> less : 0
 }
 
 # --- the shape of the throat -------------------------------------------------------------------
@@ -197,39 +199,50 @@ proc milder(a, n, much) {
     return none
 }
 
-# Whether what goes through the filter dies away.
-proc stable(a, n) {
+# The same for numbers of 16 bits, which are rounded in another way.
+proc softer(a, n, much) {
+    alloc less := much - 65536
+    for i in 0..n {
+        a[i] := (much * a[i] + 32768) >> 16
+        much += (((much * less) >> 15) + 1) >> 1
+    }
+    return none
+}
+
+# How fast what goes through the filter dies away: 0 when it does not, else up
+# to 2 ^ 30.
+proc steady(a, n) {
     alloc sum := 0
     alloc v := list_repeat(0, n)
     for i in 0..n {
         sum += a[i]
         v[i] := a[i] << 12
     }
-    if sum >= 4096 { return false }
+    if sum >= 4096 { return 0 }
     alloc gain := 1 << 30
     alloc k := n - 1
     loop k >= 0 {
-        if size(v[k]) > 16773022 { return false }
+        if size(v[k]) > 16773022 { return 0 }
         alloc r := 0 - (v[k] << 7)
         alloc less := (1 << 30) - ((r * r) >> 32)
         gain := ((gain * less) >> 32) << 2
-        if gain < 107374 { return false }
-        if k == 0 { return true }
+        if gain < 107374 { return 0 }
+        if k == 0 { return gain }
         alloc q := odds.width(less)
         alloc more := inverse(less, q + 30)
         for i in 0..(k + 1) >> 1 {
             alloc x := v[i]
             alloc y := v[k - i - 1]
             alloc p := (most(x - ((((y * r) >> 30) + 1) >> 1)) * more >> (q - 1)) + 1 >> 1
-            if p > 0x7FFFFFFF or p < -0x80000000 { return false }
+            if p > 0x7FFFFFFF or p < -0x80000000 { return 0 }
             v[i] := p
             p := (most(y - ((((x * r) >> 30) + 1) >> 1)) * more >> (q - 1)) + 1 >> 1
-            if p > 0x7FFFFFFF or p < -0x80000000 { return false }
+            if p > 0x7FFFFFFF or p < -0x80000000 { return 0 }
             v[k - i - 1] := p
         }
         k -= 1
     }
-    return true
+    return gain
 }
 
 # The filter with these frequencies.
@@ -275,7 +288,7 @@ proc filter(f, n) {
         a := [v << 5 for v in out]
     }
     for turn in 0..16 {
-        if stable(out, n) { break }
+        if steady(out, n) > 0 { break }
         milder(a, n, 65536 - (2 << turn))
         for k in 0..n { out[k] := (a[k] + 16) >> 5 }
     }
@@ -404,6 +417,9 @@ class Channel {
         self.spare := [false, false, false]
         self.pulses := list_repeat(0, 336)
         self.done := 0                 # frames of the packet
+        self.push := list_repeat(0, 320)       # what the filter was fed with
+        self.gap := Gap()
+        self.lost := 0                 # frames that are missing until now
         return none
     }
 
@@ -556,12 +572,22 @@ class Channel {
             alloc last := self.last_shape
             first := filter([last[i] + ((f.way * (shape[i] - last[i])) >> 2) for i in 0..n], n)
         }
+        if self.lost > 0 {
+            softer(second, n, 63570)
+            if f.way < 4 { softer(first, n, 63570) }
+        }
         self.last_shape := shape
         alloc lags := list_repeat(0, self.parts)
         if f.kind == 2 {
             alloc book := self.khz == 8 ? (self.parts == 4 ? t.CONTOUR_8 : t.CONTOUR_SHORT_8) : self.parts == 4 ? t.CONTOUR : t.CONTOUR_SHORT
             alloc wide := length(book) // self.parts
             for k in 0..self.parts { lags[k] := between(2 * self.khz + f.lag + book[k * wide + f.contour], 2 * self.khz, 18 * self.khz) }
+        }
+        # Behind a gap in the middle of a vowel, its waves fade out.
+        alloc fading := self.lost > 0 and self.kind == 2 and f.kind != 2
+        if fading {
+            lags[0] := self.lag
+            lags[1] := self.lag
         }
         # the pulses, with a little noise where there are none
         alloc length := self.length
@@ -576,11 +602,12 @@ class Channel {
             v := p > 0 ? v - 1280 + shift : p < 0 ? v + 1280 + shift : shift
             push[i] := seed >= 0x80000000 ? 0 - v : v
             seed := (seed + p) & 0xFFFFFFFF
+            self.push[i] := push[i]
         }
         alloc memory := self.memory
         alloc part := self.part
         alloc s := self.state + list_repeat(0, part)
-        alloc wave := f.kind == 2 ? list_repeat(0, memory + length) : []
+        alloc wave := f.kind == 2 or fading ? list_repeat(0, memory + length) : []
         alloc now := memory                    # in wave
         for k in 0..self.parts {
             alloc a := k < 2 ? first : second
@@ -593,33 +620,23 @@ class Channel {
             }
             self.gain := gain
             alloc from := k * part
-            if f.kind == 2 {
+            if f.kind == 2 or (fading and k < 2) {
                 alloc lag := lags[k]
                 if k == 0 or k == 2 and f.way < 4 {
                     # The sound before, without the throat it went through.
-                    alloc begin := memory - lag - n - 2
                     alloc old := self.old
                     if k == 2 {
                         for i in 0..2 * part { old[memory + i] := out[2 + i] }
                     }
-                    if k == 0 { less := ((less * t.SCALE[f.scale]) >> 16) << 2 }
+                    if k == 0 { less := fading ? 0 : ((less * t.SCALE[f.scale]) >> 16) << 2 }
                     alloc o := k * part
-                    for i in memory - lag - 2..memory {
-                        alloc sum := 0
-                        for j in 0..n { sum += old[o + i - 1 - j] * a[j] }
-                        sum := wrap((old[o + i] << 12) - wrap(sum))
-                        wave[now - memory + i] := (less * short(((sum >> 11) + 1) >> 1)) >> 16
-                    }
+                    for i in memory - lag - 2..memory { wave[now - memory + i] := (less * before_throat(old, o + i, a, n)) >> 16 }
                 } elif change != 65536 {
                     for i in now - lag - 2..now { wave[i] := wrap((change * wave[i]) >> 16) }
                 }
                 alloc book := f.book == 0 ? t.REPEAT_0 : f.book == 1 ? t.REPEAT_1 : t.REPEAT_2
-                alloc b := 5 * f.repeat[k]
-                alloc b0 := book[b] << 7
-                alloc b1 := book[b + 1] << 7
-                alloc b2 := book[b + 2] << 7
-                alloc b3 := book[b + 3] << 7
-                alloc b4 := book[b + 4] << 7
+                alloc b := fading ? 0 : 5 * f.repeat[k]
+                alloc [b0, b1, b2, b3, b4] := fading ? [0, 0, 4096, 0, 0] : [v << 7 for v in book[b:b + 5]]
                 alloc p := now - lag + 2
                 for i in from..from + part {
                     alloc v := 2 + ((wave[p] * b0) >> 16) + ((wave[p - 1] * b1) >> 16) + ((wave[p - 2] * b2) >> 16) + ((wave[p - 3] * b3) >> 16) + ((wave[p - 4] * b4) >> 16)
@@ -634,15 +651,301 @@ class Channel {
             for i in 0..ORDER { s[i] := s[part + i] }
         }
         self.state := s[0:ORDER]
+        self.gap.learn(self, f, lags, gains, second)
+        self.lost := 0
         self.kind := f.kind
         self.fresh := false
-        # keep the last 20 ms
-        alloc old := self.old
-        for i in 0..memory - length { old[i] := old[i + length] }
-        for i in 0..length { old[memory - length + i] := out[2 + i] }
+        self.keep(out)
+        self.gap.learn_quiet(self, gains)
+        self.gap.join(out, length, false)
         self.lag := lags[self.parts - 1]
         return none
     }
+
+    # The last 20 ms
+    proc keep(out) {
+        alloc old := self.old
+        alloc length := self.length
+        alloc begin := self.memory - length
+        for i in 0..begin { old[i] := old[i + length] }
+        for i in 0..length { old[begin + i] := out[2 + i] }
+        return none
+    }
+
+    # A frame that is missing, into out[2..]: go on as before, but softer.
+    proc play_on(out) {
+        alloc gap := self.gap
+        gap.go_on(self, out)
+        self.lost += 1
+        self.keep(out)
+        gap.quiet(self, out)
+        gap.join(out, self.length, true)
+        return none
+    }
+}
+
+# What a channel needs to know when frames are missing: how the voice was, and
+# how it sounds there when nobody speaks.
+class Gap {
+    proc init() {
+        self.khz := 0
+        self.lag := 0                  # times 256
+        self.repeat := list_repeat(0, 5)
+        self.throat := list_repeat(0, ORDER)
+        self.scale := 0
+        self.noise := 0                # how much noise there is in the voice
+        self.seed := 0
+        self.gains := [65536, 65536]
+        self.part := 20
+        self.parts := 2
+        self.power := 0                # of the sound that was made up
+        self.power_shift := 0
+        self.open := false             # the last frame was made up
+        self.quiet_shape := list_repeat(0, ORDER)
+        self.quiet_gain := 0
+        self.quiet_push := list_repeat(0, 320)
+        self.quiet_state := list_repeat(0, ORDER)
+        self.quiet_seed := 3176576
+    }
+
+    proc settle(channel) {
+        if channel.khz == self.khz { return none }
+        self.khz := channel.khz
+        self.lag := channel.length << 7
+        self.gains := [65536, 65536]
+        self.part := 20
+        self.parts := 2
+        alloc n := channel.order
+        alloc step := 32767 // (n + 1)
+        for i in 0..n { self.quiet_shape[i] := step * (i + 1) }
+        self.quiet_gain := 0
+        self.quiet_seed := 3176576
+        return none
+    }
+
+    # After a frame that arrived
+    proc learn(channel, f, lags, gains, filter) {
+        self.settle(channel)
+        alloc parts := channel.parts
+        self.lag := (18 * channel.khz) << 8
+        self.repeat := list_repeat(0, 5)
+        if f.kind == 2 {
+            # the strongest wave of the last parts
+            alloc book := f.book == 0 ? t.REPEAT_0 : f.book == 1 ? t.REPEAT_1 : t.REPEAT_2
+            alloc high := 0
+            alloc j := 0
+            loop j < parts and j * channel.part < lags[parts - 1] {
+                alloc k := parts - 1 - j
+                alloc sum := 0
+                for v in book[5 * f.repeat[k]:5 * f.repeat[k] + 5] { sum += v << 7 }
+                if sum > high {
+                    high := sum
+                    self.lag := lags[k] << 8
+                }
+                j += 1
+            }
+            alloc v := high
+            if high < 11469 {
+                v := low16(high) * low16((11469 << 10) // (high > 1 ? high : 1)) >> 10
+            } elif high > 15565 { v := (high * low16((15565 << 14) // high)) >> 14 }
+            self.repeat[2] := low16(v)
+        }
+        for i in 0..channel.order { self.throat[i] := filter[i] }
+        self.scale := f.kind == 2 ? t.SCALE[f.scale] : 0
+        self.gains := gains[parts - 2:parts]
+        self.part := channel.part
+        self.parts := parts
+        return none
+    }
+
+    # And if nobody spoke in it
+    proc learn_quiet(channel, gains) {
+        alloc n := channel.order
+        for i in 0..n { self.quiet_state[i] := 0 }
+        if channel.kind != 0 { return none }
+        for i in 0..n { self.quiet_shape[i] := self.quiet_shape[i] + (((channel.last_shape[i] - self.quiet_shape[i]) * 16348) >> 16) }
+        alloc loud := 0
+        for k, gain in gains {
+            if gain > gains[loud] { loud := k }
+        }
+        alloc part := channel.part
+        alloc kept := self.quiet_push
+        alloc i := channel.length - 1
+        loop i >= part {
+            kept[i] := kept[i - part]
+            i -= 1
+        }
+        for i in 0..part { kept[i] := channel.push[loud * part + i] }
+        for gain in gains {
+            self.quiet_gain := self.quiet_gain + (((gain - self.quiet_gain) * 4634) >> 16)
+            if (self.quiet_gain * 46396) >> 16 > gain { self.quiet_gain := gain }
+        }
+        return none
+    }
+
+    # The voice goes on.
+    proc go_on(channel, out) {
+        self.settle(channel)
+        alloc n := channel.order
+        alloc part := channel.part
+        alloc parts := channel.parts
+        alloc length := channel.length
+        alloc memory := channel.memory
+        alloc push := channel.push
+        alloc soft := [self.gains[0] >> 6, self.gains[1] >> 6]
+        if channel.fresh { self.throat := list_repeat(0, ORDER) }
+        # noise is taken from the quieter of the last two parts
+        alloc powers := []
+        for k in 0..2 {
+            alloc at := (parts - 2 + k) * part
+            append(powers, strength([short(wrap((push[at + i] * soft[k]) >> 16) >> 8) for i in 0..part], 0, part))
+        }
+        alloc from := self.parts * self.part - 128
+        if powers[0][0] >> powers[1][1] < powers[1][0] >> powers[0][1] { from -= self.part }
+        if from < 0 { from := 0 }
+        alloc voice := channel.kind == 2
+        alloc later := channel.lost > 0
+        alloc fade := later ? 31130 : 32440
+        alloc noise_fade := voice ? (later ? 26214 : 31130) : later ? 29491 : 32440
+        softer(self.throat, n, 64881)
+        alloc a := self.throat[:]
+        alloc b := self.repeat
+        alloc noise := self.noise
+        if not later {
+            noise := 16384
+            if voice {
+                for v in b { noise -= v }
+                if noise < 3277 { noise := 3277 }
+                noise := low16((noise * self.scale) >> 14)
+            } else {
+                noise_fade := ((between(steady(a, n), 1 << 22, 1 << 27) << 3) * noise_fade) >> 30
+            }
+        }
+        alloc seed := self.seed
+        alloc lag := (self.lag + 128) >> 8
+        alloc wave := list_repeat(0, memory + length)
+        alloc less := inverse(self.gains[1], 46)
+        if less > 0x3FFFFFFF { less := 0x3FFFFFFF }
+        for i in memory - lag - 2..memory { wave[i] := (less * before_throat(channel.old, i, a, n)) >> 16 }
+        alloc now := memory
+        for k in 0..parts {
+            alloc [b0, b1, b2, b3, b4] := b
+            alloc p := now - lag + 2
+            for i in 0..part {
+                alloc v := 2 + ((wave[p] * b0) >> 16) + ((wave[p - 1] * b1) >> 16) + ((wave[p - 2] * b2) >> 16) + ((wave[p - 3] * b3) >> 16) + ((wave[p - 4] * b4) >> 16)
+                p += 1
+                seed := (907633515 + seed * 196314165) & 0xFFFFFFFF
+                wave[now] := wrap((v + ((push[from + ((seed >> 25) & 127)] * noise) >> 16)) << 2)
+                now += 1
+            }
+            for j in 0..5 { b[j] := (fade * b[j]) >> 15 }
+            noise := low16((noise * low16(noise_fade)) >> 15)
+            self.lag := self.lag + ((self.lag * 655) >> 16)
+            if self.lag > (18 * channel.khz) << 8 { self.lag := (18 * channel.khz) << 8 }
+            lag := (self.lag + 128) >> 8
+        }
+        alloc s := channel.state + list_repeat(0, length)
+        throat(a, n, wave, memory, length, s, soft[1], out, 2)
+        channel.state := s[length:length + ORDER]
+        channel.lag := lag
+        self.seed := seed
+        self.noise := noise
+        return none
+    }
+
+    # And with it the sound of the room
+    proc quiet(channel, out) {
+        alloc n := channel.order
+        alloc length := channel.length
+        alloc gain := wrap((self.noise * self.gains[1]) >> 16)
+        alloc room := self.quiet_gain
+        if gain >= 1 << 21 or room > 1 << 23 {
+            gain := wrap((room >> 16) * (room >> 16) - wrap(((gain >> 16) * (gain >> 16)) << 5))
+            gain := wrap(near_root(gain) << 16)
+        } else {
+            gain := wrap(((room * room) >> 16) - wrap(wrap((gain * gain) >> 16) << 5))
+            gain := wrap(near_root(gain) << 8)
+        }
+        alloc mask := 255
+        loop mask > length { mask >>= 1 }
+        alloc seed := self.quiet_seed
+        alloc push := list_repeat(0, length)
+        for i in 0..length {
+            seed := (907633515 + seed * 196314165) & 0xFFFFFFFF
+            push[i] := self.quiet_push[(seed >> 24) & mask]
+        }
+        self.quiet_seed := seed
+        alloc s := self.quiet_state + list_repeat(0, length)
+        alloc x := list_repeat(0, length)
+        throat(filter(self.quiet_shape, n), n, push, 0, length, s, gain >> 6, x, 0)
+        self.quiet_state := s[length:length + ORDER]
+        for i in 0..length { out[2 + i] := short(out[2 + i] + x[i]) }
+        return none
+    }
+
+    # When frames arrive again, the sound does not become loud at once.
+    proc join(out, length, made_up) {
+        if made_up or self.open {
+            alloc [power, shift] := strength(out, 2, length)
+            if made_up {
+                self.power := power
+                self.power_shift := shift
+            } else {
+                alloc was := self.power
+                if shift > self.power_shift { was >>= shift - self.power_shift } else { power >>= self.power_shift - shift }
+                if power > was {
+                    alloc free := room(was)
+                    was <<= free
+                    if free < 24 { power >>= 24 - free }
+                    alloc gain := near_root(was // (power > 1 ? power : 1)) << 4
+                    alloc step := ((65536 - gain) // length) << 2
+                    for i in 2..2 + length {
+                        out[i] := (gain * out[i]) >> 16
+                        gain += step
+                        if gain > 65536 { break }
+                    }
+                }
+            }
+        }
+        self.open := made_up
+        return none
+    }
+}
+
+# The sum of the squares, and by how many bits it is too small.
+proc strength(x, from, n) {
+    alloc shift := odds.width(n) - 1
+    alloc sum := n
+    for turn in 0..2 {
+        if turn == 1 {
+            shift := shift + 3 - 32 + odds.width(sum)
+            if shift < 0 { shift := 0 }
+            sum := 0
+        }
+        alloc i := from
+        loop i < from + n {
+            sum += (x[i] * x[i] + x[i + 1] * x[i + 1]) >> shift
+            i += 2
+        }
+    }
+    return [sum, shift]
+}
+
+# The square root, within a few per cent.
+proc near_root(v) {
+    if v <= 0 { return 0 }
+    alloc wide := odds.width(v)
+    alloc part := (wide >= 8 ? v >> (wide - 8) : v << (8 - wide)) & 127
+    alloc r := (wide & 1 == 1 ? 32768 : 46214) >> ((32 - wide) >> 1)
+    return r + ((r * (213 * part)) >> 16)
+}
+
+# What went into the throat when the sound x[i] came out of it
+proc before_throat(x, i, a, n) {
+    alloc sum := 0
+    for j in 0..n { sum += x[i - 1 - j] * a[j] }
+    sum := wrap((x[i] << 12) - wrap(sum))
+    return short(((sum >> 11) + 1) >> 1)
 }
 
 # What the packet says of a frame.
@@ -703,7 +1006,8 @@ proc throat(a, n, push, from, count, s, gain, out, at) {
         if long {
             v += ((s[p - 11] * b0) >> 16) + ((s[p - 12] * b1) >> 16) + ((s[p - 13] * b2) >> 16) + ((s[p - 14] * b3) >> 16) + ((s[p - 15] * b4) >> 16) + ((s[p - 16] * b5) >> 16)
         }
-        v := most(push[i] + most(wrap(v) << 4))
+        v := wrap(v)
+        v := most(push[i] + ((v > 0x7FFFFFF ? 0x7FFFFFF : v < -0x8000000 ? -0x8000000 : v) << 4))
         s[p] := v
         p += 1
         v := (((((v * gain) >> 16) + 0x80000000) & 0xFFFFFFFF) - 0x80000000 + 128) >> 8
@@ -777,23 +1081,36 @@ class Coder {
         return none
     }
 
+    # The same for a packet that is missing, of 10 or 20 ms: frame(out, true)
+    # makes something up.
+    proc begin_gap(ms) {
+        for c in 0..self.inside {
+            self.both[c].set_rate(self.both[c].khz, ms == 10 ? 2 : 4)
+            self.both[c].done := 0
+        }
+        self.apart := false
+        return none
+    }
+
     # The next frame of the packet: numbers of 16 bits for 48 kHz in
     # out[0] and out[1]. Returns how many.
-    proc frame(out) {
+    proc frame(out, gone) {
         alloc both := self.both
         alloc inside := self.inside
         alloc which := both[0].done
         alloc guess := [0, 0]
         alloc only := false
         if inside == 2 {
-            guess := read_guess()
-            if not both[1].active[which] { only := odds.pick(t.MIDDLE_ONLY_P, 0, 8) == 1 }
+            guess := gone ? self.guess : read_guess()
+            if not gone and not both[1].active[which] { only := odds.pick(t.MIDDLE_ONLY_P, 0, 8) == 1 }
             if not only and self.only { both[1].restart() }
         }
         alloc count := both[0].length
         for c in 0..inside {
             alloc x := self.x[c]
-            if c == 0 or not only {
+            if gone and not (c == 1 and self.only) {
+                both[c].play_on(x)
+            } elif not gone and (c == 0 or not only) {
                 alloc after := which == 0 ? ALONE : c == 1 and self.only ? ALONE_NO_SCALE : AFTER
                 both[c].play(both[c].read(both[c].active[which], after), after, x)
             } else {
@@ -823,7 +1140,11 @@ class Coder {
                 for i in 0..many { b[i] := a[i] }
             }
         }
-        self.only := only
+        if gone {
+            for c in 0..inside { both[c].last_gain := 10 }
+        } else {
+            self.only := only
+        }
         return many
     }
 
@@ -849,8 +1170,8 @@ class Coder {
                 q := guess[1]
             }
             alloc sum := (x[i] + x[i + 2] + 2 * x[i + 1]) << 9
-            sum := (y[i + 1] << 8) + ((sum * p) >> 16)
-            sum += ((x[i + 1] << 11) * q) >> 16
+            sum := (y[i + 1] << 8) + ((sum * low16(p)) >> 16)
+            sum += ((x[i + 1] << 11) * low16(q)) >> 16
             y[i + 1] := short((sum + 128) >> 8)
         }
         self.guess := guess

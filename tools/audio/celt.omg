@@ -24,7 +24,7 @@ import "waves.omg" as waves
 
 alloc BANDS := 21
 alloc SHORT := 120                     # the shortest frame, and how far one reaches into the next
-alloc PAST := 1026                     # how much of the sound is kept: a wave may be 1022 long
+alloc PAST := 2048                     # how much of the sound is kept
 alloc QUIET := -28.0
 alloc SPREAD_P := [25, 23, 2, 0]
 alloc TRIM_P := [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0]
@@ -601,11 +601,22 @@ class Coder {
         # the waves that come again: [how long, how loud, how smooth], now and before
         self.wave_now := [15, 0.0, 0]
         self.wave_old := [15, 0.0, 0]
+        # for frames that are missing
+        self.start := 0
+        self.end := BANDS
+        self.room := list_repeat(0.0, 2 * BANDS)       # how loud it is when all is quiet
+        self.lost := 0                 # how long nothing arrived, in 2.5 ms
+        self.fresh := true             # there was not enough to tell how it goes on
+        self.far := 0                  # one wave of the sound
+        self.filters := [[], []]
         return none
     }
 
     proc frame(count, start, end, inside, bytes, out, at) {
         alloc size := count == 120 ? 0 : count == 240 ? 1 : count == 480 ? 2 : 3
+        self.start := start
+        self.end := end
+        self.fresh := self.lost > 0
         alloc loud := self.loud
         if inside == 1 {
             for i in 0..BANDS {
@@ -691,7 +702,12 @@ class Coder {
             self.loud_2 := self.loud_1
             self.loud_1 := loud[:]
         }
+        alloc rise := self.lost + (1 << size)
+        rise := 0.001 * (rise < 160 ? rise : 160)
+        self.lost := 0
         for i in 0..2 * BANDS {
+            alloc v := self.room[i] + rise
+            self.room[i] := v < loud[i] ? v : loud[i]
             if i % BANDS < start or i % BANDS >= end {
                 loud[i] := 0.0
                 self.loud_1[i] := QUIET
@@ -1156,6 +1172,53 @@ class Coder {
         return none
     }
 
+    # A frame that is missing: something that goes on with the sound.
+    proc guess(count, start, out, at) {
+        alloc size := count == 120 ? 0 : count == 240 ? 1 : count == 480 ? 2 : 3
+        self.start := start
+        alloc channels := self.channels
+        alloc end := self.end
+        if self.lost >= 40 or start != 0 or self.fresh {
+            # noise that is as loud as the music was, and then less and less
+            alloc less := self.lost == 0 ? 1.5 : 0.5
+            seed := self.seed
+            for c in 0..channels {
+                for i in start..end {
+                    alloc k := c * BANDS + i
+                    alloc v := self.loud[k] - less
+                    self.loud[k] := v < self.room[k] ? self.room[k] : v
+                    alloc from := t.EDGE[i] << size
+                    alloc to := t.EDGE[i + 1] << size
+                    alloc x := self.x[c]
+                    for j in from..to {
+                        alloc r := next_seed() >> 20
+                        x[j] := (r >= 2048 ? r - 4096 : r) * 1.0
+                    }
+                    scale(x, from, to - from, 1.0)
+                }
+            }
+            self.seed := seed
+            self.make_sound(start, end, channels, size, false, false)
+        } else {
+            alloc first := self.lost == 0
+            if first { self.far := wave_length(self.sound) }
+            for c, x in self.sound {
+                if first {
+                    alloc last := x[PAST - 1024:PAST]
+                    for i in 0..SHORT {
+                        last[i] := last[i] * FADE[i]
+                        last[1023 - i] := last[1023 - i] * FADE[i]
+                    }
+                    self.filters[c] := filter(likeness(last, 24))
+                }
+                go_on(x, self.filters[c], count, self.far, first ? 1.0 : 0.8, self.wave_now)
+            }
+        }
+        self.lost := self.lost + (1 << size) < 10000 ? self.lost + (1 << size) : 10000
+        self.give(count, out, at)
+        return none
+    }
+
     # Add the sound of the frame to what goes out, with the low frequencies
     # as loud as they were.
     proc give(count, out, at) {
@@ -1172,6 +1235,193 @@ class Coder {
         }
         return none
     }
+}
+
+# --- frames that are missing -------------------------------------------------------------------
+
+# A filter that tells a sound from what was before it: from how much the
+# sound is like itself 0, 1, 2 ... moments later.
+proc filter(like) {
+    alloc n := length(like) - 1
+    alloc out := list_repeat(0.0, n)
+    alloc error := like[0]
+    if error <= 1e-10 { return out }
+    for i in 0..n {
+        alloc sum := like[i + 1]
+        for j in 0..i { sum += out[j] * like[i - j] }
+        alloc r := 0.0 - sum / error
+        out[i] := r
+        for j in 0..(i + 1) >> 1 {
+            alloc a := out[j]
+            alloc b := out[i - 1 - j]
+            out[j] := a + r * b
+            out[i - 1 - j] := b + r * a
+        }
+        error -= r * r * error
+        if error <= 0.001 * like[0] { break }
+    }
+    return out
+}
+
+# For how many moments the sound is like itself: 0, 1, 2 ... to `many`.
+proc likeness(x, many) {
+    alloc out := []
+    for k in 0..many + 1 {
+        alloc sum := 0.0
+        for i in k..length(x) { sum += x[i] * x[i - k] }
+        append(out, sum)
+    }
+    out[0] := out[0] * 1.0001
+    for k in 1..many + 1 { out[k] := out[k] - out[k] * 0.000064 * k * k }
+    return out
+}
+
+# The two places in y at which n numbers are most like those of x, from what
+# they give together.
+proc best_two(both, y, n) {
+    alloc power := 1.0
+    for i in 0..n { power += y[i] * y[i] }
+    alloc best := [0, 1]
+    alloc high := [-1.0, -1.0]
+    alloc under := [0.0, 0.0]
+    for i, v in both {
+        if v > 0.0 {
+            v := v * v * 1e-24
+            if v * under[1] > high[1] * power {
+                alloc k := v * under[0] > high[0] * power ? 0 : 1
+                if k == 0 {
+                    best[1] := best[0]
+                    high[1] := high[0]
+                    under[1] := under[0]
+                }
+                best[k] := i
+                high[k] := v
+                under[k] := power
+            }
+        }
+        power += y[i + n] * y[i + n] - y[i] * y[i]
+        if power < 1.0 { power := 1.0 }
+    }
+    return best
+}
+
+proc together(x, from, y, at, n) {
+    alloc sum := 0.0
+    for i in 0..n { sum += x[from + i] * y[at + i] }
+    return sum
+}
+
+# After how many moments, 100 to 720, the end of the sound comes again.
+proc wave_length(sounds) {
+    # every second moment, and all frequencies about as loud
+    alloc half := PAST // 2
+    alloc low := list_repeat(0.0, half)
+    for x in sounds {
+        low[0] := low[0] + 0.25 * x[1] + 0.5 * x[0]
+        for i in 1..half { low[i] := low[i] + 0.25 * x[2 * i - 1] + 0.25 * x[2 * i + 1] + 0.5 * x[2 * i] }
+    }
+    alloc a := filter(likeness(low, 4))
+    alloc soft := 1.0
+    for i in 0..4 {
+        soft *= 0.9
+        a[i] := a[i] * soft
+    }
+    alloc b := [a[0] + 0.8, a[1] + 0.8 * a[0], a[2] + 0.8 * a[1], a[3] + 0.8 * a[2], 0.8 * a[3]]
+    alloc y := list_repeat(0.0, half)
+    for i in 0..half {
+        alloc sum := low[i]
+        for k in 0..(i < 5 ? i : 5) { sum += b[k] * low[i - 1 - k] }
+        y[i] := sum
+    }
+    # first with every fourth, then near the best two
+    alloc end := [y[360 + 2 * i] for i in 0..332]
+    alloc all := [y[2 * i] for i in 0..487]
+    alloc best := best_two([together(end, 0, all, i, 332) for i in 0..155], all, 332)
+    alloc both := list_repeat(0.0, 310)
+    for i in 0..310 {
+        alloc p := i - 2 * best[0]
+        alloc q := i - 2 * best[1]
+        if (p >= -2 and p <= 2) or (q >= -2 and q <= 2) {
+            alloc v := together(y, 360, y, i, 664)
+            both[i] := v < -1.0 ? -1.0 : v
+        }
+    }
+    alloc at := best_two(both, y, 664)[0]
+    alloc more := 0
+    if at > 0 and at < 309 {
+        alloc p := both[at - 1]
+        alloc q := both[at]
+        alloc r := both[at + 1]
+        more := r - p > 0.7 * (q - p) ? 1 : p - r > 0.7 * (q - r) ? -1 : 0
+    }
+    return 720 - 2 * at + more
+}
+
+# Go on with the end of the sound x, `count` moments and the 120 that the next
+# frame begins with, by repeating its last wave of `far` moments. `a` is the
+# filter for it.
+proc go_on(x, a, count, far, soft, wave) {
+    alloc n := 24
+    alloc long := 2 * far < 1024 ? 2 * far : 1024
+    alloc push := list_repeat(0.0, 1024)       # what the filter would be fed with
+    for i in 1024 - long..1024 {
+        alloc p := PAST - 1024 + i
+        alloc sum := x[p]
+        for k in 0..n { sum += a[k] * x[p - 1 - k] }
+        push[i] := sum
+    }
+    # is it dying away?
+    alloc half := long >> 1
+    alloc now := 1.0
+    alloc before := 1.0
+    for i in 0..half {
+        now += push[1024 - half + i] * push[1024 - half + i]
+        before += push[1024 - 2 * half + i] * push[1024 - 2 * half + i]
+    }
+    alloc fade := now < before ? sums.root(now / before) : 1.0
+    alloc loud := soft * fade
+    alloc many := count + SHORT
+    alloc was := 0.0
+    alloc is_now := 0.0
+    alloc j := 0
+    for i in 0..many {
+        if j >= far {
+            j -= far
+            loud *= fade
+        }
+        alloc v := x[PAST - far + j]
+        was += v * v
+        v := loud * push[1024 - far + j]
+        for k in 0..n { v -= a[k] * x[PAST + i - 1 - k] }
+        x[PAST + i] := v
+        is_now += v * v
+        j += 1
+    }
+    # it must not become louder
+    was *= 0.0009765625
+    is_now *= 0.0009765625
+    if not (was > 0.2 * is_now) {
+        for i in PAST..PAST + many { x[i] := 0.0 }
+    } elif was < is_now {
+        alloc g := sums.root((was + 1.0) / (is_now + 1.0))
+        for i in 0..many { x[PAST + i] := x[PAST + i] * (i < SHORT ? 1.0 - FADE[i] * (1.0 - g) : g) }
+    }
+    # The next frame adds the waves again and overlaps with this one.
+    alloc end := x[PAST + count:PAST + count + SHORT]
+    alloc [length, gain, kind] := wave
+    if gain != 0.0 {
+        alloc [p, q, r] := [v * gain for v in REPEAT[kind]]
+        for i in 0..SHORT {
+            alloc o := PAST + count + i - length
+            end[i] := end[i] - p * x[o] - q * (x[o + 1] + x[o - 1]) - r * (x[o + 2] + x[o - 2])
+        }
+    }
+    for i in 0..60 {
+        alloc v := FADE[i] * end[119 - i] + FADE[119 - i] * end[i]
+        x[PAST + count + i] := FADE[119 - i] * v
+        x[PAST + count + 119 - i] := FADE[i] * v
+    }
+    return none
 }
 
 # Add to n numbers of x from `at` on what was a wave before them: at first as
