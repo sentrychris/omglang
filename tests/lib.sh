@@ -232,7 +232,7 @@ end_tree() {
 # One that takes longer is ended, with what it started; the output says
 # so, and the exit code is 124. (macOS has no `timeout`.)
 within() {
-    local limit="$1" pid watch code
+    local limit="$1" pid watch code late
     shift
     "$@" <&0 &
     pid=$!
@@ -243,20 +243,22 @@ within() {
             kill -0 "$pid" 2>/dev/null || exit 0
             i=$((i+1))
         done
+        exec > "$TMPDIR_TEST/within.$pid" 2>/dev/null
         echo "      ended after $limit seconds"
         end_tree "$pid"
-        exit 99
-    ) > "$TMPDIR_TEST/within.$pid" 2>/dev/null &
+    ) >/dev/null 2>&1 &
     watch=$!
     wait "$pid" 2>/dev/null
     code=$?
-    kill "$watch" 2>/dev/null
+    late="$TMPDIR_TEST/within.$pid"
+    # The file is there before anything is ended.
+    [ -e "$late" ] || kill "$watch" 2>/dev/null
     wait "$watch" 2>/dev/null
-    if [ $? -eq 99 ]; then
-        cat "$TMPDIR_TEST/within.$pid"
+    if [ -e "$late" ]; then
+        cat "$late"
+        rm -f "$late"
         code=124
     fi
-    rm -f "$TMPDIR_TEST/within.$pid"
     return "$code"
 }
 
