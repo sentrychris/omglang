@@ -441,6 +441,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$("$BR_W/browser" --verbose --dump "$BR_W/asked.html" 2>&1 | awk '/^console.log: none/ { n++ } /layout/ { l++ } END { print n " answers, " l " layouts" }')"
     assert_eq "what stands in <noscript> is text while scripts run, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-noscript.txt)" "$(br_page tests/browser/pages/js/noscript.html)"
+    assert_eq "what lies on top, and what the mouse meets, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-over.txt)" "$(br_page tests/browser/pages/js/over.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
