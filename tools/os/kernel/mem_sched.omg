@@ -48,6 +48,16 @@ alloc TASK_STACK          := 24            # top of the task's kernel stack
 alloc TASK_TICKS          := 32
 alloc TASK_WAKE           := 40
 alloc TASK_NAME           := 48            # 24-byte NUL-terminated name (+48..+71)
+alloc TASK_CHAN           := 72            # what a sleeping task waits for
+
+# A wake time that never comes.
+alloc WAKE_NEVER          := 0x7FFFFFFFFFFFFFFF
+
+# What tasks wait for. 1 to 15 are the kernel's, 16 to 31 the network's and 32
+# to 47 the disk drivers'.
+alloc CHAN_NONE           := -1            # only the clock
+alloc CHAN_DESKTOP        := 1             # keyboard, mouse, or anything to show
+alloc CHAN_TEST           := 15
 
 # === PMM Globals ============================================================
 
@@ -75,6 +85,8 @@ alloc sched_next_pid      := 1
 alloc sched_quantum       := 0
 alloc sched_switches      := 0
 alloc sched_force         := 0
+alloc sched_in_irq        := 0
+alloc sched_prefer        := -1            # the task an interrupt has just woken
 
 # === Physical <-> Virtual Addresses =========================================
 
@@ -733,9 +745,17 @@ proc sched_on_tick(frame_ptr, force_switch) {
         __poke64(cur_slot + TASK_STATE, TASK_READY)
     }
 
-    # Round-robin over the other slots, then this one again, then idle.
+    # A task an interrupt has just woken goes first. Otherwise round-robin over
+    # the other slots, then this one again, then idle.
     alloc pick := TASK_IDLE_SLOT
     alloc step := 1
+    if sched_prefer >= 0 {
+        if __peek64(sched_slot_ptr(sched_prefer) + TASK_STATE) == TASK_READY {
+            pick := sched_prefer
+            step := TASK_MAX + 1
+        }
+        sched_prefer := -1
+    }
     loop step <= TASK_MAX {
         alloc cand := (sched_cur + step) & (TASK_MAX - 1)
         if cand != TASK_IDLE_SLOT and __peek64(sched_slot_ptr(cand) + TASK_STATE) == TASK_READY {
@@ -755,25 +775,86 @@ proc sched_on_tick(frame_ptr, force_switch) {
     return __peek64(next + TASK_RSP)
 }
 
+# Sleep until sched_wake(chan), or for `ticks` timer ticks when that is not
+# negative. Returns 1 when woken and 0 when the time was up.
+#
+# To wait for a condition, turn interrupts off, test it, and call this while
+# it does not hold. Nothing can slip in between, and interrupts are off again
+# when this returns:
+#
+#   alloc flags := hal_irq_save()
+#   loop ready == 0 {
+#       sched_wait(CHAN_X, -1)
+#   }
+#   hal_irq_restore(flags)
+proc sched_wait(chan, ticks) {
+    alloc flags := hal_irq_save()
+    alloc s := sched_slot_ptr(sched_cur)
+    if ticks < 0 {
+        __poke64(s + TASK_WAKE, WAKE_NEVER)
+    } else {
+        __poke64(s + TASK_WAKE, pit_ticks + ticks)
+    }
+    __poke64(s + TASK_CHAN, chan)
+    __poke64(s + TASK_STATE, TASK_SLEEPING)
+    __yield()
+    # Whoever wakes a task clears its channel.
+    alloc woken := __peek64(s + TASK_CHAN) != chan
+    __poke64(s + TASK_CHAN, 0)
+    hal_irq_restore(flags)
+    return woken
+}
+
+# Wake every task that waits on `chan`. From an interrupt handler, one of them
+# runs as soon as the interrupt is over instead of at the next tick.
+proc sched_wake(chan) {
+    if sched_table == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc i := 0
+    loop i < TASK_MAX {
+        alloc s := sched_slot_ptr(i)
+        if __peek64(s + TASK_STATE) == TASK_SLEEPING and __peek64(s + TASK_CHAN) == chan {
+            __poke64(s + TASK_CHAN, 0)
+            __poke64(s + TASK_STATE, TASK_READY)
+            if sched_in_irq != 0 {
+                sched_prefer := i
+            }
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Around every device interrupt but the timer's (main.omg).
+proc sched_irq_enter() {
+    sched_in_irq := 1
+    return 0
+}
+
+proc sched_irq_leave(frame_ptr) {
+    sched_in_irq := 0
+    if sched_prefer < 0 or sched_enabled == 0 {
+        return frame_ptr
+    }
+    return sched_on_tick(frame_ptr, 1)
+}
+
 proc sched_sleep(ticks) {
     if ticks <= 0 {
         return 0
     }
-    alloc target := pit_ticks + ticks
     if sched_enabled == 0 or sched_table == 0 {
+        alloc target := pit_ticks + ticks
         loop pit_ticks < target {
             __sti()
             __hlt()
         }
         return 0
     }
-    alloc flags := hal_irq_save()
-    alloc s := sched_slot_ptr(sched_cur)
-    __poke64(s + TASK_WAKE, target)
-    __poke64(s + TASK_STATE, TASK_SLEEPING)
-    __yield()
-    hal_irq_restore(flags)
-    return 0
+    return sched_wait(CHAN_NONE, ticks)
 }
 
 proc sched_yield() {
