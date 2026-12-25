@@ -1,0 +1,454 @@
+# tools/os/kernel/epoll.omg
+#
+# Waiting for many open files at once, and a number to wait for (raw-mode x86-64).
+#
+# poll is told each time which files to look at. An epoll is an open file that keeps
+# such a list, with a value of the program's own for each entry. A closed file leaves
+# every list by itself (epoll_forget).
+#
+# There is no list of those that are ready: a program that waits looks at its whole
+# list each time something happens (poll_wake). That is short enough for lists of
+# some hundred files.
+#
+# An entry can ask for news only (EPOLLET): it is told once that there is something
+# to read, and again only when more has come. For that poll_wake_at notes when
+# something last happened to an object (mem_sched.omg). Two objects may have the same
+# place there. Then an entry is told too often, which programs have to expect, and
+# never too seldom.
+
+alloc FD_EPOLL         := 20              # FD_FILE: one of these
+alloc FD_COUNT         := 21              # FD_FILE: a number, see eventfd below
+
+alloc EP_FIRST         := 0               # its entries
+alloc EP_ENTRIES       := 8               # how many
+alloc EP_ALL           := 16              # the list of all, epoll_all
+alloc EP_SIZE          := 24
+
+alloc EE_NEXT          := 0
+alloc EE_FILE          := 8               # the open file; an entry does not count as a use of it
+alloc EE_FD            := 16              # the descriptor it was named by
+alloc EE_WANT          := 24              # events, and EPOLL_*; 0 after EPOLL_ONCE has done its work
+alloc EE_DATA          := 32
+alloc EE_SEEN          := 40              # poll_events when it was last told
+alloc EE_SIZE          := 48
+
+alloc EPOLL_NEWS       := 0x80000000      # EPOLLET
+alloc EPOLL_ONCE       := 0x40000000      # EPOLLONESHOT
+alloc EPOLL_KNOWN      := 0xF00027DF
+alloc EPOLL_AT_ONCE    := 340             # struct epoll_event has 12 bytes; what fits P_BUF
+alloc EPOLL_DEEP       := 5               # lists in lists
+
+alloc epoll_all        := 0
+
+proc sys_epoll_create(p, flags) {
+    if (flags & (-1 ^ O_CLOEXEC)) != 0 {
+        return 0 - EINVAL
+    }
+    alloc ep := kcalloc(EP_SIZE)
+    if ep == 0 {
+        return 0 - ENOMEM
+    }
+    if poll_marks == 0 { poll_marks := kcalloc(POLL_MARKS * 8) }
+    alloc fd := 0 - ENOMEM
+    if poll_marks != 0 { fd := fd_open(p, FD_EPOLL, flags | O_RDWR, ep) }
+    if fd < 0 {
+        kfree(ep)
+        return fd
+    }
+    alloc irq := hal_irq_save()
+    __poke64(ep + EP_ALL, epoll_all)
+    epoll_all := ep
+    hal_irq_restore(irq)
+    return fd
+}
+
+proc epoll_close(ep) {
+    alloc flags := hal_irq_save()
+    loop __peek64(ep + EP_FIRST) != 0 {
+        epoll_remove(ep, ep + EP_FIRST - EE_NEXT)
+    }
+    alloc at := epoll_all
+    if at == ep {
+        epoll_all := __peek64(ep + EP_ALL)
+    } else {
+        loop __peek64(at + EP_ALL) != ep {
+            at := __peek64(at + EP_ALL)
+        }
+        __poke64(at + EP_ALL, __peek64(ep + EP_ALL))
+    }
+    hal_irq_restore(flags)
+    return kfree(ep)
+}
+
+# The entry before that of `d` as `fd`, or 0. The first one has the list itself
+# before it. Interrupts are off here and below.
+proc epoll_before(ep, d, fd) {
+    alloc at := ep + EP_FIRST - EE_NEXT
+    loop __peek64(at + EE_NEXT) != 0 {
+        alloc e := __peek64(at + EE_NEXT)
+        if __peek64(e + EE_FILE) == d and (fd < 0 or __peek64(e + EE_FD) == fd) {
+            return at
+        }
+        at := e
+    }
+    return 0
+}
+
+# Take out the entry after `at`.
+proc epoll_remove(ep, at) {
+    alloc e := __peek64(at + EE_NEXT)
+    alloc d := __peek64(e + EE_FILE)
+    __poke64(at + EE_NEXT, __peek64(e + EE_NEXT))
+    __poke64(ep + EP_ENTRIES, __peek64(ep + EP_ENTRIES) - 1)
+    __poke64(d + FD_WATCHED, __peek64(d + FD_WATCHED) - 1)
+    return kfree(e)
+}
+
+# An open file is no more.
+proc epoll_forget(d) {
+    alloc flags := hal_irq_save()
+    alloc ep := epoll_all
+    loop ep != 0 and __peek64(d + FD_WATCHED) != 0 {
+        alloc at := epoll_before(ep, d, -1)
+        if at != 0 { epoll_remove(ep, at) } else { ep := __peek64(ep + EP_ALL) }
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Files on a disk and simple devices never keep anybody waiting. As on Linux, they
+# cannot be in a list.
+proc epoll_can(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_DEVICE {
+        alloc dev := __peek64(d + FD_FILE)
+        return dev == DEV_KMSG or dev == DEV_RANDOM
+    }
+    return kind != FD_DISK and kind != FD_DIR and kind != FD_LIST and kind != FD_BLOCK and kind != FD_TEXT and kind != FD_SCREEN
+}
+
+# How deep lists lie in the one of `d`, itself included. More than EPOLL_DEEP if
+# `other` is one of them, because then the two would be in each other.
+proc epoll_depth(d, other, so_far) {
+    if __peek64(d + FD_KIND) != FD_EPOLL {
+        return so_far
+    }
+    if d == other or so_far >= EPOLL_DEEP {
+        return EPOLL_DEEP + 1
+    }
+    alloc deepest := so_far + 1
+    alloc e := __peek64(__peek64(d + FD_FILE) + EP_FIRST)
+    loop e != 0 {
+        deepest := max2(deepest, epoll_depth(__peek64(e + EE_FILE), other, so_far + 1))
+        e := __peek64(e + EE_NEXT)
+    }
+    return deepest
+}
+
+proc sys_epoll_ctl(p, epfd, op, fd, uevent) {
+    alloc buf := __peek64(p + P_BUF)
+    op := to_int(op)
+    if op != 2 {
+        if copy_from_user(__peek64(p + P_AS), buf, uevent, 12) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    alloc d := fd_ptr(p, epfd)
+    alloc to := 0
+    if d != 0 { to := fd_ptr(p, fd) }
+    if to == 0 {
+        return 0 - EBADF
+    }
+    if epoll_can(to) == 0 {
+        return 0 - EPERM
+    }
+    if __peek64(d + FD_KIND) != FD_EPOLL or d == to or op < 1 or op > 3 {
+        return 0 - EINVAL
+    }
+    alloc want := __peek32(buf) & EPOLL_KNOWN | POLL_ERROR | POLL_HANG_UP
+    alloc new := 0
+    if op == 1 {
+        new := kcalloc(EE_SIZE)
+        if new == 0 {
+            return 0 - ENOMEM
+        }
+    }
+    alloc r := epoll_change(d, op, to, to_int(fd), want, __peek64(buf + 4), new)
+    if r != 0 { kfree(new) }
+    return r
+}
+
+proc epoll_change(d, op, to, fd, want, data, new) {
+    alloc ep := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    alloc at := epoll_before(ep, to, fd)
+    alloc r := 0
+    if op == 1 {
+        if at != 0 {
+            r := 0 - EEXIST
+        } elif epoll_depth(to, d, 0) >= EPOLL_DEEP {
+            r := 0 - ELOOP
+        } else {
+            __poke64(new + EE_FILE, to)
+            __poke64(new + EE_FD, fd)
+            __poke64(to + FD_WATCHED, __peek64(to + FD_WATCHED) + 1)
+            __poke64(ep + EP_ENTRIES, __peek64(ep + EP_ENTRIES) + 1)
+            epoll_append(ep, new)
+            at := epoll_before(ep, to, fd)
+        }
+    } elif at == 0 {
+        r := 0 - ENOENT
+    } elif op == 2 {
+        epoll_remove(ep, at)
+    }
+    if r == 0 and op != 2 {
+        alloc e := __peek64(at + EE_NEXT)
+        __poke64(e + EE_WANT, want)
+        __poke64(e + EE_DATA, data)
+        __poke64(e + EE_SEEN, -1)
+        poll_wake()                             # another thread may wait already
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc epoll_append(ep, e) {
+    alloc last := ep + EP_FIRST - EE_NEXT
+    loop __peek64(last + EE_NEXT) != 0 {
+        last := __peek64(last + EE_NEXT)
+    }
+    __poke64(e + EE_NEXT, 0)
+    return __poke64(last + EE_NEXT, e)
+}
+
+# When something last happened to an open file, as the number of the event.
+proc epoll_last_news(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    alloc n := poll_events
+    if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE or kind == FD_PTY or kind == FD_PTY_MASTER or kind == FD_COUNT or kind == FD_TIMER {
+        n := poll_mark(file)
+    } elif kind == FD_SOCKET {
+        n := poll_mark(CHAN_NET_EVENT)
+    } elif kind == FD_LOCAL {
+        n := poll_mark(file)
+        if local_is_stream(file) == 0 {
+            if __peek64(file + LS_PEER) != 0 { n := max2(n, poll_mark(__peek64(file + LS_PEER))) }
+        } elif __peek64(file + LS_STATE) == LS_CONNECTED {
+            n := max2(n, max2(poll_mark(__peek64(file + LS_RX)), poll_mark(__peek64(file + LS_TX))))
+        }
+    }
+    return max2(n, poll_mark_all)
+}
+
+# What an entry has to say now.
+proc epoll_look(p, e) {
+    alloc want := __peek64(e + EE_WANT)
+    if want == 0 {
+        return 0
+    }
+    alloc d := __peek64(e + EE_FILE)
+    if (want & EPOLL_NEWS) != 0 and __peek64(e + EE_SEEN) >= 0 and epoll_last_news(d) <= __peek64(e + EE_SEEN) {
+        return 0
+    }
+    return poll_names(file_ready(p, d)) & want
+}
+
+# For a list that is itself waited for.
+proc epoll_ready(p, ep) {
+    alloc flags := hal_irq_save()
+    alloc e := __peek64(ep + EP_FIRST)
+    alloc ready := 0
+    loop e != 0 and ready == 0 {
+        if epoll_look(p, e) != 0 { ready := POLL_IN }
+        e := __peek64(e + EE_NEXT)
+    }
+    hal_irq_restore(flags)
+    return ready
+}
+
+# Write at most `most` entries that have something to say to `buf`. They go to the
+# end of the list, so that others have their turn when there are more than that.
+proc epoll_collect(p, ep, buf, most) {
+    alloc flags := hal_irq_save()
+    alloc left := __peek64(ep + EP_ENTRIES)
+    alloc at := ep + EP_FIRST - EE_NEXT
+    alloc n := 0
+    loop left > 0 and n < most {
+        alloc e := __peek64(at + EE_NEXT)
+        alloc got := epoll_look(p, e)
+        if got != 0 {
+            __poke32(buf + n * 12, got)
+            __poke64(buf + n * 12 + 4, __peek64(e + EE_DATA))
+            __poke64(e + EE_SEEN, poll_events)
+            if (__peek64(e + EE_WANT) & EPOLL_ONCE) != 0 { __poke64(e + EE_WANT, 0) }
+            n += 1
+            __poke64(at + EE_NEXT, __peek64(e + EE_NEXT))
+            epoll_append(ep, e)
+        } else {
+            at := e
+        }
+        left -= 1
+    }
+    hal_irq_restore(flags)
+    return n
+}
+
+proc sys_epoll_wait(p, fd, uevents, most, ticks) {
+    most := to_int(most)
+    if most <= 0 or most > 0x7FFFFFFF // 12 {
+        return 0 - EINVAL
+    }
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_EPOLL {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc until := wait_until(p, ticks)
+    alloc n := 0
+    loop 1 {
+        alloc seen := poll_events
+        n := epoll_collect(p, __peek64(d + FD_FILE), buf, min2(most, EPOLL_AT_ONCE))
+        alloc left := until - pit_ticks
+        if n > 0 or (ticks >= 0 and left <= 0) {
+            break
+        }
+        if called_away(p) != 0 {
+            return CALL_AGAIN_ONLY
+        }
+        if ticks < 0 { left := -1 }
+        alloc flags := hal_irq_save()
+        if poll_events == seen and called_away(p) == 0 { sched_wait(CHAN_POLL, left) }
+        hal_irq_restore(flags)
+    }
+    if n > 0 {
+        if copy_to_user(__peek64(p + P_AS), uevents, buf, n * 12) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return n
+}
+
+# With a mask for the time of the call, as ppoll has.
+proc sys_epoll_pwait(p, fd, uevents, most, ticks, umask, size) {
+    if ticks < -1 {
+        return ticks
+    }
+    if umask != 0 {
+        alloc bad := mask_for_call(p, umask, size)
+        if bad != 0 {
+            return bad
+        }
+    }
+    return sys_epoll_wait(p, fd, uevents, most, ticks)
+}
+
+# A time in milliseconds, an int, in ticks.
+proc poll_ticks(ms) {
+    ms := to_int(ms)
+    if ms < 0 {
+        return -1
+    }
+    return time_from_now(__udiv(ms, 1000), __umod(ms, 1000) * 1_000_000)
+}
+
+# === A Number to Wait For ===================================================
+#
+# eventfd: writing adds to the number, reading takes it all, or 1 with EFD_SEMAPHORE.
+# Who reads waits while it is 0.
+
+alloc EV_VALUE         := 0
+alloc EV_ONE           := 8               # 1: a read takes only 1
+alloc EV_SIZE          := 16
+
+proc sys_eventfd(p, value, flags) {
+    if (flags & (-1 ^ (O_CLOEXEC | O_NONBLOCK | 1))) != 0 {
+        return 0 - EINVAL
+    }
+    alloc e := kcalloc(EV_SIZE)
+    if e == 0 {
+        return 0 - ENOMEM
+    }
+    __poke64(e + EV_VALUE, value & 0xFFFFFFFF)
+    __poke64(e + EV_ONE, flags & 1)
+    alloc fd := fd_open(p, FD_COUNT, flags & (-2) | O_RDWR, e)
+    if fd < 0 { kfree(e) }
+    return fd
+}
+
+proc count_ready(e) {
+    alloc ready := 0
+    if __peek64(e + EV_VALUE) != 0 { ready := POLL_IN }
+    if __ult(__peek64(e + EV_VALUE), -2) { ready := ready | POLL_OUT }
+    return ready
+}
+
+proc count_read(p, d, ubuf, n) {
+    if n < 8 {
+        return 0 - EINVAL
+    }
+    alloc e := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    alloc r := count_wait(p, d, -1)
+    alloc value := __peek64(e + EV_VALUE)
+    if r == 0 {
+        if __peek64(e + EV_ONE) != 0 { value := 1 }
+        __poke64(e + EV_VALUE, __peek64(e + EV_VALUE) - value)
+        sched_wake(e)
+        poll_wake_at(e)
+    }
+    hal_irq_restore(flags)
+    if r == 0 {
+        r := give_64(p, ubuf, value)
+        if r == 0 { r := 8 }
+    }
+    return r
+}
+
+proc count_write(p, d, ubuf, n) {
+    if n < 8 {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, 8) == 0 {
+        return 0 - EFAULT
+    }
+    alloc more := __peek64(buf)
+    if more == -1 {
+        return 0 - EINVAL
+    }
+    alloc e := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    alloc r := count_wait(p, d, more)
+    if r == 0 {
+        __poke64(e + EV_VALUE, __peek64(e + EV_VALUE) + more)
+        sched_wake(e)
+        poll_wake_at(e)
+        r := 8
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Until there is something to take, for -1, or until `more` has room: the number stays
+# below 2**64 - 1. Interrupts are off.
+proc count_wait(p, d, more) {
+    alloc e := __peek64(d + FD_FILE)
+    loop 1 {
+        alloc value := __peek64(e + EV_VALUE)
+        if (more == -1 and value != 0) or (more != -1 and __ult(value, -1 - more)) {
+            return 0
+        }
+        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            return 0 - EAGAIN
+        }
+        if called_away(p) != 0 {
+            return CALL_AGAIN
+        }
+        sched_wait(e, -1)
+    }
+    return 0
+}

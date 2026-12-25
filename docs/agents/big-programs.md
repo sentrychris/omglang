@@ -380,11 +380,11 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `firewall.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
-`net_cmds.omg`, `uvm.omg`, `maps.omg`, `proc.omg`, `threads.omg`, `futex.omg`,
+`net_cmds.omg`, `uvm.omg`, `maps.omg`, `proc.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
 `users.omg`, `signal.omg`,
 `handlers.omg`, `locks.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
-`rights.omg`, `local_msg.omg`, `syscall.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`,
+`rights.omg`, `local_msg.omg`, `syscall.omg`, `epoll.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 15 files, packs the same kernel
