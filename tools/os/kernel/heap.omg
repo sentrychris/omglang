@@ -1,0 +1,414 @@
+# tools/os/kernel/heap.omg
+#
+# Memory for the kernel's own things, in any size (raw-mode x86-64): kmalloc, kcalloc
+# and kfree. What they give is good at every address, on every core, and in an
+# interrupt. Whole pages come from pmm.omg.
+#
+# It lies in regions of pages. The first one is there from the start. When nothing
+# fits, another one is added, and it goes back when nothing in it is used any more.
+#
+# A region is a row of blocks without gaps. Each has two words in front of it: how long
+# it is, with a mark that says that this is a block at all and whether it is free, and
+# where the block before it begins. So both neighbours of a block are found at once, and
+# two free ones never lie side by side. The last block of a region has no length.
+#
+# Free blocks are in lists by their length: one for each length up to 1 KiB, and eight
+# for every doubling above. A bit for each list says whether something is in it. The
+# search begins at the first list in which everything is long enough, so it takes as
+# long with ten thousand blocks as with ten.
+#
+# Something that is given back twice, or that was never given out, stays as it is, and so
+# does a block behind which somebody has written. Each of these is a mistake in the
+# kernel. It is said on COM1, and the self-test counts them.
+
+alloc HEAP_BLOCK       := 16              # in front of what is given out:
+alloc HB_WORD          := 0               # HEAP_MARK, the length, and HEAP_IS_FREE
+alloc HB_BEFORE        := 8               # the block before it, 0 for a region's first
+alloc HB_NEXT          := 16              # in a free one: the list it is in
+alloc HB_LAST          := 24
+
+alloc HEAP_MARK        := 0x4B4C          # in the upper 16 bits
+alloc HEAP_IS_FREE     := 1
+alloc HEAP_LENGTH      := 0xFFFFFFFFFFF0
+
+alloc HR_NEXT          := 0               # at the start of a region: the next one
+alloc HR_PAGES         := 8
+alloc HR_BLOCKS        := 16              # and here its first block
+
+alloc HEAP_LISTS       := 256
+alloc HEAP_FINE        := 64              # so many have blocks of one length only
+alloc HEAP_MOST        := 0x4000000       # nobody gets more at once: 64 MiB
+alloc HEAP_GROW        := 256             # pages, if there are enough
+alloc HEAP_SPARE       := 0x40000         # so much stays when a region goes back
+
+alloc heap_lists       := 0               # HEAP_LISTS addresses of blocks, and then the bits
+alloc heap_regions     := 0
+alloc heap_total_bytes := 0               # what all regions have room for
+alloc heap_used_bytes  := 0               # and what of that is given out, in
+alloc heap_alloc_count := 0               # so many blocks
+alloc heap_errors      := 0               # mistakes that were seen
+alloc heap_quiet       := 0               # the self-test makes some on purpose
+
+proc heap_init() {
+    heap_lists := pmm_alloc_page()
+    if heap_lists == 0 {
+        return 0
+    }
+    __memset(heap_lists, 0, PAGE_SIZE)
+    # One part in 32 of the memory to begin with, from 1 to 8 MiB.
+    return heap_add(min2(max2(__lsr(pmm_free_pages, 5), 256), 2048))
+}
+
+# === Lists ==================================================================
+
+# The number of the highest bit that is set.
+proc heap_top_bit(x) {
+    alloc n := 0
+    alloc half := 32
+    loop half != 0 {
+        if __lsr(x, half) != 0 {
+            x := __lsr(x, half)
+            n += half
+        }
+        half := __lsr(half, 1)
+    }
+    return n
+}
+
+# The list for a free block of this length.
+proc heap_list(length) {
+    if length <= HEAP_FINE * 16 {
+        return __lsr(length, 4) - 1
+    }
+    alloc top := heap_top_bit(length)
+    return min2(HEAP_FINE + (top - 10) * 8 + (__lsr(length, top - 3) & 7), HEAP_LISTS - 1)
+}
+
+# The first list from which on every block is that long.
+proc heap_list_from(length) {
+    if length <= HEAP_FINE * 16 {
+        return __lsr(length, 4) - 1
+    }
+    return heap_list(length + (1 << (heap_top_bit(length) - 3)) - 1)
+}
+
+proc heap_bits(list) {
+    return heap_lists + HEAP_LISTS * 8 + __lsr(list, 6) * 8
+}
+
+# The first list from this one on that has something, or -1.
+proc heap_list_with(list) {
+    loop list < HEAP_LISTS {
+        alloc bits := __peek64(heap_bits(list)) & (-1 << (list & 63))
+        list := list & (-64)
+        if bits != 0 {
+            return list + heap_top_bit(bits & (0 - bits))
+        }
+        list += 64
+    }
+    return -1
+}
+
+proc heap_length(b) {
+    return __peek64(b + HB_WORD) & HEAP_LENGTH
+}
+
+proc heap_is_free(b) {
+    return __peek64(b + HB_WORD) & HEAP_IS_FREE
+}
+
+proc heap_after(b) {
+    return b + HEAP_BLOCK + heap_length(b)
+}
+
+proc heap_write(b, length, free) {
+    return __poke64(b + HB_WORD, (HEAP_MARK << 48) | length | free)
+}
+
+proc heap_put(b) {
+    alloc list := heap_list(heap_length(b))
+    alloc at := heap_lists + list * 8
+    alloc first := __peek64(at)
+    __poke64(b + HB_NEXT, first)
+    __poke64(b + HB_LAST, 0)
+    if first != 0 { __poke64(first + HB_LAST, b) }
+    __poke64(at, b)
+    __poke64(heap_bits(list), __peek64(heap_bits(list)) | (1 << (list & 63)))
+    return 0
+}
+
+proc heap_take(b) {
+    alloc list := heap_list(heap_length(b))
+    alloc next := __peek64(b + HB_NEXT)
+    alloc last := __peek64(b + HB_LAST)
+    if next != 0 { __poke64(next + HB_LAST, last) }
+    if last != 0 {
+        __poke64(last + HB_NEXT, next)
+    } else {
+        __poke64(heap_lists + list * 8, next)
+        if next == 0 { __poke64(heap_bits(list), __peek64(heap_bits(list)) & (-1 ^ (1 << (list & 63)))) }
+    }
+    return 0
+}
+
+# === Regions ================================================================
+
+proc heap_add(pages) {
+    alloc region := pmm_alloc_pages(pages)
+    if region == 0 {
+        return 0
+    }
+    alloc b := region + HR_BLOCKS
+    alloc room := pages * PAGE_SIZE - HR_BLOCKS - 2 * HEAP_BLOCK
+    __poke64(region + HR_PAGES, pages)
+    __poke64(region + HR_NEXT, heap_regions)
+    heap_regions := region
+    heap_write(b, room, HEAP_IS_FREE)
+    __poke64(b + HB_BEFORE, 0)
+    heap_write(b + HEAP_BLOCK + room, 0, 0)
+    __poke64(b + HEAP_BLOCK + room + HB_BEFORE, b)
+    heap_put(b)
+    heap_total_bytes += room
+    return 1
+}
+
+# Room for a block of this length, and more if there is enough memory: a program that
+# ends needs some as well.
+proc heap_grow(length) {
+    alloc least := __lsr(length + HR_BLOCKS + 2 * HEAP_BLOCK + PAGE_SIZE - 1, 12)
+    alloc pages := max2(least, HEAP_GROW)
+    loop pages > least {
+        if pmm_free_pages >= pages * 4 and heap_add(pages) != 0 {
+            return 1
+        }
+        pages := max2(__lsr(pages, 2), least)
+    }
+    return heap_add(least)
+}
+
+# The region of block b has nothing else in it. It goes back if there is enough
+# without it.
+proc heap_shrink(b) {
+    alloc region := b - HR_BLOCKS
+    alloc room := heap_length(b)
+    if heap_total_bytes - heap_used_bytes < room + HEAP_SPARE or __peek64(region + HR_NEXT) == 0 {
+        return 0                                # the first one stays
+    }
+    if heap_regions == region {
+        heap_regions := __peek64(region + HR_NEXT)
+    } else {
+        alloc at := heap_regions
+        loop __peek64(at + HR_NEXT) != region {
+            at := __peek64(at + HR_NEXT)
+        }
+        __poke64(at + HR_NEXT, __peek64(region + HR_NEXT))
+    }
+    heap_take(b)
+    heap_total_bytes -= room
+    __poke64(b + HB_WORD, 0)
+    return pmm_free_range(region, __peek64(region + HR_PAGES))
+}
+
+# === Giving Out and Taking Back =============================================
+
+# n bytes, or 0 when there is no memory.
+proc kmalloc(n) {
+    if heap_lists == 0 or __ult(HEAP_MOST, n) != 0 {
+        return 0
+    }
+    alloc length := (max2(n, 16) + 15) & (-16)
+    alloc flags := hal_irq_save()
+    alloc b := heap_find(length)
+    if b != 0 {
+        heap_take(b)
+        alloc rest := heap_length(b) - length
+        if rest >= HEAP_BLOCK + 16 {
+            alloc after := heap_after(b)
+            alloc new := b + HEAP_BLOCK + length
+            heap_write(new, rest - HEAP_BLOCK, HEAP_IS_FREE)
+            __poke64(new + HB_BEFORE, b)
+            __poke64(after + HB_BEFORE, new)
+            heap_put(new)
+        } else {
+            length += rest
+        }
+        heap_write(b, length, 0)
+        heap_used_bytes += length
+        heap_alloc_count += 1
+        b += HEAP_BLOCK
+    }
+    hal_irq_restore(flags)
+    return b
+}
+
+proc heap_find(length) {
+    alloc tries := 0
+    loop tries < 2 {
+        alloc list := heap_list_with(heap_list_from(length))
+        if list >= 0 {
+            return __peek64(heap_lists + list * 8)
+        }
+        # Some of the list before may be long enough.
+        alloc b := __peek64(heap_lists + heap_list(length) * 8)
+        loop b != 0 {
+            if heap_length(b) >= length {
+                return b
+            }
+            b := __peek64(b + HB_NEXT)
+        }
+        if tries == 0 and heap_grow(length) == 0 {
+            return 0
+        }
+        tries += 1
+    }
+    return 0
+}
+
+proc kcalloc(n) {
+    alloc p := kmalloc(n)
+    if p != 0 and n > 0 {
+        __memset(p, 0, n)
+    }
+    return p
+}
+
+proc kfree(p) {
+    if p == 0 {
+        return 0
+    }
+    alloc b := p - HEAP_BLOCK
+    alloc flags := hal_irq_save()
+    alloc why := heap_doubt(p)
+    if why != 0 {
+        hal_irq_restore(flags)
+        return heap_complain(why, p)
+    }
+    alloc length := heap_length(b)
+    heap_used_bytes -= length
+    heap_alloc_count -= 1
+    alloc after := heap_after(b)
+    if heap_is_free(after) != 0 {
+        heap_take(after)
+        length += HEAP_BLOCK + heap_length(after)
+        __poke64(after + HB_WORD, 0)
+    }
+    alloc before := __peek64(b + HB_BEFORE)
+    if before != 0 {
+        if heap_is_free(before) != 0 {
+            heap_take(before)
+            length += HEAP_BLOCK + heap_length(before)
+            __poke64(b + HB_WORD, 0)
+            b := before
+        }
+    }
+    heap_write(b, length, HEAP_IS_FREE)
+    after := heap_after(b)
+    __poke64(after + HB_BEFORE, b)
+    heap_put(b)
+    if __peek64(b + HB_BEFORE) == 0 and heap_length(after) == 0 { heap_shrink(b) }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === Mistakes ===============================================================
+
+# What is the matter with p, or 0 if it can be given back.
+proc heap_doubt(p) {
+    alloc region := heap_regions
+    loop region != 0 {
+        if p > region and p < region + __peek64(region + HR_PAGES) * PAGE_SIZE { break }
+        region := __peek64(region + HR_NEXT)
+    }
+    if region == 0 or (p & 15) != 0 {
+        return "is not from here"
+    }
+    alloc b := p - HEAP_BLOCK
+    if __lsr(__peek64(b + HB_WORD), 48) != HEAP_MARK {
+        return "is no block, or was one"
+    }
+    if heap_is_free(b) != 0 {
+        return "is given back twice"
+    }
+    alloc after := heap_after(b)
+    if after >= region + __peek64(region + HR_PAGES) * PAGE_SIZE {
+        return "has a length that cannot be"
+    }
+    if __lsr(__peek64(after + HB_WORD), 48) != HEAP_MARK or __peek64(after + HB_BEFORE) != b {
+        return "was written past its end"
+    }
+    return 0
+}
+
+proc heap_complain(why, p) {
+    if heap_quiet != 0 {
+        heap_quiet += 1
+        return 0
+    }
+    heap_errors += 1
+    if heap_errors > 20 {
+        return 0
+    }
+    ser_puts("[OMG-OS] BUG: memory at ")
+    ser_hex(p)
+    ser_puts(" ")
+    ser_puts(why)
+    ser_nl()
+    return 0
+}
+
+# Whether it all adds up: the blocks of each region lie end to end, no two free ones
+# side by side, each free one is in the list for its length and no other is, and the
+# numbers are right. For the self-test.
+proc heap_check() {
+    if heap_regions == 0 or heap_errors != 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc ok := 1
+    alloc used := 0
+    alloc blocks := 0
+    alloc free := 0
+    alloc room := 0
+    alloc region := heap_regions
+    loop region != 0 and ok != 0 {
+        alloc end := region + __peek64(region + HR_PAGES) * PAGE_SIZE - HEAP_BLOCK
+        alloc b := region + HR_BLOCKS
+        alloc before := 0
+        alloc before_free := 0
+        room += end - b - HEAP_BLOCK
+        loop b < end and ok != 0 {
+            if __lsr(__peek64(b + HB_WORD), 48) != HEAP_MARK or __peek64(b + HB_BEFORE) != before or heap_length(b) < 16 { ok := 0 }
+            if heap_is_free(b) != 0 {
+                if before_free != 0 { ok := 0 }
+                free += 1
+            } else {
+                used += heap_length(b)
+                blocks += 1
+            }
+            before_free := heap_is_free(b)
+            before := b
+            b := heap_after(b)
+        }
+        if b != end { ok := 0 }
+        if ok != 0 {
+            if __peek64(end + HB_BEFORE) != before or __peek64(end + HB_WORD) != (HEAP_MARK << 48) { ok := 0 }
+        }
+        region := __peek64(region + HR_NEXT)
+    }
+    alloc list := 0
+    loop list < HEAP_LISTS and ok != 0 {
+        alloc b := __peek64(heap_lists + list * 8)
+        if (b != 0) != ((__lsr(__peek64(heap_bits(list)), list & 63) & 1) != 0) { ok := 0 }
+        alloc last := 0
+        loop b != 0 and ok != 0 {
+            if heap_is_free(b) == 0 or heap_list(heap_length(b)) != list or __peek64(b + HB_LAST) != last { ok := 0 }
+            free -= 1
+            last := b
+            b := __peek64(b + HB_NEXT)
+        }
+        list += 1
+    }
+    if used != heap_used_bytes or blocks != heap_alloc_count or free != 0 or room != heap_total_bytes { ok := 0 }
+    hal_irq_restore(flags)
+    return ok
+}
