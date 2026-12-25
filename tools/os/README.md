@@ -60,10 +60,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `
 ./tools/os/run-qemu.sh omgos.img
 ```
 
-Add `-M q35` for a machine with a SATA disk instead of an IDE one. For an NVMe disk, call QEMU directly with `-drive if=none,id=os,format=raw,file=omgos.img -device nvme,serial=1,drive=os`. `run-qemu.sh` enables hardware **Sound Blaster 16** audio (`-device sb16`) out of the box and forwards any extra arguments directly to `qemu-system-x86_64` (for example `./tools/os/run-qemu.sh omgos.img -enable-kvm` on Linux). Or invoke QEMU directly:
+Add `-M q35` for a machine with a SATA disk instead of an IDE one. For an NVMe disk, call QEMU directly with `-drive if=none,id=os,format=raw,file=omgos.img -device nvme,serial=1,drive=os`. `run-qemu.sh` adds an HD Audio card (`-device intel-hda -device hda-output`) and forwards any extra arguments directly to `qemu-system-x86_64` (for example `./tools/os/run-qemu.sh omgos.img -enable-kvm` on Linux). Or invoke QEMU directly:
 
 ```sh
-qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std -device sb16
+qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std \
+    -device intel-hda -device hda-output
 ```
 
 The same image also starts from UEFI. QEMU's UEFI firmware is the package `ovmf` (`edk2-ovmf` on Fedora and Arch), and where it puts its files differs:
@@ -121,6 +122,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/msi.omg`](kernel/msi.omg) | Interrupts that PCI devices send as messages (MSI, MSI-X), and waiting for them: a task that waits for a disk sleeps, and the driver goes on by looking when they get lost |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
 | [`tools/os/kernel/hda.omg`](kernel/hda.omg) | HD Audio, the sound of PCs made after 2004: 48,000 Hz 16-bit stereo to every analog output of the first codec that has one, for the kernel's own notes and for a program. Fed from the timer tick, so it needs no interrupt. Tested in QEMU, and its way through a codec against the published descriptions of about 1,000 real ones, but never on real hardware. Left out: HDMI and digital outputs, recording, more than two channels, muting the loudspeakers when headphones are plugged in, and what only one maker's laptops need |
+| [`tools/os/kernel/sound.omg`](kernel/sound.omg) | The sound card as a file for programs, `/dev/dsp`: who has it, other rates and formats, and the requests of `ioctl` |
 | [`tools/os/kernel/nvme.omg`](kernel/nvme.omg) | NVMe disks: every namespace of every controller that has 512-byte sectors, one pair of queues, retries, a restart when a controller stops answering, and the notice it wants before the power goes |
 | [`tools/os/kernel/xhci.omg`](kernel/xhci.omg) | USB controllers (xHCI): starting them, taking them over from the firmware, their rings and ports |
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
@@ -262,6 +264,13 @@ A program can take over the screen, which is how a window server can be an ordin
 - `/dev/input/event0` is the keyboard and `/dev/input/event1` the mouse. Both give Linux's records of 24 bytes (`struct input_event`): keys by where they are on the keyboard, movements of the mouse, its buttons and its wheel. Every program that opens one gets all of them, and `poll` waits for them.
 - Who opens `/dev/fb0` for writing has the screen. The desktop then stops drawing and gets no more keys, until the last such file is closed; that also happens when the program ends or crashes. `Ctrl+Alt+Backspace` ends every program that has the screen.
 - `ioctl` and `mmap` do not work on these files.
+
+On a PC with HD Audio a program plays sound by writing samples to `/dev/dsp`, as with the Open Sound System on Linux:
+
+- Without being asked for anything else the file takes 48,000 frames a second of 16-bit stereo, the card's own format. (On Linux it starts with 8,000 of 8 bits.) `ioctl` sets others: 4,000 to 192,000 a second, 8 or 16 bits, one or two channels. The kernel makes the card's format of them in the simplest way.
+- One program has it at a time; a second one gets `EBUSY`. The [sound server](../desktop/sound/README.md), which `/bin/init` starts, has it on a whole system, and plays what all the others send.
+- 170 milliseconds fit into it. Then a write waits, or fails with `EAGAIN` if the file was opened with `O_NONBLOCK`; `poll` says when there is room again. `SNDCTL_DSP_GETODELAY` tells how much has not been heard yet, and so does `delay` in `/proc/asound/card0/pcm0p/sub0/status`, for programs that cannot use `ioctl`.
+- Closing it does not wait, and what is left is still played. There is no recording and no `/dev/mixer`. The Sound Blaster 16 plays only the kernel's own notes, so without HD Audio the file does not exist.
 
 What the machine and its programs are doing is in files below `/proc`, in the format that Linux has for them, so that a program that shows it works on both:
 
