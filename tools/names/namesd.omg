@@ -1,0 +1,251 @@
+;;;omg
+
+# tools/names/namesd.omg
+#
+# Finds the addresses behind names, for all programs on this computer: on the
+# network that it is in, and with name servers. init starts it as a service; the
+# other words are for people.
+
+import "address.omg" as address
+import "front.omg" as front
+import "message.omg" as message
+import "real.omg" as real
+import "service.omg" as service
+import "std/json" as json
+import "std/str" as str
+import "std/toml" as toml
+
+alloc HELP := "namesd                    answer the questions of all programs, until it is told to stop
+namesd status             what this computer is called, and who is asked
+namesd find NAME [KIND]   what is known about a name (or an address)
+namesd list               which services there are on this network
+namesd list _ipp._tcp     and who offers one of them
+namesd visible yes|no     whether others on the network find this computer by its name
+
+  --root DIR              use the files below DIR, for trying out
+  --port N                use this port in place of 53,
+  --near-port N           this one in place of 5353 to ask the others on the network,
+  --server-port N         and this one of name servers in place of 53
+
+On and off: service on names, service off names"
+
+alloc WAIT := 6000
+alloc ROOM := 4096
+
+proc main() {
+    alloc o := {root: "", port: 53, near: real.PORT, server: real.DNS}
+    alloc worker := false
+    alloc more := []
+    alloc words := []
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        if a in ["--root", "--port", "--near-port", "--server-port"] {
+            i += 1
+            if i >= length(args) { exit_with_error(f"namesd: {a} needs something after it\n" + HELP) }
+            if a == "--root" {
+                o.root := args[i]
+            } else {
+                o[a == "--port" ? "port" : (a == "--near-port" ? "near" : "server")] := number(args[i])
+                more := more + [a, args[i]]
+            }
+        } elif a == "--worker" {
+            worker := true
+        } elif a == "help" or a == "--help" {
+            emit HELP
+            return none
+        } elif a[:1] == "-" {
+            exit_with_error(f"namesd: there is no option {a}\n" + HELP)
+        } else {
+            append(words, a)
+        }
+        i += 1
+    }
+    if worker {
+        return real.run(real.World(o.root, o.near, o.server), proc(world) { return service.Service(world) })
+    }
+    if length(words) == 0 { return front.run(o.root, front.HOST, o.port, more) }
+    if words[0] == "status" and length(words) == 1 { return status(o) }
+    if words[0] == "find" and (length(words) == 2 or length(words) == 3) {
+        return find(o, words[1], length(words) == 3 ? str.to_upper(words[2]) : "")
+    }
+    if words[0] == "list" and length(words) <= 2 { return list(o, length(words) == 2 ? words[1] : "") }
+    if words[0] == "visible" and length(words) == 2 { return visible(o, words[1]) }
+    exit_with_error(f"namesd: I do not understand {list_join(words, " ")}\n" + HELP)
+}
+
+proc number(text) {
+    try {
+        alloc n := int(text)
+        if n > 0 and n < 65536 { return n }
+    } except { }
+    exit_with_error(f"namesd: {text} is not a port")
+}
+
+proc status(o) {
+    alloc s := none
+    try {
+        s := json.parse(read_file(o.root + "/run/names/status.json"))
+    } except {
+        exit_with_error("namesd: it does not run, see: service names")
+    }
+    if s.near != "" {
+        emit f"Others on the network find this computer as {s.near}."
+        alloc first := str.split(s.name, ".")[0]
+        if str.to_lower(first + ".local") != str.to_lower(s.near) { emit f"{first}.local is another computer." }
+    } elif s.state == "trying" {
+        emit "Asking the others on the network whether the name of this computer is free."
+    } else {
+        emit "Others on the network do not find this computer by its name."
+    }
+    emit length(s.servers) == 0 ? "There is no name server." : "Name servers: " + list_join(s.servers, ", ")
+    return none
+}
+
+# --- questions ----------------------------------------------------------------------
+
+# Asks the service, as any program would. If the answer is too long for a packet,
+# again over TCP.
+proc ask(o, name, kind) {
+    alloc r := random_bytes(2)
+    alloc id := r[0] << 8 | r[1]
+    alloc data := none
+    try {
+        data := message.write({
+            id: id, flags: message.ASK_OTHERS, questions: [{name: name, kind: kind}],
+            more: [{name: "", kind: message.OPT, ttl: 0, only: false, room: ROOM, data: to_bytes([])}]
+        })
+    } except {
+        exit_with_error(f"namesd: {name} is not a name")
+    }
+    try {
+        alloc h := udp_open("127.0.0.1", 0)
+        udp_send(h, data, front.HOST, o.port)
+        alloc got := udp_recv(h, WAIT)
+        tcp_close(h)
+        alloc m := got == none ? none : message.read(got[0])
+        if m == none or m.id != id { exit_with_error("namesd: there is no answer, see: service names") }
+        if (m.flags & message.CUT) == 0 { return m }
+        alloc c := tcp_connect(front.HOST, o.port, WAIT)
+        real.write_all(c, to_bytes([length(data) >> 8, length(data) & 255]) + data)
+        alloc all := to_bytes([])
+        loop length(all) < 2 or length(all) < 2 + (all[0] << 8 | all[1]) {
+            alloc more := tcp_read(c, 65535)
+            if length(more) == 0 { exit_with_error("namesd: there is no answer, see: service names") }
+            all := all + more
+        }
+        tcp_close(c)
+        m := message.read(all[2:])
+        if m == none { exit_with_error("namesd: there is no answer, see: service names") }
+        return m
+    } except {
+        exit_with_error("namesd: it does not run, see: service names")
+    }
+}
+
+proc find(o, name, kind) {
+    alloc b := address.read(name)
+    if b != none and kind == "" {
+        name := address.backwards(b)
+        kind := "PTR"
+    }
+    if kind != "" and not has_key(message.KINDS, kind) {
+        exit_with_error(f"namesd: there is no kind {kind}, only {list_join(dict_keys(message.KINDS), ", ")}")
+    }
+    alloc records := []
+    alloc code := 0
+    for k in kind == "" ? [message.A, message.AAAA] : [message.KINDS[kind]] {
+        alloc m := ask(o, name, k)
+        records := records + m.answers
+        code := m.code
+    }
+    if length(records) == 0 {
+        if code == message.FINE { exit_with_error(f"namesd: {name} is there, but nothing of that kind") }
+        exit_with_error("namesd: " + (code == message.NO_SUCH ? f"there is no {name}" : f"nobody can say anything about {name}"))
+    }
+    alloc seen := []
+    for r in records {
+        alloc line := words(r)
+        if not (line in seen) { emit line }
+        append(seen, line)
+    }
+    return none
+}
+
+proc words(r) {
+    if r.kind == message.A or r.kind == message.AAAA { return f"{r.name}  {address.text(r.data)}" }
+    if r.kind == message.CNAME { return f"{r.name}  is  {message.name_in(r)}" }
+    if r.kind == message.PTR or r.kind == message.NS {
+        alloc b := address.forwards(message.low(r.name))
+        return (b == none ? r.name : address.text(b)) + "  " + message.name_in(r)
+    }
+    if r.kind == message.MX { return f"{r.name}  {message.half(r.data, 0)} {message.name_in(r)}" }
+    if r.kind == message.SRV { return f"{r.name}  {message.name_in(r)} port {message.half(r.data, 4)}" }
+    if r.kind == message.TXT { return f"{r.name}  {list_join(notes(r), "  ")}" }
+    for name, kind in message.KINDS {
+        if kind == r.kind { return f"{r.name}  {name}, {length(r.data)} bytes" }
+    }
+    return f"{r.name}  kind {r.kind}, {length(r.data)} bytes"
+}
+
+# A part of a name for people, who need no "\" in front of a dot.
+proc shown(part) { return str.replace_all(message.part_text(part), "\\.", ".") }
+
+# The texts in such a record. What is no text is left out.
+proc notes(r) {
+    alloc out := []
+    alloc at := 0
+    loop at < length(r.data) {
+        alloc part := r.data[at + 1:at + 1 + r.data[at]]
+        if length(part) > 0 { append(out, shown(part)) }
+        at += 1 + r.data[at]
+    }
+    return out
+}
+
+# Services on this network (DNS-SD, RFC 6763).
+proc list(o, type) {
+    if type == "" {
+        alloc m := ask(o, "_services._dns-sd._udp.local", message.PTR)
+        if length(m.answers) == 0 { emit "No computer on this network offers a service." }
+        for r in m.answers {
+            alloc name := message.name_in(r)
+            emit str.ends_with(name, ".local") ? name[:length(name) - 6] : name
+        }
+        return none
+    }
+    alloc name := str.ends_with(type, ".local") ? type : type + ".local"
+    alloc m := ask(o, name, message.PTR)
+    if length(m.answers) == 0 { emit f"Nobody on this network offers {type}." }
+    for r in m.answers {
+        alloc who := message.name_in(r)
+        alloc line := shown(message.parts(who)[0])
+        for s in m.more {
+            if s.kind == message.SRV and message.low(s.name) == message.low(who) {
+                line := line + f"  {message.name_in(s)} port {message.half(s.data, 4)}"
+                for a in m.more {
+                    if a.kind == message.A and message.low(a.name) == message.low(message.name_in(s)) { line := line + "  " + address.text(a.data) }
+                }
+            }
+        }
+        emit line
+    }
+    return none
+}
+
+proc visible(o, word) {
+    if word != "yes" and word != "no" { exit_with_error("namesd: visible yes, or visible no") }
+    alloc path := o.root + "/etc/names.toml"
+    try {
+        make_dir(o.root + "/etc")
+        alloc h := file_open(path + ".new", "w")
+        file_write(h, toml.stringify({visible: word == "yes"}))
+        file_close(h)
+        file_rename(path + ".new", path)
+    } except e {
+        exit_with_error(f"namesd: {path} cannot be written")
+    }
+    return none
+}
+
+main()

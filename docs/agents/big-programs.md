@@ -336,6 +336,20 @@ Process 1 and the `service` command
 - Something that has to run in the background on OMG OS gets a file in
   `/usr/lib/services`, not a line of code in the kernel.
 
+Names on the network ([`tools/names/`](../../tools/names/README.md)):
+
+- `service.omg` and what is below it never touch a clock or a socket. They
+  ask `world`, which is `real.omg` in the program and a made-up network in
+  the tests (`tests/names/world.omg`), where a minute is over at once. A new
+  idea goes there first.
+- What comes from the network is read by the process without rights.
+  `front.omg`, which is root, must not look into a message.
+- An answer from the network counts only from this network, and never leads
+  to an address of this computer itself (`address.omg`, `is_near`, `is_self`).
+- The kernel sees that the service runs by the socket at 127.0.0.53:53
+  (`dns_own` in `dns.omg`). Nothing has to be told to it.
+- Suite: `tests/run.sh names`; between two machines with OMG OS `os-net`.
+
 The system monitor ([`monitor/`](../../tools/apps/monitor/README.md)) and
 the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
 
