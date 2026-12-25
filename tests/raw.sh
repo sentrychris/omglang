@@ -301,3 +301,15 @@ raw_one_way() {
 raw_one_way --build "an instruction as text, in machine code" '__asm0("nop")' "__asm0 is only there with --target c"
 raw_one_way --emit-c "an instruction that is no text" '__asm0(5)' "__asm0 needs a string literal"
 raw_one_way --emit-c "what only a kernel for x86-64 does" '__outb(128, 0)' "__outb is not available through C"
+
+# Without --raw it would be a program that defines a few procs and ends.
+printf 'proc main() {\n    __syscall(1, 1, "hello\\n", 6, 0, 0, 0)\n    return 0\n}\n' > "$RAW_W/forgot.omg"
+raw_forgot() {
+    raw_out=$("$OMG_NATIVE" "${@:2}" 2>&1) && raw_out="nothing was wrong: $raw_out"
+    assert_contains "$1" "is a program in raw mode (it calls __syscall): omg --build --raw makes" "$raw_out"
+}
+raw_forgot "built without --raw" --build "$RAW_W/forgot.omg" "$RAW_W/forgot"
+raw_forgot "written as C without --raw" --emit-c "$RAW_W/forgot.omg" "$RAW_W/forgot.c"
+raw_forgot "written as JavaScript" --emit-js "$RAW_W/forgot.omg" "$RAW_W/forgot.js"
+raw_forgot "run" "$RAW_W/forgot.omg"
+raw_forgot "run on the interpreter" --vm "$RAW_W/forgot.omg"
