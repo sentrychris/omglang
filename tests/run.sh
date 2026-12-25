@@ -33,6 +33,7 @@ BESIDE=(
     syntax
     regression
     sound
+    shell
     tools
     http
     db

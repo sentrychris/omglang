@@ -106,6 +106,20 @@ read by the built one and back).
   `PULSE_SERVER=unix:/tmp/s ./program`.
 - Docs: its [`README.md`](../../tools/desktop/sound/README.md).
 
+## Command shell: `tools/shell/`
+
+- `syntax.omg` turns text into a tree, `expand.omg` words into arguments,
+  `run.omg` runs the tree; `line.omg` edits a line. The table of all
+  files is in its [`README.md`](../../tools/shell/README.md).
+- No `fork()`: a part of a script that must run beside the rest runs in
+  a second process of the same program, which gets its text and a copy
+  of the state (`state.omg`). What you add to the state must be packed
+  there too, or it is missing on the other side of a `|`.
+- Checking a change: `tests/run.sh shell`. dash is the reference, bash
+  says where POSIX leaves the answer open. For more random scripts than
+  the suite has time for, see
+  [`tests/shell/README.md`](../../tests/shell/README.md).
+
 ## Web browser: `tools/browser/`
 
 About 50,000 lines: HTTP/1.1 and HTTPS with TLS 1.3 and 1.2 written in
