@@ -3,10 +3,13 @@
 # USB devices: what happens between plugging one in and using it. A task,
 # sys/usbd, looks after every port of every xHCI controller and every hub. It
 # gives a new device an address, asks what it is, and hands keyboards and mice
-# to usb_hid.omg. When a device is pulled out, the task takes it apart again.
+# to usb_hid.omg and sticks to usb_disk.omg. When a device is pulled out, the task
+# takes it apart again.
 #
 # Only that task gives commands and makes control transfers, so there is nothing
-# to lock. The events come in through the timer's interrupt (xhci.omg).
+# to lock. The events come in through the timer's interrupt (xhci.omg). Before
+# there are tasks, the kernel itself does the same work once, when it needs a USB
+# disk to find its files on (disk_search_usb).
 #
 # Hubs are asked for news four times a second. They could tell by themselves,
 # through an endpoint of their own, but the asking has to work anyway. A hub for
@@ -63,7 +66,8 @@ alloc UD_PORT_DEV      := 160           # table: the device at each of them
 alloc UD_ENDPOINTS     := 168           # what usb_hid.omg reads from
 alloc UD_NAME          := 176           # 48 bytes with the NUL
 alloc UD_FAILED        := 224           # interfaces that should work but do not
-alloc UD_SIZE          := 232
+alloc UD_DISK          := 232           # what usb_disk.omg keeps, or 0
+alloc UD_SIZE          := 240
 
 alloc UD_NAME_MAX      := 48
 
@@ -79,15 +83,44 @@ alloc USB_HUB_TICKS    := 25
 alloc USB_FAILS_MOST   := 5             # restarts of a controller, each within
 alloc USB_FAILS_TICKS  := 6000          # this time of the one before
 
+alloc usb_task_slot    := 0             # of the USB task, + 1; -1 when it has ended
+alloc usb_wanted       := 0             # somebody has asked it for something
+
 # HC_BUF is one page: the configuration, and room for any other answer.
 alloc USB_CONFIG_MOST  := 2048
 alloc USB_ANSWER       := 2048
+
+# Whether this is the USB task, or there is none yet.
+proc usb_is_task() {
+    return usb_task_slot == 0 or usb_task_slot == sched_cur + 1
+}
+
+proc usb_task_pid() {
+    if usb_task_slot <= 0 {
+        return -1
+    }
+    return __peek64(sched_slot_ptr(usb_task_slot - 1) + TASK_PID)
+}
+
+# While the kernel starts, interrupts are off and there is nobody to wait for.
+proc usb_sleep(ticks) {
+    if (__get_rflags() & 0x200) == 0 {
+        return udelay(ticks * 10_000)
+    }
+    return sched_sleep(ticks)
+}
 
 # === Talking to a Device ====================================================
 
 # An event for a transfer. Interrupts are off.
 proc usb_on_transfer(dev, endpoint, trb, cc, left) {
     if endpoint != 1 {
+        alloc us := __peek64(dev + UD_DISK)
+        if us != 0 {
+            if endpoint == __peek64(us + US_IN) or endpoint == __peek64(us + US_OUT) {
+                return usb_disk_on_transfer(us, trb, cc)
+            }
+        }
         return hid_on_transfer(dev, endpoint, trb, cc, left)
     }
     if __peek64(dev + UD_PENDING) == 0 {
@@ -222,19 +255,30 @@ proc usb_open_interrupt(dev, endpoint, packet, interval, ring) {
     }
     if exponent < 0 { exponent := 0 }
     if exponent > 15 { exponent := 15 }
-    alloc size := packet & 0x7FF
-    alloc burst := __lsr(packet, 11) & 3
+    return usb_open(dev, endpoint, 7, packet & 0x7FF, __lsr(packet, 11) & 3, exponent, ring, 0)
+}
 
+# Have the controller serve an endpoint: 2 is bulk to the device, 6 bulk to the
+# PC, 7 interrupt to the PC. With `again`, it is one that it serves already,
+# which starts from the beginning.
+proc usb_open(dev, endpoint, kind, size, burst, exponent, ring, again) {
     usb_input_new(dev)
+    if again != 0 {
+        __poke32(__peek64(__peek64(dev + UD_HC) + HC_INPUT), 1 << endpoint)
+    }
     alloc ctx := usb_input_context(dev, 0)
     if (__lsr(__peek32(ctx), 27) & 31) < endpoint {
         __poke32(ctx, (__peek32(ctx) & 0x07FFFFFF) | (endpoint << 27))
     }
     ctx := usb_input_context(dev, endpoint)
     __poke32(ctx, exponent << 16)
-    __poke32(ctx + 4, (3 << 1) | (7 << 3) | (burst << 8) | (size << 16))
+    __poke32(ctx + 4, (3 << 1) | (kind << 3) | (burst << 8) | (size << 16))
     __poke64(ctx + 8, ring_next(ring))
-    __poke32(ctx + 16, size | ((size * (burst + 1)) << 16))
+    if kind == 7 {
+        __poke32(ctx + 16, size | ((size * (burst + 1)) << 16))
+    } else {
+        __poke32(ctx + 16, 1024)                # a guess at a usual length
+    }
     return usb_input_give(dev, TRB_CONFIGURE, (1 << endpoint) | 1)
 }
 
@@ -247,6 +291,7 @@ proc usb_free(dev) {
     __poke64(__peek64(hc + HC_DEVS) + slot * 8, 0)
     hid_forget(dev)
     hal_irq_restore(flags)
+    usb_disk_forget(dev)
     if slot != 0 {
         if xhci_command(hc, 0, 0, (TRB_FREE_SLOT << 10) | (slot << 24)) != CC_OK {
             xhci_quiet(hc)                      # it may still use what we free here
@@ -254,6 +299,7 @@ proc usb_free(dev) {
         __poke64(__peek64(hc + HC_SLOTS) + slot * 8, 0)
     }
     hid_free(dev)
+    usb_disk_free(dev)
     dma_free(__peek64(dev + UD_CTX), PAGE_SIZE)
     dma_free(__peek64(dev + UD_RING + XR_TRBS), PAGE_SIZE)
     if __peek64(dev + UD_PORT_DEV) != 0 {
@@ -307,7 +353,7 @@ proc usb_address(dev) {
     if usb_input_give(dev, TRB_ADDRESS, 3) == 0 {
         return 0
     }
-    sched_sleep(2)                              # it may take 2 ms to get used to it
+    usb_sleep(2)                                # it may take 2 ms to get used to it
 
     # A full speed device says in its first 8 bytes how long its packets are.
     alloc buf := __peek64(hc + HC_BUF)
@@ -362,6 +408,9 @@ proc usb_take_interfaces(dev, config, length) {
     alloc number := 0
     alloc kind := 0
     alloc report := 0
+    alloc disk := 0                             # its number + 1
+    alloc in_at := 0
+    alloc out_at := 0
     loop at + 2 <= length {
         alloc d := config + at
         alloc size := __peek8(d)
@@ -374,8 +423,14 @@ proc usb_take_interfaces(dev, config, length) {
             kind := (__peek8(d + 6) << 8) | __peek8(d + 7)
             hid := __peek8(d + 5) == 3 and __peek8(d + 3) == 0
             report := 0
-            if __peek8(d + 5) == 8 {
-                __poke64(dev + UD_KIND, __peek64(dev + UD_KIND) | USB_IS_DISK)
+            if in_at == 0 or out_at == 0 {
+                disk := 0
+                in_at := 0
+                out_at := 0
+                # SCSI commands, bulk only.
+                if __peek8(d + 5) == 8 and __peek8(d + 3) == 0 and kind == 0x0650 {
+                    disk := number + 1
+                }
             }
         } elif what == 0x21 and size >= 9 and hid != 0 {
             report := __peek16(d + 7)
@@ -387,7 +442,20 @@ proc usb_take_interfaces(dev, config, length) {
                 hid := 0
             }
         }
+        if what == 5 and size >= 7 and disk == number + 1 and (__peek8(d + 3) & 3) == 2 {
+            if (__peek8(d + 2) & 0x80) != 0 {
+                if in_at == 0 { in_at := d }
+            } elif out_at == 0 {
+                out_at := d
+            }
+        }
         at += size
+    }
+    if in_at != 0 and out_at != 0 {
+        alloc r := usb_disk_add(dev, disk - 1, __peek8(in_at + 2) & 15, __peek16(in_at + 4) & 0x7FF, __peek8(out_at + 2) & 15, __peek16(out_at + 4) & 0x7FF)
+        if r < 0 {
+            __poke64(dev + UD_FAILED, __peek64(dev + UD_FAILED) + 1)
+        }
     }
     return 0
 }
@@ -423,7 +491,7 @@ proc usb_hub_start(dev) {
         usb_control(dev, 0x23, UR_SET, HUB_POWER, n, 0, 0)
         n += 1
     }
-    sched_sleep(__udiv(power_ms, 10) + 2)
+    usb_sleep(__udiv(power_ms, 10) + 2)
     __poke64(dev + UD_HUB_PORTS, ports)
     __poke64(dev + UD_KIND, USB_IS_HUB)
     return 1
@@ -535,7 +603,7 @@ proc usb_root_port(hc, n) {
         return 0
     }
     # Plugs bounce. Wait until it is in.
-    sched_sleep(10)
+    usb_sleep(10)
     if (__peek32(reg) & PORT_CONNECTED) == 0 {
         return 0
     }
@@ -545,7 +613,7 @@ proc usb_root_port(hc, n) {
     loop tries > 0 and dev == 0 and __peek64(hc + HC_DEAD) == 0 {
         tries -= 1
         if xhci_port_reset(hc, n) != 0 {
-            sched_sleep(5)
+            usb_sleep(5)
             dev := usb_attach(hc, n, 0, n, __lsr(__peek32(reg), 10) & 15, tries)
         }
         if (__peek32(reg) & PORT_CONNECTED) == 0 {
@@ -587,7 +655,7 @@ proc usb_hub_reset(hub, n) {
     }
     alloc looks := 50
     loop looks > 0 {
-        sched_sleep(2)
+        usb_sleep(2)
         alloc state := usb_hub_state(hub, n)
         if state < 0 {
             return 0
@@ -618,7 +686,7 @@ proc usb_hub_port(hub, n) {
     if __peek64(at) != 0 or (state & HUB_CONNECTED) == 0 {
         return 0
     }
-    sched_sleep(10)
+    usb_sleep(10)
     alloc dev := 0
     alloc tries := USB_TRIES
     loop tries > 0 and dev == 0 and __peek64(hc + HC_DEAD) == 0 {
@@ -628,7 +696,7 @@ proc usb_hub_port(hub, n) {
             alloc speed := USB_FULL
             if (state & HUB_LOW_SPEED) != 0 { speed := USB_LOW }
             if (state & HUB_HIGH_SPEED) != 0 { speed := USB_HIGH }
-            sched_sleep(5)
+            usb_sleep(5)
             dev := usb_attach(hc, root, hub, n, speed, tries)
         }
     }
@@ -697,22 +765,32 @@ proc usb_look_after(hc) {
                 port += 1
             }
             hid_look_after(dev)
+            if __peek64(dev + UD_DISK) != 0 {
+                usb_disk_look_after(__peek64(dev + UD_DISK))
+            }
         }
         slot += 1
     }
     return 1
 }
 
+proc usb_round() {
+    usb_wanted := 0
+    alloc hc := xhci_first
+    loop hc != 0 {
+        usb_look_after(hc)
+        hc := __peek64(hc + HC_NEXT)
+    }
+    return 0
+}
+
 proc usb_task() {
+    usb_task_slot := sched_cur + 1
     loop 1 {
-        alloc hc := xhci_first
-        loop hc != 0 {
-            usb_look_after(hc)
-            hc := __peek64(hc + HC_NEXT)
-        }
+        usb_round()
         alloc flags := hal_irq_save()
-        alloc news := 0
-        hc := xhci_first
+        alloc news := usb_wanted
+        alloc hc := xhci_first
         loop hc != 0 {
             news := news | (__peek64(hc + HC_CHANGED) & ~__peek64(hc + HC_DEAD))
             hc := __peek64(hc + HC_NEXT)
@@ -768,7 +846,7 @@ proc usb_describe(dev, buf, max_len) {
     if (kind & USB_IS_HUB) != 0 { cstr_cat_omg(buf, ", hub", max_len) }
     if (kind & USB_IS_KEYBOARD) != 0 { cstr_cat_omg(buf, ", keyboard", max_len) }
     if (kind & USB_IS_POINTER) != 0 { cstr_cat_omg(buf, ", mouse", max_len) }
-    if (kind & USB_IS_DISK) != 0 { cstr_cat_omg(buf, ", disk, no driver yet", max_len) }
+    if (kind & USB_IS_DISK) != 0 { cstr_cat_omg(buf, ", disk", max_len) }
     if kind == 0 { cstr_cat_omg(buf, ", not used", max_len) }
     return 0
 }
