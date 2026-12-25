@@ -9,6 +9,8 @@ Where the expected answers come from:
 | File | What it is | Made with |
 |------|------------|-----------|
 | `vectors.txt` | 101 questions with answers: SHA-2, HMAC, HKDF, ChaCha20-Poly1305, AES-GCM, X25519, ECDH and ECDSA on P-256 and P-384, RSA signatures (PKCS #1 v1.5 and PSS) | Python's `hashlib` and the `cryptography` package; the first two X25519 lines are the examples of RFC 7748 |
+| `wycheproof/*.txt` | 5,117 questions with answers for the same algorithms, made to catch known mistakes | [Project Wycheproof](https://github.com/C2SP/wycheproof), Apache License 2.0 (`wycheproof/LICENSE`), as packed in version 0.7.0 of the Rust crate `wycheproof` (its vectors are of 10 September 2026). `wycheproof.omg pack` turned each `.json` file into one question to a line and left out the explanations, and what TLS has no use for: AES keys of 192 bits, nonces that are not 12 bytes, PSS salts not as long as the hash |
+| `rsa-edges.txt` | RSA signatures at the edges of what is accepted: the largest key, the longest exponent, and six that are right by the sums and must be refused | Python: a modulus made of many 256-bit primes, and `pow` |
 | `pki/*.pem` | certificates only, no keys: a root (RSA 2048), an issuer under it (P-384, may sign servers only), server certificates under that (P-256), one signed by the root with RSA-PSS, one that ran out after a day, one signed by a certificate that may not sign, one with a bit flipped, one self-signed | `openssl req` and `openssl x509`, valid for a hundred years from November 2026 |
 | `pages/*.png`, `*.gif` | 44x30 pictures: colour, colour with alpha, 16 colours, grey; a plain GIF and an interlaced one with a transparent colour | Pillow; the checksums in `browser.sh` are of Pillow's own pixels (with transparent pixels black) |
 | `pages/*.jpg` | baseline 4:2:0, progressive 4:4:4, grey | Pillow; JPEG decoders may differ in the last bits, so the checksums are this decoder's, recorded when its pixels were within 2 of Pillow's |
@@ -26,6 +28,17 @@ Where the expected answers come from:
 
 The private keys of the certificates were thrown away: nothing here
 can sign anything. The handshake tests make a fresh key each run.
+
+`wycheproof.omg run` also reads the project's own `.json` files, so
+the sets that are not kept here (they are large) can be tried too:
+
+```sh
+omg --build tests/browser/wycheproof.omg wycheproof
+./wycheproof run path/to/testvectors/rsa_signature_8192_sha512_test.json
+```
+
+A failure names the file and the question's number (`tcId`), under
+which the `.json` file says what the question is about.
 
 The layout and painting pages hold no text, because which fonts a
 machine has decides how wide text is. For the same reason the pages

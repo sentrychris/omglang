@@ -51,6 +51,38 @@ pss: 4
 wrong: 0" \
     "$(br crypto tests/browser/vectors.txt)"
 
+# What is right by the sums and refused all the same: RSA keys too big
+# or too small, exponents too long or 1, and signatures that are not
+# exactly as long as the key.
+assert_eq "RSA keys of absurd sizes and signatures of the wrong length are refused" "rsa: 3
+norsa: 6
+wrong: 0" \
+    "$(br crypto tests/browser/rsa-edges.txt)"
+
+# 5117 questions of Project Wycheproof, made to catch the mistakes that
+# code like this is known to make. A run takes about half a minute of
+# one processor, so four files are done at a time.
+"$OMG_NATIVE" --build tests/browser/wycheproof.omg "$BR_W/wycheproof" >/dev/null 2>&1
+assert_eq "the Wycheproof vectors: ciphers, key agreement, signatures" \
+"aes_gcm_test: 133, wrong: 0
+chacha20_poly1305_test: 316, wrong: 0
+ecdh_secp256r1_ecpoint_test: 355, wrong: 0
+ecdh_secp384r1_ecpoint_test: 790, wrong: 0
+ecdsa_secp256r1_sha256_test: 484, wrong: 0
+ecdsa_secp256r1_sha512_test: 554, wrong: 0
+ecdsa_secp384r1_sha384_test: 504, wrong: 0
+hkdf_sha256_test: 86, wrong: 0
+hkdf_sha384_test: 83, wrong: 0
+hmac_sha256_test: 174, wrong: 0
+hmac_sha384_test: 174, wrong: 0
+rsa_pss_2048_sha256_mgf1_32_test: 108, wrong: 0
+rsa_pss_2048_sha384_mgf1_48_test: 141, wrong: 0
+rsa_pss_4096_sha512_mgf1_64_test: 179, wrong: 0
+rsa_signature_2048_sha256_test: 259, wrong: 0
+rsa_signature_3072_sha384_test: 259, wrong: 0
+x25519_test: 518, wrong: 0" \
+    "$(ls tests/browser/wycheproof/*.txt | xargs -P 4 -n 1 "$BR_W/wycheproof" run 2>&1 | tr -d '\r' | LC_ALL=C sort)"
+
 # Certificates: a root (RSA), an issuer under it (P-384) and a server
 # certificate under that (P-256), all good for a hundred years. The
 # time is given, so the answers do not change as the years pass.
