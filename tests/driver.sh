@@ -56,6 +56,88 @@ square(7) = 49"
 assert_stdout "run precompiled bytecode" "$expected" \
     "$OMG_NATIVE" "$TMPDIR_TEST/fixture.omgb" x y
 
+# === Machine code in memory, and omg --vm ==============================
+section "Driver: omg --vm"
+
+assert_stdout "--vm forwards arguments too" "args: [$TMPDIR_TEST/fixture.omg, x, y]
+len: 3
+square(7) = 49" \
+    "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omg" x y
+assert_stdout "--vm runs bytecode" "args: [$TMPDIR_TEST/fixture.omgb, x, y]
+len: 3
+square(7) = 49" \
+    "$OMG_NATIVE" --vm "$TMPDIR_TEST/fixture.omgb" x y
+assert_stdout "--vm -e runs a snippet" "42" "$OMG_NATIVE" --vm -e 'emit 6 * 7'
+assert_exit_code "--vm with nothing to run → exit 1" 1 "$OMG_NATIVE" --vm
+
+# Both ways print the same, end with the same code and name the same
+# lines when an error is not caught.
+cat > "$TMPDIR_TEST/ways.omg" <<'EOF'
+;;;omg
+proc inner(xs) {
+    return xs[5]
+}
+emit [length(args), module_file == args[0], stdin_readline()]
+proc outer() {
+    alloc got := inner([1, 2])
+    return got
+}
+emit outer()
+EOF
+for way in "" --vm; do
+    ways_out=$(echo "from stdin" | "$OMG_NATIVE" $way "$TMPDIR_TEST/ways.omg" a b 2>"$TMPDIR_TEST/ways.err") && ways_rc=0 || ways_rc=$?
+    assert_eq "omg ${way:-file.omg}: output, arguments and stdin" "[3, true, from stdin]" "$ways_out"
+    assert_eq "omg ${way:-file.omg}: an uncaught error → exit 1" "1" "$ways_rc"
+    assert_eq "omg ${way:-file.omg}: the traceback" "line 10, in <top-level>
+line 7, in outer
+line 3, in inner
+IndexError" "$(tr -d '\r' < "$TMPDIR_TEST/ways.err" | sed -n 's/^  File .*, \(line .*\)/\1/p; s/^\(IndexError\):.*/\1/p')"
+done
+
+# Where omg writes machine code, that is what it runs. The interpreter
+# needs two seconds for this and machine code a hundredth of one, so the
+# limit between them leaves room for a slow computer.
+if [ "$(omg_default_target)" != c ]; then
+    cat > "$TMPDIR_TEST/fast.omg" <<'EOF'
+;;;omg
+proc fib(n) {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+alloc best := 1000000
+for i in 0..3 {
+    alloc t := time_ms()
+    fib(30)
+    alloc took := time_ms() - t
+    if took < best { best := took }
+}
+emit best < 500 ? "machine code" : f"{best} ms"
+EOF
+    assert_stdout "omg file.omg runs machine code" "machine code" "$OMG_NATIVE" "$TMPDIR_TEST/fast.omg"
+fi
+
+# What compiling needed is given back before the program starts. This one
+# is a large program that says how much memory it has, in pages.
+if [ "$(omg_default_target)" = linux-x64 ]; then
+    cat > "$TMPDIR_TEST/large.omg" <<EOF
+;;;omg
+if length(args) > 5 {
+    import "$REPO_ROOT/src/omg.omg" as big
+}
+alloc h := file_open("/proc/self/statm", "r")
+alloc words := file_read(h)
+file_close(h)
+alloc i := 0
+loop words[i] != " " { i := i + 1 }
+alloc from := i + 1
+i := from
+loop words[i] != " " { i := i + 1 }
+alloc pages := int(words[from:i])
+emit pages < 8192 ? "small" : f"{pages} pages"
+EOF
+    assert_stdout "the memory the compiler used is given back" "small" "$OMG_NATIVE" "$TMPDIR_TEST/large.omg"
+fi
+
 # === Mode 3: omg --compile =============================================
 section "Driver: omg --compile"
 
@@ -199,7 +281,7 @@ section "Driver: one stage at a time"
 [ -f "$TMPDIR_TEST/fixture-direct.omgb" ] && pass "--compile produces .omgb" || \
     fail "--compile didn't produce output"
 
-# `omg foo.omgb` runs the bytecode directly (bin/omg imports vm.omg in-process).
+# `omg foo.omgb` runs the bytecode directly, with nothing written to disk.
 expected_vm="args: [$TMPDIR_TEST/fixture-direct.omgb, hi]
 len: 2
 square(7) = 49"

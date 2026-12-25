@@ -69,7 +69,7 @@ part_lang() {
     if command -v cc >/dev/null 2>&1; then
         "$OMG" --build "$src" "$WORK/c" --target c >/dev/null && best_of_three "$WORK/r.c" "$WORK/c" || STATUS=1
     fi
-    "$OMG" "$src" "$VM_DIV" > "$WORK/r.vm"
+    "$OMG" --vm "$src" "$VM_DIV" > "$WORK/r.vm"
     if command -v node >/dev/null 2>&1; then
         "$OMG" --emit-js "$src" "$WORK/m.js" >/dev/null && node "$WORK/m.js" "$VM_DIV" > "$WORK/r.js"
     fi
@@ -116,7 +116,8 @@ part_toolchain() {
     echo "| Size of \`omg\` | $(wc -c < "$WORK/omg") bytes |"
     echo "| Size of hello world | $(wc -c < "$WORK/hello") bytes |"
     echo "| Start and run hello world, built | $(best_ms "$WORK/hello") ms |"
-    echo "| Start and run hello world on the VM | $(best_ms "$OMG" examples/hello_world.omg) ms |"
+    echo "| Compile and run hello world (\`omg hello_world.omg\`) | $(best_ms "$OMG" examples/hello_world.omg) ms |"
+    echo "| The same on the VM (\`omg --vm\`) | $(best_ms "$OMG" --vm examples/hello_world.omg) ms |"
     echo
 }
 

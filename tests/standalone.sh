@@ -63,8 +63,11 @@ source tests/conformance/check.sh
 conf_run() {
     local backend="$1" f="$2"
     case "$backend" in
-        native)
+        run)
             "$OMG_NATIVE" "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
+            CONF_RC=$? ;;
+        vm)
+            "$OMG_NATIVE" --vm "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
             CONF_RC=$? ;;
         aot)
             rm -f "$CONF_DIR/prog" "$CONF_DIR/prog.exe"
@@ -77,8 +80,11 @@ conf_run() {
     esac
 }
 
+section "Standalone: conformance, omg prog.omg"
+conformance_backend run "run"
+
 section "Standalone: conformance, interpreted"
-conformance_backend native "native interpreter"
+conformance_backend vm "interpreter"
 
 section "Standalone: conformance, built to machine code"
 conformance_backend aot "omg --build"

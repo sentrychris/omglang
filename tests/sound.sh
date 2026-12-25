@@ -94,7 +94,7 @@ start_at() { PULSE_SERVER="unix:$WORK/$1.sock" "${@:3}" > "$WORK/$2" 2>&1 & }
 
 # the checks of tests/video.sh, on the VM and built
 start_sound vm --out none
-start_at vm vm.txt "$OMG_NATIVE" "$REPO_ROOT/tests/video/audio-play.omg"
+start_at vm vm.txt "$OMG_NATIVE" --vm "$REPO_ROOT/tests/video/audio-play.omg"
 p_vm=$!
 start_sound built --out none
 start_at built built.txt "$WORK/audio-play"

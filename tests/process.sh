@@ -37,7 +37,7 @@ process_suite() {
     local name label target what
     section "Programs started by a program, and local sockets (tests/process)"
     for name in process_test local_test std_test; do
-        process_check "$name" "VM" "$OMG_NATIVE" "$REPO_ROOT/tests/process/$name.omg"
+        process_check "$name" "VM" "$OMG_NATIVE" --vm "$REPO_ROOT/tests/process/$name.omg"
     done
     for target in "" c; do
         if [ "$target" = c ]; then
@@ -61,7 +61,7 @@ process_suite() {
 
     [ -n "$OMG_WINDOWS" ] && return
     section "fork and the exit codes of other children"
-    assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue' "$OMG_NATIVE" tests/process/fork_test.omg
+    assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue' "$OMG_NATIVE" --vm tests/process/fork_test.omg
     for target in "" c; do
         [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
         label="${target:+through C}"

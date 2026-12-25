@@ -21,7 +21,7 @@ section "Drawing library (tools/draw)"
 dr() { OMG_FONTS=tools/draw/fonts "$@" 2>&1 | tr -d '\r'; }
 
 # The picture on the VM takes some seconds: beside the build.
-dr "$OMG_NATIVE" tests/draw/draw_test.omg "$DR_W" --picture > "$DR_W/vm.txt" &
+dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --picture > "$DR_W/vm.txt" &
 dr_vm=$!
 "$OMG_NATIVE" --build tests/draw/draw_test.omg "$DR_W/draw_test" >/dev/null 2>&1
 if is_executable "$DR_W/draw_test"; then

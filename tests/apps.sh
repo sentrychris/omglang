@@ -31,7 +31,7 @@ for app in $APPS doom/omgdoom; do
         > "$APPS_W/$(basename "$app").build" 2>&1 &
     apps_pids="$apps_pids $!"
 done
-"$OMG_NATIVE" tools/doom/omgdoom.omg --screenshot "$APPS_W/vm.ppm" --level 1 --fire \
+"$OMG_NATIVE" --vm tools/doom/omgdoom.omg --screenshot "$APPS_W/vm.ppm" --level 1 --fire \
     > "$APPS_W/vm.out" 2>&1 &
 apps_pids="$apps_pids $!"
 wait $apps_pids

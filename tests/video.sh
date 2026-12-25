@@ -40,7 +40,7 @@ want=$(tr -d '\r' < tests/video/clip.mp4.frames)
 assert_eq "an MP4 file decodes to the pictures ffmpeg gets (built)" "$want" \
     "$(frames_of "$TMPDIR_TEST/mp4info" tests/video/clip.mp4 --frames)"
 assert_eq "an MP4 file decodes to the pictures ffmpeg gets (interpreted)" "$want" \
-    "$(frames_of "$OMG_NATIVE" tools/video/mp4info.omg tests/video/clip.mp4 --frames)"
+    "$(frames_of "$OMG_NATIVE" --vm tools/video/mp4info.omg tests/video/clip.mp4 --frames)"
 
 # A raw stream: no intra pictures after the first (the encoder refreshes
 # a column at a time), and its own deblocking settings.
@@ -48,7 +48,7 @@ want=$(tr -d '\r' < tests/video/stream.h264.frames)
 assert_eq "a raw H.264 stream decodes to the pictures ffmpeg gets (built)" "$want" \
     "$(frames_of "$TMPDIR_TEST/mp4info" tests/video/stream.h264 --frames)"
 assert_eq "a raw H.264 stream decodes to the pictures ffmpeg gets (interpreted)" "$want" \
-    "$(frames_of "$OMG_NATIVE" tools/video/mp4info.omg tests/video/stream.h264 --frames)"
+    "$(frames_of "$OMG_NATIVE" --vm tools/video/mp4info.omg tests/video/stream.h264 --frames)"
 
 # Main profile: arithmetic coding (CABAC), B pictures, which are built
 # from a picture before and a picture after and so are stored out of
@@ -109,7 +109,7 @@ want=$(tr -d '\r' < tests/video/mono.m4a.sound)
 assert_eq "mono AAC decodes to the expected samples (built)" "$want" \
     "$(frames_of "$TMPDIR_TEST/aacinfo" tests/video/mono.m4a)"
 assert_eq "mono AAC decodes to the expected samples (interpreted)" "$want" \
-    "$(frames_of "$OMG_NATIVE" tools/video/aacinfo.omg tests/video/mono.m4a)"
+    "$(frames_of "$OMG_NATIVE" --vm tools/video/aacinfo.omg tests/video/mono.m4a)"
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build tools/video/aacinfo.omg "$TMPDIR_TEST/aacinfo-c" --target c >/dev/null 2>&1
     assert_eq "mono AAC decodes to the expected samples (through C)" "$want" \
@@ -166,7 +166,7 @@ sound_pid=""
 sound_server=""
 if [ "$target" = "linux-x64" ] || [ "$target" = "windows-x64" ]; then
     assert_eq "the sound builtins refuse what makes no sense (interpreted)" "$audio_errors_want" \
-        "$("$OMG_NATIVE" "$TMPDIR_TEST/audio-errors.omg" 2>&1 | tr -d '\r')"
+        "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/audio-errors.omg" 2>&1 | tr -d '\r')"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/audio-errors.omg" "$TMPDIR_TEST/audio-errors-built" >/dev/null 2>&1
     assert_eq "the sound builtins refuse what makes no sense (built)" "$audio_errors_want" \
         "$("$TMPDIR_TEST/audio-errors-built" 2>&1 | tr -d '\r')"
@@ -216,7 +216,7 @@ elif [ "$target" = "linux-x64" ]; then
         sound_server="$TMPDIR_TEST/sound"
         export XDG_RUNTIME_DIR="$sound_server"
         assert_eq "sound is written, counted, held and let go (interpreted)" "$audio_play_want" \
-            "$("$OMG_NATIVE" "$REPO_ROOT/tests/video/audio-play.omg" 2>&1)"
+            "$("$OMG_NATIVE" --vm "$REPO_ROOT/tests/video/audio-play.omg" 2>&1)"
         assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" \
             "$("$TMPDIR_TEST/audio-play-built" 2>&1)"
     else
@@ -317,12 +317,12 @@ EOF
 
 window_checks() {
     assert_eq "a window opens, takes a picture and closes (interpreted)" "$window_want" \
-        "$("$OMG_NATIVE" "$TMPDIR_TEST/window.omg" 2>&1 | tr -d '\r')"
+        "$("$OMG_NATIVE" --vm "$TMPDIR_TEST/window.omg" 2>&1 | tr -d '\r')"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/window.omg" "$TMPDIR_TEST/window-built" >/dev/null 2>&1
     assert_eq "a window opens, takes a picture and closes (built)" "$window_want" \
         "$("$TMPDIR_TEST/window-built" 2>&1 | tr -d '\r')"
     # Several windows, each with its own keys, pointer, picture and end.
-    out=$("$OMG_NATIVE" tests/video/windows_test.omg 2>&1 | tr -d '\r')
+    out=$("$OMG_NATIVE" --vm tests/video/windows_test.omg 2>&1 | tr -d '\r')
     assert_eq "several windows at once (interpreted)" "all passed" "$(printf '%s\n' "$out" | grep -v '^ok: ')"
     "$OMG_NATIVE" --build tests/video/windows_test.omg "$TMPDIR_TEST/windows-test" >/dev/null 2>&1
     out=$("$TMPDIR_TEST/windows-test" 2>&1 | tr -d '\r')
@@ -333,7 +333,7 @@ window_checks() {
     assert_contains "the player plays a file to its end (built)" "20 pictures shown" \
         "$("$TMPDIR_TEST/play" tests/video/clip.mp4 --fast 2>&1)"
     assert_contains "the player plays a file to its end (interpreted)" "20 pictures shown" \
-        "$("$OMG_NATIVE" tools/video/play.omg tests/video/clip.mp4 --fast 2>&1)"
+        "$("$OMG_NATIVE" --vm tools/video/play.omg tests/video/clip.mp4 --fast 2>&1)"
     # B pictures are stored out of order: all 18 must still be shown. And
     # without --fast the player waits for each picture's time.
     assert_contains "the player plays a file with B pictures" "18 pictures shown" \

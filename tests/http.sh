@@ -438,7 +438,7 @@ EOF
 
     # === Interpreted ======================================================
     section "HTTP: the same app, interpreted"
-    if ! http_start "$HTTP_W/interp.log" "$HTTP_INTERP_PORT" "" "$OMG_NATIVE" tests/http/app.omg; then
+    if ! http_start "$HTTP_W/interp.log" "$HTTP_INTERP_PORT" "" "$OMG_NATIVE" --vm tests/http/app.omg; then
         fail "the interpreted app starts" "$(cat "$HTTP_W/interp.log")"
         http_stop
         return
