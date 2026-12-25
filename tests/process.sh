@@ -64,12 +64,12 @@ process_suite() {
 
     [ -n "$OMG_WINDOWS" ] && return
     section "fork and the exit codes of other children"
-    assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue' "$OMG_NATIVE" --vm tests/process/fork_test.omg
+    assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue\n[[], [TERM]]' "$OMG_NATIVE" --vm tests/process/fork_test.omg
     for target in "" c; do
         [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
         label="${target:+through C}"
         "$OMG_NATIVE" --build tests/process/fork_test.omg "$PROC_W/fork$target" ${target:+--target $target} >/dev/null 2>&1
-        assert_stdout "a program that forks learns how others ended (${label:-built})" $'9\n8\ntrue' "$PROC_W/fork$target"
+        assert_stdout "a program that forks learns how others ended (${label:-built})" $'9\n8\ntrue\n[[], [TERM]]' "$PROC_W/fork$target"
     done
 
     section "Four servers that want the same socket file"
