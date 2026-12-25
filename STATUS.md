@@ -93,7 +93,8 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | ------- | ----: | -------- |
 | HTTP server library | 4 | 114 checks; no TLS on the server side |
 | Drawing library (fonts, shapes, pictures) | 3 | `draw` suite: kerning against HarfBuzz, letters against FreeType. No hinting, no right to left |
-| Window server of the new desktop | 3 | Runs the web browser, OMG-DOOM, the Game Boy emulator and the video player side by side; `desktop` suite with a scripted user and random requests. On Linux, in a window; not on OMG OS yet (G13) |
+| Window server of the new desktop | 3 | Runs the web browser, OMG-DOOM, the Game Boy emulator and the video player side by side; `desktop` suite with a scripted user and random requests. On Linux in a window; on OMG OS by hand, not in its suite yet |
+| First program and services of OMG OS | 2 | `init` suite on Linux: order, crashes, logs, nonsense requests; tried on OMG OS by hand | The kernel does not start it yet |
 | Web browser, JavaScript engine, TLS | 3 | 77 checks offline against reference vectors, 5,117 questions of Project Wycheproof, Node and Chromium. The cryptography has had no outside review; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets |
 | Video player (H.264, AAC, MP4) | 4 | Matches ffmpeg's checksums; 42 checks |
 | Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |

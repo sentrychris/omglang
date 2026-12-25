@@ -28,6 +28,11 @@ requests have the rest.
   frames, four keyboard layouts and a clipboard, in a window on Linux or
   driven by a script with no screen. The first part of a desktop made of
   programs ([ADR 4](docs/adr/0004-the-desktop-is-programs.md)).
+- The window server shows itself on a bare screen too, on OMG OS and
+  with Linux's `/dev/fb0`.
+- [`tools/init/`](tools/init/README.md): the first program of OMG OS,
+  which starts all others, and
+  [how the system is laid out](docs/adr/0005-layout-and-start.md).
 - [`tools/draw/`](tools/draw/README.md): one drawing library for every
   program with a window, with kerning, smooth shapes, shadows, pointers,
   and fonts that come with OMG (#147).

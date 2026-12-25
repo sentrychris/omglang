@@ -239,6 +239,20 @@ bin/omg --build tools/desktop/server/server.omg omg-desktop
   find what was forgotten; `protocol SEED ROUNDS` runs more of them.
 - Suite: `tests/run.sh desktop`.
 
+## The first program of OMG OS: `tools/init/`
+
+Process 1 and the `service` command
+([ADR 5](../adr/0005-layout-and-start.md),
+[its README](../../tools/init/README.md)). Runs on Linux with
+`--root DIR`, which is how the suite tries it: `tests/run.sh init`.
+
+- It must never end and never wait for one service, file or request:
+  the only place where it may sleep is the `tcp_poll` in `turn()`.
+- Time is `st.now`, which goes forwards only. `time_ms()` is for the
+  dates in the logs, because the clock may be set at any moment.
+- Something that has to run in the background on OMG OS gets a file in
+  `/usr/lib/services`, not a line of code in the kernel.
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
