@@ -1,0 +1,603 @@
+;;;omg
+
+# tools/folders/lib/tree.omg
+#
+# The files of another computer as tools/lib/fuse.omg wants them: numbers instead of paths,
+# what is known of them and for how long, and open files that are read ahead and written
+# behind, because each question takes its time on the way.
+#
+#     alloc t := tree.Tree(back, {uid: 1000, gid: 1000})
+#     alloc k := fuse.Kernel(from, to, t)
+#
+# `back` speaks with the other computer. Its procs know paths ("" is the folder itself,
+# "music/a.flac" something in it), and call `then(fault, value)` when there is an answer:
+#
+#     list(path, then)                  [about, ...], each with its `name`
+#     about(path, then)                 {kind, size, mode, atime, mtime, ctime}, times in ns
+#     open(path, how, then)             [handle, about or none]; how: {read, write, create, new, empty, mode}
+#     read(handle, at, n, then)         bytes, fewer than n only at the end of the file
+#     write(handle, at, bytes, then)
+#     sync(handle, then)
+#     close(handle, then)
+#     set(path, handle or none, {size, mode, atime, mtime}, then)     about
+#     make_dir(path, mode, then)        about
+#     make_link(path, target, then)     about
+#     link_of(path, then)               its text
+#     remove(path, then), remove_dir(path, then)
+#     rename(from, to, keep, then)      with `keep`, only when nothing has the new name
+#     space(then)                       {total, used, free, files, files_free}
+#
+# What others change over there is seen after KEEP ms. What a program has read of an open
+# file stays until somebody changes the file or it is opened again, as with NFS.
+
+import "../../lib/fuse.omg" as fuse
+
+alloc KEEP := 1000                      # ms: how long what is known of a file is believed
+alloc PIECE := 131072                   # of a file, when it is read ahead
+alloc AHEAD := 16                       # pieces that are asked for before anybody wants them
+alloc BEHIND := 4_194_304               # bytes that may wait to be written before a program waits
+alloc FLYING := 4                       # pieces on their way before small ones wait to be more
+alloc TRIES := 3                        # how often something is asked again that was changed meanwhile
+alloc UNKNOWN := 0xFFFFFFFF             # the number of a file in a list that has none yet
+alloc AT_ONCE := 500                    # names of a directory in one answer
+
+class Tree {
+    alloc trouble := none               # proc(text): something that should not happen
+
+    proc init(back, o) {
+        self.back := back
+        self.uid := o.uid
+        self.gid := o.gid
+        self.keep := has_key(o, "keep") ? o.keep : KEEP
+        self.root := node(1, none, "")
+        self.root.count := 1
+        self.nodes := {"1": self.root}
+        self.last := 1
+        self.files := {}                # open files by number
+        self.dirs := {}                 # and directories that are being read
+        self.opened := 0
+        self.sent := 0
+        self.room := none               # what `space` said, and until when that holds
+        self.room_until := 0
+    }
+
+    # --- numbers and names ---
+
+    proc _node(id) {
+        if not has_key(self.nodes, f"{id}") { raise(f"the kernel asks for file {id}, which is not there") }
+        return self.nodes[f"{id}"]
+    }
+    proc path(n) {
+        alloc parts := []
+        loop n.up != none {
+            append(parts, n.name)
+            n := n.up
+        }
+        alloc out := ""
+        for i in 0..length(parts) {
+            alloc p := parts[length(parts) - 1 - i]
+            out := out == "" ? p : out + "/" + p
+        }
+        return out
+    }
+    proc _in(d, name) {
+        alloc p := self.path(d)
+        return p == "" ? name : p + "/" + name
+    }
+    # A file or a directory above it that somebody has removed has no path any more.
+    proc _is_gone(n) {
+        loop n != none {
+            if n.gone { return true }
+            n := n.up
+        }
+        return false
+    }
+
+    # What the other side has said of `name` in the directory d.
+    proc _learn(d, name, a) {
+        alloc n := has_key(d.kids, name) ? d.kids[name] : none
+        if n != none and n.about != none and n.about.kind != a.kind {
+            self._cut(n)
+            n := none
+        }
+        if n == none {
+            self.last += 1
+            n := node(self.last, d, name)
+            self.nodes[f"{n.id}"] := n
+            d.kids[name] := n
+        }
+        self._update(n, a)
+        return n
+    }
+    # What is known of n now. While something is being written, we know better how large it is.
+    proc _update(n, a) {
+        alloc old := n.about
+        if old != none and a.kind == "file" {
+            if n.writing > 0 { a := {**a, size: old.size, mtime: old.mtime} } elif old.size != a.size or old.mtime != a.mtime { n.version += 1 }
+        }
+        n.about := a
+        n.until := clock_ms() + self.keep
+        return n
+    }
+    proc _knows(n) { return n.about != none and (clock_ms() < n.until or n.writing > 0) }
+
+    # n has lost its name.
+    proc _cut(n) {
+        n.gone := true
+        if n.up != none and has_key(n.up.kids, n.name) and n.up.kids[n.name].id == n.id { dict_delete(n.up.kids, n.name) }
+        return none
+    }
+    proc _drop(n) {
+        loop n.id != 1 and n.count <= 0 and n.open == 0 and length(n.kids) == 0 and has_key(self.nodes, f"{n.id}") {
+            dict_delete(self.nodes, f"{n.id}")
+            alloc up := n.up
+            if not n.gone { self._cut(n) }
+            n := up
+        }
+        return none
+    }
+    proc forget(id, times) {
+        if not has_key(self.nodes, f"{id}") { return none }
+        alloc n := self.nodes[f"{id}"]
+        n.count -= times
+        return self._drop(n)
+    }
+
+    proc _facts(n) {
+        alloc a := n.about
+        return {id: n.id, kind: a.kind, size: a.size, mode: a.mode, uid: self.uid, gid: self.gid, links: n.gone ? 0 : 1,
+            atime: a.atime, mtime: a.mtime, ctime: a.ctime, keep: self.keep}
+    }
+
+    # --- looking ---
+
+    proc look(id, name, then) { return self._look(self._node(id), name, TRIES, then) }
+    proc _look(d, name, tries, then) {
+        if self._is_gone(d) { return then(fuse.ENOENT, none) }
+        alloc now := clock_ms()
+        if now < d.seen_until {
+            if not has_key(d.seen, name) { return then(fuse.ENOENT, {keep: self.keep}) }
+            if not has_key(d.kids, name) or not self._knows(d.kids[name]) {
+                alloc n := self._learn(d, name, d.seen[name])
+                n.until := d.seen_until
+            }
+        }
+        if has_key(d.kids, name) and self._knows(d.kids[name]) {
+            alloc n := d.kids[name]
+            n.count += 1
+            return then(0, self._facts(n))
+        }
+        alloc [p, turn] := [self._in(d, name), d.turn]
+        return self.back.about(p, proc(fault, a) {
+            if tries > 0 and (d.turn != turn or self._in(d, name) != p) { return self._look(d, name, tries - 1, then) }
+            if fault == fuse.ENOENT {
+                if has_key(d.kids, name) { self._cut(d.kids[name]) }
+                return then(fault, {keep: self.keep})
+            }
+            return self._entry(fault, d, name, a, then)
+        })
+    }
+    # A file that the kernel gets to know: it will say when it has forgotten it.
+    proc _entry(fault, d, name, a, then) {
+        if fault != 0 { return then(fault, none) }
+        alloc n := self._learn(d, name, a)
+        n.count += 1
+        return then(0, self._facts(n))
+    }
+
+    proc about(id, handle, then) {
+        alloc n := self._node(id)
+        if self._knows(n) { return then(0, self._facts(n)) }
+        if self._is_gone(n) { return n.about != none and n.open > 0 ? then(0, self._facts(n)) : then(fuse.ENOENT, none) }
+        return self._ask(n, TRIES, then)
+    }
+    # What is said of n while it is being changed may be about how it was: then again.
+    proc _ask(n, tries, then) {
+        alloc [p, turn] := [self.path(n), n.turn]
+        return self.back.about(p, proc(fault, a) {
+            if tries > 0 and not self._is_gone(n) and (n.turn != turn or self.path(n) != p) { return self._ask(n, tries - 1, then) }
+            return self._now(n, then)(fault, a)
+        })
+    }
+    # For an answer that says what is known of n.
+    proc _now(n, then) {
+        return proc(fault, a) {
+            if fault == fuse.ENOENT and n.id != 1 { self._cut(n) }
+            if fault != 0 { return then(fault, none) }
+            if n.about != none and n.about.kind != a.kind {
+                # something else has its name now
+                if n.id != 1 { self._cut(n) }
+                return then(fuse.ESTALE, none)
+            }
+            return then(0, self._facts(self._update(n, a)))
+        }
+    }
+
+    proc link_of(id, then) {
+        alloc n := self._node(id)
+        return self._is_gone(n) ? then(fuse.ENOENT, none) : self.back.link_of(self.path(n), then)
+    }
+
+    proc space(then) {
+        if self.room != none and clock_ms() < self.room_until { return then(0, self.room) }
+        return self.back.space(proc(fault, s) {
+            if fault == 0 {
+                self.room := s
+                self.room_until := clock_ms() + 2 * self.keep
+            }
+            return then(fault, s)
+        })
+    }
+
+    # --- directories ---
+
+    proc open_dir(id, then) {
+        alloc d := self._node(id)
+        if self._is_gone(d) { return then(fuse.ENOENT, none) }
+        alloc turn := d.turn
+        return self.back.list(self.path(d), proc(fault, list) {
+            if fault != 0 { return then(fault, none) }
+            # A list takes a while. If something was made or removed meanwhile, nobody knows
+            # whether it is in there: good enough to be shown, but not to be believed later.
+            if d.turn == turn and d.busy == 0 {
+                d.seen := {}
+                for a in list { d.seen[a.name] := a }
+                d.seen_until := clock_ms() + self.keep
+                # those that others have removed
+                for name in dict_keys(d.kids) { if not has_key(d.seen, name) and d.kids[name].writing == 0 { self._cut(d.kids[name]) } }
+            }
+            self.opened += 1
+            alloc up := d.up == none ? 1 : d.up.id
+            self.dirs[f"{self.opened}"] := [[".", d.id, "dir"], ["..", up, "dir"], *[[a.name, has_key(d.kids, a.name) ? d.kids[a.name].id : UNKNOWN, a.kind] for a in list]]
+            return then(0, self.opened)
+        })
+    }
+    proc names(id, handle, at, then) {
+        if not has_key(self.dirs, f"{handle}") { return then(fuse.EBADF, none) }
+        alloc list := self.dirs[f"{handle}"]
+        return then(0, at >= length(list) ? [] : list[at:at + AT_ONCE])
+    }
+    proc release_dir(id, handle, then) {
+        if has_key(self.dirs, f"{handle}") { dict_delete(self.dirs, f"{handle}") }
+        return then(0, none)
+    }
+    # Something in d is about to change, and has (or has not: that is known by asking).
+    proc _change(d) {
+        d.turn += 1
+        d.busy += 1
+        return none
+    }
+    proc _changed(d) {
+        d.turn += 1
+        d.busy -= 1
+        d.seen_until := 0
+        _older(d)
+        d.until := 0
+        self.room_until := 0
+        return none
+    }
+
+    # --- changes of names ---
+
+    proc _make(id, name, then, act) {
+        alloc d := self._node(id)
+        if self._is_gone(d) { return then(fuse.ENOENT, none) }
+        self._change(d)
+        return act(self._in(d, name), proc(fault, a) {
+            self._changed(d)
+            if fault == 0 and has_key(d.kids, name) { self._cut(d.kids[name]) }
+            return self._entry(fault, d, name, a, then)
+        })
+    }
+    proc make_dir(id, name, mode, then) { return self._make(id, name, then, proc(p, done) { return self.back.make_dir(p, mode, done) }) }
+    proc make_link(id, name, target, then) { return self._make(id, name, then, proc(p, done) { return self.back.make_link(p, target, done) }) }
+
+    proc _take_away(id, name, then, act) {
+        alloc d := self._node(id)
+        if self._is_gone(d) { return then(fuse.ENOENT, none) }
+        self._change(d)
+        return act(self._in(d, name), proc(fault, v) {
+            self._changed(d)
+            if fault == 0 and has_key(d.kids, name) { self._cut(d.kids[name]) }
+            return then(fault, none)
+        })
+    }
+    proc remove(id, name, then) { return self._take_away(id, name, then, proc(p, done) { return self.back.remove(p, done) }) }
+    proc remove_dir(id, name, then) { return self._take_away(id, name, then, proc(p, done) { return self.back.remove_dir(p, done) }) }
+
+    proc rename(id, name, to_id, to_name, keep, then) {
+        alloc [d, to] := [self._node(id), self._node(to_id)]
+        if self._is_gone(d) or self._is_gone(to) { return then(fuse.ENOENT, none) }
+        self._change(d)
+        self._change(to)
+        return self.back.rename(self._in(d, name), self._in(to, to_name), keep, proc(fault, v) {
+            self._changed(d)
+            self._changed(to)
+            if fault != 0 { return then(fault, none) }
+            if has_key(to.kids, to_name) and not (to.id == d.id and to_name == name) { self._cut(to.kids[to_name]) }
+            if has_key(d.kids, name) {
+                alloc n := d.kids[name]
+                dict_delete(d.kids, name)
+                n.up := to
+                n.name := to_name
+                n.until := 0
+                n.turn += 1
+                to.kids[to_name] := n
+            }
+            return then(0, none)
+        })
+    }
+
+    # --- open files ---
+
+    proc _file(handle) {
+        if not has_key(self.files, f"{handle}") { raise(f"the kernel asks for open file {handle}, which is not there") }
+        return self.files[f"{handle}"]
+    }
+    proc _keep_open(n, h, how) {
+        self.opened += 1
+        n.open += 1
+        self.files[f"{self.opened}"] := {node: n, h: h, how: how, writing: 0, fault: 0, gather: none, flying: 0,
+            next: 0, ahead: 0, pieces: {}, version: n.version}
+        return self.opened
+    }
+
+    proc open(id, flags, then) {
+        alloc n := self._node(id)
+        if self._is_gone(n) { return then(fuse.ENOENT, none) }
+        if n.about != none and has_key(n.about, "odd") { return then(fuse.EOPNOTSUPP, none) }
+        alloc how := _how(flags)
+        # what has been written under another handle comes first
+        return self._when_written(n, proc() {
+            return self.back.open(self.path(n), how, proc(fault, v) {
+                if fault != 0 { return then(fault, none) }
+                if how.empty {
+                    n.version += 1
+                    n.turn += 1
+                    if n.about != none { n.about := {**n.about, size: 0} }
+                    n.until := 0
+                    _older(n)
+                }
+                if v[1] != none { self._update(n, v[1]) }
+                return then(0, self._keep_open(n, v[0], how))
+            })
+        })
+    }
+    proc create(id, name, flags, mode, then) {
+        alloc d := self._node(id)
+        if self._is_gone(d) { return then(fuse.ENOENT, none) }
+        alloc how := {**_how(flags), create: true, mode: mode}
+        alloc p := self._in(d, name)
+        self._change(d)
+        return self.back.open(p, how, proc(fault, v) {
+            self._changed(d)
+            if fault != 0 { return then(fault, none) }
+            proc known(fault, a) {
+                if fault != 0 {
+                    self.back.close(v[0], proc(f, x) { return none })
+                    return then(fault, none)
+                }
+                alloc n := self._learn(d, name, a)
+                n.count += 1
+                return then(0, [self._facts(n), self._keep_open(n, v[0], how)])
+            }
+            return v[1] != none ? known(0, v[1]) : self.back.about(p, known)
+        })
+    }
+
+    proc release(id, handle, then) {
+        alloc f := self._file(handle)
+        dict_delete(self.files, f"{handle}")
+        # nobody waits for that, and what went wrong `flush` has said
+        then(0, none)
+        return self._when_done(f, proc() {
+            f.node.open -= 1
+            self._drop(f.node)
+            return self.back.close(f.h, proc(fault, v) { return none })
+        })
+    }
+
+    # --- reading ---
+
+    proc read(id, handle, at, n, then) {
+        alloc f := self._file(handle)
+        if not f.how.read { return then(fuse.EBADF, none) }
+        return self._when_written(f.node, proc() {
+            if f.version != f.node.version {
+                f.version := f.node.version
+                f.pieces := {}
+            }
+            # Whoever reads on from where the last one ended will want what follows.
+            f.ahead := at != f.next ? 0 : f.ahead == 0 ? 1 : f.ahead * 2 > AHEAD ? AHEAD : f.ahead * 2
+            f.next := at + n
+            if f.ahead == 0 and n < PIECE and not has_key(f.pieces, f"{at // PIECE}") { return self.back.read(f.h, at, n, then) }
+            return self._read_pieces(f, at, n, then)
+        })
+    }
+    proc _read_pieces(f, at, n, then) {
+        alloc first := at // PIECE
+        alloc last := (at + n - 1) // PIECE
+        for k in dict_keys(f.pieces) { if int(k) < first or int(k) > last + AHEAD { dict_delete(f.pieces, k) } }
+        alloc list := [self._piece(f, k) for k in first..=last]
+        # not beyond what is known to be the end
+        for k in 1..=f.ahead { if (last + k) * PIECE < f.node.about.size { self._piece(f, last + k) } }
+        alloc left := [length(list)]
+        proc one() {
+            left[0] -= 1
+            if left[0] > 0 { return none }
+            alloc parts := []
+            for i, p in list {
+                if p.fault != 0 {
+                    # the next one who wants it asks again
+                    dict_delete(f.pieces, f"{first + i}")
+                    return then(p.fault, none)
+                }
+                alloc from := i == 0 ? at - first * PIECE : 0
+                alloc to := i == length(list) - 1 ? at + n - last * PIECE : PIECE
+                if from == 0 and to >= length(p.b) { append(parts, p.b) } elif from < length(p.b) { append(parts, p.b[from:to]) }
+                if length(p.b) < PIECE { break }
+            }
+            return then(0, length(parts) == 1 ? parts[0] : _joined(parts))
+        }
+        for p in list { if p.b != none or p.fault != 0 { one() } else { append(p.waits, one) } }
+        return none
+    }
+    proc _piece(f, k) {
+        if has_key(f.pieces, f"{k}") { return f.pieces[f"{k}"] }
+        alloc p := {b: none, fault: 0, waits: []}
+        f.pieces[f"{k}"] := p
+        self.back.read(f.h, k * PIECE, PIECE, proc(fault, b) {
+            p.fault := fault
+            p.b := fault == 0 ? b : none
+            alloc waits := p.waits
+            p.waits := []
+            for w in waits { w() }
+            return none
+        })
+        return p
+    }
+
+    # --- writing ---
+
+    # A program goes on when its bytes are on their way. What goes wrong it hears with the
+    # next write, from fsync or when it closes the file.
+    proc write(id, handle, at, b, then) {
+        alloc f := self._file(handle)
+        if not f.how.write { return then(fuse.EBADF, none) }
+        if f.fault != 0 { return then(_taken(f), none) }
+        alloc n := f.node
+        alloc end := at + length(b)
+        # Two pieces that are on their way at once may arrive in any order.
+        if _overlaps(n, at, end) { return self._when_written(n, proc() { return self.write(id, handle, at, b, then) }) }
+        n.version += 1
+        n.turn += 1
+        n.writing += length(b)
+        f.writing += length(b)
+        _older(n)
+        alloc now := time_ms() * 1_000_000
+        if n.about != none { n.about := {**n.about, size: end > n.about.size ? end : n.about.size, mtime: now, ctime: now} }
+        # Many small ones, one after the other, travel as one.
+        if f.gather != none and (f.gather.end != at or end - f.gather.at > PIECE) { self._send(f) }
+        if f.gather == none {
+            self.sent += 1
+            f.gather := {id: f"{self.sent}", at: at, end: at, parts: [], waits: []}
+        }
+        append(f.gather.parts, b)
+        f.gather.end := end
+        n.on_way[f.gather.id] := [f.gather.at, end]
+        if end > n.reach { n.reach := end }
+        if n.writing > BEHIND { append(f.gather.waits, then) } else { then(0, none) }
+        if f.flying < FLYING or f.gather.end - f.gather.at >= PIECE { self._send(f) }
+        return none
+    }
+    proc _send(f) {
+        alloc [g, n] := [f.gather, f.node]
+        f.gather := none
+        f.flying += 1
+        return self.back.write(f.h, g.at, length(g.parts) == 1 ? g.parts[0] : _joined(g.parts), proc(fault, v) {
+            f.flying -= 1
+            f.writing -= g.end - g.at
+            n.writing -= g.end - g.at
+            n.version += 1
+            n.turn += 1
+            dict_delete(n.on_way, g.id)
+            if fault != 0 and f.fault == 0 { f.fault := fault }
+            if f.gather != none and f.flying < FLYING { self._send(f) }
+            for t in g.waits { t(f.fault != 0 ? _taken(f) : 0, none) }
+            if n.writing == 0 {
+                n.reach := 0
+                # how the other side has it is asked again
+                n.until := 0
+                _older(n)
+                alloc after := n.after
+                n.after := []
+                for w in after { w() }
+            }
+            return none
+        })
+    }
+    # Calls `go` when nothing waits to be written into the file.
+    proc _when_written(n, go) {
+        if n.writing == 0 { return go() }
+        append(n.after, proc() { return self._when_written(n, go) })
+        return none
+    }
+    proc _when_done(f, go) { return f.writing == 0 ? go() : self._when_written(f.node, go) }
+
+    proc flush(id, handle, then) {
+        alloc f := self._file(handle)
+        return self._when_done(f, proc() { return then(_taken(f), none) })
+    }
+    proc sync(id, handle, then) {
+        alloc f := self._file(handle)
+        return self._when_done(f, proc() { return f.fault != 0 ? then(_taken(f), none) : self.back.sync(f.h, then) })
+    }
+
+    # --- the rest ---
+
+    proc set(id, handle, want, then) {
+        alloc n := self._node(id)
+        # Everything belongs to whoever has mounted this, and nobody else.
+        if has_key(want, "uid") and want.uid != self.uid or has_key(want, "gid") and want.gid != self.gid { return then(fuse.EPERM, none) }
+        alloc real := {}
+        for k in ["size", "mode", "atime", "mtime"] { if has_key(want, k) { real[k] := want[k] == "now" ? time_ms() * 1_000_000 : want[k] } }
+        if length(real) == 0 { return self.about(id, handle, then) }
+        alloc f := handle == none ? none : self._file(handle)
+        if self._is_gone(n) and f == none { return then(fuse.ENOENT, none) }
+        return self._when_written(n, proc() {
+            n.turn += 1
+            return self.back.set(self.path(n), f == none ? none : f.h, real, proc(fault, a) {
+                n.version += 1
+                n.turn += 1
+                n.until := 0
+                _older(n)
+                self.room_until := 0
+                return self._now(n, then)(fault, a)
+            })
+        })
+    }
+}
+
+proc node(id, up, name) {
+    return {id: id, up: up, name: name, kids: {}, count: 0, open: 0, gone: false,
+        about: none, until: 0,          # what is known of it, and how long that is believed
+        seen: {}, seen_until: 0,        # of a directory: what was in it
+        version: 0,                     # grows when what is in it may be something else
+        turn: 0, busy: 0,               # grows with each change made here; of a directory: how many are being made
+        writing: 0, after: [],          # bytes on their way, and who waits for them
+        on_way: {}, reach: 0}           # where they belong, and where the last of them ends
+}
+
+proc _overlaps(n, at, end) {
+    if at >= n.reach { return false }
+    for id, w in n.on_way { if at < w[1] and w[0] < end { return true } }
+    return false
+}
+
+# What the list of its directory says about n is not true any more.
+proc _older(n) {
+    if n.up != none { n.up.seen_until := 0 }
+    return none
+}
+
+proc _how(flags) {
+    alloc way := flags & 3
+    return {read: way != fuse.O_WRITE, write: way != 0, create: false, new: flags & fuse.O_NEW != 0, empty: flags & fuse.O_EMPTY != 0, mode: 0o600}
+}
+# An error is told once.
+proc _taken(f) {
+    alloc fault := f.fault
+    f.fault := 0
+    return fault
+}
+proc _joined(parts) {
+    alloc size := 0
+    for p in parts { size += length(p) }
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for p in parts {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return out
+}
