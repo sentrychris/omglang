@@ -341,6 +341,10 @@ cp "$OSB_W/zero.img" "$OSB_W/empty2.img"
 (osb_try sata-card "an empty IDE disk, ours on a SATA card" - "${osb_full[@]}" -device ahci,id=card \
     -drive "if=ide,format=raw,snapshot=off,file=$OSB_W/empty2.img" \
     -drive "if=none,id=os,format=raw,file=$osb_img" -device ide-hd,drive=os,bus=card.2,bootindex=0) &
+(osb_try sata-far "a SATA card behind a bridge on a high PCI bus" - -M q35 "${osb_full[@]}" \
+    -device pxb-pcie,bus_nr=128,id=pxb,bus=pcie.0 -device pcie-root-port,bus=pxb,id=rp1,chassis=1 \
+    -device ahci,bus=rp1,id=card \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device ide-hd,drive=os,bus=card.0,bootindex=0) &
 wait
 osb_check sata-ports
 assert_contains "and it is the one that is used" "SATA port 3, QEMU HARDDISK, 16 MiB, has the files" \
@@ -348,6 +352,7 @@ assert_contains "and it is the one that is used" "SATA port 3, QEMU HARDDISK, 16
 osb_check sata-card
 assert_contains "and it is the one that is used" "SATA port 2, QEMU HARDDISK, 16 MiB, has the files" \
     "$(cat "$OSB_W/sata-card.log")"
+osb_check sata-far
 cmp -s "$OSB_W/zero.img" "$OSB_W/empty1.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty2.img"
 assert_eq "nothing was written to the empty disks" "0" "$?"
 
