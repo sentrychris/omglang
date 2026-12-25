@@ -1063,6 +1063,90 @@ true 0 true
 true
 3240"
 
+cat > "$TMPDIR_TEST/ffi_cb_loops.omg" <<'EOF'
+;;;omg
+# C calls back into OMG from the middle of a loop. Both the loop and the
+# procedure called have several numbers of each kind in use, as many as a
+# back end has registers for, and C has its own.
+proc inner(x) {
+    alloc a := 1
+    alloc b := 2
+    alloc c := 3
+    alloc d := 4
+    alloc f := 0.5
+    alloc g := 1.5
+    alloc h := 2.5
+    alloc k := 0
+    loop k < 20 {
+        a := (a * 3 + b) % 1009
+        b := (b + c * k) % 1013
+        c := (c ^ d) + 1
+        d := (d + a) & 1023
+        f := f * 0.75 + g
+        g := g * 0.5 + h * 0.125
+        h := h - f * 0.0625
+        k := k + 1
+    }
+    return a + b + c + d + x + round((f + g + h) * 1000.0)
+}
+
+proc outer(cb, n) {
+    alloc a := 1
+    alloc b := 2
+    alloc c := 3
+    alloc d := 4
+    alloc f := 0.5
+    alloc g := 1.5
+    alloc h := 2.5
+    alloc sum := 0
+    alloc i := 0
+    loop i < n {
+        a := (a * 5 + b) % 10007
+        b := (b + c * i) % 10009
+        f := f * 0.5 + g
+        sum := sum + ffi_call(cb, "i64:i64", [i * a])
+        c := (c ^ d) + 1
+        d := (d + a) & 65535
+        g := g * 0.25 + h
+        h := h - f * 0.125
+        i := i + 1
+    }
+    return [a, b, c, d, sum, f, g, h]
+}
+
+proc plain(n) {
+    alloc a := 1
+    alloc b := 2
+    alloc c := 3
+    alloc d := 4
+    alloc f := 0.5
+    alloc g := 1.5
+    alloc h := 2.5
+    alloc sum := 0
+    for i in 0..n {
+        a := (a * 5 + b) % 10007
+        b := (b + c * i) % 10009
+        f := f * 0.5 + g
+        sum := sum + inner(i * a)
+        c := (c ^ d) + 1
+        d := (d + a) & 65535
+        g := g * 0.25 + h
+        h := h - f * 0.125
+    }
+    return [a, b, c, d, sum, f, g, h]
+}
+
+alloc cb := ffi_callback("i64:i64", inner)
+emit outer(cb, 200) == plain(200)
+emit outer(cb, 200)[0:5]
+ffi_callback_free(cb)
+EOF
+
+ffi_assert_native_paths "numbers in use in a loop survive a callback from C" \
+    "$TMPDIR_TEST/ffi_cb_loops.omg" \
+    "true
+[337, 4826, 23079, 36941, 96432449]"
+
 section "FFI: real C qsort() with OMG capturing closure comparator"
 
 cat > "$TMPDIR_TEST/ffi_cb_qsort.omg" <<'EOF'
