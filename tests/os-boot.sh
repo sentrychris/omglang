@@ -543,6 +543,9 @@ osb_storm() {
     osb_wait '^\[OMG-OS\] Desktop ready'
     osb_type "ustorm 1 2"
     osb_wait '^\[TERM\] storm over$'
+    # The queue for packets to the machine itself is made for the first of them and stays.
+    osb_type "ping 127.0.0.1 1"
+    osb_wait '^\[TERM\] 1 sent, 1 answered'
     sleep 1
     osb_type "mem"
     osb_wait '^\[TERM\] Kernel Heap'
