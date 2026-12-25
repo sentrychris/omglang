@@ -17,20 +17,29 @@ alloc PA_DISK          := 0
 alloc PA_NR            := 8               # from 1, as Linux counts; 0 = the whole disk
 alloc PA_LBA           := 16
 alloc PA_SECTORS       := 24
-alloc PA_EFI           := 32              # the one that UEFI starts from
+alloc PA_ROLE          := 32              # ROLE_*, what the table says that it is for
 alloc PA_HAS           := 40              # PART_*, what is in it
 alloc PA_BITS          := 48              # of a FAT
 alloc PA_LABEL         := 56              # 11 characters and a NUL
-alloc PA_SIZE          := 72
+alloc PA_GUID          := 72              # its own, 16 bytes; 0 in an MBR
+alloc PA_SIZE          := 88
 alloc PART_MAX         := 64              # of one disk
 
 alloc PART_OTHER       := 0
 alloc PART_OMGFS       := 1
 alloc PART_FAT         := 2
 
+alloc ROLE_EFI         := 1               # what UEFI starts from
+alloc ROLE_BIOS        := 2               # and a BIOS: stage 2 and the kernel
+alloc ROLE_OMGOS       := 3               # the files of an OMG OS
+
 alloc GPT_MAGIC        := 0x5452415020494645             # "EFI PART"
 alloc GPT_EFI_LO       := 0x11D2F81FC12A7328             # its type, as 16 bytes
 alloc GPT_EFI_HI       := 0x3BC93EC9A0004BBA
+alloc GPT_BIOS_LO      := 0x6E6F644921686148
+alloc GPT_BIOS_HI      := 0x4946456465654E74
+alloc GPT_OMGOS_LO     := 0x4D17C765EDA1483A             # eda1483a-c765-4d17-a9d8-7f614e070f28
+alloc GPT_OMGOS_HI     := 0x280F074E617FD8A9
 alloc GPT_ARRAY_MAX    := 128             # sectors
 
 # Fill `rows` with the partitions of disk d, in the order of its table. Returns
@@ -84,7 +93,7 @@ proc part_has_table(b) {
     return n != 0
 }
 
-proc part_add(rows, n, d, nr, lba, sectors, efi) {
+proc part_add(rows, n, d, nr, lba, sectors, role) {
     if n >= PART_MAX or sectors <= 0 or lba < 0 or lba >= disk_room(d) {
         return n
     }
@@ -97,8 +106,22 @@ proc part_add(rows, n, d, nr, lba, sectors, efi) {
     __poke64(r + PA_NR, nr)
     __poke64(r + PA_LBA, lba)
     __poke64(r + PA_SECTORS, sectors)
-    __poke64(r + PA_EFI, efi)
+    __poke64(r + PA_ROLE, role)
     return n + 1
+}
+
+proc part_mbr_role(type) {
+    if type == 0xEF { return ROLE_EFI }
+    return 0
+}
+
+proc part_gpt_role(e) {
+    alloc lo := __peek64(e)
+    alloc hi := __peek64(e + 8)
+    if lo == GPT_EFI_LO and hi == GPT_EFI_HI { return ROLE_EFI }
+    if lo == GPT_BIOS_LO and hi == GPT_BIOS_HI { return ROLE_BIOS }
+    if lo == GPT_OMGOS_LO and hi == GPT_OMGOS_HI { return ROLE_OMGOS }
+    return 0
 }
 
 proc part_mbr(d, rows, b) {
@@ -118,7 +141,7 @@ proc part_mbr(d, rows, b) {
             if outer == 0 { outer := lba }
             continue
         }
-        n := part_add(rows, n, d, i, lba, sectors, type == 0xEF)
+        n := part_add(rows, n, d, i, lba, sectors, part_mbr_role(type))
     }
     # The logical ones: each has a sector like this one, with where it is and
     # where the next of these sectors is.
@@ -132,7 +155,7 @@ proc part_mbr(d, rows, b) {
             break
         }
         if __peek8(b + 450) != 0 and __peek32(b + 454) != 0 {
-            n := part_add(rows, n, d, nr, at + __peek32(b + 454), __peek32(b + 458), __peek8(b + 450) == 0xEF)
+            n := part_add(rows, n, d, nr, at + __peek32(b + 454), __peek32(b + 458), part_mbr_role(__peek8(b + 450)))
         }
         nr += 1
         alloc next := __peek32(b + 470)
@@ -197,7 +220,9 @@ proc part_gpt_at(d, rows, b, lba) {
                 alloc first := __peek64(e + 32)
                 alloc last := __peek64(e + 40)
                 if (__peek64(e) | __peek64(e + 8)) != 0 and first > 0 and last >= first {
-                    n := part_add(rows, n, d, i + 1, first, last - first + 1, __peek64(e) == GPT_EFI_LO and __peek64(e + 8) == GPT_EFI_HI)
+                    alloc more := part_add(rows, n, d, i + 1, first, last - first + 1, part_gpt_role(e))
+                    if more > n { __memcpy(rows + n * PA_SIZE + PA_GUID, e + 16, 16) }
+                    n := more
                 }
                 i += 1
             }
@@ -315,7 +340,8 @@ proc part_describe(r, buf, max) {
         cstr_cat_omg(buf, ", FAT", max)
         fmt_dec(buf + cstr_len(buf), __peek64(r + PA_BITS))
     }
-    if __peek64(r + PA_EFI) != 0 { cstr_cat_omg(buf, ", for UEFI", max) }
+    if __peek64(r + PA_ROLE) == ROLE_EFI { cstr_cat_omg(buf, ", for UEFI", max) }
+    if __peek64(r + PA_ROLE) == ROLE_BIOS { cstr_cat_omg(buf, ", for a BIOS", max) }
     alloc at := cstr_len(buf)
     cstr_cat_omg(buf, ", ", max)
     if mount_label(r + PA_LABEL, buf + at + 2, max - at - 2) == 0 { __poke8(buf + at, 0) }
@@ -652,7 +678,8 @@ proc mount_new_disks(say) {
         loop k < n {
             alloc r := rows + k * PA_SIZE
             k += 1
-            if __peek64(r + PA_HAS) == PART_OTHER or __peek64(r + PA_EFI) != 0 {
+            alloc role := __peek64(r + PA_ROLE)
+            if __peek64(r + PA_HAS) == PART_OTHER or role == ROLE_EFI or role == ROLE_BIOS {
                 continue
             }
             alloc node := mount_part(r, mount_media(), 0)

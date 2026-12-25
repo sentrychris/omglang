@@ -4,12 +4,18 @@
 #
 # OMGFS 2 from the outside: make, read, change and check the filesystem in a
 # disk image. The kernel's side, and the description of the format, is
-# kernel/fs.omg. build_os.omg uses this to fill a new image, and image.omg is
-# the command for existing ones.
+# kernel/fs.omg. build_os.omg uses this to fill a new image, image.omg is the
+# command for existing ones, and install/ fills a real disk with it.
 #
-# A volume works on an image that is in memory as a whole. Changes keep the
-# rules of the kernel: nothing in use is written over, and commit() switches to
-# the other copy of the table.
+# What a volume is on is either an image that is in memory as a whole (bytes), or
+# anything with these three, for example an open file:
+#
+#   size              in bytes
+#   read(at, n)       n bytes from there
+#   write(at, bytes)
+#
+# Changes keep the rules of the kernel: nothing in use is written over, and
+# commit() switches to the other copy of the table.
 
 alloc BLOCK := 4096
 alloc TABLE_MAX := 1000                 # blocks
@@ -17,6 +23,7 @@ alloc ENT_SIZE := 128
 alloc ENT_PER_BLOCK := 32
 alloc NAME_MAX := 63
 alloc LIST_MAX := 510                   # extents in a list block
+alloc PIECE := 1_048_576                # bytes of a file in memory at once
 alloc FREE := 0
 alloc FILE := 1
 alloc DIR := 2
@@ -66,6 +73,14 @@ proc put32(buf, at, value) {
     return none
 }
 
+# Numbers from 0 to 255 into the bytes from `at` on.
+proc put_bytes(buf, at, values) {
+    for i, v in values {
+        buf[at + i] := v
+    }
+    return none
+}
+
 proc get64(buf, at) {
     return get32(buf, at) | (get32(buf, at + 4) << 32)
 }
@@ -95,46 +110,66 @@ proc reason(err) {
 
 # === Volumes ================================================================
 
-proc _volume(img, off, blocks, table) {
+# An image in memory as a disk.
+proc in_memory(img) {
     return {
-        img: img,
-        off: off,                       # where block 0 is in the image
+        size: length(img),
+        read: proc(at, n) { return img[at:at + n] },
+        write: proc(at, bytes) { bytes_copy(bytes, 0, img, at, length(bytes)) },
+    }
+}
+
+proc _volume(disk, off, blocks, table) {
+    return {
+        disk: disk,
+        off: off,                       # where block 0 is on it
         blocks: blocks,
         table: table,                   # blocks in one copy of the table
         entries: table * ENT_PER_BLOCK,
         data: 3 + 2 * table,            # the first block for files
         ents: bytes_repeat(0, table * BLOCK),
-        used: bytes_repeat(0, blocks),  # 1 for every block in use
+        used: bytes_repeat(0, 3 + 2 * table), # 1 for every block in use; what is behind it is free
+        names: none,                    # DIRECTORY/NAME -> entry: _names
         serial: 0,
         older: false,                   # the disk had a newer state, now damaged
         active: 0,
         hint: 3 + 2 * table,
+        fresh: 1,                       # no entry before this one is free
     }
+}
+
+proc _read(v, block, count) {
+    return v.disk.read(_at(v, block), count * BLOCK)
+}
+
+proc _write(v, block, bytes) {
+    v.disk.write(_at(v, block), bytes)
+    return none
 }
 
 proc _at(v, block) {
     return v.off + block * BLOCK
 }
 
-# Make an empty filesystem of `blocks` blocks in the image, at byte `off`.
-proc format(img, off, blocks, mtime) {
+# Make an empty filesystem of `blocks` blocks, at byte `off` of `where`.
+proc format(where, off, blocks, mtime) {
     alloc table := blocks // 128
     if table < 1 { table := 1 }
     if table > TABLE_MAX { table := TABLE_MAX }
     if blocks < 4 + 2 * table {
         panic("omgfs: too small for a filesystem")
     }
-    alloc v := _volume(img, off, blocks, table)
-    bytes_copy(bytes_repeat(0, v.data * BLOCK), 0, img, off, v.data * BLOCK)
-    _put_text(img, off, "OMGFS02")
-    put32(img, off + 8, 2)
-    put32(img, off + 12, BLOCK)
-    put32(img, off + 16, blocks)
-    put32(img, off + 20, table)
-    put32(img, off + 508, crc32(img, off, 508))
-    for b in 0..v.data {
-        v.used[b] := 1
-    }
+    alloc v := _volume(type_of(where) == 5 ? in_memory(where) : where, off, blocks, table)
+    _write(v, 0, bytes_repeat(0, v.data * BLOCK))
+    alloc sb := bytes_repeat(0, BLOCK)
+    _put_text(sb, 0, "OMGFS02")
+    put32(sb, 8, 2)
+    put32(sb, 12, BLOCK)
+    put32(sb, 16, blocks)
+    put32(sb, 20, table)
+    put32(sb, 508, crc32(sb, 0, 508))
+    _write(v, 0, sb)
+    _use(v, 0, v.data)
     put32(v.ents, 0, DIR)
     put64(v.ents, 16, mtime)
     put32(v.ents, 24, 0o755)
@@ -144,21 +179,26 @@ proc format(img, off, blocks, mtime) {
     return v
 }
 
-# The filesystem at byte `off` of the image. An error when there is none,
-# or none that is whole.
-proc open(img, off) {
-    if length(img) < off + BLOCK or _text_at(img, off, 7) != "OMGFS02" or img[off + 7] != 0 {
+# The filesystem at byte `off` of `where`. An error when there is none, or none
+# that is whole.
+proc open(where, off) {
+    alloc disk := type_of(where) == 5 ? in_memory(where) : where
+    if disk.size < off + BLOCK {
         panic("there is no OMGFS 2 filesystem here")
     }
-    if get32(img, off + 508) != crc32(img, off, 508) or get32(img, off + 8) != 2 or get32(img, off + 12) != BLOCK {
+    alloc sb := disk.read(off, BLOCK)
+    if sb[:8] != string_bytes("OMGFS02") + [0] {
+        panic("there is no OMGFS 2 filesystem here")
+    }
+    if get32(sb, 508) != crc32(sb, 0, 508) or get32(sb, 8) != 2 or get32(sb, 12) != BLOCK {
         panic("the superblock is damaged")
     }
-    alloc blocks := get32(img, off + 16)
-    alloc table := get32(img, off + 20)
-    if table < 1 or table > TABLE_MAX or blocks < 4 + 2 * table or off + blocks * BLOCK > length(img) {
+    alloc blocks := get32(sb, 16)
+    alloc table := get32(sb, 20)
+    if table < 1 or table > TABLE_MAX or blocks < 4 + 2 * table or off + blocks * BLOCK > disk.size {
         panic("the superblock makes no sense")
     }
-    alloc v := _volume(img, off, blocks, table)
+    alloc v := _volume(disk, off, blocks, table)
     alloc serials := [_copy_serial(v, 0), _copy_serial(v, 1)]
     v.active := 0
     if serials[1] > serials[0] { v.active := 1 }
@@ -169,31 +209,30 @@ proc open(img, off) {
     # A header is written last. If one is whole and its table is not, that is
     # damage and not a power cut.
     v.older := _header_serial(v, 1 - v.active) > v.serial
-    bytes_copy(img, _at(v, 3 + v.active * table), v.ents, 0, table * BLOCK)
+    v.ents := _read(v, 3 + v.active * table, table)
     return v
 }
 
 # The serial number in the header of a copy of the table, or -1 when that is not
 # whole.
 proc _header_serial(v, copy) {
-    alloc img := v.img
-    alloc h := _at(v, 1 + copy)
-    if _text_at(img, h, 8) != "OMGTABLE" or get32(img, h + 4092) != crc32(img, h, 4092) or get32(img, h + 16) != v.table {
+    alloc h := _read(v, 1 + copy, 1)
+    if h[:8] != string_bytes("OMGTABLE") or get32(h, 4092) != crc32(h, 0, 4092) or get32(h, 16) != v.table {
         return -1
     }
-    return get64(img, h + 8)
+    return get64(h, 8)
 }
 
 # The same, but -1 also when the table itself is not whole.
 proc _copy_serial(v, copy) {
-    alloc img := v.img
-    alloc h := _at(v, 1 + copy)
     alloc serial := _header_serial(v, copy)
     if serial < 0 {
         return -1
     }
+    alloc h := _read(v, 1 + copy, 1)
+    alloc ents := _read(v, 3 + copy * v.table, v.table)
     for i in 0..v.table {
-        if get32(img, h + 64 + i * 4) != crc32(img, _at(v, 3 + copy * v.table + i), BLOCK) {
+        if get32(h, 64 + i * 4) != crc32(ents, i * BLOCK, BLOCK) {
             return -1
         }
     }
@@ -203,8 +242,7 @@ proc _copy_serial(v, copy) {
 # Make the table in memory the one that counts.
 proc commit(v) {
     alloc copy := 1 - v.active
-    alloc to := _at(v, 3 + copy * v.table)
-    bytes_copy(v.ents, 0, v.img, to, v.table * BLOCK)
+    _write(v, 3 + copy * v.table, v.ents)
     alloc h := bytes_repeat(0, BLOCK)
     _put_text(h, 0, "OMGTABLE")
     put64(h, 8, v.serial + 1)
@@ -213,7 +251,7 @@ proc commit(v) {
         put32(h, 64 + i * 4, crc32(v.ents, i * BLOCK, BLOCK))
     }
     put32(h, 4092, crc32(h, 0, 4092))
-    bytes_copy(h, 0, v.img, _at(v, 1 + copy), BLOCK)
+    _write(v, 1 + copy, h)
     v.active := copy
     v.serial += 1
     v.older := false
@@ -270,16 +308,26 @@ proc parts(path) {
     return out
 }
 
+# Which entry has a name in a directory. Made when it is needed first, and kept by
+# _new_entry and remove.
+proc _names(v) {
+    if v.names == none {
+        v.names := {}
+        for i in 1..v.entries {
+            if kind(v, i) != FREE { v.names[f"{parent(v, i)}/{name(v, i)}"] := i }
+        }
+    }
+    return v.names
+}
+
 # The entry that a path names, or -1.
 proc find(v, path) {
+    alloc names := _names(v)
     alloc cur := 0
     for part in parts(path) {
-        alloc next := -1
-        for i in children(v, cur) {
-            if name(v, i) == part { next := i }
-        }
-        if next < 0 { return -1 }
-        cur := next
+        alloc key := f"{cur}/{part}"
+        if not (key in names) { return -1 }
+        cur := names[key]
     }
     return cur
 }
@@ -300,8 +348,11 @@ proc _new_entry(v, dir, text, what, bits, when) {
     if length(b) == 0 or length(b) > NAME_MAX or text == "." or text == ".." {
         panic(f"'{text}' cannot be a name")
     }
-    for i in 1..v.entries {
+    for i in v.fresh..v.entries {
         if kind(v, i) == FREE {
+            v.fresh := i + 1
+            alloc names := _names(v)
+            names[f"{dir}/{text}"] := i
             alloc at := i * ENT_SIZE
             bytes_copy(bytes_repeat(0, ENT_SIZE), 0, v.ents, at, ENT_SIZE)
             put32(v.ents, at, what)
@@ -351,7 +402,7 @@ proc extents(v, idx) {
         if block < v.data or block >= v.blocks {
             panic("a list block outside the volume")
         }
-        alloc page := v.img[_at(v, block):_at(v, block) + BLOCK]
+        alloc page := _read(v, block, 1)
         alloc crc := get32(page, 12)
         put32(page, 12, 0)
         alloc here := get32(page, 4)
@@ -388,11 +439,26 @@ proc read(v, idx) {
         alloc part := count * BLOCK
         if part > n - done { part := n - done }
         if start != 0 {
-            bytes_copy(v.img, _at(v, start), out, done, part)
+            bytes_copy(v.disk.read(_at(v, start), part), 0, out, done, part)
         }
         done += part
     }
     return out
+}
+
+proc _use(v, start, n) {
+    alloc room := length(v.used)
+    if start + n > room {
+        loop start + n > room { room := room * 2 }
+        if room > v.blocks { room := v.blocks }
+        alloc used := bytes_repeat(0, room)
+        bytes_copy(v.used, 0, used, 0, length(v.used))
+        v.used := used
+    }
+    for b in start..start + n {
+        v.used[b] := 1
+    }
+    return none
 }
 
 # Up to `want` free blocks in a row: [first, count].
@@ -400,7 +466,7 @@ proc _take_run(v, want) {
     alloc start := v.hint
     alloc wrapped := false
     loop true {
-        loop start < v.blocks and v.used[start] == 1 {
+        loop start < length(v.used) and v.used[start] == 1 {
             start += 1
         }
         if start < v.blocks { break }
@@ -411,10 +477,10 @@ proc _take_run(v, want) {
         start := v.data
     }
     alloc n := 0
-    loop n < want and start + n < v.blocks and v.used[start + n] == 0 {
-        v.used[start + n] := 1
+    loop n < want and start + n < v.blocks and (start + n >= length(v.used) or v.used[start + n] == 0) {
         n += 1
     }
+    _use(v, start, n)
     v.hint := start + n
     return [start, n]
 }
@@ -422,8 +488,17 @@ proc _take_run(v, want) {
 # Put `content` (bytes) in the file `path`, making it and its directory if need
 # be. The blocks it had before are free again once check() has looked, which is
 # only right after a commit. A program (an ELF file) may be run. When this
-# panics, `v` is no longer good; the image still has what the last commit left.
+# panics, `v` is no longer good; the disk still has what the last commit left.
 proc write(v, path, content, when) {
+    alloc mode := 0
+    if content[:4] == [127, 69, 76, 70] { mode := 0o755 }           # \x7FELF
+    return write_from(v, path, length(content), mode, when, _pieces(content))
+}
+
+# The same for a file of n bytes whose content comes in pieces: next(m) gives the
+# following m bytes. With the mode 0 it keeps its permissions, or gets those of
+# new files.
+proc write_from(v, path, n, mode, when, next) {
     alloc idx := find(v, path)
     if idx < 0 {
         idx := _new_at(v, path, FILE, 0o644, when)
@@ -432,7 +507,16 @@ proc write(v, path, content, when) {
     } elif kind(v, idx) != FILE {
         panic(f"{path} is a directory")
     }
-    return _store(v, idx, content, when)
+    if mode != 0 { put32(v.ents, idx * ENT_SIZE + 24, mode) }
+    return _store(v, idx, n, next, when)
+}
+
+proc _pieces(content) {
+    alloc at := 0
+    return proc(n) {
+        at += n
+        return content[at - n:at]
+    }
 }
 
 # Make `path` a link to `to`, which need not be there. Nothing here follows
@@ -445,7 +529,7 @@ proc link(v, path, to, when) {
     if find(v, path) >= 0 {
         panic(f"{path} is there already")
     }
-    return _store(v, _new_at(v, path, LINK, 0o777, when), content, when)
+    return _store(v, _new_at(v, path, LINK, 0o777, when), length(content), _pieces(content), when)
 }
 
 # Where a link leads.
@@ -463,19 +547,21 @@ proc _new_at(v, path, what, bits, when) {
     return _new_entry(v, dir, all[length(all) - 1], what, bits, when)
 }
 
-proc _store(v, idx, content, when) {
-    alloc n := length(content)
-    if n > 4 and content[0] == 127 and content[1] == 69 and content[2] == 76 and content[3] == 70 {
-        put32(v.ents, idx * ENT_SIZE + 24, 0o755)       # \x7FELF: a program
-    }
+proc _store(v, idx, n, next, when) {
     alloc runs := []
     alloc done := 0
     loop done < n {
         alloc run := _take_run(v, (n - done + BLOCK - 1) // BLOCK)
         alloc part := run[1] * BLOCK
         if part > n - done { part := n - done }
-        bytes_copy(bytes_repeat(0, run[1] * BLOCK), 0, v.img, _at(v, run[0]), run[1] * BLOCK)
-        bytes_copy(content, done, v.img, _at(v, run[0]), part)
+        _write(v, run[0] + run[1] - 1, bytes_repeat(0, BLOCK))
+        alloc put := 0
+        loop put < part {
+            alloc piece := part - put
+            if piece > PIECE { piece := PIECE }
+            v.disk.write(_at(v, run[0]) + put, next(piece))
+            put += piece
+        }
         append(runs, run)
         done += part
     }
@@ -497,7 +583,7 @@ proc _store(v, idx, content, when) {
                 put32(page, 20 + k * 8, run[1])
             }
             put32(page, 12, crc32(page, 0, BLOCK))
-            bytes_copy(page, 0, v.img, _at(v, block), BLOCK)
+            _write(v, block, page)
         }
     }
     alloc at := idx * ENT_SIZE
@@ -521,6 +607,8 @@ proc remove(v, idx) {
     if idx == 0 or (kind(v, idx) == DIR and length(children(v, idx)) > 0) {
         panic(f"{full_path(v, idx)} is not empty")
     }
+    dict_delete(_names(v), f"{parent(v, idx)}/{name(v, idx)}")
+    if idx < v.fresh { v.fresh := idx }
     bytes_copy(bytes_repeat(0, ENT_SIZE), 0, v.ents, idx * ENT_SIZE, ENT_SIZE)
     return none
 }
@@ -531,12 +619,8 @@ proc remove(v, idx) {
 # what is wrong, one line for each.
 proc check(v) {
     alloc wrong := []
-    for b in 0..v.blocks {
-        v.used[b] := 0
-    }
-    for b in 0..v.data {
-        v.used[b] := 1
-    }
+    v.used := bytes_repeat(0, v.data)
+    _use(v, 0, v.data)
     if kind(v, 0) != DIR or parent(v, 0) != 0 {
         append(wrong, "the root directory is damaged")
     }
@@ -585,11 +669,11 @@ proc check(v) {
                 }
                 for [start, count] in runs {
                     for b in start..start + count {
-                        if v.used[b] == 1 {
+                        if b < length(v.used) and v.used[b] == 1 {
                             append(wrong, f"block {b} of {full_path(v, i)} is in use twice")
                         }
-                        v.used[b] := 1
                     }
+                    _use(v, start, count)
                 }
             } except err {
                 append(wrong, f"{full_path(v, i)}: {reason(err)}")
@@ -600,9 +684,9 @@ proc check(v) {
 }
 
 proc free_blocks(v) {
-    alloc n := 0
+    alloc n := v.blocks
     for u in v.used {
-        if u == 0 { n += 1 }
+        n -= u
     }
     return n
 }

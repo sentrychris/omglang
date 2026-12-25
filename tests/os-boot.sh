@@ -200,7 +200,7 @@ for osb_p in utest ubad ufiles; do
     osb_add+=(--add "$OSB_W/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/programs" 2>&1)
-assert_contains "and with more programs on it" "15 files" "$osb_build"
+assert_contains "and with more programs on it" "17 files" "$osb_build"
 
 # With programs that use the whole terminal, for the machine of osb_terminal.
 osb_add=()
@@ -210,7 +210,7 @@ for osb_p in tests/fixtures/os/uterm.omg tools/nano.omg examples/games/tetris.om
     osb_add+=(--add "$OSB_W/$osb_name")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/terminal" 2>&1)
-assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
+assert_contains "and with full-screen programs on it" "17 files" "$osb_build"
 
 # With programs that start programs, for the machine of osb_spawn. Two are in
 # raw mode and can make any system call. That mode has no import, so what they
@@ -241,7 +241,7 @@ assert_contains "and with programs that start programs on it" "$((24 + osb_c)) f
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/uinit.omg" "$OSB_W/uinit" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/uinit=bin/init" "$OSB_W/first" 2>&1)
-assert_contains "and with a first program on it" "13 files" "$osb_build"
+assert_contains "and with a first program on it" "15 files" "$osb_build"
 
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
@@ -255,6 +255,13 @@ assert_contains "and with omg on it" "OMG-OS Image Build Complete" "$osb_build"
 osb_audio=(-audiodev none,id=snd0 -device sb16,audiodev=snd0)
 osb_full=(-fw_cfg "name=opt/omgos/cmdline,string=console=serial selftest=full")
 osb_img="$OSB_W/omgos.img"
+
+# UEFI for QEMU, or nothing.
+osb_ovmf="${OMG_OS_OVMF:-}"
+for osb_f in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd \
+    /usr/share/edk2/ovmf/OVMF.fd /usr/share/edk2/x64/OVMF.fd; do
+    [ -z "$osb_ovmf" ] && [ -f "$osb_f" ] && osb_ovmf="$osb_f"
+done
 
 # An empty disk, and one with another version of the system: one byte of its
 # kernel differs.
@@ -1277,12 +1284,16 @@ mkfs.fat -F 16 -n DATA --offset 6144 "$osb_d/disk.img" 20480 >/dev/null 2>&1
 mcopy -s -i "$osb_d/stick.img@@1M" "$osb_d/linux/"* ::/
 mcopy -i "$osb_d/disk.img@@3M" "$osb_d/from-linux.txt" ::/
 
-# A program that changes a lot, and one in raw mode that makes the system calls.
+# A program that changes a lot, and two in raw mode that make the system calls.
 "$OMG_NATIVE" --build tests/fixtures/os/ufat.omg "$osb_d/ufat" >/dev/null 2>&1
-{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/umounts.omg; } > "$osb_d/umounts.omg"
-"$OMG_NATIVE" --build --raw "$osb_d/umounts.omg" "$osb_d/umounts" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --add "$osb_d/ufat=bin/ufat" --add "$osb_d/umounts=bin/umounts" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "14 files" "$osb_build"
+osb_add=(--add "$osb_d/ufat=bin/ufat")
+for osb_p in umounts; do
+    { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$osb_d/$osb_p.omg"
+    "$OMG_NATIVE" --build --raw "$osb_d/$osb_p.omg" "$osb_d/$osb_p" >/dev/null 2>&1
+    osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p")
+done
+osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$osb_d/os" 2>&1)
+assert_contains "an image with programs for that" "16 files" "$osb_build"
 
 # osb_fsck <image> <MiB where it starts> <MiB>: what fsck.fat says about a
 # partition, without its version and the line that counts the files.
@@ -1321,7 +1332,6 @@ osb_type "umounts"
 osb_wait '^\[TERM\] mounts done$'
 assert_eq "mount and the calls around it do as on Linux" "$(cat tests/fixtures/os/umounts.out)" \
     "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] .*\$ umounts$/,/^\[TERM\] mounts done$/p' | sed '1d; s/^\[TERM\] //')"
-
 # A program goes to the stick and comes back, and is still one.
 osb_type "cp /bin/umounts /media/MY_STICK/tool"
 osb_type "mv /media/MY_STICK/tool /tool"
@@ -1375,6 +1385,63 @@ assert_eq "fsck.fat finds nothing wrong on that either" "" "$(osb_fsck "$osb_d/d
 mcopy -s -n -i "$osb_d/disk.img@@3M" '::*' "$osb_d/disk/"
 assert_eq "and it has all files" "a line from Linux|twelve bytes|before the end" \
     "$(cat "$osb_d/disk/from-linux.txt")|$(cat "$osb_d/disk/b")|$(cat "$osb_d/disk/last.txt")"
+}
+
+# === A disk with a GPT ======================================================
+
+osb_part_gpt() {
+section "OMG-OS: a disk with a GPT"
+export PATH="$PATH:/usr/sbin:/sbin" MTOOLS_SKIP_CHECK=1
+if ! command -v mkfs.fat >/dev/null || ! command -v mcopy >/dev/null || ! command -v sfdisk >/dev/null; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "dosfstools, mtools and fdisk are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is not there"
+    else
+        echo "  (skipped: dosfstools, mtools or fdisk is not installed)"
+    fi
+    return
+fi
+
+# Made by hand from what is in /usr/lib/boot: stage 1 with the sector of stage 2 in
+# its bytes 432 to 439, stage 2 and the kernel in a partition for a BIOS, the loader
+# in one for UEFI, and the files.
+osb_d="$OSB_W/gpt"
+mkdir -p "$osb_d"
+truncate -s 128M "$osb_d/disk.img"
+printf '%s\n' 'label: gpt' 'start=2048,size=16384,type=21686148-6449-6E6F-744E-656564454649' \
+    'start=18432,size=131072,type=U' 'start=149504,size=30720,type=EDA1483A-C765-4D17-A9D8-7F614E070F28' \
+    | sfdisk -q "$osb_d/disk.img"
+"$OSB_W/image" get "$osb_img" /usr/lib/boot/bios.bin "$osb_d/bios.bin"
+"$OSB_W/image" get "$osb_img" /usr/lib/boot/bootx64.efi "$osb_d/bootx64.efi"
+{ head -c 432 "$osb_d/bios.bin"; printf '\000\010\000\000\000\000\000\000'; } \
+    | dd of="$osb_d/disk.img" conv=notrunc status=none
+tail -c +513 "$osb_d/bios.bin" | dd of="$osb_d/disk.img" bs=1M seek=1 conv=notrunc status=none
+mkfs.fat -F 32 -s 1 --offset 18432 "$osb_d/disk.img" 65536 >/dev/null 2>&1
+mmd -i "$osb_d/disk.img@@9M" ::/EFI ::/EFI/BOOT
+mcopy -i "$osb_d/disk.img@@9M" "$osb_d/bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+dd if="$osb_img" of="$osb_d/disk.img" bs=1M skip=1 seek=73 count=15 conv=notrunc status=none
+assert_contains "image.omg finds the files on it" ", 0 problems" "$("$OSB_W/image" check "$osb_d/disk.img")"
+cp "$osb_d/disk.img" "$osb_d/hurt.img"
+dd if=/dev/zero of="$osb_d/hurt.img" bs=512 seek=1 count=1 conv=notrunc status=none
+
+(osb_try gpt-bios "it starts from a BIOS" "$osb_d/disk.img" -M q35 "${osb_audio[@]}" "${osb_full[@]}") &
+(osb_try gpt-hurt "also when the first of the two tables is damaged" "$osb_d/hurt.img" -M q35) &
+# The other disk holds the same kernel and comes first.
+(osb_try gpt-beside "next to a disk with the same system" - -M q35 \
+    -drive "if=none,id=a,format=raw,file=$osb_img" -device ide-hd,drive=a,bus=ide.0 \
+    -drive "if=none,id=b,format=raw,file=$osb_d/disk.img" -device ide-hd,drive=b,bus=ide.1,bootindex=0) &
+if [ -n "$osb_ovmf" ]; then
+    osb_try gpt-uefi "it starts from UEFI, as an NVMe disk" - -M q35 -bios "$osb_ovmf" \
+        -drive "if=none,id=os,format=raw,file=$osb_d/disk.img" -device nvme,serial=1,drive=os
+fi
+wait
+osb_check gpt-bios
+osb_check gpt-hurt
+osb_check gpt-beside
+[ -z "$osb_ovmf" ] || osb_check gpt-uefi
+assert_eq "each time the files are those on the disk that was started from" "gpt-beside:1 gpt-bios:0 gpt-hurt:0${osb_ovmf:+ gpt-uefi:0}" \
+    "$(for osb_f in "$OSB_W"/gpt-*.log; do
+        printf '%s:%s\n' "$(basename "$osb_f" .log)" "$(sed -n 's/^\[OMG-OS\] Disk \([0-9]\): .* 128 MiB, has the files.*/\1/p' "$osb_f")"
+    done | paste -sd' ')"
 }
 
 # === Power cuts =============================================================
@@ -1476,11 +1543,6 @@ assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")
 osb_part_uefi() {
 section "OMG-OS: started by UEFI"
 
-osb_ovmf="${OMG_OS_OVMF:-}"
-for osb_f in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd \
-    /usr/share/edk2/ovmf/OVMF.fd /usr/share/edk2/x64/OVMF.fd; do
-    [ -z "$osb_ovmf" ] && [ -f "$osb_f" ] && osb_ovmf="$osb_f"
-done
 if [ -z "$osb_ovmf" ] && [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "OVMF is installed" "OMG_OS_REQUIRE_QEMU is set and there is no OVMF.fd"
 elif [ -z "$osb_ovmf" ]; then
@@ -1641,7 +1703,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat power acpi network uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat gpt power acpi network uefi sound panic broken
 
 trap - PIPE
 fi

@@ -217,7 +217,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `syscall.omg`, `syssock.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
-OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel
+OMGFS 2 partition pre-loaded with 14 files, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
 on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
@@ -241,7 +241,7 @@ powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox 
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS 2 + all 12 starter files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
+OMGFS 2 + all 14 files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
@@ -304,6 +304,9 @@ safe is the order of writing, given at the top of that file. `tests/os/fat.sh`
 runs the same code as a Linux program on disk images, cuts the power at random
 places and has `fsck.fat` judge the result (`tests/run.sh os`); it needs
 `dosfstools` and `mtools`.
+
+Stage 1 and 2 in `build_os.omg` serve the image and a disk with a GPT alike,
+so a change to either wants `tests/run.sh os-boot` with all parts.
 
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
 (about two minutes): it boots the image in QEMU and reads the kernel's
