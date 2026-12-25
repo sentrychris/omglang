@@ -1,0 +1,121 @@
+# Printing
+
+Prints texts, pictures and PDF files on printers in the network, with no driver to
+install. Printers made since about 2012 say by themselves that they are there and what
+they can do, and take pages in one of a few formats that they all know: Apple calls it
+AirPrint, others IPP Everywhere. This speaks the same language, IPP over HTTP.
+
+```sh
+bin/omg --build tools/print/print.omg omg-print     # the window
+for name in lp lpstat cancel printers; do ln -s omg-print $name; done
+
+./lp notes.txt cat.jpg              # on the usual printer
+ls -l | ./lp -d Office -n 2         # two copies, on another one
+./lpstat                            # what waits; -p how the printers are
+./cancel 12                         # takes it back
+./printers                          # which ones there are
+./printers add 192.168.1.20 Office  # one that is not found by itself
+./omg-print notes.txt               # a window, with the pages as they will be
+./omg-print                         # a window with all printers and what waits for them
+```
+
+`lp`, `lpstat` and `cancel` have the options of those of CUPS, as far as they have them;
+one that they do not know is an error. In the [editor](../apps/edit/README.md) and the
+[picture viewer](../apps/pictures/README.md) "Print..." (Ctrl+P) opens the window. Another
+program needs two lines for that, with [`ask.omg`](ask.omg):
+
+```omg
+;;;omg
+import "tools/print/ask.omg" as ask
+
+if ask.is_here() { ask.text("Letter", "Dear Ada,\n\nall is well.\n") }
+```
+
+## What becomes of a file
+
+A **text** is set in the fixed letters of [`tools/draw`](../draw/README.md), 10 points high,
+in all scripts that they have, with lines broken where the paper ends. A form feed begins a
+new page. A **picture** is turned as it fits best and made as large as the paper allows, or
+fills it, or keeps its size (`-o print-scaling`). Pages are kept as letters and pictures
+([`paper.omg`](lib/paper.omg)), and drawn once it is known what the printer takes:
+
+| Format | |
+| ------ | - |
+| PWG Raster (`image/pwg-raster`) | Dots, 300 to an inch, 600 for the best quality, in colour or gray, packed. What IPP Everywhere demands |
+| Apple's raster (`image/urf`) | The same dots in another wrapping, for printers that know nothing but AirPrint |
+| PDF 1.7 | For printers that take nothing else, and for "Save as PDF". Letters stay letters: the fonts are in it, and one can search in it and copy from it |
+
+The backs of sheets are turned or mirrored in the four ways that printers ask for. Copies
+that a printer does not make by itself are sent several times.
+
+A **PDF file** goes to the printer as it is, if it takes PDF. There is no program here
+that could draw one.
+
+## The queue
+
+There is no service with more rights than yours. Everybody has a queue of their own, in
+`~/.local/state/omg/print`: a folder for each job, with what the printer gets and how far
+it is. The program that prints ends at once. A second process, the sender, brings the jobs
+to the printer, one after the other, for each printer one:
+
+- A printer without paper is told about, as a message on the desktop too, and the job goes
+  on when there is some.
+- One that is switched off gets its jobs when it is there again, also after a restart of
+  the computer: the desktop starts the sender when you log in, and so does the next `lp`
+  or `lpstat`.
+- When sending breaks off, it is sent again. Once the printer has all of it, it is not:
+  two copies are worse than none.
+- What the printer finds wrong with a document ends the job, and is said.
+- Of what is done only the name and the end are kept, for a day.
+
+## Which printers
+
+`printers` lists those that are written down in `~/.config/omg/printers.toml`, or for
+everybody in `/etc/printers.toml`, and those that are found in the network. For that it
+asks the service of [`tools/names`](../names/README.md) (DNS-SD). Without the service, as on
+another Linux, a printer is added by its address.
+
+```toml
+default = "Office"
+
+[printer.Office]
+uri = "ipp://192.168.1.20/ipp/print"
+size = "iso_a4_210x297mm"
+sides = "two-sided-long-edge"
+```
+
+`LPDEST` and `PRINTER` name another usual printer, as in POSIX.
+
+## Files
+
+| File | |
+| ---- | - |
+| [`print.omg`](print.omg) | The program: all of this is one, which looks at the name that it was started by |
+| `lp.omg`, `lpstat.omg`, `cancel.omg`, `printers.omg` | The commands |
+| [`window.omg`](window.omg) | Both windows; what is in them: [`lib/dialog.omg`](lib/dialog.omg), [`lib/sheet.omg`](lib/sheet.omg) (a page), [`lib/overview.omg`](lib/overview.omg) |
+| [`ask.omg`](ask.omg) | "Print..." for other programs |
+| [`lib/ipp.omg`](lib/ipp.omg) | Questions to printers and their answers (RFC 8010, 8011) |
+| [`lib/printer.omg`](lib/printer.omg) | What a printer can do, what is wrong with it, how a job is asked for |
+| [`lib/find.omg`](lib/find.omg), [`lib/known.omg`](lib/known.omg), [`lib/choose.omg`](lib/choose.omg) | Printers in the network, those written down, and which one is meant |
+| [`lib/queue.omg`](lib/queue.omg) | The queue and the sender |
+| [`lib/files.omg`](lib/files.omg), [`lib/pages.omg`](lib/pages.omg), [`lib/testpage.omg`](lib/testpage.omg) | Files become pages |
+| [`lib/paper.omg`](lib/paper.omg), [`lib/raster.omg`](lib/raster.omg), [`lib/pdf.omg`](lib/pdf.omg), [`lib/make.omg`](lib/make.omg) | Pages become what printers take |
+| [`lib/task.omg`](lib/task.omg) | Work in a second process, while the window goes on |
+
+## Limits
+
+- **Nobody has tried it with a real printer yet.** It was tried with `ippeveprinter`, the
+  printer that CUPS brings for tests, whose picture of each page was looked at; the dots
+  were compared with what the library of CUPS and a reader of our own make of them, and
+  the PDF files with poppler.
+- Printers that need a driver do not work, and `printers` says so of one that it finds.
+- Printers on a USB cable do not work.
+- Printers that want a password, or that only speak TLS (`ipps:`) with a certificate that
+  nobody has signed, do not work. A document goes through the network unencrypted, as with
+  most printers at home.
+- PDF files need a printer that takes them.
+- Printers of others, such as one behind this computer, are not shared.
+- Windows has no `omg-print`: "Print..." is grey there.
+
+Tests: `tests/run.sh print` with printers that are made up, and `reader`, where a letter
+is printed with keys alone while the screen reader says what happens.
