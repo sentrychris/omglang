@@ -1,0 +1,335 @@
+# tools/os/kernel/blockdev.omg
+#
+# Disks and partitions as files (raw-mode x86-64): /dev/sda, /dev/sda1,
+# /dev/nvme0n1p2, and what /proc/partitions and /sys/block say about them.
+#
+# Such a file is as long as the disk or partition, and any bytes of it can be
+# read or written; a write returns when they are on the medium. While something
+# in it is mounted, writing is refused with EBUSY. That is asked again for every
+# write, so a program cannot damage the running system or a stick in use, however
+# long ago it opened the disk.
+
+alloc FD_BLOCK         := 17              # FD_FILE: one of these
+alloc BF_DISK          := 0
+alloc BF_BORN          := 8               # DK_BORN: the row may get another disk
+alloc BF_LBA           := 16
+alloc BF_SECTORS       := 24
+alloc BF_NR            := 32              # of the partition, or 0
+alloc BF_SIZE          := 40
+
+alloc DEV_BLOCK        := 1 << 20         # plus the disk's place in the table, and a partition
+alloc DEV_BLOCK_NR     := 10              # bits for that
+alloc BLOCK_CHUNK      := 128             # sectors moved at once
+alloc S_IFBLK          := 0x61B0          # rw-rw----
+
+# === Names ==================================================================
+
+# The disk whose name is what comes before the first `end` (a slash or the NUL) in
+# `name`, or 0.
+proc block_disk(name, end) {
+    alloc buf := kcalloc(40)
+    alloc found := 0
+    alloc i := 0
+    loop i < disk_count and buf != 0 and found == 0 {
+        alloc d := disk_ptr(i)
+        if disk_present(d) != 0 {
+            disk_name(d, buf)
+            alloc n := cstr_len(buf)
+            if __memcmp(buf, name, n) == 0 and __peek8(name + n) == end { found := d }
+        }
+        i += 1
+    }
+    kfree(buf)
+    return found
+}
+
+# The device number for dev.omg, or 0 when no disk or partition has this name.
+proc block_find(name) {
+    alloc d := block_disk(name, 0)
+    if d != 0 {
+        return DEV_BLOCK + (__udiv(d - disk_table, DISK_STRIDE) << DEV_BLOCK_NR)
+    }
+    alloc dev := 0
+    alloc r := kcalloc(PA_SIZE)
+    if r != 0 {
+        if part_find(name, r) != 0 {
+            dev := DEV_BLOCK + (__udiv(__peek64(r + PA_DISK) - disk_table, DISK_STRIDE) << DEV_BLOCK_NR) + __peek64(r + PA_NR)
+        }
+        kfree(r)
+    }
+    return dev
+}
+
+# Name number i of all disks and, unless `parts` is 0, partitions, in the order of
+# the disks. Returns 0 when there are not that many.
+proc block_name(i, parts, out) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc found := 0
+    alloc k := 0
+    loop k < disk_count and rows != 0 and found == 0 {
+        alloc d := disk_ptr(k)
+        k += 1
+        if disk_present(d) == 0 {
+            continue
+        }
+        if i == 0 {
+            disk_name(d, out)
+            found := 1
+            break
+        }
+        i -= 1
+        alloc n := 0
+        if parts != 0 { n := part_scan(d, rows) }
+        alloc j := 0
+        loop j < n and found == 0 {
+            if __peek64(rows + j * PA_SIZE + PA_NR) != 0 {
+                if i == 0 {
+                    part_name(rows + j * PA_SIZE, out)
+                    found := 1
+                }
+                i -= 1
+            }
+            j += 1
+        }
+    }
+    kfree(rows)
+    return found
+}
+
+# === Open Files =============================================================
+
+proc block_open(p, dev, flags) {
+    alloc d := disk_ptr(__lsr(dev - DEV_BLOCK, DEV_BLOCK_NR))
+    alloc nr := dev & ((1 << DEV_BLOCK_NR) - 1)
+    if disk_present(d) == 0 {
+        return 0 - ENXIO
+    }
+    alloc b := kcalloc(BF_SIZE)
+    if b == 0 {
+        return 0 - ENOMEM
+    }
+    __poke64(b + BF_DISK, d)
+    __poke64(b + BF_BORN, __peek64(d + DK_BORN))
+    __poke64(b + BF_NR, nr)
+    __poke64(b + BF_SECTORS, disk_room(d))
+    if nr != 0 {
+        __poke64(b + BF_SECTORS, 0)
+        alloc rows := kcalloc(PART_MAX * PA_SIZE)
+        alloc n := 0
+        if rows != 0 { n := part_scan(d, rows) }
+        loop n > 0 {
+            n -= 1
+            alloc r := rows + n * PA_SIZE
+            if __peek64(r + PA_NR) == nr {
+                __poke64(b + BF_LBA, __peek64(r + PA_LBA))
+                __poke64(b + BF_SECTORS, __peek64(r + PA_SECTORS))
+            }
+        }
+        kfree(rows)
+    }
+    alloc err := 0
+    if __peek64(b + BF_SECTORS) == 0 {
+        err := 0 - ENXIO
+    } elif (flags & O_ACCMODE) != 0 and block_busy(b, __peek64(b + BF_LBA), __peek64(b + BF_SECTORS)) != 0 {
+        # Said at once, and not only with the first write.
+        err := 0 - EBUSY
+    } else {
+        err := fd_open(p, FD_BLOCK, flags, b)
+    }
+    if err < 0 { kfree(b) }
+    return err
+}
+
+# Whether nobody may write to these sectors: a volume in them is in use. On a
+# whole disk any volume counts, because what is in front of it says where it is.
+proc block_busy(b, lba, sectors) {
+    if __peek64(b + BF_NR) == 0 {
+        lba := 0
+        sectors := disk_room(__peek64(b + BF_DISK))
+    }
+    return mount_overlaps(__peek64(b + BF_DISK), lba, sectors)
+}
+
+proc block_length(b) {
+    return __peek64(b + BF_SECTORS) * 512
+}
+
+# Read or write n bytes at `pos`: the number of bytes, or an error when it was
+# none.
+proc block_move(p, b, pos, ubuf, n, writing) {
+    alloc end := block_length(b)
+    if pos >= end {
+        if writing != OF_READ { return 0 - ENOSPC }
+        return 0
+    }
+    n := min2(n, end - pos)
+    alloc d := __peek64(b + BF_DISK)
+    alloc space := __peek64(p + P_AS)
+    alloc pages := BLOCK_CHUNK >> 3
+    alloc buf := pmm_alloc_pages(pages)
+    if buf == 0 {
+        return 0 - ENOMEM
+    }
+    alloc mark := disk_mark_on(d)
+    alloc done := 0
+    alloc err := 0
+    loop done < n and err == 0 and __peek64(p + P_KILL) == 0 {
+        alloc first := (pos + done) >> 9
+        alloc skip := (pos + done) & 511
+        alloc part := min2(n - done, BLOCK_CHUNK * 512 - skip)
+        alloc sectors := (skip + part + 511) >> 9
+        alloc lba := __peek64(b + BF_LBA) + first
+        if writing == OF_READ {
+            if block_io(b, 0, lba, sectors, buf) == 0 {
+                err := 0 - EIO
+            } elif copy_to_user(space, ubuf + done, buf + skip, part) == 0 {
+                err := 0 - EFAULT
+            }
+        } else {
+            # Nothing can be mounted between the question and the write, and nobody
+            # else can write to the same sectors.
+            fs_enter()
+            if block_busy(b, lba, sectors) != 0 {
+                err := 0 - EBUSY
+            } elif ((skip + part) & 511) != 0 or skip != 0 {
+                # What shares a sector with it has to stay.
+                if block_io(b, 0, lba, sectors, buf) == 0 { err := 0 - EIO }
+            }
+            if err == 0 {
+                if copy_from_user(space, buf + skip, ubuf + done, part) == 0 { err := 0 - EFAULT }
+            }
+            if err == 0 {
+                if block_io(b, 1, lba, sectors, buf) == 0 { err := 0 - EIO }
+            }
+            fs_leave()
+        }
+        if err == 0 { done += part }
+    }
+    pmm_free_range(buf, pages)
+    if writing != OF_READ and done > 0 {
+        if block_gone(b) != 0 or disk_flush_on(d, mark) == 0 { return 0 - EIO }
+    }
+    if done > 0 { return done }
+    if err == 0 { return 0 - EINTR }
+    return err
+}
+
+# Whether the disk has been pulled out since the file was opened.
+proc block_gone(b) {
+    alloc d := __peek64(b + BF_DISK)
+    return disk_present(d) == 0 or __peek64(d + DK_BORN) != __peek64(b + BF_BORN)
+}
+
+proc block_io(b, writing, lba, sectors, buf) {
+    if block_gone(b) != 0 {
+        return 0
+    }
+    return disk_io(__peek64(b + BF_DISK), writing, lba, sectors, buf)
+}
+
+# === What Is Said About Them ================================================
+
+# /proc/partitions, as Linux has it: two numbers that mean nothing here, the size
+# in KiB, and the name.
+proc block_partitions(t) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc name := kcalloc(40)
+    if rows == 0 or name == 0 {
+        kfree(rows)
+        kfree(name)
+        return 0 - ENOMEM
+    }
+    text_say(t, "major minor  #blocks  name\n\n")
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        if disk_present(d) != 0 {
+            disk_name(d, name)
+            block_partition(t, i, 0, __peek64(d + DK_SECTORS), name)
+            alloc n := part_scan(d, rows)
+            alloc k := 0
+            loop k < n {
+                alloc r := rows + k * PA_SIZE
+                if __peek64(r + PA_NR) != 0 {
+                    part_name(r, name)
+                    block_partition(t, i, __peek64(r + PA_NR), __peek64(r + PA_SECTORS), name)
+                }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    kfree(rows)
+    kfree(name)
+    return 0
+}
+
+proc block_partition(t, disk, nr, sectors, name) {
+    text_dec_wide(t, 8, 4, 32)
+    text_dec_wide(t, disk * 16 + nr, 9, 32)
+    text_dec_wide(t, __lsr(sectors, 1), 11, 32)
+    text_char(t, 32)
+    text_cstr(t, name)
+    return text_char(t, 10)
+}
+
+# The files in /sys/block/NAME. `path` is what comes behind /sys/block/.
+proc block_text(t, path) {
+    alloc d := block_disk(path, 47)
+    if d == 0 {
+        return 0 - ENOENT
+    }
+    loop __peek8(path) != 47 { path += 1 }
+    if cstr_eq_omg(path, "/size") != 0 {
+        text_dec(t, __peek64(d + DK_SECTORS))
+    } elif cstr_eq_omg(path, "/removable") != 0 {
+        text_dec(t, __peek64(d + DK_KIND) == DISK_USB)
+    } elif cstr_eq_omg(path, "/ro") != 0 {
+        text_dec(t, 0)
+    } elif cstr_eq_omg(path, "/device/model") != 0 {
+        text_cstr(t, d + DK_MODEL)
+    } else {
+        return 0 - ENOENT
+    }
+    return text_char(t, 10)
+}
+
+# The directories of /sys/block, for listing.omg: 1 for itself, 2 for that of a
+# disk, 3 for "device" in there, 0 for any other path.
+proc block_dir(path) {
+    if cstr_starts_omg(path, "/sys/block") == 0 {
+        return 0
+    }
+    path += 10
+    if cstr_eq_omg(path, "") != 0 or cstr_eq_omg(path, "/") != 0 { return 1 }
+    if __peek8(path) != 47 { return 0 }
+    path += 1
+    alloc end := path
+    loop __peek8(end) != 47 and __peek8(end) != 0 { end += 1 }
+    if block_disk(path, __peek8(end)) == 0 { return 0 }
+    if cstr_eq_omg(end, "") != 0 or cstr_eq_omg(end, "/") != 0 { return 2 }
+    if cstr_eq_omg(end, "/device") != 0 or cstr_eq_omg(end, "/device/") != 0 { return 3 }
+    return 0
+}
+
+# Name number i in one of them: its type, or 0 when there are no more.
+proc block_dir_name(which, i, out) {
+    if which == 1 {
+        if block_name(i, 0, out) == 0 { return 0 }
+        return DIRENT_DIR
+    }
+    if which == 3 {
+        if i != 0 { return 0 }
+        cstr_copy_omg(out, "model", 16)
+        return DIRENT_FILE
+    }
+    if i == 0 { cstr_copy_omg(out, "size", 16) }
+    if i == 1 { cstr_copy_omg(out, "removable", 16) }
+    if i == 2 { cstr_copy_omg(out, "ro", 16) }
+    if i == 3 {
+        cstr_copy_omg(out, "device", 16)
+        return DIRENT_DIR
+    }
+    if i > 3 { return 0 }
+    return DIRENT_FILE
+}

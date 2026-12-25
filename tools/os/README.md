@@ -92,7 +92,7 @@ Files are kept on the disk that holds the image, if that is an IDE disk, a SATA 
 
 A stick can be pulled out while the system runs. Then saving says that it failed, and once the stick is plugged in again, into any port, its files can be used as before. Wait until saving has finished before you pull it out. The same goes for the card in a card reader; what was going to the old card is never written to the new one. Of a reader with several slots only the first is used. Another stick with OMGFS on it takes the place of one that is gone, but a disk that was there all the time does not. When the system starts, it looks for its files on USB only if no other disk holds the same kernel, because sticks take a second or so to turn up.
 
-Other disks are only read, to see whether they hold OMGFS and how they are divided, until somebody [mounts](#disks-from-other-systems) them. The partitions of USB sticks are mounted by themselves. `reboot` and `shutdown` let the disks finish first. The SATA, NVMe and USB drivers have so far run in QEMU only.
+Other disks are only read, to see whether they hold OMGFS and how they are divided, until somebody [mounts](#disks-from-other-systems) them, or a program writes to [the disk itself](#disks-as-files). The partitions of USB sticks are mounted by themselves. `reboot` and `shutdown` let the disks finish first. The SATA, NVMe and USB drivers have so far run in QEMU only.
 
 ---
 
@@ -135,6 +135,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
 | [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |
 | [`tools/os/kernel/mount.omg`](kernel/mount.omg) | Partition tables (MBR with logical partitions, GPT), which volume is at which directory, and the task `sys/diskd`, which finishes the changes on FAT disks a second or so after the last one |
+| [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
@@ -361,6 +362,12 @@ What was changed is on the disk after `fsync`, when a program closes the file, a
 What FAT cannot do, or does differently: a file has less than 4 GiB. `HOLIDAY` and `holiday` are the same name. A name cannot have any of `\ : * ? " < > |` in it or a dot or space at its end, and has up to 255 characters. The only permission is whether a file can be written to, and files have no owners: all of the disk belongs to who owns the directory where it is mounted. That is root, until root gives it to somebody with `chown`. A program's local socket cannot have its name there, and there are no links. Times are taken to be in UTC, because the clock of the PC is.
 
 Left out: exFAT, which sticks and cards above 32 GiB are usually sold with, NTFS, ext4 and other filesystems, sectors that are not 512 bytes, making partitions, and formatting. At most 15 volumes can be mounted besides the one with the root directory. All of this was tested with disks made by `mkfs.fat`, `mcopy` and `sfdisk` and checked by `fsck.fat`, after thousands of random changes and power cuts, and in QEMU, but never with a real stick, nor with one that Windows, a Mac or a camera has formatted.
+
+### Disks as Files
+
+A whole disk is a file in `/dev`, and so is each of its partitions, with the same names as above: `/dev/sda`, `/dev/sda1`. Their bytes can be read and written at any place, and a write returns when they are on the disk. `/proc/partitions` lists them, and `/sys/block/sda` has the files `size` (in units of 512 bytes), `removable`, `ro` and `device/model`.
+
+They belong to root and group 6. Writing to a disk with something on it that is mounted is refused (`EBUSY`), and so is writing to a partition that is mounted. That is asked for every write, also when the disk was opened before. Linux lets root do this; here even root cannot damage the running system that way. When a disk is pulled out, a program that has it open gets an error from then on, also when another disk gets the same name.
 
 ### Files in an Image
 
