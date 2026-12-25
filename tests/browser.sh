@@ -422,7 +422,8 @@ assert_eq "the scripts print the same while memory is collected at every chance"
 # without what the browser itself says about a file it could not get.
 br_page() {
     "$BR_W/browser" --console --dump --wait 3000 "$@" 2>&1 | tr -d '\r' |
-        sed '/^<html>/,$d' | grep -v '^Could not \(load the script\|fetch\)\|^The rules of this page do not'
+        sed '/^<html>/,$d' |
+        grep -v '^Could not \(load the \|fetch\)\|^The rules of this page do not\|^Failed to load module\|^Ignored an import map\|^An import map has\|^A script has no'
 }
 if [ "$(br fonts)" = "found" ]; then
     assert_eq "scripts read and change the page as in Chromium" \
@@ -480,6 +481,13 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "what a page's own rules (Content-Security-Policy) keep from it, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-csp.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/csp.html)"
+    assert_eq "modules: their order, their names, their mistakes, those of other sites, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-modules.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/modules.html)"
+    assert_eq "22 webs of modules that need each other, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-webs.txt)" "$(br_page tests/browser/pages/js/webs.html)"
+    assert_eq "what a page hears of its style sheets, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page "$BR_AT/page/arrive.html")"
     # elements and listeners that scripts hold in every way there is,
     # while timers make and drop thousands of others
     assert_eq "what scripts still hold is there after timers made garbage" \
@@ -490,9 +498,11 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "the other pages print the same while memory is collected at every chance" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
 $(tr -d '\r' < tests/browser/want/js-events.txt)
+$(tr -d '\r' < tests/browser/want/js-webs.txt)
 $(tr -d '\r' < tests/browser/want/js-net.txt)" \
         "$(br_page --collect-always tests/browser/pages/js/dom.html)
 $(br_page --collect-always tests/browser/pages/js/events.html)
+$(br_page --collect-always tests/browser/pages/js/webs.html)
 $(br_page --collect-always "$BR_AT/page/net.html")"
     assert_eq "with --no-js the scripts of a page do not run" "" \
         "$("$BR_W/browser" --no-js --console --dump tests/browser/pages/js/dom.html 2>&1 | tr -d '\r' | sed '/^<html>/,$d')"
