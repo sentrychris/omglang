@@ -1132,8 +1132,7 @@ proc ip_too_big(proto, src, dst, p, room) {
 
 # === Sockets ================================================================
 
-alloc SK_MAX            := 128
-alloc SK_SIZE           := 1208
+alloc SK_SIZE           := 1360
 
 alloc SK_KIND           := 0
 alloc SK_LPORT          := 8
@@ -1170,6 +1169,12 @@ alloc SK_GROUP_FROM     := 1168            # with which IPv4 address of ours
 alloc SK_GROUP_HOPS6    := 1176            # the first two for IPv6
 alloc SK_GROUP_CARD6    := 1184
 alloc SK_BOUND          := 1192            # sockets that share a port: the latest is the highest
+alloc SK_ALL            := 1208            # where it is among all others (sockets.omg): in the
+alloc SK_QUEUE          := 1232            # queue of all, in one of tcp.omg,
+alloc SK_BY_PORT        := 1256            # in the chain for its port,
+alloc SK_BY_WAY         := 1272            # and in the one for its connection
+alloc SK_CLOCK          := 1288            # and among those with a timer (tcp.omg)
+                                           # from 1304 on it goes on in tcp.omg
 
 alloc SK_UDP            := 1               # SK_TCP is in tcp.omg
 alloc SK_PING           := 3               # and these two in icmp.omg
@@ -1222,8 +1227,6 @@ alloc DG_BY             := 96              # and who said so
 alloc DG_HDR            := 112
 alloc UDP_QUEUE_MAX     := 212992          # bytes that may wait in one socket, as with Linux
 
-alloc sk_table          := 0               # SK_MAX pointers
-
 alloc net_events        := 0               # counts them, to miss none
 
 # Something happened that a task may be waiting for.
@@ -1236,26 +1239,6 @@ proc net_event_at(sk) {
     net_events += 1
     poll_wake_at(sk)
     return sched_wake(CHAN_NET_EVENT)
-}
-
-proc sk_new(kind, speaks) {
-    alloc i := 0
-    loop i < SK_MAX {
-        if __peek64(sk_table + i * 8) == 0 {
-            alloc sk := kcalloc(SK_SIZE)
-            if sk != 0 {
-                __poke64(sk + SK_KIND, kind)
-                __poke64(sk + SK_SPEAKS, speaks)
-                __poke64(sk + SK_OWNER, net_my_pid())
-                __poke64(sk + SK_CUT, CUT_HERE)
-                __poke64(sk + SK_CUT6, CUT_HERE)
-                __poke64(sk_table + i * 8, sk)
-            }
-            return sk
-        }
-        i += 1
-    }
-    return 0
 }
 
 proc net_my_pid() {
@@ -1287,23 +1270,22 @@ proc sk_left(sk) {
 
 # Close what tasks that are gone left open. Runs about once a second.
 proc sk_reap() {
-    alloc i := 0
-    loop i < SK_MAX {
-        alloc sk := __peek64(sk_table + i * 8)
-        if sk != 0 {
-            if __peek64(sk + SK_KIND) == SK_TCP {
-                # Not those the kernel sees to their end, or that wait to be
-                # accepted: they go with the socket they came from.
-                if __peek64(sk + TK_DETACHED) == 0 and __peek64(sk + TK_PARENT) == 0 {
-                    if sk_left(sk) != 0 {
-                        tcp_detach(sk)
-                    }
-                }
-            } elif sk_left(sk) != 0 {
-                sk_destroy(sk)
+    alloc sk := sk_first()
+    loop sk != 0 {
+        alloc next := sk_after(sk)
+        alloc ours := 1
+        if __peek64(sk + SK_KIND) == SK_TCP {
+            # Not those the kernel sees to their end, or that wait to be accepted:
+            # they go with the socket they came from.
+            ours := __peek64(sk + TK_DETACHED) == 0 and __peek64(sk + TK_PARENT) == 0
+        }
+        if ours {
+            if sk_left(sk) != 0 {
+                if __peek64(sk + SK_KIND) == SK_TCP { tcp_detach(sk) } else { sk_destroy(sk) }
+                next := sk_first()          # others may be gone with it
             }
         }
-        i += 1
+        sk := next
     }
     if ping_lock != 0 {
         if net_task_alive(ping_lock - 1) == 0 {
@@ -1330,18 +1312,6 @@ proc dg_free_all(d) {
     return 0
 }
 
-proc sk_free(sk) {
-    alloc i := 0
-    loop i < SK_MAX {
-        if __peek64(sk_table + i * 8) == sk {
-            __poke64(sk_table + i * 8, 0)
-        }
-        i += 1
-    }
-    kfree(sk)
-    return 0
-}
-
 # What kinds of packets a socket gets when it has the address `a`, in SPEAKS_*.
 proc sk_hears(speaks, a) {
     if __peek64(a) == 0 and __peek64(a + 8) == 0 {
@@ -1353,23 +1323,6 @@ proc sk_hears(speaks, a) {
     return speaks & SPEAKS_6
 }
 
-# The number of sockets of this kind on a local port that get one of the kinds of
-# packets in `hears`.
-proc sk_count(kind, port, hears) {
-    alloc n := 0
-    alloc i := 0
-    loop i < SK_MAX {
-        alloc sk := __peek64(sk_table + i * 8)
-        if sk != 0 {
-            if __peek64(sk + SK_KIND) == kind and __peek64(sk + SK_LPORT) == port {
-                n += (sk_hears(__peek64(sk + SK_SPEAKS), sk + SK_LADDR) & hears) != 0
-            }
-        }
-        i += 1
-    }
-    return n
-}
-
 # Whether a socket takes packets to our address `dst`.
 proc sk_is_at(sk, dst) {
     alloc a := sk + SK_LADDR
@@ -1377,19 +1330,6 @@ proc sk_is_at(sk, dst) {
         return (__peek64(sk + SK_SPEAKS) & (SPEAKS_6 - addr_is_v4(dst))) != 0
     }
     return addr_same(a, dst)
-}
-
-# A port nobody uses, out of the range that is set aside for this.
-proc sk_free_port(kind) {
-    alloc tries := 0
-    loop tries < 1000 {
-        alloc port := 49152 + (rng_next() & 16383)
-        if sk_count(kind, port, SPEAKS_BOTH) == 0 {
-            return port
-        }
-        tries += 1
-    }
-    return 0
 }
 
 # === UDP ====================================================================
@@ -1410,7 +1350,7 @@ proc udp_new(speaks) {
 # Under the lock: see that it has a port.
 proc udp_name(sk) {
     if __peek64(sk + SK_LPORT) == 0 {
-        __poke64(sk + SK_LPORT, sk_free_port(__peek64(sk + SK_KIND)))
+        sk_take_port(sk, sk_free_port(__peek64(sk + SK_KIND)))
     }
     return 0
 }
@@ -1430,7 +1370,7 @@ proc udp_open(port, speaks) {
     } else {
         alloc sk := sk_new(SK_UDP, speaks)
         if sk != 0 {
-            __poke64(sk + SK_LPORT, port)
+            sk_take_port(sk, port)
             r := sk
         }
     }
@@ -1452,7 +1392,7 @@ proc udp_bind(sk, addr, port) {
         if __peek64(sk + SK_KIND) == SK_UDP and udp_in_the_way(sk, addr, port) != 0 {
             r := NET_EADDRINUSE
         } else {
-            __poke64(sk + SK_LPORT, port)
+            sk_take_port(sk, port)
         }
     }
     if r == 0 {
@@ -1472,11 +1412,11 @@ alloc udp_bound         := 0
 proc udp_in_the_way(sk, addr, port) {
     alloc hears := sk_hears(__peek64(sk + SK_SPEAKS), addr)
     alloc has := __peek64(sk + SK_OPTIONS)
-    alloc i := 0
-    loop i < SK_MAX {
-        alloc other := __peek64(sk_table + i * 8)
-        i += 1
-        if other == 0 or other == sk {
+    alloc next := sk_port_first(port)
+    loop next != 0 {
+        alloc other := next
+        next := sk_port_next(other)
+        if other == sk {
             continue
         }
         if __peek64(other + SK_KIND) != SK_UDP or __peek64(other + SK_LPORT) != port {
@@ -1535,9 +1475,6 @@ proc udp_take_error(sk) {
 
 # Whether the socket wants a packet with these addresses.
 proc udp_fits(sk, src, sport, dst, dport) {
-    if sk == 0 {
-        return 0
-    }
     if __peek64(sk + SK_LPORT) != dport or __peek64(sk + SK_KIND) != SK_UDP or sk_is_at(sk, dst) == 0 {
         return 0
     }
@@ -1551,9 +1488,8 @@ proc udp_find(src, sport, dst, dport) {
     alloc best := 0
     alloc most := -1
     alloc sharing := 0
-    alloc i := 0
-    loop i < SK_MAX {
-        alloc sk := __peek64(sk_table + i * 8)
+    alloc sk := sk_port_first(dport)
+    loop sk != 0 {
         if udp_fits(sk, src, sport, dst, dport) {
             alloc fits := (addr_is_none(sk + SK_LADDR) == 0) * 4 + (addr_is_none(sk + SK_RADDR) == 0) * 2
             fits += __peek64(sk + SK_SPEAKS) == SPEAKS_4
@@ -1574,7 +1510,7 @@ proc udp_find(src, sport, dst, dport) {
                 most := fits
             }
         }
-        i += 1
+        sk := sk_port_next(sk)
     }
     return best
 }
@@ -1882,15 +1818,14 @@ proc udp_input(src, dst, u, len) {
 
 # The `n` bytes at p are for a group, or for everybody: each socket gets them.
 proc udp_to_many(src, sport, dst, dport, p, n) {
-    alloc i := 0
-    loop i < SK_MAX {
-        alloc sk := __peek64(sk_table + i * 8)
+    alloc sk := sk_port_first(dport)
+    loop sk != 0 {
         if udp_fits(sk, src, sport, dst, dport) {
             if mg_wants(sk, dst) {
                 if fw_datagram(sk, src, sport) == FW_ALLOW { dg_put(sk, src, sport, dst, p, n) }
             }
         }
-        i += 1
+        sk := sk_port_next(sk)
     }
     return 1
 }
@@ -1902,9 +1837,8 @@ proc ip_init() {
     alloc addrs := kcalloc(16 * 7)
     arp_frame := kcalloc(64)
     arp_table := kcalloc(ARP_MAX * ARP_STRIDE)
-    sk_table := kcalloc(SK_MAX * 8)
     ip_next_id := rng_next() & 0xFFFF
-    if net_tx == 0 or arp_frame == 0 or arp_table == 0 or sk_table == 0 or addrs == 0 {
+    if net_tx == 0 or arp_frame == 0 or arp_table == 0 or addrs == 0 {
         return 0
     }
     addr_any := addrs
@@ -1915,7 +1849,7 @@ proc ip_init() {
     fail_by := addrs + 80
     dg_from := addrs + 96
     way_table := kcalloc(WAY_MAX * WAY_SIZE)
-    if way_table == 0 or fr_init() == 0 or mg_init() == 0 {
+    if way_table == 0 or sk_init() == 0 or tcp_init() == 0 or fr_init() == 0 or mg_init() == 0 {
         return 0
     }
     return ip6_init()

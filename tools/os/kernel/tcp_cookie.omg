@@ -1,0 +1,91 @@
+# tools/os/kernel/tcp_cookie.omg
+#
+# Calls that nobody has to remember (raw-mode x86-64; RFC 4987).
+#
+# Somebody who sends many calls from forged addresses never answers what we say to them.
+# If a socket were kept for each, there would soon be no place for others. So when many
+# are waiting for an answer, the next ones get one that has everything in it: our first
+# number is not from chance but a cookie, made from the addresses, the ports, the
+# caller's first number, the time, and how long its segments may be. Whoever really is
+# there sends it back with the third packet, plus one. Only then there is a socket.
+#
+# The cookie has no room for all that a call can ask for. Such a connection does without
+# selective acknowledgements, and its windows have at most 64 KiB. That is why the
+# first calls are remembered as usual.
+#
+# The lower three bits are a row of cookie_sizes, and the others come from a secret, so
+# that a stranger has to guess 29 bits. A cookie is good for one to two minutes.
+
+alloc COOKIE_TIME       := 6400            # ticks
+alloc COOKIE_SIZES      := 8
+
+alloc tcp_cookies_sent  := 0
+alloc tcp_cookies_good  := 0
+
+# Lengths of segments, by how a line usually shortens them. The last is for ourselves.
+proc cookie_size(i) {
+    if i == 0 { return 64 }
+    if i == 1 { return 536 }
+    if i == 2 { return 1220 }
+    if i == 3 { return 1360 }
+    if i == 4 { return 1400 }
+    if i == 5 { return 1440 }
+    if i == 6 { return 1460 }
+    return LO_ROOM - TCP_HDR
+}
+
+# The cookie for the segment being looked at, whose first number was `first`.
+proc cookie_make(first, time, size) {
+    alloc v := rng_name(__peek64(sg_src), __peek64(sg_src + 8))
+    v := rng_name(v ^ __peek64(sg_dst), __peek64(sg_dst + 8))
+    v := rng_name(v, (first << 32) | (sg_sport << 16) | sg_dport)
+    v := rng_name(v, (time << 3) | size)
+    return ((v << 3) | size) & 0xFFFFFFFF
+}
+
+# Answer a call without remembering it.
+proc tcp_send_cookie(parent) {
+    alloc size := COOKIE_SIZES - 1
+    loop size > 0 and cookie_size(size) > sg_mss { size -= 1 }
+    tk_set(parent, TK_COOKIES, pit_ticks + 2 * COOKIE_TIME)
+    tcp_cookies_sent += 1
+    alloc first := cookie_make(sg_seq, __udiv(pit_ticks, COOKIE_TIME), size)
+    return tcp_say(first, seq_add(sg_seq, 1), TF_SYN | TF_ACK, 65535, tcp_most(sg_src) - TCP_HDR)
+}
+
+# The segment is not for a connection that we know. When it brings a cookie back, make
+# the socket for it, as if it had been there since the call. Returns that, 0 when there is
+# no cookie in it, or NET_EAGAIN when it has to wait.
+proc tcp_take_cookie(parent) {
+    if pit_ticks >= tk(parent, TK_COOKIES) {
+        return 0
+    }
+    alloc cookie := seq_add(sg_ack, -1)
+    alloc first := seq_add(sg_seq, -1)
+    alloc time := __udiv(pit_ticks, COOKIE_TIME)
+    alloc size := cookie & (COOKIE_SIZES - 1)
+    if cookie != cookie_make(first, time, size) {
+        if time == 0 or cookie != cookie_make(first, time - 1, size) {
+            return 0
+        }
+    }
+    if tcp_is_full(parent) {
+        return NET_EAGAIN
+    }
+    alloc sk := tcp_child(parent)
+    if sk == 0 {
+        return NET_EAGAIN
+    }
+    tcp_cookies_good += 1
+    alloc seq := sg_seq
+    sg_seq := first
+    sg_mss := cookie_size(size)
+    sg_scale := -1
+    sg_sack_ok := 0
+    tcp_take_syn(sk)
+    sg_seq := seq
+    tk_set(sk, TK_RCV_ADV, seq_add(seq, 65535))
+    tcp_begin_at(sk, TS_SYN_RCVD, cookie)
+    tk_set(sk, TK_RTX_TRIES, 1)             # nobody knows how long the answer took
+    return sk
+}
