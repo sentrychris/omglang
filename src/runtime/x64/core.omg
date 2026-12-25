@@ -227,6 +227,10 @@ alloc rt_destroying := 0
 
 proc rt_destroy(tag, v) {
     if tag == T_STR {
+        alloc place := rt_place(v)
+        if __peek64(place) == v {
+            __poke64(place, 0)
+        }
         rt_free(v, rt_str_size(__peek64(v + S_BYTES)))
         return 0
     }
@@ -341,16 +345,44 @@ proc rt_str_alloc(nbytes) {
     return s
 }
 
-# How many characters the UTF-8 bytes at p hold: every byte that is not
-# a continuation byte starts one.
+# How many bytes the character at p takes, of the n that are left. Text
+# need not be UTF-8: a byte that is not part of a whole character is a
+# character on its own, so every byte belongs to exactly one.
+proc rt_utf8_len(p, n) {
+    alloc b := __peek8(p)
+    if b < 192 or b >= 248 {
+        return 1
+    }
+    alloc want := 2
+    if b >= 240 {
+        want := 4
+    } elif b >= 224 {
+        want := 3
+    }
+    if want > n {
+        return 1
+    }
+    alloc i := 1
+    loop i < want {
+        if (__peek8(p + i) & 192) != 128 {
+            return 1
+        }
+        i := i + 1
+    }
+    return want
+}
+
+# How many characters the n bytes at p hold.
 proc rt_utf8_count(p, n) {
     alloc count := 0
     alloc i := 0
     loop i < n {
-        if (__peek8(p + i) & 192) != 128 {
-            count := count + 1
+        if __peek8(p + i) < 128 {
+            i := i + 1
+        } else {
+            i := i + rt_utf8_len(p + i, n - i)
         }
-        i := i + 1
+        count := count + 1
     }
     return count
 }
@@ -427,29 +459,82 @@ proc rt_str_concat(a, b) {
     alloc s := rt_str_alloc(na + nb)
     __memcpy(s + S_DATA, a + S_DATA, na)
     __memcpy(s + S_DATA + na, b + S_DATA, nb)
-    __poke64(s + S_CHARS, __peek64(a + S_CHARS) + __peek64(b + S_CHARS))
+    if (__peek8(b + S_DATA) & 192) == 128 {
+        # b starts in the middle of a character, perhaps the last of a.
+        __poke64(s + S_CHARS, rt_utf8_count(s + S_DATA, na + nb))
+    } else {
+        __poke64(s + S_CHARS, __peek64(a + S_CHARS) + __peek64(b + S_CHARS))
+    }
     return s
+}
+
+# The place that was looked up last in a string with characters of
+# several bytes. The next one is looked for from there, so going through
+# a text one character after the other takes a step for each and not a
+# walk from its start. There are 16 records of 32 bytes, and the address
+# of a string says which is its own: [0] the string (0 for none), [8] the
+# number of the character, [16] its byte.
+alloc rt_places := 0
+
+proc rt_place(s) {
+    return rt_places + (__lsr(s * -7046029254386353131, 60) << 5)
+}
+
+proc rt_place_set(s, idx, off) {
+    alloc place := rt_place(s)
+    __poke64(place, s)
+    __poke64(place + 8, idx)
+    __poke64(place + 16, off)
+    return 0
 }
 
 # Byte offset of character `idx` (0 <= idx <= characters).
 proc rt_str_offset(s, idx) {
     alloc nbytes := __peek64(s + S_BYTES)
-    if __peek64(s + S_CHARS) == nbytes {
+    alloc nchars := __peek64(s + S_CHARS)
+    if nchars == nbytes {
         return idx
     }
+    # From the start, the end or the last place, whichever is nearest.
     alloc p := s + S_DATA
+    alloc at := 0
     alloc off := 0
-    alloc seen := 0
-    loop off < nbytes {
-        if (__peek8(p + off) & 192) != 128 {
-            if seen == idx {
-                return off
-            }
-            seen := seen + 1
-        }
-        off := off + 1
+    alloc far := idx
+    if nchars - idx < far {
+        at := nchars
+        off := nbytes
+        far := nchars - idx
     }
-    return nbytes
+    alloc place := rt_place(s)
+    if __peek64(place) == s {
+        alloc d := idx - __peek64(place + 8)
+        if d < 0 {
+            d := 0 - d
+        }
+        if d < far {
+            at := __peek64(place + 8)
+            off := __peek64(place + 16)
+        }
+    }
+    loop at < idx {
+        off := off + rt_utf8_len(p + off, nbytes - off)
+        at := at + 1
+    }
+    loop at > idx {
+        # The character before: up to three bytes that go on with it, if
+        # the byte in front of them starts one of just that length.
+        alloc start := off - 1
+        loop off - start < 4 and start > 0 and (__peek8(p + start) & 192) == 128 {
+            start := start - 1
+        }
+        if rt_utf8_len(p + start, nbytes - start) != off - start {
+            start := off - 1
+        }
+        off := start
+        at := at - 1
+    }
+    rt_place_set(s, idx, off)
+    return off
 }
 
 # The one-character string for an ASCII code: shared, never freed.
@@ -458,6 +543,8 @@ proc rt_char_str(code) {
 }
 
 proc rt_chars_init() {
+    rt_places := rt_alloc(512)
+    __memset(rt_places, 0, 512)
     rt_chars := rt_alloc(1024)
     alloc i := 0
     loop i < 128 {
@@ -474,20 +561,19 @@ proc rt_chars_init() {
 proc rt_str_char_at(s, idx) {
     alloc nbytes := __peek64(s + S_BYTES)
     if __peek64(s + S_CHARS) == nbytes {
-        # Not ASCII when the text is not UTF-8: a byte from 192 up that
-        # nothing continues is a character on its own.
+        # Not ASCII when the text is not UTF-8.
         alloc c := __peek8(s + S_DATA + idx)
         if c != 0 and c < 128 {
             return rt_char_str(c)
         }
         return rt_str_from(s + S_DATA + idx, 1)
     }
-    alloc off := rt_str_offset(s, idx)
-    alloc end := off + 1
-    loop end < nbytes and (__peek8(s + S_DATA + end) & 192) == 128 {
-        end := end + 1
+    alloc p := s + S_DATA + rt_str_offset(s, idx)
+    alloc n := rt_utf8_len(p, s + S_DATA + nbytes - p)
+    if n == 1 and __peek8(p) < 128 and __peek8(p) != 0 {
+        return rt_char_str(__peek8(p))
     }
-    return rt_str_from(s + S_DATA + off, end - off)
+    return rt_str_from(p, n)
 }
 
 # Characters [start, end) of s, bounds already clamped. Owned.

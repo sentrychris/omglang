@@ -450,10 +450,11 @@ OMG_EOF
 fi
 
 BROKEN="$REPO_ROOT/tests/regression/broken_text.omg"
-assert_eq "text that is not UTF-8, on the VM" "every byte" "$("$OMG_NATIVE" "$BROKEN" 2>&1)"
+BROKEN_WANT=$(tr -d '\r' < "$REPO_ROOT/tests/regression/broken_text.expected")
+assert_eq "text that is not UTF-8, on the VM" "$BROKEN_WANT" "$("$OMG_NATIVE" --vm "$BROKEN" 2>&1 | tr -d '\r')"
 "$OMG_NATIVE" --build "$BROKEN" "$TMPDIR_TEST/broken_text" >/dev/null 2>&1
-assert_eq "text that is not UTF-8, in x86-64 builds" "every byte" "$("$TMPDIR_TEST/broken_text" 2>&1)"
+assert_eq "text that is not UTF-8, in builds" "$BROKEN_WANT" "$("$TMPDIR_TEST/broken_text" 2>&1 | tr -d '\r')"
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$BROKEN" "$TMPDIR_TEST/broken_text_c" --target c >/dev/null 2>&1
-    assert_eq "text that is not UTF-8, in C builds" "every byte" "$("$TMPDIR_TEST/broken_text_c" 2>&1)"
+    assert_eq "text that is not UTF-8, in C builds" "$BROKEN_WANT" "$("$TMPDIR_TEST/broken_text_c" 2>&1 | tr -d '\r')"
 fi

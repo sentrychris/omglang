@@ -1630,6 +1630,18 @@ static size_t omg_str_char_count(OmgStr *s) {
     return n;
 }
 
+/* The place that was looked up last in a string with characters of
+ * several bytes. The next one is looked for from there, so going through
+ * a text one character after the other takes a step for each and not a
+ * walk from its start. The address of a string says which of the records
+ * is its own. */
+typedef struct { const OmgStr *s; int64_t idx; size_t off; } OmgPlace;
+static OmgPlace omg_places[16];
+
+static inline OmgPlace *omg_place(const OmgStr *s) {
+    return &omg_places[((uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull) >> 60];
+}
+
 /* Compute byte offset of the `idx`-th code point (0 <= real <= total).
  * Negative `idx` counts from the end. Returns -1 if out of range. */
 static int64_t omg_str_byte_offset(OmgStr *s, int64_t idx) {
@@ -1637,12 +1649,23 @@ static int64_t omg_str_byte_offset(OmgStr *s, int64_t idx) {
     if (idx < 0) idx += total;
     if (idx < 0 || idx > total) return -1;
     if ((size_t)total == s->len) return idx; /* pure single-byte fast path */
+    /* From the start, the end or the last place, whichever is nearest. */
     size_t off = 0;
-    int64_t i = 0;
-    while (i < idx && off < s->len) {
-        off += omg_utf8_advance(s->data + off, s->len - off);
-        i++;
+    int64_t i = 0, far = idx;
+    if (total - idx < far) { i = total; off = s->len; far = total - idx; }
+    OmgPlace *place = omg_place(s);
+    if (place->s == s && llabs(idx - place->idx) < far) { i = place->idx; off = place->off; }
+    for (; i < idx; i++) off += omg_utf8_advance(s->data + off, s->len - off);
+    for (; i > idx; i--) {
+        /* The character before: up to three bytes that go on with it, if
+         * the byte in front of them starts one of just that length. */
+        size_t at = off - 1;
+        while (off - at < 4 && at > 0 && ((unsigned char)s->data[at] & 0xC0) == 0x80) at--;
+        off = omg_utf8_advance(s->data + at, s->len - at) == off - at ? at : off - 1;
     }
+    place->s = s;
+    place->idx = idx;
+    place->off = off;
     return (int64_t)off;
 }
 
@@ -2224,6 +2247,8 @@ static void omg_free_later(Value v) {
 OMG_NOINLINE static void omg_free_object(Value v) {
     if (v.tag == OMG_STR) {
         OmgStr *t = v.v.s;
+        OmgPlace *place = omg_place(t);
+        if (place->s == t) place->s = NULL;
         if (t->data != (const char *)(t + 1)) free((char *)t->data);
         free(t);
         return;
@@ -2688,6 +2713,14 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
     return omg_bool(1);
 }
 
+/* Does a character of the text end at byte `end`, seen from `at`, where
+ * one starts? In UTF-8 it does wherever a word was found. */
+static int omg_ends_whole(const char *s, size_t n, size_t at, size_t end) {
+    if (end >= n || ((unsigned char)s[end] & 0xC0) != 0x80) return 1;
+    while (at < end) at += omg_utf8_advance(s + at, n - at);
+    return at == end;
+}
+
 /* str_find(s, sub[, start]) — first code-point index of `sub` in `s` at
  * or after `start` (negative from end, clamped to 0), or -1 if not found. */
 static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
@@ -2722,7 +2755,13 @@ static Value omg_builtin_str_find3(Value s, Value sub, Value start_v) {
     size_t pos = start_byte;
     int64_t cp = start;
     while (pos <= limit) {
-        if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)) {
+        if (sdata[pos] == first && (sub_len == 1 || memcmp(sdata + pos, subdata, sub_len) == 0)
+            && omg_ends_whole(sdata, slen, pos, pos + sub_len)) {
+            /* What is there will probably be looked at next. */
+            OmgPlace *place = omg_place(hay);
+            place->s = hay;
+            place->idx = cp;
+            place->off = pos;
             return omg_int(cp);
         }
         pos += omg_utf8_advance(sdata + pos, slen - pos);
