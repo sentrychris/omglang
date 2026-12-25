@@ -7,7 +7,7 @@
 #    exact 20 MiB / 20 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS 2 superblock at
-#    LBA 2048, all 14 files by way of the file table, the EFI system
+#    LBA 2048, all 15 files by way of the file table, the EFI system
 #    partition at LBA 32768 with a BOOTX64.EFI that holds the same kernel, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
@@ -15,8 +15,10 @@
 # 5. tools/os/image.omg copies files in and out of an image, finds damage, and
 #    gets by with one good copy of the file table. tools/os/omgfs.omg, which it
 #    and build_os.omg use, is compared with a model of a filesystem.
-# 6. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies its sound card.
-# 7. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
+# 6. tools/os/install puts the system in an image file, and refuses to write to
+#    anything else, or over a file without the right words.
+# 7. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies its sound card.
+# 8. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
 #    on Windows (verifies COM1 self-test: CPUID/MHz, PCI scan, PIT preemption,
 #    OMG-VM fib(15)=610 & sysinfo.omg, SB16 DMA audio, Desktop ready, PNG).
 
@@ -338,6 +340,7 @@ proc main() {
         ["sysinfo.omg", "cpu_mhz()"],
         ["about", "It is a compiled OMG program"],
         ["fetch", "give a file name to save"],
+        ["omg-install", "To go on, type: erase"],
         ["bios.bin", "[BOOT] Stage 2"],
         ["bootx64.efi", "UEFI loader"],
     ]
@@ -357,7 +360,7 @@ proc main() {
         }
         alloc ent := places[exp_name] * 128
         alloc parent := 0
-        if exp_name in ["about", "fetch"] { parent := places["bin"] }
+        if exp_name in ["about", "fetch", "omg-install"] { parent := places["bin"] }
         if exp_name in ["bios.bin", "bootx64.efi"] { parent := places["boot"] }
         alloc fsize := u32_le(table, ent + 8)
         alloc start := u32_le(table, ent + 40)
@@ -491,7 +494,7 @@ check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS 2 superblock at LBA 2048 (3840 blocks of 4096 bytes, 30 for the file table)" "$verify_out"
-check_verify_tag omgfs_files "All 14 files are in the file table, with their contents where it says" "$verify_out"
+check_verify_tag omgfs_files "All 15 files are in the file table, with their contents where it says" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 602/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 check_verify_tag efi         "The FAT16 partition has a BOOTX64.EFI for UEFI with the same kernel" "$verify_out"
@@ -623,7 +626,7 @@ FS_OFF=$((2048 * 512))
 
 # How much is free depends on the size of the programs on it.
 OS_NEW=$(image check "$OS_W/files.img")
-assert_eq "a new image has 14 files and nothing wrong" "14 files, 4 directories, N KiB free, 0 problems" \
+assert_eq "a new image has 15 files and nothing wrong" "15 files, 4 directories, N KiB free, 0 problems" \
     "$(printf '%s\n' "$OS_NEW" | sed 's/[0-9]* KiB/N KiB/')"
 image put "$OS_W/files.img" "$OS_W/large.bin" some/where/large.bin
 image put "$OS_W/files.img" "$OS_W/short.txt"
@@ -643,7 +646,7 @@ assert_contains "a directory with something in it stays" "is not empty" "$(image
 assert_contains "a file that is not there is an error" "there is no nothing.txt" "$(image rm "$OS_W/files.img" nothing.txt)"
 image link "$OS_W/files.img" ../../short.txt some/where/link
 assert_contains "a link is shown with what it leads to" "link -> ../../short.txt" "$(image ls "$OS_W/files.img" some/where)"
-assert_contains "check counts it" "16 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
+assert_contains "check counts it" "17 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
 assert_contains "it has no contents of its own" "is a link to ../../short.txt" "$(image get "$OS_W/files.img" some/where/link "$OS_W/link.txt")"
 assert_contains "and is not written over" "is a link to ../../short.txt" "$(image put "$OS_W/files.img" "$OS_W/short.txt" some/where/link)"
 assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_W/files.img" x short.txt)"
@@ -696,6 +699,146 @@ assert_contains "a file that is no disk image is refused" "this is not a disk im
 
 wait "$rules_pid"
 assert_contains "omgfs.omg does what a model of a filesystem does, 1500 times" "omgfs ok" "$(tr -d '\r' < "$OS_W/rules.out")"
+
+# === Installing into an Image File ============================================
+section "OMG-OS: installing (tools/os/install)"
+
+"$OMG_NATIVE" --build tools/os/install/install.omg "$OS_W/install" > "$OS_W/install.out" 2>&1
+if is_executable "$OS_W/install"; then
+    pass "tools/os/install/install.omg builds to native executable"
+else
+    fail "tools/os/install/install.omg builds to native executable" "$(cat "$OS_W/install.out")"
+fi
+
+"$OMG_NATIVE" --build tests/fixtures/os/install-rules.omg "$OS_W/install-rules" > "$OS_W/rules.out" 2>&1 \
+    && "$OS_W/install-rules" >> "$OS_W/rules.out" 2>&1
+assert_contains "a disk that fails at any moment, or loses what is written to it, is noticed" "install ok" \
+    "$(tr -d '\r' < "$OS_W/rules.out")"
+
+# install <args>: the installer with the system of the default image. What is
+# typed comes from stdin.
+install() {
+    "$OS_W/install" "$@" 2>&1 | tr -d '\r'
+}
+# refused <description> <why> <args>: it says why, and exits with an error.
+refused() {
+    local name="$1" why="$2" out rc
+    shift 2
+    out=$("$OS_W/install" "$@" 2>&1 < /dev/null)
+    rc=$?
+    if [ "$rc" != 0 ]; then
+        assert_contains "$name" "$why" "$out"
+    else
+        fail "$name" "it ended without an error: $out"
+    fi
+}
+
+# Except on OMG OS it writes to ordinary files and to nothing else. The devices
+# here are ones that nothing can be lost on.
+OS_FROM=(--from "$OS_W/omgos.img")
+refused "without an image file there is nothing to install on" "only be put in an image file" "${OS_FROM[@]}"
+refused "nor are there disks to show" "a computer that runs OMG OS" --list
+refused "a directory is refused" "is not an ordinary file" "${OS_FROM[@]}" --image "$OS_W"
+# There is no computer with so many disks, but the name is what counts.
+refused "a disk of Windows is refused by its name" "never to a device" "${OS_FROM[@]}" --image '\\.\PhysicalDrive999'
+refused "written either way" "never to a device" "${OS_FROM[@]}" --image '//?/PhysicalDrive999'
+if [ -z "$OMG_WINDOWS" ]; then
+    refused "a device is refused" "never to a device" "${OS_FROM[@]}" --image /dev/null
+    ln -sf /dev/null "$OS_W/to-null.img"
+    refused "and a link to one" "never to a device" "${OS_FROM[@]}" --image "$OS_W/to-null.img"
+    ln -sf "$OS_W/not-there" "$OS_W/to-nothing.img"
+    refused "and a link to nothing" "a link to something that is not there" "${OS_FROM[@]}" --image "$OS_W/to-nothing.img"
+    rm -f "$OS_W/pipe.img"
+    mkfifo "$OS_W/pipe.img"
+    refused "and a pipe" "is not an ordinary file" "${OS_FROM[@]}" --image "$OS_W/pipe.img"
+    # A disk whose number (240, for experiments) has no driver. Only root can make one.
+    rm -f "$OS_W/disk.img"
+    if mknod "$OS_W/disk.img" b 240 0 2>/dev/null; then
+        refused "and a disk" "never to a device" "${OS_FROM[@]}" --image "$OS_W/disk.img"
+        rm -f "$OS_W/disk.img"
+    fi
+fi
+refused "an image that is too small is refused" "is too small" "${OS_FROM[@]}" --image "$OS_W/disk.img" --size 50M
+refused "and a name that cannot be one" "cannot be the name of a computer" "${OS_FROM[@]}" --image "$OS_W/disk.img" --name "my pc"
+refused "and a time zone that is not there" "there is no time zone" "${OS_FROM[@]}" --image "$OS_W/disk.img" --zone Mars
+refused "and a source that is not OMG OS" "" --from "$OS_W/short.txt" --image "$OS_W/disk.img"
+if [ -e "$OS_W/disk.img" ]; then
+    fail "and none of that makes a file" "$(ls -l "$OS_W/disk.img")"
+else
+    pass "and none of that makes a file"
+fi
+
+# A file that is there is only written to after "erase" and its name.
+truncate -s 200M "$OS_W/disk.img"
+printf 'precious' | dd of="$OS_W/disk.img" bs=1 seek=5000 conv=notrunc 2>/dev/null
+OS_SUM=$(cksum < "$OS_W/disk.img")
+for answer in "yes" "erase" "erase disk" "ERASE disk.img" ""; do
+    out=$(printf 'attic\nUTC\n%s\n' "$answer" | install "${OS_FROM[@]}" --image "$OS_W/disk.img")
+    assert_contains "'$answer' is not enough to go on" "Nothing was changed." "$out"
+done
+assert_contains "nor is the end of the input" "Nothing was changed." \
+    "$(install "${OS_FROM[@]}" --image "$OS_W/disk.img" < /dev/null)"
+# Nor is one written to when there is nothing to put in it.
+cp "$OS_W/omgos.img" "$OS_W/no-boot.img"
+image rm "$OS_W/no-boot.img" usr/lib/boot/bios.bin
+assert_contains "a system that cannot start is not installed" "it has no /usr/lib/boot/bios.bin" \
+    "$(printf 'attic\nUTC\nerase disk.img\n' | install --from "$OS_W/no-boot.img" --image "$OS_W/disk.img")"
+assert_eq "and the file is as it was" "$OS_SUM" "$(cksum < "$OS_W/disk.img")"
+truncate -s 200M "$OS_W/large.img"
+"$OS_W/install" "${OS_FROM[@]}" --image "$OS_W/large.img" --name a --zone UTC <<< "erase large.img" >/dev/null 2>&1
+OS_SUM=$(cksum < "$OS_W/large.img")
+assert_contains "an image is not installed over itself" "is the same file as" \
+    "$(printf 'attic\nUTC\nerase large.img\n' | install --from "$OS_W/large.img" --image "$OS_W/large.img")"
+assert_eq "and is as it was" "$OS_SUM" "$(cksum < "$OS_W/large.img")"
+rm -f "$OS_W/large.img"
+out=$(printf 'my pc\nattic\nnew\nnew_york\nerase disk.img\n' | install "${OS_FROM[@]}" --image "$OS_W/disk.img")
+assert_contains "a name that cannot be one is asked for again" "only letters, digits and hyphens" "$out"
+assert_contains "and so is a time zone that could be several" "America/New_York, America/North_Dakota/New_Salem" "$out"
+assert_contains "with the right words it installs" "OMG OS is installed in" "$out"
+
+assert_contains "nothing is wrong with the files" ", 0 problems" "$(image check "$OS_W/disk.img")"
+for file in /bin/about /bin/omg-install /usr/lib/boot/bios.bin; do
+    image get "$OS_W/omgos.img" "$file" "$OS_W/was"
+    image get "$OS_W/disk.img" "$file" "$OS_W/is"
+    if [ -s "$OS_W/was" ] && cmp -s "$OS_W/was" "$OS_W/is"; then
+        pass "$file is there"
+    else
+        fail "$file is there" "$(ls -l "$OS_W/was" "$OS_W/is" 2>&1)"
+    fi
+done
+image get "$OS_W/disk.img" /etc/hostname "$OS_W/is"
+assert_eq "the computer has its name" "attic" "$(cat "$OS_W/is")"
+image get "$OS_W/disk.img" /etc/timezone "$OS_W/is"
+assert_eq "and its time zone" "America/New_York" "$(cat "$OS_W/is")"
+image get "$OS_W/disk.img" /etc/localtime "$OS_W/is"
+if [ "$(uname -s)" = Linux ]; then
+    assert_eq "which other systems can read" "2026-07-01 08:00 EDT, 2026-12-01 07:00 EST" \
+        "$(for day in 2026-07-01 2026-12-01; do TZ=":$OS_W/is" date -d "$day 12:00 UTC" "+%F %H:%M %Z"; done | paste -sd, | sed 's/,/, /')"
+fi
+
+# What the tools of Linux say about the partitions.
+PATH="$PATH:/usr/sbin:/sbin"
+if ! command -v sfdisk >/dev/null || ! command -v fsck.fat >/dev/null; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "sfdisk and fsck.fat are installed" "OMG_OS_REQUIRE_QEMU is set and they are not there"
+    else
+        echo "  (skipped: sfdisk and fsck.fat are not installed)"
+    fi
+else
+    assert_eq "sfdisk finds nothing wrong with the partitions" "No errors detected." \
+        "$(sfdisk --verify "$OS_W/disk.img" 2>&1 | sed -n 2p)"
+    assert_eq "for a BIOS, for UEFI, and for the files" "2048 16384 21686148-6449-6E6F-744E-656564454649
+18432 131072 C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+149504 258048 EDA1483A-C765-4D17-A9D8-7F614E070F28" \
+        "$(sfdisk -d "$OS_W/disk.img" 2>/dev/null | sed -n 's/.*start= *\([0-9]*\), size= *\([0-9]*\), type=\([^,]*\),.*/\1 \2 \3/p')"
+    dd if="$OS_W/disk.img" of="$OS_W/efi.img" bs=1M skip=9 count=64 2>/dev/null
+    if out=$(fsck.fat -n "$OS_W/efi.img" 2>&1); then
+        pass "fsck.fat finds nothing wrong with the EFI partition"
+    else
+        fail "fsck.fat finds nothing wrong with the EFI partition" "$out"
+    fi
+fi
+rm -f "$OS_W/disk.img" "$OS_W/efi.img"
 
 # === Launcher Scripts ========================================================
 section "OMG-OS: launcher scripts"

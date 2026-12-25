@@ -50,7 +50,7 @@ bin/omg tools/os/build_system.omg omgos       # about 6 seconds
 ./tools/os/run-qemu.sh omgos.img -m 256M
 ```
 
-It compiles the programs listed in [`tools/os/system.toml`](system.toml) and puts them on a disk of 128 MiB (`--size` changes that) together with the fonts, the services and the OMG toolchain. The kernel then starts `/bin/init`, which starts the desktop (see [`tools/init`](../init/) and [`tools/desktop`](../desktop/)). To put a program of yours on the disk, add a line to that file, or `--add FILE=bin/NAME`.
+It compiles the programs listed in [`tools/os/system.toml`](system.toml) and puts them on a disk of 160 MiB (`--size` changes that) together with the fonts, the services and the OMG toolchain. The kernel then starts `/bin/init`, which starts the desktop (see [`tools/init`](../init/) and [`tools/desktop`](../desktop/)). To put a program of yours on the disk, add a line to that file, or `--add FILE=bin/NAME`.
 
 ### 2. Boot in Oracle VirtualBox (Windows)
 
@@ -105,7 +105,11 @@ Files are kept on the disk that holds the image, if that is an IDE disk, a SATA 
 
 A stick can be pulled out while the system runs. Then saving says that it failed, and once the stick is plugged in again, into any port, its files can be used as before. Wait until saving has finished before you pull it out. The same goes for the card in a card reader; what was going to the old card is never written to the new one. Of a reader with several slots only the first is used. Another stick with OMGFS on it takes the place of one that is gone, but a disk that was there all the time does not. When the system starts, it looks for its files on USB only if no other disk holds the same kernel, because sticks take a second or so to turn up.
 
-Other disks are only read, to see whether they hold OMGFS and how they are divided, until somebody [mounts](#disks-from-other-systems) them, or a program writes to [the disk itself](#disks-as-files). The partitions of USB sticks are mounted by themselves. `reboot` and `shutdown` let the disks finish first. The SATA, NVMe and USB drivers have so far run in QEMU only.
+Other disks are only read, to see whether they hold OMGFS and how they are divided, until somebody [mounts](#disks-from-other-systems) them or [installs](#5-install-it-on-a-disk) on them. The partitions of USB sticks are mounted by themselves. `reboot` and `shutdown` let the disks finish first. The SATA, NVMe and USB drivers have so far run in QEMU only.
+
+### 5. Install It on a Disk
+
+`Install OMG OS` in the list of programs, or `admin omg-install` in the terminal, puts the system on another disk of the computer, which then starts by itself, from a BIOS and from UEFI. It shows all disks and what is on them, and **everything on the chosen one is lost**. On Linux the same program makes an image file of any size. [`install/README.md`](install/README.md) says how it works and what keeps the other disks safe. Installing has been tested in QEMU only.
 
 ---
 
@@ -120,7 +124,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), the starter files (one of them a compiled program), and Fixed VHD writer |
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 2 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
-| [`tools/os/install/table.omg`](install/table.omg) | Partition tables from the outside: reads MBR and GPT, makes GPT |
+| [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 256-entry 64-bit IDT, turning interrupts off and on together with the kernel lock, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
@@ -396,7 +400,7 @@ They belong to root and group 6. Writing to a disk with something on it that is 
 
 ### Files in an Image
 
-Files can be moved in and out of an image while no machine is running from it. The image can have a GPT, as that of a disk made with other tools:
+Files can be moved in and out of an image while no machine is running from it. That can also be the image of an installed disk, with a GPT:
 
 ```sh
 bin/omg tools/os/image.omg ls omgos.img
@@ -447,7 +451,7 @@ Started by UEFI, the kernel finds the same things in the same places, except tho
 
 ### 20 MiB Disk & Fixed VHD Map
 
-This is the image that `build_os.omg` makes. The system also starts from a disk with a GPT: stage 1 in the first sector, with the sector of stage 2 in its bytes 432 to 439, stage 2 and the kernel 15 sectors after it in a partition of the type "BIOS boot", `BOOTX64.EFI` in an EFI system partition, and OMGFS, of up to 2 TiB, in one of the type `eda1483a-c765-4d17-a9d8-7f614e070f28`. The files for that are on every image: `/usr/lib/boot/bios.bin`, which is stage 1, stage 2 and the kernel one after the other, and `/usr/lib/boot/bootx64.efi`.
+This is the image that `build_os.omg` makes. A disk that was [installed](install/README.md#how-the-disk-is-divided) is divided in another way.
 
 | Sector (LBA) | Byte Offset | Size | Contents |
 | ------------ | ----------- | ---- | -------- |
@@ -660,7 +664,7 @@ Every freshly built image has these files:
 10. `sysinfo.omg` — full hardware/OS telemetry report (`cpu_mhz()`, `pci_count()`, RAM, tasks, OMGFS, uptime — also verified during boot self-test)
 11. `bin/about` — a compiled program ([`programs/about.omg`](programs/about.omg)) that says where and when it runs (run by the boot self-test)
 12. `bin/fetch` — a program that gets a file from the web ([`programs/fetch.omg`](programs/fetch.omg))
-13. `usr/lib/boot/bios.bin` and `bootx64.efi` — the boot loaders with the kernel, for [disks with a GPT](#20-mib-disk--fixed-vhd-map)
+13. `bin/omg-install` — [the installer](install/README.md), and `usr/lib/boot/bios.bin` and `bootx64.efi`, the boot loaders with the kernel, which it writes to a disk
 
 ---
 

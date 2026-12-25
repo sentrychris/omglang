@@ -233,7 +233,7 @@ for osb_p in utest ubad ufiles; do
     osb_add+=(--add "$OSB_W/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/programs" 2>&1)
-assert_contains "and with more programs on it" "17 files" "$osb_build"
+assert_contains "and with more programs on it" "18 files" "$osb_build"
 
 # With programs that use the whole terminal, for the machine of osb_terminal.
 osb_add=()
@@ -243,7 +243,7 @@ for osb_p in tests/fixtures/os/uterm.omg tools/nano.omg examples/games/tetris.om
     osb_add+=(--add "$OSB_W/$osb_name")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/terminal" 2>&1)
-assert_contains "and with full-screen programs on it" "17 files" "$osb_build"
+assert_contains "and with full-screen programs on it" "18 files" "$osb_build"
 
 # With programs that start programs, for the machine of osb_spawn. Two are in
 # raw mode and can make any system call. That mode has no import, so what they
@@ -268,13 +268,13 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((28 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((29 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/uinit.omg" "$OSB_W/uinit" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/uinit=bin/init" "$OSB_W/first" 2>&1)
-assert_contains "and with a first program on it" "15 files" "$osb_build"
+assert_contains "and with a first program on it" "16 files" "$osb_build"
 
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
@@ -1338,7 +1338,7 @@ for osb_p in umounts ublock; do
     osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "17 files" "$osb_build"
+assert_contains "an image with programs for that" "18 files" "$osb_build"
 
 # osb_fsck <image> <MiB where it starts> <MiB>: what fsck.fat says about a
 # partition, without its version and the line that counts the files.
@@ -1439,6 +1439,135 @@ assert_eq "fsck.fat finds nothing wrong on that either" "" "$(osb_fsck "$osb_d/d
 mcopy -s -n -i "$osb_d/disk.img@@3M" '::*' "$osb_d/disk/"
 assert_eq "and it has all files" "a line from Linux|twelve bytes|before the end" \
     "$(cat "$osb_d/disk/from-linux.txt")|$(cat "$osb_d/disk/b")|$(cat "$osb_d/disk/last.txt")"
+}
+
+# === Installing =============================================================
+
+osb_part_install() {
+section "OMG-OS: installing on a disk"
+
+# sda is the disk that is started from, sdb an empty one, sdc has files on it and is
+# in use, the first sector of sdd cannot be read, and the sticks have something at the
+# start that must stay.
+osb_d="$OSB_W/install"
+mkdir -p "$osb_d"
+truncate -s 160M "$osb_d/new.img" "$osb_d/empty.img" "$osb_d/one.img" "$osb_d/two.img"
+printf 'precious one' | dd of="$osb_d/one.img" conv=notrunc 2>/dev/null
+printf 'precious two' | dd of="$osb_d/two.img" conv=notrunc 2>/dev/null
+cp "$OSB_W/other.img" "$osb_d/used.img"
+truncate -s 160M "$osb_d/bad.img"
+cat > "$osb_d/bad.cfg" <<'EOS'
+[inject-error]
+event = "read_aio"
+errno = "5"
+sector = "0"
+EOS
+osb_sums=$(cksum "$osb_d"/{one,two,used}.img)
+osb_start install - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -drive "if=none,id=os,format=raw,snapshot=on,file=$osb_img" -device ide-hd,drive=os,bus=ide.0,bootindex=0 \
+    -drive "if=none,id=new,format=raw,file=$osb_d/new.img" -device ide-hd,drive=new,bus=ide.1 \
+    -drive "if=none,id=used,format=raw,file=$osb_d/used.img" -device ide-hd,drive=used,bus=ide.2 \
+    -drive "if=none,id=bad,format=raw,rerror=report,file.driver=blkdebug,file.config=$osb_d/bad.cfg,file.image.filename=$osb_d/bad.img" \
+    -device ide-hd,drive=bad,bus=ide.3 \
+    -drive "if=none,id=one,format=raw,file=$osb_d/one.img" -drive "if=none,id=two,format=raw,file=$osb_d/two.img" \
+    -device qemu-xhci,id=usb -device usb-storage,id=st1,drive=one,bus=usb.0
+osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB .*, disk$'
+osb_type "mount sdc1 /used"
+osb_wait '^\[TERM\] /used: '
+osb_type "omg-install --name attic --zone berlin"
+osb_wait '^\[TERM\] Which one is for OMG OS'
+assert_eq "the installer shows the disks and asks" "0" "$?"
+osb_shows=$(tr -d '\r' < "$OSB_LOG" | sed -n 's/^\[TERM\] //; /omg-install --name/,$p')
+assert_contains "it says what is on them" "partition 2, 4 MB: FAT16 (OMG-OS), for UEFI" "$osb_shows"
+osb_type "1"
+osb_wait '^\[TERM\] sda cannot be chosen: this system is running from it'
+assert_eq "the disk with the running system is refused" "0" "$?"
+osb_type "sdd"
+osb_wait '^\[TERM\] sdd cannot be chosen: it cannot be read'
+assert_eq "and one that cannot be read, which does not look empty" "0" "$?"
+osb_type "sdc"
+osb_wait '^\[TERM\] sdc cannot be chosen: in use as /used'
+assert_eq "and one with something mounted" "0" "$?"
+osb_type "sdb"
+osb_wait '^\[TERM\] To go on, type: erase sdb'
+osb_type "yes"
+osb_wait '^\[TERM\] Nothing was changed'
+assert_eq "yes is not enough to go on" "0" "$?"
+cmp -s "$osb_d/new.img" "$osb_d/empty.img"
+assert_eq "and nothing was written" "0" "$?"
+
+# At the last question the stick is taken out and another one put in, which then
+# has the same name.
+osb_type "omg-install --name attic --zone berlin"
+osb_wait '^\[TERM\] Which one is for OMG OS' 5
+osb_type "sde"
+osb_wait '^\[TERM\] To go on, type: erase sde'
+osb_monitor "device_del st1"
+osb_wait 'disk unplugged$'
+osb_monitor "device_add usb-storage,id=st2,drive=two,bus=usb.0"
+osb_wait '^\[OMG-OS\] USB .*, disk$' 2
+osb_type "erase sde"
+osb_wait '^\[TERM\] OMG OS is not installed on sde, and what was there may be gone'
+assert_eq "a disk that takes the place of the chosen one is not written to" "0" "$?"
+
+osb_type "omg-install --name attic --zone berlin"
+osb_wait '^\[TERM\] Which one is for OMG OS' 6
+osb_type "2"
+osb_wait '^\[TERM\] To go on, type: erase sdb' 2
+osb_type "erase sdb"
+osb_wait '^\[TERM\] OMG OS is installed'
+assert_eq "an empty disk is installed on" "0" "$?"
+osb_stop
+assert_eq "the other disks are as they were" "$osb_sums" "$(cksum "$osb_d"/{one,two,used}.img)"
+assert_contains "nothing is wrong with its files" ", 0 problems" "$("$OSB_W/image" check "$osb_d/new.img")"
+
+# That disk alone, first from a BIOS and then from UEFI. Two checks are about
+# fib.omg and sysinfo.omg, which are not part of the system and stay behind.
+osb_start installed "$osb_d/new.img" -M q35 "${osb_full[@]}" "${osb_audio[@]}"
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=2") pass "it starts alone, with a whole self-test: ${osb_verdict#*RESULT }" ;;
+    *) fail "it starts alone, with a whole self-test" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+osb_type "write kept.txt written on the new disk"
+osb_wait '^\[TERM\] omg@attic:/\$ write kept.txt' && osb_wait '^\[TERM\] Saved'
+assert_eq "the computer has its name, and saves a file" "0" "$?"
+osb_type "cat /etc/timezone"
+osb_wait '^\[TERM\] Europe/Berlin$'
+assert_eq "and knows where it is" "0" "$?"
+osb_type "shutdown"
+osb_gone
+if [ -n "$osb_ovmf" ]; then
+    osb_start installed-uefi - -M q35,pit=off,i8042=off -bios "$osb_ovmf" "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" -device qemu-xhci -device usb-kbd \
+        -drive "if=none,id=os,format=raw,file=$osb_d/new.img" -device nvme,serial=1,drive=os
+    osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
+    osb_type "cat kept.txt"
+    osb_wait '^\[TERM\] written on the new disk$'
+    assert_eq "it starts from UEFI too, as an NVMe disk, and has the file" "0" "$?"
+    osb_stop
+fi
+
+# Installing once more on a disk that is slow, and the power goes.
+osb_start install-cut - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -drive "if=none,id=os,format=raw,snapshot=on,file=$osb_img" -device ide-hd,drive=os,bus=ide.0,bootindex=0 \
+    -drive "if=none,id=new,format=raw,throttling.bps-write=1000000,file=$osb_d/new.img" -device ide-hd,drive=new,bus=ide.1
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "omg-install --name attic --zone berlin"
+osb_wait '^\[TERM\] .*partition 3, .*: OMG OS$'
+assert_eq "the installer recognises its own work" "0" "$?"
+osb_type "sdb"
+osb_wait '^\[TERM\] To go on, type: erase sdb'
+osb_type "erase sdb"
+osb_wait '^\[TERM\] Clearing\.$'
+sleep 0.5
+kill -9 "$OSB_PID"
+osb_stop
+tr -d '\r' < "$OSB_LOG" | grep -q 'OMG OS is installed'
+assert_eq "the power goes before it is ready" "1" "$?"
+assert_eq "and then no computer starts from half of it" "0 0" \
+    "$(head -c 1048576 "$osb_d/new.img" | tr -d '\0' | wc -c) $(tail -c 1048576 "$osb_d/new.img" | tr -d '\0' | wc -c)"
 }
 
 # === A disk with a GPT ======================================================
@@ -1819,7 +1948,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat gpt power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat gpt install power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
