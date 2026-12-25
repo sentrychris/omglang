@@ -431,17 +431,29 @@ proc ask_system(sh, argv, other) {
 }
 
 proc modified(sh, name) {
+    if name == "" {
+        return -1
+    }
     try {
         return file_mtime(at(sh, name))
     } except { }
     return -1
 }
 
+alloc FILE_TESTS := [
+    "-e", "-d", "-s", "-t", "-f", "-L", "-h", "-x", "-r", "-w", "-b", "-c", "-g", "-p", "-u", "-k", "-O", "-G", "-S"
+]
+
 proc test_one(sh, op, value) {
     alloc file := at(sh, value)
     match op {
         case "-n" { return value != "" }
         case "-z" { return value == "" }
+    }
+    if value == "" {
+        return op in FILE_TESTS ? false : none
+    }
+    match op {
         case "-e" { return file_info(file, true) != none }
         case "-d" { return is_dir(file) }
         case "-s" {
@@ -502,10 +514,7 @@ proc test_number(text) {
         loop length(bare) > 1 and bare[0] == "0" {
             bare := bare[1:]
         }
-        v := arith.number(bare)
-        if digits[0] == "-" {
-            v := -v
-        }
+        v := arith.signed(bare, digits[0] == "-")
     }
     if v == none {
         raise(f"test\x01{text}: a number is expected")
@@ -822,7 +831,7 @@ proc shift(sh, argv) {
 }
 
 proc local(sh, argv) {
-    if sh.calls == 0 or length(sh.locals) == 0 {
+    if length(sh.locals) == 0 {
         expand.fail(sh, "local: only in a function")
         return 2
     }
@@ -1068,7 +1077,7 @@ proc getopts(sh, argv) {
 
 proc pwd(sh, argv) {
     if length(argv) > 1 and argv[1] == "-P" {
-        alloc real := real_dir(sh)
+        alloc real := real_dir(sh.dir)
         if real != none {
             return say(sh, real + "\n")
         }
@@ -1076,10 +1085,11 @@ proc pwd(sh, argv) {
     return say(sh, sh.dir + "\n")
 }
 
-# The directory without symbolic links, which the program pwd can tell.
-proc real_dir(sh) {
+# A directory's name without symbolic links, which the program pwd can
+# tell.
+proc real_dir(dir) {
     try {
-        alloc p := process_start(["pwd", "-P"], {stdout: "pipe", dir: sh.dir})
+        alloc p := process_start(["pwd", "-P"], {stdout: "pipe", dir: dir})
         alloc text := streams.read_all(p.stdout)
         tcp_close(p.stdout)
         if process_wait(p.process, -1) == 0 and length(text) > 1 {
@@ -1116,7 +1126,13 @@ proc cd(sh, argv) {
             }
         }
     }
-    alloc full := path.normalize(at(sh, to))
+    # Without symbolic links the .. in the name are for the system.
+    alloc full := pattern.place(sh.dir, to)
+    if real {
+        full := is_dir(full) ? real_dir(full) ?? full : full
+    } else {
+        full := path.normalize(full)
+    }
     if not is_dir(full) {
         return wrong(sh, argv, f"{to}: " + (file_exists(full) ? "not a directory" : "no such directory"))
     }
@@ -1125,14 +1141,89 @@ proc cd(sh, argv) {
     }
     expand.set(sh, "OLDPWD", sh.dir)
     sh.dir := full
-    if real {
-        sh.dir := real_dir(sh) ?? full
-    }
     expand.set(sh, "PWD", sh.dir)
     if sh.jump != "" {
         return 2
     }
     return tell ? say(sh, sh.dir + "\n") : 0
+}
+
+# --- umask -------------------------------------------------------------------------
+
+alloc RIGHTS := {r: 4, w: 2, x: 1}
+
+proc rights_of(bits) {
+    return list_join([letter for letter, bit in RIGHTS if (bits & bit) != 0], "")
+}
+
+# The mask that u=rwx,g-w makes of `mask`, or none. The text is about what
+# is allowed, the mask holds what is not.
+proc mask_from(text, mask) {
+    alloc allowed := 0o777 & ~mask
+    for clause in expand.cut(text, ",") {
+        alloc i := 0
+        alloc who := 0
+        loop i < length(clause) and clause[i] in "ugoa" {
+            who := who | {u: 0o700, g: 0o070, o: 0o007, a: 0o777}[clause[i]]
+            i += 1
+        }
+        who := who == 0 ? 0o777 : who
+        loop i < length(clause) {
+            alloc op := clause[i]
+            i += 1
+            if not (op in "+-=") {
+                return none
+            }
+            alloc bits := 0
+            loop i < length(clause) and not (clause[i] in "+-=") {
+                alloc c := clause[i]
+                if has_key(RIGHTS, c) {
+                    bits := bits | RIGHTS[c] * 0o111
+                } elif c in "ugo" {
+                    # What the owner, the group or others may now.
+                    alloc shift := c == "u" ? 6 : (c == "g" ? 3 : 0)
+                    bits := bits | ((allowed >> shift) & 7) * 0o111
+                } elif not (c in "Xst") {
+                    return none
+                }
+                i += 1
+            }
+            match op {
+                case "+" { allowed := allowed | (bits & who) }
+                case "-" { allowed := allowed & ~(bits & who) }
+                case "=" { allowed := (allowed & ~who) | (bits & who) }
+            }
+        }
+    }
+    return 0o777 & ~allowed
+}
+
+proc umask_builtin(sh, argv) {
+    alloc words := argv[1:]
+    alloc in_letters := length(words) > 0 and words[0] == "-S"
+    if in_letters or (length(words) > 0 and words[0] == "--") {
+        words := words[1:]
+    }
+    if length(words) == 0 {
+        alloc may := 0o777 & ~sh.mask
+        if in_letters {
+            return say(sh, f"u={rights_of(may >> 6)},g={rights_of((may >> 3) & 7)},o={rights_of(may & 7)}\n")
+        }
+        return say(sh, f"0{sh.mask >> 6}{(sh.mask >> 3) & 7}{sh.mask & 7}\n")
+    }
+    alloc mask := none
+    if syntax.is_number(words[0]) {
+        mask := arith.number("0" + words[0])
+        mask := mask == none ? none : mask & 0o777
+    } else {
+        mask := mask_from(words[0], sh.mask)
+    }
+    if mask == none {
+        return wrong(sh, argv, f"{words[0]}: not a mask")
+    }
+    sh.mask := mask
+    umask(mask)
+    return 0
 }
 
 # Only starting something there shows it. A directory that can be listed
