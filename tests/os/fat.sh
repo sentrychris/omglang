@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# The FAT code of OMG OS as a Linux program (tests/os/fat.omg) against what Linux
+# has for FAT: mkfs.fat makes the disks, fsck.fat says whether they are in order,
+# and mcopy whether the same is on them. Called by tests/os.sh.
+#
+#   fat.sh <program> <directory for the images>
+#
+# Prints "ok <what>" for each part, or what was wrong.
+
+FAT=$1
+W=$2
+export FAT W LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1 PATH="$PATH:/usr/sbin:/sbin"
+mkdir -p "$W"
+cd "$W" || exit 1
+
+# format <kind> <image>: a new disk. The last three are small enough to get full.
+format() {
+    local size how
+    case $1 in
+        fat12) size=2 how="-F 12 -s 1" ;;
+        fat12-large) size=15 how="-F 12 -s 8" ;;
+        fat16) size=9 how="-F 16 -s 1" ;;
+        fat16-large) size=300 how="-F 16 -s 64" ;;
+        fat32) size=40 how="-F 32 -s 1" ;;
+        fat32-large) size=600 how="-F 32 -s 16 -a" ;;
+        fat12-full) size=1 how="-F 12 -s 8" ;;
+        fat16-full) size=3 how="-F 16 -s 1" ;;
+        fat32-full) size=2 how="-F 32 -s 1" ;;
+    esac
+    rm -f "$2"
+    truncate -s "${size}M" "$2"
+    # shellcheck disable=SC2086
+    mkfs.fat $how "$2" >/dev/null 2>&1 || echo "mkfs.fat $how failed"
+}
+
+# Random changes, and the disk is as it should be afterwards.
+random() {
+    local img="random-$1-$2.img" out
+    format "$1" "$img"
+    out=$("$FAT" random "$img" "$2" 2500 2>&1 | head -n 8) || true
+    case "$out" in changes:*) ;; *) echo "WRONG $1, seed $2: $out" ;; esac
+    out=$(fsck.fat -n "$img" 2>&1) || echo "WRONG $1, seed $2: $out"
+    # Everything that is on it, by our code and by mtools, which has no emoji.
+    mkdir -p "$img.ours" "$img.theirs"
+    "$FAT" export "$img" "$img.ours" || echo "WRONG $1, seed $2: export"
+    find "$img.ours" -depth -name '*😀*' | while IFS= read -r out; do
+        mv "$out" "${out%/*}/$(printf '%s' "${out##*/}" | sed 's/😀/__/g')"
+    done
+    mcopy -s -n -i "$img" '::*' "$img.theirs/" 2>&1 | head -n 3
+    diff -r "$img.ours" "$img.theirs" | head -n 5
+    rm -rf "$img" "$img.ours" "$img.theirs"
+}
+
+# What fsck.fat may find when the power went in the middle of something: clusters
+# that nothing uses, a mark that says so, the second FAT not yet like the first,
+# a file with more clusters than it needs, and long names without the short one.
+cat > allowed <<'EOS'
+^fsck\.fat 4
+^ *$
+^/
+ files, .* clusters$
+^Dirty bit is set
+^ Automatically removing dirty bit
+^Reclaimed .* unused cluster
+^Leaving filesystem unchanged
+^Free cluster summary
+^  Auto-correcting
+^There are differences between boot sector and its backup
+^This is mostly harmless
+^  65:01/00$
+^  Not automatically fixing this
+^FATs differ but appear to be intact
+^  Using first FAT
+^  File size is .* bytes, cluster chain length is > 
+^  Truncating file to [1-9]
+^Orphaned long file name part
+^  Auto-deleting
+^Long filename fragment
+^  (Maybe the start bit
+^  Not auto-correcting this
+EOS
+# And while something gets another name, it may have both.
+{
+    cat allowed
+    cat <<'EOS'
+^  share clusters
+^  Truncating second to
+^  File size is .* bytes, cluster chain length is 0 bytes
+^  Truncating file to 0 bytes
+^  Invalid '\.\.' entry in the second slot
+^  Expected a valid '\..*' entry in the .* slot, found free entry
+^  Creating
+^  Duplicate directory entry
+^  First  
+^  Second  
+^  Auto-renaming second
+^  Renamed to
+EOS
+} > allowed-rename
+
+# The power goes at each of the writes of a few changes.
+cut() {
+    local img="cut-$1-$2.img" at out list
+    format "$1" "$img"
+    for at in $(seq 0 60); do
+        cp --sparse=always "$img" "$img.now"
+        out=$("$FAT" cut "$img.now" "$2" 12 "$at" 2>&1)
+        list=allowed
+        case "$out" in *"got another name"*) list=allowed-rename ;; esac
+        case "$out" in *WRONG* | *left:*) echo "WRONG $1, seed $2, cut at $at: $out" | head -n 5 ;; esac
+        fsck.fat -n "$img.now" 2>&1 | grep -v -f "$list" | sed "s/^/WRONG $1, seed $2, cut at $at: /" | head -n 5
+    done
+    rm -f "$img" "$img.now"
+}
+
+# Disks with mistakes: nothing may crash or hang.
+damaged() {
+    local seed out
+    for seed in $(seq "$2" "$3"); do
+        out=$(timeout 60 "$FAT" damaged "full-$1.img" "$seed" 200 2>&1)
+        case "$out" in
+            *survived* | *"there is no FAT volume" | *"the volume cannot be mounted") ;;
+            *) echo "WRONG $1, seed $seed: $out" | tail -n 3 ;;
+        esac
+    done
+}
+
+# What has to be tried on purpose.
+special() {
+    local img="special-$1.img" out
+    format "$1" "$img"
+    out=$("$FAT" special "$img" 2>&1)
+    [ "$out" = "all right" ] || echo "WRONG $1: $out" | head -n 8
+    out=$(fsck.fat -n "$img" 2>&1) || echo "WRONG $1: $out"
+    rm -f "$img"
+}
+
+# jobs_of <name> <command lines...>: side by side, and one line if all is well.
+jobs_of() {
+    local name="$1" out
+    shift
+    out=$(printf '%s\n' "$@" | xargs -P "$(nproc)" -d '\n' -n 1 bash -c 2>&1)
+    if [ -z "$out" ]; then echo "ok $name"; else printf '%s: %s\n' "$name" "$out"; fi
+}
+export -f format random cut damaged special
+
+lines=()
+for kind in fat12 fat12-large fat16 fat16-large fat32 fat32-large; do
+    for seed in 1 2; do lines+=("random $kind $seed"); done
+done
+jobs_of "random changes" "${lines[@]}"
+
+lines=()
+for kind in fat12-full fat16-full fat32-full; do
+    for seed in 3 4 5; do lines+=("random $kind $seed"); done
+done
+jobs_of "until it is full" "${lines[@]}"
+
+lines=()
+for kind in fat12 fat16 fat32 fat32-large; do
+    for seed in 4 5 8; do lines+=("cut $kind $seed"); done
+done
+jobs_of "power cuts" "${lines[@]}"
+
+lines=()
+for kind in fat12 fat16 fat32; do
+    format $kind full-$kind.img
+    "$FAT" random full-$kind.img 5 400 >/dev/null
+    for seed in 1 41 81 121; do lines+=("damaged $kind $seed $((seed + 39))"); done
+done
+jobs_of "damaged disks" "${lines[@]}"
+
+lines=()
+for kind in fat12 fat16 fat16-large fat32 fat32-large; do lines+=("special $kind"); done
+jobs_of "special cases" "${lines[@]}"
+
+# Tables of partitions as sfdisk writes them. It is asked where they start.
+if ! command -v sfdisk >/dev/null; then
+    echo "skipped partitions"
+    exit 0
+fi
+table() {
+    truncate -s 60M "$1"
+    printf '%s\n' "$2" | sfdisk -q "$1" || echo "sfdisk failed"
+}
+starts() {
+    sfdisk -d "$1" | grep 'start=' | grep -v 'type=[5f],\|type=[5f]$' | sed 's/.*start= *\([0-9]*\).*/\1/'
+}
+ours() {
+    "$FAT" list "$1" | sed -n 's/.*, from //p'
+}
+table mbr.img 'label: dos
+size=20480,type=c
+size=8192,type=7
+type=5
+size=16384,type=b
+size=10000,type=83
+size=9000,type=e'
+table gpt.img 'label: gpt
+size=20480,type=U
+size=8192,name="two words"
+size=16384'
+cp gpt.img gpt-first.img        # without the first table
+dd if=/dev/zero of=gpt-first.img bs=512 seek=1 count=3 conv=notrunc 2>/dev/null
+cp gpt.img gpt-entry.img        # only its checksum is wrong
+printf 'X' | dd of=gpt-entry.img bs=1 seek=1060 conv=notrunc 2>/dev/null
+# A disk without partitions gets some, and its first sector still looks like FAT.
+truncate -s 60M was-fat.img
+mkfs.fat -F 32 was-fat.img >/dev/null
+printf 'label: dos\nstart=2048,size=16384,type=e\nstart=20480,size=16384,type=e\n' | sfdisk -q --wipe never was-fat.img
+[ "$(dd if=was-fat.img bs=1 skip=82 count=5 status=none)" = FAT32 ] || echo "sfdisk took the old FAT away"
+want=$(starts gpt.img)
+out=""
+[ "$(ours mbr.img)" = "$(starts mbr.img)" ] || out="$out mbr"
+for img in gpt gpt-first gpt-entry; do
+    [ "$(ours $img.img)" = "$want" ] || out="$out $img"
+done
+[ "$(ours was-fat.img)" = "2048
+20480" ] || out="$out was-fat"
+[ "$(echo "$want" | wc -l)" = 3 ] || out="$out sfdisk"
+if [ -z "$out" ]; then echo "ok partitions"; else echo "partitions: WRONG$out"; fi
+
+# One of these is mounted in a directory of the other.
+for at in 2048 20480; do mkfs.fat -F 16 -s 1 --offset $at was-fat.img 8192 >/dev/null 2>&1; done
+out=$("$FAT" two was-fat.img 2>&1)
+if [ "$out" = "all right" ]; then echo "ok two volumes"; else echo "two volumes: $out"; fi
