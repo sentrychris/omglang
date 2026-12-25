@@ -16,6 +16,7 @@
 #   settings  the page of the settings for all of this
 #   edit      a text in the editor
 #   print     the same text on paper: a printer that is made up (tests/print)
+#   network   folders of other computers: a password, a key, what is open
 #   files     folders and files, chosen and searched for
 #   music     albums, and one of them opened
 #   long      a page with more in it than can be told at once
@@ -177,6 +178,7 @@ else
         rd_build speaking tests/reader/speaking.omg &
         rd_build omg-print tools/print/print.omg &
         rd_build printer tests/print/printer.omg &
+        rd_build folders tests/folders/window_test.omg &
         wait)"
     cp tests/desktop-shell/do.sh "$RD/bin/"
 
@@ -222,6 +224,7 @@ else
     rd_run braille-term "$RD/bin/term" &
     reader=false rd_run braille-view "$RD/bin/edit" "$RD/braille-view/letter" &
     rd_run print "$RD/bin/edit" "$RD/print/letter" &
+    rd_run network "$RD/bin/folders" --show "$RD/network" &
     wait
     kill "$PRINTER_PID"
     rd_check toolkit "every control says what it is, and what happens to it"
@@ -235,6 +238,11 @@ else
     sed -i -E -e '/ (busy|[0-9]+%)$/d' -e 's/^[0-9]+ //' "$RD/print.out"
     rd_check print "a text is printed, after a mistake that is said"
     assert_contains "two copies of it come out" "copies=2" "$(cat "$RD/printer/log")"
+    # it says that it is busy for as long as that takes
+    sed -i -E -e '/ busy$/d' -e 's/^[0-9]+ //' "$RD/network.out"
+    # letters of a password come one by one on a slow machine
+    awk '!($0 == "star" && was == $0) { print } { was = $0 }' "$RD/network.out" > "$RD/network.once" && mv "$RD/network.once" "$RD/network.out"
+    rd_check network "folders of other computers: a wrong password, a key, what is open"
     rd_check files "files: rows, several of them, a new folder, an empty one, a search"
     rd_check music "the music player: albums, and the songs of one"
     # whether the reader is there before the page is another matter each time
