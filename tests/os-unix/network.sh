@@ -40,3 +40,16 @@ nc 127.0.0.1 700 < /dev/null &
 until_it sh -c 'ss -tn | grep ":700 "'
 ss -tn | tr -s ' ' | sed 's/:[1-9][0-9][0-9][0-9][0-9]* /:PORT /; s/:[1-9][0-9][0-9][0-9][0-9]*$/:PORT/' | sort
 kill $!; wait
+echo "-- who is there"
+times() { sed 's/time=[0-9.]* ms/time=N ms/; s/, time [0-9]*ms/, time Nms/; s/= [0-9.]*\/[0-9.\/]* ms/= T ms/; s/, pipe [0-9]*//; s/  [0-9][0-9]*\.[0-9][0-9][0-9] ms/  N ms/g'; }
+p() { echo "\$ $*"; "$@" > said 2>&1; echo "= $?" >> said; times < said; }
+p ping -c 2 -i 0.01 10.0.2.2
+p ping -c 2 -i 0.01 fec0::2
+p ping -c 1 ::1
+p ping -6 -c 1 -s 3000 ::1
+p ping -c 1 -W 1 10.0.2.99
+p ping -c 1 240.0.0.1
+p traceroute -n -I 10.0.2.2
+p traceroute -n -I fec0::2
+p traceroute -n ::1
+p traceroute -n -q 1 -w 30 10.0.2.99
