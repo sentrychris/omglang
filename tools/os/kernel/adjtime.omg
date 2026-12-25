@@ -1,0 +1,426 @@
+# tools/os/kernel/adjtime.omg
+#
+# Setting and steering the time of day: clock_settime, settimeofday, adjtimex and
+# clock_adjtime (raw-mode x86-64), with Linux's numbers and rules, so that time services
+# made for it work here.
+#
+# A time service finds out how wrong the clock is and says so. The clock is then not set,
+# which programs would notice, but runs a little faster or slower until it is right:
+#
+#   ADJ_OFFSET             so far off. Each second takes away a part of what is left, and
+#                          from one time to the next the pace learns from it (a phase-
+#                          locked loop, RFC 5905 section 11.3).
+#   ADJ_OFFSET_SINGLESHOT  so far off, once: half a millisecond in each second (adjtime).
+#   ADJ_FREQUENCY, _TICK   this much faster from now on.
+#
+# While nobody says how large the error can be, it grows by 500 microseconds a second.
+# At 16 seconds the clock counts as not looked after.
+
+# struct timex: 208 bytes.
+alloc TX_MODES         := 0
+alloc TX_OFFSET        := 8
+alloc TX_FREQ          := 16
+alloc TX_MAXERROR      := 24
+alloc TX_ESTERROR      := 32
+alloc TX_STATUS        := 40
+alloc TX_CONSTANT      := 48
+alloc TX_PRECISION     := 56
+alloc TX_TOLERANCE     := 64
+alloc TX_SECONDS       := 72
+alloc TX_PART          := 80
+alloc TX_TICK          := 88
+alloc TX_TAI           := 160
+alloc TX_SIZE          := 208
+
+alloc ADJ_OFFSET       := 0x0001
+alloc ADJ_FREQUENCY    := 0x0002
+alloc ADJ_MAXERROR     := 0x0004
+alloc ADJ_ESTERROR     := 0x0008
+alloc ADJ_STATUS       := 0x0010
+alloc ADJ_TIMECONST    := 0x0020
+alloc ADJ_TAI          := 0x0080
+alloc ADJ_SETOFFSET    := 0x0100
+alloc ADJ_MICRO        := 0x1000
+alloc ADJ_NANO         := 0x2000
+alloc ADJ_TICK         := 0x4000
+alloc ADJ_ONCE         := 0x8000          # the old adjtime; with ADJ_NANO it only asks
+
+alloc STA_PLL          := 0x0001
+alloc STA_PPSFREQ      := 0x0002
+alloc STA_PPSTIME      := 0x0004
+alloc STA_FLL          := 0x0008
+alloc STA_INS          := 0x0010          # a leap second comes at the end of this day (UTC)
+alloc STA_DEL          := 0x0020          # or the last second is left out
+alloc STA_UNSYNC       := 0x0040
+alloc STA_FREQHOLD     := 0x0080
+alloc STA_NANO         := 0x2000
+alloc STA_MODE         := 0x4000
+alloc STA_FOR_US       := 0xFF00          # the bits that programs cannot set
+
+alloc TIME_OK          := 0
+alloc TIME_INS         := 1
+alloc TIME_DEL         := 2
+alloc TIME_OOP         := 3               # the leap second
+alloc TIME_WAIT        := 4               # after it, until the flag is taken away
+alloc TIME_ERROR       := 5               # not looked after
+
+alloc ADJ_MOST_OFFSET  := 500_000_000     # nanoseconds
+alloc ADJ_MOST_ERROR   := 16_000_000      # microseconds
+alloc ADJ_MOST_FREQ    := 500_000 << 32   # as adj_freq
+alloc ADJ_ONCE_STEP    := 500             # microseconds in a second
+alloc ADJ_FREQ_UNIT    := 65_536_000      # 2^-16 ppm in 2^-32 nanoseconds a second
+
+alloc adj_status       := 0x0040
+alloc adj_state        := 0
+alloc adj_offset       := 0               # what is left, in 2^-32 nanoseconds
+alloc adj_freq         := 0               # 2^-32 nanoseconds more in each second
+alloc adj_tick         := 10_000          # microseconds in a hundredth of a second
+alloc adj_once         := 0               # microseconds left of ADJ_ONCE
+alloc adj_constant     := 2               # how slowly the loop goes, 0 to 10
+alloc adj_maxerror     := 16_000_000
+alloc adj_esterror     := 16_000_000
+alloc adj_since        := 0               # when ADJ_OFFSET was last given, in seconds
+alloc adj_tai          := 0
+alloc adj_leap_at      := -1              # the second at which the leap second comes, or -1
+alloc adj_now          := 0               # more in the second that is running, as adj_freq
+
+# Halves v n times, towards 0.
+proc adj_halve(v, n) {
+    if v < 0 {
+        return 0 - (0 - v >> n)
+    }
+    return v >> n
+}
+
+proc adj_clamp(v, most) {
+    return max2(min2(v, most), 0 - most)
+}
+
+# What steer_pace has to be, in 2^-32. A steered clock goes at least at half its pace.
+proc adj_pace() {
+    alloc more := (adj_tick - 10_000) * 100_000 << 32
+    return (more + adj_freq + adj_now) // 1_000_000_000
+}
+
+proc adj_is_synced() {
+    return (adj_status & STA_UNSYNC) == 0
+}
+
+# The time was set: nobody knows any more how right it is.
+proc adj_clear() {
+    adj_once := 0
+    adj_offset := 0
+    adj_now := 0
+    adj_leap_at := -1
+    adj_status := adj_status | STA_UNSYNC
+    adj_maxerror := ADJ_MOST_ERROR
+    adj_esterror := ADJ_MOST_ERROR
+    return 0
+}
+
+# Second `s` of the time of day begins. Returns how many seconds the time has to jump.
+proc adj_second(s) {
+    alloc jump := 0
+    if adj_state == TIME_OK {
+        if (adj_status & STA_INS) != 0 {
+            adj_state := TIME_INS
+            adj_leap_at := s + 86_400 - __umod(s, 86_400)
+        } elif (adj_status & STA_DEL) != 0 {
+            adj_state := TIME_DEL
+            adj_leap_at := s + 86_400 - __umod(s + 1, 86_400)
+        }
+    } elif adj_state == TIME_INS {
+        if (adj_status & STA_INS) == 0 {
+            adj_leap_at := -1
+            adj_state := TIME_OK
+        } elif s == adj_leap_at {
+            jump := -1
+            adj_state := TIME_OOP
+        }
+    } elif adj_state == TIME_DEL {
+        if (adj_status & STA_DEL) == 0 {
+            adj_leap_at := -1
+            adj_state := TIME_OK
+        } elif s == adj_leap_at {
+            jump := 1
+            adj_leap_at := -1
+            adj_state := TIME_WAIT
+        }
+    } elif adj_state == TIME_OOP {
+        adj_leap_at := -1
+        adj_state := TIME_WAIT
+    } elif (adj_status & (STA_INS | STA_DEL)) == 0 {
+        adj_state := TIME_OK
+    }
+    adj_tai -= jump
+
+    adj_maxerror += 500
+    if adj_maxerror > ADJ_MOST_ERROR {
+        adj_maxerror := ADJ_MOST_ERROR
+        adj_status := adj_status | STA_UNSYNC
+    }
+
+    adj_now := adj_halve(adj_offset, 2 + adj_constant)
+    adj_offset -= adj_now
+    alloc once := adj_clamp(adj_once, ADJ_ONCE_STEP)
+    adj_once -= once
+    adj_now += once * 1000 << 32
+    return jump
+}
+
+# The clock is `offset` off, in nanoseconds: the loop.
+proc adj_learn(offset) {
+    if (adj_status & STA_PLL) == 0 {
+        return 0
+    }
+    offset := adj_clamp(offset, ADJ_MOST_OFFSET)
+    alloc now := clock_unix()
+    alloc seconds := now - adj_since
+    if (adj_status & STA_FREQHOLD) != 0 { seconds := 0 }
+    adj_since := now
+
+    # After a long time what the pace was wrong by is simply the offset divided by it.
+    alloc freq := adj_freq
+    adj_status := adj_status & (-1 ^ STA_MODE)
+    if seconds > 2048 or (seconds >= 256 and (adj_status & STA_FLL) != 0) {
+        adj_status := adj_status | STA_MODE
+        freq += (offset << 30) // seconds
+    }
+    # Those who ask often learn little each time.
+    seconds := max2(min2(seconds, 1 << (3 + adj_constant)), 0)
+    freq += offset * seconds << (24 - 2 * adj_constant)
+    adj_freq := adj_clamp(freq, ADJ_MOST_FREQ)
+    adj_offset := offset << 32
+    return 0
+}
+
+# Do what the struct at `tx` says.
+proc adj_change(tx) {
+    alloc modes := __peek32(tx + TX_MODES)
+    alloc value := __peek64(tx + TX_CONSTANT)
+    if (modes & ADJ_STATUS) != 0 {
+        alloc status := __peek32(tx + TX_STATUS)
+        if (adj_status & STA_PLL) != 0 and (status & STA_PLL) == 0 {
+            adj_state := TIME_OK
+            adj_status := STA_UNSYNC
+            adj_leap_at := -1
+        }
+        if (adj_status & STA_PLL) == 0 and (status & STA_PLL) != 0 { adj_since := clock_unix() }
+        adj_status := (adj_status & STA_FOR_US) | (status & 0xFFFF & (-1 ^ STA_FOR_US))
+    }
+    if (modes & ADJ_NANO) != 0 { adj_status := adj_status | STA_NANO }
+    if (modes & ADJ_MICRO) != 0 { adj_status := adj_status & (-1 ^ STA_NANO) }
+    if (modes & ADJ_FREQUENCY) != 0 {
+        # So large that it would not fit is too much in any case.
+        adj_freq := adj_clamp(adj_clamp(__peek64(tx + TX_FREQ), 40_000_000) * ADJ_FREQ_UNIT, ADJ_MOST_FREQ)
+    }
+    if (modes & ADJ_MAXERROR) != 0 { adj_maxerror := __peek64(tx + TX_MAXERROR) }
+    if (modes & ADJ_ESTERROR) != 0 { adj_esterror := __peek64(tx + TX_ESTERROR) }
+    if (modes & ADJ_TIMECONST) != 0 {
+        adj_constant := max2(min2(value, 10), 0)
+        if (adj_status & STA_NANO) == 0 { adj_constant := min2(adj_constant + 4, 10) }
+    }
+    if (modes & ADJ_TAI) != 0 and value >= 0 and value <= 100_000 { adj_tai := value }
+    if (modes & ADJ_OFFSET) != 0 {
+        alloc offset := __peek64(tx + TX_OFFSET)
+        if (adj_status & STA_NANO) == 0 { offset := adj_clamp(offset, 1_000_000) * 1000 }
+        adj_learn(offset)
+    }
+    if (modes & ADJ_TICK) != 0 { adj_tick := __peek64(tx + TX_TICK) }
+    if (modes & (ADJ_TICK | ADJ_FREQUENCY | ADJ_OFFSET)) != 0 { wall_new_pace() }
+    return 0
+}
+
+# Whether what the struct says makes sense, and is allowed.
+proc adj_check(p, tx) {
+    alloc modes := __peek32(tx + TX_MODES)
+    if (modes & ADJ_ONCE) != 0 {
+        if (modes & ADJ_OFFSET) == 0 {
+            return 0 - EINVAL
+        }
+        if (modes & ADJ_NANO) == 0 and user_is_root(p) == 0 {
+            return 0 - EPERM
+        }
+    } else {
+        if modes != 0 and user_is_root(p) == 0 {
+            return 0 - EPERM
+        }
+        alloc tick := __peek64(tx + TX_TICK)
+        if (modes & ADJ_TICK) != 0 and (tick < 9000 or tick > 11_000) {
+            return 0 - EINVAL
+        }
+    }
+    if (modes & ADJ_SETOFFSET) != 0 {
+        if user_is_root(p) == 0 {
+            return 0 - EPERM
+        }
+        alloc part := __peek64(tx + TX_PART)
+        alloc most := 1_000_000
+        if (modes & ADJ_NANO) != 0 { most := SECOND }
+        if part < 0 or part >= most {
+            return 0 - EINVAL
+        }
+    }
+    alloc freq := __peek64(tx + TX_FREQ)
+    if (modes & ADJ_FREQUENCY) != 0 and (freq > 140_737_488_355 or freq < -140_737_488_355) {
+        return 0 - EINVAL
+    }
+    return 0
+}
+
+proc sys_adjtimex(p, utx) {
+    alloc tx := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), tx, utx, TX_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    alloc r := adj_check(p, tx)
+    if r != 0 {
+        return r
+    }
+    alloc modes := __peek32(tx + TX_MODES)
+    if (modes & ADJ_SETOFFSET) != 0 {
+        alloc part := __peek64(tx + TX_PART)
+        if (modes & ADJ_NANO) == 0 { part *= 1000 }
+        alloc seconds := __peek64(tx + TX_SECONDS)
+        if seconds > WALL_MOST - clock_unix() - 2 or seconds < 0 - WALL_MOST {
+            return 0 - EINVAL
+        }
+        r := wall_set(wall_ns() + seconds * SECOND + part)
+        if r != 0 {
+            return r
+        }
+    }
+    alloc flags := hal_irq_save()
+    clock_ns()                                  # whatever seconds are over
+    alloc offset := 0
+    if (modes & ADJ_ONCE) != 0 {
+        offset := adj_once
+        if (modes & ADJ_NANO) == 0 { adj_once := __peek64(tx + TX_OFFSET) }
+    } else {
+        if modes != 0 { adj_change(tx) }
+        offset := adj_halve(adj_offset, 32)
+        if (adj_status & STA_NANO) == 0 { offset := offset // 1000 }
+    }
+    alloc state := adj_state
+    alloc pulse := adj_status & (STA_PPSFREQ | STA_PPSTIME)     # there is none to go by
+    if (adj_status & STA_UNSYNC) != 0 or pulse != 0 { state := TIME_ERROR }
+    alloc now := wall_ns()
+    alloc part := __umod(now, SECOND)
+    if (adj_status & STA_NANO) == 0 { part := __udiv(part, 1000) }
+    __memset(tx, 0, TX_SIZE)
+    __poke32(tx + TX_MODES, modes)
+    __poke64(tx + TX_OFFSET, offset)
+    __poke64(tx + TX_FREQ, adj_nearest(adj_freq, ADJ_FREQ_UNIT))
+    __poke64(tx + TX_MAXERROR, adj_maxerror)
+    __poke64(tx + TX_ESTERROR, adj_esterror)
+    __poke32(tx + TX_STATUS, adj_status)
+    __poke64(tx + TX_CONSTANT, adj_constant)
+    __poke64(tx + TX_PRECISION, 1)
+    __poke64(tx + TX_TOLERANCE, 32_768_000)     # 500 ppm
+    __poke64(tx + TX_SECONDS, __udiv(now, SECOND))
+    __poke64(tx + TX_PART, part)
+    __poke64(tx + TX_TICK, adj_tick)
+    __poke32(tx + TX_TAI, adj_tai)
+    hal_irq_restore(flags)
+    if copy_to_user(__peek64(p + P_AS), utx, tx, TX_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    return state
+}
+
+# v / unit, rounded towards 0.
+proc adj_nearest(v, unit) {
+    if v < 0 {
+        return 0 - (0 - v) // unit
+    }
+    return v // unit
+}
+
+proc sys_clock_adjtime(p, which, utx) {
+    if which != 0 {
+        if timer_clock(which, 1) != 0 or which == 4 or which == 5 or which == 6 {
+            return 0 - EOPNOTSUPP
+        }
+        return 0 - EINVAL
+    }
+    return sys_adjtimex(p, utx)
+}
+
+# === Setting It =============================================================
+
+alloc WALL_MOST        := 8_277_292_036   # seconds: thirty years before nanoseconds overflow
+
+# Set the time of day to `ns`. It cannot be earlier than the machine has been running:
+# then the start would have been before 1970.
+proc wall_set(ns) {
+    alloc flags := hal_irq_save()
+    alloc now := clock_ns()
+    alloc r := 0
+    if ns < now or ns > WALL_MOST * SECOND {
+        r := 0 - EINVAL
+    } else {
+        wall_step(ns - now - wall_off)
+        rtc_tell()
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc sys_clock_settime(p, which, uts) {
+    if which != 0 {
+        if which < 0 {
+            return 0 - EPERM                    # the processor time of a program
+        }
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uts, 16) == 0 {
+        return 0 - EFAULT
+    }
+    alloc seconds := __peek64(buf)
+    alloc ns := __peek64(buf + 8)
+    if seconds < 0 or seconds >= WALL_MOST or ns < 0 or ns >= SECOND {
+        return 0 - EINVAL
+    }
+    if user_is_root(p) == 0 {
+        return 0 - EPERM
+    }
+    return wall_set(seconds * SECOND + ns)
+}
+
+proc sys_settimeofday(p, uat, uzone) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    if uat != 0 {
+        if copy_from_user(space, buf, uat, 16) == 0 {
+            return 0 - EFAULT
+        }
+        if __peek64(buf + 8) < 0 or __peek64(buf + 8) > 1_000_000 {
+            return 0 - EINVAL
+        }
+    }
+    if uzone != 0 {
+        if copy_from_user(space, buf + 16, uzone, 8) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    alloc seconds := __peek64(buf)
+    if uat != 0 and (seconds < 0 or seconds >= WALL_MOST or __peek64(buf + 8) == 1_000_000) {
+        return 0 - EINVAL
+    }
+    if user_is_root(p) == 0 {
+        return 0 - EPERM
+    }
+    if uzone != 0 {
+        alloc west := to_int(__peek32(buf + 16))
+        if west > 900 or west < -900 {
+            return 0 - EINVAL
+        }
+        wall_tz_west := west
+        wall_tz_dst := to_int(__peek32(buf + 20))
+    }
+    if uat == 0 {
+        return 0
+    }
+    return wall_set(seconds * SECOND + __peek64(buf + 8) * 1000)
+}
