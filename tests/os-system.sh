@@ -11,6 +11,9 @@
 # once, and switches the machine off. What is on the disk afterwards is
 # compared, and what its sound card has played.
 #
+# The clock of the machine is a day wrong, and a time server on this computer
+# (tests/timed/server.omg) is the only one it knows: it calls nobody else.
+#
 # Without qemu-system-x86_64 only the disk is built, unless
 # OMG_OS_REQUIRE_QEMU=1, when that is a failure.
 
@@ -69,7 +72,12 @@ trap '' PIPE
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
-oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" \
+"$OMG_NATIVE" --build tests/timed/server.omg "$OSS_W/server" > /dev/null
+timeout 1200 "$OSS_W/server" 0 > "$OSS_W/server.out" 2>&1 &
+OSS_SERVER=$!
+until grep -q '^port ' "$OSS_W/server.out" || ! kill -0 "$OSS_SERVER" 2> /dev/null; do sleep 0.05; done
+echo "servers = [\"10.0.2.2:$(sed -n 's/^port //p' "$OSS_W/server.out")\"]" > "$OSS_W/time.toml"
+oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --add "$OSS_W/time.toml=etc/time.toml" \
     --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
@@ -141,7 +149,7 @@ fi
 
 # QEMU writes what the machine plays into a file.
 oss_start bios "${oss_stick[@]}" -device intel-hda -device hda-output,audiodev=snd0 \
-    -audiodev "wav,id=snd0,path=$OSS_W/heard.wav,out.frequency=48000"
+    -audiodev "wav,id=snd0,path=$OSS_W/heard.wav,out.frequency=48000" -rtc "base=$(date -u -d '-1 day' +%Y-%m-%dT%H:%M:%S)"
 oss_check login "a new system asks who uses it"
 oss_keys a d a tab tab e n g i n e tab e n g i n e ret
 oss_check desktop "the first user gets a desktop"
@@ -171,6 +179,7 @@ oss_check end "Tab goes to its buttons"
 oss_keys ret
 oss_check ended "and the program can be ended"
 oss_check "end it" "all of that is done"
+oss_now=$(date +%s)
 oss_keys ctrl-alt-backspace
 for ((oss_i = 0; oss_i < 4; oss_i++)); do
     oss_keys ret w r i t e spc slash t y p e d spc x ret
@@ -187,6 +196,7 @@ else
     pass "poweroff switches the machine off"
 fi
 oss_quit
+kill "$OSS_SERVER" 2> /dev/null
 
 # oss_file <path>: what is in a file on the disk
 oss_file() {
@@ -203,9 +213,12 @@ assert_eq "the commands about files do what GNU's do on Linux" "" \
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login sound:soundd" \
+    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login root:timed sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
+assert_contains "the time service says that the clock is right" "The clock is right, to within" "$(oss_file check/time)"
+oss_now=$((oss_now - $(oss_file check/now)))
+assert_eq "and it is, although it was a day slow at the start" "yes" "$([ "${oss_now#-}" -lt 60 ] && echo yes || echo "$oss_now s off")"
 assert_eq "who the shell in the terminal was" "uid=0(root) gid=0(root) groups=0(root)" "$(oss_file check/root)"
 if [ ${#oss_stick[@]} -gt 0 ]; then
     assert_eq "a USB stick is of who is logged in" "root ada" "$(oss_file check/stick | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//')"

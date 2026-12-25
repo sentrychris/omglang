@@ -66,6 +66,7 @@ BESIDE=(
     os-install
     os-self
     os-net
+    timed
     web
     scripts
     docs

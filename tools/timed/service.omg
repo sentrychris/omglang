@@ -1,0 +1,448 @@
+;;;omg
+
+# tools/timed/service.omg
+#
+# Asks the servers, decides which are right, and keeps the clock right.
+#
+# A clock that is a little wrong goes faster or slower for a while. So time never
+# goes back, and no second is left out. Only a clock that is far off is set.
+#
+# Everything it needs from outside is in `world`, so that the tests can give it a
+# network and a clock of their own, and a day is over in a moment. Times are
+# microseconds.
+#
+#   now()                {raw, time}: the raw clock, which nobody sets or steers, and
+#                        the time of day, both read at the same moment
+#   adjust(changes)      as the builtin clock_adjust
+#   lookup(name)         the addresses of a server, [] when nobody knows
+#   ask(address, bytes, ms, fits)
+#                        sends a question, and waits for a packet of which
+#                        fits(bytes) is true: [bytes, sent, came], by the raw
+#                        clock; none when it does not come, false when there is
+#                        no way to that address
+#   random(n)            n bytes that nobody can guess
+#   say(text)            a line for the log
+#   keep(state)          remembers {ppm, time} for the next start
+#   show(service)        tells other programs how things are: service.status()
+
+import "choose.omg" as choose
+import "line.omg" as line
+import "packet.omg" as packet
+import "server.omg" as server
+import "../lib/clock.omg" as calendar
+
+alloc SECOND := 1_000_000
+alloc HOUR := 3600 * SECOND
+
+alloc WAIT_MS := 1500                   # for an answer
+alloc FIRST := 4                        # so many questions at the start,
+alloc FIRST_GAP := 2 * SECOND           # so far apart
+alloc SOONEST := 6                      # then one every 64 seconds,
+alloc LATEST := 10                      # or up to 1024, as powers of two
+alloc ASK := 4                          # servers, when a name has many
+alloc MOST := 8                         # servers in all
+alloc LOST := 8                         # questions without an answer: try another address
+
+alloc FAR := 128_000                    # a clock that is more wrong than that is set
+alloc SURE := 300 * SECOND              # when all goes well, and then servers say so, for this long
+alloc FINE := 1000                      # it can be so wrong when we ask next
+
+alloc PPM := 0.000001
+alloc UNKNOWN := {slow: 0.0, sure: 50 * PPM}    # a clock that we do not know
+alloc KNOWN := 5 * PPM                  # how sure what we knew at the last start is
+alloc BENT := 20 * PPM                  # and what we knew before something happened
+alloc WANDERS := 1 * PPM                # warm and cold make that much of a difference
+
+# What adjtimex calls status.
+alloc PLL := 0x0001
+alloc INSERT := 0x0010
+alloc DELETE := 0x0020
+alloc UNSYNC := 0x0040
+alloc HOLD := 0x0080                    # the pace is what we say, do not learn it
+
+class Service {
+    # `names` are servers, `state` is what keep() was given last, or none.
+    proc init(world, names, state) {
+        self.w := world
+        self.names := names
+        self.servers := []
+        self.spare := {}                # the addresses of a name, more than we ask
+        self.missing := []              # names without an address
+        self.look_up := 0               # when to look up names again, 0: not at all
+        self.look_pause := FIRST_GAP
+        self.looked := 0                # when that was done last for a server that is lost
+        self.pause := SOONEST
+        self.before := state == none ? UNKNOWN : {slow: state.ppm * PPM, sure: KNOWN}
+        self.known := self.before       # how fast the raw clock goes, see line.omg
+        self.right := false             # the clock was right once
+        self.good := []                 # the servers we went by last
+        self.last := none               # what they said
+        self.said := ""
+        self.kept := world.now().raw
+        self.start(state)
+    }
+
+    # It never is before this program was written, or before it ran last.
+    proc start(state) {
+        alloc oldest := packet.OLDEST * SECOND
+        if state != none and state.time > oldest { oldest := state.time }
+        alloc time := self.w.now().time
+        if time < oldest {
+            self.w.adjust({jump: oldest - time})
+            self.w.say("the clock was before the time at which it was used last, set it to that")
+        }
+        alloc changes := pace(self.known.slow)
+        changes.status := UNSYNC
+        self.w.adjust(changes)
+        self.w.show(self)
+        return none
+    }
+
+    # Does what there is to do now. Returns when to be called again, by the raw
+    # clock.
+    proc turn() {
+        alloc now := self.w.now().raw
+        if length(self.servers) == 0 or self.look_up > 0 and now >= self.look_up { self.find() }
+        alloc heard := false
+        alloc asked := false
+        for s in self.servers {
+            if not s.never and self.w.now().raw >= s.due {
+                heard := self.ask(s) or heard
+                asked := true
+            }
+        }
+        if heard { self.update() }
+        for i, s in self.servers {
+            if s.missed >= LOST { self.replace(i) } elif s.due == 0 { self.plan(s) }
+        }
+        if asked { self.w.show(self) }
+        now := self.w.now().raw
+        if now - self.kept >= HOUR { self.keep() }
+        alloc next := self.look_up > 0 ? self.look_up : now + HOUR
+        for s in self.servers {
+            if not s.never and s.due < next { next := s.due }
+        }
+        return next
+    }
+
+    # --- the servers ----------------------------------------------------------------
+
+    # From now on these.
+    proc use(names) {
+        if names == self.names { return none }
+        self.names := names
+        self.said := ""
+        self.look_up := 0
+        self.look_pause := FIRST_GAP
+        self.find()
+        self.good := [s for s in self.good if self.has(s.address)]
+        self.w.show(self)
+        return none
+    }
+
+    # Names to addresses. One name can stand for many servers. We take from each
+    # name in turn, so that every one of them has its say. What is known about
+    # those that we have already is kept.
+    proc find() {
+        alloc missing := []
+        alloc longest := 0
+        for name in self.names {
+            if not has_key(self.spare, name) or length(self.spare[name]) == 0 {
+                self.spare[name] := self.w.lookup(name)
+            }
+            alloc many := length(self.spare[name])
+            if many == 0 { append(missing, name) }
+            if many > longest { longest := many }
+        }
+        alloc room := length(self.names) > ASK ? MOST : ASK
+        alloc before := self.servers
+        self.servers := []
+        for turn in 0..longest {
+            for name in self.names {
+                alloc all := self.spare[name]
+                if turn < length(all) and length(self.servers) < room and not self.has(all[turn]) {
+                    alloc s := server.Server(name, all[turn])
+                    for old in before {
+                        if old.address == s.address and old.name == name { s := old }
+                    }
+                    append(self.servers, s)
+                }
+            }
+        }
+        self.look_up := 0
+        if missing != self.missing and length(missing) > 0 {
+            self.w.say("no address found for " + list_join(missing, ", "))
+        }
+        self.missing := missing
+        if length(missing) == 0 { return none }
+        # Perhaps the network is not there yet.
+        self.look_up := self.w.now().raw + self.look_pause
+        alloc longer := self.look_pause * 2
+        self.look_pause := length(self.servers) == 0 and longer > 64 * SECOND ? 64 * SECOND : (longer > HOUR ? HOUR : longer)
+        return none
+    }
+
+    proc has(address) {
+        for s in self.servers {
+            if s.address == address { return true }
+        }
+        return false
+    }
+
+    # One question. Whether there was an answer that is of use.
+    proc ask(s) {
+        s.due := 0
+        s.asked += 1
+        alloc mark := self.w.random(packet.MARK)
+        alloc got := self.w.ask(s.address, packet.question(mark), WAIT_MS, proc(data) {
+            return packet.answers(data, mark)
+        })
+        if got == false {
+            s.missed += LOST // 2
+            s.why := "cannot be reached"
+            return false
+        }
+        if got == none {
+            s.missed += 1
+            s.why := "no answer"
+            return false
+        }
+        s.missed := 0
+        s.moved := 0
+        alloc a := packet.read_answer(got[0])
+        s.why := a.why
+        if a.why != "" {
+            if a.code == "DENY" or a.code == "RSTR" { s.never := true }
+            if a.code == "RATE" and s.slower < 4 { s.slower += 1 }
+            return false
+        }
+        s.heard(a, got[1], got[2], self.known)
+        return true
+    }
+
+    # When to ask it again.
+    proc plan(s) {
+        alloc now := self.w.now().raw
+        if s.asked < FIRST and s.slower == 0 {
+            s.due := now + FIRST_GAP
+            return none
+        }
+        # When its answers are not what we expect, we want to know soon. And not all
+        # computers ask at the same moment: up to a sixteenth less.
+        alloc pause := SECOND << (length(s.odd) > 0 ? SOONEST : self.pause) + s.slower
+        alloc r := self.w.random(2)
+        s.due := now + pause - (pause >> 4) * (r[0] << 8 | r[1]) // 65536
+        return none
+    }
+
+    # It has not answered for long: another address of the same name takes its
+    # place, if there is one. Else the name is looked up again, for the next time,
+    # but not more than once in an hour.
+    proc replace(i) {
+        alloc s := self.servers[i]
+        # The next one after it, and after the last one the first.
+        alloc all := self.spare[s.name]
+        alloc at := 0
+        for k, address in all {
+            if address == s.address { at := k }
+        }
+        for k in 1..length(all) {
+            alloc address := all[(at + k) % length(all)]
+            if not self.has(address) {
+                alloc other := server.Server(s.name, address)
+                # Not one after the other without a pause when there is no network.
+                other.moved := s.moved + 1
+                other.due := self.w.now().raw + (SECOND << (other.moved > SOONEST ? SOONEST : other.moved))
+                self.servers[i] := other
+                return none
+            }
+        }
+        s.missed := 0
+        alloc now := self.w.now().raw
+        if now - self.looked >= HOUR {
+            self.looked := now
+            self.spare[s.name] := self.w.lookup(s.name)
+        }
+        self.plan(s)
+        return none
+    }
+
+    # --- the clock ------------------------------------------------------------------
+
+    # What all answers together say, and what follows from that.
+    proc update() {
+        if self.is_bent() {
+            for s in self.servers {
+                if length(s.answers) > 0 { s.bend() }
+            }
+            self.before := {slow: self.known.slow, sure: BENT}
+            self.known := self.before
+            self.pause := SOONEST
+        }
+        alloc now := self.w.now()
+        alloc found := []
+        for s in self.servers {
+            alloc says := s.says(now.raw, self.known.slow, self.known.sure + WANDERS)
+            if says != none and says.distance < choose.MOST { append(found, says) }
+        }
+        if length(found) == 0 { return none }
+        alloc good := choose.right_ones(found)
+        if length(good) == 0 {
+            self.tell("the servers do not agree what time it is")
+            return none
+        }
+        alloc t := choose.together(good)
+        alloc offset := t.ahead + now.raw - now.time
+        # Before all had the chance to answer a few times, only a clock that is far
+        # off is set.
+        if not self.right and self.is_beginning() {
+            if abs(offset) > FAR and length(good) * 2 > length(self.servers) { self.set(offset) }
+            return none
+        }
+        self.good := [g.server for g in good]
+        self.known := line.slope(self.good, self.before)
+        self.last := {offset: offset, distance: t.distance, at: now.raw}
+        if abs(offset) > FAR {
+            self.set(offset)
+            offset := 0
+        }
+        self.guide(offset, t)
+        self.right := true
+        # The better we know its pace, the less often we have to ask.
+        alloc wrong := self.known.sure * (SECOND << self.pause + 1)
+        if self.pause < LATEST and (wrong <= FINE or wrong <= t.jitter) { self.pause += 1 }
+        self.tell("right")
+        return none
+    }
+
+    proc is_beginning() {
+        for s in self.servers {
+            if s.asked < FIRST and not s.never and s.slower == 0 { return true }
+        }
+        return false
+    }
+
+    # Whether most of the servers have not been on their lines for two answers.
+    # When they are far off, that has to last for minutes: mostly it is a network
+    # that has too much to do.
+    proc is_bent() {
+        alloc bent := 0
+        alloc all := 0
+        for s in self.servers {
+            alloc many := length(s.odd)
+            if length(s.answers) > 0 or many > 0 { all += 1 }
+            if many >= 2 {
+                alloc off := abs(s.odd[many - 1].ahead - s.answers[length(s.answers) - 1].ahead)
+                if off < FAR or s.odd[many - 1].at - s.odd[0].at >= SURE { bent += 1 }
+            }
+        }
+        return bent * 2 > all
+    }
+
+    proc set(offset) {
+        self.w.adjust({jump: offset})
+        self.said := ""
+        self.w.say(f"the clock was {in_words(offset)}, set it")
+        return none
+    }
+
+    # Hands the kernel what it has to know. It takes away what the clock is wrong
+    # by in about a minute, a part in each second.
+    proc guide(offset, t) {
+        alloc changes := pace(self.known.slow)
+        alloc leap := self.leap_today()
+        changes.status := PLL | HOLD | (leap == 1 ? INSERT : 0) | (leap == 2 ? DELETE : 0)
+        changes.constant := 0
+        changes.offset := offset
+        changes.maxerror := t.distance + abs(offset)
+        changes.esterror := t.jitter
+        self.w.adjust(changes)
+        return none
+    }
+
+    # 1 when the servers that we go by say that this day (UTC) has a second more,
+    # 2 when it has one less. They may say so for a month before, and the kernel
+    # does it at the next midnight.
+    proc leap_today() {
+        alloc date := calendar.date_of(self.w.now().time // SECOND // 86400)
+        if date[1] != 6 and date[1] != 12 or date[2] != calendar.days_in(date[0], date[1]) { return 0 }
+        alloc votes := [0, 0, 0, 0]
+        for s in self.good { votes[s.leap] += 1 }
+        return votes[1] * 2 > length(self.good) ? 1 : (votes[2] * 2 > length(self.good) ? 2 : 0)
+    }
+
+    # --- what others hear about it --------------------------------------------------
+
+    # Each thing once, not every minute.
+    proc tell(what) {
+        if what == self.said { return none }
+        self.said := what
+        if what == "right" {
+            alloc names := []
+            for s in self.good { append(names, s.name + " (" + s.address + ")") }
+            self.w.say("the clock is right, says " + list_join(names, ", "))
+        } else {
+            self.w.say(what)
+        }
+        return none
+    }
+
+    # Also when the service ends.
+    proc keep() {
+        alloc now := self.w.now()
+        self.kept := now.raw
+        if self.right { self.w.keep({ppm: self.known.slow / PPM, time: now.time}) }
+        return none
+    }
+
+    # How things are, for other programs. Microseconds, but `at`, the time at
+    # which this was so, is in milliseconds.
+    #   offset    how far our clock was behind; of a server: how far our clock is
+    #             ahead of it now
+    #   ppm       how much the computer's counter is too slow, millionths
+    proc status() {
+        alloc now := self.w.now()
+        alloc rows := []
+        for s in self.servers {
+            alloc says := s.says(now.raw, self.known.slow, self.known.sure)
+            append(rows, {
+                name: s.name, address: s.address, stratum: s.stratum, why: s.why, used: self.goes_by(s),
+                known: says != none, offset: says == none ? 0 : now.time - now.raw - says.ahead, delay: s.quickest
+            })
+        }
+        return {
+            at: now.time // 1000, right: self.right, ppm: self.known.slow / PPM, servers: rows,
+            offset: self.last == none ? 0 : self.last.offset,
+            distance: self.last == none ? 0 : self.last.distance
+        }
+    }
+
+    proc goes_by(s) {
+        for g in self.good {
+            if g.address == s.address { return true }
+        }
+        return false
+    }
+}
+
+# How fast the clock has to go, in the kernel's words: `tick` microseconds in a
+# hundredth of a second, and `freq` in 65536ths of a millionth on top.
+proc pace(slow) {
+    alloc tick := int(floor(slow * 10_000 + 0.5))
+    if tick > 900 { tick := 900 }
+    if tick < -900 { tick := -900 }
+    return {tick: 10_000 + tick, freq: int((slow - tick / 10_000) / PPM * 65536)}
+}
+
+# "3.2 s slow"
+proc in_words(offset) {
+    alloc ms := abs(offset) // 1000
+    alloc size := f"{ms} ms"
+    if ms >= 86400_000 {
+        alloc days := ms // 86400_000
+        size := days == 1 ? "a day" : f"{days} days"
+    } elif ms >= 1000 {
+        size := f"{ms // 1000}.{ms % 1000 // 100} s"
+    }
+    return size + (offset > 0 ? " slow" : " fast")
+}

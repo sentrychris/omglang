@@ -297,6 +297,18 @@ Process 1 and the `service` command
 - Something that has to run in the background on OMG OS gets a file in
   `/usr/lib/services`, not a line of code in the kernel.
 
+The time from the network ([`tools/timed/`](../../tools/timed/README.md)):
+
+- `service.omg` and what is below it never touch a clock or a socket. They
+  ask `world`, which is `real.omg` in the program and a made-up network and
+  computer in the tests (`tests/timed/world.omg`), where a day takes
+  milliseconds. A new idea goes there first.
+- Everything is measured against `raw`, the counter that nobody sets or
+  steers, never against the clock that it is changing.
+- A machine in a test must not ask servers in the world. Give its disk an
+  `/etc/time.toml` with a server of the test, or give it no network.
+- Suite: `tests/run.sh timed`; on OMG OS itself `os-net` and `os-system`.
+
 The system monitor ([`monitor/`](../../tools/apps/monitor/README.md)) and
 the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
 
