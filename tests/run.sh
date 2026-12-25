@@ -52,6 +52,7 @@ BESIDE=(
     monitor
     pictures
     calculator
+    installer
     gb
     gba
     process
@@ -60,6 +61,7 @@ BESIDE=(
     os
     os-boot
     os-system
+    os-install
     os-net
     web
     scripts

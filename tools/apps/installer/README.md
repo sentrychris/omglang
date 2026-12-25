@@ -1,0 +1,33 @@
+# Install OMG OS
+
+A window that puts OMG OS on a disk of the computer it runs on. It is in
+the list of programs on OMG OS and makes sense nowhere else.
+
+What is written where, and what keeps other disks safe, is told in
+[`tools/os/install/README.md`](../../os/install/README.md). This is only
+another way to answer its questions:
+
+1. **The disk.** All of them are shown, with what is on them, and with
+   the reason when one cannot be chosen.
+2. **The computer**: its name, and where it is.
+3. **The last question.** The disk once more, what will be lost, and the
+   words `erase sdb` to type. Only then the button works, and Enter does
+   not push it.
+4. It writes, and reads everything back.
+
+The window runs as whoever is logged in and writes to no disk itself.
+`omg-install --talk` does that as root, after the password of somebody
+who may change the system. It compares the words again, and holds on to
+the disk whose contents the last question has shown. While it writes, the
+window cannot be closed.
+
+| File | What it is |
+| ---- | ---------- |
+| `installer.omg` | The program |
+| `window.omg` | The pages |
+| `pipes.omg` | A program that runs beside a window |
+
+Tests: `tests/run.sh installer`. A user goes through all pages without a
+screen, with the real program behind the window and disks that are only
+in memory. `tests/run.sh os-install` installs from the
+desktop in QEMU and starts the new disk.
