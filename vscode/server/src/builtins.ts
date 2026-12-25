@@ -585,7 +585,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Opens a file and returns a handle for the other `file_*` builtins.',
-        details: 'Text modes read and write strings. Binary modes read and write lists of bytes (ints 0 to 255). Close the handle with `file_close` when done. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for a stream of the program itself, on every system.',
+        details: 'Text modes read and write strings. Binary modes read and write lists of bytes (ints 0 to 255). Close the handle with `file_close` when done. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for a stream of the program itself, on every system, and `/dev/fd/5` one for descriptor 5 if the program was started with it.',
         returns: 'An int handle.',
         returnType: 'int',
         raises: ['ValueError: the file cannot be opened, the mode is unknown, or too many files are open.'],
@@ -773,6 +773,20 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         raises: ['ValueError: it is not empty, not a directory, or not there.'],
         see: ['make_dir', 'file_remove'],
         example: 'make_dir("build/tmp")\nremove_dir("build/tmp")\nemit is_dir("build/tmp")      # → false'
+    }),
+    b({
+        name: 'umask',
+        category: 'Files',
+        signatures: ['umask()', 'umask(mask)'],
+        params: [{ name: 'mask', doc: 'Permission bits, 0 to `0o777`. Left out, nothing changes.' }],
+        minArgs: 0, maxArgs: 1,
+        summary: 'The permissions that a new file does not get.',
+        details: 'With `0o077` only the owner can read and write new files. On Windows the mask is always 0.',
+        returns: 'The mask before the call.',
+        returnType: 'int',
+        raises: ['ValueError: the mask is out of range.'],
+        see: ['chmod', 'file_info'],
+        example: 'alloc before := umask(0o077)\nfile_close(file_open("secret.txt", "w"))\numask(before)'
     }),
     b({
         name: 'chmod',
@@ -1023,11 +1037,11 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         signatures: ['process_start(argv, options)'],
         params: [
             { name: 'argv', doc: 'A list of strings: the program, then its arguments.' },
-            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env` and `group`, all optional.' }
+            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env`, `group` and `fds`, all optional.' }
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Starts another program, with streams of its own, and goes on.',
-        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
+        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
         returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`.',
         returnType: 'dict',
         raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],

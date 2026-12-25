@@ -604,6 +604,8 @@ or a byte list from a binary handle),
 `is_dir(p)`, `read_dir(p)` (sorted list of names),
 `make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
 `file_remove(p)` (delete a file or a link),
+`umask(mask)` (the permissions that new files do not get; returns the
+mask before, and `umask()` only tells it),
 `file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
 Windows it only checks that the file exists)
 
@@ -709,13 +711,15 @@ The options of `process_start`, all of them optional:
 | `dir` | the directory to start in |
 | `env` | a dict of changes to the environment it inherits; `none` as a value takes a name away |
 | `group` | `true` puts it in a process group of its own, so that Ctrl-C in the terminal ends your program and not this one |
+| `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
 
 A stream that is not named is the one your program has. A handle is one
 from `file_open`, the pipe of another program or a connection; give the
 `stdout` of one program as the `stdin` of the next, then close it, and
 the two talk to each other directly. Your own streams have handles too:
 `file_open("/dev/stdin", "rb")`, and `/dev/stdout` and `/dev/stderr`
-with `"wb"`, on every system. What `emit` wrote before comes out before
+with `"wb"`, on every system, and `"/dev/fd/5"` is descriptor 5 if your
+program was started with one. What `emit` wrote before comes out before
 what goes through such a handle; what `stdin_readline` has read ahead is
 not in it any more. The result is a dict: `process` for
 the two other builtins, `pid`, and in `stdin`, `stdout` and `stderr`

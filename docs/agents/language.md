@@ -636,7 +636,7 @@ list; `[] + b` turns one into a plain list.
 | Call | Result |
 | ---- | ------ |
 | `read_file(path)` | whole text file as a string. A missing file raises ModuleImportError |
-| `file_open(path, mode)` | handle; modes `r rb w wb a ab`. Failure raises ValueError. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for the program's own stream, on every system; closing it leaves the stream open |
+| `file_open(path, mode)` | handle; modes `r rb w wb a ab`. Failure raises ValueError. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for the program's own stream, on every system; closing it leaves the stream open. `/dev/fd/N` does the same for a descriptor N that the program was started with |
 | `file_read(h)` / `file_read(h, max)` | rest of the file, or at most `max` bytes: a string, or a byte list in binary mode |
 | `file_write(h, data)` | a string, or in binary mode a byte list or list of bytes |
 | `file_seek(h, pos)`, `file_tell(h)`, `file_close(h)` | |
@@ -648,6 +648,7 @@ list; `[] + b` turns one into a plain list.
 | `remove_dir(p)` | delete an empty directory; returns `none`. Otherwise ValueError. `files.remove_tree` of `std/files` deletes one with everything in it |
 | `file_remove(p)` | delete a file or a link (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |
 | `file_rename(old, new)` | rename or move a file or directory (overwriting an existing destination file); returns `none`. Failure raises ValueError |
+| `umask()`, `umask(mask)` | the permissions that a new file does not get, as an Int; with an argument it sets them and returns the ones before. Always 0 on Windows |
 | `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
 There is no `write_file`: open, write, close.
@@ -662,7 +663,7 @@ There is no `write_file`: open, write, close.
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
 | `time_ms()`, `sleep_ms(n)` | |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
-| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none` |
+| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none` |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
 | `process_stop(p, force)` | ask it to end (SIGTERM), or with `true` end it (SIGKILL); wait for it afterwards |
 | `fork()` | Unix fork; ValueError on Windows |
