@@ -133,7 +133,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
-| [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission and congestion control (NewReno), and the defences against forged packets of RFC 5961 |
+| [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission after a timeout, and the defences against forged packets of RFC 5961 |
+| [`tools/os/kernel/tcp_loss.omg`](kernel/tcp_loss.omg) | What TCP has lost and how fast it may send: selective acknowledgements, loss detection by time (RACK), a probe for the last segments of a row, and the rate after a loss. NewReno for an other side without selective acknowledgements |
 | [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS server that DHCP named, over UDP and, for long answers, TCP, and remembers 16 names |
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
 | [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
@@ -184,7 +185,7 @@ They return a count, 0, or an error, which is the negative of Linux's number for
 
 Programs use the network through Linux's socket calls ([Programs](#programs)), so everything in OMG that needs a network works in them: the `tcp_` and `udp_` builtins, `tools/lib/http.omg`, `tools/site/http_server.omg`. Encryption (TLS) is a matter for programs too. `fetch` uses the one of the OMG browser and accepts a server when one of the authorities built into it vouches for the server, or one in the file `/etc/ca.pem`.
 
-Not there yet: IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives.
+Not there yet: IPv6, fragments, multicast, and in TCP time stamps and keep-alives.
 
 The address comes from DHCP, or from the text file `/etc/network`:
 

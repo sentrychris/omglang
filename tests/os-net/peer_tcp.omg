@@ -17,6 +17,7 @@ alloc ACK := 16
 
 alloc NONE := to_bytes([])
 alloc MSS_SCALE := to_bytes([2, 4, 5, 180, 1, 3, 3, 0])     # 1460, times 1
+alloc MSS_SACK := MSS_SCALE + to_bytes([1, 1, 4, 2])        # and selective acks
 
 alloc net := w.listen(20000)
 
@@ -53,7 +54,11 @@ proc make(port) {
 
 # Send a segment of c with exactly these numbers.
 proc raw(c, flags, seq, ack, data) {
-    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), u32(ack), flags, c.window, NONE, data)))
+    return raw_options(c, flags, seq, ack, NONE, data)
+}
+
+proc raw_options(c, flags, seq, ack, options, data) {
+    return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), u32(ack), flags, c.window, options, data)))
 }
 
 proc send(c, flags, data) {
@@ -78,9 +83,10 @@ proc send_syn(c, options) {
     return net.send_ip(w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, c.seq, 0, SYN, c.window, options, NONE)))
 }
 
-# Read the options of a SYN: {mss, scale}, with 0 and -1 for those not there.
-proc syn_options(b) {
-    alloc o := {mss: 0, scale: -1}
+# Read the options of a segment. `sacks` are the blocks it has, each a list of
+# two numbers; the others are 0, -1 or false when they are not there.
+proc read_options(b) {
+    alloc o := {mss: 0, scale: -1, sack: false, sacks: []}
     alloc i := 0
     loop i < length(b) and b[i] != 0 {
         if b[i] == 1 {
@@ -89,6 +95,12 @@ proc syn_options(b) {
         }
         if b[i] == 2 { o.mss := w.r16(b, i + 2) }
         if b[i] == 3 { o.scale := b[i + 2] }
+        if b[i] == 4 { o.sack := true }
+        if b[i] == 5 {
+            for k in 0..(b[i + 1] - 2) // 8 {
+                append(o.sacks, [w.r32(b, i + 2 + k * 8), w.r32(b, i + 6 + k * 8)])
+            }
+        }
         i += b[i + 1]
     }
     return o
@@ -96,7 +108,7 @@ proc syn_options(b) {
 
 proc take_syn(c, r) {
     c.ack := u32(r.seq + 1)
-    alloc o := syn_options(r.options)
+    alloc o := read_options(r.options)
     if o.scale >= 0 { c.scale := o.scale }
     return o
 }
@@ -146,6 +158,104 @@ proc read(c, n, ms) {
         }
     }
     return got
+}
+
+# What a receiver with selective acknowledgements knows: everything up to `ack`
+# has come, and `parts` beyond that, as [from, to, data] in order.
+proc receiver(c) {
+    return {c: c, start: c.ack, got: NONE, parts: [], latest: none, twice: none}
+}
+
+# Take in a segment.
+proc take(v, r) {
+    alloc c := v.c
+    alloc end := u32(r.seq + length(r.data))
+    v.twice := none
+    if diff(end, c.ack) <= 0 {
+        v.twice := [r.seq, end]
+        return none
+    }
+    for p in v.parts {
+        if diff(r.seq, p[0]) >= 0 and diff(end, p[1]) <= 0 {
+            v.twice := [r.seq, end]
+        }
+    }
+    if v.twice == none {
+        alloc at := 0
+        loop at < length(v.parts) and diff(v.parts[at][0], r.seq) < 0 { at += 1 }
+        v.parts := v.parts[0:at] + [[r.seq, end, r.data]] + v.parts[at:]
+    }
+    v.latest := r.seq
+    loop length(v.parts) > 0 and diff(v.parts[0][0], c.ack) <= 0 {
+        alloc p := v.parts[0]
+        v.parts := v.parts[1:]
+        if diff(p[1], c.ack) > 0 {
+            v.got := v.got + p[2][diff(c.ack, p[0]):]
+            c.ack := p[1]
+        }
+    }
+    return none
+}
+
+proc sack_option(blocks) {
+    if length(blocks) == 0 {
+        return NONE
+    }
+    alloc b := to_bytes([1, 1, 5, 2 + 8 * length(blocks)])
+    for k in blocks {
+        b := b + w.be32(u32(k[0])) + w.be32(u32(k[1]))
+    }
+    return b
+}
+
+# The option that tells what v has.
+proc sacks_of(v) {
+    alloc runs := []
+    for p in v.parts {
+        if length(runs) > 0 and runs[length(runs) - 1][1] == p[0] {
+            runs[length(runs) - 1][1] := p[1]
+        } else {
+            append(runs, [p[0], p[1]])
+        }
+    }
+    alloc blocks := []
+    if v.twice != none { append(blocks, v.twice) }
+    # The one with the latest segment goes first.
+    for first in [true, false] {
+        for q in runs {
+            alloc has := v.latest != none and diff(v.latest, q[0]) >= 0 and diff(v.latest, q[1]) < 0
+            if has == first and length(blocks) < 4 { append(blocks, q) }
+        }
+    }
+    return sack_option(blocks)
+}
+
+# Read `n` bytes with selective acknowledgements. drop(at, times) says whether
+# the segment that starts `at` bytes into the data gets lost, when it comes for
+# the `times`-th time. Returns the data, how long it took, and which segments
+# came more than once and when.
+proc read_sacks(c, n, ms, drop) {
+    alloc v := receiver(c)
+    alloc seen := {}
+    alloc again := []
+    alloc t0 := time_ms()
+    loop length(v.got) < n and time_ms() - t0 < ms {
+        alloc r := next(c, 100)
+        if r == none or length(r.data) == 0 {
+            continue
+        }
+        alloc at := diff(r.seq, v.start)
+        alloc key := "" + at
+        if not has_key(seen, key) { seen[key] := 0 }
+        seen[key] += 1
+        if seen[key] > 1 { append(again, [at, time_ms() - t0]) }
+        if drop(at, seen[key]) {
+            continue
+        }
+        take(v, r)
+        raw_options(c, ACK, c.seq, c.ack, sacks_of(v), NONE)
+    }
+    return {got: v.got, took: time_ms() - t0, again: again}
 }
 
 # Whether the echo still works on c.
@@ -692,6 +802,191 @@ proc test_dns() {
 
 # === A Bad Line =============================================================
 
+# === Selective Acknowledgements =============================================
+
+proc echo_row(c, n) {
+    alloc data := w.pattern(n * 1460, n)
+    for i in 0..n {
+        send(c, ACK, data[i * 1460:i * 1460 + 1460])
+    }
+    return data
+}
+
+proc test_sack_told() {
+    alloc c := open(MSS_SCALE)
+    check("does not speak of selective acknowledgements to who does not know them", c != none and not c.options.sack, f"{c.options}")
+    finish(c)
+    c := open(MSS_SACK)
+    check("offers them to who does", c != none and c.options.sack, f"{c.options}")
+
+    alloc s := c.seq
+    alloc data := w.pattern(5000, 9)
+    alloc r := none
+    for at in [1000, 2500, 4000] {
+        raw(c, ACK, s + at, c.ack, data[at:at + 500])
+        r := next(c, 500)
+    }
+    proc blocks(r) {
+        if r == none { return none }
+        alloc l := []
+        for b in read_options(r.options).sacks { append(l, [diff(b[0], s), diff(b[1], s)]) }
+        return l
+    }
+    check("tells what has come behind a gap, the latest first", r != none and r.ack == s and blocks(r) == [[4000, 4500], [2500, 3000], [1000, 1500]], f"{blocks(r)}")
+    raw(c, ACK, s + 2600, c.ack, data[2600:2700])
+    r := next(c, 500)
+    check("and what has come twice", blocks(r) == [[2600, 2700], [2500, 3000], [4000, 4500], [1000, 1500]], f"{blocks(r)}")
+    raw(c, ACK, s + 3000, c.ack, data[3000:4000])
+    r := next(c, 500)
+    check("joins what belongs together", blocks(r) == [[2500, 4500], [1000, 1500]], f"{blocks(r)}")
+    raw(c, ACK, s, c.ack, data[0:1000])
+    raw(c, ACK, s + 1500, c.ack, data[1500:2500])
+    raw(c, ACK, s + 4500, c.ack, data[4500:5000])
+    c.seq := u32(s + 5000)
+    alloc got := read(c, 5000, 3000)
+    check("puts it together", got == data, f"{length(got)} bytes")
+    drain(100)
+    raw(c, ACK, s + 200, c.ack, data[200:700])
+    r := next(c, 500)
+    check("tells of old data that comes again", blocks(r) == [[200, 700]], f"{blocks(r)}")
+    raw(c, ACK, c.seq + 10, c.ack, data[10:20])
+    r := next(c, 500)
+    check("but not a second time", blocks(r) == [[5010, 5020]], f"{blocks(r)}")
+    raw(c, RST, c.seq, 0, NONE)
+    return none
+}
+
+proc test_sack_heard() {
+    alloc c := open(MSS_SACK)
+    alloc data := echo_row(c, 8)
+    alloc r := read_sacks(c, length(data), 5000, proc(at, times) { return (at == 1460 or at == 5840) and times == 1 })
+    alloc what := []
+    for a in r.again { append(what, a[0]) }
+    check("sends again what is missing, and nothing else", r.got == data and what == [1460, 5840], f"{r.again}")
+    check("and does so at once", r.took < 180, f"{r.took} ms")
+
+    # The segment that is sent again gets lost too.
+    data := echo_row(c, 24)
+    r := read_sacks(c, length(data), 5000, proc(at, times) { return at == 1460 and times < 3 })
+    check("notices when that gets lost as well", r.got == data and r.took < 180, f"{length(r.got)} bytes in {r.took} ms: {r.again}")
+
+    # Nothing comes behind the ones that are lost.
+    data := echo_row(c, 4)
+    r := read_sacks(c, length(data), 5000, proc(at, times) { return at >= 2920 and times == 1 })
+    check("finds out soon that the last ones are lost", r.got == data and r.took < 180, f"{length(r.got)} bytes in {r.took} ms: {r.again}")
+    check("and works after all that", alive(c), "it does not")
+    finish(c)
+    return none
+}
+
+# One in five segments comes late, after the four behind it. Returns how many of
+# them were taken for lost in the second half, or -1 when the data is wrong.
+proc late_line() {
+    alloc c := open(MSS_SACK)
+    alloc total := 600 * 1460
+    alloc data := w.pattern(total, 4)
+    alloc v := receiver(c)
+    alloc base := c.seq
+    alloc sent := 0
+    alloc held := none
+    alloc behind := 0
+    alloc late := 0
+    alloc again := 0                        # sent again in the second half
+    alloc high := v.start
+    alloc start := time_ms()
+    proc accept(r) {
+        take(v, r)
+        return raw_options(c, ACK, base + sent, c.ack, sacks_of(v), NONE)
+    }
+    loop length(v.got) < total and time_ms() - start < 10000 {
+        loop sent < total and sent < length(v.got) + 50000 {
+            raw(c, ACK, base + sent, c.ack, data[sent:sent + 1460])
+            sent += 1460
+        }
+        alloc r := next(c, 30)
+        if r != none and length(r.data) > 0 {
+            if diff(r.seq, high) >= 0 {
+                high := u32(r.seq + length(r.data))
+            } elif length(v.got) > total // 2 {
+                again += 1
+            }
+            if held == none and diff(r.seq, v.start) % 7300 == 0 and diff(r.seq, c.ack) >= 0 {
+                held := r
+                behind := 0
+                late += 1
+                continue
+            }
+            accept(r)
+            behind += 1
+        }
+        if held != none and (behind == 4 or r == none) {
+            alloc h := held
+            held := none
+            accept(h)
+        }
+    }
+    c.seq := u32(base + sent)
+    finish(c)
+    if v.got != data or late < 100 {
+        return 0 - 1
+    }
+    return again
+}
+
+# How long it takes to learn that depends on how busy this computer is.
+proc test_late() {
+    alloc tries := []
+    loop length(tries) < 3 {
+        alloc n := late_line()
+        append(tries, n)
+        if n >= 0 and n < 30 {
+            break
+        }
+    }
+    alloc last := tries[length(tries) - 1]
+    check("learns that late segments are not lost", last >= 0 and last < 30, f"of 60 it sent again {tries}")
+    return none
+}
+
+# The other side may lie, or change its mind.
+proc test_sack_lies() {
+    alloc c := open(MSS_SACK)
+    alloc data := echo_row(c, 8)
+    alloc first := c.ack
+    alloc n := 0
+    loop n < 8 {
+        alloc r := next(c, 1000)
+        if r == none { break }
+        if length(r.data) > 0 { n += 1 }
+    }
+    # It says that it has all but the first, and then that it has nothing.
+    raw_options(c, ACK, c.seq, first, sack_option([[first + 1460, first + 8 * 1460]]), NONE)
+    alloc r := next(c, 1000)
+    check("repeats the only one that is missing", r != none and r.seq == first and length(r.data) == 1460, "something else")
+    c.ack := u32(first + 1460)
+    raw(c, ACK, c.seq, c.ack, NONE)
+    alloc got := read(c, 7 * 1460, 8000)
+    check("sends what the other side has thrown away", got == data[1460:], f"{length(got)} bytes")
+
+    data := echo_row(c, 8)
+    for i in 0..400 {
+        alloc blocks := []
+        for k in 0..1 + rand(4) {
+            alloc from := c.ack + rand(40000) - 20000
+            append(blocks, [from, from + [rand(3000), 1460 * rand(9), rand(0x7FFFFFFF)][rand(3)]])
+        }
+        raw_options(c, ACK, c.seq, c.ack, sack_option(blocks), NONE)
+        if i % 20 == 0 {
+            loop net.recv(1) != none { }
+        }
+    }
+    raw(c, ACK, c.seq, c.ack, NONE)
+    got := read(c, length(data), 15000)
+    check("lives through 400 lies about what has arrived", got == data and alive(c), f"{length(got)} bytes")
+    finish(c)
+    return none
+}
+
 alloc rng := {s: 20261225}
 proc rand(n) {
     rng.s := (rng.s * 1103515245 + 12345) & 0x7FFFFFFF
@@ -700,15 +995,14 @@ proc rand(n) {
 
 # Send `total` bytes through the echo over a line that loses, repeats and
 # swaps segments in both directions.
-proc test_bad_line(total) {
-    alloc c := open(MSS_SCALE)
+proc test_bad_line(total, options, name) {
+    alloc c := open(options)
     alloc data := w.pattern(total, 11)
     alloc base := c.seq
     alloc una := 0
     alloc nxt := 0
     alloc high := 65535
-    alloc got := NONE
-    alloc parts := {}                       # what came too early, by number
+    alloc v := receiver(c)
     alloc held := none
     alloc last := time_ms()
     alloc lost := 0
@@ -734,10 +1028,12 @@ proc test_bad_line(total) {
         return none
     }
     proc seg(seq, d) {
-        return out(w.eth(net.me.os_mac, w.PEER_MAC, w.T_IP, w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), c.ack, ACK, 65535, NONE, d))))
+        alloc o := NONE
+        if c.options.sack { o := sacks_of(v) }
+        return out(w.eth(net.me.os_mac, w.PEER_MAC, w.T_IP, w.ip(ME, OS_IP, w.P_TCP, w.tcp(ME, OS_IP, c.me, c.port, u32(seq), c.ack, ACK, 65535, o, d))))
     }
 
-    loop (length(got) < total or una < total) and time_ms() - start < 60000 {
+    loop (length(v.got) < total or una < total) and time_ms() - start < 60000 {
         loop nxt < total and nxt < una + 24000 and nxt + 1000 <= high {
             alloc n := 1000
             if nxt + n > total { n := total - nxt }
@@ -758,16 +1054,7 @@ proc test_bad_line(total) {
             }
             if a + c.their_window > high { high := a + c.their_window }
             if length(r.data) > 0 {
-                alloc off := diff(r.seq, c.ack)
-                if off > 0 {
-                    parts["" + (length(got) + off)] := r.data
-                } elif off + length(r.data) > 0 {
-                    got := got + r.data[0 - off:]
-                    loop has_key(parts, "" + length(got)) {
-                        got := got + parts["" + length(got)]
-                    }
-                    c.ack := u32(c.their_iss + 1 + length(got))
-                }
+                take(v, r)
                 seg(base + nxt, NONE)
             }
         }
@@ -777,7 +1064,7 @@ proc test_bad_line(total) {
         }
     }
     alloc took := time_ms() - start
-    check(f"{total // 1024} KiB there and back over a line that loses 4 of 100", got == data and una == total, f"{length(got)} back, {una} of {total} there, {took} ms, {lost} lost")
+    check(f"{total // 1024} KiB there and back over a line that loses 4 of 100{name}", v.got == data and una == total, f"{length(v.got)} back, {una} of {total} there, {took} ms, {lost} lost")
     c.seq := u32(base + total)
     drain(100)
     finish(c)
@@ -786,11 +1073,11 @@ proc test_bad_line(total) {
 
 # Segments with a few bytes changed and the checksum made right again.
 proc test_fuzz(count) {
-    alloc c := open(MSS_SCALE)
+    alloc c := open(MSS_SACK)
     alloc other := open(MSS_SCALE)
     for n in 0..count {
         alloc flags := [ACK, ACK, ACK | PSH, SYN, ACK | FIN, RST, SYN | ACK][rand(7)]
-        alloc options := [NONE, MSS_SCALE][rand(2)]
+        alloc options := [NONE, MSS_SCALE, MSS_SACK, sack_option([[c.ack + rand(3000), c.ack + rand(3000)]])][rand(4)]
         alloc t := w.tcp(ME, OS_IP, c.me, c.port, u32(c.seq + rand(3000) - 1500), c.ack, flags, rand(65536), options, w.pattern(rand(200), 1))
         for i in 0..rand(4) {
             # The ports stay, or most would only be refused.
@@ -826,13 +1113,18 @@ proc main() {
             test_order()
             test_old_data()
             test_resend()
+            test_sack_told()
+            test_sack_heard()
+            test_sack_lies()
+            test_late()
             test_windows()
             test_forged()
             test_end()
             test_call()
             test_dns()
             test_flood()
-            test_bad_line(400000)
+            test_bad_line(400000, MSS_SCALE, "")
+            test_bad_line(400000, MSS_SACK, ", with selective acknowledgements")
             test_fuzz(4000)
         }
     } else {
