@@ -6,9 +6,12 @@
 
 import "choices.omg" as choices
 import "engine.omg" as engine
+import "enter.omg" as enter
 import "look.omg" as look
 import "../crypt/passwords.omg" as passwords
+import "../firmware/menu.omg" as menu
 import "talk.omg" as talk
+import "table.omg" as table
 import "targets.omg" as targets
 import "../../unix/lib/cmd.omg" as cmd
 import "../../unix/lib/secret.omg" as hidden
@@ -18,6 +21,8 @@ alloc USAGE := "Usage: omg-install [options]
 Installs OMG OS on a disk. Shows the disks of this computer and asks which one,
 and nothing is written before the last question.
 
+  --beside        use only free space on the disk, and leave everything else on it as it
+                  is. It has to be divided with a GPT, and OMG OS starts from UEFI only
   --repair        put this system on a disk that has OMG OS and does not start. All
                   files in /home and /etc stay, and so does the system that was there
 
@@ -39,7 +44,7 @@ proc fail(text) {
 }
 
 proc options() {
-    alloc o := {name: none, zone: none, password: none, keyboard: none, plain: false, image: none, size: none, from: none, list: false, talk: false, repair: false}
+    alloc o := {name: none, zone: none, password: none, keyboard: none, plain: false, image: none, size: none, from: none, list: false, talk: false, repair: false, beside: false}
     alloc i := 1
     loop i < length(args) {
         alloc a := args[i]
@@ -50,7 +55,7 @@ proc options() {
         }
         alloc key := a[:2] == "--" ? a[2:] : ""
         if not (key in o) { fail(f"what does '{a}' mean? See omg-install --help") }
-        if key in ["list", "talk", "repair", "plain"] {
+        if key in ["list", "talk", "repair", "plain", "beside"] {
             o[key] := true
             continue
         }
@@ -108,9 +113,15 @@ proc show_disks(list) {
         emit f"  {i + 1}  {choices.about(d)}"
         if d.use != "" { emit f"       cannot be chosen: {d.use}" }
         show_content(d.lines)
+        if "place" in d {
+            if d.place != none { emit f"       {free_text(d.place)} of free space, where OMG OS can be put beside that" }
+            if d.beside != "" { emit f"       OMG OS cannot be put beside that: {d.beside}" }
+        }
     }
     emit ""
 }
+
+proc free_text(place) { return look.size_text(place.count * engine.SECTOR) }
 
 proc choose_disk(list, nothing, question) {
     if length([d for d in list if d.use == ""]) == 0 {
@@ -129,6 +140,19 @@ proc choose_disk(list, nothing, question) {
             }
         }
         if answer != "" { emit f"There is no disk '{answer}'." }
+    }
+}
+
+# Whether OMG OS gets the whole disk, or `place` on it.
+proc choose_place(name, place) {
+    loop true {
+        emit ""
+        emit f"  1  use the {free_text(place)} of free space on {name}, and keep everything else that is on it"
+        emit f"  2  erase all of {name}"
+        alloc answer := ask("Which of the two? 1 or 2, or nothing to stop.")
+        if answer == "" { stop() }
+        if answer == "1" { return place }
+        if answer == "2" { return none }
     }
 }
 
@@ -247,6 +271,7 @@ proc repair(system) {
     alloc list := choices.disks_to_repair()
     show_disks(list)
     alloc target := targets.disk(choose_disk(list, "There is no disk with an OMG OS that can be repaired.", "Which one is to be repaired?"))
+    engine.find_place(target)
     alloc key := none
     emit ""
     if engine.is_encrypted(target) {
@@ -276,6 +301,25 @@ proc repair(system) {
     return none
 }
 
+# Tell the firmware of this computer about the new system, and what there is to say then, a
+# list of lines.
+proc enter_here(vars, disk) {
+    if vars == none or [d.removable for d in targets.disks() if d.name == disk.name] == [true] { return [] }
+    try {
+        alloc tables := []
+        for d in targets.disks() {
+            alloc t := none
+            try { t := targets.with_disk("/dev/" + d.name, d.size, d.sector, table.read) } except e { }
+            append(tables, t)
+        }
+        alloc now := enter.enter(vars, disk, tables)
+        if not now.shows { return [] }
+        return [f"It asks each time what is to be started: OMG OS, or {list_join(now.names, " or ")}. After {menu.WAIT} seconds it is OMG OS."]
+    } except e {
+        return [f"But it could not be entered in what this computer starts: {talk.reason(e)}.", "If it does not start by itself, choose this disk in the menu or the setup of the computer."]
+    }
+}
+
 # Nobody else can look at the disks. Say so, and not that there are none.
 proc need_root() {
     if user_ids().uid != 0 {
@@ -288,7 +332,7 @@ proc main() {
     if o.list {
         if not targets.on_omg_os() { fail("this shows the disks of a computer that runs OMG OS") }
         need_root()
-        show_disks(choices.disks(none))
+        show_disks(choices.disks(none, false))
         return none
     }
     if o.name != none {
@@ -308,6 +352,8 @@ proc main() {
     if o.talk and o.image != none { fail("--talk is for the disks of this computer") }
     if o.keyboard != none and not passwords.is_keyboard(o.keyboard) { fail(f"there is no keyboard '{o.keyboard}'. These are known: " + list_join(passwords.keyboards(), ", ")) }
     if o.password != none and o.plain { fail("--password or --plain?") }
+    if o.beside and (o.repair or o.talk) { fail("--beside is for installing") }
+    if o.beside and o.size != none { fail("--size is for a new image, and --beside for one that is there") }
     if o.repair and [o.image, o.name, o.zone, o.password, o.keyboard] != [none, none, none, none, none] { fail("--repair is for a disk of this computer, and changes no settings") }
     if o.repair and o.talk { fail("--repair or --talk?") }
     if o.image == none { need_root() }
@@ -318,27 +364,41 @@ proc main() {
     alloc target := none
     alloc size := 0
     alloc asks := true
+    alloc place := none
+    alloc vars := o.image == none ? menu.here() : none
     if o.image == none {
         if o.talk {
             return talk.serve({
                 hear: proc() { return stdin_readline() }, say: proc(line) { emit line },
-                disks: proc() { return choices.disks(system) }, disks_to_repair: choices.disks_to_repair, about: choices.about, disk: targets.disk,
+                disks: proc() { return choices.disks(system, vars != none) }, disks_to_repair: choices.disks_to_repair, about: choices.about, disk: targets.disk,
                 system: system, now: proc() { return time_ms() // 1000 }, memory: passwords.memory,
+                enter: proc(disk) { return enter_here(vars, disk) },
             })
         }
-        alloc list := choices.disks(system)
+        alloc list := choices.disks(system, vars != none)
+        if o.beside {
+            for d in list { if d.use == "" and d.place == none { d.use := d.beside == "" ? "it is empty" : d.beside } }
+        }
         show_disks(list)
         target := targets.disk(choose_disk(list, "There is no disk that OMG OS can be installed on.", "Which one is for OMG OS?"))
+        place := [d.place for d in list if d.name == target.name][0]
+        if place != none and not o.beside { place := choose_place(target.name, place) }
     } else {
         alloc i := targets.image(o.image)
         if o.from != none and i.exists and file_info(o.image, true) == file_info(o.from, true) {
             fail(f"{o.image} is the same file as {o.from}, or an exact copy of it. It would be erased before it is read")
         }
+        if o.beside {
+            target := targets.open_image(o.image)
+            alloc found := engine.place_beside(target, system)
+            if found.fault != "" { fail(f"OMG OS cannot be put in {o.image} beside what is there: {found.fault}") }
+            place := found.place
+        }
         size := o.size != none ? bytes_of(o.size) : (i.size > 0 ? i.size : 4096 * engine.MIB)
         size := size // engine.MIB * engine.MIB
         alloc needed := engine.room_needed({}, system)
-        if size < needed { fail(f"{look.size_text(size)} is too small. It has to be {look.size_text(needed)} or more") }
-        asks := i.size > 0
+        if size < needed and place == none { fail(f"{look.size_text(size)} is too small. It has to be {look.size_text(needed)} or more") }
+        asks := i.size > 0 and place == none
         if asks {
             emit f"{o.image} is there already, {look.size_text(i.size)}:"
             show_content(targets.content(o.image, i.size, 512))
@@ -353,15 +413,27 @@ proc main() {
         alloc d := [x for x in targets.disks() if x.name == target.name][0]
         emit ""
         emit f"OMG OS will be installed on {choices.about(d)}" + (secret == none ? "." : ", with encrypted files.")
-        emit "All that is on this disk will be lost:"
+        if place == none {
+            emit "All that is on this disk will be lost:"
+        } else {
+            emit f"It gets {free_text(place)} of free space, and all of this stays:"
+        }
         show_content(look.at(target))
-        confirm(f"erase {target.name}")
+        if place == none {
+            confirm(f"erase {target.name}")
+        } else {
+            alloc was := engine.was_there(target, place)
+            if was != "" { emit f"There was something in that space once, which will be lost: {was}." }
+            for line in choices.UNTRIED { emit line }
+            confirm(f"add to {target.name}")
+        }
     } elif asks {
         emit ""
         emit "All that is in this file will be lost."
         confirm(f"erase {targets.image(o.image).name}")
     }
-    if o.image != none { target := targets.make_image(o.image, size) }
+    if target == none { target := targets.make_image(o.image, size) }
+    target.place := place
 
     emit f"Installing on {target.name}. Leave the computer on until this has ended."
     alloc more := engine.settings(name, zone)
@@ -369,12 +441,14 @@ proc main() {
         engine.install(target, system, more, secret, time_ms() // 1000, say)
     } except e {
         emit ""
-        fail(f"{talk.reason(e)}\nOMG OS is not installed on {target.name}, and what was there may be gone.")
+        fail(f"{talk.reason(e)}\nOMG OS is not installed on {target.name}, " + (place == none ? "and what was there may be gone." : "and everything else on it is as it was."))
     }
     emit ""
+    alloc entered := o.image == none ? enter_here(vars, target) : none
     target.close()
     if o.image == none {
         emit "OMG OS is installed. Now switch the computer off, take out what it was started from, and switch it on again."
+        for line in entered { emit line }
     } else {
         emit f"OMG OS is installed in {o.image}."
     }
