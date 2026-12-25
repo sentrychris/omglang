@@ -1541,6 +1541,121 @@ proc bi_clock_ms() {
     return os_clock_ms()
 }
 
+# time_us() and clock_us(): the same two in microseconds.
+proc bi_time_us() {
+    rt_tag := T_INT
+    return os_time_us()
+}
+
+proc bi_clock_us() {
+    rt_tag := T_INT
+    return os_clock_us()
+}
+
+# clock_adjust(changes): how the system steers its clock, for a program that
+# keeps the time (adjtimex(2)). An empty dict only asks, which everybody may.
+# The struct timex has a word of what is to change in front, and then these.
+alloc TIMEX_SIZE := 208
+alloc TIMEX_STATUS := 40
+alloc TIMEX_TIME := 72
+alloc TIMEX_NANO := 8192       # in the status: it counts in nanoseconds
+
+proc bi_clock_adjust(t, changes) {
+    if t != T_DICT {
+        return rt_type_error("clock_adjust() expects a dict")
+    }
+    alloc p := rt_alloc(TIMEX_SIZE)
+    __memset(p, 0, TIMEX_SIZE)
+    alloc e := __peek64(changes + D_ENTRIES)
+    alloc end := e + __peek64(changes + D_USED) * 32
+    alloc wrong := ""
+    loop e < end {
+        alloc key := __peek64(e)
+        alloc v := __peek64(e + 16)
+        alloc bit := 0
+        alloc at := 0
+        if key == 0 {
+            e := e + 32
+            continue
+        } elif rt_str_eq(key, "offset") {
+            bit := 1 | 4096                       # and it is in microseconds
+            at := 8
+        } elif rt_str_eq(key, "freq") {
+            bit := 2
+            at := 16
+        } elif rt_str_eq(key, "maxerror") {
+            bit := 4
+            at := 24
+        } elif rt_str_eq(key, "esterror") {
+            bit := 8
+            at := 32
+        } elif rt_str_eq(key, "status") {
+            bit := 16
+            at := TIMEX_STATUS
+        } elif rt_str_eq(key, "constant") {
+            bit := 32
+            at := 48
+        } elif rt_str_eq(key, "tai") {
+            bit := 128
+            at := 48
+        } elif rt_str_eq(key, "jump") {
+            bit := 256
+            at := TIMEX_TIME
+        } elif rt_str_eq(key, "tick") {
+            bit := 16384
+            at := 88
+        } else {
+            wrong := "clock_adjust: it changes offset, freq, maxerror, esterror, status, constant, tai, tick and jump"
+        }
+        if __peek64(e + 24) != T_INT {
+            rt_free(p, TIMEX_SIZE)
+            return rt_type_error("clock_adjust: what it changes are ints")
+        }
+        if (bit == 32 or bit == 128) and (__peek32(p) & (32 | 128)) != 0 {
+            wrong := "clock_adjust: constant and tai cannot change in one call"
+        }
+        __poke32(p, __peek32(p) | bit)
+        if at == TIMEX_STATUS {
+            __poke32(p + at, v)
+        } elif at == TIMEX_TIME {
+            # The second part counts on from the first, also below zero.
+            alloc part := v % 1000000
+            alloc less := part < 0
+            __poke64(p + at, v // 1000000 - less)
+            __poke64(p + at + 8, part + less * 1000000)
+        } elif at != 0 {
+            __poke64(p + at, v)
+        }
+        e := e + 32
+    }
+    if __peek64(wrong + S_BYTES) > 0 {
+        rt_free(p, TIMEX_SIZE)
+        return rt_value_error(wrong)
+    }
+    alloc state := os_clock_adjust(p)
+    if state < 0 {
+        rt_free(p, TIMEX_SIZE)
+        return rt_os_error("clock_adjust", 0, 0 - state)
+    }
+    alloc raw := os_raw_us()
+    alloc unit := (__peek32(p + TIMEX_STATUS) & TIMEX_NANO) != 0 ? 1000 : 1
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "state", T_INT, state)
+    rt_dict_put(d, "offset", T_INT, __peek64(p + 8) // unit)
+    rt_dict_put(d, "freq", T_INT, __peek64(p + 16))
+    rt_dict_put(d, "maxerror", T_INT, __peek64(p + 24))
+    rt_dict_put(d, "esterror", T_INT, __peek64(p + 32))
+    rt_dict_put(d, "status", T_INT, __peek32(p + TIMEX_STATUS))
+    rt_dict_put(d, "constant", T_INT, __peek64(p + 48))
+    rt_dict_put(d, "tai", T_INT, __peek32(p + 160))
+    rt_dict_put(d, "tick", T_INT, __peek64(p + 88))
+    rt_dict_put(d, "time", T_INT, __peek64(p + TIMEX_TIME) * 1000000 + __peek64(p + TIMEX_TIME + 8) // unit)
+    rt_dict_put(d, "raw", T_INT, raw)
+    rt_free(p, TIMEX_SIZE)
+    rt_tag := T_DICT
+    return d
+}
+
 proc bi_sleep_ms(t, v) {
     if t != T_INT {
         return rt_type_error("sleep_ms() expects an int")
@@ -3558,8 +3673,14 @@ alloc H_LISTENER := 1
 alloc H_READ := 2              # a pipe that this program reads
 alloc H_WRITE := 3             # a pipe that this program writes
 alloc H_FILE := 4
+alloc H_UDP := 5               # a socket for single packets
 alloc H_NOWAIT := 16           # added by tcp_nonblocking
 alloc H_LOCAL := 32            # added to a socket that is a file on this machine
+
+proc rt_is_sock(kind) {
+    kind := kind & 15
+    return kind <= H_LISTENER or kind == H_UDP
+}
 
 proc rt_sock_new(sock, kind) {
     if rt_socks == 0 {
@@ -3571,7 +3692,7 @@ proc rt_sock_new(sock, kind) {
         h := h + 1
     }
     if h == SOCKS_MAX {
-        if (kind & 15) > H_LISTENER {
+        if rt_is_sock(kind) == 0 {
             os_pipe_close(sock)
         } else {
             os_tcp_close(sock)
@@ -3624,6 +3745,9 @@ proc rt_stream(h, wrong, what) {
     if kind == H_LISTENER {
         return rt_throw("ValueError", rt_str_concat(what, ": handle is a listener, not a stream"))
     }
+    if kind == H_UDP {
+        return rt_throw("ValueError", rt_str_concat(what, ": handle is for single packets, not a stream"))
+    }
     if kind == wrong {
         return rt_throw("ValueError", rt_str_concat(what, ": the pipe goes the other way"))
     }
@@ -3639,8 +3763,11 @@ proc rt_sock_entry(h, listener, what) {
     }
     alloc kind := __peek64(e + 8) & 15
     if kind != listener {
-        if kind > H_LISTENER {
+        if rt_is_sock(kind) == 0 {
             return rt_throw("ValueError", rt_str_concat(what, ": handle is a pipe, not a socket"))
+        }
+        if kind == H_UDP {
+            return rt_throw("ValueError", rt_str_concat(what, ": handle is for single packets, not a stream"))
         }
         if listener {
             return rt_throw("ValueError", rt_str_concat(what, ": handle is a stream, not a listener"))
@@ -3896,7 +4023,7 @@ proc bi_tcp_close(t, h) {
     if e == 0 {
         return rt_value_error("invalid tcp handle")
     }
-    if (__peek64(e + 8) & 15) > H_LISTENER {
+    if rt_is_sock(__peek64(e + 8)) == 0 {
         os_pipe_close(__peek64(e) - 1)
     } else {
         os_tcp_close(__peek64(e) - 1)
@@ -3920,7 +4047,7 @@ proc bi_tcp_nonblocking(t, h, ot, on) {
     alloc kind := __peek64(e + 8) & 15
     alloc r := 0
     __poke64(e + 8, (__peek64(e + 8) & (15 | H_LOCAL)) + on * H_NOWAIT)
-    if kind > H_LISTENER {
+    if rt_is_sock(kind) == 0 {
         r := os_pipe_nonblocking(__peek64(e) - 1, on, kind == H_READ)
     } else {
         r := os_tcp_nonblocking(__peek64(e) - 1, on)
@@ -3957,7 +4084,7 @@ proc bi_tcp_local(t, h) {
     if e == 0 {
         return rt_value_error("tcp_local: invalid tcp handle")
     }
-    if (__peek64(e + 8) & 15) > H_LISTENER {
+    if rt_is_sock(__peek64(e + 8)) == 0 {
         return rt_value_error("tcp_local: handle is a pipe, not a socket")
     }
     alloc s := os_tcp_name(__peek64(e) - 1, 1)
@@ -3971,6 +4098,13 @@ proc bi_tcp_local(t, h) {
 # "a.b.c.d:port" for the 4 address bytes at p. Owned.
 proc rt_peer_v4(p, port) {
     alloc b := rt_buf_new()
+    rt_put_v4(b, p)
+    rt_buf_byte(b, 58)
+    rt_buf_int(b, port)
+    return rt_buf_finish(b)
+}
+
+proc rt_put_v4(b, p) {
     alloc i := 0
     loop i < 4 {
         if i > 0 {
@@ -3979,9 +4113,7 @@ proc rt_peer_v4(p, port) {
         rt_buf_int(b, __peek8(p + i))
         i := i + 1
     }
-    rt_buf_byte(b, 58)
-    rt_buf_int(b, port)
-    return rt_buf_finish(b)
+    return 0
 }
 
 # tcp_peer_user(h): who is at the other end of a local socket, {pid, uid,
@@ -4014,20 +4146,25 @@ proc bi_tcp_peer_user(t, h) {
 # hex without leading zeros; an IPv4 address carried inside IPv6
 # (::ffff:a.b.c.d) is shown as the IPv4 address it is. Owned.
 proc rt_peer_v6(p, port) {
-    alloc mapped := __peek16(p + 10) == 65535
-    alloc i := 0
-    loop i < 10 {
-        if __peek8(p + i) != 0 {
-            mapped := 0
-        }
-        i := i + 1
-    }
-    if mapped {
+    if rt_is_mapped(p) {
         return rt_peer_v4(p + 12, port)
     }
     alloc b := rt_buf_new()
     rt_buf_byte(b, 91)
-    i := 0
+    rt_put_v6(b, p)
+    rt_buf_byte(b, 93)
+    rt_buf_byte(b, 58)
+    rt_buf_int(b, port)
+    return rt_buf_finish(b)
+}
+
+# An IPv4 address carried inside IPv6?
+proc rt_is_mapped(p) {
+    return __peek64(p) == 0 and __peek16(p + 8) == 0 and __peek16(p + 10) == 65535
+}
+
+proc rt_put_v6(b, p) {
+    alloc i := 0
     loop i < 8 {
         if i > 0 {
             rt_buf_byte(b, 58)
@@ -4049,10 +4186,189 @@ proc rt_peer_v6(p, port) {
         }
         i := i + 1
     }
-    rt_buf_byte(b, 93)
-    rt_buf_byte(b, 58)
-    rt_buf_int(b, port)
+    return 0
+}
+
+# The address in a socket address, IPv4 or IPv6, without its port: as
+# tcp_connect takes it. A local one of IPv6 has the number of its network
+# card behind a %. Owned.
+proc rt_address_text(sa) {
+    alloc b := rt_buf_new()
+    if __peek16(sa) == 2 {
+        rt_put_v4(b, sa + 4)
+    } elif rt_is_mapped(sa + 8) {
+        rt_put_v4(b, sa + 20)
+    } else {
+        rt_put_v6(b, sa + 8)
+        if __peek32(sa + 24) != 0 {
+            rt_buf_byte(b, 37)
+            rt_buf_int(b, __peek32(sa + 24))
+        }
+    }
     return rt_buf_finish(b)
+}
+
+# Add it to a list, unless it is in there.
+proc rt_address_push(l, sa) {
+    alloc text := rt_address_text(sa)
+    alloc i := 0
+    loop i < __peek64(l + L_LEN) {
+        if rt_str_eq(__peek64(__peek64(l + L_ITEMS) + i * 16), text) {
+            rt_drop(T_STR, text)
+            return 0
+        }
+        i := i + 1
+    }
+    rt_list_push(l, T_STR, text)
+    return 0
+}
+
+# --- single packets (UDP) ---------------------------------------------------
+
+# udp_open(host, port): a handle that sends and takes packets at a port of
+# this machine, with the port 0 at one that the system chooses. tcp_local,
+# tcp_poll and tcp_close know it too.
+proc bi_udp_open(ht, host, pt, port) {
+    if ht != T_STR or pt != T_INT {
+        return rt_type_error("udp_open() expects (host: str, port: int)")
+    }
+    rt_port_check(port, "udp_open")
+    alloc s := os_udp_open(host, port)
+    if s < 0 {
+        return rt_os_error("udp_open: cannot bind", host, 0 - s)
+    }
+    rt_tag := T_INT
+    return rt_sock_new(s, H_UDP)
+}
+
+proc rt_udp_socket(h, what) {
+    alloc e := rt_sock_find(h)
+    if e == 0 {
+        return rt_throw("ValueError", rt_str_concat(what, ": invalid udp handle"))
+    }
+    if (__peek64(e + 8) & 15) != H_UDP {
+        return rt_throw("ValueError", rt_str_concat(what, ": handle is not from udp_open"))
+    }
+    return __peek64(e) - 1
+}
+
+# udp_send(h, data, host, port): send the bytes of data, a string or a list
+# of bytes, as one packet. How many they were; false when the handle does
+# not wait (tcp_nonblocking) and the system has no room.
+proc bi_udp_send(t, h, dt, data, ht, host, pt, port) {
+    if t != T_INT or (dt != T_STR and dt != T_LIST and dt != T_BYTES) or ht != T_STR or pt != T_INT {
+        return rt_type_error("udp_send() expects (handle: int, data: str | [int], host: str, port: int)")
+    }
+    rt_port_check(port, "udp_send")
+    alloc fd := rt_udp_socket(h, "udp_send")
+    alloc n := 0
+    alloc p := 0
+    alloc size := 0
+    if dt == T_STR {
+        n := __peek64(data + S_BYTES)
+        p := data + S_DATA
+    } elif dt == T_BYTES {
+        n := __peek64(data + L_LEN)
+        p := __peek64(data + L_ITEMS)
+    } else {
+        n := __peek64(data + L_LEN)
+        size := n + 1
+        p := rt_alloc(size)
+        alloc items := __peek64(data + L_ITEMS)
+        alloc i := 0
+        loop i < n {
+            alloc b := __peek64(items + i * 16)
+            if __peek64(items + i * 16 + 8) != T_INT or b < 0 or b > 255 {
+                rt_free(p, size)
+                return rt_type_error("udp_send() expects a list of bytes (0-255)")
+            }
+            __poke8(p + i, b)
+            i := i + 1
+        }
+    }
+    alloc r := os_udp_send(fd, host, port, p, n)
+    if size > 0 {
+        rt_free(p, size)
+    }
+    if r < 0 {
+        if os_would_block(r) {
+            rt_tag := T_BOOL
+            return 0
+        }
+        return rt_os_error("udp_send: cannot send to", host, 0 - r)
+    }
+    rt_tag := T_INT
+    return n
+}
+
+alloc UDP_MAX := 65536         # no packet is larger
+alloc rt_udp_mem := 0          # room for one, and for where it came from
+
+# udp_recv(h, ms): the next packet as [bytes, host, port]; none when none
+# has come after ms milliseconds, or a signal that the program counts has.
+# A negative time waits without limit.
+proc bi_udp_recv(t, h, mt, ms) {
+    if t != T_INT or mt != T_INT {
+        return rt_type_error("udp_recv() expects (handle: int, timeout_ms: int)")
+    }
+    alloc fd := rt_udp_socket(h, "udp_recv")
+    rt_out_flush()
+    if rt_udp_mem == 0 {
+        rt_udp_mem := rt_alloc(UDP_MAX + 32)
+    }
+    alloc end := ms > 0 ? os_clock_ms() + ms : 0
+    if end < 0 {
+        ms := -1                                 # longer than there is time
+    }
+    alloc n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX)
+    loop n < 0 {
+        if os_would_block(n) == 0 {
+            return rt_os_error("udp_recv", 0, 0 - n)
+        }
+        alloc left := ms > 0 ? end - os_clock_ms() : ms
+        if ms >= 0 and left <= 0 {
+            break
+        }
+        alloc size := os_poll_size(1)
+        alloc arr := rt_alloc(size)
+        os_poll_set(arr, 0, fd, 1, 1)
+        alloc r := os_poll_wait(arr, 1, left)
+        alloc signalled := r >= 0 and os_poll_got(arr, 0) == 0 and os_poll_signalled(arr, 1)
+        rt_free(arr, size)
+        if r < 0 {
+            return rt_os_error("udp_recv", 0, 0 - r)
+        }
+        if signalled {
+            break
+        }
+        n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX)
+    }
+    if n < 0 {
+        rt_tag := T_NONE
+        return 0
+    }
+    alloc from := rt_udp_mem + UDP_MAX
+    alloc l := rt_list_alloc(3)
+    rt_list_push(l, T_BYTES, rt_bytes_from(rt_udp_mem, n))
+    rt_list_push(l, T_STR, rt_address_text(from))
+    rt_list_push(l, T_INT, __peek8(from + 2) * 256 + __peek8(from + 3))
+    rt_tag := T_LIST
+    return l
+}
+
+# dns_lookup(name): the addresses of a machine as strings, the ones of IPv4
+# first.
+proc bi_dns_lookup(t, name) {
+    if t != T_STR {
+        return rt_type_error("dns_lookup() expects a name")
+    }
+    rt_out_flush()
+    alloc l := os_host_addresses(name)
+    if l == 0 {
+        return rt_os_error("dns_lookup", name, E_NO_HOST)
+    }
+    rt_tag := T_LIST
+    return l
 }
 
 # tcp_poll(reads, writes, timeout_ms): wait until one of the handles in
@@ -4091,7 +4407,7 @@ proc bi_tcp_poll(rt, reads, wt, writes, tt, timeout) {
         if i >= nr {
             want := 2
         }
-        os_poll_set(arr, i, fd, want, (rt_stream_kind & 15) <= H_LISTENER)
+        os_poll_set(arr, i, fd, want, rt_is_sock(rt_stream_kind))
         i := i + 1
     }
     rt_out_flush()
@@ -5720,6 +6036,9 @@ proc rt_bi_init() {
     rt_bi_add("env_get", bi_env_get, 1)
     rt_bi_add("time_ms", bi_time_ms, 0)
     rt_bi_add("clock_ms", bi_clock_ms, 0)
+    rt_bi_add("time_us", bi_time_us, 0)
+    rt_bi_add("clock_us", bi_clock_us, 0)
+    rt_bi_add("clock_adjust", bi_clock_adjust, 1)
     rt_bi_add("time_set", bi_time_set, 1)
     rt_bi_add("sleep_ms", bi_sleep_ms, 1)
     rt_bi_add("fork", bi_fork, 0)
@@ -5789,6 +6108,10 @@ proc rt_bi_init() {
     rt_bi_add("tcp_nonblocking", bi_tcp_nonblocking, 2)
     rt_bi_add("tcp_peer", bi_tcp_peer, 1)
     rt_bi_add("tcp_local", bi_tcp_local, 1)
+    rt_bi_add("udp_open", bi_udp_open, 2)
+    rt_bi_add("udp_send", bi_udp_send, 4)
+    rt_bi_add("udp_recv", bi_udp_recv, 2)
+    rt_bi_add("dns_lookup", bi_dns_lookup, 1)
     rt_bi_add("tcp_poll", bi_tcp_poll, 3)
     rt_bi_add("interrupted", bi_interrupted, 0)
     rt_bi_add("window_open", bi_window_open, 3)

@@ -92,6 +92,9 @@
 #include <sys/ioctl.h>    /* TIOCSWINSZ */
 #include <fcntl.h>        /* fcntl */
 #include <sys/file.h>     /* flock */
+#ifdef __linux__
+#include <sys/timex.h>    /* adjtimex */
+#endif
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <signal.h>
@@ -4457,19 +4460,33 @@ static int64_t omg_os_tell(FILE *fp) {
 #endif
 }
 
-/* Milliseconds since the UNIX epoch; 0 if the clock cannot be read. */
-static int64_t omg_os_time_ms(void) {
+/* Microseconds since the UNIX epoch; 0 if the clock cannot be read. */
+static int64_t omg_os_time_us(void) {
 #ifdef _WIN32
+    /* The precise time came with Windows 8. On an older one it moves in
+     * steps of up to 16 ms. */
+    typedef VOID (WINAPI *Precise)(LPFILETIME);
+    static Precise precise = NULL;
+    static int looked = 0;
     FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
+    if (!looked) {
+        looked = 1;
+        precise = (Precise)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetSystemTimePreciseAsFileTime");
+    }
+    if (precise) precise(&ft);
+    else GetSystemTimeAsFileTime(&ft);
     uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
     /* FILETIME counts 100 ns ticks from 1601-01-01. */
-    return (int64_t)((t - 116444736000000000ULL) / 10000ULL);
+    return (int64_t)((t - 116444736000000000ULL) / 10ULL);
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
-    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+    return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
 #endif
+}
+
+static int64_t omg_os_time_ms(void) {
+    return omg_os_time_us() / 1000;
 }
 
 static void omg_os_sleep_ms(int64_t n) {
@@ -4905,6 +4922,82 @@ static Value omg_builtin_clock_ms(void) {
     return omg_int((int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart));
 #else
     return omg_int(omg_ticks());
+#endif
+}
+
+/* time_us() and clock_us(): the same two in microseconds. */
+static Value omg_builtin_time_us(void) {
+    return omg_int(omg_os_time_us());
+}
+
+static Value omg_builtin_clock_us(void) {
+#ifdef _WIN32
+    LARGE_INTEGER rate, now;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    return omg_int((int64_t)(now.QuadPart / rate.QuadPart * 1000000 + now.QuadPart % rate.QuadPart * 1000000 / rate.QuadPart));
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return omg_int((int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000);
+#endif
+}
+
+/* clock_adjust(changes): how the system steers its clock, for a program that
+ * keeps the time (adjtimex(2)). An empty dict only asks, which everybody
+ * may. Only Linux has this. */
+static Value omg_builtin_clock_adjust(Value changes) {
+    if (changes.tag != OMG_DICT) omg_panic("TypeError", "clock_adjust() expects a dict");
+#ifdef __linux__
+    struct timex t;
+    int wrong = 0, twice = 0;
+    memset(&t, 0, sizeof(t));
+    for (int i = 0; i < changes.v.d->used; i++) {
+        const OmgDictEntry *e = &changes.v.d->entries[i];
+        if (!e->key) continue;
+        int64_t v = e->val.v.i;
+        if (e->val.tag != OMG_INT) omg_panic("TypeError", "clock_adjust: what it changes are ints");
+        if (strcmp(e->key, "offset") == 0) { t.modes |= ADJ_OFFSET | ADJ_MICRO; t.offset = (long)v; }
+        else if (strcmp(e->key, "freq") == 0) { t.modes |= ADJ_FREQUENCY; t.freq = (long)v; }
+        else if (strcmp(e->key, "maxerror") == 0) { t.modes |= ADJ_MAXERROR; t.maxerror = (long)v; }
+        else if (strcmp(e->key, "esterror") == 0) { t.modes |= ADJ_ESTERROR; t.esterror = (long)v; }
+        else if (strcmp(e->key, "status") == 0) { t.modes |= ADJ_STATUS; t.status = (int)v; }
+        else if (strcmp(e->key, "constant") == 0) { t.modes |= ADJ_TIMECONST; t.constant = (long)v; twice++; }
+        else if (strcmp(e->key, "tai") == 0) { t.modes |= ADJ_TAI; t.constant = (long)v; twice++; }
+        else if (strcmp(e->key, "tick") == 0) { t.modes |= ADJ_TICK; t.tick = (long)v; }
+        else if (strcmp(e->key, "jump") == 0) {
+            t.modes |= ADJ_SETOFFSET;
+            t.time.tv_sec = (time_t)(v / 1000000);
+            t.time.tv_usec = (suseconds_t)(v % 1000000);
+            if (t.time.tv_usec < 0) { t.time.tv_usec += 1000000; t.time.tv_sec--; }
+        } else wrong = 1;
+    }
+    if (wrong) omg_panic("ValueError", "clock_adjust: it changes offset, freq, maxerror, esterror, status, constant, tai, tick and jump");
+    if (twice > 1) omg_panic("ValueError", "clock_adjust: constant and tai cannot change in one call");
+    int state = adjtimex(&t);
+    if (state < 0) omg_panicf("ValueError", "clock_adjust: %s (os error %d)", strerror(errno), errno);
+    struct timespec steady;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &steady);
+    int64_t raw = (int64_t)steady.tv_sec * 1000000 + steady.tv_nsec / 1000;
+    int64_t unit = t.status & STA_NANO ? 1000 : 1;
+    Value out;
+    out.tag = OMG_DICT;
+    out.v.d = omg_dict_alloc();
+    omg_dict_set(out.v.d, "state", omg_int(state));
+    omg_dict_set(out.v.d, "offset", omg_int(t.offset / unit));
+    omg_dict_set(out.v.d, "freq", omg_int(t.freq));
+    omg_dict_set(out.v.d, "maxerror", omg_int(t.maxerror));
+    omg_dict_set(out.v.d, "esterror", omg_int(t.esterror));
+    omg_dict_set(out.v.d, "status", omg_int(t.status));
+    omg_dict_set(out.v.d, "constant", omg_int(t.constant));
+    omg_dict_set(out.v.d, "tai", omg_int(t.tai));
+    omg_dict_set(out.v.d, "tick", omg_int(t.tick));
+    omg_dict_set(out.v.d, "time", omg_int((int64_t)t.time.tv_sec * 1000000 + (int64_t)t.time.tv_usec / unit));
+    omg_dict_set(out.v.d, "raw", omg_int(raw));
+    return out;
+#else
+    omg_panic("ValueError", "clock_adjust: only Linux has this");
+    return omg_none();
 #endif
 }
 
@@ -6875,7 +6968,8 @@ static const char *omg_sock_errstr(void) { return strerror(errno); }
 static void omg_sock_init(void) {}
 #endif
 
-enum { OMG_H_CONN, OMG_H_LISTENER, OMG_H_READ, OMG_H_WRITE, OMG_H_FILE };
+enum { OMG_H_CONN, OMG_H_LISTENER, OMG_H_READ, OMG_H_WRITE, OMG_H_FILE, OMG_H_UDP };
+#define OMG_IS_SOCK(kind) ((kind) <= OMG_H_LISTENER || (kind) == OMG_H_UDP)
 
 typedef struct {
     omg_sock_t fd;  /* OS socket; the HANDLE of a pipe on Windows */
@@ -6940,7 +7034,10 @@ static void omg_local_wait(const OmgTcpEntry *e) {
 static OmgTcpEntry *omg_sock_get(int64_t handle, int kind, const char *what) {
     OmgTcpEntry *e = omg_tcp_get(handle);
     if (!e) omg_panicf("ValueError", "%s: invalid tcp handle", what);
-    if (e->kind > OMG_H_LISTENER) omg_panicf("ValueError", "%s: handle is a pipe, not a socket", what);
+    if (!OMG_IS_SOCK(e->kind)) omg_panicf("ValueError", "%s: handle is a pipe, not a socket", what);
+    if (e->kind == OMG_H_UDP && kind != OMG_H_UDP) {
+        omg_panicf("ValueError", "%s: handle is for single packets, not a stream", what);
+    }
     if (e->kind != kind) {
         omg_panicf("ValueError", kind == OMG_H_LISTENER ? "%s: handle is a stream, not a listener"
                                                         : "%s: handle is a listener, not a stream", what);
@@ -6955,6 +7052,7 @@ static OmgTcpEntry omg_stream_get(int64_t handle, int wrong, const char *what) {
     OmgTcpEntry *e = omg_tcp_get(handle);
     if (e) {
         if (e->kind == OMG_H_LISTENER) omg_panicf("ValueError", "%s: handle is a listener, not a stream", what);
+        if (e->kind == OMG_H_UDP) omg_panicf("ValueError", "%s: handle is for single packets, not a stream", what);
         if (e->kind == wrong) omg_panicf("ValueError", "%s: the pipe goes the other way", what);
         return *e;
     }
@@ -7595,7 +7693,7 @@ static Value omg_builtin_tcp_close(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_close() expects a handle");
     OmgTcpEntry *e = omg_tcp_get(h.v.i);
     if (!e) omg_panic("ValueError", "invalid tcp handle");
-    if (e->kind > OMG_H_LISTENER) omg_pipe_close(e->fd);
+    if (!OMG_IS_SOCK(e->kind)) omg_pipe_close(e->fd);
     else omg_sock_close(e->fd);
     e->used = 0;
     return omg_none();
@@ -7608,7 +7706,7 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
     OmgTcpEntry *e = omg_tcp_get(h.v.i);
     if (!e) omg_panic("ValueError", "tcp_nonblocking: invalid tcp handle");
 #ifdef _WIN32
-    if (e->kind > OMG_H_LISTENER) {
+    if (!OMG_IS_SOCK(e->kind)) {
         /* For the end we read, omg_pipe_read looks first; the other end
          * has a mode for it. */
         DWORD mode = omg_truthy(on) ? PIPE_NOWAIT : PIPE_WAIT;
@@ -7728,7 +7826,7 @@ static Value omg_builtin_tcp_local(Value h) {
     if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_local() expects a handle");
     OmgTcpEntry *e = omg_tcp_get(h.v.i);
     if (!e) omg_panic("ValueError", "tcp_local: invalid tcp handle");
-    if (e->kind > OMG_H_LISTENER) omg_panic("ValueError", "tcp_local: handle is a pipe, not a socket");
+    if (!OMG_IS_SOCK(e->kind)) omg_panic("ValueError", "tcp_local: handle is a pipe, not a socket");
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
     memset(&ss, 0, sizeof(ss));
@@ -7903,7 +8001,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
             omg_panic("ValueError", "tcp_poll: invalid tcp handle");
         }
         socks[i] = e->fd;
-        other[i] = e->kind > OMG_H_LISTENER;
+        other[i] = !OMG_IS_SOCK(e->kind);
     }
     fflush(stdout);
     int64_t left = timeout.v.i;
@@ -8009,6 +8107,270 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     out.tag = OMG_LIST; out.v.l = omg_list_alloc(2);
     omg_list_push(out.v.l, readable);
     omg_list_push(out.v.l, writable);
+    return out;
+}
+
+/* === Single packets (UDP) ================================================== */
+
+/* The address in a socket address, IPv4 or IPv6, without its port: as
+ * tcp_connect takes it. A local one of IPv6 has the number of its network
+ * card behind a %. */
+static Value omg_address_text(const struct sockaddr *sa) {
+    char out[80];
+    const struct sockaddr_in6 *six = (const struct sockaddr_in6 *)sa;
+    const unsigned char *v4 = (const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr;
+    if (sa->sa_family == AF_INET6) {
+        static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 };
+        const unsigned char *b = (const unsigned char *)&six->sin6_addr;
+        v4 = b + 12;
+        if (memcmp(b, mapped, 12) != 0) {
+            int at = 0;
+            for (int i = 0; i < 8; i++) {
+                at += snprintf(out + at, sizeof(out) - (size_t)at, "%s%x", i > 0 ? ":" : "",
+                               (unsigned)(b[i * 2] * 256 + b[i * 2 + 1]));
+            }
+            if (six->sin6_scope_id) snprintf(out + at, sizeof(out) - (size_t)at, "%%%u", (unsigned)six->sin6_scope_id);
+            return omg_str(out);
+        }
+    }
+    snprintf(out, sizeof(out), "%d.%d.%d.%d", v4[0], v4[1], v4[2], v4[3]);
+    return omg_str(out);
+}
+
+/* udp_open(host, port): a handle that sends and takes packets at a port of
+ * this machine, with the port 0 at one that the system chooses. tcp_local,
+ * tcp_poll and tcp_close know it too. */
+static Value omg_builtin_udp_open(Value host, Value port) {
+    if (host.tag != OMG_STR || port.tag != OMG_INT) {
+        omg_panic("TypeError", "udp_open() expects (host: str, port: int)");
+    }
+    if (port.v.i < 0 || port.v.i > 65535) {
+        omg_panicf("ValueError", "udp_open: port %lld out of range 0..65535", (long long)port.v.i);
+    }
+    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 1);
+    if (!res) omg_panicf("ValueError", "udp_open: cannot resolve '%s'", host.v.s->data);
+    struct addrinfo *own = omg_resolved(res, 1);
+    if (!own) own = res;
+    omg_sock_t fd = socket(own->ai_family, SOCK_DGRAM, 0);
+    int ok = !OMG_SOCK_BAD(fd);
+    if (ok) {
+        int only = 0, all = 1;
+        omg_no_inherit(fd);
+        if (own->ai_family == AF_INET6) {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only, sizeof(only));
+        }
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char *)&all, sizeof(all));
+        /* The largest packet has 65507 bytes. macOS lets nobody send one that
+         * is larger than this room, which is 9216 bytes there. */
+        int room = 0;
+        socklen_t room_len = sizeof(room);
+        if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (char *)&room, &room_len) == 0 && room < 65536) {
+            room = 65536;
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char *)&room, sizeof(room));
+        }
+        ok = bind(fd, own->ai_addr, (int)own->ai_addrlen) == 0;
+    }
+    if (!ok) {
+        char why[128];
+        snprintf(why, sizeof(why), "%s", omg_sock_errstr());
+        if (!OMG_SOCK_BAD(fd)) omg_sock_close(fd);
+        freeaddrinfo(res);
+        omg_panicf("ValueError", "udp_open: cannot bind '%s': %s", host.v.s->data, why);
+    }
+    freeaddrinfo(res);
+    return omg_int((int64_t)omg_tcp_alloc(fd, OMG_H_UDP));
+}
+
+static OmgTcpEntry *omg_udp_get(Value h, const char *what) {
+    OmgTcpEntry *e = omg_tcp_get(h.v.i);
+    if (!e) omg_panicf("ValueError", "%s: invalid udp handle", what);
+    if (e->kind != OMG_H_UDP) omg_panicf("ValueError", "%s: handle is not from udp_open", what);
+    return e;
+}
+
+/* udp_send(h, data, host, port): send the bytes of data, a string or a list
+ * of bytes, as one packet. How many they were; false when the handle does
+ * not wait (tcp_nonblocking) and the system has no room. */
+static Value omg_builtin_udp_send(Value h, Value data, Value host, Value port) {
+    if (h.tag != OMG_INT || (data.tag != OMG_STR && data.tag != OMG_LIST && data.tag != OMG_BYTES)
+        || host.tag != OMG_STR || port.tag != OMG_INT) {
+        omg_panic("TypeError", "udp_send() expects (handle: int, data: str | [int], host: str, port: int)");
+    }
+    if (port.v.i < 0 || port.v.i > 65535) {
+        omg_panicf("ValueError", "udp_send: port %lld out of range 0..65535", (long long)port.v.i);
+    }
+    OmgTcpEntry *e = omg_udp_get(h, "udp_send");
+    const char *buf = NULL;
+    size_t len = 0;
+    char *owned = NULL;
+    if (data.tag == OMG_STR) {
+        buf = data.v.s->data;
+        len = data.v.s->len;
+    } else if (data.tag == OMG_BYTES) {
+        buf = (const char *)data.v.y->data;
+        len = (size_t)data.v.y->len;
+    } else {
+        len = (size_t)data.v.l->len;
+        buf = owned = (char *)malloc(len + 1);
+        if (!owned) { fprintf(stderr, "out of memory\n"); exit(1); }
+        for (size_t i = 0; i < len; i++) {
+            Value b = data.v.l->items[i];
+            if (b.tag != OMG_INT || b.v.i < 0 || b.v.i > 255) {
+                free(owned);
+                omg_panic("TypeError", "udp_send() expects a list of bytes (0-255)");
+            }
+            owned[i] = (char)b.v.i;
+        }
+    }
+    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
+    if (!res) {
+        free(owned);
+        omg_panicf("ValueError", "udp_send: cannot resolve '%s'", host.v.s->data);
+    }
+    struct sockaddr_storage own;
+    socklen_t own_len = sizeof(own);
+    memset(&own, 0, sizeof(own));
+    getsockname(e->fd, (struct sockaddr *)&own, &own_len);
+    struct sockaddr_in6 six;
+    const struct sockaddr *to = NULL;
+    socklen_t to_len = 0;
+    struct addrinfo *ai = omg_resolved(res, own.ss_family == AF_INET);
+    if (ai) {
+        to = ai->ai_addr;
+        to_len = (socklen_t)ai->ai_addrlen;
+    } else if (own.ss_family == AF_INET6) {
+        /* An IPv4 address, as a socket for IPv6 writes it: ::ffff:a.b.c.d */
+        const struct sockaddr_in *a = (const struct sockaddr_in *)res->ai_addr;
+        unsigned char *b = (unsigned char *)&six.sin6_addr;
+        memset(&six, 0, sizeof(six));
+        six.sin6_family = AF_INET6;
+        six.sin6_port = a->sin_port;
+        b[10] = b[11] = 255;
+        memcpy(b + 12, &a->sin_addr, 4);
+        to = (const struct sockaddr *)&six;
+        to_len = sizeof(six);
+    }
+    int64_t sent = -1;
+    int full = 0;
+    char why[128] = "an address of another kind than the handle's";
+    if (to) {
+        do {
+#ifdef _WIN32
+            sent = sendto(e->fd, buf, (int)len, 0, to, to_len);
+#else
+            sent = (int64_t)sendto(e->fd, buf, len, 0, to, to_len);
+#endif
+        } while (sent < 0 && OMG_SOCK_EINTR());
+        if (sent < 0) {
+            full = OMG_SOCK_WOULD_BLOCK();
+            snprintf(why, sizeof(why), "%s", omg_sock_errstr());
+        }
+    }
+    freeaddrinfo(res);
+    free(owned);
+    if (full) return omg_bool(0);
+    if (sent < 0) omg_panicf("ValueError", "udp_send: cannot send to '%s': %s", host.v.s->data, why);
+    return omg_int((int64_t)len);
+}
+
+/* udp_recv(h, ms): the next packet as [bytes, host, port]; none when none
+ * has come after ms milliseconds, or a signal that the program counts has.
+ * A negative time waits without limit. */
+static Value omg_builtin_udp_recv(Value h, Value timeout) {
+    if (h.tag != OMG_INT || timeout.tag != OMG_INT) {
+        omg_panic("TypeError", "udp_recv() expects (handle: int, timeout_ms: int)");
+    }
+    static unsigned char *buf = NULL;
+    const size_t most = 65536;                  /* no packet is larger */
+    OmgTcpEntry *e = omg_udp_get(h, "udp_recv");
+    if (!buf) buf = (unsigned char *)malloc(most);
+    if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
+    fflush(stdout);
+    int64_t ms = timeout.v.i, start = omg_builtin_clock_ms().v.i;
+    int64_t left = ms;
+#ifdef _WIN32
+    LONG seen = omg_interrupt_count;
+#endif
+    for (;;) {
+        struct sockaddr_storage from;
+        socklen_t from_len = sizeof(from);
+        memset(&from, 0, sizeof(from));
+        int64_t n;
+#ifdef _WIN32
+        /* The wait goes in short steps once the program listens for Ctrl-C,
+         * which does not wake WSAPoll. */
+        int64_t step = left;
+        if (omg_interrupt_armed && (step < 0 || step > 100)) step = 100;
+        if (step > 2147483647) step = 2147483647;
+        WSAPOLLFD one;
+        one.fd = e->fd;
+        one.events = POLLRDNORM;
+        one.revents = 0;
+        int got = WSAPoll(&one, 1, step < 0 ? -1 : (int)step);
+        if (got != 0) {
+            n = recvfrom(e->fd, (char *)buf, (int)most, 0, (struct sockaddr *)&from, &from_len);
+            /* Nobody wanted what this socket sent before. */
+            if (n < 0 && WSAGetLastError() == WSAECONNRESET) got = 0;
+        }
+        if (got == 0) n = -2;
+        else if (n < 0) n = -1;
+        if (n == -2 && omg_interrupt_count != seen) return omg_none();
+#else
+        do n = (int64_t)recvfrom(e->fd, buf, most, MSG_DONTWAIT, (struct sockaddr *)&from, &from_len);
+        while (n < 0 && errno == EINTR);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) n = -2;
+        if (n == -2 && left != 0) {
+            struct pollfd fds[2];
+            fds[0].fd = e->fd;
+            fds[0].events = POLLIN;
+            fds[0].revents = 0;
+            fds[1].fd = omg_sig_pipe[0];        /* below zero, it is left out */
+            fds[1].events = POLLIN;
+            fds[1].revents = 0;
+            int got = poll(fds, 2, left < 0 ? -1 : left > 2147483647 ? 2147483647 : (int)left);
+            if (got < 0 && errno != EINTR) omg_panicf("ValueError", "udp_recv: %s", strerror(errno));
+            if (got > 0 && fds[0].revents) continue;
+            if (got > 0) return omg_none();
+        }
+#endif
+        if (n == -1) omg_panicf("ValueError", "udp_recv: %s", omg_sock_errstr());
+        if (n >= 0) {
+            Value out = omg_list_new();
+            omg_list_push(out.v.l, omg_bytes_from(buf, (size_t)n));
+            omg_list_push(out.v.l, omg_address_text((const struct sockaddr *)&from));
+            omg_list_push(out.v.l, omg_int(ntohs(((const struct sockaddr_in *)&from)->sin_port)));
+            return out;
+        }
+        if (ms >= 0) {
+            if (left == 0) return omg_none();
+            left = ms - (omg_builtin_clock_ms().v.i - start);
+            if (left < 0) left = 0;
+        }
+    }
+}
+
+/* dns_lookup(name): the addresses of a machine as strings, the ones of IPv4
+ * first, and at most 8 of each kind. */
+static Value omg_builtin_dns_lookup(Value name) {
+    if (name.tag != OMG_STR) omg_panic("TypeError", "dns_lookup() expects a name");
+    fflush(stdout);
+    struct addrinfo *res = omg_has_nul(name.v.s) ? NULL : omg_resolve_addr(name.v.s->data, 0, 0);
+    if (!res) omg_panicf("ValueError", "dns_lookup: cannot resolve '%s'", name.v.s->data);
+    Value out = omg_list_new();
+    for (int v4 = 1; v4 >= 0; v4--) {
+        int from = (int)out.v.l->len;
+        for (struct addrinfo *p = omg_resolved(res, v4); p && (int)out.v.l->len < from + 8; p = omg_resolved(p->ai_next, v4)) {
+            if (p->ai_family != AF_INET && p->ai_family != AF_INET6) continue;
+            Value text = omg_address_text(p->ai_addr);
+            int there = 0;
+            for (int i = 0; i < (int)out.v.l->len; i++) {
+                if (strcmp(out.v.l->items[i].v.s->data, text.v.s->data) == 0) there = 1;
+            }
+            if (there) omg_dec(text);
+            else omg_list_push(out.v.l, text);
+        }
+    }
+    freeaddrinfo(res);
     return out;
 }
 
@@ -10200,6 +10562,8 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "terminal_size") == 0)   return omg_builtin_terminal_size(a[0]);
         if (strcmp(n, "umask") == 0)           return omg_builtin_umask1(a[0]);
         if (strcmp(n, "time_set") == 0)        return omg_builtin_time_set(a[0]);
+        if (strcmp(n, "clock_adjust") == 0)    return omg_builtin_clock_adjust(a[0]);
+        if (strcmp(n, "dns_lookup") == 0)      return omg_builtin_dns_lookup(a[0]);
         if (strcmp(n, "signal_action") == 0)   return omg_builtin_signal_action(a[0]);
         if (strcmp(n, "terminal_group") == 0)  return omg_builtin_terminal_group1(a[0]);
         if (strcmp(n, "file_remove") == 0)     return omg_builtin_file_remove(a[0]);
@@ -10217,6 +10581,8 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "stdin_read_key") == 0)    return omg_builtin_stdin_read_key();
         if (strcmp(n, "time_ms") == 0)           return omg_builtin_time_ms();
         if (strcmp(n, "clock_ms") == 0)          return omg_builtin_clock_ms();
+        if (strcmp(n, "time_us") == 0)           return omg_builtin_time_us();
+        if (strcmp(n, "clock_us") == 0)          return omg_builtin_clock_us();
         if (strcmp(n, "executable_path") == 0)   return omg_builtin_executable_path();
         if (strcmp(n, "fork") == 0)              return omg_builtin_fork();
         if (strcmp(n, "tcp_pair") == 0)          return omg_builtin_tcp_pair();
@@ -10255,6 +10621,8 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "file_seek") == 0)  return omg_builtin_file_seek(a[0], a[1]);
         if (strcmp(n, "call_builtin") == 0) return omg_call_builtin(a[0], a[1]);
         if (strcmp(n, "tcp_listen") == 0)  return omg_builtin_tcp_listen(a[0], a[1]);
+        if (strcmp(n, "udp_open") == 0)    return omg_builtin_udp_open(a[0], a[1]);
+        if (strcmp(n, "udp_recv") == 0)    return omg_builtin_udp_recv(a[0], a[1]);
         if (strcmp(n, "tcp_connect") == 0) return omg_builtin_tcp_connect(a[0], a[1]);
         if (strcmp(n, "value_to_bytes") == 0) return omg_builtin_value_to_bytes2(a[0], a[1]);
         if (strcmp(n, "bytes_to_value") == 0) return omg_builtin_bytes_to_value2(a[0], a[1]);
@@ -10296,6 +10664,7 @@ static Value omg_call_builtin(Value name, Value args) {
     }
     if (argc == 4) {
         if (strcmp(n, "ffi_write") == 0)   return omg_builtin_ffi_write(a[0], a[1], a[2], a[3]);
+        if (strcmp(n, "udp_send") == 0)    return omg_builtin_udp_send(a[0], a[1], a[2], a[3]);
     }
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);

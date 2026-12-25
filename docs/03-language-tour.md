@@ -691,6 +691,9 @@ a local socket, `none` for one over a network),
 than wait), `tcp_poll(reads, writes, timeout_ms)` (waits for any of
 several sockets, pipes and files; returns `[readable, writable]`). The
 host `"unix:<path>"` is a socket that is a file on this machine.
+`udp_open(host, port)`, `udp_send(h, data, host, port)`,
+`udp_recv(h, timeout_ms)` (`[bytes, host, port]`, or `none`): single
+packets. `dns_lookup(name)`: the addresses of a name.
 [09-http-server.md](09-http-server.md) has the details, and a web
 server built on them.
 
