@@ -207,6 +207,8 @@ assert_eq "the HTML parser builds the expected tree" \
     "$(tr -d '\r' < tests/browser/want/dom.txt)" "$(br dom tests/browser/pages/dom.html)"
 assert_eq "... and those of Chromium for drawings in pages" "130 trees, 0 wrong" \
     "$(br trees tests/browser/trees.txt)"
+assert_eq "sums and colours in style sheets come to what they do in Chromium" "352 values, 0 wrong" \
+    "$(br values tests/browser/values.txt)"
 assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
@@ -262,6 +264,11 @@ if [ "$(br fonts)" = "found" ]; then
         --screenshot "$BR_W/shown.png" >/dev/null 2>&1
     assert_eq "pictures and drawings look as in Chromium" "91 parts, 0 differ" \
         "$(br alike "$BR_W/shown.png" tests/browser/shown/chromium.png 133 103 1.5)"
+    # and boxes that are moved, turned, scaled and slanted, newer colours
+    "$BR_W/browser" tests/browser/shown/moved.html --page-only --size 800x515 \
+        --screenshot "$BR_W/moved.png" >/dev/null 2>&1
+    assert_eq "boxes are moved and turned as in Chromium" "35 parts, 0 differ" \
+        "$(br alike "$BR_W/moved.png" tests/browser/shown/moved.png 133 103 1.5)"
 
     # The page with text: with the fonts that come with OMG and no others.
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
@@ -371,6 +378,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
     assert_eq "what scripts learn about drawings, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-drawing.txt)" "$(br_page tests/browser/pages/js/drawing.html)"
+    assert_eq "scripts learn where boxes are that have been moved, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-moved.txt)" "$(br_page tests/browser/pages/js/moved.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask

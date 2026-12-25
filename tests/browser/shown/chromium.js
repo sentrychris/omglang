@@ -1,4 +1,5 @@
-// The page beside this file as Chromium shows it. How chromium.png was made:
+// The pages beside this file as Chromium shows them. How chromium.png and
+// moved.png were made:
 //
 //     node tests/browser/shown/chromium.js
 //
@@ -23,9 +24,11 @@ const server = http.createServer((request, answer) => {
 
 server.listen(0, '127.0.0.1', async () => {
   const browser = await chromium.launch()
-  const page = await browser.newPage({ viewport: { width: 800, height: 1339 } })
-  await page.goto(`http://127.0.0.1:${server.address().port}/page.html`)
-  await page.screenshot({ path: path.join(__dirname, 'chromium.png') })
+  for (const [name, picture, height] of [['page', 'chromium', 1339], ['moved', 'moved', 515]]) {
+    const page = await browser.newPage({ viewport: { width: 800, height } })
+    await page.goto(`http://127.0.0.1:${server.address().port}/${name}.html`)
+    await page.screenshot({ path: path.join(__dirname, picture + '.png') })
+  }
   await browser.close()
   server.close()
 })

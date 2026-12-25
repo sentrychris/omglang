@@ -24,6 +24,7 @@
 #   [11, x, y, w, h, node, how]                 an <svg>
 #   [12, x, y, w, h, picture, how]              a background picture as large as the box
 #   [14, x0, y0, x1, y1, solid]   [15]          one picture, which is see-through, and the end of that
+#   [16, x, y, w, h, matrix, orders, from]      what a matrix (see path.omg) turns or scales: orders for the page as it was before that, which stay inside `from`, [x0, y0, x1, y1]
 #   [13, x, y, w, h, picture, tw, th, ox, oy, repeat, colour]   a colour seen through a mask
 #
 # Order matters, and follows CSS: within one layer first the
@@ -38,6 +39,10 @@ import "../draw/canvas.omg" as gfx
 import "../draw/round.omg" as round
 import "pictures.omg" as pictures
 import "layout.omg" as lay
+import "moves.omg" as moves
+import "../draw/path.omg" as path
+import "../draw/layer.omg" as layers
+import "../draw/colors.omg" as colors
 
 alloc main := []               # the orders for the page
 alloc pinned := []             # and for what stays put when it scrolls (position: fixed)
@@ -103,6 +108,22 @@ proc within(radii, x, y, w, h, command) {
         append(cmds, [5])
     }
     return true
+}
+
+# The stops of a run of colours that are mixed in a space of their own,
+# with so many in between that the rest can be mixed plainly.
+proc finer(stops, space) {
+    alloc out := [stops[0]]
+    for i in 1..length(stops) {
+        alloc a := stops[i - 1]
+        alloc b := stops[i]
+        for k in 1..16 {
+            alloc f := k / 16.0
+            append(out, [colors.blended(space[0], a[0], 1 - f, b[0], f, space[1]), a[1] + (b[1] - a[1]) * f])
+        }
+        append(out, b)
+    }
+    return out
 }
 
 # How a picture of a box with this style is shown (see pictures.omg).
@@ -303,6 +324,9 @@ proc decor(box, st, x, y, w, h, sides) {
                     stops[i][1] := stops[i - 1][1]
                 }
                 i := i + 1
+            }
+            if bi[3] != false {
+                stops := finer(stops, bi[3])
             }
             if n == 1 {
                 within(radii, x, y, w, h, [1, x, y, w, h, stops[0][0]])
@@ -650,6 +674,19 @@ proc defer(k, x, y) {
         rx := k.rx
         ry := k.ry
     }
+    k.turned := false
+    if k.moves != false {
+        alloc m := moves.matrix(k.moves, k.st, k.w, k.h)
+        if css.get(k.st, "backface-visibility") == "hidden" and moves.from_behind(k.moves, k.w, k.h) {
+            return true
+        }
+        if moves.only_shifts(m) {
+            rx += m[4]
+            ry += m[5]
+        } else {
+            k.turned := m
+        }
+    }
     append(deferred, [k, x + rx, y + ry, z, k.pos == "fixed" ? false : k.pos == "absolute" ? cut_placed : cut])
     return true
 }
@@ -895,6 +932,58 @@ proc whole(box, ax, ay) {
 # A box that makes a layer of its own: itself, then the positioned
 # boxes inside it in the order of their z-index.
 proc layer(box, ax, ay) {
+    if has_key(box, "turned") and box.turned != false {
+        return turned_layer(box, ax, ay)
+    }
+    return faded_layer(box, ax, ay)
+}
+
+# A box that is turned or scaled: it is written down as it would be
+# without that, and then once more as one picture.
+proc turned_layer(box, ax, ay) {
+    alloc m := path.times(moves.shift(ax, ay), path.times(box.turned, moves.shift(0 - ax, 0 - ay)))
+    if path.back(m) == false {
+        # nothing is left of it
+        return true
+    }
+    alloc keep_cmds := cmds
+    alloc keep_hits := cur_hits
+    alloc keep_clip := nclip
+    alloc keep_cut := cut
+    alloc keep_placed := cut_placed
+    alloc wide := doc_w
+    alloc tall := doc_h
+    cmds := []
+    cur_hits := []
+    nclip := 0
+    cut := false
+    cut_placed := false
+    faded_layer(box, ax, ay)
+    alloc inner := cmds
+    alloc touched := cur_hits
+    cmds := keep_cmds
+    cur_hits := keep_hits
+    nclip := keep_clip
+    cut := keep_cut
+    cut_placed := keep_placed
+    doc_w := wide
+    doc_h := tall
+    alloc from := room_of(inner, 0)
+    if from[0] > 0 {
+        from := from[1]
+        alloc to := moves.around(m, from[0], from[1], from[2], from[3])
+        append(cmds, [16, to[0], to[1], to[2] - to[0], to[3] - to[1], m, inner, from])
+    }
+    alloc now := moves.around(m, ax, ay, ax + box.w, ay + box.h)
+    extent(now[2], now[3])
+    for h in touched {
+        alloc at := moves.around(m, h[0], h[1], h[2], h[3])
+        touch(at[0], at[1], at[2], at[3], h[4])
+    }
+    return true
+}
+
+proc faded_layer(box, ax, ay) {
     if not has_key(box.st, "-fade") or box.kind == lay.K_INLINE {
         return layer_of(box, ax, ay)
     }
@@ -917,17 +1006,26 @@ proc start_group() {
     return length(cmds)
 }
 
-proc end_group(mark, solid) {
-    alloc n := length(cmds)
+# How much of the page the orders list[mark:] draw on: [how many there
+# are, [x0, y0, x1, y1], which one was the last].
+proc room_of(list, mark) {
+    alloc n := length(list)
     alloc count := 0
     alloc only := 0
     alloc x0 := 0
     alloc y0 := 0
     alloc x1 := 0
     alloc y1 := 0
+    # what is drawn inside of a clip ends there
+    alloc clips := []
     for i in mark..n {
-        alloc c := cmds[i]
+        alloc c := list[i]
         alloc t := c[0]
+        if t == 4 {
+            append(clips, [c[1], c[2], c[3], c[4]])
+        } elif t == 5 {
+            list_pop(clips)
+        }
         if t == 0 or t == 4 or t == 5 or t == 14 or t == 15 {
             continue
         }
@@ -938,6 +1036,12 @@ proc end_group(mark, solid) {
         } else {
             at := [c[1] - 2, c[2] - 2, c[1] + c[3] + 2, c[2] + c[4] + 2]
         }
+        for k in clips {
+            at := [max(at[0], k[0]), max(at[1], k[1]), min(at[2], k[2]), min(at[3], k[3])]
+        }
+        if at[2] <= at[0] or at[3] <= at[1] {
+            continue
+        }
         x0 := count == 0 ? at[0] : min(x0, at[0])
         y0 := count == 0 ? at[1] : min(y0, at[1])
         x1 := count == 0 ? at[2] : max(x1, at[2])
@@ -945,6 +1049,13 @@ proc end_group(mark, solid) {
         only := i
         count += 1
     }
+    return [count, [x0, y0, x1, y1], only]
+}
+
+proc end_group(mark, solid) {
+    alloc room := room_of(cmds, mark)
+    alloc count := room[0]
+    alloc only := room[2]
     if count == 0 or solid <= 0 {
         loop length(cmds) >= mark {
             list_pop(cmds)
@@ -960,7 +1071,7 @@ proc end_group(mark, solid) {
         alpha := 1.0
         return true
     }
-    cmds[mark - 1] := [14, x0, y0, x1, y1, solid]
+    cmds[mark - 1] := [14, room[1][0], room[1][1], room[1][2], room[1][3], solid]
     append(cmds, [15])
     return true
 }
@@ -1445,9 +1556,95 @@ proc run(list, dx, dy, vx, vy, vw, vh) {
             gfx.polygon(pts, c[6])
         } elif t == 10 {
             control(c[5], x0, y0)
+        } elif t == 16 {
+            turned(c, dx, dy)
         }
     }
     gfx.clip(vx, vy, vx + vw, vy + vh)
+    return true
+}
+
+# Orders carried out on a picture of their own, w x h with (x, y) of the
+# page at its corner, that can be seen through: a layer (layer.omg).
+# They are drawn on white and on black, and where the two differ they
+# are not solid.
+proc apart(list, x, y, w, h) {
+    alloc on_white := gfx.make(w, h)
+    alloc on_black := gfx.make(w, h)
+    on_black.px := list_repeat(0, w * h)
+    alloc before := gfx.target(on_white)
+    run(list, 0 - x, 0 - y, 0, 0, w, h)
+    gfx.target(on_black)
+    run(list, 0 - x, 0 - y, 0, 0, w, h)
+    gfx.target(before)
+    alloc light := on_white.px
+    alloc out := on_black.px
+    for i, dark in out {
+        out[i] := dark & 0xFFFFFF | 255 - ((light[i] >> 8 & 255) - (dark >> 8 & 255)) << 24
+    }
+    return {w: w, h: h, px: out}
+}
+
+# A layer half as wide and high.
+proc halved(l) {
+    alloc w := (l.w + 1) // 2
+    alloc h := (l.h + 1) // 2
+    alloc out := layers.make(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            out.px[y * w + x] := layers.mixed(l.px, l.w, l.h, x * 2 + 0.5, y * 2 + 0.5, true)
+        }
+    }
+    return out
+}
+
+# The order for what a matrix turns or scales. Only as much of it is
+# drawn as shows.
+proc turned(c, dx, dy) {
+    alloc clip := gfx.get_clip()
+    alloc x0 := max(clip[0], floor(c[1]) + dx)
+    alloc y0 := max(clip[1], floor(c[2]) + dy)
+    alloc x1 := min(clip[2], ceil(c[1] + c[3]) + dx)
+    alloc y1 := min(clip[3], ceil(c[2] + c[4]) + dy)
+    if x1 <= x0 or y1 <= y0 {
+        return false
+    }
+    alloc back := path.back(c[5])
+    alloc part := moves.around(back, x0 - dx, y0 - dy, x1 - dx, y1 - dy)
+    alloc from := c[7]
+    # with one pixel more on each side, so that edges come out soft
+    alloc left := floor(max(part[0] - 1, from[0])) - 1
+    alloc top := floor(max(part[1] - 1, from[1])) - 1
+    alloc w := ceil(min(part[2] + 1, from[2])) + 1 - left
+    alloc h := ceil(min(part[3] + 1, from[3])) + 1 - top
+    if w <= 0 or h <= 0 or w > 20000 or h > 20000 or w * h > 16000000 {
+        return false
+    }
+    alloc l := apart(c[6], left, top, w, h)
+    alloc m := path.times(moves.shift(0 - left, 0 - top), path.times(back, moves.shift(0 - dx, 0 - dy)))
+    loop path.scale_of(m) >= 2 and l.w > 1 and l.h > 1 {
+        l := halved(l)
+        m := path.times([0.5, 0.0, 0.0, 0.5, 0.0, 0.0], m)
+    }
+    alloc px := gfx.pixels()
+    alloc wide := gfx.width()
+    for y in y0..y1 {
+        alloc u := m[0] * (x0 + 0.5) + m[2] * (y + 0.5) + m[4] - 0.5
+        alloc v := m[1] * (x0 + 0.5) + m[3] * (y + 0.5) + m[5] - 0.5
+        alloc at := y * wide + x0
+        for _ in x0..x1 {
+            alloc p := layers.mixed(l.px, l.w, l.h, u, v, true)
+            alloc a := p >> 24 & 255
+            if a == 255 {
+                px[at] := p & 0xFFFFFF
+            } elif a > 0 {
+                px[at] := (p & 0xFFFFFF) + (layers.times(px[at], 255 - a) & 0xFFFFFF)
+            }
+            u += m[0]
+            v += m[1]
+            at += 1
+        }
+    }
     return true
 }
 
@@ -1612,26 +1809,28 @@ proc take_wanted() {
 # whatever it is). Both walk the boxes; a node is known by the number
 # dom.omg gave it (.nid).
 
-alloc found := false           # [x0, y0, x1, y1] so far
+alloc found := false           # [x0, y0, x1, y1] so far, as it is seen
+alloc found_place := false     # and as it was laid out, before anything is turned or moved
+alloc through := false         # the matrix of the boxes around, from there to what is seen
+
+proc grown(r, x0, y0, x1, y1) {
+    return r == false ? [x0, y0, x1, y1] : [min(r[0], x0), min(r[1], y0), max(r[2], x1), max(r[3], y1)]
+}
 
 proc grow_found(x0, y0, x1, y1) {
-    if found == false {
-        found := [x0, y0, x1, y1]
-        return true
-    }
-    if x0 < found[0] {
-        found[0] := x0
-    }
-    if y0 < found[1] {
-        found[1] := y0
-    }
-    if x1 > found[2] {
-        found[2] := x1
-    }
-    if y1 > found[3] {
-        found[3] := y1
-    }
+    found_place := grown(found_place, x0, y0, x1, y1)
+    alloc at := through == false ? [x0, y0, x1, y1] : moves.around(through, x0, y0, x1, y1)
+    found := grown(found, at[0], at[1], at[2], at[3])
     return true
+}
+
+# The matrix of a box whose corner is at (x, y), or false for one that
+# stays as it was.
+proc matrix_at(k, x, y) {
+    if k.moves == false {
+        return false
+    }
+    return path.times(moves.shift(x, y), path.times(moves.matrix(k.moves, k.st, k.w, k.h), moves.shift(0 - x, 0 - y)))
 }
 
 proc is_nid(node, nid) {
@@ -1666,33 +1865,46 @@ proc find_rect(box, nid, ax, ay) {
             find_rect(k, nid, ax, ay)
             continue
         }
-        alloc kx := ax + k.x
-        alloc ky := ay + k.y
-        if is_nid(k.node, nid) {
-            grow_found(kx, ky, kx + k.w, ky + k.h)
-            return true
+        alloc kx := ax + k.x + (has_key(k, "rx") ? k.rx : 0)
+        alloc ky := ay + k.y + (has_key(k, "rx") ? k.ry : 0)
+        alloc around := through
+        alloc m := matrix_at(k, kx, ky)
+        if m != false {
+            through := around == false ? m : path.times(around, m)
         }
-        if find_rect(k, nid, kx, ky) {
+        alloc done := is_nid(k.node, nid)
+        if done {
+            grow_found(kx, ky, kx + k.w, ky + k.h)
+        } else {
+            done := find_rect(k, nid, kx, ky)
+        }
+        through := around
+        if done {
             return true
         }
     }
     return false
 }
 
-# Where the element with number nid is on the page: [x, y, w, h], or
-# false when it has no box.
+# Where the element with number nid is on the page: [x, y, w, h] as it is
+# seen, and after that the same as it was laid out. false when it has no
+# box.
 proc rect_of(root, nid) {
     if is_nid(root.node, nid) {
-        return [0, 0, root.w, root.h]
+        return [0, 0, root.w, root.h, 0, 0, root.w, root.h]
     }
     found := false
+    found_place := false
+    through := false
     find_rect(root, nid, 0, 0)
     alloc r := found
+    alloc p := found_place
     found := false
+    found_place := false
     if r == false {
         return false
     }
-    return [r[0], r[1], r[2] - r[0], r[3] - r[1]]
+    return [r[0], r[1], r[2] - r[0], r[3] - r[1], p[0], p[1], p[2] - p[0], p[3] - p[1]]
 }
 
 proc at_point(box, x, y, ax, ay) {
@@ -1712,13 +1924,25 @@ proc at_point(box, x, y, ax, ay) {
             }
             continue
         }
-        alloc kx := ax + k.x
-        alloc ky := ay + k.y
-        alloc r := at_point(k, x, y, kx, ky)
+        alloc kx := ax + k.x + (has_key(k, "rx") ? k.rx : 0)
+        alloc ky := ay + k.y + (has_key(k, "rx") ? k.ry : 0)
+        alloc px := x
+        alloc py := y
+        alloc m := matrix_at(k, kx, ky)
+        if m != false {
+            # the same place before the box was turned
+            m := path.back(m)
+            if m == false {
+                continue
+            }
+            px := m[0] * x + m[2] * y + m[4]
+            py := m[1] * x + m[3] * y + m[5]
+        }
+        alloc r := at_point(k, px, py, kx, ky)
         if r != false {
             return r
         }
-        if x >= kx and x < kx + k.w and y >= ky and y < ky + k.h and k.node != false {
+        if px >= kx and px < kx + k.w and py >= ky and py < ky + k.h and k.node != false {
             return k.node
         }
     }
