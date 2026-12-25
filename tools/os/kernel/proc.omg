@@ -473,20 +473,83 @@ proc elf_magic(b) {
 
 alloc ELF_HEAD         := 4096            # the headers have to be in the first page
 
-# Map the segments of the ELF file f, an open file object. Returns the entry
-# address, or a negative error number. Every number in the file is checked: a
-# damaged or hostile file must not reach past its own bytes or its own memory.
+# A program can be linked to run at any address. It gets one that differs from run
+# to run, which makes life harder for whoever exploits a mistake in it.
+alloc PIE_BASE         := 0x0000080000000000
+alloc PIE_PLACES       := 0x10000000      # pages
+
+# Map the segments of the ELF file f, an open file object, and those of its dynamic
+# linker if it names one. Returns the address to start at, or a negative error
+# number. Every number in the file is checked: a damaged or hostile file must not
+# reach past its own bytes or its own memory.
 proc elf_load(space, f, a) {
     alloc b := pmm_alloc_page()
     if b == 0 {
         return 0 - ENOMEM
     }
-    alloc r := elf_load_from(space, f, b, __peek64(f + OF_LEN), a)
+    __poke64(a + ARGS_LINKER, 0)
+    alloc entry := elf_load_from(space, f, b, a, 0)
+    __poke64(a + ARGS_ENTRY, entry)
+    if entry > 0 {
+        alloc linker := elf_linker(f, b)
+        entry := linker
+        if linker == 0 { entry := __peek64(a + ARGS_ENTRY) }
+        if linker > 0 {
+            entry := elf_load_from(space, linker, b, a, 1)
+            if entry == 0 - ENOEXEC { entry := 0 - ELIBBAD }
+            of_put(linker)
+        }
+    }
     pmm_free_page(b)
+    return entry
+}
+
+# The file of the dynamic linker that the program with the head `b` asks for, opened,
+# or 0, or an error. `b` is still that head afterwards only if it is 0.
+proc elf_linker(f, b) {
+    alloc ph := b + __peek64(b + 32)
+    alloc left := elf_u16(b, 56)
+    loop left > 0 and __peek32(ph) != 3 {
+        ph += 56
+        left -= 1
+    }
+    if left == 0 {
+        return 0
+    }
+    alloc off := __peek64(ph + 8)
+    alloc n := __peek64(ph + 32)
+    if n < 2 or n > PATH_MAX or off < 0 or off > __peek64(f + OF_LEN) - n {
+        return 0 - ENOEXEC
+    }
+    alloc got := of_read(f, off, b, n)
+    if got < 0 {
+        return got
+    }
+    if got != n or __peek8(b + n - 1) != 0 {
+        return 0 - ENOEXEC
+    }
+    return prog_open(FS_ROOT, b)
+}
+
+# Open a file to run it.
+proc prog_open(dir, path) {
+    fs_enter()
+    alloc r := fs_find(dir, path)
+    if r >= 0 {
+        if fs_is_dir(r) != 0 or (fs_mode(r) & 0x49) == 0 or fs_may(r, MAY_RUN) == 0 {
+            r := 0 - EACCES                     # no x bit
+        } else {
+            r := of_open(dir, path, 0)
+        }
+    }
+    fs_leave()
     return r
 }
 
-proc elf_load_from(space, f, b, n, args) {
+# The segments of one file. `linker` is 1 for the dynamic linker, whose place and
+# headers nobody asks for: it finds itself.
+proc elf_load_from(space, f, b, args, linker) {
+    alloc n := __peek64(f + OF_LEN)
     alloc head := of_read(f, 0, b, ELF_HEAD)
     if head < 0 {
         return head
@@ -494,32 +557,58 @@ proc elf_load_from(space, f, b, n, args) {
     if head < 64 or elf_magic(b) == 0 {
         return 0 - ENOEXEC
     }
-    # 64-bit, little-endian, an executable for x86-64.
-    if __peek8(b + 4) != 2 or __peek8(b + 5) != 1 or elf_u16(b, 16) != 2 or elf_u16(b, 18) != 62 {
+    # 64-bit, little-endian, an executable for x86-64, or one for any address.
+    alloc kind := elf_u16(b, 16)
+    if __peek8(b + 4) != 2 or __peek8(b + 5) != 1 or (kind != 2 and kind != 3) or elf_u16(b, 18) != 62 {
         return 0 - ENOEXEC
     }
     alloc entry := __peek64(b + 24)
     alloc phoff := __peek64(b + 32)
     alloc phnum := elf_u16(b, 56)
-    if elf_u16(b, 54) != 56 or phnum == 0 or phnum > 16 {
+    if elf_u16(b, 54) != 56 or phnum == 0 or phnum > 64 {
         return 0 - ENOEXEC
     }
     if phoff < 64 or phoff > head - phnum * 56 {
         return 0 - ENOEXEC
     }
-    alloc end := USER_MIN
-    __poke64(args + ARGS_HEADERS, 0)
-    __poke64(args + ARGS_NHEADERS, phnum)
+    # Where it goes: `base` is added to every address in the file.
+    alloc lowest := USER_MIN
+    alloc limit := USER_MMAP_BASE
+    alloc base := 0
+    if kind == 3 {
+        alloc size := elf_span(b + phoff, phnum)
+        if size == 0 {
+            return 0 - ENOEXEC
+        }
+        if linker != 0 {
+            base := as_find_gap(space, size)
+            if base == 0 {
+                return 0 - ENOMEM
+            }
+        } else {
+            rng_bytes(args + ARGS_LINKER, 8)
+            base := PIE_BASE + (__lsr(__peek64(args + ARGS_LINKER), 1) % PIE_PLACES) * PAGE_SIZE
+            __poke64(args + ARGS_LINKER, 0)
+        }
+        lowest := base
+        limit := base + size
+        if entry < 0 or entry >= size {
+            return 0 - ENOEXEC
+        }
+        entry += base
+    }
+    alloc end := lowest
+    if linker == 0 {
+        __poke64(args + ARGS_HEADERS, 0)
+        __poke64(args + ARGS_NHEADERS, phnum)
+    } else {
+        __poke64(args + ARGS_LINKER, base)
+    }
     alloc i := 0
     loop i < phnum {
         alloc ph := b + phoff + i * 56
         i += 1
-        alloc kind := __peek32(ph)
-        if kind == 3 {
-            # It wants a dynamic linker, and there is none.
-            return 0 - ENOEXEC
-        }
-        if kind != 1 {
+        if __peek32(ph) != 1 {
             continue
         }
         alloc pflags := __peek32(ph + 4)
@@ -533,7 +622,11 @@ proc elf_load_from(space, f, b, n, args) {
         if off < 0 or filesz < 0 or filesz > n or off > n - filesz or memsz < filesz {
             return 0 - ENOEXEC
         }
-        if va < USER_MIN or va >= USER_MMAP_BASE or memsz > USER_MMAP_BASE - va {
+        if va < 0 or va >= USER_MMAP_BASE {
+            return 0 - ENOEXEC
+        }
+        va += base
+        if va < lowest or va >= limit or memsz > limit - va {
             return 0 - ENOEXEC
         }
         # Writable or executable, never both.
@@ -556,12 +649,14 @@ proc elf_load_from(space, f, b, n, args) {
             return 0 - ENOMEM
         }
         end := max2(end, (va + memsz + 4095) & (-4096))
-        if off <= phoff and phoff + phnum * 56 <= off + filesz {
+        if linker == 0 and off <= phoff and phoff + phnum * 56 <= off + filesz {
             __poke64(args + ARGS_HEADERS, va + phoff - off)
         }
     }
-    __poke64(space + AS_BRK_START, end)
-    __poke64(space + AS_BRK, end)
+    if linker == 0 {
+        __poke64(space + AS_BRK_START, end)
+        __poke64(space + AS_BRK, end)
+    }
     alloc a := as_find(space, entry)
     if a == 0 {
         return 0 - ENOEXEC
@@ -570,6 +665,28 @@ proc elf_load_from(space, f, b, n, args) {
         return 0 - ENOEXEC
     }
     return entry
+}
+
+# How much memory the segments of a file take that can be anywhere, from address 0 to
+# the end of the last one. 0 if that cannot be.
+proc elf_span(ph, left) {
+    alloc end := 0
+    loop left > 0 {
+        if __peek32(ph) == 1 {
+            alloc va := __peek64(ph + 16)
+            alloc size := __peek64(ph + 40)
+            if va < 0 or va > USER_MMAP_BASE or size < 0 or size > USER_MMAP_BASE {
+                return 0
+            }
+            end := max2(end, va + size)
+        }
+        ph += 56
+        left -= 1
+    }
+    if end > PIE_BASE - PIE_PLACES * PAGE_SIZE {
+        return 0
+    }
+    return (end + PAGE_SIZE - 1) & (-PAGE_SIZE)
 }
 
 # What a program is started with: its arguments and environment, NUL-terminated
@@ -583,7 +700,11 @@ alloc ARGS_ENTRY       := 40              # from proc_load: where it starts, and
 alloc ARGS_SP          := 48
 alloc ARGS_HEADERS     := 56              # where its program headers are, or 0, and how many
 alloc ARGS_NHEADERS    := 64
-alloc ARGS_SIZE        := 72
+alloc ARGS_LINKER      := 72              # where its dynamic linker is, or 0
+alloc ARGS_START       := 80              # where it really starts: there, or at ARGS_ENTRY
+alloc ARGS_FILE        := 88              # the path of the program, and whose user it runs as
+alloc ARGS_OWNER       := 96
+alloc ARGS_SIZE        := 104
 
 alloc ARGS_MAX         := 131072          # bytes
 alloc ARGS_MAX_COUNT   := 4096
@@ -680,7 +801,7 @@ proc args_add_from_user(a, space, uvec) {
 # Build the stack a program starts with: the argument count, pointers to the
 # arguments, a null, pointers to the environment, a null, and pairs of numbers
 # about the system. Returns the stack pointer, or a negative error number.
-alloc AUX_MAX          := 14
+alloc AUX_MAX          := 18
 
 proc aux_put(at, kind, value) {
     __poke64(at, kind)
@@ -696,7 +817,8 @@ proc proc_build_stack(space, a) {
     alloc argc := __peek64(a + ARGS_COUNT)
     alloc envc := __peek64(a + ARGS_ENV)
     alloc noise := USER_STACK_TOP - 32          # 16 random bytes
-    alloc text := noise - ((used + 15) & (-16))
+    alloc path := noise - 16 - ((cstr_len(__peek64(a + ARGS_FILE)) + 16) & (-16))
+    alloc text := path - ((used + 15) & (-16))
     alloc words := 1 + argc + 1 + envc + 1 + AUX_MAX * 2
     alloc vec := kcalloc(words * 8)
     if vec == 0 {
@@ -722,17 +844,24 @@ proc proc_build_stack(space, a) {
         at := aux_put(at, 4, 56)            # the size of one
         at := aux_put(at, 5, __peek64(a + ARGS_NHEADERS))
     }
+    at := aux_put(at, 7, __peek64(a + ARGS_LINKER))
     at := aux_put(at, 9, __peek64(a + ARGS_ENTRY))
-    at := aux_put(at, 11, 0)                # user and group, real and effective
-    at := aux_put(at, 12, 0)
-    at := aux_put(at, 13, 0)
-    at := aux_put(at, 14, 0)
+    alloc owner := __peek64(a + ARGS_OWNER)
+    at := aux_put(at, 11, __peek64(owner + P_UID))
+    at := aux_put(at, 12, __peek64(owner + P_EUID))
+    at := aux_put(at, 13, __peek64(owner + P_GID))
+    at := aux_put(at, 14, __peek64(owner + P_EGID))
+    at := aux_put(at, 15, noise - 16)       # the name of the processor, for paths of libraries
+    at := aux_put(at, 16, cpu_cpuid_reg(1, 0, 3))
     at := aux_put(at, 17, 100)              # ticks in a second
     at := aux_put(at, 23, 0)                # it has no rights that its user lacks
     at := aux_put(at, 25, noise)
+    at := aux_put(at, 31, path)
     at := aux_put(at, 51, SF_SIZE + 128 + fpu_size)     # what a signal's handler needs of a stack
     alloc sp := (text - words * 8) & (-16)
     alloc ok := uvm_copy(space, from, text, used, UVM_WRITE)
+    if ok != 0 { ok := uvm_copy(space, __peek64(a + ARGS_FILE), path, cstr_len(__peek64(a + ARGS_FILE)) + 1, UVM_WRITE) }
+    if ok != 0 { ok := uvm_copy(space, omg_cstr("x86_64"), noise - 16, 7, UVM_WRITE) }
     # For the check of the stack in C programs. They start before the kernel is
     # sure that its numbers cannot be guessed, so these are not for secrets.
     alloc random := kmalloc(16)
@@ -764,15 +893,18 @@ proc proc_build_stack(space, a) {
 }
 
 # An address space with the program of an open file in it, ready to start with
-# these arguments: where, is in `a` afterwards. Returns it, or an error.
-proc proc_load(f, a) {
+# these arguments: where, is in `a` afterwards. `path` is where the file is, and it
+# will run as the user of `p`. Returns it, or an error.
+proc proc_load(f, a, path, p) {
+    __poke64(a + ARGS_FILE, path)
+    __poke64(a + ARGS_OWNER, p)
     alloc space := as_new()
     if space == 0 {
         return 0 - ENOMEM
     }
     alloc r := elf_load(space, f, a)
     if r > 0 {
-        __poke64(a + ARGS_ENTRY, r)
+        __poke64(a + ARGS_START, r)
         r := proc_build_stack(space, a)
     }
     if r <= 0 {
@@ -909,7 +1041,7 @@ proc proc_spawn(dir, path, line, where) {
     if p != 0 and a != 0 and d != 0 {
         err := fs_full_path(dir, path, __peek64(p + P_PATH), PATH_MAX)
         if err > 0 {
-            err := proc_load(f, a)
+            err := proc_load(f, a, __peek64(p + P_PATH), p)
         }
         if err > 0 {
             __poke64(p + P_AS, err)
@@ -924,7 +1056,7 @@ proc proc_spawn(dir, path, line, where) {
         kfree(d)
         return err
     }
-    frame_init(frame, __peek64(a + ARGS_ENTRY), __peek64(a + ARGS_SP))
+    frame_init(frame, __peek64(a + ARGS_START), __peek64(a + ARGS_SP))
     fpu_area_clear(__peek64(p + P_FX))
     args_free(a)
     __poke64(p + P_KEPT, 1)
@@ -1064,17 +1196,7 @@ proc proc_give_back(p) {
 # is started with. On success the call that got here does not return to the old
 # program: `frame` starts the new one.
 proc proc_exec(p, frame, path, a) {
-    fs_enter()
-    alloc idx := fs_find(__peek64(p + P_CWD), path)
-    alloc f := idx
-    if idx >= 0 {
-        if fs_is_dir(idx) != 0 or (fs_mode(idx) & 0x49) == 0 or fs_may(idx, MAY_RUN) == 0 {
-            f := 0 - EACCES                 # no x bit
-        } else {
-            f := of_open(__peek64(p + P_CWD), path, 0)
-        }
-    }
-    fs_leave()
+    alloc f := prog_open(__peek64(p + P_CWD), path)
     if f < 0 {
         return f
     }
@@ -1083,7 +1205,7 @@ proc proc_exec(p, frame, path, a) {
     if full != 0 {
         space := fs_full_path(__peek64(p + P_CWD), path, full, PATH_MAX)
         if space > 0 {
-            space := proc_load(f, a)
+            space := proc_load(f, a, full, p)
         }
     }
     of_put(f)
@@ -1119,7 +1241,7 @@ proc proc_exec(p, frame, path, a) {
         }
         fd += 1
     }
-    return frame_init(frame, __peek64(a + ARGS_ENTRY), __peek64(a + ARGS_SP))
+    return frame_init(frame, __peek64(a + ARGS_START), __peek64(a + ARGS_SP))
 }
 
 proc proc_find(pid) {
