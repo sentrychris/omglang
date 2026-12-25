@@ -236,6 +236,8 @@ osn_address() {
     osn_wait "$run.log" '^\[TERM\] Sent '
     osn_type "net dhcp"
     osn_wait "$run.out" '^now fixed\|^done'
+    osn_type "usock show /proc/net/status"
+    osn_wait "$run.log" '^\[TERM\] lease '
     osn_type "net 192.168.7.60/33"
     osn_wait "$run.log" '^\[TERM\] Usage: net '
     osn_type "net 192.168.7.60/24"
@@ -243,8 +245,8 @@ osn_address() {
     osn_type "net 2001:db8:7::61/64 fe80::3"
     osn_wait "$run.log" '^\[NET\] address 2001:db8:7::61/64'
     osn_type "usock show /proc/net/status"
-    osn_times 2 "$run.log" '^\[TERM\] card '
-    osn_times 2 "$run.log" '^\[TERM\] state '
+    osn_times 3 "$run.log" '^\[TERM\] card '
+    osn_times 3 "$run.log" '^\[TERM\] state '
     sleep 0.5
     echo quit >&8 2>/dev/null
     exec 8>&-
@@ -470,7 +472,7 @@ OSN_LOG="$OSN_W/peer_addr-e1000.log"
 # osn_status <n>: what /proc/net/status said the n-th time.
 osn_status() {
     sed -n 's/^\[TERM\] //p' "$OSN_LOG" | tr -d '\r' \
-        | awk -v n="$1" '/^card /{i++} i == n && /^(card|mac|link|from|state|address6?|gateway6?|dns6?|lease|rival|error) /' \
+        | awk -v n="$1" '/^card /{i++} i == n && /^(card|mac|link|from|state|address6?|gateway6?|dns6?|time|lease|rival|error) /' \
         | sed 's/ checking$//'
 }
 assert_eq "/proc/net/status says who has the address" "card Intel 82540EM
@@ -488,6 +490,8 @@ assert_eq "net shows an address set by hand, and who uses it too" "1 1 1" \
 assert_eq "and what the file says about IPv6, which the command has left alone" "1 1 1" \
     "$(osn_said 'Address 2001:db8:7::60/64, set in /etc/network') $(osn_said 'Router fe80::1') $(osn_said 'DNS 2001:db8::53')"
 assert_eq "and does not take one that cannot be right" "1" "$(osn_said 'Usage: net ')"
+assert_eq "and which time servers came with one from DHCP" "time 192.168.7.1
+time 192.168.7.2" "$(osn_status 2 | grep '^time ')"
 assert_eq "/proc/net/status says which address is used" "card Intel 82540EM
 mac 52:54:00:12:34:56
 link up
@@ -496,7 +500,7 @@ state ok
 address 192.168.7.60/24
 address6 2001:db8:7::61/64
 address6 fe80::5054:ff:fe12:3456/64
-gateway6 fe80::3" "$(osn_status 2)"
+gateway6 fe80::3" "$(osn_status 3)"
 
 section "OMG-OS: TCP against a clumsy and a hostile machine"
 osn_report peer_tcp e1000e
