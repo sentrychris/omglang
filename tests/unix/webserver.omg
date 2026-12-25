@@ -1,0 +1,257 @@
+;;;omg
+# A small web server for web.sh, that also does what servers should not do.
+#
+#   webserver PORT LOG
+#
+# It writes what it was asked to LOG, in an order that does not depend on who asks:
+# the first line, the headers sorted and without the name of the program, the body.
+# /end stops it.
+
+import "../../tools/lib/deflate.omg" as deflate
+import "../../tools/lib/gz.omg" as gz
+import "std/str" as str
+
+alloc LOG := args[2]
+alloc TEXT := "one\ntwo\nthree\nfour\nfive\n"
+alloc tries := {}
+
+proc main() {
+    alloc l := tcp_listen("127.0.0.1", int(args[1]))
+    alloc open := []
+    loop true {
+        for h in tcp_poll([l] + open, [], -1)[0] {
+            if h == l {
+                append(open, tcp_accept(l))
+                continue
+            }
+            alloc more := false
+            # who asked can be gone before the answer
+            try { more := talk(h) } except e { if not str.contains(f"{e}", "os error") { note(f"broken: {e}") } }
+            if not more {
+                tcp_close(h)
+                open := [x for x in open if x != h]
+            }
+        }
+    }
+}
+
+proc note(text) {
+    alloc h := file_open(LOG, "ab")
+    file_write(h, string_bytes(text + "\n"))
+    file_close(h)
+}
+
+proc read_until(h, s, done) {
+    loop not done() {
+        alloc b := tcp_read(h, 65536)
+        if length(b) == 0 { return false }
+        s.b := s.b + b
+    }
+    return true
+}
+
+proc find(b, what, from) {
+    alloc w := string_bytes(what)
+    for i in from..length(b) - length(w) + 1 {
+        if b[i:i + length(w)] == w { return i }
+    }
+    return -1
+}
+
+# One question and its answer. True when more can come on this connection.
+proc talk(h) {
+    alloc s := {b: to_bytes([])}
+    if not read_until(h, s, proc() { return find(s.b, "\r\n\r\n", 0) >= 0 }) { return false }
+    alloc end := find(s.b, "\r\n\r\n", 0)
+    alloc lines := str.split(bytes_to_string(s.b[:end]), "\r\n")
+    s.b := s.b[end + 4:]
+    alloc headers := {}
+    alloc shown := []
+    for line in lines[1:] {
+        alloc colon := str_find(line, ":")
+        alloc name := str.to_lower(line[:colon])
+        headers[name] := str.trim(line[colon + 1:])
+        if name == "user-agent" and (str.starts_with(headers[name], "curl/") or str.starts_with(headers[name], "Wget/")) { continue }
+        # programs may say these or not
+        if name in ["expect", "connection", "proxy-connection", "accept-encoding"] { continue }
+        # in which order cookies go is for each program to say
+        if name == "cookie" { headers[name] := list_join(sorted(str.split(headers[name], "; ")), "; ") }
+        append(shown, f"{name}: {headers[name]}")
+    }
+    if has_key(headers, "expect") { send(h, "HTTP/1.1 100 Continue\r\n\r\n") }
+    alloc body := to_bytes([])
+    if has_key(headers, "content-length") {
+        alloc n := int(headers["content-length"])
+        read_until(h, s, proc() { return length(s.b) >= n })
+        body := s.b
+    } elif has_key(headers, "transfer-encoding") {
+        read_until(h, s, proc() { return find(s.b, "0\r\n\r\n", length(s.b) > 5 ? length(s.b) - 5 : 0) >= 0 })
+        body := unchunked(s.b)
+    }
+    alloc text := bytes_to_string(body)
+    # the line between the parts of a form is another one each time
+    if has_key(headers, "content-type") and str.contains(headers["content-type"], "boundary=") {
+        alloc mark := str.split(headers["content-type"], "boundary=")[1]
+        text := str.replace_all(text, mark, "MARK")
+        shown := [str.starts_with(x, "content-length") ? "content-length: ..." : str.replace_all(x, mark, "MARK") for x in shown]
+    }
+    note(lines[0])
+    for one in sorted(shown) { note("  " + one) }
+    if text != "" { note(length(text) > 2000 ? f"  [{length(body)} bytes]" : "  [" + text + "]") }
+    alloc words := str.split(lines[0], " ")
+    if str.contains(words[1], "/end") {
+        send(h, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        exit(0)
+    }
+    return answer(h, words[0], words[1], headers)
+}
+
+proc sorted(list) {
+    alloc out := []
+    for x in list {
+        alloc at := 0
+        loop at < length(out) and out[at] <= x { at += 1 }
+        out := out[:at] + [x] + out[at:]
+    }
+    return out
+}
+
+proc unchunked(b) {
+    alloc out := to_bytes([])
+    alloc at := 0
+    loop true {
+        alloc end := find(b, "\r\n", at)
+        alloc n := 0
+        for c in str.to_lower(bytes_to_string(b[at:end])) { n := n * 16 + str_find("0123456789abcdef", c) }
+        if n == 0 { return out }
+        out := out + b[end + 2:end + 2 + n]
+        at := end + 4 + n
+    }
+}
+
+proc send(h, data) {
+    alloc b := type_of(data) == 4 ? string_bytes(data) : data
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(h, b, at) }
+}
+
+proc plain(h, method, status, more, data) {
+    alloc b := type_of(data) == 4 ? string_bytes(data) : data
+    send(h, f"HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {length(b)}\r\n{more}\r\n")
+    if method != "HEAD" { send(h, b) }
+    return true
+}
+
+proc packed(b) {
+    alloc out := to_bytes([])
+    alloc p := gz.Packer(proc(x) { out := out + x }, 6, "", 0)
+    p.add(b)
+    p.end()
+    return out
+}
+
+proc answer(h, method, target, headers) {
+    # through a proxy the whole address stands there
+    if str.starts_with(target, "http://") { target := "/" + list_join(str.split(target, "/")[3:], "/") }
+    alloc path := str.split(target, "?")[0]
+    if method == "CONNECT" {
+        send(h, "HTTP/1.1 200 Go on\r\n\r\n")
+        return true
+    }
+    if path == "/text" or path == "/dir/" or path == "/a%20b.txt" or str.starts_with(path, "/file") {
+        return plain(h, method, "200 OK", "Last-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n", TEXT)
+    }
+    if path == "/echo" { return plain(h, method, "200 OK", "", method + "\n") }
+    if path == "/private" {
+        if has_key(headers, "authorization") and headers.authorization == "Basic bWU6c2VjcmV0" { return plain(h, method, "200 OK", "", "for you\n") }
+        return plain(h, method, "401 Who", "WWW-Authenticate: Basic realm=\"here\"\r\n", "who are you?\n")
+    }
+    if path == "/dated" {
+        if has_key(headers, "if-modified-since") and headers["if-modified-since"] == "Sat, 03 Feb 2001 04:05:06 GMT" {
+            send(h, "HTTP/1.1 304 Same\r\n\r\n")
+            return true
+        }
+        return plain(h, method, "200 OK", "Last-Modified: Sat, 03 Feb 2001 04:05:06 GMT\r\n", TEXT)
+    }
+    if path == "/empty" { return plain(h, method, "200 OK", "", "") }
+    if path == "/none" {
+        send(h, "HTTP/1.1 204 No Content\r\n\r\n")
+        return true
+    }
+    if path == "/big" { return plain(h, method, "200 OK", "", bytes_repeat(120, 300_000)) }
+    if path == "/missing" { return plain(h, method, "404 Not Found", "", "nothing here\n") }
+    if path == "/broken" { return plain(h, method, "500 Oh", "", "it broke\n") }
+    if path == "/to" { return plain(h, method, "302 Found", "Location: /text\r\n", "over there\n") }
+    if path == "/see" { return plain(h, method, "303 See", "Location: echo\r\n", "") }
+    if path == "/same" { return plain(h, method, "307 Same", "Location: /echo?x=1#there\r\n", "") }
+    if path == "/round" { return plain(h, method, "302 Found", "Location: /round\r\n", "") }
+    if path == "/away" { return plain(h, method, "302 Found", f"Location: http://localhost:{args[1]}/text\r\n", "") }
+    if path == "/nowhere" { return plain(h, method, "302 Found", "Location: foo://127.0.0.1/x\r\n", "") }
+    if path == "/range" {
+        if not has_key(headers, "range") { return plain(h, method, "200 OK", "Accept-Ranges: bytes\r\n", TEXT) }
+        alloc ends := str.split(headers.range[6:], "-")
+        alloc all := string_bytes(TEXT)
+        alloc from := int(ends[0])
+        if from >= length(all) { return plain(h, method, "416 No", f"Content-Range: bytes */{length(all)}\r\n", "too far\n") }
+        alloc to := ends[1] == "" ? length(all) - 1 : int(ends[1])
+        return plain(h, method, "206 Part", f"Content-Range: bytes {from}-{to}/{length(all)}\r\n", all[from:to + 1])
+    }
+    if path == "/chunks" {
+        send(h, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;x=y\r\none\n\r\n")
+        send(h, "0A\r\ntwo\nthree\n\r\n0\r\nMore: here\r\n\r\n")
+        return true
+    }
+    if path == "/until" {
+        send(h, "HTTP/1.0 200 OK\r\n\r\n" + TEXT)
+        return false
+    }
+    if path == "/cut" {
+        # the rest comes when it is asked for
+        if has_key(headers, "range") { return plain(h, method, "206 Part", "Content-Range: bytes 8-23/24\r\n", TEXT[8:]) }
+        send(h, f"HTTP/1.1 200 OK\r\nContent-Length: 24\r\nAccept-Ranges: bytes\r\n\r\n" + TEXT[:8])
+        return false
+    }
+    if path == "/cutchunk" {
+        send(h, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort\n")
+        return false
+    }
+    if path == "/silent" { return false }
+    if path == "/junk" {
+        send(h, "junk\r\n\r\n")
+        return false
+    }
+    if path == "/lengths" {
+        send(h, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nabcde")
+        return false
+    }
+    if path == "/slow" {
+        send(h, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nslow")
+        sleep_ms(2500)
+        return false
+    }
+    if path == "/gzip" { return plain(h, method, "200 OK", "Content-Encoding: gzip\r\n", packed(string_bytes(TEXT))) }
+    if path == "/badgzip" {
+        alloc b := packed(string_bytes(TEXT))
+        b[length(b) - 6] := b[length(b) - 6] ^ 1
+        return plain(h, method, "200 OK", "Content-Encoding: gzip\r\n", b)
+    }
+    if path == "/deflate" {
+        alloc b := packed(string_bytes(TEXT))
+        return plain(h, method, "200 OK", "Content-Encoding: deflate\r\n", b[10:length(b) - 8])
+    }
+    if path == "/named" { return plain(h, method, "200 OK", "Content-Disposition: attachment; filename=\"../../given.txt\"\r\n", "given\n") }
+    if path == "/cookie" { return plain(h, method, "200 OK", "Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/; Max-Age=1000\r\nSet-Cookie: c=3; Path=/other\r\n", "") }
+    if path == "/twice" or path == "/thrice" {
+        # works only when it is asked again
+        tries[target] := (has_key(tries, target) ? tries[target] : 0) + 1
+        if tries[target] < (path == "/twice" ? 2 : 3) { return plain(h, method, "503 Later", "", "later\n") }
+        return plain(h, method, "200 OK", "", "at last\n")
+    }
+    if path == "/hello" {
+        send(h, "HTTP/1.1 103 Early\r\nLink: x\r\n\r\n")
+        return plain(h, method, "200 OK", "X-Two: a\r\nX-Two: b\r\n", "hello\n")
+    }
+    return plain(h, method, "404 Not Found", "", "no such page\n")
+}
+
+main()
