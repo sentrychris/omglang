@@ -214,6 +214,8 @@ assert_eq "the same rules win as in Chromium" "92 style sheets, 0 wrong" \
 if [ "$(br fonts)" = "found" ]; then
     assert_eq "lists, counters and quotation marks are written as in Chromium" "290 pages, 0 wrong" \
         "$(br written tests/browser/written.txt)"
+    assert_eq "pages without a doctype follow the older rules as in Chromium" "385 pages, 0 wrong" \
+        "$(br whole tests/browser/whole.txt)"
 fi
 assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
@@ -433,8 +435,11 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-computed.txt)" "$(br_page tests/browser/pages/js/computed.html)"
     assert_eq "floats in a line, margins that are auto, sizes of letters as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-places.txt)" "$(br_page tests/browser/pages/js/places.html)"
-    assert_eq "where boxes go on 757 small pages, as in Chromium" \
+    assert_eq "where boxes go on 829 small pages, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-layout.txt)" "$(br_page tests/browser/pages/js/layout.html)"
+    # (with the fonts of this repository, so that each letter is as wide as in the answers)
+    assert_eq "where 426 lines and columns of words end, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-lines.txt)" "$(OMG_FONTS=tools/draw/fonts br_page tests/browser/pages/js/lines.html)"
     # to ask for a transform that is not there costs no layout of the page
     printf '%s' '<p>a<p>b<p>c<p>d<p>e<script>for (var p of document.querySelectorAll("p")) { p.style.color = "red"; console.log(getComputedStyle(p).transform) }</script>' > "$BR_W/asked.html"
     assert_eq "questions about styles do not lay the page out again and again" "5 answers, 2 layouts" \
