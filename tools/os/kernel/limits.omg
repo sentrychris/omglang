@@ -1,0 +1,389 @@
+# Limits: how many files a program may have open, and the others of setrlimit.
+#
+# The descriptors of a program are a table that grows: 64 entries at first, then 256,
+# 1024 and 4096, which is the hard limit for a program of anybody but root as well.
+# The table before stays until the program ends, for a thread on another core that is
+# just reading it; all of them together are smaller than the one after.
+#
+# What has an effect here, with the numbers of Linux:
+#
+#   NOFILE    the highest descriptor and one more
+#   NPROC     programs and threads of one user; not for root
+#   FSIZE     how large a file can get by writing or truncating: EFBIG and SIGXFSZ
+#   AS        the memory of a program, without its stack: ENOMEM
+#   CPU       seconds that it runs: SIGXCPU each second from there on, SIGKILL at
+#             the hard one
+#   STACK     how large the stack can get, from the next execve on
+#
+# The rest is kept, given to children and shown again, and that is all.
+#
+# fork and execve hand them on. Lowering is for everybody, a hard limit can only be
+# raised by root.
+
+alloc LIMIT_CPU        := 0
+alloc LIMIT_FSIZE      := 1
+alloc LIMIT_DATA       := 2
+alloc LIMIT_STACK      := 3
+alloc LIMIT_CORE       := 4
+alloc LIMIT_NPROC      := 6
+alloc LIMIT_NOFILE     := 7
+alloc LIMIT_MEMLOCK    := 8
+alloc LIMIT_AS         := 9
+alloc LIMIT_SIGPENDING := 11
+alloc LIMIT_MSGQUEUE   := 12
+alloc LIMIT_NICE       := 13
+alloc LIMIT_RTPRIO     := 14
+alloc LIMIT_COUNT      := 16
+alloc LIMIT_NONE       := -1              # as a number without a sign, the largest
+
+alloc FILES_SOFT       := 1024
+alloc FILES_HARD       := 4096
+alloc STACK_LEAST      := 0x20000         # room for what execve puts there
+
+# === Descriptors ============================================================
+
+alloc FD_FIRST         := 64              # entries of the first table
+alloc FT_BEFORE        := 0               # the table before, or 0
+alloc FT_ROOM          := 8               # how many entries it has
+alloc FT_ENTRIES       := 16              # FD_ENTRY each: an open file, and 1 to close it on execve
+
+proc fd_table_new(room) {
+    alloc t := kcalloc(FT_ENTRIES + room * FD_ENTRY)
+    if t != 0 { __poke64(t + FT_ROOM, room) }
+    return t
+}
+
+proc fd_tables_free(p) {
+    alloc t := __peek64(p + P_FDS)
+    __poke64(p + P_FDS, 0)
+    loop t != 0 {
+        alloc before := __peek64(t + FT_BEFORE)
+        kfree(t)
+        t := before
+    }
+    return 0
+}
+
+# How many descriptors there is room for now. All beyond are free.
+proc fd_room(p) {
+    alloc t := __peek64(__peek64(p + P_LEAD) + P_FDS)
+    if t == 0 { return 0 }                      # not a real program: selftest_faults
+    return __peek64(t + FT_ROOM)
+}
+
+# Where a descriptor is, which must be below fd_room.
+proc fd_entry(p, fd) {
+    return __peek64(__peek64(p + P_LEAD) + P_FDS) + FT_ENTRIES + fd * FD_ENTRY
+}
+
+# Make room for descriptor `fd`. Returns 0 if there is no memory. Interrupts are off.
+proc fd_grow(p, fd) {
+    alloc room := fd_room(p)
+    if fd < room {
+        return 1
+    }
+    alloc more := room
+    loop more <= fd { more := more * 4 }
+    alloc t := fd_table_new(more)
+    if t == 0 {
+        return 0
+    }
+    alloc lead := __peek64(p + P_LEAD)
+    alloc old := __peek64(lead + P_FDS)
+    __memcpy(t + FT_ENTRIES, old + FT_ENTRIES, room * FD_ENTRY)
+    __poke64(t + FT_BEFORE, old)
+    __poke64(lead + P_FDS, t)
+    return 1
+}
+
+# The lowest free descriptor from `from` on, with room for it, or an error.
+# Interrupts are off.
+proc fd_unused(p, from) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc low := __peek64(lead + P_FD_LOW)
+    alloc fd := max2(from, low)
+    alloc room := fd_room(p)
+    loop fd < room {
+        if __peek64(fd_entry(p, fd)) == 0 { break }
+        fd += 1
+    }
+    if __ult(fd, limit_of(p, LIMIT_NOFILE)) == 0 {
+        return 0 - EMFILE
+    }
+    if fd_grow(p, fd) == 0 {
+        return 0 - ENOMEM
+    }
+    if from <= low { __poke64(lead + P_FD_LOW, fd) }        # all below it are taken
+    return fd
+}
+
+# The child c gets the descriptors of p. Returns 0 if there is no memory.
+proc fds_copy(c, p) {
+    alloc flags := hal_irq_save()
+    alloc n := fd_room(p)
+    loop n > 0 {
+        if __peek64(fd_entry(p, n - 1)) != 0 { break }
+        n -= 1
+    }
+    alloc ok := fd_grow(c, n - 1)
+    alloc fd := 0
+    loop fd < n and ok != 0 {
+        alloc d := fd_look(p, fd)
+        if d != 0 { fd_set(c, fd, d, __peek64(fd_entry(p, fd) + 8)) }
+        fd += 1
+    }
+    hal_irq_restore(flags)
+    return ok
+}
+
+# === Asking and Setting =====================================================
+
+proc limit_at(p, what) {
+    return __peek64(p + P_LEAD) + P_LIMITS + what * 16
+}
+
+# The soft limit, which is the one that counts.
+proc limit_of(p, what) {
+    return __peek64(limit_at(p, what))
+}
+
+proc limit_put(p, what, soft, hard) {
+    __poke64(limit_at(p, what), soft)
+    __poke64(limit_at(p, what) + 8, hard)
+    return 0
+}
+
+# What the first programs get. All others have it from their parents.
+proc limits_init(p) {
+    alloc i := 0
+    loop i < LIMIT_COUNT {
+        limit_put(p, i, LIMIT_NONE, LIMIT_NONE)
+        i += 1
+    }
+    limit_put(p, LIMIT_NOFILE, FILES_SOFT, FILES_HARD)
+    limit_put(p, LIMIT_STACK, USER_STACK_MAX, LIMIT_NONE)
+    limit_put(p, LIMIT_CORE, 0, LIMIT_NONE)
+    limit_put(p, LIMIT_NPROC, TASK_MAX, TASK_MAX)
+    limit_put(p, LIMIT_MEMLOCK, 0x800000, 0x800000)
+    limit_put(p, LIMIT_SIGPENDING, 1024, 1024)
+    limit_put(p, LIMIT_MSGQUEUE, 819200, 819200)
+    limit_put(p, LIMIT_NICE, 0, 0)
+    return limit_put(p, LIMIT_RTPRIO, 0, 0)
+}
+
+proc limits_copy(to, p) {
+    __memcpy(to + P_LIMITS, __peek64(p + P_LEAD) + P_LIMITS, LIMIT_COUNT * 16)
+    return 0
+}
+
+# prlimit64: change a limit, and say what it was. Either may be left out.
+proc sys_prlimit(p, pid, what, unew, uold) {
+    alloc q := __peek64(p + P_LEAD)
+    pid := to_int(pid)
+    if pid != 0 and pid != prog_pid(p) {
+        q := proc_find(pid)
+        if q == 0 { return 0 - ESRCH }
+        if limits_may(p, q) == 0 { return 0 - EPERM }
+    }
+    return limits_change(p, q, what, unew, uold)
+}
+
+# Whether p may look at and change those of q: all of q's users and groups are p's.
+proc limits_may(p, q) {
+    if user_is_root(p) != 0 {
+        return 1
+    }
+    alloc me := __peek64(p + P_UID)
+    alloc my := __peek64(p + P_GID)
+    return __peek64(q + P_UID) == me and __peek64(q + P_EUID) == me and __peek64(q + P_SUID) == me and __peek64(q + P_GID) == my and __peek64(q + P_EGID) == my and __peek64(q + P_SGID) == my
+}
+
+proc limits_change(p, q, what, unew, uold) {
+    what := what & 0xFFFFFFFF
+    if what >= LIMIT_COUNT {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if unew != 0 {
+        if copy_from_user(space, buf, unew, 16) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    alloc soft := __peek64(buf)
+    alloc hard := __peek64(buf + 8)
+    alloc at := limit_at(q, what)
+    __poke64(buf + 16, __peek64(at))
+    __poke64(buf + 24, __peek64(at + 8))
+    if unew != 0 {
+        if __ult(hard, soft) != 0 {
+            return 0 - EINVAL
+        }
+        if what == LIMIT_NOFILE and __ult(FILES_HARD, hard) != 0 {
+            return 0 - EPERM                    # the largest table there is
+        }
+        if __ult(__peek64(at + 8), hard) != 0 and user_is_root(p) == 0 {
+            return 0 - EPERM
+        }
+        __poke64(at, soft)
+        __poke64(at + 8, hard)
+        limits_apply(q)
+    }
+    if uold != 0 {
+        if copy_to_user(space, uold, buf + 16, 16) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return 0
+}
+
+# Tell those that do not ask themselves.
+proc limits_apply(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc space := __peek64(lead + P_AS)
+    # A child that borrows its parent's memory has limits of its own, but only until
+    # it has another program in it.
+    if space != 0 and __peek64(lead + P_BORROWS) == 0 { __poke64(space + AS_LIMIT, limit_of(p, LIMIT_AS)) }
+    alloc at := LIMIT_NONE
+    alloc soft := limit_of(p, LIMIT_CPU)
+    if __ult(soft, 0x7FFFFFFF) != 0 { at := max2(soft, 1) * 100 }
+    __poke64(lead + P_CPU_AT, at)
+    return 0
+}
+
+# === Having an Effect =======================================================
+
+# Whether this user has as many programs and threads as it may.
+proc limit_programs(p) {
+    if user_is_root(p) != 0 {
+        return 0
+    }
+    alloc most := limit_of(p, LIMIT_NPROC)
+    alloc n := 0
+    alloc flags := hal_irq_save()
+    alloc q := proc_list
+    loop q != 0 {
+        if __peek64(q + P_UID) == __peek64(p + P_UID) and __peek64(q + P_STATE) == P_RUNNING {
+            n += __peek64(q + P_THREADS)
+        }
+        q := __peek64(q + P_NEXT)
+    }
+    hal_irq_restore(flags)
+    return __ult(n, most) == 0
+}
+
+# How many of n bytes the program may write from `at` on in a file, or an error
+# after which it also gets a signal.
+proc limit_write(p, at, n) {
+    alloc most := limit_of(p, LIMIT_FSIZE)
+    if __ult(at + n, most) != 0 or at + n == most or n <= 0 {
+        return n
+    }
+    if __ult(at, most) != 0 {
+        return most - at
+    }
+    limit_tell(p)
+    return 0 - EFBIG
+}
+
+# Whether a file may not get this long by truncating. The signal is sent as well.
+proc limit_length(p, len) {
+    if __ult(limit_of(p, LIMIT_FSIZE), len) == 0 {
+        return 0
+    }
+    limit_tell(p)
+    return 1
+}
+
+proc limit_tell(p) {
+    return signal_thread(p, SIGXFSZ, SI_USER, prog_pid(p), __peek64(p + P_UID), 0)
+}
+
+# The program has run for as long as it may: P_CPU_AT ticks. Called on its way back
+# to ring 3, with interrupts off.
+proc limit_cpu(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc ticks := proc_ticks(lead, 1) + proc_ticks(lead, 0)
+    if __ult(ticks, __peek64(lead + P_CPU_AT)) != 0 {
+        return 0
+    }
+    alloc hard := __peek64(limit_at(p, LIMIT_CPU) + 8)
+    if __ult(hard, 0x7FFFFFFF) != 0 and ticks >= max2(hard, 1) * 100 {
+        return proc_kill(lead)
+    }
+    __poke64(lead + P_CPU_AT, ticks + 100)
+    return proc_signal(lead, SIGXCPU)
+}
+
+# /proc/PID/limits
+proc limits_text(t, p) {
+    text_say(t, "Limit                     Soft Limit           Hard Limit           Units     \n")
+    alloc i := 0
+    loop i < LIMIT_COUNT {
+        text_pad(t, limit_name(i), 26)
+        alloc at := limit_at(p, i)
+        text_limit(t, __peek64(at))
+        text_limit(t, __peek64(at + 8))
+        if i != LIMIT_NICE and i != LIMIT_RTPRIO { text_pad(t, limit_unit(i), 10) }
+        text_char(t, 10)
+        i += 1
+    }
+    return 0
+}
+
+proc limit_name(i) {
+    if i == LIMIT_CPU { return "Max cpu time" }
+    if i == LIMIT_FSIZE { return "Max file size" }
+    if i == LIMIT_DATA { return "Max data size" }
+    if i == LIMIT_STACK { return "Max stack size" }
+    if i == LIMIT_CORE { return "Max core file size" }
+    if i == 5 { return "Max resident set" }
+    if i == LIMIT_NPROC { return "Max processes" }
+    if i == LIMIT_NOFILE { return "Max open files" }
+    if i == LIMIT_MEMLOCK { return "Max locked memory" }
+    if i == LIMIT_AS { return "Max address space" }
+    if i == 10 { return "Max file locks" }
+    if i == LIMIT_SIGPENDING { return "Max pending signals" }
+    if i == LIMIT_MSGQUEUE { return "Max msgqueue size" }
+    if i == LIMIT_NICE { return "Max nice priority" }
+    if i == LIMIT_RTPRIO { return "Max realtime priority" }
+    return "Max realtime timeout"
+}
+
+proc limit_unit(i) {
+    if i == LIMIT_CPU { return "seconds" }
+    if i == LIMIT_NPROC { return "processes" }
+    if i == LIMIT_NOFILE { return "files" }
+    if i == 10 { return "locks" }
+    if i == LIMIT_SIGPENDING { return "signals" }
+    if i == 15 { return "us" }
+    return "bytes"
+}
+
+proc text_pad(t, omg_s, width) {
+    text_say(t, omg_s)
+    alloc n := omg_slen(omg_s)
+    loop n < width {
+        text_char(t, 32)
+        n += 1
+    }
+    return 0
+}
+
+proc text_limit(t, v) {
+    if v == LIMIT_NONE {
+        return text_pad(t, "unlimited", 21)
+    }
+    text_dec(t, v)
+    alloc n := 21
+    loop 1 {
+        n -= 1
+        v := __udiv(v, 10)
+        if v == 0 { break }
+    }
+    loop n > 0 {
+        text_char(t, 32)
+        n -= 1
+    }
+    return 0
+}

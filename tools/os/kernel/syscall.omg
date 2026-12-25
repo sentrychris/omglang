@@ -211,7 +211,7 @@ proc sys_dup(p, fd, from, flags) {
     if d == 0 {
         return 0 - EBADF
     }
-    if from < 0 or from >= FD_MAX {
+    if __ult(from, limit_of(p, LIMIT_NOFILE)) == 0 {
         return 0 - EINVAL
     }
     return fd_put(p, from, d, flags & O_CLOEXEC)
@@ -221,7 +221,7 @@ proc sys_dup2(p, fd, new, flags) {
     alloc d := fd_ptr(p, fd)
     fd := (fd << 32) >> 32
     new := (new << 32) >> 32
-    if d == 0 or new < 0 or new >= FD_MAX {
+    if d == 0 or __ult(new, limit_of(p, LIMIT_NOFILE)) == 0 {
         return 0 - EBADF
     }
     if fd == new {
@@ -229,6 +229,10 @@ proc sys_dup2(p, fd, new, flags) {
     }
     # It takes the place in one step, or another thread could get it for a new file.
     alloc irq := hal_irq_save()
+    if fd_grow(p, new) == 0 {
+        hal_irq_restore(irq)
+        return 0 - ENOMEM
+    }
     alloc was := __peek64(fd_entry(p, new))
     fd_set(p, new, d, flags & O_CLOEXEC)
     hal_irq_restore(irq)
@@ -312,6 +316,13 @@ proc file_move(p, d, at, ubuf, n, writing) {
     } else {
         if writing != OF_READ and (__peek64(d + FD_FLAGS) & O_APPEND) != 0 {
             pos := __peek64(f + OF_LEN)
+        }
+        if writing != OF_READ {
+            n := limit_write(p, pos, n)
+            if n < 0 {
+                if kind == FD_DISK { fs_leave() }
+                return n
+            }
         }
         r := of_move(f, pos, __peek64(p + P_AS), ubuf, n, writing, how)
         if writing != OF_READ and r < n and (r > 0 or r == 0 - ENOSPC) {
@@ -514,7 +525,7 @@ proc sys_stat(p, upath, ustat, last) {
     if cstr_starts_omg(path, "/dev/fd/") != 0 {
         # What is behind one of its own descriptors: a pipe, a file, ...
         alloc fd := pid_parse(path + 8)
-        if fd < 0 or fd >= FD_MAX or __peek8(path_rest(path + 8)) != 0 { return 0 - ENOENT }
+        if fd < 0 or __peek8(path_rest(path + 8)) != 0 { return 0 - ENOENT }
         r := sys_fstat(p, fd, ustat)
         if r == 0 - EBADF { return 0 - ENOENT }
         return r
@@ -1003,6 +1014,9 @@ proc sys_truncate(p, upath, len) {
     if len < 0 or dev_find(path) > 0 {
         return 0 - EINVAL
     }
+    if limit_length(p, len) != 0 {
+        return 0 - EFBIG
+    }
     fs_enter()
     alloc r := fs_find(__peek64(p + P_CWD), path)
     if r >= 0 {
@@ -1029,6 +1043,9 @@ proc sys_truncate_fd(p, fd, len) {
     }
     if __peek64(d + FD_KIND) != FD_DISK or (__peek64(d + FD_FLAGS) & O_ACCMODE) == 0 or len < 0 {
         return 0 - EINVAL
+    }
+    if limit_length(p, len) != 0 {
+        return 0 - EFBIG
     }
     fs_enter()
     alloc r := of_truncate(__peek64(d + FD_FILE), len)
@@ -1189,20 +1206,6 @@ proc sys_munmap(p, start, size) {
     }
     if as_unmap(__peek64(p + P_AS), start, end) == 0 {
         return 0 - ENOMEM
-    }
-    return 0
-}
-
-proc sys_getrlimit(p, what, ubuf) {
-    alloc buf := __peek64(p + P_BUF)
-    alloc limit := -1                           # none
-    if what == 3 {
-        limit := USER_STACK_MAX
-    }
-    __poke64(buf, limit)
-    __poke64(buf + 8, limit)
-    if copy_to_user(__peek64(p + P_AS), ubuf, buf, 16) == 0 {
-        return 0 - EFAULT
     }
     return 0
 }
@@ -1495,7 +1498,6 @@ proc sys_fcntl(p, fd, command, arg) {
     return 0 - EINVAL
 }
 
-alloc POLL_MAX         := 512             # what fits P_BUF
 alloc POLL_IN          := 1
 alloc POLL_OUT         := 4
 alloc POLL_ERROR       := 8
@@ -1571,23 +1573,39 @@ proc sys_poll(p, ufds, n, ms) {
 
 # The same with a time in ticks: -1 for ever.
 proc sys_poll_for(p, ufds, n, ticks) {
-    if n < 0 or n > POLL_MAX {
+    n := n & 0xFFFFFFFF
+    if n > FILES_HARD or __ult(limit_of(p, LIMIT_NOFILE), n) != 0 {
         return 0 - EINVAL
     }
     alloc space := __peek64(p + P_AS)
-    alloc buf := __peek64(p + P_BUF)
+    alloc buf := buf_take(p, n * 8)
+    if buf == 0 {
+        return 0 - ENOMEM
+    }
+    alloc r := 0
     if n > 0 {
-        if copy_from_user(space, buf, ufds, n * 8) == 0 {
-            return 0 - EFAULT
-        }
+        if copy_from_user(space, buf, ufds, n * 8) == 0 { r := 0 - EFAULT }
     }
-    alloc ready := poll_until(p, buf, n, ticks)
-    if n > 0 and ready >= 0 {
-        if copy_to_user(space, ufds, buf, n * 8) == 0 {
-            return 0 - EFAULT
-        }
+    if r == 0 { r := poll_until(p, buf, n, ticks) }
+    if n > 0 and r >= 0 {
+        if copy_to_user(space, ufds, buf, n * 8) == 0 { r := 0 - EFAULT }
     }
-    return ready
+    buf_give(p, buf)
+    return r
+}
+
+# Room for n bytes that a call needs while it waits: the program's own buffer, or
+# memory of the heap if that is too small.
+proc buf_take(p, n) {
+    if n <= PAGE_SIZE {
+        return __peek64(p + P_BUF)
+    }
+    return kmalloc(n)
+}
+
+proc buf_give(p, buf) {
+    if buf != __peek64(p + P_BUF) { kfree(buf) }
+    return 0
 }
 
 # Wait until one of the `n` entries at `buf`, 8 bytes each, has something.
@@ -1711,7 +1729,11 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 90  { return sys_chmod(p, a, b) }
     if nr == 91  { return sys_fchmod(p, a, b) }
     if nr == 95  { return sys_umask(p, a) }
-    if nr == 97  { return sys_getrlimit(p, a, b) }
+    if nr == 97 or nr == 160 {                  # getrlimit and setrlimit
+        if b == 0 { return 0 - EFAULT }
+        if nr == 97 { return limits_change(p, p, a, 0, b) }
+        return limits_change(p, p, a, b, 0)
+    }
     if nr == 109 { return sys_setpgid(p, a, b) }
     if nr == 137 { return sys_statfs(p, a, b) }
     if nr == 138 { return sys_fstatfs(p, a, b) }
