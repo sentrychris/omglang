@@ -1,0 +1,592 @@
+;;;omg
+
+# tools/audio/flac.omg
+#
+# Reads FLAC files (RFC 9639), which keep every bit of the music.
+#
+#     import "source.omg" as source
+#     import "flac.omg" as flac
+#     alloc song := flac.open(source.File("song.flac"))      # false: not a FLAC file
+#
+# The song has rate, channels, total, read() and seek() as in mp3.omg. All
+# that the format allows is read: 4 to 32 bits a number, every rate, one to
+# eight channels, blocks of changing size. The loudspeakers get 16 bits: of
+# longer numbers the upper ones. More than two channels are mixed down.
+#
+# A block of music is foretold from the numbers before each of its numbers,
+# and the file holds by how much that was wrong, in few bits. At the end of a
+# block is a checksum. If it is not right the block is played as silence,
+# because what a broken one gives may be very loud.
+
+import "mix.omg" as mix
+
+# How many bits before the first 1, for every byte.
+alloc ZEROS := [8 for i in 0..256]
+for i in 1..256 {
+    alloc n := 0
+    loop (i << n) & 128 == 0 { n += 1 }
+    ZEROS[i] := n
+}
+
+# Two checksums: one of 8 bits for the head of a block, one of 16 for all.
+proc crc_table(poly, bits) {
+    alloc out := []
+    for i in 0..256 {
+        alloc v := i << (bits - 8)
+        for k in 0..8 { v := (v >> (bits - 1)) & 1 == 1 ? ((v << 1) ^ poly) & ((1 << bits) - 1) : v << 1 }
+        append(out, v)
+    }
+    return out
+}
+alloc CRC8 := crc_table(0x07, 8)
+alloc CRC16 := crc_table(0x8005, 16)
+
+alloc RATE := [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+alloc DEPTH := [0, 8, 12, 0, 16, 20, 24, 32]
+
+# --- bits --------------------------------------------------------------------------------------
+#
+# A piece of the file, as in mp3.omg: for every byte the four from there on
+# as one number.
+
+alloc PIECE := 1 << 17
+alloc words := list_repeat(0, PIECE + 64)
+alloc pos := 0                         # the next bit in it
+alloc end := 0                         # how many bits there are
+
+proc load(b) {
+    alloc n := length(b)
+    if length(words) < n + 64 { words := list_repeat(0, n + 64) }
+    alloc w := words
+    for i in n..n + 64 { w[i] := 0 }
+    alloc four := 0
+    alloc i := n - 1
+    loop i >= 0 {
+        four := (four >> 8) | (b[i] << 24)
+        w[i] := four
+        i -= 1
+    }
+    pos := 0
+    end := n * 8
+    return none
+}
+
+# The next n bits, 0 to 25.
+proc bits(n) {
+    alloc p := pos
+    pos := p + n
+    return (words[p >> 3] >> (32 - n - (p & 7))) & ((1 << n) - 1)
+}
+
+# The next n bits, up to 33, as a number that may be below 0.
+proc signed(n) {
+    if n == 0 { return 0 }
+    alloc v := n <= 25 ? bits(n) : (bits(n - 25) << 25) | bits(25)
+    return v >> (n - 1) == 1 ? v - (1 << n) : v
+}
+
+# How many 0 come before the next 1.
+proc zeros() {
+    alloc n := 0
+    loop pos < end {
+        alloc z := ZEROS[bits(8)]
+        if z < 8 {
+            pos -= 7 - z
+            return n + z
+        }
+        n += 8
+    }
+    raise("ended")
+}
+
+# --- a block -----------------------------------------------------------------------------------
+
+# The head of a block at b[p], or false: [bytes of the head, whether the
+# blocks have changing sizes, its number, its length, rate, way to keep the
+# channels, bits]. 0 for the last ones: what the front of the file says.
+proc head(b, p) {
+    if p + 6 > length(b) or b[p] != 0xFF or (b[p + 1] & 0xFE) != 0xF8 { return false }
+    alloc size := b[p + 2] >> 4
+    alloc rate := b[p + 2] & 15
+    alloc way := b[p + 3] >> 4
+    alloc depth := (b[p + 3] >> 1) & 7
+    if size == 0 or rate == 15 or way > 10 or depth == 3 or b[p + 3] & 1 == 1 { return false }
+    # its number, written like a letter in UTF-8, in up to seven bytes
+    alloc q := p + 4
+    alloc number := b[q]
+    q += 1
+    if number >= 0x80 {
+        alloc more := 0
+        loop (number << more) & 0x40 != 0 and more < 6 { more += 1 }
+        if number < 0xC0 or number == 0xFF or q + more > length(b) { return false }
+        number := more == 6 ? 0 : number & ((1 << (6 - more)) - 1)
+        for k in 0..more {
+            if b[q] >> 6 != 2 { return false }
+            number := (number << 6) | (b[q] & 63)
+            q += 1
+        }
+    }
+    if q + 5 > length(b) { return false }
+    alloc count := size == 1 ? 192 : size < 6 ? 144 << size : 256 << (size - 8 < 0 ? 0 : size - 8)
+    if size == 6 {
+        count := b[q] + 1
+        q += 1
+    } elif size == 7 {
+        count := ((b[q] << 8) | b[q + 1]) + 1
+        q += 2
+    }
+    alloc speed := rate < 12 ? RATE[rate] : 0
+    if rate == 12 {
+        speed := b[q] * 1000
+        q += 1
+    } elif rate > 12 {
+        speed := (b[q] << 8) | b[q + 1]
+        if rate == 14 { speed *= 10 }
+        q += 2
+    }
+    alloc sum := 0
+    for i in p..q { sum := CRC8[sum ^ b[i]] }
+    if q >= length(b) or b[q] != sum { return false }
+    return [q + 1 - p, b[p + 1] & 1 == 1, number, count, speed, way, DEPTH[depth]]
+}
+
+# By how much the foretold numbers are wrong: out[from..count], in parts that
+# each have a length for the lower bits.
+proc rest(out, from, count) {
+    alloc long := bits(2)
+    if long > 1 { raise("unknown") }
+    alloc wide := long == 0 ? 4 : 5
+    alloc parts := 1 << bits(4)
+    alloc each := count // parts
+    if each * parts != count or each < from { raise("broken") }
+    alloc w := words
+    alloc zero := ZEROS
+    alloc i := from
+    alloc to := each
+    for part in 0..parts {
+        alloc k := bits(wide)
+        if k == (1 << wide) - 1 {
+            # plain numbers
+            alloc n := bits(5)
+            loop i < to {
+                out[i] := signed(n)
+                i += 1
+            }
+        } else {
+            alloc mask := (1 << k) - 1
+            alloc p := pos
+            alloc stop := end
+            loop i < to {
+                alloc v := (w[p >> 3] << (p & 7)) & 0xFFFFFFFF
+                alloc z := zero[v >> 24]
+                if z == 8 { z += zero[(v >> 16) & 255] }
+                if z < 16 and z + k < 25 {
+                    v := (z << k) | ((v >> (31 - z - k)) & mask)
+                    p += z + k + 1
+                } else {
+                    if p >= stop { raise("ended") }
+                    pos := p
+                    z := zeros()
+                    v := k <= 25 ? (z << k) | bits(k) : (((z << (k - 25)) | bits(k - 25)) << 25) | bits(25)
+                    p := pos
+                }
+                out[i] := v & 1 == 1 ? -1 - (v >> 1) : v >> 1
+                i += 1
+            }
+            pos := p
+        }
+        if pos > end { raise("ended") }
+        to += each
+    }
+    return none
+}
+
+# One channel of a block: `count` numbers of `depth` bits into out.
+proc channel(out, count, depth) {
+    if bits(1) == 1 { raise("unknown") }
+    alloc kind := bits(6)
+    alloc wasted := 0                  # lower bits that are always 0
+    if bits(1) == 1 { wasted := zeros() + 1 }
+    depth -= wasted
+    if depth < 1 { raise("broken") }
+    if kind == 0 {
+        alloc v := signed(depth)
+        for i in 0..count { out[i] := v }
+    } elif kind == 1 {
+        if pos + count * depth > end { raise("ended") }
+        for i in 0..count { out[i] := signed(depth) }
+    } elif kind >= 8 and kind <= 12 {
+        fixed(out, count, depth, kind - 8)
+    } elif kind >= 32 {
+        foretold(out, count, depth, kind - 31)
+    } else {
+        raise("unknown")
+    }
+    if wasted > 0 {
+        for i in 0..count { out[i] := out[i] << wasted }
+    }
+    return none
+}
+
+# Foretold by one of five simple rules.
+proc fixed(out, count, depth, order) {
+    if order > count { raise("broken") }
+    for i in 0..order { out[i] := signed(depth) }
+    rest(out, order, count)
+    alloc a := order > 0 ? out[order - 1] : 0
+    alloc b := order > 1 ? out[order - 2] : 0
+    alloc c := order > 2 ? out[order - 3] : 0
+    alloc d := order > 3 ? out[order - 4] : 0
+    if order == 1 {
+        for i in 1..count {
+            a += out[i]
+            out[i] := a
+        }
+    } elif order == 2 {
+        for i in 2..count {
+            alloc v := out[i] + 2 * a - b
+            b := a
+            a := v
+            out[i] := v
+        }
+    } elif order == 3 {
+        for i in 3..count {
+            alloc v := out[i] + 3 * (a - b) + c
+            c := b
+            b := a
+            a := v
+            out[i] := v
+        }
+    } elif order == 4 {
+        for i in 4..count {
+            alloc v := out[i] + 4 * (a + c) - 6 * b - d
+            d := c
+            c := b
+            b := a
+            a := v
+            out[i] := v
+        }
+    }
+    return none
+}
+
+# Foretold as a sum of up to 32 numbers before, each times a factor.
+proc foretold(out, count, depth, order) {
+    if order > count { raise("broken") }
+    for i in 0..order { out[i] := signed(depth) }
+    alloc size := bits(4) + 1
+    if size == 16 { raise("broken") }
+    alloc shift := signed(5)
+    if shift < 0 { raise("broken") }
+    alloc f := [signed(size) for i in 0..order]
+    rest(out, order, count)
+    if order <= 4 {
+        for i in order..count {
+            alloc sum := 0
+            for k in 0..order { sum += f[k] * out[i - 1 - k] }
+            out[i] := out[i] + (sum >> shift)
+        }
+        return none
+    }
+    alloc f0 := f[0]
+    alloc f1 := f[1]
+    alloc f2 := f[2]
+    alloc f3 := f[3]
+    alloc many := (order - 4) // 4
+    alloc over := 4 + 4 * many
+    for i in order..count {
+        alloc sum := f0 * out[i - 1] + f1 * out[i - 2] + f2 * out[i - 3] + f3 * out[i - 4]
+        alloc k := 4
+        loop k < over {
+            sum += f[k] * out[i - 1 - k] + f[k + 1] * out[i - 2 - k] + f[k + 2] * out[i - 3 - k] + f[k + 3] * out[i - 4 - k]
+            k += 4
+        }
+        loop k < order {
+            sum += f[k] * out[i - 1 - k]
+            k += 1
+        }
+        out[i] := out[i] + (sum >> shift)
+    }
+    return none
+}
+
+# --- the file ----------------------------------------------------------------------------------
+
+alloc MOST := 1 << 24                  # bytes of a block
+alloc ENOUGH := 100000000              # bytes and moments that may pass without any sound
+alloc loaded := [0, 0]                 # which song has its piece in `words`, and how many there were
+
+class Song {
+    alloc rate := 0
+    alloc channels := 0                # that come out: one or two
+    alloc total := 0
+    alloc at := 0                      # the moment that read() gives next
+
+    proc init(src) {
+        self.src := src
+        loaded[1] += 1
+        self.number := loaded[1]
+        self.inside := 0               # channels in the file
+        self.depth := 0
+        self.block := 0                # the most moments in a block
+        self.first := 0                # where the blocks begin
+        self.place := 0                # where the next one does
+        self.from := 0                 # which part of the file is in `words`
+        self.held := to_bytes([])
+        self.buffers := []
+        self.need := 0                 # how many bytes a block may have
+        self.tries := 20               # how often more of the file may be held than that, for nothing
+        self.mix := false
+        self.work := 0                 # done since read() gave something
+    }
+
+    # What stands at the front of the file. False when it is no FLAC file.
+    proc begin() {
+        alloc src := self.src
+        alloc p := 0
+        loop true {                    # some have the notes of an MP3 file before it
+            alloc b := src.bytes(p, 10)
+            if length(b) < 10 or b[0] != 0x49 or b[1] != 0x44 or b[2] != 0x33 { break }
+            p += 10 + ((b[6] << 21) | (b[7] << 14) | (b[8] << 7) | b[9])
+        }
+        alloc b := src.bytes(p, 42)
+        if length(b) < 42 or b[0] != 0x66 or b[1] != 0x4C or b[2] != 0x61 or b[3] != 0x43 or b[4] & 127 != 0 { return false }
+        self.block := (b[10] << 8) | b[11]
+        self.rate := (b[18] << 12) | (b[19] << 4) | (b[20] >> 4)
+        self.inside := ((b[20] >> 1) & 7) + 1
+        self.depth := (((b[20] & 1) << 4) | (b[21] >> 4)) + 1
+        self.total := ((b[21] & 15) << 32) | (b[22] << 24) | (b[23] << 16) | (b[24] << 8) | b[25]
+        if self.rate == 0 or self.block < 16 or self.depth < 4 { return false }
+        p += 4
+        loop true {
+            alloc h := src.bytes(p, 4)
+            if length(h) < 4 { return false }
+            p += 4 + ((h[1] << 16) | (h[2] << 8) | h[3])
+            if h[0] >= 128 { break }
+        }
+        self.first := p
+        self.place := p
+        self.channels := self.inside == 1 ? 1 : 2
+        self.buffers := [list_repeat(0, self.block) for i in 0..self.inside]
+        self.need := self.inside * (self.block * (self.depth + 1) // 8 + 160) + 64
+        if self.inside > 2 { self.mix := mix.parts(mix.FLAC[self.inside]) }
+        if self.total == 0 { self.total := self.count() }
+        return true
+    }
+
+    # A head at `at` that belongs to this file, or false.
+    proc head_at(at) {
+        alloc h := head(self.src.bytes(at, 24), 0)
+        return self.fits(h) ? h : false
+    }
+    proc fits(h) {
+        if h == false or h[3] > self.block or (h[5] < 8 ? h[5] + 1 : 2) != self.inside { return false }
+        return (h[4] == 0 or h[4] == self.rate) and (h[6] == 0 or h[6] == self.depth)
+    }
+
+    # The first block at `at` or behind it: [where, its head], or false.
+    proc find(at, until) {
+        loop at < until {
+            alloc b := self.src.bytes(at, 4096)
+            for p in 0..length(b) - 1 {
+                if b[p] == 0xFF and b[p + 1] & 0xFE == 0xF8 {
+                    alloc h := self.head_at(at + p)
+                    if h != false { return [at + p, h] }
+                }
+            }
+            if length(b) < 4096 { return false }
+            at += 4095
+        }
+        return false
+    }
+
+    # The moment at which a block begins.
+    proc moment(h) { return h[1] ? h[2] : h[2] * self.block }
+
+    # How many moments there are, when the front does not say it: the last block
+    # knows.
+    proc count() {
+        alloc size := self.src.size
+        alloc back := 1 << 16
+        loop true {
+            alloc from := size - back < self.first ? self.first : size - back
+            alloc last := false
+            alloc found := self.find(from, size)
+            loop found != false {
+                last := found
+                found := self.find(found[0] + found[1][0], size)
+            }
+            if last != false { return self.moment(last[1]) + last[1][3] }
+            if from == self.first { return 0 }
+            back *= 4
+        }
+    }
+
+    # Read the block at self.place into the buffers. Returns its head, or
+    # false at the end. What cannot be read is silent.
+    proc next_block() {
+        loop true {
+            alloc h := self.head_at(self.place)
+            if h == false {
+                alloc found := self.find(self.place + 1, self.src.size)
+                if found == false { return false }
+                self.place := found[0]
+                h := found[1]
+            }
+            alloc need := self.need
+            loop true {
+                alloc from := self.place - self.from
+                if from < 0 or from + need > length(self.held) and self.from + length(self.held) < self.src.size {
+                    self.from := self.place
+                    self.held := self.src.bytes(self.place, need > PIECE ? need : PIECE)
+                    self.work += length(self.held)
+                    load(self.held)
+                    from := 0
+                } elif loaded[0] != self.number {
+                    load(self.held)
+                }
+                loaded[0] := self.number
+                pos := (from + h[0]) * 8
+                alloc problem := ""
+                try { self.unpack(h) } except e { problem := f"{e}" }
+                if problem == "" {
+                    pos := (pos + 7) // 8 * 8
+                    alloc stop := pos // 8
+                    if stop + 2 <= length(self.held) {
+                        alloc sum := 0
+                        alloc held := self.held
+                        for i in from..stop { sum := ((sum << 8) & 0xFFFF) ^ CRC16[(sum >> 8) ^ held[i]] }
+                        self.place += stop + 2 - from
+                        if sum != (held[stop] << 8) | held[stop + 1] { self.silence(h[3]) }
+                        return h
+                    }
+                }
+                if self.from + length(self.held) >= self.src.size or str_find(problem, "ended") < 0 and problem != "" { break }
+                # It is longer than blocks should be.
+                need *= 4
+                if need > MOST or self.tries == 0 {
+                    if self.tries > 0 { self.tries -= 1 }
+                    break
+                }
+            }
+            # No sense in it: go on behind its head. How long the music is stays
+            # the same, because the next one knows its place.
+            self.place += h[0]
+            self.silence(h[3])
+            return h
+        }
+    }
+
+    proc silence(count) {
+        for b in self.buffers {
+            for i in 0..count { b[i] := 0 }
+        }
+        return none
+    }
+
+    proc unpack(h) {
+        alloc way := h[5]
+        alloc count := h[3]
+        for c in 0..self.inside {
+            # a difference needs one bit more
+            alloc more := (way == 8 or way == 10) and c == 1 or way == 9 and c == 0 ? 1 : 0
+            channel(self.buffers[c], count, self.depth + more)
+        }
+        if way < 8 { return none }
+        alloc [x, y] := self.buffers
+        if way == 8 {
+            for i in 0..count { y[i] := x[i] - y[i] }
+        } elif way == 9 {
+            for i in 0..count { x[i] := x[i] + y[i] }
+        } else {
+            for i in 0..count {
+                alloc side := y[i]
+                alloc sum := (x[i] << 1) | (side & 1)
+                x[i] := (sum + side) >> 1
+                y[i] := (sum - side) >> 1
+            }
+        }
+        return none
+    }
+
+    # The next piece of sound; [] when there is no more.
+    proc read() {
+        loop self.at < self.total {
+            alloc h := self.next_block()
+            alloc count := h == false ? 0 : h[3]
+            self.work += count
+            # A file can be made so that blocks for moments gone by follow each
+            # other for hours.
+            if h == false or self.work > ENOUGH {
+                self.at := self.total
+                return []
+            }
+            alloc from := self.moment(h)
+            alloc skip := 0
+            if from < self.at { skip := self.at - from }
+            if skip >= count { continue }
+            alloc quiet := from > self.at ? from - self.at : 0
+            # A gap: something is missing. The music stays in time.
+            if quiet > 10 * self.rate { quiet := 0 }
+            if from + count > self.total and from < self.total { count := self.total - from }
+            alloc pcm := self.out(skip, count)
+            if quiet > 0 { pcm := list_repeat(0, quiet * self.channels) + pcm }
+            self.at := from + count
+            self.work := 0
+            return pcm
+        }
+        return []
+    }
+
+    # Moments of the buffers as numbers of 16 bits.
+    proc out(from, to) {
+        alloc n := self.inside
+        alloc less := self.depth > 16 ? self.depth - 16 : 0
+        alloc more := self.depth < 16 ? 16 - self.depth : 0
+        alloc pcm := list_repeat(0, (to - from) * n)
+        for c in 0..n {
+            alloc b := self.buffers[c]
+            alloc o := c
+            if less == 0 and more == 0 {
+                for i in from..to {
+                    pcm[o] := b[i]
+                    o += n
+                }
+            } else {
+                for i in from..to {
+                    pcm[o] := (b[i] >> less) << more
+                    o += n
+                }
+            }
+        }
+        return n > 2 ? mix.down(pcm, n, self.mix) : pcm
+    }
+
+    # Go to a moment: halve the part of the file that it can be in until what is
+    # left is short, then read on from there.
+    proc seek(moment) {
+        if moment > self.total { moment := self.total }
+        if moment < 0 { moment := 0 }
+        alloc low := self.first        # a block that begins at or before it is here
+        alloc high := self.src.size
+        loop high - low > 2 * self.need + 4096 {
+            alloc middle := (low + high) // 2
+            alloc found := self.find(middle, high)
+            if found == false or self.moment(found[1]) > moment {
+                high := middle
+            } else {
+                low := found[0]
+            }
+        }
+        self.place := low
+        self.at := moment
+        self.work := 0
+        return none
+    }
+}
+
+# The song in a file, or false when it is none.
+proc open(src) {
+    alloc song := Song(src)
+    return song.begin() ? song : false
+}

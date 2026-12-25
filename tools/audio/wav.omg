@@ -1,0 +1,247 @@
+;;;omg
+
+# tools/audio/wav.omg
+#
+# Reads WAV files and AIFF files, which hold the numbers of the sound as they
+# are, or nearly.
+#
+#     import "source.omg" as source
+#     import "wav.omg" as wav
+#     alloc song := wav.open(source.File("bell.wav"))     # false: neither of them
+#
+# The song has rate, channels, total, read() and seek() as in mp3.omg. Read
+# are whole numbers of 8 to 64 bits, floating point numbers of 32 and 64, and
+# the two ways of telephones to put 13 bits into 8. The loudspeakers get 16
+# bits. More than two channels are mixed down.
+#
+# Not read: ADPCM and other ways to make the file smaller.
+
+import "mix.omg" as mix
+
+# How many moments read() gives at once.
+alloc PIECE := 4096
+
+proc low16(b, p) { return b[p] | (b[p + 1] << 8) }
+proc low32(b, p) { return low16(b, p) | (low16(b, p + 2) << 16) }
+proc high16(b, p) { return (b[p] << 8) | b[p + 1] }
+proc high32(b, p) { return (high16(b, p) << 16) | high16(b, p + 2) }
+proc name(b, p) { return bytes_to_string(to_bytes([v > 31 and v < 127 ? v : 63 for v in b[p:p + 4]])) }
+
+# What a byte of the two telephone systems means.
+proc u_law() {
+    alloc out := []
+    for i in 0..256 {
+        alloc v := ~i & 255
+        alloc size := (((v & 15) << 3) + 132 << ((v >> 4) & 7)) - 132
+        append(out, v >= 128 ? 0 - size : size)
+    }
+    return out
+}
+proc a_law() {
+    alloc out := []
+    for i in 0..256 {
+        alloc v := i ^ 0x55
+        alloc step := (v >> 4) & 7
+        alloc size := ((v & 15) << 4) + 8
+        if step > 0 { size := size + 256 << (step - 1) }
+        append(out, v >= 128 ? size : 0 - size)
+    }
+    return out
+}
+alloc LAWS := {u: u_law(), a: a_law()}
+
+# A floating point number from its bits, as 16 bits.
+proc real(v, long) {
+    alloc sign := long ? v >> 63 : v >> 31
+    alloc power := long ? ((v >> 52) & 2047) - 1023 : ((v >> 23) & 255) - 127
+    alloc part := long ? ((v & ((1 << 52) - 1)) | (1 << 52)) : ((v & ((1 << 23) - 1)) | (1 << 23)) << 29
+    # `part` has 53 bits; what is wanted is part * 2 ^ (power - 52 + 15), rounded
+    alloc less := 37 - power
+    alloc out := 0
+    if less <= 37 {
+        out := 32767 + (sign != 0 ? 1 : 0)
+        if power == 1024 or not long and power == 128 { out := 0 }       # it is no number
+    } elif less < 60 {
+        out := (part + (1 << (less - 1))) >> less
+    }
+    if out > 32767 and sign == 0 { out := 32767 }
+    return sign != 0 ? 0 - out : out
+}
+
+class Song {
+    alloc rate := 0
+    alloc channels := 0
+    alloc total := 0
+    alloc at := 0
+
+    proc init(src) {
+        self.src := src
+        self.inside := 0               # channels in the file
+        self.bytes := 0                # of one number
+        self.kind := ""                # "whole", "byte" (128 is nothing), "real", "u", "a"
+        self.back := false             # the upper byte comes first
+        self.first := 0                # where the numbers begin
+        self.mix := false
+    }
+
+    proc begin() {
+        alloc b := self.src.bytes(0, 12)
+        if length(b) < 12 { return false }
+        alloc front := name(b, 0)
+        alloc kind := name(b, 8)
+        alloc fine := false
+        if (front == "RIFF" or front == "RF64" or front == "BW64") and kind == "WAVE" { fine := self.wave() }
+        if front == "FORM" and (kind == "AIFF" or kind == "AIFC") { fine := self.aiff(kind == "AIFC") }
+        if not fine or self.rate < 1 or self.rate > 1000000 or self.inside < 1 or self.inside > 8 or self.total < 0 { return false }
+        self.channels := self.inside == 1 ? 1 : 2
+        if self.inside > 2 { self.mix := mix.parts(mix.FLAC[self.inside]) }
+        return true
+    }
+
+    # The parts of the file: calls see(name, where, size) for each until it
+    # says that this is enough.
+    proc parts(back, see) {
+        alloc p := 12
+        loop p + 8 <= self.src.size {
+            alloc b := self.src.bytes(p, 8)
+            alloc size := back ? high32(b, 4) : low32(b, 4)
+            if see(name(b, 0), p + 8, size) { return none }
+            p += 8 + size + (size & 1)
+        }
+        return none
+    }
+
+    # The numbers are from `at` on, `size` bytes, or up to the end of the file.
+    proc numbers(at, size) {
+        self.first := at
+        if size > self.src.size - at or size == 0xFFFFFFFF { size := self.src.size - at }
+        alloc each := self.bytes * self.inside
+        self.total := each > 0 ? size // each : 0
+        return none
+    }
+
+    proc wave() {
+        alloc src := self.src
+        alloc known := [false, 0]
+        self.parts(false, proc(name, at, size) {
+            if name == "ds64" {
+                alloc b := src.bytes(at, 16)
+                if length(b) == 16 { known[1] := low32(b, 8) | (low32(b, 12) << 32) }
+            } elif name == "fmt " {
+                alloc b := src.bytes(at, size < 40 ? size : 40)
+                if length(b) < 16 { return true }
+                alloc way := low16(b, 0)
+                if way == 0xFFFE and length(b) >= 26 { way := low16(b, 24) }
+                alloc depth := low16(b, 14)
+                self.inside := low16(b, 2)
+                self.rate := low32(b, 4)
+                self.bytes := (depth + 7) // 8
+                if way == 1 and depth > 0 and depth <= 64 {
+                    self.kind := depth <= 8 ? "byte" : "whole"
+                } elif way == 3 and (depth == 32 or depth == 64) {
+                    self.kind := "real"
+                } elif (way == 6 or way == 7) and depth == 8 {
+                    self.kind := way == 6 ? "a" : "u"
+                } else {
+                    return true
+                }
+                known[0] := true
+            } elif name == "data" {
+                if known[0] { self.numbers(at, size == 0xFFFFFFFF and known[1] > 0 ? known[1] : size) }
+                return true
+            }
+            return false
+        })
+        return self.first > 0
+    }
+
+    proc aiff(more) {
+        alloc src := self.src
+        alloc found := [0, 0, false]
+        self.back := true
+        self.parts(true, proc(name_, at, size) {
+            if name_ == "COMM" {
+                alloc b := src.bytes(at, 22)
+                if length(b) < 18 { return true }
+                self.inside := high16(b, 0)
+                alloc depth := high16(b, 6)
+                # the rate is a floating point number of 80 bits
+                alloc power := (high16(b, 8) & 0x7FFF) - 16383
+                self.rate := power >= 0 and power < 31 ? high32(b, 10) >> (31 - power) : 0
+                self.bytes := (depth + 7) // 8
+                self.kind := "whole"
+                alloc way := more and length(b) == 22 ? name(b, 18) : "NONE"
+                if way == "sowt" {
+                    self.back := false
+                } elif way == "fl32" or way == "FL32" or way == "fl64" or way == "FL64" {
+                    self.kind := "real"
+                    self.bytes := way[2:] == "32" ? 4 : 8
+                } elif way == "ulaw" or way == "ULAW" or way == "alaw" or way == "ALAW" {
+                    self.kind := way[0] == "u" or way[0] == "U" ? "u" : "a"
+                    self.bytes := 1
+                } elif way != "NONE" and way != "twos" {
+                    return true
+                }
+                found[2] := depth > 0 and depth <= 64
+            } elif name_ == "SSND" {
+                found[0] := at
+                found[1] := size
+            }
+            return found[0] > 0 and found[2]
+        })
+        if found[0] == 0 or not found[2] { return false }
+        alloc b := src.bytes(found[0], 4)
+        alloc skip := length(b) == 4 ? high32(b, 0) : 0
+        self.numbers(found[0] + 8 + skip, found[1] - 8 - skip)
+        return true
+    }
+
+    proc read() {
+        alloc count := self.total - self.at
+        if count > PIECE { count := PIECE }
+        if count <= 0 { return [] }
+        alloc each := self.bytes
+        alloc n := count * self.inside
+        alloc b := self.src.bytes(self.first + self.at * self.inside * each, n * each)
+        n := length(b) // (each * self.inside) * self.inside
+        self.at += count
+        if n == 0 { return [] }
+        alloc out := list_repeat(0, n)
+        alloc kind := self.kind
+        if kind == "byte" {
+            for i in 0..n { out[i] := (b[i] - 128) << 8 }
+        } elif kind == "u" or kind == "a" {
+            alloc law := LAWS[kind]
+            for i in 0..n { out[i] := law[b[i]] }
+        } elif kind == "whole" {
+            # the two upper bytes
+            alloc p := self.back ? 0 : each - 1
+            alloc q := each == 1 ? p : self.back ? 1 : each - 2
+            alloc low := each == 1 ? 0 : 255
+            for i in 0..n {
+                alloc v := (b[p] << 8) | (b[q] & low)
+                out[i] := v >= 32768 ? v - 65536 : v
+                p += each
+                q += each
+            }
+        } else {
+            for i in 0..n {
+                alloc v := 0
+                for k in 0..each { v := (v << 8) | b[i * each + (self.back ? k : each - 1 - k)] }
+                out[i] := real(v, each == 8)
+            }
+        }
+        return self.inside > 2 ? mix.down(out, self.inside, self.mix) : out
+    }
+
+    proc seek(moment) {
+        self.at := moment < 0 ? 0 : moment > self.total ? self.total : moment
+        return none
+    }
+}
+
+# The song in a file, or false when it is none of these.
+proc open(src) {
+    alloc song := Song(src)
+    return song.begin() ? song : false
+}
