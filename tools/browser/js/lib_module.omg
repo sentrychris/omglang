@@ -1,0 +1,551 @@
+;;;omg
+
+# tools/browser/js/lib_module.omg
+#
+# Modules: files of JavaScript that name others, take names from them
+# and give some. This file knows how they fit together and in which
+# order they run. Where one is found is for the embedder to say:
+#
+#     alloc m := module.read(bytes, ["http://a/main.js", "http://a/main.js"], 1, about)
+#     for [which, type] in module.requests(m) { ... read those as well ... }
+#     module.set_needs(m, [their numbers])
+#     module.link(m)
+#     alloc promise := module.evaluate(m)
+#
+# read() and link() raise what a script would be given. A module is
+# known by its number: modules may need each other in a circle, and
+# values that refer to each other in a ring are never freed.
+#
+# The variables of a module are in one environment record. It is there
+# from the start, so that a name taken from another module is a "cell",
+# [the record of that module, slot], in the code itself (see module()
+# in compile.omg), and a module that needs one which needs it back can
+# at least call the functions declared there.
+
+import "core.omg" as c
+import "parse.omg" as parse
+import "compile.omg" as compile
+import "lib_promise.omg" as promise
+import "../../../std/list.omg" as list
+
+alloc X := c.exports()
+alloc H := X["H"]
+alloc new_obj := X["new_obj"]
+alloc define_hidden := X["define_hidden"]
+alloc throw_syntax := X["throw_syntax"]
+alloc throw_val := X["throw_val"]
+alloc call := X["call"]
+alloc caught := X["caught"]
+alloc set_place := X["set_place"]
+alloc throw_again := X["throw_again"]
+alloc closure_in := X["closure_in"]
+alloc new_record := X["new_record"]
+
+alloc U := none
+
+# What becomes of a module.
+alloc FRESH := 0               # read
+alloc LINKED := 1              # its names lead somewhere
+alloc BUSY := 2                # its turn is now, or that of one it needs
+alloc WAITING := 3             # it, or one it needs, waits for something
+alloc OVER := 4                # it has run, or it cannot
+
+# Every module of the page, by its number:
+#
+#   name      the text's
+#   requests  what it names: [which, type]
+#   needs     their numbers, in the same order
+#   takes     [number of the request, name there or "*", cell, line]
+#   gives     name -> cell
+#   passes    name -> [number of the request, name there or "*", line]
+#   stars     the requests of which it hands on everything
+#   record    its variables
+#   first, rest   its two parts (see compile.omg), functions once it is linked
+#   waits     has it an await of its own?
+#   meta      the cell of import.meta, `about` the object in it
+#   space     the object with all that it gives, or 0
+#   state     one of the above
+#   place, low    its number in the walk through those it needs, and the lowest
+#             that can be got to from it: equal in the first of a circle
+#   head      the first module of the circle it is in
+#   order     its turn among those that wait, 0 for none
+#   pending   how many of those it needs have still to finish
+#   parents   those that need it and wait for it
+#   error     [what it threw], or false
+#   promise   of evaluate(), or 0
+alloc all := []
+alloc turns := 0
+
+proc setup() {
+    all := []
+    turns := 0
+}
+
+proc gc_roots() {
+    alloc out := []
+    for m in all {
+        c.gc_env(m.record)
+        append(out, [m.about, m.space, m.error, m.promise, m.first, m.rest])
+    }
+    return out
+}
+
+proc add(m) {
+    append(all, m)
+    return length(all) - 1
+}
+
+proc blank(name) {
+    return {
+        name: name, requests: [], needs: [], takes: [], gives: {}, passes: {}, stars: [], record: false,
+        first: 0, rest: 0, waits: false, meta: false, about: 0, space: 0, state: FRESH, place: 0, low: 0,
+        head: 0, order: 0, pending: 0, parents: [], error: false, promise: 0
+    }
+}
+
+# --- reading --------------------------------------------------------------------------
+
+# The module in `bytes`, which is called `name` and begins on line `line`
+# of that (see run_from() in engine.omg for the two names). `about` is its
+# import.meta.
+proc read(bytes, name, line, about) {
+    alloc tree := parse.module(bytes, line)
+    alloc code := compile.module(tree, name)
+    alloc m := blank(name[0])
+    m.requests := tree.requests
+    m.record := code.record
+    m.stars := tree.stars
+    m.waits := tree.waits
+    m.meta := code.meta
+    m.about := about
+    m.first := code.first
+    m.rest := code.rest
+    alloc taken := {}
+    for i, [which, there, here, line] in tree.takes {
+        append(m.takes, [which, there, code.cells[i], line])
+        taken[here] := i
+    }
+    alloc given := {}
+    for [there, which, name2, line] in tree.passes {
+        once(given, there)
+        m.passes[there] := [which, name2, line]
+    }
+    for name3 in compile.shown(tree) {
+        once(given, name3)
+        m.gives[name3] := [m.record, code.slots[name3]]
+    }
+    for [there, here, line] in tree.gives {
+        once(given, there)
+        if has_key(taken, here) {
+            # taken from another one and handed on
+            alloc t := m.takes[taken[here]]
+            m.passes[there] := [t[0], t[1], line]
+        } elif has_key(code.slots, here) {
+            m.gives[there] := [m.record, code.slots[here]]
+        } else {
+            raise(f"SyntaxError: Export '{here}' is not defined in module")
+        }
+    }
+    return add(m)
+}
+
+proc once(given, name) {
+    if has_key(given, name) {
+        raise(f"SyntaxError: Duplicate export of '{name}'")
+    }
+    given[name] := 1
+}
+
+# A module that is no JavaScript: it gives `value`, as its default.
+proc made(name, value) {
+    alloc m := blank(name)
+    m.record := new_record(1)
+    m.record[1] := value
+    m.gives["default"] := [m.record, 1]
+    return add(m)
+}
+
+proc requests(no) { return all[no].requests }
+
+proc set_needs(no, needs) { all[no].needs := needs }
+
+proc name_of(no) { return all[no].name }
+
+# --- linking --------------------------------------------------------------------------
+
+# Where the name that module `no` gives is really kept: [module, cell], or
+# [module, true] for all that this one gives; false when there is none, and
+# none when there are two. `seen` is {} at first; it has "" at the end when
+# the way led in a circle, not counting what `export *` has tried.
+proc find(no, name, seen) {
+    alloc key := f"{no} {name}"
+    if has_key(seen, key) {
+        seen[""] := 1
+        return false
+    }
+    seen[key] := 1
+    alloc m := all[no]
+    if has_key(m.gives, name) {
+        return [no, m.gives[name]]
+    }
+    if has_key(m.passes, name) {
+        alloc [which, there, _] := m.passes[name]
+        return there == "*" ? [m.needs[which], true] : find(m.needs[which], there, seen)
+    }
+    if name == "default" {
+        return false
+    }
+    alloc found := false
+    for which in m.stars {
+        alloc got := find(m.needs[which], name, seen)
+        if has_key(seen, "") {
+            dict_delete(seen, "")
+        }
+        if got == none {
+            return none
+        }
+        if got == false {
+            continue
+        }
+        if found != false and not is_same(found, got) {
+            return none
+        }
+        found := got
+    }
+    return found
+}
+
+proc is_same(a, b) {
+    if a[0] != b[0] or type_of(a[1]) != type_of(b[1]) {
+        return false
+    }
+    return type_of(a[1]) == 1 or a[1][1] == b[1][1]
+}
+
+# The cell of what `name` is in the module that request number `which` of `m`
+# leads to, or a SyntaxError.
+proc cell_of(m, which, name) {
+    alloc no := m.needs[which]
+    if name == "*" {
+        return [[false, space(no), 0.0], 1]
+    }
+    alloc seen := {}
+    alloc got := find(no, name, seen)
+    alloc called := m.requests[which][0]
+    if got == false and has_key(seen, "") {
+        throw_syntax(f"Detected cycle while resolving name '{name}' in '{called}'")
+    }
+    if got == false {
+        throw_syntax(f"The requested module '{called}' does not provide an export named '{name}'")
+    }
+    if got == none {
+        alloc [one, other] := rivals(no, name)
+        throw_syntax(f"The requested module '{one}' contains conflicting star exports for name '{name}' with the previous requested module '{other}'")
+    }
+    return got[1] == true ? [[false, space(got[0]), 0.0], 1] : got[1]
+}
+
+# The two modules of which `no` hands on everything and which both have `name`.
+proc rivals(no, name) {
+    alloc m := all[no]
+    if has_key(m.passes, name) {
+        return rivals(m.needs[m.passes[name][0]], m.passes[name][1])
+    }
+    alloc first := false
+    for which in m.stars {
+        alloc got := find(m.needs[which], name, {})
+        if got == none {
+            return rivals(m.needs[which], name)
+        }
+        if got != false {
+            if first != false {
+                return [m.requests[which][0], first]
+            }
+            first := m.requests[which][0]
+        }
+    }
+    return [m.name, m.name]
+}
+
+# The names a module gives, those it hands on included.
+proc names_of(no, seen) {
+    if has_key(seen, no) {
+        return {}
+    }
+    seen[no] := 1
+    alloc m := all[no]
+    alloc out := {}
+    for name in m.gives {
+        out[name] := 1
+    }
+    for name2 in m.passes {
+        out[name2] := 1
+    }
+    for which in m.stars {
+        for name3 in names_of(m.needs[which], seen) {
+            if name3 != "default" {
+                out[name3] := 1
+            }
+        }
+    }
+    return out
+}
+
+# The object with all that a module gives.
+proc space(no) {
+    alloc m := all[no]
+    if m.space != 0 {
+        return m.space
+    }
+    m.space := new_obj(21, 0)
+    alloc cells := {}
+    for name in list.sort([name for name in names_of(no, {})]) {
+        alloc got := find(no, name, {})
+        if got != false and got != none {
+            cells[name] := got[1] == true ? [[false, space(got[0]), 0.0], 1] : got[1]
+        }
+    }
+    H[m.space][3] := cells
+    define_hidden(m.space, "@@toStringTag", "Module")
+    H[m.space][4] := H[m.space][4] | 8
+    return m.space
+}
+
+# Have the names that module `no`, and all it needs, take from others lead
+# to where they are, and make the functions they declare.
+proc link(no) {
+    alloc todo := []
+    gather(no, {}, todo)
+    for i in todo {
+        alloc m := all[i]
+        alloc line := 0
+        try {
+            for [which2, there2, cell, line2] in m.takes {
+                line := line2
+                alloc to := cell_of(m, which2, there2)
+                cell[0] := to[0]
+                cell[1] := to[1]
+            }
+            for _, [which, there, line3] in m.passes {
+                line := line3
+                cell_of(m, which, there)
+            }
+        } except e {
+            set_place(caught(e), m.name, line)
+            throw_again()
+        }
+    }
+    for i2 in todo {
+        alloc m2 := all[i2]
+        m2.state := LINKED
+        if m2.first != 0 {
+            m2.meta[0] := [false, m2.about, 0.0]
+            m2.meta[1] := 1
+            m2.first := closure_in(m2.first, m2.record)
+            m2.rest := closure_in(m2.rest, m2.record)
+            call(m2.first, U, [])
+        }
+    }
+}
+
+# Those that are not linked yet, each after the ones it needs.
+proc gather(no, seen, out) {
+    if has_key(seen, no) or all[no].state != FRESH {
+        return false
+    }
+    seen[no] := 1
+    for need in all[no].needs {
+        gather(need, seen, out)
+    }
+    append(out, no)
+    return true
+}
+
+# --- running --------------------------------------------------------------------------
+#
+# Each module runs once, after those it needs. What makes it long is
+# `await` outside of functions: the modules that need such a one wait
+# for it, the others go on. The order is the standard's.
+
+# Run a module and what it needs. Gives a promise, broken with what one of
+# them threw.
+proc evaluate(no) {
+    if all[no].state == WAITING or all[no].state == OVER {
+        no := all[no].head
+    }
+    alloc m := all[no]
+    if m.promise != 0 {
+        return m.promise
+    }
+    m.promise := promise.new_promise()
+    alloc stack := []
+    alloc wrong := visit(no, stack, 0)[1]
+    if wrong != false {
+        for i in stack {
+            all[i].state := OVER
+            all[i].error := wrong
+        }
+        # what cannot run is a circle of its own
+        for i2 in stack {
+            all[i2].head := i2
+        }
+        promise.settle(m.promise, false, wrong[0])
+    } elif m.state == OVER {
+        promise.settle(m.promise, true, U)
+    }
+    return m.promise
+}
+
+# Module `no` and what it needs; `stack` has those whose circle is not known
+# to be complete. Gives [the next number for `place`, [an error] or false].
+proc visit(no, stack, next) {
+    alloc m := all[no]
+    if m.state != LINKED {
+        return [next, m.state == BUSY ? false : m.error]
+    }
+    m.state := BUSY
+    m.place := next
+    m.low := next
+    m.pending := 0
+    next += 1
+    append(stack, no)
+    for need in m.needs {
+        alloc [after, wrong] := visit(need, stack, next)
+        if wrong != false {
+            return [after, wrong]
+        }
+        next := after
+        alloc n := all[need]
+        if n.state == BUSY {
+            m.low := n.low < m.low ? n.low : m.low
+        } else {
+            need := n.head
+            n := all[need]
+            if n.error != false {
+                return [next, n.error]
+            }
+        }
+        if n.state != OVER and n.order > 0 {
+            m.pending += 1
+            append(n.parents, no)
+        }
+    }
+    if m.pending > 0 or m.waits {
+        turns += 1
+        m.order := turns
+        if m.pending == 0 {
+            run_waiting(no)
+        }
+    } else {
+        alloc failed := run(m)
+        if failed != false {
+            return [next, failed]
+        }
+    }
+    if m.low == m.place {
+        loop true {
+            alloc last := list_pop(stack)
+            all[last].state := all[last].order > 0 ? WAITING : OVER
+            all[last].head := no
+            if last == no {
+                break
+            }
+        }
+    }
+    return [next, false]
+}
+
+# Run the statements of a module without an await. [what it threw] or false.
+proc run(m) {
+    if m.rest == 0 {
+        return false
+    }
+    try {
+        call(m.rest, U, [])
+    } except e {
+        return [caught(e)]
+    }
+    return false
+}
+
+# The same for one that has an await.
+proc run_waiting(no) {
+    promise.then_native(call(all[no].rest, U, []), has_ended, no)
+}
+
+proc has_ended(ok, value, no) {
+    if ok {
+        finish(no)
+    } else {
+        fail(no, [value])
+    }
+}
+
+# Those that only waited for module `no`, or for one of these.
+proc freed(no, out) {
+    for p in all[no].parents {
+        if p in out or all[all[p].head].error != false {
+            continue
+        }
+        all[p].pending -= 1
+        if all[p].pending == 0 {
+            append(out, p)
+            if not all[p].waits {
+                freed(p, out)
+            }
+        }
+    }
+    return out
+}
+
+proc close(m) {
+    m.state := OVER
+    m.order := 0
+    if m.promise != 0 {
+        if m.error == false {
+            promise.settle(m.promise, true, U)
+        } else {
+            promise.settle(m.promise, false, m.error[0])
+        }
+    }
+}
+
+# Module `no` has waited long enough.
+proc finish(no) {
+    if all[no].state == OVER {
+        return false
+    }
+    close(all[no])
+    for p in list.sort_by(freed(no, []), by_order) {
+        alloc m := all[p]
+        if m.state == OVER {
+            continue
+        }
+        if m.waits {
+            run_waiting(p)
+            continue
+        }
+        alloc failed := run(m)
+        if failed != false {
+            fail(p, failed)
+        } else {
+            close(m)
+        }
+    }
+    return true
+}
+
+proc by_order(a, b) { return all[a].order - all[b].order }
+
+proc fail(no, error) {
+    alloc m := all[no]
+    if m.state == OVER {
+        return false
+    }
+    m.error := error
+    close(m)
+    for p in m.parents {
+        fail(p, error)
+    }
+    return true
+}

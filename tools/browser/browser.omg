@@ -800,6 +800,20 @@ proc ask_for(kind, node) {
     return w
 }
 
+# What a page needs: from a server, or something that its own scripts have
+# made (URL.createObjectURL).
+proc fetch(address, w) {
+    if not u.starts_with(address, "blob:") {
+        return net.fetch(address, w)
+    }
+    alloc blob := dom.blob_at(url.without_frag(address))
+    alloc may := w.may
+    if blob == none or (may != false and not may(url.parse(address), false)) {
+        return {status: 0, error: blob == none ? "there is no such thing" : net.NOT_ALLOWED, headers: {}, body: to_bytes([]), url: address, type: "error"}
+    }
+    return {status: 200, error: "", headers: {"content-type": blob[1]}, body: blob[0], url: address, type: "basic"}
+}
+
 # The same request once more, for going back and for loading again: who
 # asked first still does, so that a page cannot have the user repeat what
 # was held against it.
@@ -831,36 +845,37 @@ proc load_sheet(address, media, depth, w, layer) {
         return false
     }
     sheet_count += 1
+    alloc had := have_sheet(address, w)
+    return had != false and add_sheet(had[0], had[1], media, depth, had[2], layer)
+}
+
+# A sheet as [bytes, where it is from, what others may hear of that], or
+# false. Scripts change pages, and then it is asked for again.
+proc have_sheet(address, w) {
     alloc key := sheet_key(address, w)
     if has_key(sheet_cache, key) {
-        # asked for again because a script changed the page
-        alloc had := sheet_cache[key]
-        if had != false {
-            add_sheet(had[0], had[1], media, depth, had[2], layer)
-        }
-        return had != false
+        return sheet_cache[key]
     }
     set_status(f"Loading {address}")
     tick()
-    alloc r := net.fetch(address, w)
-    if r.status == 200 and not is_sheet(r) {
-        r := {status: 415, error: "", body: to_bytes([])}
-    }
-    if r.status != 200 or length(r.body) == 0 {
+    alloc r := fetch(address, w)
+    if r.status < 200 or r.status >= 300 {
         if r.error != "stopped" {
             sheet_cache[key] := false
         }
         return false
     }
     alloc policy := has_key(r.headers, "referrer-policy") ? site.policy(r.headers["referrer-policy"], site.USUAL) : site.USUAL
-    sheet_cache[key] := [r.body, r.url, policy]
-    add_sheet(r.body, r.url, media, depth, policy, layer)
-    return true
+    # what calls itself something else has come, but does not count
+    sheet_cache[key] := [is_sheet(r) ? r.body : to_bytes([]), r.url, policy]
+    return sheet_cache[key]
 }
 
 # `policy` is what others may hear of the address of the sheet when it asks
-# for more; false for one that stands in the page itself.
+# for more; false for one that stands in the page itself. Gives whether all
+# that it asks for has come.
 proc add_sheet(bytes, address, media, depth, policy, layer) {
+    alloc all := true
     for imp in css.imports_of(bytes) {
         if imp[0] == "" {
             css.name_layers(layer == false ? 0 : css.layer_in(0, layer), imp[1])
@@ -884,12 +899,12 @@ proc add_sheet(bytes, address, media, depth, policy, layer) {
                 w.source := url.parse(address)
                 w.policy := policy
             }
-            load_sheet(where, m, depth + 1, w, into)
+            all := load_sheet(where, m, depth + 1, w, into) and all
         }
     }
     css.set_base(address)
     css.add_sheet(bytes, 1, media, layer)
-    return true
+    return all
 }
 
 proc load_styles() {
@@ -919,15 +934,19 @@ proc load_styles() {
                 # (sheet.insertRule): its rules are the sheet now
                 text := u.join(node.rules, "\n")
             }
-            if may_style(node) {
-                add_sheet(string_bytes(text), base_url, media, 0, false, false)
-            }
+            node.sheet := may_style(node) and add_sheet(string_bytes(text), base_url, media, 0, false, false)
         } else {
             alloc where := url.resolve(base_url, node.attrs["href"])
-            if where != "" {
-                load_sheet(where, media, 0, ask_for("style", node), false)
+            node.sheet := false
+            if where != "" and "stylesheet" in u.words(u.lower(node.attrs["rel"])) {
+                node.sheet := load_sheet(where, media, 0, ask_for("style", node), false)
+            } elif where != "" {
+                node.sheet := have_sheet(where, ask_for("style", node)) != false
             }
         }
+    }
+    if js_on {
+        dom.tell_links(false)
     }
     css.set_base(base_url)
     unstyled := halt
@@ -944,6 +963,8 @@ proc may_style(node) {
     return node.judged[1]
 }
 
+# The elements with sheets for the page, and those that only have them
+# fetched (rel=preload): scripts often make the one into the other then.
 proc collect_styles(node, out) {
     for k in node.kids {
         if k.t != 1 {
@@ -951,13 +972,10 @@ proc collect_styles(node, out) {
         }
         if k.tag == "style" {
             append(out, k)
-        } elif k.tag == "link" and has_key(k.attrs, "href") and has_key(k.attrs, "rel") {
-            alloc rel := " " + u.lower(k.attrs["rel"]) + " "
-            alloc sheet := u.contains(rel, " stylesheet ") and u.contains(rel, " alternate ") == false
-            if u.contains(rel, " preload ") and has_key(k.attrs, "as") and u.lower(k.attrs["as"]) == "style" {
-                sheet := true
-            }
-            if sheet {
+        } elif k.tag == "link" and has_key(k.attrs, "href") and has_key(k.attrs, "rel") and u.trim(k.attrs["href"]) != "" {
+            alloc rel := u.words(u.lower(k.attrs["rel"]))
+            alloc sheet := "stylesheet" in rel and not ("alternate" in rel) and not has_key(k.attrs, "disabled")
+            if sheet or ("preload" in rel and has_key(k.attrs, "as") and u.lower(k.attrs["as"]) == "style") {
                 append(out, k)
             }
         } else {
@@ -1003,7 +1021,7 @@ proc get_picture(where, w) {
     }
     alloc im := false
     alloc t0 := time_ms()
-    alloc r := net.fetch(where, w)
+    alloc r := fetch(where, w)
     alloc t1 := time_ms()
     if r.status == 200 and length(r.body) > 0 {
         im := pics.decode(r.body)
@@ -1577,6 +1595,9 @@ proc complete(again, scroll_to) {
         clamp_scroll()
     }
     whole := pending == false
+    if js_on {
+        js_hold_load()
+    }
     if js_on and not halt and pending == false {
         in_script += 1
         dom.finish_load()
@@ -3780,6 +3801,17 @@ proc js_pump() {
     return did
 }
 
+# Do what the page's `load` has to wait for, but not for ever.
+proc js_hold_load() {
+    alloc t0 := time_ms()
+    loop not js_stopped() and dom.holds_load() and time_ms() - t0 < 30_000 {
+        in_script += 1
+        dom.pump()
+        in_script -= 1
+        js_refresh()
+    }
+}
+
 # The nodes this file holds on to, which must stay known to the page
 # although no script may reach them.
 proc js_held() {
@@ -3942,7 +3974,7 @@ proc js_fetch(kind, where, node, more) {
     for name, value in more {
         w[name] := value
     }
-    alloc r := net.fetch(where, w)
+    alloc r := fetch(where, w)
     if busy == false {
         set_status("")
     }

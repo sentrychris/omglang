@@ -241,8 +241,9 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
 | `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
-| `dom.omg` | 8,230 | The page as scripts know it: `document`, elements, events, timers, requests. |
-| `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
+| `dom.omg` | 8,680 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
+| `js/` | 20,300 | The JavaScript engine, thirteen files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
 
 A page goes through them in this order:
@@ -801,8 +802,8 @@ browser's own stack. Generators and `async` functions are frames that
 can be set aside and taken up again. An exception is an OMG error
 that `exec`'s caller catches and hands to the nearest `try`.
 
-What the language has: ES2017 but for modules, and most of what came
-after, among it classes with fields and `super`, destructuring,
+What the language has: ES2017 and most of what came after, among it
+modules with `import()`, `import.meta` and `await` outside of functions, classes with fields and `super`, destructuring,
 spread, template literals and tagged ones, generators, `async` and
 `await`, `for await`, optional chaining, `??`, getters and setters,
 symbols, `Proxy` and `Reflect`, `Map`, `Set` and the weak ones, typed
@@ -814,15 +815,16 @@ their own (`lib_regexp.omg`). What it does not have is listed
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `parse.omg` | 2,070 | From the text of a script to a tree. |
-| `compile.omg` | 2,280 | From the tree to code for the stack machine. |
-| `core.omg` | 5,190 | Values, objects, the loop that runs the code, the collector. |
+| `parse.omg` | 2,320 | From the text of a script to a tree. |
+| `compile.omg` | 2,510 | From the tree to code for the stack machine. |
+| `core.omg` | 5,290 | Values, objects, the loop that runs the code, the collector. |
 | `lib_base.omg` | 1,760 | `Object`, `Function`, `Symbol`, the errors, `JSON`, `Reflect`, `Proxy`. |
 | `lib_array.omg`, `lib_string.omg` | 3,090 | `Array`; `String`, `Number`, `Math`. |
 | `lib_regexp.omg` | 1,860 | Regular expressions. |
 | `lib_coll.omg`, `lib_typed.omg` | 1,890 | `Map`, `Set` and the weak ones, `Date`; `ArrayBuffer`, typed arrays, `DataView`, `TextEncoder`. |
-| `lib_promise.omg` | 740 | Promises, `async`, timers and the queue of small tasks. |
-| `engine.omg`, `run.omg` | 230 | The engine as one module to import; the command-line program. |
+| `lib_promise.omg` | 750 | Promises, `async`, timers and the queue of small tasks. |
+| `lib_module.omg` | 550 | Modules: which name of one is which variable of another, and the order in which they run. |
+| `engine.omg`, `run.omg` | 280 | The engine as one module to import; the command-line program. |
 
 ### The page, for scripts
 
@@ -836,10 +838,30 @@ through a small object that names it by number, made the first time
 it is asked for. An element with an `id` is also a global of that
 name, as old pages expect.
 
-Scripts run when the whole document has been parsed, in the order the
-document has them; `defer` and `async` make no difference then. An
+Scripts run when the whole document has been parsed: first those that
+stand where they are to run, in the order the document has them, then,
+with `document.readyState` at "interactive", modules and those with
+`defer`, and last those with `async`. After them `DOMContentLoaded`
+is sent, and `load` when also the scripts, style sheets and pictures
+have come that scripts have added (or after 30 seconds). An
 inline handler (`onclick="..."`) is compiled when it is first needed.
-After the scripts, `DOMContentLoaded` and `load` are sent.
+
+`loader.omg` fetches modules (`<script type="module">` and what those
+import) and keeps the import maps, which say what a name like "vue" stands
+for. All of a module's imports are fetched, one after another, before the
+first line of any of them runs. Modules of other sites need the permission of
+that site (`Access-Control-Allow-Origin`), as the standard wants, and
+the page's own rules are asked about each. JSON can be imported with
+`with { type: "json" }`; style sheets cannot.
+
+What a script throws and nobody catches goes to `window.onerror` and the
+`error` event, with the text and line where the error was made, and
+broken promises to `unhandledrejection`. Of a script from another site
+that did not say who may read it the page hears only "Script error."
+`<link>` and `<style>` tell when their style sheet has come (`load`) or
+has not (`error`). A `<link rel="preload">` or `"modulepreload"` says
+`load` at once: but for style sheets, things are fetched when they are
+needed, not before.
 
 Events from the window (a click, a key, the pointer moving, a field
 changing, the wheel, the page or a box scrolling) are sent through the tree the way the
@@ -1036,7 +1058,7 @@ JavaScript engine. Nothing in it needs the network or a screen.
   Servers that offer only TLS 1.1, only RSA key exchange, or a
   certificate nobody vouches for must be refused. Skipped where
   `openssl` is not installed.
-- **The JavaScript engine**: thirteen scripts in `tests/browser/js/`,
+- **The JavaScript engine**: fourteen scripts in `tests/browser/js/`,
   run by `js/run.omg`. What each
   must print is what Node prints for the same file, byte for byte.
   One of them, `differences.js`, is the other way round: it holds
@@ -1092,15 +1114,17 @@ suite is under [What has been run](#what-has-been-run).
 
 ## What is not there
 
-- **In JavaScript**: no modules (`import`, `export`, `import()`), no
-  `BigInt`, no `Intl`, no `hasIndices` for a regular expression. An
+- **In JavaScript**: no `BigInt`, no `Intl`, no `hasIndices` for a regular expression. An
   array has no holes, a string counts characters and not UTF-16
   units, and dates are in UTC. A proxy of a function traps calls and
   `new` only. `eval` runs its text at the top level and does not see
-  the variables of the function that calls it.
+  the variables of the function that calls it. A `let` at the top of a
+  script (not of a module) can be read before its line, and is
+  undefined then; an error is known by its line, not by its column.
 - **For scripts in a page**: no canvas, WebSocket, workers, service
   workers or IndexedDB. A `MutationObserver` is never told anything,
-  and custom elements are noted but not made. Scripts run when the
+  and custom elements are noted but not made. There is no
+  `rejectionhandled` event. Scripts run when the
   whole document has been read, not while it is. A list such as
   `getElementsByTagName` gives is what was there when it was asked
   for and does not follow the page. Requests are carried out one at a
