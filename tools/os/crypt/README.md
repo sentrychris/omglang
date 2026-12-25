@@ -75,7 +75,7 @@ What is written in front of the files is there twice. With either copy the compu
 
 To look at the screen that asks without starting anything: `unlock --root DIR` on Linux, with a directory that has what it wants of `/dev`, `/proc` and `/sys`.
 
-`tests/run.sh os` checks the ciphers and the format, exchanges disks with `cryptsetup`, cuts the power at each step of a new password, and lets each write of an encrypted installation fail. `tests/run.sh os-boot`, part `crypt`, starts encrypted disks from a BIOS and from UEFI, types wrong and right passwords, updates and repairs one, and pulls out an encrypted stick.
+`tests/run.sh os` checks the ciphers and the format, exchanges disks with `cryptsetup`, cuts the power at each step of a new password, reads headers with anything in them (`crypt_test strangers NUMBER SEED` for more of them), and lets each write of an encrypted installation fail. `tests/run.sh os-boot`, part `crypt`, starts encrypted disks from a BIOS and from UEFI, types wrong and right passwords, updates and repairs one, and pulls out an encrypted stick.
 
 ## Left out
 
