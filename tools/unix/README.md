@@ -20,6 +20,7 @@ mistake, never ignored.
 | `awk` | `-F SIGN -v NAME=VALUE -f FILE -e PROGRAM`, `--sandbox` | The language of POSIX and most of what GNU's adds. See [awk](#awk) |
 | `base32`, `base64` | `-d -i -w COLUMNS` | |
 | `basename`, `dirname` | `-a -s ENDING -z` | |
+| `bc` | `-l -q -s -w -e TEXT` | A calculator with as many digits as you want (`scale=50`), and a small language with variables, lists, loops and functions. `-l` has sine, cosine, arc tangent, logarithm, e to a power and the functions of Bessel |
 | `bunzip2`, `bzcat` | `-c -f -k -q -t -v` | Only unpack. See [archives](#archives) |
 | `cal` | `-3 -m -y`, `[[MONTH] YEAR]` | `-m`: weeks begin on Monday. Counts as we do now, also before 1582 |
 | `cat` | `-n -b -s -E -T -v -A` | |
@@ -28,22 +29,29 @@ mistake, never ignored.
 | `cksum` | `-a NAME -c -w -z`, `--untagged`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | Without `-a` the short one of POSIX; with it `bsd sysv md5 sha1 sha224 sha256 sha384 sha512` |
 | `clear` | | |
 | `cmp` | `-b -l -s -n BYTES -i SKIP[:SKIP2]` | |
+| `column` | `-c WIDTH -x -L`; `-t -s SIGNS -o TEXT -l COLUMNS -N NAMES -d -R COLUMNS -H COLUMNS -O COLUMNS`; `-J -n NAME` | A list in columns; with `-t` a table; with `-J` the table as JSON |
 | `comm` | `-1 -2 -3 -z`, `--total`, `--check-order`, `--nocheck-order`, `--output-delimiter=TEXT` | |
 | `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
+| `csplit` | `-k -s -z -f BEGINNING -n DIGITS -b FORMAT`, `--suppress-matched` | Cuts at `NUMBER`, `/RE/+N` or `%RE%`, and `{N}` or `{*}` times more. See [expressions](#expressions) |
 | `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |
 | `date` | `-d DATE -f FILE -r FILE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT` | Only shows the clock, and does not set it. Dates are explained [below](#dates) |
+| `dd` | `if= of= bs= ibs= obs= cbs= count= skip= seek= conv= iflag= oflag= status=` | `conv=` has `lcase ucase swab sync noerror notrunc nocreat excl sparse block unblock ascii ebcdic ibm` |
 | `df` | `-a -h -H -k -B UNIT -i -l -P -T -t TYPE -x TYPE`, `--total`, `--output=FIELDS` | |
 | `diff` | `-u -c -U N -C N -e -n -y -q -s -r -N -i -w -b -B -E -Z -I RE -p -F RE -L LABEL -x PATTERN -X FILE -S FILE -W WIDTH -a -d -t -T -P`, `--strip-trailing-cr`, `--left-column`, `--suppress-common-lines` | |
 | `dmesg` | `-t -r -w` | The kernel's messages, from `/dev/kmsg` |
 | `du` | `-a -b -c -h -k -m -s -B UNIT -d LEVELS -D -L -l -S -t SIZE -x -X FILE -0`, `--si`, `--inodes`, `--time`, `--time-style`, `--exclude`, `--files0-from` | |
 | `echo`, `true`, `false` | `-n` | The shell has its own; these are for programs that start others |
+| `ed` | `-E -l -p TEXT -r -s -v` | The editor of lines: all commands of POSIX and those that GNU adds. `-r` runs no programs and stays in the directory |
 | `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | |
 | `expand`, `unexpand` | `-i -t STOPS`; `-a -t STOPS`, `--first-only` | `-t 4`, `-t 2,8,20`, `-t 4,/8`, `-t 4,+8` |
 | `expr` | | Whole numbers of any size. `:`, `match`, `substr`, `index`, `length` |
+| `file` | `-b -i -L -h -F TEXT -f LIST -n -0`, `--mime-type`, `--mime-encoding` | What is in a file, whatever it is called. Pictures, sound, films, archives, programs, disks, fonts, documents, and texts with their language |
 | `find` | `-H -L -P`; `-name -path -regex -lname` and the same with `i`; `-type -xtype -size -empty -perm -links -inum -samefile -user -group -uid -gid -nouser -nogroup -readable -writable -executable -mtime -mmin -newer` and the same with `a` and `c`; `-newerXY -daystart -fstype -maxdepth -mindepth -depth -xdev -prune -quit`; `-print -print0 -printf -ls -exec -execdir -ok -delete` and the ones that write to a file; `! -a -o , ( )` | Lists each folder in the order of the alphabet |
 | `firewall` | `allow`, `refuse` or `ignore` with a rule, `remove NUMBER...`, `check [FILE]`, `--root DIR` | Who may call this machine: without arguments the rules, how often each counted, and who was turned away. A new rule comes in front of the others. Only for OMG OS, see [there](../os/README.md) |
+| `fmt` | `-WIDTH -c -s -t -u -w WIDTH -g WIDTH -p BEGINNING` | Fills paragraphs |
 | `fold` | `-b -s -w WIDTH` | Counts characters; GNU's counts bytes |
 | `free` | `-b -k -m -g -h` | |
+| `getconf` | `NAME [PATH]`, `-a` | |
 | `grep` | `-E -F -i -n -v -w -x -c -l -L -o -q -s -r -h -H -b -a -m -A -B -C -e -f`, `--include`, `--exclude`, `--exclude-dir` | See [expressions](#expressions) |
 | `groups`, `logname`, `tty`, `nproc` | `-s` for `tty`; `--all`, `--ignore=N` for `nproc` | |
 | `gzip`, `gunzip`, `zcat` | `-c -d -f -k -l -n -N -q -r -S ENDING -t -v -1`...`-9` | Only gzip; the others have commands of their own |
@@ -51,6 +59,7 @@ mistake, never ignored.
 | `hex` | | A small one, made to be read: bytes and letters side by side |
 | `hostname` | `-s` | Only says it |
 | `id`, `whoami` | `-u -g -G -n` | `id NAME` says it about somebody else |
+| `iconv` | `-f SET -t SET -c -l -s -o FILE`, `//TRANSLIT`, `//IGNORE` | About 60 character sets, among them those of Windows, DOS and the Macintosh, Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR, Big5 and GB 18030 |
 | `install` | `-c -d -D -m MODE -o OWNER -g GROUP -p -T -v -t DIR` | A file that is there is replaced, not written into, so a program that is running goes on as it was |
 | `join` | `-a FILE -v FILE -e TEXT -i -j FIELD -1 FIELD -2 FIELD -o FORMAT -t SIGN -z`, `--header`, `--check-order`, `--nocheck-order` | |
 | `kill` | `-TERM -KILL -0 -s -l` | Other signals cannot be sent yet |
@@ -67,8 +76,10 @@ mistake, never ignored.
 | `passwd` | | Your own password, through the [login service](../login/) |
 | `paste` | `-s -z -d SIGNS` | |
 | `patch` | `-p COUNT -R -N -d DIR -i PATCH -b -z ENDING -E -f -t -l -s -F LINES -o FILE -r FILE`, `--dry-run`, `--no-backup-if-mismatch`, `--binary` | Reads what `diff`, `diff -u`, `diff -c` and `git diff` write, but not the scripts of `diff -e` |
+| `pathchk` | `-p -P`, `--portability` | |
 | `pgrep`, `pkill` | `-c -f -i -l -n -o -v -x -a -d TEXT -u USERS -P PARENTS -g GROUPS`; the signal for `pkill` | |
 | `poweroff`, `reboot` | | They ask [`/bin/init`](../init/) |
+| `pr` | `+FIRST:LAST -COLUMNS -a -c -d -e -f -F -h TEXT -i -J -l LINES -m -n -N NUMBER -o MARGIN -r -s -S -t -T -v -w WIDTH -W WIDTH -D FORMAT` | Pages for a printer, or texts beside each other |
 | `printenv`, `pwd` | `-0`; `-L -P` | |
 | `printf`, `test` | | The same as in the shell; these are for programs that start others |
 | `ps` | `-e -f -l -o COLUMNS -p NUMBERS`, `aux` | Without options: what runs on this terminal |
@@ -77,7 +88,7 @@ mistake, never ignored.
 | `rm` | `-r -f -i -d -v` | Refuses `/`, and the directory you are in or one above it, also through links |
 | `rmdir` | `-p -v`, `--ignore-fail-on-non-empty` | |
 | `sed` | `-n -E -s -u -z -i[ENDING] -e SCRIPT -f FILE -l N`, `--posix`, `--follow-symlinks`, `--sandbox` | All commands of POSIX and GNU's but `e`, which runs programs, and `v` |
-| `seq` | `-w -s TEXT` | |
+| `seq` | `-w -s TEXT -f FORMAT` | Counts exactly: `seq 0 0.1 1` has no rounding. `inf` as the last number never ends |
 | `shuf` | `-e -i FIRST-LAST -n COUNT -o FILE -r -z` | With random numbers of the system |
 | `sleep` | | `0.5`, `2m`, `1h`, several add up |
 | `sort` | `-b -d -f -g -h -i -M -n -r -R -V -c -C -m -s -u -z -k FROM[,TO] -t SIGN -o FILE`, `--files0-from` | By bytes, as GNU's does with `LC_ALL=C` |
@@ -91,6 +102,7 @@ mistake, never ignored.
 | `timeout` | `-s TERM -s KILL -k TIME -p -f -v` | Ends all that the command has started |
 | `top` | `-b -n TIMES -d SECONDS -o ORDER -u USER -p NUMBERS -c -i` | See [on a terminal](#on-a-terminal). `-b` writes lists |
 | `touch` | `-c -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
+| `tput` | `-T TERMINAL -S` | `bold`, `setaf 1`, `cols`, `cup 3 7` and so on, for terminals that do what xterm does, and for `dumb` |
 | `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
 | `tree` | `-a -d -f -F -h -s -L DEPTH`, `--noreport` | |
 | `tsort` | | |
@@ -101,9 +113,11 @@ mistake, never ignored.
 | `unzip` | `-l -t -p -o -j -n -q -C -D -L -d DIR -x PATTERN` | See [archives](#archives) |
 | `unzstd`, `zstdcat` | `-c -f -k -q -t -v -o FILE`, `--rm` | Only unpack. As with `zstd` the packed file stays, unless `--rm` is given |
 | `uptime` | `-p -s` | |
+| `uuencode`, `uudecode` | `-m`; `-c -o FILE` | |
 | `watch` | `-n SECONDS -t -e -g -x` | Shows only what a command writes, without colours |
 | `wc` | `-c -m -l -w -L`, `--total`, `--files0-from` | |
 | `which` | `-a` | |
+| `who` | `-b -H -m -q -s -u`, `am i` | |
 | `xargs` | `-0 -a FILE -d SIGN -E END -I NAME -L LINES -n COUNT -o -P COUNT -p -r -s SIZE -t -x` | |
 | `yes` | | |
 | `zip` | `-r -j -D -y -q -0`...`-9 -d -x PATTERN` | See [archives](#archives) |
@@ -226,6 +240,20 @@ about mistakes, which are in our own words. Known differences:
 - `gzip` and `zip` pack a little differently, so the bytes of an archive are
   not the same. 16 MB of sources became 0.6 % larger than GNU's `gzip` makes
   them, and took 1.4 seconds instead of 0.6.
+- `bc` has the sine, cosine and the others right to the last digit, also of
+  very large numbers. With 20 places GNU's says `.829...` for the sine of
+  89595024487183681081874028827; it is `-.801...`.
+- `iconv` follows the standard that browsers follow in what a byte means and
+  how much of a damaged text is one mistake. Vietnamese and Hebrew letters
+  are not taken apart to fit into CP1258 and CP1255. It handles about 25 MB
+  in a second, GNU's three to six times as much.
+- `file` guesses what language a text is written in by its lines, so its
+  answers about sources and notes are often others, and mostly better ones.
+  It knows fewer rare kinds.
+- `pr` differs in the blanks at the ends of lines with `-m` and with very
+  narrow columns, where GNU's counts tabs wrongly.
+- `column` has no `-W`, `-T`, `-r`, `-e` and `-m`: texts are not wrapped, cut
+  or drawn as a tree. `seq -f` has no `%a`.
 - `unzip` asks nothing. A file that is there already stays, unless `-o` is
   given.
 
@@ -270,7 +298,8 @@ made in the same moment, so they look first whether there is one of that
 name. `mktemp -d` has no such gap.
 
 `kill`, `pkill`, `killall`, `timeout` and `top` can only send TERM and KILL,
-and look with 0. There is no `nohup`, `sync`, `truncate` or `link` yet, and
+and look with 0. `dd conv=fsync` says that it cannot wait for the disk.
+There is no `nohup`, `sync`, `truncate` or `link` yet, and
 `date` does not set the clock: OMG has no calls for these.
 
 ## Tests
