@@ -10,7 +10,8 @@ OURS is the directory with our programs, built for instance with
 COMMAND is one of those below ("words" are dates in words, for date -d). Both
 get the same files and the same arguments, and have to print the same, leave
 the same files behind and end with the same exit status. What goes to stderr
-is not compared. The first SHOW differences are shown whole.
+is not compared. The first SHOW differences are shown whole. UNIX_SYSTEM is a
+directory with programs to compare with, when they are not in /usr/bin.
 
 A difference is not always a mistake of ours: README.md in tools/unix lists
 those that are meant. The same SEED makes up the same calls again.
@@ -1051,6 +1052,272 @@ def md5sum():
     return sums("md5")
 
 
+def csplit():
+    lines = rnd.randint(0, 25)
+    body = "".join(f"{pick(['a', 'b', 'c', ''])}{i}\n" for i in range(1, lines + 1)).encode()
+    if chance(0.1):
+        body = body[:-1]
+    args = some("ksz", 0.25)
+    if chance(0.15):
+        args += ["-f", pick(["p", "one-"])]
+    if chance(0.15):
+        args += ["-n", pick(["1", "3", "5"])]
+    if chance(0.2):
+        args += ["-b", pick(["%d", "%03x-", "%-4da", "%#o", "%.3d.txt", "%5.2X", "%%%u%%", "%#x", "%", "x", "%s", "%d%d"])]
+    if chance(0.25):
+        args.append("--suppress-matched")
+    places = []
+    at = 0
+    for _ in range(rnd.randint(1, 4)):
+        if chance(0.4):
+            at += rnd.randint(1, 9)
+            places.append(str(at))
+        else:
+            sign = pick("///%")
+            places.append(sign + pick(["a", "b", "1", "^c", "5$", "a*1", "x"]) + sign + pick(["", "", "", "+1", "+3", "-1", "-2", "2"]))
+        if chance(0.25):
+            places.append(pick(["{*}", "{0}", "{1}", "{2}", "{4}"]))
+    return Call([*args, pick(["f", "f", "-"]), *places], {"f": body}, body)
+
+
+def fmt():
+    def one():
+        w = word("abcdeAB", 9) or "a"
+        return pick(["", "", "", "", "", "(", "'"]) + w + pick(["", "", "", "", "", "", ".", ",", "!", ".)", ";", '."', "-"])
+
+    lines = []
+    sign = pick(["", "", "# ", "> ", " * "])
+    for _ in range(rnd.randint(1, 5)):
+        first = pick([0, 0, 2, 4, 8])
+        other = pick([first, first, first, 0, 2, 3])
+        for n in range(rnd.randint(1, 6)):
+            blank = (" " * (first if n == 0 else other)).replace(" " * 8, pick(["\t", " " * 8]))
+            words = pick([" ", " ", " ", "  ", "\t"]).join(one() for _ in range(rnd.randint(1, 14)))
+            lines.append((sign if chance(0.95) else "") + blank + words + pick(["", "", "", " "]))
+        if chance(0.7):
+            lines.append(pick(["", "", sign, sign.strip(), "  "]))
+    if chance(0.05):
+        lines = [" ".join(one() for _ in range(2500))]
+    body = "\n".join(lines) + ("\n" if chance(0.95) else "")
+    args = some("cstu", 0.15)
+    if chance(0.4):
+        args += pick([["-w", str(rnd.randint(1, 90))], ["-w", "40"], ["-w", "2500"]])
+    elif chance(0.2):
+        args.insert(0, pick(["-30", "-60"]))
+    if chance(0.15):
+        args += ["-g", str(rnd.randint(1, 60))]
+    if sign and chance(0.7):
+        args += ["-p", pick([sign, sign, sign.strip(), " " + sign, "#"])]
+    return Call([*args, *pick([[], ["f"], ["f", "-"]])], {"f": body.encode()}, body.encode())
+
+
+def column():
+    args = []
+    body = text(12, "ab c\t,:é", 14)
+    if chance(0.6):
+        args.append("-t")
+        if chance(0.4):
+            args += ["-s", pick([",", ":", ",:", " ", "\t"])]
+        if chance(0.3):
+            args += ["-o", pick([" | ", "", ",", "é"])]
+        names = []
+        if chance(0.3):
+            names = rnd.sample(["ONE", "TWO", "C", "D"], rnd.randint(1, 4))
+            args += ["-N", ",".join(names)]
+        if chance(0.2):
+            args += ["-l", str(rnd.randint(1, 4))]
+        if chance(0.3):
+            args += ["-R", ",".join(pick(["1", "2", "3", "-1", "0"] + names) for _ in range(rnd.randint(1, 2)))]
+        if chance(0.2):
+            args += ["-H", ",".join(pick(["1", "2", "-"] + names) for _ in range(rnd.randint(1, 2)))]
+        if chance(0.2):
+            args += ["-O", ",".join(rnd.sample(["1", "2", "3"], rnd.randint(1, 3)))]
+        if chance(0.2):
+            args.append("-d")
+        if chance(0.2):
+            args.append("-J")
+    else:
+        if chance(0.6):
+            args += ["-c", str(rnd.randint(1, 90))]
+        if chance(0.4):
+            args.append("-x")
+    if chance(0.3):
+        args.append("-L")
+    return Call(args, {"f": body}, body) if chance(0.5) else Call(args + ["f"], {"f": body}, b"")
+
+
+def bc():
+    lib = chance(0.3)
+
+    def number():
+        return pick([str(rnd.randint(0, 12)), str(rnd.randint(0, 10 ** rnd.randint(1, 40))), f"{rnd.randint(0, 999)}.{rnd.randint(0, 10 ** rnd.randint(1, 12))}", f".{rnd.randint(0, 999)}", "0", "00.10", "FF", "A.8"])
+
+    def value(depth):
+        r = rnd.random()
+        if depth <= 0 or r < 0.25:
+            return number()
+        if r < 0.45:
+            return pick(["a", "b", "x1", "v[0]", "v[a>1]", "scale", ".", "last", "ibase", "obase"])
+        if r < 0.8:
+            sign = pick(["+", "-", "*", "/", "%", "+", "-", "*", "==", "<", ">=", "!=", "&&", "||"])
+            return f"{value(depth - 1)}{sign}{value(depth - 1)}"
+        if r < 0.86:
+            return f"({value(depth - 1)})^{pick(['0', '1', '2', '3', '7', '-1', '-2'])}"
+        if r < 0.92:
+            return f"{pick(['length', 'scale', 'sqrt', 'f'] + (['s', 'c', 'a', 'e'] if lib and depth == 1 else []))}({number()})"
+        return pick([f"-{value(depth - 1)}", f"({value(depth - 1)})", "a++", "--b", f"!{value(depth - 1)}", f"g({value(depth - 1)},v[])"])
+
+    def statement(depth):
+        r = rnd.random()
+        if r < 0.45 or depth <= 0:
+            return value(3)
+        if r < 0.6:
+            return f"{pick(['a', 'b', 'x1', 'v[1]', 'v[2]'])}{pick(['=', '=', '+=', '-=', '*=', '/='])}{value(2)}"
+        if r < 0.66:
+            return f"scale={rnd.randint(0, 30)}"
+        if r < 0.69:
+            return pick(["obase=16", "obase=2", "obase=10", "obase=100", "obase=7", "ibase=16", "ibase=A", "ibase=2", "obase=A"])
+        if r < 0.76:
+            return f"if({value(1)}) {statement(depth - 1)}" + (f" else {statement(depth - 1)}" if chance(0.4) else "")
+        if r < 0.82:
+            return f"for(i=0;i<{rnd.randint(0, 5)};i++) {statement(depth - 1)}"
+        if r < 0.88:
+            return "{" + ";".join(statement(depth - 1) for _ in range(rnd.randint(1, 3))) + "}"
+        if r < 0.94:
+            return f'print "a\\t",{value(1)},"\\n"'
+        return pick(['"text"', "b=5;while(b>0){b-=2;if(b==1)break;b}", "1/0", "sqrt(-1)", "h(1)", "f()", "f(1,2)", "c"])
+
+    lines = ["define f(x){auto a;a=x*2;if(a>9)return a;return(x)}", "define g(n,v[]){\nauto i,s\nfor(i=0;i<3;i++){\ns+=v[i]\nv[i]=n}\nreturn s\n}"]
+    lines += [";".join(statement(2) for _ in range(rnd.randint(1, 2))) for _ in range(rnd.randint(1, 8))]
+    return Call(["-l"] if lib else [], {}, ("\n".join(lines) + "\n").encode())
+
+
+def ed():
+    n = rnd.randint(0, 12)
+    body = "".join(f"{pick(['a', 'b', 'ab', 'x y', 'aab', ''])}{i}{pick(['', '', 'a', '.', chr(9) + 'b', 'é'])}\n" for i in range(1, n + 1))
+
+    def expression():
+        return pick(["a", "b", "[0-9]", "^a", "$", "a*b", "1", "x", "\\(a\\)\\(.\\)", "[^a]", "zz", "", "."])
+
+    def one():
+        base = pick(["1", "2", "3", "5", "8", ".", "$", "", "0", "/" + expression() + "/", "?" + expression() + "?", "'a", "'b"])
+        return base + pick(["", "", "", "+", "-", "+1", "-2", "+3", " 1"])
+
+    def addresses():
+        r = rnd.random()
+        if r < 0.3:
+            return ""
+        if r < 0.6:
+            return one()
+        if r < 0.9:
+            return one() + pick([",", ",", ";"]) + one()
+        return pick([",", ";", "%", ",,", one() + ",", "," + one(), ";" + one(), "1,2," + one()])
+
+    def substitute():
+        sign = pick(["/", "/", ",", "|"])
+        to = pick(["X", "&&", "", "%", "<\\1>", "\\&", "a\\\nb", "-"])
+        return f"s{sign}{expression()}{sign}{to}" + pick([sign, sign + "g", sign + "2", sign + "p", sign + "gp", sign + "n", ""])
+
+    def lines():
+        return "".join(pick(["new", "a", "ab 1", "", "zz"]) + "\n" for _ in range(rnd.randint(0, 3))) + "."
+
+    def command(depth):
+        r = rnd.random()
+        end = pick(["", "", "", "p", "n", "l"])
+        if r < 0.2:
+            return addresses() + pick(["p", "n", "l", "p", "", "="])
+        if r < 0.4:
+            return addresses() + pick(["d", "j", "d", "ka", "kb", "y", "x"]) + end
+        if r < 0.5:
+            return addresses() + pick(["m", "t"]) + pick([one(), "0", "$", ""]) + end
+        if r < 0.6:
+            return addresses() + pick(["a", "i", "c"]) + end + "\n" + lines()
+        if r < 0.78:
+            return addresses() + substitute()
+        if r < 0.82:
+            return "s" + pick(["", "g", "p", "2", "gp"])
+        if r < 0.88:
+            return "u"
+        if r < 0.93 and depth:
+            return addresses() + pick(["g", "v"]) + f"/{expression()}/" + "\\\n".join(pick(["p", "d", "s/a/Q/", "s/b/&&/p", "m0", "t.", ".,+1p", "j", "-p", "a\\\nnew\\\n.", "ka", "n", "="]) for _ in range(rnd.randint(1, 2)))
+        return pick(["w", "w new", "1,2w new", "r other", "r none", "e other", "E other", "f", "f name", "q", "h", "H", "3z2", "z3", "wq", "zz", "ed", "f\nh", "W new", "2r other", "0r other", "# note", "w !cat", "r !echo hi", "!echo %", "!!"])
+
+    script = "\n".join(command(1) for _ in range(rnd.randint(1, 12)))
+    if chance(0.8):
+        script += "\n,n\nQ"
+    args = (["-s"] if chance(0.4) else []) + (["-v"] if chance(0.1) else []) + [pick(["f", "f", "f", "f", "none"])]
+    return Call(args, {"f": body.encode(), "other": b"one\ntwo\n"}, (script + "\n").encode())
+
+
+def pr():
+    names = ["one", "two", "three"][: rnd.randint(1, 3)]
+    files = {}
+    signs = pick(["ab \t", "ab  ", "abcdefgh ", "a\tb", "ab c", "abcdefgh ijkl\f"])
+    for name in names:
+        lines = ["".join(pick(signs) for _ in range(rnd.randint(0, pick([5, 12, 40, 90])))) for _ in range(rnd.randint(0, pick([3, 12, 40, 150])))]
+        files[name] = ("\n".join(lines) + ("\n" if lines and chance(0.95) else "")).encode()
+    args = ["-D", "WHEN"]
+    if chance(0.5):
+        args += pick([["-l", str(rnd.randint(1, 30))], ["-l", str(rnd.randint(11, 30))], ["-t"], ["-t"], ["-T"], ["-t", "-l", "7"]])
+    kind = rnd.random()
+    if kind < 0.35:
+        args += [f"-{rnd.randint(1, 5)}"] + some("a", 0.3)
+    elif kind < 0.55:
+        args += ["-m"]
+    for text, often in ("-d", 0.1), ("-n", 0.25), ("-F", 0.1), ("-f", 0.05), ("-J", 0.06), ("-r", 0.05), ("-v", 0.05), ("-c", 0.05):
+        if chance(often):
+            args.append(text if text != "-n" else pick(["-n", "-n", "-n3", "-n:", "-n:2", "-n.7", "-n6"]))
+    if chance(0.12):
+        args.append(pick(["-e", "-e4", "-ea3", "-ea"]))
+    if chance(0.12) and "\t" not in signs:
+        args.append(pick(["-i", "-i4", "-i.", "-i.3"]))
+    if chance(0.2):
+        args.append(pick(["-s", "-s:", "-s|", "-S", "-S:", "-S, ", "-S | "]))
+    if chance(0.2):
+        args += pick([["-w", str(rnd.randint(45, 90))], ["-W", str(rnd.randint(45, 90))]])
+    if chance(0.1):
+        args += ["-o", str(rnd.randint(0, 12))]
+    if chance(0.1):
+        args += ["-h", pick(["", "A heading", "x" * 60])]
+    if chance(0.1):
+        args.append(pick(["+1", "+2", "+1:1", "+2:3", "+9"]))
+    if chance(0.05):
+        args += ["-N", str(rnd.randint(0, 2000))]
+    # GNU's pr loses count of the columns when tabs of a text meet its own
+    if any(a[:2] in ("-n", "-J", "-s", "-S", "-i") for a in args):
+        files = {name: body.replace(b"\t", b"") for name, body in files.items()}
+    return Call(args + names, files)
+
+
+def dd():
+    body = pick([rnd.randbytes(rnd.randint(0, 3000)), text(40, "abAB \t", 14), bytes(rnd.randint(0, 2000))])
+    args = []
+    if chance(0.7):
+        args.append("if=f")
+    if chance(0.5):
+        args.append(pick(["of=out", "of=new", "of=out"]))
+    if chance(0.4):
+        args.append(f"bs={pick(['1', '7', '100', '512', '1k', '2x3', '1kB', '3w', '1b'])}")
+    if chance(0.3):
+        args += [f"ibs={rnd.randint(1, 300)}", f"obs={rnd.randint(1, 300)}"]
+    small = pick(["", "", "B"])
+    if chance(0.3):
+        args.append(f"count={rnd.randint(0, 9)}{small}")
+    if chance(0.3):
+        args.append(f"skip={rnd.randint(0, 6)}{pick(['', '', 'B'])}")
+    if chance(0.3) and "of=out" in args:
+        # not in bytes: GNU's empties the file when that is less than a block
+        args.append(f"seek={rnd.randint(0, 6)}")
+    conv = rnd.sample(["lcase", "ucase", "swab", "sync", "noerror", "notrunc", "nocreat", "excl", "sparse", "block", "unblock", "ascii", "ebcdic", "ibm"], pick([0, 0, 1, 1, 2, 3]))
+    if conv:
+        args.append("conv=" + ",".join(conv))
+    if chance(0.3) or "block" in conv or "unblock" in conv or "ascii" in conv:
+        args.append(f"cbs={rnd.randint(1, 20)}")
+    if chance(0.1):
+        args.append(pick(["iflag=fullblock", "iflag=count_bytes,skip_bytes", "oflag=append", "status=none", "bs=0", "count=x", "foo=1"]))
+    return Call(args, {"f": body, "out": text(12)}, body)
+
+
 def sha1sum():
     return sums("sha1")
 
@@ -1087,7 +1354,7 @@ COMMANDS = {
     for f in [
         *(head, tail, uniq, wc, sort, cut, tr, cmp, diff, sed, awk, date, words, find, du, df),
         *(stat_, chmod, chown, chgrp, env, xargs),
-        *(comm, join, paste, split, nl, tac, rev, fold, expand, unexpand),
+        *(comm, join, paste, split, csplit, fmt, pr, dd, column, bc, ed, nl, tac, rev, fold, expand, unexpand),
         *(od, strings, base64, base32, tsort, expr, printf, test, patch),
         *(md5sum, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, cksum),
     ]
@@ -1141,7 +1408,7 @@ def main():
     different = 0
     for i in range(count):
         call = COMMANDS[command]()
-        both = [f"/usr/bin/{SYSTEM.get(name, name)}", os.path.abspath(f"{ours}/{name}")]
+        both = [f"{os.environ.get('UNIX_SYSTEM', '/usr/bin')}/{SYSTEM.get(name, name)}", os.path.abspath(f"{ours}/{name}")]
         # what depends on the time gets a second chance
         for _ in range(2):
             (one, said), (two, says) = (run(program, call) for program in both)
