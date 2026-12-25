@@ -235,7 +235,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((24 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((26 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -1287,13 +1287,13 @@ mcopy -i "$osb_d/disk.img@@3M" "$osb_d/from-linux.txt" ::/
 # A program that changes a lot, and two in raw mode that make the system calls.
 "$OMG_NATIVE" --build tests/fixtures/os/ufat.omg "$osb_d/ufat" >/dev/null 2>&1
 osb_add=(--add "$osb_d/ufat=bin/ufat")
-for osb_p in umounts; do
+for osb_p in umounts ublock; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$osb_d/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$osb_d/$osb_p.omg" "$osb_d/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "16 files" "$osb_build"
+assert_contains "an image with programs for that" "17 files" "$osb_build"
 
 # osb_fsck <image> <MiB where it starts> <MiB>: what fsck.fat says about a
 # partition, without its version and the line that counts the files.
@@ -1332,6 +1332,11 @@ osb_type "umounts"
 osb_wait '^\[TERM\] mounts done$'
 assert_eq "mount and the calls around it do as on Linux" "$(cat tests/fixtures/os/umounts.out)" \
     "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] .*\$ umounts$/,/^\[TERM\] mounts done$/p' | sed '1d; s/^\[TERM\] //')"
+osb_type "ublock"
+osb_wait '^\[TERM\] blocks done$'
+assert_eq "disks are files, and what is in use cannot be written to" "$(cat tests/fixtures/os/ublock.out)" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] .*\$ ublock$/,/^\[TERM\] blocks done$/p' | sed '1d; s/^\[TERM\] //')"
+
 # A program goes to the stick and comes back, and is still one.
 osb_type "cp /bin/umounts /media/MY_STICK/tool"
 osb_type "mv /media/MY_STICK/tool /tool"
