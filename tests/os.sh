@@ -6,8 +6,8 @@
 # 3. Verifies disk layout using pure OMG (zero Python/Node dependency):
 #    exact 20 MiB / 20 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
-#    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS 2 superblock at
-#    LBA 2048, all 17 files by way of the file table, the EFI system
+#    LBA 16 (0xFC entry stub & < 2,040 KiB budget), OMGFS 2 superblock at
+#    LBA 4096, all 17 files by way of the file table, the EFI system
 #    partition at LBA 32768 with a BOOTX64.EFI that holds the same kernel, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
@@ -72,10 +72,10 @@ assert_contains "build_os reports build completion" "OMG-OS Image Build Complete
 assert_contains "build_os reports kernel_main & isr_dispatch @ 0x100000" "Kernel entry: kernel_main | ISR: isr_dispatch @ 0x100000" "$img_out"
 
 omgos_ksize=$(printf '%s\n' "$img_out" | sed -n 's/.*image=\([0-9][0-9]*\) B.*/\1/p' | head -n 1)
-if [ -n "$omgos_ksize" ] && [ "$omgos_ksize" -gt 0 ] && [ "$omgos_ksize" -lt 1040384 ]; then
-    pass "OMG-OS 2.0 kernel image size within 1,016 KiB budget (${omgos_ksize} B / 1,040,384 B)"
+if [ -n "$omgos_ksize" ] && [ "$omgos_ksize" -gt 0 ] && [ "$omgos_ksize" -lt 2088960 ]; then
+    pass "OMG-OS 2.0 kernel image size within 2,040 KiB budget (${omgos_ksize} B / 2,088,960 B)"
 else
-    fail "OMG-OS 2.0 kernel image size within 1,016 KiB budget (< 1,040,384 B)" "ksize='$omgos_ksize' out=$img_out"
+    fail "OMG-OS 2.0 kernel image size within 2,040 KiB budget (< 2,088,960 B)" "ksize='$omgos_ksize' out=$img_out"
 fi
 
 # === Pure-OMG Binary Verification of omgos.img & omgos.vhd ===================
@@ -91,12 +91,12 @@ alloc SECTOR_SIZE := 512
 alloc DISK_BYTES := 20_971_520
 alloc VHD_BYTES := 20_972_032
 alloc KERNEL_LBA := 16
-alloc KERNEL_MAX_BYTES := 2032 * 512      # 1,040,384 B (1,016 KiB)
-alloc FS_LBA_START := 2048
-alloc FS_SECTORS := 30_720
+alloc KERNEL_MAX_BYTES := 4080 * 512      # 2,088,960 B (2,040 KiB)
+alloc FS_LBA_START := 4096
+alloc FS_SECTORS := 28_672
 alloc FS_BLOCK := 4096
-alloc FS_BLOCKS := 3840
-alloc FS_TABLE := 30                      # blocks in one copy of the file table
+alloc FS_BLOCKS := 3584
+alloc FS_TABLE := 28                      # blocks in one copy of the file table
 alloc ESP_LBA_START := 32_768
 alloc ESP_SECTORS := 8192
 
@@ -280,7 +280,7 @@ proc main() {
     alloc p1_secs := u32_le(mbr, 458)
     alloc p2_ok := mbr[462] == 0 and mbr[466] == 0xEF and u32_le(mbr, 470) == ESP_LBA_START and u32_le(mbr, 474) == ESP_SECTORS
     if sig_ok and p2_ok and p1_boot == 0x80 and p1_type == 0x83 and p1_lba == FS_LBA_START and p1_secs == FS_SECTORS {
-        ok("mbr", "sig=0x55AA boot=0x80 type=0x83 lba=2048 secs=30720, type=0xEF lba=32768 secs=8192")
+        ok("mbr", "sig=0x55AA boot=0x80 type=0x83 lba=4096 secs=28672, type=0xEF lba=32768 secs=8192")
     } else {
         bad("mbr", f"sig={mbr[510]},{mbr[511]} boot={p1_boot} type={p1_type} lba={p1_lba} secs={p1_secs}")
     }
@@ -295,13 +295,13 @@ proc main() {
         bad("stage2", f"entry=0x{hex(s2[0])} nonzero={s2_nz}")
     }
 
-    # 4. Kernel binary at LBA 16: starts with 0xFC (cld) and fits < 1,016 KiB
+    # 4. Kernel binary at LBA 16: starts with 0xFC (cld) and fits < 2,040 KiB
     alloc khead := read_at(hi, KERNEL_LBA * SECTOR_SIZE, SECTOR_SIZE)
     alloc ksecs := (ksize + SECTOR_SIZE - 1) // SECTOR_SIZE
     alloc after_sec := read_at(hi, (KERNEL_LBA + ksecs) * SECTOR_SIZE, SECTOR_SIZE)
     alloc last_ksec := read_at(hi, (FS_LBA_START - 1) * SECTOR_SIZE, SECTOR_SIZE)
     if khead[0] == 0xFC and count_nonzero(khead) > 16 and ksize > 0 and ksize < KERNEL_MAX_BYTES and count_nonzero(after_sec) == 0 and count_nonzero(last_ksec) == 0 {
-        ok("kernel", f"entry=0xFC size={ksize}B sectors={ksecs}/2032")
+        ok("kernel", f"entry=0xFC size={ksize}B sectors={ksecs}/4080")
     } else {
         bad("kernel", f"entry=0x{hex(khead[0])} size={ksize} after_nz={count_nonzero(after_sec)} last_nz={count_nonzero(last_ksec)}")
     }
@@ -315,7 +315,7 @@ proc main() {
     alloc sb_blocks := u32_le(sb, 16)
     alloc sb_table := u32_le(sb, 20)
     if sb_magic == "OMGFS02" and sb[7] == 0 and sb_ver == 2 and sb_bs == FS_BLOCK and sb_blocks == FS_BLOCKS and sb_table == FS_TABLE {
-        ok("superblock", "OMGFS02 v2 blocks=3840 of 4096 table=30")
+        ok("superblock", "OMGFS02 v2 blocks=3584 of 4096 table=28")
     } else {
         bad("superblock", f"magic={sb_magic} ver={sb_ver} block={sb_bs} blocks={sb_blocks} table={sb_table}")
     }
@@ -492,10 +492,10 @@ check_verify_tag() {
 }
 
 check_verify_tag sizes       "omgos.img is 20,971,520 B & omgos.vhd is 20,972,032 B" "$verify_out"
-check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS (LBA 2048, 30720 sectors), EFI system (LBA 32768, 8192 sectors)" "$verify_out"
+check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS (LBA 4096, 28672 sectors), EFI system (LBA 32768, 8192 sectors)" "$verify_out"
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
-check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
-check_verify_tag superblock  "OMGFS 2 superblock at LBA 2048 (3840 blocks of 4096 bytes, 30 for the file table)" "$verify_out"
+check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 2,040 KiB (2,088,960 B)" "$verify_out"
+check_verify_tag superblock  "OMGFS 2 superblock at LBA 4096 (3584 blocks of 4096 bytes, 28 for the file table)" "$verify_out"
 check_verify_tag omgfs_files "All 17 files are in the file table, with their contents where it says" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 602/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
@@ -713,7 +713,7 @@ cp "$OS_W/omgos.img" "$OS_W/files.img"
 cp "$OS_W/omgos.vhd" "$OS_W/files.vhd"
 head -c 300000 "$OS_W/omgos.img" > "$OS_W/large.bin"
 printf 'short\n' > "$OS_W/short.txt"
-FS_OFF=$((2048 * 512))
+FS_OFF=$((4096 * 512))
 
 # How much is free depends on the size of the programs on it.
 OS_NEW=$(image check "$OS_W/files.img")

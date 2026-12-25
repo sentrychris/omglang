@@ -2,7 +2,7 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 14 files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 14 MiB **OMGFS 2** disk partition pre-loaded with 14 files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
 OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, 4-voice polyphonic sound on HD Audio or a Sound Blaster 16 (or, one note at a time, on the PC speaker), PS/2 and USB keyboards and mice, files kept on an IDE, SATA (AHCI), NVMe or USB disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
@@ -584,7 +584,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
 | `0x0003_1000` – `0x0003_1FFF` | 4 KiB | Where the other processor cores start, in 16-bit mode (`cores.omg`) |
 | `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
-| `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
+| `0x0010_0000` – `0x003F_FFFF` | ≤ 3 MiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000`+ | 32 KiB per GiB | The bitmap of free pages. It goes into the first free piece of memory above 4 MiB that is large enough, which is nearly always here |
 | behind it | dynamic | PMM-allocated physical pages: kernel heap (1–8 MiB at the start, more when it is needed), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
 | MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer (identity-mapped within 0–4 GiB) |
@@ -597,11 +597,11 @@ This is the image that `build_os.omg` makes. A disk that was [installed](install
 
 | Sector (LBA) | Byte Offset | Size | Contents |
 | ------------ | ----------- | ---- | -------- |
-| `0` | `0x000000` | 512 B | Stage 1 MBR bootloader, the sector of stage 2 in its bytes 432 to 439, active partition #1 (`0x80`, type `0x83`, LBA `2048`, `30,720` sectors), partition #2 (type `0xEF`, LBA `32768`, `8,192` sectors), signature `0x55AA` |
+| `0` | `0x000000` | 512 B | Stage 1 MBR bootloader, the sector of stage 2 in its bytes 432 to 439, active partition #1 (`0x80`, type `0x83`, LBA `4096`, `28,672` sectors), partition #2 (type `0xEF`, LBA `32768`, `8,192` sectors), signature `0x55AA` |
 | `1` – `8` | `0x000200` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `9` – `15` | `0x001200` | 3.5 KiB | Reserved |
-| `16` – `2047` | `0x002000` | ≤ 1,016 KiB | 64-bit OMG kernel flat binary (loaded to `0x0010_0000`, starts with `0xFC` `cld`) |
-| `2048` – `32767` | `0x100000` | 15 MiB | The [OMGFS 2](#filesystem) filesystem, 3,840 blocks of 4 KiB: superblock (block 0), the headers of the two copies of the file table (1 and 2), the copies (3 – 32 and 33 – 62), and the contents of files (63 on) |
+| `16` – `4095` | `0x002000` | ≤ 2,040 KiB | 64-bit OMG kernel flat binary (loaded to `0x0010_0000`, starts with `0xFC` `cld`) |
+| `4096` – `32767` | `0x200000` | 14 MiB | The [OMGFS 2](#filesystem) filesystem, 3,584 blocks of 4 KiB: superblock (block 0), the headers of the two copies of the file table (1 and 2), the copies (3 – 32 and 33 – 62), and the contents of files (63 on) |
 | `32768` – `40959` | `0x1000000` | 4 MiB | EFI system partition: FAT16 with `\EFI\BOOT\BOOTX64.EFI`, a PE file with the loader and the same kernel as at LBA `16` |
 | *(VHD only)* | `0x1400000` | 512 B | Microsoft Fixed VHD footer (`"conectix"`, v1.0, disk type `2`, CHS `602/4/17`, deterministic kernel-derived UUID v4, one's-complement checksum) |
 
@@ -812,7 +812,7 @@ Every freshly built image has these files:
 
 ## Running the Test Suite
 
-Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~4 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS 2 superblock & all starter files, `image.omg` and `omgfs.omg` (compared with a model of a filesystem), Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
+Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~4 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 2,040 KiB` size budget, OMGFS 2 superblock & all starter files, `image.omg` and `omgfs.omg` (compared with a model of a filesystem), Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
 
 ```sh
 tests/run.sh os
