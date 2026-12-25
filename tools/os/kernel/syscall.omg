@@ -1246,13 +1246,24 @@ proc time_to_ticks(sec, nsec) {
     return min2(sec, 1_000_000_000) * 100 + (nsec + 9_999_999) // 10_000_000
 }
 
-# The same for a time that begins now, when a part of the current tick is over.
-proc time_from_now(sec, nsec) {
-    alloc ticks := time_to_ticks(sec, nsec)
-    if ticks <= 0 {
-        return ticks
+# When it is enough for a call that may wait for `ms` milliseconds, an int, on clock_ns.
+# Below 0 it may wait for ever, and this is -1.
+proc ms_deadline(ms) {
+    ms := to_int(ms)
+    if ms < 0 {
+        return -1
     }
-    return min2(sec, 1_000_000_000) * 100 + (nsec + __umod(clock_ns(), 10_000_000) + 9_999_999) // 10_000_000
+    return clock_ns() + ms * 1_000_000
+}
+
+# The end of a call's wait, on clock_ns, or -1. A call that is made once more after a
+# signal waits only for the rest.
+proc wait_end(p, end_ns) {
+    if end_ns < 0 {
+        return -1
+    }
+    if __peek64(p + P_UNTIL) == 0 { __poke64(p + P_UNTIL, max2(end_ns, 1)) }
+    return __peek64(p + P_UNTIL)
 }
 
 proc sys_nanosleep(p, uts, uleft) {
@@ -1275,6 +1286,29 @@ proc sys_nanosleep(p, uts, uleft) {
 
 alloc SLEEP_FINE       := 360_000         # ticks: a longer sleep only goes by these
 
+# Sleep on `chan` until sched_wake(chan), or until clock_ns reaches `end_ns`: a
+# sub-tick one-shot (sched_wait_until) wakes it before the next tick when the
+# deadline is near, with the tick as a backstop, and a plain sched_wait handles a
+# long wait or an endless one (`end_ns` of -1). The caller holds the kernel lock
+# (interrupts off), has tested its own wait condition, and loops to test it and
+# for signals (called_away) after each wake. Every call that is told how long to
+# wait does it this way.
+proc wait_till(chan, end_ns) {
+    if end_ns < 0 {
+        sched_wait(chan, -1)
+        return 0
+    }
+    alloc ticks := __udiv(end_ns + 9_999_999, 10_000_000) - pit_ticks
+    if ticks > SLEEP_FINE {
+        sched_wait(chan, ticks)
+    } elif clock_is_late() {
+        sched_wait(chan, 1)
+    } else {
+        sched_wait_until(chan, max2(ticks, 1), clock_tsc(end_ns))
+    }
+    return 0
+}
+
 # Until clock_ns says `end`, which is kept in P_UNTIL for when a signal has cut the call
 # short and it is made again. The time that was left then goes to `uleft`, if that is
 # not 0.
@@ -1283,18 +1317,10 @@ alloc SLEEP_FINE       := 360_000         # ticks: a longer sleep only goes by t
 # before and after must never find that it has slept too little. So a tick that is late
 # is waited for.
 proc sleep_until(p, end, uleft) {
-    if __peek64(p + P_UNTIL) == 0 { __poke64(p + P_UNTIL, end) }
-    end := __peek64(p + P_UNTIL)
+    end := wait_end(p, end)
     alloc flags := hal_irq_save()
     loop clock_ns() < end and called_away(p) == 0 {
-        alloc ticks := __udiv(end + 9_999_999, 10_000_000) - pit_ticks
-        if ticks > SLEEP_FINE {
-            sched_wait(CHAN_NONE, ticks)
-        } elif clock_is_late() {
-            sched_wait(CHAN_NONE, 1)
-        } else {
-            sched_wait_until(CHAN_NONE, max2(ticks, 1), clock_tsc(end))
-        }
+        wait_till(CHAN_NONE, end)
     }
     hal_irq_restore(flags)
     alloc left := end - clock_ns()
@@ -1568,11 +1594,11 @@ proc file_ready(p, d) {
 # Whatever can make a descriptor ready calls poll_wake. That wakes every task
 # that waits here, and each looks at its own descriptors again.
 proc sys_poll(p, ufds, n, ms) {
-    return sys_poll_for(p, ufds, n, poll_ticks(ms))
+    return sys_poll_for(p, ufds, n, ms_deadline(ms))
 }
 
-# The same with a time in ticks: -1 for ever.
-proc sys_poll_for(p, ufds, n, ticks) {
+# The same with an absolute clock_ns() deadline: -1 for ever.
+proc sys_poll_for(p, ufds, n, end_ns) {
     n := n & 0xFFFFFFFF
     if n > FILES_HARD or __ult(limit_of(p, LIMIT_NOFILE), n) != 0 {
         return 0 - EINVAL
@@ -1586,7 +1612,7 @@ proc sys_poll_for(p, ufds, n, ticks) {
     if n > 0 {
         if copy_from_user(space, buf, ufds, n * 8) == 0 { r := 0 - EFAULT }
     }
-    if r == 0 { r := poll_until(p, buf, n, ticks) }
+    if r == 0 { r := poll_until(p, buf, n, end_ns) }
     if n > 0 and r >= 0 {
         if copy_to_user(space, ufds, buf, n * 8) == 0 { r := 0 - EFAULT }
     }
@@ -1610,8 +1636,8 @@ proc buf_give(p, buf) {
 
 # Wait until one of the `n` entries at `buf`, 8 bytes each, has something.
 # Returns how many have, or that a signal came first.
-proc poll_until(p, buf, n, ticks) {
-    alloc until := wait_until(p, ticks)
+proc poll_until(p, buf, n, end_ns) {
+    end_ns := wait_end(p, end_ns)
     alloc ready := 0
     loop 1 {
         alloc seen := poll_events
@@ -1630,16 +1656,12 @@ proc poll_until(p, buf, n, ticks) {
         if ready == 0 and called_away(p) != 0 {
             return CALL_AGAIN_ONLY
         }
-        alloc left := until - pit_ticks
-        if ready > 0 or (ticks >= 0 and left <= 0) {
+        if ready > 0 or (end_ns >= 0 and clock_ns() >= end_ns) {
             break
-        }
-        if ticks < 0 {
-            left := -1
         }
         alloc flags := hal_irq_save()
         if poll_events == seen and called_away(p) == 0 {
-            sched_wait(CHAN_POLL, left)
+            wait_till(CHAN_POLL, end_ns)
         }
         hal_irq_restore(flags)
     }
