@@ -268,6 +268,8 @@ What the machine and its programs are doing is in files below `/proc`, in the fo
 
 `/dev/kmsg` is the kernel's log: the lines that it writes to COM1, except what the terminal shows and what `/bin/init` prints. There is room for the newest 15 KiB. Each `read` gives one line in Linux's format, `6,17,1204000,-;the text`, and waits for the next one at the end. What a program writes there becomes a line of the log and appears on COM1.
 
+What a program reads from a file stays in memory after the file is closed, so the next program that needs it does not wait for the disk, and running programs share the pages of their file with it. This takes at most a quarter of the memory, and is given back when programs or the kernel need it; it counts as free, and `mem` shows how much it is. `3` written to `/proc/sys/vm/drop_caches` gives it back at once.
+
 A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, and a program cannot `chdir` there.
 
 If the disk has a program `/bin/init`, the kernel starts it as `/bin/init --boot` when the desktop is up. It is there to start everything else. It has process number 1, which no other program ever gets, no input, and what it prints appears in the terminal and on COM1. As on Linux, no signal ends it, not even one from itself; it only gets those that it holds back to read them. The programs it starts are ordinary ones, and a program whose parent has ended has no parent (`getppid` gives 0): `/bin/init` does not get to see those. When it ends or crashes, all other programs are ended, and the desktop of the kernel, with its terminal, is what is left. The option `init=none` on the [kernel command line](#kernel-command-line) leaves it out.
@@ -420,7 +422,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `eval <code>` | Evaluate an inline OMG snippet directly on **OMG-VM 2.0** |
 | `ps` | Show all preemptive kernel tasks (`PID`, state, ticks, name) |
 | `kill <pid>` | Terminate a program or a background task (PID 0 `kernel/wm` is protected) |
-| `mem` | Inspect E820 physical RAM pages and coalescing kernel heap stats |
+| `mem` | Inspect E820 physical RAM pages, coalescing kernel heap stats and the closed files kept in memory |
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
 | `lsusb` | List what is plugged into USB, and where the pointer is |

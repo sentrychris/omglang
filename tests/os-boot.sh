@@ -518,6 +518,8 @@ osb_spawn() {
         '^\[TERM\] crowd of 5[0-9], no room for another: true$'
     osb_seen "when they have ended there is room again" '^\[TERM\] \[there is room again\]$'
     osb_expect "subprocess, fork and pty_spawn work" "uspawn" '^\[TERM\] spawn done$'
+    osb_type "uspawn forget"
+    osb_wait '^\[TERM\] forgotten$'
     osb_type "mem"
     osb_wait '^\[TERM\] Kernel Heap'
     osb_expect "a program makes every system call for programs, pipes, signals and terminals" \
@@ -542,6 +544,8 @@ osb_spawn() {
     osb_wait '^\[TERM\] omg@bare:/$ uspawn lines$'
     osb_keys ctrl-c
     osb_seen "Ctrl+C ends one that waits for a line" '^\[TERM\] uspawn (pid [0-9]*) ended, exit code 130$'
+    osb_type "uspawn forget"
+    osb_wait '^\[TERM\] forgotten$' 2
     osb_type "mem"
     osb_wait '^\[TERM\] Kernel Heap' 2
     osb_stop
