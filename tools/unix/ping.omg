@@ -1,0 +1,258 @@
+;;;omg
+
+# ping: asks another machine for a sign of life, and says how long the answer took.
+
+import "../lib/address.omg" as address
+import "lib/cmd.omg" as cmd
+import "lib/icmp.omg" as icmp
+
+cmd.st.usage := "[-4|-6] [-c COUNT] [-i SECONDS] [-w SECONDS] [-W SECONDS] [-s BYTES] [-t HOPS]\n            [-I ADDRESS] [-M do|dont|want] [-p PATTERN] [-a] [-D] [-n] [-O] [-q] HOST"
+cmd.st.wrong := 2
+
+alloc PATIENCE := 10000000              # how long to wait for the first answer at the end
+alloc EMSGSIZE := 90
+alloc o := {}
+
+# What has come and gone. `sent` has the times by number, and `heard` the numbers that
+# were answered; both forget what is older than numbers can tell apart.
+alloc t := {h: 0, six: false, name: "", to: "", body: none, sent: {}, heard: {}, count: 0, answers: 0, again: 0, wrong: 0, least: 0, most: 0, sum: 0, squares: 0, first: 0, last: 0, behind: 0}
+
+proc main() {
+    alloc given := cmd.options("46ac:Dhi:I:M:nOp:qs:t:vw:W:", {help: "h", count: "c", interval: "i", size: "s", ttl: "t", timeout: "W", quiet: "q"})
+    for key in dict_keys(given) { o[key] := given[key] }
+    if o.h > 0 { cmd.help() }
+    if length(o.rest) != 1 { cmd.bad_usage(length(o.rest) == 0 ? "which machine?" : "one machine at a time") }
+    o.count := o.c == none ? 0 : cmd.number(o.c, "-c")
+    if o.c != none and o.count < 1 { cmd.fail("-c: at least 1") }
+    o.pause := o.i == none ? 1000000 : icmp.micros(o.i, "-i")
+    if o.pause < 2000 and user_ids().uid != 0 { cmd.fail("-i: at least 0.002, only root may ask more often") }
+    o.until := o.w == none ? none : icmp.micros(o.w, "-w")
+    o.wait := o.W == none ? PATIENCE : icmp.micros(o.W, "-W")
+    if o.M != none and not (o.M in ["do", "dont", "want"]) { cmd.fail("-M: do, dont or want") }
+    alloc size := o.s == none ? 56 : cmd.number(o.s, "-s")
+
+    if o.I != none and address.read(o.I) == none { cmd.fail("-I needs an address of this machine") }
+    alloc kind := o["4"] > 0 ? 4 : o["6"] > 0 ? 6 : o.I != none ? (length(address.read(o.I)) == 16 ? 6 : 4) : 0
+    t.name := o.rest[0]
+    t.to := icmp.addresses(t.name, kind)[0]
+    t.six := length(address.read(t.to)) == 16
+    alloc most := t.six ? 65527 : 65507
+    if size > most { cmd.fail(f"-s: at most {most}") }
+    t.body := filled(size)
+
+    try { t.h := udp_open("icmp:" + (o.I ?? (t.six ? "::" : "0.0.0.0")), 0) } except e {
+        cmd.fail(cmd.errno(e) == 13 ? "this system lets nobody in your group ask (/proc/sys/net/ipv4/ping_group_range)" : (o.I == none ? "" : o.I + ": ") + cmd.why(e))
+    }
+    alloc how := {errors: true, tell_hops: true}
+    if o.t != none {
+        how.hops := cmd.number(o.t, "-t")
+        if how.hops < 1 or how.hops > 255 { cmd.fail("-t: from 1 to 255") }
+    }
+    if o.M == "do" or o.M == "dont" { how.whole := o.M == "do" }
+    udp_set(t.h, how)
+    alloc from := o.I == none ? "" : f"from {o.I} : "
+    cmd.line(f"PING {t.name} ({icmp.short(t.to)}) {from}{size}" + (t.six ? " data bytes" : f"({size + 28}) bytes of data."))
+    cmd.flush()
+    go()
+    end()
+}
+
+# What a question carries: bytes that count up, or the pattern of -p again and again.
+proc filled(size) {
+    alloc pattern := to_bytes(0..256)
+    if o.p != none {
+        alloc text := length(o.p) % 2 == 1 ? "0" + o.p : o.p
+        alloc some := []
+        for i in 0..length(text) // 2 {
+            alloc n := address.number(text[i * 2:i * 2 + 2], 16, 255)
+            if n == none { cmd.fail(f"-p: '{o.p}' is not in hexadecimal") }
+            append(some, n)
+        }
+        if length(some) == 0 or length(some) > 16 { cmd.fail("-p: from 1 to 16 bytes") }
+        pattern := to_bytes(some)
+        cmd.line("PATTERN: 0x" + list_join([hex(b + 256)[1:] for b in some], ""))
+    }
+    alloc parts := []
+    alloc n := 0
+    loop n < size {
+        append(parts, pattern)
+        n += length(pattern)
+    }
+    return cmd.join(parts)[:size]
+}
+
+# Ask and listen, until there is enough or somebody presses Ctrl-C.
+proc go() {
+    alloc before := interrupted()
+    alloc start := clock_us()
+    alloc next := start
+    alloc over := none                  # when to stop waiting for the last answers
+    loop interrupted() == before {
+        alloc now := clock_us()
+        alloc stop := o.until == none ? none : start + o.until
+        if stop != none and (now >= stop or t.wrong > 0) { return none }
+        if o.count > 0 and t.answers + t.wrong >= o.count { return none }
+        # With -w it is the answers that count, and not the questions.
+        if o.count == 0 or t.count < o.count or stop != none {
+            if now >= next {
+                if o.O > 0 and t.count > 0 and has_key(t.sent, t.count & 65535) and not has_key(t.heard, t.count & 65535) and o.q == 0 {
+                    say(f"no answer yet for icmp_seq={t.count & 65535}")
+                }
+                ask()
+                next := next + o.pause > now ? next + o.pause : now + o.pause
+                over := none
+                hear(0)
+                continue
+            }
+            if stop == none or next < stop { stop := next }
+        } else {
+            if over == none {
+                over := now + (t.answers == 0 ? o.wait : t.most * 2 > o.pause ? t.most * 2 : o.pause)
+            }
+            if now >= over { return none }
+            if stop == none or over < stop { stop := over }
+        }
+        # Less than a millisecond is waited for awake.
+        hear((stop - now) // 1000)
+    }
+}
+
+proc ask() {
+    t.count += 1
+    alloc turn := t.count & 65535
+    if has_key(t.heard, turn) { dict_delete(t.heard, turn) }
+    alloc b := icmp.question(t.six, turn, t.body)
+    alloc tries := 0
+    loop true {
+        alloc now := clock_us()
+        t.sent[turn] := now
+        if t.count == 1 { t.first := now }
+        t.last := now
+        try {
+            udp_send(t.h, b, t.to, 0)
+            return none
+        } except e {
+            # That may be about an earlier one, which this call only has to tell.
+            alloc before := t.wrong
+            alloc about := troubles()
+            if about == "sent" and tries < 3 {
+                tries += 1
+                continue
+            }
+            if about == "none" {
+                if t.count == 1 { cmd.fail(cmd.why(e)) }
+                cmd.warn(cmd.why(e))
+            }
+            return none
+        }
+    }
+}
+
+# Take what the system has to tell about packets that did not arrive. Returns "none",
+# "sent" when it was about some that were on their way, and "here" when one did not
+# get out of this machine.
+proc troubles() {
+    alloc about := "none"
+    loop true {
+        alloc e := udp_error(t.h)
+        if e == none { return about }
+        if e["from"] == "" {
+            about := "here"
+            t.wrong += 1
+            if o.q == 0 { cmd.warn("local error: " + (e.error == EMSGSIZE ? f"message too long, mtu={e.info}" : f"error {e.error}")) }
+            continue
+        }
+        if about == "none" { about := "sent" }
+        alloc turn := icmp.turn_of(e.data)
+        if turn == none or not has_key(t.sent, turn) { continue }
+        t.wrong += 1
+        if o.q == 0 { say(f"From {icmp.short(e["from"])} icmp_seq={turn} {icmp.what_happened(t.six, e)}") }
+    }
+}
+
+# Wait for answers for so many milliseconds, or until one has come.
+proc hear(ms) {
+    alloc got := udp_recv(t.h, ms)
+    alloc now := clock_us()
+    if got == none {
+        troubles()
+        return none
+    }
+    alloc [b, from, _port, hops] := got
+    alloc turn := icmp.turn_of(b)
+    if not icmp.is_answer(t.six, b) or not has_key(t.sent, turn) { return none }
+    alloc took := now - t.sent[turn]
+    alloc again := has_key(t.heard, turn)
+    if again { t.again += 1 } else {
+        t.heard[turn] := true
+        t.answers += 1
+        alloc behind := (t.count - turn & 65535) + 1
+        if behind > t.behind { t.behind := behind }
+    }
+    t.least := t.answers + t.again == 1 or took < t.least ? took : t.least
+    t.most := took > t.most ? took : t.most
+    t.sum += took
+    t.squares += took * took
+    if o.q > 0 { return none }
+    alloc who := o.n > 0 ? icmp.short(from) : icmp.who(from, t.to, t.name)
+    alloc text := f"{length(b)} bytes from {who}: icmp_seq={turn} ttl={hops} time={shown(took)} ms"
+    alloc body := b[icmp.HEAD:]
+    if again { text += " (DUP!)" }
+    if length(body) < length(t.body) { text += " (truncated)" } elif body != t.body {
+        for i, c in t.body {
+            if body[i] != c {
+                text += f"\nwrong data byte #{i} should be 0x{hex(c)} but was 0x{hex(body[i])}"
+                break
+            }
+        }
+    }
+    say((o.a > 0 ? "\a" : "") + text)
+}
+
+proc say(text) {
+    if o.D > 0 {
+        alloc now := time_us()
+        text := f"[{now // 1000000}.{f"{1000000 + now % 1000000}"[1:]}] " + text
+    }
+    cmd.line(text)
+    cmd.flush()
+}
+
+# Milliseconds with as many digits as say something.
+proc shown(n) {
+    if n >= 99950 { return f"{(n + 500) // 1000}" }
+    if n >= 9995 { return f"{(n + 50) // 1000}.{(n + 50) % 1000 // 100}" }
+    if n >= 1000 { return f"{(n + 5) // 1000}.{cmd.two((n + 5) % 1000 // 10)}" }
+    return exact(n)
+}
+
+proc exact(n) { return f"{n // 1000}.{f"{1000 + n % 1000}"[1:]}" }
+
+proc end() {
+    cmd.line(f"\n--- {t.name} ping statistics ---")
+    cmd.line(f"{t.count} packets transmitted, {t.answers} received, " + (t.again > 0 ? f"+{t.again} duplicates, " : "") +
+        (t.wrong > 0 ? f"+{t.wrong} errors, " : "") + f"{percent(t.count - t.answers, t.count)}% packet loss, time {(t.last - t.first) // 1000}ms")
+    if t.answers > 0 {
+        alloc n := t.answers + t.again
+        alloc mean := t.sum // n
+        alloc spread := t.squares // n - mean * mean
+        cmd.line(f"rtt min/avg/max/mdev = {exact(t.least)}/{exact(mean)}/{exact(t.most)}/{exact(int(sqrt(float(spread < 0 ? 0 : spread))))} ms" + (t.behind > 1 ? f", pipe {t.behind}" : ""))
+    } else { cmd.line("") }
+    # With -w, all that were asked for have to have come.
+    cmd.st.code := t.answers == 0 or (o.until != none and t.answers < o.count) ? 1 : 0
+}
+
+# As the usual one shows it: 100%, 0%, 33.3333%.
+proc percent(part, whole) {
+    if whole == 0 { return "0" }
+    if part * 100 % whole == 0 { return f"{part * 100 // whole}" }
+    alloc digits := part * 100 // whole >= 10 ? 4 : part * 100 >= whole ? 5 : 6
+    alloc by := 1
+    for _ in 0..digits { by *= 10 }
+    alloc n := (part * 100 * by * 2 // whole + 1) // 2
+    alloc text := f"{n // by}.{f"{by + n % by}"[1:]}"
+    loop text[length(text) - 1] == "0" { text := text[:length(text) - 1] }
+    return text
+}
+
+cmd.run("ping", main)
