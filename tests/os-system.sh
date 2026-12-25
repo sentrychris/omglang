@@ -317,9 +317,18 @@ fi
 # This time everything is typed on a USB keyboard, which has keys for the volume, too, and
 # the computer is a notebook with a battery (tests/power/qemu.asl), and with an adapter for
 # wireless networks that a program imitates, like the access point.
-oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci,id=usb -device usb-kbd -acpitable file=tests/power/qemu.aml \
-    -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
-    -chardev "socket,id=adapter,server=on,wait=off,path=$OSS_W/adapter.sock" -device usb-redir,chardev=adapter,bus=usb.0
+# Its cable leads a port of this computer to its port for SSH; another program may have that
+# one here, and then QEMU ends at once.
+"$OMG_NATIVE" --build tools/ssh/ssh.omg "$OSS_W/ssh" > /dev/null
+for oss_i in 1 2 3 4 5; do
+    oss_ssh=$((20000 + RANDOM % 20000))
+    oss_start uefi -bios "$OSS_OVMF" -device qemu-xhci,id=usb -device usb-kbd -acpitable file=tests/power/qemu.aml \
+        -device intel-hda -device hda-output,audiodev=snd0 -audiodev none,id=snd0 \
+        -chardev "socket,id=adapter,server=on,wait=off,path=$OSS_W/adapter.sock" -device usb-redir,chardev=adapter,bus=usb.0 \
+        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$oss_ssh-:22" -device virtio-net-pci,netdev=n0
+    sleep 0.5
+    kill -0 "$OSS_PID" 2> /dev/null && break
+done
 for ((oss_i = 0; oss_i < 100; oss_i++)); do [ -S "$OSS_W/adapter.sock" ] && break; sleep 0.1; done
 oss_port=$((12000 + ($$ * 17 + RANDOM) % 7000))
 "$OSS_W/usb_wifi" "$OSS_W/adapter.sock" "$oss_port" quiet > "$OSS_W/adapter" 2>&1 &
@@ -344,6 +353,14 @@ assert_eq "the access point has seen both, and that it left" "is in, leaves, is 
     "$(sed -n 's/^[0-9a-f]* \(is in\|leaves\)$/\1/p' "$OSS_W/point" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
 assert_eq "and nobody has treated the adapter badly" "" "$(grep complaint "$OSS_W/adapter")"
 exec 8>&-
+# SSH was off, and somebody inside has turned it on and told the firewall.
+oss_until "sshd: "
+sed -n "s/.*test: sshd: \([^ ]* [^ ]*\).*/[127.0.0.1]:$oss_ssh \1/p" "$OSS_LOG" | tr -d '\r' > "$OSS_W/known"
+printf '#!/bin/sh\necho engine\n' > "$OSS_W/password"
+chmod +x "$OSS_W/password"
+assert_eq "she logs in over the network with the same password" "uid=1000(ada) /home/ada note.txt" \
+    "$(SSH_ASKPASS="$OSS_W/password" SSH_ASKPASS_REQUIRE=force within 60 "$OSS_W/ssh" -F none -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$OSS_W/known" \
+        -p "$oss_ssh" ada@127.0.0.1 'id | cut -d" " -f1; pwd; ls note.txt' < /dev/null 2>&1 | tr '\n' ' ' | sed 's/ $//')"
 echo system_powerdown 2> /dev/null >&9
 for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
     kill -0 "$OSS_PID" 2> /dev/null || break
