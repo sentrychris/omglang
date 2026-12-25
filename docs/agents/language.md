@@ -527,6 +527,15 @@ resolve in order: (1) relative to the importing file, (2) beside the
 running executable (`bin/std/`), (3) relative to `current_dir`, and
 (4) the parent of the executable's directory (`<repo>/std/`). Both
 `"std/str"` and `"std/str.omg"` resolve to the same cached module.
+
+Paths starting with `packages/` are first taken as they are written, like
+any other. If there is no such file, the compiler goes up from the
+importing file to the first directory with a manifest, `omg.toml`, and
+looks in the folder `packages` there, or, for a file that belongs to a
+package in such a folder itself, among its neighbours. `"packages/shapes"`
+is `packages/shapes/shapes.omg`, and `"packages/shapes/round"` is
+`packages/shapes/round.omg`. Nothing outside the project is searched.
+
 OMG ships 19 zero-dependency pure-OMG standard library modules:
 
 | Module | What it provides |
