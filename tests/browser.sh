@@ -272,7 +272,7 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/scripts.html --page-only --size 480x640 \
         --screenshot "$BR_W/scripts.png" >/dev/null 2>&1
     assert_eq "... and so are Hindi, Khmer, Burmese and others" \
-        "ffc76313ac600e5c26dc1c1aefe9b672b65bf9b01ea92eca22280fe7c511b13a" "$(br sum "$BR_W/scripts.png")"
+        "c49cb06579a3eec671f7f02eaa3c7fc2832ebf8d778c383081f72a84d8b74a01" "$(br sum "$BR_W/scripts.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
@@ -387,6 +387,9 @@ $(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/page
     assert_eq "scripts and autofocus: who gets the keyboard is who gets it in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-focus.txt)" \
         "$(for br_part in "" "#main" "#plain"; do br_page --page-only --size 1000x600 "$BR_AT/page/focus.html$br_part"; done)"
+    assert_eq "a line is as high as the fonts of all its letters want, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-heights.txt)" \
+        "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 700x700 tests/browser/pages/js/heights.html)"
     # Chinese, Japanese and Korean (tools/typing): in fields, never in one for
     # a password, and in the bar that looks for text. The list is open when
     # the picture is taken.
