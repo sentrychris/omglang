@@ -467,7 +467,9 @@ pixel.
   profiles are not looked at, here or in the other kinds.
 
 A file that ends early shows the rows that it has, and is clear below
-them.
+them. `image.upright(bytes)` also turns a photograph the way the camera
+was held, which JPEG and PNG files note in an Exif block. The browser
+shows every picture like that; `image-orientation` in CSS is not known.
 
 Pictures are scaled to the size the page gives them, by averaging when
 made smaller. A page is shown as soon as its text is laid out and its
