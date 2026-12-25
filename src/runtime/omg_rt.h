@@ -225,19 +225,29 @@ static inline Value omg_str_from_obj(OmgStr *s) {
 static inline const char *omg_str_data(Value v) { return v.v.s->data; }
 static inline size_t omg_str_len(Value v) { return v.v.s->len; }
 
-/* Memory that was asked for in large blocks counts towards the next search
- * for values that hold each other (omg_collect). */
+/* How much memory there is in blocks of a page or more. Much more of it than
+ * at the last search for values that hold each other is a reason for the next
+ * (omg_collect). */
+#define OMG_BIG_BLOCK 4096
+#define OMG_BIG_FIRST ((int64_t)8 << 20)
 static int omg_cycles_due = 0;      /* look at the next place where it may be done */
-static size_t omg_big_asked = 0;    /* bytes of large blocks since the last search */
-static size_t omg_big_limit = 256u << 20;
+static int64_t omg_big_bytes = 0;
+static int64_t omg_big_limit = OMG_BIG_FIRST;
 
-static inline void omg_asked(size_t bytes) {
-    if (bytes >= 65536 && (omg_big_asked += bytes) >= omg_big_limit) omg_cycles_due = 1;
+/* A block that had `was` bytes, or 0, has `now` bytes, or 0. */
+static inline void omg_block(size_t was, size_t now) {
+    if (was >= OMG_BIG_BLOCK) omg_big_bytes -= (int64_t)was;
+    if (now >= OMG_BIG_BLOCK && (omg_big_bytes += (int64_t)now) >= omg_big_limit) omg_cycles_due = 1;
+}
+
+/* The size of the block with the text of s (see omg_str_extend). */
+static inline size_t omg_str_block(const OmgStr *s) {
+    return s->room ? (size_t)1 << s->room : s->len;
 }
 
 /* Allocate an OmgStr + inline NUL-terminated byte buffer in one malloc. */
 static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
-    omg_asked(len);
+    omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr) + len + 1);
     if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
     char *buf = (char *)(s + 1);
@@ -270,7 +280,7 @@ static Value omg_str_n_chars(const char *data, size_t len, size_t chars) {
 /* Wrap a NUL-terminated buffer from malloc (`data[len] == '\0'`) without
  * copying its contents. The string frees it. */
 static Value omg_str_take(const char *data, size_t len) {
-    omg_asked(len);
+    omg_block(0, len);
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
     if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
     s->rc = 1;
@@ -1909,7 +1919,7 @@ static OmgList *omg_list_alloc(int cap) {
     l->at = omg_node_add(l, OMG_NODE_LIST);
     l->len = 0;
     l->cap = cap < 0 ? 0 : cap;
-    omg_asked((size_t)l->cap * sizeof(Value));
+    omg_block(0, (size_t)l->cap * sizeof(Value));
     l->items = l->cap > 0 ? (Value *)malloc(l->cap * sizeof(Value)) : NULL;
     if (l->cap > 0 && !l->items) { fprintf(stderr, "out of memory\n"); exit(1); }
     return l;
@@ -1922,9 +1932,9 @@ static void omg_list_push(OmgList *l, Value v) {
         int newcap = l->cap < 4 ? 4 : l->cap * 2;
         Value *items = (Value *)realloc(l->items, newcap * sizeof(Value));
         if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        omg_block((size_t)l->cap * sizeof(Value), (size_t)newcap * sizeof(Value));
         l->items = items;
         l->cap = newcap;
-        omg_asked(newcap * sizeof(Value));
     }
     l->items[l->len++] = v;
 }
@@ -2140,7 +2150,7 @@ static OmgBytes *omg_bytes_alloc(int cap) {
     b->rc = 1;
     b->len = 0;
     b->cap = cap < 0 ? 0 : cap;
-    omg_asked((size_t)b->cap);
+    omg_block(0, (size_t)b->cap);
     b->data = b->cap > 0 ? (unsigned char *)malloc((size_t)b->cap) : NULL;
     if (b->cap > 0 && !b->data) { fprintf(stderr, "out of memory\n"); exit(1); }
     return b;
@@ -2177,9 +2187,9 @@ static void omg_bytes_push(OmgBytes *b, unsigned char c) {
         int newcap = b->cap < 16 ? 16 : b->cap * 2;
         unsigned char *data = (unsigned char *)realloc(b->data, (size_t)newcap);
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        omg_block((size_t)b->cap, (size_t)newcap);
         b->data = data;
         b->cap = newcap;
-        omg_asked((size_t)newcap);
     }
     b->data[b->len++] = c;
 }
@@ -2397,11 +2407,13 @@ OMG_NOINLINE static void omg_free_object(Value v) {
         OmgStr *t = v.v.s;
         OmgPlace *place = omg_place(t);
         if (place->s == t) place->s = NULL;
+        omg_block(omg_str_block(t), 0);
         if (t->data != (const char *)(t + 1)) free((char *)t->data);
         free(t);
         return;
     }
     if (v.tag == OMG_BYTES) {
+        omg_block((size_t)v.v.y->cap, 0);
         free(v.v.y->data);
         free(v.v.y);
         return;
@@ -2411,6 +2423,7 @@ OMG_NOINLINE static void omg_free_object(Value v) {
     if (v.tag == OMG_LIST) {
         OmgList *l = v.v.l;
         for (int i = 0; i < l->len; i++) omg_dec(l->items[i]);
+        omg_block((size_t)l->cap * sizeof(Value), 0);
         free(l->items);
         omg_node_gone(l->at);
         free(l);
@@ -2421,6 +2434,7 @@ OMG_NOINLINE static void omg_free_object(Value v) {
             free(d->entries[i].key);
             omg_dec(d->entries[i].val);
         }
+        omg_block((size_t)d->cap * sizeof(OmgDictEntry), 0);
         free(d->entries);
         free(d->index);
         omg_node_gone(d->at);
@@ -2512,7 +2526,7 @@ static int omg_recount_all(int by) {
 
 OMG_NOINLINE static void omg_collect(void) {
     omg_cycles_due = 0;
-    omg_big_asked = 0;
+    int64_t big = omg_big_bytes;
     if (!omg_recount_all(-1)) {
         /* Something holds a node and has no count for it. Then nothing can
          * be told from the counts: put them back, and never look again. */
@@ -2523,7 +2537,7 @@ OMG_NOINLINE static void omg_collect(void) {
         omg_recount_all(1);
         for (uint32_t i = 0; i < omg_nodes_len; i++) OMG_AT(omg_nodes[i]) = i;
         omg_nodes_limit = UINT32_MAX;
-        omg_big_limit = SIZE_MAX;
+        omg_big_limit = INT64_MAX;
         return;
     }
     uint32_t n = omg_nodes_len;
@@ -2569,11 +2583,13 @@ OMG_NOINLINE static void omg_collect(void) {
         }
         switch (wait[i] & OMG_NODE_BITS) {
             case OMG_NODE_LIST:
+                omg_block((size_t)((OmgList *)p)->cap * sizeof(Value), 0);
                 free(((OmgList *)p)->items);
                 break;
             case OMG_NODE_DICT: {
                 OmgDict *d = (OmgDict *)p;
                 for (int k = 0; k < d->used; k++) free(d->entries[k].key);
+                omg_block((size_t)d->cap * sizeof(OmgDictEntry), 0);
                 free(d->entries);
                 free(d->index);
                 break;
@@ -2595,7 +2611,12 @@ OMG_NOINLINE static void omg_collect(void) {
     if (most < 1u << 20) most = 1u << 20;
     omg_nodes_limit = limit > UINT32_MAX ? UINT32_MAX : (uint32_t)limit;
     omg_nodes_most = most > UINT32_MAX ? UINT32_MAX : (uint32_t)most;
-    omg_big_limit = ((size_t)256 << 20) * (omg_search_poor ? 8 : 1);
+    /* A few nodes can hold much memory, so there is also a search when there
+     * is twice as much as now; or 8 times, but no more than 1 GiB on top of
+     * it, when this search did not find an eighth of it. */
+    int64_t more = omg_big_bytes, gib = (int64_t)1 << 30;
+    if ((big - omg_big_bytes) * 8 <= big && more < gib) more = more * 7 > gib ? gib : more * 7;
+    omg_big_limit = omg_big_bytes + (more < OMG_BIG_FIRST ? OMG_BIG_FIRST : more);
 }
 
 static inline int omg_dict_entry_is(const OmgDictEntry *e, const char *key, size_t klen, uint32_t h) {
@@ -2644,9 +2665,9 @@ static void omg_dict_refit(OmgDict *d) {
     while (cap < n * 2) cap *= 2;
     OmgDictEntry *entries = (OmgDictEntry *)realloc(d->entries, (size_t)cap * sizeof(OmgDictEntry));
     if (!entries) { fprintf(stderr, "out of memory\n"); exit(1); }
+    omg_block((size_t)d->cap * sizeof(OmgDictEntry), (size_t)cap * sizeof(OmgDictEntry));
     d->entries = entries;
     d->cap = cap;
-    omg_asked((size_t)cap * sizeof(OmgDictEntry));
     free(d->index);
     d->index = NULL;
     if (cap <= OMG_DICT_SCAN_MAX) return;
@@ -3673,6 +3694,7 @@ static void omg_str_extend(OmgStr *a, Value b) {
         char *data = (char *)realloc(old, (size_t)1 << room);
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
         if (!old) memcpy(data, a->data, a->len);
+        omg_block(omg_str_block(a), (size_t)1 << room);
         a->data = data;
         a->room = room;
         if (own) text = data;
@@ -3701,6 +3723,7 @@ static void omg_list_extend(OmgList *a, OmgList *b) {
         if (cap < a->len + n) cap = a->len + n;
         Value *items = (Value *)realloc(a->items, (size_t)cap * sizeof(Value));
         if (!items) { fprintf(stderr, "out of memory\n"); exit(1); }
+        omg_block((size_t)a->cap * sizeof(Value), (size_t)cap * sizeof(Value));
         a->items = items;
         a->cap = cap;
     }
@@ -3718,6 +3741,7 @@ static void omg_bytes_extend(OmgBytes *a, OmgBytes *b) {
         if (cap < a->len + n) cap = a->len + n;
         unsigned char *data = (unsigned char *)realloc(a->data, (size_t)cap);
         if (!data) { fprintf(stderr, "out of memory\n"); exit(1); }
+        omg_block((size_t)a->cap, (size_t)cap);
         a->data = data;
         a->cap = cap;
     }
@@ -4631,6 +4655,7 @@ static Value omg_pk_make(Value v, const OmgList *known) {
     out.v.y->data = b.p;
     out.v.y->len = (int)b.len;
     out.v.y->cap = b.cap > INT32_MAX ? INT32_MAX : (int)b.cap;
+    omg_block(0, (size_t)out.v.y->cap);
     return out;
 }
 

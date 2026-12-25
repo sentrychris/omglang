@@ -16,7 +16,7 @@ CYC_W="$TMPDIR_TEST/cycles"
 mkdir -p "$CYC_W"
 
 section "Values that hold each other are freed"
-cyc_shapes="tree button counter even_odd lists local_class ring thrown"
+cyc_shapes="tree button counter even_odd lists local_class ring window thrown"
 cyc_freed="$(printf '%s: freed\n' $cyc_shapes)"$'\n[]'
 cyc_run() {
     local label="$1"
