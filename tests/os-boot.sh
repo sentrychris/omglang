@@ -1500,6 +1500,47 @@ osb_type "eval emit 6*9"
 osb_wait '^\[TERM\] 54$'
 assert_eq "another keyboard can be plugged in instead" "0" "$?"
 osb_stop
+
+# A tablet, which virtual machines have for a mouse, says where the pointer is. So
+# must the device file: whoever opens it does not know where the pointer was. Only
+# the other language of QEMU's monitor (QMP) can move one.
+mkfifo "$OSB_W/qmp.in" "$OSB_W/qmp.out"
+cat "$OSB_W/qmp.out" > "$OSB_W/qmp.log" &
+osb_start tablet "$OSB_W/spawn.img" -snapshot -device qemu-xhci,id=usb -device usb-tablet,bus=usb.0 \
+    -chardev "pipe,id=qmp,path=$OSB_W/qmp" -mon chardev=qmp,mode=control \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+exec 8> "$OSB_W/qmp.in"
+osb_tablet() {
+    local event events=""
+    for event in "$@"; do
+        case "$event" in
+            x* | y*) event="{\"type\": \"abs\", \"data\": {\"axis\": \"${event%%[0-9]*}\", \"value\": ${event#?}}}" ;;
+            *) event="{\"type\": \"btn\", \"data\": {\"button\": \"left\", \"down\": $event}}" ;;
+        esac
+        events="$events${events:+, }$event"
+    done
+    echo "{\"execute\": \"input-send-event\", \"arguments\": {\"events\": [$events]}}" >&8
+}
+echo '{"execute": "qmp_capabilities"}' >&8
+osb_wait '^\[OMG-OS\] USB 0 port .*, mouse$' && osb_wait '^\[OMG-OS\] Desktop ready'
+osb_tablet x8192 y24576
+sleep 0.3
+osb_type "lsusb"
+osb_wait '^\[TERM\] The pointer is at 256, 575$'
+assert_eq "a tablet's pointer is where it says" "0" "$?"
+osb_type "uscreen place"
+osb_wait '^\[TERM\] ready for the mouse$'
+osb_tablet true
+osb_wait '^\[TERM\] mouse 1 272 1$'
+osb_tablet x100 y32767
+osb_wait '^\[TERM\] mouse 3 0 100$'
+osb_tablet false
+osb_wait '^\[TERM\] uscreen (pid [0-9]*) ended, exit code 0$'
+assert_eq "it is told the place, also when that has not changed" \
+    "3 0 8192,3 1 24576,1 272 1,3 0 100,3 1 32767,3 0 100,3 1 32767,1 272 0," \
+    "$(sed -n 's/^\[TERM\] mouse //p' "$OSB_LOG" | tr '\n' ',')"
+exec 8>&-
+osb_stop
 }
 
 # === USB sticks =============================================================
