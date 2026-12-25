@@ -38,7 +38,7 @@ alloc BIOS_FIRST := 2048
 alloc EFI_FIRST := BIOS_FIRST + slots.COUNT
 alloc EFI_COUNT := 131_072
 alloc FILES_FIRST := EFI_FIRST + EFI_COUNT
-alloc FILES_MOST := 1 << 32             # sectors, 2 TiB: the kernel keeps 64 MiB in memory for that
+alloc FILES_MOST := fs.MOST_BLOCKS * 8  # sectors, 55 TiB
 alloc SPARE := 32 * MIB                 # room for the first files of the person
 alloc EFI_WHEN := 1_798_156_800         # what the files in the partition for UEFI are dated
 
@@ -87,7 +87,7 @@ proc system_here(root) {
 # The one in a disk image: as build_os.omg makes it, or of an installed disk, and then
 # the one of its two systems that works.
 proc system_in(disk) {
-    alloc found := [p for p in table.read(disk).parts if disk.read(p.first * SECTOR, 7) == string_bytes("OMGFS02")]
+    alloc found := [p for p in table.read(disk).parts if disk.read(p.first * SECTOR, 7) == string_bytes("OMGFS03")]
     if length(found) == 0 { panic("there is no OMG OS in it") }
     alloc v := fs.open(disk, found[0].first * SECTOR)
     alloc top := ""
@@ -96,9 +96,8 @@ proc system_in(disk) {
         top := home(rec == none ? 1 : rec.works)
     }
     alloc files := []
-    for i in 1..v.entries {
+    for [path, i] in fs.all_names(v) {
         if fs.kind(v, i) != fs.FILE and fs.kind(v, i) != fs.LINK { continue }
-        alloc path := fs.full_path(v, i)
         if path[:length(top)] != top { continue }
         path := path[length(top):]
         for part in PARTS {
@@ -211,7 +210,7 @@ proc settings(name, zone) {
 
 # How many bytes a disk has to have for this system, and later the next one.
 proc room_needed(system) {
-    # The table of a small OMGFS takes a 64th of it.
+    # OMG OS keeps a 64th free, and what is known about the files needs a little.
     alloc files := (2 * total(system, fs.BLOCK) + SPARE) * 64 // 62 + MIB
     return FILES_FIRST * SECTOR + luks.FIRST + files + MIB
 }
@@ -289,7 +288,7 @@ proc install(disk, system, more, secret, when, say) {
         key := luks.make(disk, FILES_FIRST * SECTOR, string_bytes(secret.password), secret.how, {keyboard: secret.keyboard})
     }
     alloc files := files_of(disk, key)
-    alloc v := fs.format(files.disk, files.at, (FILES_FIRST + room(sectors)) * SECTOR // fs.BLOCK - files.at // fs.BLOCK, when)
+    alloc v := fs.format(files.disk, files.at, _room_at(disk, files.at) // fs.BLOCK, when, random_bytes(24))
     _links(v, when)
     _copy_all(v, system, home(1), when, all, say)
     for path, content in more { fs.write(v, path, content, when) }
@@ -316,6 +315,12 @@ proc files_of(disk, key) {
     at += luks.read(disk, at).first
     return {disk: luks.over(disk, at, key), at: at}
 }
+
+# The filesystem there, on a disk that was installed.
+proc _open(disk, files) { return fs.open_in(files.disk, files.at, _room_at(disk, files.at)) }
+
+# How many bytes it can have from byte `at` of the disk.
+proc _room_at(disk, at) { return (FILES_FIRST + room(disk.size // SECTOR)) * SECTOR - at }
 
 proc is_encrypted(disk) { return disk.size > FILES_FIRST * SECTOR + luks.FIRST and luks.is_at(disk, FILES_FIRST * SECTOR) }
 
@@ -403,9 +408,9 @@ alloc NO_ASKS := "this system cannot be on an encrypted disk: it has nothing tha
 # said about its files.
 proc repair_fault(disk, key) {
     alloc locked := is_encrypted(disk)
-    if not locked and (disk.size < FILES_FIRST * SECTOR + MIB or disk.read(FILES_FIRST * SECTOR, 7) != string_bytes("OMGFS02")) {
-        return "there is no installed OMG OS on it"
-    }
+    alloc there := locked
+    if disk.size > FILES_FIRST * SECTOR + MIB and not locked { there := fs.is_at(disk, FILES_FIRST * SECTOR, _room_at(disk, FILES_FIRST * SECTOR)) }
+    if not there { return "there is no installed OMG OS on it" }
     # The files of an old system stay where they were when a disk is divided for
     # another one.
     alloc parts := table.read(disk).parts
@@ -422,7 +427,7 @@ proc repair_fault(disk, key) {
             return ""
         }
         alloc files := files_of(disk, key)
-        alloc wrong := fs.check(fs.open(files.disk, files.at))
+        alloc wrong := fs.check_files(_open(disk, files))
         return length(wrong) == 0 ? "" : f"its files are damaged: {wrong[0]}"
     } except e {
         return f"its files are damaged: {fs.reason(e)}"
@@ -446,7 +451,8 @@ proc repair(disk, system, key, when, say) {
     alloc all := total(system, 1)
     alloc start := BIOS_FIRST * SECTOR
     alloc files := files_of(disk, key)
-    alloc v := fs.open(files.disk, files.at)
+    alloc v := _open(disk, files)
+    fs.mend(v, false)
     alloc name := release_of(system).name
 
     # As for an update (../update/apply.omg): until all of it is there, nothing says
@@ -461,10 +467,8 @@ proc repair(disk, system, key, when, say) {
     }
     slots.clear(disk, start, slot)
     say("Clearing", 0, all)
-    _remove(v, fs.find(v, home(slot)))
-    fs.commit(v)
-    # Now its blocks are free.
-    fs.check(v)
+    _remove(v, home(slot))
+    fs.commit(v)                        # now its blocks are free
     if fs.free_blocks(v) * fs.BLOCK < total(system, fs.BLOCK) + MIB { panic("there is not enough room for a system on it") }
     _links(v, when)
     _copy_all(v, system, home(slot), when, all, say)
@@ -488,12 +492,13 @@ proc repair(disk, system, key, when, say) {
     return none
 }
 
-proc _remove(v, idx) {
+proc _remove(v, path) {
+    alloc idx := fs.find(v, path)
     if idx < 0 { return none }
     if fs.kind(v, idx) == fs.DIR {
-        for inner in fs.children(v, idx) { _remove(v, inner) }
+        for name in fs.names(v, idx) { _remove(v, path + "/" + name) }
     }
-    return fs.remove(v, idx)
+    return fs.remove(v, path)
 }
 
 # Write what is not on the disk already, all of it when a part of it is not.
@@ -536,6 +541,7 @@ proc _compare_all(disk, written) {
 # Read all files back.
 proc _compare(files, system, to, more, all, say) {
     alloc v := fs.open(files.disk, files.at)
+    for line in fs.check(v) { panic(f"{bad} ({line})") }
     alloc done := 0
     for part in PARTS {
         alloc entry := fs.find(v, part)
@@ -549,7 +555,12 @@ proc _compare(files, system, to, more, all, say) {
             continue
         }
         alloc f := system.open(file)
-        for [start, count] in fs.extents(v, entry)[0] {
+        alloc small := fs.small(v, entry)
+        if small != none {
+            if f.next(length(small)) != small { panic(f"{bad} ({file.path})") }
+            done += length(small)
+        }
+        for [start, count] in fs.extents(v, entry) {
             alloc at := 0
             loop at < count * fs.BLOCK {
                 alloc n := count * fs.BLOCK - at

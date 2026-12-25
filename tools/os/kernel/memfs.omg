@@ -4,16 +4,16 @@
 # use it for memory that they share by a name (shm_open, sem_open), and for files
 # that need not outlive a restart.
 #
-# It is a volume like the one on the disk (fs.omg), and most of the code does not
-# know the difference. But a block of it is a page that is taken when something is
-# written there, and given back with the file. Its table of entries is never written
-# anywhere: a change counts as soon as it is made.
+# It is a volume like the one on the disk, and most of the code does not know the
+# difference. But a block of it is a page that is taken when something is written there,
+# and given back with the file. Its tree is only in memory: a change counts as soon as it
+# is made.
 #
 # The volume is in no directory of another one. A path that begins with /dev/shm
 # leads to it before anything else in /dev is looked at.
 
 alloc SHM_BLOCKS_MOST  := 0x100000        # 4 GiB
-alloc SHM_TABLE        := 32              # blocks for entries: 1023 files and directories
+alloc SHM_KEEP         := 16              # V_KEEP: the rest is for memory as such
 alloc SHM_LEAST_MEMORY := 0x3000          # pages. With less than this, 48 MiB, there is none
 alloc VOL_UP_NONE      := -2              # V_UP of a volume that is in no directory
 
@@ -23,31 +23,33 @@ proc shm_init() {
     if pmm_total_pages < SHM_LEAST_MEMORY {
         return 0
     }
-    alloc blocks := pmm_total_pages >> 2
-    if blocks > SHM_BLOCKS_MOST { blocks := SHM_BLOCKS_MOST }
+    alloc blocks := min2(pmm_total_pages >> 2, SHM_BLOCKS_MOST)
     alloc pages := shm_store_pages(blocks)
     alloc store := pmm_alloc_pages(pages)
     if store == 0 {
         return 0
     }
     __memset(store, 0, pages * PAGE_SIZE)
-    alloc v := fs_new_volume(store, blocks, SHM_TABLE)
+    alloc v := fs_new_volume(blocks)
     if v == 0 {
         pmm_free_range(store, pages)
         return 0
     }
     __poke64(v + V_STORE, store)
     __poke64(v + V_LAZY, LAZY_NEVER)
-    __poke64(v + V_DATA, 1)                     # block 0 stands for zeros
-    __poke64(v + V_HINT, 1)
-    __memset(__peek64(v + V_ENTS), 0, SHM_TABLE * FS_BLOCK)
-    alloc root := __peek64(v + V_ENTS)
-    __poke32(root + E_KIND, ENT_DIR)
-    __poke64(root + E_MTIME, time_now())
-    __poke32(root + E_MODE, 0x3FF)              # everybody, and only their own files
-    fs_scan(v)
-    fs_names_init(v)
-    cstr_copy_omg(v + V_NAME, "dev/shm", ENT_NAME_MAX + 1)
+    __poke64(v + V_KEEP, SHM_KEEP)
+    alloc t := Tree(__peek64(v + V_TREE))
+    t.in_memory := 1
+    t.seed := fs_some_number(blocks)
+    # Everybody may put files there, and remove only their own.
+    alloc ok := fs_make_empty(v, 0x3FF)
+    if ok != 0 { ok := fs_commit(v) == 0 }
+    if ok == 0 {
+        fs_close_volume(v)
+        pmm_free_range(store, pages)
+        return 0
+    }
+    cstr_copy_omg(v + V_NAME, "dev/shm", NAME_MOST + 1)
     __poke64(v + V_UP, VOL_UP_NONE)
     fs_enter()
     alloc k := 1
@@ -105,24 +107,30 @@ proc shm_pages_left() {
     return pmm_free_pages - UVM_KEEP_FREE * 2
 }
 
-# A page for a block that was free. Returns 0 when there is none.
-proc shm_take(store, block) {
-    if shm_pages_left() <= 0 {
-        return 0
+# Pages for `n` blocks that were free. Returns for how many there was one, from the
+# first on.
+proc shm_take_run(store, block, n) {
+    alloc i := 0
+    loop i < n and shm_pages_left() > 0 {
+        alloc page := pmm_alloc_page()
+        if page == 0 {
+            break
+        }
+        __poke32(store + (block + i) * 4, __lsr(virt_to_phys(page), 12))
+        i += 1
     }
-    alloc page := pmm_alloc_page()
-    if page == 0 {
-        return 0
-    }
-    __poke32(store + block * 4, __lsr(virt_to_phys(page), 12))
-    return 1
+    return i
 }
 
-proc shm_give(store, block) {
-    alloc page := __peek32(store + block * 4)
-    if page != 0 {
-        __poke32(store + block * 4, 0)
-        pmm_free_page(shm_page(page))
+proc shm_give_run(store, block, n) {
+    alloc i := 0
+    loop i < n {
+        alloc page := __peek32(store + (block + i) * 4)
+        if page != 0 {
+            __poke32(store + (block + i) * 4, 0)
+            pmm_free_page(shm_page(page))
+        }
+        i += 1
     }
     return 0
 }

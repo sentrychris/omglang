@@ -2,7 +2,7 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 14 MiB **OMGFS 2** disk partition pre-loaded with 14 files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 14 MiB **OMGFS 3** disk partition pre-loaded with 14 files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
 OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, 4-voice polyphonic sound on HD Audio or a Sound Blaster 16 (or, one note at a time, on the PC speaker), PS/2 and USB keyboards and mice, files kept on an IDE, SATA (AHCI), NVMe or USB disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
@@ -163,8 +163,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | File | Role |
 | ---- | ---- |
 | [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), the starter files (one of them a compiled program), and Fixed VHD writer |
-| [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 2 from the outside: makes, reads, changes and checks the filesystem in a disk image |
-| [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
+| [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 3 from the outside: makes, reads, changes and checks the filesystem in a disk image |
+| [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check`, `mend` and `older` |
 | [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
 | [`tools/os/update/`](update/) | `omg-update`, update files and the keys that sign them, and the record of which system starts: see its [README](update/README.md) |
 | [`tools/os/crypt/`](crypt/), [`tools/os/unlock/`](unlock/) | Encrypted disks: LUKS2, the passwords and `omg-disk`, and the program that asks for the password when the computer starts: see their [README](crypt/README.md) |
@@ -205,7 +205,14 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usb_net.omg`](kernel/usb_net.omg) | Network adapters on USB and phones that share their connection: which standard one follows (ECM, NCM or RNDIS), its transfers, news about its cable, and putting right what went wrong |
 | [`tools/os/kernel/usb_rndis.omg`](kernel/usb_rndis.omg) | The messages of RNDIS, which phones want to be set up with |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
-| [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
+| [`tools/os/kernel/checksum.omg`](kernel/checksum.omg) | CRC-32C, with the processor's instruction for it where there is one, and the hash of names |
+| [`tools/os/kernel/fstree.omg`](kernel/fstree.omg) | The tree of **OMGFS 3**, in which everything about files is: finding, changing and removing items, blocks that are never written over, and the commit that makes all of it permanent |
+| [`tools/os/kernel/fsfree.omg`](kernel/fsfree.omg) | Which blocks of a volume are free, a bit for each, in groups that are read when they are needed |
+| [`tools/os/kernel/fsents.omg`](kernel/fsents.omg) | What is known about files and directories, their names, and removing them in steps |
+| [`tools/os/kernel/fsdisk.omg`](kernel/fsdisk.omg) | OMGFS volumes as a whole: mounting, room, commits, and what happens when the disk refuses one |
+| [`tools/os/kernel/files.omg`](kernel/files.omg) | Open files with their pages in memory: reading ahead, writing to new blocks, and giving memory back |
+| [`tools/os/kernel/fs.omg`](kernel/fs.omg) | Files and directories for programs and the rest of the kernel, on whatever volume they are: paths, links, names, removing and renaming |
+| [`tools/os/kernel/fs_test.omg`](kernel/fs_test.omg) | The self-test of the filesystem |
 | [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |
 | [`tools/os/kernel/mount.omg`](kernel/mount.omg) | Partition tables (MBR with logical partitions, GPT), which volume is at which directory, and the task `sys/diskd`, which finishes the changes on FAT disks a second or so after the last one |
 | [`tools/os/kernel/crypt.omg`](kernel/crypt.omg) | Encrypted partitions as disks, `/dev/crypt`, and the system that waits for its password |
@@ -454,7 +461,7 @@ What the machine and its programs are doing is in files below `/proc`, in the fo
 
 `/dev/kmsg` is the kernel's log: the lines that it writes to COM1, except what the terminal shows and what `/bin/init` prints. There is room for the newest 15 KiB. Each `read` gives one line in Linux's format, `6,17,1204000,-;the text`, and waits for the next one at the end. What a program writes there becomes a line of the log and appears on COM1.
 
-What a program reads from a file stays in memory after the file is closed, so the next program that needs it does not wait for the disk, and running programs share the pages of their file with it. This takes at most a quarter of the memory, and is given back when programs or the kernel need it; it counts as free, and `mem` shows how much it is. `3` written to `/proc/sys/vm/drop_caches` gives it back at once.
+What a program reads from a file stays in memory after the file is closed, so the next program that needs it does not wait for the disk, and running programs share the pages of their file with it. This takes at most a quarter of the memory, and is given back when programs or the kernel need it; it counts as free, and `mem` shows how much it is. What the kernel remembers of directories and the tree of the disk is kept the same way. `1` written to `/proc/sys/vm/drop_caches` gives back the contents of files at once, `2` the rest, and `3` both.
 
 A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, and a program cannot `chdir` there.
 
@@ -490,13 +497,13 @@ When the CPU offers them, SMEP, SMAP and UMIP are on: the kernel cannot run or t
 
 ### Filesystem
 
-OMGFS 2 keeps files and directories in blocks of 4 KiB. Names have up to 63 characters. A file may take up all of the disk that is free; one with its parts in many places costs a few blocks more. The table for files and directories has 32 entries for every 128 blocks, which is room for 959 of them on the standard image.
+The format is called OMGFS 3 and described in [OMGFS.md](OMGFS.md), with the reasons in [decision 24](../../docs/adr/0024-filesystem.md). Names have up to 255 bytes, as on Linux, in UTF-8. There can be as many files as there is room for, and each may take up all of the disk that is free. A disk can have up to 55 TiB, and a file without any contents of its own, or with up to 1 KiB of them, takes no block for itself.
 
-Nothing that is in use is ever written over. A change goes to free blocks, then to the older of the two copies of the file table, and last to the header of that copy, which has a higher number than the other and a checksum of every block of the table. When the machine starts, the newest copy that is whole is the one that counts. So a power cut leaves the files as they were before the change or after it, never in between.
+Everything about files is in one tree of blocks. Nothing that is in use is ever written over: a change goes to free blocks, those of the tree that lead there are written anew too, and last comes one block that says where the tree now begins. There are two places for that one, which take turns, and it has a number and a checksum. When the machine starts, the newest that is whole is the one that counts. So a power cut leaves the files as they were before the change or after it, never in between. Starting takes the same time however many files there are.
 
-Changes are collected for one to two seconds and then become permanent together, all or none. Making, renaming and removing files therefore does not wait for the disk. After a power cut the disk has all files as they were at one moment of the last two seconds, or later if something called `fsync` or `sync`: a change is never there without the ones before it. If the disk refuses to take the changes, nothing more is written until a restart, and `fsync` and `close` say so. What a program writes to a file counts as a change when it closes the file, and for one that stays open for long after half a minute.
+Changes are collected for one to two seconds and then become permanent together, all or none. Making, renaming and removing files therefore does not wait for the disk. After a power cut the disk has all files as they were at one moment of the last two seconds, or later if something called `fsync` or `sync`: a change is never there without the ones before it. If the disk refuses to take the changes, all since the last ones that it took are gone, `fsync` and `close` say so, and the system goes on from there. Only when it refuses four times in a row is nothing more written until a restart. What a program writes to a file counts as a change when it closes the file, and for one that stays open for long after half a minute.
 
-This does not protect against a disk that damages the contents of files on its own: only the table has checksums. If the newest table turns out to be damaged although its header is whole, the older one is used, but only for reading, because blocks that it refers to may have been used again since. `image.omg older` makes it the one that counts.
+Every block has a checksum, also those with the contents of files, and it is kept in the block that leads there. So what a disk has damaged, or has said to have written and has not, is noticed when it is read: a program gets an error (`EIO`) and never the wrong bytes. There is no second copy to repair it from. If the beginning of the tree is damaged, the state before that is used, but only for reading, because blocks that it leads to may have been used again since. `image.omg older` makes it the one that counts. The first block of the disk has a copy at the end, and which blocks are free can be known from the files. `image.omg mend` makes both again, and so does the installer when it repairs a system.
 
 A program sees the disk as Linux would show it: paths with `/`, `.` and `..`, a current directory, `rename` that replaces what was there, and files that can still be read after they were removed. Every file has an owner and permissions: see [Users and Permissions](#users-and-permissions).
 
@@ -524,7 +531,7 @@ A USB stick or a memory card that Linux, Windows, a Mac or a camera has formatte
 sdb1, 14 GiB, FAT32, HOLIDAY is at /media/HOLIDAY
 ```
 
-Partitions of other disks are listed by `lsdisk` and mounted only when somebody asks: `mount sda2` puts one below `/media`, `mount sda2 /data` at `/data`. An OMGFS 2 partition can be mounted too, so one system can look into another one's disk. Disks are called `sda`, `sdb` and so on in the order in which they were found, NVMe disks `nvme0n1`, virtio disks `vda` and `vdb`, and their partitions as on Linux: `sda1`, `nvme0n1p1`. All programs find the files on such a disk by their paths, and those that make Linux's system calls can use `mount`, `umount2`, `statfs` and `sync`.
+Partitions of other disks are listed by `lsdisk` and mounted only when somebody asks: `mount sda2` puts one below `/media`, `mount sda2 /data` at `/data`. An OMGFS partition can be mounted too, so one system can look into another one's disk. Disks are called `sda`, `sdb` and so on in the order in which they were found, NVMe disks `nvme0n1`, virtio disks `vda` and `vdb`, and their partitions as on Linux: `sda1`, `nvme0n1p1`. All programs find the files on such a disk by their paths, and those that make Linux's system calls can use `mount`, `umount2`, `statfs` and `sync`.
 
 What was changed is on the disk after `fsync`, when a program closes the file, after `sync`, and otherwise after a second or two without changes. From then on the disk is marked as in order and can be pulled out without `umount`. If it is pulled out earlier, or the power fails, what was finished before stays, and no file gets a part of another one, but space can be left that belongs to no file. The system says when that may have happened, the next time it sees the disk, and `fsck.fat` on Linux or "Error checking" on Windows gives the space back; OMG OS cannot do that itself.
 
@@ -552,7 +559,7 @@ bin/omg tools/os/image.omg link omgos.img hello bin/hi
 bin/omg tools/os/image.omg check omgos.img
 ```
 
-Images from before OMGFS 2 cannot be read. Build a new one.
+Disks and images with OMGFS 2, from before December 2026, cannot be read any more. They are refused with a message and not changed. Build a new one, and take files out of the old one with an `image.omg` of that time.
 
 To compile OMG programs on OMG-OS, put `omg` and its runtime on the disk (tested in a machine with 128 MiB of memory):
 
@@ -601,7 +608,7 @@ This is the image that `build_os.omg` makes. A disk that was [installed](install
 | `1` – `8` | `0x000200` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `9` – `15` | `0x001200` | 3.5 KiB | Reserved |
 | `16` – `4095` | `0x002000` | ≤ 2,040 KiB | 64-bit OMG kernel flat binary (loaded to `0x0010_0000`, starts with `0xFC` `cld`) |
-| `4096` – `32767` | `0x200000` | 14 MiB | The [OMGFS 2](#filesystem) filesystem, 3,584 blocks of 4 KiB: superblock (block 0), the headers of the two copies of the file table (1 and 2), the copies (3 – 32 and 33 – 62), and the contents of files (63 on) |
+| `4096` – `32767` | `0x200000` | 14 MiB | The [OMGFS 3](#filesystem) filesystem, 3,584 blocks of 4 KiB: superblock (block 0, and a copy in the last one), the two places for the state (1 and 2), what is known about free blocks (16 – 19), and the tree and the contents of files in the rest |
 | `32768` – `40959` | `0x1000000` | 4 MiB | EFI system partition: FAT16 with `\EFI\BOOT\BOOTX64.EFI`, a PE file with the loader and the same kernel as at LBA `16` |
 | *(VHD only)* | `0x1400000` | 512 B | Microsoft Fixed VHD footer (`"conectix"`, v1.0, disk type `2`, CHS `602/4/17`, deterministic kernel-derived UUID v4, one's-complement checksum) |
 
@@ -812,7 +819,7 @@ Every freshly built image has these files:
 
 ## Running the Test Suite
 
-Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~4 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 2,040 KiB` size budget, OMGFS 2 superblock & all starter files, `image.omg` and `omgfs.omg` (compared with a model of a filesystem), Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
+Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~40 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 2,040 KiB` size budget, OMGFS 3 and all starter files, read by a second program that knows only the description of the format, `image.omg` and `omgfs.omg`, the kernel's code for files as a Linux program (compared with a model, with thousands of power cuts, failing and hostile disks), Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
 
 ```sh
 tests/run.sh os

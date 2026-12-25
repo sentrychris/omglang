@@ -2427,10 +2427,10 @@ proc term_run_source(name) {
     return 0
 }
 
-proc term_ls_line(idx) {
+proc term_ls_line(idx, name) {
     alloc b := gui_fmt_buf
     cstr_copy_omg(b, "  ", 128)
-    cstr_cat(b, fs_name(idx), 128)
+    cstr_cat(b, name, 128)
     alloc pad := 26 - cstr_len(b)
     if fs_is_dir(idx) {
         cstr_append_char(b, 47, 128)
@@ -2466,7 +2466,7 @@ proc term_cmd_ls(path) {
             return term_file_error(path, dir)
         }
         if fs_is_dir(dir) == 0 {
-            return term_ls_line(dir)
+            return term_ls_line(dir, fs_name(dir))
         }
     }
     alloc files := 0
@@ -2475,14 +2475,18 @@ proc term_cmd_ls(path) {
     if err != 0 {
         return term_file_error(path, err)
     }
-    fs_enter()
-    alloc idx := fs_next(dir, -1)
-    loop idx >= 0 {
-        if fs_is_dir(idx) { dirs += 1 } else { files += 1 }
-        term_ls_line(idx)
-        idx := fs_next(dir, idx)
+    alloc list := List(fs_list(dir))
+    if list == 0 {
+        return term_file_error(path, 0 - ENOMEM)
     }
-    fs_leave()
+    alloc i := 0
+    loop i < list.n {
+        alloc idx := names_node(list, i)
+        if fs_is_dir(idx) { dirs += 1 } else { files += 1 }
+        term_ls_line(idx, names_text(list, i))
+        i += 1
+    }
+    names_free(list)
     alloc b := gui_fmt_buf
     fmt_dec(b, files)
     cstr_cat_omg(b, " files, ", 128)
@@ -4388,8 +4392,9 @@ proc edit_draw() {
 
 proc files_init() {
     files_status := kcalloc(64)
+    files_name := kcalloc(FILES_NAME_MOST)
     files_look()
-    files_sel := files_row(0)
+    files_choose(0)
     files_scroll := 0
     cstr_copy_omg(files_status, "Ready", 64)
     return 0
@@ -4401,22 +4406,29 @@ proc files_init() {
 # the filesystem only where the directory may have to be read (fs_look_into), so
 # that the desktop does not stand still while a program writes to a slow disk.
 alloc FILES_UP         := -2
-alloc files_list       := 0               # the node of each, u64
-alloc files_pages      := 0               # room for them
+alloc FILES_NAME_MOST  := 256
+alloc files_list       := 0               # what is in the directory: see fs_list
 alloc files_rows       := 0               # how many there are
+alloc files_name       := 0               # what the selected one is called
+alloc files_seen       := 0               # when the list was made, and what it was made of
+alloc files_seen_dir   := -1
+alloc files_seen_at    := -1
 
 proc files_look() {
-    alloc n := fs_children(files_dir, 0, 0)
-    alloc pages := (n * 8 + 4095) >> 12
-    if pages > files_pages {
-        if files_pages != 0 { pmm_free_range(files_list, files_pages) }
-        files_list := pmm_alloc_pages(pages)
-        files_pages := pages
-        if files_list == 0 { files_pages := 0 }
+    alloc v := fs_vol_of(files_dir)
+    alloc at := -2
+    if v != 0 { at := __peek64(v + V_CHANGES) }
+    if files_dir == files_seen_dir and at == files_seen_at and pit_ticks - files_seen < 50 {
+        return files_rows
     }
-    files_rows := fs_children(files_dir, files_list, files_pages * 512)
-    if files_rows > files_pages * 512 { files_rows := files_pages * 512 }
-    fs_sort(files_list, files_rows)
+    alloc list := fs_list(files_dir)
+    names_free(files_list)
+    files_list := list
+    files_seen := pit_ticks
+    files_seen_dir := files_dir
+    files_seen_at := at
+    files_rows := 0
+    if list != 0 { files_rows := List(list).n }
     if files_dir != FS_ROOT { files_rows += 1 }
     return files_rows
 }
@@ -4430,7 +4442,20 @@ proc files_row(n) {
     if n < 0 or n >= files_rows - (files_dir != FS_ROOT) {
         return -1
     }
-    return __peek64(files_list + n * 8)
+    return names_node(files_list, n)
+}
+
+# And its name. For a row that is there, and is not the way up.
+proc files_text(n) {
+    return names_text(files_list, n - (files_dir != FS_ROOT))
+}
+
+# Row n is the selected one.
+proc files_choose(n) {
+    files_sel := files_row(n)
+    __poke8(files_name, 0)
+    if files_sel >= 0 { cstr_copy(files_name, files_text(n), FILES_NAME_MOST) }
+    return files_sel
 }
 
 # Volume k is no more, or volume 0 has other files now (fs_remount).
@@ -4447,8 +4472,9 @@ proc files_show_dir(dir) {
     fs_hold(dir)
     fs_unhold(files_dir)
     files_dir := dir
+    files_seen_dir := -1
     files_look()
-    files_sel := files_row(0)
+    files_choose(0)
     files_scroll := 0
     alloc path := kcalloc(PATH_MAX)
     if path != 0 {
@@ -4462,11 +4488,11 @@ proc files_show_dir(dir) {
 proc files_select(row) {
     alloc idx := files_row(row)
     if idx != -1 {
-        files_sel := idx
+        files_choose(row)
         if idx == FILES_UP {
             cstr_copy_omg(files_status, "Up", 64)
         } else {
-            cstr_copy(files_status, fs_name(idx), 64)
+            cstr_copy(files_status, files_name, 64)
         }
         gui_dirty_win(WIN_FILES)
     }
@@ -4479,18 +4505,16 @@ proc files_selected() {
         return FILES_UP
     }
     if files_sel > 0 {
-        if fs_node_kind(files_sel) != ENT_FREE and fs_up(files_sel) == files_dir {
-            return files_sel
-        }
+        if fs_find_as(files_dir, files_name, 0) == files_sel { return files_sel }
     }
     return -1
 }
 
-# The directory that an entry is, or that it leads to as a link. -1 if there is
+# The directory that the selected entry is, or that it leads to as a link. -1 if there is
 # none.
 proc files_dir_at(idx) {
     if fs_node_kind(idx) == ENT_LINK {
-        idx := fs_find(files_dir, fs_name(idx))
+        idx := fs_find(files_dir, files_name)
     }
     if idx >= 0 and fs_is_dir(idx) != 0 {
         return idx
@@ -4508,7 +4532,7 @@ proc files_open() {
         if dir >= 0 {
             files_show_dir(dir)
         } else {
-            edit_open_file(files_dir, fs_name(idx))
+            edit_open_file(files_dir, files_name)
             win_open(WIN_EDIT)
         }
     }
@@ -4527,7 +4551,7 @@ proc files_run() {
             # A copy: a program's command line is changed while it is split.
             alloc name := kcalloc(TERM_IN_MAX)
             if name != 0 {
-                cstr_copy(name, fs_name(idx), TERM_IN_MAX)
+                cstr_copy(name, files_name, TERM_IN_MAX)
                 term_run_file(name)
             }
             kfree(name)
@@ -4541,22 +4565,24 @@ proc files_delete() {
     if idx <= 0 {
         return 0
     }
-    alloc next := fs_next(files_dir, idx)
+    # The one after it is selected then.
+    alloc row := 0
+    loop row < files_rows and files_row(row) != idx { row += 1 }
     gui_fs_busy := 1
     alloc r := 0
     if fs_is_dir(idx) {
-        r := fs_rmdir(files_dir, fs_name(idx))
+        r := fs_rmdir(files_dir, files_name)
     } else {
-        r := fs_delete(files_dir, fs_name(idx))
+        r := fs_delete(files_dir, files_name)
     }
     gui_fs_busy := 0
     if r < 0 {
         cstr_copy_omg(files_status, fs_error_text(r), 64)
     } else {
         cstr_copy_omg(files_status, "Deleted", 64)
-        files_sel := next
         files_look()
-        if next < 0 { files_sel := files_row(0) }
+        if files_row(row) == -1 { row := 0 }
+        files_choose(row)
     }
     return gui_dirty_win(WIN_FILES)
 }
@@ -4584,7 +4610,7 @@ proc files_on_click(rx, ry) {
         alloc idx := files_row(row)
         if idx == FILES_UP or (idx == files_sel and idx > 0 and files_dir_at(idx) >= 0) {
             # The way up at the first click, a directory at the second.
-            files_sel := idx
+            files_choose(row)
             return files_open()
         }
         files_select(row)
@@ -4690,7 +4716,9 @@ proc files_draw() {
     loop row < max_rows {
         if idx == -1 { break }
         alloc ry := list_y + row * 22
-        if idx == files_sel {
+        alloc chosen := idx == files_sel
+        if chosen and idx >= 0 { chosen := cstr_cmp(files_text(files_scroll + row), files_name) == 0 }
+        if chosen {
             gui_fill_rect(wx + 4, ry, ww - 8, 20, 0x002B3660)
         } elif (row & 1) != 0 {
             gui_fill_rect(wx + 4, ry, ww - 8, 20, 0x00131722)
@@ -4701,7 +4729,7 @@ proc files_draw() {
             cstr_copy_omg(b, "..", 256)
             tag := "UP"
         } else {
-            cstr_copy(b, fs_name(idx), 256)
+            cstr_copy(b, files_text(files_scroll + row), 256)
             if fs_is_dir(idx) {
                 tag := "DIR"
                 tag_col := 0x008A6A1E

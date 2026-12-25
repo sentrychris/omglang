@@ -443,9 +443,11 @@ proc sys_lseek(p, fd, off, whence) {
         return 0 - EINVAL
     }
     # Both ends bounded, so the sum cannot wrap.
-    alloc most := 0x7FFFFFFF
-    if kind == FD_BLOCK { most := 1 << 61 }
-    if off < 0 - most or off > most or base + off < 0 {
+    alloc most := 1 << 61
+    if off < 0 - most or off > most or base + off < 0 or base + off > most {
+        return 0 - EINVAL
+    }
+    if kind == FD_DISK and base + off > FS_MAX_FILE {
         return 0 - EINVAL
     }
     __poke64(d + FD_POS, base + off)
@@ -455,6 +457,12 @@ proc sys_lseek(p, fd, off, whence) {
 # struct stat: 144 bytes.
 # `mode` has the owner in the bits from 16 on.
 proc stat_put(p, ustat, mode, size, when, disk, ino) {
+    stat_fill(p, mode, size, when, disk, ino)
+    return stat_give(p, ustat)
+}
+
+# What is in it, in the program's page P_BUF.
+proc stat_fill(p, mode, size, when, disk, ino) {
     alloc st := __peek64(p + P_BUF)
     __memset(st, 0, 144)
     __poke64(st, disk)
@@ -467,14 +475,20 @@ proc stat_put(p, ustat, mode, size, when, disk, ino) {
     __poke64(st + 40, __peek64(p + P_RDEV))
     __poke64(p + P_RDEV, 0)
     __poke64(st + 48, size)
-    __poke64(st + 56, 512)                      # block size
+    __poke64(st + 56, FS_BLOCK)                 # good pieces to read and write
     __poke64(st + 64, __lsr(size + 511, 9))
-    alloc i := 72
-    loop i < 120 {                              # accessed, written, changed
-        __poke64(st + i, time_seconds(when))
-        __poke64(st + i + 8, time_nanos(when))
-        i += 16
-    }
+    stat_time(st + 72, when)                    # accessed
+    stat_time(st + 88, when)                    # written
+    return stat_time(st + 104, when)            # changed
+}
+
+proc stat_time(at, when) {
+    __poke64(at, time_seconds(when))
+    return __poke64(at + 8, time_nanos(when))
+}
+
+proc stat_give(p, ustat) {
+    alloc st := __peek64(p + P_BUF)
     alloc bytes := 144
     if __peek64(p + P_FORM) == FORM_STATX {
         statx_from(st + 512, st)
@@ -487,23 +501,41 @@ proc stat_put(p, ustat, mode, size, when, disk, ino) {
     return 0
 }
 
-# What stat says about an entry of the filesystem.
+# What stat says about an entry of the filesystem, whose lock it has to have.
 proc stat_entry(p, idx, ustat) {
+    alloc e := Ent(fs_node_ent(idx))                # E_KIND and the like are at the same places
     alloc size := 0
     alloc kind := S_IFDIR & 0xF000
-    alloc mtime := fs_mtime(idx)
-    if fs_is_dir(idx) == 0 {
-        size := fs_entry_size(idx)
+    alloc mtime := e.mtime
+    if e.kind != ENT_DIR {
+        size := e.size
         kind := S_IFREG & 0xF000
-        if (fs_mode(idx) & MODE_TYPE) != 0 { kind := 0 }      # it says so itself
-        if fs_node_kind(idx) == ENT_LINK { kind := S_IFLNK & 0xF000 }
+        if (e.mode & MODE_TYPE) != 0 { kind := 0 }      # it says so itself
+        if e.kind == ENT_LINK { kind := S_IFLNK & 0xF000 }
         __poke64(p + P_NAMES, fs_links(idx) - 1)
         alloc f := of_find(fs_vol_of(idx), idx & NODE_MASK)
         if f != 0 {
+            size := __peek64(f + OF_LEN)
             if __peek64(f + OF_CHANGED) != 0 { mtime := __peek64(f + OF_WHEN) }
         }
     }
-    return stat_put(p, ustat, kind | fs_mode(idx) | (fs_owner_of(idx) << 16), size, mtime, 1 + (idx >> NODE_SHIFT), 1 + (idx & NODE_MASK))
+    stat_fill(p, kind | e.mode | (fs_owner_now(idx, e) << 16), size, mtime, 1 + (idx >> NODE_SHIFT), 1 + (idx & NODE_MASK))
+    if __peek64(fs_vol_of(idx) + V_KIND) == VOL_OMGFS {
+        alloc st := __peek64(p + P_BUF)
+        # What is in the tree itself takes no blocks, but a file with something in it
+        # must not look like one that is a hole from end to end.
+        if e.blocks != 0 or size > SMALL_MOST { __poke64(st + 64, e.blocks * FS_BLOCK_SECTORS) }
+        stat_time(st + 72, e.atime)
+        stat_time(st + 104, max2_time(e.ctime, mtime))
+    }
+    return stat_give(p, ustat)
+}
+
+# The later one of two times.
+proc max2_time(a, b) {
+    if time_seconds(a) > time_seconds(b) { return a }
+    if time_seconds(a) == time_seconds(b) and time_nanos(a) > time_nanos(b) { return a }
+    return b
 }
 
 # stat, and lstat when `last` is 0: that looks at a link itself.
@@ -680,22 +712,90 @@ proc sys_getdents64(p, fd, ubuf, n) {
     return r
 }
 
-# Whether this entry of the volume v, or the volume that a node is the top of, is
-# to be listed in directory `dir`.
-proc dir_has(dir, v, node) {
-    alloc idx := node & NODE_MASK
-    if idx == 0 {
-        alloc other := fs_vol_of(node)
-        if other == 0 {
-            return 0
+# Where a program is in a directory: 0 is ".", 1 is "..". Then come the names, on OMGFS
+# in the order of the tree (the place of the last one and 3), on FAT in that of the
+# table of entries (the number of the next one and 1). Then what volumes are here.
+alloc DIR_VOLUMES      := 1 << 60
+
+alloc dir_next         := 0               # results of dir_look: the place after it,
+alloc dir_type         := 0               # DIRENT_*
+alloc dir_ino          := 0
+
+# What is at place `pos`, or the first after that. Its name goes to `buf`. Returns 1, 0 at
+# the end, or an error.
+proc dir_look(dir, pos, buf) {
+    alloc v := fs_vol_of(dir)
+    alloc me := dir & NODE_MASK
+    dir_type := DIRENT_DIR
+    if pos < 2 {
+        __poke32(buf, 0x2E)
+        dir_ino := me + 1
+        if pos == 1 {
+            __poke32(buf, 0x2E2E)
+            dir_ino := (fs_up(dir) & NODE_MASK) + 1
         }
-        return __peek64(other + V_UP) == dir
+        dir_next := pos + 1
+        return 1
     }
-    if fs_kind(v, idx) == ENT_FREE or __peek32(fs_ent(v, idx) + E_PARENT) != (dir & NODE_MASK) {
-        return 0
+    loop pos < DIR_VOLUMES {
+        alloc name := 0
+        alloc len := 0
+        if __peek64(v + V_KIND) == VOL_FAT {
+            alloc idx := pos - 1
+            if idx >= __peek64(v + V_ENTRIES) {
+                break
+            }
+            dir_next := pos + 1
+            alloc e := fs_ent(v, idx)
+            if __peek32(e + E_KIND) != ENT_FREE and __peek32(e + E_PARENT) == me {
+                name := fat_ent_name(e)
+                len := cstr_len(name)
+                dir_ino := idx + 1
+                dir_type := DIRENT_FILE
+                if __peek32(e + E_KIND) == ENT_DIR { dir_type := DIRENT_DIR }
+            }
+        } else {
+            alloc after := 0
+            if pos > 2 { after := PLACE_NAME | (pos - 3) }
+            alloc r := names_next(v, me, after)
+            if r < 0 {
+                return r
+            }
+            if r == 0 {
+                break
+            }
+            dir_next := (found_place & PLACE_REST) + 3
+            name := found_text
+            len := found_len
+            dir_ino := found_file
+            dir_type := found_type
+        }
+        # A volume may hide it.
+        if name != 0 {
+            if mount_at(dir, name, len) < 0 {
+                __memcpy(buf, name, len)
+                __poke8(buf + len, 0)
+                return 1
+            }
+        }
+        pos := dir_next
     }
-    # A volume may hide it.
-    return mount_at(dir, fs_name(node), cstr_len(fs_name(node))) < 0
+    alloc k := max2(pos - DIR_VOLUMES, 0) + 1
+    dir_type := DIRENT_DIR
+    dir_ino := 1
+    loop k < VOL_MAX {
+        alloc other := __peek64(fs_vols + k * 8)
+        if other != 0 {
+            if __peek64(other + V_UP) == dir {
+                cstr_copy(buf, other + V_NAME, NAME_MOST + 1)
+                dir_next := DIR_VOLUMES + k
+                return 1
+            }
+        }
+        k += 1
+    }
+    dir_next := DIR_VOLUMES + VOL_MAX
+    return 0
 }
 
 proc dir_read(p, d, ubuf, n) {
@@ -707,33 +807,16 @@ proc dir_read(p, d, ubuf, n) {
     if r != 0 {
         return r
     }
-    alloc v := fs_vol_of(dir)
-    alloc me := dir & NODE_MASK
-    loop pos < __peek64(v + V_ENTRIES) + VOL_MAX {
+    loop 1 {
         __memset(ent, 0, 32)
-        alloc type := DIRENT_DIR
-        alloc ino := me + 1
-        if pos == 0 {
-            cstr_copy_omg(ent + DIRENT_NAME, ".", 8)
-        } elif pos == 1 {
-            cstr_copy_omg(ent + DIRENT_NAME, "..", 8)
-            ino := (fs_up(dir) & NODE_MASK) + 1
-        } else {
-            # From position 2 on, what volumes are mounted here, and then the
-            # entries of the table, both from 1 on.
-            alloc node := (pos - 1) << NODE_SHIFT
-            if pos > VOL_MAX { node := (dir - me) | (pos - VOL_MAX) }
-            if dir_has(dir, v, node) == 0 {
-                pos += 1
-                continue
-            }
-            if fs_is_dir(node) == 0 { type := DIRENT_FILE }
-            if (fs_mode(node) & MODE_TYPE) == MODE_SOCKET { type := DIRENT_SOCKET }
-            if fs_node_kind(node) == ENT_LINK { type := DIRENT_LINK }
-            ino := fs_file_of(v, node & NODE_MASK) + 1
-            cstr_copy(ent + DIRENT_NAME, fs_name(node), 1024)
+        r := dir_look(dir, pos, ent + DIRENT_NAME)
+        if r < 0 and done == 0 {
+            return r
         }
-        alloc size := dirent_put(p, ubuf + done, n - done, ino, pos + 1, type)
+        if r <= 0 {
+            break
+        }
+        alloc size := dirent_put(p, ubuf + done, n - done, dir_ino, dir_next, dir_type)
         if size < 0 {
             return size
         }
@@ -744,7 +827,7 @@ proc dir_read(p, d, ubuf, n) {
             break
         }
         done += size
-        pos += 1
+        pos := dir_next
     }
     __poke64(d + FD_POS, pos)
     return done
@@ -1003,7 +1086,6 @@ proc statfs_put(p, v, ustat) {
     __poke64(st + 24, __udiv(__peek64(st + 128 + 8), size))
     __poke64(st + 32, __peek64(st + 24))
     __poke64(st + 64, 255)                      # the longest name
-    if __peek64(v + V_KIND) != VOL_FAT { __poke64(st + 64, ENT_NAME_MAX) }
     __poke64(st + 72, size)
     if copy_to_user(__peek64(p + P_AS), ustat, st, 120) == 0 {
         return 0 - EFAULT
@@ -1109,7 +1191,7 @@ proc sys_chdir(p, upath) {
     alloc r := fs_find(__peek64(p + P_CWD), path)
     if r >= 0 {
         if fs_is_dir(r) == 0 {
-            r := 0 - ENOTDIR
+            r := fs_no_dir(r)
         } elif fs_may(r, MAY_RUN) == 0 {
             r := 0 - EACCES
         } else {

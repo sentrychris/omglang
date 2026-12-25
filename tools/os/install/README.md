@@ -62,7 +62,7 @@ The reasons are in [decision 9](../../../docs/adr/0009-an-installed-disk.md), an
 | 0 | 1 MiB | Stage 1 for a BIOS, then the GPT |
 | 2,048 | 32 MiB | "BIOS boot": what chooses one of two systems, and the kernels of both ([how it is divided](../update/README.md#the-first-partition)) |
 | 67,584 | 64 MiB | "EFI system": FAT32 with `\EFI\BOOT\BOOTX64.EFI`, which chooses too |
-| 198,656 | the rest, at most 2 TiB | OMGFS, type `eda1483a-c765-4d17-a9d8-7f614e070f28` |
+| 198,656 | the rest, at most 55 TiB | OMGFS, type `eda1483a-c765-4d17-a9d8-7f614e070f28` |
 | the last 33 | | The copy of the GPT |
 
 With [encryption](../crypt/README.md) the third partition begins with 16 MiB for the passwords, and the OMGFS, encrypted, is behind them. Its type stays the same.

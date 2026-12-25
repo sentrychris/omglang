@@ -375,8 +375,9 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
-`disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
-`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fat.omg`, `mount.omg`, `memfs.omg`, `blockdev.omg`, `e1000.omg`,
+`disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`, `checksum.omg`,
+`fstree.omg`, `fsfree.omg`, `fsents.omg`, `fsdisk.omg`, `files.omg`,
+`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `mount.omg`, `memfs.omg`, `blockdev.omg`, `e1000.omg`,
 `igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `firewall.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
@@ -388,7 +389,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`, `shares.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
-OMGFS 2 partition pre-loaded with 15 files, packs the same kernel
+OMGFS 3 partition pre-loaded with 17 files, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
 on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
@@ -414,7 +415,7 @@ powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox 
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS 2 + all 15 files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
+OMGFS 3 + all 17 files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
@@ -486,16 +487,23 @@ local sockets, `upackets.omg` for the kinds of those that keep messages apart, `
 questions about the cards and the tables in `/proc/net`, `uroute.omg` for the
 questions of `ip` and `getifaddrs`, and `ulong.omg` for datagrams that are longer than a packet; what Linux 6.8 says to them is in the `.expected` files.
 
-The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
-there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same
+The filesystem, OMGFS 3, is described in `tools/os/OMGFS.md`, and is there three
+times: in the kernel (`kernel/fstree.omg`, `fsfree.omg`, `fsents.omg`,
+`fsdisk.omg`, `files.omg`, below `fs.omg`), in `tools/os/omgfs.omg`, the same
 format in ordinary OMG for `build_os.omg` and `image.omg` (which copies files
-in and out of an image and checks it). A change to the format goes into both.
-The rule that keeps it safe is that nothing in use is written over and that
-the header of a table copy is written last, after a flush.
+in and out of an image and checks it), and in `tests/os.sh`, which only reads it
+and is written from the description. A change to the format goes into all of them,
+and a new bit into one of the three sets in the superblock. The rule that keeps it
+safe is that nothing in use is written over and that the state is written last,
+after a flush, and is on the disk before anything that it no longer leads to is
+used again. `tests/os/files.sh` runs the kernel's code as Linux programs against a
+model: power cuts at every write, disks and memory that fail, disks made to do harm.
+`tests/run.sh os` does a short round; after a change run it with `10` as well (the
+command is at the top of that file).
 
 Other volumes are mounted in its tree (`kernel/mount.omg`). A file or directory
-is known by a node number, the volume shifted left by 24 bits plus the entry in
-that volume's table, so code outside `fs.omg` asks `fs_vol_of(node)`,
+is known by a node number, the volume shifted left by 48 bits plus its number in
+that volume, so code outside `fs.omg` asks `fs_vol_of(node)`,
 `fs_name`, `fs_mode`, `fs_up` and so on, and does not take `fs_vol` for
 granted. FAT (`kernel/fat.omg`) has no copies to fall back on, so what keeps it
 safe is the order of writing, given at the top of that file. `tests/os/fat.sh`

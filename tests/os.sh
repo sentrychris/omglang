@@ -6,7 +6,7 @@
 # 3. Verifies disk layout using pure OMG (zero Python/Node dependency):
 #    exact 20 MiB / 20 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
-#    LBA 16 (0xFC entry stub & < 2,040 KiB budget), OMGFS 2 superblock at
+#    LBA 16 (0xFC entry stub & < 2,040 KiB budget), OMGFS 3 at
 #    LBA 4096, all 17 files by way of the file table, the EFI system
 #    partition at LBA 32768 with a BOOTX64.EFI that holds the same kernel, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
@@ -108,7 +108,6 @@ alloc FS_LBA_START := 4096
 alloc FS_SECTORS := 28_672
 alloc FS_BLOCK := 4096
 alloc FS_BLOCKS := 3584
-alloc FS_TABLE := 28                      # blocks in one copy of the file table
 alloc ESP_LBA_START := 32_768
 alloc ESP_SECTORS := 8192
 
@@ -201,6 +200,152 @@ proc fat_find(dir, name) {
         at += 32
     }
     return none
+}
+
+# === OMGFS 3, by the book ===
+#
+# This knows tools/os/OMGFS.md and nothing of omgfs.omg, which has made the image.
+
+proc u64_le(b, off) { return u32_le(b, off) + (u32_le(b, off + 4) << 32) }
+
+alloc sum_table := []
+
+# CRC-32C, with the four bytes at `hole` as zeros, or no hole with -1.
+proc sum_c(b, hole) {
+    if length(sum_table) == 0 {
+        for i in 0..256 {
+            alloc c := i
+            for k in 0..8 { c := (c >> 1) ^ ((c & 1) * 0x82F63B78) }
+            append(sum_table, c)
+        }
+    }
+    alloc c := 0xFFFFFFFF
+    alloc i := 0
+    for x in b {
+        if hole >= 0 and i >= hole and i < hole + 4 { x := 0 }
+        c := (c >> 8) ^ sum_table[(c ^ x) & 255]
+        i += 1
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+# All items below a block of the tree: [file, place, contents].
+proc read_items(h, fs_off, block, sum, level, serial, out) {
+    alloc b := read_at(h, fs_off + block * FS_BLOCK, FS_BLOCK)
+    if bytes_to_string(b[:4]) != "OMGN" or u32_le(b, 4) != sum or sum_c(b, 4) != sum { panic(f"block {block} of the tree is damaged") }
+    if u64_le(b, 8) != block or b[28] != level or u64_le(b, 16) > serial { panic(f"block {block} of the tree belongs somewhere else") }
+    for i in 0..u16_le(b, 30) {
+        if level > 0 {
+            alloc at := 40 + i * 32
+            read_items(h, fs_off, u64_le(b, at + 16), u32_le(b, at + 24), level - 1, serial, out)
+        } else {
+            alloc at := 40 + i * 24
+            alloc from := u16_le(b, at + 16)
+            append(out, [u64_le(b, at), u64_le(b, at + 8), b[from:from + u16_le(b, at + 18)]])
+        }
+    }
+    return out
+}
+
+# What is in a file, from its items.
+proc read_contents(h, fs_off, mine) {
+    alloc size := 0
+    alloc out := none
+    for [place, data] in mine {
+        if place >> 56 == 1 {
+            size := u64_le(data, 16)
+            out := bytes_repeat(0, size)
+        } elif place >> 56 == 2 {
+            if length(data) != size { panic(f"{length(data)} bytes of {size}") }
+            bytes_copy(data, 0, out, 0, size)
+        } elif place >> 56 == 3 {
+            alloc first := place & 0xFFFFFFFFFFFFFF
+            for k in 0..u32_le(data, 12) {
+                alloc b := read_at(h, fs_off + (u64_le(data, 0) + k) * FS_BLOCK, FS_BLOCK)
+                if sum_c(b, -1) != u32_le(data, 16 + k * 4) { panic(f"block {first + k} is damaged") }
+                alloc at := (first + k) * FS_BLOCK
+                bytes_copy(b, 0, out, at, min_of(FS_BLOCK, size - at))
+            }
+        }
+    }
+    return out
+}
+
+proc min_of(a, b) {
+    if a < b { return a }
+    return b
+}
+
+proc read_files(h, fs_off, sb) {
+    # The newer state, its descriptors and the bits of the only group.
+    alloc state := read_at(h, fs_off + FS_BLOCK, FS_BLOCK)
+    alloc other := read_at(h, fs_off + 2 * FS_BLOCK, FS_BLOCK)
+    if u64_le(other, 8) > u64_le(state, 8) { state := other }
+    alloc serial := u64_le(state, 8)
+    if bytes_to_string(state[:8]) != "OMGSTATE" or sum_c(state, 4092) != u32_le(state, 4092) or bytes_equal(state[16:24], sb[24:32]) == false { panic("the state is damaged") }
+    alloc desc := read_at(h, fs_off + (16 + serial % 2) * FS_BLOCK, FS_BLOCK)
+    if sum_c(desc, -1) != u32_le(state, 512) { panic("the descriptors are damaged") }
+    alloc bits := read_at(h, fs_off + (18 + u16_le(desc, 6) % 2) * FS_BLOCK, FS_BLOCK)
+    if sum_c(bits, -1) != u32_le(desc, 0) { panic("the bits are damaged") }
+    alloc free := 0
+    for b in bits {
+        for k in 0..8 {
+            if (b >> k) & 1 == 0 { free += 1 }
+        }
+    }
+    if free != u64_le(state, 48) or free != u16_le(desc, 4) { panic(f"{free} blocks are free, and not {u64_le(state, 48)} and {u16_le(desc, 4)}") }
+
+    alloc items := read_items(h, fs_off, u64_le(state, 24), u32_le(state, 32), u32_le(state, 36) - 1, serial, [])
+    alloc files := {}                       # number: its items
+    alloc names := {}                       # "directory/name": number
+    alloc before := [0, 0]
+    for [file, place, data] in items {
+        if file < before[0] or (file == before[0] and place <= before[1]) { panic("the items are not in order") }
+        before := [file, place]
+        if file in files == false { files[file] := [] }
+        append(files[file], [place, data])
+        if place >> 56 == 4 { names[f"{file}/{bytes_to_string(data[10:10 + data[9]])}"] := u64_le(data, 0) }
+    }
+    alloc expected := [
+        ["readme.txt", "Welcome to OMG-OS 2.0"],
+        ["hello.omg", "Hello from OMG-OS!"],
+        ["fib.omg", "fib(15)"],
+        ["primes.omg", "is_prime"],
+        ["melody.omg", "beep("],
+        ["notes.txt", "OMGFS"],
+        ["plasma.omg", "OMG Plasma"],
+        ["mandelbrot.omg", "Mandelbrot"],
+        ["bounce.omg", "Neon Orbs"],
+        ["sysinfo.omg", "cpu_mhz()"],
+        ["bin/about", "It is a compiled OMG program"],
+        ["bin/fetch", "give a file name to save"],
+        ["bin/omg-install", "To go on, type: "],
+        ["usr/lib/boot/bios.bin", "[BOOT] Stage 2"],
+        ["usr/lib/boot/bootx64.efi", "UEFI loader"],
+        ["usr/lib/boot/choose.bin", "Press 1 or 2 to start this system once"],
+        ["usr/lib/boot/choose.efi", "Press 1 or 2 to start this system once"],
+    ]
+    for [whole, marker] in expected {
+        alloc path := whole
+        alloc at := 1
+        loop length(path) > 0 {
+            alloc cut := str_find(path, "/")
+            alloc part := path
+            alloc rest := ""
+            if cut >= 0 {
+                part := path[:cut]
+                rest := path[cut + 1:]
+            }
+            path := rest
+            if f"{at}/{part}" in names == false { panic(f"{whole} is missing") }
+            at := names[f"{at}/{part}"]
+        }
+        alloc record := files[at][0][1]
+        if u32_le(record, 0) & 0xF000 != 0x8000 or u32_le(record, 4) != 1 or u64_le(record, 32) == 0 { panic(f"{whole}: mode={u32_le(record, 0)} names={u32_le(record, 4)}") }
+        if str_find(bytes_to_string(read_contents(h, fs_off, files[at])), marker) < 0 { panic(f"{whole}: missing marker '{marker}'") }
+    }
+    if u64_le(state, 56) != length(expected) or u64_le(state, 64) != 5 or length(files) != length(expected) + 5 { panic(f"{u64_le(state, 56)} files and {u64_le(state, 64)} directories") }
+    return f"{length(expected)} starter files verified"
 }
 
 # The contents of \EFI\BOOT\BOOTX64.EFI, found the way a firmware does: by the
@@ -318,85 +463,27 @@ proc main() {
         bad("kernel", f"entry=0x{hex(khead[0])} size={ksize} after_nz={count_nonzero(after_sec)} last_nz={count_nonzero(last_ksec)}")
     }
 
-    # 5. OMGFS 2 superblock at LBA 2048
+    # 5. OMGFS 3 at LBA 4096, read as tools/os/OMGFS.md has it
     alloc fs_off := FS_LBA_START * SECTOR_SIZE
-    alloc sb := read_at(hi, fs_off, SECTOR_SIZE)
-    alloc sb_magic := bytes_to_string(sb[:7])
-    alloc sb_ver := u32_le(sb, 8)
-    alloc sb_bs := u32_le(sb, 12)
-    alloc sb_blocks := u32_le(sb, 16)
-    alloc sb_table := u32_le(sb, 20)
-    if sb_magic == "OMGFS02" and sb[7] == 0 and sb_ver == 2 and sb_bs == FS_BLOCK and sb_blocks == FS_BLOCKS and sb_table == FS_TABLE {
-        ok("superblock", "OMGFS02 v2 blocks=3584 of 4096 table=28")
+    alloc sb := read_at(hi, fs_off, FS_BLOCK)
+    alloc sb_said := f"version={u32_le(sb, 8)} block={u32_le(sb, 12)} blocks={u64_le(sb, 16)} groups={u32_le(sb, 140)} descriptors={u64_le(sb, 144)},{u64_le(sb, 152)}"
+    alloc last := read_at(hi, fs_off + (FS_BLOCKS - 1) * FS_BLOCK, FS_BLOCK)
+    if bytes_to_string(sb[:7]) == "OMGFS03" and sb[7] == 0 and u32_le(sb, 508) == sum_c(sb[:508], -1) and bytes_equal(sb[:512], last[:512]) and u64_le(sb, 112) + u64_le(sb, 120) + u64_le(sb, 128) == 0 and sb_said == f"version=3 block={FS_BLOCK} blocks={FS_BLOCKS} groups=32768 descriptors=16,17" {
+        ok("superblock", sb_said)
     } else {
-        bad("superblock", f"magic={sb_magic} ver={sb_ver} block={sb_bs} blocks={sb_blocks} table={sb_table}")
+        bad("superblock", f"magic={bytes_to_string(sb[:7])} {sb_said}")
     }
 
-    # 6. All files that are on it from the start, by the newer copy of the file table: blocks 1 and
-    # 2 have the serial numbers of the copies, which start at blocks 3 and 33
-    alloc copy_at := 3
-    if u32_le(read_at(hi, fs_off + 2 * FS_BLOCK, 16), 8) > u32_le(read_at(hi, fs_off + FS_BLOCK, 16), 8) {
-        copy_at := 3 + FS_TABLE
-    }
-    alloc table := read_at(hi, fs_off + copy_at * FS_BLOCK, FS_TABLE * FS_BLOCK)
-    alloc expected := [
-        ["readme.txt", "Welcome to OMG-OS 2.0"],
-        ["hello.omg", "Hello from OMG-OS!"],
-        ["fib.omg", "fib(15)"],
-        ["primes.omg", "is_prime"],
-        ["melody.omg", "beep("],
-        ["notes.txt", "OMGFS"],
-        ["plasma.omg", "OMG Plasma"],
-        ["mandelbrot.omg", "Mandelbrot"],
-        ["bounce.omg", "Neon Orbs"],
-        ["sysinfo.omg", "cpu_mhz()"],
-        ["about", "It is a compiled OMG program"],
-        ["fetch", "give a file name to save"],
-        ["omg-install", "To go on, type: "],
-        ["bios.bin", "[BOOT] Stage 2"],
-        ["bootx64.efi", "UEFI loader"],
-        ["choose.bin", "Press 1 or 2 to start this system once"],
-        ["choose.efi", "Press 1 or 2 to start this system once"],
-    ]
+    # 6. The files that are on it from the start
     alloc fs_err := ""
-    alloc active_cnt := 0
-    alloc places := {}
-    for idx in 1..FS_TABLE * 32 {
-        alloc ent := idx * 128
-        alloc kind := u32_le(table, ent)
-        if kind == 1 { active_cnt += 1 }
-        if kind != 0 { places[cstr_from_bytes(table, ent + 64, 64)] := idx }
-    }
-    for [exp_name, exp_marker] in expected {
-        if exp_name in places == false {
-            fs_err := f"{exp_name} is missing"
-            break
-        }
-        alloc ent := places[exp_name] * 128
-        alloc parent := 0
-        if exp_name in ["about", "fetch", "omg-install"] { parent := places["bin"] }
-        if exp_name in ["bios.bin", "bootx64.efi", "choose.bin", "choose.efi"] { parent := places["boot"] }
-        alloc fsize := u32_le(table, ent + 8)
-        alloc start := u32_le(table, ent + 40)
-        if u32_le(table, ent + 4) != parent or fsize == 0 or u32_le(table, ent + 16) == 0 {
-            fs_err := f"{exp_name}: parent={u32_le(table, ent + 4)} size={fsize} mtime={u32_le(table, ent + 16)}"
-            break
-        }
-        if u32_le(table, ent + 28) != 1 or start < 3 + 2 * FS_TABLE or start + (fsize + FS_BLOCK - 1) // FS_BLOCK > FS_BLOCKS {
-            fs_err := f"{exp_name}: extents={u32_le(table, ent + 28)} start={start}"
-            break
-        }
-        alloc ftext := bytes_to_string(read_at(hi, fs_off + start * FS_BLOCK, fsize))
-        if str_find(ftext, exp_marker) < 0 {
-            fs_err := f"{exp_name}: missing marker '{exp_marker}'"
-            break
-        }
-    }
-    if fs_err == "" and active_cnt != length(expected) {
-        fs_err := f"expected {length(expected)} files, got {active_cnt}"
+    alloc fs_said := ""
+    try {
+        fs_said := read_files(hi, fs_off, sb)
+    } except err {
+        fs_err := f"{err}"
     }
     if fs_err == "" {
-        ok("omgfs_files", f"{active_cnt} starter files verified")
+        ok("omgfs_files", fs_said)
     } else {
         bad("omgfs_files", fs_err)
     }
@@ -446,7 +533,7 @@ proc main() {
     alloc v_mbr := read_at(hv, 0, SECTOR_SIZE)
     alloc v_s2 := read_at(hv, 1 * SECTOR_SIZE, 8 * SECTOR_SIZE)
     alloc v_kh := read_at(hv, KERNEL_LBA * SECTOR_SIZE, SECTOR_SIZE)
-    alloc v_sb := read_at(hv, FS_LBA_START * SECTOR_SIZE, SECTOR_SIZE)
+    alloc v_sb := read_at(hv, FS_LBA_START * SECTOR_SIZE, FS_BLOCK)
     if bytes_equal(mbr, v_mbr) and bytes_equal(s2, v_s2) and bytes_equal(khead, v_kh) and bytes_equal(sb, v_sb) {
         ok("vhd_sync", "VHD payload matches raw image (MBR, Stage 2, kernel, OMGFS)")
     } else {
@@ -507,8 +594,8 @@ check_verify_tag sizes       "omgos.img is 20,971,520 B & omgos.vhd is 20,972,03
 check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS (LBA 4096, 28672 sectors), EFI system (LBA 32768, 8192 sectors)" "$verify_out"
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 2,040 KiB (2,088,960 B)" "$verify_out"
-check_verify_tag superblock  "OMGFS 2 superblock at LBA 4096 (3584 blocks of 4096 bytes, 28 for the file table)" "$verify_out"
-check_verify_tag omgfs_files "All 17 files are in the file table, with their contents where it says" "$verify_out"
+check_verify_tag superblock  "OMGFS 3 superblock at LBA 4096 (3584 blocks of 4096 bytes), and its copy at the end" "$verify_out"
+check_verify_tag omgfs_files "All 17 files are in the tree, each block of them has its checksum, and the free blocks are right" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 602/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 check_verify_tag efi         "The FAT16 partition has a BOOTX64.EFI for UEFI with the same kernel" "$verify_out"
@@ -628,16 +715,71 @@ else
     done
 fi
 
+# === The Filesystem =========================================================
+section "OMG-OS: the filesystem"
+
+# kernel_files <test> [parts]: the kernel's own code for files, or these parts of it, with
+# tests/os/<test>.omg behind it, as the source of a Linux program.
+kernel_files() {
+    cat tests/raw/lib.omg
+    sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
+    for file in ${2:-checksum fstree fsfree fsents fsdisk files fs fat memfs mount}; do
+        cat "tools/os/kernel/$file.omg"
+    done
+    cat tests/os/around.omg "tests/os/$1.omg"
+}
+
+FILES_W="$OS_W/files"
+mkdir -p "$FILES_W"
+kernel_files files > "$FILES_W/files.omg"
+# With few different hashes and few entries in a block of the tree.
+sed -e 's/^alloc HASH_MASK  *:= .*/alloc HASH_MASK := 0x1F/' \
+    -e 's/^alloc CHILDREN_MOST  *:= .*/alloc CHILDREN_MOST := 10/' "$FILES_W/files.omg" > "$FILES_W/few.omg"
+kernel_files tree "checksum fstree fsfree" > "$FILES_W/tree.omg"
+files_built=1
+for program in files few tree; do
+    build_out=$("$OMG_NATIVE" --build --raw "$FILES_W/$program.omg" "$FILES_W/$program" 2>&1)
+    [ "$(file_magic "$FILES_W/$program")" = 7f454c46 ] || { files_built=0; fail "$program.omg builds" "$build_out"; }
+done
+build_out=$("$OMG_NATIVE" --build tests/fixtures/os/omgfs-rules.omg "$FILES_W/rules" 2>&1)
+is_executable "$FILES_W/rules" || { files_built=0; fail "omgfs-rules.omg builds" "$build_out"; }
+assert_eq "few hashes and small blocks are really that" "2" \
+    "$(grep -c -e '^alloc HASH_MASK := 0x1F$' -e '^alloc CHILDREN_MOST := 10$' "$FILES_W/few.omg")"
+if [ "$files_built" = 0 ]; then
+    echo "  (not run, because not everything was built)"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "the filesystem's tests build (not run here)"
+    files_out=$("$FILES_W/rules" 2>&1)
+    assert_contains "images hold what a model holds: writing, overwriting, removing, links" "omgfs ok" "$files_out"
+else
+    files_out=$(tests/os/files.sh "$FILES_W" 2>&1)
+    assert_contains "thousands of random changes, and all is as in the model" "ok random changes" "$files_out"
+    assert_contains "and so with the tree alone" "ok random changes of the tree" "$files_out"
+    assert_contains "after a power cut at any moment there is one of the last states" "ok power cuts" "$files_out"
+    assert_contains "after an error of the disk it goes on from the last of them" "ok errors of the disk" "$files_out"
+    assert_contains "when there is no memory nothing is lost" "ok no memory" "$files_out"
+    assert_contains "a disk made to do harm does none" "ok hostile disks" "$files_out"
+    assert_contains "sizes, holes, links, full and damaged disks, other versions" "ok special cases" "$files_out"
+    assert_contains "images hold what a model holds: writing, overwriting, removing, links" "ok outside of the kernel" "$files_out"
+    assert_contains "the kernel and the tools read each other's disks" "ok both read the same" "$files_out"
+fi
+
+# What measures it also runs on Linux, and stays in order that way.
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 benchmarks/os/filebench.omg; } > "$FILES_W/filebench.omg"
+build_out=$("$OMG_NATIVE" --build --raw "$FILES_W/filebench.omg" "$FILES_W/filebench" 2>&1)
+if [ "$(file_magic "$FILES_W/filebench")" != 7f454c46 ]; then
+    fail "benchmarks/os/filebench.omg builds" "$build_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "benchmarks/os/filebench.omg builds (not run here)"
+else
+    assert_contains "benchmarks/os/filebench.omg runs" "filebench done, errors 0" "$(cd "$FILES_W" && ./filebench 64 2>&1)"
+fi
+
 # === FAT Disks ==============================================================
 section "OMG-OS: FAT disks and partitions"
 
 # The kernel's own code for that, as a Linux program that has a file for a disk.
-{
-    cat tests/raw/lib.omg
-    sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    cat tools/os/kernel/fs.omg tools/os/kernel/fat.omg tools/os/kernel/memfs.omg \
-        tools/os/kernel/mount.omg tests/os/fat.omg
-} > "$OS_W/fat.omg"
+kernel_files fat > "$OS_W/fat.omg"
 fat_out=$("$OMG_NATIVE" --build --raw "$OS_W/fat.omg" "$OS_W/fat" 2>&1)
 if [ "$(file_magic "$OS_W/fat")" != 7f454c46 ]; then
     fail "tests/os/fat.omg builds" "$fat_out"
@@ -702,9 +844,6 @@ fi
 # === Files in Disk Images ====================================================
 section "OMG-OS: files in disk images (tools/os/image.omg)"
 
-"$OMG_NATIVE" --build tests/fixtures/os/omgfs-rules.omg "$OS_W/omgfs-rules" > "$OS_W/rules.out" 2>&1 \
-    && "$OS_W/omgfs-rules" >> "$OS_W/rules.out" 2>&1 &
-rules_pid=$!
 "$OMG_NATIVE" --build tools/os/image.omg "$OS_W/image" > "$OS_W/image.out" 2>&1
 if is_executable "$OS_W/image"; then
     pass "tools/os/image.omg builds to native executable"
@@ -768,44 +907,59 @@ image put "$OS_W/files.vhd" "$OS_W/short.txt"
 assert_eq "a .vhd keeps its size and footer" "$(tail -c 512 "$OS_W/omgos.vhd" | cksum) $(wc -c < "$OS_W/omgos.vhd")" \
     "$(tail -c 512 "$OS_W/files.vhd" | cksum) $(wc -c < "$OS_W/files.vhd")"
 
-# The older copy of the table is from before the last change, and is what counts
-# when the newer one is damaged. One of these two images loses the newer copy,
-# the other one the older copy.
+# There are two states (tools/os/OMGFS.md), and the older one is from before the last
+# change. A state that is not whole is what a power cut leaves, and the other one counts:
+# one of these two images loses the newer state, the other one the older.
 image put "$OS_W/files.img" "$OS_W/short.txt" first.txt
 image put "$OS_W/files.img" "$OS_W/short.txt" second.txt
 cp "$OS_W/files.img" "$OS_W/hurt.img"
-damage "$OS_W/hurt.img" $((FS_OFF + 3 * 4096 + 700))
-damage "$OS_W/files.img" $((FS_OFF + 33 * 4096 + 700))
+cp "$OS_W/files.img" "$OS_W/older.img"
+damage "$OS_W/hurt.img" $((FS_OFF + 1 * 4096 + 700))
+damage "$OS_W/files.img" $((FS_OFF + 2 * 4096 + 700))
 one="$(image ls "$OS_W/hurt.img" | grep -c 'first\|second')$(image ls "$OS_W/files.img" | grep -c 'first\|second')"
 case "$one" in
-    12|21) pass "with one copy of the file table damaged the other one is used" ;;
-    *) fail "with one copy of the file table damaged the other one is used" "$one" ;;
+    12|21) pass "with one state cut off the other one is used" ;;
+    *) fail "with one state cut off the other one is used" "$one" ;;
 esac
-# The one that lost the newer copy is not written to until someone says so.
+assert_eq "and nothing is wrong either way" "0 problems 0 problems" \
+    "$(for name in hurt files; do image check "$OS_W/$name.img" | sed -n 's/.* free, //p'; done | xargs)"
+# When the newer one is whole and what it leads to is not, that is damage, and nothing is
+# written until someone says so.
 hurt="$OS_W/older.img"
-whole="$OS_W/files.img"
-if [ "$one" = 21 ]; then
-    whole="$OS_W/hurt.img"
-    cp "$OS_W/files.img" "$hurt"
-else
-    cp "$OS_W/hurt.img" "$hurt"
-fi
-assert_contains "check says when it is the newer one" "the newest table of the files is damaged" "$(image check "$hurt")"
-assert_contains "and when it is not, nothing is wrong" ", 0 problems" "$(image check "$whole")"
-assert_contains "an image that lost it is not changed" "nothing is changed" "$(image put "$hurt" "$OS_W/short.txt" third.txt)"
+# state <image> <1 or 2> <where in it>: a number from one of the states.
+state() {
+    od -An -tu8 -j $((FS_OFF + $2 * 4096 + $3)) -N 8 "$1" | tr -d ' '
+}
+newer=1
+if [ "$(state "$hurt" 2 8)" -gt "$(state "$hurt" 1 8)" ]; then newer=2; fi
+damage "$hurt" $((FS_OFF + $(state "$hurt" $newer 24) * 4096 + 100))
+assert_contains "check says when the newest files are damaged" "the newest state of the files is damaged" "$(image check "$hurt")"
+assert_contains "an image like that is not changed" "nothing is changed" "$(image put "$hurt" "$OS_W/short.txt" third.txt)"
 image older "$hurt"
 image put "$hurt" "$OS_W/short.txt" third.txt
 assert_contains "until it is told to go on with the older one" ", 0 problems" "$(image check "$hurt")"
 assert_eq "which has the file from before and the new one" "1 0 1" \
     "$(for name in first second third; do image ls "$hurt" | grep -c "$name"; done | xargs)"
-damage "$OS_W/files.img" $((FS_OFF + 3 * 4096 + 700))
-assert_contains "with both damaged it says so" "both copies of the table are damaged" "$(image check "$OS_W/files.img")"
-damage "$OS_W/files.img" $((FS_OFF + 16))
-assert_contains "and with the superblock damaged" "the superblock is damaged" "$(image check "$OS_W/files.img")"
+damage "$OS_W/files.img" $((FS_OFF + 1 * 4096 + 700))
+assert_contains "with both states cut off it says so" "both states of the filesystem are damaged" "$(image check "$OS_W/files.img")"
+damage "$OS_W/hurt.img" $((FS_OFF + 16))
+assert_contains "with the first block damaged there is its copy" "the first block is damaged, and this is with its copy" "$(image check "$OS_W/hurt.img")"
+assert_contains "and the files are there" "first.txt" "$(image ls "$OS_W/hurt.img")"
+# Which blocks are free is in block 18 or 19, whichever was written last.
+damage "$OS_W/hurt.img" $((FS_OFF + 18 * 4096))
+damage "$OS_W/hurt.img" $((FS_OFF + 19 * 4096))
+assert_contains "and when it is not known which blocks are free" "the bits of group 0 are damaged" "$(image check "$OS_W/hurt.img")"
+assert_eq "what can be known from the rest is made again" \
+    "mended: the first block is damaged, and this is with its copy at the end mended: the bits of group 0 are damaged" \
+    "$(image mend "$OS_W/hurt.img" | paste -sd' ' -)"
+assert_contains "and nothing is wrong any more" ", 0 problems" "$(image check "$OS_W/hurt.img")"
+damage "$OS_W/hurt.img" $((FS_OFF + 16))
+damage "$OS_W/hurt.img" $((FS_OFF + 3583 * 4096 + 16))
+assert_contains "and with that damaged too it says so" "the superblock is damaged" "$(image check "$OS_W/hurt.img")"
+damage "$hurt" $((FS_OFF + $(image where "$hurt" bin/fetch | sed -n '1s/ .*//p') * 4096 + 5000))
+assert_contains "a damaged block of a file is found" "/bin/fetch is damaged in its block 1" "$(image check "$hurt")"
+assert_contains "and not handed out" "a block of the file is damaged" "$(image get "$hurt" bin/fetch "$OS_W/fetch.back")"
 assert_contains "a file that is no disk image is refused" "this is not a disk image" "$(image check "$OS_W/short.txt")"
-
-wait "$rules_pid"
-assert_contains "omgfs.omg does what a model of a filesystem does, 1500 times" "omgfs ok" "$(tr -d '\r' < "$OS_W/rules.out")"
 
 # === Installing into an Image File ============================================
 section "OMG-OS: installing (tools/os/install)"
