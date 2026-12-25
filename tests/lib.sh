@@ -243,9 +243,6 @@ end_tree() {
     if [ -n "$OMG_WINDOWS" ] && win=$(cat "/proc/$1/winpid" 2>/dev/null); then
         while read -r number command; do
             printf '        %s %s\n' "$number" "$command" | cut -c1-300
-            command -v gdb >/dev/null 2>&1 || continue
-            timeout 30 gdb -p "$number" -batch -ex "thread apply all bt 14" 2>/dev/null </dev/null |
-                tr -d '\r' | grep '^#\|^Thread' | cut -c1-160 | sed 's/^/            /'
         done < <(windows_tree "$win")
     fi
     for pid in "$1" $(printf '%s\n' "$tree" | awk '{ print $2 }'); do
