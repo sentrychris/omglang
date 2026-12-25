@@ -83,6 +83,13 @@ assert_eq "a variable of 2.7 MB in a pipeline" "2688895 400000" \
     "$(TMPDIR="$WORK/tmp" "$WORK/bin/shell" -c 'x=$(seq 1 400000); f() { echo "$x"; }; echo $(f | wc -c) $(f | tail -n 1)' 2>&1)"
 assert_eq "leaves no file behind" "" "$(ls -A "$WORK/tmp")"
 
+# As in dash and in bash from 5.3 on. In bash 5.2 $? is that of the last $(...).
+assert_eq "\$? in a command is that of the command before" $'0 0 0\n1 1\n0 1\n1 4\nfour' \
+    "$("$WORK/bin/shell" -c 'echo $(exit 3) $? "$(exit 4)$?" $((`exit 3`$?)); f() { echo $? $1; }; false; f $(exit 3) 1
+        true; echo $? $((`exit 3`$?+1)); false; x=1$(exit 4) y=$?; echo "$y $?"; case $?$(exit 6)$? in 00) echo four;; esac')"
+assert_eq "a script cannot trap what it was started to ignore" $'after\ngot' \
+    "$(trap '' INT; "$WORK/bin/shell" -c 'trap "echo no" INT; trap "echo got" TERM; kill -INT $$; echo after; kill $$')"
+
 mkdir -p "$WORK/type/bin" "$WORK/type/home" "$WORK/type/work/beta"
 ln -s "$WORK/bin/shell" "$WORK/type/bin/shell"
 touch "$WORK/type/work/a file" "$WORK/type/work/alpha" "$WORK/type/work/beta/inner"

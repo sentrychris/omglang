@@ -85,8 +85,10 @@ goes on in the next line.
 - `trap` takes every signal, but only the commands for `EXIT`, `INT` and
   `TERM` are ever run; a `HUP` ends the shell without them. The shell
   cannot tell `INT` from `TERM`: when both have a trap, the one for `INT`
-  is run. `trap '' INT` protects the shell only: a program that it starts
-  can still be stopped with Ctrl-C.
+  is run. As in any shell, a script cannot trap what it was started to
+  ignore, like `INT` after `sh script &` in a script (seen in `/proc`,
+  where there is one). `trap '' INT` protects the shell only: a program
+  that it starts can still be stopped with Ctrl-C.
 - `exec program` does not replace the shell. It waits for the program and
   ends with its status.
 - No `ulimit`, `times`, `fc`, and no `!!`.
@@ -124,7 +126,7 @@ owner can read; above 100,000 bytes in a file with a random name in
 ## How it is tested
 
 `tests/run.sh shell`. Every test script also runs in `dash`, and both
-must print the same and end with the same status: 296 scripts written by
+must print the same and end with the same status: 297 scripts written by
 hand, 25 pipelines of the programs in [`../unix/`](../unix/), and 500
 made up from a seed. Then a program types at it on a terminal and looks
 at the screen. See [`tests/shell/README.md`](../../tests/shell/README.md).

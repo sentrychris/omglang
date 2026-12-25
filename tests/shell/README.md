@@ -4,7 +4,7 @@
 
 | File | What it is |
 | ---- | ---------- |
-| `cases.txt` | 296 scripts, written by hand, a line `--` between them. dash and bash give the same answer to every one, so they are what a shell has to do, not what one shell does. |
+| `cases.txt` | 297 scripts, written by hand, a line `--` between them. dash and bash give the same answer to every one, so they are what a shell has to do, not what one shell does. |
 | `pipelines.txt` | 25 pipelines of the programs in [`tools/unix/`](../../tools/unix/), which come before the system's own on `PATH`. |
 | `compare.omg` | Runs scripts in two shells and compares what they print and their exit status; or makes up scripts from a seed and runs them in three. |
 | `typing.omg` | A small terminal with a person at it: types keys at the shell and looks at the screen after each step. |
