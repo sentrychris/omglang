@@ -105,10 +105,24 @@ them.
 The kind of a file is told by the ending of its name, and where that says
 nothing by how it begins. A program is never run without a question.
 
+## Archives
+
+*Unpack here* in the menu of a file, or a double click on it when no program
+wants its kind, unpacks zip, tar, `.tar.gz` and `.gz`. One thing comes out
+as it is called, several come out in a folder with the name of the archive,
+so that they do not lie about among other files. *Compress...* makes an
+archive of what is chosen; its ending says which kind.
+
+A second process does the work, so the window goes on and shows how far it
+is. *Stop* leaves nothing behind, nothing that was there is replaced, and
+Ctrl+Z puts the result into the bin. What an archive cannot do to the rest
+of the disk is said in [`tools/unix`](../../unix/README.md#archives).
+
 ## Not there yet
 
-Tabs, small pictures of what is in a file, and looking into archives. A pipe or a device is left out
-of copies, and it says so; when something with one in it is moved to
+Tabs, small pictures of what is in a file, and looking into archives
+without unpacking them. A pipe or a device is left out of copies, and it
+says so; when something with one in it is moved to
 another disk, all of it stays where it was, beside the copy.
 
 ## Files
@@ -121,6 +135,7 @@ another disk, all of it stays where it was, beside the copy.
 | `listing.omg` | the table of files |
 | `ask.omg` | the questions: a name, something in the way, which program |
 | `jobs.omg` | copying, moving, throwing away and deleting, in small pieces, and taking them back |
+| `archive.omg` | unpacking and compressing, by a second process |
 | `bin.omg` | the bin |
 | `search.omg` | the search |
 | `kinds.omg` | kinds of files |

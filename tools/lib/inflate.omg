@@ -84,6 +84,50 @@ proc table_of(lengths, n) {
 # is how large the result is expected to be (0 when unknown).
 # Returns [bytes, where the stream ended], or false if it is broken.
 proc inflate(src, pos, hint) {
+    alloc r := _run(src, pos, hint, none, none)
+    if r == false {
+        return false
+    }
+    return [length(r[0]) == r[1] ? r[0] : r[0][:r[1]], r[3]]
+}
+
+# The same for what does not fit into memory. `more()` gives the next bytes
+# of the stream, and an empty list when there are none. `take(out, from, to)`
+# gets what comes out, a piece at a time; `out` is written to again
+# afterwards. Returns [bytes, position], where whatever follows the stream
+# begins, or false if it is broken.
+proc stream(src, pos, more, take) {
+    alloc r := _run(src, pos, ROOM, more, take)
+    return r == false ? false : [r[2], r[3]]
+}
+
+alloc WINDOW := 32768                  # how far back a copy can reach
+alloc ROOM := 262_144
+alloc AHEAD := 65536                   # what is read at once
+alloc HEAD := 1024                     # more than what stands before the data of a block
+
+# What is left of the bytes from p on, and more. The eight before them stay,
+# since some may be in `bb` and turn out to belong to what follows.
+proc _refill(src, p, more) {
+    alloc out := src[p > 8 ? p - 8 : 0:]
+    loop length(out) < AHEAD {
+        alloc b := more()
+        if length(b) == 0 {
+            break
+        }
+        out := out + b
+    }
+    return out
+}
+
+# Room for `add` more bytes after the first `op` in `out`: a longer list.
+proc _grown(out, op, add) {
+    alloc bigger := bytes_repeat(0, (op + add) * 2)
+    bytes_copy(out, 0, bigger, 0, op)
+    return bigger
+}
+
+proc _run(src, pos, hint, more, take) {
     alloc n := length(src)
     alloc cap := hint
     if cap < 1024 {
@@ -95,7 +139,16 @@ proc inflate(src, pos, hint) {
     alloc bn := 0
     alloc p := pos
     alloc final := false
+    alloc kept := 0                    # so much at the start of `out` was given away already
     loop not final {
+        if more != none and p + HEAD > n {
+            src := _refill(src, p, more)
+            p := p > 8 ? 8 : p
+            n := length(src)
+            if n < HEAD {
+                more := none
+            }
+        }
         loop bn < 24 and p < n {
             bb |= src[p] << bn
             bn += 8
@@ -121,18 +174,46 @@ proc inflate(src, pos, hint) {
             }
             alloc len := src[p] | (src[p + 1] << 8)
             p += 4
-            if p + len > n {
-                return false
+            if take == none {
+                if p + len > n {
+                    return false
+                }
+                if op + len > cap {
+                    out := _grown(out, op, len)
+                    cap := length(out)
+                }
+                bytes_copy(src, p, out, op, len)
+                op += len
+                p += len
+                continue
             }
-            if op + len > cap {
-                cap := (op + len) * 2
-                alloc bigger := bytes_repeat(0, cap)
-                bytes_copy(out, 0, bigger, 0, op)
-                out := bigger
+            loop len > 0 {
+                if p == n and more != none {
+                    src := _refill(src, p, more)
+                    p := p > 8 ? 8 : p
+                    n := length(src)
+                }
+                if p == n {
+                    return false
+                }
+                if op == cap {
+                    take(out, kept, op)
+                    bytes_copy(out, op - WINDOW, out, 0, WINDOW)
+                    op := WINDOW
+                    kept := WINDOW
+                }
+                alloc some := len
+                if some > n - p {
+                    some := n - p
+                }
+                if some > cap - op {
+                    some := cap - op
+                }
+                bytes_copy(src, p, out, op, some)
+                op += some
+                p += some
+                len -= some
             }
-            bytes_copy(src, p, out, op, len)
-            op += len
-            p += len
             continue
         }
         if kind == 3 {
@@ -247,6 +328,14 @@ proc inflate(src, pos, hint) {
         alloc dtab := dt[0]
         alloc dmask := (1 << dt[1]) - 1
         loop true {
+            if more != none and p + 8 > n {
+                src := _refill(src, p, more)
+                p := p > 8 ? 8 : p
+                n := length(src)
+                if n < AHEAD {
+                    more := none
+                }
+            }
             loop bn < 48 and p < n {
                 bb |= src[p] << bn
                 bn += 8
@@ -262,10 +351,15 @@ proc inflate(src, pos, hint) {
             alloc s := e >> 4
             if s < 256 {
                 if op >= cap {
-                    cap *= 2
-                    alloc bigger2 := bytes_repeat(0, cap)
-                    bytes_copy(out, 0, bigger2, 0, op)
-                    out := bigger2
+                    if take == none {
+                        out := _grown(out, op, 0)
+                        cap := length(out)
+                    } else {
+                        take(out, kept, op)
+                        bytes_copy(out, op - WINDOW, out, 0, WINDOW)
+                        op := WINDOW
+                        kept := WINDOW
+                    }
                 }
                 out[op] := s
                 op += 1
@@ -301,10 +395,15 @@ proc inflate(src, pos, hint) {
                 return false
             }
             if op + length_ > cap {
-                cap := (op + length_) * 2
-                alloc bigger3 := bytes_repeat(0, cap)
-                bytes_copy(out, 0, bigger3, 0, op)
-                out := bigger3
+                if take == none {
+                    out := _grown(out, op, length_)
+                    cap := length(out)
+                } else {
+                    take(out, kept, op)
+                    bytes_copy(out, op - WINDOW, out, 0, WINDOW)
+                    op := WINDOW
+                    kept := WINDOW
+                }
             }
             if dist >= length_ {
                 bytes_copy(out, op - dist, out, op, length_)
@@ -322,10 +421,10 @@ proc inflate(src, pos, hint) {
     }
     # bytes read ahead and not used belong to whatever follows
     p -= bn // 8
-    if op == cap {
-        return [out, p]
+    if take != none and op > kept {
+        take(out, kept, op)
     }
-    return [out[:op], p]
+    return [out, op, src, p]
 }
 
 # The content of a zlib stream (as in PNG), or false.

@@ -1,0 +1,427 @@
+;;;omg
+
+# tools/lib/tar.omg
+#
+# tar files, read and written a piece at a time, so that their size does
+# not matter:
+#
+#     alloc r := tar.Reader(begin, data, done)
+#     r.feed(bytes, from, to) ... r.end()
+#
+# calls begin(entry) for each thing in the archive, data(bytes, from, to)
+# for what is in it, and done(entry). An entry is
+#
+#     {name, kind, size, mode, uid, gid, user, group, mtime, to}
+#
+# with `kind` one of "file", "dir", "link" and "hard" (another name of a
+# file before it), both of which lead `to` something, "char", "block",
+# "pipe", and "sparse" (a file whose holes are left out, which cannot be
+# read here). `mtime` is in milliseconds.
+#
+#     file_write(h, tar.head(entry)), then the bytes of the file,
+#     file_write(h, tar.pad(entry.size)), and at the end tar.END
+#
+# writes one. What it reads: the format of POSIX (ustar, and pax for what
+# does not fit), the oldest one, and GNU's with its long names. Nothing in
+# here touches the disk or believes that names are harmless: see place.omg.
+
+import "std/str" as str
+
+alloc BLOCK := 512
+alloc MOST_HEAD := 16_777_216          # names and the like for one entry: no more than this
+alloc END := bytes_repeat(0, 1024)
+
+alloc KINDS := {
+    "0": "file", "\0": "file", "7": "file", "1": "hard", "2": "link", "3": "char", "4": "block", "5": "dir",
+    "6": "pipe", "S": "sparse", "D": "dir"
+}
+
+# --- fields -----------------------------------------------------------------------------------
+
+# Text in a field: up to the first zero byte.
+proc _text(b, at, n) {
+    alloc end := at
+    loop end < at + n and b[end] != 0 { end += 1 }
+    return bytes_to_string(b[at:end])
+}
+
+# A number in a field: octal digits between blanks, or with the highest bit
+# set, as GNU has it, a binary one. none when it is neither.
+proc _number(b, at, n) {
+    if (b[at] & 0x80) != 0 {
+        # -1 in 2's complement begins with 255
+        alloc v := b[at] == 255 ? -1 : b[at] & 0x7F
+        for i in at + 1..at + n {
+            if v > 0x3FFFFFFFFFFFFF or v < -0x3FFFFFFFFFFFFF { return none }
+            v := v * 256 + b[i]
+        }
+        return v
+    }
+    alloc i := at
+    loop i < at + n and b[i] == 32 { i += 1 }
+    alloc v := 0
+    loop i < at + n and b[i] >= 48 and b[i] <= 55 {
+        v := v * 8 + b[i] - 48
+        i += 1
+    }
+    loop i < at + n {
+        if b[i] != 0 and b[i] != 32 { return none }
+        i += 1
+    }
+    return v
+}
+
+# The sum of a head, in which its own eight bytes count as blanks. Some
+# programs once added bytes with a sign.
+proc _sums(b, at) {
+    alloc plain := 256
+    alloc signed := 256
+    for i in at..at + BLOCK {
+        if i - at < 148 or i - at >= 156 {
+            plain += b[i]
+            signed += b[i] < 128 ? b[i] : b[i] - 256
+        }
+    }
+    return [plain, signed]
+}
+
+proc _is_zero(b, at) {
+    for i in at..at + BLOCK {
+        if b[i] != 0 { return false }
+    }
+    return true
+}
+
+# --- reading ----------------------------------------------------------------------------------
+
+proc wrong(text) { raise(text) }
+
+class Reader {
+    proc init(begin, data, done) {
+        self.begin := begin
+        self.data := data
+        self.done := done
+        self.held := to_bytes([])      # the beginning of a block that is not all there yet
+        self.entry := none
+        self.left := 0                 # bytes of the entry still to come,
+        self.blank := 0                # and those up to the end of its last block
+        self.inner := none             # a list while the entry is about the next one
+        self.next := {}                # what such an entry has said
+        self.usual := {}               # and what holds for all
+        self.more_maps := false        # GNU's sparse files have blocks of their own there
+        self.count := 0
+        self.at_end := false
+    }
+
+    proc feed(b, from, to) {
+        loop from < to and not self.at_end {
+            if self.left > 0 {
+                alloc n := self.left < to - from ? self.left : to - from
+                if self.inner != none {
+                    append(self.inner, b[from:from + n])
+                } else {
+                    self.data(b, from, from + n)
+                }
+                self.left -= n
+                from += n
+                if self.left == 0 { self.over() }
+                continue
+            }
+            if self.blank > 0 {
+                alloc m := self.blank < to - from ? self.blank : to - from
+                self.blank -= m
+                from += m
+                continue
+            }
+            if length(self.held) == 0 and to - from >= BLOCK {
+                self.block(b, from)
+                from += BLOCK
+                continue
+            }
+            alloc k := BLOCK - length(self.held)
+            if k > to - from { k := to - from }
+            self.held := self.held + b[from:from + k]
+            from += k
+            if length(self.held) == BLOCK {
+                alloc whole := self.held
+                self.held := to_bytes([])
+                self.block(whole, 0)
+            }
+        }
+        return none
+    }
+
+    # Nothing comes any more. An archive that just stops is whole when that
+    # is between two entries.
+    proc end() {
+        if self.left > 0 or self.blank > 0 or length(self.held) > 0 { wrong("the archive ends in the middle") }
+        return none
+    }
+
+    proc block(b, at) {
+        if self.more_maps {
+            self.more_maps := b[at + 504] != 0
+            if not self.more_maps { self.start() }
+            return none
+        }
+        if _is_zero(b, at) {
+            self.at_end := true
+            return none
+        }
+        alloc sum := _number(b, at + 148, 8)
+        if sum == none or not (sum in _sums(b, at)) {
+            wrong(self.count == 0 ? "this is not a tar archive" : "the archive is damaged: here should be the head of an entry")
+        }
+        self.count += 1
+        alloc size := _number(b, at + 124, 12)
+        if size == none or size < 0 { wrong("the archive is damaged: an entry without a size") }
+        alloc letter := bytes_to_string(b[at + 156:at + 157])
+        self.left := size
+        self.blank := (BLOCK - size % BLOCK) % BLOCK
+        if letter in ["x", "g", "L", "K", "N", "X"] {
+            if size > MOST_HEAD { wrong("the archive is damaged: a name longer than any") }
+            self.inner := []
+            self.entry := {kind: letter}
+            if size == 0 { self.over() }
+            return none
+        }
+        # what an entry has besides, over what holds for all
+        alloc said := {**self.usual, **self.next}
+        self.next := {}
+        alloc posix := b[at + 257:at + 262] == string_bytes("ustar")
+        alloc gnu := posix and b[at + 262] == 32
+        alloc name := _text(b, at, 100)
+        if posix and not gnu and b[at + 345] != 0 { name := _text(b, at + 345, 155) + "/" + name }
+        alloc e := {
+            name: name, kind: has_key(KINDS, letter) ? KINDS[letter] : "file", size: size,
+            mode: _or(_number(b, at + 100, 8), 420) & 4095, uid: _or(_number(b, at + 108, 8), 0), gid: _or(_number(b, at + 116, 8), 0),
+            user: posix ? _text(b, at + 265, 32) : "", group: posix ? _text(b, at + 297, 32) : "",
+            mtime: _or(_number(b, at + 136, 12), 0) * 1000, to: _text(b, at + 157, 100),
+            major: posix ? _or(_number(b, at + 329, 8), 0) : 0, minor: posix ? _or(_number(b, at + 337, 8), 0) : 0
+        }
+        if has_key(said, "path") { e.name := said.path }
+        if has_key(said, "linkpath") { e.to := said.linkpath }
+        if has_key(said, "uname") { e.user := said.uname }
+        if has_key(said, "gname") { e.group := said.gname }
+        for key in ["uid", "gid", "size"] {
+            if has_key(said, key) {
+                alloc v := _whole(said[key])
+                if v == none { wrong(f"the archive is damaged: {key} is {said[key]}") }
+                e[key] := v
+            }
+        }
+        if has_key(said, "mtime") {
+            alloc ms := _seconds(said.mtime)
+            if ms != none { e.mtime := ms }
+        }
+        for key in said {
+            if str.starts_with(key, "GNU.sparse.") {
+                e.kind := "sparse"
+                if has_key(said, "GNU.sparse.name") { e.name := said["GNU.sparse.name"] }
+            }
+        }
+        # a directory in the oldest format
+        if e.kind == "file" and str.ends_with(e.name, "/") { e.kind := "dir" }
+        # only files have something in them, whatever is said of the others
+        if e.kind != "file" and e.kind != "sparse" { e.size := 0 }
+        self.left := e.size
+        self.blank := (BLOCK - e.size % BLOCK) % BLOCK
+        self.entry := e
+        if letter == "S" and b[at + 482] != 0 {
+            self.more_maps := true
+            return none
+        }
+        return self.start()
+    }
+
+    proc start() {
+        self.begin(self.entry)
+        if self.left == 0 { self.over() }
+        return none
+    }
+
+    # All bytes of an entry are there.
+    proc over() {
+        alloc e := self.entry
+        self.entry := none
+        if self.inner == none { return self.done(e) }
+        alloc b := to_bytes([])
+        for part in self.inner { b := b + part }
+        self.inner := none
+        if e.kind == "x" or e.kind == "X" {
+            self.next := {**self.next, **_records(b)}
+        } elif e.kind == "g" {
+            self.usual := {**self.usual, **_records(b)}
+        } elif e.kind == "L" {
+            self.next.path := _text(b, 0, length(b))
+        } elif e.kind == "K" {
+            self.next.linkpath := _text(b, 0, length(b))
+        }
+        return none
+    }
+}
+
+proc _or(v, other) { return v == none ? other : v }
+
+proc _whole(s) {
+    if length(s) == 0 or length(s) > 18 { return none }
+    for c in s {
+        if c < "0" or c > "9" { return none }
+    }
+    return int(s)
+}
+
+# "1735084800.25" in milliseconds.
+proc _seconds(s) {
+    alloc minus := s[:1] == "-"
+    if minus { s := s[1:] }
+    alloc dot := str_find(s, ".")
+    alloc whole := _whole(dot < 0 ? s : s[:dot])
+    if whole == none or whole > 1_000_000_000_000 { return none }
+    alloc part := dot < 0 ? "000" : (s[dot + 1:] + "000")[:3]
+    if _whole(part) == none { return none }
+    alloc ms := whole * 1000 + int(part)
+    return minus ? -ms : ms
+}
+
+# The lines of a pax head, "LENGTH KEY=VALUE\n". LENGTH counts all of the
+# line, and a value may have anything in it.
+proc _records(b) {
+    alloc out := {}
+    alloc at := 0
+    loop at < length(b) {
+        alloc n := 0
+        alloc i := at
+        loop i < length(b) and b[i] >= 48 and b[i] <= 57 and n < MOST_HEAD {
+            n := n * 10 + b[i] - 48
+            i += 1
+        }
+        if i == length(b) or b[i] != 32 or n <= i + 1 - at or at + n > length(b) or b[at + n - 1] != 10 {
+            wrong("the archive is damaged: a line about an entry")
+        }
+        alloc eq := i + 1
+        loop eq < at + n and b[eq] != 61 { eq += 1 }
+        if eq == at + n { wrong("the archive is damaged: a line about an entry") } else {
+            alloc key := bytes_to_string(b[i + 1:eq])
+            alloc value := b[eq + 1:at + n - 1]
+            # no name has a zero byte in it, and nothing after one counts
+            if key in ["path", "linkpath", "uname", "gname"] {
+                out[key] := _text(value, 0, length(value))
+            } else {
+                out[key] := bytes_to_string(value)
+            }
+            # an empty value takes back what was said before
+            if length(value) == 0 { dict_delete(out, key) }
+        }
+        at += n
+    }
+    return out
+}
+
+# --- writing ----------------------------------------------------------------------------------
+
+proc _put(b, at, text) {
+    alloc t := string_bytes(text)
+    bytes_copy(t, 0, b, at, length(t))
+}
+
+proc _octal(v, digits) {
+    alloc out := ""
+    for i in 0..digits {
+        out := chr(48 + (v & 7)) + out
+        v := v >> 3
+    }
+    return out
+}
+
+# Zero bytes up to the end of the block, after so many bytes.
+proc pad(size) { return bytes_repeat(0, (BLOCK - size % BLOCK) % BLOCK) }
+
+# One head. The names are bytes: one that was cut can end in the middle of a
+# letter.
+proc _block(e, letter, name, prefix, to) {
+    alloc b := bytes_repeat(0, BLOCK)
+    bytes_copy(name, 0, b, 0, length(name))
+    _put(b, 100, _octal(e.mode & 4095, 7))
+    _put(b, 108, _octal(_fits(e.uid, 7) ? e.uid : 0, 7))
+    _put(b, 116, _octal(_fits(e.gid, 7) ? e.gid : 0, 7))
+    _put(b, 124, _octal(_fits(e.size, 11) ? e.size : 0, 11))
+    alloc sec := _floor(e.mtime)
+    _put(b, 136, _octal(_fits(sec, 11) ? sec : 0, 11))
+    b[156] := string_bytes(letter)[0]
+    bytes_copy(to, 0, b, 157, length(to))
+    _put(b, 257, "ustar\000")
+    bytes_copy(e.user, 0, b, 265, length(e.user))
+    bytes_copy(e.group, 0, b, 297, length(e.group))
+    if letter in ["3", "4"] {
+        _put(b, 329, _octal(e.major, 7))
+        _put(b, 337, _octal(e.minor, 7))
+    }
+    bytes_copy(prefix, 0, b, 345, length(prefix))
+    _put(b, 148, _octal(_sums(b, 0)[0], 6))
+    b[155] := 32
+    return b
+}
+
+proc _fits(v, digits) { return v >= 0 and v < (1 << (3 * digits)) }
+proc _floor(ms) { return ms >= 0 ? ms // 1000 : -((999 - ms) // 1000) }
+
+# Where a name can be cut in two that fit, or -1.
+proc _cut(b) {
+    alloc n := length(b)
+    alloc at := n - 101 > 0 ? n - 101 : 0
+    loop at < n - 1 and at <= 155 {
+        if b[at] == 47 and at > 0 { return at }
+        at += 1
+    }
+    return -1
+}
+
+proc _record(key, value) {
+    alloc rest := length(string_bytes(f" {key}={value}\n"))
+    alloc n := rest + 1
+    loop length(f"{n}") + rest != n { n := length(f"{n}") + rest }
+    return f"{n} {key}={value}\n"
+}
+
+# The head of an entry: one block, or more with what does not fit into one.
+proc head(e) {
+    alloc letter := {file: "0", hard: "1", link: "2", char: "3", block: "4", dir: "5", pipe: "6"}[e.kind]
+    alloc size := e.kind == "file" ? e.size : 0
+    alloc b := string_bytes(e.name)
+    alloc prefix := to_bytes([])
+    alloc more := ""
+    if length(b) > 100 {
+        alloc at := _cut(b)
+        if at > 0 {
+            prefix := b[:at]
+            b := b[at + 1:]
+        } else {
+            more += _record("path", e.name)
+            b := b[:100]
+        }
+    }
+    alloc to := string_bytes(has_key(e, "to") and e.to != none ? e.to : "")
+    if length(to) > 100 {
+        more += _record("linkpath", e.to)
+        to := to[:100]
+    }
+    alloc user := string_bytes(e.user)
+    alloc group := string_bytes(e.group)
+    if length(user) > 31 { more += _record("uname", e.user) }
+    if length(group) > 31 { more += _record("gname", e.group) }
+    if not _fits(e.uid, 7) { more += _record("uid", e.uid) }
+    if not _fits(e.gid, 7) { more += _record("gid", e.gid) }
+    if not _fits(size, 11) { more += _record("size", size) }
+    alloc sec := _floor(e.mtime)
+    if not _fits(sec, 11) { more += _record("mtime", sec) }
+    alloc f := {
+        mode: e.mode, uid: e.uid, gid: e.gid, size: size, mtime: e.mtime, user: user[:31], group: group[:31],
+        major: has_key(e, "major") ? e.major : 0, minor: has_key(e, "minor") ? e.minor : 0
+    }
+    alloc own := _block(f, letter, b, prefix, to)
+    if more == "" { return own }
+    alloc text := string_bytes(more)
+    alloc none_ := to_bytes([])
+    return _block({**f, mode: 420, size: length(text)}, "x", string_bytes("PaxHeaders/entry"), none_, none_) + text + pad(length(text)) + own
+}

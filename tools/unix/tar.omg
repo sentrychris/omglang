@@ -1,0 +1,429 @@
+;;;omg
+
+# tar: many files in one, with their directories, rights, times and links.
+# The format is in tools/lib/tar.omg, and how files get from an archive to
+# the disk in tools/lib/place.omg.
+
+import "std/str" as str
+import "../lib/tar.omg" as tar
+import "../lib/gz.omg" as gz
+import "../lib/place.omg" as place
+import "lib/cmd.omg" as cmd
+import "lib/glob.omg" as glob
+import "lib/when.omg" as when
+import "lib/owner.omg" as owner
+import "lib/quote.omg" as quote
+import "../lib/clock.omg" as clock
+
+cmd.st.usage := "-c|-x|-t [-f ARCHIVE] [-z] [-v] [-C DIR] [OPTION...] [FILE...]"
+cmd.st.wrong := 2
+
+alloc st := {
+    what: "", file: "-", out: false, tells: 0, seen: {}, cut: 0, exclude: [], wide: 19, said_root: false, own: none,
+    follow: false, deep: true, user: none, group: none, numbers: false, time: none, names: {}, sink: none, zip: false, bad: false
+}
+
+proc wrong(text) {
+    cmd.warn(text)
+    st.bad := true
+}
+
+# --- what it says ---------------------------------------------------------------------------------
+
+# With an archive on standard output, the names go to the other one.
+proc say(text) {
+    if st.what == "c" and st.file == "-" { cmd.to_stderr(text + "\n") } else { cmd.line(text) }
+}
+
+# A name on one line, whatever is in it.
+proc shown(name) {
+    alloc odd := false
+    for c in string_bytes(name) { if c < 32 or c == 92 or c == 127 { odd := true } }
+    if not odd { return name }
+    alloc out := ""
+    for c in name {
+        alloc b := string_bytes(c)
+        if c == "\n" { out += "\\n" } elif c == "\t" { out += "\\t" } elif c == "\\" { out += "\\\\" } elif c == "\r" { out += "\\r" } elif b[0] == 7 {
+            out += "\\a"
+        } elif b[0] == 8 { out += "\\b" } elif b[0] == 11 { out += "\\v" } elif b[0] == 12 { out += "\\f" } elif b[0] < 32 or b[0] == 127 {
+            out += quote.octal(b[0])
+        } else { out += c }
+    }
+    return out
+}
+
+alloc LETTERS := {file: "-", dir: "d", link: "l", hard: "h", char: "c", block: "b", pipe: "p", sparse: "-"}
+
+proc line(e) {
+    if st.tells < 2 { return shown(e.name) }
+    alloc rights := cmd.mode_text({kind: "file", mode: e.mode, special: ""})
+    alloc user := e.user == "" or st.numbers ? f"{e.uid}" : e.user
+    alloc group := e.group == "" or st.numbers ? f"{e.gid}" : e.group
+    alloc size := e.kind in ["char", "block"] ? f"{e.major},{e.minor}" : f"{e.size}"
+    alloc pad := length(user) + length(group) + length(size) + 2
+    if pad > st.wide { st.wide := pad }
+    alloc t := clock.local(e.mtime)
+    alloc text := f"{LETTERS[e.kind]}{rights[1:]} {user}/{group} {cmd.pad_left(size, st.wide - pad + length(size))} {t.year}-{cmd.two(t.month)}-{cmd.two(t.day)} {cmd.two(t.hour)}:{cmd.two(t.minute)} {shown(e.name)}"
+    if e.kind == "link" { text += f" -> {shown(e.to)}" }
+    if e.kind == "hard" { text += f" link to {shown(e.to)}" }
+    return text
+}
+
+# --- which names ----------------------------------------------------------------------------------
+
+# A pattern fits a name from its beginning or from after any slash, and
+# with it goes what is below.
+proc left_out(name) {
+    if length(st.exclude) == 0 { return false }
+    alloc parts := [p for p in str.split(name, "/") if p != ""]
+    for i in 0..length(parts) {
+        for j in i + 1..length(parts) + 1 {
+            alloc some := list_join(parts[i:j], "/")
+            for g in st.exclude { if glob.fits(g, some) { return true } }
+        }
+    }
+    return false
+}
+
+# Is this entry one of those that were asked for?
+proc wanted(name, asked) {
+    if length(asked) == 0 { return true }
+    alloc bare := name
+    loop length(bare) > 1 and bare[-1:] == "/" { bare := bare[:length(bare) - 1] }
+    for a in asked {
+        if a.glob != none ? _below(a.glob, bare) : bare == a.name or str.starts_with(bare, a.name + "/") {
+            a.found := true
+            return true
+        }
+    }
+    return false
+}
+
+proc _below(g, name) {
+    loop true {
+        if glob.fits(g, name) { return true }
+        alloc at := str.last_index_of(name, "/")
+        if at <= 0 { return false }
+        name := name[:at]
+    }
+}
+
+# --- reading --------------------------------------------------------------------------------------
+
+# Go through the archive: feed(bytes, from, to) gets it unpacked.
+proc through(feed) {
+    alloc h := none
+    if st.file == "-" {
+        if cmd.is_terminal(0) { cmd.fail("Refusing to read archive contents from terminal (missing -f option?)") }
+        h := cmd.stdin()
+    } else {
+        try { h := file_open(st.file, "rb") } except e { cmd.fail(f"{st.file}: Cannot open: {cmd.why(e)}") }
+    }
+    alloc b := to_bytes([])
+    loop length(b) < 512 {
+        alloc x := tcp_read(h, cmd.PIECE)
+        if length(x) == 0 { break }
+        b := b + x
+    }
+    if gz.is_gz(b) { return gz.unpack(b, h, feed) }
+    alloc other := gz.other(b)
+    if other != none { raise(f"the archive is packed with {other}, which is not known here") }
+    if st.zip { raise("the archive is not packed with gzip") }
+    if length(b) == 0 { raise("this is not a tar archive: it is empty") }
+    # To the end, also after the end of the archive: whoever writes into a
+    # pipe that nobody reads is ended.
+    loop length(b) > 0 {
+        feed(b, 0, length(b))
+        b := tcp_read(h, cmd.PIECE)
+    }
+    return none
+}
+
+proc stripped(name) {
+    if st.cut == 0 { return name }
+    alloc parts := [p for p in str.split(name, "/") if p != "" and p != "."]
+    if length(parts) <= st.cut { return none }
+    return list_join(parts[st.cut:], "/") + (name[-1:] == "/" ? "/" : "")
+}
+
+proc read_it(o, asked, dir) {
+    alloc to := none
+    if st.what == "x" and not st.out {
+        alloc about := cmd.info(dir, true)
+        if about == none or about.kind != "dir" { cmd.fail(f"{dir}: Cannot open: {about == none ? "No such file or directory" : "Not a directory"}") }
+        to := place.Place(dir, {
+            # root gets everything as it was, others what they may have
+            keep: o.k > 0, now: o.m > 0, rights: o.p > 0 or (user_ids().uid == 0 and o["8"] == 0),
+            owner: o["7"] > 0 or (user_ids().uid == 0 and o.o == 0)
+        }, proc(name, why) { wrong(f"{name}: {why}") })
+    }
+    alloc now := {file: false}
+    proc begin(e) {
+        now.file := false
+        if not wanted(e.name, asked) or left_out(e.name) { return none }
+        if st.what == "t" { return say(st.tells == 0 ? shown(e.name) : (st.tells == 1 ? line({**e}) : line(e))) }
+        alloc name := stripped(e.name)
+        if name == none { return none }
+        alloc f := {**e, name: name}
+        if e.kind == "hard" and st.cut > 0 { f.to := stripped(e.to) ?? e.to }
+        if st.numbers == false and to != none and to.o.owner { f := {**f, **known(e)} }
+        if st.tells > 0 { say(st.tells > 1 ? line(f) : shown(e.name)) }
+        if st.out {
+            now.file := e.kind == "file"
+            return none
+        }
+        if e.name[:1] == "/" and not st.said_root {
+            st.said_root := true
+            cmd.warn("Removing leading `/' from member names")
+        }
+        if e.kind == "file" { now.file := to.file(f) } elif e.kind == "dir" { to.dir(f) } elif e.kind == "link" { to.link(f) } elif e.kind == "hard" { to.hard(f) } elif e.kind == "sparse" {
+            wrong(f"{shown(e.name)}: a file with holes, which are not known here; it is left out")
+        } else { wrong(f"{shown(e.name)}: a {e.kind == "pipe" ? "pipe" : "device"} cannot be made; it is left out") }
+        return none
+    }
+    proc data(b, from, end) {
+        if not now.file { return none }
+        if st.out { return cmd.put(b[from:end]) }
+        return to.write(b, from, end)
+    }
+    proc done(e) {
+        if now.file and not st.out { to.close() }
+        now.file := false
+        return none
+    }
+    alloc r := tar.Reader(begin, data, done)
+    try {
+        through(proc(b, from, end) { r.feed(b, from, end) })
+        r.end()
+    } except e {
+        if to != none { to.drop() }
+        wrong(cmd.why(e))
+    }
+    if to != none { to.end() }
+    for a in asked { if not a.found { wrong(f"{a.name}: Not found in archive") } }
+}
+
+# Whom a file belongs to: the names count, where this system has them.
+proc known(e) {
+    alloc key := f"{e.user}:{e.group}"
+    if not has_key(st.names, key) {
+        alloc uid := e.user == "" ? -1 : owner.id_of("/etc/passwd", e.user)
+        alloc gid := e.group == "" ? -1 : owner.id_of("/etc/group", e.group)
+        st.names[key] := [uid, gid]
+    }
+    alloc [u, g] := st.names[key]
+    return {uid: u < 0 ? e.uid : u, gid: g < 0 ? e.gid : g}
+}
+
+# --- writing --------------------------------------------------------------------------------------
+
+proc root_gone(name) {
+    alloc at := 0
+    loop at < length(name) and name[at] == "/" { at += 1 }
+    # what is before the last ".." means nothing where it is unpacked
+    alloc parts := str.split(name[at:], "/")
+    alloc cut := 0
+    for i in 0..length(parts) { if parts[i] == ".." { cut := i + 1 } }
+    if at == 0 and cut == 0 { return name }
+    alloc rest := list_join(parts[cut:], "/")
+    if not st.said_root {
+        st.said_root := true
+        cmd.warn(f"Removing leading `{name[:length(name) - length(rest)]}' from member names")
+    }
+    return rest == "" ? "." : rest
+}
+
+# `path` is on the disk, `called` what it is called in the archive.
+proc add(path, called) {
+    if left_out(called) { return none }
+    alloc about := none
+    try { about := file_info(path, st.follow) } except e { return wrong(f"{path}: Cannot stat: {cmd.why(e)}") }
+    if about == none { return wrong(f"{path}: Cannot stat: No such file or directory") }
+    if st.own != none and about.inode == st.own.inode and about.dev == st.own.dev { return cmd.warn(f"{path}: archive cannot contain itself; not dumped") }
+    alloc e := {
+        name: root_gone(called), kind: about.kind, size: about.kind == "file" ? about.size : 0, mode: about.mode, uid: about.uid, gid: about.gid,
+        user: st.numbers ? "" : cmd.name_of("/etc/passwd", about.uid), group: st.numbers ? "" : cmd.name_of("/etc/group", about.gid),
+        mtime: st.time ?? about.mtime, to: ""
+    }
+    if cmd.digits(e.user) { e.user := "" }
+    if cmd.digits(e.group) { e.group := "" }
+    if st.user != none { e := {**e, uid: st.user[0], user: st.numbers ? "" : st.user[1]} }
+    if st.group != none { e := {**e, gid: st.group[0], group: st.numbers ? "" : st.group[1]} }
+    if about.kind == "other" {
+        if about.special == "socket" { return cmd.warn(f"{path}: socket ignored") }
+        e.kind := about.special
+        e.major := ((about.rdev >> 8) & 0xfff) | ((about.rdev >> 32) & ~0xfff)
+        e.minor := (about.rdev & 0xff) | ((about.rdev >> 12) & ~0xff)
+    }
+    if about.kind == "dir" {
+        if e.name[-1:] != "/" { e.name += "/" }
+        if st.tells > 0 { say(line(e)) }
+        st.sink(tar.head(e))
+        if not st.deep { return none }
+        alloc names := []
+        try { names := read_dir(path) } except x { return wrong(f"{path}: Cannot open: {cmd.why(x)}") }
+        for name in names { add(cmd.under(path, name), cmd.under(called, name)) }
+        return none
+    }
+    if about.kind == "link" { e.to := link_target(path) }
+    # the second name of a file that is in there already
+    if about.links > 1 and about.kind == "file" {
+        alloc key := f"{about.dev}:{about.inode}"
+        if has_key(st.seen, key) {
+            e := {**e, kind: "hard", to: st.seen[key], size: 0}
+        } else {
+            st.seen[key] := e.name
+        }
+    }
+    alloc h := none
+    if e.kind == "file" {
+        try { h := file_open(path, "rb") } except x { return wrong(f"{path}: Cannot open: {cmd.why(x)}") }
+    }
+    if st.tells > 0 { say(line(e)) }
+    st.sink(tar.head(e))
+    if h == none { return none }
+    # The head has said how much it is, so it has to be that much, also when
+    # the file changes meanwhile.
+    alloc left := e.size
+    try {
+        loop left > 0 {
+            alloc b := tcp_read(h, left < cmd.PIECE ? left : cmd.PIECE)
+            if length(b) == 0 { break }
+            st.sink(b)
+            left -= length(b)
+        }
+    } except x { wrong(f"{path}: Read error: {cmd.why(x)}") }
+    file_close(h)
+    if left > 0 {
+        wrong(f"{path}: File shrank by {left} bytes; padding with zeros")
+        loop left > 0 {
+            alloc n := left < cmd.PIECE ? left : cmd.PIECE
+            st.sink(bytes_repeat(0, n))
+            left -= n
+        }
+    }
+    st.sink(tar.pad(e.size))
+    return none
+}
+
+proc write_it(paths, level) {
+    alloc h := none
+    if st.file == "-" {
+        if cmd.is_terminal(1) { cmd.fail("Refusing to write archive contents to terminal (missing -f option?)") }
+    } else {
+        try { h := file_open(st.file, "wb") } except e { cmd.fail(f"{st.file}: Cannot open: {cmd.why(e)}") }
+        st.own := file_info(st.file, true)
+        if st.own.kind != "file" { st.own := none }
+    }
+    alloc n := {out: 0}
+    proc out(b) {
+        if h == none { return cmd.put(b) }
+        try { cmd.write_all(h, b) } except e { cmd.fail(f"{st.file}: Cannot write: {cmd.why(e)}") }
+        return none
+    }
+    alloc packer := level > 0 ? gz.Packer(out, level, "", 0) : none
+    st.sink := proc(b) {
+        n.out += length(b)
+        if packer == none { out(b) } else { packer.add(b) }
+    }
+    for [dir, path] in paths { add(dir == "" or path[:1] == "/" ? path : cmd.under(dir, path), path) }
+    st.sink(tar.END)
+    # tapes have blocks of 10240 bytes, and some programs still count on it
+    if n.out % 10240 != 0 { st.sink(bytes_repeat(0, 10240 - n.out % 10240)) }
+    if packer != none { packer.end() }
+    if h != none { try { file_close(h) } except e { cmd.fail(f"{st.file}: Cannot write: {cmd.why(e)}") } }
+}
+
+# --- the beginning --------------------------------------------------------------------------------
+
+# "xzf A.TAR B" is "-x -z -f A.TAR B".
+proc old_style(words) {
+    if length(words) == 0 or words[0][:1] == "-" or words[0] == "" { return words }
+    alloc out := []
+    alloc at := 1
+    for c in words[0] {
+        append(out, "-" + c)
+        if c in "fCTXbI" {
+            if at == length(words) { cmd.bad_usage(f"-{c} needs a value") }
+            append(out, words[at])
+            at += 1
+        }
+    }
+    return [*out, *words[at:]]
+}
+
+# "ada", "1000" or "ada:1000".
+proc id_and_name(text, file) {
+    alloc colon := str_find(text, ":")
+    if colon >= 0 {
+        if not cmd.digits(text[colon + 1:]) { cmd.bad_usage(f"'{text}' is nobody") }
+        return [int(text[colon + 1:]), text[:colon]]
+    }
+    if cmd.digits(text) { return [int(text), ""] }
+    alloc id := owner.id_of(file, text)
+    if id < 0 { cmd.bad_usage(f"there is no '{text}' here") }
+    return [id, text]
+}
+
+proc lines(path) { return [bytes_to_string(l) for l in cmd.lines_of(cmd.needed(path)) if length(l) > 0] }
+
+proc main() {
+    alloc o := cmd.parse(old_style(args[1:]), "cxtf:C:zjJavpkmohOT:X:|0:1:2:3456:78M:S:", {
+        "create": "c", "extract": "x", "get": "x", "list": "t", "file": "f", "directory": "C", "gzip": "z", "gunzip": "z", "ungzip": "z",
+        "bzip2": "j", "xz": "J", "auto-compress": "a", "verbose": "v", "preserve-permissions": "p", "same-permissions": "p",
+        "keep-old-files": "k", "touch": "m", "no-same-owner": "o", "same-owner": "7", "no-same-permissions": "8", "to-stdout": "O",
+        "dereference": "h", "files-from": "T", "exclude-from": "X", "exclude": "0", "strip-components": "1", "owner": "2",
+        "numeric-owner": "3", "no-recursion": "4", "wildcards": "5", "group": "6", "mtime": "M", "sort": "S"
+    })
+    alloc kinds := (o.c > 0 ? 1 : 0) + (o.x > 0 ? 1 : 0) + (o.t > 0 ? 1 : 0)
+    if kinds != 1 { cmd.bad_usage(kinds == 0 ? "You must specify one of -c, -x and -t" : "only one of -c, -x and -t is possible") }
+    if o.j > 0 or o.J > 0 { cmd.fail(f"{o.j > 0 ? "bzip2" : "xz"} is not known here, only gzip") }
+    st.what := o.c > 0 ? "c" : (o.x > 0 ? "x" : "t")
+    st.tells := o.v + (st.what == "t" ? 1 : 0)
+    st.file := o.f ?? "-"
+    st.out := o.O > 0
+    st.zip := o.z > 0
+    st.follow := o.h > 0
+    st.deep := o["4"] == 0
+    st.numbers := o["3"] > 0
+    if o["1"] != none { st.cut := cmd.number(o["1"], "how many parts") }
+    if o["2"] != none { st.user := id_and_name(o["2"], "/etc/passwd") }
+    if o["6"] != none { st.group := id_and_name(o["6"], "/etc/group") }
+    if o.S != none and not (o.S in ["name", "none", "inode"]) { cmd.bad_usage(f"no order is called '{o.S}'") }
+    if o.M != none {
+        st.time := when.of(o.M)
+        if st.time == none { cmd.bad_usage(f"'{o.M}' is no date") }
+    }
+    # Each name with the directory that the -C before it said.
+    alloc paths := []
+    alloc dir := ""
+    for [letter, value] in o.all {
+        if letter == "" { append(paths, [dir, value]) } elif letter == "C" { dir := value[:1] == "/" or dir == "" ? value : cmd.under(dir, value) } elif letter == "T" {
+            for l in lines(value) { append(paths, [dir, l]) }
+        } elif letter == "0" { append(st.exclude, glob.compile(value, false)) } elif letter == "X" {
+            for l2 in lines(value) { append(st.exclude, glob.compile(l2, false)) }
+        }
+    }
+    if st.what == "c" {
+        if length(paths) == 0 and o.T == none { cmd.fail("Cowardly refusing to create an empty archive") }
+        alloc packs := st.zip
+        if o.a > 0 {
+            for ending in [".gz", ".tgz", ".taz"] { if str.ends_with(st.file, ending) { packs := true } }
+        }
+        write_it(paths, packs ? 6 : 0)
+    } else {
+        alloc asked := []
+        for [d, name] in paths {
+            alloc bare := name
+            loop length(bare) > 1 and bare[-1:] == "/" { bare := bare[:length(bare) - 1] }
+            append(asked, {name: bare, found: false, glob: o["5"] > 0 ? glob.compile(bare, false) : none})
+        }
+        read_it(o, asked, dir == "" ? "." : dir)
+    }
+    if st.bad {
+        cmd.warn("Exiting with failure status due to previous errors")
+        cmd.st.code := 2
+    }
+}
+
+cmd.run("tar", main)

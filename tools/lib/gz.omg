@@ -1,0 +1,139 @@
+;;;omg
+
+# tools/lib/gz.omg
+#
+# gzip files (RFC 1952), read and written a piece at a time:
+#
+#     gz.unpack(first bytes, h, proc(b, from, to) { ... })
+#
+#     alloc p := gz.Packer(proc(b) { file_write(h, b) }, 6, "name", mtime)
+#     p.add(bytes) ... p.end()
+
+import "inflate.omg" as inflate
+import "deflate.omg" as deflate
+import "sum32.omg" as sum32
+
+alloc PIECE := 65536
+
+proc is_gz(b) { return length(b) >= 3 and b[0] == 0x1F and b[1] == 0x8B and b[2] == 8 }
+
+# What else a file is packed with that cannot be read here, or none.
+proc other(b) {
+    alloc head := b[:6]
+    if head[:3] == string_bytes("BZh") { return "bzip2" }
+    if head == to_bytes([0xFD, 55, 122, 88, 90, 0]) { return "xz" }
+    if head[:4] == to_bytes([0x28, 0xB5, 0x2F, 0xFD]) { return "zstd" }
+    if head[:2] == to_bytes([0x1F, 0x9D]) { return "compress" }
+    return none
+}
+
+# Unpack what begins with the bytes `b` and goes on in the open file `h`:
+# take(bytes, from, to) gets it. There can be several, one after the other.
+# Returns {name, mtime, more} of the first, where `more` says that something
+# follows which is no gzip file. Raises when something is wrong.
+proc unpack(b, h, take) {
+    alloc st := {b: b, p: 0, sum: 0, size: 0, over: false}
+    alloc more := proc() {
+        alloc x := st.over ? to_bytes([]) : tcp_read(h, PIECE)
+        if length(x) == 0 { st.over := true }
+        return x
+    }
+    # At least n bytes from st.p on, or false when there are not as many.
+    alloc need := proc(n) {
+        loop length(st.b) - st.p < n {
+            alloc x := more()
+            if length(x) == 0 { return false }
+            st.b := st.b[st.p:] + x
+            st.p := 0
+        }
+        return true
+    }
+    alloc text := proc() {
+        alloc out := to_bytes([])
+        loop true {
+            if not need(1) { raise("unexpected end of file") }
+            alloc c := st.b[st.p]
+            st.p += 1
+            if c == 0 { return bytes_to_string(out) }
+            if length(out) < 65536 { append(out, c) }
+        }
+    }
+    alloc out := proc(x, from, to) {
+        st.sum := sum32.add(st.sum, x, from, to)
+        st.size += to - from
+        take(x, from, to)
+    }
+    alloc about := none
+    loop true {
+        if not need(10) { raise("unexpected end of file") }
+        alloc p := st.p
+        if st.b[p + 2] != 8 { raise("packed in a way that is not known here") }
+        alloc flags := st.b[p + 3]
+        if (flags & 0xE0) != 0 { raise("packed in a way that is not known here") }
+        alloc e := {name: "", mtime: _four(st.b, p + 4) * 1000, more: false}
+        st.p += 10
+        if (flags & 4) != 0 {
+            if not need(2) { raise("unexpected end of file") }
+            alloc n := st.b[st.p] | (st.b[st.p + 1] << 8)
+            if not need(2 + n) { raise("unexpected end of file") }
+            st.p += 2 + n
+        }
+        if (flags & 8) != 0 { e.name := text() }
+        if (flags & 16) != 0 { text() }
+        if (flags & 2) != 0 {
+            if not need(2) { raise("unexpected end of file") }
+            st.p += 2
+        }
+        if about == none { about := e }
+        st.sum := 0
+        st.size := 0
+        alloc r := inflate.stream(st.b, st.p, more, out)
+        if r == false { raise(st.over ? "unexpected end of file" : "invalid compressed data--format violated") }
+        st.b := r[0]
+        st.p := r[1]
+        if not need(8) { raise("unexpected end of file") }
+        if _four(st.b, st.p) != st.sum { raise("invalid compressed data--crc error") }
+        if _four(st.b, st.p + 4) != (st.size & 0xFFFFFFFF) { raise("invalid compressed data--length error") }
+        st.p += 8
+        # Zeros after it are nothing: tapes have them. Something else is
+        # another file, or does not belong here.
+        loop need(1) and st.b[st.p] == 0 { st.p += 1 }
+        if not need(1) { return about }
+        need(3)
+        if not is_gz(st.b[st.p:st.p + 3]) {
+            about.more := true
+            return about
+        }
+    }
+}
+
+proc _four(b, at) { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) }
+
+# out(bytes) gets a gzip file with what add() is given.
+class Packer {
+    proc init(out, level, name, mtime) {
+        self.out := out
+        self.sum := 0
+        self.size := 0
+        alloc sec := mtime > 0 and mtime // 1000 <= 0xFFFFFFFF ? mtime // 1000 : 0
+        alloc head := to_bytes([0x1F, 0x8B, 8, name == "" ? 0 : 8, 0, 0, 0, 0, level == 9 ? 2 : (level == 1 ? 4 : 0), 3])
+        for i in 0..4 { head[4 + i] := (sec >> (8 * i)) & 255 }
+        out(name == "" ? head : head + string_bytes(name) + to_bytes([0]))
+        self.packer := deflate.Packer(out, deflate.places(level))
+    }
+    proc add(b) {
+        self.sum := sum32.add(self.sum, b, 0, length(b))
+        self.size += length(b)
+        return self.packer.add(b)
+    }
+    proc end() {
+        self.packer.end()
+        alloc tail := bytes_repeat(0, 8)
+        for i in 0..4 {
+            tail[i] := (self.sum >> (8 * i)) & 255
+            tail[4 + i] := (self.size >> (8 * i)) & 255
+        }
+        alloc out := self.out
+        return out(tail)
+    }
+}
