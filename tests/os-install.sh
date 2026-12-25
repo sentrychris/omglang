@@ -43,7 +43,7 @@ OSI_TELL=(tests/os-system/inside.sh=check/inside.sh tests/os-system/check.toml=e
 osi_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" $(printf -- '--add %s ' "${OSI_TELL[@]}") "$OSI_W/os" 2>&1)
 assert_eq "the disk with the system is built" "0" "$?"
 [ -e "$OSI_W/os.img" ] || { echo "$osi_said" | tail -n 20; end_suite; }
-truncate -s 400M "$OSI_W/new.img"
+truncate -s 700M "$OSI_W/new.img"
 mkfifo "$OSI_W/monitor"
 
 # osi_start <name> <disk...>: a machine with these disks
@@ -74,11 +74,11 @@ osi_keys() {
     done
 }
 
-# osi_check <word> <what>: wait until the scripts inside say it. If they do not, the
-# rest is pointless.
+# osi_check <word> <what> [times]: wait until the scripts inside say it, that many times
+# as long as usual. If they do not, the rest is pointless.
 osi_check() {
     local i
-    for ((i = 0; i < OSI_TIMEOUT * 10; i++)); do
+    for ((i = 0; i < OSI_TIMEOUT * 10 * ${3:-1}; i++)); do
         if grep -q "test: $1" "$OSI_LOG"; then
             pass "$2"
             return 0
@@ -104,9 +104,12 @@ osi_check "installer: the disks" "and shows the disks"
 osi_keys down down ret
 osi_check "installer: the computer" "she chooses the empty one"
 osi_keys ctrl-a a t t i c tab b e r l i n ret tab ret
-osi_check "installer: the last question" "gives the computer a name and a place"
+osi_check "installer: encryption" "gives the computer a name and a place"
+osi_keys tab tab spc
+osi_check "installer: the last question" "wants no password for the disk"
 osi_keys e r a s e spc s d b tab tab spc
-osi_check "installer: installed" "and says that the disk may be erased"
+# 200 MB are read and written, which takes 25 seconds, or minutes beside other machines.
+osi_check "installer: installed" "and says that the disk may be erased" 2
 osi_quit
 
 assert_contains "nothing is wrong with the new disk" "0 problems" "$("$OSI_W/image" check "$OSI_W/new.img" 2>&1)"

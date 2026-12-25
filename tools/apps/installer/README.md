@@ -10,10 +10,14 @@ another way to answer its questions:
 1. **The disk.** All of them are shown, with what is on them, and with
    the reason when one cannot be chosen.
 2. **The computer**: its name, and where it is.
-3. **The last question.** The disk once more, what will be lost, and the
+3. **Encryption**: whether the files shall be [encrypted](../../os/crypt/README.md),
+   and then the password, twice, and the keyboard that it is typed on when
+   the computer starts. It begins with the one of whoever is logged in, and
+   a password that it cannot write is refused.
+4. **The last question.** The disk once more, what will be lost, and the
    words `erase sdb` to type. Only then the button works, and Enter does
    not push it.
-4. It writes, and reads everything back.
+5. It writes, and reads everything back.
 
 The window runs as whoever is logged in and writes to no disk itself.
 `omg-install --talk` does that as root, after the password of somebody
