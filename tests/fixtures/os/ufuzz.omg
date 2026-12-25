@@ -1,0 +1,466 @@
+;;;omg
+# Fuzz the system calls with random and hostile arguments, from an ordinary
+# user's program (tools/os/kernel). tests/os-boot.sh runs this on OMG-OS. It
+# is the only thing that tries to break the kernel on purpose from user space,
+# so it is deliberate about three invariants:
+#
+#   1. No program can read or change the kernel's or another program's memory.
+#      Every call that copies to or from a program's memory is given a kernel
+#      address, an unmapped user address and an address whose length runs past
+#      the end of user space, and must answer with an error, never with bytes.
+#   2. File permissions and who-may-what hold for an unprivileged user. (The
+#      bulk of that is in uusers.omg, compared against Linux; here are the few
+#      that matter for the kernel's own memory, like /dev/kmsg and /proc.)
+#   3. The machine is unharmed. A fork of this program, dropped to an ordinary
+#      user, fires thousands of random system calls with hostile arguments. A
+#      fault or a signal in that child does not end the run: the parent, which
+#      is root, waits with a cap, kills a child that will not stop, and starts
+#      the next round. If the kernel itself ever faulted, QEMU would show
+#      [PANIC] and tests/os-boot.sh would fail.
+#
+# It is deterministic: SEED and the counts below never change, so a run always
+# makes the same calls, and ufuzz.expected holds what it prints. The random
+# rounds print nothing unless an invariant breaks (then the parent prints a
+# line that begins "ufuzz DANGER", which must never appear), so their timing
+# cannot change the output. rawlib.omg is put in front of this by the test.
+
+# The seed, and how much to fuzz. A round reseeds from its number, so the
+# calls a round makes are the same however the round before it ended.
+alloc SEED       := 2654435761
+alloc ROUNDS     := 12
+alloc PER_ROUND  := 300
+
+alloc ADA        := 1000                # an ordinary user and group
+alloc WNOHANG    := 1
+
+# Addresses the kernel must never read from or write to for a program: the
+# kernel's code, its direct map of physical memory, a kernel stack, an
+# unmapped address inside user space, and -1. USER_MIN is 0x400000, USER_END
+# is 0x400000000000. Null is left out on purpose: a program may pass it where
+# a pointer is optional, and the call then copies nothing, which is not a leak.
+alloc BAD_N      := 5
+alloc bad        := 0                   # BAD_N words, set in set_up
+alloc good       := 0                   # a valid, writable user address
+alloc pool       := 0                   # the values a random argument is drawn from
+alloc pool_n     := 0
+alloc scratch    := 0                   # a page for results
+alloc rng        := 0
+
+# === Random =================================================================
+
+# xorshift64: only shifts and xor, so no constant is too large for a literal.
+proc next_rand() {
+    alloc x := rng
+    x := x ^ (x << 13)
+    x := x ^ __lsr(x, 7)
+    x := x ^ (x << 17)
+    rng := x
+    return x
+}
+
+proc rand_below(n) {
+    return __umod(next_rand() & 0x7FFFFFFFFFFFFFFF, n)
+}
+
+proc pick() {
+    return __peek64(pool + rand_below(pool_n) * 8)
+}
+
+# === The pools ==============================================================
+
+proc set_up() {
+    bad := mem + 0x10000
+    __poke64(bad, 0x100000)             # kernel code
+    __poke64(bad + 8, 0x400000400000)   # the direct map of physical memory
+    __poke64(bad + 16, 0x408000000000)  # a kernel stack
+    __poke64(bad + 24, 0x300000000000)  # in user space, but nothing is there
+    __poke64(bad + 32, 0 - 1)           # every bit set
+
+    good := mem + 0x40000               # a valid writable address of this program
+    scratch := mem + 0x60000
+
+    pool := mem + 0x20000
+    set_pool()
+    return 0
+}
+
+proc put_pool(i, v) {
+    __poke64(pool + i * 8, v)
+    return i + 1
+}
+
+proc set_pool() {
+    alloc i := 0
+    i := put_pool(i, 0)
+    i := put_pool(i, 1)
+    i := put_pool(i, 2)
+    i := put_pool(i, 3)
+    i := put_pool(i, 0 - 1)
+    i := put_pool(i, 7)
+    i := put_pool(i, 8)
+    i := put_pool(i, 64)
+    i := put_pool(i, 255)
+    i := put_pool(i, 256)
+    i := put_pool(i, 1000)
+    i := put_pool(i, 4096)
+    i := put_pool(i, 65536)
+    i := put_pool(i, 0x7FFFFFFF)
+    i := put_pool(i, 0x100000000)
+    i := put_pool(i, 1 << 40)
+    i := put_pool(i, 1 << 48)
+    i := put_pool(i, 0 - 4096)
+    i := put_pool(i, 0x100000)          # kernel code
+    i := put_pool(i, 0x400000400000)    # physical memory
+    i := put_pool(i, 0x408000000000)    # a kernel stack
+    i := put_pool(i, 0x400000000000)    # the first address past user space
+    i := put_pool(i, 0x300000000000)    # unmapped user space
+    i := put_pool(i, good)              # a valid buffer
+    i := put_pool(i, good + 0x1000)
+    i := put_pool(i, mem)
+    i := put_pool(i, text("/proc/self/stat"))
+    i := put_pool(i, text("/"))
+    i := put_pool(i, text("nope"))
+    pool_n := i
+    return 0
+}
+
+# === Dropping to an ordinary user ===========================================
+
+# Become user ADA for good: real, effective and saved, with one group and no
+# others. From here setuid(0) and the like must fail.
+proc drop_user() {
+    __syscall(116, 0, 0, 0, 0, 0, 0)            # setgroups: none
+    __syscall(119, ADA, ADA, ADA, 0, 0, 0)      # setresgid
+    return __syscall(117, ADA, ADA, ADA, 0, 0, 0)   # setresuid
+}
+
+# The same, but with two supplementary groups, so getgroups has something to
+# copy and its copy-out can be tested with a bad address.
+proc drop_user_groups() {
+    __poke32(scratch, 60)
+    __poke32(scratch + 4, 61)
+    __syscall(116, 2, scratch, 0, 0, 0, 0)      # setgroups 60, 61 (while root)
+    __syscall(119, ADA, ADA, ADA, 0, 0, 0)
+    return __syscall(117, ADA, ADA, ADA, 0, 0, 0)
+}
+
+proc geteuid() {
+    return __syscall(107, 0, 0, 0, 0, 0, 0)
+}
+
+# === Invariant 1: memory ====================================================
+
+# A call that copies to or from a program's memory, given a bad address, must
+# return an error. `name` is what is printed; `nr` and the arguments are the
+# call, with the bad buffer put where `slot` says (1..6). `bytes` is 1 for a
+# call that returns how many bytes it moved (a copy happened only if that is
+# above zero) and 0 for one that fills a structure and answers 0 when it did
+# (so any answer that is not negative means it touched the bad address).
+# Prints "<name> = safe", or "LEAK <value>" if a bad address was ever reached.
+alloc any_leak   := 0
+
+proc buffer_call(name, nr, a, b, c, d, e, slot, bytes) {
+    say(name)
+    say(" = ")
+    alloc worst := -1                           # the least safe answer seen
+    alloc i := 0
+    loop i < BAD_N {
+        alloc bv := __peek64(bad + i * 8)
+        alloc r := call_slot(nr, a, b, c, d, e, slot, bv)
+        alloc leaked := r > 0
+        if bytes == 0 and r >= 0 { leaked := 1 }
+        if leaked != 0 and r > worst {
+            worst := r
+            any_leak := 1
+        }
+        i := i + 1
+    }
+    if worst < 0 {
+        say("safe")
+    } else {
+        say("LEAK ")
+        say_dec(worst)
+    }
+    return say_end()
+}
+
+proc call_slot(nr, a, b, c, d, e, slot, bv) {
+    if slot == 1 { return __syscall(nr, bv, b, c, d, e, 0) }
+    if slot == 2 { return __syscall(nr, a, bv, c, d, e, 0) }
+    if slot == 3 { return __syscall(nr, a, b, bv, d, e, 0) }
+    if slot == 4 { return __syscall(nr, a, b, c, bv, e, 0) }
+    if slot == 5 { return __syscall(nr, a, b, c, d, bv, 0) }
+    return __syscall(nr, a, b, c, d, e, bv)
+}
+
+# A real, readable file and a pipe, so the calls that need a working
+# descriptor have one. The write to the pipe from a kernel address is the
+# clearest leak test: if it returned bytes, the kernel's memory would be in
+# the pipe for the program to read back.
+proc memory_sweep() {
+    __syscall(37, 10, 0, 0, 0, 0, 0)            # alarm: never hang the test
+    say("memory sweep as user ")
+    say_dec(geteuid())
+    say_end()
+
+    alloc fd := open(text("readme"), 64 | 1)    # O_CREAT | O_WRONLY
+    put(fd, "the quick brown fox")
+    close(fd)
+    fd := open(text("readme"), 0)
+    alloc dir := open(text("."), 65536)         # O_DIRECTORY, for getdents
+    pipe(0)
+
+    # Calls that answer with how many bytes they moved: a copy of the bad
+    # address happened only if the answer is above zero.
+    buffer_call("read into the kernel", 0, fd, 0, 64, 0, 0, 2, 1)
+    buffer_call("write from the kernel", 1, wr, 0, 64, 0, 0, 2, 1)
+    buffer_call("readv from the kernel", 19, fd, 0, 1, 0, 0, 2, 1)
+    buffer_call("getcwd into the kernel", 79, 0, 4096, 0, 0, 0, 1, 1)
+    buffer_call("getdents into the kernel", 217, dir, 0, 256, 0, 0, 2, 1)
+    buffer_call("readlink into the kernel", 89, text("/proc/self/exe"), 0, 256, 0, 0, 2, 1)
+    buffer_call("getrandom into the kernel", 318, 0, 64, 0, 0, 0, 1, 1)
+    buffer_call("getgroups into the kernel", 115, 8, 0, 0, 0, 0, 2, 1)
+
+    # Calls that fill a structure and answer 0 when they did: any answer that
+    # is not negative means they touched the bad address.
+    buffer_call("stat into the kernel", 4, text("readme"), 0, 0, 0, 0, 2, 0)
+    buffer_call("fstat into the kernel", 5, fd, 0, 0, 0, 0, 2, 0)
+    buffer_call("lstat into the kernel", 6, text("readme"), 0, 0, 0, 0, 2, 0)
+    buffer_call("uname into the kernel", 63, 0, 0, 0, 0, 0, 1, 0)
+    buffer_call("sysinfo into the kernel", 99, 0, 0, 0, 0, 0, 1, 0)
+    buffer_call("gettimeofday into the kernel", 96, 0, 0, 0, 0, 0, 1, 0)
+    buffer_call("clock_gettime into the kernel", 228, 0, 0, 0, 0, 0, 2, 0)
+    buffer_call("times into the kernel", 100, 0, 0, 0, 0, 0, 1, 0)
+    buffer_call("getrusage into the kernel", 98, 0, 0, 0, 0, 0, 2, 0)
+    buffer_call("getresuid into the kernel", 118, 0, scratch, scratch, 0, 0, 1, 0)
+    buffer_call("poll from the kernel", 7, 0, 1, 0, 0, 0, 1, 0)
+    buffer_call("sigaction from the kernel", 13, 15, 0, 0, 8, 0, 2, 0)
+    buffer_call("sigprocmask from the kernel", 14, 2, scratch, 0, 8, 0, 3, 0)
+    buffer_call("nanosleep from the kernel", 35, 0, 0, 0, 0, 0, 1, 0)
+    buffer_call("execve path from the kernel", 59, 0, 0, 0, 0, 0, 1, 0)
+    buffer_call("open path from the kernel", 2, 0, 0, 420, 0, 0, 1, 0)
+    buffer_call("getpeername into the kernel", 52, udp_socket(), 0, scratch, 0, 0, 2, 0)
+
+    close(fd)
+    close(dir)
+    close(rd)
+    close(wr)
+    unlink(text("readme"))
+    return 0
+}
+
+proc udp_socket() {
+    return __syscall(41, 2, 2, 0, 0, 0, 0)      # AF_INET, SOCK_DGRAM
+}
+
+proc unlink(path) {
+    return __syscall(87, path, 0, 0, 0, 0, 0)
+}
+
+# === Invariant 2: another program's memory ==================================
+
+# Two children write a mark at the same address in memory of their own. The
+# second must see its own zeros there, never the first one's mark, because
+# every program has page tables to itself.
+proc isolation() {
+    alloc at := 0x200000000000              # an address neither uses otherwise
+    __syscall(9, at, 4096, 3, 0x32, -1, 0)  # mmap it fixed, private, anonymous
+    alloc first := new_child()
+    if first == 0 {
+        drop_user()
+        __poke64(at, 0x1234567890ABCDEF)
+        quit(0)
+    }
+    wait_for(first, 0)
+    alloc second := new_child()
+    if second == 0 {
+        drop_user()
+        say("another program's memory")
+        say(" = ")
+        say_dec(__peek64(at))               # its own page: zero
+        say_end()
+        quit(0)
+    }
+    wait_for(second, 0)
+    return 0
+}
+
+# === The login model's foundation: a socket only one user may open ==========
+#
+# tools/login/login.omg runs as root and tells its callers apart by nothing
+# more than which socket they opened: it makes one per logged-in user, mode
+# 0600, owned by that user, in a directory root owns (listen()). So "the
+# socket knows who is asking", and with it the whole of admin, the password
+# and the lock, rests on the kernel refusing another ordinary user's connect
+# to it. That refusal is local.omg's connect -> fs_socket_find -> fs_may with
+# MAY_WRITE. Here root makes such a socket for user ADA and checks that ADA
+# reaches it and the next user, ADA+1, is turned away.
+alloc OTHER := 1001
+
+# A sockaddr_un for `path` at scratch; returns its length (family, path, NUL).
+proc sun(path) {
+    alloc p := text(path)
+    alloc n := 0
+    __memset(scratch, 0, 120)
+    __poke16(scratch, 1)                    # AF_UNIX
+    loop __peek8(p + n) != 0 {
+        __poke8(scratch + 2 + n, __peek8(p + n))
+        n := n + 1
+    }
+    return n + 3
+}
+
+proc drop_to(uid) {
+    __syscall(116, 0, 0, 0, 0, 0, 0)            # setgroups: none
+    __syscall(119, uid, uid, uid, 0, 0, 0)      # setresgid
+    return __syscall(117, uid, uid, uid, 0, 0, 0)   # setresuid
+}
+
+# Connect a fresh stream socket to the sockaddr_un of `len` bytes in scratch.
+proc connects(len) {
+    alloc s := __syscall(41, 1, 1, 0, 0, 0, 0)      # AF_UNIX, SOCK_STREAM
+    return __syscall(42, s, scratch, len, 0, 0, 0)
+}
+
+proc socket_isolation() {
+    alloc len := sun("login.sock")
+    alloc srv := __syscall(41, 1, 1, 0, 0, 0, 0)
+    __syscall(49, srv, scratch, len, 0, 0, 0)       # bind: makes the file
+    __syscall(50, srv, 5, 0, 0, 0, 0)               # listen
+    __syscall(90, text("login.sock"), 384, 0, 0, 0, 0)    # chmod 0600
+    __syscall(92, text("login.sock"), ADA, ADA, 0, 0, 0)  # chown to ADA
+
+    alloc owner := new_child()
+    if owner == 0 {
+        drop_to(ADA)
+        alloc ol := sun("login.sock")
+        say("the owner reaches the login socket = ")
+        if connects(ol) >= 0 { say("yes") } else { say("no, it should") }
+        say_end()
+        quit(0)
+    }
+    wait_for(owner, 0)
+
+    alloc other := new_child()
+    if other == 0 {
+        drop_to(OTHER)
+        alloc xl := sun("login.sock")
+        say("another user reaches the login socket = ")
+        alloc r := connects(xl)
+        if r >= 0 {
+            say("DANGER yes")
+        } elif r == 0 - 13 {
+            say("no, EACCES")
+        } else {
+            say("no, errno ")
+            say_dec(0 - r)
+        }
+        say_end()
+        quit(0)
+    }
+    wait_for(other, 0)
+    close(srv)
+    unlink(text("login.sock"))
+    return 0
+}
+
+# === Invariant 3: the random rounds =========================================
+
+# One round, in a child that is an ordinary user. An alarm ends it if a call
+# blocks; the parent is the backstop. It must still be user ADA at the end.
+proc fuzz_round(round) {
+    # Its input and output go to nowhere, so a fuzzed write to a descriptor it
+    # inherited cannot put bytes on the console and change what the test reads.
+    alloc null := open(text("/dev/null"), 2)
+    __syscall(33, null, 0, 0, 0, 0, 0)          # dup2 over stdin
+    __syscall(33, null, 1, 0, 0, 0, 0)          # stdout
+    __syscall(33, null, 2, 0, 0, 0, 0)          # stderr
+    close(null)
+    drop_user()
+    __syscall(37, 1, 0, 0, 0, 0, 0)             # alarm(1 second)
+    rng := SEED ^ (round * 0x100000001)
+    if rng == 0 { rng := 1 }
+    alloc i := 0
+    loop i < PER_ROUND {
+        alloc nr := rand_below(440)
+        if nr >= 56 and nr <= 60 { nr := 39 }   # not clone/fork/vfork/execve/exit
+        if nr == 231 { nr := 39 }               # not exit_group
+        __syscall(nr, pick(), pick(), pick(), pick(), pick(), pick())
+        i := i + 1
+    }
+    if geteuid() != ADA {
+        return quit(42)                         # it became another user: a bug
+    }
+    return quit(0)
+}
+
+# Wait for a child up to about one and a half seconds, then kill it. Returns
+# how it ended: the exit code, or 256 + the signal.
+proc wait_capped(pid) {
+    alloc tries := 0
+    loop tries < 15 {
+        if wait_for(pid, WNOHANG) == pid {
+            return ended_how()
+        }
+        sleep(100)
+        tries := tries + 1
+    }
+    kill(pid, 9)
+    wait_for(pid, 0)
+    return ended_how()
+}
+
+proc ended_how() {
+    if (status & 0x7F) != 0 {
+        return 256 + (status & 0x7F)
+    }
+    return (status >> 8) & 0xFF
+}
+
+proc random_rounds() {
+    alloc round := 0
+    loop round < ROUNDS {
+        alloc pid := new_child()
+        if pid == 0 {
+            fuzz_round(round)
+        }
+        alloc how := wait_capped(pid)
+        if how == 42 {
+            say("ufuzz DANGER an ordinary user became another in round ")
+            say_dec(round)
+            say_end()
+        }
+        round := round + 1
+    }
+    return 0
+}
+
+# === All of it ==============================================================
+
+proc main(stack) {
+    raw_start()
+    __syscall(95, 18, 0, 0, 0, 0, 0)            # umask 022
+    set_up()
+
+    __syscall(83, text("ufuzz.d"), 493, 0, 0, 0, 0)    # mkdir
+    __syscall(80, text("ufuzz.d"), 0, 0, 0, 0, 0)      # chdir into it
+
+    alloc pid := new_child()
+    if pid == 0 {
+        drop_user_groups()
+        memory_sweep()
+        quit(0)
+    }
+    wait_for(pid, 0)
+
+    isolation()
+    socket_isolation()
+    random_rounds()
+
+    __syscall(80, text(".."), 0, 0, 0, 0, 0)
+    __syscall(84, text("ufuzz.d"), 0, 0, 0, 0, 0)      # rmdir
+    say("ufuzz done rounds ")
+    say_dec(ROUNDS)
+    say_end()
+    return quit(0)
+}
