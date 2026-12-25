@@ -381,3 +381,18 @@ if [ -r /proc/self/statm ]; then
         assert_eq "objects are freed in C builds" "20000900000" "$("$TMPDIR_TEST/object_memory_c" 2>&1)"
     fi
 fi
+
+# === Output of a JavaScript build that ends early =========================
+# What a full pipe had not taken yet was thrown away when the program
+# ended with an error or exit(): a slow reader got the first 64 KB.
+if command -v node >/dev/null 2>&1; then
+    section "Regression: JavaScript output is complete"
+    cat > "$TMPDIR_TEST/long_output.omg" <<'OMG_EOF'
+for i in 0..60000 { emit "line number " + i }
+panic("the end")
+OMG_EOF
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/long_output.omg" "$TMPDIR_TEST/long_output.js" >/dev/null
+    actual=$(node "$TMPDIR_TEST/long_output.js" 2>"$TMPDIR_TEST/long_output.err" | (sleep 1; wc -l) | tr -d ' ')
+    assert_eq "native-js: a slow reader gets every line" "60000" "$actual"
+    assert_eq "native-js: and the error comes after them" "RuntimeError: the end" "$(tail -n 1 "$TMPDIR_TEST/long_output.err")"
+fi
