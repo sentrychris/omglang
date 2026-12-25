@@ -167,8 +167,10 @@ desktops on X11 share (EWMH):
   the window in front of none.
 - `_OMG_SILENT` is a property of a window: 0 when its program answers;
   otherwise how often the user has tried to close it since, and one more.
-  `_OMG_PROCESS` has the numbers of its process and of its user, as the
-  system told the server. No program can write either.
+  `_OMG_PROCESS` has the numbers of the process and of the user that hold
+  the connection, as the system told the server. No program can write
+  either. `_OMG_GIVE_UP` closes the connection of a program that does not
+  answer, and so all of its windows; one that answers loses nothing.
 - `x11.bare` makes a window without a frame that lies over the others and
   is in no list, for a menu. It gets the keyboard only when it asks with
   `_NET_ACTIVE_WINDOW`, and hears that it lost it (`x11.FOCUS`) when the
@@ -225,7 +227,11 @@ out, both end.
   - A program that does not answer can be ended, or be waited for. Then
     nobody asks again until its window is closed once more. It is told
     to end first; three seconds later it is ended without being asked.
-    The menu of its button in the bar has "End program" as well.
+    The menu of its button in the bar has "End program" as well. When its
+    process belongs to another user, or is not known because the program
+    runs on another computer (`ssh -X`; the window names another process,
+    `_NET_WM_PID`, than the one that holds the connection), only its
+    windows are closed.
   - A disk that is nearly full, that of the user's files or that of the
     system: once when less than a tenth of it is free and less than 2 GB,
     and once more when less than a fiftieth is and less than 200 MB, or
@@ -369,12 +375,10 @@ Tests: `tests/run.sh desktop-shell`.
 - Which program a window belongs to is known from its title, or because
   the program was just started: the runtime does not tell the server a
   name yet (L26 in the backlog). A guess can be wrong.
-- A program with `Terminal=true` needs a terminal, and there is none yet
-  (G6).
 - No input methods, so no Chinese, Japanese or Korean can be typed, and
-  no keyboards for alphabets that are written from right to left. The bar
-  does not show which of two alphabets is on. The keyboards were compared
-  with those of X11 by program; nobody has typed on real ones.
+  no keyboards for alphabets that are written from right to left. The
+  keyboards were compared with those of X11 by program; nobody has typed on
+  real ones.
 
 ## Speed of the window server
 
