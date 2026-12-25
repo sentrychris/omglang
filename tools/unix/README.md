@@ -73,7 +73,7 @@ mistake, never ignored.
 | `mkdir` | `-p -v -m MODE` | |
 | `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | |
 | `mv` | `-f -i -n -T -v -t DIR` | To another disk it copies under a passing name, renames, then removes: nothing is lost when that ends in the middle |
-| `nc` | `-l -k -z -v -C -d -n -U -4 -6 -w SECONDS -q SECONDS -p PORT` | TCP, and sockets that are files. No `-u` and no `-N` yet, see [the network](#the-network) |
+| `nc` | `-u -v -z -C -d -n -N -w SECONDS -q SECONDS -p PORT -4 -6`; `-l -k`; `-U` | TCP, UDP with `-u`, or a socket that is a file. See [the network](#the-network) |
 | `net` | `show`, `dhcp`, `ADDRESS/BITS [ROUTER [NAME-SERVER]]`, `dns ADDRESS`, `ipv6 on` or `off`, `--root DIR` | How the network is, in words, and the settings in `/etc/network`. Only for OMG OS, see [there](../os/README.md) |
 | `nl` | `-b -h -f STYLE -d SIGNS -i STEP -l LINES -n FORM -p -s TEXT -v FIRST -w WIDTH` | |
 | `nohup` | | What the program writes to a terminal goes to `nohup.out`, which only you can read |
@@ -83,6 +83,7 @@ mistake, never ignored.
 | `patch` | `-p COUNT -R -N -d DIR -i PATCH -b -z ENDING -E -f -t -l -s -F LINES -o FILE -r FILE`, `--dry-run`, `--no-backup-if-mismatch`, `--binary` | Reads what `diff`, `diff -u`, `diff -c` and `git diff` write, but not the scripts of `diff -e` |
 | `pathchk` | `-p -P`, `--portability` | |
 | `pgrep`, `pkill` | `-c -f -i -l -n -o -v -x -a -d TEXT -u USERS -P PARENTS -g GROUPS`; the signal for `pkill` | |
+| `ping` | `-c COUNT -i SECONDS -s BYTES -t HOPS -w SECONDS -W SECONDS -I ADDRESS -M do -p PATTERN -a -D -n -O -q -4 -6` | See [the network](#the-network) |
 | `poweroff`, `reboot` | | They ask [`/bin/init`](../init/) |
 | `pr` | `+FIRST:LAST -COLUMNS -a -c -d -e -f -F -h TEXT -i -J -l LINES -m -n -N NUMBER -o MARGIN -r -s -S -t -T -v -w WIDTH -W WIDTH -D FORMAT` | Pages for a printer, or texts beside each other |
 | `printenv`, `pwd` | `-0`; `-L -P` | |
@@ -110,6 +111,7 @@ mistake, never ignored.
 | `touch` | `-c -m -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
 | `tput` | `-T TERMINAL -S` | `bold`, `setaf 1`, `cols`, `cup 3 7` and so on, for terminals that do what xterm does, and for `dumb` |
 | `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
+| `traceroute` | `-I -F -n -f FIRST -m MOST -q QUESTIONS -N AT-ONCE -p PORT -s ADDRESS -w MOST,HERE,NEAR -4 -6 HOST [BYTES]` | |
 | `tree` | `-a -d -f -F -h -s -L DEPTH`, `--noreport` | |
 | `tsort` | | |
 | `uname` | `-a -m -n -r -s -v` | |
@@ -234,9 +236,16 @@ What they say on the way is worded differently.
   early is an error for our `wget`, and none for the usual one.
 - `-4` and `-6` need an address: names are looked up for both kinds, IPv4 first.
 
-`nc` cannot tell the other side that nothing more comes while it still listens
-itself, because the language has no call for that yet. So `-q` hangs up, and there is
-no `-N`. UDP is missing too.
+`ping` and `traceroute` write what those of Linux write (iputils, and the
+traceroute of Dmitry Butskoy), except that they do not look up the names of
+addresses: a name stands only where you have typed it. `ping` has no `-f` and `-l`,
+and `traceroute` asks with UDP or, with `-I`, as `ping` does, but not with TCP. A
+packet that is too large to leave this machine is shown at `here`. On Linux, `ping` and
+`traceroute -I` work for those whose group is in
+`/proc/sys/net/ipv4/ping_group_range`; they need no rights of root.
+
+With `-u` nobody says that a port is open, because there are no connections:
+`nc -u -z` ends with 0 when nobody has refused for a second.
 
 `ip`, `ss` and `net` read `/proc/net`. Ports have names where `/etc/services`
 is a list of them; on OMG OS a folder has that name, so ports are numbers there.
@@ -338,8 +347,8 @@ lie on the disk.
 `truncate`, `link`, `mkfifo`, `nice` or `stty` yet: OMG has no calls for
 these.
 
-There is no `ping`, `traceroute` or `host`, for the same reason. An address
-of IPv6 in `https://[...]/` has never been tried with a real server.
+There is no `host` yet. An address of IPv6 in `https://[...]/` has never been
+tried with a real server.
 
 ## Going through folders
 
