@@ -1302,6 +1302,7 @@ omglang/
 │   │   ├── dwarf.omg        debug information for those (`omg --build --debug`)
 │   │   ├── kinds.omg        works out what each variable and list can hold
 │   │   ├── sources.omg      guesses which lists hold bytes
+│   │   ├── homes.omg        gives the variables of raw mode their registers
 │   │   ├── native-c.omg     optimizing, type-specializing C back end (`omg --build --target c`, `omg --emit-c`)
 │   │   └── native-js.omg    JS back end (`omg --emit-js`, the browser builds)
 │   ├── runtime/         what a built program carries with it
