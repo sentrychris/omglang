@@ -4,6 +4,7 @@ Shows PNG, JPEG and GIF files, one after another.
 
 ```sh
 bin/omg --build tools/apps/pictures/pictures.omg omg-pictures
+./omg-pictures                        # the folder you are in; at home, Pictures in it
 ./omg-pictures photos                 # a folder
 ./omg-pictures photos/cat.jpg         # one picture, and those beside it
 ./omg-pictures one.png two.gif        # only these

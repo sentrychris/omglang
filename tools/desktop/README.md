@@ -140,7 +140,8 @@ loop around `tcp_poll`.
   requests ends its connection only; what it may use of memory, windows
   and names is limited; one that does not read what it is sent is cut
   off; and it cannot look into the windows of another, change them, send
-  them keys, or watch what is typed.
+  them keys, watch what is typed, or see the screen (but for [the one with
+  the key Print](#for-a-shell)).
 - Programs have to know a secret, which the server writes to a file that
   only its own user can read and deletes when it ends.
 
@@ -171,6 +172,11 @@ desktops on X11 share (EWMH):
   the connection, as the system told the server. No program can write
   either. `_OMG_GIVE_UP` closes the connection of a program that does not
   answer, and so all of its windows; one that answers loses nothing.
+- `x11.screen_picture` is the screen as it was when the user pressed the
+  key Print, without the pointer. The server gives it only to the program
+  that has asked for that key with `x11.grab_key`, the shell, and only for
+  five seconds after it was pressed. `_NET_FRAME_EXTENTS` says how wide the
+  frame of a window is on each side.
 - `x11.bare` makes a window without a frame that lies over the others and
   is in no list, for a menu. It gets the keyboard only when it asks with
   `_NET_ACTIVE_WINDOW`, and hears that it lost it (`x11.FOCUS`) when the
@@ -245,6 +251,8 @@ out, both end.
 | The key with the logo | The launcher |
 | Logo + 1 to 9 | That button of the bar; they are the keys, whatever they write |
 | Quieter, louder, mute (the keys with loudspeakers) | The volume for everything |
+| Print | A picture of the screen, in the folder `Pictures`; a message says so, and a click on it opens the picture. With the key with the logo as well it is the same |
+| Alt + Print | One of the window in front, with its frame and what lies over it |
 | Logo + D | All windows out of the way, and back |
 | Logo + L | Lock the screen, for who has a password |
 | Logo + M | The keyboard goes to a message with buttons, and with the next press to the one before it |
@@ -330,6 +338,7 @@ lists and menus.
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
 | `shell/silent.omg`, `disk.omg`, `battery.omg` | What to do about programs that do not answer, a full disk, an empty battery |
+| `shell/capture.omg` | Pictures of the screen, with the key Print |
 | `shell/bar.omg`, `volume.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
 
 - The shell can crash without harm: the server starts it again, and it

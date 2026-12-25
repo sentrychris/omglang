@@ -41,6 +41,9 @@ requests have the rest.
 - Archives: the commands `gzip`, `gunzip`, `zcat`, `tar`, `zip` and `unzip`
   ([`tools/unix`](tools/unix/README.md#archives)), and the file manager
   unpacks and makes them.
+- The key Print saves a picture of the screen, and with Alt one of the
+  window in front. The window server gives the screen to nobody but the
+  shell, and to that only when the key was pressed.
 - [`tools/ui/`](tools/ui/README.md): a toolkit for programs with a
   window, from buttons to dialogs, and a text editor made with it.
 - [`tools/init/`](tools/init/README.md): the first program of OMG OS,

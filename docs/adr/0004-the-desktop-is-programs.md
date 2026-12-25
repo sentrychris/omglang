@@ -71,6 +71,8 @@ memory yet.
 - We claim only the requests that OMG programs make. Other people's X11
   programs are not expected to work.
 - X11 lets any program watch the keyboard and read the screen. OMG
-  programs have no request for that, so the server refuses them.
+  programs have no request for that, so the server refuses them. Pictures
+  of the screen are for the one program that has the key Print, the shell,
+  and only as the screen was when the user pressed it.
 - The runtime can open one window for each program. Dialogs and menus
   are drawn inside it until that changes (L19).

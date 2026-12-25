@@ -152,6 +152,8 @@ oss_check settings "a few letters and Enter start a program"
 oss_check editor "the editor opens a file"
 oss_keys w r i t t e n spc shift-h e r e ret ctrl-s
 oss_check saved "what is typed there is saved"
+oss_keys print
+oss_check pictured "the key Print saves a picture"
 oss_check terminal "a terminal opens"
 oss_keys a d m i n ret
 oss_check password "admin asks for the password"
@@ -198,6 +200,8 @@ oss_file() {
 assert_contains "nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"
 assert_contains "and what is typed on the way there is no command" "No such file" "$(oss_file check/typed)"
 assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_file home/ada/note.txt)"
+assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
+    "$(oss_file check/screen.png | od -An -tu1 -j 16 -N 8 | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }') $(oss_file check/pictures | awk '{ print $3 }')"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
     "$(oss_file check/files.out | diff tests/unix/files.expected - | head -n 20)"
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
