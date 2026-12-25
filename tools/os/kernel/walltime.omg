@@ -1,0 +1,275 @@
+# tools/os/kernel/walltime.omg
+#
+# The two clocks that programs see (raw-mode x86-64), as on Linux:
+#
+#   clock_ns()              nanoseconds since the start. Nobody can set it. Every sleep
+#                           and every timeout goes by it.
+#   clock_ns() + wall_off   the time of day, in nanoseconds since 1970.
+#
+# Setting the time changes wall_off and nothing else. A clock that is a little too fast
+# or too slow is steered instead: then clock_ns itself runs at another pace than
+# clock_raw_ns (timing.omg), which goes as the machine counts, and the time of day with
+# it. adjtime.omg decides about the pace, once in each second of the time of day.
+#
+# The clock chip (RTC) keeps the time while the machine is off, in UTC. It says what
+# time it is at the start, and it corrects the clock when that is more than two seconds
+# away: a virtual machine that stands still for a while loses ticks.
+
+alloc wall_off         := 0
+alloc wall_sets        := 0               # how often the time has been set
+alloc wall_tz_west     := 0               # settimeofday: kept for programs that ask
+alloc wall_tz_dst      := 0
+
+alloc CHAN_WALL        := 53              # the time was set
+
+# The second of the time of day that is running: where it began, or where the time was
+# set in it, and where it ends, on both clocks.
+alloc steer_raw        := 0
+alloc steer_ns         := 0
+alloc steer_pace       := 0               # how much faster than the raw clock, in 1 / 2^32
+alloc steer_end_raw    := 0
+alloc steer_end_ns     := 0
+alloc steer_last       := 0               # what clock_ns has said last
+
+alloc SECOND           := 1_000_000_000
+
+# How long the raw clock takes for `ns` nanoseconds, at most a second of them.
+proc steer_to_raw(ns) {
+    return __udiv(ns << 32, 0x100000000 + steer_pace)
+}
+
+# The same the other way round, for a few seconds at most.
+proc steer_from_raw(raw) {
+    return raw + ((raw * steer_pace) >> 32)
+}
+
+# From here to the end of this second of the time of day.
+proc steer_begin(raw, ns) {
+    alloc left := SECOND - __umod(ns + wall_off, SECOND)
+    steer_raw := raw
+    steer_ns := ns
+    steer_end_ns := ns + left
+    steer_end_raw := raw + steer_to_raw(left)
+    return 0
+}
+
+# A second is over.
+proc steer_turn() {
+    alloc raw := steer_end_raw
+    alloc ns := steer_end_ns
+    wall_jump(adj_second(__udiv(ns + wall_off, SECOND)) * SECOND)
+    steer_pace := adj_pace()
+    return steer_begin(raw, ns)
+}
+
+# Nanoseconds since the start. It never goes back, and two looks never give the same.
+proc clock_ns() {
+    alloc flags := hal_irq_save()
+    alloc raw := clock_raw_ns()
+    loop raw >= steer_end_raw {
+        steer_turn()
+    }
+    alloc ns := steer_ns + steer_from_raw(raw - steer_raw)
+    if ns <= steer_last { ns := steer_last + 1 }
+    steer_last := ns
+    hal_irq_restore(flags)
+    return ns
+}
+
+# What clock_raw_ns says, or will say, when clock_ns says `ns`. Exact within this second,
+# and for a clock that is not steered. The pace can change after that, so whoever waits
+# for long has to look again on the way: see wait_till.
+proc clock_raw_at(ns) {
+    if ns <= steer_end_ns {
+        return steer_raw + steer_to_raw(max2(ns - steer_ns, 0))
+    }
+    alloc further := ns - steer_end_ns
+    alloc whole := __udiv(further, SECOND)
+    return steer_end_raw + whole * steer_to_raw(SECOND) + steer_to_raw(further - whole * SECOND)
+}
+
+# clock_ns at the last tick, for the clocks that only go with them.
+proc clock_tick_ns() {
+    alloc flags := hal_irq_save()
+    alloc now := clock_ns()
+    alloc ns := steer_ns + steer_from_raw(pit_ticks * 10_000_000 - steer_raw)
+    hal_irq_restore(flags)
+    return min2(max2(ns, 0), now)
+}
+
+# === The Time of Day ========================================================
+
+proc wall_ns() {
+    alloc flags := hal_irq_save()
+    alloc now := clock_ns() + wall_off
+    hal_irq_restore(flags)
+    return now
+}
+
+proc clock_unix_ms() {
+    return wall_ns() // 1_000_000
+}
+
+proc clock_unix() {
+    return wall_ns() // SECOND
+}
+
+# On clock_ns, when it is `ns` by the time of day. That is another moment after the time
+# has been set, so whoever waits for it on CHAN_WALL asks again after each wake.
+proc wall_to_mono(ns) {
+    return max2(ns - wall_off, 0)
+}
+
+# Move the time of day. Whoever waits for a time has to look again.
+proc wall_jump(off) {
+    if off == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    wall_off += off
+    wall_sets += 1
+    timers_clock_set(off)
+    futex_clock_set()
+    sched_wake(CHAN_WALL)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Set the time of day, further by `off` nanoseconds.
+proc wall_step(off) {
+    alloc flags := hal_irq_save()
+    alloc ns := clock_ns()
+    adj_clear()
+    wall_jump(off)
+    steer_pace := adj_pace()
+    steer_begin(clock_raw_at(ns), ns)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Go on at the pace that adjtime.omg has now.
+proc wall_new_pace() {
+    alloc flags := hal_irq_save()
+    alloc ns := clock_ns()
+    alloc raw := clock_raw_at(ns)
+    steer_pace := adj_pace()
+    steer_begin(raw, ns)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === The Clock Chip =========================================================
+
+alloc RTC_WRITE_EVERY  := 660             # seconds, while somebody looks after the clock
+
+alloc rtc_due          := 0               # it is to be set soon
+alloc rtc_written      := 0               # the time of day, in seconds, when it was
+alloc rtc_unable       := 0               # it cannot hold this year, so do not go by it
+
+# Days from 1970-01-01 to a date in the Gregorian calendar. Years are counted
+# from March, so that the leap day comes last.
+proc days_since_1970(year, month, day) {
+    alloc y := year
+    if month <= 2 {
+        y -= 1
+    }
+    alloc in_year := (153 * ((month + 9) % 12) + 2) // 5 + day - 1
+    return y * 365 + y // 4 - y // 100 + y // 400 + in_year - 719468
+}
+
+proc rtc_unix() {
+    return days_since_1970(rtc_year, rtc_mon, rtc_day) * 86_400 + rtc_hour * 3600 + rtc_min * 60 + rtc_sec
+}
+
+# Put the time of day into the chip. It only has two digits for the year.
+proc rtc_store() {
+    alloc now := clock_unix()
+    alloc days := now // 86_400
+    alloc rest := now - days * 86_400
+    alloc year := 1970 + days * 400 // 146_097
+    loop days_since_1970(year, 1, 1) > days {
+        year -= 1
+    }
+    loop days_since_1970(year + 1, 1, 1) <= days {
+        year += 1
+    }
+    rtc_unable := year < 2000 or year > 2099
+    if rtc_unable {
+        return 0
+    }
+    alloc month := 1
+    loop month < 12 and days_since_1970(year, month + 1, 1) <= days {
+        month += 1
+    }
+    alloc day := days - days_since_1970(year, month, 1) + 1
+    rtc_write(year, month, day, __umod(days + 4, 7) + 1, rest // 3600, (rest // 60) % 60, rest % 60)
+    rtc_written := now
+    return 1
+}
+
+# Somebody has set the time. The chip gets it at once, in case the machine is switched
+# off, and again in the middle of a second, because its own seconds begin half a second
+# after it is written.
+proc rtc_tell() {
+    rtc_due := 1
+    return rtc_store()
+}
+
+# Every half second.
+proc rtc_look_after() {
+    if adj_is_synced() and clock_unix() - rtc_written >= RTC_WRITE_EVERY { rtc_due := 1 }
+    if rtc_due != 0 {
+        alloc part := __umod(wall_ns(), SECOND)
+        if part > 520_000_000 { part -= SECOND }
+        sched_sleep(max2((500_000_000 - part) // 10_000_000, 1))
+        alloc flags := hal_irq_save()
+        rtc_store()
+        rtc_due := 0
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    rtc_read()
+    alloc off := rtc_unix() * SECOND - wall_ns()
+    if rtc_unable == 0 and (off < -2 * SECOND or off > 2 * SECOND) { wall_step(off) }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# The chip holds what is written to it, in all four forms that a BIOS may have left it
+# in. Some of the times are the last second of something.
+proc selftest_clock_chip() {
+    alloc flags := hal_irq_save()
+    alloc form := cmos_read(0x0B)
+    alloc ok := 1
+    alloc i := 0
+    loop i < 4 {
+        cmos_write(0x0B, (form & 0xF9) | (i << 1))
+        ok := ok and st_chip_holds(2031, 2, 9, 0, 0, 0) and st_chip_holds(2028, 2, 29, 12, 0, 0)
+        ok := ok and st_chip_holds(2099, 12, 31, 11, 59, 58) and st_chip_holds(2000, 1, 1, 23, 9, 10)
+        i += 1
+    }
+    cmos_write(0x0B, form)
+    rtc_store()
+    rtc_due := 1
+    rtc_read()
+    hal_irq_restore(flags)
+    return ok
+}
+
+# It goes on while we look, but not by more than a second.
+proc st_chip_holds(year, month, day, hour, minute, second) {
+    alloc want := days_since_1970(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
+    rtc_write(year, month, day, __umod(want // 86_400 + 4, 7) + 1, hour, minute, second)
+    rtc_read()
+    alloc got := rtc_unix()
+    return got == want or got == want + 1
+}
+
+# At the start. The chip says whole seconds, so on average half of one is over.
+proc wall_init() {
+    rtc_read()
+    wall_step(rtc_unix() * SECOND + SECOND // 2 - wall_ns())
+    rtc_written := clock_unix()
+    return 0
+}
