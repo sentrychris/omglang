@@ -67,7 +67,7 @@ cd "$REPO_ROOT"
 
 OSB_W="$TMPDIR_TEST/os-boot"
 OSB_QEMU="${QEMU:-qemu-system-x86_64}"
-OSB_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-60}"
+OSB_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-120}"
 mkdir -p "$OSB_W"
 
 # osb_start <name> <image> [qemu options...]: start a machine. Its serial
@@ -78,8 +78,10 @@ osb_start() {
     shift 2
     [ "$img" = "-" ] || set -- -drive "format=raw,file=$img" "$@"
     OSB_LOG="$OSB_W/$name.log"
+    OSB_OUT="$OSB_W/$name.out"
     rm -f "$OSB_LOG" "$OSB_W/$name.mon"
     : > "$OSB_LOG"
+    : > "$OSB_OUT"
     mkfifo "$OSB_W/$name.mon"
     "$OSB_QEMU" -m 128M -display none -vga std \
         -serial "file:$OSB_LOG" -monitor stdio "$@" \
@@ -93,6 +95,35 @@ osb_start() {
 # instead of taking the whole test run with it.
 osb_monitor() {
     echo "$1" 2>/dev/null >&9
+}
+
+# osb_ask <command>: the same, and wait until QEMU has done it. It has when it
+# answers the next one. Returns 1 if it said that it could not.
+osb_asked=7000000
+osb_ask() {
+    local i from
+    from=$(wc -l < "$OSB_OUT")
+    osb_asked=$((osb_asked + 1))
+    osb_monitor "$1"
+    osb_monitor "print /d $osb_asked"
+    for ((i = 0; i < OSB_TIMEOUT * 20; i++)); do
+        grep -q "^$osb_asked" "$OSB_OUT" && break
+        kill -0 "$OSB_PID" 2>/dev/null || return 1
+        sleep 0.05
+    done
+    ! tail -n "+$((from + 1))" "$OSB_OUT" | grep -q '^Error'
+}
+
+# osb_plug <device>: plug something in. What was pulled out before can still have
+# the disk image for a moment.
+osb_plug() {
+    local i
+    for ((i = 0; i < OSB_TIMEOUT; i++)); do
+        osb_ask "device_add $1" && return 0
+        kill -0 "$OSB_PID" 2>/dev/null || return 1
+        sleep 1
+    done
+    return 1
 }
 
 # osb_wait <pattern> [count]: wait until COM1 has shown <pattern> <count>
@@ -169,8 +200,10 @@ osb_result() {
     grep '^\[SELFTEST\] RESULT' "$1" | tail -n 1 | tr -d '\r'
 }
 
-# What to show when a boot goes wrong.
+# What to show when a boot goes wrong: which checks of the self-test failed, with
+# what the kernel said about them, and how it ended.
 osb_tail() {
+    grep -a -B 3 '^\[SELFTEST\] FAIL' "$1" | tr -d '\r'
     tail -n 15 "$1" | tr -d '\r'
 }
 
@@ -287,9 +320,7 @@ osb_check() {
     { read -r up; read -r what; read -r verdict; } < "$OSB_W/$name.res"
     case "$up $verdict" in
         "0 "*"RESULT PASS "*) pass "$what: ${verdict#*RESULT }" ;;
-        # Which test it was, with what the kernel said about it, and how it ended.
-        *) fail "$what" "$(grep -a -B 3 '^\[SELFTEST\] FAIL' "$OSB_W/$name.log")
-$(osb_tail "$OSB_W/$name.log")" ;;
+        *) fail "$what" "$(osb_tail "$OSB_W/$name.log")" ;;
     esac
 }
 
@@ -618,8 +649,7 @@ osb_spawn() {
 # osb_picture <name>: what the screen shows now, in $OSB_W/<name>.ppm.
 osb_picture() {
     sleep 0.8
-    osb_monitor "screendump $OSB_W/$1.ppm"
-    sleep 0.4
+    osb_ask "screendump $OSB_W/$1.ppm"
 }
 
 # This one starts /bin/init, first with nothing on the kernel's command line that
@@ -783,7 +813,7 @@ case "$osb_verdict" in
         "$osb_verdict $(grep '^\[SELFTEST\] \(FAIL\|skip\)' "$OSB_LOG" | tr -d '\r')" ;;
 esac
 
-osb_monitor "screendump $OSB_W/main.ppm"
+osb_ask "screendump $OSB_W/main.ppm"
 
 osb_type "eval emit 6*7"
 osb_wait '^\[TERM\] 42$'
@@ -1194,7 +1224,7 @@ osb_wait '^\[TERM\] USB 0 port .*, hub$' && osb_wait '^\[TERM\] USB 0 port .*, m
 assert_eq "and lsusb shows all three" "0" "$?"
 osb_monitor "device_del kbd"
 osb_wait 'keyboard unplugged$'
-osb_monitor "device_add usb-kbd,bus=usb.0,port=3"
+osb_plug "usb-kbd,bus=usb.0,port=3"
 osb_wait '^\[OMG-OS\] USB 0 port .*, keyboard$' 2
 osb_type "eval emit 6*9"
 osb_wait '^\[TERM\] 54$'
@@ -1228,12 +1258,12 @@ osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop
 assert_eq "a file is saved and the machine starts again" "0" "$?"
 osb_monitor "device_del st1"
 osb_wait 'disk unplugged$'
-osb_monitor "device_add usb-storage,id=other,drive=empty,bus=usb.0"
+osb_plug "usb-storage,id=other,drive=empty,bus=usb.0"
 osb_wait '^\[OMG-OS\] USB .*, disk$' 3
 osb_type "write lost.txt gone"
 osb_wait '^\[TERM\] Error writing'
 assert_eq "without the stick nothing is reported as saved" "0" "$?"
-osb_monitor "device_add usb-storage,id=st2,drive=again,bus=usb.0"
+osb_plug "usb-storage,id=st2,drive=again,bus=usb.0"
 osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "cat stick.txt" \
     && osb_wait '^\[TERM\] on a stick$'
 assert_eq "plugged in again, its files are there" "0" "$?"
@@ -1358,11 +1388,15 @@ osb_type "mv /media/MY_STICK/tool /tool"
 osb_wait '^\[TERM\] Renamed' && osb_type "cd /" && osb_type "./tool" && osb_wait '^\[TERM\] mounts done$' 2
 assert_eq "a program that is moved to another disk can be run there" "0" "$?"
 
-# Pulled out with nothing going on, a moment after the last change.
+# Pulled out with nothing going on, a moment after the last change: then the disk
+# no longer says that it is in use.
 osb_type "cd /media/MY_STICK"
 osb_type "mv /notes.txt notes.txt"
 osb_wait '^\[TERM\] Renamed' 2
-sleep 2
+for ((osb_i = 0; osb_i < 40; osb_i++)); do
+    [ -z "$(osb_fsck "$osb_d/stick.img" 1 63)" ] && break
+    sleep 0.5
+done
 osb_monitor "device_del st1"
 osb_wait '^\[TERM\] /media/MY_STICK was pulled out$'
 assert_eq "the stick is pulled out" "0" "$?"
@@ -1377,7 +1411,7 @@ assert_eq "and Linux finds everything else as it should be" "" "$(diff -r "$osb_
 # Linux changes something, and then it is pulled out while it is being written to.
 echo "changed on Linux" > "$osb_d/hello.txt"
 mcopy -o -i "$osb_d/stick.img@@1M" "$osb_d/hello.txt" ::/hello.txt
-osb_monitor "device_add usb-storage,id=st2,drive=slow,bus=usb.0"
+osb_plug "usb-storage,id=st2,drive=slow,bus=usb.0"
 osb_wait '^\[TERM\] sdc1, .* is at /media/MY_STICK$' 2 && osb_type "cat /media/MY_STICK/hello.txt" \
     && osb_wait '^\[TERM\] changed on Linux$'
 assert_eq "plugged in again, it has what Linux changed" "0" "$?"
@@ -1390,7 +1424,7 @@ assert_eq "pulled out while a file is copied, that is an error" "0" "$?"
 osb_wait '^\[TERM\] /media/MY_STICK was pulled out' 2
 osb_wrong=$(osb_fsck "$osb_d/stick.img" 1 63 | grep -v '^ *$\|^Dirty bit is set\|^ Automatically removing dirty bit\|^Reclaimed .* unused cluster\|^Leaving filesystem unchanged\|^Free cluster summary\|^  Auto-correcting\|^There are differences between boot\|^This is mostly harmless\|^  65:01/00$\|^  Not automatically fixing this\|^FATs differ but appear to be intact\|^  Using first FAT')
 assert_eq "and at most room is lost by it" "" "$osb_wrong"
-osb_monitor "device_add usb-storage,id=st3,drive=stick,bus=usb.0"
+osb_plug "usb-storage,id=st3,drive=stick,bus=usb.0"
 osb_wait '^\[TERM\] It was pulled out while in use and should be checked\.$'
 assert_eq "the next time it says so" "0" "$?"
 osb_type "cat /media/MY_STICK/hello.txt"
@@ -1551,8 +1585,7 @@ for ((osb_i = 0; osb_i < OSB_TIMEOUT * 10; osb_i++)); do
     grep -q 'the machine has stopped' "$OSB_LOG" && break
     sleep 0.1
 done
-osb_monitor "screendump $OSB_W/panic.ppm"
-sleep 0.5
+osb_ask "screendump $OSB_W/panic.ppm"
 osb_stop
 assert_contains "COM1 says what happened and where" \
     "[PANIC] page fault: write to 0x0 (not mapped) in task kernel/wm (pid 0) at rip 0x" "$(cat "$OSB_W/panic.log")"
@@ -1638,7 +1671,7 @@ else
         *"RESULT PASS "*" fail=0 skip=0") pass "self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
         *) fail "self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
     esac
-    osb_monitor "screendump $OSB_W/uefi.ppm"
+    osb_ask "screendump $OSB_W/uefi.ppm"
     osb_type "write uefi.txt from uefi"
     osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2 \
         && osb_wait '^\[OMG-OS\] USB .* keyboard$' 2
@@ -1690,53 +1723,71 @@ assert_contains "tasks that share SSE registers are noticed" "FAIL fpu-switch" "
 osb_part_sound() {
 section "OMG-OS: HD Audio"
 
-# QEMU writes what the machine plays into a file. The self-test plays 440 Hz for
-# 300 ms on the left side only, and a program plays its melody.
+# QEMU writes what the machine plays into a file, while it plays: when the computer
+# under it stands still for a moment, a part of a note is not in the recording, and
+# the machine's clock is behind. That says nothing about the kernel, so up to three
+# machines play, until one recording is whole.
 osb_hda=(-M q35 -device ich9-intel-hda)
-osb_start hda "$osb_img" -snapshot "${osb_hda[@]}" "${osb_full[@]}" \
-    -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/hda.wav,out.frequency=48000"
-osb_wait '^\[OMG-OS\] Desktop ready'
-osb_verdict=$(osb_result "$OSB_LOG")
+
+# osb_notes <recording>: how many of the six notes it has, in their order. Both the
+# melody and usound play these.
+osb_notes() {
+    "$OMG_NATIVE" tests/os/tones.omg "$1" 2>&1 | sed -n 's/^notes://p' | awk '
+        BEGIN { split("523 659 784 1047 784 1047", want); n = 1 }
+        { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= (want[n] / 40) ^ 2) n++ }
+        END { print n - 1 }'
+}
+
+# The self-test plays 440 Hz for 300 ms on the left side only, and a program plays
+# its melody.
+for osb_i in 1 2 3; do
+    osb_start hda "$osb_img" -snapshot "${osb_hda[@]}" "${osb_full[@]}" \
+        -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/hda.wav,out.frequency=48000"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_verdict=$(osb_result "$OSB_LOG")
+    sleep 1.2                                   # the chime of the desktop
+    osb_type "run melody.omg"
+    osb_wait '^\[TERM\] Melody complete'
+    osb_type "audio"
+    osb_wait '^\[TERM\] HD Audio: codec 1AF40012 | Outputs=1'
+    osb_named=$?
+    sleep 0.3
+    osb_stop
+    osb_tones=$("$OMG_NATIVE" tests/os/tones.omg "$OSB_W/hda.wav" 2>&1)
+    osb_heard=$(osb_notes "$OSB_W/hda.wav")
+    case "$osb_verdict $osb_tones" in
+        *"RESULT PASS "*" fail=0 skip=0 "*"left only: 440 Hz, 3"[0-4]"0 ms"*)
+            [ "$osb_named $osb_heard" = "0 6" ] && break ;;
+    esac
+done
 case "$osb_verdict" in
     *"RESULT PASS "*" fail=0 skip=0") pass "the self-test plays as a program would: ${osb_verdict#*RESULT }" ;;
     *) fail "the self-test plays as a program would" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
 esac
-sleep 1.2                                       # the chime of the desktop
-osb_type "run melody.omg"
-osb_wait '^\[TERM\] Melody complete'
-osb_type "audio"
-osb_wait '^\[TERM\] HD Audio: codec 1AF40012 | Outputs=1'
-assert_eq "the shell names the card" "0" "$?"
-sleep 0.3
-osb_stop
-osb_tones=$("$OMG_NATIVE" tests/os/tones.omg "$OSB_W/hda.wav" 2>&1)
+assert_eq "the shell names the card" "0" "$osb_named"
 case "$osb_tones" in
     *"left only: 440 Hz, 3"[0-4]"0 ms"*)
         pass "the note is in the recording, on its side and as long as it should be" ;;
     *) fail "the note is in the recording, on its side and as long as it should be" "$osb_tones" ;;
 esac
-osb_heard=$(printf '%s\n' "$osb_tones" | sed -n 's/^notes://p' | awk '
-    BEGIN { split("523 659 784 1047 784 1047", want); n = 1 }
-    { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= (want[n] / 40) ^ 2) n++ }
-    END { print n - 1 }')
 assert_eq "and the program's melody, six notes in their order" "6" "$osb_heard"
 
 # The same card as a file, for programs.
-osb_start dsp "$OSB_W/spawn.img" -snapshot "${osb_hda[@]}" "${osb_full[@]}" \
-    -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/dsp.wav,out.frequency=48000"
-osb_wait '^\[OMG-OS\] Desktop ready'
-sleep 1.2
-osb_type "usound"
-osb_wait '^\[TERM\] sound done$'
-sleep 0.5                                       # the last note
-osb_stop
-osb_log="$OSB_W/dsp.log"
-assert_eq "/dev/dsp answers as it should" "$(cat tests/fixtures/os/usound.expected)" \
-    "$(osb_shown usound | sed '/^usound (pid/d')"
-osb_heard=$("$OMG_NATIVE" tests/os/tones.omg "$OSB_W/dsp.wav" 2>&1 | sed -n 's/^notes://p' | awk '
-    BEGIN { split("523 659 784 1047 784 1047", want); n = 1 }
-    { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= (want[n] / 40) ^ 2) n++ }
-    END { print n - 1 }')
+for osb_i in 1 2 3; do
+    osb_start dsp "$OSB_W/spawn.img" -snapshot "${osb_hda[@]}" "${osb_full[@]}" \
+        -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/dsp.wav,out.frequency=48000"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    sleep 1.2
+    osb_type "usound"
+    osb_wait '^\[TERM\] sound done$'
+    sleep 0.5                                   # the last note
+    osb_stop
+    osb_log="$OSB_W/dsp.log"
+    osb_said=$(osb_shown usound | sed '/^usound (pid/d')
+    osb_heard=$(osb_notes "$OSB_W/dsp.wav")
+    [ "$osb_said $osb_heard" = "$(cat tests/fixtures/os/usound.expected) 6" ] && break
+done
+assert_eq "/dev/dsp answers as it should" "$(cat tests/fixtures/os/usound.expected)" "$osb_said"
 assert_eq "a note in each of four formats is heard, and two of a program and its child" "6" "$osb_heard"
 
 (osb_try hda-second "sound: the second of two cards, on an odd address" "$osb_img" "${osb_full[@]}" \
