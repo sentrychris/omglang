@@ -1,0 +1,603 @@
+# tools/os/efi/loader.omg
+#
+# How OMG-OS starts on a machine with UEFI (UEFI specification 2.x). The
+# firmware runs \EFI\BOOT\BOOTX64.EFI from the FAT partition of the disk, in
+# 64-bit mode and with its own drivers still going. build_os.omg makes that
+# file: this loader, two short pieces of machine code, and the kernel.
+#
+# The kernel is the one that the BIOS boot loader starts, and it finds the
+# same things in the same places: the page tables at 0x20000, the GDT at
+# 0x28000, the memory map at 0x5000 and BootInfo at 0x6000, and itself at
+# 0x100000. The firmware may be using any of those places while it runs. So the
+# loader puts everything together in memory that the firmware gives it, below
+# 4 GiB, ends the firmware's services, and leaves the copying to a piece of
+# machine code (build_efi_stub in build_os.omg) that needs no stack.
+#
+# Raw mode, in one file. Addresses are physical: the firmware maps memory onto
+# itself. The code has to work wherever it is loaded, and does: the compiler
+# only makes relative references.
+
+# === What build_os.omg Tells Us =============================================
+#
+# The start-up code pushes these for efi_main, and `EF_INFO` points at a table
+# with the rest.
+
+alloc EF_IMAGE         := 24            # from the frame pointer: ImageHandle
+alloc EF_SYSTAB        := 32            # SystemTable
+alloc EF_CR4           := 40
+alloc EF_INFO          := 48
+alloc EF_SCRATCH       := 56            # 512 bytes to use as we like
+
+alloc IN_HERE          := 0             # offset of the table itself in the file
+alloc IN_KERNEL        := 8             # ... of the kernel
+alloc IN_KERNEL_SIZE   := 16
+alloc IN_KERNEL_BSS    := 24
+alloc IN_JUMP          := 32            # ... of the code that copies and jumps
+alloc IN_FS_LBA        := 40
+alloc IN_FS_SECTORS    := 48
+
+# === UEFI ===================================================================
+
+alloc ST_CONOUT        := 64            # offsets in the system table
+alloc ST_BOOT          := 96
+
+alloc BS_ALLOC_PAGES   := 40            # offsets in the boot services table
+alloc BS_MEMORY_MAP    := 56
+alloc BS_HANDLE        := 152
+alloc BS_EXIT          := 216
+alloc BS_EXIT_BOOT     := 232
+alloc BS_STALL         := 248
+alloc BS_WATCHDOG      := 256
+alloc BS_LOCATE_ALL    := 312
+alloc BY_PROTOCOL      := 2
+
+alloc OUT_STRING       := 8             # in the text output protocol
+
+alloc GOP_QUERY        := 0             # in the graphics output protocol
+alloc GOP_SET          := 8
+alloc GOP_MODE         := 24
+alloc GM_MAX           := 0             # in its mode record
+alloc GM_CURRENT       := 4
+alloc GM_INFO          := 8
+alloc GM_FB            := 24
+alloc GI_WIDTH         := 4             # in the description of a mode
+alloc GI_HEIGHT        := 8
+alloc GI_FORMAT        := 12
+alloc GI_RED_MASK      := 16
+alloc GI_GREEN_MASK    := 20
+alloc GI_BLUE_MASK     := 24
+alloc GI_LINE          := 32            # pixels from one line to the next
+
+alloc ALLOC_BELOW      := 1             # AllocateMaxAddress
+alloc MEM_LOADER_DATA  := 2
+alloc MEM_FREE         := 7
+alloc MEM_ACPI         := 9
+alloc MEM_ACPI_NVS     := 10
+alloc CR4_LA57         := 0x1000
+
+# === What the Kernel Expects ================================================
+
+alloc K_E820           := 0x5000
+alloc K_BOOTINFO       := 0x6000
+alloc K_TABLES         := 0x20000       # to the GDT at 0x28000 and its page
+alloc K_GDT            := 0x28000
+alloc K_CODE           := 0x100000
+alloc K_LOW_TOP        := 0x31000       # the last of them is the sound buffer
+alloc K_STACK_LOW      := 0x60000
+alloc K_STACK_TOP      := 0x9D000       # build_efi_stub in build_os.omg uses it too
+alloc K_LOW_END        := 0x410000      # from here on it looks at the memory map
+alloc E820_MAX         := 128
+alloc BOOT_MAGIC       := 0x3436534F474D4F21
+
+# The memory we put it together in, as offsets.
+alloc WK_PLAN          := 0x0000        # what to copy where: to, from, length
+alloc WK_LOW           := 0x1000        # goes to 0x5000..0x6FFF
+alloc WK_TABLES        := 0x3000        # goes to 0x20000..0x28FFF
+alloc WK_TABLES2       := 0xC000        # the same tables, to use while copying
+alloc WK_MAP           := 0x14000       # the firmware's memory map
+alloc WK_MAP_SIZE      := 0x20000
+alloc WK_KERNEL        := 0x34000
+
+alloc e_image          := 0
+alloc e_console        := 0             # the firmware's text output, 0 for COM1
+alloc e_boot           := 0
+alloc e_info           := 0
+alloc e_work           := 0
+alloc e_map_size       := 0
+alloc e_map_key        := 0
+alloc e_map_step       := 0
+alloc e_out            := 0             # room for values the firmware hands back
+alloc e_text           := 0
+
+# === Saying Something =======================================================
+#
+# Through the firmware, which knows where its console is: the screen, and often a
+# serial port as well. Once it has gone, on COM1.
+
+proc com_put(ch) {
+    alloc spins := 100_000
+    loop spins > 0 and (__inb(0x3FD) & 0x20) == 0 {
+        __pause()
+        spins -= 1
+    }
+    __outb(0x3F8, ch)
+    return 0
+}
+
+proc say_char(ch) {
+    if e_console == 0 {
+        return com_put(ch)
+    }
+    __poke64(e_text, ch & 0xFF)                 # a string of 16-bit characters
+    __wincall2(__peek64(e_console + OUT_STRING), e_console, e_text)
+    return 0
+}
+
+proc say(omg_s) {
+    alloc p := omg_s + 32
+    loop __peek8(p) != 0 {
+        say_char(__peek8(p))
+        p += 1
+    }
+    return 0
+}
+
+proc say_nl() {
+    say_char(13)
+    say_char(10)
+    return 0
+}
+
+proc say_dec(n) {
+    if n >= 10 {
+        say_dec(__udiv(n, 10))
+    }
+    say_char(48 + __umod(n, 10))
+    return 0
+}
+
+proc say_hex(n) {
+    if __lsr(n, 4) != 0 {
+        say_hex(__lsr(n, 4))
+    }
+    alloc d := n & 15
+    if d > 9 {
+        d += 7
+    }
+    say_char(48 + d)
+    return 0
+}
+
+# Say why it does not work, give someone ten seconds to read it, and hand the
+# machine back to the firmware, which tries the next thing it can start.
+proc give_up(omg_s) {
+    say("[BOOT] FATAL: ")
+    say(omg_s)
+    say_nl()
+    __wincall1(__peek64(e_boot + BS_STALL), 10_000_000)
+    __wincall4(__peek64(e_boot + BS_EXIT), e_image, (1 << 63) | 1, 0, 0)       # EFI_LOAD_ERROR
+    loop 1 {
+        __hlt()
+    }
+    return 0
+}
+
+# === Memory =================================================================
+
+# Pages below 4 GiB, zeroed. The kernel gets them back: it sees them as free.
+proc alloc_low(nbytes) {
+    __poke64(e_out, 0xFFFFFFFF)
+    alloc pages := __lsr(nbytes + 4095, 12)
+    if __wincall4(__peek64(e_boot + BS_ALLOC_PAGES), ALLOC_BELOW, MEM_LOADER_DATA, pages, e_out) != 0 {
+        return 0
+    }
+    alloc at := __peek64(e_out)
+    __memset(at, 0, pages * 4096)
+    return at
+}
+
+# The firmware's memory map, into the work memory. Returns 1 when that worked.
+proc read_map() {
+    __poke64(e_out, WK_MAP_SIZE)
+    __poke64(e_out + 8, 0)
+    __poke64(e_out + 16, 0)
+    __poke64(e_out + 24, 0)
+    alloc r := __wincall5(__peek64(e_boot + BS_MEMORY_MAP), e_out, e_work + WK_MAP, e_out + 8, e_out + 16, e_out + 24)
+    e_map_size := __peek64(e_out)
+    e_map_key := __peek64(e_out + 8)
+    e_map_step := __peek64(e_out + 16)
+    return r == 0 and e_map_step >= 40
+}
+
+# The type of the BIOS's memory map (E820) for a type of UEFI's: 1 free, 2 taken,
+# 3 ACPI tables, 4 ACPI's own. What held the loader and the firmware's services
+# is free once those have ended.
+proc e820_type(t) {
+    if t == MEM_FREE or (t >= 1 and t <= 4) {
+        return 1
+    }
+    if t == MEM_ACPI {
+        return 3
+    }
+    if t == MEM_ACPI_NVS {
+        return 4
+    }
+    return 2
+}
+
+# Whether the kernel can have [from, to) for itself: all of it is listed as free.
+proc is_free(from, to) {
+    alloc covered := 0
+    alloc off := 0
+    loop off + e_map_step <= e_map_size {
+        alloc d := e_work + WK_MAP + off
+        alloc start := __peek64(d + 8)
+        alloc end := start + (__peek64(d + 24) << 12)
+        if start < from {
+            start := from
+        }
+        if end > to {
+            end := to
+        }
+        if e820_type(__peek32(d)) == 1 and start < end {
+            covered += end - start
+        }
+        off += e_map_step
+    }
+    if covered == to - from {
+        return 1
+    }
+    say("[BOOT] The kernel needs 0x")
+    say_hex(from)
+    say(" to 0x")
+    say_hex(to)
+    say_nl()
+    return 0
+}
+
+# Write the map the way the BIOS gives it: a count, then 24 bytes for each piece.
+# Neighbours of one type become one. When there are too many, taken pieces are
+# left out first, because memory that is not listed is not used either.
+proc write_e820(at, with_taken) {
+    alloc count := 0
+    alloc off := 0
+    loop off + e_map_step <= e_map_size {
+        alloc d := e_work + WK_MAP + off
+        off += e_map_step
+        alloc t := e820_type(__peek32(d))
+        alloc start := __peek64(d + 8)
+        alloc size := __peek64(d + 24) << 12
+        if size == 0 or (with_taken == 0 and t != 1) {
+            continue
+        }
+        alloc last := at + 4 + (count - 1) * 24
+        if count > 0 and __peek32(last + 16) == t and __peek64(last) + __peek64(last + 8) == start {
+            __poke64(last + 8, __peek64(last + 8) + size)
+            continue
+        }
+        if count == E820_MAX {
+            if with_taken != 0 {
+                return write_e820(at, 0)
+            }
+            break
+        }
+        __poke64(last + 24, start)
+        __poke64(last + 32, size)
+        __poke32(last + 40, t)
+        __poke32(last + 44, 1)
+        count += 1
+    }
+    __poke32(at, count)
+    return count
+}
+
+# === The Screen =============================================================
+
+proc mask_shift(mask) {
+    alloc n := 0
+    loop n < 32 and ((mask >> n) & 1) == 0 {
+        n += 1
+    }
+    if (mask >> n) != 0xFF {
+        return -1
+    }
+    return n
+}
+
+# Where red, green and blue are in a pixel, in the low three bytes of the result,
+# or -1 when the kernel cannot draw in such a mode.
+proc mode_colours(info) {
+    alloc format := __peek32(info + GI_FORMAT)
+    if format == 0 {
+        return 0x100800
+    }
+    if format == 1 {
+        return 0x000810
+    }
+    if format != 2 {
+        return -1
+    }
+    alloc r := mask_shift(__peek32(info + GI_RED_MASK))
+    alloc g := mask_shift(__peek32(info + GI_GREEN_MASK))
+    alloc b := mask_shift(__peek32(info + GI_BLUE_MASK))
+    if r < 0 or g < 0 or b < 0 {
+        return -1
+    }
+    return r | (g << 8) | (b << 16)
+}
+
+# How much we want a mode, more is better, 0 is not at all. 1024x768 is what the
+# desktop was drawn for. Otherwise the smallest that is larger than that, since
+# every pixel costs time, and then the largest that is smaller.
+proc mode_rank(info) {
+    alloc w := __peek32(info + GI_WIDTH)
+    alloc h := __peek32(info + GI_HEIGHT)
+    if mode_colours(info) < 0 or w < 640 or h < 480 {
+        return 0
+    }
+    if w == 1024 and h == 768 {
+        return 1 << 40
+    }
+    if w >= 1024 and h >= 768 {
+        return (1 << 39) - w * h
+    }
+    return w * h
+}
+
+# Switch to mode n of a graphics output and note it in BootInfo. Returns 0 when
+# the kernel cannot draw there.
+proc screen_try(gop, n, bi) {
+    alloc mode := __peek64(gop + GOP_MODE)
+    if n != __peek32(mode + GM_CURRENT) {
+        if __wincall2(__peek64(gop + GOP_SET), gop, n) != 0 {
+            return 0
+        }
+    }
+    mode := __peek64(gop + GOP_MODE)
+    alloc info := __peek64(mode + GM_INFO)
+    alloc fb := __peek64(mode + GM_FB)
+    alloc pitch := __peek32(info + GI_LINE) * 4
+    alloc height := __peek32(info + GI_HEIGHT)
+    if fb == 0 or mode_colours(info) < 0 {
+        return 0
+    }
+    if fb < 0 or fb + pitch * height > 0x100000000 {
+        say("[BOOT] A screen has its memory above 4 GiB")
+        say_nl()
+        return 0
+    }
+    __poke64(bi + 0x08, fb)
+    __poke32(bi + 0x10, __peek32(info + GI_WIDTH))
+    __poke32(bi + 0x14, height)
+    __poke32(bi + 0x18, pitch)
+    __poke32(bi + 0x1C, 32)
+    __poke32(bi + 0x48, mode_colours(info))
+    say("[BOOT] Screen ")
+    say_dec(__peek32(info + GI_WIDTH))
+    say("x")
+    say_dec(height)
+    say("x32 FB=0x")
+    say_hex(fb)
+    say_nl()
+    return 1
+}
+
+# Try the modes of all graphics outputs, the best first, until one works. There
+# can be several outputs: one for each graphics card, and one that the firmware
+# makes up to write on all of them, which has no memory to draw in.
+proc screen_init(bi) {
+    alloc guid := e_out + 32
+    __poke32(guid, 0x9042A9DE)
+    __poke32(guid + 4, 0x4A3823DC)
+    __poke32(guid + 8, 0xDE7AFB96)
+    __poke32(guid + 12, 0x6A5180D0)
+    if __wincall5(__peek64(e_boot + BS_LOCATE_ALL), BY_PROTOCOL, guid, 0, e_out, e_out + 8) != 0 {
+        give_up("the firmware has no graphics output")
+    }
+    alloc outputs := __peek64(e_out)
+    alloc handles := __peek64(e_out + 8)
+    # Every mode has a key: its rank, and then its place in the list.
+    alloc tried := 1 << 60
+    loop 1 {
+        alloc best := 0
+        alloc best_gop := 0
+        alloc best_mode := 0
+        alloc place := 0
+        alloc k := 0
+        loop k < outputs {
+            __poke64(e_out + 16, 0)
+            __wincall3(__peek64(e_boot + BS_HANDLE), __peek64(handles + k * 8), guid, e_out + 16)
+            alloc gop := __peek64(e_out + 16)
+            alloc modes := 0
+            if gop != 0 {
+                modes := __peek32(__peek64(gop + GOP_MODE) + GM_MAX)
+            }
+            alloc i := 0
+            loop i < modes {
+                place += 1
+                if __wincall4(__peek64(gop + GOP_QUERY), gop, i, e_out + 24, e_out + 16) == 0 {
+                    alloc rank := mode_rank(__peek64(e_out + 16))
+                    alloc key := (rank << 16) - (place & 0xFFFF)
+                    if rank > 0 and key < tried and key > best {
+                        best := key
+                        best_gop := gop
+                        best_mode := i
+                    }
+                }
+                i += 1
+            }
+            k += 1
+        }
+        if best == 0 {
+            give_up("no screen that the kernel can draw on")
+        }
+        if screen_try(best_gop, best_mode, bi) != 0 {
+            return 1
+        }
+        tried := best
+    }
+    return 0
+}
+
+# === Tables =================================================================
+
+# Page tables that map the first 4 GiB onto itself, for use at `home`, like the
+# ones of the BIOS boot loader. If this loader is above 4 GiB, the 2 MiB around
+# the code that switches to them are in there too, or it could not go on.
+proc write_tables(at, home, jump) {
+    alloc rw := 0x03
+    __poke64(at, (home + 0x1000) | rw)
+    alloc i := 0
+    loop i < 4 {
+        __poke64(at + 0x1000 + i * 8, (home + 0x2000 + i * 0x1000) | rw)
+        i += 1
+    }
+    i := 0
+    loop i < 2048 {
+        __poke64(at + 0x2000 + i * 8, (i << 21) | 0x83)
+        i += 1
+    }
+    alloc gib := __lsr(jump, 30)
+    if gib >= 4 {
+        __poke64(at + 0x1000 + gib * 8, (home + 0x6000) | rw)
+        __poke64(at + 0x6000 + (__lsr(jump, 21) & 511) * 8, (__lsr(jump, 21) << 21) | 0x83)
+    }
+    return 0
+}
+
+proc write_gdt(at) {
+    __poke64(at + 0x08, 0x00AF9A000000FFFF)     # 64-bit code
+    __poke64(at + 0x10, 0x00CF92000000FFFF)     # data
+    __poke64(at + 0x30, 23 | (K_GDT << 16))     # what LGDT reads: limit, address
+    return 0
+}
+
+proc plan(slot, to, from, nbytes) {
+    alloc at := e_work + WK_PLAN + slot * 24
+    __poke64(at, to)
+    __poke64(at + 8, from)
+    __poke64(at + 16, nbytes)
+    return 0
+}
+
+# === Start ==================================================================
+
+proc com_init() {
+    __outb(0x3F9, 0x00)
+    __outb(0x3FB, 0x80)
+    __outb(0x3F8, 0x01)                         # 115200 baud
+    __outb(0x3F9, 0x00)
+    __outb(0x3FB, 0x03)                         # 8 data bits, no parity, 1 stop bit
+    __outb(0x3FA, 0xC7)
+    __outb(0x3FC, 0x0B)
+    return 0
+}
+
+# Whether the old timer chip, the 8254, runs. The kernel's clock hangs on it, and
+# newer chipsets can switch it off, which their BIOS does not do but UEFI may.
+# Channel 2 is the one for the loudspeaker, which the firmware does not need.
+proc timer_runs() {
+    alloc was := __inb(0x61)
+    __outb(0x61, (was & 0xFC) | 1)              # let it count, without a sound
+    __outb(0x43, 0xB0)
+    __outb(0x42, 0xFF)
+    __outb(0x42, 0xFF)
+    alloc first := timer_read()
+    alloc second := timer_read()
+    __outb(0x61, was)
+    return first != second
+}
+
+# A millisecond later: 1,193 counts.
+proc timer_read() {
+    __wincall1(__peek64(e_boot + BS_STALL), 1000)
+    __outb(0x43, 0x80)
+    alloc lo := __inb(0x42)
+    return lo | (__inb(0x42) << 8)
+}
+
+proc fill_bootinfo(bi) {
+    __poke64(bi + 0x00, BOOT_MAGIC)
+    __poke64(bi + 0x28, __peek64(e_info + IN_KERNEL_SIZE))
+    __poke64(bi + 0x30, __peek64(e_info + IN_KERNEL_BSS))
+    __poke64(bi + 0x38, __peek64(e_info + IN_FS_LBA))
+    __poke64(bi + 0x40, __peek64(e_info + IN_FS_SECTORS))
+    return 0
+}
+
+proc efi_main() {
+    alloc frame := __rbp()
+    e_image := __peek64(frame + EF_IMAGE)
+    alloc systab := __peek64(frame + EF_SYSTAB)
+    e_console := __peek64(systab + ST_CONOUT)
+    e_info := __peek64(frame + EF_INFO)
+    e_out := frame + EF_SCRATCH
+    e_text := frame + EF_SCRATCH + 256
+    e_boot := __peek64(systab + ST_BOOT)
+    alloc base := e_info - __peek64(e_info + IN_HERE)
+    alloc jump := base + __peek64(e_info + IN_JUMP)
+    com_init()
+    say("[BOOT] UEFI loader")
+    say_nl()
+    __wincall4(__peek64(e_boot + BS_WATCHDOG), 0, 0, 0, 0)
+
+    # Only a processor that is not in 64-bit mode can go from five levels of page
+    # tables to four.
+    if (__peek64(frame + EF_CR4) & CR4_LA57) != 0 {
+        give_up("the firmware uses 5-level page tables")
+    }
+    if timer_runs() == 0 {
+        give_up("the 8254 timer is switched off")
+    }
+    alloc ksize := __peek64(e_info + IN_KERNEL_SIZE)
+    alloc kmem := ksize + __peek64(e_info + IN_KERNEL_BSS)
+    e_work := alloc_low(WK_KERNEL + kmem)
+    if e_work == 0 {
+        give_up("no memory below 4 GiB")
+    }
+    if e_work < K_LOW_END or base < K_LOW_END or __lsr(jump, 39) != 0 {
+        give_up("the firmware put the loader where the kernel has to go")
+    }
+
+    alloc bi := e_work + WK_LOW + (K_BOOTINFO - K_E820)
+    screen_init(bi)
+    fill_bootinfo(bi)
+    __memcpy(e_work + WK_KERNEL, base + __peek64(e_info + IN_KERNEL), ksize)
+    write_tables(e_work + WK_TABLES, K_TABLES, jump)
+    write_gdt(e_work + WK_TABLES + (K_GDT - K_TABLES))
+    write_tables(e_work + WK_TABLES2, e_work + WK_TABLES2, jump)
+    plan(0, K_E820, e_work + WK_LOW, 0x2000)
+    plan(1, K_TABLES, e_work + WK_TABLES, 0x9000)
+    plan(2, K_CODE, e_work + WK_KERNEL, kmem)
+
+    if read_map() == 0 {
+        give_up("no memory map")
+    }
+    if is_free(K_E820, 0x7000) == 0 or is_free(K_TABLES, K_LOW_TOP) == 0 {
+        give_up("the firmware does not give up that memory")
+    }
+    if is_free(K_STACK_LOW, K_STACK_TOP) == 0 or is_free(K_CODE, K_LOW_END) == 0 {
+        give_up("the firmware does not give up that memory")
+    }
+    say("[BOOT] Kernel loaded -> leaving UEFI")
+    say_nl()
+
+    # The firmware only lets go when we know its latest memory map, and it may
+    # change that while it is being told. After the first try it does nothing
+    # else for us any more.
+    alloc tries := 4
+    loop read_map() == 0 or __wincall2(__peek64(e_boot + BS_EXIT_BOOT), e_image, e_map_key) != 0 {
+        tries -= 1
+        if tries == 0 {
+            e_console := 0
+            say("[BOOT] FATAL: the firmware does not let go")
+            loop 1 {
+                __hlt()
+            }
+        }
+    }
+    __cli()
+    __poke32(bi + 0x20, write_e820(e_work + WK_LOW, 1))
+    __wincall2(jump, e_work + WK_PLAN, e_work + WK_TABLES2)
+    return 0
+}

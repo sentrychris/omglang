@@ -30,9 +30,12 @@
 #   7. SATA and NVMe disks: the same self-test and a file that survives a
 #      reboot, the right disk among several with the others left untouched,
 #      and a disk that reports errors.
-#   8. A fault in the kernel itself stops the machine and says why, on COM1
+#   8. UEFI: the same disk image starts from OVMF, QEMU's UEFI firmware, passes
+#      the self-test, draws the desktop, and keeps a file across a reboot. A
+#      machine that cannot be used is handed back to the firmware.
+#   9. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#   9. The test can fail: a kernel that is broken on purpose is reported.
+#  10. The test can fail: a kernel that is broken on purpose is reported.
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -40,7 +43,8 @@
 # OMG Terminal shows, as `[TERM] ...`.
 #
 # Skipped where qemu-system-x86_64 is not installed, unless
-# OMG_OS_REQUIRE_QEMU=1 (which CI sets), when that is a failure.
+# OMG_OS_REQUIRE_QEMU=1 (which CI sets), when that is a failure. The same goes
+# for OVMF, the package ovmf or edk2-ovmf; OMG_OS_OVMF names a firmware file.
 # OMG_OS_BOOT_TIMEOUT is how long to wait for one boot, in seconds. KVM is
 # not used, so that every machine runs the same emulated CPU.
 
@@ -160,8 +164,9 @@ else
 section "OMG-OS: boot in QEMU, self-test, shell, reboot, shutdown"
 trap '' PIPE
 
-rm -rf "$OSB_W/kernel"
+rm -rf "$OSB_W/kernel" "$OSB_W/efi"
 cp -r tools/os/kernel "$OSB_W/kernel"
+cp -r tools/os/efi "$OSB_W/efi"
 osb_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSB_W/build_os" 2>&1 \
     && "$OSB_W/build_os" "$OSB_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osb_build"
@@ -732,9 +737,9 @@ case "$osb_verdict" in
     *) fail "Q35 board, self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
 esac
 assert_contains "the kernel names the disk" \
-    "Disk 0: SATA port 0, QEMU HARDDISK, 16 MiB, has the files" "$(cat "$OSB_LOG")"
+    "Disk 0: SATA port 0, QEMU HARDDISK, 20 MiB, has the files" "$(cat "$OSB_LOG")"
 osb_type "lsdisk"
-osb_wait '^\[TERM\] SATA port 0, QEMU HARDDISK, 16 MiB, has the files$'
+osb_wait '^\[TERM\] SATA port 0, QEMU HARDDISK, 20 MiB, has the files$'
 assert_eq "and lsdisk shows it" "0" "$?"
 osb_type "write sata.txt on a sata disk"
 osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
@@ -763,10 +768,10 @@ cp "$OSB_W/zero.img" "$OSB_W/empty2.img"
     -drive "if=none,id=os,format=raw,file=$osb_img" -device ide-hd,drive=os,bus=card.0,bootindex=0) &
 wait
 osb_check sata-ports
-assert_contains "and it is the one that is used" "SATA port 3, QEMU HARDDISK, 16 MiB, has the files" \
+assert_contains "and it is the one that is used" "SATA port 3, QEMU HARDDISK, 20 MiB, has the files" \
     "$(cat "$OSB_W/sata-ports.log")"
 osb_check sata-card
-assert_contains "and it is the one that is used" "SATA port 2, QEMU HARDDISK, 16 MiB, has the files" \
+assert_contains "and it is the one that is used" "SATA port 2, QEMU HARDDISK, 20 MiB, has the files" \
     "$(cat "$OSB_W/sata-card.log")"
 osb_check sata-far
 cmp -s "$OSB_W/zero.img" "$OSB_W/empty1.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty2.img"
@@ -781,7 +786,7 @@ osb_try sata-two "two disks with the system on them, started from the second" - 
     -drive "if=none,id=old,format=raw,snapshot=off,file=$OSB_W/other1.img" -device ide-hd,drive=old,bus=ide.0 \
     -drive "if=none,id=os,format=raw,file=$osb_img" -device ide-hd,drive=os,bus=ide.1,bootindex=0
 osb_check sata-two
-assert_contains "the one it started from is used" "SATA port 1, QEMU HARDDISK, 16 MiB, has the files" \
+assert_contains "the one it started from is used" "SATA port 1, QEMU HARDDISK, 20 MiB, has the files" \
     "$(cat "$OSB_W/sata-two.log")"
 cmp -s "$OSB_W/other.img" "$OSB_W/other1.img"
 assert_eq "and the other one is not written to" "0" "$?"
@@ -876,7 +881,7 @@ case "$osb_verdict" in
     *) fail "self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
 esac
 assert_contains "the kernel names the disk" \
-    "Disk 0: NVMe 0, QEMU NVMe Ctrl, 16 MiB, has the files" "$(cat "$OSB_LOG")"
+    "Disk 0: NVMe 0, QEMU NVMe Ctrl, 20 MiB, has the files" "$(cat "$OSB_LOG")"
 osb_type "write nvme.txt on an nvme disk"
 osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
 assert_eq "a file is saved and the machine starts again" "0" "$?"
@@ -914,11 +919,11 @@ dd if=/dev/zero of="$OSB_W/startonly.img" bs=512 seek=2048 count=1 conv=notrunc 
     -drive "if=none,id=os,format=raw,file=$osb_img" -device nvme,serial=1,drive=os) &
 wait
 osb_check nvme-high
-assert_contains "and the files are on that disk" "NVMe 0, QEMU NVMe Ctrl, 16 MiB, has the files" \
+assert_contains "and the files are on that disk" "NVMe 0, QEMU NVMe Ctrl, 20 MiB, has the files" \
     "$(cat "$OSB_W/nvme-high.log")"
 osb_check nvme-many
 osb_seen="$(grep '\] Disk [0-9]\|WARN: NVMe' "$OSB_W/nvme-many.log" | tr -d '\r')"
-assert_contains "and it is the one that is used" "NVMe 1, QEMU NVMe Ctrl, 16 MiB, has the files" "$osb_seen"
+assert_contains "and it is the one that is used" "NVMe 1, QEMU NVMe Ctrl, 20 MiB, has the files" "$osb_seen"
 assert_contains "every disk of a controller is found" "NVMe 2 namespace 7, QEMU NVMe Ctrl, 16 MiB" "$osb_seen"
 assert_contains "one with 4096-byte sectors is refused" "NVMe 2: disk ignored, its sectors are not 512 bytes" "$osb_seen"
 cmp -s "$OSB_W/zero.img" "$OSB_W/empty3.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty4.img" \
@@ -966,6 +971,54 @@ wait "$osb_crash_pid" 2>/dev/null
 assert_contains "COM1 says what happened and where" \
     "[PANIC] page fault: write to 0x0 (not mapped) in task kernel/wm (pid 0) at rip 0x" "$(cat "$OSB_W/panic.log")"
 assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")"
+
+# === UEFI ===================================================================
+section "OMG-OS: started by UEFI"
+
+osb_ovmf="${OMG_OS_OVMF:-}"
+for osb_f in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd \
+    /usr/share/edk2/ovmf/OVMF.fd /usr/share/edk2/x64/OVMF.fd; do
+    [ -z "$osb_ovmf" ] && [ -f "$osb_f" ] && osb_ovmf="$osb_f"
+done
+if [ -z "$osb_ovmf" ] && [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+    fail "OVMF is installed" "OMG_OS_REQUIRE_QEMU is set and there is no OVMF.fd"
+elif [ -z "$osb_ovmf" ]; then
+    echo "  (skipped: OVMF is not installed)"
+else
+    (
+        osb_start uefi-blind "$osb_img" -snapshot -bios "$osb_ovmf" -vga none
+        for ((osb_i = 0; osb_i < OSB_TIMEOUT * 10; osb_i++)); do
+            grep -q 'BdsDxe: failed to start' "$OSB_LOG" && break
+            sleep 0.1
+        done
+        osb_stop
+    ) &
+    cp "$osb_img" "$OSB_W/uefi.img"
+    osb_start uefi - -M q35 -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
+        -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device nvme,serial=1,drive=os
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    assert_contains "UEFI starts the loader from the same disk image" "[BOOT] UEFI loader" "$(cat "$OSB_LOG")"
+    osb_verdict=$(osb_result "$OSB_LOG")
+    case "$osb_verdict" in
+        *"RESULT PASS "*" fail=0 skip=0") pass "self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+        *) fail "self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+    esac
+    osb_monitor "screendump $OSB_W/uefi.ppm"
+    osb_type "write uefi.txt from uefi"
+    osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
+    assert_eq "a file is saved and the machine starts again" "0" "$?"
+    osb_type "cat uefi.txt"
+    osb_wait '^\[TERM\] from uefi$'
+    assert_eq "the file is still there after the reboot" "0" "$?"
+    osb_stop
+    assert_eq "the desktop is drawn at 1024x768" "drawn" \
+        "$(osb_screen "$OSB_W/uefi.ppm")"
+
+    wait
+    assert_contains "without a screen it says so" \
+        "[BOOT] FATAL: the firmware has no graphics output" "$(cat "$OSB_W/uefi-blind.log")"
+    assert_contains "and the firmware goes on" "BdsDxe: failed to start" "$(cat "$OSB_W/uefi-blind.log")"
+fi
 
 # === The test itself ========================================================
 section "OMG-OS: a broken kernel is caught"

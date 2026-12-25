@@ -10,7 +10,10 @@
 #      4 GiB identity paging -> 64-bit Long Mode @ 0x7E00).
 #   3. Formats a 15 MiB OMGFS 2 filesystem (omgfs.omg) at LBA 2048..32767 with
 #      starter OMG scripts and documentation.
-#   4. Writes both a raw 16 MiB disk image (<prefix>.img) and a Microsoft Fixed
+#   4. Compiles the UEFI loader (efi/loader.omg), packs it with the same kernel
+#      into a PE file, and puts that in a FAT16 partition at LBA 32768..40959, so
+#      that one disk starts on both kinds of machine.
+#   5. Writes both a raw 20 MiB disk image (<prefix>.img) and a Microsoft Fixed
 #      VHD image (<prefix>.vhd) ready for VirtualBox or QEMU.
 #
 # Usage:
@@ -25,8 +28,8 @@ import "omgfs.omg" as fs
 # === Disk & Boot Layout Constants ==========================================
 
 alloc SECTOR_SIZE := 512
-alloc TOTAL_SECTORS := 32_768
-alloc DISK_BYTES := TOTAL_SECTORS * SECTOR_SIZE      # 16,777,216 (16 MiB)
+alloc TOTAL_SECTORS := 40_960
+alloc DISK_BYTES := TOTAL_SECTORS * SECTOR_SIZE      # 20,971,520 (20 MiB)
 
 alloc STAGE1_LBA := 0
 alloc STAGE2_LBA := 1
@@ -37,7 +40,10 @@ alloc KERNEL_LOAD_ADDR := 0x0010_0000
 alloc KERNEL_MAX_MEM := 0x0030_0000                  # 3 MiB (stays below PMM_BITMAP_ADDR 0x400000)
 
 alloc FS_LBA_START := 2048
-alloc FS_SECTORS := TOTAL_SECTORS - FS_LBA_START     # 30,720 (15 MiB)
+alloc FS_SECTORS := 30_720                           # 15 MiB
+
+alloc ESP_LBA_START := FS_LBA_START + FS_SECTORS     # 32,768: what UEFI starts from
+alloc ESP_SECTORS := TOTAL_SECTORS - ESP_LBA_START   # 8,192 (4 MiB)
 
 alloc BOOT_INFO_ADDR := 0x6000
 alloc BOOT_MAGIC_LO := 0x474D_4F21                   # "!OMG"
@@ -100,6 +106,15 @@ proc put_ascii(buf, off, s) {
     alloc n := length(bs)
     if n > 0 {
         bytes_copy(bs, 0, buf, off, n)
+    }
+    return none
+}
+
+proc put_bytes(buf, off, xs) {
+    alloc i := 0
+    for b in xs {
+        buf[off + i] := b
+        i += 1
     }
     return none
 }
@@ -369,6 +384,11 @@ proc build_stage1() {
     sector[453] := 0x20                     # CHS end cyl 32
     put_le32(sector, 454, FS_LBA_START)     # starting LBA = 2048
     put_le32(sector, 458, FS_SECTORS)       # sector count = 30720
+
+    # Entry #2: the EFI system partition. Its CHS fields say "see the LBA".
+    put_bytes(sector, 462, [0x00, 0xFE, 0xFF, 0xFF, 0xEF, 0xFE, 0xFF, 0xFF])
+    put_le32(sector, 470, ESP_LBA_START)
+    put_le32(sector, 474, ESP_SECTORS)
 
     # Standard MBR boot signature.
     sector[510] := 0x55
@@ -1133,6 +1153,328 @@ proc build_stage2(kernel_file_size, kernel_bss_size) {
         pm32_off: a.labels["pm32_entry"],
         lm64_off: a.labels["lm64_entry"],
     }
+}
+
+# === UEFI: BOOTX64.EFI =====================================================
+#
+# A PE file with four sections, laid out the same in the file and in memory:
+# start-up code and loader, the loader's data, the kernel, and an empty
+# relocation table, which says that the file may be loaded anywhere.
+
+alloc EFI_PAGE := 4096
+alloc EFI_LOADER_RVA := 2 * EFI_PAGE    # after the headers and build_efi_stub
+
+# The first page of code: how the firmware's call becomes a call of efi_main in
+# efi/loader.omg, and the way from there to the kernel.
+proc build_efi_stub(kernel_rva, kernel_size, kernel_bss) {
+    alloc a := asm_new(EFI_PAGE)
+
+    # rcx = ImageHandle, rdx = SystemTable. The loader ends by leaving UEFI or by
+    # calling its Exit(), so nothing has to be saved.
+    em_bytes(a, [
+        0x48, 0x83, 0xE4, 0xF0,                     # and rsp, -16
+        0x48, 0x81, 0xEC, 0x00, 0x02, 0x00, 0x00,   # sub rsp, 512 (EF_SCRATCH)
+        0x48, 0x8D, 0x05,                           # lea rax, [rip + info]
+    ])
+    em_rel32(a, "info")
+    em_bytes(a, [
+        0x50,                                       # push rax
+        0x0F, 0x20, 0xE0,                           # mov rax, cr4
+        0x50,                                       # push rax
+        0x52,                                       # push rdx
+        0x51,                                       # push rcx
+        0xE8,                                       # call the loader
+    ])
+    em_u32(a, EFI_LOADER_RVA - (EFI_PAGE + length(a.buf) + 4))
+
+    # jump(rcx = what to copy, rdx = page tables to do it with). The firmware is
+    # gone. Copying may overwrite its page tables, its GDT and its stack, so use
+    # none of them.
+    em_align(a, 16)
+    em_label(a, "jump")
+    em_bytes(a, [
+        0xFA,                                       # cli
+        0xFC,                                       # cld
+        0x0F, 0x22, 0xDA,                           # mov cr3, rdx
+        0x48, 0x89, 0xCB,                           # mov rbx, rcx
+    ])
+    em_label(a, "copy")
+    em_bytes(a, [
+        0x48, 0x8B, 0x3B,                           # mov rdi, [rbx]
+        0x48, 0x8B, 0x73, 0x08,                     # mov rsi, [rbx + 8]
+        0x48, 0x8B, 0x4B, 0x10,                     # mov rcx, [rbx + 16]
+        0x48, 0x83, 0xC3, 0x18,                     # add rbx, 24
+        0x48, 0x85, 0xC9,                           # test rcx, rcx
+        0x74,                                       # jz copied
+    ])
+    em_rel8(a, "copied")
+    em_bytes(a, [0xF3, 0xA4, 0xEB])                 # rep movsb; jmp copy
+    em_rel8(a, "copy")
+
+    # The control registers as the BIOS boot loader leaves them. CR4 first: what
+    # the firmware switched on there may depend on CR0.WP.
+    em_label(a, "copied")
+    em_bytes(a, [
+        0xB8, 0x20, 0x06, 0x00, 0x00,               # mov eax, 0x620 (PAE|OSFXSR|OSXMMEXCPT)
+        0x0F, 0x22, 0xE0,                           # mov cr4, rax
+        0xB8, 0x13, 0x00, 0x00, 0x80,               # mov eax, 0x80000013 (PG|ET|MP|PE)
+        0x0F, 0x22, 0xC0,                           # mov cr0, rax
+    ])
+
+    # Interrupts come from the old controller, the 8259. A BIOS lets them through
+    # the processor's own controller, the local APIC; UEFI need not have. Clear
+    # its task priority, stop its timer, and pass on what LINT0 and LINT1 bring:
+    # "ExtINT" and NMI. It can be reached through memory or, in x2APIC mode, only
+    # through model-specific registers.
+    em_bytes(a, [
+        0xB9, 0x1B, 0x00, 0x00, 0x00,               # mov ecx, 0x1B (IA32_APIC_BASE)
+        0x0F, 0x32,                                 # rdmsr
+        0xA9, 0x00, 0x08, 0x00, 0x00,               # test eax, 1 << 11 (switched on)
+        0x74,                                       # jz apic_done
+    ])
+    em_rel8(a, "apic_done")
+    em_bytes(a, [
+        0x89, 0xC5,                                 # mov ebp, eax
+        0x81, 0xE5, 0x00, 0xF0, 0xFF, 0xFF,         # and ebp, 0xFFFFF000
+        0xA9, 0x00, 0x04, 0x00, 0x00,               # test eax, 1 << 10 (x2APIC)
+        0x48, 0x8D, 0x35,                           # lea rsi, [rip + apic_regs]
+    ])
+    em_rel32(a, "apic_regs")
+    em_bytes(a, [0x75])                             # jnz x2apic
+    em_rel8(a, "x2apic")
+    em_label(a, "xapic")
+    em_bytes(a, [
+        0xAD,                                       # lodsd (register number)
+        0x85, 0xC0,                                 # test eax, eax
+        0x74,                                       # jz apic_done
+    ])
+    em_rel8(a, "apic_done")
+    em_bytes(a, [
+        0x89, 0xC1,                                 # mov ecx, eax
+        0xC1, 0xE1, 0x04,                           # shl ecx, 4
+        0xAD,                                       # lodsd (value)
+        0x89, 0x44, 0x0D, 0x00,                     # mov [rbp + rcx], eax
+        0xEB,                                       # jmp xapic
+    ])
+    em_rel8(a, "xapic")
+    em_label(a, "x2apic")
+    em_bytes(a, [
+        0xAD,                                       # lodsd
+        0x85, 0xC0,                                 # test eax, eax
+        0x74,                                       # jz apic_done
+    ])
+    em_rel8(a, "apic_done")
+    em_bytes(a, [
+        0x8D, 0x88, 0x00, 0x08, 0x00, 0x00,         # lea ecx, [rax + 0x800]
+        0xAD,                                       # lodsd
+        0x31, 0xD2,                                 # xor edx, edx
+        0x0F, 0x30,                                 # wrmsr
+        0xEB,                                       # jmp x2apic
+    ])
+    em_rel8(a, "x2apic")
+    em_label(a, "apic_done")
+
+    # The kernel's page tables, GDT and stack, and its first instruction.
+    em_bytes(a, [
+        0xB8, 0x00, 0x00, 0x02, 0x00,               # mov eax, 0x20000
+        0x0F, 0x22, 0xD8,                           # mov cr3, rax
+        0x0F, 0x01, 0x14, 0x25,                     # lgdt [0x28030]
+    ])
+    em_u32(a, 0x0002_8030)
+    em_bytes(a, [
+        0x66, 0xB8, 0x10, 0x00,                     # mov ax, 0x10
+        0x8E, 0xD8,                                 # mov ds, ax
+        0x8E, 0xC0,                                 # mov es, ax
+        0x8E, 0xE0,                                 # mov fs, ax
+        0x8E, 0xE8,                                 # mov gs, ax
+        0x8E, 0xD0,                                 # mov ss, ax
+        0xBC, 0x00, 0xD0, 0x09, 0x00,               # mov esp, 0x9D000 (K_STACK_TOP)
+        0x31, 0xED,                                 # xor ebp, ebp
+        0x6A, 0x00,                                 # push 0 (no return address)
+        0x6A, 0x08,                                 # push 8 (code segment)
+        0x68,                                       # push KERNEL_LOAD_ADDR
+    ])
+    em_u32(a, KERNEL_LOAD_ADDR)
+    em_bytes(a, [0x48, 0xCB])                       # retfq
+
+    # Pairs of register number and value.
+    em_align(a, 4)
+    em_label(a, "apic_regs")
+    for r in [
+        [0x0F, 0x12F],                              # on; stray interrupts to vector 47
+        [0x32, 0x0001_0000],                        # timer: masked
+        [0x35, 0x0700],                             # LINT0: ExtINT
+        [0x36, 0x0400],                             # LINT1: NMI
+        [0x08, 0],                                  # task priority: take everything
+    ] {
+        em_u32(a, r[0])
+        em_u32(a, r[1])
+    }
+    em_u32(a, 0)
+
+    # The table that efi/loader.omg reads through EF_INFO.
+    em_align(a, 8)
+    em_label(a, "info")
+    for v in [
+        EFI_PAGE + a.labels["info"],
+        kernel_rva,
+        kernel_size,
+        kernel_bss,
+        EFI_PAGE + a.labels["jump"],
+        FS_LBA_START,
+        FS_SECTORS,
+    ] {
+        em_u32(a, v)
+        em_u32(a, 0)
+    }
+    alloc code := em_fixup(a)
+    if length(code) > EFI_PAGE {
+        panic(f"efi stub overflow: {length(code)} bytes")
+    }
+    return code
+}
+
+proc page_up(n) {
+    return ((n + EFI_PAGE - 1) // EFI_PAGE) * EFI_PAGE
+}
+
+proc build_efi_file(loader, kernel) {
+    alloc data_rva := EFI_LOADER_RVA + loader.data_off
+    alloc kernel_rva := data_rva + page_up(loader.data_size + loader.bss_size)
+    alloc reloc_rva := kernel_rva + page_up(length(kernel.bytes))
+    alloc total := reloc_rva + EFI_PAGE
+    alloc f := bytes_repeat(0, total)
+
+    put_ascii(f, 0, "MZ")
+    put_le32(f, 0x3C, 0x80)                 # where the PE header is
+    put_ascii(f, 0x80, "PE")
+    put_le16(f, 0x84, 0x8664)               # x86-64
+    put_le16(f, 0x86, 4)                    # sections
+    put_le16(f, 0x94, 240)                  # size of the optional header
+    put_le16(f, 0x96, 0x0022)               # executable, addresses above 2 GiB are fine
+    alloc h := 0x98
+    put_le16(f, h, 0x020B)                  # PE32+
+    put_le32(f, h + 4, data_rva - EFI_PAGE) # size of code
+    put_le32(f, h + 8, total - data_rva)    # size of data
+    put_le32(f, h + 16, EFI_PAGE)           # entry point
+    put_le32(f, h + 20, EFI_PAGE)           # start of code
+    put_le32(f, h + 32, EFI_PAGE)           # alignment in memory
+    put_le32(f, h + 36, EFI_PAGE)           # ... and in the file
+    put_le16(f, h + 48, 2)                  # subsystem version
+    put_le32(f, h + 56, total)
+    put_le32(f, h + 60, EFI_PAGE)           # size of the headers
+    put_le16(f, h + 68, 10)                 # subsystem: EFI application
+    put_le16(f, h + 70, 0x0160)             # load anywhere, no-execute is fine
+    put_le32(f, h + 108, 16)                # data directories
+    put_le32(f, h + 112 + 5 * 8, reloc_rva)
+    put_le32(f, h + 112 + 5 * 8 + 4, 12)
+
+    alloc s := h + 240
+    for sec in [
+        [".text", EFI_PAGE, data_rva, 0x6000_0020],         # code, read, execute
+        [".data", data_rva, kernel_rva, 0xC000_0040],       # data, read, write
+        [".kernel", kernel_rva, reloc_rva, 0x4000_0040],    # data, read
+        [".reloc", reloc_rva, total, 0x4200_0040],          # data, read, discardable
+    ] {
+        put_ascii(f, s, sec[0])
+        put_le32(f, s + 8, sec[2] - sec[1])
+        put_le32(f, s + 12, sec[1])
+        put_le32(f, s + 16, sec[2] - sec[1])
+        put_le32(f, s + 20, sec[1])
+        put_le32(f, s + 36, sec[3])
+        s += 40
+    }
+
+    alloc stub := build_efi_stub(kernel_rva, length(kernel.bytes), kernel.bss_size)
+    bytes_copy(stub, 0, f, EFI_PAGE, length(stub))
+    bytes_copy(loader.bytes, 0, f, EFI_LOADER_RVA, length(loader.bytes))
+    bytes_copy(kernel.bytes, 0, f, kernel_rva, length(kernel.bytes))
+    # One block of relocations with two entries of the kind that means nothing.
+    put_le32(f, reloc_rva, EFI_PAGE)
+    put_le32(f, reloc_rva + 4, 12)
+    return f
+}
+
+# === UEFI: the FAT16 Partition =============================================
+
+alloc FAT_ROOT_ENTRIES := 512
+alloc FAT_SECTORS := 32                 # one copy of the table
+alloc FAT_DATE := 0x5C21                # 2026-01-01, so that builds are the same
+
+proc fat_entry(img, at, name, attributes, cluster, size) {
+    put_ascii(img, at, name)
+    img[at + 11] := attributes
+    put_le16(img, at + 16, FAT_DATE)
+    put_le16(img, at + 18, FAT_DATE)
+    put_le16(img, at + 24, FAT_DATE)
+    put_le16(img, at + 26, cluster)
+    put_le32(img, at + 28, size)
+    return none
+}
+
+# Write a FAT16 file system with \EFI\BOOT\BOOTX64.EFI in it. Clusters are one
+# sector: with 8,095 of them this is FAT16, and not FAT12 or FAT32.
+proc format_esp(img, efi) {
+    alloc base := ESP_LBA_START * SECTOR_SIZE
+    put_bytes(img, base, [0xEB, 0x3C, 0x90])
+    put_ascii(img, base + 3, "OMG-OS  ")
+    put_le16(img, base + 11, SECTOR_SIZE)
+    img[base + 13] := 1                     # sectors in a cluster
+    put_le16(img, base + 14, 1)             # sectors before the first table
+    img[base + 16] := 2                     # tables
+    put_le16(img, base + 17, FAT_ROOT_ENTRIES)
+    put_le16(img, base + 19, ESP_SECTORS)
+    img[base + 21] := 0xF8                  # a hard disk
+    put_le16(img, base + 22, FAT_SECTORS)
+    put_le16(img, base + 24, 63)            # sectors in a track
+    put_le16(img, base + 26, 16)            # heads
+    put_le32(img, base + 28, ESP_LBA_START)
+    img[base + 36] := 0x80
+    img[base + 38] := 0x29                  # the next three are there
+    put_le32(img, base + 39, 0x4F4D_4721)   # serial number
+    put_ascii(img, base + 43, "OMG-OS     ")
+    put_ascii(img, base + 54, "FAT16   ")
+    img[base + 510] := 0x55
+    img[base + 511] := 0xAA
+
+    alloc root := base + (1 + 2 * FAT_SECTORS) * SECTOR_SIZE
+    alloc data := root + FAT_ROOT_ENTRIES * 32
+    alloc clusters := (length(efi) + SECTOR_SIZE - 1) // SECTOR_SIZE
+    alloc room := (base + ESP_SECTORS * SECTOR_SIZE - data) // SECTOR_SIZE
+    if clusters + 2 > room {
+        exit_with_error(f"build_os: BOOTX64.EFI ({length(efi)} B) does not fit into its partition")
+    }
+
+    # Clusters 2 and 3 are the two directories, the file follows.
+    alloc copy := 0
+    loop copy < 2 {
+        alloc fat := base + (1 + copy * FAT_SECTORS) * SECTOR_SIZE
+        put_le16(img, fat, 0xFFF8)
+        put_le16(img, fat + 2, 0xFFFF)
+        put_le16(img, fat + 4, 0xFFFF)
+        put_le16(img, fat + 6, 0xFFFF)
+        alloc c := 0
+        loop c < clusters {
+            alloc next := 4 + c + 1
+            if c == clusters - 1 {
+                next := 0xFFFF
+            }
+            put_le16(img, fat + (4 + c) * 2, next)
+            c += 1
+        }
+        copy += 1
+    }
+    fat_entry(img, root, "OMG-OS     ", 0x08, 0, 0)
+    fat_entry(img, root + 32, "EFI        ", 0x10, 2, 0)
+    fat_entry(img, data, ".          ", 0x10, 2, 0)
+    fat_entry(img, data + 32, "..         ", 0x10, 0, 0)
+    fat_entry(img, data + 64, "BOOT       ", 0x10, 3, 0)
+    alloc boot := data + SECTOR_SIZE
+    fat_entry(img, boot, ".          ", 0x10, 3, 0)
+    fat_entry(img, boot + 32, "..         ", 0x10, 2, 0)
+    fat_entry(img, boot + 64, "BOOTX64 EFI", 0x20, 4, length(efi))
+    bytes_copy(efi, 0, img, data + 2 * SECTOR_SIZE, length(efi))
+    return none
 }
 
 # === Files on the Disk =====================================================
@@ -1923,6 +2265,22 @@ proc main() {
     }
     alloc volume := fill_omgfs(img, files)
 
+    # The builder runs from source, where the loader is next to it, and as a built
+    # program, which may be anywhere.
+    alloc uefi := "none: tools/os/efi/loader.omg was not found, the image starts from a BIOS only"
+    for path in [f"{base_dir}/efi/loader.omg", "tools/os/efi/loader.omg"] {
+        if file_exists(path) {
+            alloc loader := compile_kernel([path], "<efi loader>", "efi_main", "")
+            alloc efi := build_efi_file(loader, kernel)
+            format_esp(img, efi)
+            uefi := f"LBA {ESP_LBA_START}..{TOTAL_SECTORS - 1} (FAT16, BOOTX64.EFI {length(efi)} B)"
+            break
+        }
+    }
+    if uefi[:4] == "none" {
+        put_bytes(img, 462, bytes_repeat(0, 16))        # no partition either
+    }
+
     alloc vhd_footer := build_vhd_footer(DISK_BYTES, kbytes)
     alloc img_path := f"{out_prefix}.img"
     alloc vhd_path := f"{out_prefix}.vhd"
@@ -1957,7 +2315,8 @@ proc main() {
     emit f"  Kernel entry: {kernel.entry_name} | ISR: {isr_desc} @ 0x{hex(KERNEL_LOAD_ADDR)}"
     emit f"  Kernel sizes: code={kernel.code_size} B, data={kernel.data_size} B, image={kfile_size} B ({ksectors} sectors), bss={kbss_size} B"
     emit f"  Bootloader:   stage1=512 B (MBR), stage2={stage2.used}/{STAGE2_SECTORS * SECTOR_SIZE} B (pm32=+0x{hex(stage2.pm32_off)}, lm64=+0x{hex(stage2.lm64_off)})"
-    emit f"  OMGFS 2:      LBA {FS_LBA_START}..{TOTAL_SECTORS - 1} ({FS_SECTORS} sectors, {length(files)} files, {fs.free_blocks(volume) * 4} KiB free)"
+    emit f"  OMGFS 2:      LBA {FS_LBA_START}..{ESP_LBA_START - 1} ({FS_SECTORS} sectors, {length(files)} files, {fs.free_blocks(volume) * 4} KiB free)"
+    emit f"  UEFI:         {uefi}"
     emit f"  Outputs:      {img_path} ({DISK_BYTES} B), {vhd_path} ({DISK_BYTES + SECTOR_SIZE} B)"
     return none
 }
