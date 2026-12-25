@@ -105,7 +105,8 @@ alloc TK_CALLED         := 656             # 1: has had its connection, or is ca
 alloc TK_SEG_FLAGGED    := 664             # how many in the ring have a flag
 alloc TK_PARTS          := 672             # TCP_PARTS pairs of from, to, up to 928
                                            # and up to 960 it goes on in ip.omg
-alloc TK_MORE           := 960             # 1: the task is not done with what it has to send
+alloc TK_MORE           := 960             # 1: the task is not done with what it has to send, 2: and
+                                           # it may take a while
 alloc TK_HEARD          := 1016            # the tick when the other side was last heard
 alloc TK_KEEP_ASKED     := 1024            # how often it was asked since whether it is there
 alloc TK_KEEP_IDLE      := 1032            # seconds of silence before it is asked,
@@ -114,6 +115,13 @@ alloc TK_KEEP_COUNT     := 1048            # and how many get no answer before w
 alloc TK_CALLS          := 1304            # listening: the queue of those to be accepted,
 alloc TK_CALLERS        := 1328            # and of those that have not answered yet
 alloc TK_COOKIES        := 1352            # until when a cookie may come back (tcp_cookie.omg)
+alloc TK_CORK           := 1360            # 1: the program says when a part of a segment goes out
+alloc TK_HOLD_AT        := 1368            # but no later than at this tick
+alloc TK_PUSH           := 1376            # up to here nothing waits for more
+alloc TK_SHORT          := 1384            # the end of the last part of a segment that went out
+alloc TK_QUICK          := 1392            # how many segments get an acknowledgement at once
+alloc TK_TALKS          := 1400            # 1: we answer at once, and that acknowledges too
+alloc TK_DATA_AT        := 1408            # the tick when data came last
 
 alloc TCP_PARTS         := 16
 
@@ -149,6 +157,8 @@ alloc TCP_RTO_MAX       := 6000
 alloc TCP_TRIES_SYN     := 5
 alloc TCP_TRIES         := 12
 alloc TCP_ACK_DELAY     := 4
+alloc TCP_HOLD          := 20              # so long a program can hold back part of a segment
+alloc TCP_QUICK         := 16
 alloc TCP_TIME_WAIT     := 6000
 alloc TCP_BACKLOG_MAX   := 4096
 alloc TCP_CALLERS_LEAST := 16              # so many callers are always remembered
@@ -594,6 +604,9 @@ proc tcp_send_new(sk, n, push, last) {
         seg_add(sk, nxt, n, again)
         tk_set(sk, TK_PRR_OUT, tk(sk, TK_PRR_OUT) + n)
         tk_set(sk, TK_PROBE_AT, 0)
+        tk_set(sk, TK_HOLD_AT, 0)
+        if n < tk(sk, TK_MSS) { tk_set(sk, TK_SHORT, seq_add(nxt, n)) }
+        if pit_ticks - tk(sk, TK_DATA_AT) < TCP_ACK_DELAY { tk_set(sk, TK_TALKS, 1) }
     }
     nxt := seq_add(nxt, n + last)
     tk_set(sk, TK_SND_NXT, nxt)
@@ -608,6 +621,30 @@ proc tcp_send_new(sk, n, push, last) {
         tcp_start_timer(sk)
     }
     return 1
+}
+
+# Whether a part of a segment, which would end at `end`, waits for more data. That is so
+# while another part is on its way (RFC 896; that whole segments do not count is from
+# Minshall), unless the program asked for speed. And it is so when the program has said
+# that more is about to come, but then not for long.
+proc tcp_holds(sk, end) {
+    if seq_diff(tk(sk, TK_PUSH), end) >= 0 or seq_diff(tk(sk, TK_SND_MAX), tk(sk, TK_SND_NXT)) > 0 {
+        return 0                            # wanted at once, or on its way for the second time
+    }
+    if tk(sk, TK_MORE) != 0 or tk(sk, TK_CORK) != 0 {
+        if (tk(sk, TK_MORE) != 1 or tk(sk, TK_CORK) != 0) and tk(sk, TK_HOLD_AT) == 0 {
+            tcp_at(sk, TK_HOLD_AT, pit_ticks + TCP_HOLD)
+        }
+        return 1
+    }
+    return tk(sk, TK_NODELAY) == 0 and seq_diff(tk(sk, TK_SHORT), tk(sk, TK_SND_UNA)) > 0
+}
+
+# What the program has given us so far waits no longer.
+proc tcp_push(sk) {
+    tk_set(sk, TK_HOLD_AT, 0)
+    tk_set(sk, TK_PUSH, seq_add(tk(sk, TK_SND_UNA), tk(sk, TK_TX_LEN)))
+    return tcp_output(sk)
 }
 
 # Send what is due.
@@ -635,11 +672,8 @@ proc tcp_output(sk) {
                 if n == 0 or tk(sk, TK_SEG_COUNT) == SEG_MAX {
                     break
                 }
-                # A part of a segment waits while others are on their way (RFC
-                # 896), unless it is all there is and the task asked for speed.
-                # And when more is about to come, there is no need to hurry.
                 if last == 0 and n < mss and n < __lsr(tk(sk, TK_SND_WND_MAX), 1) {
-                    if n < left or (sent > 0 and tk(sk, TK_NODELAY) == 0) or tk(sk, TK_MORE) != 0 {
+                    if n < left or tcp_holds(sk, seq_add(nxt, n)) {
                         break
                     }
                 }
@@ -651,7 +685,7 @@ proc tcp_output(sk) {
         }
         # Data, but a window with no room for it and nothing on its way that
         # would bring news: ask from time to time (tcp_on_timer).
-        if tk(sk, TK_TX_LEN) > 0 and tk(sk, TK_RTX_AT) == 0 {
+        if tk(sk, TK_TX_LEN) > 0 and tk(sk, TK_RTX_AT) == 0 and tk(sk, TK_HOLD_AT) == 0 {
             tcp_start_timer(sk)
         }
         tcp_plan_probe(sk)
@@ -790,6 +824,7 @@ proc tcp_look_again(sk) {
     alloc first := 0
     if tk(sk, TK_END_AT) != 0 { first := tk(sk, TK_END_AT) }
     if tk(sk, TK_ACK_AT) != 0 { first := tcp_sooner(first, tk(sk, TK_ACK_AT)) }
+    if tk(sk, TK_HOLD_AT) != 0 { first := tcp_sooner(first, tk(sk, TK_HOLD_AT)) }
     if tk(sk, TK_PROBE_AT) != 0 { first := tcp_sooner(first, tk(sk, TK_PROBE_AT)) }
     if tk(sk, TK_LOSS_AT) != 0 { first := tcp_sooner(first, tk(sk, TK_LOSS_AT)) }
     if tk(sk, TK_RTX_AT) != 0 {
@@ -847,6 +882,9 @@ proc tcp_on_clock(sk, now) {
     if tk(sk, TK_ACK_AT) != 0 and now >= tk(sk, TK_ACK_AT) {
         tk_set(sk, TK_ACK_NOW, 1)
         tcp_output(sk)
+    }
+    if tk(sk, TK_HOLD_AT) != 0 and now >= tk(sk, TK_HOLD_AT) {
+        tcp_push(sk)
     }
     if tk(sk, TK_PROBE_AT) != 0 and now >= tk(sk, TK_PROBE_AT) {
         tcp_probe(sk)
@@ -962,6 +1000,8 @@ proc tcp_on_ack(sk) {
         tcp_drop_buffer(sk, TK_TX_BUF)
     }
     una := sg_ack
+    if seq_diff(tk(sk, TK_SHORT), una) < 0 { tk_set(sk, TK_SHORT, una) }
+    if seq_diff(tk(sk, TK_PUSH), una) < 0 { tk_set(sk, TK_PUSH, una) }
     if seq_diff(tk(sk, TK_SND_NXT), una) < 0 {
         tk_set(sk, TK_SND_NXT, una)
     }
@@ -1102,10 +1142,19 @@ proc tcp_on_data(sk) {
         net_event_at(sk)
     }
 
-    # Acknowledge every second segment at once, a single one a little later,
-    # and anything unusual at once.
+    # Acknowledge every second segment at once, a single one a little later, and
+    # anything unusual at once. The first ones after a break get theirs at once too,
+    # because the other side sends more with each. But whoever answers what comes in
+    # needs no other acknowledgement.
     if sg_len > 0 {
+        if pit_ticks - tk(sk, TK_DATA_AT) > tk(sk, TK_RTO) {
+            tk_set(sk, TK_QUICK, min2(max2(__udiv(TCP_RX_SIZE, 2 * tk(sk, TK_MSS)), 2), TCP_QUICK))
+        }
+        tk_set(sk, TK_DATA_AT, pit_ticks)
         if off > 0 or gaps > 0 or len < sg_len or tk(sk, TK_ACK_AT) != 0 {
+            tk_set(sk, TK_ACK_NOW, 1)
+        } elif tk(sk, TK_QUICK) > 0 and tk(sk, TK_TALKS) == 0 {
+            tk_set(sk, TK_QUICK, tk(sk, TK_QUICK) - 1)
             tk_set(sk, TK_ACK_NOW, 1)
         } else {
             tcp_at(sk, TK_ACK_AT, pit_ticks + TCP_ACK_DELAY)
@@ -1200,6 +1249,9 @@ proc tcp_take_syn(sk) {
 proc tcp_open_established(sk) {
     tk_set(sk, TK_STATE, TS_ESTABLISHED)
     tk_set(sk, TK_FACK, tk(sk, TK_SND_UNA))
+    tk_set(sk, TK_SHORT, tk(sk, TK_SND_UNA))
+    tk_set(sk, TK_PUSH, tk(sk, TK_SND_UNA))
+    tk_set(sk, TK_DATA_AT, pit_ticks - TCP_RTO_MAX - 1)     # none yet
     tk_set(sk, TK_CWND, 10 * tk(sk, TK_MSS))
     tk_set(sk, TK_SSTHRESH, 1 << 30)
     tk_set(sk, TK_RTX_AT, 0)
@@ -1778,8 +1830,8 @@ proc stream_send(sk, data, len, ticks) {
     return stream_put(sk, data, len, ticks, 0)
 }
 
-# The same. With `more` other data will follow at once, so that a part of a segment
-# can wait for the rest (stream_no_more).
+# The same. With a `more` of 1 other data will follow at once, so that a part of a segment
+# can wait for the rest (stream_no_more). With 2 the program has said so (MSG_MORE).
 proc stream_put(sk, data, len, ticks, more) {
     alloc until := pit_ticks + ticks
     if len <= 0 {
@@ -1896,6 +1948,12 @@ proc stream_take(sk, buf, max, ticks, skip) {
             if have == r and tk(sk, TK_GAPS) == 0 {
                 tcp_drop_buffer(sk, TK_RX_BUF)
             }
+            # It has all been read, and so soon. Then an acknowledgement need not wait,
+            # unless an answer is likely to follow.
+            if have == r and tk(sk, TK_ACK_AT) != 0 and tk(sk, TK_TALKS) == 0 {
+                tk_set(sk, TK_ACK_NOW, 1)
+                tcp_output(sk)
+            }
             # Tell the other side when a good deal of room has come free.
             if st == TS_ESTABLISHED or st == TS_FIN_WAIT1 or st == TS_FIN_WAIT2 {
                 alloc told := seq_diff(tk(sk, TK_RCV_ADV), tk(sk, TK_RCV_NXT))
@@ -1988,11 +2046,34 @@ proc tcp_end_stream(sk) {
 proc stream_nodelay(sk, on) {
     net_acquire()
     tk_set(sk, TK_NODELAY, on)
-    if on != 0 {
-        tcp_output(sk)
+    if on != 0 { tcp_push(sk) }
+    return net_release()
+}
+
+# With `on`, only whole segments go out until it is turned off again, or TCP_HOLD is over.
+proc stream_cork(sk, on) {
+    net_acquire()
+    tk_set(sk, TK_CORK, on)
+    if on == 0 {
+        tk_set(sk, TK_MORE, 0)
+        if tk(sk, TK_NODELAY) != 0 { tcp_push(sk) } else { tcp_output(sk) }
     }
-    net_release()
-    return 0
+    return net_release()
+}
+
+# Acknowledge at once what comes in, or rather with the next answer. That is only how it
+# goes on from here: it changes again by what the program does.
+proc stream_quickack(sk, on) {
+    net_acquire()
+    tk_set(sk, TK_TALKS, on == 0)
+    if on != 0 {
+        tk_set(sk, TK_QUICK, max2(tk(sk, TK_QUICK), 1))
+        if tk(sk, TK_ACK_AT) != 0 {
+            tk_set(sk, TK_ACK_NOW, 1)
+            tcp_output(sk)
+        }
+    }
+    return net_release()
 }
 
 proc stream_shutdown(sk) {
