@@ -90,7 +90,7 @@ The same image also starts from UEFI. QEMU's UEFI firmware is the package `ovmf`
 
 #### Network cards
 
-The kernel drives four Intel gigabit cards. Each is tested in QEMU on every pull request; none has been tried on a real machine yet.
+The kernel drives four Intel gigabit cards and the virtio card that only virtual machines have. Each is tested in QEMU on every pull request; none has been tried on a real machine or with another hypervisor yet. If there are several, it uses the first one that starts.
 
 | Card | PCI id | Where it is found | QEMU option |
 | ---- | ------ | ----------------- | ----------- |
@@ -98,6 +98,7 @@ The kernel drives four Intel gigabit cards. Each is tested in QEMU on every pull
 | 82545EM | `8086:100F` | VMware, VirtualBox | `-nic user,model=e1000-82545em` |
 | 82544GC | `8086:100C` | | `-nic user,model=e1000-82544gc` |
 | 82574L | `8086:10D3` | Real boards, QEMU's default on `-M q35` | `-nic user,model=e1000e` |
+| Virtio | `1AF4:1000`, `1AF4:1041` | Virtual machines: KVM with libvirt or Proxmox, clouds, a choice in VirtualBox | `-nic user,model=virtio` |
 
 ### 4. Boot on Real x86-64 Hardware
 
@@ -157,6 +158,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/mount.omg`](kernel/mount.omg) | Partition tables (MBR with logical partitions, GPT), which volume is at which directory, and the task `sys/diskd`, which finishes the changes on FAT disks a second or so after the last one |
 | [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
+| [`tools/os/kernel/virtio.omg`](kernel/virtio.omg) | What all virtio devices have in common: their registers in both dialects (1.x and legacy), features, queues |
+| [`tools/os/kernel/virtio_net.omg`](kernel/virtio_net.omg) | Virtio network card, interrupt driven, 128 receive and 128 send buffers |
+| [`tools/os/kernel/card.omg`](kernel/card.omg) | The network card, whichever driver it has |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, UDP sockets, and packets to the machine itself. No multicast |
 | [`tools/os/kernel/icmp.omg`](kernel/icmp.omg) | ICMP: answers pings, reports closed ports, tells the socket whose packet did not arrive, and the sockets of `ping` and `traceroute` |

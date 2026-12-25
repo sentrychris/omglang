@@ -1,0 +1,395 @@
+# tools/os/kernel/virtio.omg
+#
+# Virtio: the devices that a virtual machine has because they are easy to emulate and
+# not because somebody ever built them. QEMU with KVM, Proxmox, libvirt, VirtualBox and
+# many cloud providers offer network cards and disks of this kind. This file is what all
+# of them have in common, after the "Virtual I/O Device (VIRTIO) Version 1.2" standard
+# of OASIS: finding the registers, agreeing on features, and queues. The network card is
+# in virtio_net.omg.
+#
+# A device can speak two dialects. The modern one (1.0 and later) says in its PCI
+# capabilities where in memory its registers are. The legacy one, from before the
+# standard, has them at I/O ports and rings with fixed places. A "transitional" device
+# speaks both, and then we take the modern one.
+#
+# A queue is three arrays in memory that both sides can see. The descriptors say where
+# buffers are. We put the number of a descriptor into the "available" ring, and the
+# device puts it into the "used" ring when it is done with it. What a driver lends to a
+# device is a pair of descriptors: first the header that the kind of device wants, then
+# the data. Legacy devices may insist on that split.
+
+alloc VIRTIO_VENDOR     := 0x1AF4
+alloc PCI_CAP_VENDOR    := 0x09            # "ask whoever made it"
+
+# Which registers a capability is about.
+alloc VC_COMMON         := 1
+alloc VC_NOTIFY         := 2
+alloc VC_ISR            := 3
+alloc VC_DEVICE         := 4
+
+# The common registers of a modern device.
+alloc VR_OFFER_WORD     := 0x00            # which 32 of the features it offers are at 04
+alloc VR_OFFER          := 0x04
+alloc VR_TAKE_WORD      := 0x08            # and which 32 of those we take are at 0C
+alloc VR_TAKE           := 0x0C
+alloc VR_STATUS         := 0x14            # u8
+alloc VR_QUEUE          := 0x16            # u16: the queue that the ones below are about
+alloc VR_QUEUE_SIZE     := 0x18            # u16
+alloc VR_QUEUE_ON       := 0x1C            # u16
+alloc VR_QUEUE_BELL     := 0x1E            # u16: where to say that something is in it
+alloc VR_QUEUE_DESC     := 0x20            # u64
+alloc VR_QUEUE_AVAIL    := 0x28            # u64
+alloc VR_QUEUE_USED     := 0x30            # u64
+
+# The ports of a legacy device.
+alloc VP_OFFER          := 0
+alloc VP_TAKE           := 4
+alloc VP_QUEUE_PAGE     := 8
+alloc VP_QUEUE_SIZE     := 12              # u16
+alloc VP_QUEUE          := 14              # u16
+alloc VP_BELL           := 16              # u16
+alloc VP_STATUS         := 18              # u8
+alloc VP_ISR            := 19              # u8
+alloc VP_DEVICE         := 20
+
+# How far the driver is.
+alloc VS_SEEN           := 1
+alloc VS_DRIVER         := 2
+alloc VS_RUNS           := 4
+alloc VS_AGREED         := 8
+
+alloc VIRTIO_MODERN     := 1 << 32         # a feature that every modern device offers
+
+# One device.
+alloc VD_ENT            := 0
+alloc VD_COMMON         := 8               # its registers, or 0: it is a legacy one
+alloc VD_PORT           := 16              # and then it is here
+alloc VD_BELLS          := 24
+alloc VD_BELL_STEP      := 32
+alloc VD_ISR            := 40
+alloc VD_DEVICE         := 48              # the registers of this kind of device
+alloc VD_FEATURES       := 56              # agreed on
+alloc VD_SIZE           := 64
+
+# One queue.
+alloc VQ_DEV            := 0
+alloc VQ_INDEX          := 8
+alloc VQ_COUNT          := 16              # descriptors, a power of 2
+alloc VQ_DESC           := 24
+alloc VQ_AVAIL          := 32
+alloc VQ_USED           := 40
+alloc VQ_BELL           := 48              # an address, or a port
+alloc VQ_NEXT           := 56              # how many we have ever put in,
+alloc VQ_SEEN           := 64              # and taken back
+alloc VQ_LEN            := 72              # how much the device wrote into the last one
+alloc VQ_SIZE           := 80
+
+alloc VQ_COUNT_MOST     := 4096
+
+# In a descriptor: u64 address, u32 length, u16 flags, u16 next.
+alloc VQ_DESC_MORE      := 1               # another one belongs to it
+alloc VQ_DESC_WRITE     := 2               # the device writes there
+
+# === The Device =============================================================
+
+proc virtio_status(dev) {
+    if __peek64(dev + VD_COMMON) == 0 {
+        return __inb(__peek64(dev + VD_PORT) + VP_STATUS)
+    }
+    return __peek8(__peek64(dev + VD_COMMON) + VR_STATUS)
+}
+
+proc virtio_say(dev, status) {
+    if __peek64(dev + VD_COMMON) == 0 {
+        __outb(__peek64(dev + VD_PORT) + VP_STATUS, status)
+        return 0
+    }
+    __poke8(__peek64(dev + VD_COMMON) + VR_STATUS, status)
+    return 0
+}
+
+# Where the capability at `at` points to, or 0.
+proc virtio_place(ent, at, least) {
+    alloc bar := __lsr(pci_ent_read32(ent, at + 4), 0) & 0xFF
+    alloc off := pci_ent_read32(ent, at + 8)
+    alloc len := pci_ent_read32(ent, at + 12)
+    if bar > 5 or len < least or off + len > PCI_BAR_MOST {
+        return 0
+    }
+    alloc regs := pci_bar(ent, bar)
+    if regs == 0 {
+        return 0
+    }
+    return regs + off
+}
+
+# Find the registers of a modern device. Returns whether they are all there.
+proc virtio_find_modern(dev, ent) {
+    if (pci_ent_read32(ent, PCI_REG_COMMAND) & PCI_HAS_CAPS) == 0 {
+        return 0
+    }
+    alloc at := pci_ent_read32(ent, PCI_REG_CAPS) & 0xFC
+    alloc looks := 48
+    loop at >= 0x40 and looks > 0 {
+        alloc word := pci_ent_read32(ent, at)
+        if (word & 0xFF) == PCI_CAP_VENDOR {
+            # There can be several of a kind. The first one that we can use counts.
+            alloc kind := __lsr(word, 24)
+            if kind == VC_COMMON and __peek64(dev + VD_COMMON) == 0 {
+                __poke64(dev + VD_COMMON, virtio_place(ent, at, 0x38))
+            }
+            if kind == VC_NOTIFY and __peek64(dev + VD_BELLS) == 0 {
+                __poke64(dev + VD_BELLS, virtio_place(ent, at, 2))
+                __poke64(dev + VD_BELL_STEP, pci_ent_read32(ent, at + 16))
+            }
+            if kind == VC_ISR and __peek64(dev + VD_ISR) == 0 {
+                __poke64(dev + VD_ISR, virtio_place(ent, at, 1))
+            }
+            if kind == VC_DEVICE and __peek64(dev + VD_DEVICE) == 0 {
+                __poke64(dev + VD_DEVICE, virtio_place(ent, at, 4))
+            }
+        }
+        at := __lsr(word, 8) & 0xFC
+        looks -= 1
+    }
+    return __peek64(dev + VD_COMMON) != 0 and __peek64(dev + VD_BELLS) != 0 and __peek64(dev + VD_ISR) != 0
+}
+
+# Take a device from whatever state it is in to where features can be agreed on. Needs
+# the timer. Returns what to give to the other procs here, or 0.
+proc virtio_open(ent) {
+    alloc dev := kcalloc(VD_SIZE)
+    if dev == 0 {
+        return 0
+    }
+    __poke64(dev + VD_ENT, ent)
+    pci_enable(ent)
+    if virtio_find_modern(dev, ent) == 0 {
+        __poke64(dev + VD_COMMON, 0)
+        alloc bar := pci_ent_read32(ent, PCI_REG_BAR0)
+        if (bar & 1) == 0 or (bar & 0xFFFC) == 0 {
+            kfree(dev)
+            return 0
+        }
+        __poke64(dev + VD_PORT, bar & 0xFFFC)
+    }
+    # Writing 0 resets it, and it says 0 when that is done.
+    virtio_say(dev, 0)
+    alloc until := pit_ticks + 100
+    loop virtio_status(dev) != 0 {
+        if pit_ticks >= until {
+            kfree(dev)
+            return 0
+        }
+        sched_sleep(1)
+    }
+    virtio_say(dev, VS_SEEN)
+    virtio_say(dev, VS_SEEN | VS_DRIVER)
+    return dev
+}
+
+# Of the features in `want`, take the ones that the device has. Returns 0 when it does
+# not want to work like that.
+proc virtio_agree(dev, want) {
+    alloc regs := __peek64(dev + VD_COMMON)
+    alloc port := __peek64(dev + VD_PORT)
+    if regs == 0 {
+        alloc have := __inl(port + VP_OFFER) & want & 0xFFFFFFFF
+        __outl(port + VP_TAKE, have)
+        __poke64(dev + VD_FEATURES, have)
+        return 1
+    }
+    __poke32(regs + VR_OFFER_WORD, 0)
+    alloc have := __peek32(regs + VR_OFFER)
+    __poke32(regs + VR_OFFER_WORD, 1)
+    have := (have | (__peek32(regs + VR_OFFER) << 32)) & (want | VIRTIO_MODERN)
+    if (have & VIRTIO_MODERN) == 0 {
+        return 0
+    }
+    __poke32(regs + VR_TAKE_WORD, 0)
+    __poke32(regs + VR_TAKE, have & 0xFFFFFFFF)
+    __poke32(regs + VR_TAKE_WORD, 1)
+    __poke32(regs + VR_TAKE, __lsr(have, 32))
+    __poke64(dev + VD_FEATURES, have)
+    virtio_say(dev, VS_SEEN | VS_DRIVER | VS_AGREED)
+    return (virtio_status(dev) & VS_AGREED) != 0
+}
+
+proc virtio_has(dev, feature) {
+    return (__peek64(dev + VD_FEATURES) & (1 << feature)) != 0
+}
+
+# All queues are there: it may begin.
+proc virtio_run(dev) {
+    return virtio_say(dev, virtio_status(dev) | VS_RUNS)
+}
+
+# Stop it for good. It must not touch our memory any more.
+proc virtio_stop(dev) {
+    virtio_say(dev, 0)
+    return 0
+}
+
+# Byte `off` of the registers that only this kind of device has.
+proc virtio_read8(dev, off) {
+    if __peek64(dev + VD_COMMON) == 0 {
+        return __inb(__peek64(dev + VD_PORT) + VP_DEVICE + off)
+    }
+    if __peek64(dev + VD_DEVICE) == 0 {
+        return 0
+    }
+    return __peek8(__peek64(dev + VD_DEVICE) + off)
+}
+
+# Whether it was this device that has interrupted. Asking quiets it.
+proc virtio_was_it(dev) {
+    if __peek64(dev + VD_COMMON) == 0 {
+        return __inb(__peek64(dev + VD_PORT) + VP_ISR) != 0
+    }
+    return __peek8(__peek64(dev + VD_ISR)) != 0
+}
+
+# === Queues =================================================================
+
+# Set up queue number `index` with `most` descriptors at the most. A legacy device does
+# not let us choose. Returns 0 when there is no such queue, or no memory.
+proc virtio_queue(dev, index, most) {
+    alloc regs := __peek64(dev + VD_COMMON)
+    alloc port := __peek64(dev + VD_PORT)
+    alloc count := 0
+    if regs != 0 {
+        __poke16(regs + VR_QUEUE, index)
+        count := __peek16(regs + VR_QUEUE_SIZE)
+        if count > most { count := most }
+    } else {
+        __outw(port + VP_QUEUE, index)
+        count := __inw(port + VP_QUEUE_SIZE)
+    }
+    if count < 2 or count > VQ_COUNT_MOST or (count & (count - 1)) != 0 {
+        return 0
+    }
+    # The places that a legacy device expects: the descriptors, the available ring right
+    # behind them, and the used ring at the start of the next page.
+    alloc avail := count * 16
+    alloc used := (avail + 6 + count * 2 + PAGE_SIZE - 1) & (0 - PAGE_SIZE)
+    alloc room := used + 6 + count * 8
+    alloc mem := dma_alloc(room)
+    alloc vq := kcalloc(VQ_SIZE)
+    if mem == 0 or vq == 0 {
+        dma_free(mem, room)
+        kfree(vq)
+        return 0
+    }
+    __poke64(vq + VQ_DEV, dev)
+    __poke64(vq + VQ_INDEX, index)
+    __poke64(vq + VQ_COUNT, count)
+    __poke64(vq + VQ_DESC, mem)
+    __poke64(vq + VQ_AVAIL, mem + avail)
+    __poke64(vq + VQ_USED, mem + used)
+    if regs != 0 {
+        __poke16(regs + VR_QUEUE_SIZE, count)
+        __poke64(vq + VQ_BELL, __peek64(dev + VD_BELLS) + __peek16(regs + VR_QUEUE_BELL) * __peek64(dev + VD_BELL_STEP))
+        # As two halves each, which every device has to understand.
+        alloc i := 0
+        loop i < 3 {
+            alloc phys := virt_to_phys(__peek64(vq + VQ_DESC + i * 8))
+            __poke32(regs + VR_QUEUE_DESC + i * 8, phys & 0xFFFFFFFF)
+            __poke32(regs + VR_QUEUE_DESC + i * 8 + 4, __lsr(phys, 32))
+            i += 1
+        }
+        __poke16(regs + VR_QUEUE_ON, 1)
+    } else {
+        __poke64(vq + VQ_BELL, port + VP_BELL)
+        __outl(port + VP_QUEUE_PAGE, __lsr(virt_to_phys(mem), 12))
+    }
+    return vq
+}
+
+# How many pairs of descriptors it has.
+proc vq_pairs(vq) {
+    return __lsr(__peek64(vq + VQ_COUNT), 1)
+}
+
+# Let pair n be this header and this data, for good. `write`: the device writes them.
+proc vq_pair(vq, n, header, header_len, data, len, write) {
+    alloc d := __peek64(vq + VQ_DESC) + n * 32
+    alloc flags := 0
+    if write { flags := VQ_DESC_WRITE }
+    __poke64(d, virt_to_phys(header))
+    __poke32(d + 8, header_len)
+    __poke16(d + 12, flags | VQ_DESC_MORE)
+    __poke16(d + 14, n * 2 + 1)
+    __poke64(d + 16, virt_to_phys(data))
+    __poke32(d + 24, len)
+    __poke16(d + 28, flags)
+    __poke16(d + 30, 0)
+    return 0
+}
+
+# How much data is in pair n.
+proc vq_pair_len(vq, n, len) {
+    __poke32(__peek64(vq + VQ_DESC) + n * 32 + 24, len)
+    return 0
+}
+
+# Lend pair n to the device. It learns of it with vq_ring.
+proc vq_put(vq, n) {
+    alloc i := __peek64(vq + VQ_NEXT)
+    __poke16(__peek64(vq + VQ_AVAIL) + 4 + (i & (__peek64(vq + VQ_COUNT) - 1)) * 2, n * 2)
+    __poke64(vq + VQ_NEXT, i + 1)
+    return 0
+}
+
+proc vq_ring(vq) {
+    __poke16(__peek64(vq + VQ_AVAIL) + 2, __peek64(vq + VQ_NEXT) & 0xFFFF)
+    # The device must see that before we see whether it wants to be told. Without the
+    # barrier the processor may do it the other way round, and nobody would act.
+    __mfence()
+    if (__peek16(__peek64(vq + VQ_USED)) & 1) != 0 {
+        return 0
+    }
+    alloc bell := __peek64(vq + VQ_BELL)
+    if __peek64(__peek64(vq + VQ_DEV) + VD_COMMON) == 0 {
+        __outw(bell, __peek64(vq + VQ_INDEX))
+    } else {
+        __poke16(bell, __peek64(vq + VQ_INDEX))
+    }
+    return 0
+}
+
+# The number of a pair that the device is done with, or -1. VQ_LEN is how many bytes it
+# wrote.
+proc vq_take(vq) {
+    alloc used := __peek64(vq + VQ_USED)
+    alloc i := __peek64(vq + VQ_SEEN)
+    loop __peek16(used + 2) != i & 0xFFFF {
+        alloc e := used + 4 + (i & (__peek64(vq + VQ_COUNT) - 1)) * 8
+        alloc n := __peek32(e)
+        i += 1
+        __poke64(vq + VQ_SEEN, i)
+        # Nonsense from the device must not lead us out of our memory.
+        if (n & 1) == 0 and n < __peek64(vq + VQ_COUNT) {
+            __poke64(vq + VQ_LEN, __peek32(e + 4))
+            return __lsr(n, 1)
+        }
+    }
+    return -1
+}
+
+# Whether something waits that vq_take has not given out yet.
+proc vq_has_news(vq) {
+    return __peek16(__peek64(vq + VQ_USED) + 2) != __peek64(vq + VQ_SEEN) & 0xFFFF
+}
+
+# Do not interrupt when something is used. The device may do it all the same.
+proc vq_be_quiet(vq) {
+    __poke16(__peek64(vq + VQ_AVAIL), 1)
+    return 0
+}
+
+# Interrupt again. Returns whether something came in between, which it does not tell.
+proc vq_be_loud(vq) {
+    __poke16(__peek64(vq + VQ_AVAIL), 0)
+    __mfence()
+    return vq_has_news(vq)
+}
