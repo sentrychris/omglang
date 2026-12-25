@@ -12,7 +12,11 @@ alloc PIPE_ENDS        := 40              # how many ends are open: with none it
 alloc PIPE_ERROR       := 48              # what a reader is told once, before the end
 alloc PIPE_NOTES       := 56              # what goes with these bytes, see rights.omg
 alloc PIPE_NUMBER      := 64              # as SK_NUMBER, for fstat and /proc/N/fd
-alloc PIPE_SIZE        := 72
+alloc PIPE_FILE        := 72              # the open file object of its name, or 0: fifo.omg
+alloc PIPE_NEXT        := 80              # the next one with a name
+alloc PIPE_READERS_EVER := 88             # how many have opened it to read, and to write
+alloc PIPE_WRITERS_EVER := 96
+alloc PIPE_SIZE        := 104
 
 alloc PIPE_MAX         := 65536           # a power of two, as on Linux
 alloc PIPE_PAGES       := 16
@@ -50,12 +54,34 @@ proc pipe_end(pipe) {
     return poll_wake_at(pipe)
 }
 
+proc fd_is_pipe(kind) {
+    return kind == FD_PIPE_READ or kind == FD_PIPE_WRITE or kind == FD_PIPE_BOTH
+}
+
+# Which kind of end somebody gets who opens it with these flags.
+proc pipe_kind(flags) {
+    alloc how := flags & O_ACCMODE
+    if how == O_RDONLY { return FD_PIPE_READ }
+    return how == O_WRONLY ? FD_PIPE_WRITE : FD_PIPE_BOTH
+}
+
+# With interrupts off: one more of those who read or write (`by` is 1), or one less (-1).
+proc pipe_count(pipe, kind, by) {
+    if kind != FD_PIPE_WRITE { pipe_count_at(pipe + PIPE_READERS, pipe + PIPE_READERS_EVER, by) }
+    if kind != FD_PIPE_READ { pipe_count_at(pipe + PIPE_WRITERS, pipe + PIPE_WRITERS_EVER, by) }
+    return 0
+}
+
+proc pipe_count_at(now, ever, by) {
+    __poke64(now, max2(__peek64(now) + by, 0))  # 0 already after pipe_end
+    if by > 0 { __poke64(ever, __peek64(ever) + 1) }
+    return 0
+}
+
 # One more open file for one of its ends, which somebody else has open now.
 proc pipe_more(pipe, kind) {
     alloc flags := hal_irq_save()
-    alloc at := pipe + PIPE_WRITERS
-    if kind == FD_PIPE_READ { at := pipe + PIPE_READERS }
-    __poke64(at, __peek64(at) + 1)
+    pipe_count(pipe, kind, 1)
     __poke64(pipe + PIPE_ENDS, __peek64(pipe + PIPE_ENDS) + 1)
     return hal_irq_restore(flags)
 }
@@ -63,16 +89,17 @@ proc pipe_more(pipe, kind) {
 # One of its ends was closed.
 proc pipe_close(pipe, kind) {
     alloc flags := hal_irq_save()
-    alloc at := pipe + PIPE_WRITERS
-    if kind == FD_PIPE_READ { at := pipe + PIPE_READERS }
-    __poke64(at, max2(__peek64(at) - 1, 0))     # 0 already after pipe_end
+    pipe_count(pipe, kind, -1)
     alloc left := __peek64(pipe + PIPE_ENDS) - 1
     __poke64(pipe + PIPE_ENDS, left)
     sched_wake(pipe)
     poll_wake_at(pipe)
+    alloc file := __peek64(pipe + PIPE_FILE)
+    if left == 0 and file != 0 { fifo_forget(pipe) }
     hal_irq_restore(flags)
     if left == 0 {
         pipe_drop(pipe)
+        if file != 0 { return of_put(file) }
     }
     return 0
 }
@@ -270,13 +297,20 @@ proc pipe_put(p, pipe, until, space, src, n, noisy, tag) {
 # In the bits of poll.
 proc pipe_poll(d) {
     alloc pipe := __peek64(d + FD_FILE)
+    alloc kind := __peek64(d + FD_KIND)
     alloc ready := 0
-    if __peek64(d + FD_KIND) == FD_PIPE_READ {
+    if kind != FD_PIPE_WRITE {
         if pipe_used(pipe) != 0 { ready := POLL_IN }
-        if __peek64(pipe + PIPE_WRITERS) == 0 { ready := ready | POLL_HANG_UP }
-        return ready
+        alloc ended := __peek64(pipe + PIPE_WRITERS) == 0
+        if ended and __peek64(pipe + PIPE_FILE) != 0 {
+            ended := __peek64(d + FD_POS) != __peek64(pipe + PIPE_WRITERS_EVER)     # fifo_open
+        }
+        if ended { ready := ready | POLL_HANG_UP }
+        if kind == FD_PIPE_READ {
+            return ready
+        }
     }
-    if PIPE_MAX - pipe_used(pipe) >= PIPE_ATOMIC { ready := POLL_OUT }
+    if PIPE_MAX - pipe_used(pipe) >= PIPE_ATOMIC { ready := ready | POLL_OUT }
     if __peek64(pipe + PIPE_READERS) == 0 { ready := ready | POLL_ERROR }
     return ready
 }
