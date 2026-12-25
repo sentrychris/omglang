@@ -55,6 +55,14 @@ colour = 3' ;;
         settings <<< 'theme = "dark"
 contrast = true
 sticky = true' ;;
+    # the desktop speaks another language: language CODE. Paint has a name
+    # in it, and writes down which one it is told to speak.
+    language)
+        printf '#!/bin/sh\necho "$OMG_LANGUAGE" > "%s/tongue"\nexec "%s/paint" Paint 200 150 CC8800 "%s/paint"\n' "$DIR" "$BIN" "$DIR" > "$DIR/tell"
+        chmod +x "$DIR/tell"
+        printf '[Desktop Entry]\nType=Application\nName=Paint\nName[de]=Malen\nName[ar]=رسم\nExec=%s/tell\n' "$DIR" > "$DIR/data/applications/paint.desktop"
+        settings <<< "language = \"$3\"
+pinned = [\"echo\"]" ;;
     german)
         settings <<< 'theme = "dark"
 scale = 2.0
