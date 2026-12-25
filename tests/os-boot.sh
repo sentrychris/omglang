@@ -1765,12 +1765,12 @@ osb_wait '^\[TERM\] Renamed' && osb_type "cd /" && osb_type "./tool" && osb_wait
 assert_eq "a program that is moved to another disk can be run there" "0" "$?"
 
 # Pulled out with nothing going on, a moment after the last change: then the disk
-# no longer says that it is in use.
+# no longer says that it is in use. It does not say so either before the change is there.
 osb_type "cd /media/MY_STICK"
 osb_type "mv /readme.txt readme.txt"
 osb_wait '^\[TERM\] Renamed' 2
 for ((osb_i = 0; osb_i < 40; osb_i++)); do
-    [ -z "$(osb_fsck "$osb_d/stick.img" 1 63)" ] && break
+    mdir -i "$osb_d/stick.img@@1M" ::readme.txt >/dev/null 2>&1 && [ -z "$(osb_fsck "$osb_d/stick.img" 1 63)" ] && break
     sleep 0.5
 done
 osb_monitor "device_del st1"
@@ -1808,7 +1808,10 @@ if exfat_tools; then
     osb_type "ufat mounts /media/Karte_1"
     osb_wait '^\[TERM\] /dev/sdc1 /media/Karte_1 exfat rw 0 0$'
     assert_eq "/proc/mounts calls it as Linux does" "0" "$?"
-    sleep 2
+    for ((osb_i = 0; osb_i < 40; osb_i++)); do      # until bit 1 of its flags is not set
+        sleep 0.5
+        [ "$(($(od -An -tu1 -j $((1048576 + 106)) -N 1 "$osb_d/card.img") & 2))" -eq 0 ] && break
+    done
     osb_monitor "device_del st4"
     osb_wait '^\[TERM\] /media/Karte_1 was pulled out$'
     "$osb_d/ufat" change "$osb_d/linux" >/dev/null
@@ -1836,8 +1839,8 @@ osb_type "cp /media/MY_STICK/big.bin /media/MY_STICK/copy.bin"
 osb_wait '^\[TERM\] .*copy.bin$'
 sleep 1
 osb_monitor "device_del st2"
-osb_wait '^\[TERM\] /media/MY_STICK/.*\.bin: '
-assert_eq "pulled out while a file is copied, that is an error" "0" "$?"
+osb_wait '^\[TERM\] /media/MY_STICK was pulled out before everything was on it$'
+assert_eq "pulled out while a file is copied, whoever is there hears of it" "0" "$?"
 osb_wait '^\[TERM\] /media/MY_STICK was pulled out' 2
 osb_wrong=$(osb_fsck "$osb_d/stick.img" 1 63 | grep -v '^ *$\|^Dirty bit is set\|^ Automatically removing dirty bit\|^Reclaimed .* unused cluster\|^Leaving filesystem unchanged\|^Free cluster summary\|^  Auto-correcting\|^There are differences between boot\|^This is mostly harmless\|^  65:01/00$\|^  Not automatically fixing this\|^FATs differ but appear to be intact\|^  Using first FAT')
 assert_eq "and at most room is lost by it" "" "$osb_wrong"

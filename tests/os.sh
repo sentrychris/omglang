@@ -717,13 +717,15 @@ fi
 section "OMG-OS: the filesystem"
 
 # kernel_files <test> [parts]: the kernel's own code for files, or these parts of it, with
-# tests/os/<test>.omg behind it, as the source of a Linux program.
+# tests/os/<test>.omg behind it, as the source of a Linux program. With all of it comes the
+# task that writes to the disk.
 kernel_files() {
     cat tests/raw/lib.omg
     sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    for file in ${2:-checksum fstree fsfree fsents fsdisk files fs fat exfat memfs mount}; do
+    for file in ${2:-writes checksum fstree fsfree fsents fsdisk files fs fat exfat memfs mount}; do
         cat "tools/os/kernel/$file.omg"
     done
+    [ -n "${2:-}" ] || cat tests/os/writer.omg
     cat tests/os/around.omg "tests/os/$1.omg"
 }
 

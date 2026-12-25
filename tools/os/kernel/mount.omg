@@ -539,6 +539,15 @@ proc mount_over(r, dir, path) {
 # Take out the volume whose topmost directory has this path, or that is on the
 # partition with this name. `how` is DROP_IDLE or DROP_NOW.
 proc mount_out(dir, path, how) {
+    if how == DROP_IDLE { mount_settle(mount_find(dir, path)) }
+    fs_enter()
+    alloc node := mount_find(dir, path)
+    if node >= 0 { node := mount_drop(node, how) }
+    fs_leave()
+    return node
+}
+
+proc mount_find(dir, path) {
     fs_enter()
     alloc node := -1
     alloc r := kcalloc(PA_SIZE)
@@ -547,7 +556,6 @@ proc mount_out(dir, path, how) {
     }
     kfree(r)
     if node < 0 { node := fs_find(dir, path) }
-    if node >= 0 { node := mount_drop(node, how) }
     fs_leave()
     return node
 }
@@ -612,6 +620,7 @@ alloc DROP_NOW         := 2               # what there is is written; who has a 
 
 # Take a volume out of the tree. Returns 0 or an error.
 proc mount_drop(node, how) {
+    if how == DROP_IDLE { mount_settle(node) }
     fs_enter()
     alloc k := node >> NODE_SHIFT
     alloc v := fs_vol_of(node)
@@ -625,6 +634,7 @@ proc mount_drop(node, how) {
             r := 0 - EBUSY
         } elif __peek64(v + V_DEAD) == 0 and __peek64(v + V_READONLY) == 0 {
             if __peek64(v + V_KIND) == VOL_FAT { r := fat_rest(v) } else { r := fs_settle(v) }
+            if vol_wait(v) == 0 and r == 0 { r := 0 - EIO }
         }
         if r != 0 and how == DROP_IDLE {
             fs_leave()
@@ -642,6 +652,9 @@ proc mount_drop(node, how) {
     }
     of_disown(v)
     __poke64(v + V_DEAD, 1)
+    alloc q := wq_of(__peek64(v + V_DISK))
+    if wq_has(q, v) != 0 { __poke64(v + V_LOST, 1) }    # for whoever still has a file open
+    wq_forget(q, v)
     proc_dir_gone(k)
     console_to_root(k)
     fs_unhold(__peek64(v + V_UP))
@@ -649,6 +662,17 @@ proc mount_drop(node, how) {
     fs_bury(v)
     fs_leave()
     return 0
+}
+
+# Write out what there is, without keeping everybody from the filesystem meanwhile. Then
+# there is not much left to do when the volume goes.
+proc mount_settle(node) {
+    fs_enter()
+    alloc v := fs_vol_of(node)
+    if v != 0 and node >> NODE_SHIFT != 0 {
+        if mount_busy(v, node >> NODE_SHIFT) == 0 and __peek64(v + V_DEAD) == 0 { fs_sync_volume(v) }
+    }
+    return fs_leave()
 }
 
 proc mount_busy(v, k) {
@@ -821,7 +845,7 @@ proc mount_tidy(say) {
 
 # Whether there are changes that are not on the disk.
 proc mount_unsaved(v) {
-    if __peek64(v + V_PENDING) != 0 {
+    if __peek64(v + V_PENDING) != 0 or __peek64(v + V_LOST) != 0 or wq_has(wq_of(__peek64(v + V_DISK)), v) != 0 {
         return 1
     }
     alloc f := of_first
@@ -859,6 +883,8 @@ proc mount_task() {
                 fs_enter()
                 if __peek64(fs_vols + i * 8) != v {
                     v := 0
+                } elif vol_is_full(v) != 0 {
+                    # Later: others wait for their turn too.
                 } elif __peek64(v + V_KIND) == VOL_OMGFS {
                     fs_settle_old(v)
                 } else {

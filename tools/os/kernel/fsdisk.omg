@@ -139,8 +139,8 @@ proc fs_commit(v) {
     return 0
 }
 
-# Make all changes so far permanent, together. Returns 0 or an error. After an
-# error all files are what they were the last time.
+# Make all changes so far permanent, together, and in the background: see vol_promise.
+# Returns 0 or an error. After an error all files are what they were the last time.
 proc fs_settle(v) {
     if __peek64(v + V_KIND) != VOL_OMGFS or __peek64(v + V_PENDING) == 0 {
         return 0
@@ -159,7 +159,6 @@ proc fs_settle(v) {
         fs_not_taken(v)
         return r
     }
-    t.refused := 0
     __poke64(v + V_PENDING, 0)
     __poke64(v + V_SERIAL, t.serial)
     return 0
@@ -174,28 +173,33 @@ proc fs_settle_old(v) {
     return fs_settle(v)
 }
 
-# The disk did not take a commit, and may have lost anything written since the last one:
-# also contents of files that are not in memory any more. So all of it is given up, and
-# everyone hears of it. It goes on from the last commit if the disk takes this: the state
-# that it was to have, and may have all the same, must not be there when its blocks are
+# The disk did not take a commit, and may have lost anything written since the last one that
+# is safe: also contents of files that are not in memory any more. So all of it is given up,
+# and everyone hears of it. It goes on from that one if the disk takes this: the state
+# that it was to have next, and may have all the same, must not be there when its blocks are
 # used for something else. If the next ones are not taken either, this ends.
 alloc REFUSED_MOST := 4
 
 proc fs_not_taken(v) {
     alloc t := Tree(__peek64(v + V_TREE))
-    t.refused += 1
     of_all_failed(v)
-    __poke64(v + V_MARK, -1)                    # what the disk has lost of it does not matter now
+    vol_wait(v)
+    vol_forget(v)
+    t.serial := __peek64(v + V_SAFE)
+    if t.serial != t.refused_at { t.refused := 0 }
+    t.refused_at := t.serial
+    t.refused += 1
     alloc page := __peek64(v + V_PAGE)
     __memset(page, 0, FS_BLOCK)
     if t.broken == 0 and t.refused < REFUSED_MOST and fs_block_write(v, 1 + ((t.serial + 1) & 1), 1, page) != 0 {
-        if fs_block_flush(v) != 0 {
+        if fs_block_flush(v, 0) != 0 and vol_wait(v) != 0 {
             if __peek64(v + V_RAM) == 0 and fs_quiet == 0 {
                 ser_puts("[FS] The disk has refused a write. What was changed in the last seconds is lost.\n")
             }
             return tree_go_back(t)
         }
     }
+    vol_forget(v)
     __poke64(v + V_READONLY, 1)
     # Not for the disk of the self-test, which is memory and refuses on purpose.
     if __peek64(v + V_RAM) == 0 and fs_quiet == 0 {
@@ -240,6 +244,7 @@ proc fs_tidy() {
         if v == 0 {
             continue
         }
+        if __peek64(v + V_LOST) != 0 { fs_has_lost(v) }
         if __peek64(v + V_KIND) != VOL_OMGFS {
             continue
         }
@@ -256,6 +261,20 @@ proc fs_tidy() {
         if t.count > nodes and t.in_memory == 0 { tree_trim(t, nodes) }
     }
     return 0
+}
+
+# Something that a volume has written did not get to the disk.
+proc fs_has_lost(v) {
+    if __peek64(v + V_DEAD) != 0 {
+        vol_forget(v)
+        return __poke64(v + V_LOST, 1)          # for mount_unsaved
+    }
+    if __peek64(v + V_KIND) == VOL_OMGFS {
+        return fs_not_taken(v)
+    }
+    fat_give_up(v, ": the disk does not take writes.")
+    vol_wait(v)
+    return vol_forget(v)
 }
 
 # Give back the memory of names, attributes and blocks of trees that nobody needs at the
@@ -303,6 +322,7 @@ proc fs_fall_back(v) {
     # Not the same blocks again: one of them may be what the disk does not take.
     t.hint := old.hint
     t.refused := old.refused
+    t.refused_at := old.refused_at
     tree_close(old)
     __poke64(v + V_TREE, t)
     __poke64(v + V_PENDING, 0)
@@ -376,6 +396,7 @@ proc fs_close_volume(v) {
     if v == 0 {
         return 0
     }
+    vol_forget(v)
     if __peek64(v + V_KIND) == VOL_FAT {
         return fat_close_volume(v)
     }
@@ -525,6 +546,7 @@ proc fs_open_newest(v) {
     }
     __poke64(v + V_REAP, 1)
     __poke64(v + V_SERIAL, t.serial)
+    __poke64(v + V_SAFE, t.serial)
     if (t.marks & STATE_CHECK) != 0 and fs_quiet == 0 {
         ser_puts("[FS] Something on this disk was damaged when it was used last. It should be checked.\n")
     }
@@ -704,6 +726,7 @@ proc fs_borrow(n) {
     alloc lba := 0
     if fs_got == n {
         lba := __peek64(fs_vol + V_LBA) + start * FS_BLOCK_SECTORS
+        vol_wait(fs_vol)                        # nobody still writes what was there before
     } elif start != 0 {
         loose_free(t, start, fs_got)
     }
