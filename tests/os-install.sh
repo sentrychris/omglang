@@ -158,10 +158,12 @@ fi
 osi_quit
 
 assert_contains "nothing is wrong with the new disk" "0 problems" "$("$OSI_W/image" check "$OSI_W/new.img" 2>&1)"
-assert_eq "nothing of Ada's is on it, nor a password" "bin -> /system/now/bin etc/ system/ usr -> /system/now/usr hostname localtime timezone" \
+assert_eq "nothing of Ada's is on it, nor a password" "bin -> /system/now/bin etc/ system/ usr -> /system/now/usr hostname localtime login/ timezone" \
     "$({ "$OSI_W/image" ls "$OSI_W/new.img"; "$OSI_W/image" ls "$OSI_W/new.img" /etc; } | sed 's/  .*//' | tr '\n' ' ' | sed 's/ $//')"
 "$OSI_W/image" get "$OSI_W/new.img" etc/hostname "$OSI_W/hostname" > /dev/null 2>&1
 assert_eq "the new computer has its name" "attic" "$(cat "$OSI_W/hostname" 2> /dev/null)"
+"$OSI_W/image" get "$OSI_W/new.img" etc/login/omg/desktop.toml "$OSI_W/look" > /dev/null 2>&1
+assert_eq "its login screen speaks the language of the installer, and that is all it was told" 'language = "en"' "$(cat "$OSI_W/look" 2> /dev/null)"
 
 if [ -n "$osi_ovmf" ]; then
     assert_contains "nothing is wrong with the one in the free space" "0 problems" "$("$OSI_W/image" check "$OSI_W/shared.img" 2>&1)"
