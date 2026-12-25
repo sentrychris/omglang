@@ -7,3 +7,4 @@ kept up to date; [STATUS.md](../../STATUS.md) is.
 | Date | Note |
 | ---- | ---- |
 | 2026-12-24 | [The first full audit](2026-12-24-audit.md): what was run, what it showed |
+| 2026-12-25 | [What a fine screen costs the desktop](2026-12-25-fine-screens.md): pictures in a second at 1920x1080 and 3840x2160 |

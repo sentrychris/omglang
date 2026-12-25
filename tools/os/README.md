@@ -438,7 +438,7 @@ Programs can start others: `subprocess`, `fork` and `pty_spawn` work as on Linux
 
 A program can take over the screen, which is how a window server can be an ordinary program:
 
-- `/dev/fb0` holds the pixels, row by row, four bytes each: blue, green, red and one that means nothing. `/sys/class/graphics/fb0/virtual_size` has the width and the height (`1024,768`), `stride` the bytes from one row to the next, `bits_per_pixel` is 32.
+- `/dev/fb0` holds the pixels, row by row, four bytes each: blue, green, red and one that means nothing. `/sys/class/graphics/fb0/virtual_size` has the width and the height (`1920,1080`; from a BIOS always `1024,768`), `stride` the bytes from one row to the next, `bits_per_pixel` is 32. `edid` is what the screen says about itself (128 bytes: its sizes in points and in centimetres), if the computer started from UEFI and the firmware hands that on; otherwise the file is not there.
 - `/dev/input/event0` is the keyboard and `/dev/input/event1` the mouse. Both give Linux's records of 24 bytes (`struct input_event`): keys by where they are on the keyboard, movements of the mouse, its buttons and its wheel. A tablet, or the mouse of a virtual machine, says where it is instead (`EV_ABS`, from 0 to 32767 across the screen and down). Every program that opens one gets all of them, and `poll` waits for them.
 - Who opens `/dev/fb0` for writing has the screen. The console then stops drawing and gets no more keys, until the last such file is closed; that also happens when the program ends or crashes. `Ctrl+Alt+Backspace` ends every program that has the screen.
 - `ioctl` and `mmap` do not work on these files.
