@@ -178,14 +178,24 @@ proc limits_copy(to, p) {
 
 # prlimit64: change a limit, and say what it was. Either may be left out.
 proc sys_prlimit(p, pid, what, unew, uold) {
+    # What is copied from and to the program can wait for its memory, and until then
+    # the other program can end and be gone: it is looked for in between.
+    alloc r := limits_take(p, what, unew)
+    if r < 0 { return r }
+    alloc flags := hal_irq_save()
     alloc q := __peek64(p + P_LEAD)
     pid := to_int(pid)
-    if pid != 0 and pid != prog_pid(p) {
-        q := proc_find(pid)
-        if q == 0 { return 0 - ESRCH }
-        if limits_may(p, q) == 0 { return 0 - EPERM }
+    if pid != 0 and pid != prog_pid(p) { q := proc_find(pid) }
+    if q == 0 {
+        r := 0 - ESRCH
+    } elif q != __peek64(p + P_LEAD) and limits_may(p, q) == 0 {
+        r := 0 - EPERM
+    } else {
+        r := limits_swap(p, q, what, unew)
     }
-    return limits_change(p, q, what, unew, uold)
+    hal_irq_restore(flags)
+    if r < 0 { return r }
+    return limits_give(p, uold)
 }
 
 # Whether p may look at and change those of q: all of q's users and groups are p's.
@@ -198,39 +208,61 @@ proc limits_may(p, q) {
     return __peek64(q + P_UID) == me and __peek64(q + P_EUID) == me and __peek64(q + P_SUID) == me and __peek64(q + P_GID) == my and __peek64(q + P_EGID) == my and __peek64(q + P_SGID) == my
 }
 
-proc limits_change(p, q, what, unew, uold) {
-    what := what & 0xFFFFFFFF
-    if what >= LIMIT_COUNT {
+# setrlimit and getrlimit: a program's own.
+proc limits_change(p, what, unew, uold) {
+    alloc r := limits_take(p, what, unew)
+    if r < 0 { return r }
+    alloc flags := hal_irq_save()
+    r := limits_swap(p, p, what, unew)
+    hal_irq_restore(flags)
+    if r < 0 { return r }
+    return limits_give(p, uold)
+}
+
+# The new pair, into the caller's buffer.
+proc limits_take(p, what, unew) {
+    if (what & 0xFFFFFFFF) >= LIMIT_COUNT {
         return 0 - EINVAL
     }
-    alloc space := __peek64(p + P_AS)
-    alloc buf := __peek64(p + P_BUF)
     if unew != 0 {
-        if copy_from_user(space, buf, unew, 16) == 0 {
+        if copy_from_user(__peek64(p + P_AS), __peek64(p + P_BUF), unew, 16) == 0 {
             return 0 - EFAULT
         }
     }
+    return 0
+}
+
+# Those of q become the ones in the caller's buffer if there are new ones, and what
+# they were comes behind them. Interrupts are off, so q stays what it is.
+proc limits_swap(p, q, what, unew) {
+    alloc buf := __peek64(p + P_BUF)
     alloc soft := __peek64(buf)
     alloc hard := __peek64(buf + 8)
+    what := what & 0xFFFFFFFF
     alloc at := limit_at(q, what)
     __poke64(buf + 16, __peek64(at))
     __poke64(buf + 24, __peek64(at + 8))
-    if unew != 0 {
-        if __ult(hard, soft) != 0 {
-            return 0 - EINVAL
-        }
-        if what == LIMIT_NOFILE and __ult(FILES_HARD, hard) != 0 {
-            return 0 - EPERM                    # the largest table there is
-        }
-        if __ult(__peek64(at + 8), hard) != 0 and user_is_root(p) == 0 {
-            return 0 - EPERM
-        }
-        __poke64(at, soft)
-        __poke64(at + 8, hard)
-        limits_apply(q)
+    if unew == 0 {
+        return 0
     }
+    if __ult(hard, soft) != 0 {
+        return 0 - EINVAL
+    }
+    if what == LIMIT_NOFILE and __ult(FILES_HARD, hard) != 0 {
+        return 0 - EPERM                        # the largest table there is
+    }
+    if __ult(__peek64(at + 8), hard) != 0 and user_is_root(p) == 0 {
+        return 0 - EPERM
+    }
+    __poke64(at, soft)
+    __poke64(at + 8, hard)
+    return limits_apply(q)
+}
+
+# The pair from before.
+proc limits_give(p, uold) {
     if uold != 0 {
-        if copy_to_user(space, uold, buf + 16, 16) == 0 {
+        if copy_to_user(__peek64(p + P_AS), uold, __peek64(p + P_BUF) + 16, 16) == 0 {
             return 0 - EFAULT
         }
     }
