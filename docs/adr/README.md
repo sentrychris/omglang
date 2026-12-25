@@ -1,0 +1,15 @@
+# Decision records
+
+One page for each decision that later work has to live with: what was
+decided, why, and what it costs. They are numbered and never deleted. A
+decision that changes gets a new page, and the old one says which page
+replaced it.
+
+| No. | Decision | State |
+| --- | -------- | ----- |
+| [1](0001-engineering-records.md) | Engineering records live in the repository | accepted |
+| [2](0002-programs-on-omg-os.md) | OMG OS runs the Linux executables that `omg` builds | accepted, not built yet |
+| [3](0003-one-writer-for-src-and-bin.md) | One thread at a time changes `src/` and `bin/` | accepted |
+
+To add one, copy the headings of a page here: *Context*, *Decision*,
+*Why not something else*, *Consequences*. Keep it to a page.

@@ -139,6 +139,7 @@ Suites, run as `tests/run.sh NAME...` (in this order when run whole):
 | `video` | H.264/AAC decoders against ffmpeg checksums; window and sound when Xvfb / PulseAudio exist |
 | `browser` | the web browser's parts, offline; the JavaScript engine against Node's output |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
+| `docs` | links, headings and template tags in the Markdown pages |
 | `parity` | compiler compiled vs interpreted, examples every way, self-rebuild twice |
 
 `tests/standalone.sh` (not in `run.sh`) checks the toolchain with no

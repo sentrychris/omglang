@@ -1,0 +1,9 @@
+# Engineering notes
+
+Dated notes from work on OMG and OMG OS: audits, investigations and
+measurements that explain why something is the way it is. They are not
+kept up to date; [STATUS.md](../../STATUS.md) is.
+
+| Date | Note |
+| ---- | ---- |
+| 2026-12-24 | [The first full audit](2026-12-24-audit.md): what was run, what it showed |

@@ -5,6 +5,28 @@ like). Read it before you change anything. The human manual is
 [`docs/`](docs/README.md); the pages written for you are in
 [`docs/agents/`](docs/agents/), listed at the bottom.
 
+## Starting work
+
+The project runs on its own: agents choose the work, do it, and carry on.
+Nobody has to approve a design or a plan.
+
+1. Read [`STATUS.md`](STATUS.md) for what works and how well, and
+   [`BACKLOG.md`](BACKLOG.md) for what to do next. Check open pull
+   requests: an item may be taken.
+2. Take the first open item in a lane that no other thread is in. The
+   lanes and their rules are at the top of the backlog.
+3. Build it, test it, and open a pull request. Say in its description
+   what changed for the records: a rating, a finished or new item, a
+   decision. Add a [decision record](docs/adr/README.md) when later work
+   has to live with your choice.
+4. Merge it once it is reviewed and CI is green, rebased on main. Then
+   take the next item.
+
+Never claim more than you tested. Ask a person only for what an agent
+cannot do: secrets, money, accounts, real hardware, and steps outside
+the repository that cannot be undone. When something blocks you, write it
+in the backlog and take another item.
+
 ## What OMG is
 
 OMG is a small, dynamically typed language made for fun and for
@@ -54,6 +76,7 @@ scripts/check-bin.sh                # is bin/ current for src/?
 tests/run.sh                        # every suite (several minutes)
 tests/run.sh conformance syntax     # chosen suites
 tests/standalone.sh                 # the toolchain with no compilers installed
+benchmarks/run.sh                   # speed and size, about 40 s
 ```
 
 On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
@@ -101,11 +124,14 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js` |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |
+| `std/` | The standard library, plain OMG. `build.sh` copies it to `bin/std/` |
 | `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh` |
 | `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
 | `examples/` | Small programs, `games/` (terminal games) |
 | `tools/` | Large programs in OMG: unix tools, HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
-| `docs/` | The human manual, numbered `01` to `11` |
+| `docs/` | The human manual, numbered `01` to `11`; `docs/adr/` decisions, `docs/engineering/` dated notes |
+| `benchmarks/` | Programs that measure, and results worth keeping |
+| `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
 | `rust/` | Frozen Rust runtime. Do not touch |
 | `vscode/` | VS Code extension (TypeScript) |
 | `web/` | Two pages that forward to the playground on the product site |
@@ -120,6 +146,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | understand the compiler, bytecode, VM, back ends and runtimes | [docs/agents/toolchain.md](docs/agents/toolchain.md) |
 | change the language or the toolchain, and test it | [docs/agents/changing-omg.md](docs/agents/changing-omg.md) |
 | work on the big programs in `tools/` | [docs/agents/big-programs.md](docs/agents/big-programs.md) |
+| know how the language and OMG OS fit together | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | know what is broken or differs between back ends | [docs/agents/known-issues.md](docs/agents/known-issues.md) |
 
 ## Delivering work
