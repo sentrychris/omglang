@@ -7,7 +7,8 @@
 #     corpus, whose answers are stated, and with it the standard library
 #   - damaged copies of real programs through the compiler, the back
 #     ends and the formatter
-#   - random programs every way, each held to the reference
+#   - random programs every way, each held to the reference, and with them
+#     programs that are nothing but loops over lists
 #   - the differences in tests/fuzz/known: a fixed one has to be deleted
 
 set -u
@@ -78,15 +79,19 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     fuzz_start damaged syntax tests/conformance/*.omg std/*.omg examples/*.omg \
         --seed 1 --count 1200 --slow 60000
     fuzz_start random programs --seed 1 --count 60 --ways "$FUZZ_WAYS"
+    fuzz_start loops programs --seed 1 --count 50 --loops 20 --ways "$FUZZ_WAYS"
     fuzz_result corpus "the reference gives the corpus's stated answers"
     if [ -n "$FUZZ_C" ]; then
         fuzz_start through_c programs --seed 1001 --count 12 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
+        fuzz_start loops_c programs --seed 1001 --count 8 --loops 20 --ways c --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
     fi
     fuzz_result damaged "damaged programs get a proper error, never a crash"
     fuzz_start known known --ways "$FUZZ_KNOWN" --cc "$FUZZ_CC" --libs "$FUZZ_LIBS"
     fuzz_result random "random programs: $FUZZ_WAYS agree with the reference"
+    fuzz_result loops "random loops over lists: $FUZZ_WAYS agree with the reference"
     if [ -n "$FUZZ_C" ]; then
         fuzz_result through_c "random programs through C, the same"
+        fuzz_result loops_c "random loops through C, the same"
     else
         echo "  (through C skipped: no C compiler installed)"
     fi
