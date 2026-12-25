@@ -18,6 +18,8 @@ requests have the rest.
   to boot.
 - A `docs` test suite: links, headings, and template tags that would
   stop the website from building.
+- `scripts/check-bin.sh`, and so CI, fails when `bin/std` is not a copy
+  of `std/`.
 
 ### Fixed
 
