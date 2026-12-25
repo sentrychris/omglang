@@ -177,6 +177,7 @@ looked at again for every redirect.
 | Cookies | Those of another site go along only if they say `SameSite=None; Secure`, or when the user follows a link there. A page cannot set one for a name that others share, such as `co.uk` or `github.io`. |
 | Without HTTPS | A page that came over HTTPS gets no scripts, style sheets and data without it, and its pictures are asked for over HTTPS. This computer itself is as good as HTTPS. |
 | Scripts and style sheets | They may come from anywhere, but have to be some: a picture is not run as a script, and with `X-Content-Type-Options: nosniff` the type has to be right. A style sheet has to be called `text/css`, but for old pages with sheets of their own origin. |
+| Its own rules | A page can come with rules that take away more (`Content-Security-Policy`, in a header or a `<meta>`): from where it has scripts, styles, pictures and data, whether what stands in it may run, where its forms lead. They are kept as in Chromium, with nonces, sums, `'strict-dynamic'`, `upgrade-insecure-requests` and the event `securitypolicyviolation`. `integrity` on scripts and style sheets is kept too. |
 | Other servers | Ports of servers that are not for the web, such as 25 for mail, are not asked. |
 
 Which names people share is known from the
@@ -189,9 +190,10 @@ compared: small letters, `xn--` for letters outside of ASCII, and
 `127.0.0.1` for `2130706433` and `0x7f.1`. A name that is not possible is
 no address.
 
-What is missing here: a page's own rules about what it may load
-(`Content-Security-Policy`) are not kept, and `integrity` on scripts is
-not looked at. The server of a picture that a style sheet asks for hears
+What is missing here: rules in a `<meta>` count for the whole page, also
+for what stands before it, and nothing is reported to servers
+(`report-to`). A page that its site shuts in with `sandbox` gets no
+scripts unless it says `allow-scripts allow-same-origin`. The server of a picture that a style sheet asks for hears
 of the page, and not of the sheet. A page from the web can still make the browser ask servers
 in the home network, though not read their answers.
 
@@ -659,7 +661,7 @@ not check it again.
 
 `tests/browser.sh` (run by `tests/run.sh browser`) builds
 `tests/browser/check.omg`, a program that exposes each part on the
-command line, and asks 118 things of it, of the browser and of the
+command line, and asks 120 things of it, of the browser and of the
 JavaScript engine. Nothing in it needs the network or a screen.
 
 - **Ciphers and hashes**: 116 vectors in `tests/browser/vectors.txt`,
@@ -704,11 +706,12 @@ JavaScript engine. Nothing in it needs the network or a screen.
   Python's `cryptography` package.
 - **Sites**: 191 rules about who owns a name and what a page may have
   (`tests/browser/rules.txt`), 151 series of visits that set cookies in
-  odd ways (`cookies.txt`), and a page that asks its own site and two
+  odd ways (`cookies.txt`), 180 lists of sources from which a page may
+  have pictures (`sources.txt`), and a page that asks its own site and two
   others for everything in some ninety ways (`pages/js/sites.html`). What
   its scripts get and what the servers hear are the same 226 lines as
   with Chromium. Another page goes back and loads itself again
-  (`pages/js/back.js`).
+  (`pages/js/back.js`), and one has rules of its own (`pages/js/csp.html`).
 - **Addresses, HTML, unpacking**: files of cases with the wanted
   answers beside them in `tests/browser/want/`.
 - **Pictures**: nine files covering the kinds of PNG, GIF and JPEG,
@@ -779,7 +782,12 @@ for about twenty; in those the browser keeps to the letter of the
 standard where Chromium does not, or Chromium asked twice. 1,960 series
 of visits with cookies, 20,000 addresses with odd hosts and 61,105 names
 of sites were compared too, the names with another program that reads
-the same list. What was done with scripts beyond the
+the same list. The rules that a page brings itself were compared on 700
+made-up pages, each with rules made up as well, and on 3,500 lists of
+sources: no difference was left. Of 136 pages with forms, `sandbox` and
+`upgrade-insecure-requests` 15 differ. This browser also asks over HTTPS
+where a server sends it on, says so to the script that asked, and runs no
+scripts where it cannot keep them shut in. What was done with scripts beyond the
 suite is under [What has been run](#what-has-been-run).
 
 ## What is not there

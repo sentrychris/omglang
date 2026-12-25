@@ -53,5 +53,7 @@ sites are tried with that.
 - The list ages. It should be made new before each release.
 - Everything that links `net.omg` carries the list, 180 KB: `fetch` on
   OMG OS too.
-- `Content-Security-Policy`, `integrity` and requests to the home network
-  are not covered.
+- A page's own rules (`Content-Security-Policy`) are in `csp.omg`, which
+  remembers those of the page on show. `net.fetch` asks them through `may`,
+  for each redirect as well.
+- Requests to the home network are not covered.

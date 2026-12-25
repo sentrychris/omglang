@@ -55,6 +55,7 @@ import "url.omg" as url
 import "io.omg" as io
 import "net.omg" as net
 import "site.omg" as site
+import "csp.omg" as csp
 import "cookies.omg" as cookies
 import "tls.omg" as tls
 import "../draw/image.omg" as image
@@ -464,7 +465,22 @@ proc index_forms(node, form, details) {
     return true
 }
 
-proc show_document(bytes, charset, address, policy) {
+proc hide_nonces(node) {
+    for k in node.kids {
+        if k.t == 1 {
+            csp.hide_nonce(k)
+            hide_nonces(k)
+        }
+    }
+}
+
+# Does the page on show get scripts? One that its site shuts in (`sandbox`)
+# without its own origin gets none, whatever else it says: here is no way to
+# run them as somebody else.
+proc may_script() { return scripting and not csp.without("allow-scripts") and not csp.without("allow-same-origin") }
+
+# `says` are the page's own rules, as its server sent them (see csp.omg).
+proc show_document(bytes, charset, address, policy, says) {
     alloc d := html.parse(html.to_utf8(bytes, charset))
     styled := false
     js_stale := false
@@ -477,12 +493,23 @@ proc show_document(bytes, charset, address, policy) {
     root := false
     page_url := address
     page_policy := policy
+    csp.begin(url.parse(address))
+    csp.add(says, false)
     base_url := url.without_frag(address)
     for m in html.find_all(d, "meta", []) {
         if has_key(m.attrs, "name") and has_key(m.attrs, "content") and u.lower(u.trim(m.attrs["name"])) == "referrer" {
             page_policy := site.policy(m.attrs["content"], page_policy)
         }
     }
+    # others can write into the body, so only what is in the head counts
+    for head in html.find_all(d, "head", [])[:1] {
+        for m in head.kids {
+            if m.t == 1 and m.tag == "meta" {
+                csp.add(csp.of_meta(m), true)
+            }
+        }
+    }
+    hide_nonces(d)
     forms := {}
     focus := false
     popup := false
@@ -492,7 +519,7 @@ proc show_document(bytes, charset, address, policy) {
     for b in html.find_all(d, "base", []) {
         if has_key(b.attrs, "href") {
             alloc bu := url.resolve(base_url, b.attrs["href"])
-            if bu != "" {
+            if bu != "" and csp.may_have("base", url.parse(bu), b, false) {
                 base_url := bu
             }
             break
@@ -522,7 +549,17 @@ alloc sheet_count := 0
 proc ask_for(kind, node) {
     alloc w := net.ask(kind, page_url)
     w.policy := page_policy
+    if kind != "page" or (node != false and node.tag == "form") {
+        w.may := proc(to, first) { return csp.may_have(kind == "page" ? "form" : kind, to, node, first) }
+    }
+    if csp.upgrades() {
+        w.upgrade := w.may == false ? "own" : "all"
+    }
+    w.nonce := kind == "style" ? csp.nonce_of(node) : ""
     if node != false {
+        if (kind == "script" or kind == "style") and has_key(node.attrs, "integrity") {
+            w.integrity := node.attrs["integrity"]
+        }
         if has_key(node.attrs, "rel") and "noreferrer" in u.words(u.lower(node.attrs["rel"])) {
             w.policy := "no-referrer"
         } elif has_key(node.attrs, "referrerpolicy") {
@@ -556,7 +593,7 @@ proc is_sheet(r) {
 
 # What is fetched in another way may have another outcome.
 proc sheet_key(where, w) {
-    return f"{w.mode} {w.credentials} {where}"
+    return f"{w.mode} {w.credentials} {w.integrity} {w.nonce} {where}"
 }
 
 # Fetch a style sheet, the sheets it imports first. `w` says how.
@@ -621,7 +658,7 @@ proc load_styles() {
     if has_key(doc, "quirks") and doc.quirks {
         css.add_quirks()
     }
-    if scripting {
+    if may_script() {
         # what a page says to browsers without scripts is not for this one
         css.add_sheet(string_bytes("noscript { display: none !important }"), 0, -1)
     }
@@ -646,7 +683,9 @@ proc load_styles() {
                 # (sheet.insertRule): its rules are the sheet now
                 text := u.join(node.rules, "\n")
             }
-            add_sheet(string_bytes(text), base_url, media, 0, false)
+            if may_style(node) {
+                add_sheet(string_bytes(text), base_url, media, 0, false)
+            }
         } else {
             alloc where := url.resolve(base_url, node.attrs["href"])
             if where != "" {
@@ -656,6 +695,16 @@ proc load_styles() {
     }
     css.set_base(base_url)
     return true
+}
+
+# Do the page's rules let this <style> count? They are asked once for each
+# text that it has.
+proc may_style(node) {
+    alloc text := html.text_of(node)
+    if not has_key(node, "judged") or node.judged[0] != text {
+        node.judged := [text, u.trim(text) == "" or csp.may_run("style", text, node)]
+    }
+    return node.judged[1]
 }
 
 proc collect_styles(node, out) {
@@ -706,7 +755,7 @@ proc picture_address(node) {
 # otherwise find out what the user has looked at.
 proc picture_key(where, w) {
     alloc who := site.is_web(w.page) ? site.origin(w.page) : url.without_frag(page_url)
-    return f"{who} {w.mode} {w.credentials} {where}"
+    return f"{who} {w.mode} {w.credentials} {w.upgrade} {csp.about("picture")} {where}"
 }
 
 # The picture at an address, or false. `w` says how it is asked for.
@@ -736,9 +785,21 @@ proc get_picture(where, w) {
     return im
 }
 
+# The <img> of a page, but for what it has for browsers without scripts.
+proc shown_pictures(node, out) {
+    for k in node.kids {
+        if k.t == 1 and k.tag == "img" {
+            append(out, k)
+        } elif k.t == 1 and (k.tag != "noscript" or not may_script()) {
+            shown_pictures(k, out)
+        }
+    }
+    return out
+}
+
 # Fetch the pictures of the page, showing them as they come.
 proc load_pictures() {
-    alloc nodes := html.find_all(doc, "img", [])
+    alloc nodes := shown_pictures(doc, [])
     alloc changed := false
     alloc last := time_ms()
     alloc count := 0
@@ -843,6 +904,7 @@ proc load(address, w, how, scroll_to) {
     alloc policy := site.USUAL
     loop true {
         alloc from := ""
+        alloc says := ""
         alloc p := url.parse(final)
         if p != false and p.scheme == "about" {
             if p.path == "blank" {
@@ -876,6 +938,9 @@ proc load(address, w, how, scroll_to) {
                     }
                     kind := u.lower(u.trim(ct))
                 }
+                if kind in ["text/html", "application/xhtml+xml", ""] and has_key(r.headers, "content-security-policy") {
+                    says := r.headers["content-security-policy"]
+                }
                 if u.starts_with(kind, "image/") {
                     alloc esc_final := net.html_escape(final)
                     bytes := string_bytes(f"<!DOCTYPE html><title>{esc_final}</title><body style=\"margin:0;background:#222;text-align:center\"><img src=\"{esc_final}\" style=\"max-width:100%\">")
@@ -894,7 +959,7 @@ proc load(address, w, how, scroll_to) {
             }
         }
         page_from := from
-        show_document(bytes, charset, final, policy)
+        show_document(bytes, charset, final, policy, says)
         # a page that only says "go there"
         alloc next := ""
         if refreshes < 5 {
@@ -939,7 +1004,7 @@ proc load(address, w, how, scroll_to) {
     }
     set_addr(final)
     addr_focus := false
-    if scripting and not halt and dom.wants_engine(doc) {
+    if may_script() and not halt and dom.wants_engine(doc) {
         js_boot(final)
     }
     reflow()
@@ -1188,6 +1253,14 @@ proc send_form(form, by) {
         return false
     }
     alloc w := ask_for("page", form)
+    alloc to := url.parse(action)
+    if to != false {
+        net.secured(w, to)
+    }
+    if csp.without("allow-forms") or (to != false and not csp.may_have("form", to, form, false)) {
+        set_status(f"Not sent: {net.NOT_ALLOWED}")
+        return false
+    }
     if method == "POST" {
         w.method := "POST"
         w.body := string_bytes(pairs)
@@ -1852,8 +1925,10 @@ proc mouse_up(x, y, button) {
 proc activate(node) {
     if node.tag == "a" and has_key(node.attrs, "href") and u.starts_with(u.lower(u.trim(node.attrs["href"])), "javascript:") {
         if js_on {
-            alloc code := u.trim(node.attrs["href"])
-            js_run(bytes_to_string(url.unescape_bytes(code[11:])))
+            alloc code := bytes_to_string(url.unescape_bytes(u.trim(node.attrs["href"])[11:]))
+            if csp.may_run("link", code, node) {
+                js_run(code)
+            }
         }
         return true
     }
@@ -2627,6 +2702,7 @@ proc main() {
         return 1
     }
     JS_HOST := js_host()
+    css.set_may_count(proc(text, node) { return csp.may_run("attribute", text, node) })
     if shot != "" or dump {
         headless := true
         if page_only {

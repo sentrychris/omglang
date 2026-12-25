@@ -1,0 +1,420 @@
+;;;omg
+
+# tools/browser/csp.omg
+#
+# What a site says about its own pages: from where they may have scripts,
+# pictures and the rest, and whether what is written into them may run
+# (Content-Security-Policy). A site that shows what its users write limits
+# with that what somebody can do who gets a script into it. The rules come
+# with the page, in a header or a <meta>, and only ever take away.
+#
+# This file holds the rules of the page on show. begin() and add() learn
+# them; may_have(), may_run() and the others answer, and note what was
+# refused for the page to hear of (refusals()).
+#
+# The standard is w3.org/TR/CSP3, and w3.org/TR/SRI for `integrity`.
+# Addresses are in parts, as url.parse() gives them.
+
+import "util.omg" as u
+import "url.omg" as url
+import "sha.omg" as sha
+
+alloc home := false                  # the page
+alloc rules := []                    # {directive: words, "": the whole text} for each policy
+alloc sent := false                  # did any of them come in a header?
+alloc refused := []                  # see refusals()
+
+# The directives that speak of each kind of thing. The first that a policy
+# has is the one that counts.
+alloc SPEAK_OF := {
+    script: ["script-src-elem", "script-src", "default-src"],
+    link: ["script-src-elem", "script-src", "default-src"],
+    handler: ["script-src-attr", "script-src", "default-src"],
+    eval: ["script-src", "default-src"],
+    style: ["style-src-elem", "style-src", "default-src"],
+    attribute: ["style-src-attr", "style-src", "default-src"],
+    picture: ["img-src", "default-src"],
+    data: ["connect-src", "default-src"],
+    form: ["form-action"],
+    base: ["base-uri"]
+}
+
+# Another page is on show, without any rules yet.
+proc begin(page) {
+    home := page
+    rules := []
+    sent := false
+    refused := []
+}
+
+# A word as it is compared: small letters, but for what a nonce, a hash or
+# a path has.
+proc plain(word) {
+    alloc end := length(word)
+    if u.starts_with(word, "'") {
+        alloc dash := u.find(word, "-")
+        if u.lower(word[:7]) == "'nonce-" or u.lower(word[:4]) == "'sha" and dash > 0 {
+            end := dash
+        }
+    } else {
+        alloc from := u.find(word, "://")
+        alloc slash := u.find(word[from < 0 ? 0 : from + 3:], "/")
+        if slash >= 0 {
+            end := slash + (from < 0 ? 0 : from + 3)
+        }
+    }
+    return u.lower(word[:end]) + word[end:]
+}
+
+# Is this a word with a nonce or a sum that is written as it should be?
+# Others mean nothing, and must not switch 'unsafe-inline' off.
+proc is_exact(word) {
+    alloc dash := u.find(word, "-")
+    if dash < 0 or not (word[:dash] in ["'nonce", "'sha256", "'sha384", "'sha512"]) or not u.ends_with(word, "'") {
+        return false
+    }
+    alloc end := length(word) - 1
+    alloc pads := 0
+    loop end > dash + 1 and pads < 2 and word[end - 1] == "=" {
+        end -= 1
+        pads += 1
+    }
+    for c in string_bytes(word[dash + 1:end]) {
+        if not (c in LETTERS) and c != 45 and c != 95 {
+            return false
+        }
+    }
+    return end > dash + 1
+}
+
+# Learn what a header or a <meta> (`written`) says.
+proc add(text, written) {
+    for one in u.split(text, ",") {
+        alloc rule := {}
+        for part in u.split(one, ";") {
+            alloc words := u.words(part)
+            if length(words) == 0 {
+                continue
+            }
+            alloc name := u.lower(words[0])
+            if not has_key(rule, name) and not (written and name in ["frame-ancestors", "report-uri", "sandbox"]) {
+                rule[name] := [plain(word) for word in words[1:]]
+            }
+        }
+        if length(dict_keys(rule)) > 0 {
+            rule[""] := u.trim(one)
+            sent := sent or not written
+            append(rules, rule)
+        }
+    }
+}
+
+# The rules in a <meta>, or "".
+proc of_meta(node) {
+    if not has_key(node.attrs, "http-equiv") or u.lower(u.trim(node.attrs["http-equiv"])) != "content-security-policy" {
+        return ""
+    }
+    return has_key(node.attrs, "content") ? node.attrs["content"] : ""
+}
+
+# --- what a list of sources means -----------------------------------------------------------
+
+proc scheme_fits(wanted, real) { return wanted == real or (wanted == "http" and real == "https") }
+
+proc port_of(p) { return p.port == 0 ? url.default_port(p.scheme) : p.port }
+
+# Does a word such as "https://*.example.com:8443/scripts/" stand for this
+# address? Once a server has sent us on, the path is not looked at: a page
+# could otherwise learn where that was.
+proc stands_for(word, to, moved) {
+    if word == "*" {
+        return to.scheme == "http" or to.scheme == "https" or (home != false and home.scheme == to.scheme)
+    }
+    if word == "'self'" {
+        if home != false and home.scheme == "file" {
+            return to.scheme == "file"
+        }
+        if home == false or home.host == "" or home.host != to.host {
+            return false
+        }
+        return home.scheme == to.scheme and home.port == to.port or to.scheme == "https" and home.scheme == "http" and (home.port == to.port or port_of(home) == port_of(to))
+    }
+    if u.starts_with(word, "'") {
+        return false
+    }
+    alloc rest := word
+    alloc scheme := ""
+    alloc at := u.find(word, "://")
+    if at > 0 {
+        scheme := word[:at]
+        rest := word[at + 3:]
+    } elif u.ends_with(word, ":") and not u.contains(word, ".") {
+        return scheme_fits(word[:length(word) - 1], to.scheme)
+    }
+    if scheme == "" and home != false {
+        scheme := home.scheme
+    }
+    if to.host == "" or not scheme_fits(scheme, to.scheme) {
+        return false
+    }
+    alloc path := ""
+    at := u.find(rest, "/")
+    if at >= 0 {
+        path := u.split(u.split(rest[at:], "?")[0], "#")[0]
+        rest := rest[:at]
+    }
+    alloc port := ""
+    at := u.find(rest, ":")
+    if at >= 0 {
+        port := rest[at + 1:]
+        rest := rest[:at]
+        if port == "" {
+            return false                 # not a word that means something
+        }
+    }
+    if u.starts_with(rest, "*.") {
+        if not u.ends_with(to.host, rest[1:]) {
+            return false
+        }
+    } elif rest != "*" and rest != to.host {
+        return false
+    }
+    if port == "" ? to.port != 0 : port != "*" and port != "" + port_of(to) and not (scheme != to.scheme and port == "80") {
+        return false
+    }
+    if scheme != to.scheme and port != "*" and port_of(to) != 443 {
+        return false                     # HTTPS for HTTP is as good, but on its usual port
+    }
+    if path == "" or moved {
+        return true
+    }
+    alloc wanted := bytes_to_string(url.unescape_bytes(path))
+    alloc real := bytes_to_string(url.unescape_bytes(to.path))
+    return u.ends_with(wanted, "/") ? u.starts_with(real, wanted) : real == wanted
+}
+
+alloc LETTERS := string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+proc base64(b) {
+    alloc out := to_bytes([])
+    alloc i := 0
+    alloc n := length(b)
+    loop i < n {
+        alloc three := (b[i] << 16) | ((i + 1 < n ? b[i + 1] : 0) << 8) | (i + 2 < n ? b[i + 2] : 0)
+        append(out, LETTERS[three >> 18])
+        append(out, LETTERS[(three >> 12) & 63])
+        append(out, i + 1 < n ? LETTERS[(three >> 6) & 63] : 61)
+        append(out, i + 2 < n ? LETTERS[three & 63] : 61)
+        i += 3
+    }
+    return bytes_to_string(out)
+}
+
+# A sum as base64() writes it: some write "-" and "_" for "+" and "/".
+proc usual(sum) { return u.replace(u.replace(sum, "-", "+"), "_", "/") }
+
+# Is the sum of this text among the words?
+proc has_sum(words, text) {
+    for alg in ["sha256", "sha384", "sha512"] {
+        alloc sums := [usual(word[8:length(word) - 1]) for word in words if u.starts_with(word, f"'{alg}-")]
+        if length(sums) > 0 and base64(sha.hash(alg, string_bytes(text))) in sums {
+            return true
+        }
+    }
+    return false
+}
+
+# Put the nonce of an element where neither a style sheet's selectors nor
+# getAttribute() find it. Somebody who can write into the page could
+# otherwise read it, and use it.
+proc hide_nonce(node) {
+    if sent and has_key(node.attrs, "nonce") and node.attrs["nonce"] != "" {
+        node.nonce := node.attrs["nonce"]
+        node.attrs["nonce"] := ""
+    }
+}
+
+# The nonce of an element, wherever it is, or "".
+proc plain_nonce(node) {
+    if has_key(node.attrs, "nonce") and node.attrs["nonce"] != "" {
+        return node.attrs["nonce"]
+    }
+    return has_key(node, "nonce") ? node.nonce : ""
+}
+
+# The same, as proof that the element is from the site itself. One that has
+# a tag in an attribute may be what is left of two, of which somebody has
+# written the first.
+proc nonce_of(node) {
+    if node == false or plain_nonce(node) == "" {
+        return ""
+    }
+    for name, value in node.attrs {
+        alloc all := u.lower(name + " " + value)
+        if u.contains(all, "<script") or u.contains(all, "<style") {
+            return ""
+        }
+    }
+    return plain_nonce(node)
+}
+
+proc has_nonce(words, node) {
+    alloc nonce := nonce_of(node)
+    return nonce != "" and f"'nonce-{nonce}'" in words
+}
+
+# --- questions ------------------------------------------------------------------------------
+
+# What a policy says about a kind of thing: words, or false for nothing.
+proc words_of(rule, kind) {
+    for name in SPEAK_OF[kind] {
+        if has_key(rule, name) {
+            return rule[name]
+        }
+    }
+    return false
+}
+
+# All that is said about a kind of thing, as text to compare.
+proc about(kind) {
+    alloc all := [words_of(rule, kind) for rule in rules]
+    return list_join([words == false ? "anything" : f"[{list_join(words, " ")}]" for words in all], ", ")
+}
+
+proc note(rule, kind, what, node) {
+    append(refused, {directive: SPEAK_OF[kind][0], what: what, policy: rule[""], node: node})
+}
+
+# What the page was refused since the last call: {directive, what: an
+# address, "inline" or "eval", policy: its text, node: the element whose
+# text it was, or false}.
+proc refusals() {
+    alloc out := refused
+    refused := []
+    return out
+}
+
+proc waiting() { return length(refused) > 0 }
+
+# May the page have what is at `to`? `kind` is as in net.ask(), or "form"
+# and "base" for where those lead. `node` is the element that wants it, or
+# false. `first` is the address the page asked for, false when that is `to`.
+proc may_have(kind, to, node, first) {
+    alloc good := true
+    for rule in rules {
+        alloc words := words_of(rule, kind)
+        if words == false or (kind in ["script", "style"] and has_nonce(words, node)) {
+            continue
+        }
+        if kind == "script" {
+            if node != false and has_key(node.attrs, "integrity") {
+                alloc sums := [word for word in u.words(node.attrs["integrity"]) if u.starts_with(word, "sha")]
+                alloc known := [sum for sum in sums if f"'{sum}'" in words]
+                if length(sums) > 0 and length(known) == length(sums) {
+                    continue
+                }
+            }
+            if "'strict-dynamic'" in words {
+                # what a trusted script brings is trusted, what stands in
+                # the page is not
+                if node != false and not has_key(node, "parsed") {
+                    continue
+                }
+                words := []
+            }
+        }
+        alloc fits := [word for word in words if stands_for(word, to, first != false)]
+        if length(fits) == 0 {
+            good := false
+            alloc from := first == false ? to : first
+            note(rule, kind, from.scheme == "http" or from.scheme == "https" ? url.without_frag(url.to_string(from)) : from.scheme, false)
+        }
+    }
+    return good
+}
+
+# May this run, or count, although it stands in the page itself? `kind` is
+# "script", "style", "handler" for onclick="...", "attribute" for
+# style="...", or "link" for javascript: addresses.
+proc may_run(kind, text, node) {
+    alloc good := true
+    for rule in rules {
+        alloc words := words_of(rule, kind)
+        if words == false {
+            continue
+        }
+        alloc exact := [word for word in words if is_exact(word)]
+        alloc strict := "'strict-dynamic'" in words and kind != "style" and kind != "attribute"
+        if "'unsafe-inline'" in words and length(exact) == 0 and not strict {
+            continue
+        }
+        if kind == "script" and strict and not has_key(node, "parsed") {
+            # made by a script that was trusted, as in may_have()
+            continue
+        }
+        alloc whole := kind == "script" or kind == "style"
+        if whole and has_nonce(words, node) or (whole or "'unsafe-hashes'" in words) and has_sum(words, text) {
+            continue
+        }
+        good := false
+        note(rule, kind, "inline", node)
+    }
+    return good
+}
+
+# May scripts make code from text (`eval`)?
+proc may_eval() {
+    alloc good := true
+    for rule in rules {
+        alloc words := words_of(rule, "eval")
+        if words != false and not ("'unsafe-eval'" in words) {
+            good := false
+            note(rule, "eval", "eval", false)
+        }
+    }
+    return good
+}
+
+# Does the site shut its page in, without this ("allow-scripts")?
+proc without(what) {
+    for rule in rules {
+        if has_key(rule, "sandbox") and not (what in rule["sandbox"]) {
+            return true
+        }
+    }
+    return false
+}
+
+# Is everything the page names to be had over HTTPS?
+proc upgrades() {
+    for rule in rules {
+        if has_key(rule, "upgrade-insecure-requests") {
+            return true
+        }
+    }
+    return false
+}
+
+# --- checksums ------------------------------------------------------------------------------
+
+# Is this what an `integrity` attribute promises? The best kind of sum in
+# it counts, and one of that kind has to be right.
+proc is_whole(data, promise) {
+    alloc best := ""
+    alloc sums := []
+    for word in u.words(promise) {
+        alloc dash := u.find(word, "-")
+        alloc alg := dash < 0 ? "" : u.lower(word[:dash])
+        if not (alg in ["sha256", "sha384", "sha512"]) {
+            continue
+        }
+        if alg > best {
+            best := alg
+            sums := []
+        }
+        if alg == best {
+            append(sums, usual(u.split(word[dash + 1:], "?")[0]))
+        }
+    }
+    return best == "" or base64(sha.hash(best, data)) in sums
+}
