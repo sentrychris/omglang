@@ -19,6 +19,12 @@ another way to answer its questions:
    not push it.
 5. It writes, and reads everything back.
 
+A disk that has OMG OS already can be **repaired** instead, when it does
+not start any more: "Repair the system on it…" on the first page. It gets
+the system that the computer runs now, beside its own, and keeps all files
+and settings ([how](../../os/install/README.md#repairing)). If they are
+encrypted, the password of the disk is asked for.
+
 The window runs as whoever is logged in and writes to no disk itself.
 `omg-install --talk` does that as root, after the password of somebody
 who may change the system. It compares the words again, and holds on to

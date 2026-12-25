@@ -27,7 +27,7 @@ What is copied is `/bin` and `/usr`, the directories that are the system's, and 
 
 ## Repairing
 
-`admin omg-install --repair`, on a computer that was started from a stick, makes a disk with OMG OS start again. It shows the disks, asks which one, and at last to type `repair sdb`. Then it puts the system of the stick on that disk, beside the one that is there, and writes again whatever is missing or damaged of the partition tables and the programs that start a disk. Everything in `/home` and `/etc` stays. For a disk with encrypted files it asks for the password first, and they stay encrypted.
+"Repair the system on it" in the [installer's window](../../apps/installer/README.md), or `admin omg-install --repair`, on a computer that was started from a stick, makes a disk with OMG OS start again. The command shows the disks, asks which one, and at last to type `repair sdb`. Then it puts the system of the stick on that disk, beside the one that is there, and writes again whatever is missing or damaged of the partition tables and the programs that start a disk. Everything in `/home` and `/etc` stays. For a disk with encrypted files it asks for the password first, and they stay encrypted.
 
 It refuses a disk whose files are damaged, because a repair would write to them, and one that something else has been put on since: other partitions, or another filesystem over its beginning. It cannot bring back files. The EFI partition is made anew unless it is exactly as the installer left it, so files that somebody else put there are lost.
 
