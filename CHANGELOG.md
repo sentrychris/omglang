@@ -58,6 +58,9 @@ requests have the rest.
 - 16 more: `bc`, `column`, `csplit`, `dd`, `ed`, `file`, `fmt`, `getconf`,
   `iconv`, `nohup`, `pathchk`, `pr`, `tput`, `uuencode`, `uudecode`, `who`.
   `kill` and `timeout` send every signal, and `date` sets the clock.
+- `make`, which reads makefiles as GNU make 4.3 does. Lua, bzip2, ncurses,
+  busybox and a small Linux kernel built with it are the same to the byte
+  ([what differs](tools/unix/README.md#make)).
 - Ctrl-Z, `fg`, `bg`, `jobs` and traps for every signal in
   [the command shell](tools/shell/README.md).
 - The key Print saves a picture of the screen, and with Alt one of the
