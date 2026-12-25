@@ -1,7 +1,8 @@
-# Writing Chinese, Japanese and Korean
+# Writing what has more signs than a keyboard
 
-These need thousands of signs, and a keyboard has a hundred keys. An input
-method turns what is typed into what is meant: `nihao` into 你好. The
+Chinese, Japanese and Korean need thousands of signs, Amharic hundreds, and
+the vowels of Vietnamese come in 72 forms. A keyboard has a hundred keys. An
+input method turns what is typed into what is meant: `nihao` into 你好. The
 [toolkit](../ui/README.md) brings the ones in this folder to every field
 of every program, the [terminal](../apps/term/README.md) and the
 [browser](../../docs/11-browser.md) to theirs. They run inside the program
@@ -9,7 +10,7 @@ that is typed into: nothing else hears the keys.
 
 ## Using them
 
-In the settings, page "Keyboard", choose Chinese, Japanese or Korean. The
+In the settings, page "Keyboard", choose one of these languages. The
 bar then shows which letters are on (ABC or 中, あ, 한); a click on that
 changes it, and so does the logo key with Space, or the key that keyboards
 of Korea and Japan have for it. With `omg-desktop --layout cn` the
@@ -18,6 +19,35 @@ password always gets plain letters.
 
 **Korean** (`kr`): the usual keyboard, Dubeolsik. Letters become syllables
 as they are typed, Backspace takes away one letter of a syllable.
+
+**Vietnamese**: Telex (`vn`), where letters stand for marks and tones, or
+VNI (`vn-vni`), where digits do.
+
+| | Telex | VNI |
+| --- | - | - |
+| â, ê, ô | the letter twice: `aa` | `6` |
+| ă | `aw` | `a8` |
+| ơ, ư | `ow`, `uw` or `w` alone | `o7`, `u7` |
+| đ | `dd` | `d9` |
+| á à ả ã ạ | `s f r x j` | `1 2 3 4 5` |
+| no tone | `z` | `0` |
+
+All of them may wait for the end of the word: `tieengs` and `tiengse` are both
+tiếng, and ươ needs its key once (`nuocws`). The same key once more takes it
+back and stands for itself (`hiss` is his). What cannot be a syllable stays
+as it was typed, so `window` and `text` need no change of the keyboard. The
+tone stands where most people put it: hòa, thúy.
+
+**Amharic and Tigrinya** (`et`): a consonant and a vowel, in the spelling that
+is called SERA: `selam` is ሰላም. After a consonant, `e u i a E o` are its first
+to fourth, fifth and seventh form, and without a vowel it is the sixth; `W`
+makes ቋ of `qW`. Capitals are other consonants (`H` ሐ, `T` ጠ, `C` ጨ, `S` ጸ, `N` ኘ),
+and so are some letters twice (`ss` ሠ, `hh` ኀ, `SS` ፀ); `'` between two keeps
+them apart. `:` is ፡, `::` and `.` are ።, `,` is ፣, `` `1 `` is ፩.
+
+**Tamil** (`in-ta99`): the keyboard Tamil99. One key for a vowel, alone or on a
+consonant, and the dot is put by itself where two consonants belong together.
+There is another keyboard for Tamil (`in-ta`, InScript) that needs no method.
 
 **Chinese** (`cn`): pinyin, in simplified characters. The likeliest text is
 on top of a list.
@@ -76,6 +106,13 @@ sound alike about once in eight characters; for single words the list has
 the rest. Pairs of words from the project open-gram made it three points
 better, but its licence would have applied to the file.
 
+Vietnamese has nothing to guess. All 6,631 words of the dictionary
+hunspell-vi were typed with their keys in three orders, in Telex and in VNI.
+They come out as they should, but for the place of the tone in 70 (hoà, where
+we write hòa), and for 16 at most that need other keys: `boong` is bông, and
+`booong` boong. The engine of UniKey, which most people there use, does the
+same with 98.6 % of 40,000 rows of random keys.
+
 Nobody who writes these languages every day has tried them yet.
 
 ## How it works
@@ -84,6 +121,8 @@ Nobody who writes these languages every day has tried them yet.
 | ---- | - |
 | [`methods.omg`](methods.omg) | What a method is, and which keyboard has which |
 | [`hangul.omg`](hangul.omg) | Korean: nothing to look up, only how letters go together |
+| [`vietnamese.omg`](vietnamese.omg) | Vietnamese: reads the keys of a word again after each, and knows what is a syllable |
+| [`ethiopic.omg`](ethiopic.omg), [`tamil.omg`](tamil.omg) | Tables of keys, and which of them go together |
 | [`pinyin.omg`](pinyin.omg) | Chinese: every way to cut the letters into syllables, and the cheapest row of words |
 | [`kana.omg`](kana.omg), [`romaji.omg`](romaji.omg) | Japanese: letters to syllables, the cheapest row of words, and its parts |
 | [`files.omg`](files.omg) | Finds the words, and keeps the user's own |
@@ -133,6 +172,8 @@ name there, a keyboard in `METHODS` in
   no Zhuyin, Cangjie or strokes.
 - Japanese is typed in Latin letters only, not in the kana that are
   printed on the keys, and Korean only on Dubeolsik, without Hanja.
+- Vietnamese has no switch for the other place of the tone (hoà), and a word
+  that is written already cannot be given a tone.
 - No guesses before a word is complete, and no words added by hand.
 - Characters have the shapes that are usual in China, also in Japanese
   texts: there is one font for all three.
