@@ -740,11 +740,15 @@ assert_contains "check counts it" "19 files, 6 directories, 1 links, " "$(image 
 assert_contains "it has no contents of its own" "is a link to ../../short.txt" "$(image get "$OS_W/files.img" some/where/link "$OS_W/link.txt")"
 assert_contains "and is not written over" "is a link to ../../short.txt" "$(image put "$OS_W/files.img" "$OS_W/short.txt" some/where/link)"
 assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_W/files.img" x short.txt)"
+image name "$OS_W/files.img" short.txt some/second.txt
+image rm "$OS_W/files.img" short.txt
+assert_contains "a file has two names, and stays when the first one goes" "second.txt  6" "$(image ls "$OS_W/files.img" some)"
+assert_contains "check counts it once" "16 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
+image rm "$OS_W/files.img" some/second.txt
 image rm "$OS_W/files.img" some/where/link
 image rm "$OS_W/files.img" some/where/large.bin
 image rm "$OS_W/files.img" some/where
 image rm "$OS_W/files.img" some
-image rm "$OS_W/files.img" short.txt
 assert_eq "after removing it all the image is as full as before" "$OS_NEW" \
     "$(image check "$OS_W/files.img")"
 image put "$OS_W/files.vhd" "$OS_W/short.txt"

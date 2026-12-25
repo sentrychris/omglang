@@ -89,6 +89,7 @@ alloc EFBIG            := 27
 alloc ENOSPC           := 28
 alloc ESPIPE           := 29
 alloc EROFS            := 30
+alloc EMLINK           := 31
 alloc EPIPE            := 32
 alloc ERANGE           := 34
 alloc ENAMETOOLONG     := 36
@@ -148,13 +149,13 @@ alloc FS_TABLE_MAX     := 1000            # blocks, so that TH_CRCS fits
 # Entry. Number 0 is the root directory, which is its own parent.
 alloc ENT_SIZE         := 128
 alloc ENT_PER_BLOCK    := 32
-alloc E_KIND           := 0               # u32: ENT_FREE, ENT_FILE, ENT_DIR or ENT_LINK
+alloc E_KIND           := 0               # u32: ENT_FREE, ENT_FILE and so on
 alloc E_PARENT         := 4               # u32
 alloc E_SIZE           := 8               # u64, in bytes
 alloc E_MTIME          := 16              # u64, when it was changed: see time_pack
 alloc E_MODE           := 24              # u32, 12 bits of permissions, and 0xC000 for the name of a socket
 alloc E_EXTENTS        := 28              # u32: how many extents
-alloc E_LIST           := 32              # u32: the first list block, or 0
+alloc E_LIST           := 32              # u32: the first list block, or 0. ENT_NAME: the file
 alloc E_OWNER          := 36              # u32: the user, and the group in the upper half
 alloc E_EXT            := 40              # three extents, when there are no more
 alloc E_NAME           := 64              # 63 bytes and a NUL
@@ -165,6 +166,8 @@ alloc ENT_FREE         := 0
 alloc ENT_FILE         := 1
 alloc ENT_DIR          := 2
 alloc ENT_LINK         := 3               # like a file; what is in it is the path it leads to
+alloc ENT_NAME         := 4               # one more name of a file or a link, which has an entry
+                                          # of its own: only E_PARENT, E_LIST and E_NAME count
 alloc PATH_MAX         := 1024            # a path has at most this many bytes, with the NUL
 
 # An extent is where a stretch of a file is: first block (u32) and how many
@@ -229,7 +232,11 @@ alloc V_NAMES_MASK     := 352
 alloc V_NEXT           := 360             # u32 for every entry: the next one in its list
 alloc V_ENT_HINT       := 368             # no entry before this one is free
 alloc V_OBJS           := 376             # u16 for every entry: its object in of_table, plus 1
-alloc V_SIZE           := 384
+alloc V_STORE          := 384             # its blocks are pages in memory: see memfs.omg
+alloc V_LINKS          := 392             # u16 for every entry: how many ENT_NAMEs it has
+alloc V_SIZE           := 400
+
+alloc LAZY_NEVER       := 2               # V_LAZY: nothing is ever written to a disk
 
 alloc VOL_OMGFS        := 0
 alloc VOL_FAT          := 1
@@ -497,6 +504,9 @@ proc fs_block_read(v, block, n, buf) {
     if block < 0 or n <= 0 or block > __peek64(v + V_BLOCKS) - n {
         return 0
     }
+    if __peek64(v + V_STORE) != 0 {
+        return shm_read(__peek64(v + V_STORE), block, n, buf)
+    }
     alloc ram := __peek64(v + V_RAM)
     if ram != 0 {
         __memcpy(buf, ram + block * FS_BLOCK, n * FS_BLOCK)
@@ -512,6 +522,9 @@ proc fs_block_write(v, block, n, buf) {
     }
     if block < 0 or n <= 0 or block > __peek64(v + V_BLOCKS) - n {
         return 0
+    }
+    if __peek64(v + V_STORE) != 0 {
+        return shm_write(__peek64(v + V_STORE), block, n, buf)
     }
     alloc ram := __peek64(v + V_RAM)
     if ram != 0 {
@@ -581,6 +594,7 @@ proc fs_release(v, block) {
     if block == 0 or fs_bit(v, block) == 0 {
         return 0
     }
+    if __peek64(v + V_STORE) != 0 { shm_give(__peek64(v + V_STORE), block) }
     alloc at := __peek64(v + V_BITS) + (block >> 3)
     __poke8(at, __peek8(at) & (255 ^ (1 << (block & 7))))
     __poke64(v + V_FREE, __peek64(v + V_FREE) + 1)
@@ -688,6 +702,13 @@ proc fs_alloc_run(v, want) {
     }
     alloc i := 0
     loop i < fs_got {
+        if __peek64(v + V_STORE) != 0 {
+            if shm_take(__peek64(v + V_STORE), best + i) == 0 {
+                fs_got := i
+                if i == 0 { best := 0 }
+                break
+            }
+        }
         fs_take(v, best + i)
         i += 1
     }
@@ -718,6 +739,16 @@ proc fs_name_slot(v, dir, name, len) {
 
 proc fs_name_slot_of(v, e) {
     return fs_name_slot(v, __peek32(e + E_PARENT), e + E_NAME, cstr_len(e + E_NAME))
+}
+
+# An entry with one more name for file `idx` is there now (1), or not any more (-1).
+proc fs_links_count(v, e, more) {
+    if __peek32(e + E_KIND) != ENT_NAME {
+        return 0
+    }
+    alloc at := __peek64(v + V_LINKS) + __peek32(e + E_LIST) * 2
+    __poke16(at, __peek16(at) + more)
+    return 0
 }
 
 proc fs_name_add(v, idx, e) {
@@ -758,6 +789,8 @@ proc fs_names_follow(v) {
         if idx != FS_ROOT {
             fs_name_drop(v, idx, at + 8)
             fs_name_add(v, idx, e)
+            fs_links_count(v, at + 8, -1)
+            fs_links_count(v, e, 1)
             if __peek32(e + E_KIND) == ENT_FREE and idx < __peek64(v + V_ENT_HINT) {
                 __poke64(v + V_ENT_HINT, idx)
             }
@@ -772,6 +805,7 @@ proc fs_names_init(v) {
     alloc i := __peek64(v + V_ENTRIES) - 1
     loop i > 0 {
         fs_name_add(v, i, fs_ent(v, i))
+        fs_links_count(v, fs_ent(v, i), 1)
         i -= 1
     }
     __poke64(v + V_ENT_HINT, 1)
@@ -835,7 +869,8 @@ proc fs_node_ent(node) {
     if fs_node_kind(node) == ENT_FREE {
         return fs_nothing
     }
-    return fs_ent(fs_vol_of(node), node & NODE_MASK)
+    alloc v := fs_vol_of(node)
+    return fs_ent(v, fs_file_of(v, node & NODE_MASK))
 }
 
 # ENT_FREE when there is nothing with this number.
@@ -844,7 +879,16 @@ proc fs_node_kind(node) {
     if v == 0 {
         return ENT_FREE
     }
-    return fs_kind(v, node & NODE_MASK)
+    return fs_kind(v, fs_file_of(v, node & NODE_MASK))
+}
+
+# Going along a path always leads to the entry of the file itself. Those who look at
+# all that is in a directory come across its other names, and this is for them.
+proc fs_file_of(v, idx) {
+    if fs_kind(v, idx) == ENT_NAME and __peek64(v + V_KIND) == VOL_OMGFS {
+        return __peek32(fs_ent(v, idx) + E_LIST)
+    }
+    return idx
 }
 
 # The directory that something is in. For the topmost one of a volume that is
@@ -855,9 +899,13 @@ proc fs_up(node) {
         return FS_ROOT
     }
     if (node & NODE_MASK) == 0 {
+        if __peek64(v + V_UP) == VOL_UP_NONE { return FS_ROOT }
         return __peek64(v + V_UP)
     }
-    return fs_node(v, __peek32(fs_node_ent(node) + E_PARENT))
+    if fs_kind(v, node & NODE_MASK) == ENT_FREE {
+        return fs_node(v, 0)
+    }
+    return fs_node(v, __peek32(fs_ent(v, node & NODE_MASK) + E_PARENT))
 }
 
 proc fs_owner_of(node) {
@@ -865,7 +913,7 @@ proc fs_owner_of(node) {
     if __peek64(v + V_KIND) == VOL_FAT {
         return __peek64(v + V_OWNER)
     }
-    return __peek32(fs_ent(v, node & NODE_MASK) + E_OWNER)
+    return __peek32(fs_ent(v, fs_file_of(v, node & NODE_MASK)) + E_OWNER)
 }
 
 proc fs_mode(node) {
@@ -935,7 +983,9 @@ proc fs_commit(v) {
         fs_undo(v)
         return 0 - EROFS
     }
-    if __peek64(v + V_LAZY) == 0 or fs_at_once != 0 {
+    if __peek64(v + V_LAZY) == LAZY_NEVER {
+        fs_changing := 0                        # what is in memory is all there is
+    } elif __peek64(v + V_LAZY) == 0 or fs_at_once != 0 {
         alloc r := fs_commit_table(v)
         if r < 0 {
             fs_undo(v)
@@ -1196,6 +1246,11 @@ proc fs_scan(v) {
         alloc kind := __peek32(e + E_KIND)
         if kind != ENT_FREE {
             alloc ok := kind == ENT_FILE or kind == ENT_DIR
+            if kind == ENT_NAME {
+                alloc file := fs_kind(v, __peek32(e + E_LIST))
+                ok := file == ENT_FILE or file == ENT_LINK
+                if ok == 0 { __poke32(e + E_LIST, 0) }          # for those who count them
+            }
             if kind == ENT_LINK {
                 ok := __peek64(e + E_SIZE) > 0 and __peek64(e + E_SIZE) < PATH_MAX
                 fs_has_links := 1
@@ -1211,7 +1266,7 @@ proc fs_scan(v) {
                 steps += 1
                 if fs_kind(v, up) != ENT_DIR or steps > count { ok := 0 }
             }
-            if kind != ENT_DIR and ok != 0 {
+            if (kind == ENT_FILE or kind == ENT_LINK) and ok != 0 {
                 alloc list := fs_extents(v, e)
                 if list == 0 {
                     ok := 0
@@ -1249,6 +1304,7 @@ proc fs_close_volume(v) {
         pmm_free_range(__peek64(v + V_NAMES), fs_names_pages(__peek64(v + V_ENTRIES)))
     }
     kfree(__peek64(v + V_OBJS))
+    kfree(__peek64(v + V_LINKS))
     kfree(__peek64(v + V_LATER))
     kfree(__peek64(v + V_HOLDS))
     kfree(__peek64(v + V_UNDO))
@@ -1280,6 +1336,7 @@ proc fs_new_volume(ram, blocks, table) {
     __poke64(v + V_LAZY, ram == 0)
     __poke64(v + V_LATER, kmalloc(LATER_MAX * 8))
     __poke64(v + V_OBJS, kcalloc(entries * 2))
+    __poke64(v + V_LINKS, kcalloc(entries * 2))
     alloc lists := fs_names_lists(entries)
     __poke64(v + V_NAMES, pmm_alloc_pages(fs_names_pages(entries)))
     __poke64(v + V_NAMES_MASK, lists - 1)
@@ -1287,7 +1344,7 @@ proc fs_new_volume(ram, blocks, table) {
     alloc ok := __peek64(v + V_ENTS) != 0 and __peek64(v + V_BUF) != 0 and __peek64(v + V_PAGE) != 0
     if __peek64(v + V_CRCS) == 0 or __peek64(v + V_STALE) == 0 or __peek64(v + V_BITS) == 0 { ok := 0 }
     if __peek64(v + V_HOLDS) == 0 or __peek64(v + V_UNDO) == 0 { ok := 0 }
-    if __peek64(v + V_LATER) == 0 or __peek64(v + V_OBJS) == 0 or __peek64(v + V_NAMES) == 0 { ok := 0 }
+    if __peek64(v + V_LATER) == 0 or __peek64(v + V_OBJS) == 0 or __peek64(v + V_NAMES) == 0 or __peek64(v + V_LINKS) == 0 { ok := 0 }
     if ok == 0 {
         fs_close_volume(v)
         return 0
@@ -1527,15 +1584,18 @@ proc fs_bury(v) {
         i += 1
     }
     alloc ram := __peek64(v + V_RAM)
-    if ram != 0 { pmm_free_range(ram, __peek64(v + V_BLOCKS)) }
+    if ram != 0 and __peek64(v + V_STORE) == 0 { pmm_free_range(ram, __peek64(v + V_BLOCKS)) }
     return fs_close_volume(v)
 }
 
 # === Paths ==================================================================
 
 # What is called the `len` bytes at `name` in directory `dir`, or -ENOENT.
+alloc fs_named         := 0               # the entry that has the name: see ENT_NAME
+
 proc fs_child(dir, name, len) {
     alloc other := mount_at(dir, name, len)
+    fs_named := 0
     if other >= 0 {
         return other
     }
@@ -1553,7 +1613,8 @@ proc fs_child(dir, name, len) {
     if idx < 0 {
         return idx
     }
-    return fs_node(v, idx)
+    fs_named := idx
+    return fs_node(v, fs_file_of(v, idx))
 }
 
 # In the directory /system, "now" is the copy of the system that was started
@@ -1658,6 +1719,13 @@ proc fs_walk_n(dir, path, n, last) {
         alloc up := cur
         cur := fs_child(up, path + at, len)
         if cur < 0 {
+            alloc shm := 0
+            if up == FS_ROOT { shm := shm_path(path + at, n - at) }
+            if shm != 0 {
+                cur := shm_root
+                at += shm
+                continue
+            }
             if cur == 0 - ENOENT { fs_walk_missed(up, path + at, len, n - at, other) }
             return cur
         }
@@ -1982,13 +2050,14 @@ proc fs_mkdir_as(dir, path, mode) {
 proc fs_rmdir(dir, path) {
     fs_enter()
     alloc r := fs_walk_parent(dir, path)
+    alloc from := r
     if r >= 0 {
         r := fs_child(r, fs_leaf, fs_leaf_len)
     }
     if r >= 0 {
         alloc v := fs_vol_of(r)
         alloc idx := r & NODE_MASK
-        alloc denied := fs_may_remove(r)
+        alloc denied := fs_may_remove(from, r)
         if idx == 0 {
             r := 0 - EBUSY                      # a volume
         } elif denied != 0 {
@@ -2019,13 +2088,15 @@ proc fs_delete(dir, path) {
     if r == 0 - EBUSY {
         r := 0 - EISDIR                         # "/", "." and ".."
     }
+    alloc from := r
     if r >= 0 {
         r := fs_child(r, fs_leaf, fs_leaf_len)
     }
     if r >= 0 {
         alloc v := fs_vol_of(r)
         alloc idx := r & NODE_MASK
-        alloc denied := fs_may_remove(r)
+        alloc named := fs_named
+        alloc denied := fs_may_remove(from, r)
         if denied != 0 {
             r := denied
         } elif fs_kind(v, idx) == ENT_DIR {
@@ -2037,14 +2108,15 @@ proc fs_delete(dir, path) {
             alloc f := of_get(v, idx)
             r := f
             if f > 0 {
+                alloc last := 1
                 if __peek64(v + V_KIND) == VOL_FAT {
                     r := fat_remove(v, idx)
                 } else {
-                    fs_touch_dir(v, __peek32(fs_ent(v, idx) + E_PARENT))
-                    __memset(fs_touch(v, idx), 0, ENT_SIZE)
+                    fs_touch_dir(v, from & NODE_MASK)
+                    last := fs_take_name(v, idx, named)
                     r := fs_commit(v)
                 }
-                if r == 0 {
+                if r == 0 and last != 0 {
                     __poke64(f + OF_ENT, -1)
                 }
                 of_put(f)
@@ -2053,6 +2125,88 @@ proc fs_delete(dir, path) {
     }
     fs_leave()
     return r
+}
+
+# === More Names =============================================================
+#
+# A file can have several names (hard links), in any directories of its volume. The
+# entry with the first one is the file, and every other name has an entry that says
+# which that is (ENT_NAME). When the first one is removed, the file's entry gets one
+# of the others, and that entry is free: so the number of a file never changes.
+
+# How many names it has.
+proc fs_links(node) {
+    alloc v := fs_vol_of(node)
+    if __peek64(v + V_KIND) != VOL_OMGFS {
+        return 1
+    }
+    return 1 + __peek16(__peek64(v + V_LINKS) + fs_file_of(v, node & NODE_MASK) * 2)
+}
+
+# Take away one name of file `idx`, that in entry `named`. Returns whether it was
+# the last one, and the file is gone after the commit.
+proc fs_take_name(v, idx, named) {
+    if named == idx {
+        alloc e := fs_touch(v, idx)
+        if __peek16(__peek64(v + V_LINKS) + idx * 2) == 0 {
+            __memset(e, 0, ENT_SIZE)
+            return 1
+        }
+        named := 1
+        loop __peek32(fs_ent(v, named) + E_KIND) != ENT_NAME or __peek32(fs_ent(v, named) + E_LIST) != idx { named += 1 }
+        __poke32(e + E_PARENT, __peek32(fs_ent(v, named) + E_PARENT))
+        __memcpy(e + E_NAME, fs_ent(v, named) + E_NAME, ENT_NAME_MAX + 1)
+    }
+    __memset(fs_touch(v, named), 0, ENT_SIZE)
+    return 0
+}
+
+alloc LINKS_PER_FILE   := 65000
+
+# Give a file one more name. `last` is as for fs_find_as. Returns 0 or an error.
+proc fs_link(old_dir, old_path, last, dir, path) {
+    fs_enter()
+    alloc r := fs_walk(old_dir, old_path, last)
+    if r >= 0 { r := fs_link_node(r, dir, path) }
+    fs_leave()
+    return r
+}
+
+proc fs_link_node(node, dir, path) {
+    alloc v := fs_vol_of(node)
+    alloc idx := node & NODE_MASK
+    alloc kind := fs_node_kind(node)
+    alloc up := fs_walk_parent(dir, path)
+    if up == 0 - EBUSY {
+        return 0 - EEXIST                       # "/", "." and ".."
+    }
+    if up < 0 {
+        return up
+    }
+    alloc there := fs_child(up, fs_leaf, fs_leaf_len)
+    if there != 0 - ENOENT {
+        if there >= 0 { return 0 - EEXIST }
+        return there
+    }
+    if __peek8(fs_leaf + fs_leaf_len) == 47 {
+        return 0 - ENOENT
+    }
+    if fs_vol_of(up) != v {
+        return 0 - EXDEV
+    }
+    if kind == ENT_DIR or __peek64(v + V_KIND) != VOL_OMGFS or fs_may_link(node) == 0 {
+        return 0 - EPERM
+    }
+    if fs_links(node) >= LINKS_PER_FILE {
+        return 0 - EMLINK
+    }
+    alloc made := fs_new_entry(v, up & NODE_MASK, fs_leaf, fs_leaf_len, ENT_NAME, 0)
+    if made < 0 {
+        return made
+    }
+    __poke32(fs_ent(v, made) + E_LIST, idx)
+    __poke32(fs_ent(v, made) + E_OWNER, 0)
+    return fs_commit(v)
 }
 
 # Give a file or directory another name, in the same or another directory. A
@@ -2077,11 +2231,12 @@ proc fs_rename_locked(old_dir, old_path, new_dir, new_path, over) {
     if __peek8(fs_leaf + fs_leaf_len) == 47 and fs_node_kind(node) != ENT_DIR {
         return 0 - ENOTDIR
     }
+    alloc named := fs_named
     # Going along the other path must not make fat_forget forget this one.
     alloc v := fs_vol_of(node)
     alloc idx := node & NODE_MASK
     __poke16(fs_holds(v, idx), __peek16(fs_holds(v, idx)) + 1)
-    alloc r := fs_rename_node(old_node, node, new_dir, new_path, over)
+    alloc r := fs_rename_node(old_node, node, named, new_dir, new_path, over)
     __poke16(fs_holds(v, idx), __peek16(fs_holds(v, idx)) - 1)
     return r
 }
@@ -2090,8 +2245,8 @@ proc fs_rename_locked(old_dir, old_path, new_dir, new_path, over) {
 # `there` if that is an entry, or an error. A directory that changes its place
 # has to be the program's to write to, because ".." in it is another one then.
 proc fs_may_rename(old_dir, node, new_dir, there) {
-    alloc r := fs_may_remove(node)
-    if r == 0 and there >= 0 { r := fs_may_remove(there) }
+    alloc r := fs_may_remove(old_dir, node)
+    if r == 0 and there >= 0 { r := fs_may_remove(new_dir, there) }
     if r == 0 and fs_may(new_dir, MAY_WRITE | MAY_RUN) == 0 { r := 0 - EACCES }
     if r == 0 and old_dir != new_dir and fs_node_kind(node) == ENT_DIR {
         if fs_may(node, MAY_WRITE) == 0 { r := 0 - EACCES }
@@ -2099,7 +2254,7 @@ proc fs_may_rename(old_dir, node, new_dir, there) {
     return r
 }
 
-proc fs_rename_node(old_node, node, new_dir, new_path, over) {
+proc fs_rename_node(old_node, node, named, new_dir, new_path, over) {
     alloc up := fs_walk_parent(new_dir, new_path)
     if up < 0 {
         return up
@@ -2109,6 +2264,7 @@ proc fs_rename_node(old_node, node, new_dir, new_path, over) {
     if there < 0 and there != 0 - ENOENT {
         return there
     }
+    alloc there_named := fs_named
     alloc v := fs_vol_of(node)
     alloc old_parent := old_node & NODE_MASK
     alloc idx := node & NODE_MASK
@@ -2128,6 +2284,10 @@ proc fs_rename_node(old_node, node, new_dir, new_path, over) {
             return 0 - EINVAL
         }
         up := __peek32(fs_ent(v, up) + E_PARENT)
+    }
+    if there == node and __peek64(v + V_KIND) == VOL_OMGFS {
+        if over == 0 and named != there_named { return 0 - EEXIST }
+        return 0                                # two names of one file: both stay
     }
     if there == node {
         # FAT finds "NOTES" when it is asked for "notes".
@@ -2170,13 +2330,14 @@ proc fs_rename_node(old_node, node, new_dir, new_path, over) {
         }
     }
     alloc r := 0
+    alloc last := 1                             # what is replaced has no other name
     if __peek64(v + V_KIND) == VOL_FAT {
         r := fat_rename(v, idx, parent, fs_leaf, fs_leaf_len, there)
     } elif fs_leaf_len > ENT_NAME_MAX {
         r := 0 - ENAMETOOLONG
     } else {
-        if there >= 0 { __memset(fs_touch(v, there), 0, ENT_SIZE) }
-        alloc e := fs_touch(v, idx)
+        if there >= 0 { last := fs_take_name(v, there, there_named) }
+        alloc e := fs_touch(v, named)
         fs_set_name(e, fs_leaf, fs_leaf_len)
         __poke32(e + E_PARENT, parent)
         fs_touch_dir(v, old_parent)
@@ -2184,7 +2345,7 @@ proc fs_rename_node(old_node, node, new_dir, new_path, over) {
         r := fs_commit(v)
     }
     if f != 0 {
-        if r == 0 {
+        if r == 0 and last != 0 {
             __poke64(f + OF_ENT, -1)
         }
         of_put(f)
@@ -2609,8 +2770,8 @@ proc of_page(f, i, writing) {
         if __peek64(v + V_READONLY) != 0 {
             return 0 - EROFS
         }
-        if __peek64(v + V_FREE) - __peek64(v + V_RESERVED) <= FS_SPARE {
-            if fs_make_room(v) == 0 or __peek64(v + V_FREE) - __peek64(v + V_RESERVED) <= FS_SPARE {
+        if fs_room(v) <= FS_SPARE {
+            if fs_make_room(v) == 0 or fs_room(v) <= FS_SPARE {
                 return 0 - ENOSPC
             }
         }
@@ -3759,7 +3920,14 @@ proc fs_free_bytes() {
 
 # With those that are about to become free.
 proc fs_free_blocks(v) {
-    return __peek64(v + V_FREE) - __peek64(v + V_RESERVED) + __peek64(v + V_LATER_BLOCKS)
+    return fs_room(v) + __peek64(v + V_LATER_BLOCKS)
+}
+
+# Those that nobody has asked for yet.
+proc fs_room(v) {
+    alloc n := __peek64(v + V_FREE)
+    if __peek64(v + V_STORE) != 0 { n := max2(min2(n, shm_pages_left()), 0) }
+    return n - __peek64(v + V_RESERVED)
 }
 
 # The same for any volume: all of it in bytes at `out`, then what is left, then
@@ -3816,7 +3984,8 @@ proc fs_give_back(lba, n) {
 
 alloc ST_FS_BLOCKS     := 96
 
-# What there is before every power cut: a (20,000 bytes), b (300), d/c (5000).
+# What there is before every power cut: a (20,000 bytes), b (300), d/c (5000), and
+# a file (200) with the names two and d/two.
 proc selftest_fs_before(buf) {
     st_fill(buf, 20000, 11)
     alloc ok := fs_write(FS_ROOT, omg_cstr("a"), buf, 20000) == 0
@@ -3824,6 +3993,8 @@ proc selftest_fs_before(buf) {
     if fs_write(FS_ROOT, omg_cstr("b"), buf, 300) != 0 { ok := 0 }
     if fs_mkdir(FS_ROOT, omg_cstr("d")) != 0 { ok := 0 }
     if fs_write(FS_ROOT, omg_cstr("d/c"), buf, 5000) != 0 { ok := 0 }
+    if fs_write(FS_ROOT, omg_cstr("two"), buf, 200) != 0 { ok := 0 }
+    if fs_link(FS_ROOT, omg_cstr("two"), 1, FS_ROOT, omg_cstr("d/two")) != 0 { ok := 0 }
     return ok
 }
 
@@ -3839,6 +4010,8 @@ proc selftest_fs_change(what, buf) {
     if what == 2 { return fs_rename_to(FS_ROOT, omg_cstr("d/c"), FS_ROOT, omg_cstr("a"), 1) }
     if what == 3 { return fs_mkdir(FS_ROOT, omg_cstr("d/new")) }
     if what == 5 { return fs_symlink(FS_ROOT, omg_cstr("c"), omg_cstr("d/link")) }
+    if what == 6 { return fs_link(FS_ROOT, omg_cstr("d/c"), 1, FS_ROOT, omg_cstr("d/link")) }
+    if what == 7 { return fs_delete(FS_ROOT, omg_cstr("two")) }
     # A few bytes in the middle, as a program would. The first of them are
     # written out at once, and the search for free blocks starts over: the ones
     # that these take the place of must not be among those.
@@ -3871,8 +4044,12 @@ proc selftest_fs_old(what, buf) {
     if what == 3 {
         return fs_find(FS_ROOT, omg_cstr("d/new")) == 0 - ENOENT
     }
-    if what == 5 {
+    if what == 5 or what == 6 {
         return fs_find_as(FS_ROOT, omg_cstr("d/link"), 0) == 0 - ENOENT
+    }
+    if what == 7 {
+        alloc both := fs_links(fs_find(FS_ROOT, omg_cstr("two"))) == 2
+        return both and fs_find(FS_ROOT, omg_cstr("two")) == fs_find(FS_ROOT, omg_cstr("d/two"))
     }
     if selftest_fs_file("a", buf, 20000, 11) == 0 { return 0 }
     if what == 2 { return selftest_fs_file("d/c", buf, 5000, 12) }
@@ -3887,6 +4064,13 @@ proc selftest_fs_new(what, buf) {
     }
     if what == 3 { return fs_find(FS_ROOT, omg_cstr("d/new")) > 0 }
     if what == 5 { return selftest_fs_file("d/link", buf, 5000, 12) }
+    if what == 6 {
+        return selftest_fs_file("d/link", buf, 5000, 12) and fs_links(fs_find(FS_ROOT, omg_cstr("d/c"))) == 2
+    }
+    if what == 7 {
+        if fs_find(FS_ROOT, omg_cstr("two")) != 0 - ENOENT { return 0 }
+        return selftest_fs_file("d/two", buf, 200, 12) and fs_links(fs_find(FS_ROOT, omg_cstr("d/two"))) == 1
+    }
     if fs_size(FS_ROOT, omg_cstr("a")) != 20000 or fs_read(FS_ROOT, omg_cstr("a"), buf, 20000) != 20000 { return 0 }
     if st_filled(buf + 9000, 100, 22) == 0 or st_filled(buf, 100, 22) == 0 { return 0 }
     # The rest is what it was.
@@ -3925,7 +4109,7 @@ proc selftest_fs_power() {
         }
         __memcpy(start, ram, ST_FS_BLOCKS * FS_BLOCK)
         alloc what := 0
-        loop what < 6 and ok != 0 {
+        loop what < 8 and ok != 0 {
             alloc way := 0
             loop way < 2 and ok != 0 {
                 alloc nr := 0
