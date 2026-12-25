@@ -50,6 +50,8 @@ same() {
     name="$D/said.$BASHPID"
     ordinary "$@" > "$name.1"
     calls_in "$at" "$@" > "$name.2"
+    # The disk of OMG OS does not remember when a file was read.
+    if [ "$(uname -s)" = OMG-OS ]; then sed -i 's/^\([0-9]* utimes .* at \)[0-9]* /\1/' "$name.1" "$name.2"; fi
     if [ -n "${KINDS:-}" ]; then for i in 1 2; do kinds < "$name.$i" > "$name.k"; mv "$name.k" "$name.$i"; done; fi
     is "$what" "" "$([ -s "$name.1" ] || echo "no calls at all"; diff "$name.1" "$name.2" | head -6)"
 }
@@ -80,7 +82,8 @@ mkdir -p "$D/m"
 in_memory() { # ARGS...: a folder at $D/m
     "$BIN/inmemory" "$D/m" "$@" > "$D/memory.log" 2>&1 &
     MEMORY=$!
-    until_ 10 says ready "$D/memory.log"
+    # Without it the calls would only compare two ordinary directories.
+    until_ 10 says ready "$D/memory.log" || echo "FAILED it is mounted: $(tail -1 "$D/memory.log")"
 }
 no_memory() { umount "$D/m"; wait $MEMORY; }
 in_memory 0
@@ -152,9 +155,16 @@ between() {
     until_ 10 test -s "$D/$1.between"
     BETWEEN=$(head -1 "$D/$1.between")
 }
+# open_there ADDRESS: opens it, M is where. The line may be cut while it logs in, and that is an
+# error for whoever waits, so more than once.
+open_there() {
+    local i
+    for i in 1 2 3 4 5 6; do M=$("$F" open "$1" 2> /dev/null) && [ -n "$M" ] && return; done
+}
+CUT_MS=${CUT_MS:-900}                       # a slow machine needs longer to log in
 mkdir -p "$D/ft-cut"
-between cut "$SSH" 900
-M=$("$F" open "sftp://127.0.0.1:$BETWEEN$D/ft-cut" 2> /dev/null)
+between cut "$SSH" $CUT_MS
+open_there "sftp://127.0.0.1:$BETWEEN$D/ft-cut"
 cut_again "a connection that is cut again and again" "$M"
 "$F" close "$M" || "$F" close -f "$M"
 echo end > "$D/cut.word"
@@ -269,8 +279,8 @@ done < <(SECRET="$("$D/right.sh")" timeout 100 "$BIN/window_test" "$D/window" "$
 is "as a guest" "/net/127.0.0.1-ft-guests open" "$("$F" open "$G" 2>&1 | xargs) $(cat "/net/127.0.0.1-ft-guests/for all")"
 "$F" close "$G"
 rm "$D/ft-share/for all"
-between smbcut "$SMB" 900
-M=$("$F" open "smb://root@127.0.0.1:$BETWEEN/ft/ft-share")
+between smbcut "$SMB" $CUT_MS
+open_there "smb://root@127.0.0.1:$BETWEEN/ft/ft-share"
 cut_again "a shared folder over a connection that is cut again and again" "$M"
 "$F" close "$M" || "$F" close -f "$M"
 echo end > "$D/smbcut.word"
