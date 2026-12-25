@@ -34,7 +34,7 @@ and waiting for its pull request. Finished items move to
 | D | K24 | K27 |
 | G | G18, K11 | G19 |
 | I | I3, I4, I6 | |
-| T | T10, T11, T12 | T13 |
+| T | T14, T13 | T10 |
 
 ## Language
 
@@ -84,8 +84,7 @@ server, types and clicks, and compares pictures.
 | ---- | ---- | ----- | ------------------------- |
 | G18 | L | taken | **All the writing of the world.** Text runs from left to right only, and there is no way to type Chinese, Japanese or Korean. Arabic and Hebrew need shaping, both directions in one line, and fonts |
 | G19 | M | open | **A screen reader.** Every widget knows its role, name and value, and says when it changes. Nothing reads them to anybody |
-| G20 | S | open | **What the settings do not do yet**: rename a person, set the date (L30), choose the size of the screen |
-| G21 | S | open | **The desktop when something is wrong**: a disk that is full, a program that does not answer, a battery that is nearly empty. Say so in time and offer something |
+| G20 | S | open | **What the settings do not do yet**: set the date (L30), choose the size of the screen |
 
 ## Installing
 
@@ -103,5 +102,6 @@ server, types and clicks, and compares pictures.
 | T10 | S | open | **More certificate chains for the browser**: those of C2SP's x509-limbo, which are made to be hard. Needs a way to get them into the repository |
 | T11 | S | finished, a pull request of its own | **The curve P-521** in `tools/browser`. One authority on the built-in list signs with it, so the sites below it cannot be opened |
 | T12 | M | finished, a pull request of its own | **Certificates that were taken back.** The browser does not notice. First the answers that a server sends along (OCSP stapling, and certificates that demand it), then the lists of the authorities (CRLs). Done when a certificate that was taken back is refused in a test against `openssl s_server`, by a stapled answer and by a list, and a list that cannot be reached does not stop a page |
-| T13 | S | open | **Names that nobody owns.** The browser has no list of public suffixes, so it would believe a certificate for `*.co.uk` |
+| T14 | M | taken | **Web pages that are kept apart.** A script of one site can read the pages of others and files of the user (`fetch("file:///...")`), and can show any address it likes. So nobody should log in anywhere with this browser. It needs the rules that browsers share: same origin, CORS, which headers a script may set |
+| T13 | S | taken | **Names that nobody owns.** The browser has no list of public suffixes, so it would believe a certificate for `*.co.uk`, and a cookie for all of it |
 | T9 | S | open | **Say which hardware works.** A page of machines, filled in only by people who tried them. Needs someone with a machine |

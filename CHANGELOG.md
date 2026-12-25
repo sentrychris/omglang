@@ -80,6 +80,7 @@ requests have the rest.
   that says which alphabet is on.
 - The desktop asks what to do with a program that does not answer, and
   says in time that the disk is nearly full or the battery nearly empty.
+  [Disk space](tools/apps/space/README.md) shows what takes the room.
 - [A command shell](tools/shell/README.md) that does what `dash` does, and
   [commands](tools/unix/README.md) from `ls` to `awk` that print what GNU's
   print: 58 of them.

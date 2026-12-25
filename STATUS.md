@@ -98,9 +98,9 @@ reference: the same file runs on both and must print the same.
 | Drawing library (fonts, shapes, pictures) | 3 | `draw` suite: kerning against HarfBuzz, letters against FreeType. No hinting, no right to left |
 | Shell of the desktop (bar, launcher, messages) | 3 | `desktop-shell` suite: scripted users who read what a screen reader would; on OMG OS in `os-system` | |
 | Toolkit for programs with a window | 3 | `ui` suite: events in, pictures and spoken text out, at two scales; the shell and all applications are made of it. Dragging between programs, also those of others (`drag` suite) | No right to left, no input methods (G18); nothing reads the spoken text to anybody yet (G19) |
-| Editor, terminal, files, settings, monitor, pictures, calculator | 3 | A suite each, without a screen, with a user who does things at random; the terminal is compared with tmux | On Windows only what CI opens |
+| Editor, terminal, files, settings, monitor, pictures, calculator, disk space | 3 | A suite each, without a screen, with a user who does things at random; the terminal is compared with tmux | On Windows only what CI opens |
 | Window server of the desktop | 3 | Runs the web browser, OMG-DOOM, the Game Boy emulator and the video player side by side; `desktop` suite with scripted users and random requests. 39 keyboards with dead keys, checked against X11's tables | Never tried with a real keyboard |
-| Web browser, JavaScript engine, TLS | 3 | 77 checks offline against reference vectors, 5,117 questions of Project Wycheproof, Node and Chromium. The cryptography has had no outside review; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets |
+| Web browser, JavaScript engine, TLS | 2 | 77 checks offline against reference vectors, 5,117 questions of Project Wycheproof, Node and Chromium. The cryptography has had no outside review; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets. **Do not log in anywhere with it**: scripts of one page can read others, and files of the user (T14 in the backlog) |
 | Video player (H.264, AAC, MP4) | 4 | Matches ffmpeg's checksums; 42 checks |
 | Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |
 | SQL database | 3 | 19 checks; no indexes, joins or transactions |
