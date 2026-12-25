@@ -47,8 +47,7 @@ runs the commands of `tools/unix/` in the shell of OMG OS.*
 - The small interpreter inside the kernel is gone.
 - **Done when** OMG OS builds its own disk image and the image boots.
 
-*Items: K11. Done: K14, K26, L12. The last point is reached: the suite
-`os-self` does it. The small interpreter is still there.*
+*Done with K11, K14, K26 and L12. The suite `os-self` does it.*
 
 ### 4. A desktop made of programs
 
@@ -61,7 +60,7 @@ runs the commands of `tools/unix/` in the shell of OMG OS.*
 - **Done when** closing, crashing or replacing any application leaves
   the rest of the desktop running, on OMG OS.
 
-*Reached, except for the last of the old desktop (K11). Done: the window
+*Reached. The old desktop is out of the kernel (K11). Done: the window
 server, the drawing library, the toolkit, the shell, sound, the
 applications and commands (G1 to G17, G21). It goes on with G18 to G26.*
 
