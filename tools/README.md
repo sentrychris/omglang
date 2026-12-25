@@ -18,7 +18,8 @@ tools/
 ├── db/          omgdb, a small SQL database
 ├── site/        a static-site generator, an HTTP server, an example web app and a sample site
 ├── video/       an MP4 reader, an H.264 decoder and a video player
-├── desktop/     the OMG desktop: its window server, and the shell with bar, launcher and messages
+├── desktop/     the OMG desktop: its window server, the shell with bar, launcher and messages, a screen reader
+├── speech/      a voice that reads English aloud, and `omg-say`
 ├── browser/     a web browser: HTTP, TLS, HTML, CSS, layout, fonts, pictures
 ├── draw/        the drawing library: fonts, shapes, pictures, and the fonts that come with OMG
 ├── ui/          the toolkit: buttons, text fields, lists, menus, dialogs, and a gallery of them

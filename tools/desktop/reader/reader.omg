@@ -1,0 +1,320 @@
+;;;omg
+
+# tools/desktop/reader/reader.omg: omg-reader, which reads the screen aloud.
+#
+# The window server starts it (../server/reader.omg) while the setting
+# `reader` is on, and gives it the key with which it may hear what programs
+# say about themselves. The voice is tools/speech, what is said is worked
+# out by words.omg.
+#
+#   omg-reader [--log FILE]
+#
+# With --log it writes what it would say to a file, a line with a number for
+# each text, and makes no sound: for tests.
+#
+# Keys: Ctrl makes it stop. With Ctrl and Alt held down:
+#
+#   Up             where am I? The window, what is around, and the thing itself
+#   Down           read on from here
+#   Left, Right    the thing before and after in the window, without going there
+#   Home           the name of the window
+#   End            its messages
+#   Page Up, Down  faster and slower
+
+import "std/json" as json
+import "std/str" as str
+import "../x11.omg" as x11
+import "../server/wire.omg" as w
+import "../settings.omg" as settings
+import "words.omg" as words
+import "speaker.omg" as speaker
+
+alloc HELD := 12                   # Ctrl and Alt
+alloc KEYS := {"111": "where", "116": "on", "113": "before", "114": "after", "110": "title", "115": "messages", "112": "faster", "117": "slower"}
+alloc PROGRAM := 0 - 0x200000       # the part of a window's number that says whose it is
+alloc PATIENCE := 400              # ms that a new window has to say what is in it
+
+alloc st := {
+    x: none,
+    front: 0, due: 0,              # the window with the keyboard, and until when to wait for what it says
+    last: none, of_last: 0,        # what was said by the window that was in front, and which it was
+    none_since: false,             # has no window been in front after that one?
+    greets: false,                 # it has just begun, and says so to the end
+    why: "",                       # there is no sound
+    file: settings.file(), seen: none, looked: 0, pace: 1.0, told: 0,
+    asked: "",                     # why a window was asked for all it has: "on", "before", "after"
+    items: [], at: -1, of: 0       # and the answer, for going through it; which window it is of
+}
+alloc known := {}                  # what each window has said last
+alloc met := {}                    # those that have been in front
+
+# --- saying -------------------------------------------------------------------------------------
+
+proc say(list) {
+    alloc first := true
+    for x in list {
+        if first and not x.polite and not st.greets { speaker.stop() }
+        st.greets := false
+        first := false
+        speaker.add(x.text, x.letters)
+    }
+    return none
+}
+proc tell(text) { return say([words.one(text)]) }
+
+# --- what programs say ----------------------------------------------------------------------------
+
+proc title_of(id) {
+    alloc t := x11.get_text(st.x, id, "_NET_WM_NAME")
+    return t == none or t == "" ? "Window without a name" : t
+}
+
+# What a window says now, or none.
+proc fetch(id, name) {
+    alloc text := x11.get_text(st.x, id, name)
+    if text == none or text == "" { return none }
+    try { return json.parse(text) } except e { }
+    return none
+}
+
+# A window has something new to say.
+proc heard(id) {
+    alloc now := fetch(id, "_OMG_ACCESS")
+    if now == none { return none }
+    alloc key := f"{id}"
+    alloc was := has_key(known, key) ? known[key] : none
+    known[key] := now
+    if id != st.front {
+        # of the others only messages matter, and on a locked screen nobody
+        # is to know of those
+        alloc list := [words.later(x.text) for x in words.live_news(was, now) if not x.polite]
+        return length(list) == 0 or x11.lock_of(st.x) != 0 ? none : say(list)
+    }
+    if st.due > 0 { return arrive(now, was) }
+    st.last := now
+    return say(words.news(was, now, was))
+}
+
+# The window in front has said what it is.
+proc arrive(now, own) {
+    st.due := 0
+    # one that opens where there was nothing
+    alloc key := f"{st.front}"
+    if st.none_since and not has_key(met, key) { st.last := none }
+    st.none_since := false
+    met[key] := true
+    # the menus of a program are windows too, with its name
+    alloc was := st.last != none and st.last.title == now.title and (st.of_last & PROGRAM) == (st.front & PROGRAM) ? st.last : none
+    st.last := now
+    st.of_last := st.front
+    return say(words.news(was, now, own))
+}
+
+proc look_at_front() {
+    alloc id := x11.front(st.x)
+    if id == st.front { return none }
+    st.front := id
+    st.at := -1
+    st.due := 0
+    if id == 0 {
+        st.none_since := true
+        return none
+    }
+    alloc key := f"{id}"
+    if has_key(known, key) { return arrive(known[key], known[key]) }
+    alloc now := fetch(id, "_OMG_ACCESS")
+    if now != none {
+        known[key] := now
+        return arrive(now, none)
+    }
+    st.due := time_ms() + PATIENCE
+    return none
+}
+
+# It says nothing: a program that knows nothing of readers.
+proc give_up_waiting() {
+    st.due := 0
+    st.last := none
+    return tell(title_of(st.front))
+}
+
+# --- keys -------------------------------------------------------------------------------------------
+
+proc now_of_front() {
+    alloc key := f"{st.front}"
+    return has_key(known, key) ? known[key] : none
+}
+
+proc ask(why) {
+    if now_of_front() == none { return tell("This window says nothing.") }
+    st.asked := why
+    return x11.tell(st.x, st.front, "_OMG_WHOLE", [])
+}
+
+proc pressed(what) {
+    alloc now := now_of_front()
+    if what == "where" { return now == none and st.front != 0 ? tell(title_of(st.front)) : say(words.where(now)) }
+    if what == "title" { return tell(st.front == 0 ? "No window" : (now == none ? title_of(st.front) : now.title)) }
+    if what == "messages" {
+        alloc list := now == none ? [] : [words.one(x[1] == "progressbar" ? "progress, " + x[-1] : x[-1]) for x in now.live if x[-1] != ""]
+        return say(length(list) == 0 ? [words.one("No messages")] : list)
+    }
+    if what == "faster" or what == "slower" {
+        alloc p := st.pace * (what == "faster" ? 1.15 : 1.0 / 1.15)
+        p := floor((p < 0.5 ? 0.5 : (p > 4.0 ? 4.0 : p)) * 10.0 + 0.5) / 10.0
+        st.pace := p
+        speaker.use(p, speaker.st.pitch)
+        tell(f"{floor(p * 100 + 0.5)} percent")
+        try { settings.put(st.file, "pace", p) } except e { }
+        return none
+    }
+    return ask(what)
+}
+
+# The window has answered with all that is in it.
+proc answered(id) {
+    alloc list := fetch(id, "_OMG_WHOLE")
+    if list == none or id != st.front or st.asked == "" { return none }
+    alloc why := st.asked
+    st.asked := ""
+    alloc here := now_of_front()
+    alloc lines := []
+    alloc start := 0
+    for d in list {
+        if start == 0 and has_key(d, "here") {
+            start := length(lines) + (here != none and here.at != none and here.at.text != none ? place_in(d.value, here.at.text.row - (has_key(d, "from") ? d.from : 0)) : 0)
+        }
+        for l in words.lines(d) { append(lines, l) }
+    }
+    if length(lines) == 0 { return tell("There is nothing here.") }
+    if why == "on" { return say([words.one(l) for l in lines[start:]]) }
+    # where it was, if this is the same window
+    alloc at := st.of == id and st.at >= 0 ? st.at + (why == "after" ? 1 : -1) : start
+    st.of := id
+    if at < 0 or at >= length(lines) {
+        st.at := at < 0 ? 0 : length(lines) - 1
+        return say([words.one(at < 0 ? "first" : "last"), words.one(lines[st.at])])
+    }
+    st.at := at
+    return tell(lines[at])
+}
+# How many of the lines that words.lines() makes of a text come before the
+# one with the caret.
+proc place_in(value, row) {
+    alloc n := 1
+    for i, l in str.split(value, "\n") {
+        if i >= row { break }
+        if str.trim(l) != "" { n += 1 }
+    }
+    return n
+}
+
+# --- the program -----------------------------------------------------------------------------------------
+
+proc look_at_settings() {
+    alloc now := time_ms()
+    if now - st.looked < 1000 and now >= st.looked { return none }
+    st.looked := now
+    alloc t := settings.changed(st.file)
+    if t == st.seen { return none }
+    st.seen := t
+    alloc s := settings.read(st.file)
+    # the keys may have changed it where the file cannot be written
+    if s.pace != st.told {
+        st.told := s.pace
+        st.pace := float(s.pace)
+    }
+    speaker.use(st.pace, s.pitch)
+    return none
+}
+
+proc event(e) {
+    alloc code := e[0] & 127
+    if code == 2 {
+        alloc key := f"{e[1]}"
+        if has_key(KEYS, key) { pressed(KEYS[key]) }
+        return none
+    }
+    if code != 28 { return none }
+    alloc id := w.u32(e, 4)
+    alloc what := x11.atom_name(st.x, w.u32(e, 8))
+    if id == st.x.root {
+        if what == "_NET_ACTIVE_WINDOW" { return look_at_front() }
+        if what == "_OMG_HUSH" { return speaker.stop() }
+        if what == "_NET_CLIENT_LIST" { return tidy() }
+        return none
+    }
+    if e[16] == 1 { return none }
+    # what a program says may be nonsense
+    try {
+        if what == "_OMG_ACCESS" { heard(id) }
+        if what == "_OMG_WHOLE" { answered(id) }
+    } except err {
+        emit f"omg-reader: {title_of(id)} says nonsense: {err}"
+        dict_delete(known, f"{id}")
+    }
+    return none
+}
+# Forget windows that are gone, as soon as there are many.
+proc tidy() {
+    if length(dict_keys(known)) < 200 { return none }
+    for each in [known, met] {
+        for key in dict_keys(each) { if int(key) != st.front { dict_delete(each, key) } }
+    }
+    return none
+}
+
+proc connect() {
+    alloc key := env_get("OMG_READER") ?? ""
+    if length(key) != 32 { exit_with_error("omg-reader: this is started by omg-desktop: switch it on with the logo key, Alt and S, or in the settings") }
+    alloc x := x11.connect(none)
+    st.x := x
+    alloc numbers := []
+    for i in 0..4 {
+        alloc v := 0
+        for c in key[i * 8:i * 8 + 8] { v := v * 16 + str_find("0123456789abcdef", c) }
+        append(numbers, v)
+    }
+    x11.wish(x, x.root, "_OMG_READER", numbers)
+    x11.watch(x, x.root, x11.PROPERTIES)
+    for k in KEYS { x11.grab_key(x, int(k), HELD) }
+    x11.settle(x)
+    return none
+}
+
+proc main() {
+    if length(args) == 3 and args[1] == "--log" { speaker.log_to(args[2]) } elif length(args) != 1 { exit_with_error("usage: omg-reader [--log FILE]") }
+    look_at_settings()
+    connect()
+    interrupted()
+    tell("Screen reader on")
+    st.greets := true
+    look_at_front()
+    loop st.x.open and interrupted() == 0 {
+        look_at_settings()
+        alloc ms := speaker.tick()
+        if speaker.st.why != st.why {
+            st.why := speaker.st.why
+            if st.why != "" { emit f"omg-reader: no sound: {st.why}" }
+        }
+        if st.due > 0 {
+            alloc left := st.due - time_ms()
+            if left <= 0 { give_up_waiting() } elif left < ms { ms := left }
+        }
+        alloc e := x11.event(st.x, ms)
+        loop e != none {
+            event(e)
+            e := x11.event(st.x, 0)
+        }
+    }
+    if st.x.open {
+        tell("Screen reader off")
+        alloc end := time_ms() + 3000
+        loop speaker.busy() and speaker.st.why == "" and time_ms() < end { sleep_ms(speaker.tick() > 20 ? 20 : 5) }
+        speaker.stop()
+        x11.close(st.x)
+    }
+    return none
+}
+
+main()

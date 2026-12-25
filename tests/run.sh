@@ -56,6 +56,7 @@ BESIDE=(
     login
     desktop
     desktop-shell
+    reader
     speech
     drag
     init
