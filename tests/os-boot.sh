@@ -315,7 +315,7 @@ assert_contains "and with random system calls on it" "11 files" "$osb_build"
 # largest once, not twice.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/umap.omg; } > "$OSB_W/umap.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/umap.omg" "$OSB_W/umap" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --size 25 --add "$OSB_W/umap=bin/umap" "$OSB_W/maps" 2>&1)
+osb_build=$("$OSB_W/build_os" --size 28 --add "$OSB_W/umap=bin/umap" "$OSB_W/maps" 2>&1)
 assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
@@ -3483,8 +3483,91 @@ assert_eq "and its files are not in /media as well" "0" "$(grep -c 'crypt0.* is 
 osb_stop
 }
 
+# === Filesystems that programs look after ===================================
+osb_part_foreign() {
+section "OMG-OS: disks of Linux and Windows, and filesystems as programs"
+osb_d="$OSB_W/foreign"
+mkdir -p "$osb_d"
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufuse.omg; } > "$osb_d/ufuse.omg"
+"$OMG_NATIVE" --build --raw "$osb_d/ufuse.omg" "$osb_d/ufuse" >/dev/null 2>&1
+"$OMG_NATIVE" --build --raw tools/unix/raw/mount.omg "$osb_d/mount" >/dev/null 2>&1
+"$OMG_NATIVE" --build tools/os/foreign/mount.omg "$osb_d/omg-mount" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/foreign/foreign_test.omg "$osb_d/uforeign" >/dev/null 2>&1
+osb_add=(--add "$osb_d/mount=bin/umount")
+for osb_p in ufuse mount omg-mount uforeign; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
+for osb_p in ext4 inline ext2 crash clusters ntfs asleep; do
+    gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
+    # Users and groups have 16 bits here. Who does not fit in there is nobody.
+    sed 's/:70000 /:65534 /' "tests/foreign/disks/$osb_p.txt" > "$osb_d/$osb_p.txt"
+    osb_add+=(--add "$osb_d/$osb_p.txt=want/$osb_p")
+done
+osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
+assert_contains "an image with programs for that" "29 files" "$osb_build"
+
+# A stick with FAT, which the kernel mounts by itself, beside them.
+osb_fat=()
+if command -v mkfs.fat >/dev/null; then
+    mkfs.fat -C -n PLAIN "$osb_d/fat.img" 4096 >/dev/null 2>&1
+    osb_fat=(-drive "if=none,id=d9,format=raw,file=$osb_d/fat.img" -device usb-storage,id=st2,drive=d9,bus=usb.0)
+fi
+osb_start foreign "$osb_d/os.img" -M q35 -smp 2 -nic none -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -drive "if=none,id=d1,format=raw,snapshot=on,file=$osb_d/ext4.img" -device ide-hd,drive=d1,bus=ide.1 \
+    -drive "if=none,id=d2,format=raw,snapshot=on,file=$osb_d/inline.img" -device ide-hd,drive=d2,bus=ide.2 \
+    -drive "if=none,id=d3,format=raw,snapshot=on,file=$osb_d/ext2.img" -device ide-hd,drive=d3,bus=ide.3 \
+    -drive "if=none,id=d4,format=raw,snapshot=on,file=$osb_d/crash.img" -device ide-hd,drive=d4,bus=ide.4 \
+    -drive "if=none,id=d5,format=raw,snapshot=on,file=$osb_d/clusters.img" -device ide-hd,drive=d5,bus=ide.5 \
+    -drive "if=none,id=d6,format=raw,snapshot=on,file=$osb_d/ntfs.img" -device virtio-blk-pci,drive=d6 \
+    -drive "if=none,id=d7,format=raw,snapshot=on,file=$osb_d/asleep.img" -device virtio-blk-pci,drive=d7 \
+    -device qemu-xhci,id=usb -drive "if=none,id=d8,format=raw,snapshot=on,file=$osb_d/clusters.img" -device usb-storage,id=st1,drive=d8,bus=usb.0 "${osb_fat[@]}"
+osb_wait '^\[OMG-OS\] Desktop ready'
+
+# osb_printed <command> <last line>: run it, and show what it has printed on the terminal
+osb_printed() {
+    local seen
+    seen=$(grep -c "^\\[TERM\\] $2" "$OSB_LOG")
+    osb_type "$1"
+    osb_wait "^\\[TERM\\] $2" $((seen + 1))
+    tr -d '\r' < "$OSB_LOG" | sed -n "/^\\[TERM\\] .*\\\$ $1\$/,/^\\[TERM\\] $2/p" | sed -n '1d; s/^\[TERM\] //p' | grep -v '^Stopped: '
+}
+osb_type "mkdir mnt"
+osb_wait '^\[TERM\] Created'
+osb_type "uforeign mounts /mnt sdb-ext4 sdc-inline sdd-ext2 sde-crash sdf-clusters vda-ntfs vdb-asleep"
+osb_wait '^\[TERM\] mounts done'
+for osb_p in "ext4: all 382" "inline: all 157" "ext2: all 157" "crash: all 69" "clusters: all 69" "ntfs: all 296" \
+    "asleep: (Windows is only asleep, an) all 81"; do
+    assert_eq "${osb_p%%:*}: every file is the same" "1" "$(grep -c "^\[TERM\] $osb_p are the same" "$OSB_LOG")"
+done
+assert_eq "and after umount none of them is there" "1" "$(grep -c '^\[TERM\] mounts done, 0 left' "$OSB_LOG")"
+
+assert_eq "without saying where, they are in /media, each of them once" "$(cat tests/fixtures/os/uforeign.media)" \
+    "$(osb_printed "uforeign media vda vdb" "media done" | grep -v PLAIN)"
+[ "${#osb_fat[@]}" -eq 0 ] ||
+    assert_eq "and a stick of the kernel's own beside them" "2" "$(grep -c '^\[TERM\] /dev/sdh /media/PLAIN vfat rw' "$OSB_LOG")"
+
+osb_type "omg-mount /dev/sdg /mnt"
+osb_type "uforeign there /mnt"
+osb_wait '^\[TERM\] /mnt has [1-9]'
+assert_eq "one on a USB stick" "0" "$?"
+osb_monitor "device_del st1"
+osb_wait '^\[OMG-OS\] USB .* unplugged'
+osb_type "uforeign files /mnt"
+osb_wait '^\[TERM\] files: '
+assert_eq "without the stick there are errors and nothing else" "0" "$?"
+osb_type "umount /mnt"
+osb_type "uforeign there /mnt"
+osb_wait '^\[TERM\] /mnt has 0$'
+assert_eq "and it can be let go" "0" "$?"
+
+assert_eq "a filesystem that a program looks after is as on Linux" "$(cat tests/fixtures/os/ufuse.out)" "$(osb_printed "ufuse" "fuse done")"
+assert_eq "programs that hang, die or lie" "$(cat tests/fixtures/os/ufuse.alone)" "$(osb_printed "ufuse alone" "fuse done")"
+assert_eq "nonsense for answers" "the memory is there again
+remove the directory = 0
+fuse done" "$(osb_printed "ufuse mad 1 15" "fuse done")"
+osb_stop
+}
+
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large gpt install choose update beside crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi

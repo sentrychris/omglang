@@ -4,6 +4,11 @@
 #
 #   list IMAGE            every file on a disk of another system, as tools/os/foreign reads it
 #   tree DIR              the same of a directory, as this system shows it
+#   mounts DIR DISK-NAME...
+#                         on OMG OS: mounts each disk with omg-mount and says whether all is as
+#                         in the file /want/NAME
+#   there DIR             how many names are in it
+#   files DIR             reads all that is below it, and counts what cannot be read
 #   notes IMAGE           what a person is told about it
 #   change IMAGE SEED N   reads the disk n times, each time with other bytes in it changed
 #   ask IMAGE SEED N      n questions as the kernel puts them, with nonsense in them
@@ -17,6 +22,7 @@
 import "std/bytes" as bytes
 import "std/crypto" as crypto
 import "std/list" as lists
+import "std/str" as str
 import "../../tools/os/foreign/disk.omg" as disk
 import "../../tools/os/foreign/ext4.omg" as ext4
 import "../../tools/os/foreign/ntfs.omg" as ntfs
@@ -69,7 +75,7 @@ proc list(fs, nr, path) {
     return none
 }
 
-proc tree(top, path) {
+proc tree(top, path, say) {
     for name in lists.sort(read_dir(top + path)) {
         alloc full := f"{top}{path}/{name}"
         alloc i := file_info(full)
@@ -80,10 +86,97 @@ proc tree(top, path) {
             more := crypto.sha256_hex(file_read(f))
             file_close(f)
         }
-        emit line(f"{path}/{name}", i, i.mtime, more)
-        if i.kind == "dir" { tree(top, f"{path}/{name}") }
+        say(line(f"{path}/{name}", i, i.mtime, more))
+        if i.kind == "dir" { tree(top, f"{path}/{name}", say) }
     }
     return none
+}
+
+# What `tree` finds has to be what is in the file with a list. Links that begin at the top of
+# the disk begin at `dir` here.
+proc same(file, dir) {
+    alloc want := str.split_lines(bytes_to_string(to_bytes(file_read(file_open(file, "rb")))))
+    alloc s := {at: 0, wrong: 0}
+    tree(dir, "", proc(l) {
+        if s.at >= length(want) or want[s.at] != str.replace_all(l, f" {dir}/", " /") {
+            s.wrong += 1
+            if s.wrong <= 5 { emit f"not the same: {l}" }
+        }
+        s.at += 1
+        return none
+    })
+    return s.wrong == 0 and s.at == length(want) ? f"all {s.at} are the same" : f"{s.at} instead of {length(want)}, {s.wrong} are not the same"
+}
+
+proc run(argv) {
+    alloc p := process_start(argv, {stdout: "pipe", stdin: "null", stderr: "null"})
+    alloc out := to_bytes([])
+    loop true {
+        alloc b := tcp_read(p.stdout, 4096)
+        if length(b) == 0 { break }
+        out := out + b
+    }
+    alloc r := process_wait(p.process, -1)
+    return (r == 0 ? "" : f"{r} ") + bytes_to_string(out)
+}
+
+# On OMG OS: disks as ordinary files, one after the other in the same directory. After a
+# notice for people comes what is on it.
+proc mounts(dir, disks) {
+    for d in disks {
+        alloc [disk, name] := str.split(d, "-")
+        alloc said := run(["/bin/omg-mount", "/dev/" + disk, dir])
+        emit f"{name}: {length(said) > 0 ? "(" + said[:26] + ") " : ""}{same("/want/" + name, dir)}{run(["/bin/umount", dir])}"
+    }
+    emit f"mounts done, {length(read_dir(dir))} left"
+    return none
+}
+
+# On OMG OS: disks that are shown without saying where, for a user, and what the kernel
+# says then of all that is mounted in /media.
+proc media(disks) {
+    for d in disks {
+        emit str.trim(run(["/bin/omg-mount", "--owner", "1000:1000", "/dev/" + d]))
+        emit "once more: " + str.trim(run(["/bin/omg-mount", "/dev/" + d]))
+    }
+    alloc tell := proc() {
+        for line in str.split_lines(file_read(file_open("/proc/mounts", "r"))) {
+            if str.contains(line, " /media/") { emit line }
+        }
+        return none
+    }
+    tell()
+    for d in disks { emit "umount: " + str.trim(run(["/bin/umount", "/dev/" + d])) }
+    tell()
+    # What comes behind the options stays as it is.
+    alloc p := process_start(["/bin/mount", "-t", "fuse.none", "-o", "rootmode=40000", "/dev/nothing", "/mnt"], {stdin: "null", stderr: "pipe"})
+    process_wait(p.process, -1)                 # it says it in pieces
+    emit str.trim(bytes_to_string(tcp_read(p.stderr, 4096)))
+    emit "media done"
+    return none
+}
+
+# What comes of reading all of it when the disk is gone.
+proc files(dir) {
+    alloc s := {files: 0, errors: 0}
+    alloc walk := none
+    walk := proc(at) {
+        try {
+            for name in read_dir(at) {
+                try {
+                    alloc i := file_info(f"{at}/{name}")
+                    if i.kind == "dir" { walk(f"{at}/{name}") }
+                    if i.kind == "file" {
+                        alloc b := file_read(file_open(f"{at}/{name}", "rb"), 1000)
+                        if length(b) == 0 and i.size > 0 { s.errors += 1 } else { s.files += 1 }
+                    }
+                } except e { s.errors += 1 }
+            }
+        } except e { s.errors += 1 }
+        return none
+    }
+    walk(dir)
+    return f"{s.files} right, {s.errors} errors"
 }
 
 # --- damage -----------------------------------------------------------------------------
@@ -293,7 +386,11 @@ proc windows(path) {
 
 alloc what := args[1]
 if what == "change" or what == "ask" { st.seed := int(args[3]) }
-if what == "tree" { tree(args[2], "") }
+if what == "tree" { tree(args[2], "", proc(l) { emit l }) }
+if what == "mounts" { mounts(args[2], args[3:]) }
+if what == "media" { media(args[2:]) }
+if what == "there" { emit f"{args[2]} has {length(read_dir(args[2]))}" }
+if what == "files" { emit f"files: {files(args[2])}" }
 if what == "list" {
     alloc fs := open_disk(disk.open_file(args[2]))
     list(fs, fs.root, "")
