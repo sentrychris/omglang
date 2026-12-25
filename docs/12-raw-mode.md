@@ -195,7 +195,8 @@ proc lock(p) {
 | `__flt` `__fle` `__feq` | comparisons of two doubles. All are 0 when either is NaN |
 | `__i2f(n)` `__f2i(x)` | between Int and double; `__f2i` cuts towards zero |
 | `__f64_to_f32(x)` `__f32_to_f64(x)` | between the bits of a double and of a single |
-| `__fsqrt(x)` `__fsin(x)` `__fcos(x)` `__ftan(x)` `__flog(x)` `__fpow(x, y)` | what they say |
+| `__fsqrt(x)` `__fsin(x)` `__fcos(x)` `__ftan(x)` `__flog(x)` `__fpow(x, y)` | what they say. The three of an angle are good up to about 2^31 |
+| `__fsin_turns(f, g, k)` `__fcos_turns` `__ftan_turns` | the same of `k + f + g` quarter turns, with a whole `k` and two doubles that together are between -0.5 and 0.5, for an angle of which the full turns are taken off already |
 
 ### Calls and the stack
 
@@ -232,6 +233,7 @@ These need a kernel, except for the last three rows.
 | `__fxsave(p)` `__fxrstor(p)` | the x87 and SSE state, 512 bytes at a multiple of 16 |
 | `__cpuid(leaf, subleaf, p)` | stores EAX, EBX, ECX and EDX at `p` |
 | `__rdtsc()` `__get_rflags()` `__pause()` | |
+| `__fninit()` | the x87 as it is at the start, with all 64 bits of precision |
 
 ## Interrupts in a kernel image
 

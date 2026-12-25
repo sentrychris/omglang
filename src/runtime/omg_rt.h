@@ -3923,9 +3923,29 @@ static Value omg_builtin_log(Value v) {
     if (x <= 0.0) omg_panic("ValueError", "log() requires a positive number");
     return omg_float(log(x));
 }
-static Value omg_builtin_sin(Value v) { return omg_float(sin(omg_as_double(v))); }
-static Value omg_builtin_cos(Value v) { return omg_float(cos(omg_as_double(v))); }
-static Value omg_builtin_tan(Value v) { return omg_float(tan(omg_as_double(v))); }
+#ifdef __MINGW32__
+/* MinGW brings its own sin, which leaves the angle to the processor: that
+ * knows 66 bits of pi, and sin(1e22) comes out as 0.46 instead of -0.85.
+ * The library of Windows does it right. */
+static double omg_angle(const char *name, double x, double (*other)(double)) {
+    typedef double (*Fn)(double);
+    static HMODULE lib = NULL;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        lib = LoadLibraryW(L"ucrtbase.dll");
+        if (!lib) lib = LoadLibraryW(L"msvcrt.dll");
+    }
+    Fn fn = lib ? (Fn)(void *)GetProcAddress(lib, name) : NULL;
+    return fn ? fn(x) : other(x);
+}
+#define OMG_ANGLE(fn, x) omg_angle(#fn, x, fn)
+#else
+#define OMG_ANGLE(fn, x) fn(x)
+#endif
+static Value omg_builtin_sin(Value v) { return omg_float(OMG_ANGLE(sin, omg_as_double(v))); }
+static Value omg_builtin_cos(Value v) { return omg_float(OMG_ANGLE(cos, omg_as_double(v))); }
+static Value omg_builtin_tan(Value v) { return omg_float(OMG_ANGLE(tan, omg_as_double(v))); }
 
 /* === Long-tail conversion builtins ======================================= */
 

@@ -249,9 +249,8 @@ in `args`, `module_file` and `current_dir`.
   resolves names some other way (mDNS, a VPN's own resolver that is
   not in that file) is not followed. Windows uses the system resolver.
 - `pow` and the trigonometric functions come from x87 and can differ
-  from a C library in the last digit.
-- A float literal with more than 19 significant digits may be off by
-  one unit in the last place.
+  from a C library in the last digit. They are the nearest float almost
+  always, `sin`, `cos` and `tan` for angles of any size.
 - A traceback for very deep recursion shows the outermost 1024 frames
   and the innermost 8.
 - `bytes_to_string` does not check that its input is valid UTF-8.
