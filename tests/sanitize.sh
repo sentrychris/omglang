@@ -119,7 +119,7 @@ $(tail -n 6 "$CONF_DIR/err")"
 done
 
 section "Sanitizers: values that hold each other"
-assert_eq "are freed once, and nothing else is" "$(printf '%s\n' tree button counter even_odd lists local_class ring thrown '[]')" \
+assert_eq "are freed once, and nothing else is" "$(printf '%s\n' tree button counter even_odd lists local_class ring window thrown '[]')" \
     "$("$(san_binary tests/regression/cycle_memory.omg)" 200 2>&1)"
 
 section "Sanitizers: random programs"

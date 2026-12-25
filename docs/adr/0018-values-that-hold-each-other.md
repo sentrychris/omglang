@@ -31,8 +31,12 @@ cell. There no part of the runtime is in the middle of changing one.
 
 **When.** When as much memory for nodes was asked for as is in use, and
 at least 2 MiB. After a search that found little, there must also have
-been ten times as much time as the next one will take, or much more
-memory in use (128 MiB, then up to 8 times as much, at most 1 GiB more).
+been ten times as much time as the next one will take.
+
+Few nodes can hold much memory: the buttons of a window hold its picture.
+So there is also a search when the blocks above 1024 bytes (4096 through C) that are in use
+have grown by 8 MiB and to the double, or to 8 times as much, by at most
+1 GiB, after a search that freed less than an eighth of them.
 
 ## What it costs
 

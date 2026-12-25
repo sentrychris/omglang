@@ -157,8 +157,9 @@ and a child that know each other. `rt_collect` finds those. It takes away
 from each count what other lists, dicts, closures and cells hold; what
 is left over is held by the program, and everything that cannot be reached
 from there is freed. So that it can visit them all, these four live in
-pages of their own (`rt_node_alloc`). It runs when enough memory was asked
-for, and only where the program is about to make a list, a dict or a
+pages of their own (`rt_node_alloc`). It runs when enough of those four
+were asked for, or when the program's larger blocks have grown by 8 MiB and
+at least doubled, and only where the program is about to make a list, a dict or a
 cell. [ADR 18](adr/0018-values-that-hold-each-other.md) says what was weighed and
 what it costs. The C runtime does the same in `omg_collect`.
 
