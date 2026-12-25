@@ -1,0 +1,100 @@
+;;;omg
+
+# tests/folders/neighbours.omg: computers on a network that is not there
+#
+#     neighbours NAMES
+#
+# Answers the questions of `omg-folder find`, in a network namespace of its own where this
+# computer has the addresses 10.9.9.1 to 10.9.9.4 (tests/folders/mounted.sh makes it):
+#
+#   * NAMES at 127.0.0.53, as the service of tools/names does. It knows a NAS with shared
+#     folders and with SSH, whose name has a line's end in it.
+#   * what answers to WS-Discovery: two computers with Windows, a printer, and one that never
+#     says its name. The first only says where it is when it is asked for that, and its address
+#     is that of somebody else. The second has a name that leads to somebody else.
+#
+# Goes on until its input ends.
+
+import "std/str" as str
+import "../../tools/names/message.omg" as message
+import "../../tools/names/real.omg" as real
+
+alloc GROUP := "239.255.255.250"
+alloc HOSTS := [
+    {at: "10.9.9.1", id: "urn:uuid:1", says: "WINPC/Workgroup:HOME", where: false},
+    {at: "10.9.9.2", id: "urn:uuid:2", says: none, where: true},
+    {at: "10.9.9.3", id: "urn:uuid:3", says: "Other\\Domain:X", where: true},
+    {at: "10.9.9.4", id: "urn:uuid:4", says: "", where: true}
+]
+
+alloc names := udp_open("127.0.0.53", int(args[1]))
+alloc whole := tcp_listen("127.0.0.53", int(args[1]))
+alloc group := udp_open(GROUP, 3702)
+for m in HOSTS {
+    m.udp := udp_open(m.at, 0)
+    m.web := tcp_listen(m.at, 0)
+    m.port := str.split(tcp_local(m.web), ":")[1]
+}
+
+proc low_of(name, kind, data) { return message.record(name, kind, 60, data) }
+proc answer(data) {
+    alloc m := message.read(data)
+    alloc q := m.questions[0]
+    alloc out := {id: m.id, flags: 0x8180, questions: m.questions, answers: [], more: []}
+    alloc name := message.low(q.name)
+    for [type, at] in [["_smb._tcp.local", 445], ["_ssh._tcp.local", 2200]] {
+        if name != type or q.kind != message.PTR { continue }
+        alloc who := (at == 445 ? "The NAS" : "The\\010NAS") + "." + type
+        append(out.answers, low_of(type, message.PTR, message.name_data(who)))
+        append(out.more, low_of(who, message.SRV, [0, 0, 0, 0, at >> 8, at & 255] + [x for x in message.name_data("nas.local")]))
+    }
+    if name == "winpc.local" and q.kind == message.A { append(out.answers, low_of("winpc.local", message.A, [10, 9, 9, 1])) }
+    if name == "other.local" and q.kind == message.A { append(out.answers, low_of("other.local", message.A, [10, 9, 9, 77])) }
+    return message.write(out)
+}
+
+proc envelope(body) { return "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body>" + body + "</s:Body></s:Envelope>" }
+proc matched(kind, m, where) {
+    alloc at := where ? f"<d:XAddrs>https://{m.at}:1/ http://10.9.9.77:{m.port}/{m.id}/</d:XAddrs>" : ""
+    return string_bytes(envelope(f"<d:{kind}Matches><d:{kind}Match><a:EndpointReference><a:Address>{m.id}</a:Address></a:EndpointReference>{at}</d:{kind}Match></d:{kind}Matches>"))
+}
+proc asked(t, from, port) {
+    for m in HOSTS {
+        if str.contains(t, "/Probe<") {
+            udp_send(m.udp, string_bytes("nonsense"), from, port)
+            udp_send(m.udp, matched("Probe", m, m.where), from, port)
+        }
+        if str.contains(t, "/Resolve<") and str.contains(t, f"<wsa:Address>{m.id}<") { udp_send(m.udp, matched("Resolve", m, true), from, port) }
+    }
+    return none
+}
+alloc silent := []
+proc called(m) {
+    alloc c := tcp_accept(m.web)
+    if m.says == "" { return append(silent, c) }
+    alloc t := ""
+    loop not str.contains(t, "</soap:Envelope>") {
+        alloc b := tcp_read(c, 65536)
+        if length(b) == 0 { break }
+        t += bytes_to_string(b)
+    }
+    alloc right := str.contains(t, f"POST /{m.id}/ HTTP/1.1\r\n") and str.contains(t, "transfer/Get<") and str.contains(t, f">{m.id}<")
+    alloc body := envelope(not right ? "<Fault/>" : (m.says == none ? "<Printer/>" : f"<m:Relationship><m:Host><p:Computer>{m.says}</p:Computer></m:Host></m:Relationship>"))
+    real.write_all(c, string_bytes(f"HTTP/1.1 200 OK\r\nContent-Length: {length(body)}\r\n\r\n{body}"))
+    return tcp_close(c)
+}
+
+alloc mine := file_open("/dev/fd/0", "rb")
+emit "ready"
+loop true {
+    for h in tcp_poll([mine, names, whole, group, *[m.web for m in HOSTS]], [], -1)[0] {
+        if h == mine { exit(0) }
+        if h == whole { tcp_close(tcp_accept(h)) }
+        if h in [names, group] {
+            alloc got := udp_recv(h, 0)
+            if got == none { continue }
+            if h == names { udp_send(h, answer(got[0]), got[1], got[2]) } else { asked(bytes_to_string(got[0]), got[1], got[2]) }
+        }
+        for m in HOSTS { if h == m.web { called(m) } }
+    }
+}
