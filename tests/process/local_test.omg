@@ -6,20 +6,44 @@
 #   local_test DIR COMMAND...
 #
 # DIR is an empty directory to work in, and COMMAND... starts this
-# program. `COMMAND... --child PATH` is a server at that socket that
-# answers one line and ends.
+# program. `COMMAND... --child PATH N` is a server at that socket that
+# answers N callers and ends, and `COMMAND... --ask PATH N` calls it N times.
 
 import "std/process" as process
 
+# What the server at `path` answers, up to where it hangs up.
+proc ask(path) {
+    alloc c := tcp_connect("unix:" + path, 0)
+    tcp_write(c, "good evening")
+    alloc answer := ""
+    loop true {
+        alloc got := tcp_read(c, 100)
+        if length(got) == 0 { break }
+        answer := answer + bytes_to_string(got)
+    }
+    tcp_close(c)
+    return answer
+}
+
 alloc at := 1
-loop at < length(args) and args[at] != "--child" { at := at + 1 }
+loop at < length(args) and args[at] != "--child" and args[at] != "--ask" { at := at + 1 }
+if at < length(args) and args[at] == "--ask" {
+    for i in 0..int(args[at + 2]) {
+        alloc answer := ask(args[at + 1])
+        if answer != "you said good evening" { emit answer }
+        emit i + 1
+    }
+    exit(0)
+}
 if at < length(args) {
     alloc server := tcp_listen("unix:" + args[at + 1], 0)
     emit "ready"
-    alloc c := tcp_accept(server)
-    alloc got := bytes_to_string(tcp_read(c, 100))
-    tcp_write(c, "you said " + got)
-    tcp_close(c)
+    for i in 0..int(args[at + 2]) {
+        alloc c := tcp_accept(server)
+        alloc got := bytes_to_string(tcp_read(c, 100))
+        tcp_write(c, "you said " + got)
+        tcp_close(c)
+    }
     exit(0)
 }
 
@@ -124,7 +148,7 @@ proc test_limit() {
     # Reading from it waits, as from any other socket. (Not every program
     # on Windows can use a socket as its output.)
     if current_dir[1] != ":" {
-        alloc p := process_start(COMMAND + ["--child", DIR + "/slow"], {stdin: b, stdout: b})
+        alloc p := process_start(COMMAND + ["--child", DIR + "/slow", "1"], {stdin: b, stdout: b})
         check("and reading waits", bytes_to_string(tcp_read(a, 5)), "ready")
         process_stop(p.process, true)
         process_wait(p.process, -1)
@@ -154,21 +178,37 @@ proc test_limit() {
 # A program that listens, answers one caller and ends: what it answers, and
 # its exit code.
 proc ask_program() {
-    alloc p := process_start(COMMAND + ["--child", DIR + "/other"], {stdout: "pipe"})
+    alloc p := process_start(COMMAND + ["--child", DIR + "/other", "1"], {stdout: "pipe"})
     alloc said := bytes_to_string(tcp_read(p.stdout, 100))
     if said[0:5] != "ready" { return ["not ready but " + said, process_wait(p.process, -1)] }
-    alloc c := tcp_connect("unix:" + DIR + "/other", 0)
-    tcp_write(c, "good evening")
-    alloc answer := ""
-    loop true {
-        alloc got := tcp_read(c, 100)
-        if length(got) == 0 { break }
-        answer := answer + bytes_to_string(got)
-    }
-    tcp_close(c)
+    alloc answer := ask(DIR + "/other")
     alloc code := process_wait(p.process, -1)
     tcp_close(p.stdout)
     return [answer, code]
+}
+
+# One program asks another `times` times. Windows can lose the end of what a
+# program waits for, when it comes right after the last bytes; so this is
+# done often, and by a program that can be stopped when it waits for ever.
+proc ask_often(times) {
+    alloc where := [DIR + "/often", "" + times]
+    alloc server := process_start(COMMAND + ["--child"] + where, {stdout: "pipe"})
+    tcp_read(server.stdout, 100)
+    alloc said := file_open(DIR + "/said", "w")
+    alloc caller := process_start(COMMAND + ["--ask"] + where, {stdout: said})
+    file_close(said)
+    alloc code := process_wait(caller.process, 60000)
+    for p in code == none ? [caller, server] : [server] {
+        process_stop(p.process, true)
+        process_wait(p.process, -1)
+    }
+    tcp_close(server.stdout)
+    alloc said_by_caller := read_file(DIR + "/said")
+    alloc done := 0
+    for c in said_by_caller { if c == "\n" { done := done + 1 } }
+    if code == 0 and done == times { return "all of them" }
+    alloc how := code == none ? "still waits" : "ended with code " + code
+    return f"the caller {how} after {done} lines, at the end: {said_by_caller[-60:]}"
 }
 
 # Another program at the other end, and nobody inherits a socket.
@@ -181,13 +221,14 @@ proc test_processes() {
         if answer != ["you said good evening", 0] { append(wrong, answer) }
     }
     check("and so do twenty more", wrong, [])
+    check("one that answers 500 callers", ask_often(500), "all of them")
 
     # While a program runs that was started in between, closing our end
     # is still the end for the one who listens.
     alloc server := tcp_listen("unix:" + DIR + "/end", 0)
     alloc a := tcp_connect("unix:" + DIR + "/end", 0)
     alloc b := tcp_accept(server)
-    alloc p := process_start(COMMAND + ["--child", DIR + "/later"], {stdout: "pipe"})
+    alloc p := process_start(COMMAND + ["--child", DIR + "/later", "1"], {stdout: "pipe"})
     tcp_read(p.stdout, 100)
     tcp_close(a)
     check("closed is closed", [tcp_poll([b], [], 20000)[0], length(tcp_read(b, 10))], [[b], 0])

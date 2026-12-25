@@ -5787,7 +5787,8 @@ typedef struct {
     omg_sock_t fd;  /* OS socket; the HANDLE of a pipe on Windows */
     int used;
     int kind;       /* OMG_H_... */
-    int nowait;     /* a pipe that must not wait (Windows) */
+    int nowait;     /* a pipe or local socket that must not wait (Windows) */
+    int local;      /* a socket that is a file on this machine */
 } OmgTcpEntry;
 
 #define OMG_MAX_TCP 4096
@@ -5801,6 +5802,7 @@ static int omg_tcp_alloc(omg_sock_t fd, int kind) {
             omg_tcp_table[i].used = 1;
             omg_tcp_table[i].kind = kind;
             omg_tcp_table[i].nowait = 0;
+            omg_tcp_table[i].local = 0;
             return OMG_SOCK_BASE + i + 1;
         }
     }
@@ -5812,6 +5814,32 @@ static OmgTcpEntry *omg_tcp_get(int64_t handle) {
     int64_t idx = handle - OMG_SOCK_BASE - 1;
     if (idx < 0 || idx >= OMG_MAX_TCP || !omg_tcp_table[idx].used) return NULL;
     return &omg_tcp_table[idx];
+}
+
+/* A handle for a socket that is a file on this machine. */
+static Value omg_local_socket(omg_sock_t fd, int kind) {
+    int h = omg_tcp_alloc(fd, kind);
+    omg_tcp_get(h)->local = 1;
+    return omg_int((int64_t)h);
+}
+
+/* Windows does not always tell a recv that waits already that the other end
+ * of a local socket has closed, when that comes right after its last bytes:
+ * then it waits for ever. WSAPoll knows, and so does a recv that is called
+ * afterwards. So the waiting is done by WSAPoll, in steps in case that
+ * misses it too. */
+static void omg_local_wait(const OmgTcpEntry *e) {
+#ifdef _WIN32
+    WSAPOLLFD one;
+    if (!e->local || e->nowait) return;
+    do {
+        one.fd = e->fd;
+        one.events = POLLRDNORM;
+        one.revents = 0;
+    } while (WSAPoll(&one, 1, 200) == 0);
+#else
+    (void)e;
+#endif
 }
 
 /* The entry of a socket, for what works on nothing else. */
@@ -6042,7 +6070,7 @@ static Value omg_unix_listen(const OmgUnixAddr *sa, const char *host) {
         omg_sock_close(fd);
         omg_panicf("ValueError", "tcp_listen: cannot bind '%s': %s", host, why);
     }
-    return omg_int((int64_t)omg_tcp_alloc(fd, OMG_H_LISTENER));
+    return omg_local_socket(fd, OMG_H_LISTENER);
 }
 
 static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
@@ -6055,7 +6083,7 @@ static Value omg_unix_connect(const OmgUnixAddr *sa, const char *host) {
         omg_panicf("ValueError", "tcp_connect: cannot connect to '%s': %s", host, why);
     }
     omg_sock_prepare(fd);
-    return omg_int((int64_t)omg_tcp_alloc(fd, OMG_H_CONN));
+    return omg_local_socket(fd, OMG_H_CONN);
 }
 
 static Value omg_builtin_tcp_listen(Value host, Value port) {
@@ -6120,6 +6148,7 @@ static Value omg_builtin_tcp_accept(Value h) {
      * starts out blocking, whatever it came from. */
     omg_sock_set_nonblocking(client_fd, 0);
     omg_sock_prepare(client_fd);
+    if (e->local) return omg_local_socket(client_fd, OMG_H_CONN);
     return omg_int((int64_t)omg_tcp_alloc(client_fd, OMG_H_CONN));
 }
 
@@ -6342,6 +6371,7 @@ static Value omg_builtin_tcp_read(Value h, Value maxbytes) {
             omg_panicf("ValueError", "tcp_read: %s", omg_pipe_errstr());
         }
     } else for (;;) {
+        omg_local_wait(&e);
         n = (int64_t)omg_sock_read(e.fd, buf, cap);
         if (n >= 0 || !OMG_SOCK_EINTR()) break;
     }
@@ -6459,6 +6489,7 @@ static Value omg_builtin_tcp_nonblocking(Value h, Value on) {
     if (omg_sock_set_nonblocking(e->fd, omg_truthy(on)) != 0) {
         omg_panicf("ValueError", "tcp_nonblocking: %s", omg_sock_errstr());
     }
+    e->nowait = omg_truthy(on);
     return omg_none();
 }
 
