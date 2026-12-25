@@ -1,0 +1,715 @@
+# tools/os/kernel/fsdisk.omg
+#
+# OMGFS volumes as a whole (raw-mode x86-64): making changes permanent, room, and
+# mounting. The format is described in tools/os/OMGFS.md.
+
+# How much of what is kept back (V_KEEP) a change must leave.
+alloc LEAVE_ALL        := 0               # what makes something new
+alloc LEAVE_SOME       := 1               # what changes something
+alloc LEAVE_NONE       := 2               # what removes something: that works on a full disk
+
+alloc fs_at_once       := 0               # the change that is being made does not wait
+
+# === Room ===================================================================
+
+# Free blocks that nobody has asked for, those that are kept back counted.
+proc fs_left(v) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    alloc n := t.free + t.spare_n
+    if __peek64(v + V_STORE) != 0 { n := max2(min2(n, shm_pages_left()), 0) }
+    return n - __peek64(v + V_RESERVED)
+}
+
+# What a file that is being written can have. Its blocks also take room in the tree.
+proc fs_room(v) {
+    if __peek64(v + V_TREE) == 0 {
+        return pmm_free_pages                   # memory with the interface of a file
+    }
+    alloc t := Tree(__peek64(v + V_TREE))
+    # Those that are not on the disk yet may all come to different places.
+    alloc items := min2(t.loose, t.loose_runs) + __peek64(v + V_RESERVED)
+    return fs_left(v) - __peek64(v + V_KEEP) - fs_growth(__peek64(v + V_BUSY), items)
+}
+
+# How many blocks the tree may need for telling where new blocks of files are, that are in
+# so many chunks (files.omg). For each chunk two leaves that there are, and what is above
+# them; and so many more items, in leaves that may be a quarter full.
+proc fs_growth(chunks, items) {
+    return chunks * 4 + (items >> 4)
+}
+
+# What programs are told: with those that are about to become free.
+proc fs_free_blocks(v) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    return max2(fs_room(v) + t.freed, 0)
+}
+
+# And if there was nothing in it.
+proc fs_all_blocks(v) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    if t.in_memory != 0 { return __peek64(v + V_BLOCKS) }
+    return max2(__peek64(v + V_BLOCKS) - fs_fixed_blocks(t.groups, t.desc_blocks) - __peek64(v + V_KEEP), 0)
+}
+
+# Blocks that belong to the filesystem from the start: the root of the tree is not one.
+proc fs_fixed_blocks(groups, desc_blocks) {
+    return FIXED_BLOCKS + 2 * desc_blocks + 2 * groups + 1
+}
+
+# There is no room. Returns 1 if there may be some now, because blocks were only
+# waiting to become free. Not in the middle of a change.
+proc fs_make_room(v) {
+    if __peek64(v + V_TREE) == 0 or fs_changing != 0 or __peek64(v + V_READONLY) != 0 {
+        return 0
+    }
+    if Tree(__peek64(v + V_TREE)).freed != 0 {
+        return fs_settle(v) == 0
+    }
+    if __peek64(v + V_REAP) != 0 {
+        alloc more := 1
+        alloc tries := 0
+        loop more > 0 and tries < 1000 {
+            more := fs_reap(v)
+            if Tree(__peek64(v + V_TREE)).freed != 0 { return 1 }
+            tries += 1
+        }
+        return 0
+    }
+    return 0
+}
+
+# === Changes ================================================================
+
+# Before a change to at most `n` items of the tree: whether all of it will be possible.
+# Returns 0 or an error.
+proc fs_begin(v, n, leave) {
+    return fs_begin_room(v, tree_needs(__peek64(v + V_TREE), n), leave)
+}
+
+# The same for a change that needs so many blocks.
+proc fs_begin_room(v, need, leave) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    if __peek64(v + V_DEAD) != 0 {
+        return 0 - EIO
+    }
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    if t.broken != 0 {
+        return 0 - EIO
+    }
+    if leave == LEAVE_ALL { need += __peek64(v + V_KEEP) }
+    if leave == LEAVE_SOME { need += __peek64(v + V_KEEP) >> 1 }
+    loop fs_left(v) < need {
+        if fs_make_room(v) == 0 {
+            if leave == LEAVE_NONE and t.in_memory != 0 { break }
+            return 0 - ENOSPC
+        }
+    }
+    alloc least := SPARE_MOST
+    if leave == LEAVE_NONE { least := SPARE_LEAST }
+    if tree_prepare(t) < least {
+        return 0 - ENOMEM
+    }
+    if free_ready(t, need) == 0 and leave != LEAVE_NONE {
+        return 0 - EIO                          # what is free there cannot be read
+    }
+    fs_changing := v
+    return 0
+}
+
+# The end of a change: from here on all of it counts, or with an error none of it.
+# On a volume that collects changes the disk gets to know later, by fs_settle.
+proc fs_commit(v) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    alloc r := ents_write(v)
+    fs_changing := 0
+    if t.broken != 0 { r := 0 - EIO }
+    if r != 0 {
+        return r
+    }
+    __poke64(v + V_CHANGES, __peek64(v + V_CHANGES) + 1)
+    if __peek64(v + V_LAZY) == LAZY_NEVER {
+        return 0                                # what is in memory is all there is
+    }
+    if __peek64(v + V_PENDING) == 0 { __poke64(v + V_PENDING, pit_ticks + 1) }
+    if __peek64(v + V_LAZY) == 0 or fs_at_once != 0 or t.changed > t.most >> 1 {
+        return fs_settle(v)
+    }
+    return 0
+}
+
+# Make all changes so far permanent, together. Returns 0 or an error. After an
+# error all files are what they were the last time.
+proc fs_settle(v) {
+    if __peek64(v + V_KIND) != VOL_OMGFS or __peek64(v + V_PENDING) == 0 {
+        return 0
+    }
+    if __peek64(v + V_DEAD) != 0 or __peek64(v + V_READONLY) != 0 {
+        return 0 - EIO
+    }
+    alloc t := Tree(__peek64(v + V_TREE))
+    if t.broken != 0 {
+        return 0 - EIO
+    }
+    fs_changing := v
+    alloc r := tree_commit(t)
+    fs_changing := 0
+    if r < 0 {
+        fs_not_taken(v)
+        return r
+    }
+    t.refused := 0
+    __poke64(v + V_PENDING, 0)
+    __poke64(v + V_SERIAL, t.serial)
+    return 0
+}
+
+# sys/diskd calls this again and again.
+proc fs_settle_old(v) {
+    alloc since := __peek64(v + V_PENDING)
+    if since == 0 or pit_ticks - since < FS_SETTLE_TICKS or __peek64(v + V_READONLY) != 0 {
+        return 0
+    }
+    return fs_settle(v)
+}
+
+# The disk did not take a commit, and may have lost anything written since the last one:
+# also contents of files that are not in memory any more. So all of it is given up, and
+# everyone hears of it. It goes on from the last commit if the disk takes this: the state
+# that it was to have, and may have all the same, must not be there when its blocks are
+# used for something else. If the next ones are not taken either, this ends.
+alloc REFUSED_MOST := 4
+
+proc fs_not_taken(v) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    t.refused += 1
+    of_all_failed(v)
+    __poke64(v + V_MARK, -1)                    # what the disk has lost of it does not matter now
+    alloc page := __peek64(v + V_PAGE)
+    __memset(page, 0, FS_BLOCK)
+    if t.broken == 0 and t.refused < REFUSED_MOST and fs_block_write(v, 1 + ((t.serial + 1) & 1), 1, page) != 0 {
+        if fs_block_flush(v) != 0 {
+            if __peek64(v + V_RAM) == 0 and fs_quiet == 0 {
+                ser_puts("[FS] The disk has refused a write. What was changed in the last seconds is lost.\n")
+            }
+            return tree_go_back(t)
+        }
+    }
+    __poke64(v + V_READONLY, 1)
+    # Not for the disk of the self-test, which is memory and refuses on purpose.
+    if __peek64(v + V_RAM) == 0 and fs_quiet == 0 {
+        ser_puts("[FS] The disk does not take writes. There will be no more until a restart.\n")
+        ser_puts("[FS] What was changed in the last seconds is lost then.\n")
+    }
+    return 0
+}
+
+alloc fs_damages       := 0
+
+# Something on the disk is not as it was written. Whoever wants it gets an error, and
+# the disk will say that it should be checked.
+proc fs_damaged(v, what) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    if t != 0 {
+        if (t.marks & STATE_CHECK) == 0 and __peek64(v + V_READONLY) == 0 {
+            t.marks := t.marks | STATE_CHECK
+            if __peek64(v + V_PENDING) == 0 and __peek64(v + V_LAZY) != LAZY_NEVER { __poke64(v + V_PENDING, pit_ticks + 1) }
+        }
+    }
+    fs_damages += 1
+    if fs_damages <= 20 and fs_quiet == 0 {
+        ser_puts("[FS] The disk is damaged: ")
+        ser_puts(what)
+        ser_puts(".\n")
+    }
+    return 0
+}
+
+alloc fs_quiet         := 0               # the self-test does damage on purpose
+
+# Let go of what nobody has used lately. fs_enter calls this, when nobody is in the
+# middle of anything. With more than 1 in fs_crowded, memory is short.
+proc fs_tidy() {
+    alloc short := fs_crowded > 1
+    fs_crowded := 0
+    alloc i := 0
+    loop i < VOL_MAX and fs_vols != 0 {
+        alloc v := fs_vol_of(i << NODE_SHIFT)
+        i += 1
+        if v == 0 {
+            continue
+        }
+        if __peek64(v + V_KIND) != VOL_OMGFS {
+            continue
+        }
+        alloc t := Tree(__peek64(v + V_TREE))
+        if t.broken != 0 and t.in_memory == 0 { fs_fall_back(v) }
+        t := Tree(__peek64(v + V_TREE))
+        alloc keep := ents_most - (ents_most >> 3)
+        alloc nodes := t.most - (t.most >> 3)
+        if short {
+            keep := keep >> 3
+            nodes := nodes >> 3
+        }
+        if __peek64(v + V_KNOWN) > keep { ents_trim(v, keep) }
+        if t.count > nodes and t.in_memory == 0 { tree_trim(t, nodes) }
+    }
+    return 0
+}
+
+# Give back the memory of names, attributes and blocks of trees that nobody needs at the
+# moment. This waits for a second, and then whatever was held by its address is old.
+proc fs_forget_known() {
+    sched_sleep(ENTS_STAY)
+    fs_enter()
+    alloc i := 0
+    loop i < VOL_MAX and fs_vols != 0 {
+        alloc v := fs_vol_of(i << NODE_SHIFT)
+        i += 1
+        if v == 0 { continue }
+        if __peek64(v + V_KIND) != VOL_OMGFS { continue }
+        fs_settle(v)
+        ents_trim(v, 0)
+        looked_forget(v)
+        alloc t := Tree(__peek64(v + V_TREE))
+        if t.in_memory == 0 {
+            tree_trim(t, 0)
+            tree_prepare(t)
+            free_forget(t)
+        }
+    }
+    return fs_leave()
+}
+
+# A change was broken off, or the disk did not take it, and what is in memory cannot be
+# used any more. What the disk has can: go on with that.
+proc fs_fall_back(v) {
+    alloc old := Tree(__peek64(v + V_TREE))
+    alloc t := Tree(tree_new(v, old.groups, old.desc_blocks))
+    if t == 0 {
+        return 0
+    }
+    t.owner := old.owner
+    t.seed := old.seed
+    t.desc_a := old.desc_a
+    t.desc_b := old.desc_b
+    t.serial := old.serial
+    if tree_open(t, old.serial & 1) == 0 {
+        tree_close(t)
+        return 0
+    }
+    of_all_drop(v)
+    # Not the same blocks again: one of them may be what the disk does not take.
+    t.hint := old.hint
+    t.refused := old.refused
+    tree_close(old)
+    __poke64(v + V_TREE, t)
+    __poke64(v + V_PENDING, 0)
+    __poke64(v + V_REAP, 1)
+    ents_again(v)
+    of_all_again(v)
+    return 1
+}
+
+# === On the Disk ============================================================
+
+alloc FIXED_BLOCKS     := 16              # superblock, states, and room for later
+alloc FS_LEAST_BLOCKS  := 64
+
+alloc Super := __layout({
+    magic: 8, version: 4, block_size: 4,
+    blocks: 8,
+    uuid: [1, 16],
+    name: [1, 64],
+    made: 8,
+    can_ignore: 8, can_read: 8, must_know: 8,
+    sums: 4, group: 4,
+    desc_a: 8, desc_b: 8, desc_blocks: 4, _: 4,
+    seed: 8,
+    _: [1, 332],
+    crc: 4
+}, 512)
+
+alloc SUPER_MAGIC      := 0x00333053_46474D4F         # "OMGFS03", 0
+alloc SUPER_OLD        := 0x00323053_46474D4F         # "OMGFS02", 0
+
+alloc GROUPS_IN_BLOCK  := 512
+alloc DESC_BLOCKS_MOST := 895             # checksums that a state has room for: 55 TiB
+
+# How many of so many blocks a filesystem uses: a few that would be a group of their own
+# are left out.
+proc fs_fit(blocks) {
+    blocks := min2(blocks, DESC_BLOCKS_MOST * GROUPS_IN_BLOCK * GROUP_BLOCKS)
+    alloc rest := blocks & (GROUP_BLOCKS - 1)
+    if blocks > GROUP_BLOCKS and rest < FS_LEAST_BLOCKS { blocks -= rest }
+    return blocks
+}
+
+# Whether a superblock is whole, and one that this kernel can use, with at most `limit`
+# blocks.
+proc super_is_right(s, limit) {
+    s := Super(s)
+    if s.magic != SUPER_MAGIC or s.crc != fs_sum(s, 508) or s.version != 3 or s.block_size != FS_BLOCK {
+        return 0
+    }
+    if s.must_know != 0 or s.sums != 1 or s.group != GROUP_BLOCKS {
+        return 0
+    }
+    if s.blocks < FS_LEAST_BLOCKS or s.blocks > limit or s.blocks != fs_fit(s.blocks) {
+        return 0
+    }
+    alloc groups := (s.blocks + GROUP_BLOCKS - 1) >> GROUP_SHIFT
+    alloc n := (groups + GROUPS_IN_BLOCK - 1) // GROUPS_IN_BLOCK
+    return s.desc_blocks == n and s.desc_a == FIXED_BLOCKS and s.desc_b == FIXED_BLOCKS + n
+}
+
+# How many blocks only removing files may use: enough for some changes one after the
+# other, and little on a small disk.
+proc fs_keep_back(blocks) {
+    return min2(max2(blocks >> 6, 16), 1024)
+}
+
+# === Mounting ===============================================================
+
+proc fs_close_volume(v) {
+    if v == 0 {
+        return 0
+    }
+    if __peek64(v + V_KIND) == VOL_FAT {
+        return fat_close_volume(v)
+    }
+    of_forget(v)
+    ents_close(v)
+    tree_close(__peek64(v + V_TREE))
+    pmm_free_range(__peek64(v + V_BUF), FS_BOUNCE)
+    pmm_free_page(__peek64(v + V_PAGE))
+    return kfree(v)
+}
+
+# A volume with nothing known about it yet.
+proc fs_new_volume(blocks) {
+    alloc v := kcalloc(V_SIZE)
+    if v == 0 {
+        return 0
+    }
+    if second_buf == 0 {
+        second_buf := kcalloc(__sizeof(Second))
+        of_starts := pmm_alloc_page()
+        of_olds := of_starts + CHUNK_BLOCKS * 2
+    }
+    alloc groups := (blocks + GROUP_BLOCKS - 1) >> GROUP_SHIFT
+    __poke64(v + V_BLOCKS, blocks)
+    __poke64(v + V_KEEP, fs_keep_back(blocks))
+    __poke64(v + V_MARK, -1)
+    __poke64(v + V_BUF, pmm_alloc_pages(FS_BOUNCE))
+    __poke64(v + V_PAGE, pmm_alloc_page())
+    __poke64(v + V_TREE, tree_new(v, groups, (groups + GROUPS_IN_BLOCK - 1) // GROUPS_IN_BLOCK))
+    alloc ok := ents_open(v)
+    if __peek64(v + V_BUF) == 0 or __peek64(v + V_PAGE) == 0 or __peek64(v + V_TREE) == 0 or second_buf == 0 or of_starts == 0 { ok := 0 }
+    if ok == 0 {
+        fs_close_volume(v)
+        return 0
+    }
+    return v
+}
+
+# Mount the filesystem in memory at `ram` that is `limit` blocks long. Returns the
+# volume, or 0 when there is none that is whole.
+proc fs_mount(ram, limit) {
+    return fs_mount_from(ram, limit, 0, 0)
+}
+
+# The same for the one that starts at sector `lba` of `disk`.
+proc fs_mount_disk(disk, lba, sectors) {
+    return fs_mount_from(0, __lsr(sectors, 3), disk, lba)
+}
+
+# Read block `at` of what may be a filesystem.
+proc fs_look_at(ram, disk, lba, at, buf) {
+    if ram != 0 {
+        __memcpy(buf, ram + at * FS_BLOCK, FS_BLOCK)
+        return 1
+    }
+    return disk_io(disk, 0, lba + at * FS_BLOCK_SECTORS, FS_BLOCK_SECTORS, buf)
+}
+
+proc fs_mount_from(ram, limit, disk, lba) {
+    alloc s := Super(pmm_alloc_page())
+    if s == 0 or limit < FS_LEAST_BLOCKS {
+        pmm_free_page(s)
+        return 0
+    }
+    alloc ok := fs_look_at(ram, disk, lba, 0, s)
+    if ok != 0 and s.magic == SUPER_OLD {
+        if fs_quiet == 0 { ser_puts("[FS] This disk is from an older version of OMG OS (OMGFS 2), and cannot be read any more. Nothing on it is changed.\n") }
+        pmm_free_page(s)
+        return 0
+    }
+    if ok != 0 { ok := super_is_right(s, limit) }
+    if ok == 0 {
+        # There is a copy at the end.
+        ok := fs_look_at(ram, disk, lba, fs_fit(limit) - 1, s)
+        if ok != 0 { ok := super_is_right(s, limit) }
+        if ok != 0 and fs_quiet == 0 { ser_puts("[FS] The first block of the disk is damaged. There is a copy, and the disk should be repaired.\n") }
+    }
+    if ok == 0 {
+        pmm_free_page(s)
+        return 0
+    }
+    alloc v := fs_new_volume(s.blocks)
+    if v != 0 {
+        __poke64(v + V_RAM, ram)
+        __poke64(v + V_DISK, disk)
+        __poke64(v + V_LBA, lba)
+        __poke64(v + V_SECTORS, s.blocks * FS_BLOCK_SECTORS)
+        __poke64(v + V_LAZY, ram == 0)
+        alloc t := Tree(__peek64(v + V_TREE))
+        t.owner := __peek64(s + Super.uuid)
+        t.seed := s.seed
+        t.desc_a := s.desc_a
+        t.desc_b := s.desc_b
+        if s.can_read != 0 {
+            __poke64(v + V_READONLY, 1)
+            if fs_quiet == 0 { ser_puts("[FS] A newer version has written to this disk. It can only be read here.\n") }
+        }
+        if fs_open_newest(v) == 0 {
+            fs_close_volume(v)
+            v := 0
+        }
+    }
+    pmm_free_page(s)
+    if v != 0 { fs_has_links := 1 }
+    return v
+}
+
+# Go on from the newest state on the disk that is whole. Returns 0 if there is none.
+proc fs_open_newest(v) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    alloc page := __peek64(v + V_PAGE)
+    alloc a := -1
+    alloc b := -1
+    if fs_block_read(v, 1, 1, page) != 0 { a := state_is_whole(t, page) }
+    if fs_block_read(v, 2, 1, page) != 0 { b := state_is_whole(t, page) }
+    if a < 0 and b < 0 {
+        return 0
+    }
+    alloc copy := b > a
+    alloc ok := tree_open(t, copy)
+    if ok != 0 { ok := fs_kind(v, FS_ROOT) == ENT_DIR }
+    if ok == 0 and a >= 0 and b >= 0 {
+        # The state before that may lead to blocks that have something else in them now.
+        # But its checksums say so where it does.
+        ents_close(v)
+        ok := ents_open(v)
+        alloc other := Tree(tree_new(v, t.groups, t.desc_blocks))
+        if ok == 0 or other == 0 {
+            return 0
+        }
+        other.owner := t.owner
+        other.seed := t.seed
+        other.desc_a := t.desc_a
+        other.desc_b := t.desc_b
+        tree_close(t)
+        __poke64(v + V_TREE, other)
+        t := Tree(other)
+        ok := tree_open(t, 1 - copy)
+        if ok != 0 { ok := fs_kind(v, FS_ROOT) == ENT_DIR }
+        if ok != 0 {
+            __poke64(v + V_READONLY, 1)
+            if fs_quiet == 0 { ser_puts("[FS] The newest state of the files is damaged, and the one before it is used. Nothing will be written.\n") }
+        }
+    }
+    if ok == 0 {
+        return 0
+    }
+    __poke64(v + V_REAP, 1)
+    __poke64(v + V_SERIAL, t.serial)
+    if (t.marks & STATE_CHECK) != 0 and fs_quiet == 0 {
+        ser_puts("[FS] Something on this disk was damaged when it was used last. It should be checked.\n")
+    }
+    return 1
+}
+
+# Make an empty filesystem in memory at `ram`. Returns 1, or 0 if there is no memory for
+# doing it. Whatever is there already may stay where nothing leads to it.
+proc fs_format_ram(ram, blocks) {
+    blocks := fs_fit(blocks)
+    alloc v := fs_new_volume(blocks)
+    if v == 0 {
+        return 0
+    }
+    alloc t := Tree(__peek64(v + V_TREE))
+    __memset(ram, 0, (FIXED_BLOCKS + 2 * t.desc_blocks) * FS_BLOCK)
+    __poke64(v + V_RAM, ram)
+    alloc now := time_now()
+    alloc s := Super(ram)
+    s.magic := SUPER_MAGIC
+    s.version := 3
+    s.block_size := FS_BLOCK
+    s.blocks := blocks
+    __poke64(s + Super.uuid, fs_some_number(now))
+    __poke64(s + Super.uuid + 8, fs_some_number(now + 1))
+    s.made := now
+    s.sums := 1
+    s.group := GROUP_BLOCKS
+    s.desc_a := FIXED_BLOCKS
+    s.desc_b := FIXED_BLOCKS + t.desc_blocks
+    s.desc_blocks := t.desc_blocks
+    s.seed := fs_some_number(now + 2)
+    s.crc := fs_sum(s, 508)
+    __memcpy(ram + (blocks - 1) * FS_BLOCK, ram, FS_BLOCK)
+    t.owner := __peek64(s + Super.uuid)
+    t.seed := s.seed
+    t.desc_a := s.desc_a
+    t.desc_b := s.desc_b
+    alloc ok := fs_make_empty(v, 0x1ED)
+    if ok != 0 { ok := fs_commit(v) == 0 }
+    fs_close_volume(v)
+    return ok
+}
+
+# In memory only: a number that is hard to guess, if the machine has any.
+proc fs_some_number(salt) {
+    return name_hash(__rdtsc(), __addr(salt), 8)
+}
+
+# The first state of a volume: all blocks are free that can be, and there is a root
+# directory with these permissions. Not committed yet. Returns 0 if there is no memory.
+proc fs_make_empty(v, mode) {
+    alloc t := Tree(__peek64(v + V_TREE))
+    free_all(t)
+    t.next_file := 16
+    if tree_prepare(t) < SPARE_MOST {
+        return 0
+    }
+    alloc root := Node(node_make(t, 0))
+    if root == 0 {
+        return 0
+    }
+    t.root := root.block
+    t.levels := 1
+    alloc e := Ent(kcalloc(__sizeof(Ent)))
+    if e == 0 {
+        return 0
+    }
+    e.kind := ENT_DIR
+    e.mode := mode
+    e.links := 1
+    e.born := time_now()
+    e.mtime := e.born
+    e.ctime := e.born
+    e.atime := e.born
+    t.dirs := 1
+    ent_enlist(v, e)
+    ent_touch(v, e)
+    return 1
+}
+
+# Mount the disk. Without one that has a filesystem, files live in memory: all
+# of it works, and nothing survives a restart. Such a disk is not written to.
+proc fs_init() {
+    fs_vols := kcalloc(VOL_MAX * 8)
+    fs_nothing := kcalloc(__sizeof(Ent) + ENT_SIZE)
+    fs_walk_buf := kmalloc(PATH_MAX * 2)
+    if fs_vols == 0 or fs_nothing == 0 or fs_walk_buf == 0 or sums_init() == 0 {
+        return 0
+    }
+    fs_vol := fs_attach()
+    return fs_vol != 0
+}
+
+# The volume on the disk that has one (disk_fs), or an empty one in memory.
+# Returns 0 when there is no room for that.
+proc fs_attach() {
+    fs_on_disk := 0
+    if disk_fs != 0 {
+        alloc v := fs_mount_disk(disk_fs, __peek64(disk_fs + DK_FILES), __peek64(disk_fs + DK_FILES_LEN))
+        if v != 0 {
+            fs_on_disk := 1
+            return v
+        }
+        ser_puts("[FS] The filesystem on the disk cannot be used. The disk is left as it is.\n")
+    }
+    alloc blocks := 256
+    alloc ram := pmm_alloc_pages(blocks)
+    if ram == 0 {
+        return 0
+    }
+    if fs_format_ram(ram, blocks) == 0 {
+        return 0
+    }
+    return fs_mount(ram, blocks)
+}
+
+# The disk with the files is gone, or there is one now: go on with what
+# disk_fs says. Files that are still open can neither be read nor written any
+# more, and closing one says so if something had not been on the disk yet.
+# Whoever was in a directory is in the topmost one now.
+proc fs_remount() {
+    fs_enter()
+    alloc old := fs_vol
+    __poke64(old + V_DEAD, 1)
+    of_forget(old)
+    alloc v := fs_attach()
+    if v == 0 {
+        fs_leave()
+        return 0
+    }
+    of_disown(old)
+    fs_changing := 0
+    fs_vol := v
+    proc_to_root(0)
+    gui_to_root(0)
+    mount_again()
+    fs_bury(old)
+    host_read()
+    fs_leave()
+    return 1
+}
+
+# Free a volume whose disk is gone, once no file on it is open and it has been taken out
+# of the tree. The last file may be closed before that.
+proc fs_bury(v) {
+    if __peek64(v + V_DEAD) == 0 or of_any(v) != 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < VOL_MAX and fs_vols != 0 {
+        if __peek64(fs_vols + i * 8) == v {
+            return 0
+        }
+        i += 1
+    }
+    alloc ram := __peek64(v + V_RAM)
+    if ram != 0 and __peek64(v + V_STORE) == 0 { pmm_free_range(ram, __peek64(v + V_BLOCKS)) }
+    return fs_close_volume(v)
+}
+
+# === For the Test of the Disk Drivers =======================================
+
+# n free blocks in a row that nothing else will use: the first sector on the disk, or 0.
+# fs_give_back ends the loan.
+proc fs_borrow(n) {
+    if fs_on_disk == 0 {
+        return 0
+    }
+    fs_enter()
+    alloc t := __peek64(fs_vol + V_TREE)
+    alloc start := loose_run(t, n)
+    alloc lba := 0
+    if fs_got == n {
+        lba := __peek64(fs_vol + V_LBA) + start * FS_BLOCK_SECTORS
+    } elif start != 0 {
+        loose_free(t, start, fs_got)
+    }
+    fs_leave()
+    return lba
+}
+
+proc fs_give_back(lba, n) {
+    fs_enter()
+    loose_free(__peek64(fs_vol + V_TREE), __udiv(lba - __peek64(fs_vol + V_LBA), FS_BLOCK_SECTORS), n)
+    fs_leave()
+    return 0
+}
