@@ -1,0 +1,1832 @@
+# tools/os/kernel/console.omg
+#
+# The console of the kernel: a terminal that fills the screen, for as long as no
+# program has it (screen.omg). It shows what /bin/init and the programs it starts
+# say while the system comes up, and it is where one can type when there is no
+# /bin/init, or when it was not started (init=none).
+#
+# What is on it is kept by vt.omg. Whatever is printed goes there, and so does the
+# prompt; only the line that is being typed is put on top of it, after the cursor.
+# term_draw() compares each character with the one that is on the screen in the
+# same place, and draws those that are different.
+
+alloc TERM_IN_MAX       := 128
+alloc TERM_HIST_MAX     := 16
+alloc TERM_IO_MAX       := 16384
+alloc TERM_LINE_H       := 15
+alloc TERM_MARGIN       := 4               # empty pixels around the text
+alloc TERM_JOBS         := 8
+
+alloc term_jobs         := 0               # the programs started here that have not been reaped
+alloc term_prompted     := 0               # 1: the last line is the prompt, waiting
+alloc term_raw          := 0               # 1: the program in front reads single keys
+alloc term_dir          := 0               # the current directory
+alloc term_scroll       := 0               # how many lines back one is looking
+alloc term_in           := 0
+alloc term_in_len       := 0
+alloc term_hist         := 0
+alloc term_hist_count   := 0
+alloc term_hist_pos     := 0
+alloc term_buf          := 0               # for one line of text
+alloc term_src_buf      := 0
+alloc term_dirty        := 0               # 1: something may look different now
+alloc term_shown        := 0               # what is on the screen, 8 bytes for each character
+alloc term_row_buf      := 0               # the line that is being compared with it
+
+proc term_changed() {
+    term_dirty := 1
+    return 0
+}
+
+proc term_clear() {
+    vt_end_program()
+    vt_kept := 0
+    vt_blank_lines(0, vt_rows)
+    vt_go(0, 0)
+    term_scroll := 0
+    term_prompted := 0
+    term_dirty := 1
+    return 0
+}
+
+# Take the prompt away, to print something where it is.
+proc term_unprompt() {
+    if term_prompted != 0 {
+        vt_go(vt_row, 0)
+        vt_blank(vt_line(vt_row), 0, vt_stride)
+        term_prompted := 0
+    }
+    return 0
+}
+
+# Whether somebody may type here. Every command of this terminal is root's, and
+# nobody was asked who they are. So while /bin/init runs, whose programs do ask,
+# it only shows what they say, also in the moment in which a window server has
+# ended and the next one has not started. Tests ask for the opposite.
+proc term_is_open() {
+    alloc i := 0
+    loop i < TERM_JOBS {
+        alloc p := __peek64(term_jobs + i * 8)
+        if p != 0 {
+            if __peek64(p + P_PID) == PID_INIT {
+                return boot_opt("terminal=root")
+            }
+        }
+        i += 1
+    }
+    return 1
+}
+
+# Show the prompt if it is the shell's turn. While a program in the background
+# is in the middle of a line, only a key press (`now`) gets it.
+proc term_show_prompt(now) {
+    if term_prompted != 0 or con_fg != 0 or term_buf == 0 or term_is_open() == 0 {
+        return 0
+    }
+    if vt_col != 0 {
+        alloc i := 0
+        loop i < TERM_JOBS and now == 0 {
+            if __peek64(term_jobs + i * 8) != 0 {
+                return 0
+            }
+            i += 1
+        }
+        vt_print(omg_cstr("\n"), COL_TEXT)
+    }
+    term_prompt(term_buf)
+    vt_print(term_buf, COL_ACCENT_GREEN)
+    term_prompted := 1
+    return term_changed()
+}
+
+# A line of the kernel's own.
+proc term_print_cstr(cstr, col) {
+    if cstr == 0 {
+        return 0
+    }
+    term_unprompt()
+    alloc n := vt_print(cstr, col)
+    if n == 0 or __peek8(cstr + n - 1) != 10 {
+        vt_print(omg_cstr("\n"), col)
+    }
+    term_scroll := 0
+    return term_changed()
+}
+
+# Only the task of the console may use the procs above. Every other task leaves
+# its lines here, and the console prints them.
+
+alloc TERM_POST_MAX     := 64
+alloc TERM_POST_STRIDE  := 136             # colour, then 127 characters and a NUL
+alloc term_post_buf     := 0
+alloc term_post_head    := 0
+alloc term_post_count   := 0
+
+# Waits while the console is behind.
+proc term_post(cstr, col) {
+    alloc flags := hal_irq_save()
+    if term_post_buf == 0 {
+        term_post_buf := kcalloc(TERM_POST_MAX * TERM_POST_STRIDE)
+    }
+    if term_post_buf != 0 {
+        loop term_post_count >= TERM_POST_MAX {
+            sched_wait(CHAN_NONE, 1)
+        }
+        alloc at := term_post_buf + ((term_post_head + term_post_count) & (TERM_POST_MAX - 1)) * TERM_POST_STRIDE
+        __poke64(at, col)
+        cstr_copy(at + 8, cstr, TERM_POST_STRIDE - 8)
+        term_post_count += 1
+        sched_wake(CHAN_CONSOLE)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc term_show_posted() {
+    loop term_post_count > 0 {
+        alloc at := term_post_buf + term_post_head * TERM_POST_STRIDE
+        term_print_cstr(at + 8, __peek64(at))
+        alloc flags := hal_irq_save()
+        term_post_head := (term_post_head + 1) & (TERM_POST_MAX - 1)
+        term_post_count -= 1
+        hal_irq_restore(flags)
+    }
+    return 0
+}
+
+proc term_print_omg(omg_s, col) {
+    return term_print_cstr(omg_cstr(omg_s), col)
+}
+
+proc term_print_banner() {
+    alloc b := term_buf
+    term_print_omg("OMG OS 2.0, the console of the kernel", COL_ACCENT_CYAN)
+    cstr_copy(b, cpu_brand_str, 128)
+    if cpu_mhz > 0 {
+        cstr_cat_omg(b, ", ", 128)
+        fmt_dec(b + cstr_len(b), cpu_mhz)
+        cstr_cat_omg(b, " MHz", 128)
+    }
+    cstr_cat_omg(b, ", ", 128)
+    fmt_dec(b + cstr_len(b), __lsr(pmm_total_pages, 8))
+    cstr_cat_omg(b, " MiB of memory", 128)
+    term_print_cstr(b, COL_TEXT)
+    if fs_on_disk == 0 {
+        term_print_omg("No disk to keep files on: they are gone when the machine stops.", COL_ACCENT_AMBER)
+    }
+    return term_print_omg("", COL_TEXT)
+}
+
+proc term_skip_ws(p) {
+    alloc cur := p
+    loop 1 {
+        alloc ch := __peek8(cur)
+        if ch != 32 and ch != 9 {
+            break
+        }
+        cur += 1
+    }
+    return cur
+}
+
+proc term_next_token(p, dst, max_len) {
+    alloc cur := term_skip_ws(p)
+    alloc n := 0
+    loop n < max_len - 1 {
+        alloc ch := __peek8(cur + n)
+        if ch == 0 or ch == 32 or ch == 9 {
+            break
+        }
+        __poke8(dst + n, ch)
+        n += 1
+    }
+    __poke8(dst + n, 0)
+    alloc rest := cur + n
+    loop 1 {
+        alloc rch := __peek8(rest)
+        if rch == 0 or rch == 32 or rch == 9 {
+            break
+        }
+        rest += 1
+    }
+    return term_skip_ws(rest)
+}
+
+# === Programs in the Terminal (proc.omg) ====================================
+#
+# While a program runs, the terminal is its screen and its keyboard: what it
+# prints appears here, the line being typed goes to it on Enter, Ctrl+C stops
+# it and Ctrl+D tells it that there is no more input. A program can ask for
+# single keys instead (raw mode, see con_termios in proc.omg); then every key
+# goes to it at once. With "&" at the end of the command it runs in the
+# background: the shell goes on, and the program's output appears in between.
+
+# Called from the loop: show what programs have printed, and notice
+# when one has ended.
+proc term_poll_programs() {
+    # Look for one that has ended first: everything it printed is then certain
+    # to be in the buffer.
+    alloc ended := 0
+    alloc i := 0
+    loop i < TERM_JOBS and ended == 0 {
+        alloc p := __peek64(term_jobs + i * 8)
+        if p != 0 {
+            if __peek64(p + P_STATE) == P_ENDED {
+                ended := term_jobs + i * 8
+            }
+        }
+        i += 1
+    }
+    alloc budget := CON_OUT_MAX
+    alloc ch := con_next()
+    if ch >= 0 {
+        term_unprompt()
+        term_scroll := 0
+        term_dirty := 1
+    }
+    loop ch >= 0 {
+        vt_put(ch)
+        budget -= 1
+        if budget == 0 {
+            return 0                        # draw what there is in between
+        }
+        ch := con_next()
+    }
+    term_check_raw()
+    if ended == 0 {
+        return term_show_prompt(0)
+    }
+    alloc job := __peek64(ended)
+    alloc code := proc_exit_code(job)
+    if job == con_fg {
+        vt_end_program()
+    }
+    if vt_col != 0 and term_prompted == 0 {
+        vt_print(omg_cstr("\n"), COL_TEXT)
+    }
+    if job != con_fg or code != 0 {
+        alloc b := term_buf
+        cstr_copy(b, path_leaf(__peek64(job + P_PATH)), 80)
+        cstr_cat_omg(b, " (pid ", 128)
+        fmt_dec(b + cstr_len(b), __peek64(job + P_PID))
+        cstr_cat_omg(b, ") ended, exit code ", 128)
+        fmt_dec(b + cstr_len(b), code)
+        alloc col := COL_MUTED
+        if code != 0 { col := COL_ACCENT_AMBER }
+        term_print_cstr(b, col)
+        if __peek64(job + P_PID) == PID_INIT and crypt_rooted == 0 {
+            ser_puts("[OMG-OS] /bin/init has ended, exit code ")
+            ser_dec(code)
+            ser_nl()
+            trial_failed("/bin/init has ended")
+            term_print_omg("It was what starts and looks after everything else, so all other programs", COL_ACCENT_AMBER)
+            term_print_omg("have been ended too. This is the console of the kernel itself.", COL_ACCENT_AMBER)
+        }
+    }
+    alloc again := __peek64(job + P_PID) == PID_INIT and crypt_rooted != 0
+    __poke64(ended, 0)
+    alloc front := job == con_fg
+    proc_free(job)
+    if front != 0 { term_type_again() }
+    term_dirty := 1
+    if again != 0 {
+        # That was the one that asked for the password. Now there are the real files.
+        crypt_rooted := 0
+        term_run_init()
+    }
+    return 1
+}
+
+# What was typed for a program that has ended without reading it is for the shell, as
+# in a terminal of Linux: somebody may type the next command before the last is over.
+proc term_type_again() {
+    alloc text := kcalloc(CON_IN_MAX + TERM_IN_MAX)
+    if text == 0 {
+        return 0
+    }
+    alloc n := con_untype(text, CON_IN_MAX)
+    __memcpy(text + n, term_in, term_in_len)        # typed after that
+    n += term_in_len
+    term_in_len := 0
+    __poke8(term_in, 0)
+    alloc i := 0
+    loop i < n {
+        alloc ch := __peek8(text + i)
+        if ch == 10 or ch == 13 {
+            term_on_key(KEY_ENTER)
+        } elif ch >= 32 and ch <= 126 {
+            term_on_key(ch)
+        }
+        i += 1
+    }
+    return kfree(text)
+}
+
+# Whether the program in front wants lines or single keys. What was typed ahead
+# goes to it when that changes.
+proc term_check_raw() {
+    alloc raw := con_fg != 0 and con_wants_lines() == 0
+    if raw == term_raw {
+        return 0
+    }
+    term_raw := raw
+    if raw != 0 and term_in_len > 0 {
+        con_type(term_in, term_in_len)
+        term_in_len := 0
+        __poke8(term_in, 0)
+    }
+    return term_changed()
+}
+
+# Enter was pressed while a program runs: the line is the program's.
+proc term_send_line() {
+    __poke8(term_in + term_in_len, 0)
+    vt_print(term_in, COL_WHITE)
+    vt_print(omg_cstr("\n"), COL_WHITE)
+    # In one go, or whoever waits for it could get the line without its end.
+    __poke8(term_in + term_in_len, 10)
+    con_type(term_in, term_in_len + 1)
+    term_in_len := 0
+    __poke8(term_in, 0)
+    return 0
+}
+
+# Start a program. `line` is what was typed, the program's name first.
+proc term_run_program(path, line) {
+    alloc job := 0
+    loop job < TERM_JOBS and __peek64(term_jobs + job * 8) != 0 {
+        job += 1
+    }
+    alloc n := cstr_len(line)
+    alloc fg := 1
+    if __peek8(line + n - 1) == 38 {
+        fg := 0
+        __poke8(line + n - 1, 0)
+    }
+    alloc r := 0 - EAGAIN
+    if job < TERM_JOBS {
+        r := proc_spawn(term_dir, path, line, fg)
+    }
+    if r > 0 {
+        __poke64(term_jobs + job * 8, r)
+        return 1
+    }
+    return term_run_failed(path, r)
+}
+
+proc term_run_failed(path, r) {
+    if r == 0 - ENOEXEC {
+        term_print_omg("OMG-OS cannot run this file: not a static x86-64 program.", COL_ACCENT_RED)
+    } elif r == 0 - EBUSY {
+        term_print_omg("A program is already running. Ctrl+C stops it.", COL_ACCENT_RED)
+    } elif r == 0 - EAGAIN {
+        term_print_omg("Too many programs are running.", COL_ACCENT_RED)
+    } elif r == 0 - ENOMEM {
+        term_print_omg("There is not enough memory to start it.", COL_ACCENT_RED)
+    } else {
+        term_file_error(path, r)
+    }
+    return 0
+}
+
+# At the end of the start of the system: /bin/init, if the disk has one, as the
+# first program. It starts and looks after the others.
+proc term_run_init() {
+    alloc path := omg_cstr("/bin/init")
+    if boot_opt("init=none") != 0 or fs_find(FS_ROOT, path) < 0 {
+        term_print_omg("Type help for the commands.", COL_MUTED)
+        return trial_failed("it has no /bin/init")
+    }
+    # Before it can say something itself.
+    ser_puts("[OMG-OS] Starting /bin/init\n")
+    alloc r := proc_spawn(FS_ROOT, path, omg_cstr("/bin/init --boot"), SPAWN_INIT)
+    if r < 0 {
+        ser_puts("[OMG-OS] WARN: /bin/init cannot be started, error ")
+        ser_dec(0 - r)
+        ser_nl()
+        trial_failed("/bin/init cannot be started")
+        return term_run_failed(path, r)
+    }
+    __poke64(term_jobs, r)
+    return 1
+}
+
+# Whether a file starts like an ELF file.
+proc term_is_program(path) {
+    __poke32(term_src_buf, 0)
+    if fs_read(term_dir, path, term_src_buf, 4) != 4 {
+        return 0
+    }
+    return elf_magic(term_src_buf)
+}
+
+# Say what went wrong with a file: "path: reason".
+proc term_file_error(path, err) {
+    alloc b := term_buf
+    cstr_copy(b, path, 160)
+    cstr_cat_omg(b, ": ", 256)
+    cstr_cat_omg(b, fs_error_text(err), 256)
+    return term_print_cstr(b, COL_ACCENT_RED)
+}
+
+# Run a file: a program, or OMG source with /bin/omg. `line` is the name of the
+# file and its arguments.
+proc term_run_file(line) {
+    alloc word := kcalloc(TERM_IN_MAX)
+    if word == 0 {
+        return 0
+    }
+    term_next_token(line, word, TERM_IN_MAX)
+    if term_is_program(word) != 0 {
+        term_run_program(word, line)
+    } elif fs_find(term_dir, word) < 0 {
+        term_file_error(word, fs_find(term_dir, word))
+    } elif cstr_ends_omg(word, ".omg") != 0 and term_is_program(omg_cstr("/bin/omg")) != 0 {
+        alloc whole := kcalloc(TERM_IN_MAX + 8)
+        if whole != 0 {
+            cstr_copy_omg(whole, "omg ", TERM_IN_MAX + 8)
+            cstr_cat(whole, line, TERM_IN_MAX + 8)
+            term_run_program(omg_cstr("/bin/omg"), whole)
+        }
+        kfree(whole)
+    } else {
+        term_print_omg("This is not a program. OMG source needs /bin/omg, which is not here.", COL_ACCENT_RED)
+    }
+    kfree(word)
+    return 0
+}
+
+# The first word of `line` is not a command. Run the program of that name, if
+# there is one: from /bin, or else the current directory, or the path if it is
+# one. Returns 0 if there is none.
+proc term_exec_program(line) {
+    alloc word := kcalloc(TERM_IN_MAX)
+    alloc path := kcalloc(TERM_IN_MAX + 8)
+    alloc found := 0
+    if word != 0 and path != 0 {
+        term_next_token(line, word, TERM_IN_MAX)
+        cstr_copy_omg(path, "/bin/", TERM_IN_MAX + 8)
+        cstr_cat(path, word, TERM_IN_MAX + 8)
+        if path_leaf(word) != word or term_is_program(path) == 0 {
+            cstr_copy(path, word, TERM_IN_MAX + 8)
+        }
+        found := term_is_program(path)
+        if found != 0 {
+            term_run_program(path, line)
+        }
+    }
+    kfree(word)
+    kfree(path)
+    return found
+}
+
+# === Commands ===============================================================
+
+proc term_ls_line(idx, name) {
+    alloc b := term_buf
+    cstr_copy_omg(b, "  ", 128)
+    cstr_cat(b, name, 128)
+    alloc pad := 26 - cstr_len(b)
+    if fs_is_dir(idx) {
+        cstr_append_char(b, 47, 128)
+        pad := 0
+    } elif pad < 1 {
+        pad := 1
+    }
+    loop pad > 0 {
+        cstr_append_char(b, 32, 128)
+        pad -= 1
+    }
+    if fs_is_dir(idx) == 0 {
+        if fs_node_kind(idx) == ENT_LINK {
+            alloc to := kmalloc(PATH_MAX)
+            if to != 0 {
+                cstr_cat_omg(b, "-> ", 128)
+                if fs_link_text(idx, to) > 0 { cstr_cat(b, to, 256) }
+            }
+            kfree(to)
+        } else {
+            fmt_dec(b + cstr_len(b), fs_entry_size(idx))
+            cstr_cat_omg(b, " B", 128)
+        }
+    }
+    return term_print_cstr(b, COL_TEXT)
+}
+
+proc term_cmd_ls(path) {
+    alloc dir := term_dir
+    if __peek8(path) != 0 {
+        dir := fs_find(term_dir, path)
+        if dir < 0 {
+            return term_file_error(path, dir)
+        }
+        if fs_is_dir(dir) == 0 {
+            return term_ls_line(dir, fs_name(dir))
+        }
+    }
+    alloc files := 0
+    alloc dirs := 0
+    alloc err := fs_look_into(dir)
+    if err != 0 {
+        return term_file_error(path, err)
+    }
+    alloc list := List(fs_list(dir))
+    if list == 0 {
+        return term_file_error(path, 0 - ENOMEM)
+    }
+    alloc i := 0
+    loop i < list.n {
+        alloc idx := names_node(list, i)
+        if fs_is_dir(idx) { dirs += 1 } else { files += 1 }
+        term_ls_line(idx, names_text(list, i))
+        i += 1
+    }
+    names_free(list)
+    alloc b := term_buf
+    fmt_dec(b, files)
+    cstr_cat_omg(b, " files, ", 128)
+    fmt_dec(b + cstr_len(b), dirs)
+    cstr_cat_omg(b, " directories", 128)
+    term_print_cstr(b, COL_MUTED)
+    return 0
+}
+
+proc term_cmd_cd(path) {
+    alloc dir := FS_ROOT
+    if __peek8(path) != 0 {
+        dir := fs_find(term_dir, path)
+        if dir >= 0 {
+            if fs_is_dir(dir) == 0 { dir := 0 - ENOTDIR }
+        }
+    }
+    if dir < 0 {
+        return term_file_error(path, dir)
+    }
+    fs_hold(dir)
+    fs_unhold(term_dir)
+    term_dir := dir
+    return 0
+}
+
+# "omg@bare:/dir$ ", with the start of a long path left out. Returns its length.
+proc term_prompt(buf) {
+    alloc path := kcalloc(PATH_MAX)
+    cstr_copy_omg(buf, "omg@", 64)
+    cstr_copy(buf + 4, host_name(), 21)                  # as much as leaves room for the path
+    cstr_cat_omg(buf, ":", 64)
+    if path != 0 {
+        alloc n := fs_path_of(term_dir, path, PATH_MAX)
+        alloc room := 61 - cstr_len(buf)                 # "$ " and the end come after it
+        if n > room {
+            cstr_cat_omg(buf, "...", 64)
+            cstr_cat(buf, path + n - room + 3, 64)
+        } elif n > 0 {
+            cstr_cat(buf, path, 64)
+        }
+    }
+    kfree(path)
+    return cstr_cat_omg(buf, "$ ", 64)
+}
+
+# A task's PID as text. The idle task has none.
+proc fmt_pid(b, slot) {
+    alloc pid := __peek64(slot + TASK_PID)
+    if pid < 0 {
+        return cstr_copy_omg(b, "-", 8)
+    }
+    return fmt_dec(b, pid)
+}
+
+# "RUN", and with several cores the one that runs it.
+proc fmt_running(b, slot) {
+    alloc end := cstr_len(b) + 7
+    cstr_cat_omg(b, "RUN", 128)
+    if core_count > 1 {
+        cstr_append_char(b, 47, 128)
+        fmt_dec(b + cstr_len(b), max2(__peek64(slot + TASK_CORE) - 1, 0))
+    }
+    loop cstr_len(b) < end { cstr_append_char(b, 32, 128) }
+    return 0
+}
+
+proc term_cmd_ps() {
+    term_print_omg("PID  STATE  TICKS     NAME", COL_ACCENT_AMBER)
+    alloc b := term_buf
+    alloc i := 0
+    loop i < TASK_MAX {
+        alloc s := sched_slot_ptr(i)
+        alloc st := __peek64(s + TASK_STATE)
+        if st != TASK_FREE {
+            fmt_pid(b, s)
+            loop cstr_len(b) < 5 { cstr_append_char(b, 32, 128) }
+            if st == TASK_RUNNING { fmt_running(b, s) }
+            elif st == TASK_READY { cstr_cat_omg(b, "RDY    ", 128) }
+            elif task_is_stopped(s) != 0 { cstr_cat_omg(b, "STOP   ", 128) }
+            elif st == TASK_SLEEPING { cstr_cat_omg(b, "SLP    ", 128) }
+            else { cstr_cat_omg(b, "DEAD   ", 128) }
+            fmt_dec(b + cstr_len(b), __peek64(s + TASK_TICKS))
+            loop cstr_len(b) < 22 { cstr_append_char(b, 32, 128) }
+            cstr_cat(b, s + TASK_NAME, 128)
+            term_print_cstr(b, COL_TEXT)
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc term_cmd_mem() {
+    alloc b := term_buf
+    alloc tot_kb := pmm_total_pages * 4
+    alloc used_kb := (pmm_used_pages - of_kept) * 4
+    alloc free_kb := (pmm_free_pages + of_kept) * 4
+    cstr_copy_omg(b, "Physical RAM: ", 128)
+    fmt_dec(b + cstr_len(b), __lsr(tot_kb, 10))
+    cstr_cat_omg(b, " MiB total | ", 128)
+    fmt_dec(b + cstr_len(b), __lsr(used_kb, 10))
+    cstr_cat_omg(b, " MiB used | ", 128)
+    fmt_dec(b + cstr_len(b), __lsr(free_kb, 10))
+    cstr_cat_omg(b, " MiB free (", 128)
+    fmt_dec(b + cstr_len(b), (pmm_free_pages + of_kept))
+    cstr_cat_omg(b, " pages)", 128)
+    term_print_cstr(b, COL_ACCENT_CYAN)
+
+    cstr_copy_omg(b, "Kernel Heap:  ", 128)
+    fmt_dec(b + cstr_len(b), __lsr(heap_used_bytes, 10))
+    cstr_cat_omg(b, " / ", 128)
+    fmt_dec(b + cstr_len(b), __lsr(heap_total_bytes, 10))
+    cstr_cat_omg(b, " KiB used (", 128)
+    fmt_dec(b + cstr_len(b), heap_alloc_count)
+    cstr_cat_omg(b, " allocs)", 128)
+    term_print_cstr(b, COL_TEXT)
+
+    # They are in none of these numbers, because they go when memory is needed.
+    cstr_copy_omg(b, "Closed files: ", 128)
+    fmt_dec(b + cstr_len(b), of_kept * 4)
+    cstr_cat_omg(b, " KiB kept, counted as free", 128)
+    term_print_cstr(b, COL_TEXT)
+    return 0
+}
+
+proc term_cmd_lscpu() {
+    alloc b := term_buf
+    cstr_copy_omg(b, "Vendor:   ", 128)
+    cstr_cat(b, cpu_vendor_str, 128)
+    term_print_cstr(b, COL_ACCENT_CYAN)
+
+    cstr_copy_omg(b, "Model:    ", 128)
+    cstr_cat(b, cpu_brand_str, 128)
+    term_print_cstr(b, COL_TEXT)
+
+    cstr_copy_omg(b, "Clock:    ~", 128)
+    fmt_dec(b + cstr_len(b), cpu_mhz)
+    cstr_cat_omg(b, " MHz (PIT/RDTSC calibrated)", 128)
+    term_print_cstr(b, COL_ACCENT_GREEN)
+
+    alloc fbuf := kcalloc(128)
+    if fbuf != 0 {
+        cpu_has_feat_str(fbuf, 128)
+        cstr_copy_omg(b, "Features: ", 128)
+        cstr_cat(b, fbuf, 128)
+        term_print_cstr(b, COL_MUTED)
+        kfree(fbuf)
+    }
+    cstr_copy_omg(b, "Cores:    ", 128)
+    fmt_dec(b + cstr_len(b), core_count)
+    cstr_cat_omg(b, " of ", 128)
+    fmt_dec(b + cstr_len(b), cores_found)
+    term_print_cstr(b, COL_TEXT)
+    if core_count > 1 {
+        term_print_omg("CORE BUSY   WAITED FOR THE KERNEL: TIMES, MS IN ALL, US AT MOST", COL_ACCENT_AMBER)
+        alloc c := 0
+        loop c < core_count {
+            term_print_core(b, c)
+            c += 1
+        }
+    }
+    return 0
+}
+
+proc term_print_core(b, core) {
+    alloc row := core_row(core)
+    alloc flags := hal_irq_save()
+    alloc busy := __peek64(row + CO_USER) + __peek64(row + CO_SYSTEM)
+    alloc all := busy + __peek64(row + CO_IDLE)
+    alloc waits := __peek64(row + CO_WAITS)
+    alloc waited := __peek64(row + CO_WAITED)
+    alloc most := __peek64(row + CO_WAIT_MAX)
+    hal_irq_restore(flags)
+    fmt_dec(b, core)
+    loop cstr_len(b) < 5 { cstr_append_char(b, 32, 128) }
+    fmt_dec(b + cstr_len(b), __udiv(busy * 100, max2(all, 1)))
+    cstr_cat_omg(b, "%", 128)
+    loop cstr_len(b) < 12 { cstr_append_char(b, 32, 128) }
+    fmt_dec(b + cstr_len(b), waits)
+    loop cstr_len(b) < 23 { cstr_append_char(b, 32, 128) }
+    fmt_dec(b + cstr_len(b), __udiv(waited, max2(cpu_mhz, 1) * 1000))
+    loop cstr_len(b) < 32 { cstr_append_char(b, 32, 128) }
+    fmt_dec(b + cstr_len(b), __udiv(most, max2(cpu_mhz, 1)))
+    return term_print_cstr(b, COL_TEXT)
+}
+
+proc term_cmd_lspci() {
+    term_print_omg("B:D.F  VID:DID    VENDOR      CLASS              IRQ", COL_ACCENT_AMBER)
+    alloc b := term_buf
+    alloc i := 0
+    loop i < pci_dev_count {
+        alloc e := pci_entry_ptr(i)
+        if e != 0 {
+            fmt_hex(b, __peek8(e + PCI_OFF_BUS), 2)
+            cstr_append_char(b, 58, 128)
+            fmt_hex(b + cstr_len(b), __peek8(e + PCI_OFF_DEV), 2)
+            cstr_append_char(b, 46, 128)
+            fmt_dec(b + cstr_len(b), __peek8(e + PCI_OFF_FN))
+            cstr_cat_omg(b, " ", 128)
+            alloc vid := __peek16(e + PCI_OFF_VENDOR)
+            alloc did := __peek16(e + PCI_OFF_DEVICE)
+            fmt_hex(b + cstr_len(b), vid, 4)
+            cstr_append_char(b, 58, 128)
+            fmt_hex(b + cstr_len(b), did, 4)
+            cstr_cat_omg(b, "  ", 128)
+            cstr_cat_omg(b, pci_vendor_omg(vid), 128)
+            loop cstr_len(b) < 30 { cstr_append_char(b, 32, 128) }
+            cstr_cat_omg(b, pci_class_omg(__peek8(e + PCI_OFF_CLASS), __peek8(e + PCI_OFF_SUBCLASS)), 128)
+            loop cstr_len(b) < 49 { cstr_append_char(b, 32, 128) }
+            alloc irq := __peek8(e + PCI_OFF_IRQ)
+            if irq != 0 and irq != 255 {
+                fmt_dec(b + cstr_len(b), irq)
+            } else {
+                cstr_cat_omg(b, "-", 128)
+            }
+            term_print_cstr(b, COL_TEXT)
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc term_cmd_lsusb() {
+    alloc i := 0
+    loop 1 {
+        # A device can be unplugged, but not between these two.
+        alloc flags := hal_irq_save()
+        alloc dev := usb_nth(i)
+        if dev != 0 {
+            usb_describe(dev, term_buf, 128)
+        }
+        hal_irq_restore(flags)
+        if dev == 0 {
+            break
+        }
+        term_print_cstr(term_buf, COL_TEXT)
+        i += 1
+    }
+    if xhci_count == 0 {
+        term_print_omg("No xHCI controller found.", COL_TEXT)
+    } elif i == 0 {
+        term_print_omg("Nothing is plugged in.", COL_TEXT)
+    } else {
+        cstr_copy_omg(term_buf, "The pointer is at ", 128)
+        fmt_dec(term_buf + cstr_len(term_buf), mouse_x)
+        cstr_cat_omg(term_buf, ", ", 128)
+        fmt_dec(term_buf + cstr_len(term_buf), mouse_y)
+        term_print_cstr(term_buf, COL_TEXT)
+    }
+    return 0
+}
+
+proc term_cmd_lsdisk() {
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        alloc flags := hal_irq_save()
+        alloc shown := disk_present(d) != 0 or d == disk_fs
+        disk_describe(d, term_buf, 128)
+        hal_irq_restore(flags)
+        if shown != 0 {
+            term_print_cstr(term_buf, COL_TEXT)
+            term_partitions(d)
+        }
+        i += 1
+    }
+    if disk_count == 0 {
+        term_print_omg("No disk found: files cannot be saved.", COL_ACCENT_RED)
+    } elif disk_fs == 0 {
+        term_print_omg("No disk has OMGFS on it: files cannot be saved.", COL_ACCENT_RED)
+    }
+    return 0
+}
+
+# The partitions of a disk, and where the volumes on them are.
+proc term_partitions(d) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc line := kcalloc(PATH_MAX + 200)
+    alloc i := 0
+    alloc n := 0
+    if rows != 0 and line != 0 and disk_present(d) != 0 { n := part_scan(d, rows) }
+    loop i < n {
+        alloc r := rows + i * PA_SIZE
+        cstr_copy_omg(line, "    ", 64)
+        part_describe(r, line + 4, 190)
+        alloc node := mount_of(d, __peek64(r + PA_LBA))
+        if node >= 0 {
+            cstr_cat_omg(line, ", at ", PATH_MAX + 200)
+            fs_path_of(node, line + cstr_len(line), PATH_MAX)
+        }
+        term_print_cstr(line, COL_MUTED)
+        i += 1
+    }
+    kfree(rows)
+    return kfree(line)
+}
+
+proc term_cmd_e820() {
+    term_print_omg("IDX  BASE              SIZE        TYPE", COL_ACCENT_AMBER)
+    alloc b := term_buf
+    alloc cnt := bi_e820_count
+    if cnt > 32 { cnt := 32 }
+    alloc i := 0
+    loop i < cnt {
+        alloc ent := E820_ADDR + i * E820_ENTRY_SIZE
+        alloc base := __peek64(ent + 0)
+        alloc rlen := __peek64(ent + 8)
+        alloc etype := __peek32(ent + 16)
+        fmt_dec(b, i)
+        loop cstr_len(b) < 5 { cstr_append_char(b, 32, 128) }
+        cstr_cat_omg(b, "0x", 128)
+        fmt_hex(b + cstr_len(b), base, 12)
+        cstr_cat_omg(b, "  ", 128)
+        if rlen >= 1048576 {
+            fmt_dec(b + cstr_len(b), __lsr(rlen, 20))
+            cstr_cat_omg(b, " MiB", 128)
+        } else {
+            fmt_dec(b + cstr_len(b), __lsr(rlen, 10))
+            cstr_cat_omg(b, " KiB", 128)
+        }
+        loop cstr_len(b) < 35 { cstr_append_char(b, 32, 128) }
+        alloc tcol := COL_MUTED
+        if etype == 1 {
+            cstr_cat_omg(b, "Usable", 128)
+            tcol := COL_ACCENT_GREEN
+        } elif etype == 2 {
+            cstr_cat_omg(b, "Reserved", 128)
+        } elif etype == 3 {
+            cstr_cat_omg(b, "ACPI", 128)
+            tcol := COL_ACCENT_CYAN
+        } elif etype == 4 {
+            cstr_cat_omg(b, "ACPI NVS", 128)
+        } else {
+            cstr_cat_omg(b, "Other", 128)
+        }
+        term_print_cstr(b, tcol)
+        i += 1
+    }
+    return 0
+}
+
+proc term_cmd_df() {
+    alloc b := term_buf
+    alloc free := __lsr(fs_free_bytes(), 10)
+    alloc all := __lsr(fs_total_bytes(), 10)
+    cstr_copy_omg(b, "OMGFS: ", 128)
+    fmt_dec(b + cstr_len(b), all - free)
+    cstr_cat_omg(b, " KiB of ", 128)
+    fmt_dec(b + cstr_len(b), all)
+    cstr_cat_omg(b, " KiB used, ", 128)
+    fmt_dec(b + cstr_len(b), free)
+    cstr_cat_omg(b, " KiB free, ", 128)
+    fmt_dec(b + cstr_len(b), fs_count(ENT_FILE))
+    cstr_cat_omg(b, " files", 128)
+    term_print_cstr(b, COL_TEXT)
+    if fs_on_disk == 0 {
+        term_print_omg("In memory: gone when the machine stops.", COL_ACCENT_AMBER)
+    }
+    if __peek64(fs_vol + V_READONLY) != 0 {
+        term_print_omg("Nothing can be written until the next start.", COL_ACCENT_RED)
+    }
+    alloc i := 1
+    loop i < VOL_MAX {
+        term_volume(i << NODE_SHIFT)
+        i += 1
+    }
+    return 0
+}
+
+# One line about a volume that was mounted, if there is one: where it is, what it
+# is and how much is free.
+proc term_volume(node) {
+    fs_enter()
+    alloc v := fs_vol_of(node)
+    alloc line := kcalloc(PATH_MAX + 200)
+    if v == 0 or line == 0 {
+        fs_leave()
+        return kfree(line)
+    }
+    fs_path_of(node, line, PATH_MAX)
+    if __peek64(v + V_KIND) == VOL_FAT {
+        cstr_cat_omg(line, ": FAT", PATH_MAX + 200)
+        fmt_dec(line + cstr_len(line), __peek64(v + FV_BITS))
+    } elif __peek64(v + V_STORE) != 0 {
+        cstr_cat_omg(line, ": in memory", PATH_MAX + 200)
+    } else {
+        cstr_cat_omg(line, ": OMGFS", PATH_MAX + 200)
+    }
+    if __peek64(v + V_STORE) == 0 { cstr_cat_omg(line, " on ", PATH_MAX + 200) }
+    if __peek64(v + V_DEAD) == 0 {
+        fs_space(v, term_buf)
+        alloc all := __peek64(term_buf)
+        alloc free := __peek64(term_buf + 8)
+        if __peek64(v + V_STORE) == 0 { mount_source(v, line + cstr_len(line)) }
+        cstr_cat_omg(line, ", ", PATH_MAX + 200)
+        term_cat_size(line, free, PATH_MAX + 200)
+        cstr_cat_omg(line, " of ", PATH_MAX + 200)
+        term_cat_size(line, all, PATH_MAX + 200)
+        cstr_cat_omg(line, " free", PATH_MAX + 200)
+        if __peek64(v + V_READONLY) != 0 { cstr_cat_omg(line, ", can only be read", PATH_MAX + 200) }
+    } else {
+        cstr_cat_omg(line, "a disk that was pulled out", PATH_MAX + 200)
+    }
+    fs_leave()
+    term_print_cstr(line, COL_TEXT)
+    return kfree(line)
+}
+
+proc term_cat_size(line, bytes, max) {
+    if bytes >= 10 << 30 {
+        fmt_dec(line + cstr_len(line), __lsr(bytes, 30))
+        return cstr_cat_omg(line, " GiB", max)
+    }
+    if bytes >= 10 << 20 {
+        fmt_dec(line + cstr_len(line), __lsr(bytes, 20))
+        return cstr_cat_omg(line, " MiB", max)
+    }
+    fmt_dec(line + cstr_len(line), __lsr(bytes, 10))
+    return cstr_cat_omg(line, " KiB", max)
+}
+
+proc term_say(line) {
+    return term_print_cstr(line, COL_TEXT)
+}
+
+# mount: all volumes. mount <partition>: in /media, with its label for a name.
+# mount <partition> <directory>: there, and the directory is made if there is none.
+proc term_cmd_mount(arg) {
+    if __peek8(arg) == 0 {
+        alloc i := 1
+        alloc any := 0
+        loop i < VOL_MAX {
+            if fs_vol_of(i << NODE_SHIFT) != 0 {
+                term_volume(i << NODE_SHIFT)
+                any := 1
+            }
+            i += 1
+        }
+        if any == 0 { term_print_omg("Nothing is mounted. lsdisk shows what there is.", COL_TEXT) }
+        return 0
+    }
+    alloc name := kcalloc(TERM_IN_MAX)
+    alloc row := kcalloc(PA_SIZE)
+    if name == 0 or row == 0 {
+        kfree(name)
+        return kfree(row)
+    }
+    alloc dir := term_skip_ws(term_next_token(arg, name, TERM_IN_MAX))
+    alloc r := 0 - ENOENT
+    if part_find(name, row) == 0 {
+        term_print_omg("There is no such disk or partition. lsdisk shows what there is.", COL_ACCENT_RED)
+    } elif __peek64(row + PA_HAS) == PART_OTHER {
+        term_print_omg("There is no filesystem on it that OMG OS knows.", COL_ACCENT_RED)
+    } else {
+        if __peek8(dir) == 0 {
+            r := mount_part(row, mount_media(), 0)
+        } else {
+            alloc made := 0
+            if fs_find(term_dir, dir) == 0 - ENOENT { made := fs_mkdir(term_dir, dir) == 0 }
+            r := mount_over(row, term_dir, dir)
+            if r < 0 and made != 0 { fs_rmdir(term_dir, dir) }
+        }
+        if r < 0 {
+            term_file_error(name, r)
+        } else {
+            term_volume(r)
+        }
+    }
+    kfree(name)
+    return kfree(row)
+}
+
+proc term_cmd_umount(path) {
+    alloc r := mount_out(term_dir, path)
+    if r != 0 {
+        return term_file_error(path, r)
+    }
+    return term_print_omg("Done. It can be pulled out.", COL_ACCENT_GREEN)
+}
+
+proc term_cmd_uptime() {
+    alloc secs := pit_uptime_sec()
+    alloc hrs := __udiv(secs, 3600)
+    alloc mins := __udiv(__umod(secs, 3600), 60)
+    alloc rem := __umod(secs, 60)
+    alloc b := term_buf
+    cstr_copy_omg(b, "Uptime: ", 128)
+    fmt_dec(b + cstr_len(b), hrs)
+    cstr_cat_omg(b, "h ", 128)
+    fmt_dec(b + cstr_len(b), mins)
+    cstr_cat_omg(b, "m ", 128)
+    fmt_dec(b + cstr_len(b), rem)
+    cstr_cat_omg(b, "s | PIT ticks=", 128)
+    fmt_dec(b + cstr_len(b), pit_ticks)
+    cstr_cat_omg(b, " | Switches=", 128)
+    fmt_dec(b + cstr_len(b), sched_switches)
+    term_print_cstr(b, COL_ACCENT_CYAN)
+    return 0
+}
+
+proc term_cmd_cpu() {
+    term_cmd_lscpu()
+    term_cmd_uptime()
+    alloc b := term_buf
+    cstr_copy_omg(b, "RDTSC: 0x", 128)
+    fmt_hex(b + cstr_len(b), __rdtsc(), 16)
+    cstr_cat_omg(b, " | FB: ", 128)
+    fmt_dec(b + cstr_len(b), draw_w)
+    cstr_cat_omg(b, "x", 128)
+    fmt_dec(b + cstr_len(b), draw_h)
+    cstr_cat_omg(b, "x32 | Wheel=", 128)
+    fmt_dec(b + cstr_len(b), mouse_has_wheel)
+    term_print_cstr(b, COL_MUTED)
+    return 0
+}
+
+proc term_cmd_audio() {
+    alloc b := term_buf
+    if snd_card == SND_HDA {
+        cstr_copy_omg(b, "HD Audio: codec ", 128)
+        fmt_hex(b + cstr_len(b), hda_codec_id, 8)
+        cstr_cat_omg(b, " | Outputs=", 128)
+        fmt_dec(b + cstr_len(b), hda_pins)
+        cstr_cat_omg(b, " | Gaps=", 128)
+        fmt_dec(b + cstr_len(b), hda_late)
+        term_print_cstr(b, COL_ACCENT_GREEN)
+    } elif snd_card == SND_SB16 {
+        cstr_copy_omg(b, "SB16 DMA Audio: PRESENT | DSP v", 128)
+        fmt_dec(b + cstr_len(b), sb16_ver_maj)
+        cstr_cat_omg(b, ".", 128)
+        fmt_dec(b + cstr_len(b), sb16_ver_min)
+        cstr_cat_omg(b, " | IRQs=", 128)
+        fmt_dec(b + cstr_len(b), sb16_irqs)
+        term_print_cstr(b, COL_ACCENT_GREEN)
+    } else {
+        term_print_omg("No sound card found; using the PC speaker.", COL_ACCENT_AMBER)
+    }
+    synth_chord(262, 330, 392, 480, WAVE_SINE)
+    term_print_omg("Playing polyphonic C-major test chord (262/330/392 Hz).", COL_ACCENT_CYAN)
+    return 0
+}
+
+proc term_cmd_date() {
+    alloc flags := hal_irq_save()
+    rtc_read()
+    hal_irq_restore(flags)
+    alloc b := term_buf
+    fmt_dec(b, rtc_year)
+    cstr_append_char(b, 45, 128)
+    fmt_2d(b + cstr_len(b), rtc_mon)
+    cstr_append_char(b, 45, 128)
+    fmt_2d(b + cstr_len(b), rtc_day)
+    cstr_append_char(b, 32, 128)
+    fmt_2d(b + cstr_len(b), rtc_hour)
+    cstr_append_char(b, 58, 128)
+    fmt_2d(b + cstr_len(b), rtc_min)
+    cstr_append_char(b, 58, 128)
+    fmt_2d(b + cstr_len(b), rtc_sec)
+    term_print_cstr(b, COL_ACCENT_CYAN)
+    return 0
+}
+
+proc term_cmd_write(arg) {
+    alloc fname := kcalloc(TERM_IN_MAX)
+    if fname == 0 {
+        return 0
+    }
+    alloc txt := term_next_token(arg, fname, TERM_IN_MAX)
+    if __peek8(fname) == 0 {
+        term_print_omg("Usage: write <file> <text...>", COL_ACCENT_AMBER)
+        kfree(fname)
+        return 0
+    }
+    alloc tlen := cstr_len(txt)
+    if tlen > TERM_IO_MAX - 2 { tlen := TERM_IO_MAX - 2 }
+    if tlen > 0 {
+        __memcpy(term_src_buf, txt, tlen)
+    }
+    __poke8(term_src_buf + tlen, 10)
+    __poke8(term_src_buf + tlen + 1, 0)
+    alloc r := fs_write(term_dir, fname, term_src_buf, tlen + 1)
+    if r == 0 {
+        term_print_omg("Saved.", COL_ACCENT_GREEN)
+    } else {
+        alloc b := term_buf
+        cstr_copy_omg(b, "Error writing ", 256)
+        cstr_cat(b, fname, 160)
+        cstr_cat_omg(b, ": ", 256)
+        cstr_cat_omg(b, fs_error_text(r), 256)
+        term_print_cstr(b, COL_ACCENT_RED)
+    }
+    kfree(fname)
+    return 0
+}
+
+# cp and mv. When the second path is a directory, the file goes into it.
+proc term_cmd_cp_mv(arg, is_mv) {
+    alloc src := kcalloc(TERM_IN_MAX)
+    alloc dst := kcalloc(TERM_IN_MAX * 2)
+    if src == 0 or dst == 0 {
+        kfree(src)
+        kfree(dst)
+        return 0
+    }
+    alloc rest := term_next_token(arg, src, TERM_IN_MAX)
+    term_next_token(rest, dst, TERM_IN_MAX)
+    if __peek8(src) == 0 or __peek8(dst) == 0 {
+        if is_mv != 0 { term_print_omg("Usage: mv <old> <new>", COL_ACCENT_AMBER) }
+        else { term_print_omg("Usage: cp <src> <dst>", COL_ACCENT_AMBER) }
+        kfree(src)
+        kfree(dst)
+        return 0
+    }
+    alloc into := fs_find(term_dir, dst)
+    if into >= 0 {
+        if fs_is_dir(into) {
+            cstr_append_char(dst, 47, TERM_IN_MAX * 2)
+            cstr_cat(dst, path_leaf(src), TERM_IN_MAX * 2)
+        }
+    }
+    alloc r := 0
+    if is_mv != 0 {
+        r := fs_rename(term_dir, src, dst)
+        if r == 0 - EXDEV {
+            # To another disk: copy it and delete it here.
+            alloc from := fs_find(term_dir, src)
+            if from >= 0 and fs_is_dir(from) == 0 {
+                r := 0 - EEXIST
+                if fs_find(term_dir, dst) < 0 { r := fs_copy(term_dir, src, dst) }
+                if r >= 0 { r := fs_delete(term_dir, src) }
+            }
+        }
+    } else {
+        r := fs_copy(term_dir, src, dst)
+    }
+    if r < 0 {
+        # Whichever of the two paths it was about.
+        if fs_find(term_dir, src) < 0 { term_file_error(src, r) }
+        else { term_file_error(dst, r) }
+    } elif is_mv != 0 {
+        term_print_omg("Renamed.", COL_ACCENT_GREEN)
+    } else {
+        term_print_omg("Copied.", COL_ACCENT_GREEN)
+    }
+    kfree(src)
+    kfree(dst)
+    return 0
+}
+
+# mkdir, rmdir, rm and touch: one path, and one line about how it went.
+proc term_cmd_path(what, path) {
+    alloc r := 0
+    if what == 0 { r := fs_mkdir(term_dir, path) }
+    if what == 1 { r := fs_rmdir(term_dir, path) }
+    if what == 2 { r := fs_delete(term_dir, path) }
+    if what == 3 {
+        r := of_open(term_dir, path, 1)
+        if r > 0 { r := of_put(r) }
+    }
+    if r < 0 {
+        return term_file_error(path, r)
+    }
+    if what == 0 or what == 3 { return term_print_omg("Created.", COL_ACCENT_GREEN) }
+    return term_print_omg("Deleted.", COL_ACCENT_GREEN)
+}
+
+proc term_exec(cmd_cstr) {
+    alloc p := term_skip_ws(cmd_cstr)
+    alloc plen := cstr_len(p)
+    loop plen > 0 {
+        alloc tc := __peek8(p + plen - 1)
+        if tc != 32 and tc != 9 {
+            break
+        }
+        plen -= 1
+        __poke8(p + plen, 0)
+    }
+
+    # The command becomes part of the text, after the prompt.
+    term_show_prompt(1)
+    vt_print(p, COL_WHITE)
+    vt_print(omg_cstr("\n"), COL_WHITE)
+    term_prompted := 0
+    term_scroll := 0
+    if __peek8(p) == 0 {
+        return 0
+    }
+
+    # Save to history
+    if term_hist_count < TERM_HIST_MAX {
+        cstr_copy(term_hist + term_hist_count * TERM_IN_MAX, p, TERM_IN_MAX)
+        term_hist_count += 1
+    } else {
+        __memcpy(term_hist, term_hist + TERM_IN_MAX, (TERM_HIST_MAX - 1) * TERM_IN_MAX)
+        cstr_copy(term_hist + (TERM_HIST_MAX - 1) * TERM_IN_MAX, p, TERM_IN_MAX)
+    }
+    term_hist_pos := term_hist_count
+
+    if term_exec_net(p) != 0 {
+        return 0
+    }
+    if cstr_eq_omg(p, "help") != 0 {
+        term_print_omg("The commands of the kernel:", COL_ACCENT_AMBER)
+        term_print_omg("  Files:    ls [dir] | cd <dir> | pwd | mkdir | rmdir | cat <file> | df", COL_TEXT)
+        term_print_omg("            write <file> <text> | cp <file> <to> | mv <file> <to> | touch | rm", COL_TEXT)
+        term_print_omg("  Disks:    lsdisk | mount [<partition> [<dir>]] | umount <dir>", COL_TEXT)
+        term_print_omg("  Programs: <name> [arguments], for example: about", COL_TEXT)
+        term_print_omg("            run <file> [arguments], also for a program in OMG where /bin/omg is", COL_TEXT)
+        term_print_omg("            Ctrl+C stops one, Ctrl+D ends its input, & at the end runs it", COL_TEXT)
+        term_print_omg("            in the background", COL_TEXT)
+        term_print_omg("            ps | kill <pid>", COL_TEXT)
+        term_print_omg("  Machine:  lscpu | lspci | lsusb | lsdisk | acpi | e820 | mem | uptime | date | audio", COL_TEXT)
+        term_print_omg("  Network:  net | arp | sockets | host <name> | ping <name> | fetch <url> [file]", COL_TEXT)
+        term_print_omg("            net <address>/<bits> [gateway] [dns] | net dhcp", COL_TEXT)
+        term_print_omg("  Others:   echo <text> | beep [hz] | clear | reboot | shutdown", COL_TEXT)
+        term_print_omg("            Page Up and Page Down show what has left the screen", COL_MUTED)
+    } elif cstr_eq_omg(p, "ls") != 0 {
+        term_cmd_ls(p + 2)
+    } elif cstr_starts_omg(p, "ls ") != 0 {
+        term_cmd_ls(term_skip_ws(p + 3))
+    } elif cstr_eq_omg(p, "cd") != 0 {
+        term_cmd_cd(p + 2)
+    } elif cstr_starts_omg(p, "cd ") != 0 {
+        term_cmd_cd(term_skip_ws(p + 3))
+    } elif cstr_eq_omg(p, "pwd") != 0 {
+        fs_path_of(term_dir, term_src_buf, TERM_IO_MAX)
+        term_print_cstr(term_src_buf, COL_TEXT)
+    } elif cstr_starts_omg(p, "mkdir ") != 0 {
+        term_cmd_path(0, term_skip_ws(p + 6))
+    } elif cstr_starts_omg(p, "rmdir ") != 0 {
+        term_cmd_path(1, term_skip_ws(p + 6))
+    } elif cstr_starts_omg(p, "rm ") != 0 {
+        term_cmd_path(2, term_skip_ws(p + 3))
+    } elif cstr_starts_omg(p, "touch ") != 0 {
+        term_cmd_path(3, term_skip_ws(p + 6))
+    } elif cstr_eq_omg(p, "df") != 0 {
+        term_cmd_df()
+    } elif cstr_eq_omg(p, "clear") != 0 {
+        term_clear()
+    } elif cstr_eq_omg(p, "ps") != 0 {
+        term_cmd_ps()
+    } elif cstr_eq_omg(p, "mem") != 0 {
+        term_cmd_mem()
+    } elif cstr_eq_omg(p, "lscpu") != 0 {
+        term_cmd_lscpu()
+    } elif cstr_eq_omg(p, "lspci") != 0 {
+        term_cmd_lspci()
+    } elif cstr_eq_omg(p, "lsusb") != 0 {
+        term_cmd_lsusb()
+    } elif cstr_eq_omg(p, "acpi") != 0 {
+        term_cmd_acpi()
+    } elif cstr_eq_omg(p, "lsdisk") != 0 {
+        term_cmd_lsdisk()
+    } elif cstr_eq_omg(p, "mount") != 0 {
+        term_cmd_mount(p + 5)
+    } elif cstr_starts_omg(p, "mount ") != 0 {
+        term_cmd_mount(term_skip_ws(p + 6))
+    } elif cstr_starts_omg(p, "umount ") != 0 {
+        term_cmd_umount(term_skip_ws(p + 7))
+    } elif cstr_eq_omg(p, "e820") != 0 {
+        term_cmd_e820()
+    } elif cstr_eq_omg(p, "uptime") != 0 {
+        term_cmd_uptime()
+    } elif cstr_eq_omg(p, "cpu") != 0 or cstr_eq_omg(p, "info") != 0 {
+        term_cmd_cpu()
+    } elif cstr_eq_omg(p, "audio") != 0 {
+        term_cmd_audio()
+    } elif cstr_eq_omg(p, "date") != 0 {
+        term_cmd_date()
+    } elif cstr_starts_omg(p, "echo ") != 0 {
+        term_print_cstr(p + 5, COL_TEXT)
+    } elif cstr_eq_omg(p, "reboot") != 0 {
+        term_print_omg("Rebooting...", COL_ACCENT_AMBER)
+        term_draw()
+        sys_reboot()
+    } elif cstr_eq_omg(p, "shutdown") != 0 or cstr_eq_omg(p, "halt") != 0 {
+        term_print_omg("Powering off...", COL_ACCENT_RED)
+        term_draw()
+        sys_shutdown()
+    } elif cstr_starts_omg(p, "cat ") != 0 {
+        alloc fn := term_skip_ws(p + 4)
+        alloc n := fs_read(term_dir, fn, term_src_buf, TERM_IO_MAX - 1)
+        if n < 0 {
+            term_file_error(fn, n)
+        } else {
+            __poke8(term_src_buf + n, 0)
+            term_print_cstr(term_src_buf, COL_TEXT)
+            if fs_size(term_dir, fn) > n {
+                term_print_omg("(the file goes on: cat shows its first 16 KiB)", COL_ACCENT_AMBER)
+            }
+        }
+    } elif cstr_starts_omg(p, "write ") != 0 {
+        term_cmd_write(p + 6)
+    } elif cstr_starts_omg(p, "cp ") != 0 {
+        term_cmd_cp_mv(p + 3, 0)
+    } elif cstr_starts_omg(p, "mv ") != 0 {
+        term_cmd_cp_mv(p + 3, 1)
+    } elif cstr_starts_omg(p, "run ") != 0 {
+        term_run_file(term_skip_ws(p + 4))
+    } elif cstr_starts_omg(p, "kill ") != 0 {
+        alloc pid := parse_dec(term_skip_ws(p + 5))
+        if pid <= 0 {
+            term_print_omg("Cannot kill PID 0, the console.", COL_ACCENT_RED)
+        } elif pid == usb_task_pid() {
+            term_print_omg("Cannot kill sys/usbd, disks and keyboards depend on it.", COL_ACCENT_RED)
+        } elif pid == mount_task_pid {
+            term_print_omg("Cannot kill sys/diskd, it finishes what is written to disks.", COL_ACCENT_RED)
+        } elif sched_kill(pid) != 0 {
+            term_print_omg("Task terminated.", COL_ACCENT_AMBER)
+        } else {
+            term_print_omg("PID not found.", COL_ACCENT_RED)
+        }
+    } elif cstr_eq_omg(p, "beep") != 0 or cstr_starts_omg(p, "beep ") != 0 {
+        alloc hz := 660
+        if cstr_starts_omg(p, "beep ") != 0 {
+            hz := parse_dec(term_skip_ws(p + 5))
+            if hz < 100 { hz := 100 }
+            if hz > 4000 { hz := 4000 }
+        }
+        synth_note(hz, 180, WAVE_SINE)
+        term_print_omg("Beep!", COL_ACCENT_CYAN)
+    } elif term_exec_program(p) == 0 {
+        term_print_omg("Unknown command. Type 'help'.", COL_ACCENT_RED)
+    }
+    return 0
+}
+
+# === Keys ===================================================================
+
+# Ctrl+C and the like: what was typed before that is for nobody.
+proc term_forget() {
+    con_untype(0, 0)
+    term_in_len := 0
+    return __poke8(term_in, 0)
+}
+
+proc term_on_key(key) {
+    if con_serial != 0 and key == KEY_F1 + 11 {
+        return vt_dump()                    # F12: the screen on COM1
+    }
+    if key == KEY_BREAK {
+        # Also ends a program that reads single keys and does not answer.
+        if con_fg != 0 {
+            group_signal(con_group, SIGKILL)
+            proc_kill(con_fg)
+            term_forget()
+        }
+        return 0
+    }
+    if term_raw != 0 {
+        alloc bytes := kcalloc(16)
+        if bytes != 0 {
+            alloc n := vt_key(key, bytes)
+            if key == (KEY_CTRL_MASK | 99) and con_wants_signals() != 0 {
+                group_signal(con_group, SIGINT)     # Ctrl+C is not a key for it
+            } elif key == (KEY_CTRL_MASK | 122) and con_wants_signals() != 0 {
+                group_signal(con_group, SIGTSTP)    # nor is Ctrl+Z
+            } elif n > 0 {
+                con_type(bytes, n)
+            }
+        }
+        kfree(bytes)
+        term_scroll := 0
+        return 0
+    }
+    if key == (KEY_CTRL_MASK | 108) {
+        term_clear()
+        return 0
+    }
+    if con_fg != 0 {
+        if key == (KEY_CTRL_MASK | 99) {
+            group_signal(con_group, SIGINT)
+            term_forget()
+            vt_print(omg_cstr("^C\n"), COL_TEXT)
+            return 0
+        }
+        if key == (KEY_CTRL_MASK | 122) {
+            group_signal(con_group, SIGTSTP)
+            term_forget()
+            vt_print(omg_cstr("^Z\n"), COL_TEXT)
+            return 0
+        }
+        if key == (KEY_CTRL_MASK | 100) {
+            if term_in_len > 0 {
+                con_type(term_in, term_in_len)
+                term_in_len := 0
+                __poke8(term_in, 0)
+            } else {
+                con_type_eof()
+            }
+            term_dirty := 1
+            return 0
+        }
+        if key == KEY_ENTER {
+            return term_send_line()
+        }
+    }
+    if key == (KEY_CTRL_MASK | 99) {
+        term_in_len := 0
+        __poke8(term_in, 0)
+        return term_changed()
+    }
+    if key == KEY_ENTER {
+        __poke8(term_in + term_in_len, 0)
+        alloc saved := kcalloc(TERM_IN_MAX)
+        if saved != 0 {
+            cstr_copy(saved, term_in, TERM_IN_MAX)
+            term_in_len := 0
+            __poke8(term_in, 0)
+            term_exec(saved)
+            kfree(saved)
+        }
+        term_dirty := 1
+        return 0
+    }
+    if key == KEY_BS {
+        if term_in_len > 0 {
+            term_in_len -= 1
+            __poke8(term_in + term_in_len, 0)
+            term_dirty := 1
+        }
+        return 0
+    }
+    if key == KEY_UP {
+        if term_hist_pos > 0 {
+            term_hist_pos -= 1
+            term_in_len := cstr_copy(term_in, term_hist + term_hist_pos * TERM_IN_MAX, TERM_IN_MAX)
+            term_dirty := 1
+        }
+        return 0
+    }
+    if key == KEY_DOWN {
+        if term_hist_pos + 1 < term_hist_count {
+            term_hist_pos += 1
+            term_in_len := cstr_copy(term_in, term_hist + term_hist_pos * TERM_IN_MAX, TERM_IN_MAX)
+        } else {
+            term_hist_pos := term_hist_count
+            term_in_len := 0
+            __poke8(term_in, 0)
+        }
+        term_dirty := 1
+        return 0
+    }
+    if key == KEY_PGUP {
+        term_scroll := vt_clamp(term_scroll + vt_rows - 1, 0, vt_kept)
+        term_dirty := 1
+        return 0
+    }
+    if key == KEY_PGDN {
+        term_scroll := vt_clamp(term_scroll - vt_rows + 1, 0, vt_kept)
+        term_dirty := 1
+        return 0
+    }
+    if key >= 32 and key <= 126 {
+        if term_in_len < TERM_IN_MAX - 2 {
+            __poke8(term_in + term_in_len, key)
+            term_in_len += 1
+            __poke8(term_in + term_in_len, 0)
+            term_dirty := 1
+        }
+    }
+    return 0
+}
+
+# === Characters That Are Not in the Font ====================================
+
+# Characters that the font does not have: lines and blocks are drawn, so that
+# they join up with their neighbours, and others are shown as the nearest one
+# that it has, or as a "?".
+proc term_draw_symbol(x, y, ch, fg, bg) {
+    alloc w := FONT_W
+    alloc h := TERM_LINE_H
+    if ch >= 0x2500 and ch <= 0x257F {
+        # Which ways the lines go from the middle: 1 left, 2 right, 4 up, 8 down.
+        alloc arms := term_box_arms(ch)
+        alloc mx := x + 3
+        alloc my := y + 7
+        if (arms & 1) != 0 { draw_rect(x, my, 5, 1, fg) }
+        if (arms & 2) != 0 { draw_rect(mx, my, w - 3, 1, fg) }
+        if (arms & 4) != 0 { draw_rect(mx, y, 1, 8, fg) }
+        if (arms & 8) != 0 { draw_rect(mx, my, 1, h - 7, fg) }
+        return 0
+    }
+    if ch >= 0x2580 and ch <= 0x259F {
+        alloc n := ch - 0x2580
+        if n == 0 { return draw_rect(x, y, w, 7, fg) }
+        if n <= 8 {
+            alloc part := __udiv(h * n, 8)
+            return draw_rect(x, y + h - part, w, part, fg)
+        }
+        if n <= 15 { return draw_rect(x, y, 16 - n, h, fg) }
+        if n == 16 { return draw_rect(x + 4, y, 4, h, fg) }
+        if n <= 19 { return draw_rect(x, y, w, h, term_mix(fg, bg, n - 16)) }
+        if n == 20 { return draw_rect(x, y, w, 2, fg) }
+        if n == 21 { return draw_rect(x + 7, y, 1, h, fg) }
+        # Quarters: 1 upper left, 2 upper right, 4 lower left, 8 lower right.
+        alloc q := __peek8(omg_cstr("\x04\x08\x01\x0d\x09\x07\x0b\x02\x06\x0e") + n - 22)
+        if (q & 1) != 0 { draw_rect(x, y, 4, 7, fg) }
+        if (q & 2) != 0 { draw_rect(x + 4, y, 4, 7, fg) }
+        if (q & 4) != 0 { draw_rect(x, y + 7, 4, 8, fg) }
+        if (q & 8) != 0 { draw_rect(x + 4, y + 7, 4, 8, fg) }
+        return 0
+    }
+    if ch == 0x25A0 or ch == 0x25AA or ch == 0x25FC { return draw_rect(x + 1, y + 4, 6, 6, fg) }
+    if ch == 0x25A1 or ch == 0x25AB {
+        draw_rect(x + 1, y + 4, 6, 6, fg)
+        return draw_rect(x + 2, y + 5, 4, 4, bg)
+    }
+    if ch == 0x25CF or ch == 0x25C6 or ch == 0x25CB or ch == 0x25C7 {
+        alloc i := 0
+        loop i < 7 {
+            alloc half := 3 - i
+            if half < 0 { half := 0 - half }
+            half := 3 - half
+            if ch == 0x25CF or ch == 0x25CB {
+                half += 1
+                if half > 3 { half := 3 }
+            }
+            draw_rect(x + 3 - half, y + 4 + i, half * 2 + 1, 1, fg)
+            if (ch == 0x25CB or ch == 0x25C7) and half > 1 and i > 0 and i < 6 {
+                draw_rect(x + 4 - half, y + 4 + i, half * 2 - 1, 1, bg)
+            }
+            i += 1
+        }
+        return 0
+    }
+    if ch == 0x2022 or ch == 0x00B7 { return draw_rect(x + 3, y + 6, 2, 2, fg) }
+    if ch == 0x2026 {
+        draw_rect(x + 1, y + 10, 1, 2, fg)
+        draw_rect(x + 3, y + 10, 1, 2, fg)
+        return draw_rect(x + 5, y + 10, 1, 2, fg)
+    }
+    return draw_char(x, y + 1, term_nearest(ch), fg, 1)
+}
+
+proc term_mix(fg, bg, quarters) {
+    alloc out := 0
+    alloc shift := 0
+    loop shift < 24 {
+        alloc a := __lsr(fg, shift) & 255
+        alloc b := __lsr(bg, shift) & 255
+        out := out | __lsr(a * quarters + b * (4 - quarters), 2) << shift
+        shift += 8
+    }
+    return out
+}
+
+proc term_box_arms(ch) {
+    if ch >= 0x2550 {
+        if ch == 0x2550 { return 3 }
+        if ch == 0x2551 { return 12 }
+        if ch <= 0x2554 { return 10 }
+        if ch <= 0x2557 { return 9 }
+        if ch <= 0x255A { return 6 }
+        if ch <= 0x255D { return 5 }
+        if ch <= 0x2560 { return 14 }
+        if ch <= 0x2563 { return 13 }
+        if ch <= 0x2566 { return 11 }
+        if ch <= 0x2569 { return 7 }
+        if ch <= 0x256C { return 15 }
+        if ch == 0x256D { return 10 }
+        if ch == 0x256E { return 9 }
+        if ch == 0x256F { return 5 }
+        if ch == 0x2570 { return 6 }
+        if ch == 0x2574 or ch == 0x2578 { return 1 }
+        if ch == 0x2575 or ch == 0x2579 { return 4 }
+        if ch == 0x2576 or ch == 0x257A { return 2 }
+        if ch == 0x2577 or ch == 0x257B { return 8 }
+        if ch == 0x257C or ch == 0x257E { return 3 }
+        return 12
+    }
+    if ch >= 0x254C {
+        if ch <= 0x254D { return 3 }
+        return 12
+    }
+    if ch >= 0x253C { return 15 }
+    if ch >= 0x2534 { return 7 }
+    if ch >= 0x252C { return 11 }
+    if ch >= 0x2524 { return 13 }
+    if ch >= 0x251C { return 14 }
+    if ch >= 0x2518 { return 5 }
+    if ch >= 0x2514 { return 6 }
+    if ch >= 0x2510 { return 9 }
+    if ch >= 0x250C { return 10 }
+    if (ch & 2) == 0 { return 3 }
+    return 12
+}
+
+proc term_nearest(ch) {
+    if ch >= 0xC0 and ch <= 0xFF {
+        return __peek8(omg_cstr("AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy") + ch - 0xC0)
+    }
+    if ch == 0xA0 { return 32 }
+    if ch == 0xAB { return 60 }
+    if ch == 0xBB { return 62 }
+    if ch == 0xB0 or ch == 0xBA { return 111 }
+    if (ch >= 0x2010 and ch <= 0x2015) or ch == 0x2212 or ch == 0xAC { return 45 }
+    if ch == 0x2018 or ch == 0x2019 { return 39 }
+    if ch == 0x201C or ch == 0x201D { return 34 }
+    if ch == 0x2190 or ch == 0x25C0 or ch == 0x25C4 { return 60 }
+    if ch == 0x2191 or ch == 0x25B2 { return 94 }
+    if ch == 0x2192 or ch == 0x25B6 or ch == 0x25BA { return 62 }
+    if ch == 0x2193 or ch == 0x25BC { return 118 }
+    if ch == 0x2713 or ch == 0x2714 { return 118 }
+    if ch == 0x2717 or ch == 0x2718 or ch == 0x2715 { return 120 }
+    if ch == 0x2605 or ch == 0x2606 { return 42 }
+    return 63
+}
+
+# === The Screen of the Console ==============================================
+
+# Volume k is no more, or volume 0 has other files now (fs_remount), and with it
+# goes the current directory.
+proc console_to_root(k) {
+    if term_dir >> NODE_SHIFT == k { term_dir := fs_hold(FS_ROOT) }
+    return 0
+}
+
+proc term_draw_cell(x, y, cell) {
+    draw_rect(x, y, FONT_W, TERM_LINE_H, __lsr(cell, 40))
+    alloc ch := cell & 0xFFFF
+    alloc fg := __lsr(cell, 16) & 0xFFFFFF
+    if ch == 32 {
+        return 0
+    }
+    if ch < 127 {
+        return draw_char(x, y + 1, ch, fg, 1)
+    }
+    return term_draw_symbol(x, y, ch, fg, __lsr(cell, 40))
+}
+
+# The line that is typed and the cursor, on top of the cells of their row.
+proc term_draw_typed(row_buf) {
+    alloc col := vt_col
+    if term_raw == 0 and term_in_len > 0 {
+        # If it is long, the end of it.
+        alloc room := vt_cols - vt_col - 1
+        if room < 10 {
+            room := 10
+            col := vt_cols - room - 1
+        }
+        alloc i := 0
+        if term_in_len > room { i := term_in_len - room }
+        loop i < term_in_len {
+            __poke64(row_buf + col * 8, vt_cell(__peek8(term_in + i), COL_WHITE, VT_DEFAULT_BG))
+            col += 1
+            i += 1
+        }
+    }
+    if vt_cursor != 0 and (__lsr(pit_ticks, 5) & 1) == 0 and term_is_open() != 0 {
+        if col >= vt_cols { col := vt_cols - 1 }
+        alloc ch := __peek64(row_buf + col * 8) & 0xFFFF
+        __poke64(row_buf + col * 8, vt_cell(ch, VT_DEFAULT_BG, COL_ACCENT_CYAN))
+    }
+    return 0
+}
+
+proc term_draw() {
+    if draw_pic == 0 or term_shown == 0 {
+        return 0
+    }
+    term_dirty := 0
+    alloc back := term_scroll
+    if vt_alt != 0 { back := 0 }
+    alloc row := 0
+    loop row < vt_rows {
+        __memcpy64(term_row_buf, vt_line(row - back), vt_cols)
+        if row == vt_row + back {
+            term_draw_typed(term_row_buf)
+        }
+        alloc shown := term_shown + row * vt_cols * 8
+        alloc y := TERM_MARGIN + row * TERM_LINE_H
+        alloc first := -1
+        alloc last := 0
+        alloc i := 0
+        loop i < vt_cols {
+            alloc cell := __peek64(term_row_buf + i * 8)
+            if cell != __peek64(shown + i * 8) {
+                __poke64(shown + i * 8, cell)
+                term_draw_cell(TERM_MARGIN + i * FONT_W, y, cell)
+                if first < 0 { first := i }
+                last := i
+            }
+            i += 1
+        }
+        if first >= 0 {
+            draw_show(TERM_MARGIN + first * FONT_W, y, (last - first + 1) * FONT_W, TERM_LINE_H)
+        }
+        row += 1
+    }
+    return 0
+}
+
+proc console_init() {
+    vt_init(__udiv(draw_w - 2 * TERM_MARGIN, FONT_W), __udiv(draw_h - 2 * TERM_MARGIN, TERM_LINE_H))
+    vt_log := con_serial
+    term_in := kcalloc(TERM_IN_MAX)
+    term_hist := kcalloc(TERM_HIST_MAX * TERM_IN_MAX)
+    term_buf := kcalloc(256)
+    term_src_buf := kcalloc(TERM_IO_MAX)
+    term_jobs := kcalloc(TERM_JOBS * 8)
+    term_shown := kcalloc(vt_rows * vt_cols * 8)
+    term_row_buf := kcalloc(vt_cols * 8)
+    if term_in == 0 or term_hist == 0 or term_buf == 0 or term_src_buf == 0 or term_jobs == 0 or term_row_buf == 0 {
+        kernel_panic("not enough memory for the console")
+    }
+    draw_rect(0, 0, draw_w, draw_h, VT_DEFAULT_BG)
+    draw_show(0, 0, draw_w, draw_h)
+    term_print_banner()
+    term_draw()
+    return 1
+}
+
+# Keys, and the wheel of the mouse, which looks back at what has left the screen.
+proc console_input() {
+    alloc open := term_is_open()
+    loop kbd_has_key() != 0 {
+        alloc key := kbd_pop_key()
+        if open != 0 and key != 0 {
+            term_on_key(key)
+        }
+    }
+    alloc wheel := mouse_take_wheel()
+    if wheel != 0 {
+        term_scroll := vt_clamp(term_scroll - wheel * 3, 0, vt_kept)
+        term_dirty := 1
+    }
+    return 0
+}
+
+# Disks that came or went.
+proc console_disks() {
+    if mount_news != 0 {
+        mount_tidy(term_say)
+    }
+    if disk_news != 0 or mount_look != 0 {
+        mount_look := 0
+        if disk_news != 0 and disk_on_news() != 0 {
+            term_print_omg("The files on the USB disk can be used now.", COL_TEXT)
+            if __peek64(fs_vol + V_READONLY) != 0 {
+                term_print_omg("The list of files is damaged. Nothing will be written to the disk.", COL_ACCENT_RED)
+            }
+        }
+        mount_new_disks(term_say)
+    }
+    return 0
+}
+
+proc console_loop() {
+    alloc blink := 0
+    alloc faults := fault_count
+    loop 1 {
+        # While a program has the screen, only what other programs say is kept
+        # up with (screen.omg). Then all of it has to be shown again.
+        alloc mine := screen_held == 0
+        if mine != 0 {
+            if screen_back != 0 {
+                screen_back := 0
+                draw_show(0, 0, draw_w, draw_h)
+            }
+            console_input()
+        }
+        term_poll_programs()
+        term_show_posted()
+        console_disks()
+        if acpi_button != 0 {
+            term_print_omg("The power button was pressed. Powering off...", COL_ACCENT_RED)
+            term_draw()
+            sys_shutdown()
+        }
+        if fault_count != faults {
+            faults := fault_count
+            term_print_omg("A task was stopped by the kernel:", COL_ACCENT_RED)
+            term_print_cstr(fault_msg, COL_ACCENT_RED)
+        }
+        if (__lsr(pit_ticks, 5) & 1) != blink {
+            blink := __lsr(pit_ticks, 5) & 1
+            term_dirty := 1
+        }
+        if mine != 0 and term_dirty != 0 {
+            term_draw()
+        } else {
+            # Input and the output of programs wake this task at once.
+            sched_wait(CHAN_CONSOLE, 1)
+        }
+    }
+    return 0
+}

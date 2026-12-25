@@ -223,7 +223,7 @@ osn_deaf() {
         < "$run.mon" > "$run.qemu" 2>&1 &
     qemu=$!
     exec 8> "$run.mon"
-    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
     osn_wait "$run.log" '^\[NET\] address 10\.'
     osn_type "ping 10.0.2.2"
     osn_wait "$run.log" '^\[TERM\] 4 sent, '
@@ -378,7 +378,7 @@ osn_address() {
         < "$run.mon" > "$run.qemu" 2>&1 &
     qemu=$!
     exec 8> "$run.mon"
-    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
     osn_wait "$run.out" '^now taken\|^done'
     osn_type "usock show /proc/net/status"
     osn_wait "$run.log" '^\[TERM\] rival '
@@ -429,7 +429,7 @@ osn_fire() {
         < "$run.mon" > "$run.qemu" 2>&1 &
     qemu=$!
     exec 8> "$run.mon"
-    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
     osn_type "ufire"
     wait "$peer"
     echo quit >&8 2>/dev/null
@@ -458,7 +458,7 @@ osn_programs() {
         sleep 0.5
         kill -0 "$pid" 2>/dev/null && break
     done
-    osn_wait "$log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$log" '^\[OMG-OS\] Console ready'
     osn_wait "$log" '^\[NET\] address '
     osn_type "usys"
     osn_wait "$log" '^\[TERM\] sys done\|^\[TERM\] usys .* ended'
@@ -560,7 +560,7 @@ mkfifo "$OSN_W/user.mon"
 osn_pid=$!
 exec 8> "$OSN_W/user.mon"
 
-osn_wait "$OSN_LOG" '^\[OMG-OS\] Desktop ready'
+osn_wait "$OSN_LOG" '^\[OMG-OS\] Console ready'
 osn_wait "$OSN_LOG" '^\[NET\] address 10.0.2.15 mask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3 lease 86400 s'
 assert_eq "gets its address, gateway and DNS server by DHCP" "0" "$?"
 osn_type "ping 10.0.2.2 3"
