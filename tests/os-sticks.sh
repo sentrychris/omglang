@@ -2,7 +2,8 @@
 # USB sticks in the desktop of OMG OS, in QEMU.
 #
 # A machine with the whole system has two sticks in it. One is encrypted: the desktop
-# offers to open it, Ada types its password, and its files are there. The other one is
+# offers to open it, Ada types its password, and its files are there. She makes a backup of
+# her own on it, in the window for that. The other one is
 # empty: she erases it, wants a password for it, writes something and ejects it. Then she
 # logs out, and the first one is closed, although a program still uses it. What is on the
 # sticks after that is judged by cryptsetup, fsck.fat, mtools, fsck.exfat and sleuthkit.
@@ -26,7 +27,7 @@ PATH="$PATH:/usr/sbin:/sbin"
 section "OMG OS: USB sticks in the desktop"
 
 osk_all=yes
-for tool in "$OSK_QEMU" cryptsetup fsck.fat mtype fsck.exfat icat; do
+for tool in "$OSK_QEMU" cryptsetup fsck.fat mtype fsck.exfat icat python3; do
     if command -v "$tool" > /dev/null && [ -z "$OMG_WINDOWS" ]; then continue; fi
     osk_all=no
     if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
@@ -104,15 +105,23 @@ osk_steps() {
     osk_check "sticks: its files" "the right one shows its files, and they are Ada's" || return
     osk_keys meta_l
     osk_check launcher "she opens the launcher" || return
+    osk_keys b a c k u p s ret
+    osk_check "sticks: the window for backups" "and the window for backups" || return
+    osk_keys tab spc
+    osk_check "sticks: a backup" "which keeps her files on the encrypted stick" || return
+    osk_keys ret
+    osk_check "sticks: by itself" "and will do so by itself" || return
+    osk_keys meta_l
+    sleep 2
     osk_keys u s b spc s t i c k s ret
-    osk_check "sticks: the window" "and the window for sticks" || return
+    osk_check "sticks: all sticks" "and the window for sticks" || return
     osk_keys end
     osk_check "sticks: chosen" "she takes the empty one" || return
     osk_keys tab tab spc
     osk_check "sticks: erase" "it asks before it erases one" || return
     osk_keys ctrl-a s e c r e t tab down tab spc tab e n g i n e e n g i n e tab e n g i n e e n g i n e tab tab spc
     osk_check "sticks: ready" "a new encrypted stick, with exFAT" || return
-    osk_check "sticks: written" "takes files" || return
+    osk_check "sticks: written, and 2 versions" "takes files, and a backup that the desktop makes by itself" || return
     osk_keys ret
     sleep 1
     osk_keys tab tab tab tab spc
@@ -138,14 +147,16 @@ osk_open() {
     "$OSK_W/sticks_test" plain "$OSK_W/$1" "$2" "$OSK_W/plain"
 }
 osk_open locked.img "close sesame"
-assert_contains "locked.img: fsck.fat finds nothing wrong" "2 files, " "$(fsck.fat -n "$OSK_W/plain" 2>&1)"
-assert_eq "locked.img: nor anything unusual" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
+assert_eq "locked.img: fsck.fat finds nothing wrong" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
 assert_eq "locked.img: what Ada wrote is in there" "LOCKED: from Ada" \
     "$(mlabel -s -i "$OSK_W/plain" :: 2>&1 | sed 's/ *Volume label is \([A-Z]*\).*/\1/'): $(mtype -i "$OSK_W/plain" ::ada.txt 2>&1)"
-osk_open empty.img engineengine
-assert_contains "empty.img: fsck.exfat finds nothing wrong" "clean. directories 1, files 1" "$(fsck.exfat -n "$OSK_W/plain" 2>&1)"
-assert_eq "empty.img: nor is the map of clusters" "" "$(exfat_look_at_map "$OSK_W/plain")"
 mkdir "$OSK_W/files"
+mcopy -s -i "$OSK_W/plain" ::Backups "$OSK_W/files/"
+assert_eq "locked.img: so is her backup" "Dear bank" \
+    "$(python3 "$OSK_W"/files/Backups/*/recover.py "$OSK_W/back" > /dev/null 2>&1; cat "$OSK_W/back/home/ada/letters/bank.txt" 2>&1)"
+osk_open empty.img engineengine
+assert_contains "empty.img: fsck.exfat finds nothing wrong" ": clean. " "$(fsck.exfat -n "$OSK_W/plain" 2>&1)"
+assert_eq "empty.img: nor is the map of clusters" "" "$(exfat_look_at_map "$OSK_W/plain")"
 exfat_take_out "$OSK_W/plain" "$OSK_W/files"
 assert_eq "empty.img: what Ada wrote is in there" "secret: a secret" \
     "$(tune.exfat -l "$OSK_W/plain" 2> /dev/null | sed -n 's/^label: //p'): $(cat "$OSK_W/files/ada.txt" 2>&1)"

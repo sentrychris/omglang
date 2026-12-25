@@ -9,19 +9,29 @@ until_said() { until grep -q -e "$1" "/tmp/said-$2" 2> /dev/null; do sleep 0.2; 
 until_said 'An encrypted USB stick' ada
 say "a message"
 until_said 'What is the password of sdb1?' sticks
-until_said 'button "USB sticks".*\[open\]' ada           # it gets the keys now
+until_said 'button "USB sticks".*\[pressed\]' ada        # it gets the keys now
 say "a question"
 until_said 'That is not the password' sticks
 say "refused"
 until [ -d /media/LOCKED ]; do sleep 0.2; done
 until ps -e -o comm= | grep -q -x files; do sleep 0.2; done
 until /check/as 1000 1000 27,29 /bin/sh -c 'echo "from Ada" > /media/LOCKED/ada.txt' 2> /dev/null; do sleep 0.2; done
-said=$(wc -c < /tmp/said-ada)
+ada() { /check/as 1000 1000 27,29 "$@"; }
+# The window that asked for the password had a list, too.
+while ps -e -o comm= | grep -q -x sticks; do sleep 0.2; done
+rm -f /tmp/said-sticks
+ada /bin/sh -c 'mkdir -p /home/ada/letters; echo "Dear bank" > /home/ada/letters/bank.txt'
 say "its files"
+until_said 'LOCKED: no backup yet.*\[selected\]' backup
+until_said 'button "Backups".*\[pressed\]' ada
+say "the window for backups"
+until_said 'dialog "The backup is made"' backup
+say "a backup"
+until grep -q LOCKED /home/ada/.config/omg-backup.json 2> /dev/null; do sleep 0.2; done
+say "by itself from now on"
 until_said 'QEMU HARDDISK, 67 MB' sticks
-# There was one before, for the question. This one has to get the keys.
-until tail -c "+$said" /tmp/said-ada | grep -q 'button "USB sticks".*\[open\]'; do sleep 0.2; done
-say "the window"
+until_said 'button "USB sticks".*\[pressed\]' ada
+say "all sticks"
 until_said 'option ".*QEMU HARDDISK, 67 MB.*\[selected\]' sticks
 say "chosen"
 until_said 'dialog "Erase this stick?"' sticks
@@ -29,7 +39,14 @@ say "erase"
 until_said 'dialog "The stick is ready"' sticks
 say "ready"
 until /check/as 1000 1000 27,29 /bin/sh -c 'echo "a secret" > /media/secret/ada.txt' 2> /dev/null; do sleep 0.2; done
-say "written"
+# One that turns up: the desktop makes a new version in it.
+ada /bin/env HOME=/home/ada /bin/omg-backup save /media/secret/passing /home/ada/letters > /dev/null
+id=$(sed 's/.*"id": *"\([0-9a-f]*\)".*/\1/' /media/secret/passing/backup.json)
+ada /bin/sh -c "echo '{\"auto\": [{\"dir\": \"/media/secret/letters\", \"id\": \"$id\"}]}' > /home/ada/.config/omg-backup.json"
+sleep 5
+ada /bin/mv /media/secret/passing /media/secret/letters
+until_said 'The backup is made' ada
+say "written, and $(ls /media/secret/letters/versions | wc -l) versions"
 until_said 'dialog "The stick can be pulled out now"' sticks
 say "ejected, and $(grep -c ' /media/' /proc/mounts) with $(grep -c crypt /proc/crypt) left"
 # Whoever comes next has to say the password again, also when something still uses a file.

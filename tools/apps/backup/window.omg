@@ -1,0 +1,409 @@
+;;;omg
+
+# tools/apps/backup/window.omg
+#
+# What is in the window: the disks that are plugged in with the backups on them, and the
+# files of each version. The window itself reads and writes none of them. That does
+# omg-backup --talk (tools/backup/talk.omg), which runs beside it, so that the window answers
+# while a film is copied.
+
+import "std/path" as path
+import "std/str" as str
+import "../../backup/save.omg" as save
+import "../../backup/work.omg" as work
+import "../../ui/ui.omg" as ui
+import "../files/listing.omg" as listing
+import "../sticks/helper.omg" as helper
+
+alloc LOOK := 1000                       # ms between looks whether something was plugged in
+
+# `o` has start, for the Helper; there(), a text that changes whenever a disk comes or goes;
+# files(path), which shows a folder in the file manager and returns "" or why not, or none;
+# home; and now(), the time in ms.
+class Backups {
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.rows := []                  # {disk, backup}: what is in the list. `backup` can be none
+        self.wanted := ""                # the directory of the one that was chosen last
+        self.there := none
+        self.asking := false             # for the disks
+        self.working := ""               # what is being done, or ""
+        self.again := false              # the helper is started again after "Stop"
+        self.dir := ""                   # the backup whose files are shown
+        self.versions := []              # and its versions, the newest first
+        self.at := ""                    # the folder that is shown
+        self.main := self.make_main()
+        self.look_in := self.make_files()
+        self.work := self.make_work()
+        self.look_in.show(false)
+        self.work.show(false)
+        win.show(ui.set(ui.Column([self.main, self.look_in, self.work]), {pad: 18}))
+        win.may_close := proc() { return self.may_close() }
+        win.on_close := proc() { return self.helper.stop() }
+        self.start()
+        self.look()
+        win.every(LOOK, proc() { return self.look() })
+        win.set_focus(self.list)
+    }
+
+    proc start() {
+        self.helper := helper.Helper(self.o.start, proc(why) { return self.ended(why) })
+        self.asking := false
+        return none
+    }
+
+    # One page of the three.
+    proc turn(page) {
+        for p in [self.main, self.look_in, self.work] { p.show(p.id == page.id) }
+        self.win.layout()
+        return self.win.focus_first()
+    }
+
+    # --- disks ---
+
+    proc make_main() {
+        self.list := ui.set(ui.List("Backups", [], proc(l) { return self.chosen() }), {grow: 1, row: 34,
+            empty: "Plug in a USB stick or another disk to keep a backup on it.", on_open: proc(l) { return self.browse() }})
+        self.about := ui.paragraph("")
+        self.auto := ui.Check("Whenever this disk is plugged in, back up without asking", false, proc(on) { return self.set_auto(on) })
+        self.check := ui.Button("Check…", proc() { return self.do_check() })
+        self.back := ui.Button("Get files back…", proc() { return self.browse() })
+        self.save := ui.set(ui.Button("Back up now", proc() { return self.do_save() }), {primary: true})
+        return ui.set(ui.Column([
+            self.list, self.about, self.auto,
+            ui.set(ui.Row([self.check, ui.Space(), self.back, self.save]), {gap: 8})
+        ]), {gap: 12, grow: 1})
+    }
+
+    proc look() {
+        alloc now := self.o.there()
+        if now == self.there or self.asking or self.working != "" { return none }
+        self.there := now
+        return self.renew()
+    }
+
+    proc renew() {
+        self.asking := true
+        return self.helper.ask({"do": "look"}, proc(a) {
+            self.asking := false
+            if "disks" in a { self.show(a["disks"]) }
+        })
+    }
+
+    proc show(disks) {
+        self.rows := []
+        for d in disks {
+            alloc mine := [b for b in d["backups"] if b["mine"]]
+            if length(mine) == 0 { append(self.rows, {disk: d, backup: none}) }
+            for b in [*mine, *[b for b in d["backups"] if not b["mine"]]] { append(self.rows, {disk: d, backup: b}) }
+        }
+        self.list.set_items([{text: self.title(r), icon: r.backup == none ? "save" : "folder", note: self.last(r)} for r in self.rows])
+        alloc at := length(self.rows) > 0 ? 0 : -1
+        for i, r in self.rows { if dir_of(r) == self.wanted { at := i } }
+        self.list.set_at(at)
+        self.chosen()
+        # Its files are shown, and it was pulled out.
+        if self.look_in.shown and length([1 for r in self.rows if dir_of(r) == self.dir]) == 0 { self.turn(self.main) }
+        return none
+    }
+
+    proc title(r) {
+        alloc disk := path.basename(r.disk["at"])
+        if r.backup == none { return f"{disk}: no backup yet" }
+        return r.backup["mine"] ? f"{disk}: your backup" : f"{disk}: {r.backup["name"]}"
+    }
+    proc last(r) {
+        alloc all := r.backup == none ? [] : good(r.backup)
+        return length(all) == 0 ? "" : listing.when_text(all[length(all) - 1]["made"], self.o.now())
+    }
+
+    proc row() { return self.list.at >= 0 and self.list.at < length(self.rows) ? self.rows[self.list.at] : none }
+
+    proc chosen() {
+        alloc r := self.row()
+        alloc b := r == none ? none : r.backup
+        alloc all := b == none ? [] : good(b)
+        self.about.show(r != none)
+        self.auto.show(b != none and b["mine"])
+        self.check.show(length(all) > 0)
+        self.back.show(length(all) > 0)
+        self.save.show(r != none and (b == none or b["mine"]))
+        if r != none {
+            self.wanted := dir_of(r)
+            alloc free := f"{work.size(r.disk["free"])} are free on this disk."
+            if b == none {
+                self.about.set_text(f"All of your files in {self.o.home} can be kept here. {free} Whoever has the disk can read them, unless it is encrypted: “USB sticks” can do that.")
+            } elif length(all) == 0 {
+                self.about.set_text(f"There is no version in it that can be read. {free}")
+            } else {
+                alloc v := all[length(all) - 1]
+                alloc lack := v["left_out"] > 0 ? f" {listing.count_text(v["left_out"], "file", "files")} could not be saved." : ""
+                self.about.set_text(f"{listing.count_text(length(b["versions"]), "version", "versions")}. The last one has {listing.count_text(v["files"], "file", "files")}, {work.size(v["bytes"])}, of {list_join(v["folders"], ", ")}.{lack} {free}")
+                self.auto.set_on(b["auto"])
+            }
+        }
+        return self.win.layout()
+    }
+
+    proc set_auto(on) {
+        alloc r := self.row()
+        if r == none or r.backup == none { return none }
+        return self.helper.ask({"do": "auto", "dir": r.backup["dir"], "on": on}, proc(a) {
+            if "fault" in a { ui.message(self.win, "This could not be kept in mind", sentence(a["fault"]), "warning") }
+            return self.renew()
+        })
+    }
+
+    # --- saving ---
+
+    proc do_save() {
+        alloc r := self.row()
+        if r == none or self.working != "" { return none }
+        alloc first := r.backup == none
+        return self.run("Backing up", {"do": "save", "dir": dir_of(r)}, proc(a) {
+            alloc v := a["saved"]
+            alloc text := f"{listing.count_text(v["files"], "file", "files")}, {work.size(v["bytes"])}. It took {work.size(v["fresh"])} of the disk."
+            if length(v["moving"]) > 0 { text := f"{text}\n\nThese changed while they were read, so there may be old and new in them:\n{some(v["moving"])}" }
+            if length(v["left_out"]) > 0 { text := f"{text}\n\nThese could not be saved:\n{some([f"{p[0]}: {p[1]}" for p in v["left_out"]])}" }
+            alloc kind := length(v["left_out"]) > 0 ? "warning" : "info"
+            if not first { return ui.message(self.win, "The backup is made", text, kind) }
+            return ui.confirm(self.win, "The backup is made", f"{text}\n\nShall this happen by itself whenever the disk is plugged in?", "Yes, by itself", false, proc() {
+                return self.helper.ask({"do": "auto", "dir": dir_of(r), "on": true}, proc(a) { return self.renew() })
+            })
+        }, "The backup could not be made")
+    }
+
+    proc do_check() {
+        alloc r := self.row()
+        if r == none or r.backup == none or self.working != "" { return none }
+        return ui.confirm(self.win, "Read the whole backup?", "This finds out whether every file in it can still be read. It can take as long as copying all of them.", "Read it", false, proc() {
+            return self.run("Reading the backup", {"do": "check", "dir": dir_of(r)}, proc(a) {
+                alloc c := a["checked"]
+                if length(c["damaged"]) == 0 { return ui.message(self.win, "The backup is in order", f"{listing.count_text(c["versions"], "version", "versions")}, and everything can be read.", "info") }
+                alloc list := some([p[1] == "" ? f"version {p[0]}, its list of files" : f"version {p[0]}: {p[1]}" for p in c["damaged"]])
+                return ui.message(self.win, "The backup is damaged", f"{list}\n\nMake a new version now: it saves again what your files still have. Then keep the next backup on another disk.", "warning")
+            }, "The backup could not be read")
+        })
+    }
+
+    # --- something that takes long ---
+
+    proc make_work() {
+        self.what := ui.set(ui.Label(""), {kind: "title"})
+        self.step := ui.Label("")
+        self.bar := ui.Progress("How far it is", 0.0)
+        return ui.set(ui.Column([
+            self.what, self.bar, self.step, ui.Space(),
+            ui.set(ui.Row([ui.Space(), ui.Button("Stop", proc() { return self.stop() })]), {gap: 8})
+        ]), {gap: 12, grow: 1})
+    }
+
+    # Ask the helper and show how far it is. `fn` gets the last answer, unless something is wrong.
+    proc run(what, request, fn, went_wrong) {
+        alloc page := self.look_in.shown ? self.look_in : self.main
+        self.working := what
+        self.page := page
+        self.what.set_text(what)
+        self.step.set_text("")
+        self.bar.set_at(-1)
+        self.turn(self.work)
+        return self.helper.ask(request, proc(a) {
+            if "step" in a {
+                self.step.set_text(a["step"])
+                return self.bar.set_at(a["of"] > 0 ? 1.0 * a["done"] / a["of"] : -1)
+            }
+            self.working := ""
+            self.turn(page)
+            self.renew()
+            if "fault" in a { return ui.message(self.win, went_wrong, sentence(a["fault"]), "warning") }
+            return fn(a)
+        })
+    }
+
+    # Whatever it does can be ended at any moment: no version that is there changes.
+    proc stop() {
+        if self.working == "" { return none }
+        self.working := ""
+        self.helper.stop()
+        self.start()
+        self.turn(self.page)
+        return self.renew()
+    }
+
+    # --- files of a version ---
+
+    proc make_files() {
+        self.which := ui.set(ui.Choice("Version", [], -1, proc(at) { return self.go(self.at) }), {grow: 1})
+        self.remove := ui.Button("Remove this version…", proc() { return self.do_forget() })
+        self.up := ui.Button("Up", proc() { return self.go_up() })
+        self.where := ui.set(ui.Label(""), {grow: 1})
+        self.table := ui.Table("Files", [
+            ui.set(ui.column("Name", 0), {icon: proc(row) { return row[3]["kind"] == "dir" ? "folder" : "file" }}),
+            ui.set(ui.column("Size", 90), {align: "end", show: proc(v) { return v < 0 ? "" : work.size(v) }}),
+            ui.set(ui.column("Changed", 150), {show: proc(v) { return listing.when_text(v, self.o.now()) }})
+        ], [], proc(t) { return self.picked() })
+        ui.set(self.table, {many: true, grow: 1, sort_by: 0, empty: "There is nothing in this folder.",
+            above: proc(row) { return row[3]["kind"] == "dir" }, on_open: proc(t) { return self.open_row() }})
+        self.give := ui.set(ui.Button("Get back…", proc() { return self.ask_where() }), {primary: true})
+        return ui.set(ui.Column([
+            ui.set(ui.Row([self.which, self.remove]), {gap: 8}),
+            ui.set(ui.Row([self.up, self.where]), {gap: 8}),
+            self.table,
+            ui.set(ui.Row([ui.Button("Back to the disks", proc() { return self.turn(self.main) }), ui.Space(), self.give]), {gap: 8})
+        ]), {gap: 12, grow: 1})
+    }
+
+    proc browse() {
+        alloc r := self.row()
+        if r == none or r.backup == none or self.working != "" { return none }
+        alloc all := good(r.backup)
+        if length(all) == 0 { return none }
+        self.dir := dir_of(r)
+        self.set_versions(all)
+        self.table.set_rows([])
+        self.turn(self.look_in)
+        # Right into the folder, if there is only one.
+        alloc folders := all[length(all) - 1]["folders"]
+        self.go(length(folders) == 1 ? folders[0] : "")
+        return self.win.set_focus(self.table)
+    }
+
+    proc set_versions(all) {
+        self.versions := []
+        for v in all { self.versions := [v, *self.versions] }
+        self.which.set_options([f"{listing.when_text(v["made"], self.o.now())}, {listing.count_text(v["files"], "file", "files")}" for v in self.versions])
+        self.which.set_at(0)
+        return none
+    }
+    proc version() { return self.versions[self.which.at] }
+
+    # Show this folder of the version.
+    proc go(at) {
+        alloc nr := self.version()["nr"]
+        self.where.set_text(at == "" ? "All folders" : shown(at))
+        self.up.enable(at != "" and not (at in self.version()["folders"] and length(self.version()["folders"]) == 1))
+        self.picked()
+        return self.helper.ask(save.set_text({"do": "files", "dir": self.dir, "version": nr}, "path", at), proc(a) {
+            if not self.look_in.shown or nr != self.version()["nr"] { return none }
+            if "fault" in a {
+                # The folder is in another version only.
+                if at != "" { return self.go(at in self.version()["folders"] ? "" : (path.dirname(at) == at ? "" : self.above(at))) }
+                return ui.message(self.win, "The version cannot be read", sentence(a["fault"]), "warning")
+            }
+            self.at := at
+            self.where.set_text((at == "" ? "All folders" : shown(at)) + (a["lost"] ? ". The list of this version is damaged, so files may be missing here" : ""))
+            self.table.set_rows([[f["name"], f["kind"] == "file" ? f["size"] : -1, f["time"], f] for f in a["files"]])
+            self.table.set_at(length(a["files"]) > 0 ? self.table.order[0] : -1)
+            return self.picked()
+        })
+    }
+    proc above(at) { return at in self.version()["folders"] ? "" : path.dirname(at) }
+    proc go_up() { return self.at == "" ? none : self.go(self.above(self.at)) }
+
+    proc path_of(f) {
+        alloc name := save.text_of(f, "name")
+        return self.at == "" ? name : (self.at == "/" ? "/" + name : f"{self.at}/{name}")
+    }
+    proc chosen_files() { return [self.table.rows[i][3] for i in self.table.picks()] }
+
+    proc picked() {
+        alloc all := self.chosen_files()
+        self.give.enable(length(all) > 0 and length([1 for f in all if f["kind"] == "missing"]) == 0)
+        return none
+    }
+
+    proc open_row() {
+        alloc all := self.chosen_files()
+        if length(all) != 1 { return none }
+        return all[0]["kind"] == "dir" ? self.go(self.path_of(all[0])) : self.ask_where()
+    }
+
+    # --- giving back ---
+
+    proc ask_where() {
+        alloc all := self.chosen_files()
+        if length(all) == 0 or self.working != "" { return none }
+        alloc v := self.version()
+        alloc paths := [self.path_of(f) for f in all]
+        alloc to := f"{self.o.home}/Backup of {day(v["made"])}"
+        alloc replace := ui.Check("Also in place of files that are different now", false, none)
+        alloc where := ui.Radio("Where to", ["Where they were", f"Into the folder “{path.basename(to)}” in {self.o.home}"], 0, proc(at) { return replace.enable(at == 0) })
+        alloc what := length(all) == 1 ? f"“{shown(paths[0])}”" : f"{length(all)} files and folders"
+        return ui.dialog(self.win, "Get files back", ui.set(ui.Column([
+            ui.set(ui.paragraph(f"{what}, as {length(all) == 1 ? "it was" : "they were"} {when(v["made"], self.o.now())}."), {widest: 380}), where, replace
+        ]), {gap: 12}), [["Cancel", none, ""], ["Get back", proc() {
+            alloc there := where.at == 0
+            alloc request := {"do": "restore", "dir": self.dir, "version": v["nr"], "paths": [save.set_text({}, "path", p) for p in paths], "replace": there and replace.on}
+            if not there { request["to"] := to }
+            self.run("Getting files back", request, proc(a) { return self.given(a["restored"], there ? (self.at == "" ? paths[0] : self.at) : to) }, "The files could not be given back")
+            return none
+        }, "primary"]], none)
+    }
+
+    proc given(r, at) {
+        alloc text := f"{listing.count_text(r["files"], "file is", "files are")} back."
+        if r["same"] > 0 { text := f"{text} {listing.count_text(r["same"], "was", "were")} there already, and the same." }
+        if length(r["kept"]) > 0 { text := f"{text}\n\nThese are different now, and were left as they are:\n{some(r["kept"])}" }
+        if length(r["failed"]) > 0 { text := f"{text}\n\nThese could not be given back:\n{some([f"{p[0]}: {p[1]}" for p in r["failed"]])}" }
+        if r["lost"] { text := f"{text}\n\nA part of the list of files is damaged, so there may have been more. Try an older version too." }
+        alloc fine := length(r["kept"]) + length(r["failed"]) == 0 and not r["lost"]
+        if self.o.files == none { return ui.message(self.win, "Files are back", text, fine ? "info" : "warning") }
+        return ui.confirm(self.win, fine ? "The files are back" : "Not everything is back", text, "Show them", false, proc() {
+            alloc why := self.o.files(at)
+            return why == "" ? none : ui.message(self.win, "The files cannot be shown", sentence(why), "warning")
+        })
+    }
+
+    proc do_forget() {
+        if self.working != "" { return none }
+        alloc v := self.version()
+        alloc last := length(self.versions) == 1
+        return ui.confirm(self.win, "Remove this version?", f"What was saved {when(v["made"], self.o.now())} cannot be given back any more, unless another version has it." + (last ? " It is the last one." : ""), "Remove", true, proc() {
+            return self.run("Making room", {"do": "forget", "dir": self.dir, "version": v["nr"]}, proc(a) {
+                alloc left := []
+                for w in self.versions { if w["nr"] != v["nr"] { left := [w, *left] } }
+                if length(left) == 0 { self.turn(self.main) } else {
+                    self.set_versions(left)
+                    self.go(self.at)
+                }
+                return ui.message(self.win, "The version is gone", f"{work.size(a["room"])} are free again.", "info")
+            }, "The version could not be removed")
+        })
+    }
+
+    # --- the end ---
+
+    proc ended(why) {
+        alloc was := self.working
+        self.working := ""
+        self.start()
+        self.turn(self.main)
+        self.there := none
+        alloc text := why == "" ? "The part of this program that does it has ended." : sentence(why)
+        # Once is an accident. When it cannot even look, it would never end.
+        if was == "" { self.asking := true }
+        return ui.message(self.win, was == "" ? "Backups cannot be looked after" : f"{was} was cut off", text, "warning")
+    }
+
+    proc may_close() {
+        if self.working == "" { return true }
+        ui.confirm(self.win, f"{self.working} is not finished", "Shall it stop? No version that is there changes.", "Stop", true, proc() {
+            self.stop()
+            return self.win.shut_by_user()
+        })
+        return false
+    }
+}
+
+proc dir_of(r) { return r.backup == none ? r.disk["place"] : r.backup["dir"] }
+proc good(b) { return [v for v in b["versions"] if not ("fault" in v)] }
+proc shown(p) { return save.set_text({}, "p", p)["p"] }
+proc some(list) { return list_join(list[:8], "\n") + (length(list) > 8 ? f"\nand {length(list) - 8} more" : "") }
+proc sentence(text) { return str.to_upper(text[:1]) + text[1:] + (str.ends_with(text, ".") ? "" : ".") }
+# For the middle of a sentence.
+proc when(ms, now) {
+    alloc text := listing.when_text(ms, now)
+    return str.starts_with(text, "20") ? f"on {text}" : str.to_lower(text[:1]) + text[1:]
+}
+proc day(ms) { return listing.when_text(ms, ms + 10 * 86_400_000)[:10] }
