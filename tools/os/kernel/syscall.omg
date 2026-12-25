@@ -46,7 +46,19 @@ proc path_copy(p, uva) {
         }
         return 0 - EFAULT
     }
+    alloc r := made_from_root(p, buf)
+    if r < 0 {
+        return r
+    }
     return buf
+}
+
+# What path_get_as gives for a path that means something in directory `dir`.
+proc path_get_in(p, dir, uva, last) {
+    alloc was := dir_other(p, dir)
+    alloc r := path_get_as(p, uva, last)
+    dir_back(p, was)
+    return r
 }
 
 # === Files ==================================================================
@@ -108,6 +120,13 @@ proc sys_open(p, upath, flags, mode) {
     }
     if list_find(path) != 0 {
         return list_open(p, path, flags)
+    }
+    alloc open := procfd_of(path)
+    if open >= 0 {
+        # The link itself, or what it leads to has no path.
+        if new_only { return 0 - EEXIST }
+        if (flags & O_NOFOLLOW) != 0 { return 0 - ELOOP }
+        return procfd_open(p, open, flags)
     }
     alloc dev := dev_find(path)
     if dev != 0 {
@@ -614,15 +633,11 @@ proc sys_stat(p, upath, ustat, last) {
         }
     }
     if list_find(path) != 0 {
-        return stat_put(p, ustat, S_IFDIR | (procfs_owner(path) << 16), 0, time_now(), 0, 1)
+        return stat_put(p, ustat, list_mode(path) | (procfs_owner(path) << 16), 0, time_now(), 0, 1)
     }
-    if cstr_starts_omg(path, "/dev/fd/") != 0 {
-        # What is behind one of its own descriptors: a pipe, a file, ...
-        alloc fd := pid_parse(path + 8)
-        if fd < 0 or __peek8(path_rest(path + 8)) != 0 { return 0 - ENOENT }
-        r := sys_fstat(p, fd, ustat)
-        if r == 0 - EBADF { return 0 - ENOENT }
-        return r
+    alloc open := procfd_of(path)
+    if open >= 0 {
+        return procfd_stat(p, open, ustat)      # a pipe, a deleted file, ...
     }
     alloc dev := dev_find(path)
     if dev < 0 {
@@ -667,13 +682,18 @@ proc sys_fstat(p, fd, ustat) {
     if d == 0 {
         return 0 - EBADF
     }
+    return file_stat(p, d, ustat)
+}
+
+# The same for an open file.
+proc file_stat(p, d, ustat) {
     alloc kind := __peek64(d + FD_KIND)
     if kind == FD_TEXT {
         alloc path := __peek64(__peek64(d + FD_FILE) + TF_PATH)
         return stat_put(p, ustat, procfs_mode(path) | (procfs_owner(path) << 16), text_end(d), time_now(), 0, 0)
     }
     if kind == FD_LIST {
-        return stat_put(p, ustat, S_IFDIR | (procfs_owner(__peek64(d + FD_FILE)) << 16), 0, time_now(), 0, 1)
+        return stat_put(p, ustat, list_mode(__peek64(d + FD_FILE)) | (procfs_owner(__peek64(d + FD_FILE)) << 16), 0, time_now(), 0, 1)
     }
     if kind != FD_DISK and kind != FD_DIR {
         alloc mode := S_IFCHR
@@ -703,6 +723,7 @@ proc sys_fstat(p, fd, ustat) {
         alloc number := dev
         if kind == FD_SOCKET { number := __peek64(__peek64(d + FD_FILE) + SK_NUMBER) }
         if kind == FD_LOCAL { number := __peek64(__peek64(d + FD_FILE) + LS_NUMBER) }
+        if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { number := __peek64(__peek64(d + FD_FILE) + PIPE_NUMBER) }
         return stat_put(p, ustat, mode | (owner << 16), 0, time_now(), 0, number)
     }
     fs_enter()
@@ -998,7 +1019,7 @@ alloc NAMES_BOTH       := 2               # the file has both from now on
 alloc NAMES_BOTH_END   := 3               # the same with the file that a link leads to
 
 proc two_names(p, old_dir, uold, new_dir, unew, how) {
-    alloc old := path_get_as(p, uold, how == NAMES_BOTH_END)
+    alloc old := path_get_in(p, old_dir, uold, how == NAMES_BOTH_END)
     if old < 0 {
         return old
     }
@@ -1008,7 +1029,7 @@ proc two_names(p, old_dir, uold, new_dir, unew, how) {
         return 0 - ENOMEM
     }
     cstr_copy(saved, old, PATH_MAX)
-    alloc r := path_get_as(p, unew, 0)
+    alloc r := path_get_in(p, new_dir, unew, 0)
     if r >= 0 {
         if how == NAMES_BOTH or how == NAMES_BOTH_END {
             r := fs_link(old_dir, saved, how == NAMES_BOTH_END, new_dir, r)
@@ -1237,6 +1258,12 @@ proc sys_fsync(p, fd) {
     return of_settle(__peek64(d + FD_FILE))
 }
 
+proc dir_go_to(p, dir) {
+    fs_enter()
+    prog_go_to(p, dir)
+    return fs_leave()
+}
+
 # Interrupts are on, and the filesystem is locked.
 proc prog_go_to(p, dir) {
     alloc old := prog_dir(p)
@@ -1248,6 +1275,14 @@ proc sys_chdir(p, upath) {
     alloc path := path_get(p, upath)
     if path < 0 {
         return path
+    }
+    if list_find(path) != 0 {
+        alloc may := made_may(p, path)
+        if may == 0 { dir_go_to(p, made_node(path)) }
+        return may
+    }
+    if path_made_up(path) {
+        if dev_find(path) > 0 or text_mode(path) >= 0 { return 0 - ENOTDIR }
     }
     fs_enter()
     alloc r := fs_find(__peek64(p + P_CWD), path)
@@ -1267,7 +1302,7 @@ proc sys_chdir(p, upath) {
 
 proc sys_getcwd(p, ubuf, n) {
     alloc buf := __peek64(p + P_BUF)
-    alloc len := fs_path_of(dir_keep(p), buf, PAGE_SIZE)
+    alloc len := dir_path(dir_keep(p), buf, PAGE_SIZE)
     if len < 0 {
         return len
     }

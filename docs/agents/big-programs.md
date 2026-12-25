@@ -425,7 +425,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `net_cmds.omg`, `uvm.omg`, `maps.omg`, `proc.omg`, `limits.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
 `cputime.omg`, `users.omg`, `signal.omg`,
 `handlers.omg`, `locks.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
-`screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
+`screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `procfd.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
 `rights.omg`, `local_msg.omg`, `syscall.omg`, `epoll.omg`, `syssock.omg`, `sockmsg.omg`,
 `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`, `shares.omg`,
 `main.omg`) via

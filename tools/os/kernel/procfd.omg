@@ -1,0 +1,433 @@
+# tools/os/kernel/procfd.omg
+#
+# The open files and the memory of a program, as /proc shows them (raw-mode x86-64):
+#
+#   /proc/N/fd     a directory with a link for each descriptor of program N. It leads
+#                  to the file, or says what is there: pipe:[7], socket:[12],
+#                  anon_inode:[eventpoll], (deleted)
+#   /proc/N/maps   its memory, one area in each line
+#   /dev/fd        leads to /proc/self/fd, and /dev/stdin, /dev/stdout and /dev/stderr
+#                  to the first three in there
+#
+# A path through such a link goes on at the path that the file has now (link_follow in
+# procfs.omg). What has none, a pipe or a file that is deleted, keeps the one in /proc,
+# and procfd_open and procfd_stat know what to do with it.
+
+# === Which One ==============================================================
+
+# N << 32 | M for the path /proc/N/fd/M, otherwise -1.
+proc procfd_of(path) {
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        return -1
+    }
+    alloc pid := pid_parse(path + 6)
+    alloc name := path_rest(path + 6)
+    if pid <= 0 or pid > 0x7FFFFFFF or cstr_starts_omg(name, "fd/") == 0 {
+        return -1
+    }
+    alloc fd := pid_parse(name + 3)
+    if fd < 0 or fd > 0x7FFFFFFF or __peek8(path_rest(name + 3)) != 0 {
+        return -1
+    }
+    return (pid << 32) | fd
+}
+
+# The PID if `path` is the directory with a program's descriptors, otherwise 0.
+proc procfd_dir(path) {
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        return 0
+    }
+    alloc name := path_rest(path + 6)
+    if cstr_eq_omg(name, "fd") == 0 and cstr_eq_omg(name, "fd/") == 0 {
+        return 0
+    }
+    alloc pid := pid_parse(path + 6)
+    if pid_exists(pid) == 0 {
+        return 0
+    }
+    return pid
+}
+
+# Whether `p` may look at the descriptors of that program: 0, or an error.
+proc procfd_may(p, pid) {
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    alloc r := 0
+    if q != 0 {
+        if user_may_touch(p, q) == 0 { r := 0 - EACCES }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# The lowest descriptor of that program from `fd` on, or -1.
+proc procfd_next(p, pid, fd) {
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    alloc found := -1
+    if q != 0 {
+        if user_may_touch(p, q) != 0 {
+            loop fd < fd_room(q) and found < 0 {
+                if fd_look(q, fd) != 0 { found := fd }
+                fd += 1
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    return found
+}
+
+# The open file behind what procfd_of gave. The caller gives it back with file_put. Or
+# an error.
+proc procfd_take(p, at) {
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(__lsr(at, 32))
+    alloc r := 0 - ENOENT
+    if q != 0 {
+        if user_may_touch(p, q) == 0 {
+            r := 0 - EACCES
+        } else {
+            alloc d := fd_look(q, at & 0x7FFFFFFF)
+            if d != 0 {
+                file_hold(d)
+                r := d
+            }
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# === What It Is Called ======================================================
+
+# The path of an open file, written to `out` (PATH_MAX bytes): its length, or 0 when it
+# has none.
+proc procfd_path(d, out) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    alloc r := 0
+    if kind == FD_LIST { return cstr_copy(out, file, PATH_MAX) }
+    if kind == FD_TEXT { return cstr_copy(out, __peek64(file + TF_PATH), PATH_MAX) }
+    if kind == FD_DIR {
+        r := fs_path_of(file, out, PATH_MAX)
+    } elif kind == FD_DISK {
+        r := of_path(file, out)
+    } else {
+        r := dev_path(file_dev(d), out)
+    }
+    return max2(r, 0)
+}
+
+# The path of an open file object, or an error.
+proc of_path(f, out) {
+    fs_enter()
+    alloc idx := __peek64(f + OF_ENT)
+    alloc r := 0 - ENOENT
+    if idx >= 0 { r := fs_path_of(fs_node(__peek64(f + OF_VOL), idx), out, PATH_MAX) }
+    fs_leave()
+    return r
+}
+
+# The other way round from dev_find: the length of the device's path, or 0.
+proc dev_path(dev, out) {
+    if dev == 0 {
+        return 0
+    }
+    if dev >= DEV_BLOCK {
+        cstr_copy_omg(out, "/dev/", PATH_MAX)
+        alloc i := 0
+        loop block_name(i, 1, out + 5) != 0 {
+            if block_find(out + 5) == dev { return cstr_len(out) }
+            i += 1
+        }
+        return 0
+    }
+    if dev >= DEV_PTY {
+        cstr_copy_omg(out, "/dev/pts/", PATH_MAX)
+        return 9 + fmt_dec(out + 9, dev - DEV_PTY)
+    }
+    alloc at := listed()
+    loop __peek8(at) != 0 {
+        alloc n := listed_next(at) - at - 1
+        __memcpy(out, at, n)
+        __poke8(out + n, 0)
+        if dev_find(out) == dev { return n }
+        at := listed_next(at)
+    }
+    return 0
+}
+
+# What reading the link gives: its length.
+proc procfd_text(d, out) {
+    alloc n := procfd_path(d, out)
+    if n > 0 {
+        return n
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
+        return text_numbered(out, "pipe:[", __peek64(file + PIPE_NUMBER))
+    }
+    if kind == FD_SOCKET { return text_numbered(out, "socket:[", __peek64(file + SK_NUMBER)) }
+    if kind == FD_LOCAL { return text_numbered(out, "socket:[", __peek64(file + LS_NUMBER)) }
+    if kind == FD_SIGNAL { return cstr_copy_omg(out, "anon_inode:[signalfd]", PATH_MAX) }
+    if kind == FD_EPOLL { return cstr_copy_omg(out, "anon_inode:[eventpoll]", PATH_MAX) }
+    if kind == FD_COUNT { return cstr_copy_omg(out, "anon_inode:[eventfd]", PATH_MAX) }
+    if kind == FD_TIMER { return cstr_copy_omg(out, "anon_inode:[timerfd]", PATH_MAX) }
+    return cstr_copy_omg(out, "(deleted)", PATH_MAX)
+}
+
+proc text_numbered(out, omg_s, n) {
+    alloc len := cstr_copy_omg(out, omg_s, PATH_MAX)
+    len += fmt_dec(out + len, n)
+    __poke8(out + len, 93)
+    __poke8(out + len + 1, 0)
+    return len + 1
+}
+
+# === The Links ==============================================================
+
+# What /dev/fd, /dev/stdin, /dev/stdout and /dev/stderr lead to, if `path` starts with
+# one of them as a whole name, otherwise 0.
+proc procfd_std(path) {
+    if cstr_starts_omg(path, "/dev/") == 0 {
+        return 0
+    }
+    alloc n := path_name_len(path + 5, PATH_MAX)
+    if n == 2 and cstr_starts_omg(path, "/dev/fd") != 0 { return omg_cstr("/proc/self/fd") }
+    if n == 5 and cstr_starts_omg(path, "/dev/stdin") != 0 { return omg_cstr("/proc/self/fd/0") }
+    if n == 6 and cstr_starts_omg(path, "/dev/stdout") != 0 { return omg_cstr("/proc/self/fd/1") }
+    if n == 6 and cstr_starts_omg(path, "/dev/stderr") != 0 { return omg_cstr("/proc/self/fd/2") }
+    return 0
+}
+
+# For link_follow: these four, then the link at the start of `path` if it is one in
+# /proc/N/fd. Returns 1 when the path is another one now, 0 when it stays, or an error.
+# `target` has room for two paths.
+proc procfd_follow(p, path, last, target) {
+    alloc std := procfd_std(path)
+    if std != 0 {
+        alloc behind := path + 5 + path_name_len(path + 5, PATH_MAX)
+        if last == 0 and __peek8(behind) == 0 {
+            return 0
+        }
+        return procfd_go_on(path, target, cstr_copy(target, std, PATH_MAX), behind)
+    }
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        return 0
+    }
+    alloc end := path_rest(path + 6)
+    if cstr_starts_omg(end, "fd/") == 0 {
+        return 0
+    }
+    end += 3 + path_name_len(end + 3, PATH_MAX)
+    alloc more := __peek8(end)
+    if last == 0 and more == 0 {
+        return 0
+    }
+    __poke8(end, 0)
+    alloc at := procfd_of(path)
+    __poke8(end, more)
+    if at < 0 {
+        return 0
+    }
+    alloc d := procfd_take(p, at)
+    if d < 0 {
+        return d
+    }
+    alloc n := procfd_path(d, target)
+    file_put(d)
+    if n == 0 {
+        if more != 0 { return 0 - ENOTDIR }
+        return 0
+    }
+    return procfd_go_on(path, target, n, end)
+}
+
+# `path` becomes the `n` bytes in `target` and what came behind the link.
+proc procfd_go_on(path, target, n, behind) {
+    if n + cstr_len(behind) >= PATH_MAX {
+        return 0 - ENAMETOOLONG
+    }
+    cstr_cat(target, behind, PATH_MAX)
+    cstr_copy(path, target, PATH_MAX)
+    return 1
+}
+
+# For link_read: the text of the link /proc/N/fd/M.
+proc procfd_read(p, at, out) {
+    alloc d := procfd_take(p, at)
+    if d < 0 {
+        return d
+    }
+    alloc r := procfd_text(d, out)
+    file_put(d)
+    return r
+}
+
+# === What Has No Path =======================================================
+
+proc procfd_stat(p, at, ustat) {
+    alloc d := procfd_take(p, at)
+    if d < 0 {
+        return d
+    }
+    alloc r := file_stat(p, d, ustat)
+    file_put(d)
+    return r
+}
+
+# Another open file for the same pipe, or for a file that no directory has any more.
+# Returns a descriptor, or an error.
+proc procfd_open(p, at, flags) {
+    alloc d := procfd_take(p, at)
+    if d < 0 {
+        return d
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    alloc fd := 0 - ENXIO                       # as for sockets on Linux
+    if (flags & O_DIRECTORY) != 0 {
+        fd := 0 - ENOTDIR
+    } elif kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
+        fd := procfd_open_pipe(p, file, flags)
+    } elif kind == FD_DISK {
+        fd := procfd_open_file(p, d, file, flags)
+    }
+    file_put(d)
+    return fd
+}
+
+proc procfd_open_pipe(p, pipe, flags) {
+    alloc how := flags & O_ACCMODE
+    if how == O_RDWR {
+        return 0 - EINVAL                       # an open file is one of the ends here
+    }
+    alloc kind := FD_PIPE_WRITE
+    if how == O_RDONLY { kind := FD_PIPE_READ }
+    pipe_more(pipe, kind)
+    alloc fd := fd_open(p, kind, flags, pipe)
+    if fd < 0 { pipe_close(pipe, kind) }
+    return fd
+}
+
+# There is no entry any more that says who may do what with the file. So it is not for
+# more than the descriptor was.
+proc procfd_open_file(p, d, f, flags) {
+    alloc had := __peek64(d + FD_FLAGS) & O_ACCMODE
+    alloc how := flags & O_ACCMODE
+    if had != O_RDWR and had != how {
+        return 0 - EACCES
+    }
+    fs_enter()
+    __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+    alloc fd := 0
+    if how != O_RDONLY and (flags & O_TRUNC) != 0 { fd := of_truncate(f, 0) }
+    fs_leave()
+    if fd >= 0 { fd := fd_open(p, FD_DISK, flags, f) }
+    if fd < 0 { of_put(f) }
+    return fd
+}
+
+# === Its Memory =============================================================
+
+# The text of /proc/N/maps: from and to, what it may be used for, and which part of
+# which file it shows. For whoever may read the environment as well.
+proc procfs_maps(t, pid) {
+    alloc reader := __peek64(t + T_READER)
+    alloc name := kmalloc(PATH_MAX)
+    if name == 0 {
+        return 0 - ENOMEM
+    }
+    alloc r := 0
+    alloc first := 0
+    alloc end := 0
+    # An area that shows a file changes only with this lock, so the file stays as well.
+    fs_enter()
+    loop 1 {
+        alloc flags := hal_irq_save()
+        alloc q := proc_find(pid)
+        alloc space := 0
+        if q != 0 {
+            space := __peek64(q + P_AS)
+        } elif ktask_find(pid) == 0 {
+            r := 0 - ENOENT
+        }
+        if reader == 0 { space := 0 }           # somebody only asks whether it is there
+        if space != 0 {
+            if user_may_read_env(reader, q) == 0 { r := 0 - EACCES }
+        }
+        if first == 0 { first := space }
+        alloc a := 0
+        if space != 0 and space == first and r == 0 { a := as_area_from(space, end) }
+        if a == 0 {
+            hal_irq_restore(flags)
+            break
+        }
+        alloc start := __peek64(a + AREA_START)
+        end := __peek64(a + AREA_END)
+        alloc how := __peek64(a + AREA_FLAGS)
+        alloc f := __peek64(a + AREA_FILE)
+        alloc off := __peek64(a + AREA_OFF)
+        alloc heap := __peek64(space + AS_BRK_START) < end and __peek64(space + AS_BRK) > start
+        hal_irq_restore(flags)
+        maps_line(t, name, start, end, how, f, off, heap)
+    }
+    fs_leave()
+    kfree(name)
+    return r
+}
+
+# The first area that starts at `from` or behind it, or 0. Interrupts are off.
+proc as_area_from(space, from) {
+    alloc i := 0
+    loop i < __peek64(space + AS_NAREAS) {
+        alloc a := as_area(space, i)
+        if __ult(__peek64(a + AREA_START), from) == 0 { return a }
+        i += 1
+    }
+    return 0
+}
+
+proc maps_line(t, name, start, end, how, f, off, heap) {
+    alloc line := __peek64(t + T_LEN)
+    text_hex(t, start, hex_width(start), HEX_LOWER)
+    text_char(t, 45)
+    text_hex(t, end, hex_width(end), HEX_LOWER)
+    text_char(t, 32)
+    text_char(t, (how & AREA_NONE) != 0 ? 45 : 114)
+    text_char(t, (how & AREA_WRITE) != 0 ? 119 : 45)
+    text_char(t, (how & AREA_EXEC) != 0 ? 120 : 45)
+    text_char(t, (how & AREA_SHARED) != 0 ? 115 : 112)
+    text_char(t, 32)
+    text_hex(t, off, hex_width(off), HEX_LOWER)
+    alloc n := 0
+    if f == 0 {
+        text_say(t, " 00:00 0")
+        if end == USER_STACK_TOP {
+            n := cstr_copy_omg(name, "[stack]", PATH_MAX)
+        } elif heap {
+            n := cstr_copy_omg(name, "[heap]", PATH_MAX)
+        }
+    } else {
+        # The numbers that stat gives, too.
+        alloc node := fs_node(__peek64(f + OF_VOL), max2(__peek64(f + OF_ENT), 0))
+        text_say(t, " 00:")
+        text_hex(t, 1 + (node >> NODE_SHIFT), 2, HEX_LOWER)
+        text_next(t, __peek64(f + OF_ENT) < 0 ? 0 : 1 + (node & NODE_MASK))
+        n := of_path(f, name)
+        if n < 0 { n := cstr_copy_omg(name, "(deleted)", PATH_MAX) }
+    }
+    if n > 0 {
+        loop __peek64(t + T_LEN) - line < 73 and __peek64(t + T_FAILED) == 0 { text_char(t, 32) }
+        text_bytes(t, name, n)
+    }
+    return text_char(t, 10)
+}
+
+# How many hexadecimal digits a number takes, and not less than 8.
+proc hex_width(n) {
+    alloc w := 8
+    loop w < 16 and __lsr(n, w * 4) != 0 { w += 1 }
+    return w
+}
