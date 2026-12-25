@@ -103,8 +103,15 @@ requests have the rest.
 - OMG OS protects its memory, and a fault ends one task instead of the
   machine (#142).
 - OMG OS finds SATA disks, and so has files on QEMU's `q35` board (#141).
-- The browser's cryptography is checked against 5,117 questions of
-  Project Wycheproof (#146).
+- The browser keeps pages of different sites apart: what scripts may
+  read and send (CORS), whose cookies go where, what other sites hear
+  about a page ([ADR 17](docs/adr/0017-pages-kept-apart.md)). Before, a
+  page could read the user's files and what other sites have. It also
+  refuses certificates that their authority has taken back
+  ([ADR 14](docs/adr/0014-revoked-certificates.md)), knows names that
+  nobody owns, such as `co.uk`, and the curve P-521 (#161).
+- The browser's cryptography is checked against 6,320 questions of
+  Project Wycheproof (#146, #161).
 - Raw mode has what a kernel needs, and
   [a guide for programs of your own](docs/12-raw-mode.md) (#145).
 - `scripts/check-bin.sh`, and so CI, fails when `bin/std` is not a copy
