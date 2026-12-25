@@ -1,0 +1,356 @@
+;;;omg
+
+# tools/lib/fuse.omg
+#
+# A folder that a program looks after: the protocol of Linux for that, FUSE 7
+# (include/uapi/linux/fuse.h), which OMG OS speaks as well. Requests are read from /dev/fuse,
+# one at a time, and answers written there, in any order.
+#
+#     alloc k := fuse.Kernel(from, to, fs)        # both are /dev/fuse, to read and to write
+#     loop not k.over {
+#         tcp_poll([from], [], -1)
+#         k.take()                                # one request: calls a proc of `fs`
+#     }
+#
+# `fs` has a proc for each kind of request, see `take`. The last argument of each is `then`,
+# to be called once, now or later: then(fault, value) with one of the numbers below, or 0.
+# What `fs` does not have cannot be done with this folder.
+#
+# Names are texts of any bytes. Files have numbers that `fs` gives them, 1 is the folder itself. What is known of one is
+#     {id, kind: "file" | "dir" | "link", size, mode, uid, gid, links, atime, mtime, ctime}
+# with times in ns since 1970, and `keep`, for how many ms the kernel may believe that.
+
+alloc EPERM := 1
+alloc ENOENT := 2
+alloc EIO := 5
+alloc EBADF := 9
+alloc EAGAIN := 11
+alloc EACCES := 13
+alloc EBUSY := 16
+alloc EEXIST := 17
+alloc EXDEV := 18
+alloc ENOTDIR := 20
+alloc EISDIR := 21
+alloc EINVAL := 22
+alloc EFBIG := 27
+alloc ENOSPC := 28
+alloc EROFS := 30
+alloc ENAMETOOLONG := 36
+alloc ENOTEMPTY := 39
+alloc ELOOP := 40
+alloc EOPNOTSUPP := 95
+alloc ENOTCONN := 107
+alloc ETIMEDOUT := 110
+alloc EHOSTDOWN := 112
+alloc ESTALE := 116
+alloc EDQUOT := 122
+alloc _ENOSYS := 38
+
+alloc HEAD := 40                        # bytes in front of every request
+alloc WRITE_MOST := 131072              # of a file in one request
+# The kernel refuses to read into less than this: the largest write, and what is around it.
+alloc ROOM := WRITE_MOST + 8192
+alloc READ_MOST := 1_048_576
+alloc KINDS := {file: 0o100000, dir: 0o040000, link: 0o120000}
+alloc TYPES := {file: 8, dir: 4, link: 10}
+alloc SECOND := 1_000_000_000
+
+# Flags of OPEN that say how: with O_ACCMODE one of these
+alloc O_WRITE := 1
+alloc O_BOTH := 2
+alloc O_CREATE := 0o100
+alloc O_NEW := 0o200
+alloc O_EMPTY := 0o1000
+alloc O_APPEND := 0o2000
+
+proc u16(b, at) { return b[at] | b[at + 1] << 8 }
+proc u32(b, at) { return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24 }
+# 64 bits without a sign; everything from 2^62 on is nonsense, and stays that.
+proc u64(b, at) {
+    alloc n := u32(b, at) | u32(b, at + 4) << 32
+    return n < 0 ? 1 << 62 : n
+}
+proc put(b, at, n, size) {
+    for i in 0..size { b[at + i] := (n >> (8 * i)) & 255 }
+    return none
+}
+proc _word(b, from) {
+    alloc end := from
+    loop end < length(b) and b[end] != 0 { end += 1 }
+    return bytes_to_string(b[from:end])
+}
+proc _after(b, from) {
+    loop b[from] != 0 { from += 1 }
+    return from + 1
+}
+
+class Kernel {
+    proc init(from, to, fs) {
+        self.from := from
+        self.to := to
+        self.fs := fs
+        self.begun := false         # the kernel has said hello
+        self.over := false          # the folder is not mounted any more
+        self.open := 0              # requests that wait for an answer
+        self.do := {
+            "1": proc(r) { return self.fs.look(r.node, _word(r.b, HEAD), self._entry(r)) },
+            "3": proc(r) { return self.fs.about(r.node, u32(r.b, 40) & 1 != 0 ? u64(r.b, 48) : none, self._attr(r)) },
+            "4": proc(r) { return self._set(r) },
+            "5": proc(r) { return self.fs.link_of(r.node, proc(fault, t) { return self.answer(r, fault, fault != 0 ? none : string_bytes(t)) }) },
+            "6": proc(r) {
+                return self.fs.make_link(r.node, _word(r.b, HEAD), _word(r.b, _after(r.b, HEAD)), self._entry(r))
+            },
+            "8": proc(r) {
+                alloc mode := u32(r.b, 40)
+                if mode & 0o170000 != 0o100000 { return self.answer(r, EOPNOTSUPP, none) }
+                # an ordinary file, for systems that make it first and then open it
+                return self.fs.create(r.node, _word(r.b, 56), O_WRITE | O_NEW, mode & 0o777 & ~u32(r.b, 48), proc(fault, v) {
+                    if fault != 0 { return self.answer(r, fault, none) }
+                    self.fs.release(v[0].id, v[1], proc(f, x) { return none })
+                    return self._entry(r)(0, v[0])
+                })
+            },
+            "9": proc(r) { return self.fs.make_dir(r.node, _word(r.b, 48), u32(r.b, 40) & 0o777 & ~u32(r.b, 44), self._entry(r)) },
+            "10": proc(r) { return self.fs.remove(r.node, _word(r.b, HEAD), self._plain(r)) },
+            "11": proc(r) { return self.fs.remove_dir(r.node, _word(r.b, HEAD), self._plain(r)) },
+            "12": proc(r) { return self._rename(r, 48, 0) },
+            "45": proc(r) { return self._rename(r, 56, u32(r.b, 48)) },
+            "14": proc(r) { return self.fs.open(r.node, u32(r.b, 40), self._opened(r)) },
+            "15": proc(r) {
+                alloc n := u32(r.b, 56)
+                if n > READ_MOST { return self.answer(r, EINVAL, none) }
+                return self.fs.read(r.node, u64(r.b, 40), u64(r.b, 48), n, self._plain(r))
+            },
+            "16": proc(r) {
+                alloc n := u32(r.b, 56)
+                if n != length(r.b) - 80 { return self.answer(r, EINVAL, none) }
+                return self.fs.write(r.node, u64(r.b, 40), u64(r.b, 48), r.b[80:], proc(fault, v) {
+                    alloc out := bytes_repeat(0, 8)
+                    put(out, 0, n, 4)
+                    return self.answer(r, fault, out)
+                })
+            },
+            "17": proc(r) { return self.fs.space(self._space(r)) },
+            "18": proc(r) { return self.fs.release(r.node, u64(r.b, 40), self._plain(r)) },
+            "20": proc(r) { return self.fs.sync(r.node, u64(r.b, 40), self._plain(r)) },
+            "25": proc(r) { return self.fs.flush(r.node, u64(r.b, 40), self._plain(r)) },
+            "26": proc(r) { return self._hello(r) },
+            "27": proc(r) { return self.fs.open_dir(r.node, self._opened(r)) },
+            "28": proc(r) { return self._names(r) },
+            "29": proc(r) { return self.fs.release_dir(r.node, u64(r.b, 40), self._plain(r)) },
+            "30": proc(r) { return self.answer(r, 0, none) },
+            "35": proc(r) {
+                return self.fs.create(r.node, _word(r.b, 56), u32(r.b, 40), u32(r.b, 44) & 0o777 & ~u32(r.b, 48), proc(fault, v) {
+                    return self.answer(r, fault, fault != 0 ? none : self._entry_of(v[0]) + self._handle(v[1]))
+                })
+            },
+            "38": proc(r) {
+                self.over := true
+                return self.answer(r, 0, none)
+            }
+        }
+    }
+
+    # Reads one request and hands it on. False when there was none.
+    proc take() {
+        alloc b := none
+        try { b := tcp_read(self.from, ROOM) } except e {
+            # Somebody who asked has given up (ENOENT, EINTR), or there is nothing (EAGAIN).
+            if _is(e, 2) or _is(e, 4) or _is(e, EAGAIN) { return false }
+            self.over := true                                   # unmounted (ENODEV)
+            return false
+        }
+        if length(b) == 0 {
+            self.over := true
+            return false
+        }
+        if length(b) < HEAD or u32(b, 0) != length(b) { return false }
+        alloc r := {b: b, what: u32(b, 4), node: u64(b, 16), done: false}
+        self.open += 1
+        if r.what == 2 { return self._forget(r, [[r.node, u64(b, 40)]]) }
+        if r.what == 42 { return self._forget(r, [[u64(b, 48 + 16 * i), u64(b, 56 + 16 * i)] for i in 0..u32(b, 40)]) }
+        # to be told that somebody does not wait any more is no request that has an answer
+        if r.what == 36 {
+            self.open -= 1
+            return true
+        }
+        if not has_key(self.do, f"{r.what}") {
+            self.answer(r, _ENOSYS, none)
+            return true
+        }
+        try { self.do[f"{r.what}"](r) } except e {
+            if self.fs.trouble != none { self.fs.trouble(f"{e}") }
+            if not r.done { self.answer(r, EIO, none) }
+        }
+        return true
+    }
+
+    proc _forget(r, list) {
+        self.open -= 1
+        for [id, n] in list { self.fs.forget(id, n) }
+        return true
+    }
+
+    proc answer(r, fault, body) {
+        if r.done { raise("a request was answered twice") }
+        r.done := true
+        self.open -= 1
+        if fault != 0 or body == none { body := bytes_repeat(0, 0) }
+        alloc out := bytes_repeat(0, 16 + length(body))
+        put(out, 0, length(out), 4)
+        put(out, 4, 0 - fault, 4)
+        bytes_copy(r.b, 8, out, 8, 8)
+        bytes_copy(body, 0, out, 16, length(body))
+        # Whoever asked may not wait any more (ENOENT), and what the kernel does not like of
+        # an answer it tells whoever asked (EINVAL).
+        try { file_write(self.to, out) } except e { if not (_is(e, 2) or _is(e, EINVAL)) { self.over := true } }
+        return none
+    }
+
+    proc _hello(r) {
+        if u32(r.b, 40) != 7 {
+            # a newer kernel is told what we know, and asks again
+            alloc out := bytes_repeat(0, 64)
+            put(out, 0, 7, 4)
+            put(out, 4, 31, 4)
+            return self.answer(r, u32(r.b, 40) < 7 ? EINVAL : 0, out)
+        }
+        alloc out := bytes_repeat(0, 64)
+        put(out, 0, 7, 4)
+        put(out, 4, 31, 4)
+        put(out, 8, u32(r.b, 48), 4)                    # how far it may read ahead: as it likes
+        # Several reads at once, a file can be emptied by opening it, large writes, a file
+        # that has changed is read again, several questions about directories at once, and
+        # requests of many pages.
+        put(out, 12, u32(r.b, 52) & (1 | 1 << 3 | 1 << 5 | 1 << 12 | 1 << 18 | 1 << 22), 4)
+        put(out, 16, 64, 2)                             # this many at a time in the background,
+        put(out, 18, 48, 2)                             # and from here on it is a crowd
+        put(out, 20, WRITE_MOST, 4)
+        put(out, 24, 1, 4)                              # times are exact to 1 ns
+        put(out, 28, WRITE_MOST // 4096, 2)
+        self.answer(r, 0, out)
+        self.begun := true
+        return none
+    }
+
+    # --- answers ---
+
+    proc _plain(r) { return proc(fault, v) { return self.answer(r, fault, v) } }
+    proc _entry(r) {
+        return proc(fault, a) {
+            if fault == ENOENT and r.what == 1 and a != none {
+                # that there is nothing can be believed for a while as well: number 0
+                alloc out := bytes_repeat(0, 128)
+                _keep(out, 16, 32, a.keep)
+                return self.answer(r, 0, out)
+            }
+            return self.answer(r, fault, fault != 0 ? none : self._entry_of(a))
+        }
+    }
+    proc _entry_of(a) {
+        alloc out := bytes_repeat(0, 128)
+        put(out, 0, a.id, 8)
+        _keep(out, 16, 32, a.keep)
+        _keep(out, 24, 36, a.keep)
+        _facts(out, 40, a)
+        return out
+    }
+    proc _attr(r) {
+        return proc(fault, a) {
+            if fault != 0 { return self.answer(r, fault, none) }
+            alloc out := bytes_repeat(0, 104)
+            _keep(out, 0, 8, a.keep)
+            _facts(out, 16, a)
+            return self.answer(r, 0, out)
+        }
+    }
+    proc _handle(h) {
+        alloc out := bytes_repeat(0, 16)
+        put(out, 0, h, 8)
+        return out
+    }
+    proc _opened(r) { return proc(fault, h) { return self.answer(r, fault, fault != 0 ? none : self._handle(h)) } }
+
+    # --- requests with more in them ---
+
+    proc _set(r) {
+        alloc b := r.b
+        alloc valid := u32(b, 40)
+        alloc want := {}
+        if valid & 1 != 0 { want.mode := u32(b, 108) & 0o7777 }
+        if valid & 2 != 0 { want.uid := u32(b, 116) }
+        if valid & 4 != 0 { want.gid := u32(b, 120) }
+        if valid & 8 != 0 { want.size := u64(b, 56) }
+        if valid & 16 != 0 { want.atime := valid & 128 != 0 ? "now" : u64(b, 72) * SECOND + u32(b, 96) }
+        if valid & 32 != 0 { want.mtime := valid & 256 != 0 ? "now" : u64(b, 80) * SECOND + u32(b, 100) }
+        return self.fs.set(r.node, valid & 64 != 0 ? u64(b, 48) : none, want, self._attr(r))
+    }
+    # flags: 1 leaves alone what is there under the new name, and more is not known here
+    proc _rename(r, at, flags) {
+        if flags & ~1 != 0 { return self.answer(r, EINVAL, none) }
+        return self.fs.rename(r.node, _word(r.b, at), u64(r.b, 40), _word(r.b, _after(r.b, at)), flags & 1 != 0, self._plain(r))
+    }
+    # `fs.names` gives [[name, id, kind], ...] from the place `at` on, as many as it likes, or
+    # none at the end. What does not fit is asked for again.
+    proc _names(r) {
+        alloc at := u64(r.b, 48)
+        alloc room := u32(r.b, 56)
+        return self.fs.names(r.node, u64(r.b, 40), at, proc(fault, list) {
+            if fault != 0 { return self.answer(r, fault, none) }
+            alloc out := bytes_repeat(0, room)
+            alloc used := 0
+            for [name, id, kind] in list {
+                alloc b := string_bytes(name)
+                alloc n := length(b)
+                alloc size := (24 + n + 7) // 8 * 8
+                if used + size > room { break }
+                at += 1
+                put(out, used, id, 8)
+                put(out, used + 8, at, 8)
+                put(out, used + 16, n, 4)
+                put(out, used + 20, TYPES[kind], 4)
+                bytes_copy(b, 0, out, used + 24, n)
+                used += size
+            }
+            return self.answer(r, 0, out[:used])
+        })
+    }
+    proc _space(r) {
+        return proc(fault, s) {
+            if fault != 0 { return self.answer(r, fault, none) }
+            alloc out := bytes_repeat(0, 80)
+            put(out, 0, s.total // 4096, 8)
+            put(out, 8, (s.total - s.used) // 4096, 8)
+            put(out, 16, s.free // 4096, 8)
+            put(out, 24, s.files ?? 0, 8)
+            put(out, 32, s.files_free ?? 0, 8)
+            put(out, 40, 4096, 4)
+            put(out, 44, 255, 4)
+            put(out, 48, 4096, 4)
+            return self.answer(r, 0, out)
+        }
+    }
+}
+
+proc _is(e, nr) { return str_find(f"{e}", f"os error {nr})") >= 0 }
+
+proc _keep(out, seconds, rest, ms) {
+    put(out, seconds, ms // 1000, 8)
+    return put(out, rest, ms % 1000 * 1_000_000, 4)
+}
+
+proc _facts(out, at, a) {
+    put(out, at, a.id, 8)
+    put(out, at + 8, a.size, 8)
+    put(out, at + 16, (a.size + 511) // 512, 8)
+    for i, t in [a.atime, a.mtime, a.ctime] {
+        alloc s := t // SECOND
+        put(out, at + 24 + i * 8, s, 8)
+        put(out, at + 48 + i * 4, t - s * SECOND, 4)
+    }
+    put(out, at + 60, KINDS[a.kind] | a.mode, 4)
+    put(out, at + 64, a.links, 4)
+    put(out, at + 68, a.uid, 4)
+    put(out, at + 72, a.gid, 4)
+    return put(out, at + 80, 4096, 4)
+}
