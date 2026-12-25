@@ -487,7 +487,7 @@ Every compiled proc starts with two checks. `argc` is compared with the
 proc's parameter count (`omg_arity_error`): direct calls are checked by
 the compiler, but a call through a value is not, and without the check a
 missing argument would be read as whatever happened to be in the slot.
-Then `OMG_STACK_CHECK()` compares the frame address with a limit that
+Then `OMG_STACK_CHECK(file, line)` compares the frame address with a limit that
 `omg_stack_init` computed at start-up from `RLIMIT_STACK` (which it first
 raises to 64 MiB on Linux where the hard limit allows). On macOS the size
 of the main thread's stack is written into the executable: `omg --build`
