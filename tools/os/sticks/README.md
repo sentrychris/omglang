@@ -15,7 +15,7 @@ sdc  2 GB, Flash
 | Command | What it does |
 | ------- | ------------ |
 | `omg-sticks` | Says which sticks there are and what is on them |
-| `omg-sticks open sdc1` | Asks for the password and opens it. Its files are in `/media` then |
+| `omg-sticks open sdc1` | Asks for the password and opens it. Its files are in `/media` then. Files of Linux (ext4) or Windows (NTFS) in it can only be read: [`omg-mount`](../foreign/README.md) shows them |
 | `omg-sticks password sdc1` | Asks for the password that it has and for another one, which it has from then on. It does not matter whether it is open |
 | `omg-sticks password sdc1 --only` | No other password opens it any more than the one that is typed. There can be others when the stick was pulled out while its password was changed, or from Linux; `password` says so |
 | `omg-sticks eject sdb` | Writes everything and unmounts all of the stick. Not while a program uses its files |
@@ -52,7 +52,7 @@ The smallest stick has 40 MB. With a password it is LUKS2 (type `83`) as on an [
 | `sticks.omg` | The command, and what it needs of the computer |
 | `work.omg` | What can be done with sticks. It gets the computer as an argument, so tests can pretend one |
 | `exfat.omg` | An empty exFAT. FAT32 is made by [`fat32.omg`](../install/fat32.omg) of the installer |
-| `talk.omg` | `omg-sticks --talk`, for the window: requests and answers as lines of JSON |
+| `talk.omg` | `omg-sticks --talk`, for the window: requests and answers as lines of JSON. The login service adds `--for UID:GID`, whose the files of a Linux or Windows are |
 
 [Decision 23](../../../docs/adr/0023-usb-sticks.md) says why nobody needs a password for this, and what follows from it.
 

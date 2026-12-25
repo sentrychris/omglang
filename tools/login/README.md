@@ -11,7 +11,8 @@ says why it is like this.
 | [`ask.omg`](ask.omg) | How other programs talk to the service, and all that it can be asked |
 | [`rights.omg`](rights.omg) | The same for programs with a window, with the question for the password |
 | [`face.omg`](face.omg) | The sign and the name of a person |
-| [`sticks.omg`](sticks.omg) | USB sticks with FAT belong to who is logged in, and which encrypted ones wait for a password |
+| [`disks.omg`](disks.omg) | Which of the computer's own disks have files of Windows or Linux, for the file manager |
+| [`sticks.omg`](sticks.omg) | USB sticks with FAT belong to who is logged in, which encrypted ones wait for a password, and which have files of Windows or Linux that [`omg-mount`](../os/foreign/README.md) shows, as long as somebody is logged in |
 | [`asroot.omg`](asroot.omg), [`frames.omg`](frames.omg) | A program that somebody runs as root with the command `admin`, on a terminal of its own, and how that terminal travels over the connection |
 
 [`tools/lib/users.omg`](../lib/users.omg) reads and writes `/etc/passwd`,
