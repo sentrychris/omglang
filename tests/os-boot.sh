@@ -13,11 +13,14 @@
 #   2. The desktop is on the screen: a screen dump is not blank.
 #   3. A matrix of other machines boots to a passing self-test: little
 #      memory, more memory than the kernel uses, a CPU with every feature,
-#      and one with no IDE disk and no sound card. One with a very slow disk
-#      still saves a file.
-#   4. A fault in the kernel itself stops the machine and says why, on COM1
+#      and one with no sound card and no disk that the kernel can use. One
+#      with a very slow disk still saves a file.
+#   4. SATA disks: the same self-test and a file that survives a reboot, the
+#      right disk among several with the others left untouched, and a disk
+#      that reports errors.
+#   5. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#   5. The test can fail: a kernel that is broken on purpose is reported.
+#   6. The test can fail: a kernel that is broken on purpose is reported.
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -41,16 +44,17 @@ OSB_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-60}"
 mkdir -p "$OSB_W"
 
 # osb_start <name> <image> [qemu options...]: start a machine. Its serial
-# output goes to <name>.log, and fd 9 is its monitor.
+# output goes to <name>.log, and fd 9 is its monitor. The image is the first
+# disk of the board; with "-" for it, the options say what disks there are.
 osb_start() {
     local name="$1" img="$2"
     shift 2
+    [ "$img" = "-" ] || set -- -drive "format=raw,file=$img" "$@"
     OSB_LOG="$OSB_W/$name.log"
     rm -f "$OSB_LOG" "$OSB_W/$name.mon"
     : > "$OSB_LOG"
     mkfifo "$OSB_W/$name.mon"
     "$OSB_QEMU" -m 128M -display none -vga std \
-        -drive "format=raw,file=$img" \
         -serial "file:$OSB_LOG" -monitor stdio "$@" \
         < "$OSB_W/$name.mon" > "$OSB_W/$name.out" 2>&1 &
     OSB_PID=$!
@@ -280,11 +284,13 @@ osb_img="$OSB_W/omgos.img"
 (osb_try mem5g "5 GiB of memory" "$osb_img" -m 5G "${osb_audio[@]}") &
 wait
 (osb_try cpumax "a CPU with every feature QEMU has" "$osb_img" -cpu max "${osb_audio[@]}") &
-(osb_try q35 "a Q35 board: no IDE disk, no sound card" "$osb_img" -M q35) &
+(osb_try nodisk "a Q35 board, no sound card, a disk the kernel has no driver for" - -M q35 \
+    -drive "if=virtio,format=raw,file=$osb_img") &
 wait
-for osb_m in mem32 mem5g cpumax q35; do
+for osb_m in mem32 mem5g cpumax nodisk; do
     osb_check "$osb_m"
 done
+assert_contains "without a disk it says so" "OMGFS mounted (0 files, disk_ok=0)" "$(cat "$OSB_W/nodisk.log")"
 
 # Four writes a second, so that each takes longer than a driver would wait that
 # counts turns instead of looking at the clock.
@@ -294,6 +300,129 @@ osb_wait '^\[OMG-OS\] Desktop ready'
 osb_type "write slow.txt patience"
 osb_wait '^\[TERM\] Saved' && osb_type "cat slow.txt" && osb_wait '^\[TERM\] patience$'
 assert_eq "a disk that takes its time is waited for" "0" "$?"
+osb_stop
+
+# === SATA ===================================================================
+section "OMG-OS: SATA disks (AHCI)"
+
+osb_full=(-fw_cfg "name=opt/omgos/cmdline,string=console=serial selftest=full")
+
+cp "$osb_img" "$OSB_W/sata.img"
+osb_start sata "$OSB_W/sata.img" -M q35 "${osb_audio[@]}" "${osb_full[@]}"
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "Q35 board, self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+    *) fail "Q35 board, self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+assert_contains "the kernel names the disk" \
+    "Disk 0: SATA port 0, QEMU HARDDISK, 16 MiB, has the files" "$(cat "$OSB_LOG")"
+osb_type "lsdisk"
+osb_wait '^\[TERM\] SATA port 0, QEMU HARDDISK, 16 MiB, has the files$'
+assert_eq "and lsdisk shows it" "0" "$?"
+osb_type "write sata.txt on a sata disk"
+osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "a file is saved and the machine starts again" "0" "$?"
+osb_type "cat sata.txt"
+osb_wait '^\[TERM\] on a sata disk$'
+assert_eq "the file is still there after the reboot" "0" "$?"
+osb_stop
+assert_eq "no command failed" "" "$(grep 'WARN: SATA' "$OSB_LOG")"
+
+# The disk with the files is found behind others, and those are left alone: the
+# empty disk must be as empty afterwards.
+head -c 16777216 /dev/zero > "$OSB_W/zero.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty1.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty2.img"
+(osb_try sata-ports "a CD drive, an empty disk, then ours on port 3" - -M q35 "${osb_full[@]}" \
+    -drive "if=none,id=cd,media=cdrom,format=raw,file=$OSB_W/zero.img" -device ide-cd,drive=cd,bus=ide.0 \
+    -drive "if=none,id=e,format=raw,snapshot=off,file=$OSB_W/empty1.img" -device ide-hd,drive=e,bus=ide.1 \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device ide-hd,drive=os,bus=ide.3,bootindex=0) &
+(osb_try sata-card "an empty IDE disk, ours on a SATA card" - "${osb_full[@]}" -device ahci,id=card \
+    -drive "if=ide,format=raw,snapshot=off,file=$OSB_W/empty2.img" \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device ide-hd,drive=os,bus=card.2,bootindex=0) &
+wait
+osb_check sata-ports
+assert_contains "and it is the one that is used" "SATA port 3, QEMU HARDDISK, 16 MiB, has the files" \
+    "$(cat "$OSB_W/sata-ports.log")"
+osb_check sata-card
+assert_contains "and it is the one that is used" "SATA port 2, QEMU HARDDISK, 16 MiB, has the files" \
+    "$(cat "$OSB_W/sata-card.log")"
+cmp -s "$OSB_W/zero.img" "$OSB_W/empty1.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty2.img"
+assert_eq "nothing was written to the empty disks" "0" "$?"
+
+# Another version of the system on the first disk: one byte of its kernel differs.
+cp "$osb_img" "$OSB_W/other.img"
+printf '\000' | dd of="$OSB_W/other.img" bs=1 seek=100000 conv=notrunc 2>/dev/null
+cmp -s "$osb_img" "$OSB_W/other.img" && printf '\001' | dd of="$OSB_W/other.img" bs=1 seek=100000 conv=notrunc 2>/dev/null
+cp "$OSB_W/other.img" "$OSB_W/other1.img"
+osb_try sata-two "two disks with the system on them, started from the second" - -M q35 "${osb_full[@]}" \
+    -drive "if=none,id=old,format=raw,snapshot=off,file=$OSB_W/other1.img" -device ide-hd,drive=old,bus=ide.0 \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device ide-hd,drive=os,bus=ide.1,bootindex=0
+osb_check sata-two
+assert_contains "the one it started from is used" "SATA port 1, QEMU HARDDISK, 16 MiB, has the files" \
+    "$(cat "$OSB_W/sata-two.log")"
+cmp -s "$OSB_W/other.img" "$OSB_W/other1.img"
+assert_eq "and the other one is not written to" "0" "$?"
+
+# A disk that fails, by QEMU's blkdebug: first one read and one write that go
+# wrong once (sector 2049 is the directory of OMGFS), then every write, then one
+# flush of the cache.
+osb_blkdebug() {
+    printf 'if=none,id=os,format=raw,rerror=report,werror=report,snapshot=off,file.driver=blkdebug,file.config=%s,file.image.filename=%s' \
+        "$OSB_W/$1.cfg" "$OSB_W/$1.img"
+}
+cp "$osb_img" "$OSB_W/sata-once.img"
+cp "$osb_img" "$OSB_W/sata-flush.img"
+cp "$osb_img" "$OSB_W/sata-bad.img"
+cat > "$OSB_W/sata-flush.cfg" <<'EOS'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+once = "on"
+EOS
+cat > "$OSB_W/sata-once.cfg" <<'EOS'
+[inject-error]
+event = "read_aio"
+errno = "5"
+once = "on"
+sector = "2049"
+[inject-error]
+event = "write_aio"
+errno = "5"
+once = "on"
+sector = "2049"
+EOS
+cat > "$OSB_W/sata-bad.cfg" <<'EOS'
+[inject-error]
+event = "pwritev"
+iotype = "write"
+errno = "5"
+once = "off"
+EOS
+(osb_try sata-once "a read and a write that fail once are tried again" - -M q35 "${osb_full[@]}" \
+    -drive "$(osb_blkdebug sata-once)" -device ide-hd,drive=os,bus=ide.0) &
+wait
+osb_check sata-once
+assert_eq "and both are reported" "2" "$(grep -c 'WARN: SATA port 0: command .* at sector 2049 failed' "$OSB_W/sata-once.log")"
+
+osb_start sata-bad - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -drive "$(osb_blkdebug sata-bad)" -device ide-hd,drive=os,bus=ide.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "write lost.txt gone"
+osb_wait '^\[TERM\] Error writing'
+assert_eq "a disk that refuses to write is not reported as saved" "0" "$?"
+osb_stop
+
+osb_start sata-flush - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -drive "$(osb_blkdebug sata-flush)" -device ide-hd,drive=os,bus=ide.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "write once.txt x"
+osb_wait '^\[TERM\] Error writing'
+assert_eq "nor is a write whose flush fails" "0" "$?"
+osb_type "write once.txt x"
+osb_wait '^\[TERM\] Saved'
+assert_eq "and the next one works again" "0" "$?"
 osb_stop
 
 # === A fault the kernel cannot survive ======================================
