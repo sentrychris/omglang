@@ -167,6 +167,11 @@ desktops on X11 share (EWMH):
   one that types something unless Ctrl, Alt or the logo key is held. As
   long as such a key stays down, its owner hears of all others too, and
   the window in front of none.
+- `x11.grab_key_and_wait` is the same, and all keys after one that it hears
+  of wait until `x11.key_done`. The shell does that with the logo key: a name
+  typed right after it is for the launcher, also when that takes a moment to
+  open. After 5 seconds without a sign of the program the keys go on, and
+  after 30 when it has said `x11.key_heard`.
 - `_OMG_SILENT` is a property of a window: 0 when its program answers;
   otherwise how often the user has tried to close it since, and one more.
   `_OMG_PROCESS` has the numbers of the process and of the user that hold

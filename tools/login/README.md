@@ -60,7 +60,9 @@ it from being locked by itself.
 
 The window server does it. One program asks for the lock, and from then
 on only the windows of that program are shown and hear of the user. That
-program is `omg-greeter --lock`, started by the shell. When it crashes,
+program is `omg-greeter --lock`, started by the shell, which locks the
+screen for it until it is there: a password typed too early must not land
+in the window that was in front. When it crashes,
 the screen stays locked and black, and the shell starts it again; when
 the shell crashes too, the service starts the shell and that finds the
 screen locked. When the window server itself ends, which Ctrl+Alt+Backspace
