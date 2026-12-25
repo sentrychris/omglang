@@ -429,7 +429,9 @@ Linux is the reference for system calls. `uproc.omg`, `ulocal.omg`,
 `uusers.omg` and `ucores.omg` in
 `tests/fixtures/os/` make them in raw mode, right and wrong ones, and print what comes back; `tests/os-boot.sh` runs the same executables (made by
 `omg --build --raw`) on Linux and on OMG-OS and wants the same output. Add a
-line there for each new call. `uscreen.omg` is the same for the screen, the
+line there for each new call, and an entry in the table of `ustorm.omg`, which
+makes random calls from several programs at once (`ustorm <seed> <rounds>`).
+`ubench.omg` measures how long calls take, on Linux as well. `uscreen.omg` is the same for the screen, the
 keyboard and the mouse as files; a Linux without a screen cannot run it, so
 `uscreen.expected` has what it must print. A new file of the kernel's needs its
 name in `dev_find` or `text_write`, and in `listed()` in `listing.omg`.
