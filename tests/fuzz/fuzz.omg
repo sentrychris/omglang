@@ -152,15 +152,45 @@ proc parse_files(path) {
     return units
 }
 
+# The expression that the compiler means with
+#   File "p.omg", line 7: module 'lib1' has no export 'x'
+#   File "p.omg", line 7: 'lib1.f' expects 1 argument, got 2
+# in a list, which is empty when there are several like it on that line.
+proc nodes_of(units, said) {
+    alloc found := []
+    alloc words := split_at(said, "'")
+    alloc end := str_find(said, "\", line ")
+    alloc line := split_at(said[end + 8:], ":")[0]
+    proc look(node) {
+        if type_of(node) != 5 or length(node) == 0 { return none }
+        for part in node { look(part) }
+        if type_of(node[-1]) != 2 or "" + node[-1] != line { return none }
+        if node[0] == "dot" and length(words) > 3 and node[1][0] == "id" and node[1][1] == words[1] and node[2] == words[3] {
+            append(found, node)
+        }
+        if node[0] == "call" and length(words) == 3 and node[1][0] == "dot" and node[1][1][0] == "id" and node[1][1][1] + "." + node[1][2] == words[1] {
+            append(found, node)
+        }
+    }
+    for unit in units { if "File \"" + unit[0] == said[:end] { look(unit[1]) } }
+    return length(found) == 1 ? found : []
+}
+
 # Parse the program at `path` with its line numbers, and mark what `omg
 # --check` says can only fail: such a statement or expression gets its line
 # below zero, for the reference to see. Gives the tree, those of all files by
 # path, with these paths in the `import` statements, and what --check has to
 # say.
 proc mark_failing(path) {
+    # The compiler has a look at names, and types only come when it has
+    # nothing to say.
+    alloc names := cc.check_file(path)
     alloc units := parse_files(path)
     alloc said := types.check(units)
-    for node in types.failing_nodes() {
+    alloc failing := types.failing_nodes()
+    for line in names { failing := failing + nodes_of(units, line) }
+    if length(names) > 0 { said := names }
+    for node in failing {
         if node[-1] > 0 {
             node[-1] := 0 - node[-1]
         }
@@ -191,14 +221,32 @@ alloc options := {seed: 1, count: 100, seconds: 0, cases: 12, ways: "vm,built,c,
     omg: "bin/omg", cc: "cc -O1 -w", libs: "-lm -ldl", known: "tests/fuzz/known",
     size: 1500, slow: 20000, runtime: "src/runtime/x64", shrink: false, stop: 10}
 
-proc script(ways) {
-    alloc lines := [
+proc script_start() {
+    return [
         "cd " + shell_quote(options.dir) + " || exit 9",
         "limit=",
         "command -v timeout >/dev/null 2>&1 && limit='timeout 20'",
         "omg=" + shell_quote(options.omg),
         "way() { name=$1; shift; $limit \"$@\" >$name.out 2>$name.err; echo $? >$name.rc; }"
     ]
+}
+
+# The lines of a shell script that format each of these files on its own, F
+# as fmt.F and that as fmt2.F. The formatter writes into the file it is
+# given. The last exit code that is not 0 goes to fmt.rc.
+proc format_lines(names) {
+    alloc lines := [": >fmt.err; echo 0 >fmt.rc",
+        "form() { cp \"$1\" \"$2\"; $limit \"$omg\" --fmt \"$2\" >>fmt.err 2>&1 || echo $? >fmt.rc; }"]
+    for name in names {
+        append(lines, "form " + shell_quote(name) + " " + shell_quote("fmt." + name))
+        append(lines, "form " + shell_quote("fmt." + name) + " " + shell_quote("fmt2." + name))
+    }
+    return lines
+}
+
+# The shell script that runs p.omg each way. `names` are all its files.
+proc script(ways, names) {
+    alloc lines := script_start()
     if "vm" in ways {
         append(lines, "way vm \"$omg\" --vm p.omg")
     }
@@ -215,7 +263,7 @@ proc script(ways) {
         append(lines, "way check \"$omg\" --check p.omg")
     }
     if "fmt" in ways {
-        append(lines, "cp p.omg fmt.omg; $limit \"$omg\" --fmt fmt.omg >fmt.out 2>fmt.err; cp fmt.omg fmt2.omg; $limit \"$omg\" --fmt fmt2.omg >>fmt.out 2>>fmt.err")
+        lines := lines + format_lines(names)
     }
     return list_join(lines, "\n")
 }
@@ -260,10 +308,18 @@ proc first_difference(wanted, got) {
     return "line " + (i + 1) + ": expected " + want + ", got " + have
 }
 
-# The formatter may move things about, and that is all: `fmt.omg` is
-# `text` after `omg --fmt`, and `fmt2.omg` is that formatted again.
-proc formatter_failure(text) {
-    alloc once := read_text(options.dir + "/fmt.omg")
+proc format_code() {
+    return last_line(without_returns(read_text(options.dir + "/fmt.rc")))
+}
+
+# The formatter may move things about, and that is all: fmt.`name` is
+# `text` after `omg --fmt`, and fmt2.`name` is that formatted again.
+proc formatter_failure(name, text) {
+    alloc code := format_code()
+    if code != "0" {
+        return "exit code " + code
+    }
+    alloc once := read_text(options.dir + "/fmt." + name)
     alloc same := false
     proc compare() {
         same := parse(once) == parse(text)
@@ -274,7 +330,7 @@ proc formatter_failure(text) {
     if same == false {
         return "formatted, it is another program"
     }
-    if read_text(options.dir + "/fmt2.omg") != once {
+    if read_text(options.dir + "/fmt2." + name) != once {
         return "formatted twice, it is not the same text"
     }
     return ""
@@ -297,10 +353,11 @@ proc same_lines(a, b) {
     return length(a) == length(b)
 }
 
-# Run p.omg, whose text this is, each way in `ways` and hold it to what the
-# reference says. Gives a list of [way, class of failure, detail].
-proc run_ways(text, wanted, ways) {
-    subprocess(["sh", "-c", script(ways)])
+# Run p.omg each way in `ways` and hold it to what the reference says.
+# `texts` are the files, by name. Gives a list of [way, class of failure,
+# detail].
+proc run_ways(texts, wanted, ways) {
+    subprocess(["sh", "-c", script(ways, dict_keys(texts))])
     alloc want_out := list_join(wanted.out + [""], "\n")
     alloc want_kind := ""
     alloc want_code := "0"
@@ -311,17 +368,23 @@ proc run_ways(text, wanted, ways) {
     alloc bad := []
     for way in ways {
         if way == "check" {
+            alloc code := last_line(without_returns(read_text(options.dir + "/check.rc")))
             alloc said := read_text(options.dir + "/check.out") + read_text(options.dir + "/check.err")
             alloc lines := [after_path(line) for line in lines_of(said) if line != ""]
             if same_lines(lines, [after_path(line) for line in wanted.said]) == false {
                 append(bad, [way, "reports something else", last_line(said)])
+            } elif code != (length(lines) > 0 ? "1" : "0") {
+                append(bad, [way, "exit code " + code, last_line(said)])
             }
             continue
         }
         if way == "fmt" {
-            alloc why := formatter_failure(text)
-            if why != "" {
-                append(bad, [way, why, last_line(read_text(options.dir + "/fmt.err"))])
+            for name, text in texts {
+                alloc why := formatter_failure(name, text)
+                if why != "" {
+                    append(bad, [way, why, name + ": " + last_line(read_text(options.dir + "/fmt.err"))])
+                    break
+                }
             }
             continue
         }
@@ -421,7 +484,13 @@ proc examine(program, layout, ways) {
     for name in last_files { if (name in texts) == false { file_remove(options.dir + "/" + name) } }
     last_files := texts
     write_files(options.dir, texts)
-    alloc marked := mark_failing(options.dir + "/p.omg")
+    alloc marked := false
+    proc compile() { marked := mark_failing(options.dir + "/p.omg") }
+    alloc refused := error_of(compile)
+    if refused != "" {
+        append(bad, ["parser", "does not compile", refused])
+        return {bad: bad, skipped: "", texts: texts}
+    }
     alloc wanted := reference.run(marked.tree, marked.sources, STEP_LIMIT)
     wanted.said := marked.said
     told += length(marked.said)
@@ -436,7 +505,7 @@ proc examine(program, layout, ways) {
         append(bad, ["reference", "failed", wanted.error])
         return {bad: bad, skipped: "", texts: texts}
     }
-    return {bad: run_ways(texts["p.omg"], wanted, ways), skipped: "", texts: texts}
+    return {bad: run_ways(texts, wanted, ways), skipped: "", texts: texts}
 }
 
 # Write the files of a program into a folder.
@@ -616,8 +685,17 @@ proc shrink_file(path) {
             append(others, ["file", unit[0][length(here):], ["block", unit[1], 0]])
         }
     }
-    program := others + program
+    # What the fuzzer put in front of it stays whole, see shrink_failure.
     prelude := []
+    alloc front := parse(prelude_source.SOURCE)
+    if program[:length(front)] == front {
+        prelude := front
+        program := program[length(front):]
+        for other in others {
+            if other[2][1][:length(front)] == front { other[2][1] := other[2][1][length(front):] }
+        }
+    }
+    program := others + program
     alloc result := examine(program, false, split_ways(options.ways))
     if result.skipped != "" {
         emit "set aside: " + result.skipped
@@ -732,7 +810,7 @@ proc check_known() {
         }
         checked += 1
         write_text(options.dir + "/p.omg", text)
-        subprocess(["sh", "-c", script(ways)])
+        subprocess(["sh", "-c", script(ways, ["p.omg"])])
         alloc found := [behaviour(w) for w in ways]
         alloc fixed := true
         if wanted != "" {
@@ -812,15 +890,17 @@ proc compile_all(text, path) {
 # and if the program is one the compiler accepts it must be the same
 # program afterwards.
 proc format_broken(text, accepted) {
-    write_text(options.dir + "/fmt.omg", text)
-    alloc fmt := shell_quote(options.omg) + " --fmt "
-    subprocess(["sh", "-c", "cd " + shell_quote(options.dir) + " && " + fmt + "fmt.omg >fmt.err 2>&1 && cp fmt.omg fmt2.omg && " + fmt + "fmt2.omg >>fmt.err 2>&1"])
+    write_text(options.dir + "/p.omg", text)
+    subprocess(["sh", "-c", list_join(script_start() + format_lines(["p.omg"]), "\n")])
     alloc printed := read_text(options.dir + "/fmt.err")
     if str_find(printed, "Traceback") >= 0 {
         return "formatter: " + last_line(printed)
     }
+    if (format_code() in ["0", "1"]) == false {
+        return "formatter: exit code " + format_code()
+    }
     if accepted {
-        alloc why := formatter_failure(text)
+        alloc why := formatter_failure("p.omg", text)
         if why != "" {
             return "formatter: " + why
         }

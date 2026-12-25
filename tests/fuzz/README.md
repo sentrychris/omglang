@@ -25,7 +25,9 @@ and `--dir`.
 **Random programs** (`fuzz programs`). `generate.omg` writes a program
 as a syntax tree and `print.omg` turns it into text, with a random
 layout. One in three is several files that import each other, with the
-same names in use in all of them. Then:
+same names in use in all of them. Many have a *maze* as well: a proc that
+only declares, hides, reads and writes two names, in all kinds of blocks.
+Then:
 
 - the text parses to the same tree again;
 - `omg --check` has nothing to say about it;
@@ -99,8 +101,30 @@ test the area again.
 | `reference.omg` | says what a program does |
 | `shrink.omg` | makes a failing program smaller |
 | `damage.omg` | breaks real programs |
+| `mistakes.omg`, `mistakes.txt` | puts mistakes into the toolchain to see whether the fuzzer finds them |
 | `prelude.omg` | a few procs at the top of every random program, which print values in a way that shows their types |
 | `known/` | bugs that are known and not fixed |
+
+## Does it find anything?
+
+No failure in a thousand programs means little by itself: the programs may
+never do what goes wrong. `mistakes.txt` has mistakes to put into the
+toolchain, most of which it once had, and `mistakes.omg` puts them in one at
+a time and has the fuzzer look for each:
+
+```sh
+bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
+bin/omg tests/fuzz/mistakes.omg bin/omg /tmp/fuzz /tmp/mistakes
+```
+
+Do that after a change to `generate.omg`, and add a mistake for each new
+thing that it writes. On 2026-12-25 it reported 6 of the first 19 that were
+tried; the mazes and the names that hide each other came from that. Now it
+reports all 24 in the file, 21 of them within 75 seconds each. The other
+three (`aliases-leak-in`, `aliases-not-back`, `check-either`) are chance: with
+four other seeds it found the first two with three of them in 50 seconds, the
+last with all four in 90. One that is missed deserves another seed before
+it is called missed.
 
 ## What it does not cover
 
