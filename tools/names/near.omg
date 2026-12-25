@@ -1,0 +1,512 @@
+;;;omg
+
+# tools/names/near.omg
+#
+# Names that end in ".local". No server knows them: who looks for one asks all
+# computers on the network at once, and the one with that name answers
+# (multicast DNS, RFC 6762). So this looks for others, and answers for this
+# computer.
+#
+# Before the computer takes a name it asks whether anybody has it. If so it takes
+# the next one: omg, omg-2, omg-3.
+#
+# `world` is explained in service.omg. Times are milliseconds.
+
+import "address.omg" as address
+import "message.omg" as message
+
+alloc SECOND := 1000
+alloc PORT := 5353
+alloc HOLDS := 120                      # seconds that others may remember our records
+alloc LONGEST := 4500                   # and we theirs
+alloc MANY := 1000                      # names that we remember
+alloc ROOM := 2_000_000                 # bytes of them, about
+alloc EACH := 200                       # what a record needs besides its data
+alloc TELLS := 10                       # seconds that a program may remember an answer
+alloc REMEMBER := 5 * SECOND            # that nobody has a name
+
+# Looking for a name: when to ask, and when to give up.
+alloc ASK := [0, 1000, 3000]
+alloc UNTIL := 4000
+alloc ALL_UNTIL := 1500                 # for lists, to which many can add something
+alloc ONLY := 300                       # after the first answer, for a kind that is not in it
+
+# Taking a name.
+alloc PROBES := 3
+alloc PROBE_GAP := 250
+alloc LATER := 1000                     # when another computer wants the same name right now
+alloc QUARRELS := 15                    # names that others had, after which it goes slowly
+alloc QUARREL_GAP := 5000
+
+proc smaller(a, b) { return a < b ? a : b }
+
+# Which comes first, byte by byte: -1, 0 or 1.
+proc compare(a, b) {
+    for i, c in a {
+        if i >= length(b) { return 1 }
+        if c != b[i] { return c < b[i] ? -1 : 1 }
+    }
+    return length(a) < length(b) ? -1 : 0
+}
+
+# "omg" and "omg-2" to "omg-2" and "omg-3".
+proc next_name(name) {
+    alloc at := length(name)
+    loop at > 0 and str_find("0123456789", name[at - 1]) >= 0 { at -= 1 }
+    if at > 1 and at < length(name) and name[at - 1] == "-" and length(name) - at < 6 {
+        return name[:at] + (int(name[at:]) + 1)
+    }
+    if length(name) > 56 { name := name[:56] }
+    return name + "-2"
+}
+
+class Near {
+    # `done(job)` when a search is over; what was found is in find().
+    proc init(world, done) {
+        self.w := world
+        self.done := done
+        self.jobs := {}
+        self.known := {}                # what others say: by name and kind, [{r, until, at}]
+        self.size := 0                  # of that, in bytes
+        self.nobody := {}               # names that nobody has: until when that counts
+        # This computer
+        self.wanted := ""               # the name that it should have
+        self.name := ""                 # and the one that it has or tries, without .local
+        self.addresses := []
+        self.state := "off"             # "trying", "known"
+        self.probes := 0
+        self.announce := 0              # so many times still
+        self.due := 0
+        self.quarrels := 0
+        self.told := {"4": -SECOND, "6": -SECOND}
+        self.said := ""
+    }
+
+    # --- this computer --------------------------------------------------------------
+
+    # From now on it has this name and these addresses, [] when it does not want to
+    # be found or has no network. True when that is something new.
+    proc set(name, addresses) {
+        if name == self.wanted and addresses == self.addresses { return false }
+        if name != self.wanted {
+            self.leave()
+            self.name := name
+        }
+        self.wanted := name
+        self.addresses := addresses
+        self.known := {}
+        self.size := 0
+        self.nobody := {}
+        if name == "" or length(addresses) == 0 {
+            self.state := "off"
+            self.announce := 0
+        } else {
+            self.probe(self.w.random(1)[0] * PROBE_GAP // 256)
+        }
+        return true
+    }
+
+    proc probe(wait) {
+        self.state := "trying"
+        self.probes := 0
+        self.announce := 0
+        self.due := self.w.now() + wait
+        return none
+    }
+
+    proc host() { return self.name + ".local" }
+
+    # Its records. An address that is only good on this network is left out
+    # when there are others of its sort.
+    proc mine() {
+        alloc out := []
+        for a in useful(self.addresses) {
+            append(out, own(self.host(), length(a) == 4 ? message.A : message.AAAA, a))
+        }
+        return out
+    }
+    proc backwards() {
+        return [own(address.backwards(a), message.PTR, message.name_data(self.host())) for a in self.addresses]
+    }
+    # "There is nothing else."
+    proc nothing_else(name, records) {
+        alloc kinds := []
+        for r in records {
+            if message.low(r.name) == name and not (r.kind in kinds) { append(kinds, r.kind) }
+        }
+        return length(kinds) == 0 ? none : own(name, message.NSEC, message.kinds_data(name, kinds))
+    }
+
+    proc is_mine(r) {
+        if r.kind != message.A and r.kind != message.AAAA { return false }
+        for a in self.addresses {
+            if r.data == a { return true }
+        }
+        return false
+    }
+
+    # Tells all others.
+    proc tell(ttl) {
+        alloc all := self.mine() + self.backwards()
+        for r in all { r.ttl := ttl }
+        self.w.group(message.write({flags: message.ANSWER | message.SURE, answers: all}), "")
+        self.told := {"4": self.w.now(), "6": self.w.now()}
+        return none
+    }
+
+    # The others need not remember it any longer.
+    proc leave() {
+        if self.state == "known" { self.tell(0) }
+        self.state := "off"
+        self.announce := 0
+        return none
+    }
+
+    # Somebody else has the name.
+    proc quarrel() {
+        self.quarrels += 1
+        alloc before := self.host()
+        self.name := next_name(self.name)
+        self.w.say(f"{before} is another computer, trying {self.host()}")
+        self.probe(self.quarrels < QUARRELS ? 0 : QUARREL_GAP)
+        return none
+    }
+
+    proc turn_mine() {
+        alloc now := self.w.now()
+        if self.state == "trying" and now >= self.due {
+            self.due := now + PROBE_GAP
+            if self.probes < PROBES {
+                self.probes += 1
+                alloc records := self.mine()
+                for r in records { r.only := false }
+                self.w.group(message.write({
+                    flags: 0, questions: [{name: self.host(), kind: message.ANY, alone: true}], owners: records
+                }), "")
+            } else {
+                self.state := "known"
+                self.quarrels := 0
+                self.announce := 2
+                # Once, not with every new address.
+                if self.said != self.host() { self.w.say(f"this computer is {self.host()}") }
+                self.said := self.host()
+                self.w.show()
+            }
+        }
+        if self.state == "known" and self.announce > 0 and now >= self.due {
+            self.announce -= 1
+            self.due := now + SECOND
+            self.tell(HOLDS)
+        }
+        if self.state == "trying" or self.announce > 0 { return self.due }
+        return none
+    }
+
+    # --- from the network -----------------------------------------------------------
+
+    # A packet, from the network `family` ("4" or "6"). Whether it came from this
+    # network has been looked at.
+    proc heard(data, from, port, family) {
+        alloc m := message.read(data)
+        if m == none or (m.flags & 0x7800) != 0 { return none }
+        if (m.flags & message.ANSWER) == 0 { return self.question(m, from, port, family) }
+        if m.code != message.FINE or port != PORT { return none }
+        for r in m.answers + m.more { self.learn(r) }
+        for key, job in self.jobs { self.look(job) }
+        return none
+    }
+
+    proc learn(r) {
+        if r.kind == message.OPT { return none }
+        alloc name := message.low(r.name)
+        if self.state != "off" and name == message.low(self.host()) and r.kind != message.NSEC {
+            # Our own messages come back to us, and another card of ours can speak too.
+            if self.is_mine(r) or r.ttl == 0 { return none }
+            if self.state == "trying" { return self.quarrel() }
+            self.w.say(f"another computer says that it is {self.host()}")
+            self.probe(0)
+            return none
+        }
+        if r.kind == message.A or r.kind == message.AAAA {
+            if length(r.data) != (r.kind == message.A ? 4 : 16) or not is_somebody(r.data) { return none }
+        }
+        alloc now := self.w.now()
+        alloc key := name + "/" + r.kind
+        alloc all := []
+        for k in has_key(self.known, key) ? self.known[key] : [] {
+            # "These are all": what is older goes, but not what came just before.
+            if r.only and k.at < now - SECOND and k.r.data != r.data { k.until := smaller(k.until, now + SECOND) }
+            if k.until > now and k.r.data != r.data { append(all, k) }
+        }
+        alloc ttl := smaller(r.ttl, LONGEST)
+        if length(all) < 100 { append(all, {r: r, at: now, until: now + (ttl > 0 ? ttl : 1) * SECOND}) }
+        self.drop(key)
+        self.known[key] := all
+        self.size += weight(all)
+        dict_delete(self.nobody, name)
+        if length(dict_keys(self.known)) > MANY or self.size > ROOM { self.tidy() }
+        return none
+    }
+
+    proc drop(key) {
+        if has_key(self.known, key) { self.size -= weight(self.known[key]) }
+        dict_delete(self.known, key)
+        return none
+    }
+
+    # Away with what is over, and if that is not enough with what is oldest.
+    proc tidy() {
+        alloc now := self.w.now()
+        for key, all in self.known {
+            alloc good := false
+            for k in all { good := good or k.until > now }
+            if not good { self.drop(key) }
+        }
+        alloc keys := dict_keys(self.known)
+        for i, key in keys {
+            if length(keys) - i <= MANY * 9 // 10 and self.size <= ROOM * 9 // 10 { return none }
+            self.drop(key)
+        }
+        return none
+    }
+
+    # Somebody asks.
+    proc question(m, from, port, family) {
+        if self.state == "off" { return none }
+        alloc host := message.low(self.host())
+        # Another computer that wants a name says what it would be: "owners".
+        alloc theirs := [r for r in m.owners if message.low(r.name) == host]
+        if self.state == "trying" {
+            if length(theirs) > 0 and not self.wins(theirs) { self.probe(LATER) }
+            return none
+        }
+        alloc mine := self.mine()
+        alloc all := mine + self.backwards()
+        alloc answers := []
+        alloc more := []
+        for q in m.questions {
+            alloc name := message.low(q.name)
+            alloc has := [r for r in all if message.low(r.name) == name]
+            alloc fits := [r for r in has if q.kind == r.kind or q.kind == message.ANY]
+            for r in fits {
+                if not is_known(r, m.answers) and not (r in answers) { append(answers, r) }
+            }
+            if length(has) > 0 and length(fits) == 0 { append(answers, self.nothing_else(name, all)) }
+            if length(fits) > 0 and name == host and length(m.answers) == 0 {
+                for r in mine + [self.nothing_else(host, mine)] {
+                    if not (r in fits) and not (r in more) { append(more, r) }
+                }
+            }
+        }
+        if length(answers) == 0 { return none }
+        more := [r for r in more if not (r in answers)]
+        if port != PORT {
+            # A program that knows only name servers.
+            for r in answers + more {
+                r.ttl := TELLS
+                r.only := false
+            }
+            alloc again := message.write({
+                id: m.id, flags: message.ANSWER | message.SURE | m.flags & message.ASK_OTHERS, questions: m.questions,
+                answers: answers, more: more
+            })
+            self.w.send(again, from, port)
+            return none
+        }
+        alloc out := message.write({flags: message.ANSWER | message.SURE, answers: answers, more: more})
+        alloc alone := length(m.questions) > 0
+        for q in m.questions { alone := alone and q.alone }
+        alloc since := self.w.now() - self.told[family]
+        # Now and then all have to hear it, so that they know it is still so.
+        if alone and since < HOLDS * SECOND // 4 {
+            self.w.send(out, from, port)
+        } elif since >= (length(theirs) > 0 ? PROBE_GAP : SECOND) {
+            self.told[family] := self.w.now()
+            self.w.group(out, family)
+        }
+        return none
+    }
+
+    # Two computers want one name at the same moment: the one whose records come
+    # later gets it. The same records are our own question, which came back.
+    proc wins(theirs) {
+        alloc a := in_order(self.mine())
+        alloc b := in_order(theirs)
+        for i, r in a {
+            if i >= length(b) { return true }
+            alloc c := compare(r, b[i])
+            if c != 0 { return c > 0 }
+        }
+        return length(a) >= length(b)
+    }
+
+    # --- looking for others ---------------------------------------------------------
+
+    # Looks for a name on the network. Whoever looks for the same one while that
+    # goes on gets the same answer.
+    proc ask(name, kind, who) {
+        alloc key := message.low(name) + "/" + kind
+        if has_key(self.jobs, key) {
+            append(self.jobs[key].who, who)
+            return none
+        }
+        alloc job := {key: key, name: name, kind: kind, who: [who], began: self.w.now(), asked: 0, heard: 0}
+        job.until := job.began + (is_list(name, kind) ? ALL_UNTIL : UNTIL)
+        self.jobs[key] := job
+        self.look(job)
+        if has_key(self.jobs, key) { self.go_on(job) }
+        return none
+    }
+
+    # Whether that is enough.
+    proc look(job) {
+        if not has_key(self.jobs, job.key) { return none }
+        alloc now := self.w.now()
+        alloc name := message.low(job.name)
+        if has_key(self.nobody, name) and self.nobody[name] > now { return self.end(job) }
+        if is_list(job.name, job.kind) {
+            if now >= job.until { self.end(job) }
+            return none
+        }
+        if length(self.find(job.name, job.kind)) > 0 { return self.end(job) }
+        # It is there, but not with this kind of record. Some say so, some do not.
+        alloc nsec := self.find(job.name, message.NSEC)
+        if length(nsec) > 0 and not message.has_kind(nsec[0], job.kind) { return self.end(job) }
+        if self.is_there(name) {
+            if job.heard == 0 {
+                job.heard := now
+                job.until := smaller(job.until, now + ONLY)
+            }
+        }
+        if now >= job.until {
+            if job.heard == 0 {
+                # The first ones in it are the oldest.
+                for n, until in self.nobody {
+                    if until > now { break }
+                    dict_delete(self.nobody, n)
+                }
+                dict_delete(self.nobody, name)
+                self.nobody[name] := now + REMEMBER
+            }
+            self.end(job)
+        }
+        return none
+    }
+
+    proc end(job) {
+        dict_delete(self.jobs, job.key)
+        self.done(job)
+        return none
+    }
+
+    proc go_on(job) {
+        alloc now := self.w.now()
+        if job.asked < length(ASK) and now >= job.began + ASK[job.asked] {
+            # Whoever wants one kind of address mostly wants the other as well.
+            alloc kinds := job.kind == message.A or job.kind == message.AAAA ? [message.A, message.AAAA] : [job.kind]
+            alloc questions := [{name: job.name, kind: k, alone: job.asked == 0} for k in kinds]
+            # What we know already nobody has to say again.
+            alloc known := []
+            if is_list(job.name, job.kind) { known := self.find(job.name, job.kind) }
+            alloc some := []
+            alloc size := 0
+            for r in known {
+                size += length(r.data) + length(r.name) + 12
+                if size < 1000 and r.ttl * 2 > r.whole { append(some, {**r, only: false}) }
+            }
+            self.w.group(message.write({flags: 0, questions: questions, answers: some}), "")
+            job.asked += 1
+        }
+        return none
+    }
+
+    # What is known: records whose ttl is what is left of it.
+    proc find(name, kind) {
+        alloc key := message.low(name) + "/" + kind
+        if not has_key(self.known, key) { return [] }
+        alloc now := self.w.now()
+        alloc out := []
+        for k in self.known[key] {
+            alloc left := (k.until - now + SECOND - 1) // SECOND
+            if k.until > now and k.r.ttl > 0 {
+                append(out, {name: k.r.name, kind: kind, ttl: left, only: k.r.only, data: k.r.data, whole: k.r.ttl})
+            }
+        }
+        return out
+    }
+
+    proc is_there(name) {
+        for kind in [message.A, message.AAAA, message.SRV, message.TXT] {
+            if length(self.find(name, kind)) > 0 { return true }
+        }
+        return false
+    }
+
+    # Does what there is to do now. Returns when there is more, or none.
+    proc turn() {
+        alloc out := self.turn_mine()
+        for key, job in self.jobs {
+            self.look(job)
+            if has_key(self.jobs, key) {
+                self.go_on(job)
+                alloc next := job.until
+                if job.asked < length(ASK) { next := smaller(next, job.began + ASK[job.asked]) }
+                out := out == none ? next : smaller(out, next)
+            }
+        }
+        return out
+    }
+}
+
+proc weight(all) {
+    alloc out := 0
+    for k in all { out += EACH + length(k.r.data) }
+    return out
+}
+
+proc own(name, kind, data) { return {name: name, kind: kind, ttl: HOLDS, only: true, data: to_bytes(data)} }
+
+# Without those that are good on one network only, when there are others.
+proc useful(addresses) {
+    alloc out := []
+    for a in addresses {
+        alloc better := false
+        for b in addresses { better := better or length(b) == length(a) and not address.is_near(b) }
+        if not better or not address.is_near(a) { append(out, a) }
+    }
+    return out
+}
+
+# Whether many can have a record with this name: "which printers are there?"
+proc is_list(name, kind) { return kind == message.PTR or kind == message.ANY }
+
+# Whether somebody on the network can have this address. A name must not lead
+# a program back to its own computer.
+proc is_somebody(b) {
+    if length(b) == 4 { return b[0] != 0 and b[0] != 127 and b[0] < 224 }
+    if b[0] == 0xFF { return false }
+    for i in 0..10 {
+        if b[i] != 0 { return true }
+    }
+    return false
+}
+
+# Whether who asks says that he knows it, and will for a while.
+proc is_known(r, records) {
+    for k in records {
+        if k.kind == r.kind and k.ttl * 2 >= r.ttl and k.data == r.data and message.low(k.name) == message.low(r.name) { return true }
+    }
+    return false
+}
+
+# Records as bytes, for comparing: kind and data, the first ones first.
+proc in_order(records) {
+    alloc out := []
+    for r in records {
+        alloc b := to_bytes([r.kind >> 8, r.kind & 255]) + r.data
+        alloc at := length(out)
+        loop at > 0 and compare(b, out[at - 1]) < 0 { at -= 1 }
+        out := out[:at] + [b] + out[at:]
+    }
+    return out
+}

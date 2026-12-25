@@ -1,0 +1,370 @@
+;;;omg
+
+# tools/names/real.omg
+#
+# The network that this computer is in: `world` for service.omg. Questions of
+# programs come from front.omg, through the program's own input, and the answers go
+# back through its output.
+
+import "address.omg" as address
+import "std/json" as json
+import "std/str" as str
+import "std/toml" as toml
+
+alloc GROUPS := {"4": "224.0.0.251", "6": "ff02::fb"}
+alloc PORT := 5353
+alloc DNS := 53
+alloc STREAM_MS := 3000
+alloc LARGEST := 65535
+alloc AGAIN := 5000                     # when a group could not be entered
+
+# In what goes between this program and front.omg everything has its length in
+# front, four bytes, then the number of who asked, four bytes, and whether the
+# answer can be long, one byte.
+alloc FRAME := 9
+
+proc frame(number, stream, data) {
+    alloc n := length(data) + FRAME - 4
+    alloc out := to_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255])
+    append(out, number >> 24 & 255)
+    append(out, number >> 16 & 255)
+    append(out, number >> 8 & 255)
+    append(out, number & 255)
+    append(out, stream ? 1 : 0)
+    return out + data
+}
+proc number_at(b, at) { return b[at] << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3] }
+
+# Takes the whole ones from the beginning of `box.data`: [{number, stream, data}].
+proc frames(box) {
+    alloc out := []
+    alloc at := 0
+    loop at + FRAME <= length(box.data) {
+        alloc size := number_at(box.data, at)
+        if size < FRAME - 4 { raise("what came makes no sense") }
+        if at + 4 + size > length(box.data) { break }
+        append(out, {number: number_at(box.data, at + 4), stream: box.data[at + 8] == 1, data: box.data[at + FRAME:at + 4 + size]})
+        at += 4 + size
+    }
+    if at > 0 { box.data := box.data[at:] }
+    return out
+}
+
+class World {
+    # `root` is in front of all files, `port` the one of multicast DNS, `server_port`
+    # the one of name servers; for trying out.
+    proc init(root, port, server_port) {
+        self.root := root
+        self.port := port
+        self.server_port := server_port
+        self.out := file_open("/dev/stdout", "wb")
+        self.log := file_open("/dev/stderr", "w")
+        self.groups := {"4": none, "6": none}
+        self.tried := -AGAIN
+        self.asked := {}                # by token: {h, server, stream, got}
+        self.count := 0
+        self.trouble := ""
+        self.s := none                  # the service
+    }
+
+    proc now() { return clock_ms() }
+    proc random(n) { return random_bytes(n) }
+
+    # --- programs -------------------------------------------------------------------
+
+    proc reply(who, data) {
+        write_all(self.out, frame(who.number, who.stream, data))
+        return none
+    }
+
+    # --- name servers ---------------------------------------------------------------
+
+    # A new socket for each question, so that the port is one that nobody knows.
+    # Over TCP another process does it, because calling a server that is not
+    # there takes time.
+    proc ask(server, data, stream) {
+        alloc host := address.text(server)
+        alloc h := none
+        try {
+            if stream {
+                alloc pair := tcp_pair()
+                if fork() == 0 { self.ask_apart(pair[1], host, data) }
+                tcp_close(pair[1])
+                h := pair[0]
+            } else {
+                h := udp_open(":" in host ? "::" : "0.0.0.0", 0)
+                udp_send(h, data, host, self.server_port)
+            }
+        } except {
+            if h != none { tcp_close(h) }
+            return none
+        }
+        self.count += 1
+        self.asked[self.count] := {h: h, server: server, stream: stream, got: to_bytes([])}
+        return f"{self.count}"
+    }
+
+    proc ask_apart(h, host, data) {
+        try {
+            alloc c := tcp_connect(host, self.server_port, STREAM_MS)
+            write_all(c, to_bytes([length(data) >> 8, length(data) & 255]) + data)
+            alloc got := to_bytes([])
+            alloc until := clock_ms() + STREAM_MS
+            loop length(got) < 2 or length(got) < 2 + (got[0] << 8 | got[1]) {
+                if length(tcp_poll([c], [], max_of(until - clock_ms(), 0))[0]) == 0 { exit(1) }
+                alloc more := tcp_read(c, LARGEST)
+                if length(more) == 0 { exit(1) }
+                got := got + more
+            }
+            write_all(h, got[2:2 + (got[0] << 8 | got[1])])
+        } except { }
+        exit(0)
+    }
+
+    proc forget(token) {
+        if has_key(self.asked, token) {
+            tcp_close(self.asked[token].h)
+            dict_delete(self.asked, token)
+        }
+        return none
+    }
+
+    # Something has come for a question.
+    proc take(token) {
+        alloc a := self.asked[token]
+        if a.stream {
+            alloc more := tcp_read(a.h, LARGEST)
+            a.got := a.got + more
+            if length(more) == 0 { self.s.from_server(token, length(a.got) > 0 ? a.got : none) }
+            return none
+        }
+        alloc got := udp_recv(a.h, 0)
+        # Only from the server that was asked.
+        if got != none and got[2] == self.server_port and address.read(got[1]) == a.server { self.s.from_server(token, got[0]) }
+        return none
+    }
+
+    # --- all on the network ---------------------------------------------------------
+
+    # Enters the groups. Without a network that does not work, so again later.
+    proc enter() {
+        if self.now() - self.tried < AGAIN { return none }
+        self.tried := self.now()
+        for family in dict_keys(GROUPS) {
+            if self.groups[family] == none {
+                try {
+                    self.groups[family] := udp_open(GROUPS[family], self.port)
+                } except { }
+            }
+        }
+        return none
+    }
+    proc leave(family) {
+        if self.groups[family] != none { tcp_close(self.groups[family]) }
+        self.groups[family] := none
+        return none
+    }
+
+    proc group(data, family) {
+        for f, h in self.groups {
+            if h != none and (family == "" or family == f) {
+                try {
+                    udp_send(h, data, GROUPS[f], self.port)
+                } except { }
+            }
+        }
+        return none
+    }
+
+    proc send(data, host, port) {
+        alloc h := self.groups[":" in host ? "6" : "4"]
+        try {
+            if h != none { udp_send(h, data, host, port == PORT ? self.port : port) }
+        } except { }
+        return none
+    }
+
+    # --- this computer --------------------------------------------------------------
+
+    proc text_of(path) {
+        try {
+            return read_file(self.root + path)
+        } except { }
+        return ""
+    }
+
+    # An address that is still being looked at, or that somebody else has, is
+    # none yet.
+    proc network() {
+        alloc out := {servers: [], addresses: []}
+        for line in str.split(self.text_of("/proc/net/status"), "\n") {
+            alloc words := str.split(str.trim(line), " ")
+            if length(words) == 2 {
+                if words[0] == "dns" or words[0] == "dns6" {
+                    alloc b := address.read(words[1])
+                    if b != none { append(out.servers, b) }
+                } elif words[0] == "address" or words[0] == "address6" {
+                    alloc parts := str.split(words[1], "/")
+                    alloc b := address.read(parts[0])
+                    if b != none and length(parts) == 2 { append(out.addresses, {address: b, bits: int(parts[1])}) }
+                }
+            }
+        }
+        return out
+    }
+
+    proc hosts() {
+        alloc out := {}
+        for line in str.split(self.text_of("/etc/hosts"), "\n") {
+            alloc at := str_find(line, "#")
+            alloc words := [x for x in str.split(str.replace_all(str.trim(at >= 0 ? line[:at] : line), "\t", " "), " ") if x != ""]
+            alloc b := length(words) > 1 ? address.read(words[0]) : none
+            if b != none {
+                for name in words[1:] {
+                    alloc key := str.to_lower(name)
+                    if not has_key(out, key) { out[key] := [] }
+                    append(out[key], b)
+                }
+            }
+        }
+        return out
+    }
+
+    proc host() {
+        alloc name := str.trim(self.text_of("/proc/sys/kernel/hostname"))
+        return name == "" ? "localhost" : name
+    }
+
+    # /etc/names.toml. With a mistake in it others do not see this computer.
+    proc visible() {
+        if not file_exists(self.root + "/etc/names.toml") { return true }
+        try {
+            alloc t := toml.parse(self.text_of("/etc/names.toml"))
+            for key in t {
+                if key != "visible" { raise(f"there is no setting {key}") }
+            }
+            if not has_key(t, "visible") { return true }
+            if type_of(t.visible) == 1 { return t.visible }
+            raise("visible has to be true or false")
+        } except e {
+            alloc at := str_find(e, ": ")
+            self.complain("/etc/names.toml: " + (at >= 0 ? e[at + 2:] : e))
+        }
+        return false
+    }
+
+    # --- what it leaves behind ------------------------------------------------------
+
+    # init puts the time in front.
+    proc say(text) {
+        file_write(self.log, text + "\n")
+        return none
+    }
+    # Once, not every few seconds.
+    proc complain(text) {
+        if text != self.trouble { self.say(text) }
+        self.trouble := text
+        return none
+    }
+
+    # For the command, and for the settings of the desktop. A reader sees the old
+    # file or the new one, never half of one.
+    proc show() {
+        if self.s == none { return none }
+        alloc path := self.root + "/run/names/status.json"
+        try {
+            alloc h := file_open(path + ".new", "w")
+            file_write(h, json.stringify(self.s.status()) + "\n")
+            file_close(h)
+            file_rename(path + ".new", path)
+        } except e {
+            self.complain(f"{path} cannot be written: {e}")
+        }
+        return none
+    }
+}
+
+proc max_of(a, b) { return a > b ? a : b }
+
+proc write_all(h, data) {
+    alloc at := 0
+    loop at < length(data) { at += tcp_write(h, data, at) }
+    return none
+}
+
+# Does the work until its input ends.
+proc run(world, make) {
+    signal_action("CHLD", "ignore")
+    world.enter()
+    alloc s := make(world)
+    world.s := s
+    world.show()
+    alloc input := file_open("/dev/stdin", "rb")
+    alloc box := {data: to_bytes([])}
+    loop true {
+        alloc wait := 0
+        try {
+            wait := s.turn() - world.now()
+        } except e {
+            world.complain(f"a mistake in the program: {e}")
+            wait := 1000
+        }
+        if world.groups["4"] == none or world.groups["6"] == none { world.enter() }
+        alloc from := {}
+        alloc all := [input]
+        for family, h in world.groups {
+            if h != none { append(all, h) }
+        }
+        for token, a in world.asked { append(all, a.h) }
+        alloc ready := tcp_poll(all, [], wait > 0 ? wait : 0)[0]
+        for h in ready {
+            try {
+                if h == input {
+                    alloc more := tcp_read(input, LARGEST)
+                    if length(more) == 0 {
+                        s.leave()
+                        return none
+                    }
+                    box.data := box.data + more
+                    for f in frames(box) { one(world, f) }
+                } else {
+                    some(world, h)
+                }
+            } except e {
+                # Whatever comes from outside must not end it for all programs.
+                world.complain(f"a mistake in the program: {e}")
+            }
+        }
+    }
+}
+
+# A question of a program. It gets an answer whatever happens.
+proc one(world, f) {
+    try {
+        world.s.from_program({number: f.number, stream: f.stream}, f.data)
+    } except e {
+        world.complain(f"a mistake in the program: {e}")
+        world.reply(f, to_bytes([]))
+    }
+    return none
+}
+
+proc some(world, h) {
+    for family, g in world.groups {
+        if g == h {
+            alloc got := none
+            try {
+                got := udp_recv(h, 0)
+            } except {
+                world.leave(family)
+                return none
+            }
+            if got != none { world.s.from_group(got[0], got[1], got[2] == world.port ? PORT : got[2], family) }
+            return none
+        }
+    }
+    for token, a in world.asked {
+        if a.h == h { return world.take(token) }
+    }
+    return none
+}

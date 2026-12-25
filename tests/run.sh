@@ -69,6 +69,7 @@ BESIDE=(
     os-install
     os-self
     os-net
+    names
     web
     scripts
     docs

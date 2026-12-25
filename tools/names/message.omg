@@ -1,0 +1,375 @@
+;;;omg
+
+# tools/names/message.omg
+#
+# The messages that name servers and programs send each other (RFC 1035), and
+# computers on one network without a server (multicast DNS, RFC 6762).
+#
+# A name is a text such as "www.example.com", without a dot at the end; the name
+# of the root is "". In a part of a name can be anything: a dot in it is written
+# "\.", and what is not text "\ddd".
+#
+# A record is a dict:
+#   name, kind, ttl    ttl in seconds
+#   only               (multicast) there are no others with this name and kind
+#   data               bytes. Names in it are written out, not shortened
+
+import "../lib/utf8.omg" as utf8
+import "std/str" as str
+
+alloc A := 1                            # an IPv4 address
+alloc NS := 2
+alloc CNAME := 5                        # another name for the same
+alloc SOA := 6
+alloc PTR := 12
+alloc MX := 15
+alloc TXT := 16
+alloc AAAA := 28                        # an IPv6 address
+alloc SRV := 33
+alloc DNAME := 39
+alloc OPT := 41
+alloc NSEC := 47                        # which kinds there are for a name
+alloc ANY := 255
+alloc KINDS := {
+    A: A, NS: NS, CNAME: CNAME, SOA: SOA, PTR: PTR, MX: MX, TXT: TXT, AAAA: AAAA, SRV: SRV, ANY: ANY
+}
+
+alloc HEAD := 12
+alloc LONGEST := 255                    # a name, as bytes
+alloc PART := 63
+alloc JUMPS := 128                      # in one name
+
+# Flags
+alloc ANSWER := 0x8000
+alloc SURE := 0x0400                    # from the one whose names they are
+alloc CUT := 0x0200                     # there was no room for all of it
+alloc ASK_OTHERS := 0x0100
+alloc OTHERS := 0x0080                  # this server asks others
+
+# How it went, the last four bits of the flags
+alloc FINE := 0
+alloc MALFORMED := 1
+alloc FAILED := 2
+alloc NO_SUCH := 3
+alloc UNKNOWN := 4
+alloc REFUSED := 5
+alloc TOO_NEW := 16                     # a kind of OPT that nobody knows yet
+
+# --- names --------------------------------------------------------------------------
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+# One part of a name as text. No terminal obeys what is in it: the characters that
+# could make one do something are written as numbers.
+proc part_text(bytes) {
+    alloc plain := string_bytes(utf8.clean(bytes)) == bytes
+    alloc out := []
+    for i, c in bytes {
+        alloc order := c == 0xC2 and i + 1 < length(bytes) and bytes[i + 1] < 0xA0 or i > 0 and bytes[i - 1] == 0xC2 and c < 0xA0
+        if c == 46 or c == 92 {
+            append(out, 92)
+            append(out, c)
+        } elif c < 32 or c == 127 or (c > 127 and (order or not plain)) {
+            append(out, 92)
+            append(out, 48 + c // 100)
+            append(out, 48 + c // 10 % 10)
+            append(out, 48 + c % 10)
+        } else {
+            append(out, c)
+        }
+    }
+    return bytes_to_string(out)
+}
+
+# The parts of a name, each as bytes; none when it cannot be a name.
+proc parts(name) {
+    alloc s := string_bytes(name)
+    alloc out := []
+    if length(s) == 0 { return out }
+    alloc part := to_bytes([])
+    alloc total := 1
+    alloc i := 0
+    loop i <= length(s) {
+        if i == length(s) or s[i] == 46 {
+            if length(part) == 0 or length(part) > PART { return none }
+            total += length(part) + 1
+            append(out, part)
+            part := to_bytes([])
+            i += 1
+        } elif s[i] == 92 {
+            if i + 1 >= length(s) { return none }
+            if not is_digit(s[i + 1]) {
+                append(part, s[i + 1])
+                i += 2
+            } else {
+                if i + 3 >= length(s) or not is_digit(s[i + 2]) or not is_digit(s[i + 3]) { return none }
+                alloc c := (s[i + 1] - 48) * 100 + (s[i + 2] - 48) * 10 + s[i + 3] - 48
+                if c > 255 { return none }
+                append(part, c)
+                i += 4
+            }
+        } else {
+            append(part, s[i])
+            i += 1
+        }
+    }
+    return total <= LONGEST ? out : none
+}
+
+# Two names are the same when they are in small letters (a to z only).
+proc low(name) {
+    alloc s := string_bytes(name)
+    alloc changed := false
+    for i, c in s {
+        if c >= 65 and c <= 90 {
+            s[i] := c + 32
+            changed := true
+        }
+    }
+    return changed ? bytes_to_string(s) : name
+}
+
+# Whether `name` is `end`, or below it.
+proc is_below(name, end) {
+    alloc a := low(name)
+    return a == end or str.ends_with(a, "." + end)
+}
+
+# --- reading ------------------------------------------------------------------------
+
+proc half(data, at) { return data[at] << 8 | data[at + 1] }
+proc word(data, at) { return half(data, at) << 16 | half(data, at + 2) }
+
+# The name at `at`: [name, where it ends]. A name can go on at an earlier place.
+# Raises when it makes no sense.
+proc name_at(data, at) {
+    alloc out := []
+    alloc end := -1
+    alloc total := 1
+    alloc before := at
+    alloc jumps := 0
+    loop data[at] != 0 {
+        alloc n := data[at]
+        if n >= 0xC0 {
+            if end < 0 { end := at + 2 }
+            at := (n & 0x3F) << 8 | data[at + 1]
+            # Always further to the front, or it would never end.
+            if at >= before or at < HEAD { raise("a name that goes round in a circle") }
+            # Nor may one short message keep us busy.
+            jumps += 1
+            if jumps > JUMPS { raise("a name in too many pieces") }
+            before := at
+        } else {
+            if n > PART { raise("a part of a name that is too long") }
+            total += n + 1
+            if total > LONGEST or at + 1 + n >= length(data) { raise("a name that is too long") }
+            append(out, part_text(data[at + 1:at + 1 + n]))
+            at += n + 1
+        }
+    }
+    return [list_join(out, "."), end < 0 ? at + 1 : end]
+}
+
+# The names in the data of a record are shortened in some kinds, and say nothing
+# without the rest of the message. The same data with them written out.
+proc whole_data(data, at, size, kind) {
+    alloc head := 0
+    alloc names := 0
+    if kind == NS or kind == CNAME or kind == PTR or kind == DNAME or kind == NSEC { names := 1 }
+    if kind == MX {
+        head := 2
+        names := 1
+    }
+    if kind == SRV {
+        head := 6
+        names := 1
+    }
+    if kind == SOA { names := 2 }
+    if names == 0 { return data[at:at + size] }
+    alloc out := data[at:at + head]
+    alloc i := at + head
+    loop names > 0 {
+        alloc [name, next] := name_at(data, i)
+        put_name(out, name, none)
+        i := next
+        names -= 1
+    }
+    if i > at + size { raise("a record that is longer than it says") }
+    return out + data[i:at + size]
+}
+
+# A message, or none when it makes no sense:
+#   id, flags, code
+#   questions          [{name, kind, alone}], alone: the answer goes only to who asks
+#   answers, owners, more    records
+proc read(data) {
+    try {
+        return read_all(data)
+    } except { }
+    return none
+}
+
+proc read_all(data) {
+    alloc flags := half(data, 2)
+    alloc out := {id: half(data, 0), flags: flags, code: flags & 15, questions: [], answers: [], owners: [], more: []}
+    alloc at := HEAD
+    for i in 0..half(data, 4) {
+        alloc [name, next] := name_at(data, at)
+        alloc class_ := half(data, next + 2)
+        if (class_ & 0x7FFF) != 1 and (class_ & 0x7FFF) != ANY { raise("not a question about the internet") }
+        append(out.questions, {name: name, kind: half(data, next), alone: class_ >= 0x8000})
+        at := next + 4
+    }
+    alloc lists := [out.answers, out.owners, out.more]
+    for k in 0..3 {
+        for i in 0..half(data, 6 + k * 2) {
+            alloc [name, next] := name_at(data, at)
+            alloc kind := half(data, next)
+            alloc size := half(data, next + 8)
+            if next + 10 + size > length(data) { raise("a record that is cut off") }
+            alloc r := {
+                name: name, kind: kind, ttl: word(data, next + 4), only: kind != OPT and half(data, next + 2) >= 0x8000,
+                data: whole_data(data, next + 10, size, kind)
+            }
+            # For how long is at most 31 bits; of OPT it is something else.
+            if r.ttl >= 0x80000000 and kind != OPT { r.ttl := 0 }
+            if kind == OPT or (half(data, next + 2) & 0x7FFF) == 1 { append(lists[k], r) }
+            if kind == OPT { r.room := half(data, next + 2) }
+            at := next + 10 + size
+        }
+    }
+    return out
+}
+
+# Where in a message the times stand for which its records are good, but that
+# of OPT, which is none. Raises when it makes no sense.
+proc times_in(data) {
+    alloc out := []
+    alloc at := HEAD
+    for i in 0..half(data, 4) { at := name_at(data, at)[1] + 4 }
+    for i in 0..half(data, 6) + half(data, 8) + half(data, 10) {
+        alloc next := name_at(data, at)[1]
+        if half(data, next) != OPT { append(out, next + 4) }
+        at := next + 10 + half(data, next + 8)
+        if at > length(data) { raise("a record that is cut off") }
+    }
+    return out
+}
+
+# --- writing ------------------------------------------------------------------------
+
+proc put_half(out, v) {
+    append(out, v >> 8 & 255)
+    append(out, v & 255)
+    return none
+}
+proc put_word(out, v) {
+    put_half(out, v >> 16)
+    put_half(out, v)
+    return none
+}
+proc set_half(out, at, v) {
+    out[at] := v >> 8 & 255
+    out[at + 1] := v & 255
+    return none
+}
+proc set_word(out, at, v) {
+    set_half(out, at, v >> 16)
+    set_half(out, at + 2, v)
+    return none
+}
+
+# `seen` is where which name begins already, so that it can be shortened; none:
+# write it out.
+proc put_name(out, name, seen) {
+    alloc all := parts(name)
+    if all == none { raise(f"{name} is not a name") }
+    for i, part in all {
+        if seen != none {
+            alloc rest := ""
+            for p in all[i:] { rest := rest + "." + part_text(p) }
+            rest := low(rest)
+            if has_key(seen, rest) {
+                put_half(out, 0xC000 | seen[rest])
+                return none
+            }
+            if length(out) < 0x3FFF { seen[rest] := length(out) }
+        }
+        append(out, length(part))
+        for c in part { append(out, c) }
+    }
+    append(out, 0)
+    return none
+}
+
+proc put_record(out, r, seen) {
+    put_name(out, r.name, seen)
+    put_half(out, r.kind)
+    put_half(out, r.kind == OPT ? r.room : (r.only ? 0x8001 : 1))
+    put_word(out, r.ttl)
+    put_half(out, length(r.data))
+    for c in r.data { append(out, c) }
+    return none
+}
+
+# The bytes of a message. All but `flags` can be left out.
+proc write(m) {
+    alloc out := to_bytes([])
+    alloc lists := []
+    put_half(out, has_key(m, "id") ? m.id : 0)
+    put_half(out, m.flags)
+    for key in ["questions", "answers", "owners", "more"] {
+        append(lists, has_key(m, key) ? m[key] : [])
+        put_half(out, length(lists[length(lists) - 1]))
+    }
+    alloc seen := {}
+    for q in lists[0] {
+        put_name(out, q.name, seen)
+        put_half(out, q.kind)
+        put_half(out, has_key(q, "alone") and q.alone ? 0x8001 : 1)
+    }
+    for k in 1..4 {
+        for r in lists[k] { put_record(out, r, seen) }
+    }
+    return out
+}
+
+proc record(name, kind, ttl, data) {
+    return {name: name, kind: kind, ttl: ttl, only: false, data: to_bytes(data)}
+}
+# The data of a record that is a name.
+proc name_data(name) {
+    alloc out := to_bytes([])
+    put_name(out, name, none)
+    return out
+}
+proc name_in(r) { return name_at(bytes_repeat(0, HEAD) + r.data, HEAD + (r.kind == SRV ? 6 : (r.kind == MX ? 2 : 0)))[0] }
+
+# "There are only these kinds for the name", for multicast: NSEC with one block.
+proc kinds_data(name, kinds) {
+    alloc out := name_data(name)
+    alloc bits := bytes_repeat(0, 32)
+    alloc most := 0
+    for k in kinds {
+        if k < 256 {
+            bits[k // 8] := bits[k // 8] | 0x80 >> k % 8
+            if k // 8 + 1 > most { most := k // 8 + 1 }
+        }
+    }
+    append(out, 0)
+    append(out, most)
+    return out + bits[:most]
+}
+# Whether such a record says that there is this kind.
+proc has_kind(r, kind) {
+    alloc at := name_at(bytes_repeat(0, HEAD) + r.data, HEAD)[1] - HEAD
+    loop at + 2 <= length(r.data) {
+        alloc size := r.data[at + 1]
+        if r.data[at] == kind // 256 {
+            alloc i := kind % 256 // 8
+            return i < size and at + 2 + i < length(r.data) and (r.data[at + 2 + i] & 0x80 >> kind % 8) != 0
+        }
+        at += 2 + size
+    }
+    return false
+}
