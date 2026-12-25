@@ -208,6 +208,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, giving up when it is silent, and being pulled out |
 | [`tools/os/kernel/usb_net.omg`](kernel/usb_net.omg) | Network adapters on USB and phones that share their connection: which standard one follows (ECM, NCM or RNDIS), its transfers, news about its cable, and putting right what went wrong |
 | [`tools/os/kernel/usb_rndis.omg`](kernel/usb_rndis.omg) | The messages of RNDIS, which phones want to be set up with |
+| [`tools/os/kernel/kinds.omg`](kernel/kinds.omg) | The kinds of filesystems: for each a table of the procs that open, name, read and change files on such a volume, which the rest of the kernel calls |
 | [`tools/os/kernel/writes.omg`](kernel/writes.omg) | Writing to disks in the background: a queue for each disk and the task `sys/writer` that empties it, in an order that keeps every state of the files whole |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
 | [`tools/os/kernel/checksum.omg`](kernel/checksum.omg) | CRC-32C, with the processor's instruction for it where there is one, and the hash of names |

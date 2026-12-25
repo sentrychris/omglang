@@ -1,0 +1,207 @@
+# tools/os/kernel/kinds.omg
+#
+# The kinds of filesystems (raw-mode x86-64). V_KIND of a volume is the address of a table
+# with the procs of its kind, and fs.omg, files.omg and mount.omg call those: what they do
+# is the same for all kinds. A new kind is one more table, made in kinds_init.
+#
+# All of these are called with the lock of the filesystem. `idx` is the number of a file or
+# directory on the volume, and 0 is the topmost directory. `e` is an entry: what is known
+# about one of them. In every kind it begins with E_KIND, E_MODE, E_SIZE and E_MTIME, and
+# is good only as long as the lock is held. Procs return 0 or an error if nothing else is
+# said, and do not change anything when they fail.
+
+alloc Kind := __layout({
+    title: 8,                   # as /proc/mounts calls it, with a blank in front
+    magic: 8,                   # and statfs
+    any_case: 8,                # "a" finds "A"
+    whole: 8,                   # its entries are Ent of fsents.omg: with blocks and all times
+    special: 8,                 # the name of a socket can be in it
+    fills: 8,                   # a file gets longer only by writing the zeros
+    label: 8,                   # the field of the volume with the name that somebody gave it
+    unclean: 8,                 # and the one that says that it was not taken out last time
+
+    # Names and entries.
+    ent: 8,                     # (v, idx): the entry, or 0 and why in ent_error
+    look: 8,                    # (v, idx): before a directory is looked at
+    child: 8,                   # (v, dir, name, len): its number or an error. found_place is the
+                                # place of the name, where a file can have several
+    next: 8,                    # (v, dir, place): the name after that place, 0 for the first. 1, or 0
+                                # at the end, or an error. In found_text, found_len, found_file (its
+                                # number and 1), found_type (DIRENT_*), found_place. Places are above 0
+                                # and less than 1 << 59, and stay good when names come and go
+    empty: 8,                   # (v, dir): whether there is nothing in it
+    up: 8,                      # (v, e): the directory that it is in
+    name: 8,                    # (v, e): its name, or one of them
+    owner: 8,                   # (v, e): user and group, as owner_pack makes them
+    links: 8,                   # (v, e): how many names
+    holders: 8,                 # (v, e): how many are in this directory
+    hold: 8,                    # (v, e, n): it is n now
+
+    # Changes. They are together one change until `commit`, if they do not commit themselves.
+    commit: 8,                  # (v)
+    create: 8,                  # (v, dir, name, len, kind, mode): its number. It belongs to
+                                # fs_new_owner of the directory
+    unmake: 8,                  # (v, idx): what was just made and not committed goes again
+    remove: 8,                  # (v, idx, dir, place)
+    rename: 8,                  # (v, idx, m): m is a Renaming
+    link: 8,                    # (v, idx, dir, name, len), or 0 if there are no hard links
+    set_link: 8,                # (v, idx, target, len), or 0 if there are no symbolic ones
+    set_mode: 8, set_owner: 8,  # (v, idx, mode), (v, idx, uid, gid)
+    set_mtime: 8,               # (v, idx, when)
+
+    # Files. `f` is an object of files.omg. If `read` is 0, their contents are in the pages
+    # of files.omg, which then does the next three itself as well.
+    find: 8,                    # (v, idx): the object of an open file, or 0
+    open: 8,                    # (v, idx): the same with one more user, opened if it was not
+    put: 8,                     # (f, r): the last user has gone, and saving it came to r
+    most: 8,                    # (v): how long a file can be
+    read: 8, write: 8,          # (f, pos, space, addr, n, how): as of_move
+    truncate: 8,                # (f, len)
+    sync: 8,                    # (f)
+    revert: 8,                  # (f): what was written since then is forgotten
+    grow: 8, written: 8,        # (f, len), (f): for `fills`, how far it has got
+    round: 8,                   # (v, when): a time as the disk can have it, or 0 if all can be
+
+    # The volume.
+    space: 8,                   # (v, out): see fs_space
+    held: 8,                    # (v): whether somebody is in one of the directories
+    settle: 8,                  # (v): everything goes to the disk
+    tick: 8,                    # (v): the same if it is time, about twice a second
+    lost: 8,                    # (v): something that was written did not get to the disk
+    stop: 8,                    # (v): somebody was ended in the middle of a change
+    close: 8                    # (v): give all of its memory back
+})
+
+# What gets which name. The names are `len` bytes at `name` in directory `new_dir`, and the
+# one at `place` in `dir`, which goes.
+alloc Renaming := __layout({
+    dir: 8, place: 8,
+    new_dir: 8, name: 8, len: 8,
+    there: 8, there_place: 8                # what had the new name until now, or is negative
+})
+
+# What has a name in a directory, for getdents and on the disk.
+alloc DIRENT_DEVICE    := 2
+alloc DIRENT_DIR       := 4
+alloc DIRENT_BLOCK     := 6
+alloc DIRENT_FILE      := 8
+alloc DIRENT_LINK      := 10
+alloc DIRENT_SOCKET    := 12
+
+alloc renaming         := 0               # room for the one that is going on
+
+alloc kind_omgfs       := 0
+alloc kind_fat         := 0
+alloc kind_exfat       := 0
+
+proc kind_of(v) { return __peek64(v + V_KIND) }
+
+# Whether files of this volume are in the pages of files.omg. Then programs can share them.
+proc kind_has_pages(v) { return Kind(kind_of(v)).read == 0 }
+
+proc kinds_nothing(a) { return 0 }
+proc kinds_nothing2(a, b) { return 0 }
+proc kinds_one(a, b) { return 1 }
+
+proc kinds_init() {
+    if kind_omgfs != 0 {
+        return 1
+    }
+    renaming := kcalloc(__sizeof(Renaming))
+    alloc k := Kind(kcalloc(3 * __sizeof(Kind)))
+    if k == 0 or renaming == 0 {
+        return 0
+    }
+    k.title := omg_cstr(" omgfs")
+    k.magic := 0x02474D4F                       # "OMG", 2
+    k.whole := 1
+    k.special := 1
+    k.ent := ent_get
+    k.look := kinds_nothing2
+    k.child := ent_child
+    k.next := ents_next
+    k.empty := ents_none
+    k.up := ent_up
+    k.name := ent_name
+    k.owner := ent_owner_in
+    k.links := ent_links
+    k.holders := ent_holders
+    k.hold := ent_hold
+    k.commit := fs_commit
+    k.create := ent_make
+    k.unmake := ent_unmake
+    k.remove := ent_remove
+    k.rename := ent_renamed
+    k.link := ent_link
+    k.set_link := ent_set_link
+    k.set_mode := ent_set_mode
+    k.set_owner := ent_set_owner
+    k.set_mtime := ent_set_mtime
+    k.find := of_find_known
+    k.open := of_open_known
+    k.put := of_put_known
+    k.most := of_most
+    k.space := fs_space_tree
+    k.held := ents_held
+    k.settle := fs_settle
+    k.tick := fs_settle_old
+    k.lost := fs_not_taken
+    k.stop := kinds_nothing
+    k.close := fs_close_tree
+    kind_omgfs := k
+
+    k := Kind(k + __sizeof(Kind))
+    k.title := omg_cstr(" vfat")
+    k.magic := 0x4D44
+    k.any_case := 1
+    k.fills := 1
+    k.label := FV_LABEL
+    k.unclean := FV_UNCLEAN
+    k.ent := fat_ent_there
+    k.look := fat_load_dir
+    k.child := fat_child
+    k.next := fat_next
+    k.empty := fat_dir_empty
+    k.up := fat_up
+    k.name := fat_name_of
+    k.owner := fat_owner
+    k.links := kinds_one
+    k.holders := fat_holders
+    k.hold := fat_hold
+    k.commit := fat_commit
+    k.create := fat_make
+    k.unmake := fat_unmake
+    k.remove := fat_delete
+    k.rename := fat_rename_over
+    k.set_mode := fat_chmod
+    k.set_owner := fat_set_owner
+    k.set_mtime := fat_set_mtime
+    k.find := fat_find_file
+    k.open := fat_get_file
+    k.put := fat_put
+    k.most := fat_file_max
+    k.read := fat_read_file
+    k.write := fat_write_file
+    k.truncate := fat_truncate
+    k.sync := fat_sync
+    k.revert := fat_revert
+    k.grow := fat_grow
+    k.written := fat_written
+    k.round := fat_round_time
+    k.space := fat_space
+    k.held := fat_held
+    k.settle := fat_rest
+    k.tick := fat_tick
+    k.lost := fat_lost
+    k.stop := fat_stop
+    k.close := fat_close_volume
+    kind_fat := k
+
+    __memcpy(k + __sizeof(Kind), k, __sizeof(Kind))
+    k := Kind(k + __sizeof(Kind))
+    k.title := omg_cstr(" exfat")
+    k.magic := 0x2011BAB0
+    k.fills := 0
+    kind_exfat := k
+    return 1
+}
