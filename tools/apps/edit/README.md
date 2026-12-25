@@ -45,6 +45,7 @@ again. If there are changes here too, it asks which to keep.
 | Ctrl+Z, Ctrl+Y | undo, redo |
 | Tab, Shift+Tab | indent and unindent the lines that are selected |
 | Ctrl+/ | make them comments, or not |
+| Ctrl+P | [print](../../print/README.md) it as it is now, saved or not |
 | Ctrl+D, Ctrl+Shift+K | double the line, delete it |
 | Alt+Up, Alt+Down | move it |
 | Ctrl+B | go to the other bracket |
@@ -90,8 +91,7 @@ and strings runs as it should.
 
 ## Not there yet
 
-Finding in many files, completing words, several views of one text, and
-printing.
+Finding in many files, completing words, and several views of one text.
 
 ## Files
 
