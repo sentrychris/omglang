@@ -19,6 +19,7 @@ once, other programs when they are started the next time.
 | File | What it is |
 | ---- | ---------- |
 | `say.omg` | looks up texts, and writes numbers, dates and times |
+| `order.omg` | sorts texts as a dictionary does, and finds them without accents |
 | `keys.omg` | what keys are called: Ctrl+Shift+Left is Strg+Umschalt+Links |
 | `collect.omg` | finds the texts in the programs, for those who translate |
 | `make_formats.omg` | makes `data/CODE.txt` from Unicode's CLDR |
@@ -62,6 +63,19 @@ say.sentence(why)                                 # capital in front, full stop 
   them away, for the name of a file.
 - Say left and right only for places on the screen. In the code of a
   widget x grows in the direction of reading ([the toolkit](../ui/README.md#from-right-to-left)).
+
+Names are found and sorted with `order.omg`, never with `str.to_lower` and
+`<`, which know A to Z only. The lists, tables and menus of the toolkit do so
+by themselves.
+
+```omg
+import "../../lang/order.omg" as order
+
+order.plain("Éditeur")                            # "editeur": what to look in, and for
+order.starts(name, typed)
+order.sorted_by(files, proc(f) { return f.name }) # "Page 9" before "Page 10"
+order.key(a) < order.key(b)
+```
 
 `collect.omg` finds a text where it stands as it is, as the argument of one
 of those procs or of the toolkit. For a text that is looked up later, a
@@ -115,10 +129,13 @@ msgstr[1] "{n} Dateien in {1}"
 
 1. Its code and its name in `LANGUAGES` of `say.omg`, in `FROM_RIGHT` if it
    is one, and in `FORMS` and `form_of` if it does not have two forms, one
-   of them for 1. `raised` has to know its small letters.
+   of them for 1. `raised` has to know its small letters. Letters that have
+   a place of their own in its alphabet go into `OWN` of `order.omg`, and the
+   language into `FIRST` if it is not written with A to Z.
 2. `make_formats.omg` for dates and numbers; the top of the file says how.
 3. `collect.omg` writes the `.po` file with nothing in it. Translate.
-4. Its code in `tests/lang/expected.js`, and make `expected.txt` with it.
+4. Its code in `tests/lang/expected.js`, and make `expected.txt` with it. This
+   compares plurals, dates and the order of words with those of node.
 5. Look at the programs. Is a [font](../draw/README.md#every-language) there
    for the letters?
 
@@ -135,5 +152,8 @@ msgstr[1] "{n} Dateien in {1}"
   not run from right to left, but the rest of its window does.
 - Digits are 0 to 9 everywhere, also in Arabic and Hindi, and the calendar
   is the Gregorian one.
-- Lists are in the order of the letters' numbers in Unicode, with
-  capitals and small ones together, and not in that of a dictionary.
+- Chinese characters are sorted by their numbers in Unicode and not by how
+  they are spoken, in Japanese as well. So are signs, and the letters of
+  alphabets that are not the one of the language.
+- Finding in the text editor, the logs and the list of programs that run
+  leaves out capitals but not accents.

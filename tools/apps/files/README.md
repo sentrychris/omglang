@@ -97,7 +97,7 @@ another desktop. On Windows they stay inside the window.
 ## Searching
 
 It looks for names in the folder that is shown and in all below it. All
-words must be in the name, in any order, and capitals do not matter.
+words must be in the name, in any order, and capitals and accents do not matter.
 With `*` or `?` in it, a word is the pattern of a whole name: `*.txt`.
 "Search in the files too", in the View menu, finds texts by what is in
 them.
