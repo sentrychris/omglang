@@ -35,6 +35,7 @@ say "ejected, and $(grep -c ' /media/' /proc/mounts) with $(grep -c crypt /proc/
 # Whoever comes next has to say the password again, also when something still uses a file.
 exec 3< /media/LOCKED/ada.txt
 umount /media/LOCKED 2> /dev/null || say "in use"
+printf 'open sesame\nclose sesame\nclose sesame\n' | omg-sticks password sdb1 | grep -q 'is changed' && say "another password"
 until grep -q 'ada has logged out' /var/log/desktop.log; do sleep 0.2; done
 while grep -q crypt /proc/crypt; do sleep 0.2; done
 say "closed, and $(grep -c ' /media/' /proc/mounts) left"

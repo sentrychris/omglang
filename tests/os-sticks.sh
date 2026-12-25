@@ -115,9 +115,10 @@ osk_steps() {
     osk_check "sticks: written" "takes files" || return
     osk_keys ret
     sleep 1
-    osk_keys tab tab tab spc
+    osk_keys tab tab tab tab spc
     osk_check "sticks: ejected, and 1 with 1 left" "she ejects it" || return
     osk_check "sticks: in use" "a program has a file of the other one open" || return
+    osk_check "sticks: another password" "which gets another password all the same" || return
     osk_keys ret
     sleep 1
     osk_keys meta_l
@@ -136,7 +137,7 @@ osk_open() {
         "$(printf '%s' "$2" | cryptsetup open --test-passphrase --key-file - "$OSK_W/part" 2>&1; echo "${PIPESTATUS[1]}")"
     "$OSK_W/sticks_test" plain "$OSK_W/$1" "$2" "$OSK_W/plain"
 }
-osk_open locked.img "open sesame"
+osk_open locked.img "close sesame"
 assert_contains "locked.img: fsck.fat finds nothing wrong" "2 files, " "$(fsck.fat -n "$OSK_W/plain" 2>&1)"
 assert_eq "locked.img: nor anything unusual" "0" "$(fsck.fat -n "$OSK_W/plain" > /dev/null 2>&1; echo $?)"
 assert_eq "locked.img: what Ada wrote is in there" "LOCKED: from Ada" \

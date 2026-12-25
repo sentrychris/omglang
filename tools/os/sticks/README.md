@@ -1,6 +1,6 @@
 # USB sticks
 
-`omg-sticks` opens encrypted USB sticks, lets go of them so that they can be pulled out, and makes new ones. In the desktop the [window for USB sticks](../../apps/sticks/README.md) does the same with the mouse, and the file manager has "Eject".
+`omg-sticks` opens encrypted USB sticks, changes their passwords, lets go of them so that they can be pulled out, and makes new ones. In the desktop the [window for USB sticks](../../apps/sticks/README.md) does the same with the mouse, and the file manager has "Eject".
 
 It has been tried in QEMU only, never with a real stick. What it makes was checked with `fsck.fat`, `fsck.exfat`, mtools and `cryptsetup` on Linux.
 
@@ -16,6 +16,8 @@ sdc  2 GB, Flash
 | ------- | ------------ |
 | `omg-sticks` | Says which sticks there are and what is on them |
 | `omg-sticks open sdc1` | Asks for the password and opens it. Its files are in `/media` then |
+| `omg-sticks password sdc1` | Asks for the password that it has and for another one, which it has from then on. It does not matter whether it is open |
+| `omg-sticks password sdc1 --only` | No other password opens it any more than the one that is typed. There can be others when the stick was pulled out while its password was changed, or from Linux; `password` says so |
 | `omg-sticks eject sdb` | Writes everything and unmounts all of the stick. Not while a program uses its files |
 | `omg-sticks format sdb --name PHOTOS` | Erases it and makes one partition, after `erase sdb` has been typed |
 | `omg-sticks format sdb --as exfat` | The same with exFAT, or with `--as fat32`. Without that a stick above 32 GB gets exFAT and a smaller one FAT32 |
@@ -41,6 +43,8 @@ The smallest stick has 40 MB. With a password it is LUKS2 (type `83`) as on an [
 
 **Erasing does not remove the old files**, only what says where they are. Somebody with the right tools can find them, unless the stick was encrypted before.
 
+**A password that somebody else knows is not made harmless by changing it.** What it opened is written over, but the memory in a stick may put that somewhere else and keep the old piece, where somebody with the right tools finds it. Then only erasing the stick with a new password helps: that draws a new key.
+
 ## The parts
 
 | File | What it does |
@@ -56,5 +60,4 @@ Tests: `tests/run.sh sticks`, and `tests/run.sh os-sticks` in a whole machine.
 
 ## What is missing
 
-- Another password for a stick that has one. `cryptsetup luksChangeKey` on Linux does that.
 - Erasing the files as well.
