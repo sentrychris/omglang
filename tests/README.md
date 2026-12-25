@@ -25,8 +25,8 @@ Exit code is `0` on full success, `1` if anything failed, `2` if there
 is no `omg` that runs here.
 
 Suites run beside each other, as many as there are processors, and each
-prints its part when it is done. `conformance`, `parity` and `rebuild`
-run after the others. On four processors a full run takes about four
+prints its part when it is done. `conformance`, `fuzz`, `parity`,
+`bench` and `rebuild` run after the others. On four processors a full run takes about four
 minutes.
 
 After changing anything under `src/`, run `scripts/build.sh` first:
@@ -86,6 +86,7 @@ take its place:
 | `tests/bench.sh`       | The benchmark programs in `benchmarks/` build, run and give the right answers. It does not judge the times |
 | `tests/parity.sh`      | The compiler compiled vs interpreted (same bytecode for its own source); every example built vs interpreted, through C, and as JS |
 | `tests/rebuild.sh`     | The toolchain rebuilds itself, writes the same C for itself afterwards, and gives the same file, byte for byte, the second time. It replaces `bin/omg`, so it runs last and alone |
+| `tests/sanitize.sh`    | Not part of a plain `run.sh`; `tests/run.sh sanitize` runs it, and so does CI on Linux. The corpus, the examples and random programs through C with AddressSanitizer and UndefinedBehaviorSanitizer |
 | `tests/standalone.sh`  | Not part of `run.sh`. The toolchain with nothing else installed: self-rebuild, byte-identical second rebuild, the corpus interpreted and built, executables for the other system. CI runs it in a bare container and on a Windows machine with compilers taken off `PATH` |
 | `tests/smoke.sh`       | Not part of `run.sh` or CI. The frozen Rust runtime's own self-check, for use after building it by hand (see `rust/README.md`) |
 
