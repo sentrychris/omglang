@@ -11,6 +11,8 @@
 #   settings  that change while it runs
 #   follow    what the window server makes of them: frames, keys, pointer;
 #             and the window to change them with (tools/apps/settings)
+#   volume    the loudspeaker in the bar and the page of the settings, with
+#             the sound server tools/desktop/sound
 #   crash     the shell is killed and comes back
 #   leave     out of the desktop, with a window that does not close
 #
@@ -48,9 +50,16 @@ ds_run() {
     chmod +x "$at/session"
     [ -e "$DS/half.png" ] && cp "$DS/half.png" "$at/"
     sed -e "s|DIR|$at|g" -e "s|BIN|$DS/bin|g" "tests/desktop-shell/$1.script" > "$at/script"
-    HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere USER=ada TZ=UTC \
+    local sound=""
+    if [ "$1" = volume ]; then
+        "$DS/bin/soundd" --socket "$at/pulse" --out none > /dev/null 2>&1 &
+        sound=$!
+        echo "$sound" > "$at/pulse.pid"
+    fi
+    PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere USER=ada TZ=UTC \
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
+    [ -z "$sound" ] || kill "$sound" 2> /dev/null
     # the time is another one every time, and the shell can end after the server
     sed -E -e '/^DISPLAY=/d; /the window server is gone$/d' -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/' "$at/log" > "$DS/$1.out"
 }
@@ -85,6 +94,8 @@ else
         ds_build speak tests/desktop-shell/speak.omg &
         ds_build settings tools/apps/settings/settings.omg &
         ds_build many tests/desktop-shell/many.omg &
+        ds_build soundd tools/desktop/sound/soundd.omg &
+        ds_build tone tests/desktop-shell/tone.omg &
         wait)"
 
     # one program under three names, since a window says whose it is
@@ -96,7 +107,7 @@ else
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
-    for name in launcher bar messages settings follow crash leave; do ds_run $name & done
+    for name in launcher bar messages settings follow volume crash leave; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -105,6 +116,7 @@ else
         "$(cat tests/desktop-shell/spoken.expected)" "$(cat "$DS/messages/spoken")"
     ds_check settings "settings change while it runs"
     ds_check follow "frames, keyboard and pointer follow them too"
+    ds_check volume "the volume, for everything and for one program"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
     assert_eq "nothing is left behind" "" "$(find "$DS"/*/run -type s -o -name 'display-*')"
