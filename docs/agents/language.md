@@ -448,7 +448,8 @@ class Dog { proc speak(times: Int): String { return "woof" + times } }
   when it is given to the parameter, stored into the variable or
   returned, and so does falling off the end of a proc whose result cannot
   be `none`. A parameter or variable keeps its type for as long as it is
-  there, in nested procs too.
+  there, in nested procs too. A class in a type is looked up for each
+  value, so a wrong name there is an error whatever the value is.
 - Nothing is converted: an Int is no `Float`, and a Bool is no `Int`.
 - Only the outside is tested while the program runs. `[Int]` tests that
   it is a list; that its items are Ints is only looked at by `--check`.
@@ -581,9 +582,9 @@ emit shapes.area(3)
 - The path is relative to the importing file, and is resolved at
   compile time: the module's code is inlined into the program. A module
   body runs once however many times it is imported: where its first
-  import stands, or, if that is inside a proc, before the top-level
-  statement that has the proc.
-- A first import in an `if` or a loop at the top level runs the module
+  import stands, or, if that is inside a proc or a loop, before the
+  top-level statement that has the proc or the loop.
+- A first import in an `if` or a `try` at the top level runs the module
   only when it is reached, and an import further down does not run it
   then. Import what several places need at the top.
 - The alias is a frozen dict built at the import site: each top-level
