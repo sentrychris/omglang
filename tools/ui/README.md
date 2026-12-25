@@ -160,6 +160,7 @@ user is offered to end it.
 | Escape | closes the menu or the dialog |
 | F1 | the page about this program in the help |
 | Ctrl+C, X, V, A, Z, Y | in text, as everywhere |
+| Ctrl+. | in text: [emoji and other signs](../typing/README.md#using-them) by what they are called |
 
 ## A widget of your own
 

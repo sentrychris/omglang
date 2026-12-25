@@ -21,6 +21,7 @@ with a number for each text, and makes no sound.
 | `terminal` | what is typed, what programs write, and selecting with the keys |
 | `web` | `page.html` in the browser: links, fields, a message, finding text |
 | `settings` | the page for all of this in the settings |
+| `signs` | looking for an emoji by its name, and going over it in a text |
 | `edit` | a text in the [editor](../../tools/apps/edit/README.md) |
 | `files` | the [file manager](../../tools/apps/files/README.md): several rows, a new folder, a search |
 | `long` | reading on in a page of 14,000 lines |

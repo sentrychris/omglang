@@ -27,6 +27,7 @@ Every key goes to the program, except these:
 | --- | --- |
 | Ctrl+Shift+C, Ctrl+Shift+V | copy what is selected, paste |
 | Ctrl+Shift+A | select all of it |
+| Ctrl+. | emoji and other signs, [by what they are called](../../typing/README.md#using-them) |
 | Ctrl+Shift+M | select with the keys: the arrows, Home, End and Page Up move a mark, with Shift or after Space they select, Enter copies, Escape ends |
 | Ctrl+Shift+F | find; Enter looks further up, Shift+Enter down |
 | Shift+Page Up, Page Down, Home, End | look back at what has scrolled away |

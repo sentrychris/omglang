@@ -74,6 +74,7 @@ them the JavaScript engine.
 | Tab, Shift+Tab | To the next link, button or field, and back. It gets a ring and is scrolled into sight; behind the last one comes the address bar. A page that says which field is to begin with (`autofocus`, or `focus()` in a script) is heard. |
 | Enter, Space | Follow the link, press the button, tick the box, open the list. Arrows go through a list or a group of radio buttons, a letter to the next choice that begins with it. |
 | Ctrl+F | Find text on the page. Enter goes to the next place, Shift+Enter to the one before; after Escape, Tab goes on from what was found. |
+| Ctrl+. | In a field: emoji and other signs, [by what they are called](../tools/typing/README.md#using-them). |
 | Ctrl++, Ctrl+-, Ctrl+0 | Pages larger, smaller, as they were. Ctrl and the wheel do it too. |
 | Ctrl+N, Ctrl+Shift+N | [Another window](#windows), or a private one. |
 | Ctrl+D | Make a bookmark for the page, or remove it. The star beside the address does the same. |
@@ -222,7 +223,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `browser.omg` | 4,870 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `reach.omg` | 300 | A page without a mouse: the order of Tab, and where a text stands. |
 | `aloud.omg` | 310 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is. |
-| `compose.omg` | 80 | Chinese, Japanese and Korean from the keyboard, by the [input methods](../tools/typing/README.md) of the desktop. |
+| `compose.omg` | 95 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
 | `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
