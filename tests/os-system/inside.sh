@@ -64,6 +64,7 @@ until_said 'button "Settings" \[open\]'
 say settings
 
 ada /bin/sh -c 'echo first > /home/ada/note.txt'
+ada /bin/printers add "$(cat /check/printer)" Office > /check/printers.out 2>&1
 ada /bin/edit /home/ada/note.txt &
 until_said 'button "note.txt.*\[open\]'
 say editor
@@ -72,6 +73,11 @@ until grep -q written /home/ada/note.txt; do sleep 0.2; done
 ps -e -o user=,comm= > /check/running
 ls -l /home /run/user /home/ada/note.txt > /check/owners
 say saved
+until_said 'button "Print note.txt" \[open\]'
+say printing
+ada /bin/lp -d Office -t "From Ada" /home/ada/note.txt >> /check/printers.out 2>&1
+until ada /bin/lpstat -W completed 2>&1 | grep -q Office-1; do sleep 0.2; done
+say printed
 until_said 'button "Text editor - Help" \[open\]'
 man -f ls > /check/man
 say helped
