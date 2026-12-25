@@ -448,6 +448,13 @@ log_together() {
 if [ "$(omg_default_target)" != c ]; then log_together "$(omg_default_target)"; fi
 if [ -n "$(omg_c_compiler)" ]; then log_together c; fi
 
+# === Several programs, one process ========================================
+section "Regression: a program is compiled the same after another one"
+SEVERAL="tests/raw/memory.omg tests/conformance/indexing.omg tests/conformance/values.omg $(cd "$REPO_ROOT" && ls tests/conformance/*.omg | awk 'NR % 7 == 0') tests/raw/layouts.omg"
+# shellcheck disable=SC2086
+assert_eq "with every back end" "$(echo $SEVERAL | wc -w | tr -d ' ') programs, 0 differences" \
+    "$(cd "$REPO_ROOT" && "$OMG_NATIVE" tests/regression/several_programs.omg $SEVERAL 2>&1 | tail -5 | tr -d '\r')"
+
 # === Every operator with every kind of value ==============================
 # About 50,000 lines. Nothing says what they should be, only that each way
 # of running the program prints the same ones.
