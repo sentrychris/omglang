@@ -6,14 +6,16 @@
 # 3. Verifies disk layout using pure OMG (zero Python/Node dependency):
 #    exact 16 MiB / 16 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
-#    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS v1 superblock at
-#    LBA 2048, all 11 starter files in slots 0..10 of LBA 2049..2063 & their
-#    data slots (LBA 2048 + 16 + slot * 128), and Microsoft Fixed VHD footer +
-#    one's-complement checksum.
+#    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS 2 superblock at
+#    LBA 2048, all 11 starter files by way of the file table, and
+#    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
 #    valid custom.{img,vhd} images with a distinct kernel-derived VHD UUID.
-# 5. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies `-device sb16`.
-# 6. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
+# 5. tools/os/image.omg copies files in and out of an image, finds damage, and
+#    gets by with one good copy of the file table. tools/os/omgfs.omg, which it
+#    and build_os.omg use, is compared with a model of a filesystem.
+# 6. Syntax-checks tools/os/run-qemu.sh via `bash -n` and verifies `-device sb16`.
+# 7. Optional live VirtualBox headless boot verification when OMG_OS_LIVE_BOOT=1
 #    on Windows (verifies COM1 self-test: CPUID/MHz, PCI scan, PIT preemption,
 #    OMG-VM fib(15)=610 & sysinfo.omg, SB16 DMA audio, Desktop ready, PNG).
 
@@ -88,9 +90,9 @@ alloc KERNEL_LBA := 16
 alloc KERNEL_MAX_BYTES := 2032 * 512      # 1,040,384 B (1,016 KiB)
 alloc FS_LBA_START := 2048
 alloc FS_SECTORS := 30_720
-alloc FS_MAX_FILES := 120
-alloc FS_DATA_REL := 16
-alloc FS_SLOT_SECTORS := 128
+alloc FS_BLOCK := 4096
+alloc FS_BLOCKS := 3840
+alloc FS_TABLE := 30                      # blocks in one copy of the file table
 
 alloc failures := 0
 
@@ -222,98 +224,78 @@ proc main() {
         bad("kernel", f"entry=0x{hex(khead[0])} size={ksize} after_nz={count_nonzero(after_sec)} last_nz={count_nonzero(last_ksec)}")
     }
 
-    # 5. OMGFS v1 superblock at LBA 2048
-    alloc sb := read_at(hi, FS_LBA_START * SECTOR_SIZE, SECTOR_SIZE)
+    # 5. OMGFS 2 superblock at LBA 2048
+    alloc fs_off := FS_LBA_START * SECTOR_SIZE
+    alloc sb := read_at(hi, fs_off, SECTOR_SIZE)
     alloc sb_magic := bytes_to_string(sb[:7])
-    alloc sb_nul := sb[7]
     alloc sb_ver := u32_le(sb, 8)
-    alloc sb_max := u32_le(sb, 12)
-    alloc sb_drel := u32_le(sb, 16)
-    alloc sb_tsec := u32_le(sb, 20)
-    if sb_magic == "OMGFS01" and sb_nul == 0 and sb_ver == 1 and sb_max == FS_MAX_FILES and sb_drel == FS_DATA_REL and sb_tsec == FS_SECTORS {
-        ok("superblock", "OMGFS01 v1 max=120 data_rel=16 secs=30720")
+    alloc sb_bs := u32_le(sb, 12)
+    alloc sb_blocks := u32_le(sb, 16)
+    alloc sb_table := u32_le(sb, 20)
+    if sb_magic == "OMGFS02" and sb[7] == 0 and sb_ver == 2 and sb_bs == FS_BLOCK and sb_blocks == FS_BLOCKS and sb_table == FS_TABLE {
+        ok("superblock", "OMGFS02 v2 blocks=3840 of 4096 table=30")
     } else {
-        bad("superblock", f"magic={sb_magic} nul={sb_nul} ver={sb_ver} max={sb_max} drel={sb_drel} tsec={sb_tsec}")
+        bad("superblock", f"magic={sb_magic} ver={sb_ver} block={sb_bs} blocks={sb_blocks} table={sb_table}")
     }
 
-    # 6. All 11 starter files at slots 0..10 in LBA 2049..2063 & data at 2048 + 16 + slot * 128
-    alloc dir := read_at(hi, (FS_LBA_START + 1) * SECTOR_SIZE, 15 * SECTOR_SIZE)
+    # 6. All 11 starter files, by the newer copy of the file table: blocks 1 and
+    # 2 have the serial numbers of the copies, which start at blocks 3 and 33
+    alloc copy_at := 3
+    if u32_le(read_at(hi, fs_off + 2 * FS_BLOCK, 16), 8) > u32_le(read_at(hi, fs_off + FS_BLOCK, 16), 8) {
+        copy_at := 3 + FS_TABLE
+    }
+    alloc table := read_at(hi, fs_off + copy_at * FS_BLOCK, FS_TABLE * FS_BLOCK)
     alloc expected := [
         ["readme.txt", "Welcome to OMG-OS 2.0"],
         ["hello.omg", "Hello from OMG-OS!"],
         ["fib.omg", "fib(15)"],
         ["primes.omg", "is_prime"],
         ["melody.omg", "beep("],
-        ["notes.txt", "OMGFS v1"],
+        ["notes.txt", "OMGFS"],
         ["plasma.omg", "OMG Plasma"],
         ["mandelbrot.omg", "Mandelbrot"],
         ["bounce.omg", "Neon Orbs"],
         ["sysinfo.omg", "cpu_mhz()"],
         ["about", "It is a compiled OMG program"],
     ]
-    alloc expected_cnt := length(expected)
-    alloc active_cnt := 0
     alloc fs_err := ""
-
-    alloc slot := 0
-    loop slot < FS_MAX_FILES {
-        alloc ent := slot * 64
-        alloc flags := u32_le(dir, ent + 32)
-        if slot < expected_cnt {
-            alloc exp_name := expected[slot][0]
-            alloc exp_marker := expected[slot][1]
-            if flags != 1 {
-                fs_err := f"slot {slot} ({exp_name}) expected flags=1, got {flags}"
-                break
-            }
-            active_cnt += 1
-            alloc fname := cstr_from_bytes(dir, ent, 32)
-            alloc start_rel := u32_le(dir, ent + 36)
-            alloc fsize := u32_le(dir, ent + 40)
-            alloc mtime := u32_le(dir, ent + 44)
-            alloc want_rel := FS_DATA_REL + slot * FS_SLOT_SECTORS
-
-            if fname != exp_name {
-                fs_err := f"slot {slot} expected filename '{exp_name}', got '{fname}'"
-                break
-            }
-            if start_rel != want_rel {
-                fs_err := f"slot {slot} ({fname}) start_rel={start_rel} want {want_rel}"
-                break
-            }
-            if fsize <= 0 or fsize > FS_SLOT_SECTORS * SECTOR_SIZE {
-                fs_err := f"slot {slot} ({fname}) bad size={fsize}"
-                break
-            }
-            if mtime <= 0 {
-                fs_err := f"slot {slot} ({fname}) bad mtime={mtime}"
-                break
-            }
-            alloc fdata := read_at(hi, (FS_LBA_START + start_rel) * SECTOR_SIZE, fsize)
-            if length(fdata) != fsize or count_nonzero(fdata) == 0 {
-                fs_err := f"slot {slot} ({fname}) empty/short payload at LBA {FS_LBA_START + start_rel}"
-                break
-            }
-            alloc ftext := bytes_to_string(fdata)
-            if str_find(ftext, exp_marker) < 0 {
-                fs_err := f"slot {slot} ({fname}) missing marker '{exp_marker}'"
-                break
-            }
-        } else {
-            if flags != 0 {
-                alloc extra_name := cstr_from_bytes(dir, ent, 32)
-                fs_err := f"unexpected active slot {slot} ({extra_name}) flags={flags}"
-                break
-            }
-        }
-        slot += 1
+    alloc active_cnt := 0
+    alloc places := {}
+    for idx in 1..FS_TABLE * 32 {
+        alloc ent := idx * 128
+        alloc kind := u32_le(table, ent)
+        if kind == 1 { active_cnt += 1 }
+        if kind != 0 { places[cstr_from_bytes(table, ent + 64, 64)] := idx }
     }
-
-    if fs_err == "" and active_cnt != expected_cnt {
-        fs_err := f"expected {expected_cnt} active files, got {active_cnt}"
+    for [exp_name, exp_marker] in expected {
+        if exp_name in places == false {
+            fs_err := f"{exp_name} is missing"
+            break
+        }
+        alloc ent := places[exp_name] * 128
+        alloc parent := 0
+        if exp_name == "about" { parent := places["bin"] }
+        alloc fsize := u32_le(table, ent + 8)
+        alloc start := u32_le(table, ent + 40)
+        if u32_le(table, ent + 4) != parent or fsize == 0 or u32_le(table, ent + 16) == 0 {
+            fs_err := f"{exp_name}: parent={u32_le(table, ent + 4)} size={fsize} mtime={u32_le(table, ent + 16)}"
+            break
+        }
+        if u32_le(table, ent + 28) != 1 or start < 3 + 2 * FS_TABLE or start + (fsize + FS_BLOCK - 1) // FS_BLOCK > FS_BLOCKS {
+            fs_err := f"{exp_name}: extents={u32_le(table, ent + 28)} start={start}"
+            break
+        }
+        alloc ftext := bytes_to_string(read_at(hi, fs_off + start * FS_BLOCK, fsize))
+        if str_find(ftext, exp_marker) < 0 {
+            fs_err := f"{exp_name}: missing marker '{exp_marker}'"
+            break
+        }
+    }
+    if fs_err == "" and active_cnt != length(expected) {
+        fs_err := f"expected {length(expected)} files, got {active_cnt}"
     }
     if fs_err == "" {
-        ok("omgfs_files", f"{expected_cnt}/{expected_cnt} starter files verified from slot 0 (active={active_cnt})")
+        ok("omgfs_files", f"{active_cnt} starter files verified")
     } else {
         bad("omgfs_files", fs_err)
     }
@@ -402,16 +384,16 @@ check_verify_tag sizes       "omgos.img is 16,777,216 B & omgos.vhd is 16,777,72
 check_verify_tag mbr         "MBR signature 0x55 0xAA & active OMGFS partition 1 (LBA 2048, 30720 sectors)" "$verify_out"
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
-check_verify_tag superblock  "OMGFS v1 superblock at LBA 2048 (OMGFS01, v1, 120 files, rel=16, 30720 secs)" "$verify_out"
-check_verify_tag omgfs_files "All 11 starter files present at slots 0..10 in LBA 2049..2063 with valid data slots" "$verify_out"
+check_verify_tag superblock  "OMGFS 2 superblock at LBA 2048 (3840 blocks of 4096 bytes, 30 for the file table)" "$verify_out"
+check_verify_tag omgfs_files "All 11 starter files are in the file table, with their contents where it says" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 481/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 assert_eq "Pure-OMG image verifier exits 0" "0" "$verify_rc"
 
 omgos_uuid=$(printf '%s\n' "$verify_out" | sed -n 's/^PASS vhd_footer .*uuid=\([0-9a-f]*\).*/\1/p' | head -n 1)
 
-# === Custom --kernel Mode & Launcher Scripts =================================
-section "OMG-OS: Custom --kernel mode & launcher script validation"
+# === Custom --kernel Mode ====================================================
+section "OMG-OS: Custom --kernel mode"
 
 cat <<'EOF' > "$OS_W/custom_kernel.omg"
 ;;;omg
@@ -448,6 +430,102 @@ if [ -n "$omgos_uuid" ] && [ -n "$custom_uuid" ] && [ "$omgos_uuid" != "$custom_
 else
     fail "VHD UUID is kernel-dependent" "omgos='$omgos_uuid' custom='$custom_uuid'"
 fi
+
+# === Files in Disk Images ====================================================
+section "OMG-OS: files in disk images (tools/os/image.omg)"
+
+"$OMG_NATIVE" --build tests/fixtures/os/omgfs-rules.omg "$OS_W/omgfs-rules" > "$OS_W/rules.out" 2>&1 \
+    && "$OS_W/omgfs-rules" >> "$OS_W/rules.out" 2>&1 &
+rules_pid=$!
+"$OMG_NATIVE" --build tools/os/image.omg "$OS_W/image" > "$OS_W/image.out" 2>&1
+if is_executable "$OS_W/image"; then
+    pass "tools/os/image.omg builds to native executable"
+else
+    fail "tools/os/image.omg builds to native executable" "$(cat "$OS_W/image.out")"
+fi
+
+# image <args>: image.omg on a copy of the default image.
+image() {
+    "$OS_W/image" "$@" 2>&1 | tr -d '\r'
+}
+# damage <file> <byte>: change four bytes of the image.
+damage() {
+    printf '\125\252\125\252' | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
+
+cp "$OS_W/omgos.img" "$OS_W/files.img"
+cp "$OS_W/omgos.vhd" "$OS_W/files.vhd"
+head -c 300000 "$OS_W/omgos.img" > "$OS_W/large.bin"
+printf 'short\n' > "$OS_W/short.txt"
+FS_OFF=$((2048 * 512))
+
+assert_eq "a new image has 11 files and nothing wrong" "11 files, 1 directories, 15012 KiB free, 0 problems" \
+    "$(image check "$OS_W/files.img")"
+image put "$OS_W/files.img" "$OS_W/large.bin" some/where/large.bin
+image put "$OS_W/files.img" "$OS_W/short.txt"
+image get "$OS_W/files.img" some/where/large.bin "$OS_W/large.back"
+if cmp -s "$OS_W/large.bin" "$OS_W/large.back"; then
+    pass "a file goes in and comes out the same"
+else
+    fail "a file goes in and comes out the same" "$(ls -l "$OS_W/large.back" 2>&1)"
+fi
+assert_eq "ls shows what is in a directory" "large.bin  300000" "$(image ls "$OS_W/files.img" /some/where)"
+assert_contains "and what is at the top" "short.txt  6" "$(image ls "$OS_W/files.img")"
+image put "$OS_W/files.img" "$OS_W/short.txt" some/where/large.bin
+assert_eq "putting a file replaces the one before" "large.bin  6" "$(image ls "$OS_W/files.img" some/where)"
+assert_contains "a directory with something in it stays" "is not empty" "$(image rm "$OS_W/files.img" some)"
+assert_contains "a file that is not there is an error" "there is no nothing.txt" "$(image rm "$OS_W/files.img" nothing.txt)"
+image rm "$OS_W/files.img" some/where/large.bin
+image rm "$OS_W/files.img" some/where
+image rm "$OS_W/files.img" some
+image rm "$OS_W/files.img" short.txt
+assert_eq "after removing it all the image is as full as before" "11 files, 1 directories, 15012 KiB free, 0 problems" \
+    "$(image check "$OS_W/files.img")"
+image put "$OS_W/files.vhd" "$OS_W/short.txt"
+assert_eq "a .vhd keeps its size and footer" "$(tail -c 512 "$OS_W/omgos.vhd" | cksum) $(wc -c < "$OS_W/omgos.vhd")" \
+    "$(tail -c 512 "$OS_W/files.vhd" | cksum) $(wc -c < "$OS_W/files.vhd")"
+
+# The older copy of the table is from before the last change, and is what counts
+# when the newer one is damaged. One of these two images loses the newer copy,
+# the other one the older copy.
+image put "$OS_W/files.img" "$OS_W/short.txt" first.txt
+image put "$OS_W/files.img" "$OS_W/short.txt" second.txt
+cp "$OS_W/files.img" "$OS_W/hurt.img"
+damage "$OS_W/hurt.img" $((FS_OFF + 3 * 4096 + 700))
+damage "$OS_W/files.img" $((FS_OFF + 33 * 4096 + 700))
+one="$(image ls "$OS_W/hurt.img" | grep -c 'first\|second')$(image ls "$OS_W/files.img" | grep -c 'first\|second')"
+case "$one" in
+    12|21) pass "with one copy of the file table damaged the other one is used" ;;
+    *) fail "with one copy of the file table damaged the other one is used" "$one" ;;
+esac
+# The one that lost the newer copy is not written to until someone says so.
+hurt="$OS_W/older.img"
+whole="$OS_W/files.img"
+if [ "$one" = 21 ]; then
+    whole="$OS_W/hurt.img"
+    cp "$OS_W/files.img" "$hurt"
+else
+    cp "$OS_W/hurt.img" "$hurt"
+fi
+assert_contains "check says when it is the newer one" "the newest table of the files is damaged" "$(image check "$hurt")"
+assert_contains "and when it is not, nothing is wrong" ", 0 problems" "$(image check "$whole")"
+assert_contains "an image that lost it is not changed" "nothing is changed" "$(image put "$hurt" "$OS_W/short.txt" third.txt)"
+image older "$hurt"
+image put "$hurt" "$OS_W/short.txt" third.txt
+assert_contains "until it is told to go on with the older one" ", 0 problems" "$(image check "$hurt")"
+assert_eq "which has the file from before and the new one" "1 0 1" \
+    "$(for name in first second third; do image ls "$hurt" | grep -c "$name"; done | xargs)"
+damage "$OS_W/files.img" $((FS_OFF + 3 * 4096 + 700))
+assert_contains "with both damaged it says so" "both copies of the table are damaged" "$(image check "$OS_W/files.img")"
+damage "$OS_W/files.img" $((FS_OFF + 16))
+assert_contains "and with the superblock damaged" "the superblock is damaged" "$(image check "$OS_W/files.img")"
+assert_contains "a file that is no disk image is refused" "this is not a disk image" "$(image check "$OS_W/short.txt")"
+
+wait "$rules_pid"
+assert_contains "omgfs.omg does what a model of a filesystem does, 1500 times" "omgfs ok" "$(tr -d '\r' < "$OS_W/rules.out")"
+
+# === Launcher Scripts ========================================================
+section "OMG-OS: launcher scripts"
 
 qemu_chk=$(bash -n tools/os/run-qemu.sh 2>&1)
 qemu_rc=$?

@@ -16,9 +16,10 @@ alloc P_AS             := 16
 alloc P_EXIT           := 24              # exit code once it has ended
 alloc P_KILL           := 32              # 1: end it before it runs any further
 alloc P_SLOT           := 40              # its task
-alloc P_NAME           := 48              # 32 bytes, the file it was started from
-alloc P_BUF            := 80              # a page the kernel copies through
-alloc P_FDS            := 88              # FD_MAX entries of FD_SIZE bytes
+alloc P_PATH           := 48              # full path of the file it was started from
+alloc P_CWD            := 56              # the directory it is in
+alloc P_BUF            := 64              # a page the kernel copies through
+alloc P_FDS            := 72              # FD_MAX entries of FD_SIZE bytes
 alloc P_SIZE           := 600
 
 alloc P_RUNNING        := 1
@@ -29,53 +30,12 @@ alloc FD_SIZE          := 32
 alloc FD_KIND          := 0
 alloc FD_FLAGS         := 8               # the open flags
 alloc FD_POS           := 16
-alloc FD_FILE          := 24              # open file object
+alloc FD_FILE          := 24              # open file object, or a directory's entry
 
 alloc FD_NONE          := 0
 alloc FD_CONSOLE       := 1
 alloc FD_DISK          := 2
 alloc FD_DIR           := 3
-
-# === Open Files =============================================================
-#
-# A file is read into memory when it is first opened, shared by everyone who
-# has it open, and written back when a descriptor that changed it is closed.
-
-alloc OF_MAX           := 16
-alloc OF_NAME          := 0               # 32 bytes
-alloc OF_REFS          := 32
-alloc OF_BUF           := 40
-alloc OF_LEN           := 48
-alloc OF_DIRTY         := 56
-alloc OF_SIZE          := 64
-
-alloc of_table         := 0
-
-# === Error Numbers ==========================================================
-
-alloc EPERM            := 1
-alloc ENOENT           := 2
-alloc EINTR            := 4
-alloc EIO              := 5
-alloc ENOEXEC          := 8
-alloc EBADF            := 9
-alloc EAGAIN           := 11
-alloc ENOMEM           := 12
-alloc EACCES           := 13
-alloc EFAULT           := 14
-alloc EBUSY            := 16
-alloc EEXIST           := 17
-alloc ENOTDIR          := 20
-alloc EISDIR           := 21
-alloc EINVAL           := 22
-alloc EMFILE           := 24
-alloc ENOTTY           := 25
-alloc EFBIG            := 27
-alloc ENOSPC           := 28
-alloc ESPIPE           := 29
-alloc ERANGE           := 34
-alloc ENAMETOOLONG     := 36
-alloc ENOSYS           := 38
 
 # === Console ================================================================
 #
@@ -95,10 +55,9 @@ alloc con_in_eof       := 0
 alloc con_fg           := 0               # the process that gets the keyboard, or 0
 
 proc proc_init() {
-    of_table := kcalloc(OF_MAX * OF_SIZE)
     con_out := kcalloc(CON_OUT_MAX)
     con_in := kcalloc(CON_IN_MAX)
-    return of_table != 0 and con_out != 0 and con_in != 0
+    return con_out != 0 and con_in != 0
 }
 
 proc proc_current() {
@@ -194,120 +153,7 @@ proc con_read(p, dst, n) {
     return i
 }
 
-# === Open Files =============================================================
-
-proc of_ptr(i) {
-    return of_table + i * OF_SIZE
-}
-
-# Open the disk file `name`: the object, or a negative error number. The
-# filesystem lock is held throughout, so two programs that open a file at once
-# get the same object.
-proc of_open(name, create, truncate) {
-    fs_enter()
-    alloc r := of_open_locked(name, create, truncate)
-    fs_leave()
-    return r
-}
-
-proc of_open_locked(name, create, truncate) {
-    alloc spare := 0
-    alloc i := 0
-    loop i < OF_MAX {
-        alloc f := of_ptr(i)
-        if __peek64(f + OF_REFS) == 0 {
-            spare := f
-        }
-        i += 1
-    }
-    alloc open_now := of_find(name)
-    if open_now != 0 {
-        if truncate != 0 {
-            __poke64(open_now + OF_LEN, 0)
-            __poke64(open_now + OF_DIRTY, 1)
-        }
-        __poke64(open_now + OF_REFS, __peek64(open_now + OF_REFS) + 1)
-        return open_now
-    }
-    alloc slot := fs_find(name)
-    if slot < 0 and create == 0 {
-        return 0 - ENOENT
-    }
-    if spare == 0 {
-        return 0 - EMFILE
-    }
-    alloc buf := kcalloc(FS_MAX_FILE_BYTES + 1)
-    if buf == 0 {
-        return 0 - ENOMEM
-    }
-    alloc n := 0
-    if slot < 0 or truncate != 0 {
-        # Take the directory entry now, so that a full disk is reported here
-        # and the name is visible to everyone.
-        if fs_write(name, 0, 0) == 0 {
-            kfree(buf)
-            return 0 - ENOSPC
-        }
-    } else {
-        n := fs_read(name, buf, FS_MAX_FILE_BYTES)
-        if n < 0 {
-            kfree(buf)
-            return 0 - EIO
-        }
-    }
-    cstr_copy(spare + OF_NAME, name, 32)
-    __poke64(spare + OF_BUF, buf)
-    __poke64(spare + OF_LEN, n)
-    __poke64(spare + OF_DIRTY, 0)
-    __poke64(spare + OF_REFS, 1)
-    return spare
-}
-
-proc of_flush(f) {
-    if __peek64(f + OF_DIRTY) == 0 or __peek8(f + OF_NAME) == 0 {
-        return 0
-    }
-    if fs_write(f + OF_NAME, __peek64(f + OF_BUF), __peek64(f + OF_LEN)) == 0 {
-        return 0 - EIO
-    }
-    __poke64(f + OF_DIRTY, 0)
-    return 0
-}
-
-proc of_close(f) {
-    fs_enter()
-    alloc r := of_flush(f)
-    alloc refs := __peek64(f + OF_REFS) - 1
-    if refs == 0 {
-        kfree(__peek64(f + OF_BUF))
-        __poke64(f + OF_BUF, 0)
-    }
-    __poke64(f + OF_REFS, refs)
-    fs_leave()
-    return r
-}
-
-# The object of a file some program has open, or 0.
-proc of_find(name) {
-    alloc i := 0
-    loop i < OF_MAX and of_table != 0 {
-        if __peek64(of_ptr(i) + OF_REFS) != 0 and cstr_eq(of_ptr(i) + OF_NAME, name) != 0 {
-            return of_ptr(i)
-        }
-        i += 1
-    }
-    return 0
-}
-
-# The filesystem calls this when a file gets another name, or none (""): the
-# programs that have it open keep it, under the new name.
-proc of_renamed(name, new_name) {
-    alloc f := of_find(name)
-    if f != 0 {
-        cstr_copy(f + OF_NAME, new_name, 32)
-    }
-    return 0
-}
+# === Descriptors ============================================================
 
 proc fd_ptr(p, fd) {
     if fd < 0 or fd >= FD_MAX {
@@ -323,10 +169,35 @@ proc fd_ptr(p, fd) {
 proc fd_close(d) {
     alloc r := 0
     if __peek64(d + FD_KIND) == FD_DISK {
-        r := of_close(__peek64(d + FD_FILE))
+        r := of_put(__peek64(d + FD_FILE))
+    }
+    if __peek64(d + FD_KIND) == FD_DIR {
+        fs_unhold(__peek64(d + FD_FILE))
     }
     __memset(d, 0, FD_SIZE)
     return r
+}
+
+# The filesystem is another one now (fs_remount): every program is in its
+# topmost directory, and so are the directories that they have open.
+proc proc_to_root() {
+    alloc i := 0
+    loop i < TASK_MAX {
+        alloc p := __peek64(sched_slot_ptr(i) + TASK_PROC)
+        if p != 0 {
+            __poke64(p + P_CWD, fs_hold(FS_ROOT))
+            alloc fd := 0
+            loop fd < FD_MAX {
+                alloc d := fd_ptr(p, fd)
+                if d != 0 {
+                    if __peek64(d + FD_KIND) == FD_DIR { __poke64(d + FD_FILE, fs_hold(FS_ROOT)) }
+                }
+                fd += 1
+            }
+        }
+        i += 1
+    }
+    return 0
 }
 
 # === Loading an ELF File ====================================================
@@ -340,11 +211,27 @@ proc elf_magic(b) {
     return __peek32(b) == 0x464C457F
 }
 
-# Map the segments of the ELF file of n bytes at b. Returns the entry address,
-# or a negative error number. Every number in the file is checked: a damaged
-# or hostile file must not reach past its own bytes or its own memory.
-proc elf_load(space, b, n) {
-    if n < 64 or elf_magic(b) == 0 {
+alloc ELF_HEAD         := 4096            # the headers have to be in the first page
+
+# Map the segments of the ELF file f, an open file object. Returns the entry
+# address, or a negative error number. Every number in the file is checked: a
+# damaged or hostile file must not reach past its own bytes or its own memory.
+proc elf_load(space, f) {
+    alloc b := pmm_alloc_page()
+    if b == 0 {
+        return 0 - ENOMEM
+    }
+    alloc r := elf_load_from(space, f, b, __peek64(f + OF_LEN))
+    pmm_free_page(b)
+    return r
+}
+
+proc elf_load_from(space, f, b, n) {
+    alloc head := of_read(f, 0, b, ELF_HEAD)
+    if head < 0 {
+        return head
+    }
+    if head < 64 or elf_magic(b) == 0 {
         return 0 - ENOEXEC
     }
     # 64-bit, little-endian, an executable for x86-64.
@@ -357,7 +244,7 @@ proc elf_load(space, b, n) {
     if elf_u16(b, 54) != 56 or phnum == 0 or phnum > 16 {
         return 0 - ENOEXEC
     }
-    if phoff < 64 or phoff > n - phnum * 56 {
+    if phoff < 64 or phoff > head - phnum * 56 {
         return 0 - ENOEXEC
     }
     alloc i := 0
@@ -396,7 +283,13 @@ proc elf_load(space, b, n) {
         if as_add(space, va & (-4096), (va + memsz + 4095) & (-4096), access) == 0 {
             return 0 - ENOEXEC
         }
-        if uvm_copy(space, b + off, va, filesz, UVM_LOAD) == 0 {
+        fs_enter()
+        alloc got := of_move(f, off, space, va, filesz, OF_READ, UVM_LOAD)
+        fs_leave()
+        if got == 0 - EIO {
+            return got
+        }
+        if got != filesz {
             return 0 - ENOMEM
         }
     }
@@ -467,6 +360,17 @@ proc proc_build_stack(space, line) {
 
 # === Starting and Ending ====================================================
 
+alloc PATH_MAX         := 1024            # with the NUL
+
+# What comes after the last slash.
+proc path_leaf(path) {
+    alloc at := path + cstr_len(path)
+    loop at > path and __peek8(at - 1) != 47 {
+        at -= 1
+    }
+    return at
+}
+
 # The SSE and x87 state a program starts with, in 512 zeroed bytes: every
 # exception masked, as the ABI wants it.
 proc fpu_area_init(fx) {
@@ -475,24 +379,21 @@ proc fpu_area_init(fx) {
     return 0
 }
 
-# Start the program in the disk file `name`. `line` is its command line. With
+# Start the program in the file `path`, as seen from directory `dir`, which is
+# also where it starts out in. `line` is its command line. With
 # `fg` it gets the keyboard, which only one program can have; without, its
 # input is at its end from the start. Returns its process object, or a negative
 # error number. The caller frees the object with proc_free once P_STATE is
 # P_ENDED.
-proc proc_spawn(name, line, fg) {
+proc proc_spawn(dir, path, line, fg) {
     if fg != 0 and con_fg != 0 {
         return 0 - EBUSY
     }
-    alloc b := kmalloc(FS_MAX_FILE_BYTES + 1)
-    if b == 0 {
-        return 0 - ENOMEM
+    alloc f := of_open(dir, path, 0)
+    if f < 0 {
+        return f
     }
-    alloc n := fs_read(name, b, FS_MAX_FILE_BYTES)
-    if n < 0 {
-        kfree(b)
-        return 0 - ENOENT
-    }
+    alloc full := kmalloc(PATH_MAX)
     alloc p := kcalloc(P_SIZE)
     alloc fx := kcalloc(512)
     alloc iobuf := pmm_alloc_page()
@@ -501,20 +402,24 @@ proc proc_spawn(name, line, fg) {
     alloc err := 0 - ENOMEM
     alloc entry := 0
     alloc sp := 0
-    if p != 0 and fx != 0 and iobuf != 0 and space != 0 {
-        entry := elf_load(space, b, n)
+    if p != 0 and fx != 0 and iobuf != 0 and space != 0 and full != 0 {
+        entry := fs_full_path(dir, path, full, PATH_MAX)
+        if entry > 0 {
+            entry := elf_load(space, f)
+        }
         err := entry
         if entry > 0 {
             sp := proc_build_stack(space, line)
             err := sp
             if sp > 0 {
-                idx := sched_take_slot(name)
+                idx := sched_take_slot(path_leaf(full))
                 err := 0 - EAGAIN
             }
         }
     }
-    kfree(b)
+    of_put(f)
     if idx < 0 {
+        kfree(full)
         as_free(space)
         pmm_free_page(iobuf)
         kfree(fx)
@@ -526,7 +431,8 @@ proc proc_spawn(name, line, fg) {
     __poke64(p + P_AS, space)
     __poke64(p + P_BUF, iobuf)
     __poke64(p + P_SLOT, idx)
-    cstr_copy(p + P_NAME, name, 32)
+    __poke64(p + P_PATH, full)
+    __poke64(p + P_CWD, fs_hold(dir))
     alloc fd := 0
     loop fd < 3 {
         __poke64(p + P_FDS + fd * FD_SIZE + FD_KIND, FD_CONSOLE)
@@ -572,6 +478,7 @@ proc proc_exit(code) {
         }
         fd += 1
     }
+    fs_unhold(__peek64(p + P_CWD))
     # Leave its page tables before freeing them.
     alloc s := sched_slot_ptr(sched_cur)
     alloc fx := __peek64(s + TASK_FX)
@@ -627,6 +534,7 @@ proc proc_free(p) {
     if con_fg == p {
         con_fg := 0
     }
+    kfree(__peek64(p + P_PATH))
     return kfree(p)
 }
 

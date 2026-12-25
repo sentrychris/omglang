@@ -8,7 +8,7 @@
 #   2. Emits a 2-stage x86-64 BIOS bootloader from scratch (Stage 1 MBR @ 0x7C00,
 #      Stage 2 Real Mode -> VESA VBE LFB -> Unreal Mode kernel loader -> PM32 ->
 #      4 GiB identity paging -> 64-bit Long Mode @ 0x7E00).
-#   3. Formats a persistent 15 MiB OMGFS v1 filesystem at LBA 2048..32767 with
+#   3. Formats a 15 MiB OMGFS 2 filesystem (omgfs.omg) at LBA 2048..32767 with
 #      starter OMG scripts and documentation.
 #   4. Writes both a raw 16 MiB disk image (<prefix>.img) and a Microsoft Fixed
 #      VHD image (<prefix>.vhd) ready for VirtualBox or QEMU.
@@ -20,6 +20,7 @@
 import "../../src/compiler.omg" as cc
 import "../../src/bytecode.omg" as bc
 import "../../src/backends/native-x64.omg" as nx
+import "omgfs.omg" as fs
 
 # === Disk & Boot Layout Constants ==========================================
 
@@ -37,16 +38,12 @@ alloc KERNEL_MAX_MEM := 0x0030_0000                  # 3 MiB (stays below PMM_BI
 
 alloc FS_LBA_START := 2048
 alloc FS_SECTORS := TOTAL_SECTORS - FS_LBA_START     # 30,720 (15 MiB)
-alloc FS_MAX_FILES := 120
-alloc FS_DATA_LBA_REL := 16
-alloc FS_SLOT_SECTORS := 128                         # 64 KiB per file slot
-alloc FS_SLOT_BYTES := FS_SLOT_SECTORS * SECTOR_SIZE
 
 alloc BOOT_INFO_ADDR := 0x6000
 alloc BOOT_MAGIC_LO := 0x474D_4F21                   # "!OMG"
 alloc BOOT_MAGIC_HI := 0x3436_534F                   # "OS64"
 
-alloc DEFAULT_KERNEL_PARTS := ["hal", "timing", "cpu", "mem_sched", "vmm", "fault", "drivers", "hw_ext", "pci", "ahci", "nvme", "disk", "omg_vm", "apps_ext", "gui", "uvm", "proc", "syscall", "main"]
+alloc DEFAULT_KERNEL_PARTS := ["hal", "timing", "cpu", "mem_sched", "vmm", "fault", "drivers", "hw_ext", "pci", "ahci", "nvme", "disk", "fs", "omg_vm", "apps_ext", "gui", "uvm", "proc", "syscall", "main"]
 
 # Programs that go on the disk, compiled from tools/os/programs/.
 alloc PROGRAMS := ["about"]
@@ -1138,7 +1135,7 @@ proc build_stage2(kernel_file_size, kernel_bss_size) {
     }
 }
 
-# === Persistent OMGFS v1 Formatter =========================================
+# === Files on the Disk =====================================================
 
 proc starter_files() {
     alloc readme := list_join([
@@ -1148,7 +1145,7 @@ proc starter_files() {
         "",
         "Written 100% in OMG with zero external C/ASM dependencies.",
         "Features preemptive multitasking, 32bpp GUI desktop, Sound Blaster 16",
-        "PCM audio, PCI enumeration, persistent OMGFS v1, and OMG-VM 2.0!",
+        "PCM audio, PCI enumeration, persistent files, and OMG-VM 2.0!",
         "",
         "Useful terminal commands:",
         "  help              Show built-in shell commands",
@@ -1241,7 +1238,7 @@ proc starter_files() {
         "# OMG-OS User Notes",
         "",
         "Edit this file in OMG-OS and reboot to verify",
-        "real ATA PIO disk persistence on OMGFS v1!",
+        "real ATA PIO disk persistence on OMGFS!",
         "",
     ], "\n")
 
@@ -1575,53 +1572,22 @@ proc starter_files() {
     ]
 }
 
-proc format_omgfs(img, files) {
-    alloc sb_off := FS_LBA_START * SECTOR_SIZE
-
-    # Superblock @ LBA 2048
-    put_ascii(img, sb_off, "OMGFS01")
-    img[sb_off + 7] := 0
-    put_le32(img, sb_off + 8, 1)                # version = 1
-    put_le32(img, sb_off + 12, FS_MAX_FILES)    # max_files = 120
-    put_le32(img, sb_off + 16, FS_DATA_LBA_REL) # data_lba_rel = 16
-    put_le32(img, sb_off + 20, FS_SECTORS)      # total_sectors = 30720
-
-    # Directory table @ LBA 2049..2063 (120 x 64-byte entries)
-    alloc dir_base := (FS_LBA_START + 1) * SECTOR_SIZE
-    alloc default_mtime := 1_765_100_000
-
-    for idx, item in files {
-        if idx >= FS_MAX_FILES {
-            panic("omgfs: too many starter files")
-        }
-        alloc fname := item[0]
+proc fill_omgfs(img, files) {
+    alloc when := 1_765_100_000                 # so that equal inputs give equal images
+    alloc v := fs.format(img, FS_LBA_START * SECTOR_SIZE, FS_SECTORS // 8, when)
+    for item in files {
         alloc content := item[1]
         if type_of(content) == 4 {
             content := string_bytes(content)
         }
-        alloc name_bytes := string_bytes(fname)
-        if length(name_bytes) > 31 {
-            panic(f"omgfs: filename too long: {fname}")
-        }
-        if length(content) > FS_SLOT_BYTES {
-            panic(f"omgfs: file exceeds 64 KiB slot: {fname}")
-        }
-
-        alloc ent := dir_base + idx * 64
-        alloc slot_rel_lba := FS_DATA_LBA_REL + idx * FS_SLOT_SECTORS
-        bytes_copy(name_bytes, 0, img, ent, length(name_bytes))
-        img[ent + length(name_bytes)] := 0
-        put_le32(img, ent + 32, 1)                  # flags = 1 (active)
-        put_le32(img, ent + 36, slot_rel_lba)       # start_sector relative to FS_LBA_START
-        put_le32(img, ent + 40, length(content))    # size_bytes
-        put_le32(img, ent + 44, default_mtime)      # mtime_sec
-
-        alloc data_off := (FS_LBA_START + slot_rel_lba) * SECTOR_SIZE
-        if length(content) > 0 {
-            bytes_copy(content, 0, img, data_off, length(content))
-        }
+        fs.write(v, item[0], content, when)
     }
-    return none
+    fs.commit(v)
+    alloc wrong := fs.check(v)
+    if length(wrong) > 0 {
+        panic(f"omgfs: {wrong[0]}")
+    }
+    return v
 }
 
 # === Microsoft Fixed VHD Footer (512 bytes, big-endian) ====================
@@ -1801,8 +1767,9 @@ proc program_runtime(base_dir) {
     return bc.parse_bytecode(cc.write_bytecode(compiled[0], compiled[1], compiled[2], compiled[3]))
 }
 
-# What --add names: [name on the disk, contents].
-proc extra_file(item) {
+# What --add names: a list of [path on the disk, contents], for a directory all
+# that is in it.
+proc extra_files(item) {
     alloc path := item
     alloc name := ""
     alloc at := str_find(item, "=")
@@ -1820,13 +1787,22 @@ proc extra_file(item) {
             i -= 1
         }
     }
+    if is_dir(path) {
+        alloc out := []
+        for inner in read_dir(path) {
+            for file in extra_files(f"{path}/{inner}={name}/{inner}") {
+                append(out, file)
+            }
+        }
+        return out
+    }
     if file_exists(path) == false {
         exit_with_error(f"build_os: cannot read {path}")
     }
     alloc h := file_open(path, "rb")
     alloc data := file_read(h)
     file_close(h)
-    return [name, data]
+    return [[name, data]]
 }
 
 # === CLI Driver ============================================================
@@ -1836,7 +1812,7 @@ proc usage_and_exit() {
     emit "  --kernel <file.omg>   Compile a single custom raw-mode kernel file"
     emit "  --entry <proc>        Override kernel entry proc name (default: auto)"
     emit "  --isr <proc>          Override ISR dispatch proc name (default: auto)"
-    emit "  --add <file>[=name]   Also put this file on the disk (may be repeated)"
+    emit "  --add <file>[=path]   Also put this file, or directory, on the disk (may be repeated)"
     emit "  --map                 Also write <out_prefix>.map: the address of every kernel proc"
     emit "  out_prefix            Output prefix (default: omgos -> omgos.img, omgos.vhd)"
     exit(0)
@@ -1938,12 +1914,14 @@ proc main() {
     alloc runtime := program_runtime(base_dir)
     for name in PROGRAMS {
         alloc rel := f"programs/{name}.omg"
-        append(files, [name, compile_program(first_existing([f"{base_dir}/{rel}", f"tools/os/{rel}"]), runtime)])
+        append(files, [f"bin/{name}", compile_program(first_existing([f"{base_dir}/{rel}", f"tools/os/{rel}"]), runtime)])
     }
     for item in extra {
-        append(files, extra_file(item))
+        for file in extra_files(item) {
+            append(files, file)
+        }
     }
-    format_omgfs(img, files)
+    alloc volume := fill_omgfs(img, files)
 
     alloc vhd_footer := build_vhd_footer(DISK_BYTES, kbytes)
     alloc img_path := f"{out_prefix}.img"
@@ -1979,7 +1957,7 @@ proc main() {
     emit f"  Kernel entry: {kernel.entry_name} | ISR: {isr_desc} @ 0x{hex(KERNEL_LOAD_ADDR)}"
     emit f"  Kernel sizes: code={kernel.code_size} B, data={kernel.data_size} B, image={kfile_size} B ({ksectors} sectors), bss={kbss_size} B"
     emit f"  Bootloader:   stage1=512 B (MBR), stage2={stage2.used}/{STAGE2_SECTORS * SECTOR_SIZE} B (pm32=+0x{hex(stage2.pm32_off)}, lm64=+0x{hex(stage2.lm64_off)})"
-    emit f"  OMGFS v1:     LBA {FS_LBA_START}..{TOTAL_SECTORS - 1} ({FS_SECTORS} sectors, {length(files)} starter files)"
+    emit f"  OMGFS 2:      LBA {FS_LBA_START}..{TOTAL_SECTORS - 1} ({FS_SECTORS} sectors, {length(files)} files, {fs.free_blocks(volume) * 4} KiB free)"
     emit f"  Outputs:      {img_path} ({DISK_BYTES} B), {vhd_path} ({DISK_BYTES + SECTOR_SIZE} B)"
     return none
 }

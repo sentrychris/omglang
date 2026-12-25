@@ -1,0 +1,2680 @@
+# tools/os/kernel/fs.omg
+#
+# OMGFS 2, the filesystem (raw-mode x86-64): directories, files of any size
+# that fits, and no moment at which losing power damages anything.
+#
+# On the disk, in blocks of 4 KiB:
+#
+#   0             the superblock: where everything is
+#   1, 2          the headers of the two copies of the entry table
+#   3 ...         the two copies
+#   the rest      what is in the files
+#
+# Every file and directory is one entry of 128 bytes in the table, which is in
+# memory as a whole. What is in use is never written over. A change goes to
+# free blocks first, then to the older copy of the table, and last to that
+# copy's header, which carries a higher number and a checksum of every table
+# block. Mounting takes the newest copy whose checksums are right, so after a
+# power cut there is either the old state or the new one. Which blocks are free
+# is not stored: mounting works it out from the files.
+#
+# tools/os/omgfs.omg is the same format from the outside, for disk images.
+
+# === Error Numbers ==========================================================
+#
+# Procs that can fail return one of these, negated. They are the numbers of
+# Linux, because programs get to see them.
+
+alloc EPERM            := 1
+alloc ENOENT           := 2
+alloc EINTR            := 4
+alloc EIO              := 5
+alloc ENOEXEC          := 8
+alloc EBADF            := 9
+alloc EAGAIN           := 11
+alloc ENOMEM           := 12
+alloc EACCES           := 13
+alloc EFAULT           := 14
+alloc EBUSY            := 16
+alloc EEXIST           := 17
+alloc ENOTDIR          := 20
+alloc EISDIR           := 21
+alloc EINVAL           := 22
+alloc EMFILE           := 24
+alloc ENOTTY           := 25
+alloc EFBIG            := 27
+alloc ENOSPC           := 28
+alloc ESPIPE           := 29
+alloc EROFS            := 30
+alloc ERANGE           := 34
+alloc ENAMETOOLONG     := 36
+alloc ENOSYS           := 38
+alloc ENOTEMPTY        := 39
+
+proc fs_error_text(err) {
+    alloc e := 0 - err
+    if e == ENOENT       { return "There is no such file" }
+    if e == ENOTDIR      { return "Part of the path is not a directory" }
+    if e == EISDIR       { return "That is a directory" }
+    if e == EEXIST       { return "There is already something with that name" }
+    if e == ENOTEMPTY    { return "The directory is not empty" }
+    if e == EBUSY        { return "It is in use" }
+    if e == ENAMETOOLONG { return "The name is too long (63 characters at most)" }
+    if e == ENOSPC       { return "The disk is full" }
+    if e == EFBIG        { return "The file is too large" }
+    if e == ENOMEM       { return "There is not enough memory" }
+    if e == EROFS        { return "The disk does not take writes any more" }
+    if e == EINVAL       { return "That is not possible" }
+    return "The disk could not be read or written"
+}
+
+# === On the Disk ============================================================
+
+alloc FS_BLOCK         := 4096
+alloc FS_BLOCK_SECTORS := 8
+
+# Superblock. Checksummed up to SB_CRC.
+alloc SB_MAGIC         := 0               # "OMGFS02", 0
+alloc SB_VERSION       := 8               # u32: 2
+alloc SB_BLOCK         := 12              # u32: 4096
+alloc SB_BLOCKS        := 16              # u32: blocks in the filesystem
+alloc SB_TABLE         := 20              # u32: blocks in one copy of the table
+alloc SB_CRC           := 508             # u32
+
+# Header of a table copy. Checksummed up to TH_CRC.
+alloc TH_MAGIC         := 0               # "OMGTABLE"
+alloc TH_SERIAL        := 8               # u64: the newer copy has the higher one
+alloc TH_BLOCKS        := 16              # u32: same as SB_TABLE
+alloc TH_CRCS          := 64              # u32 for every block of the table
+alloc TH_CRC           := 4092            # u32
+alloc FS_TABLE_MAX     := 1000            # blocks, so that TH_CRCS fits
+
+# Entry. Number 0 is the root directory, which is its own parent.
+alloc ENT_SIZE         := 128
+alloc ENT_PER_BLOCK    := 32
+alloc E_KIND           := 0               # u32: ENT_FREE, ENT_FILE or ENT_DIR
+alloc E_PARENT         := 4               # u32
+alloc E_SIZE           := 8               # u64, in bytes
+alloc E_MTIME          := 16              # u64, seconds since 1970
+alloc E_MODE           := 24              # u32, rwxrwxrwx
+alloc E_EXTENTS        := 28              # u32: how many extents
+alloc E_LIST           := 32              # u32: the first list block, or 0
+alloc E_EXT            := 40              # three extents, when there are no more
+alloc E_NAME           := 64              # 63 bytes and a NUL
+alloc ENT_NAME_MAX     := 63
+alloc ENT_INLINE       := 3
+
+alloc ENT_FREE         := 0
+alloc ENT_FILE         := 1
+alloc ENT_DIR          := 2
+
+# An extent is where a stretch of a file is: first block (u32) and how many
+# (u32). First block 0 is a stretch of zeros that takes no room.
+#
+# A file with more than three has all of them in a chain of list blocks.
+alloc LB_MAGIC         := 0               # u32: "OMGX"
+alloc LB_COUNT         := 4               # u32
+alloc LB_NEXT          := 8               # u32: next list block, or 0
+alloc LB_CRC           := 12              # u32, computed with this field 0
+alloc LB_EXT           := 16
+alloc LB_MAX           := 510
+
+alloc FS_SB_MAGIC      := 0x00323053_46474D4F
+alloc FS_TH_MAGIC      := 0x454C4241_54474D4F
+alloc FS_LB_MAGIC      := 0x58474D4F
+
+# === A Mounted Volume =======================================================
+
+alloc V_RAM            := 0               # address of a volume in memory, 0 for the disk
+alloc V_BLOCKS         := 8
+alloc V_TABLE          := 16              # table blocks
+alloc V_ENTRIES        := 24
+alloc V_DATA           := 32              # first data block
+alloc V_ENTS           := 40              # the table
+alloc V_CRCS           := 48              # u32 for every table block
+alloc V_STALE          := 56              # byte for every table block of either copy:
+                                          # 1 when the disk has something else
+alloc V_ACTIVE         := 64              # the copy that counts, 0 or 1
+alloc V_SERIAL         := 72
+alloc V_BITS           := 80              # a bit for every block, 1 = in use
+alloc V_FREE           := 88
+alloc V_RESERVED       := 96              # free blocks promised to unwritten pages
+alloc V_HINT           := 104             # where to look for free blocks
+alloc V_READONLY       := 112
+alloc V_CHANGES        := 120             # goes up when the table changes
+alloc V_BUF            := 128             # FS_BOUNCE blocks for the disk driver
+alloc V_PAGE           := 136             # one block
+alloc V_HOLDS          := 144             # u16 for every entry: who is in that directory
+alloc V_UNDO_N         := 152
+alloc V_UNDO           := 160             # copies of the entries this change touched
+alloc V_MARK           := 168             # disk_mark() before the first write since the last
+                                          # commit, -1 when there was none
+alloc V_DEAD           := 176             # its disk is gone: nothing can be read or written
+alloc V_SIZE           := 184
+
+alloc FS_BOUNCE        := 32              # blocks moved in one disk command
+alloc FS_UNDO_MAX      := 8
+alloc FS_SPARE         := 8               # blocks kept for extent lists
+alloc FS_MAX_FILE      := 0x40000000      # 1 GiB
+
+alloc FS_ROOT          := 0
+
+alloc fs_vol           := 0               # the volume all paths are on
+alloc fs_on_disk       := 0               # 0: in memory, gone at power-off
+alloc fs_crc_table     := 0
+alloc fs_changing      := 0               # the table is between two states
+alloc fs_lost          := -1              # serial of a table copy that cannot be read
+alloc fs_got           := 0               # second result of fs_alloc_run
+alloc fs_leaf          := 0               # last component of a path, from
+alloc fs_leaf_len      := 0               # fs_walk_parent
+
+# === Open Files =============================================================
+#
+# One object for every file that is open, however many have it open. It knows
+# where every block of the file is and keeps the ones that were used in memory,
+# in pages. Changed pages go to free blocks; the table learns about them, and
+# the old blocks become free, when the file is closed or synced.
+
+alloc OF_VOL           := 0
+alloc OF_REFS          := 8
+alloc OF_ENT           := 16              # the entry, -1 once the file is deleted
+alloc OF_LEN           := 24
+alloc OF_CHANGED       := 32              # differs from what the table says
+alloc OF_RECS          := 40              # a record for every block
+alloc OF_NRECS         := 48
+alloc OF_CAP           := 56
+alloc OF_LIST          := 64              # its list blocks, u32 each
+alloc OF_NLIST         := 72
+alloc OF_CLEAN         := 80              # pages in memory that are on the disk
+alloc OF_DIRTY         := 88              # and that are not yet
+alloc OF_HAND          := 96              # where to look for a page to drop
+alloc OF_FAILED        := 104             # what was written was lost: say so once
+alloc OF_SIZE          := 112
+alloc OF_MAX           := 64
+
+alloc REC_SIZE         := 16
+alloc REC_PAGE         := 0               # u64: its page, plus 1 when dirty; or 0
+alloc REC_NOW          := 8               # u32: where it is, 0 = zeros
+alloc REC_OLD          := 12              # u32: where the table on the disk has it
+
+alloc OF_CLEAN_MAX     := 256             # pages
+alloc OF_DIRTY_MAX     := 512
+
+alloc of_table         := 0
+
+# === Lock ===================================================================
+
+# One task at a time. The lock may be taken again by the task that has it, so
+# that a caller can hold it over several calls.
+proc fs_enter() {
+    if sched_enabled == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    loop fs_owner != 0 and fs_owner != sched_cur + 1 {
+        sched_wait(CHAN_FS, -1)
+    }
+    fs_owner := sched_cur + 1
+    fs_depth += 1
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc fs_leave() {
+    if sched_enabled == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    fs_depth -= 1
+    if fs_depth == 0 {
+        fs_owner := 0
+        sched_wake(CHAN_FS)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# A task ended while it had the lock. The disk is fine, as it always is, but if
+# the table in memory was being changed it cannot be trusted any more.
+proc fs_lock_lost() {
+    if fs_changing != 0 and fs_vol != 0 {
+        __poke64(fs_vol + V_READONLY, 1)
+        ser_puts("[FS] A task ended while it changed the filesystem. No more writes until a restart.\n")
+    }
+    return 0
+}
+
+# === Blocks =================================================================
+
+proc fs_crc(p, n) {
+    alloc crc := 0xFFFFFFFF
+    alloc end := p + n
+    alloc at := p
+    loop at < end {
+        crc := __lsr(crc, 8) ^ __peek32(fs_crc_table + ((crc ^ __peek8(at)) & 255) * 4)
+        at += 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+proc fs_crc_init() {
+    fs_crc_table := kcalloc(1024)
+    if fs_crc_table == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < 256 {
+        alloc c := i
+        alloc k := 0
+        loop k < 8 {
+            if (c & 1) != 0 {
+                c := __lsr(c, 1) ^ 0xEDB88320
+            } else {
+                c := __lsr(c, 1)
+            }
+            k += 1
+        }
+        __poke32(fs_crc_table + i * 4, c)
+        i += 1
+    }
+    return 1
+}
+
+# Volumes in memory can lose power, for the self-test: see fs_ram_write.
+alloc fs_ram_writes    := 0
+alloc fs_ram_cut       := -1
+alloc fs_ram_lose      := -1
+alloc fs_ram_lost      := 0
+alloc fs_ram_dead      := 0
+alloc fs_ram_flushes   := 0
+alloc fs_ram_refuse    := 0               # a bit for every flush that fails
+
+proc fs_block_read(v, block, n, buf) {
+    if __peek64(v + V_DEAD) != 0 {
+        return 0
+    }
+    if block < 0 or n <= 0 or block > __peek64(v + V_BLOCKS) - n {
+        return 0
+    }
+    alloc ram := __peek64(v + V_RAM)
+    if ram != 0 {
+        __memcpy(buf, ram + block * FS_BLOCK, n * FS_BLOCK)
+        return 1
+    }
+    return disk_read(bi_fs_lba + block * FS_BLOCK_SECTORS, n * FS_BLOCK_SECTORS, buf)
+}
+
+# The write may still be in the disk's cache when this returns.
+proc fs_block_write(v, block, n, buf) {
+    if __peek64(v + V_DEAD) != 0 {
+        return 0
+    }
+    if block < 0 or n <= 0 or block > __peek64(v + V_BLOCKS) - n {
+        return 0
+    }
+    alloc ram := __peek64(v + V_RAM)
+    if ram != 0 {
+        alloc i := 0
+        loop i < n {
+            fs_ram_write(ram + (block + i) * FS_BLOCK, buf + i * FS_BLOCK)
+            i += 1
+        }
+        return 1
+    }
+    if __peek64(v + V_MARK) < 0 { __poke64(v + V_MARK, disk_mark()) }
+    return disk_write_nf(bi_fs_lba + block * FS_BLOCK_SECTORS, n * FS_BLOCK_SECTORS, buf)
+}
+
+# With fs_ram_cut = n, the power goes in the middle of write number n: half of
+# it is there and nothing after it. With fs_ram_lose = n, write number n is
+# still in the disk's cache when the power goes, while later ones made it.
+proc fs_ram_write(to, from) {
+    if fs_ram_dead != 0 {
+        return 0
+    }
+    alloc nr := fs_ram_writes
+    fs_ram_writes += 1
+    if nr == fs_ram_lose {
+        fs_ram_lost := 1
+        return 0
+    }
+    if nr == fs_ram_cut {
+        __memcpy(to, from, FS_BLOCK >> 1)
+        fs_ram_dead := 1
+        return 0
+    }
+    return __memcpy(to, from, FS_BLOCK)
+}
+
+proc fs_block_flush(v) {
+    if __peek64(v + V_DEAD) != 0 {
+        return 0
+    }
+    if __peek64(v + V_RAM) != 0 {
+        if fs_ram_lost != 0 {
+            fs_ram_dead := 1
+        }
+        fs_ram_flushes += 1
+        return (__lsr(fs_ram_refuse, fs_ram_flushes - 1) & 1) == 0
+    }
+    if __peek64(v + V_MARK) < 0 {
+        return 1
+    }
+    return disk_flush(__peek64(v + V_MARK))
+}
+
+proc fs_bit(v, block) {
+    return (__peek8(__peek64(v + V_BITS) + (block >> 3)) >> (block & 7)) & 1
+}
+
+proc fs_take(v, block) {
+    alloc at := __peek64(v + V_BITS) + (block >> 3)
+    __poke8(at, __peek8(at) | (1 << (block & 7)))
+    __poke64(v + V_FREE, __peek64(v + V_FREE) - 1)
+    return 0
+}
+
+proc fs_release(v, block) {
+    if block == 0 or fs_bit(v, block) == 0 {
+        return 0
+    }
+    alloc at := __peek64(v + V_BITS) + (block >> 3)
+    __poke8(at, __peek8(at) & (255 ^ (1 << (block & 7))))
+    __poke64(v + V_FREE, __peek64(v + V_FREE) + 1)
+    return 0
+}
+
+# Take up to `want` free blocks in a row: the first stretch that is long enough,
+# or else the longest there is. Returns its first block, with its length in
+# fs_got, or 0 when nothing is free.
+proc fs_alloc_run(v, want) {
+    alloc blocks := __peek64(v + V_BLOCKS)
+    alloc bits := __peek64(v + V_BITS)
+    alloc at := __peek64(v + V_HINT)
+    alloc left := blocks - __peek64(v + V_DATA)
+    alloc best := 0
+    fs_got := 0
+    loop left > 0 {
+        if at >= blocks {
+            at := __peek64(v + V_DATA)
+        }
+        if (at & 63) == 0 and left >= 64 {
+            if __peek64(bits + (at >> 3)) == -1 {
+                at += 64
+                left -= 64
+                continue
+            }
+        }
+        if fs_bit(v, at) != 0 {
+            at += 1
+            left -= 1
+            continue
+        }
+        alloc start := at
+        loop at < blocks and at - start < want {
+            if fs_bit(v, at) != 0 {
+                break
+            }
+            at += 1
+        }
+        if at - start > fs_got {
+            best := start
+            fs_got := at - start
+            if fs_got == want {
+                break
+            }
+        }
+        left -= at - start
+    }
+    alloc i := 0
+    loop i < fs_got {
+        fs_take(v, best + i)
+        i += 1
+    }
+    if best != 0 {
+        __poke64(v + V_HINT, best + fs_got)
+    }
+    return best
+}
+
+# === Entries ================================================================
+
+proc fs_ent(v, idx) {
+    return __peek64(v + V_ENTS) + idx * ENT_SIZE
+}
+
+proc fs_kind(v, idx) {
+    if idx < 0 or idx >= __peek64(v + V_ENTRIES) {
+        return ENT_FREE
+    }
+    return __peek32(fs_ent(v, idx) + E_KIND)
+}
+
+# Call before changing an entry. The change is on the disk after fs_commit, or
+# gone after fs_undo.
+proc fs_touch(v, idx) {
+    fs_changing := 1
+    alloc n := __peek64(v + V_UNDO_N)
+    alloc at := __peek64(v + V_UNDO)
+    alloc i := 0
+    loop i < n {
+        if __peek64(at + i * (ENT_SIZE + 8)) == idx {
+            return fs_ent(v, idx)
+        }
+        i += 1
+    }
+    if n == FS_UNDO_MAX {
+        kernel_panic("fs_touch: more entries in one change than there is room for")
+    }
+    __poke64(at + n * (ENT_SIZE + 8), idx)
+    __memcpy(at + n * (ENT_SIZE + 8) + 8, fs_ent(v, idx), ENT_SIZE)
+    __poke64(v + V_UNDO_N, n + 1)
+    alloc stale := __peek64(v + V_STALE)
+    __poke8(stale + (idx >> 5), 1)
+    __poke8(stale + __peek64(v + V_TABLE) + (idx >> 5), 1)
+    return fs_ent(v, idx)
+}
+
+proc fs_undo(v) {
+    alloc at := __peek64(v + V_UNDO)
+    alloc i := __peek64(v + V_UNDO_N) - 1
+    loop i >= 0 {
+        __memcpy(fs_ent(v, __peek64(at + i * (ENT_SIZE + 8))), at + i * (ENT_SIZE + 8) + 8, ENT_SIZE)
+        i -= 1
+    }
+    __poke64(v + V_UNDO_N, 0)
+    fs_changing := 0
+    return 0
+}
+
+# Make every change since the last commit permanent, all of them or none.
+proc fs_commit(v) {
+    if __peek64(v + V_READONLY) != 0 {
+        fs_undo(v)
+        return 0 - EROFS
+    }
+    alloc r := fs_commit_table(v)
+    if r < 0 {
+        fs_undo(v)
+        fs_recover(v)
+        return r
+    }
+    __poke64(v + V_UNDO_N, 0)
+    __poke64(v + V_CHANGES, __peek64(v + V_CHANGES) + 1)
+    fs_changing := 0
+    return 0
+}
+
+proc fs_commit_table(v) {
+    alloc count := __peek64(v + V_TABLE)
+    alloc crcs := __peek64(v + V_CRCS)
+    alloc copy := 1 - __peek64(v + V_ACTIVE)
+    alloc stale := __peek64(v + V_STALE) + copy * count
+    alloc i := 0
+    loop i < count {
+        if __peek8(stale + i) != 0 {
+            alloc block := __peek64(v + V_ENTS) + i * FS_BLOCK
+            __poke32(crcs + i * 4, fs_crc(block, FS_BLOCK))
+            if fs_block_write(v, 3 + copy * count + i, 1, block) == 0 {
+                return 0 - EIO
+            }
+        }
+        i += 1
+    }
+    # The files' blocks and the table have to be there before the header says
+    # that they are.
+    if fs_block_flush(v) == 0 {
+        return 0 - EIO
+    }
+    alloc h := __peek64(v + V_PAGE)
+    __memset(h, 0, FS_BLOCK)
+    __poke64(h + TH_MAGIC, FS_TH_MAGIC)
+    __poke64(h + TH_SERIAL, __peek64(v + V_SERIAL) + 1)
+    __poke32(h + TH_BLOCKS, count)
+    __memcpy(h + TH_CRCS, crcs, count * 4)
+    __poke32(h + TH_CRC, fs_crc(h, TH_CRC))
+    if fs_block_write(v, 1 + copy, 1, h) == 0 or fs_block_flush(v) == 0 {
+        return 0 - EIO
+    }
+    __memset(stale, 0, count)
+    __poke64(v + V_MARK, -1)
+    __poke64(v + V_SERIAL, __peek64(v + V_SERIAL) + 1)
+    __poke64(v + V_ACTIVE, copy)
+    return 0
+}
+
+# The disk did not take a commit, and may have lost anything written since the
+# last one. That one is what counts again. The failed one may be on the disk in
+# spite of the error, and refers to blocks that are now free: it has to be made
+# invalid before they are used for something else.
+proc fs_recover(v) {
+    alloc h := __peek64(v + V_PAGE)
+    __memset(h, 0, FS_BLOCK)
+    __poke64(v + V_MARK, -1)
+    alloc ok := fs_block_write(v, 2 - __peek64(v + V_ACTIVE), 1, h)
+    if ok != 0 {
+        ok := fs_block_flush(v)
+    }
+    alloc i := 0
+    loop i < OF_MAX {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == v and __peek64(f + OF_CHANGED) != 0 and __peek64(f + OF_ENT) >= 0 {
+            of_revert(f)
+            __poke64(f + OF_FAILED, 1)
+        }
+        i += 1
+    }
+    if ok != 0 {
+        ser_puts("[FS] The disk did not take a write. The files are as they were before it.\n")
+        return 0
+    }
+    __poke64(v + V_READONLY, 1)
+    ser_puts("[FS] The disk does not take writes. There will be no more until a restart.\n")
+    return 0
+}
+
+# Where the blocks of a file are, as the table says. Returns a list to kfree:
+# the number of extents (u64), the number of list blocks (u64), the extents,
+# the list blocks (u32 each). 0 when it makes no sense, or the disk or memory
+# fails.
+proc fs_extents(v, ent) {
+    alloc n := __peek32(ent + E_EXTENTS)
+    alloc nl := 0
+    if n > ENT_INLINE {
+        nl := (n + LB_MAX - 1) // LB_MAX
+    }
+    if n > __peek64(v + V_BLOCKS) or __ult(FS_MAX_FILE, __peek64(ent + E_SIZE)) {
+        return 0
+    }
+    alloc out := kcalloc(16 + n * 8 + nl * 4)
+    if out == 0 {
+        return 0
+    }
+    __poke64(out, n)
+    __poke64(out + 8, nl)
+    alloc ok := 1
+    if nl == 0 {
+        __memcpy(out + 16, ent + E_EXT, n * 8)
+    }
+    alloc page := __peek64(v + V_PAGE)
+    alloc block := __peek32(ent + E_LIST)
+    alloc i := 0
+    loop i < nl and ok != 0 {
+        if block < __peek64(v + V_DATA) or fs_block_read(v, block, 1, page) == 0 {
+            ok := 0
+            break
+        }
+        alloc crc := __peek32(page + LB_CRC)
+        __poke32(page + LB_CRC, 0)
+        alloc here := n - i * LB_MAX
+        if here > LB_MAX { here := LB_MAX }
+        if __peek32(page + LB_MAGIC) != FS_LB_MAGIC or crc != fs_crc(page, FS_BLOCK) or __peek32(page + LB_COUNT) != here {
+            ok := 0
+            break
+        }
+        __memcpy(out + 16 + i * LB_MAX * 8, page + LB_EXT, here * 8)
+        __poke32(out + 16 + n * 8 + i * 4, block)
+        block := __peek32(page + LB_NEXT)
+        i += 1
+    }
+    if block != 0 {
+        ok := 0
+    }
+    # Together they are as long as the file, and all in the data area.
+    alloc total := 0
+    i := 0
+    loop i < n and ok != 0 {
+        alloc start := __peek32(out + 16 + i * 8)
+        alloc count := __peek32(out + 16 + i * 8 + 4)
+        if count == 0 { ok := 0 }
+        if start != 0 and (start < __peek64(v + V_DATA) or start + count > __peek64(v + V_BLOCKS)) { ok := 0 }
+        total += count
+        i += 1
+    }
+    if total != (__peek64(ent + E_SIZE) + FS_BLOCK - 1) >> 12 {
+        ok := 0
+    }
+    if ok == 0 {
+        kfree(out)
+        return 0
+    }
+    return out
+}
+
+# Mark the blocks of a file as in use. Returns 0 if one already is.
+proc fs_take_extents(v, list) {
+    alloc n := __peek64(list)
+    alloc nl := __peek64(list + 8)
+    alloc ok := 1
+    alloc i := 0
+    loop i < n + nl {
+        alloc at := __peek32(list + 16 + n * 8 + (i - n) * 4)
+        alloc end := at + 1
+        if i < n {
+            at := __peek32(list + 16 + i * 8)
+            end := at + __peek32(list + 16 + i * 8 + 4)
+        }
+        loop at != 0 and at < end {
+            if fs_bit(v, at) != 0 {
+                ok := 0
+            } else {
+                fs_take(v, at)
+            }
+            at += 1
+        }
+        i += 1
+    }
+    return ok
+}
+
+# Check every entry and mark what is in use. Returns how many entries make no
+# sense: with the checksums right, that is a bug and not a power cut.
+proc fs_scan(v) {
+    alloc blocks := __peek64(v + V_BLOCKS)
+    alloc bits := __peek64(v + V_BITS)
+    alloc data := __peek64(v + V_DATA)
+    alloc count := __peek64(v + V_ENTRIES)
+    __memset(bits, 0, ((blocks + 63) >> 6) * 8)
+    __poke64(v + V_FREE, blocks)
+    alloc i := 0
+    loop i < data {
+        fs_take(v, i)
+        i += 1
+    }
+    # The bits after the last block.
+    i := blocks
+    loop (i & 63) != 0 {
+        fs_take(v, i)
+        __poke64(v + V_FREE, __peek64(v + V_FREE) + 1)
+        i += 1
+    }
+    alloc bad := 0
+    if fs_kind(v, FS_ROOT) != ENT_DIR or __peek32(fs_ent(v, FS_ROOT) + E_PARENT) != FS_ROOT {
+        bad += 1
+    }
+    i := 1
+    loop i < count {
+        alloc e := fs_ent(v, i)
+        alloc kind := __peek32(e + E_KIND)
+        if kind != ENT_FREE {
+            alloc ok := kind == ENT_FILE or kind == ENT_DIR
+            alloc len := cstr_len(e + E_NAME)
+            if len == 0 or len > ENT_NAME_MAX { ok := 0 }
+            # Up through its parents to the root, in no more steps than there
+            # are entries.
+            alloc up := i
+            alloc steps := 0
+            loop up != FS_ROOT and ok != 0 {
+                up := __peek32(fs_ent(v, up) + E_PARENT)
+                steps += 1
+                if fs_kind(v, up) != ENT_DIR or steps > count { ok := 0 }
+            }
+            if kind == ENT_FILE and ok != 0 {
+                alloc list := fs_extents(v, e)
+                if list == 0 {
+                    ok := 0
+                } else {
+                    ok := fs_take_extents(v, list)
+                    kfree(list)
+                }
+            }
+            if ok == 0 { bad += 1 }
+        }
+        i += 1
+    }
+    return bad
+}
+
+# === Mounting ===============================================================
+
+proc fs_close_volume(v) {
+    if v == 0 {
+        return 0
+    }
+    pmm_free_range(__peek64(v + V_ENTS), __peek64(v + V_TABLE))
+    pmm_free_range(__peek64(v + V_BUF), FS_BOUNCE)
+    pmm_free_page(__peek64(v + V_PAGE))
+    kfree(__peek64(v + V_CRCS))
+    kfree(__peek64(v + V_STALE))
+    kfree(__peek64(v + V_BITS))
+    kfree(__peek64(v + V_HOLDS))
+    kfree(__peek64(v + V_UNDO))
+    kfree(v)
+    return 0
+}
+
+# A volume object with everything but its table read. ram = 0 is the disk.
+proc fs_new_volume(ram, blocks, table) {
+    alloc v := kcalloc(V_SIZE)
+    if v == 0 {
+        return 0
+    }
+    alloc entries := table * ENT_PER_BLOCK
+    __poke64(v + V_RAM, ram)
+    __poke64(v + V_BLOCKS, blocks)
+    __poke64(v + V_TABLE, table)
+    __poke64(v + V_ENTRIES, entries)
+    __poke64(v + V_DATA, 3 + 2 * table)
+    __poke64(v + V_HINT, 3 + 2 * table)
+    __poke64(v + V_ENTS, pmm_alloc_pages(table))
+    __poke64(v + V_BUF, pmm_alloc_pages(FS_BOUNCE))
+    __poke64(v + V_PAGE, pmm_alloc_page())
+    __poke64(v + V_CRCS, kcalloc(table * 4))
+    __poke64(v + V_STALE, kcalloc(table * 2))
+    __poke64(v + V_BITS, kcalloc(((blocks + 63) >> 6) * 8))
+    __poke64(v + V_HOLDS, kcalloc(entries * 2))
+    __poke64(v + V_UNDO, kcalloc(FS_UNDO_MAX * (ENT_SIZE + 8)))
+    alloc ok := __peek64(v + V_ENTS) != 0 and __peek64(v + V_BUF) != 0 and __peek64(v + V_PAGE) != 0
+    if __peek64(v + V_CRCS) == 0 or __peek64(v + V_STALE) == 0 or __peek64(v + V_BITS) == 0 { ok := 0 }
+    if __peek64(v + V_HOLDS) == 0 or __peek64(v + V_UNDO) == 0 { ok := 0 }
+    if ok == 0 {
+        fs_close_volume(v)
+        return 0
+    }
+    return v
+}
+
+# Read table copy number `copy` if it is whole. Returns its serial, or -1. The
+# header is written last. So when that is whole and the table is not, the disk
+# has damaged it, and not a power cut: fs_lost is the serial then.
+proc fs_read_copy(v, copy) {
+    alloc h := __peek64(v + V_PAGE)
+    alloc count := __peek64(v + V_TABLE)
+    alloc crcs := __peek64(v + V_CRCS)
+    if fs_block_read(v, 1 + copy, 1, h) == 0 {
+        return -1
+    }
+    if __peek64(h + TH_MAGIC) != FS_TH_MAGIC or __peek32(h + TH_CRC) != fs_crc(h, TH_CRC) or __peek32(h + TH_BLOCKS) != count {
+        return -1
+    }
+    alloc serial := __peek64(h + TH_SERIAL)
+    __memcpy(crcs, h + TH_CRCS, count * 4)
+    alloc i := 0
+    loop i < count {
+        alloc block := __peek64(v + V_ENTS) + i * FS_BLOCK
+        alloc whole := fs_block_read(v, 3 + copy * count + i, 1, block)
+        if whole != 0 { whole := fs_crc(block, FS_BLOCK) == __peek32(crcs + i * 4) }
+        if whole == 0 {
+            if serial > fs_lost { fs_lost := serial }
+            return -1
+        }
+        i += 1
+    }
+    return serial
+}
+
+# Mount the filesystem on the disk, or the one in memory at `ram` that is
+# `limit` blocks long. Returns the volume, or 0 when there is none that is
+# whole.
+proc fs_mount(ram, limit) {
+    alloc sb := pmm_alloc_page()
+    if sb == 0 {
+        return 0
+    }
+    alloc ok := 1
+    if ram != 0 {
+        __memcpy(sb, ram, FS_BLOCK)
+    } else {
+        ok := disk_read(bi_fs_lba, FS_BLOCK_SECTORS, sb)
+    }
+    alloc blocks := __peek32(sb + SB_BLOCKS)
+    alloc table := __peek32(sb + SB_TABLE)
+    if __peek64(sb + SB_MAGIC) != FS_SB_MAGIC or __peek32(sb + SB_CRC) != fs_crc(sb, SB_CRC) { ok := 0 }
+    if __peek32(sb + SB_VERSION) != 2 or __peek32(sb + SB_BLOCK) != FS_BLOCK { ok := 0 }
+    if table == 0 or table > FS_TABLE_MAX or blocks < 4 + 2 * table { ok := 0 }
+    if ram != 0 and blocks > limit { ok := 0 }
+    pmm_free_page(sb)
+    if ok == 0 {
+        return 0
+    }
+    alloc v := fs_new_volume(ram, blocks, table)
+    if v == 0 {
+        return 0
+    }
+    # Both serials first, so that the newer copy is tried first and an older
+    # one is only what is left.
+    fs_lost := -1
+    alloc s0 := fs_read_copy(v, 0)
+    alloc s1 := fs_read_copy(v, 1)
+    alloc active := 1
+    alloc serial := s1
+    if s0 > s1 {
+        active := 0
+        serial := fs_read_copy(v, 0)
+    }
+    if serial < 0 {
+        fs_close_volume(v)
+        return 0
+    }
+    __poke64(v + V_ACTIVE, active)
+    __poke64(v + V_SERIAL, serial)
+    __poke64(v + V_MARK, -1)
+    # Nothing is known about the other copy.
+    __memset(__peek64(v + V_STALE) + (1 - active) * table, 1, table)
+    alloc bad := fs_scan(v)
+    if bad != 0 {
+        __poke64(v + V_READONLY, 1)
+        ser_puts("[FS] ")
+        ser_dec(bad)
+        ser_puts(" files or directories are damaged. Nothing will be written.\n")
+    }
+    if fs_lost > serial {
+        # Blocks that only the older state has may have something else in them.
+        __poke64(v + V_READONLY, 1)
+        ser_puts("[FS] The newest table of the files is damaged, and the one before it is used. Nothing will be written.\n")
+    }
+    return v
+}
+
+# How many blocks of table a volume of this many blocks gets: an entry for
+# every four blocks.
+proc fs_table_blocks(blocks) {
+    alloc table := blocks >> 7
+    if table < 1 { return 1 }
+    if table > FS_TABLE_MAX { return FS_TABLE_MAX }
+    return table
+}
+
+# Make an empty filesystem in memory. Returns 1.
+proc fs_format_ram(ram, blocks) {
+    alloc table := fs_table_blocks(blocks)
+    __memset(ram, 0, (3 + 2 * table) * FS_BLOCK)
+    __poke64(ram + SB_MAGIC, FS_SB_MAGIC)
+    __poke32(ram + SB_VERSION, 2)
+    __poke32(ram + SB_BLOCK, FS_BLOCK)
+    __poke32(ram + SB_BLOCKS, blocks)
+    __poke32(ram + SB_TABLE, table)
+    __poke32(ram + SB_CRC, fs_crc(ram, SB_CRC))
+    alloc root := ram + 3 * FS_BLOCK
+    __poke32(root + E_KIND, ENT_DIR)
+    __poke64(root + E_MTIME, clock_unix())
+    __poke32(root + E_MODE, 0x1ED)
+    alloc h := ram + FS_BLOCK
+    __poke64(h + TH_MAGIC, FS_TH_MAGIC)
+    __poke64(h + TH_SERIAL, 1)
+    __poke32(h + TH_BLOCKS, table)
+    alloc i := 0
+    loop i < table {
+        __poke32(h + TH_CRCS + i * 4, fs_crc(root + i * FS_BLOCK, FS_BLOCK))
+        i += 1
+    }
+    __poke32(h + TH_CRC, fs_crc(h, TH_CRC))
+    return 1
+}
+
+# Mount the disk. Without one that has a filesystem, files live in memory: all
+# of it works, and nothing survives a restart. Such a disk is not written to.
+proc fs_init() {
+    of_table := kcalloc(OF_MAX * OF_SIZE)
+    if of_table == 0 or fs_crc_init() == 0 {
+        return 0
+    }
+    fs_vol := fs_attach()
+    return fs_vol != 0
+}
+
+# The volume on the disk that has one (disk_fs), or an empty one in memory.
+# Returns 0 when there is no room for that.
+proc fs_attach() {
+    fs_on_disk := 0
+    if disk_fs != 0 {
+        alloc v := fs_mount(0, 0)
+        if v != 0 {
+            fs_on_disk := 1
+            return v
+        }
+        ser_puts("[FS] The filesystem on the disk cannot be used. The disk is left as it is.\n")
+    }
+    alloc blocks := 256
+    alloc ram := pmm_alloc_pages(blocks)
+    if ram == 0 {
+        return 0
+    }
+    fs_format_ram(ram, blocks)
+    return fs_mount(ram, blocks)
+}
+
+# The disk with the files is gone, or there is one now: go on with what
+# disk_fs says. Files that are still open can neither be read nor written any
+# more, and closing one says so if something had not been on the disk yet.
+# Whoever was in a directory is in the topmost one now.
+proc fs_remount() {
+    fs_enter()
+    alloc old := fs_vol
+    __poke64(old + V_DEAD, 1)
+    alloc v := fs_attach()
+    if v == 0 {
+        fs_leave()
+        return 0
+    }
+    alloc i := 0
+    loop i < OF_MAX {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == old {
+            if __peek64(f + OF_CHANGED) != 0 { __poke64(f + OF_FAILED, 1) }
+            __poke64(f + OF_ENT, -1)            # like one that was deleted
+        }
+        i += 1
+    }
+    fs_changing := 0
+    fs_vol := v
+    proc_to_root()
+    gui_to_root()
+    fs_bury(old)
+    fs_leave()
+    return 1
+}
+
+# Free a volume whose disk is gone, once no file on it is open.
+proc fs_bury(v) {
+    if __peek64(v + V_DEAD) == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < OF_MAX {
+        if __peek64(of_ptr(i) + OF_REFS) != 0 and __peek64(of_ptr(i) + OF_VOL) == v {
+            return 0
+        }
+        i += 1
+    }
+    alloc ram := __peek64(v + V_RAM)
+    if ram != 0 { pmm_free_range(ram, __peek64(v + V_BLOCKS)) }
+    return fs_close_volume(v)
+}
+
+# === Paths ==================================================================
+
+# The entry of `len` bytes at `name` in directory `dir`, or -ENOENT.
+proc fs_child(v, dir, name, len) {
+    alloc count := __peek64(v + V_ENTRIES)
+    alloc e := fs_ent(v, 1)
+    alloc i := 1
+    loop i < count {
+        if __peek32(e + E_PARENT) == dir and __peek32(e + E_KIND) != ENT_FREE {
+            if __peek8(e + E_NAME + len) == 0 {
+                if __memcmp(e + E_NAME, name, len) == 0 {
+                    return i
+                }
+            }
+        }
+        e += ENT_SIZE
+        i += 1
+    }
+    return 0 - ENOENT
+}
+
+# Follow the first n bytes of a path from `dir`, or from the root when it
+# starts with a slash. Returns the entry, or an error.
+proc fs_walk_n(v, dir, path, n) {
+    alloc cur := dir
+    alloc at := 0
+    if n > 0 and __peek8(path) == 47 {
+        cur := FS_ROOT
+    }
+    loop at < n {
+        if __peek8(path + at) == 47 {
+            # Also what makes "file/" an error.
+            if fs_kind(v, cur) != ENT_DIR {
+                return 0 - ENOTDIR
+            }
+            at += 1
+            continue
+        }
+        alloc len := 0
+        loop at + len < n and __peek8(path + at + len) != 47 {
+            len += 1
+        }
+        if fs_kind(v, cur) != ENT_DIR {
+            return 0 - ENOTDIR
+        }
+        if len > ENT_NAME_MAX {
+            return 0 - ENAMETOOLONG
+        }
+        if len == 1 and __peek8(path + at) == 46 {
+            at += 1
+            continue
+        }
+        if len == 2 and __peek8(path + at) == 46 and __peek8(path + at + 1) == 46 {
+            cur := __peek32(fs_ent(v, cur) + E_PARENT)
+            at += 2
+            continue
+        }
+        cur := fs_child(v, cur, path + at, len)
+        if cur < 0 {
+            return cur
+        }
+        at += len
+    }
+    return cur
+}
+
+# The entry that a path names. "" names nothing.
+proc fs_walk(v, dir, path) {
+    alloc n := cstr_len(path)
+    if n == 0 {
+        return 0 - ENOENT
+    }
+    return fs_walk_n(v, dir, path, n)
+}
+
+# For making and removing names: the directory a path's last component is in.
+# The component itself is left in fs_leaf and fs_leaf_len, whether or not it
+# exists. It cannot be ".", ".." or the root.
+proc fs_walk_parent(v, dir, path) {
+    alloc n := cstr_len(path)
+    if n == 0 {
+        return 0 - ENOENT
+    }
+    loop n > 1 and __peek8(path + n - 1) == 47 {
+        n -= 1
+    }
+    alloc at := n
+    loop at > 0 and __peek8(path + at - 1) != 47 {
+        at -= 1
+    }
+    fs_leaf := path + at
+    fs_leaf_len := n - at
+    if fs_leaf_len > ENT_NAME_MAX {
+        return 0 - ENAMETOOLONG
+    }
+    if fs_leaf_len == 0 or (__peek8(fs_leaf) == 46 and (fs_leaf_len == 1 or (fs_leaf_len == 2 and __peek8(fs_leaf + 1) == 46))) {
+        return 0 - EBUSY
+    }
+    alloc parent := fs_walk_n(v, dir, path, at)
+    if parent >= 0 and fs_kind(v, parent) != ENT_DIR {
+        return 0 - ENOTDIR
+    }
+    return parent
+}
+
+# The path of an entry from the root. Returns its length; what does not fit in
+# max bytes is an error.
+proc fs_path_of(idx, buf, max) {
+    fs_enter()
+    alloc v := fs_vol
+    if fs_kind(v, idx) == ENT_FREE {
+        fs_leave()
+        return 0 - ENOENT                       # of a disk that is gone
+    }
+    alloc len := 0
+    alloc up := idx
+    loop up != FS_ROOT {
+        len += 1 + cstr_len(fs_ent(v, up) + E_NAME)
+        up := __peek32(fs_ent(v, up) + E_PARENT)
+    }
+    alloc r := len
+    if len == 0 {
+        r := 1
+    }
+    if r + 1 > max {
+        fs_leave()
+        return 0 - ENAMETOOLONG
+    }
+    __poke8(buf, 47)
+    __poke8(buf + r, 0)
+    up := idx
+    loop up != FS_ROOT {
+        alloc name := fs_ent(v, up) + E_NAME
+        alloc n := cstr_len(name)
+        len -= n
+        __memcpy(buf + len, name, n)
+        len -= 1
+        __poke8(buf + len, 47)
+        up := __peek32(fs_ent(v, up) + E_PARENT)
+    }
+    fs_leave()
+    return r
+}
+
+# The full path of what `path` means in `dir`. The last component need not
+# exist.
+proc fs_full_path(dir, path, buf, max) {
+    fs_enter()
+    alloc r := fs_walk(fs_vol, dir, path)
+    if r >= 0 {
+        r := fs_path_of(r, buf, max)
+    } else {
+        alloc parent := fs_walk_parent(fs_vol, dir, path)
+        r := parent
+        if parent >= 0 {
+            r := fs_path_of(parent, buf, max)
+            if r > 1 {
+                r := cstr_append_char(buf, 47, max)
+            }
+            if r > 0 and r + fs_leaf_len + 1 > max {
+                r := 0 - ENAMETOOLONG
+            }
+            if r > 0 {
+                __memcpy(buf + r, fs_leaf, fs_leaf_len)
+                __poke8(buf + r + fs_leaf_len, 0)
+                r += fs_leaf_len
+            }
+        }
+    }
+    fs_leave()
+    return r
+}
+
+# A directory that someone is in, or has open, cannot be removed.
+proc fs_hold(idx) {
+    fs_count_holder(idx, 1)
+    return idx
+}
+
+proc fs_unhold(idx) {
+    return fs_count_holder(idx, -1)
+}
+
+proc fs_count_holder(idx, more) {
+    fs_enter()
+    # The disk may be another one since the caller got the number.
+    if idx < __peek64(fs_vol + V_ENTRIES) {
+        alloc at := __peek64(fs_vol + V_HOLDS) + idx * 2
+        alloc n := __peek16(at) + more
+        if n >= 0 { __poke16(at, n) }
+    }
+    return fs_leave()
+}
+
+# === Making and Removing Entries ============================================
+
+proc fs_touch_dir(v, dir) {
+    __poke64(fs_touch(v, dir) + E_MTIME, clock_unix())
+    return 0
+}
+
+proc fs_set_name(ent, name, len) {
+    __memset(ent + E_NAME, 0, ENT_NAME_MAX + 1)
+    __memcpy(ent + E_NAME, name, len)
+    return 0
+}
+
+# A new, empty entry, not yet committed. Returns its number.
+proc fs_new_entry(v, parent, name, len, kind, mode) {
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    alloc count := __peek64(v + V_ENTRIES)
+    alloc i := 1
+    loop i < count and __peek32(fs_ent(v, i) + E_KIND) != ENT_FREE {
+        i += 1
+    }
+    if i == count {
+        return 0 - ENOSPC
+    }
+    alloc e := fs_touch(v, i)
+    __memset(e, 0, ENT_SIZE)
+    __poke32(e + E_KIND, kind)
+    __poke32(e + E_PARENT, parent)
+    __poke64(e + E_MTIME, clock_unix())
+    __poke32(e + E_MODE, mode)
+    fs_set_name(e, name, len)
+    fs_touch_dir(v, parent)
+    return i
+}
+
+proc fs_dir_empty(v, dir) {
+    alloc count := __peek64(v + V_ENTRIES)
+    alloc i := 1
+    loop i < count {
+        alloc e := fs_ent(v, i)
+        if __peek32(e + E_KIND) != ENT_FREE and __peek32(e + E_PARENT) == dir {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+proc fs_mkdir(dir, path) {
+    fs_enter()
+    alloc v := fs_vol
+    alloc parent := fs_walk_parent(v, dir, path)
+    alloc r := parent
+    if parent == 0 - EBUSY {
+        r := 0 - EEXIST
+    }
+    if parent >= 0 {
+        if fs_child(v, parent, fs_leaf, fs_leaf_len) >= 0 {
+            r := 0 - EEXIST
+        } else {
+            r := fs_new_entry(v, parent, fs_leaf, fs_leaf_len, ENT_DIR, 0x1ED)
+            if r > 0 {
+                r := fs_commit(v)
+            }
+        }
+    }
+    fs_leave()
+    return r
+}
+
+proc fs_rmdir(dir, path) {
+    fs_enter()
+    alloc v := fs_vol
+    alloc r := fs_walk_parent(v, dir, path)
+    if r >= 0 {
+        r := fs_child(v, r, fs_leaf, fs_leaf_len)
+    }
+    if r >= 0 {
+        alloc idx := r
+        if fs_kind(v, idx) != ENT_DIR {
+            r := 0 - ENOTDIR
+        } elif fs_dir_empty(v, idx) == 0 {
+            r := 0 - ENOTEMPTY
+        } elif __peek16(__peek64(v + V_HOLDS) + idx * 2) != 0 {
+            r := 0 - EBUSY
+        } else {
+            fs_touch_dir(v, __peek32(fs_ent(v, idx) + E_PARENT))
+            __memset(fs_touch(v, idx), 0, ENT_SIZE)
+            r := fs_commit(v)
+        }
+    }
+    fs_leave()
+    return r
+}
+
+# Delete a file. Whoever has it open keeps what was in it until they close it.
+proc fs_delete(dir, path) {
+    fs_enter()
+    alloc v := fs_vol
+    alloc r := fs_walk(v, dir, path)
+    if r >= 0 {
+        alloc idx := r
+        if fs_kind(v, idx) == ENT_DIR {
+            r := 0 - EISDIR
+        } else {
+            # Its object knows which blocks become free.
+            alloc f := of_get(v, idx)
+            r := f
+            if f > 0 {
+                fs_touch_dir(v, __peek32(fs_ent(v, idx) + E_PARENT))
+                __memset(fs_touch(v, idx), 0, ENT_SIZE)
+                r := fs_commit(v)
+                if r == 0 {
+                    __poke64(f + OF_ENT, -1)
+                }
+                of_put(f)
+            }
+        }
+    }
+    fs_leave()
+    return r
+}
+
+# Give a file or directory another name, in the same or another directory. A
+# file that has the new name already is replaced when `over` is set: at every
+# moment one of the two is there.
+proc fs_rename_to(old_dir, old_path, new_dir, new_path, over) {
+    fs_enter()
+    alloc r := fs_rename_locked(fs_vol, old_dir, old_path, new_dir, new_path, over)
+    fs_leave()
+    return r
+}
+
+proc fs_rename_locked(v, old_dir, old_path, new_dir, new_path, over) {
+    alloc old_parent := fs_walk_parent(v, old_dir, old_path)
+    if old_parent < 0 {
+        return old_parent
+    }
+    alloc idx := fs_child(v, old_parent, fs_leaf, fs_leaf_len)
+    if idx < 0 {
+        return idx
+    }
+    alloc parent := fs_walk_parent(v, new_dir, new_path)
+    if parent < 0 {
+        return parent
+    }
+    alloc kind := fs_kind(v, idx)
+    # A directory cannot go into itself.
+    alloc up := parent
+    loop up != FS_ROOT {
+        if up == idx {
+            return 0 - EINVAL
+        }
+        up := __peek32(fs_ent(v, up) + E_PARENT)
+    }
+    alloc there := fs_child(v, parent, fs_leaf, fs_leaf_len)
+    if there == idx {
+        return 0
+    }
+    alloc f := 0
+    if there >= 0 {
+        if over == 0 {
+            return 0 - EEXIST
+        }
+        if fs_kind(v, there) == ENT_DIR {
+            if kind != ENT_DIR {
+                return 0 - EISDIR
+            }
+            if fs_dir_empty(v, there) == 0 {
+                return 0 - ENOTEMPTY
+            }
+            if __peek16(__peek64(v + V_HOLDS) + there * 2) != 0 {
+                return 0 - EBUSY
+            }
+        } else {
+            if kind == ENT_DIR {
+                return 0 - ENOTDIR
+            }
+            f := of_get(v, there)
+            if f < 0 {
+                return f
+            }
+        }
+        __memset(fs_touch(v, there), 0, ENT_SIZE)
+    }
+    alloc e := fs_touch(v, idx)
+    fs_set_name(e, fs_leaf, fs_leaf_len)
+    __poke32(e + E_PARENT, parent)
+    fs_touch_dir(v, old_parent)
+    fs_touch_dir(v, parent)
+    alloc r := fs_commit(v)
+    if f != 0 {
+        if r == 0 {
+            __poke64(f + OF_ENT, -1)
+        }
+        of_put(f)
+    }
+    return r
+}
+
+proc fs_chmod(dir, path, mode) {
+    fs_enter()
+    alloc v := fs_vol
+    alloc r := fs_walk(v, dir, path)
+    if r >= 0 {
+        __poke32(fs_touch(v, r) + E_MODE, mode & 0x1FF)
+        r := fs_commit(v)
+    }
+    fs_leave()
+    return r
+}
+
+# === Open File Objects ======================================================
+
+proc of_ptr(i) {
+    return of_table + i * OF_SIZE
+}
+
+# The object of a file that is open, or 0.
+proc of_find(v, idx) {
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_ENT) == idx and __peek64(f + OF_VOL) == v {
+            return f
+        }
+        i += 1
+    }
+    return 0
+}
+
+# An object that is no file, and never will be: memory with a file's interface.
+proc of_new(v) {
+    alloc i := 0
+    loop i < OF_MAX {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) == 0 {
+            __memset(f, 0, OF_SIZE)
+            __poke64(f + OF_VOL, v)
+            __poke64(f + OF_REFS, 1)
+            __poke64(f + OF_ENT, -1)
+            return f
+        }
+        i += 1
+    }
+    return 0 - EMFILE
+}
+
+# The object of file `idx`, with one more user, or an error.
+proc of_get(v, idx) {
+    alloc f := of_find(v, idx)
+    if f != 0 {
+        __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+        return f
+    }
+    f := of_new(v)
+    if f < 0 {
+        return f
+    }
+    alloc list := fs_extents(v, fs_ent(v, idx))
+    if list == 0 {
+        __poke64(f + OF_REFS, 0)
+        return 0 - EIO
+    }
+    alloc n := __peek64(list)
+    alloc nl := __peek64(list + 8)
+    alloc size := __peek64(fs_ent(v, idx) + E_SIZE)
+    alloc err := of_grow(f, (size + FS_BLOCK - 1) >> 12)
+    if err == 0 and nl != 0 {
+        alloc keep := kmalloc(nl * 4)
+        if keep == 0 {
+            err := 0 - ENOMEM
+        } else {
+            __memcpy(keep, list + 16 + n * 8, nl * 4)
+            __poke64(f + OF_LIST, keep)
+            __poke64(f + OF_NLIST, nl)
+        }
+    }
+    if err != 0 {
+        kfree(__peek64(f + OF_RECS))
+        kfree(list)
+        __poke64(f + OF_REFS, 0)
+        return err
+    }
+    alloc rec := __peek64(f + OF_RECS)
+    alloc i := 0
+    loop i < n {
+        alloc start := __peek32(list + 16 + i * 8)
+        alloc count := __peek32(list + 16 + i * 8 + 4)
+        alloc k := 0
+        loop k < count {
+            if start != 0 {
+                __poke32(rec + REC_NOW, start + k)
+                __poke32(rec + REC_OLD, start + k)
+            }
+            rec += REC_SIZE
+            k += 1
+        }
+        i += 1
+    }
+    kfree(list)
+    __poke64(f + OF_LEN, size)
+    __poke64(f + OF_ENT, idx)
+    return f
+}
+
+# Make room for records of n blocks. Returns 0 or an error.
+proc of_grow(f, n) {
+    alloc cap := __peek64(f + OF_CAP)
+    if n > cap {
+        alloc want := cap * 2
+        if want < n { want := n }
+        if want < 8 { want := 8 }
+        alloc recs := kcalloc(want * REC_SIZE)
+        if recs == 0 {
+            return 0 - ENOMEM
+        }
+        __memcpy(recs, __peek64(f + OF_RECS), __peek64(f + OF_NRECS) * REC_SIZE)
+        kfree(__peek64(f + OF_RECS))
+        __poke64(f + OF_RECS, recs)
+        __poke64(f + OF_CAP, want)
+    }
+    if n > __peek64(f + OF_NRECS) {
+        __poke64(f + OF_NRECS, n)
+    }
+    return 0
+}
+
+proc of_drop_page(f, rec) {
+    alloc page := __peek64(rec + REC_PAGE)
+    if page == 0 {
+        return 0
+    }
+    if (page & 1) != 0 {
+        alloc v := __peek64(f + OF_VOL)
+        __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - 1)
+        __poke64(f + OF_DIRTY, __peek64(f + OF_DIRTY) - 1)
+    } else {
+        __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) - 1)
+    }
+    pmm_free_page(page & (-FS_BLOCK))
+    __poke64(rec + REC_PAGE, 0)
+    return 0
+}
+
+# Drop pages that are on the disk until no more than `keep` are left.
+proc of_trim(f, keep) {
+    alloc n := __peek64(f + OF_NRECS)
+    alloc hand := __peek64(f + OF_HAND)
+    loop __peek64(f + OF_CLEAN) > keep {
+        if hand >= n { hand := 0 }
+        alloc rec := __peek64(f + OF_RECS) + hand * REC_SIZE
+        if (__peek64(rec + REC_PAGE) & 1) == 0 {
+            of_drop_page(f, rec)
+        }
+        hand += 1
+    }
+    __poke64(f + OF_HAND, hand)
+    return 0
+}
+
+# Bring block i into memory, and with it the ones after it that are next to it
+# on the disk. Returns 0 or an error.
+proc of_load(f, i) {
+    alloc v := __peek64(f + OF_VOL)
+    if __peek64(f + OF_CLEAN) > OF_CLEAN_MAX {
+        of_trim(f, OF_CLEAN_MAX - FS_BOUNCE)
+    }
+    alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+    alloc start := __peek32(rec + REC_NOW)
+    alloc n := 1
+    if start != 0 {
+        loop n < FS_BOUNCE and i + n < __peek64(f + OF_NRECS) {
+            alloc next := rec + n * REC_SIZE
+            if __peek64(next + REC_PAGE) != 0 or __peek32(next + REC_NOW) != start + n {
+                break
+            }
+            n += 1
+        }
+        if fs_block_read(v, start, n, __peek64(v + V_BUF)) == 0 {
+            return 0 - EIO
+        }
+    }
+    alloc k := 0
+    loop k < n {
+        alloc page := pmm_alloc_page()
+        if page == 0 {
+            if k == 0 {
+                return 0 - ENOMEM
+            }
+            break
+        }
+        if start != 0 {
+            __memcpy(page, __peek64(v + V_BUF) + k * FS_BLOCK, FS_BLOCK)
+        }
+        __poke64(rec + k * REC_SIZE + REC_PAGE, page)
+        __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) + 1)
+        k += 1
+    }
+    return 0
+}
+
+# The page of block i, or an error. With `writing`, a block on the disk is set
+# aside for it, so that running out of room shows now and not at the end.
+proc of_page(f, i, writing) {
+    alloc r := of_grow(f, i + 1)
+    if r != 0 {
+        return r
+    }
+    alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+    if __peek64(rec + REC_PAGE) == 0 {
+        r := of_load(f, i)
+        if r != 0 {
+            return r
+        }
+    }
+    alloc page := __peek64(rec + REC_PAGE)
+    if writing != 0 and (page & 1) == 0 {
+        alloc v := __peek64(f + OF_VOL)
+        if __peek64(v + V_READONLY) != 0 {
+            return 0 - EROFS
+        }
+        if __peek64(v + V_FREE) - __peek64(v + V_RESERVED) <= FS_SPARE {
+            return 0 - ENOSPC
+        }
+        __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) + 1)
+        __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) - 1)
+        __poke64(f + OF_DIRTY, __peek64(f + OF_DIRTY) + 1)
+        __poke64(f + OF_CHANGED, 1)
+        page := page | 1
+        __poke64(rec + REC_PAGE, page)
+    }
+    return page & (-FS_BLOCK)
+}
+
+alloc OF_READ          := 0
+alloc OF_WRITE         := 1
+
+# Copy n bytes between the file at `pos` and memory at `addr`, which is in the
+# address space `space`, or in the kernel when that is 0. `how` is access for
+# uvm_copy: what a program may do to the memory. Returns how much was copied,
+# or an error if that is nothing.
+proc of_move(f, pos, space, addr, n, writing, how) {
+    if __peek64(__peek64(f + OF_VOL) + V_DEAD) != 0 {
+        return 0 - EIO
+    }
+    alloc len := __peek64(f + OF_LEN)
+    alloc want := n
+    if writing == OF_READ {
+        if pos >= len {
+            return 0
+        }
+        if want > len - pos { want := len - pos }
+    } else {
+        if pos >= FS_MAX_FILE and n > 0 {
+            return 0 - EFBIG
+        }
+        if want > FS_MAX_FILE - pos { want := FS_MAX_FILE - pos }
+    }
+    alloc done := 0
+    alloc err := 0
+    loop done < want {
+        alloc off := (pos + done) & (FS_BLOCK - 1)
+        alloc part := FS_BLOCK - off
+        if part > want - done { part := want - done }
+        alloc page := of_page(f, (pos + done) >> 12, writing)
+        if page < 0 and page > -4096 {
+            err := page
+            break
+        }
+        if space != 0 {
+            if uvm_copy(space, page + off, addr + done, part, how) == 0 {
+                err := 0 - EFAULT
+                if writing != 0 {
+                    # What is after the end is always zeros.
+                    alloc keep := __peek64(f + OF_LEN) - (pos + done - off)
+                    if keep < 0 { keep := 0 }
+                    if keep < FS_BLOCK { __memset(page + keep, 0, FS_BLOCK - keep) }
+                }
+                break
+            }
+        } elif writing != 0 {
+            __memcpy(page + off, addr + done, part)
+        } else {
+            __memcpy(addr + done, page + off, part)
+        }
+        done += part
+        if writing != 0 {
+            if pos + done > __peek64(f + OF_LEN) {
+                __poke64(f + OF_LEN, pos + done)
+            }
+            if __peek64(f + OF_DIRTY) >= OF_DIRTY_MAX {
+                err := of_write_pages(f)
+                if err != 0 { break }
+            }
+        }
+    }
+    if done == 0 {
+        return err
+    }
+    return done
+}
+
+# The same for the kernel's own memory. Reading is all or an error; `n` must
+# not go past the end.
+proc of_read(f, pos, addr, n) {
+    fs_enter()
+    alloc r := of_move(f, pos, 0, addr, n, OF_READ, 0)
+    fs_leave()
+    return r
+}
+
+proc of_write(f, pos, addr, n) {
+    fs_enter()
+    alloc r := of_move(f, pos, 0, addr, n, OF_WRITE, 0)
+    fs_leave()
+    if r >= 0 and r < n {
+        return 0 - ENOSPC
+    }
+    return r
+}
+
+proc of_truncate(f, len) {
+    if len < 0 or len > FS_MAX_FILE {
+        return 0 - EFBIG
+    }
+    alloc v := __peek64(f + OF_VOL)
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    if len == __peek64(f + OF_LEN) {
+        return 0
+    }
+    alloc keep := (len + FS_BLOCK - 1) >> 12
+    if len < __peek64(f + OF_LEN) and (len & (FS_BLOCK - 1)) != 0 {
+        # What is cut off must not come back when the file grows again.
+        alloc page := of_page(f, keep - 1, 1)
+        if page < 0 and page > -4096 {
+            return page
+        }
+        alloc off := len & (FS_BLOCK - 1)
+        __memset(page + off, 0, FS_BLOCK - off)
+    }
+    of_cut(f, keep)
+    __poke64(f + OF_LEN, len)
+    __poke64(f + OF_CHANGED, 1)
+    return 0
+}
+
+# Forget what is in the blocks from number `from` on.
+proc of_cut(f, from) {
+    alloc i := from
+    loop i < __peek64(f + OF_NRECS) {
+        alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+        of_drop_page(f, rec)
+        if __peek32(rec + REC_NOW) != __peek32(rec + REC_OLD) {
+            fs_release(__peek64(f + OF_VOL), __peek32(rec + REC_NOW))
+        }
+        __poke32(rec + REC_NOW, 0)
+        i += 1
+    }
+    return 0
+}
+
+# Write the changed pages to free blocks. The table does not know about them
+# yet, so a power cut now leaves the file as it was.
+proc of_write_pages(f) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc buf := __peek64(v + V_BUF)
+    alloc n := __peek64(f + OF_NRECS)
+    alloc i := 0
+    loop i < n and __peek64(f + OF_DIRTY) != 0 {
+        alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+        alloc run := 0
+        loop i + run < n and run < FS_BOUNCE {
+            alloc page := __peek64(rec + run * REC_SIZE + REC_PAGE)
+            if (page & 1) == 0 {
+                break
+            }
+            __memcpy(buf + run * FS_BLOCK, page & (-FS_BLOCK), FS_BLOCK)
+            run += 1
+        }
+        if run == 0 {
+            i += 1
+            continue
+        }
+        alloc start := fs_alloc_run(v, run)
+        run := fs_got
+        if start == 0 {
+            return 0 - ENOSPC
+        }
+        if fs_block_write(v, start, run, buf) == 0 {
+            loop run > 0 {
+                run -= 1
+                fs_release(v, start + run)
+            }
+            return 0 - EIO
+        }
+        alloc k := 0
+        loop k < run {
+            alloc r := rec + k * REC_SIZE
+            if __peek32(r + REC_NOW) != __peek32(r + REC_OLD) {
+                fs_release(v, __peek32(r + REC_NOW))
+            }
+            __poke32(r + REC_NOW, start + k)
+            __poke64(r + REC_PAGE, __peek64(r + REC_PAGE) & (-FS_BLOCK))
+            k += 1
+        }
+        __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - run)
+        __poke64(f + OF_DIRTY, __peek64(f + OF_DIRTY) - run)
+        __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) + run)
+        i += run
+    }
+    of_trim(f, OF_CLEAN_MAX)
+    return 0
+}
+
+# How many blocks from i on make one extent.
+proc of_extent(f, i, blocks) {
+    alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+    alloc start := __peek32(rec + REC_NOW)
+    alloc n := 1
+    loop i + n < blocks {
+        alloc now := __peek32(rec + n * REC_SIZE + REC_NOW)
+        if (start == 0 and now != 0) or (start != 0 and now != start + n) {
+            break
+        }
+        n += 1
+    }
+    return n
+}
+
+# Put n extents from block i on at `at`. Returns the block after them.
+proc of_put_extents(f, i, blocks, at, n) {
+    alloc cur := i
+    alloc k := 0
+    loop k < n {
+        alloc len := of_extent(f, cur, blocks)
+        __poke32(at + k * 8, __peek32(__peek64(f + OF_RECS) + cur * REC_SIZE + REC_NOW))
+        __poke32(at + k * 8 + 4, len)
+        cur += len
+        k += 1
+    }
+    return cur
+}
+
+# Make what was written part of the filesystem. Returns 0 or an error. After an
+# error the file on the disk is what it was.
+proc of_sync(f) {
+    if __peek64(f + OF_FAILED) != 0 {
+        __poke64(f + OF_FAILED, 0)
+        return 0 - EIO
+    }
+    if __peek64(f + OF_CHANGED) == 0 or __peek64(f + OF_ENT) < 0 {
+        return 0
+    }
+    alloc v := __peek64(f + OF_VOL)
+    alloc len := __peek64(f + OF_LEN)
+    alloc blocks := (len + FS_BLOCK - 1) >> 12
+    alloc r := of_grow(f, blocks)
+    if r == 0 {
+        of_cut(f, blocks)                       # from a write that failed after the end
+        r := of_write_pages(f)
+    }
+    if r != 0 {
+        return r
+    }
+    alloc n := 0
+    alloc i := 0
+    loop i < blocks {
+        i += of_extent(f, i, blocks)
+        n += 1
+    }
+    # The list blocks, if it needs any, are new ones as well.
+    alloc nl := 0
+    alloc list := 0
+    if n > ENT_INLINE {
+        nl := (n + LB_MAX - 1) // LB_MAX
+        list := kcalloc(nl * 4 + 4)
+        if list == 0 {
+            return 0 - ENOMEM
+        }
+        alloc page := __peek64(v + V_PAGE)
+        alloc k := 0
+        loop k < nl and r == 0 {
+            alloc b := fs_alloc_run(v, 1)
+            __poke32(list + k * 4, b)
+            if b == 0 { r := 0 - ENOSPC }
+            k += 1
+        }
+        alloc at := 0
+        k := 0
+        loop k < nl and r == 0 {
+            alloc here := n - k * LB_MAX
+            if here > LB_MAX { here := LB_MAX }
+            __memset(page, 0, FS_BLOCK)
+            __poke32(page + LB_MAGIC, FS_LB_MAGIC)
+            __poke32(page + LB_COUNT, here)
+            __poke32(page + LB_NEXT, __peek32(list + k * 4 + 4))
+            at := of_put_extents(f, at, blocks, page + LB_EXT, here)
+            __poke32(page + LB_CRC, fs_crc(page, FS_BLOCK))
+            if fs_block_write(v, __peek32(list + k * 4), 1, page) == 0 { r := 0 - EIO }
+            k += 1
+        }
+    }
+    if r == 0 {
+        alloc e := fs_touch(v, __peek64(f + OF_ENT))
+        __poke64(e + E_SIZE, len)
+        __poke64(e + E_MTIME, clock_unix())
+        __poke32(e + E_EXTENTS, n)
+        __poke32(e + E_LIST, 0)
+        __memset(e + E_EXT, 0, ENT_INLINE * 8)
+        if nl == 0 {
+            of_put_extents(f, 0, blocks, e + E_EXT, n)
+        } else {
+            __poke32(e + E_LIST, __peek32(list))
+        }
+        r := fs_commit(v)
+        __poke64(f + OF_FAILED, 0)
+    }
+    if r != 0 {
+        of_free_list(v, list, nl)
+        return r
+    }
+    # Now, and not before, nothing on the disk refers to the old blocks.
+    of_free_list(v, __peek64(f + OF_LIST), __peek64(f + OF_NLIST))
+    __poke64(f + OF_LIST, list)
+    __poke64(f + OF_NLIST, nl)
+    i := 0
+    loop i < __peek64(f + OF_NRECS) {
+        alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+        if __peek32(rec + REC_OLD) != __peek32(rec + REC_NOW) {
+            fs_release(v, __peek32(rec + REC_OLD))
+            __poke32(rec + REC_OLD, __peek32(rec + REC_NOW))
+        }
+        i += 1
+    }
+    __poke64(f + OF_NRECS, blocks)
+    __poke64(f + OF_CHANGED, 0)
+    return 0
+}
+
+proc of_free_list(v, list, n) {
+    alloc i := 0
+    loop i < n {
+        fs_release(v, __peek32(list + i * 4))
+        i += 1
+    }
+    return kfree(list)
+}
+
+# One user less. What was changed is made permanent. Returns 0 or an error; the
+# object is given back either way.
+proc of_put(f) {
+    fs_enter()
+    alloc r := of_sync(f)
+    alloc refs := __peek64(f + OF_REFS) - 1
+    if refs == 0 {
+        alloc v := __peek64(f + OF_VOL)
+        alloc gone := __peek64(f + OF_ENT) < 0
+        alloc i := 0
+        loop i < __peek64(f + OF_NRECS) {
+            alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+            of_drop_page(f, rec)
+            if __peek32(rec + REC_NOW) != __peek32(rec + REC_OLD) {
+                fs_release(v, __peek32(rec + REC_NOW))
+            }
+            if gone {
+                fs_release(v, __peek32(rec + REC_OLD))
+            }
+            i += 1
+        }
+        if gone {
+            of_free_list(v, __peek64(f + OF_LIST), __peek64(f + OF_NLIST))
+        } else {
+            kfree(__peek64(f + OF_LIST))
+        }
+        kfree(__peek64(f + OF_RECS))
+        __memset(f, 0, OF_SIZE)
+        fs_bury(v)
+    }
+    __poke64(f + OF_REFS, refs)
+    fs_leave()
+    return r
+}
+
+# Before the machine stops: what programs have written so far, also to files
+# that they still have open.
+proc fs_sync_all() {
+    fs_enter()
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == fs_vol {
+            of_sync(f)
+        }
+        i += 1
+    }
+    return fs_leave()
+}
+
+# Open the file that a path names. `create` makes an empty one if there is
+# none: 1 at once, 2 as part of the next commit, which the caller sees to.
+proc of_open(dir, path, create) {
+    fs_enter()
+    alloc v := fs_vol
+    alloc idx := fs_walk(v, dir, path)
+    if idx == 0 - ENOENT and create != 0 {
+        alloc parent := fs_walk_parent(v, dir, path)
+        idx := parent
+        if parent >= 0 {
+            # "new/" can only be a directory.
+            if __peek8(fs_leaf + fs_leaf_len) == 47 {
+                idx := 0 - EISDIR
+            } else {
+                idx := fs_new_entry(v, parent, fs_leaf, fs_leaf_len, ENT_FILE, 0x1A4)
+            }
+            if idx > 0 and create == 1 {
+                alloc r := fs_commit(v)
+                if r < 0 { idx := r }
+            }
+        }
+    }
+    alloc f := idx
+    if idx >= 0 {
+        if fs_kind(v, idx) == ENT_DIR {
+            f := 0 - EISDIR
+        } else {
+            f := of_get(v, idx)
+        }
+    }
+    fs_leave()
+    return f
+}
+
+# === Whole Files ============================================================
+#
+# For the kernel and its apps. `dir` is where a relative path starts.
+
+# The entry number, or an error.
+proc fs_find(dir, path) {
+    fs_enter()
+    alloc r := fs_walk(fs_vol, dir, path)
+    fs_leave()
+    return r
+}
+
+# The size of a file, or an error.
+proc fs_size(dir, path) {
+    fs_enter()
+    alloc r := fs_walk(fs_vol, dir, path)
+    if r >= 0 {
+        if fs_kind(fs_vol, r) == ENT_DIR {
+            r := 0 - EISDIR
+        } else {
+            r := fs_entry_size(r)
+        }
+    }
+    fs_leave()
+    return r
+}
+
+# The size of an entry. A program may have written more than the table knows.
+proc fs_entry_size(idx) {
+    alloc f := of_find(fs_vol, idx)
+    if f != 0 {
+        return __peek64(f + OF_LEN)
+    }
+    return __peek64(fs_ent(fs_vol, idx) + E_SIZE)
+}
+
+# Read the first max bytes. Returns how many there were, or an error. A NUL
+# follows them if there is room for it.
+proc fs_read(dir, path, buf, max) {
+    fs_enter()
+    alloc f := of_open(dir, path, 0)
+    alloc r := f
+    if f > 0 {
+        r := of_move(f, 0, 0, buf, max, OF_READ, 0)
+        if r >= 0 {
+            alloc want := __peek64(f + OF_LEN)
+            if want > max { want := max }
+            if r != want { r := 0 - EIO }
+        }
+        if r >= 0 and r < max {
+            __poke8(buf + r, 0)
+        }
+        of_put(f)
+    }
+    fs_leave()
+    return r
+}
+
+# Replace what is in a file, or make it. Returns 0 or an error. At every moment
+# the file on the disk is the old one or the new one, whole.
+proc fs_write(dir, path, data, len) {
+    fs_enter()
+    alloc f := of_open(dir, path, 2)
+    alloc r := f
+    if f > 0 {
+        r := of_truncate(f, 0)
+        if r == 0 {
+            __poke64(f + OF_CHANGED, 1)
+            alloc n := of_move(f, 0, 0, data, len, OF_WRITE, 0)
+            if n != len {
+                r := 0 - ENOSPC
+                if n < 0 { r := n }
+            }
+        }
+        if r == 0 {
+            r := of_sync(f)
+        }
+        if r != 0 {
+            of_revert(f)
+        }
+        of_put(f)
+    }
+    if r < 0 {
+        fs_undo(fs_vol)
+    }
+    fs_leave()
+    return r
+}
+
+# Forget what was written since the last sync.
+proc of_revert(f) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc i := 0
+    loop i < __peek64(f + OF_NRECS) {
+        alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+        of_drop_page(f, rec)
+        if __peek32(rec + REC_NOW) != __peek32(rec + REC_OLD) {
+            fs_release(v, __peek32(rec + REC_NOW))
+            __poke32(rec + REC_NOW, __peek32(rec + REC_OLD))
+        }
+        i += 1
+    }
+    if __peek64(f + OF_ENT) >= 0 {
+        __poke64(f + OF_LEN, __peek64(fs_ent(v, __peek64(f + OF_ENT)) + E_SIZE))
+    }
+    __poke64(f + OF_CHANGED, 0)
+    return 0
+}
+
+proc fs_copy(dir, src, dst) {
+    fs_enter()
+    alloc from := of_open(dir, src, 0)
+    alloc r := from
+    if from > 0 {
+        alloc to := of_open(dir, dst, 2)
+        r := to
+        if to > 0 {
+            r := 0
+            if to != from {
+                r := fs_copy_object(from, to)
+            }
+            of_put(to)
+        }
+        of_put(from)
+    }
+    if r < 0 {
+        fs_undo(fs_vol)
+    }
+    fs_leave()
+    return r
+}
+
+proc fs_copy_object(from, to) {
+    alloc len := __peek64(from + OF_LEN)
+    alloc r := of_truncate(to, 0)
+    __poke64(to + OF_CHANGED, 1)
+    alloc pos := 0
+    loop pos < len and r == 0 {
+        alloc part := len - pos
+        if part > FS_BLOCK { part := FS_BLOCK }
+        alloc page := of_page(from, pos >> 12, 0)
+        if page < 0 and page > -4096 {
+            r := page
+        } else {
+            alloc n := of_move(to, pos, 0, page, part, OF_WRITE, 0)
+            if n != part {
+                r := 0 - ENOSPC
+                if n < 0 { r := n }
+            }
+        }
+        pos += part
+    }
+    if r == 0 {
+        r := of_sync(to)
+    }
+    if r != 0 {
+        of_revert(to)
+    }
+    return r
+}
+
+proc fs_rename(dir, old_path, new_path) {
+    return fs_rename_to(dir, old_path, dir, new_path, 0)
+}
+
+# === Listing ================================================================
+
+# The entry of directory `dir` whose name comes right after that of entry
+# `after`, in byte order. -1 starts, and -1 is the end.
+proc fs_next(dir, after) {
+    alloc v := fs_vol
+    alloc count := __peek64(v + V_ENTRIES)
+    alloc best := -1
+    alloc i := 1
+    loop i < count {
+        alloc e := fs_ent(v, i)
+        if __peek32(e + E_PARENT) == dir and __peek32(e + E_KIND) != ENT_FREE {
+            if after < 0 or cstr_cmp(e + E_NAME, fs_ent(v, after) + E_NAME) > 0 {
+                if best < 0 or cstr_cmp(e + E_NAME, fs_ent(v, best) + E_NAME) < 0 {
+                    best := i
+                }
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+proc fs_name(idx) {
+    return fs_ent(fs_vol, idx) + E_NAME
+}
+
+proc fs_is_dir(idx) {
+    return fs_kind(fs_vol, idx) == ENT_DIR
+}
+
+proc fs_mtime(idx) {
+    return __peek64(fs_ent(fs_vol, idx) + E_MTIME)
+}
+
+# How many entries there are of this kind, the root not counted.
+proc fs_count(kind) {
+    if fs_vol == 0 {
+        return 0
+    }
+    alloc n := 0
+    alloc i := 1
+    loop i < __peek64(fs_vol + V_ENTRIES) {
+        if __peek32(fs_ent(fs_vol, i) + E_KIND) == kind { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+# Room for files, all of it and what is left.
+proc fs_total_bytes() {
+    return (__peek64(fs_vol + V_BLOCKS) - __peek64(fs_vol + V_DATA)) * FS_BLOCK
+}
+
+proc fs_free_bytes() {
+    return (__peek64(fs_vol + V_FREE) - __peek64(fs_vol + V_RESERVED)) * FS_BLOCK
+}
+
+# === Self-Test ==============================================================
+
+# n free blocks in a row that nothing else will use, for the test of the disk
+# drivers: the first sector on the disk, or 0. fs_give_back ends the loan.
+proc fs_borrow(n) {
+    if fs_on_disk == 0 {
+        return 0
+    }
+    fs_enter()
+    alloc start := fs_alloc_run(fs_vol, n)
+    alloc lba := 0
+    if fs_got == n {
+        lba := bi_fs_lba + start * FS_BLOCK_SECTORS
+    } else {
+        loop fs_got > 0 {
+            fs_got -= 1
+            fs_release(fs_vol, start + fs_got)
+        }
+    }
+    fs_leave()
+    return lba
+}
+
+proc fs_give_back(lba, n) {
+    fs_enter()
+    alloc start := __udiv(lba - bi_fs_lba, FS_BLOCK_SECTORS)
+    alloc i := 0
+    loop i < n {
+        fs_release(fs_vol, start + i)
+        i += 1
+    }
+    fs_leave()
+    return 0
+}
+
+alloc ST_FS_BLOCKS     := 96
+
+# What there is before every power cut: a (20,000 bytes), b (300), d/c (5000).
+proc selftest_fs_before(buf) {
+    st_fill(buf, 20000, 11)
+    alloc ok := fs_write(FS_ROOT, omg_cstr("a"), buf, 20000) == 0
+    st_fill(buf, 5000, 12)
+    if fs_write(FS_ROOT, omg_cstr("b"), buf, 300) != 0 { ok := 0 }
+    if fs_mkdir(FS_ROOT, omg_cstr("d")) != 0 { ok := 0 }
+    if fs_write(FS_ROOT, omg_cstr("d/c"), buf, 5000) != 0 { ok := 0 }
+    return ok
+}
+
+# Change number `what`, and what must be so before and after it: these return 1
+# when the filesystem is in the state asked for.
+proc selftest_fs_change(what, buf) {
+    if what == 0 {
+        st_fill(buf, 30000, 21)
+        return fs_write(FS_ROOT, omg_cstr("a"), buf, 30000)
+    }
+    if what == 1 { return fs_delete(FS_ROOT, omg_cstr("a")) }
+    if what == 2 { return fs_rename_to(FS_ROOT, omg_cstr("d/c"), FS_ROOT, omg_cstr("a"), 1) }
+    if what == 3 { return fs_mkdir(FS_ROOT, omg_cstr("d/new")) }
+    # A few bytes in the middle, as a program would. The first of them are
+    # written out at once, and the search for free blocks starts over: the ones
+    # that these take the place of must not be among those.
+    alloc f := of_open(FS_ROOT, omg_cstr("a"), 0)
+    if f < 0 { return f }
+    st_fill(buf, 100, 22)
+    alloc r := of_write(f, 9000, buf, 50)
+    if r == 50 {
+        r := of_write_pages(f)
+        __poke64(fs_vol + V_HINT, __peek64(fs_vol + V_DATA))
+        if r == 0 { r := of_write(f, 9050, buf + 50, 50) }
+        if r == 50 { r := of_write(f, 0, buf, 100) }
+    }
+    alloc r2 := of_put(f)
+    if r < 0 { return r }
+    return r2
+}
+
+proc selftest_fs_file(name, buf, len, seed) {
+    if fs_size(FS_ROOT, omg_cstr(name)) != len {
+        return 0
+    }
+    if fs_read(FS_ROOT, omg_cstr(name), buf, len) != len {
+        return 0
+    }
+    return st_filled(buf, len, seed)
+}
+
+proc selftest_fs_old(what, buf) {
+    if what == 3 {
+        return fs_find(FS_ROOT, omg_cstr("d/new")) == 0 - ENOENT
+    }
+    if selftest_fs_file("a", buf, 20000, 11) == 0 { return 0 }
+    if what == 2 { return selftest_fs_file("d/c", buf, 5000, 12) }
+    return 1
+}
+
+proc selftest_fs_new(what, buf) {
+    if what == 0 { return selftest_fs_file("a", buf, 30000, 21) }
+    if what == 1 { return fs_find(FS_ROOT, omg_cstr("a")) == 0 - ENOENT }
+    if what == 2 {
+        return selftest_fs_file("a", buf, 5000, 12) != 0 and fs_find(FS_ROOT, omg_cstr("d/c")) == 0 - ENOENT
+    }
+    if what == 3 { return fs_find(FS_ROOT, omg_cstr("d/new")) > 0 }
+    if fs_size(FS_ROOT, omg_cstr("a")) != 20000 or fs_read(FS_ROOT, omg_cstr("a"), buf, 20000) != 20000 { return 0 }
+    if st_filled(buf + 9000, 100, 22) == 0 or st_filled(buf, 100, 22) == 0 { return 0 }
+    # The rest is what it was.
+    alloc same := kmalloc(20000)
+    if same == 0 { return 0 }
+    st_fill(same, 20000, 11)
+    __memcpy(same + 9000, buf + 9000, 100)
+    __memcpy(same, buf, 100)
+    alloc ok := __memcmp(same, buf, 20000) == 0
+    kfree(same)
+    return ok
+}
+
+alloc st_fs_cuts := 0
+
+# Take the power away at every write of every kind of change, in both ways that
+# fs_ram_write knows, and look at what a restart finds: the old state or the
+# new one, everything else untouched, and no block in two files. All of it on
+# a small filesystem in memory.
+proc selftest_fs_power() {
+    alloc ram := pmm_alloc_pages(ST_FS_BLOCKS)
+    alloc start := pmm_alloc_pages(ST_FS_BLOCKS)
+    alloc buf := kmalloc(30000)
+    alloc ok := 0
+    alloc seen_old := 0
+    alloc seen_new := 0
+    st_fs_cuts := 0
+    fs_enter()
+    alloc real := fs_vol
+    if ram != 0 and start != 0 and buf != 0 {
+        fs_format_ram(ram, ST_FS_BLOCKS)
+        fs_vol := fs_mount(ram, ST_FS_BLOCKS)
+        if fs_vol != 0 {
+            ok := selftest_fs_before(buf)
+            fs_close_volume(fs_vol)
+        }
+        __memcpy(start, ram, ST_FS_BLOCKS * FS_BLOCK)
+        alloc what := 0
+        loop what < 5 and ok != 0 {
+            alloc way := 0
+            loop way < 2 and ok != 0 {
+                alloc nr := 0
+                alloc done := 0
+                loop done == 0 and ok != 0 {
+                    __memcpy(ram, start, ST_FS_BLOCKS * FS_BLOCK)
+                    fs_vol := fs_mount(ram, ST_FS_BLOCKS)
+                    if fs_vol == 0 {
+                        ok := 0
+                        break
+                    }
+                    fs_ram_writes := 0
+                    if way == 0 { fs_ram_cut := nr } else { fs_ram_lose := nr }
+                    alloc r := selftest_fs_change(what, buf)
+                    fs_ram_cut := -1
+                    fs_ram_lose := -1
+                    done := fs_ram_dead == 0
+                    fs_ram_dead := 0
+                    fs_ram_lost := 0
+                    fs_close_volume(fs_vol)
+                    fs_vol := fs_mount(ram, ST_FS_BLOCKS)
+                    if fs_vol == 0 or r != 0 {
+                        ok := 0
+                        break
+                    }
+                    if __peek64(fs_vol + V_READONLY) != 0 { ok := 0 }
+                    if selftest_fs_file("b", buf, 300, 12) == 0 { ok := 0 }
+                    if selftest_fs_new(what, buf) != 0 {
+                        seen_new += 1
+                    } elif done == 0 and selftest_fs_old(what, buf) != 0 {
+                        seen_old += 1
+                    } else {
+                        ok := 0
+                    }
+                    fs_close_volume(fs_vol)
+                    fs_vol := 0
+                    nr += 1
+                    st_fs_cuts += 1
+                }
+                way += 1
+            }
+            what += 1
+        }
+        if fs_vol != real {
+            fs_close_volume(fs_vol)
+        }
+    }
+    fs_vol := real
+    fs_leave()
+    pmm_free_range(ram, ST_FS_BLOCKS)
+    pmm_free_range(start, ST_FS_BLOCKS)
+    kfree(buf)
+    ser_puts("[SELFTEST] omgfs-power: ")
+    ser_dec(st_fs_cuts)
+    ser_puts(" power cuts, ")
+    ser_dec(seen_old)
+    ser_puts(" left the old state and ")
+    ser_dec(seen_new)
+    ser_puts(" the new one\n")
+    if seen_old == 0 or seen_new == 0 { ok := 0 }
+    return ok
+}
+
+# Directories, paths, renames, sparse and fragmented files, a full disk, and a
+# deleted file that is still open. On a filesystem in memory, and checked for
+# lost blocks at the end.
+proc selftest_fs_rules() {
+    alloc blocks := 160
+    alloc ram := pmm_alloc_pages(blocks)
+    alloc buf := kmalloc(70000)
+    alloc ok := 0
+    fs_enter()
+    alloc real := fs_vol
+    if ram != 0 and buf != 0 {
+        fs_format_ram(ram, blocks)
+        fs_vol := fs_mount(ram, blocks)
+        if fs_vol != 0 {
+            ok := selftest_fs_names(buf)
+            if ok != 0 { ok := selftest_fs_blocks(buf) }
+            if ok != 0 { ok := selftest_fs_errors(buf) }
+            alloc free := __peek64(fs_vol + V_FREE)
+            if __peek64(fs_vol + V_RESERVED) != 0 or __peek64(fs_vol + V_READONLY) == 0 { ok := 0 }
+            fs_close_volume(fs_vol)
+            # Mounting counts what is free from nothing.
+            fs_vol := fs_mount(ram, blocks)
+            if fs_vol == 0 {
+                ok := 0
+            } else {
+                if __peek64(fs_vol + V_FREE) != free or __peek64(fs_vol + V_READONLY) != 0 { ok := 0 }
+                if ok != 0 { ok := selftest_fs_damage(ram, blocks) }
+            }
+        }
+    }
+    fs_vol := real
+    fs_leave()
+    pmm_free_range(ram, blocks)
+    kfree(buf)
+    return ok
+}
+
+proc st_fs_is(r, want) {
+    if r != want {
+        ser_puts("[SELFTEST] omgfs-rules: got ")
+        ser_dec(r)
+        ser_puts(", not ")
+        ser_dec(want)
+        ser_nl()
+        return 0
+    }
+    return 1
+}
+
+proc selftest_fs_names(buf) {
+    alloc ok := 1
+    alloc long := omg_cstr("0123456789012345678901234567890123456789012345678901234567890123")
+    if st_fs_is(fs_mkdir(FS_ROOT, omg_cstr("x")), 0) == 0 { ok := 0 }
+    if st_fs_is(fs_mkdir(FS_ROOT, omg_cstr("x/y/")), 0) == 0 { ok := 0 }
+    if st_fs_is(fs_mkdir(FS_ROOT, omg_cstr("x")), 0 - EEXIST) == 0 { ok := 0 }
+    if st_fs_is(fs_mkdir(FS_ROOT, omg_cstr("/")), 0 - EEXIST) == 0 { ok := 0 }
+    if st_fs_is(fs_mkdir(FS_ROOT, omg_cstr("no/y")), 0 - ENOENT) == 0 { ok := 0 }
+    if st_fs_is(fs_mkdir(FS_ROOT, long), 0 - ENAMETOOLONG) == 0 { ok := 0 }
+    if st_fs_is(fs_write(FS_ROOT, omg_cstr("x/y/f"), long, 64), 0) == 0 { ok := 0 }
+    if st_fs_is(fs_write(FS_ROOT, omg_cstr("x/y/f/g"), long, 64), 0 - ENOTDIR) == 0 { ok := 0 }
+    if st_fs_is(fs_write(FS_ROOT, omg_cstr("x/y"), long, 64), 0 - EISDIR) == 0 { ok := 0 }
+    alloc y := fs_find(FS_ROOT, omg_cstr("//x/./y/../y"))
+    if st_fs_is(fs_find(y, omg_cstr("../../x/y")), y) == 0 or y <= 0 { ok := 0 }
+    if st_fs_is(fs_find(FS_ROOT, omg_cstr("../..")), FS_ROOT) == 0 { ok := 0 }
+    if st_fs_is(fs_size(y, omg_cstr("f")), 64) == 0 { ok := 0 }
+    if st_fs_is(fs_find(y, omg_cstr("f/")), 0 - ENOTDIR) == 0 { ok := 0 }
+    if st_fs_is(fs_full_path(y, omg_cstr("../z"), buf, 100), 4) == 0 or cstr_eq_omg(buf, "/x/z") == 0 { ok := 0 }
+    if st_fs_is(fs_full_path(y, omg_cstr("f"), buf, 6), 0 - ENAMETOOLONG) == 0 { ok := 0 }
+    if st_fs_is(fs_rmdir(FS_ROOT, omg_cstr("x/y")), 0 - ENOTEMPTY) == 0 { ok := 0 }
+    if st_fs_is(fs_delete(FS_ROOT, omg_cstr("x/y")), 0 - EISDIR) == 0 { ok := 0 }
+    if st_fs_is(fs_rename(FS_ROOT, omg_cstr("x"), omg_cstr("x/y/x")), 0 - EINVAL) == 0 { ok := 0 }
+    if st_fs_is(fs_rename(FS_ROOT, omg_cstr("x/y"), omg_cstr("y")), 0) == 0 { ok := 0 }
+    if st_fs_is(fs_size(FS_ROOT, omg_cstr("y/f")), 64) == 0 { ok := 0 }
+    if st_fs_is(fs_rename(FS_ROOT, omg_cstr("y/f"), omg_cstr("x")), 0 - EEXIST) == 0 { ok := 0 }
+    if st_fs_is(fs_rename_to(FS_ROOT, omg_cstr("y/f"), FS_ROOT, omg_cstr("x"), 1), 0 - EISDIR) == 0 { ok := 0 }
+    if st_fs_is(fs_rename(FS_ROOT, omg_cstr("y/f"), omg_cstr("f")), 0) == 0 { ok := 0 }
+    fs_hold(fs_find(FS_ROOT, omg_cstr("y")))
+    if st_fs_is(fs_rmdir(FS_ROOT, omg_cstr("y")), 0 - EBUSY) == 0 { ok := 0 }
+    fs_unhold(fs_find(FS_ROOT, omg_cstr("y")))
+    if st_fs_is(fs_rmdir(FS_ROOT, omg_cstr("y")), 0) == 0 { ok := 0 }
+    # In order: f, then x.
+    alloc first := fs_next(FS_ROOT, -1)
+    if first != fs_find(FS_ROOT, omg_cstr("f")) { ok := 0 }
+    alloc second := fs_next(FS_ROOT, first)
+    if second != fs_find(FS_ROOT, omg_cstr("x")) or fs_next(FS_ROOT, second) != -1 { ok := 0 }
+    return ok
+}
+
+proc selftest_fs_blocks(buf) {
+    alloc ok := 1
+    # A file with a hole: zeros that take no room.
+    alloc f := of_open(FS_ROOT, omg_cstr("holes"), 1)
+    if f < 0 { return 0 }
+    alloc free := fs_free_bytes()
+    st_fill(buf, 10, 31)
+    if of_write(f, 200000, buf, 10) != 10 or of_sync(f) != 0 { ok := 0 }
+    if fs_free_bytes() != free - FS_BLOCK { ok := 0 }
+    if of_read(f, 100000, buf, 8) != 8 or __peek64(buf) != 0 { ok := 0 }
+    # Every other block, so that every one is an extent, and the list of them
+    # needs a block of its own.
+    alloc i := 0
+    loop i < 20 {
+        st_fill(buf, 8, i)
+        if of_write(f, i * 2 * FS_BLOCK, buf, 8) != 8 or of_sync(f) != 0 { ok := 0 }
+        i += 1
+    }
+    if __peek32(fs_ent(fs_vol, __peek64(f + OF_ENT)) + E_EXTENTS) <= ENT_INLINE { ok := 0 }
+    of_put(f)
+    f := of_open(FS_ROOT, omg_cstr("holes"), 0)
+    i := 0
+    loop i < 20 and f > 0 {
+        if of_read(f, i * 2 * FS_BLOCK, buf, 8) != 8 or st_filled(buf, 8, i) == 0 { ok := 0 }
+        i += 1
+    }
+    # Deleted while it is open: it can still be read, and its blocks come back
+    # when it is closed and not before.
+    free := fs_free_bytes()
+    if fs_delete(FS_ROOT, omg_cstr("holes")) != 0 or fs_free_bytes() != free { ok := 0 }
+    if of_read(f, 200000, buf, 10) != 10 or st_filled(buf, 10, 31) == 0 { ok := 0 }
+    of_put(f)
+    if fs_free_bytes() <= free { ok := 0 }
+
+    # Shorter and longer again: what was cut off is zeros.
+    st_fill(buf, 9000, 32)
+    if fs_write(FS_ROOT, omg_cstr("cut"), buf, 9000) != 0 { ok := 0 }
+    f := of_open(FS_ROOT, omg_cstr("cut"), 0)
+    if of_truncate(f, 4100) != 0 or of_truncate(f, 9000) != 0 or of_put(f) != 0 { ok := 0 }
+    __memset(buf + 4100, 0, 4900)
+    alloc back := kmalloc(9000)
+    if back == 0 { return 0 }
+    if fs_read(FS_ROOT, omg_cstr("cut"), back, 9000) != 9000 or __memcmp(buf, back, 9000) != 0 { ok := 0 }
+    kfree(back)
+
+    # A program that writes from where it has no memory, after the end of a file:
+    # nothing of that stays.
+    free := fs_free_bytes()
+    alloc space := as_new()
+    alloc pages := pmm_free_pages
+    f := of_open(FS_ROOT, omg_cstr("cut"), 0)
+    if space == 0 or f < 0 { return 0 }
+    if st_fs_is(of_move(f, 20000, space, USER_MIN, 5000, OF_WRITE, UVM_READ), 0 - EFAULT) == 0 { ok := 0 }
+    if of_put(f) != 0 or fs_free_bytes() != free or pmm_free_pages != pages { ok := 0 }
+    as_free(space)
+    if fs_size(FS_ROOT, omg_cstr("cut")) != 9000 { ok := 0 }
+
+    # Fill the disk. The write that does not fit is refused and leaves no trace,
+    # an existing file keeps what it had, and deleting makes room again.
+    st_fill(buf, 70000, 33)
+    i := 0
+    alloc r := 0
+    loop i < 26 and r == 0 {
+        __poke8(buf + 69990, 0)
+        cstr_copy_omg(buf + 69990, "fill", 8)
+        cstr_append_char(buf + 69990, 65 + i, 8)
+        r := fs_write(FS_ROOT, buf + 69990, buf, 60000)
+        i += 1
+    }
+    if st_fs_is(r, 0 - ENOSPC) == 0 { ok := 0 }
+    if fs_find(FS_ROOT, buf + 69990) != 0 - ENOENT { ok := 0 }
+    if st_fs_is(fs_write(FS_ROOT, omg_cstr("fillA"), buf, 69000), 0 - ENOSPC) == 0 { ok := 0 }
+    if fs_size(FS_ROOT, omg_cstr("fillA")) != 60000 { ok := 0 }
+    if fs_read(FS_ROOT, omg_cstr("fillA"), buf, 60000) != 60000 or st_filled(buf, 60000, 33) == 0 { ok := 0 }
+    if fs_delete(FS_ROOT, omg_cstr("fillB")) != 0 { ok := 0 }
+    if st_fs_is(fs_write(FS_ROOT, omg_cstr("again"), buf, 50000), 0) == 0 { ok := 0 }
+    return ok
+}
+
+# One wrong byte in the newer copy of the table: the older one is used. In both:
+# there is no filesystem any more. Closes the volume.
+proc selftest_fs_damage(ram, blocks) {
+    alloc ok := fs_mkdir(FS_ROOT, omg_cstr("newest")) == 0
+    alloc copy := __peek64(fs_vol + V_ACTIVE)
+    fs_close_volume(fs_vol)
+    alloc at := ram + (3 + copy) * FS_BLOCK + 20 * ENT_SIZE + 100
+    __poke8(at, __peek8(at) ^ 4)
+    fs_vol := fs_mount(ram, blocks)
+    if fs_vol == 0 {
+        return 0
+    }
+    if st_fs_is(fs_find(FS_ROOT, omg_cstr("newest")), 0 - ENOENT) == 0 { ok := 0 }
+    if fs_size(FS_ROOT, omg_cstr("again")) != 50000 { ok := 0 }
+    # To be looked at and not to be changed.
+    if st_fs_is(fs_delete(FS_ROOT, omg_cstr("again")), 0 - EROFS) == 0 { ok := 0 }
+    if fs_size(FS_ROOT, omg_cstr("again")) != 50000 { ok := 0 }
+    fs_close_volume(fs_vol)
+    at := ram + (4 - copy) * FS_BLOCK + 20 * ENT_SIZE + 100
+    __poke8(at, __peek8(at) ^ 4)
+    fs_vol := fs_mount(ram, blocks)
+    if fs_vol != 0 {
+        fs_close_volume(fs_vol)
+        return 0
+    }
+    return ok
+}
+
+# A disk that refuses to flush, once in either half of a commit and then for
+# good. Runs last: it leaves the volume read-only.
+proc selftest_fs_errors(buf) {
+    alloc ok := 1
+    alloc name := omg_cstr("again")
+    fs_delete(FS_ROOT, omg_cstr("fillC"))
+    alloc refuse := 1
+    loop refuse < 3 {
+        # A program has written to a file and not closed it yet.
+        alloc f := of_open(FS_ROOT, omg_cstr("cut"), 0)
+        st_fill(buf, 50000, 40 + refuse)
+        if of_write(f, 0, buf, 100) != 100 { ok := 0 }
+        fs_ram_flushes := 0
+        fs_ram_refuse := refuse
+        if st_fs_is(fs_write(FS_ROOT, name, buf, 50000), 0 - EIO) == 0 { ok := 0 }
+        fs_ram_refuse := 0
+        if fs_read(FS_ROOT, name, buf, 50000) != 50000 or st_filled(buf, 50000, 33) == 0 { ok := 0 }
+        # Nor may what was refused turn up after a restart.
+        alloc v := fs_vol
+        fs_vol := fs_mount(__peek64(v + V_RAM), __peek64(v + V_BLOCKS))
+        if fs_vol == 0 {
+            ok := 0
+        } else {
+            if fs_read(FS_ROOT, name, buf, 50000) != 50000 or st_filled(buf, 50000, 33) == 0 { ok := 0 }
+            fs_close_volume(fs_vol)
+        }
+        fs_vol := v
+        # It is told, and the file is what it was.
+        if st_fs_is(of_put(f), 0 - EIO) == 0 { ok := 0 }
+        if fs_read(FS_ROOT, omg_cstr("cut"), buf, 100) != 100 or st_filled(buf, 100, 32) == 0 { ok := 0 }
+        # And it goes on.
+        if st_fs_is(fs_write(FS_ROOT, omg_cstr("more"), buf, 1000), 0) == 0 { ok := 0 }
+        refuse += 1
+    }
+    fs_ram_flushes := 0
+    fs_ram_refuse := 3
+    if st_fs_is(fs_write(FS_ROOT, name, buf, 5), 0 - EIO) == 0 { ok := 0 }
+    fs_ram_refuse := 0
+    if st_fs_is(fs_write(FS_ROOT, name, buf, 5), 0 - EROFS) == 0 { ok := 0 }
+    if st_fs_is(fs_mkdir(FS_ROOT, omg_cstr("m")), 0 - EROFS) == 0 { ok := 0 }
+    if fs_size(FS_ROOT, name) != 50000 { ok := 0 }
+    return ok
+}

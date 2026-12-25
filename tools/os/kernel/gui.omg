@@ -135,6 +135,7 @@ alloc TERM_JOBS         := 8
 alloc term_jobs         := 0               # the programs started here that have not been reaped
 alloc term_part         := 0               # the unfinished last line of a program's output
 alloc term_part_len     := 0
+alloc term_dir          := 0               # the current directory
 alloc term_esc          := 0               # inside an escape sequence: 1 after ESC, 2 after ESC [
 alloc gui_last_fault    := 0
 alloc gui_frames        := 0
@@ -219,7 +220,8 @@ alloc edit_status       := 0
 
 # === OMG Files Globals ======================================================
 
-alloc files_sel         := -1
+alloc files_dir         := 0               # the directory shown
+alloc files_sel         := -1              # an entry of it, or -1
 alloc files_scroll      := 0
 alloc files_status      := 0
 
@@ -1081,16 +1083,6 @@ proc gui_set_theme(t) {
 }
 
 # === Pixel-Art Desktop Icons & Helpers ======================================
-
-proc gui_norm_fname(cstr) {
-    if cstr == 0 {
-        return 0
-    }
-    if __peek8(cstr) == 47 {
-        return cstr + 1
-    }
-    return cstr
-}
 
 proc gui_pt_in(px, py, rx, ry, rw, rh) {
     return px >= rx and px < rx + rw and py >= ry and py < ry + rh
@@ -2040,9 +2032,12 @@ proc term_print_banner() {
         cstr_cat_omg(b, "PC Spkr", 128)
     }
     cstr_cat_omg(b, " | OMGFS=", 128)
-    fmt_dec(b + cstr_len(b), fs_active_count())
+    fmt_dec(b + cstr_len(b), fs_count(ENT_FILE))
     cstr_cat_omg(b, " files", 128)
     term_print_cstr(b, COL_ACCENT_GREEN)
+    if fs_on_disk == 0 {
+        term_print_omg("No disk to keep files on: they are gone when the machine stops.", COL_ACCENT_AMBER)
+    }
 
     term_print_omg("Try: help, lspci, lscpu, audio, theme 1, synth, 3d, run plasma.omg", COL_MUTED)
     term_print_omg("", COL_TEXT)
@@ -2204,7 +2199,7 @@ proc term_poll_programs() {
     alloc code := __peek64(job + P_EXIT)
     if job != con_fg or code != 0 {
         alloc b := gui_fmt_buf
-        cstr_copy(b, job + P_NAME, 128)
+        cstr_copy(b, path_leaf(__peek64(job + P_PATH)), 80)
         cstr_cat_omg(b, " (pid ", 128)
         fmt_dec(b + cstr_len(b), __peek64(job + P_PID))
         cstr_cat_omg(b, ") ended, exit code ", 128)
@@ -2235,7 +2230,7 @@ proc term_send_line() {
 }
 
 # Start a program. `line` is what was typed, the program's name first.
-proc term_run_program(name, line) {
+proc term_run_program(path, line) {
     alloc job := 0
     loop job < TERM_JOBS and __peek64(term_jobs + job * 8) != 0 {
         job += 1
@@ -2248,7 +2243,7 @@ proc term_run_program(name, line) {
     }
     alloc r := 0 - EAGAIN
     if job < TERM_JOBS {
-        r := proc_spawn(name, line, fg)
+        r := proc_spawn(term_dir, path, line, fg)
     }
     if r > 0 {
         __poke64(term_jobs + job * 8, r)
@@ -2263,21 +2258,27 @@ proc term_run_program(name, line) {
     } elif r == 0 - ENOMEM {
         term_print_omg("There is not enough memory to start it.", COL_ACCENT_RED)
     } else {
-        term_print_omg("The file could not be read.", COL_ACCENT_RED)
+        term_file_error(path, r)
     }
     return 0
 }
 
-# Whether a file on the disk starts like an ELF file.
-proc term_is_program(name) {
-    if fs_find(name) < 0 {
-        return 0
-    }
+# Whether a file starts like an ELF file.
+proc term_is_program(path) {
     __poke32(term_src_buf, 0)
-    if fs_read(name, term_src_buf, 4) != 4 {
+    if fs_read(term_dir, path, term_src_buf, 4) != 4 {
         return 0
     }
     return elf_magic(term_src_buf)
+}
+
+# Say what went wrong with a file: "path: reason".
+proc term_file_error(path, err) {
+    alloc b := gui_fmt_buf
+    cstr_copy(b, path, 160)
+    cstr_cat_omg(b, ": ", 256)
+    cstr_cat_omg(b, fs_error_text(err), 256)
+    return term_print_cstr(b, COL_ACCENT_RED)
 }
 
 # Run a file: a program, or OMG source on the built-in VM. `line` is the file
@@ -2288,30 +2289,37 @@ proc term_run_file(line) {
         return 0
     }
     term_next_token(line, word, TERM_IN_MAX)
-    alloc name := gui_norm_fname(word)
-    if term_is_program(name) != 0 {
-        term_run_program(name, term_skip_ws(line))
+    if term_is_program(word) != 0 {
+        term_run_program(word, term_skip_ws(line))
     } else {
-        term_run_source(name)
+        term_run_source(word)
     }
     kfree(word)
     return 0
 }
 
 # The first word of `line` is not a command. Run the program of that name, if
-# there is one. Returns 0 if there is none.
+# there is one: from /bin, or else the current directory, or the path if it is
+# one. Returns 0 if there is none.
 proc term_exec_program(line) {
     alloc word := kcalloc(TERM_IN_MAX)
-    if word == 0 {
-        return 0
-    }
-    term_next_token(line, word, TERM_IN_MAX)
-    alloc is_program := term_is_program(gui_norm_fname(word))
-    if is_program != 0 {
-        term_run_program(gui_norm_fname(word), line)
+    alloc path := kcalloc(TERM_IN_MAX + 8)
+    alloc found := 0
+    if word != 0 and path != 0 {
+        term_next_token(line, word, TERM_IN_MAX)
+        cstr_copy_omg(path, "/bin/", TERM_IN_MAX + 8)
+        cstr_cat(path, word, TERM_IN_MAX + 8)
+        if path_leaf(word) != word or term_is_program(path) == 0 {
+            cstr_copy(path, word, TERM_IN_MAX + 8)
+        }
+        found := term_is_program(path)
+        if found != 0 {
+            term_run_program(path, line)
+        }
     }
     kfree(word)
-    return is_program
+    kfree(path)
+    return found
 }
 
 proc term_run_source(name) {
@@ -2319,21 +2327,19 @@ proc term_run_source(name) {
         term_print_omg("Usage: run <file.omg>, or run <program> [arguments]", COL_ACCENT_AMBER)
         return 0
     }
-    if fs_size(name) >= TERM_IO_MAX {
+    if fs_size(term_dir, name) >= TERM_IO_MAX {
         term_print_omg("This file is too large for the built-in VM (16 KiB at most).", COL_ACCENT_RED)
         return 0
     }
-    alloc n := fs_read(name, term_src_buf, TERM_IO_MAX - 1)
+    alloc n := fs_read(term_dir, name, term_src_buf, TERM_IO_MAX - 1)
     if n < 0 {
-        alloc b := gui_fmt_buf
-        cstr_copy_omg(b, "File not found: ", 128)
-        cstr_cat(b, name, 128)
-        term_print_cstr(b, COL_ACCENT_RED)
-        return 0
+        return term_file_error(name, n)
     }
     __poke8(term_src_buf + n, 0)
     __poke8(term_out_buf, 0)
+    vm_dir := term_dir
     alloc rc := omg_vm_eval(term_src_buf, term_out_buf, TERM_IO_MAX - 1)
+    vm_dir := FS_ROOT
     vm_gfx_active := 0
     if __peek8(term_out_buf) != 0 {
         alloc ocol := COL_ACCENT_CYAN
@@ -2347,34 +2353,90 @@ proc term_run_source(name) {
     return 0
 }
 
-proc term_cmd_ls() {
+proc term_ls_line(idx) {
     alloc b := gui_fmt_buf
-    alloc cnt := 0
-    alloc i := 0
-    loop i < FS_MAX_FILES {
-        if fs_slot_active(i) != 0 {
-            cstr_copy_omg(b, "  ", 128)
-            cstr_cat(b, fs_slot_name(i), 128)
-            alloc pad := 22 - cstr_len(b)
-            if pad < 1 { pad := 1 }
-            loop pad > 0 {
-                cstr_append_char(b, 32, 128)
-                pad -= 1
-            }
-            fmt_dec(b + cstr_len(b), fs_slot_size(i))
-            cstr_cat_omg(b, " B", 128)
-            term_print_cstr(b, COL_TEXT)
-            cnt += 1
-        }
-        i += 1
+    cstr_copy_omg(b, "  ", 128)
+    cstr_cat(b, fs_name(idx), 128)
+    alloc pad := 26 - cstr_len(b)
+    if fs_is_dir(idx) {
+        cstr_append_char(b, 47, 128)
+        pad := 0
+    } elif pad < 1 {
+        pad := 1
     }
-    cstr_copy_omg(b, "Total: ", 128)
-    fmt_dec(b + cstr_len(b), cnt)
-    cstr_cat_omg(b, " files (", 128)
-    fmt_dec(b + cstr_len(b), fs_used_bytes())
-    cstr_cat_omg(b, " B used on OMGFS v1)", 128)
+    loop pad > 0 {
+        cstr_append_char(b, 32, 128)
+        pad -= 1
+    }
+    if fs_is_dir(idx) == 0 {
+        fmt_dec(b + cstr_len(b), fs_entry_size(idx))
+        cstr_cat_omg(b, " B", 128)
+    }
+    return term_print_cstr(b, COL_TEXT)
+}
+
+proc term_cmd_ls(path) {
+    alloc dir := term_dir
+    if __peek8(path) != 0 {
+        dir := fs_find(term_dir, path)
+        if dir < 0 {
+            return term_file_error(path, dir)
+        }
+        if fs_is_dir(dir) == 0 {
+            return term_ls_line(dir)
+        }
+    }
+    alloc files := 0
+    alloc dirs := 0
+    fs_enter()
+    alloc idx := fs_next(dir, -1)
+    loop idx >= 0 {
+        if fs_is_dir(idx) { dirs += 1 } else { files += 1 }
+        term_ls_line(idx)
+        idx := fs_next(dir, idx)
+    }
+    fs_leave()
+    alloc b := gui_fmt_buf
+    fmt_dec(b, files)
+    cstr_cat_omg(b, " files, ", 128)
+    fmt_dec(b + cstr_len(b), dirs)
+    cstr_cat_omg(b, " directories", 128)
     term_print_cstr(b, COL_MUTED)
     return 0
+}
+
+proc term_cmd_cd(path) {
+    alloc dir := FS_ROOT
+    if __peek8(path) != 0 {
+        dir := fs_find(term_dir, path)
+        if dir >= 0 {
+            if fs_is_dir(dir) == 0 { dir := 0 - ENOTDIR }
+        }
+    }
+    if dir < 0 {
+        return term_file_error(path, dir)
+    }
+    fs_hold(dir)
+    fs_unhold(term_dir)
+    term_dir := dir
+    return 0
+}
+
+# "omg@bare:/dir$ ", with the start of a long path left out. Returns its length.
+proc term_prompt(buf) {
+    alloc path := kcalloc(PATH_MAX)
+    cstr_copy_omg(buf, "omg@bare:", 64)
+    if path != 0 {
+        alloc n := fs_path_of(term_dir, path, PATH_MAX)
+        if n > 40 {
+            cstr_cat_omg(buf, "...", 64)
+            cstr_cat(buf, path + n - 37, 64)
+        } elif n > 0 {
+            cstr_cat(buf, path, 64)
+        }
+    }
+    kfree(path)
+    return cstr_cat_omg(buf, "$ ", 64)
 }
 
 # A task's PID as text. The idle task has none.
@@ -2557,25 +2619,25 @@ proc term_cmd_e820() {
 }
 
 proc term_cmd_df() {
-    alloc used_files := fs_active_count()
-    alloc free_files := FS_MAX_FILES - used_files
-    alloc used_b := fs_used_bytes()
     alloc b := gui_fmt_buf
-    cstr_copy_omg(b, "OMGFS v1: ", 128)
-    fmt_dec(b + cstr_len(b), used_files)
-    cstr_cat_omg(b, "/", 128)
-    fmt_dec(b + cstr_len(b), FS_MAX_FILES)
-    cstr_cat_omg(b, " slots used (", 128)
-    fmt_dec(b + cstr_len(b), free_files)
-    cstr_cat_omg(b, " free)", 128)
-    term_print_cstr(b, COL_ACCENT_CYAN)
-
-    cstr_copy_omg(b, "Payload:  ", 128)
-    fmt_dec(b + cstr_len(b), used_b)
-    cstr_cat_omg(b, " B (", 128)
-    fmt_dec(b + cstr_len(b), __lsr(used_b + 1023, 10))
-    cstr_cat_omg(b, " KiB) / 7680 KiB max (64 KiB/slot)", 128)
+    alloc free := __lsr(fs_free_bytes(), 10)
+    alloc all := __lsr(fs_total_bytes(), 10)
+    cstr_copy_omg(b, "OMGFS: ", 128)
+    fmt_dec(b + cstr_len(b), all - free)
+    cstr_cat_omg(b, " KiB of ", 128)
+    fmt_dec(b + cstr_len(b), all)
+    cstr_cat_omg(b, " KiB used, ", 128)
+    fmt_dec(b + cstr_len(b), free)
+    cstr_cat_omg(b, " KiB free, ", 128)
+    fmt_dec(b + cstr_len(b), fs_count(ENT_FILE))
+    cstr_cat_omg(b, " files", 128)
     term_print_cstr(b, COL_TEXT)
+    if fs_on_disk == 0 {
+        term_print_omg("In memory: gone when the machine stops.", COL_ACCENT_AMBER)
+    }
+    if __peek64(fs_vol + V_READONLY) != 0 {
+        term_print_omg("Nothing can be written until the next start.", COL_ACCENT_RED)
+    }
     return 0
 }
 
@@ -2654,11 +2716,14 @@ proc term_cmd_date() {
 }
 
 proc term_cmd_write(arg) {
-    alloc fname := gui_fmt_buf
-    alloc txt := term_next_token(arg, fname, 32)
-    alloc norm := gui_norm_fname(fname)
-    if __peek8(norm) == 0 {
+    alloc fname := kcalloc(TERM_IN_MAX)
+    if fname == 0 {
+        return 0
+    }
+    alloc txt := term_next_token(arg, fname, TERM_IN_MAX)
+    if __peek8(fname) == 0 {
         term_print_omg("Usage: write <file> <text...>", COL_ACCENT_AMBER)
+        kfree(fname)
         return 0
     }
     alloc tlen := cstr_len(txt)
@@ -2669,52 +2734,86 @@ proc term_cmd_write(arg) {
     __poke8(term_src_buf + tlen, 10)
     __poke8(term_src_buf + tlen + 1, 0)
     gui_fs_busy := 1
-    alloc ok := fs_write(norm, term_src_buf, tlen + 1)
+    alloc r := fs_write(term_dir, fname, term_src_buf, tlen + 1)
     gui_fs_busy := 0
-    if ok != 0 {
-        term_print_omg("Saved to persistent OMGFS disk.", COL_ACCENT_GREEN)
+    if r == 0 {
+        term_print_omg("Saved.", COL_ACCENT_GREEN)
     } else {
-        term_print_omg("Error writing file to OMGFS.", COL_ACCENT_RED)
+        alloc b := gui_fmt_buf
+        cstr_copy_omg(b, "Error writing ", 256)
+        cstr_cat(b, fname, 160)
+        cstr_cat_omg(b, ": ", 256)
+        cstr_cat_omg(b, fs_error_text(r), 256)
+        term_print_cstr(b, COL_ACCENT_RED)
     }
+    kfree(fname)
     return 0
 }
 
+# cp and mv. When the second path is a directory, the file goes into it.
 proc term_cmd_cp_mv(arg, is_mv) {
-    alloc src_n := kcalloc(36)
-    alloc dst_n := kcalloc(36)
-    if src_n == 0 or dst_n == 0 {
-        if src_n != 0 { kfree(src_n) }
-        if dst_n != 0 { kfree(dst_n) }
+    alloc src := kcalloc(TERM_IN_MAX)
+    alloc dst := kcalloc(TERM_IN_MAX * 2)
+    if src == 0 or dst == 0 {
+        kfree(src)
+        kfree(dst)
         return 0
     }
-    alloc rest := term_next_token(arg, src_n, 32)
-    term_next_token(rest, dst_n, 32)
-    alloc sn := gui_norm_fname(src_n)
-    alloc dn := gui_norm_fname(dst_n)
-    if __peek8(sn) == 0 or __peek8(dn) == 0 {
+    alloc rest := term_next_token(arg, src, TERM_IN_MAX)
+    term_next_token(rest, dst, TERM_IN_MAX)
+    if __peek8(src) == 0 or __peek8(dst) == 0 {
         if is_mv != 0 { term_print_omg("Usage: mv <old> <new>", COL_ACCENT_AMBER) }
         else { term_print_omg("Usage: cp <src> <dst>", COL_ACCENT_AMBER) }
-        kfree(src_n)
-        kfree(dst_n)
+        kfree(src)
+        kfree(dst)
         return 0
     }
+    alloc into := fs_find(term_dir, dst)
+    if into >= 0 {
+        if fs_is_dir(into) {
+            cstr_append_char(dst, 47, TERM_IN_MAX * 2)
+            cstr_cat(dst, path_leaf(src), TERM_IN_MAX * 2)
+        }
+    }
     gui_fs_busy := 1
-    alloc ok := 0
+    alloc r := 0
     if is_mv != 0 {
-        ok := fs_rename(sn, dn)
+        r := fs_rename(term_dir, src, dst)
     } else {
-        ok := fs_copy(sn, dn)
+        r := fs_copy(term_dir, src, dst)
     }
     gui_fs_busy := 0
-    if ok != 0 {
-        if is_mv != 0 { term_print_omg("File renamed on OMGFS.", COL_ACCENT_GREEN) }
-        else { term_print_omg("File copied on OMGFS.", COL_ACCENT_GREEN) }
+    if r < 0 {
+        # Whichever of the two paths it was about.
+        if fs_find(term_dir, src) < 0 { term_file_error(src, r) }
+        else { term_file_error(dst, r) }
+    } elif is_mv != 0 {
+        term_print_omg("Renamed.", COL_ACCENT_GREEN)
     } else {
-        term_print_omg("Operation failed (check filenames/disk).", COL_ACCENT_RED)
+        term_print_omg("Copied.", COL_ACCENT_GREEN)
     }
-    kfree(src_n)
-    kfree(dst_n)
+    kfree(src)
+    kfree(dst)
     return 0
+}
+
+# mkdir, rmdir, rm and touch: one path, and one line about how it went.
+proc term_cmd_path(what, path) {
+    alloc r := 0
+    gui_fs_busy := 1
+    if what == 0 { r := fs_mkdir(term_dir, path) }
+    if what == 1 { r := fs_rmdir(term_dir, path) }
+    if what == 2 { r := fs_delete(term_dir, path) }
+    if what == 3 {
+        r := of_open(term_dir, path, 1)
+        if r > 0 { r := of_put(r) }
+    }
+    gui_fs_busy := 0
+    if r < 0 {
+        return term_file_error(path, r)
+    }
+    if what == 0 or what == 3 { return term_print_omg("Created.", COL_ACCENT_GREEN) }
+    return term_print_omg("Deleted.", COL_ACCENT_GREEN)
 }
 
 proc term_exec_apps(p) {
@@ -2770,8 +2869,8 @@ proc term_exec(cmd_cstr) {
 
     # Echo prompt + command
     alloc echo := gui_fmt_buf
-    cstr_copy_omg(echo, "omg@bare:/$ ", 128)
-    cstr_cat(echo, p, 128)
+    term_prompt(echo)
+    cstr_cat(echo, p, 256)
     term_print_cstr(echo, COL_ACCENT_GREEN)
 
     # Save to history
@@ -2789,7 +2888,8 @@ proc term_exec(cmd_cstr) {
     }
     if cstr_eq_omg(p, "help") != 0 {
         term_print_omg("OMG-OS 2.0 Shell Commands:", COL_ACCENT_AMBER)
-        term_print_omg("  Files: ls | cat <f> | write <f> <t> | cp/mv | touch | rm | df", COL_TEXT)
+        term_print_omg("  Files: ls [dir] | cd <dir> | pwd | mkdir | rmdir | cat <f> | df", COL_TEXT)
+        term_print_omg("         write <f> <text> | cp <f> <to> | mv <f> <to> | touch | rm", COL_TEXT)
         term_print_omg("  OMG:   run <file.omg> | eval <code> | edit [file]", COL_TEXT)
         term_print_omg("  Programs: <name> [arguments], for example: about", COL_TEXT)
         term_print_omg("         Ctrl+C stops one, Ctrl+D ends its input, & at the end runs it", COL_TEXT)
@@ -2799,7 +2899,24 @@ proc term_exec(cmd_cstr) {
         term_print_omg("  Demos: run plasma.omg | run mandelbrot.omg | run bounce.omg | run sysinfo.omg", COL_ACCENT_CYAN)
         term_print_omg("  Sys:   clear | reboot | shutdown", COL_MUTED)
     } elif cstr_eq_omg(p, "ls") != 0 {
-        term_cmd_ls()
+        term_cmd_ls(p + 2)
+    } elif cstr_starts_omg(p, "ls ") != 0 {
+        term_cmd_ls(term_skip_ws(p + 3))
+    } elif cstr_eq_omg(p, "cd") != 0 {
+        term_cmd_cd(p + 2)
+    } elif cstr_starts_omg(p, "cd ") != 0 {
+        term_cmd_cd(term_skip_ws(p + 3))
+    } elif cstr_eq_omg(p, "pwd") != 0 {
+        fs_path_of(term_dir, term_src_buf, TERM_IO_MAX)
+        term_print_cstr(term_src_buf, COL_TEXT)
+    } elif cstr_starts_omg(p, "mkdir ") != 0 {
+        term_cmd_path(0, term_skip_ws(p + 6))
+    } elif cstr_starts_omg(p, "rmdir ") != 0 {
+        term_cmd_path(1, term_skip_ws(p + 6))
+    } elif cstr_starts_omg(p, "rm ") != 0 {
+        term_cmd_path(2, term_skip_ws(p + 3))
+    } elif cstr_starts_omg(p, "touch ") != 0 {
+        term_cmd_path(3, term_skip_ws(p + 6))
     } elif cstr_eq_omg(p, "df") != 0 {
         term_cmd_df()
     } elif cstr_eq_omg(p, "clear") != 0 {
@@ -2845,14 +2962,14 @@ proc term_exec(cmd_cstr) {
         gui_render_frame()
         sys_shutdown()
     } elif cstr_starts_omg(p, "cat ") != 0 {
-        alloc fn := gui_norm_fname(term_skip_ws(p + 4))
-        alloc n := fs_read(fn, term_src_buf, TERM_IO_MAX - 1)
+        alloc fn := term_skip_ws(p + 4)
+        alloc n := fs_read(term_dir, fn, term_src_buf, TERM_IO_MAX - 1)
         if n < 0 {
-            term_print_omg("File not found.", COL_ACCENT_RED)
+            term_file_error(fn, n)
         } else {
             __poke8(term_src_buf + n, 0)
             term_print_cstr(term_src_buf, COL_TEXT)
-            if fs_size(fn) > n {
+            if fs_size(term_dir, fn) > n {
                 term_print_omg("(the file goes on: cat shows its first 16 KiB)", COL_ACCENT_AMBER)
             }
         }
@@ -2862,37 +2979,17 @@ proc term_exec(cmd_cstr) {
         term_cmd_cp_mv(p + 3, 0)
     } elif cstr_starts_omg(p, "mv ") != 0 {
         term_cmd_cp_mv(p + 3, 1)
-    } elif cstr_starts_omg(p, "touch ") != 0 {
-        alloc tfn := gui_norm_fname(term_skip_ws(p + 6))
-        if fs_find(tfn) >= 0 {
-            term_print_omg("File already exists.", COL_MUTED)
-        } else {
-            gui_fs_busy := 1
-            alloc tok := fs_write(tfn, 0, 0)
-            gui_fs_busy := 0
-            if tok != 0 { term_print_omg("Created empty file on OMGFS.", COL_ACCENT_GREEN) }
-            else { term_print_omg("Failed to create file.", COL_ACCENT_RED) }
-        }
-    } elif cstr_starts_omg(p, "rm ") != 0 {
-        alloc rfn := gui_norm_fname(term_skip_ws(p + 3))
-        gui_fs_busy := 1
-        alloc rok := fs_delete(rfn)
-        gui_fs_busy := 0
-        if rok != 0 {
-            term_print_omg("File deleted.", COL_ACCENT_GREEN)
-        } else {
-            term_print_omg("File not found.", COL_ACCENT_RED)
-        }
     } elif cstr_starts_omg(p, "edit ") != 0 {
-        alloc efn := gui_norm_fname(term_skip_ws(p + 5))
-        edit_open_file(efn)
+        edit_open_file(term_dir, term_skip_ws(p + 5))
         win_open(WIN_EDIT)
     } elif cstr_starts_omg(p, "run ") != 0 {
         term_run_file(term_skip_ws(p + 4))
     } elif cstr_starts_omg(p, "eval ") != 0 {
         alloc code := term_skip_ws(p + 5)
         __poke8(term_out_buf, 0)
+        vm_dir := term_dir
         alloc rc := omg_vm_eval(code, term_out_buf, TERM_IO_MAX - 1)
+        vm_dir := FS_ROOT
         vm_gfx_active := 0
         if __peek8(term_out_buf) != 0 {
             alloc ec := COL_ACCENT_CYAN
@@ -3090,7 +3187,7 @@ proc term_draw() {
     # Input bar at bottom of terminal
     alloc prompt_y := iy + ih - 20
     gui_hline(ix - 4, prompt_y - 4, iw + 8, 0x00242C42)
-    alloc plen := 12
+    alloc plen := 0
     if con_fg != 0 {
         # What a program has printed on its last line is the prompt.
         plen := term_part_len
@@ -3098,7 +3195,8 @@ proc term_draw() {
         __poke8(term_part + term_part_len, 0)
         gui_draw_cstr_max(ix, prompt_y, term_part, COL_TEXT, plen)
     } else {
-        gui_draw_omg_str(ix, prompt_y, "omg@bare:/$ ", COL_ACCENT_GREEN)
+        plen := term_prompt(gui_fmt_buf)
+        gui_draw_cstr(ix, prompt_y, gui_fmt_buf, COL_ACCENT_GREEN)
     }
     alloc px := ix + plen * FONT_W
     alloc avail := max_cols - plen - 1
@@ -3167,17 +3265,48 @@ proc edit_is_keyword(ptr, slen) {
     return 0
 }
 
+proc term_file_note(path, why) {
+    alloc b := gui_fmt_buf
+    cstr_copy(b, path, 160)
+    cstr_cat_omg(b, ": ", 256)
+    cstr_cat_omg(b, why, 256)
+    return term_print_cstr(b, COL_ACCENT_AMBER)
+}
+
 proc edit_refuse(fn, why) {
-    cstr_copy(edit_status, fn, 64)
+    alloc leaf := path_leaf(fn)
+    cstr_copy(edit_status, leaf, 40)
+    cstr_cat_omg(edit_status, ": ", 64)
     cstr_cat_omg(edit_status, why, 64)
+    # The window may be too narrow for all of it.
+    term_file_note(fn, why)
     gui_dirty_win(WIN_EDIT)
     return 0
 }
 
-proc edit_open_file(name_cstr) {
-    alloc fn := gui_norm_fname(name_cstr)
-    if fn == 0 or __peek8(fn) == 0 {
-        cstr_copy_omg(edit_fname, "untitled.omg", 32)
+proc edit_open_file(dir, path) {
+    alloc fn := kcalloc(PATH_MAX)
+    if fn == 0 {
+        return 0
+    }
+    alloc r := 0
+    if path != 0 {
+        r := fs_full_path(dir, path, fn, PATH_MAX)
+        if r < 0 { cstr_copy(fn, path, PATH_MAX) }
+    }
+    if r < 0 {
+        edit_refuse(path, fs_error_text(r))
+    } else {
+        edit_open_path(fn)
+    }
+    kfree(fn)
+    return 0
+}
+
+# Open the file with this full path. With "", start a new one.
+proc edit_open_path(fn) {
+    if __peek8(fn) == 0 {
+        cstr_copy_omg(edit_fname, "/untitled.omg", PATH_MAX)
         edit_len := cstr_copy_omg(edit_buf, ";;;omg\nemit \"Hello OMG-OS 2.0!\"\n", EDIT_MAX_BYTES)
         edit_cur := edit_len
         edit_scroll := 0
@@ -3189,26 +3318,29 @@ proc edit_open_file(name_cstr) {
     }
     # Only a file that can be shown and saved whole is opened. Otherwise the
     # editor keeps what it has: saving part of a file would lose the rest.
-    alloc size := fs_size(fn)
+    alloc size := fs_size(FS_ROOT, fn)
+    if size < 0 and size != 0 - ENOENT {
+        return edit_refuse(fn, fs_error_text(size))
+    }
     alloc text := 0
     alloc n := -1
     if size >= 0 {
         text := kcalloc(size + 1)
         if size >= EDIT_MAX_BYTES or text == 0 {
             kfree(text)
-            return edit_refuse(fn, " is too large to edit")
+            return edit_refuse(fn, "it is too large to edit (64 KiB at most)")
         }
-        n := fs_read(fn, text, size)
+        n := fs_read(FS_ROOT, fn, text, size)
         if n != size {
             kfree(text)
-            return edit_refuse(fn, " could not be read")
+            return edit_refuse(fn, "it could not be read")
         }
         if cstr_len(text) != size {
             kfree(text)
-            return edit_refuse(fn, " is not a text file")
+            return edit_refuse(fn, "it is not a text file")
         }
     }
-    cstr_copy(edit_fname, fn, 32)
+    cstr_copy(edit_fname, fn, PATH_MAX)
     if n < 0 {
         edit_len := cstr_copy_omg(edit_buf, ";;;omg\n", EDIT_MAX_BYTES)
         edit_cur := edit_len
@@ -3221,7 +3353,7 @@ proc edit_open_file(name_cstr) {
         edit_cur := 0
         edit_dirty := 0
         cstr_copy_omg(edit_status, "Loaded ", 64)
-        cstr_cat(edit_status, fn, 64)
+        cstr_cat(edit_status, path_leaf(fn), 64)
     }
     edit_scroll := 0
     edit_follow_cur := 1
@@ -3231,31 +3363,30 @@ proc edit_open_file(name_cstr) {
 }
 
 proc edit_init() {
-    edit_fname := kcalloc(32)
+    edit_fname := kcalloc(PATH_MAX)
     edit_buf := kcalloc(EDIT_MAX_BYTES)
     edit_out := kcalloc(EDIT_OUT_MAX)
     edit_status := kcalloc(64)
-    edit_open_file(omg_cstr("hello.omg"))
+    edit_open_path(omg_cstr("/hello.omg"))
     return 0
 }
 
 proc edit_save() {
-    if __peek8(edit_fname) == 0 {
-        cstr_copy_omg(edit_fname, "untitled.omg", 32)
-    }
     gui_fs_busy := 1
-    alloc ok := fs_write(edit_fname, edit_buf, edit_len)
+    alloc r := fs_write(FS_ROOT, edit_fname, edit_buf, edit_len)
     gui_fs_busy := 0
-    if ok != 0 {
+    if r == 0 {
         edit_dirty := 0
         cstr_copy_omg(edit_status, "Saved ", 64)
-        cstr_cat(edit_status, edit_fname, 64)
+        cstr_cat(edit_status, path_leaf(edit_fname), 48)
         cstr_cat_omg(edit_status, " (", 64)
         fmt_dec(edit_status + cstr_len(edit_status), edit_len)
         cstr_cat_omg(edit_status, " B)", 64)
         synth_sfx(2)
     } else {
-        cstr_copy_omg(edit_status, "Save FAILED!", 64)
+        cstr_copy_omg(edit_status, "Not saved! ", 64)
+        cstr_cat_omg(edit_status, fs_error_text(r), 64)
+        term_file_error(edit_fname, r)
     }
     gui_dirty_win(WIN_EDIT)
     return 0
@@ -3469,7 +3600,7 @@ proc edit_on_click(rx, ry) {
             return 0
         }
         if rx >= 128 and rx < 180 {
-            edit_open_file(0)
+            edit_open_path(omg_cstr(""))
             return 0
         }
     }
@@ -3594,7 +3725,7 @@ proc edit_draw() {
 
     # Filename + modified marker + status
     alloc b := gui_fmt_buf
-    cstr_copy(b, edit_fname, 64)
+    cstr_copy(b, path_leaf(edit_fname), 64)
     if edit_dirty != 0 { cstr_append_char(b, 42, 64) }
     gui_draw_cstr_max(wx + 190, wy + 8, b, COL_ACCENT_AMBER, 18)
     alloc stat_x := wx + ww - 200
@@ -3694,95 +3825,185 @@ proc edit_draw() {
 
 proc files_init() {
     files_status := kcalloc(64)
-    files_sel := -1
+    files_sel := fs_next(files_dir, -1)
     files_scroll := 0
-    alloc i := 0
-    loop i < FS_MAX_FILES {
-        if fs_slot_active(i) != 0 {
-            files_sel := i
-            break
-        }
-        i += 1
-    }
-    cstr_copy_omg(files_status, "OMGFS v1 Ready", 64)
+    cstr_copy_omg(files_status, "Ready", 64)
     return 0
 }
 
-proc files_ith_active(n) {
-    alloc seen := 0
-    alloc i := 0
-    loop i < FS_MAX_FILES {
-        if fs_slot_active(i) != 0 {
-            if seen == n { return i }
-            seen += 1
+# Row n of the list, or -1. The rows are the directory's entries by name, after
+# a row 0 for the way up when there is one.
+alloc FILES_UP := -2
+
+proc files_row(n) {
+    alloc k := 0
+    if files_dir != FS_ROOT {
+        if n == 0 { return FILES_UP }
+        k := 1
+    }
+    alloc idx := fs_next(files_dir, -1)
+    loop idx >= 0 and k < n {
+        idx := fs_next(files_dir, idx)
+        k += 1
+    }
+    return idx
+}
+
+proc files_rows() {
+    alloc n := 0
+    loop files_row(n) != -1 {
+        n += 1
+    }
+    return n
+}
+
+# The filesystem is another one now (fs_remount).
+proc gui_to_root() {
+    term_dir := fs_hold(FS_ROOT)
+    files_dir := fs_hold(FS_ROOT)
+    if gui_ready != 0 { files_show_dir(FS_ROOT) }
+    return 0
+}
+
+proc files_show_dir(dir) {
+    fs_hold(dir)
+    fs_unhold(files_dir)
+    files_dir := dir
+    files_sel := files_row(0)
+    files_scroll := 0
+    alloc path := kcalloc(PATH_MAX)
+    if path != 0 {
+        fs_path_of(dir, path, PATH_MAX)
+        cstr_copy(files_status, path, 64)
+    }
+    kfree(path)
+    return gui_dirty_win(WIN_FILES)
+}
+
+proc files_select(row) {
+    alloc idx := files_row(row)
+    if idx != -1 {
+        files_sel := idx
+        if idx == FILES_UP {
+            cstr_copy_omg(files_status, "Up", 64)
+        } else {
+            cstr_copy(files_status, fs_name(idx), 64)
         }
-        i += 1
+        gui_dirty_win(WIN_FILES)
+    }
+    return 0
+}
+
+# What the selected row is: -1 when there is none, or it is gone since.
+proc files_selected() {
+    if files_sel == FILES_UP and files_dir != FS_ROOT {
+        return FILES_UP
+    }
+    if files_sel > 0 {
+        if fs_kind(fs_vol, files_sel) != ENT_FREE and __peek32(fs_ent(fs_vol, files_sel) + E_PARENT) == files_dir {
+            return files_sel
+        }
     }
     return -1
+}
+
+# Go into a directory, or open a file in the editor.
+proc files_open() {
+    alloc idx := files_selected()
+    if idx == FILES_UP {
+        files_show_dir(__peek32(fs_ent(fs_vol, files_dir) + E_PARENT))
+    } elif idx > 0 {
+        if fs_is_dir(idx) {
+            files_show_dir(idx)
+        } else {
+            edit_open_file(files_dir, fs_name(idx))
+            win_open(WIN_EDIT)
+        }
+    }
+    return 0
+}
+
+# Run the selected file in the terminal, which goes to its directory for it.
+proc files_run() {
+    alloc idx := files_selected()
+    if idx > 0 {
+        if fs_is_dir(idx) == 0 {
+            win_open(WIN_TERM)
+            fs_hold(files_dir)
+            fs_unhold(term_dir)
+            term_dir := files_dir
+            # A copy: a program's command line is changed while it is split.
+            alloc name := kcalloc(TERM_IN_MAX)
+            if name != 0 {
+                cstr_copy(name, fs_name(idx), TERM_IN_MAX)
+                term_run_file(name)
+            }
+            kfree(name)
+        }
+    }
+    return 0
+}
+
+proc files_delete() {
+    alloc idx := files_selected()
+    if idx <= 0 {
+        return 0
+    }
+    alloc next := fs_next(files_dir, idx)
+    gui_fs_busy := 1
+    alloc r := 0
+    if fs_is_dir(idx) {
+        r := fs_rmdir(files_dir, fs_name(idx))
+    } else {
+        r := fs_delete(files_dir, fs_name(idx))
+    }
+    gui_fs_busy := 0
+    if r < 0 {
+        cstr_copy_omg(files_status, fs_error_text(r), 64)
+    } else {
+        cstr_copy_omg(files_status, "Deleted", 64)
+        files_sel := next
+        if next < 0 { files_sel := files_row(0) }
+    }
+    return gui_dirty_win(WIN_FILES)
 }
 
 proc files_on_click(rx, ry) {
     if ry >= 4 and ry <= 24 {
         if rx >= 8 and rx < 64 {
-            if files_sel >= 0 and fs_slot_active(files_sel) != 0 {
-                edit_open_file(fs_slot_name(files_sel))
-                win_open(WIN_EDIT)
-            }
-            return 0
+            return files_open()
         }
         if rx >= 70 and rx < 122 {
-            if files_sel >= 0 and fs_slot_active(files_sel) != 0 {
-                win_open(WIN_TERM)
-                term_run_file(fs_slot_name(files_sel))
-            }
-            return 0
+            return files_run()
         }
         if rx >= 128 and rx < 194 {
-            if files_sel >= 0 and fs_slot_active(files_sel) != 0 {
-                gui_fs_busy := 1
-                fs_delete(fs_slot_name(files_sel))
-                gui_fs_busy := 0
-                cstr_copy_omg(files_status, "Deleted file", 64)
-                files_sel := files_ith_active(0)
-                gui_dirty_win(WIN_FILES)
-            }
-            return 0
+            return files_delete()
         }
         if rx >= 200 and rx < 276 {
-            cstr_copy_omg(files_status, "Refreshed OMGFS", 64)
-            gui_dirty_win(WIN_FILES)
-            return 0
+            return files_show_dir(files_dir)
         }
     }
     alloc wp := win_ptr(WIN_FILES)
     alloc wh := __peek64(wp + WIN_H) - TITLEBAR_H
     if ry >= 52 and ry < wh - 22 {
-        alloc row := __udiv(ry - 52, 22)
-        alloc slot := files_ith_active(files_scroll + row)
-        if slot >= 0 {
-            files_sel := slot
-            cstr_copy(files_status, fs_slot_name(slot), 64)
-            gui_dirty_win(WIN_FILES)
+        alloc row := files_scroll + __udiv(ry - 52, 22)
+        alloc idx := files_row(row)
+        if idx == FILES_UP or (idx == files_sel and idx > 0 and fs_is_dir(idx)) {
+            # The way up at the first click, a directory at the second.
+            files_sel := idx
+            return files_open()
         }
+        files_select(row)
     }
     return 0
 }
 
-proc files_active_index(slot) {
-    alloc idx := 0
-    alloc i := 0
-    loop i < FS_MAX_FILES {
-        if fs_slot_active(i) != 0 {
-            if i == slot { return idx }
-            idx += 1
-        }
-        i += 1
-    }
-    return -1
-}
-
 proc files_on_key(key) {
-    alloc cnt := fs_active_count()
+    alloc cnt := files_rows()
+    if key == KEY_BS and files_dir != FS_ROOT {
+        files_sel := FILES_UP
+        return files_open()
+    }
     if cnt <= 0 {
         return 0
     }
@@ -3795,15 +4016,14 @@ proc files_on_key(key) {
     if vis < 1 { vis := 1 }
 
     if key == KEY_ENTER {
-        if files_sel >= 0 and fs_slot_active(files_sel) != 0 {
-            edit_open_file(fs_slot_name(files_sel))
-            win_open(WIN_EDIT)
-        }
-        return 0
+        return files_open()
     }
 
-    alloc cur := files_active_index(files_sel)
-    if cur < 0 { cur := 0 }
+    alloc cur := 0
+    loop cur < cnt and files_row(cur) != files_sel {
+        cur += 1
+    }
+    if cur == cnt { cur := 0 }
     if key == KEY_UP {
         if cur > 0 { cur -= 1 }
     } elif key == KEY_DOWN {
@@ -3818,11 +4038,7 @@ proc files_on_key(key) {
         return 0
     }
 
-    alloc slot := files_ith_active(cur)
-    if slot >= 0 {
-        files_sel := slot
-        cstr_copy(files_status, fs_slot_name(slot), 64)
-    }
+    files_select(cur)
     if cur < files_scroll { files_scroll := cur }
     if cur >= files_scroll + vis { files_scroll := cur - vis + 1 }
     if files_scroll < 0 { files_scroll := 0 }
@@ -3836,6 +4052,19 @@ proc files_is_omg_ext(name_cstr) {
     return __peek8(name_cstr + n - 4) == 46 and __peek8(name_cstr + n - 3) == 111 and __peek8(name_cstr + n - 2) == 109 and __peek8(name_cstr + n - 1) == 103
 }
 
+proc files_is_text(name_cstr) {
+    alloc n := cstr_len(name_cstr)
+    if n < 4 { return 0 }
+    return cstr_eq_omg(name_cstr + n - 4, ".txt") != 0 or cstr_eq_omg(name_cstr + n - 3, ".md") != 0
+}
+
+proc files_row_after(idx) {
+    if idx == FILES_UP {
+        return fs_next(files_dir, -1)
+    }
+    return fs_next(files_dir, idx)
+}
+
 proc files_draw() {
     alloc wp := win_ptr(WIN_FILES)
     alloc wx := __peek64(wp + WIN_X)
@@ -3846,7 +4075,7 @@ proc files_draw() {
     # Toolbar
     gui_fill_rect(wx + 1, wy, ww - 2, 28, COL_BG_BAR)
     gui_fill_rect(wx + 8, wy + 4, 56, 20, 0x002B5CA8)
-    gui_draw_omg_str(wx + 20, wy + 8, "Edit", COL_WHITE)
+    gui_draw_omg_str(wx + 20, wy + 8, "Open", COL_WHITE)
     gui_fill_rect(wx + 70, wy + 4, 52, 20, COL_START_BTN)
     gui_draw_omg_str(wx + 84, wy + 8, "Run", COL_WHITE)
     gui_fill_rect(wx + 128, wy + 4, 66, 20, 0x008F283C)
@@ -3869,27 +4098,44 @@ proc files_draw() {
     alloc b := gui_fmt_buf
 
     alloc row := 0
+    alloc idx := files_row(files_scroll)
     loop row < max_rows {
-        alloc slot := files_ith_active(files_scroll + row)
-        if slot < 0 { break }
+        if idx == -1 { break }
         alloc ry := list_y + row * 22
-        if slot == files_sel {
+        if idx == files_sel {
             gui_fill_rect(wx + 4, ry, ww - 8, 20, 0x002B3660)
         } elif (row & 1) != 0 {
             gui_fill_rect(wx + 4, ry, ww - 8, 20, 0x00131722)
         }
-        alloc nm := fs_slot_name(slot)
-        if files_is_omg_ext(nm) != 0 {
-            gui_fill_rect(wx + 10, ry + 3, 36, 14, 0x004C3FB8)
-            gui_draw_omg_str(wx + 16, ry + 4, "OMG", COL_WHITE)
+        alloc tag := "FILE"
+        alloc tag_col := 0x00333C56
+        if idx == FILES_UP {
+            cstr_copy_omg(b, "..", 256)
+            tag := "UP"
         } else {
-            gui_fill_rect(wx + 10, ry + 3, 36, 14, 0x00197268)
-            gui_draw_omg_str(wx + 16, ry + 4, "TXT", COL_WHITE)
+            cstr_copy(b, fs_name(idx), 256)
+            if fs_is_dir(idx) {
+                tag := "DIR"
+                tag_col := 0x008A6A1E
+            } elif files_is_omg_ext(b) != 0 {
+                tag := "OMG"
+                tag_col := 0x004C3FB8
+            } elif files_is_text(b) != 0 {
+                tag := "TXT"
+                tag_col := 0x00197268
+            }
         }
-        gui_draw_cstr_max(wx + 60, ry + 4, nm, COL_TEXT, 24)
-        fmt_dec(b, fs_slot_size(slot))
-        cstr_cat_omg(b, " B", 64)
-        gui_draw_cstr(wx + ww - 86, ry + 4, b, COL_ACCENT_CYAN)
+        gui_fill_rect(wx + 10, ry + 3, 40, 14, tag_col)
+        gui_draw_omg_str(wx + 14, ry + 4, tag, COL_WHITE)
+        gui_draw_cstr_max(wx + 60, ry + 4, b, COL_TEXT, __udiv(ww - 160, FONT_W))
+        if idx > 0 {
+            if fs_is_dir(idx) == 0 {
+                fmt_dec(b, fs_entry_size(idx))
+                cstr_cat_omg(b, " B", 64)
+                gui_draw_cstr(wx + ww - 86, ry + 4, b, COL_ACCENT_CYAN)
+            }
+        }
+        idx := files_row_after(idx)
         row += 1
     }
 
@@ -3897,11 +4143,9 @@ proc files_draw() {
     alloc sy := wy + wh - 22
     gui_fill_rect(wx + 1, sy, ww - 2, 21, 0x00111520)
     gui_hline(wx + 1, sy, ww - 2, 0x00283048)
-    fmt_dec(b, fs_active_count())
-    cstr_cat_omg(b, " files (", 64)
-    fmt_dec(b + cstr_len(b), __lsr(fs_used_bytes() + 1023, 10))
-    cstr_cat_omg(b, "K) | ", 64)
-    cstr_cat(b, files_status, 64)
+    fmt_dec(b, __lsr(fs_free_bytes(), 10))
+    cstr_cat_omg(b, " KiB free | ", 64)
+    cstr_cat(b, files_status, 128)
     gui_draw_cstr_max(wx + 10, sy + 5, b, COL_MUTED, __udiv(ww - 20, FONT_W))
     return 0
 }
@@ -4483,7 +4727,7 @@ proc paint_save() {
         i += 1
     }
     gui_fs_busy := 1
-    alloc ok := fs_write(omg_cstr("art.pic"), raw, total)
+    alloc ok := fs_write(FS_ROOT, omg_cstr("art.pic"), raw, total) == 0
     gui_fs_busy := 0
     kfree(raw)
     if ok != 0 {
@@ -4503,7 +4747,7 @@ proc paint_load() {
     alloc raw := kmalloc(total)
     if raw == 0 { return 0 }
     gui_fs_busy := 1
-    alloc rd := fs_read(omg_cstr("art.pic"), raw, total)
+    alloc rd := fs_read(FS_ROOT, omg_cstr("art.pic"), raw, total)
     gui_fs_busy := 0
     if rd != total or __peek32(raw) != 0x4349504F or __peek16(raw + 4) != PAINT_W or __peek16(raw + 6) != PAINT_H {
         kfree(raw)
@@ -4766,7 +5010,7 @@ proc paint_draw() {
 proc snake_load_best() {
     alloc tmp := kcalloc(32)
     if tmp == 0 { return 0 }
-    alloc rd := fs_read(omg_cstr("snake.hi"), tmp, 31)
+    alloc rd := fs_read(FS_ROOT, omg_cstr("snake.hi"), tmp, 31)
     if rd > 0 {
         __poke8(tmp + rd, 0)
         alloc v := parse_dec(tmp)
@@ -4781,7 +5025,7 @@ proc snake_save_best() {
     if tmp == 0 { return 0 }
     alloc n := fmt_dec(tmp, snake_best)
     gui_fs_busy := 1
-    fs_write(omg_cstr("snake.hi"), tmp, n)
+    fs_write(FS_ROOT, omg_cstr("snake.hi"), tmp, n)
     gui_fs_busy := 0
     kfree(tmp)
     return 0
@@ -5237,7 +5481,7 @@ proc gui_handle_wheel(mx, my, delta) {
         if edit_scroll < 0 { edit_scroll := 0 }
         gui_dirty_win(WIN_EDIT)
     } elif wid == WIN_FILES {
-        alloc cnt := fs_active_count()
+        alloc cnt := files_rows()
         files_scroll -= delta * 2
         if files_scroll < 0 { files_scroll := 0 }
         if cnt > 0 and files_scroll >= cnt { files_scroll := cnt - 1 }
