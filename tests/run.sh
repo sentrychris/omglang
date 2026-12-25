@@ -54,6 +54,7 @@ BESIDE=(
     files
     settings
     login
+    software
     desktop
     desktop-shell
     reader
