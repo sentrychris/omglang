@@ -1,0 +1,126 @@
+# tools/os/kernel/locks.omg
+#
+# Locks on files that programs agree on, as flock has them (raw-mode x86-64).
+# They keep nobody from the file itself, only from having the same lock.
+#
+# A lock belongs to an open file, with all the descriptors that dup and fork have
+# made of it, and goes when the last of them is closed. Either one has it alone,
+# or any number share it.
+
+alloc LK_NEXT          := 0
+alloc LK_FILE          := 8               # what is locked: see lock_file
+alloc LK_OWNER         := 16              # the open file (FD_...) that has it
+alloc LK_ALONE         := 24
+alloc LK_SIZE          := 32
+
+alloc CHAN_LOCKS       := 11              # a lock was given back
+
+alloc LOCK_SH          := 1
+alloc LOCK_EX          := 2
+alloc LOCK_NB          := 4
+alloc LOCK_UN          := 8
+
+alloc locks            := 0               # the list of all that are held
+
+# The same number for everyone who has the same file, directory, pipe or device
+# open.
+proc lock_file(d) {
+    return (__peek64(d + FD_FILE) << 8) | __peek64(d + FD_KIND)
+}
+
+# Whether `d` may not have the lock now.
+proc lock_taken(d, file, alone) {
+    alloc k := locks
+    loop k != 0 {
+        if __peek64(k + LK_FILE) == file and __peek64(k + LK_OWNER) != d {
+            if alone != 0 or __peek64(k + LK_ALONE) != 0 { return 1 }
+        }
+        k := __peek64(k + LK_NEXT)
+    }
+    return 0
+}
+
+# Whether `d` has such a lock already.
+proc lock_held(d, alone) {
+    alloc k := locks
+    loop k != 0 {
+        if __peek64(k + LK_OWNER) == d { return __peek64(k + LK_ALONE) == alone }
+        k := __peek64(k + LK_NEXT)
+    }
+    return 0
+}
+
+# Give back the lock of `d`, if it has one.
+proc lock_drop(d) {
+    if locks == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc before := 0
+    alloc k := locks
+    loop k != 0 {
+        if __peek64(k + LK_OWNER) == d { break }
+        before := k
+        k := __peek64(k + LK_NEXT)
+    }
+    if k != 0 {
+        if before == 0 {
+            locks := __peek64(k + LK_NEXT)
+        } else {
+            __poke64(before + LK_NEXT, __peek64(k + LK_NEXT))
+        }
+        sched_wake(CHAN_LOCKS)
+    }
+    hal_irq_restore(flags)
+    return kfree(k)
+}
+
+proc sys_flock(p, fd, how) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc what := how & (-1 ^ LOCK_NB)
+    if what != LOCK_SH and what != LOCK_EX and what != LOCK_UN {
+        return 0 - EINVAL
+    }
+    alloc file := lock_file(d)
+    alloc flags := hal_irq_save()
+    alloc has := lock_held(d, what == LOCK_EX)
+    hal_irq_restore(flags)
+    if what != LOCK_UN and has != 0 {
+        return 0
+    }
+    # Who has one and asks for another kind gives the old one back first, as on Linux.
+    lock_drop(d)
+    if what == LOCK_UN {
+        return 0
+    }
+    alloc k := kcalloc(LK_SIZE)
+    if k == 0 {
+        return 0 - ENOMEM
+    }
+    __poke64(k + LK_FILE, file)
+    __poke64(k + LK_OWNER, d)
+    __poke64(k + LK_ALONE, what == LOCK_EX)
+    alloc r := 0
+    flags := hal_irq_save()
+    loop lock_taken(d, file, what == LOCK_EX) != 0 {
+        if (how & LOCK_NB) != 0 {
+            r := 0 - EAGAIN
+            break
+        }
+        if called_away(p) != 0 {
+            r := cut_short(0)
+            break
+        }
+        sched_wait(CHAN_LOCKS, -1)
+    }
+    if r == 0 {
+        __poke64(k + LK_NEXT, locks)
+        locks := k
+    }
+    hal_irq_restore(flags)
+    if r != 0 { kfree(k) }
+    return r
+}
