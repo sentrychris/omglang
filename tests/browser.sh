@@ -52,17 +52,17 @@ else
     fail "the checker builds"
 fi
 
-# 101 vectors: SHA-2, HMAC, HKDF, both ciphers (and that a changed
+# 106 vectors: SHA-2, HMAC, HKDF, both ciphers (and that a changed
 # byte is noticed), X25519 with the two examples of RFC 7748, key
-# agreement and ECDSA on P-256 and P-384, RSA signatures old and PSS.
+# agreement and ECDSA on P-256, P-384 and P-521, RSA signatures old and PSS.
 assert_eq "hashes, ciphers and public-key sums give the reference answers" \
     "hash: 30
 hmac: 15
 hkdf: 9
 aead: 24
 x25519: 5
-ecdh: 4
-ecdsa: 6
+ecdh: 6
+ecdsa: 9
 rsa: 4
 pss: 4
 wrong: 0" \
@@ -76,18 +76,20 @@ norsa: 7
 wrong: 0" \
     "$(br crypto tests/browser/rsa-edges.txt)"
 
-# 5117 questions of Project Wycheproof, made to catch the mistakes that
-# code like this is known to make. A run takes about half a minute of
-# one processor, so four files are done at a time.
+# 6320 questions of Project Wycheproof, made to catch the mistakes that
+# code like this is known to make. A run takes about a minute of one
+# processor, so four files are done at a time.
 br_built wycheproof
 assert_eq "the Wycheproof vectors: ciphers, key agreement, signatures" \
 "aes_gcm_test: 133, wrong: 0
 chacha20_poly1305_test: 316, wrong: 0
 ecdh_secp256r1_ecpoint_test: 355, wrong: 0
 ecdh_secp384r1_ecpoint_test: 790, wrong: 0
+ecdh_secp521r1_ecpoint_test: 661, wrong: 0
 ecdsa_secp256r1_sha256_test: 484, wrong: 0
 ecdsa_secp256r1_sha512_test: 554, wrong: 0
 ecdsa_secp384r1_sha384_test: 504, wrong: 0
+ecdsa_secp521r1_sha512_test: 542, wrong: 0
 hkdf_sha256_test: 86, wrong: 0
 hkdf_sha384_test: 83, wrong: 0
 hmac_sha256_test: 174, wrong: 0
@@ -131,6 +133,8 @@ assert_eq "a certificate with one bit changed is refused" \
 assert_eq "a certificate signed by one that may not sign is refused" \
     "a certificate in its chain (site.test) is not allowed to sign others" \
     "$(br cert $BR_PKI/chain-below.pem below.test $BR_NOW $BR_PKI/root.pem)"
+assert_eq "a chain whose authorities have P-521 keys is good" "good" \
+    "$(br cert $BR_PKI/chain-p521.pem curve.test $BR_NOW $BR_PKI/root-p521.pem)"
 assert_eq "a certificate signed with RSA-PSS is good" "good" \
     "$(br cert $BR_PKI/rsa.pem rsa.test $BR_NOW $BR_PKI/root.pem)"
 # Seven authorities with one name and one key, so that each vouches for
@@ -143,6 +147,16 @@ assert_eq "a self-signed certificate is refused" \
     "$(br cert $BR_PKI/lone.pem site.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "... unless it is itself on the list" "good" \
     "$(br cert $BR_PKI/lone.pem site.test $BR_NOW $BR_PKI/lone.pem)"
+
+# The list that comes with the browser: a key that it cannot use would
+# lock out every site below that authority.
+assert_eq "every authority on the browser's own list has a key it can use" "rsa: 79
+p256: 3
+p384: 35
+p521: 1
+with a key of another kind: 0
+own signature right: 115, wrong: 0, too old to look at: 3" \
+    "$(br authorities)"
 
 # A second authority, for what a certificate may not do. openssl verify
 # refuses the same five chains.
@@ -370,6 +384,10 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
         -keyout "$BR_W/rsa.key" -out "$BR_W/rsa.pem" -days 2 -subj "/CN=localhost" \
         -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
 
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp521r1 -nodes \
+        -keyout "$BR_W/p521.key" -out "$BR_W/p521.pem" -days 2 -subj "/CN=localhost" \
+        -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+
     # `br_tls NAME WANT CERT s_server-options...`: start the server,
     # fetch a page from it, and compare the two lines that say how.
     br_tls() {
@@ -404,6 +422,10 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
         -tls1_2 -cipher ECDHE-RSA-AES256-GCM-SHA384
     br_tls "TLS 1.2 with ChaCha20-Poly1305 on P-384" "$(br_ok "TLS 1.2, ChaCha20-Poly1305")" rsa \
         -tls1_2 -cipher ECDHE-RSA-CHACHA20-POLY1305 -curves P-384
+    br_tls "TLS 1.3 with a P-521 certificate, after being asked for a P-521 key" \
+        "$(br_ok "TLS 1.3, ChaCha20-Poly1305")" p521 -tls1_3 -groups P-521
+    br_tls "TLS 1.2 with a P-521 certificate and keys on P-521" "$(br_ok "TLS 1.2, AES-256-GCM")" p521 \
+        -tls1_2 -cipher ECDHE-ECDSA-AES256-GCM-SHA384 -curves P-521
     br_tls "a server that asks for a client certificate gets none, politely" \
         "$(br_ok "TLS 1.3, ChaCha20-Poly1305")" ec -tls1_3 -verify 1
     br_tls "a server with only RSA key exchange is refused" \
