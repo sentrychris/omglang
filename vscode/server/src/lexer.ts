@@ -627,14 +627,12 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
                 }
             }
             if (i >= n) {
-                // The compiler names the line it stopped on, which is the
-                // last one; the squiggle goes where the string opens.
                 errors.push({
                     message: 'Unterminated string starting',
                     hint: 'This string is opened on line ' + startLine + ' and never closed.',
                     start: baseOffset + start,
                     end: baseOffset + Math.min(n, start + 1),
-                    line
+                    line: startLine
                 });
                 tokens.push({ kind: 'STR', text: src.slice(start, n), value: out, start: baseOffset + start, end: baseOffset + n, line });
             } else {
@@ -726,7 +724,7 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
                         hint: 'This f-string is opened on line ' + startLine + ' and never closed.',
                         start: baseOffset + start,
                         end: baseOffset + Math.min(n, start + 2),
-                        line
+                        line: startLine
                     });
                 }
                 tokens.push({
