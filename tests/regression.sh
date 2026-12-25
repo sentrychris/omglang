@@ -438,3 +438,12 @@ OMG_EOF
     assert_eq "native-js: a slow reader gets every line" "60000" "$actual"
     assert_eq "native-js: and the error comes after them" "RuntimeError: the end" "$(tail -n 1 "$TMPDIR_TEST/long_output.err")"
 fi
+
+BROKEN="$REPO_ROOT/tests/regression/broken_text.omg"
+assert_eq "text that is not UTF-8, on the VM" "every byte" "$("$OMG_NATIVE" "$BROKEN" 2>&1)"
+"$OMG_NATIVE" --build "$BROKEN" "$TMPDIR_TEST/broken_text" >/dev/null 2>&1
+assert_eq "text that is not UTF-8, in x86-64 builds" "every byte" "$("$TMPDIR_TEST/broken_text" 2>&1)"
+if [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build "$BROKEN" "$TMPDIR_TEST/broken_text_c" --target c >/dev/null 2>&1
+    assert_eq "text that is not UTF-8, in C builds" "every byte" "$("$TMPDIR_TEST/broken_text_c" 2>&1)"
+fi
