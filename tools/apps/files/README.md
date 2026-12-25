@@ -66,6 +66,15 @@ Copying puts the paths on the clipboard as text, one in each line, so
 they can be pasted into a text or a terminal. Paths that another program
 has copied can be pasted here.
 
+## Dragging
+
+Files can be dragged onto a folder, a place at the left, the bin and the
+button for the folder above. What stands beside the pointer says what
+will happen: they are moved, or copied when the folder is on another
+disk. A folder opens when they are held over it for a second. Escape
+stops it, and Ctrl+Z takes back what has happened. Out of the bin a file
+comes back by being dragged to where it should be.
+
 ## Searching
 
 It looks for names in the folder that is shown and in all below it. All
@@ -91,7 +100,7 @@ nothing by how it begins. A program is never run without a question.
 
 ## Not there yet
 
-Dragging files with the mouse, tabs, small pictures of what is in a
+Dragging files to and from other programs, tabs, small pictures of what is in a
 file, looking into archives, and changing who may read a file. Links are
 left out of copies, and it says so: OMG cannot make them yet. Copies have
 the time when they were made, for the same reason. When something is moved
