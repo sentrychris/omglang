@@ -552,6 +552,16 @@ places and has `fsck.fat` or `fsck.exfat` judge the result (`tests/run.sh os`); 
 needs `dosfstools` and `mtools`, and for exFAT `exfatprogs` and `sleuthkit`.
 `fsck.exfat` does not look at the map of clusters in use; `tests/os/exfat.sh` does.
 
+A stick is mounted as soon as it is plugged in, so whatever is on it may have been
+made to do harm, and it can say something else each time it is read. A number from a
+disk is checked where it is used and not only where it was read first; nothing goes
+as deep, takes as much memory or runs as long as a disk likes; and no name with a
+slash, and no `..`, gets into a table. `tests/os/hostile.omg` tries that in the same
+program, whose memory ends where an allocation does: `fat hostile IMAGE SEED CHANGES`
+for random damage with its checksums made right again, `fat worst IMAGE` for disks
+that are as bad as we could think of. Try a change to these files with a few thousand
+seeds.
+
 The installer is `tools/os/install/` (its README has the layout of an
 installed disk and the rules that keep other disks safe). On every system but
 OMG OS it may write to ordinary files only: keep it that way, and let nothing

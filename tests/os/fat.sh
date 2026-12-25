@@ -172,6 +172,29 @@ damaged() {
     done
 }
 
+# Disks from strangers, mounted as the desktop does it: tests/os/hostile.omg.
+hostile() {
+    local seed out
+    for seed in $(seq "$2" "$3"); do
+        out=$(timeout 60 "$FAT" hostile "$1.img" "$seed" 150 2>&1 | tr -d '\0')
+        case "$out" in
+            *survived*) ;;
+            *) echo "WRONG $1, seed $seed: $(printf '%s\n' "$out" | tail -n 3)" ;;
+        esac
+    done
+}
+
+# With no more room for the stack than the kernel has.
+worst() {
+    local out
+    out=$(env -i "$(command -v timeout)" 120 "$(command -v prlimit)" --stack=16384 "$FAT" worst "$1.img" 2>&1)
+    case "$out" in
+        *WRONG* ) printf '%s\n' "$out" | grep WRONG ;;
+        *survived*) ;;
+        *) echo "WRONG $1: $(printf '%s\n' "$out" | tail -n 3)" ;;
+    esac
+}
+
 # What has to be tried on purpose.
 special() {
     local img="special-$1.img" out
@@ -190,7 +213,7 @@ jobs_of() {
     out=$(printf '%s\n' "$@" | xargs -P "$(nproc)" -d '\n' -n 1 bash -c 2>&1)
     if [ -z "$out" ]; then echo "ok $name"; else printf '%s: %s\n' "$name" "$out"; fi
 }
-export -f format judge exfat_listed exfat_take_out exfat_look_at_map take_out random cut damaged special
+export -f format judge exfat_listed exfat_take_out exfat_look_at_map take_out random cut damaged hostile worst special
 
 lines=()
 for kind in $(kinds fat12 fat12-large fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-large); do
@@ -217,6 +240,29 @@ for kind in $(kinds fat12 fat16 fat32 exfat-small); do
     for seed in 1 41 81 121; do lines+=("damaged $kind $seed $((seed + 39))"); done
 done
 jobs_of "damaged disks" "${lines[@]}"
+
+# The last two of these disks have three partitions, and in one of them is a volume of
+# OMGFS that tests/os.sh has made.
+lines=()
+disks=()
+for kind in $(kinds fat12 fat16 fat32 exfat exfat-small); do
+    format $kind stranger-$kind.img
+    "$FAT" random stranger-$kind.img 5 400 >/dev/null
+    disks+=("stranger-$kind")
+done
+for table in dos gpt; do
+    truncate -s 30M stranger-$table.img
+    printf 'label: %s\nstart=2048,size=6144\nstart=12288,size=4096\nstart=20480,size=8192\n' $table | sfdisk -q stranger-$table.img
+    dd if=stranger-fat12.img of=stranger-$table.img bs=512 seek=12288 conv=notrunc status=none
+    dd if=omgfs.img of=stranger-$table.img bs=512 seek=20480 conv=notrunc status=none
+    [ ! -e stranger-exfat-small.img ] || dd if=stranger-exfat-small.img of=stranger-$table.img bs=512 seek=2048 conv=notrunc status=none
+    disks+=("stranger-$table")
+done
+for disk in "${disks[@]}"; do
+    for seed in 1 31 61; do lines+=("hostile $disk $seed $((seed + 29))"); done
+    case $disk in *fat12 | *exfat-small | *dos | *gpt) ;; *) lines+=("worst $disk") ;; esac
+done
+jobs_of "disks from strangers" "${lines[@]}"
 
 lines=()
 for kind in $(kinds fat12 fat16 fat16-large fat32 fat32-large exfat exfat-small exfat-6-gb); do lines+=("special $kind"); done
