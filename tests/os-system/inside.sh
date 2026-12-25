@@ -218,6 +218,8 @@ say "film closed"
 # Who ends the window server gets the login screen, and until it is there the
 # keyboard belongs to nobody: what is typed must not become a command of root's.
 rm -f /tmp/said-desktop
+timed status > /check/time 2>&1
+date +%s > /check/now
 say "end it"
 until grep -q 'textbox "Password" \[focused\]' /tmp/said-desktop 2> /dev/null; do sleep 0.2; done
 sleep 1
