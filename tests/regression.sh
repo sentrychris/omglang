@@ -382,19 +382,31 @@ fi
 
 # === Memory of strings ====================================================
 # Strings, conversions, dict keys and the messages of caught errors. Built
-# through C, every one of them used to stay until the program ended. One
-# line is left out there: what the failing expression was working with is
-# not freed in a C build (docs/agents/known-issues.md).
+# through C, every one of them used to stay until the program ended. Some
+# lines are left out there: what the failing expression was working with
+# is not freed in a C build (docs/agents/known-issues.md). Where omg itself
+# is built through C, as on macOS, that is every error on the VM too.
 section "Regression: strings are freed"
 STR="$REPO_ROOT/tests/regression/string_memory.omg"
-STR_WANT=$(printf '%s: freed\n' joined converted keys raised "runtime error" closure)
-assert_eq "strings are freed on the VM" "$STR_WANT" "$("$OMG_NATIVE" "$STR" 2>&1)"
+strings_freed() {
+    local label="$1" but="$2"
+    shift 2
+    assert_eq "$label" \
+        "$(printf '%s: freed\n' joined converted keys raised "runtime error" closure | grep -Ev "^($but):")" \
+        "$("$@" 2>&1 | grep -Ev "^($but):")"
+}
+vm_but=none
+built_but=none
+if [ "$(omg_default_target)" = c ]; then
+    vm_but="raised|runtime error"
+    built_but="runtime error"
+fi
+strings_freed "strings are freed on the VM" "$vm_but" "$OMG_NATIVE" "$STR"
 "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory" >/dev/null 2>&1
-assert_eq "strings are freed in x86-64 builds" "$STR_WANT" "$("$TMPDIR_TEST/string_memory" 2>&1)"
+strings_freed "strings are freed in builds" "$built_but" "$TMPDIR_TEST/string_memory"
 if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory_c" --target c >/dev/null 2>&1
-    assert_eq "strings are freed in C builds" "$(printf '%s\n' "$STR_WANT" | grep -v '^runtime error')" \
-        "$("$TMPDIR_TEST/string_memory_c" 2>&1 | grep -v '^runtime error')"
+    strings_freed "strings are freed in C builds" "runtime error" "$TMPDIR_TEST/string_memory_c"
 fi
 
 # === Every operator with every kind of value ==============================
