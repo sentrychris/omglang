@@ -68,8 +68,9 @@ trap '' PIPE
 "$OMG_NATIVE" --build tests/sound/pattern.omg "$OSS_W/pattern" > /dev/null
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
+"$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" \
-    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
@@ -160,6 +161,15 @@ oss_keys slash c h e c k slash s l e e p minus l o n g spc 9 9 9 ret
 oss_check sleeping "a program runs there"
 oss_keys ctrl-c i d spc shift-dot spc slash c h e c k slash r o o t ret e x i t ret
 oss_check "ada again" "Ctrl+C stops it, and not the shell"
+oss_check hang "a program opens a window"
+oss_keys h x
+oss_check silent "when it hangs, Ada is told"
+oss_keys meta_l-m
+oss_check asked "the logo key and M go to that message"
+oss_keys tab
+oss_check end "Tab goes to its buttons"
+oss_keys ret
+oss_check ended "and the program can be ended"
 oss_check "end it" "all of that is done"
 oss_keys ctrl-alt-backspace
 for ((oss_i = 0; oss_i < 4; oss_i++)); do
@@ -203,6 +213,7 @@ if [ ${#oss_stick[@]} -gt 0 ]; then
         "$(oss_file check/stick.out | sed 's/^\(-rw[^ ]*\) .*/\1/' | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
 fi
+assert_contains "she is told that the disk is nearly full" "MB of 25" "$(oss_file check/disk)"
 assert_contains "the password is not in the file" "ada:\$6\$rounds=" "$(oss_file etc/shadow)"
 assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pattern 2 100 % pattern" \
     "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"

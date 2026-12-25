@@ -56,6 +56,24 @@ say sleeping
 while ps -e -o comm= | grep -q -x admin; do sleep 0.2; done
 say "ada again"
 
+# A program that hangs, and a disk that is nearly full: she is told of both.
+rest=$(df -B1 --output=avail / | tail -n 1)
+ada /bin/sh -c "head -c $((rest - 16000000)) /dev/zero > /home/ada/large"
+ada /check/hang Busy 208040 /home/ada/never &
+until_said 'button "Busy".*\[open\]'
+say hang
+until_said 'alert "Busy does not answer"'
+say silent
+until_said 'button "Wait" \[focused\]'
+say asked
+until_said 'button "End program" \[focused\]'
+say end
+while ps -e -o comm= | grep -q -x hang; do sleep 0.2; done
+say ended
+until_said 'alert "The disk is nearly full"'
+grep -A 2 'alert "The disk' $said > /check/disk
+rm /home/ada/large
+
 # directories of hers, where the disk is and not in memory
 ada mkdir /home/ada/files /home/ada/program /home/ada/carried
 cd /home/ada/files
@@ -99,6 +117,7 @@ sleep 0.3
 ada /bin/volume > /check/volumes
 wait $low $high
 say heard
+while grep -q 'alert "The disk' $said; do sleep 0.2; done
 volume 50
 until_said 'button "Volume" = 50 %'
 volume 100
