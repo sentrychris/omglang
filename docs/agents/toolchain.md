@@ -301,6 +301,18 @@ One self-contained module. Entry point
   JIT). `mg_*`: managed mode, for
   user programs. `elf_image`, `pe_image`: the file writers. `symbols()`:
   proc addresses, for profiling.
+- **Debug information** (`omg --build --debug`): `debug_wanted(true, dir)`
+  before `generate*` sets `x_debug`. Then `x_enter`/`x_leave` note where
+  a frame is there and where not (`x_frames`), `gen_debug` notes each
+  proc with its variables, and `elf_with_sections` adds the sections;
+  [`dwarf.omg`](../../src/backends/dwarf.omg) writes what is in them and
+  knows nothing of the rest. The code does not change, and neither does
+  a build without it. A stub that makes a frame has to do it with
+  `x_enter` and `x_leave` or `x_pop_frame`, or gdb loses its way there:
+  `tests/gdb/stacks.py` checks that at 3000 instructions in a row.
+  gdb's picture of a value is in `value_types()`: a change to the
+  objects' layout (`core.omg`) has to go there and into
+  `scripts/gdb-omg.py`.
 - Managed values are two words (tag, payload). Tags:
   `T_INT 0, T_FLOAT 1, T_BOOL 2, T_NONE 3, T_UNSET 4`, heap tags from 8:
   `T_STR 8, T_LIST 9, T_DICT 10, T_CLOSURE 11, T_CELL 12, T_BYTES 13`.

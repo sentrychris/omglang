@@ -14,7 +14,7 @@ problems second.
 | The same program another way | `omg foo.omg` against `omg --build foo.omg`, `--target c`, `--emit-js` |
 | C source      | `omg --emit-c foo.omg foo.c`                         |
 | JS source     | `omg --emit-js foo.omg foo.js`                       |
-| Native binary | gdb, strace, `objdump`                               |
+| Native binary | `omg --build --debug`, then gdb or perf; strace      |
 | Where the time goes | `omg --profile foo.omg`                        |
 
 The most useful tool is the second-last idea in that table turned into
@@ -72,14 +72,53 @@ disasm is usually the first place to look.
 
 ### Looking at a machine-code executable
 
-`omg --build` writes the executable directly: there is no assembly
-listing and no symbol table. What you have:
+`omg --build --debug` (or `-g`) puts debug information into an
+executable for Linux x86-64: the names of the procs, which code belongs
+to which line, where the variables are, and how to find the way back
+from any instruction. The code is the same as without, and nothing of
+it is loaded when the program runs; the file is larger by about half
+for a small program.
 
 ```sh
-strace ./foo                      # Linux: every system call the program makes
-gdb ./foo                         # works; no symbols, so break on addresses
-objdump -D -b binary -m i386:x86-64 foo | less    # raw disassembly
+omg --build --debug foo.omg foo
+gdb -x scripts/gdb-omg.py ./foo   # lines, variables, calls
+perf record -g ./foo              # then: perf report
+objdump -dl foo | less            # the machine code, with lines
+strace ./foo                      # every system call the program makes
 ```
+
+In gdb, name a proc or a line and go on from there:
+
+```
+(gdb) break add
+(gdb) run
+Breakpoint 1, add (a=1, b=10) at foo.omg:18
+18          alloc sum := a + b
+(gdb) bt
+#0  add (a=1, b=10) at foo.omg:18
+#1  0x0000000000401abf in walk (n=5) at foo.omg:34
+#2  0x0000000000400a5e in <top-level> () at foo.omg:40
+#3  0x0000000000400108 in _start ()
+(gdb) print names
+$1 = ["Ada", 3, 2.5, true, none, [1, [2]]]
+```
+
+`next`, `step`, `finish`, `up`, `info locals` and `info args` work as in
+a C program. A method is `break 'Dog.speak'`. The rest of what to know:
+
+- [`scripts/gdb-omg.py`](../scripts/gdb-omg.py) is what shows values as
+  in the source. Without it gdb shows their parts, `{kind = Int, int = 1}`,
+  and `print names.list->items[2]` looks into them.
+- gdb reads expressions as C, on the parts: write `total.int == 3` in a
+  condition, not `total == 3`. Assigning to a variable is not safe:
+  nothing counts the reference, and a loop may have a copy in a register.
+- `return f(x)` replaces the frame of the proc that says it, so that proc
+  is missing from the calls.
+- The runtime's procs have names (`rt_add`) and no lines. perf shows
+  yours as `omg:add`.
+- A global of an imported module has its plain name if no other has it.
+- For Windows there is no debug information yet, and `--target c` has
+  its own way: [below](#inspecting-generated-c).
 
 `strace` is the quick one. An executable built by `omg` makes its
 system calls itself, so the trace is exactly what the runtime did:
@@ -87,8 +126,8 @@ which file it tried to open, what it wrote, how it exited.
 
 The code is laid out with the entry code first, then the program's
 procs, then the runtime procs it uses. In practice, when a built
-program misbehaves and the interpreted one does not, it is quicker to
-shrink the program (see [Crashes](#crashes-segfaults-asserts)) than to
+program misbehaves and the interpreted one does not, it is often quicker
+to shrink the program (see [Crashes](#crashes-segfaults-asserts)) than to
 read disassembly.
 
 ### Inspecting generated C
@@ -289,8 +328,9 @@ Most crashes there come from reference counts:
 - a count given back twice,
 - a runtime proc that kept an argument without taking a count.
 
-`strace` shows whether the program died in the middle of a system
-call or between two. For a bug in a runtime proc, the fastest probe is
+gdb on a program built with `--debug` says which runtime proc it died
+in and which line of the program led there. `strace` shows whether that
+was in the middle of a system call or between two. For a bug in a runtime proc, the fastest probe is
 often a temporary `os_die("got here")` in the raw-mode source and a
 rebuild, which takes a fraction of a second.
 

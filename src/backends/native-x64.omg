@@ -44,6 +44,7 @@
 # once everything has been emitted.
 
 import "backend.omg" as be
+import "dwarf.omg" as dwarf
 
 alloc RAX := 0
 alloc RCX := 1
@@ -110,6 +111,9 @@ alloc x_iat := []           # link time: import number -> address of its slot
 alloc X_HOSTED := 1099511627776
 alloc x_host_bss := 0       # link time: where the runtime's are
 
+alloc x_debug := false      # is debug information wanted? (debug_wanted)
+alloc x_frames := []        # flat: code offset, how the caller is found from there on (dwarf.omg)
+
 proc x_reset() {
     x_code := to_bytes([])
     x_data := to_bytes([])
@@ -120,6 +124,7 @@ proc x_reset() {
     x_data_fix := []
     x_iat := []
     x_host_bss := 0
+    x_frames := []
 }
 
 proc x_here() {
@@ -753,6 +758,7 @@ proc x_jmp_r(reg) {
 
 proc x_ret() {
     append(x_code, 195)
+    if x_debug { x_after_ret() }
 }
 
 # Return and drop `n` bytes of arguments.
@@ -764,10 +770,38 @@ proc x_ret_n(n) {
         append(x_code, n & 255)
         append(x_code, (n >> 8) & 255)
     }
+    if x_debug { x_after_ret() }
+}
+
+# The frame that every proc has, and the end of it. Where the frame is
+# there and where it is not goes into the debug information.
+proc x_enter() {
+    x_push(RBP)
+    if x_debug { x_frame(dwarf.PUSHED) }
+    x_mov_rr(RBP, RSP)
+    if x_debug { x_frame(dwarf.FRAMED) }
 }
 
 proc x_leave() {
     append(x_code, 201)
+    if x_debug { x_frame(dwarf.BARE) }
+}
+
+# The same for a proc that has nothing on the stack but its frame.
+proc x_pop_frame() {
+    x_pop(RBP)
+    if x_debug { x_frame(dwarf.BARE) }
+}
+
+proc x_frame(state) {
+    append(x_frames, length(x_code))
+    append(x_frames, state)
+}
+
+# What comes after a ret has the frame again, unless it is another proc.
+proc x_after_ret() {
+    alloc n := length(x_frames)
+    if n > 0 and x_frames[n - 1] == dwarf.BARE { x_frame(dwarf.FRAMED) }
 }
 
 proc x_syscall() {
@@ -1287,6 +1321,10 @@ alloc gen_f64s := {}           # IEEE-754 bits -> data offset of the 8-byte doub
 alloc gen_syms := {}           # name -> [base, disp] or ["label", label]
 alloc gen_os := "linux"
 alloc gen_symtab := []         # code offset, name, ... for every proc emitted
+alloc gen_raw := false         # is the program itself in raw mode?
+alloc gen_lines := []          # debug information in raw mode: flat, code offset, file, line
+alloc gen_procs := []          # debug information: [name, code offset, variables, file, line]
+alloc gen_places := {}         # debug information: proc name -> [file, line] of its first line
 alloc gen_trig := -1           # data offset of the constants rw_trig uses
 alloc gen_ffi_cb_tramp := -1   # label of the 64 static FFI callback trampolines
 
@@ -1439,8 +1477,10 @@ alloc rw_stack := []
 alloc rw_sp := 0
 alloc rw_tmp := []             # registers claimed inside one operation
 alloc rw_locals := {}          # name -> displacement from RBP
+alloc rw_var_types := {}       # name -> its type, for those that have a layout
 alloc rw_fn := ""
 alloc rw_at := 0               # index of the instruction being compiled
+alloc rw_last_line := -1       # the line that the code before belongs to
 
 proc rw_fail(msg) {
     alloc where := ""
@@ -3319,11 +3359,41 @@ proc rw_check_balance(depths, lo, hi) {
     return false
 }
 
+# For debug information: the code from here on belongs to the line of
+# instruction `i`. The lines of the runtime are nobody's business.
+proc rw_note_line(i) {
+    if gen_raw and i < length(rw_lines) and rw_lines[i][1] != rw_last_line {
+        alloc op := rw_code[i][0]
+        if op == "NOP" or op == "MAKE_FUNC" or op == "HALT" { return false }
+        rw_last_line := rw_lines[i][1]
+        append(gen_lines, length(x_code))
+        append(gen_lines, rw_lines[i][0])
+        append(gen_lines, rw_last_line)
+    }
+}
+
+# For debug information: the proc that begins here and its variables.
+proc rw_debug(name, params, lo) {
+    alloc vars := []
+    alloc place := [-1, 0]
+    if gen_raw {
+        for v in rw_locals {
+            append(vars, [v, rw_locals[v], false, v in params, has_key(rw_var_types, v) ? rw_var_types[v] : false])
+        }
+        place := gen_place(name, rw_code, rw_lines, lo)
+        append(gen_lines, x_here())
+        append(gen_lines, place[0])
+        append(gen_lines, place[1])
+    }
+    gen_debug(gen_symtab[length(gen_symtab) - 1], vars, place)
+}
+
 # Compile instructions [lo, hi) as one proc with the given parameters.
 proc rw_body(name, params, lo, hi, label) {
     rw_fn := name
     pp_raw := true
-    if name != "" and length(dict_keys(rw_layouts)) > 0 { rw_types(lo, hi, params) }
+    rw_var_types := {}
+    if name != "" and length(dict_keys(rw_layouts)) > 0 { rw_var_types := rw_types(lo, hi, params) }
     pp_run(rw_code, lo, hi)
     alloc depths := pp_depths(rw_code, lo, hi, rw_funcs)
     rw_check_balance(depths, lo, hi)
@@ -3358,8 +3428,8 @@ proc rw_body(name, params, lo, hi, label) {
     } else {
         append(gen_symtab, name)
     }
-    x_push(RBP)
-    x_mov_rr(RBP, RSP)
+    if x_debug { rw_debug(name, params, lo) }
+    x_enter()
     if nl > 0 {
         if nl >= 500 {
             # Windows grows the stack one page at a time, as it is
@@ -3370,6 +3440,7 @@ proc rw_body(name, params, lo, hi, label) {
     }
     rw_sp := 0
     rw_tmp := []
+    rw_last_line := -1
     i := lo
     loop i < hi {
         rw_at := i
@@ -3378,6 +3449,7 @@ proc rw_body(name, params, lo, hi, label) {
             i := i + 1
             continue
         }
+        if x_debug { rw_note_line(i) }
         if has_key(jl, i) {
             rw_flush()
             x_bind(jl[i])
@@ -8359,6 +8431,22 @@ proc mg_run(lo, hi, depths, jl) {
     return false
 }
 
+# For debug information: the proc being compiled and its variables. The
+# frame is made, so a second row for its first line begins here: that is
+# where a debugger stops when it is told to stop in the proc.
+proc mg_debug(display, lo) {
+    alloc vars := []
+    for name, v in mg_vars {
+        alloc shown := gen_shown(name)
+        if shown != "" {
+            append(vars, [shown, v[1], v[0] == MV_BOXED, v[1] > 0, false])
+        }
+    }
+    gen_debug(display, vars, gen_place(mg_name, mg_code, mg_lines, lo))
+    mg_last_line := -1
+    mg_note_line(lo)
+}
+
 # Compile instructions [lo, hi): a proc's body, or the top-level code
 # when `name` is "".
 proc mg_body(name, lo, hi, label) {
@@ -8391,8 +8479,7 @@ proc mg_body(name, lo, hi, label) {
     x_bind(label)
     append(gen_symtab, x_here())
     append(gen_symtab, "omg:" + display)
-    x_push(RBP)
-    x_mov_rr(RBP, RSP)
+    x_enter()
     alloc fn_np := 0
     alloc fn_nslots := 0
     alloc fn_base := 0
@@ -8520,6 +8607,7 @@ proc mg_body(name, lo, hi, label) {
     append(mg_fntab, fn_np)
     append(mg_fntab, fn_nslots)
     append(mg_fntab, fn_base)
+    if x_debug { mg_debug(display, lo) }
 
     mg_dl_at := -1
     mg_deopts := {}
@@ -8600,9 +8688,28 @@ proc img_pad(out, size) {
 
 # A static ELF executable for Linux: one read+execute segment holding
 # the headers and the code, one read+write segment holding the data and
-# the zero-filled area after it. No sections, no symbols, no interpreter.
+# the zero-filled area after it. No sections, no symbols, no interpreter;
+# the first two come with debug information.
 alloc ELF_BASE := 4194304          # 0x400000
 alloc ELF_HEADERS := 240           # ELF header + three program headers, padded
+
+proc elf_header(entry, segments) {
+    alloc out := to_bytes([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    img_u16(out, 2)                 # e_type: executable
+    img_u16(out, 62)                # e_machine: x86-64
+    img_u32(out, 1)
+    img_u64(out, entry)
+    img_u64(out, segments == 0 ? 0 : 64) # e_phoff
+    img_u64(out, 0)                 # e_shoff
+    img_u32(out, 0)
+    img_u16(out, 64)                # e_ehsize
+    img_u16(out, 56)                # e_phentsize
+    img_u16(out, segments)          # e_phnum
+    img_u16(out, 64)                # e_shentsize
+    img_u16(out, 0)                 # e_shnum
+    img_u16(out, 0)                 # e_shstrndx
+    return out
+}
 
 proc elf_image(entry_label) {
     alloc code_len := length(x_code)
@@ -8612,20 +8719,7 @@ proc elf_image(entry_label) {
     alloc code_addr := ELF_BASE + ELF_HEADERS
     alloc data_addr := ELF_BASE + data_off
     x_link(code_addr, data_addr, data_addr + data_len)
-    alloc out := [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    img_u16(out, 2)                 # e_type: executable
-    img_u16(out, 62)                # e_machine: x86-64
-    img_u32(out, 1)
-    img_u64(out, code_addr + x_label_pos(entry_label))
-    img_u64(out, 64)                # e_phoff
-    img_u64(out, 0)                 # e_shoff
-    img_u32(out, 0)
-    img_u16(out, 64)                # e_ehsize
-    img_u16(out, 56)                # e_phentsize
-    img_u16(out, 3)                 # e_phnum
-    img_u16(out, 64)
-    img_u16(out, 0)
-    img_u16(out, 0)
+    alloc out := elf_header(code_addr + x_label_pos(entry_label), 3)
     # Code.
     img_u32(out, 1)
     img_u32(out, 5)
@@ -8654,13 +8748,162 @@ proc elf_image(entry_label) {
     img_u64(out, 0)
     img_u64(out, 16)
     img_pad(out, ELF_HEADERS)
-    for b in x_code {
-        append(out, b)
-    }
+    out := out + x_code
     img_pad(out, data_off)
-    for b in x_data {
-        append(out, b)
+    out := out + x_data
+    if x_debug {
+        return elf_with_sections(out, ELF_HEADERS, code_addr, data_off, data_addr)
     }
+    return out
+}
+
+# --- Debug information ---
+#
+# debug_wanted(true, dir) before generate(), generate_raw() or
+# generate_bare() puts it into the executable (for the last: into an
+# ELF file beside the image). `dir` is the directory that relative names
+# of source files start from.
+alloc debug_dir := ""
+alloc debug_source := ""       # the program's own file
+alloc debug_end := 0           # offset of the code after the program's
+
+proc debug_wanted(yes, dir) {
+    x_debug := yes
+    debug_dir := dir
+}
+
+proc gen_debug(shown, vars, place) {
+    append(gen_procs, [shown, gen_symtab[length(gen_symtab) - 2], vars, place[0], place[1]])
+}
+
+# Where the source has the proc `name` whose instructions begin at `lo`.
+proc gen_place(name, code, lines, lo) {
+    if length(dict_keys(gen_places)) == 0 {
+        gen_places[""] := [-1, 0]
+        for i, instr in code {
+            if instr[0] == "MAKE_FUNC" and i < length(lines) { gen_places[instr[1]] := lines[i] }
+        }
+    }
+    if name != "" and has_key(gen_places, name) { return gen_places[name] }
+    return lo < length(lines) ? lines[lo] : [-1, 0]
+}
+
+# The name of a variable as in the source, or "" for one that the
+# compiler made.
+proc gen_shown(name) {
+    alloc bare := be.strip_mod_prefix(name)
+    if bare == false { bare := name }
+    return length(bare) > 1 and bare[0:2] == "__" ? "" : bare
+}
+
+# The program's globals for dwarf.omg: [name, address, type]. Those of the
+# program itself go first, and a module's under its own name if no other
+# has it.
+proc debug_globals(bss_addr) {
+    alloc out := []
+    if gen_raw {
+        for name in rw_globals {
+            append(out, [name, bss_addr + rw_globals[name], has_key(rw_global_types, name) ? rw_global_types[name] : false])
+        }
+        return out
+    }
+    alloc taken := {}
+    for own in [true, false] {
+        for name, at in mg_globals {
+            alloc shown := gen_shown(name)
+            if (be.strip_mod_prefix(name) == false) == own and shown != "" {
+                if has_key(taken, shown) { shown := name }
+                taken[shown] := true
+                append(out, [shown, bss_addr + at, false])
+            }
+        }
+    }
+    return out
+}
+
+# Add the sections to an executable that is complete otherwise, `out`,
+# with the code and the data at these offsets and addresses.
+proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
+    alloc code_len := length(x_code)
+    alloc data_len := length(x_data)
+    alloc bss_addr := data_addr + data_len
+    # Every proc with a name, also of the runtime, and where it ends.
+    alloc known := {}
+    for q in gen_procs { known["" + q[1]] := q }
+    alloc procs := []
+    alloc names := to_bytes([0])
+    alloc table := bytes_repeat(0, 24)
+    alloc i := 0
+    loop i < length(gen_symtab) {
+        alloc at := gen_symtab[i]
+        alloc end := i + 2 < length(gen_symtab) ? gen_symtab[i + 2] : code_len
+        alloc q := has_key(known, "" + at) ? known["" + at] : [gen_symtab[i + 1], at, [], -1, 0]
+        append(procs, [q[0], at, end, q[3], q[4], q[2]])
+        img_u32(table, length(names))
+        append(table, 2)                # a proc of this file
+        append(table, 0)
+        img_u16(table, 1)
+        img_u64(table, code_addr + at)
+        img_u64(table, end - at)
+        dwarf.text(names, gen_symtab[i + 1])
+        i := i + 2
+    }
+    alloc debug := dwarf.sections({
+        name: debug_source,
+        dir: debug_dir,
+        code: code_addr,
+        size: code_len,
+        files: gen_raw ? rw_files : mg_files,
+        lines: gen_raw ? gen_lines : mg_linetab,
+        lines_end: gen_raw ? code_len : debug_end,
+        procs: procs,
+        frames: x_frames,
+        globals: debug_globals(bss_addr),
+        raw: gen_raw,
+        layouts: rw_layouts
+    })
+    # name, type, flags, address, offset, size, link, info, alignment, entries
+    alloc heads := [
+        ["", 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [".text", 1, 6, code_addr, code_off, code_len, 0, 0, 16, 0],
+        [".data", 1, 3, data_addr, data_off, data_len, 0, 0, 8, 0],
+        [".bss", 8, 3, bss_addr, data_off + data_len, x_bss_size, 0, 0, 8, 0]
+    ]
+    for name, section in debug {
+        append(heads, [name, 1, 0, 0, length(out), length(section), 0, 0, 1, 0])
+        out := out + section
+    }
+    img_pad(out, pe_align(length(out), 8))
+    append(heads, [".symtab", 2, 0, 0, length(out), length(table), length(heads) + 1, length(table) // 24, 8, 24])
+    out := out + table
+    append(heads, [".strtab", 3, 0, 0, length(out), length(names), 0, 0, 1, 0])
+    out := out + names
+    alloc head_names := to_bytes([])
+    alloc name_at := []
+    append(heads, [".shstrtab", 3, 0, 0, length(out), 0, 0, 0, 1, 0])
+    for h in heads {
+        append(name_at, length(head_names))
+        dwarf.text(head_names, h[0])
+    }
+    heads[length(heads) - 1][5] := length(head_names)
+    out := out + head_names
+    img_pad(out, pe_align(length(out), 8))
+    alloc heads_at := length(out)
+    for k, h in heads {
+        img_u32(out, name_at[k])
+        img_u32(out, h[1])
+        img_u64(out, h[2])
+        img_u64(out, h[3])
+        img_u64(out, h[4])
+        img_u64(out, h[5])
+        img_u32(out, h[6])
+        img_u32(out, h[7])
+        img_u64(out, h[8])
+        img_u64(out, h[9])
+    }
+    for k in 0..8 { out[40 + k] := (heads_at >> (8 * k)) & 255 }
+    out[60] := length(heads)
+    out[62] := length(heads) - 1
     return out
 }
 
@@ -8925,6 +9168,8 @@ proc gen_stubs() {
     mg_stub_drop := x_new_label()
     mg_stub_release := x_new_label()
     mg_stub_drop_acc := x_new_label()
+    append(gen_symtab, x_here())
+    append(gen_symtab, ".drop")
     x_bind(mg_stub_drop)
     x_alu_mi(ALU_CMP, RDI, 8, 8)
     alloc p1 := x_jcc_short(CC_B)
@@ -8932,8 +9177,7 @@ proc gen_stubs() {
     x_load(RSI, RDI, 0)
     x_dec_m(RSI, 0)
     alloc p2 := x_jcc_short(CC_NE)
-    x_push(RBP)                    # a frame, for whoever walks the stack
-    x_mov_rr(RBP, RSP)
+    x_enter()                      # a frame, for whoever walks the stack
     x_push(RAX)
     x_push(RDX)
     x_push(RDI)
@@ -8944,23 +9188,24 @@ proc gen_stubs() {
     x_pop(RDI)
     x_pop(RDX)
     x_pop(RAX)
-    x_pop(RBP)
+    x_pop_frame()
     x_patch_short(p1)
     x_patch_short(p2)
     x_ret()
     # mg_stub_drop_acc: the value in RAX:RDX is not wanted.
+    append(gen_symtab, x_here())
+    append(gen_symtab, ".drop_acc")
     x_bind(mg_stub_drop_acc)
     x_alu_ri(ALU_CMP, RDX, 8)
     alloc p3 := x_jcc_short(CC_B)
     x_dec_m(RAX, 0)
     alloc p4 := x_jcc_short(CC_NE)
-    x_push(RBP)
-    x_mov_rr(RBP, RSP)
+    x_enter()
     x_push(RDX)
     x_push(RAX)
     x_call(rw_need("rt_destroy"))
     x_alu_ri(ALU_ADD, RSP, 16)
-    x_pop(RBP)
+    x_pop_frame()
     x_patch_short(p3)
     x_patch_short(p4)
     x_ret()
@@ -8975,6 +9220,8 @@ proc gen_profile_stubs() {
     alloc back := x_new_label()
     gen_syms["profile_tick"] := ["label", tick]
     gen_syms["profile_back"] := ["label", back]
+    append(gen_symtab, x_here())
+    append(gen_symtab, "profile_tick")
     x_bind(tick)
     if gen_is_host() == false {
         x_bind(back)
@@ -9345,6 +9592,10 @@ proc gen_reset(os) {
     gen_f64s := {}
     gen_syms := {}
     gen_symtab := []
+    gen_raw := false
+    gen_lines := []
+    gen_procs := []
+    gen_places := {}
     gen_trig := -1
     gen_ffi_cb_tramp := -1
     gen_os := os
@@ -9387,6 +9638,7 @@ proc gen_program(program, argv) {
         mg_body(nm, info["body_start"], info["body_end"], mg_fn_labels[nm])
     }
     x_bind(end_label)
+    debug_end := x_here()
 
     alloc at := gen_tables(end_label, argv)
     gen_syms["program"] := [DATA, at[0]]
@@ -9414,6 +9666,7 @@ proc gen_program(program, argv) {
 # "windows". Returns the executable as a list of bytes.
 proc generate(program, runtime, os, source_path) {
     gen_reset(os)
+    debug_source := source_path
     rw_setup(runtime)
     alloc entry := gen_program(program, [])
     rw_emit_init()
@@ -9522,6 +9775,8 @@ proc hosted_map(at, host) {
 # code. Everything else goes through __syscall.
 proc generate_raw(parsed) {
     gen_reset("linux")
+    gen_raw := true
+    debug_source := length(parsed[2]) > 0 ? parsed[2][0] : ""
     rw_setup(parsed)
     if has_key(rw_funcs, "main") == false or length(rw_funcs["main"][0]) > 1 {
         gen_fail("a raw-mode program needs a proc main() or main(stack)")
@@ -9558,6 +9813,8 @@ alloc ISR_VECTORS := 256
 # next_frame_ptr), or "" if no ISR stubs are needed.
 proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
     gen_reset("bare")
+    gen_raw := true
+    debug_source := length(kernel_parsed[2]) > 0 ? kernel_parsed[2][0] : ""
     rw_setup(kernel_parsed)
 
     # Kernel entry stub at offset 0 of x_code.
@@ -9627,6 +9884,7 @@ proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
         x_alu_ri(ALU_AND, RSP, -16)     # 16-byte align stack
         x_alu_ri(ALU_SUB, RSP, 8)       # pad 8 so push rbx leaves RSP 16-byte aligned
         x_push(RBX)                     # arg 0: frame_ptr
+        if x_debug { x_frame(dwarf.INTERRUPT) }
         x_call(rw_need(isr_dispatch_name))
         x_mov_rr(RSP, RAX)              # switch to next_frame_ptr (or restore frame_ptr)
         x_pop(R15)
@@ -9676,20 +9934,18 @@ proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
         }
     }
 
-    alloc out := bytes_repeat(0, data_off + data_len)
-    alloc i := 0
-    loop i < code_len {
-        out[i] := x_code[i]
-        i := i + 1
-    }
-    i := 0
-    loop i < data_len {
-        out[data_off + i] := x_data[i]
-        i := i + 1
+    alloc out := x_code + bytes_repeat(0, data_off - code_len) + x_data
+    alloc elf := none
+    if x_debug {
+        # The same, as a file that tells a debugger about the image.
+        alloc file := elf_header(load_addr, 0)
+        img_pad(file, 4096)
+        elf := elf_with_sections(file + out, 4096, code_addr, 4096 + data_off, data_addr)
     }
 
     return {
         bytes: out,
+        elf: elf,
         load_addr: load_addr,
         code_size: code_len,
         data_off: data_off,

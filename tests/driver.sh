@@ -143,7 +143,6 @@ EOF
     assert_stdout "the memory the compiler used is given back" "small" "$OMG_NATIVE" "$TMPDIR_TEST/large.omg"
 fi
 
-# === Mode 3: omg --compile =============================================
 section "Driver: omg --profile"
 
 # busy() has nearly all of the time, half of it in the runtime for has_key.
@@ -189,6 +188,7 @@ case "$(omg_default_target)" in
         ;;
 esac
 
+# === Mode 3: omg --compile =============================================
 section "Driver: omg --compile"
 
 assert_exit_code "--compile produces a .omgb file" 0 \

@@ -1,0 +1,643 @@
+;;;omg
+
+# dwarf.omg
+#
+# Debug information for x86-64 executables (omg --build --debug): what gdb,
+# perf and objdump need to show lines of the source, procs, variables and
+# the calls that led somewhere. DWARF version 4, in the 32-bit format.
+#
+# sections(p) takes a description of a program and returns the contents
+# of the sections by name. It knows nothing of the back end:
+#
+#   p.name, p.dir     the source file, and the directory it was built in
+#   p.code, p.size    where the code is in memory, and how long
+#   p.files           paths
+#   p.lines           flat: offset in the code, number of a file, line; by
+#                     offset
+#   p.lines_end       the offset of the code after them
+#   p.procs           [name, start, end, file or -1, line, variables], with
+#                     offsets in the code; by offset
+#                     a variable is [name, distance from rbp, in a cell?,
+#                     is it a parameter?, type]
+#   p.frames          flat: offset in the code, and how the caller is found
+#                     from there on in the same proc, one of BARE, PUSHED,
+#                     FRAMED and INTERRUPT below; by offset. A proc begins
+#                     with BARE
+#   p.globals         [name, address, type]
+#   p.raw             are the variables plain words, as in raw mode? Then a
+#                     type is false for a number, or ["at", type], as
+#                     native-x64.omg describes them; otherwise it is false
+#   p.layouts         raw mode's layouts: name -> [name -> [offset, type],
+#                     size in bytes]
+
+# --- numbers in bytes -------------------------------------------------------
+
+proc u8(out, n) {
+    append(out, n & 255)
+}
+
+proc u16(out, n) {
+    append(out, n & 255)
+    append(out, (n >> 8) & 255)
+}
+
+proc u32(out, n) {
+    append(out, n & 255)
+    append(out, (n >> 8) & 255)
+    append(out, (n >> 16) & 255)
+    append(out, (n >> 24) & 255)
+}
+
+proc u64(out, n) {
+    u32(out, n & 4294967295)
+    u32(out, (n >> 32) & 4294967295)
+}
+
+proc uleb(out, n) {
+    loop n >= 128 {
+        append(out, (n & 127) | 128)
+        n := n >> 7
+    }
+    append(out, n)
+}
+
+proc sleb(out, n) {
+    loop n < -64 or n > 63 {
+        append(out, (n & 127) | 128)
+        n := n >> 7
+    }
+    append(out, n & 127)
+}
+
+# A text and the 0 after it. One byte 0 inside would end it too early.
+proc text(out, s) {
+    for b in string_bytes(s) {
+        append(out, b == 0 ? 63 : b)
+    }
+    append(out, 0)
+}
+
+# Put a number of 32 bits where there was no telling yet what it would be.
+proc fill(out, at, n) {
+    out[at] := n & 255
+    out[at + 1] := (n >> 8) & 255
+    out[at + 2] := (n >> 16) & 255
+    out[at + 3] := (n >> 24) & 255
+}
+
+# The 32 bits at `at` are the length of what follows them.
+proc close_unit(out, at) {
+    fill(out, at, length(out) - at - 4)
+}
+
+# --- .debug_abbrev: the kinds of entries there are ---------------------------
+
+alloc FORM_ADDR := 1
+alloc FORM_DATA2 := 5
+alloc FORM_DATA4 := 6
+alloc FORM_DATA8 := 7
+alloc FORM_STRING := 8
+alloc FORM_DATA1 := 11
+alloc FORM_REF4 := 19
+alloc FORM_SEC_OFFSET := 23
+alloc FORM_EXPRLOC := 24
+
+alloc AT_LOCATION := 2
+alloc AT_NAME := 3
+alloc AT_BYTE_SIZE := 11
+alloc AT_STMT_LIST := 16
+alloc AT_LOW_PC := 17
+alloc AT_HIGH_PC := 18
+alloc AT_LANGUAGE := 19
+alloc AT_DISCR := 21
+alloc AT_DISCR_VALUE := 22
+alloc AT_COMP_DIR := 27
+alloc AT_CONST_VALUE := 28
+alloc AT_PRODUCER := 37
+alloc AT_COUNT := 55
+alloc AT_DATA_LOCATION := 80
+alloc AT_MEMBER_AT := 56
+alloc AT_DECL_FILE := 58
+alloc AT_DECL_LINE := 59
+alloc AT_ENCODING := 62
+alloc AT_FRAME_BASE := 64
+alloc AT_TYPE := 73
+
+# number: [tag, has children, attribute, form, ...]
+alloc UNIT := 1
+alloc BASE := 2
+alloc ENUM := 3
+alloc ENUMERATOR := 4
+alloc STRUCT := 5
+alloc MEMBER := 6
+alloc VARIANTS := 7
+alloc VARIANT := 8
+alloc POINTER := 9
+alloc ARRAY := 10
+alloc ARRAY_THERE := 11
+alloc RANGE := 12
+alloc PROC := 13
+alloc PROC_LINE := 14
+alloc PARAMETER := 15
+alloc VARIABLE := 16
+alloc RANGE_FIXED := 17
+alloc ABBREVS := [
+    [UNIT, 17, 1, AT_PRODUCER, FORM_STRING, AT_LANGUAGE, FORM_DATA2, AT_NAME, FORM_STRING, AT_COMP_DIR, FORM_STRING,
+        AT_LOW_PC, FORM_ADDR, AT_HIGH_PC, FORM_DATA8, AT_STMT_LIST, FORM_SEC_OFFSET],
+    [BASE, 36, 0, AT_NAME, FORM_STRING, AT_ENCODING, FORM_DATA1, AT_BYTE_SIZE, FORM_DATA1],
+    [ENUM, 4, 1, AT_NAME, FORM_STRING, AT_BYTE_SIZE, FORM_DATA1, AT_TYPE, FORM_REF4],
+    [ENUMERATOR, 40, 0, AT_NAME, FORM_STRING, AT_CONST_VALUE, FORM_DATA1],
+    [STRUCT, 19, 1, AT_NAME, FORM_STRING, AT_BYTE_SIZE, FORM_DATA4],
+    [MEMBER, 13, 0, AT_NAME, FORM_STRING, AT_TYPE, FORM_REF4, AT_MEMBER_AT, FORM_DATA4],
+    [VARIANTS, 51, 1, AT_DISCR, FORM_REF4],
+    [VARIANT, 25, 1, AT_DISCR_VALUE, FORM_DATA1],
+    [POINTER, 15, 0, AT_BYTE_SIZE, FORM_DATA1, AT_TYPE, FORM_REF4],
+    [ARRAY, 1, 1, AT_TYPE, FORM_REF4],
+    [ARRAY_THERE, 1, 1, AT_TYPE, FORM_REF4, AT_DATA_LOCATION, FORM_EXPRLOC],
+    [RANGE, 33, 0, AT_TYPE, FORM_REF4, AT_COUNT, FORM_EXPRLOC],
+    [PROC, 46, 1, AT_NAME, FORM_STRING, AT_LOW_PC, FORM_ADDR, AT_HIGH_PC, FORM_DATA8, AT_FRAME_BASE, FORM_EXPRLOC],
+    [PROC_LINE, 46, 1, AT_NAME, FORM_STRING, AT_LOW_PC, FORM_ADDR, AT_HIGH_PC, FORM_DATA8, AT_FRAME_BASE, FORM_EXPRLOC,
+        AT_DECL_FILE, FORM_DATA4, AT_DECL_LINE, FORM_DATA4],
+    [PARAMETER, 5, 0, AT_NAME, FORM_STRING, AT_TYPE, FORM_REF4, AT_LOCATION, FORM_EXPRLOC],
+    [VARIABLE, 52, 0, AT_NAME, FORM_STRING, AT_TYPE, FORM_REF4, AT_LOCATION, FORM_EXPRLOC],
+    [RANGE_FIXED, 33, 0, AT_TYPE, FORM_REF4, AT_COUNT, FORM_DATA4]
+]
+
+proc abbrev_section() {
+    alloc out := to_bytes([])
+    for a in ABBREVS {
+        alloc i := 0
+        for v in a {
+            if i == 2 { u8(out, v) } else { uleb(out, v) }
+            i := i + 1
+        }
+        u8(out, 0)
+        u8(out, 0)
+    }
+    u8(out, 0)
+    return out
+}
+
+# --- .debug_line: which code belongs to which line ---------------------------
+
+proc line_section(p) {
+    alloc out := to_bytes([0, 0, 0, 0])
+    u16(out, 4)
+    alloc header := length(out)
+    u32(out, 0)
+    u8(out, 1)                         # the shortest instruction
+    u8(out, 1)
+    u8(out, 1)                         # every row is a statement
+    u8(out, 251)                       # a short step: from -5 lines on,
+    u8(out, 14)                        # 14 of them
+    u8(out, 13)
+    for n in [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1] { u8(out, n) }
+    u8(out, 0)                         # no directories: the names are whole paths
+    for f in p.files {
+        text(out, f)
+        u8(out, 0)
+        u8(out, 0)
+        u8(out, 0)
+    }
+    u8(out, 0)
+    close_unit(out, header)
+
+    u8(out, 0)                         # DW_LNE_set_address
+    uleb(out, 9)
+    u8(out, 2)
+    u64(out, p.code + (length(p.lines) == 0 ? 0 : p.lines[0]))
+    alloc rows := p.lines
+    alloc at := length(rows) == 0 ? 0 : rows[0]
+    alloc file := 0
+    alloc line := 1
+    alloc i := 0
+    loop i < length(rows) {
+        alloc step := rows[i] - at
+        alloc more := rows[i + 2] - line
+        if rows[i + 1] != file {
+            file := rows[i + 1]
+            u8(out, 4)                 # DW_LNS_set_file
+            uleb(out, file + 1)
+        }
+        alloc short := more + 5 + 14 * step + 13
+        if more >= -5 and more < 9 and short < 256 {
+            u8(out, short)
+        } else {
+            if more != 0 {
+                u8(out, 3)             # DW_LNS_advance_line
+                sleb(out, more)
+            }
+            if step != 0 {
+                u8(out, 2)             # DW_LNS_advance_pc
+                uleb(out, step)
+            }
+            u8(out, 1)                 # DW_LNS_copy
+        }
+        at := rows[i]
+        line := rows[i + 2]
+        i := i + 3
+    }
+    u8(out, 2)
+    uleb(out, p.lines_end - at)
+    u8(out, 0)                         # DW_LNE_end_sequence
+    uleb(out, 1)
+    u8(out, 1)
+    close_unit(out, 0)
+    return out
+}
+
+# --- .debug_frame: where the caller is ---------------------------------------
+
+alloc BARE := 0                        # nothing of the proc is on the stack
+alloc PUSHED := 1                      # after push rbp
+alloc FRAMED := 2                      # after mov rbp, rsp as well
+# What an interrupt leaves on the stack in a kernel (generate_bare): at rsp
+# is the address of 15 registers, a number, an error code, and what the
+# processor put there: rip, cs, rflags, rsp, ss.
+alloc INTERRUPT := 3
+
+alloc RBP_NO := 6
+alloc RSP_NO := 7
+alloc RETURN_NO := 16
+
+# DW_CFA_def_cfa: the frame begins `distance` bytes above a register.
+proc frame_at(out, register, distance) {
+    u8(out, 12)
+    uleb(out, register)
+    uleb(out, distance)
+}
+
+proc advance(out, n) {
+    if n < 64 {
+        u8(out, 64 | n)
+    } elif n < 65536 {
+        u8(out, 3)
+        u16(out, n)
+    } else {
+        u8(out, 4)
+        u32(out, n)
+    }
+}
+
+# What many procs have in common. "S" says that the way back is to an
+# instruction that was interrupted, and not to one after a call.
+proc frame_common(out, augmentation) {
+    alloc entry := length(out)
+    u32(out, 0)
+    u32(out, -1)
+    u8(out, 4)
+    text(out, augmentation)
+    u8(out, 8)
+    u8(out, 0)
+    uleb(out, 1)
+    sleb(out, -8)
+    uleb(out, RETURN_NO)
+    frame_at(out, RSP_NO, 8)
+    u8(out, 128 | RETURN_NO)           # below where it begins is the way back
+    uleb(out, 1)
+    frame_end(out, entry)
+    return entry
+}
+
+proc frame_end(out, entry) {
+    loop (length(out) - entry) % 8 != 4 { u8(out, 0) }
+    close_unit(out, entry)
+}
+
+# DW_CFA_offset_extended_sf: a register is `at` bytes above the frame.
+proc saved(out, register, at) {
+    u8(out, 17)
+    uleb(out, register)
+    sleb(out, 0 - at // 8)
+}
+
+proc frame_section(p) {
+    alloc out := to_bytes([])
+    alloc frames := p.frames
+    alloc called := frame_common(out, "")
+    alloc interrupted := called
+    alloc states := {}
+    for k in 0..length(frames) // 2 { states["" + frames[2 * k + 1]] := true }
+    if has_key(states, "" + INTERRUPT) {
+        interrupted := frame_common(out, "S")
+    }
+    alloc i := 0
+    for q in p.procs {
+        alloc entry := length(out)
+        u32(out, 0)
+        u32(out, called)
+        u64(out, p.code + q[1])
+        u64(out, q[2] - q[1])
+        if q[0] == "_start" {
+            u8(out, 7)                 # nobody called this
+            uleb(out, RETURN_NO)
+        }
+        alloc at := q[1]
+        alloc now := BARE
+        loop i < length(frames) and frames[i] < q[2] {
+            alloc next := frames[i + 1]
+            # What was said at the end of the proc before is not about this one.
+            if next != now and frames[i] > q[1] {
+                advance(out, frames[i] - at)
+                at := frames[i]
+                if next == BARE {
+                    frame_at(out, RSP_NO, 8)
+                    u8(out, 192 | RBP_NO)
+                } elif next == INTERRUPT {
+                    fill(out, entry + 4, interrupted)
+                    # It begins where rip is: 136 bytes above that address.
+                    u8(out, 15)
+                    uleb(out, 6)
+                    for b in [112 + RSP_NO, 0, 6, 35, 136, 1] { u8(out, b) }
+                    saved(out, RETURN_NO, 0)
+                    saved(out, RSP_NO, 24)
+                    saved(out, RBP_NO, -72)
+                } else {
+                    frame_at(out, next == FRAMED ? RBP_NO : RSP_NO, 16)
+                    u8(out, 128 | RBP_NO)
+                    uleb(out, 2)
+                }
+                now := next
+            }
+            i := i + 2
+        }
+        frame_end(out, entry)
+    }
+    return out
+}
+
+# --- .debug_info: procs, variables, and what a value looks like ---------------
+
+alloc info := to_bytes([])
+alloc raw := false
+
+proc begin(kind) {
+    uleb(info, kind)
+    return length(info) - 1
+}
+
+proc base(name, encoding, size) {
+    alloc at := begin(BASE)
+    text(info, name)
+    u8(info, encoding)
+    u8(info, size)
+    return at
+}
+
+proc member(name, type, at) {
+    alloc here := begin(MEMBER)
+    text(info, name)
+    u32(info, type)
+    u32(info, at)
+    return here
+}
+
+proc struct(name, size) {
+    alloc at := begin(STRUCT)
+    text(info, name)
+    u32(info, size)
+    return at
+}
+
+proc pointer(type) {
+    alloc at := begin(POINTER)
+    u8(info, 8)
+    u32(info, type)
+    return at
+}
+
+proc expression(codes) {
+    uleb(info, length(codes))
+    for b in codes { u8(info, b) }
+}
+
+# An array whose length is in the object that it is in: `count_at` bytes
+# from the array. With `there`, only its address is in the object.
+proc array(type, index_type, count_at, there) {
+    alloc at := begin(there ? ARRAY_THERE : ARRAY)
+    u32(info, type)
+    if there {
+        expression([151, 6])           # the word there
+    }
+    begin(RANGE)
+    u32(info, index_type)
+    if count_at < 0 {
+        expression([151, 8, 0 - count_at, 28, 6])
+    } else {
+        expression([151, 35, count_at, 6])
+    }
+    u8(info, 0)
+    return at
+}
+
+# The value of a variable: 8 bytes that say what it is, by the 8 after
+# them. core.omg in runtime/x64 has the layouts.
+proc value_types() {
+    alloc int64 := base("int", 5, 8)
+    alloc double := base("float", 4, 8)
+    alloc boolean := base("bool", 2, 8)
+    alloc char := base("char", 6, 1)
+    alloc byte := base("byte", 7, 1)
+
+    alloc kind := begin(ENUM)
+    text(info, "kind")
+    u8(info, 8)
+    u32(info, int64)
+    for k in [["Int", 0], ["Float", 1], ["Bool", 2], ["None", 3], ["Unset", 4], ["Text", 8], ["List", 9], ["Dict", 10], ["Proc", 11], ["Cell", 12], ["Bytes", 13]] {
+        begin(ENUMERATOR)
+        text(info, k[0])
+        u8(info, k[1])
+    }
+    u8(info, 0)
+
+    alloc chars := array(char, int64, -16, false)
+    alloc text_type := struct("text", 32)
+    member("length", int64, 8)
+    member("bytes", int64, 16)
+    member("data", chars, 32)
+    u8(info, 0)
+    alloc text_at := pointer(text_type)
+
+    alloc bytes_in := array(byte, int64, -16, true)
+    alloc bytes_type := struct("bytes", 32)
+    member("length", int64, 8)
+    member("items", bytes_in, 24)
+    u8(info, 0)
+    alloc bytes_at := pointer(bytes_type)
+
+    # The others have values in them.
+    alloc value := struct("value", 16)
+    alloc parts := begin(VARIANTS)
+    u32(info, parts + 5)
+    alloc which := member("kind", kind, 8)
+    alloc open := {}
+    for v in [[0, "int", int64], [1, "float", double], [2, "bool", boolean], [3, "", 0], [4, "", 0], [8, "text", text_at],
+            [9, "list", -1], [10, "dict", -1], [11, "proc", -1], [12, "cell", -1], [13, "bytes", bytes_at]] {
+        begin(VARIANT)
+        u8(info, v[0])
+        if v[1] != "" {
+            alloc m := member(v[1], v[2], 0)
+            if v[2] == -1 {
+                open[v[1]] := m + 1 + length(v[1]) + 1
+            }
+        }
+        u8(info, 0)
+    }
+    u8(info, 0)
+    u8(info, 0)
+    if which != parts + 5 { raise("RuntimeError: dwarf: the member of the variants moved") }
+
+    alloc items := array(value, int64, -16, true)
+    alloc list_type := struct("list", 32)
+    member("length", int64, 8)
+    member("items", items, 24)
+    u8(info, 0)
+    fill(info, open["list"], pointer(list_type))
+
+    alloc entry := struct("entry", 32)
+    member("key", text_at, 0)
+    member("value", value, 16)
+    u8(info, 0)
+    alloc entries := array(entry, int64, 32, true)
+    alloc dict_type := struct("dict", 64)
+    member("length", int64, 8)
+    member("entries", entries, 24)
+    u8(info, 0)
+    fill(info, open["dict"], pointer(dict_type))
+
+    alloc proc_type := struct("proc", 40)
+    member("name", text_at, 16)
+    member("parameters", int64, 24)
+    u8(info, 0)
+    fill(info, open["proc"], pointer(proc_type))
+
+    alloc cell_type := struct("cell", 24)
+    member("value", value, 8)
+    u8(info, 0)
+    fill(info, open["cell"], pointer(cell_type))
+    return value
+}
+
+# --- raw mode: numbers, and addresses of layouts ---
+
+alloc word := 0                        # the entry of a number of 8 bytes
+alloc numbers := {}                    # "4" -> the entry of one of 4 bytes
+alloc structs := {}                    # layout -> its entry
+alloc to_layout := {}                  # layout -> the entry of an address of one
+
+# The entry for a type of raw mode.
+proc raw_type(t) {
+    if t == false { return word }
+    if t[0] == "int" { return numbers["" + t[1]] }
+    if t[0] == "to" { return to_layout[t[1]] }
+    if t[0] == "is" { return structs[t[1]] }
+    if t[0] == "at" {
+        if t[1][0] == "is" { return to_layout[t[1][1]] }
+        return pointer(raw_type(t[1]))
+    }
+    # A row of bytes is most often a text.
+    alloc of := raw_type(t[1])
+    if t[1][0] == "int" and t[1][1] == 1 { of := numbers["char"] }
+    alloc at := begin(ARRAY)
+    u32(info, of)
+    begin(RANGE_FIXED)
+    u32(info, word)
+    u32(info, t[2])
+    u8(info, 0)
+    return at
+}
+
+proc raw_types(layouts) {
+    word := base("int", 5, 8)
+    numbers := {
+        "1": base("byte", 7, 1),
+        "2": base("int16", 7, 2),
+        "4": base("int32", 7, 4),
+        "8": word,
+        "char": base("char", 8, 1)
+    }
+    structs := {}
+    to_layout := {}
+    for name in layouts {
+        to_layout[name] := pointer(0)
+    }
+    for name, layout in layouts {
+        # What the fields are made of stands before the layout.
+        alloc types := {}
+        for field, place in layout[0] {
+            types[field] := raw_type(place[1])
+        }
+        structs[name] := struct(name, layout[1])
+        for field, place in layout[0] {
+            member(field, types[field], place[0])
+        }
+        u8(info, 0)
+        fill(info, to_layout[name] + 2, structs[name])
+    }
+}
+
+proc variable(kind, name, type, where) {
+    begin(kind)
+    text(info, name)
+    u32(info, type)
+    expression(where)
+}
+
+proc info_section(p) {
+    info := to_bytes([0, 0, 0, 0])
+    u16(info, 4)
+    u32(info, 0)
+    u8(info, 8)
+    begin(UNIT)
+    text(info, "omg")
+    u16(info, 12)                      # C99, so that gdb reads x.int and p->x
+    text(info, p.name)
+    text(info, p.dir)
+    u64(info, p.code)
+    u64(info, p.size)
+    u32(info, 0)
+    alloc value := 0
+    if p.raw { raw_types(p.layouts) } else { value := value_types() }
+
+    for g in p.globals {
+        alloc where := [3]
+        u64(where, g[1])
+        alloc type := p.raw ? raw_type(g[2]) : value
+        variable(VARIABLE, g[0], type, where)
+    }
+    for q in p.procs {
+        alloc types := [p.raw ? raw_type(v[4]) : value for v in q[5]]
+        begin(q[3] < 0 ? PROC : PROC_LINE)
+        text(info, q[0])
+        u64(info, p.code + q[1])
+        u64(info, q[2] - q[1])
+        expression([156])              # variables count from the frame of
+        if q[3] >= 0 {
+            u32(info, q[3] + 1)
+            u32(info, q[4])
+        }
+        for k, v in q[5] {
+            alloc where := [145]
+            sleb(where, v[1] - 16)     # .debug_frame, right from the start
+            if v[2] {
+                append(where, 6)       # the cell, and in it after 8 bytes
+                append(where, 35)
+                append(where, 8)
+            }
+            variable(v[3] ? PARAMETER : VARIABLE, v[0], types[k], where)
+        }
+        u8(info, 0)
+    }
+    u8(info, 0)
+    close_unit(info, 0)
+    return info
+}
+
+proc sections(p) {
+    return {
+        ".debug_abbrev": abbrev_section(),
+        ".debug_info": info_section(p),
+        ".debug_line": line_section(p),
+        ".debug_frame": frame_section(p)
+    }
+}

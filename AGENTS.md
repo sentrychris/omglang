@@ -68,6 +68,7 @@ bin/omg                             # REPL
 bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
 bin/omg --build foo.omg foo --target c   # through cc
+bin/omg --build --debug foo.omg foo # with debug information, for gdb and perf (Linux)
 bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md)
 bin/omg --emit-c foo.omg foo.c      # C source
 bin/omg --emit-js foo.omg foo.js    # JavaScript (node foo.js)
@@ -126,12 +127,12 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
-| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis) |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis), `dwarf.omg` (debug information) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js` |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |
 | `std/` | The standard library, plain OMG. `build.sh` copies it to `bin/std/` |
-| `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh`, `release.sh` and `check-release.sh` |
+| `scripts/` | `build.sh` / `build.ps1`, `check-bin.sh`, `sources-hash.sh`, `build-web.sh`, `update-site.sh`, `release.sh` and `check-release.sh`, `gdb-omg.py` (OMG's values in gdb) |
 | `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
 | `examples/` | Small programs, `games/` (terminal games) |
 | `tools/` | Large programs in OMG: unix tools, HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |

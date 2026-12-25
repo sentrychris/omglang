@@ -1203,6 +1203,7 @@ test discovery, static checking, and source emission:
 | `omg --test [path...]` | Discover and run `*_test.omg` suites with timing and pass/fail summary |
 | `omg --check <file.omg>` | Static-check undefined names and static-module exports/arities (no run) |
 | `omg --build <in.omg> [<out>] [--target <t>]` | Build a standalone executable (`linux-x64`, `windows-x64`, or `c`) |
+| `omg --build --debug <in.omg> [<out>]` | The same with lines, variables and calls for gdb and perf (Linux x86-64; [more](docs/07-debugging.md#looking-at-a-machine-code-executable)) |
 | `omg --compile <in.omg> <out.omgb>` | Compile to portable `.omgb` bytecode |
 | `omg --emit-c <in> <out.c>` | Emit standalone C source |
 | `omg --emit-js <in> <out.js>` | Emit standalone JavaScript (runs under Node or in browsers) |
@@ -1273,6 +1274,7 @@ omglang/
 │   ├── backends/        bytecode to something that runs without the VM
 │   │   ├── backend.omg      what the back ends share (scope analysis)
 │   │   ├── native-x64.omg   x86-64 back end: machine code, ELF and PE files (`omg --build`)
+│   │   ├── dwarf.omg        debug information for those (`omg --build --debug`)
 │   │   ├── native-c.omg     optimizing, type-specializing C back end (`omg --build --target c`, `omg --emit-c`)
 │   │   └── native-js.omg    JS back end (`omg --emit-js`, the browser builds)
 │   ├── runtime/         what a built program carries with it
