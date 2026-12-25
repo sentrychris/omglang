@@ -1,0 +1,433 @@
+;;;omg
+
+# sftp: looks around among the files of another computer, and takes and brings some.
+
+import "../unix/lib/cmd.omg" as cmd
+import "../lib/clock.omg" as clock
+import "../unix/lib/mode.omg" as mode
+import "../unix/lib/moment.omg" as moment
+import "lib/client.omg" as client
+import "lib/config.omg" as config
+import "lib/copying.omg" as copying
+import "lib/sftp.omg" as sftp
+import "lib/wire.omg" as wire
+
+cmd.st.wrong := 255
+cmd.st.usage := "[-q] [-v] [-r] [-p] [-a] [-b FILE] [-l KBIT] [-P PORT] [-i KEYFILE] [-J [USER@]HOST] [-F FILE]\n            [-o 'WORD=VALUE'] [USER@]HOST[:FILE [TO]]\n\n-b FILE takes the commands from a file, - from standard input, and stops at the first that fails.\nhelp says which commands there are."
+
+alloc HELP := [
+    ["cd [DIR]", "go to a directory over there, or home"],
+    ["lcd [DIR]", "the same here"],
+    ["pwd, lpwd", "where we are there, and here"],
+    ["ls [-1alrSt] [FILE]...", "what is there"],
+    ["lls [WORD]...", "what is here"],
+    ["get [-r] [-p] [-a] FILE... [TO]", "bring files here; -r directories, -p keep times, -a go on with a part"],
+    ["put [-r] [-p] [-a] FILE... [TO]", "take files there"],
+    ["reget, reput", "get -a and put -a"],
+    ["mkdir DIR, rmdir DIR", "make and remove a directory there"],
+    ["lmkdir DIR", "make one here"],
+    ["rm FILE...", "remove files there"],
+    ["rename FROM TO", "another name or place there"],
+    ["ln [-s] FILE NAME", "a second name, with -s a link"],
+    ["chmod MODE FILE...", "who may do what, as in chmod 640 notes"],
+    ["chown UID FILE..., chgrp GID FILE...", "whose it is, as numbers"],
+    ["df [FILE]", "how much room there is"],
+    ["!COMMAND", "run a command here"],
+    ["exit", "the end; bye and quit too"]
+]
+
+# `dir` is where we are over there, and `here` where we are on this machine.
+alloc st := {f: none, dir: "", here: "", batch: false, how: none, host: ""}
+
+proc main() {
+    alloc o := cmd.options("qvrpaCfNb:l:P:i:J:F:c:o:B:R:D:S:s:46|h", {help: "h"})
+    if o.h > 0 { cmd.help() }
+    client.st.loud := o.v
+    client.st.quiet := o.q > 0
+    if length(o.rest) < 1 or length(o.rest) > 2 { cmd.bad_usage("to which computer?") }
+    alloc place := place_of(o.rest[0])
+    alloc given := {P: "port", i: "identityfile", J: "proxyjump", c: "ciphers"}
+    alloc [s, wrong] := config.of_options(o.given, given, {b: ["batchmode", "yes"]})
+    if wrong != "" { cmd.bad_usage(wrong) }
+    for [word, value] in [["clearallforwardings", "yes"], ["remotecommand", "none"], ["requesttty", "no"]] { s.put(word, value) }
+    st.host := place.host
+    st.here := cmd.whole_path(".")
+    st.batch := o.b != none
+    st.how := {all: o.r > 0, keep: o.p > 0, go_on: o.a > 0, shown: o.q == 0 and not st.batch, most: o.l == none ? 0 : cmd.number(o.l, "a speed in kbit/s") * 125}
+    st.f := sftp.open(client.connect(client.wanted(place, s, o.F)), proc(why) { cmd.fail(f"{place.host}: {why}") })
+    try { st.dir := st.f.real(".") } except e { cmd.fail(cmd.why(e)) }
+    if place.path != "" {
+        try {
+            alloc path := there(place.path)
+            if st.f.is_dir(path) and not copying.is_pattern(place.path) {
+                st.dir := st.f.real(path)
+            } else {
+                get([place.path, *o.rest[1:]], st.how)
+                return leave(cmd.st.code)
+            }
+        } except e { cmd.fail(f"{place.path}: {cmd.why(e)}") }
+    }
+    talk(o)
+}
+
+proc place_of(text) {
+    if text[:7] == "sftp://" {
+        alloc slash := str_find(text, "/", 7)
+        alloc p := config.place(text, true)
+        if p == none { cmd.fail(f"{text}: this names no computer") }
+        p.path := slash < 0 ? "" : text[slash + 1:]
+        return p
+    }
+    alloc from := str_find(text, "[") >= 0 ? str_find(text, "]") + 1 : 0
+    alloc colon := str_find(text, ":", from)
+    alloc p := config.place(colon < 0 ? text : text[:colon], false)
+    if p == none { cmd.fail(f"{text}: this names no computer") }
+    p.path := colon < 0 ? "" : text[colon + 1:]
+    return p
+}
+
+proc leave(code) {
+    st.f.close()
+    st.f.s.close()
+    cmd.finish(code)
+}
+
+proc talk(o) {
+    alloc lines := none
+    if o.b != none { lines := cmd.lines_of(o.b == "-" ? cmd.all_of("-") : cmd.needed(o.b)) }
+    alloc prompts := lines == none and cmd.is_terminal(0)
+    alloc n := 0
+    loop true {
+        alloc line := ""
+        if lines != none {
+            if n == length(lines) { break }
+            line := bytes_to_string(lines[n])
+            n += 1
+        } else {
+            cmd.flush()
+            if prompts { print("sftp> ") }
+            line := stdin_readline()
+            if line == false {
+                if prompts { cmd.line("") }
+                break
+            }
+        }
+        alloc calm := false         # with "-" in front a mistake does not count
+        alloc still := false        # with "@" the command is not shown
+        line := cmd.fields_of(line, "\r")[0]
+        loop line != "" and line[0] in " \t-@" {
+            if line[0] == "-" { calm := true }
+            if line[0] == "@" { still := true }
+            line := line[1:]
+        }
+        if line == "" or line[0] == "#" { continue }
+        if lines != none and not still and o.q == 0 { cmd.line("sftp> " + line) }
+        alloc fine := true
+        try { fine := run(line) } except e {
+            if st.f.over or st.f.s.over { cmd.fail(f"{st.host}: the connection was closed") }
+            cmd.warn(cmd.why(e))
+            fine := false
+        }
+        cmd.flush()
+        if not fine and st.batch and not calm { leave(1) }
+    }
+    leave(0)
+}
+
+# The words of a line; quotes and a backslash keep blanks together. A sign for
+# other names that has lost its meaning keeps a backslash.
+proc words_of(line) {
+    alloc out := []
+    alloc now := none
+    alloc quote := ""
+    alloc i := 0
+    loop i < length(line) {
+        alloc c := line[i]
+        if c == "\\" and i + 1 < length(line) and quote != "'" {
+            i += 1
+            now := (now ?? "") + (line[i] in "*?[\\" ? "\\" + line[i] : line[i])
+        } elif quote != "" {
+            if c == quote { quote := "" } else { now := now + (c in "*?[" ? "\\" + c : c) }
+        } elif c == "\"" or c == "'" {
+            quote := c
+            now := now ?? ""
+        } elif c == " " or c == "\t" {
+            if now != none { append(out, now) }
+            now := none
+        } else {
+            now := (now ?? "") + c
+        }
+        i += 1
+    }
+    if quote != "" { raise("a quote does not end") }
+    if now != none { append(out, now) }
+    return out
+}
+
+proc unmarked(t) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(t) {
+        if t[i] == "\\" and i + 1 < length(t) { i += 1 }
+        append(out, t[i])
+        i += 1
+    }
+    return list_join(out, "")
+}
+
+# A path over there, seen from where we are.
+proc there(path) {
+    if path[:1] == "~" { path := copying.plain(st.f, path) }
+    if path[:1] == "/" { return path }
+    return path == "." or path == "" ? st.dir : copying.under(st.dir, path)
+}
+
+# A path of this machine, seen from where we are.
+proc local(path) {
+    if path[:1] == "~" and (length(path) == 1 or path[1] == "/") { path := client.me().home + path[1:] }
+    if path[:1] == "/" { return path }
+    return path == "." or path == "" ? st.here : copying.under(st.here, path)
+}
+
+# Runs a program of this machine: did it end well?
+proc start(argv) {
+    cmd.flush()
+    alloc p := process_start(argv, {dir: st.here})
+    return process_wait(p.process, -1) == 0
+}
+
+# [options, other words]: `known` are the letters that this command has.
+proc split(words, known) {
+    alloc has := {}
+    alloc rest := []
+    for i, w in words {
+        if length(rest) > 0 or length(w) < 2 or w[0] != "-" {
+            append(rest, w)
+            continue
+        }
+        for c in w[1:] {
+            if c not in known { raise(f"there is no option -{c}; help says what there is") }
+            has[c] := true
+        }
+    }
+    return [has, rest]
+}
+
+proc need(rest, least, most, what) {
+    if length(rest) < least or most >= 0 and length(rest) > most { raise(what) }
+    return none
+}
+
+# Every file that the words stand for, as [[path, about], ...].
+proc all_there(words) {
+    alloc out := []
+    for w in words {
+        alloc list := copying.spread(st.f, there(w))
+        if length(list) == 0 { raise(f"{w}: nothing over there has such a name") }
+        for [path, about] in list { append(out, [about == none ? unmarked(path) : path, about]) }
+    }
+    return out
+}
+
+proc run(line) {
+    if line[0] == "!" {
+        return start(line == "!" ? [env_get("SHELL") ?? "/bin/sh"] : ["/bin/sh", "-c", line[1:]])
+    }
+    alloc w := words_of(line)
+    alloc what := w[0]
+    w := w[1:]
+    alloc f := st.f
+    if what in ["exit", "bye", "quit"] { leave(0) }
+    if what == "help" or what == "?" {
+        for [name, text] in HELP { cmd.line(cmd.pad_right(name, 38) + text) }
+        return true
+    }
+    if what == "version" {
+        cmd.line(f"SFTP version {f.version}")
+        return true
+    }
+    if what == "pwd" {
+        cmd.line(st.dir)
+        return true
+    }
+    if what == "lpwd" {
+        cmd.line(st.here)
+        return true
+    }
+    if what == "cd" {
+        need(w, 0, 1, "cd goes to one directory")
+        alloc to := f.real(length(w) == 0 ? "." : unmarked(there(w[0])))
+        if not f.is_dir(to) { raise(f"{to}: this is no directory") }
+        st.dir := to
+        return true
+    }
+    if what == "lcd" {
+        need(w, 0, 1, "lcd goes to one directory")
+        alloc to := length(w) == 0 ? client.me().home : cmd.whole_path(unmarked(local(w[0])))
+        if not is_dir(to) { raise(f"{to}: this is no directory") }
+        st.here := to
+        return true
+    }
+    if what == "ls" or what == "dir" { return list(w) }
+    if what == "lls" {
+        return start(["ls", *[unmarked(x) for x in w]])
+    }
+    if what in ["get", "reget", "put", "reput", "mget", "mput"] {
+        alloc [has, rest] := split(w, "rRpPaf")
+        need(rest, 1, -1, f"{what} which file?")
+        alloc how := {**st.how}
+        if has_key(has, "r") or has_key(has, "R") { how.all := true }
+        if has_key(has, "p") or has_key(has, "P") { how.keep := true }
+        if has_key(has, "a") or what[:2] == "re" { how.go_on := true }
+        return what in ["get", "reget", "mget"] ? get(rest, how) : put(rest, how)
+    }
+    if what == "mkdir" {
+        need(w, 1, 1, "mkdir makes one directory")
+        f.make_dir(unmarked(there(w[0])), 0o777)
+        return true
+    }
+    if what == "lmkdir" {
+        need(w, 1, 1, "lmkdir makes one directory")
+        make_dir(unmarked(local(w[0])))
+        return true
+    }
+    if what == "rmdir" {
+        need(w, 1, -1, "rmdir which directory?")
+        for [path, about] in all_there(w) { each(path, proc() { return f.remove_dir(path) }) }
+        return true
+    }
+    if what == "rm" or what == "delete" {
+        need(w, 1, -1, "rm which file?")
+        for [path, about] in all_there(w) { each(path, proc() { return f.remove(path) }) }
+        return true
+    }
+    if what == "rename" or what == "mv" {
+        need(w, 2, 2, "rename FROM TO")
+        f.rename(unmarked(there(w[0])), unmarked(there(w[1])))
+        return true
+    }
+    if what == "ln" or what == "symlink" {
+        alloc [has, rest] := split(w, "s")
+        need(rest, 2, 2, "ln [-s] FILE NAME")
+        if what == "symlink" or has_key(has, "s") { f.link(unmarked(rest[0]), unmarked(there(rest[1]))) } else { f.hard_link(unmarked(there(rest[0])), unmarked(there(rest[1]))) }
+        return true
+    }
+    if what in ["chmod", "chown", "chgrp"] {
+        need(w, 2, -1, f"{what} NUMBER FILE...")
+        alloc change := what == "chmod" ? mode.read(w[0]) : none
+        if what == "chmod" and change == none { raise(f"{w[0]} is no mode") }
+        for [path, about] in all_there(w[1:]) {
+            each(path, proc() {
+                alloc a := f.about(path, true)
+                if a == none { raise("there is no such file or directory") }
+                if what == "chmod" { return f.set_mode(path, mode.after(change, a.mode, a.kind == "dir", 0)) }
+                if not cmd.digits(w[0]) { raise("names mean something else over there, so this takes numbers") }
+                return what == "chown" ? f.set_owner(path, int(w[0]), a.gid) : f.set_owner(path, a.uid, int(w[0]))
+            })
+        }
+        return true
+    }
+    if what == "df" {
+        alloc [has, rest] := split(w, "hi")
+        alloc r := f.space(length(rest) == 0 ? st.dir : unmarked(there(rest[0])))
+        cmd.line(f"{cmd.short_size(r.total)} in all, {cmd.short_size(r.used)} used, {cmd.short_size(r.free)} free")
+        return true
+    }
+    raise(f"there is no command {what}; help says which there are")
+}
+
+proc each(path, do_) {
+    try { do_() } except e { raise(f"{path}: {cmd.why(e)}") }
+    return none
+}
+
+proc get(words, how) {
+    alloc c := copying.Copying(st.f, how)
+    alloc to := unmarked(local(length(words) > 1 ? words[length(words) - 1] : "."))
+    alloc from := length(words) > 1 ? words[:length(words) - 1] : words
+    alloc list := all_there(from)
+    if length(list) > 1 and not is_dir(to) { raise(f"{to}: this is no directory, and there are several files for it") }
+    for [path, about] in list { c.fetch(path, is_dir(to) ? copying.under(to, copying.last_of(path)) : to, about) }
+    if c.faults > 0 { cmd.st.code := 1 }
+    return c.faults == 0
+}
+
+proc put(words, how) {
+    alloc c := copying.Copying(st.f, how)
+    alloc to := length(words) > 1 ? unmarked(there(words[length(words) - 1])) : st.dir
+    alloc from := []
+    for w in (length(words) > 1 ? words[:length(words) - 1] : words) {
+        alloc list := copying.spread(HERE, local(w))
+        if length(list) == 0 { raise(f"{w}: nothing here has such a name") }
+        for [path, about] in list { append(from, about == none ? unmarked(path) : path) }
+    }
+    alloc into := st.f.is_dir(to)
+    if length(from) > 1 and not into { raise(f"{to}: this is no directory, and there are several files for it") }
+    for path in from { c.store(path, into ? copying.under(to, copying.last_of(path)) : to) }
+    return c.faults == 0
+}
+
+# The files of this machine, for what spread() asks of those of another.
+class Here {
+    proc about(path, follow) { return file_info(path, follow) }
+    proc list(path) {
+        alloc out := []
+        for n in read_dir(path) {
+            alloc a := file_info(copying.under(path, n), false)
+            if a != none { append(out, {**a, name: n}) }
+        }
+        return out
+    }
+}
+alloc HERE := Here()
+
+proc list(words) {
+    alloc [has, rest] := split(words, "1aflnrSth")
+    alloc f := st.f
+    alloc files := []
+    alloc dirs := []
+    if length(rest) == 0 { append(dirs, st.dir) }
+    for [path, about] in all_there(rest) {
+        alloc a := about ?? f.about(path, true)
+        if a == none { raise(f"{path}: there is no such file or directory") }
+        if a.kind == "link" { a := f.about(path, true) ?? a }
+        if a.kind == "dir" { append(dirs, path) } else { append(files, {**a, name: path, line: ""}) }
+    }
+    show(files, has)
+    for i, d in dirs {
+        if length(dirs) + length(files) > 1 { cmd.line((i > 0 or length(files) > 0 ? "\n" : "") + d + ":") }
+        show([a for a in f.list(d) if has_key(has, "a") or a.name[0] != "."], has)
+    }
+    return true
+}
+
+proc show(files, has) {
+    # On a terminal a name must not do anything but be read.
+    if cmd.is_terminal(1) { files := [{**a, name: wire.harmless(a.name), line: wire.harmless(a.line)} for a in files] }
+    files := cmd.sorted(files, has_key(has, "S") ? proc(a, b) { return a.size > b.size } : has_key(has, "t") ? proc(a, b) { return a.mtime > b.mtime } : proc(a, b) { return a.name < b.name })
+    if has_key(has, "r") { files := files[::-1] }
+    if has_key(has, "l") or has_key(has, "n") {
+        for a in files {
+            # the server writes such a line only for what is in a directory
+            cmd.line(a.line != "" ? a.line : f"{cmd.mode_text({**a, special: ""})}    ? {cmd.pad_right(f"{a.uid}", 8)} {cmd.pad_right(f"{a.gid}", 8)} {cmd.pad_left(f"{a.size}", 8)} {moment.text("%b %e %H:%M", a.mtime, clock.local(a.mtime))} {a.name}")
+        }
+        return none
+    }
+    alloc names := [a.name for a in files]
+    alloc wide := 0
+    for n in names { if length(n) > wide { wide := length(n) } }
+    alloc across := has_key(has, "1") or not cmd.is_terminal(1) ? 1 : cmd.width() // (wide + 2)
+    if across < 1 { across := 1 }
+    alloc down := (length(names) + across - 1) // across
+    for row in 0..down {
+        alloc parts := []
+        for col in 0..across {
+            alloc at := col * down + row
+            if at < length(names) { append(parts, col == across - 1 or at + down >= length(names) ? names[at] : cmd.pad_right(names[at], wide + 2)) }
+        }
+        cmd.line(list_join(parts, ""))
+    }
+    return none
+}
+
+cmd.run("sftp", main)

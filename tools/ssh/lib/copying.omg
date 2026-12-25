@@ -1,0 +1,247 @@
+;;;omg
+
+# tools/ssh/lib/copying.omg: files and directories, from one computer to the other
+#
+#     alloc c := copying.Copying(files, {all: true, keep: false, ...})
+#     c.fetch("music/live", "/home/ada/live")
+#     c.store("/home/ada/live", "music/live")
+#
+# Something that does not work is said, and the rest goes on; `faults` counts.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../../unix/lib/glob.omg" as glob
+import "../../unix/lib/meter.omg" as meter
+import "sftp.omg" as sftp
+import "wire.omg" as wire
+
+class Copying {
+    # `o`: all (directories too), keep (times and permissions), go_on (where an
+    # earlier copy stopped), shown (how far it is), most (bytes in a second)
+    proc init(files, o) {
+        self.f := files
+        self.o := {all: false, keep: false, go_on: false, shown: true, most: 0, **o}
+        self.faults := 0
+    }
+
+    proc wrong(name, e) {
+        self.faults += 1
+        cmd.warn(f"{wire.harmless(name)}: {cmd.why(e)}")
+        return none
+    }
+
+    proc _meter(name, size, had) {
+        alloc m := meter.Meter(size, had, self.o.shown)
+        m.most := self.o.most
+        if m.shown { cmd.to_stderr(wire.harmless(name) + "\n") }
+        return m
+    }
+
+    # --- from there to here ---
+
+    # `about` is what is known of it already, or none.
+    proc fetch(from, to, about) {
+        try {
+            if about == none or about.kind == "link" { about := self.f.about(from, true) }
+        } except e { return self.wrong(from, e) }
+        if about == none { return self.wrong(from, "there is no such file or directory") }
+        if about.kind == "dir" {
+            if not self.o.all { return self.wrong(from, "this is a directory; -r takes it with all that is in it") }
+            return self._fetch_all(from, to, about)
+        }
+        if about.kind != "file" { return self.wrong(from, "this is neither a file nor a directory") }
+        return self._fetch_one(from, to, about)
+    }
+
+    proc _fetch_one(from, to, about) {
+        alloc had := 0
+        alloc out := none
+        try {
+            alloc here := file_info(to, true)
+            if self.o.go_on and here != none and here.kind == "file" {
+                if here.size > about.size { raise(f"{to} is longer than the file over there") }
+                had := here.size
+            }
+            out := had > 0 ? file_open(to, "ab") : here == none ? file_open(to, "xb", about.mode & 0o777) : file_open(to, "wb")
+        } except e { return self.wrong(to, e) }
+        alloc m := self._meter(from, about.size - had, had)
+        try {
+            self.f.fetch(from, had, proc(b) {
+                file_write(out, b)
+                return m.add(length(b))
+            })
+        } except e {
+            file_close(out)
+            return self.wrong(from, e)
+        }
+        try { file_close(out) } except e { return self.wrong(to, e) }
+        m.end()
+        return self._keep(to, about)
+    }
+
+    proc _keep(to, about) {
+        if not self.o.keep { return none }
+        try {
+            # not that it runs as somebody else
+            chmod(to, about.mode & 0o777)
+            file_set_mtime(to, about.mtime)
+        } except e { self.wrong(to, e) }
+        return none
+    }
+
+    proc _fetch_all(from, to, about) {
+        alloc list := []
+        try {
+            list := self.f.list(from)
+            if not is_dir(to) { make_dir(to) }
+        } except e { return self.wrong(from, e) }
+        for a in list {
+            # a link that leads up again would never end
+            alloc seen := a
+            if a.kind == "link" {
+                try { seen := self.f.about(under(from, a.name), true) } except e {
+                    self.wrong(under(from, a.name), e)
+                    continue
+                }
+                if seen == none {
+                    self.wrong(under(from, a.name), "this link leads nowhere")
+                    continue
+                }
+                if seen.kind == "dir" {
+                    self.wrong(under(from, a.name), "this link to a directory was left out")
+                    continue
+                }
+            }
+            self.fetch(under(from, a.name), under(to, a.name), seen)
+        }
+        return self._keep(to, about)
+    }
+
+    # --- from here to there ---
+
+    proc store(from, to) {
+        alloc about := none
+        try { about := file_info(from, true) } except e { return self.wrong(from, e) }
+        if about == none { return self.wrong(from, "there is no such file or directory") }
+        if about.kind == "dir" {
+            if not self.o.all { return self.wrong(from, "this is a directory; -r takes it with all that is in it") }
+            return self._store_all(from, to, about)
+        }
+        return self._store_one(from, to, about)
+    }
+
+    proc _store_one(from, to, about) {
+        alloc h := none
+        alloc had := 0
+        try {
+            h := file_open(from, "rb")
+            if self.o.go_on {
+                alloc there := self.f.about(to, true)
+                if there != none and there.kind == "file" {
+                    if there.size > about.size { raise(f"{to} is longer than the file here") }
+                    had := there.size
+                    file_seek(h, had)
+                }
+            }
+        } except e {
+            if h != none { file_close(h) }
+            return self.wrong(from, e)
+        }
+        alloc m := self._meter(from, about.kind == "file" ? about.size - had : -1, had)
+        try {
+            self.f.store(proc() { return file_read(h, sftp.PIECE) }, to, about.mode & 0o777, had, proc(n) { return m.add(n) })
+            m.end()
+            if self.o.keep {
+                self.f.set_mode(to, about.mode & 0o777)
+                self.f.set_times(to, about.atime, about.mtime)
+            }
+        } except e { self.wrong(to, e) }
+        file_close(h)
+        return none
+    }
+
+    proc _store_all(from, to, about) {
+        alloc names := []
+        try {
+            names := read_dir(from)
+            # Into a directory that nobody may write to nothing could be put, so
+            # its permissions come at the end.
+            if not self.f.is_dir(to) { self.f.make_dir(to, (about.mode & 0o777) | 0o700) }
+        } except e { return self.wrong(to, e) }
+        for n in names {
+            alloc a := file_info(under(from, n), false)
+            if a != none and a.kind == "link" and is_dir(under(from, n)) {
+                self.wrong(under(from, n), "this link to a directory was left out")
+                continue
+            }
+            self.store(under(from, n), under(to, n))
+        }
+        if self.o.keep {
+            try {
+                self.f.set_mode(to, about.mode & 0o777)
+                self.f.set_times(to, about.atime, about.mtime)
+            } except e { self.wrong(to, e) }
+        }
+        return none
+    }
+}
+
+proc under(dir, name) { return dir == "" ? name : dir[length(dir) - 1] == "/" ? dir + name : dir + "/" + name }
+
+# The last part of a path, "" of "/" and of "..".
+proc last_of(path) {
+    alloc end := length(path)
+    loop end > 0 and path[end - 1] == "/" { end -= 1 }
+    alloc at := end
+    loop at > 0 and path[at - 1] != "/" { at -= 1 }
+    alloc name := path[at:end]
+    return name == "." or name == ".." ? "" : name
+}
+
+# Has this name signs in it that stand for others?
+proc is_pattern(text) {
+    for c in ["*", "?", "["] {
+        if str_find(text, c) >= 0 { return true }
+    }
+    return false
+}
+
+# A path over there as the server wants it: what is not absolute counts from the
+# home directory, so "~/" can go.
+proc plain(f, path) {
+    if path == "" or path == "~" { return "." }
+    if path[:2] == "~/" { return length(path) == 2 ? "." : path[2:] }
+    if path[0] == "~" { return f.home_of(path) }
+    return path
+}
+
+# Everything over there that a path with * ? and [...] stands for, each as
+# [path, what is known of it]. A path without them stands for itself.
+proc spread(f, path) {
+    if not is_pattern(path) { return [[path, none]] }
+    alloc found := [[path[0] == "/" ? "/" : "", none]]
+    for part in cmd.fields_of(path, "/") {
+        if part == "" { continue }
+        alloc next := []
+        for [dir, about] in found {
+            if about != none and about.kind != "dir" and about.kind != "link" { continue }
+            if not is_pattern(part) {
+                append(next, [under(dir, part), none])
+                continue
+            }
+            alloc g := glob.compile(part, false)
+            alloc list := []
+            try { list := f.list(dir == "" ? "." : dir) } except e { continue }
+            for a in list {
+                if (a.name[0] != "." or part[0] == ".") and glob.fits(g, a.name) { append(next, [under(dir, a.name), a]) }
+            }
+        }
+        found := next
+    }
+    alloc out := []
+    for [p, about] in found {
+        # a part without a sign behind one with it may not be there
+        if about == none { about := f.about(p, false) }
+        if about != none { append(out, [p, about]) }
+    }
+    return cmd.sorted(out, proc(a, b) { return a[0] < b[0] })
+}

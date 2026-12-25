@@ -1,0 +1,388 @@
+;;;omg
+
+# tools/ssh/lib/sftp.omg: the files of another computer (SFTP, version 3)
+#
+#     alloc f := sftp.open(session)
+#     f.list("music")                     # [{name, kind, size, mode, uid, gid, mtime, atime, line}, ...]
+#     f.fetch("music/a.flac", 0, proc(b) { ... })
+#     f.store(proc() { ... }, "music/b.flac", 0o644, 0, proc(n) { ... })
+#
+# Questions are numbered, and many can be on their way at once: so a file moves
+# at full speed however far away the other computer is. What the server turns down
+# raises with the server's words.
+
+import "wire.omg" as wire
+
+alloc PIECE := 32768            # of a file in one question; every server takes that much
+alloc AT_ONCE := 64             # questions that wait for an answer
+
+alloc WHY := ["", "that is the end", "there is no such file or directory", "that is not permitted", "it did not work",
+    "the server did not understand", "there is no connection", "the connection was lost", "the server cannot do that"]
+
+proc open(s, refused) {
+    alloc f := Files(s)
+    f.ch := s.channels.open("session", none, {
+        ready: proc() {
+            f.ch.ask("subsystem", wire.Out().text("sftp").bytes(), proc(ok) {
+                if not ok { f.why := "it has no service for files (sftp)"  f.over := true }
+            })
+            f.ch.send(_framed(wire.Out().byte(1).number(3).bytes()), 0)
+        },
+        refused: proc(why) { f.why := why  f.over := true },
+        data: proc(b, kind) {
+            f.ch.used(length(b))
+            return kind == 0 ? f._feed(b) : none
+        },
+        gone: proc() { f.over := true }
+    })
+    loop f.version == none {
+        if f.over or s.over {
+            refused(f.why)
+            return none
+        }
+        s.step(-1)
+    }
+    return f
+}
+
+proc _framed(b) { return wire.of_number(length(b)) + b }
+
+class Files {
+    proc init(s) {
+        self.s := s
+        self.ch := none
+        self.over := false
+        self.why := "the server ended it"
+        self.version := none
+        self.can := []              # what the server knows beyond version 3
+        self.next := 0
+        self.waits := {}            # number of a question: proc(kind, i)
+        self.count := 0
+        self.parts := []            # bytes that are no whole answer yet
+        self.size := 0
+        self.need := -1
+    }
+
+    # --- questions and answers ---
+
+    proc _feed(b) {
+        append(self.parts, b)
+        self.size += length(b)
+        loop true {
+            if self.need < 0 {
+                if self.size < 4 { return none }
+                self._join()
+                self.need := wire.number_at(self.parts[0], 0)
+                if self.need < 1 or self.need > 1 << 24 { raise("the server's answer about files makes no sense") }
+            }
+            if self.size < 4 + self.need { return none }
+            self._join()
+            alloc all := self.parts[0]
+            alloc m := all[4:4 + self.need]
+            self.parts := [all[4 + self.need:]]
+            self.size -= 4 + self.need
+            self.need := -1
+            self._answer(wire.In(m))
+        }
+    }
+    proc _join() {
+        if length(self.parts) > 1 { self.parts := [wire.joined(self.parts)] }
+        return none
+    }
+    proc _answer(i) {
+        alloc kind := i.byte()
+        if kind == 2 {
+            self.version := i.number()
+            loop i.left() > 0 {
+                append(self.can, i.words())
+                i.text()
+            }
+            return none
+        }
+        alloc id := i.number()
+        if not has_key(self.waits, id) { raise("an answer about files came to a question that nobody asked") }
+        alloc then := self.waits[id]
+        dict_delete(self.waits, f"{id}")
+        self.count -= 1
+        return then(kind, i)
+    }
+
+    # Sends a question: its number `kind`, and `o` with what belongs to it. The
+    # answer goes to `then`.
+    proc ask(kind, o, then) {
+        alloc id := self.next
+        self.next := (self.next + 1) & 0x7FFFFFFF
+        self.waits[id] := then
+        self.count += 1
+        alloc rest := o.bytes()
+        self.ch.send(wire.of_number(5 + length(rest)) + to_bytes([kind]) + wire.of_number(id) + rest, 0)
+        return none
+    }
+
+    # Lets things go on until there is something new.
+    proc step() {
+        if self.over or self.s.over { raise(self.why) }
+        return self.s.step(-1)
+    }
+
+    # Asks and waits: the answer when it is of the kind `want`, else it raises.
+    proc _get(kind, o, want) {
+        alloc got := [none]
+        self.ask(kind, o, proc(k, i) { got[0] := [k, i] })
+        loop got[0] == none { self.step() }
+        alloc [k, i] := got[0]
+        if k == 101 {
+            alloc why := reason(i)
+            if why == "" and want == 101 { return i }
+            raise(why == "" ? "the server's answer makes no sense" : why)
+        }
+        if k != want { raise("the server's answer makes no sense") }
+        return i
+    }
+
+    # --- names and what is known of them ---
+
+    proc real(path) {
+        alloc i := self._get(16, wire.Out().text(path), 104)
+        i.number()
+        return i.name()
+    }
+    # ~ada/x, which is not what every server knows.
+    proc home_of(path) {
+        if "expand-path@openssh.com" not in self.can { raise("the server does not know the homes of others") }
+        alloc i := self._get(200, wire.Out().text("expand-path@openssh.com").text(path), 104)
+        i.number()
+        return i.name()
+    }
+    # What is known of a file, or none when there is none.
+    proc about(path, follow) {
+        alloc got := [none]
+        self.ask(follow ? 17 : 7, wire.Out().text(path), proc(k, i) { got[0] := [k, i] })
+        loop got[0] == none { self.step() }
+        alloc [k, i] := got[0]
+        if k == 105 { return told_of(i) }
+        alloc code := i.number()
+        if code == 2 { return none }
+        i.at -= 4
+        raise(reason(i))
+    }
+    proc is_dir(path) {
+        alloc a := self.about(path, true)
+        return a != none and a.kind == "dir"
+    }
+    proc list(path) {
+        alloc handle := self._get(11, wire.Out().text(path), 102).text()
+        alloc out := []
+        try {
+            loop true {
+                alloc got := [none]
+                self.ask(12, wire.Out().text(handle), proc(k, i) { got[0] := [k, i] })
+                loop got[0] == none { self.step() }
+                alloc [k, i] := got[0]
+                if k == 101 {
+                    alloc code := i.number()
+                    if code == 1 { break }
+                    i.at -= 4
+                    raise(reason(i))
+                }
+                if k != 104 { raise("the server's answer makes no sense") }
+                for n in 0..i.number() {
+                    alloc name := i.name()
+                    alloc line := i.words()
+                    alloc a := told_of(i)
+                    a.name := name
+                    a.line := line
+                    # A name that leads elsewhere would make us write where the
+                    # server wants.
+                    if str_find(name, "/") >= 0 or name == "" { raise("the server gives a name that cannot be one") }
+                    if name != "." and name != ".." { append(out, a) }
+                }
+            }
+        } finally { self._get(4, wire.Out().text(handle), 101) }
+        return out
+    }
+    proc link_of(path) {
+        alloc i := self._get(19, wire.Out().text(path), 104)
+        i.number()
+        return i.name()
+    }
+
+    # --- changes ---
+
+    proc remove(path) { return self._get(13, wire.Out().text(path), 101) }
+    proc remove_dir(path) { return self._get(15, wire.Out().text(path), 101) }
+    proc make_dir(path, mode) { return self._get(14, wire.Out().text(path).number(4).number(mode), 101) }
+    proc rename(from, to) {
+        # in one step and over what is there, where the server can
+        if "posix-rename@openssh.com" in self.can { return self._get(200, wire.Out().text("posix-rename@openssh.com").text(from).text(to), 101) }
+        return self._get(18, wire.Out().text(from).text(to), 101)
+    }
+    # OpenSSH takes these two the other way round than the description, and
+    # everybody else has followed it.
+    proc link(target, path) { return self._get(20, wire.Out().text(target).text(path), 101) }
+    proc hard_link(from, to) {
+        if "hardlink@openssh.com" not in self.can { raise("the server cannot do that") }
+        return self._get(200, wire.Out().text("hardlink@openssh.com").text(from).text(to), 101)
+    }
+    proc set_mode(path, mode) { return self._get(9, wire.Out().text(path).number(4).number(mode), 101) }
+    proc set_times(path, atime, mtime) { return self._get(9, wire.Out().text(path).number(8).number(atime // 1000).number(mtime // 1000), 101) }
+    proc set_owner(path, uid, gid) { return self._get(9, wire.Out().text(path).number(2).number(uid).number(gid), 101) }
+    # {total, used, free, files, files_free}, in bytes
+    proc space(path) {
+        if "statvfs@openssh.com" not in self.can { raise("the server cannot say that") }
+        alloc i := self._get(200, wire.Out().text("statvfs@openssh.com").text(path), 201)
+        i.long()
+        alloc size := i.long()
+        alloc blocks := i.long()
+        alloc free := i.long()
+        alloc ours := i.long()
+        alloc files := i.long()
+        return {total: blocks * size, used: (blocks - free) * size, free: ours * size, files: files, files_free: i.long()}
+    }
+
+    # --- whole files ---
+
+    # The file `path` from the byte `from` on: `put(bytes)` gets one piece after the
+    # other. Answers come in any order, and one may be shorter than what was asked
+    # for.
+    proc fetch(path, from, put) {
+        alloc handle := self._get(3, wire.Out().text(path).number(1).number(0), 102).text()
+        alloc ask_at := from        # where the next question begins
+        alloc write_at := from
+        alloc came := {}            # pieces that wait for one before them
+        alloc end := [-1]           # the size, once it is known
+        alloc bad := [""]
+        alloc open := [0]
+        proc piece(at, count) {
+            open[0] += 1
+            return self.ask(5, wire.Out().text(handle).long(at).number(count), proc(k, i) {
+                open[0] -= 1
+                if k == 103 {
+                    alloc b := i.text()
+                    alloc n := length(b)
+                    if n == 0 or n > count {
+                        bad[0] := "the server's answer makes no sense"
+                        return none
+                    }
+                    came[at] := b
+                    if n < count { piece(at + n, count - n) }
+                    return none
+                }
+                alloc code := i.number()
+                if code == 1 {
+                    if end[0] < 0 or at < end[0] { end[0] := at }
+                    return none
+                }
+                i.at -= 4
+                bad[0] := reason(i)
+                return none
+            })
+        }
+        try {
+            # one question first, then two, four ...: a small file does not need many
+            alloc many := 2
+            loop true {
+                loop end[0] < 0 and bad[0] == "" and open[0] < many {
+                    piece(ask_at, PIECE)
+                    ask_at += PIECE
+                }
+                if open[0] == 0 { break }
+                self.step()
+                loop has_key(came, write_at) {
+                    alloc b := came[write_at]
+                    dict_delete(came, f"{write_at}")
+                    write_at += length(b)
+                    if many < AT_ONCE { many += 1 }
+                    put(b)
+                }
+                if bad[0] != "" { raise(bad[0]) }
+            }
+            if length(dict_keys(came)) > 0 { raise("the file changed while it was read") }
+        } finally {
+            loop open[0] > 0 and not self.over and not self.s.over { self.step() }
+            if not self.over and not self.s.over { self._get(4, wire.Out().text(handle), 101) }
+        }
+        return write_at
+    }
+
+    # What `next()` gives, byte lists until an empty one, into the file `path`. An
+    # older one is replaced, unless `from` says where to go on in it.
+    proc store(next, path, mode, from, told) {
+        alloc flags := from > 0 ? 2 | 8 : 2 | 8 | 16
+        alloc handle := self._get(3, wire.Out().text(path).number(flags).number(4).number(mode), 102).text()
+        alloc at := from
+        alloc open := [0]
+        alloc bad := [""]
+        alloc ended := false
+        try {
+            loop not ended or open[0] > 0 {
+                loop not ended and bad[0] == "" and open[0] < AT_ONCE and not self.ch.full() {
+                    alloc b := next()
+                    if length(b) == 0 {
+                        ended := true
+                        break
+                    }
+                    alloc n := length(b)
+                    open[0] += 1
+                    self.ask(6, wire.Out().text(handle).long(at).text(b), proc(k, i) {
+                        open[0] -= 1
+                        alloc why := k == 101 ? reason(i) : "the server's answer makes no sense"
+                        if why != "" { bad[0] := why } else { told(n) }
+                    })
+                    at += n
+                }
+                if bad[0] != "" { raise(bad[0]) }
+                if open[0] > 0 { self.step() }
+            }
+        } finally {
+            loop open[0] > 0 and not self.over and not self.s.over { self.step() }
+            if not self.over and not self.s.over { self._get(4, wire.Out().text(handle), 101) }
+        }
+        return at
+    }
+
+    proc close() {
+        self.ch.finish()
+        self.ch.close()
+        return none
+    }
+}
+
+# Why the server did not do it, or "" when it did.
+proc reason(i) {
+    alloc code := i.number()
+    if code == 0 { return "" }
+    # The words of the code are clearer than what most servers say, but for
+    # "it did not work", where they may know more.
+    alloc text := i.left() > 0 ? wire.harmless(i.words()) : ""
+    if code == 4 and text != "" and text != "Failure" { return text }
+    return code < length(WHY) ? WHY[code] : text == "" ? f"error {code}" : text
+}
+
+# The facts of a file as the answer has them.
+proc told_of(i) {
+    alloc flags := i.number()
+    alloc a := {size: 0, uid: 0, gid: 0, mode: 0, atime: 0, mtime: 0, kind: "other"}
+    if flags & 1 != 0 { a.size := i.long() }
+    if flags & 2 != 0 {
+        a.uid := i.number()
+        a.gid := i.number()
+    }
+    if flags & 4 != 0 {
+        alloc mode := i.number()
+        a.mode := mode & 0xFFF
+        alloc kind := mode >> 12
+        a.kind := kind == 4 ? "dir" : kind == 8 or kind == 0 ? "file" : kind == 10 ? "link" : "other"
+    }
+    if flags & 8 != 0 {
+        a.atime := i.number() * 1000
+        a.mtime := i.number() * 1000
+    }
+    if flags & 0x80000000 != 0 {
+        for n in 0..i.number() {
+            i.text()
+            i.text()
+        }
+    }
+    return a
+}
