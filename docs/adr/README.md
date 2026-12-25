@@ -24,6 +24,7 @@ replaced it.
 | [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
 | [19](0019-reading-the-screen-aloud.md) | Programs tell a screen reader what the user is at, and the voice is our own | accepted; built |
 | [20](0020-what-the-browser-remembers.md) | What the browser remembers stands in files that running browsers share without a lock | accepted; built |
+| [21](0021-input-methods-in-the-program.md) | Input methods run in the program that is typed into | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
 | [23](0023-a-window-is-a-program.md) | Each window of the browser is a program, and saves its own files | accepted; built |
 

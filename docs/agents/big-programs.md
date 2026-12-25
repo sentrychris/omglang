@@ -319,6 +319,27 @@ What the screen reader speaks with
   hand, before and after: `tests/speech/hear.py`.
 - Suite: `tests/run.sh speech`.
 
+## Input methods: `tools/typing/`
+
+Chinese, Japanese and Korean from the keyboard
+([its README](../../tools/typing/README.md),
+[ADR 21](../adr/0021-input-methods-in-the-program.md)).
+
+- A method knows nothing of windows; `tools/ui/typing.omg` shows what it
+  has, and `tools/browser/compose.omg` stands in for a window in the
+  browser. The window server only says which method is on.
+- `data/*.words` are written by `make_pinyin.omg` and `make_kana.omg` from
+  files that are not here; the top of each says where to get them. Every
+  source has a line in `data/LICENSES.txt`. Nothing under a share-alike
+  licence goes in.
+- A change to how a text is chosen passes the suite as long as the lists
+  hold. Whether it is better is measured by hand:
+  `tests/typing/measure.omg`.
+- Never let a test touch the words of whoever runs it: set
+  `XDG_DATA_HOME`.
+- Suites: `tests/run.sh typing ui`, and `desktop-shell` and `browser` for
+  the script and the page.
+
 ## The first program of OMG OS: `tools/init/`
 
 Process 1 and the `service` command
