@@ -1,0 +1,154 @@
+# tools/os/kernel/memfs.omg
+#
+# Files that are only in memory (raw-mode x86-64): what is in /dev/shm. Programs
+# use it for memory that they share by a name (shm_open, sem_open), and for files
+# that need not outlive a restart.
+#
+# It is a volume like the one on the disk (fs.omg), and most of the code does not
+# know the difference. But a block of it is a page that is taken when something is
+# written there, and given back with the file. Its table of entries is never written
+# anywhere: a change counts as soon as it is made.
+#
+# The volume is in no directory of another one. A path that begins with /dev/shm
+# leads to it before anything else in /dev is looked at.
+
+alloc SHM_BLOCKS_MOST  := 0x100000        # 4 GiB
+alloc SHM_TABLE        := 32              # blocks for entries: 1023 files and directories
+alloc SHM_LEAST_MEMORY := 0x3000          # pages. With less than this, 48 MiB, there is none
+alloc VOL_UP_NONE      := -2              # V_UP of a volume that is in no directory
+
+alloc shm_root         := 0               # its topmost directory, 0 = none
+
+proc shm_init() {
+    if pmm_total_pages < SHM_LEAST_MEMORY {
+        return 0
+    }
+    alloc blocks := pmm_total_pages >> 2
+    if blocks > SHM_BLOCKS_MOST { blocks := SHM_BLOCKS_MOST }
+    alloc pages := shm_store_pages(blocks)
+    alloc store := pmm_alloc_pages(pages)
+    if store == 0 {
+        return 0
+    }
+    __memset(store, 0, pages * PAGE_SIZE)
+    alloc v := fs_new_volume(store, blocks, SHM_TABLE)
+    if v == 0 {
+        pmm_free_range(store, pages)
+        return 0
+    }
+    __poke64(v + V_STORE, store)
+    __poke64(v + V_LAZY, LAZY_NEVER)
+    __poke64(v + V_DATA, 1)                     # block 0 stands for zeros
+    __poke64(v + V_HINT, 1)
+    __memset(__peek64(v + V_ENTS), 0, SHM_TABLE * FS_BLOCK)
+    alloc root := __peek64(v + V_ENTS)
+    __poke32(root + E_KIND, ENT_DIR)
+    __poke64(root + E_MTIME, time_now())
+    __poke32(root + E_MODE, 0x3FF)              # everybody, and only their own files
+    fs_scan(v)
+    fs_names_init(v)
+    cstr_copy_omg(v + V_NAME, "dev/shm", ENT_NAME_MAX + 1)
+    __poke64(v + V_UP, VOL_UP_NONE)
+    fs_enter()
+    alloc k := 1
+    loop k < VOL_MAX and __peek64(fs_vols + k * 8) != 0 { k += 1 }
+    if k == VOL_MAX {
+        fs_close_volume(v)
+        pmm_free_range(store, pages)
+    } else {
+        __poke64(v + V_ID, k << NODE_SHIFT)
+        __poke64(fs_vols + k * 8, v)
+        shm_root := k << NODE_SHIFT
+    }
+    return fs_leave()
+}
+
+# How many bytes of a path, from the first name after the root on, name /dev/shm;
+# 0 when it leads somewhere else.
+proc shm_path(path, n) {
+    if shm_root == 0 or n < 7 {
+        return 0
+    }
+    if __memcmp(path, omg_cstr("dev/"), 4) != 0 {
+        return 0
+    }
+    alloc at := 4
+    loop at < n and __peek8(path + at) == 47 { at += 1 }
+    if n - at < 3 {
+        return 0
+    }
+    if __memcmp(path + at, omg_cstr("shm"), 3) != 0 {
+        return 0
+    }
+    at += 3
+    if at < n and __peek8(path + at) != 47 and __peek8(path + at) != 0 {
+        return 0
+    }
+    return at
+}
+
+# === Its Blocks =============================================================
+#
+# V_STORE is the number of the page (u32) for every block, 0 when it has none.
+
+proc shm_store_pages(blocks) {
+    return (blocks * 4 + PAGE_SIZE - 1) >> 12
+}
+
+# The address of the page with this number.
+proc shm_page(nr) {
+    return phys_to_virt(nr << 12)
+}
+
+# How many more pages could be taken. The last ones are for something else.
+proc shm_pages_left() {
+    return pmm_free_pages - UVM_KEEP_FREE * 2
+}
+
+# A page for a block that was free. Returns 0 when there is none.
+proc shm_take(store, block) {
+    if shm_pages_left() <= 0 {
+        return 0
+    }
+    alloc page := pmm_alloc_page()
+    if page == 0 {
+        return 0
+    }
+    __poke32(store + block * 4, __lsr(virt_to_phys(page), 12))
+    return 1
+}
+
+proc shm_give(store, block) {
+    alloc page := __peek32(store + block * 4)
+    if page != 0 {
+        __poke32(store + block * 4, 0)
+        pmm_free_page(shm_page(page))
+    }
+    return 0
+}
+
+proc shm_read(store, block, n, buf) {
+    alloc i := 0
+    loop i < n {
+        alloc page := __peek32(store + (block + i) * 4)
+        if page == 0 {
+            return 0
+        }
+        __memcpy(buf + i * FS_BLOCK, shm_page(page), FS_BLOCK)
+        i += 1
+    }
+    return 1
+}
+
+proc shm_write(store, block, n, buf) {
+    alloc i := 0
+    loop i < n {
+        alloc page := __peek32(store + (block + i) * 4)
+        if page == 0 {
+            return 0
+        }
+        __memcpy(shm_page(page), buf + i * FS_BLOCK, FS_BLOCK)
+        i += 1
+    }
+    return 1
+}

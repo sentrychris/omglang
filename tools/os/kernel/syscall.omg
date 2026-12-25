@@ -445,7 +445,8 @@ proc stat_put(p, ustat, mode, size, when, disk, ino) {
     __memset(st, 0, 144)
     __poke64(st, disk)
     __poke64(st + 8, ino)
-    __poke64(st + 16, 1)                        # links
+    __poke64(st + 16, 1 + __peek64(p + P_NAMES))
+    __poke64(p + P_NAMES, 0)
     __poke32(st + 24, mode & 0xFFFF)
     __poke32(st + 28, owner_uid(mode >> 16))
     __poke32(st + 32, owner_gid(mode >> 16))
@@ -482,6 +483,7 @@ proc stat_entry(p, idx, ustat) {
         kind := S_IFREG & 0xF000
         if (fs_mode(idx) & MODE_TYPE) != 0 { kind := 0 }      # it says so itself
         if fs_node_kind(idx) == ENT_LINK { kind := S_IFLNK & 0xF000 }
+        __poke64(p + P_NAMES, fs_links(idx) - 1)
         alloc f := of_find(fs_vol_of(idx), idx & NODE_MASK)
         if f != 0 {
             if __peek64(f + OF_CHANGED) != 0 { mtime := time_now() }
@@ -610,6 +612,7 @@ proc sys_fstat(p, fd, ustat) {
     alloc r := 0
     if idx < 0 {
         # Deleted since it was opened.
+        __poke64(p + P_NAMES, -1)
         r := stat_put(p, ustat, S_IFREG | (user_owner(p) << 16), len, time_now(), 1, 0)
     } else {
         r := stat_entry(p, idx, ustat)
@@ -713,7 +716,7 @@ proc dir_read(p, d, ubuf, n) {
             if fs_is_dir(node) == 0 { type := DIRENT_FILE }
             if (fs_mode(node) & MODE_TYPE) == MODE_SOCKET { type := DIRENT_SOCKET }
             if fs_node_kind(node) == ENT_LINK { type := DIRENT_LINK }
-            ino := (node & NODE_MASK) + 1
+            ino := fs_file_of(v, node & NODE_MASK) + 1
             cstr_copy(ent + DIRENT_NAME, fs_name(node), 1024)
         }
         alloc size := dirent_put(p, ubuf + done, n - done, ino, pos + 1, type)
@@ -824,12 +827,22 @@ proc sys_symlink(p, utarget, upath) {
 
 proc sys_rename(p, uold, unew) {
     alloc cwd := dir_keep(p)
-    return rename_between(p, cwd, uold, cwd, unew, 1)
+    return two_names(p, cwd, uold, cwd, unew, NAMES_REPLACE)
 }
 
-# With 0 in `over` there must be nothing by the new name.
-proc rename_between(p, old_dir, uold, new_dir, unew, over) {
-    alloc old := path_get_as(p, uold, 0)
+proc sys_link(p, uold, unew) {
+    alloc cwd := dir_keep(p)
+    return two_names(p, cwd, uold, cwd, unew, NAMES_BOTH)
+}
+
+# What is to happen with the old name and the new one.
+alloc NAMES_NEW        := 0               # rename, and there must be nothing by the new name
+alloc NAMES_REPLACE    := 1               # rename
+alloc NAMES_BOTH       := 2               # the file has both from now on
+alloc NAMES_BOTH_END   := 3               # the same with the file that a link leads to
+
+proc two_names(p, old_dir, uold, new_dir, unew, how) {
+    alloc old := path_get_as(p, uold, how == NAMES_BOTH_END)
     if old < 0 {
         return old
     }
@@ -841,7 +854,12 @@ proc rename_between(p, old_dir, uold, new_dir, unew, over) {
     cstr_copy(saved, old, PATH_MAX)
     alloc r := path_get_as(p, unew, 0)
     if r >= 0 {
-        r := fs_rename_to(old_dir, saved, new_dir, r, over)
+        if how == NAMES_BOTH or how == NAMES_BOTH_END {
+            r := fs_link(old_dir, saved, how == NAMES_BOTH_END, new_dir, r)
+        } else {
+            r := fs_rename_to(old_dir, saved, new_dir, r, how)
+        }
+        if r == 0 - ENOENT and dev_find(saved) > 0 { r := 0 - EXDEV }
     }
     kfree(saved)
     return r
@@ -1350,9 +1368,11 @@ proc sys_ioctl(p, fd, request, uarg) {
         __poke64(d + FD_FLAGS, how)
         return 0
     }
-    if request == 0x541B and (kind == FD_SOCKET or kind == FD_LOCAL or kind == FD_PIPE_READ) {
-        alloc n := 0                            # FIONREAD
-        if kind == FD_PIPE_READ {
+    if request == 0x541B and (kind == FD_DISK or kind == FD_SOCKET or kind == FD_LOCAL or kind == FD_PIPE_READ or kind == FD_PIPE_WRITE) {
+        alloc n := 0                            # FIONREAD: how much there is to read
+        if kind == FD_DISK {
+            n := max2(__peek64(__peek64(d + FD_FILE) + OF_LEN) - __peek64(d + FD_POS), 0)
+        } elif kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
             n := pipe_used(__peek64(d + FD_FILE))
         } else {
             n := sock_waiting(d)
@@ -1731,6 +1751,9 @@ alloc CALLS_TOLD       := 40
 proc call_is_missing(p, nr) {
     if nr < 0 or nr >= 512 or calls_told > CALLS_TOLD {
         return 0
+    }
+    if nr == 334 or nr == 434 or nr == 435 or nr == 437 {
+        return 0                                # C libraries try them and have another way
     }
     alloc flags := hal_irq_save()
     alloc at := calls_missing + (nr >> 6) * 8
