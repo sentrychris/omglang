@@ -38,6 +38,10 @@ if [ -n "$dr_summary" ]; then
 else
     fail "fonts, shapes, symbols and pictures" "$(printf '%s\n' "$dr_out" | tail -n 11)"
 fi
+if command -v gunzip >/dev/null 2>&1; then
+    assert_eq "gunzip reads what tools/lib/deflate.omg packs" "same" \
+        "$(gunzip -c "$DR_W/packed.gz" 2>&1 | cmp - tools/draw/image.omg && echo same)"
+fi
 assert_eq "a picture has the same pixels everywhere" "$DR_PICTURE" "$(printf '%s\n' "$dr_out" | head -n 1)"
 wait $dr_vm
 assert_eq "... and on the VM" "$DR_PICTURE" "$(cat "$DR_W/vm.txt")"
