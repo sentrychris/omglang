@@ -26,8 +26,6 @@ alloc ping_when         := 0               # time stamp counter at the answer
 
 # The message of `len` bytes at p, in the IPv4 packet h.
 proc icmp_input(h, p, len) {
-    alloc src := get_be32(h + 12)
-    alloc dst := get_be32(h + 16)
     if len < 8 or net_sum_end(net_sum(0, p, len)) != 0 {
         ip_rx_bad += 1
         return 0
@@ -36,15 +34,12 @@ proc icmp_input(h, p, len) {
     alloc code := __peek8(p + 1)
     raw_input(IP_ICMP, ip_src, ip_dst, type, h, get_be16(h + 2))
     if type == ICMP_ECHO {
-        if len > LO_ROOM or (len > IP_MTU - IP_HDR and net_is_ours(src) == 0) {
-            return 0
-        }
         mem_copy(net_tx + IP_PAYLOAD, p, len)
         alloc r := net_tx + IP_PAYLOAD
         __poke8(r, ICMP_ECHO_REPLY)
         __poke16(r + 2, 0)
         __poke16(r + 2, net_sum_end(net_sum(0, r, len)))
-        return ip4_send(IP_ICMP, dst, src, len)
+        return ip4_send(IP_ICMP, ip_dst, ip_src, len)
     }
     if type == ICMP_ECHO_REPLY {
         ping_input(IP_ICMP, ip_src, ip_dst, p, len)
@@ -59,7 +54,7 @@ proc icmp_input(h, p, len) {
         return 0
     }
     fail_4(type, code, ip_src, len - 8 - IP_HDR)
-    if type == ICMP_UNREACHABLE and code == 4 {
+    if type == ICMP_UNREACHABLE and code == 4 and (get_be16(ours + 6) & 0x1FFF) == 0 {
         alloc mtu := max2(get_be16(p + 6), 576)
         fail_info := mtu
         addr_set_v4(ip_src, get_be32(ours + 12))
@@ -141,9 +136,29 @@ proc fail_6(type, code, by, left) {
 # Our packet h, of which at least the header and 8 bytes more are there, did not
 # arrive.
 proc ip4_failed(h) {
+    if (get_be16(h + 6) & 0x1FFF) != 0 {
+        return 0                            # only the first piece says whose it was
+    }
     addr_set_v4(ip_src, get_be32(h + 12))
     addr_set_v4(ip_dst, get_be32(h + 16))
     return ip_failed(__peek8(h + 9), ip_src, ip_dst, h + (__peek8(h) & 15) * 4)
+}
+
+# And our packet h of IPv6, of which `left` bytes behind the header are there. `mtu`: how
+# long the next one may be, if that was it, or 0.
+proc ip6_failed(h, left, mtu) {
+    alloc proto := __peek8(h + 6)
+    alloc p := h + IP6_HDR
+    if proto == IP6_FRAGMENT {
+        if left < 16 or (get_be16(p + 2) & 0xFFF8) != 0 {
+            return 0
+        }
+        proto := __peek8(p)
+        p += 8
+        fail_left -= 8
+    }
+    if mtu != 0 { ip_too_big(proto, h + 8, h + 24, p, mtu - IP6_HDR) }
+    return ip_failed(proto, h + 8, h + 24, p)
 }
 
 # The same for both kinds of IP. What was in it is at p, fail_left bytes of it. The
@@ -192,6 +207,25 @@ proc sk_failed(sk, dst, port, p, n) {
     }
     __poke64(sk + UK_ERROR, 0 - fail_no)
     return net_event()
+}
+
+# What a program wanted to send to `dst` is longer than the `mtu` bytes that a packet can
+# have, and must not be split. The call fails with that; here is only the story for those who
+# want it.
+proc sk_too_long(sk, dst, port, mtu) {
+    alloc wants := SKO_SAY_WHY
+    if addr_is_v4(dst) == 0 {
+        wants := SKO_SAY_WHY6
+    } else {
+        port := __peek64(sk + SK_RPORT)     # with IPv4, Linux only knows that of a partner
+    }
+    if (__peek64(sk + SK_OPTIONS) & wants) == 0 {
+        return 0
+    }
+    fail_set(FAIL_LOCAL, 0, 0, addr_any, 0)
+    fail_is(EMSGSIZE, 1)
+    fail_info := mtu
+    return why_put(sk, dst, port, 0, 0)
 }
 
 # Such an entry is like a datagram, from where ours was to go to, with DG_WHY and
@@ -263,21 +297,33 @@ proc icmp_may_complain() {
     return 1
 }
 
-# Tell the sender of packet `h` that nothing takes it: code 2 for the protocol,
-# 3 for the port. The start of the packet goes back with it, as much as makes 576 bytes
-# (RFC 1812, 4.3.2.3).
-proc icmp_send_unreachable(h, dst, code) {
-    if icmp_may_complain() == 0 {
+# Whether the packet is an ICMP message about another one, or of a kind that nobody knows.
+# Nobody complains about those, or two machines could do so for ever (RFC 1122, 3.2.2).
+proc icmp_is_error(h) {
+    if __peek8(h + 9) != IP_ICMP {
+        return 0
+    }
+    alloc type := __peek8(h + (__peek8(h) & 15) * 4)
+    return type != ICMP_ECHO_REPLY and type != ICMP_ECHO and (type < 13 or type > 18)
+}
+
+# Tell the sender of packet `h` what is wrong with it: nothing takes it (code 2 for the
+# protocol, 3 for the port), or the rest of it did not come. The start of the packet goes
+# back with it, as much as makes 576 bytes (RFC 1812, 4.3.2.3).
+proc icmp_complain(h, type, code) {
+    if icmp_is_error(h) or icmp_may_complain() == 0 {
         return 0
     }
     alloc n := min2(get_be16(h + 2), 576 - IP_HDR - 8)
     alloc r := net_tx + IP_PAYLOAD
     __memset(r, 0, 8)
-    __poke8(r, ICMP_UNREACHABLE)
+    __poke8(r, type)
     __poke8(r + 1, code)
     __memcpy(r + 8, h, n)
     __poke16(r + 2, net_sum_end(net_sum(0, r, 8 + n)))
-    return ip4_send(IP_ICMP, get_be32(h + 16), dst, 8 + n)
+    addr_set_v4(ip_src, get_be32(h + 12))
+    addr_set_v4(ip_dst, get_be32(h + 16))
+    return ip4_send(IP_ICMP, ip_dst, ip_src, 8 + n)
 }
 
 # === Sockets for ICMP =======================================================
@@ -381,7 +427,7 @@ proc raw_failed(proto, src, dst, p) {
 proc icmp_send_with(sk, once, addr, data, len) {
     alloc kind := __peek64(sk + SK_KIND)
     alloc proto := __peek64(sk + SK_PROTO)
-    if len < 0 or len > UDP_MAX + UDP_HDR {
+    if len < 0 or len > IP_MOST {
         return NET_EMSGSIZE
     }
     if kind == SK_PING {
@@ -395,7 +441,7 @@ proc icmp_send_with(sk, once, addr, data, len) {
         }
     }
     net_acquire()
-    alloc r := dg_begin(sk, once, addr, len)
+    alloc r := dg_begin(sk, once, addr, 0, len)
     if r < 0 {
         net_release()
         return r
@@ -409,7 +455,7 @@ proc icmp_send_with(sk, once, addr, data, len) {
         __poke16(m + 2, 0)
         __poke16(m + 2, net_sum_end(net_sum(sum, m, len)))
     }
-    r := ip_send_with(dg_hops, dg_tos, proto, dg_src, addr, len)
+    r := ip_send_with(dg_cut, dg_hops, dg_tos, proto, dg_src, addr, len)
     net_release()
     if r == 1 {
         return len

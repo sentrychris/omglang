@@ -158,9 +158,10 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
-| [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, UDP sockets, and packets to the machine itself. No fragments, no multicast |
+| [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, UDP sockets, and packets to the machine itself. No multicast |
 | [`tools/os/kernel/icmp.omg`](kernel/icmp.omg) | ICMP: answers pings, reports closed ports, tells the socket whose packet did not arrive, and the sockets of `ping` and `traceroute` |
 | [`tools/os/kernel/ip6.omg`](kernel/ip6.omg) | IPv6 and ICMPv6 |
+| [`tools/os/kernel/frag.omg`](kernel/frag.omg) | Packets that arrive in pieces, IPv4 and IPv6 |
 | [`tools/os/kernel/nd.omg`](kernel/nd.omg) | How the machine finds its way in an IPv6 network by itself: its own addresses, routers, neighbours, and the groups it is in |
 | [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission after a timeout, and the defences against forged packets of RFC 5961 |
 | [`tools/os/kernel/tcp_loss.omg`](kernel/tcp_loss.omg) | What TCP has lost and how fast it may send: selective acknowledgements, loss detection by time (RACK), a probe for the last segments of a row, and the rate after a loss. NewReno for an other side without selective acknowledgements |
@@ -224,7 +225,9 @@ Programs use the network through Linux's socket calls ([Programs](#programs)), s
 
 Inside the kernel an address is 16 bytes of memory, and an IPv4 address is one that starts with `::ffff:`, as programs see it on a socket for both. So UDP, TCP and names have one path for both kinds, and only `ip_send` and what is below it tell them apart.
 
-Not there yet: fragments (they are dropped and counted), multicast for programs, DHCPv6, redirects from routers, and time stamps in TCP.
+A datagram can be longer than a packet on the line. It is split then, and put together at the other end, up to 65,507 bytes for UDP. A program can forbid it, with `IP_MTU_DISCOVER`, `IPV6_MTU_DISCOVER` and `IPV6_DONTFRAG`. Pieces of up to 64 packets can wait for the rest at once, in at most 1 MiB, for 30 seconds or with IPv6 for 60. Packets whose pieces overlap are dropped.
+
+Not there yet: multicast for programs, DHCPv6, redirects from routers, and time stamps in TCP.
 
 The address comes from DHCP, or from the text file `/etc/network`:
 

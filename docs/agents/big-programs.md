@@ -368,7 +368,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
 `fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`,
-`net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`,
+`net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
@@ -444,6 +444,7 @@ The network is `random.omg`, `pci.omg`, `e1000.omg`, `net.omg` (the task that
 does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
 `icmp.omg` (ICMP, and who is told that a packet did not arrive),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours, groups),
+`frag.omg` (packets that arrive in pieces, of both kinds),
 `tcp.omg`, `tcp_loss.omg` (what is lost, and how fast to send), `dns.omg`,
 `dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP);
 `syssock.omg`, `sockmsg.omg` and `sockopt.omg` give it to programs. An address is 16 bytes in memory, passed as
@@ -451,7 +452,8 @@ a pointer, and an IPv4 address starts with `::ffff:` (`addr_v4`,
 `addr_set_v4`); only ARP, DHCP and the settings have IPv4 addresses as numbers.
 All of it runs under `net_lock`, and nothing sleeps while it holds that. TLS stays in programs:
 `tools/os/programs/fetch.omg` uses `tools/browser/net.omg`. In
-`tests/run.sh os-net` an OMG program is the other end of the network cable,
+`tests/run.sh os-net` an OMG program is the other end of the network cable
+(`peer_frag linux` can be that for a real Linux too, to see whether its checks are right),
 and `tests/os-net/usys.omg` makes the same socket calls on Linux and on
 OMG-OS, whose answers must be the same. `usys 6` does that with IPv6. A Linux in
 a container often has none, so what Linux 6.8 answers is in
@@ -459,8 +461,8 @@ a container often has none, so what Linux 6.8 answers is in
 `ulimit -n 64`. `umsg.omg` does the same for messages and options, `uicmp.omg`
 for `ping`, `traceroute` and lost packets, `urights.omg` for open files that go through
 local sockets, `upackets.omg` for the kinds of those that keep messages apart, `unet.omg` for
-questions about the cards and the tables in `/proc/net`, and `uroute.omg` for the
-questions of `ip` and `getifaddrs`; what Linux 6.8 says to them is in the `.expected` files.
+questions about the cards and the tables in `/proc/net`, `uroute.omg` for the
+questions of `ip` and `getifaddrs`, and `ulong.omg` for datagrams that are longer than a packet; what Linux 6.8 says to them is in the `.expected` files.
 
 The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
 there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same
