@@ -530,7 +530,7 @@ check undefined names and static-module exports/arities without running.
 
 ## The standard library (`std/`)
 
-OMG ships a **16-module, zero-dependency standard library** written in
+OMG ships a **17-module, zero-dependency standard library** written in
 pure OMG under [`std/`](../std/). Import any module with
 `import "std/<name>" as <alias>` (the `.omg` extension is optional):
 
@@ -552,6 +552,7 @@ pure OMG under [`std/`](../std/). Import any module with
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make`, `from_list`, `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, `[[arrays]]`, dotted keys, multiline strings, radix ints) |
+| `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run other programs, feed them, and keep what they print ([Starting programs](#starting-programs)) |
 
 See [`examples/stdlib_tour.omg`](../examples/stdlib_tour.omg) for a
 pipeline combining `toml`, `cli`, `regex`, `set`, `heap`, `url`,
@@ -609,7 +610,8 @@ Windows it only checks that the file exists)
 sent), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`),
 `tcp_nonblocking(h, on)` (accept and read then return `false` rather
 than wait), `tcp_poll(reads, writes, timeout_ms)` (waits for any of
-several sockets; returns `[readable, writable]`).
+several sockets, pipes and files; returns `[readable, writable]`). The
+host `"unix:<path>"` is a socket that is a file on this machine.
 [09-http-server.md](09-http-server.md) has the details, and a web
 server built on them.
 
@@ -638,6 +640,8 @@ Ctrl-C or SIGTERM; from the first call on they are counted instead of
 ending it),
 `subprocess(argv_list)` (run a child, return its exit code; a program
 that cannot be started raises a catchable `ValueError`),
+`process_start(argv, options)`, `process_wait(process, timeout_ms)`,
+`process_stop(process, force)` (see [Starting programs](#starting-programs)),
 `exit(code)`, `getpid()`, `env_get(name)` (environment variable string or `none`),
 `executable_path()` (absolute path of the
 native OMG executable running the program, or `false` when there is
@@ -652,6 +656,69 @@ every value it handles) ask millions of times a second.
 
 `call_builtin(name, args_list)` — dispatches to another builtin. Used by
 the OMG-in-OMG interpreter; rarely useful in user code.
+
+## Starting programs
+
+`subprocess(["git", "status"])` runs a program that shares the screen
+and the keyboard, waits for it, and returns its exit code. To have what
+it prints, use `std/process`:
+
+```omg
+;;;omg
+import "std/process" as process
+
+alloc r := process.run(["git", "status", "--short"], {})
+if r.code == 0 { emit r.stdout } else { emit "git says: " + r.stderr }
+
+# ls | wc -l
+emit process.pipeline([["ls"], ["wc", "-l"]], {}).stdout
+
+# Feed it, and do not wait longer than two seconds.
+alloc sorted := process.run(["sort"], {input: "pear\napple\n", timeout_ms: 2000})
+if not sorted.timed_out { emit sorted.stdout }
+```
+
+No shell is involved: the first word is the program and every other one
+is an argument, exactly as it stands. Below the module are three
+builtins, for a program that goes on while the other one runs:
+
+```omg
+;;;omg
+alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe", env: {LC_ALL: "C"}})
+tcp_write(p.stdin, "pear\napple\n")
+tcp_close(p.stdin)                                # the end of its input
+emit bytes_to_string(tcp_read(p.stdout, 1000))
+tcp_close(p.stdout)
+emit process_wait(p.process, -1)
+```
+
+The options of `process_start`, all of them optional:
+
+| Option | What it can be |
+| ------ | -------------- |
+| `stdin` | `"pipe"`, `"null"` (nothing to read), `"<path"`, or a handle |
+| `stdout`, `stderr` | `"pipe"`, `"null"` (thrown away), `">path"`, `">>path"` (added to the end), or a handle; for `stderr` also `"stdout"`, to go where the output goes |
+| `dir` | the directory to start in |
+| `env` | a dict of changes to the environment it inherits; `none` as a value takes a name away |
+
+A stream that is not named is the one your program has. A handle is one
+from `file_open`, the pipe of another program or a connection; give the
+`stdout` of one program as the `stdin` of the next, then close it, and
+the two talk to each other directly. The result is a dict: `process` for
+the two other builtins, `pid`, and in `stdin`, `stdout` and `stderr`
+your ends of the pipes, or `none`. They are read, written, waited for
+and closed with `tcp_read`, `tcp_write`, `tcp_poll` and `tcp_close`.
+
+`process_wait(process, timeout_ms)` gives the exit code once the program
+has ended, or `none` when the time is up first; `0` only looks, and a
+negative time waits for ever. A program ended by a signal has 128 and
+the signal's number. `process_stop(process, false)` asks a program to
+end, `true` makes it, and it still has to be waited for. On Windows both
+end it at once.
+
+A pipe holds only so much. A program that writes a lot to one pipe while
+nobody empties the other waits for ever, so when both are in use wait
+for either with `tcp_poll`, or leave it to `std/process`.
 
 ## CLI args
 

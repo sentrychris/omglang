@@ -74,7 +74,7 @@ main()
 ## Standard library and helpers
 
 OMG has no methods on built-in strings or lists (`list_join` and
-`str_find` are built in), so reach for the **16-module pure-OMG
+`str_find` are built in), so reach for the **17-module pure-OMG
 standard library** first (`import "std/<name>" as <alias>`, `.omg`
 optional):
 
@@ -82,6 +82,7 @@ optional):
   `std/heap`
 - Math, paths, testing, CLI: `std/math`, `std/path`, `std/test`,
   `std/cli`
+- Other programs: `std/process`
 - Data formats & crypto: `std/json`, `std/toml`, `std/csv`, `std/url`,
   `std/regex`, `std/bytes`, `std/crypto`
 

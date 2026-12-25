@@ -1091,6 +1091,292 @@ proc bi_subprocess(t, v) {
     return code
 }
 
+# --- programs with streams of their own ---------------------------------------------
+#
+# What process_start is told about the three streams of the child: three
+# records of IO_SIZE bytes. [0] an IO_ number [IO_VALUE] the path or the
+# descriptor that goes with it; the system layer fills in [IO_CHILD] the
+# end that the child gets and [IO_OURS] the end of a pipe that this
+# program keeps, -1 when there is none.
+
+alloc IO_SIZE := 32
+alloc IO_VALUE := 8
+alloc IO_CHILD := 16
+alloc IO_OURS := 24
+
+alloc IO_SHARE := 0            # the stream this program has itself
+alloc IO_PIPE := 1
+alloc IO_NULL := 2
+alloc IO_READ := 3             # these three open a path
+alloc IO_WRITE := 4
+alloc IO_APPEND := 5
+alloc IO_FD := 6               # another handle of this program
+alloc IO_STDOUT := 7           # for errors: where the output goes
+
+# What os_process_start was doing when it failed: 0 starting the
+# program, 1 to 3 opening that stream, 4 entering the directory.
+alloc rt_start_stage := 0
+alloc rt_start_pid := 0
+
+# Handle PROC_BASE + 1 + i is entry i of 8 bytes: the system's process
+# + 1, or 0 when free.
+alloc rt_procs := 0
+alloc PROCS_MAX := 1024
+alloc PROC_BASE := 131072
+
+# Entry i of a stream's option: `name` is stdin, stdout or stderr.
+proc rt_io_option(rec, i, name, t, v) {
+    if t == T_NONE {
+        return 0
+    }
+    if t == T_INT {
+        alloc wrong := H_READ
+        if i == 0 {
+            wrong := H_WRITE
+        }
+        __poke64(rec + IO_VALUE, rt_stream(v, wrong, "process_start"))
+        __poke64(rec, IO_FD)
+        return 0
+    }
+    if t != T_STR {
+        return rt_type_error("process_start: a stream is a string, a handle or none")
+    }
+    if rt_str_eq(v, "pipe") {
+        __poke64(rec, IO_PIPE)
+        return 0
+    }
+    if rt_str_eq(v, "null") {
+        __poke64(rec, IO_NULL)
+        return 0
+    }
+    if i == 2 and rt_str_eq(v, "stdout") {
+        __poke64(rec, IO_STDOUT)
+        return 0
+    }
+    # A sign and a path: "<path", ">path" and ">>path", as in a shell.
+    alloc p := v + S_DATA
+    alloc n := __peek64(v + S_BYTES)
+    alloc at := 0
+    alloc kind := 0
+    if i == 0 and __peek8(p) == 60 {
+        kind := IO_READ
+        at := 1
+    } elif i > 0 and __peek8(p) == 62 {
+        kind := IO_WRITE
+        at := 1
+        if __peek8(p + 1) == 62 {
+            kind := IO_APPEND
+            at := 2
+        }
+    }
+    loop __peek8(p + at) == 32 {
+        at := at + 1
+    }
+    if kind == 0 or at >= n {
+        return rt_throw3("ValueError", "process_start: ", T_STR, name, " can be \"pipe\", \"null\", a path after < or >, a handle or none")
+    }
+    alloc path := rt_str_from(p + at, n - at)
+    __poke64(rec, kind)
+    __poke64(rec + IO_VALUE, rt_resolve(path))
+    rt_drop(T_STR, path)
+    return 0
+}
+
+proc rt_env_check(env) {
+    alloc e := __peek64(env + D_ENTRIES)
+    alloc end := e + __peek64(env + D_USED) * 32
+    loop e < end {
+        alloc name := __peek64(e)
+        alloc t := __peek64(e + 24)
+        if name != 0 {
+            if t != T_STR and t != T_NONE {
+                return rt_type_error("process_start: the values of env are strings or none")
+            }
+            alloc n := __peek64(name + S_BYTES)
+            alloc bad := n == 0 or rt_str_has_nul(name)
+            alloc i := 0
+            loop i < n {
+                if __peek8(name + S_DATA + i) == 61 {
+                    bad := 1
+                }
+                i := i + 1
+            }
+            if bad or (t == T_STR and rt_str_has_nul(__peek64(e + 16))) {
+                return rt_value_error("process_start: env has a name or a value that cannot be")
+            }
+        }
+        e := e + 32
+    }
+    return 0
+}
+
+# process_start(argv, options): start a program and go on. Returns a
+# dict: `process` for process_wait and process_stop, `pid`, and under
+# `stdin`, `stdout` and `stderr` our ends of the pipes, or none.
+proc bi_process_start(lt, l, ot, opts) {
+    if ot != T_DICT {
+        return rt_type_error("process_start() expects (argv: [str], options: dict)")
+    }
+    alloc argv := rt_argv(lt, l, "process_start()")
+    alloc io := rt_alloc(IO_SIZE * 3)
+    alloc dir := 0
+    alloc env := 0
+    alloc i := 0
+    loop i < 3 {
+        __poke64(io + i * IO_SIZE, IO_SHARE)
+        __poke64(io + i * IO_SIZE + IO_CHILD, -1)
+        __poke64(io + i * IO_SIZE + IO_OURS, -1)
+        i := i + 1
+    }
+    alloc e := __peek64(opts + D_ENTRIES)
+    alloc end := e + __peek64(opts + D_USED) * 32
+    loop e < end {
+        alloc key := __peek64(e)
+        alloc v := __peek64(e + 16)
+        alloc t := __peek64(e + 24)
+        if key == 0 {
+            # a deleted entry
+        } elif rt_str_eq(key, "stdin") {
+            rt_io_option(io, 0, key, t, v)
+        } elif rt_str_eq(key, "stdout") {
+            rt_io_option(io + IO_SIZE, 1, key, t, v)
+        } elif rt_str_eq(key, "stderr") {
+            rt_io_option(io + IO_SIZE * 2, 2, key, t, v)
+        } elif rt_str_eq(key, "dir") {
+            if t != T_STR and t != T_NONE {
+                return rt_type_error("process_start: dir is a string or none")
+            }
+            if t == T_STR {
+                dir := rt_resolve(v)
+            }
+        } elif rt_str_eq(key, "env") {
+            if t != T_DICT and t != T_NONE {
+                return rt_type_error("process_start: env is a dict or none")
+            }
+            if t == T_DICT {
+                rt_env_check(v)
+                env := v
+            }
+        } else {
+            return rt_throw2("ValueError", "process_start: there is no option ", T_STR, key)
+        }
+        e := e + 32
+    }
+    if rt_procs == 0 {
+        rt_procs := rt_alloc(PROCS_MAX * 8)
+        __memset(rt_procs, 0, PROCS_MAX * 8)
+    }
+    alloc h := 0
+    loop h < PROCS_MAX and __peek64(rt_procs + h * 8) != 0 {
+        h := h + 1
+    }
+    if h == PROCS_MAX {
+        return rt_value_error("process_start: too many processes that nobody waited for")
+    }
+    rt_out_flush()
+    rt_start_stage := 0
+    alloc p := os_process_start(l, argv, io, dir, env)
+    if p < 0 {
+        alloc what := "process_start: cannot start"
+        alloc name := __peek64(__peek64(l + L_ITEMS))
+        if rt_start_stage == 4 {
+            what := "process_start: cannot enter"
+            name := dir
+        } elif rt_start_stage > 0 {
+            alloc rec := io + (rt_start_stage - 1) * IO_SIZE
+            what := "process_start: cannot open"
+            name := 0
+            if __peek64(rec) >= IO_READ and __peek64(rec) <= IO_APPEND {
+                name := __peek64(rec + IO_VALUE)
+            }
+        }
+        return rt_os_error(what, name, 0 - p)
+    }
+    __poke64(rt_procs + h * 8, p + 1)
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "process", T_INT, PROC_BASE + h + 1)
+    rt_dict_put(d, "pid", T_INT, rt_start_pid)
+    i := 0
+    loop i < 3 {
+        alloc rec := io + i * IO_SIZE
+        alloc name := "stdin"
+        alloc kind := H_WRITE
+        if i > 0 {
+            name := "stdout"
+            kind := H_READ
+        }
+        if i == 2 {
+            name := "stderr"
+        }
+        if __peek64(rec + IO_OURS) >= 0 {
+            rt_dict_put(d, name, T_INT, rt_sock_new(__peek64(rec + IO_OURS), kind))
+        } else {
+            rt_dict_put(d, name, T_NONE, 0)
+        }
+        if __peek64(rec) >= IO_READ and __peek64(rec) <= IO_APPEND {
+            rt_drop(T_STR, __peek64(rec + IO_VALUE))
+        }
+        i := i + 1
+    }
+    if dir != 0 {
+        rt_drop(T_STR, dir)
+    }
+    rt_free(io, IO_SIZE * 3)
+    rt_free(argv, 8 * (__peek64(l + L_LEN) + 1))
+    rt_tag := T_DICT
+    return d
+}
+
+# The entry of a process that has not been waited for.
+proc rt_proc_entry(h, what) {
+    h := h - PROC_BASE
+    if rt_procs == 0 or h < 1 or h > PROCS_MAX or __peek64(rt_procs + (h - 1) * 8) == 0 {
+        return rt_throw("ValueError", rt_str_concat(what, ": no such process, or its exit code was already given"))
+    }
+    return rt_procs + (h - 1) * 8
+}
+
+# process_wait(p, timeout_ms): the exit code of a process once it has
+# ended, as subprocess gives it, or none when it is still running after
+# that time. A negative timeout waits without limit; 0 only looks.
+proc bi_process_wait(pt, h, tt, timeout) {
+    if pt != T_INT or tt != T_INT {
+        return rt_type_error("process_wait() expects (process: int, timeout_ms: int)")
+    }
+    alloc e := rt_proc_entry(h, "process_wait")
+    rt_out_flush()
+    alloc cell := rt_alloc(16)
+    alloc r := os_process_wait(__peek64(e) - 1, timeout, cell)
+    alloc code := __peek64(cell)
+    rt_free(cell, 16)
+    if r == 0 {
+        rt_tag := T_NONE
+        return 0
+    }
+    os_process_forget(__peek64(e) - 1)
+    __poke64(e, 0)
+    if r < 0 {
+        return rt_os_error("process_wait", 0, 0 - r)
+    }
+    rt_tag := T_INT
+    return code
+}
+
+# process_stop(p, force): ask a process to end, or with a true `force`
+# end it. It still has to be waited for.
+proc bi_process_stop(pt, h, ft, force) {
+    if pt != T_INT {
+        return rt_type_error("process_stop() expects (process: int, force: bool)")
+    }
+    alloc e := rt_proc_entry(h, "process_stop")
+    alloc r := os_process_stop(__peek64(e) - 1, rt_truthy(ft, force))
+    if r < 0 {
+        return rt_os_error("process_stop", 0, 0 - r)
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
 # --- paths and files -----------------------------------------------------------------
 
 # Raise ValueError "<what> '<name>': <the system's words> (os error N)".
@@ -1702,10 +1988,12 @@ proc bi_pty_resize(t, fd, rt, rows, ct, cols) {
     return 0
 }
 
-# --- TCP ---------------------------------------------------------------------------------
+# --- sockets and pipes ------------------------------------------------------------
 #
-# Handle h (1 and up) is entry h - 1 of 16 bytes: the system's socket
-# + 1 (0 when free) and 1 for a listener, 0 for a connection.
+# Handle SOCK_BASE + 1 + i is entry i of 16 bytes: the system's
+# descriptor + 1 (0 when free) and what it is, an H_ number. The
+# handles of files start at 1, so that a handle says which it is, and
+# tcp_poll, tcp_read and tcp_write take both.
 #
 # A socket starts out blocking: a call on it waits until it can be
 # done. tcp_nonblocking(h, true) changes that for one socket. From
@@ -1716,8 +2004,16 @@ proc bi_pty_resize(t, fd, rt, rows, ct, cols) {
 
 alloc rt_socks := 0
 alloc SOCKS_MAX := 4096
+alloc SOCK_BASE := 65536
 
-proc rt_sock_new(sock, listener) {
+alloc H_CONN := 0
+alloc H_LISTENER := 1
+alloc H_READ := 2              # a pipe that this program reads
+alloc H_WRITE := 3             # a pipe that this program writes
+alloc H_FILE := 4
+alloc H_NOWAIT := 16           # added to a pipe's kind by tcp_nonblocking
+
+proc rt_sock_new(sock, kind) {
     if rt_socks == 0 {
         rt_socks := rt_alloc(SOCKS_MAX * 16)
         __memset(rt_socks, 0, SOCKS_MAX * 16)
@@ -1727,20 +2023,59 @@ proc rt_sock_new(sock, listener) {
         h := h + 1
     }
     if h == SOCKS_MAX {
-        os_tcp_close(sock)
+        if kind > H_LISTENER {
+            os_pipe_close(sock)
+        } else {
+            os_tcp_close(sock)
+        }
         return rt_value_error("too many open sockets")
     }
     __poke64(rt_socks + h * 16, sock + 1)
-    __poke64(rt_socks + h * 16 + 8, listener)
-    return h + 1
+    __poke64(rt_socks + h * 16 + 8, kind)
+    return SOCK_BASE + h + 1
 }
 
-# The entry of an open handle of either kind, or 0.
+# The entry of an open socket or pipe, or 0.
 proc rt_sock_find(h) {
+    h := h - SOCK_BASE
     if rt_socks == 0 or h < 1 or h > SOCKS_MAX or __peek64(rt_socks + (h - 1) * 16) == 0 {
         return 0
     }
     return rt_socks + (h - 1) * 16
+}
+
+# The system's descriptor of handle h, a socket, a pipe or a file, or
+# -1. What it is goes to rt_stream_kind.
+alloc rt_stream_kind := 0
+
+proc rt_stream_find(h) {
+    alloc e := rt_sock_find(h)
+    if e != 0 {
+        rt_stream_kind := __peek64(e + 8)
+        return __peek64(e) - 1
+    }
+    if rt_files == 0 or h < 1 or h > FILES_MAX {
+        return -1
+    }
+    rt_stream_kind := H_FILE
+    return __peek64(rt_files + (h - 1) * 16) - 1
+}
+
+# The same for a handle that bytes have to go through. `wrong` is the
+# kind of pipe that cannot do what the builtin `what` is for.
+proc rt_stream(h, wrong, what) {
+    alloc fd := rt_stream_find(h)
+    if fd == -1 {
+        return rt_throw("ValueError", rt_str_concat(what, ": invalid tcp handle"))
+    }
+    alloc kind := rt_stream_kind & 15
+    if kind == H_LISTENER {
+        return rt_throw("ValueError", rt_str_concat(what, ": handle is a listener, not a stream"))
+    }
+    if kind == wrong {
+        return rt_throw("ValueError", rt_str_concat(what, ": the pipe goes the other way"))
+    }
+    return fd
 }
 
 # The entry of a handle that must be a listener (1) or a connection
@@ -1751,6 +2086,9 @@ proc rt_sock_entry(h, listener, what) {
         return rt_throw("ValueError", rt_str_concat(what, ": invalid tcp handle"))
     }
     if __peek64(e + 8) != listener {
+        if __peek64(e + 8) > H_LISTENER {
+            return rt_throw("ValueError", rt_str_concat(what, ": handle is a pipe, not a socket"))
+        }
         if listener {
             return rt_throw("ValueError", rt_str_concat(what, ": handle is a stream, not a listener"))
         }
@@ -1771,12 +2109,35 @@ proc rt_port_check(port, what) {
     return 0
 }
 
+# The path in a host of the form "unix:<path>", resolved and owned, or 0
+# for any other host. The port of such a socket means nothing.
+proc rt_unix_path(host, what) {
+    alloc n := __peek64(host + S_BYTES)
+    if n < 5 or __memcmp(host + S_DATA, "unix:" + S_DATA, 5) != 0 {
+        return 0
+    }
+    alloc path := rt_str_from(host + S_DATA + 5, n - 5)
+    alloc full := rt_resolve(path)
+    if n == 5 or rt_str_has_nul(path) or __peek64(full + S_BYTES) > 107 {
+        return rt_throw("ValueError", rt_str_concat(what, ": the path of a socket has 1 to 107 bytes"))
+    }
+    rt_drop(T_STR, path)
+    return full
+}
+
 proc bi_tcp_listen(ht, host, pt, port) {
     if ht != T_STR or pt != T_INT {
         return rt_type_error("tcp_listen() expects (host: str, port: int)")
     }
     rt_port_check(port, "tcp_listen")
-    alloc s := os_tcp_listen(host, port)
+    alloc path := rt_unix_path(host, "tcp_listen")
+    alloc s := 0
+    if path != 0 {
+        s := os_unix_listen(path)
+        rt_drop(T_STR, path)
+    } else {
+        s := os_tcp_listen(host, port)
+    }
     if s < 0 {
         return rt_os_error("tcp_listen: cannot bind", host, 0 - s)
     }
@@ -1809,7 +2170,14 @@ proc bi_tcp_connect(ht, host, pt, port) {
         return rt_type_error("tcp_connect() expects (host: str, port: int)")
     }
     rt_port_check(port, "tcp_connect")
-    alloc s := os_tcp_connect(host, port)
+    alloc path := rt_unix_path(host, "tcp_connect")
+    alloc s := 0
+    if path != 0 {
+        s := os_unix_connect(path)
+        rt_drop(T_STR, path)
+    } else {
+        s := os_tcp_connect(host, port)
+    }
     if s < 0 {
         return rt_os_error("tcp_connect: cannot connect to", host, 0 - s)
     }
@@ -1817,9 +2185,35 @@ proc bi_tcp_connect(ht, host, pt, port) {
     return rt_sock_new(s, 0)
 }
 
-# tcp_read(h, max): up to max bytes as a list; an empty list once the
-# other side has closed; false when the socket is non-blocking and
-# nothing has arrived yet.
+# Bytes out of and into any handle that rt_stream gave, as os_tcp_read
+# and os_tcp_write do it for a socket.
+proc rt_stream_read(fd, kind, p, n) {
+    if kind == H_CONN {
+        return os_tcp_read(fd, p, n)
+    }
+    if kind == H_FILE {
+        return os_read(fd, p, n)
+    }
+    return os_pipe_read(fd, p, n, kind & H_NOWAIT)
+}
+
+proc rt_stream_write(fd, kind, p, n) {
+    if kind == H_CONN {
+        return os_tcp_write(fd, p, n)
+    }
+    if kind == H_FILE {
+        alloc r := os_write_all(fd, p, n)
+        if r < 0 {
+            return r
+        }
+        return n
+    }
+    return os_pipe_write(fd, p, n, kind & H_NOWAIT)
+}
+
+# tcp_read(h, max): up to max bytes as a list, as soon as there are
+# any; an empty list once the other side has closed; false when the
+# handle is non-blocking and nothing has arrived yet.
 proc bi_tcp_read(t, h, mt, max) {
     if t != T_INT or mt != T_INT {
         return rt_type_error("tcp_read() expects (handle: int, max_bytes: int)")
@@ -1827,10 +2221,11 @@ proc bi_tcp_read(t, h, mt, max) {
     if max < 0 {
         return rt_value_error("tcp_read: max_bytes must be non-negative")
     }
-    alloc e := rt_sock_entry(h, 0, "tcp_read")
+    alloc fd := rt_stream(h, H_WRITE, "tcp_read")
+    alloc kind := rt_stream_kind
     alloc b := rt_buf_new()
     rt_buf_reserve(b, max + 1)
-    alloc got := os_tcp_read(__peek64(e) - 1, __peek64(b), max)
+    alloc got := rt_stream_read(fd, kind, __peek64(b), max)
     if got < 0 {
         rt_free(__peek64(b), __peek64(b + 16))
         rt_free(b, 24)
@@ -1853,20 +2248,21 @@ proc rt_tcp_write(t, h, dt, data, off) {
     if t != T_INT or (dt != T_STR and dt != T_LIST and dt != T_BYTES) {
         return rt_type_error("tcp_write() expects (handle: int, data: str | [int])")
     }
-    alloc e := rt_sock_entry(h, 0, "tcp_write")
+    alloc fd := rt_stream(h, H_READ, "tcp_write")
+    alloc kind := rt_stream_kind
     alloc r := 0
     if dt == T_STR {
         alloc total := __peek64(data + S_BYTES)
         if off < 0 or off > total {
             return rt_value_error("tcp_write: offset is outside the data")
         }
-        r := os_tcp_write(__peek64(e) - 1, data + S_DATA + off, total - off)
+        r := rt_stream_write(fd, kind, data + S_DATA + off, total - off)
     } elif dt == T_BYTES {
         alloc total := __peek64(data + L_LEN)
         if off < 0 or off > total {
             return rt_value_error("tcp_write: offset is outside the data")
         }
-        r := os_tcp_write(__peek64(e) - 1, __peek64(data + L_ITEMS) + off, total - off)
+        r := rt_stream_write(fd, kind, __peek64(data + L_ITEMS) + off, total - off)
     } else {
         alloc n := __peek64(data + L_LEN)
         if off < 0 or off > n {
@@ -1885,7 +2281,7 @@ proc rt_tcp_write(t, h, dt, data, off) {
             __poke8(buf + i - off, b)
             i := i + 1
         }
-        r := os_tcp_write(__peek64(e) - 1, buf, n - off)
+        r := rt_stream_write(fd, kind, buf, n - off)
         rt_free(buf, size)
     }
     if r < 0 {
@@ -1914,14 +2310,18 @@ proc bi_tcp_close(t, h) {
     if e == 0 {
         return rt_value_error("invalid tcp handle")
     }
-    os_tcp_close(__peek64(e) - 1)
+    if __peek64(e + 8) > H_LISTENER {
+        os_pipe_close(__peek64(e) - 1)
+    } else {
+        os_tcp_close(__peek64(e) - 1)
+    }
     __poke64(e, 0)
     rt_tag := T_NONE
     return 0
 }
 
-# tcp_nonblocking(h, on): choose whether calls on this socket (a
-# listener or a connection) wait.
+# tcp_nonblocking(h, on): choose whether calls on this socket or pipe
+# wait.
 proc bi_tcp_nonblocking(t, h, ot, on) {
     if t != T_INT {
         return rt_type_error("tcp_nonblocking() expects (handle: int, on: bool)")
@@ -1930,7 +2330,15 @@ proc bi_tcp_nonblocking(t, h, ot, on) {
     if e == 0 {
         return rt_value_error("tcp_nonblocking: invalid tcp handle")
     }
-    alloc r := os_tcp_nonblocking(__peek64(e) - 1, rt_truthy(ot, on))
+    on := rt_truthy(ot, on)
+    alloc kind := __peek64(e + 8) & 15
+    alloc r := 0
+    if kind > H_LISTENER {
+        r := os_pipe_nonblocking(__peek64(e) - 1, on, kind == H_READ)
+        __poke64(e + 8, kind + on * H_NOWAIT)
+    } else {
+        r := os_tcp_nonblocking(__peek64(e) - 1, on)
+    }
     if r < 0 {
         return rt_os_error("tcp_nonblocking", 0, 0 - r)
     }
@@ -2014,10 +2422,10 @@ proc rt_peer_v6(p, port) {
     return rt_buf_finish(b)
 }
 
-# tcp_poll(reads, writes, timeout_ms): wait until one of the sockets in
+# tcp_poll(reads, writes, timeout_ms): wait until one of the handles in
 # `reads` has something to take (data, the end of the stream, or for a
 # listener a connection), or one in `writes` has room to send, or the
-# time is up. A negative timeout waits without limit; 0 only looks.
+# time is up. They can be sockets, pipes and open files. A negative timeout waits without limit; 0 only looks.
 # Returns [readable, writable]: the handles that are ready, in the
 # order they were given. A socket in trouble is reported as ready, so
 # that the read or write that follows finds out. Returns early, with
@@ -2038,19 +2446,19 @@ proc bi_tcp_poll(rt, reads, wt, writes, tt, timeout) {
         if i >= nr {
             it := __peek64(writes + L_ITEMS) + (i - nr) * 16
         }
-        alloc e := 0
+        alloc fd := -1
         if __peek64(it + 8) == T_INT {
-            e := rt_sock_find(__peek64(it))
+            fd := rt_stream_find(__peek64(it))
         }
-        if e == 0 {
+        if fd == -1 {
             rt_free(arr, size)
             return rt_value_error("tcp_poll: invalid tcp handle")
         }
-        if i < nr {
-            os_poll_set(arr, i, __peek64(e) - 1, 1)
-        } else {
-            os_poll_set(arr, i, __peek64(e) - 1, 2)
+        alloc want := 1
+        if i >= nr {
+            want := 2
         }
+        os_poll_set(arr, i, fd, want, rt_stream_kind <= H_LISTENER)
         i := i + 1
     }
     rt_out_flush()
@@ -3602,6 +4010,9 @@ proc rt_bi_init() {
     rt_bi_add("sleep_ms", bi_sleep_ms, 1)
     rt_bi_add("fork", bi_fork, 0)
     rt_bi_add("subprocess", bi_subprocess, 1)
+    rt_bi_add("process_start", bi_process_start, 2)
+    rt_bi_add("process_wait", bi_process_wait, 2)
+    rt_bi_add("process_stop", bi_process_stop, 2)
     rt_bi_add("file_open", bi_file_open, 2)
     rt_bi_add("file_read", bi_file_read_1, 1)
     rt_bi_add("file_read", bi_file_read_2, 2)

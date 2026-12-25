@@ -22,6 +22,8 @@ alloc ERROR_NOT_SUPPORTED := 50
 alloc ERROR_BROKEN_PIPE := 109
 alloc E_NO_HOST := 11001           # WSAHOST_NOT_FOUND
 alloc E_WOULD_BLOCK := 10035       # WSAEWOULDBLOCK
+alloc E_ADDR_IN_USE := 10048       # WSAEADDRINUSE
+alloc E_REFUSED := 10061           # WSAECONNREFUSED
 alloc FIONBIO := 2147772030        # 0x8004667E
 
 alloc os_scratch := 0              # a page for the system to write results to
@@ -692,9 +694,8 @@ proc os_cmd_arg(b, s) {
     return 0
 }
 
-# Run the strings of `list` as a child and wait for it. Returns its
-# exit code; when it could not be started, rt_spawn_error is set.
-proc os_subprocess(list, argv) {
+# The strings of `list` as one command line, in an os_tmp block.
+proc os_cmd_line(list) {
     alloc b := rt_buf_new()
     alloc n := __peek64(list + L_LEN)
     alloc i := 0
@@ -705,6 +706,25 @@ proc os_subprocess(list, argv) {
     alloc cmd := rt_buf_finish(b)
     alloc w := os_wide(cmd + S_DATA)
     rt_drop(T_STR, cmd)
+    return w
+}
+
+# The exit code of a process that has ended.
+proc os_exit_code(process) {
+    alloc cell := os_scratch + 40
+    __poke32(cell, 4294967295)
+    __wincall2(__import("kernel32.dll!GetExitCodeProcess"), process, cell)
+    alloc code := __peek32(cell)
+    if code >= 2147483648 {
+        code := code - 4294967296
+    }
+    return code
+}
+
+# Run the strings of `list` as a child and wait for it. Returns its
+# exit code; when it could not be started, rt_spawn_error is set.
+proc os_subprocess(list, argv) {
+    alloc w := os_cmd_line(list)
     alloc si := os_tmp(136)                # STARTUPINFOW, then PROCESS_INFORMATION
     __memset(si, 0, 136)
     __poke32(si, 104)
@@ -720,17 +740,272 @@ proc os_subprocess(list, argv) {
     os_tmp_free(w)
     alloc process := __peek64(pi)
     __wincall2(__import("kernel32.dll!WaitForSingleObject"), process, 4294967295)
-    alloc cell := os_scratch + 40
-    __poke32(cell, 4294967295)
-    __wincall2(__import("kernel32.dll!GetExitCodeProcess"), process, cell)
-    alloc code := __peek32(cell)
-    if code >= 2147483648 {
-        code := code - 4294967296
-    }
+    alloc code := os_exit_code(process)
     __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(pi + 8))
     __wincall1(__import("kernel32.dll!CloseHandle"), process)
     os_tmp_free(si)
     return code
+}
+
+# --- programs with streams of their own ---------------------------------------------
+
+# May programs that we start have handle h? Only the three streams of a
+# child, and only while it starts.
+proc os_inherit(h, on) {
+    __wincall3(__import("kernel32.dll!SetHandleInformation"), h, 1, on)
+    return h
+}
+
+# A copy of a handle for a child.
+proc os_dup(h) {
+    alloc us := -1                         # the current process
+    alloc cell := os_scratch + 40
+    __poke64(cell, 0)
+    # DUPLICATE_SAME_ACCESS = 2
+    if os_u32(__wincall7(__import("kernel32.dll!DuplicateHandle"), us, h, us, cell, 0, 1, 2)) == 0 {
+        return 0 - os_last_error()
+    }
+    return __peek64(cell)
+}
+
+# Change the environment of this program as the dict `env` says. The
+# values there were go to `old`, a dict, to be put back.
+proc os_env_change(env, old) {
+    alloc e := __peek64(env + D_ENTRIES)
+    alloc end := e + __peek64(env + D_USED) * 32
+    loop e < end {
+        alloc name := __peek64(e)
+        if name != 0 {
+            if old != 0 {
+                alloc was := os_env_get(name)
+                if was != 0 {
+                    rt_dict_put(old, name, T_STR, was)
+                } else {
+                    rt_dict_put(old, name, T_NONE, 0)
+                }
+            }
+            alloc wname := os_wide(name + S_DATA)
+            alloc wval := 0
+            if __peek64(e + 24) == T_STR {
+                wval := os_wide(__peek64(e + 16) + S_DATA)
+            }
+            __wincall2(__import("kernel32.dll!SetEnvironmentVariableW"), wname, wval)
+            if wval != 0 {
+                os_tmp_free(wval)
+            }
+            os_tmp_free(wname)
+        }
+        e := e + 32
+    }
+    return 0
+}
+
+# Start the strings of `list` with its three streams as `io` says (see
+# rt_io_option in builtins.omg), in the directory `dir` and with the
+# environment `env` (0: ours). Returns the process, or minus the error
+# code, with what it was about in rt_start_stage.
+proc os_process_start(list, argv, io, dir, env) {
+    alloc r := 0
+    alloc i := 0
+    loop i < 3 and r >= 0 {
+        alloc rec := io + i * IO_SIZE
+        alloc kind := __peek64(rec)
+        alloc h := 0
+        if kind == IO_PIPE {
+            alloc ends := os_scratch + 56
+            if os_u32(__wincall4(__import("kernel32.dll!CreatePipe"), ends, ends + 8, 0, 65536)) == 0 {
+                h := 0 - os_last_error()
+            } elif i == 0 {
+                h := __peek64(ends)
+                __poke64(rec + IO_OURS, __peek64(ends + 8))
+            } else {
+                h := __peek64(ends + 8)
+                __poke64(rec + IO_OURS, __peek64(ends))
+            }
+        } elif kind == IO_NULL {
+            alloc nul := rt_str_from_c("NUL" + S_DATA)
+            h := os_open(nul, i > 0)
+            rt_drop(T_STR, nul)
+        } elif kind == IO_READ or kind == IO_WRITE or kind == IO_APPEND {
+            h := os_open(__peek64(rec + IO_VALUE), kind - IO_READ)
+        } elif kind == IO_FD {
+            h := os_dup(os_handle(__peek64(rec + IO_VALUE)))
+        } elif kind == IO_STDOUT {
+            h := os_dup(__peek64(rec - IO_SIZE + IO_CHILD))
+        } else {
+            # A program with no console may have no streams to share.
+            h := os_dup(os_handle(i))
+            if h < 0 {
+                h := 0
+            }
+        }
+        if h < 0 {
+            r := h
+            rt_start_stage := i + 1
+        } elif h != 0 {
+            __poke64(rec + IO_CHILD, os_inherit(h, 1))
+        }
+        i := i + 1
+    }
+    if r >= 0 {
+        alloc w := os_cmd_line(list)
+        alloc wdir := 0
+        if dir != 0 {
+            wdir := os_wide(dir + S_DATA)
+        }
+        alloc old := 0
+        if env != 0 {
+            old := rt_dict_new()
+            os_env_change(env, old)
+        }
+        alloc si := os_tmp(136)            # STARTUPINFOW, then PROCESS_INFORMATION
+        __memset(si, 0, 136)
+        __poke32(si, 104)
+        __poke32(si + 60, 256)             # STARTF_USESTDHANDLES
+        i := 0
+        loop i < 3 {
+            alloc h := __peek64(io + i * IO_SIZE + IO_CHILD)
+            if h != -1 {
+                __poke64(si + 80 + i * 8, h)
+            }
+            i := i + 1
+        }
+        alloc pi := si + 104
+        if os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), 0, w, 0, 0, 1, 0, 0, wdir, si, pi)) == 0 {
+            r := 0 - os_last_error()
+            if r == -267 {                 # ERROR_DIRECTORY
+                rt_start_stage := 4
+            }
+        } else {
+            r := __peek64(pi)
+            rt_start_pid := __peek32(pi + 16)
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(pi + 8))
+        }
+        if env != 0 {
+            os_env_change(old, 0)
+            rt_drop(T_DICT, old)
+        }
+        os_tmp_free(si)
+        if wdir != 0 {
+            os_tmp_free(wdir)
+        }
+        os_tmp_free(w)
+    }
+    i := 0
+    loop i < 3 {
+        alloc rec := io + i * IO_SIZE
+        if __peek64(rec + IO_CHILD) != -1 {
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(rec + IO_CHILD))
+        }
+        if r < 0 and __peek64(rec + IO_OURS) != -1 {
+            __wincall1(__import("kernel32.dll!CloseHandle"), __peek64(rec + IO_OURS))
+        }
+        i := i + 1
+    }
+    return r
+}
+
+# Has process p ended? Waits up to `timeout` milliseconds (negative:
+# without limit). Returns 1 with its exit code at `out`, 0 when it is
+# still running, or minus the error code.
+proc os_process_wait(p, timeout, out) {
+    alloc limit := timeout
+    if timeout < 0 {
+        limit := 4294967295                # INFINITE
+    } elif timeout > 4294967294 {
+        limit := 4294967294
+    }
+    alloc r := os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), p, limit))
+    if r == 258 {                          # WAIT_TIMEOUT
+        return 0
+    }
+    if r != 0 {
+        return 0 - os_last_error()
+    }
+    __poke64(out, os_exit_code(p))
+    return 1
+}
+
+# End process p. There is no polite way that every program hears, so
+# `force` only chooses the exit code, the one it would have on Linux.
+proc os_process_stop(p, force) {
+    alloc code := 143
+    if force {
+        code := 137
+    }
+    if os_u32(__wincall2(__import("kernel32.dll!TerminateProcess"), p, code)) == 0 {
+        alloc e := os_last_error()
+        if os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), p, 0)) != 0 {
+            return 0 - e
+        }
+    }
+    return 0
+}
+
+proc os_process_forget(p) {
+    __wincall1(__import("kernel32.dll!CloseHandle"), p)
+    return 0
+}
+
+# How many bytes wait in a pipe that we read: -1 when the other end has
+# closed and all is read.
+proc os_pipe_waiting(h) {
+    alloc cell := os_scratch + 40
+    __poke32(cell, 0)
+    if os_u32(__wincall6(__import("kernel32.dll!PeekNamedPipe"), h, 0, 0, 0, cell, 0)) == 0 {
+        return -1
+    }
+    return __peek32(cell)
+}
+
+proc os_pipe_read(h, p, n, nowait) {
+    if nowait and os_pipe_waiting(h) == 0 {
+        return 0 - E_WOULD_BLOCK
+    }
+    return os_read(h, p, n)
+}
+
+# A pipe that must not wait takes what it has room for, possibly none.
+proc os_pipe_write(h, p, n, nowait) {
+    alloc cell := os_scratch + 40
+    alloc sent := 0
+    loop n > 0 {
+        alloc step := n
+        if step > 1073741824 {
+            step := 1073741824
+        }
+        __poke32(cell, 0)
+        if os_u32(__wincall5(__import("kernel32.dll!WriteFile"), h, p, step, cell, 0)) == 0 {
+            return 0 - os_last_error()
+        }
+        alloc wrote := __peek32(cell)
+        p := p + wrote
+        n := n - wrote
+        sent := sent + wrote
+        if nowait and wrote < step {
+            break
+        }
+    }
+    return sent
+}
+
+proc os_pipe_close(h) {
+    __wincall1(__import("kernel32.dll!CloseHandle"), h)
+    return 0
+}
+
+# For the end we read, os_pipe_read looks first; the other end has a
+# mode for it, PIPE_NOWAIT.
+proc os_pipe_nonblocking(h, on, reading) {
+    if reading {
+        return 0
+    }
+    alloc cell := os_scratch + 40
+    __poke32(cell, on)
+    if os_u32(__wincall4(__import("kernel32.dll!SetNamedPipeHandleState"), h, cell, 0, 0)) == 0 {
+        return 0 - os_last_error()
+    }
+    return 0
 }
 
 # There is no fork on Windows.
@@ -989,15 +1264,20 @@ proc os_sock_error() {
     return 0 - e
 }
 
-# The addresses of a host and port (a list the system owns; free it
-# with freeaddrinfo), or 0.
-proc os_resolve(host, port, passive) {
+proc os_wsa_start() {
     if os_wsa_on == 0 {
         alloc data := os_tmp(512)
         __wincall2(__import("ws2_32.dll!WSAStartup"), 514, data)
         os_tmp_free(data)
         os_wsa_on := 1
     }
+    return 0
+}
+
+# The addresses of a host and port (a list the system owns; free it
+# with freeaddrinfo), or 0.
+proc os_resolve(host, port, passive) {
+    os_wsa_start()
     alloc hints := os_tmp(64)
     __memset(hints, 0, 64)
     if passive {
@@ -1016,9 +1296,89 @@ proc os_resolve(host, port, passive) {
     return __peek64(cell)
 }
 
-# A socket for one address of the list, or -1.
+# A socket for one address of the list, or -1. Programs that we start
+# do not get it; they would keep a connection open that we have closed.
 proc os_socket_for(ai) {
     alloc s := __wincall3(__import("ws2_32.dll!socket"), __peek32(ai + 4), __peek32(ai + 8), __peek32(ai + 12))
+    if s != -1 {
+        os_inherit(s, 0)
+    }
+    return s
+}
+
+# A socket that is a file on this machine (Windows 10 and later), and
+# its address: 112 bytes.
+proc os_unix_socket() {
+    os_wsa_start()
+    alloc s := __wincall3(__import("ws2_32.dll!socket"), 1, 1, 0)
+    if s == -1 {
+        return os_sock_error()
+    }
+    return os_inherit(s, 0)
+}
+
+proc os_unix_addr(path) {
+    alloc sa := os_tmp(112)
+    __memset(sa, 0, 112)
+    __poke16(sa, 1)                        # AF_UNIX
+    __memcpy(sa + 2, path + S_DATA, __peek64(path + S_BYTES))
+    return sa
+}
+
+proc os_unix_connect(path) {
+    alloc s := os_unix_socket()
+    if s < 0 {
+        return s
+    }
+    alloc sa := os_unix_addr(path)
+    if os_u32(__wincall3(__import("ws2_32.dll!connect"), s, sa, 110)) != 0 {
+        alloc e := os_sock_error()
+        os_tmp_free(sa)
+        __wincall1(__import("ws2_32.dll!closesocket"), s)
+        return e
+    }
+    os_tmp_free(sa)
+    return s
+}
+
+# 0, or minus the error code.
+proc os_unix_bind(s, sa) {
+    if os_u32(__wincall3(__import("ws2_32.dll!bind"), s, sa, 110)) != 0 {
+        return os_sock_error()
+    }
+    return 0
+}
+
+proc os_unix_listen(path) {
+    alloc s := os_unix_socket()
+    if s < 0 {
+        return s
+    }
+    alloc sa := os_unix_addr(path)
+    alloc r := os_unix_bind(s, sa)
+    if r == 0 - E_ADDR_IN_USE {
+        # A socket's file stays when its server ends. When nobody answers
+        # there, it is one of those, and makes way. Such a file is a
+        # "reparse point" (1024); any other is not ours to remove.
+        alloc w := os_wide(path + S_DATA)
+        alloc attrs := os_u32(__wincall1(__import("kernel32.dll!GetFileAttributesW"), w))
+        os_tmp_free(w)
+        alloc other := os_unix_connect(path)
+        if other >= 0 {
+            __wincall1(__import("ws2_32.dll!closesocket"), other)
+        } elif other == 0 - E_REFUSED and attrs != 4294967295 and (attrs & 1024) != 0 {
+            os_unlink(path)
+            r := os_unix_bind(s, sa)
+        }
+    }
+    os_tmp_free(sa)
+    if r == 0 and os_u32(__wincall2(__import("ws2_32.dll!listen"), s, 511)) != 0 {
+        r := os_sock_error()
+    }
+    if r < 0 {
+        __wincall1(__import("ws2_32.dll!closesocket"), s)
+        return r
+    }
     return s
 }
 
@@ -1085,6 +1445,7 @@ proc os_tcp_accept(s) {
     # ours starts out blocking, whatever it came from.
     os_tcp_nonblocking(c, 0)
     os_tcp_tune(c)
+    os_inherit(c, 0)
     return c
 }
 
@@ -1166,6 +1527,8 @@ proc os_tcp_peer(s) {
         text := rt_peer_v4(sa + 4, port)
     } elif r == 0 and __peek16(sa) == 23 {                  # AF_INET6
         text := rt_peer_v6(sa + 8, port)
+    } elif r == 0 and __peek16(sa) == 1 {                   # AF_UNIX
+        text := rt_str_from_c("unix" + S_DATA)
     }
     os_tmp_free(sa)
     return text
@@ -1174,19 +1537,34 @@ proc os_tcp_peer(s) {
 # --- waiting for several sockets ----------------------------------------------
 #
 # An array of WSAPOLLFD: [0] socket (64 bits) [8] what to wait for
-# (16 bits) [10] what happened (16 bits).
+# (16 bits) [10] what happened (16 bits). WSAPoll takes sockets only: the
+# handle of a pipe or a file goes into a second array behind the first,
+# and its entry gets -1, which WSAPoll passes over.
 
 alloc POLLRDNORM := 256
 alloc POLLWRNORM := 16
 alloc POLL_TROUBLE := 7        # POLLERR | POLLHUP | POLLNVAL
+alloc os_poll_others := 0      # where the second array starts
+alloc os_poll_socks := 0       # how many of the entries are sockets
 
 # Bytes for an array of n entries.
 proc os_poll_size(n) {
-    return (n + 1) * 16
+    os_poll_others := (n + 1) * 16
+    os_poll_socks := 0
+    return (n + 1) * 24
 }
 
-# Entry i: wait for socket s to be readable (want 1) or writable (2).
-proc os_poll_set(arr, i, s, want) {
+# Entry i: wait for descriptor s to be readable (want 1) or writable
+# (2); `sock` says if it is a socket.
+proc os_poll_set(arr, i, s, want, sock) {
+    alloc other := -1
+    if sock {
+        os_poll_socks := os_poll_socks + 1
+    } else {
+        other := s
+        s := -1
+    }
+    __poke64(arr + os_poll_others + i * 8, other)
     __poke64(arr + i * 16, s)
     __poke64(arr + i * 16 + 8, 0)
     if want == 1 {
@@ -1197,8 +1575,45 @@ proc os_poll_set(arr, i, s, want) {
     return 0
 }
 
+# Look at the entries that are not sockets: how many are ready.
+proc os_poll_look(arr, n) {
+    alloc ready := 0
+    alloc i := 0
+    loop i < n {
+        alloc h := __peek64(arr + os_poll_others + i * 8)
+        if h != -1 {
+            alloc got := 0
+            if __peek16(arr + i * 16 + 8) == POLLWRNORM {
+                got := POLLWRNORM
+            } else {
+                alloc kind := os_u32(__wincall1(__import("kernel32.dll!GetFileType"), h))
+                if kind == 3 {                     # FILE_TYPE_PIPE
+                    if os_pipe_waiting(h) != 0 {
+                        got := POLLRDNORM
+                    }
+                } elif kind == 2 {                 # FILE_TYPE_CHAR: a console
+                    if os_u32(__wincall2(__import("kernel32.dll!WaitForSingleObject"), h, 0)) == 0 {
+                        got := POLLRDNORM
+                    }
+                } else {
+                    got := POLLRDNORM
+                }
+            }
+            __poke16(arr + i * 16 + 10, got)
+            if got != 0 {
+                ready := ready + 1
+            }
+        }
+        i := i + 1
+    }
+    return ready
+}
+
 # Wait up to `timeout` milliseconds (negative: without limit) for one
 # of n entries. Returns 0 or more, or minus the error code.
+#
+# Nothing tells when a pipe has something to read, so with one of those
+# in the array the wait goes in steps of up to 10 ms.
 #
 # Nothing wakes WSAPoll when the user asks the program to stop, so once
 # the program has said it wants to hear of that (os_interrupts), the
@@ -1214,13 +1629,26 @@ proc os_poll_wait(arr, n, timeout) {
     if os_ctrl != 0 {
         seen := __peek64(os_ctrl)
     }
+    alloc nap := 1
     loop true {
         alloc step := left
         if os_ctrl != 0 and (step < 0 or step > 100) {
             step := 100
         }
+        alloc others := 0
+        if os_poll_socks < n {
+            others := os_poll_look(arr, n)
+            if others > 0 {
+                step := 0
+            } elif step < 0 or step > nap {
+                step := nap
+            }
+            if nap < 10 {
+                nap := nap + 1
+            }
+        }
         alloc r := 0
-        if n == 0 {
+        if os_poll_socks == 0 {
             if step < 0 {
                 step := 3600000
             }
@@ -1231,8 +1659,8 @@ proc os_poll_wait(arr, n, timeout) {
                 return os_sock_error()
             }
         }
-        if r > 0 {
-            return r
+        if r + others > 0 {
+            return r + others
         }
         if os_ctrl != 0 and __peek64(os_ctrl) != seen {
             return 0

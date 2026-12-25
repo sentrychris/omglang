@@ -25,7 +25,6 @@ alloc SYS_NANOSLEEP := 35
 alloc SYS_GETPID := 39
 alloc SYS_SOCKET := 41
 alloc SYS_CONNECT := 42
-alloc SYS_ACCEPT := 43
 alloc SYS_SENDTO := 44
 alloc SYS_BIND := 49
 alloc SYS_LISTEN := 50
@@ -34,20 +33,25 @@ alloc SYS_SETSOCKOPT := 54
 alloc SYS_FORK := 57
 alloc SYS_EXECVE := 59
 alloc SYS_WAIT4 := 61
+alloc SYS_KILL := 62
 alloc SYS_FCNTL := 72
 alloc SYS_GETCWD := 79
+alloc SYS_CHDIR := 80
 alloc SYS_RENAME := 82
 alloc SYS_MKDIR := 83
 alloc SYS_UNLINK := 87
 alloc SYS_READLINK := 89
 alloc SYS_CHMOD := 90
+alloc SYS_FCHMOD := 91
 alloc SYS_GETRLIMIT := 97
 alloc SYS_GETUID := 102
 alloc SYS_SETSID := 112
+alloc SYS_RT_SIGTIMEDWAIT := 128
 alloc SYS_SETRLIMIT := 160
 alloc SYS_GETDENTS64 := 217
 alloc SYS_CLOCK_GETTIME := 228
 alloc SYS_EXIT_GROUP := 231
+alloc SYS_ACCEPT4 := 288
 alloc SYS_SIGNALFD4 := 289
 alloc SYS_PIPE2 := 293
 alloc SYS_GETRANDOM := 318
@@ -58,6 +62,9 @@ alloc EAGAIN := 11
 alloc EACCES := 13
 alloc EEXIST := 17
 alloc ENOTDIR := 20
+alloc EPIPE := 32
+alloc EADDRINUSE := 98
+alloc ECONNREFUSED := 111
 alloc E_NO_HOST := 1000        # ours: a host name that cannot be resolved
 
 alloc O_CREAT := 64
@@ -215,10 +222,13 @@ proc os_getcwd() {
 proc os_err_text(code) {
     if code == 1 { return "Operation not permitted" }
     if code == 2 { return "No such file or directory" }
+    if code == 3 { return "No such process" }
     if code == 4 { return "Interrupted system call" }
     if code == 5 { return "Input/output error" }
+    if code == 7 { return "Argument list too long" }
     if code == 8 { return "Exec format error" }
     if code == 9 { return "Bad file descriptor" }
+    if code == 10 { return "No child processes" }
     if code == 11 { return "Resource temporarily unavailable" }
     if code == 12 { return "Cannot allocate memory" }
     if code == 13 { return "Permission denied" }
@@ -235,6 +245,7 @@ proc os_err_text(code) {
     if code == 36 { return "File name too long" }
     if code == 39 { return "Directory not empty" }
     if code == 40 { return "Too many levels of symbolic links" }
+    if code == 97 { return "Address family not supported by protocol" }
     if code == 98 { return "Address already in use" }
     if code == 99 { return "Cannot assign requested address" }
     if code == 101 { return "Network is unreachable" }
@@ -252,14 +263,16 @@ proc os_is_abs(path) {
 
 # Open a file: kind 0 to read, 1 to write from empty, 2 to append,
 # 3 to read and write, 4 to read and write from empty. Returns the
-# descriptor or a negative errno.
+# descriptor or a negative errno. O_CLOEXEC, here and on sockets: a
+# program that this one starts does not get the descriptor. It would
+# keep a pipe or a connection open that this program has closed.
 proc os_open(path, kind) {
     alloc flags := 0
     if kind == 1 { flags := 1 | O_CREAT | O_TRUNC }
     if kind == 2 { flags := 1 | O_CREAT | O_APPEND }
     if kind == 3 { flags := 2 }
     if kind == 4 { flags := 2 | O_CREAT | O_TRUNC }
-    return os_sys3(SYS_OPEN, path + S_DATA, flags, 438)
+    return os_sys3(SYS_OPEN, path + S_DATA, flags | O_CLOEXEC, 438)
 }
 
 proc os_close(fd) {
@@ -554,6 +567,12 @@ proc os_subprocess(list, argv) {
         rt_spawn_error := exec_errno
         return -1
     }
+    return os_exit_code(status)
+}
+
+# The exit code in what wait4 reports: 128 + the signal's number when a
+# signal ended the process.
+proc os_exit_code(status) {
     alloc sig := status & 127
     if sig == 0 {
         return (status >> 8) & 255
@@ -564,20 +583,310 @@ proc os_subprocess(list, argv) {
     return -1
 }
 
-alloc os_reaping := 0
+# The children fork() made. A program does not wait for them, so the
+# ones that have ended are cleared away here, each time it makes another.
+# (Telling the system to do that would also lose the exit codes of
+# processes that are waited for.)
+alloc os_kids := 0
+alloc os_kids_n := 0
+alloc os_kids_cap := 0
 
-# fork(): 0 in the child, the child's id in the parent. Children are
-# not waited for, so the system is told to clear them away itself.
-proc os_fork() {
-    if os_reaping == 0 {
-        os_reaping := 1
-        alloc act := rt_alloc(32)
-        __memset(act, 0, 32)
-        __poke64(act, 1)                     # SIG_IGN
-        __syscall(SYS_RT_SIGACTION, 17, act, 0, 8, 0, 0)    # SIGCHLD
-        rt_free(act, 32)
+proc os_kids_clear() {
+    alloc i := 0
+    loop i < os_kids_n {
+        if __syscall(SYS_WAIT4, __peek64(os_kids + i * 8), 0, 1, 0, 0, 0) != 0 {
+            os_kids_n := os_kids_n - 1
+            __poke64(os_kids + i * 8, __peek64(os_kids + os_kids_n * 8))
+        } else {
+            i := i + 1
+        }
     }
-    return os_sys1(SYS_FORK, 0)
+    return 0
+}
+
+# fork(): 0 in the child, the child's id in the parent.
+proc os_fork() {
+    os_kids_clear()
+    if os_kids_n == os_kids_cap {
+        alloc cap := os_kids_cap * 2 + 16
+        alloc bigger := rt_alloc(cap * 8)
+        __memcpy(bigger, os_kids, os_kids_n * 8)
+        if os_kids != 0 {
+            rt_free(os_kids, os_kids_cap * 8)
+        }
+        os_kids := bigger
+        os_kids_cap := cap
+    }
+    alloc pid := os_sys1(SYS_FORK, 0)
+    if pid > 0 {
+        __poke64(os_kids + os_kids_n * 8, pid)
+        os_kids_n := os_kids_n + 1
+    }
+    if pid == 0 {
+        os_kids_n := 0
+    }
+    return pid
+}
+
+# --- programs with streams of their own ---------------------------------------------
+
+# A descriptor that is not one of the first three, which a child gets
+# replaced.
+proc os_above_std(fd) {
+    if fd < 0 or fd > 2 {
+        return fd
+    }
+    alloc r := os_sys3(SYS_FCNTL, fd, 1030, 3)              # F_DUPFD_CLOEXEC
+    os_close(fd)
+    return r
+}
+
+# The environment of a child: ours, changed as the dict `env` says
+# (0: not at all). The array has room for `size` bytes, and the texts
+# that are new are kept in `texts`, a list.
+alloc os_env_size := 0
+
+proc os_env_with(env, texts) {
+    if env == 0 {
+        return os_envp
+    }
+    alloc count := 0
+    loop __peek64(os_envp + count * 8) != 0 {
+        count := count + 1
+    }
+    alloc entries := __peek64(env + D_ENTRIES)
+    alloc used := __peek64(env + D_USED)
+    os_env_size := (count + used + 1) * 8
+    alloc envp := rt_alloc(os_env_size)
+    alloc n := 0
+    alloc i := 0
+    loop i < count {
+        alloc ent := __peek64(os_envp + i * 8)
+        alloc len := 0
+        loop __peek8(ent + len) != 0 and __peek8(ent + len) != 61 {
+            len := len + 1
+        }
+        alloc name := rt_str_from(ent, len)
+        if rt_dict_find(env, name, rt_str_hash(name)) == 0 {
+            __poke64(envp + n * 8, ent)
+            n := n + 1
+        }
+        rt_drop(T_STR, name)
+        i := i + 1
+    }
+    i := 0
+    loop i < used {
+        alloc e := entries + i * 32
+        if __peek64(e) != 0 and __peek64(e + 24) == T_STR {
+            alloc b := rt_buf_new()
+            rt_buf_str(b, __peek64(e))
+            rt_buf_byte(b, 61)
+            rt_buf_str(b, __peek64(e + 16))
+            alloc text := rt_buf_finish(b)
+            rt_list_push(texts, T_STR, text)
+            __poke64(envp + n * 8, text + S_DATA)
+            n := n + 1
+        }
+        i := i + 1
+    }
+    __poke64(envp + n * 8, 0)
+    return envp
+}
+
+# Start argv with its three streams as `io` says (see rt_io in
+# builtins.omg), in the directory `dir` and with the environment `env`
+# (0: ours). Returns the process, or a negative errno, with what it was
+# about in rt_start_stage.
+proc os_process_start(list, argv, io, dir, env) {
+    alloc mem := rt_alloc(16)
+    alloc r := 0
+    alloc i := 0
+    loop i < 3 and r >= 0 {
+        alloc rec := io + i * IO_SIZE
+        alloc kind := __peek64(rec)
+        alloc out := i > 0
+        alloc fd := -1
+        if kind == IO_PIPE {
+            r := os_sys2(SYS_PIPE2, mem, O_CLOEXEC)
+            if r == 0 {
+                fd := __peek32(mem + out * 4)
+                __poke64(rec + IO_OURS, __peek32(mem + 4 - out * 4))
+            }
+        } elif kind == IO_NULL {
+            fd := os_sys3(SYS_OPEN, "/dev/null" + S_DATA, out | O_CLOEXEC, 0)
+        } elif kind == IO_READ or kind == IO_WRITE or kind == IO_APPEND {
+            fd := os_open(__peek64(rec + IO_VALUE), kind - IO_READ)
+        } elif kind == IO_FD {
+            fd := os_sys3(SYS_FCNTL, __peek64(rec + IO_VALUE), 1030, 3)
+        }
+        if kind != IO_SHARE and kind != IO_STDOUT and r >= 0 {
+            r := os_above_std(fd)
+            __poke64(rec + IO_CHILD, r)
+        }
+        if r < 0 {
+            rt_start_stage := i + 1
+        }
+        i := i + 1
+    }
+    alloc texts := rt_list_new()
+    alloc envp := os_env_with(env, texts)
+    alloc wr := -1
+    alloc rd := -1
+    if r >= 0 {
+        r := os_sys2(SYS_PIPE2, mem, O_CLOEXEC)
+        if r == 0 {
+            rd := __peek32(mem)
+            wr := os_above_std(__peek32(mem + 4))
+            r := os_sys1(SYS_FORK, 0)
+        }
+        if r == 0 {
+            # The child. What goes wrong here is written to the pipe, which
+            # closes by itself when the program starts.
+            os_sig_release()
+            i := 0
+            loop i < 3 {
+                alloc rec := io + i * IO_SIZE
+                if __peek64(rec) == IO_STDOUT {
+                    os_sys2(SYS_DUP2, 1, i)
+                } elif __peek64(rec) != IO_SHARE {
+                    os_sys2(SYS_DUP2, __peek64(rec + IO_CHILD), i)
+                }
+                i := i + 1
+            }
+            alloc e := 0
+            alloc stage := 0
+            if dir != 0 {
+                e := os_sys1(SYS_CHDIR, dir + S_DATA)
+                stage := 4
+            }
+            if e == 0 {
+                os_envp := envp            # its PATH says where to look
+                e := os_execvp(argv, envp)
+                stage := 0
+            }
+            __poke32(mem, 0 - e)
+            __poke32(mem + 4, stage)
+            os_sys3(SYS_WRITE, wr, mem, 8)
+            os_sys1(SYS_EXIT_GROUP, 127)
+        }
+        if wr >= 0 { os_close(wr) }
+        if r > 0 and os_read(rd, mem, 8) == 8 {
+            loop __syscall(SYS_WAIT4, r, 0, 0, 0, 0, 0) == 0 - EINTR {
+            }
+            r := 0 - __peek32(mem)
+            rt_start_stage := __peek32(mem + 4)
+        }
+        if rd >= 0 { os_close(rd) }
+    }
+    i := 0
+    loop i < 3 {
+        alloc rec := io + i * IO_SIZE
+        if __peek64(rec + IO_CHILD) >= 0 {
+            os_close(__peek64(rec + IO_CHILD))
+        }
+        if r < 0 and __peek64(rec + IO_OURS) >= 0 {
+            os_close(__peek64(rec + IO_OURS))
+        }
+        i := i + 1
+    }
+    if env != 0 {
+        rt_free(envp, os_env_size)
+    }
+    rt_drop(T_LIST, texts)
+    rt_free(mem, 16)
+    rt_start_pid := r
+    return r
+}
+
+# Has process p ended? Waits up to `timeout` milliseconds (negative:
+# without limit). Returns 1 with its exit code at `out`, 0 when it is
+# still running, or a negative errno.
+proc os_process_wait(p, timeout, out) {
+    alloc look := timeout >= 0
+    alloc nap := 1
+    loop true {
+        __poke64(out, 0)
+        alloc r := __syscall(SYS_WAIT4, p, out, look, 0, 0, 0)     # 1: WNOHANG
+        if r == p {
+            __poke64(out, os_exit_code(__peek32(out)))
+            return 1
+        }
+        if r < 0 and r != 0 - EINTR {
+            return r
+        }
+        if look {
+            if timeout == 0 {
+                return 0
+            }
+            if nap > timeout {
+                nap := timeout
+            }
+            os_sleep_ms(nap)
+            timeout := timeout - nap
+            if nap < 8 {
+                nap := nap * 2
+            }
+        }
+    }
+    return 0
+}
+
+# Ask process p to end (SIGTERM), or end it (SIGKILL).
+proc os_process_stop(p, force) {
+    alloc sig := 15
+    if force {
+        sig := 9
+    }
+    return os_sys2(SYS_KILL, p, sig)
+}
+
+proc os_process_forget(p) {
+    return 0
+}
+
+# Our ends of a child's streams. They are descriptors like any other,
+# except that writing to one that nobody reads any more must be an
+# error to report, not a signal that ends the program: SIGPIPE is held
+# back meanwhile, and taken away when it came.
+proc os_pipe_read(fd, p, n, nowait) {
+    return os_read(fd, p, n)
+}
+
+proc os_pipe_write(fd, p, n, nowait) {
+    alloc mem := rt_alloc(48)
+    __poke64(mem, 4096)                                     # SIGPIPE
+    __syscall(SYS_RT_SIGPROCMASK, 0, mem, mem + 8, 8, 0, 0)
+    alloc sent := 0
+    alloc r := 0
+    loop n > 0 {
+        r := os_sys3(SYS_WRITE, fd, p, n)
+        if r >= 0 {
+            p := p + r
+            n := n - r
+            sent := sent + r
+        } elif r != 0 - EINTR {
+            break
+        }
+    }
+    if r == 0 - EPIPE {
+        __poke64(mem + 16, 0)
+        __poke64(mem + 24, 0)
+        __syscall(SYS_RT_SIGTIMEDWAIT, mem, 0, mem + 16, 8, 0, 0)
+    }
+    __syscall(SYS_RT_SIGPROCMASK, 2, mem + 8, 0, 8, 0, 0)
+    rt_free(mem, 48)
+    if r < 0 and r != 0 - EAGAIN {
+        return r
+    }
+    return sent
+}
+
+proc os_pipe_close(fd) {
+    return os_close(fd)
+}
+
+proc os_pipe_nonblocking(fd, on, reading) {
+    return os_tcp_nonblocking(fd, on)
 }
 
 # --- requests to stop ------------------------------------------------------------
@@ -1104,7 +1413,7 @@ proc os_tcp_listen(host, port) {
     if sa == 0 {
         return 0 - E_NO_HOST
     }
-    alloc s := os_sys3(SYS_SOCKET, 2, 1, 0)
+    alloc s := os_sys3(SYS_SOCKET, 2, 1 | O_CLOEXEC, 0)
     if s >= 0 {
         alloc one := rt_alloc(16)
         __poke32(one, 1)
@@ -1120,6 +1429,62 @@ proc os_tcp_listen(host, port) {
         }
     }
     rt_free(sa, 16)
+    return s
+}
+
+# The address of a socket that is a file on this machine: 112 bytes.
+proc os_unix_addr(path) {
+    alloc sa := rt_alloc(112)
+    __memset(sa, 0, 112)
+    __poke16(sa, 1)                              # AF_UNIX
+    __memcpy(sa + 2, path + S_DATA, __peek64(path + S_BYTES))
+    return sa
+}
+
+proc os_unix_connect(path) {
+    alloc s := os_sys3(SYS_SOCKET, 1, 1 | O_CLOEXEC, 0)
+    if s < 0 {
+        return s
+    }
+    alloc sa := os_unix_addr(path)
+    alloc r := os_sys3(SYS_CONNECT, s, sa, 110)
+    rt_free(sa, 112)
+    if r < 0 {
+        os_close(s)
+        return r
+    }
+    return s
+}
+
+proc os_unix_listen(path) {
+    alloc s := os_sys3(SYS_SOCKET, 1, 1 | O_CLOEXEC, 0)
+    if s < 0 {
+        return s
+    }
+    # bind gives the file the permissions the socket has: 0600, so that
+    # there is no moment at which another user can connect.
+    os_sys2(SYS_FCHMOD, s, 384)
+    alloc sa := os_unix_addr(path)
+    alloc r := os_sys3(SYS_BIND, s, sa, 110)
+    if r == 0 - EADDRINUSE and (os_mode(path + S_DATA) & 61440) == 49152 {
+        # A socket's file stays when its server ends. When nobody answers
+        # there, it is one of those, and makes way.
+        alloc other := os_unix_connect(path)
+        if other >= 0 {
+            os_close(other)
+        } elif other == 0 - ECONNREFUSED {
+            os_unlink(path)
+            r := os_sys3(SYS_BIND, s, sa, 110)
+        }
+    }
+    rt_free(sa, 112)
+    if r == 0 {
+        r := os_sys2(SYS_LISTEN, s, 511)
+    }
+    if r < 0 {
+        os_close(s)
+        return r
+    }
     return s
 }
 
@@ -1143,7 +1508,7 @@ proc os_tcp_tune(s) {
 
 proc os_tcp_accept(s) {
     loop true {
-        alloc r := os_sys3(SYS_ACCEPT, s, 0, 0)
+        alloc r := __syscall(SYS_ACCEPT4, s, 0, 0, O_CLOEXEC, 0, 0)
         if r != 0 - EINTR {
             if r >= 0 {
                 os_tcp_tune(r)
@@ -1159,7 +1524,7 @@ proc os_tcp_connect(host, port) {
     if sa == 0 {
         return 0 - E_NO_HOST
     }
-    alloc s := os_sys3(SYS_SOCKET, 2, 1, 0)
+    alloc s := os_sys3(SYS_SOCKET, 2, 1 | O_CLOEXEC, 0)
     if s >= 0 {
         alloc r := os_sys3(SYS_CONNECT, s, sa, 16)
         if r < 0 {
@@ -1229,6 +1594,8 @@ proc os_tcp_peer(s) {
         text := rt_peer_v4(sa + 4, port)
     } elif r == 0 and __peek16(sa) == 10 {                  # AF_INET6
         text := rt_peer_v6(sa + 8, port)
+    } elif r == 0 and __peek16(sa) == 1 {                   # AF_UNIX
+        text := rt_str_from_c("unix" + S_DATA)
     }
     rt_free(sa, 32)
     return text
@@ -1249,8 +1616,9 @@ proc os_poll_size(n) {
     return (n + 1) * 8
 }
 
-# Entry i: wait for socket s to be readable (want 1) or writable (2).
-proc os_poll_set(arr, i, s, want) {
+# Entry i: wait for descriptor s to be readable (want 1) or writable
+# (2). It need not be a socket here; `sock` says if it is, for Windows.
+proc os_poll_set(arr, i, s, want, sock) {
     __poke32(arr + i * 8, s)
     if want == 1 {
         __poke16(arr + i * 8 + 4, POLLIN)
