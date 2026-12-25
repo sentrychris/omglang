@@ -371,6 +371,21 @@ proc as_page(space, va, how) {
     return mem
 }
 
+# There is too little memory for a program: take some from files that nobody has
+# open. Returns 0 when that does not help, or cannot be done now because
+# interrupts are off.
+proc uvm_reclaim() {
+    if (__get_rflags() & 0x200) == 0 {
+        return 0
+    }
+    loop pmm_free_pages < UVM_KEEP_FREE * 2 {
+        if of_shrink() == 0 {
+            break
+        }
+    }
+    return pmm_free_pages >= UVM_KEEP_FREE
+}
+
 # A program may write to this page of its. If it shares the memory with another
 # one since a fork, it gets a copy.
 proc as_own_page(page, pte, e) {
@@ -436,7 +451,7 @@ proc as_fork(space) {
             if (e & PTE_P) != 0 {
                 e := e & (-1 ^ PTE_W)
                 alloc mem := e & PTE_ADDR_MASK
-                if pmm_free_pages < UVM_KEEP_FREE {
+                if pmm_free_pages < UVM_KEEP_FREE and uvm_reclaim() == 0 {
                     ok := 0
                 } elif vmm_map(__peek64(made + AS_PML4), va, mem, e & (-1 ^ PTE_ADDR_MASK) & (-1 ^ 0x60)) == 0 {
                     ok := 0
@@ -457,6 +472,30 @@ proc as_fork(space) {
         return 0
     }
     return made
+}
+
+# Put a page of the kernel's at `va`, where nothing is yet, without copying it:
+# it belongs to both from now on. A program that writes to it gets one of its
+# own (as_own_page). Returns 0 when that cannot be done.
+proc as_share(space, va, page) {
+    alloc a := as_find(space, va)
+    if a == 0 or (va & 4095) != 0 or pmm_shares == 0 {
+        return 0
+    }
+    alloc pte := as_pte(space, va)
+    if pte != 0 {
+        if (__peek64(pte) & PTE_P) != 0 {
+            return 0
+        }
+    }
+    alloc bits := PTE_U
+    if (__peek64(a + AREA_FLAGS) & AREA_EXEC) == 0 { bits := bits | vmm_nx }
+    if vmm_map(__peek64(space + AS_PML4), va, virt_to_phys(page), bits) == 0 {
+        return 0
+    }
+    pmm_share(page)
+    __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
+    return 1
 }
 
 # Whether nothing is in [start, end).
@@ -620,7 +659,13 @@ proc uvm_copy(space, kptr, uva, n, how) {
         alloc va := uva + done
         alloc page := as_page(space, va, how)
         if page == 0 {
-            return 0
+            if uvm_oom == 0 or uvm_reclaim() == 0 {
+                return 0
+            }
+            page := as_page(space, va, how)
+            if page == 0 {
+                return 0
+            }
         }
         alloc off := va & 4095
         alloc part := PAGE_SIZE - off

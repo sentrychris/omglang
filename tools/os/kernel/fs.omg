@@ -228,16 +228,23 @@ alloc OF_OLD           := 120             # FAT: and that of what the disk still
 alloc OF_CUR_I         := 128             # FAT: a cluster of it, counted from 0,
 alloc OF_CUR_C         := 136             # FAT: and which one that is
 alloc OF_STEP          := 144             # FAT: OF_LIST has every (1 << this)th one
-alloc OF_SIZE          := 152
-alloc OF_MAX           := 64
+alloc OF_USED          := 152             # kept though nobody has it open: since when
+alloc OF_SIZE          := 160
+alloc OF_MAX           := 512
 
 alloc REC_SIZE         := 16
 alloc REC_PAGE         := 0               # u64: its page, plus 1 when dirty; or 0
 alloc REC_NOW          := 8               # u32: where it is, 0 = zeros
 alloc REC_OLD          := 12              # u32: where the table on the disk has it
 
-alloc OF_CLEAN_MAX     := 256             # pages
+alloc OF_CLEAN_MAX     := 256             # pages of a file that may always stay
 alloc OF_DIRTY_MAX     := 512
+
+# A file that is closed stays in memory, as long as nothing else needs the room.
+# Its object has no users then, and a number in OF_USED.
+alloc of_clean         := 0               # OF_CLEAN of all files
+alloc of_kept          := 0               # and of those that nobody has open
+alloc of_clock         := 0               # counts the files that were kept
 
 alloc of_table         := 0
 
@@ -640,6 +647,7 @@ proc fs_undo(v) {
     }
     __poke64(v + V_UNDO_N, 0)
     fs_changing := 0
+    of_forget(v)                            # an entry may have been one of a new file
     return 0
 }
 
@@ -720,12 +728,14 @@ proc fs_recover(v) {
         }
         i += 1
     }
-    if ok != 0 {
+    # Not for the disk of the self-test, which is memory and refuses on purpose.
+    alloc real := __peek64(v + V_RAM) == 0
+    if ok == 0 { __poke64(v + V_READONLY, 1) }
+    if real and ok != 0 {
         ser_puts("[FS] The disk did not take a write. The files are as they were before it.\n")
-        return 0
+    } elif real {
+        ser_puts("[FS] The disk does not take writes. There will be no more until a restart.\n")
     }
-    __poke64(v + V_READONLY, 1)
-    ser_puts("[FS] The disk does not take writes. There will be no more until a restart.\n")
     return 0
 }
 
@@ -890,6 +900,7 @@ proc fs_close_volume(v) {
     if __peek64(v + V_KIND) == VOL_FAT {
         return fat_close_volume(v)
     }
+    of_forget(v)
     pmm_free_range(__peek64(v + V_ENTS), __peek64(v + V_TABLE))
     pmm_free_range(__peek64(v + V_BUF), FS_BOUNCE)
     pmm_free_page(__peek64(v + V_PAGE))
@@ -1114,6 +1125,7 @@ proc fs_remount() {
     fs_enter()
     alloc old := fs_vol
     __poke64(old + V_DEAD, 1)
+    of_forget(old)
     alloc v := fs_attach()
     if v == 0 {
         fs_leave()
@@ -1716,7 +1728,7 @@ proc of_new(v) {
     alloc i := 0
     loop i < OF_MAX {
         alloc f := of_ptr(i)
-        if __peek64(f + OF_REFS) == 0 {
+        if __peek64(f + OF_REFS) == 0 and __peek64(f + OF_USED) == 0 {
             __memset(f, 0, OF_SIZE)
             __poke64(f + OF_VOL, v)
             __poke64(f + OF_REFS, 1)
@@ -1725,7 +1737,85 @@ proc of_new(v) {
         }
         i += 1
     }
+    if of_shrink() != 0 {
+        return of_new(v)
+    }
     return 0 - EMFILE
+}
+
+# === Closed Files that Stay in Memory =======================================
+
+# The one of file `idx`, or with -1 the one that was closed first. 0 if there is
+# none.
+proc of_find_kept(v, idx) {
+    alloc best := 0
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_USED) != 0 {
+            if idx < 0 {
+                if best == 0 {
+                    best := f
+                } elif __peek64(f + OF_USED) < __peek64(best + OF_USED) {
+                    best := f
+                }
+            } elif __peek64(f + OF_ENT) == idx and __peek64(f + OF_VOL) == v {
+                return f
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+proc of_drop_kept(f) {
+    of_kept -= __peek64(f + OF_CLEAN)
+    alloc i := 0
+    loop i < __peek64(f + OF_NRECS) and __peek64(f + OF_CLEAN) != 0 {
+        of_drop_page(f, __peek64(f + OF_RECS) + i * REC_SIZE)
+        i += 1
+    }
+    kfree(__peek64(f + OF_LIST))
+    kfree(__peek64(f + OF_RECS))
+    __memset(f, 0, OF_SIZE)
+    return 0
+}
+
+# Give back the memory of the one that was closed first. Returns 0 if there is
+# none.
+proc of_shrink() {
+    fs_enter()
+    alloc f := of_find_kept(0, -1)
+    if f != 0 { of_drop_kept(f) }
+    fs_leave()
+    return f != 0
+}
+
+# Forget all of them, or with a volume the ones on it.
+proc of_forget(v) {
+    fs_enter()
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_USED) != 0 and (v == 0 or __peek64(f + OF_VOL) == v) {
+            of_drop_kept(f)
+        }
+        i += 1
+    }
+    fs_leave()
+    return 0
+}
+
+# Before `n` more pages of files come into memory: files get at most a quarter
+# of it, and leave an eighth free. Returns how many pages of one file may stay.
+proc of_make_room(n) {
+    alloc most := pmm_total_pages // 4
+    loop of_clean + n > most or pmm_free_pages < n + pmm_total_pages // 8 {
+        if of_shrink() == 0 {
+            return OF_CLEAN_MAX             # it is all in files that are open
+        }
+    }
+    return max2(most // 2, OF_CLEAN_MAX)
 }
 
 # The object of file `idx`, with one more user, or an error.
@@ -1733,6 +1823,13 @@ proc of_get(v, idx) {
     alloc f := of_find(v, idx)
     if f != 0 {
         __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
+        return f
+    }
+    f := of_find_kept(v, idx)
+    if f != 0 {
+        of_kept -= __peek64(f + OF_CLEAN)
+        __poke64(f + OF_USED, 0)
+        __poke64(f + OF_REFS, 1)
         return f
     }
     f := of_new(v)
@@ -1821,6 +1918,7 @@ proc of_drop_page(f, rec) {
         __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - 1)
         __poke64(f + OF_DIRTY, __peek64(f + OF_DIRTY) - 1)
     } else {
+        of_clean -= 1
         __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) - 1)
     }
     pmm_free_page(page & (-FS_BLOCK))
@@ -1848,8 +1946,9 @@ proc of_trim(f, keep) {
 # on the disk. Returns 0 or an error.
 proc of_load(f, i) {
     alloc v := __peek64(f + OF_VOL)
-    if __peek64(f + OF_CLEAN) > OF_CLEAN_MAX {
-        of_trim(f, OF_CLEAN_MAX - FS_BOUNCE)
+    alloc most := of_make_room(FS_BOUNCE)
+    if __peek64(f + OF_CLEAN) > most {
+        of_trim(f, most - FS_BOUNCE)
     }
     alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
     alloc start := __peek32(rec + REC_NOW)
@@ -1879,6 +1978,7 @@ proc of_load(f, i) {
             __memcpy(page, __peek64(v + V_BUF) + k * FS_BLOCK, FS_BLOCK)
         }
         __poke64(rec + k * REC_SIZE + REC_PAGE, page)
+        of_clean += 1
         __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) + 1)
         k += 1
     }
@@ -1900,6 +2000,18 @@ proc of_page(f, i, writing) {
         }
     }
     alloc page := __peek64(rec + REC_PAGE)
+    if writing != 0 and pmm_is_shared(page & (-FS_BLOCK)) != 0 {
+        # A program that was started from this file has the page too, and keeps
+        # it as it is.
+        alloc own := pmm_alloc_page()
+        if own == 0 {
+            return 0 - ENOMEM
+        }
+        __memcpy(own, page & (-FS_BLOCK), FS_BLOCK)
+        pmm_free_page(page & (-FS_BLOCK))
+        page := own | (page & 1)
+        __poke64(rec + REC_PAGE, page)
+    }
     if writing != 0 and (page & 1) == 0 {
         alloc v := __peek64(f + OF_VOL)
         if __peek64(v + V_READONLY) != 0 {
@@ -1909,6 +2021,7 @@ proc of_page(f, i, writing) {
             return 0 - ENOSPC
         }
         __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) + 1)
+        of_clean -= 1
         __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) - 1)
         __poke64(f + OF_DIRTY, __peek64(f + OF_DIRTY) + 1)
         __poke64(f + OF_CHANGED, 1)
@@ -1963,7 +2076,10 @@ proc of_move(f, pos, space, addr, n, writing, how) {
             break
         }
         if space != 0 {
-            if uvm_copy(space, page + off, addr + done, part, how) == 0 {
+            alloc ok := 0
+            if how == UVM_LOAD and part == FS_BLOCK { ok := as_share(space, addr + done, page) }
+            if ok == 0 { ok := uvm_copy(space, page + off, addr + done, part, how) }
+            if ok == 0 {
                 err := 0 - EFAULT
                 if writing != 0 {
                     # What is after the end is always zeros.
@@ -2109,9 +2225,10 @@ proc of_write_pages(f) {
         __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - run)
         __poke64(f + OF_DIRTY, __peek64(f + OF_DIRTY) - run)
         __poke64(f + OF_CLEAN, __peek64(f + OF_CLEAN) + run)
+        of_clean += run
         i += run
     }
-    of_trim(f, OF_CLEAN_MAX)
+    of_trim(f, of_make_room(0))
     return 0
 }
 
@@ -2268,6 +2385,14 @@ proc of_put(f) {
             return r
         }
         alloc gone := __peek64(f + OF_ENT) < 0
+        if r == 0 and gone == 0 and __peek64(f + OF_CLEAN) != 0 and __peek64(v + V_DEAD) == 0 and __peek64(v + V_RAM) == 0 {
+            of_clock += 1
+            __poke64(f + OF_USED, of_clock)
+            __poke64(f + OF_REFS, 0)
+            of_kept += __peek64(f + OF_CLEAN)
+            fs_leave()
+            return 0
+        }
         alloc i := 0
         loop i < __peek64(f + OF_NRECS) {
             alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
