@@ -329,16 +329,15 @@ alloc of_table         := 0
 # One task at a time. The lock may be taken again by the task that has it, so
 # that a caller can hold it over several calls.
 #
-# With a disk that says when it is done, whoever has the lock sleeps while the
-# disk works. A task that does one thing after the other with files therefore has
-# it whenever another one runs, and has already taken it again when those that it
-# woke get to look. So the first of them that comes too late is the next one, and
-# until then nobody else gets it.
-alloc fs_waiting       := 0               # how many tasks sleep until it is free, or more
-
-proc fs_is_for(me) {
-    return fs_owner == me or (fs_owner == 0 and (fs_turn == 0 or fs_turn == me))
-}
+# Those that wait stand in a queue. When the lock becomes free the first of them is
+# woken, and until it runs anybody can have the lock: that saves a change to another
+# task for each short call. But who has waited for FS_PATIENCE is given the lock. Else
+# a program that writes to a slow disk would have it again and again, for seconds,
+# before one that only wants to know the size of a file.
+alloc fs_first         := 0               # slot + 1 of the task that waits longest
+alloc fs_last          := 0
+alloc FS_PATIENCE      := 20000           # microseconds. With 1000 many programs that all want
+                                          # it would hand it on with each call, which is slower.
 
 proc fs_enter() {
     if sched_enabled == 0 {
@@ -346,26 +345,57 @@ proc fs_enter() {
     }
     alloc me := sched_self() + 1
     alloc flags := hal_irq_save()
-    alloc woken := 0
-    loop fs_is_for(me) == 0 {
-        if woken != 0 and fs_turn == 0 { fs_turn := me }
+    if fs_owner != 0 and fs_owner != me {
+        fs_wait(me, flags)
+    }
+    fs_owner := me
+    fs_depth += 1
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Until nobody has the lock, or it was given to this task.
+proc fs_wait(me, flags) {
+    alloc s := sched_slot_ptr(me - 1)
+    loop fs_owner != 0 and fs_owner != me {
         alloc near := 0
-        if (flags & 0x200) != 0 {
+        if (flags & 0x200) != 0 and __peek64(s + TASK_FS_SINCE) == 0 {
             hal_irq_restore(flags)
             near := lock_is_near(LOCK_FILES)
             hal_irq_save()
         }
-        if near == 0 and fs_is_for(me) == 0 {
-            fs_waiting += 1
-            sched_wait(CHAN_FS, -1)
-            fs_waiting -= 1
-            woken := 1
+        if near == 0 and fs_owner != 0 {
+            if __peek64(s + TASK_FS_SINCE) == 0 {
+                __poke64(s + TASK_FS_SINCE, __rdtsc() | 1)
+                __poke64(s + TASK_FS_NEXT, 0)
+                if fs_last != 0 { __poke64(sched_slot_ptr(fs_last - 1) + TASK_FS_NEXT, me) } else { fs_first := me }
+                fs_last := me
+            }
+            sched_wait(s + TASK_FS_NEXT, -1)
         }
     }
-    if fs_turn == me { fs_turn := 0 }
-    fs_owner := me
-    fs_depth += 1
-    hal_irq_restore(flags)
+    return fs_wait_no_more(me - 1)
+}
+
+# Take a task out of the queue, if it is there.
+proc fs_wait_no_more(slot) {
+    alloc s := sched_slot_ptr(slot)
+    if __peek64(s + TASK_FS_SINCE) == 0 {
+        return 0
+    }
+    __poke64(s + TASK_FS_SINCE, 0)
+    alloc next := __peek64(s + TASK_FS_NEXT)
+    if fs_first == slot + 1 {
+        fs_first := next
+        if next == 0 { fs_last := 0 }
+        return 0
+    }
+    alloc before := fs_first
+    loop __peek64(sched_slot_ptr(before - 1) + TASK_FS_NEXT) != slot + 1 {
+        before := __peek64(sched_slot_ptr(before - 1) + TASK_FS_NEXT)
+    }
+    __poke64(sched_slot_ptr(before - 1) + TASK_FS_NEXT, next)
+    if next == 0 { fs_last := before }
     return 0
 }
 
@@ -377,10 +407,46 @@ proc fs_leave() {
     fs_depth -= 1
     if fs_depth == 0 {
         fs_owner := 0
-        if fs_waiting != 0 { sched_wake(CHAN_FS) }
+        if fs_first != 0 { fs_pass_on() }
     }
     hal_irq_restore(flags)
     return 0
+}
+
+# The lock is free: tell the one that waits longest, if there is one.
+proc fs_pass_on() {
+    if fs_first == 0 {
+        return 0
+    }
+    alloc s := sched_slot_ptr(fs_first - 1)
+    if __rdtsc() - __peek64(s + TASK_FS_SINCE) > FS_PATIENCE * tsc_per_us {
+        fs_owner := fs_first
+        fs_wait_no_more(fs_first - 1)
+    }
+    return sched_wake(s + TASK_FS_NEXT)
+}
+
+# For the self-test: whether this task waits, and whether the queue is whole.
+proc fs_is_waiting(pid) {
+    alloc at := fs_first
+    loop at != 0 {
+        if __peek64(sched_slot_ptr(at - 1) + TASK_PID) == pid { return 1 }
+        at := __peek64(sched_slot_ptr(at - 1) + TASK_FS_NEXT)
+    }
+    return 0
+}
+
+proc fs_queue_check() {
+    alloc at := fs_first
+    alloc last := 0
+    alloc n := 0
+    loop at != 0 and n < TASK_MAX {
+        if __peek64(sched_slot_ptr(at - 1) + TASK_FS_SINCE) == 0 { return 0 }
+        last := at
+        at := __peek64(sched_slot_ptr(at - 1) + TASK_FS_NEXT)
+        n += 1
+    }
+    return at == 0 and last == fs_last
 }
 
 # A task ended while it had the lock. The disk is fine, as it always is, but if
