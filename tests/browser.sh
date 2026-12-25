@@ -184,6 +184,8 @@ assert_eq "27 chains that keep a rule or break one, limits to names above all" \
     "$(tr -d '\r' < tests/browser/want/chains.txt)" "$(br chains tests/browser/chains.txt)"
 assert_eq "a name is the same in every kind of text that certificates use" "wrong: 0" \
     "$(br names tests/browser/names.txt | tail -n 1)"
+assert_eq "170 chains that are hard to judge (tests/browser/hard)" \
+    "$(tr -d '\r' < tests/browser/want/hard.txt)" "$(br hard tests/browser/hard/chains.txt)"
 
 assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
