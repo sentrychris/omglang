@@ -92,6 +92,7 @@ BESIDE=(
     os-net
     os-processors
     names
+    timed
     web
     scripts
     docs

@@ -1,0 +1,202 @@
+;;;omg
+
+# tests/timed/world.omg
+#
+# A computer with a clock that goes wrong, and a network with time servers, all
+# made up: for tools/timed/service.omg. A day passes in a moment. The kernel's
+# part (adjtimex) is done as Linux does it, and as adjtime.omg in OMG OS.
+
+import "../../tools/timed/packet.omg" as packet
+
+alloc NS := 1_000_000_000
+
+# Numbers that look like chance and are the same in every run.
+class Dice {
+    proc init(seed) { self.x := seed }
+    proc next(n) {
+        self.x := (self.x * 1_103_515_245 + 12_345) & 0x7FFFFFFF
+        return (self.x >> 8) % n
+    }
+}
+
+# How a server behaves. Times in microseconds.
+#   there, back   how long a packet needs
+#   noise         and up to so much longer, a different time for each
+#   wrong         how wrong its clock is
+#   lost          of 100 packets so many do not arrive
+#   says          "time", "unsure", "RATE", "DENY", "nothing", "nonsense", or
+#                 "far away": there is no way to it
+#   liar          somebody sends made-up answers first, with the wrong mark
+proc like(more) {
+    alloc s := {there: 9000, back: 9000, noise: 1500, wrong: 0, lost: 0, says: "time", liar: false, leap: 0, asked: 0,
+        last: -1, soonest: -1}
+    for k, v in more { s[k] := v }
+    return s
+}
+
+class World {
+    # `wrong_ppm` is how much too fast the computer's own counter is.
+    # `off` is how wrong its clock is at the start, in microseconds.
+    proc init(servers, names, wrong_ppm, off) {
+        self.servers := servers
+        self.names := names
+        self.rate := wrong_ppm / 1_000_000.0
+        self.truth := 1_798_200_000 * NS
+        self.raw := 5000 * NS                           # the counter
+        self.counted := 1000 * NS                       # the clock that is steered
+        self.wall := self.truth + off * 1000 - self.counted
+        self.dice := Dice(4711)
+        self.log := []
+        self.kept := []
+        self.shown := none
+        self.jumps := 0
+        self.back := false                              # did the time go back?
+        # adjtimex
+        self.status := 0x40
+        self.constant := 2
+        self.offset := 0.0
+        self.freq := 0.0                                # nanoseconds in a second
+        self.slew := 0.0
+        self.tick := 10_000
+        self.maxerror := 16_000_000
+    }
+
+    # --- time -----------------------------------------------------------------------
+
+    proc pass(us) {
+        alloc left := us * 1000                         # by the counter
+        loop left > 0 {
+            alloc more := (self.freq + self.slew + (self.tick - 10_000) * 100_000) / 1e9
+            alloc to_second := NS - self.counted % NS
+            alloc step := to_second - int(to_second * more / (1.0 + more)) + 1
+            if step > left { step := left }
+            alloc before := self.counted // NS
+            self.raw += step
+            self.truth += step - int(floor(step * self.rate + 0.5))
+            self.counted += step + int(floor(step * more + 0.5))
+            left -= step
+            if self.counted // NS > before { self.second() }
+        }
+        return none
+    }
+    proc second() {
+        self.slew := self.offset / pow(2.0, 2 + self.constant)
+        self.offset -= self.slew
+        self.maxerror += 500
+        if self.maxerror > 16_000_000 {
+            self.maxerror := 16_000_000
+            self.status := self.status | 0x40
+        }
+        return none
+    }
+    proc now() { return {raw: self.raw // 1000, time: (self.counted + self.wall) // 1000} }
+    # How wrong the clock is: more than 0 when it is fast.
+    proc wrong() { return (self.counted + self.wall - self.truth) // 1000 }
+
+    proc adjust(c) {
+        if has_key(c, "status") {
+            self.status := c.status
+        }
+        if has_key(c, "freq") { self.freq := c.freq * 1000.0 / 65536 }
+        if has_key(c, "tick") { self.tick := c.tick }
+        if has_key(c, "maxerror") { self.maxerror := c.maxerror }
+        if has_key(c, "constant") { self.constant := c.constant + 4 }
+        # The service always has the pace held (0x80), so nothing is learned here.
+        if has_key(c, "offset") and (self.status & 0x81) == 0x81 { self.offset := float(c.offset) * 1000 }
+        if has_key(c, "jump") {
+            self.wall += c.jump * 1000
+            self.jumps += 1
+            if c.jump < 0 { self.back := true }
+        }
+        return none
+    }
+
+    # --- the network ----------------------------------------------------------------
+
+    proc lookup(name) {
+        self.pass(20_000)
+        return has_key(self.names, name) ? self.names[name] : []
+    }
+
+    proc ask(address, data, ms, fits) {
+        alloc sent := self.now().raw
+        alloc none_came := proc() {
+            self.pass(ms * 1000 - (self.now().raw - sent))
+            return none
+        }
+        if not has_key(self.servers, address) { return none_came() }
+        alloc s := self.servers[address]
+        s.asked += 1
+        if s.last >= 0 {
+            alloc gap := (self.truth - s.last) // 1000
+            if s.soonest < 0 or gap < s.soonest { s.soonest := gap }
+        }
+        s.last := self.truth
+        if s.says == "far away" { return false }
+        if length(data) != 48 or data[0] != 0x23 { return none_came() }
+        if s.says == "nothing" or self.dice.next(100) < s.lost { return none_came() }
+        if s.liar {
+            self.pass(100)
+            alloc made := self.answer(s, data, 86_400_000_000)
+            made[24 + self.dice.next(8)] ^= 1 + self.dice.next(255)
+            if fits(made) { return [made, sent, self.now().raw] }
+        }
+        self.pass(s.there + self.dice.next(s.noise + 1))
+        alloc out := self.answer(s, data, 0)
+        self.pass(s.back + self.dice.next(s.noise + 1))
+        if self.now().raw - sent > ms * 1000 or not fits(out) { return none_came() }
+        return [out, sent, self.now().raw]
+    }
+
+    proc answer(s, data, more) {
+        if s.says == "nonsense" { return self.random(48 + self.dice.next(40)) }
+        alloc out := bytes_repeat(0, 48)
+        out[0] := s.leap << 6 | 0x24
+        out[1] := 2
+        out[2] := 6
+        out[3] := 256 - 23
+        if s.says == "unsure" { out[0] := 0xE4 }
+        if length(s.says) == 4 and s.says != "time" {
+            out[1] := 0
+            for i in 0..4 { out[12 + i] := string_bytes(s.says)[i] }
+        }
+        put(out, 4, 300)                                # a third of 20 ms
+        put(out, 8, 60)
+        for i in 0..8 { out[24 + i] := data[40 + i] }
+        put_time(out, 32, self.truth // 1000 + s.wrong + more)
+        self.pass(40)
+        put_time(out, 40, self.truth // 1000 + s.wrong + more)
+        return out
+    }
+
+    proc random(n) {
+        alloc out := bytes_repeat(0, n)
+        for i in 0..n { out[i] := self.dice.next(256) }
+        return out
+    }
+
+    # --- what it hears --------------------------------------------------------------
+
+    proc say(text) {
+        append(self.log, text)
+        return none
+    }
+    proc keep(state) {
+        append(self.kept, state)
+        return none
+    }
+    proc show(state) {
+        self.shown := state.status()
+        return none
+    }
+}
+
+proc put(out, at, v) {
+    for i in 0..4 { out[at + i] := v >> 24 - 8 * i & 255 }
+    return none
+}
+proc put_time(out, at, us) {
+    put(out, at, us // 1_000_000 + packet.TO_1970 & 0xFFFFFFFF)
+    put(out, at + 4, ((us % 1_000_000) << 32) // 1_000_000)
+    return none
+}
