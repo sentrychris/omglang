@@ -62,6 +62,7 @@ BESIDE=(
     os-boot
     os-system
     os-install
+    os-self
     os-net
     web
     scripts
