@@ -24,7 +24,8 @@ and `--dir`.
 
 **Random programs** (`fuzz programs`). `generate.omg` writes a program
 as a syntax tree and `print.omg` turns it into text, with a random
-layout. Then:
+layout. One in three is several files that import each other, with the
+same names in use in all of them. Then:
 
 - the text parses to the same tree again;
 - `omg --check` has nothing to say about it;
@@ -50,7 +51,8 @@ Nothing damaged is ever run: it might delete files.
 ## When it finds something
 
 It prints the seed and what differed, and leaves the program in `--dir`
-(`/tmp/omg-fuzz` unless you say otherwise). Each program has a seed of
+(`/tmp/omg-fuzz` unless you say otherwise), one of several files in a
+folder of its own as `p.omg` and the files it imports. Each program has a seed of
 its own, so this is enough to see one again:
 
 ```sh
@@ -102,8 +104,9 @@ test the area again.
 
 ## What it does not cover
 
-Imports, files, sockets, windows, foreign functions, raw mode, and most
-of `std/`.
+Files, sockets, windows, foreign functions and raw mode. The programs of
+the corpus run the reference through a part of `std/`; random ones do not
+use it.
 Loops are counted and procs only call ones above them, so nothing here
 tests a program that runs for long. The kinds of errors are compared and
 their wording is not, as everywhere in `tests/`.

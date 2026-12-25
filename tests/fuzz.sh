@@ -4,7 +4,7 @@
 # time. tests/fuzz/README.md says how to look for new ones by hand.
 #
 #   - the fuzzer's own reference interpreter against the conformance
-#     corpus, whose answers are stated
+#     corpus, whose answers are stated, and with it the standard library
 #   - damaged copies of real programs through the compiler, the back
 #     ends and the formatter
 #   - random programs every way, each held to the reference
@@ -67,11 +67,8 @@ if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.
     if [ "$(omg_default_target)" = c ]; then
         # omg and the fuzzer are programs built through C here, so the VM
         # and the reference do single operations as the C runtime does.
-        # There is then nothing to learn from comparing the VM with C, and
-        # a Float `%` can have another last digit than in JavaScript
-        # (docs/agents/known-issues.md), which Linux and Windows check.
+        # There is then nothing to learn from comparing the VM with C.
         FUZZ_KNOWN="$FUZZ_WAYS"
-        FUZZ_WAYS=vm,check,fmt
     else
         FUZZ_WAYS="$FUZZ_WAYS,built"
         FUZZ_KNOWN="$FUZZ_WAYS${FUZZ_C:+,$FUZZ_C}"

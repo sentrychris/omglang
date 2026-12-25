@@ -110,19 +110,69 @@ proc forget_lines(node) {
     }
 }
 
-# Parse `text` with its line numbers, and mark what `omg --check` says can
-# only fail: such a statement or expression gets its line below zero, for
-# the reference to see. Gives the tree and what --check has to say.
-proc mark_failing(text) {
+proc folder_of(path) {
+    alloc end := length(path)
+    loop end > 0 and path[end - 1] != "/" {
+        end -= 1
+    }
+    return path[0:end]
+}
+
+# The `import` statements anywhere in a tree.
+proc imports_in(node, found) {
+    if type_of(node) == 5 {
+        if length(node) == 4 and node[0] == "import" {
+            append(found, node)
+        } else {
+            for part in node {
+                imports_in(part, found)
+            }
+        }
+    }
+    return found
+}
+
+# Parse the file at `path` and those that it imports. Gives a list of
+# [path, tree], this one first.
+proc parse_files(path) {
+    alloc units := []
+    alloc seen := {}
+    proc one(file) {
+        seen[file] := true
+        if file_exists(file) == false { raise("no such file: " + file) }
+        alloc tree := cc.parse_program(file, cc.tokenize(without_returns(read_text(file)), file))
+        append(units, [file, tree])
+        for stmt in imports_in(tree, []) {
+            alloc wanted := cc.cc_resolve_import_path(stmt[1], file)
+            if has_key(seen, wanted) == false { one(wanted) }
+        }
+    }
     cc.compile_reset()
-    alloc tree := cc.parse_program("program", cc.tokenize(text, "program"))
-    alloc said := types.check([["program", tree]])
+    one(path)
+    return units
+}
+
+# Parse the program at `path` with its line numbers, and mark what `omg
+# --check` says can only fail: such a statement or expression gets its line
+# below zero, for the reference to see. Gives the tree, those of all files by
+# path, with these paths in the `import` statements, and what --check has to
+# say.
+proc mark_failing(path) {
+    alloc units := parse_files(path)
+    alloc said := types.check(units)
     for node in types.failing_nodes() {
         if node[-1] > 0 {
             node[-1] := 0 - node[-1]
         }
     }
-    return [tree, said]
+    alloc sources := {}
+    for unit in units {
+        for stmt in imports_in(unit[1], []) {
+            stmt[1] := cc.cc_resolve_import_path(stmt[1], unit[0])
+        }
+        sources[unit[0]] := unit[1]
+    }
+    return {tree: units[0][1], sources: sources, said: said}
 }
 
 # The error of `f()`, or "".
@@ -236,10 +286,20 @@ proc after_path(line) {
     return at < 0 ? line : line[at:]
 }
 
-# Run `text` each way in `ways` and hold it to what the reference says.
-# Gives a list of [way, class of failure, detail].
+# Are these the same lines? Those of several files may come in another order.
+proc same_lines(a, b) {
+    alloc count := {}
+    for line in a { count[line] := (line in count ? count[line] : 0) + 1 }
+    for line in b {
+        if (line in count) == false or count[line] == 0 { return false }
+        count[line] -= 1
+    }
+    return length(a) == length(b)
+}
+
+# Run p.omg, whose text this is, each way in `ways` and hold it to what the
+# reference says. Gives a list of [way, class of failure, detail].
 proc run_ways(text, wanted, ways) {
-    write_text(options.dir + "/p.omg", text)
     subprocess(["sh", "-c", script(ways)])
     alloc want_out := list_join(wanted.out + [""], "\n")
     alloc want_kind := ""
@@ -253,7 +313,7 @@ proc run_ways(text, wanted, ways) {
         if way == "check" {
             alloc said := read_text(options.dir + "/check.out") + read_text(options.dir + "/check.err")
             alloc lines := [after_path(line) for line in lines_of(said) if line != ""]
-            if lines != [after_path(line) for line in wanted.said] {
+            if same_lines(lines, [after_path(line) for line in wanted.said]) == false {
                 append(bad, [way, "reports something else", last_line(said)])
             }
             continue
@@ -312,43 +372,92 @@ proc deadline() {
     return time_ms() + options.seconds * 1000
 }
 
+# A program of several files is one tree as well: the others stand at its
+# start, each as ["file", name, block]. This takes it apart, into the
+# statements by the name of the file. The program itself is "p.omg".
+proc files_of(program) {
+    alloc files := {}
+    alloc rest := []
+    for stmt in program {
+        if stmt[0] == "file" {
+            files[stmt[1]] := prelude + stmt[2][1]
+        } else {
+            append(rest, stmt)
+        }
+    }
+    files["p.omg"] := prelude + rest
+    return files
+}
+
+alloc last_files := {}      # those of the program before, by name
+
 # What is wrong with one program: a list as `run_ways` gives, with checks
 # of the front end added. `skipped` is why it was not run, or "".
 proc examine(program, layout, ways) {
-    printer.set_random(layout)
-    alloc text := printer.print_program(prelude + program)
-    printer.set_random(false)
+    alloc files := files_of(program)
+    alloc texts := {}
     alloc bad := []
-    # Printing and parsing again gives the same tree.
-    alloc again := false
-    proc parse_again() {
-        again := parse(text)
-    }
-    alloc err := error_of(parse_again)
-    if err != "" {
-        append(bad, ["parser", "does not parse", err])
-    } elif again != prelude + program {
-        append(bad, ["parser", "another tree", ""])
+    for name, statements in files {
+        printer.set_random(layout)
+        alloc text := printer.print_program(statements)
+        printer.set_random(false)
+        texts[name] := text
+        # Printing and parsing again gives the same tree.
+        alloc again := false
+        proc parse_again() {
+            again := parse(text)
+        }
+        alloc err := error_of(parse_again)
+        if err != "" {
+            append(bad, ["parser", "does not parse", err])
+        } elif again != statements {
+            append(bad, ["parser", "another tree", ""])
+        }
     }
     if length(bad) > 0 {
-        return {bad: bad, skipped: "", text: text}
+        return {bad: bad, skipped: "", texts: texts}
     }
-    alloc marked := mark_failing(text)
-    alloc wanted := reference.run(marked[0], STEP_LIMIT)
-    wanted.said := marked[1]
-    told += length(marked[1])
+    # What an earlier program has left there must not be found.
+    for name in last_files { if (name in texts) == false { file_remove(options.dir + "/" + name) } }
+    last_files := texts
+    write_files(options.dir, texts)
+    alloc marked := mark_failing(options.dir + "/p.omg")
+    alloc wanted := reference.run(marked.tree, marked.sources, STEP_LIMIT)
+    wanted.said := marked.said
+    told += length(marked.said)
     if length(wanted.alarms) > 0 {
-        append(bad, ["types", "false alarm", wanted.alarms[0] + ": " + list_join(marked[1], " | ")])
-        return {bad: bad, skipped: "", text: text}
+        append(bad, ["types", "false alarm", wanted.alarms[0] + ": " + list_join(marked.said, " | ")])
+        return {bad: bad, skipped: "", texts: texts}
     }
     if wanted.abort != "" {
-        return {bad: bad, skipped: wanted.abort, text: text}
+        return {bad: bad, skipped: wanted.abort, texts: texts}
     }
     if reference.starts_with(wanted.error, "RuntimeError: reference:") {
         append(bad, ["reference", "failed", wanted.error])
-        return {bad: bad, skipped: "", text: text}
+        return {bad: bad, skipped: "", texts: texts}
     }
-    return {bad: run_ways(text, wanted, ways), skipped: "", text: text}
+    return {bad: run_ways(texts["p.omg"], wanted, ways), skipped: "", texts: texts}
+}
+
+# Write the files of a program into a folder.
+proc write_files(folder, texts) {
+    for name, text in texts {
+        if folder_of(name) != "" { make_dir(folder + "/" + folder_of(name)) }
+        write_text(folder + "/" + name, text)
+    }
+}
+
+# Write a program to `name`.omg, or if it has several files to p.omg in a
+# folder of that name. Gives the path.
+proc keep(name, texts) {
+    alloc path := options.dir + "/" + name
+    if length(texts) == 1 {
+        write_text(path + ".omg", texts["p.omg"])
+        return path + ".omg"
+    }
+    make_dir(path)
+    write_files(path, texts)
+    return path + "/p.omg"
 }
 
 proc split_ways(text) {
@@ -403,6 +512,9 @@ proc shrink_failure(program, first, name) {
     alloc saved := prelude
     alloc whole := saved + program
     prelude := []
+    for stmt in program {
+        if stmt[0] == "file" { put_first(stmt[2][1], saved) }
+    }
     alloc at := 0
     loop at < length(whole) - length(program) {
         alloc without := whole[:at] + whole[at + 1:]
@@ -413,14 +525,25 @@ proc shrink_failure(program, first, name) {
             at += 1
         }
     }
-    alloc text := printer.print_program(whole)
-    write_text(options.dir + "/" + name, text)
-    emit "    made smaller in " + tries + " tries: " + options.dir + "/" + name
-    emit text
-    for b in examine(whole, false, ways).bad {
+    alloc result := examine(whole, false, ways)
+    emit "    made smaller in " + tries + " tries: " + keep(name, result.texts)
+    for file, text in result.texts {
+        if length(result.texts) > 1 { emit "--- " + file }
+        emit text
+    }
+    for b in result.bad {
         emit "    " + b[0] + ": " + b[1] + ": " + b[2]
     }
     prelude := saved
+}
+
+# Put `items` in front of what is in `xs`.
+proc put_first(xs, items) {
+    alloc old := xs[:]
+    list_truncate(xs, 0)
+    for item in items + old {
+        append(xs, item)
+    }
 }
 
 proc copy_tree(node) {
@@ -451,13 +574,12 @@ proc fuzz_programs() {
         }
         if length(result.bad) > 0 {
             failures += 1
-            write_text(options.dir + "/fail-" + seed + ".omg", result.text)
-            emit "FAIL seed " + seed + "  (" + options.dir + "/fail-" + seed + ".omg)"
+            emit "FAIL seed " + seed + "  (" + keep("fail-" + seed, result.texts) + ")"
             for b in result.bad {
                 emit "    " + b[0] + ": " + b[1] + ": " + b[2]
             }
             if options.shrink {
-                shrink_failure(program, result.bad[0], "small-" + seed + ".omg")
+                shrink_failure(program, result.bad[0], "small-" + seed)
             }
         }
         seed += 1
@@ -474,12 +596,27 @@ proc show_program() {
     alloc below := random_below(options.seed)
     alloc program := generate.program(below, options.cases)
     printer.set_random(below)
-    print(printer.print_program(prelude + program))
+    alloc files := files_of(program)
+    for name, statements in files {
+        if length(files) > 1 { emit "--- " + name }
+        print(printer.print_program(statements))
+    }
     printer.set_random(false)
 }
 
 proc shrink_file(path) {
-    alloc program := parse(read_text(path))
+    alloc here := folder_of(path)
+    alloc program := []
+    alloc others := []
+    for unit in parse_files(path) {
+        forget_lines(unit[1])
+        if unit[0] == path {
+            program := unit[1]
+        } elif reference.starts_with(unit[0], here) and reference.starts_with(unit[0][length(here):], "/") == false {
+            append(others, ["file", unit[0][length(here):], ["block", unit[1], 0]])
+        }
+    }
+    program := others + program
     prelude := []
     alloc result := examine(program, false, split_ways(options.ways))
     if result.skipped != "" {
@@ -492,7 +629,7 @@ proc shrink_file(path) {
     for b in result.bad {
         emit "    " + b[0] + ": " + b[1] + ": " + b[2]
     }
-    shrink_failure(program, result.bad[0], "small.omg")
+    shrink_failure(program, result.bad[0], "small")
     return 1
 }
 
@@ -522,19 +659,16 @@ proc check_corpus(paths) {
             }
         }
         alloc answers := path[0:length(path) - 4] + ".expected"
-        alloc imports := false
-        for stmt in tree {
-            if stmt[0] == "import" { imports := true }
-        }
-        if file_exists(answers) and imports == false {
+        # Workers are this same program once more, which is the fuzzer here.
+        if file_exists(answers) and str_find(text, "import \"std/workers\"") < 0 {
             run_count += 1
-            alloc marked := mark_failing(text)
-            alloc done := reference.run_known(marked[0], path)
+            alloc marked := mark_failing(path)
+            alloc done := reference.run_known(marked.tree, marked.sources, path)
             for alarm in done.alarms {
                 emit "FAIL " + path + ": --check says that it cannot work, but it does: " + alarm
                 failures += 1
             }
-            told += length(marked[1])
+            told += length(marked.said)
             alloc printed := list_join(done.out + [""], "\n")
             alloc wanted := without_returns(read_text(answers))
             if printed != wanted {

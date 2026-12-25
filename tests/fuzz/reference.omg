@@ -14,17 +14,24 @@
 # time, from plain loops and calls. Only single operations on two values
 # (`+`, `<`, a builtin) are left to the program this runs in.
 #
-# It covers what tests/fuzz/generate.omg writes, not the whole language:
-# there are no imports, for one.
+# It covers what tests/fuzz/generate.omg writes, not the whole language.
 
 import "../../src/compiler.omg" as cc
 
 # === State ================================================================
 
 alloc rf_out := []          # what the program has printed, a piece per emit
+# The names of the file whose code is running. A proc brings those of its
+# own file along (see `go_home`).
 alloc rf_globals := {}      # name -> value
 alloc rf_procs := {}        # top-level procs: name -> value
+alloc rf_types := {}        # the types of its variables that have one
 alloc rf_declared := {}     # what the top level declares
+# Every file has a prefix, "" for the program itself. A string with the
+# prefix and the name of a top-level proc can be called from anywhere.
+alloc rf_by_text := {}
+alloc rf_sources := {}      # files that can be imported: path -> statements
+alloc rf_loaded := {}       # those that were: path -> {prefix, globals}
 alloc rf_steps := 0
 alloc rf_step_limit := 0
 # Why the run was given up, or "": too many steps, or a behaviour that is
@@ -177,17 +184,20 @@ proc reraise(err) {
 #
 # A frame is {cells, captured, own, comps, top}. `cells` maps the names of
 # this call to one-element lists, so that a closure can hold on to the
-# variable and not only its value. `own` has the names that the proc
-# declares somewhere: they never mean a global, also before they have a
-# value. `comps` is a stack like `cells`, for the variables of the
-# comprehensions being worked out. At the top level names are globals and
-# hold plain values.
-
+# variable and not only its value, and `captured` is the same for the
+# variables of the procs around this one. `own` has the names that the
+# proc declares somewhere. `comps` is a stack like `cells`, for the
+# variables of the comprehensions being worked out. At the top level names
+# are globals and hold plain values.
+#
+# What a name means depends on where it stands in the text. Below its
+# `alloc` it is the proc's own variable, and above that the one of a proc
+# around this one if there is such a thing. A name that the proc declares
+# anywhere is never a global. `mark_names` finds out what stands above
+# what, once for each proc, and writes it into the tree.
 #
 # `types` has the types of the variables in reach that have one, except for
 # globals, which are in rf_types.
-
-alloc rf_types := {}
 
 proc new_frame(captured, own, types) {
     return {cells: {}, captured: captured, own: own, comps: [], top: false, types: types, result: false}
@@ -307,7 +317,86 @@ proc add_declared(stmt, names) {
     }
 }
 
-proc cell_of(frame, name) {
+# How long a node is without its mark. The mark goes in front of the line,
+# which is last. A name, and a statement that writes to one, gets whether its
+# declaration is further up; a class, and the body of a proc inside another,
+# all the names that are declared further up.
+alloc UNMARKED := freeze({"id": 3, "assign": 4, "aug_assign": 5, "block": 3, "class": 8})
+
+proc mark(node, value) {
+    if length(node) == UNMARKED[node[0]] {
+        alloc line := node[-1]
+        node[-1] := value
+        append(node, line)
+    }
+}
+
+proc mark_of(node, otherwise) {
+    return length(node) > UNMARKED[node[0]] ? node[-2] : otherwise
+}
+
+# Go through a proc's body from top to bottom. `above` has the parameters
+# and what has been declared so far.
+proc mark_names(node, above) {
+    if type_of(node) != 5 or length(node) == 0 {
+        return none
+    }
+    alloc kind := node[0]
+    if kind == "id" {
+        mark(node, has_key(above, node[1]))
+    } elif kind == "assign" {
+        mark_names(node[2], above)
+        mark(node, has_key(above, node[1]))
+    } elif kind == "aug_assign" {
+        mark_names(node[3], above)
+        mark(node, has_key(above, node[1]))
+    } elif kind == "import" {
+        above[node[2]] := true
+    } elif kind == "decl" or kind == "destr_decl" {
+        # The value is worked out before there is a variable.
+        mark_names(node[2], above)
+        if kind == "decl" and length(node) > 4 { mark_names(node[4][1], above) }
+        add_target(node[1], above)
+    } elif kind == "for" {
+        mark_names(node[2], above)
+        add_target(node[1], above)
+        add_target(node[4], above)
+        mark_names(node[3], above)
+    } elif kind == "try" {
+        mark_names(node[1], above)
+        add_target(node[2], above)
+        mark_names(node[3], above)
+        mark_names(node[4], above)
+    } elif kind == "anon_func" {
+        mark(node[2], {**above})
+    } elif kind == "func" {
+        above[node[1]] := true
+        above["proc " + node[1]] := true
+        mark(node[3], {**above})
+    } elif kind == "class" {
+        mark_names(node[2], above)
+        above[node[1]] := true
+        above["proc " + node[1]] := true
+        mark(node, {**above})
+        for field in node[4] {
+            mark_names(field[1], above)
+        }
+    } elif kind == "dict" {
+        for pair in node[1] {
+            mark_names(pair[1], above)
+        }
+    } else {
+        for part in node {
+            mark_names(part, above)
+        }
+    }
+}
+
+# In place of the variable when it has no value (yet).
+alloc UNSET := "unset"
+
+# The variable that a name means: its cell, UNSET, or false for a global.
+proc cell_of(frame, name, is_below) {
     alloc i := length(frame.comps) - 1
     loop i >= 0 {
         if has_key(frame.comps[i], name) {
@@ -315,45 +404,42 @@ proc cell_of(frame, name) {
         }
         i -= 1
     }
-    if has_key(frame.cells, name) {
+    alloc is_own := has_key(frame.own, name)
+    if has_key(frame.cells, name) and (is_below or is_own == false) {
         return frame.cells[name]
+    }
+    if is_below {
+        return UNSET
     }
     if has_key(frame.captured, name) {
         return frame.captured[name]
     }
+    if is_own {
+        # Above the declaration, but a loop may have been there before.
+        return has_key(frame.cells, name) ? frame.cells[name] : UNSET
+    }
     return false
 }
 
-# A nested proc uses a name that the proc around it declares, but has not
-# given a value yet. What it means depends on whether the declaration is
-# above or below the nested proc in the text, and that is not known here.
-proc unset(cell) {
-    if cell == "unset" {
-        give_up("a variable from around, before it has a value")
-    }
-}
-
-proc load(frame, name) {
-    alloc cell := cell_of(frame, name)
+proc load(frame, name, is_below) {
+    alloc cell := cell_of(frame, name, is_below)
     if type_of(cell) == 5 {
         return cell[0]
     }
-    unset(cell)
-    if has_key(rf_globals, name) and has_key(frame.own, name) == false {
+    if cell == false and has_key(rf_globals, name) {
         return rf_globals[name]
     }
     undefined(name)
 }
 
-proc store(frame, name, value) {
+proc store(frame, name, value, is_below) {
     test_store(frame, name, value)
-    alloc cell := cell_of(frame, name)
+    alloc cell := cell_of(frame, name, is_below)
     if type_of(cell) == 5 {
         cell[0] := value
         return none
     }
-    unset(cell)
-    if has_key(rf_globals, name) and has_key(frame.own, name) == false {
+    if cell == false and has_key(rf_globals, name) {
         rf_globals[name] := value
         return none
     }
@@ -369,17 +455,17 @@ proc declare(frame, name, value) {
     }
 }
 
-# Every variable a closure made here can see, by reference.
-proc visible(frame) {
-    alloc all := {}
+# Every variable that a closure made here can see, by reference. `node` is
+# the body of the proc, or the class. One that has no value now does not get
+# one later. That a proc has a certain name is known in all of the proc
+# around it (see `calls_builtin`).
+proc visible(frame, node) {
+    alloc all := {**frame.captured}
+    for name in dict_keys(mark_of(node, frame.cells)) {
+        all[name] := has_key(frame.cells, name) ? frame.cells[name] : UNSET
+    }
     for name in dict_keys(frame.own) {
-        all[name] := "unset"
-    }
-    for name, cell in frame.captured {
-        all[name] := cell
-    }
-    for name, cell in frame.cells {
-        all[name] := cell
+        if starts_with(name, "proc ") { all[name] := true }
     }
     for vars in frame.comps {
         for name, cell in vars {
@@ -393,13 +479,31 @@ proc visible(frame) {
 #
 # A proc of the program is a proc here that takes the list of arguments.
 
+# The names of the file whose code is running, and to go over to those of
+# another one.
+proc at_home() {
+    return [rf_globals, rf_procs, rf_types, rf_declared]
+}
+
+proc go_home(home) {
+    rf_globals := home[0]
+    rf_procs := home[1]
+    rf_types := home[2]
+    rf_declared := home[3]
+}
+
 # `sig` is [{parameter: type}, type of the result or false, the default
 # values of the last parameters], or false, and `around` the types in reach
 # where the proc is written.
 proc make_proc(name, params, body, captured, sig, around) {
     alloc me := [none]
+    # What the proc declares, once the whole body has been gone through.
     alloc own := {}
-    add_declared(body, own)
+    for p in params {
+        own[p] := true
+    }
+    mark_names(body, own)
+    alloc home := at_home()
     alloc types := {}
     for v, type in around {
         if has_key(own, v) == false and v in params == false {
@@ -449,6 +553,8 @@ proc make_proc(name, params, body, captured, sig, around) {
         if length(argv) < least or length(argv) > length(params) {
             type_error("wrong number of arguments")
         }
+        alloc from := at_home()
+        go_home(home)
         if length(argv) < length(params) {
             argv := complete(argv)
         }
@@ -474,11 +580,13 @@ proc make_proc(name, params, body, captured, sig, around) {
         alloc done := exec_block(frame, body)
         rf_depth -= 1
         if done != false and done[0] == "return" {
+            go_home(from)
             return done[1]
         }
         if sig != false and sig[1] != false {
             test_type(frame, sig[1], none)
         }
+        go_home(from)
         return none
     }
     me[0] := run
@@ -498,10 +606,10 @@ proc call_value(f, argv) {
         }
     }
     if type_of(f) == 4 {
-        if has_key(rf_procs, f) == false {
+        if has_key(rf_by_text, f) == false {
             undefined(f)
         }
-        f := rf_procs[f]
+        f := rf_by_text[f]
     }
     if type_of(f) != 7 {
         type_error("not callable")
@@ -610,7 +718,7 @@ proc make_class(frame, stmt) {
     declare(frame, stmt[1], cls)
     alloc captured := {}
     if frame.top == false {
-        captured := visible(frame)
+        captured := visible(frame, stmt)
     }
     captured["super"] := [parent]
     proc method(m) {
@@ -628,12 +736,14 @@ proc make_class(frame, stmt) {
         cls[m[0]] := make_proc("", m[1], m[2], captured, length(m) > 4 ? m[4] : false, frame.types)
         append(static_procs, m[0])
     }
-    append(field_steps, [stmt[3], captured, [m[0] for m in stmt[5]]])
+    append(field_steps, [stmt[3], captured, [m[0] for m in stmt[5]], at_home()])
     proc construct(argv) {
         step()
         alloc obj := {}
         obj[CLASS_OF] := cls
+        alloc from := at_home()
         for s in field_steps {
+            go_home(s[3])
             # A method takes the place of an inherited field.
             for name in s[2] {
                 if has_key(obj, name) {
@@ -646,6 +756,7 @@ proc make_class(frame, stmt) {
                 obj[f[0]] := eval(init_frame, f[1])
             }
         }
+        go_home(from)
         methods["init"]([obj] + argv)
         return obj
     }
@@ -1035,6 +1146,13 @@ proc eval_args(frame, nodes) {
     return argv
 }
 
+# What the standard library raises its errors with, besides `raise`.
+alloc RAISERS := freeze({
+    "_omg_vm_syntax_error_handle": "SyntaxError",
+    "_omg_vm_type_error_handle": "TypeError",
+    "_omg_vm_undef_ident_error_handle": "UndefinedIdentError",
+    "_omg_vm_value_error_handle": "ValueError"})
+
 # A proc or class of the program goes before the builtin with its name.
 proc calls_builtin(frame, name) {
     alloc own := "proc " + name
@@ -1045,7 +1163,7 @@ proc eval_call(frame, node) {
     alloc callee := node[1]
     if callee[0] == "id" {
         alloc name := callee[1]
-        if name == "raise" or name == "panic" {
+        if name == "raise" or name == "panic" or has_key(RAISERS, name) {
             alloc argv := eval_args(frame, node[2])
             if length(argv) == 0 {
                 raise("")
@@ -1054,15 +1172,16 @@ proc eval_call(frame, node) {
                 type_error("wrong number of arguments")
             }
             needs_text(argv[0])
+            if has_key(RAISERS, name) {
+                reraise(RAISERS[name] + ": " + argv[0])
+            }
             raise(argv[0])
         }
         if calls_builtin(frame, name) {
             alloc argv := eval_args(frame, node[2])
             return call_builtin_checked(name, argv)
         }
-        alloc cell := cell_of(frame, name)
-        unset(cell)
-        if type_of(cell) != 5 and has_key(frame.own, name) == false {
+        if cell_of(frame, name, mark_of(callee, false)) == false {
             if has_key(rf_procs, name) {
                 # A direct call: the proc itself, whatever its name holds.
                 return rf_procs[name](eval_args(frame, node[2]))
@@ -1090,6 +1209,9 @@ proc eval_call(frame, node) {
 
 proc call_builtin_checked(name, argv) {
     alloc count := length(argv)
+    if name == "exit" or name == "exit_with_error" {
+        give_up("the program ends by itself")
+    }
     if name == "has_key" and count == 2 {
         return has_name(argv[0], argv[1])
     }
@@ -1109,8 +1231,8 @@ proc bind(frame, target, value) {
     if type_of(target) == 4 {
         declare(frame, target, value)
     } else {
-        proc declare_it(name, v) {
-            declare(frame, name, v)
+        proc declare_it(target, v) {
+            declare(frame, target[1], v)
         }
         destructure(target, value, declare_it)
     }
@@ -1129,7 +1251,7 @@ proc destructure(pattern, value, assign) {
         if items[i][0] == "pattern" {
             destructure(items[i], value[i], assign)
         } elif items[i][1] != "_" {
-            assign(items[i][1], value[i])
+            assign(items[i], value[i])
         }
         i += 1
     }
@@ -1144,8 +1266,8 @@ proc eval_comprehension(frame, var1, var2, iter, cond, add) {
         }
         step()
         alloc vars := {}
-        proc declare_here(name, v) {
-            vars[name] := [v]
+        proc declare_here(target, v) {
+            vars[target[1]] := [v]
         }
         proc bind_here(target, v) {
             if type_of(target) == 4 {
@@ -1203,10 +1325,10 @@ proc eval_node(frame, node) {
         return none
     }
     if kind == "id" {
-        return load(frame, node[1])
+        return load(frame, node[1], mark_of(node, false))
     }
     if kind == "self" {
-        return load(frame, "self")
+        return load(frame, "self", has_key(frame.cells, "self"))
     }
     if kind == "fstr" {
         alloc text := ""
@@ -1291,16 +1413,16 @@ proc eval_node(frame, node) {
         return eval_call(frame, node)
     }
     if kind == "super_call" {
-        alloc parent := load(frame, "super")
+        alloc parent := load(frame, "super", false)
         alloc methods := parent["__rf_class__"].methods
         alloc method := methods[node[1]]
-        alloc obj := load(frame, "self")
+        alloc obj := load(frame, "self", has_key(frame.cells, "self"))
         return method([obj] + eval_args(frame, node[2]))
     }
     if kind == "anon_func" {
         alloc captured := {}
         if frame.top == false or length(frame.comps) > 0 {
-            captured := visible(frame)
+            captured := visible(frame, node[2])
         }
         return make_proc("", node[1], node[2], captured, length(node) > 4 ? node[4] : false, frame.types)
     }
@@ -1331,6 +1453,10 @@ proc eval_node(frame, node) {
             if node[2 + i] != false {
                 bounds[i] := eval(frame, node[2 + i])
             }
+        }
+        if node[4] != false and type_of(bounds[2]) == 0 {
+            # Nothing at all will do for a bound, and not for the step.
+            type_error("the step has to be an Int")
         }
         return stepped_slice(base, bounds[0], bounds[1], bounds[2])
     }
@@ -1598,6 +1724,7 @@ proc attempt(frame, block) {
     alloc done := false
     alloc depth := length(frame.comps)
     alloc call_depth := rf_depth
+    alloc from := at_home()
     try {
         done := exec_block(frame, block)
     } except err {
@@ -1608,6 +1735,7 @@ proc attempt(frame, block) {
     }
     list_truncate(frame.comps, depth)
     rf_depth := call_depth
+    go_home(from)
     return done
 }
 
@@ -1628,13 +1756,14 @@ proc exec_statement(frame, stmt) {
     }
     if kind == "assign" {
         alloc v := eval(frame, stmt[2])
-        store(frame, stmt[1], v)
+        store(frame, stmt[1], v, mark_of(stmt, false))
         return false
     }
     if kind == "aug_assign" {
-        alloc old := load(frame, stmt[1])
+        alloc is_below := mark_of(stmt, false)
+        alloc old := load(frame, stmt[1], is_below)
         alloc by := eval(frame, stmt[3])
-        store(frame, stmt[1], binary_op(stmt[2], old, by))
+        store(frame, stmt[1], binary_op(stmt[2], old, by), is_below)
         return false
     }
     if kind == "destr_decl" {
@@ -1644,8 +1773,8 @@ proc exec_statement(frame, stmt) {
     }
     if kind == "destr_assign" {
         alloc v := eval(frame, stmt[2])
-        proc store_it(name, item) {
-            store(frame, name, item)
+        proc store_it(target, item) {
+            store(frame, target[1], item, mark_of(target, false))
         }
         destructure(stmt[1], v, store_it)
         return false
@@ -1795,7 +1924,7 @@ proc exec_statement(frame, stmt) {
         }
         declare(frame, stmt[1], none)
         alloc cell := frame.cells[stmt[1]]
-        cell[0] := make_proc(stmt[1], stmt[2], stmt[3], visible(frame), length(stmt) > 5 ? stmt[5] : false, frame.types)
+        cell[0] := make_proc(stmt[1], stmt[2], stmt[3], visible(frame, stmt[3]), length(stmt) > 5 ? stmt[5] : false, frame.types)
         return false
     }
     if kind == "class" {
@@ -1805,55 +1934,129 @@ proc exec_statement(frame, stmt) {
     if kind == "block" {
         return exec_block(frame, stmt)
     }
+    if kind == "import" {
+        declare(frame, stmt[2], exports_of(stmt[1], frame.top))
+        return false
+    }
     raise("reference: unknown statement " + kind)
+}
+
+# === Files ================================================================
+
+# Run the statements of one file, whose names are at home now. Its top-level
+# procs can be called from the start. The name of one holds it as a value
+# only once the statement that defines it has run.
+proc run_file(statements, prefix) {
+    alloc frame := new_frame({}, {}, {})
+    frame.top := true
+    for stmt in statements {
+        add_types(stmt, rf_types)
+        add_declared(stmt, rf_declared)
+    }
+    for stmt in statements {
+        if stmt[0] == "func" {
+            alloc f := make_proc("", stmt[2], stmt[3], {}, length(stmt) > 5 ? stmt[5] : false, {})
+            if stmt[1] == "show_float" and rf_lenient == false {
+                f := native_show_float
+            }
+            rf_procs[stmt[1]] := f
+            rf_by_text[prefix + stmt[1]] := f
+        }
+    }
+    for stmt in statements {
+        run_for_procs(stmt, false)
+        exec(frame, stmt)
+    }
+}
+
+# A file whose first `import` stands inside a proc runs before the statement
+# at the top level which has the proc. `inside`: is `node` part of one?
+proc run_for_procs(node, inside) {
+    if type_of(node) != 5 or length(node) == 0 {
+        return none
+    }
+    if node[0] == "import" and length(node) == 4 {
+        if inside { run_module(node[1]) }
+        return none
+    }
+    inside := inside or node[0] == "func" or node[0] == "anon_func" or node[0] == "class"
+    for part in node {
+        run_for_procs(part, inside)
+    }
+}
+
+# Run the file at `path` if it has not been.
+proc run_module(path) {
+    if has_key(rf_loaded, path) {
+        return none
+    }
+    if has_key(rf_sources, path) == false {
+        raise("reference: no such file: " + path)
+    }
+    alloc from := at_home()
+    go_home([{}, {}, {}, {}])
+    alloc prefix := "__mod_" + (length(rf_loaded) + 1) + "__"
+    rf_loaded[path] := {prefix: prefix, globals: rf_globals}
+    run_file(rf_sources[path], prefix)
+    go_home(from)
+}
+
+# What `import` gives a name to: a frozen dict with what the file declares
+# at its top level. The file runs the first time only. A variable is there
+# with the value it has now, and a proc as a string.
+proc exports_of(path, at_top) {
+    if at_top {
+        run_module(path)
+    } elif has_key(rf_loaded, path) == false {
+        give_up("a proc that is called before its import has run")
+    }
+    alloc statements := rf_sources[path]
+    alloc file := rf_loaded[path]
+    alloc found := {}
+    for stmt in statements {
+        if stmt[0] == "decl" or stmt[0] == "class" {
+            found[stmt[1]] := file.globals[stmt[1]]
+        } elif stmt[0] == "destr_decl" {
+            alloc names := {}
+            add_target(stmt[1], names)
+            for name in dict_keys(names) {
+                found[name] := file.globals[name]
+            }
+        } elif stmt[0] == "func" {
+            found[stmt[1]] := file.prefix + stmt[1]
+        }
+    }
+    return freeze(found)
 }
 
 # === Entry point ==========================================================
 
-# Run a program, given as the list of its statements.
+# Run a program, given as the list of its statements. `sources` has those
+# of the files that it can import, by path. Leaves marks in the trees.
 #
 #   out    what it prints, one piece per `emit`
 #   error  the error that ended it, "" when it ended by itself
 #   abort  why the run was given up, "" when it was not
 #   alarms what went well although `omg --check` says that it cannot
-proc run(program, step_limit) {
-    return run_with({}, program, step_limit)
+proc run(program, sources, step_limit) {
+    return run_with({}, program, sources, step_limit)
 }
 
-proc run_with(globals, program, step_limit) {
+proc run_with(globals, program, sources, step_limit) {
     rf_out := []
     rf_alarms := []
-    rf_globals := globals
-    rf_procs := {}
+    go_home([globals, {}, {}, {}])
+    rf_by_text := {}
+    rf_sources := sources
+    rf_loaded := {}
     rf_bound := []
     rf_steps := 0
     rf_step_limit := step_limit
     rf_abort := ""
     rf_depth := 0
-    alloc frame := new_frame({}, {}, {})
-    rf_types := {}
-    rf_declared := {}
-    for stmt in program {
-        add_types(stmt, rf_types)
-        add_declared(stmt, rf_declared)
-    }
-    frame.top := true
-    # A top-level proc can be called from the start. Its name holds it as
-    # a value only once the statement that defines it has run.
-    for stmt in program {
-        if stmt[0] == "func" {
-            alloc f := make_proc("", stmt[2], stmt[3], {}, length(stmt) > 5 ? stmt[5] : false, {})
-            rf_procs[stmt[1]] := f
-        }
-    }
-    if has_key(rf_procs, "show_float") {
-        rf_procs["show_float"] := native_show_float
-    }
     alloc failed := ""
     try {
-        for stmt in program {
-            exec(frame, stmt)
-        }
+        run_file(program, "")
     } except err {
         failed := err
     }
@@ -1861,9 +2064,9 @@ proc run_with(globals, program, step_limit) {
 }
 
 # The same for a program with stated answers, kept in the file `path`.
-proc run_known(program, path) {
+proc run_known(program, sources, path) {
     rf_lenient := true
-    alloc done := run_with({args: [path], module_file: path, current_dir: current_dir}, program, 1000000000)
+    alloc done := run_with({args: [path], module_file: path, current_dir: current_dir}, program, sources, 1000000000)
     rf_lenient := false
     return done
 }
