@@ -319,13 +319,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo ulimits uclock; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits uclock; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "22 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "23 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -1094,7 +1094,9 @@ assert_eq "an ordinary program finds no way through the system calls" \
     "$(cat tests/fixtures/os/ufuzz.expected)" "$(osb_shown ufuzz)"
 assert_eq "what /proc says is true" "" "$(osb_shown uinfo | grep ': NO: ')"
 assert_eq "the kernel's log works as on Linux" "$(cat tests/fixtures/os/ukmsg.expected)" "$(osb_shown ukmsg)"
-assert_eq "all of their memory comes back" "" "$(osb_lost 0)"
+# The kernel keeps what it knows about a few directories, which is 1 or 2 KiB more after
+# the first of these programs and does not grow when they run again.
+assert_eq "all of their memory comes back" "" "$(osb_lost 4)"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
 }
 
@@ -2613,6 +2615,7 @@ osb_last() {
         urest) echo "rest done" ;;
         ulimits) echo "limits done" ;;
         ufifo) echo "fifo done" ;;
+        unotify) echo "notify done" ;;
         ushares) echo "shares done" ;;
         ucpu) echo "cpu done" ;;
         ulocks) echo "locks done" ;;
@@ -2674,10 +2677,11 @@ wait
 (osb_same names_two unames 2 -M q35 -smp 2 -m 64M) &
 (osb_same fds_two ufds 2 -cpu max -smp 2) &
 (osb_same fifo_two ufifo 2 -M q35 -smp 2) &
+(osb_same notify_one unotify 2) &
 (osb_same limits_two ulimits 2 -smp 2) &
 wait
 local osb_p
-for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo ulimits; do
+for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
@@ -2690,6 +2694,7 @@ osb_as_linux urest rest_one:2
 osb_as_linux unames names_one:2 names_two:2
 osb_as_linux ufds fds_two:2
 osb_as_linux ufifo fifo_two:2
+osb_as_linux unotify notify_one:2
 osb_as_linux ulimits limits_two:2
 }
 

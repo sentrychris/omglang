@@ -1,0 +1,675 @@
+# tools/os/kernel/notify.omg
+#
+# Telling programs what happens to files (raw-mode x86-64): inotify, as on Linux. An
+# editor hears that another program has written to its file, and a file manager that there
+# is a new one, without looking again and again.
+#
+# A program asks for that with a descriptor (Notify) and a list of files and directories
+# (Watch), each with the kinds of news it wants. The news (Note) wait in the order in which
+# they came until they are read. Who watches a directory also hears of what is done to the
+# files in it, by their names.
+#
+# The calls that open, change, make and remove files say so here: notify_file for a file or
+# directory, notify_name for a name that comes or goes. As long as nobody watches anything,
+# that costs one comparison.
+#
+# A watch belongs to the file or directory, not to its name: it stays when that is moved,
+# and ends when it is gone.
+#
+# Not as on Linux: of a file with several names, only one of them is told, whichever name it
+# was used by. News that did not fit (IN_Q_OVERFLOW) are the last ones until everything
+# before them is read. On FAT a deleted file is gone at once, even if somebody has it open.
+# And in /proc, /dev and /sys, where nothing is a file on a disk, nothing ever happens.
+
+alloc FD_NOTIFY        := 25              # FD_FILE: a Notify
+
+# Kinds of news, IN_ACCESS and so on.
+alloc NEWS_ACCESS      := 0x1
+alloc NEWS_MODIFY      := 0x2
+alloc NEWS_ATTRIB      := 0x4
+alloc NEWS_CLOSE_WRITE := 0x8
+alloc NEWS_CLOSE       := 0x10
+alloc NEWS_OPEN        := 0x20
+alloc NEWS_FROM        := 0x40
+alloc NEWS_TO          := 0x80
+alloc NEWS_CREATE      := 0x100
+alloc NEWS_DELETE      := 0x200
+alloc NEWS_GONE        := 0x400           # what is watched itself
+alloc NEWS_MOVED       := 0x800
+alloc NEWS_ALL         := 0xFFF
+alloc NEWS_UNMOUNT     := 0x2000
+alloc NEWS_LOST        := 0x4000
+alloc NEWS_OVER        := 0x8000          # the watch has ended
+alloc NEWS_DIR         := 0x40000000      # it is about a directory
+
+# How to watch.
+alloc WATCH_ONLY_DIR   := 0x01000000
+alloc WATCH_NO_FOLLOW  := 0x02000000
+alloc WATCH_NAMED      := 0x04000000      # nothing of files that have no name any more
+alloc WATCH_NEW        := 0x10000000
+alloc WATCH_ADD        := 0x20000000
+alloc WATCH_ONCE       := 0x80000000
+
+alloc Note := __layout({
+    next: "Note",
+    wd: 4, mask: 4, cookie: 4, len: 4       # what the program gets: this, and the name
+})
+
+alloc Watch := __layout({
+    node: 8,
+    wd: 8,
+    mask: 8,
+    to: "Notify",
+    next: "Watch",                          # of the same Notify
+    same: "Watch"                           # in its list of notify_lists
+})
+
+alloc Notify := __layout({
+    first: "Note", last: "Note",
+    notes: 8,                               # how many
+    bytes: 8,                               # and how many bytes they are for the program
+    lost: 8,                                # there were more
+    watches: "Watch",
+    count: 8,
+    wd: 8,                                  # the last number given out
+    user: 8,
+    next: "Notify"                          # notify_all
+})
+
+# Where a file was that has no name any more, but that somebody has open (File.was): what is
+# done to it is still told there. The name follows.
+alloc WasIn := __layout({ dir: 8, len: 8 })
+
+alloc NOTE_HEAD        := 16              # struct inotify_event
+alloc NOTES_MOST       := 16384           # for each Notify
+alloc NOTIFY_MOST      := 128             # for each user
+alloc NOTIFY_LISTS     := 1024            # a power of two
+
+alloc notify_all       := 0
+alloc notify_count     := 0               # watches of everybody
+alloc notify_lists     := 0               # to find them by node
+alloc notify_cookie    := 0               # of the last move
+alloc notify_old       := 0               # the name that something had before it was moved
+alloc notify_old_len   := 0
+alloc notify_bytes     := 0               # what all notes take
+
+# How many files one user can watch: more with more memory, as on Linux.
+proc notify_watches_most() {
+    return min2(max2(__udiv(pmm_total_pages * PAGE_SIZE, 65536), 8192), 65536)
+}
+
+# All notes together: a sixteenth of the memory.
+proc notify_bytes_most() {
+    return __udiv(pmm_total_pages * PAGE_SIZE, 16)
+}
+
+# When the machine starts. Without this memory nobody can watch anything.
+proc notify_init() {
+    notify_lists := kcalloc(NOTIFY_LISTS * 8 + 256)
+    if notify_lists != 0 { notify_old := notify_lists + NOTIFY_LISTS * 8 }
+    return 0
+}
+
+# === For Programs ===========================================================
+
+proc sys_inotify_init(p, flags) {
+    if (flags & (-1 ^ (O_CLOEXEC | O_NONBLOCK))) != 0 {
+        return 0 - EINVAL
+    }
+    if notify_lists == 0 {
+        return 0 - ENOMEM
+    }
+    alloc user := owner_uid(user_owner(p))
+    if notify_of_user(user, 0) >= NOTIFY_MOST {
+        return 0 - EMFILE
+    }
+    alloc q := Notify(kcalloc(__sizeof(Notify)))
+    if q == 0 {
+        return 0 - ENOMEM
+    }
+    q.user := user
+    alloc irq := hal_irq_save()
+    q.next := notify_all
+    notify_all := q
+    hal_irq_restore(irq)
+    alloc fd := fd_open(p, FD_NOTIFY, flags, q)
+    if fd < 0 { notify_close(q) }
+    return fd
+}
+
+# How many of them a user has, or with `watches` how many files they watch.
+proc notify_of_user(user, watches) {
+    alloc flags := hal_irq_save()
+    alloc n := 0
+    alloc q := Notify(notify_all)
+    loop q != 0 {
+        if q.user == user { n += watches ? q.count : 1 }
+        q := Notify(q.next)
+    }
+    hal_irq_restore(flags)
+    return n
+}
+
+proc notify_close(q) {
+    q := Notify(q)
+    alloc flags := hal_irq_save()
+    loop q.watches != 0 { watch_drop(q.watches) }
+    loop q.first != 0 { note_drop(q) }
+    if notify_all == q {
+        notify_all := q.next
+    } else {
+        alloc at := Notify(notify_all)
+        loop at.next != q { at := Notify(at.next) }
+        at.next := q.next
+    }
+    hal_irq_restore(flags)
+    return kfree(q)
+}
+
+# The Notify of a descriptor, or an error.
+proc notify_of(p, fd) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_NOTIFY {
+        return 0 - EINVAL
+    }
+    return __peek64(d + FD_FILE)
+}
+
+proc sys_inotify_add(p, fd, upath, mask) {
+    if (mask & 0xF700EFFF) == 0 {
+        return 0 - EINVAL
+    }
+    alloc q := notify_of(p, fd)
+    if q < 0 {
+        return q
+    }
+    if (mask & (WATCH_ADD | WATCH_NEW)) == (WATCH_ADD | WATCH_NEW) {
+        return 0 - EINVAL
+    }
+    alloc follow := (mask & WATCH_NO_FOLLOW) == 0
+    alloc path := path_get_as(p, upath, follow)
+    if path < 0 {
+        return path
+    }
+    fs_enter()
+    alloc node := notify_find(p, path, follow, mask)
+    alloc r := node
+    if node >= 0 or node < NODE_ELSEWHERE { r := watch_add(q, node, mask) }
+    fs_leave()
+    return r
+}
+
+# What is not on a disk has a number below this, made from its path.
+alloc NODE_ELSEWHERE   := -65536
+
+proc notify_find(p, path, follow, mask) {
+    alloc mode := -1
+    alloc is_dir := 0
+    alloc owner := procfs_owner(path)
+    if list_find(path) != 0 {
+        mode := S_IFDIR
+        owner := 0
+        is_dir := 1
+    } elif dev_find(path) > 0 {
+        mode := dev_mode(dev_find(path))
+        owner := dev_owner(dev_find(path))
+    } else {
+        alloc node := 0 - ENOENT
+        if cstr_starts_omg(path, "/proc/") == 0 { node := fs_find_as(__peek64(p + P_CWD), path, follow) }
+        if node >= 0 {
+            if fs_may(node, MAY_READ) == 0 {
+                return 0 - EACCES
+            }
+            if (mask & WATCH_ONLY_DIR) != 0 and fs_is_dir(node) == 0 {
+                return 0 - ENOTDIR
+            }
+            return node
+        }
+        if node != 0 - ENOENT {
+            return node
+        }
+        mode := text_mode(path)
+        if mode < 0 {
+            return mode
+        }
+    }
+    if user_may(p, owner, mode, MAY_READ) == 0 {
+        return 0 - EACCES
+    }
+    if (mask & WATCH_ONLY_DIR) != 0 and is_dir == 0 {
+        return 0 - ENOTDIR
+    }
+    alloc h := 5381
+    loop __peek8(path) != 0 {
+        h := (h * 33 + __peek8(path)) & 0x0FFFFFFFFFFFFFFF
+        path += 1
+    }
+    return NODE_ELSEWHERE - 1 - h
+}
+
+proc sys_inotify_remove(p, fd, wd) {
+    alloc q := notify_of(p, fd)
+    if q < 0 {
+        return q
+    }
+    q := Notify(q)
+    alloc flags := hal_irq_save()
+    alloc w := Watch(q.watches)
+    loop w != 0 and w.wd != to_int(wd) { w := Watch(w.next) }
+    if w != 0 { watch_end(w) }
+    hal_irq_restore(flags)
+    if w == 0 {
+        return 0 - EINVAL
+    }
+    return 0
+}
+
+proc notify_ready(q) {
+    q := Notify(q)
+    return q.first != 0 or q.lost != 0 ? POLL_IN : 0
+}
+
+# FIONREAD: how many bytes there are to read.
+proc notify_waiting(q) {
+    q := Notify(q)
+    return q.bytes + (q.lost != 0 ? NOTE_HEAD : 0)
+}
+
+# As many as there is room for, but only whole ones.
+proc notify_read(p, d, ubuf, n) {
+    alloc q := Notify(__peek64(d + FD_FILE))
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    loop 1 {
+        alloc flags := hal_irq_save()
+        alloc r := 0
+        loop done == 0 and q.first == 0 and q.lost == 0 and r == 0 {
+            if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+                r := 0 - EAGAIN
+            } elif called_away(p) != 0 {
+                r := CALL_AGAIN
+            } else {
+                sched_wait(q, -1)
+            }
+        }
+        alloc size := 0
+        if r != 0 {
+            size := r
+        } elif q.first != 0 {
+            alloc e := Note(q.first)
+            size := NOTE_HEAD + e.len
+            if size <= n - done {
+                __memcpy(buf, e + Note.wd, size)
+                note_drop(q)
+            } else {
+                size := 0
+                if done == 0 { r := 0 - EINVAL }
+            }
+        } elif q.lost != 0 {
+            size := NOTE_HEAD
+            if size <= n - done {
+                __memset(buf, 0, NOTE_HEAD)
+                __poke32(buf, -1)
+                __poke32(buf + 4, NEWS_LOST)
+                q.lost := 0
+            } else {
+                size := 0
+                if done == 0 { r := 0 - EINVAL }
+            }
+        }
+        hal_irq_restore(flags)
+        if r != 0 {
+            return r
+        }
+        if size == 0 {
+            return done
+        }
+        if copy_to_user(__peek64(p + P_AS), ubuf + done, buf, size) == 0 {
+            return 0 - EFAULT
+        }
+        done += size
+    }
+}
+
+# === Watches ================================================================
+#
+# With the lock of the filesystem, or with interrupts off where that is said.
+
+proc notify_list(node) {
+    return notify_lists + ((node ^ __lsr(node, 10) ^ __lsr(node, 40)) & (NOTIFY_LISTS - 1)) * 8
+}
+
+# Its number, or an error.
+proc watch_add(q, node, mask) {
+    q := Notify(q)
+    alloc want := mask & (NEWS_ALL | WATCH_NAMED | WATCH_ONCE)
+    alloc new := Watch(0)
+    if notify_of_user(q.user, 1) < notify_watches_most() { new := Watch(kcalloc(__sizeof(Watch))) }
+    alloc flags := hal_irq_save()
+    alloc list := notify_list(node)
+    alloc w := Watch(__peek64(list))
+    loop w != 0 and (w.node != node or w.to != q) { w := Watch(w.same) }
+    alloc r := 0
+    if w != 0 {
+        if (mask & WATCH_NEW) != 0 {
+            r := 0 - EEXIST
+        } else {
+            w.mask := (mask & WATCH_ADD) != 0 ? w.mask | want : want
+            r := w.wd
+        }
+    } elif new == 0 {
+        r := 0 - ENOSPC
+    } else {
+        q.wd += 1
+        new.node := node
+        new.wd := q.wd
+        new.mask := want
+        new.to := q
+        new.next := q.watches
+        q.watches := new
+        q.count += 1
+        new.same := __peek64(list)
+        __poke64(list, new)
+        notify_count += 1
+        r := new.wd
+        new := Watch(0)
+    }
+    hal_irq_restore(flags)
+    if new != 0 { kfree(new) }
+    return r
+}
+
+# Interrupts are off here and below.
+proc watch_drop(w) {
+    w := Watch(w)
+    alloc q := Notify(w.to)
+    alloc list := notify_list(w.node)
+    if __peek64(list) == w {
+        __poke64(list, w.same)
+    } else {
+        alloc at := Watch(__peek64(list))
+        loop at.same != w { at := Watch(at.same) }
+        at.same := w.same
+    }
+    if q.watches == w {
+        q.watches := w.next
+    } else {
+        alloc at := Watch(q.watches)
+        loop at.next != w { at := Watch(at.next) }
+        at.next := w.next
+    }
+    q.count -= 1
+    notify_count -= 1
+    return kfree(w)
+}
+
+# The same, and the program is told.
+proc watch_end(w) {
+    w := Watch(w)
+    note_add(w.to, w.wd, NEWS_OVER, 0, 0, 0)
+    return watch_drop(w)
+}
+
+# === News ===================================================================
+
+proc note_drop(q) {
+    q := Notify(q)
+    alloc e := Note(q.first)
+    q.first := e.next
+    if e.next == 0 { q.last := 0 }
+    q.notes -= 1
+    q.bytes -= NOTE_HEAD + e.len
+    notify_bytes -= __sizeof(Note) + e.len
+    return kfree(e)
+}
+
+proc note_add(q, wd, mask, cookie, name, len) {
+    q := Notify(q)
+    alloc last := Note(q.last)
+    alloc room := len == 0 ? 0 : (len + 16) & (-16)
+    if last != 0 {
+        # The same once more is nothing new.
+        if last.wd == wd & 0xFFFFFFFF and last.mask == mask and last.cookie == cookie and last.len == room {
+            if len == 0 { return 0 }
+            alloc text := last + __sizeof(Note)
+            if __memcmp(text, name, len) == 0 and __peek8(text + len) == 0 { return 0 }
+        }
+    }
+    if q.lost != 0 {
+        return 0
+    }
+    alloc e := Note(0)
+    if q.notes < NOTES_MOST and notify_bytes < notify_bytes_most() { e := Note(kmalloc(__sizeof(Note) + room)) }
+    if e == 0 {
+        q.lost := 1
+    } else {
+        __memset(e, 0, __sizeof(Note) + room)
+        e.wd := wd
+        e.mask := mask
+        e.cookie := cookie
+        e.len := room
+        if len != 0 { __memcpy(e + __sizeof(Note), name, len) }
+        if last != 0 { last.next := e } else { q.first := e }
+        q.last := e
+        q.notes += 1
+        q.bytes += NOTE_HEAD + room
+        notify_bytes += __sizeof(Note) + room
+    }
+    sched_wake(q)
+    poll_wake_at(q)
+    return 0
+}
+
+# Tell everybody who watches `node`. `skip` are the ways of watching that leave this out.
+proc notify_tell(node, mask, cookie, name, len, skip) {
+    alloc flags := hal_irq_save()
+    alloc w := Watch(__peek64(notify_list(node)))
+    loop w != 0 {
+        alloc next := w.same
+        if w.node == node and (w.mask & mask & NEWS_ALL) != 0 and (w.mask & skip) == 0 {
+            note_add(w.to, w.wd, mask, cookie, name, len)
+            if (w.mask & WATCH_ONCE) != 0 { watch_end(w) }
+        }
+        w := Watch(next)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc notify_is_watched(node) {
+    alloc flags := hal_irq_save()
+    alloc w := Watch(__peek64(notify_list(node)))
+    loop w != 0 and w.node != node { w := Watch(w.same) }
+    hal_irq_restore(flags)
+    return w != 0
+}
+
+# === What Happens ===========================================================
+#
+# With the lock of the filesystem, but for notify_file and notify_open, which take it.
+
+# Something was done to a file or directory, which has no name any more if it was deleted.
+proc notify_file(node, mask) {
+    if notify_count == 0 or node < 0 {
+        return 0
+    }
+    fs_enter()
+    if fs_is_dir(node) { mask := mask | NEWS_DIR }
+    alloc v := fs_vol_of(node)
+    if v != 0 and (node & NODE_MASK) != 0 {
+        alloc f := File(of_find(v, node & NODE_MASK))
+        alloc was := WasIn(0)
+        if f != 0 { was := WasIn(f.was) }
+        if was != 0 {
+            notify_tell(was.dir, mask, 0, was + __sizeof(WasIn), was.len, WATCH_NAMED)
+        } elif fs_links(node) != 0 {
+            alloc up := fs_up_now(node)
+            if notify_is_watched(up) {
+                alloc name := fs_name(node)
+                notify_tell(up, mask, 0, name, cstr_len(name), 0)
+            }
+        }
+    }
+    notify_tell(node, mask, 0, 0, 0, 0)
+    fs_leave()
+    return 0
+}
+
+# The same for an open file, if it is on a disk.
+proc notify_open(d, mask) {
+    if notify_count == 0 {
+        return 0
+    }
+    if __peek64(d + FD_KIND) != FD_DIR and fd_object(d) == 0 {
+        return 0
+    }
+    fs_enter()
+    notify_file(fd_node(d), mask)
+    fs_leave()
+    return 0
+}
+
+# It is closed.
+proc notify_closed(d) {
+    alloc writes := (__peek64(d + FD_FLAGS) & O_ACCMODE) != O_RDONLY
+    return notify_open(d, writes ? NEWS_CLOSE_WRITE : NEWS_CLOSE)
+}
+
+# A name has come or gone in a directory.
+proc notify_name(dir, name, len, mask, cookie) {
+    if notify_count == 0 {
+        return 0
+    }
+    return notify_tell(dir, mask, cookie, name, len, 0)
+}
+
+# How many names it has is another number, or it was moved: only whoever watches the file
+# itself hears that.
+proc notify_itself(node, mask) {
+    if notify_count == 0 {
+        return 0
+    }
+    return notify_tell(node, mask, 0, 0, 0, 0)
+}
+
+# There is no such file any more. Its number may be another file's soon.
+proc notify_gone(node) {
+    if notify_count == 0 {
+        return 0
+    }
+    notify_tell(node, NEWS_GONE, 0, 0, 0, 0)
+    return notify_end(node)
+}
+
+proc notify_end(node) {
+    alloc flags := hal_irq_save()
+    alloc w := Watch(__peek64(notify_list(node)))
+    loop w != 0 {
+        alloc next := w.same
+        if w.node == node { watch_end(w) }
+        w := Watch(next)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# One of the names of `node` has gone, maybe its last one.
+proc notify_unnamed(node, dir, name, len) {
+    if notify_count == 0 {
+        return 0
+    }
+    alloc f := File(0)
+    if fs_node_kind(node) != ENT_FREE {
+        if fs_links(node) != 0 { return 0 }
+        f := File(of_find(fs_vol_of(node), node & NODE_MASK))
+    }
+    if f == 0 {
+        return notify_gone(node)
+    }
+    if f.was == 0 and notify_is_watched(dir) {
+        alloc was := WasIn(kmalloc(__sizeof(WasIn) + len))
+        if was != 0 {
+            was.dir := dir
+            was.len := len
+            __memcpy(was + __sizeof(WasIn), name, len)
+            f.was := was
+        }
+    }
+    return 0
+}
+
+# Something is going to be moved, and this is its name so far.
+proc notify_moving(name, len) {
+    if notify_count == 0 {
+        return 0
+    }
+    notify_old_len := min2(len, 255)
+    return __memcpy(notify_old, name, notify_old_len)
+}
+
+# It was, from one directory to another, or to another name. If there was something with that
+# name (`over`, or -1), that has lost it.
+proc notify_moved(node, from, to, name, len, over, is_dir) {
+    if notify_count == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    notify_cookie := (notify_cookie + 1) & 0x7FFFFFFF
+    alloc cookie := notify_cookie + 1
+    hal_irq_restore(flags)
+    alloc dir := is_dir ? NEWS_DIR : 0
+    notify_name(from, notify_old, notify_old_len, NEWS_FROM | dir, cookie)
+    notify_name(to, name, len, NEWS_TO | dir, cookie)
+    if over >= 0 { notify_itself(over, NEWS_ATTRIB) }
+    notify_itself(node, NEWS_MOVED)
+    if over >= 0 { notify_unnamed(over, to, name, len) }
+    return 0
+}
+
+# Volume k is no more.
+proc notify_volume(k) {
+    if notify_count == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc q := Notify(notify_all)
+    loop q != 0 {
+        alloc w := Watch(q.watches)
+        loop w != 0 {
+            alloc next := w.next
+            if w.node >= 0 and w.node >> NODE_SHIFT == k {
+                note_add(q, w.wd, NEWS_UNMOUNT, 0, 0, 0)
+                watch_end(w)
+            }
+            w := Watch(next)
+        }
+        q := Notify(q.next)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# FAT keeps the entries of files that somebody watches: see fat_forget. The next one after
+# `idx` on that volume, or 0.
+proc notify_next_on(k, idx) {
+    if notify_count == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc best := 0
+    alloc q := Notify(notify_all)
+    loop q != 0 {
+        alloc w := Watch(q.watches)
+        loop w != 0 {
+            alloc i := w.node & NODE_MASK
+            if w.node >= 0 and w.node >> NODE_SHIFT == k and i > idx and (best == 0 or i < best) { best := i }
+            w := Watch(w.next)
+        }
+        q := Notify(q.next)
+    }
+    hal_irq_restore(flags)
+    return best
+}

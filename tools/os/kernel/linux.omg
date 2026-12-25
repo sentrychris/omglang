@@ -19,6 +19,7 @@ alloc AT_EMPTY_PATH    := 0x1000        # an empty path is the open file itself
 alloc UTIMES_SET       := 0
 alloc UTIMES_SAME      := 1             # leave the time as it is
 alloc UTIMES_NOW       := 2
+alloc UTIMES_ONLY      := 4               # besides: only one of the two times is told
 
 alloc CLONE_VM         := 0x100
 alloc CLONE_VFORK      := 0x4000
@@ -514,15 +515,21 @@ proc access_answer(may, mode, how) {
 
 # When a file was changed last. Of the two times in `utimes` only the second is
 # kept anywhere. Without them it is now. Puts it in P_WHEN and returns
-# UTIMES_SET, UTIMES_NOW or UTIMES_SAME, or an error.
+# UTIMES_SET, UTIMES_NOW or UTIMES_SAME, with UTIMES_ONLY if one of the two stays as it is,
+# or an error.
 proc utimes_want(p, utimes) {
     __poke64(p + P_WHEN, time_now())
     if utimes == 0 {
         return UTIMES_NOW
     }
     alloc buf := __peek64(p + P_BUF)
-    if copy_from_user(__peek64(p + P_AS), buf, utimes, 32) == 0 {
+    alloc plain := __peek64(p + P_FORM) == FORM_SECONDS
+    if copy_from_user(__peek64(p + P_AS), buf, utimes, plain ? 16 : 32) == 0 {
         return 0 - EFAULT
+    }
+    if plain {
+        __poke64(p + P_WHEN, time_pack(__peek64(buf + 8), 0))
+        return UTIMES_SET
     }
     alloc nsec := __peek64(buf + 24)
     if __peek64(p + P_FORM) == FORM_MICROSECONDS {
@@ -531,17 +538,18 @@ proc utimes_want(p, utimes) {
         }
         nsec := nsec * 1000
     }
+    alloc only := __peek64(buf + 8) == 0x3FFFFFFE ? UTIMES_ONLY : 0
     if nsec == 0x3FFFFFFF {                     # UTIME_NOW
-        return UTIMES_NOW
+        return UTIMES_NOW | only
     }
     if nsec == 0x3FFFFFFE {                     # UTIME_OMIT
-        return UTIMES_SAME
+        return UTIMES_SAME | (only ^ UTIMES_ONLY)
     }
     if nsec < 0 or nsec >= 1_000_000_000 {
         return 0 - EINVAL
     }
     __poke64(p + P_WHEN, time_pack(__peek64(buf + 16), nsec))
-    return UTIMES_SET
+    return UTIMES_SET | only
 }
 
 proc sys_utimes(p, upath, utimes, last) {
@@ -566,7 +574,10 @@ proc sys_utimes(p, upath, utimes, last) {
 # Whoever may write to a file may say that it was changed now, but only its owner
 # that it was at any other time.
 proc utimes_set(p, node, want) {
+    alloc only := (want & UTIMES_ONLY) != 0
+    want := want & 3
     if want == UTIMES_SAME {
+        if only { notify_file(node, NEWS_ACCESS) }
         return 0
     }
     if fs_vol_of(node) == 0 {
@@ -580,7 +591,9 @@ proc utimes_set(p, node, want) {
             return 0 - EACCES
         }
     }
-    return fs_set_mtime(node, __peek64(p + P_WHEN))
+    alloc r := fs_set_mtime(node, __peek64(p + P_WHEN))
+    if r >= 0 { notify_file(node, only ? NEWS_MODIFY : NEWS_ATTRIB) }
+    return r
 }
 
 proc sys_utimensat(p, fd, upath, utimes, how) {
