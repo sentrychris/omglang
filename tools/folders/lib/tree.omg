@@ -13,7 +13,8 @@
 # "music/a.flac" something in it), and call `then(fault, value)` when there is an answer:
 #
 #     list(path, then)                  [about, ...], each with its `name`
-#     about(path, then)                 {kind, size, mode, atime, mtime, ctime}, times in ns
+#     about(path, then)                 {kind, size, mode, atime, mtime, ctime}, times in ns; also
+#                                       `mark`, if it knows one: the same for two names of one file
 #     open(path, how, then)             [handle, about or none]; how: {read, write, create, new, empty, mode}
 #     read(handle, at, n, then)         bytes, fewer than n only at the end of the file
 #     write(handle, at, bytes, then)
@@ -29,7 +30,12 @@
 #
 # What others change over there is seen after KEEP ms. What a program has read of an open
 # file stays until somebody changes the file or it is opened again, as with NFS.
+#
+# With `folds: true` the other side takes a.txt and A.TXT for the same file. Both names are there
+# for whoever asks, and programs see by the number that it is one file; a list has only the
+# name as it was written.
 
+import "std/str" as str
 import "../../lib/fuse.omg" as fuse
 
 alloc KEEP := 1000                      # ms: how long what is known of a file is believed
@@ -49,6 +55,8 @@ class Tree {
         self.uid := o.uid
         self.gid := o.gid
         self.keep := has_key(o, "keep") ? o.keep : KEEP
+        self.folds := has_key(o, "folds") and o.folds
+        self.marks := {}                # of files that are known: the number they show, and by how many names
         self.root := node(1, none, "")
         self.root.count := 1
         self.nodes := {"1": self.root}
@@ -117,7 +125,23 @@ class Tree {
         }
         n.about := a
         n.until := clock_ms() + self.keep
+        # not every answer has one
+        if has_key(a, "mark") and a.mark != n.mark {
+            self._unmark(n)
+            n.mark := a.mark
+            if not has_key(self.marks, n.mark) { self.marks[n.mark] := [n.id, 0] }
+            self.marks[n.mark][1] += 1
+            n.shown := self.marks[n.mark][0]
+        }
         return n
+    }
+    proc _unmark(n) {
+        if n.mark == none { return none }
+        self.marks[n.mark][1] -= 1
+        if self.marks[n.mark][1] == 0 { dict_delete(self.marks, n.mark) }
+        n.mark := none
+        n.shown := n.id
+        return none
     }
     proc _knows(n) { return n.about != none and (clock_ms() < n.until or n.writing > 0) }
 
@@ -130,6 +154,7 @@ class Tree {
     proc _drop(n) {
         loop n.id != 1 and n.count <= 0 and n.open == 0 and length(n.kids) == 0 and has_key(self.nodes, f"{n.id}") {
             dict_delete(self.nodes, f"{n.id}")
+            self._unmark(n)
             alloc up := n.up
             if not n.gone { self._cut(n) }
             n := up
@@ -145,7 +170,7 @@ class Tree {
 
     proc _facts(n) {
         alloc a := n.about
-        return {id: n.id, kind: a.kind, size: a.size, mode: a.mode, uid: self.uid, gid: self.gid, links: n.gone ? 0 : 1,
+        return {id: n.id, shown: n.shown, kind: a.kind, size: a.size, mode: a.mode, uid: self.uid, gid: self.gid, links: n.gone ? 0 : 1,
             atime: a.atime, mtime: a.mtime, ctime: a.ctime, keep: self.keep}
     }
 
@@ -156,8 +181,7 @@ class Tree {
         if self._is_gone(d) { return then(fuse.ENOENT, none) }
         alloc now := clock_ms()
         if now < d.seen_until {
-            if not has_key(d.seen, name) { return then(fuse.ENOENT, {keep: self.keep}) }
-            if not has_key(d.kids, name) or not self._knows(d.kids[name]) {
+            if not has_key(d.seen, name) { if not self._spelled(d, name) { return then(fuse.ENOENT, {keep: self.keep}) } } elif not has_key(d.kids, name) or not self._knows(d.kids[name]) {
                 alloc n := self._learn(d, name, d.seen[name])
                 n.until := d.seen_until
             }
@@ -176,6 +200,15 @@ class Tree {
             }
             return self._entry(fault, d, name, a, then)
         })
+    }
+    # Whether something in the list of d differs from `name` only in small and capital letters.
+    proc _spelled(d, name) {
+        if not self.folds { return false }
+        if d.folded == none {
+            d.folded := {}
+            for n in dict_keys(d.seen) { d.folded[str.to_lower(n)] := true }
+        }
+        return has_key(d.folded, str.to_lower(name))
     }
     # A file that the kernel gets to know: it will say when it has forgotten it.
     proc _entry(fault, d, name, a, then) {
@@ -241,14 +274,15 @@ class Tree {
             # whether it is in there: good enough to be shown, but not to be believed later.
             if d.turn == turn and d.busy == 0 {
                 d.seen := {}
+                d.folded := none
                 for a in list { d.seen[a.name] := a }
                 d.seen_until := clock_ms() + self.keep
                 # those that others have removed
-                for name in dict_keys(d.kids) { if not has_key(d.seen, name) and d.kids[name].writing == 0 { self._cut(d.kids[name]) } }
+                for name in dict_keys(d.kids) { if not has_key(d.seen, name) and d.kids[name].writing == 0 and not self._spelled(d, name) { self._cut(d.kids[name]) } }
             }
             self.opened += 1
-            alloc up := d.up == none ? 1 : d.up.id
-            self.dirs[f"{self.opened}"] := [[".", d.id, "dir"], ["..", up, "dir"], *[[a.name, has_key(d.kids, a.name) ? d.kids[a.name].id : UNKNOWN, a.kind] for a in list]]
+            alloc up := d.up == none ? 1 : d.up.shown
+            self.dirs[f"{self.opened}"] := [[".", d.shown, "dir"], ["..", up, "dir"], *[[a.name, has_key(d.kids, a.name) ? d.kids[a.name].shown : UNKNOWN, a.kind] for a in list]]
             return then(0, self.opened)
         })
     }
@@ -560,8 +594,10 @@ class Tree {
 
 proc node(id, up, name) {
     return {id: id, up: up, name: name, kids: {}, count: 0, open: 0, gone: false,
+        mark: none, shown: id,          # what the other side calls the file, and the number that programs see
         about: none, until: 0,          # what is known of it, and how long that is believed
-        seen: {}, seen_until: 0,        # of a directory: what was in it
+        seen: {}, seen_until: 0,        # of a directory: what was in it, and the same in small letters
+        folded: none,
         version: 0,                     # grows when what is in it may be something else
         turn: 0, busy: 0,               # grows with each change made here; of a directory: how many are being made
         writing: 0, after: [],          # bytes on their way, and who waits for them
