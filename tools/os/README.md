@@ -118,6 +118,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W, as many sectors at a time as the disk offers, cache flush) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic synthesizer (`Sine`/`Square`/`Saw`/`Tri`) for either sound card, with live 128-sample oscilloscope and PC speaker fallback |
 | [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses (also above 4 GiB), switching a device on, DMA memory, and interrupt lines with several handlers |
+| [`tools/os/kernel/acpi.omg`](kernel/acpi.omg) | The firmware's ACPI tables: finds and checks them, lists processors and interrupt controllers, switches the machine off, restarts it, and takes the power button |
 | [`tools/os/kernel/random.omg`](kernel/random.omg) | Random numbers nobody can predict, for what a network must not be able to guess: `RDRAND` where the CPU has it and the timing of interrupts, stretched with ChaCha20 (no outside review) |
 | [`tools/os/kernel/msi.omg`](kernel/msi.omg) | Interrupts that PCI devices send as messages (MSI, MSI-X), and waiting for them: a task that waits for a disk sleeps, and the driver goes on by looking when they get lost |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
@@ -214,6 +215,14 @@ Programs can read `/proc/net/status`, which has a word and its value on each lin
 | `error` | `line 3`: the line of `/etc/network` that makes no sense |
 
 Random numbers for the network and for programs come from ChaCha20. Its key takes in `RDRAND`, where the CPU has it, and the exact time of every interrupt, and is replaced after every use, so that a later look at the kernel's memory does not tell what earlier numbers were. Without `RDRAND`, programs that ask for random numbers in the first 2.6 seconds after the start wait until enough interrupts have come in. Neither this code nor the browser's TLS has been reviewed by a cryptographer.
+
+### Power
+
+The kernel reads the ACPI tables that the firmware leaves in memory. A table is used only when it lies where the kernel can read it, has a sensible length, and adds up to its checksum. To switch the machine off, the kernel needs two numbers from the package `\_S5`. That package is in the part of the tables that is a program (AML), which a full ACPI system would run. The kernel does not: it looks for the bytes of the package. So a machine whose firmware has to prepare something before it goes off may not do so properly.
+
+The power button shuts the system down as `shutdown` does. All of this is tested in QEMU, on its PC and Q35 boards and on one without ACPI tables. **It has not been tried on a real machine.**
+
+Of the processors that `acpi` lists, the kernel uses one.
 
 ### Memory Protection
 
@@ -453,6 +462,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `mem` | Inspect E820 physical RAM pages, coalescing kernel heap stats and the closed files kept in memory |
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
+| `acpi` | List the ACPI tables, the processors and the interrupt controllers that they name, and say whether the machine can switch itself off |
 | `lsusb` | List what is plugged into USB, and where the pointer is |
 | `lsdisk` | List the disks: how each is connected, its model and size, which one has the files, and the partitions |
 | `net` | Show the network card, the link, the address and where it comes from, and how much was sent and received |
@@ -470,8 +480,8 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `theme [0..3]` | Switch desktop wallpaper theme (`0` Nebula, `1` Synthwave, `2` Matrix, `3` Solar; cycles if omitted) |
 | `synth` / `calc` / `3d` / `paint` / `snake` / `files` / `sysmon` | Launch desktop apps directly from the shell |
 | `clear` | Clear terminal output |
-| `reboot` | Reboot the machine |
-| `shutdown` / `halt` | Power off / halt the machine |
+| `reboot` | Restart the machine, through the reset register of the ACPI tables or else the keyboard controller |
+| `shutdown` / `halt` | Switch the machine off. The power button does the same. A machine that cannot switch itself off says when it is safe to do so |
 
 ### 2. OMG Edit
 
