@@ -1,0 +1,672 @@
+# Filesystems that a program looks after (fuse.omg of the kernel), as a Linux program, for
+# tests/os.sh, which puts it behind that code. It makes calls at random and answers what the
+# kernel asks because of them: mostly right, and often not. In between memory runs out, signals
+# come, the volume is taken out, and the program that answers ends.
+#
+#   fuse <seed> <rounds>
+#
+# Every piece of memory ends where nothing is (`fenced` in tests/os/around.omg), so a wrong
+# address is noticed at once. After each round all of it must have come back. What is read from
+# a file has to be right, or an error.
+
+# === No Disk ================================================================
+
+alloc DK_KIND          := 0
+alloc DK_SECTORS       := 24
+alloc DK_LETTER        := 136
+alloc DK_UNIT          := 8
+alloc DK_PORT          := 16
+alloc DISK_VIRTIO      := 5
+alloc ND_NSID          := 0
+alloc DK_LOOK          := 104
+alloc DK_FILES         := 80
+alloc DK_FILES_LEN     := 112
+alloc DK_BIG           := 144
+alloc DISK_NVME        := 3
+alloc DISK_USB         := 4
+alloc disk_count       := 0
+alloc disk_row         := 0
+alloc disk_fs          := 0
+
+proc disk_ptr(i) { return 0 }
+proc disk_present(d) { return 0 }
+proc disk_room(d) { return 0 }
+proc disk_mark_on(d) { return 0 }
+proc disk_io(d, writing, lba, n, buf) { return 0 }
+proc disk_flush_on(d, mark) { return 1 }
+proc disk_name(d, out) { return __poke8(out, 0) }
+
+# === Chance =================================================================
+
+alloc seed             := 0
+
+proc rnd(n) {
+    seed := (seed * 1000005 + 11) & 0x3FFFFFFFFFF
+    return __umod(__lsr(seed, 16), n)
+}
+
+# A number that somebody who means harm would try.
+proc odd_number() {
+    alloc k := rnd(14)
+    if k == 0 { return 0 }
+    if k == 1 { return -1 }
+    if k == 2 { return 1 << 63 }
+    if k == 3 { return 0x7FFFFFFFFFFFFFFF }
+    if k == 4 { return 1 }
+    if k == 5 { return 1 << rnd(64) }
+    if k == 6 { return (1 << rnd(64)) - 1 }
+    if k == 7 { return rnd(40) }
+    if k == 8 { return 4096 * rnd(100) }
+    if k == 9 { return 0xFFFFFFFF }
+    if k == 10 { return 0 - rnd(5000) }
+    if k == 11 { return 0x41ED41ED41ED }
+    return (rnd(1 << 30) << 32) | rnd(1 << 30)
+}
+
+# === The Side That Answers ==================================================
+
+alloc req              := 0               # a request, and the answer
+alloc ans              := 0
+alloc talk             := 0
+alloc server           := 0               # the program that answers
+alloc lies             := 0               # one answer in so many is wrong. 0: none
+alloc perfect          := 0               # it answers everything, and nothing else happens
+alloc given            := 0               # what it has been asked and has not answered well
+alloc ngiven           := 0
+alloc GIVEN_MOST       := 4096
+alloc answers          := 0
+alloc refused          := 0
+
+# Files have numbers from 2 on. Names of one letter: a to p are files, q to t directories, u to x
+# links, y a pipe, and z is not there. In each directory there are other files.
+proc number_of(dir, name) { return dir * 32 + __peek8(name) - 95 }
+proc letter(nr) { return (nr & 31) + 95 }
+proc mode_of(nr) {
+    alloc c := letter(nr)
+    if nr == 1 or (c >= 113 and c <= 116) { return 0x4000 | 493 }
+    if c >= 117 and c <= 120 { return 0xA000 | 511 }
+    if c == 121 { return 0x1000 | 420 }
+    return 0x8000 | 420
+}
+proc size_of(nr) {
+    alloc c := letter(nr)
+    if c <= 97 { return 0 }                     # 96 is the topmost directory
+    if c <= 104 { return (c - 97) * 1234 }
+    return (c - 104) * 70001
+}
+proc byte_at(at) { return (at * 7 + __lsr(at, 12)) & 255 }
+
+proc put_attr(at, nr) {
+    __memset(at, 0, 88)
+    __poke64(at, nr)
+    __poke64(at + 8, size_of(nr))
+    __poke64(at + 16, size_of(nr) >> 9)
+    __poke64(at + 32, 1700000000)
+    __poke32(at + 60, mode_of(nr))
+    __poke32(at + 64, 1)
+    return 88
+}
+
+proc send(unique, error, len) {
+    __poke32(ans, 16 + len)
+    __poke32(ans + 4, error)
+    __poke64(ans + 8, unique)
+    return talk_write(server, open_one, ans, 16 + len)
+}
+
+# Names in a directory, from place `from` on.
+proc put_names(from, most) {
+    alloc n := 0
+    alloc at := ans + 16
+    loop from < 26 and n + 32 <= most {
+        __poke64(at + n, 5)
+        __poke64(at + n + 8, from + 1)
+        __poke32(at + n + 16, 1)
+        __poke32(at + n + 20, 8)
+        __poke64(at + n + 24, 97 + from)
+        n += 32
+        from += 1
+    }
+    return n
+}
+
+# Answer request `a`, which is in req. Returns what the kernel said.
+proc reply() {
+    alloc op := __peek32(req + 4)
+    alloc unique := __peek64(req + 8)
+    alloc nr := __peek64(req + 16)
+    alloc body := ans + 16
+    alloc len := 0
+    alloc error := 0
+    __memset(ans, 0, 256)
+    alloc honest := lies == 0
+    if op == FUSE_INIT {
+        honest := lies == 0 or rnd(10) != 0     # or most rounds would be over at once
+        len := 64
+        __poke32(body, 7)
+        __poke32(body + 4, 31)
+        __poke32(body + 12, FUSE_MAX_PAGES)
+        __poke16(body + 28, 1 + rnd(40))
+    } elif op == FUSE_LOOKUP {
+        if __peek8(req + 40) == 122 or __peek8(req + 41) != 0 { error := 0 - ENOENT } else {
+            alloc child := number_of(nr, req + 40)
+            len := 128
+            __poke64(body, child)
+            put_attr(body + 40, child)
+        }
+    } elif op == FUSE_GETATTR {
+        len := 104
+        put_attr(body + 16, nr)
+    } elif op == FUSE_OPEN or op == FUSE_OPENDIR {
+        len := 16
+        if rnd(8) == 0 {
+            error := 0 - ENOSYS
+            len := 0
+        }
+        __poke64(body, nr * 3)
+    } elif op == FUSE_READ {
+        alloc at := __peek64(req + 48)
+        # The kernel may have been told a wrong size. It gets as much as it wants to have.
+        len := __peek32(req + 56)
+        if letter(nr) == 98 { len := min2(len, max2(size_of(nr) - at, 0)) }
+        alloc i := 0
+        loop i < len {
+            __poke8(body + i, byte_at(at + i))
+            i += 1
+        }
+        if letter(nr) == 107 and at >= 8192 and perfect == 0 {
+            error := 0 - EIO
+            len := 0
+        }
+    } elif op == FUSE_READDIR {
+        len := put_names(__peek64(req + 48), min2(__peek32(req + 56), 32 * (1 + rnd(40))))
+    } elif op == FUSE_READLINK {
+        len := 1
+        __poke8(body, 97 + (nr & 3) * 8)
+        if (nr & 3) == 0 {
+            len := 4
+            __poke32(body, 0x712F2E2E)                      # "../q"
+        }
+    } elif op == FUSE_STATFS {
+        len := 80
+        __poke64(body, 1000)
+        __poke64(body + 8, 500)
+        __poke32(body + 40, 4096)
+        __poke32(body + 48, 4096)
+    } else { die("the kernel asks something new") }
+    __poke32(ans, 16 + len)
+    __poke32(ans + 4, error)
+    __poke64(ans + 8, unique)
+    if honest == 0 {
+        if rnd(max2(lies, 1)) == 0 { return lie(op, unique, len) }
+    }
+    return talk_write(server, open_one, ans, 16 + len)
+}
+
+proc lie(op, unique, len) {
+    alloc k := rnd(8)
+    alloc n := 16 + len
+    if k == 0 and op != FUSE_READ {
+        n := 16 + rnd(9000)
+        __poke32(ans, n)
+    } elif k == 1 {
+        __poke32(ans + 4, 0 - rnd(140))
+        n := 16
+        __poke32(ans, n)
+    } elif k == 2 {
+        n := 16 + rnd(len + 1)
+        __poke32(ans, n)
+    } elif k == 3 {
+        __poke64(ans + 8 * rnd(2), odd_number())
+    } elif op != FUSE_READ and len > 0 {
+        # What is in a file has to be right, or this test could not say what is wrong.
+        alloc times := 1 + rnd(6)
+        loop times > 0 {
+            alloc at := ans + 16 + rnd(min2(len, 200))
+            alloc how := rnd(3)
+            if how == 0 { __poke8(at, rnd(256)) }
+            if how == 1 { __poke64(at & (-8), odd_number()) }
+            if how == 2 { __poke32(at & (-4), odd_number()) }
+            times -= 1
+        }
+    }
+    # So that it ends where nothing is: the kernel may not read more than there is.
+    alloc piece := fence_new(n)
+    __memcpy(piece, ans, n)
+    alloc r := talk_write(server, open_one, piece, n)
+    fence_drop(piece, n)
+    return r
+}
+
+# The program reads one request, and answers it or keeps it for later.
+proc play() {
+    if talk == 0 { return 0 }
+    alloc was := who
+    who := server
+    alloc room := 8192 + rnd(2) * 100000
+    alloc n := talk_read(server, open_one, req, room)
+    if n > 0 {
+        answers += 1
+        if n != __peek32(req) or n > 40 + 256 { die("a request with a wrong length") }
+        alloc op := __peek32(req + 4)
+        if op != FUSE_FORGET and op != FUSE_RELEASE and op != FUSE_RELEASEDIR {
+            alloc unique := __peek64(req + 8)
+            alloc done := 0
+            if perfect != 0 or rnd(10) != 0 or (op == FUSE_INIT and rnd(4) != 0) {
+                alloc r := reply()
+                done := r > 0
+                if r < 0 { refused += 1 }
+            }
+            if done == 0 and ngiven < GIVEN_MOST {
+                __poke64(given + ngiven * 8, unique)
+                ngiven += 1
+            }
+        }
+        who := was
+        return 1
+    }
+    # Nothing new: something old is answered now. It may be that nobody wants it any more.
+    if n == 0 - EAGAIN and ngiven > 0 {
+        alloc i := rnd(ngiven)
+        alloc unique := __peek64(given + i * 8)
+        ngiven -= 1
+        __poke64(given + i * 8, __peek64(given + ngiven * 8))
+        send(unique, 0 - EIO, 0)
+        who := was
+        return 1
+    }
+    who := was
+    return 0
+}
+
+# --- what happens in between ---
+
+alloc vol              := 0               # the number of the volume, or 0
+
+proc talk_ends() {
+    if talk != 0 { talk_close(talk) }
+    talk := 0
+    vol := 0
+    ngiven := 0
+    return 0
+}
+
+proc event() {
+    if perfect != 0 { return 0 }
+    alloc k := rnd(4000)
+    if k == 0 { return talk_ends() }
+    if k == 1 { return mount_drop(vol, DROP_NOW) }
+    if k < 100 { who_leaves := 1 }
+    if k < 300 { heap_fails := rnd(12) }
+    if k >= 300 and k < 350 { pages_fail := rnd(4) }
+    return 0
+}
+
+# Somebody waits: things go on until that is over.
+proc go_on() {
+    event()
+    if who_leaves != 0 { return 0 }
+    if play() == 0 and talk != 0 {
+        if Talk(talk).vol != 0 and Talk(talk).first != 0 { die("somebody waits for what was never asked") }
+    }
+    return 0
+}
+
+# === The Side That Asks =====================================================
+
+alloc FILES            := 6
+alloc files            := 0               # open ones, or 0
+alloc held             := 0               # directories that somebody is in, or -1
+alloc path             := 0
+alloc buf              := 0
+alloc st               := 0
+alloc calls            := 0
+alloc good             := 0               # calls that worked
+alloc bytes            := 0               # and what they have read
+
+proc some_path() {
+    alloc at := cstr_copy_to(path, "/m")
+    alloc deep := 1 + rnd(3)
+    if rnd(20) == 0 { deep := 0 }
+    loop deep > 0 {
+        __poke8(at, 47)
+        __poke8(at + 1, 97 + rnd(26))
+        if deep > 1 and rnd(4) != 0 { __poke8(at + 1, 113 + rnd(8)) }
+        at += 2
+        if rnd(30) == 0 {
+            __poke16(at, 0x2E2E)
+            at += 2
+        }
+        deep -= 1
+    }
+    __poke8(at, 0)
+    return path
+}
+
+proc cstr_copy_to(at, text) {
+    cstr_copy_omg(at, text, 64)
+    return at + cstr_len(at)
+}
+
+# One call, as syscall_dispatch makes it.
+proc some_call() {
+    alloc what := rnd(17)
+    some_path()
+    alloc k := rnd(FILES)
+    alloc a := rnd(300000)
+    alloc b := 1 + rnd(200000)
+    if rnd(3) == 0 { a := rnd(9000) }
+    if rnd(2) == 0 { b := 1 + rnd(5000) }
+    who_leaves := 0
+    calls += 1
+    alloc rounds := 0
+    alloc r := CALL_ONCE_MORE
+    loop r == CALL_ONCE_MORE {
+        r := asked_end(who, one_call(what, k, a, b))
+        rounds += 1
+        if rounds > 3000 { die("a call never ends") }
+        if fs_depth != 0 { die("a call has kept the lock") }
+    }
+    if perfect != 0 and what != 15 and vol != 0 and (r == 0 - EIO or r == 0 - ENOMEM or r <= -512 and r > -4096) {
+        put_int(what)
+        put(" ")
+        put_int(r)
+        die(": a call has failed though every answer was right")
+    }
+    if __peek64(who + P_ASKED) != 0 or __peek64(who + P_ASKS) != 0 { die("a call has forgotten what it asked") }
+    if watched >= 0 {
+        if ent_known(fs_vol_of(watched), watched & NODE_MASK) == 0 { die("a file is forgotten that somebody watches") }
+    }
+    if r >= 0 or r <= -4096 { good += 1 }
+    return r
+}
+
+proc one_call(what, k, a, b) {
+    alloc f := __peek64(files + k * 8)
+    if what <= 2 { return call_stat() }
+    if what <= 6 {
+        if f == 0 { return call_open(k) }
+        return call_read(f, a, b)
+    }
+    if what == 7 {
+        if f != 0 { of_put(f) }
+        __poke64(files + k * 8, 0)
+        return 0
+    }
+    if what <= 9 { return call_names(a) }
+    if what == 10 { return call_link() }
+    if what == 11 { return call_space() }
+    if what == 12 { return call_hold(k) }
+    if what == 13 and f != 0 { return file_bring(who, f) }
+    if what == 14 and rnd(100) == 0 {
+        alloc r := mount_drop(vol, DROP_IDLE)
+        if r == 0 { vol := 0 }
+        if r == 0 - EBUSY { asked_forget(who) }
+        return r
+    }
+    if what == 15 {
+        # The kernel itself looks: it must not wait, nor leave anything behind.
+        alloc was := who
+        who := 0
+        call_stat()
+        call_names(0)
+        who := was
+        return 0
+    }
+    if what == 16 {
+        fs_enter()
+        alloc r := fs_find(FS_ROOT, path)
+        if r >= 0 and vol != 0 and fs_vol_of(r) == fs_vol_of(vol) and rnd(2) == 0 { watched := r }
+        if rnd(4) == 0 { watched := -1 }
+        fs_leave()
+        return r
+    }
+    return call_stat()
+}
+
+proc call_stat() {
+    fs_enter()
+    alloc r := fs_find_as(FS_ROOT, path, rnd(2))
+    if r >= 0 {
+        alloc e := Ent(fs_node_ent(r))
+        alloc size := e.size
+        if size < 0 or size > FS_MAX_FILE { die("a file has a size that cannot be") }
+        alloc more := Kind(kind_of(fs_vol_of(r))).stat
+        r := 0
+        if more != 0 and e.kind != ENT_FREE { r := __icall3(more, fs_vol_of(fs_find_as(FS_ROOT, path, 0)), e, st) }
+    }
+    fs_leave()
+    return r
+}
+
+proc call_open(k) {
+    alloc f := of_open(FS_ROOT, path, 0)
+    if f < 0 and f > -4096 { return f }
+    __poke64(files + k * 8, f)
+    return 0
+}
+
+proc call_read(f, pos, n) {
+    fs_enter()
+    alloc r := of_move(f, pos, __peek64(who + P_AS), buf, n, OF_READ, UVM_WRITE)
+    if __peek64(who + P_ASKS) != 0 { r := file_read_on(who, f, pos, buf, n, r) }
+    fs_leave()
+    if r > 0 {
+        alloc i := 0
+        loop i < r {
+            if __peek8(buf + i) != byte_at(pos + i) {
+                put("file ")
+                put_int(FNode(ent_known(__peek64(f + OF_VOL), __peek64(f + OF_ENT))).number)
+                put(" of ")
+                put_int(__peek64(f + OF_LEN))
+                put(" bytes, asked for ")
+                put_int(n)
+                put(" at ")
+                put_int(pos)
+                put(", got ")
+                put_int(r)
+                put(", wrong is ")
+                put_int(i)
+                put(" which is ")
+                put_int(__peek8(buf + i))
+                put(" and should be ")
+                put_int(byte_at(pos + i))
+                die(": what was read is wrong")
+            }
+            i += 1 + rnd(50)
+        }
+        bytes += r
+    }
+    return r
+}
+
+proc call_names(from) {
+    fs_enter()
+    alloc dir := fs_find(FS_ROOT, path)
+    alloc r := dir
+    if dir >= 0 { r := fs_look_into(dir) }
+    if r == 0 {
+        alloc v := fs_vol_of(dir)
+        alloc next := Kind(kind_of(v)).next
+        alloc place := 0
+        if from % 3 == 0 { place := from % 30 }
+        alloc many := 0
+        r := __icall3(next, v, dir & NODE_MASK, place)
+        loop r > 0 and many < 5000 {
+            if found_len <= 0 or found_len > NAME_MOST or found_place <= place or found_place >= FUSE_PLACE_MOST { die("a name that cannot be") }
+            alloc i := 0
+            loop i < found_len {
+                if __peek8(found_text + i) == 0 or __peek8(found_text + i) == 47 { die("a name with a slash") }
+                i += 1
+            }
+            place := found_place
+            many += 1
+            r := __icall3(next, v, dir & NODE_MASK, place)
+        }
+        if r == 0 and __peek64(fs_node_ent(dir)) != 0 {
+            alloc out := kcalloc(PATH_MAX)
+            if out != 0 { fs_path_of(dir, out, PATH_MAX) }
+            kfree(out)
+        }
+    }
+    fs_leave()
+    return r
+}
+
+proc call_link() {
+    alloc out := kmalloc(PATH_MAX)
+    if out == 0 { return 0 - ENOMEM }
+    fs_enter()
+    alloc r := fs_find_as(FS_ROOT, path, 0)
+    if r >= 0 {
+        if fs_node_kind(r) == ENT_LINK {
+            r := fs_link_text(r, out)
+            if r >= 0 and cstr_len(out) != r { die("a link has another length") }
+        }
+    }
+    fs_leave()
+    kfree(out)
+    return r
+}
+
+proc call_space() {
+    fs_enter()
+    alloc r := fs_find(FS_ROOT, path)
+    if r >= 0 { r := fs_space(fs_vol_of(r), st) }
+    fs_leave()
+    return r
+}
+
+proc call_hold(k) {
+    alloc was := __peek64(held + k * 8)
+    if was >= 0 {
+        fs_unhold(was)
+        __poke64(held + k * 8, -1)
+        return 0
+    }
+    fs_enter()
+    alloc r := fs_find(FS_ROOT, path)
+    if r >= 0 and fs_is_dir(r) == 0 { r := 0 - ENOTDIR }
+    if r >= 0 { __poke64(held + k * 8, fs_hold(r)) }
+    fs_leave()
+    return r
+}
+
+# === A Round ================================================================
+
+proc round_of(n) {
+    seed := n * 7919 + 1
+    lies := 0
+    if n % 4 != 0 { lies := 3 + rnd(60) }
+    perfect := n % 8 == 0
+    ngiven := 0
+    who_leaves := 0
+    if talk_open(server, O_NONBLOCK) != 3 { die("there is no /dev/fuse") }
+    talk := __peek64(open_one + FD_FILE)
+    alloc r := fuse_mount(who, omg_cstr("disk"), omg_cstr("/m"), MS_RDONLY,
+        omg_cstr("fd=3,rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other"))
+    if r != 0 { die("it cannot be mounted") }
+    vol := Talk(talk).vol
+    vol := __peek64(vol + V_ID)
+    if n % 5 == 0 {
+        if fuse_mount(who, omg_cstr("disk"), omg_cstr("/"), MS_RDONLY,
+            omg_cstr("fd=3,rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other,label=x")) != 0 - EINVAL { die("mounted twice") }
+    }
+    alloc times := 50 + rnd(500)
+    loop times > 0 {
+        some_call()
+        heap_fails := -1
+        pages_fail := -1
+        if rnd(5) == 0 { play() }
+        times -= 1
+    }
+    # An honest one, which is still there, gives everything.
+    alloc i := 0
+    loop i < FILES {
+        if __peek64(files + i * 8) != 0 { of_put(__peek64(files + i * 8)) }
+        if __peek64(held + i * 8) >= 0 { fs_unhold(__peek64(held + i * 8)) }
+        __poke64(files + i * 8, 0)
+        __poke64(held + i * 8, -1)
+        i += 1
+    }
+    asked_forget(who)                           # as at the end of a program
+    watched := -1
+    if rnd(2) == 0 and vol != 0 { mount_drop(vol, DROP_IDLE) }
+    talk_ends()
+    if __peek64(fs_vols + 8) != 0 { die("the volume is still there") }
+    return 0
+}
+
+proc main(stack) {
+    alloc args := stack + 8
+    if __peek64(stack) != 3 { die("usage: fuse <seed> <rounds>") }
+    fenced := 1
+    if __syscall(9, 1 + AS_FILES, 4096, 3, 0x32, -1, 0) != 1 + AS_FILES { die("no room for a word") }
+    fs_init()
+    ents_most := 14
+    who := sys_mmap(4096, -1, 0x22)
+    server := sys_mmap(4096, -1, 0x22)
+    for_both(who)
+    for_both(server)
+    open_one := sys_mmap(4096, -1, 0x22)
+    files := sys_mmap(4096, -1, 0x22)
+    held := files + 1024
+    path := files + 2048
+    st := sys_mmap(4096, -1, 0x22)
+    buf := sys_mmap(0x100000, -1, 0x22)
+    req := sys_mmap(0x100000, -1, 0x22)
+    ans := sys_mmap(0x100000, -1, 0x22)
+    given := sys_mmap(GIVEN_MOST * 8, -1, 0x22)
+    alloc i := 0
+    loop i < FILES {
+        __poke64(held + i * 8, -1)
+        i += 1
+    }
+    if fs_mkdir(FS_ROOT, omg_cstr("m")) != 0 { die("no directory") }
+    writer_rest()
+    who_waits := go_on
+    alloc first := number_in(__peek64(args + 8))
+    alloc rounds := number_in(__peek64(args + 16))
+    alloc n := 0
+    loop n < rounds {
+        alloc pieces := heap_out
+        alloc pages := pages_out
+        round_of(first + n)
+        if n > 0 and (heap_out != pieces or pages_out != pages) {
+            put("round ")
+            put_int(first + n)
+            put(": pieces and pages of memory that are gone: ")
+            put_int(heap_out - pieces)
+            put(" ")
+            put_int(pages_out - pages)
+            die("")
+        }
+        n += 1
+    }
+    put_int(calls)
+    put(" calls, ")
+    put_int(good)
+    put(" worked, ")
+    put_int(bytes)
+    put(" bytes, ")
+    put_int(answers)
+    put(" requests, ")
+    put_int(refused)
+    put(" answers refused\nall is as it should be\n")
+    return 0
+}
+
+proc for_both(p) {
+    __poke64(p + P_AS, 1)
+    __poke64(p + P_CWD, FS_ROOT)
+    return __poke64(p + P_BUF, fence_new(4096))
+}
+
+proc number_in(at) {
+    alloc n := 0
+    loop __peek8(at) != 0 {
+        n := n * 10 + __peek8(at) - 48
+        at += 1
+    }
+    return n
+}

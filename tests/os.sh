@@ -62,6 +62,28 @@ name_twice=$(awk '
     END { if (n < 1000) print "nothing found" }' tools/os/kernel/*.omg)
 assert_eq "every name in the kernel is there once" "" "$name_twice"
 
+# The fields of a program (P_) and of a volume (V_) come from several files, too. A FAT volume
+# has more of them, behind those of every volume.
+field_twice=$(cat tools/os/kernel/*.omg | awk '
+    $1 == "alloc" && $2 ~ /^(P|V|FV)_/ && $2 !~ /_(SIZE|END)$/ && $4 ~ /^[0-9]+$/ && $4 > 40 {
+        what = substr($2, 1, 1) == "P" ? "P" : "V"
+        if ((what, $4) in name) print name[what, $4] " and " $2
+        name[what, $4] = $2
+        found[$2] = 1
+    }
+    END { if (!("FV_BITS" in found && "P_ASKED" in found)) print "nothing found" }')
+assert_eq "no two fields of a program or a volume in the kernel are at the same place" "" "$field_twice"
+
+# The kinds of open files as well (FD_): what is compared with a kind is one.
+kind_twice=$(cat tools/os/kernel/*.omg tools/os/kernel/*.omg | awk '
+    { line = $0; while (match(line, /kind [=!]= FD_[A-Z_]+/)) { kind[substr(line, RSTART + 8, RLENGTH - 8)] = 1; line = substr(line, RSTART + RLENGTH) } }
+    $1 == "alloc" && $2 ~ /^FD_/ { at[$2] = $4 }
+    END {
+        for (k in kind) { n++; if (at[k] in name) print name[at[k]] " and " k; name[at[k]] = k }
+        if (n < 15) print "nothing found"
+    }')
+assert_eq "nor do two kinds of open files have the same number" "" "$kind_twice"
+
 # Copy the sources beside the temporary AOT-built builder so module_file
 # resolution finds them without writing build artifacts into tools/os/.
 rm -rf "$OS_W/kernel" "$OS_W/efi"
@@ -730,7 +752,7 @@ section "OMG-OS: the filesystem"
 kernel_files() {
     cat tests/raw/lib.omg
     sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    for file in ${2:-kinds writes checksum fstree fsfree fsents fsdisk files fs fat exfat memfs mount}; do
+    for file in ${2:-kinds writes checksum fstree fsfree fsents fsdisk files fs fat exfat memfs fuse mount}; do
         cat "tools/os/kernel/$file.omg"
     done
     [ -n "${2:-}" ] || cat tests/os/writer.omg
@@ -822,6 +844,23 @@ else
     else
         case "$fat_out" in *"skipped exFAT"*) echo "  (exFAT skipped: exfatprogs or sleuthkit is not installed)" ;; esac
     fi
+fi
+
+# === Filesystems of Programs ================================================
+section "OMG-OS: filesystems that programs look after"
+
+# The same with a program that answers what the kernel asks: at random, often wrongly or not
+# at all, while memory runs out and signals come.
+kernel_files fuse > "$OS_W/fuse.omg"
+fuse_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/fuse.omg" "$OS_W/fuse" 2>&1)
+if [ "$(file_magic "$OS_W/fuse")" != 7f454c46 ]; then
+    fail "tests/os/fuse.omg builds" "$fuse_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/fuse.omg builds (not run here)"
+else
+    fuse_out=$("$OS_W/fuse" 1 800 2>&1)
+    assert_contains "every call ends, nothing wrong is read, and all memory comes back" \
+        "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
 fi
 
 # === Custom --kernel Mode ====================================================
