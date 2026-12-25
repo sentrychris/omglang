@@ -230,8 +230,8 @@ Things to know before changing it:
 Fonts, shapes and pictures for every program with a window: `canvas.omg`
 (what is drawn into), `font.omg`, `shape.omg` (curves to pixels),
 `symbols.omg` (pointers, window buttons), `image.omg` (PNG and GIF; JPEG
-and WebP have files of their own), and `fonts/` with Inter and
-Liberation. Start with
+and WebP have files of their own), and `fonts/` with Inter, Liberation,
+Noto for other scripts and signs, and Twemoji. Start with
 [its README](../../tools/draw/README.md).
 
 - **The browser must go on painting the same pixels.** It uses
@@ -376,8 +376,10 @@ Chinese, Japanese, Korean, Vietnamese, Amharic and Tamil99 from the keyboard
 - A method knows nothing of windows; `tools/ui/typing.omg` shows what it
   has, and `tools/browser/compose.omg` stands in for a window in the
   browser. The window server only says which method is on.
-- `data/*.words` are written by `make_pinyin.omg` and `make_kana.omg` from
-  files that are not here; the top of each says where to get them. Every
+- Emoji and signs by their names (Ctrl+.) are a method as well,
+  `signs.omg`. The voice says what `names.omg` calls them.
+- `data/*.words` are written by `make_pinyin.omg`, `make_kana.omg` and
+  `make_signs.omg` from files that are not here; the top of each says where to get them. Every
   source has a line in `data/LICENSES.txt`. Nothing under a share-alike
   licence goes in.
 - A change to how a text is chosen passes the suite as long as the lists
@@ -385,8 +387,8 @@ Chinese, Japanese, Korean, Vietnamese, Amharic and Tamil99 from the keyboard
   `tests/typing/measure.omg`.
 - Never let a test touch the words of whoever runs it: set
   `XDG_DATA_HOME`.
-- Suites: `tests/run.sh typing ui`, and `desktop-shell` and `browser` for
-  the script and the page.
+- Suites: `tests/run.sh typing ui`, and `desktop-shell`, `browser` and
+  `reader` for the scripts and the page.
 
 ## The first program of OMG OS: `tools/init/`
 

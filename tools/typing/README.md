@@ -79,6 +79,24 @@ those into a text with kanji.
 | Enter, or going on to type | writes it |
 | Escape | back to the hiragana, and then forgets them |
 
+**Emoji and other signs** need no keyboard of their own. Ctrl+. (the full
+stop) opens a list of them wherever text can be typed, in the terminal
+and on web pages too; it is also in the menu of the right mouse button.
+
+| Key | |
+| --- | - |
+| letters | what the sign is called, in the language of the keyboard or in English: `cat`, `Katze`, `고양이`, `not equal`. The beginnings of the words are enough (`gri fa`), in any order, and accents may be left out |
+| `u+` and digits | the character with that number: `u+20ac` is € |
+| Up, Down, Page Up, Page Down, the wheel | through the list |
+| Enter, 1 to 9, a click | write one |
+| Right, Left | the colours of skin that an emoji comes in, and back; those that have some are marked with › |
+| Escape | closes it |
+
+There are 7,490: all emoji of Unicode 17, and signs of writing, money,
+mathematics, music and drawing, letters with accents, and Greek. The names
+are Unicode's, in 122 languages for emoji and the commonest signs, and in
+English for the rest. The 40 that were used last are on top.
+
 What somebody has chosen comes first the next time. It is remembered in
 `~/.local/share/omg/typing`, in files that nobody else may read, and stays
 on the computer. The settings have a button to forget it.
@@ -126,8 +144,10 @@ Nobody who writes these languages every day has tried them yet.
 | [`pinyin.omg`](pinyin.omg) | Chinese: every way to cut the letters into syllables, and the cheapest row of words |
 | [`kana.omg`](kana.omg), [`romaji.omg`](romaji.omg) | Japanese: letters to syllables, the cheapest row of words, and its parts |
 | [`files.omg`](files.omg) | Finds the words, and keeps the user's own |
-| [`make_pinyin.omg`](make_pinyin.omg), [`make_kana.omg`](make_kana.omg) | Write the files in `data/`, and say from what and how |
-| [`data/`](data/LICENSES.txt) | `pinyin.words` (1.3 MB, 130,000 words) and `kana.words` (6.9 MB, 345,000 words), and whose they are |
+| [`names.omg`](names.omg) | Emoji and signs, and what they are called; the [voice](../speech/README.md) asks it too |
+| [`signs.omg`](signs.omg) | Looks for them by these names: a method for one sign |
+| [`make_pinyin.omg`](make_pinyin.omg), [`make_kana.omg`](make_kana.omg), [`make_signs.omg`](make_signs.omg) | Write the files in `data/`, and say from what and how |
+| [`data/`](data/LICENSES.txt) | `pinyin.words` (1.3 MB, 130,000 words), `kana.words` (6.9 MB, 345,000 words) and `signs.words` (3.9 MB), and whose they are |
 
 The Japanese words and their costs are those of
 [Mozc](https://github.com/google/mozc), the free part of Google's input
@@ -177,6 +197,10 @@ name there, a keyboard in `METHODS` in
 - No guesses before a word is complete, and no words added by hand.
 - Characters have the shapes that are usual in China, also in Japanese
   texts: there is one font for all three.
+- The list of signs has them in one row, not by kinds, and says no more
+  than their names. People of two colours in one emoji cannot be chosen,
+  only typed with `u+`. A page of the web does not hear of Ctrl+. while a
+  field has the keyboard.
 - Programs without the toolkit get what is on the keys. On other desktops
   programs of ours do not use the input methods of the desktop.
 

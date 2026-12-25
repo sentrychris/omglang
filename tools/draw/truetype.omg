@@ -157,6 +157,9 @@ proc parse(b, index) {
         gpos: has_key(t, "GPOS") ? t["GPOS"] : 0,
         gsub: has_key(t, "GSUB") ? t["GSUB"] : 0,
         gdef: has_key(t, "GDEF") ? t["GDEF"] : 0,
+        colr: has_key(t, "COLR") and has_key(t, "CPAL") ? t["COLR"] : 0,
+        cpal: has_key(t, "CPAL") ? t["CPAL"] : 0,
+        down: 0,                                 # how far it is drawn below its place, in units
         shaper: false,                           # what shaping.omg keeps
         heavy: has_key(t, "OS/2") and u16(b, t["OS/2"] + 4) >= 600,
         kerner: false,
@@ -427,6 +430,42 @@ alloc points := {left: 0}
 proc spend(n) {
     points.left -= n
     if points.left < 0 { raise("ValueError: a damaged font") }
+}
+
+# What glyph g is painted of when it has colours, as emoji do: outlines
+# one over the other, the lowest first, each with its colour 0xAARRGGBB.
+# Empty when it has none. A font can ask for the colour of the text; that
+# is black here. The gradients of newer fonts (COLR version 1) are not read.
+proc layers(face, g) {
+    alloc out := []
+    if face.colr == 0 {
+        return out
+    }
+    alloc b := face.b
+    alloc p := face.colr
+    alloc first := p + u32(b, p + 4)
+    alloc lo := 0
+    alloc hi := u16(b, p + 2) - 1
+    loop lo < hi {
+        alloc mid := (lo + hi) // 2
+        if u16(b, first + mid * 6) < g {
+            lo := mid + 1
+        } else {
+            hi := mid
+        }
+    }
+    if hi < 0 or u16(b, first + lo * 6) != g {
+        return out
+    }
+    alloc at := p + u32(b, p + 8) + u16(b, first + lo * 6 + 2) * 4
+    alloc c := face.cpal
+    alloc colors := c + u32(b, c + 8) + u16(b, c + 12) * 4
+    for i in 0..u16(b, first + lo * 6 + 4) {
+        alloc n := u16(b, at + i * 4 + 2)
+        alloc q := colors + n * 4
+        append(out, [u16(b, at + i * 4), n == 0xFFFF ? 0xFF000000 : (b[q + 3] << 24) | (b[q + 2] << 16) | (b[q + 1] << 8) | b[q]])
+    }
+    return out
 }
 
 # Where in the file the outline of glyph g is, 0 when it is empty.
@@ -1084,7 +1123,7 @@ proc raster(face, g, scale, shear, bold, shift, times) {
         alloc n := length(c)
         alloc i := 0
         loop i < n {
-            alloc up := c[i + 1]
+            alloc up := c[i + 1] - face.down
             c[i] := (c[i] + up * shear) * scale + shift
             c[i + 1] := 0.0 - up * scale
             rows += up > before ? up - before : before - up
@@ -1099,4 +1138,57 @@ proc raster(face, g, scale, shear, bold, shift, times) {
     alloc em := 40 * face.units * scale
     alloc map := times == 2 and overlaps(face, g, 0) ? shape.union(cs) : shape.cover_with(cs, times, em < shape.MOST ? em : shape.MOST)
     return bold ? shape.thicker(map) : map
+}
+
+# The picture of a glyph with colours, for layers(): [width, height, left,
+# top, coverage, colours]. The colours are 0xRRGGBB, each part of it already
+# multiplied by the coverage.
+proc painted(face, list, scale, shift, times) {
+    alloc maps := []
+    alloc x0 := 0
+    alloc y0 := 0
+    alloc x1 := 0
+    alloc y1 := 0
+    for l in list {
+        alloc m := raster(face, l[0], scale, 0.0, false, shift, times)
+        if m[0] == 0 or m[1] == 0 {
+            continue
+        }
+        alloc none_yet := length(maps) == 0
+        if none_yet or m[2] < x0 { x0 := m[2] }
+        if none_yet or m[3] < y0 { y0 := m[3] }
+        if none_yet or m[2] + m[0] > x1 { x1 := m[2] + m[0] }
+        if none_yet or m[3] + m[1] > y1 { y1 := m[3] + m[1] }
+        append(maps, [m, l[1]])
+    }
+    alloc w := x1 - x0
+    alloc cover := bytes_repeat(0, w * (y1 - y0))
+    alloc colors := list_repeat(0, w * (y1 - y0))
+    for m2 in maps {
+        alloc [mw, mh, left, top, bm] := m2[0]
+        alloc alpha := (m2[1] >> 24) & 0xFF
+        alloc rb := m2[1] & 0xFF00FF
+        alloc green := m2[1] & 0x00FF00
+        alloc si := 0
+        for row in 0..mh {
+            alloc di := (top - y0 + row) * w + left - x0
+            alloc end := si + mw
+            loop si < end {
+                alloc c := bm[si]
+                if c != 0 {
+                    if alpha != 0xFF {
+                        c := (c * alpha + 127) // 255
+                    }
+                    alloc a256 := c + (c >> 7)
+                    alloc ia := 256 - a256
+                    alloc d := colors[di]
+                    colors[di] := (((rb * a256 + (d & 0xFF00FF) * ia) >> 8) & 0xFF00FF) | (((green * a256 + (d & 0x00FF00) * ia) >> 8) & 0x00FF00)
+                    cover[di] := (255 * a256 + cover[di] * ia) >> 8
+                }
+                si += 1
+                di += 1
+            }
+        }
+    }
+    return [w, y1 - y0, x0, y0, cover, colors]
 }

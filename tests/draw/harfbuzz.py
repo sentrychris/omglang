@@ -7,6 +7,12 @@ outlines HarfBuzz takes for them and where it puts them.
     python3 tests/draw/harfbuzz.py --seed 5 --times 100 > more.txt
     draw_test FOLDER --shapes more.txt
 
+With --emoji and Unicode's emoji-test.txt it makes tests/draw/emoji.txt from
+every N-th line of that: the characters, and the outline of our font for
+emoji, or "letter" for what is to be drawn like a letter.
+
+    python3 tests/draw/harfbuzz.py --emoji emoji-test.txt --every 16 > tests/draw/emoji.txt
+
 A line is: font, script as Unicode calls it, the characters, and for each
 outline from left to right "outline,character,width,x,y" in font units.
 """
@@ -152,7 +158,11 @@ def main():
     ask = argparse.ArgumentParser()
     ask.add_argument("--seed", type=int, default=1)
     ask.add_argument("--times", type=int, default=1, help="so many times as many words")
+    ask.add_argument("--emoji", help="Unicode's emoji-test.txt")
+    ask.add_argument("--every", type=int, default=1, help="only some of its lines")
     options = ask.parse_args()
+    if options.emoji:
+        return emoji(options.emoji, options.every)
     random.seed(options.seed)
     for name, script, tag, (letters, marks), direction, many in WANTED:
         words = [word(script, letters, marks) for _ in range(many * options.times)]
@@ -161,6 +171,24 @@ def main():
         of = kinds(first, last)
         words = [ring_after_letter(syllables(of)) for _ in range(many * options.times)]
         shape(name, script, tag, "rtl" if script in FROM_RIGHT else "ltr", words)
+
+
+def emoji(path, every):
+    font = hb.Font(hb.Face(hb.Blob.from_file_path(FONTS + "Twemoji.ttf")))
+    rows = [line.split("#")[0].split(";") for line in open(path, encoding="utf-8") if ";" in line and line[0] != "#"]
+    for chars, kind in rows[::every]:
+        text = [int(c, 16) for c in chars.split()]
+        if kind.strip() == "unqualified" and len(text) == 1:
+            # but for the wavy dash, which no other font of ours has
+            if text != [0x3030]:
+                print(f"{text[0]:x} letter")
+            continue
+        buffer = hb.Buffer()
+        buffer.add_codepoints(text)
+        buffer.guess_segment_properties()
+        hb.shape(font, buffer, {})
+        shown = [str(i.codepoint) for i, p in zip(buffer.glyph_infos, buffer.glyph_positions) if p.x_advance != 0]
+        print(",".join(f"{c:x}" for c in text), *shown)
 
 
 def shape(name, script, tag, direction, words):
