@@ -27,7 +27,7 @@ Trust what is there before building on it.
 - The compiler is fuzzed and the C runtime runs under sanitizers in CI.
 - OMG OS boots in QEMU on every pull request.
 
-*Items: L1 to L5, K0 (done), K3, T1 to T3.*
+*Items: L1 to L5, T1 to T3. Done: L2, K0, K3.*
 
 ### 2. OMG programs run on OMG OS
 
@@ -37,7 +37,7 @@ Trust what is there before building on it.
 - **Done when** the programs in `tools/unix/`, built on Linux without
   changes, run from the OMG OS terminal.
 
-*Items: K1, K2, K5, K7, L10.*
+*Items: K2, K5, K7, L10. Done: K1.*
 
 ### 3. OMG OS builds itself
 
@@ -58,7 +58,7 @@ Trust what is there before building on it.
 - **Done when** closing, crashing or replacing any application leaves
   the rest of the desktop running, on OMG OS.
 
-*Items: G1 to G12, L19 to L21, K11, K16 to K19.*
+*Items: G2 to G13, L19 to L21, L25, L26, K11, K16 to K19.*
 
 ### 5. On the network
 
@@ -66,15 +66,15 @@ Trust what is there before building on it.
 - **Done when** the web browser of `tools/browser/` opens an HTTPS page
   on OMG OS, and another machine opens a page that OMG OS serves.
 
-*Items: K9, K24, T8.*
+*Items: K9, K24, T10 to T12. Done: T8.*
 
 ### 6. Real machines
 
 - UEFI, SATA and NVMe disks, USB input, every core, all the memory.
 - **Done when** someone has booted it on hardware and written down which.
 
-*Items: K4, K6, K8, K10, K13, K22, K23, K25, T9. The drivers can start now, in
-parallel with milestone 2.*
+*Items: K6, K8, K10, K13, K15, K22, K23, K25, T9. Done: K4. The drivers do
+not wait for milestone 2.*
 
 ### 7. Something people can install
 

@@ -1,7 +1,8 @@
 # 4. The desktop is ordinary programs that speak what OMG programs already speak
 
-2026-12-25. Accepted, not built yet (lane G in the
-[backlog](../../BACKLOG.md)). A prototype ran, see below.
+2026-12-25. Accepted. The window server is built and runs on Linux
+([`tools/desktop/`](../../tools/desktop/README.md)); the rest is lane G
+of the [backlog](../../BACKLOG.md).
 
 ## Context
 
@@ -38,7 +39,7 @@ left open how windows and sound should work on OMG OS.
 
 ## Evidence
 
-A server of 140 lines was enough to show windows
+Before the decision, a server of 140 lines was enough to show windows
 of OMG-DOOM and the web browser, both unchanged. Pictures of 800 × 600
 arrived and were copied to the screen at 691 a second; the same client
 reached 657 with Xvfb, the X server written in C (4 processors, no KVM,
