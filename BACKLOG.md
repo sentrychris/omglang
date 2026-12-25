@@ -32,9 +32,9 @@ and waiting for its pull request. Finished items move to
 | L | #158 | L22, L37 |
 | K | K31 | K29 |
 | D | | K27 |
-| G | G25 | G26 |
+| G | | G27, G26 |
 | I | | I9 |
-| T | T15 | T6 |
+| T | T15 | T17 |
 
 **Finished and waiting.** Pull requests go in one at a time, because each
 has to pass on top of the one before. In this order:
@@ -42,16 +42,15 @@ has to pass on top of the one before. In this order:
 | | Items | What |
 | - | ----- | ---- |
 | 1 | T16 | The fuzzer makes programs of several files |
-| 2 | L9, L11, L18, L36 | Types, work on several processors, values that hold each other are freed |
-| 3 | I3, I6 | Updates that can be undone, encrypted disks |
-| 4 | I7, I8, K33 | USB sticks, windows for updates and for the disk's password, exFAT |
-| 5 | K24, K32 | IPv6, `ping` and more for the network, disks and cards of virtual machines |
+| 2 | L9, L11, L18, L36 | Types, work on several processors, values that hold each other are freed (#158) |
+| 3 | K24, K32 | IPv6, `ping` and more for the network, disks and cards of virtual machines (#164) |
+| 4 | I3, I6 | Updates that can be undone, encrypted disks |
+| 5 | I7, I8, K33 | USB sticks, windows for updates and for the disk's password, exFAT |
 | 6 | T15 | The browser: Content-Security-Policy, and what it remembers |
-| 7 | G18, G19, G24 | Writing from right to left, a screen reader, Chinese, Japanese and Korean |
+| 7 | G18, G19, G24 | Writing from right to left, a screen reader, Chinese, Japanese and Korean (#162) |
 | 8 | L16, I4 | Packages, and installing programs |
 | 9 | K28 | Threads, files in memory, shared libraries, a scheduler that knows priorities |
 | 10 | K11, G20 | The old desktop leaves the kernel, the screen at its real size |
-| 11 | G23, G25 | Archives, pictures of the screen, more commands |
 
 ## Language
 
@@ -106,9 +105,8 @@ server, types and clicks, and compares pictures.
 | G18 | L | finished, a pull request of its own | **Writing from right to left**: Arabic and Hebrew, shaped, both directions in one line, with fonts |
 | G19 | M | finished, with G18 | **A screen reader** with a voice, high contrast, a magnifier, and everything with the keyboard alone (ADR 19) |
 | G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: set the date (L30). The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
-| G23 | S | finished, a pull request of its own | **Archives**: `tar`, `gzip`, `zip`, xz, bzip2 and Zstandard as commands and in the file manager. The key Print saves a picture of the screen |
 | G24 | L | finished, a pull request of its own | **Typing Chinese, Japanese and Korean** in every program of the toolkit, the terminal and the browser (ADR 21) |
-| G25 | M | taken | **Commands that people expect and that are not there**: `less`, `time`, `timeout`, `pkill`, `sha256sum`, `split`, `join`, `comm`, `od`, `top` and others. Done when a script from elsewhere no longer stops at a command that POSIX has, and what they print was compared with GNU's |
+| G27 | M | open | **The commands of POSIX that are still missing**: `dd`, `stty`, `bc`, `file`, `iconv`, `getconf`, `ed`, `csplit`, `pr`, `pathchk`, `uuencode`, `who`, and `column` and `fmt`, which POSIX does not ask for. `nohup`, `nice`, `mkfifo` and `sync` need calls that the language does not have. Done when a script from elsewhere no longer stops at a command that POSIX has, and what they print was compared with GNU's |
 | G26 | M | open | **Help on the machine itself.** There is no `man`, and no window that explains the desktop. The guides are in the repository and could come along |
 
 ## Installing
@@ -129,4 +127,12 @@ server, types and clicks, and compares pictures.
 | T6 | S | needs a decision by a person | **The first release.** The workflow is there ([how to](docs/agents/releasing.md)): a tag `v0.2.0` builds, tries and publishes everything. A tag is public and cannot be taken back quietly. The language could go first; a disk of OMG OS waits for K31, so that nobody has to move their files to another format |
 | T15 | M | part one is finished | **What the browser remembers** (ADR 20): cookies, storage, history; `--private`. Then new windows, saved files and bookmarks (ADR 23) |
 | T16 | S | finished, a pull request of its own | **The fuzzer makes programs of several files** that import each other |
+| T17 | L | open, next | **Pictures in SVG** in the browser. Of 20 well-known pages nearly all have some, and none is shown |
+| T18 | M | open | **Grid with named areas and rows.** Wikipedia, MDN, the BBC, the Guardian and PyPI look worst without it |
+| T19 | M | open | **Fonts that a page brings**: WOFF2, and pictures made of letters |
+| T20 | M | open | **Pictures in WebP** |
+| T21 | M | open | **JavaScript modules.** crates.io and archive.org stay empty without them |
+| T22 | S | open | **`transform`** in CSS |
+| T23 | M | open | **`MutationObserver`, custom elements and `BigInt`** |
+| T24 | M | open | **Frames**: a page inside a page, kept apart as ADR 17 and T15 ask |
 | T9 | S | open | **Say which hardware works.** A page of machines, filled in only by people who tried them. Needs someone with a machine |

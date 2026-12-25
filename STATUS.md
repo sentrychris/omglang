@@ -101,12 +101,12 @@ reference: the same file runs on both and must print the same.
 | Toolkit for programs with a window | 3 | `ui` suite: events in, pictures and spoken text out, at two scales; the shell and all applications are made of it. Dragging between programs, also those of others (`drag` suite) | No right to left, no input methods (G18); nothing reads the spoken text to anybody yet (G19) |
 | Editor, terminal, files, settings, monitor, pictures, calculator, disk space | 3 | A suite each, without a screen, with a user who does things at random; the terminal is compared with tmux | On Windows only what CI opens |
 | Window server of the desktop | 3 | Runs the web browser, OMG-DOOM, the Game Boy emulator and the video player side by side; `desktop` suite with scripted users and random requests. 39 keyboards with dead keys, checked against X11's tables | Never tried with a real keyboard |
-| Web browser, JavaScript engine, TLS | 2 | 118 checks offline against reference vectors, 6,320 questions of Project Wycheproof, Node and Chromium. Pages of different sites are kept apart, and certificates that were taken back are refused | Nobody outside has reviewed the cryptography, so do not log in with it where a stolen password would hurt; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets. Never tried on live sites. No Content-Security-Policy yet (T15) |
+| Web browser, JavaScript engine, TLS | 2 | 118 checks offline against reference vectors, 6,320 questions of Project Wycheproof, Node and Chromium. Pages of different sites are kept apart, and certificates that were taken back are refused | Nobody outside has reviewed the cryptography, so do not log in with it where a stolen password would hurt; [the manual](docs/11-browser.md) lists which sums take a time that depends on secrets. Of 20 well-known public pages, opened next to Chromium by hand, all load and 9 look much as they should: many public pages can be read, few look right (T17 to T24). That was through a proxy, so TLS with the sites themselves is still untried. No Content-Security-Policy yet (T15) |
 | Video player (H.264, AAC, MP4) | 4 | Matches ffmpeg's checksums; 42 checks |
 | Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |
 | SQL database | 3 | 19 checks; no indexes, joins or transactions |
-| Command shell | 3 | `shell` suite: 296 scripts and 482 made up ones do the same as under `dash` | bash's additions are mistakes in it, by design |
-| Commands (`ls`, `cp`, `grep`, `ps` ...) | 3 | `unix` suite: about 1,700 calls must print what GNU's commands printed for them; `os-unix` asks the same on OMG OS | [What differs](tools/unix/README.md) is listed |
+| Command shell | 3 | `shell` suite: 300 scripts and 482 made up ones do the same as under `dash` | bash's additions are mistakes in it, by design |
+| Commands (`ls`, `cp`, `grep`, `ps`, `less`, `patch` ...) | 3 | `unix` suite: about 1,900 calls must print what GNU's commands (for a few, Debian's) printed for them; `os-unix` asks the same on OMG OS | [What differs](tools/unix/README.md) is listed |
 | JSON, Markdown, `nano` | 3 | `tools` suite |
 | Pulse, OMG-GPT, OMG-Craft | 3 | 119, 108 and 170 checks of their own, in the `apps` suite |
 | OMG-DOOM | 3 | 227 checks of its own in the `apps` suite, random games among them; its window and sound are not covered |
@@ -117,7 +117,7 @@ reference: the same file runs on both and must print the same.
 | Thing | Level | Evidence |
 | ----- | ----: | -------- |
 | Tests | 4 | 51 suites, about 2,000 checks, about ten minutes on four processors, half of it for OMG OS in QEMU |
-| Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #156. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
+| Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #160. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
 | Bootstrap | 4 | `bin/omg` rebuilds itself to the same bytes; the frozen Rust seed was not tried in this audit |
 | Benchmarks | 3 | [`benchmarks/`](benchmarks/README.md); a workflow compares a changed toolchain with the one on `main` |
 | Fuzzing, sanitizers | 3 | [`tests/fuzz`](tests/fuzz/README.md) with a fixed seed in every run, random ones by hand; a CI job for the sanitizers. It found 11 bugs, all fixed |
