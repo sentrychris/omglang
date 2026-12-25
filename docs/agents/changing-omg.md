@@ -158,6 +158,11 @@ processor themselves, `bench` measures, and `rebuild` replaces
 | `bench` | the benchmark programs still give the right answers (times are not judged) |
 | `rebuild` | the toolchain rebuilds itself twice and gets the same one |
 
+`tests/run.sh sanitize` is not part of a whole run. It puts the corpus,
+the examples and random programs through C with AddressSanitizer and
+UndefinedBehaviorSanitizer: run it after a change to `omg_rt.h` or
+`native-c.omg`. CI does, on Linux.
+
 If the `fuzz` suite says that something in `tests/fuzz/known/` is fixed,
 delete the file it names, in the change that fixed it. A change to what
 programs mean needs the same change in `tests/fuzz/reference.omg`.

@@ -55,6 +55,8 @@ ALONE=(
     rebuild
 )
 
+# tests/sanitize.sh runs only when it is asked for by name.
+
 # Allow filtering: `tests/run.sh builtins repl`.
 FILTER=()
 while [ $# -gt 0 ]; do
