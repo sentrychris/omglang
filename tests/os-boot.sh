@@ -155,6 +155,17 @@ osb_wait() {
     return 1
 }
 
+# osb_says <text> <file>: wait until the file has it, up to three times as long as for a line
+osb_says() {
+    local i
+    for ((i = 0; i < OSB_TIMEOUT * 30; i++)); do
+        grep -q -- "$1" "$2" && return 0
+        kill -0 "$OSB_PID" 2>/dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+
 # osb_type <text>: type a line on the machine's keyboard, then Enter.
 osb_type() {
     local text="$1" i ch key
@@ -1609,6 +1620,57 @@ assert_eq "and nothing was written to the other one" "0" "$?"
 osb_failing stick "USB port 1" usb-storage,drive=os,bus=usb.0,port=1 -device qemu-xhci,id=usb
 }
 
+# === A stick that lies ======================================================
+#
+# tests/fixtures/os/liar.omg is the stick, which QEMU only passes on. One after the
+# other is plugged in, each with its own way of being wrong. After that a stick that
+# does everything right has to work, and the machine must be well.
+osb_part_liar() {
+section "OMG-OS: USB sticks that lie"
+if ! "$OSB_QEMU" -device help 2>/dev/null | grep -q '"usb-redir"'; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "QEMU has usb-redir" "OMG_OS_REQUIRE_QEMU is set and this QEMU cannot do that"
+    else
+        echo "  (skipped: this QEMU has no usb-redir)"
+    fi
+    return
+fi
+local liar="$OSB_W/liar" img="$OSB_W/liar.img" pid
+assert_contains "the stick builds" "built" "$("$OMG_NATIVE" --build tests/fixtures/os/liar.omg "$liar" 2>&1)"
+"$OMG_NATIVE" tests/fixtures/os/omgfs-disk.omg "$img" 1024 >/dev/null
+osb_start liar "$osb_img" -snapshot -M q35 -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -chardev "socket,id=liar,path=$OSB_W/liar.sock,server=on,wait=off" -device usb-redir,chardev=liar,bus=usb.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+timeout $((OSB_TIMEOUT * 10)) "$liar" "$OSB_W/liar.sock" "$img" 1500 descriptors endpoints answers short long \
+    stall errors silent size attention gone mixed:3 mixed:8 mixed:21 honest > "$OSB_W/liar.txt" 2>&1 &
+pid=$!
+# Only the last one stays, and it can take a while until it is its turn.
+osb_says "honest: plugged in" "$OSB_W/liar.txt"
+assert_eq "one after the other is plugged in" "0" "$?"
+osb_type "cat /media/sdb/hello.txt"
+osb_wait '^\[TERM\] hello from a stick$' || { osb_type "cat /media/sdb/hello.txt"; osb_wait '^\[TERM\] hello from a stick$'; }
+assert_eq "after them, one that does not lie can be read" "0" "$?"
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+
+# It is right at first and then does not react any more. While the kernel waits for it
+# nobody gets a file, so it may not wait for long.
+osb_wait '^\[OMG-OS\] /media/sdb was pulled out'
+timeout $((OSB_TIMEOUT * 10)) "$liar" "$OSB_W/liar.sock" "$img" 1500 dead > "$OSB_W/dead.txt" 2>&1 &
+pid=$!
+osb_says "dead: plugged in" "$OSB_W/dead.txt"
+sleep 3
+osb_type "cp /media/sdb/docs/large copy"
+osb_type "write alive.txt still here"
+osb_wait 'the disk does not answer any more$' && osb_wait '^\[TERM\] Saved'
+assert_eq "a stick that does not react any more is given up, and the rest goes on" "0" "$?"
+kill "$pid" 2>/dev/null
+wait "$pid" 2>/dev/null
+osb_stop
+assert_eq "nothing else went wrong" "" "$(grep 'PANIC\|BUG' "$OSB_LOG")"
+}
+
 # === Disks from other systems ===============================================
 osb_part_fat() {
 section "OMG-OS: disks made on Linux"
@@ -3030,7 +3092,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi

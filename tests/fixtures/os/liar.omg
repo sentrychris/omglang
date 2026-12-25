@@ -1,0 +1,320 @@
+;;;omg
+# A USB stick that lies, for a machine in QEMU:
+#
+#     qemu ... -chardev socket,id=c,path=SOCKET,server=on,wait=off -device usb-redir,chardev=c
+#     liar SOCKET IMAGE MS HOW...
+#
+# It is a disk with the bytes of the file IMAGE, and nothing that is written to it is
+# kept. It speaks the usbredir protocol (version 0.7), so QEMU has no idea of its own of
+# what a stick does. Each HOW is a stick of its own that is plugged in for MS ms and
+# pulled out again; the last one stays until somebody ends this program. HOW is one of
+#
+#     honest       does everything right
+#     descriptors  what it says about itself has other bytes in it
+#     endpoints    its endpoints have odd numbers, kinds and lengths
+#     answers      what comes at the end of a command has other bytes in it, or too few
+#     short        less data than it was asked for
+#     long         more than that
+#     stall        refuses to go on
+#     errors       errors on the bus
+#     silent       does not react to a transfer
+#     size         has another size each time
+#     attention    says that it was changed
+#     gone         is pulled out in the middle
+#     mixed        all of these
+#     dead         right at first, and after forty commands it never reacts again
+#
+# and a number after it, as in "mixed:7", is where its accidents begin.
+
+import "std/str" as str
+
+alloc LIES := ["descriptors", "endpoints", "answers", "short", "long", "stall", "errors", "silent", "size", "attention", "gone"]
+alloc GONE := "it is pulled out"
+
+# The kinds of packets.
+alloc HELLO := 0
+alloc CONNECT := 1
+alloc RESET := 3
+alloc INTERFACES := 4
+alloc ENDPOINTS := 5
+alloc SET_CONFIG := 6
+alloc GET_CONFIG := 7
+alloc CONFIG_IS := 8
+alloc SET_OTHER := 9
+alloc GET_OTHER := 10
+alloc OTHER_IS := 11
+alloc CONTROL := 100
+alloc BULK := 101
+
+# How a transfer ended.
+alloc OK := 0
+alloc REFUSED := 4
+alloc BROKEN := [2, 3, 5, 6]
+
+alloc DEVICE := [18, 1, 0, 2, 0, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 1, 2, 3, 1]
+alloc CONFIG := [9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0, 2, 0, 7, 5, 0x02, 2, 0, 2, 0]
+
+alloc seed := 1
+
+proc pick(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+    return (seed >> 8) % n
+}
+
+proc one_of(all) { return all[pick(length(all))] }
+
+# Numbers as bytes, the small end first or last.
+proc little(v, n) { return to_bytes([(v >> (8 * i)) & 255 for i in 0..n]) }
+proc big(v, n) { return to_bytes([(v >> (8 * (n - 1 - i))) & 255 for i in 0..n]) }
+
+proc from_little(b, at, n) {
+    alloc v := 0
+    for i in 0..n { v := v | (b[at + i] << (8 * i)) }
+    return v
+}
+
+proc from_big(b, at, n) {
+    alloc v := 0
+    for i in 0..n { v := (v << 8) | b[at + i] }
+    return v
+}
+
+# --- one stick -------------------------------------------------------------------------
+
+alloc h := none             # the connection
+alloc until := 0            # when it is pulled out
+alloc how := "honest"
+alloc image := none
+alloc long_ids := false     # after the greeting, packets have numbers of 64 bits
+alloc commands := 0
+
+alloc tag := 0              # the command it is in: its number, what it has to say yet,
+alloc answer := none        # how much is still asked for, and how it ends
+alloc want := 0
+alloc inward := false
+alloc failed := 0
+alloc phase := "command"
+alloc sense := [0, 0]       # why the last one failed
+
+proc lies(what, one_in) { return (how == what or how == "mixed") and pick(one_in) == 0 }
+
+# Some bytes of `b` changed.
+proc bent(b, times) {
+    alloc out := to_bytes([c for c in b])
+    if length(out) > 0 {
+        for i in 0..1 + pick(times) { out[pick(length(out))] := one_of([0, 1, 2, 9, 127, 128, 255, pick(256)]) }
+    }
+    return out
+}
+
+proc send(kind, id, body) {
+    alloc b := little(kind, 4) + little(length(body), 4) + little(id, kind == HELLO ? 4 : 8) + body
+    alloc at := 0
+    try {
+        loop at < length(b) { at += tcp_write(h, b, at) }
+    } except e { panic(GONE) }
+    return none
+}
+
+proc take(n) {
+    alloc out := to_bytes([])
+    loop length(out) < n {
+        alloc left := until - time_ms()
+        if until > 0 and left <= 0 { panic(GONE) }
+        if length(tcp_poll([h], [], until > 0 ? left : 1000)[0]) == 0 { continue }
+        alloc more := to_bytes([])
+        try { more := tcp_read(h, n - length(out)) } except e { panic(GONE) }
+        if length(more) == 0 { panic(GONE) }
+        out := out + more
+    }
+    return out
+}
+
+proc plug_in() {
+    alloc kinds := bytes_repeat(255, 32)
+    alloc sizes := bytes_repeat(0, 64)
+    for [at, kind, size] in [[0, 0, 64], [16, 0, 64], [2, 2, 512], [17, 2, 512]] {
+        kinds[at] := kind
+        bytes_copy(little(size, 2), 0, sizes, at * 2, 2)
+    }
+    send(ENDPOINTS, 0, kinds + bytes_repeat(0, 64) + sizes)
+    alloc faces := bytes_repeat(0, 4 * 32)
+    faces[32] := 8
+    faces[64] := 6
+    faces[96] := 0x50
+    send(INTERFACES, 0, little(1, 4) + faces)
+    send(CONNECT, 0, to_bytes([2, 0, 0, 0]) + little(0x1234, 2) + little(0x5678, 2) + little(0x100, 2))
+    return none
+}
+
+proc about(value) {
+    alloc what := value >> 8
+    if what == 1 { return to_bytes(DEVICE) }
+    if what == 2 {
+        alloc c := to_bytes(CONFIG)
+        if how == "endpoints" or how == "mixed" {
+            for at in [18, 25] {
+                for [i, all] in [[2, [0, 0x80, 0x81, 0x8F, 1, 2, 15]], [3, [2, 2, 3, 1]], [4, [0, 1, 8, 64, 255]], [5, [0, 2, 4, 7, 255]]] {
+                    if pick(how == "mixed" ? 12 : 3) == 0 { c[at + i] := one_of(all) }
+                }
+            }
+        }
+        return c
+    }
+    if what != 3 { return none }
+    if value & 255 == 0 { return to_bytes([4, 3, 9, 4]) }
+    alloc name := ["Stranger", "Stick", "0001"][((value & 255) - 1) % 3]
+    alloc out := to_bytes([2 + 2 * length(name), 3])
+    for c in name { out := out + to_bytes([ascii(c), 0]) }
+    return out
+}
+
+proc on_control(id, b) {
+    alloc [request, kind] := [b[1], b[2]]
+    alloc body := to_bytes([])
+    alloc status := OK
+    if kind == 0x80 and request == 6 {
+        body := about(from_little(b, 4, 2))
+        if body == none {
+            body := to_bytes([])
+            status := REFUSED
+        } elif lies("descriptors", 2) { body := bent(body, 4) }
+    } elif kind == 0xA1 { body := to_bytes([0]) }
+    if lies("stall", 12) { status := REFUSED }
+    if lies("errors", 12) { status := one_of(BROKEN) }
+    alloc most := from_little(b, 8, 2)
+    if status != OK { body := to_bytes([]) }
+    if length(body) > most { body := body[:most] }
+    alloc moved := kind >= 0x80 ? length(body) : (status == OK ? most : 0)
+    return send(CONTROL, id, b[:3] + to_bytes([status]) + b[4:8] + little(moved, 2) + (kind >= 0x80 ? body : to_bytes([])))
+}
+
+# A command of the disk. What it has to say is in `answer`, and why it fails in `sense`.
+proc on_command(w) {
+    tag := from_little(w, 4, 4)
+    want := from_little(w, 8, 4)
+    inward := w[12] >= 128
+    commands += 1
+    alloc c := w[15:]
+    alloc blocks := length(image) // 512
+    alloc fault := none
+    alloc data := to_bytes([])
+    if c[0] == 0x03 {
+        data := to_bytes([0x70, 0, sense[0], 0, 0, 0, 0, 10, 0, 0, 0, 0, sense[1], 0, 0, 0, 0, 0])
+        sense := [0, 0]
+    } elif c[0] == 0x12 {
+        data := to_bytes([0, 0x80, 4, 2, 31, 0, 0, 0]) + string_bytes("STRANGERLYING STICK     1.0 ")
+    } elif c[0] == 0x25 {
+        alloc last := lies("size", 2) ? one_of([0, 1, 7, 2047, 2048, blocks // 2, blocks, 0xFFFF_FFFE, 0xFFFF_FFFF, 0x7FFF_FFFF, 0x8000_0000]) : blocks - 1
+        data := big(last, 4) + big(lies("size", 8) ? one_of([0, 1, 511, 1024, 4096, 0xFFFF_FFFF]) : 512, 4)
+    } elif c[0] == 0x9E {
+        data := big(one_of([0, blocks - 1, 1 << 40, (1 << 48) - 1, 1 << 62, -2, -1]), 8) + big(512, 4) + bytes_repeat(0, 20)
+    } elif c[0] == 0x28 {
+        alloc at := from_big(c, 2, 4) * 512
+        alloc n := from_big(c, 7, 2) * 512
+        data := bytes_repeat(0xA5, n)
+        if at < length(image) { bytes_copy(image, at, data, 0, at + n > length(image) ? length(image) - at : n) }
+    } elif not (c[0] in [0x00, 0x2A, 0x35]) { fault := [5, 0x20] }
+    if c[0] != 0x03 and lies("attention", 9) { fault := one_of([[6, 0x28], [6, 0x29], [2, 0x3A], [2, 4], [3, 0x11], [11, 0]]) }
+    failed := 0
+    if fault != none {
+        sense := fault
+        failed := 1
+        data := to_bytes([])
+    }
+    answer := data[:want]
+    phase := want > 0 ? "data" : "end"
+    return none
+}
+
+proc on_bulk(id, b) {
+    alloc n := from_little(b, 2, 2) | (from_little(b, 8, 2) << 16)
+    alloc data := b[10:]
+    if how == "dead" and commands > 40 { return none }
+    if lies("silent", 60) { return none }
+    if lies("gone", 40) { panic(GONE) }
+
+    proc reply(status, moved, body) {
+        return send(BULK, id, b[:1] + to_bytes([status]) + little(moved & 0xFFFF, 2) + b[4:8] + little(moved >> 16, 2) + body)
+    }
+    alloc none_of_it := to_bytes([])
+    if lies("stall", 25) { return reply(REFUSED, 0, none_of_it) }
+    if lies("errors", 25) { return reply(one_of(BROKEN), 0, none_of_it) }
+
+    if b[0] < 128 {
+        if phase == "data" and not inward {
+            want -= length(data)
+            if want <= 0 { phase := "end" }
+        } elif length(data) == 31 { on_command(data) } else { return reply(REFUSED, 0, none_of_it) }
+        return reply(OK, length(data), none_of_it)
+    }
+    if phase == "data" and inward {
+        alloc part := answer[:n]
+        answer := answer[length(part):]
+        if length(part) < n or length(answer) == 0 { phase := "end" }
+        if lies("short", 6) { part := part[:pick(length(part) + 1)] }
+        # QEMU does not take more than it asked for either, and calls it an error.
+        if lies("long", 6) { part := part + bytes_repeat(0, 1 + pick(2000)) }
+        return reply(OK, length(part), part)
+    }
+    if phase != "end" { return reply(REFUSED, 0, none_of_it) }
+    phase := "command"
+    alloc last := string_bytes("USBS") + little(tag, 4) + little(0, 4) + to_bytes([failed])
+    if lies("answers", 10) { last := bent(last, 3) }
+    if lies("answers", 25) { last := last[:pick(13)] }
+    return reply(OK, length(last), last)
+}
+
+proc serve() {
+    send(HELLO, 0, string_bytes("liar") + bytes_repeat(0, 60) + little(0x72, 4))
+    long_ids := false
+    phase := "command"
+    commands := 0
+    loop true {
+        alloc head := take(long_ids ? 16 : 12)
+        long_ids := true
+        alloc [kind, n] := [from_little(head, 0, 4), from_little(head, 4, 4)]
+        alloc id := from_little(head, 8, length(head) - 8)
+        alloc b := take(n)
+        if kind == HELLO { plug_in() }
+        elif kind == RESET { phase := "command" }
+        elif kind == SET_CONFIG { send(CONFIG_IS, id, to_bytes([OK, b[0]])) }
+        elif kind == GET_CONFIG { send(CONFIG_IS, id, to_bytes([OK, 1])) }
+        elif kind == SET_OTHER { send(OTHER_IS, id, to_bytes([OK, b[0], b[1]])) }
+        elif kind == GET_OTHER { send(OTHER_IS, id, to_bytes([OK, b[0], 0])) }
+        elif kind == CONTROL { on_control(id, b) }
+        elif kind == BULK { on_bulk(id, b) }
+    }
+}
+
+# ----------------------------------------------------------------------------------------
+
+if length(args) < 5 {
+    exit_with_error("usage: liar SOCKET IMAGE MS HOW...")
+}
+alloc f := file_open(args[2], "rb")
+image := file_read(f)
+file_close(f)
+
+for i, what in args[4:] {
+    alloc parts := str.split(what, ":")
+    how := parts[0]
+    if not (how in LIES or how in ["honest", "mixed", "dead"]) { panic(f"what is '{how}'?") }
+    seed := length(parts) > 1 ? int(parts[1]) : 1
+    # QEMU needs a moment to see that the one before is gone.
+    alloc tries := 100
+    h := none
+    loop h == none {
+        try { h := tcp_connect("unix:" + args[1], 0) } except e {
+            tries -= 1
+            if tries == 0 { panic(e) }
+            sleep_ms(100)
+        }
+    }
+    until := i == length(args) - 5 ? 0 : time_ms() + int(args[3])
+    emit f"{what}: plugged in"
+    try { serve() } except e { if str_find(e, GONE) < 0 { panic(e) } }
+    emit f"{what}: pulled out after {commands} commands"
+    tcp_close(h)
+    sleep_ms(500)
+}
