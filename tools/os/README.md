@@ -463,11 +463,11 @@ A program can have a handler for a signal, which runs as on Linux: with the regi
 
 Limits to know about:
 
-- What a program writes to a file is safe on the disk when the program closes the file or calls `fsync`, and at `reboot` and `shutdown`.
+- What a program writes to a file is safe on the disk after `fsync`, `sync` or a write with `O_SYNC`, at `reboot` and `shutdown`, and otherwise within two seconds after it closed the file (see [Filesystem](#filesystem)). What the apps of the desktop save is there at once.
 - A program can have 64 descriptors, the three of the console among them. All programs together can have 512 files of the disk open and, with the kernel, 128 sockets of the network.
 - About 60 programs can run at once. The terminal itself starts at most 8.
 - Programs may not use the last 1 MiB of free memory, so that the kernel can still end them.
-- The time of day comes from the RTC, which is taken to be in UTC, in steps of 10 ms.
+- The time of day comes from the RTC, which is taken to be in UTC. Clocks count nanoseconds, but a program that sleeps wakes with the next tick, of which there are 100 in a second.
 
 When the CPU offers them, SMEP, SMAP and UMIP are on: the kernel cannot run or touch a program's pages by mistake, and a program cannot read where the kernel's tables are. There is no protection against side channels such as Meltdown and Spectre: the kernel stays mapped while programs run.
 
@@ -475,7 +475,11 @@ When the CPU offers them, SMEP, SMAP and UMIP are on: the kernel cannot run or t
 
 OMGFS 2 keeps files and directories in blocks of 4 KiB. Names have up to 63 characters. A file may take up all of the disk that is free; one with its parts in many places costs a few blocks more. The table for files and directories has 32 entries for every 128 blocks, which is room for 959 of them on the standard image.
 
-Nothing that is in use is ever written over. A change goes to free blocks, then to the older of the two copies of the file table, and last to the header of that copy, which has a higher number than the other and a checksum of every block of the table. When the machine starts, the newest copy that is whole is the one that counts. So a power cut leaves the files as they were before the change or after it, never in between. This does not protect against a disk that damages the contents of files on its own: only the table has checksums. If the newest table turns out to be damaged although its header is whole, the older one is used, but only for reading, because blocks that it refers to may have been used again since. `image.omg older` makes it the one that counts.
+Nothing that is in use is ever written over. A change goes to free blocks, then to the older of the two copies of the file table, and last to the header of that copy, which has a higher number than the other and a checksum of every block of the table. When the machine starts, the newest copy that is whole is the one that counts. So a power cut leaves the files as they were before the change or after it, never in between.
+
+Changes are collected for one to two seconds and then become permanent together, all or none. Making, renaming and removing files therefore does not wait for the disk. After a power cut the disk has all files as they were at one moment of the last two seconds, or later if something called `fsync` or `sync`: a change is never there without the ones before it. If the disk refuses to take the changes, nothing more is written until a restart, and `fsync` and `close` say so. What a program writes to a file counts as a change when it closes the file, and for one that stays open for long after half a minute.
+
+This does not protect against a disk that damages the contents of files on its own: only the table has checksums. If the newest table turns out to be damaged although its header is whole, the older one is used, but only for reading, because blocks that it refers to may have been used again since. `image.omg older` makes it the one that counts.
 
 A program sees the disk as Linux would show it: paths with `/`, `.` and `..`, a current directory, `rename` that replaces what was there, and files that can still be read after they were removed. Every file has an owner and permissions: see [Users and Permissions](#users-and-permissions).
 
