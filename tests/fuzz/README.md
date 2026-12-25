@@ -11,6 +11,8 @@ bin/omg --build tests/fuzz/fuzz.omg /tmp/fuzz
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --shrink
 # the same without C, which is ten times slower than the others together
 /tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --ways vm,built,js,check,fmt
+# only loops that compute with lists and byte lists, 20 procs of them a program
+/tmp/fuzz programs --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --loops 20
 # damaged programs, for ten minutes
 /tmp/fuzz syntax tests/conformance/*.omg std/*.omg tools/*/*.omg \
     --seed $RANDOM$RANDOM --count 1000000 --seconds 600
@@ -27,6 +29,11 @@ as a syntax tree and `print.omg` turns it into text, with a random
 layout. One in three is several files that import each other, with the
 same names in use in all of them. Many have a *maze* as well: a proc that
 only declares, hides, reads and writes two names, in all kinds of blocks.
+Others have procs from `loops.omg`, which compute with what is in lists and
+byte lists. They are for the guesses that machine code makes about such
+loops, so they are also called with what nobody would guess. After a change
+to how loops are compiled, run programs of nothing else (`--loops 20`): in
+mixed programs a mistake there is found far less often.
 Then:
 
 - the text parses to the same tree again;
