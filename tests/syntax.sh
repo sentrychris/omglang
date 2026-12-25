@@ -149,6 +149,14 @@ bad_program "a field with a type"        'class A { alloc n: Int := 1 }\n'      
 bad_program "a list type left open"      'alloc x: [Int := []\n'                "Expected"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
+# Expressions over several lines: what is missing is missing in its line.
+bad_program "a statement behind an operator" 'alloc x := 1 +\nemit x\n'         "Unexpected token 'newline' on line 2"
+bad_program "a block ends behind an operator" 'proc f() {\n  return 1 and\n}\n' "Unexpected token 'newline' on line 3"
+bad_program "a parenthesis left open"    'alloc x := (1 + 2\nemit x\n'         "Expected ')' but got 'newline' on line 2"
+bad_program "one left open, in a block"  'proc f() {\n  return (1\n}\nemit 1\n' "Expected ')' but got 'newline' on line 3"
+bad_program "one left open, in a list"   'alloc y := [1, (2\n + 3]\n'          "Expected ')' but got 'newline' on line 2"
+bad_program "two values in parentheses"  'emit (1\n 2)\n'                      "Expected ')' but got 'number' on line 3"
+bad_program "a list over lines, no comma" 'emit [1\n 2]\n'                     "Expected ']'"
 
 # What is shown: every error with its line and a marker, whatever the
 # command, and after an error the next ones.
@@ -194,6 +202,12 @@ shown "the bracket that is not closed" \
 "SyntaxError: Unexpected token '<eof>' on line 8 in FILE
   2:10 |     if x {
        |          ^ this is not closed"
+shown "the parenthesis that is not closed" 'alloc x := (1 +\n    2\nemit x\n' \
+"SyntaxError: Expected ')' but got 'newline' on line 2 in FILE
+  2:6  |     2
+       |      ^
+  1:12 | alloc x := (1 +
+       |            ^ this is not closed"
 shown "the string that is not closed" 'emit "one\nemit "two"\n' \
 "SyntaxError: Unterminated string starting on line 2 in FILE
   2:10 | emit \"two\"

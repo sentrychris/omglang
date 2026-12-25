@@ -19,6 +19,7 @@ them are in [language.md](language.md).
 | `lambda x: ...` or `x => x + 1` | SyntaxError | `proc(x) { return ... }` (inline anonymous `proc`) |
 | `{1: "a"}` | SyntaxError (Invalid dict key) | `{"1": "a"}`, or a list |
 | `a < b < c` | TypeError (a Bool ordered against a number) | `a < b and b < c` |
+| `a` and in the next line `+ b` | two statements: the second is `+b` alone | `a +` at the end of the line, or `(a` … `+ b)` |
 
 ## Builtin names
 

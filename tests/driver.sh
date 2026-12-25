@@ -593,7 +593,11 @@ alloc multi := "line1
 # still string"   
 alloc interp := f"v={{ok}} {x + 1}"
 return [multi, interp]
-} elif x == 0 {
+} elif x == 0 and
+x < 1 or # a comment
+
+(x == 9 and
+x > 8) {
 return ["zero", ""]
 } else {
 return ["neg", ""]
@@ -621,6 +625,15 @@ assert_eq "--fmt --check is quiet on clean file" "" "$fmt_chk2_out"
 fmt_again_out=$("$OMG_NATIVE" --fmt "$TMPDIR_TEST/fmt-sample.omg" 2>&1) && fmt_again_rc=0 || fmt_again_rc=$?
 assert_eq "--fmt is idempotent (exit 0)" "0" "$fmt_again_rc"
 assert_eq "--fmt is quiet when already formatted" "" "$fmt_again_out"
+
+fmt_lines=$(sed -n '/elif/,/return/p' "$TMPDIR_TEST/fmt-sample.omg")
+assert_eq "--fmt indents what carries on an expression" \
+"    } elif x == 0 and
+        x < 1 or # a comment
+
+        (x == 9 and
+        x > 8) {
+        return [\"zero\", \"\"]" "$fmt_lines"
 
 fmt_after_run=$("$OMG_NATIVE" "$TMPDIR_TEST/fmt-sample.omg")
 assert_eq "formatted file runs identically to original" "$fmt_before_run" "$fmt_after_run"

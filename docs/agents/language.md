@@ -20,6 +20,13 @@ For a gentler tour with more prose, see
 - **Newlines and semicolons are not statement separators.** Statements
   simply follow each other; `alloc x := 1 emit x` on one line is two
   statements. A `;` is a syntax error.
+- **An expression ends with its line**, except in two places. Behind an
+  operator with two sides it goes on in the next line (`a +⏎ b`,
+  `x and⏎ y`, `v ??⏎ w`), and between parentheses that hold an expression
+  line ends mean nothing, so there the operator may also come first:
+  `(a⏎ + b⏎ .name)`. The parentheses of a call and `[ ]` are not such a
+  place: their items may stand on lines of their own, but an operator at
+  the start of a line is an error there.
 - Indentation does not matter. Braces delimit blocks.
 - Keywords (cannot be names): `alloc emit if elif else loop for in
   break continue proc return match case try except finally class
@@ -185,8 +192,8 @@ associative.
 | Level | Operators |
 | ----- | --------- |
 | 1 | `cond ? a : b` (ternary conditional, right-associative) |
-| 2 | `??` (nullish coalescing; newlines allowed after `??`) |
-| 3 | `\|>` (pipe; newlines allowed after `\|>`) |
+| 2 | `??` (nullish coalescing) |
+| 3 | `\|>` (pipe) |
 | 4 | `or` |
 | 5 | `and` |
 | 6 | `not` (prefix, logical) |
