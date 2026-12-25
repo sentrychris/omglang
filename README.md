@@ -1044,6 +1044,10 @@ Always available, no import needed.
 | `file_size(path)`              | a file's length in bytes                              |
 | `file_mtime(path)`             | when a file was last changed, in ms since 1970        |
 | `file_set_mtime(path, ms)`     | set that time                                         |
+| `file_set_times(path, read, written)` | set when it was read and written last; `none` leaves one of the two |
+| `file_truncate(handle, size)`  | cut a file to that length, or make it that long with zeros |
+| `file_sync(handle)`            | wait until the disk has what was written              |
+| `disk_sync()`                  | the same for everything on all disks (not on Windows) |
 | `file_info(path)`              | what is there: a dict with `kind` (`"file"`, `"dir"`, `"link"`, `"other"`), `size`, `mtime`, `mode` (permission bits), `uid`, `gid` and `links` (how many names it has), or `none` |
 | `file_info(path, true)`        | the same for what a link leads to                     |
 | `is_dir(path)`                 | is the path a directory?                              |
@@ -1054,6 +1058,8 @@ Always available, no import needed.
 | `file_rename(old, new)`        | rename or move a file or directory (overwriting an existing destination file); returns `none` |
 | `make_link(target, path)`      | make a link at `path` that leads to `target`, which is kept as it is written and need not exist |
 | `link_target(path)`            | what a link leads to, as it was written               |
+| `make_hard_link(old, new)`     | one more name for the same file                       |
+| `make_fifo(path, permissions)` | a pipe with a name (not on Windows)                   |
 | `disk_space(path)`             | the disk that a path is on, in bytes: a dict with `total`, `used` and `free` (what this user can still write) |
 | `umask()`, `umask(mask)`       | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `file_set_owner(path, uid, gid)` | whom a file belongs to; `-1` leaves the user or the group as it is (not on Windows) |
@@ -1114,6 +1120,9 @@ Always available, no import needed.
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
 | `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`, `foreground`), as another user (`user`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
 | `user_ids()`                   | who the program runs as: a dict with `uid`, `gid` and `groups` (not on Windows) |
+| `process_exec(argv, options)`  | become another program, in the same process; returns only by an error |
+| `process_nice(pid[, nice])`    | how much a process gives way to others, -20 to 19; with `nice`, change it (not on Windows) |
+| `process_limit(name[, now, most])` | how much of something (`"open_files"`, `"memory"`, ...) this program may have: `[now, most]`; with both, change it (not on Windows) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `process_kill(pid, force)`     | the same for any process, by its number, or with `-g` for the process group `g`; `false` when there is none |

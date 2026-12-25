@@ -1824,9 +1824,59 @@ function omg_file_set_mtime(path, ms) {
     if (ms < -11644473600000n || ms > 253402300799999n) {
         omg_panic('ValueError', 'file_set_mtime: that is no time for a file');
     }
-    try { (p.held ? _omg_fs.lutimesSync : _omg_fs.utimesSync)(p.at, _omg_look(p).atime, new Date(Number(ms))); }
+    try { _omg_set_times(p.at, p.held, null, ms); }
     catch (e) { omg_panic('ValueError', "cannot set the time of '" + p.at + "': " + ((e && e.code) || 'error')); }
     return null;
+}
+
+// Set the times of a file, or of the link there; null leaves one of them.
+// Node wants seconds with a fraction, cuts it to microseconds, and knows no
+// way to leave one alone. It takes a number below zero for the time of day,
+// but not a Date.
+function _omg_set_times(at, itself, read, written) {
+    const st = (itself ? _omg_fs.lstatSync : _omg_fs.statSync)(at, { bigint: true });
+    const seconds = (ms, ns) => (ms === null ? ns < 0n : ms < 0n) ? new Date(Number(ms === null ? ns / 1000000n : ms))
+        : ms === null ? Number(ns) / 1e9 : (Number(ms) + 0.0005) / 1000;
+    (itself ? _omg_fs.lutimesSync : _omg_fs.utimesSync)(at, seconds(read, st.atimeNs), seconds(written, st.mtimeNs));
+}
+
+// file_set_times(path, read, written, follow): the same with the time of the
+// last read; null leaves one as it is.
+function omg_file_set_times(path, read, written, follow) {
+    _need_fs('file_set_times');
+    const expects = 'file_set_times() expects (path: str, read: int or none, written: int or none, follow: bool)';
+    if (follow === undefined) follow = true;
+    if (typeof follow !== 'boolean') omg_panic('TypeError', expects);
+    for (const ms of [read, written]) {
+        if (ms === null) continue;
+        if (typeof ms !== 'bigint') omg_panic('TypeError', expects);
+        if (ms < -11644473600000n || ms > 253402300799999n) {
+            omg_panic('ValueError', 'file_set_times: that is no time for a file');
+        }
+    }
+    const p = _omg_path_arg(path, expects);
+    try { _omg_set_times(p.at, p.held || !follow, read, written); }
+    catch (e) { omg_panic('ValueError', "cannot set the times of '" + p.at + "': " + ((e && e.code) || 'error')); }
+    return null;
+}
+
+// make_hard_link(old, new): one more name for a file.
+function omg_make_hard_link(old, path) {
+    _need_fs('make_hard_link');
+    const expects = 'make_hard_link() expects (old: str, new: str)';
+    const from = _omg_path_arg(old, expects).at;
+    const to = _omg_path_arg(path, expects).at;
+    try { _omg_fs.linkSync(from, to); }
+    catch (e) { omg_panic('ValueError', "make_hard_link: cannot make '" + to + "': " + ((e && e.code) || 'error')); }
+    return null;
+}
+
+// Node cannot make a pipe with a name.
+function omg_make_fifo(path, allowed) {
+    _need_fs('make_fifo');
+    if (typeof allowed !== 'bigint') omg_panic('TypeError', 'make_fifo() expects (path: str, permissions: int)');
+    _omg_path_arg(path, 'make_fifo() expects (path: str, permissions: int)');
+    omg_panic('RuntimeError', 'make_fifo is not supported in the JS runtime');
 }
 
 // terminal_size(n): [rows, columns] of the terminal that stream n of the
@@ -1947,7 +1997,8 @@ function omg_file_write(handle, data) {
         }
         chunk.copy(h.buf, h.pos);
     } else {
-        h.buf = Buffer.concat([h.buf, chunk]);
+        // Zeros between its end and a place behind that.
+        h.buf = Buffer.concat([h.buf, Buffer.alloc(h.pos - h.buf.length), chunk]);
     }
     h.pos += chunk.length;
     return BigInt(chunk.length);
@@ -1960,14 +2011,66 @@ function _omg_rewrite(fd, buf) {
     while (at < buf.length) at += _omg_fs.writeSync(fd, buf, at, buf.length - at, at);
 }
 
-function omg_file_close(handle) {
-    const h = _omg_file_of(handle, 'file_close');
+// What was written to an open file goes to the disk when it is closed, or
+// by this.
+function _omg_file_flush(h) {
     if (h.folder === undefined && h.mode !== 'r' && h.mode !== 'rb' && h.own === undefined) {
         try {
             if (h.made === undefined) _omg_fs.writeFileSync(h.path, h.buf);
             else _omg_rewrite(h.made, h.buf);
         } catch (_e) { omg_panic('ValueError', 'cannot write ' + h.path + ': ' + _e.message); }
     }
+}
+
+// file_sync(handle): wait until the disk has what was written to a file, or
+// the names in a folder.
+function omg_file_sync(handle) {
+    if (typeof handle !== 'bigint') omg_panic('TypeError', 'file_sync() expects a handle');
+    const h = _omg_handles.get(Number(handle));
+    if (!h) omg_panic('ValueError', 'invalid file handle');
+    _omg_file_flush(h);
+    if (h.folder !== undefined && _omg_on_windows) return null;
+    try {
+        if (h.own !== undefined) {
+            _omg_fs.fsyncSync(h.own);
+        } else {
+            const c = _omg_fs.constants;
+            const fd = h.folder !== undefined ? _omg_fs.openSync(h.folder, c.O_RDONLY | c.O_DIRECTORY)
+                : h.made !== undefined ? h.made : _omg_fs.openSync(h.path, 'r+');
+            try { _omg_fs.fsyncSync(fd); }
+            finally { if (fd !== h.made) _omg_fs.closeSync(fd); }
+        }
+    } catch (e) { omg_panic('ValueError', 'file_sync: ' + ((e && e.code) || 'error')); }
+    return null;
+}
+
+function omg_disk_sync() {
+    omg_panic('RuntimeError', 'disk_sync is not supported in the JS runtime');
+}
+
+// file_truncate(handle, size): cut a file to that length, or make it that
+// long with zeros. Where the handle stands stays the same.
+function omg_file_truncate(handle, size) {
+    if (typeof handle !== 'bigint' || typeof size !== 'bigint') {
+        omg_panic('TypeError', 'file_truncate() expects (handle: int, size: int)');
+    }
+    const h = _omg_file_of(handle, 'file_truncate');
+    if (size < 0n) omg_panic('ValueError', 'file_truncate: a file has no negative length');
+    if (h.mode === 'r' || h.mode === 'rb') omg_panic('ValueError', 'file_truncate: the file was not opened to write');
+    if (h.own !== undefined) {
+        try { _omg_fs.ftruncateSync(h.own, Number(size)); }
+        catch (e) { omg_panic('ValueError', 'file_truncate: ' + ((e && e.code) || 'error')); }
+        return null;
+    }
+    if (size > 0x7fffffffn) omg_panic('ValueError', 'file_truncate: too long for the JS runtime');
+    const n = Number(size);
+    h.buf = n <= h.buf.length ? h.buf.subarray(0, n) : Buffer.concat([h.buf, Buffer.alloc(n - h.buf.length)]);
+    return null;
+}
+
+function omg_file_close(handle) {
+    const h = _omg_file_of(handle, 'file_close');
+    _omg_file_flush(h);
     if (h.made !== undefined) _omg_fs.closeSync(h.made);
     _omg_handles.delete(Number(handle));
     return null;
@@ -2125,6 +2228,12 @@ const _omg_builtins = {
     link_target: omg_link_target,
     make_link: omg_make_link,
     file_set_mtime: omg_file_set_mtime,
+    file_set_times: omg_file_set_times,
+    file_sync: omg_file_sync,
+    disk_sync: omg_disk_sync,
+    file_truncate: omg_file_truncate,
+    make_hard_link: omg_make_hard_link,
+    make_fifo: omg_make_fifo,
     file_set_owner: omg_file_set_owner,
     user_ids: omg_user_ids,
     terminal_size: omg_terminal_size,
@@ -2163,6 +2272,9 @@ const _omg_builtins = {
     bytes_to_value: omg_bytes_to_value,
     subprocess: omg_subprocess,
     process_start: omg_process_start,
+    process_exec: omg_process_exec,
+    process_nice: omg_process_nice,
+    process_limit: omg_process_limit,
     process_wait: omg_process_wait,
     process_stop: omg_process_stop,
     process_kill: omg_process_kill,
@@ -2305,6 +2417,29 @@ function omg_stdin_read_key() {
 // an error the program can catch.
 function omg_process_start(_argv, _options) {
     omg_panic('RuntimeError', 'process_start is not supported in the JS runtime');
+}
+function omg_process_exec(_argv, _options) {
+    omg_panic('RuntimeError', 'process_exec is not supported in the JS runtime');
+}
+
+// process_nice(pid): how much a process gives way to others. Node knows
+// nothing of process groups.
+function omg_process_nice(pid, nice) {
+    if (typeof pid !== 'bigint' || (nice !== undefined && typeof nice !== 'bigint')) {
+        omg_panic('TypeError', 'process_nice() expects (pid: int, nice: int)');
+    }
+    if (typeof require === 'undefined') omg_panic('RuntimeError', 'process_nice is only available under Node');
+    if (pid > 2147483647n || pid < -2147483647n || pid === -1n) omg_panic('ValueError', 'process_nice: there is no such process');
+    if (pid < 0n) omg_panic('RuntimeError', 'process_nice of a process group is not supported in the JS runtime');
+    try {
+        const os = require('os');
+        const before = os.getPriority(Number(pid));
+        if (nice !== undefined) os.setPriority(Number(pid), Number(nice > 19n ? 19n : nice < -20n ? -20n : nice));
+        return BigInt(before);
+    } catch (e) { omg_panic('ValueError', 'process_nice: ' + ((e && e.info && e.info.code) || (e && e.code) || 'error')); }
+}
+function omg_process_limit(_name, _now, _most) {
+    omg_panic('RuntimeError', 'process_limit is not supported in the JS runtime');
 }
 function omg_process_wait(_p, _timeout) {
     omg_panic('RuntimeError', 'process_wait is not supported in the JS runtime');

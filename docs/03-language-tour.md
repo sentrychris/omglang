@@ -703,6 +703,12 @@ or a byte list from a binary handle),
 `file_close(h)`,
 `file_exists(p)`, `file_size(p)`, `file_mtime(p)` (ms since 1970),
 `file_set_mtime(p, ms)`,
+`file_set_times(p, read, written)` (the times of the last read and the
+last write; `none` leaves one of them),
+`file_truncate(h, size)` (cut an open file to that length, or fill it up
+with zeros),
+`file_sync(h)` (wait until the disk really has what was written), and
+`disk_sync()` for everything,
 `file_info(p)` (a dict with `kind`, `size`, `mtime`, `mode`, `uid`,
 `gid`, `links` and more, or `none`; `file_info(p, true)` follows a
 link),
@@ -793,7 +799,12 @@ that cannot be started raises a catchable `ValueError`),
 `user_ids()` (`{uid, gid, groups}` of the user your program runs as),
 `process_start(argv, options)`, `process_wait(process, timeout_ms)`,
 `process_stop(process, force)`,
-`process_kill(pid, force)` (see [Starting programs](#starting-programs)),
+`process_kill(pid, force)`,
+`process_exec(argv, options)` (see [Starting programs](#starting-programs)),
+`process_nice(pid)`, `process_nice(pid, nice)` (how much a process gives
+way to others, from -20 to 19; 0 is this one),
+`process_limit(name)`, `process_limit(name, now, most)` (how much of
+something this program may have, such as `"open_files"` or `"memory"`),
 `process_event(process, timeout_ms)`, `process_signal(pid, name)`,
 `signal_action(name)`, `signal_action(name, how)`, `signals_seen()`,
 `terminal_group()`, `terminal_group(group)` (see
@@ -922,6 +933,42 @@ and the rest of the environment are yours to set, with `env`.
 A pipe holds only so much. A program that writes a lot to one pipe while
 nobody empties the other waits for ever, so when both are in use wait
 for either with `tcp_poll`, or leave it to `std/process`.
+
+### Becoming another program
+
+A program that only prepares something for another one need not stay
+beside it. `process_exec(argv, options)` puts the other one in its place:
+
+```omg
+;;;omg
+# As `nice` does it: run a program that lets all others go first.
+process_nice(0, 10)
+process_exec(args[1:], {})
+```
+
+It is the same process afterwards, with the same number, and whoever
+started your program waits for the other one and gets its exit code.
+The options are those of `process_start`, without `"pipe"` and `pty`,
+because nobody would be there for your end of them. What `emit` wrote is
+out before, and what your program has open is closed, except for the
+streams and what `fds` hands on.
+
+It returns only by an error, for example because there is no such
+program. Then everything is as it was, and your program can go on; only a
+`user`, a `group` or a `session` cannot be taken back. Windows cannot do
+this: there your program stays, waits for the other one, and ends with its
+exit code.
+
+`process_limit` is for the same kind of program. What it sets holds for
+every program that comes after it:
+
+```omg
+;;;omg
+emit process_limit("open_files")            # [1024, 524288]: now, and the most
+process_limit("open_files", 64, 64)
+process_limit("cpu_time", 10, none)         # a signal after ten seconds of work
+process_exec(args[1:], {})
+```
 
 ### The settings of a terminal
 

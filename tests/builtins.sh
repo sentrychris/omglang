@@ -1038,6 +1038,49 @@ TypeError:
 TypeError:
 [one]" yes "$TMPDIR_TEST/make_link"
 
+# A path as long as Linux takes: 4,095 bytes. It is relative, and with the
+# current directory before it, it would be too long. macOS takes 1,023.
+cat > "$TMPDIR_TEST/long_path.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+proc kind(f) {
+    try { f() } except err { return err[0:str_find(err, ":")] }
+    return "fine"
+}
+alloc part := list_join(list_repeat("d", 200), "")
+alloc path := "long"
+loop length(path) < 3800 { path := path + "/" + part }
+make_dir(path)
+alloc whole := path + "/" + list_join(list_repeat("f", 100), "")
+whole := whole + "/"
+loop length(whole) < 4095 - 100 { whole := whole + list_join(list_repeat("g", 100), "") + "/" }
+make_dir(whole)
+alloc name := whole + list_join(list_repeat("n", 4095 - length(whole)), "")
+emit length(name)
+alloc h := file_open(name, "w")
+file_write(h, "here")
+file_close(h)
+emit [file_size(name), file_exists(name), read_file(name), file_info(name).kind]
+file_rename(name, name[0:4094])
+emit [file_exists(name), file_exists(name[0:4094]), length(read_dir(whole))]
+emit kind(proc() { file_size(name + "x") })
+file_remove(name[0:4094])
+files.remove_tree("long")
+emit file_exists("long")
+EOF
+if [ "$(uname)" = Linux ]; then
+    mkdir -p "$TMPDIR_TEST/long_path"
+    long_path_from="$PWD"
+    cd "$TMPDIR_TEST/long_path" || exit 1
+    assert_every_path "a relative path of 4,095 bytes" "$TMPDIR_TEST/long_path.omg" \
+        "4095
+[4, true, here, file]
+[false, true, 1]
+ValueError
+false" yes
+    cd "$long_path_from" || exit 1
+fi
+
 # A terminal has a size; a pipe, a file and nothing have none.
 cat > "$TMPDIR_TEST/terminal_size.omg" <<'EOF'
 ;;;omg

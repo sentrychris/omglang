@@ -33,7 +33,7 @@ section "Types: the tables behind it"
 
 # What operators and builtins take, against what they do take.
 types_tables="tests/types/tables.omg"
-types_answer="tables: 1299 compared, 0 wrong"
+types_answer="tables: 1312 compared, 0 wrong"
 assert_eq "as machine code" "$types_answer" "$("$OMG_NATIVE" $types_tables README.md 2>&1 | tr -d '\r')"
 assert_eq "on the VM" "$types_answer" "$("$OMG_NATIVE" --vm $types_tables README.md 2>&1 | tr -d '\r')"
 if command -v node >/dev/null 2>&1; then

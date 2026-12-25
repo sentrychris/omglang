@@ -113,6 +113,9 @@ places where Windows shows through.
 | `subprocess(argv)` | The program is looked up on `PATH`, with `.exe` added if needed. Arguments are quoted the way Windows programs expect to parse them. A batch file needs `["cmd", "/c", "script.bat"]`. |
 | `process_start`, `process_stop` | As `subprocess()`. Windows has no way to ask a program to end that every program hears, so `process_stop` ends it at once; the exit code is 143, or 137 with `force`, as on Linux. With `group: true` the program gets a console process group of its own, which Ctrl-C does not reach and Ctrl-Break does. There are no descriptors above 2 to hand on, so a handle in `fds` raises ValueError. |
 | `process_signal`, `process_event`, `signal_action`, `signals_seen`, `terminal_group` | Windows has no signals. `process_signal` knows `"TERM"` and `"KILL"`, which end a process at once, and `"0"`, which looks whether it is there; any other raises `ValueError`. `process_event` only tells that a program has ended. Nothing can be ignored or counted, and `terminal_group()` is `none`; so a number as `group`, and `ignore`, raise `ValueError` in `process_start`, and `foreground` is `group: true`. |
+| `process_exec` | Windows cannot put a program in the place of another. This one starts it, does nothing but wait, and ends with its exit code; so it has another number, and both are there. |
+| `process_nice`, `process_limit`, `make_fifo`, `disk_sync` | Raise a catchable `ValueError`: there is nothing like them. |
+| `file_sync` | For a file that is open for writing. For a folder it does nothing: NTFS keeps a journal of the names. |
 | `process_kill` | Ends one process at once, as `process_stop` does. A negative number, elsewhere a process group, is a `ValueError`. |
 | `clock_adjust` | Raises a catchable `ValueError`: Windows steers its clock itself. |
 | `umask` | Always 0: Windows has nothing like it. |
