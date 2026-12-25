@@ -117,7 +117,7 @@ rm -f /tmp/said-desktop || echo "not the files of others in /tmp"
 { firewall && firewall allow tcp 8080 from network && firewall; } > /check/firewall 2>&1
 
 # Two programs at once. The bar has a loudspeaker for them.
-until_said 'button "Volume" = 100 %'
+until_said 'button "Volume" = 100%'
 PULSE_SERVER=unix:/run/pulse/native
 export PULSE_SERVER
 ada /check/pattern play low 144000 > /check/low.out &
@@ -135,7 +135,7 @@ wait $low $high
 say heard
 while grep -q 'alert "The disk' $said; do sleep 0.2; done
 volume 50
-until_said 'button "Volume" = 50 %'
+until_said 'button "Volume" = 50%'
 volume 100
 
 # Who ends the window server gets the login screen, and until it is there the
