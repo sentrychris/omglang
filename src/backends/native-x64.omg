@@ -3824,6 +3824,7 @@ alloc mg_name := ""            # proc being compiled; "" for the top level
 alloc mg_vars := {}            # name -> [MV_*, disp]
 alloc mg_safe := {}            # local name -> index after which it is certainly set
 alloc mg_slots := []           # displacements of every slot to release on return
+alloc mg_light := {}           # the slots that never hold a heap object, so there is nothing to release
 alloc mg_nparams := 0
 alloc mg_vs := []
 alloc mg_vn := 0
@@ -4231,6 +4232,7 @@ alloc MG_TEMP_REGS := [R8, R9, R10, R11]
 alloc MG_KEEPS_REGS := {
     LOAD: 1, PUSH_INT: 1, PUSH_STR: 1, PUSH_BOOL: 1, PUSH_NONE: 1, PUSH_FLOAT_BITS: 1,
     ADD: 1, SUB: 1, MUL: 1, BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1, INDEX: 1, STORE_INDEX: 1,
+    FLOOR_DIV: 1, MOD: 1, NEG: 1, NOT: 1,
     EQ: 1, NE: 1, LT: 1, LE: 1, GT: 1, GE: 1
 }
 alloc mg_temps := false        # may the instruction being compiled use them?
@@ -4800,6 +4802,79 @@ proc mg_has_float(lo, hi) {
             return true
         }
         i := i + 1
+    }
+    return false
+}
+
+# What leaves nothing with a count, whatever its operands are.
+alloc MG_LIGHT := {
+    PUSH_INT: 1, PUSH_BOOL: 1, PUSH_NONE: 1, PUSH_FLOAT_BITS: 1,
+    SUB: 1, MUL: 1, DIV: 1, FLOOR_DIV: 1, MOD: 1, BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1, NEG: 1, NOT: 1,
+    EQ: 1, NE: 1, LT: 1, LE: 1, GT: 1, GE: 1, AND: 1, OR: 1, TRUTHY: 1, LNOT: 1
+}
+
+# Find the local variables of the proc [lo, hi) that never hold a heap
+# object: everything that is stored into them is a number, a truth value or
+# none. This is certain and no guess. They need no release, neither when
+# something else is stored nor at the end of the proc.
+proc mg_find_light(lo, hi, targets) {
+    alloc stores := []
+    alloc i := lo
+    loop i < hi {
+        alloc op := mg_code[i][0]
+        if op == "STORE" or op == "STORE_LOCAL" or op == "MAKE_FUNC" {
+            alloc nm := op == "MAKE_FUNC" ? be.strip_mod_prefix(mg_code[i][1]) : false
+            alloc slot := mg_plain_slot(nm == false ? mg_code[i][1] : nm)
+            # (A parameter has whatever the caller passes.)
+            if slot != false and slot < 0 {
+                append(stores, [i, slot, op != "MAKE_FUNC"])
+                mg_light[slot] := true
+            }
+        }
+        i := i + 1
+    }
+    if length(stores) == 0 { return false }
+    # The variable that a nested proc finds itself in.
+    alloc own := mg_info[mg_name]["self_name"]
+    if own != false and mg_plain_slot(own) != false and has_key(mg_light, mg_plain_slot(own)) {
+        dict_delete(mg_light, mg_plain_slot(own))
+    }
+    # What is copied from a variable that turns out to hold more counts as
+    # more too, so look again until nothing changes.
+    alloc more := true
+    loop more {
+        more := false
+        for s in stores {
+            if has_key(mg_light, s[1]) and (s[2] == false or mg_light_operand(s[0], 0, targets) == false) {
+                dict_delete(mg_light, s[1])
+                more := true
+            }
+        }
+    }
+    return false
+}
+
+# Is it certain, as long as mg_light is right, that the operand of
+# instruction i with k others over it has no count?
+proc mg_light_operand(i, k, targets) {
+    alloc made := sources.maker(i, k)
+    if made < 0 { return false }
+    # A jump into the middle would bring another value.
+    alloc j := i
+    loop j > made {
+        if has_key(targets, j) { return false }
+        j := j - 1
+    }
+    alloc op := mg_code[made][0]
+    alloc arg := mg_code[made][1]
+    if has_key(MG_LIGHT, op) { return true }
+    if op == "BUILTIN" { return has_key(MG_BUILTIN_TY, arg[0]) }
+    # (See LETTERS in types.omg: these are none, Bool, Int and Float.)
+    if op == "EXPECT" { return arg[1] & ~15 == 0 or mg_light_operand(made, 0, targets) }
+    if op == "ADD" { return mg_light_operand(made, 0, targets) and mg_light_operand(made, 1, targets) }
+    if op == "LOAD" {
+        alloc slot := mg_plain_slot(arg)
+        return slot != false and has_key(mg_light, slot)
     }
     return false
 }
@@ -6395,8 +6470,17 @@ proc mg_arith(op) {
     if need_check == false and nstk == 0 {
         home := mg_arith_home(op, lp, rp)
     }
+    # An operand that is done with is as good a place for the result as RAX.
+    alloc into := -1
+    alloc loose := false
     if home >= 0 {
         need_check := false
+    } elif need_check == false and l[0] == VK_REG {
+        into := l[1]
+        mg_alu(op, into, rp)
+    } elif need_check == false and r[0] == VK_REG and op != "SUB" and l[0] != VK_ACC {
+        into := r[1]
+        mg_alu(op, into, lp)
     } elif l[0] == VK_ACC {
         mg_alu(op, RAX, rp)
     } elif r[0] == VK_ACC {
@@ -6410,12 +6494,17 @@ proc mg_arith(op) {
     } else {
         mg_load(RAX, lp)
         mg_alu(op, RAX, rp)
+        loose := range == none and need_check == false and mg_goes_into_list(op, r)
     }
+    alloc over := -1
     if checked and range == none {
         alloc what := "addition"
         if op == "SUB" { what := "subtraction" }
         if op == "MUL" { what := "multiplication" }
-        x_jcc(CC_O, mg_ovf_label(what, 2))
+        over := mg_ovf_label(what, 2)
+        if loose == false {
+            x_jcc(CC_O, over)
+        }
     }
     if home >= 0 {
         alloc slot := mg_next_slot()
@@ -6441,10 +6530,34 @@ proc mg_arith(op) {
             mg_defer(mg_vn, ["helper", slow, mg_at, helper, [l, r], [], rty, 0, back, -1])
         }
         mg_push_acc(rty)
+    } elif into >= 0 {
+        mg_push(range == none ? [VK_REG, into] : [VK_REG, into, range])
     } else {
         mg_push_int(range)
+        if loose {
+            mg_vs[mg_vn - 1] := [VK_ACC, TY_INT, none, op == "ADD" ? r[1] : -r[1], over]
+        }
     }
     return false
+}
+
+# Is the result of the ADD or SUB at hand, of a number r that the program
+# says, the index of a list that is known to be one? Then it need not be
+# tested here whether it fits into 64 bits: if it does not, it is so far
+# from 0 on the other side that it is no index of any list, and only then
+# mg_index looks again (mg_bounds).
+proc mg_goes_into_list(op, r) {
+    return mg_fast and (op == "ADD" or op == "SUB") and r[0] == VK_INT and mg_small(r[1]) and mg_vn > 2 and mg_seq_of(mg_vs[mg_vn - 3]) >= 0 and has_key(mg_jl, mg_at + 1) == false and mg_code[mg_at + 1][0] == "INDEX"
+}
+
+# Where to go when the entry r is no index of the list.
+proc mg_bounds(r, slow) {
+    if r[0] != VK_ACC or length(r) < 5 {
+        return slow
+    }
+    alloc lab := x_new_label()
+    mg_defer(mg_vn, ["loose", lab, mg_at, r[3], r[4], slow])
+    return lab
 }
 
 # DIV: / always yields TAG_FLOAT (or raises ZeroDivisionError / TypeError).
@@ -6638,7 +6751,7 @@ proc mg_index() {
         eoff := 16 * r[1]
     } elif r[0] == VK_ACC {
         x_alu_rm(ALU_CMP, RAX, RCX, 8)
-        x_jcc(CC_AE, slow)
+        x_jcc(CC_AE, mg_bounds(r, slow))
         x_load(RDI, RCX, 24)
         x_lea_x(RSI, RAX, RAX, 0, 0)
     } elif mg_reg_of(r) >= 0 {
@@ -6772,7 +6885,7 @@ proc mg_index_bytes(d) {
         x_load8(RAX, RDI, r[1])
     } elif r[0] == VK_ACC {
         x_alu_rm(ALU_CMP, RAX, RCX, 8)
-        x_jcc(CC_AE, slow)
+        x_jcc(CC_AE, d[9] < 0 ? mg_bounds(r, slow) : slow)
         x_load(RDI, RCX, 24)
         x_load8_x(RAX, RDI, RAX)
     } elif mg_reg_of(r) >= 0 {
@@ -6957,7 +7070,7 @@ proc mg_divmod(op) {
         x_lea(RSP, RSP, 16 * offs[0])
     }
     mg_forget(2)
-    mg_push_acc(TY_INT)
+    mg_push_int(op == "MOD" and r[0] == VK_INT and r[1] > 0 ? [0, r[1] - 1] : none)
     return false
 }
 
@@ -7247,8 +7360,8 @@ proc mg_store_bytes(d) {
         mg_int_check(v, o[3], slow)
     }
     mg_load(RCX, mg_loc(b, o[1]))
-    alloc at := mg_reg_of(x)
-    if at < 0 or x[0] == VK_ACC {
+    alloc at := x[0] == VK_ACC ? RAX : mg_reg_of(x)
+    if at < 0 {
         mg_load(RSI, mg_loc(x, o[2]))
         at := RSI
     }
@@ -7264,6 +7377,13 @@ proc mg_store_bytes(d) {
             x_jcc(CC_A, slow)
         }
         x_store8_x(RDI, at, RAX)
+    } elif mg_reg_of(v) >= 0 {
+        alloc reg := mg_reg_of(v)
+        if fits == false {
+            x_alu_ri(ALU_CMP, reg, 255)
+            x_jcc(CC_A, slow)
+        }
+        x_store8_x(RDI, at, reg)
     } else {
         x_alu_rr(ALU_ADD, RDI, at)
         mg_load(RSI, mg_loc(v, o[3]))
@@ -7319,14 +7439,17 @@ proc mg_shift(op) {
             mg_learn(r)
         }
     }
+    alloc into := -1
     if r[0] == VK_INT {
-        if l[0] != VK_ACC {
+        if l[0] == VK_REG and back < 0 {
+            into := l[1]
+        } elif l[0] != VK_ACC {
             mg_load(RAX, mg_loc(l, offs[1]))
         }
         if op == "SHL" {
-            x_shl_i(RAX, r[1])
+            x_shl_i(into < 0 ? RAX : into, r[1])
         } else {
-            x_sar_i(RAX, r[1])
+            x_sar_i(into < 0 ? RAX : into, r[1])
         }
     } else {
         mg_load(RCX, mg_loc(r, offs[2]))
@@ -7349,6 +7472,10 @@ proc mg_shift(op) {
     if back >= 0 {
         x_bind(back)
         mg_defer(mg_vn, ["helper", slow, mg_at, helper, [l, r], [], TY_INT, 0, back, -1])
+    }
+    if into >= 0 {
+        mg_push(range == none ? [VK_REG, into] : [VK_REG, into, range])
+        return false
     }
     mg_push_int(range)
     return false
@@ -8198,6 +8325,7 @@ proc mg_load_var(name, i) {
 # Give back the count held by the slot at [base + disp], if any.
 # RAX and RDX survive.
 proc mg_release(base, disp) {
+    if base == RBP and has_key(mg_light, disp) { return false }
     x_alu_mi(ALU_CMP, base, disp + 8, 8)
     alloc p := x_jcc_short(CC_B)
     x_lea(RDI, base, disp)
@@ -8873,6 +9001,11 @@ proc mg_emit_deferred() {
                 }
             }
             x_jmp(mg_fast_jl[t])
+        } elif kind == "loose" {
+            x_alu_ri(ALU_SUB, RAX, d[3])
+            x_alu_ri(ALU_ADD, RAX, d[3])
+            x_jcc(CC_O, d[4])
+            x_jmp(d[5])
         } elif kind == "callv" {
             alloc n := d[3]
             x_lea(RAX, RSP, 16 * n)
@@ -9015,6 +9148,17 @@ proc mg_park_for(op) {
         # Two Ints are compared in line.
         if orders == false or (mg_ty(mg_vs[mg_vn - 1]) == TY_INT and mg_ty(mg_vs[mg_vn - 2]) == TY_INT) { return false }
         mg_temps := false
+    }
+    if i == mg_vn - 1 and mg_acc < 0 {
+        # The last one can wait in RAX, or stay when it is stored now.
+        mg_park(1)
+        if op != "STORE" and op != "STORE_LOCAL" {
+            alloc e := mg_vs[i]
+            x_mov_rr(RAX, e[1])
+            mg_vn := mg_vn - 1
+            mg_push_int(mg_range(e))
+        }
+        return false
     }
     alloc j := mg_stk_n
     loop j <= i {
@@ -9316,6 +9460,7 @@ proc mg_body(name, lo, hi, label) {
         jl[t] := x_new_label()
     }
     mg_vars := {}
+    mg_light := {}
     mg_safe := {}
     mg_slots := []
     mg_deferred := []
@@ -9466,6 +9611,7 @@ proc mg_body(name, lo, hi, label) {
     append(mg_fntab, fn_base)
     if x_debug { mg_debug(display, lo) }
 
+    if name != "" { mg_find_light(lo, hi, targets) }
     mg_dl_at := -1
     mg_deopts := {}
     mg_heads := {}
