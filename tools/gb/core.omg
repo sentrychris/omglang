@@ -55,6 +55,7 @@ alloc vram := bytes_repeat(0, 16384)
 alloc wram := bytes_repeat(0, 32768)
 alloc eram := bytes_repeat(0, 0)
 alloc oam := bytes_repeat(0, 160)
+alloc oam_more := bytes_repeat(0, 104)      # 0xFEA0 to 0xFEFF on a GBC, some of it
 alloc hram := bytes_repeat(0, 128)
 alloc io := bytes_repeat(0, 128)
 alloc bg_cram := bytes_repeat(0, 64)
@@ -152,6 +153,26 @@ alloc halt_bug := false
 alloc double_speed := false
 alloc speed_switch := false
 alloc total_cycles := 0
+alloc attn := 0             # what the CPU has to look at, see set_attn
+alloc stopped := false      # in STOP, until a button is pressed
+alloc halt_t := 0           # when HALT began
+alloc halt_mode := 0        # and the mode of the PPU at that time
+alloc dma_left := 0         # the OAM DMA rests during HALT
+
+# === Time & Events ===========================================================
+
+alloc NEVER := 1 << 60
+alloc now := 0              # dots of the 4.19 MHz clock
+alloc ds := 0               # 1 in double speed mode
+alloc mc := 4               # dots in a machine cycle: 4, or 2 in double speed
+alloc ev_next := 0          # the earliest of the times below
+alloc ppu_at := NEVER
+alloc tmr_at := NEVER
+alloc ser_at := NEVER
+alloc dma_at := NEVER
+alloc wake_at := NEVER
+alloc end_at := 0           # where cpu_run stops
+alloc frame_t := 0          # where the frame began
 
 # === Interrupts, Joypad, Serial, Timer =======================================
 
@@ -165,13 +186,15 @@ alloc joy_btns := 0x0F
 alloc reg_sb := 0x00
 alloc reg_sc := 0x7E
 alloc serial_active := false
-alloc serial_timer := 0
+alloc serial_bits := 8
 alloc serial_link_mode := false
 alloc serial_pending_byte := -1
 alloc serial_out_log := to_bytes([])
 
-alloc sys_div := 0xABCC
-alloc reg_tima := 0x00
+alloc div_zero := 0         # when the 16-bit counter behind DIV was 0
+alloc reg_tima := 0x00      # TIMA as it was at tima_t
+alloc tima_t := 0
+alloc tima_state := 0       # 1 in the cycle after an overflow, 2 in the next one
 alloc reg_tma := 0x00
 alloc reg_tac := 0x00
 
@@ -185,6 +208,14 @@ alloc hdma_src := 0x0000
 alloc hdma_dst := 0x8000
 alloc hdma_remain := 0
 alloc hdma_active := false
+alloc hdma_general := false
+alloc hdma_go := false
+
+alloc dma_src := 0
+alloc dma_n := 0            # the next byte of the OAM DMA
+alloc dma_byte := 0xFF      # the last one, which stays on the bus
+alloc dma_on := false       # OAM belongs to the DMA
+alloc dma_bus := false      # and so does the bus it reads from
 
 alloc reg_bcps := 0x00
 alloc reg_ocps := 0x00
@@ -202,10 +233,25 @@ alloc reg_obp1 := 0xFF
 alloc reg_wy := 0x00
 alloc reg_wx := 0x00
 
-alloc ppu_dot := 0
-alloc ppu_mode := 2
-alloc ppu_next_event := 80
-alloc win_line := 0
+alloc ppu_st := 0           # the next step of the line, see ppu_event
+alloc ppu_mode := 2         # what STAT shows
+alloc irq_mode := -1        # which mode asks for the interrupt, -1 for none
+alloc cur_line := 0
+alloc line_t := 0           # when the line began
+alloc m3_off := 0           # the first line after LCD on is 2 dots late
+alloc m3_state := 0         # 1 in mode 3, 2 when it goes on dot by dot
+alloc m0_t := 0             # when mode 3 will be over
+alloc ly_cmp := 0           # what LYC is compared with, -1 for nothing
+alloc lyc_hit := false
+alloc lyc_flag := false
+alloc vram_rlock := false
+alloc vram_wlock := false
+alloc oam_rlock := false
+alloc oam_wlock := false
+alloc pal_lock := false
+alloc obj_n := 0            # the sprites of the line, in oam_x_buf, oam_idx_buf
+alloc scan_i := 0           # the next one to look at in mode 2
+alloc win_line := -1
 alloc wy_triggered := false
 alloc stat_irq_line := false
 alloc frame_vblank_hit := false
@@ -213,7 +259,7 @@ alloc frame_vblank_hit := false
 # === APU State ===============================================================
 
 alloc apu_power := true
-alloc apu_pending := 0
+alloc apu_t := 0            # up to where the sound has been made
 alloc apu_fs_timer := 8192
 alloc apu_fs_step := 0
 alloc apu_sample_acc := 0
@@ -627,38 +673,155 @@ proc rtc_advance() {
     rtc_dh := (rtc_dh & 0xFE) | ((days >> 8) & 1)
 }
 
+# === Time, Events & Interrupt Requests =======================================
+#
+# `now` counts dots, the ticks of the 4.19 MHz clock, and moves on by one
+# machine cycle (`mc` dots) before each access of the CPU. What the other parts
+# of the machine do at a moment of their own is an event with a time. When `now`
+# reaches the earliest of them, `run_events` brings them up to date, so that an
+# access always sees the state of its own machine cycle.
+
+proc plan_events() {
+    alloc t := ppu_at
+    if tmr_at < t { t := tmr_at }
+    if ser_at < t { t := ser_at }
+    if dma_at < t { t := dma_at }
+    if wake_at < t { t := wake_at }
+    ev_next := t
+}
+
+proc run_events() {
+    loop now >= ev_next {
+        if ppu_at <= now { ppu_event() }
+        if tmr_at <= now { timer_event() }
+        if ser_at <= now { serial_event() }
+        if dma_at <= now { dma_event() }
+        if wake_at <= now {
+            wake_at := NEVER
+            halted := false
+        }
+        plan_events()
+    }
+}
+
+# `attn` is not 0 when the CPU has something to do before its next instruction:
+# an interrupt that is enabled and requested (bits 0 to 4), an EI that takes
+# effect (bit 8), a block of HDMA (bit 9).
+proc set_attn() {
+    alloc a := reg_ie & reg_if & 0x1F
+    if ime_delay != 0 { a |= 0x100 }
+    if hdma_go { a |= 0x200 }
+    attn := a
+}
+
+proc raise_irq(bits) {
+    reg_if |= bits
+    set_attn()
+}
+
 # === Timer ===================================================================
 
-proc timer_inc_tima() {
-    reg_tima += 1
-    if reg_tima > 0xFF {
+# The 16-bit counter behind DIV. It runs with the CPU, twice as fast in double
+# speed mode.
+proc div_counter() {
+    return ((now - div_zero) << ds) & 0xFFFF
+}
+
+# Counts the falling edges of the selected bit since the last call into TIMA.
+proc tima_sync() {
+    if (reg_tac & 4) != 0 {
+        alloc sh := int(TAC_SHIFT[reg_tac & 3])
+        reg_tima += (((now - div_zero) << ds) >> sh) - (((tima_t - div_zero) << ds) >> sh)
+    }
+    tima_t := now
+}
+
+proc plan_timer() {
+    if tima_state != 0 {
+        return none
+    }
+    tmr_at := NEVER
+    if (reg_tac & 4) != 0 {
+        alloc sh := int(TAC_SHIFT[reg_tac & 3])
+        alloc edge := (((tima_t - div_zero) << ds) >> sh) + (256 - reg_tima)
+        tmr_at := div_zero + ((edge << sh) >> ds)
+    }
+}
+
+# TIMA has gone past 0xFF. It reads 0 for one machine cycle, then TMA is loaded
+# and the interrupt requested.
+proc tima_overflow() {
+    reg_tima := reg_tma
+    tima_state := 1
+    tmr_at := now + mc
+}
+
+proc timer_event() {
+    if tima_state == 1 {
+        tima_state := 2
+        tmr_at += mc
+        raise_irq(0x04)
+    } else if tima_state == 2 {
+        tima_state := 0
+        plan_timer()
+    } else {
+        tima_t := tmr_at
         reg_tima := reg_tma
-        reg_if |= 0x04
+        tima_state := 1
+        tmr_at += mc
+    }
+}
+
+proc timer_tick_once() {
+    if reg_tima >= 0xFF {
+        tima_overflow()
+    } else {
+        reg_tima += 1
     }
 }
 
 proc timer_write_div() {
-    if (reg_tac & 4) != 0 {
-        alloc bit := TAC_BIT[reg_tac & 3]
-        if ((sys_div >> bit) & 1) != 0 {
-            timer_inc_tima()
-        }
+    alloc d := div_counter()
+    tima_sync()
+    apu_write_div(d)
+    if (reg_tac & 4) != 0 and ((d >> TAC_BIT[reg_tac & 3]) & 1) != 0 {
+        timer_tick_once()
     }
-    sys_div := 0
+    div_zero := now
+    tima_t := now
+    plan_timer()
+    if serial_active { serial_div_reset(d) }
+    plan_events()
 }
 
 proc timer_write_tac(val) {
-    alloc old_en := (reg_tac & 4) != 0
-    alloc old_bit := TAC_BIT[reg_tac & 3]
-    alloc old_sig := old_en and (((sys_div >> old_bit) & 1) != 0)
-
+    tima_sync()
+    alloc d := div_counter()
+    alloc was := (reg_tac & 4) != 0 and ((d >> TAC_BIT[reg_tac & 3]) & 1) != 0
     reg_tac := val & 0x07
-    alloc new_en := (reg_tac & 4) != 0
-    alloc new_bit := TAC_BIT[reg_tac & 3]
-    alloc new_sig := new_en and (((sys_div >> new_bit) & 1) != 0)
+    alloc on := (reg_tac & 4) != 0 and ((d >> TAC_BIT[reg_tac & 3]) & 1) != 0
+    if was and not on {
+        timer_tick_once()
+    }
+    plan_timer()
+    plan_events()
+}
 
-    if old_sig and not new_sig {
-        timer_inc_tima()
+proc timer_write_tima(val) {
+    if tima_state == 2 {
+        return none
+    }
+    tima_sync()
+    reg_tima := val
+    tima_state := 0
+    plan_timer()
+    plan_events()
+}
+
+proc timer_write_tma(val) {
+    reg_tma := val
+    if tima_state != 0 {
+        reg_tima := val
     }
 }
 
@@ -847,29 +1010,44 @@ proc apu_emit_sample() {
     }
 }
 
+# The 512 Hz clock of the lengths, the sweep and the envelopes.
+proc apu_fs_clock() {
+    alloc step := apu_fs_step
+    if (step & 1) == 0 {
+        apu_clock_length()
+    }
+    if step == 2 or step == 6 {
+        apu_clock_sweep()
+    }
+    if step == 7 {
+        apu_clock_envelope()
+    }
+    apu_fs_step := (step + 1) & 7
+}
+
+# That clock is the falling edge of bit 12 of the divider (bit 13 in double
+# speed), so a write to DIV moves it.
+proc apu_write_div(d) {
+    apu_sync()
+    if apu_power and ((d >> (12 + ds)) & 1) != 0 {
+        apu_fs_clock()
+    }
+    apu_fs_timer := 8192
+}
+
 proc apu_sync() {
-    alloc rem := apu_pending
+    alloc rem := now - apu_t
     if rem <= 0 {
         return none
     }
-    apu_pending := 0
+    apu_t := now
 
     if not opt_render_audio {
         if apu_power {
             apu_fs_timer -= rem
             loop apu_fs_timer <= 0 {
                 apu_fs_timer += 8192
-                alloc step := apu_fs_step
-                if (step & 1) == 0 {
-                    apu_clock_length()
-                }
-                if step == 2 or step == 6 {
-                    apu_clock_sweep()
-                }
-                if step == 7 {
-                    apu_clock_envelope()
-                }
-                apu_fs_step := (step + 1) & 7
+                apu_fs_clock()
             }
         }
         apu_sample_acc := (apu_sample_acc + rem * 44100) % 4194304
@@ -927,17 +1105,7 @@ proc apu_sync() {
             apu_fs_timer -= chunk
             loop apu_fs_timer <= 0 {
                 apu_fs_timer += 8192
-                alloc step := apu_fs_step
-                if (step & 1) == 0 {
-                    apu_clock_length()
-                }
-                if step == 2 or step == 6 {
-                    apu_clock_sweep()
-                }
-                if step == 7 {
-                    apu_clock_envelope()
-                }
-                apu_fs_step := (step + 1) & 7
+                apu_fs_clock()
             }
         }
 
@@ -1011,7 +1179,7 @@ proc apu_write(addr, val) {
         } else if en and not apu_power {
             apu_power := true
             apu_fs_step := 0
-            apu_fs_timer := 8192
+            apu_fs_timer := 8192 - ((now - div_zero) & 8191)
         }
         return none
     }
@@ -1149,46 +1317,377 @@ proc apu_write(addr, val) {
     }
 }
 
-# === PPU & HDMA ==============================================================
+# === PPU =====================================================================
+#
+# A line has 456 dots, and `line_t` is the time of its first one. What changes
+# within a line happens in `ppu_event`, one step at a time:
+#
+#   dot 1        the next line begins; the window is compared with WY
+#       4        LY counts up, OAM is taken, the interrupt of mode 2
+#       5        STAT shows mode 2, LY is compared with LYC
+#      81        (DMG) video memory can no longer be read
+#      85        mode 3: the sprites of the line are known
+#     257 + n    mode 0, and one dot later its interrupt; n is how much longer
+#                than 172 dots mode 3 took
+#
+# The numbers are those of a DMG and of a CGB up to revision C, and were compared
+# with what test programs saw on real ones. The picture of a line is drawn at the
+# end of its mode 3 in one go. Only when a program changes a register of the PPU
+# during mode 3 is the line drawn dot by dot, in ppu_dots.
 
-proc ppu_update_stat_irq() {
+alloc PPU_LINE := 0
+alloc PPU_LY := 1
+alloc PPU_MODE2 := 2
+alloc PPU_VRAM := 3
+alloc PPU_MODE3 := 4
+alloc PPU_MODE0 := 5
+alloc PPU_HBLANK := 6
+alloc PPU_HDMA := 7
+alloc PPU_V_LY := 8
+alloc PPU_V_LYC := 9
+alloc PPU_VBLANK := 10
+alloc PPU_153_A := 11
+alloc PPU_153_B := 12
+alloc PPU_153_C := 13
+alloc PPU_ON_A := 14
+
+proc stat_update() {
     if (reg_lcdc & 0x80) == 0 {
-        stat_irq_line := false
         return none
     }
+    if ly_cmp >= 0 {
+        lyc_hit := ly_cmp == reg_lyc
+        lyc_flag := lyc_hit
+    } else if ds == 0 {
+        lyc_flag := false
+    }
     alloc line := false
-    if (reg_stat & 0x40) != 0 and reg_ly == reg_lyc {
-        line := true
-    } else if (reg_stat & 0x20) != 0 and ppu_mode == 2 {
-        line := true
-    } else if (reg_stat & 0x10) != 0 and ppu_mode == 1 {
-        line := true
-    } else if (reg_stat & 0x08) != 0 and ppu_mode == 0 {
+    if irq_mode == 0 { line := (reg_stat & 0x08) != 0 }
+    else if irq_mode == 1 { line := (reg_stat & 0x10) != 0 }
+    else if irq_mode == 2 { line := (reg_stat & 0x20) != 0 }
+    if lyc_hit and (reg_stat & 0x40) != 0 {
         line := true
     }
     if line and not stat_irq_line {
-        reg_if |= 0x02
+        raise_irq(0x02)
     }
     stat_irq_line := line
 }
 
-proc hdma_copy_block() {
-    alloc i := 0
-    loop i < 16 {
-        alloc b := read8((hdma_src + i) & 0xFFFF)
-        vram[vram_off + (0x8000 | ((hdma_dst + i) & 0x1FFF))] := b
-        i += 1
+proc wy_check() {
+    if (reg_lcdc & 0xA0) == 0xA0 {
+        alloc l := cur_line
+        if (not is_gbc or ds != 0) and ly_cmp >= 0 { l := ly_cmp }
+        if reg_wy == l { wy_triggered := true }
     }
-    hdma_src := (hdma_src + 16) & 0xFFFF
-    alloc next_dst := hdma_dst + 16
-    hdma_remain -= 1
-    if next_dst >= 0xA000 or hdma_remain <= 0 {
-        hdma_dst := 0x8000 | (next_dst & 0x1FFF)
-        hdma_remain := 0
-        hdma_active := false
+}
+
+proc lcd_on() {
+    line_t := now - 8
+    m3_off := 2
+    cur_line := 0
+    reg_ly := 0
+    ly_cmp := 0
+    ppu_mode := 0
+    irq_mode := -1
+    win_line := -1
+    wy_triggered := false
+    oam_rlock := false
+    oam_wlock := false
+    vram_rlock := false
+    vram_wlock := false
+    pal_lock := false
+    stat_update()
+    wy_check()
+    ppu_st := PPU_ON_A
+    ppu_at := now + 77
+    plan_events()
+}
+
+proc lcd_off() {
+    if hdma_active and ppu_mode != 0 {
+        hdma_go := true
+        set_attn()
+    }
+    cur_line := 0
+    reg_ly := 0
+    ly_cmp := 0
+    ppu_mode := 0
+    m3_state := 0
+    wy_triggered := false
+    oam_rlock := false
+    oam_wlock := false
+    vram_rlock := false
+    vram_wlock := false
+    pal_lock := false
+    ppu_at := NEVER
+    plan_events()
+}
+
+proc ppu_event() {
+    alloc st := ppu_st
+    if st == PPU_LINE {
+        # The line after this one begins.
+        line_t += 456
+        m3_off := 0
+        cur_line += 1
+        if cur_line == 154 {
+            cur_line := 0
+            wy_triggered := false
+        }
+        if cur_line < 144 {
+            wy_check()
+            ppu_st := PPU_LY
+            ppu_at := line_t + 4
+        } else {
+            ly_cmp := -1
+            stat_update()
+            ppu_st := PPU_V_LY
+            ppu_at := line_t + 3
+        }
+    } else if st == PPU_LY {
+        reg_ly := cur_line
+        oam_rlock := true
+        if cur_line == 0 {
+            ly_cmp := 0
+            if not is_gbc { ppu_mode := 0 }
+        } else {
+            ly_cmp := -1
+            irq_mode := 2
+            ppu_mode := 0
+        }
+        oam_wlock := is_gbc
+        stat_update()
+        ppu_st := PPU_MODE2
+        ppu_at := line_t + 5
+    } else if st == PPU_MODE2 {
+        ppu_mode := 2
+        irq_mode := 2
+        oam_rlock := true
+        oam_wlock := true
+        ly_cmp := cur_line
+        wy_check()
+        stat_update()
+        irq_mode := -1
+        stat_update()
+        obj_n := 0
+        scan_i := 0
+        ppu_st := PPU_VRAM
+        ppu_at := line_t + 81
+    } else if st == PPU_VRAM {
+        vram_rlock := not is_gbc
+        oam_wlock := is_gbc
+        ppu_st := PPU_MODE3
+        ppu_at := line_t + 85
+    } else if st == PPU_MODE3 {
+        ppu_mode := 3
+        irq_mode := 3
+        vram_rlock := true
+        vram_wlock := true
+        pal_lock := true
+        oam_wlock := true
+        oam_rlock := true
+        stat_update()
+        begin_mode3()
+        ppu_st := PPU_MODE0
+        ppu_at := m0_t
+    } else if st == PPU_MODE0 {
+        end_mode3()
+        if ds == 0 { ppu_mode := 0 }
+        irq_mode := 0
+        oam_rlock := false
+        oam_wlock := false
+        vram_rlock := false
+        vram_wlock := false
+        ppu_st := PPU_HBLANK
+        ppu_at += 1
+    } else if st == PPU_HBLANK {
+        ppu_mode := 0
+        irq_mode := 0
+        stat_update()
+        ppu_st := PPU_HDMA
+        ppu_at += 2
+    } else if st == PPU_HDMA {
+        pal_lock := false
+        if hdma_active and not halted {
+            hdma_go := true
+            set_attn()
+        }
+        ppu_st := PPU_LINE
+        ppu_at := line_t + 457
+        if ppu_at < now { ppu_at := now }
+    } else if st == PPU_V_LY {
+        reg_ly := cur_line
+        if cur_line == 144 and not stat_irq_line and (reg_stat & 0x20) != 0 {
+            raise_irq(0x02)
+        }
+        ppu_st := PPU_V_LYC
+        ppu_at := line_t + 5
+        if cur_line == 153 {
+            ppu_st := PPU_153_A
+            ppu_at := line_t + 7
+        }
+    } else if st == PPU_V_LYC {
+        ly_cmp := cur_line
+        stat_update()
+        ppu_st := PPU_LINE
+        ppu_at := line_t + 457
+        if cur_line == 144 {
+            ppu_st := PPU_VBLANK
+            ppu_at := line_t + 6
+        }
+    } else if st == PPU_VBLANK {
+        ppu_mode := 1
+        alloc bits := 0x01
+        if not stat_irq_line and (reg_stat & 0x20) != 0 { bits := 0x03 }
+        raise_irq(bits)
+        irq_mode := 1
+        stat_update()
+        win_line := -1
+        frame_vblank_hit := true
+        # The frame ends here, unless it has only just begun.
+        if now - frame_t >= 456 { end_at := now }
+        ppu_st := PPU_LINE
+        ppu_at := line_t + 457
+    } else if st == PPU_153_A {
+        if ds == 0 { reg_ly := 0 }
+        ly_cmp := 153
+        stat_update()
+        ppu_st := PPU_153_B
+        ppu_at := line_t + 9
+    } else if st == PPU_153_B {
+        reg_ly := 0
+        if ds == 0 { ly_cmp := -1 }
+        stat_update()
+        ppu_st := PPU_153_C
+        ppu_at := line_t + 13
+    } else if st == PPU_153_C {
+        ly_cmp := 0
+        stat_update()
+        ppu_st := PPU_LINE
+        ppu_at := line_t + 457
     } else {
-        hdma_dst := next_dst
+        # PPU_ON_A: the first line after the LCD was turned on has no mode 2.
+        ppu_mode := 3
+        irq_mode := 3
+        oam_rlock := true
+        oam_wlock := true
+        vram_rlock := true
+        vram_wlock := true
+        pal_lock := true
+        obj_n := 0
+        begin_mode3()
+        ppu_st := PPU_MODE0
+        ppu_at := m0_t
     }
+}
+
+# Some registers take the value that the CPU writes a dot late.
+proc ppu_one_more() {
+    if ds == 0 and ppu_at == now + 1 {
+        now += 1
+        ppu_event()
+        now -= 1
+        plan_events()
+    }
+}
+
+# Finds the (at most ten) sprites of the line, in the order in which the PPU
+# meets them: from left to right, and by their number where X is the same. It
+# looks at one each two dots, and sees nothing while the DMA has the OAM, so
+# this is called when that begins and ends, too.
+proc scan_oam(until) {
+    alloc sh := 8
+    if (reg_lcdc & 0x04) != 0 { sh := 16 }
+    alloc oi := scan_i
+    alloc to := (until - (line_t + 5)) >> 1
+    if to > 40 { to := 40 }
+    if to > oi { scan_i := to }
+    if dma_on { return none }
+    loop oi < to and obj_n < 10 {
+        alloc row := (cur_line + 16) - oam[oi << 2]
+        if row >= 0 and row < sh {
+            alloc x := oam[(oi << 2) + 1]
+            alloc j := obj_n
+            loop j > 0 and oam_x_buf[j - 1] > x {
+                oam_x_buf[j] := oam_x_buf[j - 1]
+                oam_idx_buf[j] := oam_idx_buf[j - 1]
+                j -= 1
+            }
+            oam_x_buf[j] := x
+            oam_idx_buf[j] := oi
+            obj_n += 1
+        }
+        oi += 1
+    }
+}
+
+# Which part of the window the line shows: -1, or the X of its first dot.
+proc window_x() {
+    if not wy_triggered or (reg_lcdc & 0x20) == 0 or reg_wx > 166 {
+        return -1
+    }
+    if not is_gbc and reg_wx == 166 { return -1 }
+    if reg_wx < 7 { return 0 }
+    return reg_wx - 7
+}
+
+# How many dots longer than 172 mode 3 takes, if no register changes.
+proc mode3_extra() {
+    alloc fine := reg_scx & 7
+    alloc n := fine
+    alloc wx := window_x()
+    if wx >= 0 {
+        n += 6
+    }
+    if obj_n > 0 and (is_gbc or (reg_lcdc & 0x02) != 0) {
+        # A sprite takes 6 dots, and the first one over a tile of the background
+        # waits until that tile has been read.
+        alloc last := -100
+        alloc i := 0
+        loop i < obj_n {
+            alloc x := int(oam_x_buf[i])
+            if x < 168 {
+                n += 6
+                alloc px := (x - 8) + fine
+                alloc base := 0
+                if wx >= 0 and x - 8 >= wx {
+                    px := (x - 8) - wx
+                    base := 1000
+                }
+                alloc tile := base + (px >> 3)
+                if tile != last {
+                    last := tile
+                    alloc wait := 5 - (px & 7)
+                    if x == 0 { wait := 5 }
+                    if wait > 0 { n += wait }
+                }
+            }
+            i += 1
+        }
+    }
+    return n
+}
+
+proc begin_mode3() {
+    if m3_off == 0 { scan_oam(now) }
+    m3_state := 1
+    m0_t := line_t + 257 + m3_off + mode3_extra()
+}
+
+proc end_mode3() {
+    if m3_state == 1 {
+        if window_x() >= 0 {
+            win_line += 1
+        }
+        if opt_render_video { render_scanline(cur_line) }
+    }
+    m3_state := 0
+}
+
+# A register of the PPU is about to change.
+proc ppu_catch_up() {
+    return none
 }
 
 proc render_scanline(ly) {
@@ -1327,7 +1826,7 @@ proc render_scanline(ly) {
     }
 
     # --- 2. Window -----------------------------------------------------------
-    if (lcdc & 0x20) != 0 and (is_gbc or (lcdc & 0x01) != 0) and wy_triggered and reg_wx <= 166 {
+    if (lcdc & 0x20) != 0 and (is_gbc or (lcdc & 0x01) != 0) and window_x() >= 0 {
         alloc wmap_base := 0x1800
         if (lcdc & 0x40) != 0 {
             wmap_base := 0x1C00
@@ -1451,7 +1950,6 @@ proc render_scanline(ly) {
                 }
             }
         }
-        win_line += 1
     }
 
     # --- 3. Sprites (OBJ) ----------------------------------------------------
@@ -1462,40 +1960,22 @@ proc render_scanline(ly) {
     if (lcdc & 0x04) != 0 {
         sh := 16
     }
-    alloc scount := 0
-    alloc oi := 0
-    loop oi < 40 {
-        alloc sy := oam[oi << 2] - 16
-        if ly >= sy and ly < sy + sh {
-            oam_idx_buf[scount] := oi
-            oam_x_buf[scount] := oam[(oi << 2) + 1]
-            scount += 1
-            if scount == 10 {
-                break
-            }
-        }
-        oi += 1
-    }
+    alloc scount := obj_n
     if scount == 0 {
         return none
     }
-
-    # DMG priority: lower X wins, tie broken by lower OAM index.
-    # GBC priority (OPRI == 0): lower OAM index already wins (pre-sorted).
-    alloc use_dmg_prio := (not is_gbc) or ((reg_opri & 1) != 0)
-    if use_dmg_prio and scount > 1 {
+    # On a DMG the sprite further left is in front, which is the order they are
+    # in. On a GBC (OPRI == 0) it is the one with the lower number.
+    if is_gbc and (reg_opri & 1) == 0 {
         alloc i := 1
         loop i < scount {
-            alloc key_x := oam_x_buf[i]
-            alloc key_idx := oam_idx_buf[i]
+            alloc key := oam_idx_buf[i]
             alloc j := i - 1
-            loop j >= 0 and (oam_x_buf[j] > key_x or (oam_x_buf[j] == key_x and oam_idx_buf[j] > key_idx)) {
-                oam_x_buf[j + 1] := oam_x_buf[j]
+            loop j >= 0 and oam_idx_buf[j] > key {
                 oam_idx_buf[j + 1] := oam_idx_buf[j]
                 j -= 1
             }
-            oam_x_buf[j + 1] := key_x
-            oam_idx_buf[j + 1] := key_idx
+            oam_idx_buf[j + 1] := key
             i += 1
         }
     }
@@ -1581,87 +2061,213 @@ proc render_scanline(ly) {
     }
 }
 
-proc ppu_step() {
-    if (reg_lcdc & 0x80) == 0 {
-        ppu_dot := 0
-        ppu_next_event := 456
-        return none
-    }
-    loop ppu_dot >= ppu_next_event {
-        if ppu_mode == 2 {
-            ppu_mode := 3
-            ppu_next_event := 252
-            ppu_update_stat_irq()
-        } else if ppu_mode == 3 {
-            ppu_mode := 0
-            ppu_next_event := 456
-            if opt_render_video {
-                render_scanline(reg_ly)
-            } else if (reg_lcdc & 0x20) != 0 and (is_gbc or (reg_lcdc & 0x01) != 0) and wy_triggered and reg_wx <= 166 {
-                win_line += 1
-            }
-            ppu_update_stat_irq()
-            if hdma_active {
-                hdma_copy_block()
-            }
-        } else if ppu_mode == 0 {
-            ppu_dot -= 456
-            reg_ly += 1
-            if reg_ly == 144 {
-                ppu_mode := 1
-                ppu_next_event := 456
-                win_line := 0
-                wy_triggered := false
-                frame_vblank_hit := true
-                reg_if |= 0x01
-                ppu_update_stat_irq()
-            } else {
-                ppu_mode := 2
-                ppu_next_event := 80
-                if reg_ly == reg_wy {
-                    wy_triggered := true
-                }
-                ppu_update_stat_irq()
-            }
-        } else {
-            # Mode 1 (VBlank, LY 144..153)
-            ppu_dot -= 456
-            reg_ly += 1
-            if reg_ly >= 154 {
-                reg_ly := 0
-                ppu_mode := 2
-                ppu_next_event := 80
-                win_line := 0
-                wy_triggered := reg_ly == reg_wy
-                ppu_update_stat_irq()
-            } else {
-                ppu_next_event := 456
-                ppu_update_stat_irq()
-            }
-        }
+# === Serial ==================================================================
+#
+# The clock of a transfer comes from the divider: it turns over on each falling
+# edge of bit 7 (bit 2 in the fast mode of a GBC), and each second one of those
+# moves a bit.
+
+proc serial_period() {
+    if is_gbc and (reg_sc & 2) != 0 { return 16 }
+    return 512
+}
+
+proc plan_serial() {
+    ser_at := NEVER
+    if serial_active {
+        # The clock of the port is low after the write to SC, so the first bit
+        # is done at the second falling edge from here.
+        alloc half := serial_period() >> 1
+        alloc d := (now - div_zero) << ds
+        alloc edge := (d // half) + 2 * serial_bits
+        ser_at := div_zero + ((edge * half) >> ds)
     }
 }
 
-# === Serial ==================================================================
+# DIV was written: its bits are 0 now, which is an edge if the bit was 1.
+proc serial_div_reset(d) {
+    alloc half := serial_period() >> 1
+    alloc left := ((((ser_at - now) << ds) + half) - 1) // half
+    if (d & (half >> 1)) != 0 { left -= 1 }
+    ser_at := now + ((left * half) >> ds)
+}
 
-proc serial_step(cyc) {
+proc serial_event() {
+    ser_at := NEVER
     if not serial_active {
         return none
     }
-    serial_timer -= cyc
-    if serial_timer > 0 {
-        return none
-    }
     append(serial_out_log, reg_sb & 0xFF)
+    serial_active := false
     if serial_link_mode {
         serial_pending_byte := reg_sb & 0xFF
-        serial_active := false
     } else {
         reg_sb := 0xFF
         reg_sc &= 0x7F
-        reg_if |= 0x08
-        serial_active := false
+        raise_irq(0x08)
     }
+}
+
+proc serial_write_sc(val) {
+    if is_gbc {
+        reg_sc := val & 0x83
+    } else {
+        reg_sc := val & 0x81
+    }
+    serial_active := (reg_sc & 0x81) == 0x81
+    serial_bits := 8
+    plan_serial()
+    plan_events()
+}
+
+# === OAM DMA & HDMA ==========================================================
+
+# One byte each machine cycle, the first one two cycles after the write to DMA.
+proc dma_event() {
+    if dma_n < 160 {
+        alloc a := (dma_src + dma_n) & 0xFFFF
+        if a >= 0xE000 and is_gbc {
+            dma_byte := 0xFF
+        } else {
+            if a >= 0xE000 { a -= 0x2000 }
+            dma_byte := int(read8(a))
+        }
+        if not dma_on {
+            if ppu_mode == 2 { scan_oam(dma_at) }
+            dma_on := true
+        }
+        oam[dma_n] := dma_byte
+        dma_n += 1
+        dma_bus := true
+        dma_at += mc
+    } else {
+        if ppu_mode == 2 { scan_oam(dma_at) }
+        dma_on := false
+        dma_bus := false
+        dma_at := NEVER
+    }
+}
+
+proc dma_begin(val) {
+    io[0x46] := val
+    dma_src := val << 8
+    dma_n := 0
+    dma_bus := false
+    dma_at := now + 2 * mc
+    plan_events()
+}
+
+# Which of the wires an address goes over: 0 video memory, 1 the work memory of
+# a GBC, 2 the cartridge (and the work memory of a DMG).
+proc bus_of(addr) {
+    if addr >= 0x8000 and addr < 0xA000 { return 0 }
+    if is_gbc and addr >= 0xC000 { return 1 }
+    return 2
+}
+
+# While OAM DMA runs, its reads and those of the CPU meet if they go over the
+# same wires. The CPU then gets the byte that the DMA reads.
+proc dma_conflict(addr) {
+    if not dma_bus or addr >= 0xFE00 {
+        return false
+    }
+    if is_gbc {
+        if addr >= 0xC000 { return bus_of(dma_src) != 0 }
+        if dma_src >= 0xE000 { return bus_of(addr) != 0 }
+    }
+    return bus_of(addr) == bus_of(dma_src)
+}
+
+# The work memory of a GBC hears the address of the CPU, but bit 12 comes from
+# the DMA.
+proc dma_mixed(addr) {
+    if (dma_src & 0x1000) != 0 { return wramx_off + (0xD000 | (addr & 0xFFF)) }
+    return addr & 0xFFF
+}
+
+proc dma_read(addr) {
+    if is_gbc {
+        if addr >= 0xC000 and (dma_src < 0xC000 or dma_src >= 0xE000) {
+            return wram[dma_mixed(addr)]
+        }
+        if dma_src >= 0x8000 and dma_src < 0xA000 { oam[dma_n - 1] := 0 }
+    }
+    return dma_byte
+}
+
+# What the CPU writes ends up where the DMA writes.
+proc dma_write(addr, val) {
+    if is_gbc {
+        if addr >= 0xC000 {
+            if dma_src < 0xC000 or dma_src >= 0xE000 { wram[dma_mixed(addr)] := val }
+        } else if dma_src >= 0x8000 and dma_src < 0xA000 {
+            oam[dma_n - 1] := 0
+        } else {
+            oam[dma_n - 1] := val
+        }
+    } else if dma_src >= 0xC000 {
+        oam[dma_n - 1] := oam[dma_n - 1] & val
+    } else {
+        oam[dma_n - 1] := val
+    }
+}
+
+# One block of 16 bytes. The CPU stands still for 8 machine cycles of normal
+# speed and a moment more.
+proc hdma_block() {
+    alloc i := 0
+    loop i < 16 {
+        alloc a := (hdma_src + i) & 0xFFFF
+        alloc b := 0xFF
+        if a < 0x8000 or (a >= 0xA000 and a < 0xE000) { b := int(read8(a)) }
+        vram[vram_off + (0x8000 | ((hdma_dst + i) & 0x1FFF))] := b
+        i += 1
+    }
+    hdma_src := (hdma_src + 16) & 0xFFFF
+    alloc next_dst := hdma_dst + 16
+    hdma_remain -= 1
+    now += 32
+    if now >= ev_next { run_events() }
+    if next_dst >= 0xA000 or hdma_remain <= 0 {
+        hdma_dst := 0x8000 | (next_dst & 0x1FFF)
+        if hdma_remain < 0 { hdma_remain := 0 }
+        hdma_active := false
+        hdma_general := false
+    } else {
+        hdma_dst := next_dst
+    }
+}
+
+proc hdma_run() {
+    hdma_go := false
+    now += 2
+    if now >= ev_next { run_events() }
+    if hdma_general {
+        loop hdma_general { hdma_block() }
+    } else {
+        hdma_block()
+    }
+    if ds == 0 { now += 2 }
+    if now >= ev_next { run_events() }
+    set_attn()
+}
+
+proc hdma_write(val) {
+    if hdma_active and (val & 0x80) == 0 {
+        hdma_active := false
+        hdma_go := false
+        hdma_remain := (val & 0x7F) + 1
+    } else {
+        hdma_remain := (val & 0x7F) + 1
+        if (val & 0x80) == 0 {
+            hdma_general := true
+            hdma_go := true
+        } else {
+            hdma_active := true
+            hdma_go := (reg_lcdc & 0x80) == 0 or ppu_mode == 0
+        }
+    }
+    set_attn()
 }
 
 # === Memory Bus (MMU) ========================================================
@@ -1685,8 +2291,12 @@ proc io_read(addr) {
         if is_gbc { return reg_sc | 0x7C }
         return reg_sc | 0x7E
     }
-    if addr == 0xFF04 { return (sys_div >> 8) & 0xFF }
-    if addr == 0xFF05 { return reg_tima }
+    if addr == 0xFF04 { return div_counter() >> 8 }
+    if addr == 0xFF05 {
+        if tima_state == 1 { return 0 }
+        tima_sync()
+        return reg_tima
+    }
     if addr == 0xFF06 { return reg_tma }
     if addr == 0xFF07 { return reg_tac | 0xF8 }
     if addr == 0xFF0F { return reg_if | 0xE0 }
@@ -1694,13 +2304,9 @@ proc io_read(addr) {
     if addr == 0xFF40 { return reg_lcdc }
     if addr == 0xFF41 {
         alloc st := 0x80 | (reg_stat & 0x78)
-        if reg_ly == reg_lyc {
-            st |= 0x04
-        }
-        if (reg_lcdc & 0x80) != 0 {
-            st |= (ppu_mode & 3)
-        }
-        return st
+        if lyc_flag { st |= 0x04 }
+        if dma_on and ppu_mode == 2 { return st }
+        return st | ppu_mode
     }
     if addr == 0xFF42 { return reg_scy }
     if addr == 0xFF43 { return reg_scx }
@@ -1722,19 +2328,21 @@ proc io_read(addr) {
         }
         if addr == 0xFF4F { return 0xFE | vram_bank }
         if addr == 0xFF55 {
-            if hdma_active {
-                return (hdma_remain - 1) & 0x7F
-            }
-            if hdma_remain > 0 {
-                return 0x80 | ((hdma_remain - 1) & 0x7F)
-            }
-            return 0xFF
+            alloc left := (hdma_remain - 1) & 0x7F
+            if hdma_active { return left }
+            return 0x80 | left
         }
         if addr == 0xFF56 { return (io[0x56] & 0xC1) | 0x3E }
         if addr == 0xFF68 { return reg_bcps | 0x40 }
-        if addr == 0xFF69 { return bg_cram[reg_bcps & 0x3F] }
+        if addr == 0xFF69 {
+            if pal_lock { return 0xFF }
+            return bg_cram[reg_bcps & 0x3F]
+        }
         if addr == 0xFF6A { return reg_ocps | 0x40 }
-        if addr == 0xFF6B { return obj_cram[reg_ocps & 0x3F] }
+        if addr == 0xFF6B {
+            if pal_lock { return 0xFF }
+            return obj_cram[reg_ocps & 0x3F]
+        }
         if addr == 0xFF6C { return 0xFE | (reg_opri & 1) }
         if addr == 0xFF70 { return 0xF8 | (wram_bank_reg & 7) }
         if addr >= 0xFF72 and addr <= 0xFF75 { return io[addr - 0xFF00] }
@@ -1756,21 +2364,7 @@ proc io_write(addr, val) {
         return none
     }
     if addr == 0xFF02 {
-        if is_gbc {
-            reg_sc := val & 0x83
-        } else {
-            reg_sc := val & 0x81
-        }
-        if (reg_sc & 0x81) == 0x81 {
-            serial_active := true
-            if is_gbc and (reg_sc & 2) != 0 {
-                serial_timer := 128
-            } else {
-                serial_timer := 4096
-            }
-        } else {
-            serial_active := false
-        }
+        serial_write_sc(val)
         return none
     }
     if addr == 0xFF04 {
@@ -1778,11 +2372,11 @@ proc io_write(addr, val) {
         return none
     }
     if addr == 0xFF05 {
-        reg_tima := val
+        timer_write_tima(val)
         return none
     }
     if addr == 0xFF06 {
-        reg_tma := val
+        timer_write_tma(val)
         return none
     }
     if addr == 0xFF07 {
@@ -1790,54 +2384,60 @@ proc io_write(addr, val) {
         return none
     }
     if addr == 0xFF0F {
+        ppu_one_more()
         reg_if := val & 0x1F
+        set_attn()
         return none
     }
 
+    if m3_state != 0 and addr >= 0xFF40 {
+        ppu_catch_up()
+    }
     if addr == 0xFF40 {
+        if ppu_mode == 2 { scan_oam(now) }
         alloc was_on := (reg_lcdc & 0x80) != 0
         alloc now_on := (val & 0x80) != 0
         reg_lcdc := val
         if was_on and not now_on {
-            reg_ly := 0
-            ppu_dot := 0
-            ppu_mode := 0
-            ppu_next_event := 456
-            win_line := 0
-            wy_triggered := false
-            stat_irq_line := false
+            lcd_off()
         } else if not was_on and now_on {
-            reg_ly := 0
-            ppu_dot := 0
-            ppu_mode := 2
-            ppu_next_event := 80
-            win_line := 0
-            wy_triggered := reg_ly == reg_wy
-            ppu_update_stat_irq()
+            lcd_on()
+        } else {
+            wy_check()
         }
         return none
     }
     if addr == 0xFF41 {
+        if not is_gbc {
+            # For a moment a DMG sees all the bits set.
+            reg_stat := 0x78
+            if ppu_st == PPU_MODE2 and now == line_t + 4 and (reg_stat & 0x28) == 0x08 { reg_stat := 0x58 }
+            stat_update()
+            ppu_one_more()
+        } else if ds == 0 {
+            # The bit for LYC arrives a dot after the others.
+            reg_stat := (reg_stat & 0x40) | (val & 0x38)
+            stat_update()
+            ppu_one_more()
+        } else {
+            reg_stat := (reg_stat & 0x08) | (val & 0x70)
+            stat_update()
+        }
         reg_stat := val & 0x78
-        ppu_update_stat_irq()
+        stat_update()
         return none
     }
     if addr == 0xFF42 { reg_scy := val return none }
     if addr == 0xFF43 { reg_scx := val return none }
     if addr == 0xFF44 { return none }
     if addr == 0xFF45 {
+        if is_gbc { ppu_one_more() }
         reg_lyc := val
-        ppu_update_stat_irq()
+        stat_update()
         return none
     }
     if addr == 0xFF46 {
-        io[0x46] := val
-        alloc src := val << 8
-        alloc i := 0
-        loop i < 160 {
-            oam[i] := read8((src + i) & 0xFFFF)
-            i += 1
-        }
+        dma_begin(val)
         return none
     }
     if addr == 0xFF47 {
@@ -1855,7 +2455,11 @@ proc io_write(addr, val) {
         if not is_gbc { rebuild_dmg_palettes() }
         return none
     }
-    if addr == 0xFF4A { reg_wy := val return none }
+    if addr == 0xFF4A {
+        reg_wy := val
+        wy_check()
+        return none
+    }
     if addr == 0xFF4B { reg_wx := val return none }
 
     if is_gbc {
@@ -1885,23 +2489,7 @@ proc io_write(addr, val) {
             return none
         }
         if addr == 0xFF55 {
-            if hdma_active and (val & 0x80) == 0 {
-                hdma_active := false
-            } else if (val & 0x80) == 0 {
-                # General-purpose DMA (GDMA): transfer immediately.
-                hdma_remain := (val & 0x7F) + 1
-                hdma_active := false
-                loop hdma_remain > 0 {
-                    hdma_copy_block()
-                }
-            } else {
-                # HBlank DMA (HDMA): 16 bytes per scanline Mode 3 -> 0.
-                hdma_remain := (val & 0x7F) + 1
-                hdma_active := true
-                if (reg_lcdc & 0x80) == 0 or ppu_mode == 0 {
-                    hdma_copy_block()
-                }
-            }
+            hdma_write(val)
             return none
         }
         if addr == 0xFF68 {
@@ -1910,6 +2498,10 @@ proc io_write(addr, val) {
         }
         if addr == 0xFF69 {
             alloc idx := reg_bcps & 0x3F
+            if pal_lock {
+                if (reg_bcps & 0x80) != 0 { reg_bcps := 0x80 | ((idx + 1) & 0x3F) }
+                return none
+            }
             bg_cram[idx] := val
             alloc p := idx >> 1
             alloc bi := p << 1
@@ -1925,6 +2517,10 @@ proc io_write(addr, val) {
         }
         if addr == 0xFF6B {
             alloc idx := reg_ocps & 0x3F
+            if pal_lock {
+                if (reg_ocps & 0x80) != 0 { reg_ocps := 0x80 | ((idx + 1) & 0x3F) }
+                return none
+            }
             obj_cram[idx] := val
             alloc p := idx >> 1
             alloc bi := p << 1
@@ -2092,6 +2688,7 @@ proc eram_write(addr, val) {
     sram_dirty_flag := true
 }
 
+# What is in memory, whoever holds the bus: for DMA, and for tools.
 proc read8(addr) {
     if addr < 0x4000 {
         return rom[rom0_base + addr]
@@ -2133,60 +2730,112 @@ proc read8(addr) {
     return 0xFF
 }
 
-proc write8(addr, val) {
-    alloc v := val & 0xFF
+# === Sharp SM83 CPU ==========================================================
+
+# One machine cycle in which the CPU does not use the bus.
+proc tick() {
+    now += mc
+    if now >= ev_next { run_events() }
+}
+
+proc rd(addr) {
+    now += mc
+    if now >= ev_next {
+        run_events()
+        if dma_conflict(addr) { return dma_read(addr) }
+    }
+    if addr < 0x4000 {
+        return rom[rom0_base + addr]
+    }
+    if addr < 0x8000 {
+        return rom[romx_off + addr]
+    }
     if addr >= 0xFF80 {
         if addr == 0xFFFF {
-            reg_ie := v
+            return reg_ie
+        }
+        return hram[addr - 0xFF80]
+    }
+    if addr >= 0xC000 and addr < 0xE000 {
+        if addr < 0xD000 {
+            return wram[addr - 0xC000]
+        }
+        return wram[wramx_off + addr]
+    }
+    if addr < 0xA000 {
+        if vram_rlock { return 0xFF }
+        return vram[vram_off + addr]
+    }
+    if addr >= 0xFF00 {
+        return io_read(addr)
+    }
+    if addr >= 0xFE00 {
+        if oam_rlock or dma_on { return 0xFF }
+        if addr < 0xFEA0 { return oam[addr - 0xFE00] }
+        if is_gbc { return oam_more[addr & 0x67] }
+        return 0
+    }
+    return read8(addr)
+}
+
+proc wr(addr, val) {
+    now += mc
+    if now >= ev_next {
+        run_events()
+        if dma_conflict(addr) {
+            dma_write(addr, val)
+            return none
+        }
+    }
+    if addr >= 0xFF80 {
+        if addr == 0xFFFF {
+            reg_ie := val
+            set_attn()
         } else {
-            hram[addr - 0xFF80] := v
+            hram[addr - 0xFF80] := val
         }
         return none
     }
     if addr >= 0xC000 and addr < 0xE000 {
         if addr < 0xD000 {
-            wram[addr - 0xC000] := v
+            wram[addr - 0xC000] := val
         } else {
-            wram[wramx_off + addr] := v
+            wram[wramx_off + addr] := val
         }
         return none
     }
     if addr >= 0xFF00 {
-        io_write(addr, v)
+        io_write(addr, val)
         return none
     }
     if addr < 0x8000 {
-        mbc_write(addr, v)
+        mbc_write(addr, val)
         return none
     }
     if addr < 0xA000 {
-        vram[vram_off + addr] := v
+        if not vram_wlock { vram[vram_off + addr] := val }
+        return none
+    }
+    if addr >= 0xFE00 {
+        if oam_wlock or dma_on { return none }
+        if addr < 0xFEA0 { oam[addr - 0xFE00] := val }
+        else if is_gbc { oam_more[addr & 0x67] := val }
         return none
     }
     if addr < 0xC000 {
-        eram_write(addr, v)
+        eram_write(addr, val)
         return none
     }
-    if addr < 0xFE00 {
-        alloc m := addr - 0x2000
-        if m < 0xD000 {
-            wram[m - 0xC000] := v
-        } else {
-            wram[wramx_off + m] := v
-        }
-        return none
-    }
-    if addr < 0xFEA0 {
-        oam[addr - 0xFE00] := v
-        return none
+    alloc m := addr - 0x2000
+    if m < 0xD000 {
+        wram[m - 0xC000] := val
+    } else {
+        wram[wramx_off + m] := val
     }
 }
 
-# === Sharp SM83 CPU ==========================================================
-
-proc fetch8() {
-    alloc pc := reg_pc
-    reg_pc := (pc + 1) & 0xFFFF
+# The byte at an address of the code, without taking time.
+proc code_at(pc) {
     if pc < 0x4000 {
         return rom[rom0_base + pc]
     }
@@ -2202,7 +2851,20 @@ proc fetch8() {
     if pc >= 0xD000 and pc < 0xE000 {
         return wram[wramx_off + pc]
     }
+    if pc >= 0xFE00 and pc < 0xFF00 and (oam_rlock or dma_on) { return 0xFF }
+    if pc >= 0x8000 and pc < 0xA000 and vram_rlock { return 0xFF }
     return read8(pc)
+}
+
+proc fetch8() {
+    alloc pc := reg_pc
+    reg_pc := (pc + 1) & 0xFFFF
+    now += mc
+    if now >= ev_next {
+        run_events()
+        if dma_conflict(pc) { return dma_read(pc) }
+    }
+    return code_at(pc)
 }
 
 proc fetch16() {
@@ -2213,15 +2875,15 @@ proc fetch16() {
 
 proc push16(v) {
     reg_sp := (reg_sp - 1) & 0xFFFF
-    write8(reg_sp, (v >> 8) & 0xFF)
+    wr(reg_sp, (v >> 8) & 0xFF)
     reg_sp := (reg_sp - 1) & 0xFFFF
-    write8(reg_sp, v & 0xFF)
+    wr(reg_sp, v & 0xFF)
 }
 
 proc pop16() {
-    alloc lo := read8(reg_sp)
+    alloc lo := rd(reg_sp)
     reg_sp := (reg_sp + 1) & 0xFFFF
-    alloc hi := read8(reg_sp)
+    alloc hi := rd(reg_sp)
     reg_sp := (reg_sp + 1) & 0xFFFF
     return lo | (hi << 8)
 }
@@ -2234,7 +2896,7 @@ proc get_r8(r) {
     if r == 3 { return reg_e }
     if r == 4 { return reg_h }
     if r == 5 { return reg_l }
-    return read8((reg_h << 8) | reg_l)
+    return rd((reg_h << 8) | reg_l)
 }
 
 proc set_r8(r, v) {
@@ -2245,7 +2907,7 @@ proc set_r8(r, v) {
     else if r == 3 { reg_e := v }
     else if r == 4 { reg_h := v }
     else if r == 5 { reg_l := v }
-    else { write8((reg_h << 8) | reg_l, v) }
+    else { wr((reg_h << 8) | reg_l, v) }
 }
 
 proc check_cc(cc) {
@@ -2368,8 +3030,7 @@ proc exec_cb() {
         if res == 0 { nf |= 0x80 }
         if c != 0 { nf |= 0x10 }
         reg_f := nf
-        if r == 6 { return 16 }
-        return 8
+        return none
     }
 
     if grp == 1 {
@@ -2380,506 +3041,571 @@ proc exec_cb() {
             nf |= 0x80
         }
         reg_f := nf
-        if r == 6 { return 12 }
-        return 8
+        return none
     }
 
     if grp == 2 {
         # RES op, r
         alloc v := get_r8(r)
         set_r8(r, v & (0xFF ^ (1 << op)))
-        if r == 6 { return 16 }
-        return 8
+        return none
     }
 
     # grp == 3: SET op, r
     alloc v := get_r8(r)
     set_r8(r, v | (1 << op))
-    if r == 6 { return 16 }
-    return 8
 }
 
-proc cpu_step() {
-    # 1. HALT wake-up & pending interrupts
-    alloc pending := reg_ie & reg_if & 0x1F
-    if halted {
-        if pending != 0 {
-            halted := false
-        } else {
-            return 4
-        }
+
+# An interrupt takes five machine cycles. Which one it is gets decided after
+# the high byte of PC is on the stack, and if that byte has just switched it
+# off in IE, the CPU goes to address 0.
+proc enter_irq() {
+    tick()
+    tick()
+    ime := 0
+    reg_sp := (reg_sp - 1) & 0xFFFF
+    wr(reg_sp, reg_pc >> 8)
+    alloc pending := reg_ie
+    reg_sp := (reg_sp - 1) & 0xFFFF
+    if reg_sp == 0xFF0F {
+        alloc before := reg_if
+        wr(reg_sp, reg_pc & 0xFF)
+        pending &= before
+    } else {
+        wr(reg_sp, reg_pc & 0xFF)
+        pending &= reg_if
     }
+    pending &= 0x1F
+    if pending == 0 {
+        reg_pc := 0
+        return none
+    }
+    alloc bit := 0
+    loop ((pending >> bit) & 1) == 0 { bit += 1 }
+    reg_if &= (0x1F ^ (1 << bit))
+    set_attn()
+    reg_pc := 0x40 + (bit << 3)
+}
 
-    if ime != 0 and pending != 0 {
-        alloc bit := 0
-        if (pending & 0x01) != 0 { bit := 0 }
-        else if (pending & 0x02) != 0 { bit := 1 }
-        else if (pending & 0x04) != 0 { bit := 2 }
-        else if (pending & 0x08) != 0 { bit := 3 }
-        else { bit := 4 }
-
-        ime := 0
+# What waits in `attn`. True when an interrupt was taken.
+proc cpu_attention() {
+    alloc on := ime
+    if ime_delay != 0 {
         ime_delay := 0
-        reg_if &= (0x1F ^ (1 << bit))
-        push16(reg_pc)
-        reg_pc := 0x40 + (bit << 3)
-        return 20
+        ime := 1
+        set_attn()
     }
+    if on != 0 and (attn & 0x1F) != 0 {
+        enter_irq()
+        return true
+    }
+    if hdma_go { hdma_run() }
+    return false
+}
 
-    # 2. Fetch opcode (respecting HALT bug)
-    alloc pc := reg_pc
-    alloc op := 0
-    if pc < 0x4000 {
-        op := rom[rom0_base + pc]
-    } else if pc < 0x8000 {
-        op := rom[romx_off + pc]
-    } else if pc >= 0xFF80 and pc < 0xFFFF {
-        op := hram[pc - 0xFF80]
-    } else if pc >= 0xC000 and pc < 0xD000 {
-        op := wram[pc - 0xC000]
-    } else if pc >= 0xD000 and pc < 0xE000 {
-        op := wram[wramx_off + pc]
+proc cpu_halt() {
+    # The byte after HALT is read, but not used if the CPU does stop.
+    tick()
+    if (attn & 0x1F) != 0 {
+        if ime != 0 {
+            reg_pc := (reg_pc - 1) & 0xFFFF
+        } else {
+            halt_bug := true
+        }
+        now -= mc
+        return none
+    }
+    cpu_sleep()
+}
+
+proc cpu_sleep() {
+    halted := true
+    halt_t := now
+    halt_mode := ppu_mode
+    if dma_at != NEVER {
+        dma_left := dma_at - now
+        dma_at := NEVER
+        plan_events()
+    }
+    sleep_on()
+}
+
+proc sleep_on() {
+    loop halted {
+        alloc t := ev_next
+        if stopped or t >= end_at {
+            t := end_at
+            if ev_next <= t {
+                now := ev_next
+                run_events()
+                continue
+            }
+            now := halt_t + ((((t - halt_t) + mc - 1) >> (2 - ds)) << (2 - ds))
+            return none
+        }
+        now := t
+        run_events()
+        if not halted {
+            # Changing the speed has taken its time.
+            now := halt_t + ((((t - halt_t) + mc - 1) >> (2 - ds)) << (2 - ds))
+        } else if (attn & 0x1F) != 0 {
+            # A DMG looks for interrupts in the middle of a machine cycle, a CGB
+            # at its start.
+            alloc past := (t - halt_t) + mc - 1
+            if not is_gbc { past := (t - halt_t) + 2 + 3 }
+            alloc wake := (past >> (2 - ds)) << (2 - ds)
+            if is_gbc { wake += mc }
+            if wake < 2 * mc { wake := 2 * mc }
+            now := halt_t + wake - mc
+            halted := false
+            wake_at := NEVER
+            plan_events()
+        }
+    }
+    if dma_left > 0 {
+        dma_at := now + dma_left
+        dma_left := 0
+        plan_events()
+    }
+    if hdma_active and ppu_mode == 0 and halt_mode != 0 {
+        hdma_go := true
+        set_attn()
+    }
+}
+
+proc cpu_stop() {
+    timer_write_div()
+    if (attn & 0x1F) == 0 {
+        tick()
+        reg_pc := (reg_pc + 1) & 0xFFFF
+    }
+    if is_gbc and speed_switch {
+        apu_sync()
+        double_speed := not double_speed
+        speed_switch := false
+        ds := 0
+        mc := 4
+        if double_speed { ds := 1 mc := 2 }
+        div_zero := now
+        tima_t := now
+        plan_timer()
+        plan_serial()
+        if (attn & 0x1F) == 0 {
+            wake_at := now + (0x20008 >> ds)
+        }
+        plan_events()
+        if (attn & 0x1F) == 0 { cpu_sleep() }
     } else {
-        op := read8(pc)
+        stopped := true
+        cpu_sleep()
     }
-    if halt_bug {
-        halt_bug := false
-    } else {
-        reg_pc := (pc + 1) & 0xFFFF
-    }
+}
 
-    alloc cyc := 4
+# The opcodes that do not exist stop the CPU for good.
+proc cpu_lock_up() {
+    reg_ie := 0
+    set_attn()
+    cpu_sleep()
+}
 
-    # 3. Quadrant dispatch (all 256 base opcodes in <= 5 comparisons)
-    if op < 0x40 {
-        alloc col := op & 7
-        if col == 0 {
-            if op == 0x00 {
-                # NOP
-                cyc := 4
-            } else if op == 0x08 {
-                # LD (a16), SP
-                alloc a := fetch16()
-                write8(a, reg_sp & 0xFF)
-                write8((a + 1) & 0xFFFF, (reg_sp >> 8) & 0xFF)
-                cyc := 20
-            } else if op == 0x10 {
-                # STOP 0 (+ GBC double-speed switch)
-                reg_pc := (reg_pc + 1) & 0xFFFF
-                if is_gbc and speed_switch {
-                    double_speed := not double_speed
-                    speed_switch := false
-                    timer_write_div()
-                }
-                cyc := 4
-            } else if op == 0x18 {
-                # JR e8
-                alloc e := fetch8()
-                if e >= 128 { e -= 256 }
-                reg_pc := (reg_pc + e) & 0xFFFF
-                cyc := 12
-            } else {
-                # JR cc, e8 (0x20, 0x28, 0x30, 0x38)
-                alloc e := fetch8()
-                if check_cc((op >> 3) & 3) {
+# Runs until `end_at`.
+proc cpu_run() {
+    if halted { sleep_on() }
+    loop now < end_at {
+        now += mc
+        if now >= ev_next { run_events() }
+        if attn != 0 {
+            if cpu_attention() { continue }
+        }
+        alloc pc := reg_pc
+        alloc op := int(code_at(pc))
+        if dma_bus and dma_conflict(pc) { op := int(dma_read(pc)) }
+        if halt_bug {
+            halt_bug := false
+        } else {
+            reg_pc := (pc + 1) & 0xFFFF
+        }
+        if op < 0x40 {
+            alloc col := op & 7
+            if col == 0 {
+                if op == 0x00 {
+                    # NOP
+                } else if op == 0x08 {
+                    # LD (a16), SP
+                    alloc a := fetch16()
+                    wr(a, reg_sp & 0xFF)
+                    wr((a + 1) & 0xFFFF, (reg_sp >> 8) & 0xFF)
+                } else if op == 0x10 {
+                    cpu_stop()
+                } else if op == 0x18 {
+                    # JR e8
+                    alloc e := fetch8()
                     if e >= 128 { e -= 256 }
+                    tick()
                     reg_pc := (reg_pc + e) & 0xFFFF
-                    cyc := 12
                 } else {
-                    cyc := 8
-                }
-            }
-        } else if col == 1 {
-            alloc p := (op >> 4) & 3
-            if (op & 8) == 0 {
-                # LD rr, d16
-                alloc imm := fetch16()
-                if p == 0 { reg_b := imm >> 8 reg_c := imm & 0xFF }
-                else if p == 1 { reg_d := imm >> 8 reg_e := imm & 0xFF }
-                else if p == 2 { reg_h := imm >> 8 reg_l := imm & 0xFF }
-                else { reg_sp := imm }
-                cyc := 12
-            } else {
-                # ADD HL, rr
-                alloc hl := (reg_h << 8) | reg_l
-                alloc rr := 0
-                if p == 0 { rr := (reg_b << 8) | reg_c }
-                else if p == 1 { rr := (reg_d << 8) | reg_e }
-                else if p == 2 { rr := hl }
-                else { rr := reg_sp }
-                alloc res := hl + rr
-                alloc nf := reg_f & 0x80
-                if ((hl & 0x0FFF) + (rr & 0x0FFF)) > 0x0FFF { nf |= 0x20 }
-                if res > 0xFFFF { nf |= 0x10 }
-                reg_h := (res >> 8) & 0xFF
-                reg_l := res & 0xFF
-                reg_f := nf
-                cyc := 8
-            }
-        } else if col == 2 {
-            alloc p := (op >> 4) & 3
-            if (op & 8) == 0 {
-                # LD (BC/DE/HL+/HL-), A
-                if p == 0 {
-                    write8((reg_b << 8) | reg_c, reg_a)
-                } else if p == 1 {
-                    write8((reg_d << 8) | reg_e, reg_a)
-                } else if p == 2 {
-                    alloc hl := (reg_h << 8) | reg_l
-                    write8(hl, reg_a)
-                    hl := (hl + 1) & 0xFFFF
-                    reg_h := hl >> 8
-                    reg_l := hl & 0xFF
-                } else {
-                    alloc hl := (reg_h << 8) | reg_l
-                    write8(hl, reg_a)
-                    hl := (hl - 1) & 0xFFFF
-                    reg_h := hl >> 8
-                    reg_l := hl & 0xFF
-                }
-                cyc := 8
-            } else {
-                # LD A, (BC/DE/HL+/HL-)
-                if p == 0 {
-                    reg_a := read8((reg_b << 8) | reg_c)
-                } else if p == 1 {
-                    reg_a := read8((reg_d << 8) | reg_e)
-                } else if p == 2 {
-                    alloc hl := (reg_h << 8) | reg_l
-                    reg_a := read8(hl)
-                    hl := (hl + 1) & 0xFFFF
-                    reg_h := hl >> 8
-                    reg_l := hl & 0xFF
-                } else {
-                    alloc hl := (reg_h << 8) | reg_l
-                    reg_a := read8(hl)
-                    hl := (hl - 1) & 0xFFFF
-                    reg_h := hl >> 8
-                    reg_l := hl & 0xFF
-                }
-                cyc := 8
-            }
-        } else if col == 3 {
-            alloc p := (op >> 4) & 3
-            if (op & 8) == 0 {
-                # INC rr
-                if p == 0 {
-                    alloc v := (((reg_b << 8) | reg_c) + 1) & 0xFFFF
-                    reg_b := v >> 8 reg_c := v & 0xFF
-                } else if p == 1 {
-                    alloc v := (((reg_d << 8) | reg_e) + 1) & 0xFFFF
-                    reg_d := v >> 8 reg_e := v & 0xFF
-                } else if p == 2 {
-                    alloc v := (((reg_h << 8) | reg_l) + 1) & 0xFFFF
-                    reg_h := v >> 8 reg_l := v & 0xFF
-                } else {
-                    reg_sp := (reg_sp + 1) & 0xFFFF
-                }
-            } else {
-                # DEC rr
-                if p == 0 {
-                    alloc v := (((reg_b << 8) | reg_c) - 1) & 0xFFFF
-                    reg_b := v >> 8 reg_c := v & 0xFF
-                } else if p == 1 {
-                    alloc v := (((reg_d << 8) | reg_e) - 1) & 0xFFFF
-                    reg_d := v >> 8 reg_e := v & 0xFF
-                } else if p == 2 {
-                    alloc v := (((reg_h << 8) | reg_l) - 1) & 0xFFFF
-                    reg_h := v >> 8 reg_l := v & 0xFF
-                } else {
-                    reg_sp := (reg_sp - 1) & 0xFFFF
-                }
-            }
-            cyc := 8
-        } else if col == 4 {
-            # INC r8
-            alloc r := (op >> 3) & 7
-            alloc v := get_r8(r)
-            alloc res := (v + 1) & 0xFF
-            set_r8(r, res)
-            alloc nf := reg_f & 0x10
-            if res == 0 { nf |= 0x80 }
-            if (v & 0x0F) == 0x0F { nf |= 0x20 }
-            reg_f := nf
-            if r == 6 { cyc := 12 } else { cyc := 4 }
-        } else if col == 5 {
-            # DEC r8
-            alloc r := (op >> 3) & 7
-            alloc v := get_r8(r)
-            alloc res := (v - 1) & 0xFF
-            set_r8(r, res)
-            alloc nf := (reg_f & 0x10) | 0x40
-            if res == 0 { nf |= 0x80 }
-            if (v & 0x0F) == 0x00 { nf |= 0x20 }
-            reg_f := nf
-            if r == 6 { cyc := 12 } else { cyc := 4 }
-        } else if col == 6 {
-            # LD r8, d8
-            alloc r := (op >> 3) & 7
-            set_r8(r, fetch8())
-            if r == 6 { cyc := 12 } else { cyc := 8 }
-        } else {
-            # col == 7: RLCA, RRCA, RLA, RRA, DAA, CPL, SCF, CCF
-            if op == 0x07 {
-                # RLCA (Z=0, N=0, H=0)
-                alloc c := (reg_a >> 7) & 1
-                reg_a := ((reg_a << 1) | c) & 0xFF
-                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
-            } else if op == 0x0F {
-                # RRCA (Z=0, N=0, H=0)
-                alloc c := reg_a & 1
-                reg_a := (reg_a >> 1) | (c << 7)
-                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
-            } else if op == 0x17 {
-                # RLA (Z=0, N=0, H=0)
-                alloc c := (reg_a >> 7) & 1
-                reg_a := ((reg_a << 1) | ((reg_f >> 4) & 1)) & 0xFF
-                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
-            } else if op == 0x1F {
-                # RRA (Z=0, N=0, H=0)
-                alloc c := reg_a & 1
-                reg_a := (reg_a >> 1) | (((reg_f >> 4) & 1) << 7)
-                if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
-            } else if op == 0x27 {
-                # DAA
-                alloc a := reg_a
-                alloc f := reg_f
-                alloc adj := 0
-                alloc c_out := (f & 0x10) != 0
-                if (f & 0x40) == 0 {
-                    if (f & 0x20) != 0 or (a & 0x0F) > 0x09 {
-                        adj |= 0x06
+                    # JR cc, e8 (0x20, 0x28, 0x30, 0x38)
+                    alloc e := fetch8()
+                    if check_cc((op >> 3) & 3) {
+                        if e >= 128 { e -= 256 }
+                        tick()
+                        reg_pc := (reg_pc + e) & 0xFFFF
                     }
-                    if c_out or a > 0x99 {
-                        adj |= 0x60
-                        c_out := true
-                    }
-                    a := (a + adj) & 0xFF
-                } else {
-                    if (f & 0x20) != 0 {
-                        adj |= 0x06
-                    }
-                    if c_out {
-                        adj |= 0x60
-                    }
-                    a := (a - adj) & 0xFF
                 }
-                reg_a := a
-                alloc nf := f & 0x40
-                if a == 0 { nf |= 0x80 }
-                if c_out { nf |= 0x10 }
-                reg_f := nf
-            } else if op == 0x2F {
-                # CPL
-                reg_a := reg_a ^ 0xFF
-                reg_f := (reg_f & 0x90) | 0x60
-            } else if op == 0x37 {
-                # SCF
-                reg_f := (reg_f & 0x80) | 0x10
-            } else {
-                # 0x3F: CCF
-                reg_f := (reg_f & 0x80) | ((reg_f ^ 0x10) & 0x10)
-            }
-            cyc := 4
-        }
-    } else if op < 0x80 {
-        # Quadrant 1: LD r, r and HALT
-        if op == 0x76 {
-            if ime == 0 and ime_delay == 0 and (reg_ie & reg_if & 0x1F) != 0 {
-                halt_bug := true
-            } else {
-                halted := true
-            }
-            cyc := 4
-        } else {
-            alloc dst := (op >> 3) & 7
-            alloc src := op & 7
-            set_r8(dst, get_r8(src))
-            if dst == 6 or src == 6 { cyc := 8 } else { cyc := 4 }
-        }
-    } else if op < 0xC0 {
-        # Quadrant 2: ALU A, r8
-        alloc src := op & 7
-        alu_op((op >> 3) & 7, get_r8(src))
-        if src == 6 { cyc := 8 } else { cyc := 4 }
-    } else {
-        # Quadrant 3: 0xC0..0xFF
-        alloc col := op & 7
-        if col == 0 {
-            if op < 0xE0 {
-                # RET cc (0xC0, 0xC8, 0xD0, 0xD8)
-                if check_cc((op >> 3) & 3) {
-                    reg_pc := pop16()
-                    cyc := 20
-                } else {
-                    cyc := 8
-                }
-            } else if op == 0xE0 {
-                # LDH (a8), A
-                write8(0xFF00 | fetch8(), reg_a)
-                cyc := 12
-            } else if op == 0xE8 {
-                # ADD SP, e8
-                alloc u := fetch8()
-                alloc s := u
-                if s >= 128 { s -= 256 }
-                alloc sp := reg_sp
-                alloc nf := 0
-                if ((sp & 0x0F) + (u & 0x0F)) > 0x0F { nf |= 0x20 }
-                if ((sp & 0xFF) + u) > 0xFF { nf |= 0x10 }
-                reg_sp := (sp + s) & 0xFFFF
-                reg_f := nf
-                cyc := 16
-            } else if op == 0xF0 {
-                # LDH A, (a8)
-                reg_a := read8(0xFF00 | fetch8())
-                cyc := 12
-            } else {
-                # 0xF8: LD HL, SP+e8
-                alloc u := fetch8()
-                alloc s := u
-                if s >= 128 { s -= 256 }
-                alloc sp := reg_sp
-                alloc nf := 0
-                if ((sp & 0x0F) + (u & 0x0F)) > 0x0F { nf |= 0x20 }
-                if ((sp & 0xFF) + u) > 0xFF { nf |= 0x10 }
-                alloc res := (sp + s) & 0xFFFF
-                reg_h := res >> 8
-                reg_l := res & 0xFF
-                reg_f := nf
-                cyc := 12
-            }
-        } else if col == 1 {
-            if (op & 8) == 0 {
-                # POP rr (0xC1, 0xD1, 0xE1, 0xF1)
+            } else if col == 1 {
                 alloc p := (op >> 4) & 3
-                alloc v := pop16()
-                if p == 0 { reg_b := v >> 8 reg_c := v & 0xFF }
-                else if p == 1 { reg_d := v >> 8 reg_e := v & 0xFF }
-                else if p == 2 { reg_h := v >> 8 reg_l := v & 0xFF }
-                else { reg_a := v >> 8 reg_f := v & 0xF0 }
-                cyc := 12
-            } else if op == 0xC9 {
-                # RET
-                reg_pc := pop16()
-                cyc := 16
-            } else if op == 0xD9 {
-                # RETI
-                reg_pc := pop16()
-                ime := 1
-                ime_delay := 0
-                cyc := 16
-            } else if op == 0xE9 {
-                # JP HL
-                reg_pc := (reg_h << 8) | reg_l
-                cyc := 4
-            } else {
-                # 0xF9: LD SP, HL
-                reg_sp := (reg_h << 8) | reg_l
-                cyc := 8
-            }
-        } else if col == 2 {
-            if op < 0xE0 {
-                # JP cc, a16
-                alloc a := fetch16()
-                if check_cc((op >> 3) & 3) {
-                    reg_pc := a
-                    cyc := 16
+                if (op & 8) == 0 {
+                    # LD rr, d16
+                    alloc imm := fetch16()
+                    if p == 0 { reg_b := imm >> 8 reg_c := imm & 0xFF }
+                    else if p == 1 { reg_d := imm >> 8 reg_e := imm & 0xFF }
+                    else if p == 2 { reg_h := imm >> 8 reg_l := imm & 0xFF }
+                    else { reg_sp := imm }
                 } else {
-                    cyc := 12
+                    # ADD HL, rr
+                    alloc hl := (reg_h << 8) | reg_l
+                    alloc rr := 0
+                    if p == 0 { rr := (reg_b << 8) | reg_c }
+                    else if p == 1 { rr := (reg_d << 8) | reg_e }
+                    else if p == 2 { rr := hl }
+                    else { rr := reg_sp }
+                    alloc res := hl + rr
+                    alloc nf := reg_f & 0x80
+                    if ((hl & 0x0FFF) + (rr & 0x0FFF)) > 0x0FFF { nf |= 0x20 }
+                    if res > 0xFFFF { nf |= 0x10 }
+                    reg_h := (res >> 8) & 0xFF
+                    reg_l := res & 0xFF
+                    reg_f := nf
+                    tick()
                 }
-            } else if op == 0xE2 {
-                # LD (C), A
-                write8(0xFF00 | reg_c, reg_a)
-                cyc := 8
-            } else if op == 0xEA {
-                # LD (a16), A
-                write8(fetch16(), reg_a)
-                cyc := 16
-            } else if op == 0xF2 {
-                # LD A, (C)
-                reg_a := read8(0xFF00 | reg_c)
-                cyc := 8
-            } else {
-                # 0xFA: LD A, (a16)
-                reg_a := read8(fetch16())
-                cyc := 16
-            }
-        } else if col == 3 {
-            if op == 0xC3 {
-                # JP a16
-                reg_pc := fetch16()
-                cyc := 16
-            } else if op == 0xCB {
-                # CB prefix
-                cyc := exec_cb()
-            } else if op == 0xF3 {
-                # DI
-                ime := 0
-                ime_delay := 0
-                cyc := 4
-            } else if op == 0xFB {
-                # EI (takes effect after the following instruction)
-                if ime == 0 and ime_delay == 0 {
-                    ime_delay := 2
+            } else if col == 2 {
+                alloc p := (op >> 4) & 3
+                if (op & 8) == 0 {
+                    # LD (BC/DE/HL+/HL-), A
+                    if p == 0 {
+                        wr((reg_b << 8) | reg_c, reg_a)
+                    } else if p == 1 {
+                        wr((reg_d << 8) | reg_e, reg_a)
+                    } else if p == 2 {
+                        alloc hl := (reg_h << 8) | reg_l
+                        wr(hl, reg_a)
+                        hl := (hl + 1) & 0xFFFF
+                        reg_h := hl >> 8
+                        reg_l := hl & 0xFF
+                    } else {
+                        alloc hl := (reg_h << 8) | reg_l
+                        wr(hl, reg_a)
+                        hl := (hl - 1) & 0xFFFF
+                        reg_h := hl >> 8
+                        reg_l := hl & 0xFF
+                    }
+                } else {
+                    # LD A, (BC/DE/HL+/HL-)
+                    if p == 0 {
+                        reg_a := rd((reg_b << 8) | reg_c)
+                    } else if p == 1 {
+                        reg_a := rd((reg_d << 8) | reg_e)
+                    } else if p == 2 {
+                        alloc hl := (reg_h << 8) | reg_l
+                        reg_a := rd(hl)
+                        hl := (hl + 1) & 0xFFFF
+                        reg_h := hl >> 8
+                        reg_l := hl & 0xFF
+                    } else {
+                        alloc hl := (reg_h << 8) | reg_l
+                        reg_a := rd(hl)
+                        hl := (hl - 1) & 0xFFFF
+                        reg_h := hl >> 8
+                        reg_l := hl & 0xFF
+                    }
                 }
-                cyc := 4
+            } else if col == 3 {
+                alloc p := (op >> 4) & 3
+                tick()
+                if (op & 8) == 0 {
+                    # INC rr
+                    if p == 0 {
+                        alloc v := (((reg_b << 8) | reg_c) + 1) & 0xFFFF
+                        reg_b := v >> 8 reg_c := v & 0xFF
+                    } else if p == 1 {
+                        alloc v := (((reg_d << 8) | reg_e) + 1) & 0xFFFF
+                        reg_d := v >> 8 reg_e := v & 0xFF
+                    } else if p == 2 {
+                        alloc v := (((reg_h << 8) | reg_l) + 1) & 0xFFFF
+                        reg_h := v >> 8 reg_l := v & 0xFF
+                    } else {
+                        reg_sp := (reg_sp + 1) & 0xFFFF
+                    }
+                } else {
+                    # DEC rr
+                    if p == 0 {
+                        alloc v := (((reg_b << 8) | reg_c) - 1) & 0xFFFF
+                        reg_b := v >> 8 reg_c := v & 0xFF
+                    } else if p == 1 {
+                        alloc v := (((reg_d << 8) | reg_e) - 1) & 0xFFFF
+                        reg_d := v >> 8 reg_e := v & 0xFF
+                    } else if p == 2 {
+                        alloc v := (((reg_h << 8) | reg_l) - 1) & 0xFFFF
+                        reg_h := v >> 8 reg_l := v & 0xFF
+                    } else {
+                        reg_sp := (reg_sp - 1) & 0xFFFF
+                    }
+                }
+            } else if col == 4 {
+                # INC r8
+                alloc r := (op >> 3) & 7
+                alloc v := get_r8(r)
+                alloc res := (v + 1) & 0xFF
+                set_r8(r, res)
+                alloc nf := reg_f & 0x10
+                if res == 0 { nf |= 0x80 }
+                if (v & 0x0F) == 0x0F { nf |= 0x20 }
+                reg_f := nf
+            } else if col == 5 {
+                # DEC r8
+                alloc r := (op >> 3) & 7
+                alloc v := get_r8(r)
+                alloc res := (v - 1) & 0xFF
+                set_r8(r, res)
+                alloc nf := (reg_f & 0x10) | 0x40
+                if res == 0 { nf |= 0x80 }
+                if (v & 0x0F) == 0x00 { nf |= 0x20 }
+                reg_f := nf
+            } else if col == 6 {
+                # LD r8, d8
+                alloc r := (op >> 3) & 7
+                set_r8(r, fetch8())
             } else {
-                cyc := 4
+                # col == 7: RLCA, RRCA, RLA, RRA, DAA, CPL, SCF, CCF
+                if op == 0x07 {
+                    # RLCA (Z=0, N=0, H=0)
+                    alloc c := (reg_a >> 7) & 1
+                    reg_a := ((reg_a << 1) | c) & 0xFF
+                    if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+                } else if op == 0x0F {
+                    # RRCA (Z=0, N=0, H=0)
+                    alloc c := reg_a & 1
+                    reg_a := (reg_a >> 1) | (c << 7)
+                    if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+                } else if op == 0x17 {
+                    # RLA (Z=0, N=0, H=0)
+                    alloc c := (reg_a >> 7) & 1
+                    reg_a := ((reg_a << 1) | ((reg_f >> 4) & 1)) & 0xFF
+                    if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+                } else if op == 0x1F {
+                    # RRA (Z=0, N=0, H=0)
+                    alloc c := reg_a & 1
+                    reg_a := (reg_a >> 1) | (((reg_f >> 4) & 1) << 7)
+                    if c != 0 { reg_f := 0x10 } else { reg_f := 0x00 }
+                } else if op == 0x27 {
+                    # DAA
+                    alloc a := reg_a
+                    alloc f := reg_f
+                    alloc adj := 0
+                    alloc c_out := (f & 0x10) != 0
+                    if (f & 0x40) == 0 {
+                        if (f & 0x20) != 0 or (a & 0x0F) > 0x09 {
+                            adj |= 0x06
+                        }
+                        if c_out or a > 0x99 {
+                            adj |= 0x60
+                            c_out := true
+                        }
+                        a := (a + adj) & 0xFF
+                    } else {
+                        if (f & 0x20) != 0 {
+                            adj |= 0x06
+                        }
+                        if c_out {
+                            adj |= 0x60
+                        }
+                        a := (a - adj) & 0xFF
+                    }
+                    reg_a := a
+                    alloc nf := f & 0x40
+                    if a == 0 { nf |= 0x80 }
+                    if c_out { nf |= 0x10 }
+                    reg_f := nf
+                } else if op == 0x2F {
+                    # CPL
+                    reg_a := reg_a ^ 0xFF
+                    reg_f := (reg_f & 0x90) | 0x60
+                } else if op == 0x37 {
+                    # SCF
+                    reg_f := (reg_f & 0x80) | 0x10
+                } else {
+                    # 0x3F: CCF
+                    reg_f := (reg_f & 0x80) | ((reg_f ^ 0x10) & 0x10)
+                }
             }
-        } else if col == 4 {
-            if op < 0xE0 {
-                # CALL cc, a16
-                alloc a := fetch16()
-                if check_cc((op >> 3) & 3) {
+        } else if op < 0x80 {
+            # Quadrant 1: LD r, r and HALT
+            if op == 0x76 {
+                cpu_halt()
+            } else {
+                alloc dst := (op >> 3) & 7
+                alloc src := op & 7
+                set_r8(dst, get_r8(src))
+            }
+        } else if op < 0xC0 {
+            # Quadrant 2: ALU A, r8
+            alloc src := op & 7
+            alu_op((op >> 3) & 7, get_r8(src))
+        } else {
+            # Quadrant 3: 0xC0..0xFF
+            alloc col := op & 7
+            if col == 0 {
+                if op < 0xE0 {
+                    # RET cc (0xC0, 0xC8, 0xD0, 0xD8)
+                    tick()
+                    if check_cc((op >> 3) & 3) {
+                        reg_pc := pop16()
+                        tick()
+                    }
+                } else if op == 0xE0 {
+                    # LDH (a8), A
+                    wr(0xFF00 | fetch8(), reg_a)
+                } else if op == 0xE8 {
+                    # ADD SP, e8
+                    alloc u := fetch8()
+                    alloc s := u
+                    if s >= 128 { s -= 256 }
+                    alloc sp := reg_sp
+                    alloc nf := 0
+                    if ((sp & 0x0F) + (u & 0x0F)) > 0x0F { nf |= 0x20 }
+                    if ((sp & 0xFF) + u) > 0xFF { nf |= 0x10 }
+                    reg_sp := (sp + s) & 0xFFFF
+                    reg_f := nf
+                    tick()
+                    tick()
+                } else if op == 0xF0 {
+                    # LDH A, (a8)
+                    reg_a := rd(0xFF00 | fetch8())
+                } else {
+                    # 0xF8: LD HL, SP+e8
+                    alloc u := fetch8()
+                    alloc s := u
+                    if s >= 128 { s -= 256 }
+                    alloc sp := reg_sp
+                    alloc nf := 0
+                    if ((sp & 0x0F) + (u & 0x0F)) > 0x0F { nf |= 0x20 }
+                    if ((sp & 0xFF) + u) > 0xFF { nf |= 0x10 }
+                    alloc res := (sp + s) & 0xFFFF
+                    reg_h := res >> 8
+                    reg_l := res & 0xFF
+                    reg_f := nf
+                    tick()
+                }
+            } else if col == 1 {
+                if (op & 8) == 0 {
+                    # POP rr (0xC1, 0xD1, 0xE1, 0xF1)
+                    alloc p := (op >> 4) & 3
+                    alloc v := pop16()
+                    if p == 0 { reg_b := v >> 8 reg_c := v & 0xFF }
+                    else if p == 1 { reg_d := v >> 8 reg_e := v & 0xFF }
+                    else if p == 2 { reg_h := v >> 8 reg_l := v & 0xFF }
+                    else { reg_a := v >> 8 reg_f := v & 0xF0 }
+                } else if op == 0xC9 {
+                    # RET
+                    reg_pc := pop16()
+                    tick()
+                } else if op == 0xD9 {
+                    # RETI
+                    reg_pc := pop16()
+                    tick()
+                    ime := 1
+                } else if op == 0xE9 {
+                    # JP HL
+                    reg_pc := (reg_h << 8) | reg_l
+                } else {
+                    # 0xF9: LD SP, HL
+                    reg_sp := (reg_h << 8) | reg_l
+                    tick()
+                }
+            } else if col == 2 {
+                if op < 0xE0 {
+                    # JP cc, a16
+                    alloc a := fetch16()
+                    if check_cc((op >> 3) & 3) {
+                        tick()
+                        reg_pc := a
+                    }
+                } else if op == 0xE2 {
+                    # LD (C), A
+                    wr(0xFF00 | reg_c, reg_a)
+                } else if op == 0xEA {
+                    # LD (a16), A
+                    wr(fetch16(), reg_a)
+                } else if op == 0xF2 {
+                    # LD A, (C)
+                    reg_a := rd(0xFF00 | reg_c)
+                } else {
+                    # 0xFA: LD A, (a16)
+                    reg_a := rd(fetch16())
+                }
+            } else if col == 3 {
+                if op == 0xC3 {
+                    # JP a16
+                    reg_pc := fetch16()
+                    tick()
+                } else if op == 0xCB {
+                    # CB prefix
+                    exec_cb()
+                } else if op == 0xF3 {
+                    # DI
+                    ime := 0
+                } else if op == 0xFB {
+                    # EI (takes effect after the following instruction)
+                    if ime == 0 and ime_delay == 0 {
+                        ime_delay := 1
+                        set_attn()
+                    }
+                } else {
+                    cpu_lock_up()
+                }
+            } else if col == 4 {
+                if op < 0xE0 {
+                    # CALL cc, a16
+                    alloc a := fetch16()
+                    if check_cc((op >> 3) & 3) {
+                        tick()
+                        push16(reg_pc)
+                        reg_pc := a
+                    }
+                } else {
+                    cpu_lock_up()
+                }
+            } else if col == 5 {
+                if (op & 8) == 0 {
+                    # PUSH rr (0xC5, 0xD5, 0xE5, 0xF5)
+                    alloc p := (op >> 4) & 3
+                    tick()
+                    if p == 0 { push16((reg_b << 8) | reg_c) }
+                    else if p == 1 { push16((reg_d << 8) | reg_e) }
+                    else if p == 2 { push16((reg_h << 8) | reg_l) }
+                    else { push16((reg_a << 8) | (reg_f & 0xF0)) }
+                } else if op == 0xCD {
+                    # CALL a16
+                    alloc a := fetch16()
+                    tick()
                     push16(reg_pc)
                     reg_pc := a
-                    cyc := 24
                 } else {
-                    cyc := 12
+                    cpu_lock_up()
                 }
+            } else if col == 6 {
+                # ALU A, d8 (0xC6, 0xCE, 0xD6, 0xDE, 0xE6, 0xEE, 0xF6, 0xFE)
+                alu_op((op >> 3) & 7, fetch8())
             } else {
-                cyc := 4
-            }
-        } else if col == 5 {
-            if (op & 8) == 0 {
-                # PUSH rr (0xC5, 0xD5, 0xE5, 0xF5)
-                alloc p := (op >> 4) & 3
-                if p == 0 { push16((reg_b << 8) | reg_c) }
-                else if p == 1 { push16((reg_d << 8) | reg_e) }
-                else if p == 2 { push16((reg_h << 8) | reg_l) }
-                else { push16((reg_a << 8) | (reg_f & 0xF0)) }
-                cyc := 16
-            } else if op == 0xCD {
-                # CALL a16
-                alloc a := fetch16()
+                # col == 7: RST vec (0xC7..0xFF)
+                tick()
                 push16(reg_pc)
-                reg_pc := a
-                cyc := 24
-            } else {
-                cyc := 4
+                reg_pc := op & 0x38
             }
-        } else if col == 6 {
-            # ALU A, d8 (0xC6, 0xCE, 0xD6, 0xDE, 0xE6, 0xEE, 0xF6, 0xFE)
-            alu_op((op >> 3) & 7, fetch8())
-            cyc := 8
-        } else {
-            # col == 7: RST vec (0xC7..0xFF)
-            push16(reg_pc)
-            reg_pc := op & 0x38
-            cyc := 16
         }
-    }
 
-    # 4. EI 1-instruction delay countdown
-    if ime_delay > 0 {
-        ime_delay -= 1
-        if ime_delay == 0 {
-            ime := 1
-        }
     }
-
-    return cyc
 }
 
 # === Public Lifecycle & Execution API ========================================
@@ -2887,6 +3613,7 @@ proc cpu_step() {
 proc reset() {
     # Clear internal RAMs (preserve battery-backed eram).
     vram := bytes_repeat(0, 16384)
+    oam_more := bytes_repeat(0, 104)
     wram := bytes_repeat(0, 32768)
     oam := bytes_repeat(0, 160)
     hram := bytes_repeat(0, 128)
@@ -2956,17 +3683,36 @@ proc reset() {
     # Interrupts, joypad, serial, timer.
     reg_ie := 0x00
     reg_if := 0x01
-    reg_p1 := 0x30
+    reg_p1 := 0x00
     joy_dpad := 0x0F
     joy_btns := 0x0F
     reg_sb := 0x00
     if is_gbc { reg_sc := 0x7F } else { reg_sc := 0x7E }
     serial_active := false
-    serial_timer := 0
+    serial_bits := 8
     serial_pending_byte := -1
     list_truncate(serial_out_log, 0)
 
-    sys_div := 0xABCC
+    # The boot program has just ended. When it does so is known exactly, and
+    # some programs take their random numbers from DIV.
+    ds := 0
+    mc := 4
+    now := 0x20000
+    end_at := now
+    frame_t := now
+    div_zero := now - 0xABCC + 4
+    if is_gbc { div_zero := now - 0x1EA0 + 4 }
+    tmr_at := NEVER
+    ser_at := NEVER
+    dma_at := NEVER
+    wake_at := NEVER
+    tima_t := now
+    tima_state := 0
+    dma_left := 0
+    dma_on := false
+    dma_bus := false
+    stopped := false
+    attn := 0
     reg_tima := 0x00
     reg_tma := 0x00
     reg_tac := 0x00
@@ -2981,6 +3727,8 @@ proc reset() {
     hdma_dst := 0x8000
     hdma_remain := 0
     hdma_active := false
+    hdma_general := false
+    hdma_go := false
     reg_bcps := 0xC0
     reg_ocps := 0xC0
     reg_opri := 0x00
@@ -2998,20 +3746,44 @@ proc reset() {
     reg_wx := 0x00
     io[0x46] := 0xFF
 
-    ppu_dot := 0
-    ppu_mode := 2
-    ppu_next_event := 80
-    win_line := 0
-    wy_triggered := reg_ly == reg_wy
+    # In line 153 on a DMG, in line 144 on a GBC.
+    ppu_mode := 1
+    irq_mode := 1
+    if is_gbc {
+        cur_line := 144
+        reg_ly := 144
+        ly_cmp := 144
+        line_t := now - 168
+        ppu_st := PPU_LINE
+    } else {
+        cur_line := 153
+        ly_cmp := 0
+        line_t := now - 400
+        ppu_st := PPU_LINE
+    }
+    ppu_at := line_t + 457
+    m3_state := 0
+    m3_off := 0
+    obj_n := 0
+    win_line := -1
+    wy_triggered := false
     stat_irq_line := false
+    lyc_hit := ly_cmp == 0
+    lyc_flag := lyc_hit
+    oam_rlock := false
+    oam_wlock := false
+    vram_rlock := false
+    vram_wlock := false
+    pal_lock := false
+    plan_events()
     frame_vblank_hit := false
     opt_render_video := true
     opt_render_audio := true
 
     # APU post-boot state (powered on, channels quiet until triggered).
     apu_power := true
-    apu_pending := 0
-    apu_fs_timer := 8192
+    apu_t := now
+    apu_fs_timer := 8192 - ((now - div_zero) & 8191)
     apu_fs_step := 0
     apu_sample_acc := 0
     apu_cap_l := 0
@@ -3072,10 +3844,10 @@ proc init(rom_bytes) {
     }
     rom_banks := padded_len // 16384
 
-    is_gbc := hdr.is_gbc
-    cart_type := hdr.cart_type
-    has_battery := hdr.has_battery
-    has_rtc := hdr.has_rtc
+    is_gbc := hdr.is_gbc == true
+    cart_type := int(hdr.cart_type)
+    has_battery := hdr.has_battery == true
+    has_rtc := hdr.has_rtc == true
 
     if cart_type >= 0x01 and cart_type <= 0x03 {
         mbc_kind := 1
@@ -3091,8 +3863,8 @@ proc init(rom_bytes) {
         mbc_kind := 0
     }
 
-    ram_size := hdr.ram_size
-    ram_banks := hdr.ram_banks
+    ram_size := int(hdr.ram_size)
+    ram_banks := int(hdr.ram_banks)
     if (cart_type == 0x08 or cart_type == 0x09) and ram_size == 0 {
         ram_size := 8192
         ram_banks := 1
@@ -3105,150 +3877,34 @@ proc init(rom_bytes) {
 }
 
 proc step_cycles(max_tcycles) {
-    alloc ran := 0
-    loop ran < max_tcycles {
-        alloc cyc := cpu_step()
-        ran += cyc
-        total_cycles += cyc
-
-        # Timer (O(1) falling-edge counter on sys_div).
-        alloc old_div := sys_div
-        alloc new_div := old_div + cyc
-        sys_div := new_div & 0xFFFF
-        if (reg_tac & 4) != 0 {
-            alloc sh := TAC_SHIFT[reg_tac & 3]
-            alloc ticks := (new_div >> sh) - (old_div >> sh)
-            if ticks > 0 {
-                reg_tima += ticks
-                loop reg_tima > 0xFF {
-                    reg_tima := (reg_tima - 256) + reg_tma
-                    reg_if |= 0x04
-                }
-            }
-        }
-
-        # PPU & APU run at base 4.19 MHz even in GBC double-speed mode.
-        alloc dots := cyc
-        if double_speed {
-            dots := cyc >> 1
-        }
-
-        if (reg_lcdc & 0x80) != 0 {
-            ppu_dot += dots
-            if ppu_dot >= ppu_next_event {
-                ppu_step()
-            }
-        }
-
-        apu_pending += dots
-        if apu_pending >= 95 {
-            apu_sync()
-        }
-
-        if serial_active {
-            serial_step(cyc)
-        }
+    alloc from := now
+    alloc stop := now + (max_tcycles >> ds)
+    frame_t := now
+    loop now < stop {
+        end_at := stop
+        cpu_run()
     }
     apu_sync()
+    alloc ran := (now - from) << ds
+    total_cycles += ran
     return ran
 }
 
+# Runs until the picture of a frame is complete, or for the length of a frame
+# when the LCD is off.
 proc step_frame_opts(render_video, render_audio) {
     opt_render_video := not (not render_video)
     opt_render_audio := not (not render_audio)
     audio_len := 0
     frame_vblank_hit := false
-    alloc dots_run := 0
-
-    loop dots_run < 70224 {
-        alloc cyc := 4
-        if halted and (reg_ie & reg_if & 0x1F) == 0 {
-            # Cycle-exact HALT fast-forward directly to the next PPU, Timer, Serial, or frame event.
-            alloc d_per := 4
-            if double_speed { d_per := 2 }
-            alloc n4 := ((70224 - dots_run) + d_per - 1) // d_per
-            if n4 < 1 { n4 := 1 }
-
-            if (reg_lcdc & 0x80) != 0 {
-                alloc need_ppu := ppu_next_event - ppu_dot
-                alloc s_ppu := 1
-                if need_ppu > 0 {
-                    s_ppu := (need_ppu + d_per - 1) // d_per
-                }
-                if s_ppu < n4 { n4 := s_ppu }
-            }
-            if (reg_tac & 4) != 0 {
-                alloc sh_t := TAC_SHIFT[reg_tac & 3]
-                alloc per_t := 1 << sh_t
-                alloc cyc_tmr := ((256 - reg_tima) << sh_t) - (sys_div & (per_t - 1))
-                alloc s_tmr := (cyc_tmr + 3) >> 2
-                if s_tmr < 1 { s_tmr := 1 }
-                if s_tmr < n4 { n4 := s_tmr }
-            }
-            if serial_active {
-                alloc s_ser := 1
-                if serial_timer > 0 {
-                    s_ser := (serial_timer + 3) >> 2
-                }
-                if s_ser < n4 { n4 := s_ser }
-            }
-            cyc := n4 << 2
-        } else {
-            cyc := cpu_step()
-        }
-        total_cycles += cyc
-
-        # Timer (O(1) falling-edge counter on sys_div).
-        alloc old_div := sys_div
-        alloc new_div := old_div + cyc
-        sys_div := new_div & 0xFFFF
-        if (reg_tac & 4) != 0 {
-            alloc sh := TAC_SHIFT[reg_tac & 3]
-            alloc ticks := (new_div >> sh) - (old_div >> sh)
-            if ticks > 0 {
-                reg_tima += ticks
-                loop reg_tima > 0xFF {
-                    reg_tima := (reg_tima - 256) + reg_tma
-                    reg_if |= 0x04
-                }
-            }
-        }
-
-        alloc dots := cyc
-        if double_speed {
-            dots := cyc >> 1
-        }
-        dots_run += dots
-
-        alloc vbl_done := false
-        if (reg_lcdc & 0x80) != 0 {
-            ppu_dot += dots
-            if ppu_dot >= ppu_next_event {
-                ppu_step()
-                if frame_vblank_hit and dots_run >= 456 {
-                    vbl_done := true
-                }
-            }
-        }
-
-        apu_pending += dots
-        if opt_render_audio and apu_pending >= 95 {
-            apu_sync()
-        }
-
-        if serial_active {
-            serial_step(cyc)
-        }
-
-        if vbl_done {
-            break
-        }
-    }
-
+    frame_t := now
+    end_at := now + 70224
+    cpu_run()
     apu_sync()
     opt_render_video := true
     opt_render_audio := true
-    return dots_run
+    total_cycles += (now - frame_t) << ds
+    return now - frame_t
 }
 
 proc step_frame() {
@@ -3276,13 +3932,18 @@ proc set_button(btn, pressed) {
     }
 
     alloc is_down := not (not pressed)
+    if is_down and stopped {
+        stopped := false
+        wake_at := now
+        plan_events()
+    }
     if code < 4 {
         alloc mask := 1 << code
         alloc was_up := (joy_dpad & mask) != 0
         if is_down {
             joy_dpad &= (0x0F ^ mask)
             if was_up and (reg_p1 & 0x10) == 0 {
-                reg_if |= 0x10
+                raise_irq(0x10)
             }
         } else {
             joy_dpad |= mask
@@ -3293,7 +3954,7 @@ proc set_button(btn, pressed) {
         if is_down {
             joy_btns &= (0x0F ^ mask)
             if was_up and (reg_p1 & 0x20) == 0 {
-                reg_if |= 0x10
+                raise_irq(0x10)
             }
         } else {
             joy_btns |= mask
@@ -3370,7 +4031,7 @@ proc set_link_mode(enabled) {
     if not serial_link_mode and serial_pending_byte >= 0 {
         reg_sb := 0xFF
         reg_sc &= 0x7F
-        reg_if |= 0x08
+        raise_irq(0x08)
         serial_pending_byte := -1
     }
 }
@@ -3386,7 +4047,7 @@ proc serial_receive(byte_val) {
         alloc prev := reg_sb & 0xFF
         reg_sb := byte_val & 0xFF
         reg_sc &= 0x7F
-        reg_if |= 0x08
+        raise_irq(0x08)
         return prev
     }
     return 0xFF
@@ -3400,13 +4061,13 @@ proc serial_complete_master(reply_byte) {
     if serial_pending_byte >= 0 {
         reg_sb := reply_byte & 0xFF
         reg_sc &= 0x7F
-        reg_if |= 0x08
+        raise_irq(0x08)
         serial_pending_byte := -1
         serial_active := false
     }
 }
 
-# === Save States ("OGBS" v1) =================================================
+# === Save States ("OGBS" v2) =================================================
 
 proc ss_put_u8(buf, v) {
     append(buf, v & 0xFF)
@@ -3457,16 +4118,32 @@ proc ss_get_i64(data, pos) {
     return (hi << 32) | lo
 }
 
+# Times are kept as the distance from now.
+proc ss_put_time(buf, t) {
+    if t == NEVER {
+        ss_put_i32(buf, 0x7FFFFFFF)
+    } else {
+        ss_put_i32(buf, t - now)
+    }
+}
+
+proc ss_get_time(data, pos) {
+    alloc d := ss_get_i32(data, pos)
+    if d == 0x7FFFFFFF { return NEVER }
+    return now + d
+}
+
 proc save_state() {
     apu_sync()
+    tima_sync()
     alloc hdr := to_bytes([])
 
-    # Magic "OGBS" + version 1
+    # Magic "OGBS" + version 2
     ss_put_u8(hdr, 0x4F)
     ss_put_u8(hdr, 0x47)
     ss_put_u8(hdr, 0x42)
     ss_put_u8(hdr, 0x53)
-    ss_put_u8(hdr, 1)
+    ss_put_u8(hdr, 2)
 
     # CPU
     ss_put_u8(hdr, reg_a)
@@ -3494,12 +4171,14 @@ proc save_state() {
     ss_put_u8(hdr, reg_sb)
     ss_put_u8(hdr, reg_sc)
     ss_put_bool(hdr, serial_active)
-    ss_put_i32(hdr, serial_timer)
+    ss_put_time(hdr, ser_at)
     ss_put_i32(hdr, serial_pending_byte)
-    ss_put_u16(hdr, sys_div)
+    ss_put_u16(hdr, div_counter())
     ss_put_u8(hdr, reg_tima)
     ss_put_u8(hdr, reg_tma)
     ss_put_u8(hdr, reg_tac)
+    ss_put_u8(hdr, tima_state)
+    ss_put_time(hdr, tmr_at)
 
     # MBC & RTC
     ss_put_bool(hdr, mbc_ram_enable)
@@ -3528,6 +4207,8 @@ proc save_state() {
     ss_put_u16(hdr, hdma_dst)
     ss_put_u8(hdr, hdma_remain)
     ss_put_bool(hdr, hdma_active)
+    ss_put_bool(hdr, hdma_general)
+    ss_put_bool(hdr, hdma_go)
     ss_put_u8(hdr, reg_bcps)
     ss_put_u8(hdr, reg_ocps)
     ss_put_u8(hdr, reg_opri)
@@ -3544,16 +4225,49 @@ proc save_state() {
     ss_put_u8(hdr, reg_obp1)
     ss_put_u8(hdr, reg_wy)
     ss_put_u8(hdr, reg_wx)
-    ss_put_i32(hdr, ppu_dot)
+    ss_put_time(hdr, line_t)
+    ss_put_time(hdr, ppu_at)
+    ss_put_time(hdr, m0_t)
+    ss_put_u8(hdr, ppu_st)
     ss_put_u8(hdr, ppu_mode)
-    ss_put_i32(hdr, ppu_next_event)
-    ss_put_u8(hdr, win_line)
+    ss_put_u8(hdr, irq_mode + 1)
+    ss_put_u8(hdr, cur_line)
+    ss_put_u8(hdr, ly_cmp + 1)
+    ss_put_u8(hdr, m3_off)
+    ss_put_bool(hdr, m3_state != 0)
+    ss_put_u8(hdr, win_line + 1)
+    ss_put_bool(hdr, lyc_hit)
+    ss_put_bool(hdr, lyc_flag)
+    ss_put_bool(hdr, vram_rlock)
+    ss_put_bool(hdr, vram_wlock)
+    ss_put_bool(hdr, oam_rlock)
+    ss_put_bool(hdr, oam_wlock)
+    ss_put_bool(hdr, pal_lock)
+    ss_put_u8(hdr, obj_n)
+    alloc oi := 0
+    loop oi < 10 {
+        ss_put_u8(hdr, oam_x_buf[oi])
+        ss_put_u8(hdr, oam_idx_buf[oi])
+        oi += 1
+    }
     ss_put_bool(hdr, wy_triggered)
     ss_put_bool(hdr, stat_irq_line)
 
+    # HALT, STOP and the OAM DMA
+    ss_put_bool(hdr, stopped)
+    ss_put_time(hdr, halt_t)
+    ss_put_u8(hdr, halt_mode)
+    ss_put_time(hdr, wake_at)
+    ss_put_u16(hdr, dma_src)
+    ss_put_u8(hdr, dma_n)
+    ss_put_u8(hdr, dma_byte)
+    ss_put_bool(hdr, dma_on)
+    ss_put_bool(hdr, dma_bus)
+    ss_put_time(hdr, dma_at)
+    ss_put_i32(hdr, dma_left)
+
     # APU
     ss_put_bool(hdr, apu_power)
-    ss_put_i32(hdr, apu_pending)
     ss_put_i32(hdr, apu_fs_timer)
     ss_put_u8(hdr, apu_fs_step)
     ss_put_i32(hdr, apu_sample_acc)
@@ -3605,14 +4319,14 @@ proc save_state() {
 }
 
 proc load_state(state_bytes) {
-    alloc HDR_LEN := 227
+    alloc HDR_LEN := 292
     alloc MEM_FIXED := 49712
     alloc data := to_bytes(state_bytes)
     alloc n := length(data)
     if n < HDR_LEN + MEM_FIXED {
         return false
     }
-    if data[0] != 0x4F or data[1] != 0x47 or data[2] != 0x42 or data[3] != 0x53 or data[4] != 1 {
+    if data[0] != 0x4F or data[1] != 0x47 or data[2] != 0x42 or data[3] != 0x53 or data[4] != 2 {
         return false
     }
     alloc saved_ram_size := ss_get_i32(data, HDR_LEN - 4)
@@ -3647,12 +4361,18 @@ proc load_state(state_bytes) {
     reg_sb := data[pos] pos += 1
     reg_sc := data[pos] pos += 1
     serial_active := data[pos] != 0 pos += 1
-    serial_timer := ss_get_i32(data, pos) pos += 4
+    ser_at := ss_get_time(data, pos) pos += 4
     serial_pending_byte := ss_get_i32(data, pos) pos += 4
-    sys_div := ss_get_u16(data, pos) pos += 2
+    ds := 0
+    mc := 4
+    if double_speed { ds := 1 mc := 2 }
+    div_zero := now - (ss_get_u16(data, pos) >> ds) pos += 2
+    tima_t := now
     reg_tima := data[pos] pos += 1
     reg_tma := data[pos] pos += 1
     reg_tac := data[pos] & 0x07 pos += 1
+    tima_state := data[pos] pos += 1
+    tmr_at := ss_get_time(data, pos) pos += 4
 
     # MBC & RTC
     mbc_ram_enable := data[pos] != 0 pos += 1
@@ -3681,6 +4401,8 @@ proc load_state(state_bytes) {
     hdma_dst := 0x8000 | (ss_get_u16(data, pos) & 0x1FF0) pos += 2
     hdma_remain := data[pos] pos += 1
     hdma_active := data[pos] != 0 pos += 1
+    hdma_general := data[pos] != 0 pos += 1
+    hdma_go := data[pos] != 0 pos += 1
     reg_bcps := data[pos] pos += 1
     reg_ocps := data[pos] pos += 1
     reg_opri := data[pos] & 1 pos += 1
@@ -3697,16 +4419,50 @@ proc load_state(state_bytes) {
     reg_obp1 := data[pos] pos += 1
     reg_wy := data[pos] pos += 1
     reg_wx := data[pos] pos += 1
-    ppu_dot := ss_get_i32(data, pos) pos += 4
+    line_t := ss_get_time(data, pos) pos += 4
+    ppu_at := ss_get_time(data, pos) pos += 4
+    m0_t := ss_get_time(data, pos) pos += 4
+    ppu_st := data[pos] pos += 1
     ppu_mode := data[pos] & 3 pos += 1
-    ppu_next_event := ss_get_i32(data, pos) pos += 4
-    win_line := data[pos] pos += 1
+    irq_mode := data[pos] - 1 pos += 1
+    cur_line := data[pos] pos += 1
+    ly_cmp := data[pos] - 1 pos += 1
+    m3_off := data[pos] pos += 1
+    m3_state := data[pos] pos += 1
+    win_line := data[pos] - 1 pos += 1
+    lyc_hit := data[pos] != 0 pos += 1
+    lyc_flag := data[pos] != 0 pos += 1
+    vram_rlock := data[pos] != 0 pos += 1
+    vram_wlock := data[pos] != 0 pos += 1
+    oam_rlock := data[pos] != 0 pos += 1
+    oam_wlock := data[pos] != 0 pos += 1
+    pal_lock := data[pos] != 0 pos += 1
+    obj_n := data[pos] pos += 1
+    alloc oi := 0
+    loop oi < 10 {
+        oam_x_buf[oi] := data[pos] pos += 1
+        oam_idx_buf[oi] := data[pos] pos += 1
+        oi += 1
+    }
     wy_triggered := data[pos] != 0 pos += 1
     stat_irq_line := data[pos] != 0 pos += 1
 
+    # HALT, STOP and the OAM DMA
+    stopped := data[pos] != 0 pos += 1
+    halt_t := ss_get_time(data, pos) pos += 4
+    halt_mode := data[pos] pos += 1
+    wake_at := ss_get_time(data, pos) pos += 4
+    dma_src := ss_get_u16(data, pos) pos += 2
+    dma_n := data[pos] pos += 1
+    dma_byte := data[pos] pos += 1
+    dma_on := data[pos] != 0 pos += 1
+    dma_bus := data[pos] != 0 pos += 1
+    dma_at := ss_get_time(data, pos) pos += 4
+    dma_left := ss_get_i32(data, pos) pos += 4
+    apu_t := now
+
     # APU
     apu_power := data[pos] != 0 pos += 1
-    apu_pending := ss_get_i32(data, pos) pos += 4
     apu_fs_timer := ss_get_i32(data, pos) pos += 4
     apu_fs_step := data[pos] & 7 pos += 1
     apu_sample_acc := ss_get_i32(data, pos) pos += 4
@@ -3793,6 +4549,8 @@ proc load_state(state_bytes) {
     update_mbc_offsets()
     rebuild_dmg_palettes()
     rebuild_cgb_palettes()
+    set_attn()
+    plan_events()
     return true
 }
 
