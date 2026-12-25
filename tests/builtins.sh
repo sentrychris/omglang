@@ -958,11 +958,16 @@ ValueError"
         "$OMG_NATIVE" --build "$TMPDIR_TEST/as_user.omg" "$TMPDIR_TEST/as_user-viac" --target c >/dev/null 2>&1
     fi
     for way in $users_ways; do
-        if [ "$way" = interpreted ]; then
-            within 120 $as_root "$OMG_NATIVE" --vm "$TMPDIR_TEST/as_user.omg" "$users_dir"
-        else
-            within 120 $as_root "$TMPDIR_TEST/as_user-$way" "$users_dir"
-        fi > "$TMPDIR_TEST/as_user.out" 2>&1
+        # In a directory that everybody can look at: a shell on macOS
+        # complains of any other.
+        (
+            cd / || exit 1
+            if [ "$way" = interpreted ]; then
+                within 120 $as_root "$OMG_NATIVE" --vm "$TMPDIR_TEST/as_user.omg" "$users_dir"
+            else
+                within 120 $as_root "$TMPDIR_TEST/as_user-$way" "$users_dir"
+            fi
+        ) > "$TMPDIR_TEST/as_user.out" 2>&1
         got=$(cat "$TMPDIR_TEST/as_user.out")
         assert_eq "a program as another user, and its files${as_root:+, with sudo} ($way)" "$expected" "$got"
     done
