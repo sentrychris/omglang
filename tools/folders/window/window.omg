@@ -1,0 +1,430 @@
+;;;omg
+
+# tools/folders/window/window.omg
+#
+# The window for folders of other computers: open one by its address, or one of a computer
+# that was found, and see which ones are open.
+#
+#     alloc f := Folders(win, o)
+#     f.begin("")                         # or an address that is opened at once
+#
+# `o` has `program`, omg-folder with its path; `open()`, which gives the folders that are open,
+# [{url, dir}, ...]; `reach()`, the way to who opens them (../lib/service.omg); `show(dir)`, which shows one in the file manager and gives "" or why not;
+# and `recent` (recent.omg).
+#
+# Everything that takes time is done by other programs, and here is only looked whether they
+# have said something. What somebody types as a password stays in the memory of this one until
+# the window is closed, so that a second folder of the same computer asks for none.
+
+import "std/json" as json
+import "std/str" as str
+import "../../lang/say.omg" as say
+import "../../ui/icons.omg" as icons
+import "../../ui/ui.omg" as ui
+import "../lib/address.omg" as address
+import "../lib/by_smb.omg" as by_smb
+import "../lib/find.omg" as find
+import "../lib/words.omg" as words
+import "texts.omg" as texts
+
+alloc EXAMPLE := "smb://nas/photos"
+alloc STEP := 60                    # ms between looks whether somebody has said something
+alloc LOOK := 1500                  # and whether the folders that are open are others
+
+icons.ICONS["computer"] := [["loop", [2, 3, 14, 3, 14, 11, 2, 11]], ["line", [5.5, 13.6, 10.5, 13.6]], ["line", [8, 11, 8, 13.6]]]
+
+class Folders {
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.search := none             # for computers, while it goes on
+        self.found := []                # {name, kind, url}
+        self.rows := []                 # {url, text, note} in the list
+        self.open := []                 # {url, dir}
+        self.work := none               # what is being opened or closed; see start()
+        self.known := {}                # "ada@nas": the password, while the window is open
+        self.drawn := ["", ""]
+        self.make()
+    }
+
+    proc make() {
+        self.address := ui.set(ui.Field("Address", "", proc(f) { return f.set_bad("") }), {grow: 1, limit: 1000, hint: EXAMPLE})
+        self.go := ui.set(ui.Button("Open", proc() { return self.open_typed() }), {primary: true})
+        self.list := ui.set(ui.List("Computers and folders", [], proc(l) { return self.chosen() }), {row: 32, height: 190, grow: 1, empty: "",
+            on_open: proc(l) { return self.open_typed() }})
+        self.again := ui.set(ui.Button("Look again", proc() { return self.look() }), {icon: "refresh"})
+        self.forget := ui.Button("Remove from the list", proc() { return self.drop() })
+        self.opened := ui.set(ui.List("Folders that are open", [], proc(l) { return self.tell() }), {row: 32, height: 110, empty: say.of("No folder is open"), on_open: proc(l) { return self.show_it() }})
+        self.show := ui.Button("Show files", proc() { return self.show_it() })
+        self.shut := ui.Button("Close", proc() { return self.close(false) })
+        self.says := ui.set(ui.paragraph(""), {grow: 1, role: "status", color: "muted"})
+        self.bar := ui.set(ui.Progress("Progress", -1), {width: 120, shown: false})
+        self.stop := ui.set(ui.Button("Cancel", proc() { return self.give_up() }), {shown: false})
+        self.root := ui.set(ui.Column([
+            ui.set(ui.Column([
+                ui.set(ui.Row([ui.Label("Address"), self.address, self.go]), {gap: 10}),
+                ui.set(ui.paragraph("smb:// for Windows, a NAS and most other computers that share folders, sftp:// for those with SSH."), {kind: "small", color: "muted"})
+            ]), {gap: 6}),
+            ui.set(ui.Section("Computers and folders", ui.set(ui.Column([self.list, ui.Row([self.again, self.forget])]), {gap: 10})), {grow: 1}),
+            ui.Section("Folders that are open", ui.set(ui.Column([self.opened, ui.Row([self.show, self.shut])]), {gap: 10})),
+            ui.set(ui.Row([self.says, self.bar, self.stop]), {gap: 12, height: 40})
+        ]), {pad: 14, gap: 18})
+        self.tell()
+        return none
+    }
+
+    proc begin(text) {
+        self.win.show(self.root)
+        self.win.set_focus(self.address)
+        self.win.on_close := proc() { return self.end() }
+        self.win.every(STEP, proc() { return self.step() })
+        self.win.every(LOOK, proc() { return self.look_open() })
+        self.look_open()
+        self.look()
+        if text != "" {
+            self.address.set_text(text)
+            self.open_typed()
+        }
+        return none
+    }
+    proc end() {
+        if self.search != none { self.search.stop() }
+        self.finish()
+        self.known := {}
+        return none
+    }
+
+    # --- what is there ----------------------------------------------------------------------------
+
+    proc look() {
+        if self.search != none { return none }
+        alloc fresh := []
+        self.search := find.Search([self.o.program, "--find"], proc(c) {
+            append(fresh, c)
+            # those of the last time stay until everybody has been asked
+            self.found := [*fresh, *[x for x in self.found if x.url not in [y.url for y in fresh]]]
+            return self.fill()
+        })
+        self.fresh := fresh
+        return self.fill()
+    }
+
+    # The folders that were opened before, and then the computers.
+    proc fill() {
+        alloc before := self.at()
+        alloc rows := []
+        for url in self.o.recent.all() { append(rows, {url: url, text: url, icon: "folder", note: say.of("opened before"), recent: true}) }
+        for c in self.found {
+            if c.url in [r.url for r in rows] { continue }
+            append(rows, {url: c.url, text: c.name, icon: "computer", note: say.of(c.kind == "smb" ? "shared folders" : "files over SSH"), recent: false})
+        }
+        self.rows := rows
+        self.list.empty := say.of(self.search != none ? "Looking for computers on this network…" : "No computer on this network says that it has folders for others. One can still be opened by its address.")
+        self.again.enable(self.search == none)
+        alloc drawn := json.stringify([rows, self.search != none])
+        if drawn == self.drawn[0] { return none }
+        self.drawn[0] := drawn
+        self.list.set_items(rows)
+        alloc at := -1
+        for i, r in rows { if before != none and r.url == before.url { at := i } }
+        self.list.set_at(at)
+        return self.tell()
+    }
+    proc at() { return self.list.at >= 0 and self.list.at < length(self.rows) ? self.rows[self.list.at] : none }
+    proc chosen() {
+        alloc r := self.at()
+        if r != none {
+            self.address.set_text(r.url)
+            self.address.set_bad("")
+        }
+        return self.tell()
+    }
+    proc drop() {
+        self.o.recent.drop(self.at().url)
+        return self.fill()
+    }
+
+    proc look_open() {
+        try { self.open := self.o.open() } except e { self.open := [] }
+        alloc drawn := json.stringify(self.open)
+        if drawn == self.drawn[1] { return none }
+        self.drawn[1] := drawn
+        alloc before := self.opened.at
+        self.opened.set_items([{text: str.trim_left(str.replace(p.dir, "/net/", "", 1)), icon: "folder", note: p.url} for p in self.open])
+        self.opened.set_at(length(self.open) == 0 ? -1 : before < 0 ? 0 : before >= length(self.open) ? length(self.open) - 1 : before)
+        return self.tell()
+    }
+    proc open_one() { return self.opened.at >= 0 and self.opened.at < length(self.open) ? self.open[self.opened.at] : none }
+
+    # What can be done now.
+    proc tell() {
+        alloc r := self.at()
+        alloc free := self.work == none
+        self.go.enable(free)
+        self.forget.enable(r != none and r.recent)
+        self.show.enable(self.open_one() != none)
+        self.shut.enable(free and self.open_one() != none)
+        return none
+    }
+
+    # --- opening ------------------------------------------------------------------------------------
+
+    proc open_typed() {
+        if self.work != none { return none }
+        alloc a := none
+        try { a := address.computer(self.address.text()) } except e {
+            self.address.set_bad(texts.shown(words.of(e)))
+            return self.win.set_focus(self.address)
+        }
+        return self.open_at(a)
+    }
+    # A shared folder wants to know who somebody is before anything else; with SSH there may be
+    # a key.
+    proc open_at(a) {
+        if a.kind == "smb" and a.user == none { return self.ask_who(a, "", false, proc(who) { return who == none ? none : self.go_on(self.is_known(a, who)) }) }
+        return self.go_on(a)
+    }
+    proc is_known(a, who) {
+        if who.password != none { self.known[f"{who.name}@{a.host}"] := who.password }
+        return address.as_user(a, who.name)
+    }
+    proc go_on(a) {
+        self.start(a, say.fill("Connecting to {1}…", [a.host]))
+        if a.kind == "smb" and a.share == none {
+            self.work.shares := by_smb.BySmb([self.o.program, "--reach", a.host, f"{a.port ?? by_smb.PORT}"], a, {
+                ask: proc(question, hidden, answer) { return self.asked(question, hidden, answer) },
+                say: proc(text) { return self.said(text) },
+                begun: proc(fault) { return none },
+                shares: proc(list) { return self.which(a, list) },
+                lost: proc(why, again) { return self.failed(why) }
+            })
+            return none
+        }
+        return self.wish({open: a.text})
+    }
+
+    # From here on something goes on: {a, notes, talk (lib/service.omg), shares (by_smb.omg), used}.
+    proc start(a, text) {
+        self.work := {a: a, notes: [], talk: none, shares: none, used: {}, dialog: none}
+        self.says.set_text(text)
+        self.bar.show(true)
+        self.stop.show(true)
+        return self.tell()
+    }
+    proc wish(o) {
+        try {
+            alloc fn := self.o.reach
+            self.work.talk := fn()
+            # say: "Only somebody who has logged in at this computer can do that"
+            if self.work.talk == none { raise("Only somebody who has logged in at this computer can do that") }
+        } except e { return self.failed(say.of(words.of(e))) }
+        self.work.talk.say(o)
+        return none
+    }
+    # Nothing goes on any more.
+    proc finish() {
+        alloc w := self.work
+        self.work := none
+        if w == none { return none }
+        if w.dialog != none { self.win.take_layer(w.dialog) }
+        if w.talk != none { w.talk.end() }
+        if w.shares != none { w.shares.end() }
+        self.says.set_text("")
+        self.bar.show(false)
+        self.stop.show(false)
+        self.tell()
+        return w
+    }
+    proc give_up() { return self.finish() }
+
+    proc step() {
+        if self.search != none {
+            self.search.turn(0)
+            if self.search.over {
+                self.search := none
+                self.found := self.fresh
+                self.fill()
+            }
+        }
+        if self.work != none and self.work.shares != none {
+            alloc [r, w, ms] := self.work.shares.wants()
+            alloc [a, b] := tcp_poll(r, w, 0)
+            self.work.shares.turn(a, b)
+        }
+        loop self.work != none and self.work.talk != none {
+            alloc o := none
+            try { o := self.work.talk.now() } except e { }
+            if o == false { return none }
+            if o == none { return self.failed("the program for this folder has ended") }
+            self.heard(o)
+        }
+        return none
+    }
+    proc heard(o) {
+        if has_key(o, "ask") {
+            alloc talk := self.work.talk
+            return self.asked(o.ask, o.hidden != false, proc(text) { return talk.say({answer: text}) })
+        }
+        if has_key(o, "say") { return self.said(o.say) }
+        if has_key(o, "failed") { return self.failed(o.failed) }
+        if has_key(o, "ready") { return self.ready(o.ready) }
+        if has_key(o, "closed") {
+            self.finish()
+            return self.look_open()
+        }
+        return none
+    }
+    # What the other computer or the program says meanwhile.
+    proc said(text) {
+        alloc t := texts.sentence(text)
+        if t != "" { append(self.work.notes, t) }
+        return none
+    }
+
+    proc ready(dir) {
+        alloc w := self.finish()
+        self.o.recent.put(w.a.text)
+        self.address.set_text("")
+        self.fill()
+        self.look_open()
+        for i, p in self.open { if p.dir == dir { self.opened.set_at(i) } }
+        self.tell()
+        self.win.set_focus(self.opened)
+        self.says.set_text(list_join(w.notes, " "))
+        return self.show_dir(dir)
+    }
+    proc failed(why) {
+        alloc w := self.finish()
+        # the next time somebody may want to type another one
+        if w.a.user != none { dict_delete(self.known, f"{w.a.user}@{w.a.host}") }
+        alloc text := texts.sentence(why)
+        if has_key(w.a, "closing") { return self.not_closed(w.a.closing, why, text) }
+        if text == "" { return none }
+        return ui.message(self.win, say.fill("{1} cannot be opened", [w.a.text]), list_join([text, *w.notes], "\n"), "error")
+    }
+
+    # Which of the folders that a computer shares?
+    proc which(a, list) {
+        alloc notes := self.finish().notes
+        if length(list) == 0 { return ui.message(self.win, a.host, say.fill("{1} shares no folders that everybody may see. One can still be opened by its address, such as {2}", [a.host, address.below(a, "photos")]), "info") }
+        alloc l := ui.set(ui.List("Folders", [{text: s.name, icon: "folder", note: s.note} for s in list], none), {row: 32, height: 220, width: 380})
+        l.set_at(0)
+        alloc layer := none
+        proc take() {
+            alloc i := l.at
+            if i < 0 { return false }
+            self.go_on(address.computer(address.below(a, list[i].name)))
+            return true
+        }
+        l.on_open := proc(x) { if take() { self.win.take_layer(layer) } }
+        layer := ui.dialog(self.win, say.fill("Folders of {1}", [a.host]), l, [["Cancel", none, ""], ["Open", take, "primary"]], none)
+        self.win.set_focus(l)
+        self.says.set_text(list_join(notes, " "))
+        return none
+    }
+
+    # --- questions ------------------------------------------------------------------------------------
+
+    proc asked(text, hidden, answer) {
+        alloc w := self.work
+        alloc q := texts.question(text)
+        if q.what == "password" {
+            alloc who := q.parts[0]
+            alloc again := has_key(w.used, who)
+            if not again and has_key(self.known, who) {
+                w.used[who] := true
+                return answer(self.known[who])
+            }
+            w.used[who] := true
+            alloc end := "@" + w.a.host
+            alloc name := str.ends_with(who, end) ? who[:length(who) - length(end)] : who
+            return self.ask_who(w.a, name, again, proc(r) {
+                if r == none { return self.finish() }
+                if r.name != name or r.password == none {
+                    # as somebody else, so from the beginning
+                    self.finish()
+                    return self.go_on(self.is_known(w.a, r))
+                }
+                self.known[who] := r.password
+                return answer(r.password)
+            })
+        }
+        if q.what == "new key" {
+            alloc print := q.parts[2]
+            alloc says := [say.fill("Its key is {1}.", [print])]
+            if length(q.parts) > 4 { append(says, say.of("Before it had another kind of key. Somebody who stands between you and it could cause that too.")) }
+            append(says, say.of("Compare it with the key that the computer itself shows (ssh-keygen -l), or ask whoever looks after it. You are asked only once."))
+            return self.ask_in(ui.dialog(self.win, say.fill("{1} is not known here yet", [q.parts[0]]), ui.set(ui.paragraph(list_join(says, "\n")), {widest: 440}),
+                [["Cancel", proc() { return self.finish() }, ""], ["The key is right", proc() { return self.told(answer, "yes") }, ""]], proc() { return self.finish() }))
+        }
+        alloc f := ui.set(ui.Field(q.what == "key password" ? "Password" : "Answer", "", none), {secret: hidden, width: 280})
+        alloc title := q.what == "key password" ? say.fill("The password of the key {1}", [q.parts[0]]) : w.a.host
+        alloc content := q.what == "key password" ? ui.form([f]) : ui.set(ui.Column([ui.set(ui.paragraph(q.parts[0]), {widest: 340}), f]), {gap: 10})
+        self.ask_in(ui.dialog(self.win, title, content, [["Cancel", proc() { return self.finish() }, ""], ["OK", proc() { return self.told(answer, f.text()) }, "primary"]], proc() { return self.finish() }))
+        return self.win.set_focus(f)
+    }
+    # The dialog goes away with what it belongs to.
+    proc ask_in(layer) {
+        self.work.dialog := layer
+        return none
+    }
+    proc told(answer, text) {
+        self.work.dialog := none
+        return answer(text)
+    }
+
+    # Name and password for the computer of `a`: fn({name, password}), with none for the password
+    # of a guest, or fn(none).
+    proc ask_who(a, name, again, fn) {
+        alloc state := {over: false}
+        proc end(r) {
+            if state.over { return none }
+            state.over := true
+            if self.work != none { self.work.dialog := none }
+            return fn(r)
+        }
+        # many have the same name everywhere
+        alloc who := ui.set(ui.Field("Name", name == "" ? env_get("USER") ?? "" : name, proc(f) { return f.set_bad("") }), {width: 260, limit: 200})
+        alloc password := ui.set(ui.Field("Password", "", none), {width: 260, secret: true})
+        alloc kids := [ui.form([who, password])]
+        if again { kids := [ui.set(ui.paragraph("That was not right. Please try again."), {color: "danger", role: "alert"}), *kids] }
+        alloc buttons := [["Cancel", proc() { return end(none) }, ""]]
+        # say: "As a guest", "Log in"
+        if a.kind == "smb" { append(buttons, ["As a guest", proc() { return end({name: "guest", password: none}) }, ""]) }
+        append(buttons, ["Log in", proc() {
+            alloc n := str.trim(who.text())
+            if n == "" {
+                who.set_bad("Which name do you have there?")
+                self.win.set_focus(who)
+                return false
+            }
+            return end({name: n, password: password.text()})
+        }, "primary"])
+        alloc layer := ui.dialog(self.win, say.fill("Log in at {1}", [a.host]), ui.set(ui.Column(kids), {gap: 12}), buttons, proc() { return end(none) })
+        if self.work != none { self.work.dialog := layer }
+        who.edit.select_all()
+        return self.win.set_focus(name == "" ? who : password)
+    }
+
+    # --- those that are open ----------------------------------------------------------------------
+
+    proc show_it() { return self.open_one() == none ? none : self.show_dir(self.open_one().dir) }
+    proc show_dir(dir) {
+        alloc fn := self.o.show
+        alloc why := fn(dir)
+        return why == "" ? none : ui.message(self.win, "The files cannot be shown", say.sentence(why), "warning")
+    }
+    proc close(force) {
+        alloc p := self.open_one()
+        if p == none or self.work != none { return none }
+        self.start({text: p.url, user: none, host: "", closing: p}, say.fill("Closing {1}…", [p.dir]))
+        return self.wish({close: p.dir, force: force})
+    }
+    proc not_closed(p, why, text) {
+        if not str.contains(why, "is in use") { return ui.message(self.win, say.fill("{1} cannot be closed", [p.dir]), text, "error") }
+        return ui.confirm(self.win, say.fill("{1} is in use", [p.dir]), "A program has files open there. If the folder is closed now, the program gets errors, and what it has not written yet is lost.", "Close anyway", true, proc() {
+            for i, q in self.open { if q.dir == p.dir { self.opened.set_at(i) } }
+            return self.open_one() != none and self.open_one().dir == p.dir ? self.close(true) : none
+        })
+    }
+}
