@@ -39,7 +39,7 @@ You can also package any standalone custom raw-mode OMG kernel with `--kernel`:
 bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--isr isr_dispatch] custom
 ```
 
-`--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports. `--add <file>[=path]` puts another file, or a directory with all that is in it, on the disk; it may be repeated. [`tools/os/image.omg`](image.omg) does the same with an image that exists already (see [Filesystem](#filesystem)).
+`--map` also writes `<prefix>.map`, the address of every kernel proc. `--add <file>[=path]` puts another file, or a directory with all that is in it, on the disk; it may be repeated. [`tools/os/image.omg`](image.omg) does the same with an image that exists already (see [Filesystem](#filesystem)).
 
 `--size <MiB>` makes the disk larger than 20 MiB. `--asks <file>[=path]`, which may be repeated, puts a file into `/usr/lib/boot/unlock.img`, the small filesystem that asks for the password of an [encrypted disk](crypt/README.md); `build_system.omg` does that by itself.
 
@@ -414,7 +414,7 @@ The bootloader maps the first 4 GiB twice, onto itself and from `0x0000_4000_000
 
 No page of the kernel is both writable and executable (on CPUs with NX; the kernel prints `no-execute=1`), and ring 0 obeys read-only pages (`CR0.WP`). Double faults, NMIs and machine checks run on stacks of their own, so a kernel stack that overflows is reported instead of resetting the machine.
 
-When a task faults, the kernel ends that task, gives back the locks that it held, prints a `[FAULT]` report on COM1 and a line on the console, and goes on. It stops the machine (`[PANIC]`, and a red box on the screen) when the fault is in the task of the console or happened with interrupts off, because kernel data may then be half-changed. The addresses in a report can be looked up in the file that `build_os.omg --map` writes.
+When a task faults, the kernel ends that task, gives back the locks that it held, prints a `[FAULT]` report on COM1 and a line on the console, and goes on. It stops the machine (`[PANIC]`, and a red box on the screen) when the fault is in the task of the console or happened with interrupts off, because kernel data may then be half-changed. A report names the proc in which it happened and those that called it, on COM1 as well as in the box: `build_os.omg` puts the names of all procs behind the kernel.
 
 The console, the filesystems, the network and the drivers all run in ring 0 and share the kernel's memory. Between them this protects against bugs, not against hostile code. Programs are kept apart from the kernel and from each other by the CPU.
 
