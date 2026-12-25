@@ -1,0 +1,1038 @@
+;;;omg
+
+# tools/ui/window.omg
+#
+# A window that shows a tree of widgets (see core.omg): it lays them
+# out, draws what has changed, and gives every key and click to the
+# widget it is meant for.
+#
+#     alloc win := Window("Hello", 400, 300)
+#     win.show(Column([...]))
+#     win.run()                      # until the window is closed
+#
+# Menus and dialogs are layers that lie over the first one, inside the
+# same window. The top layer gets the keys. A click beside a "popup"
+# closes it; beside a "dialog" it does nothing.
+#
+# There need not be a window on a screen. handle() takes the same
+# events as window_poll() returns, tick() does what is due, and `pic` is
+# the picture that would be shown. That is how tests/ui.sh works.
+
+import "../draw/canvas.omg" as canvas
+import "../draw/font.omg" as letters
+import "../lib/utf8.omg" as utf8
+import "theme.omg" as theme
+import "core.omg" as core
+import "screen.omg" as screen
+import "menus.omg" as menus
+
+# How a key with what was held down is written: "ctrl+shift+s", "f5",
+# "ctrl++". Shift counts for letters and for keys with a name.
+proc key_text(name, held) {
+    alloc out := ""
+    if (held & core.CTRL) != 0 { out += "ctrl+" }
+    if (held & core.ALT) != 0 { out += "alt+" }
+    alloc letter := length(name) == 1 and (name >= "a" and name <= "z" or name >= "A" and name <= "Z")
+    if (held & core.SHIFT) != 0 and (letter or length(name) > 1) { out += "shift+" }
+    return out + core.lower(name)
+}
+
+proc overlap(a, b) {
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+}
+
+class Window {
+    alloc layers := []             # the first holds the content of the window
+    alloc focused := none          # the widget that has the keyboard
+    alloc focus_id := 0
+    alloc by_key := false          # was the last thing the user did a key?
+    alloc over := none             # the widget under the pointer
+    alloc held := none             # the widget that took the button that is down
+    alloc held_button := 0
+    alloc mouse := [-1, -1]
+    alloc shape := "arrow"
+    alloc clicks := [0, 0, 0, 0, 0]  # when, where, which button and how often, for double clicks
+    alloc keys_held := 0
+    alloc stale := true            # it must be laid out again
+    alloc dirty := []              # rectangles to draw again
+    alloc timers := []
+    alloc last_timer := 0
+    alloc shortcuts := {}
+    alloc catchers := []           # widgets asked about keys that nothing else wants: a menu bar
+    alloc host := none             # where it is shown, if not in a window of the system: see screen.omg
+    alloc open := false            # is it on a screen?
+    alloc ended := false           # it was open, and is not any more
+    alloc styled := 0              # the theme.now.serial that it was laid out for
+    alloc clock := none            # proc() -> milliseconds, for tests
+    alloc clip_text := ""          # the clipboard when there is no window
+    alloc hint := none             # the tip that is shown: {cps, rect}
+    alloc hint_timer := 0
+    alloc on_close := none         # proc(), when the user has closed the window
+    alloc on_resize := none        # proc(w, h), in pixels
+    alloc drawn := 0               # how often a picture was shown
+
+    # A window whose inside is w x h at a scale of 1.
+    proc init(title, w, h) {
+        self.title := title
+        self.styled := theme.now.serial
+        self.w := theme.px(w)
+        self.h := theme.px(h)
+        self.pic := canvas.make(self.w, self.h)
+        self.dirty := [[0, 0, self.w, self.h]]
+    }
+
+    proc now() {
+        return self.clock == none ? time_ms() : self.clock()
+    }
+
+    # --- what it shows ---
+
+    # Show this widget from now on, in place of what was shown.
+    proc show(root) {
+        loop length(self.layers) > 1 { self.close_layer(self.top()) }
+        if length(self.layers) == 1 { list_pop(self.layers).root.detach() }
+        append(self.layers, {kind: "base", root: root, before: none, on_close: none, rect: [0, 0, self.w, self.h], apart: none})
+        root.attach(self, none)
+        self.stale := true
+        self.damage_all()
+        self.focus_first()
+        return none
+    }
+
+    proc root() { return self.layers[0].root }
+    proc top() { return self.layers[length(self.layers) - 1] }
+
+    # Show a widget over the others, next to `spot` = [x, y, w, h] in
+    # pixels: below it, or to its "right". Closed by Escape or a click
+    # beside it. on_close, if not none, is called when it goes.
+    proc popup(root, spot, side, on_close) {
+        return self.add_layer({kind: "popup", root: root, spot: spot, side: side, on_close: on_close})
+    }
+
+    # Show a widget in the middle, over a window that can do nothing
+    # until it is closed.
+    proc dialog(root, on_close) {
+        return self.add_layer({kind: "dialog", root: root, spot: none, side: "", on_close: on_close})
+    }
+
+    proc add_layer(l) {
+        self.hide_hint()
+        self.let_go()
+        l.before := self.focused
+        l.rect := [0, 0, 0, 0]
+        l.apart := none
+        append(self.layers, l)
+        l.root.attach(self, none)
+        self.stale := true
+        if l.kind == "dialog" { self.damage_all() }
+        self.set_focus(none)
+        self.layout()
+        self.focus_first()
+        self.pointer_again(false)
+        return l
+    }
+
+    # Close a layer and those over it. The keyboard goes back to where it
+    # was.
+    proc close_layer(l) {
+        alloc at := -1
+        for i, each in self.layers {
+            if i > 0 and each.root.id == l.root.id { at := i }
+        }
+        if at < 0 { return false }
+        alloc gone := []
+        loop length(self.layers) > at {
+            alloc t := list_pop(self.layers)
+            append(gone, t)
+            if t.apart != none {
+                t.apart.host.close()
+                t.apart := none
+            } elif t.kind == "dialog" {
+                self.damage_all()
+            } else {
+                self.damage_layer(t)
+            }
+            self.let_go()
+            self.set_focus(none)
+            t.root.detach()
+            if t.before != none and t.before.win != none and t.before.usable() { self.set_focus(t.before) }
+        }
+        self.pointer_again(false)
+        for t2 in gone {
+            if t2.on_close != none {
+                alloc fn := t2.on_close
+                fn()
+            }
+        }
+        return true
+    }
+
+    # The same, but what was opened over it stays: for a button that opens
+    # the next dialog before its own is closed.
+    proc take_layer(l) {
+        if self.top().root.id == l.root.id { return self.close_layer(l) }
+        alloc rest := [each for each in self.layers if each.root.id != l.root.id]
+        if length(rest) == length(self.layers) { return false }
+        self.layers := rest
+        l.root.detach()
+        for each2 in rest {
+            if each2.before != none and each2.before.win == none { each2.before := l.before }
+        }
+        self.damage_all()
+        if l.on_close != none {
+            alloc fn := l.on_close
+            fn()
+        }
+        return true
+    }
+
+    proc close_popups() {
+        loop self.top().kind == "popup" { self.close_layer(self.top()) }
+        return none
+    }
+
+    # Use another scale and theme. They are those of the program: its other
+    # windows follow with their next tick().
+    proc restyle(scale, name) {
+        theme.apply(scale, name)
+        return self.restyled()
+    }
+    proc restyled() {
+        self.styled := theme.now.serial
+        for l in self.layers { l.root.restyled() }
+        self.hide_hint()
+        self.stale := true
+        self.damage_all()
+        return none
+    }
+
+    proc set_title(text) {
+        self.title := text
+        if self.open { self.host.title(text) }
+        return none
+    }
+
+    # --- layout and drawing ---
+
+    proc damage_all() {
+        for l in self.layers {
+            if l.apart != none { l.apart.dirty := true }
+        }
+        self.dirty := [[0, 0, self.w, self.h]]
+        return none
+    }
+
+    proc damage_layer(l) {
+        alloc o := theme.px(18)                   # its shadow
+        alloc r := l.rect
+        return self.damage_rect(r[0] - o, r[1] - o, r[0] + r[2] + o, r[1] + r[3] + o)
+    }
+
+    # This part must be drawn again. Rectangles that overlap become one.
+    proc damage_rect(x0, y0, x1, y1) {
+        for l in self.layers {
+            if l.apart != none and overlap(l.rect, [x0, y0, x1, y1]) { l.apart.dirty := true }
+        }
+        alloc r := [core.most_of(x0, 0), core.most_of(y0, 0), core.least_of(x1, self.w), core.least_of(y1, self.h)]
+        if r[0] >= r[2] or r[1] >= r[3] { return none }
+        alloc rest := []
+        for d in self.dirty {
+            if overlap(d, r) or length(self.dirty) > 7 {
+                r := [core.least_of(d[0], r[0]), core.least_of(d[1], r[1]), core.most_of(d[2], r[2]), core.most_of(d[3], r[3])]
+            } else {
+                append(rest, d)
+            }
+        }
+        append(rest, r)
+        self.dirty := rest
+        return none
+    }
+
+    # Where popups can go, counted from the corner of the window.
+    proc room() {
+        alloc r := self.open ? self.host.room() : none
+        return r == none ? [0, 0, self.w, self.h] : r
+    }
+    # A window of its own for a popup, or none if it goes inside this one.
+    proc apart(rect) {
+        if self.open == false or self.host.room() == none { return none }
+        alloc host := self.host.popup(rect[0], rect[1], rect[2], rect[3])
+        if host == none { return none }
+        return {host: host, pic: canvas.make(rect[2], rect[3]), dirty: true}
+    }
+
+    proc layout() {
+        self.stale := false
+        for l in self.layers {
+            if l.kind == "base" {
+                l.rect := [0, 0, self.w, self.h]
+                l.root.put(0, 0, self.w, self.h)
+                continue
+            }
+            alloc edge := theme.px(l.kind == "dialog" ? 16 : 4)
+            alloc room := l.kind == "popup" ? self.room() : [0, 0, self.w, self.h]
+            alloc w := core.least_of(l.root.widths()[1], room[2] - room[0] - edge * 2)
+            if l.kind == "dialog" and l.root.heights(w)[0] > self.h - edge * 2 { edge := theme.px(4) }
+            alloc h := core.least_of(l.root.heights(w)[1], room[3] - room[1] - edge * 2)
+            alloc x := (self.w - w) // 2
+            alloc y := (self.h - h) // 2
+            if l.kind == "popup" {
+                alloc s := l.spot
+                if l.side == "right" {
+                    x := s[0] + s[2]
+                    y := s[1]
+                    if x + w > room[2] - edge { x := s[0] - w }
+                } else {
+                    x := s[0]
+                    y := s[1] + s[3]
+                    if y + h > room[3] - edge and s[1] - h >= room[1] + edge { y := s[1] - h }
+                }
+                x := core.most_of(room[0] + edge, core.least_of(x, room[2] - edge - w))
+                y := core.most_of(room[1] + edge, core.least_of(y, room[3] - edge - h))
+            }
+            alloc rect := [x, y, w, h]
+            if rect != l.rect {
+                if l.apart != none {
+                    l.apart.host.close()
+                    l.apart := none
+                }
+                self.damage_layer(l)
+                l.rect := rect
+                if l.kind == "popup" { l.apart := self.apart(rect) }
+                self.damage_layer(l)
+            }
+            l.root.put(x, y, w, h)
+        }
+        return none
+    }
+
+    proc draw(k) {
+        if k.shown == false or k.w <= 0 or k.h <= 0 { return none }
+        alloc c := canvas.get_clip()
+        alloc o := theme.px(3)
+        if k.x - o >= c[2] or k.x + k.w + o <= c[0] or k.y - o >= c[3] or k.y + k.h + o <= c[1] { return none }
+        k.paint()
+        if length(k.kids) > 0 {
+            # Where there is too little room a kid can stick out. It is cut
+            # off there, since a part of the window that does not touch k is
+            # drawn without asking its kids.
+            alloc i := k.clips ? k.inside() : [k.x - o, k.y - o, k.x + k.w + o, k.y + k.h + o]
+            alloc n := [core.most_of(c[0], i[0]), core.most_of(c[1], i[1]), core.least_of(c[2], i[2]), core.least_of(c[3], i[3])]
+            if n[0] < n[2] and n[1] < n[3] {
+                canvas.clip(n[0], n[1], n[2], n[3])
+                for each in k.kids { self.draw(each) }
+                canvas.clip(c[0], c[1], c[2], c[3])
+            }
+        }
+        k.paint_after()
+        return none
+    }
+
+    proc draw_all() {
+        alloc before := canvas.target(self.pic)
+        for r in self.dirty {
+            canvas.clip(r[0], r[1], r[2], r[3])
+            canvas.fill(r[0], r[1], r[2] - r[0], r[3] - r[1], theme.color.window)
+            for l in self.layers {
+                if l.apart != none { continue }
+                if l.kind != "base" {
+                    alloc b := l.rect
+                    alloc round := theme.px(l.kind == "dialog" ? 10 : 7)
+                    if l.kind == "dialog" { canvas.fill(0, 0, self.w, self.h, theme.color.shade) }
+                    canvas.over(core.shadow(b[2], b[3], round), b[0], b[1] + theme.px(3), theme.color.shadow)
+                    canvas.round_rect(b[0], b[1], b[2], b[3], round, 0, theme.color.surface)
+                    canvas.round_rect(b[0], b[1], b[2], b[3], round, theme.px(1), theme.color.line)
+                }
+                self.draw(l.root)
+            }
+            if self.hint != none and self.hint.apart == none {
+                alloc t := self.hint.rect
+                canvas.round_rect(t[0], t[1], t[2], t[3], theme.px(5), 0, theme.color.tip)
+                core.text_in(self.hint.cps, "small", t[0] + theme.px(8), t[1], t[2] - theme.px(16), t[3], "start", theme.color.on_tip)
+            }
+        }
+        canvas.unclip()
+        canvas.target(before)
+        self.dirty := []
+        return none
+    }
+
+    # Draw the popups that are windows of their own and have changed.
+    # True when there was one.
+    proc draw_apart() {
+        alloc any := false
+        for l in self.layers {
+            alloc a := l.apart
+            if a == none or a.dirty == false { continue }
+            alloc r := l.rect
+            alloc before := canvas.target(a.pic)
+            canvas.unclip()
+            canvas.fill(0, 0, r[2], r[3], theme.color.surface)
+            canvas.frame(0, 0, r[2], r[3], theme.px(1), theme.color.line)
+            # widgets draw where they are in the window: put them in this
+            # corner for a moment
+            l.root.shift(0 - r[0], 0 - r[1])
+            self.draw(l.root)
+            l.root.shift(r[0], r[1])
+            canvas.target(before)
+            a.dirty := false
+            a.host.draw(a.pic, [[0, 0, r[2], r[3]]])
+            any := true
+        }
+        return any
+    }
+
+    # Do what is due: timers, layout, drawing. True when there was
+    # something to draw.
+    proc tick() {
+        self.run_timers()
+        if self.styled != theme.now.serial { self.restyled() }
+        if self.stale {
+            self.layout()
+            self.pointer_again(false)
+        }
+        alloc any := self.draw_apart()
+        if length(self.dirty) == 0 { return any }
+        alloc parts := self.dirty
+        self.draw_all()
+        self.drawn += 1
+        if self.open { self.host.draw(self.pic, parts) }
+        return true
+    }
+
+    # --- time ---
+
+    # Call fn() once, `ms` milliseconds from now; every() again and again
+    # until it is cancelled. Both return a number for cancel().
+    proc after(ms, fn) { return self.timer(ms, 0, fn) }
+    proc every(ms, fn) { return self.timer(ms, ms, fn) }
+    proc timer(ms, again, fn) {
+        self.last_timer += 1
+        append(self.timers, {id: self.last_timer, at: self.now() + ms, again: again, fn: fn, off: false})
+        return self.last_timer
+    }
+
+    proc cancel(id) {
+        for each in self.timers {
+            if each.id == id { each.off := true }     # one that is due right now as well
+        }
+        self.timers := [t for t in self.timers if t.id != id]
+        return none
+    }
+
+    proc run_timers() {
+        if length(self.timers) == 0 { return none }
+        alloc now := self.now()
+        for t in self.timers[:] {
+            if t.at <= now and t.off == false {
+                if t.again > 0 {
+                    t.at := now + t.again
+                } else {
+                    self.cancel(t.id)
+                }
+                alloc fn := t.fn
+                fn()
+            }
+        }
+        return none
+    }
+
+    # --- the keyboard ---
+
+    proc set_focus(k) {
+        if k != none and k.id == self.focus_id { return none }
+        alloc old := self.focused
+        self.focused := k
+        self.focus_id := k == none ? 0 : k.id
+        if old != none { old.blur() }
+        if k != none {
+            k.focus()
+            self.reveal(k)
+        }
+        return none
+    }
+
+    # Did the keyboard go from this widget to the menu that is open?
+    proc lent_by(k) {
+        alloc l := self.top()
+        return l.kind == "popup" and l.before != none and l.before.id == k.id
+    }
+
+    # Scroll whatever holds this widget so that it can be seen.
+    proc reveal(k) {
+        if self.stale { self.layout() }
+        alloc p := k.up
+        loop p != none {
+            p.reveal(k.x, k.y, k.x + k.w, k.y + k.h)
+            p := p.up
+        }
+        return none
+    }
+
+    # The widgets of the top layer that can have the keyboard, in the
+    # order of the Tab key.
+    proc stops() {
+        alloc out := []
+        collect(self.top().root, out)
+        return out
+    }
+
+    proc focus_first() {
+        alloc list := self.stops()
+        self.set_focus(length(list) > 0 ? list[0] : none)
+        return none
+    }
+
+    proc step_focus(by) {
+        alloc list := self.stops()
+        alloc n := length(list)
+        if n == 0 { return false }
+        alloc at := by > 0 ? -1 : n
+        for i, k in list {
+            if k.id == self.focus_id { at := i }
+        }
+        self.set_focus(list[(at + by + n) % n])
+        return true
+    }
+
+    # Call fn() when this key is pressed and no widget wants it:
+    # "Ctrl+S", "F5", "Ctrl+Shift+Z".
+    proc shortcut(text, fn) {
+        self.shortcuts[core.lower(text)] := fn
+        return none
+    }
+
+    proc on_key(name, held) {
+        self.hide_hint()
+        if self.by_key == false {
+            self.by_key := true
+            if self.focused != none { self.focused.damage() }
+        }
+        alloc k := self.focused
+        if k != none and k.usable() {
+            loop k != none {
+                if k.key(name, held) { return true }
+                k := k.up
+            }
+        } elif self.top().root.key(name, held) {
+            return true
+        }
+        alloc top := self.top()
+        if name == "tab" and (held & (core.CTRL | core.ALT)) == 0 {
+            return self.step_focus((held & core.SHIFT) != 0 ? -1 : 1)
+        }
+        if name == "f10" and held == core.SHIFT {
+            k := self.focused
+            loop k != none {
+                alloc s := k.menu_spot()
+                if self.menu_of(k, s[0], s[1]) { break }
+                k := k.up
+            }
+            return true
+        }
+        if name == "escape" and top.kind != "base" {
+            return self.close_layer(top)
+        }
+        if name == "enter" and held == 0 {
+            alloc b := find_default(top.root)
+            if b != none {
+                b.push()
+                return true
+            }
+        }
+        if top.kind == "base" {
+            alloc text := key_text(name, held)
+            for each in self.catchers {
+                if each.catch_key(name, held, text) { return true }
+            }
+            if has_key(self.shortcuts, text) {
+                alloc fn := self.shortcuts[text]
+                fn()
+                return true
+            }
+        }
+        return false
+    }
+
+    # --- the mouse ---
+
+    # The deepest widget at this place in the layer that has the mouse, or
+    # none.
+    proc at(x, y) {
+        alloc i := length(self.layers) - 1
+        loop i >= 0 {
+            alloc l := self.layers[i]
+            alloc r := l.rect
+            if x >= r[0] and y >= r[1] and x < r[0] + r[2] and y < r[1] + r[3] { return deepest(l.root, x, y) }
+            if l.kind == "dialog" { return none }
+            i -= 1
+        }
+        return none
+    }
+
+    proc set_over(k, x, y) {
+        alloc old := self.over
+        if (old == none ? 0 : old.id) != (k == none ? 0 : k.id) {
+            self.over := k
+            # those that hold it are under the pointer as well
+            alloc now := {}
+            alloc p := k
+            loop p != none {
+                now[p.id] := true
+                p := p.up
+            }
+            p := old
+            alloc was := {}
+            loop p != none {
+                was[p.id] := true
+                if not has_key(now, p.id) { p.leave() }
+                p := p.up
+            }
+            p := k
+            loop p != none {
+                if not has_key(was, p.id) { p.enter() }
+                p := p.up
+            }
+            self.hide_hint()
+            self.plan_hint()
+        }
+        self.set_shape(k == none or k.usable() == false ? "arrow" : k.pointer(x, y))
+        return none
+    }
+
+    # What lies under a pointer that did not move may be new. It is only
+    # told of the pointer with `tell`: a menu that opens there by a key
+    # goes on listening to the keys.
+    proc pointer_again(tell) {
+        if self.mouse[0] >= 0 and self.held == none {
+            alloc k := self.at(self.mouse[0], self.mouse[1])
+            self.set_over(k, self.mouse[0], self.mouse[1])
+            if tell and k != none { k.moved(self.mouse[0], self.mouse[1]) }
+        }
+        return none
+    }
+
+    proc set_shape(name) {
+        if name == self.shape { return none }
+        self.shape := name
+        if self.open { self.host.cursor(name) }
+        return none
+    }
+
+    proc on_move(x, y) {
+        self.mouse := [x, y]
+        if self.held != none {
+            self.held.drag(x, y)
+        } else {
+            alloc k := self.at(x, y)
+            self.set_over(k, x, y)
+            if k != none { k.moved(x, y) }
+        }
+        return none
+    }
+
+    proc on_down(x, y, button, held) {
+        self.hide_hint()
+        if self.held != none { return none }          # another button while one is down
+        self.mouse := [x, y]
+        if self.by_key {
+            self.by_key := false
+            if self.focused != none { self.focused.damage() }
+        }
+        # beside a popup: close it, and do nothing else
+        if self.top().kind == "popup" and self.in_popup(x, y) == false {
+            self.close_popups()
+            return none
+        }
+        alloc c := self.clicks
+        alloc now := self.now()
+        alloc near := theme.px(4)
+        alloc n := 1
+        if button == c[3] and now - c[0] < 400 and abs(x - c[1]) <= near and abs(y - c[2]) <= near { n := c[4] + 1 }
+        self.clicks := [now, x, y, button, n]
+        alloc k := self.at(x, y)
+        self.set_over(k, x, y)
+        if k != none { k.moved(x, y) }
+        if k == none or k.usable() == false { return none }
+        # the keyboard goes to the first that wants it
+        alloc p := k
+        loop p != none and p.focusable == false { p := p.up }
+        if p != none { self.set_focus(p) }
+        p := k
+        loop p != none {
+            if button == 3 and self.menu_of(p, x, y) { return none }
+            if p.press(x, y, button, n, held) {
+                # what press() did may have closed the layer it was in
+                if p.win != none {
+                    self.held := p
+                    self.held_button := button
+                }
+                return none
+            }
+            p := p.up
+        }
+        return none
+    }
+
+    # Open the menu that widget k has for this place, if it has one.
+    proc menu_of(k, x, y) {
+        alloc m := k.menu_at(x, y)
+        if m == none { return false }
+        menus.open_at(self, m, x, y)
+        return true
+    }
+
+    proc in_popup(x, y) {
+        for l in self.layers {
+            alloc r := l.rect
+            if l.kind == "popup" and x >= r[0] and y >= r[1] and x < r[0] + r[2] and y < r[1] + r[3] { return true }
+        }
+        return false
+    }
+
+    proc on_up(x, y, button) {
+        self.mouse := [x, y]
+        alloc k := self.held
+        if k == none {
+            k := self.at(x, y)
+            if k != none and button == 1 { k.let_up(x, y) }
+            return none
+        }
+        if button != self.held_button { return none }
+        self.held := none
+        k.release(x, y, button)
+        self.pointer_again(true)
+        return none
+    }
+
+    # Forget the button that is down.
+    proc let_go() {
+        self.held := none
+        return none
+    }
+
+    proc on_wheel(x, y, turn) {
+        self.hide_hint()
+        self.mouse := [x, y]
+        alloc k := self.at(x, y)
+        loop k != none {
+            if k.wheel(turn, x, y) {
+                self.pointer_again(true)
+                return none
+            }
+            k := k.up
+        }
+        return none
+    }
+
+    # A widget has left, or cannot be used any more: nothing in it can
+    # have the keyboard or the mouse.
+    proc gone(k) {
+        if within(self.focused, k) {
+            alloc old := self.focused
+            self.focused := none
+            self.focus_id := 0
+            old.blur()
+        }
+        if within(self.held, k) { self.held := none }
+        if within(self.over, k) {
+            self.over := none
+            self.hide_hint()
+        }
+        return none
+    }
+
+    # --- tips ---
+
+    proc plan_hint() {
+        alloc k := self.over
+        loop k != none and k.tip == "" { k := k.up }
+        if k == none { return none }
+        alloc id := k.id
+        self.hint_timer := self.after(600, proc() {
+            self.hint_timer := 0
+            if self.held == none and k.win != none { self.show_hint(k) }
+        })
+        return none
+    }
+
+    proc show_hint(k) {
+        alloc cps := utf8.cps(k.tip)
+        alloc room := self.room()
+        alloc w := core.least_of(core.text_width(cps, "small") + theme.px(17), room[2] - room[0])
+        alloc h := theme.px(24)
+        alloc x := core.most_of(room[0], core.least_of(self.mouse[0], room[2] - w))
+        alloc y := self.mouse[1] + theme.px(20)
+        if y + h > room[3] { y := self.mouse[1] - h - theme.px(6) }
+        self.hint := {cps: cps, rect: [x, y, w, h], apart: self.apart([x, y, w, h])}
+        if self.hint.apart == none {
+            self.damage_rect(x, y, x + w, y + h)
+        } else {
+            alloc p := self.hint.apart.pic
+            alloc before := canvas.target(p)
+            canvas.fill(0, 0, w, h, theme.color.tip)
+            core.text_in(cps, "small", theme.px(8), 0, w - theme.px(16), h, "start", theme.color.on_tip)
+            canvas.target(before)
+            self.hint.apart.host.draw(p, [[0, 0, w, h]])
+        }
+        return none
+    }
+
+    proc hide_hint() {
+        if self.hint_timer != 0 {
+            self.cancel(self.hint_timer)
+            self.hint_timer := 0
+        }
+        if self.hint != none {
+            alloc r := self.hint.rect
+            if self.hint.apart != none {
+                self.hint.apart.host.close()
+            } else {
+                self.damage_rect(r[0], r[1], r[0] + r[2], r[1] + r[3])
+            }
+            self.hint := none
+        }
+        return none
+    }
+
+    # --- the clipboard ---
+
+    proc copy(text) {
+        self.clip_text := text
+        if self.open {
+            try { self.host.copy(text) } except e { }
+        }
+        return none
+    }
+
+    proc paste() {
+        if self.open {
+            try { return self.host.paste() } except e { }
+        }
+        return self.clip_text
+    }
+
+    # --- events ---
+
+    # Something happened: ev is what window_poll() returned.
+    proc handle(ev) {
+        alloc kind := ev[0]
+        if kind == "close" {
+            self.shut()
+            if self.on_close != none { self.on_close() }
+        } elif length(self.layers) == 0 {
+            return none
+        } elif kind == "away" {
+            self.hide_hint()
+            self.close_popups()
+        } elif kind == "resize" {
+            if ev[1] > 0 and ev[2] > 0 { self.resized(ev[1], ev[2]) }
+        } else {
+            # where things are must be right before a click is
+            if self.stale { self.layout() }
+            if kind == "key" {
+                self.keys_held := ev[2]
+                self.on_key(ev[1], ev[2])
+            } elif kind == "move" {
+                self.on_move(ev[1], ev[2])
+            } elif kind == "down" {
+                self.on_down(ev[1], ev[2], ev[3], length(ev) > 4 ? ev[4] : 0)
+            } elif kind == "up" {
+                self.on_up(ev[1], ev[2], ev[3])
+            } elif kind == "wheel" {
+                self.on_wheel(ev[1], ev[2], ev[3])
+            }
+        }
+        return none
+    }
+
+    proc resized(w, h) {
+        if w == self.w and h == self.h {
+            self.damage_all()
+            return none
+        }
+        self.w := w
+        self.h := h
+        self.pic := canvas.make(w, h)
+        self.hide_hint()
+        self.stale := true
+        self.damage_all()
+        if self.on_resize != none { self.on_resize(w, h) }
+        return none
+    }
+
+    # Open the window on the screen. Raises a ValueError when there is no
+    # screen.
+    proc start() {
+        if self.host == none { self.host := screen.Native() }
+        self.host.open(self.title, self.w, self.h)
+        self.open := true
+        self.shape := "arrow"
+        self.damage_all()
+        return none
+    }
+
+    # Take what has happened since the last time, then tick().
+    proc turn() {
+        alloc some := self.take_events(self.host, none)
+        for l in self.layers[:] {
+            if self.open and l.apart != none and self.take_events(l.apart.host, l) { some := true }
+        }
+        if self.open and self.hint != none and self.hint.apart != none { self.take_events(self.hint.apart.host, self.hint) }
+        if self.open == false { return true }
+        return self.tick() or some
+    }
+    # The events of the window, or of a layer that is one of its own. A
+    # pointer that moved ten times in between moves once. True when there
+    # was one.
+    proc take_events(host, l) {
+        alloc move := none
+        alloc n := 0
+        loop n < 500 {
+            alloc ev := host.poll()
+            if ev == false { break }
+            n += 1
+            if l != none { ev := self.from_layer(l, ev) }
+            if ev == none { continue }
+            if ev[0] == "move" {
+                move := ev
+                continue
+            }
+            if move != none { self.handle(move) }
+            move := none
+            self.handle(ev)
+            if self.open == false or l != none and l.apart == none { return true }
+        }
+        if move != none { self.handle(move) }
+        return n > 0
+    }
+    # An event of a layer in the coordinates of the window, or none if it
+    # says nothing here.
+    proc from_layer(l, ev) {
+        alloc kind := ev[0]
+        if kind == "close" { return ["away"] }
+        if kind == "resize" { return none }
+        if kind == "move" or kind == "down" or kind == "up" or kind == "wheel" {
+            return [kind, ev[1] + l.rect[0], ev[2] + l.rect[1], *ev[3:]]
+        }
+        return ev
+    }
+
+    # Show the window until it is closed or quit() is called.
+    proc run() {
+        self.ended := false
+        return run([self])
+    }
+
+    proc quit() {
+        if self.open { self.host.close() }
+        return self.shut()
+    }
+    # It is not on the screen any more, and its popups go too.
+    proc shut() {
+        self.hide_hint()
+        for l in self.layers {
+            if l.apart != none { l.apart.host.close() }
+            l.apart := none
+        }
+        self.open := false
+        self.ended := true
+        return none
+    }
+
+    # --- for a screen reader, and for tests ---
+
+    proc describe() {
+        if self.stale { self.layout() }
+        alloc kids := []
+        for l in self.layers {
+            alloc d := l.root.describe()
+            append(kids, l.kind == "dialog" ? {role: "dialog", name: l.root.label(), value: "", states: ["modal"], rect: l.rect, kids: [d]} : d)
+        }
+        return {role: "window", name: self.title, value: "", states: [], rect: [0, 0, self.w, self.h], kids: kids}
+    }
+
+    # The same as text, a line for each thing that has a role worth
+    # saying.
+    proc outline() {
+        alloc out := []
+        outline_of(self.describe(), 0, out)
+        return list_join(out, "\n")
+    }
+}
+
+# Show these windows until the last of them is closed. One that is
+# appended to the list while they run is shown as well.
+proc run(windows) {
+    loop true {
+        alloc some := false
+        alloc busy := false
+        for w in windows[:] {
+            if w.ended { continue }
+            if w.open == false { w.start() }
+            some := true
+            if w.turn() { busy := true }
+        }
+        if some == false { return none }
+        if busy == false { sleep_ms(8) }
+    }
+}
+
+proc outline_of(d, depth, out) {
+    alloc quiet := (d.role == "group" or d.role == "none") and d.name == ""
+    if not quiet {
+        alloc line := ""
+        for i in 0..depth { line += "  " }
+        line += d.role
+        if d.name != "" { line += f" \"{d.name}\"" }
+        if d.value != "" { line += f" = {d.value}" }
+        for s in d.states { line += f" [{s}]" }
+        append(out, line)
+        depth += 1
+    }
+    for k in d.kids { outline_of(k, depth, out) }
+    return none
+}
+
+proc collect(k, out) {
+    if k.shown == false or k.enabled == false { return none }
+    if k.focusable { append(out, k) }
+    for each in k.kids { collect(each, out) }
+    return none
+}
+
+# The button that Enter pushes when nothing else wants it.
+proc find_default(k) {
+    if k.shown == false or k.enabled == false { return none }
+    if has_key(k, "primary") and k.primary { return k }
+    for each in k.kids {
+        alloc b := find_default(each)
+        if b != none { return b }
+    }
+    return none
+}
+
+proc deepest(k, x, y) {
+    if k.clips {
+        alloc i := k.inside()
+        if x < i[0] or y < i[1] or x >= i[2] or y >= i[3] { return k }
+    }
+    alloc n := length(k.kids) - 1
+    loop n >= 0 {
+        alloc each := k.kids[n]
+        if each.shown and x >= each.x and y >= each.y and x < each.x + each.w and y < each.y + each.h {
+            return deepest(each, x, y)
+        }
+        n -= 1
+    }
+    return k
+}
+
+# Is k inside `outer`, or the same?
+proc within(k, outer) {
+    loop k != none {
+        if k.id == outer.id { return true }
+        k := k.up
+    }
+    return false
+}
