@@ -148,6 +148,9 @@ say copied
 cd /home/ada/program
 ada /bin/sh -c 'echo "emit \"compiled here: \" + (6 * 7)" > hello.omg
 omg --build hello.omg hello > /dev/null && ./hello' > /check/hello.out
+# and one that she gets from a source of packages
+HOME=/home/ada PATH=/bin:/home/ada/.local/bin ada /bin/sh -c 'omg-pkg source new source home && omg-pkg new --program hi &&
+cd hi && omg-pkg publish ../source && cd .. && omg-pkg source add home source && omg-pkg install hi && hi && omg-pkg installed' > /check/package.out 2>&1
 uname -s > /check/uname.out
 say compiled
 
