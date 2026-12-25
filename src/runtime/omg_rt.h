@@ -1118,6 +1118,31 @@ static inline int64_t omg_shr_i64(int64_t a, int64_t b, int ln) {
  * Every domain, division-by-zero, and i64-range check preserves exact OMG
  * error kinds and line numbers without touching omg_current_line on the hot
  * path. */
+
+/* a % b: the remainder with the sign of b, exact. A zero is 0.0. */
+static double omg_f64_mod(double a, double b) {
+    double r = fmod(a, b);
+    if (r == 0.0) return 0.0;
+    if ((r < 0.0) != (b < 0.0)) r += b;
+    return r;
+}
+
+/* a // b: the largest whole Float not above the true quotient. The
+ * rounded quotient has the same one, unless it is whole itself: then the
+ * true one may be just below, which only the remainder tells. From 2^53
+ * on every Float is whole, and the nearest one is the answer. With
+ * exactly half of b left, the quotient was rounded to the even
+ * neighbour, up if b goes an odd number of times. */
+static double omg_f64_floor_div(double a, double b) {
+    double d = a / b, f = floor(d);
+    if (d != f || fabs(d) >= 9007199254740992.0) return f;
+    double x = fabs(a), y = fabs(b), r = fmod(x, y);
+    if (r == 0.0) return d;
+    int more = r + r > y || (r + r == y && fmod(x, y + y) >= y);
+    if ((a < 0.0) != (b < 0.0)) more = !more;
+    return more ? d - 1.0 : d;
+}
+
 static inline double omg_div_f64(double a, double b, int ln) {
     if (__builtin_expect(b == 0.0, 0)) {
         omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
@@ -1129,14 +1154,14 @@ static inline double omg_fdiv_f64(double a, double b, int ln) {
     if (__builtin_expect(b == 0.0, 0)) {
         omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
     }
-    return floor(a / b);
+    return omg_f64_floor_div(a, b);
 }
 
 static inline double omg_mod_f64(double a, double b, int ln) {
     if (__builtin_expect(b == 0.0, 0)) {
         omg_panic_ln(ln, "ZeroDivisionError", "integer division or modulo by zero");
     }
-    return a - floor(a / b) * b;
+    return omg_f64_mod(a, b);
 }
 
 static inline double omg_sqrt_f64(double x, int ln) {
@@ -1261,7 +1286,7 @@ OMG_NOINLINE static Value omg_floor_div_slow(Value a, Value b) {
     if (omg_is_float(a) || omg_is_float(b)) {
         double ad = omg_as_double(a), bd = omg_as_double(b);
         if (bd == 0.0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
-        return omg_float(floor(ad / bd));
+        return omg_float(omg_f64_floor_div(ad, bd));
     }
     int64_t x = omg_as_int(a), y = omg_as_int(b);
     if (y == 0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
@@ -1284,7 +1309,7 @@ OMG_NOINLINE static Value omg_mod_slow(Value a, Value b) {
         double ad = omg_as_double(a), bd = omg_as_double(b);
         if (bd == 0.0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");
         /* Python-style floor modulo: result has the sign of the divisor. */
-        return omg_float(ad - floor(ad / bd) * bd);
+        return omg_float(omg_f64_mod(ad, bd));
     }
     int64_t x = omg_as_int(a), y = omg_as_int(b);
     if (y == 0) omg_panic("ZeroDivisionError", "integer division or modulo by zero");

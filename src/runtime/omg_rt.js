@@ -482,11 +482,27 @@ function omg_div(a, b) {
     return ad / bd;
 }
 
+// The largest whole Float not above the true quotient. The rounded one
+// has the same, unless it is whole itself: then the true one may be just
+// below, which only the remainder tells. From 2^53 on every Float is
+// whole, and the nearest one is the answer. With exactly half of b left,
+// the quotient was rounded to the even neighbour, up if b goes an odd
+// number of times.
+function _omg_f64_floor_div(a, b) {
+    const d = a / b, f = Math.floor(d);
+    if (d !== f || Math.abs(d) >= 9007199254740992) return f;
+    const x = Math.abs(a), y = Math.abs(b), r = x % y;
+    if (r === 0) return d;
+    let more = r + r > y || (r + r === y && x % (y + y) >= y);
+    if ((a < 0) !== (b < 0)) more = !more;
+    return more ? d - 1 : d;
+}
+
 function omg_floor_div(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
         const ad = omg_as_float(a), bd = omg_as_float(b);
         if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-        return Math.floor(ad / bd);
+        return _omg_f64_floor_div(ad, bd);
     }
     const x = omg_as_int(a), y = omg_as_int(b);
     if (y === 0n) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
@@ -499,7 +515,10 @@ function omg_mod(a, b) {
     if (typeof a === 'number' || typeof b === 'number') {
         const ad = omg_as_float(a), bd = omg_as_float(b);
         if (bd === 0) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
-        return ad - Math.floor(ad / bd) * bd;
+        // The remainder with the sign of the divisor. A zero is 0.0.
+        const r = ad % bd;
+        if (r === 0) return 0;
+        return (r < 0) !== (bd < 0) ? r + bd : r;
     }
     const x = omg_as_int(a), y = omg_as_int(b);
     if (y === 0n) omg_panic('ZeroDivisionError', 'integer division or modulo by zero');
