@@ -542,8 +542,8 @@ osb_programs() {
     osb_seen "Ctrl+D is the end of its input" '^\[TERM\] ? 2 lines$'
 
     # Kernel code, physical memory, a kernel stack, its own code.
-    osb_expect "it cannot read the kernel's code" "ubad read 100000" 'read of 0x100000 (not allowed) in task ubad'
-    osb_expect "or write to it" "ubad write 100000" 'write to 0x100000 (not allowed) in task ubad'
+    osb_expect "it cannot read the kernel's code" "ubad read 400000100000" 'read of 0x400000100000 (not allowed) in task ubad'
+    osb_expect "or write to it" "ubad write 400000100000" 'write to 0x400000100000 (not allowed) in task ubad'
     osb_expect "or read physical memory" "ubad read 400000400000" 'read of 0x400000400000 (not allowed) in task ubad'
     osb_expect "or change physical memory" "ubad write 400000500000" 'write to 0x400000500000 (not allowed) in task ubad'
     osb_expect "or read a kernel stack" "ubad read 40800001f000" 'read of 0x40800001F000 (not allowed) in task ubad'

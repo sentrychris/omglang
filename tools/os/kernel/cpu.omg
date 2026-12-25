@@ -6,15 +6,15 @@
 
 # === Low-Memory Addresses ===================================================
 
-alloc GDT_ADDR         := 0x00028000
-alloc GDTR_ADDR        := 0x00028200
-alloc CPU_OPS          := 0x0002A000      # hand-assembled instructions, read + execute
-alloc TSS_ADDR         := 0x0002B000      # one for each core, TSS_STRIDE apart
+alloc GDT_ADDR         := DIRECT_BASE + 0x28000
+alloc GDTR_ADDR        := DIRECT_BASE + 0x28200
+alloc CPU_OPS          := DIRECT_BASE + 0x2A000      # hand-assembled instructions, read + execute
+alloc TSS_ADDR         := DIRECT_BASE + 0x2B000      # one for each core, TSS_STRIDE apart
 alloc TSS_SIZE         := 104
 alloc TSS_STRIDE       := 128
 alloc TSS_USER_RSP     := 112             # behind it: the user's rsp, for a few instructions
-alloc CPU_ZERO         := 0x0002B800      # 16 bytes that stay zero (see sys_reboot)
-alloc KLOCK            := 0x0002BA00      # the kernel lock: SEL_TSS of the core that has it
+alloc CPU_ZERO         := DIRECT_BASE + 0x2B800      # 16 bytes that stay zero (see sys_reboot)
+alloc KLOCK            := DIRECT_BASE + 0x2BA00      # the kernel lock: SEL_TSS of the core that has it
 
 # === Segment Selectors ======================================================
 #
@@ -146,8 +146,8 @@ proc cpu_ops_init() {
     cpu_asm(OP_STR, "0f00c8 c3")
     cpu_asm(OP_SUM, sum_asm())
     # str ecx; xor eax,eax; lock cmpxchg [KLOCK],ecx; ret
-    alloc p := cpu_asm(OP_KLOCK_TRY, "0f00c9 31c0 f00fb10c25")
-    p := cpu_asm32(p, KLOCK)
+    alloc p := cpu_asm(OP_KLOCK_TRY, "0f00c9 31c0 f00fb10d")
+    p := cpu_asm_to(p, KLOCK, 0)
     cpu_asm(p - CPU_OPS, "c3")
     p := cpu_asm_klock_drop(CPU_OPS + OP_KLOCK_DROP)
     cpu_asm(p - CPU_OPS, "c3")
@@ -159,16 +159,22 @@ proc cpu_ops_init() {
 # The ud2 is for a core that gives back what it does not have. A plain store is
 # enough: x86 makes everything written before it visible first.
 proc cpu_asm_klock_drop(at) {
-    alloc p := cpu_asm(at - CPU_OPS, "0f00c8 3b0425")
-    p := cpu_asm32(p, KLOCK)
-    p := cpu_asm(p - CPU_OPS, "7402 0f0b c70425")
-    p := cpu_asm32(p, KLOCK)
+    alloc p := cpu_asm(at - CPU_OPS, "0f00c8 3b05")
+    p := cpu_asm_to(p, KLOCK, 0)
+    p := cpu_asm(p - CPU_OPS, "7402 0f0b c705")
+    p := cpu_asm_to(p, KLOCK, 4)
     return cpu_asm32(p, 0)
 }
 
 proc cpu_asm32(at, value) {
     __poke32(at, value & 0xFFFFFFFF)
     return at + 4
+}
+
+# How far it is from the instruction that these 4 bytes belong to, and that has `behind`
+# more after them, to `target`: that is how code says where something is.
+proc cpu_asm_to(at, target, behind) {
+    return cpu_asm32(at, target - (at + 4 + behind))
 }
 
 # Whose turn it is to run kernel code with interrupts off (see hal_irq_save).
@@ -344,6 +350,8 @@ proc gdt_init() {
         __poke16(at + 2, tss & 0xFFFF)
         __poke8(at + 4, __lsr(tss, 16) & 0xFF)
         __poke8(at + 5, 0x89)
+        __poke8(at + 7, __lsr(tss, 24) & 0xFF)
+        __poke32(at + 8, __lsr(tss, 32))
         c += 1
     }
     __poke16(GDTR_ADDR, SEL_TSS + CORE_MAX * 16 - 1)
@@ -389,7 +397,7 @@ proc core_self() {
 # The common interrupt code, found by decoding a stub: push 0; push vector;
 # jmp isr_common.
 proc cpu_isr_common() {
-    alloc stub := __peek64(__sym("isr_table") + 32 * 8)
+    alloc stub := isr_stub(32)
     if __peek32(stub) != 0x206A006A or __peek8(stub + 4) != 0xE9 {
         return 0
     }
@@ -414,17 +422,17 @@ proc cpu_isr_init() {
     }
     # cld; push rax, rbx, rcx, rdx, rsi, rdi, rbp, r8-r15
     alloc p := cpu_asm(OP_ISR_COMMON, "fc 50 53 51 52 56 57 55 4150 4151 4152 4153 4154 4155 4156 4157")
-    # mov rbx,rsp; and rsp,-16; sub rsp,8; push rbx; mov eax,isr_dispatch; call rax
-    p := cpu_asm(p - CPU_OPS, "4889e3 4883e4f0 4883ec08 53 b8")
-    p := cpu_asm32(p, isr_dispatch)
+    # mov rbx,rsp; and rsp,-16; sub rsp,8; push rbx; call isr_dispatch
+    p := cpu_asm(p - CPU_OPS, "4889e3 4883e4f0 4883ec08 53 e8")
+    p := cpu_asm_to(p, isr_dispatch, 0)
     # mov rsp,rax; test byte [rsp + IFRAME_RFLAGS + 1],2 (are interrupts on there?)
-    p := cpu_asm(p - CPU_OPS, "ffd0 4889c4 f6842499000000 02")
+    p := cpu_asm(p - CPU_OPS, "4889c4 f6842499000000 02")
     # jz over the next part
     alloc jump := p
     # str eax; cmp eax,[KLOCK]; jne +11; mov dword [KLOCK],0. After most system
     # calls this core does not have it.
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "7400 0f00c8 3b0425"), KLOCK)
-    p := cpu_asm32(cpu_asm(p - CPU_OPS, "750b c70425"), KLOCK)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "7400 0f00c8 3b05"), KLOCK, 0)
+    p := cpu_asm_to(cpu_asm(p - CPU_OPS, "750a c705"), KLOCK, 4)
     p := cpu_asm32(p, 0)
     __poke8(jump + 1, p - jump - 2)
     # pop r15-r8, rbp, rdi, rsi, rdx, rcx, rbx, rax; add rsp,16; iretq
@@ -455,16 +463,16 @@ proc cpu_isr_patch(buf, at, n) {
 
 proc cpu_syscall_stub_init(core) {
     alloc user_rsp := tss_at(core) + TSS_USER_RSP
-    alloc p := cpu_asm(OP_SYSCALL + core * OP_SYSCALL_SIZE, "48892425")
-    p := cpu_asm32(p, user_rsp)                         # mov [user_rsp], rsp
-    p := cpu_asm(p - CPU_OPS, "488b2425")               # mov rsp, [TSS.rsp0]
-    p := cpu_asm32(p, tss_at(core) + 4)
-    p := cpu_asm(p - CPU_OPS, "6a1b ff3425")            # push user ss; push [user_rsp]
-    p := cpu_asm32(p, user_rsp)
+    alloc p := cpu_asm(OP_SYSCALL + core * OP_SYSCALL_SIZE, "488925")
+    p := cpu_asm_to(p, user_rsp, 0)                     # mov [user_rsp], rsp
+    p := cpu_asm(p - CPU_OPS, "488b25")                 # mov rsp, [TSS.rsp0]
+    p := cpu_asm_to(p, tss_at(core) + 4, 0)
+    p := cpu_asm(p - CPU_OPS, "6a1b ff35")              # push user ss; push [user_rsp]
+    p := cpu_asm_to(p, user_rsp, 0)
     p := cpu_asm(p - CPU_OPS, "4153 6a23 51 6a00 68")   # push r11, user cs, rcx, 0
     p := cpu_asm32(p, VEC_SYSCALL)                      # push 0x80
     p := cpu_asm(p - CPU_OPS, "e9")                     # jmp to the common part
-    cpu_asm32(p, CPU_OPS + OP_ISR_COMMON - (p + 4))
+    cpu_asm_to(p, CPU_OPS + OP_ISR_COMMON, 0)
     return 1
 }
 
