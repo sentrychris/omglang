@@ -213,10 +213,43 @@ needs unsigned 64-bit words, which OMG does not have; it works on
 pairs of 32-bit halves.
 
 This is a browser's TLS, written to be read. It has not been reviewed
-by anyone who breaks such things for a living, and its arithmetic
-takes a different time for different numbers, which is a weakness on a
-machine shared with an attacker. See also
+by anyone who breaks such things for a living, and some of it takes a
+time that depends on its secrets. See also
 [what is not there](#what-is-not-there).
+
+### What takes a time that depends on secrets
+
+Whoever can time a computation closely enough, or watch which parts of
+memory it touches, can learn something about the numbers in it. The
+browser has few secrets to learn. It never signs anything and has no
+key of its own that lasts: the secret of each key agreement is made for
+one connection, used for two multiplications and dropped, so there is
+no second connection to compare the first with. Checking certificates
+and signatures works on public numbers only.
+
+| Part | Its secret | Does its time depend on it? |
+| ---- | ---------- | --------------------------- |
+| Key agreement on P-256 and P-384 | the connection's key | **Yes.** One doubling for each bit from the highest that is set, and one addition for each bit that is 1. A P-256 key with one bit set takes 3.7 ms, with nearly all set 9.0 ms, half as long a key 2.1 ms. Twelve random keys lay 6.5% apart (P-384: 6.8%). Used only when a server asks for these curves. |
+| Key agreement on X25519 | the connection's key | **A little.** The same steps for every key, but an `if` for each bit decides whether two numbers change places, and an `if` after each addition and subtraction whether the result has to be corrected. Keys chosen to differ as much as possible were 1.2% apart; no difference was seen among twelve random ones. |
+| AES | the connection's keys and the data | **Not the number of steps, but the memory touched.** Each byte of the state picks an entry of a 256-entry table. A program on the same machine that can watch the processor's cache could work out the key. |
+| The hash of AES-GCM | the hash key and the data | As AES, with a table of 16 entries. |
+| ChaCha20 | the connection's keys | No. It only adds, turns and XORs words. |
+| Poly1305 | the record's one-time key | One `if` at the very end, whether to subtract the modulus once more. |
+| SHA-2, HMAC, HKDF | the keys derived from the shared secret | No, only on how long the input is. |
+| Comparing a record's tag | the right tag | No. All 16 bytes are always compared. |
+| Comparing the server's `Finished` | the right value | Yes, `!=` may stop at the first byte that differs. A wrong one ends the connection, so there is one guess for each key. |
+| Taking the padding off a TLS 1.3 record | how long the padding is | Yes, it is counted byte by byte. |
+
+X25519 and ChaCha20-Poly1305 come out best, and they are what the
+browser asks for first. A server may choose otherwise, and many choose
+AES.
+
+The times are from `tests/browser/timing.omg`, which prints them for the
+machine it runs on: a Linux x86-64 build, each secret timed seven times
+in turn with the others, the quickest counted. It sees about 1%. The
+effects of the cache were not measured; that they are there follows from
+the tables. Nor was a build through a C compiler (macOS), which is free
+to turn any of this into something else.
 
 ## HTML
 
@@ -627,7 +660,8 @@ is under [What has been run](#what-has-been-run).
   Pictures are fetched one at a time over one connection.
 - **In TLS**: no check of whether a certificate has been revoked, no
   name constraints, no session resumption, no client certificates, and
-  arithmetic that is not constant-time.
+  arithmetic whose time
+  [depends on its secrets](#what-takes-a-time-that-depends-on-secrets).
   A certificate's extension that is marked critical and not known here
   is passed over, where the standard says to refuse the certificate.
   IPv6 addresses are not understood.

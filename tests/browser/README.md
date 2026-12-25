@@ -41,6 +41,9 @@ omg --build tests/browser/wycheproof.omg wycheproof
 A failure names the file and the question's number (`tcId`), under
 which the `.json` file says what the question is about.
 
+`timing.omg` is not a test. It prints how far the time of each sum
+depends on its secrets, the figures `docs/11-browser.md` quotes.
+
 The layout and painting pages hold no text, because which fonts a
 machine has decides how wide text is. For the same reason the pages
 with scripts ask only for the sizes of boxes whose sizes CSS gives.
