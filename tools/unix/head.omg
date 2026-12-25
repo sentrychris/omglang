@@ -1,82 +1,194 @@
 ;;;omg
 
-import "../lib/lib.omg" as lib
-
-# head — print the first N lines of each file (default 10).  When given
-# more than one file, separates each with a banner header line.
+# head: the beginning of files.
 #
-# Usage:  omg tools/head.omg [-n N] <file> [file...]
-#         cat file | omg tools/head.omg                   # bare → reads stdin
-#         cat file | omg tools/head.omg [-n N] -          # `-` → reads stdin
+# It reads no more than it has to, so it can stand at the end of something
+# that never stops, as in `yes | head`.
 
-alloc count := 10
-alloc start := 1
+import "lib/cmd.omg" as cmd
 
-if length(args) >= 3 and args[1] == "-n" {
-    alloc parsed := lib.parse_int(args[2])
-    if parsed < 0 {
-        panic(f"head: invalid line count: {args[2]}")
+cmd.st.usage := "[-NUMBER] [-n [-]LINES] [-c [-]BYTES] [-qvz] [FILE...]"
+
+alloc LONG := {"lines": "n", "bytes": "c", "quiet": "q", "silent": "q", "verbose": "v", "zero-terminated": "z"}
+
+# "-5" as the first argument is "-n 5", and "-5c" and the like are known too.
+proc modern(words) {
+    if length(words) == 0 { return words }
+    alloc word := words[0]
+    if length(word) < 2 or word[0] != "-" or word[1] < "0" or word[1] > "9" { return words }
+    alloc at := 1
+    loop at < length(word) and word[at] >= "0" and word[at] <= "9" { at += 1 }
+    alloc number := word[1:at]
+    alloc out := []
+    alloc unit := "-n"
+    for c in word[at:] {
+        if c == "c" {
+            unit := "-c"
+        } elif c == "b" or c == "k" or c == "m" {
+            unit := "-c"
+            if number[length(number) - 1] > "9" { cmd.bad_usage(f"unknown option -{word}") }
+            number := number + {b: "b", k: "K", m: "M"}[c]
+        } elif c == "l" {
+            unit := "-n"
+        } elif c == "q" or c == "v" or c == "z" {
+            append(out, "-" + c)
+        } else {
+            cmd.bad_usage(f"unknown option -{c}")
+        }
     }
-    count := parsed
-    start := 3
+    return [unit, number, *out, *words[1:]]
 }
 
-alloc inputs := args[start:]
-if length(inputs) == 0 {
-    inputs := ["-"]
-}
-
-# Standard input up to the end of line `count`, and not much further:
-# whoever writes it may never stop, as in `yes | head`.
-proc start_of_input(count) {
-    alloc h := none
-    try {
-        h := file_open("/dev/stdin", "rb")
-    } except { }
-    if h == none {
-        # Windows has no such file. Line by line does too, but loses the
-        # carriage returns.
-        alloc lines := []
-        loop length(lines) < count {
-            alloc line := stdin_readline()
-            if line == false {
-                break
+# Writes the first `n` lines, or bytes.
+proc first(h, n, bytes, sign) {
+    loop n > 0 {
+        alloc b := cmd.piece(h)
+        alloc size := length(b)
+        if size == 0 { break }
+        if bytes {
+            cmd.put(size > n ? b[:n] : b)
+            cmd.unread(h, size - n)
+            n -= size
+        } else {
+            alloc end := size
+            for i, c in b {
+                if c == sign {
+                    n -= 1
+                    if n == 0 {
+                        end := i + 1
+                        break
+                    }
+                }
             }
-            append(lines, line + "\n")
+            cmd.put(end == size ? b : b[:end])
+            cmd.unread(h, size - end)
         }
-        return list_join(lines, "")
+        cmd.flush()
     }
-    alloc text := to_bytes([])
-    alloc lines := 0
-    loop lines < count {
-        alloc bytes := file_read(h, 4096)
-        if length(bytes) == 0 {
-            break
-        }
-        for b in bytes {
-            append(text, b)
-            lines += b == 10 ? 1 : 0
-        }
-    }
-    file_close(h)
-    return bytes_to_string(text)
 }
 
-alloc multi := length(inputs) > 1
-for i, path in inputs {
-    if multi {
-        if i > 0 {
-            emit ""
+# Writes all but the last `n` bytes.
+proc without_bytes(h, n) {
+    alloc held := []
+    alloc size := 0
+    loop true {
+        alloc b := cmd.piece(h)
+        if length(b) == 0 { break }
+        append(held, b)
+        size += length(b)
+        if size - length(held[0]) >= n {
+            alloc out := []
+            alloc kept := 0
+            for part in held {
+                if size - length(part) >= n {
+                    size -= length(part)
+                    append(out, part)
+                    kept += 1
+                } else {
+                    break
+                }
+            }
+            held := held[kept:]
+            for part in out { cmd.put(part) }
         }
-        emit f"==> {path} <=="
     }
-    alloc text := path == "-" ? start_of_input(count) : read_file(path)
-    if text == false {
-        emit f"{path}: cannot read"
-    } else {
-        alloc lines := lib.split_lines(text)
-        for line in lines[:count] {
-            emit line
+    alloc left := size - n
+    for part in held {
+        if left > 0 { cmd.put(length(part) > left ? part[:left] : part) }
+        left -= length(part)
+    }
+    cmd.unread(h, size < n ? size : n)
+}
+
+# Writes all but the last `n` lines. What is held back is a list of pieces,
+# with how many lines end in each.
+proc without_lines(h, n, sign) {
+    alloc held := []
+    alloc ends := []
+    alloc total := 0
+    alloc last := sign
+    loop true {
+        alloc b := cmd.piece(h)
+        if length(b) == 0 { break }
+        alloc count := 0
+        for c in b { if c == sign { count += 1 } }
+        last := b[length(b) - 1]
+        append(held, b)
+        append(ends, count)
+        total += count
+        alloc gone := 0
+        loop gone < length(held) and total - ends[gone] > n {
+            total -= ends[gone]
+            cmd.put(held[gone])
+            gone += 1
         }
+        if gone > 0 {
+            held := held[gone:]
+            ends := ends[gone:]
+        }
+    }
+    # A last line without its end is a line.
+    if last != sign { total += 1 }
+    alloc left := total - n
+    alloc back := 0
+    for part in held {
+        if left <= 0 {
+            back += length(part)
+            continue
+        }
+        alloc end := length(part)
+        for i, c in part {
+            if c == sign {
+                left -= 1
+                if left == 0 {
+                    end := i + 1
+                    break
+                }
+            }
+        }
+        cmd.put(part[:end])
+        back += length(part) - end
+    }
+    cmd.unread(h, back)
+}
+
+proc main() {
+    alloc o := cmd.parse(modern(args[1:]), "n:c:qvz", LONG)
+    alloc bytes := false
+    alloc text := "10"
+    for [letter, value] in o.given {
+        if letter in "nc" {
+            bytes := letter == "c"
+            text := value
+        }
+    }
+    alloc but := length(text) > 0 and text[0] == "-"
+    alloc n := cmd.size(but ? text[1:] : text, bytes ? "number of bytes" : "number of lines")
+    alloc sign := o.z > 0 ? 0 : 10
+    alloc files := length(o.rest) > 0 ? o.rest : ["-"]
+    alloc titles := length(files) > 1
+    for [letter, _] in o.given { if letter == "v" or letter == "q" { titles := letter == "v" } }
+    alloc begun := false
+    for file in files {
+        alloc h := cmd.open(file)
+        if h == none { continue }
+        if titles {
+            cmd.line((begun ? "\n" : "") + f"==> {file == "-" ? "standard input" : file} <==")
+            begun := true
+        }
+        try {
+            if not but {
+                first(h, n, bytes, sign)
+            } elif bytes {
+                without_bytes(h, n)
+            } else {
+                without_lines(h, n, sign)
+            }
+        } except e {
+            cmd.complain(f"{file}: {cmd.why(e)}")
+        }
+        cmd.close(h)
     }
 }
+
+cmd.run("head", main)

@@ -1,57 +1,187 @@
 ;;;omg
 
-# wc — count lines, words, and characters in each input file.
-# Output columns match `wc -l -w -m`.
-#
-# Usage:  omg tools/wc.omg <file> [file...]
-#         cat file | omg tools/wc.omg            # bare → reads stdin
-#         cat file | omg tools/wc.omg -          # `-` → reads stdin
-#         omg tools/wc.omg a.txt - b.txt         # mix files and stdin
+# wc: how many lines, words, characters and bytes are in files, and how
+# long the longest line is.
 
-proc count(text) {
+import "lib/cmd.omg" as cmd
+import "../lib/width.omg" as width
+
+cmd.st.usage := "[-clmLw] [--total=WHEN] [--files0-from=FILE | FILE...]"
+
+alloc LONG := {"bytes": "c", "chars": "m", "lines": "l", "words": "w", "max-line-length": "L", "total": "T", "files0-from": "F"}
+
+# Blanks outside ASCII, with the ones where a line must not be broken.
+proc wide_blank(c) {
+    return c == 0xA0 or c == 0x1680 or (c >= 0x2000 and c <= 0x200A) or c == 0x202F or c == 0x205F or c == 0x2060 or c == 0x3000
+}
+
+# Of a byte that begins a character: how many follow it, and the smallest
+# number that needs so many. Others count as none, as in the C library.
+proc follow(c) {
+    if c < 0xC2 { return -1 }
+    return c < 0xE0 ? 1 : c < 0xF0 ? 2 : c < 0xF5 ? 3 : -1
+}
+
+# May byte `c` come right after `first`? Longer forms of small numbers,
+# halves of pairs, and what is above 0x10FFFF are no characters.
+proc second(first, c) {
+    if c < 0x80 or c > 0xBF { return false }
+    if first == 0xE0 { return c >= 0xA0 }
+    if first == 0xED { return c < 0xA0 }
+    if first == 0xF0 { return c >= 0x90 }
+    if first == 0xF4 { return c < 0x90 }
+    return true
+}
+
+# [lines, words, characters, bytes, longest line]
+proc count(h, o) {
     alloc lines := 0
     alloc words := 0
-    alloc in_word := false
-    for c in text {
-        if c == "\n" {
-            lines += 1
+    alloc chars := 0
+    alloc bytes := 0
+    alloc longest := 0
+    alloc simple := o.w + o.m + o.L == 0
+    alloc word := false
+    alloc column := 0
+    alloc held := to_bytes([])          # a character that is not complete
+    loop true {
+        alloc b := cmd.piece(h)
+        alloc n := length(b)
+        bytes += n
+        if simple {
+            if n == 0 { break }
+            if o.l > 0 { for c in b { if c == 10 { lines += 1 } } }
+            continue
         }
-        if c == " " or c == "\t" or c == "\n" {
-            in_word := false
-        } elif not in_word {
-            words += 1
-            in_word := true
+        alloc ending := n == 0
+        if length(held) > 0 {
+            b := cmd.join([held, b])
+            n := length(b)
+            held := to_bytes([])
         }
+        alloc at := 0
+        loop at < n {
+            alloc c := b[at]
+            if c < 128 {
+                at += 1
+                chars += 1
+                if c > 32 {
+                    if c < 127 {
+                        word := true
+                        column += 1
+                    }
+                } elif c == 32 or (c >= 9 and c <= 13) {
+                    if word {
+                        words += 1
+                        word := false
+                    }
+                    if c == 32 {
+                        column += 1
+                    } elif c == 9 {
+                        column += 8 - column % 8
+                    } elif c != 11 {
+                        if c == 10 { lines += 1 }
+                        if column > longest { longest := column }
+                        column := 0
+                    }
+                }
+                continue
+            }
+            alloc more := follow(c)
+            if more < 0 or (at + 1 < n and not second(c, b[at + 1])) {
+                at += 1
+                continue
+            }
+            alloc value := c & (0x3F >> more)
+            alloc k := 1
+            loop k <= more and at + k < n and b[at + k] >= 0x80 and b[at + k] < 0xC0 {
+                value := value << 6 | b[at + k] & 0x3F
+                k += 1
+            }
+            if k <= more {
+                if at + k == n and not ending {
+                    held := b[at:]
+                    break
+                }
+                at += 1
+                continue
+            }
+            at += k
+            chars += 1
+            if wide_blank(value) {
+                column += width.of(value)
+                if word {
+                    words += 1
+                    word := false
+                }
+            } elif value >= 0xA0 and value != 0x2028 and value != 0x2029 {
+                column += width.of(value)
+                word := true
+            }
+        }
+        if ending { break }
     }
-    return [lines, words, length(text)]
+    if word { words += 1 }
+    if column > longest { longest := column }
+    return [lines, words, chars, bytes, longest]
 }
 
-# No file args → behave like `wc` with no arguments: read stdin.
-alloc inputs := args[1:]
-if length(inputs) == 0 {
-    inputs := ["-"]
+proc main() {
+    alloc o := cmd.options("clmLw|T:F:", LONG)
+    if o.T != none and o.T not in ["auto", "always", "only", "never"] { cmd.bad_usage(f"--total cannot be {o.T}") }
+    if o.l + o.w + o.m + o.c + o.L == 0 {
+        o.l := 1
+        o.w := 1
+        o.c := 1
+    }
+    alloc columns := []
+    for i, letter in ["l", "w", "m", "c", "L"] { if o[letter] > 0 { append(columns, i) } }
+    alloc files := cmd.files_of(o.rest, o.F, ["-"])
+    alloc only := o.T == "only"
+
+    # As wide as the number of bytes in all files could get. Names that come
+    # through a pipe are not known in time, for GNU's.
+    alloc listed := o.F == none or (file_info(o.F == "-" ? "/dev/fd/0" : o.F, true) ?? {kind: ""}).kind == "file"
+    alloc room := 1
+    if listed and not only and (length(files) > 1 or length(columns) > 1) {
+        alloc least := 1
+        alloc size := 0
+        for i, file in files {
+            alloc about := none
+            try { about := file_info(file == "-" ? "/dev/fd/0" : file, true) } except e { }
+            if about == none {
+                if i == 0 and file != "-" { size := 0 }
+                continue
+            }
+            if about.kind == "file" { size += about.size } else { least := 7 }
+        }
+        room := length(f"{size}")
+        if room < least { room := least }
+    }
+    alloc total := [0, 0, 0, 0, 0]
+    proc show(numbers, name) {
+        alloc parts := [cmd.pad_left(f"{numbers[i]}", room) for i in columns]
+        if name != "" { append(parts, name) }
+        cmd.line(list_join(parts, " "))
+    }
+    for file in files {
+        alloc numbers := [0, 0, 0, 0, 0]
+        alloc h := cmd.open(file)
+        if h == none {
+            if not is_dir(file) { continue }
+        } else {
+            try { numbers := count(h, o) } except e { cmd.complain(f"{file}: {cmd.why(e)}") }
+            cmd.close(h)
+        }
+        if not only { show(numbers, length(o.rest) > 0 or o.F != none ? file : "") }
+        for i in 0..4 { total[i] += numbers[i] }
+        if numbers[4] > total[4] { total[4] := numbers[4] }
+    }
+    if only {
+        show(total, "")
+    } elif o.T == "always" or (length(files) > 1 and o.T != "never") {
+        show(total, "total")
+    }
 }
 
-alloc total_l := 0
-alloc total_w := 0
-alloc total_c := 0
-for path in inputs {
-    alloc text := false
-    if path == "-" {
-        text := stdin_read()
-    } else {
-        text := read_file(path)
-    }
-    if text == false {
-        emit f"{path}: cannot read"
-    } else {
-        alloc r := count(text)
-        emit f"{r[0]}\t{r[1]}\t{r[2]}\t{path}"
-        total_l += r[0]
-        total_w += r[1]
-        total_c += r[2]
-    }
-}
-if length(inputs) > 1 {
-    emit f"{total_l}\t{total_w}\t{total_c}\ttotal"
-}
+cmd.run("wc", main)
