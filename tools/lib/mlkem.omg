@@ -1,0 +1,347 @@
+;;;omg
+
+# tools/lib/mlkem.omg: ML-KEM-768 (FIPS 203)
+#
+# Two agree on a secret, and as far as anybody knows a quantum computer cannot find it
+# out later. One makes a pair of keys and sends the public one, the other gives back
+# a secret in a box that only the first can open:
+#
+#     alloc k := mlkem.pair()                     # {public, private}
+#     alloc b := mlkem.wrap(k.public)             # {secret, box}, or none for a bad key
+#     mlkem.open(k.private, b.box)                # the same 32 bytes
+#
+# A box that somebody has changed opens too, with bytes that nobody can guess, as the
+# standard wants it: so whoever sends boxes learns nothing from what happens.
+#
+# As this is young, it is used together with X25519: who breaks one of them has
+# nothing yet.
+#
+# What works on a secret takes the same steps whatever the secret is: there is no
+# division, no `if` and no place in a list that depends on it. That is so in this
+# source; nobody has measured it in the finished machine code, and nobody outside of
+# this project has reviewed it. `sampled` hurries, as all that it sees is public.
+
+import "sha3.omg" as sha3
+
+alloc PUBLIC := 1184
+alloc PRIVATE := 2400
+alloc BOX := 1088
+
+alloc Q := 3329
+alloc K := 3
+alloc MOST := 3329 << 20        # added before a remainder is taken, so that it is not below 0
+alloc PER := 330282856          # 2^40 / Q
+
+# The remainder of x modulo Q, for -2^31 < x < 2^31.
+proc rest(x) {
+    x += MOST
+    alloc r := x - (x * PER >> 40) * Q - Q
+    return r + (r >> 63 & Q)
+}
+
+# 17 is a 256th root of 1. Its powers in the order in which `ahead` needs them, and
+# those for `times`.
+alloc ROOTS := list_repeat(0, 128)
+alloc TWICE := list_repeat(0, 128)
+
+proc _power(n) {
+    alloc r := 1
+    loop n > 0 {
+        r := r * 17 % Q
+        n -= 1
+    }
+    return r
+}
+proc _turned(i) {
+    alloc r := 0
+    alloc bit := 0
+    loop bit < 7 {
+        r := r << 1 | i >> bit & 1
+        bit += 1
+    }
+    return r
+}
+alloc fill_ := 0
+loop fill_ < 128 {
+    ROOTS[fill_] := _power(_turned(fill_))
+    TWICE[fill_] := _power(2 * _turned(fill_) + 1)
+    fill_ += 1
+}
+
+# --- polynomials: 256 numbers modulo Q --------------------------------------------------
+
+# The transform that makes a product cheap, in place.
+proc ahead(f) {
+    alloc i := 1
+    alloc size := 128
+    loop size >= 2 {
+        alloc start := 0
+        loop start < 256 {
+            alloc z := ROOTS[i]
+            i += 1
+            alloc j := start
+            alloc end := start + size
+            loop j < end {
+                alloc x := f[j]
+                alloc y := rest(z * f[j + size])
+                f[j + size] := x - y
+                f[j] := x + y
+                j += 1
+            }
+            start := end + size
+        }
+        size >>= 1
+    }
+    return settle(f)
+}
+
+proc back(f) {
+    alloc i := 127
+    alloc size := 2
+    loop size <= 128 {
+        alloc start := 0
+        loop start < 256 {
+            alloc z := ROOTS[i]
+            i -= 1
+            alloc j := start
+            alloc end := start + size
+            loop j < end {
+                alloc x := f[j]
+                alloc y := f[j + size]
+                f[j] := rest(x + y)
+                f[j + size] := rest(z * (y - x))
+                j += 1
+            }
+            start := end + size
+        }
+        size <<= 1
+    }
+    i := 0
+    loop i < 256 {
+        # 3303 * 128 = 1
+        f[i] := rest(f[i] * 3303)
+        i += 1
+    }
+    return f
+}
+
+proc settle(f) {
+    alloc i := 0
+    loop i < 256 {
+        f[i] := rest(f[i])
+        i += 1
+    }
+    return f
+}
+
+proc plus(f, g) {
+    alloc i := 0
+    loop i < 256 {
+        f[i] := rest(f[i] + g[i])
+        i += 1
+    }
+    return f
+}
+
+# The sum of the products of two rows of three, all transformed.
+proc row(a, b) {
+    alloc out := list_repeat(0, 256)
+    alloc n := 0
+    loop n < K {
+        alloc f := a[n]
+        alloc g := b[n]
+        alloc i := 0
+        loop i < 128 {
+            alloc f0 := f[2 * i]
+            alloc f1 := f[2 * i + 1]
+            alloc g0 := g[2 * i]
+            alloc g1 := g[2 * i + 1]
+            out[2 * i] := out[2 * i] + f0 * g0 + rest(f1 * g1) * TWICE[i]
+            out[2 * i + 1] := out[2 * i + 1] + f0 * g1 + f1 * g0
+            i += 1
+        }
+        n += 1
+    }
+    return settle(out)
+}
+
+# --- where the numbers come from --------------------------------------------------------
+
+# Evenly spread ones out of public bytes.
+proc sampled(seed) {
+    alloc s := sha3.Shake(168, seed)
+    alloc out := []
+    loop true {
+        alloc b := s.block()
+        alloc i := 0
+        loop i < 168 {
+            alloc x := b[i] | (b[i + 1] & 15) << 8
+            alloc y := b[i + 1] >> 4 | b[i + 2] << 4
+            if x < Q { append(out, x) }
+            if y < Q and length(out) < 256 { append(out, y) }
+            if length(out) == 256 { return out }
+            i += 3
+        }
+    }
+}
+
+# Small ones, from -2 to 2, out of secret bytes.
+proc small(seed, n) {
+    alloc b := sha3.shake256(seed + to_bytes([n]), 128)
+    alloc out := list_repeat(0, 256)
+    alloc i := 0
+    loop i < 128 {
+        alloc x := b[i]
+        # how many of each two bits are 1
+        alloc t := (x & 0x55) + (x >> 1 & 0x55)
+        out[2 * i] := rest((t & 3) - (t >> 2 & 3))
+        out[2 * i + 1] := rest((t >> 4 & 3) - (t >> 6))
+        i += 1
+    }
+    return out
+}
+
+# The nine public polynomials, by rows or by columns.
+proc matrix(rho, columns) {
+    alloc out := []
+    alloc i := 0
+    loop i < K {
+        alloc line := []
+        alloc j := 0
+        loop j < K {
+            append(line, sampled(rho + to_bytes(columns ? [i, j] : [j, i])))
+            j += 1
+        }
+        append(out, line)
+        i += 1
+    }
+    return out
+}
+
+# --- as bytes ---------------------------------------------------------------------------
+
+# 256 numbers of `d` bits each.
+proc packed(f, d) {
+    alloc out := bytes_repeat(0, 32 * d)
+    alloc have := 0
+    alloc bits := 0
+    alloc p := 0
+    alloc i := 0
+    loop i < 256 {
+        have := have | f[i] << bits
+        bits += d
+        loop bits >= 8 {
+            out[p] := have & 255
+            p += 1
+            have >>= 8
+            bits -= 8
+        }
+        i += 1
+    }
+    return out
+}
+
+proc unpacked(b, from, d) {
+    alloc out := list_repeat(0, 256)
+    alloc mask := (1 << d) - 1
+    alloc have := 0
+    alloc bits := 0
+    alloc i := 0
+    loop i < 256 {
+        loop bits < d {
+            have := have | b[from] << bits
+            from += 1
+            bits += 8
+        }
+        out[i] := have & mask
+        have >>= d
+        bits -= d
+        i += 1
+    }
+    return out
+}
+
+# Only the top `d` bits of each number, rounded, and back. A division would take longer
+# for some numbers than for others.
+proc rougher(f, d) {
+    alloc mask := (1 << d) - 1
+    return [((x << d) + 1664) * (PER + 1) >> 40 & mask for x in f]
+}
+proc finer(f, d) {
+    alloc half := 1 << d - 1
+    return [x * Q + half >> d for x in f]
+}
+
+# --- the keys and the box ---------------------------------------------------------------
+
+proc pair() { return pair_of(random_bytes(32), random_bytes(32)) }
+
+# The pair that belongs to two times 32 random bytes.
+proc pair_of(d, z) {
+    alloc g := sha3.sha3_512(d + to_bytes([K]))
+    alloc rho := g[:32]
+    alloc sigma := g[32:]
+    alloc a := matrix(rho, false)
+    alloc s := [ahead(small(sigma, n)) for n in [0, 1, 2]]
+    alloc t := [plus(row(a[n], s), ahead(small(sigma, K + n))) for n in [0, 1, 2]]
+    alloc public := packed(t[0], 12) + packed(t[1], 12) + packed(t[2], 12) + rho
+    return {public: public, private: packed(s[0], 12) + packed(s[1], 12) + packed(s[2], 12) + public + sha3.sha3_256(public) + z}
+}
+
+proc wrap(public) { return wrap_with(public, random_bytes(32)) }
+
+# With these 32 random bytes; none when `public` is no key.
+proc wrap_with(public, m) {
+    if length(public) != PUBLIC { return none }
+    for at in [0, 384, 768] { for x in unpacked(public, at, 12) { if x >= Q { return none } } }
+    alloc g := sha3.sha3_512(m + sha3.sha3_256(public))
+    return {secret: g[:32], box: _box(public, m, g[32:])}
+}
+
+proc _box(public, m, r) {
+    alloc t := [unpacked(public, at, 12) for at in [0, 384, 768]]
+    alloc a := matrix(public[1152:], true)
+    alloc y := [ahead(small(r, n)) for n in [0, 1, 2]]
+    alloc out := to_bytes([])
+    alloc n := 0
+    loop n < K {
+        out := out + packed(rougher(plus(back(row(a[n], y)), small(r, K + n)), 10), 10)
+        n += 1
+    }
+    alloc v := plus(plus(back(row(t, y)), small(r, 2 * K)), finer(unpacked(m, 0, 1), 1))
+    return out + packed(rougher(v, 4), 4)
+}
+
+# The secret in a box, or none when it is no box at all.
+proc open(private, box) {
+    if length(private) != PRIVATE or length(box) != BOX { return none }
+    alloc s := [unpacked(private, at, 12) for at in [0, 384, 768]]
+    alloc u := [ahead(finer(unpacked(box, at, 10), 10)) for at in [0, 320, 640]]
+    alloc v := finer(unpacked(box, 960, 4), 4)
+    alloc w := back(row(s, u))
+    alloc i := 0
+    loop i < 256 {
+        w[i] := rest(v[i] - w[i])
+        i += 1
+    }
+    alloc m := packed(rougher(w, 1), 1)
+    alloc public := private[1152:2336]
+    alloc g := sha3.sha3_512(m + private[2336:2368])
+    alloc other := sha3.shake256(private[2368:] + box, 32)
+    alloc again := _box(public, m, g[32:])
+    alloc differs := 0
+    i := 0
+    loop i < BOX {
+        differs := differs | box[i] ^ again[i]
+        i += 1
+    }
+    # all bits are 1 when it is another box
+    alloc mask := -differs >> 63 & 255
+    alloc out := bytes_repeat(0, 32)
+    i := 0
+    loop i < 32 {
+        out[i] := g[i] ^ (g[i] ^ other[i]) & mask
+        i += 1
+    }
+    return out
+}
