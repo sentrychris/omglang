@@ -60,12 +60,15 @@ them the JavaScript engine.
 | `--console` | Print what scripts write with `console.log` and its relatives on the terminal, and the errors nothing caught. |
 | `--dump` | Load the page, print it as HTML the way its scripts left it, and leave. Alone or with `--screenshot`. |
 | `--wait MS` | With `--screenshot` or `--dump`: how long timers and requests of scripts may go on before the picture is taken, 3000 when not given. The browser leaves sooner when nothing is waiting. |
+| `--private` | Keep nothing of this run, and use nothing of earlier ones. "Private" stands beside the address then. |
+| `--profile DIR` | Remember things in this folder instead of the [usual one](#what-it-remembers). With `--screenshot` and `--dump` nothing is remembered without this. |
 | `--verbose` | Say on the terminal how long each step took. |
 | `--collect-always` | For testing: free the objects scripts no longer reach at every chance, not when enough have gathered. |
 
 | Key | What it does |
 | --- | ------------ |
-| Ctrl+L | Put the cursor in the address bar. Enter goes there. |
+| Ctrl+L | Put the cursor in the address bar. Enter goes there. Pages you have been to that fit what you type are listed below it; Down and Up choose one, and so does a click. |
+| Ctrl+H | The history: where you have been. |
 | Alt+Left, Backspace | Back. |
 | Alt+Right | Forward. |
 | F5, Ctrl+R | Load the page again. |
@@ -78,12 +81,51 @@ them the JavaScript engine.
 A click on a link follows it, and the status line at the bottom shows
 where a link leads while the pointer is over it. Text fields, password
 fields, text areas, check boxes, radio buttons, drop-down lists and
-buttons work, and a form is sent with GET or POST as it asks. Cookies
-are kept while the browser runs and forgotten when it closes.
+buttons work, and a form is sent with GET or POST as it asks.
 
 When something goes wrong (no such host, a certificate that cannot be
 trusted, a page that never answers) the browser shows a page saying
 what happened, in words, and stays usable.
+
+## What it remembers
+
+When it is started again, the browser still has
+
+- the cookies that say for how long they are meant, so whoever was
+  logged in still is. Those that do not say it end with the browser;
+- which servers have said that they are only to be asked over HTTPS
+  (`Strict-Transport-Security`). Nobody on the way can then answer in
+  their place, in a café for example;
+- what sites have put into `localStorage`, up to 5 MiB for each origin
+  about 50 MiB for all names of one owner, and 500 MiB in all. What
+  nobody has come back to for 400 days goes, and where there is too much
+  what was not used for longest;
+- where you have been in the last 90 days, 5,000 pages at most, and 1,000
+  of one owner. Of the addresses that a page goes to by itself only the
+  last is there. Ctrl+H shows it. A single page can be forgotten there, and so can everything.
+  That covers all of this list, in other running browsers too, and
+  nothing of it is left in the files. A single page is out of the files
+  some minutes later, or with the next start. A drive may keep blocks
+  that no file has any more; only an encrypted disk helps against that.
+
+All of it is in one folder: `$XDG_DATA_HOME/omg/browser`, which is
+`~/.local/share/omg/browser` when that is not set, and
+`%LOCALAPPDATA%\omg\browser` on Windows. Only its owner can look into it.
+What is in the files is not encrypted: a program that runs as the same
+user can read them, and with the cookies be logged in as you are.
+
+Several browsers can run at the same time and share it. A login in one is
+one in the others a second later. What a site stores in `localStorage`
+the others see with the next page that they load. A crash of the browser
+costs what was new in the last second (more where a page stores
+megabytes again and again: they are written at 100 KB a second), and a power cut what the system had
+not yet written to the disk, on Linux up to half a minute. What was there
+before is not harmed by either.
+How that works is at the top of `tools/lib/keep.omg`.
+
+`--private` starts a browser that has none of it and leaves nothing.
+Pages from the web cannot open the browser's own pages, so none of them
+can have you forget everything.
 
 ## The parts
 
@@ -93,11 +135,14 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 2,670 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
+| `browser.omg` | 2,970 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
 | `url.omg` | 610 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
-| `net.omg`, `io.omg` | 1,010 | The HTTP/1.1 client; `file:` and `data:` addresses. |
+| `net.omg`, `io.omg` | 1,050 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
-| `cookies.omg` | 380 | Cookies: which are taken, and which go to whom. |
+| `csp.omg` | 420 | The rules that a page brings itself, and checksums. |
+| `cookies.omg` | 450 | Cookies: which are taken, and which go to whom. |
+| `https.omg` | 150 | Which servers are only asked over HTTPS. |
+| `profile.omg`, `../lib/keep.omg` | 1,000 | What is still known in the next run; the files for that. |
 | `names.omg`, `suffixes.omg` | 1,820 | Who owns the name of a server; the list for that (generated by `mksuffixes.omg`). |
 | `tls.omg` | 900 | TLS 1.3 and 1.2, the client's side. |
 | `sha.omg` | 380 | SHA-256, SHA-384, SHA-512, HMAC, HKDF; SHA-1 for names only. |
@@ -113,7 +158,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
 | `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,400 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
-| `dom.omg` | 7,500 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 7,740 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
 | `util.omg`, `../lib/utf8.omg` | 410 | Helpers for strings and bytes. |
 
@@ -152,8 +197,7 @@ more headers are put into what it returns.
 - Cookies as RFC 6265bis has them: `Domain`, `Path`, `Secure`,
   `HttpOnly`, `SameSite`, `Max-Age`, `Expires`, and the names that begin
   with `__Secure-` and `__Host-`. At most 180 for each owner of a name
-  and 3,000 in all, none for longer than 400 days or than the browser
-  runs.
+  and 3,000 in all, none for longer than 400 days.
 - Through a proxy when asked: plain requests are handed to it, HTTPS
   goes through a `CONNECT` tunnel.
 - `file:` reads from the disk and turns a directory into a page listing
@@ -175,6 +219,7 @@ looked at again for every redirect.
 | The address bar | `history.pushState` and `replaceState` can change the path, the query and the fragment, never the origin. |
 | Where one comes from | Another origin hears only the origin of the page, and a server without HTTPS nothing about a page that had it. A page can ask for less or more with `Referrer-Policy`, `<meta name="referrer">`, `referrerpolicy` and `rel="noreferrer"`. |
 | Cookies | Those of another site go along only if they say `SameSite=None; Secure`, or when the user follows a link there. A page cannot set one for a name that others share, such as `co.uk` or `github.io`. |
+| HTTPS only | A server that has asked for it with `Strict-Transport-Security` is asked over HTTPS, whatever a link says, and so are all names below 51 endings such as `.dev` and `.app` whose owners promise it. The long list of single sites that other browsers come with is not here. |
 | Without HTTPS | A page that came over HTTPS gets no scripts, style sheets and data without it, and its pictures are asked for over HTTPS. This computer itself is as good as HTTPS. |
 | Scripts and style sheets | They may come from anywhere, but have to be some: a picture is not run as a script, and with `X-Content-Type-Options: nosniff` the type has to be right. A style sheet has to be called `text/css`, but for old pages with sheets of their own origin. |
 | Its own rules | A page can come with rules that take away more (`Content-Security-Policy`, in a header or a `<meta>`): from where it has scripts, styles, pictures and data, whether what stands in it may run, where its forms lead. They are kept as in Chromium, with nonces, sums, `'strict-dynamic'`, `upgrade-insecure-requests` and the event `securitypolicyviolation`. `integrity` on scripts and style sheets is kept too. |
@@ -723,6 +768,13 @@ JavaScript engine. Nothing in it needs the network or a screen.
   its scripts get and what the servers hear are the same 226 lines as
   with Chromium. Another page goes back and loads itself again
   (`pages/js/back.js`), and one has rules of its own (`pages/js/csp.html`).
+- **What it remembers**: 49 questions about servers that want HTTPS
+  (`https.txt`), then runs of the browser one after the other and at the
+  same time, one of them stopped by force, with a look at the files: who
+  can read them, and that nothing of what was forgotten is left. A user
+  made of text goes through the history in a window (`memory.script`). The
+  store itself has a suite of its own, `tests/keep.sh`, with four programs
+  that write at once and are stopped at random.
 - **Addresses, HTML, unpacking**: files of cases with the wanted
   answers beside them in `tests/browser/want/`.
 - **Pictures**: nine files covering the kinds of PNG, GIF and JPEG,
@@ -814,8 +866,8 @@ suite is under [What has been run](#what-has-been-run).
   whole document has been read, not while it is. A list such as
   `getElementsByTagName` gives is what was there when it was asked
   for and does not follow the page. Requests are carried out one at a
-  time while the page waits. `localStorage` lasts as long as the
-  browser runs.
+  time while the page waits. There are no `storage` events: a page does
+  not hear what another window puts into `localStorage`.
 - **SVG pictures**, and so many logos and icons. Animated GIFs and
   WebPs stand still. No video or sound.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
@@ -835,8 +887,7 @@ suite is under [What has been run](#what-has-been-run).
   full algorithm; no frames or iframes.
 - **In the window**: no tabs, bookmarks or downloads; no selecting
   text on the page and no search in it; text is laid out left to right
-  only. Nothing is cached on disk and nothing is remembered after the
-  browser closes.
+  only. Pages and pictures are not cached on disk.
 - **On Windows**, the build is tested without a window (files, HTTP,
   and the screenshot checksum, under Wine). The window itself uses the
   same builtins as the video player, but the browser has not been

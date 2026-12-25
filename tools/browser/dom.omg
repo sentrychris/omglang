@@ -226,6 +226,10 @@ proc host_delete(h, o, k) {
     if o[0] == C_DATASET and is_symbol_name(k) == false {
         return dataset_delete(o, k)
     }
+    if o[0] == C_STORAGE and storage_get(h, o[3], k) != MISS {
+        storage_drop(o[3], k)
+        return true
+    }
     return false
 }
 
@@ -2589,22 +2593,92 @@ proc tokens_get(h, id, k) {
 
 # --- localStorage and sessionStorage --------------------------------------------------------
 #
-# Kept while the browser runs, one store for each site; nothing is
-# written to the disk.
+# One for each origin and kind. HOST["storage"] may have a place for
+# localStorage that outlives the browser (see profile.omg); everything else
+# ends with it.
 
-alloc STORES := {}       # "origin kind" -> [dict]
+# {origin, items: what is in it, or none before anybody has asked, size: how
+# long all of it is, place: a keep.Store or none, lasting: can it have one?}
+alloc STORES := {}                   # "origin kind" -> such a one
+alloc STORAGE_MOST := 5242880
 
 proc store_of(kind) {
-    alloc key := ADDRESS
     alloc p := url.parse(ADDRESS)
-    if p != false {
-        key := url.origin(p)
-    }
-    key := key + " " + kind
+    alloc origin := p != false ? url.origin(p) : ADDRESS
+    alloc key := origin + " " + kind
+    alloc lasting := kind == "localStorage" and p != false and p.scheme in ["https", "http"] and has_key(HOST, "storage")
     if has_key(STORES, key) == false {
-        STORES[key] := [{}]
+        STORES[key] := {origin: origin, items: none, size: 0, place: none, lasting: lasting}
+    }
+    if lasting {
+        # What is on the disk may have been changed by other running browsers,
+        # or be gone: each page looks again. What earlier ones had need not
+        # stay here.
+        alloc there := HOST["storage"](origin, false) != none
+        for other, box in STORES {
+            if box.lasting and (box.place != none or (there and other == key)) {
+                box.items := none
+                box.place := none
+            }
+        }
     }
     return STORES[key]
+}
+
+# The user wants all of it forgotten; a page that is open starts anew too.
+proc forget_storage() {
+    for key, box in STORES {
+        box.items := {}
+        box.size := 0
+    }
+}
+
+proc storage_items(box) {
+    if box.items == none {
+        box.items := {}
+        box.size := 0
+        if box.lasting {
+            box.place := HOST["storage"](box.origin, false)
+        }
+        if box.place != none {
+            for name in box.place.names() {
+                if name[:1] == "=" {
+                    box.items[name[1:]] := box.place.get(name)
+                    box.size += length(name) - 1 + length(box.place.get(name))
+                }
+            }
+        }
+    }
+    return box.items
+}
+
+proc storage_put(box, k, v) {
+    alloc items := storage_items(box)
+    alloc size := box.size + length(v) + (has_key(items, k) ? -length(items[k]) : length(k))
+    if size > STORAGE_MOST {
+        dom_error("QuotaExceededError", f"Failed to execute 'setItem' on 'Storage': Setting the value of '{k}' exceeded the quota.")
+    }
+    box.size := size
+    items[k] := v
+    if box.lasting {
+        if box.place == none {
+            box.place := HOST["storage"](box.origin, true)
+        }
+        if box.place != none {
+            box.place.put("=" + k, v)
+        }
+    }
+}
+
+proc storage_drop(box, k) {
+    alloc items := storage_items(box)
+    if has_key(items, k) {
+        box.size -= length(k) + length(items[k])
+        dict_delete(items, k)
+        if box.place != none {
+            box.place.drop("=" + k)
+        }
+    }
 }
 
 proc storage_box(this) {
@@ -2615,34 +2689,34 @@ proc storage_box(this) {
 }
 
 proc n_storage_get_item(this, args) {
-    alloc box := storage_box(this)
+    alloc items := storage_items(storage_box(this))
     alloc k := to_str(arg(args, 0))
-    if has_key(box[0], k) {
-        return box[0][k]
+    if has_key(items, k) {
+        return items[k]
     }
     return 0
 }
 
 proc n_storage_set_item(this, args) {
-    alloc box := storage_box(this)
-    box[0][to_str(arg(args, 0))] := to_str(arg(args, 1))
+    storage_put(storage_box(this), to_str(arg(args, 0)), to_str(arg(args, 1)))
     return U
 }
 
 proc n_storage_remove_item(this, args) {
-    alloc box := storage_box(this)
-    dict_delete(box[0], to_str(arg(args, 0)))
+    storage_drop(storage_box(this), to_str(arg(args, 0)))
     return U
 }
 
 proc n_storage_clear(this, args) {
     alloc box := storage_box(this)
-    box[0] := {}
+    for k in dict_keys(storage_items(box)) {
+        storage_drop(box, k)
+    }
     return U
 }
 
 proc n_storage_key(this, args) {
-    alloc keys := dict_keys(storage_box(this)[0])
+    alloc keys := dict_keys(storage_items(storage_box(this)))
     alloc i := to_integer(arg(args, 0))
     if i >= 0.0 and i < float(length(keys)) {
         return keys[int(i)]
@@ -2651,15 +2725,16 @@ proc n_storage_key(this, args) {
 }
 
 proc g_storage_length(h, box) {
-    return float(length(box[0]))
+    return float(length(storage_items(box)))
 }
 
 alloc STORAGE_SKIP := {getItem: 1, setItem: 1, removeItem: 1, clear: 1, key: 1, constructor: 1,
                        toString: 1, valueOf: 1, hasOwnProperty: 1, "__proto__": 1}
 
 proc storage_get(h, box, k) {
-    if has_key(STORAGE_SKIP, k) == false and has_key(box[0], k) {
-        return box[0][k]
+    alloc items := storage_items(box)
+    if has_key(STORAGE_SKIP, k) == false and has_key(items, k) {
+        return items[k]
     }
     return MISS
 }
@@ -2668,12 +2743,12 @@ proc storage_set(h, box, k, v) {
     if has_key(STORAGE_SKIP, k) or is_symbol_name(k) {
         return false
     }
-    box[0][k] := to_str(v)
+    storage_put(box, k, to_str(v))
     return true
 }
 
 proc storage_keys(h, box) {
-    return dict_keys(box[0])
+    return dict_keys(storage_items(box))
 }
 
 # --- what a node can be asked to do ---------------------------------------------------------
