@@ -27,7 +27,7 @@ Trust what is there before building on it.
 - The compiler is fuzzed and the C runtime runs under sanitizers in CI.
 - OMG OS boots in QEMU on every pull request.
 
-*Items: L1 to L5, T1 to T3. Done: L2, K0, K3.*
+*Items: L22, L24. Done: L1 to L5, T1 to T3, K0, K3.*
 
 ### 2. OMG programs run on OMG OS
 
@@ -37,7 +37,7 @@ Trust what is there before building on it.
 - **Done when** the programs in `tools/unix/`, built on Linux without
   changes, run from the OMG OS terminal.
 
-*Items: K2, K5, K7, L10. Done: K1.*
+*Items: K5, K7, L10. Done: K1, K2.*
 
 ### 3. OMG OS builds itself
 
@@ -58,7 +58,8 @@ Trust what is there before building on it.
 - **Done when** closing, crashing or replacing any application leaves
   the rest of the desktop running, on OMG OS.
 
-*Items: G2 to G13, L19 to L21, L25, L26, K11, K16 to K19.*
+*Items: G5 to G15, L25, L26, K11, K16 to K19. Done: the window server, the
+drawing library, the toolkit, the shell, the text editor, L19 to L21.*
 
 ### 5. On the network
 
@@ -73,7 +74,7 @@ Trust what is there before building on it.
 - UEFI, SATA and NVMe disks, USB input, every core, all the memory.
 - **Done when** someone has booted it on hardware and written down which.
 
-*Items: K6, K8, K10, K13, K15, K22, K23, K25, T9. Done: K4. The drivers do
+*Items: K6, K8, K10, K15, K22, K23, K25, T9. Done: K4, K13. The drivers do
 not wait for milestone 2.*
 
 ### 7. Something people can install
@@ -81,7 +82,7 @@ not wait for milestone 2.*
 - An installer, users, settings, packages, updates that can be undone.
 - Versioned releases of the language and the OS from one tag.
 
-*Items: I1 to I4, K20, K21, L16, T6.*
+*Items: I2 to I4, K20, K21, L16, T6. Done: I1.*
 
 ## The language, alongside
 
@@ -89,7 +90,7 @@ These serve every milestone and wait for none.
 
 | Theme | Now | Next | Later |
 | ----- | --- | ---- | ----- |
-| Correct | Leaks, dict lookup, one compiler crash (L1 to L5) | Fuzzing and sanitizers all the time | |
+| Correct | Fuzzing and sanitizers in every run | Memory after a caught error (L22) | |
 | Helpful | One error at a time, with a line number | Columns and several errors (L8), profiler and debug information (L15) | A language server in OMG that shares the compiler's front end |
 | Safe | Names checked before running | Optional types (L9) | Back ends that use them |
 | Low level | Raw mode with offsets by hand | Named layouts (L10) | One language from kernel to application |

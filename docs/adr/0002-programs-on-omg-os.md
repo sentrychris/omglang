@@ -1,7 +1,6 @@
 # 2. OMG OS runs the Linux executables that `omg` builds
 
-2026-12-24. Accepted, not built yet (K1 and K2 in the
-[backlog](../../BACKLOG.md)).
+2026-12-24. Accepted. Built with #142 and #149.
 
 ## Context
 
