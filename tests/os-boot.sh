@@ -1638,13 +1638,13 @@ mcopy -i "$osb_d/disk.img@@3M" "$osb_d/from-linux.txt" ::/
 # A program that changes a lot, and two in raw mode that make the system calls.
 "$OMG_NATIVE" --build tests/fixtures/os/ufat.omg "$osb_d/ufat" >/dev/null 2>&1
 osb_add=(--add "$osb_d/ufat=bin/ufat")
-for osb_p in umounts ublock; do
+for osb_p in umounts ublock ugone; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$osb_d/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$osb_d/$osb_p.omg" "$osb_d/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "20 files" "$osb_build"
+assert_contains "an image with programs for that" "21 files" "$osb_build"
 
 # osb_fsck <image> <MiB where it starts> <MiB>: what fsck.fat says about a
 # partition, without its version and the line that counts the files.
@@ -1736,6 +1736,12 @@ assert_eq "the next time it says so" "0" "$?"
 osb_type "cat /media/MY_STICK/hello.txt"
 osb_wait '^\[TERM\] changed on Linux$' 2
 assert_eq "and the files are there" "0" "$?"
+# Pulled out while a program is there, that must not go on in another directory.
+osb_type "ugone"
+osb_wait '^\[TERM\] waiting$' && osb_monitor "device_del st3"
+osb_wait '^\[TERM\] gone done$'
+assert_eq "a program in a directory that is gone is nowhere" "$(cat tests/fixtures/os/ugone.out)" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] .*\$ ugone$/,/^\[TERM\] gone done$/p' | sed '1d; /was pulled out\|^\[OMG-OS\]/d; s/^\[TERM\] //')"
 osb_type "mount sdb2 /data"
 osb_wait '^\[TERM\] /data: FAT16 on sdb2, ' && osb_type "write /data/last.txt before the end" \
     && osb_wait '^\[TERM\] Saved' && osb_type "shutdown" && osb_gone
