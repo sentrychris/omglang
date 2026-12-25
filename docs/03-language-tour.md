@@ -604,6 +604,8 @@ or a byte list from a binary handle),
 `is_dir(p)`, `read_dir(p)` (sorted list of names),
 `make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
 `file_remove(p)` (delete a file or a link),
+`disk_space(p)` (a dict with the bytes in `total`, `used` and `free` of
+the disk that a path is on),
 `umask(mask)` (the permissions that new files do not get; returns the
 mask before, and `umask()` only tells it),
 `file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
@@ -651,7 +653,8 @@ ending it),
 `subprocess(argv_list)` (run a child, return its exit code; a program
 that cannot be started raises a catchable `ValueError`),
 `process_start(argv, options)`, `process_wait(process, timeout_ms)`,
-`process_stop(process, force)` (see [Starting programs](#starting-programs)),
+`process_stop(process, force)`,
+`process_kill(pid, force)` (see [Starting programs](#starting-programs)),
 `exit(code)`, `getpid()`, `env_get(name)` (environment variable string or `none`),
 `executable_path()` (absolute path of the
 native OMG executable running the program, or `false` when there is
@@ -732,6 +735,12 @@ negative time waits for ever. A program ended by a signal has 128 and
 the signal's number. `process_stop(process, false)` asks a program to
 end, `true` makes it, and it still has to be waited for. On Windows both
 end it at once.
+
+`process_kill(pid, force)` does the same to any process, by the number
+that `getpid()` and `pid` give, and `process_kill(-pid, force)` to every
+process of the group that began with that one (see `group`; not on
+Windows). It returns `false` when there is no such process, and raises a
+`ValueError` when the process belongs to somebody else.
 
 A pipe holds only so much. A program that writes a lot to one pipe while
 nobody empties the other waits for ever, so when both are in use wait

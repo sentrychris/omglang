@@ -1042,6 +1042,7 @@ Always available, no import needed.
 | `remove_dir(path)`             | delete an empty directory; returns `none` (`std/files` has `remove_tree`) |
 | `file_remove(path)`            | delete a file or a link (not a directory); returns `none` (missing/invalid path raises `ValueError`) |
 | `file_rename(old, new)`        | rename or move a file or directory (overwriting an existing destination file); returns `none` |
+| `disk_space(path)`             | the disk that a path is on, in bytes: a dict with `total`, `used` and `free` (what this user can still write) |
 | `umask()`, `umask(mask)`       | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `chmod(path, mode)`            | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
 | **Standard input**             |                                                       |
@@ -1088,6 +1089,7 @@ Always available, no import needed.
 | `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
+| `process_kill(pid, force)`     | the same for any process, by its number, or with `-g` for the process group `g`; `false` when there is none |
 | `exit(code)`                   | exit the current process with the given status       |
 | `getpid()`                     | current process ID (useful for unique tempfile names) |
 | `env_get(name)`                | value of environment variable `name` as a string, or `none` if unset |

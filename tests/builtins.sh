@@ -646,6 +646,25 @@ ValueError
 [false, true, true]" yes "$TMPDIR_TEST/links"
 fi
 
+cat > "$TMPDIR_TEST/disk_space.omg" <<'EOF'
+;;;omg
+alloc d := disk_space(".")
+emit dict_keys(d)
+emit d.total > 0 and d.used > 0 and d.free >= 0
+emit d.used + d.free <= d.total
+emit disk_space(args[1]).total == disk_space(args[2]).total
+for bad in [proc() { disk_space(3) }, proc() { disk_space("no/such/place") }] {
+    try { bad() } except e { emit e[0:10] }
+}
+EOF
+assert_every_path "disk_space tells how full a disk is" "$TMPDIR_TEST/disk_space.omg" \
+    "[total, used, free]
+true
+true
+true
+TypeError:
+ValueError" yes "$TMPDIR_TEST" "$TMPDIR_TEST/disk_space.omg"
+
 # The mask of the permissions that new files get. Windows has none.
 if [ -z "$OMG_WINDOWS" ]; then
     cat > "$TMPDIR_TEST/umask.omg" <<'EOF'

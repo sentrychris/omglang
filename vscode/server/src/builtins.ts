@@ -775,6 +775,19 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'make_dir("build/tmp")\nremove_dir("build/tmp")\nemit is_dir("build/tmp")      # → false'
     }),
     b({
+        name: 'disk_space',
+        category: 'Files',
+        signatures: ['disk_space(path)'],
+        params: [{ name: 'path', doc: 'A file or directory on the disk.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'How large a disk is, and how full.',
+        returns: 'A dict with `total`, `used` and `free`, in bytes. `free` is what this user can still write.',
+        returnType: 'dict',
+        raises: ['ValueError: there is no such path.'],
+        see: ['file_info', 'file_size'],
+        example: 'emit disk_space(".").free // 1000000000 + " GB free"'
+    }),
+    b({
         name: 'umask',
         category: 'Files',
         signatures: ['umask()', 'umask(mask)'],
@@ -1083,6 +1096,24 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'process_stop(p.process, false)\nemit process_wait(p.process, 2000)',
         runnable: false,
         see: ['process_start', 'process_wait']
+    }),
+    b({
+        name: 'process_kill',
+        category: 'Time and process',
+        signatures: ['process_kill(pid, force)'],
+        params: [
+            { name: 'pid', doc: 'The number of a process, as `getpid()` gives it, or `-g` for every process of the group `g` (not on Windows).' },
+            { name: 'force', doc: '`false` asks it to end (SIGTERM), `true` ends it (SIGKILL). On Windows both end it at once.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Asks any process to end, or ends it.',
+        details: 'For a program that this one started, use `process_stop`.',
+        returns: '`true`, or `false` when there is no such process.',
+        returnType: 'bool',
+        raises: ['ValueError: the process belongs to somebody else, or `pid` is 0 or -1.'],
+        example: 'if process_kill(4711, false) == false {\n    emit "it has ended already"\n}',
+        runnable: false,
+        see: ['process_stop', 'getpid']
     }),
     b({
         name: 'fork',

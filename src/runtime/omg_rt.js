@@ -1421,6 +1421,23 @@ function omg_file_info(path, follow) {
     return out;
 }
 
+// disk_space(path): how large the disk is that a path is on, how much of
+// it is in use, and how much this user can still write, in bytes.
+function omg_disk_space(path) {
+    _need_fs('disk_space');
+    if (typeof path !== 'string') omg_panic('TypeError', 'disk_space() expects a path string');
+    if (!_omg_fs.statfsSync) omg_panic('RuntimeError', 'disk_space needs Node 18.15 or later');
+    let at;
+    try { at = _omg_fs.statfsSync(path, { bigint: true }); }
+    catch (e) { omg_panic('ValueError', "cannot tell the space at '" + path + "': " + ((e && e.code) || 'error')); }
+    const unit = at.frsize || at.bsize;
+    const out = new Map();
+    out.set('total', at.blocks * unit);
+    out.set('used', (at.blocks - at.bfree) * unit);
+    out.set('free', at.bavail * unit);
+    return out;
+}
+
 // umask(): the permissions that a new file does not get, and
 // umask(mask), which sets them and returns the ones before.
 function omg_umask(mask) {
@@ -1629,6 +1646,7 @@ const _omg_builtins = {
     file_size: omg_file_size,
     file_mtime: omg_file_mtime,
     file_info: omg_file_info,
+    disk_space: omg_disk_space,
     umask: omg_umask,
     file_write: omg_file_write,
     file_close: omg_file_close,
@@ -1657,6 +1675,7 @@ const _omg_builtins = {
     process_start: omg_process_start,
     process_wait: omg_process_wait,
     process_stop: omg_process_stop,
+    process_kill: omg_process_kill,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
     env_get: omg_env_get,
@@ -1761,6 +1780,20 @@ function omg_process_wait(_p, _timeout) {
 }
 function omg_process_stop(_p, _force) {
     omg_panic('RuntimeError', 'process_stop is not supported in the JS runtime');
+}
+// process_kill(pid, force): ask any process to end, or with a true
+// `force` end it. Returns whether there was one.
+function omg_process_kill(pid, force) {
+    if (typeof pid !== 'bigint') omg_panic('TypeError', 'process_kill() expects (pid: int, force: bool)');
+    if (pid === 0n || pid === -1n) omg_panic('ValueError', 'process_kill: 0 and -1 are no processes');
+    if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_kill is not supported here');
+    if (pid > 0x7fffffffn || pid < -0x7fffffffn) return false;
+    try { process.kill(Number(pid), omg_truthy(force) ? 'SIGKILL' : 'SIGTERM'); }
+    catch (e) {
+        if (e && e.code === 'ESRCH') return false;
+        omg_panic('ValueError', 'process_kill: ' + ((e && e.code) || 'error'));
+    }
+    return true;
 }
 function omg_tcp_listen(_host, _port) {
     omg_panic('RuntimeError', 'tcp_listen is not supported in the JS runtime');
