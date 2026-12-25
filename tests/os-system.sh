@@ -125,6 +125,7 @@ oss_check() {
         pass "$2"
     else
         fail "$2" "$(tail -n 15 "$OSS_LOG" | tr -d '\r')"
+        grep "look: " "$OSS_LOG" | tr -d '\r' | sed 's/^/      /'
         echo "screendump $OSS_W/screen.ppm" 2> /dev/null >&9
         sleep 1
         oss_quit
@@ -226,7 +227,7 @@ assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_f
 assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 assert_eq "each program runs as who it should" \
     "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login sound:soundd" \
-    "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
+    "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
 assert_eq "nobody can call it, until somebody may" "  1  in allow ping from network
   2  in refuse

@@ -5,10 +5,32 @@
 # reader would read them: [open] is the window that gets the keys.
 
 said=/tmp/said-ada
-say() { echo "test: $*" > /dev/kmsg; }
+say() { echo "test: $*" > /dev/kmsg; echo "$*" > /tmp/word; }
 until_said() { until grep -q -e "$1" $said 2> /dev/null; do sleep 0.2; done; }
 # As Ada, who can hear and make sounds
 ada() { /check/as 1000 1000 27,29 "$@"; }
+
+# When nothing has got further for 40 seconds, say what there is to see: of a machine
+# on GitHub nobody gets to know more than that.
+look() {
+    echo "nothing new since \"$1\". What runs:"
+    ps -e -o pid,ppid,stat,user,comm
+    ls -l /home/ada /home/ada/Pictures
+    echo "On the screen:"
+    tail -c 1500 $said
+    tail -n 5 /var/log/desktop.log
+    echo "That was it."
+}
+{
+    before=; same=0
+    while sleep 5; do
+        word=$(cat /tmp/word 2> /dev/null)
+        same=$((same + 1))
+        [ "$word" = "$before" ] || same=0
+        before=$word
+        [ $same != 8 ] || look "$word" 2>&1 | while IFS= read -r line; do echo "look: $line" > /dev/kmsg; done
+    done
+} &
 
 [ -e /home/ada/note.txt ] && say "note: $(head -n 1 /home/ada/note.txt)"
 
