@@ -1,0 +1,408 @@
+;;;omg
+
+# tools/print/lib/printer.omg: what a printer is like, and giving it something to print
+#
+#     alloc p := printer.look("ipp://192.168.1.9/ipp/print")
+#     p.name, p.sizes, p.color, p.trouble
+#     alloc plan := printer.plan(p, {copies: 2}, true)   # which format, how fine, ...
+#     alloc n := printer.send(p, plan, {title: "Letter", user: "ada"}, [{h: file, size: 1234}])
+#     printer.follow(p, n)                               # how far it is
+#
+# It speaks with printers that need no driver: all that have "AirPrint", "Mopria" or
+# "IPP Everywhere" on their box, and the queues of a CUPS server.
+
+import "ipp.omg" as ipp
+import "std/list" as lists
+import "std/str" as str
+
+alloc PWG := "image/pwg-raster"
+alloc URF := "image/urf"
+alloc PDF := "application/pdf"
+
+# Everything about it that is used here.
+alloc WANTED := ["printer-name", "printer-info", "printer-make-and-model", "printer-location", "printer-state", "printer-state-reasons",
+    "printer-state-message", "printer-is-accepting-jobs", "operations-supported", "document-format-supported", "copies-supported",
+    "sides-supported", "sides-default", "print-color-mode-supported", "print-color-mode-default", "print-quality-supported", "print-quality-default",
+    "print-scaling-supported", "page-ranges-supported", "media-supported", "media-ready", "media-default", "media-col-supported", "media-col-default",
+    "media-col-ready", "media-col-database", "media-type-supported", "media-source-supported", "pwg-raster-document-resolution-supported",
+    "pwg-raster-document-type-supported", "pwg-raster-document-sheet-back", "urf-supported", "multiple-document-handling-supported",
+    "marker-names", "marker-levels", "marker-colors", "marker-types", "printer-uuid", "printer-more-info", "job-creation-attributes-supported"]
+
+proc ask(what, uri, about, job, document) {
+    alloc q := ipp.question(what, uri)
+    q.about := about
+    q.job := job
+    return ipp.ask(q, document)
+}
+
+# Raises when it does not answer, or is no printer.
+proc look(uri) {
+    alloc a := ask(ipp.PRINTER_ATTRIBUTES, uri, [["requested-attributes", ipp.WORD, WANTED]], [], none)
+    # some old ones do not like to be asked for so much
+    if not a.ok { a := ask(ipp.PRINTER_ATTRIBUTES, uri, [], [], none) }
+    if not a.ok { raise(f"the printer does not say what it can do: {a.says}") }
+    return read(uri, ipp.group(a, ipp.PRINTER))
+}
+
+proc read(uri, has) {
+    alloc p := {uri: uri}
+    alloc one := proc(name, other) { return ipp.first(has, name, other) }
+    # a printer that says a word where a number belongs has said nothing
+    alloc all := proc(name) { return ipp.some(has, name, "") }
+    alloc numbers := proc(name) { return ipp.some(has, name, 0) }
+    p.name := one("printer-info", "")
+    if p.name == "" { p.name := one("printer-name", "") }
+    p.model := one("printer-make-and-model", "")
+    if p.name == "" { p.name := p.model }
+    p.place := one("printer-location", "")
+    p.page := one("printer-more-info", "")
+    p.id := one("printer-uuid", "")
+    p.state := one("printer-state", 3)
+    p.takes := one("printer-is-accepting-jobs", true)
+    p.trouble := troubles(all("printer-state-reasons"))
+    p.message := one("printer-state-message", "")
+    p.can := numbers("operations-supported")
+    p.formats := all("document-format-supported")
+    p.sides := [s for s in all("sides-supported") if s in ["one-sided", "two-sided-long-edge", "two-sided-short-edge"]]
+    if length(p.sides) == 0 { p.sides := ["one-sided"] }
+    p.side := one("sides-default", "one-sided")
+    p.colors := all("print-color-mode-supported")
+    p.color_default := one("print-color-mode-default", "")
+    p.qualities := numbers("print-quality-supported")
+    p.scalings := all("print-scaling-supported")
+    p.ranges := one("page-ranges-supported", false)
+    # a range, or from some a number
+    p.copies := one("copies-supported", [1, one("copies-supported", 1)])[1]
+    p.collates := "separate-documents-collated-copies" in all("multiple-document-handling-supported")
+    p.types := all("media-type-supported")
+    p.sources := all("media-source-supported")
+    p.describes := all("media-col-supported")
+    # raster
+    p.dpi := [r[0] for r in ipp.some(has, "pwg-raster-document-resolution-supported", []) if r[0] == r[1]]
+    p.dots := all("pwg-raster-document-type-supported")
+    p.back := one("pwg-raster-document-sheet-back", "normal")
+    p.urf := apple(all("urf-supported"))
+    p.color := "color" in p.colors or "srgb_8" in p.dots or p.urf.color
+    p.inks := inks(all("marker-names"), numbers("marker-levels"), all("marker-colors"), all("marker-types"))
+    p.sizes := sizes(has)
+    p.size := one("media-default", "")
+    alloc ready := [s for s in p.sizes if s.ready]
+    if find_size(p, p.size) == none { p.size := length(ready) > 0 ? ready[0].name : length(p.sizes) > 0 ? p.sizes[0].name : "" }
+    return p
+}
+
+# --- Apple's words ----------------------------------------------------------------------------
+
+# ["SRGB24", "W8", "RS300-600", "DM1"]: colours, gray, how fine, and how the back of a
+# sheet comes out.
+proc apple(words) {
+    alloc out := {color: false, gray: false, dpi: [], back: "normal"}
+    for w in words {
+        if w == "SRGB24" { out.color := true }
+        if w == "W8" { out.gray := true }
+        if w[:2] == "RS" { out.dpi := [int(n) for n in str.split(w[2:], "-") if is_number(n)] }
+        if w[:2] == "DM" { out.back := w == "DM2" ? "flipped" : w == "DM3" ? "rotated" : w == "DM4" ? "manual-tumble" : "normal" }
+    }
+    return out
+}
+proc is_number(text) {
+    for c in text { if c < "0" or c > "9" { return false } }
+    return text != "" and length(text) < 7
+}
+
+# --- what is wrong with it --------------------------------------------------------------------
+
+# say in these: 2
+alloc REASONS := [
+    ["media-empty", "there is no paper in it"],
+    ["media-needed", "it waits for paper"],
+    ["media-jam", "paper is stuck in it"],
+    ["media-low", "there is little paper left"],
+    ["toner-empty", "its toner is empty"],
+    ["toner-low", "its toner is running low"],
+    ["marker-supply-empty", "its ink is empty"],
+    ["marker-supply-low", "its ink is running low"],
+    ["marker-waste-full", "its waste container is full"],
+    ["marker-waste-almost-full", "its waste container is almost full"],
+    ["cover-open", "its cover is open"],
+    ["door-open", "its door is open"],
+    ["interlock-open", "something on it is open"],
+    ["input-tray-missing", "its paper tray is missing"],
+    ["output-tray-missing", "its output tray is missing"],
+    ["output-area-full", "its output tray is full"],
+    ["output-area-almost-full", "its output tray is almost full"],
+    ["paused", "somebody has stopped it"],
+    ["shutdown", "it is switched off"],
+    ["offline", "it is switched off"],
+    ["timed-out", "it did not answer in time"],
+    ["connecting-to-device", "it is being called"],
+    ["spool-area-full", "its memory is full"],
+    ["fuser-over-temp", "it is too hot"],
+    ["fuser-under-temp", "it is warming up"],
+    ["opc-near-eol", "its drum is nearly worn out"],
+    ["opc-life-over", "its drum is worn out"],
+    ["marker-supply-missing", "its ink is missing"],
+    ["developer-empty", "its developer is empty"],
+    ["developer-low", "its developer is running low"]
+]
+
+# [{word, says, bad, known}] out of the words of a printer; `bad` when it cannot go on so.
+proc troubles(words) {
+    alloc out := []
+    for w in words {
+        if w == "none" or w == "" { continue }
+        alloc bad := not str.ends_with(w, "-report") and not str.ends_with(w, "-warning")
+        alloc name := w
+        for end in ["-report", "-warning", "-error"] { if str.ends_with(w, end) { name := w[:length(w) - length(end)] } }
+        # what only will be a problem
+        if str.ends_with(name, "-low") or str.ends_with(name, "almost-full") or name == "opc-near-eol" or name == "connecting-to-device" or name == "fuser-under-temp" { bad := false }
+        alloc says := none
+        for [reason, text] in REASONS { if reason == name { says := text } }
+        append(out, {word: name, says: says ?? f"it says \"{name}\"", bad: bad, known: says != none})
+    }
+    return out
+}
+
+# What keeps it from printing, in a sentence, or "".
+proc stopped_by(p) {
+    alloc bad := [t.says for t in p.trouble if t.bad]
+    if length(bad) > 0 { return list_join(bad, ", ") }
+    if p.state == 5 { return p.message == "" ? "it has stopped" : p.message }
+    return p.takes ? "" : "it takes no jobs at the moment"
+}
+
+# [{name, level, color}]: level from 0 to 100, or -1 when it does not know.
+proc inks(names, levels, colors, types) {
+    alloc out := []
+    for i, n in names {
+        if i < length(types) and (str.contains(types[i], "waste") or str.contains(types[i], "maintenance")) { continue }
+        alloc level := i < length(levels) ? levels[i] : -1
+        append(out, {name: n, level: level < 0 or level > 100 ? -1 : level, color: i < length(colors) and colors[i][:1] == "#" and length(colors[i]) >= 7 ? colors[i][:7] : ""})
+    }
+    return out
+}
+
+# --- paper ------------------------------------------------------------------------------------
+
+alloc PAPERS := {
+    iso_a3_297x420mm: "A3", iso_a4_210x297mm: "A4", iso_a5_148x210mm: "A5", iso_a6_105x148mm: "A6", iso_b5_176x250mm: "B5", jis_b5_182x257mm: "B5 (JIS)", jis_b4_257x364mm: "B4 (JIS)",
+    "na_letter_8.5x11in": "Letter", "na_legal_8.5x14in": "Legal", na_ledger_11x17in: "Tabloid", "na_executive_7.25x10.5in": "Executive", "na_invoice_5.5x8.5in": "Statement",
+    "na_index-4x6_4x6in": "Photo 4 x 6 in", "na_5x7_5x7in": "Photo 5 x 7 in", "om_small-photo_100x150mm": "Photo 10 x 15 cm", "oe_photo-l_3.5x5in": "Photo 3.5 x 5 in",
+    "na_number-10_4.125x9.5in": "Envelope No. 10", iso_dl_110x220mm: "Envelope DL", iso_c5_162x229mm: "Envelope C5", iso_c6_114x162mm: "Envelope C6", jpn_hagaki_100x148mm: "Postcard (Japan)"
+}
+
+# [width, height] in hundredths of a millimetre, out of a name such as
+# iso_a4_210x297mm; none when it has none.
+proc measures(name) {
+    alloc parts := str.split(name, "_")
+    alloc last := parts[length(parts) - 1]
+    alloc per := str.ends_with(last, "mm") ? 100 : str.ends_with(last, "in") ? 2540 : 0
+    alloc two := str.split(last[:length(last) - 2], "x")
+    if per == 0 or length(parts) < 3 or length(two) != 2 { return none }
+    try {
+        return [floor(float(two[0]) * per + 0.5), floor(float(two[1]) * per + 0.5)]
+    } except e {
+        return none
+    }
+}
+
+proc points(n) { return n * 72 / 2540 }
+
+alloc BORDER := 423             # hundredths of a millimetre: 12 points
+
+# [{name, label, w, h, x, y, borders, ready}]: w and h in points, x and y as the printer counts,
+# borders [left, top, right, bottom] in points.
+proc sizes(has) {
+    alloc borders := {}
+    alloc default := none
+    for c in ipp.some(has, "media-col-default", {}) + ipp.some(has, "media-col-ready", {}) + ipp.some(has, "media-col-database", {}) {
+        alloc size := ipp.first(c, "media-size", {})
+        alloc x := ipp.first(size, "x-dimension", 0)
+        alloc y := ipp.first(size, "y-dimension", 0)
+        alloc b := [ipp.first(c, f"media-{side}-margin", BORDER) for side in ["left", "top", "right", "bottom"]]
+        if default == none { default := b }
+        # Without a border is there as a size of its own; the usual one counts.
+        alloc key := f"{x}x{y}"
+        if not has_key(borders, key) or borders[key] == [0, 0, 0, 0] { borders[key] := b }
+    }
+    alloc ready := ipp.some(has, "media-ready", "")
+    alloc out := []
+    for name in lists.unique(ready + ipp.some(has, "media-supported", "")) {
+        alloc m := measures(name)
+        if m == none or str.starts_with(name, "custom_min") or str.starts_with(name, "custom_max") or m[0] < 1000 or m[1] < 1000 or m[0] > 200000 or m[1] > 200000 { continue }
+        alloc key := f"{m[0]}x{m[1]}"
+        alloc b := has_key(borders, key) ? borders[key] : default ?? [BORDER, BORDER, BORDER, BORDER]
+        if b == [0, 0, 0, 0] { b := [BORDER, BORDER, BORDER, BORDER] }
+        append(out, {name: name, label: label(name, m), w: points(m[0]), h: points(m[1]), x: m[0], y: m[1], borders: [points(n) for n in b], ready: name in ready})
+    }
+    return out
+}
+proc label(name, m) {
+    if has_key(PAPERS, name) { return PAPERS[name] }
+    return f"{tenths(m[0])} x {tenths(m[1])} mm"
+}
+proc tenths(n) {
+    n := (n + 5) // 10
+    return n % 10 == 0 ? f"{n // 10}" : f"{n // 10}.{n % 10}"
+}
+
+# A size by its whole name, by its label, or by a short one such as "a4".
+proc find_size(p, name) {
+    alloc low := str.to_lower(name)
+    for s in p.sizes { if s.name == name { return s } }
+    for s in p.sizes { if str.to_lower(s.label) == low or str.contains(s.name, f"_{low}_") { return s } }
+    return none
+}
+
+# --- what is asked of it ----------------------------------------------------------------------
+
+# How something will be printed. `wish` has any of: size (a name), copies, sides, color
+# (true or false), quality ("draft", "normal", "best"), source, type. `colored` says
+# whether there is any colour in it, `pages` how many it has.
+proc plan(p, wish, colored, pages) {
+    alloc get := proc(key, other) { return has_key(wish, key) and wish[key] != none ? wish[key] : other }
+    alloc size := get("size", none) == none ? find_size(p, p.size) : find_size(p, wish.size)
+    if size == none { raise(length(p.sizes) == 0 ? "the printer does not say which paper it takes" : f"the printer has no paper {wish.size}") }
+    alloc quality := get("quality", "normal")
+    alloc sides := get("sides", p.side)
+    if not (sides in p.sides) {
+        if has_key(wish, "sides") and wish.sides != none { raise("the printer prints on one side only") }
+        sides := "one-sided"
+    }
+    # a single page has no back
+    if pages == 1 { sides := "one-sided" }
+    alloc color := get("color", p.color_default != "monochrome") and p.color and colored
+    alloc out := {size: size, quality: quality, sides: sides, color: color, copies: get("copies", 1), source: get("source", ""), type: get("type", ""), pages: pages}
+    if out.copies < 1 { raise("how many copies?") }
+    # Dots are what every printer understands in the same way.
+    if PWG in p.formats and length(p.dpi) > 0 {
+        if color and not ("srgb_8" in p.dots) { out.color := false }
+        out.format := PWG
+        out.dpi := fineness(p.dpi, quality)
+        out.back := p.back
+    } elif URF in p.formats and length(p.urf.dpi) > 0 {
+        if color and not p.urf.color { out.color := false }
+        out.format := URF
+        out.dpi := fineness(p.urf.dpi, quality)
+        out.back := p.urf.back
+    } elif PDF in p.formats {
+        out.format := PDF
+        out.dpi := 300
+        out.back := "normal"
+    } else {
+        # say this
+        raise("the printer takes none of the formats that this can make, so it needs a driver, and there are none here")
+    }
+    # Copies that the printer does not make are in the file.
+    out.repeats := out.copies > p.copies ? out.copies : 1
+    return out
+}
+
+# How many dots per inch: 300 are enough for a letter, 600 make it better, and more is
+# only slower.
+proc fineness(list, quality) {
+    alloc want := quality == "draft" ? 150 : quality == "best" ? 600 : 300
+    alloc best := none
+    for d in list {
+        if best == none or (best < want ? d > best : d >= want and d < best) { best := d }
+    }
+    return best
+}
+
+alloc QUALITIES := {draft: 3, normal: 4, best: 5}
+
+# The attributes of a job.
+proc attributes(p, plan) {
+    alloc out := []
+    if plan.repeats == 1 and plan.copies > 1 {
+        append(out, ["copies", ipp.NUMBER, [plan.copies]])
+        if p.collates { append(out, ["multiple-document-handling", ipp.WORD, ["separate-documents-collated-copies"]]) }
+    }
+    if length(p.sides) > 1 { append(out, ["sides", ipp.WORD, [plan.sides]]) }
+    alloc mode := plan.color ? "color" : "monochrome"
+    if mode in p.colors { append(out, ["print-color-mode", ipp.WORD, [mode]]) }
+    if QUALITIES[plan.quality] in p.qualities { append(out, ["print-quality", ipp.ENUM, [QUALITIES[plan.quality]]]) }
+    if plan.source == "" and plan.type == "" {
+        append(out, ["media", ipp.WORD, [plan.size.name]])
+    } else {
+        alloc m := [["media-size", ipp.COLLECTION, [[["x-dimension", ipp.NUMBER, [plan.size.x]], ["y-dimension", ipp.NUMBER, [plan.size.y]]]]]]
+        if plan.source != "" { append(m, ["media-source", ipp.WORD, [plan.source]]) }
+        if plan.type != "" { append(m, ["media-type", ipp.WORD, [plan.type]]) }
+        append(out, ["media-col", ipp.COLLECTION, [m]])
+    }
+    return out
+}
+
+# --- jobs -------------------------------------------------------------------------------------
+
+# Gives it the job and returns its number there. `job` has title and user, `format` is
+# what the document is, `parts` are bytes and files. `begun(n)` is called when the
+# printer has made a number and the document is still to come.
+proc send(p, format, wanted, job, parts, begun) {
+    alloc who := [["requesting-user-name", ipp.NAME, [job.user]]]
+    alloc name := [["job-name", ipp.NAME, [short(job.title)]]]
+    alloc kind := [["document-format", ipp.FORMAT, [format]]]
+    if ipp.CREATE_JOB in p.can and ipp.SEND_DOCUMENT in p.can {
+        # In two steps its number is known before the long part, so that what
+        # breaks off can be taken back.
+        alloc a := ask(ipp.CREATE_JOB, p.uri, who + name, wanted, none)
+        if a.ok {
+            alloc n := job_number(a)
+            if begun != none { begun(n) }
+            alloc b := ask(ipp.SEND_DOCUMENT, p.uri, [["job-id", ipp.NUMBER, [n]], *who, *kind, ["last-document", ipp.TRUTH, [true]]], [], parts)
+            if not b.ok {
+                try { cancel(p, n, job.user) } except e { }
+                raise(refusal(b))
+            }
+            return n
+        }
+        # 0x0509: then in one step after all
+        if a.code != 0x0501 and a.code != 0x0509 { raise(refusal(a)) }
+    }
+    alloc a := ask(ipp.PRINT_JOB, p.uri, who + name + kind, wanted, parts)
+    if not a.ok { raise(refusal(a)) }
+    return job_number(a)
+}
+# 0x0507: busy, 0x0506: takes no jobs, 0x0502 and 0x0505: not now. Everything else will
+# not be better next time.
+proc refusal(a) { return (a.code in [0x0507, 0x0506, 0x0502, 0x0505] ? "LATER: " : "NEVER: ") + a.says }
+
+proc job_number(a) {
+    alloc n := ipp.first(ipp.group(a, ipp.JOB), "job-id", none)
+    if n == none { raise("the printer does not say which number the job has") }
+    return n
+}
+# A name may have 255 bytes, and that must not cut a letter.
+proc short(title) {
+    alloc out := title == "" ? "Document" : title
+    loop length(to_bytes(out)) > 200 { out := out[:length(out) - 1] }
+    return out
+}
+
+alloc STATES := {"3": "waiting", "4": "held", "5": "printing", "6": "stopped", "7": "cancelled", "8": "failed", "9": "done"}
+
+# {state, says, pages}, where state is one of the words above, or "gone" when the
+# printer has forgotten it, as some do with what is done.
+proc follow(p, n) {
+    alloc a := ask(ipp.JOB_ATTRIBUTES, p.uri, [["job-id", ipp.NUMBER, [n]], ["requested-attributes", ipp.WORD, ["job-state", "job-state-reasons", "job-state-message", "job-impressions-completed", "job-media-sheets-completed"]]], [], none)
+    if a.code == 0x0406 or a.code == 0x0407 { return {state: "gone", says: "", pages: 0} }
+    if not a.ok { raise(a.says) }
+    alloc has := ipp.group(a, ipp.JOB)
+    alloc key := f"{ipp.first(has, "job-state", 5)}"
+    return {state: has_key(STATES, key) ? STATES[key] : "printing", says: ipp.first(has, "job-state-message", ""), pages: ipp.first(has, "job-impressions-completed", 0),
+        why: [w for w in ipp.some(has, "job-state-reasons", "") if w != "none"]}
+}
+
+proc cancel(p, n, user) {
+    alloc a := ask(ipp.CANCEL_JOB, p.uri, [["job-id", ipp.NUMBER, [n]], ["requesting-user-name", ipp.NAME, [user]]], [], none)
+    if not a.ok and a.code != 0x0404 and a.code != 0x0406 { raise(a.says) }
+    return none
+}
+
+# It blinks or makes a sound, so that one can see which one it is.
+proc identify(uri, user) {
+    alloc a := ask(ipp.IDENTIFY, uri, [["requesting-user-name", ipp.NAME, [user]]], [], none)
+    if a.code == 0x0501 { raise("it cannot make itself known") }
+    if not a.ok { raise(a.says) }
+    return none
+}
