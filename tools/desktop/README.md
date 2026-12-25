@@ -91,7 +91,7 @@ not asked.
 
 ### Keyboards
 
-There are 39, by these names:
+There are 47, by these names:
 
 | | |
 | - | - |
@@ -99,7 +99,8 @@ There are 39, by these names:
 | West | `de`, `de-nodead` (without dead keys), `ch`, `ch-fr`, `fr`, `be`, `nl`, `ca`, `es`, `latam`, `pt`, `br`, `it` |
 | North | `dk`, `no`, `se`, `fi`, `is`, `ee`, `lv`, `lt` |
 | East and south | `pl`, `cz`, `sk`, `hu`, `ro`, `si`, `hr`, `tr` |
-| With a second alphabet | `bg`, `gr`, `ru`, `rs`, `ua` |
+| With a second alphabet | `bg`, `gr`, `ru`, `rs`, `ua`; `ara`, `ir` (Persian), `il` (Hebrew), `th` |
+| With an [input method](../typing/README.md) | `cn` (Chinese, by pinyin), `jp`, `jp-us` (Japanese), `kr` (Korean) |
 
 - **Dead keys**: `´` writes nothing, and `e` after it becomes é. Two of
   them go onto one letter (΄ ¨ ι is ΐ). With Space, or pressed twice, the
@@ -112,7 +113,13 @@ There are 39, by these names:
   with Space goes to the other alphabet and back, and so does a click on
   the sign in the bar that says which one is on (ABC or РУС). Shortcuts
   are always those of `us`: Ctrl+C is on the same key in both. A locked
-  screen begins with the letters of `us` as well.
+  screen begins with the letters of `us` as well. On an Arabic keyboard one
+  key writes the two letters لا, and in Persian Shift and Space write the
+  sign that keeps two letters apart.
+- **An input method** is changed to in the same way, and on keyboards of
+  Japan and Korea with 半角/全角, カタカナ/ひらがな and 한/영. The server only
+  says that it is on (`_OMG_KEYBOARD`); each program turns the letters into
+  text itself.
 - **Caps Lock** is for letters only, and for all of them: é becomes É,
   also where Shift makes a 2 of that key.
 
@@ -476,10 +483,9 @@ Tests: `tests/run.sh desktop-shell`.
 - Which program a window belongs to is known from its title, or because
   the program was just started: the runtime does not tell the server a
   name yet (L26 in the backlog). A guess can be wrong.
-- No input methods, so no Chinese, Japanese or Korean can be typed, and
-  no keyboards for alphabets that are written from right to left. The
-  keyboards were compared with those of X11 by program; nobody has typed on
-  real ones.
+- The keyboards were compared with those of X11 by program; nobody has
+  typed on real ones, and nobody who writes Chinese, Japanese or Korean
+  every day has tried the input methods.
 
 ## Speed of the window server
 

@@ -23,7 +23,7 @@ else
     fail "the tests build"
 fi
 # Only the fonts that come with OMG, and nobody's own words.
-ty_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts HOME="$TY_W/home" "$TY_W/typing_test" 2>&1 | tr -d '\r')
+ty_out=$(env -u OMG_SCALE -u OMG_THEME OMG_FONTS=tools/draw/fonts HOME="$TY_W/home" XDG_DATA_HOME="$TY_W/home/data" "$TY_W/typing_test" 2>&1 | tr -d '\r')
 ty_summary=$(printf '%s\n' "$ty_out" | sed -n 's/^PASS \[typing\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
 if [ -n "$ty_summary" ]; then
     pass "the methods, and fields and a terminal that use them: $ty_summary checks"
