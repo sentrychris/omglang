@@ -1,0 +1,337 @@
+;;;omg
+
+# tests/folders/damaged.omg: servers that answer nonsense
+#
+#     damaged record smb HOST PORT SHARE FILE       talks with a real server, and keeps its answers
+#     damaged record sftp FILE PROGRAM ARGS...      the same with an SFTP server on pipes
+#     damaged play smb|sftp FILE                    the same questions, and the answers from FILE
+#     damaged play smb|sftp FILE SEED TIMES         ... each time with something wrong in them
+#
+# The questions are always the same (`script`), so the answers fit. Without damage it prints
+# what came of each. With damage it only looks whether everything ends well: an answer that
+# makes no sense may give an error or end the connection, but never something that no program
+# should get, like a name with a / in it or more bytes than it has asked for, and it does not
+# take long either.
+
+import "../../tools/folders/lib/sftp.omg" as sftp
+import "../../tools/folders/lib/smb/files.omg" as files
+import "../../tools/folders/lib/smb/link.omg" as link
+import "../../tools/ssh/lib/sftp.omg" as answers
+import "std/json" as json
+import "std/list" as lists
+import "std/str" as str
+
+alloc SLOW := 3000                  # ms that no answer may take
+
+proc num(n) { return to_bytes([n >> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255]) }
+proc num_at(b, i) { return b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3] }
+
+# --- the questions ------------------------------------------------------------------------------
+
+proc words(what, v) {
+    if v == none or type_of(v) == 2 { return f"{v}" }
+    if what == "list" {
+        alloc names := [f"{a.name}:{a.kind}:{a.size}" for a in v]
+        return length(names) > 20 ? f"{length(names)} names" : str.join(lists.sort(names), " ")
+    }
+    if what == "read" { return f"{length(v)} bytes, the sum {sum(v)}" }
+    if what == "space" { return v.free <= v.total ? "some" : "odd" }
+    if what == "link_of" { return v }
+    return f"{v.kind} {v.size} bytes, mode {v.mode}"
+}
+proc sum(b) {
+    alloc s := 0
+    for x in b { s := (s * 31 + x) & 0xFFFFFFFF }
+    return s
+}
+# What no program should get.
+proc wrong(what, fault, v) {
+    if type_of(fault) != 2 or fault < 0 { return f"a fault that is none: {fault}" }
+    if fault != 0 { return none }
+    if what == "list" {
+        for a in v {
+            if a.name in ["", ".", ".."] or str.contains(a.name, "/") or str.contains(a.name, "\0") { return f"the name {json.stringify(a.name)}" }
+            if a.kind not in ["file", "dir", "link"] or a.size < 0 { return f"{a.name} is {a.kind} of {a.size} bytes" }
+        }
+    } elif what == "read" { return length(v) > 100_000 ? f"{length(v)} bytes" : none }
+    elif what == "link_of" { return type_of(v) != 4 ? "a link to no name" : none }
+    elif what in ["about", "set", "make_dir", "make_link"] and v != none { return v.kind not in ["file", "dir", "link"] or v.size < 0 ? f"{v.kind} of {v.size} bytes" : none }
+    return none
+}
+
+# Asks one after the other. `said(what, fault, value)` gets each answer.
+proc script(f, said) {
+    alloc ns := 1_700_000_000_000_000_000
+    alloc big := bytes_repeat(0, 100_000)
+    for i in 0..length(big) { big[i] := (i * i >> 7) & 255 }
+    alloc h := [none, none]
+    alloc steps := [
+        ["about", proc(t) { return f.about("", t) }],
+        ["space", proc(t) { return f.space(t) }],
+        ["make_dir", proc(t) { return f.make_dir("d", 0o755, t) }],
+        ["open", proc(t) { return f.open("d/a", {read: true, write: true, create: true, new: true, empty: false, mode: 0o644}, t) }],
+        ["write", proc(t) { return f.write(h[0], 0, big, t) }],
+        ["read", proc(t) { return f.read(h[0], 1000, 70_000, t) }],
+        ["read", proc(t) { return f.read(h[0], 90_000, 100_000, t) }],
+        ["set", proc(t) { return f.set("d/a", h[0], {size: 5000}, t) }],
+        ["set", proc(t) { return f.set("d/a", none, {mtime: ns, atime: ns}, t) }],
+        ["set", proc(t) { return f.set("d/a", none, {mode: 0o444}, t) }],
+        ["sync", proc(t) { return f.sync(h[0], t) }],
+        ["close", proc(t) { return f.close(h[0], t) }],
+        ["make_link", proc(t) { return f.make_link("d/Größe 語", "../anywhere", t) }],
+        ["link_of", proc(t) { return f.link_of("d/Größe 語", t) }],
+        ["link_of", proc(t) { return f.link_of("d/a", t) }],
+        ["about", proc(t) { return f.about("d/Größe 語", t) }],
+        ["about", proc(t) { return f.about("d/nothing", t) }],
+        ["list", proc(t) { return f.list("d", t) }],
+        ["list", proc(t) { return f.list("many", t) }],
+        ["rename", proc(t) { return f.rename("d/a", "d/b", false, t) }],
+        ["rename", proc(t) { return f.rename("d/b", "d/Größe 語", true, t) }],
+        ["rename", proc(t) { return f.rename("d/b", "d/Größe 語", false, t) }],
+        ["remove_dir", proc(t) { return f.remove_dir("d", t) }],
+        ["open", proc(t) { return f.open("d/Größe 語", {read: true, write: false, create: false, new: false, empty: false, mode: 0}, t) }],
+        ["remove", proc(t) { return f.remove("d/Größe 語", t) }],
+        ["close", proc(t) { return f.close(h[0], t) }],
+        ["remove", proc(t) { return f.remove("d/Größe 語", t) }],
+        ["remove_dir", proc(t) { return f.remove_dir("d", t) }],
+        ["list", proc(t) { return f.list("d", t) }]
+    ]
+    proc next(i) {
+        if i == length(steps) { return said("end", 0, none) }
+        alloc [what, start] := steps[i]
+        alloc once := [false]
+        return start(proc(fault, v) {
+            if once[0] { return said("twice", 1, what) }
+            once[0] := true
+            if what == "open" and fault == 0 { h[0] := v[0] }
+            said(what, fault, what == "open" ? none : v)
+            # what comes next needs an open file
+            return what == "open" and fault != 0 ? said("end", 0, none) : next(i + 1)
+        })
+    }
+    return next(0)
+}
+
+# --- a real server ------------------------------------------------------------------------------
+
+class Taped extends link.Link {
+    proc _message(m) {
+        append(tape, m[0:])
+        return super._message(m)
+    }
+}
+class TapedAnswers extends answers.Files {
+    proc _answer(i) {
+        append(tape, i.b[0:])
+        return super._answer(i)
+    }
+}
+alloc tape := []
+
+proc ends(l) {
+    loop not l.over and not over[0] {
+        alloc [r, w, ms] := l.wants()
+        alloc ready := tcp_poll(r, w, 10_000)
+        l.turn(ready[0], ready[1])
+    }
+    return none
+}
+alloc over := [false]
+
+proc record_smb(host, port, share, file) {
+    alloc at := {f: none}
+    alloc l := Taped(tcp_connect(host, port, 3000), {host: "nas", share: share, hides: false, must: false, versions: none, ciphers: none, signs: none, old: none}, {
+        agreed: proc() { return at.f.login({user: "guest", domain: "", password: ""}) },
+        refused: proc(wrong, why) { raise(why) },
+        begun: proc() { return script(files.Files(at.f, ""), show) },
+        lost: proc(why, again) { raise(why) }
+    })
+    at.f := l
+    ends(l)
+    return keep(file)
+}
+proc record_sftp(file, argv) {
+    alloc p := process_start(argv, {stdin: "pipe", stdout: "pipe"})
+    alloc at := {f: none}
+    alloc s := sftp.Sftp(p.stdout, p.stdin, base, {
+        begun: proc(fault) { return script(at.f, show) },
+        lost: proc(why) { raise(why) }
+    })
+    at.f := s
+    alloc taped := TapedAnswers({over: false})
+    taped.ch := s.f.ch
+    s.f := taped
+    ends(s)
+    return keep(file)
+}
+alloc base := "."
+proc show(what, fault, v) {
+    if what == "end" { over[0] := true } else { emit f"{what}: {fault == 0 ? words(what, v) : f"fault {fault}"}" }
+    return none
+}
+proc keep(file) {
+    alloc h := file_open(file, "wb")
+    for m in tape { file_write(h, num(length(m)) + m) }
+    file_close(h)
+    return none
+}
+
+# --- a made-up one ------------------------------------------------------------------------------
+
+alloc rnd := [1]
+proc any(n) {
+    rnd[0] := (rnd[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    return (rnd[0] >> 8) % n
+}
+
+alloc NUMBERS := [0, 1, 2, 3, 7, 8, 0x40, 0x7F, 0x80, 0xFF, 0x100, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF]
+proc damaged(m, little) {
+    m := m[0:]
+    for i in 0..1 + any(3) {
+        if length(m) == 0 { return m }
+        # Most of what counts is near the beginning, but not in the head: what is wrong there
+        # is seen at once.
+        alloc head := any(5) == 0 ? 0 : little ? 64 : 5
+        if head >= length(m) { head := 0 }
+        alloc size := length(m) - head
+        alloc at := head + any(any(2) == 0 ? (size < 200 ? size : 200) : size)
+        alloc what := any(8)
+        if what < 3 { m[at] := any(256) } elif what < 6 {
+            alloc n := NUMBERS[any(length(NUMBERS))]
+            alloc wide := [1, 2, 4, 8][any(4)]
+            for j in 0..wide { if at + j < length(m) { m[at + j] := (n >> 8 * (little ? j : wide - 1 - j)) & 255 } }
+        } elif what == 6 { m := m[:at] } else { m := m + random(any(100)) }
+    }
+    return m
+}
+proc random(n) {
+    alloc b := bytes_repeat(0, n)
+    for i in 0..n { b[i] := any(256) }
+    return b
+}
+
+class Played extends link.Link {
+    proc close() {
+        self.over := true
+        return none
+    }
+}
+
+class PlayedSftp extends sftp.Sftp {
+    proc close_all() {
+        self.over := true
+        return none
+    }
+}
+
+# One time through all questions. `spoil(i, m)` gives the answers that come instead of m.
+proc play(kind, h, all, spoil, said) {
+    alloc at := {f: none, over: false, why: ""}
+    alloc heard := proc(what, fault, v) {
+        if what == "end" { at.over := true }
+        return said(what, fault, v)
+    }
+    alloc begun := proc(f) { return script(f, heard) }
+    alloc lost := proc(why, again) {
+        at.over := true
+        at.why := f"{why}"
+        return none
+    }
+    if kind == "smb" {
+        at.f := Played(h, {host: "nas", share: "public", hides: false, must: false, versions: none, ciphers: none, signs: none, old: none}, {
+            agreed: proc() { return at.f.login({user: "guest", domain: "", password: ""}) },
+            refused: proc(wrong, why) { return lost(why, false) },
+            begun: proc() { return begun(files.Files(at.f, "")) },
+            lost: lost
+        })
+    } else {
+        at.f := PlayedSftp(h, h, base, {begun: proc(fault) { return fault != 0 ? lost(f"fault {fault}", false) : begun(at.f) }, lost: proc(why) { return lost(why, true) }})
+    }
+    alloc i := 0
+    loop i < length(all) and not at.over and not at.f.over {
+        for m in spoil(i, all[i]) {
+            if at.over { break }
+            if kind == "smb" {
+                try { at.f._message(m) } except e { at.f.fail(e) }
+                at.f.out := []
+            } else {
+                try {
+                    at.f.f._feed(num(length(m)) + m)
+                    if not at.f.known and at.f.f.version != none { at.f._begin() }
+                } except e { lost(e, true) }
+                at.f.waits := []
+            }
+        }
+        i += 1
+    }
+    return at
+}
+
+proc main() {
+    alloc a := args
+    if length(a) >= 3 and a[1] == "record" {
+        if a[2] == "smb" { record_smb(a[3], int(a[4]), a[5], a[6]) } else {
+            base := env_get("PWD")
+            record_sftp(a[3], a[4:])
+        }
+        exit(0)
+    }
+    if length(a) < 4 {
+        exit_with_error("usage: damaged play smb|sftp FILE [SEED TIMES]")
+    }
+
+    alloc all := []
+    alloc file := file_open(a[3], "rb")
+    alloc b := file_read(file, 1 << 24)
+    file_close(file)
+    alloc from := 0
+    loop from < length(b) {
+        append(all, b[from + 4:from + 4 + num_at(b, from)])
+        from += 4 + num_at(b, from)
+    }
+    # a connection that nobody reads from
+    alloc waiting := tcp_listen("127.0.0.1", 0)
+    alloc h := tcp_connect("127.0.0.1", int(tcp_local(waiting)[length("127.0.0.1:"):]), 3000)
+
+    if length(a) == 4 {
+        alloc got := play(a[2], h, all, proc(i, m) { return [m] }, show)
+        if got.why != "" { emit f"lost: {got.why}" }
+        exit(0)
+    }
+
+    alloc reasons := {}
+    alloc slowest := 0
+    alloc failed := 0
+    for n in 0..int(a[5]) {
+        alloc seed := int(a[4]) + n
+        rnd[0] := seed
+        any(2)
+        alloc many := 1 + any(2)
+        alloc where := [any(length(all)) for k in 0..many]
+        alloc bad := none
+        alloc start := clock_ms()
+        alloc got := play(a[2], h, all, proc(i, m) {
+            if i not in where { return [m] }
+            alloc how := any(10)
+            return how == 0 ? [] : how == 1 ? [m, m[0:]] : how == 2 ? [all[any(length(all))]] : [damaged(m, a[2] == "smb")]
+        }, proc(what, fault, v) {
+            if what == "end" { return none }
+            alloc w := what == "twice" ? f"two answers to {v}" : wrong(what, fault, v)
+            if w != none { bad := f"{what}: {w}" }
+            return none
+        })
+        alloc ms := clock_ms() - start
+        if ms > slowest { slowest := ms }
+        if ms > SLOW { bad := f"took {ms} ms" }
+        if bad != none {
+            emit f"seed {seed}: {bad}"
+            failed += 1
+        }
+        alloc why := got.why
+        reasons[why] := (has_key(reasons, why) ? reasons[why] : 0) + 1
+    }
+    if env_get("REASONS") != none { for k, v in reasons { emit f"{v} x {json.stringify(k)}" } }
+    emit f"{a[5]} times: {failed} with something that no program should get"
+    return none
+}
+main()
