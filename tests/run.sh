@@ -38,6 +38,7 @@ BESIDE=(
     shell
     unix
     ssh
+    folders
     tools
     http
     db
