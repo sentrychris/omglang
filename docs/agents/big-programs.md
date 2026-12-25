@@ -212,7 +212,9 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`,
 `signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `local.omg`,
 `syscall.omg`, `syssock.omg`, `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
-OMGFS 2 partition pre-loaded with 12 starter files, and writes bootable
+OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel
+with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
+on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
 its own page tables (nothing writable is executable, guard pages below
@@ -234,7 +236,7 @@ powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox 
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS 2 + all 12 starter files, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
+OMGFS 2 + all 12 starter files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
@@ -279,7 +281,7 @@ the header of a table copy is written last, after a flush.
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
 (about two minutes): it boots the image in QEMU and reads the kernel's
 self-test verdict from COM1. It needs `qemu-system-x86_64`
-(`apt-get install qemu-system-x86`) and skips itself without it. A new
+(`apt-get install qemu-system-x86 ovmf`) and skips itself without it. A new
 kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or
 in the suite if it has to be driven from outside. Kernel options for
 tests come from the command line (`boot_opt("...")` in `hal.omg`).

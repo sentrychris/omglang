@@ -4,10 +4,11 @@
 # 1. Static-checks tools/os/build_os.omg with `omg --check`.
 # 2. AOT-builds tools/os/build_os.omg and builds default omgos.{img,vhd}.
 # 3. Verifies disk layout using pure OMG (zero Python/Node dependency):
-#    exact 16 MiB / 16 MiB + 512 B image sizes, MBR boot signature & active
+#    exact 20 MiB / 20 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS 2 superblock at
-#    LBA 2048, all 12 starter files by way of the file table, and
+#    LBA 2048, all 12 starter files by way of the file table, the EFI system
+#    partition at LBA 32768 with a BOOTX64.EFI that holds the same kernel, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
 #    valid custom.{img,vhd} images with a distinct kernel-derived VHD UUID.
@@ -29,7 +30,7 @@ OS_W="$TMPDIR_TEST/os"
 mkdir -p "$OS_W"
 
 # === Static Check & Default Image Build ======================================
-section "OMG-OS: build_os.omg static check & 16 MiB disk image build (tools/os)"
+section "OMG-OS: build_os.omg static check & 20 MiB disk image build (tools/os)"
 
 chk_raw=$("$OMG_NATIVE" --check tools/os/build_os.omg 2>&1)
 chk_rc=$?
@@ -40,10 +41,11 @@ else
     fail "tools/os/build_os.omg passes --check with 0 diagnostics" "rc=$chk_rc out=$chk_out"
 fi
 
-# Copy kernel sources beside the temporary AOT-built builder so module_file
-# resolution finds kernel/*.omg without writing build artifacts into tools/os/.
-rm -rf "$OS_W/kernel"
+# Copy the sources beside the temporary AOT-built builder so module_file
+# resolution finds them without writing build artifacts into tools/os/.
+rm -rf "$OS_W/kernel" "$OS_W/efi"
 cp -r tools/os/kernel "$OS_W/kernel"
+cp -r tools/os/efi "$OS_W/efi"
 
 build_tool_out=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OS_W/build_os" 2>&1 | tr -d '\r')
 if is_executable "$OS_W/build_os"; then
@@ -75,7 +77,7 @@ else
 fi
 
 # === Pure-OMG Binary Verification of omgos.img & omgos.vhd ===================
-section "OMG-OS: Pure-OMG binary verification (MBR, Stage 2, Kernel, OMGFS, VHD)"
+section "OMG-OS: Pure-OMG binary verification (MBR, Stage 2, Kernel, OMGFS, UEFI, VHD)"
 
 cat <<'EOF' > "$OS_W/verify_os.omg"
 ;;;omg
@@ -84,8 +86,8 @@ cat <<'EOF' > "$OS_W/verify_os.omg"
 # Usage: omg verify_os.omg <img_path> <vhd_path> <reported_kernel_bytes>
 
 alloc SECTOR_SIZE := 512
-alloc DISK_BYTES := 16_777_216
-alloc VHD_BYTES := 16_777_728
+alloc DISK_BYTES := 20_971_520
+alloc VHD_BYTES := 20_972_032
 alloc KERNEL_LBA := 16
 alloc KERNEL_MAX_BYTES := 2032 * 512      # 1,040,384 B (1,016 KiB)
 alloc FS_LBA_START := 2048
@@ -93,6 +95,8 @@ alloc FS_SECTORS := 30_720
 alloc FS_BLOCK := 4096
 alloc FS_BLOCKS := 3840
 alloc FS_TABLE := 30                      # blocks in one copy of the file table
+alloc ESP_LBA_START := 32_768
+alloc ESP_SECTORS := 8192
 
 alloc failures := 0
 
@@ -105,6 +109,10 @@ proc bad(tag, msg) {
     failures += 1
     emit f"FAIL {tag} {msg}"
     return none
+}
+
+proc u16_le(b, o) {
+    return b[o] | (b[o + 1] << 8)
 }
 
 proc u16_be(b, o) {
@@ -169,6 +177,77 @@ proc hex_byte(v) {
     return digits[(v >> 4) & 0xF] + digits[v & 0xF]
 }
 
+# The first cluster and the size of `name` in a FAT directory, or none.
+proc fat_find(dir, name) {
+    alloc at := 0
+    loop at < length(dir) and dir[at] != 0 {
+        if bytes_to_string(dir[at:at + 11]) == name {
+            return [u16_le(dir, at + 26), u32_le(dir, at + 28)]
+        }
+        at += 32
+    }
+    return none
+}
+
+# The contents of \EFI\BOOT\BOOTX64.EFI, found the way a firmware does: by the
+# numbers in the boot sector and cluster by cluster. Says what is wrong
+# and returns none, or returns the bytes.
+proc read_bootx64(h) {
+    alloc at := ESP_LBA_START * SECTOR_SIZE
+    alloc bpb := read_at(h, at, SECTOR_SIZE)
+    alloc bytes_sector := u16_le(bpb, 11)
+    alloc per_cluster := bpb[13]
+    alloc fat_sectors := u16_le(bpb, 22)
+    alloc root_entries := u16_le(bpb, 17)
+    alloc total := u16_le(bpb, 19)
+    if bpb[510] != 0x55 or bpb[511] != 0xAA or bytes_sector != SECTOR_SIZE or total != ESP_SECTORS or u32_le(bpb, 28) != ESP_LBA_START {
+        return bad("efi", "bad boot sector")
+    }
+    alloc fat_at := at + u16_le(bpb, 14) * SECTOR_SIZE
+    alloc root_at := fat_at + bpb[16] * fat_sectors * SECTOR_SIZE
+    alloc data_at := root_at + root_entries * 32
+    alloc clusters := (at + total * SECTOR_SIZE - data_at) // (per_cluster * SECTOR_SIZE)
+    if clusters < 4085 or clusters >= 65_525 or fat_sectors * 256 < clusters + 2 {
+        return bad("efi", f"{clusters} clusters are not FAT16")
+    }
+    alloc fat := read_at(h, fat_at, fat_sectors * SECTOR_SIZE)
+    if bytes_equal(fat, read_at(h, fat_at + fat_sectors * SECTOR_SIZE, fat_sectors * SECTOR_SIZE)) == false {
+        return bad("efi", "the two tables differ")
+    }
+    alloc step := per_cluster * SECTOR_SIZE
+    alloc dir := read_at(h, root_at, root_entries * 32)
+    for name in ["EFI        ", "BOOT       "] {
+        alloc sub := fat_find(dir, name)
+        if sub == none {
+            return bad("efi", f"no directory {name}")
+        }
+        dir := read_at(h, data_at + (sub[0] - 2) * step, step)
+    }
+    alloc file := fat_find(dir, "BOOTX64 EFI")
+    if file == none {
+        return bad("efi", "no BOOTX64.EFI")
+    }
+    alloc out := bytes_repeat(0, file[1])
+    alloc c := file[0]
+    alloc done := 0
+    loop done < file[1] {
+        if c < 2 or c >= clusters + 2 {
+            return bad("efi", f"the chain of clusters ends after {done} bytes")
+        }
+        alloc n := step
+        if n > file[1] - done {
+            n := file[1] - done
+        }
+        bytes_copy(read_at(h, data_at + (c - 2) * step, n), 0, out, done, n)
+        done += n
+        c := u16_le(fat, c * 2)
+    }
+    if c < 0xFFF8 {
+        return bad("efi", "the chain of clusters goes on after the end")
+    }
+    return out
+}
+
 proc main() {
     if length(args) < 4 {
         emit "FAIL usage expected <img_path> <vhd_path> <kernel_bytes>"
@@ -197,8 +276,9 @@ proc main() {
     alloc p1_type := mbr[450]
     alloc p1_lba := u32_le(mbr, 454)
     alloc p1_secs := u32_le(mbr, 458)
-    if sig_ok and p1_boot == 0x80 and p1_type == 0x83 and p1_lba == FS_LBA_START and p1_secs == FS_SECTORS {
-        ok("mbr", "sig=0x55AA boot=0x80 type=0x83 lba=2048 secs=30720")
+    alloc p2_ok := mbr[462] == 0 and mbr[466] == 0xEF and u32_le(mbr, 470) == ESP_LBA_START and u32_le(mbr, 474) == ESP_SECTORS
+    if sig_ok and p2_ok and p1_boot == 0x80 and p1_type == 0x83 and p1_lba == FS_LBA_START and p1_secs == FS_SECTORS {
+        ok("mbr", "sig=0x55AA boot=0x80 type=0x83 lba=2048 secs=30720, type=0xEF lba=32768 secs=8192")
     } else {
         bad("mbr", f"sig={mbr[510]},{mbr[511]} boot={p1_boot} type={p1_type} lba={p1_lba} secs={p1_secs}")
     }
@@ -336,8 +416,8 @@ proc main() {
     }
     alloc uuid_hex := list_join(uuid_parts, "")
 
-    if cookie == "conectix" and feats == 0x0000_0002 and fmt_ver == 0x0001_0000 and doff_ok and orig_sz == DISK_BYTES and cur_sz == DISK_BYTES and cyls == 481 and heads == 4 and spt == 17 and dtype == 2 and stored_crc == calc_crc {
-        ok("vhd_footer", f"conectix fixed CHS=481/4/17 crc=0x{hex(stored_crc)} uuid={uuid_hex}")
+    if cookie == "conectix" and feats == 0x0000_0002 and fmt_ver == 0x0001_0000 and doff_ok and orig_sz == DISK_BYTES and cur_sz == DISK_BYTES and cyls == 602 and heads == 4 and spt == 17 and dtype == 2 and stored_crc == calc_crc {
+        ok("vhd_footer", f"conectix fixed CHS=602/4/17 crc=0x{hex(stored_crc)} uuid={uuid_hex}")
     } else {
         bad("vhd_footer", f"cookie={cookie} feats=0x{hex(feats)} fmt=0x{hex(fmt_ver)} doff={doff_ok} sz={orig_sz}/{cur_sz} chs={cyls}/{heads}/{spt} type={dtype} crc=0x{hex(stored_crc)}!=0x{hex(calc_crc)}")
     }
@@ -351,6 +431,28 @@ proc main() {
         ok("vhd_sync", "VHD payload matches raw image (MBR, Stage 2, kernel, OMGFS)")
     } else {
         bad("vhd_sync", "VHD payload differs from raw .img")
+    }
+
+    # 9. UEFI: a PE file for x86-64 and UEFI, with the kernel of LBA 16 in it
+    alloc efi := read_bootx64(hi)
+    if efi != none {
+        alloc pe := u32_le(efi, 0x3C)
+        alloc kernel_at := 0
+        alloc k := 0
+        loop k < u16_le(efi, pe + 6) {
+            alloc sec := pe + 24 + u16_le(efi, pe + 20) + k * 40
+            if cstr_from_bytes(efi, sec, 8) == ".kernel" {
+                kernel_at := u32_le(efi, sec + 20)
+            }
+            k += 1
+        }
+        if bytes_to_string(efi[:2]) != "MZ" or u32_le(efi, pe) != 0x4550 or u16_le(efi, pe + 4) != 0x8664 or u16_le(efi, pe + 24 + 68) != 10 {
+            bad("efi", "BOOTX64.EFI is not a PE file for x86-64 and UEFI")
+        } elif kernel_at == 0 or bytes_equal(efi[kernel_at:kernel_at + ksize], read_at(hi, KERNEL_LBA * SECTOR_SIZE, ksize)) == false {
+            bad("efi", "the kernel in BOOTX64.EFI is not the one at LBA 16")
+        } else {
+            ok("efi", f"BOOTX64.EFI {length(efi)} B, kernel at 0x{hex(kernel_at)}")
+        }
     }
 
     file_close(hi)
@@ -381,14 +483,15 @@ check_verify_tag() {
     fi
 }
 
-check_verify_tag sizes       "omgos.img is 16,777,216 B & omgos.vhd is 16,777,728 B" "$verify_out"
-check_verify_tag mbr         "MBR signature 0x55 0xAA & active OMGFS partition 1 (LBA 2048, 30720 sectors)" "$verify_out"
+check_verify_tag sizes       "omgos.img is 20,971,520 B & omgos.vhd is 20,972,032 B" "$verify_out"
+check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS (LBA 2048, 30720 sectors), EFI system (LBA 32768, 8192 sectors)" "$verify_out"
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS 2 superblock at LBA 2048 (3840 blocks of 4096 bytes, 30 for the file table)" "$verify_out"
 check_verify_tag omgfs_files "All 12 starter files are in the file table, with their contents where it says" "$verify_out"
-check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 481/4/17, CRC match)" "$verify_out"
+check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 602/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
+check_verify_tag efi         "The FAT16 partition has a BOOTX64.EFI for UEFI with the same kernel" "$verify_out"
 assert_eq "Pure-OMG image verifier exits 0" "0" "$verify_rc"
 
 omgos_uuid=$(printf '%s\n' "$verify_out" | sed -n 's/^PASS vhd_footer .*uuid=\([0-9a-f]*\).*/\1/p' | head -n 1)
@@ -419,10 +522,10 @@ custom_vraw=$("$OMG_NATIVE" "$OS_W/verify_os.omg" "$OS_W/custom.img" "$OS_W/cust
 custom_vrc=$?
 custom_verify=$(printf '%s' "$custom_vraw" | tr -d '\r')
 custom_pass_cnt=$(printf '%s\n' "$custom_verify" | grep -c '^PASS ')
-if [ "$custom_vrc" = 0 ] && [ "$custom_pass_cnt" = 8 ]; then
-    pass "custom --kernel images pass all 8 binary layout & VHD checksum checks"
+if [ "$custom_vrc" = 0 ] && [ "$custom_pass_cnt" = 9 ]; then
+    pass "custom --kernel images pass all 9 binary layout & VHD checksum checks"
 else
-    fail "custom --kernel images pass all 8 binary layout & VHD checksum checks" "rc=$custom_vrc pass_cnt=$custom_pass_cnt out=$custom_verify"
+    fail "custom --kernel images pass all 9 binary layout & VHD checksum checks" "rc=$custom_vrc pass_cnt=$custom_pass_cnt out=$custom_verify"
 fi
 
 custom_uuid=$(printf '%s\n' "$custom_verify" | sed -n 's/^PASS vhd_footer .*uuid=\([0-9a-f]*\).*/\1/p' | head -n 1)

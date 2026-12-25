@@ -2,7 +2,7 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 12 starter files, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 12 starter files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
 OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE, SATA (AHCI) or NVMe disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
@@ -22,7 +22,7 @@ bin/omg tools/os/build_os.omg omgos
 bin\omg.exe tools\os\build_os.omg omgos
 ```
 
-This produces `omgos.img` (`16,777,216` bytes, raw disk image) and `omgos.vhd` (`16,777,728` bytes, Fixed VHD with valid `conectix` footer and checksum).
+This produces `omgos.img` (`20,971,520` bytes, raw disk image) and `omgos.vhd` (`20,972,032` bytes, Fixed VHD with valid `conectix` footer and checksum).
 
 > **Tip (sub-second rebuilds):** Compile the builder once to a native binary beside `tools/os/kernel/` for sub-second kernel iteration:
 >
@@ -66,6 +66,12 @@ Add `-M q35` for a machine with a SATA disk instead of an IDE one. For an NVMe d
 qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std -device sb16
 ```
 
+The same image also starts from UEFI. QEMU's UEFI firmware is the package `ovmf` (`edk2-ovmf` on Fedora and Arch), and where it puts its files differs:
+
+```sh
+./tools/os/run-qemu.sh omgos.img -bios /usr/share/ovmf/OVMF.fd
+```
+
 #### Network cards
 
 The kernel drives four Intel gigabit cards. Each is tested in QEMU on every pull request; none has been tried on a real machine yet.
@@ -79,7 +85,7 @@ The kernel drives four Intel gigabit cards. Each is tested in QEMU on every pull
 
 ### 4. Boot on Real x86-64 Hardware
 
-`omgos.img` is a standard legacy-BIOS MBR raw disk image. On an x86-64 machine configured for Legacy BIOS / CSM boot with VESA VBE 32bpp graphics, PS/2 (or BIOS USB legacy emulation) input, write `omgos.img` directly to a spare disk or USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
+`omgos.img` is a raw disk image with an MBR partition table that starts both ways: from a legacy BIOS (or a UEFI firmware's CSM), with VESA VBE 32bpp graphics, and from UEFI, through `\EFI\BOOT\BOOTX64.EFI` on its second partition. Secure Boot has to be off, because that file is not signed. Started by UEFI, a PC whose chipset has the old 8254 timer switched off is refused with a message for now. UEFI has been tried in QEMU only, not on a real machine. On an x86-64 machine with PS/2 (or USB legacy emulation) input, write `omgos.img` directly to a spare disk or USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
 
 Files are kept on the disk that holds the image, if that is an IDE disk, a SATA disk whose controller is in AHCI or IDE mode, or an NVMe disk with 512-byte sectors, which nearly all have as delivered. There is no driver for USB sticks or RAID mode yet: the system starts from them but shows no files and saves none. `lsdisk` in the terminal says what was found. Other disks are only read, one sector each, to see whether they hold OMGFS. `reboot` and `shutdown` let the disks finish first. The SATA and NVMe drivers have so far run in QEMU only.
 
@@ -135,6 +141,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
+| [`tools/os/efi/loader.omg`](efi/loader.omg) | The UEFI loader, not part of the kernel: chooses a graphics mode, turns the firmware's memory map into the BIOS's format, ends the firmware's services, and puts the kernel, page tables, GDT and `BOOT_INFO` where the BIOS boot loader puts them |
 
 ### Network
 
@@ -268,22 +275,25 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0002_A000` – `0x0002_AFFF` | 4 KiB | Hand-assembled privileged instructions (`cpu.omg`) |
 | `0x0002_B000` – `0x0002_BFFF` | 4 KiB | TSS |
 | `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
-| `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, grows down; the page below it is absent) |
+| `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
 | `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000` – `0x0040_3FFF` | 16 KiB | PMM 4 KiB page allocation bitmap (131,072 pages = 512 MiB tracked) |
 | `0x0041_0000`+ | dynamic | PMM-allocated physical pages: coalescing kernel heap (4–16 MiB), GUI double-buffer & pre-rendered wallpaper, OMG-VM arenas, task stacks |
 | MMIO (VBE LFB) | ~3 MiB | VESA VBE 32-bit Linear Framebuffer (identity-mapped within 0–4 GiB) |
 
-### 16 MiB Disk & Fixed VHD Map
+Started by UEFI, the kernel finds the same things in the same places, except those that belong to the BIOS boot loader (below `0x5000`, and Stage 1, Stage 2 and the bounce buffer). `0x0002_6000` holds one more page table then, if the firmware put the loader above 4 GiB.
+
+### 20 MiB Disk & Fixed VHD Map
 
 | Sector (LBA) | Byte Offset | Size | Contents |
 | ------------ | ----------- | ---- | -------- |
-| `0` | `0x000000` | 512 B | Stage 1 MBR bootloader, active partition #1 (`0x80`, type `0x83`, LBA `2048`, `30,720` sectors), signature `0x55AA` |
+| `0` | `0x000000` | 512 B | Stage 1 MBR bootloader, active partition #1 (`0x80`, type `0x83`, LBA `2048`, `30,720` sectors), partition #2 (type `0xEF`, LBA `32768`, `8,192` sectors), signature `0x55AA` |
 | `1` – `8` | `0x000200` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `9` – `15` | `0x001200` | 3.5 KiB | Reserved |
 | `16` – `2047` | `0x002000` | ≤ 1,016 KiB | 64-bit OMG kernel flat binary (loaded to `0x0010_0000`, starts with `0xFC` `cld`) |
 | `2048` – `32767` | `0x100000` | 15 MiB | The [OMGFS 2](#filesystem) filesystem, 3,840 blocks of 4 KiB: superblock (block 0), the headers of the two copies of the file table (1 and 2), the copies (3 – 32 and 33 – 62), and the contents of files (63 on) |
-| *(VHD only)* | `0x1000000` | 512 B | Microsoft Fixed VHD footer (`"conectix"`, v1.0, disk type `2`, CHS `481/4/17`, deterministic kernel-derived UUID v4, one's-complement checksum) |
+| `32768` – `40959` | `0x1000000` | 4 MiB | EFI system partition: FAT16 with `\EFI\BOOT\BOOTX64.EFI`, a PE file with the loader and the same kernel as at LBA `16` |
+| *(VHD only)* | `0x1400000` | 512 B | Microsoft Fixed VHD footer (`"conectix"`, v1.0, disk type `2`, CHS `602/4/17`, deterministic kernel-derived UUID v4, one's-complement checksum) |
 
 ---
 
@@ -491,13 +501,13 @@ Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~4 secon
 tests/run.sh os
 ```
 
-Boot it for real in QEMU with no window (~80 seconds; needs `qemu-system-x86_64`, and skips itself without it). CI runs this on every pull request:
+Boot it for real in QEMU with no window (~80 seconds; needs `qemu-system-x86_64` and OVMF, and skips itself without them). CI runs this on every pull request:
 
 ```sh
 tests/run.sh os-boot
 ```
 
-It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, runs compiled OMG programs on a second machine (input, memory, three at once, and ones that reach for the kernel's memory) and on a third (files and directories, a full disk, and `omg` compiling a program that then runs), cuts machines off in the middle of writing and looks at their disks from outside, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
+It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, runs compiled OMG programs on a second machine (input, memory, three at once, and ones that reach for the kernel's memory) and on a third (files and directories, a full disk, and `omg` compiling a program that then runs), cuts machines off in the middle of writing and looks at their disks from outside, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), starts the same image from UEFI, makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
 
 ### Boot Self-Test
 
