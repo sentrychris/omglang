@@ -1,0 +1,856 @@
+;;;omg
+
+# tests/pictures/pictures_test.omg
+#
+# Tests of the picture viewer, tools/apps/pictures, without a window:
+# first how it scales, turns and reads pictures, then the whole of it
+# with the keys and the mouse of a user. Run from the root of the
+# repository:
+#
+#     omg --build tests/pictures/pictures_test.omg pictures_test
+#     OMG_FONTS=tools/draw/fonts ./pictures_test FOLDER
+#
+# FOLDER is where it may write. With --quick the last test, a user who
+# does things at random, takes fewer steps. With --random SEED STEPS it
+# only does things at random, for a longer hunt than each run can take.
+# With --speed FILE it says how long a picture takes.
+#
+# The program is its own helper: the viewer starts it to unpack a
+# picture, as omg-pictures starts itself.
+
+import "std/test" as test
+import "std/str" as str
+import "../../tools/draw/canvas.omg" as canvas
+import "../../tools/draw/image.omg" as image
+import "../../tools/draw/png.omg" as png
+import "../../tools/ui/ui.omg" as ui
+import "../../tools/ui/theme.omg" as theme
+import "../../tools/apps/pictures/look.omg" as look
+import "../../tools/apps/pictures/pages.omg" as pages
+import "../../tools/apps/pictures/read.omg" as read
+import "../../tools/apps/pictures/view.omg" as view
+
+if read.serve(args) { exit(0) }
+
+alloc t := test.suite("pictures")
+alloc folder := args[1]
+alloc now := [0]                   # the clock of the window
+alloc PAGES := "tests/browser/pages/"
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+alloc seed := [1]
+proc random(n) {
+    seed[0] := (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed[0] >> 8) % n
+}
+
+# --- files --------------------------------------------------------------------------
+
+proc bytes_of(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+proc put(name, data) {
+    alloc h := file_open(f"{folder}/{name}", "wb")
+    try { file_write(h, type_of(data) == 4 ? string_bytes(data) : to_bytes(data)) } finally { file_close(h) }
+    return f"{folder}/{name}"
+}
+# A picture in which each pixel says where it is.
+proc places(w, h, clear) {
+    alloc d := bytes_repeat(255, w * h * 4)
+    for i in 0..w * h {
+        d[i * 4] := i % w * 3 & 255
+        d[i * 4 + 1] := i // w * 3 & 255
+        d[i * 4 + 2] := (i % w * 3 >> 8 << 4) | (i // w * 3 >> 8)
+        if clear { d[i * 4 + 3] := i * 37 & 255 }
+    }
+    return [w, h, d]
+}
+proc put_picture(name, w, h) { return put(name, png.encode(places(w, h, false))) }
+
+# A GIF whose frames are each of one colour. They are not packed: after
+# every number comes "forget what you learnt".
+proc film(w, h, colors, delay, loops) {
+    alloc b := string_bytes("GIF89a") + to_bytes([w, 0, h, 0, 0x81, 0, 0])
+    for c in [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]] { b := b + to_bytes(c) }
+    if loops >= 0 { b := b + to_bytes([0x21, 0xFF, 11]) + string_bytes("NETSCAPE2.0") + to_bytes([3, 1, loops, 0, 0]) }
+    for color in colors {
+        b := b + to_bytes([0x21, 0xF9, 4, 0, delay, 0, 0, 0, 0x2C, 0, 0, 0, 0, w, 0, h, 0, 0, 2])
+        alloc bits := 0
+        alloc n := 0
+        alloc out := []
+        proc code(c) {
+            bits |= c << n
+            n += 3
+            loop n >= 8 {
+                append(out, bits & 255)
+                bits >>= 8
+                n -= 8
+            }
+        }
+        for i in 0..w * h {
+            code(4)
+            code(color)
+        }
+        code(5)
+        append(out, bits & 255)
+        loop length(out) > 0 {
+            alloc some := out[0:200]
+            b := b + to_bytes([length(some)]) + to_bytes(some)
+            out := out[length(some):]
+        }
+        b := b + to_bytes([0])
+    }
+    return b + to_bytes([0x3B])
+}
+
+# --- scaling --------------------------------------------------------------------------
+
+# fn(x, y) for all of w x h places, row by row.
+proc each_place(w, h, fn) {
+    alloc out := []
+    for y in 0..h {
+        for x in 0..w { append(out, fn(x, y)) }
+    }
+    return out
+}
+
+# What turning means, one pixel at a time.
+proc turned_slowly(im, turns, mirrored) {
+    alloc w := im[0]
+    alloc h := im[1]
+    alloc pixels := each_place(w, h, proc(x, y) { return im[2][(y * w + x) * 4:(y * w + x) * 4 + 4] })
+    alloc old := pixels
+    if mirrored { pixels := each_place(w, h, proc(x, y) { return old[y * w + w - 1 - x] }) }
+    for i in 0..turns {
+        # what was at the bottom left comes to the top left
+        old := pixels
+        pixels := each_place(h, w, proc(x, y) { return old[(h - 1 - x) * w + y] })
+        alloc was := w
+        w := h
+        h := was
+    }
+    alloc out := []
+    for p in pixels { out := [*out, *p] }
+    return [w, h, to_bytes(out)]
+}
+
+proc test_turning() {
+    alloc im := places(5, 3, true)
+    alloc pic := look.picture(im)
+    alloc wrong := []
+    for turns in 0..4 {
+        for mirrored in [false, true] {
+            alloc v := look.View(pic, turns, mirrored)
+            alloc want := turned_slowly(im, turns, mirrored)
+            if v.whole() != want or [v.w, v.h] != [want[0], want[1]] { append(wrong, [turns, mirrored]) }
+            if v.turned(1).whole() != turned_slowly(want, 1, false) or v.turned(-1).turned(1).whole() != want { append(wrong, "turned") }
+            if v.mirror().whole() != turned_slowly(want, 0, true) or v.flip().whole() != turned_slowly(want, 2, true) { append(wrong, "mirror") }
+            alloc c := v.color(1, 2)
+            if c != [want[2][(2 * want[0] + 1) * 4 + k] for k in 0..4] { append(wrong, "color") }
+        }
+    }
+    same("turned and mirrored in all eight ways", wrong, [])
+    # The numbers that cameras write, by what the standard says is where:
+    # the row 0 and the column 0 of the file, as they are seen.
+    alloc sides := [["top", "left"], ["top", "right"], ["bottom", "right"], ["bottom", "left"], ["left", "top"], ["right", "top"], ["right", "bottom"], ["left", "bottom"]]
+    alloc two := [2, 2, to_bytes([10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255])]
+    for n in 1..9 {
+        alloc held := read.HELD[n]
+        alloc d := look.View(look.picture(two), held[0], held[1]).whole()[2]
+        alloc seen := {top: [d[0], d[4]], bottom: [d[8], d[12]], left: [d[0], d[8]], right: [d[4], d[12]]}
+        holds(f"a camera held in way {n}", both(seen[sides[n - 1][0]], 10, 20) and both(seen[sides[n - 1][1]], 10, 30))
+    }
+}
+proc both(list, a, b) { return list == [a, b] or list == [b, a] }
+
+# The part of a picture at another size, worked out with fractions.
+proc slowly(im, dw, dh, x, y) {
+    alloc out := [0.0, 0.0, 0.0, 0.0]
+    proc share(n, to, i) {
+        # which old pixels, and how much of each
+        if n >= to {
+            alloc a := i * n / to
+            alloc b := (i + 1) * n / to
+            return [[k, ((k + 1 < b ? k + 1 : b) - (k > a ? k : a)) / (b - a)] for k in floor(a)..ceil(b - 0.000001)]
+        }
+        alloc c := (i + 0.5) * n / to - 0.5
+        if c < 0 { c := 0.0 }
+        if c > n - 1 { c := n - 1.0 }
+        alloc low := floor(c)
+        return low + 1 < n ? [[low, 1 - (c - low)], [low + 1, c - low]] : [[low, 1.0]]
+    }
+    for r in share(im[1], dh, y) {
+        for c in share(im[0], dw, x) {
+            alloc o := (r[0] * im[0] + c[0]) * 4
+            alloc a := im[2][o + 3] / 255
+            for k in 0..3 { out[k] += im[2][o + k] * a * r[1] * c[1] }
+            out[3] += a * r[1] * c[1]
+        }
+    }
+    return out
+}
+proc test_scaling() {
+    for clear in [false, true] {
+        alloc im := places(61, 43, clear)
+        alloc v := look.View(look.picture(im), 0, false)
+        for size in [[61, 43], [40, 30], [20, 14], [7, 5], [1, 1], [100, 70], [300, 200], [61, 20], [90, 20]] {
+            alloc dw := size[0]
+            alloc dh := size[1]
+            alloc all := v.part(dw, dh, 0, 0, dw, dh, true).px
+            alloc worst := 0.0
+            for i in 0..60 {
+                alloc x := random(dw)
+                alloc y := random(dh)
+                alloc want := slowly(im, dw, dh, x, y)
+                alloc back := ((x // 8 + y // 8) & 1) == 0 ? 0xFFFFFF : 0xE2E5E9
+                for k in 0..3 {
+                    alloc shift := 16 - k * 8
+                    alloc off := abs(((all[y * dw + x] >> shift) & 255) - want[k] - ((back >> shift) & 255) * (1 - want[3]))
+                    if off > worst { worst := off }
+                }
+            }
+            holds(f"{clear ? "see-through" : "solid"} at {size}: no more than 1.6 off ({round(worst * 100)}/100)", worst <= 1.6)
+            # parts that lie next to one another make the same picture
+            alloc joined := list_repeat(0, dw * dh)
+            for ty in 0..(dh + 15) // 16 {
+                for tx in 0..(dw + 22) // 23 {
+                    alloc w := dw - tx * 23 > 23 ? 23 : dw - tx * 23
+                    alloc h := dh - ty * 16 > 16 ? 16 : dh - ty * 16
+                    alloc p := v.part(dw, dh, tx * 23, ty * 16, w, h, true).px
+                    for i2 in 0..w * h { joined[(ty * 16 + i2 // w) * dw + tx * 23 + i2 % w] := p[i2] }
+                }
+            }
+            holds("... and its parts fit", joined == all)
+        }
+    }
+    alloc v2 := look.View(look.picture(places(9, 6, false)), 0, false)
+    alloc plain := v2.part(27, 18, 0, 0, 27, 18, false).px
+    alloc one := v2.part(9, 6, 0, 0, 9, 6, true).px
+    holds("not smooth, each pixel is three by three", plain == each_place(27, 18, proc(x, y) { return one[y // 3 * 9 + x // 3] }))
+
+    # Large pictures are shown from a half, a quarter ... of their size.
+    alloc big := look.picture(places(1101, 903, false))
+    same("the halves of a picture", [[l[0], l[1]] for l in big.levels], [[1101, 903], [551, 452], [276, 226]])
+    alloc v3 := look.View(big, 1, false)
+    same("the one that is taken", [v3.level(d[0], d[1])[0] for d in [[903, 1101], [452, 551], [453, 551], [452, 552], [226, 276], [10, 12], [4000, 5000]]], [1101, 551, 1101, 1101, 276, 276, 1101])
+    alloc gray := look.half([3, 3, to_bytes([10, 10, 10, 255, 20, 20, 20, 255, 90, 90, 90, 0, 30, 30, 30, 255, 40, 40, 40, 255, 80, 80, 80, 255, 1, 1, 1, 0, 2, 2, 2, 0, 7, 7, 7, 128])], true)
+    same("half of an odd size, see-through in part", [gray[0], gray[1], [b for b in gray[2]]], [2, 2, [25, 25, 25, 255, 80, 80, 80, 128, 0, 0, 0, 0, 7, 7, 7, 128]])
+    look.behind.size := 8
+}
+
+# --- reading -----------------------------------------------------------------------------
+
+# A JPEG with a block in which a camera tells of itself. `small`: do its
+# numbers begin with the small end?
+proc photo(small, turn, inner) {
+    alloc b := []
+    proc word(v) { b := small ? [*b, v & 255, v >> 8] : [*b, v >> 8, v & 255] }
+    proc long(v) {
+        if small {
+            word(v & 0xFFFF)
+            word(v >> 16)
+        } else {
+            word(v >> 16)
+            word(v & 0xFFFF)
+        }
+    }
+    alloc later := []                  # what does not fit into an entry
+    alloc after := 0
+    proc entry(tag, kind, many, value) {
+        word(tag)
+        word(kind)
+        long(many)
+        if type_of(value) == 5 {
+            long(after + length(later))
+            later := [*later, *value]
+        } elif kind == 3 {
+            word(value)
+            word(0)
+        } else {
+            long(value)
+        }
+    }
+    proc text(s) { return [*string_bytes(s), 0] }
+    proc fraction(x, y) {
+        alloc was := b
+        b := []
+        long(x)
+        long(y)
+        alloc out := b
+        b := was
+        return out
+    }
+    word(small ? 0x4949 : 0x4D4D)
+    word(42)
+    long(8)
+    alloc first := 8 + 2 + 5 * 12 + 4
+    alloc second := first + 2 + 7 * 12 + 4
+    alloc third := second + 2 + 2 * 12 + 4
+    after := third
+    word(5)
+    entry(0x010F, 2, 6, text("Canon"))
+    entry(0x0110, 2, 13, text("Canon EOS 5D"))
+    entry(0x0112, 3, 1, turn)
+    entry(0x0132, 2, 20, text("2024:05:06 07:08:09"))
+    entry(0x8769, 4, 1, first)
+    long(inner == none ? 0 : second)
+    word(7)
+    entry(0x829A, 5, 1, fraction(1, 250))
+    entry(0x829D, 5, 1, fraction(28, 10))
+    entry(0x8827, 3, 1, 400)
+    entry(0x9003, 2, 20, text("2023:01:02 03:04:05"))
+    entry(0x920A, 5, 1, fraction(50, 1))
+    entry(0xA434, 2, 8, text("EF 50mm"))
+    entry(0x9999, 77, 4, 5)
+    long(0)
+    alloc extra := inner == none ? [] : [v for v in inner]
+    alloc at := third + length(later)
+    word(2)
+    entry(0x0201, 4, 1, at)
+    entry(0x0202, 4, 1, length(extra))
+    long(0)
+    b := [*string_bytes("Exif"), 0, 0, *b, *later, *extra]
+    alloc n := length(b) + 2
+    alloc file := bytes_of(PAGES + "baseline.jpg")
+    return file[0:2] + to_bytes([0xFF, 0xE1, n >> 8, n & 255]) + to_bytes(b) + file[2:]
+}
+
+# How a program works that has a window and reads a picture meanwhile.
+proc done(job) {
+    alloc n := 0
+    loop not job.step(20) {
+        n += 1
+        if n > 5000 { raise("it takes too long") }
+        sleep_ms(2)
+    }
+    return job
+}
+
+proc test_reading(quick) {
+    alloc helper := read.own_helper(args)
+    alloc want := [["Camera", "Canon EOS 5D"], ["Lens", "EF 50mm"], ["Taken", "2023-01-02 03:04"], ["Exposure", "1/250 s"], ["Aperture", "f/2.8"], ["Focal length", "50 mm"], ["ISO", "400"]]
+    for small in [true, false] {
+        alloc a := read.about_file(put("camera.jpg", photo(small, 6, none)))
+        same(f"what a camera says, {small ? "small" : "large"} end first", [a.kind, a.w, a.h, a.turns, a.mirrored, a.inner], ["JPEG", 44, 30, 1, false, none])
+        same("... and of the picture", a.notes, want)
+    }
+    same("the fractions", [read._fraction(f) for f in [[1, 3], [3, 4], [5, 2], [30, 1], [0, 9], [5, 0]]], ["1/3", "0.8", "2.5", "30", "0", ""])
+    # Whatever is damaged, nothing worse happens than that less is known.
+    alloc good := photo(true, 6, none)
+    alloc many := quick ? 100 : 600
+    for i in 0..many {
+        alloc bad := good[:]
+        for k in 0..1 + random(4) { bad[random(330)] := random(3) == 0 ? 255 : random(256) }
+        if random(4) == 0 { bad := bad[0:random(length(bad))] }
+        read.about_file(put("bad.jpg", bad))
+    }
+    holds(f"{many} damaged ones", true)
+
+    for name in ["rgb.png", "rgba.png", "progressive.jpg", "plain.gif"] {
+        alloc im := image.decode(bytes_of(PAGES + name))
+        alloc j := done(read.Job(helper, PAGES + name, 0))
+        holds(f"{name} through the helper", j.error == "" and j.pic.levels == [im] and j.pic.clear == look.is_clear(im))
+        alloc alone := done(read.Job(none, PAGES + name, 0))
+        holds("... and without", alone.pic == j.pic)
+    }
+    alloc big := places(700, 901, false)
+    alloc j2 := done(read.Job(helper, put("big.png", png.encode(big)), 0))
+    holds("a large one with its halves", j2.pic == look.picture(big))
+    alloc s := done(read.Job(helper, folder + "/big.png", 96)).pic
+    same("made small", [s.w, s.h, length(s.levels)], [75, 96, 1])
+    s := done(read.Job(helper, PAGES + "rgb.png", 96)).pic
+    same("a small one stays as it is", [s.w, s.h], [44, 30])
+
+    # The small picture that a camera puts beside the large one is enough
+    # for the small pictures, if it shows the same.
+    alloc yellow := bytes_of(PAGES + "gray.jpg")
+    alloc inner := read.about_file(put("inner.jpg", photo(true, 1, yellow)))
+    alloc whole := bytes_of(folder + "/inner.jpg")
+    holds("the small picture inside is found", inner.inner != none and whole[inner.inner[0]:inner.inner[1]] == yellow)
+    same("this one is too small to be used", read._inner(whole, inner, 96), false)
+    alloc gray := image.decode(yellow)
+    holds("it is used where that is enough", read._inner(whole, inner, 40) == gray)
+    inner.h := 20
+    same("but not when it has another shape", read._inner(whole, inner, 40), false)
+
+    proc why(p) { return done(read.Job(helper, p, 0)).error }
+    same("no picture", why(put("text.png", "Hello, I am a text.")), "It is not a PNG, JPEG or GIF picture.")
+    same("nothing", why(put("empty.gif", "")), "It is not a PNG, JPEG or GIF picture.")
+    same("too large", why(put("huge.png", bytes_of(folder + "/big.png")[0:16] + to_bytes([0, 0, 200, 0, 0, 0, 200, 0]) + bytes_of(folder + "/big.png")[24:])), "It has 51200 × 51200 pixels, and no more than 40 million can be shown.")
+    same("cut short", why(put("cut.png", bytes_of(folder + "/big.png")[0:900])), "The file is damaged, or a kind of PNG that is not known here.")
+    holds("not there", str_find(why(folder + "/nowhere.png"), "nowhere.png") > 0)
+    same("a helper that dies", done(read.Job(["false"], folder + "/big.png", 0)).error, "There was not enough memory for it, or it is damaged.")
+    same("one that says something else", done(read.Job(["echo"], folder + "/big.png", 0)).error, "The program that reads pictures gave no picture.")
+    holds("without a program for it, it is done here", done(read.Job(["/nowhere/at/all"], folder + "/big.png", 0)).pic != none)
+    alloc stopped := read.Job(helper, folder + "/big.png", 0)
+    stopped.step(0)
+    stopped.stop()
+    same("one that is not wanted any more", [stopped.step(0), stopped.pic], [true, none])
+
+    alloc from := PAGES + "rgba.png"
+    alloc to := folder + "/saved.png"
+    alloc v := look.View(look.picture(image.decode(bytes_of(from))), 3, true)
+    same("saving", done(read.Saving(helper, from, to, 3, true)).error, "")
+    holds("... as it is seen", image.decode(bytes_of(to)) == v.whole())
+    holds("... into a folder that is not there", done(read.Saving(helper, from, folder + "/no/where.png", 0, false)).error != "")
+    same("... without a helper", done(read.Saving(none, from, to, 0, false)).error, "")
+    holds("... it is replaced", image.decode(bytes_of(to)) == image.decode(bytes_of(from)))
+    same("... and nothing else is left", [n for n in read_dir(folder) if str.ends_with(n, ".part")], [])
+}
+
+# --- the window ----------------------------------------------------------------------------
+
+proc open(w, h) {
+    alloc win := ui.Window("test", w, h)
+    win.clock := proc() { return now[0] }
+    return win
+}
+proc find_in(d, role, name) {
+    if d.role == role and d.name == name { return d }
+    for k in d.kids {
+        alloc r := find_in(k, role, name)
+        if r != none { return r }
+    }
+    return none
+}
+proc spot(win, role, name) {
+    alloc d := find_in(win.describe(), role, name)
+    if d == none { raise(f"there is no {role} {name} in\n{win.outline()}") }
+    return d
+}
+# One key, such as "a", "f5" or "Ctrl+Shift+z".
+proc press(win, text) {
+    alloc held := 0
+    for m in [["Shift+", 1], ["Ctrl+", 2], ["Alt+", 4]] {
+        if str_find(text, m[0]) == 0 {
+            held |= m[1]
+            text := text[length(m[0]):]
+        }
+    }
+    win.handle(["key", text, held])
+    return win.tick()
+}
+proc click(win, role, name) {
+    now[0] := now[0] + 1000                    # or it would be a double click
+    alloc r := spot(win, role, name).rect
+    alloc x := r[0] + r[2] // 2
+    alloc y := r[1] + r[3] // 2
+    win.handle(["move", x, y])
+    win.handle(["down", x, y, 1, 0])
+    win.handle(["up", x, y, 1, 0])
+    return win.tick()
+}
+# Let time go by until all that is being read is there.
+proc settle(v) {
+    alloc n := 0
+    loop v.job != none or v.ahead != none or v.small != none or v.saving != none or v.polling {
+        now[0] := now[0] + 10
+        v.win.tick()
+        sleep_ms(1)
+        n += 1
+        if n > 20000 { raise(f"it does not come to an end: {v.job != none} {v.ahead != none} {v.small != none} {v.saving != none} {v.polling}\n{v.win.outline()}") }
+    }
+    return v.win.tick()
+}
+proc pass(win, ms) {
+    alloc end := now[0] + ms
+    loop now[0] < end {
+        now[0] := now[0] + 10
+        win.tick()
+    }
+}
+
+# The colour of a pixel in the window.
+proc pixel(win, x, y) { return hex(win.pic.px[y * win.w + x] + 0x1000000)[1:] }
+# The pixel of the picture that is seen there, from its colour: see places().
+proc place(win, x, y) {
+    alloc c := win.pic.px[y * win.w + x]
+    return [(c >> 16 | (c >> 4 & 15) << 8) // 3, (c >> 8 & 255 | (c & 15) << 8) // 3]
+}
+
+proc fresh_folder(name) {
+    make_dir(f"{folder}/{name}")
+    for f in read_dir(f"{folder}/{name}") {
+        if not is_dir(f"{folder}/{name}/{f}") { file_remove(f"{folder}/{name}/{f}") }
+    }
+    return name
+}
+
+proc test_order() {
+    alloc names := ["b.png", "IMG_10.jpg", "img_2.jpg", "a10b2.gif", "a10b10.gif", "a9.gif", "Z.png", "img_002.jpg"]
+    fresh_folder("order")
+    make_dir(folder + "/order/folder.png")
+    for n in [*names, "text.txt", ".hidden.png"] { put("order/" + n, "") }
+    same("pictures in the order that people expect", [n[length(folder) + 7:] for n in pages.pictures_in(folder + "/order")],
+        ["a9.gif", "a10b2.gif", "a10b10.gif", "b.png", "img_002.jpg", "img_2.jpg", "IMG_10.jpg", "Z.png"])
+}
+
+proc test_viewer() {
+    alloc win := open(700, 520)
+    alloc v := pages.Viewer(win, read.own_helper(args))
+    win.show(v.root)
+    win.set_focus(v.view)
+    win.tick()
+    holds("before there is a picture", str_find(win.outline(), "Open a picture with Ctrl+O.") > 0)
+    for k in ["r", "m", "+", "0", "1", "i", "i", "right", "left", "f5", "Ctrl+s", "Ctrl+c", "f11", "escape", "home", "end"] { press(win, k) }
+    win.handle(["wheel", 300, 200, 1])
+    win.tick()
+
+    alloc dir := fresh_folder("show")
+    put_picture("show/1.png", 300, 200)
+    put_picture("show/2.png", 1000, 900)
+    put("show/3.jpg", photo(true, 6, none))
+    put("show/4.gif", film(20, 10, [0, 1, 2], 10, 0))
+    put("show/5.png", "no picture")
+    put_picture("show/10.png", 100, 50)
+    v.open([folder + "/show"])
+    settle(v)
+    same("a folder is opened at its first picture", [win.title, v.view.value(), v.says.text], ["1.png - Pictures", "300 × 200, 100%", "1 of 6, 300 × 200"])
+    alloc r := spot(win, "img", "Picture").rect
+    alloc mid := [r[0] + r[2] // 2, r[1] + r[3] // 2]
+    same("a small one stands in the middle in its own size", [place(win, mid[0], mid[1]), place(win, mid[0] - 150, mid[1] - 100), place(win, mid[0] + 149, mid[1] + 99)], [[150, 100], [0, 0], [299, 199]])
+    same("with nothing around it", pixel(win, mid[0] - 151, mid[1]), hex(theme.color.window)[2:])
+    same("nobody can go back from the first", [spot(win, "button", "Previous picture").states, spot(win, "button", "Next picture").states], [["disabled"], []])
+    same("the small pictures were read", [length(dict_keys(v.strip.pics)), v.strip.pics["5.png"]], [6, false])
+    holds("the next one waits already", length([k for k in v.kept if k.path == folder + "/show/2.png"]) == 1)
+
+    press(win, "right")
+    same("the next one is there at once, as large as it can be", [win.title, v.view.value(), v.job], ["2.png - Pictures", "1000 × 900, 43%", none])
+    settle(v)
+    same("all of it", v.view.spot(), [r[0] + 135, r[1], 429, 386])
+
+    # the wheel makes what is under the pointer larger
+    for i in 0..4 { win.handle(["wheel", r[0] + 200, r[1] + 100, 1]) }
+    win.tick()
+    same("larger", v.view.value(), "1000 × 900, 100%")
+    alloc at := place(win, r[0] + 200, r[1] + 100)
+    for i in 0..3 { win.handle(["wheel", r[0] + 200, r[1] + 100, 1]) }
+    win.tick()
+    for i in 0..3 { win.handle(["wheel", r[0] + 200, r[1] + 100, -1]) }
+    win.tick()
+    alloc then := place(win, r[0] + 200, r[1] + 100)
+    holds(f"the same is under the pointer: {at}, {then}", abs(then[0] - at[0]) <= 1 and abs(then[1] - at[1]) <= 1)
+    win.handle(["down", r[0] + 200, r[1] + 100, 1, 0])
+    win.handle(["move", r[0] + 150, r[1] + 130])
+    win.tick()
+    same("it is moved with the mouse", place(win, r[0] + 150, r[1] + 130), then)
+    same("the pointer says so", v.view.pointer(0, 0), "move")
+    win.handle(["move", r[0] - 5000, r[1] - 5000])
+    win.handle(["up", 0, 0, 1, 0])
+    win.tick()
+    same("not further than to its edge", place(win, r[0] + r[2] - 1, r[1] + r[3] - 1), [999, 899])
+    press(win, "left")
+    same("the arrows move it", place(win, r[0] + r[2] - 1, r[1] + r[3] - 1), [939, 899])
+    for i2 in 0..30 { press(win, "left") }
+    same("and stay with it at the edge", [win.title, place(win, r[0], r[1] + r[3] - 1)], ["2.png - Pictures", [0, 899]])
+    press(win, "0")
+    same("all of it again", v.view.value(), "1000 × 900, 43%")
+    for i3 in 0..2 {
+        win.handle(["down", mid[0], mid[1], 1, 0])
+        win.handle(["up", mid[0], mid[1], 1, 0])
+    }
+    win.tick()
+    same("two clicks: its own size", [v.view.value(), place(win, mid[0], mid[1])], ["1000 × 900, 100%", [500, 450]])
+    press(win, "-")
+    same("smaller", v.view.value(), "1000 × 900, 80%")
+    for i4 in 0..40 { press(win, "-") }
+    same("no smaller than this", v.view.value(), "1000 × 900, 5%")
+    for i5 in 0..40 { press(win, "=") }
+    same("and no larger", v.view.value(), "1000 × 900, 3200%")
+    alloc p := place(win, mid[0], mid[1])
+    holds(f"the middle is still the middle: {p}", abs(p[0] - 500) <= 1 and abs(p[1] - 450) <= 1)
+    press(win, "0")
+
+    press(win, "r")
+    same("turned right", [v.view.value(), v.says.text], ["900 × 1000, 39%", "2 of 6, 900 × 1000"])
+    press(win, "1")
+    same("... what was at the bottom left is at the top left", v.view.look.color(0, 0)[0:2], [0, 899 * 3 & 255])
+    press(win, "Shift+m")
+    press(win, "m")
+    press(win, "l")
+    same("turned over, mirrored and back is turned by half", [v.view.look.turns, v.view.look.mirrored], [2, false])
+    press(win, "pagedown")
+    settle(v)
+    same("a photo is turned as the camera was held", [win.title, v.view.value()], ["3.jpg - Pictures", "30 × 44, 100%"])
+    press(win, "i")
+    alloc says := win.outline()
+    for words in ["Canon EOS 5D", "2023-01-02 03:04", "1/250 s", "JPEG", "30 × 44"] { holds(f"information: {words}", str_find(says, words) > 0) }
+    r := spot(win, "img", "Picture").rect
+    win.handle(["move", r[0] + r[2] // 2, r[1] + r[3] // 2])
+    win.tick()
+    holds(f"the pixel under the pointer: {v.pixel.text}", str.starts_with(v.pixel.text, "15, 22: #"))
+    win.handle(["move", 2, 2])
+    same("... and beside it", v.pixel.text, "")
+    press(win, "pageup")
+    same("the one before is still turned", [win.title, v.view.look.turns], ["2.png - Pictures", 2])
+    press(win, "i")
+
+    # a film
+    click(win, "option", "4.gif")
+    alloc spot4 := v.view.spot()
+    alloc in4 := [spot4[0] + 5, spot4[1] + 5]
+    same("a film begins", [win.title, pixel(win, in4[0], in4[1]), spot(win, "button", "Stop").states], ["4.gif - Pictures", "ff0000", []])
+    alloc seen := []
+    for i6 in 0..7 {
+        append(seen, pixel(win, in4[0], in4[1])[0:4])
+        pass(win, 100)
+    }
+    same("and goes round", seen, ["ff00", "00ff", "0000", "ff00", "00ff", "0000", "ff00"])
+    click(win, "button", "Stop")
+    alloc stood := pixel(win, in4[0], in4[1])
+    pass(win, 500)
+    same("it can be stopped", pixel(win, in4[0], in4[1]), stood)
+    press(win, "r")
+    same("and turned", v.view.value(), "10 × 20, 100%")
+    click(win, "button", "Go on")
+    pass(win, 100)
+    holds("and goes on, turned", pixel(win, mid[0], mid[1]) != stood and v.view.value() == "10 × 20, 100%")
+    put("once.gif", film(20, 10, [0, 1], 10, -1))
+    settle(v)
+
+    press(win, "right")
+    settle(v)
+    same("what is no picture", [win.title, v.view.value()], ["5.png - Pictures", "It is not a PNG, JPEG or GIF picture."])
+    press(win, "end")
+    settle(v)
+    same("the last one", [win.title, spot(win, "button", "Next picture").states], ["10.png - Pictures", ["disabled"]])
+    press(win, "right")
+    same("nothing comes after it", win.title, "10.png - Pictures")
+
+    # files change while they are shown
+    now[0] := now[0] + 5000
+    put_picture("show/10.png", 120, 50)
+    pass(win, 1100)
+    settle(v)
+    same("written again, it is read again", v.view.value(), "120 × 50, 100%")
+    alloc was := v.strip.pics["1.png"].im
+    put("show/1.png", png.encode(places(31, 11, false)))
+    put_picture("show/11.png", 50, 50)
+    pass(win, 3100)
+    settle(v)
+    same("a new one is found", v.says.text, "6 of 7, 120 × 50")
+    same("the small picture of another one that changed", [was[0], v.strip.pics["1.png"].im[0]], [96, 31])
+    file_remove(folder + "/show/10.png")
+    pass(win, 4000)
+    settle(v)
+    same("one that is gone makes room for the next", [win.title, v.says.text], ["11.png - Pictures", "6 of 6, 50 × 50"])
+
+    # saving
+    alloc asked := []
+    v.asks_where := proc(w, o, fn) {
+        append(asked, [o.name, o.folder == folder + "/show"])
+        fn(folder + "/show/12.png")
+    }
+    press(win, "r")
+    press(win, "Ctrl+s")
+    settle(v)
+    same("a copy", [asked, length(v.files)], [[["11.png", true]], 7])
+    holds("... is turned as it is seen", image.decode(bytes_of(folder + "/show/12.png")) == v.view.look.whole())
+    v.asks_where := proc(w, o, fn) { fn(folder + "/show/11.png") }
+    alloc before := v.view.look.whole()
+    press(win, "Ctrl+s")
+    settle(v)
+    same("saved over itself, it is not turned twice", [v.view.look.turns, v.view.look.whole() == before], [0, true])
+    v.asks_where := proc(w, o, fn) { fn(folder + "/none/11.png") }
+    press(win, "Ctrl+s")
+    settle(v)
+    holds("where that is not possible", str_find(win.outline(), "The copy could not be saved") > 0)
+    press(win, "escape")
+    press(win, "Ctrl+c")
+    same("its path can be copied", win.paste(), folder + "/show/11.png")
+
+    # only the picture, and slides
+    press(win, "f11")
+    same("only the picture", [spot(win, "img", "Picture").rect, pixel(win, 3, 3)], [[0, 0, 700, 520], "000000"])
+    press(win, "escape")
+    same("and all the rest again", spot(win, "img", "Picture").rect, [0, 30, 700, 386])
+    press(win, "home")
+    press(win, "f5")
+    settle(v)
+    same("slides are on black", pixel(win, 3, 3), "000000")
+    alloc titles := []
+    for i7 in 0..9 {
+        append(titles, str.split(win.title, " ")[0])
+        pass(win, 4000)
+        settle(v)
+    }
+    same("one after the other, and round again", titles, ["1.png", "2.png", "3.jpg", "4.gif", "5.png", "11.png", "12.png", "1.png", "2.png"])
+    press(win, "escape")
+    pass(win, 9000)
+    same("until they are ended", [str.split(win.title, " ")[0], v.view.dark], ["3.jpg", false])
+
+    # what is opened, and how
+    v.open([folder + "/show/4.gif"])
+    settle(v)
+    same("one file, with those beside it", v.says.text, "4 of 7, 10 × 20")
+    v.open([folder + "/once.gif", PAGES + "rgba.png"])
+    settle(v)
+    same("two files, and only these", [v.says.text, v.folder], ["1 of 2, 20 × 10", ""])
+    pass(win, 1000)
+    same("a film that is shown once stops at its end", [v.playing, pixel(win, mid[0], mid[1])], [false, "00ff00"])
+    v.set_playing(true)
+    pass(win, 50)
+    same("it can be shown again", [v.playing, pixel(win, mid[0], mid[1])], [true, "00ff00"])
+    pass(win, 60)
+    same("... from the start", pixel(win, mid[0], mid[1]), "ff0000")
+    v.open([put("a picture without an ending", bytes_of(PAGES + "rgb.png"))])
+    settle(v)
+    same("a file without an ending", [v.view.value(), v.at], ["44 × 30, 100%", 0])
+    v.open([folder + "/gone.png"])
+    settle(v)
+    holds("one that is not there", str_find(win.outline(), "This file is gone.") > 0)
+    v.open([fresh_folder("nothing") == "" ? "" : folder + "/nothing"])
+    settle(v)
+    same("an empty folder", v.view.value(), "There are no pictures in this folder.")
+    put_picture("nothing/new.png", 10, 10)
+    pass(win, 3100)
+    settle(v)
+    same("until there is one", v.view.value(), "10 × 10, 100%")
+    v.stop_reading()
+}
+
+# Without a helper everything works, only not beside one another.
+proc test_alone() {
+    alloc win := open(500, 400)
+    alloc v := pages.Viewer(win, none)
+    win.show(v.root)
+    v.open([folder + "/show"])
+    settle(v)
+    press(win, "right")
+    settle(v)
+    same("without a helper", [win.title, v.view.look.w, dict_keys(v.strip.pics)], ["2.png - Pictures", 1000, []])
+
+    # On a slow machine a large part is drawn roughly first.
+    win.clock := proc() {
+        now[0] := now[0] + 15
+        return now[0]
+    }
+    press(win, "1")
+    win.damage_all()
+    win.tick()
+    alloc rough := length(dict_keys(v.view.rough))
+    press(win, "0")
+    press(win, "-")
+    win.tick()
+    alloc at := win.pic.px[:]
+    alloc left := [length(dict_keys(v.view.rough))]
+    for i in 0..30 {
+        now[0] := now[0] + 20
+        win.tick()
+        append(left, length(dict_keys(v.view.rough)))
+    }
+    holds(f"roughly, and then as it should be: {rough}, {left[0]}, {left[length(left) - 1]}", rough + left[0] > 0 and left[length(left) - 1] == 0)
+    alloc now_px := win.pic.px[:]
+    win.clock := proc() { return now[0] }
+    v.view.fresh()
+    win.tick()
+    holds("which is what a fast one draws at once", win.pic.px == now_px)
+    v.stop_reading()
+}
+
+# A user who does things at random. What the window shows has to be what
+# it shows when all of it is drawn anew.
+proc test_random(steps, start) {
+    seed[0] := start
+    now[0] := 100000
+    fresh_folder("rnd")
+    for i in 0..9 { put_picture(f"rnd/{i}.png", 1 + random(900), 1 + random(700)) }
+    put("rnd/a.gif", film(9, 9, [0, 1, 2, 3], 5, 0))
+    put("rnd/b.jpg", photo(false, 1 + random(8), none))
+    put("rnd/c.png", bytes_of(PAGES + "rgba.png"))
+    put("rnd/d.png", "no picture")
+    alloc win := open(520, 400)
+    alloc v := pages.Viewer(win, read.own_helper(args))
+    # not the dialogs for files, which can make folders anywhere
+    v.asks := proc(w, o, fn) { fn(f"{folder}/rnd" + (random(2) == 0 ? "" : f"/{random(9)}.png")) }
+    v.asks_where := proc(w, o, fn) { fn(f"{folder}/rnd/{random(3)}.png") }
+    # the user stays, even after a click on "Quit"
+    win.quit := proc() { return none }
+    win.show(v.root)
+    win.set_focus(v.view)
+    v.open([folder + "/rnd"])
+    alloc keys := [
+        "tab", "Shift+tab", "up", "down", "left", "right", "right", "enter", "escape", "space", "backspace", "home", "end", "pageup", "pagedown", "pagedown",
+        "+", "+", "+", "-", "-", "=", "0", "1", "r", "l", "m", "Shift+m", "i", "t", "f5", "f10", "f11", "Shift+f10", "Ctrl+o", "Ctrl+s", "Ctrl+c"
+    ]
+    alloc wrong := ""
+    for i2 in 0..steps {
+        alloc what := "the mouse"
+        if random(2) == 0 {
+            alloc x := random(win.w)
+            alloc y := random(win.h)
+            win.handle(["move", x, y])
+            if random(3) > 0 {
+                win.handle(["down", x, y, random(6) == 0 ? 3 : 1, 0])
+                if random(2) == 0 { win.handle(["move", x + random(300) - 150, y + random(300) - 150]) }
+                win.handle(["up", x, y, 1, 0])
+            }
+            if random(3) == 0 { win.handle(["wheel", x, y, random(2) == 0 ? 1 : -1]) }
+        } else {
+            what := keys[random(length(keys))]
+            press(win, what)
+        }
+        if random(40) == 0 {
+            win.handle(["resize", 200 + random(500), 150 + random(400)])
+            what := "another size"
+        }
+        if random(60) == 0 { put_picture(f"rnd/{random(9)}.png", 1 + random(500), 1 + random(500)) }
+        now[0] := now[0] + random(300)
+        win.tick()
+        if random(10) == 0 { settle(v) }
+        if i2 % 5 != 4 { continue }
+        alloc seen := win.pic.px
+        win.pic.px := list_repeat(0, win.w * win.h)
+        win.damage_all()
+        win.draw_all()
+        if win.pic.px != seen { wrong := "the picture" }
+        if v.at >= 0 and (v.files[v.at] != v.path or v.strip.at != v.at) { wrong := "the place" }
+        if v.job == none and v.film == none and v.view.look == none and v.view.says == "" { wrong := "nothing is said" }
+        if wrong != "" {
+            wrong := f"{wrong} after step {i2}, {what}, seed {start}\n{win.outline()}"
+            break
+        }
+    }
+    v.stop_reading()
+    same(f"{steps} things at random", wrong, "")
+}
+
+proc test_speed(path) {
+    alloc t0 := time_ms()
+    alloc j := done(read.Job(read.own_helper(args), path, 0))
+    alloc t1 := time_ms()
+    emit f"read by the helper: {t1 - t0} ms, {j.pic.w} x {j.pic.h}"
+    alloc win := open(1000, 700)
+    alloc v := pages.Viewer(win, none)
+    win.show(v.root)
+    win.tick()
+    v.about := read.about_file(path)
+    for turns in 0..2 {
+        v.view.set_look(look.View(j.pic, turns, false), false)
+        for z in ["0", "1", "+", "+"] {
+            t0 := time_ms()
+            press(win, z)
+            emit f"turned {turns}, {v.view.value()}: {time_ms() - t0} ms for {v.view.w} x {v.view.h}"
+        }
+    }
+}
+
+ui.apply(1.0, "light")
+if length(args) > 2 and args[2] == "--random" {
+    test_random(int(args[4]), int(args[3]))
+} elif length(args) > 3 and args[2] == "--speed" {
+    test_speed(args[3])
+    exit(0)
+} else {
+    test_turning()
+    test_scaling()
+    test_reading(length(args) > 2 and args[2] == "--quick")
+    test_order()
+    test_viewer()
+    test_alone()
+    test_random(length(args) > 2 and args[2] == "--quick" ? 150 : 1200, 7)
+}
+t.finish()

@@ -1,0 +1,471 @@
+;;;omg
+
+# tools/apps/pictures/read.omg
+#
+# Reading pictures from files: what a file says about its picture, and
+# the pixels, which another process unpacks while the window goes on.
+#
+#     alloc about := read.about_file("cat.jpg")             # kind, size, camera
+#     alloc job := read.Job(read.own_helper(), "cat.jpg", 0)
+#     loop not job.step(20) { ... }                    # 20 ms at a time
+#     if job.pic != none { ... } else { emit job.error }
+#
+# A photograph of twelve million pixels takes a second or two to unpack.
+# So the program starts itself again as "PROGRAM --read FILE SMALL", which
+# is serve(), and gets the pixels from it through a pipe. It can be
+# stopped when the user has gone on to the next picture, and a file that
+# makes it run out of memory does not take the window with it.
+#
+# What goes through the pipe is a line of text, "picture W H CLEAR
+# LEVELS" or "error REASON", and after the first kind of line the bytes
+# of all the levels that look.picture() makes.
+#
+# Making a PNG file takes longer still: "PROGRAM --save FROM TO TURNS
+# MIRRORED" does that, and says "saved" or "error REASON".
+
+import "std/str" as str
+import "../../draw/image.omg" as image
+import "../../draw/png.omg" as png
+import "look.omg" as look
+
+alloc KINDS := [".png", ".jpg", ".jpeg", ".gif"]
+alloc HEAD := 300000                   # bytes at the beginning that about_file() looks at
+
+proc _bytes(path, most) {
+    alloc h := file_open(path, "rb")
+    try {
+        return most > 0 ? file_read(h, most) : file_read(h)
+    } finally {
+        file_close(h)
+    }
+}
+
+# --- what a file says --------------------------------------------------------------------
+
+proc _word(b, at, small) { return small ? b[at] | (b[at + 1] << 8) : (b[at] << 8) | b[at + 1] }
+proc _long(b, at, small) {
+    alloc one := _word(b, at, small)
+    alloc two := _word(b, at + 2, small)
+    return small ? one | (two << 16) : (one << 16) | two
+}
+
+# The entries of one table of an Exif block: {number: value}, texts as
+# strings, whole numbers as Ints, and fractions as [above, below]. `at`
+# is counted from `base`, where the block begins; `end` is where it ends.
+proc _table(b, base, at, end, small) {
+    alloc out := {}
+    alloc p := base + at
+    if at < 8 or p + 2 > end { return out }
+    alloc n := _word(b, p, small)
+    p += 2
+    for i in 0..n {
+        if p + 12 > end { break }
+        alloc tag := _word(b, p, small)
+        alloc kind := _word(b, p + 2, small)
+        alloc many := _long(b, p + 4, small)
+        # how long one value of a kind is; the kinds that are not here are
+        # not needed
+        alloc size := kind == 2 ? 1 : kind == 3 ? 2 : kind == 4 ? 4 : kind == 5 or kind == 10 ? 8 : 0
+        if size > 0 and many > 0 and many < 65536 {
+            alloc from := p + 8
+            if size * many > 4 { from := base + _long(b, p + 8, small) }
+            if from >= base and from + size * many <= end {
+                if kind == 2 {
+                    alloc text := b[from:from + many]
+                    alloc stop := 0
+                    loop stop < length(text) and text[stop] != 0 { stop += 1 }
+                    out[tag] := str.trim(bytes_to_string(text[0:stop]))
+                } elif kind == 3 {
+                    out[tag] := _word(b, from, small)
+                } elif kind == 4 {
+                    out[tag] := _long(b, from, small)
+                } else {
+                    out[tag] := [_long(b, from, small), _long(b, from + 4, small)]
+                }
+            }
+        }
+        p += 12
+    }
+    return out
+}
+
+# 0.004 as "1/250", 2.8 as "2.8".
+proc _fraction(r) {
+    if r[1] == 0 { return "" }
+    if r[0] > 0 and r[0] * 2 < r[1] { return f"1/{(r[1] + r[0] // 2) // r[0]}" }
+    alloc tenths := (r[0] * 10 + r[1] // 2) // r[1]
+    return tenths % 10 == 0 ? f"{tenths // 10}" : f"{tenths // 10}.{tenths % 10}"
+}
+
+# How a camera was held, as [turns to the right, mirrored before], for
+# the numbers 1 to 8 that it writes for that.
+alloc HELD := [[0, false], [0, false], [0, true], [2, false], [2, true], [3, true], [1, false], [1, true], [3, false]]
+
+# What the Exif block at `at` says goes into `about`.
+proc _exif(b, at, end, about) {
+    if end - at < 8 { return none }
+    alloc small := b[at] == 0x49
+    if _word(b, at, small) != (small ? 0x4949 : 0x4D4D) or _word(b, at + 2, small) != 42 { return none }
+    alloc main := _table(b, at, _long(b, at + 4, small), end, small)
+    alloc more := has_key(main, 0x8769) and type_of(main[0x8769]) == 2 ? _table(b, at, main[0x8769], end, small) : {}
+    # A camera puts a small picture beside the large one, in a second table
+    # whose place is behind the entries of the first.
+    alloc one := at + _long(b, at + 4, small)
+    if one >= at and one + 2 <= end {
+        alloc next := one + 2 + _word(b, one, small) * 12
+        if next + 4 <= end {
+            alloc second := _table(b, at, _long(b, next, small), end, small)
+            if has_key(second, 0x0201) and has_key(second, 0x0202) and type_of(second[0x0201]) == 2 and type_of(second[0x0202]) == 2 {
+                alloc from := at + second[0x0201]
+                if from > at and second[0x0202] > 100 and from + second[0x0202] <= end { about.inner := [from, from + second[0x0202]] }
+            }
+        }
+    }
+    alloc held := has_key(main, 0x0112) ? main[0x0112] : 1
+    if type_of(held) == 2 and held >= 1 and held <= 8 {
+        about.turns := HELD[held][0]
+        about.mirrored := HELD[held][1]
+    }
+    proc text(table, tag) { return has_key(table, tag) and type_of(table[tag]) == 4 ? table[tag] : "" }
+    proc number(tag) { return has_key(more, tag) and type_of(more[tag]) == 5 ? _fraction(more[tag]) : "" }
+    proc note(name, says) {
+        if says != "" { append(about.notes, [name, says]) }
+    }
+    alloc maker := text(main, 0x010F)
+    alloc model := text(main, 0x0110)
+    # "Canon" and "Canon EOS 5D" say the same twice
+    if maker != "" and str_find(model, maker) != 0 { model := str.trim(maker + " " + model) }
+    note("Camera", model)
+    note("Lens", text(more, 0xA434))
+    alloc taken := text(more, 0x9003)
+    if taken == "" { taken := text(main, 0x0132) }
+    if length(taken) >= 16 and taken[4] == ":" and taken[7] == ":" {
+        note("Taken", f"{taken[0:4]}-{taken[5:7]}-{taken[8:16]}")
+    }
+    alloc time := number(0x829A)
+    alloc open := number(0x829D)
+    alloc far := number(0x920A)
+    if time != "" { note("Exposure", time + " s") }
+    if open != "" { note("Aperture", "f/" + open) }
+    if far != "" { note("Focal length", far + " mm") }
+    if has_key(more, 0x8827) and type_of(more[0x8827]) == 2 { note("ISO", f"{more[0x8827]}") }
+    return none
+}
+
+proc _jpeg(b, about) {
+    alloc n := length(b)
+    alloc p := 2
+    loop p + 4 <= n {
+        if b[p] != 0xFF { return none }
+        alloc mark := b[p + 1]
+        if mark == 0xFF {                              # they may be padded
+            p += 1
+            continue
+        }
+        if mark == 0x01 or mark >= 0xD0 and mark <= 0xD8 {
+            p += 2
+            continue
+        }
+        if mark == 0xDA or mark == 0xD9 { return none }
+        alloc size := _word(b, p + 2, false)
+        if mark >= 0xC0 and mark <= 0xCF and mark != 0xC4 and mark != 0xC8 and mark != 0xCC and p + 9 <= n {
+            about.h := _word(b, p + 5, false)
+            about.w := _word(b, p + 7, false)
+            return none
+        }
+        if mark == 0xE1 and size > 8 and p + 10 < n and bytes_to_string(b[p + 4:p + 8]) == "Exif" and b[p + 8] == 0 {
+            _exif(b, p + 10, p + 2 + size < n ? p + 2 + size : n, about)
+        }
+        p += 2 + size
+    }
+    return none
+}
+
+# What can be said about a file without unpacking its picture: {kind, w,
+# h, turns, mirrored, notes, inner, size, changed}. kind is "" when it is
+# none of those that can be read; w and h are 0 while they are not known,
+# and are those before it is turned; inner says where in the file a small
+# JPEG of the same picture is, [from, to], or is none. Raises a
+# ValueError for a file that cannot be read.
+proc about_file(path) {
+    alloc about := {kind: "", w: 0, h: 0, turns: 0, mirrored: false, notes: [], inner: none, size: file_size(path), changed: file_mtime(path)}
+    alloc b := _bytes(path, HEAD)
+    alloc n := length(b)
+    if n >= 24 and _long(b, 0, false) == 0x89504E47 {
+        about.kind := "PNG"
+        about.w := _long(b, 16, false)
+        about.h := _long(b, 20, false)
+    } elif n >= 10 and b[0] == 0x47 and b[1] == 0x49 and b[2] == 0x46 {
+        about.kind := "GIF"
+        about.w := _word(b, 6, true)
+        about.h := _word(b, 8, true)
+    } elif n >= 4 and b[0] == 0xFF and b[1] == 0xD8 {
+        about.kind := "JPEG"
+        _jpeg(b, about)
+    }
+    return about
+}
+
+# Why a picture could not be unpacked.
+proc _why(about) {
+    if about.kind == "" { return "It is not a PNG, JPEG or GIF picture." }
+    if about.w * about.h > image.MAX_PIXELS {
+        return f"It has {about.w} × {about.h} pixels, and no more than {image.MAX_PIXELS // 1000000} million can be shown."
+    }
+    return f"The file is damaged, or a kind of {about.kind} that is not known here."
+}
+
+# --- the pixels -----------------------------------------------------------------------------
+
+# The picture in a file as [what look.picture() gives, ""], or [none, why
+# not]. small: the size of the square that it has to fit into, or 0 for
+# all of it.
+proc whole(path, small) {
+    try {
+        alloc about := about_file(path)
+        alloc b := _bytes(path, 0)
+        alloc im := small > 0 ? _inner(b, about, small) : false
+        if im == false { im := image.decode(b) }
+        if im == false { return [none, _why(about)] }
+        if small > 0 {
+            im := fitted(im, small)
+            return [{w: im[0], h: im[1], clear: look.is_clear(im), levels: [im]}, ""]
+        }
+        return [look.picture(im), ""]
+    } except e {
+        return [none, _plain(e)]
+    }
+}
+
+# The small picture inside a file, if it is large enough and shows the
+# same: some cameras add black bars to give it another shape.
+proc _inner(b, about, small) {
+    if about.inner == none or about.w == 0 { return false }
+    alloc im := image.decode(b[about.inner[0]:about.inner[1]])
+    if im == false { return false }
+    alloc long := im[0] > im[1] ? im[0] : im[1]
+    if long < small and long < 150 { return false }
+    alloc one := im[0] * about.h
+    return abs(one - im[1] * about.w) * 50 <= one ? im : false
+}
+
+proc _plain(e) {
+    alloc at := str_find(e, ": ")
+    return at > 0 and at < 30 ? e[at + 2:] : e
+}
+
+# It made small enough for a square of size x size.
+proc fitted(im, size) {
+    alloc w := im[0]
+    alloc h := im[1]
+    if w <= size and h <= size { return im }
+    alloc clear := look.is_clear(im)
+    loop im[0] >= size * 4 or im[1] >= size * 4 { im := look.half(im, clear) }
+    alloc nw := w >= h ? size : (w * size + h // 2) // h
+    alloc nh := w >= h ? (h * size + w // 2) // w : size
+    return image.resize(im, nw < 1 ? 1 : nw, nh < 1 ? 1 : nh)
+}
+
+# Write the picture that is in one file to another, as a PNG and as it is
+# looked at. Returns "", or why not. A file that is there already is only
+# replaced when the new one is whole.
+proc save(from, to, turns, mirrored) {
+    try {
+        alloc im := image.decode(_bytes(from, 0))
+        if im == false { return _why(about_file(from)) }
+        alloc pic := {w: im[0], h: im[1], clear: true, levels: [im]}
+        return save_png(look.View(pic, turns, mirrored).whole(), to)
+    } except e {
+        return _plain(e)
+    }
+}
+proc save_png(im, to) {
+    alloc half := to + ".part"
+    try {
+        alloc h := file_open(half, "wb")
+        try { file_write(h, png.encode(im)) } finally { file_close(h) }
+        file_rename(half, to)
+        return ""
+    } except e {
+        try { file_remove(half) } except e2 { }
+        return _plain(e)
+    }
+}
+
+# The other end of the pipe. args: those of the program. False when it was
+# not started for this.
+proc serve(args) {
+    if length(args) == 6 and args[1] == "--save" {
+        alloc why := save(args[2], args[3], int(args[4]), args[5] == "1")
+        print(why == "" ? "saved\n" : f"error {why}\n")
+        return true
+    }
+    if length(args) != 4 or args[1] != "--read" { return false }
+    alloc got := whole(args[2], int(args[3]))
+    alloc pic := got[0]
+    if pic == none {
+        print(f"error {got[1]}\n")
+        return true
+    }
+    print(f"picture {pic.w} {pic.h} {pic.clear ? 1 : 0} {length(pic.levels)}\n")
+    for im in pic.levels {
+        alloc at := 0
+        loop at < length(im[2]) {
+            print(bytes_to_string(im[2][at:at + 65536]))
+            at += 65536
+        }
+    }
+    return true
+}
+
+# How to start this program, whose arguments are `args`, or none where
+# that does not work: then a Job does the work itself.
+proc own_helper(args) {
+    alloc me := executable_path()
+    if me == false { return none }
+    # "omg pictures.omg" runs on the bytecode machine
+    return str.ends_with(args[0], ".omg") ? [me, args[0]] : [me]
+}
+
+# One picture on its way. `pic` is what look.picture() gives, or none
+# with `error` saying why, once `done` is true.
+#
+#     Job(helper, "cat.jpg", 0)        all of it
+#     Job(helper, "cat.jpg", 96)       small, to fit into 96 x 96
+#     Saving(helper, "cat.jpg", "cat.png", 1, false)
+class Job {
+    proc init(helper, path, small) {
+        self.path := path
+        self.small := small
+        self.begin(helper, ["--read", path, f"{small}"])
+    }
+    # What it does without a helper: [the picture or none, why not].
+    proc work() { return whole(self.path, self.small) }
+
+    proc begin(helper, more) {
+        self.pic := none
+        self.error := ""
+        self.done := false
+        self.p := none
+        self.saved := false
+        self.head := to_bytes([])          # what came of the first line
+        self.coming := none                # the picture while it comes
+        self.level := 0
+        self.at := 0                       # and how much of this level is there
+        if helper != none {
+            try {
+                self.p := process_start([*helper, *more], {stdin: "null", stdout: "pipe", stderr: "null"})
+            } except e { }                 # then it is done here
+        }
+    }
+
+    # Go on for so many milliseconds. True when it is done.
+    proc step(ms) {
+        if self.done { return true }
+        if self.p == none {
+            alloc got := self.work()
+            self.pic := got[0]
+            self.error := got[1]
+            self.done := true
+            return true
+        }
+        alloc until := time_ms() + ms
+        loop true {
+            alloc left := until - time_ms()
+            # while bytes come one after the other it is worth waiting
+            alloc wait := self.coming == none ? 0 : left > 2 ? 2 : left
+            if wait < 0 or length(tcp_poll([self.p.stdout], [], wait)[0]) == 0 { return false }
+            alloc b := tcp_read(self.p.stdout, 1048576)
+            if length(b) == 0 {
+                self.finish()
+                return true
+            }
+            if not self.take(b) {
+                self.stop()
+                self.error := "The program that reads pictures gave no picture."
+                return true
+            }
+            if time_ms() >= until { return false }
+        }
+    }
+
+    # Put bytes where they belong. False when they make no sense.
+    proc take(b) {
+        alloc from := 0
+        if self.coming == none {
+            alloc end := 0
+            loop end < length(b) and b[end] != 10 { end += 1 }
+            self.head := self.head + b[0:end]
+            if end == length(b) { return length(self.head) < 10000 }
+            from := end + 1
+            alloc words := str.split(bytes_to_string(self.head), " ")
+            if words[0] == "error" {
+                self.error := list_join(words[1:], " ")
+                return true
+            }
+            if words[0] == "saved" {
+                self.saved := true
+                return true
+            }
+            if words[0] != "picture" or length(words) != 5 { return false }
+            alloc w := int(words[1])
+            alloc h := int(words[2])
+            self.coming := {w: w, h: h, clear: words[3] == "1", levels: []}
+            for i in 0..int(words[4]) {
+                append(self.coming.levels, [w, h, bytes_repeat(0, w * h * 4)])
+                w := (w + 1) // 2
+                h := (h + 1) // 2
+            }
+        }
+        loop from < length(b) {
+            if self.level >= length(self.coming.levels) { return false }
+            alloc to := self.coming.levels[self.level][2]
+            alloc n := length(b) - from
+            if n > length(to) - self.at { n := length(to) - self.at }
+            bytes_copy(b, from, to, self.at, n)
+            from += n
+            self.at += n
+            if self.at == length(to) {
+                self.level += 1
+                self.at := 0
+            }
+        }
+        return true
+    }
+
+    proc finish() {
+        if self.coming != none and self.level == length(self.coming.levels) {
+            self.pic := self.coming
+        } elif self.error == "" and not self.saved {
+            self.error := "There was not enough memory for it, or it is damaged."
+        }
+        self.stop()
+        return none
+    }
+
+    # Give up.
+    proc stop() {
+        self.done := true
+        self.coming := none
+        if self.p != none {
+            process_stop(self.p.process, true)
+            process_wait(self.p.process, -1)
+            tcp_close(self.p.stdout)
+            self.p := none
+        }
+        return none
+    }
+}
+
+# A copy on its way to the disk. It went well when `error` is "" in the
+# end.
+class Saving extends Job {
+    proc init(helper, from, to, turns, mirrored) {
+        self.path := from
+        self.to := to
+        self.turns := turns
+        self.mirrored := mirrored
+        self.begin(helper, ["--save", from, to, f"{turns}", mirrored ? "1" : "0"])
+    }
+    proc work() { return [none, save(self.path, self.to, self.turns, self.mirrored)] }
+}

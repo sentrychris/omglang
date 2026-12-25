@@ -1,0 +1,762 @@
+;;;omg
+
+# tools/apps/pictures/pages.omg
+#
+# What the window of the picture viewer shows and does, apart from
+# pictures.omg so that tests/pictures/pictures_test.omg can drive it with
+# no window on a screen:
+#
+#     alloc v := Viewer(win, read.own_helper(args))
+#     win.show(v.root)
+#     v.open(["/home/ada/photos"])
+
+import "std/path" as path
+import "std/str" as str
+import "../../draw/image.omg" as image
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+import "../../ui/files.omg" as files
+import "../../ui/icons.omg" as icons
+import "../../ui/theme.omg" as theme
+import "look.omg" as look
+import "read.omg" as read
+import "view.omg" as view
+
+alloc KEPT := 40000000             # pixels of pictures that are kept besides the one that is shown
+alloc PATIENCE := 150              # ms until the old picture makes room for "Reading..."
+alloc PAUSES := [2, 4, 8, 15]      # seconds between the pictures of a slide show
+alloc KINDS := [["Pictures", read.KINDS], ["All files", []]]
+
+# Names in the order that people expect, "img2" before "img10": the name
+# in small letters, with every number filled up with zeros.
+proc order_key(name) {
+    alloc out := []
+    alloc b := string_bytes(core.lower(name))
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] >= 48 and b[i] <= 57 {
+            alloc end := i
+            loop end < length(b) and b[end] >= 48 and b[end] <= 57 { end += 1 }
+            for z in 0..12 - (end - i) { append(out, 48) }
+            for k in i..end { append(out, b[k]) }
+            i := end
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    return bytes_to_string(out)
+}
+
+proc is_picture(name) {
+    return name[0:1] != "." and files.ends_with_any(name, read.KINDS)
+}
+
+# The pictures in a folder, as paths. Raises a ValueError for one that
+# cannot be read.
+proc pictures_in(folder) {
+    alloc found := [[order_key(n), n] for n in read_dir(folder) if is_picture(n)]
+    alloc order := core_sorted(found)
+    return [path.join(folder, f[1]) for f in order if not is_dir(path.join(folder, f[1]))]
+}
+
+# Sorted by the first of each, and those that are alike by the second.
+proc core_sorted(list) {
+    if length(list) < 2 { return list }
+    alloc half := length(list) // 2
+    alloc a := core_sorted(list[0:half])
+    alloc b := core_sorted(list[half:])
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) or j < length(b) {
+        if j == length(b) or i < length(a) and (a[i][0] < b[j][0] or a[i][0] == b[j][0] and a[i][1] <= b[j][1]) {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return out
+}
+
+proc millions(n) {
+    alloc tenths := (n + 50000) // 100000
+    return tenths % 10 == 0 ? f"{tenths // 10}" : f"{tenths // 10}.{tenths % 10}"
+}
+proc two(n) {
+    alloc h := hex(n)
+    return length(h) < 2 ? "0" + h : h
+}
+
+class Viewer {
+    # helper: how to start the program that unpacks pictures, see read.omg.
+    # Without one the window stands still meanwhile, and there are no
+    # small pictures.
+    proc init(win, helper) {
+        self.win := win
+        self.helper := helper
+        self.folder := ""              # the folder that is shown, "" for a list of files
+        self.files := []
+        self.at := -1
+        self.path := ""
+        self.was_there := false        # was it shown?
+        self.about := none             # what read.about_file() says of it
+        self.turned := {}              # path: how the user has turned it, a look.View
+        self.stamps := {}              # when the files of the small pictures were written
+        self.missed := {}              # paths that need not be read ahead
+        self.keep := false
+        self.kept := []                # pictures that were read: {path, changed, size, pic}
+        self.going := 1                # the way the user goes: 1 or -1
+        self.job := none               # reads the picture that is wanted
+        self.ahead := none             # the one that comes next
+        self.small := none             # a small one
+        self.saving := none            # a read.Saving
+        self.asked := 0                # when the picture was asked for
+        self.polling := false
+        self.film := none              # an image.Film, while there is one
+        self.rounds := 0
+        self.playing := false
+        self.film_timer := 0
+        self.due := 0
+        self.show_timer := 0           # of a slide show
+        self.pause := 4
+        self.asks := ui.open_file
+        self.asks_where := ui.save_file
+        self.make()
+        win.every(1000, proc() { self.look_again() })
+        win.every(3000, proc() { self.look_around() })
+    }
+
+    # --- what is in the window ---
+
+    proc make() {
+        self.view := ui.set(view.View(), {grow: 1, name: "Picture"})
+        self.view.on_change := proc() { self.tell() }
+        self.view.on_point := proc(x, y) { self.point(x, y) }
+        self.view.menu := proc() { return self.view_items() }
+        self.strip := ui.set(view.Strip("Pictures", proc(i) { self.go_to(i) }), {tip: ""})
+        self.info := ui.set(ui.Column([]), {gap: 10})
+        self.side := ui.set(ui.Box(ui.Scroll(self.info)), {pad: 14, fill: "surface", width: 250, shown: false})
+        self.pixel := ui.Label("")
+
+        self.before := ui.set(ui.Button("", proc() { self.step(-1) }), {icon: "left", flat: true, tip: "Previous picture"})
+        self.after := ui.set(ui.Button("", proc() { self.step(1) }), {icon: "right", flat: true, tip: "Next picture"})
+        self.play := ui.set(ui.Button("", proc() { self.set_playing(not self.playing) }), {icon: "pause", flat: true, tip: "Stop", shown: false})
+        self.name := ui.set(ui.Label(""), {kind: "strong"})
+        self.says := ui.set(ui.Label(""), {color: "muted", grow: 1})
+        self.smaller := ui.set(ui.Button("", proc() { self.zoom(-1) }), {icon: "minus", flat: true, tip: "Smaller"})
+        self.size := ui.set(ui.Button("", proc() { self.fit_or_not() }), {flat: true, width: 64, tip: "Its own size, or all of it"})
+        self.larger := ui.set(ui.Button("", proc() { self.zoom(1) }), {icon: "plus", flat: true, tip: "Larger"})
+        self.bottom := ui.set(ui.Box(ui.set(ui.Row([self.before, self.after, self.play, self.name, self.says, self.smaller, self.size, self.larger]), {gap: 6})), {pad: 5, fill: "head"})
+
+        self.bar := ui.MenuBar([
+            ["File", proc() {
+                return [
+                    ui.set(ui.item("Open...", "Ctrl+O", proc() { self.ask() }), {icon: "open"}),
+                    ui.set(ui.item("Save a copy...", "Ctrl+S", proc() { self.ask_where() }), {icon: "save", enabled: self.view.look != none and self.job == none and self.saving == none}),
+                    ui.set(ui.item("Copy the path", "Ctrl+C", proc() { self.copy_path() }), {icon: "copy", enabled: self.path != ""}),
+                    ui.line(),
+                    ui.item("Quit", "Ctrl+Q", proc() { self.win.quit() })
+                ]
+            }],
+            ["View", proc() { return self.view_items() }],
+            ["Picture", proc() {
+                alloc there := self.view.look != none
+                return [
+                    ui.set(ui.item("Next", "PageDown", proc() { self.step(1) }), {icon: "right", enabled: self.at + 1 < length(self.files)}),
+                    ui.set(ui.item("Previous", "PageUp", proc() { self.step(-1) }), {icon: "left", enabled: self.at > 0}),
+                    ui.item("First", "Home", proc() { self.go_to(0) }),
+                    ui.item("Last", "End", proc() { self.go_to(length(self.files) - 1) }),
+                    ui.line(),
+                    ui.set(ui.item("Turn right", "R", proc() { self.turn(1) }), {enabled: there}),
+                    ui.set(ui.item("Turn left", "L", proc() { self.turn(-1) }), {enabled: there}),
+                    ui.set(ui.item("Mirror", "M", proc() { self.mirror(true) }), {enabled: there}),
+                    ui.set(ui.item("Turn over", "Shift+M", proc() { self.mirror(false) }), {enabled: there})
+                ]
+            }]
+        ])
+        self.root := ui.set(ui.Column([
+            self.bar,
+            ui.set(ui.Row([self.view, self.side]), {gap: 0, grow: 1, align: "fill"}),
+            self.strip,
+            self.bottom
+        ]), {gap: 0})
+        for k in [["Right", 1], ["Space", 1], ["Left", -1], ["Backspace", -1]] {
+            alloc by := k[1]
+            self.win.shortcut(k[0], proc() { self.step(by) })
+        }
+        self.win.shortcut("=", proc() { self.zoom(1) })
+        self.win.shortcut("Escape", proc() { self.show_all(true) })
+        return self.view.set_says("picture", "Open a picture with Ctrl+O.")
+    }
+
+    proc view_items() {
+        alloc there := self.view.look != none
+        return [
+            ui.set(ui.item("All of it", "0", proc() { self.view.set_fit() }), {on: self.view.fit, enabled: there}),
+            ui.set(ui.item("Its own size", "1", proc() { self.view.zoom_to(1.0) }), {enabled: there}),
+            ui.set(ui.item("Larger", "+", proc() { self.zoom(1) }), {icon: "plus", enabled: there}),
+            ui.set(ui.item("Smaller", "-", proc() { self.zoom(-1) }), {icon: "minus", enabled: there}),
+            ui.tick("Smooth when larger", self.view.smooth, proc(on) {
+                self.view.smooth := on
+                self.view.damage()
+            }),
+            ui.line(),
+            ui.set(ui.tick("Information", self.side.shown, proc(on) { self.show_info(on) }), {key: "I"}),
+            ui.set(ui.tick("Small pictures", self.strip.shown, proc(on) { self.show_strip(on) }), {key: "T"}),
+            ui.set(ui.item("Only the picture", "F11", proc() { self.show_all(self.view.dark) }), {}),
+            ui.line(),
+            ui.set(ui.item(self.show_timer == 0 ? "Slide show" : "End the slide show", "F5", proc() { self.slide_show(self.show_timer == 0) }), {icon: self.show_timer == 0 ? "play" : "stop", enabled: length(self.files) > 1}),
+            ui.more("Each picture for", [self.pause_item(n) for n in PAUSES])
+        ]
+    }
+    proc pause_item(n) {
+        return ui.set(ui.item(f"{n} seconds", "", proc() { self.pause := n }), {on: self.pause == n})
+    }
+
+    # --- which pictures ---
+
+    # Show a folder, one picture and those beside it, or these files only.
+    proc open(paths) {
+        if length(paths) == 0 { return none }
+        alloc first := path.normalize(paths[0])
+        alloc start := 0
+        self.folder := ""
+        if length(paths) > 1 {
+            self.files := [path.normalize(p) for p in paths]
+        } elif is_dir(first) {
+            self.folder := first
+            self.files := self.around()
+        } else {
+            # A file by its name alone lies in the folder "."
+            self.folder := path.dirname(first)
+            if self.folder == "" { self.folder := "." }
+            alloc whole := path.join(self.folder, path.basename(first))
+            self.files := self.around()
+            start := place_of(self.files, whole)
+            if start < 0 {
+                self.files := [whole, *self.files]
+                start := 0
+            }
+        }
+        self.at := -1
+        self.path := ""
+        self.strip.forget_all()
+        self.stamps := {}
+        if length(self.files) == 0 {
+            self.stop_reading()
+            self.about := none
+            self.view.set_says("picture", "There are no pictures in this folder.")
+            self.strip.set_names([], -1)
+            return self.told()
+        }
+        self.strip.set_names([path.basename(p) for p in self.files], start)
+        return self.go_to(start)
+    }
+    proc around() {
+        try {
+            return pictures_in(self.folder)
+        } except e {
+            return []
+        }
+    }
+    # Every few seconds: pictures come and go.
+    proc look_around() {
+        self.check_small()
+        if self.folder == "" { return none }
+        alloc now := self.around()
+        # one that was opened by its name may have another ending, or may
+        # never have been there, which the window goes on to say
+        if self.path != "" and place_of(now, self.path) < 0 and (file_exists(self.path) or not self.was_there) { now := [self.path, *now] }
+        if now == self.files { return none }
+        alloc was := self.path
+        alloc place := self.at
+        self.files := now
+        alloc at := place_of(now, was)
+        self.strip.set_names([path.basename(p) for p in now], at)
+        if at >= 0 {
+            self.at := at
+            self.told()
+        } elif length(now) > 0 {
+            self.go_to(core.most_of(0, core.least_of(place, length(now) - 1)))
+        }
+        return none
+    }
+
+    # Are the small pictures that are seen still right?
+    proc check_small() {
+        alloc s := self.strip.seen()
+        for i in s[0]..s[1] {
+            alloc name := self.strip.names[i]
+            if has_key(self.stamps, name) and has_key(self.strip.pics, name) {
+                alloc now := 0
+                try { now := file_mtime(self.files[i]) } except e { }
+                if now != 0 and now != self.stamps[name] {
+                    self.strip.renew(name)
+                    self.poll_soon()
+                }
+            }
+        }
+        return none
+    }
+
+    proc ask() {
+        return self.asks(self.win, {title: "Open a picture", folder: self.folder == "" ? current_dir : self.folder, kinds: KINDS}, proc(p) { self.open([p]) })
+    }
+    # As a PNG file, in which it is turned as it is seen.
+    proc ask_where() {
+        if self.view.look == none or self.job != none or self.saving != none { return none }
+        alloc from := self.path
+        alloc name := path.basename(from)
+        alloc end := str.last_index_of(name, ".")
+        alloc options := {title: "Save a copy", folder: path.dirname(from), name: (end > 0 ? name[0:end] : name) + ".png", kinds: [["PNG pictures", [".png"]]]}
+        return self.asks_where(self.win, options, proc(to) {
+            if self.path == from and self.view.look != none { self.save(to) }
+        })
+    }
+    proc save(to) {
+        alloc l := self.view.look
+        if self.film != none {
+            # the frame that is seen
+            return self.saved(self.path, to, read.save_png(l.whole(), to))
+        }
+        self.saving := read.Saving(self.helper, self.path, to, l.turns, l.mirrored)
+        self.told()
+        return self.poll_soon()
+    }
+    proc saved(from, to, why) {
+        if why != "" {
+            ui.message(self.win, "The copy could not be saved", why, "error")
+        } elif to == from {
+            # it is turned in the file now
+            dict_delete(self.turned, from)
+            self.strip.renew(path.basename(from))
+            if self.path == from { self.load(true) }
+        }
+        self.look_around()
+        return self.told()
+    }
+    proc copy_path() {
+        if self.path != "" { self.win.copy(self.path) }
+        return none
+    }
+
+    proc step(by) {
+        if self.at + by < 0 or self.at + by >= length(self.files) { return none }
+        self.going := by
+        return self.go_to(self.at + by)
+    }
+    proc go_to(i) {
+        if i < 0 or i >= length(self.files) or i == self.at and self.path == self.files[i] { return none }
+        self.at := i
+        self.path := self.files[i]
+        self.was_there := false
+        self.strip.set_at(i)
+        return self.load(false)
+    }
+
+    # --- reading ---
+
+    # Read the picture of self.path. keep: it is another version of the
+    # one that is shown, and is looked at in the same way.
+    proc load(keep) {
+        self.stop_film()
+        self.keep := keep
+        self.asked := self.win.now()
+        if self.job != none {
+            self.job.stop()
+            self.job := none
+        }
+        try {
+            self.about := read.about_file(self.path)
+        } except e {
+            self.about := none
+            self.failed(file_exists(self.path) ? "This file cannot be read." : "This file is gone.")
+            return none
+        }
+        self.told()
+        for k in self.kept {
+            if k.path == self.path and k.changed == self.about.changed and k.size == self.about.size { return self.shown(k.pic) }
+        }
+        if self.about.kind == "GIF" and self.start_film() { return none }
+        if self.ahead != none and self.ahead.path == self.path {
+            self.job := self.ahead
+            self.ahead := none
+        } else {
+            if self.ahead != none {
+                self.ahead.stop()
+                self.ahead := none
+            }
+            self.job := read.Job(self.helper, self.path, 0)
+        }
+        return self.poll()
+    }
+    proc stop_reading() {
+        self.stop_film()
+        for j in [self.job, self.ahead, self.small] {
+            if j != none { j.stop() }
+        }
+        self.job := none
+        self.ahead := none
+        self.small := none
+        return none
+    }
+
+    # Go on with what is being read, and begin with what is next.
+    proc poll() {
+        self.polling := false
+        if self.win.ended { return self.stop_reading() }
+        if self.saving != none and self.saving.step(0) {
+            alloc s := self.saving
+            self.saving := none
+            self.saved(s.path, s.to, s.error)
+        }
+        if self.job != none {
+            if self.job.step(20) {
+                alloc j := self.job
+                self.job := none
+                if j.pic == none {
+                    self.failed(j.error)
+                } else {
+                    self.keep_it(j.path, j.pic)
+                    self.shown(j.pic)
+                }
+            } elif self.win.now() - self.asked >= PATIENCE and self.view.look != none and self.keep == false {
+                self.view.set_says("", "")
+                self.told()
+            }
+        } else {
+            if self.ahead != none and self.ahead.step(10) {
+                if self.ahead.pic != none { self.keep_it(self.ahead.path, self.ahead.pic) }
+                self.missed[self.ahead.path] := true
+                self.ahead := none
+            }
+            if self.small != none and self.small.step(5) {
+                self.keep_small(self.small)
+                self.small := none
+            }
+        }
+        if self.job == none and self.helper != none {
+            if self.ahead == none { self.begin_ahead() }
+            if self.small == none and self.strip.shown { self.begin_small() }
+        }
+        if self.job != none or self.ahead != none or self.small != none or self.saving != none { self.poll_soon() }
+        return none
+    }
+    proc poll_soon() {
+        if not self.polling {
+            self.polling := true
+            self.win.after(8, proc() {
+                if self.polling { self.poll() }
+            })
+        }
+        return none
+    }
+
+    proc keep_it(p, pic) {
+        alloc a := none
+        try { a := read.about_file(p) } except e { return none }
+        self.kept := [k for k in self.kept if k.path != p]
+        append(self.kept, {path: p, changed: a.changed, size: a.size, pic: pic})
+        # the oldest go, but not the one that is shown
+        alloc sum := 0
+        alloc left := []
+        for i in 0..length(self.kept) {
+            alloc k := self.kept[length(self.kept) - 1 - i]
+            sum += k.path == self.path ? 0 : k.pic.w * k.pic.h
+            if k.path == self.path or i == 0 or sum <= KEPT { left := [k, *left] }
+        }
+        self.kept := left
+        return none
+    }
+    # The next picture on the way that the user goes, and then the one
+    # behind.
+    proc begin_ahead() {
+        for i in [self.at + self.going, self.at - self.going] {
+            if self.at < 0 or i < 0 or i >= length(self.files) { continue }
+            alloc p := self.files[i]
+            alloc have := has_key(self.missed, p)
+            for k in self.kept {
+                if k.path == p { have := true }
+            }
+            if have { continue }
+            alloc a := none
+            try { a := read.about_file(p) } except e { }
+            if a == none or a.kind == "" or a.kind == "GIF" or a.w * a.h > KEPT // 2 {
+                self.missed[p] := true
+                continue
+            }
+            self.ahead := read.Job(self.helper, p, 0)
+            return none
+        }
+        return none
+    }
+    proc begin_small() {
+        alloc i := self.strip.wanted()
+        if i >= 0 { self.small := read.Job(self.helper, self.files[i], theme.px(view.SMALL)) }
+        return none
+    }
+    proc keep_small(j) {
+        alloc pic := false
+        alloc a := {turns: 0, mirrored: false, changed: 0}
+        try { a := read.about_file(j.path) } except e { }
+        self.stamps[path.basename(j.path)] := a.changed
+        if j.pic != none { pic := icons.from(look.View(j.pic, a.turns, a.mirrored).whole()) }
+        return self.strip.set_pic(path.basename(j.path), pic)
+    }
+
+    # Here it is.
+    proc shown(pic) {
+        alloc l := look.View(pic, self.about.turns, self.about.mirrored)
+        if has_key(self.turned, self.path) {
+            alloc t := self.turned[self.path]
+            l := look.View(pic, t[0], t[1])
+        }
+        self.missed := {}
+        self.was_there := true
+        self.view.set_look(l, self.keep)
+        self.told()
+        if self.show_timer != 0 { self.next_slide() }
+        return self.poll_soon()
+    }
+    proc failed(why) {
+        self.missed := {}
+        self.view.set_says("warning", why)
+        self.told()
+        if self.show_timer != 0 { self.next_slide() }
+        return self.poll_soon()
+    }
+    # Once a second: has it been written again?
+    proc look_again() {
+        if self.path == "" or self.job != none { return none }
+        alloc now := none
+        try { now := [file_mtime(self.path), file_size(self.path)] } except e { }
+        alloc was := self.about == none ? none : [self.about.changed, self.about.size]
+        if now != was {
+            self.strip.renew(path.basename(self.path))
+            if now != none or self.about != none { self.load(self.view.look != none) }
+        }
+        return none
+    }
+
+    # --- films ---
+
+    # True when it is one.
+    proc start_film() {
+        alloc film := none
+        try {
+            alloc h := file_open(self.path, "rb")
+            try { film := image.Film(file_read(h)) } finally { file_close(h) }
+        } except e { return false }
+        if film.frames < 2 or not film.next() { return false }
+        self.film := film
+        self.rounds := 0
+        self.shown(self.frame())
+        self.due := self.win.now()
+        self.play.show(true)
+        self.set_playing(true)
+        return true
+    }
+    # Its frame as look.omg wants pictures.
+    proc frame() {
+        alloc im := [self.film.w, self.film.h, self.film.data]
+        return {w: im[0], h: im[1], clear: look.is_clear(im), levels: [im]}
+    }
+    proc set_playing(yes) {
+        self.playing := yes and self.film != none
+        ui.set(self.play, {icon: self.playing ? "pause" : "play", tip: self.playing ? "Stop" : "Go on"})
+        self.win.cancel(self.film_timer)
+        if self.playing {
+            self.due := self.win.now()
+            self.plan_frame()
+        }
+        return none
+    }
+    # Frames keep to the time from the beginning, so that a slow one does
+    # not make all that follow late, unless they cannot keep up at all.
+    proc plan_frame() {
+        self.due += self.film.delay
+        alloc now := self.win.now()
+        if self.due < now - 200 { self.due := now }
+        self.film_timer := self.win.after(core.most_of(0, self.due - now), proc() { self.next_frame() })
+        return none
+    }
+    proc next_frame() {
+        if self.film == none { return none }
+        if not self.film.next() {
+            self.rounds += 1
+            if self.film.loops > 0 and self.rounds >= self.film.loops {
+                self.rounds := 0
+                self.film.restart()
+                return self.set_playing(false)
+            }
+            self.film.restart()
+            if not self.film.next() { return self.set_playing(false) }
+        }
+        alloc l := self.view.look
+        self.view.set_look(look.View(self.frame(), l.turns, l.mirrored), true)
+        return self.plan_frame()
+    }
+    proc stop_film() {
+        self.win.cancel(self.film_timer)
+        self.film := none
+        self.playing := false
+        self.play.show(false)
+        return none
+    }
+
+    # --- how it is looked at ---
+
+    proc zoom(by) {
+        if self.view.look == none { return none }
+        return self.view.zoom_by(by, self.view.x + self.view.w // 2, self.view.y + self.view.h // 2)
+    }
+    proc fit_or_not() { return self.view.fit ? self.view.zoom_to(1.0) : self.view.set_fit() }
+    proc turn(by) {
+        self.view.turn(by)
+        return self.remember()
+    }
+    proc mirror(sideways) {
+        if sideways { self.view.mirror() } else { self.view.flip() }
+        return self.remember()
+    }
+    # It is still turned when the user comes back to it.
+    proc remember() {
+        alloc l := self.view.look
+        if l != none { self.turned[self.path] := [l.turns, l.mirrored] }
+        return self.told()
+    }
+
+    proc show_info(on) {
+        self.side.show(on)
+        return self.told()
+    }
+    proc show_strip(on) {
+        self.strip.show(on)
+        return self.poll_soon()
+    }
+    # Everything, or only the picture on black.
+    proc show_all(yes) {
+        if yes != self.view.dark {
+            if yes and self.show_timer != 0 { self.slide_show(false) }
+            return none
+        }
+        if yes {
+            self.slide_show(false)
+        } else {
+            self.had := [self.strip.shown, self.side.shown]
+            self.win.set_focus(self.view)
+        }
+        self.view.dark := not yes
+        self.bar.show(yes)
+        self.bottom.show(yes)
+        self.strip.show(yes and self.had[0])
+        self.side.show(yes and self.had[1])
+        self.view.damage()
+        return none
+    }
+    proc slide_show(on) {
+        self.win.cancel(self.show_timer)
+        self.show_timer := 0
+        if on and length(self.files) > 1 {
+            self.show_all(false)
+            self.next_slide()
+        }
+        return none
+    }
+    # The next one in a while. It is only called when a picture is there,
+    # so that a large one is seen for as long as the others.
+    proc next_slide() {
+        self.win.cancel(self.show_timer)
+        self.show_timer := self.win.after(self.pause * 1000, proc() {
+            self.going := 1
+            self.go_to((self.at + 1) % length(self.files))
+        })
+        return none
+    }
+
+    # --- what is said about it ---
+
+    # How it is looked at has changed.
+    proc tell() {
+        alloc there := self.view.look != none
+        self.size.set_text(there ? view.percent(self.view.zoom_now()) : "")
+        for b in [self.smaller, self.size, self.larger] { b.enable(there) }
+        return none
+    }
+    # It is another one.
+    proc told() {
+        alloc name := self.path == "" ? "" : path.basename(self.path)
+        self.win.set_title(name == "" ? "Pictures" : name + " - Pictures")
+        self.name.set_text(name)
+        self.name.show(name != "")
+        alloc n := length(self.files)
+        alloc size := self.its_size()
+        alloc words := []
+        if n > 0 { append(words, f"{self.at + 1} of {n}") }
+        if size != none { append(words, f"{size[0]} × {size[1]}") }
+        if self.job != none { append(words, "reading") }
+        if self.saving != none { append(words, "saving a copy") }
+        self.says.set_text(list_join(words, ", "))
+        self.before.enable(self.at > 0)
+        self.after.enable(self.at + 1 < n)
+        self.tell()
+        if self.side.shown { self.tell_info(size) }
+        return none
+    }
+    # [w, h] as it is seen, or none while that is not known.
+    proc its_size() {
+        if self.view.look != none and self.job == none { return [self.view.look.w, self.view.look.h] }
+        if self.about == none or self.about.w == 0 { return none }
+        return (self.about.turns & 1) == 1 ? [self.about.h, self.about.w] : [self.about.w, self.about.h]
+    }
+    proc tell_info(size) {
+        self.info.clear()
+        alloc rows := []
+        proc row(name, says) { append(rows, [name, says]) }
+        if self.path != "" {
+            row("Name", path.basename(self.path))
+            row("Folder", path.dirname(self.path))
+        }
+        if self.about != none {
+            row("Kind", self.about.kind == "" ? "Not a picture" : self.about.kind)
+            if size != none {
+                alloc all := size[0] * size[1]
+                row("Size", f"{size[0]} × {size[1]}" + (all >= 100000 ? f", {millions(all)} million pixels" : ""))
+            }
+            if self.film != none { row("Film", f"{self.film.frames} pictures") }
+            row("File", files.size_text(self.about.size))
+            row("Changed", files.when_text(self.about.changed, time_ms()))
+            for n in self.about.notes { row(n[0], n[1]) }
+        }
+        for r in rows {
+            self.info.add(ui.set(ui.Column([
+                ui.set(ui.Label(r[0]), {kind: "small", color: "muted"}),
+                ui.set(ui.paragraph(r[1]), {name: r[0]})
+            ]), {gap: 1}))
+        }
+        self.pixel := ui.Label("")
+        self.info.add(self.pixel)
+        return none
+    }
+    # The pointer is over this pixel of the picture.
+    proc point(x, y) {
+        if not self.side.shown or self.view.look == none { return none }
+        if x < 0 {
+            self.pixel.set_text("")
+            return none
+        }
+        alloc c := self.view.look.color(x, y)
+        self.pixel.set_text(f"{x}, {y}: #{two(c[0])}{two(c[1])}{two(c[2])}" + (c[3] < 255 ? f", {round(c[3] / 2.55)}%" : ""))
+        return none
+    }
+}
+
+proc place_of(list, p) {
+    for i, each in list {
+        if each == p { return i }
+    }
+    return -1
+}

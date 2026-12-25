@@ -25,6 +25,7 @@ tools/
 ├── apps/        desktop applications: a text editor, a terminal, a file manager, the settings
 ├── desktop/     the OMG desktop: its window server, and the shell with bar, launcher and messages
 ├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer
+├── apps/        desktop applications: a text editor, a terminal, a system monitor, a log viewer, a picture viewer
 ├── gb/          OMG Boy: Game Boy (DMG), Game Boy Color (GBC), and Game Boy Advance (GBA) emulator
 ├── os/          OMG-OS 2.0: bare-metal 64-bit x86-64 bootable operating system
 ├── rg35xxsp/    OMG-OS Handheld Edition: native ARM64 SDL2 OS + OMG Boy + boot splash for Anbernic RG35XXSP
@@ -32,6 +33,7 @@ tools/
 ├── pulse/       Pulse: full-stack web framework (router, Jinja SSR templates, ORM, JWT auth, OpenAPI /docs, TestClient)
 ├── init/        the first program of OMG OS, which starts the others, and the `service` command
 ├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg (gzip and zlib), utf8.omg
+├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), utf8.omg
 └── test-all.omg runs every tool once and reports pass or fail
 ```
 
