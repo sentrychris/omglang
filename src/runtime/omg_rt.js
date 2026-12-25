@@ -2056,6 +2056,11 @@ const _omg_builtins = {
     process_wait: omg_process_wait,
     process_stop: omg_process_stop,
     process_kill: omg_process_kill,
+    process_event: omg_process_event,
+    process_signal: omg_process_signal,
+    signal_action: omg_signal_action,
+    signals_seen: omg_signals_seen,
+    terminal_group: omg_terminal_group,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
     env_get: omg_env_get,
@@ -2169,19 +2174,79 @@ function omg_process_wait(_p, _timeout) {
 function omg_process_stop(_p, _force) {
     omg_panic('RuntimeError', 'process_stop is not supported in the JS runtime');
 }
+function omg_process_event(p, timeout) {
+    if (typeof p !== 'bigint' || typeof timeout !== 'bigint') {
+        omg_panic('TypeError', 'process_event() expects (process: int, timeout_ms: int)');
+    }
+    omg_panic('RuntimeError', 'process_event is not supported in the JS runtime');
+}
+
+// The signal of that name, without SIG in front, or of that number as a
+// text; the number 0 is none.
+function _omg_signal_number(name, what) {
+    const known = require('os').constants.signals;
+    if (Object.prototype.hasOwnProperty.call(known, 'SIG' + name)) return known['SIG' + name];
+    if (/^([0-9]|[1-5][0-9]|6[0-4])$/.test(name)) return Number(name);
+    omg_panic('ValueError', what + ': there is no signal ' + name);
+}
+
+function _omg_send_signal(pid, sig, what) {
+    if (pid === 0n || pid === -1n) omg_panic('ValueError', what + ': 0 and -1 are no processes');
+    if (pid > 0x7fffffffn || pid < -0x7fffffffn) return false;
+    try { process.kill(Number(pid), sig); }
+    catch (e) {
+        if (e && e.code === 'ESRCH') return false;
+        omg_panic('ValueError', what + ': ' + ((e && e.code) || 'error'));
+    }
+    return true;
+}
+
 // process_kill(pid, force): ask any process to end, or with a true
 // `force` end it. Returns whether there was one.
 function omg_process_kill(pid, force) {
     if (typeof pid !== 'bigint') omg_panic('TypeError', 'process_kill() expects (pid: int, force: bool)');
-    if (pid === 0n || pid === -1n) omg_panic('ValueError', 'process_kill: 0 and -1 are no processes');
     if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_kill is not supported here');
-    if (pid > 0x7fffffffn || pid < -0x7fffffffn) return false;
-    try { process.kill(Number(pid), omg_truthy(force) ? 'SIGKILL' : 'SIGTERM'); }
-    catch (e) {
-        if (e && e.code === 'ESRCH') return false;
-        omg_panic('ValueError', 'process_kill: ' + ((e && e.code) || 'error'));
+    return _omg_send_signal(pid, omg_truthy(force) ? 9 : 15, 'process_kill');
+}
+
+// process_signal(pid, name): send any signal to any process.
+function omg_process_signal(pid, name) {
+    if (typeof pid !== 'bigint' || typeof name !== 'string') {
+        omg_panic('TypeError', 'process_signal() expects (pid: int, signal: str)');
     }
-    return true;
+    if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_signal is not supported here');
+    return _omg_send_signal(pid, _omg_signal_number(name, 'process_signal'), 'process_signal');
+}
+
+// Node hands signals to a program between its turns, and an OMG program is
+// one straight run: nothing here can have one ignored or counted.
+function omg_signal_action(name, how) {
+    if (typeof name !== 'string' || (how !== undefined && typeof how !== 'string')) {
+        omg_panic('TypeError', 'signal_action() expects (signal: str, how: str)');
+    }
+    if (typeof process !== 'undefined' && process.kill) {
+        const sig = _omg_signal_number(name, 'signal_action');
+        if (sig === 0 || sig > 31) omg_panic('ValueError', 'signal_action: only signals with a name can be treated');
+    }
+    if (how !== undefined && !['default', 'ignore', 'count'].includes(how)) {
+        omg_panic('ValueError', 'signal_action: how is "default", "ignore" or "count"');
+    }
+    if (how !== undefined && how !== 'default') {
+        omg_panic('RuntimeError', 'signal_action can change nothing in the JS runtime');
+    }
+    return 'default';
+}
+
+function omg_signals_seen() {
+    return [];
+}
+
+// terminal_group(): none, as for a program without a terminal.
+function omg_terminal_group(group) {
+    if (group === undefined) return null;
+    if (typeof group !== 'bigint') omg_panic('TypeError', 'terminal_group() expects a process group');
+    if (group < 0n || group > 0x7fffffffn) omg_panic('ValueError', 'terminal_group: there is no such process group');
+    return null;
 }
 function omg_tcp_listen(_host, _port) {
     omg_panic('RuntimeError', 'tcp_listen is not supported in the JS runtime');

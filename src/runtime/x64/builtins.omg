@@ -1833,6 +1833,26 @@ proc rt_env_check(env) {
     return 0
 }
 
+# The signals in a list of names: bit n - 1 for signal n.
+proc rt_signal_set(l) {
+    alloc items := __peek64(l + L_ITEMS)
+    alloc n := __peek64(l + L_LEN)
+    alloc set := 0
+    alloc i := 0
+    loop i < n {
+        if __peek64(items + i * 16 + 8) != T_STR {
+            return rt_type_error("process_start: ignore is a list of signals or none")
+        }
+        alloc sig := rt_signal_number(__peek64(items + i * 16), "process_start")
+        if sig == 0 or sig > 31 or sig == 9 or sig == 19 {
+            return rt_value_error("process_start: a signal in ignore cannot be ignored")
+        }
+        set := set | (1 << (sig - 1))
+        i := i + 1
+    }
+    return set
+}
+
 # process_start(argv, options): start a program and go on. Returns a
 # dict: `process` for process_wait and process_stop, `pid`, and under
 # `stdin`, `stdout` and `stderr` our ends of the pipes, or none; for a
@@ -1849,6 +1869,8 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc fds := 0
     alloc fds_size := 0
     alloc user := 0
+    alloc front := 0
+    alloc ignore := 0
     alloc pty := 0
     alloc rows := 0
     alloc cols := 0
@@ -1889,10 +1911,28 @@ proc bi_process_start(lt, l, ot, opts) {
                 env := v
             }
         } elif rt_str_eq(key, "group") {
-            if t != T_BOOL and t != T_NONE {
-                return rt_type_error("process_start: group is a bool or none")
+            if t != T_BOOL and t != T_INT and t != T_NONE {
+                return rt_type_error("process_start: group is a bool, a process group or none")
             }
             group := t == T_BOOL and v != 0
+            if t == T_INT {
+                if v < 1 or v > 2147483647 {
+                    return rt_value_error("process_start: there is no such process group")
+                }
+                group := GROUP_JOIN + v
+            }
+        } elif rt_str_eq(key, "foreground") {
+            if t != T_BOOL and t != T_NONE {
+                return rt_type_error("process_start: foreground is a bool or none")
+            }
+            front := t == T_BOOL and v != 0
+        } elif rt_str_eq(key, "ignore") {
+            if t != T_LIST and t != T_NONE {
+                return rt_type_error("process_start: ignore is a list of signals or none")
+            }
+            if t == T_LIST {
+                ignore := rt_signal_set(v)
+            }
         } elif rt_str_eq(key, "user") {
             if t != T_DICT and t != T_NONE {
                 return rt_type_error("process_start: user is a dict or none")
@@ -1980,7 +2020,14 @@ proc bi_process_start(lt, l, ot, opts) {
     }
     rt_out_flush()
     rt_start_stage := 0
+    if front and group == 0 {
+        group := 1
+    }
+    os_start_front := front
+    os_start_ignore := ignore
     alloc p := os_process_start(l, argv, io, dir, env, group, fds, user)
+    os_start_front := 0
+    os_start_ignore := 0
     if pty {
         os_close(slave)
         rt_drop(T_DICT, own_env)
@@ -2000,6 +2047,12 @@ proc bi_process_start(lt, l, ot, opts) {
         } elif rt_start_stage == 6 {
             what := "process_start: cannot become the user"
             name := rt_int_to_str(__peek64(user))
+        } elif rt_start_stage == 7 {
+            what := "process_start: cannot join the process group"
+            name := rt_int_to_str(group - GROUP_JOIN)
+        } elif rt_start_stage == 8 {
+            what := "process_start: another program's group, and signals to ignore"
+            name := 0
         } elif rt_start_stage > 0 {
             alloc rec := io + (rt_start_stage - 1) * IO_SIZE
             what := "process_start: cannot open"
@@ -2063,6 +2116,223 @@ proc rt_proc_entry(h, what) {
     return rt_procs + (h - 1) * 8
 }
 
+# What os_process_wait says happened, with the number that comes with it.
+alloc HAS_ENDED := 0           # its exit code
+alloc WAS_KILLED := 1          # the signal
+alloc HAS_STOPPED := 2
+alloc HAS_CONTINUED := 3
+
+# The exit code that a shell gives for one of the first two.
+proc rt_exit_code(cell) {
+    return __peek64(cell + 8) + (__peek64(cell) == WAS_KILLED ? 128 : 0)
+}
+
+# process_event(p, timeout_ms): what happened to a process, or none when
+# the time is up. A dict: `what` is "ended", "killed" by a signal,
+# "stopped" by one, or "continued"; `signal` is its name, else none; `code`
+# is what process_wait gives, or none while the process is still there.
+proc bi_process_event(pt, h, tt, timeout) {
+    if pt != T_INT or tt != T_INT {
+        return rt_type_error("process_event() expects (process: int, timeout_ms: int)")
+    }
+    alloc e := rt_proc_entry(h, "process_event")
+    rt_out_flush()
+    alloc cell := rt_alloc(16)
+    alloc r := os_process_wait(__peek64(e) - 1, timeout, cell, 1)
+    alloc what := __peek64(cell)
+    if r < 0 or (r == 1 and what <= WAS_KILLED) {
+        os_process_forget(__peek64(e) - 1)
+        __poke64(e, 0)
+    }
+    if r <= 0 {
+        rt_free(cell, 16)
+        if r < 0 {
+            return rt_os_error("process_event", 0, 0 - r)
+        }
+        rt_tag := T_NONE
+        return 0
+    }
+    alloc name := "ended"
+    if what == WAS_KILLED { name := "killed" }
+    if what == HAS_STOPPED { name := "stopped" }
+    if what == HAS_CONTINUED { name := "continued" }
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "what", T_STR, name)
+    if what <= WAS_KILLED {
+        rt_dict_put(d, "code", T_INT, rt_exit_code(cell))
+    } else {
+        rt_dict_put(d, "code", T_NONE, 0)
+    }
+    if what == HAS_ENDED {
+        rt_dict_put(d, "signal", T_NONE, 0)
+    } else {
+        rt_dict_put(d, "signal", T_STR, rt_signal_name(__peek64(cell + 8)))
+    }
+    rt_free(cell, 16)
+    rt_tag := T_DICT
+    return d
+}
+
+# --- signals -----------------------------------------------------------------------
+
+# The signals from 1 on, as Linux numbers them.
+alloc SIGNAL_NAMES := "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS "
+
+# What can happen at one.
+alloc SIG_USUAL := 0
+alloc SIG_IGNORE := 1
+alloc SIG_COUNT := 2
+
+# The name of signal n; one that has none is its number. Owned.
+proc rt_signal_name(n) {
+    alloc p := SIGNAL_NAMES + S_DATA
+    alloc end := p + __peek64(SIGNAL_NAMES + S_BYTES)
+    alloc from := p
+    alloc at := 1
+    loop p < end {
+        if __peek8(p) == 32 {
+            if at == n {
+                return rt_str_from(from, p - from)
+            }
+            at := at + 1
+            from := p + 1
+        }
+        p := p + 1
+    }
+    return rt_int_to_str(n)
+}
+
+# The signal of that name, or of that number as a text; the number 0 is
+# none, and process_signal only looks then. Raises for any other text.
+proc rt_signal_number(name, what) {
+    alloc n := 0
+    loop n <= 64 {
+        alloc s := n > 0 ? rt_signal_name(n) : rt_int_to_str(0)
+        alloc same := rt_str_eq(s, name)
+        rt_drop(T_STR, s)
+        if same == 0 and n > 0 {
+            s := rt_int_to_str(n)
+            same := rt_str_eq(s, name)
+            rt_drop(T_STR, s)
+        }
+        if same {
+            return n
+        }
+        n := n + 1
+    }
+    return rt_throw2("ValueError", rt_str_concat(what, ": there is no signal "), T_STR, name)
+}
+
+# process_signal(pid, name): send any signal to any process, by its number;
+# -g stands for every process of the group g. Returns whether there was one.
+proc bi_process_signal(pt, pid, nt, name) {
+    if pt != T_INT or nt != T_STR {
+        return rt_type_error("process_signal() expects (pid: int, signal: str)")
+    }
+    return rt_send_signal(pid, rt_signal_number(name, "process_signal"), "process_signal")
+}
+
+proc rt_send_signal(pid, sig, what) {
+    # To the system 0 is the caller's own group, and -1 everybody.
+    if pid == 0 or pid == -1 {
+        return rt_throw("ValueError", rt_str_concat(what, ": 0 and -1 are no processes"))
+    }
+    alloc r := os_process_signal(pid, sig)
+    if r < 0 {
+        return rt_os_error(what, 0, 0 - r)
+    }
+    rt_tag := T_BOOL
+    return r
+}
+
+# signal_action(name): what happens when a signal comes: "default",
+# "ignore" or "count". signal_action(name, how) changes that and returns
+# what it was. The counted ones are told by signals_seen().
+proc bi_signal_action_1(t, name) {
+    return rt_signal_action(t, name, -1)
+}
+
+proc bi_signal_action_2(t, name, ht, how) {
+    if ht != T_STR {
+        return rt_type_error("signal_action() expects (signal: str, how: str)")
+    }
+    alloc h := -1
+    if rt_str_eq(how, "default") { h := SIG_USUAL }
+    if rt_str_eq(how, "ignore") { h := SIG_IGNORE }
+    if rt_str_eq(how, "count") { h := SIG_COUNT }
+    if h < 0 {
+        return rt_value_error("signal_action: how is \"default\", \"ignore\" or \"count\"")
+    }
+    return rt_signal_action(t, name, h)
+}
+
+proc rt_signal_action(t, name, how) {
+    if t != T_STR {
+        return rt_type_error("signal_action() expects (signal: str, how: str)")
+    }
+    alloc sig := rt_signal_number(name, "signal_action")
+    if sig == 0 or sig > 31 {
+        return rt_value_error("signal_action: only signals with a name can be treated")
+    }
+    # KILL and STOP cannot be, and ILL, TRAP, BUS, FPE and SEGV come from a
+    # fault in the program itself, which cannot go on.
+    if how >= 0 and (0x80BB0 >> sig) & 1 {
+        return rt_throw2("ValueError", "signal_action: nothing else can happen at ", T_STR, name)
+    }
+    alloc r := os_signal_action(sig, how)
+    if r < 0 {
+        return rt_os_error("signal_action", 0, 0 - r)
+    }
+    rt_tag := T_STR
+    if r == SIG_IGNORE {
+        return "ignore"
+    }
+    return r == SIG_COUNT ? "count" : "default"
+}
+
+# signals_seen(): the names of the counted signals that came since the last
+# call, each of them once, however often it came.
+proc bi_signals_seen() {
+    os_sig_collect()
+    alloc l := rt_list_new()
+    alloc sig := 1
+    loop os_sig_new >> sig {
+        if (os_sig_new >> sig) & 1 {
+            rt_list_push(l, T_STR, rt_signal_name(sig))
+        }
+        sig := sig + 1
+    }
+    os_sig_new := 0
+    rt_tag := T_LIST
+    return l
+}
+
+# terminal_group(): the process group that the terminal belongs to, or none
+# when no stream of this program is one. terminal_group(g) gives it to the
+# group g, 0 for the one that this program is in, and returns the one before.
+proc bi_terminal_group() {
+    return rt_terminal_group(-1)
+}
+
+proc bi_terminal_group_1(t, group) {
+    if t != T_INT {
+        return rt_type_error("terminal_group() expects a process group")
+    }
+    if group < 0 or group > 2147483647 {
+        return rt_value_error("terminal_group: there is no such process group")
+    }
+    return rt_terminal_group(group)
+}
+
+proc rt_terminal_group(group) {
+    alloc r := os_terminal_group(group)
+    if r < 0 {
+        return rt_os_error("terminal_group", 0, 0 - r)
+    }
+    rt_tag := r == 0 ? T_NONE : T_INT
+    return r
+}
+
 # process_wait(p, timeout_ms): the exit code of a process once it has
 # ended, as subprocess gives it, or none when it is still running after
 # that time. A negative timeout waits without limit; 0 only looks.
@@ -2073,8 +2343,8 @@ proc bi_process_wait(pt, h, tt, timeout) {
     alloc e := rt_proc_entry(h, "process_wait")
     rt_out_flush()
     alloc cell := rt_alloc(16)
-    alloc r := os_process_wait(__peek64(e) - 1, timeout, cell)
-    alloc code := __peek64(cell)
+    alloc r := os_process_wait(__peek64(e) - 1, timeout, cell, 0)
+    alloc code := r == 1 ? rt_exit_code(cell) : 0
     rt_free(cell, 16)
     if r == 0 {
         rt_tag := T_NONE
@@ -2111,16 +2381,7 @@ proc bi_process_kill(pt, pid, ft, force) {
     if pt != T_INT {
         return rt_type_error("process_kill() expects (pid: int, force: bool)")
     }
-    # To the system 0 is the caller's own group, and -1 everybody.
-    if pid == 0 or pid == -1 {
-        return rt_value_error("process_kill: 0 and -1 are no processes")
-    }
-    alloc r := os_process_kill(pid, rt_truthy(ft, force))
-    if r < 0 {
-        return rt_os_error("process_kill", 0, 0 - r)
-    }
-    rt_tag := T_BOOL
-    return r
+    return rt_send_signal(pid, rt_truthy(ft, force) ? 9 : 15, "process_kill")
 }
 
 # --- paths and files -----------------------------------------------------------------
@@ -5387,6 +5648,13 @@ proc rt_bi_init() {
     rt_bi_add("subprocess", bi_subprocess, 1)
     rt_bi_add("process_start", bi_process_start, 2)
     rt_bi_add("process_wait", bi_process_wait, 2)
+    rt_bi_add("process_event", bi_process_event, 2)
+    rt_bi_add("process_signal", bi_process_signal, 2)
+    rt_bi_add("signal_action", bi_signal_action_1, 1)
+    rt_bi_add("signal_action", bi_signal_action_2, 2)
+    rt_bi_add("signals_seen", bi_signals_seen, 0)
+    rt_bi_add("terminal_group", bi_terminal_group, 0)
+    rt_bi_add("terminal_group", bi_terminal_group_1, 1)
     rt_bi_add("process_stop", bi_process_stop, 2)
     rt_bi_add("process_kill", bi_process_kill, 2)
     rt_bi_add("open_dir", bi_open_dir, 1)

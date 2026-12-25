@@ -53,6 +53,7 @@ alloc SYS_SETGID := 106
 alloc SYS_GETEUID := 107
 alloc SYS_GETEGID := 108
 alloc SYS_SETPGID := 109
+alloc SYS_GETPGRP := 111
 alloc SYS_SETSID := 112
 alloc SYS_GETGROUPS := 115
 alloc SYS_SETGROUPS := 116
@@ -121,6 +122,8 @@ alloc TCGETS := 21505
 alloc TCSETS := 21506
 alloc TIOCSCTTY := 21518
 alloc TIOCGWINSZ := 21523
+alloc TIOCGPGRP := 21519
+alloc TIOCSPGRP := 21520
 alloc TIOCSWINSZ := 21524
 alloc TIOCGPTN := 2147767344
 alloc TIOCSPTLCK := 1074025521
@@ -886,7 +889,7 @@ proc os_subprocess(list, argv) {
     }
     if pid == 0 {
         os_close(rd)
-        os_sig_release()
+        os_sig_release(0)
         alloc e := os_execvp(argv, os_envp)
         __poke32(mem, 0 - e)
         os_sys3(SYS_WRITE, wr, mem, 4)
@@ -910,17 +913,33 @@ proc os_subprocess(list, argv) {
     return os_exit_code(status)
 }
 
-# The exit code in what wait4 reports: 128 + the signal's number when a
-# signal ended the process.
-proc os_exit_code(status) {
+# What wait4 reports, as two words at `out`: what happened (HAS_ENDED and
+# the others), and the exit code or the number of the signal.
+proc os_wait_status(status, out) {
     alloc sig := status & 127
-    if sig == 0 {
-        return (status >> 8) & 255
+    alloc what := HAS_ENDED
+    alloc n := (status >> 8) & 255
+    if status == 65535 {
+        what := HAS_CONTINUED
+        n := 18                            # SIGCONT
+    } elif sig == 127 {
+        what := HAS_STOPPED
+    } elif sig != 0 {
+        what := WAS_KILLED
+        n := sig
     }
-    if sig != 127 {
-        return 128 + sig
-    }
-    return -1
+    __poke64(out, what)
+    __poke64(out + 8, n)
+    return 0
+}
+
+# The exit code that a shell gives for a wait status.
+proc os_exit_code(status) {
+    alloc cell := rt_alloc(16)
+    os_wait_status(status, cell)
+    alloc code := rt_exit_code(cell)
+    rt_free(cell, 16)
+    return code
 }
 
 # The children fork() made. A program does not wait for them, so the
@@ -1107,8 +1126,13 @@ proc os_peer_user(s, out) {
 # 1 for a process group of its own, 2 for a session of its own with the
 # terminal that its streams are. `user` is who the program runs as, like
 # os_user_ids has it, or 0; the files of its streams are then opened with
-# the rights of that user. Returns the process, or a negative errno, with
-# what it was about in rt_start_stage.
+# the rights of that user. A `group` above GROUP_JOIN is that much more
+# than the number of one that exists, for the program to join. With
+# os_start_front the terminal goes to the program's group. Returns the
+# process, or a negative errno, with what it was about in rt_start_stage.
+alloc GROUP_JOIN := 16
+alloc os_start_front := 0
+
 proc os_process_start(list, argv, io, dir, env, group, fds, user) {
     alloc mem := rt_alloc(16)
     alloc r := 0
@@ -1180,7 +1204,7 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
             # closes by itself when the program starts.
             alloc e := 0
             alloc stage := 0
-            os_sig_release()
+            os_sig_release(group == 2)
             if user != 0 {
                 if group == 2 {
                     # The terminal belongs to who works at it.
@@ -1191,8 +1215,13 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
             }
             if group == 2 {
                 os_sys1(SYS_SETSID, 0)
-            } elif group {
-                os_sys2(SYS_SETPGID, 0, 0)     # Ctrl-C goes to our group
+            } elif group and e >= 0 {
+                # Ctrl-C goes to our group
+                e := os_sys2(SYS_SETPGID, 0, group > GROUP_JOIN ? group - GROUP_JOIN : 0)
+                stage := 7
+                if e >= 0 and os_start_front {
+                    os_terminal_group(0)
+                }
             }
             i := 0
             loop i < 3 and e >= 0 {
@@ -1239,6 +1268,9 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
         }
         if wr >= 0 { os_close(wr) }
         if r > 0 and os_read(rd, mem, 8) == 8 {
+            if os_start_front {
+                os_terminal_group(0)           # nobody has it now
+            }
             loop __syscall(SYS_WAIT4, r, 0, 0, 0, 0, 0) == 0 - EINTR {
             }
             r := 0 - __peek32(mem)
@@ -1273,17 +1305,19 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
     return r
 }
 
-# Has process p ended? Waits up to `timeout` milliseconds (negative:
-# without limit). Returns 1 with its exit code at `out`, 0 when it is
-# still running, or a negative errno.
-proc os_process_wait(p, timeout, out) {
-    alloc look := timeout >= 0
+# Has process p ended, or with a true `all` been stopped or continued?
+# Waits up to `timeout` milliseconds (negative: without limit). Returns 1
+# with what os_wait_status says at `out`, 0 when nothing happened, or a
+# negative errno.
+proc os_process_wait(p, timeout, out, all) {
+    alloc look := timeout >= 0             # 1: WNOHANG
+    alloc how := all ? look | 10 : look    # WUNTRACED | WCONTINUED
     alloc nap := 1
     loop true {
         __poke64(out, 0)
-        alloc r := __syscall(SYS_WAIT4, p, out, look, 0, 0, 0)     # 1: WNOHANG
+        alloc r := __syscall(SYS_WAIT4, p, out, how, 0, 0, 0)
         if r == p {
-            __poke64(out, os_exit_code(__peek32(out)))
+            os_wait_status(__peek32(out), out)
             return 1
         }
         if r < 0 and r != 0 - EINTR {
@@ -1308,20 +1342,16 @@ proc os_process_wait(p, timeout, out) {
 
 # Ask process p to end (SIGTERM), or end it (SIGKILL).
 proc os_process_stop(p, force) {
-    alloc sig := 15
-    if force {
-        sig := 9
-    }
-    return os_sys2(SYS_KILL, p, sig)
+    return os_sys2(SYS_KILL, p, force ? 9 : 15)
 }
 
-# The same for any process, and with a negative number for a group. 1
+# Send a signal to any process, and with a negative number to a group. 1
 # when there was one, 0 when there is none, or a negative errno.
-proc os_process_kill(pid, force) {
+proc os_process_signal(pid, sig) {
     if pid > 2147483647 or pid < -2147483647 {
         return 0                           # the system would cut it to 32 bits
     }
-    alloc r := os_process_stop(pid, force)
+    alloc r := os_sys2(SYS_KILL, pid, sig)
     if r == -3 {                           # ESRCH
         return 0
     }
@@ -1522,46 +1552,161 @@ proc os_profile_tick(info, ctx) {
     return 0
 }
 
-# --- requests to stop ------------------------------------------------------------
+# --- signals --------------------------------------------------------------------
 #
-# SIGINT (Ctrl-C) and SIGTERM. Once the program has asked, the two are
+# A program can have a signal ignored, or counted. The counted ones are
 # held back from their usual effect and collected through a descriptor
 # instead, which costs no handler code and lets os_poll_wait wake up for
 # them like for any socket.
 
-alloc SIG_STOP_MASK := 16386   # bit (n - 1) for signals 2 and 15
-alloc os_sigfd := 0            # the descriptor + 1, once asked for
-alloc os_sig_count := 0
+alloc SIG_KINDS := 32          # the signals 1 to 31; the later ones have no names
+alloc os_sig_how := 0          # a byte for each: what happens at it now,
+                               # then the same as it was when the program started,
+                               # then whether that was ever changed
+alloc os_sig_mask := 0         # those that are counted: bit (n - 1)
+alloc os_sigfd := 0            # the descriptor + 1, once there was one to count
+alloc os_sig_count := 0        # how often SIGINT and SIGTERM came
+alloc os_sig_armed := 0        # whether interrupted() has asked for those two
+alloc os_sig_new := 0          # which came since signals_seen: bit n for signal n
 
-proc os_interrupts() {
-    alloc mem := rt_alloc(128)
-    if os_sigfd == 0 {
-        __poke64(mem, SIG_STOP_MASK)
-        __syscall(SYS_RT_SIGPROCMASK, 0, mem, 0, 8, 0, 0)      # SIG_BLOCK
-        alloc fd := __syscall(SYS_SIGNALFD4, -1, mem, 8, O_NONBLOCK | O_CLOEXEC, 0, 0)
-        if fd < 0 {
-            # No such descriptor to be had: leave the signals alone.
-            __syscall(SYS_RT_SIGPROCMASK, 1, mem, 0, 8, 0, 0)
-            fd := -2
-        }
-        os_sigfd := fd + 1
+proc os_sig_start() {
+    if os_sig_how != 0 {
+        return 0
     }
-    # One 128-byte record for each signal that has arrived.
+    alloc mem := rt_alloc(32)
+    os_sig_how := rt_alloc(SIG_KINDS * 3)
+    __memset(os_sig_how, 0, SIG_KINDS * 3)
+    alloc sig := 1
+    loop sig < SIG_KINDS {
+        __poke64(mem, 0)
+        if __syscall(SYS_RT_SIGACTION, sig, 0, mem, 8, 0, 0) == 0 and __peek64(mem) == 1 {      # SIG_IGN
+            __poke8(os_sig_how + sig, SIG_IGNORE)
+            __poke8(os_sig_how + SIG_KINDS + sig, SIG_IGNORE)
+        }
+        sig := sig + 1
+    }
+    rt_free(mem, 32)
+    return 0
+}
+
+# Hold signals back (how 0) or let them through (1); the mask before.
+proc os_sig_block(how, mask) {
+    alloc mem := rt_alloc(16)
+    __poke64(mem, mask)
+    __poke64(mem + 8, 0)
+    __syscall(SYS_RT_SIGPROCMASK, how, mem, mem + 8, 8, 0, 0)
+    alloc before := __peek64(mem + 8)
+    rt_free(mem, 16)
+    return before
+}
+
+proc os_sig_action(sig, how) {
+    alloc mem := rt_alloc(32)
+    __memset(mem, 0, 32)
+    __poke64(mem, how == SIG_IGNORE)       # SIG_IGN is 1, SIG_DFL 0
+    alloc r := __syscall(SYS_RT_SIGACTION, sig, mem, 0, 8, 0, 0)
+    rt_free(mem, 32)
+    return r
+}
+
+# The descriptor reports the signals of `mask` from now on.
+proc os_sig_watch(mask) {
+    alloc mem := rt_alloc(16)
+    __poke64(mem, mask)
+    alloc r := __syscall(SYS_SIGNALFD4, os_sigfd - 1, mem, 8, O_NONBLOCK | O_CLOEXEC, 0, 0)
+    rt_free(mem, 16)
+    if r >= 0 {
+        os_sigfd := r + 1
+        os_sig_mask := mask
+    }
+    return r
+}
+
+# What happens at a signal from now on (-1: leave it). What it was, or a
+# negative errno.
+proc os_signal_action(sig, how) {
+    os_sig_start()
+    alloc former := __peek8(os_sig_how + sig)
+    if how < 0 or how == former {
+        return former
+    }
+    alloc bit := 1 << (sig - 1)
+    alloc r := 0
+    if how == SIG_COUNT {
+        os_sig_block(0, bit)
+        r := os_sig_watch(os_sig_mask | bit)
+        if r < 0 {
+            os_sig_block(1, bit)           # no such descriptor to be had
+        } elif former == SIG_IGNORE {
+            os_sig_action(sig, SIG_USUAL)  # an ignored CHLD hides how programs end
+        }
+    } else {
+        r := os_sig_action(sig, how)
+        if r >= 0 and former == SIG_COUNT {
+            os_sig_collect()
+            os_sig_watch(os_sig_mask & ~bit)
+            os_sig_block(1, bit)
+        }
+    }
+    if r < 0 {
+        return r
+    }
+    __poke8(os_sig_how + sig, how)
+    __poke8(os_sig_how + SIG_KINDS * 2 + sig, 1)
+    return former
+}
+
+# Take in what has arrived.
+proc os_sig_collect() {
+    alloc mem := rt_alloc(128)             # one record for each signal
     loop os_sigfd > 0 and os_sys3(SYS_READ, os_sigfd - 1, mem, 128) == 128 {
-        os_sig_count := os_sig_count + 1
+        alloc sig := __peek32(mem)
+        if sig == 2 or sig == 15 {
+            os_sig_count := os_sig_count + 1
+        }
+        if sig < SIG_KINDS {
+            os_sig_new := os_sig_new | (1 << sig)
+        }
     }
     rt_free(mem, 128)
+    return 0
+}
+
+# How often the program was asked to stop: Ctrl-C and SIGTERM.
+proc os_interrupts() {
+    if os_sig_armed == 0 {
+        os_sig_armed := 1
+        os_signal_action(2, SIG_COUNT)
+        os_signal_action(15, SIG_COUNT)
+    }
+    os_sig_collect()
     return os_sig_count
 }
 
-# In a child about to become another program: give it the usual
-# meaning of the signals back.
-proc os_sig_release() {
-    if os_sigfd > 0 {
-        alloc mem := rt_alloc(16)
-        __poke64(mem, SIG_STOP_MASK)
-        __syscall(SYS_RT_SIGPROCMASK, 1, mem, 0, 8, 0, 0)      # SIG_UNBLOCK
-        rt_free(mem, 16)
+# In a child about to become another program: every signal is what it was
+# when this program started. That program does not get what this one made
+# of them, but the ones in `ignore` (bit n - 1) it does not hear. With
+# `fresh` it hears all the others, also when this program did not: in a
+# terminal of its own Ctrl-C has to work, whatever started us.
+alloc os_start_ignore := 0
+
+proc os_sig_release(fresh) {
+    alloc sig := 1
+    loop sig < SIG_KINDS {
+        if fresh {
+            os_sig_action(sig, SIG_USUAL)
+        } elif os_sig_how != 0 and __peek8(os_sig_how + SIG_KINDS * 2 + sig) != 0 {
+            os_sig_action(sig, __peek8(os_sig_how + SIG_KINDS + sig))
+        }
+        if (os_start_ignore >> (sig - 1)) & 1 {
+            os_sig_action(sig, SIG_IGNORE)
+        }
+        sig := sig + 1
+    }
+    if fresh {
+        os_sig_block(2, 0)
+    } elif os_sig_mask != 0 {
+        os_sig_block(1, os_sig_mask)
     }
     return 0
 }
@@ -1614,6 +1759,34 @@ proc os_read_key() {
     }
     rt_free(buf, 16)
     return c
+}
+
+# The process group that the terminal belongs to: it can read, and Ctrl-C
+# and Ctrl-Z go to it. With `group` above 0 the terminal is given to that
+# one, with 0 to ours. The terminal is the one that a stream of this program
+# is. Returns the group it belonged to before, 0 when there is no terminal,
+# or a negative errno.
+proc os_terminal_group(group) {
+    alloc mem := rt_alloc(16)
+    alloc fd := 0
+    __poke64(mem, 0)
+    loop fd < 3 and os_sys3(SYS_IOCTL, fd, TIOCGPGRP, mem) < 0 {
+        fd := fd + 1
+    }
+    alloc r := fd == 3 ? 0 : __peek32(mem)
+    if fd < 3 and group >= 0 {
+        # Who does not have the terminal is stopped for this, unless it
+        # holds the signal back.
+        alloc before := os_sig_block(0, 1 << 21)       # SIGTTOU
+        __poke32(mem, group > 0 ? group : os_sys1(SYS_GETPGRP, 0))
+        alloc e := os_sys3(SYS_IOCTL, fd, TIOCSPGRP, mem)
+        if e < 0 {
+            r := e
+        }
+        os_sig_block(2, before)                        # SIG_SETMASK
+    }
+    rt_free(mem, 16)
+    return r
 }
 
 # --- pseudo-terminals --------------------------------------------------------------
@@ -1689,7 +1862,7 @@ proc os_pty_spawn(list, argv) {
     __poke64(envp + (k + 1) * 8, 0)
     alloc pid := os_sys1(SYS_FORK, 0)
     if pid == 0 {
-        os_sig_release()
+        os_sig_release(1)
         os_sys1(SYS_SETSID, 0)
         alloc slave := os_sys3(SYS_OPEN, name + S_DATA, 2, 0)
         if slave < 0 {

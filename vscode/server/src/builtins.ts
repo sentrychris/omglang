@@ -1210,17 +1210,17 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         signatures: ['process_start(argv, options)'],
         params: [
             { name: 'argv', doc: 'A list of strings: the program, then its arguments.' },
-            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env`, `group`, `user`, `fds` and `pty`, all optional.' }
+            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env`, `group`, `foreground`, `ignore`, `user`, `fds` and `pty`, all optional.' }
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Starts another program, with streams of its own, and goes on.',
-        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. `user: {uid, gid, groups}` runs it as somebody else, which only root may (not on Windows). `pty: true`, or `pty: [rows, columns]`, gives it a terminal of its own instead of streams (not on Windows). Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
+        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach, with a number in that group; `foreground: true` also gives its group the terminal. `ignore` names signals that it does not hear. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. `user: {uid, gid, groups}` runs it as somebody else, which only root may (not on Windows). `pty: true`, or `pty: [rows, columns]`, gives it a terminal of its own instead of streams (not on Windows). Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
         returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`. With the option `pty` also `pty`, for `pty_read` and the others.',
         returnType: 'dict',
         raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],
         example: 'alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe"})\ntcp_write(p.stdin, "b\\na\\n")\ntcp_close(p.stdin)\nemit bytes_to_string(tcp_read(p.stdout, 100))\ntcp_close(p.stdout)\nprocess_wait(p.process, -1)',
         runnable: false,
-        see: ['process_wait', 'process_stop', 'tcp_poll', 'subprocess']
+        see: ['process_wait', 'process_event', 'process_stop', 'tcp_poll', 'subprocess']
     }),
     b({
         name: 'process_wait',
@@ -1273,7 +1273,92 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         raises: ['ValueError: the process belongs to somebody else, or `pid` is 0 or -1.'],
         example: 'if process_kill(4711, false) == false {\n    emit "it has ended already"\n}',
         runnable: false,
-        see: ['process_stop', 'getpid']
+        see: ['process_stop', 'process_signal', 'getpid']
+    }),
+    b({
+        name: 'process_event',
+        category: 'Time and process',
+        signatures: ['process_event(process, timeout_ms)'],
+        params: [
+            { name: 'process', doc: 'The `process` that `process_start` returned.' },
+            { name: 'timeout_ms', doc: 'How long to wait. Negative waits without limit; 0 only looks.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Waits until a program ends, stops or goes on.',
+        details: 'After `"ended"` and `"killed"` the process is gone, as after `process_wait`. Windows only knows `"ended"`. Of a stop and a going on that follow each other before anybody asks, only the last is told.',
+        returns: 'A dict: `what` (`"ended"`, `"killed"`, `"stopped"` or `"continued"`), `code` (what `process_wait` gives, `none` while the program is still there) and `signal` (its name, or `none`). `none` when the time was up first.',
+        returnType: 'any',
+        raises: ['ValueError: there is no such process, or its end was already told.'],
+        example: 'alloc e := process_event(p.process, -1)\nif e.what == "stopped" { emit "stopped by " + e.signal }',
+        runnable: false,
+        see: ['process_wait', 'process_signal', 'terminal_group']
+    }),
+    b({
+        name: 'process_signal',
+        category: 'Time and process',
+        signatures: ['process_signal(pid, name)'],
+        params: [
+            { name: 'pid', doc: 'The number of a process, or `-g` for every process of the group `g`.' },
+            { name: 'name', doc: 'The signal without `SIG`, such as `"STOP"`, `"CONT"` or `"HUP"`; `"0"` only looks whether the process is there.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Sends a signal to a process.',
+        details: 'Windows only knows `"KILL"`, `"TERM"` and `"0"`.',
+        returns: '`true`, or `false` when there is no such process.',
+        returnType: 'bool',
+        raises: ['ValueError: there is no such signal, the process belongs to somebody else, or `pid` is 0 or -1.'],
+        example: 'process_signal(p.pid, "STOP")\nprocess_signal(p.pid, "CONT")',
+        runnable: false,
+        see: ['process_event', 'process_kill', 'signal_action']
+    }),
+    b({
+        name: 'signal_action',
+        category: 'Time and process',
+        signatures: ['signal_action(name)', 'signal_action(name, how)'],
+        params: [
+            { name: 'name', doc: 'The signal without `SIG`, such as `"HUP"`.' },
+            { name: 'how', doc: '`"default"`, `"ignore"`, or `"count"`: then it has no other effect, and `signals_seen` tells of it. Left out, nothing changes.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'What happens in this program when a signal comes.',
+        details: 'Programs that are started hear all signals as usual, whatever this one does with them. KILL, STOP and the signals of a fault cannot be changed.',
+        returns: 'What it was: `"default"`, `"ignore"` or `"count"`.',
+        returnType: 'string',
+        raises: ['ValueError: there is no such signal, or it cannot be changed. On Windows none can.'],
+        example: 'signal_action("HUP", "ignore")',
+        runnable: false,
+        see: ['signals_seen', 'interrupted', 'process_signal']
+    }),
+    b({
+        name: 'signals_seen',
+        category: 'Time and process',
+        signatures: ['signals_seen()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'The counted signals that came since the last call.',
+        details: 'Those that `signal_action(name, "count")` or `interrupted()` asked for. A `tcp_poll` that is waiting ends when one comes.',
+        returns: 'A list of their names, each once.',
+        returnType: 'list',
+        example: 'signal_action("CHLD", "count")\ntcp_poll([], [], 1000)\nif "CHLD" in signals_seen() { emit "a program has ended or stopped" }',
+        runnable: false,
+        see: ['signal_action', 'interrupted', 'tcp_poll']
+    }),
+    b({
+        name: 'terminal_group',
+        category: 'Time and process',
+        signatures: ['terminal_group()', 'terminal_group(group)'],
+        params: [
+            { name: 'group', doc: 'The process group that is to have the terminal; 0 for the one of this program. Left out, nothing changes.' }
+        ],
+        minArgs: 0, maxArgs: 1,
+        summary: 'Which process group has the terminal.',
+        details: 'That group can read what is typed, and Ctrl-C and Ctrl-Z go to it. To start a program in front, give `process_start` the option `foreground`.',
+        returns: 'The group that has it, or had it before; `none` without a terminal, and on Windows.',
+        returnType: 'any',
+        raises: ['ValueError: there is no such process group in this terminal.'],
+        example: 'terminal_group(0)       # after a program in front has stopped or ended',
+        runnable: false,
+        see: ['process_start', 'process_event', 'signal_action']
     }),
     b({
         name: 'fork',
