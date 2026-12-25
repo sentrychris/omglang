@@ -49,13 +49,16 @@ Trust what is there before building on it.
 
 ### 4. A desktop made of programs
 
-- A window server, with applications as separate programs.
-- A toolkit they share: text in scalable fonts, layout, themes.
-- The applications of `tools/` on it, starting with the editor.
+- A window server, a toolkit and applications, all ordinary OMG
+  programs. They speak the protocols that OMG programs already speak on
+  Linux, so they are written and tested there first, and do not wait for
+  the kernel ([decision](docs/adr/0004-the-desktop-is-programs.md)).
+- The kernel offers starting programs, sockets, and devices as files.
+- The desktop inside the kernel is gone.
 - **Done when** closing, crashing or replacing any application leaves
-  the rest of the desktop running.
+  the rest of the desktop running, on OMG OS.
 
-*Items: K11, then to be split.*
+*Items: G1 to G12, L19 to L21, K11, K16 to K19.*
 
 ### 5. On the network
 
@@ -63,14 +66,14 @@ Trust what is there before building on it.
 - **Done when** the web browser of `tools/browser/` opens an HTTPS page
   on OMG OS, and another machine opens a page that OMG OS serves.
 
-*Items: K9, T8.*
+*Items: K9, K24, T8.*
 
 ### 6. Real machines
 
 - UEFI, SATA and NVMe disks, USB input, every core, all the memory.
 - **Done when** someone has booted it on hardware and written down which.
 
-*Items: K4, K6, K8, K10, K13, T9. The drivers can start now, in
+*Items: K4, K6, K8, K10, K13, K22, K23, K25, T9. The drivers can start now, in
 parallel with milestone 2.*
 
 ### 7. Something people can install
@@ -78,7 +81,7 @@ parallel with milestone 2.*
 - An installer, users, settings, packages, updates that can be undone.
 - Versioned releases of the language and the OS from one tag.
 
-*Items: T6, L16, then to be split.*
+*Items: I1 to I4, K20, K21, L16, T6.*
 
 ## The language, alongside
 
