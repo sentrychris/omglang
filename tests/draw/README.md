@@ -8,6 +8,9 @@ Where the expected answers come from:
 | File | What it is | Made with |
 |------|------------|-----------|
 | `kerning.txt` | pairs of letters and how much closer they stand: font, two Unicode numbers, font units | [HarfBuzz](https://harfbuzz.github.io/) (Python's `uharfbuzz`), shaping each pair with every feature but `kern` turned off and again without `kern`. Letters picked at random from Latin, Greek and Cyrillic, a sixth of them pairs that do not move |
+| `shapes.txt` | made-up words in Arabic, Hebrew, Thai and Latin: font, script, characters, and which outlines the font takes for them and where they go | HarfBuzz, by [`harfbuzz.py`](harfbuzz.py), which makes as many more as one likes. On 2026-12-25, 49,500 others came out the same |
+| `bidi.txt` | which way each part of a line runs | a part of Unicode's `BidiCharacterTest.txt` 15.1.0. On 2026-12-25 all 91,707 lines of it were right, and the 770,241 cases of `BidiTest.txt` |
+| `breaks.txt` | where a reader sees a new character | a part of Unicode's `GraphemeBreakTest.txt` 15.1.0. All of it was right too |
 | `letters.txt` | letters as pictures: font, size, Unicode number, width, height, left, top, then the cover of every pixel, 0 to 255 | [FreeType](https://freetype.org/) without hinting at sixteen times the size, every 16 x 16 pixels averaged to one. Some of the letters have curves that lie over one another |
 | `film.gif`, and the checksums of its frames in `draw_test.omg` | five frames, with each way to leave the ground to the next one | [ImageMagick](https://imagemagick.org/): `convert` made it, and `convert film.gif -coalesce rgba:` says what the frames look like (see-through pixels counted as black) |
 | `webp/`, and the checksums in `webp/list.txt` | 21 small WebP files that together reach every part of `webp.omg` that a whole file can reach | [libwebp](https://chromium.googlesource.com/webm/libwebp/) wrote those called `alpha`, `film`, `lossless`, `lossy` and `photo`, from pictures drawn for this; [`webp/make.py`](webp/make.py) wrote the `odd` ones, with settings that no usual encoder uses. libwebp says what the pixels are |
@@ -17,6 +20,11 @@ Where the expected answers come from:
 | `cff/` | two fonts whose outlines are in the CFF format, and how many curves each glyph has, the box around it and its area | [`cff/make.py`](cff/make.py) wrote the fonts, whose letters are noise but use every command of the format. [FreeType](https://freetype.org/) says what they look like |
 | `slide/` | three fonts with a sliding weight, and what their letters, lines and kerning are at four places among their looks | [`slide/make.py`](slide/make.py) wrote the fonts, whose letters and changes are noise. [HarfBuzz](https://harfbuzz.github.io/) says what they look like |
 | the checksum in `draw.sh` | the CRC-32 of a picture with a bit of everything | the library itself, after the picture was looked at. It is the same as machine code, through C, on the VM and as JavaScript. To look at it: `draw_test FOLDER --picture` writes `FOLDER/picture.png` |
+
+Damaged fonts, which any web page can send, are tried with 30 fonts and
+ten changes to each. `DRAW_DAMAGED=1000 ./draw_test` tries more: on
+2026-12-25, 102,500 of 41 fonts raised nothing, and the slowest took 0.3
+seconds for six words.
 
 After a change to `webp.omg`, compare a few thousand pictures more with
 libwebp. It takes seconds, but needs Python with Pillow. The same goes for
