@@ -94,8 +94,8 @@ alloc ALU_CMP := 7
 
 # === Buffers ==============================================================
 
-alloc x_code := []          # machine code
-alloc x_data := []          # initialised data
+alloc x_code := to_bytes([])   # machine code
+alloc x_data := to_bytes([])   # initialised data
 alloc x_bss_size := 0       # bytes of zero-filled data after `data`
 
 alloc x_labels := []        # label -> code offset, or -1 while unbound
@@ -104,15 +104,22 @@ alloc x_mem_fix := []       # flat: code position of a disp32, base (DATA/BSS/IA
 alloc x_data_fix := []      # flat: data position of a u32, label (code offset written at link time)
 alloc x_iat := []           # link time: import number -> address of its slot
 
+# A program that runs in this process (generate_hosted) uses the globals
+# of the runtime that is already here. Zero-filled offsets below
+# X_HOSTED are those; its own begin at X_HOSTED.
+alloc X_HOSTED := 1099511627776
+alloc x_host_bss := 0       # link time: where the runtime's are
+
 proc x_reset() {
-    x_code := []
-    x_data := []
+    x_code := to_bytes([])
+    x_data := to_bytes([])
     x_bss_size := 0
     x_labels := []
     x_label_fix := []
     x_mem_fix := []
     x_data_fix := []
     x_iat := []
+    x_host_bss := 0
 }
 
 proc x_here() {
@@ -917,7 +924,7 @@ proc x_link(code_addr, data_addr, bss_addr) {
     loop i < n {
         alloc pos := x_label_fix[i]
         alloc target := x_labels[x_label_fix[i + 1]]
-        if target < 0 {
+        if target == -1 {
             panic("native-x64: internal error: label " + x_label_fix[i + 1] + " was never bound")
         }
         x_put32(x_code, pos, target - (pos + 4))
@@ -930,6 +937,13 @@ proc x_link(code_addr, data_addr, bss_addr) {
         alloc target := data_addr + x_mem_fix[i + 2]
         if x_mem_fix[i + 1] == BSS {
             target := bss_addr + x_mem_fix[i + 2]
+            if x_host_bss != 0 {
+                if x_mem_fix[i + 2] >= X_HOSTED {
+                    target := target - X_HOSTED
+                } else {
+                    target := x_host_bss + x_mem_fix[i + 2]
+                }
+            }
         } elif x_mem_fix[i + 1] == IAT {
             target := x_iat[x_mem_fix[i + 2]]
         }
@@ -1376,6 +1390,7 @@ alloc rw_lines := []
 alloc rw_main_end := 0
 alloc rw_ranges := {}          # proc name -> [start, end)
 alloc rw_labels := {}          # proc name -> label
+alloc rw_nparams := {}         # proc name -> how many parameters
 alloc rw_consts := {}          # constant name -> value
 alloc rw_globals := {}         # global name -> bss offset
 alloc rw_wanted := {}          # proc name -> true once queued
@@ -1438,6 +1453,7 @@ proc rw_setup(parsed) {
     rw_lines := parsed[3]
     rw_ranges := {}
     rw_labels := {}
+    rw_nparams := {}
     rw_consts := {}
     rw_globals := {}
     rw_wanted := {}
@@ -1501,6 +1517,7 @@ proc rw_setup(parsed) {
         }
         rw_ranges[sorted[k][1]] := [sorted[k][0], hi]
         rw_labels[sorted[k][1]] := x_new_label()
+        rw_nparams[sorted[k][1]] := length(rw_funcs[sorted[k][1]][0])
         k := k + 1
     }
     rw_init_label := x_new_label()
@@ -5739,7 +5756,7 @@ proc mg_builtin(name, argc) {
     if has_key(rw_labels, helper + "_" + argc) {
         helper := helper + "_" + argc
     }
-    if has_key(rw_labels, helper) == false or length(rw_funcs[helper][0]) != 2 * argc {
+    if has_key(rw_labels, helper) == false or rw_nparams[helper] != 2 * argc {
         # Not a builtin this runtime has, or not with this many
         # arguments: an error if the call is ever reached.
         mg_free_acc(0)
@@ -6220,6 +6237,9 @@ proc mg_run(lo, hi, depths, jl) {
                 x_alu_ri(ALU_ADD, RSP, 16)
             } elif e[0] == VK_ACC and e[1] == TY_ANY {
                 x_call(mg_stub_drop_acc)
+            } else {
+                # A name on a line of its own is still looked up.
+                mg_check_var(e)
             }
             mg_forget(1)
         } elif op == "STORE_INDEX" {
@@ -7031,9 +7051,62 @@ proc gen_ffi_cb_stubs() {
     }
 }
 
+# The toolchain asks for this builtin to run a program on the runtime it
+# is itself running on.
+alloc GEN_HOST_BUILTIN := "native_image"
+
+proc gen_is_host() {
+    for op in mg_code {
+        if op[0] == "PUSH_STR" and op[1] == GEN_HOST_BUILTIN {
+            return true
+        }
+    }
+    return false
+}
+
+# Where generated code finds the runtime's procs and globals, for
+# native_image() in builtins.omg: rows of three words, a name, an offset
+# and a number of parameters. The program will run others, whatever they
+# need, so every proc of the runtime is in the file. Returns [data
+# offset, procs, globals].
+proc gen_host_table() {
+    alloc procs := dict_keys(rw_labels)
+    alloc globals := dict_keys(rw_globals)
+    alloc own := {".init": rw_init_label, ".drop": mg_stub_drop, ".release": mg_stub_release, ".drop_acc": mg_stub_drop_acc}
+    for nm in procs {
+        gen_str(nm)
+    }
+    for nm in dict_keys(own) {
+        gen_str(nm)
+    }
+    for nm in globals {
+        gen_str(nm)
+    }
+    x_data_align(8)
+    alloc at := length(x_data)
+    for nm in procs {
+        x_data_u32(gen_str(nm))
+        x_data_label(rw_need(nm))
+        x_data_u32(rw_nparams[nm])
+    }
+    for nm in dict_keys(own) {
+        x_data_u32(gen_str(nm))
+        x_data_label(own[nm])
+        x_data_u32(0)
+    }
+    for nm in globals {
+        x_data_u32(gen_str(nm))
+        x_data_u32(rw_globals[nm])
+        x_data_u32(0)
+    }
+    return [at, length(procs) + length(own), length(globals)]
+}
+
 # What the runtime needs to know about the program, as tables in the
-# data section. The runtime reaches them through __sym("program").
-proc gen_tables(main_end_label) {
+# data section. The runtime reaches them through rt_prog_at. `argv` has
+# the program's arguments if they are known by now, and is empty if the
+# system has them.
+proc gen_tables(main_end_label, argv) {
     alloc names := dict_keys(mg_funcs)
     for nm in names {
         gen_str(nm)
@@ -7072,6 +7145,17 @@ proc gen_tables(main_end_label) {
     for f in mg_files {
         x_data_u32(gen_str(f))
     }
+    for arg in argv {
+        gen_str(arg)
+    }
+    alloc argv_off := length(x_data)
+    for arg in argv {
+        x_data_u32(gen_str(arg))
+    }
+    alloc host := [0, 0, 0]
+    if gen_is_host() and x_host_bss == 0 {
+        host := gen_host_table()
+    }
     x_data_align(8)
     alloc at := length(x_data)
     alloc gnames := dict_keys(mg_globals)
@@ -7092,10 +7176,17 @@ proc gen_tables(main_end_label) {
     x_data_u64(length(mg_files))
     x_data_u64(files_off)
     x_data_label(main_end_label)
-    x_data_u32(0)
-    gen_syms["program"] := [DATA, at]
-    gen_syms["globals"] := [BSS, base]
-    gen_syms["data"] := [DATA, 0]
+    if length(argv) == 0 and host[0] == 0 {
+        x_data_u32(0)
+        return [at, base]
+    }
+    x_data_u32(1)                       # there is more
+    x_data_u64(length(argv))
+    x_data_u64(argv_off)
+    for v in host {
+        x_data_u64(v)
+    }
+    return [at, base]
 }
 
 proc mg_setup(parsed) {
@@ -7163,9 +7254,7 @@ proc mg_setup(parsed) {
     return main_end
 }
 
-# `program` and `runtime` are parsed bytecode; `os` is "linux" or
-# "windows". Returns the executable as a list of bytes.
-proc generate(program, runtime, os, source_path) {
+proc gen_reset(os) {
     x_reset()
     gen_strs := {}
     gen_f64s := {}
@@ -7176,22 +7265,32 @@ proc generate(program, runtime, os, source_path) {
     gen_os := os
     pe_imports := []
     pe_import_ix := {}
-    rw_setup(runtime)
+}
+
+# The code of `program` and its tables. Returns the label of its first
+# instruction.
+proc gen_program(program, argv) {
     alloc main_end := mg_setup(program)
     alloc main_label := x_new_label()
     alloc end_label := x_new_label()
     alloc entry := x_new_label()
+    alloc places := x_new_label()
 
     # The first instructions the process runs.
     x_bind(entry)
     x_mov_ri(RBP, 0)
     x_call(rw_init_label)
     x_store(BSS, rw_global("rt_entry_rsp"), RSP)
+    if x_host_bss != 0 {
+        x_call(places)
+    }
     x_call(rw_need("rt_start"))
     x_call(main_label)
     x_push_i(0)
     x_call(rw_need("rt_exit"))
-    gen_stubs()
+    if x_host_bss == 0 {
+        gen_stubs()
+    }
 
     mg_body("", 0, main_end, main_label)
     alloc sorted := be.sorted_funcs_by_addr(mg_funcs)
@@ -7201,10 +7300,35 @@ proc generate(program, runtime, os, source_path) {
         mg_body(nm, info["body_start"], info["body_end"], mg_fn_labels[nm])
     }
     x_bind(end_label)
-    gen_tables(end_label)
-    gen_syms["code"] := ["label", entry]
-    gen_syms["main"] := ["label", main_label]
 
+    alloc at := gen_tables(end_label, argv)
+    gen_syms["program"] := [DATA, at[0]]
+    gen_syms["globals"] := [BSS, at[1]]
+    gen_syms["data"] := [DATA, 0]
+    gen_syms["code"] := ["label", entry]
+    if x_host_bss == 0 {
+        return entry
+    }
+    # The runtime in memory still knows where its own program is.
+    x_bind(places)
+    x_lea(RAX, DATA, at[0])
+    x_store(BSS, rw_global("rt_prog_at"), RAX)
+    x_lea(RAX, DATA, 0)
+    x_store(BSS, rw_global("rt_data_at"), RAX)
+    x_lea_label(RAX, entry)
+    x_store(BSS, rw_global("rt_code_at"), RAX)
+    x_lea(RAX, BSS, at[1])
+    x_store(BSS, rw_global("rt_globals_at"), RAX)
+    x_ret()
+    return entry
+}
+
+# `program` and `runtime` are parsed bytecode; `os` is "linux" or
+# "windows". Returns the executable as a list of bytes.
+proc generate(program, runtime, os, source_path) {
+    gen_reset(os)
+    rw_setup(runtime)
+    alloc entry := gen_program(program, [])
     rw_emit_init()
     rw_emit_pending()
     if gen_ffi_cb_tramp >= 0 {
@@ -7220,6 +7344,60 @@ proc generate(program, runtime, os, source_path) {
     gen_fail("unknown target " + os)
 }
 
+# --- A program that runs in this process ----------------------------------
+#
+# The code of `program` alone, for the runtime that is in memory already.
+# `host` is what native_image() says about it, and `argv` the program's
+# arguments, the first of them its file. Returns how many bytes of memory
+# it needs; hosted_parts(at) has it for the address `at`.
+alloc hosted_entry := -1
+alloc hosted_procs := []       # flat: label, address
+
+proc generate_hosted(program, host, argv) {
+    gen_reset("")
+    rw_labels := {}
+    rw_nparams := {}
+    rw_wanted := {}
+    rw_queue := []
+    rw_globals := host[3]
+    hosted_procs := []
+    for nm, v in host[2] {
+        alloc label := x_new_label()
+        append(hosted_procs, label)
+        append(hosted_procs, host[0] + (v >> 8))
+        rw_labels[nm] := label
+        rw_nparams[nm] := v & 255
+    }
+    rw_init_label := rw_labels[".init"]
+    mg_stub_drop := rw_labels[".drop"]
+    mg_stub_release := rw_labels[".release"]
+    mg_stub_drop_acc := rw_labels[".drop_acc"]
+    x_host_bss := host[1] - rw_globals["rt_tag"]
+    x_bss_size := X_HOSTED
+    hosted_entry := gen_program(program, argv)
+    x_data_align(8)
+    return hosted_code_size() + pe_align(length(x_data) + x_bss_size - X_HOSTED, 4096)
+}
+
+proc hosted_code_size() {
+    return pe_align(length(x_code), 4096)
+}
+
+# [code, data, offset of the first instruction], for the address `at`:
+# the code goes there and the data to the next page after it.
+proc hosted_parts(at) {
+    alloc i := 0
+    loop i < length(hosted_procs) {
+        x_labels[hosted_procs[i]] := hosted_procs[i + 1] - at
+        i := i + 2
+    }
+    alloc data_at := at + hosted_code_size()
+    x_link(at, data_at, data_at + length(x_data))
+    alloc parts := [x_code, x_data, x_label_pos(hosted_entry)]
+    x_reset()
+    return parts
+}
+
 # A Linux executable from a program written in raw mode: no runtime, no
 # start-up beyond the globals' initialisers, nothing in the file but
 # what the program reaches. `main` is called with the address the
@@ -7227,16 +7405,7 @@ proc generate(program, runtime, os, source_path) {
 # argument pointers) if it takes a parameter, and its result is the exit
 # code. Everything else goes through __syscall.
 proc generate_raw(parsed) {
-    x_reset()
-    gen_strs := {}
-    gen_f64s := {}
-    gen_syms := {}
-    gen_symtab := []
-    gen_trig := -1
-    gen_ffi_cb_tramp := -1
-    gen_os := "linux"
-    pe_imports := []
-    pe_import_ix := {}
+    gen_reset("linux")
     rw_setup(parsed)
     if has_key(rw_funcs, "main") == false or length(rw_funcs["main"][0]) > 1 {
         gen_fail("a raw-mode program needs a proc main() or main(stack)")
@@ -7272,16 +7441,7 @@ alloc ISR_VECTORS := 256
 # is the raw-mode ISR dispatcher proc (taking frame_ptr and returning
 # next_frame_ptr), or "" if no ISR stubs are needed.
 proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
-    x_reset()
-    gen_strs := {}
-    gen_f64s := {}
-    gen_syms := {}
-    gen_symtab := []
-    gen_trig := -1
-    gen_ffi_cb_tramp := -1
-    gen_os := "bare"
-    pe_imports := []
-    pe_import_ix := {}
+    gen_reset("bare")
     rw_setup(kernel_parsed)
 
     # Kernel entry stub at offset 0 of x_code.

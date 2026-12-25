@@ -23,7 +23,7 @@ assert_both_paths() {
     local name="$1" src="$2" expected="$3"
     shift 3
     local interp_out native_out aot_bin
-    interp_out=$("$OMG_NATIVE" "$src" "$@" 2>&1) && interp_rc=0 || interp_rc=$?
+    interp_out=$("$OMG_NATIVE" --vm "$src" "$@" 2>&1) && interp_rc=0 || interp_rc=$?
 
     aot_bin="$TMPDIR_TEST/$(basename "$src" .omg)-aot"
     "$OMG_NATIVE" --build "$src" "$aot_bin" >/dev/null 2>&1
@@ -105,7 +105,7 @@ exit(0)
 EOF
 build_aot "$TMPDIR_TEST/exit_zero.omg" "$TMPDIR_TEST/exit_zero" >/dev/null
 assert_exit_code "exit(0) → status 0" 0  "$TMPDIR_TEST/exit_zero"
-assert_exit_code "exit(0) interpreted → 0" 0  "$OMG_NATIVE" "$TMPDIR_TEST/exit_zero.omg"
+assert_exit_code "exit(0) interpreted → 0" 0  "$OMG_NATIVE" --vm "$TMPDIR_TEST/exit_zero.omg"
 
 cat > "$TMPDIR_TEST/exit_seven.omg" <<'EOF'
 ;;;omg
@@ -113,7 +113,7 @@ exit(7)
 EOF
 build_aot "$TMPDIR_TEST/exit_seven.omg" "$TMPDIR_TEST/exit_seven" >/dev/null
 assert_exit_code "exit(7) → status 7" 7  "$TMPDIR_TEST/exit_seven"
-assert_exit_code "exit(7) interpreted → 7" 7  "$OMG_NATIVE" "$TMPDIR_TEST/exit_seven.omg"
+assert_exit_code "exit(7) interpreted → 7" 7  "$OMG_NATIVE" --vm "$TMPDIR_TEST/exit_seven.omg"
 
 # exit(code) doesn't return — emits after it never run.
 cat > "$TMPDIR_TEST/exit_terminates.omg" <<'EOF'
@@ -471,7 +471,7 @@ assert_every_path() {
     shift 4
     local stem got problems=""
     stem="$TMPDIR_TEST/$(basename "$src" .omg)"
-    got=$("$OMG_NATIVE" "$src" "$@" 2>&1)
+    got=$("$OMG_NATIVE" --vm "$src" "$@" 2>&1)
     [ "$got" = "$expected" ] || problems="$problems
       interpreted:   $(printf '%q' "$got")"
     "$OMG_NATIVE" --build "$src" "$stem-built" >/dev/null 2>&1
@@ -745,7 +745,7 @@ EOF
 ready
 1" "$(cat "$TMPDIR_TEST/interrupted.out")"
     }
-    interrupted_check "interpreted" "$OMG_NATIVE" "$TMPDIR_TEST/interrupted.omg"
+    interrupted_check "interpreted" "$OMG_NATIVE" --vm "$TMPDIR_TEST/interrupted.omg"
     "$OMG_NATIVE" --build "$TMPDIR_TEST/interrupted.omg" "$TMPDIR_TEST/interrupted-built" >/dev/null 2>&1
     interrupted_check "built" "$TMPDIR_TEST/interrupted-built"
     if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != "c" ]; then

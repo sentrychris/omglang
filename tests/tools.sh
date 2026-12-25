@@ -15,7 +15,7 @@ section "Tools: tools/test-all.omg"
 # It runs all 14 command-line tools against sample input and prints a
 # summary line, using a cross-platform scratch directory that it cleans up.
 want="RESULTS: 14 passed, 0 failed (14 total)"
-interp_out=$("$OMG_NATIVE" tools/test-all.omg 2>&1 | tr -d '\r')
+interp_out=$("$OMG_NATIVE" --vm tools/test-all.omg 2>&1 | tr -d '\r')
 assert_contains "every tool passes (interpreted)" "$want" "$interp_out"
 "$OMG_NATIVE" --build tools/test-all.omg "$TMPDIR_TEST/test-all" >/dev/null 2>&1
 built_out=$("$TMPDIR_TEST/test-all" 2>&1 | tr -d '\r')
@@ -100,7 +100,7 @@ $(cat "$TMPDIR_TEST/http.log")"
 }
 
 if command -v curl >/dev/null 2>&1; then
-    http_check "interpreted" 19876 "$OMG_NATIVE" tools/site/http_server.omg
+    http_check "interpreted" 19876 "$OMG_NATIVE" --vm tools/site/http_server.omg
     if "$OMG_NATIVE" --build tools/site/http_server.omg "$TMPDIR_TEST/http_server" >/dev/null 2>&1; then
         http_check "built" 19877 "$TMPDIR_TEST/http_server"
     else

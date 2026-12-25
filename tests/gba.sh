@@ -58,7 +58,7 @@ run_gba_subsystem demo       "HYPER STAR ADVANCE GBA demo ROM, controls, HUD, pa
 
 # VM vs AOT parity check on ARM ALU
 aot_alu=$(gba_verify arm_alu)
-vm_alu=$("$OMG_NATIVE" tests/gb/verify_gba.omg arm_alu 2>&1 | tr -d '\r')
+vm_alu=$("$OMG_NATIVE" --vm tests/gb/verify_gba.omg arm_alu 2>&1 | tr -d '\r')
 assert_eq "ARM7TDMI ARM ALU: VM == AOT parity" "$aot_alu" "$vm_alu"
 
 # === omggb GBA CLI & Headless Rendering ======================================

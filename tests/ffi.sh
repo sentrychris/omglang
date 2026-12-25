@@ -39,7 +39,7 @@ ffi_assert_native_paths() {
     local stem got rc problems=""
     stem="$TMPDIR_TEST/$(basename "$src" .omg)"
 
-    got=$("$OMG_NATIVE" "$src" "$@" 2>&1); rc=$?
+    got=$("$OMG_NATIVE" --vm "$src" "$@" 2>&1); rc=$?
     got=$(printf '%s' "$got" | ffi_norm)
     if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
         problems="$problems
@@ -92,7 +92,7 @@ ffi_assert_dl_paths() {
 
     if [ "$FFI_DEFAULT_TARGET" != "linux-x64" ]; then
         ran=1
-        got=$("$OMG_NATIVE" "$src" "$@" 2>&1); rc=$?
+        got=$("$OMG_NATIVE" --vm "$src" "$@" 2>&1); rc=$?
         got=$(printf '%s' "$got" | ffi_norm)
         if [ "$rc" != 0 ] || [ "$got" != "$expected" ]; then
             problems="$problems
@@ -647,7 +647,7 @@ try {
     emit err_kind(e)
 }
 EOF
-    got_vm=$("$OMG_NATIVE" "$TMPDIR_TEST/ffi_linux_static.omg" 2>&1 | ffi_norm)
+    got_vm=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/ffi_linux_static.omg" 2>&1 | ffi_norm)
     assert_eq "static Linux ELF (VM) raises catchable ValueError on ffi_open" "ValueError" "$got_vm"
     if "$OMG_NATIVE" --build "$TMPDIR_TEST/ffi_linux_static.omg" "$TMPDIR_TEST/ffi_linux_static-bin" >/dev/null 2>&1; then
         got_elf=$(ffi_run_bin "$TMPDIR_TEST/ffi_linux_static-bin" 2>&1 | ffi_norm)

@@ -1,7 +1,10 @@
 #!/bin/bash
 # The conformance corpus (tests/conformance/) on the native backends:
 #
-#   - the native interpreter   bin/omg prog.omg
+#   - the way omg runs it      bin/omg prog.omg
+#                              (machine code in memory; the same as the
+#                              next one in an omg built through C)
+#   - the interpreter          bin/omg --vm prog.omg
 #   - ahead-of-time compiled   bin/omg --build prog.omg out
 #   - the same through C       bin/omg --build prog.omg out --target c
 #                              (where --build does not already mean
@@ -28,8 +31,11 @@ source tests/conformance/check.sh
 conf_run() {
     local backend="$1" f="$2"
     case "$backend" in
-        native)
+        run)
             "$OMG_NATIVE" "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
+            CONF_RC=$? ;;
+        vm)
+            "$OMG_NATIVE" --vm "$f" >"$CONF_DIR/out" 2>"$CONF_DIR/err"
             CONF_RC=$? ;;
         aot)
             # A build failure leaves its log where the caller looks.
@@ -69,8 +75,15 @@ corpus_program() {
     conformance_program "$CORPUS_BACKEND" "$CORPUS_LABEL" "$1"
 }
 
-section "Conformance: native interpreter"
-corpus native "native interpreter"
+section "Conformance: omg prog.omg"
+if [ "$(omg_default_target)" = c ]; then
+    echo "  (same as the next section: this omg interprets)"
+else
+    corpus run "run"
+fi
+
+section "Conformance: the interpreter"
+corpus vm "interpreter"
 
 section "Conformance: AOT"
 corpus aot "AOT"
@@ -155,8 +168,8 @@ proc depth(n) {
 }
 emit depth(100000)
 OMG
-assert_stdout "native interpreter: 100,000-deep recursion" "100000" \
-    "$OMG_NATIVE" "$CONF_DIR/deep_ok.omg"
+assert_stdout "interpreter: 100,000-deep recursion" "100000" \
+    "$OMG_NATIVE" --vm "$CONF_DIR/deep_ok.omg"
 
 # === What the x86-64 runtime is stricter about =========================
 # A sum, difference or product that does not fit in 64 bits is a
@@ -292,8 +305,8 @@ strict_expected="[6, 5, fits]
 [18, 2]
 [11, TypeError, TypeError, 3.5]
 202"
-assert_stdout "strict arithmetic (native interpreter)" "$strict_expected" \
-    "$OMG_NATIVE" "$CONF_DIR/strict.omg"
+assert_stdout "strict arithmetic (interpreter)" "$strict_expected" \
+    "$OMG_NATIVE" --vm "$CONF_DIR/strict.omg"
 "$OMG_NATIVE" --build "$CONF_DIR/strict.omg" "$CONF_DIR/strict" >/dev/null 2>&1
 assert_stdout "strict arithmetic (AOT)" "$strict_expected" \
     "$CONF_DIR/strict"

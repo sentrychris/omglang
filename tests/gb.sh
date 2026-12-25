@@ -57,7 +57,7 @@ run_gb_subsystem demo_game           "STAR BOY demo ROM (GBC + DMG), controls, p
 
 # VM vs AOT parity check on CPU ALU + 4096-case DAA
 aot_alu=$(gb_verify cpu_alu)
-vm_alu=$("$OMG_NATIVE" tests/gb/verify.omg cpu_alu 2>&1 | tr -d '\r')
+vm_alu=$("$OMG_NATIVE" --vm tests/gb/verify.omg cpu_alu 2>&1 | tr -d '\r')
 assert_eq "SM83 CPU ALU + 4096-case DAA: VM == AOT parity" "$aot_alu" "$vm_alu"
 
 # === omggb CLI & Two-Process TCP Game Link Cable =============================

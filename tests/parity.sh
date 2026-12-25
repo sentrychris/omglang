@@ -42,7 +42,7 @@ section "Parity: the compiler as machine code and on the OMG VM"
 # self-hosting check: two different ways of executing the compiler
 # agree on what the compiler is.
 "$OMG_NATIVE" --compile src/compiler.omg "$TMPDIR_TEST/compiler-direct.omgb" >/dev/null 2>&1
-"$OMG_NATIVE" src/omg.omg --compile src/compiler.omg "$TMPDIR_TEST/compiler-on-vm.omgb" >/dev/null 2>&1
+"$OMG_NATIVE" --vm src/omg.omg --compile src/compiler.omg "$TMPDIR_TEST/compiler-on-vm.omgb" >/dev/null 2>&1
 if [ -s "$TMPDIR_TEST/compiler-direct.omgb" ] && cmp -s "$TMPDIR_TEST/compiler-direct.omgb" "$TMPDIR_TEST/compiler-on-vm.omgb"; then
     pass "compiler.omg: built omg == omg.omg on the OMG VM"
 else
@@ -70,7 +70,7 @@ fi
 parity_example() {
     local src="$1" name way made expected actual
     name=$(basename "$src" .omg)
-    expected=$("$OMG_NATIVE" "$src" 2>&1)
+    expected=$("$OMG_NATIVE" --vm "$src" 2>&1)
     for way in $PARITY_WAYS; do
         made=0
         case "$way" in

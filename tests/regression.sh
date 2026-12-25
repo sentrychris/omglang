@@ -22,7 +22,7 @@ CFT="$REPO_ROOT/tests/regression/control_flow_in_try.omg"
 expected_cft=$(tr -d '\r' < "$REPO_ROOT/tests/regression/control_flow_in_try.expected")
 
 assert_stdout "control_flow_in_try via native interpreted" "$expected_cft" \
-    "$OMG_NATIVE" "$CFT"
+    "$OMG_NATIVE" --vm "$CFT"
 
 # AOT path
 "$OMG_NATIVE" --build "$CFT" "$TMPDIR_TEST/cft-aot" >/dev/null 2>&1
@@ -52,7 +52,7 @@ expected="4.0
 3.3333333333333335"
 
 assert_stdout "floats: native interpreted" "$expected" \
-    "$OMG_NATIVE" "$TMPDIR_TEST/floats_smoke.omg"
+    "$OMG_NATIVE" --vm "$TMPDIR_TEST/floats_smoke.omg"
 
 "$OMG_NATIVE" --build "$TMPDIR_TEST/floats_smoke.omg" "$TMPDIR_TEST/floats_aot" >/dev/null
 assert_stdout "floats: AOT binary" "$expected" \
@@ -101,14 +101,11 @@ EOF
 
 # Should emit a SINGLE prefix: "UndefinedIdentError: undefined_xyz".
 # The fix lives in vm.omg's step() handler; only the bytecode-VM paths
-# (native interpreted, a .omgb run) exercise it. The AOT path uses
-# omg_rt.h's setjmp/longjmp directly without that wrapper, so it has
-# no doubled-prefix issue to begin with — and currently doesn't error
-# at all on undefined globals (a separate, pre-existing limitation
-# tracked elsewhere). Skip AOT here.
+# (omg --vm) exercise it. The built paths have no such wrapper;
+# tests/conformance/undefined_names.omg covers them.
 expected="caught: UndefinedIdentError: undefined_xyz"
 assert_stdout "no doubled prefix: native interpreted" "$expected" \
-    "$OMG_NATIVE" "$TMPDIR_TEST/undef_caught.omg"
+    "$OMG_NATIVE" --vm "$TMPDIR_TEST/undef_caught.omg"
 
 # === ;;;omg header is optional ========================================
 # Bug: the README and several docs claimed the `;;;omg` header was
@@ -334,12 +331,12 @@ OMG_EOF
 
 EXPECTED=$'1\n2\n3\n1\n2\n4\n100\n7\n8'
 
-actual=$("$OMG_NATIVE" "$TMPDIR_TEST/closure_byref.omg" 2>&1)
+actual=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/closure_byref.omg" 2>&1)
 assert_eq "Native interp: closures by reference" "$EXPECTED" "$actual"
 
-# OMG VM (bin/omg runs a .omgb it compiled earlier, importing vm.omg in-process).
+# OMG VM (bin/omg --vm interprets a .omgb it compiled earlier).
 "$OMG_NATIVE" --compile "$TMPDIR_TEST/closure_byref.omg" "$TMPDIR_TEST/closure_byref.omgb" >/dev/null
-actual=$("$OMG_NATIVE" "$TMPDIR_TEST/closure_byref.omgb" 2>&1)
+actual=$("$OMG_NATIVE" --vm "$TMPDIR_TEST/closure_byref.omgb" 2>&1)
 assert_eq "OMG VM: closures by reference" "$EXPECTED" "$actual"
 
 "$OMG_NATIVE" --build "$TMPDIR_TEST/closure_byref.omg" "$TMPDIR_TEST/closure_byref_aot" >/dev/null
@@ -372,7 +369,7 @@ assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
 # about a kilobyte for each. The program prints a second line if it grows.
 section "Regression: objects are freed"
 OBJ="$REPO_ROOT/tests/regression/object_memory.omg"
-assert_eq "objects are freed on the VM" "20000900000" "$("$OMG_NATIVE" "$OBJ" 2>&1)"
+assert_eq "objects are freed on the VM" "20000900000" "$("$OMG_NATIVE" --vm "$OBJ" 2>&1)"
 "$OMG_NATIVE" --build "$OBJ" "$TMPDIR_TEST/object_memory" >/dev/null 2>&1
 assert_eq "objects are freed in x86-64 builds" "20000900000" "$("$TMPDIR_TEST/object_memory" 2>&1)"
 if [ -n "$(omg_c_compiler)" ]; then
@@ -401,7 +398,7 @@ if [ "$(omg_default_target)" = c ]; then
     vm_but="raised|runtime error"
     built_but="runtime error"
 fi
-strings_freed "strings are freed on the VM" "$vm_but" "$OMG_NATIVE" "$STR"
+strings_freed "strings are freed on the VM" "$vm_but" "$OMG_NATIVE" --vm "$STR"
 "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory" >/dev/null 2>&1
 strings_freed "strings are freed in builds" "$built_but" "$TMPDIR_TEST/string_memory"
 if [ -n "$(omg_c_compiler)" ]; then
@@ -414,7 +411,7 @@ fi
 # of running the program prints the same ones.
 section "Regression: every operator and every kind of value"
 ALL="$REPO_ROOT/tests/regression/all_values.omg"
-"$OMG_NATIVE" "$ALL" > "$TMPDIR_TEST/all_values.vm" 2>&1
+"$OMG_NATIVE" --vm "$ALL" > "$TMPDIR_TEST/all_values.vm" 2>&1
 assert_eq "all_values runs to the end on the VM" "yes" \
     "$([ "$(wc -l < "$TMPDIR_TEST/all_values.vm")" -gt 50000 ] && echo yes)"
 # all_values_agree <name> <command...>: its output is the VM's.
@@ -427,6 +424,7 @@ all_values_agree() {
 }
 "$OMG_NATIVE" --build "$ALL" "$TMPDIR_TEST/all_values_x64" >/dev/null 2>&1
 all_values_agree "$(omg_default_target)" "$TMPDIR_TEST/all_values_x64"
+all_values_agree "in-memory" "$OMG_NATIVE" "$ALL"
 if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != "c" ]; then
     "$OMG_NATIVE" --build "$ALL" "$TMPDIR_TEST/all_values_c" --target c >/dev/null 2>&1
     all_values_agree "c" "$TMPDIR_TEST/all_values_c"
