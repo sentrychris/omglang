@@ -470,9 +470,12 @@ proc skip_nested_fstr(b, i, n, line) {
 }
 
 # Scan balanced expression bytes starting just after `{` inside an f-string
-# until the matching `}`. Returns [rbrace_pos, new_line], or [-1, new_line]
-# if EOF is reached first.
+# until the matching `}`. Returns [rbrace_pos, new_line, format], or
+# [-1, new_line, format] if EOF is reached first. `format` is where a ':'
+# begins the format of the value, or -1.
 proc scan_fstr_expr(b, i, n, line) {
+    alloc format := -1
+    alloc asked := 0               # the '?' that still wait for their ':'
     alloc brace_depth := 0
     alloc paren_depth := 0
     alloc brack_depth := 0
@@ -511,7 +514,7 @@ proc scan_fstr_expr(b, i, n, line) {
             i := i + 1
         } elif ch == 125 {
             if brace_depth == 0 and paren_depth == 0 and brack_depth == 0 {
-                return [i, line]
+                return [i, line, format]
             }
             if brace_depth > 0 {
                 brace_depth := brace_depth - 1
@@ -533,11 +536,22 @@ proc scan_fstr_expr(b, i, n, line) {
                 brack_depth := brack_depth - 1
             }
             i := i + 1
+        } elif ch == 63 and i + 1 < n and b[i + 1] == 63 {
+            i := i + 2
+        } elif (ch == 63 or ch == 58) and brace_depth + paren_depth + brack_depth == 0 {
+            if ch == 63 {
+                asked := asked + 1
+            } elif asked > 0 {
+                asked := asked - 1
+            } elif format < 0 {
+                format := i
+            }
+            i := i + 1
         } else {
             i := i + 1
         }
     }
-    return [-1, line]
+    return [-1, line, format]
 }
 
 proc fstr_expr_is_blank(b, lo, hi) {
@@ -551,6 +565,83 @@ proc fstr_expr_is_blank(b, lo, hi) {
     }
     return true
 }
+
+# The width or the digits of a format, which begin at b[i]: a number, or an
+# expression in braces. Returns [part, next], where the part is an Int, a
+# part like the others of an f-string, or none when nothing is there.
+proc read_format_count(b, i, hi, line, file) {
+    if i < hi and b[i] == 123 {
+        alloc er := scan_fstr_expr(b, i + 1, hi, line)
+        if er[0] < 0 or er[2] >= 0 or fstr_expr_is_blank(b, i + 1, er[0]) {
+            lex_error("Unknown format in f-string", i, line, file)
+        }
+        return [["expr", bytes_to_string(b[i + 1:er[0]]), line, cc_text_base + i + 1], er[0] + 1]
+    }
+    alloc start := i
+    loop i < hi and is_digit(b[i]) { i := i + 1 }
+    if i == start { return [none, i] }
+    if i - start > 5 { lex_error("Unknown format in f-string", start, line, file) }
+    return [parse_int_literal(bytes_to_string(b[start:i]), start, line, file), i]
+}
+
+# What stands behind the ':' of `{value:format}` in an f-string:
+#
+#     [[fill] < > or ^] [+] [0] [width] [,] [.digits] [x X b o f]
+#
+# Returns [width, digits, [fill, side, plus, zero, group, base]]; the base is
+# how __omg_format takes it. The tokenizer reads this, and not the parser,
+# because a format has no tokens: `08x` would be a wrong number.
+proc read_format(b, lo, hi, line, file) {
+    alloc i := lo
+    alloc fill := " "
+    alloc side := 0
+    if i < hi {
+        alloc first := char_at(b, i)
+        alloc behind := i + length(string_bytes(first))
+        if behind < hi and has_key(CC_FORMAT_SIDES, char_at(b, behind)) {
+            fill := first
+            i := behind
+        }
+        if has_key(CC_FORMAT_SIDES, char_at(b, i)) {
+            side := CC_FORMAT_SIDES[char_at(b, i)]
+            i := i + 1
+        }
+    }
+    alloc plus := i < hi and b[i] == 43
+    if plus { i := i + 1 }
+    alloc zero := i < hi and b[i] == 48
+    if zero { i := i + 1 }
+    alloc width := read_format_count(b, i, hi, line, file)
+    i := width[1]
+    alloc group := i < hi and b[i] == 44
+    if group { i := i + 1 }
+    alloc digits := none
+    if i < hi and b[i] == 46 {
+        alloc count := read_format_count(b, i + 1, hi, line, file)
+        digits := count[0]
+        i := count[1]
+        if digits == none { i := hi + 1 }
+    }
+    alloc base := 0
+    if i < hi and has_key(CC_FORMAT_KINDS, char_at(b, i)) {
+        base := CC_FORMAT_KINDS[char_at(b, i)]
+        i := i + 1
+        if base < 0 {
+            base := 0
+            if digits == none { digits := 6 }
+        }
+    }
+    if i != hi or lo == hi { lex_error("Unknown format in f-string", lo, line, file) }
+    if zero and (side > 0 or group) or base > 0 and (group or digits != none) {
+        lex_error("The parts of this format do not go together", lo, line, file)
+    }
+    return [width[0], digits, [fill, side, plus, zero, group, base]]
+}
+
+alloc CC_FORMAT_SIDES := freeze({ "<": 1, ">": 2, "^": 3 })
+
+# The bits of a digit, and 8 for capital letters. 'f' is no base.
+alloc CC_FORMAT_KINDS := freeze({ x: 4, X: 12, b: 1, o: 3, f: -1 })
 
 # The character that starts at byte `i`, as a string (for error
 # messages: a stray character can be any UTF-8 sequence).
@@ -897,10 +988,15 @@ proc tokenize_at(b, file, start_i, start_line) {
                             lex_error("Unterminated expression in f-string", i, expr_line, file)
                         }
                         alloc expr_end := er[0]
-                        if fstr_expr_is_blank(b, expr_start, expr_end) {
+                        alloc value_end := er[2] < 0 ? expr_end : er[2]
+                        if fstr_expr_is_blank(b, expr_start, value_end) {
                             lex_error("Empty expression in f-string", i, expr_line, file)
                         }
-                        append(parts, ["expr", bytes_to_string(b[expr_start:expr_end]), expr_line, cc_text_base + expr_start])
+                        alloc part := ["expr", bytes_to_string(b[expr_start:value_end]), expr_line, cc_text_base + expr_start]
+                        if er[2] >= 0 {
+                            append(part, read_format(b, er[2] + 1, expr_end, er[1], file))
+                        }
+                        append(parts, part)
                         i := expr_end + 1
                         line := er[1]
                     }
@@ -1793,6 +1889,24 @@ proc parse_dict_comp_tail(key_node, val_node, for_idx, line) {
     return [["dict_comp", key_node, val_node, var1, var2, iter_r[0], cond, line], j]
 }
 
+# The expression in one part of an f-string.
+proc parse_fstr_part(part, file) {
+    cc_text_base := part[3]
+    alloc tokens := tokenize_at(string_bytes(part[1]), file, 0, part[2])
+    cc_text_base := 0
+    set_parse_state(file, tokens)
+    alloc i := skip_newlines(0)
+    if tok_kind(i) == "EOF" {
+        syntax_error("Empty expression in f-string", i)
+    }
+    alloc read := parse_expr(i)
+    alloc after := skip_newlines(read[1])
+    if tok_kind(after) != "EOF" {
+        syntax_error("Unexpected token '" + tok_describe(tok_kind(after)) + "'", after)
+    }
+    return read[0]
+}
+
 proc parse_primary(i) {
     alloc k := tok_kind(i)
     alloc line := tok_line(i)
@@ -1816,22 +1930,20 @@ proc parse_primary(i) {
             if part[0] == "lit" {
                 append(nodes, ["str", part[1], line])
             } else {
-                alloc expr_src := part[1]
-                alloc expr_line := part[2]
-                cc_text_base := part[3]
-                alloc sub_toks := tokenize_at(string_bytes(expr_src), saved_state[0], 0, expr_line)
-                cc_text_base := 0
-                set_parse_state(saved_state[0], sub_toks)
-                alloc sj := skip_newlines(0)
-                if tok_kind(sj) == "EOF" {
-                    syntax_error("Empty expression in f-string", sj)
+                alloc node := parse_fstr_part(part, saved_state[0])
+                if length(part) > 4 {
+                    alloc counts := [none, none]
+                    for c in 0..2 {
+                        alloc count := part[4][c]
+                        if type_of(count) == 5 {
+                            counts[c] := parse_fstr_part(count, saved_state[0])
+                        } else {
+                            counts[c] := count == none and c == 1 ? ["none", line] : ["num", count ?? 0, line]
+                        }
+                    }
+                    node := ["format", [node, counts[0], counts[1]], part[4][2], line]
                 }
-                alloc er := parse_expr(sj)
-                alloc after := skip_newlines(er[1])
-                if tok_kind(after) != "EOF" {
-                    syntax_error("Unexpected token '" + tok_describe(tok_kind(after)) + "'", after)
-                }
-                append(nodes, er[0])
+                append(nodes, node)
                 parse_state := saved_state
             }
             pi := pi + 1
@@ -3348,6 +3460,7 @@ alloc cc_result_type := false
 alloc cc_result_name := ""
 
 alloc cc_need_expect_helper := false
+alloc cc_need_format_helper := false
 alloc CC_NONE_NODE := ["none", 0]
 
 # Add {name: type} to `acc` for what `node` declares with a type, in the
@@ -3452,7 +3565,7 @@ proc cc_kinds_of(node) {
     if kind == "fnum" {
         return 8
     }
-    if kind == "str" or kind == "fstr" {
+    if kind == "str" or kind == "fstr" or kind == "format" {
         return 16
     }
     if kind == "bool" or kind == "in" or kind == "not_in" or kind == "is" or kind == "is_not" {
@@ -3617,7 +3730,156 @@ alloc CC_EXPECT_HELPER := "proc __omg_expect(v, cls, kinds, text) {
     _omg_vm_type_error_handle(text + \", not \" + name)
 }"
 
-proc cc_emit_expect_helper() {
+# What a format in an f-string does: `v` as text, `width` characters wide.
+# `side` is 0 for the usual one, or 1 left, 2 right, 3 in the middle; `base` is
+# 0 or the bits of a digit, with 8 for capital letters. It is written in OMG,
+# so that every back end gives the same digits. Those of a Float are worked
+# out exactly, 56 bits at a time, and rounded to the nearest, to an even one
+# from the middle, as printf does it.
+alloc CC_FORMAT_HELPER := "proc __omg_format(v, width, digits, fill, side, plus, zero, group, base) {
+    alloc kind := type_of(v)
+    alloc number := kind == 2 or kind == 3
+    if type_of(width) != 2 or digits != none and type_of(digits) != 2 {
+        _omg_vm_type_error_handle(\"the width and the digits of a format must be Int\")
+    }
+    if width < 0 or digits != none and digits < 0 {
+        _omg_vm_value_error_handle(\"the width and the digits of a format cannot be negative\")
+    }
+    if base > 0 and kind != 2 {
+        _omg_vm_type_error_handle(\"a format with x, X, b or o takes an Int\")
+    }
+    if (plus or zero or group) and not number {
+        _omg_vm_type_error_handle(\"a format with +, 0 or , takes a number\")
+    }
+    if digits != none and not number and kind != 4 {
+        _omg_vm_type_error_handle(\"a format with digits takes a number or a String\")
+    }
+    alloc text := \"\" + v
+    alloc sign := \"\"
+    if kind == 4 {
+        if digits != none and length(text) > digits { text := text[0:digits] }
+    } elif number {
+        if text[0] == \"-\" {
+            sign := \"-\"
+            text := text[1:]
+        }
+        alloc finite := text != \"inf\" and text != \"nan\"
+        if base > 0 {
+            alloc bits := base & 7
+            alloc mask := (1 << bits) - 1
+            alloc letters := base > 7 ? \"0123456789ABCDEF\" : \"0123456789abcdef\"
+            alloc rest := v < 0 ? -(v + 1) : v
+            alloc low := rest & mask
+            rest := rest >> bits
+            if v < 0 {
+                low += 1
+                if low > mask {
+                    low := 0
+                    rest += 1
+                }
+            }
+            text := letters[low]
+            loop rest > 0 {
+                text := letters[rest & mask] + text
+                rest := rest >> bits
+            }
+        } elif kind == 2 and digits != none and digits > 0 {
+            text := text + \".\" + list_join(list_repeat(\"0\", digits), \"\")
+        } elif digits != none and finite {
+            alloc size := v < 0.0 ? -v : v
+            alloc doubled := 0
+            loop size >= 9223372036854775808.0 {
+                size := size / 2.0
+                doubled += 1
+            }
+            alloc whole := int(size)
+            size := size - whole
+            alloc parts := []
+            loop size > 0.0 {
+                size := size * 72057594037927936.0
+                append(parts, int(size))
+                size := size - parts[-1]
+            }
+            alloc behind := list_repeat(48, digits)
+            alloc last := whole
+            alloc at := 0
+            loop at < digits and length(parts) > 0 {
+                last := 0
+                alloc i := length(parts) - 1
+                loop i >= 0 {
+                    last := parts[i] * 10 + last
+                    parts[i] := last & 72057594037927935
+                    last := last >> 56
+                    i -= 1
+                }
+                behind[at] := 48 + last
+                at += 1
+                loop length(parts) > 0 and parts[-1] == 0 { list_pop(parts) }
+            }
+            if length(parts) > 0 and (parts[0] > 36028797018963968 or parts[0] == 36028797018963968 and (length(parts) > 1 or last & 1 == 1)) {
+                at := digits - 1
+                loop at >= 0 and behind[at] == 57 {
+                    behind[at] := 48
+                    at -= 1
+                }
+                if at >= 0 { behind[at] += 1 } else { whole += 1 }
+            }
+            text := \"\" + whole
+            if doubled > 0 {
+                parts := []
+                loop whole > 0 {
+                    append(parts, whole % 1000000000)
+                    whole := whole // 1000000000
+                }
+                loop doubled > 0 {
+                    alloc step := doubled > 30 ? 30 : doubled
+                    alloc carry := 0
+                    for i in 0..length(parts) {
+                        carry := (parts[i] << step) + carry
+                        parts[i] := carry % 1000000000
+                        carry := carry // 1000000000
+                    }
+                    if carry > 0 { append(parts, carry) }
+                    doubled -= step
+                }
+                text := \"\" + list_pop(parts)
+                loop length(parts) > 0 { text := text + (\"\" + (1000000000 + list_pop(parts)))[1:] }
+            }
+            if digits > 0 { text := text + \".\" + bytes_to_string(to_bytes(behind)) }
+            alloc nothing := true
+            for c in text {
+                if c != \"0\" and c != \".\" {
+                    nothing := false
+                    break
+                }
+            }
+            if nothing { sign := \"\" }
+        }
+        if group {
+            alloc end := str_find(text, \".\")
+            if end < 0 { end := str_find(text, \"e\") }
+            if end < 0 { end := length(text) }
+            end -= 3
+            loop end > 0 {
+                text := text[0:end] + \",\" + text[end:]
+                end -= 3
+            }
+        }
+        if plus and sign == \"\" { sign := \"+\" }
+        alloc room := width - length(sign) - length(text)
+        if zero and finite and room > 0 {
+            text := list_join(list_repeat(\"0\", room), \"\") + text
+        }
+        text := sign + text
+        if side == 0 { side := 2 }
+    }
+    alloc room := width - length(text)
+    if room <= 0 { return text }
+    alloc left := side == 2 ? room : side == 3 ? room // 2 : 0
+    return list_join(list_repeat(fill, left), \"\") + text + list_join(list_repeat(fill, room - left), \"\")
+}"
+
+proc cc_emit_text_helper(text) {
     alloc saved_scopes := cc_local_scopes
     alloc saved_fidx := cc_current_file_idx
     alloc saved_line := cc_current_line
@@ -3626,7 +3888,7 @@ proc cc_emit_expect_helper() {
     cc_current_file_idx := 0
     cc_current_line := 0
     cc_current_prefix := ""
-    alloc made := parse_program("", tokenize(CC_EXPECT_HELPER, ""))[0]
+    alloc made := parse_program("", tokenize(text, ""))[0]
     alloc pair := compile_function_body(made[2], made[3], false, "")
     append(cc_pending_funcs, [made[1], made[2], pair[0], list_repeat([0, 0], length(pair[0])), 0])
     cc_local_scopes := saved_scopes
@@ -5046,7 +5308,7 @@ proc compile_expr(node) {
             return false
         }
         alloc i := 0
-        if parts[0][0] == "str" {
+        if parts[0][0] == "str" or parts[0][0] == "format" {
             compile_expr(parts[0])
             i := 1
         } else {
@@ -5058,6 +5320,22 @@ proc compile_expr(node) {
             cc_emit_simple("ADD")
             i := i + 1
         }
+        return false
+    }
+    if kind == "format" {
+        for part in node[1] {
+            compile_expr(part)
+        }
+        alloc how := node[2]
+        cc_emit(["PUSH_STR", how[0]])
+        cc_emit(["PUSH_INT", how[1]])
+        cc_emit(["PUSH_BOOL", how[2]])
+        cc_emit(["PUSH_BOOL", how[3]])
+        cc_emit(["PUSH_BOOL", how[4]])
+        cc_emit(["PUSH_INT", how[5]])
+        cc_current_line := node[3]
+        cc_need_format_helper := true
+        cc_emit(["CALL", "__omg_format"])
         return false
     }
     if kind == "anon_func" {
@@ -5938,7 +6216,7 @@ proc cc_collect_assigns_expr(node, assigned) {
         cc_collect_assigns(node[2], assigned)
         return false
     }
-    if kind == "list" or kind == "fstr" {
+    if kind == "list" or kind == "fstr" or kind == "format" {
         alloc elems := node[1]
         alloc i := 0
         alloc n := length(elems)
@@ -6222,7 +6500,7 @@ proc cc_expr_has_call(node) {
     if kind == "none" or kind == "anon_func" {
         return false
     }
-    if kind == "list" or kind == "fstr" {
+    if kind == "list" or kind == "fstr" or kind == "format" {
         alloc elems := node[1]
         alloc i := 0
         alloc n := length(elems)
@@ -8948,6 +9226,7 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_need_class_helpers := false
     cc_need_is_helper := false
     cc_need_expect_helper := false
+    cc_need_format_helper := false
     cc_method_ctx := [false, false, false]
     cc_top_class_names := {}
     cc_current_prefix := ""
@@ -9009,7 +9288,10 @@ proc compile_program_node_seeded(ast, file, known_globals) {
         cc_emit_reraise_helper()
     }
     if cc_need_expect_helper {
-        cc_emit_expect_helper()
+        cc_emit_text_helper(CC_EXPECT_HELPER)
+    }
+    if cc_need_format_helper {
+        cc_emit_text_helper(CC_FORMAT_HELPER)
     }
     if cc_need_is_helper {
         cc_emit_is_helper()
@@ -9405,6 +9687,7 @@ proc compile_reset() {
     cc_need_class_helpers := false
     cc_need_is_helper := false
     cc_need_expect_helper := false
+    cc_need_format_helper := false
     cc_method_ctx := [false, false, false]
     cc_top_class_names := {}
     cc_current_prefix := ""
@@ -9515,7 +9798,7 @@ proc chk_expr(node) {
     if kind == "num" or kind == "fnum" or kind == "str" or kind == "bool" or kind == "none" {
         return false
     }
-    if kind == "fstr" {
+    if kind == "fstr" or kind == "format" {
         alloc parts := node[1]
         alloc i := 0
         alloc n := length(parts)

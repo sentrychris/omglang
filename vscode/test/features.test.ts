@@ -387,6 +387,23 @@ test('formatting: leaves strings, block comments and hand-aligned lines alone', 
     assert.equal(formatted(';;;omg\nemit "never closed\n  x\n'), ';;;omg\nemit "never closed\n  x\n', 'no guessing in a broken file');
 });
 
+test('a format in an f-string', () => {
+    const errors = (body: string): string[] =>
+        new FileAnalysis('file:///format.omg', ';;;omg\nalloc x := 1\nemit f"' + body + '"\n').syntaxErrors.map((e) => e.message);
+    for (const good of ['{x:5}', '{x:*^5}', '{x:日<5}', '{x:+08.3}', '{x:,.2f}', '{x:{x + 1}.{x}}', '{x > 1 ? 2 : 3:02}', '{[x][0:1]}', '{x ?? 2:x}', '{x:>{f"{x:2}" == "" ? 1 : 2}}', '{{x:q}}']) {
+        assert.deepEqual(errors(good), [], good);
+    }
+    for (const bad of ['{x:}', '{x:q}', '{x:.}', '{x:5 }', '{x:{}}', '{x:{x:2}}', '{x:123456}']) assert.deepEqual(errors(bad), ['Unknown format in f-string'], bad);
+    for (const bad of ['{x:<05}', '{x:08,}', '{x:.2x}', '{x:,b}']) assert.deepEqual(errors(bad), ['The parts of this format do not go together'], bad);
+    // What is in it is a use like any other.
+    const src = ';;;omg\nalloc value := 1\nalloc wide := 5\nemit f"{value:{wide}}"\n';
+    const uri = pathToUri(path.join(dir, 'format.omg'));
+    ws.open(uri, src);
+    const f = ws.get(uri) as FileAnalysis;
+    assert.deepEqual(f.diagnostics.map((d) => d.message), []);
+    assert.ok(f.occurrenceAt(src.lastIndexOf('wide') + 1), 'the width is found');
+});
+
 test('an expression over several lines', () => {
     const errors = (src: string): string[] => new FileAnalysis('file:///lines.omg', src).syntaxErrors.map((e) => e.line + ' ' + e.message);
     assert.deepEqual(errors(';;;omg\nalloc a := 1 +\n    2\nalloc b := (a\n    + 2\n    |> hex)\nemit a not in\n    [b]\n'), []);

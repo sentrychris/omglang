@@ -132,6 +132,16 @@ test('f-strings and interpolations', () => {
     has('if"hi"', 'hi', 'string.quoted.double');
 });
 
+test('formats in f-strings', () => {
+    for (const [value, format] of [['x', ':.2f'], ['x', ':*^10'], ['x', ':08b'], ['x', ':+,.1'], ['f(1)', ':>4']]) {
+        const toks = tokenize('emit f"{' + value + format + '}"');
+        assert.ok(toks.some((t) => t.text === format && t.scopes.includes('constant.other.placeholder')), value + format);
+        assert.ok(!toks.some((t) => t.scopes.includes('invalid')), value + format);
+    }
+    const toks = tokenize('emit f"{a ? b : c}"');
+    assert.ok(!toks.some((t) => t.scopes.includes('placeholder')), 'the colon of a ternary');
+});
+
 test('numbers', () => {
     has('emit 42', '42', 'constant.numeric.integer');
     has('emit 1_000_000', '1_000_000', 'constant.numeric.integer');
