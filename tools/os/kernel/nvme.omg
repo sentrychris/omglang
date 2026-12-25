@@ -1,0 +1,613 @@
+# tools/os/kernel/nvme.omg
+#
+# NVMe disks (NVM Express base specification 1.4 and the command set that every
+# version has). These are the M.2 and PCIe disks of most PCs made since about
+# 2015.
+#
+# How it works: the controller takes commands from a ring in memory, a
+# submission queue, and answers in another, the completion queue. Writing to a
+# doorbell register tells it how far a ring has been filled or emptied. There is
+# one pair for managing the controller and one for reading and writing. Each
+# answer carries a phase bit that turns over with every lap of the ring, which
+# is how a new one is told from an old one.
+#
+# A controller can have several namespaces, which are disks in every way that
+# matters here.
+#
+# As in ahci.omg, data goes through a buffer that the driver owns, one command
+# runs at a time, failed reads and writes are tried again and failed flushes are
+# not, and the driver polls, giving way to other tasks when it takes long.
+#
+# Not here: interrupts, more than one command at a time, disks with sectors
+# other than 512 bytes, and controllers behind Intel's RAID mode, which hides
+# them.
+#
+# disk.omg takes the lock before it calls in here.
+
+# === Controller Registers (BAR 0) ===========================================
+
+alloc NVME_CAP         := 0x00          # 64 bits
+alloc NVME_VS          := 0x08
+alloc NVME_INTMS       := 0x0C
+alloc NVME_CC          := 0x14
+alloc NVME_CSTS        := 0x1C
+alloc NVME_AQA         := 0x24
+alloc NVME_ASQ         := 0x28          # 64 bits
+alloc NVME_ACQ         := 0x30          # 64 bits
+alloc NVME_DOORBELLS   := 0x1000
+
+alloc NVME_CC_ENABLE   := 0x00460001    # 64-byte commands, 16-byte answers, on
+alloc NVME_CC_GOODBYE  := 0x00004000    # the power is about to go
+alloc NVME_CSTS_RDY    := 0x01
+alloc NVME_CSTS_CFS    := 0x02          # the controller has given up
+alloc NVME_CSTS_SHST   := 0x0C
+alloc NVME_CSTS_DONE   := 0x08          # in SHST: ready for the power to go
+alloc NVME_GONE        := 0xFFFFFFFF    # what a device that is not there reads as
+
+# === Commands ===============================================================
+
+alloc NVME_FLUSH       := 0x00
+alloc NVME_WRITE       := 0x01
+alloc NVME_READ        := 0x02
+alloc NVME_ADM_NEW_SQ  := 0x01
+alloc NVME_ADM_NEW_CQ  := 0x05
+alloc NVME_ADM_IDENT   := 0x06
+alloc NVME_ADM_SET     := 0x09
+
+# === Records ================================================================
+#
+# A queue pair. The controller's record has two of them, and a disk's record
+# points at its controller.
+
+alloc NQ_SQ            := 0             # the ring of commands
+alloc NQ_CQ            := 8             # the ring of answers
+alloc NQ_SQ_BELL       := 16
+alloc NQ_CQ_BELL       := 24
+alloc NQ_SIZE          := 32
+alloc NQ_TAIL          := 40            # where the next command goes
+alloc NQ_HEAD          := 48            # where the next answer comes
+alloc NQ_PHASE         := 56            # the phase bit of a new answer
+alloc NQ_PENDING       := 64            # a command is on its way
+
+alloc NC_REGS          := 0
+alloc NC_NUM           := 8
+alloc NC_READY         := 16            # set up and working
+alloc NC_DEAD          := 24            # it stopped answering for good
+alloc NC_LOST          := 32            # how often its cache may have been lost
+alloc NC_CHUNK         := 40            # sectors in one command
+alloc NC_READY_US      := 48            # how long it may take to start or stop
+alloc NC_IDENT         := 56            # a page for its answers about itself
+alloc NC_BUF           := 64            # NVME_CHUNK sectors of DMA memory
+alloc NC_LIST          := 72            # the addresses of the pages of NC_BUF
+alloc NC_STATUS        := 80            # of the last command: 0 is success
+alloc NC_ADMIN         := 96
+alloc NC_IO            := 176
+alloc NC_MODEL         := 256           # 40 characters + NUL
+alloc NC_NEXT          := 304           # the next controller, or 0
+alloc NC_SIZE          := 312
+
+alloc ND_CTRL          := 0
+alloc ND_NSID          := 8
+alloc ND_SIZE          := 16
+
+alloc NVME_QUEUE       := 16            # entries in a ring, if it may be so many
+alloc NVME_CHUNK       := 128           # sectors (64 KiB), if it may be so many
+alloc NVME_TRIES       := 3
+alloc NVME_LIMIT_US    := 15_000_000
+alloc NVME_FLUSH_US    := 30_000_000
+alloc NVME_GOODBYE_US  := 10_000_000
+alloc NVME_NO_ANSWER   := -1            # in NC_STATUS
+
+alloc nvme_count       := 0
+alloc nvme_first       := 0             # the controllers that have disks
+
+proc nvme_warn(c, omg_s) {
+    ser_puts("[OMG-OS] WARN: NVMe ")
+    ser_dec(__peek64(c + NC_NUM))
+    ser_puts(omg_s)
+    ser_nl()
+    return 0
+}
+
+# === One Command ============================================================
+
+# Make an empty command in the queue and return where it is, for the caller to
+# fill in. The controller does not look at it before nvme_run.
+proc nvme_new(q, opcode, nsid) {
+    alloc e := __peek64(q + NQ_SQ) + __peek64(q + NQ_TAIL) * 64
+    __memset(e, 0, 64)
+    __poke32(e, opcode | (__peek64(q + NQ_TAIL) << 16))
+    __poke32(e + 4, nsid)
+    return e
+}
+
+proc nvme_put64(at, v) {
+    __poke32(at, v & 0xFFFFFFFF)
+    __poke32(at + 4, __lsr(v, 32))
+    return 0
+}
+
+# Wait for the answer to the command that is on its way, and take it. The status
+# goes to NC_STATUS. Returns 1 when the command succeeded.
+proc nvme_answer(c, q, us) {
+    alloc regs := __peek64(c + NC_REGS)
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        alloc e := __peek64(q + NQ_CQ) + __peek64(q + NQ_HEAD) * 16
+        alloc word := __peek32(e + 12)
+        if (__lsr(word, 16) & 1) == __peek64(q + NQ_PHASE) {
+            # All at once, so that a task that is ended here leaves the queue
+            # either before or after the answer, not in between.
+            alloc flags := hal_irq_save()
+            alloc head := __peek64(q + NQ_HEAD) + 1
+            if head == __peek64(q + NQ_SIZE) {
+                head := 0
+                __poke64(q + NQ_PHASE, __peek64(q + NQ_PHASE) ^ 1)
+            }
+            __poke64(q + NQ_HEAD, head)
+            __poke32(__peek64(q + NQ_CQ_BELL), head)
+            __poke64(q + NQ_PENDING, 0)
+            __poke64(c + NC_STATUS, __lsr(word, 17))
+            hal_irq_restore(flags)
+            return __lsr(word, 17) == 0
+        }
+        alloc state := __peek32(regs + NVME_CSTS)
+        if late != 0 or (state & (NVME_CSTS_RDY | NVME_CSTS_CFS)) != NVME_CSTS_RDY {
+            __poke64(c + NC_STATUS, NVME_NO_ANSWER)
+            return 0
+        }
+        poll_relax(since)
+    }
+    return 0
+}
+
+# Hand over the command that nvme_new made, and wait for the answer. While an
+# earlier one has none, this fails: its answer could still come, and would be
+# taken for the answer to this one.
+proc nvme_run(c, q, us) {
+    if __peek64(q + NQ_PENDING) != 0 {
+        __poke64(c + NC_STATUS, NVME_NO_ANSWER)
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc tail := __peek64(q + NQ_TAIL) + 1
+    if tail == __peek64(q + NQ_SIZE) {
+        tail := 0
+    }
+    __poke64(q + NQ_TAIL, tail)
+    __poke64(q + NQ_PENDING, 1)
+    __poke32(__peek64(q + NQ_SQ_BELL), tail)
+    hal_irq_restore(flags)
+    return nvme_answer(c, q, us)
+}
+
+# === Starting a Controller ==================================================
+
+proc nvme_queue_reset(q, size, bells, stride) {
+    __memset(__peek64(q + NQ_SQ), 0, PAGE_SIZE)
+    __memset(__peek64(q + NQ_CQ), 0, PAGE_SIZE)
+    __poke64(q + NQ_SQ_BELL, bells)
+    __poke64(q + NQ_CQ_BELL, bells + stride)
+    __poke64(q + NQ_SIZE, size)
+    __poke64(q + NQ_TAIL, 0)
+    __poke64(q + NQ_HEAD, 0)
+    __poke64(q + NQ_PHASE, 1)
+    __poke64(q + NQ_PENDING, 0)
+    return 0
+}
+
+# Ask the controller about itself (what = 1), a namespace (0), or which
+# namespaces there are (2). The answer is in NC_IDENT.
+proc nvme_identify(c, what, nsid) {
+    alloc q := c + NC_ADMIN
+    alloc e := nvme_new(q, NVME_ADM_IDENT, nsid)
+    nvme_put64(e + 24, virt_to_phys(__peek64(c + NC_IDENT)))
+    __poke32(e + 40, what)
+    return nvme_run(c, q, NVME_LIMIT_US)
+}
+
+proc nvme_stop(c) {
+    alloc regs := __peek64(c + NC_REGS)
+    alloc cc := __peek32(regs + NVME_CC)
+    if (cc & 1) != 0 {
+        # One that is still starting has to finish that first.
+        if (__peek32(regs + NVME_CSTS) & NVME_CSTS_CFS) == 0 {
+            poll_reg32(regs + NVME_CSTS, NVME_CSTS_RDY, NVME_CSTS_RDY, __peek64(c + NC_READY_US))
+        }
+        __poke32(regs + NVME_CC, cc & 0xFFFFFFFE)
+    }
+    return poll_reg32(regs + NVME_CSTS, NVME_CSTS_RDY, 0, __peek64(c + NC_READY_US))
+}
+
+# Bring the controller from any state to one where it takes reads and writes.
+proc nvme_start(c) {
+    alloc regs := __peek64(c + NC_REGS)
+    __poke64(c + NC_READY, 0)
+    if __peek32(regs + NVME_CSTS) == NVME_GONE or nvme_stop(c) == 0 {
+        return 0
+    }
+    alloc size := (__peek32(regs + NVME_CAP) & 0xFFFF) + 1
+    if size > NVME_QUEUE {
+        size := NVME_QUEUE
+    }
+    alloc stride := 4 << (__peek32(regs + NVME_CAP + 4) & 0x0F)
+    alloc admin := c + NC_ADMIN
+    alloc io := c + NC_IO
+    nvme_queue_reset(admin, NVME_QUEUE, regs + NVME_DOORBELLS, stride)
+    nvme_queue_reset(io, size, regs + NVME_DOORBELLS + 2 * stride, stride)
+
+    __poke32(regs + NVME_INTMS, 0xFFFFFFFF)
+    __poke32(regs + NVME_AQA, ((NVME_QUEUE - 1) << 16) | (NVME_QUEUE - 1))
+    nvme_put64(regs + NVME_ASQ, virt_to_phys(__peek64(admin + NQ_SQ)))
+    nvme_put64(regs + NVME_ACQ, virt_to_phys(__peek64(admin + NQ_CQ)))
+    __poke32(regs + NVME_CC, NVME_CC_ENABLE)
+    if poll_reg32(regs + NVME_CSTS, NVME_CSTS_RDY | NVME_CSTS_CFS, NVME_CSTS_RDY, __peek64(c + NC_READY_US)) == 0 {
+        return 0
+    }
+
+    # Say that one queue pair is enough, then make it. A controller that does
+    # not know the first still does the second.
+    alloc e := nvme_new(admin, NVME_ADM_SET, 0)
+    __poke32(e + 40, 7)
+    nvme_run(c, admin, NVME_LIMIT_US)
+    e := nvme_new(admin, NVME_ADM_NEW_CQ, 0)
+    nvme_put64(e + 24, virt_to_phys(__peek64(io + NQ_CQ)))
+    __poke32(e + 40, ((size - 1) << 16) | 1)
+    __poke32(e + 44, 1)                         # in one piece, no interrupts
+    if nvme_run(c, admin, NVME_LIMIT_US) == 0 {
+        return 0
+    }
+    e := nvme_new(admin, NVME_ADM_NEW_SQ, 0)
+    nvme_put64(e + 24, virt_to_phys(__peek64(io + NQ_SQ)))
+    __poke32(e + 40, ((size - 1) << 16) | 1)
+    __poke32(e + 44, (1 << 16) | 1)             # answers go to queue 1
+    if nvme_run(c, admin, NVME_LIMIT_US) == 0 {
+        return 0
+    }
+    __poke64(c + NC_READY, 1)
+    return 1
+}
+
+# === Reading and Writing ====================================================
+
+# Start again after the controller stopped answering. Its cache may be gone, so
+# count that: see disk_flush.
+proc nvme_restart(c) {
+    __poke64(c + NC_LOST, __peek64(c + NC_LOST) + 1)
+    if nvme_start(c) == 0 {
+        __poke64(c + NC_DEAD, 1)
+        nvme_warn(c, " no longer answers, its disks are not used any more")
+        return 0
+    }
+    return 1
+}
+
+proc nvme_failed(c, opcode, lba) {
+    alloc status := __peek64(c + NC_STATUS)
+    ser_puts("[OMG-OS] WARN: NVMe ")
+    ser_dec(__peek64(c + NC_NUM))
+    ser_puts(": command 0x")
+    ser_hex(opcode)
+    ser_puts(" at sector ")
+    ser_dec(lba)
+    if status == NVME_NO_ANSWER {
+        ser_puts(" was not answered (CSTS=0x")
+        ser_hex(__peek32(__peek64(c + NC_REGS) + NVME_CSTS))
+        ser_puts(")")
+        ser_nl()
+        return nvme_restart(c)
+    }
+    ser_puts(" failed (status 0x")
+    ser_hex(status)
+    ser_puts(")")
+    ser_nl()
+    return 1
+}
+
+# A task that is ended while it waits leaves its command on its way, or the
+# controller half started. Put that right before anything else: the controller
+# may still be reading from the buffer, and new data in it would go where the
+# old command says.
+proc nvme_settle(c) {
+    if __peek64(c + NC_DEAD) != 0 {
+        return 0
+    }
+    if __peek64(c + NC_READY) == 0 {
+        return nvme_restart(c)
+    }
+    if __peek64(c + NC_IO + NQ_PENDING) != 0 {
+        if nvme_answer(c, c + NC_IO, NVME_FLUSH_US) == 0 {
+            __poke64(c + NC_LOST, __peek64(c + NC_LOST) + 1)   # it may have been a flush
+            return nvme_failed(c, 0, 0)
+        }
+    }
+    return 1
+}
+
+# Move n sectors between the disk and NC_BUF.
+proc nvme_transfer(d, opcode, lba, n) {
+    alloc c := __peek64(d + ND_CTRL)
+    alloc q := c + NC_IO
+    alloc buf := virt_to_phys(__peek64(c + NC_BUF))
+    alloc e := nvme_new(q, opcode, __peek64(d + ND_NSID))
+    # The data: the first page, then the second one or a list of all others.
+    nvme_put64(e + 24, buf)
+    if n > 16 {
+        nvme_put64(e + 32, virt_to_phys(__peek64(c + NC_LIST)))
+    } elif n > 8 {
+        nvme_put64(e + 32, buf + PAGE_SIZE)
+    }
+    nvme_put64(e + 40, lba)
+    __poke32(e + 48, n - 1)
+    if nvme_run(c, q, NVME_LIMIT_US) != 0 {
+        return 1
+    }
+    nvme_failed(c, opcode, lba)
+    return 0
+}
+
+# Read or write sectors. What was written may still be in the disk's cache when
+# this returns: see nvme_flush.
+proc nvme_rw(d, writing, lba, count, buf) {
+    alloc c := __peek64(d + ND_CTRL)
+    alloc bounce := __peek64(c + NC_BUF)
+    alloc opcode := NVME_READ
+    if writing != 0 {
+        opcode := NVME_WRITE
+    }
+    if nvme_settle(c) == 0 {
+        return 0
+    }
+    loop count > 0 {
+        alloc n := count
+        if n > __peek64(c + NC_CHUNK) {
+            n := __peek64(c + NC_CHUNK)
+        }
+        if writing != 0 {
+            __memcpy(bounce, buf, n * 512)
+        }
+        alloc tries := NVME_TRIES
+        loop nvme_transfer(d, opcode, lba, n) == 0 {
+            tries -= 1
+            # Bit 14 of the status: trying again is no use.
+            alloc status := __peek64(c + NC_STATUS)
+            if tries == 0 or __peek64(c + NC_DEAD) != 0 or (status != NVME_NO_ANSWER and (status & 0x4000) != 0) {
+                return 0
+            }
+        }
+        if writing == 0 {
+            __memcpy(buf, bounce, n * 512)
+        }
+        buf += n * 512
+        lba += n
+        count -= n
+    }
+    return 1
+}
+
+proc nvme_flush(d) {
+    alloc c := __peek64(d + ND_CTRL)
+    if nvme_settle(c) == 0 {
+        return 0
+    }
+    nvme_new(c + NC_IO, NVME_FLUSH, __peek64(d + ND_NSID))
+    if nvme_run(c, c + NC_IO, NVME_FLUSH_US) == 0 {
+        __poke64(c + NC_LOST, __peek64(c + NC_LOST) + 1)
+        nvme_failed(c, NVME_FLUSH, 0)
+        return 0
+    }
+    return 1
+}
+
+proc nvme_lost(d) {
+    return __peek64(__peek64(d + ND_CTRL) + NC_LOST)
+}
+
+# Tell every controller that the machine is about to be reset or switched off,
+# and wait until they are ready for it. One that is cut off without that counts
+# it as a power failure and has to put its tables in order at the next start.
+# Nothing can be read or written after this.
+proc nvme_shutdown() {
+    alloc c := nvme_first
+    loop c != 0 {
+        if nvme_settle(c) != 0 {
+            alloc regs := __peek64(c + NC_REGS)
+            __poke32(regs + NVME_CC, NVME_CC_ENABLE | NVME_CC_GOODBYE)
+            if poll_reg32(regs + NVME_CSTS, NVME_CSTS_SHST, NVME_CSTS_DONE, NVME_GOODBYE_US) == 0 {
+                nvme_warn(c, " did not shut down in time")
+            }
+            __poke64(c + NC_DEAD, 1)
+        }
+        c := __peek64(c + NC_NEXT)
+    }
+    return 0
+}
+
+# === Finding Disks ==========================================================
+
+# Look at one namespace. Returns 1 if it is a disk we can use.
+proc nvme_add_namespace(c, nsid) {
+    if nvme_identify(c, 0, nsid) == 0 {
+        nvme_warn(c, ": disk ignored, the controller says nothing about it")
+        return 0
+    }
+    alloc id := __peek64(c + NC_IDENT)
+    alloc sectors := __peek64(id)
+    if sectors <= 0 {
+        return 0
+    }
+    # The format in use: the sector size as a power of two, and how many extra
+    # bytes come with each sector.
+    alloc format := __peek32(id + 128 + (__peek8(id + 26) & 0x0F) * 4)
+    if (__lsr(format, 16) & 0xFF) != 9 or (format & 0xFFFF) != 0 {
+        nvme_warn(c, ": disk ignored, its sectors are not 512 bytes")
+        return 0
+    }
+    alloc d := kcalloc(ND_SIZE)
+    if d == 0 {
+        return 0
+    }
+    __poke64(d + ND_CTRL, c)
+    __poke64(d + ND_NSID, nsid)
+    return disk_add(DISK_NVME, d, __peek64(c + NC_NUM), sectors, c + NC_MODEL)
+}
+
+proc nvme_alloc(c) {
+    __poke64(c + NC_IDENT, dma_alloc(PAGE_SIZE))
+    __poke64(c + NC_LIST, dma_alloc(PAGE_SIZE))
+    __poke64(c + NC_BUF, dma_alloc(NVME_CHUNK * 512))
+    __poke64(c + NC_ADMIN + NQ_SQ, dma_alloc(PAGE_SIZE))
+    __poke64(c + NC_ADMIN + NQ_CQ, dma_alloc(PAGE_SIZE))
+    __poke64(c + NC_IO + NQ_SQ, dma_alloc(PAGE_SIZE))
+    __poke64(c + NC_IO + NQ_CQ, dma_alloc(PAGE_SIZE))
+    if __peek64(c + NC_IDENT) == 0 or __peek64(c + NC_LIST) == 0 or __peek64(c + NC_BUF) == 0 {
+        return 0
+    }
+    if __peek64(c + NC_ADMIN + NQ_SQ) == 0 or __peek64(c + NC_ADMIN + NQ_CQ) == 0 {
+        return 0
+    }
+    if __peek64(c + NC_IO + NQ_SQ) == 0 or __peek64(c + NC_IO + NQ_CQ) == 0 {
+        return 0
+    }
+    # The buffer never moves, so one list of its pages, all but the first, is
+    # right for every transfer.
+    alloc i := 1
+    loop i < 16 {
+        __poke64(__peek64(c + NC_LIST) + (i - 1) * 8, virt_to_phys(__peek64(c + NC_BUF)) + i * PAGE_SIZE)
+        i += 1
+    }
+    return 1
+}
+
+# Give everything back, unless the controller may still be using it.
+proc nvme_free(c) {
+    if __peek32(__peek64(c + NC_REGS) + NVME_CSTS) != NVME_GONE and nvme_stop(c) == 0 {
+        return 0
+    }
+    dma_free(__peek64(c + NC_IDENT), PAGE_SIZE)
+    dma_free(__peek64(c + NC_LIST), PAGE_SIZE)
+    dma_free(__peek64(c + NC_BUF), NVME_CHUNK * 512)
+    dma_free(__peek64(c + NC_ADMIN + NQ_SQ), PAGE_SIZE)
+    dma_free(__peek64(c + NC_ADMIN + NQ_CQ), PAGE_SIZE)
+    dma_free(__peek64(c + NC_IO + NQ_SQ), PAGE_SIZE)
+    dma_free(__peek64(c + NC_IO + NQ_CQ), PAGE_SIZE)
+    kfree(c)
+    return 0
+}
+
+# Read who the controller is and what it can do. Returns 1 if we can work with
+# it.
+proc nvme_learn(c) {
+    if nvme_identify(c, 1, 0) == 0 {
+        return 0
+    }
+    alloc id := __peek64(c + NC_IDENT)
+    alloc k := 40
+    loop k > 0 and __peek8(id + 24 + k - 1) <= 32 {
+        k -= 1
+    }
+    alloc i := 0
+    loop i < k {
+        alloc ch := __peek8(id + 24 + i)
+        if ch < 32 or ch > 126 {
+            ch := 32
+        }
+        __poke8(c + NC_MODEL + i, ch)
+        i += 1
+    }
+    __poke8(c + NC_MODEL + k, 0)
+    # The most it takes in one command: pages, as a power of two, 0 for no limit.
+    alloc most := __peek8(id + 77)
+    __poke64(c + NC_CHUNK, NVME_CHUNK)
+    if most > 0 and most < 4 {
+        __poke64(c + NC_CHUNK, 8 << most)
+    }
+    return 1
+}
+
+proc nvme_controller_init(ent, num) {
+    alloc c := kcalloc(NC_SIZE)
+    if c == 0 {
+        return 0
+    }
+    __poke64(c + NC_NUM, num)
+    alloc regs := pci_bar(ent, 0)
+    if regs == 0 {
+        nvme_warn(c, " ignored, its registers are out of reach")
+        kfree(c)
+        return 0
+    }
+    pci_enable(ent)
+    pci_ent_write32(ent, PCI_REG_COMMAND, (pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF) | PCI_CMD_INTX_OFF)
+    __poke64(c + NC_REGS, regs)
+
+    # Its smallest page must be ours, and it must know the usual commands.
+    alloc lo := __peek32(regs + NVME_CAP)
+    alloc hi := __peek32(regs + NVME_CAP + 4)
+    if __peek32(regs + NVME_CSTS) == NVME_GONE or (__lsr(hi, 16) & 0x0F) != 0 or (__lsr(hi, 5) & 1) == 0 {
+        nvme_warn(c, " ignored, it is not of a kind this driver knows")
+        kfree(c)
+        return 0
+    }
+    # In units of half a second, and never less than one.
+    __poke64(c + NC_READY_US, ((__lsr(lo, 24) & 0xFF) + 1) * 500_000)
+
+    if nvme_alloc(c) == 0 or nvme_start(c) == 0 or nvme_learn(c) == 0 {
+        nvme_warn(c, " ignored, it does not start")
+        nvme_free(c)
+        return 0
+    }
+
+    # Which namespaces there are. Controllers older than version 1.1 cannot
+    # list them and just count them.
+    alloc list := kcalloc(DISK_MAX * 4)
+    if list == 0 {
+        nvme_free(c)
+        return 0
+    }
+    alloc many := __peek32(__peek64(c + NC_IDENT) + 516)
+    alloc i := 0
+    if __peek32(regs + NVME_VS) >= 0x00010100 and nvme_identify(c, 2, 0) != 0 {
+        __memcpy(list, __peek64(c + NC_IDENT), DISK_MAX * 4)
+    } else {
+        loop i < DISK_MAX and i < many {
+            __poke32(list + i * 4, i + 1)
+            i += 1
+        }
+    }
+    alloc found := 0
+    i := 0
+    loop i < DISK_MAX {
+        if __peek32(list + i * 4) == 0 {
+            break
+        }
+        found += nvme_add_namespace(c, __peek32(list + i * 4))
+        i += 1
+    }
+    kfree(list)
+    if found == 0 {
+        nvme_free(c)
+        return 0
+    }
+    __poke64(c + NC_NEXT, nvme_first)
+    nvme_first := c
+    return found
+}
+
+# Find every disk on every NVMe controller. Returns how many.
+proc nvme_init() {
+    alloc found := 0
+    nvme_count := 0
+    nvme_first := 0
+    loop 1 {
+        alloc ent := pci_find_class(0x01, 0x08, 0x02, nvme_count)
+        if ent == 0 {
+            return found
+        }
+        found += nvme_controller_init(ent, nvme_count)
+        nvme_count += 1
+    }
+    return found
+}

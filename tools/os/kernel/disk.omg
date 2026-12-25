@@ -2,20 +2,24 @@
 #
 # The disks of the machine, whatever they are connected to, and which of them
 # holds the files. The file system calls disk_read and disk_write; the drivers
-# under them are ATA PIO (drivers.omg) and AHCI (ahci.omg). A new one adds its
-# disks with disk_add and gets a line in disk_io.
+# under them are ATA PIO (drivers.omg), AHCI (ahci.omg) and NVMe (nvme.omg). A new
+# one adds its disks with disk_add and gets a line in disk_describe, disk_io,
+# disk_mark, disk_flush and disk_shutdown.
 
 alloc DISK_ATA         := 1
 alloc DISK_AHCI        := 2
+alloc DISK_NVME        := 3
 
 alloc DISK_MAX         := 32
 alloc DISK_STRIDE      := 96
 alloc DK_KIND          := 0
 alloc DK_UNIT          := 8             # what the driver knows the disk by
-alloc DK_PORT          := 16
+alloc DK_PORT          := 16            # or the controller, for NVMe
 alloc DK_SECTORS       := 24            # 0 when unknown
 alloc DK_MODEL         := 32            # 40 characters + NUL
 alloc DK_OMGFS         := 80            # it has a file system of ours
+
+alloc DISK_SHUTDOWN_US := 30_000_000
 
 alloc KERNEL_LBA       := 16            # where build_os.omg puts the kernel
 
@@ -47,19 +51,30 @@ proc disk_add(kind, unit, port, sectors, model_cstr) {
     return 1
 }
 
-proc disk_kind_omg(d) {
-    if __peek64(d + DK_KIND) == DISK_AHCI {
-        return "SATA"
+proc disk_place_omg(d) {
+    alloc kind := __peek64(d + DK_KIND)
+    if kind == DISK_AHCI {
+        return "SATA port "
     }
-    return "IDE"
+    if kind == DISK_NVME {
+        return "NVMe "
+    }
+    return "IDE port "
 }
 
 # One line about a disk, such as "SATA port 0, QEMU HARDDISK, 16 MiB, has the
 # files".
 proc disk_describe(d, buf, max_len) {
-    cstr_copy_omg(buf, disk_kind_omg(d), max_len)
-    cstr_cat_omg(buf, " port ", max_len)
+    cstr_copy_omg(buf, disk_place_omg(d), max_len)
     fmt_dec(buf + cstr_len(buf), __peek64(d + DK_PORT))
+    if __peek64(d + DK_KIND) == DISK_NVME {
+        # Nearly every NVMe disk is namespace 1 of its own controller.
+        alloc nsid := __peek64(__peek64(d + DK_UNIT) + ND_NSID)
+        if nsid != 1 {
+            cstr_cat_omg(buf, " namespace ", max_len)
+            fmt_dec(buf + cstr_len(buf), nsid)
+        }
+    }
     if __peek8(d + DK_MODEL) != 0 {
         cstr_cat_omg(buf, ", ", max_len)
         cstr_cat(buf, d + DK_MODEL, max_len)
@@ -85,15 +100,18 @@ proc disk_describe(d, buf, max_len) {
 
 # === Reading and Writing ====================================================
 
+proc disk_try_acquire() {
+    alloc flags := hal_irq_save()
+    alloc free := disk_lock == 0
+    if free != 0 {
+        disk_lock := sched_cur + 1
+    }
+    hal_irq_restore(flags)
+    return free
+}
+
 proc disk_acquire() {
-    loop 1 {
-        alloc flags := hal_irq_save()
-        if disk_lock == 0 {
-            disk_lock := sched_cur + 1
-            hal_irq_restore(flags)
-            return 0
-        }
-        hal_irq_restore(flags)
+    loop disk_try_acquire() == 0 {
         sched_yield()
         __pause()
     }
@@ -121,6 +139,8 @@ proc disk_io(d, writing, lba, count, buf) {
     alloc ok := 0
     if kind == DISK_AHCI {
         ok := ahci_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
+    } elif kind == DISK_NVME {
+        ok := nvme_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
     } elif kind == DISK_ATA {
         if writing != 0 {
             ok := ata_write_sectors(lba, count, buf)
@@ -154,8 +174,12 @@ proc disk_mark() {
     if disk_fs == 0 {
         return 0
     }
-    if __peek64(disk_fs + DK_KIND) == DISK_AHCI {
+    alloc kind := __peek64(disk_fs + DK_KIND)
+    if kind == DISK_AHCI {
         return __peek64(__peek64(disk_fs + DK_UNIT) + AP_LOST)
+    }
+    if kind == DISK_NVME {
+        return nvme_lost(__peek64(disk_fs + DK_UNIT))
     }
     return ata_lost
 }
@@ -171,8 +195,11 @@ proc disk_flush(mark) {
     }
     disk_acquire()
     alloc ok := 0
-    if __peek64(disk_fs + DK_KIND) == DISK_AHCI {
+    alloc kind := __peek64(disk_fs + DK_KIND)
+    if kind == DISK_AHCI {
         ok := ahci_flush(__peek64(disk_fs + DK_UNIT))
+    } elif kind == DISK_NVME {
+        ok := nvme_flush(__peek64(disk_fs + DK_UNIT))
     } else {
         ok := ata_flush()
     }
@@ -190,6 +217,35 @@ proc disk_write(lba, count, buf) {
         return 0
     }
     return disk_flush(mark)
+}
+
+# Get the disks ready for the machine to be reset, or switched off when `off` is
+# 1. The lock is kept, so nothing is read or written after this. A task that is
+# stuck with a disk that does not answer is not waited for longer than that.
+proc disk_shutdown(off) {
+    if disk_table == 0 {
+        return 0
+    }
+    alloc deadline := deadline_us(DISK_SHUTDOWN_US)
+    loop disk_try_acquire() == 0 {
+        if deadline_passed(deadline) != 0 {
+            return 0
+        }
+        sched_yield()
+        __pause()
+    }
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        if __peek64(d + DK_KIND) == DISK_AHCI {
+            ahci_shutdown(__peek64(d + DK_UNIT), off)
+        } elif __peek64(d + DK_KIND) == DISK_ATA {
+            ata_flush()
+        }
+        i += 1
+    }
+    nvme_shutdown()
+    return 1
 }
 
 # === Start-Up ===============================================================
@@ -271,6 +327,7 @@ proc disk_init() {
         disk_add(DISK_ATA, 0, 0, 0, 0)
     }
     ahci_init()
+    nvme_init()
     disk_choose(buf)
     alloc i := 0
     loop i < disk_count {
@@ -318,6 +375,27 @@ proc selftest_disk_read() {
         if disk_read(-1, 1, one) != 0 or disk_read(0, 0, one) != 0 { ok := 0 }
     }
     kfree(many)
+    kfree(one)
+    return ok
+}
+
+# A controller that stops by itself, here because its enable bit is cleared, is
+# started again and the read succeeds, but whoever was writing meanwhile is told
+# that it may be lost.
+proc selftest_nvme_restart() {
+    alloc one := kcalloc(512)
+    if one == 0 {
+        return 0
+    }
+    alloc regs := __peek64(__peek64(__peek64(disk_fs + DK_UNIT) + ND_CTRL) + NC_REGS)
+    alloc mark := disk_mark()
+    disk_acquire()
+    __poke32(regs + NVME_CC, NVME_CC_ENABLE - 1)
+    disk_release()
+    alloc ok := disk_read(0, 1, one)
+    if __peek8(one + 510) != 0x55 or __peek8(one + 511) != 0xAA { ok := 0 }
+    if disk_flush(mark) != 0 { ok := 0 }
+    if disk_flush(disk_mark()) == 0 { ok := 0 }
     kfree(one)
     return ok
 }

@@ -15,9 +15,9 @@
 #      memory, more memory than the kernel uses, a CPU with every feature,
 #      and one with no sound card and no disk that the kernel can use. One
 #      with a very slow disk still saves a file.
-#   4. SATA disks: the same self-test and a file that survives a reboot, the
-#      right disk among several with the others left untouched, and a disk
-#      that reports errors.
+#   4. SATA and NVMe disks: the same self-test and a file that survives a
+#      reboot, the right disk among several with the others left untouched,
+#      and a disk that reports errors.
 #   5. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
 #   6. The test can fail: a kernel that is broken on purpose is reported.
@@ -370,23 +370,10 @@ assert_contains "the one it started from is used" "SATA port 1, QEMU HARDDISK, 1
 cmp -s "$OSB_W/other.img" "$OSB_W/other1.img"
 assert_eq "and the other one is not written to" "0" "$?"
 
-# A disk that fails, by QEMU's blkdebug: first one read and one write that go
-# wrong once (sector 2049 is the directory of OMGFS), then every write, then one
-# flush of the cache.
-osb_blkdebug() {
-    printf 'if=none,id=os,format=raw,rerror=report,werror=report,snapshot=off,file.driver=blkdebug,file.config=%s,file.image.filename=%s' \
-        "$OSB_W/$1.cfg" "$OSB_W/$1.img"
-}
-cp "$osb_img" "$OSB_W/sata-once.img"
-cp "$osb_img" "$OSB_W/sata-flush.img"
-cp "$osb_img" "$OSB_W/sata-bad.img"
-cat > "$OSB_W/sata-flush.cfg" <<'EOS'
-[inject-error]
-event = "flush_to_disk"
-errno = "5"
-once = "on"
-EOS
-cat > "$OSB_W/sata-once.cfg" <<'EOS'
+# A disk that fails, by QEMU's blkdebug: one read and one write that go wrong
+# once (sector 2049 is the directory of OMGFS), then every write, then one flush
+# of the cache.
+cat > "$OSB_W/once.cfg" <<'EOS'
 [inject-error]
 event = "read_aio"
 errno = "5"
@@ -398,37 +385,131 @@ errno = "5"
 once = "on"
 sector = "2049"
 EOS
-cat > "$OSB_W/sata-bad.cfg" <<'EOS'
+cat > "$OSB_W/bad.cfg" <<'EOS'
 [inject-error]
 event = "pwritev"
 iotype = "write"
 errno = "5"
 once = "off"
 EOS
-(osb_try sata-once "a read and a write that fail once are tried again" - -M q35 "${osb_full[@]}" \
-    -drive "$(osb_blkdebug sata-once)" -device ide-hd,drive=os,bus=ide.0) &
+cat > "$OSB_W/flush.cfg" <<'EOS'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+once = "on"
+EOS
+
+# osb_failing <name> <what the kernel calls the disk> <qemu device>: the same
+# checks for any driver, on three machines at once.
+osb_failing() {
+    local name="$1" called="$2" device="$3" k drive
+    for k in once bad flush; do
+        cp "$osb_img" "$OSB_W/$name-$k.img"
+    done
+    drive="if=none,id=os,format=raw,rerror=report,werror=report,snapshot=off,file.driver=blkdebug"
+
+    (osb_try "$name-once" "a read and a write that fail once are tried again" - -M q35 "${osb_full[@]}" \
+        -drive "$drive,file.config=$OSB_W/once.cfg,file.image.filename=$OSB_W/$name-once.img" -device "$device") &
+    (
+        osb_start "$name-bad" - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+            -drive "$drive,file.config=$OSB_W/bad.cfg,file.image.filename=$OSB_W/$name-bad.img" -device "$device"
+        osb_wait '^\[OMG-OS\] Desktop ready'
+        osb_type "write lost.txt gone"
+        osb_wait '^\[TERM\] Error writing'
+        echo "$?" > "$OSB_W/$name-bad.res"
+        osb_stop
+    ) &
+    (
+        osb_start "$name-flush" - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+            -drive "$drive,file.config=$OSB_W/flush.cfg,file.image.filename=$OSB_W/$name-flush.img" -device "$device"
+        osb_wait '^\[OMG-OS\] Desktop ready'
+        osb_type "write once.txt x"
+        osb_wait '^\[TERM\] Error writing'
+        echo "$?" > "$OSB_W/$name-flush.res"
+        osb_type "write once.txt x"
+        osb_wait '^\[TERM\] Saved'
+        echo "$?" > "$OSB_W/$name-again.res"
+        osb_stop
+    ) &
+    wait
+    osb_check "$name-once"
+    assert_eq "and both are reported" "2" \
+        "$(grep -c "WARN: $called: command .* at sector 2049 failed" "$OSB_W/$name-once.log")"
+    assert_eq "a disk that refuses to write is not reported as saved" "0" "$(cat "$OSB_W/$name-bad.res")"
+    assert_eq "nor is a write whose flush fails" "0" "$(cat "$OSB_W/$name-flush.res")"
+    assert_eq "and the next one works again" "0" "$(cat "$OSB_W/$name-again.res")"
+}
+osb_failing sata "SATA port 0" ide-hd,drive=os,bus=ide.0
+
+# === NVMe ===================================================================
+section "OMG-OS: NVMe disks"
+
+# QEMU can tell when a disk is told that the power is about to go. Not every
+# build of it can.
+osb_goodbye=()
+if "$OSB_QEMU" -trace help 2>/dev/null | grep -q '^pci_nvme_mmio_shutdown_set$'; then
+    osb_goodbye=(-trace pci_nvme_mmio_shutdown_set)
+fi
+cp "$osb_img" "$OSB_W/nvme.img"
+osb_start nvme - -M q35 "${osb_audio[@]}" "${osb_full[@]}" "${osb_goodbye[@]}" \
+    -drive "if=none,id=os,format=raw,file=$OSB_W/nvme.img" -device nvme,serial=1,drive=os
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+    *) fail "self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+assert_contains "the kernel names the disk" \
+    "Disk 0: NVMe 0, QEMU NVMe Ctrl, 16 MiB, has the files" "$(cat "$OSB_LOG")"
+osb_type "write nvme.txt on an nvme disk"
+osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "a file is saved and the machine starts again" "0" "$?"
+if [ "${#osb_goodbye[@]}" -gt 0 ]; then
+    assert_eq "the disk was told before the restart" "1" "$(grep -c 'shutdown bit set' "$OSB_W/nvme.out")"
+else
+    echo "  (skipped: this QEMU does not say whether the disk was told before the restart)"
+fi
+osb_type "cat nvme.txt"
+osb_wait '^\[TERM\] on an nvme disk$'
+assert_eq "the file is still there after the reboot" "0" "$?"
+osb_stop
+assert_eq "no command failed but the one of nvme-restart, in each boot" "2 0" \
+    "$(grep -c 'WARN: NVMe 0: command 0x2 at sector 0 was not answered' "$OSB_LOG") $(grep 'WARN: NVMe' "$OSB_LOG" | grep -vc 'at sector 0 was not answered')"
+
+# Three controllers: an empty disk, ours on one that takes 8 KiB at a time, and
+# one with a disk of 4096-byte sectors, which we cannot use, and an empty one.
+cp "$OSB_W/zero.img" "$OSB_W/empty3.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty4.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty5.img"
+(osb_try nvme-many "ours on the second of three controllers" - "${osb_full[@]}" \
+    -drive "if=none,id=e3,format=raw,snapshot=off,file=$OSB_W/empty3.img" -device nvme,serial=1,drive=e3 \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device nvme,serial=2,drive=os,mdts=1,bootindex=0 \
+    -device nvme,serial=3,id=third \
+    -drive "if=none,id=e4,format=raw,snapshot=off,file=$OSB_W/empty4.img" \
+    -device nvme-ns,bus=third,nsid=3,drive=e4,logical_block_size=4096,physical_block_size=4096 \
+    -drive "if=none,id=e5,format=raw,snapshot=off,file=$OSB_W/empty5.img" -device nvme-ns,bus=third,nsid=7,drive=e5) &
+# With this much memory the BIOS puts the registers of an NVMe controller above
+# 4 GiB, and cannot start from it itself. So start from a SATA disk, one without
+# a file system.
+cp "$osb_img" "$OSB_W/startonly.img"
+dd if=/dev/zero of="$OSB_W/startonly.img" bs=512 seek=2048 count=1 conv=notrunc 2>/dev/null
+(osb_try nvme-high "registers above 4 GiB" - -M q35 -m 5G "${osb_full[@]}" \
+    -drive "if=none,id=start,format=raw,file=$OSB_W/startonly.img" -device ide-hd,drive=start,bus=ide.0,bootindex=0 \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device nvme,serial=1,drive=os) &
 wait
-osb_check sata-once
-assert_eq "and both are reported" "2" "$(grep -c 'WARN: SATA port 0: command .* at sector 2049 failed' "$OSB_W/sata-once.log")"
+osb_check nvme-high
+assert_contains "and the files are on that disk" "NVMe 0, QEMU NVMe Ctrl, 16 MiB, has the files" \
+    "$(cat "$OSB_W/nvme-high.log")"
+osb_check nvme-many
+osb_seen="$(grep '\] Disk [0-9]\|WARN: NVMe' "$OSB_W/nvme-many.log" | tr -d '\r')"
+assert_contains "and it is the one that is used" "NVMe 1, QEMU NVMe Ctrl, 16 MiB, has the files" "$osb_seen"
+assert_contains "every disk of a controller is found" "NVMe 2 namespace 7, QEMU NVMe Ctrl, 16 MiB" "$osb_seen"
+assert_contains "one with 4096-byte sectors is refused" "NVMe 2: disk ignored, its sectors are not 512 bytes" "$osb_seen"
+cmp -s "$OSB_W/zero.img" "$OSB_W/empty3.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty4.img" \
+    && cmp -s "$OSB_W/zero.img" "$OSB_W/empty5.img"
+assert_eq "nothing was written to the others" "0" "$?"
 
-osb_start sata-bad - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
-    -drive "$(osb_blkdebug sata-bad)" -device ide-hd,drive=os,bus=ide.0
-osb_wait '^\[OMG-OS\] Desktop ready'
-osb_type "write lost.txt gone"
-osb_wait '^\[TERM\] Error writing'
-assert_eq "a disk that refuses to write is not reported as saved" "0" "$?"
-osb_stop
-
-osb_start sata-flush - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
-    -drive "$(osb_blkdebug sata-flush)" -device ide-hd,drive=os,bus=ide.0
-osb_wait '^\[OMG-OS\] Desktop ready'
-osb_type "write once.txt x"
-osb_wait '^\[TERM\] Error writing'
-assert_eq "nor is a write whose flush fails" "0" "$?"
-osb_type "write once.txt x"
-osb_wait '^\[TERM\] Saved'
-assert_eq "and the next one works again" "0" "$?"
-osb_stop
+osb_failing nvme "NVMe 0" nvme,serial=1,drive=os
 
 # === A fault the kernel cannot survive ======================================
 section "OMG-OS: a kernel panic"
