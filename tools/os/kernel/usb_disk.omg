@@ -18,6 +18,10 @@
 # here. A stick can be pulled out at any moment; then every command fails, and
 # usb_disk_forget waits until nobody is using it before the memory goes.
 #
+# A disk that does not react twice in a row is given up, as if it had been pulled out:
+# whoever wants a file, on any disk, waits for that long. If it reacts to the USB task
+# later, it is a new disk.
+#
 # A card reader is there without a card in it. As long as US_DISK is 0, the USB
 # task asks about once a second whether there is something to read, and nobody
 # else gives it any commands. When the disk says that the card was taken out or
@@ -53,7 +57,9 @@ alloc US_CHANGED       := 216           # there is another card in it, or none
 alloc US_FAILS         := 224           # how often looking for one went wrong
 alloc US_MODEL         := 232           # 32 characters with the NUL
 alloc US_REMOVABLE     := 264           # what is in it can be taken out
-alloc US_SIZE          := 272
+alloc US_SILENT        := 272           # how many transfers in a row it did not react to
+alloc US_LOSSES        := 280           # how often it was given up
+alloc US_SIZE          := 288
 
 # In US_PAGE: a ring of 64 for each endpoint, then these.
 alloc US_RING          := 64
@@ -63,7 +69,10 @@ alloc US_ANSWER        := 2112
 alloc US_CHUNK         := 64            # sectors in one command
 alloc US_SECTORS_MOST  := 1 << 48       # more than that is not true
 alloc US_TRIES         := 3
-alloc US_LIMIT_US      := 15_000_000
+alloc US_LIMIT_US      := 15_000_000    # a disk that sleeps takes some seconds to turn
+alloc US_AGAIN_US      := 5_000_000     # when it has just let that pass
+alloc US_SILENT_MOST   := 2
+alloc US_LOSSES_MOST   := 2
 alloc US_FLUSH_US      := 30_000_000
 alloc US_LOOK_US       := 5_000_000     # for the questions at the start
 alloc US_SOON_US       := 100_000       # between two looks for a card
@@ -142,8 +151,9 @@ proc usb_disk_move(us, inward, buf, nbytes, limit_us) {
         } else {
             xhci_poll(hc)
         }
-        if late != 0 {
+        if late != 0 and __peek64(us + US_PENDING) != 0 {
             __poke64(us + US_PENDING, 0)
+            __poke64(us + US_SILENT, __peek64(us + US_SILENT) + 1)
         }
         hal_irq_restore(flags)
         if __peek64(us + US_PENDING) == 0 {
@@ -297,6 +307,7 @@ proc usb_disk_run(us, inward, nbytes, limit_us) {
         return -1
     }
     __poke64(us + US_BUSY, 0)
+    __poke64(us + US_SILENT, 0)
     if __peek8(a + 12) != 0 {
         return 0
     }
@@ -359,14 +370,26 @@ proc usb_disk_command(us, inward, nbytes, limit_us) {
     return 0
 }
 
+proc usb_disk_changed(us) { return usb_disk_let_go(us, ": the card was taken out or changed") }
+
+# It does not react any more. Everybody who wants a file waits while it is asked, so it
+# is not asked for ever. If it comes to itself it is a new disk, but not again and again.
+proc usb_disk_give_up(us) {
+    if __peek64(us + US_GONE) != 0 or __peek64(us + US_CHANGED) != 0 {
+        return 0
+    }
+    __poke64(us + US_LOSSES, __peek64(us + US_LOSSES) + 1)
+    return usb_disk_let_go(us, ": the disk does not answer any more")
+}
+
 # What it holds is not what it held. Whoever is in the middle of something gets
 # an error, and the USB task looks what is there now.
-proc usb_disk_changed(us) {
+proc usb_disk_let_go(us, why) {
     disk_remove(__peek64(us + US_DISK))
     __poke64(us + US_CHANGED, 1)
     ser_puts("[OMG-OS] WARN: USB port ")
     ser_dec(__peek64(__peek64(us + US_DEV) + UD_ROOT))
-    ser_puts(": the card was taken out or changed")
+    ser_puts(why)
     ser_nl()
     usb_wanted := 1
     sched_wake(CHAN_USB)
@@ -426,13 +449,18 @@ proc usb_disk_rw(us, writing, lba, count, buf) {
             if writing != 0 {
                 __memcpy(data, buf, n * 512)
             }
-            r := usb_disk_command(us, 1 - writing, n * 512, US_LIMIT_US)
+            alloc limit := US_LIMIT_US
+            if __peek64(us + US_SILENT) != 0 { limit := US_AGAIN_US }
+            r := usb_disk_command(us, 1 - writing, n * 512, limit)
             if r != 1 and __peek64(us + US_SENSE) != SENSE_ATTENTION {
                 usb_disk_warn(us, opcode, lba)
             }
             tries -= 1
+            if __peek64(us + US_SILENT) >= US_SILENT_MOST { break }
         }
         if r != 1 {
+            # With tries left, it was silent or could not be made to start over.
+            if tries > 0 { usb_disk_give_up(us) }
             return 0
         }
         if writing == 0 {
@@ -566,7 +594,9 @@ proc usb_disk_look(us) {
         disk_forget(__peek64(us + US_DISK))
         __poke64(us + US_DISK, 0)
         __poke64(us + US_CHANGED, 0)
+        __poke64(us + US_SILENT, 0)
         __poke64(us + US_NEXT, deadline_us(0))
+        if __peek64(us + US_LOSSES) >= US_LOSSES_MOST { __poke64(us + US_NEXT, 0) }
     }
     alloc next := __peek64(us + US_NEXT)
     if next == 0 or deadline_passed(next) == 0 {

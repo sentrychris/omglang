@@ -204,7 +204,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/xhci.omg`](kernel/xhci.omg) | USB controllers (xHCI): starting them, taking them over from the firmware, their rings and ports |
 | [`tools/os/kernel/usb.omg`](kernel/usb.omg) | USB devices: the task `sys/usbd` finds them, also behind hubs, gives them an address, asks what they are, and notices when they are unplugged |
 | [`tools/os/kernel/usb_hid.omg`](kernel/usb_hid.omg) | USB keyboards (boot protocol, key repeat, Caps Lock light) and mice and tablets (from their report descriptors) |
-| [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, and being pulled out |
+| [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, giving up when it is silent, and being pulled out |
 | [`tools/os/kernel/usb_net.omg`](kernel/usb_net.omg) | Network adapters on USB and phones that share their connection: which standard one follows (ECM, NCM or RNDIS), its transfers, news about its cable, and putting right what went wrong |
 | [`tools/os/kernel/usb_rndis.omg`](kernel/usb_rndis.omg) | The messages of RNDIS, which phones want to be set up with |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
