@@ -2,7 +2,7 @@
 # tests/folders/mounted.sh BIN DIR: folders that are mounted, compared with an ordinary disk.
 #
 # tests/folders.sh starts this as root, which mounting needs. BIN has the programs (omg-folder,
-# inmemory, calls, between, sshd, sftp-server, ssh-keygen, mv), DIR is for files. Each line that
+# inmemory, calls, between, neighbours, sshd, sftp-server, ssh-keygen, mv), DIR is for files. Each line that
 # this prints is a check: "ok ..." or "FAILED ...".
 
 set -u
@@ -16,6 +16,8 @@ finish() {
         case "$at" in "$D"/*|/net/127.0.0.1-ft-*) umount -l "$at" ;; esac
     done < /proc/mounts
     kill $PIDS 2> /dev/null
+    # helpers of Samba, which would stay for a while
+    pkill -f -- "--configfile=$D/samba/" 2> /dev/null
     wait $PIDS 2> /dev/null
     rm -rf "$D"
     [ -n "$HAD_NET" ] || rmdir /net 2> /dev/null
@@ -179,6 +181,24 @@ is "when it speaks again all is as before" "inside" "$(until_ 30 eval 'ls "$M" >
 "$F" close "$M" || "$F" close -f "$M"
 echo end > "$D/silent.word"
 
+# --- computers that have folders ------------------------------------------------------------------------
+
+mkfifo "$D/go-on"
+cat > "$D/neighbours.sh" <<'END'
+# in a network of its own: nobody else is asked
+ip link set lo up multicast on || exit 1
+for i in 1 2 3 4; do ip address add 10.9.9.$i/32 dev lo; done
+ip route add 239.0.0.0/8 dev lo src 10.9.9.1 || exit 1
+"$1/neighbours" 5300 < "$2/go-on" > "$2/neighbours.log" 2>&1 &
+exec 3> "$2/go-on"
+for i in $(seq 100); do grep -q ready "$2/neighbours.log" && break; sleep 0.1; done
+OMG_NAMES_PORT=5300 "$1/omg-folder" find 2>&1 | sort
+END
+is "computers that say that they have folders for others" "Other smb://10.9.9.3
+The NAS smb://nas.local
+The\\010NAS sftp://nas.local:2200
+WINPC smb://winpc.local" "$(unshare -n bash "$D/neighbours.sh" "$BIN" "$D" 2>&1 | sed 's/   */ /')"
+
 # --- shared folders, where Samba is ---------------------------------------------------------------
 
 if ! command -v smbd > /dev/null || ! command -v smbpasswd > /dev/null; then
@@ -202,7 +222,8 @@ samba() {
             "log file = $S/$name/log" "disable spoolss = yes" "load printers = no" "$@"
         printf ' %s\n' "[ft]" "path = $D" "read only = no" "force user = root" "[ft-guests]" "path = $D/ft-share" "read only = no" "guest ok = yes" "force user = root"
     } | sed 's/^ \[/[/' > "$S/$name.conf"
-    smbd -s "$S/$name.conf" -F --no-process-group > "$S/$name.out" 2>&1 &
+    # in a group of its own: at its end it ends everybody who is in its group
+    setsid smbd -s "$S/$name.conf" -F --no-process-group > "$S/$name.out" 2>&1 &
     PIDS="$PIDS $!"
     until_ 20 eval "(exec 3<> /dev/tcp/127.0.0.1/$SMB) 2> /dev/null"
 }
@@ -240,6 +261,8 @@ is "a wrong password is asked for three times, and that is all" "1 3" "$(SSH_ASK
 is "a folder that is not shared" "1 127.0.0.1 has no folder ft-other" "$("$F" open "smb://root@127.0.0.1:$SMB/ft-other" > "$D/out" 2>&1; echo "$? $(grep -o "127.0.0.1 has no.*" "$D/out")")"
 G="smb://guest@127.0.0.1:$SMB/ft-guests"
 echo open > "$D/ft-share/for all"
+is "which folders it has" "smb://root@127.0.0.1:$SMB/ft|smb://root@127.0.0.1:$SMB/ft-guests" "$("$F" shares "smb://root@127.0.0.1:$SMB" 2> /dev/null | sort | paste -sd '|')"
+is "a guest may see them too" "2" "$("$F" shares "smb://guest@127.0.0.1:$SMB" 2> /dev/null | grep -c "^smb://guest@")"
 is "as a guest" "/net/127.0.0.1-ft-guests open" "$("$F" open "$G" 2>&1 | xargs) $(cat "/net/127.0.0.1-ft-guests/for all")"
 "$F" close "$G"
 rm "$D/ft-share/for all"

@@ -28,7 +28,7 @@ mkdir -p "$W/bin"
 
 assert_eq "omg --check finds nothing wrong with omg-folder" "" "$("$OMG_NATIVE" --check tools/folders/folder.omg 2>&1)"
 assert_contains "omg-folder builds" "built" "$("$OMG_NATIVE" --build tools/folders/folder.omg "$W/bin/omg-folder" 2>&1)"
-for part in parts damaged inmemory between; do
+for part in parts damaged inmemory between neighbours; do
     assert_contains "$part.omg builds" "built" "$("$OMG_NATIVE" --build "tests/folders/$part.omg" "$W/bin/$part" 2>&1)"
 done
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/folders/calls.omg; } > "$W/calls.omg"
