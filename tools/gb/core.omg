@@ -23,14 +23,6 @@ alloc DMG_PALETTES := [
     0xF8E8C8, 0xD89058, 0x884830, 0x201818,
 ]
 
-# APU pulse duty waveforms (4 duty modes x 8 steps).
-alloc DUTY_TBL := to_bytes([
-    0, 0, 0, 0, 0, 0, 0, 1,
-    1, 0, 0, 0, 0, 0, 0, 1,
-    1, 0, 0, 0, 0, 1, 1, 1,
-    0, 1, 1, 1, 1, 1, 1, 0,
-])
-
 # The bits of a byte from right to left, for tiles that are turned over.
 alloc FLIP_TBL := bytes_repeat(0, 256)
 
@@ -47,9 +39,6 @@ proc init_flip() {
         i += 1
     }
 }
-
-# CH4 noise base divisors indexed by NR43 bits 2..0.
-alloc NOISE_DIV := [8, 16, 32, 48, 64, 80, 96, 112]
 
 # Timer TAC clock select -> sys_div bit index and falling-edge shift (bit + 1).
 alloc TAC_BIT   := [9, 3, 5, 7]
@@ -295,80 +284,111 @@ alloc frame_vblank_hit := false
 # === APU State ===============================================================
 
 alloc apu_power := true
-alloc apu_t := 0            # up to where the sound has been made
-alloc apu_fs_timer := 8192
-alloc apu_fs_step := 0
-alloc apu_sample_acc := 0
-alloc apu_cap_l := 0
-alloc apu_cap_r := 0
+alloc apu_t := 0            # up to where the sound has been worked out
+alloc apu_on_t := 0         # when it was turned on, from which its clocks count
+alloc apu_edge := 0         # the next edge of the divider's bit, in dots
+alloc apu_edge_up := false
+alloc apu_div := 0          # how often that bit has fallen
+alloc apu_skip := 0         # turned on while it was up: 1 before, 2 after the next fall
+alloc apu_div_write := false
+alloc apu_at := 0           # when the sweep or a late start of the noise is due
 
-alloc nr10 := 0x80
-alloc nr11 := 0xBF
-alloc nr12 := 0xF3
-alloc nr13 := 0xFF
-alloc nr14 := 0xBF
-alloc nr21 := 0x3F
-alloc nr22 := 0x00
-alloc nr23 := 0xFF
-alloc nr24 := 0xBF
-alloc nr30 := 0x7F
-alloc nr31 := 0xFF
-alloc nr32 := 0x9F
-alloc nr33 := 0xFF
-alloc nr34 := 0xBF
-alloc nr41 := 0xFF
-alloc nr42 := 0x00
-alloc nr43 := 0x00
-alloc nr44 := 0xBF
-alloc nr50 := 0x77
-alloc nr51 := 0xF3
+# FF10 to FF2F as written, and which bits always read as 1.
+alloc nr := bytes_repeat(0, 32)
+alloc NR_MASK := to_bytes([
+    0x80, 0x3F, 0x00, 0xFF, 0xBF, 0xFF, 0x3F, 0x00, 0xFF, 0xBF,
+    0x7F, 0xFF, 0x9F, 0xFF, 0xBF, 0xFF, 0xFF, 0x00, 0x00, 0xBF,
+    0x00, 0x00, 0x70, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+])
 
-# CH1 (Pulse + Sweep)
-alloc ch1_on := false
-alloc ch1_freq := 0
-alloc ch1_period := 8192
-alloc ch1_timer := 8192
-alloc ch1_duty := 2
-alloc ch1_duty_pos := 0
-alloc ch1_vol := 0
-alloc ch1_env_timer := 0
-alloc ch1_len := 0
-alloc ch1_len_en := false
-alloc ch1_sweep_shadow := 0
-alloc ch1_sweep_timer := 0
-alloc ch1_sweep_en := false
-alloc ch1_sweep_neg_used := false
+alloc ch_on := list_repeat(false, 4)
+alloc ch_freq := list_repeat(0, 4)
+alloc ch_next := list_repeat(0, 4)          # when the next step comes
+alloc ch_last := list_repeat(0, 4)          # when the last one was
+alloc ch_pos := list_repeat(0, 4)           # where in its wave the channel is
+alloc ch_vol := list_repeat(0, 4)
+alloc ch_high := list_repeat(0, 4)          # 1 while a pulse is up
+alloc ch_quiet := list_repeat(false, 4)     # started, but no step yet
+alloc ch_ticked := list_repeat(false, 4)    # a step since the start
+alloc ch_len := list_repeat(0, 4)
+alloc ch_len_on := list_repeat(false, 4)
+alloc env_left := list_repeat(0, 4)         # clocks until the volume moves
+alloc env_up := list_repeat(false, 4)       # it moves with the next fall of the bit
+alloc env_last := list_repeat(false, 4)     # and that will be its last move
+alloc env_done := list_repeat(false, 4)
 
-# CH2 (Pulse)
-alloc ch2_on := false
-alloc ch2_freq := 0
-alloc ch2_period := 8192
-alloc ch2_timer := 8192
-alloc ch2_duty := 0
-alloc ch2_duty_pos := 0
-alloc ch2_vol := 0
-alloc ch2_env_timer := 0
-alloc ch2_len := 0
-alloc ch2_len_en := false
+alloc sweep_pace := 0       # counts up to 7
+alloc sweep_freq := 0
+alloc sweep_add := 0
+alloc sweep_added := 0
+alloc sweep_wait := 0       # ticks of 1 MHz until the next frequency is worked out
+alloc sweep_left := 0       # and how many that takes
+alloc sweep_t := 0          # the tick at which those two were true
+alloc sweep_now := false
+alloc sweep_plain := false
+alloc sweep_hold := 0
 
-# CH3 (Wave)
-alloc ch3_on := false
-alloc ch3_freq := 0
-alloc ch3_period := 4096
-alloc ch3_timer := 4096
-alloc ch3_pos := 0
-alloc ch3_len := 0
-alloc ch3_len_en := false
+alloc wave_byte := 0
+alloc lfsr := 0
+alloc noise_count := 0
+alloc noise_extra := 0
+alloc noise_late := 0
 
-# CH4 (Noise)
-alloc ch4_on := false
-alloc ch4_period := 8
-alloc ch4_timer := 8
-alloc ch4_lfsr := 0x7FFF
-alloc ch4_vol := 0
-alloc ch4_env_timer := 0
-alloc ch4_len := 0
-alloc ch4_len_en := false
+alloc mix_gain := list_repeat(0, 4)
+alloc mix_was := list_repeat(0, 4)
+alloc snd := list_repeat(0, 2048)
+alloc snd_t := 0            # the time of the first sample in `snd`
+alloc snd_acc := 0          # and how far that is into it
+alloc snd_sum := 0
+alloc snd_cap_l := 0
+alloc snd_cap_r := 0
+
+# The pulses' waves, the first step in bit 0, and how many steps are up.
+alloc DUTY := [0x80, 0x81, 0xE1, 0x7E]
+alloc DUTY_ONES := [1, 2, 4, 6]
+alloc WAVE_SHIFT := [4, 0, 1, 2]
+alloc NOISE_DIV := [2, 4, 8, 12, 16, 20, 24, 28]
+alloc NOISE_LATE := [2, 1, 4, 3]
+alloc SWEEP_SPOILT := [7, 7, 5, 7, 3, 3, 5, 7]
+
+# A step at 44100 Hz: a row for each 32nd of a sample at which it can happen, and
+# what each of 16 samples adds, 4096 in all. A sinc cut off at 19.4 kHz under a
+# Kaiser window (beta 5), averaged over each sample. Down by 25 dB at 22 kHz and by
+# 65 dB or more from 24 kHz on.
+alloc STEP := [
+    4, -24, 65, -129, 213, -317, 579, 3233, 679, -346, 223, -131, 63, -22, 3, 3,
+    5, -26, 66, -127, 202, -287, 482, 3225, 783, -373, 231, -131, 61, -20, 2, 3,
+    6, -27, 66, -124, 190, -256, 388, 3212, 889, -399, 237, -130, 58, -18, 1, 3,
+    7, -28, 66, -120, 177, -224, 298, 3188, 997, -422, 242, -128, 55, -15, -1, 4,
+    8, -29, 66, -115, 164, -192, 212, 3158, 1107, -443, 245, -126, 51, -12, -2, 4,
+    9, -29, 65, -110, 149, -159, 131, 3119, 1218, -461, 247, -122, 47, -9, -4, 5,
+    9, -30, 63, -103, 133, -127, 54, 3078, 1330, -476, 246, -117, 42, -5, -6, 5,
+    10, -30, 61, -97, 118, -95, -18, 3026, 1443, -488, 244, -111, 36, -2, -7, 6,
+    10, -30, 59, -90, 101, -63, -86, 2971, 1556, -497, 239, -103, 30, 2, -9, 6,
+    10, -29, 57, -82, 85, -32, -148, 2905, 1669, -502, 232, -95, 24, 6, -11, 7,
+    10, -29, 54, -74, 69, -2, -205, 2836, 1781, -503, 224, -86, 17, 10, -13, 7,
+    10, -28, 50, -66, 52, 27, -257, 2762, 1892, -499, 213, -76, 9, 14, -15, 8,
+    10, -27, 47, -57, 36, 54, -305, 2681, 2001, -492, 200, -64, 2, 18, -16, 8,
+    10, -26, 43, -49, 20, 80, -346, 2597, 2108, -480, 185, -52, -6, 22, -18, 8,
+    10, -24, 39, -40, 4, 105, -383, 2505, 2212, -463, 168, -39, -14, 27, -20, 9,
+    10, -23, 35, -31, -11, 128, -415, 2410, 2314, -441, 149, -25, -23, 31, -21, 9,
+    9, -21, 31, -23, -25, 149, -441, 2314, 2410, -415, 128, -11, -31, 35, -23, 10,
+    9, -20, 27, -14, -39, 168, -463, 2212, 2505, -383, 105, 4, -40, 39, -24, 10,
+    8, -18, 22, -6, -52, 185, -480, 2108, 2597, -346, 80, 20, -49, 43, -26, 10,
+    8, -16, 18, 2, -64, 200, -492, 2001, 2681, -305, 54, 36, -57, 47, -27, 10,
+    8, -15, 14, 9, -76, 213, -499, 1892, 2762, -257, 27, 52, -66, 50, -28, 10,
+    7, -13, 10, 17, -86, 224, -503, 1781, 2836, -205, -2, 69, -74, 54, -29, 10,
+    7, -11, 6, 24, -95, 232, -502, 1669, 2905, -148, -32, 85, -82, 57, -29, 10,
+    6, -9, 2, 30, -103, 239, -497, 1556, 2971, -86, -63, 101, -90, 59, -30, 10,
+    6, -7, -2, 36, -111, 244, -488, 1443, 3026, -18, -95, 118, -97, 61, -30, 10,
+    5, -6, -5, 42, -117, 246, -476, 1330, 3078, 54, -127, 133, -103, 63, -30, 9,
+    5, -4, -9, 47, -122, 247, -461, 1218, 3119, 131, -159, 149, -110, 65, -29, 9,
+    4, -2, -12, 51, -126, 245, -443, 1107, 3158, 212, -192, 164, -115, 66, -29, 8,
+    4, -1, -15, 55, -128, 242, -422, 997, 3188, 298, -224, 177, -120, 66, -28, 7,
+    3, 1, -18, 58, -130, 237, -399, 889, 3212, 388, -256, 190, -124, 66, -27, 6,
+    3, 2, -20, 61, -131, 231, -373, 783, 3225, 482, -287, 202, -127, 66, -26, 5,
+    3, 3, -22, 63, -131, 223, -346, 679, 3233, 579, -317, 213, -129, 65, -24, 4,
+]
 
 # === Initialization Helpers (LUTs, CRC32, Palettes) ==========================
 
@@ -849,6 +869,7 @@ proc timer_reset_div(late) {
         timer_tick_once()
     }
     div_zero := now
+    apu_plan_div()
     tima_t := now
     plan_timer()
     if serial_active { serial_div_reset(d) }
@@ -887,495 +908,844 @@ proc timer_write_tma(val) {
 }
 
 # === APU =====================================================================
+#
+# The sound chip counts in units of 2 MHz, two dots each: `apu_t` is how far it
+# has been worked out, and everything here that is called a time but not a dot is
+# in that unit. Nothing runs along with the processor. `apu_sync` catches up when
+# a register is touched and at the end of a frame.
+#
+# The channels are 0 and 1 for the pulses, 2 for the wave and 3 for the noise. The
+# length, the envelope and the sweep hang on bit 12 of the divider: `apu_div_event`
+# when it falls, `apu_div_rise` when it rises. How they behave when registers are
+# written at odd moments follows SameBoy and the tests of blargg, gambatte and
+# SameSuite.
 
-proc apu_clock_length() {
-    if ch1_len_en and ch1_len > 0 {
-        ch1_len -= 1
-        if ch1_len == 0 {
-            ch1_on := false
-        }
-    }
-    if ch2_len_en and ch2_len > 0 {
-        ch2_len -= 1
-        if ch2_len == 0 {
-            ch2_on := false
-        }
-    }
-    if ch3_len_en and ch3_len > 0 {
-        ch3_len -= 1
-        if ch3_len == 0 {
-            ch3_on := false
-        }
-    }
-    if ch4_len_en and ch4_len > 0 {
-        ch4_len -= 1
-        if ch4_len == 0 {
-            ch4_on := false
-        }
+# Whether the 1 MHz clock is in its second half, and how often it has ticked.
+proc apu_lf() { return ((apu_t ^ apu_on_t) & 1) ^ 1 }
+proc apu_ticks() { return (apu_t - apu_on_t + 1) >> 1 }
+
+# --- What is heard -----------------------------------------------------------
+#
+# A channel tells `mix` when its level changes. Each change is a step in the sound,
+# and STEP holds what such a step looks like at 44100 Hz without the tones that are
+# too high for that rate. `snd` collects the changes, `apu_flush` adds them up.
+# Left and right travel in one number, right 32 bits higher.
+
+proc mix(c, level, t) {
+    if not opt_render_audio { return none }
+    alloc v := level * mix_gain[c]
+    alloc d := v - mix_was[c]
+    if d == 0 { return none }
+    mix_was[c] := v
+    alloc p := snd_acc + (t - snd_t) * 88200
+    alloc i := p >> 22
+    alloc s := ((p >> 17) & 31) << 4
+    alloc k := 0
+    loop k < 16 {
+        snd[(i + k) & 2047] += d * STEP[s + k]
+        k += 1
     }
 }
 
-proc apu_calc_sweep() {
-    alloc shift := nr10 & 7
-    alloc delta := ch1_sweep_shadow >> shift
-    if (nr10 & 8) != 0 {
-        ch1_sweep_neg_used := true
-        return ch1_sweep_shadow - delta
+# The level of a channel, from -60 to 60: 8 for each step of its volume. A channel
+# that is off still has the level of a zero while its converter is on.
+proc apu_level(c) {
+    if c < 2 {
+        if (nr[c * 5 + 2] & 0xF8) == 0 { return 0 }
+        if not ch_on[c] or ch_quiet[c] { return -60 }
+        # Too high to be heard: only its average is left.
+        if ch_freq[c] > 2041 { return ch_vol[c] * DUTY_ONES[nr[c * 5 + 1] >> 6] - 60 }
+        return ch_vol[c] * (ch_high[c] << 3) - 60
     }
-    return ch1_sweep_shadow + delta
+    if c == 2 {
+        if (nr[10] & 0x80) == 0 { return 0 }
+        if not ch_on[2] { return -60 }
+        if ch_freq[2] > 2044 { return wave_mean() - 60 }
+        return (wave_nibble() << 3) - 60
+    }
+    if (nr[17] & 0xF8) == 0 { return 0 }
+    if not ch_on[3] { return -60 }
+    return ch_vol[3] * ((lfsr & 1) << 3) - 60
 }
 
-proc apu_clock_sweep() {
-    ch1_sweep_timer -= 1
-    if ch1_sweep_timer > 0 {
+proc apu_show(c) { mix(c, apu_level(c), apu_t) }
+
+proc apu_gains() {
+    alloc l := ((nr[20] >> 4) & 7) + 1
+    alloc r := (nr[20] & 7) + 1
+    alloc c := 0
+    loop c < 4 {
+        mix_gain[c] := l * ((nr[21] >> (4 + c)) & 1) + ((r * ((nr[21] >> c) & 1)) << 32)
+        apu_show(c)
+        c += 1
+    }
+}
+
+# Makes the samples up to now.
+proc apu_flush() {
+    alloc p := snd_acc + (apu_t - snd_t) * 88200
+    alloc n := p >> 22
+    snd_t := apu_t
+    snd_acc := p & 0x3FFFFF
+    if not opt_render_audio { return none }
+    if n > 2032 { n := 2032 }
+    alloc i := 0
+    loop i < n {
+        snd_sum -= snd[i]
+        snd[i] := 0
+        alloc l := ((snd_sum & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+        alloc r := (snd_sum - l) >> 32
+        # The capacitor behind the amplifier takes out what does not move.
+        l := ((l * 3) >> 10) - (snd_cap_l >> 8)
+        r := ((r * 3) >> 10) - (snd_cap_r >> 8)
+        snd_cap_l += l
+        snd_cap_r += r
+        if l > 32767 { l := 32767 } else if l < -32768 { l := -32768 }
+        if r > 32767 { r := 32767 } else if r < -32768 { r := -32768 }
+        audio_buf[(i << 1) & 4095] := l
+        audio_buf[((i << 1) + 1) & 4095] := r
+        i += 1
+    }
+    audio_len := n << 1
+    # What the last steps still have to say.
+    i := 0
+    loop i < 16 {
+        alloc v := snd[(n + i) & 2047]
+        snd[(n + i) & 2047] := 0
+        snd[i] := v
+        i += 1
+    }
+}
+
+# --- The channels ------------------------------------------------------------
+
+proc pulse_run(c, to) {
+    alloc step := (2048 - ch_freq[c]) << 1
+    alloc at := ch_next[c]
+    alloc pos := ch_pos[c]
+    alloc bits := int(DUTY[nr[c * 5 + 1] >> 6])
+    if ch_vol[c] == 0 or step < 14 or not opt_render_audio {
+        alloc n := (to - at) // step
+        pos := (pos + n + 1) & 7
+        at += (n + 1) * step
+        ch_high[c] := (bits >> pos) & 1
+        ch_quiet[c] := false
+        mix(c, apu_level(c), to)
+    } else {
+        ch_quiet[c] := false
+        alloc loud := ch_vol[c] << 3
+        loop at <= to {
+            pos := (pos + 1) & 7
+            mix(c, ((bits >> pos) & 1) * loud - 60, at)
+            at += step
+        }
+        ch_high[c] := (bits >> pos) & 1
+    }
+    ch_pos[c] := pos
+    ch_last[c] := at - step
+    ch_next[c] := at
+    ch_ticked[c] := true
+}
+
+proc wave_nibble() {
+    alloc sh := int(WAVE_SHIFT[(nr[12] >> 5) & 3])
+    if (ch_pos[2] & 1) == 0 { return (wave_byte >> 4) >> sh }
+    return (wave_byte & 15) >> sh
+}
+
+proc wave_mean() {
+    alloc sh := int(WAVE_SHIFT[(nr[12] >> 5) & 3])
+    alloc sum := 0
+    alloc i := 0
+    loop i < 16 {
+        sum += ((wave_ram[i] >> 4) >> sh) + ((wave_ram[i] & 15) >> sh)
+        i += 1
+    }
+    return sum >> 2
+}
+
+proc wave_run(to) {
+    alloc step := 2048 - ch_freq[2]
+    alloc at := ch_next[2]
+    alloc sh := int(WAVE_SHIFT[(nr[12] >> 5) & 3])
+    if sh == 4 or step < 4 or not opt_render_audio {
+        alloc n := (to - at) // step
+        ch_pos[2] := (ch_pos[2] + n + 1) & 31
+        at += (n + 1) * step
+        wave_byte := wave_ram[ch_pos[2] >> 1]
+        mix(2, apu_level(2), to)
+    } else {
+        alloc pos := ch_pos[2]
+        loop at <= to {
+            pos := (pos + 1) & 31
+            wave_byte := wave_ram[pos >> 1]
+            alloc v := wave_byte & 15
+            if (pos & 1) == 0 { v := wave_byte >> 4 }
+            mix(2, ((v >> sh) << 3) - 60, at)
+            at += step
+        }
+        ch_pos[2] := pos
+    }
+    ch_last[2] := at - step
+    ch_next[2] := at
+}
+
+# The shift register, upside down: it starts with zeros.
+proc noise_step(narrow) {
+    alloc b := (lfsr ^ (lfsr >> 1) ^ 1) & 1
+    lfsr := (lfsr >> 1) | (b << 14)
+    if narrow { lfsr := (lfsr & 0x7FBF) | (b << 6) }
+}
+
+# A counter runs at the rate of the low bits of NR43. The register moves when the
+# bit that the high ones choose goes up.
+proc noise_run(to) {
+    alloc at := ch_next[3]
+    alloc step := int(NOISE_DIV[nr[18] & 7])
+    alloc sh := nr[18] >> 4
+    if not ch_on[3] or sh > 13 {
+        alloc n := (to - at) // step
+        noise_count := (noise_count + n + 1) & 0x3FFF
+        at += n * step + step + noise_extra
+    } else {
+        alloc mask := (2 << sh) - 1
+        alloc narrow := (nr[18] & 8) != 0
+        alloc loud := ch_vol[3] << 3
+        alloc count := noise_count
+        if noise_extra != 0 {
+            count += 1
+            if (count & mask) == (1 << sh) {
+                noise_step(narrow)
+                mix(3, (lfsr & 1) * loud - 60, at)
+            }
+            at += step + noise_extra
+        }
+        loop at <= to {
+            alloc k := ((1 << sh) - count - 1) & mask
+            alloc t := at + k * step
+            if t > to {
+                k := (to - at) // step
+                count += k + 1
+                at += (k + 1) * step
+                break
+            }
+            count += k + 1
+            noise_step(narrow)
+            mix(3, (lfsr & 1) * loud - 60, t)
+            at := t + step
+        }
+        noise_count := count & 0x3FFF
+    }
+    noise_extra := 0
+    ch_last[3] := at - step
+    ch_next[3] := at
+}
+
+proc channel_off(c) {
+    ch_on[c] := false
+    apu_show(c)
+}
+
+# --- The sweep of the first pulse --------------------------------------------
+#
+# After each step of the sweep the next frequency is worked out bit by bit, a tick
+# of the 1 MHz clock for each place of the shift, and checked only then.
+
+proc sweep_done() {
+    if apu_t >= sweep_hold { sweep_freq := ch_freq[0] }
+    if (nr[0] & 8) != 0 {
+        sweep_add ^= 0x7FF
+    } else if sweep_freq + sweep_add > 0x7FF {
+        channel_off(0)
+    }
+    sweep_added := sweep_add
+}
+
+proc sweep_catch_up() {
+    alloc n := apu_ticks() - sweep_t
+    sweep_t += n
+    if sweep_wait > n {
+        sweep_wait -= n
+        n := 0
+    } else {
+        if sweep_wait != 0 and sweep_left == 0 and sweep_now { sweep_done() }
+        sweep_now := false
+        n -= sweep_wait
+        sweep_wait := 0
+    }
+    if sweep_left != 0 and ((nr[0] & 7) != 0 or sweep_plain) {
+        if sweep_left > n {
+            sweep_left -= n
+        } else {
+            sweep_left := 0
+            sweep_done()
+        }
+    }
+    apu_plan()
+}
+
+proc sweep_tick() {
+    if (nr[0] & 0x70) == 0 or sweep_pace != 7 { return none }
+    if (nr[0] & 7) != 0 {
+        ch_freq[0] := (sweep_add + sweep_freq + ((nr[0] >> 3) & 1)) & 0x7FF
+    }
+    if apu_t >= sweep_hold { sweep_add := ch_freq[0] >> (nr[0] & 7) }
+    sweep_left := nr[0] & 7
+    sweep_wait := 1 + apu_lf()
+    if ds == 0 and apu_div_write { sweep_wait := 1 }
+    sweep_t := apu_ticks()
+    sweep_plain := (nr[0] & 7) == 0
+    sweep_pace := ((nr[0] >> 4) & 7) ^ 7
+    if sweep_left == 0 { sweep_now := true }
+    apu_plan()
+}
+
+# When something of the sweep or a late start of the noise is due.
+proc apu_plan() {
+    apu_at := NEVER
+    if sweep_wait != 0 or (sweep_left != 0 and ((nr[0] & 7) != 0 or sweep_plain)) {
+        alloc n := sweep_wait
+        if (nr[0] & 7) != 0 or sweep_plain { n += sweep_left }
+        apu_at := apu_on_t + ((sweep_t + n) << 1) - 1
+    }
+    if noise_late < apu_at { apu_at := noise_late }
+}
+
+# --- Length and envelope -----------------------------------------------------
+
+proc env_clock(c, v) {
+    if env_up[c] == v { return none }
+    env_up[c] := v
+    if v {
+        alloc r := nr[c * 5 + 2]
+        env_last[c] := ((r & 8) != 0 and ch_vol[c] == 15) or ((r & 8) == 0 and ch_vol[c] == 0)
+    } else if env_last[c] {
+        env_done[c] := true
+    }
+}
+
+proc env_tick(c) {
+    env_clock(c, false)
+    alloc r := nr[c * 5 + 2]
+    if env_done[c] or (r & 7) == 0 { return none }
+    if (r & 8) != 0 { ch_vol[c] := (ch_vol[c] + 1) & 15 } else { ch_vol[c] := (ch_vol[c] - 1) & 15 }
+    if ch_on[c] {
+        if c < 2 { pulse_look(c) }
+        apu_show(c)
+    }
+}
+
+# A pulse shows a new duty when its volume changes, and else with its next step.
+proc pulse_look(c) {
+    ch_high[c] := (DUTY[nr[c * 5 + 1] >> 6] >> ch_pos[c]) & 1
+}
+
+proc apu_div_event() {
+    if not apu_power { return none }
+    if apu_skip == 1 {
+        apu_skip := 2
         return none
     }
-    alloc pace := (nr10 >> 4) & 7
-    if pace == 0 {
-        ch1_sweep_timer := 8
-    } else {
-        ch1_sweep_timer := pace
+    if apu_skip == 2 { apu_skip := 0 } else { apu_div += 1 }
+    alloc c := 0
+    loop c < 4 {
+        if c != 2 {
+            if (apu_div & 7) == 7 and not env_up[c] { env_left[c] := (env_left[c] - 1) & 7 }
+            if env_up[c] { env_tick(c) }
+        }
+        if (apu_div & 1) != 0 and ch_len_on[c] and ch_len[c] != 0 {
+            ch_len[c] -= 1
+            if ch_len[c] == 0 { channel_off(c) }
+        }
+        c += 1
     }
-    if ch1_sweep_en and pace != 0 {
-        alloc nf := apu_calc_sweep()
-        if nf > 2047 {
-            ch1_on := false
-        } else if (nr10 & 7) != 0 {
-            ch1_sweep_shadow := nf
-            ch1_freq := nf
-            ch1_period := (2048 - nf) * 4
-            if apu_calc_sweep() > 2047 {
-                ch1_on := false
+    if (apu_div & 3) == 3 {
+        sweep_pace := (sweep_pace + 1) & 7
+        sweep_tick()
+    }
+}
+
+proc apu_div_rise() {
+    if not apu_power { return none }
+    alloc c := 0
+    loop c < 4 {
+        if c != 2 and ch_on[c] and env_left[c] == 0 {
+            env_left[c] := nr[c * 5 + 2] & 7
+            env_clock(c, env_left[c] != 0)
+        }
+        c += 1
+    }
+}
+
+# --- Time --------------------------------------------------------------------
+
+proc apu_run(to) {
+    if not apu_power {
+        if to > apu_t { apu_t := to }
+        return none
+    }
+    loop apu_t < to {
+        alloc end := to
+        if apu_at < end { end := apu_at }
+        if ch_on[0] and ch_next[0] <= end { pulse_run(0, end) }
+        if ch_on[1] and ch_next[1] <= end { pulse_run(1, end) }
+        if ch_on[2] and ch_next[2] <= end { wave_run(end) }
+        # On a DMG the noise runs on while it is off.
+        if ch_next[3] <= end and (ch_on[3] or not is_gbc) { noise_run(end) }
+        apu_t := end
+        if apu_at <= end {
+            if noise_late <= end {
+                noise_late := NEVER
+                noise_start()
+                length_control(3, nr[19] | 0x80, 64)
             }
+            sweep_catch_up()
         }
     }
 }
 
-proc apu_clock_envelope() {
-    alloc p1 := nr12 & 7
-    if ch1_on and p1 != 0 {
-        ch1_env_timer -= 1
-        if ch1_env_timer <= 0 {
-            ch1_env_timer := p1
-            if (nr12 & 8) != 0 {
-                if ch1_vol < 15 { ch1_vol += 1 }
-            } else {
-                if ch1_vol > 0 { ch1_vol -= 1 }
-            }
-        }
-    }
-    alloc p2 := nr22 & 7
-    if ch2_on and p2 != 0 {
-        ch2_env_timer -= 1
-        if ch2_env_timer <= 0 {
-            ch2_env_timer := p2
-            if (nr22 & 8) != 0 {
-                if ch2_vol < 15 { ch2_vol += 1 }
-            } else {
-                if ch2_vol > 0 { ch2_vol -= 1 }
-            }
-        }
-    }
-    alloc p4 := nr42 & 7
-    if ch4_on and p4 != 0 {
-        ch4_env_timer -= 1
-        if ch4_env_timer <= 0 {
-            ch4_env_timer := p4
-            if (nr42 & 8) != 0 {
-                if ch4_vol < 15 { ch4_vol += 1 }
-            } else {
-                if ch4_vol > 0 { ch4_vol -= 1 }
-            }
-        }
-    }
-}
-
-proc apu_emit_sample() {
-    alloc in_l := 0
-    alloc in_r := 0
-
-    if apu_power {
-        alloc s1 := 0
-        if ch1_on {
-            alloc amp1 := 0
-            if DUTY_TBL[(ch1_duty << 3) | ch1_duty_pos] != 0 {
-                amp1 := ch1_vol
-            }
-            s1 := (amp1 << 1) - 15
-        }
-        alloc s2 := 0
-        if ch2_on {
-            alloc amp2 := 0
-            if DUTY_TBL[(ch2_duty << 3) | ch2_duty_pos] != 0 {
-                amp2 := ch2_vol
-            }
-            s2 := (amp2 << 1) - 15
-        }
-        alloc s3 := 0
-        if ch3_on {
-            alloc lvl := (nr32 >> 5) & 3
-            alloc amp3 := 0
-            if lvl != 0 {
-                alloc wb := wave_ram[ch3_pos >> 1]
-                alloc nib := wb & 0x0F
-                if (ch3_pos & 1) == 0 {
-                    nib := (wb >> 4) & 0x0F
-                }
-                if lvl == 1 { amp3 := nib }
-                else if lvl == 2 { amp3 := nib >> 1 }
-                else { amp3 := nib >> 2 }
-            }
-            s3 := (amp3 << 1) - 15
-        }
-        alloc s4 := 0
-        if ch4_on {
-            alloc amp4 := 0
-            if (ch4_lfsr & 1) == 0 {
-                amp4 := ch4_vol
-            }
-            s4 := (amp4 << 1) - 15
-        }
-
-        alloc ml := 0
-        alloc mr := 0
-        if (nr51 & 0x10) != 0 { ml += s1 }
-        if (nr51 & 0x20) != 0 { ml += s2 }
-        if (nr51 & 0x40) != 0 { ml += s3 }
-        if (nr51 & 0x80) != 0 { ml += s4 }
-        if (nr51 & 0x01) != 0 { mr += s1 }
-        if (nr51 & 0x02) != 0 { mr += s2 }
-        if (nr51 & 0x04) != 0 { mr += s3 }
-        if (nr51 & 0x08) != 0 { mr += s4 }
-
-        alloc vl := ((nr50 >> 4) & 7) + 1
-        alloc vr := (nr50 & 7) + 1
-        in_l := ml * vl * 48
-        in_r := mr * vr * 48
-    }
-
-    # First-order integer DC-blocking high-pass filter (~13.7 Hz cutoff).
-    alloc out_l := in_l - (apu_cap_l >> 9)
-    apu_cap_l += out_l
-    alloc out_r := in_r - (apu_cap_r >> 9)
-    apu_cap_r += out_r
-
-    if out_l > 32767 { out_l := 32767 }
-    else if out_l < -32768 { out_l := -32768 }
-    if out_r > 32767 { out_r := 32767 }
-    else if out_r < -32768 { out_r := -32768 }
-
-    if audio_len < 4094 {
-        audio_buf[audio_len] := out_l
-        audio_buf[audio_len + 1] := out_r
-        audio_len += 2
-    }
-}
-
-# The 512 Hz clock of the lengths, the sweep and the envelopes.
-proc apu_fs_clock() {
-    alloc step := apu_fs_step
-    if (step & 1) == 0 {
-        apu_clock_length()
-    }
-    if step == 2 or step == 6 {
-        apu_clock_sweep()
-    }
-    if step == 7 {
-        apu_clock_envelope()
-    }
-    apu_fs_step := (step + 1) & 7
-}
-
-# That clock is the falling edge of bit 12 of the divider (bit 13 in double
-# speed), so a write to DIV moves it.
-proc apu_write_div(d) {
-    apu_sync()
-    if apu_power and ((d >> (12 + ds)) & 1) != 0 {
-        apu_fs_clock()
-    }
-    apu_fs_timer := 8192
+# Finds the next edge of the divider's bit. The chip sees it in the machine cycle
+# in which the divider counts.
+proc apu_plan_div() {
+    alloc n := ((now - div_zero) >> 12) + 1
+    apu_edge := div_zero + (n << 12)
+    apu_edge_up := (n & 1) != 0
 }
 
 proc apu_sync() {
-    alloc rem := now - apu_t
-    if rem <= 0 {
-        return none
+    loop apu_edge <= now {
+        apu_run((apu_edge >> 1) - (2 >> ds))
+        if apu_edge_up { apu_div_rise() } else { apu_div_event() }
+        apu_edge_up := not apu_edge_up
+        apu_edge += 4096
+        # Nobody has asked for the sound for a while.
+        if apu_t - snd_t > 80000 { apu_flush() }
     }
-    apu_t := now
+    apu_run(now >> 1)
+}
 
-    if not opt_render_audio {
-        if apu_power {
-            apu_fs_timer -= rem
-            loop apu_fs_timer <= 0 {
-                apu_fs_timer += 8192
-                apu_fs_clock()
-            }
-        }
-        apu_sample_acc := (apu_sample_acc + rem * 44100) % 4194304
-        return none
-    }
-
-    loop rem > 0 {
-        alloc need := ((4194304 - apu_sample_acc) + 44099) // 44100
-        alloc chunk := rem
-        if need < chunk {
-            chunk := need
-        }
-        if chunk <= 0 {
-            chunk := 1
-        }
-
-        if apu_power {
-            if ch1_on {
-                ch1_timer -= chunk
-                if ch1_timer <= 0 {
-                    alloc st1 := ((-ch1_timer) // ch1_period) + 1
-                    ch1_timer += st1 * ch1_period
-                    ch1_duty_pos := (ch1_duty_pos + st1) & 7
-                }
-            }
-            if ch2_on {
-                ch2_timer -= chunk
-                if ch2_timer <= 0 {
-                    alloc st2 := ((-ch2_timer) // ch2_period) + 1
-                    ch2_timer += st2 * ch2_period
-                    ch2_duty_pos := (ch2_duty_pos + st2) & 7
-                }
-            }
-            if ch3_on {
-                ch3_timer -= chunk
-                if ch3_timer <= 0 {
-                    alloc st3 := ((-ch3_timer) // ch3_period) + 1
-                    ch3_timer += st3 * ch3_period
-                    ch3_pos := (ch3_pos + st3) & 31
-                }
-            }
-            if ch4_on and ((nr43 >> 4) & 0x0F) < 14 {
-                ch4_timer -= chunk
-                alloc w7 := (nr43 & 8) != 0
-                loop ch4_timer <= 0 {
-                    ch4_timer += ch4_period
-                    alloc xb := (ch4_lfsr ^ (ch4_lfsr >> 1)) & 1
-                    ch4_lfsr := (ch4_lfsr >> 1) | (xb << 14)
-                    if w7 {
-                        ch4_lfsr := (ch4_lfsr & 0x7FBF) | (xb << 6)
-                    }
-                }
-            }
-
-            apu_fs_timer -= chunk
-            loop apu_fs_timer <= 0 {
-                apu_fs_timer += 8192
-                apu_fs_clock()
-            }
-        }
-
-        apu_sample_acc += chunk * 44100
-        if apu_sample_acc >= 4194304 {
-            apu_sample_acc -= 4194304
-            apu_emit_sample()
-        }
-        rem -= chunk
+# DIV goes to 0: the bit falls if it was up.
+proc apu_write_div(d) {
+    apu_sync()
+    if ((d >> (12 + ds)) & 1) != 0 {
+        apu_div_write := true
+        apu_div_event()
+        apu_div_write := false
     }
 }
+
+# --- Registers ---------------------------------------------------------------
 
 proc apu_read(addr) {
     apu_sync()
     if addr >= 0xFF30 {
+        if ch_on[2] {
+            # While the wave plays, the memory gives the byte that is being played, on
+            # a DMG only in the moment when it is fetched.
+            if not is_gbc and ch_last[2] != apu_t { return 0xFF }
+            return wave_ram[ch_pos[2] >> 1]
+        }
         return wave_ram[addr - 0xFF30]
     }
-    if addr == 0xFF10 { return nr10 | 0x80 }
-    if addr == 0xFF11 { return nr11 | 0x3F }
-    if addr == 0xFF12 { return nr12 }
-    if addr == 0xFF14 { return nr14 | 0xBF }
-    if addr == 0xFF16 { return nr21 | 0x3F }
-    if addr == 0xFF17 { return nr22 }
-    if addr == 0xFF19 { return nr24 | 0xBF }
-    if addr == 0xFF1A { return nr30 | 0x7F }
-    if addr == 0xFF1C { return nr32 | 0x9F }
-    if addr == 0xFF1E { return nr34 | 0xBF }
-    if addr == 0xFF21 { return nr42 }
-    if addr == 0xFF22 { return nr43 }
-    if addr == 0xFF23 { return nr44 | 0xBF }
-    if addr == 0xFF24 { return nr50 }
-    if addr == 0xFF25 { return nr51 }
     if addr == 0xFF26 {
-        alloc st := 0x70
-        if apu_power { st |= 0x80 }
-        if ch1_on { st |= 0x01 }
-        if ch2_on { st |= 0x02 }
-        if ch3_on { st |= 0x04 }
-        if ch4_on { st |= 0x08 }
-        return st
+        alloc v := 0x70
+        if apu_power { v |= 0x80 }
+        alloc c := 0
+        loop c < 4 {
+            if ch_on[c] { v |= 1 << c }
+            c += 1
+        }
+        return v
     }
-    return 0xFF
+    return nr[addr - 0xFF10] | NR_MASK[addr - 0xFF10]
+}
+
+# FF76 and FF77: what the four channels put out just now.
+proc apu_read_pcm(second) {
+    apu_sync()
+    if not second { return pulse_out(0) | (pulse_out(1) << 4) }
+    alloc v := 0
+    if ch_on[2] { v := wave_nibble() }
+    if ch_on[3] { v |= ((lfsr & 1) * ch_vol[3]) << 4 }
+    return v
+}
+
+proc pulse_out(c) {
+    if not ch_on[c] or ch_quiet[c] { return 0 }
+    return ch_high[c] * ch_vol[c]
+}
+
+# Length turned on in the half of its clock where the next tick is far away ticks
+# at once.
+proc length_control(c, val, full) {
+    if (val & 0x40) != 0 and not ch_len_on[c] and (apu_div & 1) != 0 and ch_len[c] != 0 {
+        ch_len[c] -= 1
+        if ch_len[c] == 0 {
+            if (val & 0x80) != 0 { ch_len[c] := full - 1 } else { channel_off(c) }
+        }
+    }
+    ch_len_on[c] := (val & 0x40) != 0
+}
+
+# Writing the envelope's register while a sound plays moves its volume. Some games
+# make their volume this way.
+proc env_write(c, val, old) {
+    if env_up[c] { env_left[c] := val & 7 }
+    alloc tick := (val & 7) != 0 and (old & 7) == 0 and not env_done[c]
+    if (val & 15) == 8 and (old & 15) == 8 and not env_done[c] { tick := true }
+    alloc v := ch_vol[c]
+    if ((val ^ old) & 8) != 0 {
+        if (val & 8) != 0 {
+            if (old & 7) == 0 and not env_done[c] { v ^= 15 } else { v := (14 - v) & 15 }
+            tick := false
+        } else {
+            v := (16 - v) & 15
+        }
+    }
+    if tick {
+        if (val & 8) != 0 { v := (v + 1) & 15 } else { v := (v - 1) & 15 }
+    } else if (val & 7) == 0 and env_up[c] {
+        env_clock(c, false)
+    }
+    ch_vol[c] := v
+}
+
+# NR12, NR22 and NR42.
+proc write_envelope(c, val) {
+    alloc r := c * 5 + 2
+    alloc old := nr[r]
+    if (val & 0xF8) == 0 {
+        nr[r] := val
+        channel_off(c)
+        return none
+    }
+    if ch_on[c] {
+        env_write(c, 0xFF, old)
+        env_write(c, val, 0xFF)
+        if c < 2 { pulse_look(c) }
+    }
+    nr[r] := val
+    apu_show(c)
+}
+
+proc pulse_control(c, val) {
+    alloc r := c * 5 + 4
+    alloc was := ch_on[c]
+    if (val & 0x80) == 0 and was and (nr[r] & 7) == 7 and (val & 7) != 7 {
+        # A step that has just begun with the old period begins again.
+        alloc left := ch_next[c] - apu_t - 1
+        if (left & 1) != 0 and ch_ticked[c] and (left >> 1) == 2047 - ch_freq[c] {
+            ch_pos[c] := (ch_pos[c] - 1) & 7
+        }
+    }
+    ch_freq[c] := (ch_freq[c] & 0xFF) | ((val & 7) << 8)
+    if ch_last[c] == apu_t { ch_next[c] := apu_t + ((2048 - ch_freq[c]) << 1) }
+    if (val & 0x80) != 0 {
+        env_done[c] := false
+        env_up[c] := false
+        ch_ticked[c] := false
+        alloc delay := 5
+        if was { delay := 3 }
+        ch_next[c] := apu_t + ((2048 - ch_freq[c]) << 1) + delay - apu_lf()
+        ch_vol[c] := nr[r - 2] >> 4
+        env_left[c] := nr[r - 2] & 7
+        if was {
+            pulse_look(c)
+        } else if (nr[r - 2] & 0xF8) != 0 {
+            ch_on[c] := true
+            ch_quiet[c] := true
+        }
+        apu_show(c)
+        if ch_len[c] == 0 {
+            ch_len[c] := 64
+            ch_len_on[c] := false
+        }
+        if c == 0 { sweep_start(was) }
+    }
+    length_control(c, val, 64)
+}
+
+proc sweep_start(was) {
+    sweep_now := false
+    sweep_freq := 0
+    sweep_added := 0
+    sweep_add := 0
+    if (nr[0] & 7) != 0 {
+        # With a shift the next frequency is checked at the start too.
+        sweep_left := nr[0] & 7
+        sweep_wait := 2
+        if (apu_lf() ^ ds) == 0 { sweep_wait := 3 }
+        if not was { sweep_wait += 1 }
+        sweep_plain := false
+        sweep_t := apu_ticks()
+        sweep_add := ch_freq[0] >> (nr[0] & 7)
+    }
+    sweep_hold := apu_t + 2 - apu_lf()
+    if is_gbc { sweep_hold += 2 }
+    sweep_pace := ((nr[0] >> 4) & 7) ^ 7
+    apu_plan()
+}
+
+proc wave_control(val) {
+    ch_freq[2] := (ch_freq[2] & 0xFF) | ((val & 7) << 8)
+    if (val & 0x80) != 0 {
+        if ch_on[2] and ch_next[2] == apu_t + 1 {
+            if not is_gbc {
+                # On a DMG a start in the moment of a fetch spoils the memory.
+                alloc i := ((ch_pos[2] + 1) >> 1) & 15
+                if i < 4 {
+                    wave_ram[0] := wave_ram[i]
+                } else {
+                    bytes_copy(wave_ram, i & 12, wave_ram, 0, 4)
+                }
+            }
+            wave_byte := wave_ram[0]
+        }
+        ch_pos[2] := 0
+        if (nr[10] & 0x80) != 0 { ch_on[2] := true }
+        apu_show(2)
+        ch_next[2] := apu_t + (2048 - ch_freq[2]) + 3
+        if ch_len[2] == 0 {
+            ch_len[2] := 256
+            ch_len_on[2] := false
+        }
+    }
+    length_control(2, val, 256)
+}
+
+# NR43. The counter is seen while its bits are changing, so that some of them read
+# as set, and the register may move an extra time.
+proc noise_write(val) {
+    alloc n := noise_count
+    if (n & 0x0008) != 0 { n |= 0x000E }
+    if (n & 0x0080) != 0 { n |= 0x00FF }
+    if (n & 0x0100) != 0 { n |= 0x0001 }
+    if (n & 0x0200) != 0 { n |= 0x0002 }
+    if (n & 0x0400) != 0 { n |= 0x0004 }
+    if (n & 0x0800) != 0 {
+        if (nr[18] & 8) != 0 { n |= 0x0400 }
+        n |= 0x0008
+    }
+    if (n & 0x1000) != 0 { n |= 0x0010 }
+    if (n & 0x2000) != 0 { n |= 0x0020 }
+    nr[18] := val
+    if ch_last[3] == apu_t {
+        ch_next[3] := apu_t + NOISE_DIV[val & 7]
+        if (val & 7) != 0 { ch_next[3] += NOISE_LATE[(apu_t - apu_on_t) & 3] }
+        noise_extra := 0
+    }
+    if ((n >> (val >> 4)) & 1) != 0 {
+        noise_step(true)
+        if ch_on[3] { apu_show(3) }
+    }
+}
+
+proc noise_start() {
+    alloc r := nr[18] & 7
+    alloc at := (apu_t - apu_on_t) & 3
+    alloc wait := NOISE_DIV[r] + 4
+    noise_extra := 0
+    if r == 0 {
+        wait += apu_lf() - 1 + ds
+    } else {
+        wait += NOISE_LATE[at]
+        if ((at + 1) & 3) < 2 {
+            if r == 1 {
+                wait -= 2
+                noise_extra := 2
+            } else {
+                wait -= 4
+            }
+        }
+    }
+    if ds == 0 {
+        wait -= 2
+    } else if (nr[18] & 0xF0) == 0 and r != 0 {
+        wait -= 1
+    } else if (nr[18] & 0xF0) != 0 and r == 0 {
+        wait += 1
+    }
+    ch_next[3] := apu_t + wait
+    ch_last[3] := -1
+    ch_vol[3] := nr[17] >> 4
+    lfsr := 0
+    env_left[3] := nr[17] & 7
+    if (nr[17] & 0xF8) != 0 { ch_on[3] := true }
+    apu_show(3)
+    if ch_len[3] == 0 {
+        ch_len[3] := 64
+        ch_len_on[3] := false
+    }
+}
+
+proc noise_control(val) {
+    if (val & 0x80) != 0 {
+        env_done[3] := false
+        env_up[3] := false
+        if not is_gbc and ((apu_t - apu_on_t) & 3) != 0 {
+            noise_late := apu_t + 6
+            apu_plan()
+        } else {
+            noise_start()
+        }
+    }
+    length_control(3, val, 64)
+}
+
+proc apu_switch(on) {
+    if on == apu_power { return none }
+    apu_power := on
+    alloc c := 0
+    loop c < 4 {
+        ch_on[c] := false
+        ch_freq[c] := 0
+        ch_pos[c] := 0
+        ch_vol[c] := 0
+        ch_next[c] := NEVER
+        ch_last[c] := -1
+        ch_quiet[c] := false
+        ch_high[c] := 0
+        ch_ticked[c] := false
+        ch_len_on[c] := false
+        # On a DMG the lengths outlive this, and can be written while the rest is off.
+        if is_gbc { ch_len[c] := 0 }
+        env_left[c] := 0
+        env_up[c] := false
+        env_last[c] := false
+        env_done[c] := false
+        c += 1
+    }
+    c := 0
+    loop c < 32 {
+        nr[c] := 0
+        c += 1
+    }
+    apu_gains()
+    wave_byte := 0
+    lfsr := 0
+    noise_count := 0
+    noise_extra := 0
+    noise_late := NEVER
+    sweep_freq := 0
+    sweep_add := 0
+    sweep_added := 0
+    sweep_left := 0
+    sweep_wait := 0
+    sweep_pace := 0
+    sweep_now := false
+    sweep_plain := false
+    sweep_hold := 0
+    apu_at := NEVER
+    apu_div := 0
+    apu_skip := 0
+    if on {
+        apu_on_t := apu_t
+        ch_next[3] := apu_t + 2
+        # Turned on while the divider's bit is up, its next fall does not count.
+        if ((div_counter() >> (12 + ds)) & 1) != 0 {
+            apu_skip := 1
+            apu_div := 1
+        }
+    }
 }
 
 proc apu_write(addr, val) {
     apu_sync()
     if addr >= 0xFF30 {
-        wave_ram[addr - 0xFF30] := val
+        if ch_on[2] {
+            if not is_gbc and ch_last[2] != apu_t { return none }
+            wave_ram[ch_pos[2] >> 1] := val
+        } else {
+            wave_ram[addr - 0xFF30] := val
+        }
         return none
     }
-    if addr == 0xFF26 {
-        alloc en := (val & 0x80) != 0
-        if not en and apu_power {
-            apu_power := false
-            nr10 := 0 nr11 := 0 nr12 := 0 nr13 := 0 nr14 := 0
-            nr21 := 0 nr22 := 0 nr23 := 0 nr24 := 0
-            nr30 := 0 nr31 := 0 nr32 := 0 nr33 := 0 nr34 := 0
-            nr41 := 0 nr42 := 0 nr43 := 0 nr44 := 0
-            nr50 := 0 nr51 := 0
-            ch1_on := false ch2_on := false ch3_on := false ch4_on := false
-            ch1_freq := 0 ch1_period := 8192 ch1_len_en := false
-            ch1_duty := 0 ch1_duty_pos := 0 ch1_vol := 0 ch1_env_timer := 0
-            ch1_sweep_shadow := 0 ch1_sweep_timer := 0 ch1_sweep_en := false ch1_sweep_neg_used := false
-            ch2_freq := 0 ch2_period := 8192 ch2_len_en := false
-            ch2_duty := 0 ch2_duty_pos := 0 ch2_vol := 0 ch2_env_timer := 0
-            ch3_freq := 0 ch3_period := 4096 ch3_pos := 0 ch3_len_en := false
-            ch4_period := 8 ch4_vol := 0 ch4_env_timer := 0 ch4_len_en := false
-            if is_gbc {
-                ch1_len := 0 ch2_len := 0 ch3_len := 0 ch4_len := 0
-            }
-        } else if en and not apu_power {
-            apu_power := true
-            apu_fs_step := 0
-            apu_fs_timer := 8192 - ((now - div_zero) & 8191)
-        }
+    alloc r := addr - 0xFF10
+    if r == 22 {
+        apu_switch((val & 0x80) != 0)
         return none
     }
     if not apu_power {
-        if not is_gbc {
-            if addr == 0xFF11 { ch1_len := 64 - (val & 0x3F) }
-            else if addr == 0xFF16 { ch2_len := 64 - (val & 0x3F) }
-            else if addr == 0xFF1B { ch3_len := 256 - val }
-            else if addr == 0xFF20 { ch4_len := 64 - (val & 0x3F) }
-        }
+        if is_gbc { return none }
+        if r == 1 { ch_len[0] := 64 - (val & 0x3F) }
+        else if r == 6 { ch_len[1] := 64 - (val & 0x3F) }
+        else if r == 11 { ch_len[2] := 256 - val }
+        else if r == 16 { ch_len[3] := 64 - (val & 0x3F) }
         return none
     }
+    if r == 0 {
+        sweep_write(val)
+    } else if r == 1 or r == 6 {
+        nr[r] := val
+        ch_len[r // 5] := 64 - (val & 0x3F)
+    } else if r == 2 {
+        write_envelope(0, val)
+    } else if r == 7 {
+        write_envelope(1, val)
+    } else if r == 17 {
+        write_envelope(3, val)
+    } else if r == 3 or r == 8 {
+        alloc c := r // 5
+        nr[r] := val
+        ch_freq[c] := (ch_freq[c] & 0x700) | val
+        if ch_last[c] == apu_t { ch_next[c] := apu_t + ((2048 - ch_freq[c]) << 1) }
+    } else if r == 4 or r == 9 {
+        pulse_control(r // 5, val)
+        nr[r] := val
+    } else if r == 10 {
+        nr[10] := val
+        if (val & 0x80) == 0 { channel_off(2) }
+        else { apu_show(2) }
+    } else if r == 11 {
+        nr[11] := val
+        ch_len[2] := 256 - val
+    } else if r == 12 {
+        nr[12] := val
+        apu_show(2)
+    } else if r == 13 {
+        nr[13] := val
+        ch_freq[2] := (ch_freq[2] & 0x700) | val
+    } else if r == 14 {
+        wave_control(val)
+        nr[14] := val
+    } else if r == 16 {
+        nr[16] := val
+        ch_len[3] := 64 - (val & 0x3F)
+    } else if r == 18 {
+        noise_write(val)
+    } else if r == 19 {
+        noise_control(val)
+        nr[19] := val
+    } else if r == 20 or r == 21 {
+        nr[r] := val
+        apu_gains()
+    }
+}
 
-    if addr == 0xFF10 {
-        if ch1_sweep_neg_used and (val & 8) == 0 {
-            ch1_on := false
-        }
-        nr10 := val & 0x7F
-    } else if addr == 0xFF11 {
-        nr11 := val
-        ch1_duty := (val >> 6) & 3
-        ch1_len := 64 - (val & 0x3F)
-    } else if addr == 0xFF12 {
-        nr12 := val
-        if (val & 0xF8) == 0 {
-            ch1_on := false
-        }
-    } else if addr == 0xFF13 {
-        nr13 := val
-        ch1_freq := (ch1_freq & 0x700) | val
-        ch1_period := (2048 - ch1_freq) * 4
-    } else if addr == 0xFF14 {
-        nr14 := val
-        ch1_freq := (ch1_freq & 0xFF) | ((val & 7) << 8)
-        ch1_period := (2048 - ch1_freq) * 4
-        ch1_len_en := (val & 0x40) != 0
-        if (val & 0x80) != 0 {
-            if ch1_len == 0 { ch1_len := 64 }
-            ch1_timer := ch1_period
-            ch1_vol := (nr12 >> 4) & 0x0F
-            ch1_env_timer := nr12 & 7
-            ch1_sweep_shadow := ch1_freq
-            alloc pace := (nr10 >> 4) & 7
-            if pace == 0 { ch1_sweep_timer := 8 } else { ch1_sweep_timer := pace }
-            ch1_sweep_en := pace != 0 or (nr10 & 7) != 0
-            ch1_sweep_neg_used := false
-            ch1_on := (nr12 & 0xF8) != 0
-            if (nr10 & 7) != 0 {
-                if apu_calc_sweep() > 2047 {
-                    ch1_on := false
+# NR10. A write while the next frequency is being worked out can disturb that.
+proc sweep_write(val) {
+    if sweep_wait != 0 or sweep_left != 0 {
+        sweep_catch_up()
+        if sweep_wait == 1 and apu_lf() == 0 {
+            if ds != 0 { sweep_left := int(SWEEP_SPOILT[sweep_left & 7]) }
+        } else if sweep_wait > 1 {
+            if ds != 0 { sweep_left := val & 7 }
+        } else if sweep_left != 0 {
+            alloc step := ds != 0 and sweep_left == 1
+            if (nr[0] & 7) == 0 { step := (apu_lf() ^ ds) != 0 }
+            if step {
+                sweep_left -= 1
+                if sweep_left <= 1 {
+                    sweep_left := 0
+                    sweep_done()
                 }
             }
         }
-    } else if addr == 0xFF16 {
-        nr21 := val
-        ch2_duty := (val >> 6) & 3
-        ch2_len := 64 - (val & 0x3F)
-    } else if addr == 0xFF17 {
-        nr22 := val
-        if (val & 0xF8) == 0 {
-            ch2_on := false
-        }
-    } else if addr == 0xFF18 {
-        nr23 := val
-        ch2_freq := (ch2_freq & 0x700) | val
-        ch2_period := (2048 - ch2_freq) * 4
-    } else if addr == 0xFF19 {
-        nr24 := val
-        ch2_freq := (ch2_freq & 0xFF) | ((val & 7) << 8)
-        ch2_period := (2048 - ch2_freq) * 4
-        ch2_len_en := (val & 0x40) != 0
-        if (val & 0x80) != 0 {
-            if ch2_len == 0 { ch2_len := 64 }
-            ch2_timer := ch2_period
-            ch2_vol := (nr22 >> 4) & 0x0F
-            ch2_env_timer := nr22 & 7
-            ch2_on := (nr22 & 0xF8) != 0
-        }
-    } else if addr == 0xFF1A {
-        nr30 := val
-        if (val & 0x80) == 0 {
-            ch3_on := false
-        }
-    } else if addr == 0xFF1B {
-        nr31 := val
-        ch3_len := 256 - val
-    } else if addr == 0xFF1C {
-        nr32 := val
-    } else if addr == 0xFF1D {
-        nr33 := val
-        ch3_freq := (ch3_freq & 0x700) | val
-        ch3_period := (2048 - ch3_freq) * 2
-    } else if addr == 0xFF1E {
-        nr34 := val
-        ch3_freq := (ch3_freq & 0xFF) | ((val & 7) << 8)
-        ch3_period := (2048 - ch3_freq) * 2
-        ch3_len_en := (val & 0x40) != 0
-        if (val & 0x80) != 0 {
-            if ch3_len == 0 { ch3_len := 256 }
-            ch3_timer := ch3_period + 6
-            ch3_pos := 0
-            ch3_on := (nr30 & 0x80) != 0
-        }
-    } else if addr == 0xFF20 {
-        nr41 := val
-        ch4_len := 64 - (val & 0x3F)
-    } else if addr == 0xFF21 {
-        nr42 := val
-        if (val & 0xF8) == 0 {
-            ch4_on := false
-        }
-    } else if addr == 0xFF22 {
-        nr43 := val
-        alloc sh := (val >> 4) & 0x0F
-        if sh < 14 {
-            ch4_period := NOISE_DIV[val & 7] << sh
-        } else {
-            ch4_period := 8192
-        }
-    } else if addr == 0xFF23 {
-        nr44 := val
-        ch4_len_en := (val & 0x40) != 0
-        if (val & 0x80) != 0 {
-            if ch4_len == 0 { ch4_len := 64 }
-            ch4_vol := (nr42 >> 4) & 0x0F
-            ch4_env_timer := nr42 & 7
-            ch4_lfsr := 0x7FFF
-            ch4_timer := ch4_period
-            ch4_on := (nr42 & 0xF8) != 0
-        }
-    } else if addr == 0xFF24 {
-        nr50 := val
-    } else if addr == 0xFF25 {
-        nr51 := val
     }
+    nr[0] := val
+    if sweep_freq + sweep_added + 1 > 0x7FF and (val & 8) == 0 { channel_off(0) }
+    sweep_tick()
+    apu_plan()
 }
 
 # === PPU =====================================================================
@@ -2930,6 +3300,7 @@ proc io_read(addr) {
         if addr == 0xFF6C { return 0xFE | (reg_opri & 1) }
         if addr == 0xFF70 { return 0xF8 | (wram_bank_reg & 7) }
         if addr >= 0xFF72 and addr <= 0xFF75 { return io[addr - 0xFF00] }
+        if addr == 0xFF76 or addr == 0xFF77 { return apu_read_pcm(addr == 0xFF77) }
     }
     return 0xFF
 }
@@ -3842,6 +4213,7 @@ proc cpu_stop() {
         # DIV stays at 0 a little longer.
         div_zero := now + 9
         if ds != 0 { div_zero := now + 4 }
+        apu_plan_div()
         tima_t := div_zero
         plan_timer()
         plan_serial()
@@ -4464,36 +4836,83 @@ proc reset() {
     lcd_blank := false
     drawing := true
 
-    # APU post-boot state (powered on, channels quiet until triggered).
+    # The sound as the boot program leaves it: its last note has faded out.
+    alloc ci := 0
+    loop ci < 4 {
+        ch_on[ci] := ci == 0
+        ch_freq[ci] := 0
+        ch_next[ci] := NEVER
+        ch_last[ci] := -1
+        ch_pos[ci] := 0
+        ch_vol[ci] := 0
+        ch_high[ci] := 0
+        ch_quiet[ci] := false
+        ch_ticked[ci] := true
+        ch_len[ci] := 0
+        ch_len_on[ci] := false
+        env_left[ci] := 0
+        env_up[ci] := false
+        env_last[ci] := true
+        env_done[ci] := true
+        mix_was[ci] := 0
+        ci += 1
+    }
+    ci := 0
+    loop ci < 32 {
+        nr[ci] := 0
+        ci += 1
+    }
+    nr[1] := 0x80 nr[2] := 0xF3 nr[3] := 0xC1 nr[4] := 0x87
+    nr[20] := 0x77 nr[21] := 0xF3
     apu_power := true
-    apu_t := now
-    apu_fs_timer := 8192 - ((now - div_zero) & 8191)
-    apu_fs_step := 0
-    apu_sample_acc := 0
-    apu_cap_l := 0
-    apu_cap_r := 0
+    apu_t := now >> 1
+    apu_div := 178
+    apu_skip := 0
+    apu_div_write := false
+    apu_at := NEVER
+    apu_on_t := (div_zero >> 1) - 2
+    ch_freq[0] := 0x7C1
+    ch_pos[0] := 7
+    ch_next[0] := apu_t + 86
+    ch_len[0] := 64
+    env_left[0] := 2
+    noise_count := 0x1374
+    ch_next[3] := apu_t + 4
+    sweep_pace := 7
+    if is_gbc {
+        apu_div := 36
+        ch_pos[0] := 2
+        ch_next[0] := apu_t + 116
+        env_left[0] := 1
+        noise_count := 0
+        sweep_pace := 2
+    }
+    sweep_freq := 0
+    sweep_add := 0
+    sweep_added := 0
+    sweep_wait := 0
+    sweep_left := 0
+    sweep_t := 0
+    sweep_now := false
+    sweep_plain := false
+    sweep_hold := 0
+    wave_byte := 0
+    lfsr := 0
+    noise_extra := 0
+    noise_late := NEVER
+    apu_plan_div()
+    ci := 0
+    loop ci < 2048 {
+        snd[ci] := 0
+        ci += 1
+    }
+    snd_t := apu_t
+    snd_acc := 0
+    snd_sum := 0
+    snd_cap_l := 0
+    snd_cap_r := 0
     audio_len := 0
-
-    nr10 := 0x80 nr11 := 0xBF nr12 := 0xF3 nr13 := 0xFF nr14 := 0xBF
-    nr21 := 0x3F nr22 := 0x00 nr23 := 0xFF nr24 := 0xBF
-    nr30 := 0x7F nr31 := 0xFF nr32 := 0x9F nr33 := 0xFF nr34 := 0xBF
-    nr41 := 0xFF nr42 := 0x00 nr43 := 0x00 nr44 := 0xBF
-    nr50 := 0x77 nr51 := 0xF3
-
-    ch1_on := false ch1_freq := 0 ch1_period := 8192 ch1_timer := 8192
-    ch1_duty := 2 ch1_duty_pos := 0 ch1_vol := 0 ch1_env_timer := 0
-    ch1_len := 0 ch1_len_en := false
-    ch1_sweep_shadow := 0 ch1_sweep_timer := 0 ch1_sweep_en := false ch1_sweep_neg_used := false
-
-    ch2_on := false ch2_freq := 0 ch2_period := 8192 ch2_timer := 8192
-    ch2_duty := 0 ch2_duty_pos := 0 ch2_vol := 0 ch2_env_timer := 0
-    ch2_len := 0 ch2_len_en := false
-
-    ch3_on := false ch3_freq := 0 ch3_period := 4096 ch3_timer := 4096
-    ch3_pos := 0 ch3_len := 0 ch3_len_en := false
-
-    ch4_on := false ch4_period := 8 ch4_timer := 8 ch4_lfsr := 0x7FFF
-    ch4_vol := 0 ch4_env_timer := 0 ch4_len := 0 ch4_len_en := false
+    apu_gains()
 
     rebuild_dmg_palettes()
     rebuild_cgb_palettes()
@@ -4586,6 +5005,7 @@ proc step_frame_opts(render_video, render_audio) {
     audio_len := 0
     frame_vblank_hit := false
     frame_t := now
+    if opt_render_audio { apu_gains() }
     # A frame lasts until the picture is finished, which ends it, or as long while
     # the LCD is off. The line more keeps those two apart.
     end_at := now + 70224
@@ -4593,6 +5013,7 @@ proc step_frame_opts(render_video, render_audio) {
     drawing := opt_render_video and not lcd_new
     cpu_run()
     apu_sync()
+    apu_flush()
     if opt_render_video and not frame_vblank_hit {
         # No picture has come for a whole frame, so the LCD is or was off.
         if (reg_lcdc & 0x80) == 0 or (lcd_new and not lcd_keep) { blank_fb() }
@@ -4747,485 +5168,351 @@ proc serial_complete_master(reply_byte) {
     }
 }
 
-# === Save States ("OGBS" v2) =================================================
+# === Save States ("OGBS" v3) =================================================
+#
+# `state_fields` names everything that is not memory, once: `st` returns the value
+# it is given and stores it, or the one that is read from the state. Times are kept
+# as the distance from now.
 
-proc ss_put_u8(buf, v) {
-    append(buf, v & 0xFF)
+alloc ST_COUNT := 0
+alloc ST_SAVE := 1
+alloc ST_LOAD := 2
+alloc st_mode := ST_COUNT
+alloc st_buf := to_bytes([])
+alloc st_pos := 0
+
+proc st(v, size) {
+    if st_mode == ST_SAVE {
+        alloc i := 0
+        loop i < size {
+            st_buf[st_pos + i] := (v >> (i << 3)) & 0xFF
+            i += 1
+        }
+    } else if st_mode == ST_LOAD {
+        v := 0
+        alloc i := size - 1
+        loop i >= 0 {
+            v := (v << 8) | st_buf[st_pos + i]
+            i -= 1
+        }
+        # All but the single bytes have a sign.
+        if size == 2 { v := (v ^ 0x8000) - 0x8000 }
+        else if size == 4 { v := (v ^ 0x80000000) - 0x80000000 }
+    }
+    st_pos += size
+    return v
 }
 
-proc ss_put_bool(buf, b) {
-    if b { append(buf, 1) } else { append(buf, 0) }
+proc st1(v) { return st(v, 1) }
+
+proc stb(b) {
+    alloc v := 0
+    if b { v := 1 }
+    return st(v, 1) != 0
 }
 
-proc ss_put_u16(buf, v) {
-    append(buf, v & 0xFF)
-    append(buf, (v >> 8) & 0xFF)
+proc stt(t) {
+    alloc d := 0x7FFFFFFF
+    if t < NEVER { d := t - now }
+    d := st(d, 4)
+    if d == 0x7FFFFFFF { return NEVER }
+    return now + d
 }
 
-proc ss_put_i32(buf, v) {
-    append(buf, v & 0xFF)
-    append(buf, (v >> 8) & 0xFF)
-    append(buf, (v >> 16) & 0xFF)
-    append(buf, (v >> 24) & 0xFF)
+# The same for the clock of the sound.
+proc sta(t) {
+    alloc d := 0x7FFFFFFF
+    if t < NEVER {
+        d := t - (now >> 1)
+        if d < -0x40000000 { d := -0x40000000 }
+    }
+    d := st(d, 4)
+    if d == 0x7FFFFFFF { return NEVER }
+    return (now >> 1) + d
 }
 
-proc ss_put_i64(buf, v) {
+proc state_fields() {
+    # CPU
+    reg_a := st1(reg_a) reg_f := st1(reg_f) & 0xF0
+    reg_b := st1(reg_b) reg_c := st1(reg_c)
+    reg_d := st1(reg_d) reg_e := st1(reg_e)
+    reg_h := st1(reg_h) reg_l := st1(reg_l)
+    reg_sp := st(reg_sp, 2) & 0xFFFF
+    reg_pc := st(reg_pc, 2) & 0xFFFF
+    ime := st1(ime) & 1
+    ime_delay := st1(ime_delay)
+    halted := stb(halted)
+    halt_bug := stb(halt_bug)
+    double_speed := stb(double_speed)
+    speed_switch := stb(speed_switch)
+    total_cycles := st(total_cycles, 8)
+    stopped := stb(stopped)
+    halt_t := stt(halt_t)
+    halt_mode := st1(halt_mode)
+    wake_at := stt(wake_at)
+    ds := 0
+    mc := 4
+    if double_speed { ds := 1 mc := 2 }
+
+    # Interrupts, joypad, serial, timer
+    reg_ie := st1(reg_ie)
+    reg_if := st1(reg_if) & 0x1F
+    reg_p1 := st1(reg_p1) & 0x30
+    reg_sb := st1(reg_sb)
+    reg_sc := st1(reg_sc)
+    serial_active := stb(serial_active)
+    serial_bits := st1(serial_bits)
+    serial_pending_byte := st(serial_pending_byte, 4)
+    ser_at := stt(ser_at)
+    div_zero := stt(div_zero)
+    tima_t := stt(tima_t)
+    reg_tima := st1(reg_tima)
+    reg_tma := st1(reg_tma)
+    reg_tac := st1(reg_tac) & 7
+    tima_state := st1(tima_state)
+    tmr_at := stt(tmr_at)
+
+    # MBC and RTC
+    mbc_ram_enable := stb(mbc_ram_enable)
+    mbc_rom_lo := st1(mbc_rom_lo)
+    mbc_rom_hi := st1(mbc_rom_hi)
+    mbc_mode := st1(mbc_mode)
+    mbc_ram_reg := st1(mbc_ram_reg)
+    mbc_rtc_sel := st1(mbc_rtc_sel)
+    mbc_rtc_latch := st1(mbc_rtc_latch)
+    rtc_s := st1(rtc_s) rtc_m := st1(rtc_m) rtc_h := st1(rtc_h)
+    rtc_dl := st1(rtc_dl) rtc_dh := st1(rtc_dh)
+    rtc_lat_s := st1(rtc_lat_s) rtc_lat_m := st1(rtc_lat_m) rtc_lat_h := st1(rtc_lat_h)
+    rtc_lat_dl := st1(rtc_lat_dl) rtc_lat_dh := st1(rtc_lat_dh)
+    rtc_last_ms := st(rtc_last_ms, 8)
+
+    # GBC banking, HDMA, OAM DMA
+    vram_bank := st1(vram_bank) & 1
+    wram_bank_reg := st1(wram_bank_reg) & 7
+    hdma_src := st(hdma_src, 2) & 0xFFFF
+    hdma_dst := 0x8000 | (st(hdma_dst, 2) & 0x1FF0)
+    hdma_remain := st1(hdma_remain)
+    hdma_active := stb(hdma_active)
+    hdma_general := stb(hdma_general)
+    hdma_go := stb(hdma_go)
+    dma_src := st(dma_src, 2) & 0xFFFF
+    dma_n := st1(dma_n)
+    dma_byte := st1(dma_byte)
+    dma_on := stb(dma_on)
+    dma_bus := stb(dma_bus)
+    dma_at := stt(dma_at)
+    dma_left := st(dma_left, 4)
+
+    # PPU
+    reg_bcps := st1(reg_bcps)
+    reg_ocps := st1(reg_ocps)
+    reg_opri := st1(reg_opri) & 1
+    reg_lcdc := st1(reg_lcdc)
+    reg_stat := st1(reg_stat) & 0x78
+    reg_scy := st1(reg_scy) reg_scx := st1(reg_scx)
+    reg_ly := st1(reg_ly) reg_lyc := st1(reg_lyc)
+    reg_bgp := st1(reg_bgp)
+    reg_obp0 := st1(reg_obp0) reg_obp1 := st1(reg_obp1)
+    reg_wy := st1(reg_wy) reg_wx := st1(reg_wx)
+    line_t := stt(line_t)
+    ppu_at := stt(ppu_at)
+    m0_t := stt(m0_t)
+    wy_at := stt(wy_at)
+    ppu_st := st1(ppu_st)
+    ppu_mode := st1(ppu_mode) & 3
+    irq_mode := st(irq_mode, 2)
+    cur_line := st1(cur_line)
+    ly_cmp := st(ly_cmp, 2)
+    m3_off := st1(m3_off)
+    m3_state := st1(m3_state)
+    win_line := st(win_line, 2)
+    wx_new := stb(wx_new) wy_new := stb(wy_new)
+    wy_triggered := stb(wy_triggered)
+    stat_irq_line := stb(stat_irq_line)
+    lyc_hit := stb(lyc_hit) lyc_flag := stb(lyc_flag)
+    vram_rlock := stb(vram_rlock) vram_wlock := stb(vram_wlock)
+    oam_rlock := stb(oam_rlock) oam_wlock := stb(oam_wlock)
+    pal_lock := stb(pal_lock)
+    scan_i := st1(scan_i)
+    obj_n := st1(obj_n)
+    if obj_n > 10 { obj_n := 10 }
+    lcd_new := stb(lcd_new) lcd_keep := stb(lcd_keep) lcd_blank := stb(lcd_blank)
+    lcd_off_t := stt(lcd_off_t)
+    # and the line that is drawn dot by dot
+    dot_t := stt(dot_t)
+    dot_x := st(dot_x, 2) dot_lcd := st(dot_lcd, 2) dot_wait := st(dot_wait, 2)
+    fetch_st := st1(fetch_st) fetch_addr := st(fetch_addr, 2) & 0x3FFF
+    fetch_tile := st1(fetch_tile) fetch_attr := st1(fetch_attr)
+    fetch_lo := st1(fetch_lo) fetch_hi := st1(fetch_hi)
+    bgq_lo := st1(bgq_lo) bgq_hi := st1(bgq_hi) bgq_attr := st1(bgq_attr)
+    bgq_n := st1(bgq_n) bgq_blank := stb(bgq_blank)
+    objq_p := st1(objq_p) & 7
+    obj_next := st1(obj_next) obj_step := st1(obj_step)
+    obj_tile := st1(obj_tile) obj_attr := st1(obj_attr) obj_lo := st1(obj_lo)
+    win_on := stb(win_on) win_new := stb(win_new)
+    win_tx := st(win_tx, 2) win_carry := stb(win_carry) win_held := stb(win_held)
+    dot_first := stb(dot_first)
     alloc i := 0
+    loop i < 10 {
+        oam_x_buf[i] := st1(oam_x_buf[i])
+        oam_idx_buf[i] := st1(oam_idx_buf[i])
+        i += 1
+    }
+    i := 0
     loop i < 8 {
-        append(buf, (v >> (i * 8)) & 0xFF)
+        objq_c[i] := st1(objq_c[i])
+        objq_f[i] := st1(objq_f[i])
+        objq_i[i] := st1(objq_i[i])
+        i += 1
+    }
+    i := 0
+    loop i < 9 {
+        bg_kept[i] := st1(bg_kept[i])
+        i += 1
+    }
+
+    # APU
+    i := 0
+    loop i < 32 {
+        nr[i] := st1(nr[i])
+        i += 1
+    }
+    apu_power := stb(apu_power)
+    apu_t := sta(apu_t)
+    apu_on_t := sta(apu_on_t)
+    apu_edge := stt(apu_edge)
+    apu_edge_up := stb(apu_edge_up)
+    apu_div := st1(apu_div)
+    apu_skip := st1(apu_skip)
+    alloc c := 0
+    loop c < 4 {
+        ch_on[c] := stb(ch_on[c])
+        ch_freq[c] := st(ch_freq[c], 2) & 0x7FF
+        ch_next[c] := sta(ch_next[c])
+        ch_last[c] := sta(ch_last[c])
+        ch_pos[c] := st1(ch_pos[c]) & 31
+        ch_vol[c] := st1(ch_vol[c]) & 15
+        ch_high[c] := st1(ch_high[c]) & 1
+        ch_quiet[c] := stb(ch_quiet[c])
+        ch_ticked[c] := stb(ch_ticked[c])
+        ch_len[c] := st(ch_len[c], 2)
+        ch_len_on[c] := stb(ch_len_on[c])
+        env_left[c] := st1(env_left[c]) & 7
+        env_up[c] := stb(env_up[c])
+        env_last[c] := stb(env_last[c])
+        env_done[c] := stb(env_done[c])
+        mix_gain[c] := st(mix_gain[c], 8)
+        mix_was[c] := st(mix_was[c], 8)
+        c += 1
+    }
+    sweep_pace := st1(sweep_pace) & 7
+    sweep_freq := st(sweep_freq, 2) & 0x7FF
+    sweep_add := st(sweep_add, 2) & 0x7FF
+    sweep_added := st(sweep_added, 2) & 0x7FF
+    sweep_wait := st1(sweep_wait)
+    sweep_left := st1(sweep_left)
+    sweep_now := stb(sweep_now)
+    sweep_plain := stb(sweep_plain)
+    sweep_hold := sta(sweep_hold)
+    wave_byte := st1(wave_byte)
+    lfsr := st(lfsr, 2) & 0x7FFF
+    noise_count := st(noise_count, 2) & 0x3FFF
+    noise_extra := st1(noise_extra)
+    noise_late := sta(noise_late)
+    snd_t := sta(snd_t)
+    snd_acc := st(snd_acc, 4) & 0x3FFFFF
+    snd_sum := st(snd_sum, 8)
+    snd_cap_l := st(snd_cap_l, 8)
+    snd_cap_r := st(snd_cap_r, 8)
+    i := 0
+    loop i < 16 {
+        snd[i] := st(snd[i], 8)
         i += 1
     }
 }
 
-proc ss_get_u16(data, pos) {
-    return data[pos] | (data[pos + 1] << 8)
-}
+alloc MEM_SIZE := 16384 + 32768 + 160 + 128 + 128 + 64 + 64 + 16
 
-proc ss_get_i32(data, pos) {
-    alloc v := data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)
-    if v >= 0x80000000 {
-        v -= 0x100000000
-    }
-    return v
-}
-
-proc ss_get_i64(data, pos) {
-    alloc lo := data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (data[pos + 3] << 24)
-    alloc hi := data[pos + 4] | (data[pos + 5] << 8) | (data[pos + 6] << 16) | (data[pos + 7] << 24)
-    if hi >= 0x80000000 {
-        hi -= 0x100000000
-    }
-    return (hi << 32) | lo
-}
-
-# Times are kept as the distance from now.
-proc ss_put_time(buf, t) {
-    if t == NEVER {
-        ss_put_i32(buf, 0x7FFFFFFF)
+proc state_memory(pos) {
+    if st_mode == ST_SAVE {
+        bytes_copy(vram, 0, st_buf, pos, 16384)
+        bytes_copy(wram, 0, st_buf, pos + 16384, 32768)
+        pos += 49152
+        bytes_copy(oam, 0, st_buf, pos, 160)
+        bytes_copy(hram, 0, st_buf, pos + 160, 128)
+        bytes_copy(io, 0, st_buf, pos + 288, 128)
+        bytes_copy(bg_cram, 0, st_buf, pos + 416, 64)
+        bytes_copy(obj_cram, 0, st_buf, pos + 480, 64)
+        bytes_copy(wave_ram, 0, st_buf, pos + 544, 16)
     } else {
-        ss_put_i32(buf, t - now)
+        bytes_copy(st_buf, pos, vram, 0, 16384)
+        bytes_copy(st_buf, pos + 16384, wram, 0, 32768)
+        pos += 49152
+        bytes_copy(st_buf, pos, oam, 0, 160)
+        bytes_copy(st_buf, pos + 160, hram, 0, 128)
+        bytes_copy(st_buf, pos + 288, io, 0, 128)
+        bytes_copy(st_buf, pos + 416, bg_cram, 0, 64)
+        bytes_copy(st_buf, pos + 480, obj_cram, 0, 64)
+        bytes_copy(st_buf, pos + 544, wave_ram, 0, 16)
     }
 }
 
-proc ss_get_time(data, pos) {
-    alloc d := ss_get_i32(data, pos)
-    if d == 0x7FFFFFFF { return NEVER }
-    return now + d
+proc state_size() {
+    st_mode := ST_COUNT
+    st_pos := 0
+    state_fields()
+    return st_pos
 }
 
 proc save_state() {
     apu_sync()
     tima_sync()
-    alloc hdr := to_bytes([])
-
-    # Magic "OGBS" + version 2
-    ss_put_u8(hdr, 0x4F)
-    ss_put_u8(hdr, 0x47)
-    ss_put_u8(hdr, 0x42)
-    ss_put_u8(hdr, 0x53)
-    ss_put_u8(hdr, 2)
-
-    # CPU
-    ss_put_u8(hdr, reg_a)
-    ss_put_u8(hdr, reg_f)
-    ss_put_u8(hdr, reg_b)
-    ss_put_u8(hdr, reg_c)
-    ss_put_u8(hdr, reg_d)
-    ss_put_u8(hdr, reg_e)
-    ss_put_u8(hdr, reg_h)
-    ss_put_u8(hdr, reg_l)
-    ss_put_u16(hdr, reg_sp)
-    ss_put_u16(hdr, reg_pc)
-    ss_put_u8(hdr, ime)
-    ss_put_u8(hdr, ime_delay)
-    ss_put_bool(hdr, halted)
-    ss_put_bool(hdr, halt_bug)
-    ss_put_bool(hdr, double_speed)
-    ss_put_bool(hdr, speed_switch)
-    ss_put_i64(hdr, total_cycles)
-
-    # Interrupts, joypad, serial, timer
-    ss_put_u8(hdr, reg_ie)
-    ss_put_u8(hdr, reg_if)
-    ss_put_u8(hdr, reg_p1)
-    ss_put_u8(hdr, reg_sb)
-    ss_put_u8(hdr, reg_sc)
-    ss_put_bool(hdr, serial_active)
-    ss_put_time(hdr, ser_at)
-    ss_put_i32(hdr, serial_pending_byte)
-    ss_put_u16(hdr, div_counter())
-    ss_put_u8(hdr, reg_tima)
-    ss_put_u8(hdr, reg_tma)
-    ss_put_u8(hdr, reg_tac)
-    ss_put_u8(hdr, tima_state)
-    ss_put_time(hdr, tmr_at)
-
-    # MBC & RTC
-    ss_put_bool(hdr, mbc_ram_enable)
-    ss_put_u8(hdr, mbc_rom_lo)
-    ss_put_u8(hdr, mbc_rom_hi)
-    ss_put_u8(hdr, mbc_mode)
-    ss_put_u8(hdr, mbc_ram_reg)
-    ss_put_u8(hdr, mbc_rtc_sel)
-    ss_put_u8(hdr, mbc_rtc_latch)
-    ss_put_u8(hdr, rtc_s)
-    ss_put_u8(hdr, rtc_m)
-    ss_put_u8(hdr, rtc_h)
-    ss_put_u8(hdr, rtc_dl)
-    ss_put_u8(hdr, rtc_dh)
-    ss_put_u8(hdr, rtc_lat_s)
-    ss_put_u8(hdr, rtc_lat_m)
-    ss_put_u8(hdr, rtc_lat_h)
-    ss_put_u8(hdr, rtc_lat_dl)
-    ss_put_u8(hdr, rtc_lat_dh)
-    ss_put_i64(hdr, rtc_last_ms)
-
-    # GBC banking & HDMA
-    ss_put_u8(hdr, vram_bank)
-    ss_put_u8(hdr, wram_bank_reg)
-    ss_put_u16(hdr, hdma_src)
-    ss_put_u16(hdr, hdma_dst)
-    ss_put_u8(hdr, hdma_remain)
-    ss_put_bool(hdr, hdma_active)
-    ss_put_bool(hdr, hdma_general)
-    ss_put_bool(hdr, hdma_go)
-    ss_put_u8(hdr, reg_bcps)
-    ss_put_u8(hdr, reg_ocps)
-    ss_put_u8(hdr, reg_opri)
-
-    # PPU
-    ss_put_u8(hdr, reg_lcdc)
-    ss_put_u8(hdr, reg_stat)
-    ss_put_u8(hdr, reg_scy)
-    ss_put_u8(hdr, reg_scx)
-    ss_put_u8(hdr, reg_ly)
-    ss_put_u8(hdr, reg_lyc)
-    ss_put_u8(hdr, reg_bgp)
-    ss_put_u8(hdr, reg_obp0)
-    ss_put_u8(hdr, reg_obp1)
-    ss_put_u8(hdr, reg_wy)
-    ss_put_u8(hdr, reg_wx)
-    ss_put_time(hdr, line_t)
-    ss_put_time(hdr, ppu_at)
-    ss_put_time(hdr, m0_t)
-    ss_put_u8(hdr, ppu_st)
-    ss_put_u8(hdr, ppu_mode)
-    ss_put_u8(hdr, irq_mode + 1)
-    ss_put_u8(hdr, cur_line)
-    ss_put_u8(hdr, ly_cmp + 1)
-    ss_put_u8(hdr, m3_off)
-    ss_put_bool(hdr, m3_state != 0)
-    ss_put_u8(hdr, win_line + 1)
-    ss_put_bool(hdr, lyc_hit)
-    ss_put_bool(hdr, lyc_flag)
-    ss_put_bool(hdr, vram_rlock)
-    ss_put_bool(hdr, vram_wlock)
-    ss_put_bool(hdr, oam_rlock)
-    ss_put_bool(hdr, oam_wlock)
-    ss_put_bool(hdr, pal_lock)
-    ss_put_u8(hdr, obj_n)
-    alloc oi := 0
-    loop oi < 10 {
-        ss_put_u8(hdr, oam_x_buf[oi])
-        ss_put_u8(hdr, oam_idx_buf[oi])
-        oi += 1
-    }
-    ss_put_bool(hdr, wy_triggered)
-    ss_put_bool(hdr, stat_irq_line)
-
-    # HALT, STOP and the OAM DMA
-    ss_put_bool(hdr, stopped)
-    ss_put_time(hdr, halt_t)
-    ss_put_u8(hdr, halt_mode)
-    ss_put_time(hdr, wake_at)
-    ss_put_u16(hdr, dma_src)
-    ss_put_u8(hdr, dma_n)
-    ss_put_u8(hdr, dma_byte)
-    ss_put_bool(hdr, dma_on)
-    ss_put_bool(hdr, dma_bus)
-    ss_put_time(hdr, dma_at)
-    ss_put_i32(hdr, dma_left)
-
-    # APU
-    ss_put_bool(hdr, apu_power)
-    ss_put_i32(hdr, apu_fs_timer)
-    ss_put_u8(hdr, apu_fs_step)
-    ss_put_i32(hdr, apu_sample_acc)
-    ss_put_i32(hdr, apu_cap_l)
-    ss_put_i32(hdr, apu_cap_r)
-
-    ss_put_u8(hdr, nr10) ss_put_u8(hdr, nr11) ss_put_u8(hdr, nr12) ss_put_u8(hdr, nr13) ss_put_u8(hdr, nr14)
-    ss_put_u8(hdr, nr21) ss_put_u8(hdr, nr22) ss_put_u8(hdr, nr23) ss_put_u8(hdr, nr24)
-    ss_put_u8(hdr, nr30) ss_put_u8(hdr, nr31) ss_put_u8(hdr, nr32) ss_put_u8(hdr, nr33) ss_put_u8(hdr, nr34)
-    ss_put_u8(hdr, nr41) ss_put_u8(hdr, nr42) ss_put_u8(hdr, nr43) ss_put_u8(hdr, nr44)
-    ss_put_u8(hdr, nr50) ss_put_u8(hdr, nr51)
-
-    ss_put_bool(hdr, ch1_on) ss_put_u16(hdr, ch1_freq) ss_put_i32(hdr, ch1_period) ss_put_i32(hdr, ch1_timer)
-    ss_put_u8(hdr, ch1_duty) ss_put_u8(hdr, ch1_duty_pos) ss_put_u8(hdr, ch1_vol) ss_put_u8(hdr, ch1_env_timer)
-    ss_put_u16(hdr, ch1_len) ss_put_bool(hdr, ch1_len_en)
-    ss_put_u16(hdr, ch1_sweep_shadow) ss_put_u8(hdr, ch1_sweep_timer)
-    ss_put_bool(hdr, ch1_sweep_en) ss_put_bool(hdr, ch1_sweep_neg_used)
-
-    ss_put_bool(hdr, ch2_on) ss_put_u16(hdr, ch2_freq) ss_put_i32(hdr, ch2_period) ss_put_i32(hdr, ch2_timer)
-    ss_put_u8(hdr, ch2_duty) ss_put_u8(hdr, ch2_duty_pos) ss_put_u8(hdr, ch2_vol) ss_put_u8(hdr, ch2_env_timer)
-    ss_put_u16(hdr, ch2_len) ss_put_bool(hdr, ch2_len_en)
-
-    ss_put_bool(hdr, ch3_on) ss_put_u16(hdr, ch3_freq) ss_put_i32(hdr, ch3_period) ss_put_i32(hdr, ch3_timer)
-    ss_put_u8(hdr, ch3_pos) ss_put_u16(hdr, ch3_len) ss_put_bool(hdr, ch3_len_en)
-
-    ss_put_bool(hdr, ch4_on) ss_put_i32(hdr, ch4_period) ss_put_i32(hdr, ch4_timer) ss_put_u16(hdr, ch4_lfsr)
-    ss_put_u8(hdr, ch4_vol) ss_put_u8(hdr, ch4_env_timer) ss_put_u16(hdr, ch4_len) ss_put_bool(hdr, ch4_len_en)
-
-    ss_put_i32(hdr, ram_size)
-
-    # Combine scalar header + bulk memory regions using O(1) bytes_copy.
-    alloc hdr_len := length(hdr)
-    alloc mem_total := 16384 + 32768 + 160 + 128 + 128 + 64 + 64 + 16 + ram_size
-    alloc out := bytes_repeat(0, hdr_len + mem_total)
-    bytes_copy(hdr, 0, out, 0, hdr_len)
-    alloc pos := hdr_len
-    bytes_copy(vram, 0, out, pos, 16384) pos += 16384
-    bytes_copy(wram, 0, out, pos, 32768) pos += 32768
-    bytes_copy(oam, 0, out, pos, 160) pos += 160
-    bytes_copy(hram, 0, out, pos, 128) pos += 128
-    bytes_copy(io, 0, out, pos, 128) pos += 128
-    bytes_copy(bg_cram, 0, out, pos, 64) pos += 64
-    bytes_copy(obj_cram, 0, out, pos, 64) pos += 64
-    bytes_copy(wave_ram, 0, out, pos, 16) pos += 16
-    if ram_size > 0 {
-        bytes_copy(eram, 0, out, pos, ram_size)
-    }
+    if snd_t < apu_t { apu_flush() }
+    sweep_catch_up()
+    alloc out := bytes_repeat(0, 9 + state_size() + MEM_SIZE + ram_size)
+    out[0] := 0x4F out[1] := 0x47 out[2] := 0x42 out[3] := 0x53
+    out[4] := 3
+    st_buf := out
+    st_mode := ST_SAVE
+    st_pos := 5
+    st(ram_size, 4)
+    state_fields()
+    state_memory(st_pos)
+    if ram_size > 0 { bytes_copy(eram, 0, out, st_pos + MEM_SIZE, ram_size) }
+    st_buf := to_bytes([])
     return out
 }
 
+# Returns false and changes nothing if this is no state of this version.
 proc load_state(state_bytes) {
-    alloc HDR_LEN := 292
-    alloc MEM_FIXED := 49712
     alloc data := to_bytes(state_bytes)
+    alloc need := 9 + state_size() + MEM_SIZE
     alloc n := length(data)
-    if n < HDR_LEN + MEM_FIXED {
+    if n < need { return false }
+    if data[0] != 0x4F or data[1] != 0x47 or data[2] != 0x42 or data[3] != 0x53 or data[4] != 3 {
         return false
     }
-    if data[0] != 0x4F or data[1] != 0x47 or data[2] != 0x42 or data[3] != 0x53 or data[4] != 2 {
-        return false
-    }
-    alloc saved_ram_size := ss_get_i32(data, HDR_LEN - 4)
-    if saved_ram_size < 0 or HDR_LEN + MEM_FIXED + saved_ram_size > n {
-        return false
-    }
-    alloc pos := 5
-
-    # CPU
-    reg_a := data[pos] pos += 1
-    reg_f := data[pos] & 0xF0 pos += 1
-    reg_b := data[pos] pos += 1
-    reg_c := data[pos] pos += 1
-    reg_d := data[pos] pos += 1
-    reg_e := data[pos] pos += 1
-    reg_h := data[pos] pos += 1
-    reg_l := data[pos] pos += 1
-    reg_sp := ss_get_u16(data, pos) pos += 2
-    reg_pc := ss_get_u16(data, pos) pos += 2
-    ime := data[pos] pos += 1
-    ime_delay := data[pos] pos += 1
-    halted := data[pos] != 0 pos += 1
-    halt_bug := data[pos] != 0 pos += 1
-    double_speed := data[pos] != 0 pos += 1
-    speed_switch := data[pos] != 0 pos += 1
-    total_cycles := ss_get_i64(data, pos) pos += 8
-
-    # Interrupts, joypad, serial, timer
-    reg_ie := data[pos] pos += 1
-    reg_if := data[pos] & 0x1F pos += 1
-    reg_p1 := data[pos] & 0x30 pos += 1
-    reg_sb := data[pos] pos += 1
-    reg_sc := data[pos] pos += 1
-    serial_active := data[pos] != 0 pos += 1
-    ser_at := ss_get_time(data, pos) pos += 4
-    serial_pending_byte := ss_get_i32(data, pos) pos += 4
-    ds := 0
-    mc := 4
-    if double_speed { ds := 1 mc := 2 }
-    div_zero := now - (ss_get_u16(data, pos) >> ds) pos += 2
-    tima_t := now
-    reg_tima := data[pos] pos += 1
-    reg_tma := data[pos] pos += 1
-    reg_tac := data[pos] & 0x07 pos += 1
-    tima_state := data[pos] pos += 1
-    tmr_at := ss_get_time(data, pos) pos += 4
-
-    # MBC & RTC
-    mbc_ram_enable := data[pos] != 0 pos += 1
-    mbc_rom_lo := data[pos] pos += 1
-    mbc_rom_hi := data[pos] pos += 1
-    mbc_mode := data[pos] pos += 1
-    mbc_ram_reg := data[pos] pos += 1
-    mbc_rtc_sel := data[pos] pos += 1
-    mbc_rtc_latch := data[pos] pos += 1
-    rtc_s := data[pos] pos += 1
-    rtc_m := data[pos] pos += 1
-    rtc_h := data[pos] pos += 1
-    rtc_dl := data[pos] pos += 1
-    rtc_dh := data[pos] pos += 1
-    rtc_lat_s := data[pos] pos += 1
-    rtc_lat_m := data[pos] pos += 1
-    rtc_lat_h := data[pos] pos += 1
-    rtc_lat_dl := data[pos] pos += 1
-    rtc_lat_dh := data[pos] pos += 1
-    rtc_last_ms := ss_get_i64(data, pos) pos += 8
-
-    # GBC banking & HDMA
-    vram_bank := data[pos] & 1 pos += 1
-    wram_bank_reg := data[pos] & 7 pos += 1
-    hdma_src := ss_get_u16(data, pos) pos += 2
-    hdma_dst := 0x8000 | (ss_get_u16(data, pos) & 0x1FF0) pos += 2
-    hdma_remain := data[pos] pos += 1
-    hdma_active := data[pos] != 0 pos += 1
-    hdma_general := data[pos] != 0 pos += 1
-    hdma_go := data[pos] != 0 pos += 1
-    reg_bcps := data[pos] pos += 1
-    reg_ocps := data[pos] pos += 1
-    reg_opri := data[pos] & 1 pos += 1
-
-    # PPU
-    reg_lcdc := data[pos] pos += 1
-    reg_stat := data[pos] & 0x78 pos += 1
-    reg_scy := data[pos] pos += 1
-    reg_scx := data[pos] pos += 1
-    reg_ly := data[pos] pos += 1
-    reg_lyc := data[pos] pos += 1
-    reg_bgp := data[pos] pos += 1
-    reg_obp0 := data[pos] pos += 1
-    reg_obp1 := data[pos] pos += 1
-    reg_wy := data[pos] pos += 1
-    reg_wx := data[pos] pos += 1
-    line_t := ss_get_time(data, pos) pos += 4
-    ppu_at := ss_get_time(data, pos) pos += 4
-    m0_t := ss_get_time(data, pos) pos += 4
-    ppu_st := data[pos] pos += 1
-    ppu_mode := data[pos] & 3 pos += 1
-    irq_mode := data[pos] - 1 pos += 1
-    cur_line := data[pos] pos += 1
-    ly_cmp := data[pos] - 1 pos += 1
-    m3_off := data[pos] pos += 1
-    m3_state := data[pos] pos += 1
-    win_line := data[pos] - 1 pos += 1
-    lyc_hit := data[pos] != 0 pos += 1
-    lyc_flag := data[pos] != 0 pos += 1
-    vram_rlock := data[pos] != 0 pos += 1
-    vram_wlock := data[pos] != 0 pos += 1
-    oam_rlock := data[pos] != 0 pos += 1
-    oam_wlock := data[pos] != 0 pos += 1
-    pal_lock := data[pos] != 0 pos += 1
-    obj_n := data[pos] pos += 1
-    alloc oi := 0
-    loop oi < 10 {
-        oam_x_buf[oi] := data[pos] pos += 1
-        oam_idx_buf[oi] := data[pos] pos += 1
-        oi += 1
-    }
-    wy_triggered := data[pos] != 0 pos += 1
-    stat_irq_line := data[pos] != 0 pos += 1
-
-    # HALT, STOP and the OAM DMA
-    stopped := data[pos] != 0 pos += 1
-    halt_t := ss_get_time(data, pos) pos += 4
-    halt_mode := data[pos] pos += 1
-    wake_at := ss_get_time(data, pos) pos += 4
-    dma_src := ss_get_u16(data, pos) pos += 2
-    dma_n := data[pos] pos += 1
-    dma_byte := data[pos] pos += 1
-    dma_on := data[pos] != 0 pos += 1
-    dma_bus := data[pos] != 0 pos += 1
-    dma_at := ss_get_time(data, pos) pos += 4
-    dma_left := ss_get_i32(data, pos) pos += 4
-    apu_t := now
-
-    # APU
-    apu_power := data[pos] != 0 pos += 1
-    apu_fs_timer := ss_get_i32(data, pos) pos += 4
-    apu_fs_step := data[pos] & 7 pos += 1
-    apu_sample_acc := ss_get_i32(data, pos) pos += 4
-    apu_cap_l := ss_get_i32(data, pos) pos += 4
-    apu_cap_r := ss_get_i32(data, pos) pos += 4
-
-    nr10 := data[pos] pos += 1 nr11 := data[pos] pos += 1 nr12 := data[pos] pos += 1 nr13 := data[pos] pos += 1 nr14 := data[pos] pos += 1
-    nr21 := data[pos] pos += 1 nr22 := data[pos] pos += 1 nr23 := data[pos] pos += 1 nr24 := data[pos] pos += 1
-    nr30 := data[pos] pos += 1 nr31 := data[pos] pos += 1 nr32 := data[pos] pos += 1 nr33 := data[pos] pos += 1 nr34 := data[pos] pos += 1
-    nr41 := data[pos] pos += 1 nr42 := data[pos] pos += 1 nr43 := data[pos] pos += 1 nr44 := data[pos] pos += 1
-    nr50 := data[pos] pos += 1 nr51 := data[pos] pos += 1
-
-    ch1_on := data[pos] != 0 pos += 1
-    ch1_freq := ss_get_u16(data, pos) pos += 2
-    ch1_period := ss_get_i32(data, pos) pos += 4
-    ch1_timer := ss_get_i32(data, pos) pos += 4
-    ch1_duty := data[pos] & 3 pos += 1
-    ch1_duty_pos := data[pos] & 7 pos += 1
-    ch1_vol := data[pos] pos += 1
-    ch1_env_timer := data[pos] pos += 1
-    ch1_len := ss_get_u16(data, pos) pos += 2
-    ch1_len_en := data[pos] != 0 pos += 1
-    ch1_sweep_shadow := ss_get_u16(data, pos) pos += 2
-    ch1_sweep_timer := data[pos] pos += 1
-    ch1_sweep_en := data[pos] != 0 pos += 1
-    ch1_sweep_neg_used := data[pos] != 0 pos += 1
-
-    ch2_on := data[pos] != 0 pos += 1
-    ch2_freq := ss_get_u16(data, pos) pos += 2
-    ch2_period := ss_get_i32(data, pos) pos += 4
-    ch2_timer := ss_get_i32(data, pos) pos += 4
-    ch2_duty := data[pos] & 3 pos += 1
-    ch2_duty_pos := data[pos] & 7 pos += 1
-    ch2_vol := data[pos] pos += 1
-    ch2_env_timer := data[pos] pos += 1
-    ch2_len := ss_get_u16(data, pos) pos += 2
-    ch2_len_en := data[pos] != 0 pos += 1
-
-    ch3_on := data[pos] != 0 pos += 1
-    ch3_freq := ss_get_u16(data, pos) pos += 2
-    ch3_period := ss_get_i32(data, pos) pos += 4
-    ch3_timer := ss_get_i32(data, pos) pos += 4
-    ch3_pos := data[pos] & 31 pos += 1
-    ch3_len := ss_get_u16(data, pos) pos += 2
-    ch3_len_en := data[pos] != 0 pos += 1
-
-    ch4_on := data[pos] != 0 pos += 1
-    ch4_period := ss_get_i32(data, pos) pos += 4
-    ch4_timer := ss_get_i32(data, pos) pos += 4
-    ch4_lfsr := ss_get_u16(data, pos) pos += 2
-    ch4_vol := data[pos] pos += 1
-    ch4_env_timer := data[pos] pos += 1
-    ch4_len := ss_get_u16(data, pos) pos += 2
-    ch4_len_en := data[pos] != 0 pos += 1
-
-    pos += 4 # saved_ram_size already validated atomically above
-
-    bytes_copy(data, pos, vram, 0, 16384) pos += 16384
-    bytes_copy(data, pos, wram, 0, 32768) pos += 32768
-    bytes_copy(data, pos, oam, 0, 160) pos += 160
-    bytes_copy(data, pos, hram, 0, 128) pos += 128
-    bytes_copy(data, pos, io, 0, 128) pos += 128
-    bytes_copy(data, pos, bg_cram, 0, 64) pos += 64
-    bytes_copy(data, pos, obj_cram, 0, 64) pos += 64
-    bytes_copy(data, pos, wave_ram, 0, 16) pos += 16
-    if saved_ram_size > 0 and ram_size > 0 {
-        alloc copy_n := saved_ram_size
-        if copy_n > ram_size {
-            copy_n := ram_size
-        }
-        bytes_copy(data, pos, eram, 0, copy_n)
+    st_buf := data
+    st_mode := ST_LOAD
+    st_pos := 5
+    alloc saved_ram := st(0, 4)
+    if saved_ram < 0 or need + saved_ram > n { return false }
+    apu_flush()
+    state_fields()
+    state_memory(st_pos)
+    if saved_ram > ram_size { saved_ram := ram_size }
+    if saved_ram > 0 {
+        bytes_copy(data, st_pos + MEM_SIZE, eram, 0, saved_ram)
         sram_dirty_flag := true
     }
+    st_buf := to_bytes([])
 
-    if ch1_period <= 0 { ch1_period := 4 }
-    if ch2_period <= 0 { ch2_period := 4 }
-    if ch3_period <= 0 { ch3_period := 2 }
-    if ch4_period <= 0 { ch4_period := 8 }
-
-    # Recompute derived offsets & RGB palette caches.
+    # What follows from the rest.
     vram_off := (vram_bank * 8192) - 0x8000
     if wram_bank_reg == 0 { wram_bank := 1 } else { wram_bank := wram_bank_reg }
     wramx_off := (wram_bank * 4096) - 0xD000
+    sweep_t := apu_ticks()
+    apu_plan()
     update_mbc_offsets()
     rebuild_dmg_palettes()
     rebuild_cgb_palettes()
