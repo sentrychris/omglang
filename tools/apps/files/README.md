@@ -31,8 +31,9 @@ yet.
   when all of it has been copied, and only what has not changed since.
 - Closing the window stops what is going on: what has been copied or
   moved by then stays, and the file in hand is left alone.
-- What a link leads to is never copied through the link or deleted with
-  it.
+- A link is copied as a link that says the same, and what it leads to is
+  never copied through it or deleted with it. Copies keep the times and
+  the rights of the originals.
 
 The bin is the one of the other Linux desktops
 (`~/.local/share/Trash`, and `.Trash-1000` on other disks for the user
@@ -100,21 +101,17 @@ nothing by how it begins. A program is never run without a question.
 
 ## Not there yet
 
-Dragging files to and from other programs, tabs, small pictures of what is in a
-file, looking into archives, and changing who may read a file. Links are
-left out of copies, and it says so: OMG cannot make them yet. Copies have
-the time when they were made, for the same reason. When something is moved
-to another disk with a link in it, all of it stays where it was, beside
-the copy.
-
-A folder with tens of thousands of files takes seconds to open; that
-is the sorting in `read_dir`.
+Dragging files to and from other programs, tabs, small pictures of what
+is in a file, and looking into archives. A pipe or a device is left out
+of copies, and it says so; when something with one in it is moved to
+another disk, all of it stays where it was, beside the copy.
 
 ## Files
 
 | File | |
 | --- | --- |
 | `files.omg` | the program: opens the window |
+| `about.omg` | the properties: whose a file is, and who may do what with it |
 | `manager.omg` | the window: places, menus, going about, what is done on which key |
 | `listing.omg` | the table of files |
 | `ask.omg` | the questions: a name, something in the way, which program |
