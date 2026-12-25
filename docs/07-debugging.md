@@ -125,6 +125,8 @@ a C program. A method is `break 'Dog.speak'`. The rest of what to know:
 - [`scripts/gdb-omg.py`](../scripts/gdb-omg.py) is what shows values as
   in the source. Without it gdb shows their parts, `{kind = Int, int = 1}`,
   and `print names.list->items[2]` looks into them.
+- A variable of the top level that no proc uses belongs to `<top-level>`:
+  from inside a proc, go `up` to there before `print` finds it.
 - gdb reads expressions as C, on the parts: write `total.int == 3` in a
   condition, not `total == 3`. Assigning to a variable is not safe:
   nothing counts the reference, and a loop may have a copy in a register.

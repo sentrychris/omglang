@@ -4071,6 +4071,7 @@ alloc mg_lines := []
 alloc mg_info := {}
 alloc mg_globals := {}         # name -> bss offset of its slot
 alloc mg_gsafe := {}           # global name -> index of the top level's store that makes it certainly set
+alloc mg_own := []             # variables of the top level that no proc works with: they are in its frame
 alloc mg_first_call := 0
 alloc mg_fn_labels := {}
 alloc mg_rows := {}            # proc name -> its row in the table of names
@@ -4125,6 +4126,13 @@ alloc mg_undef := {}
 alloc mg_opt := true           # make a fast version of every proc at all
 alloc mg_fast := false         # the fast version is being generated
 alloc mg_two := false          # this proc gets both versions
+alloc mg_parts := false        # only its loops do: this is the top level
+alloc mg_apart := false        # and what is being compiled is in none of them
+alloc mg_part_lo := 0          # the first instruction of the top level
+alloc mg_part_end := -1        # the last one of the outermost loop being compiled
+alloc mg_part_facts := {}      # the facts that hold wherever it is left
+alloc mg_part_middle := false  # does a jump lead into the middle of one?
+alloc mg_part_door := {}       # instruction behind such a loop that is no jump target -> its label
 alloc mg_facts := {}           # fast: slot displacement -> what is known of the slot (mg_copy_facts)
 alloc mg_homes := {}           # fast: slot displacement -> its register in the loop being compiled
 alloc mg_fhomes := {}          # fast: the same for when it holds a Float: 16 + the xmm register
@@ -4154,6 +4162,7 @@ alloc mg_deopts := {}          # instruction -> the changeovers asked for there
 alloc mg_slow_jl := {}         # the careful version's jump labels
 alloc mg_used_slow := false    # did the fast version refer to the careful one?
 alloc mg_slow_heads := {}      # the loops it goes to the head of there
+alloc mg_second := false       # the careful version is being generated after the fast one
 alloc mg_live := none          # which instructions the careful version needs
 alloc mg_fast_jl := {}         # and the fast version's
 alloc mg_jt := -1              # the instruction a conditional jump being compiled goes to
@@ -4922,15 +4931,88 @@ proc mg_to(t) {
 
 # Fast version: a jump forward to instruction `t` leaves from here.
 proc mg_edge(t) {
-    if mg_fast == false or t <= mg_at {
+    if (mg_fast == false and mg_apart == false) or t <= mg_at {
         return false
     }
+    alloc known := mg_facts
+    if mg_apart {
+        if mg_deep[t - mg_part_lo] > 0 and mg_heads_part(t) == false { mg_part_middle := true }
+    } elif mg_parts and t > mg_part_end {
+        known := mg_part_facts
+    }
     if has_key(mg_pending, t) {
-        mg_pending[t] := mg_both(mg_pending[t], mg_facts)
+        mg_pending[t] := mg_both(mg_pending[t], known)
     } else {
-        mg_pending[t] := mg_copy_facts(mg_facts)
+        mg_pending[t] := mg_copy_facts(known)
     }
     return false
+}
+
+# --- the top level in parts ---
+#
+# Code outside of procs runs once, except for its loops. Only these get two
+# versions; what is between them, which can be long in a program with many
+# modules, is there once, compiled as in the careful version. Both versions
+# of a loop go on there when it ends. So what is taken for granted from then
+# on has to hold for both of them: it is what was known before the loop of
+# the variables that it does not store into.
+
+# Is instruction i the head of a loop that is in no other?
+proc mg_heads_part(i) {
+    return has_key(mg_loop_end, i) and mg_loop_in[i] < 0
+}
+
+# The version with the loops that are fast is at instruction i, with d
+# operands.
+proc mg_enter_part(i, d) {
+    alloc inside := mg_deep[i - mg_part_lo] > 0
+    if mg_part_end >= 0 and i > mg_part_end {
+        # Behind a loop.
+        mg_part_end := -1
+        mg_ranges := {}
+        mg_homes := {}
+        mg_fhomes := {}
+        if mg_reach { mg_flush_canon(0) }
+        mg_facts := mg_copy_facts(mg_part_facts)
+        if has_key(mg_jl, i) == false {
+            mg_part_door[i] := x_new_label()
+            x_bind(mg_part_door[i])
+            mg_reset_vs(d)
+            mg_reach := true
+        }
+    }
+    mg_apart := inside == false
+    mg_fast := inside
+    if inside and mg_part_end < 0 {
+        mg_part_facts := mg_copy_facts(mg_sure)
+        for head, end in mg_loop_all {
+            if i <= end and int(head) <= i and end > mg_part_end { mg_part_end := end }
+        }
+    }
+}
+
+# The facts that hold behind the outermost loop with the head i as well, when
+# these hold in front of it.
+proc mg_facts_behind(i, known) {
+    alloc out := mg_copy_facts(known)
+    for k in i..=mg_part_end {
+        alloc op := mg_code[k][0]
+        if op == "STORE" or op == "STORE_LOCAL" {
+            alloc disp := mg_plain_slot(mg_code[k][1])
+            if disp != false and has_key(out, disp) and has_key(mg_sure, disp) == false { dict_delete(out, disp) }
+        }
+    }
+    return out
+}
+
+# The careful version is at instruction i, behind a loop.
+proc mg_leave_part(i) {
+    if mg_reach {
+        mg_flush_canon(0)
+        x_jmp(has_key(mg_fast_jl, i) ? mg_fast_jl[i] : mg_part_door[i])
+    }
+    mg_reset_vs(0)
+    mg_reach := false
 }
 
 # Fast version: the facts that hold at the jump target `i`, which is
@@ -4948,6 +5030,7 @@ proc mg_label_facts(i) {
     } else {
         k := mg_copy_facts(mg_sure)
     }
+    if mg_parts and mg_heads_part(i) and mg_part_middle == false { mg_part_facts := mg_facts_behind(i, k) }
     if has_key(mg_loop_end, i) {
         # What the loop assigns something other than arithmetic to is
         # not worth promising.
@@ -9001,6 +9084,18 @@ proc mg_settle_var(base, disp) {
     return false
 }
 
+# Between the loops of the top level: the top entry goes into the slot at
+# `disp`. What is known of it is for the loops after this.
+proc mg_note_stored(disp) {
+    if has_key(mg_sure, disp) { return false }
+    alloc ty := mg_ty(mg_vs[mg_vn - 1])
+    if ty == TY_INT or ty == TY_FLOAT {
+        mg_facts[disp] := [disp, ty == TY_INT ? TAG_INT : TAG_FLOAT, -1]
+    } elif has_key(mg_facts, disp) {
+        dict_delete(mg_facts, disp)
+    }
+}
+
 # STORE (is_local false) and STORE_LOCAL of the top entry.
 proc mg_store_var(name, is_local, i) {
     mg_free_acc(1)
@@ -9014,6 +9109,7 @@ proc mg_store_var(name, is_local, i) {
                 x_jcc(CC_E, mg_undef_label(name))
             }
             mg_settle_var(RBP, v[1])
+            if mg_apart { mg_note_stored(v[1]) }
             if mg_fast {
                 alloc range := mg_range(mg_vs[mg_vn - 1])
                 mg_store_fast(v[1])
@@ -9659,6 +9755,7 @@ proc mg_find_live(lo, hi, depths) {
 # The careful version that comes to a loop goes on in the fast one, unless
 # that takes something for granted there which does not hold.
 proc mg_stays_careful(t) {
+    if mg_parts and mg_deep[t - mg_part_lo] == 0 { return false }
     if has_key(mg_loop_end, t) == false { return true }
     if has_key(mg_heads, t) {
         for key in mg_heads[t] {
@@ -9708,7 +9805,7 @@ proc mg_park_for(op) {
 # version's label for every jump target.
 # Of the careful version only what mg_find_live found is written.
 proc mg_run(lo, hi, depths, jl) {
-    mg_reach := mg_live == none or mg_live[0] != 0
+    mg_reach := mg_second == false or (mg_parts == false and (mg_live == none or mg_live[0] != 0))
     mg_jl := jl
     mg_ranges := {}
     mg_pre := {}
@@ -9722,6 +9819,15 @@ proc mg_run(lo, hi, depths, jl) {
             continue
         }
         mg_at := i
+        if mg_parts {
+            if mg_second == false {
+                mg_enter_part(i, d)
+            } elif mg_deep[i - lo] == 0 {
+                mg_leave_part(i)
+                i := i + 1
+                continue
+            }
+        }
         alloc left_out := mg_live != none and mg_live[i - lo] == 0
         if left_out {
             if has_key(jl, i) == false or (mg_reach == false and has_key(mg_pre, i) == false) {
@@ -9741,7 +9847,7 @@ proc mg_run(lo, hi, depths, jl) {
             if has_key(mg_pre, i) {
                 x_bind(mg_pre[i])
             }
-            if mg_fast {
+            if mg_fast or mg_apart {
                 mg_label_facts(i)
             } elif mg_two and (mg_reach or has_key(mg_pre, i)) and has_key(mg_loop_end, i) {
                 alloc re := x_new_label()
@@ -9815,12 +9921,10 @@ proc mg_run(lo, hi, depths, jl) {
             mg_split(arg)
         } elif op == "JUMP" {
             mg_land()
-            if mg_fast {
-                if arg <= i {
-                    mg_back_checks(arg)
-                } else {
-                    mg_edge(arg)
-                }
+            if mg_fast and arg <= i {
+                mg_back_checks(arg)
+            } else {
+                mg_edge(arg)
             }
             mg_flush_canon(0)
             # A jump to the very next live instruction is no jump.
@@ -9935,7 +10039,7 @@ proc mg_run(lo, hi, depths, jl) {
         } elif op == "MAKE_FUNC" {
             mg_make_func(arg, i)
         } elif op == "SETUP_EXCEPT" {
-            if mg_fast {
+            if mg_fast or mg_apart {
                 # Control can arrive at the handler from anywhere in the body.
                 mg_pending[arg] := mg_copy_facts(mg_sure)
             }
@@ -10029,7 +10133,19 @@ proc mg_body(name, lo, hi, label) {
     alloc fn_np := 0
     alloc fn_nslots := 0
     alloc fn_base := 0
-    if name != "" {
+    if name == "" {
+        for nm in mg_own {
+            fn_nslots := fn_nslots + 1
+            alloc disp := 0 - 16 * fn_nslots
+            mg_vars[nm] := [MV_PLAIN, disp]
+            alloc set := kinds.always_set("", nm)
+            if set { mg_safe[nm] := -1 }
+            mg_note_kinds(nm, disp, set)
+            append(mg_slots, disp)
+            x_push_i(set and has_key(mg_sure, disp) ? mg_sure[disp][1] : TAG_UNSET)
+            x_push(RAX)
+        }
+    } else {
         alloc info := mg_info[name]
         alloc params := info["params"]
         alloc boxed := info["boxed_set"]
@@ -10134,9 +10250,12 @@ proc mg_body(name, lo, hi, label) {
             }
             pi := pi + 1
         }
-        # Locals that are certainly bound before a given point need no
-        # "is it set" test after it.
-        alloc cover := be.covered(mg_code, lo, hi)
+    }
+    # Locals that are certainly bound before a given point need no
+    # "is it set" test after it.
+    alloc cover := []
+    if name != "" or length(mg_own) > 0 {
+        cover := be.covered(mg_code, lo, hi)
         alloc ii := lo
         loop ii < hi {
             alloc op := mg_code[ii][0]
@@ -10146,7 +10265,7 @@ proc mg_body(name, lo, hi, label) {
                     alloc b := be.strip_mod_prefix(nm)
                     if b != false { nm := b }
                 }
-                if has_key(mg_safe, nm) == false {
+                if has_key(mg_vars, nm) and has_key(mg_safe, nm) == false {
                     mg_safe[nm] := ii
                 }
             }
@@ -10177,14 +10296,20 @@ proc mg_body(name, lo, hi, label) {
     # What lays a value out in an f-string takes values of every kind, so the
     # fast version only guesses wrong: without it a format takes 230 ns and
     # not 280, and 23 KB and not 35.
-    if name != "" and mg_opt and name != "__omg_format" {
+    if (name != "" or length(mg_own) > 0) and mg_opt and name != "__omg_format" {
         mg_two := true
         mg_fast := true
-        for key in dict_keys(targets) {
-            mg_slow_jl[key] := x_new_label()
-        }
         mg_guess_seqs(lo, hi, depths, targets)
         mg_find_loops(lo, hi, targets, cover, depths)
+        mg_parts := name == ""
+        mg_part_lo := lo
+        mg_part_end := -1
+        mg_part_facts := {}
+        mg_part_middle := false
+        mg_part_door := {}
+        for key in targets {
+            mg_slow_jl[key] := mg_parts and mg_deep[int(key) - lo] == 0 ? jl[key] : x_new_label()
+        }
         alloc ii := lo
         loop ii < hi {
             if mg_code[ii][0] == "INDEX" and depths[ii - lo] >= 0 and mg_in_float_loop(ii) == false and mg_feeds_int(ii, lo, hi, depths, targets) {
@@ -10200,8 +10325,9 @@ proc mg_body(name, lo, hi, label) {
         x_leave()
         x_ret_n(16 * mg_nparams)
     }
-    if mg_fast {
+    if mg_two {
         mg_fast := false
+        mg_apart := false
         if mg_used_slow {
             # The careful version: same frame, same way out.
             mg_fast_jl := jl
@@ -10209,13 +10335,16 @@ proc mg_body(name, lo, hi, label) {
             mg_dl_at := -1
             mg_reset_vs(0)
             mg_live := mg_find_live(lo, hi, depths)
+            mg_second := true
             mg_run(lo, hi, depths, mg_slow_jl)
+            mg_second := false
             mg_live := none
             if mg_reach {
                 x_jmp(mg_ret_label)
             }
         }
         mg_two := false
+        mg_parts := false
     }
     mg_emit_deferred()
     return false
@@ -11234,13 +11363,6 @@ proc mg_setup(parsed) {
     mg_last_file := -1
     alloc globals := be.collect_globals(mg_code)
     mg_info := be.analyze_all_functions(mg_code, mg_funcs, globals)
-    alloc gnames := dict_keys(globals)
-    alloc base := x_bss(16 * length(gnames))
-    alloc k := 0
-    for nm in gnames {
-        mg_globals[nm] := base + 16 * k
-        k := k + 1
-    }
     for nm in dict_keys(mg_funcs) {
         mg_fn_labels[nm] := x_new_label()
     }
@@ -11265,13 +11387,6 @@ proc mg_setup(parsed) {
     }
     sources.start(mg_code, mg_funcs, mg_info, main_end)
     kinds.start(mg_code, mg_funcs, mg_info, main_end, sources.jumped_to())
-    mg_global_tags := {}
-    mg_light_globals := {}
-    for nm in gnames {
-        alloc can_be := kinds.held("", nm)
-        if can_be & ~MG_NO_HEAP == 0 { mg_light_globals[mg_globals[nm]] := true }
-        if has_key(MG_TAG_OF, can_be) { mg_global_tags[mg_globals[nm]] := MG_TAG_OF[can_be] }
-    }
     # Where the globals are set that are on every path.
     pp_raw := false
     pp_run(mg_code, 0, main_end)
@@ -11290,12 +11405,41 @@ proc mg_setup(parsed) {
         }
         i := i + 1
     }
+    alloc fixed := kinds.fixed_lists()
+    mg_code := kinds.shorter(main_end, mg_lines)
+    mg_own := mg_find_own(globals, fixed, main_end)
+    for nm in mg_own { dict_delete(globals, nm) }
+    alloc gnames := dict_keys(globals)
+    alloc base := x_bss(16 * length(gnames))
+    for k, nm in gnames { mg_globals[nm] := base + 16 * k }
+    mg_global_tags := {}
+    mg_light_globals := {}
+    for nm in gnames {
+        alloc can_be := kinds.held("", nm)
+        if can_be & ~MG_NO_HEAP == 0 { mg_light_globals[mg_globals[nm]] := true }
+        if has_key(MG_TAG_OF, can_be) { mg_global_tags[mg_globals[nm]] := MG_TAG_OF[can_be] }
+    }
     mg_fixed := {}
-    for nm, many in kinds.fixed_lists() {
+    for nm, many in fixed {
         mg_fixed[mg_globals[nm]] := [many, x_bss(kinds.held("", nm) == kinds.LIST ? 16 * many : many)]
     }
-    mg_code := kinds.shorter(main_end, mg_lines)
     return main_end
+}
+
+# The variables of the top level that no proc works with, if there is a loop
+# that they can be faster in: they are to it what its local variables are to
+# a proc. What has a fixed place in the program is better off there.
+proc mg_find_own(globals, fixed, main_end) {
+    alloc loops := false
+    for i in 0..main_end {
+        if mg_code[i][0] == "JUMP" and mg_code[i][1] <= i {
+            loops := true
+            break
+        }
+    }
+    if loops == false or mg_opt == false { return [] }
+    alloc shared := be.shared_globals(mg_code, mg_funcs, mg_info)
+    return [nm for nm in globals if has_key(shared, nm) == false and has_key(fixed, nm) == false]
 }
 
 proc gen_reset(os) {

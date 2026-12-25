@@ -418,9 +418,19 @@ One self-contained module. Entry point
   careful version. A wrong guess jumps (`mg_deopt`) to the same point
   in the careful version; loop heads can jump back. Of the careful
   version only what can be reached that way is written
-  (`mg_find_live`). Top-level code gets only the careful version, whole. `mg_opt := false` turns the fast version
+  (`mg_find_live`). `mg_opt := false` turns the fast version
   off, which is the first thing to try when a built program misbehaves
   and the VM does not.
+- **The top level is made in parts** (`mg_parts`). Its variables that no
+  proc works with (`be.shared_globals`) are in its frame, as a proc's
+  locals are, and its loops get two versions. What is between the loops is
+  there once and without guesses, since it runs once and is long in a
+  program of many modules (`mg_apart`). Both versions of a loop go on
+  there, so behind a loop only that counts as known which was known before
+  it of variables that it does not store into (`mg_part_facts`). Without a
+  loop all variables of the top level are in the zero-filled section and
+  there is nothing of this. Through C the same variables are locals of
+  `omg_main()`, unless it has a `try`: `setjmp` would lose their values.
 - **Variables of loops are in registers**, in the fast version only.
   `mg_facts` maps a frame slot to `[slot, tag, register]`: what the
   variable holds for certain, and where a copy of it is (-1: nowhere;
