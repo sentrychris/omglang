@@ -286,6 +286,8 @@ dns 192.168.1.1
 
 `address dhcp` is the same as no address. With DHCP the file can still name the DNS server; the gateway comes from DHCP. When a line makes no sense, nothing in the file counts, and `net` says which line it is. Changing the file is all it takes to change the network: the kernel reads it again within a second or so after something was written to the disk. The command `net` with an address writes it. Connections survive when the address stays the same.
 
+In the terminal of the desktop `net` does the same, and says how the network is; `admin net dhcp` for somebody who is not root. `ip` and `ss` show it as on Linux, `nc`, `curl` and `wget` use it. They are [commands like the others](../unix/README.md#the-network), and `tests/os-unix/network.sh` tries them in a machine.
+
 Before it uses an address, the kernel asks the network three times, in 0.6 seconds, whether somebody has it. If so, it refuses the address (to the DHCP server, too) and tries again after 10 seconds. When another machine takes the address later, the kernel keeps it, contradicts at most every 10 seconds, and `net` names the other one.
 
 With IPv6 nobody has to set anything up. The kernel makes an address for this network out of the number of the card (`fe80::…`) and asks for a router. If one says which network this is, the kernel takes one more address there. Its second half is random and changes with every start, so that nobody can recognise the machine by it. The router can name DNS servers too. A second one is used when the first does not answer, and so are other routers. Before it uses an address, the kernel asks for a second whether somebody has it. It makes up another random one in that case, up to three times. `/etc/network` can say more, on lines of their own:
