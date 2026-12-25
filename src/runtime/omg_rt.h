@@ -15,6 +15,17 @@
  * there (fork, pseudo-terminals) raises a catchable ValueError.
  * On Windows the supported C compilers are GCC and Clang (MinGW-w64).
  */
+
+/* A Float is rounded after every operation, as everywhere else. Left to
+ * themselves, compilers turn a multiplication and an addition into one
+ * step that rounds once where the processor has one (ARM does), and
+ * 1.1 % 0.1 is no longer 0.0. This has to come before any function. */
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
 #ifdef _WIN32
 /* C99 printf/scanf (%lld, %zu, two-digit exponents) from MinGW itself
  * rather than from the old msvcrt. Must precede every system header. */
