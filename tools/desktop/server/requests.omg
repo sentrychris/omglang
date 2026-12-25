@@ -1,0 +1,768 @@
+;;;omg
+
+# tools/desktop/server/requests.omg
+#
+# What programs ask for, and what they get for an answer. Only what a
+# program with one picture per window needs is here: windows, putting
+# pixels into them, properties, the clipboard and the keyboard table. A
+# request for anything else gets an error, as X11 has it, and programs
+# that ask whether an extension is there are told that it is not.
+
+import "wire.omg" as w
+import "peers.omg" as peers
+import "screen.omg" as screen
+import "windows.omg" as windows
+import "keyboard.omg" as keyboard
+import "clipboard.omg" as clipboard
+
+alloc COLORMAP := 0x20
+alloc VISUAL := 0x21
+alloc PROPERTY_MAX := 1048576        # bytes in one property
+alloc PROPERTIES_MAX := 200          # for one window
+
+alloc st := {secret: false, grabs: []}
+alloc cursors := {}                  # shapes by number, as programs made them
+
+# The shapes by their numbers in X11's font of pointers.
+alloc SHAPES := {
+    "12": "size-up", "14": "size-down", "52": "move", "58": "hand", "60": "hand",
+    "108": "size-h", "116": "size-v", "150": "wait", "152": "text"
+}
+
+# Programs have to know this to be let in; false lets anyone in.
+proc set_secret(bytes) {
+    st.secret := bytes
+    return none
+}
+
+# --- the greeting ------------------------------------------------------------------------
+
+proc refuse(p, why) {
+    alloc text := string_bytes(why)
+    alloc b := bytes_repeat(0, 8 + w.pad4(length(text)))
+    b[1] := length(text)
+    w.put16(b, 2, 11)
+    w.put16(b, 6, w.pad4(length(text)) // 4)
+    bytes_copy(text, 0, b, 8, length(text))
+    peers.send(p, b)
+    peers.flush(p)
+    peers.drop(p, why)
+    return none
+}
+
+# The first thing a program sends. Returns how many bytes that took, or
+# 0 when it is not all there yet.
+proc greet(p, b, have) {
+    if have < 12 {
+        return 0
+    }
+    if b[0] != 108 {
+        refuse(p, "only programs that send the least significant byte first can use this server")
+        return 0
+    }
+    alloc name_n := w.u16(b, 6)
+    alloc data_n := w.u16(b, 8)
+    alloc size := 12 + w.pad4(name_n) + w.pad4(data_n)
+    if name_n > 256 or data_n > 256 {
+        refuse(p, "this is not a greeting")
+        return 0
+    }
+    if have < size {
+        return 0
+    }
+    if st.secret != false {
+        alloc at := 12 + w.pad4(name_n)
+        if w.text(b, 12, name_n) != "MIT-MAGIC-COOKIE-1" or not same(b[at:at + data_n], st.secret) {
+            refuse(p, "the program does not know the secret of this display")
+            return 0
+        }
+    }
+    p.hello := true
+    peers.send(p, welcome(p))
+    return size
+}
+
+# Compare without giving away how much was right.
+proc same(a, b) {
+    if length(a) != length(b) {
+        return false
+    }
+    alloc diff := 0
+    for i, v in a {
+        diff := diff | (v ^ b[i])
+    }
+    return diff == 0
+}
+
+# The answer: one format, one screen, 24 bits of colour in 32.
+proc welcome(p) {
+    alloc b := bytes_repeat(0, 124)
+    b[0] := 1
+    w.put16(b, 2, 11)
+    w.put16(b, 6, 29)
+    w.put32(b, 12, p.base)
+    w.put32(b, 16, 0x1FFFFF)
+    w.put32(b, 20, 256)
+    w.put16(b, 24, 3)
+    w.put16(b, 26, 65535)
+    b[28] := 1
+    b[29] := 1
+    b[32] := 32
+    b[33] := 32
+    b[34] := keyboard.FIRST
+    b[35] := 255
+    b[40] := 79
+    b[41] := 77
+    b[42] := 71
+    b[44] := 24
+    b[45] := 32
+    b[46] := 32
+    alloc s := 52
+    w.put32(b, s, windows.ROOT)
+    w.put32(b, s + 4, COLORMAP)
+    w.put32(b, s + 8, 0xFFFFFF)
+    w.put16(b, s + 20, screen.width())
+    w.put16(b, s + 22, screen.height())
+    # 96 dots to an inch
+    w.put16(b, s + 24, screen.width() * 254 // 960)
+    w.put16(b, s + 26, screen.height() * 254 // 960)
+    w.put16(b, s + 28, 1)
+    w.put16(b, s + 30, 1)
+    w.put32(b, s + 32, VISUAL)
+    b[s + 38] := 24
+    b[s + 39] := 1
+    b[s + 40] := 24
+    w.put16(b, s + 42, 1)
+    w.put32(b, s + 48, VISUAL)
+    b[s + 52] := 4
+    b[s + 53] := 8
+    w.put16(b, s + 54, 256)
+    w.put32(b, s + 56, 0xFF0000)
+    w.put32(b, s + 60, 0x00FF00)
+    w.put32(b, s + 64, 0x0000FF)
+    return b
+}
+
+# --- requests -------------------------------------------------------------------------------
+
+proc fail(p, code, value, op) {
+    peers.send(p, w.error(p.seq, code, value, op))
+    return none
+}
+
+# Is this number one that the program may give to something new?
+proc fresh(p, id) {
+    return (id & -0x200000) == p.base and windows.find(id) == false
+}
+
+proc create_window(p, b, at, size) {
+    alloc id := w.u32(b, at + 4)
+    alloc parent := w.u32(b, at + 8)
+    alloc ww := w.u16(b, at + 16)
+    alloc h := w.u16(b, at + 18)
+    alloc mask := w.u32(b, at + 28)
+    if not fresh(p, id) { return fail(p, w.BAD_ID, id, 1) }
+    if parent != windows.ROOT { return fail(p, w.BAD_WINDOW, parent, 1) }
+    if ww == 0 or h == 0 { return fail(p, w.BAD_VALUE, 0, 1) }
+    if values_size(mask) > size - 32 { return fail(p, w.BAD_LENGTH, 0, 1) }
+    if windows.count_of(p) >= windows.WINDOWS_MAX or not windows.room_for(p, ww * h) {
+        return fail(p, w.BAD_ALLOC, 0, 1)
+    }
+    alloc win := windows.create(p, id, w.s16(b, at + 12), w.s16(b, at + 14), ww, h,
+        value(b, at + 32, mask, 1, 0) & 0xFFFFFF, value(b, at + 32, mask, 11, 0))
+    win.bare := value(b, at + 32, mask, 9, 0) != 0
+    if (mask & 16384) != 0 {
+        set_shape(win, value(b, at + 32, mask, 14, 0))
+    }
+    return none
+}
+
+# Values follow a request in the order of the bits in its mask.
+proc values_size(mask) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 32 {
+        n += (mask >> i) & 1
+        i += 1
+    }
+    return n * 4
+}
+
+proc value(b, at, mask, bit, otherwise) {
+    if ((mask >> bit) & 1) == 0 {
+        return otherwise
+    }
+    return w.u32(b, at + values_size(mask & ((1 << bit) - 1)))
+}
+
+proc set_shape(win, id) {
+    alloc shape := has_key(cursors, id) ? cursors[id] : "arrow"
+    win.cursor := shape
+    return none
+}
+
+proc change_window(p, b, at, size) {
+    alloc id := w.u32(b, at + 4)
+    alloc mask := w.u32(b, at + 8)
+    alloc win := windows.find(id)
+    if win == false { return fail(p, w.BAD_WINDOW, id, 2) }
+    if values_size(mask) > size - 12 { return fail(p, w.BAD_LENGTH, 0, 2) }
+    if (mask & 2048) != 0 {
+        alloc wants := value(b, at + 12, mask, 11, 0)
+        win.masks[p.slot] := wants
+        if win.peer != false and win.peer.fd == p.fd {
+            win.mask := wants
+        }
+    }
+    if win.peer == false or win.peer.fd != p.fd {
+        # of a window that belongs to another program one may only ask for news
+        return (mask & -2049) != 0 ? fail(p, w.BAD_ACCESS, id, 2) : none
+    }
+    if (mask & 2) != 0 {
+        win.back := value(b, at + 12, mask, 1, 0) & 0xFFFFFF
+    }
+    if (mask & 512) != 0 {
+        win.bare := value(b, at + 12, mask, 9, 0) != 0
+    }
+    if (mask & 16384) != 0 {
+        set_shape(win, value(b, at + 12, mask, 14, 0))
+    }
+    return none
+}
+
+# A window of the program's own, or an error and false.
+proc own(p, id, op) {
+    alloc win := windows.find(id)
+    if win == false {
+        fail(p, w.BAD_WINDOW, id, op)
+        return false
+    }
+    if win.peer == false or win.peer.fd != p.fd {
+        fail(p, w.BAD_ACCESS, id, op)
+        return false
+    }
+    return win
+}
+
+proc configure(p, b, at, size) {
+    alloc win := own(p, w.u32(b, at + 4), 12)
+    if win == false { return none }
+    alloc mask := w.u16(b, at + 8)
+    if values_size(mask) > size - 12 { return fail(p, w.BAD_LENGTH, 0, 12) }
+    alloc x := value(b, at + 12, mask, 0, win.x)
+    alloc y := value(b, at + 12, mask, 1, win.y)
+    alloc ww := value(b, at + 12, mask, 2, win.w) & 65535
+    alloc h := value(b, at + 12, mask, 3, win.h) & 65535
+    x := x >= 0x80000000 ? x - 0x100000000 : x
+    y := y >= 0x80000000 ? y - 0x100000000 : y
+    if ww == 0 or h == 0 { return fail(p, w.BAD_VALUE, 0, 12) }
+    if not windows.room_for(p, ww * h - win.w * win.h) {
+        return fail(p, w.BAD_ALLOC, 0, 12)
+    }
+    if (mask & 3) != 0 {
+        win.placed := true
+    }
+    if win.max or win.full {
+        # it gets the new size when it goes back to its own
+        win.saved := [win.saved[0], win.saved[1], ww, h]
+        windows.tell_size(win)
+    } elif (mask & 15) != 0 {
+        if windows.framed(win) {
+            alloc spot := windows.reachable(x, y, ww)
+            x := spot[0]
+            y := spot[1]
+        }
+        windows.place(win, x, y, ww, h)
+    }
+    if (mask & 64) != 0 and win.mapped and value(b, at + 12, mask, 6, 0) == 0 {
+        windows.raise_up(win)
+    }
+    return none
+}
+
+proc geometry(p, b, at) {
+    alloc id := w.u32(b, at + 4)
+    alloc win := windows.find(id)
+    if win == false { return fail(p, w.BAD_DRAWABLE, id, 14) }
+    alloc r := w.reply(p.seq, 24, 0)
+    w.put32(r, 8, windows.ROOT)
+    if win.peer == false {
+        w.put16(r, 16, screen.width())
+        w.put16(r, 18, screen.height())
+    } else {
+        w.put16(r, 12, win.x)
+        w.put16(r, 14, win.y)
+        w.put16(r, 16, win.w)
+        w.put16(r, 18, win.h)
+    }
+    peers.send(p, r)
+    return none
+}
+
+proc query_tree(p, b, at) {
+    alloc id := w.u32(b, at + 4)
+    alloc win := windows.find(id)
+    if win == false { return fail(p, w.BAD_WINDOW, id, 15) }
+    alloc ids := []
+    if id == windows.ROOT {
+        for other in windows.in_order() {
+            append(ids, other.id)
+        }
+    }
+    alloc r := w.reply(p.seq, 0, length(ids) * 4)
+    w.put32(r, 8, windows.ROOT)
+    w.put32(r, 12, id == windows.ROOT ? 0 : windows.ROOT)
+    w.put16(r, 16, length(ids))
+    for i, v in ids {
+        w.put32(r, 32 + i * 4, v)
+    }
+    peers.send(p, r)
+    return none
+}
+
+# --- properties ----------------------------------------------------------------------------------
+
+proc change_property(p, b, at, size) {
+    alloc mode := b[at + 1]
+    alloc id := w.u32(b, at + 4)
+    alloc name := w.u32(b, at + 8)
+    alloc kind := w.u32(b, at + 12)
+    alloc format := b[at + 16]
+    if size < 24 { return fail(p, w.BAD_LENGTH, 0, 18) }
+    if format != 8 and format != 16 and format != 32 { return fail(p, w.BAD_VALUE, format, 18) }
+    alloc n := w.u32(b, at + 20) * (format // 8)
+    if n > size - 24 { return fail(p, w.BAD_LENGTH, 0, 18) }
+    alloc data := b[at + 24:at + 24 + n]
+    if clipboard.handed(p, id, name, data) {
+        return none
+    }
+    alloc win := own(p, id, 18)
+    if win == false { return none }
+    if mode == 1 or mode == 2 {
+        if has_key(win.props, name) {
+            alloc old := win.props[name]
+            if old[0] != kind or old[1] != format { return fail(p, w.BAD_MATCH, 0, 18) }
+            data := mode == 1 ? data + old[2] : old[2] + data
+        }
+    } elif mode != 0 {
+        return fail(p, w.BAD_VALUE, mode, 18)
+    }
+    if length(data) > PROPERTY_MAX or (not has_key(win.props, name) and length(dict_keys(win.props)) >= PROPERTIES_MAX) {
+        return fail(p, w.BAD_ALLOC, 0, 18)
+    }
+    windows.set_property(win, name, kind, format, data)
+    took_property(win, name, format, data)
+    return none
+}
+
+# Some properties say what the server is to do with the window.
+proc took_property(win, name, format, data) {
+    alloc what := w.atom_name(name)
+    if what == "_NET_WM_NAME" {
+        windows.set_title(win, bytes_to_string(data))
+    } elif what == "WM_NAME" {
+        # Latin-1, and only when there is no better one
+        if not has_key(win.props, w.atom("_NET_WM_NAME", true)) {
+            alloc text := []
+            for c in data {
+                append(text, chr(c))
+            }
+            windows.set_title(win, list_join(text, ""))
+        }
+    } elif what == "WM_PROTOCOLS" and format == 32 {
+        win.polite := false
+        alloc i := 0
+        loop i + 4 <= length(data) {
+            if w.u32(data, i) == w.atom("WM_DELETE_WINDOW", true) {
+                win.polite := true
+            }
+            i += 4
+        }
+    } elif what == "_NET_WM_WINDOW_TYPE" and length(data) >= 4 {
+        alloc kind := w.atom_name(w.u32(data, 0))
+        alloc layer := windows.NORMAL
+        if kind == "_NET_WM_WINDOW_TYPE_DOCK" { layer := windows.BAR }
+        if kind == "_NET_WM_WINDOW_TYPE_DESKTOP" { layer := windows.DESKTOP }
+        if not win.mapped {
+            win.layer := layer
+        }
+    } elif (what == "_NET_WM_STRUT" or what == "_NET_WM_STRUT_PARTIAL") and length(data) >= 16 {
+        win.strut := [w.u32(data, 0), w.u32(data, 4), w.u32(data, 8), w.u32(data, 12)]
+        if win.mapped {
+            windows.area_changed()
+        }
+    } elif what == "_NET_WM_STATE" and not win.mapped {
+        # what it wants to be when it is shown
+        alloc i := 0
+        loop i + 4 <= length(data) {
+            alloc state := w.atom_name(w.u32(data, i))
+            if state == "_NET_WM_STATE_FULLSCREEN" { win.wanted := "full" }
+            if state == "_NET_WM_STATE_MAXIMIZED_VERT" and win.wanted == false { win.wanted := "max" }
+            i += 4
+        }
+    }
+    return none
+}
+
+proc delete_property(p, b, at) {
+    alloc win := own(p, w.u32(b, at + 4), 19)
+    if win != false and dict_delete(win.props, w.u32(b, at + 8)) {
+        windows.tell_property(win, w.u32(b, at + 8), true)
+    }
+    return none
+}
+
+proc get_property(p, b, at) {
+    alloc id := w.u32(b, at + 4)
+    alloc name := w.u32(b, at + 8)
+    alloc kind := w.u32(b, at + 12)
+    alloc from := w.u32(b, at + 16) * 4
+    alloc most := w.u32(b, at + 20) * 4
+    alloc win := windows.find(id)
+    if win == false { return fail(p, w.BAD_WINDOW, id, 20) }
+    if not has_key(win.props, name) {
+        peers.send(p, w.reply(p.seq, 0, 0))
+        return none
+    }
+    alloc [has, format, data] := win.props[name]
+    if kind != 0 and kind != has {
+        alloc r := w.reply(p.seq, format, 0)
+        w.put32(r, 8, has)
+        w.put32(r, 12, length(data))
+        peers.send(p, r)
+        return none
+    }
+    if from > length(data) { return fail(p, w.BAD_VALUE, from // 4, 20) }
+    alloc n := length(data) - from < most ? length(data) - from : most
+    alloc r := w.reply(p.seq, format, n)
+    w.put32(r, 8, has)
+    w.put32(r, 12, length(data) - from - n)
+    w.put32(r, 16, n // (format // 8))
+    bytes_copy(data, from, r, 32, n)
+    peers.send(p, r)
+    if b[at + 1] != 0 and from + n == length(data) and win.peer != false and win.peer.fd == p.fd {
+        dict_delete(win.props, name)
+        windows.tell_property(win, name, true)
+    }
+    return none
+}
+
+proc list_properties(p, b, at) {
+    alloc id := w.u32(b, at + 4)
+    alloc win := windows.find(id)
+    if win == false { return fail(p, w.BAD_WINDOW, id, 21) }
+    alloc names := dict_keys(win.props)
+    alloc r := w.reply(p.seq, 0, length(names) * 4)
+    w.put16(r, 8, length(names))
+    for i, name in names {
+        w.put32(r, 32 + i * 4, int(name))
+    }
+    peers.send(p, r)
+    return none
+}
+
+# --- messages between programs --------------------------------------------------------------------
+
+proc send_event(p, b, at) {
+    alloc id := w.u32(b, at + 4)
+    alloc e := b[at + 12:at + 44]
+    alloc code := e[0] & 127
+    if id == windows.ROOT {
+        if code == w.CLIENT_MESSAGE {
+            wish(p, e)
+        }
+        return none
+    }
+    if id == windows.HOLDER {
+        if code == w.SELECTION_DONE {
+            clipboard.answered(p, w.u32(e, 20) != 0)
+        }
+        return none
+    }
+    alloc win := windows.find(id)
+    if win == false { return fail(p, w.BAD_WINDOW, id, 25) }
+    # keys and clicks only come from the user
+    if code >= w.KEY_PRESS and code <= w.MOTION { return fail(p, w.BAD_ACCESS, id, 25) }
+    if win.peer.open {
+        e[0] := code | 128
+        w.put16(e, 2, win.peer.seq)
+        peers.send(win.peer, e)
+    }
+    return none
+}
+
+# What a shell, or a program for its own window, asks the server to do
+# with a window. These messages are what desktops on X11 have agreed on.
+proc wish(p, e) {
+    alloc win := windows.find(w.u32(e, 4))
+    if win == false or win.peer == false {
+        return none
+    }
+    alloc what := w.atom_name(w.u32(e, 8))
+    if what == "_NET_ACTIVE_WINDOW" {
+        windows.activate(win)
+    } elif what == "_NET_CLOSE_WINDOW" {
+        windows.close(win)
+    } elif what == "WM_CHANGE_STATE" and w.u32(e, 12) == 3 {
+        windows.minimise(win)
+    } elif what == "_NET_WM_STATE" {
+        alloc action := w.u32(e, 12)     # 0 off, 1 on, 2 the other way round
+        for at in [16, 20] {
+            alloc state := w.atom_name(w.u32(e, at))
+            if state == "_NET_WM_STATE_FULLSCREEN" {
+                windows.fullscreen(win, action == 2 ? not win.full : action == 1)
+            } elif state == "_NET_WM_STATE_MAXIMIZED_VERT" {
+                windows.maximise(win, action == 2 ? not win.max : action == 1)
+            }
+        }
+    }
+    return none
+}
+
+# --- everything --------------------------------------------------------------------------------------
+
+proc map_window(win) {
+    alloc wanted := win.wanted
+    win.wanted := false
+    windows.map(win)
+    if wanted == "full" { windows.fullscreen(win, true) }
+    if wanted == "max" { windows.maximise(win, true) }
+    return none
+}
+
+# The least number of bytes of each request that is looked at.
+alloc LEAST := {
+    "1": 32, "2": 12, "4": 8, "8": 8, "10": 8, "12": 12, "14": 8, "15": 8, "16": 8,
+    "17": 8, "18": 24, "19": 12, "20": 24, "21": 8, "22": 16, "23": 8, "24": 24,
+    "25": 44, "33": 16, "34": 12, "42": 12, "45": 12, "46": 8, "55": 16, "56": 12,
+    "60": 8, "72": 24, "84": 16, "94": 32, "95": 8, "98": 8, "101": 8
+}
+alloc least := list_repeat(4, 256)
+for op, n in LEAST {
+    least[int(op)] := n
+}
+
+# One request: `size` bytes from byte `at` of b.
+proc handle(p, b, at, size) {
+    p.seq := (p.seq + 1) & 65535
+    alloc op := b[at]
+    if size < least[op] {
+        return fail(p, w.BAD_LENGTH, 0, op)
+    }
+    if op == 72 {                                          # PutImage
+        alloc id := w.u32(b, at + 4)
+        alloc win := windows.find(id)
+        if win == false or win.peer == false or win.peer.fd != p.fd { return fail(p, w.BAD_DRAWABLE, id, op) }
+        alloc pw := w.u16(b, at + 12)
+        alloc ph := w.u16(b, at + 14)
+        if b[at + 1] != 2 or b[at + 21] != 24 { return fail(p, w.BAD_MATCH, 0, op) }
+        if pw * ph * 4 > size - 24 { return fail(p, w.BAD_LENGTH, 0, op) }
+        return windows.put(win, b, at + 24, pw, ph, w.s16(b, at + 16), w.s16(b, at + 18))
+    }
+    if op == 1 { return create_window(p, b, at, size) }
+    if op == 2 { return change_window(p, b, at, size) }
+    if op == 4 {                                           # DestroyWindow
+        alloc win := own(p, w.u32(b, at + 4), op)
+        return win == false ? none : windows.destroy(win)
+    }
+    if op == 8 {                                           # MapWindow
+        alloc win := own(p, w.u32(b, at + 4), op)
+        return win == false ? none : map_window(win)
+    }
+    if op == 10 {                                          # UnmapWindow
+        alloc win := own(p, w.u32(b, at + 4), op)
+        return win == false ? none : windows.unmap(win)
+    }
+    if op == 12 { return configure(p, b, at, size) }
+    if op == 14 { return geometry(p, b, at) }
+    if op == 15 { return query_tree(p, b, at) }
+    if op == 16 {                                          # InternAtom
+        alloc n := w.u16(b, at + 4)
+        if n > size - 8 { return fail(p, w.BAD_LENGTH, 0, op) }
+        alloc a := w.atom(w.text(b, at + 8, n), b[at + 1] == 0)
+        alloc r := w.reply(p.seq, 0, 0)
+        w.put32(r, 8, a)
+        return peers.send(p, r)
+    }
+    if op == 17 {                                          # GetAtomName
+        alloc name := w.atom_name(w.u32(b, at + 4))
+        if name == none { return fail(p, w.BAD_ATOM, w.u32(b, at + 4), op) }
+        alloc text := string_bytes(name)
+        alloc r := w.reply(p.seq, 0, length(text))
+        w.put16(r, 8, length(text))
+        bytes_copy(text, 0, r, 32, length(text))
+        return peers.send(p, r)
+    }
+    if op == 18 { return change_property(p, b, at, size) }
+    if op == 19 { return delete_property(p, b, at) }
+    if op == 20 { return get_property(p, b, at) }
+    if op == 21 { return list_properties(p, b, at) }
+    if op == 22 {                                          # SetSelectionOwner
+        alloc id := w.u32(b, at + 4)
+        if id != 0 and own(p, id, op) == false { return none }
+        return clipboard.set_owner(p, w.u32(b, at + 8), id)
+    }
+    if op == 23 {                                          # GetSelectionOwner
+        alloc r := w.reply(p.seq, 0, 0)
+        w.put32(r, 8, clipboard.owner(w.u32(b, at + 4)))
+        return peers.send(p, r)
+    }
+    if op == 24 {                                          # ConvertSelection
+        if own(p, w.u32(b, at + 4), op) == false { return none }
+        return clipboard.wanted(p, w.u32(b, at + 4), w.u32(b, at + 8), w.u32(b, at + 12), w.u32(b, at + 16), w.u32(b, at + 20))
+    }
+    if op == 25 { return send_event(p, b, at) }
+    if op == 33 {                                          # GrabKey
+        return grab_key(p, w.u32(b, at + 4), w.u16(b, at + 8), b[at + 10])
+    }
+    if op == 34 {                                          # UngrabKey
+        alloc keep := []
+        for g in st.grabs {
+            if g[0].fd != p.fd or (g[3] != b[at + 1] and b[at + 1] != 0) {
+                append(keep, g)
+            }
+        }
+        st.grabs := keep
+        return none
+    }
+    if op == 43 {                                          # GetInputFocus
+        alloc r := w.reply(p.seq, 1, 0)
+        alloc front := windows.front()
+        w.put32(r, 8, front == false ? 0 : front.id)
+        return peers.send(p, r)
+    }
+    if op == 84 {                                          # AllocColor
+        alloc r := w.reply(p.seq, 0, 0)
+        alloc red := w.u16(b, at + 8)
+        alloc green := w.u16(b, at + 10)
+        alloc blue := w.u16(b, at + 12)
+        w.put16(r, 8, red)
+        w.put16(r, 10, green)
+        w.put16(r, 12, blue)
+        w.put32(r, 16, ((red >> 8) << 16) | (green & 0xFF00) | (blue >> 8))
+        return peers.send(p, r)
+    }
+    if op == 94 {                                          # CreateGlyphCursor
+        alloc id := w.u32(b, at + 4)
+        if (id & -0x200000) != p.base { return fail(p, w.BAD_ID, id, op) }
+        alloc glyph := f"{w.u16(b, at + 16)}"
+        cursors[id] := has_key(SHAPES, glyph) ? SHAPES[glyph] : "arrow"
+        return none
+    }
+    if op == 95 {                                          # FreeCursor
+        dict_delete(cursors, w.u32(b, at + 4))
+        return none
+    }
+    if op == 98 {                                          # QueryExtension: there are none
+        return peers.send(p, w.reply(p.seq, 0, 0))
+    }
+    if op == 99 {                                          # ListExtensions
+        return peers.send(p, w.reply(p.seq, 0, 0))
+    }
+    if op == 101 {                                         # GetKeyboardMapping
+        alloc first := b[at + 4]
+        alloc n := b[at + 5]
+        if first < keyboard.FIRST or first + n > 256 { return fail(p, w.BAD_VALUE, first, op) }
+        return peers.send(p, keyboard.mapping(p.seq, first, n))
+    }
+    if op == 42 {                                          # SetInputFocus
+        alloc win := own(p, w.u32(b, at + 4), op)
+        if win != false and windows.can_focus(win) and windows.front() != false and windows.front().peer.fd == p.fd {
+            # only from one window of its own to another
+            windows.focus(win)
+        }
+        return none
+    }
+    # Fonts and drawing contexts are accepted and not needed: pixels come
+    # ready made.
+    if op == 45 or op == 46 or op == 55 or op == 56 or op == 60 or op == 104 or op == 127 {
+        return none
+    }
+    return fail(p, op < 128 ? w.BAD_IMPLEMENTATION : w.BAD_REQUEST, 0, op)
+}
+
+# Deal with all that has come in from a program.
+proc serve(p) {
+    alloc at := 0
+    if not p.hello {
+        at := greet(p, p.input, p.have)
+        if not p.hello {
+            return none
+        }
+    }
+    alloc b := p.input
+    loop p.open and p.have - at >= 4 {
+        alloc size := (b[at + 2] | (b[at + 3] << 8)) * 4
+        if size == 0 {
+            # this is how longer requests start, with an extension we do not have
+            peers.drop(p, "it sent a request without a length")
+            break
+        }
+        if p.have - at < size {
+            break
+        }
+        handle(p, b, at, size)
+        at += size
+    }
+    peers.used(p, at)
+    return none
+}
+
+# Hear of a key whatever window is in front. Not of one that types
+# something, unless Ctrl, Alt or the key with the logo is held as well: a
+# program could write down what is typed into others that way.
+proc grab_key(p, id, mods, key) {
+    if mods == 0x8000 or ((mods & 76) == 0 and keyboard.types(key - keyboard.FIRST)) {
+        return fail(p, w.BAD_ACCESS, key, 33)
+    }
+    for g in st.grabs {
+        if g[2] == mods and g[3] == key {
+            return g[0].fd == p.fd ? none : fail(p, w.BAD_ACCESS, key, 33)
+        }
+    }
+    if length(st.grabs) >= 256 {
+        return fail(p, w.BAD_ALLOC, 0, 33)
+    }
+    append(st.grabs, [p, id, mods, key])
+    return none
+}
+
+# Is there somebody who asked for this key, whatever window is in front?
+proc grabbed(key, mods) {
+    for g in st.grabs {
+        if g[0].open and g[3] == key and g[2] == mods {
+            return g
+        }
+    }
+    return false
+}
+
+proc forget(p) {
+    alloc keep := []
+    for g in st.grabs {
+        if g[0].fd != p.fd {
+            append(keep, g)
+        }
+    }
+    st.grabs := keep
+    for id in dict_keys(cursors) {
+        if (int(id) & -0x200000) == p.base {
+            dict_delete(cursors, id)
+        }
+    }
+    return none
+}
+
+# Every program has to fetch the table of keys again.
+proc layout_changed() {
+    for p in peers.all() {
+        if p.open and p.hello {
+            alloc b := w.event(p.seq, w.MAPPING_CHANGED, 0)
+            b[4] := 1
+            b[5] := keyboard.FIRST
+            b[6] := 248
+            peers.send(p, b)
+        }
+    }
+    return none
+}

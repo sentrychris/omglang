@@ -1,0 +1,266 @@
+;;;omg
+
+# tools/desktop/server/script.omg
+#
+# A user made of text, for tests: a file with one step on each line.
+# A step that depends on what a program does has to say what it waits for:
+# `wait`, `gone` and `until` do nothing else, and end the server with an
+# error when it does not happen.
+#
+#   run COMMAND ...            start a program on this display
+#   wait TITLE                 until a window with this title has drawn something
+#   gone TITLE                 until there is no window with this title
+#   until pixel X Y RRGGBB     until the screen has this colour there
+#   until clipboard TEXT       until this has been copied
+#   until cursor SHAPE         until the pointer looks like this
+#   move X Y                   put the pointer there
+#   down [N], up [N]           a mouse button
+#   click X Y [N]              all of it
+#   drag X Y X Y               with the left button, in ten steps
+#   wheel N                    notches: away from the user, or towards with a minus
+#   key NAME                   a key, down and up: a, A, enter, ctrl+c, alt+f4
+#   press NAME, release NAME   half of that, for keys that stay down
+#   type TEXT                  letter by letter
+#   layout NAME                another keyboard
+#   sleep MS
+#   echo TEXT                  print it
+#   windows                    print the windows, the topmost first
+#   clipboard                  print what was copied last
+#   cursor                     print the shape of the pointer
+#   pixel X Y                  print the colour there
+#   shot FILE                  save the picture as a PNG file
+#   quit                       stop the server
+#
+# Blank lines and those that start with # are left out.
+
+import "screen.omg" as screen
+import "windows.omg" as windows
+import "input.omg" as input
+import "keyboard.omg" as keyboard
+import "clipboard.omg" as clipboard
+import "peers.omg" as peers
+import "requests.omg" as requests
+
+alloc QUIET := 20                    # a step comes when there was no news for this many ms,
+alloc ANYWAY := 200                  # or this long after the last one: some programs never rest
+alloc PATIENCE := 30000              # and the most that a step waits for something to happen
+
+alloc st := {lines: [], at: 0, since: 0, sleep: 0, asked: 0, last: 0}
+
+proc load(path) {
+    alloc line := ""
+    alloc text := path == "-" ? stdin_read() : read_file(path)
+    alloc parts := []
+    alloc from := 0
+    loop true {
+        alloc nl := str_find(text, "\n", from)
+        append(parts, nl < 0 ? text[from:] : text[from:nl])
+        if nl < 0 { break }
+        from := nl + 1
+    }
+    for part in parts {
+        alloc clean := trim(part)
+        if clean != "" and clean[0] != "#" {
+            append(st.lines, clean)
+        }
+    }
+    st.since := time_ms()
+    return none
+}
+
+proc trim(s) {
+    alloc a := 0
+    alloc b := length(s)
+    loop a < b and (s[a] == " " or s[a] == "\r" or s[a] == "\t") { a += 1 }
+    loop b > a and (s[b - 1] == " " or s[b - 1] == "\r" or s[b - 1] == "\t") { b -= 1 }
+    return s[a:b]
+}
+
+proc words(s) {
+    alloc out := []
+    alloc word := ""
+    for c in s {
+        if c == " " {
+            if word != "" { append(out, word) }
+            word := ""
+        } else {
+            word += c
+        }
+    }
+    if word != "" { append(out, word) }
+    return out
+}
+
+proc hex6(v) {
+    alloc out := ""
+    for i in 0..6 {
+        out += "0123456789ABCDEF"[(v >> (20 - i * 4)) & 15]
+    }
+    return out
+}
+
+# Which key "ctrl+shift+a" is, and what is held with it: [name, those held].
+proc combination(text) {
+    alloc held := []
+    loop true {
+        alloc plus := str_find(text, "+")
+        if plus < 1 or plus == length(text) - 1 { break }
+        append(held, text[:plus])
+        text := text[plus + 1:]
+    }
+    return [text, held]
+}
+
+proc stroke(name, down) {
+    alloc k := keyboard.find(name)
+    if k == false {
+        exit_with_error(f"script: there is no key {name}")
+    }
+    if down and k[1] == 1 { input.key(42, true) }
+    if down and k[2] == 1 { input.key(100, true) }
+    input.key(k[0], down)
+    if not down and k[1] == 1 { input.key(42, false) }
+    if not down and k[2] == 1 { input.key(100, false) }
+    return none
+}
+
+proc tap(text) {
+    alloc [name, held] := combination(text)
+    for h in held { stroke(h, true) }
+    stroke(name, true)
+    stroke(name, false)
+    alloc i := length(held) - 1
+    loop i >= 0 {
+        stroke(held[i], false)
+        i -= 1
+    }
+    return none
+}
+
+proc titled(title) {
+    for win in windows.in_order() {
+        if win.title == title {
+            return win
+        }
+    }
+    return false
+}
+
+proc describe(win) {
+    alloc how := ""
+    if win.min { how += " minimised" }
+    if win.max { how += " maximised" }
+    if win.full { how += " fullscreen" }
+    if windows.front() != false and windows.front().id == win.id { how += " front" }
+    return f"{win.title}: {win.w}x{win.h} at {win.x},{win.y}{how}"
+}
+
+proc happened(what, w, rest) {
+    if what == "until" {
+        if length(w) == 5 and w[1] == "pixel" {
+            return hex6(screen.pixel(int(w[2]), int(w[3]))) == w[4]
+        }
+        if length(w) == 3 and w[1] == "cursor" {
+            return windows.cursor() == w[2]
+        }
+        if length(w) > 2 and w[1] == "clipboard" {
+            return clipboard.get() == trim(rest[9:])
+        }
+        exit_with_error(f"script: until {rest} is not a step")
+    }
+    alloc win := titled(rest)
+    return (win != false and (win.drawn or win.min)) == (what == "wait")
+}
+
+# Do the next step, if it is time for it. Returns false when the script
+# wants the server to stop, or a command to run as a list.
+proc step(busy) {
+    alloc now := time_ms()
+    if busy {
+        st.since := now
+    }
+    if st.at >= length(st.lines) or now < st.sleep or (now - st.since < QUIET and now - st.last < ANYWAY) {
+        return true
+    }
+    alloc line := st.lines[st.at]
+    alloc w := words(line)
+    alloc what := w[0]
+    alloc rest := trim(line[length(what):])
+    if what == "wait" or what == "gone" or what == "until" {
+        if not happened(what, w, rest) {
+            if st.asked == 0 {
+                st.asked := now
+            } elif now - st.asked > PATIENCE {
+                exit_with_error(f"script: {line}: this did not happen")
+            }
+            return true
+        }
+        st.asked := 0
+    }
+    st.at := st.at + 1
+    st.last := now
+    st.since := now
+    if what == "move" {
+        input.pointer(int(w[1]), int(w[2]))
+    } elif what == "down" or what == "up" {
+        input.button(length(w) > 1 ? int(w[1]) : 1, what == "down")
+    } elif what == "click" {
+        input.pointer(int(w[1]), int(w[2]))
+        alloc n := length(w) > 3 ? int(w[3]) : 1
+        input.button(n, true)
+        input.button(n, false)
+    } elif what == "drag" {
+        alloc x := int(w[1])
+        alloc y := int(w[2])
+        input.pointer(x, y)
+        input.button(1, true)
+        for i in 1..11 {
+            input.pointer(x + (int(w[3]) - x) * i // 10, y + (int(w[4]) - y) * i // 10)
+            input.drag_now()
+        }
+        input.button(1, false)
+    } elif what == "wheel" {
+        alloc n := int(w[1])
+        for i in 0..abs(n) {
+            input.wheel(n > 0 ? 1 : -1)
+        }
+    } elif what == "key" {
+        tap(rest)
+    } elif what == "press" or what == "release" {
+        stroke(rest, what == "press")
+    } elif what == "type" {
+        for c in rest {
+            tap(c == " " ? "space" : c)
+        }
+    } elif what == "layout" {
+        keyboard.use(rest)
+        requests.layout_changed()
+    } elif what == "sleep" {
+        st.sleep := now + int(rest)
+    } elif what == "echo" {
+        emit rest
+    } elif what == "windows" {
+        alloc list := windows.in_order()
+        alloc i := length(list) - 1
+        loop i >= 0 {
+            emit describe(list[i])
+            i -= 1
+        }
+        if length(list) == 0 { emit "no windows" }
+    } elif what == "clipboard" {
+        emit clipboard.get()
+    } elif what == "cursor" {
+        emit windows.cursor()
+    } elif what == "pixel" {
+        emit hex6(screen.pixel(int(w[1]), int(w[2])))
+    } elif what == "shot" {
+        screen.save(rest)
+    } elif what == "run" {
+        return w[1:]
+    } elif what == "quit" {
+        return false
+    } elif what != "wait" and what != "gone" and what != "until" {
+        exit_with_error(f"script: {what} is not a step")
+    }
+    return true
+}

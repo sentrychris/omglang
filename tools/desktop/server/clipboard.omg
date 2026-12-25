@@ -1,0 +1,196 @@
+;;;omg
+
+# tools/desktop/server/clipboard.omg
+#
+# Copy and paste. In X11 a text that was copied stays with the program
+# that has it, and is gone when the program ends. This server fetches it
+# as soon as a program says that it has one, and hands it to the others
+# itself, so it stays.
+
+import "wire.omg" as w
+import "peers.omg" as peers
+import "windows.omg" as windows
+
+alloc PATIENCE := 2000               # how long a program may take to hand over a text, in ms
+
+alloc st := {
+    owner: 0, peer: false,           # the window that says it has the text, and its program
+    text: to_bytes([]), has: false,  # the text itself
+    asked: 0, coming: false,         # when we asked for it, and whether we wait
+    queue: [], news: false
+}
+
+proc names() {
+    return {
+        clipboard: w.atom("CLIPBOARD", true), utf8: w.atom("UTF8_STRING", true),
+        targets: w.atom("TARGETS", true), box: w.atom("_OMG_CLIPBOARD", true)
+    }
+}
+
+# A program says that it has something: ask for it.
+proc set_owner(p, selection, id) {
+    alloc n := names()
+    if selection != n.clipboard {
+        return none
+    }
+    if st.peer != false and st.peer.open and st.owner != 0 and st.owner != id {
+        alloc b := w.event(st.peer.seq, w.SELECTION_CLEAR, 0)
+        w.put32(b, 4, windows.now())
+        w.put32(b, 8, st.owner)
+        w.put32(b, 12, selection)
+        peers.send(st.peer, b)
+    }
+    st.owner := id
+    st.peer := id == 0 ? false : p
+    if id == 0 {
+        st.has := false
+        st.coming := false
+        st.text := to_bytes([])
+        return none
+    }
+    alloc b := w.event(p.seq, w.SELECTION_REQUEST, 0)
+    w.put32(b, 4, windows.now())
+    w.put32(b, 8, id)
+    w.put32(b, 12, windows.HOLDER)
+    w.put32(b, 16, selection)
+    w.put32(b, 20, n.utf8)
+    w.put32(b, 24, n.box)
+    peers.send(p, b)
+    st.coming := true
+    st.asked := time_ms()
+    return none
+}
+
+proc owner(selection) {
+    if selection != names().clipboard {
+        return 0
+    }
+    if st.owner != 0 and st.peer != false and st.peer.open {
+        return st.owner
+    }
+    return st.has ? windows.HOLDER : 0
+}
+
+# A program puts a property on the server's own window: that is the text,
+# if it is the program we asked.
+proc handed(p, id, name, data) {
+    if id != windows.HOLDER or not st.coming or st.peer == false or st.peer.fd != p.fd or name != names().box {
+        return false
+    }
+    st.text := to_bytes(data)
+    st.has := true
+    return true
+}
+
+# And it says that it is done, one way or the other.
+proc answered(p, gave) {
+    if not st.coming or st.peer == false or st.peer.fd != p.fd {
+        return none
+    }
+    if not gave {
+        st.has := false
+    }
+    st.news := st.has
+    finish()
+    return none
+}
+
+proc finish() {
+    st.coming := false
+    alloc waiting := st.queue
+    st.queue := []
+    for q in waiting {
+        if q[0].open {
+            give(q[0], q[1], q[2], q[3], q[4], q[5])
+        }
+    }
+    return none
+}
+
+# A program wants the text, as a property of its window `id`.
+proc wanted(p, id, selection, target, property, time) {
+    if st.coming {
+        if length(st.queue) < 100 {
+            append(st.queue, [p, id, selection, target, property, time])
+        }
+        return none
+    }
+    return give(p, id, selection, target, property, time)
+}
+
+proc give(p, id, selection, target, property, time) {
+    alloc n := names()
+    property := property == 0 ? target : property
+    alloc win := windows.find(id)
+    alloc ok := false
+    if win != false and st.has and selection == n.clipboard {
+        if target == n.targets {
+            windows.set_property(win, property, w.ATOM, 32, windows.numbers([n.targets, n.utf8, w.STRING]))
+            ok := true
+        } elif target == n.utf8 or target == w.STRING {
+            windows.set_property(win, property, target, 8, st.text)
+            ok := true
+        }
+    }
+    alloc b := w.event(p.seq, w.SELECTION_DONE, 0)
+    w.put32(b, 4, time)
+    w.put32(b, 8, id)
+    w.put32(b, 12, selection)
+    w.put32(b, 16, target)
+    w.put32(b, 20, ok ? property : 0)
+    peers.send(p, b)
+    return none
+}
+
+# Give up on a program that does not hand its text over.
+proc tick() {
+    if st.coming and time_ms() - st.asked > PATIENCE {
+        st.has := false
+        finish()
+    }
+    return none
+}
+
+proc forget(p) {
+    if st.peer != false and st.peer.fd == p.fd {
+        st.peer := false
+        st.owner := 0
+        if st.coming {
+            st.has := false
+            finish()
+        }
+    }
+    return none
+}
+
+# --- for the server itself ------------------------------------------------------------------
+
+# A text from outside, such as the clipboard of the system that the
+# server's window is on.
+proc put(text) {
+    alloc b := string_bytes(text)
+    if st.has and st.text == b {
+        return none
+    }
+    if st.peer != false {
+        set_owner(st.peer, names().clipboard, 0)
+    }
+    st.owner := 0
+    st.peer := false
+    st.text := b
+    st.has := true
+    return none
+}
+
+proc get() {
+    return st.has ? bytes_to_string(st.text) : ""
+}
+
+# A text that a program copied since the last time this was asked, or false.
+proc news() {
+    if st.news {
+        st.news := false
+        return get()
+    }
+    return false
+}

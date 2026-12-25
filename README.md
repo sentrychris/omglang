@@ -1370,6 +1370,11 @@ Some interesting starting points:
   scripts of pages (jQuery, Vue and React among them). One executable
   of about 10 MB with no library behind it. See
   [`docs/11-browser.md`](docs/11-browser.md).
+- [`tools/desktop/`](tools/desktop/): the beginning of a **desktop**
+  written in OMG: a window server that shows the windows of OMG programs
+  side by side, with frames, keyboard layouts and a clipboard. It runs in
+  a window on Linux, and is meant for OMG OS. See
+  [`tools/desktop/README.md`](tools/desktop/README.md).
 - [`tools/doom/`](tools/doom/): **OMG-DOOM: Neon Citadel** — a pure-OMG
   3D textured raycaster FPS engine with OOP enemies, multi-floor levels,
   and a 22.05 kHz cyber-metal synth running at 1,300+ FPS headless on

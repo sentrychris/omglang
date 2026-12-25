@@ -212,6 +212,32 @@ file is for.
   user had typed it: answers hold numbers, not text it has chosen.
 - Suites: `tests/run.sh edit term`.
 
+## Desktop: `tools/desktop/`
+
+The window server and, later, the shell and the applications of the
+desktop, as ordinary programs
+([ADR 4](../adr/0004-the-desktop-is-programs.md)). Linux only so far.
+Guide: [its README](../../tools/desktop/README.md), with a table of the
+files.
+
+```sh
+bin/omg --build tools/desktop/server/server.omg omg-desktop
+./omg-desktop --window --run ./browser      # in a window
+./omg-desktop --script steps.txt            # no screen: clicks, types, saves pictures
+```
+
+- Any program with a window can be tested this way, without Xvfb:
+  `server/script.omg` lists the steps. Wait for what a program does with
+  `wait`, `gone` and `until`, never with `sleep`.
+- What the server can answer is what `src/runtime/x64/linux.omg` asks.
+  When the runtime starts to use another request, add it to
+  `server/requests.omg`, its least length to `LEAST`, and a check to
+  `tests/desktop/protocol.omg`.
+- Everything that arrives from a program is untrusted: check lengths and
+  who owns a window before using them. The random requests in the suite
+  find what was forgotten; `protocol SEED ROUNDS` runs more of them.
+- Suite: `tests/run.sh desktop`.
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),

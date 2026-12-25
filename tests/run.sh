@@ -40,6 +40,7 @@ BESIDE=(
     ui
     edit
     term
+    desktop
     gb
     gba
     process

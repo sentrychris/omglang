@@ -1,0 +1,267 @@
+;;;omg
+
+# tools/desktop/server/server.omg
+#
+# The window server of the OMG desktop: it shows the windows of other
+# programs, puts frames around them, and gives them the mouse and the
+# keyboard. Programs talk to it in the part of X11 that `window_open`
+# and its friends use, so every OMG program with a window runs on it
+# unchanged. How it is built: docs/adr/0004-the-desktop-is-programs.md
+#
+#   bin/omg --build tools/desktop/server/server.omg omg-desktop
+#   ./omg-desktop --window
+#
+# Options:
+#   --window          show the screen in a window of the desktop you are on
+#   --size WxH        how large the screen is (1024x768)
+#   --display N       the number of the display, for port 6000 + N of this machine
+#                     (the first free one from 20 on)
+#   --layout NAME     what is printed on the keys: us, gb, de, fr
+#   --script FILE     do what the file says (see script.omg); without
+#                     --window the picture stays in memory
+#   --run COMMAND ... start this program once the server is up; the last option
+
+import "peers.omg" as peers
+import "screen.omg" as screen
+import "windows.omg" as windows
+import "requests.omg" as requests
+import "clipboard.omg" as clipboard
+import "keyboard.omg" as keyboard
+import "input.omg" as input
+import "output.omg" as output
+import "script.omg" as script
+
+alloc FRAME := 8                     # the least time between two pictures, in ms
+
+alloc opt := {display: -1, w: 1024, h: 768, kind: "none", script: false, run: []}
+
+proc usage(why) {
+    exit_with_error(f"omg-desktop: {why}\nusage: omg-desktop [--window] [--size WxH] [--display N] [--layout us|gb|de|fr] [--script FILE] [--run COMMAND ...]")
+}
+
+proc number(text, low, high) {
+    alloc n := low - 1
+    try { n := int(text) } except e { }
+    if n < low or n > high {
+        usage(f"{text} is not a number from {low} to {high}")
+    }
+    return n
+}
+
+proc read_options() {
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        i += 1
+        if a == "--window" {
+            opt.kind := "window"
+            continue
+        }
+        if i >= length(args) {
+            usage(f"{a} needs something after it, or is not an option")
+        }
+        alloc v := args[i]
+        i += 1
+        if a == "--size" {
+            alloc x := str_find(v, "x")
+            if x < 1 { usage(f"{v} is not a size") }
+            opt.w := number(v[:x], 320, 8192)
+            opt.h := number(v[x + 1:], 200, 8192)
+        } elif a == "--display" {
+            opt.display := number(v, 0, 999)
+        } elif a == "--layout" {
+            if not keyboard.has_layout(v) { usage(f"there is no keyboard {v}") }
+            keyboard.use(v)
+        } elif a == "--script" {
+            opt.script := v
+        } elif a == "--run" {
+            opt.run := args[i - 1:]
+            break
+        } else {
+            usage(f"{a} is not an option")
+        }
+    }
+    return none
+}
+
+# Only programs of the same user may use the display, so they have to
+# know a secret, which lies in a file that only this user can read. Built
+# programs look for it where XAUTHORITY says.
+proc make_secret() {
+    alloc dir := env_get("XDG_RUNTIME_DIR")
+    if dir == none or dir == "" {
+        dir := env_get("HOME")
+        if dir == none or dir == "" { dir := "/tmp" }
+        dir := dir + "/.omg-desktop"
+    } else {
+        dir := dir + "/omg-desktop"
+    }
+    make_dir(dir)
+    chmod(dir, 0o700)                # before there is anything in it to read
+    alloc path := f"{dir}/display-{opt.display}"
+    alloc secret := random_bytes(16)
+    alloc name := string_bytes(f"{opt.display}")
+    alloc method := string_bytes("MIT-MAGIC-COOKIE-1")
+    alloc b := to_bytes([255, 255, 0, 0, 0, length(name)]) + name
+    b := b + to_bytes([0, length(method)]) + method + to_bytes([0, 16]) + secret
+    alloc f := file_open(path, "wb")
+    file_write(f, b)
+    file_close(f)
+    chmod(path, 0o600)
+    requests.set_secret(secret)
+    return path
+}
+
+# Start a program on this display.
+proc start(command, listener, secret) {
+    if fork() != 0 {
+        return none
+    }
+    # the child has a copy of every connection, and lets go of them
+    tcp_close(listener)
+    for p in peers.all() {
+        tcp_close(p.fd)
+    }
+    alloc code := 127
+    try {
+        code := subprocess(["/usr/bin/env", f"DISPLAY=127.0.0.1:{opt.display}", f"XAUTHORITY={secret}"] + command)
+    } except e {
+        emit f"omg-desktop: cannot start {command[0]}: {e}"
+    }
+    exit(code)
+}
+
+proc let_in(listener) {
+    alloc fd := false
+    try {
+        fd := tcp_accept(listener)
+    } except e {
+        # it has gone away again
+    }
+    if type_of(fd) == 2 and peers.add(fd) == false {
+        tcp_close(fd)
+    }
+    return none
+}
+
+# Those that are gone take their windows with them.
+proc bury() {
+    for p in peers.sweep() {
+        if p.why != "" {
+            emit f"omg-desktop: closed the connection of a program: {p.why}"
+        }
+        clipboard.forget(p)
+        requests.forget(p)
+        windows.forget(p)
+    }
+    return none
+}
+
+# One program's part. Whatever is wrong with what it sends must not hurt
+# the others, so an error here ends that program's connection only.
+proc attend(p) {
+    try {
+        if peers.fill(p) {
+            requests.serve(p)
+        }
+    } except e {
+        peers.drop(p, f"{e}")
+    }
+    return none
+}
+
+proc listen() {
+    alloc n := opt.display < 0 ? 20 : opt.display
+    loop true {
+        try {
+            alloc l := tcp_listen("127.0.0.1", 6000 + n)
+            opt.display := n
+            return l
+        } except e {
+            if opt.display >= 0 or n == 200 {
+                exit_with_error(f"omg-desktop: cannot be display {n}: {e}")
+            }
+        }
+        n += 1
+    }
+}
+
+proc main() {
+    read_options()
+    screen.setup(opt.w, opt.h)
+    input.setup()
+    alloc listener := listen()
+    tcp_nonblocking(listener, true)
+    alloc secret := make_secret()
+    output.setup(opt.kind)
+    if opt.script != false {
+        script.load(opt.script)
+    }
+    emit f"DISPLAY=127.0.0.1:{opt.display} XAUTHORITY={secret}"
+    if length(opt.run) > 0 {
+        start(opt.run, listener, secret)
+    }
+    interrupted()
+    alloc drawn := 0
+    loop interrupted() == 0 {
+        alloc now := time_ms()
+        alloc wait := output.patience()
+        if screen.changed() {
+            wait := drawn + FRAME - now
+            wait := wait < 0 ? 0 : (wait > FRAME ? FRAME : wait)
+        } elif opt.script != false and wait > 10 {
+            wait := 10
+        }
+        alloc reads := [listener]
+        for p in peers.all() {
+            append(reads, p.fd)
+        }
+        alloc [readable, writable] := tcp_poll(reads, peers.waiting(), wait)
+        for fd in readable {
+            if fd == listener {
+                let_in(listener)
+            } else {
+                alloc p := peers.of(fd)
+                if p != false {
+                    attend(p)
+                }
+            }
+        }
+        if not output.events() {
+            break
+        }
+        clipboard.tick()
+        peers.late()
+        bury()
+        if opt.script != false {
+            alloc next := script.step(length(readable) > 0 or screen.changed())
+            if type_of(next) == 5 {
+                start(next, listener, secret)
+            } elif next == false {
+                break
+            }
+        }
+        if time_ms() - drawn >= FRAME {
+            input.drag_now()
+            if screen.changed() {
+                output.present(windows.compose())
+                drawn := time_ms()
+            }
+        }
+        input.tidy()
+        windows.publish()
+        for p in peers.all() {
+            if p.open and length(p.out) > 0 {
+                peers.flush(p)
+            }
+        }
+    }
+    for p in peers.all() {
+        tcp_close(p.fd)
+    }
+    tcp_close(listener)
+    file_remove(secret)
+    return none
+}
+
+main()

@@ -1,0 +1,800 @@
+;;;omg
+
+# tools/desktop/server/windows.omg
+#
+# The windows: where each one is, which lies on which, which one has the
+# keyboard, and how they are put together into the picture on the
+# screen. Every window has a picture of its own that its program draws
+# into, so one that is uncovered can be shown again without asking.
+#
+# There is one level of windows. A program that wants parts inside its
+# window draws them.
+
+import "wire.omg" as w
+import "peers.omg" as peers
+import "screen.omg" as screen
+import "frames.omg" as frames
+import "../../draw/canvas.omg" as canvas
+
+alloc ROOT := 0x26                   # the number of the screen itself, as a window
+alloc HOLDER := 0x27                 # and of the window that the server's clipboard goes by
+
+alloc WINDOWS_MAX := 128             # for one program
+alloc SCREENS_MAX := 16              # and how many times the screen its pictures may cover
+alloc SMALLEST_W := 160
+alloc SMALLEST_H := 60
+
+# What lies on what: the desktop, then windows, then bars like the one
+# with the menu, then whatever fills the whole screen.
+alloc DESKTOP := 0
+alloc NORMAL := 1
+alloc BAR := 2
+alloc FULL := 3
+
+alloc table := {}                    # by number
+alloc stack := []                    # those that are shown or minimised, the lowest first
+alloc recent := []                   # and by when they last had the keyboard, the latest first
+alloc st := {front: false, placed: 0, started: time_ms(), back: 0x3B6EA5, cursor: "arrow",
+             px: 0, py: 0, pointer: false, listed: true}
+
+alloc root := {id: 0x26, props: {}, masks: {}, peer: false}
+alloc holder := {id: 0x27, props: {}, masks: {}, peer: false}
+
+proc now() {
+    return (time_ms() - st.started) & 0xFFFFFFFF
+}
+
+# The window with this number, the screen included; false when there is none.
+proc find(id) {
+    if id == ROOT { return root }
+    if id == HOLDER { return holder }
+    return has_key(table, id) ? table[id] : false
+}
+
+proc front() {
+    return st.front
+}
+
+proc in_order() {
+    return stack
+}
+
+# --- telling programs -----------------------------------------------------------------
+
+# Send an event about a window to the program that owns it, if it asked
+# for that kind (`wants` 0 is for those that everybody gets).
+proc tell(win, wants, code, detail, fill) {
+    alloc p := win.peer
+    if p == false or not p.open or (wants != 0 and (win.mask & wants) == 0) {
+        return false
+    }
+    alloc b := w.event(p.seq, code, detail)
+    fill(b)
+    peers.send(p, b)
+    return true
+}
+
+proc tell_size(win) {
+    return tell(win, w.WANTS_STRUCTURE, w.CONFIGURED, 0, proc(b) {
+        w.put32(b, 4, win.id)
+        w.put32(b, 8, win.id)
+        w.put16(b, 16, win.x)
+        w.put16(b, 18, win.y)
+        w.put16(b, 20, win.w)
+        w.put16(b, 22, win.h)
+    })
+}
+
+proc tell_expose(win) {
+    return tell(win, w.WANTS_EXPOSURE, w.EXPOSE, 0, proc(b) {
+        w.put32(b, 4, win.id)
+        w.put16(b, 12, win.w)
+        w.put16(b, 14, win.h)
+    })
+}
+
+alloc WANTS_PROPERTIES := 0x400000
+alloc WANTS_FOCUS := 0x200000
+alloc PROPERTY_CHANGED := 28
+
+# Tell everybody who watches a window that one of its properties changed.
+proc tell_property(win, name, gone) {
+    for slot, mask in win.masks {
+        if (mask & WANTS_PROPERTIES) != 0 {
+            for p in peers.all() {
+                if p.open and p.slot == int(slot) {
+                    alloc b := w.event(p.seq, PROPERTY_CHANGED, 0)
+                    w.put32(b, 4, win.id)
+                    w.put32(b, 8, name)
+                    w.put32(b, 12, now())
+                    b[16] := gone ? 1 : 0
+                    peers.send(p, b)
+                }
+            }
+        }
+    }
+    return none
+}
+
+# Give a window a property that programs can read: what `kind` it is of
+# (an atom), 8, 16 or 32 bits for each item, and the bytes.
+proc set_property(win, name, kind, format, data) {
+    win.props[name] := [kind, format, data]
+    tell_property(win, name, false)
+    return none
+}
+
+proc numbers(list) {
+    alloc b := bytes_repeat(0, length(list) * 4)
+    for i, v in list {
+        w.put32(b, i * 4, v)
+    }
+    return b
+}
+
+# --- where windows are ------------------------------------------------------------------
+
+proc framed(win) {
+    return win.layer == NORMAL and not win.full and not win.bare
+}
+
+# The part of the screen that a window takes up, with its frame.
+proc outer(win) {
+    if not framed(win) {
+        return [win.x, win.y, win.w, win.h]
+    }
+    if win.max {
+        return [win.x, win.y - frames.TITLE, win.w, win.h + frames.TITLE]
+    }
+    return [win.x - frames.EDGE, win.y - frames.TITLE, win.w + 2 * frames.EDGE, win.h + frames.TITLE + frames.EDGE]
+}
+
+proc shown(win) {
+    return win.mapped and not win.min
+}
+
+# A window has to be drawn again, with its shadow.
+proc touch(win) {
+    if shown(win) {
+        alloc [x, y, ww, h] := outer(win)
+        alloc more := has_shadow(win) ? frames.SHADOW : 0
+        screen.touch(x - more, y - more, ww + 2 * more, h + 2 * more + screen.LOWER)
+    }
+    return none
+}
+
+proc has_shadow(win) {
+    return framed(win) and not win.max
+}
+
+# What bars along the edges leave free: [x, y, w, h].
+proc work_area() {
+    alloc left := 0
+    alloc right := 0
+    alloc top := 0
+    alloc bottom := 0
+    for win in stack {
+        if win.mapped and win.strut != false {
+            left := win.strut[0] > left ? win.strut[0] : left
+            right := win.strut[1] > right ? win.strut[1] : right
+            top := win.strut[2] > top ? win.strut[2] : top
+            bottom := win.strut[3] > bottom ? win.strut[3] : bottom
+        }
+    }
+    alloc ww := screen.width() - left - right
+    alloc h := screen.height() - top - bottom
+    if ww < SMALLEST_W or h < SMALLEST_H + frames.TITLE {
+        return [0, 0, screen.width(), screen.height()]
+    }
+    return [left, top, ww, h]
+}
+
+# Is there room for `more` pixels in the pictures of a program?
+proc room_for(p, more) {
+    return pixels_of(p) + more <= screen.width() * screen.height() * SCREENS_MAX
+}
+
+proc pixels_of(p) {
+    alloc n := 0
+    for id, win in table {
+        if win.peer != false and win.peer.slot == p.slot {
+            n += win.w * win.h
+        }
+    }
+    return n
+}
+
+proc count_of(p) {
+    alloc n := 0
+    for id, win in table {
+        if win.peer != false and win.peer.slot == p.slot {
+            n += 1
+        }
+    }
+    return n
+}
+
+proc create(p, id, x, y, ww, h, back, mask) {
+    alloc win := {
+        id: id, peer: p, x: x, y: y, w: ww, h: h, px: screen.block(ww, h, back),
+        back: back, mask: mask, masks: {}, props: {}, layer: NORMAL, bare: false,
+        mapped: false, min: false, max: false, full: false, saved: false, strut: false,
+        title: "", bar: false, cursor: "arrow", polite: false, placed: false, over: "",
+        wanted: false, drawn: false
+    }
+    win.masks[p.slot] := mask
+    table[id] := win
+    return win
+}
+
+# Move a window, give it another size, or both. The program is told, and
+# what it has drawn so far stays in the corner until it draws again.
+proc place(win, x, y, ww, h) {
+    ww := ww < 1 ? 1 : ww
+    h := h < 1 ? 1 : h
+    alloc grown := ww != win.w or h != win.h
+    if not grown and x == win.x and y == win.y {
+        return none
+    }
+    touch(win)
+    if grown {
+        alloc px := screen.block(ww, h, win.back)
+        alloc n := (ww < win.w ? ww : win.w) * 4
+        alloc rows := h < win.h ? h : win.h
+        alloc row := 0
+        loop row < rows {
+            bytes_copy(win.px, row * win.w * 4, px, row * ww * 4, n)
+            row += 1
+        }
+        if ww != win.w {
+            win.bar := false
+        }
+        win.px := px
+        win.w := ww
+        win.h := h
+    }
+    win.x := x
+    win.y := y
+    touch(win)
+    tell_size(win)
+    if grown {
+        tell_expose(win)
+    }
+    return none
+}
+
+# The nearest place to x, y where a window `ww` wide can still be taken
+# hold of: some of its title is on the screen, and below any bar.
+proc reachable(x, y, ww) {
+    alloc [ax, ay, aw, ah] := work_area()
+    alloc low := ax + 60 - ww
+    alloc high := ax + aw - 60
+    alloc top := ay + frames.TITLE
+    x := x < low ? low : (x > high ? high : x)
+    y := y < top ? top : (y > ay + ah ? ay + ah : y)
+    return [x, y]
+}
+
+# Find a place for a window that is shown for the first time: in the
+# middle, each one a little further down than the one before, and never
+# larger than the room there is.
+proc settle(win) {
+    win.placed := true
+    if win.layer != NORMAL or win.bare {
+        return none
+    }
+    alloc [ax, ay, aw, ah] := work_area()
+    alloc ww := win.w > aw - 2 * frames.EDGE ? aw - 2 * frames.EDGE : win.w
+    alloc h := win.h > ah - frames.TITLE - frames.EDGE ? ah - frames.TITLE - frames.EDGE : win.h
+    alloc fx := aw - ww - 2 * frames.EDGE
+    alloc fy := ah - h - frames.TITLE - frames.EDGE
+    alloc step := (st.placed % 8) * 28
+    st.placed := st.placed + 1
+    alloc x := fx // 2 + step
+    alloc y := fy // 3 + step
+    x := x > fx ? fx : x
+    y := y > fy ? fy : y
+    place(win, ax + x + frames.EDGE, ay + y + frames.TITLE, ww, h)
+    return none
+}
+
+# --- which lies on which ----------------------------------------------------------------
+
+proc level(win) {
+    return win.full ? FULL : win.layer
+}
+
+proc without(list, win) {
+    for i, other in list {
+        if other.id == win.id {
+            list_pop(list, i)
+            return none
+        }
+    }
+    return none
+}
+
+# Put a window on top of the others of its level.
+proc raise_up(win) {
+    without(stack, win)
+    alloc at := 0
+    for other in stack {
+        if level(other) <= level(win) {
+            at += 1
+        }
+    }
+    append(stack, win)
+    alloc i := length(stack) - 1
+    loop i > at {
+        stack[i] := stack[i - 1]
+        i -= 1
+    }
+    stack[at] := win
+    touch(win)
+    list_changed()
+    return none
+}
+
+proc list_changed() {
+    st.listed := false
+    return none
+}
+
+# The windows that Alt+Tab goes through, the latest first.
+proc latest() {
+    alloc out := []
+    for win in recent {
+        if win.mapped and win.layer == NORMAL and not win.bare {
+            append(out, win)
+        }
+    }
+    return out
+}
+
+proc can_focus(win) {
+    return shown(win) and win.layer != BAR
+}
+
+# Hand the keyboard to a window, or to none.
+proc focus(win) {
+    if win == false and st.front == false {
+        return none
+    }
+    if win != false and st.front != false and st.front.id == win.id {
+        return none
+    }
+    alloc old := st.front
+    st.front := win
+    if old != false {
+        old.bar := false
+        touch(old)
+        tell(old, WANTS_FOCUS, 10, 0, proc(b) { w.put32(b, 4, old.id) })
+    }
+    if win != false {
+        win.bar := false
+        touch(win)
+        without(recent, win)
+        append(recent, win)
+        alloc i := length(recent) - 1
+        loop i > 0 {
+            recent[i] := recent[i - 1]
+            i -= 1
+        }
+        recent[0] := win
+        tell(win, WANTS_FOCUS, 9, 0, proc(b) { w.put32(b, 4, win.id) })
+    }
+    set_property(root, w.atom("_NET_ACTIVE_WINDOW", true), 33, 32, numbers([win == false ? 0 : win.id]))
+    return none
+}
+
+# The keyboard goes to the window that had it before, when the one that
+# has it goes away.
+proc focus_next() {
+    for win in recent {
+        if can_focus(win) and win.layer == NORMAL {
+            return focus(win)
+        }
+    }
+    return focus(false)
+}
+
+# Bring a window to the front, minimised or not.
+proc activate(win) {
+    if not win.mapped {
+        return none
+    }
+    if win.min {
+        win.min := false
+        state_changed(win)
+    }
+    raise_up(win)
+    if can_focus(win) {
+        focus(win)
+    }
+    return none
+}
+
+# --- what happens to windows --------------------------------------------------------------
+
+proc map(win) {
+    if win.mapped {
+        return none
+    }
+    win.mapped := true
+    if not win.placed {
+        settle(win)
+    }
+    raise_up(win)
+    tell(win, w.WANTS_STRUCTURE, w.MAPPED, 0, proc(b) {
+        w.put32(b, 4, win.id)
+        w.put32(b, 8, win.id)
+    })
+    tell_size(win)
+    tell_expose(win)
+    if win.layer == NORMAL and not win.bare {
+        focus(win)
+    }
+    if win.strut != false {
+        area_changed()
+    }
+    return none
+}
+
+proc unmap(win) {
+    if not win.mapped {
+        return none
+    }
+    touch(win)
+    win.mapped := false
+    without(stack, win)
+    without(recent, win)
+    list_changed()
+    if st.front != false and st.front.id == win.id {
+        focus_next()
+    }
+    if win.strut != false {
+        area_changed()
+    }
+    tell(win, w.WANTS_STRUCTURE, w.UNMAPPED, 0, proc(b) {
+        w.put32(b, 4, win.id)
+        w.put32(b, 8, win.id)
+    })
+    return none
+}
+
+proc destroy(win) {
+    unmap(win)
+    dict_delete(table, win.id)
+    tell(win, w.WANTS_STRUCTURE, w.DESTROYED, 0, proc(b) {
+        w.put32(b, 4, win.id)
+        w.put32(b, 8, win.id)
+    })
+    return none
+}
+
+# Everything that a program had is gone with it.
+proc forget(p) {
+    for id, win in table {
+        if win.peer != false and win.peer.fd == p.fd {
+            destroy(win)
+        } else {
+            dict_delete(win.masks, p.slot)
+        }
+    }
+    dict_delete(root.masks, p.slot)
+    return none
+}
+
+proc state_changed(win) {
+    alloc list := []
+    if win.min { append(list, w.atom("_NET_WM_STATE_HIDDEN", true)) }
+    if win.max {
+        append(list, w.atom("_NET_WM_STATE_MAXIMIZED_VERT", true))
+        append(list, w.atom("_NET_WM_STATE_MAXIMIZED_HORZ", true))
+    }
+    if win.full { append(list, w.atom("_NET_WM_STATE_FULLSCREEN", true)) }
+    set_property(win, w.atom("_NET_WM_STATE", true), w.ATOM, 32, numbers(list))
+    return none
+}
+
+proc minimise(win) {
+    if not win.mapped or win.min or win.layer != NORMAL {
+        return none
+    }
+    touch(win)
+    win.min := true
+    if st.front != false and st.front.id == win.id {
+        focus_next()
+    }
+    state_changed(win)
+    return none
+}
+
+proc keep_place(win) {
+    if win.saved == false {
+        win.saved := [win.x, win.y, win.w, win.h]
+    }
+    return none
+}
+
+# Give a window the size that its state asks for: the whole screen, all
+# the room there is, or what it had before.
+proc refit(win) {
+    win.bar := false
+    if win.full {
+        place(win, 0, 0, screen.width(), screen.height())
+    } elif win.max {
+        alloc [ax, ay, aw, ah] := work_area()
+        place(win, ax, ay + frames.TITLE, aw, ah - frames.TITLE)
+    } elif win.saved != false {
+        alloc [x, y, ww, h] := win.saved
+        win.saved := false
+        place(win, x, y, ww, h)
+    }
+    return none
+}
+
+proc maximise(win, on) {
+    if win.layer != NORMAL or win.max == on {
+        return none
+    }
+    touch(win)
+    if on { keep_place(win) }
+    win.max := on
+    refit(win)
+    touch(win)
+    state_changed(win)
+    return none
+}
+
+proc fullscreen(win, on) {
+    if win.layer != NORMAL or win.full == on {
+        return none
+    }
+    touch(win)
+    if on { keep_place(win) }
+    win.full := on
+    refit(win)
+    raise_up(win)
+    state_changed(win)
+    return none
+}
+
+# A bar came, went or changed: windows that fill the room get a new size,
+# and the shell can read how much there is.
+proc area_changed() {
+    set_property(root, w.atom("_NET_WORKAREA", true), w.CARDINAL, 32, numbers(work_area()))
+    for win in stack {
+        if win.max and not win.full {
+            refit(win)
+        }
+    }
+    return none
+}
+
+# Ask a window to close. One that did not say it wants to be asked loses
+# its program. Returns whether the program has to go.
+proc close(win) {
+    if win.polite {
+        tell(win, 0, w.CLIENT_MESSAGE, 32, proc(b) {
+            w.put32(b, 4, win.id)
+            w.put32(b, 8, w.atom("WM_PROTOCOLS", true))
+            w.put32(b, 12, w.atom("WM_DELETE_WINDOW", true))
+            w.put32(b, 16, now())
+        })
+        return false
+    }
+    if win.peer != false {
+        peers.drop(win.peer, "its window was closed")
+    }
+    return true
+}
+
+proc set_title(win, title) {
+    if win.title != title {
+        win.title := title
+        win.bar := false
+        touch(win)
+    }
+    return none
+}
+
+# Keep what the shell reads up to date: the list of windows, oldest first.
+proc publish() {
+    if st.listed {
+        return none
+    }
+    st.listed := true
+    alloc ids := []
+    for id, win in table {
+        if win.mapped and win.layer == NORMAL and not win.bare {
+            append(ids, win.id)
+        }
+    }
+    alloc b := numbers(ids)
+    alloc name := w.atom("_NET_CLIENT_LIST", true)
+    if has_key(root.props, name) and root.props[name][2] == b {
+        return none
+    }
+    set_property(root, name, 33, 32, b)
+    return none
+}
+
+# --- the pointer --------------------------------------------------------------------------
+
+# What is under a place on the screen: [window, part], where the part is
+# "in", "title", "min", "max", "close" or an edge ("n", "se", and so on).
+# [false, ""] for the bare screen.
+alloc GRIP := 5
+
+proc at(x, y) {
+    alloc i := length(stack) - 1
+    loop i >= 0 {
+        alloc win := stack[i]
+        i -= 1
+        if not shown(win) {
+            continue
+        }
+        if x >= win.x and x < win.x + win.w and y >= win.y and y < win.y + win.h {
+            return [win, "in"]
+        }
+        if not framed(win) {
+            continue
+        }
+        alloc [ox, oy, ow, oh] := outer(win)
+        alloc g := win.max ? 0 : GRIP
+        if x < ox - g or x >= ox + ow + g or y < oy - g or y >= oy + oh + g {
+            continue
+        }
+        if not win.max {
+            alloc v := y < oy + 3 ? "n" : (y >= oy + oh - 1 ? "s" : "")
+            alloc h := x < ox + 1 ? "w" : (x >= ox + ow - 1 ? "e" : "")
+            # near a corner, both ways
+            if v != "" and h == "" {
+                h := x < ox + 12 ? "w" : (x >= ox + ow - 12 ? "e" : "")
+            } elif h != "" and v == "" {
+                v := y < oy + 12 ? "n" : (y >= oy + oh - 12 ? "s" : "")
+            }
+            if v != "" or h != "" {
+                return [win, v + h]
+            }
+        }
+        return [win, frames.part(x - ox, ow)]
+    }
+    return [false, ""]
+}
+
+proc pointer_box() {
+    alloc [x, y, ww, h] := frames.pointer(st.cursor).box
+    return [st.px + x, st.py + y, ww, h]
+}
+
+proc touch_pointer() {
+    if st.pointer {
+        alloc [x, y, ww, h] := pointer_box()
+        screen.touch(x, y, ww, h)
+    }
+    return none
+}
+
+# Where the pointer is and what it looks like. It is only drawn when
+# there is nobody else to do it.
+proc show_pointer(on) {
+    st.pointer := on
+    touch_pointer()
+    return none
+}
+
+proc move_pointer(x, y) {
+    touch_pointer()
+    st.px := x
+    st.py := y
+    touch_pointer()
+    return none
+}
+
+proc set_cursor(shape) {
+    if shape != st.cursor {
+        touch_pointer()
+        st.cursor := shape
+        touch_pointer()
+    }
+    return none
+}
+
+proc cursor() {
+    return st.cursor
+}
+
+# --- the picture ----------------------------------------------------------------------------
+
+proc draw_window(c, win) {
+    if framed(win) {
+        alloc front := st.front != false and st.front.id == win.id
+        alloc [ox, oy, ow, oh] := outer(win)
+        if win.bar == false {
+            win.bar := frames.bar(win.title, ow, front, win.max, win.over)
+        }
+        screen.blit(c, win.bar, ow, frames.TITLE, ox, oy)
+        if has_shadow(win) {
+            screen.shadow(c, ox, oy, ow, oh, frames.SHADOW)
+            alloc line := frames.line(front)
+            screen.fill(c, ox, win.y, frames.EDGE, win.h, line)
+            screen.fill(c, win.x + win.w, win.y, frames.EDGE, win.h, line)
+            screen.fill(c, ox, win.y + win.h, ow, frames.EDGE, line)
+        }
+    }
+    screen.blit(c, win.px, win.w, win.h, win.x, win.y)
+    return none
+}
+
+# Put the changed parts of the screen together again, from the topmost
+# window that covers all of a part upwards. Returns those parts.
+proc compose() {
+    alloc parts := screen.take()
+    for c in parts {
+        alloc from := length(stack) - 1
+        loop from >= 0 {
+            alloc win := stack[from]
+            if shown(win) {
+                alloc [ox, oy, ow, oh] := outer(win)
+                if ox <= c[0] and oy <= c[1] and ox + ow >= c[2] and oy + oh >= c[3] {
+                    break
+                }
+            }
+            from -= 1
+        }
+        if from < 0 {
+            screen.fill(c, c[0], c[1], c[2] - c[0], c[3] - c[1], st.back)
+            from := 0
+        }
+        loop from < length(stack) {
+            if shown(stack[from]) {
+                draw_window(c, stack[from])
+            }
+            from += 1
+        }
+        if st.pointer {
+            alloc [x, y, ww, h] := pointer_box()
+            if x < c[2] and y < c[3] and x + ww > c[0] and y + h > c[1] {
+                alloc p := frames.pointer(st.cursor)
+                canvas.over_bgrx(p.edge, st.px, st.py, 0xFFFFFFFF, screen.pixels(), screen.width() * 4, c)
+                canvas.over_bgrx(p.body, st.px, st.py, 0xFF000000, screen.pixels(), screen.width() * 4, c)
+            }
+        }
+    }
+    return parts
+}
+
+# --- drawing into a window ---------------------------------------------------------------------
+
+# Rows of pixels that a program sent: `pw` by `ph` from byte `from` of
+# `b`, for the place x, y of the window.
+proc put(win, b, from, pw, ph, x, y) {
+    alloc x0 := x < 0 ? 0 : x
+    alloc y0 := y < 0 ? 0 : y
+    alloc x1 := x + pw > win.w ? win.w : x + pw
+    alloc y1 := y + ph > win.h ? win.h : y + ph
+    if x0 >= x1 or y0 >= y1 {
+        return none
+    }
+    alloc src := from + ((y0 - y) * pw + x0 - x) * 4
+    alloc to := (y0 * win.w + x0) * 4
+    alloc n := (x1 - x0) * 4
+    if x1 - x0 == pw and pw == win.w {
+        bytes_copy(b, src, win.px, to, n * (y1 - y0))
+    } else {
+        alloc row := y0
+        loop row < y1 {
+            bytes_copy(b, src, win.px, to, n)
+            src += pw * 4
+            to += win.w * 4
+            row += 1
+        }
+    }
+    win.drawn := true
+    if shown(win) {
+        screen.touch(win.x + x0, win.y + y0, x1 - x0, y1 - y0)
+    }
+    return none
+}
