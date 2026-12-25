@@ -1,0 +1,170 @@
+;;;omg
+
+# tools/folders/lib/smb/ntlm.omg: who somebody is, for a computer with Windows or Samba
+#
+#     alloc n := ntlm.Ntlm({user: "ada", domain: "", password: "...", host: "nas"})
+#     n.hello()                   # what is sent first (SPNEGO with NTLM in it)
+#     n.answer(blob)              # and as the answer to what came back
+#     n.key                       # 16 bytes that both sides know then
+#
+# NTLM version 2, [MS-NLMP]. The password does not travel, but whoever hears this can try out
+# passwords at home. Kerberos, which is better, needs a server for a whole company. Version 1,
+# LM and a login without any proof of the server's challenge are not here.
+
+import "sums.omg" as sums
+import "wire.omg" as wire
+
+alloc SIGNATURE := "NTLMSSP\0"
+# Unicode, name of the target, sign, NTLM, always sign, version 2 of the session, target
+# info, version, 128 bits, a key of our own, 56 bits
+alloc FLAGS := 0x1 | 0x4 | 0x10 | 0x200 | 0x8000 | 0x80000 | 0x800000 | 0x2000000 | 0x20000000 | 0x40000000 | 0x80000000
+alloc OWN_KEY := 0x40000000
+alloc VERSION := [10, 0, 0, 0, 0, 0, 0, 15]
+
+alloc SPNEGO := [6, 6, 43, 6, 1, 5, 5, 2]
+alloc NTLM := [6, 10, 43, 6, 1, 4, 1, 130, 55, 2, 2, 10]
+
+class Ntlm {
+    proc init(who) {
+        self.who := who
+        self.key := none
+        self.first := to_bytes(SIGNATURE) + wire.Out().u32(1).u32(FLAGS).zeros(16).plain(to_bytes(VERSION)).bytes()
+    }
+
+    proc hello() {
+        alloc types := _part(0xA0, _part(0x30, to_bytes(NTLM)))
+        return _part(0x60, to_bytes(SPNEGO) + _part(0xA0, _part(0x30, types + _part(0xA2, _part(4, self.first)))))
+    }
+
+    proc answer(blob) {
+        alloc m := token(blob)
+        if length(m) < 48 or bytes_to_string(m[:8]) != SIGNATURE or wire.u32(m, 8) != 2 { raise("the server's answer about the login makes no sense") }
+        alloc flags := wire.u32(m, 20)
+        alloc theirs := m[24:32]
+        alloc info := wire.cut(m, wire.u32(m, 44), wire.u16(m, 40))
+        alloc [told, time] := _info(info, self.who.host)
+        alloc user := wire.utf16(self.who.user)
+        alloc domain := wire.utf16(self.who.domain)
+        alloc empty := self.who.user == ""
+        alloc lm := bytes_repeat(0, 24)
+        alloc nt := to_bytes([])
+        alloc base := bytes_repeat(0, 16)
+        if empty { lm := to_bytes([0]) } else {
+            alloc secret := sums.hmac_md5(sums.md4(wire.utf16(self.who.password)), _upper(user) + domain)
+            alloc mine := random_bytes(8)
+            alloc when := time ?? wire.Out().u64(wire.of_ns(time_ms() * 1_000_000)).bytes()
+            alloc rest := to_bytes([1, 1, 0, 0, 0, 0, 0, 0]) + when + mine + bytes_repeat(0, 4) + told + bytes_repeat(0, 4)
+            alloc proof := sums.hmac_md5(secret, theirs + rest)
+            nt := proof + rest
+            base := sums.hmac_md5(secret, proof)
+            if time == none { lm := sums.hmac_md5(secret, theirs + mine) + mine }
+        }
+        alloc sealed := to_bytes([])
+        self.key := base
+        if flags & OWN_KEY != 0 {
+            self.key := random_bytes(16)
+            sealed := sums.rc4(base, self.key)
+        }
+        # 88 bytes, and then what they point to
+        alloc at := 88
+        alloc head := wire.Out().plain(to_bytes(SIGNATURE)).u32(3)
+        alloc body := wire.Out()
+        for b in [lm, nt, domain, user, to_bytes([]), sealed] {
+            head.u16(length(b)).u16(length(b)).u32(at)
+            body.plain(b)
+            at += length(b)
+        }
+        head.u32(flags & FLAGS).plain(to_bytes(VERSION)).zeros(16)
+        alloc all := head.bytes() + body.bytes()
+        # the proof that nobody has changed the three messages
+        bytes_copy(sums.hmac_md5(self.key, self.first + m + all), 0, all, 72, 16)
+        return _part(0xA1, _part(0x30, _part(0xA2, _part(4, all)) + _part(0xA3, _part(4, self._signed(_part(0x30, to_bytes(NTLM)), flags & OWN_KEY != 0)))))
+    }
+    # A signature of NTLM, the first one with this key: here over what we said that we can.
+    proc _signed(m, own) {
+        alloc key := sums.md5(self.key + to_bytes("session key to client-to-server signing key magic constant\0"))
+        alloc sum := sums.hmac_md5(key, to_bytes([0, 0, 0, 0]) + m)[:8]
+        if own { sum := sums.rc4(sums.md5(self.key + to_bytes("session key to client-to-server sealing key magic constant\0")), sum) }
+        return to_bytes([1, 0, 0, 0]) + sum + to_bytes([0, 0, 0, 0])
+    }
+}
+
+# What the server says of itself, with what we have to add, and its time if it says one.
+proc _info(b, host) {
+    alloc out := wire.Out()
+    alloc time := none
+    alloc flags := 0
+    alloc at := 0
+    loop at + 4 <= length(b) {
+        alloc [id, n] := [wire.u16(b, at), wire.u16(b, at + 2)]
+        if id == 0 { break }
+        alloc v := wire.cut(b, at + 4, n)
+        if id == 7 and n == 8 { time := v }
+        if id == 6 and n == 4 { flags := wire.u32(v, 0) } elif id != 9 and id != 10 { out.u16(id).u16(n).plain(v) }
+        at += 4 + n
+    }
+    alloc name := wire.utf16("cifs/" + host)
+    # with a sum over all messages, for this server, and over no channel
+    return [out.u16(6).u16(4).u32(flags | 2).u16(9).u16(length(name)).plain(name).u16(10).u16(16).zeros(16).u32(0).bytes(), time]
+}
+
+# As Windows does it, for the letters that names have.
+proc _upper(b) {
+    b := b[:]
+    alloc i := 0
+    loop i < length(b) {
+        alloc c := wire.u16(b, i)
+        alloc up := c
+        if c >= 97 and c <= 122 or c >= 0xE0 and c <= 0xFE and c != 0xF7 or c >= 0x3B1 and c <= 0x3C9 and c != 0x3C2 or c >= 0x430 and c <= 0x44F { up := c - 32 }
+        if c == 0xFF { up := 0x178 }
+        if c >= 0x450 and c <= 0x45F { up := c - 80 }
+        # pairs that stand beside each other: the small one is odd here and even there
+        if (c >= 0x100 and c <= 0x137 and c != 0x131 or c >= 0x14A and c <= 0x177) and c & 1 == 1 { up := c - 1 }
+        if (c >= 0x139 and c <= 0x148 or c >= 0x179 and c <= 0x17E) and c & 1 == 0 { up := c - 1 }
+        b[i] := up & 255
+        b[i + 1] := up >> 8
+        i += 2
+    }
+    return b
+}
+
+# --- SPNEGO (RFC 4178), as much as is needed ------------------------------------------------
+
+proc _part(tag, b) {
+    alloc n := length(b)
+    alloc head := n < 128 ? [tag, n] : n < 256 ? [tag, 0x81, n] : n < 65536 ? [tag, 0x82, n >> 8, n & 255] : [tag, 0x83, n >> 16, (n >> 8) & 255, n & 255]
+    return to_bytes(head) + b
+}
+# The part of `b` that begins at `at`: [tag, from, to].
+proc _at(b, at, end) {
+    if at + 2 > end { raise("the server's answer about the login makes no sense") }
+    alloc n := b[at + 1]
+    alloc from := at + 2
+    if n > 127 {
+        alloc count := n & 127
+        if count < 1 or count > 3 or from + count > end { raise("the server's answer about the login makes no sense") }
+        n := 0
+        for i in 0..count { n := n << 8 | b[from + i] }
+        from += count
+    }
+    if from + n > end { raise("the server's answer about the login makes no sense") }
+    return [b[at], from, from + n]
+}
+
+# The message of NTLM in what the server says, empty if there is none.
+proc token(b) {
+    if length(b) >= 8 and bytes_to_string(b[:8]) == SIGNATURE { return b }
+    if length(b) == 0 { return b }
+    alloc [tag, from, to] := _at(b, 0, length(b))
+    if tag != 0xA1 { raise("the server's answer about the login makes no sense") }
+    alloc [tag2, at, end] := _at(b, from, to)
+    loop at < end {
+        alloc [t, f, e] := _at(b, at, end)
+        if t == 0xA2 {
+            alloc [t2, f2, e2] := _at(b, f, e)
+            return b[f2:e2]
+        }
+        at := e
+    }
+    return to_bytes([])
+}
