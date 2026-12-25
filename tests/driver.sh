@@ -117,7 +117,9 @@ EOF
 fi
 
 # What compiling needed is given back before the program starts. This one
-# is a large program that says how much memory it has, in pages.
+# is a large program that says how much memory it has, in pages: what is
+# resident without what is shared, which is as much of the file bin/omg as
+# the system happens to have read.
 if [ "$(omg_default_target)" = linux-x64 ]; then
     cat > "$TMPDIR_TEST/large.omg" <<EOF
 ;;;omg
@@ -127,12 +129,15 @@ if length(args) > 5 {
 alloc h := file_open("/proc/self/statm", "r")
 alloc words := file_read(h)
 file_close(h)
-alloc i := 0
-loop words[i] != " " { i := i + 1 }
-alloc from := i + 1
-i := from
-loop words[i] != " " { i := i + 1 }
-alloc pages := int(words[from:i])
+alloc numbers := []
+alloc from := 0
+for i in 0..length(words) {
+    if words[i] == " " {
+        append(numbers, int(words[from:i]))
+        from := i + 1
+    }
+}
+alloc pages := numbers[1] - numbers[2]
 emit pages < 8192 ? "small" : f"{pages} pages"
 EOF
     assert_stdout "the memory the compiler used is given back" "small" "$OMG_NATIVE" "$TMPDIR_TEST/large.omg"
