@@ -1,0 +1,433 @@
+;;;omg
+
+# tools/ssh/lib/client.omg: from the name of a computer to being logged in there
+#
+#     alloc want := client.wanted(place, settings)
+#     alloc s := client.connect(want)         # a session.Session
+#
+# All programs here that call others use this: ssh, scp and sftp. What goes wrong ends
+# the program with 255, as ssh does, so that it is not taken for the answer of a
+# command over there.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "../../lib/users.omg" as users
+import "ciphers.omg" as ciphers
+import "config.omg" as config
+import "keys.omg" as keys
+import "known.omg" as known
+import "link.omg" as link
+import "session.omg" as session
+import "terminal.omg" as terminal
+import "wire.omg" as wire
+
+alloc FAULT := 255
+alloc st := {loud: 0, quiet: false}
+
+proc fail(text) { cmd.fail_with(FAULT, text) }
+
+# With -v: what is going on.
+proc tell(text) {
+    if st.loud > 0 { cmd.to_stderr(f"{cmd.st.name}: {text}\n") }
+    return none
+}
+
+proc say(text) {
+    if not st.quiet { cmd.to_stderr(text) }
+    return none
+}
+
+# --- whom, and how ------------------------------------------------------------------------
+
+# Who is at this computer: {name, home}.
+proc me() {
+    alloc p := users.with_uid(users.read(""), user_ids().uid)
+    alloc home := env_get("HOME") ?? (p == none ? "/" : p.home)
+    return {name: p == none ? env_get("USER") ?? "root" : p.name, home: home == "" ? "/" : home}
+}
+
+# Reads the files of settings. `file` is one that was named on the command line, and
+# "none" reads nothing; `given` has what the command line says already.
+proc wanted(place, given, file) {
+    alloc who := me()
+    given.me := who.name
+    given.file := file
+    if place.user != none { given.put("user", place.user) }
+    if place.port != none { given.put("port", f"{place.port}") }
+    try {
+        if file == none {
+            for f in [who.home + "/.ssh/config", "/etc/ssh/ssh_config"] {
+                if file_exists(f) { config.read(given, f, place.host, who.home, 0) }
+            }
+        } elif file != "none" {
+            config.read(given, file, place.host, who.home, 0)
+        }
+    } except e { fail(cmd.why(e)) }
+    alloc port := given.number("port") ?? 22
+    if port < 1 or port > 65535 { fail(f"there is no port {given.get("port")}") }
+    alloc host := given.get("hostname")
+    host := host == none ? place.host : _filled(host, {h: place.host, "%": "%"})
+    alloc w := {typed: place.host, host: host, port: port, user: given.get("user") ?? who.name, me: who, settings: given}
+    w.signs := {h: host, n: place.host, p: f"{port}", r: w.user, u: who.name, d: who.home, i: f"{user_ids().uid}", "%": "%"}
+    return w
+}
+
+# %h and its like in a value.
+proc _filled(text, signs) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(text) {
+        if text[i] == "%" and i + 1 < length(text) {
+            i += 1
+            if not has_key(signs, text[i]) { fail(f"%{text[i]} means nothing in {text}") }
+            append(out, signs[text[i]])
+        } else {
+            append(out, text[i])
+        }
+        i += 1
+    }
+    return list_join(out, "")
+}
+
+proc path_of(w, text) {
+    text := _filled(text, w.signs)
+    return text == "~" ? w.me.home : text[:2] == "~/" ? w.me.home + text[1:] : text
+}
+
+# --- the way there ------------------------------------------------------------------------
+
+# Handles to read from and to write to.
+proc _reach(w) {
+    alloc s := w.settings
+    alloc jump := s.get("proxyjump")
+    alloc command := s.get("proxycommand")
+    if jump != none and jump != "none" {
+        # Another ssh goes to the computer in between and carries the bytes on.
+        alloc hops := wire.split(jump)
+        alloc last := config.place(hops[length(hops) - 1], true)
+        if last == none { fail(f"{jump} is no computer to jump over") }
+        alloc argv := [ssh_program(), "-W", f"[{w.host}]:{w.port}"]
+        if length(hops) > 1 { argv := argv + ["-J", list_join(hops[:length(hops) - 1], ",")] }
+        if last.user != none { argv := argv + ["-l", last.user] }
+        if last.port != none { argv := argv + ["-p", f"{last.port}"] }
+        if st.loud > 0 { append(argv, "-v") }
+        if s.file != none { argv := argv + ["-F", s.file] }
+        return _through([*argv, "--", last.host])
+    }
+    if command != none and command != "none" { return _through(["/bin/sh", "-c", _filled(command, w.signs)]) }
+    alloc h := none
+    alloc time := s.number("connecttimeout")
+    try {
+        h := tcp_connect(w.host, w.port, time == none ? -1 : time * 1000)
+    } except e { fail(f"{w.host} port {w.port}: {cmd.why(e)}") }
+    tell(f"connected to {tcp_peer(h)}")
+    return [h, h]
+}
+
+proc ssh_program() {
+    if cmd.st.name == "ssh" { return executable_path() }
+    # the one beside this program, or the one that the shell would find
+    alloc own := executable_path()
+    alloc at := length(own) - 1
+    loop at >= 0 and own[at] != "/" { at -= 1 }
+    return file_exists(own[:at + 1] + "ssh") ? own[:at + 1] + "ssh" : "ssh"
+}
+
+proc _through(argv) {
+    tell("through " + list_join(argv, " "))
+    try {
+        # Ctrl-C is for the far end and not for this program
+        alloc p := process_start(argv, {stdin: "pipe", stdout: "pipe", group: true})
+        return [p.stdout, p.stdin]
+    } except e { fail(f"{argv[0]}: {cmd.why(e)}") }
+}
+
+# --- is it the right one? -----------------------------------------------------------------
+
+proc _known_files(w) {
+    alloc s := w.settings
+    alloc own := s.get("userknownhostsfile")
+    alloc all := s.get("globalknownhostsfile")
+    own := own == none ? [w.me.home + "/.ssh/known_hosts", w.me.home + "/.ssh/known_hosts2"] : [path_of(w, f) for f in config.words(own)]
+    all := all == none ? ["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"] : config.words(all)
+    return [own, own + all]
+}
+
+proc _trusted(w, name, files, blob) {
+    alloc [what, bits] := keys.describe(blob)
+    alloc print := keys.fingerprint(blob)
+    tell(f"the server's key: {what} {print}")
+    alloc r := known.look(files[1], name, blob)
+    if r.state == "good" { return true }
+    if r.state == "revoked" { fail(f"the {what} key of {name} must not be used any more ({r.file}, line {r.line}). Somebody may have stolen it") }
+    if r.state == "other" {
+        fail(f"THE KEY OF {name} IS ANOTHER ONE THAN BEFORE.\nEither the computer was set up anew, or somebody stands between you and it and would read everything.\nNow it is {print} ({what}),\nand {r.file}, line {r.line}, says {keys.fingerprint(r.blob)}.\nAsk whoever looks after that computer. If the new key is right: ssh-keygen -R '{name}'")
+    }
+    alloc how := known.str_lower(w.settings.get("stricthostkeychecking"))
+    alloc before := r.state == "different" ? f"\nIt had another kind of key before: {list_join(r.kinds, ", ")}." : ""
+    if how == "yes" or w.settings.yes("batchmode") and how == "ask" { fail(f"{name} is not known here, its {what} key is {print}{before}") }
+    if how == "accept-new" and before != "" { fail(f"{name}, {what} key {print}{before}") }
+    if how != "accept-new" and how != "no" and how != "off" {
+        alloc question := f"{name} is not known here yet. Its {what} key is\n  {print}{before}\nIs that right? Compare it with what the computer itself says (ssh-keygen -l), and type yes, no or the key: "
+        loop true {
+            alloc a := terminal.ask(question, false)
+            if a == none { fail(f"{name} is not known here, and there is nobody to ask. Its {what} key is {print}") }
+            a := known.str_lower(a) == "yes" or known.str_lower(a) == "no" ? known.str_lower(a) : a
+            if a == "no" { fail("the key of the server was turned down") }
+            if a == "yes" or a == print { break }
+            question := "Please type yes, no or the key: "
+        }
+    }
+    if length(files[0]) > 0 and files[0][0] != "/dev/null" and files[0][0] != "none" {
+        alloc file := files[0][0]
+        try {
+            if file == w.me.home + "/.ssh/known_hosts" and not is_dir(w.me.home + "/.ssh") { make_private(w.me.home + "/.ssh") }
+            known.add(file, w.settings.yes("hashknownhosts") ? known.hidden(name) : name, blob)
+            say(f"{cmd.st.name}: from now on {name} is known by its {what} key.\n")
+        } except e { say(f"{cmd.st.name}: {file}: {cmd.why(e)}\n") }
+    }
+    return true
+}
+
+# A directory that nobody else looks into.
+proc make_private(dir) {
+    alloc was := umask(63)
+    try { make_dir(dir) } finally { umask(was) }
+    return none
+}
+
+# A new directory for what is only here for a moment.
+proc private_place(name) {
+    alloc dir := f"{env_get("TMPDIR") ?? "/tmp"}/{name}-{getpid()}"
+    for b in random_bytes(8) { dir += "0123456789abcdef"[b & 15] }
+    make_private(dir)
+    return dir
+}
+
+# Some of what this program can, as a setting asks: "a,b" only these, "+a" these
+# too, "-a" without them, "^a" these first.
+proc _chosen(setting, usual) {
+    if setting == none { return usual }
+    alloc sign := setting[0]
+    alloc list := sign in "+-^" ? setting[1:] : setting
+    if sign == "+" { return usual }
+    alloc named := [u for u in usual if known.fits_list(list, u)]
+    if sign == "-" { return [u for u in usual if u not in named] }
+    if sign == "^" { return [*named, *[u for u in usual if u not in named]] }
+    alloc out := [n for n in wire.split(list) if n in usual]
+    if length(out) == 0 { fail(f"nothing of this is known here: {setting}") }
+    return out
+}
+
+proc connect(w) {
+    alloc s := w.settings
+    alloc files := _known_files(w)
+    alloc name := known.name_of(s.get("hostkeyalias") ?? w.host, s.get("hostkeyalias") == none ? w.port : 22)
+    # Ask for a kind of key that is known of this server, if there is one.
+    alloc had := known.kinds(files[1], name)
+    alloc algs := _chosen(s.get("hostkeyalgorithms"), keys.ALGS)
+    algs := [*[a for a in algs if keys.kind_of_alg(a) in had], *[a for a in algs if keys.kind_of_alg(a) not in had]]
+    alloc [in_, out_] := _reach(w)
+    alloc l := link.Link(link.CLIENT, {trust: proc(blob, alg) { return _trusted(w, name, files, blob) }, algs: algs,
+        ways: _chosen(s.get("kexalgorithms"), link.WAYS), ciphers: _chosen(s.get("ciphers"), ciphers.CIPHERS), sums: _chosen(s.get("macs"), ciphers.SUMS)})
+    alloc c := session.Session(in_, out_, l)
+    try {
+        alloc time := s.number("connecttimeout")
+        alloc until := time == none ? none : clock_ms() + time * 1000
+        loop not l.ready() {
+            if c.over { fail(f"{w.host} port {w.port}: the server ended the connection" + (l.theirs == none ? " without a word" : "")) }
+            if until != none and clock_ms() > until { fail(f"{w.host} port {w.port}: no answer in time") }
+            c.step(until == none ? -1 : until - clock_ms() < 1 ? 1 : until - clock_ms())
+        }
+        tell(f"{wire.harmless(wire.as_text(l.theirs))}, {l.using.way}, {l.using.c2s}")
+        _log_in(w, c)
+    } except e { fail(f"{w.host} port {w.port}: {cmd.why(e)}") }
+    return c
+}
+
+# --- who we are ---------------------------------------------------------------------------
+
+proc _log_in(w, c) {
+    c.link.send(wire.Out().byte(5).text("ssh-userauth").bytes())
+    alloc m := _next(c)
+    if m[0] != 6 { raise(f"message {m[0]} came instead of the beginning of the login") }
+    alloc methods := _try(w, c, "none", none)
+    if methods == true { return none }
+    alloc tried := []
+    alloc s := w.settings
+    alloc batch := s.yes("batchmode")
+    # After each step the server says what may come next: it can ask for a key
+    # and then for a password as well.
+    loop true {
+        alloc did := none
+        if "publickey" in methods and "publickey" not in tried and s.yes("pubkeyauthentication") {
+            append(tried, "publickey")
+            did := _with_keys(w, c)
+        } elif "keyboard-interactive" in methods and "keyboard-interactive" not in tried and not batch and s.yes("kbdinteractiveauthentication") {
+            append(tried, "keyboard-interactive")
+            did := _with_answers(w, c)
+        } elif "password" in methods and "password" not in tried and not batch and s.yes("passwordauthentication") {
+            append(tried, "password")
+            did := _with_password(w, c)
+        } else {
+            fail(f"{w.user}@{w.host}: not let in ({list_join(methods, ", ")})")
+        }
+        if did == true { return none }
+        if did != none { methods := did }
+    }
+}
+
+# The next message of the server that is an answer. What it wants to say to
+# everybody is shown.
+proc _next(c) {
+    loop true {
+        alloc m := c.wait()
+        if m == none { raise("the server ended the connection") }
+        if m[0] != 53 { return m }
+        alloc i := wire.In(m)
+        i.byte()
+        alloc t := wire.harmless(i.words())
+        if t != "" { say(t[length(t) - 1] == "\n" ? t : t + "\n") }
+    }
+}
+
+proc _request(w, method) { return wire.Out().byte(50).text(w.user).text("ssh-connection").text(method) }
+
+# true when we are in, else what may be tried now.
+proc _verdict(m) {
+    if m[0] == 52 { return true }
+    if m[0] != 51 { raise(f"message {m[0]} came at the wrong time") }
+    alloc i := wire.In(m)
+    i.byte()
+    return i.names()
+}
+
+proc _try(w, c, method, extra) {
+    alloc o := _request(w, method)
+    if extra != none { o.plain(extra) }
+    c.link.send(o.bytes())
+    return _verdict(_next(c))
+}
+
+proc _with_keys(w, c) {
+    alloc s := w.settings
+    alloc files := [path_of(w, f) for f in s.list("identityfile")]
+    alloc named := length(files) > 0
+    if not named { files := [w.me.home + "/.ssh/id_ed25519"] }
+    alloc methods := none
+    for file in files {
+        if not file_exists(file) {
+            if named { say(f"{cmd.st.name}: {file}: there is no such key\n") }
+            continue
+        }
+        alloc key := _public_of(file)
+        if key == none { continue }
+        # Would this one do? Only then is it worth to ask for its password.
+        alloc alg := "ssh-ed25519"
+        if c.link.sign_algs != none and alg not in c.link.sign_algs { continue }
+        tell(f"offering {file}, {keys.fingerprint(key)}")
+        c.link.send(_request(w, "publickey").truth(false).text(alg).text(key).bytes())
+        alloc m := _next(c)
+        if m[0] != 60 {
+            methods := _verdict(m)
+            if methods == true or "publickey" not in methods { return methods }
+            continue
+        }
+        alloc k := _private_of(w, file)
+        if k == none { continue }
+        alloc o := _request(w, "publickey").truth(true).text(alg).text(k.blob())
+        alloc signed := wire.Out().text(c.link.id).plain(o.bytes()).bytes()
+        c.link.send(o.text(k.sign(alg, signed)).bytes())
+        methods := _verdict(_next(c))
+        if methods == true or "publickey" not in methods { return methods }
+    }
+    return methods
+}
+
+proc _public_of(file) {
+    try {
+        if file_exists(file + ".pub") {
+            alloc k := keys.of_line(known.lines(read_file(file + ".pub"))[0])
+            if k != none { return k.kind == "ssh-ed25519" ? k.blob : _not_ours(file, k.kind) }
+        }
+        alloc blob := keys.blob_of_file(read_file(file))
+        return keys.kind_of(blob) == "ssh-ed25519" ? blob : _not_ours(file, keys.kind_of(blob))
+    } except e {
+        say(f"{cmd.st.name}: {file}: {cmd.why(e)}\n")
+        return none
+    }
+}
+
+proc _not_ours(file, kind) {
+    say(f"{cmd.st.name}: {file}: keys of the kind {kind} cannot be used here, only ssh-ed25519\n")
+    return none
+}
+
+proc _private_of(w, file) {
+    try {
+        alloc about := file_info(file, true)
+        if about.mode & 63 != 0 and about.uid == user_ids().uid {
+            say(f"{cmd.st.name}: {file}: others can read this key, so it is not used. chmod 600 '{file}' keeps them out\n")
+            return none
+        }
+        alloc left := w.settings.yes("batchmode") ? 0 : 3
+        return keys.of_file(read_file(file), proc() {
+            if left == 0 { return none }
+            left -= 1
+            alloc p := terminal.ask(f"Password of the key {file}: ", true)
+            # nothing typed: rather another way in
+            return p == "" ? none : p
+        })
+    } except e {
+        say(f"{cmd.st.name}: {file}: {cmd.why(e)}\n")
+        return none
+    }
+}
+
+proc _with_password(w, c) {
+    alloc methods := none
+    for turn in 0..(w.settings.number("numberofpasswordprompts") ?? 3) {
+        if turn > 0 { say("That was not it, please try again.\n") }
+        alloc p := terminal.ask(f"Password of {w.user}@{w.host}: ", true)
+        if p == none { return methods }
+        c.link.send(_request(w, "password").truth(false).text(p).bytes())
+        alloc m := _next(c)
+        if m[0] == 60 { raise("the server wants another password for this account; log in at that computer to choose one") }
+        methods := _verdict(m)
+        if methods == true or "password" not in methods { return methods }
+    }
+    return methods
+}
+
+# The server asks what it likes: most often for the password, sometimes for a
+# code as well.
+proc _with_answers(w, c) {
+    alloc methods := none
+    for turn in 0..(w.settings.number("numberofpasswordprompts") ?? 3) {
+        c.link.send(_request(w, "keyboard-interactive").text("").text("").bytes())
+        loop true {
+            alloc m := _next(c)
+            if m[0] != 60 {
+                methods := _verdict(m)
+                break
+            }
+            alloc i := wire.In(m)
+            i.byte()
+            alloc title := wire.harmless(i.words())
+            alloc text := wire.harmless(i.words())
+            i.text()
+            alloc n := i.number()
+            if title != "" { say(title + "\n") }
+            if text != "" { say(text + "\n") }
+            alloc o := wire.Out().byte(61).number(n)
+            for k in 0..n {
+                alloc question := wire.harmless(i.words())
+                alloc a := terminal.ask(f"({w.user}@{w.host}) {question}", not i.truth())
+                if a == none { return methods }
+                o.text(a)
+            }
+            c.link.send(o.bytes())
+        }
+        if methods == true or "keyboard-interactive" not in methods { return methods }
+    }
+    return methods
+}
