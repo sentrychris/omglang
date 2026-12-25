@@ -36,6 +36,15 @@ colour = 3' ;;
 scale = 2.0
 layout = "de"
 pinned = ["echo"]' ;;
+    french)
+        settings <<< 'layout = "fr"
+pinned = ["echo", "paint"]' ;;
+    russian)
+        settings <<< 'layout = "ru"
+pinned = ["echo"]
+
+[keys]
+p = "paint"' ;;
     install)
         printf '[Desktop Entry]\nType=Application\nName=Settings\nExec=%s/settings %%f\n' "$BIN" > "$DIR/data/applications/settings.desktop"
         settings <<< 'pinned = ["settings"]' ;;
