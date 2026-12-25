@@ -1,0 +1,520 @@
+;;;omg
+
+# tools/browser/profile.omg
+#
+# What the browser still knows when it is started again: cookies, which
+# servers are only asked over HTTPS, what sites have in localStorage, and
+# where the user has been. All of it is in one folder that only its owner
+# can read, in stores (../lib/keep.omg) that several running browsers share:
+#
+#   cookies.*          cookies that say for how long
+#   https.*            see https.omg
+#   visits.*           {address, title, count}, by a sum of the address: what
+#                      was forgotten is mentioned for a while, and should not
+#                      say what it was
+#   storage/SUMS/*     localStorage of one origin, named by a sum of who owns
+#                      its host and one of itself
+#
+# Until begin() has been given a folder nothing is kept, and everything
+# works all the same: that is how a private window is made.
+
+import "util.omg" as u
+import "url.omg" as url
+import "names.omg" as names
+import "cookies.omg" as cookies
+import "https.omg" as https
+import "../lib/keep.omg" as keep
+import "std/crypto" as crypto
+import "std/files" as files
+
+alloc DAY := 86400000
+alloc LONGEST := 90                  # days for which a visit is remembered
+alloc MOST := 5000                   # and how many of them
+alloc EACH := 1000                   # and how many of one owner
+alloc UNUSED := 400                  # days after which a site's localStorage goes
+alloc ROOM := 536870912              # bytes for the localStorage of all sites,
+alloc OWN_ROOM := 52428800           # and for those of one owner
+
+alloc dir := ""
+alloc jar := none
+alloc secure := none
+alloc visits := none                 # opened when it is first needed
+alloc fresh := 0                     # addresses that came since too_many() has looked
+alloc boxes := {}                    # origin -> store, of the page on show and those that still have to write
+alloc current := ""                  # the origin of the page on show
+alloc wiped := 0                     # when somebody had everything forgotten
+alloc looked := 0
+alloc tidied := 0
+alloc why := ""                      # nothing is kept, or was not the last time
+proc trouble() { return why }
+proc keeps() { return dir != "" }
+
+# Where it is when nobody says otherwise: "" when there is no such place.
+proc usual() {
+    alloc app := env_get("LOCALAPPDATA") ?? ""
+    if app != "" {
+        return u.replace(app, "\\", "/") + "/omg/browser"
+    }
+    alloc data := env_get("XDG_DATA_HOME") ?? ""
+    if u.starts_with(data, "/") {
+        return data + "/omg/browser"
+    }
+    alloc home := env_get("HOME") ?? ""
+    return home == "" ? "" : (home == "/" ? "" : home) + "/.local/share/omg/browser"
+}
+
+# Remember in this folder from now on, and what is there already.
+proc begin(folder) {
+    if folder == "" {
+        return none
+    }
+    dir := folder
+    jar := keep.Store(dir, "cookies")
+    why := jar.trouble
+    if why != "" {
+        dir := ""
+        jar := none
+        return none
+    }
+    secure := keep.Store(dir, "https")
+    cookies.keep_in(jar)
+    https.keep_in(secure)
+    looked := time_ms()
+    tidied := looked
+    wiped := jar.wiped
+}
+
+proc open_ones() {
+    return [store for store in [jar, secure, visits, *[box for origin, box in boxes]] if store != none]
+}
+
+# Hear what other running browsers have written, and write what is new. To be
+# called again and again; it does something once a second. True when the user
+# has had another browser forget everything.
+proc tick(now) {
+    if dir == "" or (now - looked < 1000 and now >= looked) {
+        return false
+    }
+    looked := now
+    alloc all_gone := false
+    # first look, then write: what was forgotten should not come back
+    cookies.changed(jar.look())
+    https.changed(secure.look())
+    if jar.wiped > wiped {
+        wiped := jar.wiped
+        cookies.forget_before(wiped)
+        all_gone := true
+        for origin, box in boxes {
+            box.look()
+        }
+    }
+    if visits != none {
+        visits.look()
+    }
+    save()
+    for origin in dict_keys(boxes) {
+        if origin != current and length(boxes[origin].waiting) == 0 and boxes[origin].rest <= now {
+            boxes[origin].close()
+            dict_delete(boxes, origin)
+        }
+    }
+    alloc all := now - tidied > 300000 or now < tidied
+    if all {
+        tidied := now
+        make_room()
+    }
+    for store in open_ones() {
+        if all or store.is_full() {
+            store.tidy()
+        }
+    }
+    return all_gone
+}
+
+proc save() {
+    why := ""
+    for store in open_ones() {
+        if store.save() == false {
+            why := store.trouble
+        }
+    }
+    return why == ""
+}
+
+proc end() {
+    alloc good := save()
+    for store in open_ones() {
+        store.close()
+    }
+    return good
+}
+
+# --- localStorage ---------------------------------------------------------------------------
+
+proc box_of(origin) { return f"{dir}/storage/{owner_sum(origin)}{crypto.sha256_hex(origin)[:32]}" }
+
+proc owner_sum(origin) {
+    alloc p := url.parse(origin)
+    return crypto.sha256_hex(p == false ? origin : owner(p.host))[:16] + "-"
+}
+
+# Whoever has a name can have any number of names below it.
+proc owner(host) {
+    alloc owned := names.owned(host)
+    return owned == "" ? host : owned
+}
+
+# The store of an origin, or none when nothing is kept of it, and `make` does
+# not say that something will be. In it a name has "=" in front; "origin"
+# says whose it is.
+proc storage(origin, make) {
+    if dir == "" {
+        return none
+    }
+    current := origin
+    if has_key(boxes, origin) {
+        boxes[origin].look()
+        return boxes[origin]
+    }
+    alloc more := not is_dir(box_of(origin))
+    if more and make == false {
+        return none
+    }
+    alloc box := keep.Store(box_of(origin), "items")
+    if box.trouble != "" {
+        return none
+    }
+    if make or (box.has("origin") and time_ms() - box.time_of("origin") > 30 * DAY) {
+        box.put("origin", origin)    # and that somebody has been here, see all_boxes()
+    }
+    boxes[origin] := box
+    if more {
+        make_room()
+    }
+    return box
+}
+
+# Sites that nobody has been to for more than a year; and what is left of
+# those that were forgotten, once every running browser has heard of it.
+proc forget_unused(now) {
+    for [last, size, place] in all_boxes() {
+        if is_open(place) {
+            continue
+        }
+        if now - last > UNUSED * DAY or (now - last > DAY and size < 1000 and is_empty(place)) {
+            remove(place)
+        }
+    }
+}
+
+# Do we use this one now?
+proc is_open(place) {
+    for origin, box in boxes {
+        if box_of(origin) == place {
+            return true
+        }
+    }
+    return false
+}
+
+proc is_empty(place) {
+    alloc box := keep.Store(place, "items")
+    alloc empty := box.trouble == "" and length(box.names()) == 0
+    box.close()
+    return empty
+}
+
+# When those of one owner have too much, or all of them together, those that
+# nobody has been to for longest go.
+proc make_room() {
+    alloc theirs := {}
+    for each in all_boxes() {
+        alloc who := each[2][:length(dir) + 25]  # DIR/storage/SUM-
+        if not has_key(theirs, who) {
+            theirs[who] := []
+        }
+        append(theirs[who], each)
+    }
+    for who, all in theirs {
+        remove_oldest(all, OWN_ROOM)
+    }
+    remove_oldest(all_boxes(), ROOM)
+}
+
+proc remove_oldest(all, most) {
+    alloc total := 0
+    for each in all {
+        total += each[1]
+    }
+    all := [each for each in all if not is_open(each[2])]
+    loop total > most and length(all) > 0 {
+        alloc first := 0
+        alloc i := 1
+        loop i < length(all) {
+            if all[i][0] < all[first][0] {
+                first := i
+            }
+            i += 1
+        }
+        remove(all[first][2])
+        total -= all[first][1]
+        all := all[:first] + all[first + 1:]
+    }
+}
+
+# For each localStorage on the disk: when it was last written to, its size,
+# the folder.
+proc all_boxes() {
+    alloc all := dir + "/storage"
+    alloc out := []
+    if dir == "" or not is_dir(all) {
+        return out
+    }
+    for name in read_dir(all) {
+        try {
+            alloc last := 0
+            alloc size := 0
+            for file in read_dir(f"{all}/{name}") {
+                last := u.max(last, file_mtime(f"{all}/{name}/{file}"))
+                size += file_size(f"{all}/{name}/{file}")
+            }
+            if last > 0 {
+                append(out, [last, size, f"{all}/{name}"])
+            }
+        } except e { }               # another browser has just changed it
+    }
+    return out
+}
+
+proc remove(place) {
+    try {
+        files.remove_tree(place)
+    } except e { }
+}
+
+# --- where the user has been ----------------------------------------------------------------
+
+proc open_visits() {
+    if visits != none or dir == "" {
+        return visits != none
+    }
+    visits := keep.Store(dir, "visits")
+    too_many()
+    forget_unused(time_ms())
+    return true
+}
+
+# Forget the oldest visits when there are too many, first those of an owner
+# who has very many, so that nobody can push the others out.
+proc too_many() {
+    fresh := 0
+    alloc owners := {}               # host -> who has it
+    alloc theirs := {}               # owner -> [[time, name] ...]
+    for name in visits.names() {
+        alloc p := url.parse(visits.get(name).address)
+        alloc host := p == false ? "" : p.host
+        if not has_key(owners, host) {
+            owners[host] := owner(host)
+        }
+        if not has_key(theirs, owners[host]) {
+            theirs[owners[host]] := []
+        }
+        append(theirs[owners[host]], [visits.time_of(name), name])
+    }
+    alloc left := []
+    for each, all in theirs {
+        left := left + only_latest(all, EACH)
+    }
+    alloc oldest := time_ms() - LONGEST * DAY
+    for each in only_latest(left, MOST) {
+        if each[0] < oldest {
+            visits.retire(each[1])
+        }
+    }
+}
+
+# Of these [time, name] keep nine tenths of `most` when there are more, and
+# say which are left.
+proc only_latest(all, most) {
+    if length(all) <= most {
+        return all
+    }
+    alloc from := nth_latest([each[0] for each in all], most * 9 // 10)
+    for each in all {
+        if each[0] <= from {
+            visits.retire(each[1])
+        }
+    }
+    return [each for each in all if each[0] > from]
+}
+
+# The time that `n` of these are later than.
+proc nth_latest(times, n) {
+    alloc from := 0
+    alloc to := 1
+    for t in times {
+        to := u.max(to, t)
+    }
+    loop to - from > 1 {
+        alloc middle := (from + to) // 2
+        if length([t for t in times if t > middle]) > n {
+            from := middle
+        } else {
+            to := middle
+        }
+    }
+    return to
+}
+
+proc name_of(address) { return crypto.sha256_hex(address)[:24] }
+
+# The user went to this page. `again`: that is no visit of its own. True when
+# it was not there before, false when it was, none when it is not kept.
+proc visited(address, title, again) {
+    alloc p := url.parse(address)
+    if p == false or not (p.scheme in ["http", "https", "file"]) or length(address) > 2000 or not open_visits() {
+        return none
+    }
+    alloc name := name_of(address)
+    alloc old := visits.get(name) ?? {title: "", count: 0}
+    alloc about := {address: address, title: title[:300], count: again ? u.max(old.count, 1) : old.count + 1}
+    visits.put(name, about)
+    fresh += old.count == 0 ? 1 : 0
+    if fresh > MOST // 10 {
+        too_many()                   # a script can go to many in no time
+    }
+    return old.count == 0
+}
+
+# The page at this address has another title now.
+proc titled(address, title) {
+    alloc name := name_of(address)
+    if visits != none and visits.has(name) and visits.get(name).title != title[:300] {
+        # that does not count when another browser has just forgotten it
+        visits.amend(name, {**visits.get(name), title: title[:300]})
+    }
+}
+
+# The page at `address` went on to another one by itself, and only that is
+# remembered. With `fresh` the first one goes, because it was not there before
+# either. The answer is as with visited(), and "gone" when the user has had it
+# forgotten in the meantime.
+proc moved(address, to, title, fresh) {
+    if visits == none {
+        return none
+    }
+    visits.gather()
+    if not visits.has(name_of(address)) {
+        return "gone"
+    }
+    if address == to {
+        titled(address, title)
+        return fresh
+    }
+    if fresh and visits.get(name_of(address)).count == 1 {
+        visits.drop(name_of(address))
+    }
+    return visited(to, title, false)
+}
+
+proc forget_visit(address) {
+    if open_visits() {
+        visits.drop(name_of(address))
+        visits.rewrite()             # and some minutes later the old files go
+    }
+}
+
+# Pages that fit what the user has typed so far, the likeliest first: those
+# that have each word in the address or the title.
+proc fitting(typed, most) {
+    alloc words := u.words(u.lower(typed))
+    if length(words) == 0 or not open_visits() {
+        return []
+    }
+    alloc now := time_ms()
+    alloc best := []                 # [points, address, title]
+    for name in visits.names() {
+        alloc about := visits.get(name)
+        alloc plain := u.lower(about.address)
+        alloc title := u.lower(about.title)
+        alloc fits := true
+        for word in words {
+            if not u.contains(plain, word) and not u.contains(title, word) {
+                fits := false
+                break
+            }
+        }
+        if fits == false {
+            continue
+        }
+        # often and lately; and what begins like that
+        alloc points := about.count * 1000 // (1 + u.max(0, now - visits.time_of(name)) // (3 * DAY))
+        alloc bare := plain
+        for start in ["https://", "http://", "www."] {
+            if u.starts_with(bare, start) {
+                bare := bare[length(start):]
+            }
+        }
+        if u.starts_with(bare, words[0]) or u.starts_with(plain, words[0]) {
+            points += 1000000
+        }
+        alloc at := length(best)
+        loop at > 0 and best[at - 1][0] < points {
+            at -= 1
+        }
+        if at < most {
+            best := [*best[:at], [points, about.address, about.title], *best[at:]][:most]
+        }
+    }
+    return [[each[1], each[2]] for each in best]
+}
+
+# The latest first: [time, address, title].
+proc latest(most) {
+    if not open_visits() {
+        return []
+    }
+    alloc all := [[visits.time_of(name), name] for name in visits.names()]
+    alloc from := length(all) > most ? nth_latest([each[0] for each in all], most) : 0
+    alloc out := []
+    for each in all {
+        if each[0] <= from {
+            continue
+        }
+        alloc at := length(out)
+        loop at > 0 and out[at - 1][0] < each[0] {
+            at -= 1
+        }
+        alloc about := visits.get(each[1])
+        out := [*out[:at], [each[0], about.address, about.title], *out[at:]]
+    }
+    return out
+}
+
+# Forget everything, here and in the other running browsers, and leave
+# nothing of it on the disk. False when that is not possible yet.
+proc forget_all() {
+    cookies.clear()
+    https.clear()
+    if dir == "" {
+        return true
+    }
+    open_visits()
+    alloc good := true
+    alloc all := dir + "/storage"
+    if is_dir(all) {
+        for name in read_dir(all) {
+            if is_open(f"{all}/{name}") {
+                continue
+            }
+            alloc box := keep.Store(f"{all}/{name}", "items")
+            good := box.clear() and box.trouble == "" and good
+            box.close()
+        }
+    }
+    for store in open_ones() {
+        good := store.clear() and store.trouble == "" and good
+    }
+    wiped := jar.wiped
+    return good
+}
