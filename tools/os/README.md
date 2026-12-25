@@ -188,6 +188,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
 | [`tools/os/kernel/syssock.omg`](kernel/syssock.omg) | The system calls for sockets: TCP and UDP over IPv4 and IPv6 |
+| [`tools/os/kernel/sockmsg.omg`](kernel/sockmsg.omg) | What goes through them: messages in one or several pieces, and control messages |
+| [`tools/os/kernel/sockopt.omg`](kernel/sockopt.omg) | Their options |
 | [`tools/os/programs/`](programs/) | OMG programs that `build_os.omg` compiles onto the disk |
 | [`tools/os/kernel/net_cmds.omg`](kernel/net_cmds.omg) | The terminal's network commands, each run as a task so that the desktop goes on while it waits |
 | [`tools/os/kernel/linux.omg`](kernel/linux.omg) | System calls that programs of other compilers make (`brk`, `clone`, `openat`, `writev`, ...) |
@@ -216,7 +218,7 @@ Programs use the network through Linux's socket calls ([Programs](#programs)), s
 
 Inside the kernel an address is 16 bytes of memory, and an IPv4 address is one that starts with `::ffff:`, as programs see it on a socket for both. So UDP, TCP and names have one path for both kinds, and only `ip_send` and what is below it tell them apart.
 
-Not there yet: fragments (they are dropped and counted), multicast for programs, DHCPv6, redirects from routers, and in TCP time stamps and keep-alives.
+Not there yet: fragments (they are dropped and counted), multicast for programs, DHCPv6, redirects from routers, and time stamps in TCP.
 
 The address comes from DHCP, or from the text file `/etc/network`:
 
@@ -355,7 +357,7 @@ The kernel answers these Linux system calls:
 - Programs: `fork`, `vfork`, `clone` (for these two, not for threads), `execve`, `exit`, `exit_group`, `wait4`, `waitid`, `getpid`, `gettid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `sched_yield`, `sched_getaffinity` (always all cores), `getcpu`, `prctl` (the name), `arch_prctl` (the register `fs`), `set_tid_address`, `getrusage` and `times` (processor time only)
 - Users: `getuid`, `getgid`, `geteuid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `chown`, `fchown`, `lchown`, `fchownat`
 - Signals: `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_sigaction`, `rt_sigreturn`, `sigaltstack`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `signalfd4`, `alarm`, `setitimer` and `getitimer` (the timer for real time only)
-- Sockets, for TCP and UDP over IPv4 and IPv6 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
+- Sockets, for TCP and UDP over IPv4 and IPv6 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt`. The options are time limits, `SO_KEEPALIVE` and its times, `SO_LINGER`, `SO_BROADCAST`, `TCP_NODELAY`, how many routers a packet may pass, the type of service, and the control messages that tell about those two and the address a datagram came to. Buffers have a fixed size: the program can ask for another one, and `getsockopt` says what it has. No program can send an open file to another one
 - The rest: `brk`, `mmap` (private anonymous memory only), `munmap`, `mprotect` (no memory can be both written and run), `getrlimit`, `prlimit64` (to ask), `nanosleep`, `clock_nanosleep`, `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `uname`, `sysinfo`, `getrandom`
 
 A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program sound raises an error.

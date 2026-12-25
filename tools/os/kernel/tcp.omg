@@ -106,6 +106,11 @@ alloc TK_SEG_FLAGGED    := 664             # how many in the ring have a flag
 alloc TK_PARTS          := 672             # TCP_PARTS pairs of from, to, up to 928
                                            # and up to 960 it goes on in ip.omg
 alloc TK_MORE           := 960             # 1: the task is not done with what it has to send
+alloc TK_HEARD          := 1016            # the tick when the other side was last heard
+alloc TK_KEEP_ASKED     := 1024            # how often it was asked since whether it is there
+alloc TK_KEEP_IDLE      := 1032            # seconds of silence before it is asked,
+alloc TK_KEEP_EVERY     := 1040            # between two questions,
+alloc TK_KEEP_COUNT     := 1048            # and how many get no answer before we give up
 
 alloc TCP_PARTS         := 16
 
@@ -274,6 +279,9 @@ proc tcp_new() {
     tk_set(sk, TK_REO_MULT, 1)
     tk_set(sk, TK_REO_ROUND, -1)
     tk_set(sk, TK_PROBE_END, -1)
+    tk_set(sk, TK_KEEP_IDLE, 7200)
+    tk_set(sk, TK_KEEP_EVERY, 75)
+    tk_set(sk, TK_KEEP_COUNT, 9)
     return sk
 }
 
@@ -477,7 +485,7 @@ proc tcp_segment(sk, seq, len, flags) {
         alloc sum := net_sum_pseudo(sk + SK_LADDR, sk + SK_RADDR, IP_TCP, total)
         __poke16(p + 16, net_sum_end(net_sum(sum, p, total)))
     }
-    alloc r := ip_send(IP_TCP, sk + SK_LADDR, sk + SK_RADDR, total)
+    alloc r := sk_send(sk, IP_TCP, sk + SK_LADDR, sk + SK_RADDR, total)
     if r == NET_ENOBUFS {
         # The queue is full. tcp_tick tries again very soon.
         tcp_stalled := 1
@@ -706,6 +714,30 @@ proc tcp_on_timer(sk) {
     return tcp_output(sk)
 }
 
+# Whether a connection is there about which its task wants to know if the other side
+# still is.
+proc tcp_keeps(sk) {
+    alloc st := tk(sk, TK_STATE)
+    return (tk(sk, SK_OPTIONS) & SKO_KEEP) != 0 and st >= TS_ESTABLISHED and st != TS_TIME_WAIT
+}
+
+# When to ask next.
+proc tcp_keep_at(sk) {
+    return tk(sk, TK_HEARD) + (tk(sk, TK_KEEP_IDLE) + tk(sk, TK_KEEP_ASKED) * tk(sk, TK_KEEP_EVERY)) * pit_hz
+}
+
+# It has been silent, and it owes us nothing. A segment with a number from before what
+# it has makes it say where it is (RFC 9293, 3.8.4).
+proc tcp_keep(sk) {
+    alloc asked := tk(sk, TK_KEEP_ASKED)
+    if asked >= tk(sk, TK_KEEP_COUNT) {
+        tcp_reset(sk)
+        return tcp_end(sk, NET_ETIMEDOUT)
+    }
+    tk_set(sk, TK_KEEP_ASKED, asked + 1)
+    return tcp_segment(sk, seq_add(tk(sk, TK_SND_UNA), -1), 0, TF_ACK)
+}
+
 # Run every timer that is due. Returns the tick when the next one is.
 proc tcp_tick() {
     alloc next := pit_ticks + 1000
@@ -753,6 +785,14 @@ proc tcp_tick() {
             if tk(sk, TK_LOSS_AT) != 0 {
                 next := min2(next, tk(sk, TK_LOSS_AT))
             }
+        }
+        if tcp_keeps(sk) and tk(sk, TK_RTX_AT) == 0 {
+            if pit_ticks >= tcp_keep_at(sk) {
+                next := pit_ticks + 1
+                tcp_keep(sk)                # may free the socket
+                continue
+            }
+            next := min2(next, tcp_keep_at(sk))
         }
         if tk(sk, TK_RTX_AT) != 0 {
             if pit_ticks >= tk(sk, TK_RTX_AT) {
@@ -1191,6 +1231,9 @@ proc tcp_on_listen(parent) {
     addr_copy(sk + SK_RADDR, sg_src)
     tk_set(sk, SK_RPORT, sg_sport)
     tk_set(sk, TK_PARENT, parent)
+    __memcpy(sk + SK_IN_WAIT, parent + SK_IN_WAIT, SK_TOS + 8 - SK_IN_WAIT)
+    __memcpy(sk + TK_KEEP_IDLE, parent + TK_KEEP_IDLE, 24)
+    tk_set(sk, TK_NODELAY, tk(parent, TK_NODELAY))
     tcp_take_syn(sk)
     return tcp_begin(sk, TS_SYN_RCVD)
 }
@@ -1315,6 +1358,8 @@ proc tcp_too_big(sk, room) {
 
 # A segment for a connection that both sides know about.
 proc tcp_on_segment(sk) {
+    tk_set(sk, TK_HEARD, pit_ticks)
+    tk_set(sk, TK_KEEP_ASKED, 0)
     alloc st := tk(sk, TK_STATE)
     alloc nxt := tk(sk, TK_RCV_NXT)
     alloc off := seq_diff(sg_seq, nxt)
@@ -1638,6 +1683,12 @@ proc tcp_call_failed(sk) {
 # Send up to `len` bytes: as many as there is room for, waiting for room for at
 # least one. Returns how many, or an error.
 proc stream_send(sk, data, len, ticks) {
+    return stream_put(sk, data, len, ticks, 0)
+}
+
+# The same. With `more` other data will follow at once, so that a part of a segment
+# can wait for the rest (stream_no_more).
+proc stream_put(sk, data, len, ticks, more) {
     alloc until := pit_ticks + ticks
     if len <= 0 {
         return 0
@@ -1646,6 +1697,8 @@ proc stream_send(sk, data, len, ticks) {
         alloc seen := net_events
         net_acquire()
         alloc r := 0
+        alloc held := tk(sk, TK_MORE) > more
+        tk_set(sk, TK_MORE, more)
         alloc st := tk(sk, TK_STATE)
         if st == TS_CLOSED and tk(sk, TK_ERROR) != 0 {
             r := tcp_take_error(sk)
@@ -1669,6 +1722,9 @@ proc stream_send(sk, data, len, ticks) {
         } else {
             r := NET_EPIPE
         }
+        if r <= 0 and held {
+            tcp_output(sk)                  # nothing follows after all
+        }
         net_release()
         if r != 0 {
             return r
@@ -1680,23 +1736,49 @@ proc stream_send(sk, data, len, ticks) {
     return 0
 }
 
-# Say that more will be sent at once, so that a part of a segment can wait for the
-# rest, or with 0 that this was all.
-proc stream_more(sk, more) {
-    if tk(sk, TK_MORE) == more {
+# Change what a program asked for with setsockopt: the bits SKO_* in `bits`.
+proc sk_option(sk, bits, on) {
+    net_acquire()
+    alloc had := tk(sk, SK_OPTIONS) & (-1 ^ bits)
+    if on != 0 { had := had | bits }
+    tk_set(sk, SK_OPTIONS, had)
+    # The silence so far does not count.
+    if (bits & SKO_KEEP) != 0 and on != 0 {
+        tk_set(sk, TK_KEEP_ASKED, 0)
+        tk_set(sk, TK_HEARD, pit_ticks)
+    }
+    return net_release()
+}
+
+# That was all, even if stream_put was told that more would follow.
+proc stream_no_more(sk) {
+    if tk(sk, TK_MORE) == 0 {
         return 0
     }
     net_acquire()
-    tk_set(sk, TK_MORE, more)
-    if more == 0 {
-        tcp_output(sk)
-    }
+    tk_set(sk, TK_MORE, 0)
+    tcp_output(sk)
     return net_release()
+}
+
+# Whether a read would find more than `skip` bytes, or the end if there will be none.
+proc stream_has(sk, skip) {
+    return tk(sk, TK_RX_LEN) > skip
+}
+
+proc stream_ended(sk) {
+    return tk(sk, TK_EOF) != 0 or tk(sk, TK_STATE) == TS_CLOSED
 }
 
 # Read up to `max` bytes, waiting for at least one. Returns how many, 0 at the
 # end of the stream, or an error.
 proc stream_recv(sk, buf, max, ticks) {
+    return stream_take(sk, buf, max, ticks, -1)
+}
+
+# The same. A `skip` that is not -1 leaves the bytes where they are, and starts that
+# many further on.
+proc stream_take(sk, buf, max, ticks, skip) {
     alloc until := pit_ticks + ticks
     if max < 0 {
         return NET_EINVAL
@@ -1708,7 +1790,11 @@ proc stream_recv(sk, buf, max, ticks) {
         alloc end := 0
         alloc st := tk(sk, TK_STATE)
         alloc have := tk(sk, TK_RX_LEN)
-        if have > 0 {
+        if skip >= 0 and have > skip {
+            r := min2(max, have - skip)
+            end := r == 0
+            ring_get(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START) + skip, buf, r)
+        } elif have > 0 and skip < 0 {
             r := min2(max, have)
             end := r == 0
             ring_get(tk(sk, TK_RX_BUF), TCP_RX_SIZE, tk(sk, TK_RX_START), buf, r)
@@ -1829,6 +1915,11 @@ proc stream_shutdown(sk) {
 # connection to its end. The task must not use `sk` again.
 proc stream_close(sk) {
     net_acquire()
+    if (tk(sk, SK_OPTIONS) & SKO_LINGER) != 0 and tk(sk, SK_LINGER) == 0 and tk(sk, TK_STATE) >= TS_ESTABLISHED and tk(sk, TK_STATE) != TS_TIME_WAIT {
+        # The program wants it to be gone at once, with whatever is on its way.
+        tcp_reset(sk)
+        tcp_end(sk, 0)
+    }
     tcp_detach(sk)
     net_release()
     return 0

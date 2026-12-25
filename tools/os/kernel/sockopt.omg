@@ -1,0 +1,446 @@
+# tools/os/kernel/sockopt.omg
+#
+# setsockopt and getsockopt for the sockets of syssock.omg, and what ioctl says about
+# one. What we do not do, like a size for the buffers, is taken without a word where
+# Linux too only takes it as a hint; everything else is ENOPROTOOPT.
+
+alloc SOL_SOCKET        := 1
+alloc IPPROTO_IPV6      := 41
+
+alloc SO_REUSEADDR      := 2
+alloc SO_TYPE           := 3
+alloc SO_ERROR          := 4
+alloc SO_BROADCAST      := 6
+alloc SO_SNDBUF         := 7
+alloc SO_RCVBUF         := 8
+alloc SO_KEEPALIVE      := 9
+alloc SO_PRIORITY       := 12
+alloc SO_LINGER         := 13
+alloc SO_PEERCRED       := 17
+alloc SO_RCVLOWAT       := 18
+alloc SO_RCVTIMEO       := 20
+alloc SO_SNDTIMEO       := 21
+alloc SO_ACCEPTCONN     := 30
+alloc SO_PROTOCOL       := 38
+alloc SO_DOMAIN         := 39
+
+alloc TCP_NODELAY       := 1
+alloc TCP_MAXSEG        := 2
+alloc TCP_CORK          := 3
+alloc TCP_KEEPIDLE      := 4
+alloc TCP_KEEPINTVL     := 5
+alloc TCP_KEEPCNT       := 6
+alloc TCP_QUICKACK      := 12
+
+alloc IP_TOS            := 1
+alloc IP_TTL            := 2
+alloc IP_PKTINFO        := 8
+alloc IP_MTU_DISCOVER   := 10
+alloc IP_RECVERR        := 11
+alloc IP_RECVTTL        := 12
+alloc IP_RECVTOS        := 13
+alloc IP_WAY_MTU        := 14              # Linux calls it IP_MTU
+
+alloc IPV6_UNICAST_HOPS := 16
+alloc IPV6_MTU_DISCOVER := 23
+alloc IPV6_WAY_MTU      := 24
+alloc IPV6_RECVERR      := 25
+alloc IPV6_V6ONLY       := 26
+alloc IPV6_RECVPKTINFO  := 49
+alloc IPV6_RECVHOPLIMIT := 51
+alloc IPV6_RECVTCLASS   := 66
+alloc IPV6_TCLASS       := 67
+
+# === Setting ================================================================
+
+proc sys_setsockopt(p, fd, level, name, uval, len) {
+    alloc d := sock_get(p, fd)
+    if d < 0 {
+        return d
+    }
+    level := to_int(level)
+    name := to_int(name)
+    len := to_int(len)
+    if len < 0 {
+        return 0 - EINVAL
+    }
+    if level == SOL_SOCKET {
+        if len < 4 {
+            return 0 - EINVAL
+        }
+    } elif sock_is_local(d) {
+        return 0 - EOPNOTSUPP
+    } elif level == IP_TCP and sock_is_stream(d) {
+        if len < 4 {
+            return 0 - EINVAL
+        }
+    } elif level != 0 and level != IPPROTO_IPV6 {
+        return 0 - ENOPROTOOPT
+    } elif level == IPPROTO_IPV6 and sock_is_six(d) == 0 {
+        return 0 - ENOPROTOOPT
+    }
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, 16)
+    if copy_from_user(__peek64(p + P_AS), buf, uval, min2(len, 16)) == 0 {
+        return 0 - EFAULT
+    }
+    alloc v := to_int(__peek32(buf))
+    if level == SOL_SOCKET {
+        return opt_socket(p, d, name, v, len)
+    }
+    if level == IP_TCP {
+        return opt_tcp(__peek64(d + FD_FILE), name, v)
+    }
+    if len == 0 {
+        return 0 - EINVAL
+    }
+    if level == 0 {
+        return opt_ip(d, name, v)
+    }
+    if len < 4 {
+        return 0 - EINVAL
+    }
+    return opt_ip6(d, name, v)
+}
+
+proc opt_socket(p, d, name, v, len) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc sk := __peek64(d + FD_FILE)
+    if name == SO_RCVTIMEO or name == SO_SNDTIMEO {
+        if len < 16 {
+            return 0 - EINVAL
+        }
+        alloc sec := __peek64(buf)
+        alloc us := __peek64(buf + 8)
+        if us < 0 or us >= 1_000_000 {
+            return 0 - 33                   # EDOM
+        }
+        alloc ticks := 0                    # nothing is for ever
+        if sec < 0 {
+            ticks := 1
+        } elif sec > 0 or us > 0 {
+            ticks := time_to_ticks(sec, us * 1000)
+        }
+        __poke64(sock_wait_at(d, name == SO_SNDTIMEO), ticks)
+        return 0
+    }
+    if name == SO_SNDBUF or name == SO_RCVBUF or name == SO_PRIORITY or name == SO_RCVLOWAT {
+        return 0
+    }
+    if name == SO_LINGER and len < 8 {
+        return 0 - EINVAL
+    }
+    if name != SO_REUSEADDR and name != SO_BROADCAST and name != SO_KEEPALIVE and name != SO_LINGER {
+        return 0 - ENOPROTOOPT
+    }
+    if sock_is_local(d) {
+        return 0                            # they say nothing about these sockets
+    }
+    if name == SO_REUSEADDR {
+        # A port is free as soon as nobody listens on it, always.
+        return sk_option(sk, SKO_REUSE, v)
+    }
+    if name == SO_BROADCAST {
+        return sk_option(sk, SKO_BROADCAST, v)
+    }
+    if name == SO_KEEPALIVE {
+        return sk_option(sk, SKO_KEEP, v)
+    }
+    __poke64(sk + SK_LINGER, __peek32(buf + 4))
+    return sk_option(sk, SKO_LINGER, v)
+}
+
+proc opt_tcp(sk, name, v) {
+    if name == TCP_NODELAY {
+        return stream_nodelay(sk, v != 0)
+    }
+    if name == TCP_CORK or name == TCP_QUICKACK {
+        return 0
+    }
+    if name == TCP_KEEPIDLE or name == TCP_KEEPINTVL {
+        if v < 1 or v > 32767 {
+            return 0 - EINVAL
+        }
+        if name == TCP_KEEPIDLE {
+            tk_set(sk, TK_KEEP_IDLE, v)
+        } else {
+            tk_set(sk, TK_KEEP_EVERY, v)
+        }
+        return 0
+    }
+    if name == TCP_KEEPCNT {
+        if v < 1 or v > 127 {
+            return 0 - EINVAL
+        }
+        return tk_set(sk, TK_KEEP_COUNT, v)
+    }
+    return 0 - ENOPROTOOPT
+}
+
+proc opt_ip(d, name, v) {
+    alloc sk := __peek64(d + FD_FILE)
+    if name == IP_TOS {
+        return opt_tos(sk, v & 255)
+    }
+    if name == IP_TTL {
+        if v != -1 and (v < 1 or v > 255) {
+            return 0 - EINVAL
+        }
+        return tk_set(sk, SK_HOPS, v + 1)
+    }
+    if name == IP_MTU_DISCOVER {
+        if v < 0 or v > 5 {
+            return 0 - EINVAL
+        }
+        return 0                            # we always do
+    }
+    if name == IP_PKTINFO { return sk_option(sk, SKO_SAY_TO, v) }
+    if name == IP_RECVTTL { return sk_option(sk, SKO_SAY_HOPS, v) }
+    if name == IP_RECVTOS { return sk_option(sk, SKO_SAY_TOS, v) }
+    return 0 - ENOPROTOOPT
+}
+
+proc opt_ip6(d, name, v) {
+    alloc sk := __peek64(d + FD_FILE)
+    if name == IPV6_V6ONLY {
+        if tk(sk, SK_LPORT) != 0 {
+            return 0 - EINVAL
+        }
+        tk_set(sk, SK_SPEAKS, SPEAKS_BOTH)
+        if v != 0 {
+            tk_set(sk, SK_SPEAKS, SPEAKS_6)
+        }
+        return 0
+    }
+    if name == IPV6_UNICAST_HOPS {
+        if v < -1 or v > 255 {
+            return 0 - EINVAL
+        }
+        return tk_set(sk, SK_HOPS, v + 1)
+    }
+    if name == IPV6_TCLASS {
+        if v < -1 or v > 255 {
+            return 0 - EINVAL
+        }
+        return opt_tos(sk, max2(v, 0))
+    }
+    if name == IPV6_MTU_DISCOVER {
+        if v < 0 or v > 5 {
+            return 0 - EINVAL
+        }
+        return 0
+    }
+    if name == IPV6_RECVPKTINFO { return sk_option(sk, SKO_SAY_TO6, v) }
+    if name == IPV6_RECVHOPLIMIT { return sk_option(sk, SKO_SAY_HOPS6, v) }
+    if name == IPV6_RECVTCLASS { return sk_option(sk, SKO_SAY_TOS6, v) }
+    return 0 - ENOPROTOOPT
+}
+
+# The lower two bits say how full the line is, which is not for programs to say when
+# TCP sends.
+proc opt_tos(sk, v) {
+    if tk(sk, SK_KIND) == SK_TCP { v := v & 0xFC }
+    return tk_set(sk, SK_TOS, v)
+}
+
+# === Asking =================================================================
+
+# These give what they have to say in the program's buffer, and return how many
+# bytes that is, or an error.
+proc sys_getsockopt(p, fd, level, name, uval, ulen) {
+    alloc d := sock_get(p, fd)
+    if d < 0 {
+        return d
+    }
+    level := to_int(level)
+    name := to_int(name)
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(space, buf, ulen, 4) == 0 {
+        return 0 - EFAULT
+    }
+    alloc room := to_int(__peek32(buf))
+    if room < 0 {
+        return 0 - EINVAL
+    }
+    __memset(buf, 0, 16)
+    alloc size := 0 - ENOPROTOOPT
+    if level == SOL_SOCKET {
+        size := ask_socket(d, name, buf)
+    } elif sock_is_local(d) {
+        size := 0 - EOPNOTSUPP
+    } elif level == IP_TCP and sock_is_stream(d) {
+        size := ask_tcp(__peek64(d + FD_FILE), name, buf)
+    } elif level == 0 {
+        size := ask_ip(d, name, buf)
+    } elif level == IPPROTO_IPV6 {
+        size := ask_ip6(d, name, buf)
+    } elif sock_is_six(d) == 0 {
+        size := 0 - EOPNOTSUPP
+    }
+    if size < 0 {
+        return size
+    }
+    size := min2(size, room)
+    # A number that fits is given in a byte if there is only room for that.
+    if level == 0 and size > 0 and size < 4 { size := 1 }
+    __poke32(buf + 32, size)
+    if copy_to_user(space, uval, buf, size) == 0 or copy_to_user(space, ulen, buf + 32, 4) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# A number as the answer.
+proc ask_say(buf, v) {
+    __poke32(buf, v)
+    return 4
+}
+
+proc ask_socket(d, name, buf) {
+    alloc sk := __peek64(d + FD_FILE)
+    alloc local := sock_is_local(d)
+    alloc stream := local
+    if stream == 0 { stream := sock_is_stream(d) }
+    if name == SO_TYPE {
+        if stream { return ask_say(buf, SOCK_STREAM) }
+        return ask_say(buf, SOCK_DGRAM)
+    }
+    if name == SO_ERROR {                   # how a call ended, told once
+        if local { return ask_say(buf, 0) }
+        if stream { return ask_say(buf, 0 - tcp_take_error(sk)) }
+        return ask_say(buf, 0 - udp_take_error(sk))
+    }
+    if name == SO_DOMAIN {
+        if local { return ask_say(buf, AF_LOCAL) }
+        if sock_is_six(d) { return ask_say(buf, AF_INET6) }
+        return ask_say(buf, AF_INET)
+    }
+    if name == SO_PROTOCOL {
+        if local { return ask_say(buf, 0) }
+        if stream { return ask_say(buf, IP_TCP) }
+        return ask_say(buf, IP_UDP)
+    }
+    if name == SO_ACCEPTCONN {
+        if local { return ask_say(buf, __peek64(sk + LS_STATE) == LS_LISTENS) }
+        return ask_say(buf, stream and tk(sk, TK_STATE) == TS_LISTEN)
+    }
+    if name == SO_PEERCRED {                # PID, user and group
+        __poke64(buf + 4, -1)
+        if local {
+            __poke32(buf, __peek64(sk + LS_PID))
+            __poke32(buf + 4, owner_uid(__peek64(sk + LS_OWNER)))
+            __poke32(buf + 8, owner_gid(__peek64(sk + LS_OWNER)))
+        }
+        return 12
+    }
+    if name == SO_RCVTIMEO or name == SO_SNDTIMEO {
+        alloc ticks := __peek64(sock_wait_at(d, name == SO_SNDTIMEO))
+        __poke64(buf, ticks // 100)
+        __poke64(buf + 8, (ticks % 100) * 10000)
+        return 16
+    }
+    if name == SO_SNDBUF or name == SO_RCVBUF {
+        alloc size := PIPE_MAX
+        if local == 0 and stream { size := TCP_TX_SIZE }
+        if local == 0 and (stream == 0 or name == SO_RCVBUF) { size := UDP_QUEUE_MAX }
+        if local == 0 and stream and name == SO_RCVBUF { size := TCP_RX_SIZE }
+        return ask_say(buf, size)
+    }
+    if name == SO_RCVLOWAT {
+        return ask_say(buf, 1)
+    }
+    if name == SO_PRIORITY {
+        return ask_say(buf, 0)
+    }
+    alloc has := 0
+    if local == 0 { has := tk(sk, SK_OPTIONS) }
+    if name == SO_REUSEADDR { return ask_say(buf, (has & SKO_REUSE) != 0) }
+    if name == SO_BROADCAST { return ask_say(buf, (has & SKO_BROADCAST) != 0) }
+    if name == SO_KEEPALIVE { return ask_say(buf, (has & SKO_KEEP) != 0) }
+    if name == SO_LINGER {
+        __poke32(buf, (has & SKO_LINGER) != 0)
+        if local == 0 { __poke32(buf + 4, tk(sk, SK_LINGER)) }
+        return 8
+    }
+    return 0 - ENOPROTOOPT
+}
+
+proc ask_tcp(sk, name, buf) {
+    if name == TCP_NODELAY { return ask_say(buf, tk(sk, TK_NODELAY) != 0) }
+    if name == TCP_MAXSEG { return ask_say(buf, tk(sk, TK_MSS)) }
+    if name == TCP_CORK { return ask_say(buf, 0) }
+    if name == TCP_KEEPIDLE { return ask_say(buf, tk(sk, TK_KEEP_IDLE)) }
+    if name == TCP_KEEPINTVL { return ask_say(buf, tk(sk, TK_KEEP_EVERY)) }
+    if name == TCP_KEEPCNT { return ask_say(buf, tk(sk, TK_KEEP_COUNT)) }
+    return 0 - ENOPROTOOPT
+}
+
+# How long a packet to its partner may be, with its header of `header` bytes.
+proc ask_way(sk, header, buf) {
+    if addr_is_none(sk + SK_RADDR) {
+        return 0 - ENOTCONN
+    }
+    return ask_say(buf, ip_room(sk + SK_RADDR) + header)
+}
+
+proc ask_ip(d, name, buf) {
+    alloc sk := __peek64(d + FD_FILE)
+    alloc has := tk(sk, SK_OPTIONS)
+    if name == IP_TOS { return ask_say(buf, tk(sk, SK_TOS)) }
+    if name == IP_TTL {
+        if tk(sk, SK_HOPS) == 0 { return ask_say(buf, IP_HOPS) }
+        return ask_say(buf, tk(sk, SK_HOPS) - 1)
+    }
+    if name == IP_MTU_DISCOVER { return ask_say(buf, 1) }
+    if name == IP_WAY_MTU { return ask_way(sk, IP_HDR, buf) }
+    if name == IP_PKTINFO { return ask_say(buf, (has & SKO_SAY_TO) != 0) }
+    if name == IP_RECVTTL { return ask_say(buf, (has & SKO_SAY_HOPS) != 0) }
+    if name == IP_RECVTOS { return ask_say(buf, (has & SKO_SAY_TOS) != 0) }
+    return 0 - ENOPROTOOPT
+}
+
+proc ask_ip6(d, name, buf) {
+    alloc sk := __peek64(d + FD_FILE)
+    alloc has := tk(sk, SK_OPTIONS)
+    if sock_is_six(d) == 0 {
+        return 0 - EOPNOTSUPP
+    }
+    if name == IPV6_V6ONLY { return ask_say(buf, tk(sk, SK_SPEAKS) == SPEAKS_6) }
+    if name == IPV6_UNICAST_HOPS {
+        if tk(sk, SK_HOPS) == 0 { return ask_say(buf, ip6_hops) }
+        return ask_say(buf, tk(sk, SK_HOPS) - 1)
+    }
+    if name == IPV6_TCLASS { return ask_say(buf, tk(sk, SK_TOS)) }
+    if name == IPV6_MTU_DISCOVER { return ask_say(buf, 1) }
+    if name == IPV6_WAY_MTU { return ask_way(sk, IP6_HDR, buf) }
+    if name == IPV6_RECVPKTINFO { return ask_say(buf, (has & SKO_SAY_TO6) != 0) }
+    if name == IPV6_RECVHOPLIMIT { return ask_say(buf, (has & SKO_SAY_HOPS6) != 0) }
+    if name == IPV6_RECVTCLASS { return ask_say(buf, (has & SKO_SAY_TOS6) != 0) }
+    return 0 - ENOPROTOOPT
+}
+
+# === ioctl ==================================================================
+
+# How many bytes a read would find.
+proc sock_waiting(d) {
+    alloc sk := __peek64(d + FD_FILE)
+    if sock_is_local(d) {
+        if __peek64(sk + LS_STATE) != LS_CONNECTED {
+            return 0 - EINVAL
+        }
+        return pipe_used(__peek64(sk + LS_RX))
+    }
+    if sock_is_stream(d) {
+        if tk(sk, TK_STATE) == TS_LISTEN {
+            return 0 - EINVAL
+        }
+        return tk(sk, TK_RX_LEN)
+    }
+    alloc flags := hal_irq_save()
+    alloc first := __peek64(sk + SK_RX_HEAD)
+    alloc n := 0
+    if first != 0 { n := __peek64(first + 8) }
+    hal_irq_restore(flags)
+    return n
+}
