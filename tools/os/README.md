@@ -201,7 +201,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 
 ### 2. OMG Edit
 
-Syntax-highlighted multi-line code and text editor (up to 4 KiB per file) highlighting OMG keywords, string literals, numeric literals, and `#` comments, with line numbers, live `Ln, Col` indicator, mouse click-to-position cursor, IntelliMouse wheel scrolling, `Ctrl+C` (copy current line) / `Ctrl+V` (paste from shared clipboard), `Arrow` / `Home` / `End` / `Tab` (4 spaces) / `Backspace` / `Delete` editing, and a live output pane at the bottom:
+Syntax-highlighted multi-line code and text editor (any text file up to 64 KiB, the largest there can be) highlighting OMG keywords, string literals, numeric literals, and `#` comments, with line numbers, live `Ln, Col` indicator, mouse click-to-position cursor, IntelliMouse wheel scrolling, `Ctrl+C` (copy current line) / `Ctrl+V` (paste from shared clipboard), `Arrow` / `Home` / `End` / `Tab` (4 spaces) / `Backspace` / `Delete` editing, and a live output pane at the bottom:
 
 - **Save (`Ctrl+S`)** — flushes the buffer to persistent ATA PIO **OMGFS v1** storage (survives reboot!) and plays a confirmation chime.
 - **Run (`Ctrl+R`)** — executes the open buffer directly in **OMG-VM 2.0** (streaming `emit` output into the bottom pane or opening the live **OMG App** canvas for `gfx_*` scripts).
