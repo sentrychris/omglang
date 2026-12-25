@@ -77,7 +77,7 @@ rd_run() {
         timeout 200 "$RD/bin/omg-desktop" --script "$at/script" --reader "$RD/bin/omg-reader --log $at/heard" --run "${@:2}" > "$at/log" 2>&1
     # the time is another one every time, and a file takes another room on
     # each kind of disk
-    { cat "$at/heard"; grep -v -e '^DISPLAY=' -e 'the window server is gone$' "$at/log"; } 2>&1 |
+    { cat "$at/heard"; desktop_log "$at/log"; } 2>&1 |
         sed -E -e "s|$at|DIR|g" -e "s|$REPO_ROOT|REPO|g" -e 's/ [0-9]{2}:[0-9]{2}, button, .*/ TIME, button, DATE/' -e 's/, table, [A-Z][a-z]+ [0-9]{4}$/, table, MONTH/' \
         -e 's/, Today [0-9]{2}:[0-9]{2}, /, TODAY, /' -e '/^[0-9]+ Line [0-9]+ has /d' -e 's/^([0-9]+) (January|February|March|April|May|June|July|August|September|October|November|December) [0-9]{4}$/\1 MONTH/' \
         -e 's/[0-9.]+ [kM]B/ROOM/g' -e '/ROOM/s/[0-9]+%/PART/' > "$RD/$1.out"

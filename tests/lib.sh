@@ -59,6 +59,16 @@ omg_default_target() {
     "$OMG_NATIVE" --help 2>/dev/null | sed -n 's/.*(default here: \(.*\)).*/\1/p' | tr -d '\r'
 }
 
+# desktop_log <log>: what the programs of a desktop have written, without
+# the farewell of its shell, which notices at some time that the window server
+# has ended. That line is written in two pieces, first the text and then its
+# end, and what another program writes in between is a line of its own.
+desktop_log() {
+    sed -e '/^DISPLAY=/d' -e '/^omg-shell: the window server is gone$/d' \
+        -e '/^omg-shell: the window server is gone/{' -e 's/^omg-shell: the window server is gone//' \
+        -e ':on' -e 'n' -e '/./b on' -e 'd' -e '}' "$1"
+}
+
 # The C compiler `omg --build --target c` would find, or nothing.
 omg_c_compiler() {
     local c

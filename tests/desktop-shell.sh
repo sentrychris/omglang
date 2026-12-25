@@ -72,8 +72,8 @@ ds_run() {
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
     [ -z "$sound" ] || kill "$sound" 2> /dev/null
-    # the time is another one every time, and the shell can end after the server
-    sed -E -e '/^DISPLAY=/d; /the window server is gone$/d; s/^omg-shell: the window server is gone//' -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/; s/Screenshot [-0-9]{10} [.0-9]{8}( \([0-9]\))?/Screenshot NOW/' "$at/log" > "$DS/$1.out"
+    # the time is another one every time
+    desktop_log "$at/log" | sed -E -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/; s/Screenshot [-0-9]{10} [.0-9]{8}( \([0-9]\))?/Screenshot NOW/' > "$DS/$1.out"
 }
 
 # ds_check <script> <what it is about>
