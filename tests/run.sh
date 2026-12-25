@@ -78,6 +78,7 @@ BESIDE=(
     os-net
     names
     print
+    os-ssh
     web
     scripts
     docs
