@@ -25,7 +25,7 @@ mistake, never ignored.
 | `cmp` | `-b -l -s -n BYTES -i SKIP[:SKIP2]` | |
 | `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
 | `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |
-| `date` | `-d DATE -f FILE -r FILE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT` | Only shows the clock, and does not set it. Dates are explained [below](#dates) |
+| `date` | `-d DATE -f FILE -r FILE -s DATE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT` | `-s` sets the clock; [`timed`](../timed/) sets it back when it runs. Dates are explained [below](#dates) |
 | `df` | `-a -h -H -k -B UNIT -i -l -P -T -t TYPE -x TYPE`, `--total`, `--output=FIELDS` | |
 | `diff` | `-u -c -U N -C N -e -n -y -q -s -r -N -i -w -b -B -E -Z -I RE -p -F RE -L LABEL -x PATTERN -X FILE -S FILE -W WIDTH -a -d -t -T -P`, `--strip-trailing-cr`, `--left-column`, `--suppress-common-lines` | |
 | `dmesg` | `-t -r -w` | The kernel's messages, from `/dev/kmsg` |
