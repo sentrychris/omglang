@@ -1,40 +1,600 @@
 ;;;omg
 
-import "../lib/lib.omg" as lib
-
-# sort — print all input lines sorted lexicographically.
+# sort: lines in order.
 #
-# Usage:  omg tools/sort.omg <file> [file...]
-#         cat file | omg tools/sort.omg          # bare → reads stdin
-#         cat file | omg tools/sort.omg -        # `-` → reads stdin
-#
-# All input files are concatenated before sorting.  Performance is
-# `O(N²)` (insertion sort) — fine up to a few thousand lines.
+# Every key of a line is turned into a string that compares as the key
+# does: a number, a month or a version too. Comparing two lines is then
+# comparing strings, which the machine does by itself.
 
-alloc inputs := args[1:]
-if length(inputs) == 0 {
-    inputs := ["-"]
+import "lib/cmd.omg" as cmd
+
+cmd.st.usage := "[-bdfghiMnRrVcCmsuz] [-k FROM[,TO]] [-t SIGN] [-o FILE] [--files0-from=FILE | FILE...]"
+
+alloc LONG := {"files0-from": "F", "ignore-leading-blanks": "b", "dictionary-order": "d", "ignore-case": "f", "general-numeric-sort": "g",
+    "human-numeric-sort": "h", "ignore-nonprinting": "i", "month-sort": "M", "numeric-sort": "n",
+    "random-sort": "R", "reverse": "r", "version-sort": "V", "key": "k", "field-separator": "t",
+    "output": "o", "merge": "m", "stable": "s", "unique": "u", "zero-terminated": "z",
+    "buffer-size": "S", "temporary-directory": "T", "parallel": "P"}
+alloc MONTHS := ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+alloc KINDS := {"general-numeric": "-g", "human-numeric": "-h", "month": "-M", "numeric": "-n", "random": "-R", "version": "-V"}
+
+alloc st := {sign: 10, tab: -1, reverse: false, last: true, keys: []}
+
+# What is sorted: `text` has the lines as strings, and `by` a list for each
+# key with what is compared, one string for each line. Without keys it is
+# the lines.
+alloc all := {text: [], by: [], back: [], chance: {}}
+
+# === keys ===================================================================
+
+proc new_key() {
+    return {word: 0, char: 0, end_word: -1, end_char: 0, b: false, end_b: false, d: false, f: false, i: false,
+        g: false, h: false, M: false, n: false, R: false, V: false, r: false}
 }
 
-alloc all_lines := []
-for path in inputs {
-    alloc text := false
-    if path == "-" {
-        text := stdin_read()
-    } else {
-        text := read_file(path)
+# Options that belong to a key. `side` is "b" for its beginning, "e" for the
+# end and "" for all.
+proc set_option(key, c, side) {
+    if c == "b" {
+        if side != "e" { key.b := true }
+        if side != "b" { key.end_b := true }
+        return true
     }
-    if text == false {
-        emit f"{path}: cannot read"
-    } else {
-        for line in lib.split_lines(text) {
-            append(all_lines, line)
+    if c not in "dfgihMnRrV" { return false }
+    key[c] := true
+    return true
+}
+
+proc is_plain(key) {
+    for c in "dfgihMnRV" { if key[c] { return false } }
+    return not key.b and not key.end_b
+}
+
+proc check_key(key) {
+    alloc kinds := ""
+    for c in "ghMn" { if key[c] { kinds := kinds + c } }
+    alloc other := (key.V ? "V" : "") + (key.R ? "R" : "") + (key.d ? "d" : "") + (key.i ? "i" : "")
+    if length(kinds) > 1 or (kinds != "" and other != "") {
+        cmd.fail(f"options '-{kinds}{other}' do not go together")
+    }
+}
+
+proc read_key(text) {
+    alloc key := new_key()
+    alloc p := {at: 0}
+    proc number(what) {
+        alloc from := p.at
+        loop p.at < length(text) and text[p.at] >= "0" and text[p.at] <= "9" { p.at += 1 }
+        if p.at == from { cmd.fail(f"-k {text}: there is no number for the {what}") }
+        return p.at - from > 15 ? 999999999999999 : int(text[from:p.at])
+    }
+    proc options(side) {
+        loop p.at < length(text) and set_option(key, text[p.at], side) { p.at += 1 }
+    }
+    key.word := number("field") - 1
+    if key.word < 0 { cmd.fail(f"-k {text}: fields are counted from 1") }
+    if p.at < length(text) and text[p.at] == "." {
+        p.at += 1
+        key.char := number("character") - 1
+        if key.char < 0 { cmd.fail(f"-k {text}: characters are counted from 1") }
+    }
+    options("b")
+    if p.at < length(text) and text[p.at] == "," {
+        p.at += 1
+        key.end_word := number("field")
+        if key.end_word == 0 { cmd.fail(f"-k {text}: fields are counted from 1") }
+        if p.at < length(text) and text[p.at] == "." {
+            p.at += 1
+            key.end_char := number("character")
+        }
+        # a last character is one of that field; without it the field is whole
+        if key.end_char > 0 { key.end_word -= 1 }
+        options("e")
+    }
+    if p.at < length(text) { cmd.fail(f"-k {text}: '{text[p.at:]}' is not known here") }
+    return key
+}
+
+proc blank(c) { return c == 32 or c == 9 or c == 10 }
+
+# Skips `count` fields from `at`; behind each the sign that ends it, too,
+# except after the last when `short`.
+proc skip_fields(b, at, count, short) {
+    alloc n := length(b)
+    loop at < n and count > 0 {
+        count -= 1
+        if st.tab >= 0 {
+            loop at < n and b[at] != st.tab { at += 1 }
+            if at < n and (count > 0 or not short) { at += 1 }
+        } else {
+            loop at < n and blank(b[at]) { at += 1 }
+            loop at < n and not blank(b[at]) { at += 1 }
         }
     }
+    return at
 }
 
-lib.sort_strings(all_lines)
-
-for line in all_lines {
-    emit line
+# The part of a line that a key is about.
+proc part_of(b, key) {
+    alloc n := length(b)
+    alloc from := skip_fields(b, 0, key.word, false)
+    if key.b { loop from < n and blank(b[from]) { from += 1 } }
+    from := from + key.char < n ? from + key.char : n
+    alloc to := n
+    if key.end_word >= 0 {
+        to := skip_fields(b, 0, key.end_word, key.end_char == 0)
+        if key.end_char > 0 {
+            if key.end_b { loop to < n and blank(b[to]) { to += 1 } }
+            to := to + key.end_char < n ? to + key.end_char : n
+        }
+    }
+    if from == 0 and to == n { return b }
+    return from < to ? b[from:to] : b[0:0]
 }
+
+# === what is compared =======================================================
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+proc is_letter(c) { return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) }
+
+# How many digits there are, so that more come after fewer.
+proc length_code(n) {
+    if n < 200 { return [n + 1] }
+    return [201 + (n >> 24 & 31), n >> 16 & 255, n >> 8 & 255, n & 255]
+}
+
+# A decimal number at the start of b[at:], of any length: a string that is
+# larger for larger numbers. `end` is set to where it ends, and `any` to
+# whether it is something else than 0.
+proc number_code(b, at, about) {
+    alloc n := length(b)
+    alloc below := at < n and b[at] == 45
+    if below { at += 1 }
+    loop at < n and b[at] == 48 { at += 1 }
+    alloc from := at
+    loop at < n and is_digit(b[at]) { at += 1 }
+    alloc whole := b[from:at]
+    alloc rest := b[0:0]
+    if at < n and b[at] == 46 {
+        from := at + 1
+        at += 1
+        loop at < n and is_digit(b[at]) { at += 1 }
+        alloc to := at
+        loop to > from and b[to - 1] == 48 { to -= 1 }
+        rest := b[from:to]
+    }
+    about.end := at
+    about.any := length(whole) + length(rest) > 0
+    about.below := below
+    if not about.any { return "2" }
+    alloc code := [51, *length_code(length(whole)), *whole, *rest]
+    if below {
+        # everything the other way round, and what is longer comes first
+        for i, c in code { code[i] := 255 - c }
+        code[0] := 49
+        append(code, 255)
+    }
+    return bytes_to_string(code)
+}
+
+proc skip_blanks(b) {
+    alloc at := 0
+    loop at < length(b) and blank(b[at]) { at += 1 }
+    return at
+}
+
+alloc UNITS := {"K": 1, "k": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6, "Z": 7, "Y": 8, "R": 9, "Q": 10}
+
+# 2K is less than 1M, whatever stands before the letters.
+proc human_code(b) {
+    alloc about := {end: 0, any: false, below: false}
+    alloc code := number_code(b, skip_blanks(b), about)
+    alloc order := 0
+    if about.any and about.end < length(b) and b[about.end] < 128 and has_key(UNITS, chr(b[about.end])) { order := UNITS[chr(b[about.end])] }
+    return chr(64 + (about.below ? -order : order)) + code
+}
+
+# The number at the start as a program would read it: 1e3, inf, 0x1p4.
+# What is none comes first, then what is not a number.
+proc general_code(b) {
+    alloc at := skip_blanks(b)
+    loop at < length(b) and b[at] >= 11 and b[at] <= 13 { at += 1 }
+    alloc n := length(b)
+    alloc below := false
+    if at < n and (b[at] == 43 or b[at] == 45) {
+        below := b[at] == 45
+        at += 1
+    }
+    alloc start := small(b[at:at + 3])
+    alloc value := 0.0
+    if start == "nan" { return "1" }
+    if start == "inf" {
+        value := 1e308 * 10
+    } elif start[:2] == "0x" and hex_float(b, at + 2) != none {
+        value := hex_float(b, at + 2)
+    } else {
+        alloc from := at
+        loop at < n and is_digit(b[at]) { at += 1 }
+        alloc digits := at - from
+        if at < n and b[at] == 46 {
+            at += 1
+            loop at < n and is_digit(b[at]) { at += 1 }
+            digits := at - from - 1
+        }
+        if digits == 0 { return "0" }
+        if at < n and (b[at] == 69 or b[at] == 101) {
+            alloc e := at + 1
+            if e < n and (b[e] == 43 or b[e] == 45) { e += 1 }
+            if e < n and is_digit(b[e]) {
+                at := e
+                loop at < n and is_digit(b[at]) { at += 1 }
+            }
+        }
+        value := number_of(bytes_to_string(b[from:at]))
+    }
+    if value == 0.0 { below := false }
+    alloc bits := float_bits(f"{value}")
+    if value > 1.7976931348623157e308 { bits := 0x7FF0000000000000 }
+    alloc code := [below ? 50 : 51]
+    for k in 0..8 {
+        alloc c := bits >> (56 - 8 * k) & 255
+        append(code, below ? 255 - c : c)
+    }
+    return bytes_to_string(code)
+}
+
+proc number_of(text) {
+    if text[0] == "." { text := "0" + text }
+    return float(text)
+}
+
+proc small(b) {
+    alloc out := b[:]
+    for i, c in out { if c >= 65 and c <= 90 { out[i] := c + 32 } }
+    return bytes_to_string(out)
+}
+
+proc hex_digit(c) {
+    if is_digit(c) { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return c >= 65 and c <= 70 ? c - 55 : -1
+}
+
+# The digits after 0x, or none when there are none.
+proc hex_float(b, at) {
+    alloc value := 0.0
+    alloc digits := 0
+    alloc scale := 1.0
+    alloc after := false
+    loop at < length(b) {
+        if b[at] == 46 and not after {
+            after := true
+        } elif hex_digit(b[at]) >= 0 {
+            digits += 1
+            if after {
+                scale := scale / 16.0
+                value := value + scale * hex_digit(b[at])
+            } else {
+                value := value * 16.0 + hex_digit(b[at])
+            }
+        } else {
+            break
+        }
+        at += 1
+    }
+    if digits == 0 { return none }
+    if at + 1 < length(b) and (b[at] == 112 or b[at] == 80) {
+        at += 1
+        alloc below := b[at] == 45
+        if below or b[at] == 43 { at += 1 }
+        alloc e := 0
+        loop at < length(b) and is_digit(b[at]) and e < 100000 {
+            e := e * 10 + b[at] - 48
+            at += 1
+        }
+        e := e < 2200 ? e : 2200
+        for k in 0..e { value := below ? value / 2.0 : value * 2.0 }
+    }
+    return value
+}
+
+proc month_code(b) {
+    alloc at := skip_blanks(b)
+    alloc name := small(b[at:at + 3])
+    for i, month in MONTHS { if small(string_bytes(month)) == name { return chr(65 + i) } }
+    return ""
+}
+
+# The part of a file's name before what looks like endings: .tar.gz
+proc stem(b) {
+    alloc n := length(b)
+    alloc at := 0
+    alloc end := 0
+    loop at < n {
+        at += 1
+        end := at
+        loop at + 1 < n and b[at] == 46 and (is_letter(b[at + 1]) or b[at + 1] == 126) {
+            at += 2
+            loop at < n and (is_letter(b[at]) or is_digit(b[at]) or b[at] == 126) { at += 1 }
+        }
+    }
+    return b[:end]
+}
+
+# Names with numbers in them, as ls -v has them: a2 before a10, a~ before a.
+proc version_code(b) {
+    if length(b) == 0 { return "" }
+    alloc dots := b[0] == 46 ? 1 : 4
+    if b[0] == 46 {
+        if length(b) == 1 { return "1" }
+        if length(b) == 2 and b[1] == 46 { return "2" }
+        dots := 3
+    }
+    alloc first := stem(b)
+    alloc code := [48 + dots]
+    add_version(code, first)
+    append(code, 0)
+    if length(first) < length(b) { add_version(code, b) } else { add_version(code, first) }
+    return bytes_to_string(code)
+}
+
+proc add_version(code, b) {
+    alloc at := 0
+    alloc n := length(b)
+    loop at < n {
+        loop at < n and not is_digit(b[at]) {
+            alloc c := b[at]
+            if c == 126 {
+                append(code, 1)
+            } elif is_letter(c) {
+                append(code, c)
+            } else {
+                append(code, 200)
+                append(code, c)
+            }
+            at += 1
+        }
+        append(code, 3)
+        loop at < n and b[at] == 48 { at += 1 }
+        alloc from := at
+        loop at < n and is_digit(b[at]) { at += 1 }
+        for c in length_code(at - from) { append(code, c) }
+        for c in b[from:at] { append(code, c) }
+    }
+    append(code, 2)
+}
+
+# Equal ones stay together, and the groups are in no order.
+proc chance_code(text) {
+    if not has_key(all.chance, text) { all.chance[text] := bytes_to_string(random_bytes(8)) }
+    return all.chance[text]
+}
+
+# With -d only letters, digits and blanks count, with -i what can be
+# printed, unless there is -d too, and with -f small
+# letters are capital ones.
+proc without(b, key) {
+    if not key.d and not key.i {
+        if not key.f { return b }
+        alloc out := b[:]
+        for i, c in out { if c >= 97 and c <= 122 { out[i] := c - 32 } }
+        return out
+    }
+    alloc out := to_bytes([])
+    for c in b {
+        if key.d and not (blank(c) or is_digit(c) or is_letter(c)) { continue }
+        if not key.d and (c < 32 or c > 126) { continue }
+        append(out, key.f and c >= 97 and c <= 122 ? c - 32 : c)
+    }
+    return out
+}
+
+proc code_of(b, key) {
+    b := part_of(b, key)
+    if key.n { return number_code(b, skip_blanks(b), {end: 0, any: false, below: false}) }
+    if key.g { return general_code(b) }
+    if key.h { return human_code(without(b, key)) }
+    if key.M { return month_code(b) }
+    b := without(b, key)
+    if key.V { return version_code(b) }
+    if key.R { return chance_code(bytes_to_string(b)) }
+    return bytes_to_string(b)
+}
+
+# === order ==================================================================
+
+# Does line x come before line y? Only what differs counts: lines that are
+# equal in all keys are compared as they are, unless that is not wanted.
+proc before(x, y) {
+    for k, by in all.by {
+        alloc a := by[x]
+        alloc b := by[y]
+        if a != b { return all.back[k] ? b < a : a < b }
+    }
+    if st.last { return st.reverse ? all.text[y] < all.text[x] : all.text[x] < all.text[y] }
+    return false
+}
+
+proc same(x, y) {
+    for by in all.by { if by[x] != by[y] { return false } }
+    return length(all.by) > 0 or all.text[x] == all.text[y]
+}
+
+# The numbers from `list` in order, of which equal ones stay as they were.
+proc in_order(list) {
+    alloc n := length(list)
+    alloc from := list
+    alloc to := list[:]
+    alloc run := 1
+    loop run < n {
+        alloc at := 0
+        loop at < n {
+            alloc a := at
+            alloc end_a := at + run < n ? at + run : n
+            alloc b := end_a
+            alloc end_b := end_a + run < n ? end_a + run : n
+            alloc k := at
+            if b < end_b and not before(from[b], from[b - 1]) {
+                # already in order, as often in what people sort
+                loop k < end_b {
+                    to[k] := from[k]
+                    k += 1
+                }
+                at := end_b
+                continue
+            }
+            loop a < end_a and b < end_b {
+                if before(from[b], from[a]) {
+                    to[k] := from[b]
+                    b += 1
+                } else {
+                    to[k] := from[a]
+                    a += 1
+                }
+                k += 1
+            }
+            loop a < end_a {
+                to[k] := from[a]
+                a += 1
+                k += 1
+            }
+            loop b < end_b {
+                to[k] := from[b]
+                b += 1
+                k += 1
+            }
+            at := end_b
+        }
+        alloc swap := from
+        from := to
+        to := swap
+        run *= 2
+    }
+    return from
+}
+
+# Lists that are in order already become one: always the first of their
+# beginnings, and of equal ones that of the earlier file.
+proc merged(lists) {
+    alloc at := list_repeat(0, length(lists))
+    alloc out := []
+    loop true {
+        alloc best := -1
+        for i, list in lists {
+            if at[i] < length(list) and (best < 0 or before(list[at[i]], lists[best][at[best]])) { best := i }
+        }
+        if best < 0 { return out }
+        append(out, lists[best][at[best]])
+        at[best] += 1
+    }
+}
+
+# === the command ============================================================
+
+# Takes the lines of a file in, and returns their numbers.
+proc take(path) {
+    alloc b := cmd.all_of(path)
+    if b == none { cmd.finish(2) }
+    if cmd.st.code != 0 { cmd.finish(2) }
+    alloc first := length(all.text)
+    for one in cmd.parts_of(b, st.sign) {
+        append(all.text, bytes_to_string(one))
+        for k, key in st.keys { append(all.by[k], code_of(one, key)) }
+    }
+    return [i for i in first..length(all.text)]
+}
+
+# Only looks whether the lines are in order; `quiet` says nothing.
+proc check(path, quiet, unique) {
+    alloc list := take(path)
+    for i in 1..length(list) {
+        if before(list[i], list[i - 1]) or (unique and not before(list[i - 1], list[i])) {
+            if not quiet { cmd.complain(f"{path}:{i + 1}: disorder: {all.text[i]}") }
+            cmd.finish(1)
+        }
+    }
+    cmd.finish(0)
+}
+
+proc separator(text) {
+    if text == "\\0" { return 0 }
+    alloc b := string_bytes(text)
+    if length(b) == 0 { cmd.fail("-t needs a sign") }
+    if length(b) > 1 { cmd.fail(f"-t '{text}' is more than one byte") }
+    return b[0]
+}
+
+# --sort=WORD and --check=quiet
+proc modern(words) {
+    alloc out := []
+    alloc going := true
+    for w in words {
+        if w == "--" { going := false }
+        if going and w[:7] == "--sort=" {
+            if not has_key(KINDS, w[7:]) { cmd.bad_usage(f"--sort cannot be {w[7:]}") }
+            w := KINDS[w[7:]]
+        } elif going and (w == "--check" or w == "--check=diagnose-first") {
+            w := "-c"
+        } elif going and (w == "--check=quiet" or w == "--check=silent") {
+            w := "-C"
+        }
+        append(out, w)
+    }
+    return out
+}
+
+proc main() {
+    cmd.st.wrong := 2
+    alloc o := cmd.parse(modern(args[1:]), "bdfghiMnRrVk:t:o:mcCsuzS:T:|P:F:", LONG)
+    alloc general := new_key()
+    for [letter, value] in o.given {
+        if letter == "k" {
+            append(st.keys, read_key(value))
+        } elif letter in "bdfghiMnRrV" {
+            set_option(general, letter, "")
+        }
+    }
+    st.sign := o.z > 0 ? 0 : 10
+    if o.t != none { st.tab := separator(o.t) }
+    for i, key in st.keys {
+        if is_plain(key) and not key.r {
+            # only a place: the options of the command are meant for it
+            for c in "bdfghiMnRrV" { key[c] := general[c] }
+            key.end_b := general.end_b
+        }
+    }
+    if length(st.keys) == 0 and not is_plain(general) { append(st.keys, {**general}) }
+    for key in st.keys { check_key(key) }
+    st.reverse := general.r
+    st.last := length(st.keys) == 0 or o.s + o.u == 0
+    all.by := [[] for _ in st.keys]
+    all.back := [key.r for key in st.keys]
+    alloc files := cmd.files_of(o.rest, o.F, ["-"])
+    if length(files) == 0 { cmd.fail(f"{o.F} names no file") }
+    if o.c + o.C > 0 {
+        if length(files) > 1 { cmd.fail(f"one argument too many: {files[1]}") }
+        if o.o != none { cmd.fail("-c and -o do not go together") }
+        if o.c > 0 and o.C > 0 { cmd.fail("-c and -C do not go together") }
+        check(files[0], o.C > 0, o.u > 0)
+    }
+    alloc lists := [take(file) for file in files]
+    alloc list := []
+    if o.m > 0 {
+        list := merged(lists)
+    } else {
+        for one in lists { for x in one { append(list, x) } }
+        list := in_order(list)
+    }
+    if o.o != none { cmd.st.out := file_open(o.o, "wb") }
+    alloc end := to_bytes([st.sign])
+    alloc last := -1
+    for x in list {
+        if o.u > 0 and last >= 0 and same(last, x) { continue }
+        cmd.put(string_bytes(all.text[x]))
+        cmd.put(end)
+        last := x
+    }
+}
+
+cmd.run("sort", main)

@@ -1,55 +1,358 @@
 ;;;omg
 
-import "../lib/lib.omg" as lib
+# tail: the end of files, and with -f what is added to them.
 
-# tail — print the last N lines of each file (default 10).  When given
-# more than one file, separates each with a banner header line.
-#
-# Usage:  omg tools/tail.omg [-n N] <file> [file...]
-#         cat file | omg tools/tail.omg                   # bare → reads stdin
-#         cat file | omg tools/tail.omg [-n N] -          # `-` → reads stdin
+import "lib/cmd.omg" as cmd
 
-alloc count := 10
-alloc start := 1
+cmd.st.usage := "[-NUMBER] [-n [+]LINES] [-c [+]BYTES] [-fFqvz] [-s SECONDS] [--pid=NUMBER] [--retry] [FILE...]"
 
-if length(args) >= 3 and args[1] == "-n" {
-    alloc parsed := lib.parse_int(args[2])
-    if parsed < 0 {
-        panic(f"tail: invalid line count: {args[2]}")
+alloc LONG := {"lines": "n", "bytes": "c", "follow": "f", "quiet": "q", "silent": "q", "verbose": "v",
+    "zero-terminated": "z", "sleep-interval": "s", "pid": "p", "retry": "r", "follow by name": "N"}
+
+alloc st := {sign: 10, n: 10, bytes: false, plus: false, shown: none, titles: false}
+
+# "-5" as the first argument is "-n 5"; "-5f" and "-5c" are known too. And
+# --follow may say what it follows: "name" is -F, "descriptor" is -f.
+proc modern(words) {
+    alloc out := []
+    alloc going := true
+    # "+5" is "-n +5" where there is one file at most
+    if length(words) in 1..3 and length(words[0]) > 1 and words[0][0] == "+" and cmd.digits(words[0][1:]) {
+        return ["-n", *words]
     }
-    count := parsed
-    start := 3
-}
-
-alloc inputs := args[start:]
-if length(inputs) == 0 {
-    inputs := ["-"]
-}
-
-alloc multi := length(inputs) > 1
-for i, path in inputs {
-    if multi {
-        if i > 0 {
-            emit ""
+    for i, word in words {
+        if word == "--" { going := false }
+        if going and word == "--follow=name" {
+            append(out, "--follow by name")
+        } elif going and word == "--follow=descriptor" {
+            append(out, "-f")
+        } elif i == 0 and length(word) > 1 and word[0] == "-" and word[1] >= "0" and word[1] <= "9" {
+            alloc at := 1
+            loop at < length(word) and word[at] >= "0" and word[at] <= "9" { at += 1 }
+            alloc unit := "-n"
+            alloc more := []
+            for c in word[at:] {
+                if c == "c" {
+                    unit := "-c"
+                } elif c == "f" {
+                    append(more, "-f")
+                } elif c != "l" {
+                    cmd.bad_usage(f"unknown option -{c}")
+                }
+            }
+            for w in [unit, word[1:at], *more] { append(out, w) }
+        } else {
+            append(out, word)
         }
-        emit f"==> {path} <=="
     }
-    alloc text := false
-    if path == "-" {
-        text := stdin_read()
+    return out
+}
+
+proc title(name) {
+    if st.titles and st.shown != name {
+        cmd.line((st.shown == none ? "" : "\n") + f"==> {name == "-" ? "standard input" : name} <==")
+    }
+    st.shown := name
+}
+
+proc rest(h) {
+    alloc n := 0
+    loop true {
+        alloc b := cmd.piece(h)
+        if length(b) == 0 { return n }
+        n += length(b)
+        cmd.put(b)
+        cmd.flush()
+    }
+}
+
+# From line or byte `n` on; the first is number 1, and 0 is the same.
+proc from_start(h) {
+    alloc skip := st.n - 1
+    loop skip > 0 {
+        alloc b := cmd.piece(h)
+        if length(b) == 0 { return none }
+        if st.bytes {
+            if length(b) > skip { cmd.put(b[skip:]) }
+            skip -= length(b)
+            continue
+        }
+        for i, c in b {
+            if c == st.sign {
+                skip -= 1
+                if skip == 0 {
+                    cmd.put(b[i + 1:])
+                    break
+                }
+            }
+        }
+    }
+    rest(h)
+    return none
+}
+
+# Where the last `n` lines of some bytes begin, or -1 when they have fewer
+# ends, and how many were found. `whole` says that this is the end of the
+# text: an end right there is the one of the last line.
+proc begin_of(b, n, whole) {
+    alloc at := length(b)
+    if whole and at > 0 and b[at - 1] == st.sign { at -= 1 }
+    alloc found := 0
+    loop at > 0 {
+        at -= 1
+        if b[at] == st.sign {
+            found += 1
+            if found == n { return [at + 1, found] }
+        }
+    }
+    return [-1, found]
+}
+
+# The end of something that cannot be read from behind: pieces are kept
+# until those after them are enough.
+proc of_stream(h) {
+    alloc held := []
+    alloc counts := []
+    alloc total := 0
+    alloc first := 0
+    loop true {
+        alloc b := cmd.piece(h)
+        if length(b) == 0 { break }
+        alloc count := 0
+        if st.bytes {
+            count := length(b)
+        } else {
+            for c in b { if c == st.sign { count += 1 } }
+        }
+        append(held, b)
+        append(counts, count)
+        total += count
+        # one line more than wanted, because the last end may be the last byte
+        loop total - counts[first] > st.n {
+            total -= counts[first]
+            held[first] := none
+            first += 1
+        }
+        if first > 1000 {
+            held := held[first:]
+            counts := counts[first:]
+            first := 0
+        }
+    }
+    show_end(cmd.join(held[first:]))
+}
+
+proc show_end(b) {
+    if st.n == 0 { return none }
+    if st.bytes {
+        cmd.put(length(b) > st.n ? b[length(b) - st.n:] : b)
     } else {
-        text := read_file(path)
+        alloc [at, _] := begin_of(b, st.n, true)
+        cmd.put(at < 0 ? b : b[at:])
     }
-    if text == false {
-        emit f"{path}: cannot read"
+    return none
+}
+
+# The end of a file on a disk: looked for from behind. What is added while
+# this looks is shown afterwards.
+proc of_file(h, from, size) {
+    if st.n == 0 {
+        file_seek(h, size)
+        return none
+    }
+    alloc at := size
+    if st.bytes {
+        at := size - st.n > from ? size - st.n : from
     } else {
-        alloc lines := lib.split_lines(text)
-        alloc startj := length(lines) - count
-        if startj < 0 {
-            startj := 0
+        alloc left := st.n
+        alloc whole := true
+        loop at > from {
+            alloc begin := at - 65536 > from ? at - 65536 : from
+            file_seek(h, begin)
+            alloc b := file_read(h, at - begin)
+            if length(b) == 0 { break }
+            alloc [found, n] := begin_of(b, left, whole)
+            if found >= 0 {
+                at := begin + found
+                break
+            }
+            left -= n
+            whole := false
+            at := begin
         }
-        for line in lines[startj:] {
-            emit line
+    }
+    file_seek(h, at)
+    rest(h)
+    return none
+}
+
+# The end of one open file. Returns whether it can grow.
+proc show(h, path) {
+    alloc about := none
+    if h != -1 { try { about := file_info(path == "-" ? "/dev/fd/0" : path, true) } except e { } }
+    alloc plain := about != none and about.kind == "file"
+    if st.plus {
+        from_start(h)
+    } elif plain and about.size > 0 {
+        # standard input may have been read by somebody else before
+        alloc from := path == "-" ? here(h) : 0
+        of_file(h, from < about.size ? from : about.size, about.size)
+    } else {
+        of_stream(h)
+    }
+    # a pipe on standard input has an end, and that is it
+    return plain or (about != none and not (path == "-" and has_key(about, "special") and about.special in ["pipe", "socket"]))
+}
+
+proc here(h) {
+    try { return file_tell(h) } except e { return 0 }
+}
+
+# === files that grow ========================================================
+
+proc now_at(path) {
+    try { return file_info(path == "-" ? "/dev/fd/0" : path, true) } except e { return none }
+}
+
+# Is this another file under the same name? Where the system does not say
+# which file it is, a smaller one is taken for new.
+proc other(old, about) {
+    if has_key(old, "inode") and has_key(about, "inode") {
+        return old.inode != about.inode or old.dev != about.dev
+    }
+    return about.kind != old.kind
+}
+
+# Shows what comes until somebody ends it, or until process `pid` is gone.
+# `by_name` says that files are known by their names and may be replaced,
+# `again` that one that is not there may still come.
+proc follow(files, by_name, again, every, pid) {
+    cmd.flush()
+    loop true {
+        alloc alive := pid == none or file_exists(f"/proc/{pid}")
+        alloc left := 0
+        for f in files {
+            alloc about := now_at(f.path)
+            if about != none and about.kind == "dir" { about := none }
+            if f.h == none {
+                if not again { continue }
+                left += 1
+                if about == none or not open_again(f, about) { continue }
+                cmd.warn(f"{f.path}: is there now")
+            } elif by_name {
+                if about == none {
+                    # what was written before it went
+                    more(f)
+                    cmd.complain(f"{f.path}: is not there any more")
+                    cmd.close(f.h)
+                    f.h := none
+                    if again { left += 1 }
+                    continue
+                }
+                if other(f.about, about) {
+                    more(f)
+                    cmd.close(f.h)
+                    if not open_again(f, about) { continue }
+                    cmd.warn(f"{f.path}: has been replaced, following the new file")
+                }
+            }
+            left += 1
+            # without names the one that is there now may be another file
+            if about != none and about.kind == "file" and about.size < f.at and not other(f.about, about) {
+                cmd.warn(f"{f.path}: file truncated")
+                file_seek(f.h, 0)
+                f.at := 0
+            }
+            more(f)
         }
+        if left == 0 {
+            cmd.complain("no files remaining")
+            return none
+        }
+        if not alive { return none }
+        sleep_ms(every)
     }
 }
+
+# From the beginning of what has this name now.
+proc open_again(f, about) {
+    f.h := none
+    try { f.h := file_open(f.path, "rb") } except e { return false }
+    f.at := 0
+    f.about := about
+    return true
+}
+
+proc more(f) {
+    alloc b := cmd.piece(f.h)
+    loop length(b) > 0 {
+        title(f.path)
+        cmd.put(b)
+        cmd.flush()
+        f.at += length(b)
+        b := cmd.piece(f.h)
+    }
+}
+
+proc milliseconds(text) {
+    alloc ms := -1
+    try { ms := int(float(text) * 1000) } except e { }
+    if ms < 0 { cmd.fail(f"'{text}' is not a number of seconds") }
+    return ms > 10 ? ms : 10
+}
+
+proc main() {
+    alloc o := cmd.parse(modern(args[1:]), "n:c:fFqvzs:|Np:r", LONG)
+    st.sign := o.z > 0 ? 0 : 10
+    alloc text := "10"
+    for [letter, value] in o.given {
+        if letter in "nc" {
+            st.bytes := letter == "c"
+            text := value
+        }
+    }
+    if length(text) > 0 and (text[0] == "+" or text[0] == "-") {
+        st.plus := text[0] == "+"
+        text := text[1:]
+    }
+    st.n := cmd.size(text, st.bytes ? "number of bytes" : "number of lines")
+    alloc by_name := o.F + o.N > 0
+    alloc growing := by_name or o.f > 0
+    if st.n == 0 and not st.plus and not growing { return none }
+    alloc files := length(o.rest) > 0 ? o.rest : ["-"]
+    st.titles := length(files) > 1
+    for [letter, _] in o.given { if letter == "v" or letter == "q" { st.titles := letter == "v" } }
+    if by_name and "-" in files { cmd.fail("standard input has no name that could be followed") }
+    alloc followed := []
+    for path in files {
+        alloc f := {path: path, h: none, at: 0, about: {kind: ""}}
+        alloc h := cmd.open(path)
+        if h == none {
+            if o.F + o.r > 0 { append(followed, f) }
+            continue
+        }
+        st.shown := st.shown == path ? "" : st.shown
+        title(path)
+        alloc grows := true
+        try {
+            grows := show(h, path)
+        } except e {
+            cmd.complain(f"{path}: {cmd.why(e)}")
+        }
+        if growing and grows and h != -1 {
+            f.h := h
+            f.at := here(h)
+            f.about := now_at(path) ?? f.about
+            append(followed, f)
+        } else {
+            cmd.close(h)
+        }
+        cmd.flush()
+    }
+    if growing and (length(followed) > 0 or cmd.st.code != 0) {
+        follow(followed, by_name, o.F + o.r > 0, milliseconds(o.s ?? "1"), o.p == none ? none : cmd.number(o.p, "number of a process"))
+    }
+    return none
+}
+
+cmd.run("tail", main)

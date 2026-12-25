@@ -1,0 +1,905 @@
+;;;omg
+
+# diff: what has to change in one file so that it becomes the other, line by
+# line; and for directories, which files differ.
+
+import "lib/cmd.omg" as cmd
+import "lib/compare.omg" as compare
+import "lib/glob.omg" as glob
+import "lib/moment.omg" as moment
+import "lib/pattern.omg" as pattern
+import "../lib/clock.omg" as clock
+import "../lib/utf8.omg" as utf8
+import "../lib/width.omg" as width
+
+cmd.st.usage := "[-u | -c | -e | -n | -y | -q] [-U LINES] [-C LINES] [-iwbBEZ] [-I RE] [-p] [-F RE] [-L LABEL] [-rN] [-x PATTERN] [-S FILE] [-adstT] [-W WIDTH] FILE1 FILE2"
+
+alloc LONG := {
+    "text": "a", "ignore-space-change": "b", "ignore-blank-lines": "B", "context": "C", "minimal": "d", "ed": "e",
+    "ignore-tab-expansion": "E", "show-function-line": "F", "ignore-case": "i", "ignore-matching-lines": "I",
+    "label": "L", "rcs": "n", "new-file": "N", "show-c-function": "p", "brief": "q", "recursive": "r",
+    "report-identical-files": "s", "starting-file": "S", "expand-tabs": "t", "initial-tab": "T", "unified": "U",
+    "ignore-all-space": "w", "width": "W", "exclude": "x", "exclude-from": "X", "side-by-side": "y",
+    "ignore-trailing-space": "Z", "strip-trailing-cr": "\r", "left-column": "l", "suppress-common-lines": "k",
+    "normal": "o", "no-dereference": "P", "color": "K"
+}
+
+# How much white space matters.
+alloc ALL := 0
+alloc NOT_TABS := 1               # -E
+alloc NOT_AT_END := 2             # -Z
+alloc NOT_THESE := 3              # -E and -Z
+alloc NOT_AMOUNT := 4             # -b
+alloc NONE := 5                   # -w
+
+alloc st := {
+    o: none, style: "normal", context: 0, space: ALL, fold: false, minimal: false, blank: false, skip: none,
+    head: none, labels: [], given: "", exclude: [], above: [[], []], brief: false, half: 0, second: 0,
+    searched: 0, headline: -1
+}
+
+# === files ==================================================================
+
+# A file as it is compared: its lines, whether the last one ends, its time.
+# None is one that is not there, which counts as empty with -N.
+proc read_file_of(name) {
+    alloc f := {name: name, all: to_bytes([]), lines: [], ends: true, time: 0}
+    if name == none { return f }
+    if name == "-" { f.time := time_ms() } else { f.time := file_info(name, true).mtime }
+    alloc h := name == "-" ? cmd.stdin() : file_open(name, "rb")
+    alloc parts := []
+    try {
+        loop true {
+            alloc b := cmd.piece(h)
+            if length(b) == 0 { break }
+            append(parts, b)
+        }
+    } finally { cmd.close(h) }
+    f.all := cmd.join(parts)
+    if length(f.all) > 0 and f.all[length(f.all) - 1] != 10 { f.ends := false }
+    return f
+}
+
+proc is_binary(f) {
+    if st.o.a > 0 { return false }
+    alloc n := length(f.all) < 4096 ? length(f.all) : 4096
+    for i in 0..n { if f.all[i] == 0 { return true } }
+    return false
+}
+
+proc without_returns(b) {
+    alloc out := to_bytes([])
+    alloc n := length(b)
+    for i, c in b { if c != 13 or i + 1 == n or b[i + 1] != 10 { append(out, c) } }
+    return out
+}
+
+proc is_space(c) { return c == 32 or (c >= 9 and c <= 13) }
+
+# What of a line counts, as a string.
+proc essence(b, whole) {
+    if st.fold {
+        b := b[:]
+        for i, c in b { if c >= 65 and c <= 90 { b[i] := c + 32 } }
+    }
+    if st.space == ALL { return bytes_to_string(b) + (whole ? "\n" : "") }
+    alloc end := length(b)
+    if st.space >= NOT_AT_END { loop end > 0 and is_space(b[end - 1]) { end -= 1 } }
+    if st.space == NOT_AT_END { return bytes_to_string(b[:end]) }
+    alloc out := to_bytes([])
+    if st.space == NOT_TABS or st.space == NOT_THESE {
+        alloc column := 0
+        for i in 0..end {
+            if b[i] == 9 {
+                alloc stop := column + 8 - column % 8
+                loop column < stop {
+                    append(out, 32)
+                    column += 1
+                }
+            } else {
+                append(out, b[i])
+                column := b[i] == 13 ? 0 : (b[i] == 8 ? (column > 0 ? column - 1 : 0) : column + 1)
+            }
+        }
+        return bytes_to_string(out) + (whole and st.space == NOT_TABS ? "\n" : "")
+    }
+    alloc gap := false
+    for i in 0..end {
+        if is_space(b[i]) {
+            gap := true
+        } else {
+            if gap and st.space == NOT_AMOUNT { append(out, 32) }
+            gap := false
+            append(out, b[i])
+        }
+    }
+    return bytes_to_string(out)
+}
+
+# The lines that are the same at both ends are not looked at, but for as many
+# as are shown around a change. Returns how many at the beginning and end.
+proc same_ends(one, two) {
+    alloc a := one.lines
+    alloc b := two.lines
+    alloc n := length(a) < length(b) ? length(a) : length(b)
+    # a last line without its end is another one
+    alloc last_a := one.ends ? -1 : length(a) - 1
+    alloc last_b := two.ends ? -1 : length(b) - 1
+    alloc first := 0
+    loop first < n and a[first] == b[first] and (first == last_a) == (first == last_b) { first += 1 }
+    first := first > st.context ? first - st.context : 0
+    alloc last := 0
+    if one.ends == two.ends or st.style == "ed" {
+        loop last < n - first and a[length(a) - 1 - last] == b[length(b) - 1 - last] { last += 1 }
+    }
+    return [first, last > st.context ? last - st.context : 0]
+}
+
+# The changes between two files, in the lines of the files.
+proc changes_of(one, two) {
+    alloc [first, last] := same_ends(one, two)
+    alloc known := {}
+    alloc lists := []
+    alloc next := 1
+    for f in [one, two] {
+        alloc list := []
+        alloc n := length(f.lines)
+        for i in first..n - last {
+            alloc text := essence(f.lines[i], f.ends or i + 1 < n or st.style == "ed")
+            if has_key(known, text) {
+                append(list, known[text])
+            } else {
+                known[text] := next
+                append(list, next)
+                next += 1
+            }
+        }
+        append(lists, list)
+    }
+    alloc out := compare.changes(lists[0], lists[1], st.minimal)
+    for c in out {
+        c.a += first
+        c.b += first
+    }
+    return out
+}
+
+# === groups of changes ======================================================
+
+# Is a line one of those that -B and -I leave out?
+proc is_trivial(b) {
+    if st.blank {
+        if length(b) == 0 { return true }
+        if st.space >= NOT_AT_END {
+            alloc only := true
+            for c in b { if not is_space(c) { only := false } }
+            if only { return true }
+        }
+    }
+    return st.skip != none and pattern.found(st.skip, b)
+}
+
+# What a group of changes takes away and brings: [none, false, false] when
+# nothing of it counts.
+proc weigh(group, one, two) {
+    alloc gone := 0
+    alloc new := 0
+    alloc trivial := st.blank or st.skip != none
+    for c in group {
+        gone += c.gone
+        new += c.new
+        alloc i := c.a
+        loop trivial and i < c.a + c.gone {
+            trivial := is_trivial(one.lines[i])
+            i += 1
+        }
+        i := c.b
+        loop trivial and i < c.b + c.new {
+            trivial := is_trivial(two.lines[i])
+            i += 1
+        }
+    }
+    return trivial ? [false, false] : [gone > 0, new > 0]
+}
+
+# Changes whose surroundings touch are shown together.
+proc grouped(changes, one, two) {
+    alloc ignore := [false for _ in changes]
+    if st.blank or st.skip != none {
+        for i, c in changes {
+            alloc [gone, new] := weigh([c], one, two)
+            ignore[i] := not gone and not new
+        }
+    }
+    alloc out := []
+    alloc group := []
+    for i, c in changes {
+        if length(group) > 0 {
+            alloc before := changes[i - 1]
+            alloc room := ignore[i] ? st.context : 2 * st.context + 1
+            if c.a - before.a - before.gone >= room {
+                append(out, group)
+                group := []
+            }
+        }
+        append(group, c)
+    }
+    if length(group) > 0 { append(out, group) }
+    return out
+}
+
+# === printing ===============================================================
+
+alloc MINUS := to_bytes([45])
+alloc PLUS := to_bytes([43])
+alloc BLANK := to_bytes([32])
+alloc TAB := to_bytes([9])
+alloc NEWLINE := to_bytes([10])
+
+proc put_text(b) {
+    if st.o.t == 0 {
+        cmd.put(b)
+        return none
+    }
+    alloc out := to_bytes([])
+    alloc column := 0
+    for c in b {
+        if c == 9 {
+            append(out, 32)
+            column += 1
+            loop column % 8 != 0 {
+                append(out, 32)
+                column += 1
+            }
+        } else {
+            append(out, c)
+            if c < 128 or c >= 192 { column := c == 13 ? 0 : (c == 8 ? (column > 0 ? column - 1 : 0) : column + 1) }
+        }
+    }
+    cmd.put(out)
+    return none
+}
+
+# A line with a sign before it, and a remark when it has no end.
+proc put_line(sign, f, i) {
+    if sign != "" {
+        cmd.text(sign)
+        cmd.put(st.o.T > 0 ? TAB : BLANK)
+    }
+    put_text(f.lines[i])
+    put_end(f, i)
+}
+
+proc put_end(f, i) {
+    if f.ends or i + 1 < length(f.lines) {
+        cmd.put(NEWLINE)
+    } else {
+        cmd.text("\n\\ No newline at end of file\n")
+    }
+}
+
+# Lines from..=to, counted from 0, as people count them. One before the
+# other means none, and that is the line before.
+proc range_text(from, to) {
+    return to > from ? f"{from + 1},{to + 1}" : f"{to + 1}"
+}
+
+proc letter(gone, new) { return gone and new ? "c" : (gone ? "d" : "a") }
+
+proc print_normal(changes, one, two) {
+    for c in changes {
+        alloc [gone, new] := weigh([c], one, two)
+        if not gone and not new { continue }
+        cmd.line(range_text(c.a, c.a + c.gone - 1) + letter(gone, new) + range_text(c.b, c.b + c.new - 1))
+        for i in c.a..c.a + c.gone { put_line("<", one, i) }
+        if gone and new { cmd.line("---") }
+        for i in c.b..c.b + c.new { put_line(">", two, i) }
+    }
+}
+
+proc print_ed(changes, one, two) {
+    for k in 1..=length(changes) {
+        alloc c := changes[length(changes) - k]
+        alloc [gone, new] := weigh([c], one, two)
+        if not gone and not new { continue }
+        cmd.line(range_text(c.a, c.a + c.gone - 1) + letter(gone, new))
+        if not new { continue }
+        alloc typing := true
+        for i in c.b..c.b + c.new {
+            if not typing { cmd.line("a") }
+            typing := true
+            if two.lines[i] == [46] {
+                # a dot alone would end the text
+                cmd.text("..\n.\ns/.//\n")
+                typing := false
+            } else {
+                put_text(two.lines[i])
+                cmd.put(NEWLINE)
+            }
+        }
+        if typing { cmd.line(".") }
+    }
+}
+
+proc print_rcs(changes, one, two) {
+    for c in changes {
+        alloc [gone, new] := weigh([c], one, two)
+        if gone { cmd.line(f"d{c.a + 1} {c.gone}") }
+        if new {
+            cmd.line(f"a{c.a + c.gone} {c.new}")
+            for i in c.b..c.b + c.new {
+                put_text(two.lines[i])
+                if two.ends or i + 1 < length(two.lines) { cmd.put(NEWLINE) }
+            }
+        }
+    }
+}
+
+# The line above that says in which function a change is.
+proc headline(f, from) {
+    if st.head == none { return "" }
+    alloc i := from - 1
+    loop i >= st.searched and not pattern.found(st.head, f.lines[i]) { i -= 1 }
+    if i >= st.searched { st.headline := i }
+    st.searched := from
+    if st.headline < 0 { return "" }
+    alloc b := f.lines[st.headline]
+    alloc a := 0
+    loop a < length(b) and is_space(b[a]) { a += 1 }
+    alloc z := a + 40 < length(b) ? a + 40 : length(b)
+    loop z > a and is_space(b[z - 1]) { z -= 1 }
+    return " " + bytes_to_string(b[a:z])
+}
+
+proc print_names(one, two, signs) {
+    for i, f in [one, two] {
+        if length(st.labels) > i {
+            cmd.line(f"{signs[i]} {st.labels[i]}")
+        } else {
+            cmd.line(f"{signs[i]} {as_typed(f.name ?? f.missing)}\t{moment.text("%Y-%m-%d %H:%M:%S.%N %z", f.time, clock.local(f.time))}")
+        }
+    }
+}
+
+# Names with a blank or something that cannot be seen in them are shown as
+# in C.
+proc as_typed(name) {
+    alloc plain := true
+    for c in name { if c in " \t\n\"\\" { plain := false } }
+    if plain { return name }
+    alloc out := "\""
+    for c in name {
+        out := out + (c == "\t" ? "\\t" : (c == "\n" ? "\\n" : (c == "\"" or c == "\\" ? "\\" + c : c)))
+    }
+    return out + "\""
+}
+
+# The lines a group is shown with: [first, last] in both files.
+proc surroundings(group, one, two) {
+    alloc out := []
+    alloc last := group[length(group) - 1]
+    for [f, from, to] in [[one, group[0].a, last.a + last.gone - 1], [two, group[0].b, last.b + last.new - 1]] {
+        from := from > st.context ? from - st.context : 0
+        to := to + st.context < length(f.lines) ? to + st.context : length(f.lines) - 1
+        append(out, [from, to])
+    }
+    return out
+}
+
+proc print_unified(changes, one, two) {
+    alloc begun := false
+    for group in grouped(changes, one, two) {
+        alloc [gone, new] := weigh(group, one, two)
+        if not gone and not new { continue }
+        if not begun { print_names(one, two, ["---", "+++"]) }
+        begun := true
+        alloc [[a, last_a], [b, last_b]] := surroundings(group, one, two)
+        proc size(from, to) {
+            return to <= from ? f"{to + 1}{to < from ? ",0" : ""}" : f"{from + 1},{to - from + 1}"
+        }
+        cmd.line(f"@@ -{size(a, last_a)} +{size(b, last_b)} @@{headline(one, a)}")
+        alloc i := a
+        alloc j := b
+        alloc k := 0
+        loop i <= last_a or j <= last_b {
+            if k == length(group) or i < group[k].a {
+                cmd.put(st.o.T > 0 ? TAB : BLANK)
+                put_text(one.lines[i])
+                put_end(one, i)
+                i += 1
+                j += 1
+                continue
+            }
+            alloc c := group[k]
+            for x in i..i + c.gone {
+                cmd.put(MINUS)
+                if st.o.T > 0 { cmd.put(TAB) }
+                put_text(one.lines[x])
+                put_end(one, x)
+            }
+            for x in j..j + c.new {
+                cmd.put(PLUS)
+                if st.o.T > 0 { cmd.put(TAB) }
+                put_text(two.lines[x])
+                put_end(two, x)
+            }
+            i += c.gone
+            j += c.new
+            k += 1
+        }
+    }
+}
+
+proc print_context(changes, one, two) {
+    alloc begun := false
+    for group in grouped(changes, one, two) {
+        alloc [gone, new] := weigh(group, one, two)
+        if not gone and not new { continue }
+        if not begun { print_names(one, two, ["***", "---"]) }
+        begun := true
+        alloc [[a, last_a], [b, last_b]] := surroundings(group, one, two)
+        cmd.line(f"***************{headline(one, a)}")
+        cmd.line(f"*** {range_text(a, last_a)} ****")
+        if gone { print_side(group, one, a, last_a, true) }
+        cmd.line(f"--- {range_text(b, last_b)} ----")
+        if new { print_side(group, two, b, last_b, false) }
+    }
+}
+
+proc print_side(group, f, from, to, old) {
+    alloc k := 0
+    for i in from..=to {
+        loop k < length(group) and (old ? group[k].a + group[k].gone : group[k].b + group[k].new) <= i { k += 1 }
+        alloc sign := " "
+        if k < length(group) and (old ? group[k].a : group[k].b) <= i {
+            sign := old ? (group[k].new > 0 ? "!" : "-") : (group[k].gone > 0 ? "!" : "+")
+        }
+        put_line(sign, f, i)
+    }
+}
+
+# --- side by side -----------------------------------------------------------
+
+proc set_columns(whole) {
+    alloc step := st.o.t > 0 ? 1 : 8
+    alloc off := (whole + step + 3) // (2 * step) * step
+    alloc half := off - 3 < whole - off ? off - 3 : whole - off
+    st.half := half > 0 ? half : 0
+    st.second := st.half > 0 ? off : whole
+}
+
+# From one column to another, with tabs where they fit.
+proc move(from, to) {
+    alloc out := ""
+    if st.o.t == 0 {
+        alloc stop := from + 8 - from % 8
+        loop stop <= to {
+            out := out + "\t"
+            from := stop
+            stop += 8
+        }
+    }
+    loop from < to {
+        out := out + " "
+        from += 1
+    }
+    cmd.text(out)
+    return to
+}
+
+# As much of a line as fits into one half, which begins at column `indent`.
+# Returns the column after it.
+proc put_half(b, indent) {
+    alloc at := 0                       # where the text is
+    alloc shown := 0                    # and where the last sign that fitted ended
+    alloc out := []
+    for c in utf8.decode_range(b, 0, length(b)) {
+        if c == 9 {
+            alloc spaces := 8 - at % 8
+            if at == shown {
+                alloc stop := shown + spaces
+                if st.o.t > 0 {
+                    if stop > st.half { stop := st.half }
+                    loop shown < stop {
+                        append(out, " ")
+                        shown += 1
+                    }
+                } elif stop < st.half {
+                    shown := stop
+                    append(out, "\t")
+                }
+            }
+            at += spaces
+        } elif c == 13 {
+            append(out, "\r")
+            cmd.text(list_join(out, ""))
+            out := []
+            move(0, indent)
+            at := 0
+            shown := 0
+        } elif c == 8 {
+            if at != 0 {
+                at -= 1
+                if at < shown {
+                    if shown <= st.half {
+                        shown := at
+                        append(out, "\u{8}")
+                    } else {
+                        shown := at
+                    }
+                }
+            }
+        } else {
+            alloc room := c < 32 or c == 127 ? 0 : width.of(c)
+            at += room
+            if at <= st.half {
+                shown := at
+                append(out, chr(c))
+            }
+        }
+    }
+    cmd.text(list_join(out, ""))
+    return shown
+}
+
+proc put_pair(one, i, sign, two, j) {
+    alloc column := 0
+    alloc ends := false
+    if i >= 0 {
+        ends := one.ends or i + 1 < length(one.lines)
+        column := put_half(one.lines[i], 0)
+    }
+    if sign != " " {
+        column := move(column, (st.half + st.second - 1) // 2) + 1
+        if sign == "|" and ends != (two.ends or j + 1 < length(two.lines)) { sign := ends ? "/" : "\\" }
+        cmd.text(sign)
+    }
+    if j >= 0 {
+        if two.ends or j + 1 < length(two.lines) { ends := true }
+        if length(two.lines[j]) > 0 {
+            column := move(column, st.second)
+            put_half(two.lines[j], column)
+        }
+    }
+    if ends { cmd.put(NEWLINE) }
+}
+
+proc print_columns(changes, one, two) {
+    alloc at := {i: 0, j: 0}
+    proc common(i, j) {
+        if st.o.k == 0 {
+            if st.o.l == 0 {
+                loop at.i < i and at.j < j {
+                    put_pair(one, at.i, " ", two, at.j)
+                    at.i += 1
+                    at.j += 1
+                }
+            }
+            loop at.j < j and st.o.l == 0 {
+                put_pair(one, -1, ")", two, at.j)
+                at.j += 1
+            }
+            loop at.i < i {
+                put_pair(one, at.i, "(", two, -1)
+                at.i += 1
+            }
+        }
+        at.i := i
+        at.j := j
+    }
+    for c in changes {
+        alloc [gone, new] := weigh([c], one, two)
+        if not gone and not new { continue }
+        common(c.a, c.b)
+        loop at.i < c.a + c.gone and at.j < c.b + c.new {
+            put_pair(one, at.i, "|", two, at.j)
+            at.i += 1
+            at.j += 1
+        }
+        loop at.j < c.b + c.new {
+            put_pair(one, -1, ">", two, at.j)
+            at.j += 1
+        }
+        loop at.i < c.a + c.gone {
+            put_pair(one, at.i, "<", two, -1)
+            at.i += 1
+        }
+    }
+    common(length(one.lines), length(two.lines))
+}
+
+# === two files, two directories =============================================
+
+proc differ() {
+    if cmd.st.code == 0 { cmd.st.code := 1 }
+}
+
+proc trouble(text) {
+    cmd.complain(text)
+    cmd.st.code := 2
+}
+
+# What the files are called: a label goes before a name.
+proc said_of(names) {
+    return [length(st.labels) > i ? st.labels[i] : name for i, name in names]
+}
+
+# Compares what is under two names. `one` or `two` is none for something
+# that is not there, and with -N counts as empty; `names` are what is said.
+proc compare_files(one, two, names, inside) {
+    alloc a := none
+    alloc b := none
+    try {
+        a := read_file_of(one)
+        b := read_file_of(two)
+    } except e {
+        trouble(f"{a == none ? names[0] : names[1]}: {cmd.why(e)}")
+        return none
+    }
+    a.missing := names[0]
+    b.missing := names[1]
+    alloc said := said_of(names)
+    alloc same := a.all == b.all
+    alloc strict := st.space == ALL and not st.fold and not st.blank and st.skip == none and st.o["\r"] == 0
+    if same and (st.brief or st.style != "columns" or is_binary(a)) {
+        if st.o.s > 0 { cmd.line(f"Files {said[0]} and {said[1]} are identical") }
+        return none
+    }
+    if not same and (is_binary(a) or is_binary(b)) {
+        cmd.line(f"{st.brief ? "Files" : "Binary files"} {said[0]} and {said[1]} differ")
+        differ()
+        return none
+    }
+    if st.brief and strict {
+        cmd.line(f"Files {said[0]} and {said[1]} differ")
+        differ()
+        return none
+    }
+    for f in [a, b] {
+        if st.o["\r"] > 0 { f.all := without_returns(f.all) }
+        f.lines := cmd.lines_of(f.all)
+        f.all := none
+    }
+    alloc changes := changes_of(a, b)
+    alloc any := false
+    for c in changes {
+        if not any {
+            alloc [gone, new] := weigh([c], a, b)
+            any := gone or new
+        }
+    }
+    if not any and (st.brief or st.style != "columns") and (st.style != "ed" or (a.ends and b.ends)) {
+        if st.o.s > 0 { cmd.line(f"Files {said[0]} and {said[1]} are identical") }
+        return none
+    }
+    if any { differ() }
+    if st.style == "ed" and not st.brief {
+        # these commands cannot say that a last line has no end
+        for i, f in [a, b] { if not f.ends { trouble(f"{said[i]}: No newline at end of file") } }
+    }
+    if st.brief {
+        if any { cmd.line(f"Files {said[0]} and {said[1]} differ") }
+        return none
+    }
+    if inside { cmd.line(f"diff{st.given} {as_typed(said[0])} {as_typed(said[1])}") }
+    st.searched := 0
+    st.headline := -1
+    match st.style {
+        case "normal" { print_normal(changes, a, b) }
+        case "unified" { print_unified(changes, a, b) }
+        case "context" { print_context(changes, a, b) }
+        case "ed" { print_ed(changes, a, b) }
+        case "rcs" { print_rcs(changes, a, b) }
+        case "columns" { print_columns(changes, a, b) }
+    }
+    if same and st.o.s > 0 { cmd.line(f"Files {said[0]} and {said[1]} are identical") }
+    cmd.flush()
+    return none
+}
+
+proc kind_text(about) {
+    if about.kind == "file" { return about.size == 0 ? "regular empty file" : "regular file" }
+    if about.kind == "dir" { return "directory" }
+    if about.kind == "link" { return "symbolic link" }
+    alloc special := has_key(about, "special") ? about.special : ""
+    return {"char": "character special file", "block": "block special file", "pipe": "fifo", "socket": "socket", "": "weird file"}[special]
+}
+
+proc names_in(dir) {
+    if dir == none { return [] }
+    alloc out := []
+    for name in read_dir(dir) {
+        alloc wanted := true
+        for g in st.exclude { if glob.fits(g, name) { wanted := false } }
+        if wanted { append(out, name) }
+    }
+    return cmd.sorted(out, proc(x, y) { return x < y })
+}
+
+# Two directories, name by name. One of them may be none, with -N.
+proc compare_dirs(one, two, names, first) {
+    alloc a := []
+    alloc b := []
+    try { a := names_in(one) } except e { trouble(f"{names[0]}: {cmd.why(e)}") }
+    try { b := names_in(two) } except e { trouble(f"{names[1]}: {cmd.why(e)}") }
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) or j < length(b) {
+        alloc side := i == length(a) ? 1 : (j == length(b) ? -1 : (a[i] < b[j] ? -1 : (b[j] < a[i] ? 1 : 0)))
+        alloc name := side <= 0 ? a[i] : b[j]
+        if side <= 0 { i += 1 }
+        if side >= 0 { j += 1 }
+        if first != none and name < first { continue }
+        alloc paths := [cmd.under(names[0], name), cmd.under(names[1], name)]
+        if side != 0 and st.o.N == 0 {
+            cmd.line(f"Only in {side < 0 ? names[0] : names[1]}: {name}")
+            differ()
+        } else {
+            compare_paths(side <= 0 ? paths[0] : none, side >= 0 ? paths[1] : none, paths, true)
+        }
+    }
+}
+
+proc compare_paths(one, two, names, inside) {
+    alloc a := none
+    alloc b := none
+    alloc follow := st.o.P == 0
+    proc look_at(path) {
+        alloc about := none
+        if path == "-" { return {kind: "file", size: 1} }
+        try { about := file_info(path, follow) } except e { if cmd.errno(e) != 2 {
+            trouble(f"{path}: {cmd.why(e)}")
+            return "bad"
+        } }
+        if about == none and (st.o.N == 0 or inside) {
+            trouble(f"{path}: No such file or directory")
+            return "bad"
+        }
+        return about
+    }
+    if one != none { a := look_at(one) }
+    if two != none { b := look_at(two) }
+    if a == "bad" or b == "bad" { return none }
+    if a == none { one := none }
+    if b == none { two := none }
+    if a == none and b == none {
+        trouble(f"{names[0]}: No such file or directory")
+        return none
+    }
+    alloc dir_a := a != none and a.kind == "dir"
+    alloc dir_b := b != none and b.kind == "dir"
+    if (dir_a or a == none) and (dir_b or b == none) {
+        if dir_a and dir_b and has_key(a, "inode") and a.inode == b.inode and a.dev == b.dev { return none }
+        if inside and st.o.r == 0 {
+            cmd.line(f"Common subdirectories: {names[0]} and {names[1]}")
+            return none
+        }
+        for i, side in [a, b] {
+            if side != none and has_key(side, "inode") and [side.dev, side.inode] in st.above[i] {
+                trouble(f"{names[i]}: a link leads back to a folder above it")
+                return none
+            }
+        }
+        for i, side in [a, b] { append(st.above[i], side != none and has_key(side, "inode") ? [side.dev, side.inode] : none) }
+        compare_dirs(one, two, names, inside ? none : st.o.S)
+        for way in st.above { list_pop(way) }
+        return none
+    }
+    if a != none and b != none and a.kind == "link" and b.kind == "link" {
+        if link_target(one) != link_target(two) {
+            cmd.line(f"Symbolic links {names[0]} and {names[1]} differ")
+            differ()
+        }
+        return none
+    }
+    alloc plain := (a == none or a.kind == "file" or not inside) and (b == none or b.kind == "file" or not inside)
+    if dir_a or dir_b or not plain {
+        alloc twins := a != none and b != none and a.kind == b.kind and has_key(a, "rdev") and a.rdev == b.rdev and a.kind != "file"
+        if twins and not dir_a { return none }
+        alloc said := said_of(names)
+        cmd.line(f"File {said[0]} is a {kind_text(a ?? {kind: "file", size: 0})} while file {said[1]} is a {kind_text(b ?? {kind: "file", size: 0})}")
+        differ()
+        return none
+    }
+    compare_files(one, two, names, inside)
+    return none
+}
+
+# === the command ============================================================
+
+# A word as it can be typed.
+proc typed(word) {
+    alloc plain := word != ""
+    for c in word { if c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-+=./,:@%^" { plain := false } }
+    return plain ? word : "'" + list_join(cmd.fields_of(word, "'"), "'\\''") + "'"
+}
+
+# --unified and --context may stand without a number, and --color is never
+# done.
+proc completed(words) {
+    alloc out := []
+    alloc going := true
+    for w in words {
+        if w == "--" { going := false }
+        if going and w == "--unified" { w := "--unified=3" }
+        if going and w == "--context" { w := "--context=3" }
+        if going and (w == "--color" or w == "--color=never" or w == "--color=auto") { continue }
+        append(out, w)
+    }
+    return out
+}
+
+proc expression_of(texts) {
+    try {
+        return pattern.compile([string_bytes(t) for t in texts], {})
+    } except e {
+        cmd.fail(f"{cmd.why(e)}")
+    }
+}
+
+proc set_style(style) {
+    if st.style != "normal" and st.style != style { cmd.bad_usage("these ways to show the differences do not go together") }
+    st.style := style
+}
+
+proc main() {
+    cmd.st.wrong := 2
+    alloc o := cmd.parse(completed(args[1:]), "abBcC:deEF:iI:L:nNpPqrsS:tTuU:wW:x:X:yZ0123456789|\rlkoK:", LONG)
+    st.o := o
+    alloc heads := []
+    alloc skips := []
+    alloc digits := ""
+    alloc context := -1
+    alloc columns := 130
+    for [letter, value] in o.given {
+        if letter >= "0" and letter <= "9" { digits := digits + letter }
+        match letter {
+            case "u" { set_style("unified") }
+            case "U" { set_style("unified")  context := cmd.number(value, "number of lines") }
+            case "c" { set_style("context") }
+            case "C" { set_style("context")  context := cmd.number(value, "number of lines") }
+            case "e" { set_style("ed") }
+            case "n" { set_style("rcs") }
+            case "y" { set_style("columns") }
+            case "p" { append(heads, "^[[:alpha:]$_]") }
+            case "F" { append(heads, value) }
+            case "I" { append(skips, value) }
+            case "L" { append(st.labels, value) }
+            case "x" { append(st.exclude, glob.compile(value, false)) }
+            case "X" { for b in cmd.lines_of(cmd.needed(value)) { append(st.exclude, glob.compile(bytes_to_string(b), false)) } }
+            case "W" { columns := cmd.number(value, "width") }
+        }
+    }
+    for word in o.words { st.given := f"{st.given} {typed(word)}" }
+    if digits != "" { context := cmd.number(digits, "number of lines") }
+    if o.p > 0 and st.style == "normal" { st.style := "context" }
+    if st.style == "unified" or st.style == "context" { st.context := context < 0 ? 3 : context }
+    if length(heads) > 0 { st.head := expression_of(heads) }
+    if length(skips) > 0 { st.skip := expression_of(skips) }
+    if st.style == "columns" { set_columns(columns) }
+    st.space := o.w > 0 ? NONE : (o.b > 0 ? NOT_AMOUNT : (o.Z > 0 ? NOT_AT_END : ALL) + (o.E > 0 ? NOT_TABS : ALL))
+    st.fold := o.i > 0
+    st.minimal := o.d > 0
+    st.blank := o.B > 0
+    st.brief := o.q > 0
+    if length(o.rest) < 2 { cmd.bad_usage("there have to be two files") }
+    if length(o.rest) > 2 { cmd.bad_usage(f"one argument too many: {o.rest[2]}") }
+    alloc [one, two] := o.rest
+    if one == "-" and two == "-" { return none }
+    # a file and a directory: the file of that name in it
+    if one != "-" and two != "-" and is_dir(one) != is_dir(two) {
+        alloc into := none
+        if is_dir(one) and file_info(two, true) != none {
+            one := cmd.under(one, cmd.base(two))
+            into := one
+        } elif is_dir(two) and file_info(one, true) != none {
+            two := cmd.under(two, cmd.base(one))
+            into := two
+        }
+        if into != none and file_info(into, true) == none { cmd.fail(f"{into}: No such file or directory") }
+    }
+    compare_paths(one, two, [one, two], false)
+    return none
+}
+
+cmd.run("diff", main)
