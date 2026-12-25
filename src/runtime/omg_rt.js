@@ -728,6 +728,12 @@ function omg_bind(d, m) {
     return bound;
 }
 
+// method_self(p): the object of a method that was taken from one, or
+// none. Only for call_builtin: the VM asks.
+function omg_method_self(p) {
+    return (typeof p === 'function' && p.__omg_self) || null;
+}
+
 // d[key] for a string key.
 function omg_dict_get(d, key) {
     const v = d.get(key);
@@ -914,9 +920,8 @@ function omg_dict_keys(d) {
 // has_key(d, k) -> bool. Non-throwing key probe; the OMG-on-OMG VM's
 // lookup hot path used to call `try { d[k] }` per access. The key is
 // stringified (matching OMG's d[i] dict-index behaviour for int keys),
-// and non-dict containers cleanly return false so `is_vm_none` /
-// `is_vm_closure` can probe arbitrary values without a try/except
-// wrapper.
+// and non-dict containers cleanly return false, so that any value can
+// be asked without a try/except around it.
 function omg_has_key(d, k) {
     if (!(d instanceof Map)) return false;
     const key_str = (typeof k === 'string') ? k : omg_to_string(k);
@@ -1577,6 +1582,8 @@ const _omg_builtins = {
     ffi_write: omg_ffi_write,
     ffi_callback: omg_ffi_callback,
     ffi_callback_free: omg_ffi_callback_free,
+    fork: omg_fork,
+    method_self: omg_method_self,
 };
 
 // === Real-time terminal I/O (Node) =======================================
@@ -1774,6 +1781,9 @@ function omg_ffi_write(_ptr, _kind, _offset, _val) {
 function omg_ffi_callback(_sig, _fn) {
     omg_panic('ValueError', 'ffi_callback is not supported in the JS runtime');
 }
+function omg_fork() {
+    omg_panic('RuntimeError', 'fork is not supported in the JS runtime');
+}
 function omg_ffi_callback_free(_ptr) {
     omg_panic('ValueError', 'ffi_callback_free is not supported in the JS runtime');
 }
@@ -1800,9 +1810,17 @@ function omg_call_builtin(name, args) {
     }
     const fn = Object.prototype.hasOwnProperty.call(_omg_builtins, name) ? _omg_builtins[name] : null;
     if (!fn) omg_panic('TypeError', 'unknown builtin: ' + name);
+    // The functions say how many arguments they take; these take one
+    // more when it is given.
+    const spare = _omg_builtins_spare.has(name) ? 1 : 0;
+    const most = fn.length;
+    if (args.length > most || args.length < most - spare) {
+        omg_panic('TypeError', name + '() does not take ' + args.length + ' argument(s)');
+    }
     return fn(...args);
 }
 _omg_builtins.call_builtin = omg_call_builtin;
+const _omg_builtins_spare = new Set(['binary', 'file_read', 'list_pop', 'str_find', 'tcp_write']);
 
 // === Closure helper =======================================================
 

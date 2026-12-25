@@ -415,24 +415,26 @@ alloc VM_UNKNOWN_FILE_IDX := 4294967295
 # any other backend (it prints as nothing, is not truthy, and equals
 # only itself). An earlier version modelled none as a marker dict, which
 # was truthy and printed as a dict inside lists and strings.
-# Closures are modelled as a dict with a magic key whose value
-# is [name, captured_env, bare_name]. bare_name is the source name of a
-# mangled proc (`__mod_N__bare`) or false; vm_invoke binds the closure
-# under it in the frame it builds, so a nested proc can call itself.
-# A closure equals only itself. Dicts compare key by key in order, so
-# each has a number of its own as its first key; what the rest holds may
-# lead back to the closure.
+# A closure of the program is a closure of the host, so that whatever the
+# program does with it (print it, compare it, index it, give it to a
+# builtin) goes as it does in a built program. Calling the host's closure
+# gives what the VM has to know: [name, captured_env, bare_name].
+# bare_name is the source name of a mangled proc (`__mod_N__bare`) or
+# false; vm_invoke binds the closure under it in the frame it builds, so a
+# nested proc can call itself.
 
 proc vm_host_none() {
     alloc unused := 0
 }
 alloc vm_none := vm_host_none()
 
-alloc vm_closures := 0
-
 proc make_closure(name, captured) {
-    vm_closures += 1
-    return {__omg_id__: vm_closures, __omg_closure__: [name, captured, strip_mod_prefix(name)]}
+    alloc info := [name, captured, strip_mod_prefix(name)]
+    # The host passes the object of a method here (see vm_closure_info).
+    proc closure(object) {
+        return info
+    }
+    return closure
 }
 
 # If `name` is a module-mangled identifier (`__mod_N__bare`), return
@@ -466,72 +468,36 @@ proc is_vm_none(v) {
     return v == vm_none
 }
 
-proc is_vm_closure(v) {
-    return dict_has(v, "__omg_closure__")
+# What make_closure put into a closure, and the object if it is a method
+# that has one, or none. Classes are the same for the host as for the
+# program: when the VM looks up `obj.m` and m is a method, the host
+# itself puts the object with it, and passes it when it calls.
+proc vm_closure_info(closure) {
+    vm_closure_self := call_builtin("method_self", [closure])
+    if type_of(vm_closure_self) == 6 {
+        return closure()
+    }
+    return closure(vm_none)
 }
-
-# === Classes ==============================================================
-#
-# An instance is a dict with its fields and, under "__class__", its class:
-# a dict whose "__methods__" has every method by name. A method takes the
-# object as its first argument. A field comes before a method of the same
-# name. (The host has the same rules for its own objects, but it does not
-# take this VM's closures for methods, so they stay out of each other's
-# way.)
-
-# The method `name` of an object, or false.
-proc vm_method_of(obj, name) {
-    if has_key(obj, "__class__") == false {
-        return false
-    }
-    alloc cls := obj["__class__"]
-    if has_key(cls, "__methods__") == false {
-        return false
-    }
-    alloc methods := cls["__methods__"]
-    if has_key(methods, name) == false {
-        return false
-    }
-    alloc m := methods[name]
-    if is_vm_closure(m) == false {
-        return false
-    }
-    return m
-}
-
-# obj[key], where the key may be the name of a method: then the result is
-# a closure that has the object with it.
-proc vm_dict_get(obj, key) {
-    if has_key(obj, key) == false {
-        alloc m := vm_method_of(obj, key)
-        if m != false {
-            return {__omg_id__: m["__omg_id__"], __omg_closure__: m["__omg_closure__"], __omg_self__: obj}
-        }
-    }
-    return obj[key]
-}
-
-# The builtins whose answer depends on what this VM makes of closures and
-# objects, and their argument counts.
-alloc VM_OWN_BUILTINS := {type_of: 1, has_key: 2, ffi_callback: 2}
+alloc vm_closure_self := vm_none
 
 # What calling `callable` with `call_args` runs: [name of the proc,
-# captured variables, closure or false, arguments].
+# captured variables, closure or false, arguments, bare name].
 proc vm_resolve_call(callable, call_args) {
     alloc hops := 0
-    loop type_of(callable) == 6 and is_vm_closure(callable) == false {
+    loop type_of(callable) == 6 {
         if hops >= 16 {
             panic("TypeError: __call__ chain too deep")
         }
         if has_key(callable, "__call__") {
             callable := callable["__call__"]
         } else {
-            # A method of the object, or what makes instances of the class.
-            alloc m := vm_method_of(callable, "__call__")
-            if m == false and has_key(callable, "__new__") {
+            # What makes instances of the class.
+            alloc m := false
+            if has_key(callable, "__new__") {
                 m := callable["__new__"]
             }
-            if is_vm_closure(m) == false {
+            if type_of(m) != 7 {
                 panic("TypeError: cannot call non-function value")
             }
             call_args := [callable] + call_args
@@ -539,18 +505,18 @@ proc vm_resolve_call(callable, call_args) {
         }
         hops := hops + 1
     }
-    if is_vm_closure(callable) {
-        alloc cinfo := callable["__omg_closure__"]
-        if has_key(callable, "__omg_self__") {
-            call_args := [callable["__omg_self__"]] + call_args
+    if type_of(callable) == 7 {
+        alloc info := vm_closure_info(callable)
+        if type_of(vm_closure_self) == 6 {
+            call_args := [vm_closure_self] + call_args
         }
-        return [cinfo[0], cinfo[1], callable, call_args]
+        return [info[0], info[1], callable, call_args, info[2]]
     }
     if type_of(callable) != 4 {
         # Neither a closure nor a proc name (a string).
         panic("TypeError: cannot call non-function value (" + callable + ")")
     }
-    return [callable, vm_none, false, call_args]
+    return [callable, vm_none, false, call_args, false]
 }
 
 # === Stack helpers ========================================================
@@ -643,7 +609,7 @@ proc vm_lookup(name) {
     if dict_has(vm_globals, name) {
         return vm_globals[name]
     }
-    panic("UndefinedIdentError: " + name)
+    panic("UndefinedIdentError: " + vm_display_name(name))
 }
 
 proc vm_store(name, v) {
@@ -652,7 +618,7 @@ proc vm_store(name, v) {
             vm_globals[name] := v
             return false
         }
-        panic("UndefinedIdentError: " + name)
+        panic("UndefinedIdentError: " + vm_display_name(name))
     }
     if dict_has(vm_env, name) {
         # Mutate the existing cell in place so closures that captured
@@ -665,7 +631,7 @@ proc vm_store(name, v) {
         vm_globals[name] := v
         return false
     }
-    panic("UndefinedIdentError: " + name)
+    panic("UndefinedIdentError: " + vm_display_name(name))
 }
 
 proc vm_store_local(name, v) {
@@ -708,11 +674,12 @@ proc dict_snapshot(d) {
 # Invoke `name` with the given positional args. `captured` is a dict
 # snapshot of the surrounding locals at the closure's definition site,
 # or vm_none for plain top-level procs.
-# `self_closure` is the closure value being called, or false for a
-# direct call by name (a top-level proc, which captures nothing).
-proc vm_invoke(name, call_args, captured, self_closure) {
+# `self_closure` is the closure value being called and `self_bare` its
+# source name, both false for a direct call by name (a top-level proc,
+# which captures nothing).
+proc vm_invoke(name, call_args, captured, self_closure, self_bare) {
     if dict_has(vm_funcs, name) == false {
-        panic("UndefinedIdentError: " + name)
+        panic("UndefinedIdentError: " + vm_display_name(name))
     }
     alloc info := vm_funcs[name]
     alloc params := info[0]
@@ -727,17 +694,14 @@ proc vm_invoke(name, call_args, captured, self_closure) {
         # and write the same `[v]` cells.
         dict_copy_into(new_env, captured)
     }
-    if self_closure != false {
+    if self_bare != false {
         # A closure sees itself under its own source name, so a nested
         # proc can recurse and still reach the variables it captured.
         # The captured env cannot hold this binding (it is a snapshot
         # taken before the closure existed, and a closure inside its
         # own captures would be a reference cycle), so it is made per
         # call. Bound before the params, so a param of that name wins.
-        alloc self_bare := self_closure["__omg_closure__"][2]
-        if self_bare != false {
-            new_env[self_bare] := [self_closure]
-        }
+        new_env[self_bare] := [self_closure]
     }
     alloc p := 0
     alloc np := length(params)
@@ -1008,10 +972,6 @@ proc step_inner() {
     if op == OP_INDEX {
         alloc idx := vm_pop()
         alloc base := vm_pop()
-        if type_of(base) == 6 {
-            vm_push(vm_dict_get(base, idx))
-            return false
-        }
         vm_push(base[idx])
         return false
     }
@@ -1034,7 +994,7 @@ proc step_inner() {
     }
     if op == OP_ATTR {
         alloc obj := vm_pop()
-        vm_push(vm_dict_get(obj, instr[1]))
+        vm_push(obj[instr[1]])
         return false
     }
     if op == OP_STORE_ATTR {
@@ -1116,12 +1076,12 @@ proc step_inner() {
         alloc call_name := instr[1]
         alloc call_pc := vm_pc - 1
         if dict_has(vm_funcs, call_name) == false {
-            panic("UndefinedIdentError: " + call_name)
+            panic("UndefinedIdentError: " + vm_display_name(call_name))
         }
         alloc info := vm_funcs[call_name]
         alloc params := info[0]
         alloc call_args := vm_pop_n(length(params))
-        vm_invoke(call_name, call_args, vm_none, false)
+        vm_invoke(call_name, call_args, vm_none, false, false)
         # Push the new frame (capacity-tracking).
         if vm_frames_top >= length(vm_frames) { vm_more_frames() }
         vm_frames[vm_frames_top] := [call_name, call_pc]
@@ -1136,7 +1096,7 @@ proc step_inner() {
         # the local env and PC.
         alloc tc_name := instr[1]
         if dict_has(vm_funcs, tc_name) == false {
-            panic("UndefinedIdentError: " + tc_name)
+            panic("UndefinedIdentError: " + vm_display_name(tc_name))
         }
         alloc info := vm_funcs[tc_name]
         alloc params := info[0]
@@ -1162,7 +1122,7 @@ proc step_inner() {
         alloc cv_args := vm_pop_n(cv_argc)
         alloc cv := vm_resolve_call(vm_pop(), cv_args)
         alloc fname := cv[0]
-        vm_invoke(fname, cv[3], cv[1], cv[2])
+        vm_invoke(fname, cv[3], cv[1], cv[2], cv[4])
         if vm_frames_top >= length(vm_frames) { vm_more_frames() }
         vm_frames[vm_frames_top] := [fname, call_pc]
         vm_frames_top := vm_frames_top + 1
@@ -1173,17 +1133,8 @@ proc step_inner() {
         alloc call_pc := vm_pc - 1
         alloc cm_args := vm_pop_n(instr[1][1])
         alloc obj := vm_pop()
-        alloc cm := false
-        if has_key(obj, cm_name) == false {
-            cm := vm_method_of(obj, cm_name)
-        }
-        if cm != false {
-            alloc cinfo := cm["__omg_closure__"]
-            cm := [cinfo[0], cinfo[1], cm, [obj] + cm_args]
-        } else {
-            cm := vm_resolve_call(obj[cm_name], cm_args)
-        }
-        vm_invoke(cm[0], cm[3], cm[1], cm[2])
+        alloc cm := vm_resolve_call(obj[cm_name], cm_args)
+        vm_invoke(cm[0], cm[3], cm[1], cm[2], cm[4])
         if vm_frames_top >= length(vm_frames) { vm_more_frames() }
         vm_frames[vm_frames_top] := [cm[0], call_pc]
         vm_frames_top := vm_frames_top + 1
@@ -1215,20 +1166,14 @@ proc step_inner() {
             bargs := bargs[1]
             bargc := length(bargs)
         }
-        if has_key(VM_OWN_BUILTINS, bname) and bargc == VM_OWN_BUILTINS[bname] {
-            if bname == "has_key" {
-                vm_push(has_key(bargs[0], bargs[1]) or vm_method_of(bargs[0], bargs[1]) != false)
-                return false
-            }
-            if bname == "ffi_callback" {
-                vm_push(vm_builtin_ffi_callback(bargs))
-                return false
-            }
-            if is_vm_closure(bargs[0]) {
-                # A closure is a dict to this VM; to the program it is a proc.
-                vm_push(7)
-                return false
-            }
+        if bname == "ffi_callback" and bargc == 2 {
+            vm_push(vm_builtin_ffi_callback(bargs))
+            return false
+        }
+        if (bname == "raise" or bname == "panic") and bargc == 1 {
+            # panic puts a kind of its own in front, which
+            # vm_error_text takes off again.
+            panic("RuntimeError: " + bargs[0])
         }
         vm_push(call_builtin(bname, bargs))
         return false
@@ -1444,7 +1389,7 @@ proc vm_invoke_callback(callable, call_args) {
 
     alloc target_ret_depth := vm_ret_stack_top
     vm_pc := -1
-    vm_invoke(fname, call_args, captured_env, self_closure)
+    vm_invoke(fname, call_args, captured_env, self_closure, target[4])
     if vm_frames_top >= length(vm_frames) { vm_more_frames() }
     vm_frames[vm_frames_top] := [fname, saved_err_pc]
     vm_frames_top := vm_frames_top + 1

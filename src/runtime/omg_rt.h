@@ -2390,6 +2390,14 @@ static Value omg_bind(OmgDict *d, OmgClosure *m) {
     return omg_closure(omg_bound_call, m->name, m->nparams - 1, cap, 2);
 }
 
+/* method_self(p): the object of a method that was taken from one, or
+ * none. Only for call_builtin: the VM asks. */
+static Value omg_builtin_method_self(Value p) {
+    if (p.tag != OMG_CLOSURE || p.v.c->fn != omg_bound_call) return omg_none();
+    omg_inc(p.v.c->captured[0]);
+    return p.v.c->captured[0];
+}
+
 static Value omg_dict_get_nh(OmgDict *d, const char *key, size_t klen, uint32_t h) {
     int idx = omg_dict_find_nh(d, key, klen, h);
     if (idx < 0) {
@@ -6893,6 +6901,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "clipboard_get") == 0)   return omg_builtin_clipboard_get(a[0]);
         if (strcmp(n, "random_bytes") == 0)    return omg_builtin_random_bytes(a[0]);
         if (strcmp(n, "type_of") == 0)         return omg_builtin_type_of(a[0]);
+        if (strcmp(n, "method_self") == 0)     return omg_builtin_method_self(a[0]);
         if (strcmp(n, "audio_played") == 0)    return omg_builtin_audio_played(a[0]);
         if (strcmp(n, "audio_close") == 0)     return omg_builtin_audio_close(a[0]);
         if (strcmp(n, "file_size") == 0)       return omg_builtin_file_size(a[0]);
