@@ -11,6 +11,11 @@
 # The slots are in the partition in front of the one with this file, which is where a
 # BIOS starts from. In the second half of a slot is what UEFI starts: loader.omg with
 # the kernel. The firmware loads it from memory.
+#
+# Where the computer has other systems as well, the firmware's entry for this file says for
+# how many seconds they are shown (../firmware/menu.omg). One of them is started by telling
+# the firmware to do that next, and starting the computer again. So nothing is different
+# for it, which Windows checks when it opens a disk that it has encrypted.
 
 alloc BLOCK_LOW        := 0x11D26459964E5B21    # EFI_BLOCK_IO_PROTOCOL
 alloc BLOCK_HIGH       := 0x3B7269C9A000398E
@@ -40,6 +45,12 @@ alloc REC_NAMES        := 32
 alloc REC_NAME         := 24
 alloc REC_SUM          := 508
 
+alloc MENU_MAGIC       := 0x31554E454D474D4F    # "OMGMENU1", and a byte with the seconds
+alloc MENU_SIZE        := 9
+alloc OTHERS_MOST      := 7
+alloc ORDER_MOST       := 128           # bytes of BootOrder: 64 entries
+alloc ENTRY_MOST       := 4096          # bytes of an entry
+
 alloc c_disk           := 0             # the protocol to read the whole disk with
 alloc c_first          := 0             # where the partition with the slots begins
 alloc c_mem            := 0             # three sectors: the copies, and one read back
@@ -47,6 +58,9 @@ alloc c_keys           := 0             # the firmware's text input
 alloc c_from           := 0             # the handle that this file was read from
 alloc c_big            := 0             # the disk has sectors of 512 << this bytes
 alloc c_room           := 0             # PIECE sectors, for a disk with larger ones
+alloc c_runtime        := 0             # what the firmware does with variables
+alloc c_others         := 0             # the numbers of other systems, 16 bits each
+alloc c_count          := 0
 
 # === The Disk ===============================================================
 
@@ -276,11 +290,17 @@ proc key_held() {
     return 0
 }
 
+proc name_of(r, slot) { return r + REC_NAMES + (slot - 1) * REC_NAME }
+proc is_empty(r, slot) { return __memcmp(name_of(r, slot), "empty" + 32, 6) == 0 }
+
+proc say_key(n) {
+    say("  ")
+    say_dec(n)
+    return say("  ")
+}
+
 proc say_name(r, slot) {
-    say("  ")
-    say_dec(slot)
-    say("  ")
-    alloc p := r + REC_NAMES + (slot - 1) * REC_NAME
+    alloc p := name_of(r, slot)
     alloc end := p + REC_NAME - 1
     loop p < end and __peek8(p) != 0 {
         say_char(__peek8(p))
@@ -289,21 +309,228 @@ proc say_name(r, slot) {
     return say_nl()
 }
 
-# What is in the two slots, and a key for each. Returns the slot.
-proc menu(r) {
+# How many seconds the menu is shown when nobody asks for it, as the firmware's entry for
+# this file says.
+proc menu_seconds() {
+    alloc loaded := loaded_image(e_image)
+    alloc said := __peek64(loaded + LI_OPTIONS)
+    if said == 0 or __peek32(loaded + LI_OPTIONS_SIZE) != MENU_SIZE {
+        return 0
+    }
+    if __peek64(said) != MENU_MAGIC {
+        return 0
+    }
+    return __peek8(said + 8)
+}
+
+# What is in the two slots and the other systems of this computer, and a key for each.
+# Returns the slot, or 0 when nobody has said anything for `seconds`. With 0 seconds it
+# waits. Beside other systems a slot with nothing in it is left out.
+proc menu(r, seconds) {
+    find_others()
+    alloc first := 1
+    alloc slots := 2
+    if c_count != 0 and is_empty(r, 2) != 0 {
+        slots := 1
+    } elif c_count != 0 and is_empty(r, 1) != 0 {
+        first := 2
+        slots := 1
+    }
+    __wincall1(__peek64(e_console + OUT_CLEAR), e_console)
     say_nl()
-    say("Press 1 or 2 to start this system once:")
+    if c_count == 0 {
+        say("Press 1 or 2 to start this system once:")
+    } else {
+        say("Press a number to start this system once:")
+    }
     say_nl()
-    say_name(r, 1)
-    say_name(r, 2)
+    alloc i := 0
+    loop i < slots + c_count {
+        say_key(i + 1)
+        if i < slots {
+            say_name(r, first + i)
+        } else {
+            say_other(i - slots)
+        }
+        i += 1
+    }
+    say_nl()
+    alloc left := seconds * 100
     loop 1 {
+        if left > 0 {
+            if __umod(left, 100) == 0 {
+                say_char(13)
+                say("Enter starts OMG OS now. Otherwise it starts in ")
+                say_dec(__udiv(left, 100))
+                say(" s. ")
+            }
+            left -= 1
+            if left == 0 {
+                say_nl()
+                return 0
+            }
+        }
         alloc k := key()
-        if k == 49 or k == 50 {
-            return k - 48
+        if k >= 49 and k < 49 + slots {
+            return first + k - 49
+        }
+        if k >= 49 + slots and k < 49 + slots + c_count {
+            start_other(k - 49 - slots)
+        }
+        if k == 13 and seconds != 0 {
+            say_nl()
+            return 0
+        }
+        if k != 0 and left > 0 {
+            left := 0                           # somebody is there
+            say_char(13)
+            say("Enter starts OMG OS.                                   ")
         }
         __wincall1(__peek64(e_boot + BS_STALL), 10_000)
     }
     return 0
+}
+
+# === Other Systems ==========================================================
+
+# Variable `name`, at most `most` bytes to `at`. Returns how many it has, or 0.
+proc variable(name, at, most) {
+    put_name(name)
+    __poke64(e_out, most)
+    if __wincall5(__peek64(c_runtime + RT_GET), e_out + 64, e_out + 32, 0, e_out, at) != 0 {
+        return 0
+    }
+    return __peek64(e_out)
+}
+
+# The name of a variable in 16-bit characters to e_out + 64, and the GUID of those that
+# belong to the firmware to e_out + 32.
+proc put_name(name) {
+    __poke64(e_out + 32, 0x11D293CA8BE4DF61)
+    __poke32(e_out + 40, 0xE0000DAA)
+    __poke32(e_out + 44, 0x8C2B0398)
+    alloc i := 0
+    loop __peek8(name + i) != 0 {
+        __poke16(e_out + 64 + i * 2, __peek8(name + i))
+        i += 1
+    }
+    __poke16(e_out + 64 + i * 2, 0)
+    return 0
+}
+
+# "Boot0001" as in put_name, to `at`.
+proc entry_name(at, nr) {
+    __memcpy(at, "Boot" + 32, 4)
+    alloc i := 0
+    loop i < 4 {
+        alloc d := (nr >> (12 - i * 4)) & 15
+        if d > 9 {
+            d += 7
+        }
+        __poke8(at + 4 + i, 48 + d)
+        i += 1
+    }
+    __poke8(at + 8, 0)
+    return at
+}
+
+# Entry number `nr` of the firmware, to `at`. Returns where its device path is, or 0 when
+# there is no entry that can be started.
+proc read_entry(nr, at) {
+    alloc name := e_out + 128
+    alloc size := variable(entry_name(name, nr), at, ENTRY_MOST)
+    if size < 8 {
+        return 0
+    }
+    if (__peek32(at) & 1) == 0 {
+        return 0
+    }
+    alloc path := 6
+    loop path + 2 <= size and __peek16(at + path) != 0 {
+        path += 2
+    }
+    path += 2
+    if path + __peek16(at + 4) > size {
+        return 0
+    }
+    return at + path
+}
+
+# Whether there is a file in this device path, of `left` bytes.
+proc has_file(node, left) {
+    loop left >= 4 {
+        alloc size := __peek16(node + 2)
+        if __peek8(node) == 0x7F or size < 4 or size > left {
+            return 0
+        }
+        if __peek16(node) == 0x0404 {
+            return 1
+        }
+        node += size
+        left -= size
+    }
+    return 0
+}
+
+# The entries that start a file from a partition, but for those of this disk's OMG OS.
+proc find_others() {
+    c_count := 0
+    c_others := alloc_low(ORDER_MOST + 64 + ENTRY_MOST)
+    if c_others == 0 or c_runtime == 0 {
+        return 0
+    }
+    alloc order := c_others + 64
+    alloc entry := order + ORDER_MOST
+    alloc mine := partition_node(device_path(c_from))
+    alloc size := variable("BootOrder" + 32, order, ORDER_MOST)
+    alloc i := 0
+    loop i + 2 <= size and c_count < OTHERS_MOST {
+        alloc nr := __peek16(order + i)
+        i += 2
+        alloc path := read_entry(nr, entry)
+        if path == 0 {
+            continue
+        }
+        alloc node := partition_node(path)
+        if node == 0 or has_file(path, __peek16(entry + 4)) == 0 {
+            continue
+        }
+        if __memcmp(node + HD_GUID, mine + HD_GUID, 16) != 0 {
+            __poke16(c_others + c_count * 2, nr)
+            c_count += 1
+        }
+    }
+    return c_count
+}
+
+# A line for it, with the name that the firmware has for it.
+proc say_other(i) {
+    alloc entry := c_others + 64 + ORDER_MOST
+    if read_entry(__peek16(c_others + i * 2), entry) != 0 {
+        alloc n := 0
+        loop n < 60 and __peek16(entry + 6 + n * 2) != 0 {
+            __poke64(e_text, __peek16(entry + 6 + n * 2))
+            __wincall2(__peek64(e_console + OUT_STRING), e_console, e_text)
+            n += 1
+        }
+    }
+    return say_nl()
+}
+
+# Returns only when that did not work.
+proc start_other(i) {
+    alloc value := e_out + 160
+    __poke64(value, __peek16(c_others + i * 2))
+    put_name("BootNext" + 32)
+    if __wincall5(__peek64(c_runtime + RT_SET), e_out + 64, e_out + 32, 7, 2, value) == 0 {
+        say_nl()
+        say("Starting the computer again")
+        say_nl()
+        __wincall4(__peek64(c_runtime + RT_RESET), 0, 0, 0, 0)
+    }
+    say_nl()
+    say("[BOOT] The firmware does not do that")
+    return say_nl()
 }
 
 # === Choosing ===============================================================
@@ -312,6 +539,7 @@ proc efi_main() {
     alloc frame := __rbp()
     start_up(frame)
     c_keys := __peek64(__peek64(frame + EF_SYSTAB) + ST_CONIN)
+    c_runtime := __peek64(__peek64(frame + EF_SYSTAB) + ST_RUNTIME)
     c_mem := alloc_low(8192)
     if c_mem == 0 {
         give_up("no memory below 4 GiB")
@@ -325,8 +553,12 @@ proc efi_main() {
         say_nl()
         start_either(1)
     }
-    if key_held() != 0 {
-        start_either(menu(r))
+    alloc seconds := menu_seconds()
+    if seconds != 0 or key_held() != 0 {
+        alloc slot := menu(r, seconds)
+        if slot != 0 {
+            start_either(slot)
+        }
     }
     alloc tried := __peek8(r + REC_TRY)
     if tried != 0 and __peek8(r + REC_TRIED) == 0 {
