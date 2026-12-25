@@ -140,6 +140,11 @@ osn_jobs="$osn_jobs $!"
 osn_jobs="$osn_jobs $!"
 (osn_peer peer_tcp e1000 "net=echo" six) &
 osn_jobs="$osn_jobs $!"
+# The card of virtual machines, in the dialect of the standard and in the older one.
+(osn_peer peer_ip virtio-net-pci,disable-legacy=on "net=echo") &
+osn_jobs="$osn_jobs $!"
+(osn_peer peer_tcp virtio-net-pci,disable-modern=on "net=echo") &
+osn_jobs="$osn_jobs $!"
 
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
@@ -504,4 +509,10 @@ osn_report peer_frag e1000e
 
 section "OMG-OS: TCP over IPv6"
 osn_report peer_tcp e1000
+
+section "OMG-OS: ARP, IP, ICMP, UDP and DHCP with a virtio card"
+osn_report peer_ip virtio-net-pci,disable-legacy=on
+
+section "OMG-OS: TCP with a virtio card of the older kind"
+osn_report peer_tcp virtio-net-pci,disable-modern=on
 fi

@@ -1,0 +1,244 @@
+# tools/os/kernel/virtio_net.omg
+#
+# Driver for the network card of virtual machines (virtio.omg says what that is):
+#
+#   1AF4:1000  transitional: QEMU, libvirt, Proxmox, older clouds
+#   1AF4:1041  modern only: QEMU behind a PCI Express port, newer clouds
+#
+# Both dialects are tested in QEMU (tests/os-net.sh), nothing else.
+#
+# The card has one queue for frames that arrive and one for frames to send. In front of
+# each frame is a header about work that card and driver could leave to each other, such
+# as checksums. We agree on none of that, so what we send there is zeros. Every pair of
+# descriptors keeps the same 2 KiB buffer for good.
+
+alloc VN_F_MAC          := 5               # it knows its address
+alloc VN_F_STATUS       := 16              # and whether a cable is in
+
+alloc VN_DEVICE_MAC     := 0               # 6 bytes
+alloc VN_DEVICE_STATUS  := 6               # u16, bit 0: the link is up
+
+alloc VN_FRAMES         := 128             # at the most, in each queue
+alloc VN_BUF            := 2048
+alloc VN_HEADER         := 12
+alloc VN_HEADER_LEGACY  := 10
+
+alloc vn_dev            := 0               # 0: no card
+alloc vn_ent            := 0
+alloc vn_mac            := 0
+alloc vn_header         := 0               # how long it is
+alloc vn_rx             := 0               # the queues
+alloc vn_tx             := 0
+alloc vn_rx_heads       := 0
+alloc vn_rx_bufs        := 0
+alloc vn_tx_head        := 0               # one for all, of zeros
+alloc vn_tx_bufs        := 0
+alloc vn_tx_free        := 0               # numbers of the pairs that nobody uses,
+alloc vn_tx_count       := 0               # and how many there are
+alloc vn_tx_pairs       := 0
+
+proc vn_model_omg(ent) {
+    if __peek16(ent + PCI_OFF_VENDOR) != VIRTIO_VENDOR { return 0 }
+    alloc device := __peek16(ent + PCI_OFF_DEVICE)
+    if device == 0x1000 or device == 0x1041 { return "Virtio" }
+    return 0
+}
+
+proc vn_link_up() {
+    if vn_dev == 0 {
+        return 0
+    }
+    if virtio_has(vn_dev, VN_F_STATUS) == 0 {
+        return 1
+    }
+    return virtio_read8(vn_dev, VN_DEVICE_STATUS) & 1
+}
+
+proc vn_on_irq() {
+    if vn_dev == 0 {
+        return 0
+    }
+    if virtio_was_it(vn_dev) == 0 {
+        return 0
+    }
+    # Until vn_poll has emptied the queue, more interrupts would tell nothing new.
+    if vn_rx != 0 {
+        vq_be_quiet(vn_rx)
+    }
+    net_on_irq()
+    return 1
+}
+
+# === Starting the Card ======================================================
+
+# Everything but the first step, which gave vn_dev.
+proc vn_set_up(mac) {
+    if virtio_agree(vn_dev, (1 << VN_F_MAC) | (1 << VN_F_STATUS)) == 0 {
+        return 0
+    }
+    vn_header := VN_HEADER_LEGACY
+    if (__peek64(vn_dev + VD_FEATURES) & VIRTIO_MODERN) != 0 {
+        vn_header := VN_HEADER
+    }
+    alloc i := 0
+    if virtio_has(vn_dev, VN_F_MAC) {
+        loop i < 6 {
+            __poke8(mac + i, virtio_read8(vn_dev, VN_DEVICE_MAC + i))
+            i += 1
+        }
+    } else {
+        # Whoever set up this machine leaves it to us. Bit 1 says that the address was
+        # not given out by a maker of cards, and bit 0 would make it a group.
+        __poke64(mac, rng_next() & 0xFFFFFFFFFFFF)
+        __poke8(mac, (__peek8(mac) & 0xFC) | 2)
+    }
+    vn_mac := mac
+
+    vn_rx := virtio_queue(vn_dev, 0, VN_FRAMES * 2)
+    vn_tx := virtio_queue(vn_dev, 1, VN_FRAMES * 2)
+    if vn_rx == 0 or vn_tx == 0 {
+        return 0
+    }
+    alloc rx := min2(vq_pairs(vn_rx), VN_FRAMES)
+    alloc tx := min2(vq_pairs(vn_tx), VN_FRAMES)
+    vn_rx_heads := dma_alloc(rx * 16)
+    vn_rx_bufs := dma_alloc(rx * VN_BUF)
+    vn_tx_head := dma_alloc(16)
+    vn_tx_bufs := dma_alloc(tx * VN_BUF)
+    vn_tx_free := kcalloc(tx * 8)
+    if vn_rx_heads == 0 or vn_rx_bufs == 0 or vn_tx_head == 0 or vn_tx_bufs == 0 or vn_tx_free == 0 {
+        return 0
+    }
+    i := 0
+    loop i < tx {
+        vq_pair(vn_tx, i, vn_tx_head, vn_header, vn_tx_bufs + i * VN_BUF, 0, 0)
+        __poke64(vn_tx_free + i * 8, i)
+        i += 1
+    }
+    vn_tx_pairs := tx
+    vn_tx_count := tx
+    # We look for sent frames when we need their buffers.
+    vq_be_quiet(vn_tx)
+    i := 0
+    loop i < rx {
+        vq_pair(vn_rx, i, vn_rx_heads + i * 16, vn_header, vn_rx_bufs + i * VN_BUF, VN_BUF, 1)
+        vq_put(vn_rx, i)
+        i += 1
+    }
+    virtio_run(vn_dev)
+    vq_ring(vn_rx)
+    return 1
+}
+
+# Take the card from whatever state the firmware left it in to sending and receiving.
+# `mac` gets its 6-byte address. Needs the timer to be running. Returns 1, or 0 with the
+# card switched off.
+proc vn_init(ent, mac) {
+    vn_ent := ent
+    vn_dev := virtio_open(ent)
+    if vn_dev == 0 {
+        return 0
+    }
+    if vn_set_up(mac) == 0 {
+        virtio_stop(vn_dev)
+        vn_dev := 0
+        return 0
+    }
+    return 1
+}
+
+proc vn_irq_on() {
+    return irq_attach(__peek8(vn_ent + PCI_OFF_IRQ), vn_on_irq)
+}
+
+# === Sending and Receiving ==================================================
+
+# Whether that many frames can be sent at once.
+proc vn_has_room(frames) {
+    if vn_dev == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc n := vq_take(vn_tx)
+    loop n >= 0 {
+        if vn_tx_count < vn_tx_pairs {
+            __poke64(vn_tx_free + vn_tx_count * 8, n)
+            vn_tx_count += 1
+        }
+        n := vq_take(vn_tx)
+    }
+    alloc room := vn_tx_count >= frames
+    hal_irq_restore(flags)
+    return room
+}
+
+# Put one frame where the card finds it with the next vn_flush. It is copied, so the
+# caller can reuse its memory at once. Returns 0 when every buffer is still waiting to be
+# sent.
+proc vn_send(frame, len) {
+    if vn_dev == 0 or len < 14 or len > 1514 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    if vn_has_room(1) == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    vn_tx_count -= 1
+    alloc n := __peek64(vn_tx_free + vn_tx_count * 8)
+    alloc buf := vn_tx_bufs + n * VN_BUF
+    __memcpy(buf, frame, len)
+    if len < 60 {
+        # The shortest Ethernet frame, with zeros and not with old data.
+        __memset(buf + len, 0, 60 - len)
+        len := 60
+    }
+    vq_pair_len(vn_tx, n, len)
+    vq_put(vn_tx, n)
+    hal_irq_restore(flags)
+    return 1
+}
+
+# Send everything that vn_send has put there.
+proc vn_flush() {
+    if vn_dev == 0 {
+        return 0
+    }
+    return vq_ring(vn_tx)
+}
+
+# Give every frame that has arrived to `sink(frame, len)`, which must be done with it
+# when it returns. One caller at a time. Returns how many there were.
+proc vn_poll(sink) {
+    if vn_dev == 0 {
+        return 0
+    }
+    alloc seen := 0
+    loop seen < VN_FRAMES {
+        alloc n := vq_take(vn_rx)
+        if n < 0 or n >= min2(vq_pairs(vn_rx), VN_FRAMES) {
+            break
+        }
+        alloc len := __peek64(vn_rx + VQ_LEN) - vn_header
+        alloc frame := vn_rx_bufs + n * VN_BUF
+        if len >= 14 and len <= 1518 {
+            # The card gives us what is on the line. Only frames to us or to a group
+            # are for us.
+            if (__peek8(frame) & 1) != 0 or __memcmp(frame, vn_mac, 6) == 0 {
+                __icall2(sink, frame, len)
+            }
+        } else {
+            net_rx_errors += 1
+        }
+        vq_put(vn_rx, n)
+        seen += 1
+    }
+    if seen > 0 {
+        vq_ring(vn_rx)
+    }
+    if vq_has_news(vn_rx) or vq_be_loud(vn_rx) {
+        vq_be_quiet(vn_rx)
+        net_work := 1                       # sys/netd comes back at once
+    }
+    return seen
+}
