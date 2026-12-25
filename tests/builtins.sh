@@ -660,7 +660,7 @@ if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
 alloc d := args[1] + "/"
 for name in ["file", "again", "link", "pipe", "dir"] {
     alloc i := file_info(d + name)
-    emit [i.dev, i.inode, i.blocks, i.links, i.atime // 1000, i.mtime // 1000, i.ctime // 1000, i.special]
+    emit [i.dev, i.inode, i.blocks, i.links, i.atime // 1000, i.mtime // 1000, i.ctime // 1000, i.special, i.block_size]
 }
 alloc null := file_info("/dev/null")
 emit [null.kind, null.special, null.rdev > 0]
@@ -671,9 +671,9 @@ EOF
             what=""
             [ "$name" = pipe ] && what=pipe
             if [ "$(uname -s)" = Darwin ]; then
-                echo "[$(/usr/bin/stat -f '%d, %i, %b, %l, %a, %m, %c' "$TMPDIR_TEST/stat/$name"), $what]"
+                echo "[$(/usr/bin/stat -f '%d, %i, %b, %l, %a, %m, %c' "$TMPDIR_TEST/stat/$name"), $what, $(/usr/bin/stat -f %k "$TMPDIR_TEST/stat/$name")]"
             else
-                echo "[$(stat -c '%d, %i, %b, %h, %X, %Y, %Z' "$TMPDIR_TEST/stat/$name"), $what]"
+                echo "[$(stat -c '%d, %i, %b, %h, %X, %Y, %Z' "$TMPDIR_TEST/stat/$name"), $what, $(stat -c %o "$TMPDIR_TEST/stat/$name")]"
             fi
         done
         echo "[other, char, true]"
@@ -689,15 +689,17 @@ emit dict_keys(d)
 emit d.total > 0 and d.used > 0 and d.free >= 0
 emit d.used + d.free <= d.total
 emit disk_space(args[1]).total == disk_space(args[2]).total
+emit [d.files_free >= 0, d.block_size >= 512, d.total % d.block_size]
 for bad in [proc() { disk_space(3) }, proc() { disk_space("no/such/place") }] {
     try { bad() } except e { emit e[0:10] }
 }
 EOF
 assert_every_path "disk_space tells how full a disk is" "$TMPDIR_TEST/disk_space.omg" \
-    "[total, used, free]
+    "[total, used, free, files, files_free, block_size]
 true
 true
 true
+[true, true, 0]
 TypeError:
 ValueError" yes "$TMPDIR_TEST" "$TMPDIR_TEST/disk_space.omg"
 

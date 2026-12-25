@@ -609,7 +609,7 @@ link),
 `make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
 `file_remove(p)` (delete a file or a link),
 `disk_space(p)` (a dict with the bytes in `total`, `used` and `free` of
-the disk that a path is on),
+the disk that a path is on, and more),
 `umask(mask)` (the permissions that new files do not get; returns the
 mask before, and `umask()` only tells it),
 `file_set_owner(p, uid, gid)` (whom a file belongs to; `-1` leaves one of

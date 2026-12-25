@@ -1440,6 +1440,7 @@ function omg_file_info(path, follow) {
     out.set('special', st.isCharacterDevice() ? 'char' : st.isBlockDevice() ? 'block'
         : st.isFIFO() ? 'pipe' : st.isSocket() ? 'socket' : '');
     out.set('rdev', st.rdev);
+    out.set('block_size', st.blksize);
     return out;
 }
 
@@ -1496,7 +1497,8 @@ function omg_terminal_size(n) {
 }
 
 // disk_space(path): how large the disk is that a path is on, how much of
-// it is in use, and how much this user can still write, in bytes.
+// it is in use, and how much this user can still write, in bytes; then how
+// many files it can hold and can still take, and the size of its blocks.
 function omg_disk_space(path) {
     _need_fs('disk_space');
     if (typeof path !== 'string') omg_panic('TypeError', 'disk_space() expects a path string');
@@ -1509,6 +1511,9 @@ function omg_disk_space(path) {
     out.set('total', at.blocks * unit);
     out.set('used', (at.blocks - at.bfree) * unit);
     out.set('free', at.bavail * unit);
+    out.set('files', at.files);
+    out.set('files_free', at.ffree);
+    out.set('block_size', unit);
     return out;
 }
 
