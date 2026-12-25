@@ -62,13 +62,19 @@ them the JavaScript engine.
 | `--wait MS` | With `--screenshot` or `--dump`: how long timers and requests of scripts may go on before the picture is taken, 3000 when not given. The browser leaves sooner when nothing is waiting. |
 | `--private` | Keep nothing of this run, and use nothing of earlier ones. "Private" stands beside the address then. |
 | `--profile DIR` | Remember things in this folder instead of the [usual one](#what-it-remembers). With `--screenshot` and `--dump` nothing is remembered without this. |
+| `--downloads DIR` | Save files in this folder instead of the [usual one](#files-from-the-web). With `--screenshot` and `--dump` no file is saved without this. |
 | `--verbose` | Say on the terminal how long each step took. |
 | `--collect-always` | For testing: free the objects scripts no longer reach at every chance, not when enough have gathered. |
 
 | Key | What it does |
 | --- | ------------ |
-| Ctrl+L | Put the cursor in the address bar. Enter goes there. Pages you have been to that fit what you type are listed below it; Down and Up choose one, and so does a click. |
+| Ctrl+L | Put the cursor in the address bar. Enter goes there. Bookmarks and pages you have been to that fit what you type are listed below it; Down and Up choose one, and so does a click. |
+| Ctrl+N, Ctrl+Shift+N | [Another window](#windows), or a private one. |
+| Ctrl+D | Make a bookmark for the page, or remove it. The star beside the address does the same. |
+| Ctrl+B | The [bookmarks](#bookmarks). |
 | Ctrl+H | The history: where you have been. |
+| Ctrl+J | The [files](#files-from-the-web) that you have saved. |
+| Ctrl+S | Save the page as a file. |
 | Alt+Left, Backspace | Back. |
 | Alt+Right | Forward. |
 | F5, Ctrl+R | Load the page again. |
@@ -79,7 +85,8 @@ them the JavaScript engine.
 | Ctrl+Q | Leave. |
 
 A click on a link follows it, and the status line at the bottom shows
-where a link leads while the pointer is over it. Text fields, password
+where a link leads while the pointer is over it. With the middle button, or
+with Ctrl or Shift held, the link opens in another window. Text fields, password
 fields, text areas, check boxes, radio buttons, drop-down lists and
 buttons work, and a form is sent with GET or POST as it asks.
 
@@ -87,12 +94,73 @@ When something goes wrong (no such host, a certificate that cannot be
 trusted, a page that never answers) the browser shows a page saying
 what happened, in words, and stays usable.
 
+## Windows
+
+There are no tabs: each page that is to stay open has a window of its own.
+Each window is a program of its own too, so a page that keeps one busy
+does not hold up the others. They share the logins and everything else under
+[What it remembers](#what-it-remembers).
+
+A link or a form that asks for a new window (`target="_blank"` or any name)
+gets one. A script (`window.open`) gets one only just after you have
+clicked or pressed a key on the page, one for each time, and cannot reach
+into it: `window.open` returns `null`. Sites whose login is a small window
+that reports back to the page behind it do not work for that reason. What
+a page's `Content-Security-Policy` says about forms cannot be checked in
+another window, so such a form stays in this one. What a site has shut in
+(`sandbox`) stays so in the windows that it opens, unless the site says
+otherwise.
+
+Windows that a private window opens are private as well. They start with
+its cookies, and from then on each has its own.
+
+## Files from the web
+
+What the browser cannot show, and what a server says is to be saved
+(`Content-Disposition: attachment`, or a link with `download`), goes to the
+disk while the page stays as it is. A strip at the bottom shows how far it
+is, and lets you stop it, open the file, or show its folder. Ctrl+J lists
+all of them, with where they came from.
+
+- They go to the folder that your desktop names for this
+  (`XDG_DOWNLOAD_DIR` in `user-dirs.dirs`), else to `Downloads` in your
+  home folder.
+- The server says what the file is called. The browser takes only the last
+  part of it, and changes what is dangerous: names of devices on Windows,
+  a dot or `-` in front, characters that nobody sees or that turn the
+  direction of writing (so that a program looks like a picture), and names
+  that are too long. Shortcuts and the like, on which a system acts as soon
+  as they lie in a folder (`.lnk`, `.url`, `.desktop`), get `.download` at
+  the end. Programs keep their names. Nothing is written over: there is
+  `x (2).txt` then.
+- Until all of it is there the name ends in `.part`. One that ends too
+  early, is refused by the disk, or hears nothing for a minute is removed,
+  and the strip says why. It is not resumed.
+- A page can save one file without being asked, and one more each time that
+  you click or press a key on it.
+- A page that came over HTTPS cannot save a file that did not.
+- On Windows the file is marked as one that came from the web.
+- With files under way the window asks before it closes. On Windows it
+  cannot: it goes, and the browser ends when the files are there.
+
+## Bookmarks
+
+The star beside the address, or Ctrl+D, makes one. They are on the page
+that a new window begins with, on their own page (Ctrl+B), and first among
+what the address field offers. "Forget everything" leaves them alone.
+
+On their page they can be saved as the kind of file that all browsers read
+and write (`bookmarks.html`), and those of another browser be taken over
+from such a file, up to 5,000. Folders are not kept, and links that are
+scripts are left out.
+
 ## What it remembers
 
 When it is started again, the browser still has
 
 - the cookies that say for how long they are meant, so whoever was
-  logged in still is. Those that do not say it end with the browser;
+  logged in still is. Those that do not say it end when the last window
+  closes (or when the next one opens, should the last one have crashed);
 - which servers have said that they are only to be asked over HTTPS
   (`Strict-Transport-Security`). Nobody on the way can then answer in
   their place, in a café for example;
@@ -123,7 +191,8 @@ not yet written to the disk, on Linux up to half a minute. What was there
 before is not harmed by either.
 How that works is at the top of `tools/lib/keep.omg`.
 
-`--private` starts a browser that has none of it and leaves nothing.
+`--private` and Ctrl+Shift+N start a browser that has none of it and leaves
+nothing but the files that you save.
 Pages from the web cannot open the browser's own pages, so none of them
 can have you forget everything.
 
@@ -135,16 +204,18 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 2,970 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
-| `url.omg` | 610 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
-| `net.omg`, `io.omg` | 1,050 | The HTTP/1.1 client; `file:` and `data:` addresses. |
+| `browser.omg` | 3,690 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
+| `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
+| `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
 | `csp.omg` | 420 | The rules that a page brings itself, and checksums. |
-| `cookies.omg` | 450 | Cookies: which are taken, and which go to whom. |
-| `https.omg` | 150 | Which servers are only asked over HTTPS. |
-| `profile.omg`, `../lib/keep.omg` | 1,000 | What is still known in the next run; the files for that. |
+| `cookies.omg` | 480 | Cookies: which are taken, and which go to whom. |
+| `https.omg` | 180 | Which servers are only asked over HTTPS. |
+| `profile.omg`, `../lib/keep.omg` | 1,540 | What is still known in the next run; the files for that. |
+| `windows.omg` | 80 | Opening another window, which is another program. |
+| `saving.omg` | 560 | Files that go to the disk: which, under what name, and writing them. |
 | `names.omg`, `suffixes.omg` | 1,820 | Who owns the name of a server; the list for that (generated by `mksuffixes.omg`). |
-| `tls.omg` | 900 | TLS 1.3 and 1.2, the client's side. |
+| `tls.omg` | 940 | TLS 1.3 and 1.2, the client's side. |
 | `sha.omg` | 380 | SHA-256, SHA-384, SHA-512, HMAC, HKDF; SHA-1 for names only. |
 | `aead.omg` | 690 | ChaCha20-Poly1305 and AES-GCM. |
 | `pk.omg` | 800 | Big numbers; X25519, P-256, P-384 and P-521; ECDSA and RSA signature checks. |
@@ -158,9 +229,9 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
 | `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,400 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
-| `dom.omg` | 7,740 | The page as scripts know it: `document`, elements, events, timers, requests. |
+| `dom.omg` | 7,790 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
-| `util.omg`, `../lib/utf8.omg` | 410 | Helpers for strings and bytes. |
+| `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
 
 A page goes through them in this order:
 
@@ -775,6 +846,12 @@ JavaScript engine. Nothing in it needs the network or a screen.
   made of text goes through the history in a window (`memory.script`). The
   store itself has a suite of its own, `tests/keep.sh`, with four programs
   that write at once and are stopped at random.
+- **Windows, files and bookmarks**: users made of text open and close
+  windows, save files and make bookmarks (`windows.script`,
+  `saving.script`, `trouble.script`, `bookmarks.script`), while a server sends slowly, too
+  little, or in odd ways (`pour.omg`). 245 names that servers might give a
+  file are compared with what Chromium calls them, but where the browser
+  is more careful (`files.txt`).
 - **Addresses, HTML, unpacking**: files of cases with the wanted
   answers beside them in `tests/browser/want/`.
 - **Pictures**: nine files covering the kinds of PNG, GIF and JPEG,
@@ -867,7 +944,8 @@ suite is under [What has been run](#what-has-been-run).
   `getElementsByTagName` gives is what was there when it was asked
   for and does not follow the page. Requests are carried out one at a
   time while the page waits. There are no `storage` events: a page does
-  not hear what another window puts into `localStorage`.
+  not hear what another window puts into `localStorage`. Windows cannot
+  reach each other (`opener`, `postMessage`).
 - **SVG pictures**, and so many logos and icons. Animated GIFs and
   WebPs stand still. No video or sound.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
@@ -885,7 +963,7 @@ suite is under [What has been run](#what-has-been-run).
   grows to hold its content.
 - **In HTML**: misnested tags are closed simply, not by the standard's
   full algorithm; no frames or iframes.
-- **In the window**: no tabs, bookmarks or downloads; no selecting
+- **In the window**: no tabs, no menu for the right button, no selecting
   text on the page and no search in it; text is laid out left to right
   only. Pages and pictures are not cached on disk.
 - **On Windows**, the build is tested without a window (files, HTTP,

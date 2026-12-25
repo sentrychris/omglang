@@ -26,7 +26,7 @@ mkdir -p "$BR_W"
 
 br() { "$BR_W/check" "$@" 2>&1 | tr -d '\r'; }
 
-# The five programs of this suite are built at the same time, the largest
+# The six programs of this suite are built at the same time, the largest
 # first. Where omg builds through a C compiler (macOS) each of them keeps
 # a processor busy for up to a minute. `br_built NAME` waits for one.
 br_build() {
@@ -42,6 +42,7 @@ br_build check tests/browser/check.omg
 br_build js tools/browser/js/run.omg
 br_build wycheproof tests/browser/wycheproof.omg
 br_build server tests/browser/server.omg
+br_build pour tests/browser/pour.omg
 
 section "Browser: its parts (tools/browser)"
 
@@ -394,6 +395,12 @@ $(br_page --collect-always "$BR_AT/page/net.html")"
 
     section "Browser: what it remembers"
     source tests/browser/memory.sh
+
+    section "Browser: files that it saves, and windows"
+    source tests/browser/saving.sh
+
+    section "Browser: bookmarks"
+    source tests/browser/bookmarks.sh
 else
     echo "  (no TrueType font found on this machine: pages with scripts not tested)"
 fi
@@ -496,9 +503,35 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
 safe
 safe
 in the open" "$(br_bank http://bank.test; br_bank https://bank.test; br_bank http://bank.test; br_bank http://www.bank.test)"
+    # a page there leads to files, one of them in the open
+    curl -s --raw -i "http://127.0.0.1:$BR_PORT/gzip?application/gzip" > "$BR_W/packed-there"
+    for br_c in https://bank.test/packed-there "http://other.test/gzip?application/gzip" "http://other.test/say/1?s=302&h=Location:%20https://bank.test/packed-there"; do
+        printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<script>location.href = "%s"</script>' "$br_c" > "$BR_W/leads"
+        "$BR_W/browser" --dump --wait 200 --proxy 127.0.0.1:$BR_PORT --ca-file "$BR_W/bank.pem" --downloads "$BR_W/safe" https://bank.test/leads 2>&1 |
+            sed -n 's/.*is not saved/not saved/p' >> "$BR_W/leads.txt"
+    done
+    assert_eq "files come over HTTPS, and to a page from there in no other way" "not saved: the page came over HTTPS, and this would not
+not saved: the page came over HTTPS, and this would not
+packed" "$(cat "$BR_W/leads.txt"; ls "$BR_W/safe")"
     kill $br_pid $br_proxy 2>/dev/null
     wait $br_pid $br_proxy 2>/dev/null
     BR_TLS_PORT=$((BR_TLS_PORT + 1))
+
+    # Two files whose length nobody says. One server says goodbye at the end,
+    # the line to the other is cut.
+    for br_c in whole cut; do
+        openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -quiet -naccept 1 >/dev/null 2>&1 \
+            < <(printf 'HTTP/1.1 200 OK\r\nContent-Type: application/x-foo\r\n\r\nall of it'; sleep $([ $br_c = cut ] && echo 3 || echo 1)) &
+        br_pid=$!
+        sleep 0.4
+        "$BR_W/browser" --dump --wait 100 --ca-file "$BR_W/ec.pem" --downloads "$BR_W/ended" "https://127.0.0.1:$BR_TLS_PORT/$br_c" 2>&1 | sed -n 's/^browser: //p' &
+        br_job=$!
+        [ $br_c = cut ] && sleep 0.5 && kill -9 $br_pid && wait $br_pid
+        wait $br_job
+        BR_TLS_PORT=$((BR_TLS_PORT + 1))
+    done > "$BR_W/ended.txt" 2>/dev/null
+    assert_eq "a file over HTTPS is there when its server says that this was all" "cut is not saved: the connection was lost
+whole" "$(cat "$BR_W/ended.txt"; ls "$BR_W/ended")"
 
     # the same server, but its certificate is not on the list
     openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -www -quiet >/dev/null 2>&1 &

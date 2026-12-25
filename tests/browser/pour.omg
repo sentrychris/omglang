@@ -1,0 +1,102 @@
+;;;omg
+
+# tests/browser/pour.omg PORT
+#
+# A web server that sends files slowly, or not to the end, to several at a
+# time. What it sends says the address, /pour?NAME=VALUE&...:
+#
+#   n        how many bytes
+#   how      "length": says so; "chunks": in chunks of odd sizes; "close": ends
+#            by closing; "cut": says one more than there are, and closes;
+#            "still": says so, but stops in the middle
+#   ms       how long it takes, about
+#   h        a header, any number of times
+#
+# Byte i is (i * 31 + i // 256) % 256. It stops when asked for /quit.
+
+import "../../tools/browser/url.omg" as url
+import "../../tools/browser/util.omg" as u
+
+alloc listener := tcp_listen("127.0.0.1", int(args[1]))
+alloc all := []                      # those that are being served
+
+# For what was asked: what is still to be sent, and how.
+proc begin(h, path) {
+    alloc c := {h: h, head: "HTTP/1.1 200 OK\r\nConnection: close\r\n", n: 0, how: "length", ms: 0, at: 0, since: time_ms(), out: to_bytes([]), last: false}
+    alloc parts := u.split(path, "?")
+    for part in length(parts) > 1 ? u.split(parts[1], "&") : [] {
+        alloc eq := u.find(part, "=")
+        alloc value := bytes_to_string(url.unescape_bytes(part[eq + 1:]))
+        alloc name := part[:eq]
+        if name == "h" {
+            c.head += value + "\r\n"
+        } elif name == "how" {
+            c.how := value
+        } elif name in ["n", "ms"] {
+            c[name] := int(value)
+        }
+    }
+    if c.how == "chunks" {
+        c.head += "Transfer-Encoding: chunked\r\n"
+    } elif c.how != "close" {
+        c.head += f"Content-Length: {c.how == "cut" ? c.n + 1 : c.n}\r\n"
+    }
+    c.out := string_bytes(c.head + "\r\n")
+    append(all, c)
+}
+
+# What may go out by now.
+proc fill(c) {
+    alloc past := time_ms() - c.since
+    alloc due := c.ms == 0 or past >= c.ms ? c.n : c.n * past // c.ms
+    if c.how == "still" {
+        due := u.min(due, c.n // 2)
+    }
+    alloc k := u.min(due - c.at, c.how == "chunks" ? 1 + c.at * 7 % 5000 : 65536)
+    if k > 0 {
+        alloc piece := to_bytes([(i * 31 + i // 256) % 256 for i in c.at..c.at + k])
+        c.at += k
+        c.out := c.how == "chunks" ? string_bytes(f"{hex(k)};x=1\r\n") + piece + string_bytes("\r\n") : piece
+    } elif c.at == c.n and c.how == "chunks" and not c.last {
+        c.out := string_bytes("0\r\nX-End: 1\r\n\r\n")
+        c.last := true
+    }
+}
+
+alloc running := true
+loop running {
+    if length(tcp_poll([listener], [], length(all) == 0 ? 1000 : 5)[0]) > 0 {
+        alloc h := tcp_accept(listener)
+        alloc words := u.split(bytes_to_string(tcp_read(h, 65536)), " ")
+        if length(words) > 1 and words[1] == "/quit" {
+            running := false
+        } elif length(words) > 1 {
+            begin(h, words[1])
+        }
+    }
+    alloc left := []
+    for c in all {
+        try {
+            alloc turns := 0
+            loop turns < 20 {
+                if length(c.out) == 0 {
+                    fill(c)
+                }
+                if length(c.out) == 0 {
+                    break
+                }
+                alloc sent := length(tcp_poll([], [c.h], 0)[1]) == 0 ? 0 : tcp_write(c.h, c.out)
+                c.out := c.out[sent:]
+                turns += sent == 0 ? 20 : 1
+            }
+            if length(c.out) == 0 and c.at == c.n and (c.how != "chunks" or c.last) {
+                tcp_close(c.h)
+            } else {
+                append(left, c)
+            }
+        } except e {
+            tcp_close(c.h)           # nobody listens any more
+        }
+    }
+    all := left
+}

@@ -180,6 +180,119 @@ proc read_rest(c) {
     return all.b[:all.n]
 }
 
+# The body of an answer, taken piece by piece while other things go on: a
+# file to be saved.
+class Rest {
+    proc init(c, headers) {
+        self.c := c
+        self.chunked := has_key(headers, "transfer-encoding") and u.contains(u.lower(headers["transfer-encoding"]), "chunked")
+        self.size := self.chunked or not has_key(headers, "content-length") ? -1 : u.to_int(headers["content-length"], -1)
+        self.left := self.chunked ? 0 : self.size   # bytes to come, of this chunk if there are chunks; -1: until the end
+        self.at_size := true         # the next line says how long a chunk is
+        self.done := self.left == 0 and not self.chunked
+        self.err := ""
+    }
+
+    # What has come, without waiting: bytes, or none when there is nothing now.
+    # Then `done` says whether that was all, and `err` what went wrong.
+    proc take() {
+        alloc c := self.c
+        loop not self.done and self.err == "" {
+            if self.chunked and self.left == 0 {
+                alloc size := self.next_chunk()
+                if size == false {
+                    return none
+                }
+                continue
+            }
+            alloc have := length(c.buf) - c.pos
+            if have == 0 {
+                if self.more() == false {
+                    return none
+                }
+                continue
+            }
+            alloc n := self.left < 0 ? have : u.min(have, self.left)
+            alloc piece := c.buf[c.pos:c.pos + n]
+            c.pos += n
+            if self.left > 0 {
+                self.left -= n
+                self.done := self.left == 0 and not self.chunked
+            }
+            return piece
+        }
+        return none
+    }
+
+    # Read the line that says how long the next chunk is; false when it is not
+    # here yet, or was the last one.
+    proc next_chunk() {
+        alloc c := self.c
+        alloc i := c.pos
+        loop i < length(c.buf) and c.buf[i] != 10 {
+            i += 1
+        }
+        if i == length(c.buf) {
+            if i - c.pos > 4096 {
+                self.err := "the server sent something that makes no sense"
+                return false
+            }
+            return self.more()
+        }
+        alloc line := u.trim(bytes_to_string(c.buf[c.pos:i]))
+        c.pos := i + 1
+        if line == "" and not self.at_size {
+            self.at_size := true     # the end of the one before
+            return true
+        }
+        line := u.trim(u.split(line, ";")[0])
+        alloc size := line == "" or length(line) > 15 or not self.at_size ? -1 : 0
+        for digit in string_bytes(line) {
+            alloc v := url.hex_digit(digit)
+            size := size < 0 or v < 0 ? -1 : size * 16 + v
+        }
+        if size < 0 {
+            self.err := "the server sent something that makes no sense"
+            return false
+        }
+        self.at_size := false
+        self.left := size
+        self.done := size == 0
+        return size > 0
+    }
+
+    # Take what has come from the other side; false when that is nothing.
+    proc more() {
+        alloc c := self.c
+        alloc data := none
+        if c.tls != false {
+            data := tls.read_now(c.tls)
+        } elif length(tcp_poll([c.h], [], 0)[0]) > 0 {
+            try {
+                data := tcp_read(c.h, 65536)
+            } except e {
+                data := false        # the line was cut
+            }
+        }
+        if data == none {
+            return false
+        }
+        if data == false or length(data) == 0 {
+            if self.left < 0 and data != false and (c.tls == false or c.tls.goodbye) {
+                self.done := true    # nobody said how much it is
+            } else {
+                self.err := "the connection was lost"
+            }
+            return false
+        }
+        c.buf := length(c.buf) == c.pos ? data : c.buf[c.pos:] + data
+        c.pos := 0
+        return true
+    }
+
+    proc close() { conn_close(self.c) }
+}
+
 # Open a connection to the site of p. Returns it, or {err: why}. `lists`
 # is asked for lists of revoked certificates that are not here yet (see
 # revoked.omg), or none. The server has `ms` milliseconds to take the
@@ -283,7 +396,7 @@ proc fetch_list(address, ms, most) {
         c.left := most
         alloc r := false
         if conn_write(c, string_bytes(f"GET {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n")) {
-            r := read_answer(c, "GET")
+            r := read_answer(c, "GET", false)
         }
         conn_close(c)
         if io.is_stopped() {
@@ -338,7 +451,7 @@ proc host_of(p) {
 
 # Send a request on c and read the answer (see read_answer). `more` has
 # headers, each [name, value], besides those that go with every request.
-proc exchange(c, p, method, body, more) {
+proc exchange(c, p, method, body, more, save) {
     alloc accept := "text/html,application/xhtml+xml,image/png,image/jpeg,image/gif,*/*;q=0.8"
     alloc language := "en"
     alloc head := [f"{method} {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {AGENT}\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\n"]
@@ -366,12 +479,12 @@ proc exchange(c, p, method, body, more) {
     if conn_write(c, out) == false {
         return false
     }
-    return read_answer(c, method)
+    return read_answer(c, method, save)
 }
 
 # The same on a connection that is kept from before, or on a new one:
 # {status ...}, or {err: why}.
-proc talk(p, method, body, more) {
+proc talk(p, method, body, more, save) {
     alloc key := url.origin(p)
     alloc tries := 0
     loop tries < 2 {
@@ -386,13 +499,17 @@ proc talk(p, method, body, more) {
             }
             tries := 2
         }
-        alloc r := exchange(c, p, method, body, more)
+        alloc r := exchange(c, p, method, body, more, save)
         if r == false {
             conn_close(c)
             if io.is_stopped() {
                 return {err: "stopped"}
             }
             continue
+        }
+        if has_key(r, "rest") {
+            r.err := ""
+            return r
         }
         if r.keep and length(c.buf) == c.pos {
             if not has_key(pool, key) {
@@ -417,8 +534,9 @@ proc talk(p, method, body, more) {
 alloc ONCE := ["content-encoding", "content-length", "content-type", "location", "transfer-encoding"]
 
 # Read what comes back for a request: {status, headers, cookies, body,
-# keep}, or false if the connection failed.
-proc read_answer(c, method) {
+# keep}, or false if the connection failed. When `save`, a proc(status,
+# headers), wants that, the body is left to be read, and is there as `rest`.
+proc read_answer(c, method, save) {
     alloc status := 0
     alloc headers := {}
     alloc cookies := []
@@ -472,6 +590,9 @@ proc read_answer(c, method) {
         }
     }
     alloc data := to_bytes([])
+    if save != false and save(status, headers) {
+        return {status: status, headers: headers, cookies: cookies, body: data, keep: false, rest: Rest(c, headers)}
+    }
     if method == "HEAD" or status == 204 or status == 304 {
         data := to_bytes([])
     } elif has_key(headers, "transfer-encoding") and u.contains(u.lower(headers["transfer-encoding"]), "chunked") {
@@ -678,6 +799,8 @@ proc fetch_data(address, p) {
 #   upgrade          "all" when they want everything over HTTPS, "own" for
 #                    links, which are upgraded to the page's own server only
 #   integrity        checksums, of which the answer has to have one
+#   save             proc(status, headers): whether this is to be saved. Then
+#                    the answer has no body, but `rest` to read it from
 proc ask(kind, page) {
     alloc from := page == "" ? false : url.parse(page)
     if from != false and from.scheme == "about" and kind == "page" {
@@ -685,7 +808,7 @@ proc ask(kind, page) {
     }
     return {
         kind: kind, page: from, source: from, method: "GET", body: false, headers: [],
-        may: false, upgrade: "", integrity: "",
+        may: false, save: false, upgrade: "", integrity: "", sandbox: [],
         policy: site.USUAL, mode: kind == "data" ? "cors" : "no-cors",
         credentials: kind == "data" ? "same-origin" : "include", redirect: "follow"
     }
@@ -717,7 +840,7 @@ proc preflight(p, who, method, names, with_cookies, policy, source, far) {
     if from != "" {
         append(more, ["Referer", from])
     }
-    alloc r := talk(p, "OPTIONS", false, more)
+    alloc r := talk(p, "OPTIONS", false, more, false)
     if r.err != "" {
         return r.err
     }
@@ -776,6 +899,7 @@ proc fetch(address, w) {
         }
     }
     alloc far := 0                       # see site.introduction
+    alloc open := false                  # could anybody on the way have changed where it leads?
     alloc hops := 0
     alloc first := false
     loop hops < 21 {
@@ -806,6 +930,7 @@ proc fetch(address, w) {
             return said.status == 0 or csp.is_whole(said.body, w.integrity) ? said : failure(address, NOT_WHOLE)
         }
         cross := cross or not site.same_origin(page, p)
+        open := open or not cookies.safe_way(p)
         far := u.max(far, site.distance(page, p))
         if cross and w.kind == "data" and (w.mode == "same-origin" or (w.mode == "no-cors" and w.redirect != "follow")) {
             return failure(address, "it is on another site")
@@ -847,7 +972,7 @@ proc fetch(address, w) {
                 return failure(address, f"the header {name} is not one")
             }
         }
-        alloc r := talk(p, method, body, more)
+        alloc r := talk(p, method, body, more, w.save)
         if r.err != "" {
             return failure(address, r.err)
         }
@@ -907,6 +1032,9 @@ proc fetch(address, w) {
         if w.kind == "data" and cross and not asking {
             return {status: 0, error: "", headers: {}, body: to_bytes([]), url: "", type: "opaque"}
         }
+        if has_key(r, "rest") {
+            return {status: status, error: "", headers: r.headers, body: r.body, rest: r.rest, open: open, url: address, type: "basic", referrer: from}
+        }
         why := site.misfit(w.kind, r.headers)
         if why != "" {
             return failure(address, why)
@@ -919,7 +1047,7 @@ proc fetch(address, w) {
             return failure(address, NOT_WHOLE)
         }
         return {
-            status: status, error: "", headers: asking ? site.visible(r.headers, with_cookies) : r.headers, body: data, url: address,
+            status: status, error: "", headers: asking ? site.visible(r.headers, with_cookies) : r.headers, body: data, open: open, url: address,
             type: asking ? "cors" : "basic", referrer: from
         }
     }

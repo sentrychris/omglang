@@ -9,9 +9,10 @@
 #
 # It fetches pages over HTTP and HTTPS, reads HTML and CSS, lays the
 # page out, draws it with the system's fonts, shows pictures (PNG,
-# JPEG, GIF, WebP), follows links, goes back and forward, scrolls, and fills
-# in and sends forms. It runs the scripts of pages, in a JavaScript
-# engine of its own (js/), with the page as scripts know it (dom.omg).
+# JPEG, GIF, WebP), follows links, goes back and forward, scrolls, fills in
+# and sends forms, saves files, and keeps bookmarks. It runs the scripts
+# of pages, in a JavaScript engine of its own (js/), with the page as
+# scripts know it (dom.omg). Each window is a browser of its own.
 #
 # Options:
 #
@@ -28,21 +29,29 @@
 #                         may go on at most, in ms (3000)
 #     --dump              load the page, print it as HTML as its scripts
 #                         left it, and leave (alone, or with --screenshot)
+#     --private           remember nothing, and use nothing of earlier runs
+#     --profile DIR       remember things in this folder (profile.omg)
+#     --downloads DIR     save files in this folder (saving.omg)
 #     --verbose           say how long each step took
 #     --collect-always    for testing: free the objects scripts no longer
 #                         reach at every chance, not when enough gathered
 #
 # Keys: Ctrl+L address, Enter go, Alt+Left / Backspace back, Alt+Right
 # forward, F5 / Ctrl+R reload, Escape stop, arrows, Space, PageUp,
-# PageDown, Home and End scroll, Ctrl+Q quit.
+# PageDown, Home and End scroll, Ctrl+N a window, Ctrl+Shift+N a private
+# one, Ctrl+D a bookmark, Ctrl+B all of them, Ctrl+H the history, Ctrl+J
+# saved files, Ctrl+S save the page, Ctrl+Q quit.
 #
 # The parts, each a file next to this one: url (addresses), net and
 # io (fetching), tls with its helpers (HTTPS), inflate (unpacking),
+# site, csp, cookies and https (what pages may do), profile (what is kept
+# on the disk), windows (other windows), saving (files from the web),
 # html and entities (parsing), css (styles), layout (where things
 # go), paint and gfx (drawing), font (letters), image (pictures),
 # dom (the page for scripts: nodes, events, timers, requests) and the
 # folder js (the JavaScript engine: parse, compile, core, lib_*).
 
+import "std/path" as path
 import "util.omg" as u
 import "../lib/utf8.omg" as utf8
 import "../lib/clock.omg" as local
@@ -59,8 +68,12 @@ import "site.omg" as site
 import "csp.omg" as csp
 import "cookies.omg" as cookies
 import "profile.omg" as profile
+import "windows.omg" as windows
+import "saving.omg" as saving
 import "tls.omg" as tls
 import "../draw/image.omg" as image
+import "../apps/files/kinds.omg" as kinds
+import "../apps/files/sys.omg" as sys
 import "dom.omg" as dom
 
 alloc BAR := 42                # the height of the bar at the top
@@ -79,6 +92,7 @@ alloc doc := false
 alloc root := false
 alloc page_url := "about:blank"
 alloc page_policy := site.USUAL   # what it lets others know about its address, see site.referrer
+alloc whole := false          # everything that belongs to it was there, or was given up
 alloc page_from := ""         # what the server heard about where we came from
 alloc base_url := "about:blank"
 alloc title := ""
@@ -113,6 +127,8 @@ alloc focus_value := ""        # what was in the field when it got the keyboard
 alloc JS_HOST := {}
 
 # where the user has been
+alloc shown_at := -1           # the entry of the page on show; `at` is ahead when going back takes a while
+alloc sent_back := none        # what the server gave for a form that was sent with POST: {bytes, type}
 alloc past := []               # each [address, scroll, how to ask for it again (see once_more)]
 alloc at := -1
 
@@ -120,6 +136,8 @@ alloc at := -1
 alloc busy := false
 alloc pending := false         # a page asked for while another was loading
 alloc halt := false
+alloc unstyled := false        # some style sheets were not fetched because of that
+alloc news := ""               # what to say when the next page is here
 alloc status := ""
 alloc hover := false
 alloc cursor := "arrow"
@@ -142,9 +160,29 @@ alloc noted := none            # what that was, see there
 alloc focus := false
 alloc popup := false           # [select node, x, y, w, option nodes, first shown]
 alloc press := false           # what the mouse went down on
+alloc star := none             # is there a bookmark for the page on show? none when there can be none
+alloc star_for := ""           # the page that this is about
+alloc star_seen := 0
 alloc drag := -1               # dragging the scroll bar: where in the thumb it was caught
 alloc mx := 0
 alloc my := 0
+alloc mods := 0                # Shift 1, Ctrl 2, Alt 4: what was held with the last event
+alloc acted := 0               # when the user last did something for which a page may open a window
+alloc told := false            # another window has said what this one is to show
+
+# files that are saved
+alloc to_save := []            # what the page or the user wants to have: see save_link()
+alloc on_page := false         # the mouse button went down there, and not on what is around it
+alloc saving_now := false      # save_link() waits for a server
+alloc old_list := false        # the page with the files is out of date
+alloc strip_was := 0
+alloc had_window := false      # one was opened for what the user did then,
+alloc had_file := false        # and one saved
+alloc was_file := false        # what was loaded last went to the disk, or was refused
+alloc uninvited := 0           # how many the page began to save since the user did something
+alloc flowing := false         # some come in right now
+alloc drawn := 0               # when the window last showed how far they are
+alloc leaving := false         # the window is closed when they are here
 
 proc view_w() {
     return W - SB
@@ -170,7 +208,7 @@ proc ui_text(s, x, y, color) {
 }
 
 proc clamp_scroll() {
-    alloc most := doc_h - view_h()
+    alloc most := doc_h - view_h() + H - strip_top()   # what the strip hides can be reached
     if sy > most {
         sy := most
     }
@@ -241,11 +279,18 @@ proc draw_bar() {
     }
     alloc fy := 7
     alloc fh := BAR - 15
+    if star_for != page_url {
+        look_at_star()
+    }
     gfx.round_rect(fx, fy, fw, fh, 6, 0, 0xFFFFFFFF)
     if addr_focus {
         gfx.round_rect(fx, fy, fw, fh, 6, 2, 0xFF1976D2)
     } else {
         gfx.round_rect(fx, fy, fw, fh, 6, 1, 0xFFCCCCCC)
+    }
+    if star != none {
+        draw_star(fx + fw - 16, fy + fh // 2)
+        fw -= STAR
     }
     alloc tx := fx + 10
     alloc base := fy + (fh - ui.asc - ui.desc) // 2 + ui.asc
@@ -273,6 +318,22 @@ proc draw_bar() {
         gfx.fill(lead, BAR - 3, span, 2, 0xFF1976D2)
     }
     return true
+}
+
+# The star in the address field: a click makes a bookmark, or removes it.
+alloc STAR := 28
+
+proc look_at_star() {
+    star_for := page_url
+    star := profile.may_mark(page_url) ? profile.is_marked(page_url) : none
+}
+
+proc draw_star(x, y) {
+    alloc points := [0, -8, 2, -3, 8, -2, 4, 2, 5, 7, 0, 5, -5, 7, -4, 2, -8, -2, -2, -3]
+    gfx.polygon([(i % 2 == 0 ? x : y) + points[i] for i in 0..length(points)], star ? 0xFFF2A900 : 0xFF9A9CA6)
+    if not star {
+        gfx.polygon([(i % 2 == 0 ? x : y) + points[i] * 0.72 for i in 0..length(points)], 0xFFFFFFFF)
+    }
 }
 
 proc paint_caret() {
@@ -304,10 +365,11 @@ proc draw_status() {
     }
     alloc w := ceil(font.measure(ui, cps, 0, n)) + 16
     alloc h := ui.asc + ui.desc + 8
-    gfx.fill(0, H - h, w, h, 0xFFF0F1F4)
-    gfx.fill(0, H - h, w, 1, 0xFFCCCCCC)
-    gfx.fill(w - 1, H - h, 1, h, 0xFFCCCCCC)
-    gfx.text(ui, cps, 0, n, 8, H - h + 4 + ui.asc, 0xFF50525E)
+    alloc y := strip_top() - h
+    gfx.fill(0, y, w, h, 0xFFF0F1F4)
+    gfx.fill(0, y, w, 1, 0xFFCCCCCC)
+    gfx.fill(w - 1, y, 1, h, 0xFFCCCCCC)
+    gfx.text(ui, cps, 0, n, 8, y + 4 + ui.asc, 0xFF50525E)
     return true
 }
 
@@ -408,6 +470,9 @@ proc redraw() {
         draw_bar()
         draw_status()
     }
+    if win != false {
+        draw_strip()
+    }
     draw_popup()
     draw_found()
     if win != false {
@@ -438,6 +503,13 @@ proc set_addr(text) {
     addr := utf8.cps(text)
     addr_caret := length(addr)
     addr_all := false
+    return true
+}
+# Where the browser is now. It does not take away what the user is typing.
+proc show_addr(text) {
+    if addr_focus == false {
+        set_addr(text)
+    }
     return true
 }
 
@@ -548,7 +620,7 @@ proc hide_nonces(node) {
 proc may_script() { return scripting and not csp.without("allow-scripts") and not csp.without("allow-same-origin") }
 
 # `says` are the page's own rules, as its server sent them (see csp.omg).
-proc show_document(bytes, charset, address, policy, says) {
+proc show_document(bytes, charset, address, policy, says, boxes) {
     alloc d := html.parse(html.to_utf8(bytes, charset))
     styled := false
     js_stale := false
@@ -557,11 +629,14 @@ proc show_document(bytes, charset, address, policy, says) {
     sheet_cache := {}
     js_down := false
     js_over := false
+    acted := 0                       # what the user did was on the page before
+    whole := false
+    unstyled := true
     doc := d
     root := false
     page_url := address
     page_policy := policy
-    csp.begin(url.parse(address))
+    csp.begin(url.parse(address), boxes)
     csp.add(says, false)
     base_url := url.without_frag(address)
     for m in html.find_all(d, "meta", []) {
@@ -617,6 +692,7 @@ alloc sheet_count := 0
 proc ask_for(kind, node) {
     alloc w := net.ask(kind, page_url)
     w.policy := page_policy
+    w.sandbox := csp.boxed(false)
     if kind != "page" or (node != false and node.tag == "form") {
         w.may := proc(to, first) { return csp.may_have(kind == "page" ? "form" : kind, to, node, first) }
     }
@@ -649,6 +725,7 @@ proc once_more(w) {
     again.page := w.page
     again.source := w.page
     again.policy := w.policy
+    again.sandbox := w.sandbox
     return again
 }
 
@@ -762,6 +839,7 @@ proc load_styles() {
         }
     }
     css.set_base(base_url)
+    unstyled := halt
     return true
 }
 
@@ -931,7 +1009,7 @@ proc load_pictures() {
     return true
 }
 
-alloc HOME := "<!DOCTYPE html><title>OMG browser</title><style>body{font-family:sans-serif;max-width:640px;margin:70px auto;color:#222;line-height:1.5}h1{font-size:34px;margin-bottom:0}p.s{color:#666;margin-top:4px}code{background:#f1f3f4;padding:1px 5px;border-radius:4px}li{margin:6px 0}</style><h1>OMG browser</h1><p class=s>A web browser written in OMG.</p><p>Type an address or a search in the bar above and press Enter.</p><ul><li><code>Ctrl+L</code> goes to the address bar<li><code>Alt+Left</code> and <code>Alt+Right</code> go back and forward<li><code>F5</code> loads the page again, <code>Escape</code> stops<li>arrows, <code>Space</code>, <code>PageUp</code>, <code>PageDown</code>, <code>Home</code> and <code>End</code> scroll</ul><p>Places to start: <a href=\"https://example.com/\">example.com</a>, <a href=\"https://en.wikipedia.org/wiki/Web_browser\">Wikipedia on web browsers</a>, <a href=\"https://news.ycombinator.com/\">Hacker News</a>, <a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo</a>.</p><p>JavaScript runs here, in an engine written in OMG like the rest; <code>--no-js</code> turns it off.</p>"
+alloc HOME := "<!DOCTYPE html><title>OMG browser</title><style>body{font-family:sans-serif;max-width:640px;margin:70px auto;color:#222;line-height:1.5}h1{font-size:34px;margin-bottom:0}p.s{color:#666;margin-top:4px}code{background:#f1f3f4;padding:1px 5px;border-radius:4px}li{margin:6px 0}</style><h1>OMG browser</h1><p class=s>A web browser written in OMG.</p><p>Type an address or a search in the bar above and press Enter.</p><ul><li><code>Ctrl+L</code> goes to the address bar<li><code>Alt+Left</code> and <code>Alt+Right</code> go back and forward<li><code>F5</code> loads the page again, <code>Escape</code> stops<li><code>Ctrl+N</code> opens another window, <code>Ctrl+Shift+N</code> a private one, and so does a link that you click with <code>Ctrl</code> held or with the middle button<li><code>Ctrl+D</code> makes a bookmark, <code>Ctrl+B</code> shows them, <code>Ctrl+H</code> the history and <code>Ctrl+J</code> the files that you have saved<li>arrows, <code>Space</code>, <code>PageUp</code>, <code>PageDown</code>, <code>Home</code> and <code>End</code> scroll</ul><p>Places to start: <a href=\"https://example.com/\">example.com</a>, <a href=\"https://en.wikipedia.org/wiki/Web_browser\">Wikipedia on web browsers</a>, <a href=\"https://news.ycombinator.com/\">Hacker News</a>, <a href=\"https://lite.duckduckgo.com/lite/\">DuckDuckGo</a>.</p><p>JavaScript runs here, in an engine written in OMG like the rest; <code>--no-js</code> turns it off.</p>"
 
 proc error_page(address, why) {
     return f"<!DOCTYPE html><title>Problem loading page</title><style>body{{font-family:sans-serif;max-width:560px;margin:90px auto;color:#222;line-height:1.5}}h1{{font-size:24px}}p.a{{color:#666;word-break:break-all}}</style><h1>This page could not be loaded</h1><p>{net.html_escape(why)}.</p><p class=a>{net.html_escape(address)}</p>"
@@ -940,6 +1018,13 @@ proc error_page(address, why) {
 # Once a second: what is new goes to the disk, and what other running
 # browsers have written comes from there.
 proc remember(now) {
+    windows.listen()
+    if now - star_seen > 1000 or now < star_seen {
+        star_seen := now
+        alloc before := star
+        look_at_star()               # another window may have changed it
+        dirty := dirty or star != before
+    }
     if profile.tick(now) {
         dom.forget_storage()
         found := []
@@ -954,7 +1039,7 @@ proc remember(now) {
 alloc OWN_PAGE := "default-src 'none'; style-src 'unsafe-inline'"
 
 proc own_page(head, body) {
-    return f"<!DOCTYPE html><title>{head}</title><style>body{{font-family:sans-serif;max-width:820px;margin:40px auto;padding:0 16px;color:#222;line-height:1.5}}h1{{font-size:26px}}h2{{font-size:15px;color:#666;margin:26px 0 6px}}p.v{{margin:0;padding:3px 0}}span.t{{color:#888}}a{{text-decoration:none}}span.a{{color:#888;word-break:break-all}}a.x{{color:#999}}</style><h1>{head}</h1>{body}"
+    return f"<!DOCTYPE html><title>{head}</title><style>body{{font-family:sans-serif;max-width:820px;margin:40px auto;padding:0 16px;color:#222;line-height:1.5}}h1{{font-size:26px}}h2{{font-size:15px;color:#666;margin:26px 0 6px}}p.v{{margin:0;padding:3px 0}}span.t{{color:#888}}a{{text-decoration:none}}span.a{{color:#888;word-break:break-all}}a.x{{color:#999;margin-left:10px}}</style><h1>{head}</h1>{body}"
 }
 
 alloc MONTHS := ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
@@ -989,7 +1074,7 @@ proc history_page() {
 
 # Asks once more: a click on a link is quickly done.
 proc forget_page() {
-    return own_page("Forget everything", "<p>The browser forgets where you have been, all cookies, and what sites have stored. You will be logged out everywhere.</p><p><a href=about:forget-everything>Forget everything</a></p><p><a href=about:history>Leave it as it is</a></p>")
+    return own_page("Forget everything", "<p>The browser forgets where you have been, all cookies, and what sites have stored. You will be logged out everywhere. Bookmarks stay, and so do files that you have saved.</p><p><a href=about:forget-everything>Forget everything</a></p><p><a href=about:history>Leave it as it is</a></p>")
 }
 
 proc forget(address) {
@@ -1000,6 +1085,159 @@ proc forget(address) {
         }
     } elif u.starts_with(address, "about:forget-page?") {
         profile.forget_visit(bytes_to_string(url.unescape_bytes(address[length("about:forget-page?"):])))
+    }
+}
+
+# A bookmark for the page on show, or none any more.
+proc mark_page() {
+    look_at_star()
+    if star == none {
+        set_status(private ? "This is a private window: nothing is remembered" : "There can be no bookmark for this page")
+        return true
+    }
+    if star {
+        profile.unmark(page_url)
+    } else {
+        profile.mark(page_url, title)
+    }
+    star := not star
+    if profile.save() {
+        set_status(star ? "There is a bookmark for this page now. Ctrl+B shows all." : "The bookmark is gone")
+    } else {
+        set_status(f"This will not last: {profile.trouble()}")
+    }
+    dirty := true
+    return true
+}
+
+proc bookmarks_page() {
+    if profile.keeps() == false {
+        return own_page("Bookmarks", private ? "<p>This is a private window: it does not show them.</p>" : "<p>Nothing is remembered.</p>")
+    }
+    alloc parts := []
+    for each in profile.bookmarks() {
+        alloc where := net.html_escape(each.address)
+        alloc short := length(each.address) > 100 ? net.html_escape(each.address[:100]) + " ..." : where
+        append(parts, f"<p class=v><a href=\"{where}\">{net.html_escape(each.title)}</a> <span class=a>{short}</span> <a class=x href=\"about:bookmark-remove?{net.html_escape(url.escape(each.address, true))}\">remove</a>")
+    }
+    if length(parts) == 0 {
+        append(parts, "<p>None yet. Ctrl+D makes one for the page on show, and so does the star beside its address.</p>")
+    } else {
+        append(parts, "<p style=\"margin-top:30px\"><a href=about:bookmark-export>Save them as a file</a>, which other browsers can read.</p>")
+    }
+    append(parts, "<form action=about:bookmark-import style=\"margin-top:30px\">Take over those of another browser. It can save them as a file (HTML); where is that?<br><input name=file size=60> <button>Take over</button></form>")
+    return own_page("Bookmarks", list_join(parts, ""))
+}
+
+proc about_bookmark(address) {
+    alloc at := u.find(address, "?")
+    alloc does := address[length("about:bookmark-"):at < 0 ? length(address) : at]
+    alloc what := at < 0 ? "" : address[at + 1:]
+    if does == "remove" {
+        profile.unmark(bytes_to_string(url.unescape_bytes(what)))
+    } elif does == "export" {
+        alloc rows := [f"    <DT><A HREF=\"{net.html_escape(each.address)}\" ADD_DATE=\"{each.time // 1000}\">{net.html_escape(each.title)}</A>" for each in profile.bookmarks()]
+        alloc head := "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n"
+        saving.save("bookmarks.html", "about:bookmarks", {}, none, string_bytes(f"{head}{list_join(rows, "\n")}\n</DL><p>\n"))
+    } elif does == "import" and u.starts_with(what, "file=") {
+        import_bookmarks(u.trim(bytes_to_string(url.unescape_bytes(u.replace(what[length("file="):], "+", " ")))))
+    }
+    star_for := ""
+}
+
+# Take over what another browser has saved, or this one: a page with links.
+proc import_bookmarks(file) {
+    alloc count := 0
+    try {
+        alloc h := file_open(sys.typed(file, sys.typed(current_dir, "/", ""), env_get("HOME") ?? env_get("USERPROFILE") ?? ""), "rb")
+        alloc bytes := file_read(h, 50000000)
+        file_close(h)
+        alloc links := html.find_all(html.parse(html.to_utf8(bytes, "utf-8")), "a", [])
+        for a in links[:5000] {
+            alloc where := has_key(a.attrs, "href") ? url.parse(u.trim(a.attrs["href"])) : false
+            if where != false and profile.may_mark(url.to_string(where)) and not profile.is_marked(url.to_string(where)) {
+                profile.mark(url.to_string(where), u.trim(html.text_of(a)))
+                count += 1
+            }
+        }
+        alloc lasts := profile.save() ? "" : f", which will not last: {profile.trouble()}"
+        set_status(f"{count} new bookmarks{length(links) > 5000 ? ", from the first 5000 links of the file" : ""}{lasts}")
+    } except e {
+        set_status(f"This file cannot be read: {file}")
+    }
+}
+
+# The page that a window begins with has the bookmarks as well.
+proc home_page() {
+    alloc all := headless ? [] : profile.bookmarks()
+    if length(all) == 0 {
+        return HOME
+    }
+    alloc rows := [f"<li><a href=\"{net.html_escape(each.address)}\">{net.html_escape(each.title)}</a>" for each in all[:40]]
+    return f"{HOME}<p>Your bookmarks:</p><ul>{list_join(rows, "")}</ul>{length(all) > 40 ? "<p><a href=about:bookmarks>All of them</a></p>" : ""}"
+}
+
+# Files that were saved: those of this window, also when nothing is
+# remembered, and then the others.
+proc downloads_page() {
+    alloc parts := []
+    alloc mine := {}
+    for d in saving.list {
+        mine[d.id] := true
+        if d.state == "runs" or not profile.keeps() {
+            parts := [download_row(d, d.state == "runs" ? [["stop", "Stop"]] : []), *parts]
+        }
+    }
+    if profile.keeps() {
+        for about in profile.downloads() {
+            append(parts, download_row(about, [["remove", "Remove from this list"]]))
+        }
+    }
+    if length(parts) == 0 {
+        append(parts, "<p>None yet.</p>")
+    }
+    alloc where := saving.where() == "" ? "There is no folder for them." : f"They go to {net.html_escape(saving.where())}. <a href=\"about:download-folder\">Open it</a>"
+    return own_page("Downloads", f"<p>{where}</p>{list_join(parts, "")}")
+}
+
+proc download_row(d, more) {
+    alloc there := d.path != "" and file_exists(d.path)
+    alloc links := []
+    if there and saving.can_open(d.path) {
+        append(links, ["open", "Open"])
+    }
+    if there {
+        append(links, ["show", "Show folder"])
+    }
+    alloc said := has_key(d, "progress") ? d.progress() : (d.state == "failed" ? f"Not saved: {d.why}" : (there ? saving.amount(d.size) : "It is not there any more"))
+    alloc list := list_join([f"<a class=x href=\"about:download-{does}?{d.id}\">{label}</a>" for [does, label] in [*links, *more]], " ")
+    return f"<h2>{net.html_escape(d.name)}</h2><p class=v>{net.html_escape(said)} {list}</p><p class=v><span class=a>{net.html_escape(d.address[:150])}</span></p>"
+}
+
+proc about_download(address) {
+    alloc does := u.split(address[length("about:download-"):], "?")
+    if does[0] == "folder" {
+        try {
+            make_dir(saving.where())
+            windows.mind(saving.open(saving.where(), kinds.FOLDER))
+        } except e {
+            set_status(f"There is no folder {saving.where()}: {sys.told(e)}")
+        }
+        return none
+    }
+    alloc id := length(does) > 1 ? does[1] : ""
+    for d in [*saving.list, *profile.downloads()] {
+        if d.id != id {
+            continue
+        }
+        if does[0] == "open" or does[0] == "show" {
+            open_saved(d.path, does[0] == "show")
+        } elif does[0] == "stop" and d.state == "runs" {
+            d.stop()
+        } elif does[0] == "remove" {
+            profile.forget_download(id)
+        }
+        return none
     }
 }
 
@@ -1027,7 +1265,7 @@ proc load(address, w, how, scroll_to) {
     io.restart()
     set_status("Loading " + address)
     if how == 0 {
-        set_addr(address)
+        show_addr(address)
     }
     dirty := true
     tick()
@@ -1036,11 +1274,16 @@ proc load(address, w, how, scroll_to) {
     alloc charset := "utf-8"
     alloc final := address
     alloc refreshes := 0
+    alloc sent := none
+    if w.page == false {
+        uninvited := 0               # what the page before had is not held against this one
+    }
     alloc failed := false
     alloc policy := site.USUAL
     loop true {
         alloc from := ""
         alloc says := ""
+        alloc back := none
         alloc p := url.parse(final)
         if p != false and p.scheme == "about" {
             if p.path == "blank" {
@@ -1048,16 +1291,49 @@ proc load(address, w, how, scroll_to) {
             } elif p.path == "history" {
                 bytes := string_bytes(history_page())
                 says := OWN_PAGE
+            } elif p.path == "bookmarks" {
+                bytes := string_bytes(bookmarks_page())
+                says := OWN_PAGE
+            } elif p.path == "downloads" {
+                bytes := string_bytes(downloads_page())
+                says := OWN_PAGE
             } elif p.path == "forget" {
                 bytes := string_bytes(forget_page())
                 says := OWN_PAGE
             } else {
-                bytes := string_bytes(HOME)
+                bytes := string_bytes(home_page())
             }
         } else {
+            w.save := saving.where() == "" ? false : saving.is_for_disk
             alloc r := net.fetch(final, w)
+            if has_key(r, "rest") or (saving.where() != "" and r.status == 200 and u.starts_with(r.url, "http") and saving.is_binary(r.headers, r.body)) {
+                set_status("")
+                was_file := true
+                keep_file(r, "", w, false)
+                if refreshes > 0 {
+                    news := status
+                    final := page_url    # the page that has led there stays
+                    failed := false
+                    break
+                }
+                busy := false
+                at := shown_at
+                show_addr(page_url)
+                dirty := true
+                return false
+            }
             if r.status == 0 {
+                if r.error == "stopped" and refreshes > 0 {
+                    final := page_url    # the page that has led there stays
+                    failed := false
+                    if pending == false {
+                        halt := false
+                        io.restart()
+                    }
+                    break
+                }
                 if r.error == "stopped" {
+                    at := pending == false ? shown_at : at
                     busy := false
                     set_status("")
                     dirty := true
@@ -1070,6 +1346,7 @@ proc load(address, w, how, scroll_to) {
                 from := r.referrer
                 policy := has_key(r.headers, "referrer-policy") ? site.policy(r.headers["referrer-policy"], site.USUAL) : site.USUAL
                 bytes := r.body
+                back := w.method == "POST" ? {bytes: r.body, type: has_key(r.headers, "content-type") ? r.headers["content-type"] : "text/html"} : none
                 kind := "text/html"
                 charset := ""
                 if has_key(r.headers, "content-type") {
@@ -1089,7 +1366,7 @@ proc load(address, w, how, scroll_to) {
                     bytes := string_bytes(f"<!DOCTYPE html><title>{esc_final}</title><body style=\"margin:0;background:#222;text-align:center\"><img src=\"{esc_final}\" style=\"max-width:100%\">")
                     charset := "utf-8"
                 } elif kind != "text/html" and kind != "application/xhtml+xml" and kind != "" {
-                    if u.starts_with(kind, "text/") or kind == "application/json" or kind == "application/xml" or kind == "application/javascript" {
+                    if saving.is_shown(kind) or u.starts_with(kind, "text/") {
                         alloc text := bytes_to_string(html.to_utf8(bytes, charset))
                         alloc esc_text := u.replace(net.html_escape(text), ">", "&gt;")
                         bytes := string_bytes(f"<!DOCTYPE html><title>{net.html_escape(final)}</title><pre style=\"white-space:pre-wrap;word-break:break-all\">{esc_text}</pre>")
@@ -1102,7 +1379,8 @@ proc load(address, w, how, scroll_to) {
             }
         }
         page_from := from
-        show_document(bytes, charset, final, policy, says)
+        sent := back
+        show_document(bytes, charset, final, policy, says, w.sandbox)
         # a page that only says "go there"
         alloc next := ""
         if refreshes < 5 {
@@ -1138,6 +1416,7 @@ proc load(address, w, how, scroll_to) {
     sy := 0
     if how == 0 {
         # what came after this point in the history is forgotten
+        at := shown_at
         list_truncate(past, at + 1)
         append(past, [final, 0, once_more(w)])
         at := length(past) - 1
@@ -1145,16 +1424,44 @@ proc load(address, w, how, scroll_to) {
         past[at][0] := final
         past[at][2] := once_more(w)
     }
-    set_addr(final)
-    leave_addr()
-    if may_script() and not halt and dom.wants_engine(doc) {
-        js_boot(final)
+    shown_at := at
+    sent_back := sent
+    show_addr(final)
+    complete(false, scroll_to)
+    touched := touched or w.page == false
+    if failed {
+        noted := none
+    } else {
+        note_visit(how != 0, true)
+        profile.save()               # not only with the next second: a login may be in it
+    }
+    busy := false
+    set_status(news)
+    news := ""
+    dirty := true
+    return true
+}
+
+# Run the scripts of the page on show, and fetch its pictures. That is given up
+# when the user or a script goes elsewhere. When nothing comes of that, as
+# when it is a file to be saved, this goes on where it was (`again`).
+proc complete(again, scroll_to) {
+    if again and unstyled {
+        load_styles()
+        styled := false
+    }
+    if js_on {
+        js_scripts()
+    } elif may_script() and not halt and dom.wants_engine(doc) {
+        js_boot(page_url)
     }
     reflow()
-    goto_fragment(final)
-    if scroll_to > 0 {
-        sy := scroll_to
-        clamp_scroll()
+    if not again {
+        goto_fragment(page_url)
+        if scroll_to > 0 {
+            sy := scroll_to
+            clamp_scroll()
+        }
     }
     set_status("")
     tick()
@@ -1167,6 +1474,7 @@ proc load(address, w, how, scroll_to) {
         sy := scroll_to
         clamp_scroll()
     }
+    whole := pending == false
     if js_on and not halt and pending == false {
         in_script += 1
         dom.finish_load()
@@ -1178,17 +1486,6 @@ proc load(address, w, how, scroll_to) {
     }
     js_sx := sx
     js_sy := sy
-    touched := touched or w.page == false
-    if failed {
-        noted := none
-    } else {
-        note_visit(how != 0, true)
-        profile.save()               # not only with the next second: a login may be in it
-    }
-    busy := false
-    set_status("")
-    dirty := true
-    return true
 }
 
 proc goto_fragment(address) {
@@ -1230,9 +1527,14 @@ proc go(address, w, how, scroll_to) {
     if address == "" or refused(address, w) {
         return false
     }
-    if u.starts_with(address, "about:forget-") {
-        forget(address)              # refused() lets only the user do it
-        address := "about:history"
+    # what the browser's own pages do; refused() lets only the user do it
+    for [begins, act, then] in [["about:forget-", forget, "about:history"], ["about:bookmark-", about_bookmark, "about:bookmarks"], ["about:download-", about_download, "about:downloads"]] {
+        if u.starts_with(address, begins) {
+            set_status("")
+            act(address)
+            address := then
+            news := status           # loading the page says other things
+        }
     }
     if busy or in_script > 0 {
         # what is under way lets go first: a download, or the script
@@ -1246,7 +1548,7 @@ proc go(address, w, how, scroll_to) {
     if how == 0 and w.method == "GET" and doc != false and url.without_frag(address) == url.without_frag(page_url) and u.contains(address, "#") {
         same_page(address)
         page_url := address
-        set_addr(address)
+        show_addr(address)
         goto_fragment(address)
         if js_on {
             dom.moved_to(address)
@@ -1257,7 +1559,8 @@ proc go(address, w, how, scroll_to) {
     # back or forward between parts of the page on show
     if how == 1 and w.method == "GET" and doc != false and address != page_url and url.without_frag(address) == url.without_frag(page_url) {
         page_url := address
-        set_addr(address)
+        shown_at := at
+        show_addr(address)
         sy := scroll_to
         clamp_scroll()
         if js_on {
@@ -1266,25 +1569,363 @@ proc go(address, w, how, scroll_to) {
         dirty := true
         return true
     }
-    if at >= 0 and at < length(past) {
-        past[at][1] := sy
+    if shown_at >= 0 and shown_at < length(past) {
+        past[shown_at][1] := sy
     }
     load(address, w, how, scroll_to)
-    loop pending != false and running {
-        alloc p := pending
-        pending := false
-        load(p[0], p[1], p[2], p[3])
+    loop running and (pending != false or (doc != false and not whole)) {
+        if pending != false {
+            alloc p := pending
+            pending := false
+            load(p[0], p[1], p[2], p[3])
+        } else {
+            alloc said := status     # why a file is not saved, for example
+            busy := true
+            halt := false
+            io.restart()
+            complete(true, 0)
+            busy := false
+            set_status(said)
+            dirty := true
+        }
     }
     return true
 }
 
+# --- saving files --------------------------------------------------------------------------
+
+# May what `w` asks for be saved? The user may have anything. A page may save
+# one file without being asked, and then one for each thing that the user does.
+proc may_save(w) {
+    if w.page == false {
+        return true
+    }
+    alloc now := time_ms()
+    if csp.without("allow-downloads") or csp.is_missing("allow-downloads", w.sandbox) {
+        set_status(f"Not saved: {net.NOT_ALLOWED}")
+        return false
+    }
+    if now - acted <= 5000 and now >= acted and not had_file {
+        had_file := true
+        uninvited := 1               # the page has had its one
+        return true
+    }
+    uninvited += 1
+    if uninvited > 1 {
+        set_status("Not saved: the page wants you to have more than one file")
+        return false
+    }
+    return true
+}
+
+# Save what the server has answered. `asked`: may_save() has said yes.
+proc keep_file(r, wish, w, asked) {
+    alloc rest := has_key(r, "rest") ? r.rest : none
+    alloc name := saving.name_for(r.headers, wish, r.url)
+    alloc p := url.parse(r.url)
+    if asked or may_save(w) {
+        if w.page == false or w.page.scheme != "https" or p == false or not r.open {
+            saving.save(name, r.url, r.headers, rest, r.body)
+            dirty := true
+            return true
+        }
+        saving.failed(name, r.url, "the page came over HTTPS, and this would not")
+    }
+    if rest != none {
+        rest.close()
+    }
+    dirty := true
+    return false
+}
+
+# Save what is at an address, and not go there: {address, w, wish}. `w` is as
+# for net.fetch, `wish` the name that the page has for it. With `bytes` and
+# `type` it is here already.
+proc save_link(o) {
+    if has_key(o, "bytes") {
+        return keep_file({url: o.address, headers: {"content-type": o.type}, body: o.bytes, open: false}, o.wish, o.w, true)
+    }
+    saving_now := true
+    busy := true
+    halt := false
+    io.restart()
+    set_status("Loading " + o.address)
+    o.w.save := proc(status, headers) { return status >= 200 and status < 300 and status != 204 and status != 205 }
+    alloc r := net.fetch(o.address, o.w)
+    busy := false
+    saving_now := false
+    set_status("")
+    if has_key(r, "rest") {
+        return keep_file(r, o.wish, o.w, true)
+    }
+    if r.error != "stopped" {
+        saving.failed(saving.name_for({}, o.wish, o.address), o.address, r.status == 0 ? r.error : (r.status < 300 ? "the server sent nothing" : f"the server does not have it ({r.status})"))
+        dirty := true
+    } elif pending != false and running {
+        append(to_save, o)           # the user goes elsewhere: after that
+    }
+    return false
+}
+
+# A link that says "download" is for saving, when it leads to the same origin
+# or to something that the page has made itself. False when it is not.
+proc wants_saving(node) {
+    if not has_key(node.attrs, "download") or saving.where() == "" {
+        return false
+    }
+    alloc o := {address: href_of(node), w: ask_for("page", node), wish: node.attrs["download"]}
+    if u.starts_with(u.trim(node.attrs["href"]), "blob:") {
+        alloc blob := dom.blob_at(u.trim(node.attrs["href"]))
+        if blob == none {
+            return false
+        }
+        o := {**o, address: "", bytes: blob[0], type: blob[1]}
+    } else {
+        alloc p := url.parse(o.address)
+        if p != false and p.scheme == "data" {
+            alloc r := net.fetch_data(o.address, p)
+            if r.status == 0 {
+                set_status(f"Not saved: {r.error}")
+                return true
+            }
+            o := {**o, address: "", bytes: r.body, type: r.headers["content-type"]}
+        } elif p == false or not (p.scheme in ["http", "https"]) or not site.same_origin(o.w.page, p) {
+            return false
+        }
+    }
+    if may_save(o.w) {
+        append(to_save, o)
+    }
+    return true
+}
+
+# Is anything still to come?
+proc is_saving() { return saving_now or length(to_save) > 0 or length(saving.running()) > 0 }
+
+# Go on with what is on its way to the disk.
+proc save_on() {
+    flowing := length(saving.list) > 0 and saving.step()
+    for d in saving.list {
+        if d.state in ["done", "failed"] and not d.noted {
+            d.noted := true
+            if d.state == "failed" and win != false {
+                leaving := false     # the user has to see that
+            }
+            profile.saved(d.id, {name: d.name, path: d.path, address: d.address[:2000], size: d.size, state: d.state, why: d.why})
+            drawn := 0
+        }
+    }
+    if leaving and not is_saving() {
+        leave()
+    }
+    if my < strip_top() {
+        for d in saving.list {
+            if d.state == "done" and not d.put_away and time_ms() - d.heard > 20000 {
+                d.put_away := true
+                dirty := true
+            }
+        }
+    }
+    if flowing and time_ms() - drawn > 100 or drawn == 0 {
+        drawn := time_ms()
+        dirty := true
+        old_list := page_url == "about:downloads"
+    }
+    # their page is made anew, but not under the hands of the user
+    if old_list and busy == false and addr_focus == false and press == false and drag < 0 {
+        old_list := false
+        if page_url == "about:downloads" {
+            go("about:downloads", net.ask("page", ""), 1, sy)
+        }
+    }
+    # when the strip has become lower the page may end higher
+    if strip_was != strip_top() {
+        strip_was := strip_top()
+        clamp_scroll()
+        dirty := true
+    }
+}
+
+# What the window says about them, at its bottom.
+alloc STRIP := 34                    # the height of a row
+
+proc strip() {
+    if page_url == "about:downloads" and not leaving {
+        return []                    # it says the same
+    }
+    alloc rows := [d for d in saving.list if not d.put_away and d.state != "runs"]
+    rows := rows + saving.running()
+    return rows[u.max(0, length(rows) - 3):]
+}
+
+proc strip_top() { return headless ? H : H - STRIP * length(strip()) }
+
+# The buttons of a row, from the right: [[label, x, width, what it does] ...].
+proc strip_buttons(d) {
+    alloc all := [["Close", proc() { d.put_away := true }]]
+    if d.state == "runs" {
+        all := [["Stop", proc() { d.stop() }]]
+    } elif d.state == "done" {
+        append(all, ["Show folder", proc() { open_saved(d.path, true) }])
+        if saving.can_open(d.path) {
+            append(all, ["Open", proc() { open_saved(d.path, false) }])
+        }
+    }
+    alloc out := []
+    alloc x := W - 8
+    for [label, act] in all {
+        alloc wide := ceil(font.measure(ui, utf8.cps(label), 0, length(label))) + 22
+        x -= wide
+        append(out, [label, x, wide, act])
+        x -= 8
+    }
+    return out
+}
+
+proc open_saved(place, in_folder) {
+    alloc started := []
+    if file_exists(place) {
+        started := saving.open(in_folder ? sys.parent(place) : place, in_folder ? kinds.FOLDER : kinds.type_of_file(place))
+        windows.mind(started)
+    }
+    if length(started) == 0 {
+        set_status(file_exists(place) ? f"There is no program here that opens it. It is {place}" : "It is not there any more")
+    }
+    return length(started) > 0
+}
+
+proc draw_strip() {
+    alloc y := strip_top()
+    for d in strip() {
+        alloc warns := leaving and d.state == "runs"
+        gfx.fill(0, y, W, STRIP, warns ? 0xFFFBE9E7 : 0xFFF0F1F4)
+        gfx.fill(0, y, W, 1, 0xFFCCCCCC)
+        alloc base := y + (STRIP - ui.asc - ui.desc) // 2 + ui.asc
+        alloc end := W - 8
+        for [label, x, wide, act] in strip_buttons(d) {
+            alloc here := mx >= x and mx < x + wide and my >= y + 5 and my < y + STRIP - 5
+            gfx.round_rect(x, y + 5, wide, STRIP - 10, 5, 0, here ? 0xFFDCEBFB : 0xFFFFFFFF)
+            gfx.round_rect(x, y + 5, wide, STRIP - 10, 5, 1, 0xFFCCCCCC)
+            ui_text(label, x + 11, base, 0xFF202020)
+            end := x - 12
+        }
+        alloc about := warns ? "The window closes when all of it is here. Close it once more to give it up." : d.progress()
+        alloc cps := utf8.cps(d.name)
+        alloc wide := ceil(font.measure(ui, cps, 0, length(cps)))
+        alloc room := u.max(60, end - 40 - ceil(font.measure(ui, utf8.cps(about), 0, length(about))))
+        gfx.clip(12, y, 12 + room, y + STRIP)
+        ui_text(d.name, 12, base, 0xFF202020)
+        gfx.unclip()
+        gfx.clip(0, y, end, y + STRIP)
+        ui_text(about, 12 + u.min(wide, room) + 14, base, d.state == "failed" or warns ? 0xFFB3261E : 0xFF80828C)
+        gfx.unclip()
+        if d.state == "runs" and d.size > 0 {
+            gfx.fill(0, y + STRIP - 3, W * u.min(d.got, d.size) // d.size, 3, 0xFF1976D2)
+        }
+        y += STRIP
+    }
+}
+
+# Save the page on show, as its server has it.
+proc save_page() {
+    alloc p := url.parse(page_url)
+    if p == false or not (p.scheme in ["http", "https"]) or saving.where() == "" {
+        set_status("There is nothing here that could be saved")
+        return false
+    }
+    # a page is seldom called after its address
+    alloc o := {address: url.without_frag(page_url), w: {**past[at][2], page: false}, wish: u.ends_with(p.path, "/") ? saving.for_title(title) : ""}
+    # what came back for a form is not to be had once more
+    append(to_save, sent_back == none ? o : {**o, **sent_back})
+    return true
+}
+
+# A click on it.
+proc press_strip(x, y) {
+    alloc d := strip()[(y - strip_top()) // STRIP]
+    for [label, from, wide, act] in strip_buttons(d) {
+        if x >= from and x < from + wide {
+            act()
+            break
+        }
+    }
+    dirty := true
+}
+
+# May the window be closed? Not at once when files are under way: it is when
+# they are here, unless the user goes on with something, or closes it again.
+proc may_leave() {
+    if leaving or not is_saving() {
+        return true
+    }
+    leaving := true
+    dirty := true
+    return false
+}
+
+proc leave() {
+    running := false
+    halt := true                     # also when a page is on its way
+    io.stop()
+}
+
 # The page on show has another entry in the history, after the present one.
 # Whoever asked for the page asked for that as well.
+# Open an address in a window of its own. When a page wants that, once for
+# each thing that the user does.
+proc open_window(address, w) {
+    alloc now := time_ms()
+    if headless or refused(address, w) {
+        return false
+    }
+    if w.page != false {
+        if csp.without("allow-popups") or had_window or now - acted > 5000 or now < acted {
+            set_status(f"Not opened: a window for {address}")
+            return false
+        }
+        had_window := true
+    }
+    w.sandbox := w.page == false ? [] : csp.boxed(true)
+    profile.save()                   # the new one looks there for cookies
+    return new_window(address, w, private, profile.keeps() == false)
+}
+
+proc new_window(address, w, hidden, jar) {
+    alloc mark := hidden ? "" : profile.expect()
+    alloc good := windows.open(address, w, ["--size", f"{W}x{H}", *(hidden ? ["--private"] : [])], jar, mark)
+    if good == false {
+        profile.has_come(mark)
+        set_status("No other window can be opened now")
+    }
+    return good
+}
+
+# Does what this link or form leads to belong in a window of its own? There
+# are no frames, so any name stands for another window.
+proc wants_window(node, by) {
+    alloc name := ""
+    if has_key(by.attrs, "formtarget") {
+        name := by.attrs["formtarget"]
+    } elif has_key(node.attrs, "target") {
+        name := node.attrs["target"]
+    } else {
+        for base in html.find_all(doc, "base", []) {
+            if has_key(base.attrs, "target") {
+                name := base.attrs["target"]
+                break
+            }
+        }
+    }
+    return not (u.lower(name) in ["", "_self", "_parent", "_top"])
+}
+
 proc same_page(address) {
+    at := shown_at
     past[at][1] := sy
     list_truncate(past, at + 1)
     append(past, [address, 0, past[at][2]])
     at += 1
+    shown_at := at
     return true
 }
 
@@ -1421,19 +2062,26 @@ proc send_form(form, by) {
         set_status(f"Not sent: {net.NOT_ALLOWED}")
         return false
     }
+    # The page's rules about where forms go hold for redirects as well, and
+    # another window does not know them: then the form stays in this one.
+    alloc send := wants_window(form, by) and not csp.is_said("form") ? open_window : proc(where, w) { return go(where, w, 0, 0) }
     if method == "POST" {
         w.method := "POST"
         w.body := string_bytes(pairs)
         w.headers := [["Content-Type", "application/x-www-form-urlencoded"]]
-        go(action, w, 0, 0)
+        send(action, w)
     } else {
         alloc p := url.parse(action)
         if p == false {
             return false
         }
-        p.query := "?" + pairs
+        if p.scheme in ["http", "https", "file"] {
+            p.query := "?" + pairs
+        } else {
+            p.path := u.split(p.path, "?")[0] + "?" + pairs
+        }
         p.frag := ""
-        go(url.to_string(p), w, 0, 0)
+        send(url.to_string(p), w)
     }
     return true
 }
@@ -1579,8 +2227,10 @@ proc key(name, held) {
     alloc ctrl := (held & 2) != 0
     alloc alt := (held & 4) != 0
     if ctrl and (name == "q" or name == "Q") {
-        running := false
-        io.stop()
+        if may_leave() == false {
+            return true
+        }
+        leave()
         return true
     }
     if ctrl and (name == "l" or name == "L") {
@@ -1589,19 +2239,44 @@ proc key(name, held) {
         dirty := true
         return true
     }
+    if ctrl and (name == "n" or name == "N") {
+        # with Shift one that keeps nothing
+        return new_window("about:home", net.ask("page", ""), (held & 1) != 0, false)
+    }
+    if ctrl and (name == "d" or name == "D") {
+        return mark_page()
+    }
+    if ctrl and (name == "b" or name == "B") {
+        leave_addr()
+        go("about:bookmarks", net.ask("page", ""), 0, 0)
+        return true
+    }
+    if ctrl and (name == "j" or name == "J") {
+        leave_addr()
+        go("about:downloads", net.ask("page", ""), 0, 0)
+        return true
+    }
+    if ctrl and (name == "s" or name == "S") {
+        save_page()
+        return true
+    }
     if ctrl and (name == "h" or name == "H") {
+        leave_addr()
         go("about:history", net.ask("page", ""), 0, 0)
         return true
     }
     if name == "f5" or (ctrl and (name == "r" or name == "R")) {
+        leave_addr()
         reload()
         return true
     }
     if alt and name == "left" {
+        leave_addr()
         go_back()
         return true
     }
     if alt and name == "right" {
+        leave_addr()
         go_forward()
         return true
     }
@@ -1751,7 +2426,7 @@ proc key_default(name, held) {
 
 # What the mouse is over: the link, button or field, or false.
 proc under(x, y) {
-    if y < BAR or x >= W - SB {
+    if y < BAR or x >= W - SB or y >= strip_top() {
         return false
     }
     return paint.hit(x, y - BAR, sx, sy)
@@ -1783,12 +2458,19 @@ proc moved(x, y) {
         return true
     }
     if y < BAR {
-        if x >= 108 {
+        if star != none and x >= W - 10 - STAR and x < W - 10 {
+            set_cursor("hand")
+        } elif x >= 108 {
             set_cursor("text")
         } else {
             set_cursor("arrow")
         }
         set_status("")
+        return true
+    }
+    if y >= strip_top() {
+        dirty := true                # its buttons show where the mouse is
+        set_cursor("arrow")
         return true
     }
     if js_live() {
@@ -1943,6 +2625,9 @@ proc mouse_down(x, y, button) {
     mx := x
     my := y
     blink_at := time_ms()
+    if button == 2 {
+        press := under(x, y)
+    }
     if button != 1 {
         return true
     }
@@ -1992,6 +2677,9 @@ proc mouse_down(x, y, button) {
             } else {
                 reload()
             }
+        } elif star != none and x >= W - 10 - STAR {
+            leave_addr()
+            mark_page()
         } else {
             if addr_focus == false {
                 enter_addr()
@@ -2019,6 +2707,10 @@ proc mouse_down(x, y, button) {
         leave_addr()
         set_addr(page_url)
         dirty := true
+    }
+    if y >= strip_top() {
+        press_strip(x, y)
+        return true
     }
     if x >= W - SB {
         alloc t := thumb()
@@ -2073,6 +2765,10 @@ proc mouse_up(x, y, button) {
         js_down := false
         if jt != false {
             js_event(jt, "mouseup", true, true, mouse_props(x, y, button, 0), "MouseEvent")
+            if pending == false and js_on and button == 2 and js_event(jt, "auxclick", true, true, mouse_props(x, y, button, 0), "MouseEvent") == false {
+                press := false
+                return true
+            }
             if pending == false and js_on and button == 1 and down != false and has_key(down, "nid") and has_key(jt, "nid") and down.nid == jt.nid {
                 if js_event(jt, "click", true, true, mouse_props(x, y, button, 0), "MouseEvent") == false {
                     press := false
@@ -2085,7 +2781,7 @@ proc mouse_up(x, y, button) {
             }
         }
     }
-    if button != 1 or press == false {
+    if (button != 1 and button != 2) or press == false {
         return true
     }
     alloc node := under(x, y)
@@ -2093,6 +2789,11 @@ proc mouse_up(x, y, button) {
     press := false
     if node == false or uid_of(node) != uid_of(was) {
         return true
+    }
+    if button == 2 {
+        # the middle button opens a link in a window of its own
+        alloc link := href_of(node)
+        return link == "" or u.starts_with(link, "javascript:") ? true : open_window(link, ask_for("page", node))
     }
     return activate(node)
 }
@@ -2108,6 +2809,9 @@ proc activate(node) {
         }
         return true
     }
+    if node.tag == "a" and has_key(node.attrs, "href") and wants_saving(node) {
+        return true
+    }
     if node.tag == "input" and js_live() {
         alloc ty := lay.input_type(node)
         if ty == "checkbox" or ty == "radio" {
@@ -2120,7 +2824,12 @@ proc activate(node) {
     if link != "" {
         alloc p := url.parse(link)
         if p != false and (p.scheme == "http" or p.scheme == "https" or p.scheme == "file" or p.scheme == "about" or p.scheme == "data") {
-            go(link, ask_for("page", node), 0, 0)
+            alloc apart := (mods & 3) != 0 and in_script == 0   # with Shift or Ctrl
+            if apart or wants_window(node, node) {
+                open_window(link, ask_for("page", node))
+            } else {
+                go(link, ask_for("page", node), 0, 0)
+            }
         } else {
             set_status("The browser cannot open " + link)
         }
@@ -2192,9 +2901,30 @@ proc resized(w, h) {
     return true
 }
 
+# Is this key for the page, and not one that makes the browser do something?
+proc is_for_page(name, held) { return (held & 6) == 0 and name != "escape" and not (length(name) > 1 and u.starts_with(name, "f")) }
+
 proc handle(ev) {
     alloc kind := ev[0]
+    if kind == "down" or (kind == "key" and not (ev[1] in ["q", "Q"])) {
+        leaving := false
+    }
     touched := touched or kind == "down" or kind == "key"
+    if kind == "down" or kind == "up" or kind == "key" {
+        mods := ev[length(ev) - 1]
+        # what is meant for the browser itself is not for the page
+        if kind == "down" {
+            on_page := ev[1] < W - SB and ev[2] >= BAR and ev[2] < strip_top()
+        }
+        if kind == "key" ? is_for_page(ev[1], ev[2]) and addr_focus == false : on_page {
+            acted := time_ms()
+            if kind != "up" {        # that is a part of the same click
+                had_window := false
+                had_file := false
+                uninvited := 0
+            }
+        }
+    }
     if kind == "move" {
         moved(ev[1], ev[2])
     } elif kind == "wheel" {
@@ -2219,10 +2949,14 @@ proc handle(ev) {
     } elif kind == "resize" {
         resized(ev[1], ev[2])
     } elif kind == "close" {
-        running := false
-        win := false
-        halt := true
-        io.stop()
+        if sys.windows[0] and is_saving() {
+            # there the window is gone already; what is on its way still comes
+            win := false
+            leaving := true
+        } elif may_leave() {
+            win := false
+            leave()
+        }
     }
     return true
 }
@@ -2232,23 +2966,28 @@ proc handle(ev) {
 # waits, which is what keeps the window alive during a download.
 proc tick() {
     if win == false {
+        if leaving {
+            save_on()
+        }
         return true
     }
     alloc ev := window_poll(win)
     alloc n := 0
-    loop ev != false and running and n < 200 {
+    loop ev != false and running {
         js_settle()
         handle(ev)
         n := n + 1
         if win == false {
             return true
         }
-        ev := window_poll(win)
+        # what comes after the last one is for the next time
+        ev := n < 200 ? window_poll(win) : false
     }
     if js_on and busy == false and in_script == 0 and in_after == false {
         js_pump()
     }
     js_settle()
+    save_on()
     alloc now := time_ms()
     remember(now)
     if busy or addr_focus or focus != false {
@@ -2403,9 +3142,14 @@ proc js_settle() {
 proc js_boot(address) {
     set_status("Running the scripts of " + address)
     tick()
-    alloc t0 := time_ms()
     dom.attach(doc, address, base_url, JS_HOST)
     js_on := true
+    js_scripts()
+}
+
+# Those that have not run yet.
+proc js_scripts() {
+    alloc t0 := time_ms()
     in_script += 1
     dom.run_scripts(js_stopped)
     in_script -= 1
@@ -2480,8 +3224,13 @@ proc js_held() {
 
 # From the outermost loop only: go where a script asked to go.
 proc js_idle() {
-    if busy or in_script > 0 {
+    if busy or in_script > 0 or running == false {
         return false
+    }
+    if length(to_save) > 0 {
+        alloc first := to_save[0]
+        to_save := to_save[1:]
+        save_link(first)
     }
     if js_hist != 0 {
         alloc d := js_hist
@@ -2511,6 +3260,7 @@ proc js_step(step) {
     alloc ok := dom.history_step(step, past[at][0])
     in_script -= 1
     if ok {
+        shown_at := at
         now_at(past[at][0])
         js_after()
         dirty := true
@@ -2520,7 +3270,7 @@ proc js_step(step) {
 
 # The element at a place in the window, for an event.
 proc js_target(x, y) {
-    if root == false or y < BAR or x >= W - SB {
+    if root == false or y < BAR or x >= W - SB or y >= strip_top() {
         return false
     }
     alloc node := paint.node_at(root, x + sx, y - BAR + sy)
@@ -2542,7 +3292,8 @@ proc mouse_props(x, y, button, held) {
     }
     return {clientX: x * 1.0, clientY: (y - BAR) * 1.0, pageX: (x + sx) * 1.0, pageY: (y - BAR + sy) * 1.0,
             screenX: x * 1.0, screenY: y * 1.0, offsetX: 0.0, offsetY: 0.0, button: b, buttons: held * 1.0,
-            detail: 1.0, which: b + 1.0}
+            detail: 1.0, which: b + 1.0,
+            shiftKey: (mods & 1) != 0, ctrlKey: (mods & 2) != 0, altKey: (mods & 4) != 0}
 }
 
 alloc KEYS := {enter: ["Enter", "Enter", 13], escape: ["Escape", "Escape", 27], space: [" ", "Space", 32],
@@ -2693,7 +3444,7 @@ proc now_at(address) {
         base_url := url.without_frag(address)
     }
     page_url := address
-    set_addr(address)
+    show_addr(address)
     return true
 }
 
@@ -2791,6 +3542,26 @@ proc js_focus(node) {
     return true
 }
 
+# window.open(). A page can close only a window that was opened for it.
+proc js_open(where, silent) {
+    alloc w := ask_for("page", false)
+    if silent {
+        w.policy := "no-referrer"
+    }
+    open_window(where, w)
+}
+
+proc js_close() {
+    if told and length(past) < 2 {
+        if is_saving() {
+            leaving := true          # only the user can give files up
+            dirty := true
+        } else {
+            leave()
+        }
+    }
+}
+
 proc js_activate(node) {
     if node.t != 1 {
         return false
@@ -2840,7 +3611,7 @@ proc js_picture(node) {
 proc js_storage(origin, make) { return profile.storage(origin, make) }
 
 proc js_host() {
-    return {fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
+    return {open: js_open, close: js_close, fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
             history: js_history, history_length: js_history_length, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, title: js_set_title, cookie_get: js_cookie_get,
             cookie_set: js_cookie_set, storage: js_storage, log: js_log, alert: js_alert, focus: js_focus,
@@ -2850,13 +3621,15 @@ proc js_host() {
 # --- start --------------------------------------------------------------------------------------
 
 proc main() {
-    alloc start := "about:home"
+    alloc start := "about:home"      # where to go first, and for whom (see net.ask)
     alloc shot := ""
     alloc shot_scroll := 0
     alloc page_only := false
     alloc dump := false
     alloc patience := 3000
     alloc folder := ""
+    alloc into := ""
+    alloc w := net.ask("page", "")
     alloc i := 1
     loop i < length(args) {
         alloc a := args[i]
@@ -2875,18 +3648,29 @@ proc main() {
             i += 1
         } elif a == "--verbose" {
             verbose := true
+            windows.pass_on([a])
         } elif a == "--collect-always" {
             # for testing: free what scripts no longer reach at every chance
             dom.collect_always()
         } elif a == "--no-js" {
             scripting := false
+            windows.pass_on([a])
         } elif a == "--console" {
             console_out := true
+            windows.pass_on([a])
         } elif a == "--private" {
             private := true
         } elif a == "--profile" and i + 1 < length(args) {
             folder := args[i + 1]
+            windows.pass_on(args[i:i + 2])
             i += 1
+        } elif a == "--downloads" and i + 1 < length(args) {
+            into := path.normalize(path.is_abs(args[i + 1]) ? args[i + 1] : f"{current_dir}/{args[i + 1]}")
+            windows.pass_on(["--downloads", into])
+            i += 1
+        } elif a == "--told" {
+            # from another window, see windows.omg
+            told := true
         } elif a == "--dump" {
             dump := true
         } elif a == "--wait" and i + 1 < length(args) {
@@ -2896,6 +3680,7 @@ proc main() {
             page_only := true
         } elif a == "--proxy" and i + 1 < length(args) {
             alloc hp := args[i + 1]
+            windows.pass_on(args[i:i + 2])
             if u.contains(hp, "://") {
                 hp := hp[u.find(hp, "://") + 3:]
             }
@@ -2911,6 +3696,7 @@ proc main() {
             if not tls.add_ca_file(args[i + 1]) {
                 emit f"browser: cannot read certificates from {args[i + 1]}"
             }
+            windows.pass_on(args[i:i + 2])
             i += 1
         } elif u.starts_with(a, "--") {
             emit f"browser: unknown option {a}"
@@ -2936,6 +3722,13 @@ proc main() {
             emit f"browser: nothing will be remembered: {profile.trouble()}"
         }
     }
+    if told {
+        alloc by := windows.told(w)
+        start := by[0]
+        profile.has_come(by[1])
+        touched := true              # it was the user who wanted this window
+    }
+    saving.set_folder(into != "" or shot != "" or dump ? into : saving.usual())
     JS_HOST := js_host()
     css.set_may_count(proc(text, node) { return csp.may_run("attribute", text, node) })
     if shot != "" or dump {
@@ -2945,13 +3738,17 @@ proc main() {
             SB := 0
         }
         gfx.resize(W, H)
-        go(start, net.ask("page", ""), 0, 0)
+        go(start, w, 0, 0)
+        if doc == false {
+            go("about:blank", net.ask("page", ""), 0, 0)   # it was a file
+        }
         # let the page's scripts have their say: timers, requests
         alloc until := time_ms() + patience
         alloc latest := until + patience
         loop js_on or pending != false {
             js_pump()
             js_idle()
+            save_on()
             remember(time_ms())
             if js_on == false {
                 continue
@@ -2974,6 +3771,15 @@ proc main() {
                 }
             }
         }
+        loop length(saving.running()) > 0 {
+            save_on()
+            sleep_ms(flowing ? 0 : 5)
+        }
+        for d in saving.list {
+            if d.state == "failed" {
+                emit f"browser: {d.name} is not saved: {d.why}"
+            }
+        }
         js_settle()
         if dump {
             emit html.outer_html(doc)
@@ -2985,29 +3791,41 @@ proc main() {
             gfx.save_png(shot)
         }
         net.close_all()
-        profile.end()
+        end_profile()
         return 0
     }
     gfx.resize(W, H)
     win := window_open("OMG browser", W, H)
     io.set_idle(tick)
     redraw()
-    go(start, net.ask("page", ""), 0, 0)
+    go(start, w, 0, 0)
+    if doc == false and running {
+        news := status
+        go(was_file ? "about:downloads" : "about:blank", net.ask("page", ""), 0, 0)
+        if not was_file and page_url == "about:blank" {
+            show_addr(start)         # the user has stopped it, and may want it again
+        }
+    }
     loop running {
         tick()
         js_idle()
-        if running and dirty == false {
+        if running and (dirty == false or win == false) and flowing == false {
             sleep_ms(8)
         }
     }
+    saving.end()
     if win != false {
         window_close(win)
     }
     net.close_all()
+    end_profile()
+    return 0
+}
+
+proc end_profile() {
     if profile.end() == false {
         emit f"browser: not everything will be remembered: {profile.trouble()}"
     }
-    return 0
 }
 
 exit(main())

@@ -69,9 +69,8 @@ wait $br_pid
 assert_eq "to forget everything ends the logins in other running browsers too" "ends=1; stays=1
 nothing 0" "$(cat "$BR_W/waits.txt")"
 
-# A server replaces a lasting login with one that ends with the browser. The
-# other browser is not logged out by that, and the next run is not logged in.
-# Its page changes its title all the time, and is forgotten meanwhile.
+# A server replaces a lasting login with one that ends with the browser. All
+# open windows have that, and the next run is not logged in. The page of one changes its title all the time, and is forgotten meanwhile.
 br_lives 3500 "$(br_site one.test $'\nSet-Cookie: id=old; Max-Age=100' 'let n = 0; setInterval(() => { document.title = "Title " + n++ }, 50)
 setTimeout(() => console.log(document.cookie), 3300)')" > "$BR_W/waits.txt" &
 br_pid=$!
@@ -81,8 +80,8 @@ br_known() { "$BR_W/browser" --dump --profile "$BR_W/two" "$1" 2>&1 | tr -d '\r'
 br_seen=$(br_known about:history | sed 's/<p /\n&/g' | sed -n 's/.*>Title.*href="\(about:forget-page[^"]*\)".*/\1/p')
 br_known "$br_seen" >/dev/null
 wait $br_pid
-assert_eq "a login that does not last leaves that of another running browser alone" "id=new
-id=old
+assert_eq "a login that does not last is there for all windows, until the last one is closed" "id=new
+id=new
 " "$(cat "$BR_W/new.txt" "$BR_W/waits.txt")
 $(br_lives 0 "$(br_site one.test "" 'console.log(document.cookie)')")"
 assert_eq "a page that was forgotten does not come back with a new title" "about:forget-page 0" \
@@ -109,16 +108,21 @@ $(br_lives 0 "$(br_site one.test "" 'console.log(JSON.stringify(localStorage))')
 if [ -z "$OMG_WINDOWS" ]; then
     # stopped by force in the middle of a page
     "$BR_W/browser" --dump --wait 20000 --proxy 127.0.0.1:$BR_PORT --profile "$BR_KEPT" \
-        "$(br_site three.test $'\nSet-Cookie: sudden=1; Max-Age=100' 'localStorage.x = "kept"; setInterval(() => {}, 100)')" >/dev/null 2>&1 &
+        "$(br_site three.test $'\nSet-Cookie: sudden=1; Max-Age=100\nSet-Cookie: brief=1' 'localStorage.x = "kept"; setInterval(() => {}, 100)')" >/dev/null 2>&1 &
     br_pid=$!
     for _ in $(seq 100); do
-        grep -q sudden "$BR_KEPT"/cookies.* && grep -rq kept "$BR_KEPT/storage" && break
+        grep -q brief "$BR_KEPT"/cookies.* && grep -rq kept "$BR_KEPT/storage" && break
         sleep 0.1
     done
     kill -9 $br_pid
     wait $br_pid 2>/dev/null
-    assert_eq "what a browser knew that was stopped by force" 'sudden=1 | {"x":"kept"} | {}' \
-        "$(br_again "$(br_site three.test "" "$BR_KNOWN")")"
+    # who starts it again at once goes on, also with what ends with the browser
+    br_then3=$(br_site three.test "" "$BR_KNOWN")
+    assert_eq "what a browser knew that was stopped by force" 'sudden=1; brief=1 | {"x":"kept"} | {}
+sudden=1; brief=1 | {"x":"kept"} | {}' "$(br_again "$br_then3")
+$(br_again "$br_then3")"
+    br silent "$BR_KEPT/"
+    assert_eq "... and later, when it does not count as open any more" 'sudden=1 | {"x":"kept"} | {}' "$(br_again "$br_then3")"
 fi
 
 # 5 MiB for each origin, names and values together
