@@ -204,7 +204,7 @@ assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks usignals uusers uscreen ukmsg; do
+for osb_p in uproc ulocal ulinux ulinks usignals uusers uscreen ukmsg usound; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
@@ -223,7 +223,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((22 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((23 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -1507,6 +1507,24 @@ osb_heard=$(printf '%s\n' "$osb_tones" | sed -n 's/^notes://p' | awk '
     { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= (want[n] / 40) ^ 2) n++ }
     END { print n - 1 }')
 assert_eq "and the program's melody, six notes in their order" "6" "$osb_heard"
+
+# The same card as a file, for programs.
+osb_start dsp "$OSB_W/spawn.img" -snapshot "${osb_hda[@]}" "${osb_full[@]}" \
+    -device hda-output,audiodev=snd0 -audiodev "wav,id=snd0,path=$OSB_W/dsp.wav,out.frequency=48000"
+osb_wait '^\[OMG-OS\] Desktop ready'
+sleep 1.2
+osb_type "usound"
+osb_wait '^\[TERM\] sound done$'
+sleep 0.5                                       # the last note
+osb_stop
+osb_log="$OSB_W/dsp.log"
+assert_eq "/dev/dsp answers as it should" "$(cat tests/fixtures/os/usound.expected)" \
+    "$(osb_shown usound | sed '/^usound (pid/d')"
+osb_heard=$("$OMG_NATIVE" tests/os/tones.omg "$OSB_W/dsp.wav" 2>&1 | sed -n 's/^notes://p' | awk '
+    BEGIN { split("523 659 784 1047 784 1047", want); n = 1 }
+    { for (i = 1; i <= NF; i++) if (n <= 6 && ($i - want[n]) ^ 2 <= (want[n] / 40) ^ 2) n++ }
+    END { print n - 1 }')
+assert_eq "a note in each of four formats is heard, and two of a program and its child" "6" "$osb_heard"
 
 (osb_try hda-second "sound: the second of two cards, on an odd address" "$osb_img" "${osb_full[@]}" \
     "${osb_hda[@]}" -device ich9-intel-hda,id=h2 -device hda-micro,bus=h2.0,cad=7,audiodev=snd0 \

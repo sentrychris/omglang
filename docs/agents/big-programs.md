@@ -211,7 +211,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`, `timing.omg`,
 `tcp_loss.omg`, `dns.omg`,
 `net_test.omg`, `dhcp.omg`, `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
-`handlers.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`, `screen.omg`,
+`handlers.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`, `screen.omg`, `sound.omg`,
 `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`, `syscall.omg`,
 `syssock.omg`, `linux.omg`,
 `main.omg`) via
