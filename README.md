@@ -1390,7 +1390,8 @@ Some interesting starting points:
   server, a shell with a bar, a launcher and messages, a sound server. It
   also runs in a window on Linux. The [applications](tools/apps/README.md)
   are an editor, a terminal, a file manager, a system monitor, a picture
-  viewer, a calculator and the settings. See
+  viewer, a calculator, one that shows what takes room on a disk, and the
+  settings. See
   [`tools/desktop/README.md`](tools/desktop/README.md).
 - [`tools/doom/`](tools/doom/): **OMG-DOOM: Neon Citadel** — a pure-OMG
   3D textured raycaster FPS engine with OOP enemies, multi-floor levels,
