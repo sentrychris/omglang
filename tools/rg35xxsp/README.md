@@ -1,3 +1,75 @@
+# OMG OS on the Anbernic RG35XXSP
+
+There are two ways to run it:
+
+- **A card that starts the handheld by itself** ([below](#a-card-that-starts-the-handheld-by-itself)).
+  Nothing of Anbernic's system is used. This is the first step towards OMG OS
+  with its own kernel on this machine.
+- **An app inside Anbernic's own system** ([further below](#omg-os-sp--native-omg-handheld-os-for-anbernic-rg35xxsp)),
+  which draws and plays through SDL2.
+
+Both are the same program, `omgos_sp.omg`: the list of games and the
+emulators of `tools/gb`.
+
+## A card that starts the handheld by itself
+
+**State:** built, and tried only in QEMU with a model of the handheld
+(`card/qemu`). Nobody has started it on a real RG35XXSP yet, and no speed has
+been measured there.
+
+What is on it, in the order in which it runs:
+
+| Part | Where | What it does |
+| ---- | ----- | ------------ |
+| U-Boot with Trusted Firmware | before the first partition | finds out which kind of memory chips the handheld has, reads the rest |
+| `omgos/start.scr` | from `card/start.cmd` | chooses the device tree for the screen and starts the kernel |
+| `omgos/kernel`, `omgos/screen-a.dtb`, `screen-b.dtb` | Linux 7.3.5 with the patches of ROCKNIX for this chip | drivers, nothing else |
+| `omgos/system` | `omgos_sp.omg` with `omg_bare_hal.h` and `omg_bare_first.h` | the first and only program: screen, buttons and sound straight from the kernel |
+
+The handheld was sold with two kinds of screens that look the same from
+outside. At the first start the program asks "Can you read this?"; if nobody
+holds L1 and R1 within 45 seconds, it starts again with the other kind. The
+answer is kept in `omgos/screen.txt`.
+
+Each start leaves three files in `omgos/logs`: what the program did and how
+long frames took, the kernel's messages, and the state of the hardware
+(registers, clocks, voltages), which is what OMG OS's own kernel needs to know.
+
+Build it on Linux (packages: see the beginning of the script):
+
+```sh
+tools/rg35xxsp/card/build.sh /tmp/card            # from the sources of everything
+tools/rg35xxsp/card/build.sh /tmp/card program    # only our program, and the image again
+```
+
+`first-card.zip` in that directory is for Windows. `write-card.ps1` in it
+writes only to **one certain card**: size, name and partition are written in the
+script, and it stops when anything is different, when there are games on the
+card or when there are two such cards. For another card, look at it with
+`Get-Disk` and `Get-Partition`, change these three lines and set `CARD_BYTES`.
+
+### OMG OS's own kernel on this processor
+
+The kernel in `tools/os/kernel` is written in [raw mode](../../docs/12-raw-mode.md),
+which only has a machine code back end for x86-64. `raw-c.omg` is another way
+to build raw mode: it writes C, and a C compiler makes code for 64-bit ARM of
+it. `raw-to-c.omg` is the program for it, `raw_rt.h` has the intrinsics, and
+`tests/run.sh raw-c` runs the programs of `tests/raw` through it on both
+processors. The kernel itself does not run here yet.
+
+| File in `card/` | What it is |
+| --------------- | ---------- |
+| `build.sh`, `card.omg` | make the image; the second one makes the partition table and the kernel's first files |
+| `linux-7.3.5.defconfig`, `u-boot-2026.01.defconfig` | the settings |
+| `omg-rg35xxsp-{a,b}.dts` | the handheld for the kernel, one for each screen |
+| `linux-sun6i-dma-race.patch` | repairs a crash of the kernel when sound stops |
+| `u-boot-both-memories.patch` | one loader for LPDDR4 and LPDDR3 |
+| `files/` | what a person finds on the card |
+| `windows/` | writing the card |
+| `qemu/` | `-M rg35xxsp` for QEMU 10.2.0: the parts of the H700 that all of this uses |
+
+---
+
 # OMG-OS SP — Native OMG Handheld OS for Anbernic RG35XXSP
 
 **OMG-OS SP** runs the pure-OMG Game Boy (`DMG`), Game Boy Color (`GBC`), and Game Boy Advance (`GBA`) emulator suite (`tools/gb/`) natively on the **Anbernic RG35XXSP** (Allwinner H700 ARM64 Linux) via a custom zero-overhead **SDL2 Hardware Abstraction Layer** (`omg_sdl_hal.h`).
