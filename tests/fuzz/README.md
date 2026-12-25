@@ -138,11 +138,10 @@ bin/omg tests/fuzz/mistakes.omg bin/omg /tmp/fuzz /tmp/mistakes
 Do that after a change to `generate.omg`, and add a mistake for each new
 thing that it writes. On 2026-12-25 it reported 6 of the first 19 that were
 tried; the mazes and the names that hide each other came from that. Now it
-reports all 24 in the file, 21 of them within 75 seconds each. The other
-three (`aliases-leak-in`, `aliases-not-back`, `check-either`) are chance: with
-four other seeds it found the first two with three of them in 50 seconds, the
-last with all four in 90. One that is missed deserves another seed before
-it is called missed.
+reports all 42 in the file, most of them within 75 seconds; the slowest
+needed three minutes. Some are chance (`aliases-leak-in`,
+`aliases-not-back`, `check-either`, `kinds-row`, `kinds-word`): one that is
+missed deserves another seed before it is called missed.
 
 ## What it does not cover
 
