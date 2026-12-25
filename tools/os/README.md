@@ -464,6 +464,7 @@ Programs can read `/proc/net/status`, which has a word and its value on each lin
 | `from` | `dhcp`, `file` or `program` |
 | `state` | `none` (no link), `asking` (by DHCP), `checking` (whether somebody has it), `taken` (the one in the file is), `ok` |
 | `address`, `gateway`, `dns`, `lease` | What is in use, and for how many more seconds DHCP granted it. A line is missing when there is no such thing |
+| `time` | A time server that DHCP named. There can be up to four |
 | `address6`, `gateway6`, `dns6` | The same for IPv6. There can be several `address6`, the one for this network only last, and several `dns6`. After an address stands `checking` or `taken` when it is not in use for that reason |
 | `ipv6` | `off`: `/etc/network` has switched it off |
 | `rival` | The Ethernet address of another machine with our address, seen in the last ten minutes |
