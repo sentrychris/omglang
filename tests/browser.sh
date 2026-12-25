@@ -284,6 +284,12 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "backgrounds, borders, shadows and filters look as in Chromium" "84 parts, 0 differ" \
         "$(br alike "$BR_W/behind.png" tests/browser/shown/behind.png 133 103 1.5)"
 
+    # and boxes that scroll, after a script has scrolled them
+    "$BR_W/browser" tests/browser/shown/rolled.html --page-only --size 800x721 \
+        --screenshot "$BR_W/rolled.png" >/dev/null 2>&1
+    assert_eq "boxes that scroll, stick and stay look as in Chromium" "49 parts, 0 differ" \
+        "$(br alike "$BR_W/rolled.png" tests/browser/shown/rolled.png 133 103 1.5)"
+
     # and things that are larger than any screen, of which a part is seen
     "$BR_W/browser" tests/browser/shown/large.html --page-only --size 800x412 \
         --screenshot "$BR_W/large.png" >/dev/null 2>&1
@@ -437,6 +443,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-places.txt)" "$(br_page tests/browser/pages/js/places.html)"
     assert_eq "where boxes go on 829 small pages, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-layout.txt)" "$(br_page tests/browser/pages/js/layout.html)"
+    assert_eq "100 pages with boxes that scroll, stick and stay, scrolled by scripts, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-rolls.txt)" "$(br_page --page-only --size 500x400 tests/browser/pages/js/rolls.html)"
+    assert_eq "scripts, a focus and an address scroll boxes as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-reach.txt)" "$(br_page --page-only --size 900x700 tests/browser/pages/js/reach.html)"
+    assert_eq "spans with blocks in them, words above others, texts cut off with three dots, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-spans.txt)" "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 900x700 tests/browser/pages/js/spans.html)"
     # (with the fonts of this repository, so that each letter is as wide as in the answers)
     assert_eq "where 426 lines and columns of words end, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-lines.txt)" "$(OMG_FONTS=tools/draw/fonts br_page tests/browser/pages/js/lines.html)"

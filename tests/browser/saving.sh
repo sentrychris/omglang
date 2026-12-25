@@ -153,6 +153,13 @@ Shift takes all from the line that was chosen last
 a mouse that is let go elsewhere has not clicked
 a list begins with what is chosen in sight
 what stays where it is does so behind glass" "$(br_at_window choosing start)"
+    assert_eq "boxes that scroll go with the wheel, keys and their bars, as the page hears" "the box inside first, then the one around it, then the page
+a box that keeps it to itself
+a page may keep the wheel for itself
+with Shift it goes across
+not a box that hides what is too long
+keys go to what was clicked last, and out from there
+the thumb of a bar goes with the mouse, and beside it a click goes on by a page" "$(br_at_window rolling start)"
     printf '#!/bin/sh\nexec "%s/browser" "$@"\n' "$BR_W" > "$BR_W/direct"
     chmod +x "$BR_W/direct"
     assert_eq "files are saved while the page goes on" "a page may save one file, and goes on where it was

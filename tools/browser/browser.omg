@@ -77,6 +77,7 @@ import "../apps/files/kinds.omg" as kinds
 import "../apps/files/sys.omg" as sys
 import "dom.omg" as dom
 import "menus.omg" as menus
+import "rolls.omg" as rolls
 
 alloc BAR := 42                # the height of the bar at the top
 alloc SB := 12                 # the width of the scroll bar
@@ -124,6 +125,7 @@ alloc js_down := false         # the element the mouse went down on
 alloc js_over := false         # the element the mouse is over
 alloc js_moved := 0            # when the page was last told the mouse moved
 alloc js_hist := 0             # history.back() and its like: steps to take
+alloc rolling := {}            # the elements that have scrolled since it was told, by their numbers; "page" for that
 alloc js_sx := 0               # the scroll the page was last told about
 alloc js_sy := 0
 alloc focus_value := ""        # what was in the field when it got the keyboard
@@ -170,6 +172,8 @@ alloc held := false            # the mouse is down on a slider or a list: [node,
 alloc drag := -1               # dragging the scroll bar: where in the thumb it was caught
 alloc mx := 0
 alloc my := 0
+alloc dragged := false         # the thumb of a box that scrolls: {node, i, spot, was}, see press_bar()
+alloc last_in := false         # the element that was clicked last: keys scroll what is around it
 alloc mods := 0                # Shift 1, Ctrl 2, Alt 4: what was held with the last event
 alloc acted := 0               # when the user last did something for which a page may open a window
 alloc told := false            # another window has said what this one is to show
@@ -226,14 +230,38 @@ proc clamp_scroll() {
     if sx < 0 {
         sx := 0
     }
+    paint.set_window(sx, sy, view_w(), view_h())
+    return true
+}
+
+# May the user scroll the page across (0) or down (1)? What <html> says of
+# `overflow` is for the window, or else what <body> says.
+proc page_free(i) {
+    alloc name := i == 0 ? "overflow-x" : "overflow-y"
+    if doc == false {
+        return true
+    }
+    for html in doc.kids {
+        if html.t != 1 or not has_key(html, "style") {
+            continue
+        }
+        if css.get(html.style, "overflow-x") != "visible" or css.get(html.style, "overflow-y") != "visible" {
+            return not (css.get(html.style, name) in ["hidden", "clip"])
+        }
+        for body in html.kids {
+            if body.t == 1 and body.tag == "body" and has_key(body, "style") {
+                return not (css.get(body.style, name) in ["hidden", "clip"])
+            }
+        }
+    }
     return true
 }
 
 # [top, height] of the thumb of the scroll bar, or false when the
-# page fits.
+# page fits, or is not to be scrolled.
 proc thumb() {
     alloc vh := view_h()
-    if doc_h <= vh {
+    if doc_h <= vh or not page_free(1) {
         return false
     }
     alloc th := vh * vh // doc_h
@@ -673,7 +701,10 @@ proc show_document(bytes, charset, address, policy, says, boxes) {
     dom.leave()
     sheet_cache := {}
     js_down := false
+    rolling := {}
     held := false
+    dragged := false
+    last_in := false
     js_over := false
     acted := 0                       # what the user did was on the page before
     whole := false
@@ -1565,13 +1596,132 @@ proc goto_fragment(address) {
         return false
     }
     alloc name := bytes_to_string(url.unescape_bytes(address[hash + 1:]))
-    alloc y := paint.anchor_y(root, name, root.y)
-    if y == false {
-        return false
+    alloc node := anchor(doc, name)
+    if node != false {
+        return show(node, "nearest", "start")
     }
-    sy := floor(y)
+    if u.lower(name) == "top" {
+        sy := 0
+        clamp_scroll()
+        dirty := true
+        return true
+    }
+    return false
+}
+
+# The element with this id, or the <a> with this name; false for none.
+proc anchor(node, name) {
+    for k in node.kids {
+        if k.t != 1 {
+            continue
+        }
+        if has_key(k.attrs, "id") and k.attrs["id"] == name or k.tag == "a" and has_key(k.attrs, "name") and k.attrs["name"] == name {
+            return k
+        }
+        alloc found := anchor(k, name)
+        if found != false {
+            return found
+        }
+    }
+    return false
+}
+
+# An element and those around it, up to the root.
+proc line_of(node) {
+    alloc out := []
+    if js_on and has_key(node, "nid") {
+        loop node != false and node.t != 9 {
+            if node.t == 1 {
+                append(out, node)
+            }
+            node := dom.parent_of(node)
+        }
+        return out
+    }
+    line_to(doc, uid_of(node), out)
+    return out
+}
+
+# The same for a page without scripts, whose nodes know nothing of what is
+# around them.
+proc line_to(node, uid, out) {
+    for k in node.kids {
+        if has_key(k, "uid") and k.uid == uid or k.t == 1 and line_to(k, uid, out) {
+            if k.t == 1 {
+                append(out, k)
+            }
+            return true
+        }
+    }
+    return false
+}
+
+# A script scrolls the page.
+proc scroll_to(x, y) {
+    sx := x
+    sy := y
     clamp_scroll()
     dirty := true
+    if js_on {
+        rolling["page"] := false
+    }
+    return true
+}
+
+# Scroll all that is around an element, so that it shows: across and down each
+# "start", "center", "end", "nearest", which moves nothing that shows already,
+# or "needed": to the middle if nothing of it shows.
+proc show(node, across, down) {
+    alloc at := js_rect(node)
+    if at == false {
+        return false
+    }
+    alloc how := [across, down]
+    # (what has no size has one pixel)
+    alloc r := [at[0], at[1], at[2] == 0 ? 1 : at[2], at[3] == 0 ? 1 : at[3]]
+    for up in rolls.around(line_of(node)) {
+        alloc page := up == false
+        alloc box := [sx, sy, view_w(), view_h() - H + strip_top()]
+        alloc now := [sx, sy]
+        alloc grown := [1.0, 1.0]  # by transform
+        if not page {
+            alloc b := js_rect(up)
+            if b == false {
+                continue
+            }
+            grown := [b[6] > 0 ? b[2] / b[6] : 1.0, b[7] > 0 ? b[3] / b[7] : 1.0]
+            alloc edge := [css.get(up.style, f"border-{side}-width") for side in ["left", "top", "right", "bottom"]]
+            box := [b[0] + edge[0] * grown[0], b[1] + edge[1] * grown[1], b[2] - (edge[0] + edge[2]) * grown[0], b[3] - (edge[1] + edge[3]) * grown[1]]
+            now := paint.rolled(up, false)[:2]
+        }
+        alloc to := [0, 0]
+        for i in 0..2 {
+            alloc lead := r[i] - box[i]
+            alloc tail := lead + r[i + 2] - box[i + 2]
+            alloc way := how[i]
+            if way == "needed" {
+                way := lead + r[i + 2] <= 0 or lead >= box[i + 2] ? "center" : "nearest"
+            }
+            alloc by := way == "start" ? lead : way == "end" ? tail : way == "center" ? (lead + tail) / 2.0 : 0
+            if way == "nearest" and (lead < 0) != (tail > 0) {
+                by := (lead < 0) == (r[i + 2] <= box[i + 2]) ? lead : tail
+            }
+            to[i] := now[i] + floor(by / grown[i] + 0.5)
+        }
+        if page {
+            scroll_to(to[0], to[1])
+            continue
+        }
+        js_roll(up, to[0], to[1])
+        # further out it is what shows of it that counts
+        alloc there := paint.rolled(up, false)
+        for i in 0..2 {
+            alloc from := r[i] - (there[i] - now[i]) * grown[i]
+            alloc end := box[i] + box[i + 2]
+            r[i + 2] := u.max(box[i], u.min(end, from + r[i + 2])) - u.max(box[i], u.min(end, from))
+            r[i] := u.max(box[i], u.min(end, from))
+        }
+    }
     return true
 }
 
@@ -2470,31 +2620,147 @@ proc key_default(name, held) {
             return true
         }
     }
-    alloc page := view_h() - 60
+    alloc page := floor((strip_top() - BAR) * 0.875)
     if name == "down" {
-        scroll_by(50)
+        scroll_keys(1, 40, page)
     } elif name == "up" {
-        scroll_by(-50)
+        scroll_keys(1, -40, page)
     } elif name == "pagedown" or (name == "space" and (held & 1) == 0) {
-        scroll_by(page)
+        scroll_keys(1, 1.0, page)
     } elif name == "pageup" or name == "space" {
-        scroll_by(-page)
+        scroll_keys(1, -1.0, page)
     } elif name == "home" {
-        scroll_by(-sy)
+        scroll_keys(1, 0 - doc_h - 1000000, page)
     } elif name == "end" {
-        scroll_by(doc_h)
+        scroll_keys(1, doc_h + 1000000, page)
     } elif name == "left" {
-        sx -= 50
-        clamp_scroll()
-        dirty := true
+        scroll_keys(0, -40, page)
     } elif name == "right" {
-        sx += 50
-        clamp_scroll()
-        dirty := true
+        scroll_keys(0, 40, page)
     } elif name == "backspace" {
         go_back()
     }
     return true
+}
+
+# Scroll across (0) or down (1) by keys: the box around the field that has the
+# keys, or around the last click, or else the page. `by` is pixels, or as a
+# Float how much of the room there is, which is `page` pixels for the page.
+proc scroll_keys(i, by, page) {
+    alloc from := focus != false ? focus : last_in
+    if from != false and rolls.any() {
+        for up in rolls.around([{}, *line_of(from)]) {
+            if up != false {
+                alloc roll := rolls.find(up)
+                alloc far := type_of(by) == 3 ? floor(by * u.max(1, (i == 0 ? roll.w : roll.h) * 0.875)) : by
+                if roll_user(up, i, far) or keeps_to_itself(up, i) {
+                    return true
+                }
+            }
+        }
+    }
+    return scroll_page(i, type_of(by) == 3 ? floor(by * page) : by)
+}
+
+# The user scrolls the page. False when it does not move.
+proc scroll_page(i, by) {
+    if not page_free(i) {
+        return false
+    }
+    alloc was := [sx, sy]
+    if i == 0 {
+        sx += by
+    } else {
+        sy += by
+    }
+    clamp_scroll()
+    if sx == was[0] and sy == was[1] {
+        return false
+    }
+    popup := false
+    dirty := true
+    return true
+}
+
+# The user scrolls an element. False when it does not move, or is not for the
+# user to scroll.
+proc roll_user(node, i, by) {
+    alloc roll := rolls.find(node)
+    if roll == false or not roll.users[i] {
+        return false
+    }
+    alloc now := rolls.at(roll)
+    if not paint.roll_to(node, now[0] + (i == 0 ? by : 0), now[1] + (i == 0 ? 0 : by)) {
+        return false
+    }
+    popup := false
+    rolled_now(node)
+    return true
+}
+
+# The elements at a place in the window, the innermost first.
+proc line_at_mouse(x, y) {
+    if root == false or y < BAR or x >= W - SB or y >= strip_top() {
+        return []
+    }
+    alloc node := paint.node_at(root, x + sx, y - BAR + sy, sx, sy)
+    return node == false ? [] : line_of(node)
+}
+
+# Does what is around a box stay where it is when the box is at its end?
+proc keeps_to_itself(node, i) {
+    return css.get(node.style, i == 0 ? "overscroll-behavior-x" : "overscroll-behavior-y") != "auto"
+}
+
+# The bar of a box that scrolls at a place in the window: [the box, across (0)
+# or down (1), what bars_of() says], or false.
+proc bar_at(x, y) {
+    if not rolls.any() {
+        return false
+    }
+    alloc px := x + sx
+    alloc py := y - BAR + sy
+    for up in rolls.around([{}, *line_at_mouse(x, y)]) {
+        alloc bars := up == false ? false : paint.bars_of(up, js_rect(up))
+        if bars == false {
+            continue
+        }
+        if bars[1] != false and px >= bars[4] - 10 and px < bars[4] and py >= bars[3] and py < bars[5] {
+            return [up, 1, bars]
+        }
+        if bars[0] != false and py >= bars[5] - 10 and py < bars[5] and px >= bars[2] and px < bars[4] {
+            return [up, 0, bars]
+        }
+    }
+    return false
+}
+
+# The mouse went down on such a bar: its thumb goes with the mouse, and beside
+# it the box moves by a page.
+proc press_bar(at, x, y) {
+    alloc i := at[1]
+    alloc t := at[2][i]
+    alloc spot := i == 0 ? x + sx : y - BAR + sy
+    if spot >= t[i] and spot < t[i] + t[i + 2] {
+        dragged := {node: at[0], i: i, spot: spot, was: rolls.at(rolls.find(at[0]))}
+        return true
+    }
+    alloc roll := rolls.find(at[0])
+    alloc page := floor((i == 0 ? roll.w : roll.h) * 0.875)
+    return roll_user(at[0], i, spot < t[i] ? 0 - page : page)
+}
+
+proc drag_bar(x, y) {
+    alloc roll := rolls.find(dragged.node)
+    alloc bars := roll == false ? false : paint.bars_of(dragged.node, js_rect(dragged.node))
+    alloc i := dragged.i
+    if bars == false or bars[i] == false {
+        return false
+    }
+    alloc free := bars[i + 4] - bars[i + 2] - bars[i][i + 2]
+    alloc spot := i == 0 ? x + sx : y - BAR + sy
+    alloc to := dragged.was[i] + (spot - dragged.spot) * rolls.most(roll)[i] / u.max(1, free)
+    return roll_user(dragged.node, i, floor(to + 0.5) - rolls.at(roll)[i])
 }
 
 # What the mouse is over: the link, button or field, or false.
@@ -2524,6 +2790,9 @@ proc moved(x, y) {
             dirty := true
         }
         return true
+    }
+    if dragged != false {
+        return drag_bar(x, y)
     }
     if held != false {
         if js_live() {
@@ -2555,7 +2824,7 @@ proc moved(x, y) {
     if js_live() {
         js_move(x, y)
     }
-    alloc node := under(x, y)
+    alloc node := bar_at(x, y) != false ? false : under(x, y)
     hover := node
     if node == false {
         set_cursor("arrow")
@@ -2581,27 +2850,59 @@ proc moved(x, y) {
     return true
 }
 
-# The wheel turns: what is below the mouse moves, a list or the page. While the
-# wheel keeps turning it is the one that it began with, also at its end.
-alloc turning := {what: false, till: 0}
+# The wheel turns: what is below the mouse moves, a list, a box that scrolls or
+# the page. While the wheel keeps turning it is the one that it began with, also
+# at its end, unless the mouse goes somewhere else. `what` is the uid of that, 0
+# for the page.
+alloc turning := {what: 0, till: 0, i: 1, x: 0, y: 0}
 
 proc wheel(x, y, turns) {
-    alloc now := time_ms()
-    alloc goes_on := now < turning.till
-    alloc node := under(x, y)
-    alloc list := node != false and node.tag == "select" and menus.is_list(node) and not has_key(node.attrs, "disabled")
-    if goes_on and turning.what != false and not (list and uid_of(node) == turning.what) {
-        goes_on := false
+    alloc i := (mods & 1) != 0 ? 0 : 1     # with Shift it goes across
+    alloc by := 0 - turns * 80
+    if js_live() {
+        alloc jt := js_target(x, y)
+        if jt != false {
+            alloc props := mouse_props(x, y, 0, 0)
+            props.deltaX := i == 0 ? by * 1.0 : 0.0
+            props.deltaY := i == 0 ? 0.0 : by * 1.0
+            if js_event(jt, "wheel", true, true, props, "WheelEvent") == false or pending != false or js_on == false {
+                return true
+            }
+        }
     }
-    turning.till := now + 400
-    if list and (not goes_on or turning.what != false) {
-        if scroll_list(node, paint.last_hit(), 0 - turns * 80) or goes_on {
+    alloc node := under(x, y)
+    alloc list := i == 1 and node != false and node.tag == "select" and menus.is_list(node) and not has_key(node.attrs, "disabled")
+    alloc boxes := []
+    if rolls.any() {
+        for up in rolls.around([{}, *line_at_mouse(x, y)]) {
+            if up != false {
+                append(boxes, up)
+            }
+        }
+    }
+    alloc now := time_ms()
+    alloc goes_on := now < turning.till and turning.i == i and abs(x - turning.x) <= 10 and abs(y - turning.y) <= 10 and (turning.what == 0 or list and uid_of(node) == turning.what or length([1 for b in boxes if uid_of(b) == turning.what]) > 0)
+    if not goes_on {
+        turning := {what: 0, till: 0, i: i, x: x, y: y}
+    }
+    turning.till := now + 500
+    if list and (not goes_on or turning.what == uid_of(node)) {
+        if scroll_list(node, paint.last_hit(), by) or goes_on {
             turning.what := uid_of(node)
             return true
         }
     }
-    turning.what := false
-    return scroll_by(-turns * 80)
+    for b in boxes {
+        if goes_on and turning.what != uid_of(b) {
+            continue
+        }
+        if roll_user(b, i, by) or goes_on or keeps_to_itself(b, i) {
+            turning.what := uid_of(b)
+            return true
+        }
+    }
+    turning.what := 0
+    return scroll_page(i, by)
 }
 
 proc open_popup(node) {
@@ -2928,6 +3229,13 @@ proc mouse_down(x, y, button) {
         press_strip(x, y)
         return true
     }
+    alloc bar := x < W - SB ? bar_at(x, y) : false
+    if bar != false {
+        last_in := bar[0]
+        return press_bar(bar, x, y)
+    }
+    alloc line := line_at_mouse(x, y)
+    last_in := length(line) > 0 ? line[0] : false
     if x >= W - SB {
         alloc t := thumb()
         if t != false {
@@ -2973,6 +3281,10 @@ proc mouse_up(x, y, button) {
     if drag >= 0 {
         drag := -1
         dirty := true
+        return true
+    }
+    if dragged != false {
+        dragged := false
         return true
     }
     alloc let_go := button == 1 ? held : false
@@ -3144,6 +3456,9 @@ proc handle(ev) {
         leaving := false
     }
     touched := touched or kind == "down" or kind == "key"
+    if kind == "wheel" {
+        mods := ev[4]
+    }
     if kind == "down" or kind == "up" or kind == "key" {
         mods := ev[length(ev) - 1]
         # what is meant for the browser itself is not for the page
@@ -3433,10 +3748,22 @@ proc js_pump() {
     if not js_live() {
         return false
     }
-    if sx != js_sx or sy != js_sy {
-        js_sx := sx
-        js_sy := sy
-        js_event(doc, "scroll", true, false, {}, "Event")
+    alloc moved := {**rolling, page: false}    # (which keeps its place if it is there already)
+    rolling := {}
+    for uid in moved {
+        if not js_live() {
+            return false
+        }
+        if uid != "page" {
+            js_event(moved[uid], "scroll", false, false, {}, "Event")
+        } elif sx != js_sx or sy != js_sy {
+            js_sx := sx
+            js_sy := sy
+            js_event(doc, "scroll", true, false, {}, "Event")
+        }
+    }
+    if not js_live() {
+        return false
     }
     in_script += 1
     alloc did := dom.pump()
@@ -3456,9 +3783,15 @@ proc js_pump() {
 # The nodes this file holds on to, which must stay known to the page
 # although no script may reach them.
 proc js_held() {
-    alloc out := [js_down, js_over, hover, focus]
+    alloc out := [js_down, js_over, hover, focus, last_in]
     for uid in forms {
         append(out, forms[uid])
+    }
+    for uid in rolling {
+        append(out, rolling[uid])
+    }
+    if dragged != false {
+        append(out, dragged.node)
     }
     return out
 }
@@ -3717,10 +4050,34 @@ proc js_restyle_host() {
 
 proc js_rect(node) {
     js_refresh()
-    if root == false or has_key(node, "nid") == false {
+    if root == false {
         return false
     }
+    uid_of(node)
     return paint.rect_of(root, node)
+}
+
+# What an element scrolls, see rolled() in paint.omg.
+proc js_rolled(node) {
+    alloc r := js_rect(node)
+    return r == false ? false : paint.rolled(node, r[8])
+}
+
+proc js_roll(node, across, down) {
+    js_refresh()
+    if paint.roll_to(node, across, down) {
+        rolled_now(node)
+    }
+    return true
+}
+
+# An element has scrolled: the page hears of it a little later.
+proc rolled_now(node) {
+    dirty := true
+    if js_on {
+        rolling["" + uid_of(node)] := node
+    }
+    return true
 }
 
 proc js_view() {
@@ -3729,11 +4086,7 @@ proc js_view() {
 
 proc js_scroll(x, y) {
     js_refresh()
-    sx := x
-    sy := y
-    clamp_scroll()
-    dirty := true
-    return true
+    return scroll_to(x, y)
 }
 
 proc js_set_title(text) {
@@ -3854,7 +4207,7 @@ proc js_storage(origin, make) { return profile.storage(origin, make) }
 proc js_host() {
     return {open: js_open, close: js_close, fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
             history: js_history, history_length: js_history_length, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
-            view: js_view, scroll: js_scroll, title: js_set_title, cookie_get: js_cookie_get,
+            view: js_view, scroll: js_scroll, show: show, rolled: js_rolled, roll: js_roll, title: js_set_title, cookie_get: js_cookie_get,
             cookie_set: js_cookie_set, storage: js_storage, log: js_log, alert: js_alert, focus: js_focus,
             activate: js_activate, submit: js_submit, hit: js_hit, picture: js_picture, held: js_held}
 }
