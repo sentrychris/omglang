@@ -1,0 +1,185 @@
+;;;omg
+
+# tools/ssh/lib/known.omg: which key belongs to which server
+#
+# The files are those of OpenSSH: ~/.ssh/known_hosts and
+# /etc/ssh/ssh_known_hosts. A line has the names of a server, the kind of its key
+# and the key. A name may stand there as a sum with salt (|1|salt|sum), so that
+# who reads the file does not learn where somebody goes.
+
+import "../../browser/sha.omg" as sha
+import "keys.omg" as keys
+import "wire.omg" as wire
+
+# How a server is called in the file: another port than 22 belongs to its name.
+proc name_of(host, port) {
+    host := str_lower(host)
+    return port == 22 ? host : f"[{host}]:{port}"
+}
+
+proc str_lower(t) {
+    alloc b := string_bytes(t)
+    for i, c in b { if c >= 65 and c <= 90 { b[i] := c + 32 } }
+    return bytes_to_string(b)
+}
+
+# What the files say about a server's key:
+#
+#   {state: "good"}                              the key is known
+#   {state: "revoked", file, line}               it must not be used any more
+#   {state: "other", file, line, blob}           the server had another key
+#   {state: "new", kinds: [...]}                 nothing is known; `kinds` as below
+proc look(files, name, blob) {
+    alloc other := none
+    for [file, n, entry] in _entries(files) {
+        if not _fits(entry.names, name) { continue }
+        if entry.mark == "@revoked" {
+            if entry.blob == blob { return {state: "revoked", file: file, line: n} }
+        } elif entry.mark == "" {
+            if entry.blob == blob { other := {state: "good"} } elif other == none and keys.kind_of(entry.blob) == keys.kind_of(blob) {
+                other := {state: "other", file: file, line: n, blob: entry.blob}
+            }
+        }
+    }
+    if other != none { return other }
+    alloc had := kinds(files, name)
+    return length(had) > 0 ? {state: "different", kinds: had} : {state: "new"}
+}
+
+# The kinds of key that are known of a server. It is asked for one of these, so
+# that nobody in between can offer another kind as something new.
+proc kinds(files, name) {
+    alloc out := []
+    for [file, n, entry] in _entries(files) {
+        if entry.mark == "" and _fits(entry.names, name) {
+            alloc kind := keys.kind_of(entry.blob)
+            if kind not in out { append(out, kind) }
+        }
+    }
+    return out
+}
+
+# Every line that makes sense: [file, number, {mark, names, blob}].
+proc _entries(files) {
+    alloc out := []
+    for file in files {
+        if not file_exists(file) { continue }
+        for i, line in lines(read_file(file)) {
+            alloc e := entry_of(line)
+            if e != none { append(out, [file, i + 1, e]) }
+        }
+    }
+    return out
+}
+
+proc lines(text) {
+    alloc out := []
+    alloc from := 0
+    loop true {
+        alloc at := str_find(text, "\n", from)
+        if at < 0 {
+            append(out, text[from:])
+            return out
+        }
+        append(out, text[from:at])
+        from := at + 1
+    }
+}
+
+proc entry_of(line) {
+    alloc w := keys.words(line)
+    if length(w) < 3 or w[0][0] == "#" { return none }
+    alloc mark := ""
+    if w[0][0] == "@" {
+        mark := w[0]
+        w := w[1:]
+    }
+    alloc k := keys.of_words(w[1:])
+    return k == none ? none : {mark: mark, names: w[0], blob: k.blob}
+}
+
+proc _fits(names, name) {
+    if names[:3] == "|1|" {
+        alloc cut := str_find(names, "|", 3)
+        if cut < 0 { return false }
+        alloc salt := wire.from_base64(names[3:cut])
+        alloc sum := wire.from_base64(names[cut + 1:])
+        return salt != none and sum != none and hmac_sha1(salt, to_bytes(name)) == sum
+    }
+    return fits_list(names, name)
+}
+
+# Does a name fit one of several patterns with commas between them, and none
+# that has a "!" in front?
+proc fits_list(patterns, name) { return fits_any(wire.split(patterns), name) }
+
+proc fits_any(patterns, name) { return fits_exactly([str_lower(p) for p in patterns], name) }
+
+# The same for names of people, where big letters are not small ones.
+proc fits_exactly(patterns, name) {
+    alloc yes := false
+    for p in patterns {
+        if p == "" { continue }
+        if p[0] == "!" {
+            if fits(p[1:], name) { return false }
+        } elif fits(p, name) {
+            yes := true
+        }
+    }
+    return yes
+}
+
+# "*" stands for any letters and "?" for one.
+proc fits(pattern, name) {
+    alloc p := 0
+    alloc n := 0
+    alloc star := -1
+    alloc from := 0
+    loop n < length(name) {
+        if p < length(pattern) and (pattern[p] == "?" or pattern[p] == name[n] and pattern[p] != "*") {
+            p += 1
+            n += 1
+        } elif p < length(pattern) and pattern[p] == "*" {
+            star := p
+            from := n
+            p += 1
+        } elif star >= 0 {
+            from += 1
+            n := from
+            p := star + 1
+        } else {
+            return false
+        }
+    }
+    loop p < length(pattern) and pattern[p] == "*" { p += 1 }
+    return p == length(pattern)
+}
+
+proc hmac_sha1(key, message) {
+    if length(key) > 64 { key := sha.sha1(key) }
+    alloc inner := bytes_repeat(0x36, 64)
+    alloc outer := bytes_repeat(0x5C, 64)
+    for i, c in key {
+        inner[i] ^= c
+        outer[i] ^= c
+    }
+    return sha.sha1(outer + sha.sha1(inner + message))
+}
+
+# The name as a sum with salt.
+proc hidden(name) {
+    alloc salt := random_bytes(20)
+    return f"|1|{wire.base64(salt)}|{wire.base64(hmac_sha1(salt, to_bytes(name)))}"
+}
+
+# Adds the key of a server to the end of a file, which is made if it is missing.
+proc add(file, name, blob) {
+    alloc text := file_exists(file) ? read_file(file) : ""
+    alloc missing := text != "" and text[length(text) - 1] != "\n" ? "\n" : ""
+    if text == "" and not file_exists(file) {
+        file_close(file_open(file, "xb", 384))
+    }
+    alloc h := file_open(file, "ab")
+    try { file_write(h, to_bytes(f"{missing}{name} {keys.line(blob, "")}\n")) } finally { file_close(h) }
+    return none
+}

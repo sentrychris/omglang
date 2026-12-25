@@ -1,0 +1,259 @@
+;;;omg
+
+# tools/ssh/lib/keys.omg: keys, signatures, and the files that keys are in
+#
+# A public key travels as a "blob": the name of its kind and its numbers. The
+# line of a .pub file is that name, the blob in Base64, and a comment.
+#
+#     keys.verify(alg, blob, signature, data)       # true or false
+#     alloc k := keys.create("me@here")             # Ed25519
+#     k.blob()  k.sign("ssh-ed25519", data)  k.algs()
+#     keys.of_file(text, proc() { return password })
+#
+# Keys of kind Ed25519 can sign here. RSA and ECDSA are checked for others, as
+# servers have them.
+
+import "../../lib/curve25519.omg" as curve
+import "../../browser/pk.omg" as pk
+import "../../browser/sha.omg" as sha
+import "bcrypt.omg" as bcrypt
+import "ciphers.omg" as ciphers
+import "wire.omg" as wire
+
+# What a server's key may sign with, best first.
+alloc ALGS := ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "rsa-sha2-512", "rsa-sha2-256"]
+
+alloc CURVES := {nistp256: ["p256", "sha256"], nistp384: ["p384", "sha384"], nistp521: ["p521", "sha512"]}
+
+# The kind of key that an algorithm needs.
+proc kind_of_alg(alg) { return alg == "rsa-sha2-512" or alg == "rsa-sha2-256" ? "ssh-rsa" : alg }
+
+proc kind_of(blob) { return wire.In(blob).words() }
+
+# In words of people: [name, bits].
+proc describe(blob) {
+    alloc i := wire.In(blob)
+    alloc kind := i.words()
+    if kind == "ssh-ed25519" { return ["ED25519", 256] }
+    if kind == "ssh-rsa" {
+        i.big()
+        return ["RSA", _bits(i.big())]
+    }
+    if kind[:11] == "ecdsa-sha2-" { return ["ECDSA", kind == "ecdsa-sha2-nistp521" ? 521 : kind == "ecdsa-sha2-nistp384" ? 384 : 256] }
+    return [kind, 0]
+}
+
+proc _bits(n) {
+    if length(n) == 0 { return 0 }
+    alloc bits := (length(n) - 1) * 8
+    alloc top := n[0]
+    loop top > 0 {
+        bits += 1
+        top >>= 1
+    }
+    return bits
+}
+
+# How people compare keys: SHA256:... as OpenSSH shows it.
+proc fingerprint(blob) {
+    alloc t := wire.base64(sha.sha256(blob))
+    loop t[length(t) - 1] == "=" { t := t[:length(t) - 1] }
+    return "SHA256:" + t
+}
+
+# Is this the signature of `data` with algorithm `alg` by the key in `blob`? What
+# makes no sense is no signature.
+proc verify(alg, blob, signature, data) {
+    try {
+        alloc k := wire.In(blob)
+        alloc s := wire.In(signature)
+        if k.words() != kind_of_alg(alg) or s.words() != alg { return false }
+        alloc sig := s.text()
+        if s.left() > 0 { return false }
+        if alg == "ssh-ed25519" {
+            alloc pub := k.text()
+            return k.left() == 0 and curve.verify(pub, data, sig)
+        }
+        if alg[:9] == "rsa-sha2-" {
+            alloc e := k.big()
+            alloc n := k.big()
+            # Shorter ones can be broken, and longer ones are only there to keep us busy.
+            if length(n) < 256 or length(n) > 2048 or length(e) > 8 { return false }
+            if k.left() > 0 or length(sig) > length(n) { return false }
+            # some leave out the zeros in front
+            if length(sig) < length(n) { sig := bytes_repeat(0, length(n) - length(sig)) + sig }
+            return pk.rsa_verify(n, e, alg == "rsa-sha2-512" ? "sha512" : "sha256", data, sig)
+        }
+        if alg[:11] == "ecdsa-sha2-" {
+            alloc name := alg[11:]
+            if not has_key(CURVES, name) or k.words() != name { return false }
+            alloc point := k.text()
+            alloc two := wire.In(sig)
+            alloc r := two.big()
+            alloc t := two.big()
+            if k.left() > 0 or two.left() > 0 { return false }
+            return pk.ecdsa_verify(CURVES[name][0], point, sha.hash(CURVES[name][1], data), r, t)
+        }
+    } except e { }
+    return false
+}
+
+class Key {
+    alloc kind := "ssh-ed25519"
+    proc init(seed, pub, comment) {
+        self.seed := seed
+        self.pub := pub
+        self.comment := comment
+    }
+    proc blob() { return wire.Out().text(self.kind).text(self.pub).bytes() }
+    proc algs() { return ["ssh-ed25519"] }
+    proc sign(alg, data) { return wire.Out().text("ssh-ed25519").text(curve.sign(self.seed, data, self.pub)).bytes() }
+    proc line() { return line(self.blob(), self.comment) }
+    # What stands in the hidden part of a key file.
+    proc _inside() { return wire.Out().text(self.kind).text(self.pub).text(self.seed + self.pub).text(self.comment).bytes() }
+    # The file, hidden with a password unless it is "".
+    proc file(password) {
+        alloc check := random_bytes(4)
+        alloc secret := check + check + self._inside()
+        alloc block := password == "" ? 8 : 16
+        alloc fill := (block - length(secret) % block) % block
+        secret += to_bytes([i + 1 for i in 0..fill])
+        alloc o := wire.Out().plain(MAGIC)
+        if password == "" {
+            o.text("none").text("none").text("")
+        } else {
+            alloc salt := random_bytes(16)
+            o.text("aes256-ctr").text("bcrypt").text(wire.Out().text(salt).number(ROUNDS).bytes())
+            alloc k := bcrypt.key(to_bytes(password), salt, ROUNDS, 48)
+            secret := ciphers.Counter(k[:32], k[32:], to_bytes([]), "sha256", true)._turn(secret, 0, length(secret))
+        }
+        alloc all := wire.base64(o.number(1).text(self.blob()).text(secret).bytes())
+        alloc out := [BEGIN]
+        alloc at := 0
+        loop at < length(all) {
+            append(out, all[at:at + 70])
+            at += 70
+        }
+        append(out, END)
+        return list_join(out, "\n") + "\n"
+    }
+}
+
+alloc MAGIC := "openssh-key-v1\0"
+alloc BEGIN := "-----BEGIN OPENSSH PRIVATE KEY-----"
+alloc END := "-----END OPENSSH PRIVATE KEY-----"
+alloc ROUNDS := 24
+
+proc create(comment) {
+    alloc seed := random_bytes(32)
+    return Key(seed, curve.public_key(seed), comment)
+}
+
+proc line(blob, comment) { return f"{kind_of(blob)} {wire.base64(blob)}" + (comment == "" ? "" : " " + comment) }
+
+proc words(l) {
+    alloc out := []
+    alloc from := -1
+    for i, c in l {
+        if c == " " or c == "\t" or c == "\r" {
+            if from >= 0 { append(out, l[from:i]) }
+            from := -1
+        } elif from < 0 {
+            from := i
+        }
+    }
+    if from >= 0 { append(out, l[from:]) }
+    return out
+}
+
+# A public key as {kind, blob, comment}, from the words of its line, or none.
+proc of_words(w) {
+    if length(w) < 2 { return none }
+    alloc blob := wire.from_base64(w[1])
+    if blob == none { return none }
+    try {
+        if kind_of(blob) != w[0] { return none }
+    } except e { return none }
+    return {kind: w[0], blob: blob, comment: list_join(w[2:], " ")}
+}
+proc of_line(l) { return of_words(words(l)) }
+
+# The key in a file. `ask` is called for its password when it is hidden, again
+# and again as long as that is wrong, until it gives none; then the answer is
+# none too. A file that cannot be read raises.
+proc of_file(text, ask) {
+    alloc i := _opened(text)
+    alloc cipher := i.words()
+    alloc kdf := i.words()
+    alloc how := i.text()
+    if i.number() != 1 { raise("there are several keys in this file") }
+    i.text()
+    alloc hidden := i.text()
+    if cipher == "none" { return _of_inside(hidden) }
+    if kdf != "bcrypt" or not has_key(IVS, cipher) { raise(f"this file is hidden with {cipher} and {kdf}, which is not known here") }
+    alloc h := wire.In(how)
+    alloc salt := h.text()
+    alloc rounds := h.number()
+    if rounds < 1 or rounds > 10000 { raise("the file does not make sense") }
+    alloc [size, tagged] := ciphers.about(cipher)
+    loop true {
+        alloc password := ask()
+        if password == none { return none }
+        if password == "" { continue }
+        alloc k := bcrypt.key(to_bytes(password), salt, rounds, size + IVS[cipher])
+        alloc open := none
+        if tagged {
+            # the sum of these stands behind the text
+            alloc c := ciphers.Gcm(k[:size], k[size:], none)
+            open := c.unhide(hidden, i.rest())
+            i.at -= 16
+        } else {
+            open := ciphers.Counter(k[:size], k[size:], to_bytes([]), "sha256", true)._turn(hidden, 0, length(hidden))
+        }
+        if open != none and open[:4] == open[4:8] { return _of_inside(open) }
+    }
+}
+
+alloc IVS := {"aes256-ctr": 16, "aes192-ctr": 16, "aes128-ctr": 16, "aes256-gcm@openssh.com": 12, "aes128-gcm@openssh.com": 12}
+
+# The public key in a file of a key, which can be read without a password.
+proc blob_of_file(text) {
+    alloc i := _opened(text)
+    i.text()
+    i.text()
+    i.text()
+    if i.number() != 1 { raise("there are several keys in this file") }
+    return i.text()
+}
+
+proc is_hidden(text) { return _opened(text).words() != "none" }
+
+proc _opened(text) {
+    alloc from := str_find(text, BEGIN)
+    alloc to := str_find(text, END)
+    if from < 0 or to < from {
+        if str_find(text, "PRIVATE KEY-----") >= 0 { raise("this key is written in an older way; `ssh-keygen -p` of OpenSSH brings it into the newer one") }
+        raise("there is no key in this file")
+    }
+    alloc parts := []
+    for c in text[from + length(BEGIN):to] {
+        if c != "\n" and c != "\r" and c != " " { append(parts, c) }
+    }
+    alloc b := wire.from_base64(list_join(parts, ""))
+    if b == none { raise("this key file is damaged") }
+    alloc i := wire.In(b)
+    if i.left() < 15 or bytes_to_string(i.plain(15)) != MAGIC { raise("this key file is damaged") }
+    return i
+}
+
+proc _of_inside(b) {
+    alloc i := wire.In(b)
+    if i.number() != i.number() { raise("this key file is damaged") }
+    alloc kind := i.words()
+    if kind != "ssh-ed25519" { raise(f"keys of the kind {kind} cannot be used here, only ssh-ed25519") }
+    alloc pub := i.text()
+    alloc both := i.text()
+    alloc comment := i.words()
+    if length(pub) != 32 or length(both) != 64 or curve.public_key(both[:32]) != pub { raise("this key file is damaged") }
+    return Key(both[:32], pub, comment)
+}

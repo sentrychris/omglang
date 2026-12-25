@@ -1,0 +1,443 @@
+;;;omg
+
+# tools/ssh/lib/link.omg: one connection of SSH, below everything that it carries
+#
+# RFC 4253: both sides say hello, agree on keys, and from then on send packets
+# that nobody else can read or change. Now and then they agree on new keys.
+# This knows nothing of sockets: bytes from the other side go in with feed(),
+# those for it are taken from `out`.
+#
+#     alloc l := link.Link(link.CLIENT, {trust: proc(blob) { ... }, algs: [...]})
+#     l.feed(bytes)
+#     l.next()             # a message for whoever is above, or none for now
+#     l.send(message)
+#
+# A mistake of the other side raises, and the connection is no good any more.
+
+import "../../lib/curve25519.omg" as curve
+import "../../lib/mlkem.omg" as mlkem
+import "../../browser/pk.omg" as pk
+import "../../browser/sha.omg" as sha
+import "ciphers.omg" as ciphers
+import "keys.omg" as keys
+import "wire.omg" as wire
+
+alloc CLIENT := true
+alloc SERVER := false
+alloc HELLO := "SSH-2.0-OMG_1.0"
+
+# Messages
+alloc BYE := 1
+alloc IGNORE := 2
+alloc NOT_KNOWN := 3
+alloc DEBUG := 4
+alloc EXTRAS := 7
+alloc OFFER := 20           # of ways to agree on keys (KEXINIT)
+alloc SWITCH := 21          # to the new keys (NEWKEYS)
+alloc MINE := 30            # the client's half of a secret (ECDH_INIT)
+alloc YOURS := 31           # the server's half (ECDH_REPLY)
+
+# The first is of two parts, against somebody who records everything now and has a quantum
+# computer later.
+alloc BOTH := "mlkem768x25519-sha256"
+alloc WAYS := [BOTH, "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521"]
+alloc LARGEST := 256 * 1024         # of a packet
+alloc OFTEN := 1 << 30              # bytes after which new keys are due
+alloc HOUR := 3600 * 1000
+
+class Link {
+    # `o` for a client: trust(blob, alg), which says whether this is the key of
+    # the right server, and `algs`, those that its key may sign with. For a
+    # server: `keys`, its own, and `user_algs`, those that it takes from users.
+    # For both, if not the usual ones: `ways`, `ciphers` and `sums`.
+    proc init(client, o) {
+        self.client := client
+        self.o := {ways: none, ciphers: none, sums: none, **o}
+        self.out := [to_bytes(HELLO + "\r\n")]
+        self.b := to_bytes([])              # what has come and was not looked at
+        self.at := 0
+        self.theirs := none                 # their hello
+        self.lines := 0
+        self.need := -1                     # the length of the packet that begins at `at`
+        self.reads := ciphers.Plain()
+        self.writes := ciphers.Plain()
+        self.read_seq := 0
+        self.write_seq := 0
+        self.done := 0                      # bytes since the last new keys
+        self.since := clock_ms()
+        self.id := none                     # of the connection: the first shared hash
+        self.my_offer := none               # sent, and not finished yet
+        self.their_offer := none
+        self.agreed := none
+        self.using := none                  # what was agreed last
+        self.secret := none
+        self.half := none
+        self.skip := false
+        self.wants_extras := false
+        self.held := []                     # waits until the new keys are there
+        self.wait := none                   # keys for reading, from their SWITCH on
+        self.strict := false
+        self.sign_algs := none              # what the server takes from users
+        self.host_blob := none
+        self._offer()
+    }
+
+    # --- in and out ---
+
+    proc feed(bytes) {
+        alloc rest := length(self.b) - self.at
+        if rest == 0 {
+            self.b := bytes
+        } else {
+            alloc b := bytes_repeat(0, rest + length(bytes))
+            bytes_copy(self.b, self.at, b, 0, rest)
+            bytes_copy(bytes, 0, b, rest, length(bytes))
+            self.b := b
+        }
+        self.at := 0
+        return none
+    }
+
+    # Are both sides past the first agreement?
+    proc ready() { return self.id != none and self.my_offer == none }
+
+    proc send(message) {
+        # Between OFFER and SWITCH only what is about keys may be sent.
+        if self.my_offer != none {
+            append(self.held, message)
+            return none
+        }
+        self._send(message)
+        if self.done > OFTEN or clock_ms() - self.since > HOUR { self._offer() }
+        return none
+    }
+
+    proc _send(message) {
+        alloc c := self.writes
+        alloc n := length(message)
+        alloc over := (n + (c.apart ? 1 : 5)) % c.block
+        alloc fill := c.block - over
+        if fill < 4 { fill += c.block }
+        # The filling is zeros: every cipher here hides that.
+        alloc packet := bytes_repeat(0, 5 + n + fill)
+        bytes_copy(wire.of_number(1 + n + fill), 0, packet, 0, 4)
+        packet[4] := fill
+        bytes_copy(message, 0, packet, 5, n)
+        append(self.out, c.seal(self.write_seq, packet))
+        self.write_seq := self._after(self.write_seq)
+        self.done += length(packet)
+        return none
+    }
+
+    proc _after(seq) {
+        # Before the first keys are there, nobody has this much to say.
+        if seq == 0xFFFFFFFF and self.id == none { raise("too many packets before there are keys") }
+        return (seq + 1) & 0xFFFFFFFF
+    }
+
+    # What the other side says next, or none when it has not come yet.
+    proc next() {
+        loop true {
+            alloc m := self._packet()
+            if m == none { return none }
+            if not self._mine(m) { return m }
+        }
+    }
+
+    # Is this message for this layer?
+    proc _mine(m) {
+        alloc what := m[0]
+        if what == BYE {
+            alloc i := wire.In(m)
+            i.byte()
+            i.number()
+            raise("the other side ends the connection: " + wire.harmless(i.words()))
+        }
+        # So that nobody can slip something in before the keys are there and
+        # take away as much after it.
+        if self.strict and self.id == none and what != OFFER and what != SWITCH and what != MINE and what != YOURS {
+            raise("something came between the first keys that does not belong there")
+        }
+        if what == IGNORE or what == DEBUG or what == NOT_KNOWN { return true }
+        if what == OFFER {
+            self._offered(m)
+        } elif what == SWITCH {
+            self._switched(m)
+        } elif what == MINE or what == YOURS {
+            self._half(m)
+        } elif what == EXTRAS and self.id != none {
+            self._extras(m)
+        } else {
+            if self.id == none or self.their_offer != none { raise(f"message {what} came before there were keys") }
+            return false
+        }
+        return true
+    }
+
+    proc _hello() {
+        loop true {
+            alloc end := self.at
+            loop end < length(self.b) and self.b[end] != 10 { end += 1 }
+            if end - self.at > 8192 { raise("this is no SSH") }
+            if end >= length(self.b) { return false }
+            alloc to := end > self.at and self.b[end - 1] == 13 ? end - 1 : end
+            alloc line := self.b[self.at:to]
+            self.at := end + 1
+            if length(line) >= 4 and line[:4] == [83, 83, 72, 45] {
+                alloc t := wire.as_text(line)
+                if t[:8] != "SSH-2.0-" and t[:9] != "SSH-1.99-" or length(line) > 253 { raise("the other side speaks another SSH: " + wire.harmless(t)) }
+                self.theirs := line
+                return true
+            }
+            # A server may say something before it begins.
+            self.lines += 1
+            if not self.client or self.lines > 1024 { raise("this is no SSH") }
+        }
+    }
+
+    proc _packet() {
+        if self.theirs == none and not self._hello() { return none }
+        alloc c := self.reads
+        alloc have := length(self.b) - self.at
+        if self.need < 0 {
+            if have < c.first { return none }
+            alloc n := c.length(self.read_seq, self.b, self.at)
+            if n < 5 or n > LARGEST or (n + (c.apart ? 0 : 4)) % c.block != 0 { raise("a packet has a wrong length") }
+            self.need := n
+        }
+        alloc n := self.need
+        if have < 4 + n + c.tag { return none }
+        alloc packet := c.open(self.read_seq, self.b, self.at, n)
+        if packet == none { raise("a packet was changed on its way") }
+        self.at += 4 + n + c.tag
+        self.need := -1
+        self.read_seq := self._after(self.read_seq)
+        self.done += n
+        alloc fill := packet[0]
+        if fill < 4 or fill > n - 2 { raise("a packet makes no sense") }
+        return packet[1:n - fill]
+    }
+
+    # --- agreeing on keys ---
+
+    # The ways that this side can go.
+    proc _offer() {
+        alloc ways := self.o.ways ?? WAYS
+        if self.id == none { ways := [*ways, *(self.client ? ["ext-info-c", "kex-strict-c-v00@openssh.com"] : ["kex-strict-s-v00@openssh.com"])] }
+        alloc algs := self.client ? self.o.algs : []
+        if not self.client {
+            for k in self.o.keys { algs := algs + k.algs() }
+        }
+        alloc o := wire.Out().byte(OFFER).plain(random_bytes(16)).names(ways).names(algs)
+        alloc c := self.o.ciphers ?? ciphers.CIPHERS
+        alloc s := self.o.sums ?? ciphers.SUMS
+        o.names(c).names(c).names(s).names(s).text("none").text("none").text("").text("").truth(false).number(0)
+        self.my_offer := o.bytes()
+        self._send(self.my_offer)
+        if self.their_offer != none { self._agree() }
+        return none
+    }
+
+    proc _offered(m) {
+        if self.their_offer != none { raise("the other side wants new keys twice") }
+        self.their_offer := m
+        if self.my_offer == none { self._offer() } else { self._agree() }
+        return none
+    }
+
+    # Both offers are here: the first way of the client that the server knows too.
+    proc _agree() {
+        alloc a := _read_offer(self.my_offer)
+        alloc b := _read_offer(self.their_offer)
+        alloc [c, s] := self.client ? [a, b] : [b, a]
+        if self.id == none {
+            self.strict := ("kex-strict-c-v00@openssh.com" in c.ways) and ("kex-strict-s-v00@openssh.com" in s.ways)
+            self.wants_extras := "ext-info-c" in c.ways
+            if self.strict and self.read_seq != 1 { raise("something came before the first offer that does not belong there") }
+        }
+        alloc g := {way: _first(c.ways, s.ways, "a way to agree on keys"), alg: _first(c.algs, s.algs, "a kind of server key"),
+            c2s: _first(c.c2s, s.c2s, "a cipher"), s2c: _first(c.s2c, s.s2c, "a cipher"), sum_c2s: "", sum_s2c: ""}
+        if not ciphers.about(g.c2s)[1] { g.sum_c2s := _first(c.sum_c2s, s.sum_c2s, "a sum") }
+        if not ciphers.about(g.s2c)[1] { g.sum_s2c := _first(c.sum_s2c, s.sum_s2c, "a sum") }
+        _first(c.pack_c2s, s.pack_c2s, "a way to pack")
+        _first(c.pack_s2c, s.pack_s2c, "a way to pack")
+        # They may have sent their half already, for the way that they guessed.
+        self.skip := b.guessed and (a.ways[0] != b.ways[0] or a.algs[0] != b.algs[0])
+        self.agreed := g
+        if self.client {
+            self._make_half(g.way)
+            self._send(wire.Out().byte(MINE).text(self.half).bytes())
+        }
+        return none
+    }
+
+    # A secret for this time only, and the half of it that the other side gets.
+    proc _make_half(way) {
+        if has_key(CURVES, way) {
+            alloc pair := pk.ec_keypair(CURVES[way])
+            self.secret := pair[0]
+            self.half := pair[1]
+        } elif way == BOTH {
+            alloc k := mlkem.pair()
+            self.secret := [k.private, random_bytes(32)]
+            self.half := k.public + curve.agree_public(self.secret[1])
+        } else {
+            self.secret := random_bytes(32)
+            self.half := curve.agree_public(self.secret)
+        }
+        return none
+    }
+
+    proc _half(m) {
+        alloc g := self.agreed
+        if g == none or self.wait != none or (m[0] == MINE) == self.client { raise(f"message {m[0]} came at the wrong time") }
+        if self.skip {
+            self.skip := false
+            return none
+        }
+        alloc i := wire.In(m)
+        i.byte()
+        alloc blob := none
+        alloc key := none
+        if self.client {
+            blob := i.text()
+        } else {
+            for k in self.o.keys {
+                if g.alg in k.algs() { key := k }
+            }
+            blob := key.blob()
+        }
+        alloc half := i.text()
+        alloc shared := none
+        if self.client or g.way != BOTH {
+            if not self.client { self._make_half(g.way) }
+            shared := _shared(g.way, self.secret, half)
+        } elif length(half) == mlkem.PUBLIC + 32 {
+            # The server's half is made for that of the client.
+            alloc w := mlkem.wrap(half[:mlkem.PUBLIC])
+            alloc secret := random_bytes(32)
+            alloc s := _shared("", secret, half[mlkem.PUBLIC:])
+            if w != none and s != none {
+                self.half := w.box + curve.agree_public(secret)
+                shared := sha.sha256(w.secret + s)
+            }
+        }
+        self.secret := none
+        if shared == none { raise("the other side's half of the secret is no good") }
+        shared := g.way == BOTH ? wire.Out().text(shared).bytes() : wire.Out().big(shared).bytes()
+        alloc o := wire.Out()
+        o.text(self.client ? to_bytes(HELLO) : self.theirs).text(self.client ? self.theirs : to_bytes(HELLO))
+        o.text(self.client ? self.my_offer : self.their_offer).text(self.client ? self.their_offer : self.my_offer)
+        o.text(blob).text(self.client ? self.half : half).text(self.client ? half : self.half).plain(shared)
+        alloc alg := _hash_of(g.way)
+        alloc h := sha.hash(alg, o.bytes())
+        if self.client {
+            alloc sig := i.text()
+            if i.left() > 0 { raise("the answer about keys is too long") }
+            if not keys.verify(g.alg, blob, sig, h) { raise("the server cannot prove that it has its key") }
+            # The same key as at the beginning was judged then.
+            if blob != self.host_blob and not self.o.trust(blob, g.alg) { raise("nobody vouches for the key of the server") }
+        } else {
+            self._send(wire.Out().byte(YOURS).text(blob).text(self.half).text(key.sign(g.alg, h)).bytes())
+        }
+        self.host_blob := blob
+        alloc first := self.id == none
+        if first { self.id := h }
+        self._send(to_bytes([SWITCH]))
+        # Six keys come from the same secret, each with a letter of its own.
+        proc make(cipher, sum, iv, main, mac) {
+            alloc of := proc(letter, count) {
+                alloc k := sha.hash(alg, shared + h + to_bytes(letter) + self.id)
+                loop length(k) < count { k += sha.hash(alg, shared + h + k) }
+                return k[:count]
+            }
+            return ciphers.make(cipher, sum, of(main, ciphers.about(cipher)[0]), of(iv, 16), sum == "" ? none : of(mac, ciphers.sum_size(sum)))
+        }
+        alloc c2s := make(g.c2s, g.sum_c2s, "A", "C", "E")
+        alloc s2c := make(g.s2c, g.sum_s2c, "B", "D", "F")
+        self.writes := self.client ? c2s : s2c
+        self.wait := self.client ? s2c : c2s
+        if self.strict { self.write_seq := 0 }
+        self.done := 0
+        self.since := clock_ms()
+        self.my_offer := none
+        self.agreed := none
+        self.using := g
+        if first and not self.client and self.wants_extras {
+            self._send(wire.Out().byte(EXTRAS).number(1).text("server-sig-algs").names(self.o.user_algs).bytes())
+        }
+        alloc held := self.held
+        self.held := []
+        for m in held { self.send(m) }
+        return none
+    }
+
+    proc _switched(m) {
+        if self.wait == none or length(m) != 1 { raise("the other side changes its keys at the wrong time") }
+        self.reads := self.wait
+        self.wait := none
+        self.their_offer := none
+        if self.strict { self.read_seq := 0 }
+        return none
+    }
+
+    proc _extras(m) {
+        alloc i := wire.In(m)
+        i.byte()
+        alloc n := i.number()
+        loop n > 0 and i.left() > 0 {
+            alloc name := i.words()
+            alloc value := i.text()
+            if name == "server-sig-algs" and self.client { self.sign_algs := wire.In(wire.Out().text(value).bytes()).names() }
+            n -= 1
+        }
+        return none
+    }
+
+    # The last word. Nothing may be sent after it.
+    proc bye(why) {
+        # in the middle of new keys it is allowed too
+        self._send(wire.Out().byte(BYE).number(11).text(why).text("").bytes())
+        return none
+    }
+}
+
+proc _read_offer(m) {
+    alloc i := wire.In(m)
+    i.plain(17)
+    alloc o := {ways: i.names(), algs: i.names(), c2s: i.names(), s2c: i.names(), sum_c2s: i.names(), sum_s2c: i.names(),
+        pack_c2s: i.names(), pack_s2c: i.names(), guessed: false}
+    i.names()
+    i.names()
+    o.guessed := i.truth()
+    i.number()
+    return o
+}
+
+proc _first(ours, theirs, what) {
+    for a in ours {
+        if a in theirs { return a }
+    }
+    raise(f"both sides have no way in common: {what}, here {list_join(ours, ", ")}, there {wire.harmless(list_join(theirs, ", "))}")
+}
+
+proc _hash_of(way) { return str_find(way, "p384") > 0 ? "sha384" : str_find(way, "p521") > 0 ? "sha512" : "sha256" }
+
+alloc CURVES := {"ecdh-sha2-nistp256": "p256", "ecdh-sha2-nistp384": "p384", "ecdh-sha2-nistp521": "p521"}
+
+# What both sides find, or none when the other half is no good.
+proc _shared(way, secret, half) {
+    if has_key(CURVES, way) {
+        alloc s := pk.ec_shared(CURVES[way], secret, half)
+        return s == false ? none : s
+    }
+    if way == BOTH {
+        if length(half) != mlkem.BOX + 32 { return none }
+        alloc s := _shared("", secret[1], half[mlkem.BOX:])
+        return s == none ? none : sha.sha256(mlkem.open(secret[0], half[:mlkem.BOX]) + s)
+    }
+    if length(half) != 32 { return none }
+    alloc s := curve.agree(secret, half)
+    # one of the few that lead everybody to the same
+    return s == bytes_repeat(0, 32) ? none : s
+}
