@@ -69,6 +69,7 @@ BESIDE=(
     power
     crash
     archives
+    keep
     installer
     sticks
     backup
