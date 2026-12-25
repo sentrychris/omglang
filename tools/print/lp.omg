@@ -1,0 +1,187 @@
+;;;omg
+
+# lp: prints files, or what comes from other programs.
+#
+#   lp notes.txt cat.jpg            on the usual printer
+#   ls -l | lp -d Office -n 2
+#   lp -o media=A5 -o sides=two-sided-long-edge book.txt
+#
+# The options are those of CUPS, as far as this has them. Text and pictures are drawn
+# here, page by page, and need no driver. A PDF goes as it is to a printer that takes it.
+
+import "../lib/clock.omg" as clock
+import "../unix/lib/cmd.omg" as cmd
+import "lib/choose.omg" as choose
+import "lib/files.omg" as files
+import "lib/make.omg" as make
+import "lib/pages.omg" as pages
+import "lib/paper.omg" as paper
+import "lib/printer.omg" as printer
+import "lib/queue.omg" as queue
+import "lib/testpage.omg" as testpage
+import "std/str" as str
+
+alloc USAGE := "[-d PRINTER] [-n COPIES] [-o OPTION[=VALUE]]... [-P PAGES] [-t TITLE] [-cs] [FILE...]"
+
+alloc QUALITY := {"3": "draft", "4": "normal", "5": "best", draft: "draft", normal: "normal", best: "best", high: "best"}
+
+# "a4 landscape sides='two sided'" in one -o is a list.
+proc words(text) {
+    alloc out := []
+    alloc now := ""
+    alloc quote := ""
+    for c in text {
+        if quote != "" {
+            if c == quote { quote := "" } else { now := now + c }
+        } elif c == "\"" or c == "'" {
+            quote := c
+        } elif c == " " or c == "\t" {
+            if now != "" { append(out, now) }
+            now := ""
+        } else {
+            now := now + c
+        }
+    }
+    if now != "" { append(out, now) }
+    return out
+}
+
+proc one_of(value, list, name) {
+    if not has_key(list, value) { cmd.bad_usage(f"{name} can be {list_join(dict_keys(list), ", ")}, not {value}") }
+    return list[value]
+}
+proc fraction(value, name) {
+    try {
+        alloc n := float(value)
+        if n > 0 { return n }
+    } except e { }
+    cmd.bad_usage(f"{name} is a number, not {value}")
+}
+
+# What the options say: `wish` for the printer and `way` for how the pages look.
+proc wishes(given) {
+    alloc wish := {}
+    alloc way := pages.way()
+    for pair in given {
+        if pair[0] != "o" { continue }
+        for word in words(pair[1]) {
+            alloc at := str_find(word, "=")
+            alloc key := at < 0 ? word : word[:at]
+            alloc value := at < 0 ? "true" : word[at + 1:]
+            alloc yes := not (value in ["false", "no", "off"])
+            if key == "media" {
+                # "A4,tray-1,photographic": what is no size is looked for among the rest later
+                alloc parts := str.split(value, ",")
+                wish.size := parts[0]
+                wish.other := parts[1:]
+            } elif key == "sides" {
+                wish.sides := one_of(value, {"one-sided": "one-sided", one: "one-sided", two: "two-sided-long-edge", "two-sided": "two-sided-long-edge", "two-sided-long-edge": "two-sided-long-edge", "two-sided-short-edge": "two-sided-short-edge"}, "sides")
+            } elif key == "print-quality" or key == "quality" {
+                wish.quality := one_of(value, QUALITY, key)
+            } elif key == "print-color-mode" or key == "color" {
+                wish.color := one_of(value, {color: true, "true": true, yes: true, auto: true, monochrome: false, "false": false, no: false, gray: false}, key)
+            } elif key == "copies" {
+                wish.copies := cmd.number(value, "a number of copies")
+            } elif key == "media-source" {
+                wish.source := value
+            } elif key == "media-type" {
+                wish.type := value
+            } elif key == "landscape" {
+                way.lies := yes
+            } elif key == "portrait" {
+                way.lies := not yes
+            } elif key == "orientation-requested" {
+                way.lies := one_of(value, {"3": false, "4": true, "5": true, "6": false}, key)
+            } elif key in ["fit-to-page", "fitplot", "scaling"] {
+                if yes { way.fit := "fit" }
+            } elif key == "print-scaling" {
+                way.fit := one_of(value, {auto: "fit", "auto-fit": "fit", fit: "fit", fill: "fill", "none": "real"}, key)
+            } elif key == "page-ranges" {
+                way.ranges := value
+            } elif key == "cpi" {
+                # Courier with ten letters to an inch has 12 points
+                way.size := 120.0 / fraction(value, key)
+            } elif key == "lpi" {
+                way.high := 72.0 / fraction(value, key)
+            } elif key == "prettyprint" {
+                way.heading := yes
+                way.numbers := yes
+            } else {
+                cmd.bad_usage(f"unknown option {key}")
+            }
+        }
+    }
+    return [wish, way]
+}
+
+# What a word such as tray-1 behind the size of the paper is.
+proc sort_out(wish, p) {
+    for word in has_key(wish, "other") ? wish.other : [] {
+        if has_key(QUALITY, word) { wish.quality := QUALITY[word] } elif word in p.sources { wish.source := word } elif word in p.types { wish.type := word } else {
+            cmd.fail(f"the printer has no {word}, only {list_join(p.sources + p.types, ", ")}")
+        }
+    }
+    if has_key(wish, "source") and not (wish.source in p.sources) { cmd.fail(f"the printer has no {wish.source}, only {list_join(p.sources, ", ")}") }
+    if has_key(wish, "type") and not (wish.type in p.types) { cmd.fail(f"the printer knows no paper {wish.type}, only {list_join(p.types, ", ")}") }
+}
+
+proc print(p, found, wish, way, title, quiet) {
+    alloc d := paper.Document(title)
+    alloc ids := []
+    alloc made := printer.plan(p, wish, false, 2)
+    for f in found {
+        if f.kind == "pdf" { continue }
+        alloc one := pages.of_file(f, made.size, way)
+        # a file begins on a new sheet
+        if length(d.pages) % 2 == 1 and made.sides != "one-sided" { append(d.pages, paper.Page(made.size.w, made.size.h)) }
+        for q in one.pages { append(d.pages, q) }
+    }
+    if length(d.pages) > 0 {
+        alloc all := d.pages
+        d.pages := [all[i] for i in pages.ranges(way.ranges, length(all))]
+        if length(d.pages) == 0 { cmd.fail(f"there are no pages {way.ranges}, only {length(all)} of them") }
+        append(ids, make.job(p, printer.plan(p, wish, make.is_colored(d), length(d.pages)), d, none))
+    }
+    for f in found { if f.kind == "pdf" { append(ids, make.pass(p, printer.plan(p, wish, true, 0), title == "" ? f.title : title, f.bytes, pages.spans(way.ranges))) } }
+    if not quiet { for n in ids { cmd.line(f"request id is {choose.id(queue.read(n))} ({length(found)} file(s))") } }
+}
+
+# For `printers test`
+proc test_page(name) {
+    alloc p := ready(choose.printer(name))
+    cmd.line(f"request id is {choose.id(queue.read(testpage.print(p)))}")
+}
+
+# What the printer can do, under the name that it has here.
+proc ready(to) {
+    alloc p := none
+    try { p := queue.meet(to.uri) } except e { cmd.fail(f"{to.name}: {cmd.why(e)}") }
+    if not choose.is_address(to.name) { p.name := to.name }
+    p.wish := to.wish
+    return p
+}
+
+proc main() {
+    alloc o := cmd.options("d:n:o:P:t:cs", {destination: "d", copies: "n", option: "o", title: "t", pages: "P"})
+    alloc [wish, way] := wishes(o.given)
+    if o.n != none { wish.copies := cmd.number(o.n, "a number of copies") }
+    if has_key(wish, "copies") and (wish.copies < 1 or wish.copies > 999) { cmd.bad_usage("copies can be 1 to 999") }
+    if o.P != none { way.ranges := o.P }
+    try { pages.spans(way.ranges) } except e { cmd.bad_usage(cmd.why(e)) }
+    alloc names := length(o.rest) == 0 ? ["-"] : o.rest
+    # the files first: nobody wants to wait for a printer to hear of a mistyped name
+    alloc found := []
+    for name in names {
+        try {
+            append(found, name == "-" ? files.of(cmd.all_of("-"), "stdin", none) : files.open(name, none))
+        } except e {
+            cmd.complain(f"{name == "-" ? "standard input" : name}: {cmd.why(e)}")
+        }
+    }
+    if length(found) == 0 { return none }
+    alloc title := o.t ?? list_join([f.title for f in found], ", ")
+    alloc p := ready(choose.printer(o.d))
+    wish := {**p.wish, **wish}
+    sort_out(wish, p)
+    try { print(p, found, wish, way, title, o.s > 0) } except e { cmd.fail(f"{p.name}: {cmd.why(e)}") }
+}

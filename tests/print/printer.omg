@@ -1,0 +1,341 @@
+;;;omg
+# A printer for tests/print.sh: it speaks IPP and knows nothing of the code in
+# tools/print, takes jobs, and does what real printers do when something is wrong.
+#
+#   printer PORT DIR KIND
+#
+# KIND is one of KINDS below. What it was asked is in DIR/log, a line for each question,
+# and the documents are DIR/1, DIR/2... Words in the file DIR/mood change how it feels:
+#
+#   paper     there is none: it stops listening in the middle of a document
+#   busy      it takes no more jobs
+#   cut       it hangs up in the middle of the next document (once)
+#   stuck     a job never comes to its end
+#   jam       it gives up what it prints
+#   damaged   it says that the document is damaged
+#   forget    it knows nothing of jobs that are done
+#   silent    it accepts connections and says nothing
+#   garbage   its answers are no IPP
+#   held      somebody has to release jobs with a code
+#
+# Whoever asks is served by a process of its own, and what they have in common is in
+# files.
+
+import "std/str" as str
+
+alloc PORT := int(args[1])
+alloc DIR := args[2]
+alloc KIND := args[3]
+alloc WORK := 300               # ms for a job
+
+alloc OPERATIONS := {"2": "Print-Job", "4": "Validate-Job", "5": "Create-Job", "6": "Send-Document", "8": "Cancel-Job", "9": "Get-Job-Attributes", "10": "Get-Jobs", "11": "Get-Printer-Attributes", "60": "Identify-Printer"}
+
+# --- its files -----------------------------------------------------------------------------------
+
+proc has(word) {
+    try { return word in str.split(str.replace_all(read_file(DIR + "/mood"), "\n", " "), " ") } except e { return false }
+}
+proc not_again(word) {
+    alloc left := [w for w in str.split(str.replace_all(read_file(DIR + "/mood"), "\n", " "), " ") if w != word and w != ""]
+    put("mood", list_join(left, " "))
+}
+proc put(name, text) {
+    alloc h := file_open(f"{DIR}/{name}.{getpid()}", "w")
+    file_write(h, text)
+    file_close(h)
+    file_rename(f"{DIR}/{name}.{getpid()}", f"{DIR}/{name}")
+}
+proc note(text) {
+    alloc h := file_open(DIR + "/log", "ab")
+    file_write(h, string_bytes(text + "\n"))
+    file_close(h)
+}
+# A job is a file "job-N" with a word for its state and when that began.
+proc job(n) {
+    try {
+        alloc w := str.split(read_file(f"{DIR}/job-{n}"), " ")
+        return {state: w[0], at: int(w[1])}
+    } except e { return none }
+}
+proc set_job(n, state) { return put(f"job-{n}", f"{state} {time_ms()}") }
+proc new_job() {
+    alloc n := 1
+    loop true {
+        try {
+            file_close(file_open(f"{DIR}/number-{n}", "x"))
+            return n
+        } except e { n += 1 }
+    }
+}
+
+# --- IPP -----------------------------------------------------------------------------------------
+
+proc wrong(what) {
+    note(f"WRONG: {what}")
+    raise(what)
+}
+
+# One question: {version, what, id, groups: [[tag, [[name, kind, [bytes...]]...]]...], end}
+proc parse(b) {
+    alloc p := 8
+    alloc groups := []
+    alloc last := none
+    loop b[p] != 3 {
+        alloc tag := b[p]
+        p += 1
+        if tag < 16 {
+            append(groups, [tag, []])
+            continue
+        }
+        alloc n := b[p] << 8 | b[p + 1]
+        alloc name := bytes_to_string(b[p + 2:p + 2 + n])
+        p += 2 + n
+        n := b[p] << 8 | b[p + 1]
+        alloc value := b[p + 2:p + 2 + n]
+        p += 2 + n
+        if length(groups) == 0 { wrong("an attribute without a group") }
+        if name != "" {
+            last := [name, tag, []]
+            append(groups[length(groups) - 1][1], last)
+        }
+        append(last[2], [tag, value])
+    }
+    return {version: f"{b[0]}.{b[1]}", what: b[2] << 8 | b[3], id: b[4:8], groups: groups, end: p + 1}
+}
+proc number(v) { return v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3] }
+
+# An attribute in words, collections with their members.
+proc shown(values) {
+    alloc out := []
+    for [tag, v] in values {
+        if tag == 0x21 or tag == 0x23 { append(out, f"{number(v)}") } elif tag == 0x22 { append(out, v[0] == 1 ? "true" : "false") } elif tag == 0x33 { append(out, f"{number(v)}-{number(v[4:])}") } elif tag == 0x34 { append(out, "{") } elif tag == 0x37 { append(out, "}") } elif tag == 0x4A { append(out, bytes_to_string(v) + ":") } else {
+            append(out, bytes_to_string(v))
+        }
+    }
+    return list_join(out, " ")
+}
+proc get(q, name) {
+    for g in q.groups { for a in g[1] { if a[0] == name { return a[2][0][1] } } }
+    return none
+}
+
+class Answer {
+    proc init(q, code) {
+        self.b := [1, 1, code >> 8, code & 255, q.id[0], q.id[1], q.id[2], q.id[3]]
+        self.group(1).put("attributes-charset", 0x47, ["utf-8"]).put("attributes-natural-language", 0x48, ["en"])
+    }
+    proc group(tag) {
+        append(self.b, tag)
+        return self
+    }
+    proc piece(tag, name, value) {
+        alloc n := string_bytes(name)
+        self.b := self.b + [tag, 0, length(n)] + [c for c in n] + [length(value) >> 8, length(value) & 255] + [c for c in value]
+        return self
+    }
+    proc put(name, tag, values) {
+        for i, v in values {
+            alloc value := type_of(v) == type_of(1) ? [v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255] : type_of(v) == type_of(true) ? [v ? 1 : 0] : type_of(v) == type_of("") ? string_bytes(v) : v
+            self.piece(tag, i == 0 ? name : "", value)
+        }
+        return self
+    }
+    proc size(name, x, y, border) {
+        self.piece(0x34, name, []).piece(0x4A, "", string_bytes("media-size")).piece(0x34, "", [])
+        self.piece(0x4A, "", string_bytes("x-dimension")).put("", 0x21, [x]).piece(0x4A, "", string_bytes("y-dimension")).put("", 0x21, [y]).piece(0x37, "", [])
+        for side in ["left", "top", "right", "bottom"] { self.piece(0x4A, "", string_bytes(f"media-{side}-margin")).put("", 0x21, [border]) }
+        return self.piece(0x37, "", [])
+    }
+    proc bytes() { return to_bytes(self.b + [3]) }
+}
+
+# --- what it is -----------------------------------------------------------------------------------
+
+alloc KINDS := {
+    # black and white, on both sides, with two trays
+    office: {name: "Office Laser", formats: ["image/pwg-raster", "image/urf"], operations: [2, 5, 6, 8, 9, 10, 11, 60], sides: true, back: "rotated", dots: ["sgray_8"], colors: ["monochrome"], dpi: [300, 600], urf: ["V1.4", "W8", "RS300-600", "DM3"], copies: 99, trays: ["tray-1", "tray-2"]},
+    # in colour, Apple's format only, one copy at a time
+    photo: {name: "Photo & Ink", formats: ["image/urf", "image/jpeg"], operations: [2, 5, 6, 8, 9, 10, 11], sides: false, back: "", dots: [], colors: ["auto", "color", "monochrome"], dpi: [], urf: ["V1.4", "W8", "SRGB24", "RS300", "CP1"], copies: 1, trays: []},
+    # only PDF, and only the one operation that is as old as IPP
+    pdf: {name: "Archive", formats: ["application/pdf", "application/octet-stream"], operations: [2, 8, 9, 11], sides: true, back: "", dots: [], colors: ["color", "monochrome"], dpi: [], urf: [], copies: 99, trays: []},
+    # needs a driver
+    driver: {name: "Needs Driver", formats: ["application/vnd.example"], operations: [2, 8, 9, 11], sides: false, back: "", dots: [], colors: [], dpi: [], urf: [], copies: 1, trays: []}
+}
+
+proc about(q) {
+    alloc k := KINDS[KIND]
+    alloc a := Answer(q, 0).group(4)
+    alloc reasons := has("paper") ? ["media-empty-error"] : has("jam") ? ["media-jam-error"] : has("low") ? ["toner-low-warning"] : ["none"]
+    a.put("printer-uri-supported", 0x45, [f"ipp://127.0.0.1:{PORT}/ipp/print"]).put("printer-name", 0x42, [KIND]).put("printer-info", 0x41, [k.name]).put("printer-make-and-model", 0x41, ["Made Up 1000"])
+    a.put("printer-location", 0x41, ["2nd floor"]).put("printer-state", 0x23, [has("paper") ? 5 : 3]).put("printer-state-reasons", 0x44, reasons)
+    a.put("printer-is-accepting-jobs", 0x22, [not has("closed")]).put("operations-supported", 0x23, k.operations)
+    a.put("document-format-supported", 0x49, k.formats).put("copies-supported", 0x33, [[0, 0, 0, 1, 0, 0, 0, k.copies]])
+    a.put("sides-supported", 0x44, k.sides ? ["one-sided", "two-sided-long-edge", "two-sided-short-edge"] : ["one-sided"]).put("sides-default", 0x44, ["one-sided"])
+    if length(k.colors) > 0 { a.put("print-color-mode-supported", 0x44, k.colors).put("print-color-mode-default", 0x44, [k.colors[0]]) }
+    a.put("print-quality-supported", 0x23, [3, 4, 5]).put("page-ranges-supported", 0x22, [KIND == "pdf"])
+    a.put("media-supported", 0x44, ["iso_a4_210x297mm", "na_letter_8.5x11in", "iso_a5_148x210mm", "custom_min_70x100mm"]).put("media-ready", 0x44, ["iso_a4_210x297mm"]).put("media-default", 0x44, ["iso_a4_210x297mm"])
+    a.size("media-col-default", 21000, 29700, 423)
+    if length(k.trays) > 0 { a.put("media-source-supported", 0x44, k.trays) }
+    a.put("media-type-supported", 0x44, ["stationery", "photographic"])
+    if length(k.dpi) > 0 { a.put("pwg-raster-document-resolution-supported", 0x32, [[0, 0, n >> 8, n & 255, 0, 0, n >> 8, n & 255, 3] for n in k.dpi]).put("pwg-raster-document-type-supported", 0x44, k.dots).put("pwg-raster-document-sheet-back", 0x44, [k.back]) }
+    if length(k.urf) > 0 { a.put("urf-supported", 0x44, k.urf) }
+    a.put("marker-names", 0x42, ["Black", "Waste"]).put("marker-levels", 0x21, [40, 10]).put("marker-colors", 0x42, ["#000000", "none"]).put("marker-types", 0x44, ["toner", "waste-toner"])
+    return a.bytes()
+}
+
+# --- jobs -----------------------------------------------------------------------------------------
+
+proc about_job(q, n) {
+    alloc j := job(n)
+    alloc state := 5
+    if j.state == "new" { state := 3 } elif j.state == "cancelled" { state := 7 } elif has("held") { state := 4 } elif has("paper") { state := 6 } elif has("jam") { state := 8 } elif j.state == "done" { state := 9 } elif not has("stuck") and time_ms() - j.at > WORK {
+        state := 9
+        set_job(n, "done")
+    }
+    if state == 9 and has("forget") { return Answer(q, 0x0406).bytes() }
+    alloc a := Answer(q, 0).group(2).put("job-id", 0x21, [n]).put("job-uri", 0x45, [f"ipp://127.0.0.1:{PORT}/jobs/{n}"]).put("job-state", 0x23, [state]).put("job-state-reasons", 0x44, [state == 8 ? "aborted-by-system" : "none"])
+    if state == 8 { a.put("job-state-message", 0x41, ["the paper is torn"]) }
+    return a.put("job-impressions-completed", 0x21, [state == 9 ? 1 : 0]).bytes()
+}
+
+# Answers a question. `rest` reads the document into a file.
+proc answer(q, rest) {
+    alloc n := get(q, "job-id")
+    if n != none { n := number(n) }
+    alloc k := KINDS[KIND]
+    if not (q.what in k.operations) { return Answer(q, 0x0501).bytes() }
+    if q.what == 11 { return about(q) }
+    if q.what == 60 { return Answer(q, 0).bytes() }
+    if q.what == 5 or q.what == 2 {
+        if has("busy") { return Answer(q, 0x0507).bytes() }
+        n := new_job()
+        set_job(n, "new")
+    }
+    if n == none or job(n) == none { return Answer(q, 0x0406).bytes() }
+    if q.what == 8 {
+        if job(n).state == "done" { return Answer(q, 0x0404).bytes() }
+        set_job(n, "cancelled")
+        return Answer(q, 0).bytes()
+    }
+    if q.what == 6 or q.what == 2 {
+        alloc format := bytes_to_string(get(q, "document-format"))
+        if not (format in k.formats) { return Answer(q, 0x040A).bytes() }
+        rest(f"{DIR}/{n}")
+        if has("damaged") {
+            set_job(n, "cancelled")
+            return Answer(q, 0x0411).bytes()
+        }
+        note(f"it has all of document {n}, {file_info(f"{DIR}/{n}").size} bytes")
+        if job(n).state != "cancelled" { set_job(n, "working") }
+    }
+    return about_job(q, n)
+}
+
+# --- HTTP -----------------------------------------------------------------------------------------
+
+proc serve(h) {
+    alloc b := to_bytes([])
+    loop true {
+        # the head
+        alloc end := -1
+        loop end < 0 {
+            alloc text := bytes_to_string(b[:length(b) < 3000 ? length(b) : 3000])
+            end := str_find(text, "\r\n\r\n")
+            if end >= 0 { break }
+            alloc more := tcp_read(h, 65536)
+            if length(more) == 0 { return none }
+            b := b + more
+        }
+        alloc head := str.split(bytes_to_string(b[:end]), "\r\n")
+        b := b[end + 4:]
+        alloc said := {}
+        for line in head[1:] { said[str.to_lower(line[:str_find(line, ":")])] := str.trim(line[str_find(line, ":") + 1:]) }
+        if has("silent") {
+            loop tcp_read(h, 65536) != to_bytes([]) { }
+            return none
+        }
+        if head[0] != "POST /ipp/print HTTP/1.1" {
+            tcp_write(h, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            continue
+        }
+        if not has_key(said, "content-type") or said["content-type"] != "application/ipp" { wrong("the type of the question") }
+        if not has_key(said, "host") { wrong("no host") }
+        if has_key(said, "expect") { tcp_write(h, "HTTP/1.1 100 Continue\r\n\r\n") }
+        alloc left := int(said["content-length"])
+        # as much as there is of the attributes, which come at once
+        alloc need := left < 60000 ? left : 60000
+        loop length(b) < need and (left < 60000 or not is_whole(b)) {
+            alloc more := tcp_read(h, 65536)
+            if length(more) == 0 { return none }
+            b := b + more
+        }
+        alloc q := parse(b)
+        for g in q.groups { if g[0] == 1 {
+            if length(g[1]) < 3 or g[1][0][0] != "attributes-charset" or g[1][1][0] != "attributes-natural-language" or not (g[1][2][0] in ["printer-uri", "job-uri"]) { wrong("the first attributes") }
+        } }
+        alloc line := [has_key(OPERATIONS, f"{q.what}") ? OPERATIONS[f"{q.what}"] : f"operation {q.what}"]
+        for g in q.groups { for a in g[1] { if not (a[0] in ["attributes-charset", "attributes-natural-language", "printer-uri", "requested-attributes", "requesting-user-name"]) { append(line, f"{a[0]}={shown(a[2])}") } } }
+        if q.what != 11 and q.what != 9 { note(list_join(line, " ")) }
+        left -= q.end
+        b := b[q.end:]
+        proc rest(file) {
+            alloc out := file_open(file, "wb")
+            alloc got := 0
+            loop left > 0 {
+                if got > 100000 {
+                    if has("cut") {
+                        not_again("cut")
+                        note("it hangs up")
+                        tcp_close(h)
+                        exit(0)
+                    }
+                    loop has("paper") { sleep_ms(50) }
+                }
+                if length(b) == 0 { b := tcp_read(h, 65536) }
+                if length(b) == 0 {
+                    note(f"the document {file[length(DIR) + 1:]} breaks off")
+                    exit(0)
+                }
+                file_write(out, b)
+                got += length(b)
+                left -= length(b)
+                b := to_bytes([])
+            }
+            file_close(out)
+            return none
+        }
+        alloc out := answer(q, rest)
+        if has("garbage") { out := to_bytes("<html>Welcome to your printer</html>") }
+        # a document that nobody wanted
+        loop left > length(b) {
+            left -= length(b)
+            b := tcp_read(h, 65536)
+            if length(b) == 0 { return none }
+        }
+        b := b[left:]
+        tcp_write(h, to_bytes(f"HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {length(out)}\r\n\r\n") + out)
+    }
+}
+# Is the end of the attributes in it?
+proc is_whole(b) {
+    try {
+        parse(b)
+        return true
+    } except e {
+        return false
+    }
+}
+
+signal_action("CHLD", "ignore")
+alloc l := tcp_listen("127.0.0.1", PORT)
+note("ready")
+loop true {
+    alloc h := tcp_accept(l)
+    if fork() == 0 {
+        tcp_close(l)
+        # who asked can be gone before the answer
+        try { serve(h) } except e { if not str.contains(f"{e}", "os error") { note(f"broken: {e}") } }
+        exit(0)
+    }
+    tcp_close(h)
+}
