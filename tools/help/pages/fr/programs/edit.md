@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Éditeur de texte
 
@@ -12,6 +12,7 @@ plantage. Le fichier lui-même ne change que lorsque vous l’enregistrez avec `
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: un nouveau texte, en ouvre un, l’enregistre
 - `Ctrl+Shift+S`: l’enregistre sous un autre nom
+- `Ctrl+P`: l’[imprime](print.md), enregistré ou non
 - `Ctrl+W`: ferme ce texte ; `Ctrl+Page Up`, `Ctrl+Page Down` vont aux autres
 - `Ctrl+F`, `F3`: cherche, et cherche le suivant ; `Ctrl+H` remplace
 - `Ctrl+G`: va à une ligne

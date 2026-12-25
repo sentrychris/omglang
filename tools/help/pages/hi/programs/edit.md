@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # टेक्स्ट एडिटर
 
@@ -12,6 +12,7 @@
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: नया पाठ, कोई पाठ खोलता है, उसे सहेजता है
 - `Ctrl+Shift+S`: उसे दूसरे नाम से सहेजता है
+- `Ctrl+P`: उसे [छापता है](print.md), सहेजा गया हो या नहीं
 - `Ctrl+W`: यह पाठ बंद करता है; `Ctrl+Page Up`, `Ctrl+Page Down` दूसरों पर जाते हैं
 - `Ctrl+F`, `F3`: ढूँढता है, और अगला ढूँढता है; `Ctrl+H` बदलता है
 - `Ctrl+G`: किसी पंक्ति पर जाता है

@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Metin düzenleyici
 
@@ -12,6 +12,7 @@ kendisi ancak `Ctrl+S` ile kaydettiğinizde değişir.
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: yeni bir metin, birini açar, onu kaydeder
 - `Ctrl+Shift+S`: başka bir adla kaydeder
+- `Ctrl+P`: kaydedilmiş olsun olmasın [yazdırır](print.md)
 - `Ctrl+W`: bu metni kapatır; `Ctrl+Page Up`, `Ctrl+Page Down` ötekilere gider
 - `Ctrl+F`, `F3`: arar, sonrakini arar; `Ctrl+H` değiştirir
 - `Ctrl+G`: bir satıra gider

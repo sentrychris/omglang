@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # محرر النصوص
 
@@ -11,6 +11,7 @@
 
 - `Ctrl+N` و `Ctrl+O` و `Ctrl+S`: نص جديد، يفتح نصًا، يحفظه
 - `Ctrl+Shift+S`: يحفظه باسم آخر
+- `Ctrl+P`: [يطبعه](print.md)، محفوظًا كان أم لا
 - `Ctrl+W`: يغلق هذا النص؛ و `Ctrl+Page Up` و `Ctrl+Page Down` يذهبان إلى غيره
 - `Ctrl+F` و `F3`: يبحث، ويبحث عن التالي؛ و `Ctrl+H` يستبدل
 - `Ctrl+G`: يذهب إلى سطر
