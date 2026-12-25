@@ -176,6 +176,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
 | [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
 | [`tools/os/kernel/netcfg.omg`](kernel/netcfg.omg) | Where the address comes from: the `sys/address` task does what `/etc/network` says, or asks by DHCP, and checks that nobody else has the address |
+| [`tools/os/kernel/firewall.omg`](kernel/firewall.omg) | Who may call this machine and whom it may call: the rules in `/etc/firewall`, and answers to datagrams, which need no rule |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/vt.omg`](kernel/vt.omg) | The screen of OMG Terminal: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
@@ -271,6 +272,33 @@ Programs can read `/proc/net/status`, which has a word and its value on each lin
 | `ipv6` | `off`: `/etc/network` has switched it off |
 | `rival` | The Ethernet address of another machine with our address, seen in the last ten minutes |
 | `error` | `line 3`: the line of `/etc/network` that makes no sense |
+
+The file `/etc/firewall` says who may call this machine, and whom it may call. The first rule that fits counts, and what none fits is allowed:
+
+```
+# in or out, allow or refuse or ignore, what, from or to whom
+in allow ping from network
+in allow tcp 22 from 192.168.1.0/24
+in allow udp 5000-5010 from 2001:db8:7::/64
+out refuse tcp 25
+in refuse
+```
+
+- What: `tcp` or `udp`, with a port or several if you like, `ping`, or `any`, which can be left out.
+- From whom (`in`) or to whom (`out`): an address, an address with the number of bits that have to be the same, or `network`, all machines that are reached without a router. Without it, everybody.
+- `refuse` answers as if nobody were there. `ignore` says nothing, also where nobody listens.
+
+Only the beginning of something is looked at. A connection that exists goes on when the rules change, and answers to a datagram need no rule for two minutes, in either direction. Programs on the machine can always call each other. DHCP, DNS and what IPv6 needs to find its neighbours are not concerned either. Raw sockets, which only root can open, hear everything.
+
+As long as there is no `/etc/firewall`, the rules in `/usr/lib/firewall` count. A disk with [all of the system](#all-of-the-system) has that file: it lets nobody in but answers a ping from the same network. The plain disk has neither file, and then everything is allowed. The kernel looks again within a second or so after something was written to the disk. When a line makes no sense, the rules from before go on. If there are none, nobody can call the machine. The command [`firewall`](../unix/) shows the rules and changes them. It reads what the kernel says in `/proc/net/firewall`:
+
+| | |
+| --- | --- |
+| `state` | `off` (there is no file), `on`, or `closed` (the first file made no sense, and nobody can call) |
+| `file` | Where the rules are from |
+| `error` | `line 3`: the line that makes no sense, or `it cannot be read` |
+| `rule` | How often it was the one that counted, and the rule |
+| `turned` | How often somebody was turned away, how many seconds ago the last time, `in` or `out`, what, the port, and the other machine. The last eight |
 
 Random numbers for the network and for programs come from ChaCha20. Its key takes in `RDRAND`, where the CPU has it, and the exact time of every interrupt, and is replaced after every use, so that a later look at the kernel's memory does not tell what earlier numbers were. Without `RDRAND`, programs that ask for random numbers in the first 2.6 seconds after the start wait until enough interrupts have come in. Neither this code nor the browser's TLS has been reviewed by a cryptographer.
 

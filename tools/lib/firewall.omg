@@ -1,0 +1,189 @@
+;;;omg
+
+# tools/lib/firewall.omg
+#
+# /etc/firewall, the file that says who may call this machine: what its lines
+# mean, and how to change them. The kernel reads it itself
+# (tools/os/kernel/firewall.omg) and has to agree with this file about every
+# line; tests/os-net/lines.omg has examples for both.
+
+import "std/str" as str
+
+alloc PATH := "/etc/firewall"
+alloc SYSTEM := "/usr/lib/firewall"     # counts as long as there is no PATH
+alloc WHAT := ["allow", "refuse", "ignore"]
+alloc MOST := 256                       # rules
+alloc LONGEST := 16383                  # bytes in the file
+
+# === addresses ==============================================================
+
+proc number(text, most) {
+    if text == "" or length(text) > 5 { return none }
+    for c in text {
+        if not str.is_digit(c) { return none }
+    }
+    return int(text) <= most ? int(text) : none
+}
+
+# "192.168.1.7" as four numbers, or none.
+proc four(text) {
+    alloc out := []
+    for part in str.split(text, ".") {
+        alloc n := length(part) > 3 ? none : number(part, 255)
+        if n == none { return none }
+        append(out, n)
+    }
+    return length(out) == 4 ? out : none
+}
+
+# One side of "::", as words of 16 bits, or none.
+proc words(text) {
+    alloc out := []
+    if text == "" { return out }
+    alloc parts := str.split(text, ":")
+    for i, part in parts {
+        if "." in part and i == length(parts) - 1 {
+            alloc v4 := four(part)
+            if v4 == none { return none }
+            append(out, v4[0] * 256 + v4[1])
+            append(out, v4[2] * 256 + v4[3])
+            continue
+        }
+        if part == "" or length(part) > 4 { return none }
+        alloc v := 0
+        for c in str.to_lower(part) {
+            alloc digit := str_find("0123456789abcdef", c)
+            if digit < 0 { return none }
+            v := v * 16 + digit
+        }
+        append(out, v)
+    }
+    return out
+}
+
+# How many bits an address has: 32, 128, or none when it is not one.
+proc bits_of(text) {
+    if not (":" in text) { return four(text) == none ? none : 32 }
+    alloc at := str_find(text, "::")
+    if at < 0 {
+        alloc all := words(text)
+        return all == none or length(all) != 8 ? none : 128
+    }
+    alloc [left, right] := [words(text[:at]), words(text[at + 2:])]
+    if left == none or right == none { return none }
+    if length(left) + length(right) > 7 { return none }
+    return 128
+}
+
+# === a rule =================================================================
+
+# What a line says: none when that is nothing, else
+#   {out, what, proto, low, high, place}
+# proto is "tcp", "udp", "ping" or "any", low is 0 for all ports, and place is "",
+# "network" or an address with its /BITS. A line that makes no sense raises an
+# error with the reason.
+proc rule(line) {
+    alloc hash := str_find(line, "#")
+    if hash >= 0 { line := line[:hash] }
+    alloc w := [p for p in str.split(str.replace_all(str.replace_all(line, "\t", " "), "\r", " "), " ") if p != ""]
+    if length(w) == 0 { return none }
+    if w[0] != "in" and w[0] != "out" { raise(f"a rule begins with in or out, not with '{w[0]}'") }
+    alloc r := {out: w[0] == "out", what: "", proto: "any", low: 0, high: 65535, place: ""}
+    if length(w) < 2 { raise("allow, refuse or ignore is missing") }
+    if not (w[1] in WHAT) { raise(f"allow, refuse or ignore belongs where '{w[1]}' is") }
+    r.what := w[1]
+    alloc at := 2
+    if length(w) > at and w[at] in ["tcp", "udp", "ping", "any"] {
+        r.proto := w[at]
+        at += 1
+    }
+    if length(w) > at and str.is_digit(w[at][0]) {
+        if r.proto != "tcp" and r.proto != "udp" { raise(f"write tcp or udp in front of the port {w[at]}") }
+        alloc ends := str.split(w[at], "-")
+        alloc low := number(ends[0], 65535)
+        alloc high := length(ends) == 1 ? low : number(ends[1], 65535)
+        if length(ends) > 2 or low == none or high == none or low == 0 { raise(f"'{w[at]}' is not a port from 1 to 65535") }
+        if high < low { raise(f"in '{w[at]}' the second port is the smaller one") }
+        r.low := low
+        r.high := high
+        at += 1
+    }
+    if length(w) == at { return r }
+    alloc side := r.out ? "to" : "from"
+    if w[at] != side {
+        if w[at] == "to" or w[at] == "from" { raise(f"{w[0]} goes with {side}, not with {w[at]}") }
+        raise(f"'{w[at]}' does not belong here")
+    }
+    if length(w) == at + 1 { raise(f"an address is missing after {side}") }
+    r.place := place(w[at + 1])
+    if length(w) > at + 2 { raise(f"'{w[at + 2]}' does not belong here") }
+    return r
+}
+
+proc place(text) {
+    if text == "network" { return text }
+    alloc [address, bits] := [text, none]
+    alloc slash := str_find(text, "/")
+    if slash >= 0 { address := text[:slash] }
+    alloc all := bits_of(address)
+    if all == none { raise(f"'{address}' is not an address") }
+    if slash < 0 { return text }
+    bits := number(text[slash + 1:], all)
+    if bits == none { raise(f"'{text[slash:]}' is not a number of bits up to {all}") }
+    return bits == all ? address : f"{address}/{bits}"
+}
+
+# A rule as a line. The kernel writes them the same way, except that it
+# shortens addresses.
+proc text(r) {
+    alloc s := (r.out ? "out " : "in ") + r.what
+    if r.proto != "any" { s := s + " " + r.proto }
+    if r.low > 0 { s := s + " " + ports(r) }
+    if r.place != "" { s := s + (r.out ? " to " : " from ") + r.place }
+    return s
+}
+
+proc ports(r) { return r.low == r.high ? f"{r.low}" : f"{r.low}-{r.high}" }
+
+# === the file ===============================================================
+
+# The lines of a file: [{line, rule, why}]. `why` says what is wrong with one,
+# else it is "".
+proc read(content) {
+    alloc out := []
+    alloc lines := str.split(content, "\n")
+    if lines[length(lines) - 1] == "" { list_pop(lines) }
+    for line in lines {
+        alloc e := {line: line, rule: none, why: ""}
+        try {
+            e.rule := rule(line)
+        } except err {
+            e.why := err
+        }
+        append(out, e)
+    }
+    return out
+}
+
+proc rules(lines) { return [l.rule for l in lines if l.rule != none] }
+
+# The number of the first line that makes no sense, from 1, or 0.
+proc bad(lines) {
+    for i, l in lines {
+        if l.why != "" { return i + 1 }
+    }
+    return 0
+}
+
+# A new rule comes in front of the others, because the first one that fits
+# counts. If it was there already, it moves.
+proc add(lines, r) {
+    alloc out := without(lines, text(r))
+    alloc at := 0
+    loop at < length(out) and out[at].rule == none and out[at].why == "" { at += 1 }
+    return out[:at] + [{line: text(r), rule: r, why: ""}] + out[at:]
+}
+
+proc without(lines, rule_text) { return [l for l in lines if l.rule == none or text(l.rule) != rule_text] }
+
+proc content(lines) { return list_join([l.line + "\n" for l in lines], "") }

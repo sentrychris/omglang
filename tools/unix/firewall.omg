@@ -1,0 +1,183 @@
+;;;omg
+
+# firewall: who may call this machine, and whom it may call. Shows what the
+# rules in /etc/firewall have done, and changes them. As long as there is no
+# such file, those of the system count, in /usr/lib/firewall, and the first
+# change begins with them.
+#
+#   firewall                                  the rules, and who was turned away
+#   firewall allow tcp 22 from network        a new rule, in front of the others
+#   firewall out refuse tcp 25                about calls from here
+#   firewall remove 2                         the second rule goes
+#   firewall check [FILE]                     does each line make sense?
+#
+# --root DIR is in front of all files, for trying out.
+
+import "../lib/firewall.omg" as rules
+import "../lib/users.omg" as users
+import "lib/cmd.omg" as cmd
+
+cmd.st.usage := "[[in|out] allow|refuse|ignore [tcp|udp|ping|any] [PORT[-PORT]] [from|to ADDRESS[/BITS]|network]]\n       firewall remove NUMBER...\n       firewall check [FILE]"
+
+alloc root := ""
+
+proc reason(e) {
+    alloc at := str_find(e, "Error: ")
+    return at < 0 ? e : e[at + 7:]
+}
+
+# The file that counts: ours, or that of the system.
+proc file_now() { return file_exists(root + rules.PATH) or not file_exists(root + rules.SYSTEM) ? rules.PATH : rules.SYSTEM }
+
+# Its lines, none when it is not there.
+proc lines_now() {
+    alloc path := root + file_now()
+    return file_exists(path) ? rules.read(read_file(path)) : []
+}
+
+# === showing ================================================================
+
+# What the kernel says: {state, file, bad, rules: [[hits, text]], turned: [[...]]}.
+# bad is the number of a line, or -1 when the file cannot be read.
+proc kernel() {
+    alloc k := {state: "", file: "", bad: 0, rules: [], turned: []}
+    alloc path := root + "/proc/net/firewall"
+    if not file_exists(path) { return k }
+    for line in cmd.fields_of(read_file(path), "\n") {
+        alloc w := cmd.fields_of(line, " ")
+        if length(w) < 2 { continue }
+        if w[0] == "state" { k.state := w[1] }
+        if w[0] == "file" { k.file := w[1] }
+        if w[0] == "error" { k.bad := w[1] == "line" ? int(w[2]) : -1 }
+        if w[0] == "rule" { append(k.rules, [int(w[1]), list_join(w[2:], " ")]) }
+        if w[0] == "turned" { append(k.turned, w[1:]) }
+    }
+    return k
+}
+
+proc times(n) { return n == 1 ? "once" : f"{n} times" }
+
+proc ago(s) {
+    if s < 60 { return f"{s} s ago" }
+    if s < 3600 { return f"{s // 60} min ago" }
+    return f"{s // 3600} h ago"
+}
+
+proc show() {
+    alloc k := kernel()
+    if k.state == "" { cmd.fail("this system has no /proc/net/firewall") }
+    if k.state == "off" { cmd.line("Everybody may call this machine: there is no /etc/firewall.") }
+    if k.state == "closed" { cmd.line("Nobody can call this machine.") }
+    if k.bad > 0 {
+        alloc lines := lines_now()
+        alloc why := ""
+        if k.bad <= length(lines) { why := ": " + reason(lines[k.bad - 1].why) }
+        cmd.line(f"Line {k.bad} of {k.file} makes no sense{why}.")
+    }
+    if k.bad < 0 { cmd.line(f"{k.file} cannot be read.") }
+    if k.bad != 0 and k.state == "on" { cmd.line("The rules from before go on:") }
+    if k.state == "on" {
+        alloc wide := 0
+        for r in k.rules {
+            if length(r[1]) > wide { wide := length(r[1]) }
+        }
+        for i, r in k.rules {
+            alloc hits := r[0] == 0 ? "" : times(r[0])
+            alloc start := cmd.pad_left(f"{i + 1}", 3) + "  "
+            cmd.line(hits == "" ? start + r[1] : start + cmd.pad_right(r[1], wide + 2) + hits)
+        }
+        cmd.line("What no rule is about is allowed.")
+    }
+    if length(k.turned) > 0 {
+        cmd.line("")
+        cmd.line("Turned away:")
+    }
+    # The latest one first.
+    for t in cmd.sorted(k.turned, proc(a, b) { return int(a[1]) < int(b[1]) }) {
+        # [how often, seconds, in or out, what, port, address]; "what" can be missing
+        alloc [way, port, address] := [t[2], t[length(t) - 2], t[length(t) - 1]]
+        alloc what := length(t) == 6 ? t[3] : "something else"
+        if port != "0" { what := what + " " + port }
+        cmd.line(f"  {what} {way == "in" ? "from" : "to"} {address}, {times(int(t[0]))}, {ago(int(t[1]))}")
+    }
+    return none
+}
+
+# === changing ===============================================================
+
+proc keep(lines) {
+    alloc content := rules.content(lines)
+    if length(rules.rules(lines)) > rules.MOST { cmd.fail(f"more than {rules.MOST} rules") }
+    if length(string_bytes(content)) > rules.LONGEST { cmd.fail("the file gets too long") }
+    try {
+        users.write_lines(root + rules.PATH, [l.line for l in lines], 0o644)
+    } except e {
+        cmd.fail(f"/etc/firewall: {cmd.why(e)}")
+    }
+    # The kernel looks once a second.
+    alloc want := length(rules.rules(lines))
+    alloc tries := 0
+    loop tries < 30 {
+        alloc k := kernel()
+        if k.state == "on" and k.file == rules.PATH and k.bad == 0 and length(k.rules) == want { return none }
+        sleep_ms(100)
+        tries += 1
+    }
+    cmd.warn("the rules are written, but the system does not go by them yet")
+    return none
+}
+
+# A file with a mistake is for a person to repair, not to be written anew.
+proc sound() {
+    alloc lines := lines_now()
+    alloc bad := rules.bad(lines)
+    if bad > 0 { cmd.fail(f"line {bad} of {file_now()} has to be right first: {reason(lines[bad - 1].why)}") }
+    return lines
+}
+
+proc add(words) {
+    alloc r := none
+    if words[0] != "in" and words[0] != "out" { words := ["in"] + words }
+    try {
+        r := rules.rule(list_join(words, " "))
+    } except e {
+        cmd.bad_usage(reason(e))
+    }
+    return keep(rules.add(sound(), r))
+}
+
+proc remove(numbers) {
+    if length(numbers) == 0 { cmd.bad_usage("which one? firewall shows the numbers") }
+    alloc lines := sound()
+    alloc at := [i for i, l in lines if l.rule != none]
+    alloc gone := []
+    for n in numbers {
+        alloc i := cmd.number(n, "rule")
+        if i < 1 or i > length(at) { cmd.fail(f"there is no rule {n}") }
+        append(gone, at[i - 1])
+    }
+    return keep([l for i, l in lines if not (i in gone)])
+}
+
+proc check(path) {
+    if not file_exists(path) { cmd.fail(f"{path}: there is no such file") }
+    alloc lines := rules.read(read_file(path))
+    for i, l in lines {
+        if l.why != "" { cmd.complain(f"{path}: line {i + 1}: {reason(l.why)}") }
+    }
+    if length(rules.rules(lines)) > rules.MOST { cmd.complain(f"{path}: more than {rules.MOST} rules") }
+    return none
+}
+
+proc main() {
+    alloc o := cmd.options("+|r:", {"root": "r"})
+    alloc w := o.rest
+    root := o.r ?? ""
+    if length(w) == 0 { return show() }
+    if w[0] == "remove" { return remove(w[1:]) }
+    if w[0] == "check" and length(w) < 3 { return check(length(w) == 2 ? w[1] : root + file_now()) }
+    if not (w[0] in ["in", "out"] or w[0] in rules.WHAT) { cmd.bad_usage(f"'{w[0]}' is not something to do") }
+    return add(w)
+}
+
+cmd.run("firewall", main)

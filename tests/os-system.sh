@@ -210,6 +210,13 @@ assert_eq "each program runs as who it should" \
     "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
+assert_eq "nobody can call it, until somebody may" "  1  in allow ping from network
+  2  in refuse
+What no rule is about is allowed.
+  1  in allow tcp 8080 from network
+  2  in allow ping from network
+  3  in refuse
+What no rule is about is allowed." "$(oss_file check/firewall)"
 assert_eq "who the shell in the terminal was" "uid=0(root) gid=0(root) groups=0(root)" "$(oss_file check/root)"
 if [ ${#oss_stick[@]} -gt 0 ]; then
     assert_eq "a USB stick is of who is logged in" "root ada" "$(oss_file check/stick | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//')"
