@@ -457,33 +457,30 @@ static const char *omg_strip_mod_prefix_cstr(const char *name) {
 /* Print a Python-style traceback to stderr. Identical layout to the
  * Rust runtime's `format_traceback` (rust/src/vm.rs) so AOT, native
  * interp, and Rust all share the same error UX. */
+static void omg_trace_line(uint32_t file, unsigned line, const char *name) {
+    /* Line 0 is in a proc that the compiler wrote, as for `x is C`. */
+    if (line == 0) return;
+    fprintf(stderr, "  File \"%s\", line %u, in %s\n", omg_lookup_file(file), line, name);
+}
 static void omg_emit_traceback(const char *fullmsg) {
     fprintf(stderr, "Traceback (most recent call last):\n");
     /* Top-level entry: where main called the outermost frame from. */
     if (omg_frame_top > 0) {
         const OmgFrame *first = &omg_frame_stack[0];
-        fprintf(stderr, "  File \"%s\", line %u, in <top-level>\n",
-                omg_lookup_file(first->call_file_idx),
-                (unsigned)first->call_line);
+        omg_trace_line(first->call_file_idx, first->call_line, "<top-level>");
     }
     /* Each intermediate frame's call site sits inside the previous
      * frame's function; name it accordingly. */
     for (int i = 1; i < omg_frame_top; i++) {
         const OmgFrame *f = &omg_frame_stack[i];
-        fprintf(stderr, "  File \"%s\", line %u, in %s\n",
-                omg_lookup_file(f->call_file_idx),
-                (unsigned)f->call_line,
-                omg_frame_stack[i - 1].name);
+        omg_trace_line(f->call_file_idx, f->call_line, omg_frame_stack[i - 1].name);
     }
     /* Error site: pc -> omg_current_*, function is whichever frame
      * we're currently inside (or top-level for zero-frame errors). */
     const char *cur_fn = (omg_frame_top > 0)
         ? omg_frame_stack[omg_frame_top - 1].name
         : "<top-level>";
-    fprintf(stderr, "  File \"%s\", line %u, in %s\n",
-            omg_lookup_file(omg_current_file_idx),
-            (unsigned)omg_current_line,
-            cur_fn);
+    omg_trace_line(omg_current_file_idx, omg_current_line, cur_fn);
     fprintf(stderr, "%s\n", fullmsg);
 }
 
@@ -6694,6 +6691,23 @@ static Value omg_builtin_type_of(Value v) {
         case OMG_CLOSURE: return omg_int(7);
         default:          return omg_int(0);
     }
+}
+
+/* A type that is written in the program: v has to be of one of the kinds,
+ * which are bits with the numbers of type_of. */
+static const unsigned char omg_kind_of_tag[] = {
+    [OMG_NONE] = 0, [OMG_BOOL] = 1, [OMG_INT] = 2, [OMG_FLOAT] = 3, [OMG_STR] = 4,
+    [OMG_LIST] = 5, [OMG_BYTES] = 5, [OMG_DICT] = 6, [OMG_CLOSURE] = 7
+};
+static void __attribute__((noinline, cold)) omg_expect_failed(int kind, const char *what) {
+    static const char *names[] = {"None", "Bool", "Int", "Float", "String", "List", "Dict", "Proc"};
+    char msg[512];
+    snprintf(msg, sizeof msg, "%s, not %s", what, names[kind]);
+    omg_panic("TypeError", msg);
+}
+static inline void omg_expect(Value v, int kinds, const char *what) {
+    int kind = omg_kind_of_tag[v.tag];
+    if (__builtin_expect(!((kinds >> kind) & 1), 0)) omg_expect_failed(kind, what);
 }
 
 /* random_bytes(n): n bytes nobody can guess, from the system, as a

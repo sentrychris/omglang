@@ -286,26 +286,27 @@ function omg_strip_mod_prefix(name) {
 // Python-style traceback. Matches the layout produced by the Rust
 // runtime / AOT path / OMG VM byte-for-byte — a uniform error UX
 // across every implementation.
+//
+// Line 0 is in a proc that the compiler wrote, as for `x is C`.
+function omg_trace_line(file, line, name) {
+    if (Number(line) === 0) return '';
+    return '  File "' + omg_lookup_file(file) + '", line ' + line + ', in ' + name + '\n';
+}
+
 function omg_format_traceback(fullmsg) {
     let out = 'Traceback (most recent call last):\n';
     if (omg_frame_stack.length > 0) {
         const first = omg_frame_stack[0];
-        out += '  File "' + omg_lookup_file(first.file_idx)
-            +  '", line ' + first.line
-            +  ', in <top-level>\n';
+        out += omg_trace_line(first.file_idx, first.line, '<top-level>');
     }
     for (let i = 1; i < omg_frame_stack.length; i++) {
         const f = omg_frame_stack[i];
-        out += '  File "' + omg_lookup_file(f.file_idx)
-            +  '", line ' + f.line
-            +  ', in ' + omg_frame_stack[i - 1].name + '\n';
+        out += omg_trace_line(f.file_idx, f.line, omg_frame_stack[i - 1].name);
     }
     const cur_fn = omg_frame_stack.length > 0
         ? omg_frame_stack[omg_frame_stack.length - 1].name
         : '<top-level>';
-    out += '  File "' + omg_lookup_file(omg_current_file_idx)
-        +  '", line ' + omg_current_line
-        +  ', in ' + cur_fn + '\n';
+    out += omg_trace_line(omg_current_file_idx, omg_current_line, cur_fn);
     out += fullmsg;
     return out;
 }
@@ -1991,6 +1992,14 @@ function omg_type_of(v) {
     if (Array.isArray(v) || v instanceof OmgBytes) return 5n;
     if (v instanceof Map) return 6n;
     return 7n;
+}
+
+// A type that is written in the program: v has to be of one of the kinds,
+// which are bits with the numbers of type_of.
+const _omg_kinds = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Dict', 'Proc'];
+function omg_expect(v, kinds, what) {
+    const kind = Number(omg_type_of(v));
+    if (((kinds >> kind) & 1) === 0) omg_panic('TypeError', what + ', not ' + _omg_kinds[kind]);
 }
 
 // random_bytes(n): n bytes nobody can guess, from the engine's own

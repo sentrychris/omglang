@@ -1292,7 +1292,7 @@ proc pp_depths(code, lo, hi, funcs) {
                 d := d - 2
             } elif op == "STORE_INDEX" {
                 d := d - 3
-            } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" or op == "ATTR" or op == "NOP" or op == "POP_BLOCK" or op == "MAKE_FUNC" {
+            } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" or op == "ATTR" or op == "EXPECT" or op == "NOP" or op == "POP_BLOCK" or op == "MAKE_FUNC" {
                 d := d
             } else {
                 # Every remaining opcode takes two values and leaves one.
@@ -4521,6 +4521,13 @@ alloc MG_GK_TAKES := {
 alloc MG_GK_BYTES := {bytes_repeat: 1, to_bytes: 1, string_bytes: 1, random_bytes: 1, stdin_read_bytes: 1}
 alloc MG_GK_ROOTS := {sqrt: 1, log: 1, sin: 1, cos: 1, tan: 1}
 
+# The kind of a value that is of one of these kinds (see parse_type).
+proc mg_gk_expected(kinds) {
+    if kinds == 4 { return GK_INT }
+    if kinds == 8 { return GK_FLOAT }
+    return kinds & 12 == 0 ? GK_OTHER : GK_ANY
+}
+
 # The kind of `a op b` when the operands are of the kinds a and b.
 proc mg_gk_arith(op, a, b) {
     if a >= GK_OTHER or b >= GK_OTHER {
@@ -4629,6 +4636,12 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
             mg_kinds[i - lo] := ty == TY_FLOAT ? GK_FLOAT : (ty == TY_INT ? GK_INT : GK_OTHER)
         } elif op == "BUILTIN" and has_key(MG_GK_BYTES, mg_code[i][1][0]) {
             mg_kinds[i - lo] := GK_BYTES
+        } elif op == "EXPECT" {
+            mg_kinds[i - lo] := mg_gk_expected(mg_code[i][1][1])
+            if top >= 0 and has_key(loads, top) {
+                # The test of a parameter: it is as if it was stored here.
+                append(stores, [i, loads[top], i])
+            }
         }
         alloc after := i + 1 < hi ? depths[i + 1 - lo] : -1
         if after < 0 {
@@ -4666,6 +4679,8 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
                 alloc a := m[0] >= 0 ? mg_kinds[m[0] - lo] : GK_ANY
                 if op == "NEG" {
                     kind := b >= GK_OTHER ? GK_ANY : b
+                } elif op == "EXPECT" and kind == GK_ANY {
+                    kind := b
                 } elif op == "SLICE" and a == GK_BYTES {
                     kind := GK_BYTES
                 } elif op == "INDEX" and a == GK_BYTES {
@@ -4736,6 +4751,9 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
                 ask := GK_INT
             } elif op == "NOT" {
                 ask := GK_INT
+                both := false
+            } elif op == "EXPECT" {
+                ask := own
                 both := false
             } elif op == "LT" or op == "LE" or op == "GT" or op == "GE" {
                 alloc a := m[0] >= 0 ? mg_kinds[m[0] - lo] : GK_ANY
@@ -4845,6 +4863,10 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
                     stored[disp] := true
                     alloc prev_op := ""
                     if k > lo { prev_op := mg_code[k - 1][0] }
+                    if prev_op == "EXPECT" {
+                        alloc gk := mg_gk_expected(mg_code[k - 1][1][1])
+                        prev_op := gk == GK_INT ? "NOT" : gk == GK_FLOAT ? "DIV" : prev_op
+                    }
                     # `a := b` keeps a an Int if b is made to be one.
                     alloc copied := GK_ANY
                     if op != "MAKE_FUNC" and prev_op == "LOAD" and mg_makers[k - lo] != false and mg_makers[k - lo][1] == k - 1 {
@@ -5084,6 +5106,8 @@ proc mg_feeds_int(k, lo, hi, depths, targets) {
             pops := 1
         } elif op == "INDEX" or has_key(MG_GUESS, op) {
             pops := 2
+        } elif op == "EXPECT" and d == dd {
+            return mg_code[j][1][1] == 4
         } elif op == "STORE_INDEX" {
             # as the value stored, not as the index
             return d == dd
@@ -7504,6 +7528,61 @@ proc mg_fneg_deferred(d) {
 }
 
 # NEG and NOT (bitwise).
+# The tags of the values of these kinds, with the likely ones first.
+proc mg_tags_of(kinds) {
+    alloc tags := []
+    if kinds & 4 != 0 { append(tags, TAG_INT) }
+    if kinds & 16 != 0 { append(tags, TAG_STR) }
+    if kinds & 64 != 0 { append(tags, TAG_DICT) }
+    if kinds & 32 != 0 { tags := tags + [TAG_LIST, TAG_BYTES] }
+    if kinds & 8 != 0 { append(tags, TAG_FLOAT) }
+    if kinds & 2 != 0 { append(tags, TAG_BOOL) }
+    if kinds & 128 != 0 { append(tags, TAG_CLOSURE) }
+    if kinds & 1 != 0 { append(tags, TAG_NONE) }
+    return tags
+}
+
+# The value on top has to be of one of these kinds; it stays. After that
+# its kind is known, in the fast version also that of the variable it came
+# from.
+proc mg_expect(text, kinds) {
+    alloc at := mg_vn - 1
+    alloc e := mg_vs[at]
+    alloc tags := mg_tags_of(kinds)
+    alloc known := mg_const_tag(e)
+    if known >= 0 and known in tags {
+        return false
+    }
+    alloc wrong := x_new_label()
+    append(mg_deferred, ["expect", wrong, mg_at, e, text])
+    if known >= 0 {
+        x_jmp(wrong)
+        return false
+    }
+    alloc right := x_new_label()
+    alloc last := length(tags) - 1
+    for i, tag in tags {
+        mg_tag_cmp(e, 0, tag)
+        if i < last {
+            x_jcc(CC_E, right)
+        } else {
+            x_jcc(CC_NE, wrong)
+        }
+    }
+    x_bind(right)
+    if last == 0 and (tags[0] == TAG_INT or tags[0] == TAG_FLOAT or tags[0] == TAG_BOOL) {
+        alloc ty := tags[0] == TAG_INT ? TY_INT : tags[0] == TAG_FLOAT ? TY_FLOAT : TY_BOOL
+        if e[0] == VK_ACC {
+            mg_vs[at] := [VK_ACC, ty]
+        } elif e[0] == VK_STK {
+            mg_vs[at] := [VK_STK, ty, e[2]]
+        } elif mg_fast and e[1] == RBP and ty != TY_BOOL {
+            mg_facts[e[2]] := [e[2], tags[0], -1]
+        }
+    }
+    return false
+}
+
 proc mg_unary(op) {
     mg_free_acc(1)
     mg_land()
@@ -8220,6 +8299,29 @@ proc mg_emit_deferred() {
             x_lea(RAX, DATA, gen_str(d[3]))
             x_push(RAX)
             x_call(rw_need("rt_err_overflow"))
+        } elif kind == "expect" {
+            alloc e := d[3]
+            alloc tag := mg_const_tag(e)
+            if tag >= 0 {
+                x_push_i(tag)
+                x_push_i(0)
+                x_push_i(0)
+            } else {
+                if e[0] == VK_ACC {
+                    x_push(RDX)
+                    x_push(RAX)
+                } elif e[0] == VK_VAR {
+                    x_push_m(e[1], e[2] + 8)
+                    x_push_m(e[1], e[2])
+                } else {
+                    x_push_m(RSP, 8)
+                    x_push_m(RSP, 8)
+                }
+                x_push_i(mg_needs_drop(e) ? 1 : 0)
+            }
+            x_lea(RAX, DATA, gen_str(d[4]))
+            x_push(RAX)
+            x_call(rw_need("rt_err_expect"))
         } elif kind == "stack" {
             x_call(rw_need("rt_err_stack"))
         } elif kind == "handler" {
@@ -8529,6 +8631,8 @@ proc mg_run(lo, hi, depths, jl) {
             mg_generic("rt_emit", 1, [], -1)
         } elif op == "ASSERT" {
             mg_generic("rt_assert", 1, [], -1)
+        } elif op == "EXPECT" {
+            mg_expect(arg[0], arg[1])
         } elif op == "MAKE_FUNC" {
             mg_make_func(arg, i)
         } elif op == "SETUP_EXCEPT" {
