@@ -138,7 +138,7 @@ kill -9 $p_khigh
 wait $p_khigh 2>/dev/null
 sleep 0.1
 assert_eq "a killed program is off the list, the other still on it" \
-    $'all\t100 %\t\nN\t100 %\tOMG' "$(at killed "$WORK/volume" 2>&1 | sed 's/^[0-9]*\t/N\t/')"
+    $'all\t100 %\t\nN\t100 %\tpattern' "$(at killed "$WORK/volume" 2>&1 | sed 's/^[0-9]*\t/N\t/')"
 
 wait $p_manners
 assert_eq "what programs get that behave badly" "$(cat "$REPO_ROOT/tests/sound/manners.want")" \
@@ -182,9 +182,9 @@ p_low=$!
 sleep 0.2
 id=$(at built "$WORK/volume" 2>&1 | sed -n '2s/\t.*//p')
 at built "$WORK/volume" 80 && at built "$WORK/volume" -30 && at built "$WORK/volume" "$id" 25 && at built "$WORK/volume" "$id" +5
-assert_eq "for all and for one" $'all\t50 %\t\n'"$id"$'\t30 %\tOMG' "$(at built "$WORK/volume" 2>&1)"
+assert_eq "for all and for one" $'all\t50 %\t\n'"$id"$'\t30 %\tpattern' "$(at built "$WORK/volume" 2>&1)"
 at built "$WORK/volume" mute && at built "$WORK/volume" "$id" mute
-assert_eq "muted" $'all\tmuted\t\n'"$id"$'\tmuted\tOMG' "$(at built "$WORK/volume" 2>&1)"
+assert_eq "muted" $'all\tmuted\t\n'"$id"$'\tmuted\tpattern' "$(at built "$WORK/volume" 2>&1)"
 at built "$WORK/volume" unmute
 assert_eq "a program that is not there" "volume: there is no such program" "$(at built "$WORK/volume" 9999 50 2>&1)"
 assert_eq "a number that is none" "volume: there is no such program" "$(at built "$WORK/volume" -1 50 2>&1)"
@@ -203,7 +203,7 @@ if command -v pactl >/dev/null 2>&1; then
     assert_contains "left and right keep their distance" "39322 /  60%" "$(at built pactl get-sink-volume omg 2>&1 | head -1)"
     assert_contains "and the other side" "19661 /  30%" "$(at built pactl get-sink-volume omg 2>&1 | head -1)"
     at built pactl set-sink-volume omg 90% 2>/dev/null
-    assert_eq "pactl sets our volumes" $'all\t90 %\t\n'"$id"$'\t60 %\tOMG' "$(at built "$WORK/volume" 2>&1)"
+    assert_eq "pactl sets our volumes" $'all\t90 %\t\n'"$id"$'\t60 %\tpattern' "$(at built "$WORK/volume" 2>&1)"
 else
     echo "  (pactl checks skipped: PulseAudio's tools are not installed)"
 fi
