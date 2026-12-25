@@ -1,0 +1,881 @@
+;;;omg
+
+# tools/audio/silk.omg
+#
+# The part of Opus for speech, called SILK (RFC 6716, section 4.2). opus.omg
+# uses it.
+#
+# Speech is told by how it is made: a buzz or a noise (the pulses), which
+# repeats itself when the voice sounds, goes through a throat (a filter of 10
+# or 16 numbers) that slowly changes its shape. All is worked out in whole
+# numbers of 32 bits with a fixed place for the point, exactly as the
+# reference program does, so the sound is the same to the last bit.
+
+import "odds.omg" as odds
+import "silk_tables.omg" as t
+
+alloc ORDER := 16                      # the longest filter
+
+# Numbers of 32 and 16 bits: what does not fit wraps around, or stops at the end.
+proc wrap(v) { return ((v + 0x80000000) & 0xFFFFFFFF) - 0x80000000 }
+proc most(v) { return v > 0x7FFFFFFF ? 0x7FFFFFFF : v < -0x80000000 ? -0x80000000 : v }
+proc short(v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v }
+proc low16(v) { return ((v + 32768) & 0xFFFF) - 32768 }
+proc size(v) { return v < 0 ? 0 - v : v }
+proc between(v, a, b) { return v < a ? a : v > b ? b : v }
+
+# How many bits are free in 32 before v, less one for the sign.
+proc room(v) { return 31 - odds.width(size(v)) }
+
+# about 2 ^ q / b
+proc inverse(b, q) {
+    alloc free := room(b)
+    alloc n := b << free
+    alloc inv := 0x1FFFFFFF // (n >> 16)
+    alloc err := ((1 << 29) - ((n * inv) >> 16)) << 3
+    alloc r := wrap((inv << 16) + ((err * inv) >> 16))
+    alloc less := 61 - free - q
+    return less <= 0 ? most(r << (0 - less)) : less < 32 ? r >> less : 0
+}
+
+# about a * 2 ^ q / b
+proc ratio(a, b, q) {
+    alloc free_a := room(a)
+    alloc free_b := room(b)
+    alloc n := a << free_a
+    alloc d := b << free_b
+    alloc inv := 0x1FFFFFFF // (d >> 16)
+    alloc r := (n * inv) >> 16
+    n := wrap(n - (((d * r) >> 32) << 3))
+    r := wrap(r + ((n * inv) >> 16))
+    alloc less := 29 + free_a - free_b - q
+    return less < 0 ? most(r << (0 - less)) : less < 32 ? r >> less : 0
+}
+
+# --- the shape of the throat -------------------------------------------------------------------
+
+class Shapes {
+    proc init(order, step, first, weight, first_p, select, fine_p, guess, apart) {
+        self.order := order
+        self.step := step
+        self.first := first
+        self.weight := weight
+        self.first_p := first_p
+        self.select := select
+        self.fine_p := fine_p
+        self.guess := guess
+        self.apart := apart
+    }
+
+    # Where the odds of each finer step are, and how much it depends on the
+    # one after it.
+    proc ways(which) {
+        alloc at := []
+        alloc guess := []
+        alloc n := self.order
+        for i in 0..n // 2 {
+            alloc v := self.select[which * n // 2 + i]
+            append(at, ((v >> 1) & 7) * 9)
+            append(guess, self.guess[2 * i + (v & 1) * (n - 1)])
+            append(at, ((v >> 5) & 7) * 9)
+            append(guess, self.guess[2 * i + ((v >> 4) & 1) * (n - 1) + 1])
+        }
+        return [at, guess]
+    }
+
+    # The frequencies of the filter from what the packet says.
+    proc frequencies(steps) {
+        alloc n := self.order
+        alloc [at, guess] := self.ways(steps[0])
+        alloc out := list_repeat(0, n)
+        alloc last := 0
+        alloc i := n - 1
+        loop i >= 0 {
+            alloc v := steps[i + 1] << 10
+            v := v > 0 ? v - 102 : v < 0 ? v + 102 : 0
+            last := ((last * guess[i]) >> 8) + ((v * self.step) >> 16)
+            alloc w := self.weight[steps[0] * n + i]
+            alloc d := last << 14
+            d := d < 0 ? 0 - (0 - d) // w : d // w
+            out[i] := between(d + (self.first[steps[0] * n + i] << 7), 0, 32767)
+            i -= 1
+        }
+        self.settle(out)
+        return out
+    }
+
+    # They must grow, and be a little apart.
+    proc settle(f) {
+        alloc n := self.order
+        alloc apart := self.apart
+        for turn in 0..20 {
+            alloc least := f[0] - apart[0]
+            alloc which := 0
+            for i in 1..n {
+                alloc d := f[i] - f[i - 1] - apart[i]
+                if d < least {
+                    least := d
+                    which := i
+                }
+            }
+            alloc d := 32768 - f[n - 1] - apart[n]
+            if d < least {
+                least := d
+                which := n
+            }
+            if least >= 0 { return none }
+            if which == 0 {
+                f[0] := apart[0]
+            } elif which == n {
+                f[n - 1] := 32768 - apart[n]
+            } else {
+                alloc half := apart[which] >> 1
+                alloc low := half
+                for k in 0..which { low += apart[k] }
+                alloc high := 32768 - half
+                for k in which + 1..n + 1 { high -= apart[k] }
+                alloc middle := (f[which - 1] + f[which] + 1) >> 1
+                middle := low > high ? between(middle, high, low) : between(middle, low, high)
+                f[which - 1] := middle - half
+                f[which] := middle - half + apart[which]
+            }
+        }
+        for i in 1..n {
+            alloc v := f[i]
+            alloc k := i - 1
+            loop k >= 0 and f[k] > v {
+                f[k + 1] := f[k]
+                k -= 1
+            }
+            f[k + 1] := v
+        }
+        if f[0] < apart[0] { f[0] := apart[0] }
+        for i in 1..n {
+            alloc v := short(f[i - 1] + apart[i])
+            if f[i] < v { f[i] := v }
+        }
+        if f[n - 1] > 32768 - apart[n] { f[n - 1] := 32768 - apart[n] }
+        alloc i := n - 2
+        loop i >= 0 {
+            if f[i] > f[i + 1] - apart[i + 1] { f[i] := f[i + 1] - apart[i + 1] }
+            i -= 1
+        }
+        return none
+    }
+}
+
+alloc NARROW := Shapes(10, 11796, t.NARROW_FIRST, t.NARROW_WEIGHT, t.NARROW_FIRST_P, t.NARROW_SELECT, t.NARROW_FINE_P, t.NARROW_GUESS, t.NARROW_APART)
+alloc WIDE := Shapes(16, 9830, t.WIDE_FIRST, t.WIDE_WEIGHT, t.WIDE_FIRST_P, t.WIDE_SELECT, t.WIDE_FINE_P, t.WIDE_GUESS, t.WIDE_APART)
+
+alloc PLACE_16 := [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1]
+alloc PLACE_10 := [0, 9, 6, 3, 4, 5, 8, 1, 2, 7]
+
+proc polynomial(c, from, n) {
+    alloc out := list_repeat(0, n + 1)
+    out[0] := 65536
+    out[1] := 0 - c[from]
+    for k in 1..n {
+        alloc f := c[from + 2 * k]
+        out[k + 1] := 2 * out[k - 1] - ((f * out[k] + 32768) >> 16)
+        alloc i := k
+        loop i > 1 {
+            out[i] := out[i] + out[i - 2] - ((f * out[i - 1] + 32768) >> 16)
+            i -= 1
+        }
+        out[1] := out[1] - f
+    }
+    return out
+}
+
+# Make a filter milder: each number is made smaller than the one before.
+proc milder(a, n, much) {
+    alloc less := much - 65536
+    for i in 0..n {
+        a[i] := wrap((much * a[i]) >> 16)
+        much += (((much * less) >> 15) + 1) >> 1
+    }
+    return none
+}
+
+# Whether what goes through the filter dies away.
+proc stable(a, n) {
+    alloc sum := 0
+    alloc v := list_repeat(0, n)
+    for i in 0..n {
+        sum += a[i]
+        v[i] := a[i] << 12
+    }
+    if sum >= 4096 { return false }
+    alloc gain := 1 << 30
+    alloc k := n - 1
+    loop k >= 0 {
+        if size(v[k]) > 16773022 { return false }
+        alloc r := 0 - (v[k] << 7)
+        alloc less := (1 << 30) - ((r * r) >> 32)
+        gain := ((gain * less) >> 32) << 2
+        if gain < 107374 { return false }
+        if k == 0 { return true }
+        alloc q := odds.width(less)
+        alloc more := inverse(less, q + 30)
+        for i in 0..(k + 1) >> 1 {
+            alloc x := v[i]
+            alloc y := v[k - i - 1]
+            alloc p := (most(x - ((((y * r) >> 30) + 1) >> 1)) * more >> (q - 1)) + 1 >> 1
+            if p > 0x7FFFFFFF or p < -0x80000000 { return false }
+            v[i] := p
+            p := (most(y - ((((x * r) >> 30) + 1) >> 1)) * more >> (q - 1)) + 1 >> 1
+            if p > 0x7FFFFFFF or p < -0x80000000 { return false }
+            v[k - i - 1] := p
+        }
+        k -= 1
+    }
+    return true
+}
+
+# The filter with these frequencies.
+proc filter(f, n) {
+    alloc place := n == 16 ? PLACE_16 : PLACE_10
+    alloc cosine := t.COSINE
+    alloc c := list_repeat(0, n)
+    for k in 0..n {
+        alloc i := f[k] >> 8
+        c[place[k]] := ((cosine[i] << 8) + (cosine[i + 1] - cosine[i]) * (f[k] & 255) + 8) >> 4
+    }
+    alloc half := n >> 1
+    alloc p := polynomial(c, 0, half)
+    alloc q := polynomial(c, 1, half)
+    alloc a := list_repeat(0, n)
+    for k in 0..half {
+        alloc x := p[k + 1] + p[k]
+        alloc y := q[k + 1] - q[k]
+        a[k] := 0 - y - x
+        a[n - k - 1] := y - x
+    }
+    # each must fit into 16 bits
+    alloc out := false
+    for turn in 0..10 {
+        alloc high := 0
+        alloc which := 0
+        for k in 0..n {
+            if size(a[k]) > high {
+                high := size(a[k])
+                which := k
+            }
+        }
+        high := (high + 16) >> 5
+        if high <= 32767 {
+            out := [(v + 16) >> 5 for v in a]
+            break
+        }
+        if high > 163838 { high := 163838 }
+        milder(a, n, 65470 - ((high - 32767) << 14) // ((high * (which + 1)) >> 2))
+    }
+    if out == false {
+        out := [short((v + 16) >> 5) for v in a]
+        a := [v << 5 for v in out]
+    }
+    for turn in 0..16 {
+        if stable(out, n) { break }
+        milder(a, n, 65536 - (2 << turn))
+        for k in 0..n { out[k] := (a[k] + 16) >> 5 }
+    }
+    return out
+}
+
+# --- from 8, 12 or 16 kHz to 48 ----------------------------------------------------------------
+
+class Rise {
+    proc init(khz) {
+        self.khz := khz
+        self.late := khz == 8 ? 0 : khz == 12 ? 4 : 7
+        self.kept := list_repeat(0, 16)
+        self.a := list_repeat(0, 6)
+        self.b := list_repeat(0, 8)
+        self.step := (((khz * 1000) << 15) // 48000) << 2
+        loop (self.step * 48000) >> 16 < khz * 2000 { self.step += 1 }
+        self.space := list_repeat(0, 20 * khz + 8)
+    }
+
+    # x[from..from + n] as 48 / khz times as many numbers in out.
+    proc up(x, from, n, out) {
+        alloc khz := self.khz
+        alloc begin := self.kept[0:self.late] + x[from:from + khz - self.late]
+        alloc at := self.part(begin, 0, khz, out, 0)
+        from += khz - self.late
+        alloc left := n - khz
+        loop left > 0 {
+            alloc count := left < 10 * khz ? left : 10 * khz
+            at := self.part(x, from, count, out, at)
+            from += count
+            left -= count
+        }
+        for i in 0..self.late { self.kept[i] := x[from + i] }
+        return none
+    }
+
+    proc part(x, from, n, out, at) {
+        alloc y := self.space
+        alloc s := self.a
+        for i in 0..8 { y[i] := self.b[i] }
+        # twice as many
+        alloc [a0, a1, a2] := t.TWICE_A
+        alloc [b0, b1, b2] := t.TWICE_B
+        alloc [s0, s1, s2, s3, s4, s5] := s
+        alloc o := 8
+        for i in from..from + n {
+            alloc v := x[i] << 10
+            alloc d := ((v - s0) * a0) >> 16
+            alloc w := s0 + d
+            s0 := v + d
+            d := ((w - s1) * a1) >> 16
+            alloc z := s1 + d
+            s1 := w + d
+            w := z - s2
+            d := w + ((w * a2) >> 16)
+            w := s2 + d
+            s2 := z + d
+            w := (w + 512) >> 10
+            y[o] := w > 32767 ? 32767 : w < -32768 ? -32768 : w
+            d := ((v - s3) * b0) >> 16
+            w := s3 + d
+            s3 := v + d
+            d := ((w - s4) * b1) >> 16
+            z := s4 + d
+            s4 := w + d
+            w := z - s5
+            d := w + ((w * b2) >> 16)
+            w := s5 + d
+            s5 := z + d
+            w := (w + 512) >> 10
+            y[o + 1] := w > 32767 ? 32767 : w < -32768 ? -32768 : w
+            o += 2
+        }
+        self.a := [s0, s1, s2, s3, s4, s5]
+        # and what is between them
+        alloc c := t.PLACES
+        alloc place := 0
+        alloc step := self.step
+        alloc last := n << 17
+        loop place < last {
+            alloc f := 4 * (((place & 0xFFFF) * 12) >> 16)
+            alloc p := place >> 16
+            alloc v := y[p] * c[f] + y[p + 1] * c[f + 1] + y[p + 2] * c[f + 2] + y[p + 3] * c[f + 3]
+            f := 44 - f
+            v += y[p + 4] * c[f + 3] + y[p + 5] * c[f + 2] + y[p + 6] * c[f + 1] + y[p + 7] * c[f]
+            v := (v + 16384) >> 15
+            out[at] := v > 32767 ? 32767 : v < -32768 ? -32768 : v
+            at += 1
+            place += step
+        }
+        for i in 0..8 { self.b[i] := y[2 * n + i] }
+        return at
+    }
+}
+
+# --- one channel -------------------------------------------------------------------------------
+
+alloc ALONE := 0                       # a frame does not need the one before
+alloc ALONE_NO_SCALE := 1
+alloc AFTER := 2
+
+class Channel {
+    proc init() { self.forget() }
+
+    proc forget() {
+        self.khz := 0
+        self.parts := 4                # of 5 ms in a frame
+        self.part := 0                 # numbers in one
+        self.length := 0               # and in the frame
+        self.memory := 0
+        self.order := 10
+        self.shapes := NARROW
+        self.gain := 65536
+        self.last_gain := 0
+        self.last_shape := list_repeat(0, ORDER)
+        self.fresh := true
+        self.old := list_repeat(0, 480)        # the sound before
+        self.state := list_repeat(0, ORDER)    # of the filter
+        self.lag := 0
+        self.kind := 0                 # of the frame before: 0 quiet, 1 noise, 2 voice
+        self.last_kind := 0            # and of the last that was read
+        self.last_lag := 0
+        self.rise := false
+        self.active := [false, false, false]
+        self.spare := [false, false, false]
+        self.pulses := list_repeat(0, 336)
+        self.done := 0                 # frames of the packet
+        return none
+    }
+
+    proc set_rate(khz, parts) {
+        self.parts := parts
+        self.part := 5 * khz
+        self.length := parts * self.part
+        if self.khz == khz { return none }
+        self.rise := Rise(khz)
+        self.memory := 20 * khz
+        self.order := khz == 16 ? 16 : 10
+        self.shapes := khz == 16 ? WIDE : NARROW
+        self.khz := khz
+        self.restart()
+        self.last_gain := 10
+        return none
+    }
+
+    # As after nothing.
+    proc restart() {
+        self.fresh := true
+        self.lag := 100
+        self.last_gain := 10
+        self.kind := 0
+        self.old := list_repeat(0, 480)
+        self.state := list_repeat(0, ORDER)
+        return none
+    }
+
+    # Read what the packet says of a frame.
+    proc read(active, after) {
+        alloc pick := odds.pick
+        alloc f := Frame()
+        alloc v := active ? pick(t.KIND_ACTIVE_P, 0, 8) + 2 : pick(t.KIND_QUIET_P, 0, 8)
+        f.kind := v >> 1
+        f.high := v & 1
+        f.gains := list_repeat(0, self.parts)
+        f.gains[0] := after == AFTER ? pick(t.GAIN_STEP_P, 0, 8) : 8 * pick(t.GAIN_P, 8 * f.kind, 8)
+        if after != AFTER { f.gains[0] := f.gains[0] + pick(t.EVEN8_P, 0, 8) }
+        for i in 1..self.parts { f.gains[i] := pick(t.GAIN_STEP_P, 0, 8) }
+        alloc shapes := self.shapes
+        alloc which := pick(shapes.first_p, 32 * (f.kind >> 1), 8)
+        alloc at := shapes.ways(which)[0]
+        f.shape := [which]
+        for i in 0..shapes.order {
+            v := pick(shapes.fine_p, at[i], 8)
+            if v == 0 {
+                v -= pick(t.FINE_MORE_P, 0, 8)
+            } elif v == 8 {
+                v += pick(t.FINE_MORE_P, 0, 8)
+            }
+            append(f.shape, v - 4)
+        }
+        f.way := self.parts == 4 ? pick(t.BETWEEN_P, 0, 8) : 4
+        if f.kind == 2 {
+            alloc step := after == AFTER and self.last_kind == 2 ? pick(t.LAG_STEP_P, 0, 8) : 0
+            if step > 0 {
+                f.lag := low16(self.last_lag + step - 9)
+            } else {
+                f.lag := pick(t.LAG_P, 0, 8) * (self.khz >> 1)
+                f.lag := f.lag + pick(self.khz == 16 ? t.EVEN8_P : self.khz == 12 ? t.EVEN6_P : t.EVEN4_P, 0, 8)
+            }
+            self.last_lag := f.lag
+            alloc p := self.khz == 8 ? (self.parts == 4 ? t.CONTOUR_8_P : t.CONTOUR_SHORT_8_P) : self.parts == 4 ? t.CONTOUR_P : t.CONTOUR_SHORT_P
+            f.contour := pick(p, 0, 8)
+            f.book := pick(t.REPEAT_P, 0, 8)
+            p := f.book == 0 ? t.REPEAT_0_P : f.book == 1 ? t.REPEAT_1_P : t.REPEAT_2_P
+            for i in 0..self.parts { append(f.repeat, pick(p, 0, 8)) }
+            f.scale := after == ALONE ? pick(t.SCALE_P, 0, 8) : 0
+        }
+        self.last_kind := f.kind
+        f.seed := pick(t.EVEN4_P, 0, 8)
+        self.read_pulses(f)
+        return f
+    }
+
+    proc read_pulses(f) {
+        alloc pick := odds.pick
+        alloc x := self.pulses
+        alloc rate := pick(t.RATE_P, 9 * (f.kind >> 1), 8)
+        alloc groups := (self.length + 15) >> 4
+        alloc counts := []
+        alloc more := []
+        for g in 0..groups {
+            alloc n := 0
+            alloc count := pick(t.COUNT_P, 18 * rate, 8)
+            loop count == 17 {
+                n += 1
+                count := pick(t.COUNT_P, 18 * 9 + (n == 10 ? 1 : 0), 8)
+            }
+            append(counts, count)
+            append(more, n)
+        }
+        for g in 0..groups {
+            alloc at := 16 * g
+            if counts[g] == 0 {
+                for i in at..at + 16 { x[i] := 0 }
+            } else {
+                share(x, at, 16, counts[g])
+            }
+        }
+        for g in 0..groups {
+            for i in 16 * g..(more[g] > 0 ? 16 * g + 16 : 0) {
+                alloc v := x[i]
+                for k in 0..more[g] { v := 2 * v + pick(t.LOW_P, 0, 8) }
+                x[i] := v
+            }
+        }
+        alloc at := 7 * (f.high + 2 * f.kind)
+        for g in 0..groups {
+            if counts[g] > 0 or more[g] > 0 {
+                alloc odd := [t.SIGN_P[at + (counts[g] < 6 ? counts[g] : 6)], 0]
+                for i in 16 * g..16 * g + 16 {
+                    if x[i] > 0 and pick(odd, 0, 8) == 0 { x[i] := 0 - x[i] }
+                }
+            }
+        }
+        return none
+    }
+
+    # How loud the parts of a frame are.
+    proc loudness(f, after) {
+        alloc out := []
+        alloc last := self.last_gain
+        for k in 0..self.parts {
+            alloc v := f.gains[k]
+            if k == 0 and after != AFTER {
+                last := v > last - 16 ? v : last - 16
+            } else {
+                v -= 4
+                alloc double := 8 + last
+                last += v > double ? 2 * v - double : v
+            }
+            last := between(last, 0, 63)
+            append(out, power(((1907825 * last) >> 16) + 2090))
+        }
+        self.last_gain := last
+        return out
+    }
+
+    # The sound of a frame into out[2..].
+    proc play(f, after, out) {
+        alloc n := self.order
+        alloc gains := self.loudness(f, after)
+        alloc shape := self.shapes.frequencies(f.shape)
+        alloc second := filter(shape, n)
+        alloc first := second
+        if self.fresh { f.way := 4 }
+        if f.way < 4 {
+            alloc last := self.last_shape
+            first := filter([last[i] + ((f.way * (shape[i] - last[i])) >> 2) for i in 0..n], n)
+        }
+        self.last_shape := shape
+        alloc lags := list_repeat(0, self.parts)
+        if f.kind == 2 {
+            alloc book := self.khz == 8 ? (self.parts == 4 ? t.CONTOUR_8 : t.CONTOUR_SHORT_8) : self.parts == 4 ? t.CONTOUR : t.CONTOUR_SHORT
+            alloc wide := length(book) // self.parts
+            for k in 0..self.parts { lags[k] := between(2 * self.khz + f.lag + book[k * wide + f.contour], 2 * self.khz, 18 * self.khz) }
+        }
+        # the pulses, with a little noise where there are none
+        alloc length := self.length
+        alloc pulses := self.pulses
+        alloc push := list_repeat(0, length)
+        alloc shift := (f.kind == 2 ? (f.high == 1 ? 100 : 32) : f.high == 1 ? 240 : 100) << 4
+        alloc seed := f.seed
+        for i in 0..length {
+            seed := (907633515 + seed * 196314165) & 0xFFFFFFFF
+            alloc p := pulses[i]
+            alloc v := p << 14
+            v := p > 0 ? v - 1280 + shift : p < 0 ? v + 1280 + shift : shift
+            push[i] := seed >= 0x80000000 ? 0 - v : v
+            seed := (seed + p) & 0xFFFFFFFF
+        }
+        alloc memory := self.memory
+        alloc part := self.part
+        alloc s := self.state + list_repeat(0, part)
+        alloc wave := f.kind == 2 ? list_repeat(0, memory + length) : []
+        alloc now := memory                    # in wave
+        for k in 0..self.parts {
+            alloc a := k < 2 ? first : second
+            alloc gain := gains[k]
+            alloc less := inverse(gain, 47)
+            alloc change := 65536
+            if gain != self.gain {
+                change := ratio(self.gain, gain, 16)
+                for i in 0..ORDER { s[i] := wrap((change * s[i]) >> 16) }
+            }
+            self.gain := gain
+            alloc from := k * part
+            if f.kind == 2 {
+                alloc lag := lags[k]
+                if k == 0 or k == 2 and f.way < 4 {
+                    # The sound before, without the throat it went through.
+                    alloc begin := memory - lag - n - 2
+                    alloc old := self.old
+                    if k == 2 {
+                        for i in 0..2 * part { old[memory + i] := out[2 + i] }
+                    }
+                    if k == 0 { less := ((less * t.SCALE[f.scale]) >> 16) << 2 }
+                    alloc o := k * part
+                    for i in memory - lag - 2..memory {
+                        alloc sum := 0
+                        for j in 0..n { sum += old[o + i - 1 - j] * a[j] }
+                        sum := wrap((old[o + i] << 12) - wrap(sum))
+                        wave[now - memory + i] := (less * short(((sum >> 11) + 1) >> 1)) >> 16
+                    }
+                } elif change != 65536 {
+                    for i in now - lag - 2..now { wave[i] := wrap((change * wave[i]) >> 16) }
+                }
+                alloc book := f.book == 0 ? t.REPEAT_0 : f.book == 1 ? t.REPEAT_1 : t.REPEAT_2
+                alloc b := 5 * f.repeat[k]
+                alloc b0 := book[b] << 7
+                alloc b1 := book[b + 1] << 7
+                alloc b2 := book[b + 2] << 7
+                alloc b3 := book[b + 3] << 7
+                alloc b4 := book[b + 4] << 7
+                alloc p := now - lag + 2
+                for i in from..from + part {
+                    alloc v := 2 + ((wave[p] * b0) >> 16) + ((wave[p - 1] * b1) >> 16) + ((wave[p - 2] * b2) >> 16) + ((wave[p - 3] * b3) >> 16) + ((wave[p - 4] * b4) >> 16)
+                    p += 1
+                    v := wrap(push[i] + (wrap(v) << 1))
+                    push[i] := v
+                    wave[now] := wrap(v << 1)
+                    now += 1
+                }
+            }
+            throat(a, n, push, from, part, s, gain >> 6, out, from + 2)
+            for i in 0..ORDER { s[i] := s[part + i] }
+        }
+        self.state := s[0:ORDER]
+        self.kind := f.kind
+        self.fresh := false
+        # keep the last 20 ms
+        alloc old := self.old
+        for i in 0..memory - length { old[i] := old[i + length] }
+        for i in 0..length { old[memory - length + i] := out[2 + i] }
+        self.lag := lags[self.parts - 1]
+        return none
+    }
+}
+
+# What the packet says of a frame.
+class Frame {
+    proc init() {
+        self.kind := 0
+        self.high := 0                 # more noise between the pulses
+        self.gains := []
+        self.shape := []
+        self.way := 4                  # quarters of the way from the shape before
+        self.lag := 0
+        self.contour := 0
+        self.book := 0
+        self.repeat := []
+        self.scale := 0
+        self.seed := 0
+    }
+}
+
+# Share `count` pulses among n places: how many are in the first half, and
+# so on.
+proc share(x, at, n, count) {
+    if n == 1 {
+        x[at] := count
+        return none
+    }
+    alloc left := 0
+    if count > 0 {
+        alloc p := n == 16 ? t.SHARE_3_P : n == 8 ? t.SHARE_2_P : n == 4 ? t.SHARE_1_P : t.SHARE_0_P
+        left := odds.pick(p, t.SHARE_AT[count], 8)
+    }
+    n >>= 1
+    share(x, at, n, left)
+    share(x, at + n, n, count - left)
+    return none
+}
+
+# 2 to the power v / 128, about.
+proc power(v) {
+    if v >= 3967 { return 0x7FFFFFFF }
+    alloc out := 1 << (v >> 7)
+    alloc part := v & 127
+    part += (0 - part * (128 - part) * 174) >> 16
+    return v < 2048 ? out + ((out * part) >> 7) : out + (out >> 7) * part
+}
+
+# Push the pulses through the filter. s holds the 16 numbers before, and
+# gets the new ones behind them.
+proc throat(a, n, push, from, count, s, gain, out, at) {
+    alloc [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] := a[0:10]
+    alloc long := n == 16
+    alloc [b0, b1, b2, b3, b4, b5] := long ? a[10:16] : [0, 0, 0, 0, 0, 0]
+    alloc half := n >> 1
+    alloc p := ORDER
+    for i in from..from + count {
+        alloc v := half + ((s[p - 1] * a0) >> 16) + ((s[p - 2] * a1) >> 16) + ((s[p - 3] * a2) >> 16) + ((s[p - 4] * a3) >> 16) + ((s[p - 5] * a4) >> 16)
+        v += ((s[p - 6] * a5) >> 16) + ((s[p - 7] * a6) >> 16) + ((s[p - 8] * a7) >> 16) + ((s[p - 9] * a8) >> 16) + ((s[p - 10] * a9) >> 16)
+        if long {
+            v += ((s[p - 11] * b0) >> 16) + ((s[p - 12] * b1) >> 16) + ((s[p - 13] * b2) >> 16) + ((s[p - 14] * b3) >> 16) + ((s[p - 15] * b4) >> 16) + ((s[p - 16] * b5) >> 16)
+        }
+        v := most(push[i] + most(wrap(v) << 4))
+        s[p] := v
+        p += 1
+        v := (((((v * gain) >> 16) + 0x80000000) & 0xFFFFFFFF) - 0x80000000 + 128) >> 8
+        out[at] := v > 32767 ? 32767 : v < -32768 ? -32768 : v
+        at += 1
+    }
+    return none
+}
+
+# --- a packet ----------------------------------------------------------------------------------
+
+class Coder {
+    proc init(channels) {
+        self.channels := channels      # that come out
+        self.both := [Channel(), Channel()]
+        self.inside := 0               # channels of the last packet
+        self.middle := [0, 0]          # the last two numbers of the middle and the side
+        self.side := [0, 0]
+        self.guess := [0, 0]           # how much of the side is in the middle
+        self.only := false             # there was no side
+        self.apart := false            # now one, but two before
+        self.x := [list_repeat(0, 322), list_repeat(0, 322)]
+    }
+
+    # Begin a packet of `ms` milliseconds.
+    proc begin(ms, khz, inside) {
+        alloc both := self.both
+        if inside > self.inside { both[1].forget() }
+        alloc apart := inside == 1 and self.inside == 2 and khz == both[0].khz
+        for c in 0..inside {
+            both[c].set_rate(khz, ms == 10 ? 2 : 4)
+            both[c].done := 0
+        }
+        if self.channels == 2 and inside == 2 and self.inside == 1 {
+            self.guess := [0, 0]
+            self.side := [0, 0]
+            alloc r := Rise(khz)
+            alloc from := both[0].rise
+            r.kept := from.kept[:]
+            r.a := from.a[:]
+            r.b := from.b[:]
+            both[1].rise := r
+        }
+        self.inside := inside
+        self.apart := apart
+        alloc frames := ms <= 20 ? 1 : ms // 20
+        for c in 0..inside {
+            for i in 0..frames { both[c].active[i] := odds.rare(1) }
+            both[c].spare[0] := odds.rare(1)
+        }
+        for c in 0..inside {
+            alloc any := both[c].spare[0]
+            both[c].spare := [any, false, false]
+            if any and frames > 1 {
+                alloc v := odds.pick(frames == 2 ? t.SPARE_2_P : t.SPARE_3_P, 0, 8) + 1
+                for i in 0..3 { both[c].spare[i] := (v >> i) & 1 == 1 }
+            }
+        }
+        # The frames of the packet before, a second time in fewer bits. They
+        # are not needed.
+        for i in 0..frames {
+            for c in 0..inside {
+                if not both[c].spare[i] { continue }
+                if inside == 2 and c == 0 {
+                    read_guess()
+                    if not both[1].spare[i] { odds.pick(t.MIDDLE_ONLY_P, 0, 8) }
+                }
+                both[c].read(true, i > 0 and both[c].spare[i - 1] ? AFTER : ALONE)
+            }
+        }
+        return none
+    }
+
+    # The next frame of the packet: numbers of 16 bits for 48 kHz in
+    # out[0] and out[1]. Returns how many.
+    proc frame(out) {
+        alloc both := self.both
+        alloc inside := self.inside
+        alloc which := both[0].done
+        alloc guess := [0, 0]
+        alloc only := false
+        if inside == 2 {
+            guess := read_guess()
+            if not both[1].active[which] { only := odds.pick(t.MIDDLE_ONLY_P, 0, 8) == 1 }
+            if not only and self.only { both[1].restart() }
+        }
+        alloc count := both[0].length
+        for c in 0..inside {
+            alloc x := self.x[c]
+            if c == 0 or not only {
+                alloc after := which == 0 ? ALONE : c == 1 and self.only ? ALONE_NO_SCALE : AFTER
+                both[c].play(both[c].read(both[c].active[which], after), after, x)
+            } else {
+                for i in 2..count + 2 { x[i] := 0 }
+            }
+            both[c].done += 1
+        }
+        alloc [x, y] := self.x
+        if self.channels == 2 and inside == 2 {
+            self.to_sides(x, y, guess, both[0].khz, count)
+        } else {
+            x[0] := self.middle[0]
+            x[1] := self.middle[1]
+            self.middle := x[count:count + 2]
+        }
+        both[0].rise.up(x, 1, count, out[0])
+        alloc many := count * 48 // both[0].khz
+        if self.channels == 2 {
+            if inside == 2 {
+                both[1].rise.up(y, 1, count, out[1])
+            } elif self.apart {
+                # it was two before: each side goes on from where it was
+                both[1].rise.up(x, 1, count, out[1])
+                self.apart := false
+            } else {
+                alloc [a, b] := out
+                for i in 0..many { b[i] := a[i] }
+            }
+        }
+        self.only := only
+        return many
+    }
+
+    # From middle and side to left and right.
+    proc to_sides(x, y, guess, khz, count) {
+        for i in 0..2 {
+            x[i] := self.middle[i]
+            y[i] := self.side[i]
+        }
+        self.middle := x[count:count + 2]
+        self.side := y[count:count + 2]
+        alloc [p, q] := self.guess
+        alloc soft := 8 * khz
+        alloc part := 65536 // soft
+        alloc dp := (low16(guess[0] - p) * part + 32768) >> 16
+        alloc dq := (low16(guess[1] - q) * part + 32768) >> 16
+        for i in 0..count {
+            if i < soft {
+                p += dp
+                q += dq
+            } else {
+                p := guess[0]
+                q := guess[1]
+            }
+            alloc sum := (x[i] + x[i + 2] + 2 * x[i + 1]) << 9
+            sum := (y[i + 1] << 8) + ((sum * p) >> 16)
+            sum += ((x[i + 1] << 11) * q) >> 16
+            y[i + 1] := short((sum + 128) >> 8)
+        }
+        self.guess := guess
+        for i in 1..count + 1 {
+            alloc a := x[i]
+            alloc b := y[i]
+            x[i] := short(a + b)
+            y[i] := short(a - b)
+        }
+        return none
+    }
+}
+
+# How much of the side can be told from the middle.
+proc read_guess() {
+    alloc n := odds.pick(t.PAIR_P, 0, 8)
+    alloc high := [n // 5, n % 5]
+    alloc out := []
+    for i in 0..2 {
+        alloc at := odds.pick(t.EVEN3_P, 0, 8) + 3 * high[i]
+        alloc fine := odds.pick(t.EVEN5_P, 0, 8)
+        alloc low := t.PAIR[at]
+        alloc step := ((t.PAIR[at + 1] - low) * 6554) >> 16
+        append(out, low + step * (2 * fine + 1))
+    }
+    out[0] := out[0] - out[1]
+    return out
+}

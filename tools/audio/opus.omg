@@ -1,0 +1,242 @@
+;;;omg
+
+# tools/audio/opus.omg
+#
+# The sound of Opus files (RFC 6716, and RFC 7845 for what stands in front of
+# a file). ogg.omg takes the packets out of the file.
+#
+#     import "opus.omg" as opus
+#     alloc coder := opus.start([the two packets in front])     # or false
+#     alloc pcm := coder.decode(packet)
+#
+# Opus is two coders in one: SILK for speech (silk.omg) and CELT for music
+# (celt.omg). A packet uses one of them, or both: then the first does what is
+# below 8 kHz. What comes out has always 48,000 moments a second.
+
+import "odds.omg" as odds
+import "silk.omg" as silk
+import "sums.omg" as sums
+
+alloc RATE := 48000
+
+alloc SPEECH := 1                      # which coders a packet uses
+alloc BOTH := 2
+alloc MUSIC := 3
+
+# What the first byte of a packet says: [the coders, how wide the sound is
+# from 0 to 4, moments of a frame, channels].
+proc kind(first) {
+    alloc channels := (first >> 2 & 1) + 1
+    alloc size := (first >> 3) & 3
+    alloc wide := (first >> 5) & 3
+    if first >= 128 { return [MUSIC, [0, 2, 3, 4][wide], 120 << size, channels] }
+    if wide == 3 { return [BOTH, first & 16 != 0 ? 4 : 3, first & 8 != 0 ? 960 : 480, channels] }
+    return [SPEECH, wide, size == 3 ? 2880 : 480 << size, channels]
+}
+
+# Where the frames of a packet are: [[from, size], ...], and where the
+# packet ends. False when it is broken. `inner`: it says itself how long it is.
+proc cut(b, from, inner) {
+    alloc end := length(b)
+    if from >= end { return false }
+    alloc p := from + 1
+    alloc way := b[from] & 3
+    alloc count := way == 0 ? 1 : 2
+    alloc same := way < 2
+    alloc pad := 0
+    if way == 3 {
+        if p >= end { return false }
+        alloc v := b[p]
+        p += 1
+        count := v & 63
+        same := v & 128 == 0
+        if count == 0 or count * kind(b[from])[2] > 5760 { return false }
+        if v & 64 != 0 {
+            loop true {
+                if p >= end { return false }
+                alloc more := b[p]
+                p += 1
+                pad += more == 255 ? 254 : more
+                if more < 255 { break }
+            }
+        }
+    }
+    alloc last := end - pad            # behind the last frame, if it does not say its size
+    if last < p { return false }
+    alloc sizes := []
+    alloc told := same ? (inner ? 1 : 0) : inner ? count : count - 1
+    for i in 0..told {
+        if p >= last { return false }
+        alloc v := b[p]
+        p += 1
+        if v >= 252 {
+            if p >= last { return false }
+            v += 4 * b[p]
+            p += 1
+        }
+        append(sizes, v)
+    }
+    if same {
+        if not inner {
+            if (last - p) % count != 0 { return false }
+            sizes := [(last - p) // count]
+        }
+        sizes := list_repeat(sizes[0], count)
+    } elif not inner {
+        alloc left := last - p
+        for v in sizes { left -= v }
+        if left < 0 { return false }
+        append(sizes, left)
+    }
+    alloc out := []
+    for v in sizes {
+        if v > 1275 or p + v > last { return false }
+        append(out, [p, v])
+        p += v
+    }
+    return [out, inner ? p + pad : end]
+}
+
+# One stream: one channel or two.
+class Stream {
+    proc init(channels) {
+        self.channels := channels
+        self.reset()
+    }
+
+    proc reset() {
+        self.silk := silk.Coder(self.channels)
+        self.last := 0                 # the coders of the frame before
+        self.speech := [list_repeat(0, 960), list_repeat(0, 960)]
+        return none
+    }
+
+    # Add the sound of a frame to out, a list for each channel, from `at` on.
+    proc frame(b, from, size, way, out, at) {
+        alloc [coders, wide, count, inside] := way
+        if size < 2 { return none }
+        odds.begin(b, from, size)
+        if coders != MUSIC {
+            if self.last == MUSIC { self.silk := silk.Coder(self.channels) }
+            alloc khz := coders == BOTH ? 16 : [8, 12, 16][wide]
+            self.silk.begin(count // 48, khz, inside)
+            alloc done := 0
+            loop done < count {
+                alloc n := self.silk.frame(self.speech)
+                for c in 0..self.channels {
+                    alloc x := self.speech[c]
+                    alloc y := out[c]
+                    for i in 0..n { y[at + done + i] := x[i] }
+                }
+                done += n
+            }
+        }
+        self.last := coders
+        return none
+    }
+}
+
+class Coder {
+    alloc rate := RATE
+    alloc channels := 0
+    alloc before := 0                  # moments at the beginning that are not to be heard
+    alloc early := 3840                # how much before a moment to begin
+
+    proc init(channels, before, gain, streams, places) {
+        self.channels := channels
+        self.before := before
+        self.gain := gain
+        self.streams := streams
+        self.places := places          # for each channel [stream, channel of it], or false
+        self.sound := [[list_repeat(0.0, 5760), list_repeat(0.0, 5760)] for s in streams]
+    }
+
+    proc reset() {
+        for s in self.streams { s.reset() }
+        return none
+    }
+
+    # How many moments a packet has.
+    proc moments(b) {
+        alloc parts := cut(b, 0, length(self.streams) > 1)
+        return parts == false ? 0 : length(parts[0]) * kind(b[0])[2]
+    }
+
+    proc measure(packets) {
+        alloc sum := 0
+        for b in packets { sum += self.moments(b) }
+        return sum
+    }
+
+    # The sound of a packet: numbers of 16 bits, channel by channel.
+    proc decode(b) {
+        alloc count := self.moments(b)
+        if count == 0 { return [] }
+        alloc at := 0
+        for i, stream in self.streams {
+            alloc sound := self.sound[i]
+            for c in 0..stream.channels {
+                alloc x := sound[c]
+                for k in 0..count { x[k] := 0.0 }
+            }
+            alloc parts := at < length(b) ? cut(b, at, i + 1 < length(self.streams)) : false
+            if parts == false { continue }
+            alloc way := kind(b[at])
+            if length(parts[0]) * way[2] == count {
+                for k, frame in parts[0] { stream.frame(b, frame[0], frame[1], way, sound, k * way[2]) }
+            }
+            at := parts[1]
+        }
+        alloc channels := self.channels
+        alloc pcm := list_repeat(0, count * channels)
+        alloc gain := self.gain
+        for c in 0..channels {
+            alloc place := self.places[c]
+            if place == false { continue }
+            alloc x := self.sound[place[0]][place[1]]
+            alloc o := c
+            for i in 0..count {
+                alloc v := x[i] * gain
+                pcm[o] := v > 32767.0 ? 32767 : v < -32768.0 ? -32768 : int(v + 32768.5) - 32768
+                o += channels
+            }
+        }
+        return pcm
+    }
+}
+
+proc is_head(b, name) { return length(b) >= 8 and b[0:8] == to_bytes(name) }
+
+# A coder for the stream that begins with this packet, or false.
+proc start(heads) {
+    alloc b := heads[0]
+    if length(b) < 19 or not is_head(b, "OpusHead") or b[8] >= 16 { return false }
+    alloc channels := b[9]
+    alloc before := b[10] | (b[11] << 8)
+    alloc gain := b[16] | (b[17] << 8)
+    if gain > 32767 { gain -= 65536 }
+    alloc family := b[18]
+    if channels < 1 or channels > 8 { return false }
+    alloc streams := []
+    alloc places := []
+    if family == 0 {
+        if channels > 2 { return false }
+        streams := [Stream(channels)]
+        places := [[0, c] for c in 0..channels]
+    } else {
+        if length(b) < 21 + channels { return false }
+        alloc many := b[19]
+        alloc pairs := b[20]
+        if many < 1 or pairs > many or many + pairs > 255 { return false }
+        for c in 0..channels {
+            alloc v := b[21 + c]
+            if v >= many + pairs and v != 255 { return false }
+            append(places, v == 255 ? false : v < 2 * pairs ? [v // 2, v % 2] : [v - pairs, 0])
+        }
+        streams := [Stream(i < pairs ? 2 : 1) for i in 0..many]
+    }
+    return Coder(channels, before, loud(gain), streams, places)
+}
+
+# 1/256 decibels as a factor.
+proc loud(v) { return v == 0 ? 1.0 : sums.power(v * 0.0004497236509753996) }
