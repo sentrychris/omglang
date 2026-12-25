@@ -192,6 +192,15 @@ of it. Use it for new programs instead of drawing buttons by hand.
   the events and reads `Window.outline()`. A change that is meant to
   change how things look has to change `tests/ui/pictures.txt`
   ([how](../../tests/ui/README.md)).
+- On an X server a window is `xwindow.omg`, which speaks to the server
+  itself with `tools/desktop/x11.omg`; everywhere else it is one of the
+  runtime (`screen.omg`). `OMG_WINDOW=runtime` asks for that one, so a
+  change to either is tried with both.
+- What is dragged from one program to another follows XDND 5
+  (`xdnd.omg`). Whatever another program says is untrusted: its paths may
+  not exist, its answers may never come, and it can end at any moment.
+  Suite: `tests/run.sh drag`; `omg-desktop --script` has the steps
+  `down`, `move`, `up` and `place` for more.
 
 ## Desktop applications: `tools/apps/`
 
@@ -241,10 +250,10 @@ bin/omg --build tools/desktop/shell/shell.omg omg-shell
 - Any program with a window can be tested this way, without Xvfb:
   `server/script.omg` lists the steps. Wait for what a program does with
   `wait`, `gone` and `until`, never with `sleep`.
-- What the server can answer is what `src/runtime/x64/linux.omg` asks.
-  When the runtime starts to use another request, add it to
-  `server/requests.omg`, its least length to `LEAST`, and a check to
-  `tests/desktop/protocol.omg`.
+- What the server can answer is what `src/runtime/x64/linux.omg` and
+  `tools/desktop/x11.omg` ask. When one of them starts to use another
+  request, add it to `server/requests.omg`, its least length to `LEAST`,
+  and a check to `tests/desktop/protocol.omg`.
 - Everything that arrives from a program is untrusted: check lengths and
   who owns a window before using them. The random requests in the suite
   find what was forgotten; `protocol SEED ROUNDS` runs more of them.
