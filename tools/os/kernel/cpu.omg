@@ -34,6 +34,7 @@ alloc CR0_WP           := 0x10000
 alloc RFLAGS_AC        := 0x40000         # in ring 0: SMAP is off for now
 alloc CR4_PGE          := 0x80
 alloc CR4_UMIP         := 0x800
+alloc CR4_OSXSAVE      := 0x40000
 alloc CR4_SMEP         := 0x100000
 alloc CR4_SMAP         := 0x200000
 alloc EFER_SCE         := 1
@@ -71,6 +72,7 @@ alloc OP_FXRSTOR       := 256
 alloc OP_RDRAND        := 288
 alloc OP_SYSCALL       := 320             # where SYSCALL lands (see syscall_init)
 alloc OP_CLAC          := 448
+alloc OP_XSETBV        := 480
 
 proc cpu_hex_digit(ch) {
     if ch >= 48 and ch <= 57 {
@@ -125,6 +127,8 @@ proc cpu_ops_init() {
     cpu_asm(OP_RDRAND, "488b4c2408 480fc7f0 488901 0f92c0 0fb6c0 c3")
     # clac; ret
     cpu_asm(OP_CLAC, "0f01ca c3")
+    # xor ecx,ecx; mov eax,[rsp+8]; xor edx,edx; xsetbv; ret
+    cpu_asm(OP_XSETBV, "31c9 8b442408 31d2 0f01d1 c3")
     return 0
 }
 
@@ -156,12 +160,72 @@ proc cpu_ltr(sel) {
     return __icall1(CPU_OPS + OP_LTR, sel)
 }
 
+# === Floating Point and Vector Registers ====================================
+#
+# What a task has in them while it does not run, in an area of fpu_size bytes at
+# a multiple of 64: first the 512 bytes of FXSAVE with the x87 and SSE registers.
+# A processor with XSAVE puts 64 bytes behind them that say what follows, and then
+# the upper halves of the AVX registers and all that AVX-512 has. Without XSAVE
+# programs cannot use those, so that no part of a register is forgotten.
+
+alloc fpu_size         := 512
+alloc fpu_parts        := 0               # a bit for every part that XSAVE keeps, or 0
+alloc FPU_MOST         := 3000            # so that a signal's frame fits in a page
+alloc FPU_HEADER       := 512             # u64: parts that are not as at the start
+
 proc cpu_fxsave(area) {
     return __icall1(CPU_OPS + OP_FXSAVE, area)
 }
 
 proc cpu_fxrstor(area) {
     return __icall1(CPU_OPS + OP_FXRSTOR, area)
+}
+
+# Switch on the parts in fpu_parts. Each core has to do this for itself, once the
+# first one has run cpu_fpu_init.
+proc cpu_fpu_on() {
+    if fpu_parts != 0 {
+        cpu_write_cr4(cpu_read_cr4() | CR4_OSXSAVE)
+        __icall1(CPU_OPS + OP_XSETBV, fpu_parts)
+    }
+    return 0
+}
+
+# Let programs use what the processor has. This has to be before the page with the
+# instructions can no longer be written to.
+proc cpu_fpu_init() {
+    if (cpu_cpuid_reg(1, 0, 2) & 0x4000000) == 0 or __ult(cpu_cpuid_reg(0, 0, 0), 13) {
+        return 0
+    }
+    alloc has := cpu_cpuid_reg(13, 0, 0)
+    fpu_parts := has & 7                        # x87, SSE, AVX
+    if (has & 0xE4) == 0xE4 { fpu_parts := 0xE7 }   # and AVX-512
+    cpu_fpu_on()
+    fpu_size := cpu_cpuid_reg(13, 0, 1)         # for the parts that are on now
+    if fpu_size > FPU_MOST {
+        fpu_parts := has & 7
+        cpu_fpu_on()
+        fpu_size := cpu_cpuid_reg(13, 0, 1)
+    }
+    # mov rcx,[rsp+8]; mov eax,fpu_parts; xor edx,edx; xsave64 [rcx]; ret
+    alloc p := cpu_asm(OP_FXSAVE, "488b4c2408 b8")
+    p := cpu_asm32(p, fpu_parts)
+    cpu_asm(p - CPU_OPS, "31d2 480fae21 c3")
+    # The same with xrstor64 [rcx].
+    p := cpu_asm(OP_FXRSTOR, "488b4c2408 b8")
+    p := cpu_asm32(p, fpu_parts)
+    cpu_asm(p - CPU_OPS, "31d2 480fae29 c3")
+    return fpu_parts
+}
+
+# The state that a program starts with: all registers 0, and every exception
+# masked, as the ABI wants it.
+proc fpu_area_clear(area) {
+    __memset(area, 0, fpu_size)
+    __poke16(area, 0x037F)                      # x87 control word
+    __poke32(area + 24, 0x1F80)                 # MXCSR
+    if fpu_parts != 0 { __poke64(area + FPU_HEADER, 3) }
+    return 0
 }
 
 # Eight random bytes from the CPU at `dst`. 0 when it had none to give.

@@ -1,0 +1,248 @@
+;;;omg
+# The AVX registers of a program are its own: next to other programs, over a
+# system call, in and after a handler, in a child and in the next program
+# (tools/os/kernel/cpu.omg). tests/os-boot.sh runs this on OMG-OS and on Linux,
+# and both must print the same.
+
+alloc RESTORER := 0x04000000        # flags of sigaction
+alloc INFO := 4
+
+alloc code := 0                     # a page of machine code
+alloc load := 0                     # small procs in it
+alloc store := 0
+alloc xgetbv := 0
+alloc give_back := 0
+alloc handler := 0
+alloc want := 0                     # 16 registers of 32 bytes
+alloc have := 0
+alloc other := 0
+alloc act := 0
+alloc upper := 0                    # where XSAVE puts the upper halves
+
+alloc runs := 0                     # what the handler saw
+alloc at_start := 0
+alloc marked := 0
+alloc says_more := 0
+alloc spoil := 0                    # what it does wrong
+
+# Fill 16 registers with numbers that belong to `seed`.
+proc pattern(at, seed) {
+    alloc i := 0
+    loop i < 64 {
+        __poke64(at + i * 8, (seed * 1000 + i) * 0x0123456789ABCDF1)
+        i := i + 1
+    }
+    return at
+}
+
+# How many of the 64 words are not what they should be.
+proc wrong(a, b) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 64 {
+        if __peek64(a + i * 8) != __peek64(b + i * 8) { n := n + 1 }
+        i := i + 1
+    }
+    return n
+}
+
+# And how many have anything in them.
+proc used(a) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 64 {
+        if __peek64(a + i * 8) != 0 { n := n + 1 }
+        i := i + 1
+    }
+    return n
+}
+
+proc put_code(at, hex) {
+    alloc p := text(hex)
+    alloc v := 0
+    alloc n := 0
+    loop __peek8(p) != 0 {
+        alloc c := __peek8(p)
+        if c != 32 {
+            c := c - 48
+            if c > 9 { c := c - 39 }
+            v := (v << 4 | c) & 255
+            n := n + 1
+            if n % 2 == 0 {
+                __poke8(at, v)
+                at := at + 1
+            }
+        }
+        p := p + 1
+    }
+    return at
+}
+
+# vmovdqu between ymm0 to ymm15 and the 512 bytes at the argument. `op` is 6f to
+# load and 7f to store.
+proc put_moves(at, op) {
+    alloc p := put_code(at, "488b442408")               # mov rax, [rsp+8]
+    alloc i := 0
+    loop i < 16 {
+        __poke8(p, 0xC5)
+        __poke8(p + 1, 0xFE - (i >> 3) * 128)
+        __poke8(p + 2, op)
+        __poke8(p + 3, 0x80 + (i & 7) * 8)              # [rax + 32 bits]
+        __poke32(p + 4, i * 32)
+        p := p + 8
+        i := i + 1
+    }
+    put_code(p, "c3")
+    return at
+}
+
+proc noted(sig, info, context) {
+    alloc fx := __peek64(context + 40 + 184)
+    __icall1(store, have)
+    at_start := used(have)
+    __icall1(load, pattern(other, 77))
+    says_more := __peek64(context) & 1
+    marked := __peek32(fx + 464) == 0x46505853
+    if marked != 0 {
+        marked := __peek32(fx + __peek32(fx + 480)) == 0x46505845
+        # The upper half of the first register gets another value.
+        __poke64(fx + upper, 4711)
+        if spoil == 1 { __poke64(fx + 512, -1) }        # parts that no processor has
+        if spoil == 2 { __memset(fx + 520, 255, 56) }   # what has to be zeros
+        if spoil == 3 { __poke32(fx + __peek32(fx + 480), 0) }
+        if spoil == 4 { __memset(fx + 576, 255, __peek32(fx + 480) - 576) }
+    }
+    runs := runs + 1
+    return 0
+}
+
+proc setup() {
+    want := mem + 0x10000
+    have := want + 1024
+    other := want + 2048
+    act := want + 4096
+    code := __syscall(9, 0, 4096, 3, 34, -1, 0)
+    load := put_moves(code, 0x6F)
+    store := put_moves(code + 256, 0x7F)
+    xgetbv := code + 512
+    put_code(xgetbv, "31c9 0f01d0 c3")                  # xor ecx, ecx; xgetbv; ret
+    give_back := code + 544
+    put_code(give_back, "b80f000000 0f05")              # mov eax, 15; syscall
+    # push rdi; push rsi; push rdx; mov rax, proc; call rax; add rsp, 24; ret
+    handler := code + 576
+    put_code(handler, "57 56 52 48b80000000000000000 ffd0 4883c418 c3")
+    __poke64(handler + 5, noted)
+    return __syscall(10, code, 4096, 5, 0, 0, 0)
+}
+
+# Keep a pattern for a while, partly in system calls. Returns how much of it was
+# lost.
+proc keep(seed) {
+    alloc lost := 0
+    alloc i := 0
+    __icall1(load, pattern(want, seed))
+    loop i < 300 {
+        if i % 3 == 0 { __syscall(24, 0, 0, 0, 0, 0, 0) }
+        if i % 50 == 0 { sleep(1) }
+        alloc k := 0
+        loop k < 20000 { k := k + 1 }
+        __icall1(store, have)
+        lost := lost + wrong(want, have)
+        i := i + 1
+    }
+    return lost
+}
+
+proc main() {
+    raw_start()
+    __cpuid(1, 0, mem + 64)
+    alloc has := (__peek32(mem + 72) >> 27) & 3 == 3    # the kernel's part, and AVX
+    setup()
+    if has != 0 { has := __icall0(xgetbv) & 6 == 6 }
+    got("AVX", has)
+    if has == 0 {
+        say("avx done")
+        say_end()
+        return quit(0)
+    }
+    __cpuid(13, 2, mem + 64)
+    upper := __peek32(mem + 68)
+    if __syscall(72, 9, 1, 0, 0, 0, 0) >= 0 {
+        # The next program: see below.
+        __icall1(store, have)
+        got("the next program finds nothing in them", used(have))
+        say("avx done")
+        say_end()
+        return quit(0)
+    }
+
+    alloc kids := mem + 512
+    alloc i := 0
+    loop i < 4 {
+        alloc pid := new_child()
+        if pid == 0 {
+            alloc lost := keep(i + 1)
+            if lost > 100 { lost := 100 }
+            quit(lost)
+        }
+        __poke64(kids + i * 8, pid)
+        i := i + 1
+    }
+    got("lost next to four others", keep(9))
+    i := 0
+    loop i < 4 {
+        ended("lost in one of them", __peek64(kids + i * 8))
+        i := i + 1
+    }
+
+    __icall1(load, pattern(want, 20))
+    alloc child := new_child()
+    if child == 0 {
+        __icall1(store, have)
+        quit(wrong(want, have))
+    }
+    __icall1(store, have)
+    got("lost by a parent", wrong(want, have))
+    ended("a child has them too, but for", child)
+
+    __poke64(act, handler)
+    __poke64(act + 8, RESTORER | INFO)
+    __poke64(act + 16, give_back)
+    __syscall(13, 10, act, 0, 8, 0, 0)
+    __icall1(load, want)
+    kill(my_pid(), 10)
+    __icall1(store, have + 1024)
+    got("the handler ran", runs)
+    got("found in them", at_start)
+    got("its context says there is more", says_more)
+    got("and so do the marks", marked)
+    got("it changed one", wrong(want, have + 1024))
+    got("to", __peek64(have + 1024 + 16))
+
+    i := 1
+    loop i <= 4 {
+        child := new_child()
+        if child == 0 {
+            spoil := i
+            __icall1(load, want)
+            kill(my_pid(), 10)
+            __icall1(store, have + 1024)
+            quit(wrong(want, have + 1024))
+        }
+        ended("with something wrong in it", child)
+        i := i + 1
+    }
+
+    # The descriptor that stays open says that this is the next program.
+    __syscall(33, 1, 9, 0, 0, 0, 0)
+    alloc path := mem + 0xA00
+    __syscall(89, text("/proc/self/exe"), path, 500, 0, 0, 0)
+    __poke64(mem + 128, path)
+    __poke64(mem + 136, 0)
+    __icall1(load, want)
+    __syscall(59, path, mem + 128, mem + 136, 0, 0, 0)
+    got("no next program", 0)
+    return quit(1)
+}
+
+main()
