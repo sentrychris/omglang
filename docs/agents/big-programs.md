@@ -206,7 +206,8 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
 `mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`,
 `pci.omg`, `ahci.omg`, `nvme.omg`, `disk.omg`, `fs.omg`,
-`omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`, `uvm.omg`, `proc.omg`, `syscall.omg`, `main.omg`) via
+`omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`, `uvm.omg`, `proc.omg`,
+`signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `syscall.omg`, `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 11 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
@@ -241,6 +242,13 @@ Linux system calls that `src/runtime/x64/linux.omg` makes, so a new system
 call there needs one here too, or the builtin that uses it fails on OMG-OS.
 `build_os.omg --add <file>` puts a program on the disk image, and
 `tools/os/programs/` holds the ones every image has.
+
+Linux is the reference for system calls. `tests/fixtures/os/uproc.omg` makes
+them in raw mode, right and wrong ones, and prints what comes back;
+`tests/os-boot.sh` runs the same executable (made by `omg --build --raw`)
+on Linux and on OMG-OS and wants the same output. Add a line there for each new
+call. In the kernel, whatever can make a descriptor ready for `poll` calls
+`poll_wake()`, and `poll_ready` in `syscall.omg` says what it is ready for.
 
 The terminal is `kernel/vt.omg` (the screen and the escape sequences, with no
 drawing in it) and the part of `gui.omg` that draws it. With `console=serial`

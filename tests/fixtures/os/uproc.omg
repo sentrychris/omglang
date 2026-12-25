@@ -1,0 +1,900 @@
+;;;omg
+# Programs that start programs, and what goes between them, through Linux's
+# system calls: fork, execve, wait4, pipes, signals and pseudo-terminals. In raw
+# mode, so that any arguments can be passed, wrong ones too.
+#
+# It prints one line per call: a name and what came back. The same executable
+# runs on Linux and on OMG-OS, and both must print the same. Linux is the
+# reference, so nothing here says what is right.
+
+alloc mem := 0                      # 1 MiB that starts out as zeros
+alloc out := 0                      # a line being put together
+alloc out_n := 0
+alloc me := 0                       # the path of this program
+
+alloc NONBLOCK := 2048
+alloc CLOEXEC := 524288
+
+# === Printing ===============================================================
+
+proc say_c(c) {
+    __poke8(out + out_n, c)
+    out_n := out_n + 1
+    return 0
+}
+
+proc text(s) {
+    return s + 32
+}
+
+proc say(s) {
+    alloc p := text(s)
+    loop __peek8(p) != 0 {
+        say_c(__peek8(p))
+        p := p + 1
+    }
+    return 0
+}
+
+proc say_dec(v) {
+    if v < 0 {
+        say_c(45)
+        v := 0 - v
+    }
+    if v >= 10 {
+        say_dec(v // 10)
+    }
+    say_c(48 + v % 10)
+    return 0
+}
+
+proc say_end() {
+    say_c(10)
+    __syscall(1, 1, out, out_n, 0, 0, 0)
+    out_n := 0
+    return 0
+}
+
+proc got(name, v) {
+    say(name)
+    say(" = ")
+    say_dec(v)
+    say_end()
+    return v
+}
+
+# For what may be any number that is not an error.
+proc fine(name, v) {
+    if v >= 0 {
+        say(name)
+        say(" = fine")
+        say_end()
+    } else {
+        got(name, v)
+    }
+    return v
+}
+
+# Bytes: the printable ones as they are, others as <number>.
+proc show(name, at, n) {
+    say(name)
+    say(" = ")
+    alloc i := 0
+    loop i < n {
+        alloc c := __peek8(at + i)
+        if c >= 32 and c < 127 {
+            say_c(c)
+        } else {
+            say_c(60)
+            say_dec(c)
+            say_c(62)
+        }
+        i := i + 1
+    }
+    say_end()
+    return 0
+}
+
+# === The Calls ==============================================================
+
+proc close(fd) {
+    return __syscall(3, fd, 0, 0, 0, 0, 0)
+}
+
+proc read(fd, at, n) {
+    return __syscall(0, fd, at, n, 0, 0, 0)
+}
+
+proc write(fd, at, n) {
+    return __syscall(1, fd, at, n, 0, 0, 0)
+}
+
+proc put(fd, s) {
+    alloc p := text(s)
+    alloc n := 0
+    loop __peek8(p + n) != 0 { n := n + 1 }
+    return write(fd, p, n)
+}
+
+proc open(path, flags) {
+    return __syscall(2, path, flags, 420, 0, 0, 0)
+}
+
+proc new_child() {
+    return __syscall(57, 0, 0, 0, 0, 0, 0)
+}
+
+proc quit(code) {
+    return __syscall(60, code, 0, 0, 0, 0, 0)
+}
+
+proc my_pid() {
+    return __syscall(39, 0, 0, 0, 0, 0, 0)
+}
+
+proc kill(pid, sig) {
+    return __syscall(62, pid, sig, 0, 0, 0, 0)
+}
+
+proc sleep(ms) {
+    __poke64(mem + 16, ms // 1000)
+    __poke64(mem + 24, (ms % 1000) * 1000000)
+    return __syscall(35, mem + 16, 0, 0, 0, 0, 0)
+}
+
+alloc status := 0
+
+proc wait_for(pid, options) {
+    __poke32(mem, 0xABCD)
+    alloc r := __syscall(61, pid, mem, options, 0, 0, 0)
+    status := __peek32(mem)
+    return r
+}
+
+# Wait for a program and print how it ended, without the bit for a core dump.
+proc ended(name, pid) {
+    alloc r := wait_for(pid, 0)
+    if r != pid {
+        return got(name, r)
+    }
+    return got(name, status & 0xFF7F)
+}
+
+alloc rd := 0
+alloc wr := 0
+
+proc pipe(flags) {
+    alloc r := __syscall(293, mem + 32, flags, 0, 0, 0, 0)
+    rd := __peek32(mem + 32)
+    wr := __peek32(mem + 36)
+    return r
+}
+
+# What poll says about one descriptor.
+proc poll(fd, want, ms) {
+    __poke32(mem + 128, fd)
+    __poke16(mem + 132, want)
+    __poke16(mem + 134, 0)
+    alloc r := __syscall(7, mem + 128, 1, ms, 0, 0, 0)
+    if r <= 0 {
+        return r
+    }
+    return __peek16(mem + 134)
+}
+
+# What a signal does: 0 the usual, 1 nothing.
+proc signal(sig, what) {
+    __memset(mem + 200, 0, 32)
+    __poke64(mem + 200, what)
+    return __syscall(13, sig, mem + 200, 0, 8, 0, 0)
+}
+
+proc mask(how, set) {
+    __poke64(mem + 240, set)
+    alloc r := __syscall(14, how, mem + 240, mem + 248, 8, 0, 0)
+    if r < 0 {
+        return r
+    }
+    return __peek64(mem + 248)
+}
+
+proc ioctl(fd, request, at) {
+    return __syscall(16, fd, request, at, 0, 0, 0)
+}
+
+# === fork and wait4 =========================================================
+
+alloc shared := 1
+
+proc test_fork() {
+    got("wait without a child", wait_for(-1, 0))
+    alloc pid := new_child()
+    if pid == 0 {
+        quit(7)
+    }
+    ended("a child's exit code", pid)
+    got("it is gone after that", wait_for(pid, 0))
+    pid := new_child()
+    if pid == 0 {
+        quit(0x1FF)
+    }
+    ended("only 8 bits of it count", pid)
+
+    # Memory is the child's own from the fork on.
+    alloc big := mem + 0x40000
+    alloc local := 5
+    alloc i := 0
+    loop i < 100 {
+        __poke64(big + i * 4096, i + 1)
+        i := i + 1
+    }
+    shared := 10
+    pipe(0)
+    pid := new_child()
+    if pid == 0 {
+        alloc sum := 0
+        i := 0
+        loop i < 100 {
+            sum := sum + __peek64(big + i * 4096)
+            __poke64(big + i * 4096, 0)
+            i := i + 1
+        }
+        shared := 20
+        local := 6
+        say_dec(sum)
+        write(wr, out, out_n)
+        quit(sum == 5050 and shared == 20 and local == 6)
+    }
+    ended("it sees what was there, and its own changes", pid)
+    alloc sum := 0
+    i := 0
+    loop i < 100 {
+        sum := sum + __peek64(big + i * 4096)
+        i := i + 1
+    }
+    got("and changes nothing for its parent", sum * 100 + shared + local)
+    show("it answers", mem + 300, read(rd, mem + 300, 50))
+    close(rd)
+    close(wr)
+
+    # The parent writes while the child still looks at the old memory.
+    pipe(0)
+    shared := 30
+    pid := new_child()
+    if pid == 0 {
+        read(rd, mem + 300, 1)
+        quit(shared)
+    }
+    shared := 40
+    write(wr, mem, 1)
+    ended("what its parent changes afterwards it does not see", pid)
+    close(rd)
+    close(wr)
+
+    pipe(0)
+    pid := new_child()
+    if pid == 0 {
+        read(rd, mem + 300, 1)
+        quit(3)
+    }
+    got("nobody has ended yet", wait_for(-1, 1))
+    write(wr, mem, 1)
+    alloc first := wait_for(-1, 0)
+    got("whoever ends first", (first == pid) * 1000 + (status >> 8))
+    close(rd)
+    close(wr)
+
+    # A child whose parent ends first.
+    pipe(0)
+    pid := new_child()
+    if pid == 0 {
+        if new_child() == 0 {
+            sleep(30)
+            put(wr, "late")
+            quit(0)
+        }
+        quit(4)
+    }
+    close(wr)
+    ended("the parent in the middle", pid)
+    show("its child goes on", mem + 300, read(rd, mem + 300, 50))
+    got("and ends", read(rd, mem + 300, 50))
+    close(rd)
+
+    # Many of them, one after the other and side by side.
+    i := 0
+    sum := 0
+    loop i < 40 {
+        pid := new_child()
+        if pid == 0 {
+            quit(i)
+        }
+        if pid < 0 {
+            got("fork", pid)
+        }
+        if i % 8 == 7 {
+            alloc k := 0
+            loop k < 8 {
+                wait_for(-1, 0)
+                sum := sum + (status >> 8)
+                k := k + 1
+            }
+        }
+        i := i + 1
+    }
+    got("the exit codes of 40 add up", sum)
+    got("wait options that mean nothing", wait_for(-1, 0x100))
+    return 0
+}
+
+# === Pipes ==================================================================
+
+proc test_pipe() {
+    got("pipe", pipe(0))
+    got("write", put(wr, "hello"))
+    got("poll the end to read", poll(rd, 1, 0))
+    got("poll the end to write", poll(wr, 4, 0))
+    got("read less than there is", read(rd, mem + 300, 2))
+    show("the rest", mem + 300, read(rd, mem + 300, 50))
+    got("poll an empty one", poll(rd, 1, 0))
+    got("wait 20 ms for it", poll(rd, 1, 20))
+    got("read the end to write", read(wr, mem + 300, 5))
+    got("write the end to read", write(rd, mem + 300, 5))
+    got("lseek", __syscall(8, rd, 0, 0, 0, 0, 0))
+    got("read to a bad address", read(rd, 0x1000, 0))
+    put(wr, "x")
+    got("read to a worse one", read(rd, 0x1000, 1))
+    got("fstat", __syscall(5, rd, mem + 300, 0, 0, 0, 0))
+    got("says it is a pipe", __peek32(mem + 324))
+    got("nothing written", write(wr, mem, 0))
+    close(wr)
+    show("the last byte", mem + 300, read(rd, mem + 300, 5))
+    got("then the end", read(rd, mem + 300, 5))
+    got("which poll tells", poll(rd, 1, 0))
+    got("also when nothing is asked", poll(rd, 0, 0))
+    close(rd)
+
+    signal(13, 1)
+    pipe(0)
+    close(rd)
+    got("nobody reads", put(wr, "lost"))
+    got("which poll tells too", poll(wr, 4, 0))
+    close(wr)
+    signal(13, 0)
+    alloc pid := new_child()
+    if pid == 0 {
+        pipe(0)
+        close(rd)
+        put(wr, "lost")
+        quit(1)
+    }
+    ended("that ends who does not mind", pid)
+
+    got("one that does not wait", pipe(NONBLOCK))
+    got("has nothing", read(rd, mem + 300, 5))
+    alloc n := 0
+    alloc r := 0
+    loop r >= 0 {
+        r := write(wr, mem + 0x40000, 4096)
+        if r > 0 { n := n + r }
+    }
+    got("takes so much", n)
+    got("and then no more", r)
+    got("poll a full one", poll(wr, 4, 0))
+    got("read some", read(rd, mem + 0x40000, 5000))
+    got("poll it again", poll(wr, 4, 0))
+    close(rd)
+    close(wr)
+
+    # More than fits goes through while the other side reads.
+    pipe(0)
+    pid := new_child()
+    if pid == 0 {
+        close(rd)
+        alloc at := mem + 0x40000
+        alloc i := 0
+        loop i < 300000 {
+            __poke8(at + i, i * 7 + (i >> 8))
+            i := i + 1
+        }
+        quit(write(wr, at, 300000) == 300000)
+    }
+    close(wr)
+    alloc total := 0
+    alloc wrong := 0
+    r := 1
+    loop r > 0 {
+        r := read(rd, mem + 0x1000, 7777)
+        alloc i := 0
+        loop i < r {
+            if __peek8(mem + 0x1000 + i) != (((total + i) * 7 + ((total + i) >> 8)) & 255) { wrong := wrong + 1 }
+            i := i + 1
+        }
+        total := total + r
+    }
+    got("300000 bytes from a child", total)
+    got("wrong ones", wrong)
+    ended("its write took all of them", pid)
+    close(rd)
+    got("pipe with wrong flags", pipe(1))
+    got("pipe at a bad address", __syscall(293, 0x1000, 0, 0, 0, 0, 0))
+    return 0
+}
+
+# === Descriptors ============================================================
+
+proc test_dup() {
+    pipe(0)
+    alloc copy := __syscall(32, wr, 0, 0, 0, 0, 0)
+    fine("dup", copy)
+    close(wr)
+    got("the copy still writes", put(copy, "abc"))
+    got("dup2 to itself", __syscall(33, copy, copy, 0, 0, 0, 0) == copy)
+    got("dup2", __syscall(33, copy, 40, 0, 0, 0, 0))
+    got("dup2 over an open one", __syscall(33, 40, 41, 0, 0, 0, 0))
+    close(copy)
+    close(40)
+    got("poll with one writer left", poll(rd, 1, 0))
+    close(41)
+    show("what was written", mem + 300, read(rd, mem + 300, 50))
+    got("no writer left", read(rd, mem + 300, 50))
+    got("dup of a closed one", __syscall(32, 41, 0, 0, 0, 0, 0))
+    got("dup2 of a closed one", __syscall(33, 41, 5, 0, 0, 0, 0))
+    got("dup2 to a wrong one", __syscall(33, rd, -1, 0, 0, 0, 0))
+    got("dup3 to itself", __syscall(292, rd, rd, 0, 0, 0, 0))
+    got("dup3", __syscall(292, rd, 42, CLOEXEC, 0, 0, 0))
+    got("closes on exec", __syscall(72, 42, 1, 0, 0, 0, 0))
+    got("the first one does not", __syscall(72, rd, 1, 0, 0, 0, 0))
+    got("until told to", __syscall(72, rd, 2, 1, 0, 0, 0))
+    got("then it does", __syscall(72, rd, 1, 0, 0, 0, 0))
+    got("F_DUPFD from 50 on", __syscall(72, rd, 0, 50, 0, 0, 0))
+    got("the next", __syscall(72, rd, 1030, 50, 0, 0, 0))
+    got("which closes on exec", __syscall(72, 51, 1, 0, 0, 0, 0))
+    close(50)
+    close(51)
+    close(42)
+    close(rd)
+
+    # Parent and child share the place in a file.
+    alloc f := open(me, 0)
+    alloc pid := new_child()
+    if pid == 0 {
+        read(f, mem + 300, 1)
+        quit(read(f, mem + 300, 3))
+    }
+    ended("a child reads 4 bytes of a file", pid)
+    got("so its parent goes on from there", __syscall(8, f, 0, 1, 0, 0, 0))
+    close(f)
+    return 0
+}
+
+# === Signals ================================================================
+
+proc test_signals() {
+    alloc this := my_pid()
+    alloc pid := new_child()
+    if pid == 0 {
+        loop 1 { }
+    }
+    got("kill one that never rests", kill(pid, 15))
+    ended("it ended by the signal", pid)
+    pid := new_child()
+    if pid == 0 {
+        sleep(10000)
+        quit(0)
+    }
+    kill(pid, 9)
+    ended("one that sleeps", pid)
+    pipe(0)
+    pid := new_child()
+    if pid == 0 {
+        quit(read(rd, mem + 300, 1))
+    }
+    sleep(20)
+    kill(pid, 2)
+    ended("one that waits for a pipe", pid)
+    pid := new_child()
+    if pid == 0 {
+        __poke8(0x1000, 1)
+        quit(0)
+    }
+    ended("one that writes where it must not", pid)
+
+    pid := new_child()
+    if pid == 0 {
+        got("ignore SIGTERM", signal(15, 1))
+        __memset(mem + 200, 9, 32)
+        __syscall(13, 15, 0, mem + 200, 8, 0, 0)
+        got("so it says", __peek64(mem + 200))
+        kill(my_pid(), 15)
+        got("and SIGKILL", signal(9, 1))
+        got("and number 65", signal(65, 1))
+        kill(my_pid(), 17)
+        kill(my_pid(), 28)
+        put(1, "still there\n")
+        signal(15, 0)
+        kill(my_pid(), 15)
+        quit(0)
+    }
+    ended("the usual effect is back", pid)
+
+    # Held back, and read from a descriptor.
+    pid := new_child()
+    if pid == 0 {
+        got("block 2 and 15", mask(0, 16386))
+        got("SIGKILL cannot be", mask(0, 256))
+        got("what is blocked", mask(0, 0))
+        got("mask with a wrong way", mask(7, 0))
+        __poke64(mem + 300, 16386)
+        alloc fd := __syscall(289, -1, mem + 300, 8, NONBLOCK | CLOEXEC, 0, 0)
+        fine("signalfd", fd)
+        got("no signal yet", read(fd, mem + 400, 128))
+        got("poll", poll(fd, 1, 0))
+        kill(my_pid(), 15)
+        kill(my_pid(), 2)
+        kill(my_pid(), 2)
+        got("poll with two", poll(fd, 1, 0))
+        got("too little room", read(fd, mem + 400, 100))
+        got("read both", read(fd, mem + 400, 1000))
+        got("the first", __peek32(mem + 400))
+        got("the second", __peek32(mem + 528))
+        got("no more", read(fd, mem + 400, 128))
+        alloc c := new_child()
+        if c == 0 {
+            sleep(20)
+            kill(__syscall(110, 0, 0, 0, 0, 0, 0), 2)
+            quit(0)
+        }
+        got("wait for one", poll(fd, 1, 5000))
+        wait_for(c, 0)
+        kill(my_pid(), 15)
+        __poke64(mem + 700, 0)
+        __poke64(mem + 708, 0)
+        got("take the lower one", __syscall(128, mem + 300, mem + 400, mem + 700, 8, 0, 0))
+        got("it says which", __peek32(mem + 400))
+        got("then the other", __syscall(128, mem + 300, 0, 0, 8, 0, 0))
+        got("then none", __syscall(128, mem + 300, 0, mem + 700, 8, 0, 0))
+        __poke64(mem + 708, 20000000)
+        got("not in 20 ms either", __syscall(128, mem + 300, 0, mem + 700, 8, 0, 0))
+        kill(my_pid(), 2)
+        got("still held back", mask(2, 0))
+        quit(0)
+    }
+    ended("until it is let go", pid)
+
+    got("nobody has this number", kill(0x3FFFFF, 0))
+    got("somebody has mine", kill(this, 0))
+    got("a wrong signal", kill(this, 65))
+    signal(17, 1)
+    pid := new_child()
+    if pid == 0 {
+        quit(5)
+    }
+    got("who ignores SIGCHLD is not told", wait_for(pid, 0))
+    signal(17, 0)
+    close(rd)
+    close(wr)
+
+    pid := new_child()
+    if pid == 0 {
+        quit(9)
+    }
+    sleep(30)
+    got("one that has ended can be found until it is waited for", kill(pid, 0))
+    ended("then", pid)
+    got("it cannot", kill(pid, 0))
+    return 0
+}
+
+# === Groups and Sessions ====================================================
+
+proc test_groups() {
+    pipe(0)
+    alloc pid := new_child()
+    if pid == 0 {
+        alloc this := my_pid()
+        got("a child is in its parent's group", __syscall(111, 0, 0, 0, 0, 0, 0) == this)
+        got("a session of its own", __syscall(112, 0, 0, 0, 0, 0, 0) == this)
+        got("again", __syscall(112, 0, 0, 0, 0, 0, 0))
+        got("its group", __syscall(121, 0, 0, 0, 0, 0, 0) == this)
+        got("its session", __syscall(124, 0, 0, 0, 0, 0, 0) == this)
+        got("which has no terminal", open(text("/dev/tty"), 2))
+        got("a leader stays in its group", __syscall(109, 0, 0, 0, 0, 0, 0))
+        alloc a := new_child()
+        if a == 0 {
+            __syscall(109, 0, 0, 0, 0, 0, 0)
+            alloc b := new_child()
+            if b == 0 {
+                write(wr, mem, 1)
+                sleep(10000)
+                quit(0)
+            }
+            write(wr, mem, 1)
+            quit(wait_for(b, 0) == b)
+        }
+        read(rd, mem + 300, 1)
+        read(rd, mem + 300, 1)
+        got("a child with a group of its own", __syscall(121, a, 0, 0, 0, 0, 0) == a)
+        got("a signal for that group", kill(0 - a, 10))
+        ended("ends both", a)
+        got("group of nobody", __syscall(121, 0x3FFFFF, 0, 0, 0, 0, 0))
+        got("a group that is not there", __syscall(109, 0, 0x3FFFFF, 0, 0, 0, 0))
+        quit(0)
+    }
+    ended("all of that", pid)
+    close(rd)
+    close(wr)
+    return 0
+}
+
+# === execve =================================================================
+
+# What this program does when it was started by test_exec: see main.
+proc after_exec() {
+    got("a descriptor that is to close on exec", __syscall(72, 8, 1, 0, 0, 0, 0))
+    got("signals held back", mask(0, 0))
+    __syscall(13, 1, 0, mem + 200, 8, 0, 0)
+    got("signals ignored", __peek64(mem + 200))
+    got("memory is new", shared)
+    show("from before", mem + 300, read(9, mem + 300, 50))
+    return quit(33)
+}
+
+proc exec(path, argv, env) {
+    return __syscall(59, path, argv, env, 0, 0, 0)
+}
+
+proc test_exec() {
+    alloc empty := mem + 400
+    __poke64(empty, 0)
+    got("no such program", exec(text("/no/such/program"), empty, empty))
+    got("a directory", exec(text("/"), empty, empty))
+    got("a bad address", exec(0x1000, empty, empty))
+    alloc f := open(text("uproc.tmp"), 577)
+    put(f, "this is not a program")
+    close(f)
+    got("a file without the x bit", exec(text("uproc.tmp"), empty, empty))
+    __syscall(90, text("uproc.tmp"), 493, 0, 0, 0, 0)
+    got("a file with other things in it", exec(text("uproc.tmp"), empty, empty))
+    __syscall(87, text("uproc.tmp"), 0, 0, 0, 0, 0)
+    got("arguments at a bad address", exec(me, 0x1000, empty))
+    __poke64(mem + 408, 0x1000)
+    __poke64(mem + 416, 0)
+    got("an argument at a bad address", exec(me, mem + 408, empty))
+    __memset(mem + 0x40000, 97, 0x40000)
+    __poke64(mem + 408, mem + 0x40000)
+    got("an argument that is too long", exec(me, mem + 408, empty))
+
+    pipe(0)
+    __syscall(33, rd, 9, 0, 0, 0, 0)
+    __syscall(292, rd, 8, CLOEXEC, 0, 0, 0)
+    close(rd)
+    alloc pid := new_child()
+    if pid == 0 {
+        close(wr)
+        mask(0, 0x4000)
+        signal(1, 1)
+        shared := 99
+        __poke64(mem + 408, me)
+        quit(exec(me, mem + 408, empty))
+    }
+    put(wr, "through a pipe")
+    close(wr)
+    ended("the exit code of the new program", pid)
+    close(8)
+    close(9)
+    return 0
+}
+
+# === Devices ================================================================
+
+proc test_devices() {
+    alloc fd := open(text("/dev/null"), 2)
+    got("null takes everything", write(fd, mem, 1000))
+    got("and has nothing", read(fd, mem + 300, 10))
+    got("it is not a terminal", ioctl(fd, 0x5401, mem + 300))
+    __syscall(5, fd, mem + 300, 0, 0, 0, 0)
+    got("but a device", __peek32(mem + 324))
+    close(fd)
+    fd := open(text("/dev/zero"), 0)
+    __memset(mem + 300, 1, 20)
+    got("zero", read(fd, mem + 300, 10))
+    show("has zeros", mem + 308, 4)
+    got("it was opened to be read", write(fd, mem, 1))
+    close(fd)
+    fd := open(text("/dev/urandom"), 0)
+    __memset(mem + 300, 0, 80)
+    got("random numbers", read(fd, mem + 300, 5000 - 4936))
+    alloc bits := 0
+    alloc i := 0
+    loop i < 8 {
+        bits := bits | __peek64(mem + 300 + i * 8)
+        i := i + 1
+    }
+    got("are not all zero", bits != 0)
+    close(fd)
+    got("no such device", open(text("/dev/nothing"), 0))
+    got("a device is no directory", open(text("/dev/null"), 65536))
+    __syscall(4, text("/dev/zero"), mem + 300, 0, 0, 0, 0)
+    got("stat", __peek32(mem + 324))
+    return 0
+}
+
+# === Pseudo-Terminals =======================================================
+
+alloc master := 0
+alloc name := 0
+
+# Read from the master until it has shown `n` bytes, and print them.
+proc screen(what, n) {
+    alloc have := 0
+    loop have < n {
+        alloc r := read(master, mem + 0x3000 + have, 1000)
+        if r <= 0 {
+            got("the master ended early", r)
+            break
+        }
+        have := have + r
+    }
+    return show(what, mem + 0x3000, have)
+}
+
+proc open_pty() {
+    master := open(text("/dev/ptmx"), 2 | 256)
+    __poke32(mem + 300, 0)
+    ioctl(master, 0x40045431, mem + 300)
+    alloc r := ioctl(master, 0x80045430, mem + 300)
+    out_n := 0
+    say("/dev/pts/")
+    say_dec(__peek32(mem + 300))
+    say_c(0)
+    __memcpy(name, out, out_n)
+    out_n := 0
+    return r
+}
+
+proc set_flags(fd, off, on, vmin, vtime) {
+    ioctl(fd, 0x5401, mem + 500)
+    __poke32(mem + 512, (__peek32(mem + 512) & (-1 ^ off)) | on)
+    __poke8(mem + 500 + 17 + 6, vmin)
+    __poke8(mem + 500 + 17 + 5, vtime)
+    return ioctl(fd, 0x5402, mem + 500)
+}
+
+proc test_pty() {
+    got("a pseudo-terminal", open_pty())
+    __poke16(mem + 600, 33)
+    __poke16(mem + 602, 99)
+    __poke32(mem + 604, 0)
+    got("set its size", ioctl(master, 0x5414, mem + 600))
+    pipe(0)
+    alloc pid := new_child()
+    if pid == 0 {
+        close(wr)
+        __syscall(112, 0, 0, 0, 0, 0, 0)
+        alloc t := open(name, 2)
+        fine("its other end", t)
+        got("is a terminal", ioctl(t, 0x5401, mem + 500))
+        got("input flags", __peek32(mem + 500) & 0x1C0)
+        got("output flags", __peek32(mem + 504))
+        got("local flags", __peek32(mem + 512))
+        show("special characters", mem + 517, 11)
+        __memset(mem + 600, 0, 8)
+        ioctl(t, 0x5413, mem + 600)
+        got("rows", __peek16(mem + 600))
+        got("columns", __peek16(mem + 602))
+        got("to be its terminal again", ioctl(t, 0x540E, 0))
+        fine("/dev/tty is the same", open(text("/dev/tty"), 2))
+        got("who has the keyboard", ioctl(t, 0x540F, mem + 600) + (__peek32(mem + 600) == my_pid()))
+        put(t, "ready\n")
+        read(rd, mem + 700, 1)
+        show("a line", mem + 300, read(t, mem + 300, 100))
+        show("part of the next", mem + 300, read(t, mem + 300, 2))
+        show("the rest of it", mem + 300, read(t, mem + 300, 100))
+        got("the end", read(t, mem + 300, 100))
+        show("and more after it", mem + 300, read(t, mem + 300, 100))
+        got("keys instead of lines", set_flags(t, 2 | 8, 0, 1, 0))
+        put(t, "keys")
+        show("a key", mem + 300, read(t, mem + 300, 100))
+        set_flags(t, 0, 0, 3, 0)
+        put(t, "three")
+        show("three", mem + 300, read(t, mem + 300, 100))
+        set_flags(t, 0, 0, 0, 1)
+        got("none in a tenth of a second", read(t, mem + 300, 100))
+        set_flags(t, 0, 0, 0, 0)
+        got("none at once", read(t, mem + 300, 100))
+        set_flags(t, 0, 2 | 8, 1, 0)
+        put(t, "last")
+        got("wait for a line that never comes", read(t, mem + 300, 100))
+        quit(1)
+    }
+    screen("it says", 7)
+    put(master, "abx\x7Fc\n")
+    screen("echo of a line", 9)
+    write(wr, mem, 1)
+    sleep(50)                       # for its turn to print
+    put(master, "one two\x17three")
+    screen("a word is taken back", 21)
+    put(master, "\x15next\n")
+    sleep(50)
+    got("and the line", read(master, mem + 0x3000, 1000))
+    show("ends in", mem + 0x3000 + 27, 6)
+    put(master, "\x04more\n")
+    sleep(100)
+    __syscall(72, master, 4, NONBLOCK, 0, 0, 0)
+    alloc n := 0
+    alloc r := 1
+    loop r > 0 {
+        r := read(master, mem + 0x3000 + n, 1000)
+        if r > 0 { n := n + r }
+    }
+    __syscall(72, master, 4, 0, 0, 0, 0)
+    show("the end is not shown", mem + 0x3000, n)
+    got("nothing more to read", r)
+    put(master, "k")
+    screen("a key is not shown", 5)
+    put(master, "12")
+    sleep(30)
+    put(master, "3")
+    sleep(50)
+    screen("and then", 4)
+    put(master, "half a li\x03")
+    ended("Ctrl+C", pid)
+    screen("is shown, and what was not read yet is not", 2)
+    got("the terminal of nobody", read(master, mem + 300, 100))
+    got("poll", poll(master, 1, 0))
+    close(wr)
+    close(rd)
+    close(master)
+
+    # The terminal emulator goes away.
+    open_pty()
+    pipe(0)
+    pid := new_child()
+    if pid == 0 {
+        __syscall(112, 0, 0, 0, 0, 0, 0)
+        close(master)
+        alloc t := open(name, 2)
+        if new_child() == 0 {
+            signal(1, 1)
+            write(wr, mem, 1)
+            got("a reader finds the end", read(t, mem + 300, 100))
+            got("a writer an error", put(t, "hello"))
+            write(wr, mem, 1)
+            quit(0)
+        }
+        sleep(10000)
+        quit(0)
+    }
+    read(rd, mem + 300, 1)
+    sleep(20)
+    close(master)
+    ended("the program is told to hang up", pid)
+    read(rd, mem + 300, 1)
+    close(rd)
+    close(wr)
+    got("one that is not there", open(text("/dev/pts/9999"), 2))
+    return 0
+}
+
+proc main() {
+    mem := __syscall(9, 0, 0x100000, 3, 34, -1, 0)
+    out := mem + 0x800
+    name := mem + 0x900
+    me := mem + 0xA00
+    if __syscall(72, 9, 1, 0, 0, 0, 0) >= 0 {
+        after_exec()
+    }
+    __syscall(89, text("/proc/self/exe"), me, 500, 0, 0, 0)
+    test_fork()
+    test_pipe()
+    test_dup()
+    test_signals()
+    test_groups()
+    test_exec()
+    test_devices()
+    test_pty()
+    say("sys done")
+    say_end()
+    return quit(0)
+}

@@ -1,0 +1,652 @@
+# tools/os/kernel/pty.omg
+#
+# Pseudo-terminals (raw-mode x86-64): a terminal with a program at the other end
+# instead of a screen and keyboard. A terminal emulator opens /dev/ptmx, starts a
+# shell with the matching /dev/pts/N as its terminal, and is the screen and the
+# keyboard itself: it writes what is typed, and reads what is to be shown.
+#
+# In between is what every Unix terminal does: echo, editing of the line being
+# typed, Ctrl+C and Ctrl+D, and line ends. A program can switch that off, with
+# the termios structure of Linux.
+#
+# Whoever waits for a pty, waits on its address.
+
+alloc PTY_NUMBER       := 0
+alloc PTY_ROWS         := 8
+alloc PTY_COLS         := 16
+alloc PTY_GROUP        := 24              # the programs that have the keyboard
+alloc PTY_SESSION      := 32              # whose terminal it is, or 0
+alloc PTY_MASTER       := 40              # 1 while the emulator's end is open
+alloc PTY_OPEN         := 48              # how often the other end is open
+alloc PTY_USED         := 56              # 1 when that was ever open
+alloc PTY_IN           := 64              # 16 bits for each byte typed, or PTY_EOF
+alloc PTY_IN_HEAD      := 72
+alloc PTY_IN_TAIL      := 80
+alloc PTY_OUT          := 88              # bytes to show
+alloc PTY_OUT_HEAD     := 96
+alloc PTY_OUT_TAIL     := 104
+alloc PTY_LINE         := 112             # the line being typed
+alloc PTY_LINE_LEN     := 120
+alloc PTY_TERMIOS      := 128             # 36 bytes
+alloc PTY_SIZE         := 168
+
+alloc PTY_IN_MAX       := 4096            # powers of two
+alloc PTY_OUT_MAX      := 16384
+alloc PTY_LINE_MAX     := 1024
+alloc PTY_EOF          := 256
+alloc PTY_COUNT        := 32
+
+# Bits and places of termios that mean something here.
+alloc IFLAG_INLCR      := 0x40
+alloc IFLAG_IGNCR      := 0x80
+alloc IFLAG_ICRNL      := 0x100
+alloc OFLAG_OPOST      := 1
+alloc OFLAG_ONLCR      := 4
+alloc LFLAG_ECHO       := 8
+alloc LFLAG_ECHOE      := 0x10
+alloc LFLAG_ECHOK      := 0x20
+alloc LFLAG_ECHONL     := 0x40
+alloc LFLAG_ECHOCTL    := 0x200
+alloc TERMIOS_CC       := 17              # Ctrl+C, Ctrl+\, erase, kill, end, VTIME, VMIN, ..., word erase
+
+alloc pty_table        := 0
+
+# === Opening and Closing ====================================================
+
+# A new pty with its emulator's end open, or an error.
+proc pty_new() {
+    if pty_table == 0 {
+        pty_table := kcalloc(PTY_COUNT * 8)
+        if pty_table == 0 {
+            return 0 - ENOMEM
+        }
+    }
+    alloc t := kcalloc(PTY_SIZE)
+    if t == 0 {
+        return 0 - ENOMEM
+    }
+    __poke64(t + PTY_IN, kmalloc(PTY_IN_MAX * 2))
+    __poke64(t + PTY_OUT, kmalloc(PTY_OUT_MAX))
+    __poke64(t + PTY_LINE, kmalloc(PTY_LINE_MAX))
+    alloc r := 0 - ENOMEM
+    if __peek64(t + PTY_IN) != 0 and __peek64(t + PTY_OUT) != 0 and __peek64(t + PTY_LINE) != 0 {
+        alloc flags := hal_irq_save()
+        r := 0 - ENOSPC
+        alloc i := 0
+        loop i < PTY_COUNT and r < 0 {
+            if __peek64(pty_table + i * 8) == 0 {
+                __poke64(pty_table + i * 8, t)
+                __poke64(t + PTY_NUMBER, i)
+                r := t
+            }
+            i += 1
+        }
+        hal_irq_restore(flags)
+    }
+    if r < 0 {
+        pty_free(t)
+        return r
+    }
+    __poke64(t + PTY_MASTER, 1)
+    __poke64(t + PTY_ROWS, 24)
+    __poke64(t + PTY_COLS, 80)
+    termios_init(t + PTY_TERMIOS)
+    return t
+}
+
+proc pty_free(t) {
+    kfree(__peek64(t + PTY_IN))
+    kfree(__peek64(t + PTY_OUT))
+    kfree(__peek64(t + PTY_LINE))
+    return kfree(t)
+}
+
+# Forget it when both ends are closed.
+proc pty_maybe_free(t) {
+    alloc flags := hal_irq_save()
+    alloc over := __peek64(t + PTY_MASTER) == 0 and __peek64(t + PTY_OPEN) == 0
+    if over != 0 {
+        __poke64(pty_table + __peek64(t + PTY_NUMBER) * 8, 0)
+        alloc p := proc_list
+        loop p != 0 {
+            if __peek64(p + P_TTY) == t { __poke64(p + P_TTY, 0) }
+            p := __peek64(p + P_NEXT)
+        }
+    }
+    hal_irq_restore(flags)
+    if over != 0 {
+        pty_free(t)
+    }
+    return 0
+}
+
+# The terminal emulator has gone: its programs are told to hang up.
+proc pty_close_master(t) {
+    alloc flags := hal_irq_save()
+    __poke64(t + PTY_MASTER, 0)
+    alloc leader := 0
+    if __peek64(t + PTY_SESSION) != 0 { leader := proc_find(__peek64(t + PTY_SESSION)) }
+    if leader != 0 { proc_signal(leader, SIGHUP) }
+    group_signal(__peek64(t + PTY_GROUP), SIGHUP)
+    sched_wake(t)
+    poll_wake()
+    hal_irq_restore(flags)
+    return pty_maybe_free(t)
+}
+
+proc pty_close_slave(t) {
+    alloc flags := hal_irq_save()
+    __poke64(t + PTY_OPEN, __peek64(t + PTY_OPEN) - 1)
+    sched_wake(t)
+    poll_wake()
+    hal_irq_restore(flags)
+    return pty_maybe_free(t)
+}
+
+# The pty with this number, if its emulator is there.
+proc pty_find(number) {
+    if pty_table == 0 or number < 0 or number >= PTY_COUNT {
+        return 0
+    }
+    alloc t := __peek64(pty_table + number * 8)
+    if t != 0 {
+        if __peek64(t + PTY_MASTER) == 0 {
+            return 0
+        }
+    }
+    return t
+}
+
+# Make it the terminal of the program's session, if that has none and leads.
+proc pty_adopt(p, t) {
+    if __peek64(p + P_SESSION) != __peek64(p + P_PID) {
+        return 0 - EPERM
+    }
+    if __peek64(p + P_TTY) == t {
+        return 0
+    }
+    alloc r := 0 - EPERM
+    alloc flags := hal_irq_save()
+    if __peek64(p + P_TTY) == 0 and __peek64(t + PTY_SESSION) == 0 {
+        __poke64(p + P_TTY, t)
+        __poke64(t + PTY_SESSION, __peek64(p + P_SESSION))
+        __poke64(t + PTY_GROUP, __peek64(p + P_GROUP))
+        r := 0
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# A program ends. If it led a session, the terminal is free for another one, and
+# whoever had the keyboard is told.
+proc pty_leave(p) {
+    alloc t := __peek64(p + P_TTY)
+    if t == 0 or t == TTY_CONSOLE or __peek64(p + P_SESSION) != __peek64(p + P_PID) {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    if __peek64(t + PTY_SESSION) == __peek64(p + P_SESSION) {
+        __poke64(p + P_TTY, 0)
+        group_signal(__peek64(t + PTY_GROUP), SIGHUP)
+        __poke64(t + PTY_SESSION, 0)
+        __poke64(t + PTY_GROUP, 0)
+        alloc q := proc_list
+        loop q != 0 {
+            if __peek64(q + P_TTY) == t { __poke64(q + P_TTY, 0) }
+            q := __peek64(q + P_NEXT)
+        }
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === What Is Shown ==========================================================
+#
+# These run with interrupts off.
+
+proc pty_flag(t, at, flag) {
+    return (__peek32(t + PTY_TERMIOS + at) & flag) != 0
+}
+
+proc pty_out_room(t) {
+    return PTY_OUT_MAX - (__peek64(t + PTY_OUT_HEAD) - __peek64(t + PTY_OUT_TAIL))
+}
+
+proc pty_put(t, ch) {
+    if pty_out_room(t) > 0 {
+        alloc head := __peek64(t + PTY_OUT_HEAD)
+        __poke8(__peek64(t + PTY_OUT) + (head & (PTY_OUT_MAX - 1)), ch)
+        __poke64(t + PTY_OUT_HEAD, head + 1)
+    }
+    return 0
+}
+
+proc pty_show(t, ch) {
+    if ch == 10 and pty_flag(t, 4, OFLAG_OPOST) and pty_flag(t, 4, OFLAG_ONLCR) {
+        pty_put(t, 13)
+    }
+    return pty_put(t, ch)
+}
+
+# What a program writes to its terminal.
+proc pty_slave_write(p, d, ubuf, n) {
+    alloc t := __peek64(d + FD_FILE)
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    loop done < n {
+        alloc part := min2(n - done, PAGE_SIZE)
+        if copy_from_user(__peek64(p + P_AS), buf, ubuf + done, part) == 0 {
+            if done > 0 { return done }
+            return 0 - EFAULT
+        }
+        alloc flags := hal_irq_save()
+        alloc i := 0
+        loop i < part {
+            alloc err := 0
+            if __peek64(t + PTY_MASTER) == 0 or __peek64(p + P_KILL) != 0 {
+                err := EIO
+            } elif pty_out_room(t) < 2 {
+                if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+                    err := EAGAIN
+                } else {
+                    sched_wake(t)
+                    poll_wake()
+                    sched_wait(t, -1)
+                    continue
+                }
+            }
+            if err != 0 {
+                sched_wake(t)
+                poll_wake()
+                hal_irq_restore(flags)
+                if done + i > 0 { return done + i }
+                return 0 - err
+            }
+            pty_show(t, __peek8(buf + i))
+            i += 1
+        }
+        sched_wake(t)
+        poll_wake()
+        hal_irq_restore(flags)
+        done += part
+    }
+    return done
+}
+
+# What the emulator reads.
+proc pty_master_read(p, d, ubuf, n) {
+    alloc t := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    loop pty_out_room(t) == PTY_OUT_MAX and __peek64(p + P_KILL) == 0 {
+        alloc err := 0
+        if __peek64(t + PTY_USED) != 0 and __peek64(t + PTY_OPEN) == 0 {
+            err := EIO                          # as on Linux: the programs have gone
+        } elif (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            err := EAGAIN
+        }
+        if err != 0 {
+            hal_irq_restore(flags)
+            return 0 - err
+        }
+        sched_wait(t, -1)
+    }
+    alloc tail := __peek64(t + PTY_OUT_TAIL)
+    alloc at := tail & (PTY_OUT_MAX - 1)
+    alloc part := min2(min2(n, PTY_OUT_MAX - pty_out_room(t)), PTY_OUT_MAX - at)
+    alloc ok := copy_to_user(__peek64(p + P_AS), ubuf, __peek64(t + PTY_OUT) + at, part)
+    if ok != 0 {
+        __poke64(t + PTY_OUT_TAIL, tail + part)
+        sched_wake(t)
+        poll_wake()
+    }
+    hal_irq_restore(flags)
+    if ok == 0 {
+        return 0 - EFAULT
+    }
+    return part
+}
+
+# === What Is Typed ==========================================================
+
+proc pty_queue(t, value) {
+    alloc head := __peek64(t + PTY_IN_HEAD)
+    if head - __peek64(t + PTY_IN_TAIL) < PTY_IN_MAX {
+        __poke16(__peek64(t + PTY_IN) + (head & (PTY_IN_MAX - 1)) * 2, value)
+        __poke64(t + PTY_IN_HEAD, head + 1)
+    }
+    return 0
+}
+
+# The line goes to the program.
+proc pty_queue_line(t) {
+    alloc i := 0
+    loop i < __peek64(t + PTY_LINE_LEN) {
+        pty_queue(t, __peek8(__peek64(t + PTY_LINE) + i))
+        i += 1
+    }
+    return __poke64(t + PTY_LINE_LEN, 0)
+}
+
+# Show a character that was typed: control characters as ^X.
+proc pty_echo(t, ch) {
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) == 0 {
+        if ch == 10 and pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHONL) and pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) {
+            pty_show(t, 10)
+        }
+        return 0
+    }
+    if (ch < 32 and ch != 10 and ch != 9) or ch == 127 {
+        if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOCTL) {
+            pty_put(t, 94)
+            return pty_put(t, ch ^ 64)
+        }
+    }
+    return pty_show(t, ch)
+}
+
+# Take the last character off the line being typed: one of UTF-8 has more bytes.
+proc pty_erase(t) {
+    alloc line := __peek64(t + PTY_LINE)
+    alloc n := __peek64(t + PTY_LINE_LEN)
+    if n == 0 {
+        return 0
+    }
+    n -= 1
+    loop n > 0 and (__peek8(line + n) & 0xC0) == 0x80 {
+        n -= 1
+    }
+    __poke64(t + PTY_LINE_LEN, n)
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHO) == 0 or pty_flag(t, TERMIOS_LFLAG, LFLAG_ECHOE) == 0 {
+        return 1
+    }
+    alloc cells := 1
+    if __peek8(line + n) < 32 { cells := 2 }
+    loop cells > 0 {
+        pty_put(t, 8)
+        pty_put(t, 32)
+        pty_put(t, 8)
+        cells -= 1
+    }
+    return 1
+}
+
+# One byte from the keyboard.
+proc pty_key(t, ch) {
+    alloc cc := t + PTY_TERMIOS + TERMIOS_CC
+    if ch == 13 {
+        if pty_flag(t, 0, IFLAG_IGNCR) {
+            return 0
+        }
+        if pty_flag(t, 0, IFLAG_ICRNL) { ch := 10 }
+    } elif ch == 10 and pty_flag(t, 0, IFLAG_INLCR) {
+        ch := 13
+    }
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ISIG) and ch != 0 {
+        alloc sig := 0
+        if ch == __peek8(cc) { sig := SIGINT }
+        if ch == __peek8(cc + 1) { sig := SIGQUIT }
+        if sig != 0 {
+            # What was typed and shown before it does not matter any more.
+            __poke64(t + PTY_LINE_LEN, 0)
+            __poke64(t + PTY_IN_TAIL, __peek64(t + PTY_IN_HEAD))
+            __poke64(t + PTY_OUT_TAIL, __peek64(t + PTY_OUT_HEAD))
+            pty_echo(t, ch)
+            return group_signal(__peek64(t + PTY_GROUP), sig)
+        }
+    }
+    if pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) == 0 {
+        pty_echo(t, ch)
+        return pty_queue(t, ch)
+    }
+    if ch != 0 {
+        if ch == __peek8(cc + 2) {              # erase
+            return pty_erase(t)
+        }
+        if ch == __peek8(cc + 3) {              # the whole line
+            loop pty_erase(t) != 0 { }
+            return 0
+        }
+        if ch == __peek8(cc + 14) {             # the last word
+            alloc line := __peek64(t + PTY_LINE)
+            loop __peek64(t + PTY_LINE_LEN) > 0 and __peek8(line + __peek64(t + PTY_LINE_LEN) - 1) == 32 {
+                pty_erase(t)
+            }
+            loop __peek64(t + PTY_LINE_LEN) > 0 and __peek8(line + __peek64(t + PTY_LINE_LEN) - 1) != 32 {
+                pty_erase(t)
+            }
+            return 0
+        }
+        if ch == __peek8(cc + 4) {              # the end
+            pty_queue_line(t)
+            return pty_queue(t, PTY_EOF)
+        }
+    }
+    alloc n := __peek64(t + PTY_LINE_LEN)
+    if ch != 10 and n >= PTY_LINE_MAX - 1 {
+        return pty_put(t, 7)                    # no more fits: a beep
+    }
+    __poke8(__peek64(t + PTY_LINE) + n, ch)
+    __poke64(t + PTY_LINE_LEN, n + 1)
+    pty_echo(t, ch)
+    if ch == 10 {
+        pty_queue_line(t)
+    }
+    return 0
+}
+
+# What the emulator writes. It never has to wait: keys that nobody reads are lost
+# when there are more than fit.
+proc pty_master_write(p, d, ubuf, n) {
+    alloc t := __peek64(d + FD_FILE)
+    alloc buf := __peek64(p + P_BUF)
+    alloc part := min2(n, PAGE_SIZE)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, part) == 0 {
+        return 0 - EFAULT
+    }
+    if __peek64(t + PTY_USED) != 0 and __peek64(t + PTY_OPEN) == 0 {
+        return 0 - EIO
+    }
+    alloc flags := hal_irq_save()
+    alloc i := 0
+    loop i < part {
+        pty_key(t, __peek8(buf + i))
+        i += 1
+    }
+    sched_wake(t)
+    poll_wake()
+    hal_irq_restore(flags)
+    return part
+}
+
+proc pty_typed(t) {
+    return __peek64(t + PTY_IN_HEAD) - __peek64(t + PTY_IN_TAIL)
+}
+
+# What a program reads from its terminal: a line, or keys.
+proc pty_slave_read(p, d, ubuf, n) {
+    alloc t := __peek64(d + FD_FILE)
+    alloc buf := __peek64(p + P_BUF)
+    alloc want := min2(n, PAGE_SIZE)
+    alloc least := 1
+    alloc patience := 0
+    alloc lines := pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON)
+    if lines == 0 {
+        least := min2(__peek8(t + PTY_TERMIOS + TERMIOS_VMIN), want)
+        patience := __peek8(t + PTY_TERMIOS + TERMIOS_VTIME) * 10
+    }
+    alloc until := -1
+    if patience > 0 and least == 0 { until := pit_ticks + patience }
+    alloc got := 0
+    alloc over := 0
+    alloc flags := hal_irq_save()
+    loop over == 0 {
+        loop got < want and pty_typed(t) > 0 and over == 0 {
+            alloc tail := __peek64(t + PTY_IN_TAIL)
+            alloc value := __peek16(__peek64(t + PTY_IN) + (tail & (PTY_IN_MAX - 1)) * 2)
+            __poke64(t + PTY_IN_TAIL, tail + 1)
+            if value == PTY_EOF {
+                over := lines
+            } else {
+                __poke8(buf + got, value)
+                got += 1
+                if lines != 0 and value == 10 { over := 1 }
+                if patience > 0 and least > 0 { until := pit_ticks + patience }
+            }
+        }
+        alloc left := -1
+        if until >= 0 { left := until - pit_ticks }
+        if got == 0 and over == 0 and __peek64(t + PTY_MASTER) == 0 {
+            hal_irq_restore(flags)
+            return 0 - EIO
+        }
+        if got == want or (got > 0 and (got >= least or __peek64(t + PTY_MASTER) == 0)) or __peek64(p + P_KILL) != 0 {
+            over := 1
+        }
+        if lines == 0 and ((least == 0 and patience == 0) or (until >= 0 and left <= 0)) {
+            over := 1
+        }
+        if over == 0 {
+            if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+                hal_irq_restore(flags)
+                return 0 - EAGAIN
+            }
+            sched_wait(t, left)
+        }
+    }
+    hal_irq_restore(flags)
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf, got) == 0 {
+        return 0 - EFAULT
+    }
+    return got
+}
+
+# In the bits of poll.
+proc pty_poll(d) {
+    alloc t := __peek64(d + FD_FILE)
+    alloc ready := 0
+    if __peek64(d + FD_KIND) == FD_PTY_MASTER {
+        ready := POLL_OUT
+        if pty_out_room(t) < PTY_OUT_MAX { ready := ready | POLL_IN }
+        if __peek64(t + PTY_USED) != 0 and __peek64(t + PTY_OPEN) == 0 { ready := ready | POLL_HANG_UP }
+        return ready
+    }
+    if pty_out_room(t) >= 256 { ready := POLL_OUT }
+    if pty_typed(t) > 0 { ready := ready | POLL_IN }
+    if __peek64(t + PTY_MASTER) == 0 { ready := ready | POLL_IN | POLL_HANG_UP }
+    return ready
+}
+
+# === Settings ===============================================================
+
+# ioctl on either end.
+proc pty_ioctl(p, d, request, uarg) {
+    alloc t := __peek64(d + FD_FILE)
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc master := __peek64(d + FD_KIND) == FD_PTY_MASTER
+    if request >= 0x5401 and request <= 0x5404 {
+        alloc r := termios_ioctl(p, t + PTY_TERMIOS, request, uarg)
+        if request != 0x5401 and r == 0 {
+            alloc flags := hal_irq_save()
+            if request == 0x5404 { __poke64(t + PTY_IN_TAIL, __peek64(t + PTY_IN_HEAD)) }
+            if pty_flag(t, TERMIOS_LFLAG, LFLAG_ICANON) == 0 { pty_queue_line(t) }
+            sched_wake(t)
+            hal_irq_restore(flags)
+        }
+        return r
+    }
+    if request == 0x5413 or (request == 0x80045430 and master != 0) {
+        alloc size := 4
+        if request == 0x5413 {                  # TIOCGWINSZ
+            size := 8
+            __poke16(buf, __peek64(t + PTY_ROWS))
+            __poke16(buf + 2, __peek64(t + PTY_COLS))
+            __poke32(buf + 4, 0)
+        } else {                                # TIOCGPTN
+            __poke32(buf, __peek64(t + PTY_NUMBER))
+        }
+        if copy_to_user(space, uarg, buf, size) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    if request == 0x5414 {                      # TIOCSWINSZ
+        if copy_from_user(space, buf, uarg, 8) == 0 {
+            return 0 - EFAULT
+        }
+        if __peek16(buf) != __peek64(t + PTY_ROWS) or __peek16(buf + 2) != __peek64(t + PTY_COLS) {
+            __poke64(t + PTY_ROWS, __peek16(buf))
+            __poke64(t + PTY_COLS, __peek16(buf + 2))
+            group_signal(__peek64(t + PTY_GROUP), SIGWINCH)
+        }
+        return 0
+    }
+    if request == 0x40045431 and master != 0 {  # TIOCSPTLCK: they are never locked
+        return 0
+    }
+    if request == 0x540E and master == 0 {      # TIOCSCTTY
+        return pty_adopt(p, t)
+    }
+    if request == 0x540F or request == 0x5410 {
+        if master == 0 and __peek64(p + P_TTY) != t {
+            return 0 - ENOTTY
+        }
+        alloc r := group_ioctl(p, __peek64(t + PTY_GROUP), __peek64(t + PTY_SESSION), request, uarg)
+        if r < 0 {
+            return r
+        }
+        __poke64(t + PTY_GROUP, r)
+        return 0
+    }
+    return 0 - ENOTTY
+}
+
+# TIOCGPGRP and TIOCSPGRP: which group has the keyboard. Returns which one has it
+# from now on, or an error.
+proc group_ioctl(p, group, session, request, uarg) {
+    alloc buf := __peek64(p + P_BUF)
+    if request == 0x540F {
+        __poke32(buf, group)
+        if copy_to_user(__peek64(p + P_AS), uarg, buf, 4) == 0 {
+            return 0 - EFAULT
+        }
+        return group
+    }
+    if copy_from_user(__peek64(p + P_AS), buf, uarg, 4) == 0 {
+        return 0 - EFAULT
+    }
+    group := __peek32(buf)
+    if group_in_session(group, session) == 0 {
+        return 0 - EPERM
+    }
+    return group
+}
+
+# The usual settings of a terminal.
+proc termios_init(t) {
+    __memset(t, 0, TERMIOS_SIZE)
+    __poke32(t, 0x500)                          # ICRNL IXON
+    __poke32(t + 4, OFLAG_OPOST | OFLAG_ONLCR)
+    __poke32(t + 8, 0xBF)                       # 38400 baud, 8 bits, CREAD
+    __poke32(t + TERMIOS_LFLAG, 0x8A3B)         # ISIG ICANON ECHO and their like
+    # Ctrl+C, Ctrl+\, Delete, Ctrl+U, Ctrl+D, VTIME, VMIN, ...
+    return __memcpy(t + TERMIOS_CC, omg_cstr("\x03\x1c\x7f\x15\x04\x00\x01\x00\x11\x13\x1a\x00\x12\x0f\x17\x16"), 16)
+}
+
+# TCGETS (0x5401), and TCSETS, TCSETSW and TCSETSF after it.
+proc termios_ioctl(p, t, request, uarg) {
+    if request == 0x5401 {
+        if copy_to_user(__peek64(p + P_AS), uarg, t, TERMIOS_SIZE) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uarg, TERMIOS_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    alloc flags := hal_irq_save()
+    __memcpy(t, buf, TERMIOS_SIZE)
+    hal_irq_restore(flags)
+    return 0
+}

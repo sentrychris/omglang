@@ -1,0 +1,450 @@
+# tools/os/kernel/signal.omg
+#
+# Signals, and waiting for programs to end (raw-mode x86-64).
+#
+# As on Linux, a signal that a program does not ignore or hold back ends it, or
+# does nothing, as is usual for that signal. A program that holds signals back
+# (rt_sigprocmask) can read them from a descriptor (signalfd4), which is how
+# the OMG runtime does it.
+#
+# There are no handlers: rt_sigaction can only choose between the usual effect
+# and none. Nothing stops and continues a program either, so SIGSTOP and its like
+# have no effect. Because of that no system call here ever fails with EINTR.
+
+alloc SIGHUP           := 1
+alloc SIGINT           := 2
+alloc SIGQUIT          := 3
+alloc SIGKILL          := 9
+alloc SIGSEGV          := 11
+alloc SIGPIPE          := 13
+alloc SIGTERM          := 15
+alloc SIGCHLD          := 17
+alloc SIGCONT          := 18
+alloc SIGWINCH         := 28
+
+# Signals whose usual effect is none here: SIGCHLD, SIGCONT, the four that stop
+# a program, SIGURG and SIGWINCH.
+alloc SIG_HARMLESS     := 0x87F0000
+
+proc sig_bit(sig) {
+    return 1 << (sig - 1)
+}
+
+proc sig_is_ignored(p, sig) {
+    return (__peek64(p + P_IGNORED) & sig_bit(sig)) != 0
+}
+
+# Send a signal to one program.
+proc proc_signal(p, sig) {
+    alloc flags := hal_irq_save()
+    if __peek64(p + P_STATE) == P_RUNNING {
+        if sig == SIGKILL {
+            proc_end_by(p, sig)
+        } elif (__peek64(p + P_BLOCKED) & sig_bit(sig)) != 0 {
+            __poke64(p + P_PENDING, __peek64(p + P_PENDING) | sig_bit(sig))
+            sched_wake(CHAN_SIGNAL)
+            poll_wake()
+        } elif sig_is_ignored(p, sig) == 0 and (SIG_HARMLESS & sig_bit(sig)) == 0 {
+            proc_end_by(p, sig)
+        }
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Send it to every program of a group. Returns how many there were.
+proc group_signal(group, sig) {
+    alloc count := 0
+    alloc flags := hal_irq_save()
+    alloc p := proc_list
+    loop p != 0 and group != 0 {
+        if __peek64(p + P_GROUP) == group and __peek64(p + P_STATE) == P_RUNNING {
+            count += 1
+            if sig != 0 { proc_signal(p, sig) }
+        }
+        p := __peek64(p + P_NEXT)
+    }
+    hal_irq_restore(flags)
+    return count
+}
+
+# `pid`: a program; 0 the caller's group; -1 every program but the caller; less,
+# the group -pid. Signal 0 only asks whether there is one.
+proc sys_kill(me, pid, sig) {
+    pid := (pid << 32) >> 32
+    if sig < 0 or sig > 64 {
+        return 0 - EINVAL
+    }
+    alloc count := 0
+    if pid > 0 {
+        alloc flags := hal_irq_save()
+        alloc p := proc_find(pid)
+        if p != 0 {
+            count := 1                          # also when it has ended and nobody has asked how
+            if sig != 0 { proc_signal(p, sig) }
+        }
+        hal_irq_restore(flags)
+    } elif pid == 0 {
+        count := group_signal(__peek64(me + P_GROUP), sig)
+    } elif pid == -1 {
+        alloc flags := hal_irq_save()
+        alloc p := proc_list
+        loop p != 0 {
+            if p != me and __peek64(p + P_STATE) == P_RUNNING {
+                count += 1
+                if sig != 0 { proc_signal(p, sig) }
+            }
+            p := __peek64(p + P_NEXT)
+        }
+        hal_irq_restore(flags)
+    } else {
+        count := group_signal(0 - pid, sig)
+    }
+    if count == 0 {
+        return 0 - ESRCH
+    }
+    return 0
+}
+
+# struct sigaction: handler (0 the usual, 1 none), flags, restorer, mask.
+proc sys_sigaction(p, sig, uact, uold, size) {
+    if sig < 1 or sig > 64 or size != 8 {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc handler := 0
+    if uact != 0 {
+        if copy_from_user(space, buf, uact, 32) == 0 {
+            return 0 - EFAULT
+        }
+        handler := __peek64(buf)
+        if sig == SIGKILL or sig == 19 {
+            return 0 - EINVAL
+        }
+        if handler != 0 and handler != 1 {
+            return 0 - ENOSYS                   # a handler
+        }
+    }
+    if uold != 0 {
+        __memset(buf, 0, 32)
+        __poke64(buf, sig_is_ignored(p, sig))
+        if copy_to_user(space, uold, buf, 32) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    if uact != 0 {
+        alloc flags := hal_irq_save()
+        __poke64(p + P_IGNORED, (__peek64(p + P_IGNORED) & (-1 ^ sig_bit(sig))) | (handler << (sig - 1)))
+        if handler == 1 {
+            __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ sig_bit(sig)))
+        }
+        hal_irq_restore(flags)
+    }
+    return 0
+}
+
+proc sys_sigprocmask(p, how, uset, uold, size) {
+    if size != 8 {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc old := __peek64(p + P_BLOCKED)
+    alloc blocked := old
+    if uset != 0 {
+        if copy_from_user(space, buf, uset, 8) == 0 {
+            return 0 - EFAULT
+        }
+        alloc set := __peek64(buf) & (-1 ^ (sig_bit(SIGKILL) | sig_bit(19)))
+        if how == 0 {
+            blocked := old | set
+        } elif how == 1 {
+            blocked := old & (-1 ^ set)
+        } elif how == 2 {
+            blocked := set
+        } else {
+            return 0 - EINVAL
+        }
+    }
+    if uold != 0 {
+        __poke64(buf, old)
+        if copy_to_user(space, uold, buf, 8) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    alloc flags := hal_irq_save()
+    __poke64(p + P_BLOCKED, blocked)
+    # The ones that were held back until now have their effect.
+    alloc freed := __peek64(p + P_PENDING) & (-1 ^ blocked)
+    __poke64(p + P_PENDING, __peek64(p + P_PENDING) & blocked)
+    alloc sig := 1
+    loop sig <= 64 and freed != 0 {
+        if (freed & sig_bit(sig)) != 0 { proc_signal(p, sig) }
+        sig += 1
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Take a signal of the set that waits, for at most the time in `utime`, or for
+# ever without one. Returns its number.
+proc sys_sigtimedwait(p, uset, uinfo, utime, size) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if size != 8 {
+        return 0 - EINVAL
+    }
+    if copy_from_user(space, buf, uset, 8) == 0 {
+        return 0 - EFAULT
+    }
+    alloc set := __peek64(buf)
+    alloc left := -1
+    if utime != 0 {
+        if copy_from_user(space, buf, utime, 16) == 0 {
+            return 0 - EFAULT
+        }
+        left := time_to_ticks(__peek64(buf), __peek64(buf + 8))
+        if left < 0 {
+            return left
+        }
+    }
+    alloc until := pit_ticks + left
+    alloc flags := hal_irq_save()
+    loop (__peek64(p + P_PENDING) & set) == 0 {
+        if left == 0 or __peek64(p + P_KILL) != 0 {
+            hal_irq_restore(flags)
+            return 0 - EAGAIN
+        }
+        sched_wait(CHAN_SIGNAL, left)
+        if left > 0 {
+            left := until - pit_ticks
+            if left < 0 { left := 0 }
+        }
+    }
+    alloc sig := 1
+    loop (__peek64(p + P_PENDING) & set & sig_bit(sig)) == 0 { sig += 1 }
+    __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ sig_bit(sig)))
+    hal_irq_restore(flags)
+    if uinfo != 0 {
+        __memset(buf, 0, SIGINFO_SIZE)
+        __poke32(buf, sig)
+        if copy_to_user(space, uinfo, buf, SIGINFO_SIZE) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return sig
+}
+
+# === Signals from a Descriptor ==============================================
+
+alloc SIGINFO_SIZE     := 128
+
+# FD_FILE is the set of signals that can be read from it.
+proc sys_signalfd(p, fd, uset, size, flags) {
+    alloc buf := __peek64(p + P_BUF)
+    if size != 8 or (flags & (-1 ^ (O_NONBLOCK | O_CLOEXEC))) != 0 {
+        return 0 - EINVAL
+    }
+    if copy_from_user(__peek64(p + P_AS), buf, uset, 8) == 0 {
+        return 0 - EFAULT
+    }
+    alloc set := __peek64(buf)
+    if ((fd << 32) >> 32) != -1 {
+        alloc d := fd_ptr(p, fd)
+        if d == 0 {
+            return 0 - EBADF
+        }
+        if __peek64(d + FD_KIND) != FD_SIGNAL {
+            return 0 - EINVAL
+        }
+        __poke64(d + FD_FILE, set)
+        return fd
+    }
+    return fd_open(p, FD_SIGNAL, flags, set)
+}
+
+# One record of 128 bytes for each signal that waits. The kernel does not keep who
+# sent it, so only the number is filled in.
+proc sigfd_read(p, d, ubuf, n) {
+    if n < SIGINFO_SIZE {
+        return 0 - EINVAL
+    }
+    alloc set := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    loop (__peek64(p + P_PENDING) & set) == 0 and __peek64(p + P_KILL) == 0 {
+        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            hal_irq_restore(flags)
+            return 0 - EAGAIN
+        }
+        sched_wait(CHAN_SIGNAL, -1)
+    }
+    alloc got := __peek64(p + P_PENDING) & set
+    hal_irq_restore(flags)
+    alloc buf := __peek64(p + P_BUF)
+    alloc done := 0
+    alloc sig := 1
+    loop sig <= 64 and n - done >= SIGINFO_SIZE {
+        if (got & sig_bit(sig)) != 0 {
+            __memset(buf, 0, SIGINFO_SIZE)
+            __poke32(buf, sig)
+            if copy_to_user(__peek64(p + P_AS), ubuf + done, buf, SIGINFO_SIZE) == 0 {
+                return 0 - EFAULT
+            }
+            flags := hal_irq_save()
+            __poke64(p + P_PENDING, __peek64(p + P_PENDING) & (-1 ^ sig_bit(sig)))
+            hal_irq_restore(flags)
+            done += SIGINFO_SIZE
+        }
+        sig += 1
+    }
+    return done
+}
+
+# === Waiting for Programs ===================================================
+
+# Whether wait4 with this `pid` is about the program c.
+proc wait_is_for(p, c, pid) {
+    if __peek64(c + P_PARENT) != p {
+        return 0
+    }
+    if pid > 0 {
+        return __peek64(c + P_PID) == pid
+    }
+    if pid == 0 {
+        return __peek64(c + P_GROUP) == __peek64(p + P_GROUP)
+    }
+    return pid == -1 or __peek64(c + P_GROUP) == 0 - pid
+}
+
+proc sys_wait4(p, pid, ustatus, options, uusage) {
+    pid := (pid << 32) >> 32
+    if (options & (-1 ^ 11)) != 0 {             # WNOHANG, WUNTRACED and WCONTINUED
+        return 0 - EINVAL
+    }
+    if uusage != 0 {
+        return 0 - ENOSYS                       # what it used is not counted
+    }
+    alloc done := 0
+    alloc flags := hal_irq_save()
+    loop done == 0 {
+        alloc c := proc_list
+        alloc some := 0
+        loop c != 0 and done == 0 {
+            if wait_is_for(p, c, pid) != 0 {
+                some := 1
+                if __peek64(c + P_STATE) == P_ENDED { done := c }
+            }
+            c := __peek64(c + P_NEXT)
+        }
+        if done == 0 {
+            if some == 0 {
+                hal_irq_restore(flags)
+                return 0 - ECHILD
+            }
+            if (options & 1) != 0 or __peek64(p + P_KILL) != 0 {
+                hal_irq_restore(flags)
+                return 0
+            }
+            sched_wait(CHAN_CHILD, -1)
+        }
+    }
+    __poke64(done + P_PARENT, 0)                # nobody else gets it now
+    hal_irq_restore(flags)
+    alloc buf := __peek64(p + P_BUF)
+    alloc r := __peek64(done + P_PID)
+    __poke32(buf, __peek64(done + P_STATUS))
+    if ustatus != 0 {
+        if copy_to_user(__peek64(p + P_AS), ustatus, buf, 4) == 0 {
+            r := 0 - EFAULT
+        }
+    }
+    proc_free(done)
+    return r
+}
+
+# === Groups and Sessions ====================================================
+
+# Other programs can end at any time, and are gone then. So whoever looks at one
+# does it with interrupts off.
+
+proc sys_getppid(p) {
+    alloc pid := 0                              # the kernel started it, or it has ended
+    alloc flags := hal_irq_save()
+    alloc parent := __peek64(p + P_PARENT)
+    if parent != 0 { pid := __peek64(parent + P_PID) }
+    hal_irq_restore(flags)
+    return pid
+}
+
+# The program with this PID, or the caller for 0.
+proc proc_or_self(p, pid) {
+    pid := (pid << 32) >> 32
+    if pid == 0 {
+        return p
+    }
+    return proc_find(pid)
+}
+
+proc sys_setpgid(p, pid, group) {
+    alloc flags := hal_irq_save()
+    alloc r := group_set(p, pid, group)
+    hal_irq_restore(flags)
+    return r
+}
+
+proc group_set(p, pid, group) {
+    alloc q := proc_or_self(p, pid)
+    if q == 0 {
+        return 0 - ESRCH
+    }
+    if q != p and __peek64(q + P_PARENT) != p {
+        return 0 - ESRCH
+    }
+    group := (group << 32) >> 32
+    if group < 0 {
+        return 0 - EINVAL
+    }
+    if group == 0 { group := __peek64(q + P_PID) }
+    if __peek64(q + P_SESSION) != __peek64(p + P_SESSION) or __peek64(q + P_SESSION) == __peek64(q + P_PID) {
+        return 0 - EPERM
+    }
+    if group != __peek64(q + P_PID) and group_in_session(group, __peek64(q + P_SESSION)) == 0 {
+        return 0 - EPERM
+    }
+    __poke64(q + P_GROUP, group)
+    return 0
+}
+
+proc group_in_session(group, session) {
+    alloc found := 0
+    alloc flags := hal_irq_save()
+    alloc q := proc_list
+    loop q != 0 and found == 0 {
+        found := __peek64(q + P_GROUP) == group and __peek64(q + P_SESSION) == session
+        q := __peek64(q + P_NEXT)
+    }
+    hal_irq_restore(flags)
+    return found
+}
+
+proc sys_getpgid(p, pid, field) {
+    alloc r := 0 - ESRCH
+    alloc flags := hal_irq_save()
+    alloc q := proc_or_self(p, pid)
+    if q != 0 { r := __peek64(q + field) }
+    hal_irq_restore(flags)
+    return r
+}
+
+# A session of its own, with no terminal.
+proc sys_setsid(p) {
+    alloc pid := __peek64(p + P_PID)
+    if __peek64(p + P_GROUP) == pid {
+        return 0 - EPERM
+    }
+    __poke64(p + P_GROUP, pid)
+    __poke64(p + P_SESSION, pid)
+    __poke64(p + P_TTY, 0)
+    return pid
+}
