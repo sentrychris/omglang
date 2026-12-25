@@ -2,8 +2,7 @@
 
 2026-12-25. Accepted. Built, on Linux and on OMG OS in QEMU
 ([`tools/desktop/`](../../tools/desktop/README.md)). The desktop inside
-the kernel, which it replaces, is still there (K11 in the
-[backlog](../../BACKLOG.md)).
+the kernel, which it replaces, is deleted.
 
 ## Context
 

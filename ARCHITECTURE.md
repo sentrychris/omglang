@@ -79,9 +79,8 @@ structure names and sizes; older code adds offsets by hand.
   [decision 5](docs/adr/0005-layout-and-start.md), and on an installed
   disk in [decision 9](docs/adr/0009-an-installed-disk.md).
 
-The kernel still has a desktop of its own inside, with ten applications
-and a small interpreter. It is what a disk without `/bin/init` starts, and
-it goes with K11 in the [backlog](BACKLOG.md).
+The kernel itself shows only a console, for as long as no program has the
+screen ([its guide](tools/os/README.md#the-console)).
 
 For whoever works on the kernel: all of the memory is mapped once more in
 the lower half of the address space, from entry 128 of the topmost page

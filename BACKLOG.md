@@ -48,7 +48,7 @@ has to pass on top of the one before. In this order:
 | 5 | G18, G19, G24 | Writing from right to left, a screen reader, Chinese, Japanese and Korean (#162) |
 | 6 | L16, I4 | Packages, and installing programs |
 | 7 | K28 | Threads, files in memory, shared libraries, a scheduler that knows priorities |
-| 8 | K11, G20 | The old desktop leaves the kernel, the screen at its real size |
+| 8 | G20 | The screen at its real size |
 
 ## Language
 
@@ -72,7 +72,6 @@ has to pass on top of the one before. In this order:
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| K11 | M | taken | **The desktop leaves the kernel.** The new one starts through `/bin/init` on a disk made by `build_system.omg` (`tests/run.sh os-system`). Done when `gui.omg`, `apps_ext.omg` and the small interpreter `omg_vm.omg` are deleted, and killing any application leaves the others running |
 | K28 | L | finished, being put together | **Threads and files in memory.** What C programs of others miss most: threads with `futex`, `mmap` of a file, shared libraries, `epoll`, hard links; with them a scheduler that knows priorities and processors, and a new heap (ADR 25) |
 | K29 | M | open | **A review of its security by somebody else.** Passwords, the login service, `admin` and the checks on system calls were attacked only by those who wrote them and by another thread of this project |
 | K31 | L | taken | **The file system that lasts** (ADR 24). Before the first release, because later every change needs a conversion: names of 255 bytes instead of 63, no limit on the number of files that anybody meets, checksums. Done when a disk of today is refused with a reason, a disk made on Linux and one made on OMG OS are the same, and cutting the power at any write loses nothing older |

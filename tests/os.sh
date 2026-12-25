@@ -889,7 +889,7 @@ assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_
 image name "$OS_W/files.img" short.txt some/second.txt
 image rm "$OS_W/files.img" short.txt
 assert_contains "a file has two names, and stays when the first one goes" "second.txt  6" "$(image ls "$OS_W/files.img" some)"
-assert_contains "check counts it once" "19 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
+assert_contains "check counts it once" "12 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
 image rm "$OS_W/files.img" some/second.txt
 image rm "$OS_W/files.img" some/where/link
 image rm "$OS_W/files.img" some/where/large.bin

@@ -233,6 +233,11 @@ requests have the rest.
 
 ### Removed
 
+- The desktop inside the kernel of OMG OS, its ten applications and the
+  small interpreter for scripts. The desktop of programs has taken their
+  place, and `omg` runs scripts. The kernel shows
+  [a console](tools/os/README.md#the-console) until a program takes the
+  screen, and is a fifth smaller.
 - `omgcraft.exe`, `omgos.img` and `omgos.vhd` from the repository root.
   They are built files, and the images no longer matched the kernel.
   `bin/omg tools/os/build_os.omg omgos` makes the images again.
