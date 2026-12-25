@@ -74,7 +74,7 @@ proc bi_ascii(t, v) {
     rt_tag := T_INT
     alloc p := v + S_DATA
     alloc b := __peek8(p)
-    if b < 128 {
+    if b < 128 or __peek64(v + S_BYTES) == 1 {
         return b
     }
     if (b & 224) == 192 {
@@ -203,6 +203,18 @@ proc bi_bytes_to_string(t, v) {
     return s
 }
 
+# Does a character of the text of n bytes at p end at byte `end`, seen
+# from `at`, where one starts? In UTF-8 it does wherever a word was found.
+proc rt_ends_whole(p, n, at, end) {
+    if end >= n or (__peek8(p + end) & 192) != 128 {
+        return 1
+    }
+    loop at < end {
+        at := at + rt_utf8_len(p + at, n - at)
+    }
+    return at == end
+}
+
 proc rt_str_find(s, sub, start) {
     rt_tag := T_INT
     alloc n := __peek64(s + S_CHARS)
@@ -229,14 +241,32 @@ proc rt_str_find(s, sub, start) {
     alloc first := __peek8(sub_data)
     alloc limit := s_bytes - sub_bytes
     alloc pos := start_byte
+    if (first & 192) == 128 and n != s_bytes {
+        # Not UTF-8. Such a byte may stand inside of a character too, so
+        # go by characters.
+        loop pos <= limit {
+            if __memcmp(s_data + pos, sub_data, sub_bytes) == 0 {
+                if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
+                    return start
+                }
+            }
+            pos := pos + rt_utf8_len(s_data + pos, s_bytes - pos)
+            start := start + 1
+        }
+        return -1
+    }
     loop pos <= limit {
-        alloc b := __peek8(s_data + pos)
-        if b == first and (b & 192) != 128 {
+        if __peek8(s_data + pos) == first {
             if sub_bytes == 1 or __memcmp(s_data + pos, sub_data, sub_bytes) == 0 {
                 if n == s_bytes {
                     return pos
                 }
-                return start + rt_utf8_count(s_data + start_byte, pos - start_byte)
+                if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
+                    # What is there will probably be looked at next.
+                    start := start + rt_utf8_count(s_data + start_byte, pos - start_byte)
+                    rt_place_set(s, start, pos)
+                    return start
+                }
             }
         }
         pos := pos + 1
@@ -611,9 +641,9 @@ proc bi_has_key(t, v, kt, k) {
         alloc h := rt_str_hash(k)
         return rt_dict_find(v, k, h) != 0 or rt_method_of(v, k, h) != 0
     }
-    alloc key := rt_to_str(kt, k)
+    alloc key := rt_key_text(kt, k)
     alloc found := rt_dict_find(v, key, rt_str_hash(key)) != 0
-    rt_drop(T_STR, key)
+    rt_key_done(key)
     return found
 }
 
@@ -628,9 +658,9 @@ proc bi_dict_delete(dt, d, kt, k) {
     if kt == T_STR {
         return rt_dict_delete(d, k, rt_str_hash(k))
     }
-    alloc key := rt_to_str(kt, k)
+    alloc key := rt_key_text(kt, k)
     alloc deleted := rt_dict_delete(d, key, rt_str_hash(key))
-    rt_drop(T_STR, key)
+    rt_key_done(key)
     return deleted
 }
 
@@ -942,7 +972,7 @@ proc bi_print(t, v) {
         return rt_type_error("print() expects a string")
     }
     rt_buf_str(rt_out_buf(), v)
-    rt_out_flush()
+    rt_out_send()
     rt_tag := T_NONE
     return 0
 }
@@ -961,6 +991,127 @@ proc bi_getpid() {
 proc bi_platform() {
     rt_tag := T_STR
     return os_platform()
+}
+
+# === Another program ==================================================================
+#
+# `omg foo.omg` compiles foo.omg to machine code and runs it in its own
+# process, on the runtime it is itself running on: compiling a second
+# copy of the runtime would take twenty times as long as compiling a
+# small program. The three builtins below do the part that only the
+# runtime can do, and generate_hosted in native-x64.omg writes the code.
+# Like platform(), they are reached through call_builtin only and are
+# not part of the language.
+#
+# native_image() says where everything is that generated code refers to,
+# native_place(size) finds memory within reach of it, and native_start
+# puts the program there and starts over with it, as if the process had
+# just begun. Nothing of the program that asked is left but its open
+# files.
+
+# How far apart two places may be for one instruction to name the other,
+# with something to spare.
+alloc NATIVE_REACH := 2013265920
+
+# [address of the code, address of rt_tag, procs, globals], or none in a
+# program that was built without the table (gen_host_table in
+# native-x64.omg). Of a proc, 256 times its offset from the start of the
+# code plus the number of its parameters; of a global, its offset from
+# the first one.
+proc bi_native_image() {
+    if rt_prog_more(15) == 0 {
+        rt_tag := T_NONE
+        return 0
+    }
+    alloc row := rt_prog_table(15)
+    alloc procs := rt_dict_new()
+    alloc i := rt_prog(16)
+    loop i > 0 {
+        rt_dict_put(procs, rt_data_at + __peek32(row), T_INT, __peek32(row + 4) * 256 + __peek32(row + 8))
+        row := row + 12
+        i := i - 1
+    }
+    alloc globals := rt_dict_new()
+    i := rt_prog(17)
+    loop i > 0 {
+        rt_dict_put(globals, rt_data_at + __peek32(row), T_INT, __peek32(row + 4))
+        row := row + 12
+        i := i - 1
+    }
+    alloc l := rt_list_alloc(4)
+    rt_list_push(l, T_INT, __sym("code"))
+    rt_list_push(l, T_INT, __addr(rt_tag))
+    rt_list_push(l, T_DICT, procs)
+    rt_list_push(l, T_DICT, globals)
+    rt_tag := T_LIST
+    return l
+}
+
+# The address of `size` bytes, a multiple of 4096, within reach of this
+# program's code and globals.
+proc bi_native_place(t, size) {
+    if t != T_INT or size <= 0 or size > 1073741824 or (size & 4095) != 0 {
+        return rt_value_error("native_place(): bad size")
+    }
+    alloc here := __addr(rt_tag)
+    alloc at := (here & -268435456) + 268435456
+    loop at + size - __sym("code") < NATIVE_REACH {
+        alloc p := os_place(at, size)
+        if p != 0 {
+            if p - __sym("code") < NATIVE_REACH - size and here - p < NATIVE_REACH {
+                rt_tag := T_INT
+                return p
+            }
+            os_free(p, size)
+        }
+        at := at + 268435456
+    }
+    return rt_value_error("native_place(): no memory within reach")
+}
+
+# Start the program that was linked for the address `at`: `code`, from
+# the next page `data`, and after the data its globals. `entry` is the
+# offset of its first instruction. Returns only if it cannot be done.
+proc bi_native_start(at_t, at, ct, code, dt, data, et, entry) {
+    if at_t != T_INT or ct != T_BYTES or dt != T_BYTES or et != T_INT {
+        return rt_type_error("native_start() expects (address, code, data, entry)")
+    }
+    alloc code_len := __peek64(code + L_LEN)
+    __memcpy(at, __peek64(code + L_ITEMS), code_len)
+    alloc code_size := (code_len + 4095) & -4096
+    __memcpy(at + code_size, __peek64(data + L_ITEMS), __peek64(data + L_LEN))
+    if os_make_code(at, code_size) == 0 {
+        return rt_value_error("native_start(): this system does not allow it")
+    }
+    rt_out_flush()
+    os_leave()
+    alloc chunk := rt_chunks
+    loop chunk != 0 {
+        alloc before := __peek64(chunk)
+        os_free(chunk, __peek64(chunk + 8))
+        chunk := before
+    }
+    __unwind(rt_entry_rsp, 0, at + entry, 0, 0)
+    return 0
+}
+
+# native_profile(h): from now on, tell the socket h again and again where
+# in the code this process is, for the profiler of omg. To be called just
+# before native_start: what is set up here is outside of the memory that
+# the program begins with. An error when the system cannot do it.
+proc bi_native_profile(t, h) {
+    if t != T_INT {
+        return rt_type_error("native_profile() expects a handle")
+    }
+    alloc e := rt_sock_find(h)
+    if e == 0 {
+        return rt_value_error("invalid tcp handle")
+    }
+    if os_profile_start(__peek64(e) - 1, rt_entry_rsp) < 0 {
+        return rt_value_error("native_profile(): this system does not allow it")
+    }
+    rt_tag := T_NONE
+    return 0
 }
 
 # method_self(p): the object of a method that was taken from one
@@ -1114,7 +1265,8 @@ alloc IO_FD := 6               # another handle of this program
 alloc IO_STDOUT := 7           # for errors: where the output goes
 
 # What os_process_start was doing when it failed: 0 starting the
-# program, 1 to 3 opening that stream, 4 entering the directory.
+# program, 1 to 3 opening that stream, 4 entering the directory, 5
+# handing on the descriptors of `fds`.
 alloc rt_start_stage := 0
 alloc rt_start_pid := 0
 
@@ -1182,6 +1334,120 @@ proc rt_io_option(rec, i, name, t, v) {
     return 0
 }
 
+# The option `fds` of process_start, a dict of numbers above 2 and the
+# handles that the child gets under them: [0] how many, [8] the highest
+# number, and from FDS_HEAD on 16 bytes for each, the number and the
+# descriptor, -1 for one that the child is not to have.
+alloc FDS_HEAD := 16
+
+# One of the numbers of a user or a group. The largest that 32 bits hold
+# means "leave it" to the system.
+proc rt_id(t, n) {
+    if t != T_INT {
+        return rt_type_error("process_start: the numbers in user are integers")
+    }
+    if n < 0 or n >= 4294967295 {
+        return rt_throw3("ValueError", "process_start: there is no user or group ", T_INT, n, "")
+    }
+    return n
+}
+
+# The option `user` of process_start, {uid, gid, groups}, as os_user_ids
+# has it. Without `groups` the program is in none but gid.
+alloc USER_GROUPS := 24
+proc rt_user_option(d) {
+    alloc uid := -1
+    alloc gid := -1
+    alloc groups := 0
+    alloc e := __peek64(d + D_ENTRIES)
+    alloc end := e + __peek64(d + D_USED) * 32
+    loop e < end {
+        alloc key := __peek64(e)
+        alloc v := __peek64(e + 16)
+        alloc t := __peek64(e + 24)
+        if key == 0 {
+            # a deleted entry
+        } elif rt_str_eq(key, "uid") {
+            uid := rt_id(t, v)
+        } elif rt_str_eq(key, "gid") {
+            gid := rt_id(t, v)
+        } elif rt_str_eq(key, "groups") {
+            if t != T_LIST {
+                return rt_type_error("process_start: groups in user is a list of integers")
+            }
+            groups := v
+        } else {
+            return rt_throw2("ValueError", "process_start: there is nothing like this in user: ", T_STR, key)
+        }
+        e := e + 32
+    }
+    if uid < 0 or gid < 0 {
+        return rt_value_error("process_start: user needs uid and gid")
+    }
+    alloc n := 0
+    if groups != 0 {
+        n := __peek64(groups + L_LEN)
+    }
+    alloc p := rt_alloc(USER_GROUPS + n * 4 + 8)
+    __poke64(p, uid)
+    __poke64(p + 8, gid)
+    __poke64(p + 16, n)
+    alloc i := 0
+    loop i < n {
+        alloc item := __peek64(groups + L_ITEMS) + i * 16
+        __poke32(p + USER_GROUPS + i * 4, rt_id(__peek64(item + 8), __peek64(item)))
+        i := i + 1
+    }
+    return p
+}
+
+proc rt_fds_size(d) {
+    return FDS_HEAD + __peek64(d + D_USED) * 16
+}
+
+proc rt_fds_option(d) {
+    alloc fds := rt_alloc(rt_fds_size(d))
+    __poke64(fds, 0)
+    __poke64(fds + 8, 2)
+    alloc e := __peek64(d + D_ENTRIES)
+    alloc end := e + __peek64(d + D_USED) * 32
+    loop e < end {
+        alloc key := __peek64(e)
+        if key != 0 {
+            alloc n := __peek64(key + S_BYTES)
+            alloc number := 0
+            alloc i := 0
+            loop i < n and i < 5 {
+                alloc c := __peek8(key + S_DATA + i)
+                if c < 48 or c > 57 {
+                    number := 0 - 100000
+                }
+                number := number * 10 + c - 48
+                i := i + 1
+            }
+            if number < 3 or number > 1023 {
+                return rt_throw2("ValueError", "process_start: the names in fds are numbers from 3 to 1023, not ", T_STR, key)
+            }
+            alloc fd := -1
+            alloc t := __peek64(e + 24)
+            if t == T_INT {
+                fd := rt_stream(__peek64(e + 16), -1, "process_start")
+            } elif t != T_NONE {
+                return rt_type_error("process_start: the values of fds are handles or none")
+            }
+            alloc rec := fds + FDS_HEAD + __peek64(fds) * 16
+            __poke64(rec, number)
+            __poke64(rec + 8, fd)
+            __poke64(fds, __peek64(fds) + 1)
+            if number > __peek64(fds + 8) {
+                __poke64(fds + 8, number)
+            }
+        }
+        e := e + 32
+    }
+    return fds
+}
+
 proc rt_env_check(env) {
     alloc e := __peek64(env + D_ENTRIES)
     alloc end := e + __peek64(env + D_USED) * 32
@@ -1212,7 +1478,8 @@ proc rt_env_check(env) {
 
 # process_start(argv, options): start a program and go on. Returns a
 # dict: `process` for process_wait and process_stop, `pid`, and under
-# `stdin`, `stdout` and `stderr` our ends of the pipes, or none.
+# `stdin`, `stdout` and `stderr` our ends of the pipes, or none; for a
+# program in a terminal of its own also `pty`, for the pty_ builtins.
 proc bi_process_start(lt, l, ot, opts) {
     if ot != T_DICT {
         return rt_type_error("process_start() expects (argv: [str], options: dict)")
@@ -1221,6 +1488,13 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc io := rt_alloc(IO_SIZE * 3)
     alloc dir := 0
     alloc env := 0
+    alloc group := 0
+    alloc fds := 0
+    alloc fds_size := 0
+    alloc user := 0
+    alloc pty := 0
+    alloc rows := 0
+    alloc cols := 0
     alloc i := 0
     loop i < 3 {
         __poke64(io + i * IO_SIZE, IO_SHARE)
@@ -1257,10 +1531,84 @@ proc bi_process_start(lt, l, ot, opts) {
                 rt_env_check(v)
                 env := v
             }
+        } elif rt_str_eq(key, "group") {
+            if t != T_BOOL and t != T_NONE {
+                return rt_type_error("process_start: group is a bool or none")
+            }
+            group := t == T_BOOL and v != 0
+        } elif rt_str_eq(key, "user") {
+            if t != T_DICT and t != T_NONE {
+                return rt_type_error("process_start: user is a dict or none")
+            }
+            if t == T_DICT {
+                user := rt_user_option(v)
+            }
+        } elif rt_str_eq(key, "fds") {
+            if t != T_DICT and t != T_NONE {
+                return rt_type_error("process_start: fds is a dict or none")
+            }
+            if t == T_DICT {
+                fds := rt_fds_option(v)
+                fds_size := rt_fds_size(v)
+            }
+        } elif rt_str_eq(key, "pty") {
+            if t == T_LIST {
+                alloc size := __peek64(v + L_ITEMS)
+                if __peek64(v + L_LEN) != 2 or __peek64(size + 8) != T_INT or __peek64(size + 24) != T_INT {
+                    return rt_type_error("process_start: pty is a bool, [rows, columns] or none")
+                }
+                rows := __peek64(size)
+                cols := __peek64(size + 16)
+                pty := 1
+            } elif t == T_BOOL or t == T_NONE {
+                pty := t == T_BOOL and v != 0
+            } else {
+                return rt_type_error("process_start: pty is a bool, [rows, columns] or none")
+            }
         } else {
             return rt_throw2("ValueError", "process_start: there is no option ", T_STR, key)
         }
         e := e + 32
+    }
+    alloc master := -1
+    alloc slave := -1
+    alloc own_env := 0
+    if pty {
+        if __peek64(io) + __peek64(io + IO_SIZE) + __peek64(io + IO_SIZE * 2) != 0 {
+            return rt_value_error("process_start: with pty all three streams are the terminal")
+        }
+        master := os_pty_open()
+        if master < 0 {
+            return rt_os_error("process_start: cannot make a terminal", 0, 0 - master)
+        }
+        if rows > 0 or cols > 0 {
+            os_pty_resize(master, rows, cols)
+        }
+        slave := os_pty_slave
+        i := 0
+        loop i < 3 {
+            __poke64(io + i * IO_SIZE, IO_FD)
+            __poke64(io + i * IO_SIZE + IO_VALUE, slave)
+            i := i + 1
+        }
+        group := 2                                 # a session of its own
+        # What kind of terminal it is, unless the program that asks for
+        # it says so itself.
+        own_env := rt_dict_new()
+        rt_dict_put(own_env, "TERM", T_STR, "xterm-256color")
+        if env != 0 {
+            alloc at := __peek64(env + D_ENTRIES)
+            i := 0
+            loop i < __peek64(env + D_USED) {
+                if __peek64(at) != 0 {
+                    rt_inc(__peek64(at + 24), __peek64(at + 16))
+                    rt_dict_put(own_env, __peek64(at), __peek64(at + 24), __peek64(at + 16))
+                }
+                at := at + 32
+                i := i + 1
+            }
+        }
+        env := own_env
     }
     if rt_procs == 0 {
         rt_procs := rt_alloc(PROCS_MAX * 8)
@@ -1275,13 +1623,26 @@ proc bi_process_start(lt, l, ot, opts) {
     }
     rt_out_flush()
     rt_start_stage := 0
-    alloc p := os_process_start(l, argv, io, dir, env)
+    alloc p := os_process_start(l, argv, io, dir, env, group, fds, user)
+    if pty {
+        os_close(slave)
+        rt_drop(T_DICT, own_env)
+        if p < 0 {
+            os_pty_close(master)
+        }
+    }
     if p < 0 {
         alloc what := "process_start: cannot start"
         alloc name := __peek64(__peek64(l + L_ITEMS))
         if rt_start_stage == 4 {
             what := "process_start: cannot enter"
             name := dir
+        } elif rt_start_stage == 5 {
+            what := "process_start: cannot hand on what is in fds"
+            name := 0
+        } elif rt_start_stage == 6 {
+            what := "process_start: cannot become the user"
+            name := rt_int_to_str(__peek64(user))
         } elif rt_start_stage > 0 {
             alloc rec := io + (rt_start_stage - 1) * IO_SIZE
             what := "process_start: cannot open"
@@ -1296,6 +1657,9 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc d := rt_dict_new()
     rt_dict_put(d, "process", T_INT, PROC_BASE + h + 1)
     rt_dict_put(d, "pid", T_INT, rt_start_pid)
+    if pty {
+        rt_dict_put(d, "pty", T_INT, master)
+    }
     i := 0
     loop i < 3 {
         alloc rec := io + i * IO_SIZE
@@ -1320,6 +1684,12 @@ proc bi_process_start(lt, l, ot, opts) {
     }
     if dir != 0 {
         rt_drop(T_STR, dir)
+    }
+    if fds != 0 {
+        rt_free(fds, fds_size)
+    }
+    if user != 0 {
+        rt_free(user, USER_GROUPS + __peek64(user + 16) * 4 + 8)
     }
     rt_free(io, IO_SIZE * 3)
     rt_free(argv, 8 * (__peek64(l + L_LEN) + 1))
@@ -1377,6 +1747,25 @@ proc bi_process_stop(pt, h, ft, force) {
     return 0
 }
 
+# process_kill(pid, force): what process_stop does, to any process, by
+# its number; -g stands for every process of the group g. Returns whether
+# there was one.
+proc bi_process_kill(pt, pid, ft, force) {
+    if pt != T_INT {
+        return rt_type_error("process_kill() expects (pid: int, force: bool)")
+    }
+    # To the system 0 is the caller's own group, and -1 everybody.
+    if pid == 0 or pid == -1 {
+        return rt_value_error("process_kill: 0 and -1 are no processes")
+    }
+    alloc r := os_process_kill(pid, rt_truthy(ft, force))
+    if r < 0 {
+        return rt_os_error("process_kill", 0, 0 - r)
+    }
+    rt_tag := T_BOOL
+    return r
+}
+
 # --- paths and files -----------------------------------------------------------------
 
 # Raise ValueError "<what> '<name>': <the system's words> (os error N)".
@@ -1428,6 +1817,8 @@ proc rt_resolve(path) {
 # system's descriptor + 1 (0 when free) and whether it is binary.
 alloc rt_files := 0
 alloc FILES_MAX := 256
+alloc FILE_BINARY := 1          # bytes, not text
+alloc FILE_OWN := 2             # a stream of the program itself
 
 proc rt_file_entry(t, h, what) {
     if t != T_INT {
@@ -1467,7 +1858,15 @@ proc bi_file_open(pt, path, mt, mode) {
         return rt_value_error("too many open files")
     }
     alloc full := rt_resolve(path)
-    alloc fd := os_open(full, kind)
+    alloc own := rt_own_stream(full)
+    alloc fd := 0
+    if own >= 0 {
+        rt_out_flush()
+        fd := os_own_stream(own, kind)
+        binary := binary | FILE_OWN
+    } else {
+        fd := os_open(full, kind)
+    }
     if fd < 0 {
         return rt_os_error("cannot open", full, 0 - fd)
     }
@@ -1478,13 +1877,45 @@ proc bi_file_open(pt, path, mt, mode) {
     return h + 1
 }
 
+# Which of the program's own streams a path means, or -1. The first
+# three names are the same on every system; "/dev/fd/" and a number is
+# the descriptor that whoever started this program gave it under that
+# number. The system is not asked for these names: Windows has no such
+# files, and Linux would open the file behind the stream once more, from
+# its start, and could not open a socket.
+proc rt_own_stream(path) {
+    if rt_str_eq(path, "/dev/stdin") { return 0 }
+    if rt_str_eq(path, "/dev/stdout") { return 1 }
+    if rt_str_eq(path, "/dev/stderr") { return 2 }
+    alloc n := __peek64(path + S_BYTES)
+    if n < 9 or n > 14 or __memcmp(path + S_DATA, "/dev/fd/" + S_DATA, 8) != 0 {
+        return -1
+    }
+    alloc number := 0
+    alloc i := 8
+    loop i < n {
+        alloc c := __peek8(path + S_DATA + i)
+        if c < 48 or c > 57 {
+            return -1
+        }
+        number := number * 10 + c - 48
+        i := i + 1
+    }
+    return number
+}
+
 # Everything from descriptor fd up to the end, in a new byte buffer.
+# rt_read_error is 0, or the reason why there is not all of it.
+alloc rt_read_error := 0
+
 proc rt_read_all(fd) {
     alloc b := rt_buf_new()
+    rt_read_error := 0
     loop true {
         rt_buf_reserve(b, 65536)
         alloc got := os_read(fd, __peek64(b) + __peek64(b + 8), __peek64(b + 16) - __peek64(b + 8))
         if got <= 0 {
+            rt_read_error := 0 - got
             break
         }
         __poke64(b + 8, __peek64(b + 8) + got)
@@ -1495,7 +1926,11 @@ proc rt_read_all(fd) {
 proc bi_file_read_1(t, h) {
     alloc e := rt_file_entry(t, h, "file_read()")
     alloc b := rt_read_all(__peek64(e) - 1)
-    if __peek64(e + 8) {
+    if rt_read_error != 0 {
+        rt_drop(T_STR, rt_buf_finish(b))
+        return rt_os_error("file_read", 0, rt_read_error)
+    }
+    if __peek64(e + 8) & FILE_BINARY {
         rt_tag := T_BYTES
         return rt_buf_to_bytes(b)
     }
@@ -1523,13 +1958,17 @@ proc bi_file_read_2(t, h, mt, max) {
         }
         rt_buf_reserve(b, step)
         alloc got := os_read(fd, __peek64(b) + __peek64(b + 8), step)
-        if got <= 0 {
+        if got < 0 and left == max {
+            rt_drop(T_STR, rt_buf_finish(b))
+            return rt_os_error("file_read", 0, 0 - got)
+        }
+        if got <= 0 {              # after an error the next call tells of it
             break
         }
         __poke64(b + 8, __peek64(b + 8) + got)
         left := left - got
     }
-    if __peek64(e + 8) {
+    if __peek64(e + 8) & FILE_BINARY {
         rt_tag := T_BYTES
         return rt_buf_to_bytes(b)
     }
@@ -1564,11 +2003,258 @@ proc bi_file_mtime(t, path) {
     return rt_file_stat(t, path, 1, "file_mtime()")
 }
 
+alloc INFO_FILE := 1
+alloc INFO_DIR := 2
+alloc INFO_LINK := 3
+alloc INFO_OTHER := 4
+alloc INFO_CHAR := 5                       # these are "other" as well
+alloc INFO_BLOCK := 6
+alloc INFO_PIPE := 7
+alloc INFO_SOCKET := 8
+
+# What os_info writes: words for the kind, the size, the time of the last
+# write, the permissions, owner, group, the number of names, then the
+# device it is on, its number there, the blocks of 512 bytes it takes, the
+# times of the last read and the last change of any sort, for a device its
+# own number, and how much is best read or written at once.
+alloc INFO_SIZE := 112
+
+# file_info(path) tells what is at a path, and file_info(path, true)
+# what a link there leads to: a dict, or none when there is nothing.
+proc rt_file_info(t, path, follow) {
+    if t != T_STR {
+        return rt_type_error("file_info() expects (path: str, follow: bool)")
+    }
+    alloc full := rt_resolve(path)
+    alloc cell := rt_alloc(INFO_SIZE)
+    alloc r := os_info(full, follow, cell)
+    if r < 0 {
+        rt_free(cell, INFO_SIZE)
+        if os_not_there(r) {
+            rt_drop(T_STR, full)
+            rt_tag := T_NONE
+            return 0
+        }
+        return rt_os_error("cannot stat", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    alloc kind := __peek64(cell)
+    alloc name := "other"
+    if kind == INFO_FILE { name := "file" }
+    if kind == INFO_DIR { name := "dir" }
+    if kind == INFO_LINK { name := "link" }
+    alloc special := ""
+    if kind == INFO_CHAR { special := "char" }
+    if kind == INFO_BLOCK { special := "block" }
+    if kind == INFO_PIPE { special := "pipe" }
+    if kind == INFO_SOCKET { special := "socket" }
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "kind", T_STR, name)
+    rt_dict_put(d, "size", T_INT, __peek64(cell + 8))
+    rt_dict_put(d, "mtime", T_INT, __peek64(cell + 16))
+    rt_dict_put(d, "mode", T_INT, __peek64(cell + 24))
+    rt_dict_put(d, "uid", T_INT, __peek64(cell + 32))
+    rt_dict_put(d, "gid", T_INT, __peek64(cell + 40))
+    rt_dict_put(d, "links", T_INT, __peek64(cell + 48))
+    rt_dict_put(d, "dev", T_INT, __peek64(cell + 56))
+    rt_dict_put(d, "inode", T_INT, __peek64(cell + 64))
+    rt_dict_put(d, "blocks", T_INT, __peek64(cell + 72))
+    rt_dict_put(d, "atime", T_INT, __peek64(cell + 80))
+    rt_dict_put(d, "ctime", T_INT, __peek64(cell + 88))
+    rt_dict_put(d, "special", T_STR, special)
+    rt_dict_put(d, "rdev", T_INT, __peek64(cell + 96))
+    rt_dict_put(d, "block_size", T_INT, __peek64(cell + 104))
+    rt_free(cell, INFO_SIZE)
+    rt_tag := T_DICT
+    return d
+}
+
+proc bi_file_info_1(t, path) {
+    return rt_file_info(t, path, 0)
+}
+
+proc bi_file_info_2(t, path, ft, follow) {
+    if ft != T_BOOL {
+        return rt_type_error("file_info() expects (path: str, follow: bool)")
+    }
+    return rt_file_info(t, path, follow)
+}
+
+# link_target(path): where a symbolic link leads, as it is written there.
+proc bi_link_target(t, path) {
+    if t != T_STR {
+        return rt_type_error("link_target() expects a path string")
+    }
+    alloc full := rt_resolve(path)
+    os_link_text := 0
+    alloc r := os_link_read(full)
+    if r < 0 {
+        return rt_os_error("cannot read the link", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    rt_tag := T_STR
+    return os_link_text
+}
+
+# make_link(target, path): a symbolic link at `path` that leads to
+# `target`, which need not exist and is taken from the link's place.
+proc bi_make_link(tt, target, pt, path) {
+    if tt != T_STR or pt != T_STR {
+        return rt_type_error("make_link() expects (target: str, path: str)")
+    }
+    alloc full := rt_resolve(path)
+    alloc r := os_link_make(target, full)
+    if r < 0 {
+        return rt_os_error("cannot make the link", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    rt_tag := T_NONE
+    return 0
+}
+
+# file_set_mtime(path, ms): when a file was written last, in ms since
+# 1970, as file_mtime gives it.
+proc bi_file_set_mtime(t, path, mt, ms) {
+    if t != T_STR or mt != T_INT {
+        return rt_type_error("file_set_mtime() expects (path: str, ms: int)")
+    }
+    # From 1601, where Windows begins to count, to the end of 9999.
+    if ms < -11644473600000 or ms > 253402300799999 {
+        return rt_value_error("file_set_mtime: that is no time for a file")
+    }
+    alloc full := rt_resolve(path)
+    alloc r := os_set_mtime(full, ms)
+    if r < 0 {
+        return rt_os_error("cannot set the time of", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    rt_tag := T_NONE
+    return 0
+}
+
+# terminal_size(n): [rows, columns] of the terminal that stream n of the
+# program is (0 its input, 1 its output, 2 its errors), or none when it
+# is something else.
+proc bi_terminal_size(t, n) {
+    if t != T_INT {
+        return rt_type_error("terminal_size() expects 0, 1 or 2")
+    }
+    if n < 0 or n > 2 {
+        return rt_value_error("terminal_size() expects 0, 1 or 2")
+    }
+    alloc size := os_terminal_size(n)
+    if size < 0 {
+        rt_tag := T_NONE
+        return 0
+    }
+    alloc l := rt_list_alloc(2)
+    rt_list_push(l, T_INT, size >> 32)
+    rt_list_push(l, T_INT, size & 4294967295)
+    rt_tag := T_LIST
+    return l
+}
+
+# disk_space(path): how large the disk is that a path is on, how much of
+# it is in use, and how much this user can still write, in bytes; then how
+# many files it can hold and can still take, and the size of its blocks.
+proc bi_disk_space(t, path) {
+    if t != T_STR {
+        return rt_type_error("disk_space() expects a path string")
+    }
+    alloc full := rt_resolve(path)
+    alloc cell := rt_alloc(48)
+    alloc r := os_disk_space(full, cell)
+    if r < 0 {
+        rt_free(cell, 48)
+        return rt_os_error("cannot tell the space at", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "total", T_INT, __peek64(cell))
+    rt_dict_put(d, "used", T_INT, __peek64(cell + 8))
+    rt_dict_put(d, "free", T_INT, __peek64(cell + 16))
+    rt_dict_put(d, "files", T_INT, __peek64(cell + 24))
+    rt_dict_put(d, "files_free", T_INT, __peek64(cell + 32))
+    rt_dict_put(d, "block_size", T_INT, __peek64(cell + 40))
+    rt_free(cell, 48)
+    rt_tag := T_DICT
+    return d
+}
+
+# user_ids(): the numbers of the user this program runs as and of the
+# groups it is in, as the system looks at them when it opens something.
+proc bi_user_ids() {
+    alloc p := os_user_ids()
+    if p == 0 {
+        return rt_value_error("user_ids: users have no numbers on Windows")
+    }
+    alloc n := __peek64(p + 16)
+    alloc groups := rt_list_alloc(n)
+    alloc items := __peek64(groups + L_ITEMS)
+    alloc i := 0
+    loop i < n {
+        __poke64(items + i * 16, __peek32(p + USER_GROUPS + i * 4))
+        __poke64(items + i * 16 + 8, T_INT)
+        i := i + 1
+    }
+    __poke64(groups + L_LEN, n)
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "uid", T_INT, __peek64(p))
+    rt_dict_put(d, "gid", T_INT, __peek64(p + 8))
+    rt_dict_put(d, "groups", T_LIST, groups)
+    rt_free(p, os_user_size)
+    rt_tag := T_DICT
+    return d
+}
+
+# file_set_owner(path, uid, gid): whom a file belongs to. -1 leaves the
+# user or the group as it is. A link is given away itself, not what it
+# points to.
+proc bi_file_set_owner(t, path, ut, uid, gt, gid) {
+    if t != T_STR or ut != T_INT or gt != T_INT {
+        return rt_type_error("file_set_owner() expects (path: str, uid: int, gid: int)")
+    }
+    if uid < -1 or gid < -1 or uid >= 4294967295 or gid >= 4294967295 {
+        return rt_value_error("file_set_owner: there is no such user or group")
+    }
+    alloc full := rt_resolve(path)
+    alloc r := os_set_owner(full, uid, gid)
+    if r < 0 {
+        return rt_os_error("cannot set the owner of", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    rt_tag := T_NONE
+    return 0
+}
+
+# umask(): the permissions that a new file does not get, and
+# umask(mask), which sets them and returns the ones before.
+proc bi_umask() {
+    rt_tag := T_INT
+    alloc mask := os_umask(0)
+    os_umask(mask)
+    return mask
+}
+
+proc bi_umask_1(t, mask) {
+    if t != T_INT {
+        return rt_type_error("umask() expects an integer")
+    }
+    if mask < 0 or mask > 511 {
+        return rt_value_error("umask: the mask is a number from 0 to 0o777")
+    }
+    rt_tag := T_INT
+    return os_umask(mask)
+}
+
 proc bi_file_write(t, h, dt, data) {
     alloc e := rt_file_entry(t, h, "file_write()")
     alloc fd := __peek64(e) - 1
+    if __peek64(e + 8) & FILE_OWN {
+        rt_out_flush()             # what `emit` wrote before comes first
+    }
     rt_tag := T_INT
-    if __peek64(e + 8) {
+    if __peek64(e + 8) & FILE_BINARY {
         if dt == T_BYTES {
             alloc n := __peek64(data + L_LEN)
             alloc r := os_write_all(fd, __peek64(data + L_ITEMS), n)
@@ -1612,8 +2298,11 @@ proc bi_file_write(t, h, dt, data) {
 
 proc bi_file_close(t, h) {
     alloc e := rt_file_entry(t, h, "file_close()")
-    os_close(__peek64(e) - 1)
+    alloc r := os_close(__peek64(e) - 1)
     __poke64(e, 0)
+    if r < 0 and os_is_full(0 - r) {       # some disks say it only now
+        return rt_os_error("file_close", 0, 0 - r)
+    }
     rt_tag := T_NONE
     return 0
 }
@@ -1655,6 +2344,10 @@ proc bi_read_file(t, path) {
     }
     alloc b := rt_read_all(fd)
     os_close(fd)
+    if rt_read_error != 0 {
+        rt_drop(T_STR, rt_buf_finish(b))
+        return rt_os_error_kind("ModuleImportError", "failed to read", full, rt_read_error)
+    }
     rt_drop(T_STR, full)
     rt_tag := T_STR
     return rt_buf_finish(b)
@@ -1695,22 +2388,56 @@ proc bi_read_dir(t, path) {
         return rt_os_error("cannot read directory", full, 0 - r)
     }
     rt_drop(T_STR, full)
-    # Insertion sort: directories listed this way are small.
-    alloc n := __peek64(l + L_LEN)
-    alloc items := __peek64(l + L_ITEMS)
-    alloc i := 1
-    loop i < n {
-        alloc cur := __peek64(items + i * 16)
-        alloc j := i
-        loop j > 0 and rt_str_cmp(__peek64(items + (j - 1) * 16), cur) > 0 {
-            __poke64(items + j * 16, __peek64(items + (j - 1) * 16))
-            j := j - 1
-        }
-        __poke64(items + j * 16, cur)
-        i := i + 1
-    }
+    rt_sort_texts(__peek64(l + L_ITEMS), __peek64(l + L_LEN))
     rt_tag := T_LIST
     return l
+}
+
+# Sort the n items of a list, all of them texts: a merge sort that joins
+# sorted runs of 1, 2, 4 ... items, from the list into `other` and back.
+proc rt_sort_texts(items, n) {
+    alloc other := rt_alloc(n * 16 + 16)
+    alloc from := items
+    alloc to := other
+    alloc run := 1
+    loop run < n {
+        alloc at := 0
+        loop at < n {
+            alloc a := from + at * 16
+            alloc b := from + (at + run) * 16
+            alloc a_end := b
+            alloc b_end := b + run * 16
+            alloc end := from + n * 16
+            if a_end > end {
+                a_end := end
+                b := end
+            }
+            if b_end > end { b_end := end }
+            alloc out := to + at * 16
+            loop a < a_end or b < b_end {
+                alloc take := a
+                if a == a_end or (b < b_end and rt_str_cmp(__peek64(a), __peek64(b)) > 0) {
+                    take := b
+                    b := b + 16
+                } else {
+                    a := a + 16
+                }
+                __poke64(out, __peek64(take))
+                __poke64(out + 8, T_STR)
+                out := out + 16
+            }
+            at := at + 2 * run
+        }
+        alloc last := from
+        from := to
+        to := last
+        run := 2 * run
+    }
+    if from != items {
+        __memcpy(items, from, n * 16)
+    }
+    rt_free(other, n * 16 + 16)
+    return 0
 }
 
 # make_dir(path): create a directory and any missing parents.
@@ -1773,15 +2500,30 @@ proc rt_has_nul(s) {
     return 0
 }
 
+# file_remove(path) takes away a file or a link, whatever that leads to,
+# and remove_dir(path) a directory with nothing in it.
 proc bi_file_remove(t, path) {
+    return rt_remove(t, path, 0, "file_remove()")
+}
+
+proc bi_remove_dir(t, path) {
+    return rt_remove(t, path, 1, "remove_dir()")
+}
+
+proc rt_remove(t, path, dir, what) {
     if t != T_STR {
-        return rt_type_error("file_remove() expects a path")
+        return rt_throw("TypeError", rt_str_concat(what, " expects a path"))
     }
     if __peek64(path + S_BYTES) == 0 or rt_has_nul(path) {
-        return rt_value_error("file_remove(): invalid path")
+        return rt_throw("ValueError", rt_str_concat(what, ": invalid path"))
     }
     alloc full := rt_resolve(path)
-    alloc r := os_unlink(full)
+    alloc r := 0
+    if dir {
+        r := os_rmdir(full)
+    } else {
+        r := os_unlink(full)
+    }
     if r < 0 {
         return rt_os_error("cannot remove", full, 0 - r)
     }
@@ -1958,11 +2700,16 @@ proc bi_pty_read(t, fd) {
     return s
 }
 
+# pty_write(fd, text): type into the terminal. Returns how many bytes it
+# took, 0 when there is no room before the program has read some.
 proc bi_pty_write(t, fd, st, s) {
     if t != T_INT or st != T_STR {
         return rt_type_error("pty_write() expects (int fd, string)")
     }
     alloc r := os_pty_write(fd, s + S_DATA, __peek64(s + S_BYTES))
+    if os_would_block(r) {
+        r := 0                             # the program takes no more for now
+    }
     if r < 0 {
         return rt_os_error("pty_write", 0, 0 - r)
     }
@@ -2058,6 +2805,9 @@ proc rt_stream_find(h) {
         return -1
     }
     rt_stream_kind := H_FILE
+    if __peek64(rt_files + (h - 1) * 16 + 8) & FILE_OWN {
+        rt_out_flush()             # what `emit` wrote before comes first
+    }
     return __peek64(rt_files + (h - 1) * 16) - 1
 }
 
@@ -2166,8 +2916,14 @@ proc bi_tcp_accept(t, h) {
 }
 
 proc bi_tcp_connect(ht, host, pt, port) {
-    if ht != T_STR or pt != T_INT {
-        return rt_type_error("tcp_connect() expects (host: str, port: int)")
+    return bi_tcp_connect_3(ht, host, pt, port, T_INT, -1)
+}
+
+# tcp_connect(host, port, ms): the same, and an error when there is no
+# connection after that many milliseconds. Below 0 there is no limit.
+proc bi_tcp_connect_3(ht, host, pt, port, mt, ms) {
+    if ht != T_STR or pt != T_INT or mt != T_INT {
+        return rt_type_error("tcp_connect() expects (host: str, port: int, ms: int)")
     }
     rt_port_check(port, "tcp_connect")
     alloc path := rt_unix_path(host, "tcp_connect")
@@ -2176,7 +2932,7 @@ proc bi_tcp_connect(ht, host, pt, port) {
         s := os_unix_connect(path)
         rt_drop(T_STR, path)
     } else {
-        s := os_tcp_connect(host, port)
+        s := os_tcp_connect(host, port, ms)
     }
     if s < 0 {
         return rt_os_error("tcp_connect: cannot connect to", host, 0 - s)
@@ -2375,6 +3131,32 @@ proc rt_peer_v4(p, port) {
     rt_buf_byte(b, 58)
     rt_buf_int(b, port)
     return rt_buf_finish(b)
+}
+
+# tcp_peer_user(h): who is at the other end of a local socket, {pid, uid,
+# gid} as they were when it connected or began to listen. The system says
+# so, not the other program. none for a connection over a network.
+proc bi_tcp_peer_user(t, h) {
+    if t != T_INT {
+        return rt_type_error("tcp_peer_user() expects a handle")
+    }
+    alloc e := rt_sock_entry(h, 0, "tcp_peer_user")
+    alloc who := rt_alloc(16)
+    alloc r := os_peer_user(__peek64(e) - 1, who)
+    if r < 0 {
+        return rt_os_error("tcp_peer_user", 0, 0 - r)
+    }
+    alloc d := 0
+    rt_tag := T_NONE
+    if r > 0 {
+        d := rt_dict_new()
+        rt_dict_put(d, "pid", T_INT, __peek32(who))
+        rt_dict_put(d, "uid", T_INT, __peek32(who + 4))
+        rt_dict_put(d, "gid", T_INT, __peek32(who + 8))
+        rt_tag := T_DICT
+    }
+    rt_free(who, 16)
+    return d
 }
 
 # "[x:x:x:x:x:x:x:x]:port" for the 16 address bytes at p, groups in
@@ -2719,6 +3501,7 @@ proc rt_win_key_name(code) {
     if code == 266 { return "end" }
     if code == 267 { return "pageup" }
     if code == 268 { return "pagedown" }
+    if code == 269 { return "insert" }
     if code >= 270 and code <= 281 {
         alloc b := rt_buf_new()
         rt_buf_byte(b, 102)
@@ -2731,8 +3514,9 @@ proc rt_win_key_name(code) {
 # window_poll(win): what has happened to the window since the last
 # call, one event at a time, without waiting. false when nothing has;
 # otherwise a list: ["key", name, held], ["keyup", name, held],
-# ["move", x, y], ["down", x, y, button], ["up", x, y, button],
-# ["wheel", x, y, turn], ["resize", width, height] or ["close"]
+# ["move", x, y, held], ["down", x, y, button, held],
+# ["up", x, y, button, held], ["wheel", x, y, turn, held],
+# ["resize", width, height] or ["close"]
 # (the user asked for the window to go away).
 proc bi_window_poll(t, h) {
     alloc win := rt_win_get(t, h, "window_poll()")
@@ -2742,7 +3526,7 @@ proc bi_window_poll(t, h) {
             rt_tag := T_BOOL
             return 0
         }
-        alloc ev := rt_list_alloc(4)
+        alloc ev := rt_list_alloc(5)
         rt_tag := T_LIST
         if kind == 1 or kind == 9 {
             if kind == 1 {
@@ -2773,6 +3557,7 @@ proc bi_window_poll(t, h) {
             if kind != 5 {
                 rt_list_push(ev, T_INT, __peek64(rt_win_cell + 16))
             }
+            rt_list_push(ev, T_INT, __peek64(rt_win_cell + 24))
             return ev
         }
         __poke64(win + WIN_W, __peek64(rt_win_cell))
@@ -3670,7 +4455,7 @@ proc rt_ffi_cb_resolve(tag, v, argc, out_pair) {
             __poke64(out_pair + 8, v)
             return 4
         }
-        __poke64(out_pair, __sym("code") + __peek32(row + 4))
+        __poke64(out_pair, rt_code_at + __peek32(row + 4))
         __poke64(out_pair + 8, 0)
         return 0
     }
@@ -4060,6 +4845,10 @@ proc rt_bi_init() {
     rt_bi_add("print", bi_print, 1)
     rt_bi_add("getpid", bi_getpid, 0)
     rt_bi_add("platform", bi_platform, 0)
+    rt_bi_add("native_image", bi_native_image, 0)
+    rt_bi_add("native_place", bi_native_place, 1)
+    rt_bi_add("native_start", bi_native_start, 4)
+    rt_bi_add("native_profile", bi_native_profile, 1)
     rt_bi_add("method_self", bi_method_self, 1)
     rt_bi_add("executable_path", bi_executable_path, 0)
     rt_bi_add("env_get", bi_env_get, 1)
@@ -4070,11 +4859,24 @@ proc rt_bi_init() {
     rt_bi_add("process_start", bi_process_start, 2)
     rt_bi_add("process_wait", bi_process_wait, 2)
     rt_bi_add("process_stop", bi_process_stop, 2)
+    rt_bi_add("process_kill", bi_process_kill, 2)
     rt_bi_add("file_open", bi_file_open, 2)
     rt_bi_add("file_read", bi_file_read_1, 1)
     rt_bi_add("file_read", bi_file_read_2, 2)
     rt_bi_add("file_size", bi_file_size, 1)
     rt_bi_add("file_mtime", bi_file_mtime, 1)
+    rt_bi_add("file_info", bi_file_info_1, 1)
+    rt_bi_add("file_info", bi_file_info_2, 2)
+    rt_bi_add("disk_space", bi_disk_space, 1)
+    rt_bi_add("link_target", bi_link_target, 1)
+    rt_bi_add("make_link", bi_make_link, 2)
+    rt_bi_add("file_set_mtime", bi_file_set_mtime, 2)
+    rt_bi_add("terminal_size", bi_terminal_size, 1)
+    rt_bi_add("file_set_owner", bi_file_set_owner, 3)
+    rt_bi_add("user_ids", bi_user_ids, 0)
+    rt_bi_add("tcp_peer_user", bi_tcp_peer_user, 1)
+    rt_bi_add("umask", bi_umask, 0)
+    rt_bi_add("umask", bi_umask_1, 1)
     rt_bi_add("file_write", bi_file_write, 2)
     rt_bi_add("file_close", bi_file_close, 1)
     rt_bi_add("file_seek", bi_file_seek, 2)
@@ -4086,6 +4888,7 @@ proc rt_bi_init() {
     rt_bi_add("make_dir", bi_make_dir, 1)
     rt_bi_add("chmod", bi_chmod, 2)
     rt_bi_add("file_remove", bi_file_remove, 1)
+    rt_bi_add("remove_dir", bi_remove_dir, 1)
     rt_bi_add("file_rename", bi_file_rename, 2)
     rt_bi_add("stdin_readline", bi_stdin_readline, 0)
     rt_bi_add("stdin_read", bi_stdin_read, 0)
@@ -4100,6 +4903,7 @@ proc rt_bi_init() {
     rt_bi_add("tcp_listen", bi_tcp_listen, 2)
     rt_bi_add("tcp_accept", bi_tcp_accept, 1)
     rt_bi_add("tcp_connect", bi_tcp_connect, 2)
+    rt_bi_add("tcp_connect", bi_tcp_connect_3, 3)
     rt_bi_add("tcp_read", bi_tcp_read, 2)
     rt_bi_add("tcp_write", bi_tcp_write_2, 2)
     rt_bi_add("tcp_write", bi_tcp_write_3, 3)
