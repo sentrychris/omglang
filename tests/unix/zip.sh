@@ -27,3 +27,7 @@ echo no archive > no.zip; unzip no > /dev/null; echo "$?"; unzip -l not-there > 
 head -c 5000 a.zip > cut.zip; unzip cut > /dev/null; echo "$?"
 echo "-- what does not get smaller"
 head -c 300 /dev/urandom > noise; zip n noise | sed 's/noise.*(/(/'; unzip -p n | cmp - noise && echo same
+echo "-- the time of now"
+mkdir -p old/dir; echo f > old/dir/f; touch -d 2001-02-03 old/dir/f old/dir; zip -qr old old; touch mark
+unzip -q -d as old; unzip -q -D -d dirs old; unzip -q -DD -d all old
+for f in as dirs all; do for g in old/dir old/dir/f; do [ $f/$g -ot mark ] && echo "$f/$g is old" || echo "$f/$g is new"; done; done

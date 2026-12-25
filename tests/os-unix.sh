@@ -78,7 +78,7 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk calc dates deep diff edit lines names patch sums typing unpack)
+osu_one=(awk calc dates deep diff edit lines list names patch sums typing unpack)
 osu_two=(bytes extras find modes pages raw signals sort space swap system text xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"

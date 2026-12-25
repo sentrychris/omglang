@@ -66,7 +66,7 @@ mistake, never ignored.
 | `killall` | `-SIGNAL -I -q -v -w -u USER` | By the exact name |
 | `less`, `more` | `-N -S -i -I -F -X -R`, `+LINE`, `+/TEXT` | See [on a terminal](#on-a-terminal) |
 | `ln` | `-s -f -n -T -v -t DIR` | Only with `-s`: OMG cannot give a file a second name of the other kind yet |
-| `ls` | `-1 -a -A -C -d -F -g -h -l -L -n -o -p -r -R -s -S -t -U`, `--color` | Columns and colours on a terminal |
+| `ls` | `-1 -a -A -c -C -d -f -F -g -h -H -i -k -l -L -m -n -N -o -p -q -r -R -s -S -t -u -U -v -w COLUMNS -x -X`, `--color`, `--sort`, `--time`, `--time-style`, `--full-time`, `--group-directories-first` | Columns and colours on a terminal, where a sign that the terminal would obey is a `?` |
 | `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum` | `-b -t -c -w -z`, `--tag`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | |
 | `mkdir` | `-p -v -m MODE` | |
 | `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | |
@@ -102,7 +102,7 @@ mistake, never ignored.
 | `time` | `-p -a -o FILE` | The shell has none of its own, so this one also measures no pipelines |
 | `timeout` | `-s SIGNAL -k TIME -p -f -v` | Ends all that the command has started, and passes on the signals that it gets |
 | `top` | `-b -n TIMES -d SECONDS -o ORDER -u USER -p NUMBERS -c -i` | See [on a terminal](#on-a-terminal). `-b` writes lists |
-| `touch` | `-c -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
+| `touch` | `-c -m -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
 | `tput` | `-T TERMINAL -S` | `bold`, `setaf 1`, `cols`, `cup 3 7` and so on, for terminals that do what xterm does, and for `dumb` |
 | `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
 | `tree` | `-a -d -f -F -h -s -L DEPTH`, `--noreport` | |
@@ -295,6 +295,10 @@ runs, where GNU's `env` and `nohup` become that program. They pass on the
 signals that they get and end the way it did, but `kill -KILL` reaches only
 them.
 
+`touch` sets when a file was changed and not when it was read, so `touch -a`
+says that it cannot, and `ls -U` gets the names by the alphabet, not as they
+lie on the disk.
+
 `dd conv=fsync` says that it cannot wait for the disk. There is no `sync`,
 `truncate`, `link`, `mkfifo`, `nice` or `stty` yet: OMG has no calls for
 these.
@@ -323,7 +327,7 @@ print with what the GNU commands printed for the same scripts.
 its own shell. Their answers are the same there, except where the system
 is another one: programs with the rights of their file's owner do not
 exist (`chmod u+s` is refused), a directory has no size, nothing counts
-links, devices have no numbers, and `df /proc` has nothing to say. Scripts
+links, devices have no numbers, a file has one time and not three, and `df /proc` has nothing to say. Scripts
 therefore keep to what every `sh` knows.
 
 [`tests/unix/compare.py`](../../tests/unix/compare.py) looks for what the
