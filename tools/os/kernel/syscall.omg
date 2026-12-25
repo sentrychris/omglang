@@ -63,6 +63,7 @@ alloc S_IFCHR          := 0x2190          # a terminal, rw--w----
 alloc S_IFCHR_ALL      := 0x21B6          # another device, rw-rw-rw-
 alloc S_IFCHR_SOME     := 0x21B0          # the screen, keyboard and mouse, rw-rw----
 alloc S_IFIFO          := 0x1180          # a pipe, rw-------
+alloc S_IFLNK          := 0xA1FF          # a link in /proc, rwxrwxrwx
 alloc S_IFSOCK         := 0xC1FF          # a socket, rwxrwxrwx
 
 # A new open file with the lowest free descriptor. Returns that or an error.
@@ -78,7 +79,18 @@ proc fd_open(p, kind, flags, file) {
     return fd_set(p, fd, d, flags & O_CLOEXEC)
 }
 
-proc sys_open(p, upath, flags) {
+# The permissions of something new that a program asked for with `mode`.
+proc new_mode(p, mode) {
+    return mode & 0x1FF & (-1 ^ __peek64(p + P_UMASK))
+}
+
+proc sys_umask(p, mask) {
+    alloc old := __peek64(p + P_UMASK)
+    __poke64(p + P_UMASK, mask & 0x1FF)
+    return old
+}
+
+proc sys_open(p, upath, flags, mode) {
     alloc path := path_get(p, upath)
     if path < 0 {
         return path
@@ -104,7 +116,7 @@ proc sys_open(p, upath, flags) {
     alloc r := 0 - ENOENT
     if cstr_starts_omg(path, "/proc/") == 0 {
         fs_enter()
-        r := sys_open_locked(p, fd_ptr(p, fd), path, flags)
+        r := sys_open_locked(p, fd_ptr(p, fd), path, flags, new_mode(p, mode))
         fs_leave()
     }
     if r == 0 - ENOENT {
@@ -117,7 +129,7 @@ proc sys_open(p, upath, flags) {
     return fd
 }
 
-proc sys_open_locked(p, d, path, flags) {
+proc sys_open_locked(p, d, path, flags, mode) {
     alloc cwd := __peek64(p + P_CWD)
     alloc writing := (flags & O_ACCMODE) != 0
     alloc idx := fs_find(cwd, path)
@@ -140,7 +152,7 @@ proc sys_open_locked(p, d, path, flags) {
         }
         return 0 - ENOTDIR
     }
-    alloc f := of_open(cwd, path, (flags & O_CREAT) != 0)
+    alloc f := of_open_as(cwd, path, (flags & O_CREAT) != 0, mode)
     if f < 0 {
         return f
     }
@@ -412,10 +424,21 @@ proc stat_entry(p, idx, ustat) {
     return stat_put(p, ustat, kind | __peek32(ent + E_MODE), size, mtime, idx + 1)
 }
 
-proc sys_stat(p, upath, ustat) {
-    alloc path := path_get(p, upath)
+# stat, and lstat when `last` is 0: that looks at a link itself.
+proc sys_stat(p, upath, ustat, last) {
+    alloc path := path_copy(p, upath)
     if path < 0 {
         return path
+    }
+    alloc r := link_follow(p, path, last)
+    if r < 0 {
+        return r
+    }
+    if last == 0 {
+        r := link_read(p, path, path + PATH_MAX)
+        if r >= 0 {
+            return stat_put(p, ustat, S_IFLNK, 0, clock_unix(), 0)
+        }
     }
     if list_find(path) != 0 {
         return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
@@ -427,7 +450,7 @@ proc sys_stat(p, upath, ustat) {
     if dev != 0 {
         return stat_put(p, ustat, dev_mode(dev), 0, clock_unix(), dev)
     }
-    alloc r := 0 - ENOENT
+    r := 0 - ENOENT
     if cstr_starts_omg(path, "/proc/") == 0 {
         fs_enter()
         r := fs_find(__peek64(p + P_CWD), path)
@@ -585,12 +608,12 @@ proc sys_rmdir(p, upath) {
     return fs_rmdir(__peek64(p + P_CWD), path)
 }
 
-proc sys_mkdir(p, upath) {
+proc sys_mkdir(p, upath, mode) {
     alloc path := path_get(p, upath)
     if path < 0 {
         return path
     }
-    return fs_mkdir(__peek64(p + P_CWD), path)
+    return fs_mkdir_as(__peek64(p + P_CWD), path, new_mode(p, mode))
 }
 
 proc sys_chmod(p, upath, mode) {
@@ -599,6 +622,33 @@ proc sys_chmod(p, upath, mode) {
         return path
     }
     return fs_chmod(__peek64(p + P_CWD), path, mode)
+}
+
+proc sys_fchmod(p, fd, mode) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if kind == FD_DIR {
+        return fs_chmod_entry(file, mode)
+    }
+    if kind == FD_DISK {
+        fs_enter()
+        alloc r := 0
+        if __peek64(file + OF_ENT) >= 0 { r := fs_chmod_entry(__peek64(file + OF_ENT), mode) }
+        fs_leave()
+        return r                                # nobody sees that of a deleted file
+    }
+    if kind == FD_LOCAL {
+        __poke64(file + LS_MODE, mode & 0x1FF)  # for the name it may get
+        return 0
+    }
+    if kind == FD_SOCKET {
+        return 0                                # it never has a name on the disk
+    }
+    return 0 - EPERM                            # what the kernel makes up stays as it is
 }
 
 proc sys_rename(p, uold, unew) {
@@ -704,30 +754,84 @@ proc sys_readlink(p, upath, ubuf, n) {
 # === Memory =================================================================
 
 # New, zeroed, private memory is the one kind there is.
-proc sys_mmap(p, size, prot, flags) {
-    if size <= 0 or (flags & 0x32) != 0x22 {    # MAP_PRIVATE | MAP_ANONYMOUS, not MAP_FIXED
+alloc PROT_READ        := 1
+alloc PROT_WRITE       := 2
+alloc PROT_EXEC        := 4
+alloc MAP_FIXED        := 0x10
+alloc MAP_NOREPLACE    := 0x100000
+
+# What a program may do with its memory, or -1: nothing can be both written and
+# run, so a program that makes code writes it first and then asks for that.
+proc prot_access(prot) {
+    if (prot & 7) == 0 { return AREA_NONE }
+    if (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) { return -1 }
+    if (prot & PROT_WRITE) != 0 { return AREA_WRITE }
+    if (prot & PROT_EXEC) != 0 { return AREA_EXEC }
+    return 0
+}
+
+# Memory of its own that starts out as zeros. `want` is where it would like to
+# have it. It gets another place if that one is taken, unless it asks for
+# exactly that one.
+proc sys_mmap(p, want, size, prot, flags) {
+    if size <= 0 or (flags & 0x23) != 0x22 {    # MAP_PRIVATE | MAP_ANONYMOUS
         return 0 - EINVAL
     }
-    if (prot & 4) != 0 {
-        return 0 - EACCES                       # PROT_EXEC
+    alloc access := prot_access(prot)
+    if access < 0 {
+        return 0 - EACCES
     }
     if size > USER_END {
         return 0 - ENOMEM
     }
     alloc bytes := (size + 4095) & (-4096)
     alloc space := __peek64(p + P_AS)
-    alloc at := as_find_gap(space, bytes)
-    if at == 0 {
+    if (flags & (MAP_FIXED | MAP_NOREPLACE)) != 0 {
+        if (want & 4095) != 0 {
+            return 0 - EINVAL
+        }
+        if as_range_ok(want, want + bytes) == 0 {
+            return 0 - ENOMEM
+        }
+        if (flags & MAP_NOREPLACE) == 0 {
+            if as_unmap(space, want, want + bytes) == 0 { return 0 - ENOMEM }
+        } elif as_is_free(space, want, want + bytes) == 0 {
+            return 0 - EEXIST
+        }
+    } else {
+        want := want & (-4096)
+        if as_range_ok(want, want + bytes) == 0 or as_is_free(space, want, want + bytes) == 0 {
+            want := as_find_gap(space, bytes)
+        }
+        if want == 0 {
+            return 0 - ENOMEM
+        }
+    }
+    if as_add(space, want, want + bytes, access) == 0 {
         return 0 - ENOMEM
     }
-    alloc access := 0
-    if (prot & 2) != 0 {
-        access := AREA_WRITE
+    return want
+}
+
+proc sys_mprotect(p, start, size, prot) {
+    if (start & 4095) != 0 or size < 0 {
+        return 0 - EINVAL
     }
-    if as_add(space, at, at + bytes, access) == 0 {
+    alloc access := prot_access(prot)
+    if access < 0 {
+        return 0 - EACCES
+    }
+    if size == 0 {
+        return 0
+    }
+    alloc end := start + ((size + 4095) & (-4096))
+    if size > USER_END or as_range_ok(start, end) == 0 {
         return 0 - ENOMEM
     }
-    return at
+    if as_protect(__peek64(p + P_AS), start, end, access) == 0 {
+        return 0 - ENOMEM
+    }
+    return 0
 }
 
 proc sys_munmap(p, start, size) {
@@ -1068,13 +1172,15 @@ proc sys_execve(p, frame, upath, uargv, uenv) {
 proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 0   { return sys_read(p, a, b, c) }
     if nr == 1   { return sys_write(p, a, b, c) }
-    if nr == 2   { return sys_open(p, a, b) }
+    if nr == 2   { return sys_open(p, a, b, c) }
     if nr == 3   { return sys_close(p, a) }
-    if nr == 4   { return sys_stat(p, a, b) }
+    if nr == 4   { return sys_stat(p, a, b, 1) }
     if nr == 5   { return sys_fstat(p, a, b) }
+    if nr == 6   { return sys_stat(p, a, b, 0) }
     if nr == 7   { return sys_poll(p, a, b, c) }
     if nr == 8   { return sys_lseek(p, a, b, c) }
-    if nr == 9   { return sys_mmap(p, b, c, r10) }
+    if nr == 9   { return sys_mmap(p, a, b, c, r10) }
+    if nr == 10  { return sys_mprotect(p, a, b, c) }
     if nr == 11  { return sys_munmap(p, a, b) }
     if nr == 13  { return sys_sigaction(p, a, b, c, r10) }
     if nr == 14  { return sys_sigprocmask(p, a, b, c, r10) }
@@ -1097,11 +1203,13 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 79  { return sys_getcwd(p, a, b) }
     if nr == 80  { return sys_chdir(p, a) }
     if nr == 82  { return sys_rename(p, a, b) }
-    if nr == 83  { return sys_mkdir(p, a) }
+    if nr == 83  { return sys_mkdir(p, a, b) }
     if nr == 84  { return sys_rmdir(p, a) }
     if nr == 87  { return sys_unlink(p, a) }
     if nr == 89  { return sys_readlink(p, a, b, c) }
     if nr == 90  { return sys_chmod(p, a, b) }
+    if nr == 91  { return sys_fchmod(p, a, b) }
+    if nr == 95  { return sys_umask(p, a) }
     if nr == 97  { return sys_getrlimit(p, a, b) }
     if nr == 102 { return 0 }                   # getuid: there is one user
     if nr == 109 { return sys_setpgid(p, a, b) }

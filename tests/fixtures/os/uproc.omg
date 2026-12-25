@@ -234,6 +234,149 @@ proc exe_is_same() {
     return n == k and n > 5 and __memcmp(mem + 0x1000, mem + 0x1800, n) == 0
 }
 
+# === Memory =================================================================
+
+proc map(at, size, prot, flags) {
+    return __syscall(9, at, size, prot, flags, -1, 0)
+}
+
+proc protect(at, size, prot) {
+    return __syscall(10, at, size, prot, 0, 0, 0)
+}
+
+# Whether a child that does this to an address lives.
+alloc READS := 1
+alloc WRITES := 2
+alloc RUNS := 3
+
+proc touch(name, at, how) {
+    alloc pid := new_child()
+    if pid == 0 {
+        alloc r := 0
+        if how == READS { r := __peek8(at) }
+        if how == WRITES { __poke8(at, 0x90) }
+        if how == RUNS { r := __icall0(at) }
+        quit(r & 127)
+    }
+    return ended(name, pid)
+}
+
+proc test_memory() {
+    # Where 16 MiB have fitted there is room for all of this.
+    alloc a := map(0, 0x1000000, 0, 34)
+    touch("nothing to be read", a, READS)
+    __syscall(11, a, 0x1000000, 0, 0, 0, 0)
+    got("where it was", map(a, 0x10000, 3, 34) == a)
+    got("the place next to it", map(a + 0x100000, 0x1000, 3, 34) == a + 0x100000)
+    got("a place that is taken", map(a, 0x1000, 3, 0x100022))
+    got("only half of it", map(a + 0xF000, 0x2000, 3, 0x100022))
+    got("a place that is free", map(a + 0x200000, 0x2000, 3, 0x100022) == a + 0x200000)
+    got("one that is not at the start of a page", map(a + 0x300001, 0x1000, 3, 0x100022))
+    got("if it is taken, another one", map(a, 0x1000, 3, 34) != a)
+    __poke64(a + 0x3000, 77)
+    got("take it away and have it new", map(a + 0x3000, 0x1000, 3, 0x32) == a + 0x3000)
+    got("empty", __peek64(a + 0x3000))
+    got("shared with nobody", map(0, 0x1000, 3, 0x20))
+
+    # mov eax, 42; ret
+    __poke64(a + 0x4000, 0xC30000002AB8)
+    __poke64(a + 0x3FF8, 1)
+    __poke64(a + 0x5000, 2)
+    touch("what can be written cannot be run", a + 0x4000, RUNS)
+    got("make it a program", protect(a + 0x4000, 0x1000, 5))
+    touch("then it runs", a + 0x4000, RUNS)
+    touch("and cannot be written", a + 0x4000, WRITES)
+    got("the pages beside it can", __peek64(a + 0x3FF8) + __peek64(a + 0x5000))
+    touch("before it", a + 0x3FF8, WRITES)
+    touch("and behind it", a + 0x5000, WRITES)
+    got("only to be read", protect(a, 0x8000, 1))
+    touch("can be read", a + 0x4000, READS)
+    touch("not written", a + 0x5000, WRITES)
+    touch("not run", a + 0x4000, RUNS)
+    got("not even that", protect(a, 0x8000, 0))
+    touch("cannot be read", a + 0x4000, READS)
+    got("nor by the system", write(1, a + 0x4000, 1))
+    got("back again", protect(a, 0x10000, 3))
+    got("nothing is lost", __peek8(a + 0x4000) + __peek64(a + 0x5000))
+    __poke64(a + 0x5000, 9)
+    got("and it can be written", __peek64(a + 0x5000))
+    got("where nothing is", protect(a + 0x400000, 0x1000, 1))
+    got("partly", protect(a + 0x201000, 0x2000, 1))
+    got("not a page", protect(a + 1, 0x1000, 1))
+    got("no bytes", protect(a, 0, 1))
+    alloc pid := new_child()
+    if pid == 0 {
+        # What a child makes its own stays the parent's too.
+        protect(a, 0x10000, 1)
+        protect(a, 0x10000, 3)
+        __poke64(a + 0x5000, 10)
+        quit(__peek64(a + 0x5000))
+    }
+    ended("a child has its own", pid)
+    got("and this is ours", __peek64(a + 0x5000))
+    got("away with it", __syscall(11, a, 0x10000, 0, 0, 0, 0))
+    return 0
+}
+
+# === Permissions ============================================================
+
+proc mode_of(name, path) {
+    __poke32(mem + 0x1000 + 24, 0)
+    alloc r := __syscall(4, path, mem + 0x1000, 0, 0, 0, 0)
+    if r < 0 {
+        return got(name, r)
+    }
+    return got(name, __peek32(mem + 0x1000 + 24))
+}
+
+proc make(path, mode) {
+    alloc fd := __syscall(2, text(path), 66, mode, 0, 0, 0)
+    fine("make a file", fd)
+    return fd
+}
+
+proc test_modes() {
+    alloc old := __syscall(95, 0x12, 0, 0, 0, 0, 0)     # 022, as OMG-OS starts them
+    alloc fd := make("mode-a", 0x1FF)
+    mode_of("all but writing for others", text("mode-a"))
+    got("change it", __syscall(91, fd, 0x180, 0, 0, 0, 0))
+    mode_of("only for us", text("mode-a"))
+    close(fd)
+    got("umask gives the one before", __syscall(95, 0x3F, 0, 0, 0, 0, 0))
+    fd := make("mode-b", 0x1B6)
+    mode_of("nothing for others", text("mode-b"))
+    got("a directory", __syscall(83, text("mode-d"), 0x1FF, 0, 0, 0, 0))
+    mode_of("the same there", text("mode-d"))
+    alloc pid := new_child()
+    if pid == 0 {
+        quit(__syscall(95, 0, 0, 0, 0, 0, 0))
+    }
+    ended("a child has the same mask", pid)
+    got("and changes only its own", __syscall(95, 0x12, 0, 0, 0, 0, 0))
+    got("gone", __syscall(87, text("mode-b"), 0, 0, 0, 0, 0))
+    got("nobody sees this", __syscall(91, fd, 0x1FF, 0, 0, 0, 0))
+    close(fd)
+    got("no file", __syscall(91, 77, 0x1FF, 0, 0, 0, 0))
+    fd := open(text("mode-d"), 0x10000)
+    got("an open directory", __syscall(91, fd, 0x1C0, 0, 0, 0, 0))
+    mode_of("has it too", text("mode-d"))
+    close(fd)
+
+    got("a link", __syscall(6, text("/proc/self"), mem + 0x1000, 0, 0, 0, 0))
+    got("is a link", __peek32(mem + 0x1000 + 24) & 0xF000)
+    __syscall(6, text("/proc/self/exe"), mem + 0x1000, 0, 0, 0, 0)
+    got("this one too", __peek32(mem + 0x1000 + 24) & 0xF000)
+    __syscall(4, text("/proc/self/exe"), mem + 0x1000, 0, 0, 0, 0)
+    got("what it leads to is a file", __peek32(mem + 0x1000 + 24) & 0xF000)
+    __syscall(6, text("mode-a"), mem + 0x1000, 0, 0, 0, 0)
+    got("and so is this", __peek32(mem + 0x1000 + 24))
+    got("nothing", __syscall(6, text("mode-c"), mem + 0x1000, 0, 0, 0, 0))
+    __syscall(87, text("mode-a"), 0, 0, 0, 0, 0)
+    __syscall(84, text("mode-d"), 0, 0, 0, 0, 0)
+    __syscall(95, old, 0, 0, 0, 0, 0)
+    return 0
+}
+
 # === Pipes ==================================================================
 
 proc test_pipe() {
@@ -794,6 +937,8 @@ proc main() {
     __syscall(89, text("/proc/self/exe"), me, 500, 0, 0, 0)
     test_fork()
     test_procfs()
+    test_memory()
+    test_modes()
     test_pipe()
     test_dup()
     test_signals()
