@@ -2,22 +2,25 @@
 #
 # The disks of the machine, whatever they are connected to, and which of them
 # holds the files. The file system calls disk_read and disk_write; the drivers
-# under them are ATA PIO (drivers.omg), AHCI (ahci.omg) and NVMe (nvme.omg). A new
-# one adds its disks with disk_add and gets a line in disk_describe, disk_io,
-# disk_mark, disk_flush and disk_shutdown.
+# under them are ATA PIO (drivers.omg), AHCI (ahci.omg), NVMe (nvme.omg) and USB
+# (usb_disk.omg). A new one adds its disks with disk_add and gets a line in
+# disk_describe, disk_io, disk_mark, disk_flush and disk_shutdown.
 
 alloc DISK_ATA         := 1
 alloc DISK_AHCI        := 2
 alloc DISK_NVME        := 3
+alloc DISK_USB         := 4
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 96
-alloc DK_KIND          := 0
-alloc DK_UNIT          := 8             # what the driver knows the disk by
+alloc DISK_STRIDE      := 104
+alloc DK_KIND          := 0             # 0 when it has been unplugged
+alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
 alloc DK_SECTORS       := 24            # 0 when unknown
 alloc DK_MODEL         := 32            # 40 characters + NUL
 alloc DK_OMGFS         := 80            # it has a file system of ours
+alloc DK_NEW           := 88            # disk_on_news has not looked at it yet
+alloc DK_LOST          := 96            # for disks that come and go: disk_lose
 
 alloc DISK_SHUTDOWN_US := 30_000_000
 
@@ -26,7 +29,10 @@ alloc KERNEL_LBA       := 16            # where build_os.omg puts the kernel
 alloc disk_table       := 0
 alloc disk_count       := 0
 alloc disk_fs          := 0             # the disk with the file system, or 0
+alloc disk_news        := 0             # there is a new disk: disk_on_news
+alloc disk_losses      := 0
 alloc disk_lock        := 0             # task slot + 1 of whoever is using a disk
+alloc disk_using       := 0             # and which one
 
 proc disk_ptr(idx) {
     if disk_table == 0 or idx < 0 or idx >= disk_count {
@@ -35,20 +41,77 @@ proc disk_ptr(idx) {
     return disk_table + idx * DISK_STRIDE
 }
 
+# Returns the disk's row in the table, or 0 when there is no room. Rows of disks
+# that are gone are used again, but not the one that had the files: open files
+# must not end up on another disk by themselves (disk_on_news).
 proc disk_add(kind, unit, port, sectors, model_cstr) {
-    if disk_table == 0 or disk_count >= DISK_MAX {
+    alloc idx := 0
+    loop idx < disk_count and (__peek64(disk_ptr(idx) + DK_UNIT) != 0 or disk_present(disk_ptr(idx)) != 0 or disk_ptr(idx) == disk_fs) {
+        idx += 1
+    }
+    if disk_table == 0 or idx >= DISK_MAX {
         ser_puts("[OMG-OS] WARN: too many disks, one is ignored")
         ser_nl()
         return 0
     }
-    alloc d := disk_table + disk_count * DISK_STRIDE
+    alloc d := disk_table + idx * DISK_STRIDE
+    alloc flags := hal_irq_save()
+    __memset(d, 0, DISK_STRIDE)
     __poke64(d + DK_KIND, kind)
     __poke64(d + DK_UNIT, unit)
     __poke64(d + DK_PORT, port)
     __poke64(d + DK_SECTORS, sectors)
+    __poke64(d + DK_NEW, 1)
     cstr_copy(d + DK_MODEL, model_cstr, 41)
-    disk_count += 1
-    return 1
+    disk_lose(d)
+    if idx == disk_count {
+        disk_count += 1
+    }
+    hal_irq_restore(flags)
+    return d
+}
+
+# What a disk that comes and goes had in its cache may be lost: disk_mark. No two
+# disks ever have the same number.
+proc disk_lose(d) {
+    if d != 0 {
+        alloc flags := hal_irq_save()
+        disk_losses += 1
+        __poke64(d + DK_LOST, disk_losses)
+        hal_irq_restore(flags)
+    }
+    return 0
+}
+
+# From here on nothing new is read from it or written to it. Whoever holds the
+# lock may still be in the middle of something. The driver calls disk_forget
+# when that is over: disk_in_use.
+proc disk_remove(d) {
+    if d != 0 {
+        disk_lose(d)
+        __poke64(d + DK_KIND, 0)
+        __poke64(d + DK_OMGFS, 0)
+        __poke64(d + DK_NEW, 0)
+    }
+    return 0
+}
+
+proc disk_in_use(d) {
+    return d != 0 and disk_lock != 0 and disk_using == d
+}
+
+proc disk_forget(d) {
+    if d != 0 {
+        __poke64(d + DK_UNIT, 0)
+    }
+    return 0
+}
+
+proc disk_present(d) {
+    if d == 0 {
+        return 0
+    }
+    return __peek64(d + DK_KIND) != 0
 }
 
 proc disk_place_omg(d) {
@@ -58,6 +121,12 @@ proc disk_place_omg(d) {
     }
     if kind == DISK_NVME {
         return "NVMe "
+    }
+    if kind == DISK_USB {
+        return "USB port "
+    }
+    if kind == 0 {
+        return "unplugged, was at port "
     }
     return "IDE port "
 }
@@ -90,7 +159,9 @@ proc disk_describe(d, buf, max_len) {
             cstr_cat_omg(buf, " MiB", max_len)
         }
     }
-    if d == disk_fs {
+    if d == disk_fs and disk_present(d) == 0 {
+        cstr_cat_omg(buf, ", had the files", max_len)
+    } elif d == disk_fs {
         cstr_cat_omg(buf, ", has the files", max_len)
     } elif __peek64(d + DK_OMGFS) != 0 {
         cstr_cat_omg(buf, ", another OMG-OS disk, not used", max_len)
@@ -100,18 +171,19 @@ proc disk_describe(d, buf, max_len) {
 
 # === Reading and Writing ====================================================
 
-proc disk_try_acquire() {
+proc disk_try_acquire(d) {
     alloc flags := hal_irq_save()
     alloc free := disk_lock == 0
     if free != 0 {
         disk_lock := sched_cur + 1
+        disk_using := d
     }
     hal_irq_restore(flags)
     return free
 }
 
-proc disk_acquire() {
-    loop disk_try_acquire() == 0 {
+proc disk_acquire(d) {
+    loop disk_try_acquire(d) == 0 {
         sched_yield()
         __pause()
     }
@@ -124,7 +196,7 @@ proc disk_release() {
 }
 
 proc disk_io(d, writing, lba, count, buf) {
-    if d == 0 or buf == 0 or count <= 0 or lba < 0 {
+    if disk_present(d) == 0 or buf == 0 or count <= 0 or lba < 0 {
         return 0
     }
     alloc kind := __peek64(d + DK_KIND)
@@ -135,12 +207,15 @@ proc disk_io(d, writing, lba, count, buf) {
     if count > limit or lba > limit - count {
         return 0
     }
-    disk_acquire()
+    disk_acquire(d)
+    kind := __peek64(d + DK_KIND)       # it may have gone meanwhile
     alloc ok := 0
     if kind == DISK_AHCI {
         ok := ahci_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
     } elif kind == DISK_NVME {
         ok := nvme_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
+    } elif kind == DISK_USB {
+        ok := usb_disk_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
     } elif kind == DISK_ATA {
         if writing != 0 {
             ok := ata_write_sectors(lba, count, buf)
@@ -181,6 +256,9 @@ proc disk_mark() {
     if kind == DISK_NVME {
         return nvme_lost(__peek64(disk_fs + DK_UNIT))
     }
+    if kind == DISK_USB or kind == 0 {
+        return __peek64(disk_fs + DK_LOST)
+    }
     return ata_lost
 }
 
@@ -190,17 +268,20 @@ proc disk_mark() {
 # That is also why it is not enough that this one flush works, when the disk was
 # gone for a moment or somebody else's flush failed in between.
 proc disk_flush(mark) {
-    if disk_fs == 0 {
+    alloc d := disk_fs
+    if d == 0 {
         return 0
     }
-    disk_acquire()
+    disk_acquire(d)
     alloc ok := 0
-    alloc kind := __peek64(disk_fs + DK_KIND)
+    alloc kind := __peek64(d + DK_KIND)
     if kind == DISK_AHCI {
-        ok := ahci_flush(__peek64(disk_fs + DK_UNIT))
+        ok := ahci_flush(__peek64(d + DK_UNIT))
     } elif kind == DISK_NVME {
-        ok := nvme_flush(__peek64(disk_fs + DK_UNIT))
-    } else {
+        ok := nvme_flush(__peek64(d + DK_UNIT))
+    } elif kind == DISK_USB {
+        ok := usb_disk_flush(__peek64(d + DK_UNIT))
+    } elif kind == DISK_ATA {
         ok := ata_flush()
     }
     if disk_mark() != mark {
@@ -227,7 +308,7 @@ proc disk_shutdown(off) {
         return 0
     }
     alloc deadline := deadline_us(DISK_SHUTDOWN_US)
-    loop disk_try_acquire() == 0 {
+    loop disk_try_acquire(0) == 0 {
         if deadline_passed(deadline) != 0 {
             return 0
         }
@@ -237,13 +318,17 @@ proc disk_shutdown(off) {
     alloc i := 0
     loop i < disk_count {
         alloc d := disk_ptr(i)
+        disk_using := d
         if __peek64(d + DK_KIND) == DISK_AHCI {
             ahci_shutdown(__peek64(d + DK_UNIT), off)
+        } elif __peek64(d + DK_KIND) == DISK_USB {
+            usb_disk_flush(__peek64(d + DK_UNIT))
         } elif __peek64(d + DK_KIND) == DISK_ATA {
             ata_flush()
         }
         i += 1
     }
+    disk_using := 0
     nvme_shutdown()
     return 1
 }
@@ -268,52 +353,82 @@ proc disk_has_this_kernel(d, buf) {
     return 1
 }
 
-# The disk to keep files on: the one with an OMGFS superblock, of any version,
-# where the boot loader said it is. When several have one, it is the one that
-# the running kernel came from, as far as that can be told: exact copies look
-# the same, and the first of them is taken. Without any, the kernel never writes
-# to a disk.
+# Whether it has an OMGFS superblock, of any version, where the boot loader said
+# that it is.
+proc disk_has_files(d, buf) {
+    alloc yes := 0
+    if disk_io(d, 0, bi_fs_lba, 1, buf) != 0 {
+        yes := __memcmp(buf, omg_cstr("OMGFS"), 5) == 0
+    }
+    __poke64(d + DK_OMGFS, yes)
+    return yes
+}
+
+# The disk to keep files on. When several have some, it is the one that the
+# running kernel came from, as far as that can be told: exact copies look the
+# same, and the first of them is taken. Without any, the kernel never writes to a
+# disk. Returns how many hold this kernel.
 proc disk_choose(buf) {
-    alloc count := 0
+    alloc best := 0
+    alloc same := 0
     alloc i := 0
     loop i < disk_count {
         alloc d := disk_ptr(i)
-        if disk_io(d, 0, bi_fs_lba, 1, buf) != 0 {
-            if __memcmp(buf, omg_cstr("OMGFS"), 5) == 0 {
-                __poke64(d + DK_OMGFS, 1)
-                count += 1
-                if disk_fs == 0 {
-                    disk_fs := d
-                }
+        if disk_has_files(d, buf) != 0 {
+            if best == 0 {
+                best := d
             }
-        }
-        i += 1
-    }
-    if count < 2 {
-        return 0
-    }
-    alloc same := 0
-    i := 0
-    loop i < disk_count {
-        alloc c := disk_ptr(i)
-        if __peek64(c + DK_OMGFS) != 0 {
-            if disk_has_this_kernel(c, buf) != 0 {
-                if same == 0 {
-                    disk_fs := c
-                }
+            if disk_has_this_kernel(d, buf) != 0 {
                 same += 1
+                if same == 1 {
+                    best := d
+                }
             }
         }
         i += 1
     }
-    if same != 1 {
-        ser_puts("[OMG-OS] WARN: cannot tell which disk the system started from, using the first that fits")
-        ser_nl()
+    disk_fs := best
+    return same
+}
+
+# Before there are tasks: look for the disk that the system was started from on
+# USB. Sticks take their time to turn up, a hub first has to be found itself, and
+# a disk that has to get up to speed takes longer still.
+proc disk_search_usb(buf) {
+    alloc same := 0
+    alloc soon := deadline_us(3_000_000)
+    alloc late := deadline_us(10_000_000)
+    loop xhci_first != 0 and same == 0 and deadline_passed(late) == 0 {
+        usb_disk_starting := 0
+        usb_sleep(10)
+        usb_round()
+        if disk_news != 0 {
+            disk_news := 0
+            same := disk_choose(buf)
+        }
+        if deadline_passed(soon) != 0 and usb_disk_starting == 0 {
+            break
+        }
+    }
+    return same
+}
+
+proc disk_say(d) {
+    alloc line := kcalloc(192)
+    if line != 0 {
+        cstr_copy_omg(line, "[OMG-OS] Disk ", 192)
+        fmt_dec(line + cstr_len(line), __udiv(d - disk_table, DISK_STRIDE))
+        cstr_cat_omg(line, ": ", 192)
+        disk_describe(d, line + cstr_len(line), 128)
+        ser_line(line)
+        kfree(line)
     }
     return 0
 }
 
-# Find the disks, choose one for the files, and say so on COM1.
+# Find the disks, choose one for the files, and say so on COM1. Looking at USB
+# takes a while, so it is only done here when the disk that the system started
+# from is not among the others.
 proc disk_init() {
     disk_count := 0
     disk_fs := 0
@@ -328,19 +443,71 @@ proc disk_init() {
     }
     ahci_init()
     nvme_init()
-    disk_choose(buf)
+    alloc same := disk_choose(buf)
+    if same == 0 {
+        same := disk_search_usb(buf)
+    }
+    if disk_fs != 0 and same != 1 {
+        ser_puts("[OMG-OS] WARN: cannot tell which disk the system started from, using the first that fits")
+        ser_nl()
+    }
     alloc i := 0
     loop i < disk_count {
-        disk_describe(disk_ptr(i), buf, 512)
-        ser_puts("[OMG-OS] Disk ")
-        ser_dec(i)
-        ser_puts(": ")
-        ser_puts_cstr(buf)
-        ser_nl()
+        disk_say(disk_ptr(i))
+        __poke64(disk_ptr(i) + DK_NEW, 0)
+        i += 1
+    }
+    disk_news := 0
+    kfree(buf)
+    return disk_fs != 0
+}
+
+# A USB disk has been plugged in. The desktop calls this, because it is also what
+# uses the files. While the disk with the files is there, nothing changes. When
+# there is none, or it has been pulled out, a new one with files on it takes its
+# place, but never one that was there all the time: nobody asked for that.
+# Returns 1 when there are other files now.
+proc disk_on_news() {
+    disk_news := 0
+    alloc buf := kcalloc(512)
+    if buf == 0 {
+        return 0
+    }
+    alloc best := 0
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        if disk_present(d) != 0 and __peek64(d + DK_NEW) != 0 {
+            __poke64(d + DK_NEW, 0)
+            if disk_has_files(d, buf) != 0 {
+                if best == 0 {
+                    best := d
+                } elif disk_has_this_kernel(best, buf) == 0 and disk_has_this_kernel(d, buf) != 0 {
+                    best := d
+                }
+            }
+        }
         i += 1
     }
     kfree(buf)
-    return disk_fs != 0
+    if best == 0 or (disk_present(disk_fs) != 0 and fs_on_disk != 0) {
+        return 0
+    }
+    if fs_on_disk == 0 and fs_count(ENT_FILE) > 0 {
+        ser_puts("[OMG-OS] The new disk is not used: files would be lost that are only in memory")
+        ser_nl()
+        return 0
+    }
+    # Together: what is still being written for the old disk must not go to this.
+    fs_enter()
+    disk_fs := best
+    fs_remount()
+    if fs_on_disk == 0 {
+        disk_fs := 0
+    }
+    fs_leave()
+    disk_say(best)
+    return fs_on_disk
 }
 
 # === Self-Test ==============================================================
@@ -389,7 +556,7 @@ proc selftest_nvme_restart() {
     }
     alloc regs := __peek64(__peek64(__peek64(disk_fs + DK_UNIT) + ND_CTRL) + NC_REGS)
     alloc mark := disk_mark()
-    disk_acquire()
+    disk_acquire(disk_fs)
     __poke32(regs + NVME_CC, NVME_CC_ENABLE - 1)
     disk_release()
     alloc ok := disk_read(0, 1, one)

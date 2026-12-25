@@ -31,6 +31,7 @@
 #      reboot, the right disk among several with the others left untouched,
 #      and a disk that reports errors.
 #   8. A keyboard and a mouse on USB, behind a hub too, unplugged and plugged in.
+#      The same for a stick that the system was started from.
 #   9. UEFI: the same disk image starts from OVMF, QEMU's UEFI firmware, on a
 #      board like those of today, passes the self-test, draws the desktop, and
 #      keeps a file across a reboot. A machine that cannot be used is handed
@@ -826,19 +827,20 @@ errno = "5"
 once = "on"
 EOS
 
-# osb_failing <name> <what the kernel calls the disk> <qemu device>: the same
-# checks for any driver, on three machines at once.
+# osb_failing <name> <what the kernel calls the disk> <qemu device> [options...]:
+# the same checks for any driver, on three machines at once.
 osb_failing() {
     local name="$1" called="$2" device="$3" k drive
+    shift 3
     for k in once bad flush; do
         cp "$osb_img" "$OSB_W/$name-$k.img"
     done
     drive="if=none,id=os,format=raw,rerror=report,werror=report,snapshot=off,file.driver=blkdebug"
 
-    (osb_try "$name-once" "a read and a write that fail once are tried again" - -M q35 "${osb_full[@]}" \
+    (osb_try "$name-once" "a read and a write that fail once are tried again" - -M q35 "$@" "${osb_full[@]}" \
         -drive "$drive,file.config=$OSB_W/once.cfg,file.image.filename=$OSB_W/$name-once.img" -device "$device") &
     (
-        osb_start "$name-bad" - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        osb_start "$name-bad" - -M q35 "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
             -drive "$drive,file.config=$OSB_W/bad.cfg,file.image.filename=$OSB_W/$name-bad.img" -device "$device"
         osb_wait '^\[OMG-OS\] Desktop ready'
         osb_type "write lost.txt gone"
@@ -847,7 +849,7 @@ osb_failing() {
         osb_stop
     ) &
     (
-        osb_start "$name-flush" - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        osb_start "$name-flush" - -M q35 "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
             -drive "$drive,file.config=$OSB_W/flush.cfg,file.image.filename=$OSB_W/$name-flush.img" -device "$device"
         osb_wait '^\[OMG-OS\] Desktop ready'
         osb_type "write once.txt x"
@@ -975,6 +977,69 @@ osb_wait '^\[TERM\] 54$'
 assert_eq "another keyboard can be plugged in instead" "0" "$?"
 osb_stop
 
+# === USB sticks =============================================================
+section "OMG-OS: USB sticks"
+
+# The node "stick" outlives the device that uses it, so it can be plugged in again.
+cp "$osb_img" "$OSB_W/stick.img"
+cp "$OSB_W/other.img" "$OSB_W/other2.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty6.img"
+osb_start stick - -M q35 "${osb_audio[@]}" "${osb_full[@]}" -device qemu-xhci,id=usb \
+    -blockdev "driver=raw,node-name=stick,file.driver=file,file.filename=$OSB_W/stick.img" \
+    -blockdev "driver=raw,node-name=empty,file.driver=file,file.filename=$OSB_W/empty6.img" \
+    -device usb-storage,id=st1,drive=stick,bus=usb.0,bootindex=0 \
+    -drive "if=none,id=old,format=raw,snapshot=off,file=$OSB_W/other2.img" -device ide-hd,drive=old,bus=ide.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "started from a stick, self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+    *) fail "started from a stick, self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+osb_type "write stick.txt on a stick"
+osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "a file is saved and the machine starts again" "0" "$?"
+osb_monitor "device_del st1"
+osb_wait 'disk unplugged$'
+osb_monitor "device_add usb-storage,id=other,drive=empty,bus=usb.0"
+osb_wait '^\[OMG-OS\] USB .*, disk$' 3
+osb_type "write lost.txt gone"
+osb_wait '^\[TERM\] Error writing'
+assert_eq "without the stick nothing is reported as saved" "0" "$?"
+osb_monitor "device_add usb-storage,id=st2,drive=stick,bus=usb.0"
+osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "cat stick.txt" \
+    && osb_wait '^\[TERM\] on a stick$'
+assert_eq "plugged in again, its files are there" "0" "$?"
+osb_type "write back.txt and it can be written to"
+osb_wait '^\[TERM\] Saved' 2
+assert_eq "and new ones are saved" "0" "$?"
+osb_stop
+cmp -s "$OSB_W/other.img" "$OSB_W/other2.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty6.img"
+assert_eq "nothing was written to an empty stick or to an older system on a SATA disk" "0" "$?"
+
+# A card reader. What is saved must not end up on whatever card is in it now.
+cp "$osb_img" "$OSB_W/card.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty7.img"
+osb_start card - -M q35 "${osb_full[@]}" -device qemu-xhci,id=usb -device usb-bot,id=reader,bus=usb.0 \
+    -drive "if=none,id=card,format=raw,file=$OSB_W/card.img" \
+    -device scsi-hd,removable=on,drive=card,bus=reader.0,scsi-id=0,lun=0
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_monitor "change card $OSB_W/empty7.img raw"
+osb_type "write lost.txt gone"
+osb_wait '^\[TERM\] Error writing'
+assert_eq "with another card in the reader nothing is reported as saved" "0" "$?"
+osb_monitor "eject card"
+osb_type "write lost.txt gone"
+osb_wait '^\[TERM\] Error writing' 2
+osb_monitor "change card $OSB_W/card.img raw"
+osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "write card.txt back again" \
+    && osb_wait '^\[TERM\] Saved'
+assert_eq "with the old card files are saved again" "0" "$?"
+osb_stop
+cmp -s "$OSB_W/zero.img" "$OSB_W/empty7.img"
+assert_eq "and nothing was written to the other one" "0" "$?"
+
+osb_failing stick "USB port 1" usb-storage,drive=os,bus=usb.0,port=1 -device qemu-xhci,id=usb
+
 # === Power cuts =============================================================
 section "OMG-OS: the power goes while a program writes"
 osb_report power 2
@@ -1037,12 +1102,14 @@ else
         osb_stop
     ) &
     (osb_try uefi-old "an older board, with an IDE disk" "$osb_img" -bios "$osb_ovmf") &
-    # What a PC made today looks like: no old timer chip, no old keyboard
-    # controller, an NVMe disk, and the keyboard on USB.
+    (osb_try uefi-nvme "an NVMe disk, and no old timer chip" - -bios "$osb_ovmf" -M q35,pit=off \
+        -drive "if=none,id=os,format=raw,file=$osb_img" -device nvme,serial=1,drive=os) &
+    # What a PC made today looks like when it is started from a stick: no old
+    # timer chip, no old keyboard controller, and everything on USB.
     cp "$osb_img" "$OSB_W/uefi.img"
     osb_start uefi - -M q35,pit=off,i8042=off -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
-        -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device nvme,serial=1,drive=os \
-        -device qemu-xhci -device usb-kbd
+        -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device qemu-xhci -device usb-storage,drive=os \
+        -device usb-kbd
     osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
     assert_contains "UEFI starts the loader from the same disk image" "[BOOT] UEFI loader" "$(cat "$OSB_LOG")"
     assert_contains "the loader finds the ACPI tables" "[BOOT] ACPI tables: RSDP at 0x" "$(cat "$OSB_LOG")"
@@ -1053,7 +1120,8 @@ else
     esac
     osb_monitor "screendump $OSB_W/uefi.ppm"
     osb_type "write uefi.txt from uefi"
-    osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] USB .* keyboard$' 2
+    osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2 \
+        && osb_wait '^\[OMG-OS\] USB .* keyboard$' 2
     assert_eq "a file is saved and the machine starts again" "0" "$?"
     osb_type "cat uefi.txt"
     osb_wait '^\[TERM\] from uefi$'
@@ -1064,6 +1132,7 @@ else
 
     wait
     osb_check uefi-old
+    osb_check uefi-nvme
     assert_contains "without a screen it says so" \
         "[BOOT] FATAL: the firmware has no graphics output" "$(cat "$OSB_W/uefi-blind.log")"
     assert_contains "and the firmware goes on" "BdsDxe: failed to start" "$(cat "$OSB_W/uefi-blind.log")"

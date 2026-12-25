@@ -1,0 +1,643 @@
+# tools/os/kernel/usb_disk.omg
+#
+# USB sticks and USB disks (Mass Storage Class, Bulk-Only Transport 1.0, with
+# the SCSI commands that all of them know).
+#
+# How it works: a command goes out in a 31-byte wrapper, then the data goes in
+# or out, then 13 bytes come in that say how it went. The two directions are an
+# endpoint each. An endpoint that stops because the device refuses something has
+# to be cleared before the next transfer, and when the two sides no longer agree
+# on where they are, there is a reset for the protocol.
+#
+# Both need control transfers and commands to the USB controller, which only the
+# USB task makes (usb.omg). A task that reads or writes files asks it for them
+# and waits: see usb_disk_fix.
+#
+# As in the other disk drivers, data goes through a buffer that the driver owns,
+# one command runs at a time, and disk.omg takes the lock before it calls in
+# here. A stick can be pulled out at any moment; then every command fails, and
+# usb_disk_forget waits until nobody is using it before the memory goes.
+#
+# A card reader is there without a card in it. As long as US_DISK is 0, the USB
+# task asks about once a second whether there is something to read, and nobody
+# else gives it any commands. When the disk says that the card was taken out or
+# changed, that is where it goes back to: what is in it now is another disk.
+#
+# Not here: the second and later slots of a card reader, UASP, and disks with
+# sectors other than 512 bytes.
+
+alloc US_DEV           := 0
+alloc US_IFACE         := 8
+alloc US_IN            := 16            # what xHCI calls the two endpoints
+alloc US_OUT           := 24
+alloc US_IN_PACKET     := 32
+alloc US_OUT_PACKET    := 40
+alloc US_IN_RING       := 48            # rings
+alloc US_OUT_RING      := 80
+alloc US_PAGE          := 112           # page: both rings, the wrapper, the answer
+alloc US_ROOM          := 120           # 64 KiB of DMA memory,
+alloc US_BUF           := 128           # and half of it that crosses no 64 KiB line
+alloc US_TAG           := 136
+alloc US_PENDING       := 144           # the transfer on its way
+alloc US_CC            := 152           # how it ended
+alloc US_NEXT          := 160           # when to look for a card, 0 for never
+alloc US_BUSY          := 168           # in the middle of a command
+alloc US_FIX           := 176           # what the USB task is asked to do
+alloc US_GONE          := 184           # unplugged
+alloc US_SENSE         := 192           # why the last command failed,
+alloc US_CODE          := 200           # and more exactly
+alloc US_DISK          := 208           # its row in the table of disks, or 0
+alloc US_CHANGED       := 216           # there is another card in it, or none
+alloc US_FAILS         := 224           # how often looking for one went wrong
+alloc US_MODEL         := 232           # 32 characters with the NUL
+alloc US_SIZE          := 264
+
+# In US_PAGE: a ring of 64 for each endpoint, then these.
+alloc US_RING          := 64
+alloc US_WRAPPER       := 2048
+alloc US_ANSWER        := 2112
+
+alloc US_CHUNK         := 64            # sectors in one command
+alloc US_TRIES         := 3
+alloc US_LIMIT_US      := 15_000_000
+alloc US_FLUSH_US      := 30_000_000
+alloc US_LOOK_US       := 5_000_000     # for the questions at the start
+alloc US_SOON_US       := 100_000       # between two looks for a card
+alloc US_LATER_US      := 1_000_000
+alloc US_FAILS_MOST    := 5
+
+alloc US_CLEAR_IN      := 1             # in US_FIX
+alloc US_CLEAR_OUT     := 2
+alloc US_START_OVER    := 4
+
+alloc SCSI_TEST_READY  := 0x00
+alloc SCSI_SENSE       := 0x03
+alloc SCSI_INQUIRY     := 0x12
+alloc SCSI_CAPACITY    := 0x25
+alloc SCSI_READ        := 0x28
+alloc SCSI_WRITE       := 0x2A
+alloc SCSI_FLUSH       := 0x35
+alloc SCSI_READ_16     := 0x88
+alloc SCSI_WRITE_16    := 0x8A
+alloc SCSI_CAPACITY_16 := 0x9E
+
+alloc SENSE_NOT_READY  := 2
+alloc SENSE_REFUSED    := 5             # the disk does not know the command
+alloc SENSE_ATTENTION  := 6             # something happened, ask again
+alloc CODE_STARTING    := 0x04
+alloc CODE_CHANGED     := 0x28          # perhaps
+alloc CODE_NO_MEDIUM   := 0x3A
+
+alloc CHAN_USB_DISK    := 49
+
+alloc usb_disk_starting := 0            # one needs a little longer
+
+# === One Transfer ===========================================================
+
+# An event for one of the two endpoints. Interrupts are off.
+proc usb_disk_on_transfer(us, trb, cc) {
+    if trb == __peek64(us + US_PENDING) {
+        __poke64(us + US_CC, cc)
+        __poke64(us + US_PENDING, 0)
+    }
+    return 0
+}
+
+# Move bytes between the disk and `buf`. Returns how it ended.
+proc usb_disk_move(us, inward, buf, nbytes, limit_us) {
+    alloc dev := __peek64(us + US_DEV)
+    alloc hc := __peek64(dev + UD_HC)
+    alloc ring := us + US_OUT_RING
+    alloc endpoint := __peek64(us + US_OUT)
+    if inward != 0 {
+        ring := us + US_IN_RING
+        endpoint := __peek64(us + US_IN)
+    }
+    alloc flags := hal_irq_save()
+    if __peek64(us + US_GONE) != 0 or __peek64(hc + HC_DEAD) != 0 {
+        hal_irq_restore(flags)
+        return CC_NONE
+    }
+    alloc trb := trb_put(ring, virt_to_phys(buf), nbytes, (TRB_NORMAL << 10) | TRB_IOC)
+    __poke64(us + US_CC, CC_NONE)
+    __poke64(us + US_PENDING, virt_to_phys(trb))
+    xhci_ring_bell(hc, __peek64(dev + UD_SLOT), endpoint)
+    hal_irq_restore(flags)
+
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(limit_us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        flags := hal_irq_save()
+        # When the stick is gone, so is the controller's idea of it.
+        if __peek64(us + US_GONE) != 0 or __peek64(hc + HC_DEAD) != 0 {
+            late := 1
+        } else {
+            xhci_poll(hc)
+        }
+        if late != 0 {
+            __poke64(us + US_PENDING, 0)
+        }
+        hal_irq_restore(flags)
+        if __peek64(us + US_PENDING) == 0 {
+            break
+        }
+        poll_relax(since)
+    }
+    return __peek64(us + US_CC)
+}
+
+# === Putting Things Right ===================================================
+
+proc usb_disk_reopen(us, inward) {
+    alloc dev := __peek64(us + US_DEV)
+    alloc endpoint := __peek64(us + US_OUT)
+    alloc packet := __peek64(us + US_OUT_PACKET)
+    alloc ring := us + US_OUT_RING
+    alloc kind := 2
+    alloc address := 0
+    if inward != 0 {
+        endpoint := __peek64(us + US_IN)
+        packet := __peek64(us + US_IN_PACKET)
+        ring := us + US_IN_RING
+        kind := 6
+        address := 0x80
+    }
+    if usb_control(dev, 2, UR_CLEAR, 0, address | __lsr(endpoint, 1), 0, 0) < 0 {
+        return 0
+    }
+    ring_reset(ring, __peek64(ring + XR_TRBS), US_RING, 1)
+    return usb_open(dev, endpoint, kind, packet, 0, 0, ring, 1)
+}
+
+# What usb_disk_fix asks for. For the USB task.
+proc usb_disk_fix_now(us, what) {
+    alloc dev := __peek64(us + US_DEV)
+    alloc over := (what & US_START_OVER) != 0
+    alloc both := US_CLEAR_IN | US_CLEAR_OUT
+    if over != 0 {
+        what := what | both
+    }
+    # One of these two applies, and the other is refused.
+    if (what & US_CLEAR_IN) != 0 {
+        usb_endpoint_command(dev, TRB_STOP_EP, __peek64(us + US_IN), 0)
+        usb_endpoint_command(dev, TRB_RESET_EP, __peek64(us + US_IN), 0)
+    }
+    if (what & US_CLEAR_OUT) != 0 {
+        usb_endpoint_command(dev, TRB_STOP_EP, __peek64(us + US_OUT), 0)
+        usb_endpoint_command(dev, TRB_RESET_EP, __peek64(us + US_OUT), 0)
+    }
+    if over != 0 and usb_control(dev, 0x21, 0xFF, 0, __peek64(us + US_IFACE), 0, 0) < 0 {
+        return 0
+    }
+    if (what & US_CLEAR_IN) != 0 and usb_disk_reopen(us, 1) == 0 {
+        return 0
+    }
+    if (what & US_CLEAR_OUT) != 0 and usb_disk_reopen(us, 0) == 0 {
+        return 0
+    }
+    if over != 0 {
+        __poke64(us + US_BUSY, 0)
+    }
+    return 1
+}
+
+# Clear an endpoint that has stopped, or start over with the protocol. Returns
+# whether that worked.
+proc usb_disk_fix(us, what) {
+    if usb_is_task() != 0 {
+        return usb_disk_fix_now(us, what)
+    }
+    if usb_task_slot < 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc patience := 600
+    __poke64(us + US_FIX, what)
+    usb_wanted := 1
+    sched_wake(CHAN_USB)
+    loop __peek64(us + US_FIX) > 0 and __peek64(us + US_GONE) == 0 and usb_task_slot > 0 and patience > 0 {
+        sched_wait(CHAN_USB_DISK, 10)
+        patience -= 1
+    }
+    alloc done := __peek64(us + US_FIX) == 0 and __peek64(us + US_GONE) == 0
+    __poke64(us + US_FIX, 0)
+    hal_irq_restore(flags)
+    return done
+}
+
+# The other side of that, in the USB task.
+proc usb_disk_look_after(us) {
+    usb_disk_look(us)
+    alloc what := __peek64(us + US_FIX)
+    if what > 0 {
+        alloc done := usb_disk_fix_now(us, what)
+        alloc flags := hal_irq_save()
+        if __peek64(us + US_FIX) == what {
+            __poke64(us + US_FIX, done - 1)
+        }
+        sched_wake(CHAN_USB_DISK)
+        hal_irq_restore(flags)
+    }
+    return 0
+}
+
+# === One Command ============================================================
+
+# Give the disk the command that is in the wrapper already, and move `nbytes` of
+# US_BUF. Returns 1 when it worked, 0 when the disk says that it did not, or
+# moved less than it was asked to, and -1 when the two do not understand each
+# other any more.
+proc usb_disk_run(us, inward, nbytes, limit_us) {
+    alloc w := __peek64(us + US_PAGE) + US_WRAPPER
+    alloc a := __peek64(us + US_PAGE) + US_ANSWER
+    alloc tag := (__peek64(us + US_TAG) + 1) & 0xFFFFFFFF
+    __poke64(us + US_TAG, tag)
+    __poke64(us + US_BUSY, 1)
+    __poke32(w, 0x43425355)
+    __poke32(w + 4, tag)
+    __poke32(w + 8, nbytes)
+    __poke8(w + 12, inward << 7)
+    __poke8(w + 13, 0)
+    if usb_disk_move(us, 0, w, 31, limit_us) != CC_OK {
+        return -1
+    }
+    alloc cc := CC_OK
+    alloc short := 0
+    if nbytes > 0 {
+        cc := usb_disk_move(us, inward, __peek64(us + US_BUF), nbytes, limit_us)
+        if cc == CC_STALL {
+            # It has no more to say or does not want more. The answer tells why.
+            if usb_disk_fix(us, 2 - inward) == 0 {
+                return -1
+            }
+        } elif cc != CC_OK and cc != CC_SHORT {
+            return -1
+        }
+        short := cc != CC_OK
+    }
+    __memset(a, 0, 16)
+    cc := usb_disk_move(us, 1, a, 13, limit_us)
+    if cc == CC_STALL {
+        if usb_disk_fix(us, US_CLEAR_IN) == 0 {
+            return -1
+        }
+        cc := usb_disk_move(us, 1, a, 13, limit_us)
+    }
+    if cc != CC_OK or __peek32(a) != 0x53425355 or __peek32(a + 4) != tag or __peek8(a + 12) > 1 {
+        return -1
+    }
+    __poke64(us + US_BUSY, 0)
+    if __peek8(a + 12) != 0 {
+        return 0
+    }
+    # Not every disk owns up to it, so the controller is asked too. These two
+    # answers may be shorter than the room for them.
+    if __peek8(w + 15) == SCSI_INQUIRY or __peek8(w + 15) == SCSI_SENSE {
+        return 1
+    }
+    return __peek32(a + 8) == 0 and short == 0
+}
+
+proc usb_put_be32(at, v) {
+    __poke8(at, __lsr(v, 24))
+    __poke8(at + 1, __lsr(v, 16))
+    __poke8(at + 2, __lsr(v, 8))
+    __poke8(at + 3, v)
+    return 0
+}
+
+proc usb_get_be32(at) {
+    return (__peek8(at) << 24) | (__peek8(at + 1) << 16) | (__peek8(at + 2) << 8) | __peek8(at + 3)
+}
+
+# Start a new command of `length` bytes in the wrapper. Returns where it is.
+proc usb_disk_new(us, opcode, length) {
+    alloc w := __peek64(us + US_PAGE) + US_WRAPPER
+    __memset(w, 0, 32)
+    __poke8(w + 14, length)
+    __poke8(w + 15, opcode)
+    return w + 15
+}
+
+# Run a command, and find out why if the disk refuses it: US_SENSE.
+proc usb_disk_command(us, inward, nbytes, limit_us) {
+    alloc r := usb_disk_run(us, inward, nbytes, limit_us)
+    __poke64(us + US_SENSE, 0)
+    __poke64(us + US_CODE, 0)
+    if r != 0 {
+        return r
+    }
+    alloc data := __peek64(us + US_BUF)
+    alloc c := usb_disk_new(us, SCSI_SENSE, 6)
+    __poke8(c + 4, 18)
+    __memset(data, 0, 18)
+    if usb_disk_run(us, 1, 18, US_LOOK_US) != 1 {
+        return 0
+    }
+    alloc sense := __peek8(data + 2) & 15
+    alloc code := __peek8(data + 12)
+    __poke64(us + US_SENSE, sense)
+    __poke64(us + US_CODE, code)
+    if sense == SENSE_ATTENTION {
+        disk_lose(__peek64(us + US_DISK))
+    }
+    if __peek64(us + US_DISK) != 0 {
+        if code == CODE_NO_MEDIUM or (sense == SENSE_ATTENTION and code == CODE_CHANGED) {
+            usb_disk_changed(us)
+        }
+    }
+    return 0
+}
+
+# What it holds is not what it held. Whoever is in the middle of something gets
+# an error, and the USB task looks what is there now.
+proc usb_disk_changed(us) {
+    disk_remove(__peek64(us + US_DISK))
+    __poke64(us + US_CHANGED, 1)
+    ser_puts("[OMG-OS] WARN: USB port ")
+    ser_dec(__peek64(__peek64(us + US_DEV) + UD_ROOT))
+    ser_puts(": the card was taken out or changed")
+    ser_nl()
+    usb_wanted := 1
+    sched_wake(CHAN_USB)
+    return 0
+}
+
+# A task that was ended while it waited has left a command half done.
+proc usb_disk_settle(us) {
+    if __peek64(us + US_GONE) != 0 or __peek64(us + US_CHANGED) != 0 {
+        return 0
+    }
+    return __peek64(us + US_BUSY) == 0 or usb_disk_fix(us, US_START_OVER) != 0
+}
+
+proc usb_disk_warn(us, opcode, lba) {
+    if __peek64(us + US_GONE) != 0 or __peek64(us + US_CHANGED) != 0 {
+        return 0
+    }
+    ser_puts("[OMG-OS] WARN: USB port ")
+    ser_dec(__peek64(__peek64(us + US_DEV) + UD_ROOT))
+    ser_puts(": command 0x")
+    ser_hex(opcode)
+    ser_puts(" at sector ")
+    ser_dec(lba)
+    ser_puts(" failed (sense ")
+    ser_dec(__peek64(us + US_SENSE))
+    ser_puts(")")
+    ser_nl()
+    return 0
+}
+
+# === Reading and Writing ====================================================
+
+proc usb_disk_rw(us, writing, lba, count, buf) {
+    alloc data := __peek64(us + US_BUF)
+    loop count > 0 {
+        alloc n := count
+        if n > US_CHUNK {
+            n := US_CHUNK
+        }
+        alloc opcode := SCSI_READ + writing * (SCSI_WRITE - SCSI_READ)
+        alloc tries := US_TRIES
+        alloc r := 0
+        loop tries > 0 and r != 1 and usb_disk_settle(us) != 0 {
+            alloc c := 0
+            if lba + n > 0xFFFFFFFF {
+                c := usb_disk_new(us, SCSI_READ_16 + writing * (SCSI_WRITE_16 - SCSI_READ_16), 16)
+                usb_put_be32(c + 2, __lsr(lba, 32))
+                usb_put_be32(c + 6, lba & 0xFFFFFFFF)
+                usb_put_be32(c + 10, n)
+            } else {
+                c := usb_disk_new(us, opcode, 10)
+                usb_put_be32(c + 2, lba)
+                __poke8(c + 7, __lsr(n, 8))
+                __poke8(c + 8, n)
+            }
+            if writing != 0 {
+                __memcpy(data, buf, n * 512)
+            }
+            r := usb_disk_command(us, 1 - writing, n * 512, US_LIMIT_US)
+            if r != 1 and __peek64(us + US_SENSE) != SENSE_ATTENTION {
+                usb_disk_warn(us, opcode, lba)
+            }
+            tries -= 1
+        }
+        if r != 1 {
+            return 0
+        }
+        if writing == 0 {
+            __memcpy(buf, data, n * 512)
+        }
+        lba += n
+        buf += n * 512
+        count -= n
+    }
+    return 1
+}
+
+# Many sticks have no cache and do not know this command. That is fine too.
+proc usb_disk_flush(us) {
+    if usb_disk_settle(us) == 0 {
+        return 0
+    }
+    usb_disk_new(us, SCSI_FLUSH, 10)
+    alloc r := usb_disk_command(us, 0, 0, US_FLUSH_US)
+    if r == 1 or (r == 0 and __peek64(us + US_SENSE) == SENSE_REFUSED) {
+        return 1
+    }
+    disk_lose(__peek64(us + US_DISK))
+    usb_disk_warn(us, SCSI_FLUSH, 0)
+    return 0
+}
+
+# === A New Disk =============================================================
+
+# Ask what it is. Returns 1 for a disk, 0 for something else, such as a CD drive,
+# and -1 when it does not answer as it should.
+proc usb_disk_inquire(us) {
+    alloc data := __peek64(us + US_BUF)
+    alloc c := usb_disk_new(us, SCSI_INQUIRY, 6)
+    __poke8(c + 4, 36)
+    __memset(data, 0, 36)
+    if usb_disk_command(us, 1, 36, US_LOOK_US) != 1 {
+        return -1
+    }
+    if __peek8(data) != 0 {
+        return 0
+    }
+    # Who made it and what it is: 8 and 16 characters, filled up with spaces.
+    alloc model := us + US_MODEL
+    alloc n := 0
+    alloc i := 8
+    loop i < 32 {
+        alloc ch := __peek8(data + i)
+        if ch > 32 and ch < 127 {
+            __poke8(model + n, ch)
+            n += 1
+        } elif n > 0 and __peek8(model + n - 1) != 32 {
+            __poke8(model + n, 32)
+            n += 1
+        }
+        i += 1
+    }
+    if n > 0 and __peek8(model + n - 1) == 32 {
+        n -= 1
+    }
+    __poke8(model + n, 0)
+    return 1
+}
+
+# See whether there is something in it that can be read, and if so, tell disk.omg
+# about it. Returns 1 when there is, 0 when not, and -1 when it does not answer
+# as it should. US_NEXT is when to look again.
+proc usb_disk_medium(us) {
+    alloc data := __peek64(us + US_BUF)
+    __poke64(us + US_NEXT, deadline_us(US_LATER_US))
+    usb_disk_new(us, SCSI_TEST_READY, 6)
+    alloc r := usb_disk_command(us, 0, 0, US_LOOK_US)
+    if r != 1 {
+        if __peek64(us + US_SENSE) == SENSE_NOT_READY and __peek64(us + US_CODE) == CODE_STARTING {
+            __poke64(us + US_NEXT, deadline_us(US_SOON_US))
+            usb_disk_starting := 1
+        }
+        return r
+    }
+    usb_disk_new(us, SCSI_CAPACITY, 10)
+    r := usb_disk_command(us, 1, 8, US_LOOK_US)
+    if r != 1 {
+        return r
+    }
+    alloc last := usb_get_be32(data)
+    alloc size := usb_get_be32(data + 4)
+    if last == 0xFFFFFFFF {
+        alloc c := usb_disk_new(us, SCSI_CAPACITY_16, 16)
+        __poke8(c + 1, 0x10)
+        usb_put_be32(c + 10, 32)
+        r := usb_disk_command(us, 1, 32, US_LOOK_US)
+        if r != 1 {
+            return r
+        }
+        last := (usb_get_be32(data) << 32) | usb_get_be32(data + 4)
+        size := usb_get_be32(data + 8)
+    }
+    __poke64(us + US_NEXT, 0)
+    if size != 512 or last < 0 {
+        ser_puts("[OMG-OS] WARN: USB disk ignored, its sectors are not 512 bytes")
+        ser_nl()
+        return 0
+    }
+    __poke64(us + US_DISK, disk_add(DISK_USB, us, __peek64(__peek64(us + US_DEV) + UD_ROOT), last + 1, us + US_MODEL))
+    disk_news := 1
+    sched_wake(CHAN_DESKTOP)
+    return 1
+}
+
+# Look for a card now and then, while there is none.
+proc usb_disk_look(us) {
+    if __peek64(us + US_CHANGED) != 0 {
+        if disk_in_use(__peek64(us + US_DISK)) != 0 {
+            return 0
+        }
+        disk_forget(__peek64(us + US_DISK))
+        __poke64(us + US_DISK, 0)
+        __poke64(us + US_CHANGED, 0)
+        __poke64(us + US_NEXT, deadline_us(0))
+    }
+    alloc next := __peek64(us + US_NEXT)
+    if next == 0 or deadline_passed(next) == 0 {
+        return 0
+    }
+    if usb_disk_settle(us) == 0 or usb_disk_medium(us) < 0 {
+        __poke64(us + US_FAILS, __peek64(us + US_FAILS) + 1)
+        if __peek64(us + US_FAILS) >= US_FAILS_MOST {
+            __poke64(us + US_NEXT, 0)
+            usb_disk_warn(us, SCSI_TEST_READY, 0)
+        }
+        return 0
+    }
+    __poke64(us + US_FAILS, 0)
+    return 1
+}
+
+# An interface of the device that is a disk, with its two endpoints. Returns 1
+# when it is in use, and -1 when it does not do as it should.
+proc usb_disk_add(dev, iface, in_number, in_packet, out_number, out_packet) {
+    if __peek64(dev + UD_DISK) != 0 {
+        return 0
+    }
+    alloc us := kcalloc(US_SIZE)
+    alloc page := dma_alloc(PAGE_SIZE)
+    alloc room := dma_alloc(65536)
+    if us == 0 or page == 0 or room == 0 {
+        if us != 0 { kfree(us) }
+        dma_free(page, PAGE_SIZE)
+        dma_free(room, 65536)
+        return -1
+    }
+    __poke64(us + US_DEV, dev)
+    __poke64(us + US_IFACE, iface)
+    __poke64(us + US_IN, in_number * 2 + 1)
+    __poke64(us + US_OUT, out_number * 2)
+    __poke64(us + US_IN_PACKET, in_packet)
+    __poke64(us + US_OUT_PACKET, out_packet)
+    __poke64(us + US_PAGE, page)
+    __poke64(us + US_ROOM, room)
+    __poke64(us + US_BUF, phys_to_virt((virt_to_phys(room) + 32767) & ~32767))
+    ring_reset(us + US_IN_RING, page, US_RING, 1)
+    ring_reset(us + US_OUT_RING, page + 1024, US_RING, 1)
+    __poke64(dev + UD_DISK, us)                 # from here on usb_free frees it
+    if usb_open(dev, in_number * 2 + 1, 6, in_packet, 0, 0, us + US_IN_RING, 0) == 0 {
+        return -1
+    }
+    if usb_open(dev, out_number * 2, 2, out_packet, 0, 0, us + US_OUT_RING, 0) == 0 {
+        return -1
+    }
+    alloc r := usb_disk_inquire(us)
+    if r != 1 {
+        return r
+    }
+    # The first question or two are answered with what happened before.
+    alloc tries := 4
+    r := 0
+    loop tries > 0 and r == 0 and (tries == 4 or __peek64(us + US_SENSE) == SENSE_ATTENTION) {
+        r := usb_disk_medium(us)
+        tries -= 1
+    }
+    if r < 0 {
+        return -1
+    }
+    __poke64(dev + UD_KIND, __peek64(dev + UD_KIND) | USB_IS_DISK)
+    return 1
+}
+
+# The stick is gone. Wait until nobody is using it any more.
+proc usb_disk_forget(dev) {
+    alloc us := __peek64(dev + UD_DISK)
+    if us == 0 {
+        return 0
+    }
+    alloc d := __peek64(us + US_DISK)
+    __poke64(us + US_GONE, 1)
+    disk_remove(d)
+    sched_wake(CHAN_USB_DISK)
+    loop disk_in_use(d) != 0 {
+        sched_yield()
+        __pause()
+    }
+    disk_forget(d)
+    return 0
+}
+
+# Once the controller does not know it any more.
+proc usb_disk_free(dev) {
+    alloc us := __peek64(dev + UD_DISK)
+    if us == 0 {
+        return 0
+    }
+    __poke64(dev + UD_DISK, 0)
+    dma_free(__peek64(us + US_PAGE), PAGE_SIZE)
+    dma_free(__peek64(us + US_ROOM), 65536)
+    kfree(us)
+    return 0
+}
