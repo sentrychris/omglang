@@ -102,8 +102,8 @@ test the area again.
 
 ## What it does not cover
 
-Imports, files, sockets, windows, foreign functions, raw mode, classes
-inside procs, static fields, objects with `__call__`, and most of `std/`.
+Imports, files, sockets, windows, foreign functions, raw mode, and most
+of `std/`.
 Loops are counted and procs only call ones above them, so nothing here
 tests a program that runs for long. The kinds of errors are compared and
 their wording is not, as everywhere in `tests/`.
