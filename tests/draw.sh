@@ -30,7 +30,7 @@ else
     fail "the tests build"
 fi
 
-DR_PICTURE="picture 24495e38"
+DR_PICTURE="picture 13d2371c"
 dr_out=$(dr "$DR_W/draw_test" "$DR_W")
 dr_summary=$(printf '%s\n' "$dr_out" | sed -n 's/^PASS \[draw\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
 if [ -n "$dr_summary" ]; then

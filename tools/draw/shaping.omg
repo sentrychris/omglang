@@ -1,0 +1,1308 @@
+;;;omg
+
+# tools/draw/shaping.omg
+#
+# From characters to outlines, for scripts where one is not simply the
+# picture of the other: letters of Arabic join their neighbours, marks
+# of Hebrew and Thai have to sit in the right place on a letter that may
+# be any, two letters may become one picture. The font says how, in the
+# tables GSUB (which outlines to take), GPOS (where to put them) and
+# GDEF (what is a letter and what a mark); this reads them.
+#
+#     import "shaping.omg" as shaping
+#     alloc forms := shaping.joins(cps, from, to)
+#     alloc glyphs := shaping.shape(face, cps, from, to, "Arabic", true, forms, from)
+#
+# gives the outlines of the characters cps[from:to], all of one script
+# and one direction, from left to right as they are drawn: a list of
+# [outline, character, width, x, y] in units of the font. `character` is
+# the place in cps of the first of the characters that the outline is
+# for; x and y say how far from the pen it is drawn.
+#
+# It does what HarfBuzz does, the library that most systems use, and the
+# tests compare the two. Not here: the scripts of India and South East
+# Asia whose letters change places (Devanagari, Khmer, ...), and Arabic
+# fonts from before OpenType.
+
+import "std/list" as lists
+import "truetype.omg" as truetype
+import "unicode.omg" as unicode
+
+# --- what the two tables hold --------------------------------------------------------
+#
+# Both have the same frame: scripts, each with languages, each with a list
+# of features ("liga", "mark"), each with a list of lookups, each with
+# subtables that say what happens to which outlines.
+
+alloc BASE := 2                    # what an outline is, as in GDEF
+alloc LIGATURE := 4
+alloc MARK := 8
+
+alloc BACKWARDS := 1               # the bits of a lookup: which outlines it does not see
+alloc NO_BASES := 2
+alloc NO_LIGATURES := 4
+alloc NO_MARKS := 8
+alloc MARK_SET := 0x10
+
+alloc ALL := 1                     # the bits of a feature: for which letters it is
+alloc ISOLATED := 2
+alloc FINAL := 4
+alloc MEDIAL := 8
+alloc INITIAL := 16
+alloc FINAL2 := 32                 # three more for the Alaph of Syriac
+alloc FINAL3 := 64
+alloc MEDIAL2 := 128
+
+# What is done to all text, one stage after the other. A feature is
+# [name, for which letters, whether a joiner between two letters is
+# passed over]. The order is that of HarfBuzz.
+alloc STAGES := [
+    [["ccmp", ALL, true], ["locl", ALL, true], ["rlig", ALL, true], ["calt", ALL, true],
+     ["clig", ALL, true], ["liga", ALL, true], ["rclt", ALL, true]]
+]
+# For scripts that can do without, such as Latin: text in them looks the
+# same next to Arabic as it does alone, where nothing here is asked.
+alloc STAGES_PLAIN := [[["ccmp", ALL, true], ["locl", ALL, true], ["rlig", ALL, true]]]
+alloc STAGES_JOINED := [
+    [["ccmp", ALL, false], ["locl", ALL, false]],
+    [["isol", ISOLATED, false]], [["fina", FINAL, false]], [["fin2", FINAL2, false]], [["fin3", FINAL3, false]],
+    [["medi", MEDIAL, false]], [["med2", MEDIAL2, false]], [["init", INITIAL, false]],
+    [["rlig", ALL, false], ["calt", ALL, false], ["rclt", ALL, false]],
+    [["clig", ALL, true], ["liga", ALL, true], ["mset", ALL, true]]
+]
+alloc PLACES := [[["abvm", ALL, true], ["blwm", ALL, true], ["curs", ALL, true], ["dist", ALL, true],
+                  ["kern", ALL, true], ["mark", ALL, true], ["mkmk", ALL, true]]]
+
+# The names of scripts in fonts. The others are asked for by "DFLT".
+alloc TAGS := {
+    Arabic: "arab", Hebrew: "hebr", Thai: "thai", Lao: "lao ", Syriac: "syrc", Thaana: "thaa", Nko: "nko ",
+    Latin: "latn", Greek: "grek", Cyrillic: "cyrl", Armenian: "armn", Georgian: "geor", Mongolian: "mong",
+    Adlam: "adlm", Hanifi_Rohingya: "rohg", Mandaic: "mand", Samaritan: "samr", Phags_Pa: "phag"
+}
+alloc JOINED := {Arabic: true, Syriac: true, Nko: true, Mongolian: true, Adlam: true, Hanifi_Rohingya: true, Mandaic: true, Phags_Pa: true}
+alloc RICH := {Hebrew: true, Thai: true, Lao: true, Thaana: true, Samaritan: true}
+
+# What is kept for a font: its lookups, and which of them a script needs.
+proc keep(face) {
+    if face.shaper == false {
+        face.shaper := {plans: {}, subst: {}, place: {}, kinds: 0, attach: 0, sets: 0, has_kinds: false, damaged: false}
+        alloc b := face.b
+        alloc p := face.gdef
+        if p != 0 {
+            alloc k := face.shaper
+            if truetype.u16(b, p + 4) != 0 {
+                k.kinds := p + truetype.u16(b, p + 4)
+                k.has_kinds := true
+            }
+            if truetype.u16(b, p + 10) != 0 { k.attach := p + truetype.u16(b, p + 10) }
+            if truetype.u16(b, p + 2) >= 2 and truetype.u16(b, p + 12) != 0 { k.sets := p + truetype.u16(b, p + 12) }
+        }
+    }
+    return face.shaper
+}
+
+# The features of a script in the table at `top`: a list of
+# [name, number of the feature]; the one that is always on is called "".
+proc features_of(b, top, tag) {
+    alloc scripts := top + truetype.u16(b, top + 4)
+    alloc features := top + truetype.u16(b, top + 6)
+    alloc at := {}
+    for i in 0..truetype.u16(b, scripts) {
+        at[truetype.tag4(b, scripts + 2 + i * 6)] := scripts + truetype.u16(b, scripts + 2 + i * 6 + 4)
+    }
+    for name in [tag, "DFLT", "dflt", "latn"] {
+        if not has_key(at, name) { continue }
+        alloc lang := truetype.u16(b, at[name])
+        if lang == 0 { return [] }
+        lang += at[name]
+        alloc out := []
+        if truetype.u16(b, lang + 2) != 0xFFFF { append(out, ["", truetype.u16(b, lang + 2)]) }
+        for i in 0..truetype.u16(b, lang + 4) {
+            alloc n := truetype.u16(b, lang + 6 + i * 2)
+            append(out, [truetype.tag4(b, features + 2 + n * 6), n])
+        }
+        return out
+    }
+    return []
+}
+
+# For each stage the lookups in the order in which they are done: a list of
+# [number, for which letters, whether joiners are passed over].
+proc plan_of(b, top, tag, stages) {
+    if top == 0 { return [] }
+    alloc have := features_of(b, top, tag)
+    alloc features := top + truetype.u16(b, top + 6)
+    alloc all := truetype.u16(b, top + truetype.u16(b, top + 8))
+    alloc out := []
+    for k, stage in stages {
+        alloc found := {}
+        alloc numbers := []
+        for f in k == 0 ? [["", ALL, true], *stage] : stage {
+            for each in have {
+                if each[0] != f[0] { continue }
+                alloc fp := features + truetype.u16(b, features + 2 + each[1] * 6 + 4)
+                alloc many := truetype.u16(b, fp + 2)
+                for j in 0..(many < all ? many : all) {
+                    alloc n := truetype.u16(b, fp + 4 + j * 2)
+                    if n >= all { continue }
+                    if has_key(found, n) {
+                        found[n] := [n, found[n][1] | f[1], found[n][2] and f[2]]
+                    } else {
+                        found[n] := [n, f[1], f[2]]
+                        append(numbers, n)
+                    }
+                }
+            }
+        }
+        append(out, [found[n] for n in lists.sort(numbers)])
+    }
+    return out
+}
+
+# A lookup, read once: its kind, its bits, the set of marks that it sees,
+# its subtables, and which outlines it can begin with.
+proc lookup(c, n) {
+    alloc known := c.places ? c.keep.place : c.keep.subst
+    if has_key(known, n) { return known[n] }
+    alloc b := c.b
+    alloc lookups := c.top + truetype.u16(b, c.top + 8)
+    alloc out := {kind: 0, bits: 0, set: -1, subs: [], starts: none}
+    if n < truetype.u16(b, lookups) {
+        alloc p := lookups + truetype.u16(b, lookups + 2 + n * 2)
+        alloc longer := c.places ? 9 : 7
+        out.kind := truetype.u16(b, p)
+        out.bits := truetype.u16(b, p + 2)
+        alloc many := truetype.u16(b, p + 4)
+        if (out.bits & MARK_SET) != 0 { out.set := truetype.u16(b, p + 6 + many * 2) }
+        for i in 0..many {
+            alloc at := p + truetype.u16(b, p + 6 + i * 2)
+            if truetype.u16(b, p) == longer {
+                out.kind := truetype.u16(b, at + 2)
+                at += truetype.u32(b, at + 4)
+            }
+            append(out.subs, at)
+        }
+        out.starts := bytes_repeat(0, c.face.ng)
+        alloc size := 0
+        for i, at in out.subs {
+            # Those of the third format have their coverage tables inside.
+            alloc where := at + truetype.u16(b, at + 2)
+            if truetype.u16(b, at) == 3 and out.kind == (c.places ? 7 : 5) { where := at + truetype.u16(b, at + 6) }
+            if truetype.u16(b, at) == 3 and out.kind == (c.places ? 8 : 6) {
+                where := at + truetype.u16(b, at + 4 + truetype.u16(b, at + 2) * 2 + 2)
+            }
+            size += 1 + mark_covered(b, where, out.starts)
+            if size > 400000 {                   # a damaged font
+                out.subs := out.subs[:i]
+                break
+            }
+        }
+    }
+    known[n] := out
+    return out
+}
+
+# Mark the outlines of a coverage table. Tells how much work it was.
+proc mark_covered(b, p, out) {
+    alloc n := truetype.u16(b, p + 2)
+    alloc many := 0
+    for i in 0..n {
+        alloc first := truetype.u16(b, p + 4 + i * (truetype.u16(b, p) == 1 ? 2 : 6))
+        alloc last := truetype.u16(b, p) == 1 ? first : truetype.u16(b, p + 4 + i * 6 + 2)
+        many += last - first
+        if many > 0x10000 { break }              # more than there can be: a damaged font
+        loop first <= last and first < length(out) {
+            out[first] := 1
+            first += 1
+        }
+    }
+    return many + n
+}
+
+# --- the outlines that are worked on ---------------------------------------------------
+#
+# A dict for each:
+#
+#   g            its outline
+#   cp, at       the character it came from, and where that is in the text
+#   kind         BASE, LIGATURE or MARK, and in the upper byte the class of a mark
+#   mask         for which features it is
+#   skip         1 for a character that is not to be seen, 2 and 3 for the
+#                two joiners, 4 for one that has a meaning only in fonts
+#   lig, part    two letters that became one have a number `lig` of their
+#                own; marks on them say on which part they are, from 1
+#   parts        of how many letters it was made
+#   split        it is one of several that came from one letter
+#   order        in which order marks stand
+#   w, x, y      width and place
+#   to, how      the outline that it hangs on, and in which way
+
+proc new_glyph(cp, at) {
+    return {
+        g: 0, cp: cp, at: at, kind: BASE, mask: ALL, skip: ignorable(cp), lig: 0, part: 0, parts: 1, split: false,
+        order: 0, w: 0, x: 0, y: 0, to: none, how: 0
+    }
+}
+
+alloc UNSEEN := 1
+alloc APART := 2                   # U+200C, keeps letters from joining
+alloc JOINER := 3                  # U+200D, makes them
+alloc HIDDEN := 4
+
+proc ignorable(cp) {
+    if cp < 0xAD { return 0 }
+    if cp == 0x200C { return APART }
+    if cp == 0x200D { return JOINER }
+    if cp == 0x34F or (cp >= 0x180B and cp <= 0x180F and cp != 0x180E) or (cp >= 0xE0020 and cp <= 0xE007F) { return HIDDEN }
+    if cp == 0xAD or cp == 0x61C or cp == 0x180E or cp == 0xFEFF { return UNSEEN }
+    if cp >= 0x200B and cp <= 0x206F and (cp <= 0x200F or (cp >= 0x202A and cp <= 0x202E) or cp >= 0x2060) { return UNSEEN }
+    if (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFFF0 and cp <= 0xFFF8) or (cp >= 0xE0000 and cp <= 0xE0FFF) { return UNSEEN }
+    return 0
+}
+
+proc is_mark(x) { return (x.kind & MARK) != 0 }
+
+# What the font says an outline is. A font that says nothing leaves it to
+# what the character is.
+proc set_kind(c, x, guess) {
+    alloc k := c.keep
+    if not k.has_kinds or k.damaged {
+        x.kind := guess
+        return none
+    }
+    alloc group := truetype.class_of(c.b, k.kinds, x.g)
+    x.kind := 0
+    if group == 1 { x.kind := BASE }
+    if group == 2 { x.kind := LIGATURE }
+    if group == 3 { x.kind := MARK | ((k.attach != 0 ? truetype.class_of(c.b, k.attach, x.g) : 0) << 8) }
+    return none
+}
+
+# Does a lookup with these bits see this outline?
+proc seen(c, x, bits, set) {
+    if (x.kind & bits & (NO_BASES | NO_LIGATURES | NO_MARKS)) != 0 { return false }
+    if (x.kind & MARK) != 0 {
+        if (bits & MARK_SET) != 0 {
+            alloc p := c.keep.sets
+            if p == 0 or set >= truetype.u16(c.b, p + 2) { return false }
+            return truetype.covered(c.b, p + truetype.u32(c.b, p + 4 + set * 4), x.g) >= 0
+        }
+        if (bits & 0xFF00) != 0 { return (bits & 0xFF00) == (x.kind & 0xFF00) }
+    }
+    return true
+}
+
+# The next outline (step 1) or the one before (step -1) that the lookup
+# sees, or -1. `fits(x, wanted)` says whether it is the wanted one; characters
+# that are not to be seen are passed over unless they are it.
+proc find(c, from, step, bits, set, around, fits, wanted) {
+    alloc list := c.list
+    alloc n := length(list)
+    alloc i := from + step
+    loop i >= 0 and i < n {
+        alloc x := list[i]
+        if seen(c, x, bits, set) {
+            alloc weak := false
+            if x.skip != 0 and not x.split and x.lig == 0 {
+                if c.places or x.skip == UNSEEN {
+                    weak := true
+                } elif x.skip == APART {
+                    weak := around
+                } elif x.skip == JOINER {
+                    weak := around or c.joiners
+                }
+            }
+            alloc good := around or (x.mask & c.mask) != 0
+            if good and (fits == none ? not weak : fits(c.b, x.g, wanted)) { return i }
+            if not weak { return -1 }
+        }
+        i += step
+    }
+    return -1
+}
+
+proc is_same(b, g, wanted) { return g == wanted }
+proc is_class(b, g, wanted) { return truetype.class_of(b, wanted[0], g) == wanted[1] }
+proc is_covered(b, g, wanted) { return truetype.covered(b, wanted, g) >= 0 }
+
+# --- other outlines: GSUB ---------------------------------------------------------------
+
+# Each of these does one thing at the outline c.i when a subtable has
+# something to say about it, moves c.i behind what it did, and tells
+# whether it did anything.
+
+proc put(c, x, g, guess) {
+    x.g := g
+    set_kind(c, x, guess)
+    if x.skip != 0 { x.skip := 0 }               # the font has something to show for it
+}
+
+proc subst_one(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    if truetype.u16(b, p) == 1 {
+        put(c, x, (x.g + truetype.u16(b, p + 4)) & 0xFFFF, x.kind)
+    } else {
+        if i >= truetype.u16(b, p + 4) { return false }
+        put(c, x, truetype.u16(b, p + 6 + i * 2), x.kind)
+    }
+    c.i += 1
+    return true
+}
+
+proc subst_several(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    alloc seq := p + truetype.u16(b, p + 6 + i * 2)
+    alloc n := truetype.u16(b, seq)
+    if n == 1 {
+        put(c, x, truetype.u16(b, seq + 2), x.kind)
+        c.i += 1
+        return true
+    }
+    alloc guess := (x.kind & LIGATURE) != 0 ? BASE : x.kind
+    alloc new := []
+    for k in 0..n {
+        work(c)
+        alloc y := {**x}
+        if x.lig == 0 { y.part := k }
+        put(c, y, truetype.u16(b, seq + 2 + k * 2), guess)
+        y.split := true
+        append(new, y)
+    }
+    c.list := [*c.list[:c.i], *new, *c.list[c.i + 1:]]
+    c.i += n
+    return true
+}
+
+proc subst_choice(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    alloc set := p + truetype.u16(b, p + 6 + i * 2)
+    if truetype.u16(b, set) == 0 { return false }
+    put(c, x, truetype.u16(b, set + 2), x.kind)
+    c.i += 1
+    return true
+}
+
+# The number of letters that an outline was made of.
+proc parts_of(x) { return (x.kind & LIGATURE) != 0 and x.lig != 0 and x.part == 0 ? x.parts : 1 }
+
+# Look for n - 1 more outlines behind c.i. `at` says what the k-th has to be.
+# Gives their places, or none. `ligature`: they are to become one, and then
+# marks on different parts of a letter must not.
+proc input(c, n, bits, set, fits, at) {
+    alloc places := [c.i]
+    alloc first := c.list[c.i]
+    alloc on_part := first.lig != 0 and first.part != 0
+    alloc base := none
+    for k in 1..n {
+        alloc i := find(c, places[k - 1], 1, bits, set, false, fits, at(k))
+        if i < 0 { return none }
+        append(places, i)
+        alloc x := c.list[i]
+        if on_part {
+            if first.lig != x.lig or first.part != x.part {
+                if base == none {
+                    base := false
+                    alloc j := c.i - 1
+                    loop j >= 0 and c.list[j].lig == first.lig {
+                        if c.list[j].part == 0 {
+                            base := not seen(c, c.list[j], bits, set)
+                            break
+                        }
+                        j -= 1
+                    }
+                }
+                if not base { return none }
+            }
+        } elif x.lig != 0 and x.part != 0 and x.lig != first.lig {
+            return none
+        }
+    }
+    return places
+}
+
+proc subst_together(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    alloc set := p + truetype.u16(b, p + 6 + i * 2)
+    for k in 0..truetype.u16(b, set) {
+        work(c)
+        alloc one := set + truetype.u16(b, set + 2 + k * 2)
+        alloc n := truetype.u16(b, one + 2)
+        alloc places := input(c, n, c.bits, c.set, is_same, proc(k) { return truetype.u16(b, one + 2 + k * 2) })
+        if places == none { continue }
+        if n == 1 {
+            put(c, x, truetype.u16(b, one), x.kind)
+            c.i += 1
+        } else {
+            join(c, places, truetype.u16(b, one))
+        }
+        return true
+    }
+    return false
+}
+
+# The outlines at `places` become the one outline g. Marks between them
+# remember on which of the letters they were.
+proc join(c, places, g) {
+    alloc list := c.list
+    alloc x := list[places[0]]
+    alloc only_marks := true
+    for k in places[1:] { if not is_mark(list[k]) { only_marks := false } }
+    alloc letters := not (only_marks and (is_mark(x) or (x.kind & BASE) != 0))
+    alloc all := 0
+    for k in places { all += parts_of(list[k]) }
+    alloc number := 0
+    if letters {
+        c.ligs += 1
+        number := c.ligs
+    }
+    alloc last_lig := x.lig
+    alloc last_parts := parts_of(x)
+    alloc so_far := last_parts
+    if letters {
+        x.lig := number
+        x.part := 0
+        x.parts := all
+        x.split := false
+    }
+    put(c, x, g, letters ? LIGATURE : x.kind)
+    if letters and (x.kind & LIGATURE) == 0 { x.kind := x.kind | LIGATURE }
+    alloc keep := []
+    alloc j := places[0] + 1
+    alloc first := x.at
+    for k in 1..length(places) {
+        loop j < places[k] {
+            alloc m := list[j]
+            if letters {
+                alloc part := m.part == 0 ? last_parts : m.part
+                m.lig := number
+                m.part := so_far - last_parts + (part < last_parts ? part : last_parts)
+            }
+            append(keep, m)
+            j += 1
+        }
+        last_lig := list[j].lig
+        last_parts := parts_of(list[j])
+        so_far += last_parts
+        j += 1
+    }
+    if not (only_marks and is_mark(x)) and last_lig != 0 {
+        for m in list[j:] {
+            if m.lig != last_lig or m.part == 0 { break }
+            m.lig := number
+            m.part := so_far - last_parts + (m.part < last_parts ? m.part : last_parts)
+        }
+    }
+    # All that lies between belongs to one character for a reader now.
+    alloc end := places[length(places) - 1]
+    for i in places[0]..end + 1 { if list[i].at < first { first := list[i].at } }
+    loop end + 1 < length(list) and list[end + 1].at == list[end].at {
+        end += 1
+        append(keep, list[end])
+    }
+    x.at := first
+    for m in keep { m.at := first }
+    c.i := places[length(places) - 1] + 2 - length(places)
+    c.list := [*list[:places[0] + 1], *keep, *list[end + 1:]]
+}
+
+# --- only between certain neighbours: both tables ------------------------------------------
+
+# Do the outlines before c.i and behind `end` fit? `before` and `behind` are
+# [how many, which test, proc that says what the k-th has to be].
+proc around(c, before, end, behind) {
+    alloc i := c.i
+    for k in 0..before[0] {
+        i := find(c, i, -1, c.bits, c.set, true, before[1], before[2](k))
+        if i < 0 { return false }
+    }
+    i := end
+    for k in 0..behind[0] {
+        i := find(c, i, 1, c.bits, c.set, true, behind[1], behind[2](k))
+        if i < 0 { return false }
+    }
+    return true
+}
+
+# Do the n lookups that the list at p names: each is [which of the outlines,
+# number of the lookup].
+proc nested(c, places, p, n) {
+    alloc b := c.b
+    alloc count := length(places)
+    alloc end := places[count - 1] + 1
+    if c.depth < 6 {
+        for r in 0..n {
+            work(c)
+            alloc k := truetype.u16(b, p + r * 4)
+            if k >= count or places[k] >= length(c.list) { continue }
+            alloc before := length(c.list)
+            c.i := places[k]
+            alloc bits := c.bits
+            alloc set := c.set
+            c.depth += 1
+            alloc done := apply(c, lookup(c, truetype.u16(b, p + r * 4 + 2)))
+            c.depth -= 1
+            c.bits := bits
+            c.set := set
+            if not done { continue }
+            alloc more := length(c.list) - before
+            if more == 0 { continue }
+            end += more
+            if end < places[k] {
+                more += places[k] - end
+                end := places[k]
+            }
+            alloc next := k + 1
+            if more < 0 {
+                if more < next - count { more := next - count }
+                next -= more
+            }
+            alloc new := places[:k + 1]
+            for j in 0..(more > 0 ? more : 0) { append(new, new[length(new) - 1] + 1) }
+            for j in next..count { append(new, places[j] + more) }
+            places := new
+            count := length(places)
+        }
+    }
+    c.i := end
+    return true
+}
+
+# "When these outlines stand in a row, do that": three ways to say it.
+proc in_row(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc format := truetype.u16(b, p)
+    if format == 3 {
+        alloc n := truetype.u16(b, p + 2)
+        alloc places := input_covered(c, p, p + 6, n)
+        if places == none { return false }
+        return nested(c, places, p + 6 + n * 2, truetype.u16(b, p + 4))
+    }
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    alloc classes := format == 2 ? p + truetype.u16(b, p + 4) : 0
+    if format == 2 { i := truetype.class_of(b, classes, x.g) }
+    alloc sets := format == 2 ? p + 6 : p + 4
+    if i >= truetype.u16(b, sets) or truetype.u16(b, sets + 2 + i * 2) == 0 { return false }
+    alloc set := p + truetype.u16(b, sets + 2 + i * 2)
+    for k in 0..truetype.u16(b, set) {
+        work(c)
+        alloc rule := set + truetype.u16(b, set + 2 + k * 2)
+        alloc n := truetype.u16(b, rule)
+        alloc places := input(c, n, c.bits, c.set, format == 2 ? is_class : is_same, wanted(b, rule + 4 - 2, classes))
+        if places != none { return nested(c, places, rule + 4 + (n - 1) * 2, truetype.u16(b, rule + 2)) }
+    }
+    return false
+}
+
+# What the k-th outline has to be, when the list of outlines, or of their
+# classes, is at p.
+proc wanted(b, p, classes) {
+    if classes == 0 { return proc(k) { return truetype.u16(b, p + k * 2) } }
+    return proc(k) { return [classes, truetype.u16(b, p + k * 2)] }
+}
+proc wanted_covered(b, base, p) { return proc(k) { return base + truetype.u16(b, p + k * 2) } }
+
+proc input_covered(c, base, p, n) {
+    alloc b := c.b
+    if n == 0 or truetype.covered(b, base + truetype.u16(b, p), c.list[c.i].g) < 0 { return none }
+    return input(c, n, c.bits, c.set, is_covered, wanted_covered(b, base, p))
+}
+
+# The same with neighbours before and behind.
+proc in_chain(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc format := truetype.u16(b, p)
+    if format == 3 {
+        alloc before := truetype.u16(b, p + 2)
+        alloc at := p + 4 + before * 2
+        alloc n := truetype.u16(b, at)
+        alloc after := at + 2 + n * 2
+        alloc places := input_covered(c, p, at + 2, n)
+        if places == none { return false }
+        alloc behind := truetype.u16(b, after)
+        if not around(c, [before, is_covered, wanted_covered(b, p, p + 4)], places[n - 1],
+                      [behind, is_covered, wanted_covered(b, p, after + 2)]) { return false }
+        alloc todo := after + 2 + behind * 2
+        return nested(c, places, todo + 2, truetype.u16(b, todo))
+    }
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    alloc classes := [0, 0, 0]
+    alloc sets := p + 4
+    if format == 2 {
+        classes := [p + truetype.u16(b, p + 4), p + truetype.u16(b, p + 6), p + truetype.u16(b, p + 8)]
+        i := truetype.class_of(b, classes[1], x.g)
+        sets := p + 10
+    }
+    alloc fits := format == 2 ? is_class : is_same
+    if i >= truetype.u16(b, sets) or truetype.u16(b, sets + 2 + i * 2) == 0 { return false }
+    alloc set := p + truetype.u16(b, sets + 2 + i * 2)
+    for k in 0..truetype.u16(b, set) {
+        work(c)
+        alloc rule := set + truetype.u16(b, set + 2 + k * 2)
+        alloc before := truetype.u16(b, rule)
+        alloc at := rule + 2 + before * 2
+        alloc n := truetype.u16(b, at)
+        alloc after := at + 2 + (n - 1) * 2
+        alloc places := input(c, n, c.bits, c.set, fits, wanted(b, at, classes[1]))
+        if places == none { continue }
+        alloc behind := truetype.u16(b, after)
+        if around(c, [before, fits, wanted(b, rule + 2, classes[0])], places[n - 1],
+                  [behind, fits, wanted(b, after + 2, classes[2])]) {
+            alloc todo := after + 2 + behind * 2
+            return nested(c, places, todo + 2, truetype.u16(b, todo))
+        }
+    }
+    return false
+}
+
+# One outline for another between certain neighbours, done from the end of
+# the text to its start.
+proc subst_backwards(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    alloc before := truetype.u16(b, p + 4)
+    alloc after := p + 6 + before * 2
+    alloc behind := truetype.u16(b, after)
+    if not around(c, [before, is_covered, wanted_covered(b, p, p + 6)], c.i,
+                  [behind, is_covered, wanted_covered(b, p, after + 2)]) { return false }
+    alloc new := after + 2 + behind * 2
+    if i >= truetype.u16(b, new) { return false }
+    put(c, x, truetype.u16(b, new + 2 + i * 2), x.kind)
+    return true
+}
+
+# A damaged font can ask for work without end.
+proc work(c) {
+    c.steps += 1
+    if c.steps > c.most { raise("ValueError: a damaged font") }
+}
+
+# Ask the subtables of a lookup about the outline c.i. The first that
+# has something to say is the only one.
+proc apply(c, l) {
+    alloc x := c.list[c.i]
+    if l.starts == none or x.g >= length(l.starts) or l.starts[x.g] == 0 { return false }
+    c.bits := l.bits
+    c.set := l.set
+    for p in l.subs {
+        work(c)
+        alloc done := false
+        if c.places {
+            match l.kind {
+                case 1 { done := place_one(c, p) }
+                case 2 { done := place_pair(c, p) }
+                case 3 { done := place_joined(c, p) }
+                case 4 { done := place_on_letter(c, p, false) }
+                case 5 { done := place_on_letter(c, p, true) }
+                case 6 { done := place_on_mark(c, p) }
+                case 7 { done := in_row(c, p) }
+                case 8 { done := in_chain(c, p) }
+                else { }
+            }
+        } else {
+            match l.kind {
+                case 1 { done := subst_one(c, p) }
+                case 2 { done := subst_several(c, p) }
+                case 3 { done := subst_choice(c, p) }
+                case 4 { done := subst_together(c, p) }
+                case 5 { done := in_row(c, p) }
+                case 6 { done := in_chain(c, p) }
+                case 8 { done := c.depth == 0 and subst_backwards(c, p) }
+                else { }
+            }
+        }
+        if done { return true }
+    }
+    return false
+}
+
+# Do the lookups of a plan to all outlines.
+proc go(c, plan) {
+    for stage in plan {
+        for each in stage {
+            alloc l := lookup(c, each[0])
+            c.mask := each[1]
+            c.joiners := each[2]
+            if not c.places and l.kind == 8 {
+                c.i := length(c.list) - 1
+                loop c.i >= 0 {
+                    alloc x := c.list[c.i]
+                    if (x.mask & c.mask) != 0 and seen(c, x, l.bits, l.set) { apply(c, l) }
+                    c.i -= 1
+                }
+                continue
+            }
+            c.i := 0
+            loop c.i < length(c.list) {
+                alloc x := c.list[c.i]
+                alloc i := c.i
+                alloc due := l.starts != none and x.g < length(l.starts) and l.starts[x.g] != 0 and (x.mask & c.mask) != 0
+                alloc many := length(c.list)
+                if not due or not seen(c, x, l.bits, l.set) or not apply(c, l) or (c.i <= i and length(c.list) >= many) { c.i := i + 1 }
+            }
+        }
+    }
+}
+
+# --- their places: GPOS -----------------------------------------------------------------------
+
+# Move an outline by a record of changes.
+proc change(b, x, p, format) {
+    if (format & 1) != 0 {
+        x.x += truetype.s16(b, p)
+        p += 2
+    }
+    if (format & 2) != 0 {
+        x.y += truetype.s16(b, p)
+        p += 2
+    }
+    if (format & 4) != 0 { x.w += truetype.s16(b, p) }
+}
+
+proc place_one(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if i < 0 { return false }
+    alloc format := truetype.u16(b, p + 4)
+    if truetype.u16(b, p) == 1 {
+        change(b, x, p + 6, format)
+    } else {
+        if i >= truetype.u16(b, p + 6) { return false }
+        change(b, x, p + 8 + i * truetype.value_size(format), format)
+    }
+    c.i += 1
+    return true
+}
+
+proc place_pair(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    if truetype.covered(b, p + truetype.u16(b, p + 2), x.g) < 0 { return false }
+    alloc next := find(c, c.i, 1, c.bits, c.set, false, none, none)
+    if next < 0 { return false }
+    alloc at := truetype.pair_at(b, p, x.g, c.list[next].g)
+    if at == 0 { return false }
+    alloc format := truetype.u16(b, p + 4)
+    alloc other := truetype.u16(b, p + 6)
+    change(b, x, at, format)
+    change(b, c.list[next], at + truetype.value_size(format), other)
+    c.i := other != 0 ? next + 1 : next
+    return true
+}
+
+# A point of an outline, [x, y].
+proc anchor(b, p) { return [truetype.s16(b, p + 2), truetype.s16(b, p + 4)] }
+
+# How something hangs on something else.
+alloc ON := 1                      # a mark on a letter
+alloc BESIDE := 2                  # a letter on the end of the one before
+
+# The end of one letter meets the start of the next, up or down as they
+# are: the writing of Urdu.
+proc place_joined(c, p) {
+    alloc b := c.b
+    alloc cover := p + truetype.u16(b, p + 2)
+    alloc x := c.list[c.i]
+    alloc entry := truetype.u16(b, p + 6 + truetype.covered(b, cover, x.g) * 4)
+    if entry == 0 { return false }
+    alloc before := find(c, c.i, -1, c.bits, c.set, false, none, none)
+    if before < 0 { return false }
+    alloc i := truetype.covered(b, cover, c.list[before].g)
+    if i < 0 { return false }
+    alloc exit := truetype.u16(b, p + 6 + i * 4 + 2)
+    if exit == 0 { return false }
+    alloc a := c.list[before]
+    alloc [ex, ey] := anchor(b, p + exit)
+    alloc [nx, ny] := anchor(b, p + entry)
+    if c.rtl {
+        alloc d := ex + a.x
+        a.w -= d
+        a.x -= d
+        x.w := nx + x.x
+    } else {
+        a.w := ex + a.x
+        alloc d := nx + x.x
+        x.w -= d
+        x.x -= d
+    }
+    alloc child := before
+    alloc parent := c.i
+    alloc y := ny - ey
+    if (c.bits & BACKWARDS) == 0 {
+        child := c.i
+        parent := before
+        y := 0 - y
+    }
+    turn_round(c.list, child, parent)
+    c.list[child].to := parent
+    c.list[child].how := BESIDE
+    c.list[child].y := y
+    if c.list[parent].to == child {
+        c.list[parent].to := none
+        c.list[parent].y := 0
+    }
+    c.i += 1
+    return true
+}
+
+# What `i` hung on hangs on `i` from now on.
+proc turn_round(list, i, parent) {
+    alloc x := list[i]
+    if x.to == none or x.how != BESIDE { return none }
+    alloc j := x.to
+    x.to := none
+    if j == parent { return none }
+    turn_round(list, j, parent)
+    list[j].y := 0 - x.y
+    list[j].to := i
+    list[j].how := BESIDE
+}
+
+# Put the mark c.i on the outline j: their points of the class of the mark
+# come together.
+proc hang(c, p, mark, j, points, row, classes) {
+    alloc b := c.b
+    alloc marks := p + truetype.u16(b, p + 8)
+    alloc group := truetype.u16(b, marks + 2 + mark * 4)
+    if group >= classes { return false }
+    alloc to := truetype.u16(b, points + 2 + (row * classes + group) * 2)
+    if to == 0 { return false }
+    alloc [mx, my] := anchor(b, marks + truetype.u16(b, marks + 2 + mark * 4 + 2))
+    alloc [bx, by] := anchor(b, points + to)
+    alloc x := c.list[c.i]
+    x.x := bx - mx
+    x.y := by - my
+    x.to := j
+    x.how := ON
+    c.i += 1
+    return true
+}
+
+# A letter that became several outlines: marks hang on the first of them.
+proc is_first(c, i) {
+    alloc x := c.list[i]
+    if not x.split or x.part == 0 or i == 0 { return true }
+    alloc y := c.list[i - 1]
+    return is_mark(y) or not y.split or x.lig != y.lig or x.part != y.part + 1
+}
+
+proc place_on_letter(c, p, ligature) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc mark := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if mark < 0 { return false }
+    alloc cover := p + truetype.u16(b, p + 4)
+    alloc j := c.i
+    loop true {
+        j := find(c, j, -1, NO_MARKS, -1, false, none, none)
+        if j < 0 { return false }
+        if ligature or is_first(c, j) or truetype.covered(b, cover, c.list[j].g) >= 0 { break }
+    }
+    alloc i := truetype.covered(b, cover, c.list[j].g)
+    if i < 0 { return false }
+    alloc classes := truetype.u16(b, p + 6)
+    alloc points := p + truetype.u16(b, p + 10)
+    if not ligature { return hang(c, p, mark, j, points, i, classes) }
+    alloc of_letter := points + truetype.u16(b, points + 2 + i * 2)
+    alloc parts := truetype.u16(b, of_letter)
+    if parts == 0 { return false }
+    alloc y := c.list[j]
+    alloc part := parts
+    if y.lig != 0 and y.lig == x.lig and x.part > 0 and x.part < parts { part := x.part }
+    return hang(c, p, mark, j, of_letter, part - 1, classes)
+}
+
+proc place_on_mark(c, p) {
+    alloc b := c.b
+    alloc x := c.list[c.i]
+    alloc mark := truetype.covered(b, p + truetype.u16(b, p + 2), x.g)
+    if mark < 0 { return false }
+    alloc j := find(c, c.i, -1, c.bits & ~(NO_BASES | NO_LIGATURES | NO_MARKS), c.set, false, none, none)
+    if j < 0 or not is_mark(c.list[j]) { return false }
+    alloc y := c.list[j]
+    alloc good := x.lig == y.lig ? x.lig == 0 or x.part == y.part : (x.lig > 0 and x.part == 0) or (y.lig > 0 and y.part == 0)
+    if not good { return false }
+    alloc i := truetype.covered(b, p + truetype.u16(b, p + 4), y.g)
+    if i < 0 { return false }
+    return hang(c, p, mark, j, p + truetype.u16(b, p + 10), i, truetype.u16(b, p + 6))
+}
+
+# What hangs on something else goes where that is.
+proc settle(c, i) {
+    alloc x := c.list[i]
+    if x.to == none { return none }
+    alloc j := x.to
+    x.to := none
+    settle(c, j)
+    alloc y := c.list[j]
+    x.y += y.y
+    if x.how == BESIDE { return none }
+    x.x += y.x
+    if c.rtl {
+        for k in j + 1..i + 1 { x.x += c.list[k].w }
+    } else {
+        for k in j..i { x.x -= c.list[k].w }
+    }
+}
+
+# --- characters, before there are outlines ------------------------------------------------------
+
+# In which order marks on one letter are asked for by fonts. Unicode has
+# an order too, but for Hebrew and Arabic it is not one that a reader
+# would name: it only tells which marks do not get in each other's way.
+alloc ORDER := [
+    [10, 22], [11, 15], [12, 16], [13, 17], [14, 23], [15, 18], [16, 19], [17, 20], [18, 21], [19, 14], [20, 24], [21, 12],
+    [22, 25], [23, 13], [24, 10], [25, 11], [27, 28], [28, 29], [29, 30], [30, 31], [31, 32], [32, 33], [33, 27], [84, 0],
+    [91, 0], [103, 3]
+]
+
+proc order_of(cp) {
+    if cp == 0x1A60 or cp == 0xFC6 { return 254 }
+    if cp == 0xF39 { return 127 }
+    alloc n := unicode.mark_class(cp)
+    for o in ORDER { if o[0] == n { return o[1] } }
+    return n
+}
+
+# Hebrew letters with a point in them that Unicode does not put together by
+# itself, for fonts that cannot place points.
+alloc hebrew := {}
+proc together_hebrew(a, b) {
+    if length(hebrew) == 0 {
+        for cp in 0xFB1D..0xFB4F {
+            alloc two := unicode.apart(cp)
+            if two != none and two[1] != 0 { hebrew[(two[0] << 21) | two[1]] := cp }
+        }
+    }
+    alloc key := (a << 21) | b
+    return has_key(hebrew, key) ? hebrew[key] : 0
+}
+
+proc has(c, cp) { return truetype.glyph_index(c.face, cp) != 0 }
+
+# Take a character apart if the font has the parts. Gives them, or none.
+proc parts_in(c, cp) {
+    alloc two := unicode.apart(cp)
+    if two == none or (two[1] != 0 and not has(c, two[1])) { return none }
+    alloc more := parts_in(c, two[0])
+    alloc tail := two[1] != 0 ? [two[1]] : []
+    if more != none { return [*more, *tail] }
+    return has(c, two[0]) ? [two[0], *tail] : none
+}
+
+# Letters and marks in the form that the font can draw best: a letter
+# that has its marks inside where there is one, marks in their order.
+proc prepare(c, script) {
+    alloc out := []
+    alloc list := c.list
+    alloc n := length(list)
+    for i, x in list {
+        alloc marked := unicode.is_mark(x.cp) or (i + 1 < n and unicode.is_mark(list[i + 1].cp))
+        alloc parts := marked or not has(c, x.cp) ? parts_in(c, x.cp) : none
+        if parts == none {
+            append(out, x)
+        } else {
+            for cp in parts { append(out, new_glyph(cp, x.at)) }
+        }
+    }
+    for x in out { x.order := unicode.is_mark(x.cp) ? order_of(x.cp) : 0 }
+    n := length(out)
+    alloc i := 0
+    loop i < n {
+        alloc end := i
+        loop end < n and out[end].order != 0 { end += 1 }
+        if end > i + 1 and end - i <= 32 {
+            # few, and mostly in their order already
+            for k in i + 1..end {
+                alloc x := out[k]
+                alloc j := k
+                loop j > i and out[j - 1].order > x.order {
+                    out[j] := out[j - 1]
+                    j -= 1
+                }
+                out[j] := x
+            }
+            if script == "Arabic" { arabic_order(out, i, end) }
+            if script == "Hebrew" { hebrew_order(out, i, end) }
+            alloc at := out[i].at
+            for k in i..end { if out[k].at < at { at := out[k].at } }
+        }
+        i := end > i ? end : i + 1
+    }
+    # Together again.
+    alloc new := []
+    alloc letter := -1
+    alloc pointed := script != "Hebrew" or c.marks
+    for x in out {
+        alloc m := length(new)
+        if letter >= 0 and unicode.is_mark(x.cp) and (letter == m - 1 or new[m - 1].order < x.order) {
+            alloc one := unicode.together(new[letter].cp, x.cp)
+            if one == 0 and not pointed { one := together_hebrew(new[letter].cp, x.cp) }
+            if one != 0 and has(c, one) {
+                new[letter].cp := one
+                new[letter].order := unicode.is_mark(one) ? order_of(one) : 0
+                continue
+            }
+        }
+        append(new, x)
+        if x.order == 0 { letter := m }
+    }
+    c.list := new
+}
+
+# Small signs of the Quran and hamzas go before the vowels: Unicode's
+# report 53.
+alloc SMALL := [0x654, 0x655, 0x658, 0x6DC, 0x6E3, 0x6E7, 0x6E8, 0x8CA, 0x8CB, 0x8CD, 0x8CE, 0x8CF, 0x8D3, 0x8F3]
+
+proc arabic_order(list, from, to) {
+    alloc start := from
+    alloc i := from
+    for order in [220, 230] {
+        loop i < to and list[i].order < order { i += 1 }
+        if i == to { return none }
+        if list[i].order > order { continue }
+        alloc j := i
+        loop j < to and list[j].order == order and list[j].cp in SMALL { j += 1 }
+        if i == j { continue }
+        alloc moved := [*list[i:j], *list[start:i]]
+        for k, x in moved { list[start + k] := x }
+        for k in start..start + j - i { list[k].order := order == 220 ? 25 : 26 }
+        start += j - i
+        i := j
+    }
+}
+
+# A meteg goes before the point that follows a patah or qamats.
+proc hebrew_order(list, from, to) {
+    for i in from + 2..to {
+        alloc [a, b, c] := [list[i - 2].order, list[i - 1].order, list[i].order]
+        if (a == 20 or a == 21) and (b == 22 or b == 23) and (c == 25 or c == 220) {
+            alloc x := list[i - 1]
+            list[i - 1] := list[i]
+            list[i] := x
+            return none
+        }
+    }
+}
+
+# Thai and Lao have a vowel that is a ring above the letter and a stroke
+# behind it. The ring goes below the marks of the tone.
+proc thai(list) {
+    alloc out := []
+    for x in list {
+        if (x.cp & ~0x80) != 0xE33 {
+            append(out, x)
+            continue
+        }
+        alloc i := length(out)
+        loop i > 0 and above(out[i - 1].cp & ~0x80) { i -= 1 }
+        alloc at := i < length(out) ? out[i].at : (i > 0 ? out[i - 1].at : x.at)
+        alloc ring := new_glyph(x.cp + 0x1A, at)
+        for y in out[i:] { y.at := at }
+        out := [*out[:i], ring, *out[i:], new_glyph(x.cp - 1, at)]
+    }
+    return out
+}
+proc above(cp) { return cp == 0xE31 or (cp >= 0xE34 and cp <= 0xE37) or cp == 0xE3B or (cp >= 0xE47 and cp <= 0xE4E) }
+
+# --- all of it ------------------------------------------------------------------------------------
+
+# How a letter joins the one before it, step by step: STEPS[state][kind]
+# says which form the letter before gets now (0: as it was), which one this
+# letter gets, and the next state. The kinds are: does not join, joins to
+# the next only, to the one before only, both, and the Alaph and the
+# Dalath and Rish of Syriac. The states: nothing to join; a letter that
+# does not reach to the next; one that does, alone (2) or joined (3); a
+# joined Alaph; one after a letter that did not reach to it; a Dalath.
+alloc STEPS := [
+    [[0, 0, 0], [0, ISOLATED, 2], [0, ISOLATED, 1], [0, ISOLATED, 2], [0, ISOLATED, 1], [0, ISOLATED, 6]],
+    [[0, 0, 0], [0, ISOLATED, 2], [0, ISOLATED, 1], [0, ISOLATED, 2], [0, FINAL2, 5], [0, ISOLATED, 6]],
+    [[0, 0, 0], [0, ISOLATED, 2], [INITIAL, FINAL, 1], [INITIAL, FINAL, 3], [INITIAL, FINAL, 4], [INITIAL, FINAL, 6]],
+    [[0, 0, 0], [0, ISOLATED, 2], [MEDIAL, FINAL, 1], [MEDIAL, FINAL, 3], [MEDIAL, FINAL, 4], [MEDIAL, FINAL, 6]],
+    [[0, 0, 0], [0, ISOLATED, 2], [MEDIAL2, ISOLATED, 1], [MEDIAL2, ISOLATED, 2], [MEDIAL2, FINAL2, 5], [MEDIAL2, ISOLATED, 6]],
+    [[0, 0, 0], [0, ISOLATED, 2], [ISOLATED, ISOLATED, 1], [ISOLATED, ISOLATED, 2], [ISOLATED, FINAL2, 5], [ISOLATED, ISOLATED, 6]],
+    [[0, 0, 0], [0, ISOLATED, 2], [0, ISOLATED, 1], [0, ISOLATED, 2], [0, FINAL3, 5], [0, ISOLATED, 6]]
+]
+
+# The form of each of the letters list[from:to]: one of the features that
+# are for some letters only, or 0. For all of a paragraph at once, because
+# letters join although they are drawn by different fonts.
+proc joins(list, from, to) {
+    alloc out := list_repeat(0, to - from)
+    alloc state := 0
+    alloc last := from
+    for i in from..to {
+        alloc cp := list[i]
+        alloc how := cp < 0x600 ? unicode.JOINS_NOT : unicode.joining(cp)
+        if how == unicode.JOINS_OVER {
+            # Mongolian says after a letter which of its forms is meant.
+            if i > from and cp >= 0x180B and cp <= 0x180F { out[i - from] := out[i - from - 1] }
+            continue
+        }
+        alloc kind := 0
+        if how == unicode.JOINS_BOTH or how == unicode.JOINS_CAUSE {
+            kind := 3
+        } elif how == unicode.JOINS_LEFT {
+            kind := 1
+        } elif how == unicode.JOINS_RIGHT {
+            kind := cp == 0x710 ? 4 : (cp == 0x715 or cp == 0x716 or cp == 0x72A or cp == 0x72F ? 5 : 2)
+        }
+        alloc [before, form, next] := STEPS[state][kind]
+        if before != 0 {
+            for k in last..i { if out[k - from] != 0 { out[k - from] := before } }
+        }
+        out[i - from] := form
+        state := next
+        last := i
+    }
+    return out
+}
+
+alloc NOTHING := {subst: [], place: [], kern: false, marks: false}
+
+proc plan_for(face, k, script) {
+    alloc tag := has_key(TAGS, script) ? TAGS[script] : "DFLT"
+    if not has_key(k.plans, tag) {
+        alloc stages := has_key(JOINED, script) ? STAGES_JOINED : (has_key(RICH, script) ? STAGES : STAGES_PLAIN)
+        alloc names := face.gpos == 0 ? [] : [f[0] for f in features_of(face.b, face.gpos, tag)]
+        k.plans[tag] := {
+            subst: plan_of(face.b, face.gsub, tag, stages), place: plan_of(face.b, face.gpos, tag, PLACES),
+            kern: "kern" in names, marks: "mark" in names
+        }
+    }
+    return k.plans[tag]
+}
+
+# `forms` is what joins() gave for text that begins at `start`, or none.
+# A font whose tables are damaged draws every letter by itself.
+proc shape(face, cps, from, to, script, rtl, forms, start) {
+    alloc k := keep(face)
+    if not k.damaged {
+        try {
+            return shape_by(plan_for(face, k, script), face, cps, from, to, script, rtl, forms, start)
+        } except e {
+            k.damaged := true
+        }
+    }
+    return shape_by(NOTHING, face, cps, from, to, script, rtl, forms, start)
+}
+
+proc shape_by(plan, face, cps, from, to, script, rtl, forms, start) {
+    alloc c := {
+        face: face, b: face.b, keep: face.shaper, top: face.gsub, places: false, list: [], i: 0, mask: ALL, joiners: true,
+        bits: 0, set: -1, rtl: rtl, depth: 0, ligs: 0, steps: 0, marks: plan.marks,
+        most: 20000 + (to - from) * 2000
+    }
+    alloc list := []
+    for i in from..to {
+        alloc cp := cps[i]
+        if rtl {
+            alloc other := unicode.mirrored(cp)
+            if other != cp and has(c, other) { cp := other }
+        }
+        append(list, new_glyph(cp, i))
+    }
+    if script == "Thai" or script == "Lao" { list := thai(list) }
+    c.list := list
+    prepare(c, script)
+    for x in c.list {
+        x.g := truetype.glyph_index(face, x.cp)
+        if x.g == 0 and (x.cp == 0xA0 or x.cp == 0x202F or x.cp == 0x2007) { x.g := truetype.glyph_index(face, 32) }
+        if x.g == 0 and x.cp == 0x2011 { x.g := truetype.glyph_index(face, has(c, 0x2010) ? 0x2010 : 45) }
+        set_kind(c, x, unicode.is_mark(x.cp) and x.skip == 0 ? MARK : BASE)
+        if forms != none { x.mask := ALL | forms[x.at - start] }
+    }
+    one_reader(c.list, cps, from, to)
+    go(c, plan.subst)
+    c.top := face.gpos
+    c.places := true
+    for x in c.list { x.w := truetype.units_advance(face, x.g) }
+    go(c, plan.place)
+    if not plan.kern { old_kerning(c) }
+    alloc zero := script != "Thai" and script != "Lao"
+    for x in c.list {
+        if is_mark(x) and zero {
+            if not plan.marks and not rtl { x.x -= x.w }
+            x.w := 0
+        }
+        if x.skip != 0 { x.w := 0 }
+    }
+    for i in 0..length(c.list) { settle(c, i) }
+    if not plan.marks and zero { marks_by_eye(c) }
+    alloc out := [[x.g, x.at, x.w, x.x, x.y] for x in c.list if x.skip == 0]
+    if not rtl { return out }
+    alloc turned := []
+    for i in 1..length(out) + 1 { append(turned, out[length(out) - i]) }
+    return turned
+}
+
+# Outlines of what is one character for a reader say the same place.
+proc one_reader(list, cps, from, to) {
+    alloc starts := unicode.breaks(cps, from, to)
+    alloc first := list_repeat(from, to - from + 1)
+    for k in 0..length(starts) - 1 {
+        for i in starts[k]..starts[k + 1] { first[i - from] := starts[k] }
+    }
+    for x in list { x.at := first[x.at - from] }
+}
+
+# Fonts without GPOS have a list of pairs, from left to right.
+proc old_kerning(c) {
+    if c.face.kern == 0 { return none }
+    alloc list := [x for x in c.list if not is_mark(x) and x.skip == 0]
+    for i in 1..length(list) {
+        alloc a := c.rtl ? list[i] : list[i - 1]
+        a.w += truetype.old_pair(c.face, a.g, (c.rtl ? list[i - 1] : list[i]).g)
+    }
+}
+
+# A font that does not say where marks go: above or below the middle of the
+# letter before, one on top of the other.
+proc marks_by_eye(c) {
+    alloc base := none                           # [left, bottom, right, top] of the letter, and where it is
+    alloc pen := 0
+    alloc at := 0
+    for x in c.list {
+        if not is_mark(x) {
+            base := truetype.box(c.face, x.g)
+            at := pen
+            pen += c.rtl ? 0 - x.w : x.w
+            continue
+        }
+        alloc order := unicode.mark_class(x.cp)
+        alloc mark := truetype.box(c.face, x.g)
+        if base == none or mark == none or order == 0 { continue }
+        # the letter begins at `at`, or ends there when text runs to the left
+        alloc middle := (base[0] + base[2]) // 2 - (mark[0] + mark[2]) // 2
+        alloc start := c.rtl ? 0 : at - pen
+        x.x := start + middle
+        alloc gap := c.face.units // 16
+        if order == 230 or order == 228 or order == 232 or order == 234 {
+            x.y := base[3] + gap - mark[1]
+            if x.y < 0 and mark[1] > base[3] { x.y := 0 }
+            base := [base[0], base[1], base[2], mark[3] + x.y]
+        } elif order == 220 or order == 202 or order == 222 or order == 218 or order == 240 {
+            x.y := order == 202 ? 0 : base[1] - gap - mark[3]
+            if x.y > 0 { x.y := 0 }
+            base := [base[0], mark[1] + x.y, base[2], base[3]]
+        }
+    }
+}
