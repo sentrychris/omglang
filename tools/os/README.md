@@ -146,6 +146,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting (`fork` and `execve` too), ending and killing them, their descriptors, and the console between them and OMG Terminal |
 | [`tools/os/kernel/users.omg`](kernel/users.omg) | Users and groups: who a program runs as, what the permissions of a file allow it, and the system calls about both |
 | [`tools/os/kernel/signal.omg`](kernel/signal.omg) | Signals, waiting for programs to end, process groups and sessions |
+| [`tools/os/kernel/handlers.omg`](kernel/handlers.omg) | Handlers for signals: the way into one and back, a stack of its own for it, faults that become signals, and alarms |
 | [`tools/os/kernel/pipe.omg`](kernel/pipe.omg) | Pipes |
 | [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C and Ctrl+D between a terminal emulator and the programs in it |
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The names in `/dev`, and the simple devices |
@@ -273,9 +274,9 @@ What a program reads from a file stays in memory after the file is closed, so th
 
 A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, and a program cannot `chdir` there.
 
-If the disk has a program `/bin/init`, the kernel starts it as `/bin/init --boot` when the desktop is up. It is there to start everything else. It has process number 1, which no other program ever gets, no input, and what it prints appears in the terminal and on COM1. As on Linux, no signal ends it, not even one from itself; it only gets those that it holds back to read them. The programs it starts are ordinary ones, and a program whose parent has ended has no parent (`getppid` gives 0): `/bin/init` does not get to see those. When it ends or crashes, all other programs are ended, and the desktop of the kernel, with its terminal, is what is left. The option `init=none` on the [kernel command line](#kernel-command-line) leaves it out.
+If the disk has a program `/bin/init`, the kernel starts it as `/bin/init --boot` when the desktop is up. It is there to start everything else. It has process number 1, which no other program ever gets, no input, and what it prints appears in the terminal and on COM1. As on Linux, no signal ends it, not even one from itself; it only gets those that it has a handler for or holds back to read them. The programs it starts are ordinary ones, and a program whose parent has ended has no parent (`getppid` gives 0): `/bin/init` does not get to see those. When it ends or crashes, all other programs are ended, and the desktop of the kernel, with its terminal, is what is left. The option `init=none` on the [kernel command line](#kernel-command-line) leaves it out.
 
-Programs of other compilers run too, if they are linked statically (`gcc -static`, with glibc or musl) and can do without a few things: threads, signal handlers (`signal` and `sigaction` fail for anything but the usual effect and none), files mapped into memory, and hard links. The system calls itself Linux 3.2, because glibc refuses to run on less. `subprocess` and its like in C (`posix_spawn`, `vfork`) let the child run in its parent's memory until it starts its program, as on Linux.
+Programs of other compilers run too, if they are linked statically (`gcc -static`, with glibc or musl) and can do without a few things: threads, files mapped into memory, and hard links. The system calls itself Linux 3.2, because glibc refuses to run on less. `subprocess` and its like in C (`posix_spawn`, `vfork`) let the child run in its parent's memory until it starts its program, as on Linux.
 
 The kernel answers these Linux system calls:
 
@@ -283,16 +284,18 @@ The kernel answers these Linux system calls:
 - The same with a directory to start from: `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `renameat`, `renameat2` (with `RENAME_NOREPLACE`), `symlinkat`, `readlinkat`, `fchmodat`, `faccessat`, `faccessat2`
 - Programs: `fork`, `vfork`, `clone` (for these two, not for threads), `execve`, `exit`, `exit_group`, `wait4`, `getpid`, `gettid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `sched_yield`, `prctl` (the name), `arch_prctl` (the register `fs`), `set_tid_address`, `getrusage` and `times` (processor time only)
 - Users: `getuid`, `getgid`, `geteuid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `chown`, `fchown`, `lchown`, `fchownat`
-- Signals: `kill`, `tkill`, `tgkill`, `rt_sigaction` (the usual effect or none: there are no handlers), `rt_sigprocmask`, `rt_sigtimedwait`, `signalfd4` (which signal, not who sent it)
+- Signals: `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_sigaction`, `rt_sigreturn`, `sigaltstack`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `signalfd4`, `alarm`, `setitimer` and `getitimer` (the timer for real time only)
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
 - The rest: `brk`, `mmap` (private anonymous memory only), `munmap`, `mprotect` (no memory can be both written and run), `getrlimit`, `prlimit64` (to ask), `nanosleep`, `clock_nanosleep`, `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `uname`, `sysinfo`, `getrandom`
 
 A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program sound raises an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
 
+A program can have a handler for a signal, which runs as on Linux: with the registers, the signal mask and the reason where a C library looks for them, on a stack of its own if the program wants that, and a call that waits is cut short (`EINTR`) or made again (`SA_RESTART`). A fault in a program is a signal too: `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL` or `SIGTRAP`. Without a handler for it the program ends, and the terminal shows what went wrong and where. Of each signal one can wait at a time; Linux keeps several of those from 32 on.
+
 Limits to know about:
 
 - What a program writes to a file is safe on the disk when the program closes the file or calls `fsync`, and at `reboot` and `shutdown`.
-- A program can have 64 descriptors, the three of the console among them. All programs together can have 64 files of the disk open and, with the kernel, 128 sockets of the network.
+- A program can have 64 descriptors, the three of the console among them. All programs together can have 512 files of the disk open and, with the kernel, 128 sockets of the network.
 - About 60 programs can run at once. The terminal itself starts at most 8.
 - Programs may not use the last 1 MiB of free memory, so that the kernel can still end them.
 - The time of day comes from the RTC, which is taken to be in UTC, in steps of 10 ms.

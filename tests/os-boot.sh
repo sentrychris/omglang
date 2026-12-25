@@ -204,7 +204,7 @@ assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks uusers uscreen ukmsg; do
+for osb_p in uproc ulocal ulinux ulinks usignals uusers uscreen ukmsg; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
@@ -223,7 +223,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((21 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((22 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -528,6 +528,7 @@ osb_spawn() {
     osb_expect "and those for sockets between programs" "ulocal" '^\[TERM\] local done$'
     osb_expect "and those that programs of other compilers make" "ulinux" '^\[TERM\] linux done$'
     osb_expect "and those for symbolic links" "ulinks" '^\[TERM\] links done$'
+    osb_expect "and those for signals and their handlers" "usignals" '^\[TERM\] signals done$'
     osb_expect "and those for users and permissions" "uusers" '^\[TERM\] users done$'
     osb_expect "a link that image.omg made leads to its file" "cat bin/by-link" '^\[TERM\] ;;;omg$'
     if [ "$osb_c" -eq 1 ]; then
@@ -800,9 +801,9 @@ osb_part_spawn() {
 section "OMG-OS: programs that start programs"
 osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn $((18 + osb_c))
+osb_report spawn $((19 + osb_c))
 
-osb_ran=(uproc ulocal ulinux ulinks)
+osb_ran=(uproc ulocal ulinux ulinks usignals)
 if [ "$osb_c" -eq 1 ]; then osb_ran+=(uclib); fi
 for osb_p in "${osb_ran[@]}"; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)

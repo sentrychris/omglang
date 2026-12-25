@@ -1127,7 +1127,7 @@ proc time_to_ticks(sec, nsec) {
     return min2(sec, 1_000_000_000) * 100 + (nsec + 9_999_999) // 10_000_000 + 1
 }
 
-proc sys_nanosleep(p, uts) {
+proc sys_nanosleep(p, uts, uleft) {
     alloc buf := __peek64(p + P_BUF)
     if copy_from_user(__peek64(p + P_AS), buf, uts, 16) == 0 {
         return 0 - EFAULT
@@ -1140,15 +1140,31 @@ proc sys_nanosleep(p, uts) {
         sched_yield()
         return 0
     }
-    return sleep_ticks(p, ticks)
+    return sleep_ticks(p, ticks, uleft)
 }
 
-proc sleep_ticks(p, ticks) {
-    alloc until := pit_ticks + ticks
-    loop pit_ticks < until and __peek64(p + P_KILL) == 0 {
+# When a signal cuts it short, the time that was left goes to `uleft`, if that is
+# not 0.
+proc sleep_ticks(p, ticks, uleft) {
+    alloc until := wait_until(p, ticks)
+    alloc flags := hal_irq_save()
+    loop pit_ticks < until and called_away(p) == 0 {
         sched_wait(CHAN_NONE, until - pit_ticks)
     }
-    return 0
+    hal_irq_restore(flags)
+    if pit_ticks >= until {
+        return 0
+    }
+    if uleft != 0 {
+        alloc buf := __peek64(p + P_BUF)
+        alloc left := until - pit_ticks - 1     # `ticks` has one for the tick that is partly over
+        __poke64(buf, __udiv(left, 100))
+        __poke64(buf + 8, __umod(left, 100) * 10_000_000)
+        if copy_to_user(__peek64(p + P_AS), uleft, buf, 16) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return CALL_AGAIN_ONLY
 }
 
 # Put n random bytes at `buf`. In the first seconds of a machine without RDRAND
@@ -1158,8 +1174,8 @@ proc random_fill(p, buf, n, wait) {
         if wait == 0 {
             return 0 - EAGAIN
         }
-        if __peek64(p + P_KILL) != 0 {
-            return 0 - EINTR
+        if called_away(p) != 0 {
+            return CALL_AGAIN
         }
         sched_sleep(5)
     }
@@ -1345,7 +1361,7 @@ proc sys_poll_for(p, ufds, n, ticks) {
         }
     }
     alloc ready := poll_until(p, buf, n, ticks)
-    if n > 0 {
+    if n > 0 and ready >= 0 {
         if copy_to_user(space, ufds, buf, n * 8) == 0 {
             return 0 - EFAULT
         }
@@ -1354,11 +1370,11 @@ proc sys_poll_for(p, ufds, n, ticks) {
 }
 
 # Wait until one of the `n` entries at `buf`, 8 bytes each, has something.
-# Returns how many have.
+# Returns how many have, or that a signal came first.
 proc poll_until(p, buf, n, ticks) {
-    alloc until := pit_ticks + ticks
+    alloc until := wait_until(p, ticks)
     alloc ready := 0
-    loop __peek64(p + P_KILL) == 0 {
+    loop 1 {
         alloc seen := poll_events
         alloc i := 0
         loop i < n {
@@ -1371,6 +1387,9 @@ proc poll_until(p, buf, n, ticks) {
             ready += got != 0
             i += 1
         }
+        if ready == 0 and called_away(p) != 0 {
+            return CALL_AGAIN_ONLY
+        }
         alloc left := until - pit_ticks
         if ready > 0 or (ticks >= 0 and left <= 0) {
             break
@@ -1379,7 +1398,7 @@ proc poll_until(p, buf, n, ticks) {
             left := -1
         }
         alloc flags := hal_irq_save()
-        if poll_events == seen and __peek64(p + P_KILL) == 0 {
+        if poll_events == seen and called_away(p) == 0 {
             sched_wait(CHAN_POLL, left)
         }
         hal_irq_restore(flags)
@@ -1442,14 +1461,14 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 22  { return sys_pipe(p, a, 0) }
     if nr == 32  { return sys_dup(p, a, 0, 0) }
     if nr == 33  { return sys_dup2(p, a, b, 0) }
-    if nr == 35  { return sys_nanosleep(p, a) }
+    if nr == 35  { return sys_nanosleep(p, a, b) }
     if nr == 39  { return __peek64(p + P_PID) }
     if nr == 57  { return proc_fork(p, frame) }
     if nr == 58  { return proc_fork_with(p, frame, 0, 1) }      # vfork
     if nr == 59  { return sys_execve(p, frame, a, b, c) }
     if nr == 60  { return proc_exit((a & 255) << 8) }
     if nr == 61  { return sys_wait4(p, a, b, c, r10) }
-    if nr == 62  { return sys_kill(p, a, b) }
+    if nr == 62  { return sys_kill(p, a, b, SI_USER) }
     if nr == 72  { return sys_fcntl(p, a, b, c) }
     if nr == 74 or nr == 75 { return sys_fsync(p, a) }
     if nr == 76  { return sys_truncate(p, a, b) }
@@ -1496,9 +1515,12 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
 
 proc syscall_dispatch(frame) {
     alloc p := proc_current()
+    alloc nr := __peek64(frame + IFRAME_RAX)
     __sti()
-    alloc r := syscall_run(p, __peek64(frame + IFRAME_RAX), __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10), __peek64(frame + IFRAME_R8), __peek64(frame + IFRAME_R9), frame)
+    alloc r := syscall_run(p, nr, __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10), __peek64(frame + IFRAME_R8), __peek64(frame + IFRAME_R9), frame)
+    signals_make_room(p)
     __cli()
     __poke64(frame + IFRAME_RAX, r)
+    signals_after_call(p, nr, r)
     return frame
 }

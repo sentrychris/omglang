@@ -51,7 +51,20 @@ alloc P_NGROUPS        := 1320            # and other groups that it is in, 2 by
 alloc P_GROUPS         := 1328
 alloc GROUPS_MAX       := 32
 alloc P_IDS_END        := 1392
-alloc P_SIZE           := 1392
+alloc P_CAUGHT         := 1392            # the signals that it has a handler for: see handlers.omg
+alloc P_SIGNALS        := 1400            # a page: those handlers, and what is known of signals that wait
+alloc P_AGAIN          := 1408            # 1 more than the call that a signal has cut short, or 0
+alloc P_UNTIL          := 1416            # when that call was to stop waiting, or 0
+alloc P_MASK_KEPT      := 1424            # 1: P_BLOCKED is that of this call, and P_MASK_WAS comes back
+alloc P_MASK_WAS       := 1432
+alloc P_ALT_STACK      := 1440            # a stack for handlers, and its size or 0
+alloc P_ALT_SIZE       := 1448
+alloc P_ALARM          := 1456            # the tick of its next SIGALRM, or 0
+alloc P_ALARM_EVERY    := 1464            # and the ticks from there to the one after, or 0
+alloc P_TRAP           := 1472            # its last fault: the vector, the error code, the address
+alloc P_TRAP_ERR       := 1480
+alloc P_TRAP_AT        := 1488
+alloc P_SIZE           := 1496
 
 alloc P_RUNNING        := 1
 alloc P_ENDED          := 2
@@ -158,13 +171,13 @@ proc con_write(p, data, n) {
     alloc done := 0
     loop done < n {
         alloc flags := hal_irq_save()
-        loop con_out_head - con_out_tail >= CON_OUT_MAX and __peek64(p + P_KILL) == 0 {
+        loop con_out_head - con_out_tail >= CON_OUT_MAX and called_away(p) == 0 {
             sched_wake(CHAN_DESKTOP)
             sched_wait(CHAN_CON_SPACE, -1)
         }
-        if __peek64(p + P_KILL) != 0 {
+        if con_out_head - con_out_tail >= CON_OUT_MAX {
             hal_irq_restore(flags)
-            return done
+            return cut_short(done)
         }
         alloc at := con_out_head & (CON_OUT_MAX - 1)
         alloc part := CON_OUT_MAX - (con_out_head - con_out_tail)
@@ -242,7 +255,11 @@ proc con_read(p, dst, n, wait) {
         return con_read_keys(p, dst, n)
     }
     alloc flags := hal_irq_save()
-    loop con_in_head == con_in_tail and con_in_eof == 0 and __peek64(p + P_KILL) == 0 and con_is_mine(p) != 0 {
+    loop con_in_head == con_in_tail and con_in_eof == 0 and con_is_mine(p) != 0 {
+        if called_away(p) != 0 {
+            hal_irq_restore(flags)
+            return CALL_AGAIN
+        }
         sched_wait(CHAN_CON_INPUT, -1)
     }
     alloc i := 0
@@ -279,7 +296,7 @@ proc con_read_keys(p, dst, n) {
             got += 1
             if patience > 0 and least > 0 { until := pit_ticks + patience }
         }
-        if __peek64(p + P_KILL) != 0 or con_is_mine(p) == 0 {
+        if con_is_mine(p) == 0 {
             break
         }
         if con_in_eof != 0 {
@@ -296,6 +313,10 @@ proc con_read_keys(p, dst, n) {
         if until >= 0 {
             left := until - pit_ticks
             if left <= 0 { break }
+        }
+        if called_away(p) != 0 {
+            hal_irq_restore(flags)
+            return cut_short(got)
         }
         sched_wait(CHAN_CON_INPUT, left)
     }
@@ -761,8 +782,9 @@ proc proc_new() {
     __poke64(p + P_PATH, kmalloc(PATH_MAX))
     __poke64(p + P_BUF, pmm_alloc_page())
     __poke64(p + P_FX, kcalloc(512))
+    __poke64(p + P_SIGNALS, kcalloc(SIGNALS_SIZE))
     __poke64(p + P_SLOT, -1)
-    if __peek64(p + P_PATH) == 0 or __peek64(p + P_BUF) == 0 or __peek64(p + P_FX) == 0 {
+    if __peek64(p + P_PATH) == 0 or __peek64(p + P_BUF) == 0 or __peek64(p + P_FX) == 0 or __peek64(p + P_SIGNALS) == 0 {
         proc_discard(p)
         return 0
     }
@@ -779,6 +801,7 @@ proc proc_discard(p) {
     }
     as_free(__peek64(p + P_AS))
     kfree(__peek64(p + P_FX))
+    kfree(__peek64(p + P_SIGNALS))
     kfree(__peek64(p + P_PATH))
     return kfree(p)
 }
@@ -947,8 +970,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     __poke64(c + P_TTY, __peek64(p + P_TTY))
     __poke64(c + P_UMASK, __peek64(p + P_UMASK))
     user_copy(c, p)
-    __poke64(c + P_BLOCKED, __peek64(p + P_BLOCKED))
-    __poke64(c + P_IGNORED, __peek64(p + P_IGNORED))
+    signals_copy(c, p)
     if upid != 0 {
         # Into the child's memory. If it is no address, that is its loss.
         __poke64(c + P_PID, sched_new_pid())
@@ -1041,6 +1063,7 @@ proc proc_exec(p, frame, path, a) {
     cstr_copy(s + TASK_NAME, path_leaf(path), 24)
     cstr_copy(p + P_NAME, path_leaf(path), 16)
     user_exec(p)
+    signals_exec(p)
     hal_irq_restore(flags)
     as_free(old)
     proc_give_back(p)
@@ -1149,10 +1172,10 @@ proc proc_ended(p, status) {
         return proc_free(p)
     }
     sched_wake(CHAN_CHILD)
-    if sig_is_ignored(parent, SIGCHLD) != 0 {
+    if signals_want_child(parent) == 0 {
         return proc_free(p)
     }
-    return proc_signal(parent, SIGCHLD)
+    return signal_child(parent, p)
 }
 
 # The kernel itself faulted while working for a program (fault.omg is about to
@@ -1204,12 +1227,14 @@ proc proc_free(p) {
         }
     }
     hal_irq_restore(flags)
+    kfree(__peek64(p + P_SIGNALS))
     kfree(__peek64(p + P_PATH))
     return kfree(p)
 }
 
-# Every interrupt ends here. When it is about to resume a program that was
-# told to end, resume proc_exit_killed on its kernel stack instead.
+# Every interrupt ends here. When it is about to resume a program that has a
+# signal waiting, that has its effect now. When the program was told to end,
+# proc_exit_killed on its kernel stack is resumed instead.
 proc proc_on_return(frame) {
     if (__peek64(frame + IFRAME_CS) & 3) != 3 {
         return frame
@@ -1218,6 +1243,10 @@ proc proc_on_return(frame) {
     if p == 0 {
         return frame
     }
+    if called_away(p) == 0 and __peek64(p + P_AGAIN) == 0 {
+        return frame
+    }
+    signals_on_return(p, frame)
     if __peek64(p + P_KILL) == 0 {
         return frame
     }
@@ -1231,7 +1260,8 @@ proc proc_on_return(frame) {
 }
 
 # A fault in ring 3. Memory the program is allowed to use but has not touched
-# yet is given to it, and it goes on. Anything else ends it.
+# yet is given to it, and it goes on. Anything else is a signal, which ends it
+# unless it has a handler for that.
 proc proc_on_fault(frame, cr2) {
     alloc p := proc_current()
     alloc vec := __peek64(frame + IFRAME_VEC)
@@ -1263,6 +1293,9 @@ proc proc_on_fault(frame, cr2) {
     if vec == VEC_PF and uvm_oom != 0 {
         cstr_copy_omg(fault_msg, "it needs more memory than there is", FAULT_MSG_MAX)
     } else {
+        if signal_of_fault(p, frame, cr2) != 0 {
+            return frame
+        }
         fault_describe(frame, cr2)
     }
     alloc text := __peek64(p + P_BUF)
@@ -1276,5 +1309,5 @@ proc proc_on_fault(frame, cr2) {
     # Interrupts have been off until here, because fault_msg is everyone's.
     __sti()
     con_write(p, text, cstr_len(text))
-    return proc_exit(SIGSEGV)
+    return proc_exit(fault_signal(vec))
 }
