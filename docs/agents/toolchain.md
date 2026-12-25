@@ -192,8 +192,10 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   or `return alias.f(...)` outside `try` is TCALL. A call to anything
   else (a nested proc, a value, a reassigned/shadowed/conditional or
   wrong-arity module member) is LOAD/ATTR then CALL_VALUE.
-- MAKE_FUNC binds a proc where it is defined (top-level procs at the
-  start of the program). A nested proc's function-table name is
+- MAKE_FUNC binds a proc's name to a value where it is defined. A
+  top-level proc can be *called* from the start of the program, because
+  a CALL finds it in the function table; as a value (`f` without
+  parentheses) it exists once its `proc` statement has run. A nested proc's function-table name is
   `__mod_N__name`, stripped by the runtimes when binding. Anonymous
   inline `proc(...) { ... }` expressions compile to `MAKE_FUNC` with a
   generated `__anon_N` name followed by `LOAD`.
