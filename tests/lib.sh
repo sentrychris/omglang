@@ -221,6 +221,7 @@ side_by_side() {
     shift
     jobs=$(test_jobs)
     dir=$(mktemp -d "$TMPDIR_TEST/side.XXXXXX")
+    chmod 755 "$dir"                    # for a test that goes on as another user
     SIDE_PIDS=""
     worker=0
     while [ "$worker" -lt "$jobs" ] && [ "$worker" -lt $# ]; do
