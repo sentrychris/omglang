@@ -1696,14 +1696,14 @@ export const BUILTINS: readonly BuiltinDoc[] = [
     b({
         name: 'pty_resize',
         category: 'Pseudo-terminals',
-        signatures: ['pty_resize(handle, rows, cols)'],
+        signatures: ['pty_resize(terminal, rows, cols)'],
         params: [
-            { name: 'handle', doc: 'A handle from `pty_spawn`.' },
+            { name: 'terminal', doc: 'A handle from `pty_spawn`, 0, 1 or 2 for the terminal behind that stream, or the path of one.' },
             { name: 'rows', doc: 'Height in character rows.' },
             { name: 'cols', doc: 'Width in character columns.' }
         ],
         minArgs: 3, maxArgs: 3,
-        summary: 'Tells the program its terminal has a new size.',
+        summary: 'Gives a terminal a new size, which its programs are told.',
         see: ['pty_spawn'],
         returns: 'Nothing.',
         example: '# 40 rows of 120 columns\npty_resize(sh, 40, 120)',

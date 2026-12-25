@@ -7859,13 +7859,6 @@ static Value omg_builtin_pty_close(Value fd_v) {
     if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
     return omg_none();
 }
-
-static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
-    if (fd_v.tag != OMG_INT)   omg_panic("TypeError", "pty_resize() terminal must be int");
-    if (rows_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() rows must be int");
-    if (cols_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() cols must be int");
-    return omg_none();
-}
 #else
 /* In a program that is about to start in a terminal of its own. macOS
  * throws away what such a program wrote last when it ends before that was
@@ -7958,21 +7951,13 @@ static Value omg_builtin_pty_close(Value fd_v) {
 }
 
 /* TIOCSWINSZ + SIGWINCH: the child re-reads dimensions and reflows. */
-static void omg_pty_size(int fd, int64_t rows, int64_t cols) {
+static int omg_pty_size(int fd, int64_t rows, int64_t cols) {
     struct winsize ws;
     ws.ws_row = (unsigned short)rows;
     ws.ws_col = (unsigned short)cols;
     ws.ws_xpixel = 0;
     ws.ws_ypixel = 0;
-    ioctl(fd, TIOCSWINSZ, &ws);
-}
-
-static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
-    if (fd_v.tag != OMG_INT)   omg_panic("TypeError", "pty_resize() terminal must be int");
-    if (rows_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() rows must be int");
-    if (cols_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() cols must be int");
-    omg_pty_size(omg_pty_of(fd_v), rows_v.v.i, cols_v.v.i);
-    return omg_none();
+    return ioctl(fd, TIOCSWINSZ, &ws);
 }
 #endif /* _WIN32 */
 
@@ -8121,6 +8106,32 @@ static Value omg_builtin_terminal_settings2(Value which, Value changes) {
     int e = errno;
     if (opened >= 0) close(opened);
     if (r != 0) omg_panicf("ValueError", "terminal_settings: %s (os error %d)", strerror(e), e);
+#endif
+    return omg_none();
+}
+
+/* pty_resize(terminal, rows, columns): one that this program made, or
+ * another as terminal_size takes them. Nothing happens to one that is closed
+ * already. */
+static Value omg_builtin_pty_resize(Value which, Value rows, Value cols) {
+    if (rows.tag != OMG_INT) omg_panic("TypeError", "pty_resize() rows must be int");
+    if (cols.tag != OMG_INT) omg_panic("TypeError", "pty_resize() cols must be int");
+#ifndef _WIN32
+    if (which.tag == OMG_INT && (which.v.i < 0 || which.v.i > 2)) {
+        omg_pty_size(omg_pty_of(which), rows.v.i, cols.v.i);
+        return omg_none();
+    }
+#else
+    if (which.tag == OMG_INT && (which.v.i < 0 || which.v.i > 2)) return omg_none();
+#endif
+    int opened, fd = omg_terminal_of(which, &opened, "pty_resize() expects 0, 1, 2, a terminal or the path of one");
+#ifdef _WIN32
+    (void)fd;
+    omg_panicf("ValueError", "pty_resize: (os error %d)", ERROR_NOT_SUPPORTED);
+#else
+    int r = omg_pty_size(fd, rows.v.i, cols.v.i), e = errno;
+    if (opened >= 0) close(opened);
+    if (r != 0) omg_panicf("ValueError", "pty_resize: %s (os error %d)", strerror(e), e);
 #endif
     return omg_none();
 }
