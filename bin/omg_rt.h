@@ -715,7 +715,7 @@ OMG_NORETURN static void omg_panicf(const char *prefix, const char *fmt, ...) {
 /* === Native stack guard ====================================================
  * Every OMG call is a C call, so OMG recursion consumes the C stack.
  * Without a check, recursing too deep is a segfault with no message.
- * Each emitted function starts with OMG_STACK_CHECK(), which compares
+ * Each emitted function starts with OMG_STACK_CHECK(file, line), which compares
  * its frame address against a limit computed once in main() and raises
  * a normal (catchable) RuntimeError when the stack is nearly used up.
  *
@@ -774,13 +774,15 @@ static void omg_stack_init(void *base) {
 }
 #endif
 
-OMG_NORETURN static void omg_stack_overflow(void) {
+OMG_NORETURN static void omg_stack_overflow(int file, int line) {
+    omg_current_file_idx = file;
+    omg_current_line = line;
     omg_panic("RuntimeError", "maximum recursion depth exceeded");
 }
 
-#define OMG_STACK_CHECK() \
+#define OMG_STACK_CHECK(file, line) \
     do { \
-        if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < omg_stack_limit, 0)) omg_stack_overflow(); \
+        if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < omg_stack_limit, 0)) omg_stack_overflow(file, line); \
     } while (0)
 
 static const char *omg_kind_prefix(int kind) {
@@ -2173,7 +2175,7 @@ static int omg_list_eq(OmgList *a, OmgList *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
     if (a->len != b->len) return 0;
-    OMG_STACK_CHECK();  /* two lists that contain themselves */
+    OMG_STACK_CHECK(omg_current_file_idx, omg_current_line);  /* two lists that contain themselves */
     for (int i = 0; i < a->len; i++) {
         if (!omg_values_equal(a->items[i], b->items[i])) return 0;
     }
@@ -3001,7 +3003,7 @@ static int omg_dict_eq(OmgDict *a, OmgDict *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
     if (a->len != b->len) return 0;
-    OMG_STACK_CHECK();
+    OMG_STACK_CHECK(omg_current_file_idx, omg_current_line);
     for (int i = 0; i < a->used; i++) {
         OmgDictEntry *e = &a->entries[i];
         if (!e->key) continue;
