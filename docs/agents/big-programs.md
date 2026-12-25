@@ -205,8 +205,8 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
 `mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`,
-`pci.omg`, `ahci.omg`, `disk.omg`, `omg_vm.omg`, `apps_ext.omg`, `gui.omg`,
-`main.omg`) via `native-x64.generate_bare()`, formats a persistent
+`pci.omg`, `ahci.omg`, `nvme.omg`, `disk.omg`, `omg_vm.omg`, `apps_ext.omg`,
+`gui.omg`, `main.omg`) via `native-x64.generate_bare()`, formats a persistent
 OMGFS v1 partition pre-loaded with 10 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
@@ -215,8 +215,8 @@ every stack, a faulting task is ended), 8259A PIC + 48-vector IDT + 100 Hz PIT p
 multitasking, E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
 calibration, PCI bus scanner, Sound Blaster 16 ISA DMA 4-voice polyphonic
 audio (+ PC speaker fallback), PS/2 keyboard & IntelliMouse scroll-wheel
-mouse, CMOS RTC, ATA PIO and AHCI (SATA) disks + OMGFS, an in-kernel OMG-VM 2.0
-interpreter (36 builtins incl. arrays & live `gfx_*` canvas), and a
+mouse, CMOS RTC, ATA PIO, AHCI (SATA) and NVMe disks + OMGFS, an in-kernel
+OMG-VM 2.0 interpreter (36 builtins incl. arrays & live `gfx_*` canvas), and a
 hardware-accelerated dirty-rect 64-bit `1024×768×32bpp` desktop with 4
 wallpaper themes and 10 built-in apps (`Terminal`, `OMG Edit`, `Files`,
 `SysMon`, `Paint`, `Snake`, `OMG Synth`, `OMG Calc`, `OMG 3D`, `OMG App
