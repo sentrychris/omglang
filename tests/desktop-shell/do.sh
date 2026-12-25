@@ -67,6 +67,19 @@ p = "paint"' ;;
     install)
         printf '[Desktop Entry]\nType=Application\nName=Settings\nExec=%s/settings %%f\n' "$BIN" > "$DIR/data/applications/settings.desktop"
         settings <<< 'pinned = ["settings"]' ;;
+    # what is in the pictures, when there are as many as that
+    shots)
+        until [ "$(ls "$DIR/home/Pictures" | grep -c 'png$')" -ge "$3" ]; do sleep 0.1; done
+        "$BIN/shots" "$DIR/home/Pictures" | LC_ALL=C sort > "$DIR/shots.new"
+        mv "$DIR/shots.new" "$DIR/shots-$3" ;;
+    viewer)
+        printf '#!/bin/sh\necho "$1" > "%s/which"\nexec "%s/other" Shown 300 200 886644 "%s/shown"\n' "$DIR" "$BIN" "$DIR" > "$DIR/viewer"
+        chmod +x "$DIR/viewer"
+        printf '[Desktop Entry]\nType=Application\nName=Pictures\nExec=%s/viewer %%F\n' "$DIR" > "$DIR/data/applications/pictures.desktop" ;;
+    nowhere)
+        mv "$DIR/home/Pictures" "$DIR/before"
+        : > "$DIR/home/Pictures"
+        echo yes > "$DIR/gone" ;;
     tone) echo $$ > "$DIR/tone.pid"; exec "$BIN/tone" 60 ;;
     quiet) kill "$(cat "$DIR/tone.pid")" ;;
     silence) kill "$(cat "$DIR/pulse.pid")" ;;

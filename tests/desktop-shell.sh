@@ -18,6 +18,7 @@
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
 #   trouble   a disk that fills up and a battery that runs down
+#   print     pictures of the screen and of a window with the key Print
 #
 # Linux only, like the server.
 
@@ -66,7 +67,7 @@ ds_run() {
     echo "ended with $?" >> "$at/log"
     [ -z "$sound" ] || kill "$sound" 2> /dev/null
     # the time is another one every time, and the shell can end after the server
-    sed -E -e '/^DISPLAY=/d; /the window server is gone$/d' -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/' "$at/log" > "$DS/$1.out"
+    sed -E -e '/^DISPLAY=/d; /the window server is gone$/d' -e "s|$at|DIR|g" -e 's/button "[0-9]{1,2}:[0-9]{2}( [AP]M)?"/button "TIME\1"/; s/Screenshot [-0-9]{10} [.0-9]{8}( \([0-9]\))?/Screenshot NOW/' "$at/log" > "$DS/$1.out"
 }
 
 # ds_check <script> <what it is about>
@@ -102,6 +103,7 @@ else
         ds_build many tests/desktop-shell/many.omg &
         ds_build soundd tools/desktop/sound/soundd.omg &
         ds_build tone tests/desktop-shell/tone.omg &
+        ds_build shots tests/desktop-shell/shots.omg &
         wait)"
 
     # one program under three names, since a window says whose it is
@@ -113,7 +115,7 @@ else
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
-    for name in launcher bar messages settings follow volume keyboards crash leave silent trouble; do ds_run $name & done
+    for name in launcher bar messages settings follow volume keyboards crash leave silent trouble print; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -128,5 +130,6 @@ else
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"
     ds_check trouble "a disk that is nearly full, and a battery that is nearly empty"
+    ds_check print "the key Print saves pictures of the screen and of a window"
     assert_eq "nothing is left behind" "" "$(find "$DS"/*/run -type s -o -name 'display-*')"
 fi

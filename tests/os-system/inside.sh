@@ -40,6 +40,10 @@ until grep -q written /home/ada/note.txt; do sleep 0.2; done
 say saved
 ps -e -o user=,comm= > /check/running
 ls -l /home /run/user /home/ada/note.txt > /check/owners
+until ls /home/ada/Pictures/*.png > /dev/null 2>&1; do sleep 0.2; done
+ls -l /home/ada/Pictures | sed 1d > /check/pictures
+cp /home/ada/Pictures/*.png /check/screen.png
+say pictured
 
 # In a terminal Ada becomes root, with her password, and stops a program there.
 OMG_LOGIN=/run/login/1000 /check/as 1000 1000 27,29 /bin/term &
