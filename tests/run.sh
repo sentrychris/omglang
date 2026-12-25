@@ -32,6 +32,7 @@ BESIDE=(
     repl
     syntax
     types
+    kinds
     regression
     cycles
     sound
