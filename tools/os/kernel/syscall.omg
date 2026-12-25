@@ -15,8 +15,21 @@
 # === Paths ==================================================================
 
 # Copy a path into the program's kernel buffer. Returns its address, or an
-# error. It means something in directory P_CWD.
+# error. It means something in directory P_CWD. The only links there are, some
+# in /proc, are followed.
 proc path_get(p, uva) {
+    alloc buf := path_copy(p, uva)
+    if buf < 0 {
+        return buf
+    }
+    alloc r := link_follow(p, buf, 1)
+    if r < 0 {
+        return r
+    }
+    return buf
+}
+
+proc path_copy(p, uva) {
     alloc buf := __peek64(p + P_BUF)
     alloc n := copy_cstr_from_user(__peek64(p + P_AS), buf, uva, PATH_MAX)
     if n < 0 {
@@ -88,9 +101,12 @@ proc sys_open(p, upath, flags) {
     if fd < 0 {
         return fd
     }
-    fs_enter()
-    alloc r := sys_open_locked(p, fd_ptr(p, fd), path, flags)
-    fs_leave()
+    alloc r := 0 - ENOENT
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        fs_enter()
+        r := sys_open_locked(p, fd_ptr(p, fd), path, flags)
+        fs_leave()
+    }
     if r == 0 - ENOENT {
         r := text_open(fd_ptr(p, fd), path, flags)
     }
@@ -332,6 +348,7 @@ proc sys_lseek(p, fd, off, whence) {
     }
     alloc kind := __peek64(d + FD_KIND)
     if kind == FD_DEVICE {
+        if __peek64(d + FD_FILE) == DEV_KMSG { return klog_seek(d, off, whence) }
         return 0                                # every place is the same
     }
     if fd_has_place(kind) == 0 and kind != FD_DIR and kind != FD_LIST {
@@ -343,7 +360,7 @@ proc sys_lseek(p, fd, off, whence) {
     } elif whence == 2 and kind == FD_DISK {
         base := __peek64(__peek64(d + FD_FILE) + OF_LEN)
     } elif whence == 2 and kind == FD_TEXT {
-        base := __peek64(__peek64(d + FD_FILE))
+        base := text_end(d)
     } elif whence == 2 and kind == FD_SCREEN {
         base := screen_size()
     } elif whence != 0 {
@@ -410,12 +427,15 @@ proc sys_stat(p, upath, ustat) {
     if dev != 0 {
         return stat_put(p, ustat, dev_mode(dev), 0, clock_unix(), dev)
     }
-    fs_enter()
-    alloc r := fs_find(__peek64(p + P_CWD), path)
-    if r >= 0 {
-        r := stat_entry(p, r, ustat)
+    alloc r := 0 - ENOENT
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        fs_enter()
+        r := fs_find(__peek64(p + P_CWD), path)
+        if r >= 0 {
+            r := stat_entry(p, r, ustat)
+        }
+        fs_leave()
     }
-    fs_leave()
     if r == 0 - ENOENT {
         r := text_stat(p, path, ustat)
     }
@@ -429,7 +449,7 @@ proc sys_fstat(p, fd, ustat) {
     }
     alloc kind := __peek64(d + FD_KIND)
     if kind == FD_TEXT {
-        return stat_put(p, ustat, S_IFREG_READ, __peek64(__peek64(d + FD_FILE)), clock_unix(), 0)
+        return stat_put(p, ustat, S_IFREG_READ, text_end(d), clock_unix(), 0)
     }
     if kind == FD_LIST {
         return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
@@ -467,6 +487,7 @@ alloc DIRENT_NAME      := 19
 alloc DIRENT_DEVICE    := 2
 alloc DIRENT_DIR       := 4
 alloc DIRENT_FILE      := 8
+alloc DIRENT_LINK      := 10
 alloc DIRENT_SOCKET    := 12
 
 # Give the program the entry in its page P_BUF, which has a name already.
@@ -661,20 +682,20 @@ proc sys_getcwd(p, ubuf, n) {
 }
 
 proc sys_readlink(p, upath, ubuf, n) {
-    alloc buf := __peek64(p + P_BUF)
-    if path_get(p, upath) < 0 {
-        return 0 - EFAULT
+    alloc buf := path_copy(p, upath)
+    if buf < 0 {
+        return buf
     }
-    if cstr_eq_omg(buf, "/proc/self/exe") == 0 {
-        # There are no symbolic links.
-        return 0 - EINVAL
+    alloc r := link_follow(p, buf, 0)
+    if r < 0 {
+        return r
     }
-    cstr_copy(buf, __peek64(p + P_PATH), PATH_MAX)
-    alloc len := cstr_len(buf)
-    if len > n {
-        len := n
+    alloc len := link_read(p, buf, buf + PATH_MAX)
+    if len < 0 {
+        return len
     }
-    if copy_to_user(__peek64(p + P_AS), ubuf, buf, len) == 0 {
+    len := min2(len, n)
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf + PATH_MAX, len) == 0 {
         return 0 - EFAULT
     }
     return len
@@ -946,6 +967,9 @@ proc poll_ready(p, fd) {
     }
     if kind == FD_EVENTS {
         return ev_has(__peek64(d + FD_FILE)) | POLL_OUT
+    }
+    if kind == FD_DEVICE and __peek64(d + FD_FILE) == DEV_KMSG and __peek64(d + FD_POS) >= klog_next {
+        return POLL_OUT
     }
     if kind == FD_CONSOLE and con_readable(p) == 0 {
         return POLL_OUT

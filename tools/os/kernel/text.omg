@@ -1,61 +1,179 @@
 # tools/os/kernel/text.omg
 #
 # Files that only exist when they are read (raw-mode x86-64). The kernel writes
-# their text when a program opens them. A file on the disk with the same name
-# goes first.
+# their text when a program reads from the start of one, so reading it again
+# from there gives what is true then. A file on the disk with the same name goes
+# first, except below /proc.
 #
 #   /etc/resolv.conf                       the DNS server that DHCP has named
+#   /proc/...                              the machine and its programs: procfs.omg
 #   /sys/class/graphics/fb0/virtual_size   the screen's width and height: 1024,768
 #   /sys/class/graphics/fb0/stride         bytes from one row to the next
 #   /sys/class/graphics/fb0/bits_per_pixel
 
-alloc FD_TEXT          := 5               # FD_FILE: a length, then the text
-alloc TEXT_MAX         := 120
+# === A Text That Grows ======================================================
 
-# Add a number to the text at `out`.
-proc text_dec(out, n) {
-    alloc digits := out + TEXT_MAX          # room behind it, see text_make
-    fmt_dec(digits, n)
-    return cstr_cat(out, digits, TEXT_MAX)
+# If memory runs out it stays as it is, and T_FAILED says so at the end.
+alloc T_LEN            := 0
+alloc T_ROOM           := 8
+alloc T_BYTES          := 16
+alloc T_FAILED         := 24
+alloc T_DIGITS         := 32              # a number on its way into the text
+alloc T_SIZE           := 64
+
+proc text_new(room) {
+    alloc t := kcalloc(T_SIZE)
+    if t == 0 {
+        return 0
+    }
+    __poke64(t + T_BYTES, kmalloc(room))
+    __poke64(t + T_ROOM, room)
+    if __peek64(t + T_BYTES) == 0 {
+        kfree(t)
+        return 0
+    }
+    return t
 }
 
-# The text of `path`, to be freed with kfree, or an error.
+proc text_free(t) {
+    if t != 0 {
+        kfree(__peek64(t + T_BYTES))
+    }
+    return kfree(t)
+}
+
+# Room for n more bytes. Returns where they go, or 0.
+proc text_room(t, n) {
+    alloc len := __peek64(t + T_LEN)
+    alloc room := __peek64(t + T_ROOM)
+    if len + n > room {
+        loop len + n > room { room := room * 2 }
+        alloc bigger := kmalloc(room)
+        if bigger == 0 {
+            __poke64(t + T_FAILED, 1)
+            return 0
+        }
+        __memcpy(bigger, __peek64(t + T_BYTES), len)
+        kfree(__peek64(t + T_BYTES))
+        __poke64(t + T_BYTES, bigger)
+        __poke64(t + T_ROOM, room)
+    }
+    return __peek64(t + T_BYTES) + len
+}
+
+proc text_bytes(t, from, n) {
+    alloc at := text_room(t, n)
+    if at != 0 {
+        __memcpy(at, from, n)
+        __poke64(t + T_LEN, __peek64(t + T_LEN) + n)
+    }
+    return 0
+}
+
+proc text_cstr(t, from) {
+    return text_bytes(t, from, cstr_len(from))
+}
+
+proc text_say(t, omg_s) {
+    return text_cstr(t, omg_cstr(omg_s))
+}
+
+proc text_char(t, ch) {
+    alloc at := text_room(t, 1)
+    if at != 0 {
+        __poke8(at, ch)
+        __poke64(t + T_LEN, __peek64(t + T_LEN) + 1)
+    }
+    return 0
+}
+
+proc text_dec(t, n) {
+    alloc len := fmt_dec(t + T_DIGITS, n)
+    return text_bytes(t, t + T_DIGITS, len)
+}
+
+# A number with `fill` in front of it, up to `width` characters.
+proc text_dec_wide(t, n, width, fill) {
+    alloc len := fmt_dec(t + T_DIGITS, n)
+    loop len < width {
+        text_char(t, fill)
+        width -= 1
+    }
+    return text_bytes(t, t + T_DIGITS, len)
+}
+
+# A space and a number.
+proc text_next(t, n) {
+    text_char(t, 32)
+    return text_dec(t, n)
+}
+
+# A number in 16 hexadecimal digits.
+proc text_hex64(t, n) {
+    alloc shift := 60
+    loop shift >= 0 {
+        text_char(t, klog_digit(__lsr(n, shift) & 15))
+        shift -= 4
+    }
+    return 0
+}
+
+# === The Files ==============================================================
+
+alloc FD_TEXT          := 5               # FD_FILE: an open text file
+alloc TF_PATH          := 0
+alloc TF_TEXT          := 8               # its text as last written, or 0
+alloc TF_SIZE          := 16
+
+# The text of `path`, to be freed with text_free, or an error.
 proc text_make(path) {
-    alloc t := kcalloc(8 + TEXT_MAX + 32)
+    alloc t := text_new(256)
     if t == 0 {
         return 0 - ENOMEM
     }
-    alloc out := t + 8
-    alloc found := 1
+    alloc r := text_write(t, path)
+    if r == 0 and __peek64(t + T_FAILED) != 0 {
+        r := 0 - ENOMEM
+    }
+    if r < 0 {
+        text_free(t)
+        return r
+    }
+    return t
+}
+
+proc text_write(t, path) {
+    if cstr_starts_omg(path, "/proc/") != 0 {
+        return procfs_write(t, path + 6)
+    }
     if cstr_eq_omg(path, "/etc/resolv.conf") != 0 {
         if net_dns != 0 {
-            cstr_copy_omg(out, "nameserver ", TEXT_MAX)
-            fmt_ip(out + 11, net_dns)
-            cstr_cat_omg(out, "\n", TEXT_MAX)
+            text_say(t, "nameserver ")
+            alloc at := text_room(t, 16)
+            if at != 0 {
+                fmt_ip(at, net_dns)
+                __poke64(t + T_LEN, __peek64(t + T_LEN) + cstr_len(at))
+            }
+            text_char(t, 10)
         }
-    } elif cstr_starts_omg(path, "/sys/class/graphics/fb0/") != 0 and bi_fb_addr != 0 {
-        alloc name := path + 24
-        if cstr_eq_omg(name, "virtual_size") != 0 {
-            text_dec(out, bi_fb_w)
-            cstr_cat_omg(out, ",", TEXT_MAX)
-            text_dec(out, bi_fb_h)
-        } elif cstr_eq_omg(name, "stride") != 0 {
-            text_dec(out, screen_row())
-        } elif cstr_eq_omg(name, "bits_per_pixel") != 0 {
-            text_dec(out, SCREEN_PIXEL * 8)
-        } else {
-            found := 0
-        }
-        cstr_cat_omg(out, "\n", TEXT_MAX)
-    } else {
-        found := 0
+        return 0
     }
-    if found == 0 {
-        kfree(t)
+    if cstr_starts_omg(path, "/sys/class/graphics/fb0/") == 0 or bi_fb_addr == 0 {
         return 0 - ENOENT
     }
-    __poke64(t, cstr_len(out))
-    return t
+    alloc name := path + 24
+    if cstr_eq_omg(name, "virtual_size") != 0 {
+        text_dec(t, bi_fb_w)
+        text_char(t, 44)
+        text_dec(t, bi_fb_h)
+    } elif cstr_eq_omg(name, "stride") != 0 {
+        text_dec(t, screen_row())
+    } elif cstr_eq_omg(name, "bits_per_pixel") != 0 {
+        text_dec(t, SCREEN_PIXEL * 8)
+    } else {
+        return 0 - ENOENT
+    }
+    return text_char(t, 10)
 }
 
 proc text_open(d, path, flags) {
@@ -63,13 +181,37 @@ proc text_open(d, path, flags) {
     if t < 0 {
         return t
     }
-    if (flags & O_ACCMODE) != O_RDONLY {
-        kfree(t)
-        return 0 - EACCES
+    alloc copy := kmalloc(cstr_len(path) + 1)
+    alloc f := kcalloc(TF_SIZE)
+    alloc r := 0
+    if copy == 0 or f == 0 { r := 0 - ENOMEM }
+    if (flags & O_ACCMODE) != O_RDONLY { r := 0 - EACCES }
+    if r < 0 {
+        kfree(copy)
+        kfree(f)
+        text_free(t)
+        return r
     }
-    __poke64(d + FD_FILE, t)
+    cstr_copy(copy, path, cstr_len(path) + 1)
+    __poke64(f + TF_PATH, copy)
+    __poke64(f + TF_TEXT, t)
+    __poke64(d + FD_FILE, f)
     __poke64(d + FD_KIND, FD_TEXT)
     return 0
+}
+
+proc text_close(f) {
+    text_free(__peek64(f + TF_TEXT))
+    kfree(__peek64(f + TF_PATH))
+    return kfree(f)
+}
+
+# As on Linux, nobody knows how long a file in /proc is before it is read.
+proc text_length(path, t) {
+    if cstr_starts_omg(path, "/proc/") != 0 {
+        return 0
+    }
+    return __peek64(t + T_LEN)
 }
 
 proc text_stat(p, path, ustat) {
@@ -77,19 +219,48 @@ proc text_stat(p, path, ustat) {
     if t < 0 {
         return t
     }
-    alloc r := stat_put(p, ustat, S_IFREG_READ, __peek64(t), clock_unix(), 0)
-    kfree(t)
-    return r
+    alloc len := text_length(path, t)
+    text_free(t)
+    return stat_put(p, ustat, S_IFREG_READ, len, clock_unix(), 0)
 }
 
+proc text_end(d) {
+    alloc f := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    alloc len := 0
+    if __peek64(f + TF_TEXT) != 0 {
+        len := text_length(__peek64(f + TF_PATH), __peek64(f + TF_TEXT))
+    }
+    hal_irq_restore(flags)
+    return len
+}
+
+# Two programs may share the open file. The one that reads takes the text out
+# meanwhile, and the other one writes one of its own.
 proc text_read(p, d, pos, ubuf, n) {
-    alloc t := __peek64(d + FD_FILE)
-    alloc part := min2(n, __peek64(t) - pos)
+    alloc f := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    alloc t := __peek64(f + TF_TEXT)
+    __poke64(f + TF_TEXT, 0)
+    hal_irq_restore(flags)
+    if pos == 0 or t == 0 {
+        text_free(t)
+        t := text_make(__peek64(f + TF_PATH))
+        if t < 0 {
+            if t == 0 - ENOENT { return 0 - ESRCH }     # the program has ended
+            return t
+        }
+    }
+    alloc part := min2(n, __peek64(t + T_LEN) - pos)
     if part <= 0 {
-        return 0
+        part := 0
+    } elif copy_to_user(__peek64(p + P_AS), ubuf, __peek64(t + T_BYTES) + pos, part) == 0 {
+        part := 0 - EFAULT
     }
-    if copy_to_user(__peek64(p + P_AS), ubuf, t + 8 + pos, part) == 0 {
-        return 0 - EFAULT
-    }
+    flags := hal_irq_save()
+    alloc other := __peek64(f + TF_TEXT)
+    __poke64(f + TF_TEXT, t)
+    hal_irq_restore(flags)
+    text_free(other)
     return part
 }

@@ -107,6 +107,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 2 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 64-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
+| [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
 | [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `fxrstor`, `rdrand`), assembled into one page at boot; the kernel's GDT and TSS; the `SYSCALL` entry point |
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (63 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
@@ -148,6 +149,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/screen.omg`](kernel/screen.omg) | The screen as a file, and who has it: the desktop or a program |
 | [`tools/os/kernel/events.omg`](kernel/events.omg) | The keyboard and the mouse as files |
 | [`tools/os/kernel/text.omg`](kernel/text.omg) | Files that the kernel writes when they are read, such as the size of the screen |
+| [`tools/os/kernel/procfs.omg`](kernel/procfs.omg) | The files in `/proc`, and the counting of processor time and load for them |
 | [`tools/os/kernel/listing.omg`](kernel/listing.omg) | The directories of all these files |
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
@@ -255,13 +257,21 @@ A program can take over the screen, which is how a window server can be an ordin
 - Who opens `/dev/fb0` for writing has the screen. The desktop then stops drawing and gets no more keys, until the last such file is closed; that also happens when the program ends or crashes. `Ctrl+Alt+Backspace` ends every program that has the screen.
 - `ioctl` and `mmap` do not work on these files.
 
+What the machine and its programs are doing is in files below `/proc`, in the format that Linux has for them, so that a program that shows it works on both:
+
+- `uptime`, `loadavg`, `stat` (processor time in hundredths of a second, switches between tasks, when the machine started), `meminfo`, `cpuinfo`, `version`, `mounts` and `net/dev`.
+- For the program with PID N, `N/stat`, `N/statm`, `N/status`, `N/cmdline` and `N/comm`, and the links `N/exe` and `N/cwd` to its file and its directory. `self` is a link to the directory of the program that asks. The tasks of the kernel are there too, without arguments and memory; the desktop is the exception, its PID is 0.
+- Reading such a file from its start again gives the present state. What the kernel does not count, such as page faults, is 0 where the format has a place for it, and otherwise the line is not there. Processor time is what a program was found doing at each of the 100 ticks in a second, so one that never works for long may show none.
+
+`/dev/kmsg` is the kernel's log: the lines that it writes to COM1, except what the terminal shows and what `/bin/init` prints. There is room for the newest 15 KiB. Each `read` gives one line in Linux's format, `6,17,1204000,-;the text`, and waits for the next one at the end. What a program writes there becomes a line of the log and appears on COM1.
+
 A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, and a program cannot `chdir` there.
 
 If the disk has a program `/bin/init`, the kernel starts it as `/bin/init --boot` when the desktop is up. It is there to start everything else. It has process number 1, which no other program ever gets, no input, and what it prints appears in the terminal and on COM1. As on Linux, no signal ends it, not even one from itself; it only gets those that it holds back to read them. The programs it starts are ordinary ones, and a program whose parent has ended has no parent (`getppid` gives 0): `/bin/init` does not get to see those. When it ends or crashes, all other programs are ended, and the desktop of the kernel, with its terminal, is what is left. The option `init=none` on the [kernel command line](#kernel-command-line) leaves it out.
 
 The kernel answers these Linux system calls, which are the ones the OMG runtime needs and what else belongs to them:
 
-- Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (`/proc/self/exe` only), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
+- Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (of the links in `/proc`; the filesystem has none), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
 - Programs: `fork`, `vfork` (the same as `fork`), `execve`, `exit`, `exit_group`, `wait4` (without the resources used), `getpid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `getuid` (always 0)
 - Signals: `kill`, `rt_sigaction` (the usual effect or none: there are no handlers), `rt_sigprocmask`, `rt_sigtimedwait`, `signalfd4` (which signal, not who sent it)
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
@@ -326,6 +336,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0002_9000` – `0x0002_940F` | ~1 KiB | 64-entry 64-bit IDT (`0x29000`) & IDTR (`0x29400`) |
 | `0x0002_A000` – `0x0002_AFFF` | 4 KiB | Hand-assembled privileged instructions (`cpu.omg`) |
 | `0x0002_B000` – `0x0002_BFFF` | 4 KiB | TSS |
+| `0x0002_C000` – `0x0002_FFFF` | 16 KiB | The kernel's log (`klog.omg`) |
 | `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
 | `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
 | `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
