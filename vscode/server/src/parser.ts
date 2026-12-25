@@ -73,7 +73,61 @@ export function parse(lex: LexResult): ParseResult {
     return { stmts: res.stmts, errors: res.errors };
 }
 
-function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; expr?: Expr; errors: SyntaxIssue[] } {
+/** Behind one of these a `(` calls something. Anywhere else it holds an expression. */
+const CALLED: Partial<Record<TokKind, true>> = {
+    ID: true, RPAREN: true, RBRACK: true, RBRACE: true, FUNC: true, STR: true, FSTR: true, SELF: true
+};
+
+/** What cannot stand directly between such parentheses: then the `)` has been forgotten. */
+const NOT_IN_PARENS: Partial<Record<TokKind, true>> = {
+    ALLOC: true, EMIT: true, LOOP: true, BREAK: true, CONTINUE: true, RETURN: true, IMPORT: true, FACTS: true,
+    IF: true, ELIF: true, ELSE: true, FOR: true, TRY: true, EXCEPT: true, FINALLY: true, MATCH: true, CASE: true,
+    CLASS: true, ASSIGN: true, PLUS_ASSIGN: true, MINUS_ASSIGN: true, STAR_ASSIGN: true, SLASH_ASSIGN: true,
+    DSLASH_ASSIGN: true, PERCENT_ASSIGN: true, AMP_ASSIGN: true, PIPE_ASSIGN: true, CARET_ASSIGN: true,
+    SHL_ASSIGN: true, SHR_ASSIGN: true
+};
+
+const OPENED_BY: Partial<Record<TokKind, TokKind>> = { RPAREN: 'LPAREN', RBRACK: 'LBRACK', RBRACE: 'LBRACE' };
+
+/**
+ * The tokens without the line ends inside of parentheses that hold an
+ * expression, as `join_lines` in src/compiler.omg does it. Where a `)` is
+ * missing they stay, so that the error is in the line where it belongs.
+ */
+function joinLines(toks: Token[]): Token[] {
+    const drop: number[] = [];
+    const open: { kind: TokKind; expression: boolean; from: number }[] = [];
+    let within = false;
+    let before: TokKind | undefined;
+    for (let i = 0; i < toks.length; i++) {
+        const k = toks[i].kind;
+        if (k === 'NL') {
+            if (within) drop.push(i);
+        } else if (k === 'LPAREN' || k === 'LBRACK' || k === 'LBRACE') {
+            within = k === 'LPAREN' && !(before && CALLED[before]);
+            open.push({ kind: k, expression: within, from: drop.length });
+        } else if (OPENED_BY[k]) {
+            for (let last = open.pop(); last; last = open.pop()) {
+                if (last.kind === OPENED_BY[k]) break;
+                if (last.expression) drop.length = last.from;
+            }
+            within = open.length > 0 && open[open.length - 1].expression;
+        } else if (within && NOT_IN_PARENS[k]) {
+            drop.length = open[open.length - 1].from;
+            open[open.length - 1].expression = false;
+            within = false;
+        }
+        before = k;
+    }
+    const never = open.find((o) => o.expression);
+    if (never) drop.length = never.from;
+    if (drop.length === 0) return toks;
+    const gone = new Set(drop);
+    return toks.filter((_, i) => !gone.has(i));
+}
+
+function runParser(all: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; expr?: Expr; errors: SyntaxIssue[] } {
+    const toks = joinLines(all);
     const errors: SyntaxIssue[] = [];
     // `{` that an error made us step over: their `}` will turn up later
     // and must not close a block they never opened.
@@ -89,6 +143,13 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
     function skipNewlines(i: number): number {
         while (kind(i) === 'NL') i++;
         return i;
+    }
+
+    /** The operand behind an operator, which may stand in the next line. A statement there is none. */
+    function skipToOperand(i: number): number {
+        const j = skipNewlines(i);
+        if (j !== i && (NOT_IN_PARENS[kind(j)] || kind(j) === 'RBRACE' || kind(j) === 'EOF')) return i;
+        return j;
     }
 
     function expect(k: TokKind, i: number): number {
@@ -224,7 +285,7 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
         for (;;) {
             const op = opOf(kind(j));
             if (!op) return [left, j];
-            const [right, k] = next(j + 1);
+            const [right, k] = next(skipToOperand(j + 1));
             left = { type: 'bin', op, left, right, start: left.start, end: right.end };
             j = k;
         }
@@ -251,27 +312,27 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
         for (;;) {
             const k = kind(j);
             if (k === 'IN') {
-                const [right, next] = parseRange(j + 1);
+                const [right, next] = parseRange(skipToOperand(j + 1));
                 left = { type: 'bin', op: 'in', left, right, start: left.start, end: right.end };
                 j = next;
             } else if (k === 'NOT' && kind(j + 1) === 'IN') {
-                const [right, next] = parseRange(j + 2);
+                const [right, next] = parseRange(skipToOperand(j + 2));
                 left = { type: 'bin', op: 'not_in', left, right, start: left.start, end: right.end };
                 j = next;
             } else if (k === 'IS') {
                 if (kind(j + 1) === 'NOT') {
-                    const [right, next] = parseRange(j + 2);
+                    const [right, next] = parseRange(skipToOperand(j + 2));
                     left = { type: 'bin', op: 'is_not', left, right, start: left.start, end: right.end };
                     j = next;
                 } else {
-                    const [right, next] = parseRange(j + 1);
+                    const [right, next] = parseRange(skipToOperand(j + 1));
                     left = { type: 'bin', op: 'is', left, right, start: left.start, end: right.end };
                     j = next;
                 }
             } else {
                 const op = CMP_OPS[k];
                 if (!op) return [left, j];
-                const [right, next] = parseRange(j + 1);
+                const [right, next] = parseRange(skipToOperand(j + 1));
                 left = { type: 'bin', op, left, right, start: left.start, end: right.end };
                 j = next;
             }
@@ -283,7 +344,7 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
         const k = kind(j);
         if (k === 'DOTDOT' || k === 'DOTDOTEQ') {
             const inclusive = k === 'DOTDOTEQ';
-            const [to, next] = parseBor(j + 1);
+            const [to, next] = parseBor(skipToOperand(j + 1));
             const nk = kind(next);
             if (nk === 'DOTDOT' || nk === 'DOTDOTEQ') {
                 fail('Range expressions cannot be chained', next, 'A range has one start and one end: `a..b` or `a..=b`.');
@@ -330,7 +391,7 @@ function runParser(toks: Token[], mode: 'program' | 'expr'): { stmts: Stmt[]; ex
     function parsePower(i: number): R<Expr> {
         const [left, j] = parsePostfix(i);
         if (kind(j) === 'STARSTAR') {
-            const [right, next] = parseUnary(j + 1);
+            const [right, next] = parseUnary(skipToOperand(j + 1));
             return [{ type: 'bin', op: 'pow', left, right, start: left.start, end: right.end }, next];
         }
         return [left, j];

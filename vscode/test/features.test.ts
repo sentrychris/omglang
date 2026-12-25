@@ -382,7 +382,16 @@ test('formatting: indentation and trailing spaces, nothing else', () => {
 test('formatting: leaves strings, block comments and hand-aligned lines alone', () => {
     const keep = ';;;omg\nalloc s := "two\n   lines  "\n/* a\n      b */\nalloc r := call(1,\n               2)\nalloc d := {a: 1,   # first\n                    # still about a\n            b: 2}\n';
     assert.equal(formatted(keep), keep);
+    const carried = ';;;omg\nalloc total := 1 +\n        2 +   # more\n        3\nif total > 1 and\n   total < 9 {\n    emit total\n}\n';
+    assert.equal(formatted(carried), carried, 'what carries on behind an operator');
     assert.equal(formatted(';;;omg\nemit "never closed\n  x\n'), ';;;omg\nemit "never closed\n  x\n', 'no guessing in a broken file');
+});
+
+test('an expression over several lines', () => {
+    const errors = (src: string): string[] => new FileAnalysis('file:///lines.omg', src).syntaxErrors.map((e) => e.line + ' ' + e.message);
+    assert.deepEqual(errors(';;;omg\nalloc a := 1 +\n    2\nalloc b := (a\n    + 2\n    |> hex)\nemit a not in\n    [b]\n'), []);
+    assert.equal(errors(';;;omg\nalloc a := 1 +\nemit a\n').length, 1);
+    assert.match(errors(';;;omg\nalloc a := (1\n + 2\nemit a\n')[0], /^2 Expected '\)'/, 'a forgotten parenthesis is reported in its line');
 });
 
 // ---- Wave 4 syntax & LSP features ------------------------------------------

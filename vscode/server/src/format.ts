@@ -4,7 +4,14 @@
 // lines aligned by hand under an open bracket.
 
 import { FileAnalysis } from './analysis';
-import { positionAt } from './lexer';
+import { positionAt, TokKind } from './lexer';
+
+/** An operator at the end of a line: its right side is in the next one. */
+const CARRIES_ON: Partial<Record<TokKind, true>> = {
+    AND: true, OR: true, IN: true, IS: true, NOT: true, QQ: true, PIPE_GT: true, DOTDOT: true, DOTDOTEQ: true,
+    EQ: true, NE: true, LT: true, GT: true, LE: true, GE: true, PIPE: true, CARET: true, AMP: true,
+    SHL: true, SHR: true, PLUS: true, MINUS: true, STAR: true, SLASH: true, DSLASH: true, PERCENT: true, STARSTAR: true
+};
 
 export interface LineEdit {
     line: number;
@@ -50,7 +57,8 @@ export function formatLines(
     //
     // A bracket with something after it on its line starts an aligned
     // run instead (`f(a,` with `b)` under the `a`): those lines were
-    // laid out by hand and keep the indent they have.
+    // laid out by hand and keep the indent they have. So does a line that
+    // carries on the expression of the line above, behind an operator.
     const indent = new Int32Array(lineCount).fill(-1);
     const aligned = new Uint8Array(lineCount);
     const stack: number[] = [];
@@ -61,6 +69,9 @@ export function formatLines(
         const lineEnd = l + 1 < lineCount ? lineStarts[l + 1] : text.length + 1;
         let level = stack.length > 0 ? stack[stack.length - 1] + 1 : 0;
         if (hanging.length > 0 && hanging[hanging.length - 1]) aligned[l] = 1;
+        let last = ti - 1;
+        while (last >= 0 && toks[last].kind === 'NL') last--;
+        if (last >= 0 && CARRIES_ON[toks[last].kind]) aligned[l] = 1;
         let leading = true;
         let j = ti;
         // Leading closers decide this line's own indent.

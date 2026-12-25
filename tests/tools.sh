@@ -35,6 +35,37 @@ if cmp -s "$dev_dir/fmt1.omg" "$dev_dir/fmt2.omg"; then
 else
     fail "omg-fmt formats syntax_ergonomics.omg idempotently"
 fi
+# What carries on behind an operator is indented, the same as by omg --fmt.
+cat > "$dev_dir/lines2.omg" <<'EOT'
+;;;omg
+proc f(a, b) {
+if a > 1 and
+# why
+b > 2 or # more
+
+"x and" == "x" {
+return a +
+b *
+(a -
+b)
+} elif a in
+[1,
+2] {
+return "a +"
+}
+alloc c := a ..=
+b
+return c
+}
+emit f(1, 2)
+EOT
+"$OMG_NATIVE" tools/dev/omg-fmt.omg "$dev_dir/lines2.omg" "$dev_dir/lines1.omg" >/dev/null 2>&1
+"$OMG_NATIVE" --fmt "$dev_dir/lines2.omg" >/dev/null 2>&1
+if cmp -s "$dev_dir/lines1.omg" "$dev_dir/lines2.omg"; then
+    pass "omg-fmt and omg --fmt indent long expressions alike"
+else
+    fail "omg-fmt and omg --fmt indent long expressions alike" "$(diff "$dev_dir/lines1.omg" "$dev_dir/lines2.omg" | head -20)"
+fi
 assert_exit_code "omg-fmt output passes --check" 0 "$OMG_NATIVE" --check "$dev_dir/fmt1.omg"
 
 # omg-bundle inlines a module using f-strings, dicts, and hex literals.

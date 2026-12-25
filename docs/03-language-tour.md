@@ -89,6 +89,24 @@ emit [1, 2, 3]      # [1, 2, 3]
 
 `emit` is a statement, not a function. It always takes one expression.
 
+## Long expressions
+
+An expression ends with its line. It goes on in the next one behind an
+operator, and anywhere between parentheses:
+
+```omg
+alloc total := price * count +
+    shipping
+if (total > 100
+    and country == "Iceland"
+    or not (paid_already
+        and total > 0)) {
+    emit "free delivery"
+}
+alloc text := ("one part "
+    + "and another")
+```
+
 ## Control flow
 
 ```omg

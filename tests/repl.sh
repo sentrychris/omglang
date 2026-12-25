@@ -110,6 +110,34 @@ assert_eq "multi-line dict literal" "Ada" \
 emit d.name
 quit')"
 
+# Behind an operator the rest is expected too. An empty line gives up.
+assert_eq "an operator at the end of a line" "3
+true" \
+    "$(run_repl 'emit 1 +
+2
+emit 1 == 1 and
+    2 == 2
+quit')"
+assert_contains "an empty line behind an operator" "SyntaxError: Unexpected token 'newline' on line 2" \
+    "$(run_repl 'emit 1 +
+
+emit 5
+quit')"
+assert_eq "an operator in front, in parentheses" "3" \
+    "$(run_repl 'emit (1
+    + 2)
+quit')"
+
+# Brackets and quotes in a comment open nothing.
+assert_eq "a comment opens nothing" "1
+2
+3" \
+    "$(run_repl 'emit 1 # (
+emit 2 # it'"'"'s {
+/* [
+*/ emit 3
+quit')"
+
 section "REPL: error recovery"
 
 # An undefined name triggers an error but the REPL keeps going.
