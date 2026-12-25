@@ -64,10 +64,10 @@ part_lang() {
     local src=benchmarks/micro.omg name note a b
     echo "## The language, on every back end"
     echo
-    "$OMG" --build "$src" "$WORK/x64" >/dev/null && best_of_three "$WORK/r.x64" "$WORK/x64"
+    "$OMG" --build "$src" "$WORK/x64" >/dev/null && best_of_three "$WORK/r.x64" "$WORK/x64" || STATUS=1
     "$WORK/x64" "$VM_DIV" > "$WORK/r.ref"
     if command -v cc >/dev/null 2>&1; then
-        "$OMG" --build "$src" "$WORK/c" --target c >/dev/null && best_of_three "$WORK/r.c" "$WORK/c"
+        "$OMG" --build "$src" "$WORK/c" --target c >/dev/null && best_of_three "$WORK/r.c" "$WORK/c" || STATUS=1
     fi
     "$OMG" "$src" "$VM_DIV" > "$WORK/r.vm"
     if command -v node >/dev/null 2>&1; then

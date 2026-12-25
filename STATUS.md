@@ -106,7 +106,7 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Thing | Level | Evidence |
 | ----- | ----: | -------- |
 | Tests | 4 | 17 suites, 873 checks, 236 s when run four at a time |
-| Continuous integration | 3 | Linux, Windows, macOS and bare systems. macOS had been failing on most commits since 2026-12-07 |
+| Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #138. Machines for macOS are scarce (T10) |
 | Bootstrap | 4 | `bin/omg` rebuilds itself to the same bytes; the frozen Rust seed was not tried in this audit |
 | Benchmarks | 2 | [`benchmarks/`](benchmarks/README.md), run by hand |
 | Fuzzing, sanitizers | 1 | Done once by hand for the audit (T2, T3) |
