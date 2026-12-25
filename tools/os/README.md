@@ -66,6 +66,17 @@ Add `-M q35` for a machine with a SATA disk instead of an IDE one. `run-qemu.sh`
 qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std -device sb16
 ```
 
+#### Network cards
+
+The kernel drives four Intel gigabit cards. Each is tested in QEMU on every pull request; none has been tried on a real machine yet.
+
+| Card | PCI id | Where it is found | QEMU option |
+| ---- | ------ | ----------------- | ----------- |
+| 82540EM | `8086:100E` | QEMU's default card, VirtualBox | `-nic user,model=e1000` |
+| 82545EM | `8086:100F` | VMware, VirtualBox | `-nic user,model=e1000-82545em` |
+| 82544GC | `8086:100C` | | `-nic user,model=e1000-82544gc` |
+| 82574L | `8086:10D3` | Real boards, QEMU's default on `-M q35` | `-nic user,model=e1000e` |
+
 ### 4. Boot on Real x86-64 Hardware
 
 `omgos.img` is a standard legacy-BIOS MBR raw disk image. On an x86-64 machine configured for Legacy BIOS / CSM boot with VESA VBE 32bpp graphics, PS/2 (or BIOS USB legacy emulation) input, write `omgos.img` directly to a spare disk or USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
@@ -94,6 +105,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses, switching a device on, DMA memory, and interrupt lines with several handlers |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
+| [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 64 send buffers |
+| [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
@@ -194,6 +207,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
 | `lsdisk` | List the disks: how each is connected, its model and size, and which one has the files |
+| `net` | Show the network card, its address, the link, and how much it has sent and received |
 | `e820` | Dump the BIOS INT 15h E820 physical memory map |
 | `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
 | `uptime` | Show formatted uptime (`h m s`), PIT ticks, and preemptive context switches |

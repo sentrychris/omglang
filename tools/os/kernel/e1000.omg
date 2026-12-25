@@ -1,0 +1,369 @@
+# tools/os/kernel/e1000.omg
+#
+# Driver for Intel's gigabit Ethernet controllers with the "legacy" descriptor
+# format. One driver covers the cards that QEMU, VirtualBox and VMware emulate
+# and the 82574L found on real boards:
+#
+#   8086:100E  82540EM   QEMU's pc board, VirtualBox
+#   8086:100F  82545EM   VMware, VirtualBox
+#   8086:100C  82544GC
+#   8086:10D3  82574L    QEMU's q35 board (e1000e)
+#
+# All four are tested in QEMU (tests/os-boot.sh). None has been tried on real
+# hardware yet. Register names follow Intel's "8254x Family Software
+# Developer's Manual" and the 82574L datasheet.
+#
+# The card reads frames to send from one ring of 16-byte descriptors and writes
+# frames it receives through another. Every descriptor keeps the same 2 KiB
+# buffer for good, so nothing is allocated once the card is running.
+
+# === Registers ==============================================================
+
+alloc E1K_CTRL          := 0x0000
+alloc E1K_STATUS        := 0x0008
+alloc E1K_MDIC          := 0x0020          # reads and writes the PHY's registers
+alloc E1K_ICR           := 0x00C0          # what interrupted; reading clears it
+alloc E1K_ITR           := 0x00C4
+alloc E1K_IMS           := 0x00D0          # switch interrupts on
+alloc E1K_IMC           := 0x00D8          # switch interrupts off
+alloc E1K_RCTL          := 0x0100
+alloc E1K_TCTL          := 0x0400
+alloc E1K_TIPG          := 0x0410
+alloc E1K_RDBAL         := 0x2800
+alloc E1K_RDBAH         := 0x2804
+alloc E1K_RDLEN         := 0x2808
+alloc E1K_RDH           := 0x2810
+alloc E1K_RDT           := 0x2818
+alloc E1K_RDTR          := 0x2820
+alloc E1K_TDBAL         := 0x3800
+alloc E1K_TDBAH         := 0x3804
+alloc E1K_TDLEN         := 0x3808
+alloc E1K_TDH           := 0x3810
+alloc E1K_TDT           := 0x3818
+alloc E1K_MTA           := 0x5200          # 128 words of multicast filter
+alloc E1K_RAL0          := 0x5400          # our address, loaded from the EEPROM
+alloc E1K_RAH0          := 0x5404
+
+alloc E1K_CTRL_ASDE     := 0x00000020      # take the speed from the PHY
+alloc E1K_CTRL_SLU      := 0x00000040      # link up
+alloc E1K_CTRL_RST      := 0x04000000
+alloc E1K_CTRL_CLEAR    := 0xC0001888      # LRST, ILOS, forced speed and duplex, VLANs, PHY reset
+alloc E1K_STATUS_LU     := 0x00000002
+alloc E1K_RAH_VALID     := 0x80000000
+
+alloc E1K_INT_LSC       := 0x04            # the link went up or down
+alloc E1K_INT_RXDMT0    := 0x10            # few free receive descriptors left
+alloc E1K_INT_RXO       := 0x40            # a frame was lost, none were left
+alloc E1K_INT_RXT0      := 0x80            # a frame arrived
+alloc E1K_INT_ALL       := 0xD4
+
+alloc E1K_RCTL_EN       := 0x00000002
+alloc E1K_RCTL_BAM      := 0x00008000      # accept broadcasts
+alloc E1K_RCTL_SECRC    := 0x04000000      # leave the checksum out
+alloc E1K_TCTL_EN       := 0x00000002
+alloc E1K_TCTL_PSP      := 0x00000008
+alloc E1K_TCTL_CT       := 0x000000F0      # 15 tries after a collision
+alloc E1K_TCTL_COLD     := 0x00040000
+
+alloc E1K_PHY_BMCR      := 0
+alloc E1K_BMCR_LOOPBACK := 0x4000
+
+# === Descriptors ============================================================
+
+alloc E1K_DESC_ADDR     := 0               # u64
+alloc E1K_DESC_LEN      := 8               # u16
+alloc E1K_TXD_CMD       := 11              # u8
+alloc E1K_DESC_STATUS   := 12              # u8, the same place in both rings
+alloc E1K_RXD_ERRORS    := 13              # u8
+
+alloc E1K_DD            := 0x01            # the card is done with it
+alloc E1K_RX_EOP        := 0x02            # the frame ends here
+alloc E1K_TX_CMD        := 0x0B            # last part, add the checksum, set DD
+
+alloc E1K_RX_COUNT      := 128             # both a multiple of 8
+alloc E1K_TX_COUNT      := 64
+alloc E1K_BUF           := 2048
+
+# === State ==================================================================
+
+alloc e1k_regs          := 0               # 0: no card
+alloc e1k_ent           := 0
+alloc e1k_rx_ring       := 0
+alloc e1k_rx_bufs       := 0
+alloc e1k_rx_next       := 0
+alloc e1k_tx_ring       := 0
+alloc e1k_tx_bufs       := 0
+alloc e1k_tx_next       := 0
+
+proc e1k_read(reg) {
+    return __peek32(e1k_regs + reg)
+}
+
+proc e1k_write(reg, val) {
+    __poke32(e1k_regs + reg, val)
+    return 0
+}
+
+proc e1k_model_omg(device) {
+    if device == 0x100E { return "Intel 82540EM" }
+    if device == 0x100F { return "Intel 82545EM" }
+    if device == 0x100C { return "Intel 82544GC" }
+    if device == 0x10D3 { return "Intel 82574L" }
+    return 0
+}
+
+# The first card this driver knows, or 0.
+proc e1k_find() {
+    alloc i := 0
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        if __peek16(ent + PCI_OFF_VENDOR) == 0x8086 {
+            if e1k_model_omg(__peek16(ent + PCI_OFF_DEVICE)) != 0 {
+                return ent
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc e1k_link_up() {
+    if e1k_regs == 0 {
+        return 0
+    }
+    return (e1k_read(E1K_STATUS) & E1K_STATUS_LU) != 0
+}
+
+# === Interrupt ==============================================================
+
+proc e1k_on_irq() {
+    if e1k_regs == 0 {
+        return 0
+    }
+    # Reading the register lets go of the interrupt line.
+    alloc cause := e1k_read(E1K_ICR) & E1K_INT_ALL
+    if cause == 0 {
+        return 0
+    }
+    net_on_irq()
+    return 1
+}
+
+# === Starting the Card ======================================================
+
+# Take the card from whatever state the firmware left it in to sending and
+# receiving. `mac` gets its 6-byte address. Needs the timer to be running.
+# Returns 1, or 0 with the card switched off.
+proc e1k_init(ent, mac) {
+    alloc regs := pci_bar(ent, 0)
+    if regs == 0 {
+        return 0
+    }
+    if e1k_rx_ring == 0 {
+        e1k_rx_ring := dma_alloc(E1K_RX_COUNT * 16)
+        e1k_rx_bufs := dma_alloc(E1K_RX_COUNT * E1K_BUF)
+        e1k_tx_ring := dma_alloc(E1K_TX_COUNT * 16)
+        e1k_tx_bufs := dma_alloc(E1K_TX_COUNT * E1K_BUF)
+    }
+    if e1k_rx_ring == 0 or e1k_rx_bufs == 0 or e1k_tx_ring == 0 or e1k_tx_bufs == 0 {
+        return 0
+    }
+    pci_enable(ent)
+    e1k_regs := regs
+    e1k_ent := ent
+
+    # Stop everything, let what is under way finish, then reset. The reset bit
+    # goes back to 0 by itself.
+    e1k_write(E1K_IMC, 0xFFFFFFFF)
+    e1k_write(E1K_RCTL, 0)
+    e1k_write(E1K_TCTL, E1K_TCTL_PSP)
+    sched_sleep(2)
+    e1k_write(E1K_CTRL, e1k_read(E1K_CTRL) | E1K_CTRL_RST)
+    sched_sleep(2)
+    alloc until := pit_ticks + 100
+    loop (e1k_read(E1K_CTRL) & E1K_CTRL_RST) != 0 {
+        if pit_ticks >= until {
+            e1k_regs := 0
+            return 0
+        }
+        sched_sleep(1)
+    }
+    e1k_write(E1K_IMC, 0xFFFFFFFF)
+    e1k_read(E1K_ICR)
+
+    # The reset loaded the card's address from its EEPROM.
+    alloc lo := e1k_read(E1K_RAL0)
+    alloc hi := e1k_read(E1K_RAH0)
+    if (hi & E1K_RAH_VALID) == 0 or (lo == 0 and (hi & 0xFFFF) == 0) or (lo & 1) != 0 {
+        e1k_regs := 0
+        return 0
+    }
+    __poke32(mac, lo)
+    __poke16(mac + 4, hi & 0xFFFF)
+
+    alloc ctrl := e1k_read(E1K_CTRL)
+    e1k_write(E1K_CTRL, (ctrl & (E1K_CTRL_CLEAR ^ 0xFFFFFFFF)) | E1K_CTRL_SLU | E1K_CTRL_ASDE)
+
+    alloc i := 0
+    loop i < 128 {
+        e1k_write(E1K_MTA + i * 4, 0)
+        i += 1
+    }
+
+    # Receive ring: the card owns the descriptors from RDH up to RDT, so all but
+    # one, or a full ring would look like an empty one.
+    __memset(e1k_rx_ring, 0, E1K_RX_COUNT * 16)
+    i := 0
+    loop i < E1K_RX_COUNT {
+        __poke64(e1k_rx_ring + i * 16 + E1K_DESC_ADDR, virt_to_phys(e1k_rx_bufs + i * E1K_BUF))
+        i += 1
+    }
+    e1k_rx_next := 0
+    alloc phys := virt_to_phys(e1k_rx_ring)
+    e1k_write(E1K_RDBAL, phys & 0xFFFFFFFF)
+    e1k_write(E1K_RDBAH, __lsr(phys, 32))
+    e1k_write(E1K_RDLEN, E1K_RX_COUNT * 16)
+    e1k_write(E1K_RDH, 0)
+    e1k_write(E1K_RDTR, 0)
+    e1k_write(E1K_ITR, 0)
+
+    # Send ring: a descriptor is free when the card has marked it done, so they
+    # all start that way.
+    __memset(e1k_tx_ring, 0, E1K_TX_COUNT * 16)
+    i := 0
+    loop i < E1K_TX_COUNT {
+        __poke64(e1k_tx_ring + i * 16 + E1K_DESC_ADDR, virt_to_phys(e1k_tx_bufs + i * E1K_BUF))
+        __poke8(e1k_tx_ring + i * 16 + E1K_DESC_STATUS, E1K_DD)
+        i += 1
+    }
+    e1k_tx_next := 0
+    phys := virt_to_phys(e1k_tx_ring)
+    e1k_write(E1K_TDBAL, phys & 0xFFFFFFFF)
+    e1k_write(E1K_TDBAH, __lsr(phys, 32))
+    e1k_write(E1K_TDLEN, E1K_TX_COUNT * 16)
+    e1k_write(E1K_TDH, 0)
+    e1k_write(E1K_TDT, 0)
+
+    if __peek16(ent + PCI_OFF_DEVICE) != 0x10D3 {
+        # The gaps between frames that the manual gives for copper. The 82574L
+        # has the right ones after a reset.
+        e1k_write(E1K_TIPG, 0x0060200A)
+    }
+    e1k_write(E1K_TCTL, E1K_TCTL_EN | E1K_TCTL_PSP | E1K_TCTL_CT | E1K_TCTL_COLD)
+    e1k_write(E1K_RCTL, E1K_RCTL_EN | E1K_RCTL_BAM | E1K_RCTL_SECRC)
+    e1k_write(E1K_RDT, E1K_RX_COUNT - 1)
+    return 1
+}
+
+# Ask for interrupts. Returns 0 when the card has no line of its own that the
+# kernel can use; frames then wait until somebody polls.
+proc e1k_irq_on() {
+    if irq_attach(__peek8(e1k_ent + PCI_OFF_IRQ), e1k_on_irq) == 0 {
+        return 0
+    }
+    e1k_write(E1K_IMS, E1K_INT_ALL)
+    return 1
+}
+
+# === Sending and Receiving ==================================================
+
+# Hand one frame to the card. It is copied, so the caller can reuse its memory
+# at once. Returns 0 when every buffer is still waiting to be sent.
+proc e1k_send(frame, len) {
+    if e1k_regs == 0 or len < 14 or len > 1514 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc cur := e1k_tx_next
+    alloc next := (cur + 1) & (E1K_TX_COUNT - 1)
+    alloc d := e1k_tx_ring + cur * 16
+    # One descriptor always stays unused: the tail catching up with the head
+    # would mean an empty ring to the card.
+    if (__peek8(d + E1K_DESC_STATUS) & __peek8(e1k_tx_ring + next * 16 + E1K_DESC_STATUS) & E1K_DD) == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    alloc buf := e1k_tx_bufs + cur * E1K_BUF
+    __memcpy(buf, frame, len)
+    if len < 60 {
+        # The shortest Ethernet frame, with zeros and not with old data.
+        __memset(buf + len, 0, 60 - len)
+        len := 60
+    }
+    __poke16(d + E1K_DESC_LEN, len)
+    __poke8(d + 10, 0)
+    __poke8(d + E1K_TXD_CMD, E1K_TX_CMD)
+    __poke32(d + E1K_DESC_STATUS, 0)
+    e1k_tx_next := next
+    e1k_write(E1K_TDT, next)
+    hal_irq_restore(flags)
+    return 1
+}
+
+# Give every frame that has arrived to `sink(frame, len)`, which must be done
+# with it when it returns. One caller at a time. Returns how many there were.
+proc e1k_poll(sink) {
+    if e1k_regs == 0 {
+        return 0
+    }
+    alloc seen := 0
+    alloc last := 0
+    loop seen < E1K_RX_COUNT {
+        alloc d := e1k_rx_ring + e1k_rx_next * 16
+        alloc st := __peek8(d + E1K_DESC_STATUS)
+        if (st & E1K_DD) == 0 {
+            break
+        }
+        alloc len := __peek16(d + E1K_DESC_LEN)
+        # Frames longer than a buffer are switched off, so one without its end
+        # is as broken as one with an error bit.
+        if (st & E1K_RX_EOP) != 0 and __peek8(d + E1K_RXD_ERRORS) == 0 and len >= 14 and len <= 1518 {
+            __icall2(sink, e1k_rx_bufs + e1k_rx_next * E1K_BUF, len)
+        } else {
+            net_rx_errors += 1
+        }
+        __poke8(d + E1K_DESC_STATUS, 0)
+        last := e1k_rx_next
+        e1k_rx_next := (e1k_rx_next + 1) & (E1K_RX_COUNT - 1)
+        seen += 1
+    }
+    if seen > 0 {
+        e1k_write(E1K_RDT, last)
+    }
+    return seen
+}
+
+# === Loopback, for the Self-Test ============================================
+
+proc e1k_phy_wait() {
+    alloc spins := 1_000_000
+    loop spins > 0 {
+        alloc v := e1k_read(E1K_MDIC)
+        if (v & 0x50000000) != 0 {              # ready, or error
+            return v
+        }
+        __pause()
+        spins -= 1
+    }
+    return 0x40000000
+}
+
+# Make the PHY send every frame back, or stop doing so. Returns 0 if it does not
+# answer.
+proc e1k_loopback(on) {
+    if e1k_regs == 0 {
+        return 0
+    }
+    alloc phy := (1 << 21) | (E1K_PHY_BMCR << 16)
+    e1k_write(E1K_MDIC, phy | (2 << 26))
+    alloc v := e1k_phy_wait()
+    if (v & 0x40000000) != 0 {
+        return 0
+    }
+    v := v & 0xFFFF & (E1K_BMCR_LOOPBACK ^ 0xFFFF)
+    if on != 0 {
+        v := v | E1K_BMCR_LOOPBACK
+    }
+    e1k_write(E1K_MDIC, phy | (1 << 26) | v)
+    return (e1k_phy_wait() & 0x40000000) == 0
+}
