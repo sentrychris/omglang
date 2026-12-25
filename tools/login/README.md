@@ -97,7 +97,8 @@ $P/bin/omg-login --root $P/root --same-user --bin $P/bin --display 9
 ## Limits
 
 - The disk is not encrypted.
-- People can be added and removed, but not renamed.
+- The name that somebody logs in with cannot be changed, only the one that
+  they are called by.
 - Nobody outside the project has reviewed any of this.
 
 Tests: `tests/run.sh login`, and a login on OMG OS itself in
