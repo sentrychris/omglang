@@ -99,7 +99,8 @@ English for the rest. The 40 that were used last are on top.
 
 What somebody has chosen comes first the next time. It is remembered in
 `~/.local/share/omg/typing`, in files that nobody else may read, and stays
-on the computer. The settings have a button to forget it.
+on the computer. The settings have a button to forget it. A private window of
+the browser writes nothing there (`notes` in `files.omg`).
 
 ## How often is it right?
 

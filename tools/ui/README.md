@@ -64,7 +64,7 @@ same as when the user chooses.
 
 | To read | |
 | --- | --- |
-| `Label(text)`, `paragraph(text)` | one line, or as many as it takes; `kind` is `"body"`, `"strong"`, `"small"`, `"title"`, `"heading"` or `"code"`; `set_text(s)` |
+| `Label(text)`, `paragraph(text)` | one line, or as many as it takes; `kind` is `"body"`, `"strong"`, `"small"`, `"title"`, `"heading"` or `"code"`; `set_text(s)`. With `as_is` it shows a name, which is not to be translated |
 | `Line()` | between things |
 | `Picture(image, name)` | what `tools/draw/image.omg` reads |
 | `Progress(name, at)` | `at` is 0 to 1, or -1 when nobody knows; `set_at(n)` |
@@ -208,12 +208,60 @@ mouse and the keys. Compare widgets by `id`, never with `==`, which
 would compare all that is in them. A class can hold the names `x`, `y`,
 `w` and `h` only for its place, which `put()` sets.
 
-`role`, `name`, `value()` and `states()` are what a screen reader would
-say, with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
-`win.outline()` gives them as text for the whole window. Nothing passes
-them on to a screen reader yet; the tests read them. For tests of whole
-machines [`outline.omg`](outline.omg) writes them to a file whenever they
-change.
+A widget that draws shades and lines of its own takes its colours from
+`ui.color` and draws lines around what is selected when `theme.now.strong`
+is true, because a shade alone says little there. `shade()` in `core.omg`
+does both.
+
+### For who does not see it
+
+`role`, `name`, `value()` and `states()` are what a screen reader says,
+with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
+`win.outline()` gives them as text for the whole window, which is what
+the tests read; for tests of whole machines
+[`outline.omg`](outline.omg) writes it to a file whenever it changes.
+Everything that can be used needs a `name`, also a button
+that shows nothing but an icon. For more there is:
+
+| | |
+| --- | --- |
+| `parts()` | the rows, items or pages in a widget, each with its `role`, `name`, `states` and `rect` |
+| `here()` | which of them the arrow keys have come to; found through the states unless the class says otherwise |
+| `reading()` | for a text: the line with the caret, where in it that is, and what is selected |
+| `spot()` | the rectangle that the magnifier follows |
+| `leads` | a list that the arrow keys go through while this widget has the keyboard, as below a field to search in; what is chosen there is said |
+| `quiet` | true for what changes by itself, like a clock: said only when somebody asks |
+| `role: "status"`, `role: "alert"` | a label that tells the user something: it is said when it changes, at the next pause or at once |
+| `news` | what of that is said by itself, if not all: `"Saved"`, but not the number of the line, which changes with every key. Of a list: what is said after its name and its row |
+| `role: "region"` | one of several pages that take turns in a window, as in the installer: its `name` and the texts on it are said when it is shown, like those of a dialog |
+
+[`access.omg`](access.omg) makes of these what the reader is told, and
+says how a program without the toolkit can tell the same.
+
+### From right to left
+
+In a language that is written from right to left
+([`tools/lang`](../lang/README.md)) the whole window is laid out in the
+mirror: the first of a row is on the right, a menu opens to the left, the
+arrow keys go where they point. A widget need not know. For it `x` grows
+in the direction of reading, and the window turns events and rectangles
+round where the screen is, and `canvas.omg` does so with what is painted.
+Letters and pictures are not turned, but icons that point somewhere are
+exchanged for the ones that point the other way.
+
+What does not follow the direction of reading says so:
+
+| | |
+| --- | --- |
+| `plain_keys` | true for a widget that wants the arrow keys as they are on the keyboard: a text, a terminal |
+| `from_left` | true for a `Grid` that is the same everywhere, like the keys of a calculator, and for a `Scroll` with code in it |
+| `canvas.mirror(false)` | in `paint()`, for a drawing that has a left and a right of its own; it returns what to set again afterwards |
+| `win.mirrored` | whether this window is in the mirror |
+
+Words take more room in other languages. A label that has to stay in one
+piece says so with `whole: true`, or it is cut off with … where there is too
+little room. The columns of a table are at least as wide as their titles, and
+`table.fit(k)` makes a column as wide as the longest text in it.
 
 ## Testing a program
 
