@@ -1,0 +1,55 @@
+<!-- Translated from English page c071639b. -->
+
+# Bir şey ters gittiğinde
+
+Neyi denemeli, nereye bakmalı.
+
+## Bir program yanıt vermiyor
+
+Beş saniye sonra penceresi solar ve bir ileti onu bitirip bitirmeyeceğinizi sorar. Çubuktaki düğmesinde, sağ düğmenin menüsünde “Programı
+sonlandır” vardır. [Sistem izleyicisi](../programs/monitor.md) size ait her şeyi bitirebilir, terminalde [kill](../commands/kill.md)
+de öyle. İçinde kaydedilmemiş olan kaybolur; metin düzenleyici metninizi yine de saklar.
+
+## Masaüstü yanıt vermiyor
+
+`Ctrl+Alt+Backspace` onu ve içindeki bütün programları bitirir, oturum açma ekranını getirir.
+
+## Disk dolu
+
+Çöp kutusunu boşaltın ve [Disk alanı](../programs/space.md) ile neyin büyük olduğuna bakın. Hiç yer olmadıkça programlar kaydedemez.
+
+## Ağ yok
+
+Ayarların “Ağ” sayfası bilgisayarın ne bildiğini söyler. Terminalde:
+
+    cat /proc/net/status
+
+- `card none`: ağ kartı yok ya da OMG OS’nin tanımadığı bir kart.
+- `link down`: kabloya bakın.
+- `state asking`: yönlendirici henüz bir adres vermedi. Açık mı?
+- `state taken`: elle yazılan adres başka bir bilgisayarda.
+- Bir sayfa adıyla açılmıyor ama başkaları açılıyor: olmayan sunucudur, ağınız değil.
+- Başkaları buradaki bir programa ulaşamıyor: ona bir kural gerekir, bakınız: [Ağ](network.md).
+
+## Ses yok
+
+Sessize mi alınmış? Çubukta hoparlörlü bir işaret, içinde de her program için bir kaydırıcı vardır. İşaret yoksa ses kartı bulunamamıştır ya da
+hizmet bitmiştir: `service log sound` nedenini söyler, `admin service restart sound` onu yeniden başlatır.
+
+## Yanlış harfler
+
+Ayarların “Klavye” sayfasında klavyenizi seçin. İki alfabeli klavyelerde çubuktaki işaret hangisinin açık olduğunu söyler.
+
+## Bir komut “Permission denied” diyor
+
+Dosya başkasınındır. `ls -l` kimin olduğunu söyler. Sistemin kendi dosyaları için [admin](../commands/admin.md) vardır.
+
+## Birisi bakmalı
+
+Sistemi bilen birine en çok şeyi bunlar söyler:
+
+    uname -a
+    dmesg > kernel.txt
+    service > services.txt
+
+Dosya olarak gönderilebilirler. Önce okuyun: içlerinde dosyalarınızın ve programlarınızın adları olabilir.

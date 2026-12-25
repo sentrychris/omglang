@@ -1,0 +1,58 @@
+<!-- Translated from English page c071639b. -->
+
+# Quando qualcosa non va
+
+Che cosa provare, e dove guardare.
+
+## Un programma non risponde
+
+Dopo cinque secondi la sua finestra diventa pallida, e un messaggio chiede se terminarlo. Il suo pulsante nella barra ha «Termina
+il programma» nel menu del pulsante destro. Il [monitor di sistema](../programs/monitor.md) può terminare tutto ciò che è suo, e
+così [kill](../commands/kill.md) nel terminale. Ciò che non vi era salvato è perso; l’editor di testo conserva comunque il suo
+testo.
+
+## La scrivania non risponde
+
+`Ctrl+Alt+Backspace` la termina con tutti i suoi programmi, e porta alla schermata di accesso.
+
+## Il disco è pieno
+
+Svuoti il cestino, e guardi con [Spazio su disco](../programs/space.md) che cosa è grande. Finché non ci sta più nulla, i programmi
+non possono salvare.
+
+## Niente rete
+
+La pagina «Rete» delle impostazioni dice ciò che il computer sa. Nel terminale:
+
+    cat /proc/net/status
+
+- `card none`: non c’è una scheda di rete, o è una che OMG OS non conosce.
+- `link down`: guardi il cavo.
+- `state asking`: il router non ha ancora dato un indirizzo. È acceso?
+- `state taken`: un altro computer ha l’indirizzo digitato a mano.
+- Una pagina non si apre con il suo nome, ma altre sì: manca il server, non la sua rete.
+- Altri non raggiungono un programma di qui: gli serve una regola, veda [La rete](network.md).
+
+## Nessun suono
+
+È silenziato? La barra ha un segno con un altoparlante, e al suo interno un cursore per ogni programma. Se il segno non c’è, non è stata
+trovata una scheda audio, o il servizio è terminato: `service log sound` dice perché, e `admin service restart sound` lo riavvia.
+
+## Lettere sbagliate
+
+Scelga la sua tastiera alla pagina «Tastiera» delle impostazioni. Sulle tastiere con due alfabeti il segno nella barra dice quale è
+attivo.
+
+## Un comando dice «Permission denied»
+
+Il file è di qualcun altro. `ls -l` dice di chi. Per i file del sistema stesso c’è [admin](../commands/admin.md).
+
+## Qualcuno dovrebbe guardarci
+
+Questo dice di più a chi conosce il sistema:
+
+    uname -a
+    dmesg > kernel.txt
+    service > services.txt
+
+Si possono inviare come file. Li legga prima: possono contenere i nomi dei suoi file e programmi.

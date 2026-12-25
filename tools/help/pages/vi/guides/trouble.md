@@ -1,0 +1,55 @@
+<!-- Translated from English page c071639b. -->
+
+# Khi có gì đó không ổn
+
+Nên thử gì, và xem ở đâu.
+
+## Một chương trình không trả lời
+
+Sau năm giây, cửa sổ của nó nhạt đi, và một thông báo hỏi có kết thúc nó không. Nút của nó trên thanh có “Kết thúc chương trình” trong menu của nút
+phải. [Giám sát hệ thống](../programs/monitor.md) có thể kết thúc mọi thứ của bạn, và [kill](../commands/kill.md) trong cửa sổ dòng lệnh cũng vậy.
+Những gì chưa lưu trong đó sẽ mất; nhưng trình soạn thảo văn bản vẫn giữ văn bản của bạn.
+
+## Màn hình nền không trả lời
+
+`Ctrl+Alt+Backspace` kết thúc nó cùng mọi chương trình trong đó, và đưa về màn hình đăng nhập.
+
+## Đĩa đã đầy
+
+Dọn sạch thùng rác, và xem bằng [Dung lượng đĩa](../programs/space.md) cái gì lớn. Khi không còn chỗ trống, các chương trình không lưu được.
+
+## Không có mạng
+
+Trang “Mạng” trong cài đặt nói những gì máy tính biết. Trong cửa sổ dòng lệnh:
+
+    cat /proc/net/status
+
+- `card none`: không có cạc mạng, hoặc OMG OS không biết cạc đó.
+- `link down`: hãy xem lại dây cáp.
+- `state asking`: bộ định tuyến chưa cấp địa chỉ. Nó có đang bật không?
+- `state taken`: một máy tính khác đang có địa chỉ được gõ bằng tay.
+- Một trang không mở được bằng tên, nhưng các trang khác thì được: do máy chủ, không phải do mạng của bạn.
+- Người khác không đến được một chương trình ở đây: nó cần một quy tắc, xem [Mạng](network.md).
+
+## Không có âm thanh
+
+Có phải đang tắt tiếng không? Trên thanh có ký hiệu hình loa, trong đó có thanh trượt cho từng chương trình. Nếu không có ký hiệu, thì không tìm thấy cạc
+âm thanh, hoặc dịch vụ đã kết thúc: `service log sound` nói vì sao, và `admin service restart sound` khởi động lại dịch vụ.
+
+## Chữ sai
+
+Chọn bàn phím của bạn trên trang “Bàn phím” trong cài đặt. Với bàn phím có hai bảng chữ cái, ký hiệu trên thanh cho biết bảng nào đang bật.
+
+## Một lệnh nói “Permission denied”
+
+Tệp đó là của người khác. `ls -l` cho biết của ai. Với các tệp của chính hệ thống thì có [admin](../commands/admin.md).
+
+## Cần có người xem giúp
+
+Những thứ này nói lên nhiều nhất với người hiểu hệ thống:
+
+    uname -a
+    dmesg > kernel.txt
+    service > services.txt
+
+Có thể gửi chúng dưới dạng tệp. Hãy đọc trước: trong đó có thể có tên các tệp và chương trình của bạn.
