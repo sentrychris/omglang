@@ -4,7 +4,7 @@ A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with
 
 Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 10 starter OMG scripts and docs, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
-Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE or SATA (AHCI) disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
+Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE, SATA (AHCI) or NVMe disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
 ---
 
@@ -60,7 +60,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `
 ./tools/os/run-qemu.sh omgos.img
 ```
 
-Add `-M q35` for a machine with a SATA disk instead of an IDE one. `run-qemu.sh` enables hardware **Sound Blaster 16** audio (`-device sb16`) out of the box and forwards any extra arguments directly to `qemu-system-x86_64` (for example `./tools/os/run-qemu.sh omgos.img -enable-kvm` on Linux). Or invoke QEMU directly:
+Add `-M q35` for a machine with a SATA disk instead of an IDE one. For an NVMe disk, call QEMU directly with `-drive if=none,id=os,format=raw,file=omgos.img -device nvme,serial=1,drive=os`. `run-qemu.sh` enables hardware **Sound Blaster 16** audio (`-device sb16`) out of the box and forwards any extra arguments directly to `qemu-system-x86_64` (for example `./tools/os/run-qemu.sh omgos.img -enable-kvm` on Linux). Or invoke QEMU directly:
 
 ```sh
 qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std -device sb16
@@ -70,7 +70,7 @@ qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga s
 
 `omgos.img` is a standard legacy-BIOS MBR raw disk image. On an x86-64 machine configured for Legacy BIOS / CSM boot with VESA VBE 32bpp graphics, PS/2 (or BIOS USB legacy emulation) input, write `omgos.img` directly to a spare disk or USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
 
-Files are kept on the disk that holds the image, if that is an IDE disk or a SATA disk whose controller is in AHCI or IDE mode. There is no driver for USB sticks, NVMe or RAID mode yet: the system starts from them but shows no files and saves none. `lsdisk` in the terminal says what was found. Other disks are only read, one sector each, to see whether they hold OMGFS. The SATA driver has so far run in QEMU only.
+Files are kept on the disk that holds the image, if that is an IDE disk, a SATA disk whose controller is in AHCI or IDE mode, or an NVMe disk with 512-byte sectors, which nearly all have as delivered. There is no driver for USB sticks or RAID mode yet: the system starts from them but shows no files and saves none. `lsdisk` in the terminal says what was found. Other disks are only read, one sector each, to see whether they hold OMGFS. `reboot` and `shutdown` let the disks finish first. The SATA and NVMe drivers have so far run in QEMU only.
 
 ---
 
@@ -91,8 +91,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and the **OMGFS v1** persistent filesystem (read/write/delete/copy/rename) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
-| [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses, switching a device on, DMA memory, and interrupt lines with several handlers |
+| [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses (also above 4 GiB), switching a device on, DMA memory, and interrupt lines with several handlers |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
+| [`tools/os/kernel/nvme.omg`](kernel/nvme.omg) | NVMe disks: every namespace of every controller that has 512-byte sectors, one pair of queues, retries, a restart when a controller stops answering, and the notice it wants before the power goes |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
@@ -358,7 +359,7 @@ Boot it for real in QEMU with no window (~30 seconds; needs `qemu-system-x86_64`
 tests/run.sh os-boot
 ```
 
-It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
+It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
 
 ### Boot Self-Test
 
