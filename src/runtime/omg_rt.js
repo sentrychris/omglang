@@ -917,7 +917,7 @@ function _omg_index_others(base, idx) {
         return omg_dict_get(base, key);
     }
     // Same wording as the Rust VM.
-    omg_panic('TypeError', omg_to_string(base) + ' is not indexable');
+    omg_panic('TypeError', (base === null ? 'none' : omg_to_string(base)) + ' is not indexable');
 }
 
 function omg_index_set(base, idx, val) {

@@ -3536,6 +3536,7 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
     {
         /* Same wording as the Rust VM ("<value> is not indexable"). */
         char vbuf[64];
+        if (base.tag == OMG_NONE) omg_panic("TypeError", "none is not indexable");
         omg_panicf("TypeError", "%s is not indexable", omg_value_to_cstr(base, vbuf, sizeof(vbuf)));
     }
     return omg_none(); /* unreachable */
