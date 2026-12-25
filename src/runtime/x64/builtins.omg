@@ -1323,6 +1323,7 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc io := rt_alloc(IO_SIZE * 3)
     alloc dir := 0
     alloc env := 0
+    alloc group := 0
     alloc i := 0
     loop i < 3 {
         __poke64(io + i * IO_SIZE, IO_SHARE)
@@ -1359,6 +1360,11 @@ proc bi_process_start(lt, l, ot, opts) {
                 rt_env_check(v)
                 env := v
             }
+        } elif rt_str_eq(key, "group") {
+            if t != T_BOOL and t != T_NONE {
+                return rt_type_error("process_start: group is a bool or none")
+            }
+            group := t == T_BOOL and v != 0
         } else {
             return rt_throw2("ValueError", "process_start: there is no option ", T_STR, key)
         }
@@ -1377,7 +1383,7 @@ proc bi_process_start(lt, l, ot, opts) {
     }
     rt_out_flush()
     rt_start_stage := 0
-    alloc p := os_process_start(l, argv, io, dir, env)
+    alloc p := os_process_start(l, argv, io, dir, env, group)
     if p < 0 {
         alloc what := "process_start: cannot start"
         alloc name := __peek64(__peek64(l + L_ITEMS))
@@ -1530,6 +1536,8 @@ proc rt_resolve(path) {
 # system's descriptor + 1 (0 when free) and whether it is binary.
 alloc rt_files := 0
 alloc FILES_MAX := 256
+alloc FILE_BINARY := 1          # bytes, not text
+alloc FILE_OWN := 2             # a stream of the program itself
 
 proc rt_file_entry(t, h, what) {
     if t != T_INT {
@@ -1569,7 +1577,15 @@ proc bi_file_open(pt, path, mt, mode) {
         return rt_value_error("too many open files")
     }
     alloc full := rt_resolve(path)
-    alloc fd := os_open(full, kind)
+    alloc own := rt_own_stream(full)
+    alloc fd := 0
+    if own >= 0 {
+        rt_out_flush()
+        fd := os_own_stream(own, kind)
+        binary := binary | FILE_OWN
+    } else {
+        fd := os_open(full, kind)
+    }
     if fd < 0 {
         return rt_os_error("cannot open", full, 0 - fd)
     }
@@ -1578,6 +1594,17 @@ proc bi_file_open(pt, path, mt, mode) {
     __poke64(rt_files + h * 16 + 8, binary)
     rt_tag := T_INT
     return h + 1
+}
+
+# Which of the program's own streams a path means, 0 to 2, or -1. These
+# three names are the same on every system. The system is not asked for
+# them: Windows has no such files, and Linux would open the file behind
+# the stream once more, from its start, and could not open a socket.
+proc rt_own_stream(path) {
+    if rt_str_eq(path, "/dev/stdin") { return 0 }
+    if rt_str_eq(path, "/dev/stdout") { return 1 }
+    if rt_str_eq(path, "/dev/stderr") { return 2 }
+    return -1
 }
 
 # Everything from descriptor fd up to the end, in a new byte buffer.
@@ -1597,7 +1624,7 @@ proc rt_read_all(fd) {
 proc bi_file_read_1(t, h) {
     alloc e := rt_file_entry(t, h, "file_read()")
     alloc b := rt_read_all(__peek64(e) - 1)
-    if __peek64(e + 8) {
+    if __peek64(e + 8) & FILE_BINARY {
         rt_tag := T_BYTES
         return rt_buf_to_bytes(b)
     }
@@ -1631,7 +1658,7 @@ proc bi_file_read_2(t, h, mt, max) {
         __poke64(b + 8, __peek64(b + 8) + got)
         left := left - got
     }
-    if __peek64(e + 8) {
+    if __peek64(e + 8) & FILE_BINARY {
         rt_tag := T_BYTES
         return rt_buf_to_bytes(b)
     }
@@ -1666,11 +1693,64 @@ proc bi_file_mtime(t, path) {
     return rt_file_stat(t, path, 1, "file_mtime()")
 }
 
+alloc INFO_FILE := 1
+alloc INFO_DIR := 2
+alloc INFO_LINK := 3
+alloc INFO_OTHER := 4
+
+# file_info(path) tells what is at a path, and file_info(path, true)
+# what a link there leads to: a dict, or none when there is nothing.
+proc rt_file_info(t, path, follow) {
+    if t != T_STR {
+        return rt_type_error("file_info() expects (path: str, follow: bool)")
+    }
+    alloc full := rt_resolve(path)
+    alloc cell := rt_alloc(32)
+    alloc r := os_info(full, follow, cell)
+    if r < 0 {
+        rt_free(cell, 32)
+        if os_not_there(r) {
+            rt_drop(T_STR, full)
+            rt_tag := T_NONE
+            return 0
+        }
+        return rt_os_error("cannot stat", full, 0 - r)
+    }
+    rt_drop(T_STR, full)
+    alloc kind := __peek64(cell)
+    alloc name := "other"
+    if kind == INFO_FILE { name := "file" }
+    if kind == INFO_DIR { name := "dir" }
+    if kind == INFO_LINK { name := "link" }
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "kind", T_STR, name)
+    rt_dict_put(d, "size", T_INT, __peek64(cell + 8))
+    rt_dict_put(d, "mtime", T_INT, __peek64(cell + 16))
+    rt_dict_put(d, "mode", T_INT, __peek64(cell + 24))
+    rt_free(cell, 32)
+    rt_tag := T_DICT
+    return d
+}
+
+proc bi_file_info_1(t, path) {
+    return rt_file_info(t, path, 0)
+}
+
+proc bi_file_info_2(t, path, ft, follow) {
+    if ft != T_BOOL {
+        return rt_type_error("file_info() expects (path: str, follow: bool)")
+    }
+    return rt_file_info(t, path, follow)
+}
+
 proc bi_file_write(t, h, dt, data) {
     alloc e := rt_file_entry(t, h, "file_write()")
     alloc fd := __peek64(e) - 1
+    if __peek64(e + 8) & FILE_OWN {
+        rt_out_flush()             # what `emit` wrote before comes first
+    }
     rt_tag := T_INT
-    if __peek64(e + 8) {
+    if __peek64(e + 8) & FILE_BINARY {
         if dt == T_BYTES {
             alloc n := __peek64(data + L_LEN)
             alloc r := os_write_all(fd, __peek64(data + L_ITEMS), n)
@@ -1875,15 +1955,30 @@ proc rt_has_nul(s) {
     return 0
 }
 
+# file_remove(path) takes away a file or a link, whatever that leads to,
+# and remove_dir(path) a directory with nothing in it.
 proc bi_file_remove(t, path) {
+    return rt_remove(t, path, 0, "file_remove()")
+}
+
+proc bi_remove_dir(t, path) {
+    return rt_remove(t, path, 1, "remove_dir()")
+}
+
+proc rt_remove(t, path, dir, what) {
     if t != T_STR {
-        return rt_type_error("file_remove() expects a path")
+        return rt_throw("TypeError", rt_str_concat(what, " expects a path"))
     }
     if __peek64(path + S_BYTES) == 0 or rt_has_nul(path) {
-        return rt_value_error("file_remove(): invalid path")
+        return rt_throw("ValueError", rt_str_concat(what, ": invalid path"))
     }
     alloc full := rt_resolve(path)
-    alloc r := os_unlink(full)
+    alloc r := 0
+    if dir {
+        r := os_rmdir(full)
+    } else {
+        r := os_unlink(full)
+    }
     if r < 0 {
         return rt_os_error("cannot remove", full, 0 - r)
     }
@@ -2160,6 +2255,9 @@ proc rt_stream_find(h) {
         return -1
     }
     rt_stream_kind := H_FILE
+    if __peek64(rt_files + (h - 1) * 16 + 8) & FILE_OWN {
+        rt_out_flush()             # what `emit` wrote before comes first
+    }
     return __peek64(rt_files + (h - 1) * 16) - 1
 }
 
@@ -4180,6 +4278,8 @@ proc rt_bi_init() {
     rt_bi_add("file_read", bi_file_read_2, 2)
     rt_bi_add("file_size", bi_file_size, 1)
     rt_bi_add("file_mtime", bi_file_mtime, 1)
+    rt_bi_add("file_info", bi_file_info_1, 1)
+    rt_bi_add("file_info", bi_file_info_2, 2)
     rt_bi_add("file_write", bi_file_write, 2)
     rt_bi_add("file_close", bi_file_close, 1)
     rt_bi_add("file_seek", bi_file_seek, 2)
@@ -4191,6 +4291,7 @@ proc rt_bi_init() {
     rt_bi_add("make_dir", bi_make_dir, 1)
     rt_bi_add("chmod", bi_chmod, 2)
     rt_bi_add("file_remove", bi_file_remove, 1)
+    rt_bi_add("remove_dir", bi_remove_dir, 1)
     rt_bi_add("file_rename", bi_file_rename, 2)
     rt_bi_add("stdin_readline", bi_stdin_readline, 0)
     rt_bi_add("stdin_read", bi_stdin_read, 0)

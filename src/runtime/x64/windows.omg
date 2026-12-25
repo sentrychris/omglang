@@ -404,6 +404,16 @@ proc os_open(path, kind) {
     return h
 }
 
+# Another handle for one of the first three streams, or minus the error
+# code. A stream that goes the other way than `kind` fails when used.
+proc os_own_stream(which, kind) {
+    alloc h := os_dup(os_handle(which))
+    if h < 0 {
+        return h
+    }
+    return os_inherit(h, 0)
+}
+
 proc os_close(fd) {
     __wincall1(__import("kernel32.dll!CloseHandle"), fd)
     return 0
@@ -479,6 +489,75 @@ proc os_stat(path, out) {
     return r
 }
 
+# What is at a path: its kind, its size, the time of the last write and
+# its permissions into the four words at `out`. Returns 0, or minus the
+# error code. The one permission of this sort that Windows keeps is the
+# one to write; the others are always there.
+proc os_info(path, follow, out) {
+    alloc w := os_wide(path + S_DATA)
+    alloc data := os_tmp(592)              # a WIN32_FIND_DATAW is the largest
+    alloc r := 0
+    alloc size := 28
+    if os_u32(__wincall3(__import("kernel32.dll!GetFileAttributesExW"), w, 0, data)) == 0 {
+        r := 0 - os_last_error()
+    }
+    alloc attrs := os_u32(__peek32(data))
+    alloc link := 0
+    if r == 0 and attrs & 1024 {           # FILE_ATTRIBUTE_REPARSE_POINT
+        if follow {
+            # Only the attributes (access 0), and FILE_FLAG_BACKUP_SEMANTICS
+            # for directories.
+            alloc h := __wincall7(__import("kernel32.dll!CreateFileW"), w, 0, 7, 0, 3, 33554432, 0)
+            if h == -1 or h == 0 {
+                r := 0 - os_last_error()
+            } else {
+                if os_u32(__wincall2(__import("kernel32.dll!GetFileInformationByHandle"), h, data)) == 0 {
+                    r := 0 - os_last_error()
+                }
+                os_close(h)
+                size := 32
+                attrs := os_u32(__peek32(data))
+            }
+        } else {
+            # A link or a directory mounted here is one; a file that is
+            # kept elsewhere until it is needed is not.
+            alloc f := __wincall2(__import("kernel32.dll!FindFirstFileW"), w, data)
+            if f != -1 {
+                __wincall1(__import("kernel32.dll!FindClose"), f)
+                alloc tag := os_u32(__peek32(data + 36))
+                link := tag == 2684354572 or tag == 2684354563
+            }
+        }
+    }
+    if r == 0 {
+        alloc kind := INFO_FILE
+        alloc mode := 438                  # rw-rw-rw-
+        if attrs & 16 {                    # FILE_ATTRIBUTE_DIRECTORY
+            kind := INFO_DIR
+            mode := 511
+        }
+        if attrs & 1 {                     # FILE_ATTRIBUTE_READONLY
+            mode := mode & 365
+        }
+        if link {
+            kind := INFO_LINK
+        }
+        __poke64(out, kind)
+        __poke64(out + 8, (os_u32(__peek32(data + size)) << 32) | os_u32(__peek32(data + size + 4)))
+        __poke64(out + 16, __udiv(__peek64(data + 20) - 116444736000000000, 10000))
+        __poke64(out + 24, mode)
+    }
+    os_tmp_free(data)
+    os_tmp_free(w)
+    return r
+}
+
+# Does an error of os_info say that there is nothing? (No such file, no
+# such path, a name that cannot be, no such network path.)
+proc os_not_there(r) {
+    return r == -2 or r == -3 or r == -123 or r == -53 or r == -67
+}
+
 proc os_exists(path) {
     return os_attrs(path + S_DATA) >= 0
 }
@@ -551,9 +630,27 @@ proc os_chmod(path, mode) {
     return 0
 }
 
+# A link to a directory is a directory of its own kind here, which
+# DeleteFileW does not take.
 proc os_unlink(path) {
+    alloc a := os_attrs(path + S_DATA)
+    if a >= 0 and (a & 1040) == 1040 {     # a reparse point, a directory
+        return os_unlink_with(__import("kernel32.dll!RemoveDirectoryW"), path)
+    }
+    return os_unlink_with(__import("kernel32.dll!DeleteFileW"), path)
+}
+
+proc os_rmdir(path) {
+    alloc a := os_attrs(path + S_DATA)
+    if a >= 0 and (a & 1040) != 16 {
+        return -267                        # ERROR_DIRECTORY
+    }
+    return os_unlink_with(__import("kernel32.dll!RemoveDirectoryW"), path)
+}
+
+proc os_unlink_with(call, path) {
     alloc w := os_wide(path + S_DATA)
-    alloc ok := os_u32(__wincall1(__import("kernel32.dll!DeleteFileW"), w))
+    alloc ok := os_u32(__wincall1(call, w))
     alloc e := 0
     if ok == 0 {
         e := os_last_error()
@@ -822,7 +919,7 @@ proc os_env_change(env, old) {
 # rt_io_option in builtins.omg), in the directory `dir` and with the
 # environment `env` (0: ours). Returns the process, or minus the error
 # code, with what it was about in rt_start_stage.
-proc os_process_start(list, argv, io, dir, env) {
+proc os_process_start(list, argv, io, dir, env, group) {
     alloc r := 0
     alloc i := 0
     loop i < 3 and r >= 0 {
@@ -889,7 +986,11 @@ proc os_process_start(list, argv, io, dir, env) {
             i := i + 1
         }
         alloc pi := si + 104
-        if os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), 0, w, 0, 0, 1, 0, 0, wdir, si, pi)) == 0 {
+        alloc flags := 0
+        if group {
+            flags := 512                   # CREATE_NEW_PROCESS_GROUP
+        }
+        if os_u32(__wincall10(__import("kernel32.dll!CreateProcessW"), 0, w, 0, 0, 1, flags, 0, wdir, si, pi)) == 0 {
             r := 0 - os_last_error()
             if r == -267 {                 # ERROR_DIRECTORY
                 rt_start_stage := 4
