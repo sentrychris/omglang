@@ -13,6 +13,7 @@
 # (celt.omg). A packet uses one of them, or both: then the first does what is
 # below 8 kHz. What comes out has always 48,000 moments a second.
 
+import "celt.omg" as celt
 import "odds.omg" as odds
 import "silk.omg" as silk
 import "sums.omg" as sums
@@ -97,41 +98,129 @@ proc cut(b, from, inner) {
     return [out, inner ? p + pad : end]
 }
 
+# Half of a fade from one sound to another: 120 moments
+proc fade(from, a, to, b, out, at) {
+    for i in 0..120 {
+        alloc f := celt.FADE_2[i]
+        out[at + i] := from[a + i] * (1.0 - f) + to[b + i] * f
+    }
+    return none
+}
+
 # One stream: one channel or two.
 class Stream {
     proc init(channels) {
         self.channels := channels
+        self.speech := [list_repeat(0, 960), list_repeat(0, 960)]
+        self.other := [list_repeat(0.0, 960), list_repeat(0.0, 960)]
         self.reset()
     }
 
     proc reset() {
         self.silk := silk.Coder(self.channels)
+        self.celt := celt.Coder(self.channels)
         self.last := 0                 # the coders of the frame before
-        self.speech := [list_repeat(0, 960), list_repeat(0, 960)]
+        self.led := false              # it ended with a piece of music that leads over
         return none
     }
 
-    # Add the sound of a frame to out, a list for each channel, from `at` on.
+    # The sound of a frame goes to out, a list for each channel that is empty
+    # from `at` on.
     proc frame(b, from, size, way, out, at) {
         alloc [coders, wide, count, inside] := way
-        if size < 2 { return none }
+        if size < 2 {
+            self.lost(count, out, at)
+            return none
+        }
+        alloc last := self.last
+        # From one coder to the other there is a gap, unless the file says what
+        # is in it. It is filled with how the last one would have gone on.
+        alloc gap := last > 0 and (coders == MUSIC ? last != MUSIC and not self.led : last == MUSIC)
+        if gap and coders == MUSIC { self.go_on() }
         odds.begin(b, from, size)
+        alloc bytes := size
+        alloc lead := 0                # a piece of music at the end (1) or at the beginning (2)
         if coders != MUSIC {
-            if self.last == MUSIC { self.silk := silk.Coder(self.channels) }
-            alloc khz := coders == BOTH ? 16 : [8, 12, 16][wide]
-            self.silk.begin(count // 48, khz, inside)
+            if last == MUSIC { self.silk := silk.Coder(self.channels) }
+            self.silk.begin(count // 48, coders == BOTH ? 16 : [8, 12, 16][wide], inside)
             alloc done := 0
             loop done < count {
                 alloc n := self.silk.frame(self.speech)
                 for c in 0..self.channels {
                     alloc x := self.speech[c]
                     alloc y := out[c]
-                    for i in 0..n { y[at + done + i] := x[i] }
+                    for i in 0..n { y[at + done + i] := x[i] * 1.0 }
                 }
                 done += n
             }
+            if odds.used() + (coders == BOTH ? 37 : 17) <= 8 * size and (coders == SPEECH or odds.rare(12)) {
+                lead := odds.rare(1) ? 2 : 1
+                bytes := coders == BOTH ? size - odds.even(256) - 2 : (odds.used() + 7) >> 3
+                if bytes * 8 < odds.used() {
+                    bytes := 0
+                    lead := 0
+                }
+                odds.shorten(size - bytes)
+            }
+            if lead > 0 { gap := false } elif gap { self.go_on() }
+        }
+        alloc end := [13, 17, 17, 19, 21][wide]
+        if lead == 2 { self.lead(b, from + bytes, size - bytes, end, inside) }
+        if coders != SPEECH {
+            if last > 0 and last != coders and not self.led { self.celt.reset() }
+            self.celt.frame(count, coders == BOTH ? 17 : 0, end, inside, bytes, out, at)
+        } elif last == BOTH and not (lead == 2 and self.led) {
+            # the last of the music dies away
+            alloc now := odds.where()
+            odds.begin(to_bytes([255, 255]), 0, 2)
+            self.celt.frame(120, 0, end, inside, 2, out, at)
+            odds.begin_again(now)
+        }
+        if lead == 1 {
+            self.celt.reset()
+            self.lead(b, from + bytes, size - bytes, end, inside)
+        }
+        for c in 0..self.channels {
+            alloc x := out[c]
+            alloc y := self.other[c]
+            if lead == 1 { fade(x, at + count - 120, y, 120, x, at + count - 120) } elif gap and count < 240 {
+                fade(y, 0, x, at, x, at)
+            } elif gap or (lead == 2 and (last != SPEECH or self.led)) {
+                for i in 0..120 { x[at + i] := y[i] }
+                fade(y, 120, x, at + 120, x, at + 120)
+            }
         }
         self.last := coders
+        self.led := lead == 1
+        return none
+    }
+
+    proc empty() {
+        for x in self.other {
+            for i in 0..240 { x[i] := 0.0 }
+        }
+        return none
+    }
+
+    # 5 ms of music between speech and music
+    proc lead(b, from, size, end, inside) {
+        self.empty()
+        alloc now := odds.where()
+        odds.begin(b, from, size)
+        self.celt.frame(240, 0, end, inside, size, self.other, 0)
+        odds.begin_again(now)
+        return none
+    }
+
+    # 5 ms as the last coder would have gone on
+    proc go_on() {
+        self.empty()
+        self.lost(240, self.other, 0)
+        return none
+    }
+
+    # A packet that did not arrive, or that says nobody speaks
+    proc lost(count, out, at) {
         return none
     }
 }
