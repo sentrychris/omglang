@@ -27,8 +27,9 @@
 #     [1] prototype  a handle, or 0
 #     [2] props      a dict, key to value; a value that is an OMG list
 #                    is no value: [getter, setter] is an accessor,
-#                    [] is a property that was deleted (OMG dicts
-#                    cannot lose a key)
+#                    [0, 0, value, configurable?] is a value that
+#                    cannot be assigned to, [] is a property that was
+#                    deleted (OMG dicts cannot lose a key)
 #     [3] x          what the class keeps: an array's items, a
 #                    function's code, a date's time
 #     [4] flags      1: props holds lists; 2: frozen; 4: every property
@@ -141,6 +142,15 @@ alloc I_EVAL_ERROR := 21
 alloc I_URI_ERROR := 22
 alloc I_WEAKMAP_PROTO := 23
 alloc I_WEAKSET_PROTO := 24
+alloc I_NATIVE_ITER_PROTO := 25   # of what values() of an array and the like give
+alloc I_WEAKREF_PROTO := 26
+alloc I_ASYNC_FUNCTION_PROTO := 27
+alloc I_ASYNC_GEN_PROTO := 28
+alloc I_ASYNC_ITER_PROTO := 29
+alloc I_ARGUMENTS_PROTO := 30     # `arguments` is an array record with this prototype
+alloc I_HELPER_PROTO := 31        # of what map() and the like of an iterator give
+alloc I_GEN_FUNCTION_PROTO := 32
+alloc I_ASYNC_GEN_FUNCTION_PROTO := 33
 
 alloc GLOBAL := 0
 alloc OBJECT_PROTO := 0
@@ -181,6 +191,7 @@ alloc GLOBAL_MISS := false     # proc(name) -> value or MISS, for a global name 
 alloc PROMISE_NEW := false     # proc() -> promise
 alloc PROMISE_SETTLE := false  # proc(promise, ok?, value)
 alloc PROMISE_AWAIT := false   # proc(value, coroutine)
+alloc PROMISE_THEN := false    # proc(value, proc(kept?, value, data), data)
 alloc REGEX_NEW := false       # proc(pattern, flags) -> object
 alloc COMPILE := false         # proc(source bytes, name) -> template
 alloc IMPORT_HOOK := false     # proc(which module, options, name of the text that asks) -> a promise
@@ -202,10 +213,11 @@ proc set_host_hooks(g, s, k) {
     return true
 }
 
-proc set_promise_hooks(n, s, a) {
+proc set_promise_hooks(n, s, a, t) {
     PROMISE_NEW := n
     PROMISE_SETTLE := s
     PROMISE_AWAIT := a
+    PROMISE_THEN := t
     return true
 }
 
@@ -982,14 +994,32 @@ proc show(v) {
             return "function"
         }
         if c == 1 {
-            return "[object Array]"
+            return H[v][1] == I[30] ? "#<Object>" : "[object Array]"
         }
         if c == 7 {
             return "Symbol()"
         }
-        return "#<Object>"
+        return "#<" + made_by(v) + ">"
     }
     return to_str(v)
+}
+
+# The name of the constructor of the object v.
+proc made_by(v) {
+    alloc h := v
+    loop h != 0 {
+        alloc p := H[h][2]
+        if has_key(p, "constructor") {
+            alloc c := p["constructor"]
+            if type_of(c) == 2 and c != 0 and H[c][0] == 2 {
+                alloc name := func_name(H[c][3])
+                return name == "" ? "Object" : name
+            }
+            break
+        }
+        h := H[h][1]
+    }
+    return "Object"
 }
 
 # An error, or anything else thrown, as text for a person.
@@ -1126,7 +1156,7 @@ proc get_r(h, k, recv) {
                 if length(v) != 0 {
                     alloc g := v[0]
                     if g == 0 {
-                        return U
+                        return length(v) == 4 ? v[2] : U
                     }
                     return call(g, recv, [])
                 }
@@ -1336,9 +1366,10 @@ proc put_r(h, k, v, recv) {
         if (fl & 1) != 0 {
             alloc cur := p[k]
             if type_of(cur) == 5 and length(cur) != 0 {
-                if cur[1] != 0 {
-                    call(cur[1], recv, [v])
+                if cur[1] == 0 {
+                    return false
                 }
+                call(cur[1], recv, [v])
                 return true
             }
         }
@@ -1376,20 +1407,26 @@ proc put_r(h, k, v, recv) {
             }
         } elif c == 21 {
             return false
+        } elif c == 2 and (k == "name" or k == "length") {
+            return false
         }
     }
     # a setter further up?
     alloc q := o[1]
     loop q != 0 {
         alloc oq := H[q]
-        if (oq[4] & 1) != 0 {
+        if (oq[4] & 3) != 0 {
             alloc pq := oq[2]
             if has_key(pq, k) {
+                if (oq[4] & 2) != 0 {
+                    return false
+                }
                 alloc cq := pq[k]
                 if type_of(cq) == 5 and length(cq) != 0 {
-                    if cq[1] != 0 {
-                        call(cq[1], recv, [v])
+                    if cq[1] == 0 {
+                        return false
                     }
+                    call(cq[1], recv, [v])
                     return true
                 }
             }
@@ -1413,6 +1450,33 @@ proc put_r(h, k, v, recv) {
 
 proc put(h, k, v) {
     return put_r(h, k, v, h)
+}
+
+# target[k] could not be set, and the code that tried is strict.
+proc refused(target, k) {
+    if type_of(target) != 2 {
+        alloc what := type_of(target) == 4 ? f"string '{target}'" : f"{typeof_str(target)} '{to_str(target)}'"
+        if type_of(target) == 4 and (k == "length" or index_of_key(k) >= 0 and index_of_key(k) < length(target)) {
+            throw_type(f"Cannot assign to read only property '{k}' of {what}")
+        }
+        throw_type(f"Cannot create property '{k}' on {what}")
+    }
+    alloc said := H[target][0] == 1 ? "[object Array]" : show(target)
+    alloc h := target
+    loop h != 0 {
+        if H[h][0] == 30 {
+            throw_type(f"'set' on proxy: trap returned falsish for property '{k}'")
+        }
+        if has_own(h, k) {
+            alloc raw := own_raw(h, k)
+            if type_of(raw) == 5 and length(raw) == 2 {
+                throw_type(f"Cannot set property {k} of {show(h)} which has only a getter")
+            }
+            throw_type(f"Cannot assign to read only property '{k}' of object '{said}'")
+        }
+        h := H[h][1]
+    }
+    throw_type(f"Cannot add property {k}, object is not extensible")
 }
 
 proc putv(target, k, v) {
@@ -1579,6 +1643,9 @@ proc delete_prop(h, k) {
         return proxy_delete(o, k)
     }
     if (o[4] & 2) != 0 {
+        return not has_own(h, k)
+    }
+    if (o[4] & 1) != 0 and has_key(p, k) and type_of(p[k]) == 5 and length(p[k]) == 4 and p[k][3] == false {
         return false
     }
     if o[0] == 21 {
@@ -2355,6 +2422,13 @@ proc co_resume(co, mode, v) {
     FP := base - 1
     CUR := FR[FP]
     SP := saved_sp
+    if ok == false and type_of(EXC) == 5 {
+        # ["return", v] came through (see gen_raw): the end, with v
+        out := EXC[1]
+        ok := true
+        THROWN := false
+        YIELDED := 0
+    }
     if ok == false {
         co[0] := 3
         co[2] := []
@@ -2375,6 +2449,10 @@ proc co_resume(co, mode, v) {
 
 # One step of an async function: run it to its next await or its end.
 proc async_step(co, mode, v) {
+    if length(co) == 5 {
+        agen_run(co[4], mode, v)
+        return agen_go(co[4])
+    }
     alloc out := U
     alloc ok := false
     try {
@@ -2430,10 +2508,15 @@ proc call(fn, this, args) {
             alloc g := new_obj(13, 0)
             alloc pr := get(fn, "prototype")
             if type_of(pr) != 2 or pr == 0 {
-                pr := I[14]
+                pr := I[(fl & 4) != 0 ? 28 : 14]
             }
             H[g][1] := pr
             H[g][3] := new_coroutine(fn, x, t, this, args)
+            if (fl & 4) != 0 {
+                H[g][0] := 22
+                append(H[g][3], g)
+                H[g][3] := [H[g][3], [], false]
+            }
             return g
         }
         alloc co := new_coroutine(fn, x, t, this, args)
@@ -2501,6 +2584,10 @@ proc construct(fn, args, nt) {
         if x[5] != 0 {
             call(x[5], this, [])
         }
+    } else {
+        # nothing until super() has made it; the arrow functions in the
+        # constructor share this list
+        this := [U, fn, nt]
     }
     return invoke(fn, x, t, this, args, nt, cflag)
 }
@@ -2510,9 +2597,20 @@ proc ctor_result(f, v) {
     if type_of(v) == 2 and v != 0 {
         return v
     }
+    if type_of(f[3]) == 5 and type_of(v) != 0 {
+        throw_type("Derived constructors may only return object or undefined")
+    }
+    return this_of(f)
+}
+
+# The `this` of the code in frame f.
+proc this_of(f) {
     alloc this := f[3]
-    if type_of(this) == 0 {
-        throw_ref("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+    if type_of(this) == 5 {
+        this := this[0]
+        if type_of(this) == 0 {
+            throw_ref("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+        }
     }
     return this
 }
@@ -2749,6 +2847,10 @@ proc instance_of(v, c) {
         throw_type("Right-hand side of 'instanceof' is not callable")
     }
     alloc x := H[c][3]
+    alloc own := get_r(c, "@@hasInstance", c)
+    if type_of(own) == 2 and own != 0 and H[own][0] == 2 and H[own][3][0] != 1 {
+        return to_bool(call(own, c, [v]))
+    }
     if x[0] == 2 {
         return instance_of(v, x[1])
     }
@@ -2772,6 +2874,9 @@ proc instance_of(v, c) {
 proc has_in(key, obj) {
     if type_of(obj) != 2 or obj == 0 {
         throw_type("Cannot use 'in' operator to search for '" + to_key(key) + "' in " + show(obj))
+    }
+    if type_of(key) == 4 and is_private(key) {
+        return type_of(private_raw(obj, key)) != 5 or length(private_raw(obj, key)) == 2
     }
     return has_prop(obj, to_key(key))
 }
@@ -2807,7 +2912,7 @@ proc make_iter(v) {
         alloc c := o[0]
         if c == 1 {
             # an array whose way of being gone through nobody changed
-            if has_key(o[2], "@@iterator") == false and H[ARRAY_PROTO][2]["@@iterator"] == I[20] {
+            if has_key(o[2], "@@iterator") == false and (H[ARRAY_PROTO][2]["@@iterator"] == I[20] or o[1] == I[30]) {
                 return [0, v, 0]
             }
         } elif c == 13 {
@@ -2828,10 +2933,304 @@ proc make_iter(v) {
             if ci == 14 {
                 return H[it][3]
             }
-            return [2, it, get_r(it, "next", it)]
+            return [2, it, get_r(it, "next", it), false]
         }
     }
-    throw_type(show(v) + " is not iterable")
+    alloc of_what := is_nullish(v) ? to_str(v) : (t == 2 ? typeof_str(v) : typeof_str(v) + " " + to_str(v))
+    throw_type(of_what + " is not iterable (cannot read property Symbol(Symbol.iterator))")
+}
+
+# Can v be gone through?
+proc iterable(v) {
+    alloc t := type_of(v)
+    if t == 2 and v != 0 {
+        return is_callable(get_r(v, "@@iterator", v))
+    }
+    return t == 4
+}
+
+# The words for the code before place pc of frame f, when it wrote them down.
+proc words_at(f, pc) {
+    alloc names := f[15][9]
+    alloc i := 0
+    alloc n := length(names)
+    loop i + 1 < n {
+        if names[i] == pc {
+            return names[i + 1]
+        }
+        i := i + 2
+    }
+    return ""
+}
+
+# The next entry of a Map or a Set. `it` is [9, the record of the collection,
+# place, 0 for the keys, 1 for the values and 2 for both, the list of keys,
+# at the end?]. When a collection is written anew without its gaps, its old
+# list of keys gets [the new list] as its last item, or [the new list, true]
+# when everything was taken out of it.
+proc coll_step(it) {
+    if it[5] {
+        return DONE
+    }
+    loop true {
+        alloc keys := it[4]
+        alloc n := length(keys)
+        if n > 0 {
+            alloc last := keys[n - 1]
+            if type_of(last) == 5 and length(last) != 0 {
+                alloc at := 0
+                if length(last) == 1 {
+                    alloc i := 0
+                    loop i < it[2] {
+                        alloc was := keys[i]
+                        if type_of(was) != 5 {
+                            at := at + 1
+                        }
+                        i := i + 1
+                    }
+                }
+                it[2] := at
+                it[4] := last[0]
+                continue
+            }
+        }
+        alloc p := it[2]
+        if p >= n {
+            it[5] := true
+            return DONE
+        }
+        it[2] := p + 1
+        alloc k := keys[p]
+        if type_of(k) != 5 {
+            if it[3] == 0 {
+                return k
+            }
+            alloc v := it[1][2][p]
+            return it[3] == 1 ? v : new_array([k, v])
+        }
+    }
+}
+
+# Is `it` one whose maker wants to know when it is left before its end?
+proc closable(it) {
+    alloc k := it[0]
+    return k == 2 or k > 4 and k < 9
+}
+
+# Leave iterator `it` before its end.
+proc iter_close(it) {
+    alloc k := it[0]
+    if k == 5 {
+        if H[it[1]][3][0] != 3 {
+            gen_raw(it[1], 2, U)
+        }
+    } elif k == 2 {
+        if it[3] {
+            return true
+        }
+        it[3] := true
+        alloc back := get_r(it[1], "return", it[1])
+        if is_nullish(back) {
+            return true
+        }
+        alloc r := call(back, it[1], [])
+        if type_of(r) != 2 or r == 0 {
+            throw_type("Iterator result " + show(r) + " is not an object")
+        }
+    } elif k == 8 {
+        if it[3] == false {
+            it[3] := true
+            alloc leave := it[2]
+            leave()
+        }
+    }
+    return true
+}
+
+# The same because of an error: what goes wrong now does not count.
+proc iter_abort(it) {
+    if closable(it) == false {
+        return true
+    }
+    try {
+        iter_close(it)
+    } except e {
+        if THROWN == false {
+            caught(e)
+        }
+        THROWN := false
+    }
+    return true
+}
+
+# Leave the iterator of a `for await` before its end. Gives what to wait for.
+proc iter_leave(it) {
+    if it[3] {
+        return U
+    }
+    it[3] := true
+    if it[0] == 6 {
+        iter_close(it[1])
+        return U
+    }
+    alloc back := get_r(it[1], "return", it[1])
+    return is_nullish(back) ? U : call(back, it[1], [])
+}
+
+# Call fn for iterator `it`, which is left when that fails.
+proc iter_ask(it, fn, args) {
+    alloc out := U
+    alloc ok := false
+    try {
+        out := call(fn, U, args)
+        ok := true
+    } except e {
+        if THROWN == false {
+            caught(e)
+        }
+        THROWN := false
+        alloc why := EXC
+        iter_abort(it)
+        EXC := why
+    }
+    if ok == false {
+        THROWN := true
+        raise("js")
+    }
+    return out
+}
+
+# Call f(value, number) for everything an iterable gives.
+proc iter_each(v, f) {
+    alloc it := make_iter(v)
+    alloc n := 0
+    loop true {
+        alloc x := iter_step(it)
+        if type_of(x) == 5 {
+            return n
+        }
+        alloc ok := false
+        try {
+            f(x, n)
+            ok := true
+        } except e {
+            if THROWN == false {
+                caught(e)
+            }
+            THROWN := false
+            alloc why := EXC
+            iter_abort(it)
+            EXC := why
+        }
+        if ok == false {
+            THROWN := true
+            raise("js")
+        }
+        n := n + 1
+    }
+}
+
+# The iterator of `for await`: [7, object, its next()] or [6, an iterator
+# that does not know of promises].
+proc make_async_iter(v) {
+    if type_of(v) == 2 and v != 0 {
+        alloc m := get_r(v, "@@asyncIterator", v)
+        if is_nullish(m) == false {
+            alloc it := call(m, v, [])
+            if type_of(it) != 2 or it == 0 {
+                throw_type("Result of the Symbol.asyncIterator method is not an object")
+            }
+            return [7, it, get_r(it, "next", it), false]
+        }
+    }
+    return [6, make_iter(v), 0, false]
+}
+
+# Give x to iterator `it`. mode 0: x is for next(). 1: x was thrown into the
+# generator that is going through `it`, or is what return() was asked for
+# (see gen_raw). Gives what the iterator says: an object with value and done,
+# [value, done?] when that is known already, or a promise of the object.
+proc iter_tell(it, mode, x) {
+    alloc k := it[0]
+    alloc leaving := mode == 1 and type_of(x) == 5
+    if k == 2 or k == 6 or k == 7 {
+        # an iterator that breaks is not asked again; DDONE takes this back
+        it[3] := true
+    }
+    if k == 6 {
+        # the plain iterator behind it; its value may be a promise
+        alloc p := PROMISE_NEW()
+        try {
+            alloc r := iter_tell(it[1], mode, x)
+            if type_of(r) != 5 {
+                if type_of(r) != 2 or r == 0 {
+                    throw_type("Iterator result " + show(r) + " is not an object")
+                }
+                r := [get_r(r, "value", r), to_bool(get_r(r, "done", r))]
+            }
+            if r[1] == false and it[1][0] == 2 {
+                it[1][3] := false
+            }
+            PROMISE_THEN(r[0], sync_value, [p, r[1], it[1]])
+        } except e {
+            if THROWN == false {
+                caught(e)
+            }
+            THROWN := false
+            alloc why := EXC
+            if mode == 0 and it[1][0] == 2 and type_of(it[1][2]) == 2 {
+                # as browsers do, though it may have broken by itself
+                it[1][3] := false
+                iter_abort(it[1])
+            }
+            PROMISE_SETTLE(p, false, why)
+        }
+        return p
+    }
+    if k == 5 {
+        return gen_raw(it[1], mode == 0 ? 0 : (leaving ? 2 : 1), leaving ? x[1] : x)
+    }
+    if k == 2 or k == 7 {
+        if mode == 0 {
+            return call(it[2], it[1], [x])
+        }
+        alloc m := get_r(it[1], leaving ? "return" : "throw", it[1])
+        if is_nullish(m) {
+            if leaving {
+                return [x[1], true]
+            }
+            it[3] := false
+            if k == 7 {
+                iter_leave(it)
+            } else {
+                iter_close(it)
+            }
+            throw_type("The iterator does not provide a 'throw' method.")
+        }
+        return call(m, it[1], [leaving ? x[1] : x])
+    }
+    if mode == 1 {
+        if leaving {
+            iter_close(it)
+            return [x[1], true]
+        }
+        iter_abort(it)
+        throw_type("The iterator does not provide a 'throw' method.")
+    }
+    alloc v := iter_step(it)
+    return type_of(v) == 5 ? [U, true] : [v, false]
+}
+
+# The value of a plain iterator, for one that is asked as an asynchronous one.
+proc sync_value(ok, v, data) {
+    alloc [p, ended, it] := data
+    if ok {
+        return PROMISE_SETTLE(p, true, iter_result(v, ended))
+    }
+    if ended == false {
+        iter_abort(it)
+    }
+    return PROMISE_SETTLE(p, false, v)
 }
 
 # The next value of iterator `it`, or DONE.
@@ -2874,6 +3273,20 @@ proc iter_step(it) {
         }
         return DONE
     }
+    if k == 9 {
+        return coll_step(it)
+    }
+    if it[3] {
+        return DONE
+    }
+    # an iterator that breaks is not asked again
+    it[3] := true
+    if k == 8 {
+        alloc step := it[1]
+        alloc got := step()
+        it[3] := type_of(got) == 5
+        return got
+    }
     alloc r := call(it[2], it[1], [])
     if type_of(r) != 2 or r == 0 {
         throw_type("Iterator result " + show(r) + " is not an object")
@@ -2881,7 +3294,9 @@ proc iter_step(it) {
     if to_bool(get_r(r, "done", r)) {
         return DONE
     }
-    return get_r(r, "value", r)
+    r := get_r(r, "value", r)
+    it[3] := false
+    return r
 }
 
 # Everything an iterable gives, as a new OMG list.
@@ -2937,31 +3352,119 @@ proc gen_resume(g, mode, v) {
     if class_of(g) != 13 {
         throw_type("next method called on incompatible receiver " + show(g))
     }
+    alloc [out, ended] := gen_raw(g, mode, v)
+    return iter_result(out, ended)
+}
+
+# What generator g gives: [value, at its end?]
+proc gen_raw(g, mode, v) {
     alloc co := H[g][3]
+    if co[0] == 0 and mode != 0 {
+        co[0] := 3
+        co[2] := []
+    }
     if co[0] == 3 {
         if mode == 1 {
             throw_val(v)
         }
-        if mode == 2 {
-            return iter_result(v, true)
-        }
-        return iter_result(U, true)
+        return [mode == 2 ? v : U, true]
     }
-    if mode == 2 {
-        # the generator is dropped where it stands (its finally blocks do not run)
-        co[0] := 3
-        co[2] := []
-        return iter_result(v, true)
-    }
-    if co[0] == 0 and mode == 1 {
-        co[0] := 3
-        throw_val(v)
-    }
-    alloc out := co_resume(co, mode, v)
+    # return(v) goes through the generator as an error does that no catch
+    # sees: ["return", v]
+    alloc out := mode == 2 ? co_resume(co, 1, ["return", v]) : co_resume(co, mode, v)
     alloc how := YIELDED
     YIELDED := 0
-    return iter_result(out, how == 0)
+    return [out, how == 0]
 }
+
+# --- async generators ---
+#
+# An object of class 22 whose [3] is [coroutine, what was asked of it and is
+# not answered yet, busy?]. Each question is [mode, value, promise]; the first
+# one is being worked on. The coroutine has the object as a fifth item.
+
+proc agen_ask(this, args, mode, what) {
+    alloc v := length(args) > 0 ? args[0] : U
+    alloc p := PROMISE_NEW()
+    if class_of(this) != 22 {
+        PROMISE_SETTLE(p, false, make_error(9, f"{what} method called on incompatible receiver {show(this)}"))
+        return p
+    }
+    alloc x := H[this][3]
+    append(x[1], [mode, v, p])
+    agen_go(this)
+    return p
+}
+
+proc agen_answer(x, ok, v) {
+    alloc asked := x[1][0]
+    x[1] := x[1][1:]
+    x[2] := false
+    return PROMISE_SETTLE(asked[2], ok, v)
+}
+
+proc agen_go(g) {
+    alloc x := H[g][3]
+    alloc co := x[0]
+    loop x[2] == false and length(x[1]) > 0 {
+        alloc [mode, v, _] := x[1][0]
+        if co[0] == 0 and mode != 0 {
+            co[0] := 3
+            co[2] := []
+        }
+        x[2] := true
+        if mode == 2 {
+            PROMISE_THEN(v, agen_leave, g)
+        } elif co[0] != 3 {
+            agen_run(g, mode, v)
+        } elif mode == 0 {
+            agen_answer(x, true, iter_result(U, true))
+        } else {
+            agen_answer(x, false, v)
+        }
+    }
+    return true
+}
+
+# return(v) was asked for, and v has come
+proc agen_leave(ok, v, g) {
+    alloc x := H[g][3]
+    if x[0][0] == 3 {
+        agen_answer(x, ok, ok ? iter_result(v, true) : v)
+    } else {
+        agen_run(g, 1, ok ? ["return", v] : v)
+    }
+    return agen_go(g)
+}
+
+# Let the generator go on, to its next await, its next yield, or its end.
+proc agen_run(g, mode, v) {
+    alloc x := H[g][3]
+    alloc out := U
+    alloc ok := false
+    try {
+        out := co_resume(x[0], mode, v)
+        ok := true
+    } except e {
+        if THROWN == false {
+            caught(e)
+        }
+        THROWN := false
+    }
+    alloc how := YIELDED
+    YIELDED := 0
+    if ok == false {
+        return agen_answer(x, false, EXC)
+    }
+    if how == 2 {
+        return PROMISE_AWAIT(out, x[0])
+    }
+    return agen_answer(x, true, iter_result(out, how == 0))
+}
+
+proc n_agen_next(this, args) { return agen_ask(this, args, 0, "next") }
+proc n_agen_throw(this, args) { return agen_ask(this, args, 1, "throw") }
+proc n_agen_return(this, args) { return agen_ask(this, args, 2, "return") }
 
 proc n_gen_next(this, args) {
     if length(args) > 0 {
@@ -2991,12 +3494,15 @@ proc n_gen_return(this, args) {
 proc make_closure(t, e, f) {
     alloc h := new_obj(2, FUNCTION_PROTO)
     alloc x := [0, t, e, U, 0, 0, false]
-    if (t[4] & 6) == 4 {
-        H[h][1] := I[27]
+    if (t[4] & 6) != 0 {
+        H[h][1] := I[(t[4] & 2) == 0 ? 27 : ((t[4] & 4) == 0 ? 32 : 33)]
     }
     if (t[4] & 1) != 0 {
+        alloc xf := H[f[4]][3]
         x[3] := f[3]
-        x[4] := H[f[4]][3][4]
+        x[4] := xf[4]
+        # its new.target
+        x[5] := (f[15][4] & 1) != 0 ? xf[5] : f[10]
     }
     H[h][3] := x
     return h
@@ -3047,17 +3553,22 @@ proc def_method(ctor, proto, key, fn, flags) {
 
 # super(...args) in the constructor running in frame f.
 proc super_call(f, args) {
-    alloc fn := f[4]
+    alloc held := f[3]
+    if type_of(held) != 5 {
+        throw_syntax("'super' keyword unexpected here")
+    }
+    alloc fn := held[1]
     alloc x := H[fn][3]
     alloc parent := H[fn][1]
-    if (x[1][4] & 1) != 0 {
-        throw_syntax("super() in an arrow function is not supported")
+    if is_callable(parent) == false or H[parent][3][0] == 0 and (H[parent][3][1][4] & 15) != 0 {
+        alloc name := func_name(x)
+        throw_type(f"Super constructor {show(parent)} of {name == "" ? "anonymous class" : f"class '{name}'"} is not a constructor")
     }
-    if type_of(f[3]) != 0 {
+    alloc this := construct(parent, args, held[2])
+    if type_of(held[0]) != 0 {
         throw_ref("Super constructor may only be called once")
     }
-    alloc this := construct(parent, args, f[10])
-    f[3] := this
+    held[0] := this
     if x[5] != 0 {
         call(x[5], this, [])
     }
@@ -3096,6 +3607,105 @@ proc super_put(home, k, v, this) {
         return true
     }
     return put_r(this, k, v, this)
+}
+
+# "#x", of the key of a private name
+proc private_name(k) {
+    alloc n := length(k) - 1
+    loop k[n] != "@" {
+        n := n - 1
+    }
+    return k[2:n]
+}
+
+proc is_private(k) {
+    return length(k) > 4 and k[0] == "@" and k[1] == "@" and k[2] == "#"
+}
+
+# What o has for a private name, which may be a method or a getter of its
+# class: a value, [getter, setter], or MISS.
+proc private_raw(o, k) {
+    if type_of(o) == 2 {
+        alloc h := o
+        loop h != 0 {
+            if has_key(H[h][2], k) {
+                return H[h][2][k]
+            }
+            # a proxy has none of what its target has
+            h := H[h][0] == 30 ? 0 : H[h][1]
+        }
+    }
+    return MISS
+}
+
+# Errors from here on go to place `to` in the code of frame f, and so does
+# return(v) of a generator.
+proc guard(f, to, sp, e) {
+    alloc list := f[8]
+    if list == false {
+        list := []
+        f[8] := list
+    }
+    alloc n := f[13]
+    alloc entry := [to, sp - f[12], e, 1]
+    if n < length(list) {
+        list[n] := entry
+    } else {
+        append(list, entry)
+    }
+    f[13] := n + 1
+}
+
+proc get_private(o, k) {
+    alloc raw := private_raw(o, k)
+    if type_of(raw) != 5 {
+        return raw
+    }
+    alloc name := private_name(k)
+    if length(raw) != 2 {
+        if type_of(o) == 0 or type_of(o) == 2 and o == 0 {
+            throw_type(f"Cannot read properties of {to_str(o)} (reading '{name}')")
+        }
+        throw_type(f"Cannot read private member {name} from an object whose class did not declare it")
+    }
+    if raw[0] == 0 {
+        throw_type(f"'{name}' was defined without a getter")
+    }
+    return call(raw[0], o, [])
+}
+
+proc set_private(o, k, v) {
+    alloc raw := private_raw(o, k)
+    alloc name := private_name(k)
+    if type_of(raw) != 5 {
+        throw_type(f"Private method '{name}' is not writable")
+    }
+    if length(raw) != 2 {
+        if type_of(o) == 0 or type_of(o) == 2 and o == 0 {
+            throw_type(f"Cannot set properties of {to_str(o)} (setting '{name}')")
+        }
+        throw_type(f"Cannot write private member {name} to an object whose class did not declare it")
+    }
+    if raw[1] == 0 {
+        throw_type(f"'{name}' was defined without a setter")
+    }
+    return call(raw[1], o, [v])
+}
+
+# A field of a class: a new property of o itself.
+proc new_field(o, k, v) {
+    alloc ob := H[o]
+    if is_private(k) {
+        if has_key(ob[2], k) {
+            throw_type("Cannot initialize " + private_name(k) + " twice on the same object")
+        }
+        ob[2][k] := v
+        return true
+    }
+    if (ob[4] & 8) != 0 and not has_own(o, k) {
+        throw_type(f"Cannot define property {k}, object is not extensible")
+    }
+    return ob[0] == 30 ? put_r(o, k, v, o) : define(o, k, v)
 }
 
 # Copy the properties of `src` that a for-in would see on it itself.
@@ -3206,16 +3816,8 @@ proc set_proto_of(o, v) {
 
 # "x.y is not a function": the compiler noted what each call calls.
 proc not_callable(f, pc, fn) {
-    alloc names := f[15][9]
-    alloc i := 0
-    alloc n := length(names)
-    loop i + 1 < n {
-        if names[i] == pc {
-            throw_type(names[i + 1] + " is not a function")
-        }
-        i := i + 2
-    }
-    throw_type(show(fn) + " is not a function")
+    alloc words := words_at(f, pc)
+    throw_type((words == "" ? show(fn) : words) + " is not a function")
 }
 
 # Run the current frame, and the frames it calls, until the frame
@@ -3305,8 +3907,14 @@ proc exec(base) {
                             if type_of(a) == 2 and a != 0 {
                                 o := H[a]
                                 p := o[2]
-                                if has_key(p, name) and (o[4] & 1) == 0 {
-                                    S[sp - 1] := p[name]
+                                if has_key(p, name) {
+                                    b := p[name]
+                                    if type_of(b) == 5 {
+                                        SP := sp
+                                        f[5] := pc
+                                        b := get_r(a, name, a)
+                                    }
+                                    S[sp - 1] := b
                                 } else {
                                     SP := sp
                                     S[sp - 1] := get_r(a, name, a)
@@ -3536,8 +4144,14 @@ proc exec(base) {
                             if type_of(a) == 2 and a != 0 {
                                 o := H[a]
                                 p := o[2]
-                                if has_key(p, name) and (o[4] & 1) == 0 {
-                                    S[sp - 1] := p[name]
+                                if has_key(p, name) {
+                                    b := p[name]
+                                    if type_of(b) == 5 {
+                                        SP := sp
+                                        f[5] := pc
+                                        b := get_r(a, name, a)
+                                    }
+                                    S[sp - 1] := b
                                 } else {
                                     SP := sp
                                     S[sp - 1] := get_r(a, name, a)
@@ -3595,12 +4209,17 @@ proc exec(base) {
                                         p[name] := b
                                     } else {
                                         SP := sp + 1
-                                        put_r(a, name, b, a)
+                                        if put_r(a, name, b, a) == false and (f[15][4] & 64) != 0 {
+                                            f[5] := pc
+                                            refused(a, name)
+                                        }
                                     }
                                 } else {
                                     SP := sp + 1
                                     f[5] := pc
-                                    putv(a, name, b)
+                                    if putv(a, name, b) == false and (f[15][4] & 64) != 0 {
+                                        refused(a, name)
+                                    }
                                 }
                                 S[sp - 1] := b
                                 pc := pc + 2
@@ -3629,7 +4248,9 @@ proc exec(base) {
                                     if done == false {
                                         SP := sp + 2
                                         f[5] := pc
-                                        put_elem(a, b, c)
+                                        if put_elem(a, b, c) == false and (f[15][4] & 64) != 0 {
+                                            refused(a, to_key(b))
+                                        }
                                     }
                                     S[sp - 1] := c
                                     pc := pc + 1
@@ -3950,7 +4571,15 @@ proc exec(base) {
                             } else {
                                 # 47 SETG k      keeps the value
                                 SP := sp
-                                put_r(GLOBAL, K[code[pc + 1]], S[sp - 1], GLOBAL)
+                                name := K[code[pc + 1]]
+                                if (f[15][4] & 64) != 0 and not has_key(H[GLOBAL][2], name) and not has_prop(GLOBAL, name) {
+                                    f[5] := pc
+                                    throw_ref(name + " is not defined")
+                                }
+                                if put_r(GLOBAL, name, S[sp - 1], GLOBAL) == false and (f[15][4] & 64) != 0 {
+                                    f[5] := pc
+                                    refused(GLOBAL, name)
+                                }
                                 pc := pc + 2
                             }
                         } else {
@@ -4165,7 +4794,14 @@ proc exec(base) {
                                     # 69 DELP k      [o] -> [bool]
                                     SP := sp
                                     f[5] := pc
-                                    S[sp - 1] := delete_elem(S[sp - 1], K[code[pc + 1]])
+                                    if delete_elem(S[sp - 1], K[code[pc + 1]]) {
+                                        S[sp - 1] := true
+                                    } else {
+                                        if (f[15][4] & 64) != 0 {
+                                            throw_type(f"Cannot delete property '{K[code[pc + 1]]}' of {show(S[sp - 1])}")
+                                        }
+                                        S[sp - 1] := false
+                                    }
                                     pc := pc + 2
                                 }
                             } else {
@@ -4174,7 +4810,14 @@ proc exec(base) {
                                     sp := sp - 1
                                     SP := sp + 1
                                     f[5] := pc
-                                    S[sp - 1] := delete_elem(S[sp - 1], S[sp])
+                                    if delete_elem(S[sp - 1], S[sp]) {
+                                        S[sp - 1] := true
+                                    } else {
+                                        if (f[15][4] & 64) != 0 {
+                                            throw_type(f"Cannot delete property '{to_key(S[sp])}' of {show(S[sp - 1])}")
+                                        }
+                                        S[sp - 1] := false
+                                    }
                                     pc := pc + 1
                                 } else {
                                     # 71 TYPEOFG k   typeof a global that may not be there
@@ -4269,7 +4912,13 @@ proc exec(base) {
                                     # 81 GETITER     [v] -> [iterator]
                                     SP := sp
                                     f[5] := pc
-                                    S[sp - 1] := make_iter(S[sp - 1])
+                                    a := S[sp - 1]
+                                    if type_of(a) == 2 and a != 0 and H[a][0] == 1 or iterable(a) {
+                                        S[sp - 1] := make_iter(a)
+                                    } else {
+                                        name := words_at(f, pc)
+                                        throw_type((name == "" ? show(a) : name) + " is not iterable")
+                                    }
                                     pc := pc + 1
                                 }
                             } else {
@@ -4504,7 +5153,7 @@ proc exec(base) {
                                     # 103 GETSUPER k  super.k
                                     SP := sp
                                     f[5] := pc
-                                    S[sp] := get_r(super_home(f), K[code[pc + 1]], f[3])
+                                    S[sp] := get_r(super_home(f), K[code[pc + 1]], this_of(f))
                                     sp := sp + 1
                                     pc := pc + 2
                                 } else {
@@ -4545,7 +5194,14 @@ proc exec(base) {
                             } else {
                                 if op < 108 {
                                     # 107 ARGUMENTS
-                                    S[sp] := new_array(f[9][:])
+                                    a := new_array(f[9][:])
+                                    o := H[a]
+                                    o[1] := I[30]
+                                    if (f[15][4] & 64) == 0 {
+                                        o[2]["callee"] := f[4]
+                                        o[5] := {callee: 1}
+                                    }
+                                    S[sp] := a
                                     sp := sp + 1
                                     pc := pc + 1
                                 } else {
@@ -4565,7 +5221,7 @@ proc exec(base) {
                             if op < 111 {
                                 if op < 110 {
                                     # 109 NEWTARGET
-                                    S[sp] := f[10]
+                                    S[sp] := (f[15][4] & 1) != 0 ? H[f[4]][3][5] : f[10]
                                     sp := sp + 1
                                     pc := pc + 1
                                 } else {
@@ -4627,7 +5283,7 @@ proc exec(base) {
                                     # 115 GETSUPEREL  [key] -> [super[key]]
                                     SP := sp
                                     f[5] := pc
-                                    S[sp - 1] := get_r(super_home(f), to_key(S[sp - 1]), f[3])
+                                    S[sp - 1] := get_r(super_home(f), to_key(S[sp - 1]), this_of(f))
                                     pc := pc + 1
                                 } else {
                                     # 116 NOP
@@ -4685,12 +5341,176 @@ proc exec(base) {
                                         sp := sp + 1
                                         pc := pc + 2
                                     } elif op > 124 {
+                                        if op > 127 {
+                                            if op > 133 {
+                                                f[5] := pc
+                                                SP := sp
+                                                if op == 135 {
+                                                    # 135 ITERGUARD r a  errors from here on go to a, if the iterator wants to know
+                                                    if closable(R[code[pc + 1]]) {
+                                                        guard(f, code[pc + 2], sp, E)
+                                                    }
+                                                    pc := pc + 3
+                                                } elif op == 136 {
+                                                    # 136 ITEREND r      ... and no longer
+                                                    if closable(R[code[pc + 1]]) {
+                                                        f[13] := f[13] - 1
+                                                    }
+                                                    pc := pc + 2
+                                                } elif op == 137 {
+                                                    # 137 ITERCLOSE r m  the iterator is left; m is 1 when the error
+                                                    # that is on the stack is why
+                                                    e := R[code[pc + 1]]
+                                                    if closable(e) {
+                                                        if code[pc + 2] == 0 {
+                                                            f[13] := f[13] - 1
+                                                            iter_close(e)
+                                                        } elif type_of(S[sp - 1]) == 5 {
+                                                            iter_close(e)
+                                                        } else {
+                                                            iter_abort(e)
+                                                        }
+                                                    }
+                                                    pc := pc + 3
+                                                } elif op == 134 {
+                                                    # 134 TRYFIN a       errors from here on go to a, return(v) of a generator too
+                                                    guard(f, code[pc + 1], sp, E)
+                                                    pc := pc + 2
+                                                } elif op == 138 {
+                                                    # 138 GETAITER       [v] -> [iterator], for await
+                                                    S[sp - 1] := make_async_iter(S[sp - 1])
+                                                    pc := pc + 1
+                                                } elif op == 139 {
+                                                    # 139 DCALL r m      [x] -> [what the iterator says to it]; register r + 1
+                                                    # tells whether that was return()
+                                                    a := S[sp - 1]
+                                                    R[code[pc + 1] + 1] := code[pc + 2] == 1 and type_of(a) == 5
+                                                    S[sp - 1] := iter_tell(R[code[pc + 1]], code[pc + 2], a)
+                                                    pc := pc + 3
+                                                } elif op == 140 {
+                                                    # 140 DDONE r a      [what it says] -> [the value]; at its end jump to a
+                                                    a := S[sp - 1]
+                                                    e := R[code[pc + 1]]
+                                                    if type_of(a) != 5 {
+                                                        if type_of(a) != 2 or a == 0 {
+                                                            throw_type("Iterator result " + show(a) + " is not an object")
+                                                        }
+                                                        done := to_bool(get_r(a, "done", a))
+                                                        a := [get_r(a, "value", a), done]
+                                                    }
+                                                    S[sp - 1] := a[0]
+                                                    if a[1] {
+                                                        if R[code[pc + 1] + 1] {
+                                                            throw_val(["return", a[0]])
+                                                        }
+                                                        pc := code[pc + 2]
+                                                    } else {
+                                                        if e[0] == 2 or e[0] == 6 or e[0] == 7 {
+                                                            e[3] := false
+                                                        }
+                                                        pc := pc + 3
+                                                    }
+                                                } else {
+                                                    # 141 ACLOSE r m     [] -> [what return() of the iterator gave]; m is 1
+                                                    # when an error is why
+                                                    if code[pc + 2] == 0 {
+                                                        f[13] := f[13] - 1
+                                                    }
+                                                    S[sp] := iter_leave(R[code[pc + 1]])
+                                                    sp := sp + 1
+                                                    pc := pc + 3
+                                                }
+                                                continue
+                                            }
+                                            if op == 128 {
+                                                # 128 GETPRIV k  [o] -> [o.#name]
+                                                a := S[sp - 1]
+                                                name := K[code[pc + 1]]
+                                                done := false
+                                                if type_of(a) == 2 and a != 0 {
+                                                    p := H[a][2]
+                                                    if has_key(p, name) {
+                                                        b := p[name]
+                                                        if type_of(b) != 5 {
+                                                            S[sp - 1] := b
+                                                            done := true
+                                                        }
+                                                    }
+                                                }
+                                                if done == false {
+                                                    SP := sp
+                                                    f[5] := pc
+                                                    S[sp - 1] := get_private(a, name)
+                                                }
+                                                pc := pc + 2
+                                            } elif op == 129 {
+                                                # 129 SETPRIV k  [o v] -> [v]
+                                                sp := sp - 1
+                                                a := S[sp - 1]
+                                                b := S[sp]
+                                                name := K[code[pc + 1]]
+                                                done := false
+                                                if type_of(a) == 2 and a != 0 {
+                                                    p := H[a][2]
+                                                    if has_key(p, name) and type_of(p[name]) != 5 {
+                                                        p[name] := b
+                                                        done := true
+                                                    }
+                                                }
+                                                if done == false {
+                                                    SP := sp + 1
+                                                    f[5] := pc
+                                                    set_private(a, name, b)
+                                                }
+                                                S[sp - 1] := b
+                                                pc := pc + 2
+                                            } elif op == 130 {
+                                                # 130 THISD      `this` in a constructor that has to call super()
+                                                a := f[3]
+                                                if type_of(a) == 5 {
+                                                    a := a[0]
+                                                    if type_of(a) == 0 {
+                                                        SP := sp
+                                                        f[5] := pc
+                                                        this_of(f)
+                                                    }
+                                                }
+                                                S[sp] := a
+                                                sp := sp + 1
+                                                pc := pc + 1
+                                            } elif op == 131 {
+                                                # 131 FIELD k    [o v] -> [o]
+                                                sp := sp - 1
+                                                SP := sp + 1
+                                                f[5] := pc
+                                                new_field(S[sp - 1], K[code[pc + 1]], S[sp])
+                                                pc := pc + 2
+                                            } else {
+                                                # 132 FIELDEL    [o key v] -> [o]
+                                                if op == 133 {
+                                                    # 133 HOME       [o method] -> [o method], whose super is above o
+                                                    H[S[sp - 1]][3][4] := S[sp - 2 - code[pc + 1]]
+                                                    pc := pc + 2
+                                                    continue
+                                                }
+                                                sp := sp - 2
+                                                SP := sp + 2
+                                                f[5] := pc
+                                                new_field(S[sp - 1], to_key(S[sp]), S[sp + 1])
+                                                pc := pc + 1
+                                            }
+                                            continue
+                                        }
                                         if op == 127 {
                                             # 127 SETSUPEREL  [key value] -> [value], super[key] = value
                                             sp := sp - 1
                                             SP := sp + 1
                                             f[5] := pc
-                                            super_put(super_home(f), to_key(S[sp - 1]), S[sp], f[3])
+                                            a := this_of(f)
+                                            b := to_key(S[sp - 1])
+                                            if super_put(super_home(f), b, S[sp], a) == false {
+                                                refused(a, b)
+                                            }
                                             S[sp - 1] := S[sp]
                                             pc := pc + 1
                                             continue
@@ -4749,9 +5569,16 @@ proc recover(e, base) {
         caught(e)
     }
     THROWN := false
+    # return(v) of a generator is on its way: catch blocks do not see it
+    alloc leaving := type_of(EXC) == 5
     loop true {
         alloc f := CUR
         alloc n := f[13]
+        if leaving {
+            loop n > 0 and length(f[8][n - 1]) < 4 {
+                n := n - 1
+            }
+        }
         if n > 0 {
             n := n - 1
             f[13] := n
@@ -5051,7 +5878,7 @@ proc gc_trace(h) {
         if HOST_TRACE != false {
             HOST_TRACE(h, o)
         }
-    } elif cls == 0 or cls == 12 or cls == 13 or cls == 14 or cls == 30 {
+    } elif cls == 0 or cls == 12 or cls == 13 or cls == 14 or cls == 22 or cls == 30 {
         gc_walk(x)
     }
     # 4 to 9 and 18 keep no objects: a boolean, a number, a string, a
@@ -5231,7 +6058,7 @@ proc init() {
     H[OBJECT_PROTO][4] := 4
     I[1] := OBJECT_PROTO
     alloc i := 2
-    loop i <= 31 {
+    loop i <= 33 {
         if i != 20 {
             alloc h := new_obj(0, OBJECT_PROTO)
             H[h][4] := 4
@@ -5244,6 +6071,9 @@ proc init() {
     }
     H[I[14]][1] := I[13]
     H[I[25]][1] := I[13]
+    H[I[28]][1] := I[29]
+    H[I[31]][1] := I[13]
+    def(I[31], "next", n_iter_next, 0)
     FUNCTION_PROTO := I[2]
     ARRAY_PROTO := I[3]
     STRING_PROTO := I[4]
@@ -5257,6 +6087,12 @@ proc init() {
     def(I[14], "next", n_gen_next, 1)
     def(I[14], "throw", n_gen_throw, 1)
     def(I[14], "return", n_gen_return, 1)
+    define_hidden(I[14], "@@toStringTag", "Generator")
+    define_hidden(I[28], "@@toStringTag", "AsyncGenerator")
+    def(I[29], "@@asyncIterator", n_iter_self, 0)
+    def(I[28], "next", n_agen_next, 1)
+    def(I[28], "throw", n_agen_throw, 1)
+    def(I[28], "return", n_agen_return, 1)
     return true
 }
 
@@ -5312,7 +6148,8 @@ proc exports() {
         same_value: same_value, loose_eq: loose_eq, is_neg_zero: is_neg_zero, div_f: div_f,
         div_slow: div_slow, mod_f: mod_f, mod_slow: mod_slow, pow_f: pow_f,
         instance_of: instance_of, has_in: has_in, get_global: get_global, make_iter: make_iter,
-        iter_step: iter_step, iter_list: iter_list, iter_result: iter_result,
+        iter_step: iter_step, iter_list: iter_list, iter_result: iter_result, iter_each: iter_each, iter_ask: iter_ask,
+        make_iter: make_iter, iter_close: iter_close, DONE: DONE,
         new_iter_object: new_iter_object, n_iter_next: n_iter_next, n_iter_self: n_iter_self,
         gen_resume: gen_resume, n_gen_next: n_gen_next, n_gen_throw: n_gen_throw,
         n_gen_return: n_gen_return, make_closure: make_closure, def_class: def_class,

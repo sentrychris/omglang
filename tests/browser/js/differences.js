@@ -6,12 +6,6 @@
 var b = [1, 2, 3]; b.length = 1; b[3] = 4;
 console.log(b.hasOwnProperty(1), Object.keys(b).join());            // false 0,3
 
-// A property can be hidden from loops one at a time, but read-only
-// is for a whole object (Object.freeze), not for one property.
-var o = {}; Object.defineProperty(o, "h", { value: 1 });
-o.h = 2;
-console.log(o.h, Object.keys(o).length);                            // 1 0
-
 // A string is a list of code points, not of UTF-16 units.
 console.log("😀".length, "😀".charCodeAt(0));                         // 2 55357
 

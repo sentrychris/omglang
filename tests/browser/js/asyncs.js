@@ -1,0 +1,44 @@
+// for await and async generators, down to the order in which they go on.
+const L=(...a)=>console.log(a.map(x=>{try{return typeof x=='string'?x:JSON.stringify(x)??String(x)}catch(e){return e.name}}).join(' '));
+const sleep=(n,v)=>new Promise(r=>setTimeout(r,n,v));
+const mk=(g,n=4)=>({[Symbol.asyncIterator](){let i=0;return{async next(v){g.push('n'+i);return i<n?{value:i++,done:false}:{value:'end',done:true}},async return(v){g.push('r');return{value:v,done:true}},}}});
+const syn=(g,n=4)=>({[Symbol.iterator](){let i=0;return{next(v){g.push('n'+i);return i<n?{value:sleep(1,i++),done:false}:{value:'end',done:true}},return(v){g.push('r');return{value:v,done:true}}}}});
+(async()=>{
+ const t=async(n,f)=>{const g=[];try{L(n,await f(g)??'-',g)}catch(e){L(n,'!',e?.message??e,g)}};
+ await t('break',async g=>{for await(const x of mk(g)){if(x==1)break}});
+ await t('return',async g=>{for await(const x of mk(g)){return x}});
+ await t('throw',async g=>{for await(const x of mk(g)){throw 'e'}});
+ await t('finish',async g=>{const o=[];for await(const x of mk(g))o.push(x);return o});
+ await t('sync',async g=>{const o=[];for await(const x of syn(g))o.push(x);return o});
+ await t('sync break',async g=>{for await(const x of syn(g))break});
+ await t('sync throw',async g=>{for await(const x of syn(g))throw 'q'});
+ await t('next rejects',async g=>{for await(const x of {[Symbol.asyncIterator]:()=>({next:()=>Promise.reject('nr'),return(){g.push('r');return{}}})});});
+ await t('next throws',async g=>{for await(const x of {[Symbol.asyncIterator]:()=>({next(){throw 'nt'},return(){g.push('r');return{}}})});});
+ await t('result no object',async g=>{for await(const x of {[Symbol.asyncIterator]:()=>({next:()=>1})});});
+ await t('yield* async',async g=>{async function*A(){const r=yield* mk(g,2);g.push(r);yield 'z'}const o=[];for await(const x of A())o.push(x);return o});
+ await t('yield* break',async g=>{async function*A(){try{yield* mk(g,2)}finally{g.push('fin')}}for await(const x of A())break});
+ await t('yield* sync',async g=>{async function*A(){const r=yield* syn(g,2);g.push(r)}const o=[];for await(const x of A())o.push(x);return o});
+ await t('yield* throw',async g=>{async function*B(){try{yield 1}catch(e){g.push('c'+e);yield 2}}async function*A(){yield* B()}const a=A();await a.next();return [await a.throw('T'),await a.next()]});
+ await t('yield* throw missing',async g=>{async function*A(){yield* mk(g)}const a=A();await a.next();return a.throw('T')});
+ await t('yield* return',async g=>{async function*B(){try{yield 1}finally{g.push('b');await sleep(2);yield 3}}async function*A(){yield* B()}const a=A();await a.next();return [await a.return('R'),await a.next(),await a.next()]});
+ await t('queue',async g=>{async function*A(){g.push('s');yield sleep(3,'a');g.push('m');yield 'b'}const a=A();const r=await Promise.all([a.next(),a.next(),a.return('x'),a.next()]);return r});
+ await t('yield rejected',async g=>{async function*A(){try{yield Promise.reject('rej')}catch(e){g.push(e);yield 'after'}}const a=A();return [await a.next(),await a.next()]});
+ await t('return promise',async g=>{async function*A(){return sleep(1,'val')}return A().next()});
+ await t('return rejected',async g=>{async function*A(){try{return Promise.reject('rr')}catch(e){g.push('caught '+e)}}return A().next()});
+ await t('return(rejected)',async g=>{async function*A(){try{yield 1}catch(e){g.push('caught '+e);yield 5}}const a=A();await a.next();return a.return(Promise.reject('RP'))});
+ await t('return() unstarted',async g=>{async function*A(){g.push('no')}const a=A();return [await a.return(sleep(1,'k')),await a.next()]});
+ await t('throw unstarted',async g=>{async function*A(){g.push('no')}const a=A();try{await a.throw('u')}catch(e){g.push(e)}return a.next()});
+ await t('labels',async g=>{o:for(const y of [1,2])for await(const x of mk(g)){if(x==1)continue o}});
+ await t('nested finally',async g=>{for await(const x of mk(g)){try{for(const z of [1,2])try{return z}finally{g.push('f1')}}finally{g.push('f2')}}});
+ await t('method',async g=>{class S{#n=2;async *[Symbol.asyncIterator](){while(this.#n--)yield this.#n}}const o=[];for await(const x of new S)o.push(x);return o});
+ await t('arrow this',async g=>{const o={v:1,async *m(){const f=()=>this.v;yield f()}};return o.m().next()});
+ const G=(async function*(){}).constructor;L(G.name,Object.prototype.toString.call((async function*(){})()),Object.prototype.toString.call(function*(){}));
+ // order of ticks
+ const ord=[];const p=(n,k)=>{let q=Promise.resolve();for(let i=0;i<k;i++)q=q.then(()=>ord.push(n+i))};
+ p('t',12);
+ (async()=>{for await(const x of [1,2])ord.push('fa'+x);ord.push('fe')})();
+ (async()=>{async function*A(){yield 1;yield 2}for await(const x of A())ord.push('ag'+x);ord.push('ae')})();
+ (async()=>{ord.push('aw'+await 1);ord.push('aw'+await Promise.resolve(2))})();
+ (async()=>{const f=async()=>Promise.resolve(3);ord.push('rp'+await f())})();
+ await sleep(5);L(ord.join(' '));
+})();
