@@ -37,7 +37,7 @@ five that give it sound, then the video tools built on them.
 | `window_draw(win, pixels, width)` | Show a picture: a list with one int per pixel. |
 | `window_poll(win)` | The next thing that happened to the window, or `false`. Never waits. |
 | `window_title(win, title)` | Give the window a new title. |
-| `window_cursor(win, shape)` | The shape of the pointer over the window: `"arrow"`, `"hand"` or `"text"`. |
+| `window_cursor(win, shape)` | The shape of the pointer over the window: `"arrow"`, `"hand"` or `"text"`, `"wait"` while the program is busy, `"move"`, and for an edge that can be dragged `"size-h"` (left and right), `"size-v"` (up and down), `"size-down"` (along `\`) and `"size-up"` (along `/`). |
 | `clipboard_get(win)` | The text on the system's clipboard; `""` when it holds none. |
 | `clipboard_set(win, text)` | Put a text on the system's clipboard. |
 | `window_close(win)` | Close it. |
@@ -121,14 +121,36 @@ that leaves the window still ends with its `"up"`.
 paste finds it, and `clipboard_get` returns what another program (or
 this one) copied. On Linux the text stays with the program that copied
 it and is handed over when someone pastes, as X11 has it, so it is
-gone once the window closes unless a clipboard manager kept a copy.
+gone once the program's last window closes unless a clipboard manager
+kept a copy. All windows of a program share the one clipboard; which of
+them is named makes no difference.
+
+**Several windows.** `window_open` can be called again while a window is
+open, up to 64 of them. Each has a handle, a picture, a title and a
+pointer shape of its own, and `window_poll(win)` tells what happened to
+that one: what the user did elsewhere waits until the program asks about
+that window. So the loop above becomes a loop over the windows:
+
+```omg
+for win in windows {
+    alloc ev := window_poll(win)
+    loop ev != false {
+        handle(win, ev)
+        ev := window_poll(win)
+    }
+}
+```
+
+A window that has been covered is painted again whichever window the
+program asks about. A window it does not ask about at all, because a
+question has to be answered in another one first, keeps up to 1024
+events on Linux, and of the places the pointer went to only the last.
 
 Call `window_poll` often, in a loop until it returns `false`. It is
 also what keeps the window alive: a program that stops calling it has
 a window the system reports as not responding.
 
-**Limits.** One window at a time. There is no text drawing: it is a
-surface for pictures, and a program that wants letters draws them
+**Limits.** There is no text drawing: it is a surface for pictures, and a program that wants letters draws them
 itself. A program that has a window is still a console
 program: `emit` goes to the terminal it was started from.
 

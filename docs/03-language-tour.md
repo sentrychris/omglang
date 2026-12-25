@@ -622,8 +622,9 @@ server built on them.
 `["down", x, y, button]`, `["up", x, y, button]`, `["wheel", x, y, turn]`,
 `["resize", w, h]`, `["close"]`), `window_title(win, title)`,
 `window_cursor(win, shape)`, `clipboard_get(win)`,
-`clipboard_set(win, text)`, `window_close(win)`. On Linux and Windows,
-in programs run by `omg` or built to machine code.
+`clipboard_set(win, text)`, `window_close(win)`. A program can have
+several windows, and polls each. On Linux and Windows, in programs run
+by `omg` or built to machine code.
 [10-video.md](10-video.md) has the details, and a video player built
 on them.
 

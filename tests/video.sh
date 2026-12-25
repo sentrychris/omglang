@@ -376,7 +376,7 @@ TypeError: window_draw() expects every pixel to be an integer
 
 
 
-ValueError: window_cursor: the shape must be \"arrow\", \"hand\" or \"text\"
+ValueError: window_cursor: the shape must be \"arrow\", \"hand\", \"text\", \"wait\", \"move\", \"size-h\", \"size-v\", \"size-down\" or \"size-up\"
 copied by omg
 
 ValueError: window_poll(): no such window
@@ -397,6 +397,12 @@ window_checks() {
     "$OMG_NATIVE" --build "$TMPDIR_TEST/window.omg" "$TMPDIR_TEST/window-built" >/dev/null 2>&1
     assert_eq "a window opens, takes a picture and closes (built)" "$window_want" \
         "$("$TMPDIR_TEST/window-built" 2>&1 | tr -d '\r')"
+    # Several windows, each with its own keys, pointer, picture and end.
+    out=$("$OMG_NATIVE" tests/video/windows_test.omg 2>&1 | tr -d '\r')
+    assert_eq "several windows at once (interpreted)" "all passed" "$(printf '%s\n' "$out" | grep -v '^ok: ')"
+    "$OMG_NATIVE" --build tests/video/windows_test.omg "$TMPDIR_TEST/windows-test" >/dev/null 2>&1
+    out=$("$TMPDIR_TEST/windows-test" 2>&1 | tr -d '\r')
+    assert_eq "several windows at once (built)" "all passed" "$(printf '%s\n' "$out" | grep -v '^ok: ')"
     # The player, start to finish: --fast shows every picture without
     # waiting for its time.
     "$OMG_NATIVE" --build tools/video/play.omg "$TMPDIR_TEST/play" >/dev/null 2>&1

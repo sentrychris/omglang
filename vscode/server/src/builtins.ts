@@ -1312,7 +1312,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 3, maxArgs: 3,
         summary: 'Opens a window to draw pictures in.',
-        details: 'A program has one window at a time. On Linux the runtime speaks to the X server that `DISPLAY` names; on Windows it asks user32. Nothing is linked in for either. Only in a program run by `omg` or built to machine code: built through C or as JavaScript, it raises a `ValueError`, as it does when there is no display.',
+        details: 'A program can have up to 64 windows, and asks each what happened to it with `window_poll`. On Linux the runtime speaks to the X server that `DISPLAY` names; on Windows it asks user32. Nothing is linked in for either. Only in a program run by `omg` or built to machine code: built through C or as JavaScript, it raises a `ValueError`, as it does when there is no display.',
         returns: 'A handle for the other `window_` builtins.',
         returnType: 'int',
         example: 'alloc win := window_open("hello", 320, 240)\nalloc pixels := list_repeat(255 * 65536, 320 * 240)\nwindow_draw(win, pixels, 320)\nsleep_ms(2000)\nwindow_close(win)',
@@ -1371,11 +1371,11 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         signatures: ['window_cursor(window, shape)'],
         params: [
             { name: 'window', doc: 'A handle from `window_open`.' },
-            { name: 'shape', doc: '`"arrow"`, `"hand"` or `"text"`.' }
+            { name: 'shape', doc: '`"arrow"`, `"hand"`, `"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"` or `"size-up"`.' }
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Sets the shape of the pointer over the window.',
-        details: 'The arrow is the usual pointer, the hand the one shown over something to click, and `"text"` the bar shown over text. Any other shape is a `ValueError`.',
+        details: 'The arrow is the usual pointer, the hand the one shown over something to click, and `"text"` the bar shown over text. `"size-h"` and `"size-v"` are for an edge that is dragged left and right or up and down, `"size-down"` and `"size-up"` for a corner, along `\\` and `/`. Any other shape is a `ValueError`.',
         returns: 'Nothing.',
         example: 'alloc win := window_open("point at me", 200, 100)\nwindow_cursor(win, "hand")',
         runnable: false,

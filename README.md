@@ -1062,11 +1062,11 @@ Always available, no import needed.
 | `tcp_nonblocking(h, on)`       | with it on, `tcp_accept` and `tcp_read` return `false` rather than wait, and `tcp_write` sends what fits |
 | `tcp_poll(reads, writes, ms)`  | wait until one of these sockets, pipes or files can be read or written, or `ms` pass; returns `[readable, writable]` |
 | **A window**                   | (programs run by `omg` or built to machine code, on Linux and Windows; see [docs/10-video.md](docs/10-video.md)) |
-| `window_open(title, w, h)`     | open a window `w` x `h` pixels inside; returns a handle |
+| `window_open(title, w, h)`     | open a window `w` x `h` pixels inside; returns a handle. There can be several |
 | `window_draw(win, pixels, width)` | show a picture: a list with one int per pixel (`red * 65536 + green * 256 + blue`), in rows of `width`; scaled to fit the window |
 | `window_poll(win)`             | what happened to the window: `false`, `["key", name, held]`, `["move", x, y]`, `["down", x, y, button]`, `["up", x, y, button]`, `["wheel", x, y, turn]`, `["resize", w, h]` or `["close"]`; never waits |
 | `window_title(win, title)`     | give the window a new title                           |
-| `window_cursor(win, shape)`    | the pointer over the window: `"arrow"`, `"hand"` or `"text"` |
+| `window_cursor(win, shape)`    | the pointer over the window: `"arrow"`, `"hand"`, `"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"` or `"size-up"` |
 | `clipboard_get(win)`           | the text on the system's clipboard, `""` when there is none |
 | `clipboard_set(win, text)`     | put a text on the system's clipboard                  |
 | `window_close(win)`            | close the window                                      |

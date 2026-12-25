@@ -1,0 +1,256 @@
+;;;omg
+# Several windows in one program. The other side of each check is played
+# here as well: this program connects to the X server a second time, as a
+# stranger, and presses keys, moves the pointer and looks at what is on
+# the screen. On Windows it posts the messages. Run by tests/video.sh.
+
+import "std/ffi" as ffi
+
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+}
+
+proc kind_of(run) {
+    try { run() } except e { return e[0:str_find(e, ":")] }
+    return "no error"
+}
+
+# --- the stranger, on X -------------------------------------------------
+
+proc u16(v) { return [v & 255, (v >> 8) & 255] }
+proc u32(v) { return [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255] }
+proc get16(b, i) { return b[i] | b[i + 1] << 8 }
+proc get32(b, i) { return b[i] | b[i + 1] << 8 | b[i + 2] << 16 | b[i + 3] << 24 }
+
+proc x_stranger() {
+    alloc display := env_get("DISPLAY")
+    alloc number := display[str_find(display, ":") + 1:]
+    if str_find(number, ".") >= 0 { number := number[0:str_find(number, ".")] }
+    alloc h := tcp_connect("unix:/tmp/.X11-unix/X" + number, 0)
+
+    proc exactly(n) {
+        alloc all := to_bytes([])
+        loop length(all) < n { all := all + tcp_read(h, n - length(all)) }
+        return all
+    }
+    # Send a request and, when it has one, take its reply.
+    proc ask(op, data, body, reply) {
+        loop length(body) % 4 != 0 { append(body, 0) }
+        tcp_write(h, [op, data] + u16(1 + length(body) // 4) + body)
+        if not reply { return none }
+        alloc head := exactly(32)
+        loop head[0] == 34 { head := exactly(32) }      # everybody hears of a new keyboard
+        if head[0] != 1 { panic("the X server answered " + head[0] + " " + head[1] + " to request " + op) }
+        return head + exactly(get32(head, 4) * 4)
+    }
+
+    tcp_write(h, [108, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    alloc head := exactly(8)
+    if head[0] != 1 { panic("the X server does not want a stranger") }
+    alloc hello := head + exactly(get16(head, 6) * 4)
+    alloc screen := 40 + (get16(hello, 24) + 3) // 4 * 4 + hello[29] * 8
+    alloc root := get32(hello, screen)
+    alloc first := hello[34]
+    alloc codes := hello[35] - first + 1
+
+    proc window(title) {
+        alloc tree := ask(15, 0, u32(root), true)
+        for i in 0..get16(tree, 16) {
+            alloc id := get32(tree, 32 + i * 4)
+            alloc name := ask(20, 0, u32(id) + u32(39) + u32(31) + u32(0) + u32(100), true)
+            if bytes_to_string(name[32:32 + get32(name, 16)]) == title { return id }
+        }
+        return none
+    }
+    # What a server that gave us a reply has done, it has done before that.
+    proc settled() { ask(43, 0, [], true) }
+    proc event(id, ev) {
+        loop length(ev) < 32 { append(ev, 0) }
+        ask(25, 0, u32(id) + u32(0) + ev, false)
+    }
+    proc pointer(id, code, detail, x, y) {
+        event(id, [code, detail, 0, 0] + u32(0) + u32(root) + u32(id) + u32(0) + u16(0) + u16(0) + u16(x) + u16(y) + u16(0) + [1, 0])
+    }
+    proc keycode(sym) {
+        alloc map := ask(101, 0, [first, codes], true)
+        for i in 0..codes {
+            if get32(map, 32 + i * map[1] * 4) == sym { return first + i }
+        }
+        panic("no key has the symbol " + sym)
+    }
+    return {
+        window: window,
+        settled: settled,
+        key: proc(id, letter) { pointer(id, 2, keycode(string_bytes(letter)[0]), 1, 1) },
+        move: proc(id, x, y) { pointer(id, 6, 0, x, y) },
+        ask_to_close: proc(id) {
+            alloc names := ["WM_PROTOCOLS", "WM_DELETE_WINDOW"]
+            alloc atoms := [get32(ask(16, 0, u16(length(n)) + [0, 0] + [b for b in string_bytes(n)], true), 8) for n in names]
+            event(id, [33, 32, 0, 0] + u32(id) + u32(atoms[0]) + u32(atoms[1]))
+        },
+        # Something that covered the window has gone.
+        wipe: proc(id) {
+            ask(61, 0, u32(id) + u32(0) + u32(0), false)
+            event(id, [12, 0, 0, 0] + u32(id) + u16(0) + u16(0) + u16(1000) + u16(1000) + u16(0))
+        },
+        pixel: proc(id, x, y) {
+            alloc image := ask(73, 2, u32(id) + u16(x) + u16(y) + u16(1) + u16(1) + u32(4294967295), true)
+            return get32(image, 32) & 16777215
+        },
+        # A key of another keyboard: the server is told what is on it, and
+        # then the last key it has is pressed.
+        foreign_key: proc(id, sym) {
+            ask(100, 1, [first + codes - 1, 1, 0, 0] + u32(sym), false)
+            settled()
+            pointer(id, 2, first + codes - 1, 1, 1)
+        }
+    }
+}
+
+# --- the stranger, on Windows -------------------------------------------
+
+proc windows_stranger() {
+    alloc user := ffi.Library("user32.dll")
+    alloc gdi := ffi.Library("gdi32.dll")
+    alloc find := user.bind("FindWindowA", "ptr:ptr,str")
+    alloc post := user.bind("PostMessageA", "i32:ptr,u32,i64,i64")
+    alloc invalidate := user.bind("InvalidateRect", "i32:ptr,ptr,i32")
+    alloc get_dc := user.bind("GetDC", "ptr:ptr")
+    alloc release := user.bind("ReleaseDC", "i32:ptr,ptr")
+    alloc get_pixel := gdi.bind("GetPixel", "u32:ptr,i32,i32")
+    return {
+        window: proc(title) { return find(none, title) },
+        settled: proc() { },
+        key: proc(id, letter) { post(id, 258, string_bytes(letter)[0], 0) },
+        move: proc(id, x, y) { post(id, 512, 0, x | y << 16) },
+        ask_to_close: proc(id) { post(id, 16, 0, 0) },
+        wipe: proc(id) { invalidate(id, none, 1) },
+        pixel: proc(id, x, y) {
+            alloc dc := get_dc(id)
+            alloc c := get_pixel(dc, x, y)
+            release(id, dc)
+            return (c & 255) << 16 | c & 65280 | c >> 16 & 255
+        },
+        foreign_key: none
+    }
+}
+
+# Only Windows has this library.
+alloc on_x := kind_of(proc() { ffi_close(ffi_open("user32.dll")) }) != "no error"
+alloc other := on_x ? x_stranger() : windows_stranger()
+
+# --- the checks ---------------------------------------------------------
+
+proc fill(win, w, h, colour) { window_draw(win, list_repeat(colour, w * h), w) }
+
+# What a window has to say about keys, closing and the pointer; whatever
+# the system adds on its own (a first size, a repaint) is left out.
+proc events(win) {
+    alloc all := []
+    other.settled()
+    for i in 0..10 {
+        loop true {
+            alloc ev := window_poll(win)
+            if ev == false { break }
+            if ev[0] in ["key", "close", "move"] { append(all, ev) }
+        }
+        if length(all) > 0 { return all }
+        sleep_ms(20)
+    }
+    return all
+}
+
+# Wait for a pixel to have a colour while only `win` is asked for events.
+proc becomes(win, id, colour) {
+    for i in 0..50 {
+        window_poll(win)
+        if other.pixel(id, 5, 5) == colour { return true }
+        sleep_ms(20)
+    }
+    return other.pixel(id, 5, 5)
+}
+
+alloc a := window_open("omg window a", 160, 90)
+alloc b := window_open("omg window b", 200, 100)
+check("two windows", [a, b], [1, 2])
+fill(a, 160, 90, 0xff0000)
+fill(b, 200, 100, 0x0000ff)
+events(a)
+events(b)
+alloc ida := other.window("omg window a")
+alloc idb := other.window("omg window b")
+check("both are there", ida != none and idb != none and ida != idb, true)
+
+other.key(idb, "x")
+other.key(ida, "y")
+other.key(idb, "z")
+check("a key for the first", events(a), [["key", "y", 0]])
+check("and two for the second", events(b), [["key", "x", 0], ["key", "z", 0]])
+
+# Nobody asks about the second for a long time.
+for i in 0..3000 { other.move(idb, i % 150, i % 90) }
+other.key(idb, "x")
+check("nothing for the first", events(a), [])
+alloc last := events(b)
+check("where the pointer ended up, and the key", last[length(last) - 2:], [["move", 2999 % 150, 2999 % 90], ["key", "x", 0]])
+
+window_title(b, "omg window two")
+check("a title of its own", [other.window("omg window two") != none, other.window("omg window a") != none], [true, true])
+for shape in ["hand", "text", "wait", "move", "size-h", "size-v", "size-down", "size-up", "arrow"] {
+    window_cursor(b, shape)
+}
+check("no such shape", kind_of(proc() { window_cursor(b, "paw") }), "ValueError")
+
+other.ask_to_close(idb)
+if on_x {
+    check("asked to close", events(b), [["close"]])
+} else {
+    # Windows closes it itself, and the program hears of it.
+    check("closed", events(b), [["close"]])
+}
+check("the first is not", events(a), [])
+window_close(b)
+check("the second is gone", kind_of(proc() { window_poll(b) }), "ValueError")
+other.key(ida, "q")
+check("the first goes on", events(a), [["key", "q", 0]])
+
+clipboard_set(a, "kept")
+alloc c := window_open("omg window c", 200, 100)
+check("the free place is used again", c, 2)
+check("it is not told what the one before it was", events(c), [])
+alloc idc := other.window("omg window c")
+check("one clipboard for all", clipboard_get(c), "kept")
+clipboard_set(c, "stays")
+fill(c, 200, 100, 0x00ff00)
+check("its picture", becomes(c, idc, 0x00ff00), true)
+other.wipe(idc)
+check("is painted again while the first is asked", becomes(a, idc, 0x00ff00), true)
+window_close(c)
+check("what a closed window copied", clipboard_get(a), "stays")
+
+if on_x {
+    # Old key symbols, from before Unicode: a Polish, a Cyrillic, a Greek
+    # and a Hebrew letter and the euro sign; and a new one.
+    for pair in [[0x1b1, "ą"], [0x6c1, "а"], [0x7e1, "α"], [0xce0, "א"], [0x20ac, "€"], [0x13bd, "œ"], [0x1000416, "Ж"]] {
+        other.foreign_key(ida, pair[0])
+        check("the key " + pair[1], events(a), [["key", pair[1], 0]])
+    }
+}
+
+alloc many := [a]
+loop length(many) < 64 { append(many, window_open("omg window " + length(many), 20, 20)) }
+check("sixty-four are enough", kind_of(proc() { window_open("one more", 20, 20) }), "ValueError")
+for win in many { window_close(win) }
+alloc again := window_open("omg window again", 30, 30)
+check("and from the start", [again, events(again)], [1, []])
+window_close(again)
+
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)
