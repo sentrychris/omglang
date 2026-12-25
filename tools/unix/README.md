@@ -33,6 +33,7 @@ mistake, never ignored.
 | `comm` | `-1 -2 -3 -z`, `--total`, `--check-order`, `--nocheck-order`, `--output-delimiter=TEXT` | |
 | `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
 | `csplit` | `-k -s -z -f BEGINNING -n DIGITS -b FORMAT`, `--suppress-matched` | Cuts at `NUMBER`, `/RE/+N` or `%RE%`, and `{N}` or `{*}` times more. See [expressions](#expressions) |
+| `curl` | `-o FILE -O -J -R -C OFFSET`, `--output-dir`, `--create-dirs`; `-X METHOD -H HEADER -A -e -r -u -b -c -I -G`, `-d` and its like, `--json`, `-F -T`; `-L -f -i -D FILE -s -S -v -w FORMAT -m SECONDS -x PROXY -U`, `--retry`, `--compressed`, `--cacert FILE`, `--resolve`, `--unix-socket`, `--limit-rate` and others, see `--help` | HTTP and HTTPS. See [the network](#the-network) |
 | `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |
 | `date` | `-d DATE -f FILE -r FILE -s DATE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT`, `MMDDhhmm[[CC]YY][.ss]` | `-s` and the bare digits set the clock, for root. Dates are explained [below](#dates) |
 | `dd` | `if= of= bs= ibs= obs= cbs= count= skip= seek= conv= iflag= oflag= status=` | `conv=` has `lcase ucase swab sync noerror notrunc nocreat excl sparse block unblock ascii ebcdic ibm` |
@@ -61,6 +62,7 @@ mistake, never ignored.
 | `id`, `whoami` | `-u -g -G -n` | `id NAME` says it about somebody else |
 | `iconv` | `-f SET -t SET -c -l -s -o FILE`, `//TRANSLIT`, `//IGNORE` | About 60 character sets, among them those of Windows, DOS and the Macintosh, Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR, Big5 and GB 18030 |
 | `install` | `-c -d -D -m MODE -o OWNER -g GROUP -p -T -v -t DIR` | A file that is there is replaced, not written into, so a program that is running goes on as it was |
+| `ip` | `-4 -6 -br -o -s`; `address`, `link`, `route`, `neighbour`, `maddress`, `route get ADDRESS` | Only shows. Changes are for `net` |
 | `join` | `-a FILE -v FILE -e TEXT -i -j FIELD -1 FIELD -2 FIELD -o FORMAT -t SIGN -z`, `--header`, `--check-order`, `--nocheck-order` | |
 | `kill` | `-SIGNAL -s SIGNAL -l` | By name or number. `kill -- -5` is for the group 5; `-1`, which means every program, is refused |
 | `killall` | `-SIGNAL -I -q -v -w -u USER` | By the exact name |
@@ -72,6 +74,8 @@ mistake, never ignored.
 | `mkdir` | `-p -v -m MODE` | |
 | `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | |
 | `mv` | `-f -i -n -T -v -t DIR` | To another disk it copies under a passing name, renames, then removes: nothing is lost when that ends in the middle |
+| `nc` | `-l -k -z -v -C -d -n -U -4 -6 -w SECONDS -q SECONDS -p PORT` | TCP, and sockets that are files. No `-u` and no `-N` yet, see [the network](#the-network) |
+| `net` | `show`, `dhcp`, `ADDRESS/BITS [ROUTER [NAME-SERVER]]`, `dns ADDRESS`, `ipv6 on` or `off`, `--root DIR` | How the network is, in words, and the settings in `/etc/network`. Only for OMG OS, see [there](../os/README.md) |
 | `nl` | `-b -h -f STYLE -d SIGNS -i STEP -l LINES -n FORM -p -s TEXT -v FIRST -w WIDTH` | |
 | `nohup` | | What the program writes to a terminal goes to `nohup.out`, which only you can read |
 | `od` | `-A BASE -j SKIP -N COUNT -t TYPE -v -w WIDTH -S LENGTH`, `--endian`, `-a -b -c -d -f -h -i -l -o -s -x` | |
@@ -95,6 +99,7 @@ mistake, never ignored.
 | `sleep` | | `0.5`, `2m`, `1h`, several add up |
 | `sort` | `-b -d -f -g -h -i -M -n -r -R -V -c -C -m -s -u -z -k FROM[,TO] -t SIGN -o FILE`, `--files0-from` | By bytes, as GNU's does with `LC_ALL=C` |
 | `split` | `-l LINES -b SIZE -C SIZE -n PIECES -a LENGTH -d -x -e -t SIGN`, `--additional-suffix`, `--filter=COMMAND`, `--verbose` | |
+| `ss` | `-t -u -w -x -a -l -n -4 -6 -e -o -p -H -s`, `state NAME`, `exclude NAME`, filters such as `sport = :22 and not dst 10.0.0.0/8` | What sockets there are. How many may wait at a listening one is not known, and shown as 0 |
 | `stat` | `-L -f -t -c FORMAT`, `--printf=FORMAT` | When a file was made is not known |
 | `strings` | `-a -f -n LENGTH -t BASE` | |
 | `tail` | `-n LINES -c BYTES -f -F -q -v -z -s SECONDS`, `--pid`, `--retry`, `-5`, `+5` | `-f` looks every second, or as `-s` says |
@@ -118,6 +123,7 @@ mistake, never ignored.
 | `uuencode`, `uudecode` | `-m`; `-c -o FILE` | |
 | `watch` | `-n SECONDS -t -e -g -x` | Shows only what a command writes, without colours |
 | `wc` | `-c -m -l -w -L`, `--total`, `--files0-from` | |
+| `wget` | `-O FILE -P DIR -c -nc -N -i FILE -t N -T SECONDS -w SECONDS -U -S -q -nv -o FILE`, `--spider`, `--header`, `--post-data` and its like, `--method`, `--user`, `--password`, `--content-disposition`, `--max-redirect`, `--limit-rate`, `--load-cookies`, `--save-cookies`, `--ca-certificate` and others, see `--help` | HTTP and HTTPS. See [the network](#the-network) |
 | `which` | `-a` | |
 | `who` | `-b -H -m -q -s -u`, `am i` | |
 | `xargs` | `-0 -a FILE -d SIGN -E END -I NAME -L LINES -n COUNT -o -P COUNT -p -r -s SIZE -t -x` | |
@@ -208,6 +214,35 @@ no other programs. `more` is the same but that it ends when the text does.
 
 `top` shows what keeps the computer busy. `P M T N` are its orders, `R` turns
 them around, `k` ends a program, `u` shows one user's, `h` lists the rest.
+
+## The network
+
+`curl` and `wget` speak HTTP/1.1, with and without TLS, and nothing else: no FTP,
+no HTTP/2. For what `tests/unix/curl.sh` and `wget.sh` ask, they save the same
+files, send the same bytes and end with the same numbers as curl 8.5 and wget 1.21.
+What they say on the way is worded differently.
+
+- Certificates are always checked, against the authorities on Mozilla's list, those
+  in `/etc/ca.pem` and the ones that `--cacert` or `--ca-certificate` names. There is
+  no `-k` and no `--no-check-certificate`. A certificate that its authority has
+  revoked is refused; the real ones do not look that up by themselves.
+- A name, a password and cookies go to nobody else when an answer leads to another
+  server.
+- `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` in the environment count.
+  Only proxies that are asked by HTTP are known, no SOCKS.
+- `curl` has no settings file, `-K`, `-n` and `-Z`. `wget` does not follow the links
+  of pages: `-r` and what goes with it are not there. A body in pieces that ends too
+  early is an error for our `wget`, and none for the usual one.
+- `-4` and `-6` need an address: names are looked up for both kinds, IPv4 first.
+
+`nc` cannot tell the other side that nothing more comes while it still listens
+itself, because the language has no call for that yet. So `-q` hangs up, and there is
+no `-N`. UDP is missing too.
+
+`ip`, `ss` and `net` read `/proc/net`. Ports have names where `/etc/services`
+is a list of them; on OMG OS a folder has that name, so ports are numbers there.
+For trying them out, `PROC_ROOT` in the environment names another folder for
+`ss`, and `--root` one for `net`.
 
 ## Different from GNU's
 
@@ -304,6 +339,9 @@ lie on the disk.
 `truncate`, `link`, `mkfifo`, `nice` or `stty` yet: OMG has no calls for
 these.
 
+There is no `ping`, `traceroute` or `host`, for the same reason. An address
+of IPv6 in `https://[...]/` has never been tried with a real server.
+
 ## Going through folders
 
 A path is looked up anew by each call, and a folder on the way may have
@@ -322,14 +360,18 @@ runs, and these in none of 1,900.
 ## Tests
 
 `tests/run.sh unix` runs the scripts in `tests/unix/` and compares what they
-print with what the GNU commands printed for the same scripts.
+print with what the GNU commands printed for the same scripts. `curl` and `wget`
+talk to [`webserver.omg`](../../tests/unix/webserver.omg) there, a server that also
+does what servers should not do and writes down what it was asked.
 
 `tests/run.sh os-unix` runs the same scripts inside OMG OS, in QEMU and in
 its own shell. Their answers are the same there, except where the system
 is another one: programs with the rights of their file's owner do not
 exist (`chmod u+s` is refused), a directory has no size, nothing counts
-links, devices have no numbers, a file has one time and not three, and `df /proc` has nothing to say. Scripts
-therefore keep to what every `sh` knows.
+links, devices have no numbers, a file has one time and not three, and
+`df /proc` has nothing to say. Scripts therefore keep to what every `sh`
+knows. `tests/os-unix/network.sh` runs only there: it asks and changes the
+network of the machine itself.
 
 [`tests/unix/compare.py`](../../tests/unix/compare.py) looks for what the
 scripts do not have: it makes up calls, and shows where a GNU command of this
