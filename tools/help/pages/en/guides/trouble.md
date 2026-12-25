@@ -1,0 +1,62 @@
+# When something goes wrong
+
+What to try, and where to look.
+
+## A program does not answer
+
+After five seconds its window turns pale, and a message asks whether to end it.
+Its button in the bar has "End program" in the menu of the right button. The
+[system monitor](../programs/monitor.md) can end everything that is yours, and so can
+[kill](../commands/kill.md) in the terminal. What was not saved in it is lost; the text editor
+keeps your text all the same.
+
+## The desktop does not answer
+
+`Ctrl+Alt+Backspace` ends it and all programs in it, and brings the login screen.
+
+## The disk is full
+
+Empty the bin, and look with [Disk space](../programs/space.md) at what is large. As
+long as nothing fits, programs cannot save.
+
+## No network
+
+The page "Network" of the settings says what the computer knows. In the terminal:
+
+    cat /proc/net/status
+
+- `card none`: there is no card, or one that OMG OS does not know.
+- `link down`: look at the cable.
+- `state asking`: the router has not given out an address yet. Is it on?
+- `state taken`: another computer has the address that was typed in by hand.
+- A page by its name does not open, but others do: the server is away, not your
+  network.
+- Others cannot reach a program here: it needs a rule, see
+  [The network](network.md).
+
+## No sound
+
+Is it muted? The bar has a sign with a loudspeaker, and in it a slider for each
+program. If there is no sign, no sound card was found, or the service has ended:
+`service log sound` says why, and `admin service restart sound` starts it again.
+
+## Wrong letters
+
+Choose your keyboard on the page "Keyboard" of the settings. On keyboards with
+two alphabets the sign in the bar says which one is on.
+
+## A command says "Permission denied"
+
+The file belongs to somebody else. `ls -l` says to whom. For the system's own
+files there is [admin](../commands/admin.md).
+
+## Somebody should look at it
+
+These say most to somebody who knows the system:
+
+    uname -a
+    dmesg > kernel.txt
+    service > services.txt
+
+They can be sent as files. Read them before: the names of your files and
+programs can be in them.
