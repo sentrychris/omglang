@@ -1,0 +1,241 @@
+# tools/os/kernel/tcp_rate.omg
+#
+# How much TCP may have on its way at once (CWND). tcp_loss.omg finds out what is lost.
+#
+# At first that is twice as much after each round trip, until something gets lost, or
+# until the round trips take longer, which means that a queue fills up somewhere
+# (HyStart++, RFC 9406). A loss takes it down to seven tenths, evenly over one round trip
+# (PRR, RFC 6937). From there on it follows CUBIC (RFC 9438): quickly up to near where the
+# loss was, slowly around that, and then faster and faster. It goes by time and not by
+# round trips, so a connection to the other side of the world gets its share as well.
+# Where one segment more for each round trip, as it was before CUBIC, is faster, that
+# holds. A program that has little to send does not make it grow.
+#
+# When it turns out that nothing was lost, because everything that was sent again
+# arrived twice, all goes back to what it was.
+
+alloc RATE_FIRST        := 10              # segments
+alloc RATE_NO_LOSS      := 1 << 30         # SSTHRESH before the first loss
+alloc RATE_AT_ONCE      := 8               # segments that one acknowledgement can add
+
+alloc ROUND_SAMPLES     := 8               # so many round trips say how long one takes
+alloc ROUND_LATER_LEAST := 4_000           # so much longer is a sign, in microseconds
+alloc ROUND_LATER_MOST  := 16_000
+alloc ROUND_CAREFUL     := 5               # rounds with a quarter of the growth
+
+proc tcp_rate_start(sk) {
+    tk_set(sk, TK_CWND, RATE_FIRST * tk(sk, TK_MSS))
+    tk_set(sk, TK_SSTHRESH, RATE_NO_LOSS)
+    return tk_set(sk, TK_ROUND_END, tk(sk, TK_SND_NXT))
+}
+
+# === Down ===================================================================
+
+# The rate goes down, and may have to go up again (tcp_undo).
+proc tcp_slow_down(sk, mode) {
+    alloc mss := tk(sk, TK_MSS)
+    alloc cwnd := tk(sk, TK_CWND)
+    alloc flight := seq_diff(tk(sk, TK_SND_NXT), tk(sk, TK_SND_UNA))
+    if mode == TM_SLOW {
+        flight := min2(flight, cwnd)
+    }
+    tk_set(sk, TK_OLD_CWND, cwnd)
+    tk_set(sk, TK_OLD_SSTHRESH, tk(sk, TK_SSTHRESH))
+    tk_set(sk, TK_OLD_TOP, tk(sk, TK_TOP))
+    tk_set(sk, TK_UNDO, tk(sk, TK_SND_UNA))
+    tk_set(sk, TK_UNDO_COUNT, 0)
+    # A loss below the last one: somebody else has come, who needs room.
+    tk_set(sk, TK_TOP, cwnd < tk(sk, TK_TOP) ? __udiv(cwnd * 17, 20) : cwnd)
+    tk_set(sk, TK_CUBE_SINCE, 0)
+    tk_set(sk, TK_SSTHRESH, max2(__udiv(flight * 7, 10), 2 * mss))
+    tk_set(sk, TK_RECOVER, tk(sk, TK_SND_MAX))
+    tk_set(sk, TK_MODE, mode)
+    tk_set(sk, TK_PRR_FLIGHT, max2(flight, mss))
+    tk_set(sk, TK_PRR_DELIVERED, 0)
+    tk_set(sk, TK_PRR_OUT, 0)
+    return 0
+}
+
+# Everything that was sent again has arrived twice: it was only late.
+proc tcp_undo(sk) {
+    tk_set(sk, TK_CWND, max2(tk(sk, TK_CWND), tk(sk, TK_OLD_CWND)))
+    tk_set(sk, TK_SSTHRESH, max2(tk(sk, TK_SSTHRESH), tk(sk, TK_OLD_SSTHRESH)))
+    tk_set(sk, TK_TOP, tk(sk, TK_OLD_TOP))
+    tk_set(sk, TK_CUBE_SINCE, 0)
+    tk_set(sk, TK_UNDO, -1)
+    tk_set(sk, TK_MODE, TM_OPEN)
+    tcp_undone += 1
+    return seg_flag_all(sk, SGF_LOST)
+}
+
+# While a loss is repaired, about as much goes out as arrives, and at the end
+# seven tenths of what was on its way before.
+proc tcp_even_out(sk, first) {
+    alloc mss := tk(sk, TK_MSS)
+    alloc goal := tk(sk, TK_SSTHRESH)
+    alloc pipe := tcp_pipe(sk)
+    alloc out := tk(sk, TK_PRR_OUT)
+    alloc delivered := tk(sk, TK_PRR_DELIVERED) + ta_delivered
+    tk_set(sk, TK_PRR_DELIVERED, delivered)
+    alloc n := 0
+    if pipe > goal {
+        alloc flight := tk(sk, TK_PRR_FLIGHT)
+        n := __udiv(delivered * goal + flight - 1, flight) - out
+    } else {
+        n := min2(goal - pipe, max2(delivered - out, ta_delivered) + mss)
+    }
+    if first {
+        n := max2(n, mss)                   # what is lost goes out at once
+    }
+    tk_set(sk, TK_CWND, max2(pipe + max2(n, 0), mss))
+    return 0
+}
+
+# === Up =====================================================================
+
+# `bytes` more have been acknowledged and nothing is wrong. `before` is how much was on
+# its way until then: when that was less than allowed, nobody knows whether more would do.
+proc tcp_speed_up(sk, bytes, before) {
+    alloc mss := tk(sk, TK_MSS)
+    alloc cwnd := tk(sk, TK_CWND)
+    if cwnd < tk(sk, TK_SSTHRESH) {
+        if 2 * before <= cwnd {
+            return 0
+        }
+        alloc more := min2(bytes, RATE_AT_ONCE * mss)
+        if tk(sk, TK_CAREFUL) != 0 {
+            more := __lsr(more, 2)
+        }
+        cwnd += more
+    } else {
+        if before + 3 * mss <= cwnd {
+            return 0
+        }
+        cwnd := tcp_cubic(sk, cwnd, bytes)
+    }
+    return tk_set(sk, TK_CWND, min2(cwnd, 1 << 30))
+}
+
+# In the first round trips, before anything was lost: do they take longer than the last?
+# Then a queue fills up. Go on with care for a while, and stop if it stays like that.
+proc tcp_watch_rounds(sk) {
+    if tk(sk, TK_SSTHRESH) != RATE_NO_LOSS {
+        return 0
+    }
+    if seq_diff(tk(sk, TK_SND_UNA), tk(sk, TK_ROUND_END)) >= 0 {
+        tk_set(sk, TK_ROUND_END, tk(sk, TK_SND_NXT))
+        tk_set(sk, TK_ROUND_LAST, tk(sk, TK_ROUND_RTT))
+        tk_set(sk, TK_ROUND_RTT, 0)
+        tk_set(sk, TK_ROUND_COUNT, 0)
+        if tk(sk, TK_CAREFUL) != 0 {
+            tk_set(sk, TK_CAREFUL, tk(sk, TK_CAREFUL) + 1)
+            if tk(sk, TK_CAREFUL) > ROUND_CAREFUL {
+                tk_set(sk, TK_CAREFUL, 0)
+                return tk_set(sk, TK_SSTHRESH, tk(sk, TK_CWND))
+            }
+        }
+    }
+    if ta_rtt == 0 {
+        return 0
+    }
+    alloc rtt := tk(sk, TK_ROUND_RTT)
+    if rtt == 0 or ta_rtt < rtt {
+        rtt := ta_rtt
+        tk_set(sk, TK_ROUND_RTT, rtt)
+    }
+    tk_set(sk, TK_ROUND_COUNT, tk(sk, TK_ROUND_COUNT) + 1)
+    alloc last := tk(sk, TK_ROUND_LAST)
+    if tk(sk, TK_ROUND_COUNT) < ROUND_SAMPLES or last == 0 {
+        return 0
+    }
+    if tk(sk, TK_CAREFUL) != 0 {
+        if rtt < tk(sk, TK_CAREFUL_RTT) {
+            tk_set(sk, TK_CAREFUL, 0)       # it was only for a moment
+        }
+    } elif rtt >= last + min2(max2(__lsr(last, 3), ROUND_LATER_LEAST), ROUND_LATER_MOST) {
+        tk_set(sk, TK_CAREFUL, 1)
+        tk_set(sk, TK_CAREFUL_RTT, rtt)
+    }
+    return 0
+}
+
+# The largest number that is not larger than `x` when multiplied by itself twice.
+proc cube_root(x) {
+    alloc r := 0
+    alloc bit := 1 << 20
+    loop bit > 0 {
+        alloc t := r | bit
+        if t * t * t <= x { r := t }
+        bit := __lsr(bit, 1)
+    }
+    return r
+}
+
+# What CUBIC allows so many milliseconds after it began: TOP at the time K, and two
+# fifths of a segment times the third power of the seconds before or after that.
+proc tcp_cube(sk, ms) {
+    alloc d := ms - tk(sk, TK_CUBE_K)
+    alloc a := min2(d < 0 ? 0 - d : d, 100_000)
+    alloc part := __udiv(__udiv(a * a * a, 1000) * 2 * tk(sk, TK_MSS), 5_000_000)
+    return d < 0 ? tk(sk, TK_CUBE_TOP) - part : tk(sk, TK_CUBE_TOP) + part
+}
+
+proc tcp_cubic(sk, cwnd, bytes) {
+    alloc mss := tk(sk, TK_MSS)
+    alloc since := tk(sk, TK_CUBE_SINCE)
+    if since == 0 {
+        since := ta_now
+        alloc top := tk(sk, TK_TOP)
+        alloc k := 0
+        if cwnd < top {
+            k := cube_root(__udiv((top - cwnd) * 2_500_000_000, mss))
+        } else {
+            top := cwnd
+        }
+        tk_set(sk, TK_CUBE_SINCE, since)
+        tk_set(sk, TK_CUBE_TOP, top)
+        tk_set(sk, TK_CUBE_K, k)
+        tk_set(sk, TK_CUBE_OTHER, cwnd << 10)
+    }
+    # What it would be with one segment for each round trip, in 1024ths of a byte. After
+    # seven tenths and not a half that has to be less to be as fast on average, until it
+    # is back at where it was.
+    alloc other := tk(sk, TK_CUBE_OTHER)
+    alloc step := __lsr(other, 10) < tk(sk, TK_OLD_CWND) ? 542 : 1024
+    other += __udiv(step * mss * bytes, cwnd)
+    tk_set(sk, TK_CUBE_OTHER, other)
+    # Where it should be after one more round trip, but never more than half as much again.
+    alloc goal := tcp_cube(sk, __udiv(ta_now - since + tk(sk, TK_MIN_RTT), 1000))
+    goal := min2(goal, cwnd + __lsr(cwnd, 1))
+    if goal > cwnd {
+        cwnd += __udiv((goal - cwnd) * bytes, cwnd)
+    }
+    return max2(cwnd, __lsr(other, 10))
+}
+
+# Something is about to go out, and nothing is on its way. After a long silence nobody
+# knows how much the line takes now, so begin with less (RFC 5681, 4.1): half for each
+# time that the long timer would have come. And CUBIC does not count the silence.
+proc tcp_after_silence(sk) {
+    alloc idle := tcp_us() - tk(sk, TK_SENT_AT)
+    if tk(sk, TK_SENT_AT) == 0 or idle <= 0 {
+        return 0
+    }
+    if tk(sk, TK_CUBE_SINCE) != 0 {
+        tk_set(sk, TK_CUBE_SINCE, tk(sk, TK_CUBE_SINCE) + idle)
+    }
+    alloc rto := tk(sk, TK_RTO) * __udiv(1_000_000, pit_hz)
+    alloc cwnd := tk(sk, TK_CWND)
+    alloc least := min2(cwnd, RATE_FIRST * tk(sk, TK_MSS))
+    if idle > rto and cwnd > least and rto > 0 {
+        if tk(sk, TK_SSTHRESH) != RATE_NO_LOSS {
+            tk_set(sk, TK_SSTHRESH, max2(tk(sk, TK_SSTHRESH), cwnd - __lsr(cwnd, 2)))
+        }
+        loop idle > rto and cwnd > least {
+            cwnd := __lsr(cwnd, 1)
+            idle -= rto
+        }
+        tk_set(sk, TK_CWND, max2(cwnd, least))
+    }
+    return 0
+}
