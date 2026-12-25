@@ -95,6 +95,7 @@ alloc ENOSYS           := 38
 alloc ENOTEMPTY        := 39
 alloc ELOOP            := 40
 alloc ENODATA          := 61
+alloc EOVERFLOW        := 75
 alloc EADDRINUSE       := 98
 alloc ECONNRESET       := 104
 alloc EISCONN          := 106
@@ -285,11 +286,18 @@ alloc OF_CUR_C         := 136             # FAT: and which one that is
 alloc OF_STEP          := 144             # FAT: OF_LIST has every (1 << this)th one
 alloc OF_USED          := 152             # kept though nobody has it open: since when
 alloc OF_SINCE         := 160             # OF_CHANGED was seen at this tick: see fs_sync_old
-alloc OF_SIZE          := 168
+alloc OF_MAPS          := 168             # areas of programs' memory that show it: maps.omg
+alloc OF_SHARED        := 176             # those of them that change it when they are written
+alloc OF_PINNED        := 184             # its pages with REC_PINNED
+alloc OF_KEEP          := 192             # 1: it is only memory, there is no disk behind it
+alloc OF_SIZE          := 200
 alloc OF_MAX           := 512
 
 alloc REC_SIZE         := 16
-alloc REC_PAGE         := 0               # u64: its page, plus 1 when dirty; or 0
+alloc REC_PAGE         := 0               # u64: its page, plus 1 when dirty and 2 when
+                                          # pinned; or 0
+alloc REC_PINNED       := 2               # programs share the file, and this page: it is
+                                          # changed in place and not dropped
 alloc REC_NOW          := 8               # u32: where it is, 0 = zeros
 alloc REC_OLD          := 12              # u32: where the table on the disk has it
 
@@ -2470,6 +2478,7 @@ proc of_drop_page(f, rec) {
     if page == 0 {
         return 0
     }
+    if (page & REC_PINNED) != 0 { __poke64(f + OF_PINNED, __peek64(f + OF_PINNED) - 1) }
     if (page & 1) != 0 {
         alloc v := __peek64(f + OF_VOL)
         __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - 1)
@@ -2485,15 +2494,28 @@ proc of_drop_page(f, rec) {
 
 # Drop pages that are on the disk until no more than `keep` are left.
 proc of_trim(f, keep) {
+    of_trim_round(f, keep)
+    if __peek64(f + OF_CLEAN) > keep and __peek64(f + OF_PINNED) != 0 {
+        # The rest is in the memory of programs. They get it back when they touch it
+        # again, which takes time, so this is worth doing for more than a few pages.
+        maps_let_go(f)
+        of_trim_round(f, keep - keep // 4)
+    }
+    return 0
+}
+
+proc of_trim_round(f, keep) {
     alloc n := __peek64(f + OF_NRECS)
     alloc hand := __peek64(f + OF_HAND)
-    loop __peek64(f + OF_CLEAN) > keep {
+    alloc left := n
+    loop left > 0 and __peek64(f + OF_CLEAN) > keep {
         if hand >= n { hand := 0 }
         alloc rec := __peek64(f + OF_RECS) + hand * REC_SIZE
-        if (__peek64(rec + REC_PAGE) & 1) == 0 {
+        if (__peek64(rec + REC_PAGE) & (1 | REC_PINNED)) == 0 {
             of_drop_page(f, rec)
         }
         hand += 1
+        left -= 1
     }
     __poke64(f + OF_HAND, hand)
     return 0
@@ -2502,6 +2524,9 @@ proc of_trim(f, keep) {
 # Bring block i into memory, and with it the ones after it that are next to it
 # on the disk. Returns 0 or an error.
 proc of_load(f, i) {
+    if __peek64(f + OF_KEEP) != 0 {
+        return of_load_none(f, i)
+    }
     alloc v := __peek64(f + OF_VOL)
     alloc most := of_make_room(FS_BOUNCE)
     if __peek64(f + OF_CLEAN) > most {
@@ -2542,6 +2567,23 @@ proc of_load(f, i) {
     return 0
 }
 
+# The same without a disk: it starts out as zeros. The page counts as changed, so
+# that it stays.
+proc of_load_none(f, i) {
+    if pmm_free_pages < UVM_KEEP_FREE and uvm_reclaim() == 0 {
+        return 0 - ENOMEM
+    }
+    alloc page := pmm_alloc_page()
+    if page == 0 {
+        return 0 - ENOMEM
+    }
+    alloc v := __peek64(f + OF_VOL)
+    __poke64(__peek64(f + OF_RECS) + i * REC_SIZE + REC_PAGE, page | 1)
+    __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) + 1)
+    __poke64(f + OF_DIRTY, __peek64(f + OF_DIRTY) + 1)
+    return 0
+}
+
 # The page of block i, or an error. With `writing`, a block on the disk is set
 # aside for it, so that running out of room shows now and not at the end.
 proc of_page(f, i, writing) {
@@ -2556,19 +2598,10 @@ proc of_page(f, i, writing) {
             return r
         }
     }
-    alloc page := __peek64(rec + REC_PAGE)
-    if writing != 0 and pmm_is_shared(page & (-FS_BLOCK)) != 0 {
-        # A program that was started from this file has the page too, and keeps
-        # it as it is.
-        alloc own := pmm_alloc_page()
-        if own == 0 {
-            return 0 - ENOMEM
-        }
-        __memcpy(own, page & (-FS_BLOCK), FS_BLOCK)
-        pmm_free_page(page & (-FS_BLOCK))
-        page := own | (page & 1)
-        __poke64(rec + REC_PAGE, page)
+    if writing != 0 and of_own(rec) == 0 {
+        return 0 - ENOMEM
     }
+    alloc page := __peek64(rec + REC_PAGE)
     if writing != 0 and (page & 1) == 0 {
         alloc v := __peek64(f + OF_VOL)
         if __peek64(v + V_READONLY) != 0 {
@@ -2590,8 +2623,73 @@ proc of_page(f, i, writing) {
     return page & (-FS_BLOCK)
 }
 
+# The page of a record is about to be changed. A program that was started from the
+# file, or has it in its memory for itself, may have the page too and keeps it as
+# it is. Those that share the file see the change. Returns 0 if there is no memory.
+proc of_own(rec) {
+    alloc page := __peek64(rec + REC_PAGE)
+    if (page & REC_PINNED) != 0 or pmm_is_shared(page & (-FS_BLOCK)) == 0 {
+        return 1
+    }
+    alloc own := pmm_alloc_page()
+    if own == 0 {
+        return 0
+    }
+    __memcpy(own, page & (-FS_BLOCK), FS_BLOCK)
+    pmm_free_page(page & (-FS_BLOCK))
+    __poke64(rec + REC_PAGE, own | (page & 1))
+    return 1
+}
+
+# The page of block i for programs that share the file: from now on it is the only
+# one that this block has. Or an error.
+proc of_pin(f, i) {
+    alloc r := of_page(f, i, 0)
+    if r < 0 and r > -4096 {
+        return r
+    }
+    alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+    if (__peek64(rec + REC_PAGE) & REC_PINNED) == 0 {
+        if of_own(rec) == 0 {
+            return 0 - ENOMEM
+        }
+        __poke64(rec + REC_PAGE, __peek64(rec + REC_PAGE) | REC_PINNED)
+        __poke64(f + OF_PINNED, __peek64(f + OF_PINNED) + 1)
+    }
+    return __peek64(rec + REC_PAGE) & (-FS_BLOCK)
+}
+
+# No program has the pages any more that nobody else has.
+proc of_unpin(f) {
+    alloc i := 0
+    loop __peek64(f + OF_PINNED) != 0 and i < __peek64(f + OF_NRECS) {
+        alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
+        alloc page := __peek64(rec + REC_PAGE)
+        if (page & REC_PINNED) != 0 and pmm_is_shared(page & (-FS_BLOCK)) == 0 {
+            __poke64(rec + REC_PAGE, page ^ REC_PINNED)
+            __poke64(f + OF_PINNED, __peek64(f + OF_PINNED) - 1)
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Programs that share a file can write behind its end, in the last page. That is
+# not part of the file, and must not become it when the file grows.
+proc of_clear_tail(f) {
+    alloc len := __peek64(f + OF_LEN)
+    alloc off := len & (FS_BLOCK - 1)
+    if off == 0 or __peek64(f + OF_PINNED) == 0 or (len >> 12) >= __peek64(f + OF_NRECS) {
+        return 0
+    }
+    alloc page := __peek64(__peek64(f + OF_RECS) + (len >> 12) * REC_SIZE + REC_PAGE)
+    if (page & REC_PINNED) != 0 { __memset((page & (-FS_BLOCK)) + off, 0, FS_BLOCK - off) }
+    return 0
+}
+
 alloc OF_READ          := 0
 alloc OF_WRITE         := 1
+alloc of_busy          := 0                       # a program is writing to a page of this file right now
 
 # Copy n bytes between the file at `pos` and memory at `addr`, which is in the
 # address space `space`, or in the kernel when that is 0. `how` is access for
@@ -2619,6 +2717,7 @@ proc of_move(f, pos, space, addr, n, writing, how) {
         if want <= 0 {
             return 0
         }
+        if pos + want > len { of_clear_tail(f) }
     }
     if __peek64(v + V_KIND) == VOL_FAT {
         return fat_move(f, pos, space, addr, want, writing, how)
@@ -2636,8 +2735,18 @@ proc of_move(f, pos, space, addr, n, writing, how) {
         }
         if space != 0 {
             alloc ok := 0
-            if how == UVM_LOAD and part == FS_BLOCK { ok := as_share(space, addr + done, page) }
-            if ok == 0 { ok := uvm_copy(space, page + off, addr + done, part, how) }
+            if how == UVM_LOAD and part == FS_BLOCK and __peek64(f + OF_SHARED) == 0 {
+                ok := as_share(space, addr + done, page)
+            }
+            if ok == 0 {
+                # The program's memory may be a file as well, or there may be too
+                # little of it. Then files drop pages, but not this one.
+                alloc held := __peek64(space + AS_FILES) != 0 and writing == 0 and pmm_share(page) != 0
+                if writing != 0 { of_busy := f }
+                ok := uvm_copy(space, page + off, addr + done, part, how)
+                of_busy := 0
+                if held { pmm_free_page(page) }
+            }
             if ok == 0 {
                 err := 0 - EFAULT
                 if writing != 0 {
@@ -2707,6 +2816,7 @@ proc of_truncate(f, len) {
         return 0
     }
     alloc keep := (len + FS_BLOCK - 1) >> 12
+    if len > __peek64(f + OF_LEN) { of_clear_tail(f) }
     if len < __peek64(f + OF_LEN) and (len & (FS_BLOCK - 1)) != 0 {
         # What is cut off must not come back when the file grows again.
         alloc page := of_page(f, keep - 1, 1)
@@ -2724,6 +2834,7 @@ proc of_truncate(f, len) {
 
 # Forget what is in the blocks from number `from` on.
 proc of_cut(f, from) {
+    if __peek64(f + OF_MAPS) != 0 and from < __peek64(f + OF_NRECS) { maps_cut(f, from) }
     alloc i := from
     loop i < __peek64(f + OF_NRECS) {
         alloc rec := __peek64(f + OF_RECS) + i * REC_SIZE
@@ -2740,6 +2851,11 @@ proc of_cut(f, from) {
 # Write the changed pages to free blocks. The table does not know about them
 # yet, so a power cut now leaves the file as it was.
 proc of_write_pages(f) {
+    if __peek64(f + OF_KEEP) != 0 or __peek64(f + OF_DIRTY) == 0 {
+        return 0
+    }
+    if __peek64(f + OF_SHARED) != 0 { maps_protect(f) }
+    of_clear_tail(f)
     alloc v := __peek64(f + OF_VOL)
     alloc buf := __peek64(v + V_BUF)
     alloc n := __peek64(f + OF_NRECS)
@@ -2778,7 +2894,7 @@ proc of_write_pages(f) {
                 fs_release(v, __peek32(r + REC_NOW))
             }
             __poke32(r + REC_NOW, start + k)
-            __poke64(r + REC_PAGE, __peek64(r + REC_PAGE) & (-FS_BLOCK))
+            __poke64(r + REC_PAGE, __peek64(r + REC_PAGE) & (-2))
             k += 1
         }
         __poke64(v + V_RESERVED, __peek64(v + V_RESERVED) - run)
@@ -3034,6 +3150,43 @@ proc fs_sync_volume(v) {
     alloc r := fs_settle(v)
     fs_leave()
     return r
+}
+
+# A disk is full, but open files may hold two blocks for one page: that with what
+# was there before, and that for what is there now. Give up the old ones. Returns 1
+# if that has made room. Not in the middle of a change to a file.
+proc fs_squeeze(v) {
+    if __peek64(v + V_KIND) != VOL_OMGFS or __peek64(v + V_DEAD) != 0 or __peek64(v + V_READONLY) != 0 {
+        return 0
+    }
+    alloc before := __peek64(v + V_FREE) - __peek64(v + V_RESERVED)
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == v and of_holds_old(f) != 0 {
+            of_sync_all(f)
+        }
+        i += 1
+    }
+    fs_settle(v)
+    return __peek64(v + V_FREE) - __peek64(v + V_RESERVED) > before
+}
+
+proc of_holds_old(f) {
+    if __peek64(f + OF_CHANGED) == 0 or __peek64(f + OF_ENT) < 0 {
+        return 0
+    }
+    alloc rec := __peek64(f + OF_RECS)
+    alloc end := rec + __peek64(f + OF_NRECS) * REC_SIZE
+    loop rec < end {
+        alloc old := __peek32(rec + REC_OLD)
+        alloc now := __peek32(rec + REC_NOW)
+        if (old != 0 and old != now) or (now != 0 and (__peek64(rec + REC_PAGE) & 1) != 0) {
+            return 1
+        }
+        rec += REC_SIZE
+    }
+    return 0
 }
 
 # Before the machine stops: what programs have written so far, also to files
