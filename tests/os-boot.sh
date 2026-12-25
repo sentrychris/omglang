@@ -459,9 +459,9 @@ osb_programs() {
     osb_wait '^\[TERM\] spinning$' 2
     osb_expect "the shell answers while a program hogs the CPU" "eval emit 6*7" '^\[TERM\] 42$'
     osb_type "ps"
-    osb_wait '^\[TERM\] [0-9]* *R[DU][YN] .* ubad$'
+    osb_wait '^\[TERM\] [0-9]* *R[DU][YN][/0-9]* .* ubad$'
     osb_expect "kill ends it" \
-        "kill $(sed -n 's/^\[TERM\] \([0-9]*\) *R[DU][YN] .* ubad\r*$/\1/p' "$OSB_LOG" | tail -n 1)" \
+        "kill $(sed -n 's/^\[TERM\] \([0-9]*\) *R[DU][YN][/0-9]* .* ubad\r*$/\1/p' "$OSB_LOG" | tail -n 1)" \
         'ended, exit code 137$'
     osb_stop
 }
