@@ -262,7 +262,7 @@ assert_contains "and with full-screen programs on it" "20 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers uscreen ukmsg usound ucores; do
+for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers ufuzz uscreen ukmsg usound ucores; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
@@ -669,6 +669,8 @@ osb_spawn() {
     osb_type "for the job"
     osb_seen "Ctrl+Z stops a job, and it goes on later" '^\[TERM\] jobs done$' 2
     osb_expect "and those for users and permissions" "uusers" '^\[TERM\] users done$'
+    osb_expect "an ordinary program cannot break out by fuzzing the system calls with hostile arguments" \
+        "ufuzz" '^\[TERM\] ufuzz done rounds 12$'
     osb_expect "a link that image.omg made leads to its file" "cat bin/by-link" '^\[TERM\] ;;;omg$'
     if [ "$osb_c" -eq 1 ]; then
         osb_expect "a C program with its C library runs" "uclib" '^\[TERM\] the end$'
@@ -942,7 +944,7 @@ osb_part_spawn() {
 section "OMG-OS: programs that start programs"
 osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn $((22 + osb_c))
+osb_report spawn $((23 + osb_c))
 
 osb_ran=(uproc ulocal ulinux ulinks usignals uavx ujobs)
 if [ "$osb_c" -eq 1 ]; then osb_ran+=(uclib); fi
@@ -966,6 +968,15 @@ if [ "$(id -u)" = 0 ]; then
     assert_eq "where that was written down" "$(grep -v '^port 80' tests/fixtures/os/uusers.expected)" \
         "$(grep -v '^port 80' "$OSB_W/uusers.linux")"
 fi
+# The fuzzer (fixed seed) sweeps every call that copies to or from a program for
+# a way to read or change the kernel's memory or another program's, proves two
+# programs cannot see each other's pages and that the login service's per-user
+# socket turns another user away, then fires twelve rounds of random, hostile
+# system calls as an ordinary user. Nothing may leak, no user may reach another
+# user's socket, and no round may let the user become anyone else; a panic or
+# kernel fault is caught below.
+assert_eq "an ordinary program finds no way through the system calls" \
+    "$(cat tests/fixtures/os/ufuzz.expected)" "$(osb_shown ufuzz)"
 assert_eq "what /proc says is true" "" "$(osb_shown uinfo | grep ': NO: ')"
 assert_eq "the kernel's log works as on Linux" "$(cat tests/fixtures/os/ukmsg.expected)" "$(osb_shown ukmsg)"
 osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
