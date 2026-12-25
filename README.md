@@ -1071,7 +1071,8 @@ Always available, no import needed.
 | `sleep_ms(n)`                  | pause the process for `n` milliseconds                |
 | `stdin_set_raw(on)`            | toggle cbreak / no-echo mode (Unix terminals and the Windows console) |
 | `stdin_read_key()`             | non-blocking one-byte read; returns char or `false`   |
-| `terminal_size(n)`             | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
+| `terminal_size(t)`             | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2), or `none` when it is no terminal |
+| `terminal_settings(t)`, `terminal_settings(t, changes)` | how it treats keys and output, as the system has it (Unix) |
 | **Errors**                     |                                                       |
 | `panic(msg)` / `raise(msg)`    | raise a runtime error (catchable with `try`/`except`) |
 | `exit_with_error(msg)`         | print `msg` to stderr verbatim and exit 1 (uncatchable) |

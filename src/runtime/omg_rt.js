@@ -1831,8 +1831,11 @@ function omg_file_set_mtime(path, ms) {
 
 // terminal_size(n): [rows, columns] of the terminal that stream n of the
 // program is (0 its input, 1 its output, 2 its errors), or null when it
-// is something else.
+// is something else. Node has no other terminals.
 function omg_terminal_size(n) {
+    if (typeof n === 'string' || Array.isArray(n) || (typeof n === 'bigint' && n > 65536n)) {
+        omg_panic('RuntimeError', 'terminal_size of another terminal is not supported in the JS runtime');
+    }
     if (typeof n !== 'bigint') omg_panic('TypeError', 'terminal_size() expects 0, 1 or 2');
     if (n < 0n || n > 2n) omg_panic('ValueError', 'terminal_size() expects 0, 1 or 2');
     if (typeof process === 'undefined' || !process.stdout) return null;
@@ -2125,6 +2128,7 @@ const _omg_builtins = {
     file_set_owner: omg_file_set_owner,
     user_ids: omg_user_ids,
     terminal_size: omg_terminal_size,
+    terminal_settings: omg_terminal_settings,
     umask: omg_umask,
     file_write: omg_file_write,
     file_close: omg_file_close,
@@ -2429,6 +2433,13 @@ function omg_udp_set(_h, _changes) {
 }
 function omg_udp_error(_h) {
     omg_panic('RuntimeError', 'udp_error is not supported in the JS runtime');
+}
+function omg_terminal_settings(which, changes) {
+    if (typeof which !== 'bigint') _omg_path_arg(which, 'terminal_settings() expects 0, 1, 2, a terminal or the path of one');
+    if (changes !== undefined && !omg_is_dict(changes)) {
+        omg_panic('TypeError', 'terminal_settings() expects (which, changes: dict)');
+    }
+    omg_panic('RuntimeError', 'terminal_settings is not supported in the JS runtime');
 }
 function omg_tcp_finish(_h) {
     omg_panic('RuntimeError', 'tcp_finish is not supported in the JS runtime');

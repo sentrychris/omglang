@@ -1028,14 +1028,33 @@ export const BUILTINS: readonly BuiltinDoc[] = [
     b({
         name: 'terminal_size',
         category: 'Console',
-        signatures: ['terminal_size(stream)'],
-        params: [{ name: 'stream', doc: '0 for standard input, 1 for standard output, 2 for standard error.' }],
+        signatures: ['terminal_size(terminal)'],
+        params: [{ name: 'terminal', doc: '0 for the one behind standard input, 1 for standard output, 2 for standard error; the `pty` of a program that was started; or a path such as `"/dev/tty"`.' }],
         minArgs: 1, maxArgs: 1,
-        summary: 'How large the terminal behind one of the three streams is.',
-        returns: '`[rows, columns]`, or `none` when the stream is no terminal.',
+        summary: 'How large a terminal is.',
+        returns: '`[rows, columns]`, or `none` when it is no terminal.',
         returnType: 'list',
-        see: ['stdin_set_raw'],
+        see: ['stdin_set_raw', 'terminal_settings'],
         example: 'alloc size := terminal_size(1)\nemit size == none ? "no terminal" : size[1] + " columns"'
+    }),
+    b({
+        name: 'terminal_settings',
+        category: 'Console',
+        signatures: ['terminal_settings(terminal)', 'terminal_settings(terminal, changes)'],
+        params: [
+            { name: 'terminal', doc: '0, 1 or 2 for the one behind standard input, output or errors; the `pty` of a program that was started; or a path such as `"/dev/tty"`.' },
+            { name: 'changes', doc: 'A dict with any of `input`, `output`, `control`, `local` and `chars`.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'How a terminal treats what is typed and written, or changes it.',
+        details: 'The settings are what the system calls `c_iflag`, `c_oflag`, `c_cflag`, `c_lflag` and `c_cc`; its manual page `termios` explains the bits, which differ between Linux and macOS. They stay when the program ends.',
+        returns: 'A dict of four ints and a byte list, or `none` when it is no terminal; nothing after a change.',
+        returnType: 'dict',
+        raises: ['ValueError: there is no terminal to change, or no such setting.'],
+        platform: 'Not on Windows, where it raises a ValueError you can catch.',
+        see: ['stdin_set_raw', 'terminal_size'],
+        example: 'alloc was := terminal_settings(0)\nterminal_settings(0, {local: was.local & ~8})     # do not show what is typed\nalloc password := stdin_readline()\nterminal_settings(0, was)',
+        runnable: false
     }),
     b({
         name: 'stdin_set_raw',
@@ -1467,7 +1486,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         params: [{ name: 'argv', doc: 'A list of strings: the program, then its arguments.' }],
         minArgs: 1, maxArgs: 1,
         summary: 'Starts a program inside a pseudo-terminal and returns a handle to it.',
-        details: 'The program believes it is talking to a terminal. Read what it prints with `pty_read`, type into it with `pty_write`. `process_start` with the option `pty` does the same with a directory, an environment and a size.',
+        details: 'The program believes it is talking to a terminal. Read what it prints with `pty_read`, type into it with `pty_write`; `tcp_poll` waits for it together with other handles. `process_start` with the option `pty` does the same with a directory, an environment and a size.',
         returns: 'An int handle.',
         returnType: 'int',
         raises: ['ValueError: the program cannot be started.'],

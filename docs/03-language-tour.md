@@ -798,8 +798,10 @@ that cannot be started raises a catchable `ValueError`),
 `signal_action(name)`, `signal_action(name, how)`, `signals_seen()`,
 `terminal_group()`, `terminal_group(group)` (see
 [Signals and job control](#signals-and-job-control)),
-`terminal_size(n)` (`[rows, columns]` of the terminal behind stdin (0),
-stdout (1) or stderr (2), or `none` when that is no terminal),
+`terminal_size(terminal)` (`[rows, columns]` of the terminal behind
+stdin (0), stdout (1) or stderr (2), or `none` when that is no terminal),
+`terminal_settings(terminal)`, `terminal_settings(terminal, changes)`
+(see [The settings of a terminal](#the-settings-of-a-terminal)),
 `exit(code)`, `getpid()`, `env_get(name)` (environment variable string or `none`),
 `executable_path()` (absolute path of the
 native OMG executable running the program, or `false` when there is
@@ -900,7 +902,9 @@ when there is nothing new, `false` once it is over), `pty_write` (what
 is typed; it returns how much was taken, 0 when the program takes no
 more for now), `pty_resize(p.pty, rows, columns)` and `pty_close`. `TERM`
 is `xterm-256color` unless `env` says otherwise. `pty_spawn(argv)` is the
-short form, and gives only that end.
+short form, and gives only that end. `tcp_poll` waits for it together with
+connections and pipes, and `tcp_read` (an empty list once it is over),
+`tcp_write` and `tcp_close` take it too.
 
 Two things are different on macOS. A program does not end while something
 it wrote to its terminal is still unread, so read until `false` before
@@ -917,6 +921,38 @@ and the rest of the environment are yours to set, with `env`.
 A pipe holds only so much. A program that writes a lot to one pipe while
 nobody empties the other waits for ever, so when both are in use wait
 for either with `tcp_poll`, or leave it to `std/process`.
+
+### The settings of a terminal
+
+A terminal collects a line until Enter, shows what is typed, and turns
+some keys into signals. `stdin_set_raw(true)` switches that off, which is
+all that most programs need. A program like `stty`, or one that passes
+every key on to another computer, needs to see and set the rest:
+
+```omg
+alloc was := terminal_settings(0)
+emit was                       # {input: 1280, output: 5, control: 191, local: 35387, chars: [3, 28, ...]}
+terminal_settings(0, {local: was.local & ~8})      # ECHO: do not show it
+alloc password := stdin_readline()
+terminal_settings(0, was)
+```
+
+`input`, `output`, `control` and `local` are numbers with a bit for each
+setting, and `chars` has the keys with a meaning, among them the ones for
+an interrupt and for the end of the input. They are what the system
+calls `c_iflag`, `c_oflag`, `c_cflag`, `c_lflag` and `c_cc`; its manual
+page `termios` explains them. The numbers above are those of Linux and
+OMG OS, and macOS has others for many of the bits.
+
+A terminal is 0, 1 or 2 for the one behind standard input, output or
+errors, the `pty` of a program that was started, or a path such as
+`"/dev/tty"` or `"/dev/ttyS0"`. `terminal_size` takes the same. The
+result is `none` for what is no terminal, and changing that is a
+`ValueError`.
+
+What is changed is changed for every program that uses the terminal, and
+stays when yours ends. (`stdin_set_raw` is undone then.) Windows has
+nothing like it: there `terminal_settings` is a `ValueError`.
 
 ### Signals and job control
 

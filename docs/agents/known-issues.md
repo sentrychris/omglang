@@ -70,7 +70,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Windows
 
-- `fork` and `pty_*` raise ValueError.
+- `fork`, `pty_*` and `terminal_settings` raise ValueError.
 - Raw-mode keyboard input (`stdin_set_raw`, `stdin_read_key`) on a real
   console has never been tested automatically, and Ctrl-C stopping the
   HTTP server has been tested only under Wine. Ask the maintainer to

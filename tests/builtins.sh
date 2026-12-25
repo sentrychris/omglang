@@ -1042,7 +1042,7 @@ TypeError:
 cat > "$TMPDIR_TEST/terminal_size.omg" <<'EOF'
 ;;;omg
 emit [terminal_size(0), terminal_size(1), terminal_size(2)]
-for bad in [proc() { terminal_size(3) }, proc() { terminal_size(-1) }, proc() { terminal_size("1") }] {
+for bad in [proc() { terminal_size(3) }, proc() { terminal_size(-1) }, proc() { terminal_size(true) }] {
     try { bad() } except e { emit e[0:10] }
 }
 EOF
