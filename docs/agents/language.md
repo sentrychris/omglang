@@ -679,7 +679,10 @@ Only the same user can connect until the server calls `chmod`.
 
 `window_open(title, w, h)`, `window_draw(win, pixels, width)` (one Int
 `0xRRGGBB` per pixel, plain list), `window_poll(win)`,
-`window_title`, `window_cursor`, `window_close`, `clipboard_get(win)`,
+`window_title`, `window_cursor(win, shape)` (`"arrow"`, `"hand"`,
+`"text"`, `"wait"`, `"move"`, `"size-h"`, `"size-v"`, `"size-down"`,
+`"size-up"`), `window_close`; up to 64 windows, each polled by its own
+handle. `clipboard_get(win)`,
 `clipboard_set(win, text)`; `audio_open(rate, channels)`,
 `audio_write(a, samples, from)`, `audio_played`, `audio_pause`,
 `audio_close`. Linux (X11, PulseAudio protocol) and Windows, on the VM
