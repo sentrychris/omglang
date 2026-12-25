@@ -147,15 +147,20 @@ proc more_options(sh) {
 
 alloc ENOEXEC := 8
 
+# What every program gets: where it is, its environment, the descriptors from 3
+# on, and the signals that it is not to hear.
+proc its_place(sh, extra) {
+    alloc ignore := [name for name, action in sh.traps if action == "" and name != "EXIT"]
+    for name in sh.unheard { append(ignore, name) }
+    # more_options may turn a text into a pipe
+    return {dir: sh.dir, env: {**environment(sh), **extra}, fds: more_options(sh), ignore: ignore}
+}
+
 # Start a program. `text` is true when a here-document at descriptor 0 is
 # for this program alone. Returns the process, or its exit status
 # when it could not be started: [process, status].
 proc start(sh, argv, extra, text) {
-    alloc options := {dir: sh.dir, env: environment(sh)}
-    for k, v in extra {
-        options.env[k] := v
-    }
-    options.fds := more_options(sh)        # may turn a text into a pipe
+    alloc options := its_place(sh, extra)
     alloc in_text := none
     alloc e := sh.fds[0]
     if text and e != none and e.kind == "text" and length(e.bytes) - e.at <= ROOM {
@@ -166,8 +171,6 @@ proc start(sh, argv, extra, text) {
     }
     options.stdout := stream_option(sh, 1)
     options.stderr := stream_option(sh, 2)
-    options.ignore := [name for name, action in sh.traps if action == "" and name != "EXIT"]
-    for name in sh.unheard { append(options.ignore, name) }
     if sh.group == none {
         # Nobody could go on with it after Ctrl-Z.
         if sh.at_terminal { append(options.ignore, "TSTP") }
@@ -403,7 +406,7 @@ alloc SPECIAL := {
 alloc PROMPT := {
     ":": 1, "alias": 1, "cd": 1, "echo": 1, "exit": 1, "export": 1, "false": 1, "getopts": 1,
     "hash": 1, "kill": 1, "local": 1, "printf": 1, "pwd": 1, "readonly": 1, "set": 1, "shift": 1,
-    "test": 1, "[": 1, "true": 1, "type": 1, "umask": 1, "unalias": 1, "unset": 1, "return": 1,
+    "test": 1, "[": 1, "true": 1, "type": 1, "times": 1, "ulimit": 1, "umask": 1, "unalias": 1, "unset": 1, "return": 1,
     "break": 1, "continue": 1, "history": 1, "jobs": 1
 }
 
@@ -1503,9 +1506,11 @@ proc source(sh, argv) {
     return none
 }
 
-# exec with a command: run it, and end with its status. The language
-# cannot replace a program by another, so the shell waits for it, and
-# passes on what other programs send. Ctrl-C it hears by itself.
+# exec with a command: the shell becomes that program, in the same process.
+# But where this process is also the shell that ( ... ) or the end of a pipe
+# is in, the program runs beside it, and that part of the script ends with its
+# status. Meanwhile the shell passes on what other programs send; Ctrl-C the
+# program hears by itself.
 proc exec_builtin(sh, argv) {
     if length(argv) > 1 and argv[1] == "--" {
         argv := [argv[0], *argv[2:]]
@@ -1514,6 +1519,11 @@ proc exec_builtin(sh, argv) {
         keep(sh.kept)
         sh.kept := none
         return 0
+    }
+    if not sh.is_copy {
+        sh.status := become(sh, argv[1:])
+        if not sh.at_terminal { sh.jump := "exit" }    # nobody wants to be logged out for a wrong name
+        return sh.status
     }
     alloc [p, status] := start(sh, argv[1:], {}, true)
     if p != none {
@@ -1532,11 +1542,26 @@ proc exec_builtin(sh, argv) {
             for name in signals.since(seen) { if name != "INT" and name != "QUIT" { names.send(p.pid, name) } }
             seen := now
         }
+        sh.traps := {}
     }
     sh.status := status
-    sh.traps := {}
     sh.jump := "exit"
     return status
+}
+
+# Returns only when there is no such program: the exit status for that.
+proc become(sh, argv) {
+    alloc options := its_place(sh, {})
+    options.stdin := stream_option(sh, 0)
+    options.stdout := stream_option(sh, 1)
+    options.stderr := stream_option(sh, 2)
+    alloc wrong := none
+    try { process_exec(argv, options) } except err { wrong := err }
+    if streams.error_number(wrong) == ENOEXEC {
+        alloc file := builtins.find_command(sh, argv[0]) ?? argv[0]
+        try { process_exec([*myself(), file, *argv[1:]], options) } except err { wrong := err }
+    }
+    return explain(sh, argv, wrong)
 }
 
 proc leave(sh, argv, jump) {
@@ -1672,6 +1697,7 @@ alloc TABLE := {
     "cd": builtins.cd, "pwd": builtins.pwd, "read": builtins.read, "getopts": builtins.getopts,
     "export": builtins.export, "readonly": builtins.readonly, "unset": builtins.unset,
     "local": builtins.local, "set": builtins.set_builtin, "shift": builtins.shift, "umask": builtins.umask_builtin,
+    "ulimit": builtins.ulimit, "times": builtins.times,
     "alias": builtins.alias, "unalias": builtins.unalias, "trap": builtins.trap,
     "hash": nothing, "eval": eval_builtin, ".": source, "exec": exec_builtin,
     "exit": exit_builtin, "return": return_builtin, "break": leave_loop, "continue": leave_loop,
@@ -1895,11 +1921,13 @@ proc run(sh, node) {
         case "case" { run_case(sh, node) }
         case "sub" {
             alloc c := state.copy_of(sh)
-            if controls(sh) {
-                c.group := {id: none, front: true}
+            alloc front := controls(sh)
+            # A process can lower its limits and not raise them again.
+            if front or str_find(node.inner.src, "ulimit") >= 0 {
+                if front { c.group := {id: none, front: true} }
                 alloc [p, status] := start_part(c, node.inner.src)
                 end_copy(sh, c)
-                sh.status := p == none ? status : in_front(sh, job_of(sh, [[p, 0]], f"({node.inner.src})", c.group))
+                sh.status := p == none ? status : front ? in_front(sh, job_of(sh, [[p, 0]], f"({node.inner.src})", c.group)) : wait_for(sh, p)
                 undo(sh, old)
                 return none
             }
