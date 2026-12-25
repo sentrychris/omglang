@@ -47,11 +47,10 @@ has to pass on top of the one before. In this order:
 | 4 | G30, K38 | Commands for the network, and groups of machines |
 | 5 | K37, K39, G32 | The time from the network, names without a server, SSH |
 | 6 | G18, G19, G24, G28 | Writing from right to left, a screen reader, Chinese, Japanese and Korean, the desktop in 17 other languages (#162) |
-| 7 | G26, G27 | Help on the machine itself, `make` |
-| 8 | G33 | Printing |
-| 9 | T15, T17, T18 | The browser: what it remembers, and how pages look |
-| 10 | L16, I4 | Packages, and installing programs |
-| 11 | G34, G35, G36 | PDF documents, folders of other computers, music |
+| 7 | G33 | Printing |
+| 8 | T15, T17, T18 | The browser: what it remembers, and how pages look |
+| 9 | L16, I4 | Packages, and installing programs |
+| 10 | G34, G35, G36 | PDF documents, folders of other computers, music |
 
 ## Language
 
@@ -109,7 +108,6 @@ server, types and clicks, and compares pictures.
 | G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: a page for the date and for the server that the time comes from, which comes with K37. The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
 | G24 | L | finished, a pull request of its own | **Typing Chinese, Japanese and Korean** in every program of the toolkit, the terminal and the browser (ADR 21) |
 | G27 | S | mostly finished | **The commands of POSIX that are still missing**: `stty`, `nice`, `renice`, `mkfifo`, `link`, and with them `sync` and `truncate`, which wait for L39. `make`, which more builds need than anything else, and `lex`, `yacc`, `m4` if somebody misses them |
-| G26 | M | finished, a pull request of its own | **Help on the machine itself.** There is no `man`, and no window that explains the desktop. The guides are in the repository and could come along |
 | G28 | L | finished, with G18 | **The desktop in other languages**: every word it shows from a file for each language, and dates and numbers as they are written there (ADR 26) |
 | G29 | M | finished, a pull request of its own | **Backups** to a stick, only what has changed since the last one, by themselves when the stick is plugged in, with a window that brings back single files |
 | G30 | M | finished, a pull request of its own | **Commands for the network** in the terminal of the whole system: `ip`, `ss`, `host`, `nc`, `wget`, `curl`, then `ping` and `traceroute`, which need a little more from the compiler after #167. So far only the kernel's own terminal has `ping` and `net` |

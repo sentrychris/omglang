@@ -132,6 +132,9 @@ requests have the rest.
 - The desktop asks what to do with a program that does not answer, and
   says in time that the disk is nearly full or the battery nearly empty.
   [Disk space](tools/apps/space/README.md) shows what takes the room.
+- [Help](tools/apps/help/README.md) on the machine itself: 11 guides, and a
+  page for each program and each command, found by words. F1 opens the page
+  about a program, and `man` shows them in a terminal.
 - [A command shell](tools/shell/README.md) that does what `dash` does, and
   [commands](tools/unix/README.md) from `ls` to `awk` that print what GNU's
   print: 58 of them.
