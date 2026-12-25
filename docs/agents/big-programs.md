@@ -97,6 +97,18 @@ read by the built one and back).
   ([`docs/10-video.md`](../10-video.md), end of the sound section).
 - Docs: [`docs/10-video.md`](../10-video.md).
 
+## Music files: `tools/audio/`
+
+- `audio.omg` opens any kind: MP3, FLAC, Ogg Vorbis, Opus, AAC and Apple
+  Lossless in MP4 files, WAV, AIFF. `tags.omg` reads titles and covers.
+- Only `+ - * /` in the arithmetic, so every back end gives the same numbers
+  and `tests/audio/*/list.txt` keeps sums of them.
+- Checking a change: `tests/run.sh audio`. Then thousands of random files by
+  `tests/audio/*/make.py` against another program, as
+  `tests/audio/README.md` says: files of encoders use a small part of what a
+  format allows.
+- Docs: `tools/audio/README.md`.
+
 ## Sound server: `tools/desktop/sound/`
 
 - `soundd.omg` (connections and commands), `wire.omg` (PulseAudio's

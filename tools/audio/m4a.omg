@@ -1,0 +1,205 @@
+;;;omg
+
+# tools/audio/m4a.omg
+#
+# Reads music in MP4 files (.m4a), and AAC without a file around it (.aac).
+#
+#     import "source.omg" as source
+#     import "m4a.omg" as m4a
+#     alloc song := m4a.open(source.File("song.m4a"))    # false: nothing for us in it
+#
+# The song has rate, channels, total, read() and seek() as in mp3.omg. In an
+# MP4 file is AAC-LC (the film player's reader takes it apart) or Apple
+# Lossless. Of HE-AAC the lower half of the pitches is played.
+#
+# There can be one song with AAC at a time: aac.omg remembers what came
+# before in one place for all.
+
+import "alac.omg" as alac
+import "../video/aac.omg" as aac
+import "../video/mp4.omg" as mp4
+
+class Song {
+    alloc rate := 0
+    alloc channels := 0
+    alloc total := 0
+    alloc at := 0
+
+    proc init(src) {
+        self.src := src
+        self.coder := false            # Apple Lossless; else it is AAC
+        self.film := false             # an MP4 file, open
+        self.places := []              # where the packets are, and how long
+        self.sizes := []
+        self.each := 1024              # moments of a packet
+        self.skip := 0                 # moments in front that are not to be heard
+        self.next := 0
+        self.drop := 0
+    }
+
+    # `film`: what mp4.open gave
+    proc movie(film) {
+        self.film := film
+        alloc track := film.sound
+        if track == false or track.count == 0 { return false }
+        self.places := track.offsets
+        self.sizes := track.sizes
+        if track.codec == "alac" {
+            self.coder := alac.start(track.config)
+            if self.coder == false { return false }
+            self.rate := self.coder.rate
+            self.channels := self.coder.channels
+            self.each := self.coder.block
+        } elif track.codec == "mp4a" {
+            if not self.tell(track.config, true) { return false }
+        } else {
+            return false
+        }
+        # the file counts in ticks that may be other than moments
+        alloc ticks := track.timescale
+        alloc begins := track.start < 0 ? 0 : track.start
+        self.skip := begins * self.rate // ticks
+        alloc long := (track.duration - begins) * self.rate // ticks
+        alloc shown := track.shown * self.rate // film.clock
+        # an edit is told in the ticks of the film, which are often long
+        if shown > 0 and shown + self.rate // film.clock < long { long := shown }
+        alloc most := track.count * self.each - self.skip
+        self.total := long < 1 or long > most ? most : long
+        return self.total > 0
+    }
+
+    # What AAC has to know; `boxed`: as an MP4 file has it.
+    proc tell(b, boxed) {
+        try {
+            if boxed { aac.set_config(b) } else { aac.set_asc(b) }
+            alloc info := aac.info()
+            self.rate := info.rate
+            self.channels := info.out_channels
+        } except e { return false }
+        return self.rate > 0 and self.channels > 0
+    }
+
+    # AAC as radio stations send it: every packet has a head of its own.
+    proc loose() {
+        alloc src := self.src
+        alloc p := 0
+        loop true {                    # notes as an MP3 file has them
+            alloc b := src.bytes(p, 10)
+            if length(b) < 10 or b[0] != 0x49 or b[1] != 0x44 or b[2] != 0x33 { break }
+            p += 10 + ((b[6] << 21) | (b[7] << 14) | (b[8] << 7) | b[9])
+        }
+        alloc first := head(src.bytes(p, 9))
+        if first == false { return false }
+        alloc second := head(src.bytes(p + first[1], 9))
+        if second == false and p + first[1] < src.size { return false }
+        if not self.tell(first[2], false) { return false }
+        loop true {
+            alloc h := head(src.bytes(p, 9))
+            if h == false {
+                # something is broken: go on where the next one is
+                alloc b := src.bytes(p, 4096)
+                if length(b) < 9 { break }
+                alloc i := 1
+                loop i < length(b) - 1 and not (b[i] == 0xFF and b[i + 1] & 0xF6 == 0xF0) { i += 1 }
+                p += i
+                continue
+            }
+            if h[2] == first[2] and p + h[1] <= src.size {
+                append(self.places, p + h[0])
+                append(self.sizes, h[1] - h[0])
+            }
+            p += h[1]
+        }
+        self.total := length(self.places) * self.each
+        return self.total > 0
+    }
+
+    proc packet(n) {
+        alloc size := self.sizes[n]
+        alloc b := self.src.bytes(self.places[n], size)
+        alloc pcm := []
+        try {
+            if length(b) == size and size > 0 { pcm := self.coder == false ? aac.decode(b) : self.coder.decode(b) }
+        } except e {
+            # as if there was silence
+            pcm := []
+            if self.coder == false { aac.reset() }
+        }
+        alloc want := self.each * self.channels
+        if length(pcm) == want or self.coder != false and n + 1 == length(self.places) and length(pcm) > 0 { return pcm }
+        return length(pcm) > want ? pcm[0:want] : pcm + list_repeat(0, want - length(pcm))
+    }
+
+    proc read() {
+        loop self.at < self.total and self.next < length(self.places) {
+            alloc pcm := self.packet(self.next)
+            self.next += 1
+            alloc many := length(pcm) // self.channels
+            if self.drop >= many {
+                self.drop -= many
+                continue
+            }
+            alloc some := many - self.drop
+            if some > self.total - self.at { some := self.total - self.at }
+            alloc from := self.drop * self.channels
+            self.drop := 0
+            self.at += some
+            return some == many ? pcm : pcm[from:from + some * self.channels]
+        }
+        return []
+    }
+
+    proc seek(moment) {
+        if moment > self.total { moment := self.total }
+        if moment < 0 { moment := 0 }
+        alloc place := moment + self.skip
+        alloc n := place // self.each
+        if self.coder == false {
+            # a packet needs the one before
+            aac.reset()
+            if n > 0 and n <= length(self.places) { self.packet(n - 1) }
+        }
+        self.next := n
+        self.drop := place - n * self.each
+        self.at := moment
+        return none
+    }
+
+    proc begin() {
+        self.next := 0
+        self.at := 0
+        self.drop := self.skip
+        return self
+    }
+
+    proc close() {
+        if self.film != false { mp4.close(self.film) }
+        self.film := false
+        return none
+    }
+}
+
+# The head of a packet: [bytes of the head, of all, what aac.omg has to know].
+proc head(b) {
+    if length(b) < 9 or b[0] != 0xFF or b[1] & 0xF6 != 0xF0 { return false }
+    alloc kind := (b[2] >> 6) + 1
+    alloc rate := (b[2] >> 2) & 15
+    alloc channels := ((b[2] & 1) << 2) | (b[3] >> 6)
+    alloc size := ((b[3] & 3) << 11) | (b[4] << 3) | (b[5] >> 5)
+    alloc heads := b[1] & 1 == 1 ? 7 : 9
+    if rate > 12 or channels == 0 or size <= heads or b[6] & 3 != 0 { return false }
+    return [heads, size, to_bytes([(kind << 3) | (rate >> 1), ((rate & 1) << 7) | (channels << 3)])]
+}
+
+proc open(src) {
+    alloc song := Song(src)
+    alloc b := src.bytes(0, 12)
+    if length(b) == 12 and b[4:8] == to_bytes("ftyp") {
+        alloc film := false
+        try { film := mp4.open(src.path) } except e { return false }
+        if song.movie(film) { return song.begin() }
+        mp4.close(film)
+        return false
+    }
+    return song.loose() ? song.begin() : false
+}
