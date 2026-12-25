@@ -16,12 +16,11 @@ else: what is left, which rules hold, what went wrong before, and how things wer
 | Names, and computers on the same network | [`tools/names/`](../../tools/names/README.md) |
 | The time from the network | [`tools/timed/`](../../tools/timed/README.md) |
 | SSH, both sides | [`tools/ssh/`](../../tools/ssh/README.md) |
-| Printing (item G33), network folders (item G35, decision 31) | `tools/print/`, `tools/folders/`, if they are here. Else the branches `claude/net-printing-…` and `claude/net-network-folders-…` |
+| Printing (item G33) | [`tools/print/`](../../tools/print/README.md) |
+| Network folders (item G35, [decision 31](../adr/0031-folders-of-other-computers.md)) | [`tools/folders/`](../../tools/folders/README.md) |
 
-Branches that are not for main: `claude/net-workbench-17982891247877` has the scripts for comparing
+One branch is not for main: `claude/net-workbench-17982891247877` has the scripts for comparing
 with Linux, for slow lines and for Wi-Fi with a real hostapd, with a README.
-`claude/net-network-help-17982891247877` has help pages for all these commands; they belong on top of
-the help (`tools/help`).
 
 ## What nobody has tried
 
