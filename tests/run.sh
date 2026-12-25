@@ -61,6 +61,7 @@ BESIDE=(
     calculator
     archives
     keep
+    lang
     installer
     gb
     gba
