@@ -156,7 +156,43 @@ static void bare_ask_screen(void) {
 
 /* === What a frame costs =================================================== */
 
-static struct { int64_t last_cpu, last_wall, sum, most, frames, late, begin; } bare_cost;
+/* Three things are kept apart for each picture of a game: the program's own
+ * work, how long it waited for the card (or worked for it), and whether the
+ * picture came late. The build has the linker lead every call that touches
+ * files through here. */
+static __thread struct { int depth; int64_t took, cpu; } bare_files;
+
+static int64_t bare_cpu(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+#define BARE_FILES(type, name, takes, gives)                                  \
+    extern type __real_##name takes;                                          \
+    type __wrap_##name takes {                                                \
+        if (bare_files.depth) return __real_##name gives;                     \
+        int64_t wall = bare_us(), cpu = bare_cpu();                           \
+        bare_files.depth = 1;                                                 \
+        type r = __real_##name gives;                                         \
+        bare_files.depth = 0;                                                 \
+        bare_files.took += bare_us() - wall;                                  \
+        bare_files.cpu += bare_cpu() - cpu;                                   \
+        return r;                                                             \
+    }
+BARE_FILES(FILE *, fopen, (const char *path, const char *how), (path, how))
+BARE_FILES(int, fclose, (FILE *f), (f))
+BARE_FILES(int, fflush, (FILE *f), (f))
+BARE_FILES(size_t, fread, (void *to, size_t size, size_t n, FILE *f), (to, size, n, f))
+BARE_FILES(size_t, fwrite, (const void *from, size_t size, size_t n, FILE *f), (from, size, n, f))
+BARE_FILES(int, fsync, (int fd), (fd))
+BARE_FILES(int, rename, (const char *from, const char *to), (from, to))
+
+static struct {
+    int64_t last_cpu, last_wall, last_took, last_files, begin;
+    int64_t work, work_most, card, card_most, over;
+    int frames, late, w;
+} bare_cost;
 
 static long bare_number(const char *path) {
     long v = 0;
@@ -177,29 +213,43 @@ static long bare_heat(void) {
     return most / 1000;
 }
 
-static void bare_note_frame(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
-    int64_t cpu = (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000, wall = bare_us();
-    if (bare_cost.last_cpu && wall - bare_cost.last_wall < 200000) {
-        int64_t d = cpu - bare_cost.last_cpu;
-        bare_cost.sum += d;
-        bare_cost.frames++;
-        if (d > bare_cost.most) bare_cost.most = d;
-        if (wall - bare_cost.last_wall > 25000) bare_cost.late++;
-    }
-    bare_cost.last_cpu = cpu;
-    bare_cost.last_wall = wall;
-    if (bare_cost.frames >= 600) {
-        bare_say("600 pictures in %lld ms: %lld us of processor time each, %lld at most, %lld came late; %ld MHz, %ld degrees",
-                 (long long)((wall - bare_cost.begin) / 1000), (long long)(bare_cost.sum / bare_cost.frames),
-                 (long long)bare_cost.most, (long long)bare_cost.late,
-                 bare_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000,
-                 bare_heat());
-        bare_cost.sum = bare_cost.most = bare_cost.frames = bare_cost.late = 0;
+static void bare_say_cost(int64_t wall) {
+    if (bare_cost.frames >= 60)
+        bare_say("%d pictures %d wide in %lld ms: %lld us of work each, %lld at most, %lld took more than 16700; "
+                 "the card took %lld us in all, %lld at most; %d came late; %ld MHz, %ld degrees",
+                 bare_cost.frames, bare_cost.w, (long long)((wall - bare_cost.begin) / 1000),
+                 (long long)(bare_cost.work / bare_cost.frames), (long long)bare_cost.work_most, (long long)bare_cost.over,
+                 (long long)bare_cost.card, (long long)bare_cost.card_most, bare_cost.late,
+                 bare_number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") / 1000, bare_heat());
+    bare_cost.work = bare_cost.work_most = bare_cost.card = bare_cost.card_most = bare_cost.over = 0;
+    bare_cost.frames = bare_cost.late = 0;
+    bare_cost.begin = wall;
+}
+
+/* Called with each picture; w: how wide it is. The list and the menus are as
+ * wide as the screen and are not counted. */
+static void bare_note_frame(int w) {
+    int64_t cpu = bare_cpu(), wall = bare_us();
+    if (w != bare_cost.w) {
+        if (bare_cost.w && bare_cost.w < bare.w) bare_say_cost(bare_cost.last_wall);
+        bare_cost.w = w;
         bare_cost.begin = wall;
+    } else if (w < bare.w) {
+        int64_t card = bare_files.took - bare_cost.last_took;
+        int64_t work = cpu - bare_cost.last_cpu - (bare_files.cpu - bare_cost.last_files);
+        bare_cost.frames++;
+        bare_cost.work += work;
+        bare_cost.card += card;
+        if (work > bare_cost.work_most) bare_cost.work_most = work;
+        if (card > bare_cost.card_most) bare_cost.card_most = card;
+        if (work > 16700) bare_cost.over++;
+        if (wall - bare_cost.last_wall > 25000) bare_cost.late++;
+        if (bare_cost.frames >= 600) bare_say_cost(wall);
     }
-    if (bare_cost.begin == 0) bare_cost.begin = wall;
+    bare_cost.last_cpu = bare_cpu();
+    bare_cost.last_wall = bare_us();
+    bare_cost.last_took = bare_files.took;
+    bare_cost.last_files = bare_files.cpu;
 }
 
 static int bare_boot_number(void) {
@@ -230,6 +280,8 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
         if (log >= 0) { bare_say("log %s", path); dup2(log, 1); dup2(log, 2); close(log); }
         snprintf(path, sizeof path, "%s-kernel.txt", base);
         bare_kernel_log(path);
+        bare_last_time(base);
+        sync();
     } else {
         bare_say("THE CARD WAS NOT FOUND. A photo of this screen helps.");
     }
@@ -263,7 +315,9 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
                 snprintf(path, sizeof path, "%s-machine.txt", base);
                 bare_facts(path);
             }
-            if (have_card && t - noted > 20000000) { noted = t; sync(); }
+            /* What is written gets to the card soon, most of all at the start:
+             * whoever sees nothing on the screen switches off. */
+            if (have_card && t - noted > (t < 60000000 ? 2000000 : 10000000)) { noted = t; sync(); }
         }
         if (have_card) {
             snprintf(path, sizeof path, "%s-kernel.txt", base);
