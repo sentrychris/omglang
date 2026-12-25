@@ -424,7 +424,7 @@ bin/omg --build hello.omg hello
 bin/omg tools/os/build_os.omg --add hello omgos
 ```
 
-Each program has page tables of its own and runs in ring 3. Memory it asks for costs nothing until it is touched; its stack can grow to 64 MiB. A program that touches anything outside its memory is stopped with exit code 139, one that `Ctrl+C` ended with 130, and one that `kill` or `Ctrl+Shift+C` ended with 137. When it ends, for whatever reason, its files are closed and all of its memory is given back.
+Each program has page tables of its own and runs in ring 3. Memory it asks for costs nothing until it is touched; its stack can grow to 64 MiB. Where that memory, the heap and the stack are is drawn by lot each time a program starts, among as many places as on Linux, and so is the place of the program itself if it can be anywhere (`cc -pie`; those of `omg --build` cannot). A program that touches anything outside its memory is stopped with exit code 139, one that `Ctrl+C` ended with 130, and one that `kill` or `Ctrl+Shift+C` ended with 137. When it ends, for whatever reason, its files are closed and all of its memory is given back.
 
 The x87, SSE, AVX and AVX-512 registers belong to the program that uses them: no other program gets to see what is in them, and a handler for a signal starts with empty ones and gives back the old ones, as on Linux. AMX and protection keys are switched off, and so is everything after SSE on a processor without `XSAVE`.
 
