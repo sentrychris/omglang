@@ -68,5 +68,22 @@ process_suite() {
         "$OMG_NATIVE" --build tests/process/fork_test.omg "$PROC_W/fork$target" ${target:+--target $target} >/dev/null 2>&1
         assert_stdout "a program that forks learns how others ended (${label:-built})" $'9\n8\ntrue' "$PROC_W/fork$target"
     done
+
+    section "Four servers that want the same socket file"
+    local dir
+    for target in "" c; do
+        [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
+        label="${target:+through C}"
+        "$OMG_NATIVE" --build tests/process/race_test.omg "$PROC_W/race$target" ${target:+--target $target} >/dev/null 2>&1
+        dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
+        (
+            cd "$dir" || exit 1
+            for _ in 1 2 3 4; do "$PROC_W/race$target" name.sock 1000 2>&1 & done
+            wait
+        ) > "$PROC_W/race.txt"
+        assert_eq "each one that listens is the one that is reached (${label:-built})" "4 programs, 0 not reached" \
+            "$(awk '$1 > 0 && NF == 2 { n++; lost += $2 } END { print n " programs, " lost " not reached" }' "$PROC_W/race.txt")"
+        rm -rf "$dir"
+    done
 }
 process_suite

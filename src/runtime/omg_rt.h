@@ -91,6 +91,7 @@
 #endif
 #include <sys/ioctl.h>    /* TIOCSWINSZ */
 #include <fcntl.h>        /* fcntl */
+#include <sys/file.h>     /* flock */
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <signal.h>
@@ -5987,7 +5988,36 @@ static int omg_unix_bind(omg_sock_t fd, const OmgUnixAddr *sa) {
 #endif
 }
 
+#ifndef _WIN32
+/* Whoever listens at a file name holds a lock on its directory for that
+ * moment. Without it, a server that has the name and does not listen yet
+ * looks to the next one like one that is over. Returns what to close to
+ * let go, or -1 if there is no lock to be had: then it goes without, and
+ * also after a second, since anybody can hold a lock on /tmp. */
+static int omg_lock_dir_of(const char *path) {
+    char dir[sizeof(((struct sockaddr_un *)0)->sun_path) + 1];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) slash[1] = 0;
+    else strcpy(dir, ".");
+    int fd = open(dir, O_RDONLY);
+    if (fd < 0) return -1;
+    omg_no_inherit(fd);
+    for (int tries = 0; tries < 200; tries++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        struct timespec nap = { 0, 5000000 };
+        nanosleep(&nap, NULL);
+    }
+    close(fd);
+    return -1;
+}
+#endif
+
 static Value omg_unix_listen(const OmgUnixAddr *sa, const char *host) {
+#ifndef _WIN32
+    int lock = omg_lock_dir_of(((const struct sockaddr_un *)sa)->sun_path);
+#endif
     omg_sock_t fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (OMG_SOCK_BAD(fd)) omg_panicf("ValueError", "tcp_listen: socket: %s", omg_sock_errstr());
     omg_no_inherit(fd);
@@ -6001,6 +6031,11 @@ static Value omg_unix_listen(const OmgUnixAddr *sa, const char *host) {
 #endif
     }
     if (r == 0) r = listen(fd, 511);
+#ifndef _WIN32
+    int e = errno;
+    if (lock >= 0) close(lock);
+    errno = e;
+#endif
     if (r != 0) {
         char why[128];
         snprintf(why, sizeof(why), "%s", omg_sock_errstr());
