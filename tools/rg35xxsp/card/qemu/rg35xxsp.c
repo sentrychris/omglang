@@ -260,6 +260,8 @@ static void dma_load(Sp *s, uint32_t ch, uint32_t lli)
 {
     uint32_t w[6];
     address_space_read(&address_space_memory, (lli & ~3u) | (uint64_t)(lli & 3) << 32, MEMTXATTRS_UNSPECIFIED, w, sizeof w);
+    qemu_log_mask(LOG_UNIMP, "dma: %08x %08x %08x %08x %08x %08x\n", le32_to_cpu(w[0]), le32_to_cpu(w[1]),
+                  le32_to_cpu(w[2]), le32_to_cpu(w[3]), le32_to_cpu(w[4]), le32_to_cpu(w[5]));
     wr(s, ch + 0x0c, le32_to_cpu(w[0]));
     wr(s, ch + 0x10, le32_to_cpu(w[1]));
     wr(s, ch + 0x14, le32_to_cpu(w[2]));
@@ -408,6 +410,7 @@ static void sp_init(MachineState *m)
     s->reg = g_malloc0(DEV_SIZE);
     for (int i = 0; i < 9; i++) s->level[i] = ~0u;
     s->level[5] &= ~(1u << 6);                  /* a card is in the slot */
+    s->level[8] &= ~(1u << 3);                  /* no headphones */
 
     for (int i = 0; i < 4; i++) {
         Object *c = object_new(ARM_CPU_TYPE_NAME("cortex-a53"));
