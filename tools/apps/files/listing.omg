@@ -1,0 +1,192 @@
+;;;omg
+
+# tools/apps/files/listing.omg
+#
+# The table with the files: what is in a folder, in the bin, or what a
+# search has found. A row is [name, size, time, kind, item], with the
+# folder it is in or was in instead of the kind for the last two; the
+# item has the path and what is known of it.
+
+import "../../lib/clock.omg" as clock
+import "../../ui/core.omg" as core
+import "../../ui/files.omg" as files
+import "../../ui/lists.omg" as lists
+import "bin.omg" as bins
+import "kinds.omg" as kinds
+import "sys.omg" as sys
+
+alloc NAME := 0
+alloc SIZE := 1
+alloc TIME := 2
+alloc KIND := 3
+alloc WHERE := 3
+alloc ITEM := 4
+
+# One thing in a folder: {path, name, dir, link, size, time, kind, mode}.
+# `dir` is also true for a link to a folder, because one can go there.
+proc item(p) {
+    alloc look := sys.look(p)
+    if look.kind == "" { return none }
+    alloc link := look.kind == "link"
+    alloc name := sys.leaf(p)
+    if link {
+        alloc end := sys.look_through(p)
+        look := end.kind == "" ? {kind: "dead", size: 0, mtime: look.mtime, mode: 0} : end
+    }
+    alloc dir := look.kind == "dir"
+    alloc told := "Something else"
+    if dir {
+        told := "Folder"
+    } elif look.kind == "file" {
+        told := (look.mode & 73) != 0 and kinds.row_of(name) == none and sys.windows[0] == false ? "Program" : kinds.told(name)
+    } elif look.kind == "dead" {
+        told := "Link that leads nowhere"
+    } elif look.kind == "?" {
+        told := ""
+    }
+    if link and look.kind != "dead" { told := "Link to: " + told }
+    return {path: p, name: name, dir: dir, link: link, size: look.kind == "file" ? look.size : -1, time: look.mtime, kind: told, mode: look.mode, what: look.kind}
+}
+proc icon_of(row) {
+    alloc it := row[ITEM]
+    if it.dir { return "folder" }
+    if it.what == "file" and (it.mode & 73) != 0 and kinds.row_of(it.name) == none and sys.windows[0] == false { return "terminal" }
+    return it.what == "file" ? kinds.icon(it.name) : "question"
+}
+proc row_of(it, last) { return [it.name, it.size, it.time, last, it] }
+
+# What is in a folder. Raises an error if it cannot be read.
+proc read(folder, hidden) {
+    alloc out := []
+    for name in read_dir(folder) {
+        if hidden == false and is_hidden(name) { continue }
+        alloc it := item(sys.join(folder, name))
+        if it != none { append(out, row_of(it, it.kind)) }
+    }
+    return out
+}
+proc is_hidden(name) { return name[0:1] == "." or name[0:1] == "~" and name[0:2] == "~$" }
+# What is in the bin; the time is the one when it was thrown away.
+proc in_bin(bin) {
+    alloc out := []
+    for e in bin.list() {
+        alloc it := item(e.file)
+        if it == none { continue }
+        it.name := e.name
+        it.kind := it.dir ? "Folder" : kinds.told(e.name)
+        it.entry := e
+        append(out, [e.name, it.size, e.time, sys.root_of(string_bytes(e.path)) == 0 ? "" : sys.parent(e.path), it])
+    }
+    return out
+}
+
+proc two(n) { return n < 10 ? f"0{n}" : f"{n}" }
+# When something was, for people: "Today 14:05", "2026-12-24 09:30".
+proc when_text(ms, now) {
+    if ms < 0 { return "" }
+    alloc t := clock.local(ms)
+    alloc n := clock.local(now)
+    alloc time := f"{two(t.hour)}:{two(t.minute)}"
+    alloc days := clock.days_of(n.year, n.month, n.day) - clock.days_of(t.year, t.month, t.day)
+    if days == 0 { return "Today " + time }
+    if days == 1 { return "Yesterday " + time }
+    return f"{t.year}-{two(t.month)}-{two(t.day)} {time}"
+}
+
+# "3 things", "1 file".
+proc count_text(n, one, more) { return n == 1 ? f"1 {one}" : f"{n} {more}" }
+
+class Listing extends lists.Table {
+    alloc clock := none                # proc() -> milliseconds, for tests
+    alloc on_up := none
+    alloc home := ""                   # shown as ~
+    alloc cut := {}                    # paths that wait to be moved
+
+    proc init(name, fn) {
+        super.init(name, self.columns_for("folder"), [], fn)
+        self.many := true
+        self.sort_by := 0
+        self.above := proc(row) { return row[ITEM].dir }
+    }
+    proc current() { return self.clock == none ? time_ms() : self.clock() }
+    # `what` is "folder", "bin" or "found".
+    proc columns_for(what) {
+        alloc name := core.set(lists.column("Name", 0), {icon: icon_of})
+        alloc size := core.set(lists.column("Size", 84), {align: "end", show: files.size_text})
+        alloc time := core.set(lists.column(what == "bin" ? "Thrown away" : "Changed", 138), {show: proc(ms) { return when_text(ms, self.current()) }})
+        if what == "folder" { return [name, size, time, lists.column("Kind", 150)] }
+        alloc place := lists.column(what == "bin" ? "Was in" : "In", 220)
+        return [name, size, time, core.set(place, {show: proc(p) { return self.short(p) }})]
+    }
+    proc short(p) {
+        if self.home == "" or sys.inside(p, self.home) == false { return p }
+        return "~" + p[length(self.home):]
+    }
+    proc show_as(what) {
+        self.columns := self.columns_for(what)
+        self.damage()
+        return none
+    }
+
+    # The items that are chosen, as they stand in the table.
+    proc items() { return [self.rows[i][ITEM] for i in self.picks()] }
+    # New rows; what was chosen stays chosen if it is there still.
+    proc fill(rows) {
+        alloc was := {}
+        for it in self.items() { was[it.path] := true }
+        alloc here := self.at >= 0 ? self.rows[self.at][ITEM].path : ""
+        alloc place := self.at >= 0 and has_key(self.place, self.at) ? self.place[self.at] : -1
+        self.set_rows(rows)
+        self.picked := {}
+        self.at := -1
+        self.from := -1
+        for i, r in rows {
+            if has_key(was, r[ITEM].path) { self.picked[i] := true }
+            if r[ITEM].path == here { self.at := i }
+        }
+        self.from := self.at
+        # where it has gone the next one is current, so that the arrows go on from there
+        if self.at < 0 and place >= 0 and length(rows) > 0 { self.at := self.order[core.least_of(place, length(rows) - 1)] }
+        self.damage()
+        return none
+    }
+    # Choose these paths and show the first of them.
+    proc pick_paths(paths) {
+        alloc want := {}
+        for p in paths { want[p] := true }
+        self.picked := {}
+        self.at := -1
+        for i in self.order {
+            if has_key(want, self.rows[i][ITEM].path) {
+                self.picked[i] := true
+                if self.at < 0 { self.at := i }
+            }
+        }
+        self.from := self.at
+        self.show_row(self.at)
+        self.said()
+        return none
+    }
+    proc set_cut(paths) {
+        self.cut := {}
+        for p in paths { self.cut[p] := true }
+        self.damage()
+        return none
+    }
+    proc cells_of(i) {
+        alloc out := super.cells_of(i)
+        if has_key(self.cut, self.rows[i][ITEM].path) { append(out[0].states, "cut") }
+        return out
+    }
+    # What is about to be moved is paler.
+    proc paint_cells(i, x, y, w, h, ink, muted) {
+        return super.paint_cells(i, x, y, w, h, has_key(self.cut, self.rows[i][ITEM].path) ? muted : ink, muted)
+    }
+    proc key(name, held) {
+        if name == "backspace" and held == 0 and self.on_up != none {
+            self.on_up()
+            return true
+        }
+        return super.key(name, held)
+    }
+}
