@@ -4695,18 +4695,19 @@ proc cpu_refill() {
 # 17 takes results that nobody wants (CMP, TST, CMN, TEQ).
 #
 # Code is decoded page by page, on first use. A page is 512 instructions: 1 KB
-# of THUMB code or 2 KB of ARM code. `code_op` holds 256 pages; `code_page`
-# says where a page of guest code is, or -1. An operation of 0 means "not
-# decoded yet". A write to RAM that holds decoded code clears it again
-# (code_changed).
+# of THUMB code or 2 KB of ARM code. Its slot in `code_op` has room for 64 more,
+# so that a loop across the end of a page still runs inside one slot. There are
+# 227 slots; `code_page` says in which one a page of guest code is, or -1. An
+# operation of 0 means "not decoded yet". A write to RAM that holds decoded code
+# clears it again (code_changed).
 
 alloc code_op := list_repeat(0, 131072)
 alloc code_op2 := list_repeat(0, 131072)   # the operation behind a condition
 alloc code_ctl := list_repeat(0, 131072)   # register lists, shifts and the like
 alloc code_page := list_repeat(-1, 49616)
-alloc slot_page := list_repeat(-1, 256)    # index into code_page
-alloc slot_pc := list_repeat(0, 256)       # address of the first instruction
-alloc slot_thumb := list_repeat(0, 256)
+alloc slot_page := list_repeat(-1, 227)    # index into code_page
+alloc slot_pc := list_repeat(0, 227)       # address of the first instruction
+alloc slot_thumb := list_repeat(0, 227)
 alloc slot_next := 0
 alloc code_ram := bytes_repeat(0, 9216)    # 32-byte pieces of IWRAM (1024) and EWRAM (8192) with decoded code
 
@@ -4786,7 +4787,7 @@ proc enc(op, cost, rd, rn, rm, imm) {
 
 proc code_drop_all() {
     alloc s := 0
-    loop s < 256 {
+    loop s < 227 {
         if slot_page[s] >= 0 {
             code_page[slot_page[s]] := -1
             slot_page[s] := -1
@@ -4813,13 +4814,17 @@ proc code_changed(piece) {
         page := 49200
         shift := 3
     }
-    alloc s := code_page[page + (off >> 10)]
-    if s >= 0 {
-        code_clear(s, ((off & 0x3FF) >> 1) - 1, 32)
-    }
-    s := code_page[page + (32 << shift) + (off >> 11)]
-    if s >= 0 {
-        code_clear(s, ((off & 0x7FF) >> 2) - 1, 24)
+    code_clear_at(page, off >> 10, (off & 0x3FF) >> 1, 32)
+    code_clear_at(page + (32 << shift), off >> 11, (off & 0x7FF) >> 2, 24)
+}
+
+proc code_clear_at(first, number, index, count) {
+    alloc s := code_page[first + number]
+    if s >= 0 { code_clear(s, index - 1, count) }
+    if index < 64 and number > 0 {
+        # The page before has a copy of the first 64.
+        s := code_page[first + number - 1]
+        if s >= 0 { code_clear(s, index + 511, count) }
     }
 }
 
@@ -4827,8 +4832,8 @@ proc code_clear(slot, from, count) {
     alloc i := from
     alloc end := from + count
     if i < 0 { i := 0 }
-    if end > 512 { end := 512 }
-    alloc at := slot << 9
+    if end > 576 { end := 576 }
+    alloc at := slot * 576
     loop i < end {
         code_op[at + i] := 0
         i += 1
@@ -4867,18 +4872,18 @@ proc code_enter(pc) {
     if s < 0 or slot_pc[s] != start {
         if s < 0 {
             s := slot_next
-            slot_next := (slot_next + 1) & 255
+            slot_next := (slot_next + 1) % 227
             if slot_page[s] >= 0 { code_page[slot_page[s]] := -1 }
         }
-        code_clear(s, 0, 512)
+        code_clear(s, 0, 576)
         slot_page[s] := page
         slot_pc[s] := start
         slot_thumb[s] := shift & 1
         code_page[page] := s
     }
     enter_shift := shift
-    enter_base := start - (s << (9 + shift))
-    return (s << 9) + index
+    enter_base := start - ((s * 576) << shift)
+    return s * 576 + index
 }
 
 # The bytes of an instruction, without what a read by the program would do.
@@ -4913,17 +4918,18 @@ proc code_read32(pc) {
 }
 
 proc code_decode(at) {
-    alloc s := at >> 9
-    alloc index := at & 511
+    alloc s := at // 576
+    alloc index := at % 576
     alloc pc := slot_pc[s]
-    # The last one of a page goes the long way round, which finds the next page.
+    decode_from := pc
+    # The last one of a slot goes the long way round, which finds the next page.
     alloc w := OP_ONE
     if slot_thumb[s] != 0 {
         pc += index << 1
-        if index < 511 { w := decode_thumb(pc, code_read16(pc), at) }
+        if index < 575 { w := decode_thumb(pc, code_read16(pc), at) }
     } else {
         pc += index << 2
-        if index < 511 { w := decode_arm(pc, code_read32(pc), at) }
+        if index < 575 { w := decode_arm(pc, code_read32(pc), at) }
     }
     code_op[at] := w
     alloc region := pc >> 24
@@ -4967,12 +4973,15 @@ proc enc_block(op, cost, rn, from, move, n, with_pc) {
     return enc(op, cost, 16, rn, 16, (from + 64) | ((move + 64) << 8) | (n << 16) | (with_pc << 24))
 }
 
+alloc decode_from := 0                     # where the slot begins that is being decoded
+
 proc decode_branch(op_near, op_far, cost, cond, pc, target, step) {
     alloc shift := 2
     if step == 2 { shift := 1 }
     alloc more := tm_b32[(pc >> 24) & 15]
     if step == 2 { more := tm_b16[(pc >> 24) & 15] }
-    if (pc >> (9 + shift)) == (target >> (9 + shift)) {
+    alloc index := (target - decode_from) >> shift
+    if index >= 0 and index < 575 {
         alloc away := (target - (pc + step)) >> shift
         if away < 0 and away >= -16 and op_near != OP_BL {
             alloc idle := false
