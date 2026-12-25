@@ -278,6 +278,25 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "backgrounds, borders, shadows and filters look as in Chromium" "84 parts, 0 differ" \
         "$(br alike "$BR_W/behind.png" tests/browser/shown/behind.png 133 103 1.5)"
 
+    # and things that are larger than any screen, of which a part is seen
+    "$BR_W/browser" tests/browser/shown/large.html --page-only --size 800x309 \
+        --screenshot "$BR_W/large.png" >/dev/null 2>&1
+    assert_eq "enormous boxes, shadows and pictures look as in Chromium" "21 parts, 0 differ" \
+        "$(br alike "$BR_W/large.png" tests/browser/shown/large.png 133 103 1.5)"
+
+    # Letters filled with a gradient, behind other things in the same line:
+    # as if those were empty.
+    br_letters() {
+        printf '<!DOCTYPE html><p style="font:40px/60px sans-serif;margin:0"><span style="display:inline-block;width:50px;height:20px;vertical-align:top;font-size:9px;color:#fff">%s</span>%s<span style="background:linear-gradient(90deg,red,blue);background-clip:text;color:transparent">%s</span>' "$@" >"$BR_W/letters.html"
+        "$BR_W/browser" "$BR_W/letters.html" --page-only --size 300x60 --screenshot "$BR_W/letters.png" >/dev/null 2>&1
+        br sum "$BR_W/letters.png"
+    }
+    br_plain="$(br_letters "" '<span style="display:inline-block;width:20px;height:20px"></span>' Letters)"
+    assert_eq "letters filled with colours, whatever else is in their line" "$br_plain" \
+        "$(br_letters AAA '<svg width=20 height=20></svg>' Letters)"
+    assert_eq "... and they are there" "yes" \
+        "$([ "$br_plain" != "$(br_letters "" "" "")" ] && echo yes)"
+
     # The page with text: with the fonts that come with OMG and no others.
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
         --screenshot "$BR_W/text.png" >/dev/null 2>&1
@@ -287,6 +306,22 @@ if [ "$(br fonts)" = "found" ]; then
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
         "$(head -c 4 "$BR_W/dom.png" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+    # Values that make no sense, each of which has ended the browser once,
+    # or kept it busy for ever.
+    br_absurd() {
+        local line n=0
+        while IFS= read -r line; do
+            n=$((n + 1))
+            printf '<!DOCTYPE html>%s<script>for (const e of document.querySelectorAll("*")) e.getBoundingClientRect()</script>' \
+                "$line" >"$BR_W/absurd.html"
+            "$BR_W/browser" "$BR_W/absurd.html" --verbose --size 900x700 \
+                --screenshot "$BR_W/absurd.png" >"$BR_W/absurd.log" 2>&1 || echo "line $n ends with $?"
+            grep -q 'Error: ' "$BR_W/absurd.log" && echo "line $n cannot be shown"
+        done <tests/browser/absurd.txt
+        echo "$n pages"
+    }
+    assert_eq "absurd sizes and colours do not stop the browser" "29 pages" "$(br_absurd)"
+
     assert_exit_code "a page that is not there gives an error page, not a crash" 0 \
         "$BR_W/browser" "$BR_W/no-such-page.html" --screenshot "$BR_W/none.png"
 else
@@ -390,6 +425,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-moved.txt)" "$(br_page tests/browser/pages/js/moved.html)"
     assert_eq "newer rules of style sheets, seen from a script" \
         "$(tr -d '\r' < tests/browser/want/js-rules.txt)" "$(br_page tests/browser/pages/js/rules.html)"
+    assert_eq "what scripts are told about styles, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-computed.txt)" "$(br_page tests/browser/pages/js/computed.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
