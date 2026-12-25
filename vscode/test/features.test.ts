@@ -324,6 +324,31 @@ test('diagnostics: mistakes the compiler leaves for run time', () => {
     assert.deepEqual(problems(';;;omg\nproc length(a, b) {\n    return a + b\n}\nemit length(1)\n'), ['5 arity 1']);
 });
 
+test('default values: counts, names, signatures', () => {
+    const top = ';;;omg\nalloc k := 1\nproc f(a, b: Int := k, c := a + b) {\n    alloc k := 5\n    return [a, b, c, k]\n}\n';
+    assert.deepEqual(problems(top + 'emit f(1)\nemit f(1, 2)\nemit f(1, 2, 3)\n'), []);
+    assert.deepEqual(problems(top + 'emit f()\nemit f(1, 2, 3, 4)\n'), ['7 arity 1', '8 arity 1']);
+    let c = cursor(top + 'emit f()\n');
+    assert.match(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS)[0].message, /'f' expects 1 to 3 arguments, got 0/);
+    assert.deepEqual(problems(';;;omg\nclass Dog {\n    proc init(name, age := 3) {\n        self.name := name + age\n    }\n}\nemit Dog("a").name + Dog("a", 1).name\nemit Dog()\n'), ['8 arity 2']);
+    assert.deepEqual(problems(';;;omg\nalloc f := proc(a, b := 2) {\n    return a + b\n}\nemit f(1) + f(1, 2)\nemit f()\n'), ['6 arity 2']);
+
+    // The value sees what is outside of the proc and the parameters before it.
+    c = cursor(top.replace(':= k,', ':= |k,'));
+    assert.equal(definition(ws, c.file, c.pos)?.range.start.line, 1);
+    c = cursor(top.replace(':= a + b', ':= |a + b'));
+    assert.equal(definition(ws, c.file, c.pos)?.range.start.line, 2);
+    assert.deepEqual(problems(';;;omg\nproc f(a := b, b := 1) {\n    return a + b\n}\nemit f()\n'), ['2 default-value 1']);
+    assert.deepEqual(problems(';;;omg\nproc f(a := nope) {\n    return a\n}\nemit f()\n'), ['2 undefined-name 2']);
+    c = cursor(';;;omg\nproc f(a := 1, b) {\n    return a + b\n}\n');
+    assert.match(diagnose(ws, c.file, DEFAULT_DIAGNOSTICS)[0].message, /^SyntaxError: 'b' needs a default value too, as a parameter before it has one/);
+
+    c = cursor(';;;omg\n# Adds.\n# @param b second\nproc add(a, b := 1 +\n    2) {\n    return a + b\n}\nemit add(1, |\n');
+    const s = signatureHelp(ws, c.file, c.pos);
+    assert.equal(s?.signatures[0].label, 'add(a, b := 1 + 2)');
+    assert.equal((s?.signatures[0].parameters?.[1].documentation as { value: string }).value, 'second');
+});
+
 test('diagnostics: settings switch the optional ones off', () => {
     const c = cursor(';;;omg\nproc f(a) {\n    alloc spare := 1\n    return a + nope\n}\nemit f(1)\n');
     const codes = (s: typeof DEFAULT_DIAGNOSTICS): string[] => diagnose(ws, c.file, s).map((d) => String(d.code)).sort();
@@ -1346,6 +1371,6 @@ test('types: what is wrong is said as the compiler says it', () => {
     assert.match(first('alloc x: none := 1'), /There is no type 'none'. It is called 'None'/);
     assert.match(first('proc f(x: ) { }'), /Expected a type/);
     assert.match(first('class A { alloc x: Int := 1 }'), /fields of a class cannot have types/);
-    assert.match(first('proc f(x := 1) { }'), /Expected '\)' but got ':='/);
+    assert.match(first('proc f(x := 1, y) { }'), /'y' needs a default value too/);
     assert.match(first('alloc x: Hat := none'), /'Hat' is not defined/);
 });

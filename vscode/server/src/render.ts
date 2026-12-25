@@ -113,9 +113,9 @@ function groupBits(bits: string): string {
 
 // ---- Things the user wrote ---------------------------------------------------
 
-/** A parameter with its type, when one is written. */
+/** A parameter with its type and its default value, when they are written. */
 export function paramLabel(p: Name): string {
-    return p.name + (p.typ ? ': ' + typeText(p.typ) : '');
+    return p.name + (p.typ ? ': ' + typeText(p.typ) : '') + (p.valueText ? ' := ' + p.valueText : '');
 }
 
 export function signatureOf(sym: Sym): string {

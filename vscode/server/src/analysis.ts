@@ -11,7 +11,7 @@
 import {
     AnonFuncExpr, CallExpr, ClassField, ClassMethod, ClassStmt, DestrPattern, DictCompExpr, DictExpr,
     Expr, ForTarget, FuncStmt, IdExpr, ListCompExpr, Name, SelfExpr, Span, Stmt, SuperCallExpr, TypeRef,
-    isBlock, isDestrPattern
+    Arity, arityOf, arityText, isBlock, isDestrPattern, takes
 } from './ast';
 import { builtin, isBuiltin, isInternalRaiser, raiser, rawOp, reservedGlobal } from './builtins';
 import { FOREIGN_WORDS, TYPE_OTHER_NAMES } from './language';
@@ -383,6 +383,8 @@ interface Scope {
     all: Map<string, Sym>;
     info?: ProcInfo;
     loopDepth: number;
+    /** While default values are read: the parameters, which one can use only once they are declared. */
+    waiting?: Set<string>;
 }
 
 interface MethodCtx {
@@ -400,7 +402,7 @@ class Walker {
     /** Enclosing nested procs, innermost last, with the scope depth of each. */
     private readonly nested: { name: string; sym: Sym; depth: number }[] = [];
     /** First top-level `proc` statement of each name: the compiler's arity table. */
-    private readonly topArity = new Map<string, number>();
+    private readonly topArity = new Map<string, Arity>();
     private readonly topAllocated = new Set<string>();
     private readonly topClassNames = new Set<string>();
     private methodCtx: MethodCtx = { allowSelf: false, hasParent: false, allowSuper: false };
@@ -436,7 +438,7 @@ class Walker {
         this.collectTopClasses(f.stmts);
         for (const s of f.stmts) {
             if (s.type === 'func' && !this.topArity.has(s.name.name)) {
-                this.topArity.set(s.name.name, s.params.length);
+                this.topArity.set(s.name.name, arityOf(s.params));
             }
         }
         for (const [name, sym] of top.all) f.globals.set(name, sym);
@@ -612,6 +614,34 @@ class Walker {
         };
         this.f.symbols.push(sym);
         return sym;
+    }
+
+    /**
+     * The parameters of a proc go into its scope. A default value is worked
+     * out for each call that needs it, and sees the parameters before its
+     * own and what is outside of the proc, but nothing of the body.
+     */
+    private parameters(node: FuncStmt | AnonFuncExpr | ClassMethod, info: ProcInfo, scope: Scope): void {
+        const head: Scope = {
+            declared: new Map(), all: new Map(), info, loopDepth: 0,
+            waiting: new Set(node.params.map((p) => p.name))
+        };
+        for (const p of node.params) {
+            if (p.value) {
+                const text = this.f.text.slice(p.value.start, p.value.end).replace(/\s+/g, ' ');
+                p.valueText = text.length > 40 ? text.slice(0, 39) + '…' : text;
+                this.scopes.push(head);
+                this.expr(p.value);
+                this.scopes.pop();
+            }
+            const ps = this.newParam(info, p, node);
+            ps.refs.push({ start: p.start, end: p.end, write: true, decl: true });
+            this.f.occurrences.push({ start: p.start, end: p.end, target: { t: 'sym', sym: ps }, call: false, decl: true, write: true });
+            for (const s of [scope, head]) {
+                s.declared.set(p.name, ps);
+                s.all.set(p.name, ps);
+            }
+        }
     }
 
     // ---- Statements -----------------------------------------------------
@@ -870,13 +900,7 @@ class Walker {
         }
 
         const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
-        for (const p of s.params) {
-            const ps = this.newParam(info, p, s);
-            ps.refs.push({ start: p.start, end: p.end, write: true, decl: true });
-            f.occurrences.push({ start: p.start, end: p.end, target: { t: 'sym', sym: ps }, call: false, decl: true, write: true });
-            scope.declared.set(p.name, ps);
-            scope.all.set(p.name, ps);
-        }
+        this.parameters(s, info, scope);
         this.predeclare(s.body.stmts, scope, info, false);
         for (const [name, lsym] of scope.all) info.locals.set(name, lsym);
 
@@ -901,13 +925,7 @@ class Walker {
         f.registerProc(info);
 
         const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
-        for (const p of e.params) {
-            const ps = this.newParam(info, p, e);
-            ps.refs.push({ start: p.start, end: p.end, write: true, decl: true });
-            f.occurrences.push({ start: p.start, end: p.end, target: { t: 'sym', sym: ps }, call: false, decl: true, write: true });
-            scope.declared.set(p.name, ps);
-            scope.all.set(p.name, ps);
-        }
+        this.parameters(e, info, scope);
         this.predeclare(e.body.stmts, scope, info, false);
         for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
 
@@ -1041,13 +1059,7 @@ class Walker {
         f.registerProc(info);
 
         const scope: Scope = { declared: new Map(), all: new Map(), info, loopDepth: 0 };
-        for (const p of m.params) {
-            const ps = this.newParam(info, p, m);
-            ps.refs.push({ start: p.start, end: p.end, write: true, decl: true });
-            f.occurrences.push({ start: p.start, end: p.end, target: { t: 'sym', sym: ps }, call: false, decl: true, write: true });
-            scope.declared.set(p.name, ps);
-            scope.all.set(p.name, ps);
-        }
+        this.parameters(m, info, scope);
         this.predeclare(m.body.stmts, scope, info, false);
         for (const [nm, lsym] of scope.all) info.locals.set(nm, lsym);
 
@@ -1119,6 +1131,14 @@ class Walker {
         for (let i = scopes.length - 1; i >= 1; i--) {
             const s = scopes[i].declared.get(n);
             if (s) return { t: 'sym', sym: s };
+            if (scopes[i].waiting?.has(n)) {
+                this.f.diagnostics.push({
+                    severity: 'error', code: 'default-value',
+                    message: "SyntaxError: a default value cannot use '" + n + "', which gets its own value later",
+                    start: name.start, end: name.end
+                });
+                return { t: 'raw', name: n };
+            }
         }
         const top = scopes[0].all.get(n);
         // `cc_check_not_declared_later`: a nested proc reaching for a name
@@ -1476,16 +1496,14 @@ class Walker {
                 // A call to an enclosing nested proc (recursion) is the
                 // one closure call whose arity the compiler knows.
                 const enc = this.enclosingNested(name);
-                if (enc && enc.params && enc.params.length !== e.args.length) {
-                    this.arityError(callee, e, name, enc.params.length);
-                }
+                if (enc && enc.params) this.checkArity(callee, e, name, arityOf(enc.params));
                 if (enc) site.checked = true;
             } else if (sym.global) {
                 if (sym.kind === 'proc') {
                     const want = this.topArity.get(name);
                     if (want !== undefined) {
                         site.checked = true;
-                        if (want !== e.args.length) this.arityError(callee, e, name, want);
+                        this.checkArity(callee, e, name, want);
                     }
                 } else if (!f.rawMode) {
                     site.checked = true;
@@ -1508,10 +1526,11 @@ class Walker {
         for (const a of e.args) this.expr(a);
     }
 
-    private arityError(callee: IdExpr, e: CallExpr, name: string, want: number): void {
+    private checkArity(callee: IdExpr, e: CallExpr, name: string, want: Arity): void {
+        if (takes(want, e.args.length)) return;
         this.f.diagnostics.push({
             severity: 'error', code: 'arity',
-            message: "SyntaxError: function '" + name + "' expects " + want + ' argument' + (want === 1 ? '' : 's') + ', got ' + e.args.length,
+            message: "SyntaxError: function '" + name + "' expects " + arityText(want) + ', got ' + e.args.length,
             start: callee.start, end: e.rparen
         });
     }

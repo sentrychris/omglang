@@ -7,6 +7,7 @@ import * as path from 'path';
 import { URI } from 'vscode-uri';
 
 import { Diag, FileAnalysis, Sym } from './analysis';
+import { arityOf, arityText, takes } from './ast';
 import { Inference, ModuleSource } from './infer';
 
 interface Entry {
@@ -383,35 +384,35 @@ export class Workspace implements ModuleSource {
             const v = infer.valueOf(file, site.call.callee, 0);
             if (!v) continue;
             if (v.k === 'proc' && v.sym.params) {
-                const want = v.sym.params.length;
+                const want = arityOf(v.sym.params);
                 const got = site.call.args.length;
-                if (want === got) continue;
+                if (takes(want, got)) continue;
                 const label = v.sym.node?.type === 'anon_func' ? 'this proc' : (v.sym.kind === 'method' ? "method '" : "proc '") + v.sym.name + "'";
                 out.push({
                     severity: 'warning', code: 'arity',
-                    message: label + ' takes ' + want + ' argument' + (want === 1 ? '' : 's') + ', got ' + got + '. This raises a TypeError when it runs.',
+                    message: label + ' takes ' + arityText(want) + ', got ' + got + '. This raises a TypeError when it runs.',
                     start: site.call.callee.start, end: site.call.rparen
                 });
             } else if (v.k === 'class') {
                 const initInfo = infer.classInit(v.info, 0);
                 if (!initInfo.method && initInfo.unknownParent) continue;
-                const want = initInfo.method?.params?.length ?? 0;
+                const want = arityOf(initInfo.method?.params);
                 const got = site.call.args.length;
-                if (want === got) continue;
+                if (takes(want, got)) continue;
                 out.push({
                     severity: 'warning', code: 'arity',
-                    message: "class '" + v.info.sym.name + "' takes " + want + ' argument' + (want === 1 ? '' : 's') + ', got ' + got + '. This raises a TypeError when it runs.',
+                    message: "class '" + v.info.sym.name + "' takes " + arityText(want) + ', got ' + got + '. This raises a TypeError when it runs.',
                     start: site.call.callee.start, end: site.call.rparen
                 });
             } else if (v.k === 'instance') {
                 const callMeth = infer.instanceMethod(v.info, '__call__', 0);
                 if (!callMeth || !callMeth.params) continue;
-                const want = callMeth.params.length;
+                const want = arityOf(callMeth.params);
                 const got = site.call.args.length;
-                if (want === got) continue;
+                if (takes(want, got)) continue;
                 out.push({
                     severity: 'warning', code: 'arity',
-                    message: "'" + v.info.sym.name + ".__call__' takes " + want + ' argument' + (want === 1 ? '' : 's') + ', got ' + got + '. This raises a TypeError when it runs.',
+                    message: "'" + v.info.sym.name + ".__call__' takes " + arityText(want) + ', got ' + got + '. This raises a TypeError when it runs.',
                     start: site.call.callee.start, end: site.call.rparen
                 });
             }

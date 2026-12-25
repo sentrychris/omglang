@@ -22,6 +22,16 @@ them are in [language.md](language.md).
 | `"%.2f" % x`, `x.toFixed(2)` | SyntaxError or TypeError | `f"{x:.2}"`; also `{n:02}`, `{n:x}`, `{s:<10}` |
 | `a` and in the next line `+ b` | two statements: the second is `+b` alone | `a +` at the end of the line, or `(a` … `+ b)` |
 
+## Default values of parameters
+
+- `proc f(a, b := 10)`, with `:=`. After the first parameter with a value
+  all need one, and a call leaves arguments out from the right.
+- `none` is an argument: `f(1, none)` gives `b` none, not 10. Where a caller
+  may have none to pass on, write `b := b ?? 10` in the body.
+- The value is worked out for each call, not once as in Python, and before
+  the body: it sees earlier parameters, not later ones and not the body's
+  variables.
+
 ## Builtin names
 
 - **A proc or class named like a builtin takes its place**, in the file

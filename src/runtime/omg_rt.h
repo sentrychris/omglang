@@ -207,6 +207,7 @@ typedef struct OmgClosure {
      * Points at a static string in the emitted C — never freed. */
     const char *name;
     int nparams;
+    int optional;        /* how many of the last ones have a default value */
     Value *captured;     /* heap-allocated; freed when rc drops to 0 */
     int cap_count;
 } OmgClosure;
@@ -430,12 +431,20 @@ static inline Value omg_closure(OmgFn fn, const char *name, int nparams, Value *
     c->fn = fn;
     c->name = name;
     c->nparams = nparams;
+    c->optional = 0;
     c->captured = captured;
     c->cap_count = cap_count;
     Value v;
     v.tag = OMG_CLOSURE;
     v.v.c = c;
     return v;
+}
+
+/* The same proc, whose last `optional` arguments may be missing: its C
+ * function then goes on in the version of it that takes fewer. */
+static inline Value omg_with_optional(Value proc, int optional) {
+    proc.v.c->optional = optional;
+    return proc;
 }
 
 /* Forward-declared so omg_truthy / omg_emit can poke at sizes. */
@@ -2071,10 +2080,14 @@ static void omg_cell_set(Value cell, Value v) {
  * compiler), and that call site has just pushed a traceback frame for
  * the callee; drop it so the error is reported at the call, as on the
  * VMs. */
-OMG_NORETURN static void omg_arity_error(const char *name, int expected, int got) {
+OMG_NORETURN static void omg_arity_error(const char *name, int least, int most, int got) {
     omg_frame_pop();
+    if (least < most) {
+        omg_panicf("TypeError", "function '%s' expects %d to %d arguments, got %d",
+                   name, least, most, got);
+    }
     omg_panicf("TypeError", "function '%s' expects %d arguments, got %d",
-               name, expected, got);
+               name, most, got);
 }
 
 /* A LOAD or STORE of a name that nothing has been stored into yet. */
@@ -2832,7 +2845,7 @@ static Value omg_bind(OmgDict *d, OmgClosure *m) {
     cap[1].v.c = m;
     omg_inc(cap[0]);
     omg_inc(cap[1]);
-    return omg_closure(omg_bound_call, m->name, m->nparams - 1, cap, 2);
+    return omg_with_optional(omg_closure(omg_bound_call, m->name, m->nparams - 1, cap, 2), m->optional);
 }
 
 /* method_self(p): the object of a method that was taken from one, or
@@ -10487,22 +10500,28 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
         unwrapped = omg_unwrap_callable(unwrapped);
     }
     if (unwrapped.tag == OMG_CLOSURE) {
-        int exp = unwrapped.v.c->nparams;
+        int exp = unwrapped.v.c->nparams, least = exp - unwrapped.v.c->optional;
         const char *cname = unwrapped.v.c->name ? unwrapped.v.c->name : "<closure>";
         omg_dec(unwrapped);
-        if (exp >= 0 && exp != n_sig) {
-            omg_arity_error(cname, exp, n_sig);
+        if (exp >= 0 && (n_sig < least || n_sig > exp)) {
+            omg_arity_error(cname, least, exp, n_sig);
         }
     } else if (unwrapped.tag == OMG_STR) {
         OmgFn lfn = omg_ffi_lookup_fn ? omg_ffi_lookup_fn(omg_str_data(unwrapped), omg_str_len(unwrapped)) : NULL;
         int exp = omg_ffi_lookup_fn_arity ? omg_ffi_lookup_fn_arity(omg_str_data(unwrapped), omg_str_len(unwrapped)) : -1;
         const char *cname = omg_str_data(unwrapped);
+        /* Its versions with fewer arguments are called name$1, name$2 ... */
+        int least = exp;
+        for (char shorter[300]; least > 0 && omg_str_len(unwrapped) < 280; least--) {
+            snprintf(shorter, sizeof(shorter), "%s$%d", cname, least - 1);
+            if (!omg_ffi_lookup_fn(shorter, strlen(shorter))) break;
+        }
         omg_dec(unwrapped);
         if (!lfn) {
             omg_panic("TypeError", "ffi_callback: function is not defined");
         }
-        if (exp >= 0 && exp != n_sig) {
-            omg_arity_error(cname, exp, n_sig);
+        if (exp >= 0 && (n_sig < least || n_sig > exp)) {
+            omg_arity_error(cname, least, exp, n_sig);
         }
     } else {
         omg_dec(unwrapped);

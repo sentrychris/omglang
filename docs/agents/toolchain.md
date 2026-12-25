@@ -286,6 +286,19 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   into `Class.name` for tracebacks, and `hidden_params` says whether the
   first parameter is one that the caller does not write, which messages
   about the number of arguments leave out.
+- **Default values** ([ADR 27](../adr/0027-default-values-of-parameters.md)):
+  `proc f(a, b := 10, c := a + b)` is compiled as `f(a, b, c)` and as
+  `f$1` and `f$2` (`cc_compile_shorter`), which work out what is missing
+  and end with a call of `f`. The number counts all parameters, also the
+  hidden one. A call that knows its proc goes to `f$n`, or passes what is
+  missing itself where that is a literal (`cc_compile_args`). A call of a
+  value finds the version when the number of arguments does not fit:
+  `vm_version`; in C the wrapper of `f` (`c_arity_check`); in JavaScript
+  `f.shorter`; in machine code the rows behind that of `f` in the table of
+  names (`rt_row_version`, `rt_closure_version`). In a proc inside of
+  another one the versions share what `f` captured, and find the value
+  that was called under the name `f$`. `display_name` leaves the number
+  out of tracebacks.
 
 ## `src/vm.omg`: the interpreter
 

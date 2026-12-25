@@ -835,7 +835,7 @@ function makeSignature(
         if (i > 0) label += ', ';
         const start = label.length;
         label += p;
-        const d = paramDocFor(p.split(':')[0]);
+        const d = paramDocFor(p.split(':')[0].trim());
         infos.push({ label: [start, label.length], documentation: d ? md(d) : undefined });
     });
     label += ')';
