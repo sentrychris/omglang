@@ -144,7 +144,11 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/signal.omg`](kernel/signal.omg) | Signals, waiting for programs to end, process groups and sessions |
 | [`tools/os/kernel/pipe.omg`](kernel/pipe.omg) | Pipes |
 | [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C and Ctrl+D between a terminal emulator and the programs in it |
-| [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The files in `/dev` |
+| [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The names in `/dev`, and the simple devices |
+| [`tools/os/kernel/screen.omg`](kernel/screen.omg) | The screen as a file, and who has it: the desktop or a program |
+| [`tools/os/kernel/events.omg`](kernel/events.omg) | The keyboard and the mouse as files |
+| [`tools/os/kernel/text.omg`](kernel/text.omg) | Files that the kernel writes when they are read, such as the size of the screen |
+| [`tools/os/kernel/listing.omg`](kernel/listing.omg) | The directories of all these files |
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
 | [`tools/os/kernel/syssock.omg`](kernel/syssock.omg) | The system calls for sockets: TCP and UDP over IPv4 |
@@ -244,15 +248,24 @@ bin/omg tools/os/build_os.omg --add nano --add tetris omgos
 
 Programs can start others: `subprocess`, `fork` and `pty_spawn` work as on Linux, with `PATH` set to `/bin`. After a `fork` the two share their memory until one of them writes to it. A pseudo-terminal (`/dev/ptmx` and `/dev/pts/N`) does what the terminal of a Unix system does: it shows what is typed, lets the line be corrected with Backspace, Ctrl+W and Ctrl+U, and turns Ctrl+C into a signal. Other devices are `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` and `/dev/tty`.
 
+A program can take over the screen, which is how a window server can be an ordinary program:
+
+- `/dev/fb0` holds the pixels, row by row, four bytes each: blue, green, red and one that means nothing. `/sys/class/graphics/fb0/virtual_size` has the width and the height (`1024,768`), `stride` the bytes from one row to the next, `bits_per_pixel` is 32.
+- `/dev/input/event0` is the keyboard and `/dev/input/event1` the mouse. Both give Linux's records of 24 bytes (`struct input_event`): keys by where they are on the keyboard, movements of the mouse, its buttons and its wheel. Every program that opens one gets all of them, and `poll` waits for them.
+- Who opens `/dev/fb0` for writing has the screen. The desktop then stops drawing and gets no more keys, until the last such file is closed; that also happens when the program ends or crashes. `Ctrl+Alt+Backspace` ends every program that has the screen.
+- `ioctl` and `mmap` do not work on these files.
+
+A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, and a program cannot `chdir` there.
+
 The kernel answers these Linux system calls, which are the ones the OMG runtime needs and what else belongs to them:
 
-- Files: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (`/proc/self/exe` only), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
+- Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (`/proc/self/exe` only), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
 - Programs: `fork`, `vfork` (the same as `fork`), `execve`, `exit`, `exit_group`, `wait4` (without the resources used), `getpid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `getuid` (always 0)
 - Signals: `kill`, `rt_sigaction` (the usual effect or none: there are no handlers), `rt_sigprocmask`, `rt_sigtimedwait`, `signalfd4` (which signal, not who sent it)
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
 - The rest: `mmap` (private anonymous memory only), `munmap`, `getrlimit`, `nanosleep`, `clock_gettime`, `getrandom`
 
-A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program windows and sound raise an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
+A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program sound raises an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
 
 Limits to know about:
 

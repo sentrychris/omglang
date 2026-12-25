@@ -202,7 +202,7 @@ assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal; do
+for osb_p in uproc ulocal uscreen; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
@@ -210,7 +210,7 @@ for osb_p in uproc ulocal; do
 done
 "$OMG_NATIVE" --build tests/fixtures/os/uspawn.omg "$OSB_W/uspawn" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" --add "$OSB_W/uspawn=bin/uspawn" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "15 files" "$osb_build"
+assert_contains "and with programs that start programs on it" "16 files" "$osb_build"
 
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
@@ -519,6 +519,56 @@ osb_spawn() {
     osb_stop
 }
 
+# osb_picture <name>: what the screen shows now, in $OSB_W/<name>.ppm.
+osb_picture() {
+    sleep 0.8
+    osb_monitor "screendump $OSB_W/$1.ppm"
+    sleep 0.4
+}
+
+# This one is about the screen, the keyboard and the mouse as files. Its results
+# go to screen.res.
+osb_devices() {
+    local i
+    osb_start screen "$OSB_W/spawn.img" -snapshot "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_picture desktop
+    osb_expect "a program draws on the whole screen" "uscreen" '^\[TERM\] press$'
+    osb_picture drawn
+    osb_keys a shift-b up pause f12
+    osb_monitor "mouse_move 5 -3"
+    osb_monitor "mouse_button 1"
+    osb_monitor "mouse_button 0"
+    osb_monitor "mouse_move 0 0 1"
+    osb_keys q
+    osb_seen "it gets the keys and the mouse" '^\[TERM\] sleep$'
+    for ((i = 0; i < 40; i++)); do
+        osb_monitor "sendkey x 5"
+        sleep 0.02
+    done
+    osb_seen "and ends" '^\[TERM\] screen done$'
+    osb_expect "then the shell has the keyboard again" "eval emit 6*7" '^\[TERM\] 42$'
+    osb_picture ended
+    osb_expect "one that has the screen crashes" "uscreen crash" \
+        '^\[TERM\] uscreen (pid [0-9]*) ended, exit code 139$'
+    osb_picture crashed
+    osb_expect "one that has it does not end" "uscreen hold" '^\[TERM\] drawn$' 2
+    osb_keys ctrl-c ctrl-shift-c
+    osb_picture held
+    osb_picture later
+    osb_keys ctrl-alt-backspace
+    osb_seen "Ctrl+Alt+Backspace ends it" '^\[TERM\] uscreen (pid [0-9]*) ended, exit code 137$'
+    osb_picture freed
+    osb_type "uscreen off"
+    if osb_gone; then
+        printf 'ok\t%s\n' "a program switches the machine off"
+    else
+        printf 'no\t%s\n' "a program switches the machine off"
+        osb_stop
+    fi
+}
+
 # This one is about files. Its results go to files.res.
 osb_files() {
     osb_start files "$OSB_W/files.img" "${osb_audio[@]}" \
@@ -579,6 +629,15 @@ osb_report() {
         fi
     done < "$OSB_W/$1.res"
     assert_eq "all $2 of those checks ran" "$2" "$(grep -c . "$OSB_W/$1.res")"
+}
+
+# osb_shown <command>: what the terminal showed after that command, without the
+# kernel's word on the program that was to be stopped.
+osb_shown() {
+    tr -d '\r' < "$osb_log" | awk -v start="[TERM] omg@bare:/\$ $1" '
+        $0 == start { on = 1; next }
+        /^\[TERM\] omg@bare:/ { on = 0 }
+        on && /^\[TERM\] / && !/^\[TERM\] Stopped: / { print substr($0, 8) }'
 }
 
 # === One machine, like a person would use it ================================
@@ -684,14 +743,6 @@ osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
 osb_report spawn 10
 
-# osb_shown <command>: what the terminal showed after that command, without the
-# kernel's word on the program that was to be stopped.
-osb_shown() {
-    tr -d '\r' < "$osb_log" | awk -v start="[TERM] omg@bare:/\$ $1" '
-        $0 == start { on = 1; next }
-        /^\[TERM\] omg@bare:/ { on = 0 }
-        on && /^\[TERM\] / && !/^\[TERM\] Stopped: / { print substr($0, 8) }'
-}
 for osb_p in uproc ulocal; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
     assert_eq "every one of the calls of $osb_p gives what it gives on Linux" \
@@ -702,6 +753,31 @@ assert_eq "and so does each of the builtins" "$(cat "$OSB_W/uspawn.linux")" "$(o
 osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
 assert_eq "all of their memory comes back" "2" "$(grep -c . <<< "$osb_mem")"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+}
+
+# === Screen, keyboard and mouse as files ====================================
+osb_part_screen() {
+section "OMG-OS: the screen, the keyboard and the mouse as files"
+osb_devices > "$OSB_W/screen.res"
+osb_log="$OSB_W/screen.log"
+osb_report screen 8
+assert_eq "its calls give what they should, and the keys and the mouse too" "$(cat tests/fixtures/os/uscreen.expected)" \
+    "$(osb_shown uscreen | sed '/^uscreen (pid/d')"
+
+# osb_pixel <picture> <x> <y>: red, green and blue. The pictures are 1024 wide.
+osb_pixel() {
+    od -An -tu1 -j $((16 + 3 * ($3 * 1024 + $2))) -N 3 "$OSB_W/$1.ppm" | tr -s ' '
+}
+assert_eq "the picture is on the screen" " 0 0 0| 192 0 200| 192 1 64| 192 188 232" \
+    "$(osb_pixel drawn 0 0)|$(osb_pixel drawn 200 0)|$(osb_pixel drawn 64 1)|$(osb_pixel drawn 1000 700)"
+assert_eq "and the desktop does not draw on it, though its clock goes on" " 192 188 232" \
+    "$(osb_pixel held 1000 700)$(cmp "$OSB_W/held.ppm" "$OSB_W/later.ppm" 2>&1)"
+# The clock and the terminal change; the first rows of the desktop do not.
+for osb_p in ended crashed freed; do
+    cmp -s -n 61456 "$OSB_W/desktop.ppm" "$OSB_W/$osb_p.ppm" || echo "$osb_p"
+done > "$OSB_W/gone.txt"
+assert_eq "the desktop is back when it ends, crashes or is stopped" "" "$(cat "$OSB_W/gone.txt")"
+assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
 }
 
 # === The terminal ===========================================================
@@ -1242,7 +1318,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn terminal files machines sata nvme usb sticks power network uefi sound panic broken
+side_by_side osb_part main programs spawn screen terminal files machines sata nvme usb sticks power network uefi sound panic broken
 
 trap - PIPE
 fi

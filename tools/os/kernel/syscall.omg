@@ -31,6 +31,7 @@ proc path_get(p, uva) {
 # === Files ==================================================================
 
 alloc O_ACCMODE        := 3
+alloc O_RDONLY         := 0
 alloc O_WRONLY         := 1
 alloc O_RDWR           := 2
 alloc O_CREAT          := 64
@@ -43,9 +44,11 @@ alloc O_DIRECTORY      := 65536
 alloc O_CLOEXEC        := 524288
 
 alloc S_IFREG          := 0x81A4          # a file, rw-r--r--
+alloc S_IFREG_READ     := 0x8124          # one of text.omg, r--r--r--
 alloc S_IFDIR          := 0x41ED          # a directory, rwxr-xr-x
 alloc S_IFCHR          := 0x2190          # a terminal, rw--w----
 alloc S_IFCHR_ALL      := 0x21B6          # another device, rw-rw-rw-
+alloc S_IFCHR_SOME     := 0x21B0          # the screen, keyboard and mouse, rw-rw----
 alloc S_IFIFO          := 0x1180          # a pipe, rw-------
 alloc S_IFSOCK         := 0xC1FF          # a socket, rwxrwxrwx
 
@@ -66,6 +69,9 @@ proc sys_open(p, upath, flags) {
     alloc path := path_get(p, upath)
     if path < 0 {
         return path
+    }
+    if list_find(path) != 0 {
+        return list_open(p, path, flags)
     }
     alloc dev := dev_find(path)
     if dev != 0 {
@@ -178,7 +184,7 @@ proc sys_read(p, fd, ubuf, n) {
         return 0 - EBADF
     }
     alloc kind := __peek64(d + FD_KIND)
-    if kind == FD_DIR {
+    if kind == FD_DIR or kind == FD_LIST {
         return 0 - EISDIR
     }
     if n < 0 {
@@ -189,9 +195,6 @@ proc sys_read(p, fd, ubuf, n) {
     }
     if kind == FD_SOCKET {
         return sock_recv(p, d, ubuf, n, 0, 0, 0)
-    }
-    if kind == FD_TEXT {
-        return text_read(p, d, ubuf, n)
     }
     if kind == FD_CONSOLE {
         alloc want := n
@@ -215,27 +218,73 @@ proc sys_read(p, fd, ubuf, n) {
     if kind == FD_DEVICE     { return dev_read(p, d, ubuf, n) }
     if kind == FD_PTY        { return pty_slave_read(p, d, ubuf, n) }
     if kind == FD_PTY_MASTER { return pty_master_read(p, d, ubuf, n) }
-    if kind != FD_DISK {
+    if kind == FD_EVENTS     { return ev_read(p, d, ubuf, n) }
+    if fd_has_place(kind) == 0 {
         return 0 - EINVAL
     }
-    return file_move(p, d, ubuf, n, OF_READ, UVM_WRITE)
+    return file_move(p, d, -1, ubuf, n, OF_READ)
 }
 
-# Other programs may have the same file open, so the lock is held from looking
-# at its length to having copied.
-proc file_move(p, d, ubuf, n, writing, how) {
+# Whether a kind of open file has places to read and write at.
+proc fd_has_place(kind) {
+    return kind == FD_DISK or kind == FD_SCREEN or kind == FD_TEXT
+}
+
+# Read or write such a file: at `at`, or where it was left if that is -1, and
+# then it is left behind what was moved.
+#
+# Other programs may have the same file on the disk open, so the lock is held
+# from looking at its length to having copied.
+proc file_move(p, d, at, ubuf, n, writing) {
+    alloc kind := __peek64(d + FD_KIND)
     alloc f := __peek64(d + FD_FILE)
-    fs_enter()
-    alloc pos := __peek64(d + FD_POS)
-    if writing != 0 and (__peek64(d + FD_FLAGS) & O_APPEND) != 0 {
-        pos := __peek64(f + OF_LEN)
+    alloc how := UVM_WRITE                      # what is done to the program's memory
+    if writing != OF_READ { how := UVM_READ }
+    if kind == FD_DISK { fs_enter() }
+    alloc pos := at
+    if at < 0 { pos := __peek64(d + FD_POS) }
+    alloc r := 0
+    if kind == FD_SCREEN {
+        r := screen_move(p, pos, ubuf, n, how)
+    } elif kind == FD_TEXT {
+        r := text_read(p, d, pos, ubuf, n)
+    } else {
+        if writing != OF_READ and (__peek64(d + FD_FLAGS) & O_APPEND) != 0 {
+            pos := __peek64(f + OF_LEN)
+        }
+        r := of_move(f, pos, __peek64(p + P_AS), ubuf, n, writing, how)
     }
-    alloc r := of_move(f, pos, __peek64(p + P_AS), ubuf, n, writing, how)
-    if r > 0 {
+    if r > 0 and at < 0 {
         __poke64(d + FD_POS, pos + r)
     }
-    fs_leave()
+    if kind == FD_DISK { fs_leave() }
     return r
+}
+
+# pread64 and pwrite64.
+proc sys_move_at(p, fd, ubuf, n, at, writing) {
+    if at < 0 or n < 0 {
+        return 0 - EINVAL
+    }
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    alloc mode := __peek64(d + FD_FLAGS) & O_ACCMODE
+    if (writing == OF_READ and mode == O_WRONLY) or (writing != OF_READ and mode == O_RDONLY) {
+        return 0 - EBADF
+    }
+    if kind == FD_DIR or kind == FD_LIST {
+        return 0 - EISDIR
+    }
+    if fd_has_place(kind) == 0 {
+        return 0 - ESPIPE
+    }
+    if n == 0 {
+        return 0
+    }
+    return file_move(p, d, at, ubuf, n, writing)
 }
 
 proc sys_write(p, fd, ubuf, n) {
@@ -267,13 +316,13 @@ proc sys_write(p, fd, ubuf, n) {
     alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
     if kind == FD_PIPE_WRITE { return pipe_write(p, __peek64(d + FD_FILE), waits, ubuf, n, 1) }
     if kind == FD_LOCAL      { return local_send(p, __peek64(d + FD_FILE), waits, ubuf, n, 1) }
-    if kind == FD_DEVICE     { return n }       # it goes nowhere
+    if kind == FD_DEVICE     { return dev_write(p, d, ubuf, n) }
     if kind == FD_PTY        { return pty_slave_write(p, d, ubuf, n) }
     if kind == FD_PTY_MASTER { return pty_master_write(p, d, ubuf, n) }
-    if kind != FD_DISK {
+    if fd_has_place(kind) == 0 {
         return 0 - EINVAL
     }
-    return file_move(p, d, ubuf, n, OF_WRITE, UVM_READ)
+    return file_move(p, d, -1, ubuf, n, OF_WRITE)
 }
 
 proc sys_lseek(p, fd, off, whence) {
@@ -285,7 +334,7 @@ proc sys_lseek(p, fd, off, whence) {
     if kind == FD_DEVICE {
         return 0                                # every place is the same
     }
-    if kind != FD_DISK and kind != FD_DIR {
+    if fd_has_place(kind) == 0 and kind != FD_DIR and kind != FD_LIST {
         return 0 - ESPIPE
     }
     alloc base := 0
@@ -293,6 +342,10 @@ proc sys_lseek(p, fd, off, whence) {
         base := __peek64(d + FD_POS)
     } elif whence == 2 and kind == FD_DISK {
         base := __peek64(__peek64(d + FD_FILE) + OF_LEN)
+    } elif whence == 2 and kind == FD_TEXT {
+        base := __peek64(__peek64(d + FD_FILE))
+    } elif whence == 2 and kind == FD_SCREEN {
+        base := screen_size()
     } elif whence != 0 {
         return 0 - EINVAL
     }
@@ -347,14 +400,15 @@ proc sys_stat(p, upath, ustat) {
     if path < 0 {
         return path
     }
+    if list_find(path) != 0 {
+        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
+    }
     alloc dev := dev_find(path)
     if dev < 0 {
         return dev
     }
     if dev != 0 {
-        alloc mode := S_IFCHR_ALL
-        if dev >= DEV_PTY { mode := S_IFCHR }
-        return stat_put(p, ustat, mode, 0, clock_unix(), dev)
+        return stat_put(p, ustat, dev_mode(dev), 0, clock_unix(), dev)
     }
     fs_enter()
     alloc r := fs_find(__peek64(p + P_CWD), path)
@@ -362,6 +416,9 @@ proc sys_stat(p, upath, ustat) {
         r := stat_entry(p, r, ustat)
     }
     fs_leave()
+    if r == 0 - ENOENT {
+        r := text_stat(p, path, ustat)
+    }
     return r
 }
 
@@ -372,11 +429,15 @@ proc sys_fstat(p, fd, ustat) {
     }
     alloc kind := __peek64(d + FD_KIND)
     if kind == FD_TEXT {
-        return stat_put(p, ustat, S_IFREG, __peek64(__peek64(d + FD_FILE)), clock_unix(), 0)
+        return stat_put(p, ustat, S_IFREG_READ, __peek64(__peek64(d + FD_FILE)), clock_unix(), 0)
+    }
+    if kind == FD_LIST {
+        return stat_put(p, ustat, S_IFDIR, 0, clock_unix(), 1)
     }
     if kind != FD_DISK and kind != FD_DIR {
         alloc mode := S_IFCHR
-        if kind == FD_DEVICE { mode := S_IFCHR_ALL }
+        if kind == FD_DEVICE { mode := dev_mode(__peek64(d + FD_FILE)) }
+        if kind == FD_SCREEN or kind == FD_EVENTS { mode := S_IFCHR_SOME }
         if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
         if kind == FD_SIGNAL { mode := 0x180 }
@@ -400,12 +461,39 @@ proc sys_fstat(p, fd, ustat) {
     return r
 }
 
-# Directory entries: inode (8), position of the next (8), length (2), type
-# (1), name. The first two are "." and "..".
+# A directory entry: inode (8), position of the next (8), length (2), type (1),
+# name. The first two are "." and "..".
+alloc DIRENT_NAME      := 19
+alloc DIRENT_DEVICE    := 2
+alloc DIRENT_DIR       := 4
+alloc DIRENT_FILE      := 8
+alloc DIRENT_SOCKET    := 12
+
+# Give the program the entry in its page P_BUF, which has a name already.
+# Returns its length, or 0 when that is more than `room`.
+proc dirent_put(p, ubuf, room, ino, next, type) {
+    alloc ent := __peek64(p + P_BUF)
+    alloc size := (DIRENT_NAME + cstr_len(ent + DIRENT_NAME) + 1 + 7) & (-8)
+    if size > room {
+        return 0
+    }
+    __poke64(ent, ino)
+    __poke64(ent + 8, next)
+    __poke16(ent + 16, size)
+    __poke8(ent + 18, type)
+    if copy_to_user(__peek64(p + P_AS), ubuf, ent, size) == 0 {
+        return 0 - EFAULT
+    }
+    return size
+}
+
 proc sys_getdents64(p, fd, ubuf, n) {
     alloc d := fd_ptr(p, fd)
     if d == 0 {
         return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) == FD_LIST {
+        return list_read(p, d, ubuf, n)
     }
     if __peek64(d + FD_KIND) != FD_DIR {
         return 0 - ENOTDIR
@@ -423,12 +511,12 @@ proc dir_read(p, d, ubuf, n) {
     alloc done := 0
     loop pos < __peek64(fs_vol + V_ENTRIES) + 2 {
         __memset(ent, 0, 128)
-        alloc type := 4                         # a directory
+        alloc type := DIRENT_DIR
         alloc ino := dir + 1
         if pos == 0 {
-            cstr_copy_omg(ent + 19, ".", 8)
+            cstr_copy_omg(ent + DIRENT_NAME, ".", 8)
         } elif pos == 1 {
-            cstr_copy_omg(ent + 19, "..", 8)
+            cstr_copy_omg(ent + DIRENT_NAME, "..", 8)
             ino := __peek32(fs_ent(fs_vol, dir) + E_PARENT) + 1
         } else {
             # From position 2 on, the entries of the table from 1 on.
@@ -438,24 +526,20 @@ proc dir_read(p, d, ubuf, n) {
                 pos += 1
                 continue
             }
-            if kind == ENT_FILE { type := 8 }
-            if (__peek32(fs_ent(fs_vol, idx) + E_MODE) & MODE_TYPE) == MODE_SOCKET { type := 12 }
+            if kind == ENT_FILE { type := DIRENT_FILE }
+            if (__peek32(fs_ent(fs_vol, idx) + E_MODE) & MODE_TYPE) == MODE_SOCKET { type := DIRENT_SOCKET }
             ino := idx + 1
-            cstr_copy(ent + 19, fs_name(idx), ENT_NAME_MAX + 1)
+            cstr_copy(ent + DIRENT_NAME, fs_name(idx), ENT_NAME_MAX + 1)
         }
-        alloc size := (19 + cstr_len(ent + 19) + 1 + 7) & (-8)
-        if size > n - done {
+        alloc size := dirent_put(p, ubuf + done, n - done, ino, pos + 1, type)
+        if size < 0 {
+            return size
+        }
+        if size == 0 {
             if done == 0 {
                 return 0 - EINVAL
             }
             break
-        }
-        __poke64(ent, ino)
-        __poke64(ent + 8, pos + 1)
-        __poke16(ent + 16, size)
-        __poke8(ent + 18, type)
-        if copy_to_user(__peek64(p + P_AS), ubuf + done, ent, size) == 0 {
-            return 0 - EFAULT
         }
         done += size
         pos += 1
@@ -860,6 +944,9 @@ proc poll_ready(p, fd) {
     if kind == FD_SIGNAL {
         return (__peek64(p + P_PENDING) & __peek64(d + FD_FILE)) != 0
     }
+    if kind == FD_EVENTS {
+        return ev_has(__peek64(d + FD_FILE)) | POLL_OUT
+    }
     if kind == FD_CONSOLE and con_readable(p) == 0 {
         return POLL_OUT
     }
@@ -968,6 +1055,8 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 13  { return sys_sigaction(p, a, b, c, r10) }
     if nr == 14  { return sys_sigprocmask(p, a, b, c, r10) }
     if nr == 16  { return sys_ioctl(p, a, b, c) }
+    if nr == 17  { return sys_move_at(p, a, b, c, r10, OF_READ) }
+    if nr == 18  { return sys_move_at(p, a, b, c, r10, OF_WRITE) }
     if nr == 22  { return sys_pipe(p, a, 0) }
     if nr == 32  { return sys_dup(p, a, 0, 0) }
     if nr == 33  { return sys_dup2(p, a, b, 0) }
