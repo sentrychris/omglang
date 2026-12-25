@@ -143,14 +143,26 @@ proc sys_open(p, upath, flags, mode) {
     if fd < 0 {
         return fd
     }
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF                        # another thread has closed it
+    }
     alloc r := 0 - ENOENT
     if cstr_starts_omg(path, "/proc/") == 0 {
         fs_enter()
-        r := sys_open_locked(p, fd_ptr(p, fd), path, flags, new_mode(p, mode))
+        r := sys_open_locked(p, d, path, flags, new_mode(p, mode))
         fs_leave()
     }
+    if r > 0 {                                  # a pipe
+        alloc pipe := r
+        r := fifo_open(p, d, pipe, flags)
+        if r > 0 {
+            __poke64(d + FD_FILE, pipe)
+            __poke64(d + FD_KIND, r)
+        }
+    }
     if r == 0 - ENOENT {
-        r := text_open(p, fd_ptr(p, fd), path, flags)
+        r := text_open(p, d, path, flags)
     }
     if r < 0 {
         fd_drop(p, fd)
@@ -197,6 +209,10 @@ proc sys_open_locked(p, d, path, flags, mode) {
     if idx >= 0 {
         if fs_may(idx, open_wants(flags)) == 0 {
             return 0 - EACCES
+        }
+        if (fs_mode(idx) & MODE_TYPE) == MODE_PIPE {
+            alloc named := of_get(fs_vol_of(idx), idx & NODE_MASK)
+            return named < 0 ? named : fifo_hold(named)
         }
     }
     alloc f := of_open_as(cwd, path, (flags & O_CREAT) != 0, mode)
@@ -296,7 +312,7 @@ proc sys_read(p, fd, ubuf, n) {
         return 0 - EBADF
     }
     alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
-    if kind == FD_PIPE_READ  { return pipe_read(p, __peek64(d + FD_FILE), waits, ubuf, n) }
+    if fd_is_pipe(kind)      { return pipe_read(p, __peek64(d + FD_FILE), waits, ubuf, n) }
     if kind == FD_SIGNAL     { return sigfd_read(p, d, ubuf, n) }
     if kind == FD_DEVICE     { return dev_read(p, d, ubuf, n) }
     if kind == FD_PTY        { return pty_slave_read(p, d, ubuf, n) }
@@ -479,7 +495,7 @@ proc sys_write(p, fd, ubuf, n) {
         return 0
     }
     alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
-    if kind == FD_PIPE_WRITE { return pipe_write(p, __peek64(d + FD_FILE), waits, ubuf, n, 1) }
+    if fd_is_pipe(kind)      { return pipe_write(p, __peek64(d + FD_FILE), waits, ubuf, n, 1) }
     if kind == FD_DEVICE     { return dev_write(p, d, ubuf, n) }
     if kind == FD_PTY        { return pty_slave_write(p, d, ubuf, n) }
     if kind == FD_PTY_MASTER { return pty_master_write(p, d, ubuf, n) }
@@ -703,7 +719,8 @@ proc file_stat(p, d, ustat) {
     if kind == FD_LIST {
         return stat_put(p, ustat, list_mode(__peek64(d + FD_FILE)) | (procfs_owner(__peek64(d + FD_FILE)) << 16), 0, time_now(), 0, 1)
     }
-    if kind != FD_DISK and kind != FD_DIR {
+    alloc f := fd_object(d)
+    if f == 0 and kind != FD_DIR {
         alloc mode := S_IFCHR
         alloc owner := user_owner(p)
         if kind == FD_DEVICE {
@@ -723,7 +740,7 @@ proc file_stat(p, d, ustat) {
             mode := S_IFBLK
             owner := owner_pack(0, GROUP_DISK)
         }
-        if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { mode := S_IFIFO }
+        if fd_is_pipe(kind) { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
         if kind == FD_SIGNAL or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER { mode := 0x180 }
         alloc dev := file_dev(d)
@@ -731,14 +748,13 @@ proc file_stat(p, d, ustat) {
         alloc number := dev
         if kind == FD_SOCKET { number := __peek64(__peek64(d + FD_FILE) + SK_NUMBER) }
         if kind == FD_LOCAL { number := __peek64(__peek64(d + FD_FILE) + LS_NUMBER) }
-        if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { number := __peek64(__peek64(d + FD_FILE) + PIPE_NUMBER) }
+        if fd_is_pipe(kind) { number := __peek64(__peek64(d + FD_FILE) + PIPE_NUMBER) }
         return stat_put(p, ustat, mode | (owner << 16), 0, time_now(), 0, number)
     }
     fs_enter()
     alloc idx := __peek64(d + FD_FILE)
     alloc len := 0
-    if kind == FD_DISK {
-        alloc f := idx
+    if f != 0 {
         len := __peek64(f + OF_LEN)
         idx := __peek64(f + OF_ENT)
         if idx >= 0 { idx := fs_node(__peek64(f + OF_VOL), idx) }
@@ -922,12 +938,22 @@ proc sys_chmod(p, upath, mode, last) {
     return fs_chmod(__peek64(p + P_CWD), path, mode, last)
 }
 
+# The open file object of a descriptor for a file, or for a pipe that has a name. Or 0.
+proc fd_object(d) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if fd_is_pipe(kind) {
+        return __peek64(file + PIPE_FILE)
+    }
+    return kind == FD_DISK ? file : 0
+}
+
 # The entry of an open file or directory, or -1 when it has been deleted. Needs
 # the lock of the filesystem.
 proc fd_node(d) {
-    alloc file := __peek64(d + FD_FILE)
+    alloc file := fd_object(d)
     if __peek64(d + FD_KIND) == FD_DIR {
-        return file
+        return __peek64(d + FD_FILE)
     }
     if __peek64(file + OF_ENT) < 0 {
         return -1
@@ -942,7 +968,7 @@ proc sys_fchmod(p, fd, mode) {
     }
     alloc kind := __peek64(d + FD_KIND)
     alloc file := __peek64(d + FD_FILE)
-    if kind == FD_DISK or kind == FD_DIR {
+    if kind == FD_DIR or fd_object(d) != 0 {
         fs_enter()
         alloc node := fd_node(d)
         alloc r := 0                            # nobody sees that of a deleted file
@@ -1583,11 +1609,11 @@ proc sys_ioctl(p, fd, request, uarg) {
         __poke64(d + FD_FLAGS, how)
         return 0
     }
-    if request == 0x541B and (kind == FD_DISK or kind == FD_SOCKET or kind == FD_LOCAL or kind == FD_PIPE_READ or kind == FD_PIPE_WRITE) {
+    if request == 0x541B and (kind == FD_DISK or kind == FD_SOCKET or kind == FD_LOCAL or fd_is_pipe(kind)) {
         alloc n := 0                            # FIONREAD: how much there is to read
         if kind == FD_DISK {
             n := max2(__peek64(__peek64(d + FD_FILE) + OF_LEN) - __peek64(d + FD_POS), 0)
-        } elif kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
+        } elif fd_is_pipe(kind) {
             n := pipe_used(__peek64(d + FD_FILE))
         } else {
             n := sock_waiting(d)
@@ -1744,7 +1770,7 @@ proc file_ready(p, d) {
     if kind == FD_LOCAL {
         return local_poll(__peek64(d + FD_FILE))
     }
-    if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
+    if fd_is_pipe(kind) {
         return pipe_poll(d)
     }
     if kind == FD_PTY or kind == FD_PTY_MASTER {

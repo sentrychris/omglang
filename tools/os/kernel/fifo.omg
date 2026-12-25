@@ -1,0 +1,107 @@
+# tools/os/kernel/fifo.omg
+#
+# Pipes that have a name (raw-mode x86-64). mkfifo makes the name in a directory: a file
+# with nothing in it, whose mode says what it is. Programs that open it at the same time
+# share one pipe, which is there as long as anybody has it open. What is in it when the last
+# of them closes it is lost.
+#
+# Whoever opens it to read waits until somebody opens it to write, and the other way round.
+# O_NONBLOCK and O_RDWR are the ways not to wait.
+
+alloc fifo_first       := 0               # those that are open; PIPE_NEXT leads to the others
+
+# The pipe that goes with an open file object, which is the caller's to give away. It has
+# one more end, which is neither for reading nor for writing yet. Needs the lock of the
+# filesystem, so that nobody else makes one meanwhile.
+proc fifo_hold(f) {
+    alloc flags := hal_irq_save()
+    alloc pipe := fifo_first
+    loop pipe != 0 {
+        if __peek64(pipe + PIPE_FILE) == f { break }
+        pipe := __peek64(pipe + PIPE_NEXT)
+    }
+    if pipe != 0 { __poke64(pipe + PIPE_ENDS, __peek64(pipe + PIPE_ENDS) + 1) }
+    hal_irq_restore(flags)
+    if pipe != 0 {
+        of_put(f)
+        return pipe
+    }
+    pipe := pipe_new()
+    if pipe == 0 {
+        of_put(f)
+        return 0 - ENOMEM
+    }
+    __poke64(pipe + PIPE_READERS, 0)
+    __poke64(pipe + PIPE_WRITERS, 0)
+    __poke64(pipe + PIPE_ENDS, 1)
+    __poke64(pipe + PIPE_FILE, f)
+    flags := hal_irq_save()
+    __poke64(pipe + PIPE_NEXT, fifo_first)
+    fifo_first := pipe
+    hal_irq_restore(flags)
+    return pipe
+}
+
+# With interrupts off: nobody has it open any more, so nobody is to find it.
+proc fifo_forget(pipe) {
+    alloc next := __peek64(pipe + PIPE_NEXT)
+    if fifo_first == pipe {
+        fifo_first := next
+        return 0
+    }
+    alloc at := fifo_first
+    loop __peek64(at + PIPE_NEXT) != pipe {
+        at := __peek64(at + PIPE_NEXT)
+    }
+    return __poke64(at + PIPE_NEXT, next)
+}
+
+# Open one that fifo_hold has found, and wait for somebody at the other end. Returns the
+# kind that the descriptor gets, or an error, and then the end is closed again.
+proc fifo_open(p, d, pipe, flags) {
+    alloc kind := pipe_kind(flags)
+    alloc waits := (flags & O_NONBLOCK) == 0 and kind != FD_PIPE_BOTH
+    alloc others := pipe + (kind == FD_PIPE_READ ? PIPE_WRITERS : PIPE_READERS)
+    alloc came := pipe + (kind == FD_PIPE_READ ? PIPE_WRITERS_EVER : PIPE_READERS_EVER)
+    alloc r := kind
+    alloc irq := hal_irq_save()
+    alloc before := __peek64(came)
+    if kind == FD_PIPE_WRITE and waits == 0 and __peek64(others) == 0 {
+        r := 0 - ENXIO
+    }
+    # To poll, a pipe that nobody writes to has only ended when somebody has.
+    __poke64(d + FD_POS, __peek64(others) == 0 ? before : -1)
+    pipe_count(pipe, kind, 1)
+    sched_wake(pipe)
+    poll_wake_at(pipe)
+    # One that has come and gone again was there.
+    loop r > 0 and waits and __peek64(others) == 0 and __peek64(came) == before {
+        if called_away(p) != 0 {
+            r := CALL_AGAIN
+        } else {
+            sched_wait(pipe, -1)
+        }
+    }
+    hal_irq_restore(irq)
+    if r < 0 { pipe_close(pipe, kind) }
+    return r
+}
+
+# mknod: a file without a directory entry of another kind, a pipe or a socket nobody has.
+# There are no files here that are devices: those are in /dev, and the kernel makes them.
+proc sys_mknod(p, upath, mode) {
+    alloc type := mode & MODE_TYPE
+    if type == 0x2000 or type == 0x4000 or type == 0x6000 {
+        return 0 - EPERM
+    }
+    if type != 0 and type != MODE_FILE and type != MODE_PIPE and type != MODE_SOCKET {
+        return 0 - EINVAL
+    }
+    alloc path := path_get_as(p, upath, 0)
+    if path < 0 {
+        return path
+    }
+    if type == MODE_FILE { type := 0 }
+    alloc f := fs_special_new(__peek64(p + P_CWD), path, type | new_mode(p, mode), 0 - EEXIST)
+    return f < 0 ? f : of_put(f)
+}
