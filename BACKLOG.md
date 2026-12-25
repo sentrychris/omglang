@@ -32,7 +32,7 @@ and waiting for its pull request. Finished items move to
 | L | #158 | L22, L37 |
 | K | K31 | K29 |
 | D | | K27 |
-| G | | G27, G26 |
+| G | G28, G26 | |
 | I | | I9 |
 | T | T15 | T17 |
 
@@ -64,15 +64,16 @@ has to pass on top of the one before. In this order:
 | L23 | S | open | **sin, cos and tan of large numbers** lose digits on x86-64: seven are right at 10^12 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. CI keeps what clang made of each file, and large tables are data now (the browser at `-O3`: 351 seconds instead of 568); gcc was not measured again |
 | L29 | M | open | **What the faster loops left over.** Sorting with a proc that compares became 12% slower with the faster loops, cause unknown; comparing texts is 17% of the time that `omg` takes to build itself; loops outside of a proc have no fast version |
-| L30 | S | open | **Setting the clock.** No builtin sets the date, and the kernel of OMG OS has no call for it, so the settings can only show it |
+| L30 | S | finished, #158 | **Setting the clock**: `time_set`. OMG OS has the call for it with K24 |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`, such as the browser. Windows of the toolkit have them, and so does everything on the desktop of OMG |
 | L32 | S | open | **Small things that programs ran into**: `tcp_listen(host, 0)` does not say which port it got, and a stack overflow in a C build says "line 0" |
 | L33 | M | open | **Debug information for Windows**, and lines for the runtime's own procs |
-| L34 | S | open | **Files relative to an open directory** (`openat`, `unlinkat` and the like). Without them a command that goes through a tree as root can be led elsewhere by a link that somebody puts in its way, and so can the login service when it makes a home directory. In the same go a mode of `file_open` that only makes new files, for those that stand in for others for a moment (`sed -i`, `mv` to another disk) |
+| L34 | S | finished, #158 | **Files relative to an open directory** (ADR 22), and files that must not be there yet. The commands use both |
 | L35 | M | open | **Programs without what they do not use.** A program with the toolkit is 6 to 7 MB, because every proc of every module it imports is in it. Leave out those that nothing can call, and say how procs that are only reached through a value or a name are kept |
 | L36 | S | finished, #158 | **C builds, found by the tests of the desktop**: a double free after some calls with relative paths, keys that a terminal of macOS keeps for itself, and a stack of 8 MB there |
 | L37 | M | after L9 | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
 | L38 | S | after L11 | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
+| L39 | M | open | **Calls that commands and the shell still miss**: to become another program (`exec`; `env`, `nohup` and `admin` have to stay beside what they start), to wait until the disk has everything (`sync`, `fsync`), to cut a file to a length, a second name for a file, `nice`, the settings of a terminal, a pipe with a name, limits. Also a path of 4,094 or 4,095 bytes, which Linux takes and `omg` refuses |
 
 ## OMG OS
 
@@ -83,6 +84,8 @@ has to pass on top of the one before. In this order:
 | K29 | M | open | **A review of its security by somebody else.** Passwords, the login service, `admin` and the checks on system calls were attacked only by those who wrote them and by another thread of this project |
 | K31 | L | taken | **The file system that lasts** (ADR 24). Before the first release, because later every change needs a conversion: names of 255 bytes instead of 63, no limit on the number of files that anybody meets, checksums. Done when a disk of today is refused with a reason, a disk made on Linux and one made on OMG OS are the same, and cutting the power at any write loses nothing older |
 | K33 | M | finished, a pull request of its own | **exFAT**, which large sticks and memory cards have. Formatting one is left |
+| K34 | S | open | **A lock for each disk.** One lock covers all of them, so a slow stick makes everybody wait who wants a file |
+| K35 | S | open | **Paths of 4,096 bytes.** The kernel takes 1,024 and Linux four times that. `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, and a listing of `/dev/fd`, which scripts expect |
 
 ### Drivers
 
@@ -91,6 +94,7 @@ has to pass on top of the one before. In this order:
 | K24 | M | finished, a pull request of its own | **More for the network**: IPv6, `ping` and `traceroute`, the settings of the network for programs of others. The time from the network and a firewall are left, as items of their own |
 | K32 | M | finished, a pull request of its own | **Disks and network cards of virtual machines** (virtio), which clouds and Proxmox offer first. Tried in QEMU only |
 | K27 | M | open | **Cards of real machines.** The one network driver is for Intel's e1000 family. Next Realtek's, which most cheap boards have. Needs somebody with the hardware to say that it works; QEMU has only an old one of them (`rtl8139`) |
+| K36 | S | taken | **Disks with sectors of 4,096 bytes**, which some NVMe disks have. The drivers expect 512 |
 
 ## Desktop
 
@@ -104,10 +108,12 @@ server, types and clicks, and compares pictures.
 | ---- | ---- | ----- | ------------------------- |
 | G18 | L | finished, a pull request of its own | **Writing from right to left**: Arabic and Hebrew, shaped, both directions in one line, with fonts |
 | G19 | M | finished, with G18 | **A screen reader** with a voice, high contrast, a magnifier, and everything with the keyboard alone (ADR 19) |
-| G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: set the date (L30). The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
+| G20 | S | the screen is finished, with K11 | **What the settings do not do yet**: a page for the date and for the server that the time comes from, which comes with the rest of K24. The screen has its real size when UEFI starts the machine, and everything on it a size that suits it |
 | G24 | L | finished, a pull request of its own | **Typing Chinese, Japanese and Korean** in every program of the toolkit, the terminal and the browser (ADR 21) |
-| G27 | M | open | **The commands of POSIX that are still missing**: `dd`, `stty`, `bc`, `file`, `iconv`, `getconf`, `ed`, `csplit`, `pr`, `pathchk`, `uuencode`, `who`, and `column` and `fmt`, which POSIX does not ask for. `nohup`, `nice`, `mkfifo` and `sync` need calls that the language does not have. Done when a script from elsewhere no longer stops at a command that POSIX has, and what they print was compared with GNU's |
-| G26 | M | open | **Help on the machine itself.** There is no `man`, and no window that explains the desktop. The guides are in the repository and could come along |
+| G27 | S | mostly finished | **The commands of POSIX that are still missing**: `stty`, `nice`, `renice`, `mkfifo`, `link`, and with them `sync` and `truncate`, which wait for L39. `make`, which more builds need than anything else, and `lex`, `yacc`, `m4` if somebody misses them |
+| G26 | M | taken | **Help on the machine itself.** There is no `man`, and no window that explains the desktop. The guides are in the repository and could come along |
+| G28 | L | taken | **The desktop in other languages**: every word it shows from a file for each language, and dates and numbers as they are written there (ADR 26) |
+| G29 | M | finished, a pull request of its own | **Backups** to a stick, only what has changed since the last one, by themselves when the stick is plugged in, with a window that brings back single files |
 
 ## Installing
 
@@ -135,4 +141,5 @@ server, types and clicks, and compares pictures.
 | T22 | S | open | **`transform`** in CSS |
 | T23 | M | open | **`MutationObserver`, custom elements and `BigInt`** |
 | T24 | M | open | **Frames**: a page inside a page, kept apart as ADR 17 and T15 ask |
+| T25 | S | open | **Pages in old character sets.** `tools/lib/charset.omg` reads all 40 that browsers know; the browser takes UTF-8 and Latin 1 |
 | T9 | S | open | **Say which hardware works.** A page of machines, filled in only by people who tried them. Needs someone with a machine |

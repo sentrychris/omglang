@@ -45,6 +45,11 @@ requests have the rest.
 - 47 commands for OMG OS that scripts and people expect, among them `less`,
   `top`, `watch`, `time`, `timeout`, `pkill`, `sha256sum`, `split`, `join`,
   `comm`, `od`, `tree` and `patch`. What they print was compared with GNU's.
+- 16 more: `bc`, `column`, `csplit`, `dd`, `ed`, `file`, `fmt`, `getconf`,
+  `iconv`, `nohup`, `pathchk`, `pr`, `tput`, `uuencode`, `uudecode`, `who`.
+  `kill` and `timeout` send every signal, and `date` sets the clock.
+- Ctrl-Z, `fg`, `bg`, `jobs` and traps for every signal in
+  [the command shell](tools/shell/README.md).
 - The key Print saves a picture of the screen, and with Alt one of the
   window in front. The window server gives the screen to nobody but the
   shell, and to that only when the key was pressed.
@@ -149,6 +154,9 @@ requests have the rest.
 
 ### Fixed
 
+- Somebody who may write in a folder could have `rm -r`, `find -delete`,
+  `chmod -R`, `chown -R` or `cp -r`, run there by root, work on files
+  elsewhere, with a link put in the way at the right moment.
 - The boot checks of OMG OS hold on computers that stand still for moments,
   which failed one run in a few. They found a processor core that stopped
   taking interrupts, and a sleep without an end that ended at once (#159).
