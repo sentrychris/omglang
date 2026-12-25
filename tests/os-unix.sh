@@ -32,7 +32,7 @@ cd "$REPO_ROOT"
 
 OSU_W="$TMPDIR_TEST/os-unix"
 OSU_QEMU="${QEMU:-qemu-system-x86_64}"
-OSU_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-480}"
+OSU_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-240}"
 mkdir -p "$OSU_W"
 
 section "The commands of OMG OS on OMG OS"
@@ -48,6 +48,23 @@ fi
 
 osu_image() {
     "$OMG_NATIVE" tools/os/image.omg "$@"
+}
+
+# osu_while_it_talks LOG COMMAND...: run COMMAND, and stop it when nothing new
+# has come to LOG for OSU_TIMEOUT seconds. How long all of it takes depends on
+# the processor and on what runs beside it, so that says nothing.
+osu_while_it_talks() {
+    local log="$1" pid size=-1 now quiet=0
+    shift
+    "$@" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        now=$(wc -c < "$log" 2>/dev/null || echo 0)
+        if [ "$now" = "$size" ]; then quiet=$((quiet + 1)); else size="$now" quiet=0; fi
+        if [ "$quiet" -ge "$OSU_TIMEOUT" ]; then kill "$pid"; break; fi
+    done
+    wait "$pid"
 }
 
 # osu_machine DIRECTORY SCRIPT...: a disk with these scripts, and a machine
@@ -73,7 +90,7 @@ osu_machine() {
     "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-unix/system.toml --size 128 \
         --add tests/os-unix/inside.sh=check/inside.sh --add tests/os-unix/check.toml=etc/services/check.toml \
         "${add[@]}" "$at/os" > "$at/build" 2>&1 || return 1
-    timeout "$OSU_TIMEOUT" "$OSU_QEMU" -m 256M -display none -monitor none -no-reboot -serial "file:$at.log" \
+    osu_while_it_talks "$at.log" "$OSU_QEMU" -m 256M -display none -monitor none -no-reboot -serial "file:$at.log" \
         -drive "format=raw,file=$at/os.img" < /dev/null > "$at/qemu" 2>&1
 }
 

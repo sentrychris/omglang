@@ -1,11 +1,25 @@
 # signals: sending them, passing them on, and telling how a program ended
 echo "-- timeout sends any of them"
+# On a slow machine the signal can come before the shell has its traps: then
+# there is no file `ready`, and it gets more time. (Where INT is ignored, as in
+# what a shell starts with &, no trap can change that, and the loop ends alone.)
 for s in HUP INT QUIT USR1 USR2 ALRM 1 SIGUSR2 12; do
-    timeout -s $s 0.2 sh -c "trap 'echo HUP' HUP; trap 'echo INT' INT; trap 'echo QUIT' QUIT; trap 'echo USR1' USR1
-        trap 'echo USR2' USR2; trap 'echo ALRM; exit 3' ALRM; n=0; while [ \$n -lt 40 ]; do sleep 0.02; n=\$((n+1)); done; exit 5"
-    echo "$s: $?"
+    for time in 0.2 1 5 20; do
+        rm -f ready
+        timeout -s $s $time sh -c "n=0; k=0; trap 'echo HUP; n=1' HUP; trap 'echo INT; n=1' INT; trap 'echo QUIT; n=1' QUIT; trap 'echo USR1; n=1' USR1
+            trap 'echo USR2; n=1' USR2; trap 'echo ALRM; exit 3' ALRM; echo > ready; while [ \$n = 0 ] && [ \$k -lt 500 ]; do sleep 0.02; k=\$((k+1)); done; exit 5" > out 2> /dev/null
+        code=$?
+        [ -s ready ] && break
+    done
+    cat out; echo "$s: $code"
 done
-timeout --preserve-status -s USR1 0.2 sh -c 'trap "exit 9" USR1; while :; do sleep 0.02; done'; echo "= $?"
+for time in 0.2 1 5 20; do
+    rm -f ready
+    timeout --preserve-status -s USR1 $time sh -c 'trap "exit 9" USR1; echo > ready; while :; do sleep 0.02; done' 2> /dev/null
+    code=$?
+    [ -s ready ] && break
+done
+echo "= $code"; rm -f ready out
 timeout -s NOSUCH 1 true; echo "= $?"
 echo "-- how the program ended"
 for s in HUP USR1 TERM KILL SEGV; do
@@ -44,10 +58,12 @@ sig -0 $$
 sig
 for how in "-USR2" "-s USR2" "-SIGUSR2" "-12" "-s 12"; do
     rm -f ready
-    sh -c 'trap "echo usr2; exit 5" USR2; echo > ready; while :; do sleep 0.02; done' &
+    sh -c 'trap "echo usr2; exit 5" USR2; echo > ready; while :; do sleep 0.02; done' > out &
     until [ -s ready ]; do sleep 0.01; done
-    sig $how $!; wait $!; echo "$how: $?"
+    sig $how $!; wait $!; code=$?
+    cat out; echo "$how: $code"
 done
+rm -f out
 echo "-- xargs tells them from numbers"
 echo a | xargs sh -c 'exit 130'; echo "= $?"
 echo a | xargs sh -c 'exit 143'; echo "= $?"
