@@ -1,0 +1,282 @@
+;;;omg
+# Groups of machines (multicast), seen from the other end of the cable: what the machine
+# tells the routers with IGMP and MLD, what reaches a program that has joined a group, and
+# what the firewall says to that. For peer_fire.omg; on the machine runs ufire.omg, whose
+# socket at port 9200 is the one that joins.
+
+import "std/bytes" as hexes
+import "std/str" as str
+import "wire.omg" as w
+
+alloc ONE := 0xEF010101                 # 239.1.1.1
+alloc TWO := 0xE00000FB                 # 224.0.0.251
+alloc OTHER := 0xEF010102
+alloc MANY := 0xEF090000                # and the 499 after it
+alloc SIX := w.a6("ff02::77")
+alloc SIX_FAR := w.a6("ff05::88")
+alloc OTHER6 := w.a6("ff02::78")
+alloc ROUTERS := 0xE0000016             # 224.0.0.22, who listens to reports
+alloc ROUTERS6 := w.a6("ff02::16")
+alloc NONE := to_bytes([])
+alloc SHORT := 700
+
+# What a report says about a group.
+alloc LISTENS := 2
+alloc LEFT := 3
+alloc JOINED := 4
+
+proc is6(a) { return type_of(a) == type_of(NONE) }
+
+# The groups in a report, as "<kind> <address>", for either kind of IP. An old one has one
+# group and its number is the kind.
+proc groups_in(r) {
+    alloc out := []
+    if r.kind == "igmp" and r.op == 0x22 {
+        for i in 0..w.r16(r.data, 6) {
+            append(out, f"{r.data[8 + i * 8]} {w.r32(r.data, 12 + i * 8)}")
+        }
+    } elif r.kind == "igmp" {
+        append(out, f"{r.op} {w.r32(r.data, 4)}")
+    } elif r.op == 143 {
+        for i in 0..w.r16(r.data, 2) {
+            append(out, f"{r.data[4 + i * 20]} {hexes.to_hex(r.data[8 + i * 20:24 + i * 20])}")
+        }
+    } else {
+        append(out, f"{r.op} {hexes.to_hex(r.data[4:20])}")
+    }
+    return out
+}
+
+proc named(kind, a) {
+    if is6(a) {
+        return f"{kind} {hexes.to_hex(a)}"
+    }
+    return f"{kind} {a}"
+}
+
+proc is_report(r) {
+    return r.kind == "igmp" or r.kind == "icmp6" and (r.op == 143 or r.op == 131 or r.op == 132)
+}
+
+# What is wrong with a report besides the groups in it, or "".
+proc wrong(r, from) {
+    if r.bad != "" {
+        return r.bad
+    }
+    if r.dst != w.group_mac(r.dip) {
+        return "Ethernet address"
+    }
+    if r.ttl != 1 {
+        return f"steps {r.ttl}"
+    }
+    if r.kind == "igmp" {
+        if r.sip != from or r.options != to_bytes([0x94, 4, 0, 0]) {
+            return "address or option"
+        }
+        if r.op == 0x22 and r.dip != ROUTERS {
+            return "sent to somebody else"
+        }
+    } else {
+        if r.sip[0:2] != to_bytes([0xFE, 0x80]) or r.options != to_bytes([58, 0, 5, 2, 0, 0, 1, 0]) {
+            return "address or option"
+        }
+        if r.op == 143 and r.dip != ROUTERS6 {
+            return "sent to somebody else"
+        }
+    }
+    return ""
+}
+
+proc test(net, who, kit) {
+    alloc check := kit.check
+    alloc want := kit.want
+
+    # Send one packet to a group.
+    proc to_group(a, packet) {
+        alloc type := w.T_IP
+        if is6(a) { type := w.T_IP6 }
+        return net.send(w.eth(w.group_mac(a), net.me.mac, type, packet))
+    }
+
+    proc tell(src, a, sport, text) {
+        alloc u := w.udp(src, a, sport, 9200, string_bytes(text))
+        if is6(a) {
+            return to_group(a, w.ip6(src, a, w.P_UDP, 1, u))
+        }
+        return to_group(a, w.ip(src, a, w.P_UDP, u))
+    }
+
+    # Wait until the reports have said this `times` times. Returns "" or what is wrong.
+    proc reported(line, times, ms) {
+        alloc until := time_ms() + ms
+        alloc n := 0
+        alloc seen := []
+        loop n < times {
+            alloc r := net.expect(is_report, until - time_ms())
+            if r == none {
+                return f"{n} times, but {seen}"
+            }
+            alloc bad := wrong(r, who.os)
+            if bad != "" {
+                return bad
+            }
+            for g in groups_in(r) {
+                append(seen, g)
+                if g == line { n += 1 }
+            }
+        }
+        return ""
+    }
+
+    proc report(name, line, times) {
+        alloc r := reported(line, times, w.LONG)
+        return check(name, r == "", r)
+    }
+
+    # A router asks, for all groups or for one, in `size` bytes, which says how old it is.
+    proc ask4(from, group, tenths, size) {
+        alloc m := to_bytes([0x11, tenths, 0, 0]) + w.be32(group) + bytes_repeat(0, size - 8)
+        m := w.put16(m, 2, w.sum16(m))
+        alloc h := to_bytes([0x45, 0]) + w.be16(20 + size) + w.be32(0) + to_bytes([1, w.P_IGMP, 0, 0]) + w.be32(from) + w.be32(0xE0000001)
+        return to_group(0xE0000001, w.put16(h, 10, w.sum16(h)) + m)
+    }
+
+    proc ask6(group, ms, size) {
+        alloc all := w.a6("ff02::1")
+        if group != w.ANY6 { all := group }
+        alloc m := w.icmp6(who.router6, all, 130, 0, w.be16(ms) + w.be16(0) + group + bytes_repeat(0, size - 24))
+        return to_group(all, w.ip6(who.router6, all, 0, 1, to_bytes([58, 0, 5, 2, 0, 0, 1, 0]) + m))
+    }
+
+    proc place(a) {
+        if is6(a) {
+            return a
+        }
+        return bytes_repeat(0, 10) + to_bytes([255, 255]) + w.be32(a)
+    }
+
+    # The packet that the machine sends to a group.
+    proc goes_out(name, group, from) {
+        kit.call("i", 5000, group)
+        # Somebody may have been faster: then it is the next one.
+        kit.says("h")
+        alloc r := none
+        alloc tries := 0
+        loop r == none and tries < 5 {
+            net.send_ip(w.ip(who.router, who.os, w.P_UDP, w.udp(who.router, who.os, 9999, 9009, string_bytes("i") + to_bytes([251]) + w.be16(5000) + place(group))))
+            r := net.expect(proc(r) { return r.kind == "udp" and r.dport == 5000 }, w.LONG // 5)
+            tries += 1
+        }
+        if r == none {
+            return check(name, false, "nothing came")
+        }
+        alloc good := r.bad == "" and r.dip == group and r.sport == 9200 and r.ttl == 1 and r.dst == w.group_mac(group) and bytes_to_string(r.data) == "hello"
+        if good and from != none { good := r.sip == from }
+        return check(name, good, f"{r}")
+    }
+
+    # The rules let nobody in at port 9200 so far.
+    want("a program joins a group", kit.call("j", 0, ONE), "0")
+    report("the routers are told, twice", named(JOINED, ONE), 2)
+    tell(who.friend, ONE, 5000, "early")
+    want("what others send to the group does not get past the rules", kit.says("h"), "nothing")
+    goes_out("the program sends to the group", ONE, who.os)
+    kit.says("h")
+    tell(who.friend, ONE, 5000, "answer to all")
+    want("then answers to the group may come", kit.says("h"), "answer to all")
+    net.send_ip(w.ip(who.friend, who.os, w.P_UDP, w.udp(who.friend, who.os, 5000, 9200, string_bytes("answer to one"))))
+    want("and to the machine alone", kit.says("h"), "answer to one")
+    tell(who.friend, ONE, 5001, "another port")
+    want("not from another port", kit.says("h"), "nothing")
+    tell(who.far, ONE, 5000, "from far away")
+    want("nor from outside of this network", kit.says("h"), "nothing")
+
+    want("the same with IPv6", kit.call("j", 0, SIX), "0")
+    report("the routers are told", named(JOINED, SIX), 2)
+    tell(who.friend6, SIX, 5000, "early")
+    want("the rules count", kit.says("h"), "nothing")
+    goes_out("the program sends to the group by IPv6", SIX, none)
+    kit.says("h")
+    tell(who.friend6, SIX, 5000, "answer to all")
+    want("then answers may come", kit.says("h"), "answer to all")
+
+    if not kit.rules("in allow udp 9009\nin allow udp 9200\nin refuse\n", "rule 0 in allow udp 9200\n") {
+        return none
+    }
+    tell(who.friend, ONE, 7000, "hello all")
+    want("a rule can let in everybody", kit.says("h"), "hello all")
+    tell(who.friend6, SIX, 7000, "hello six")
+    want("with IPv6 too", kit.says("h"), "hello six")
+    tell(who.friend, OTHER, 7000, "not for you")
+    tell(who.friend6, OTHER6, 7000, "not for you")
+    want("a group that nobody has joined is not heard", kit.says("h"), "nothing")
+    alloc u := w.udp(who.friend, ONE, 7000, 9200, string_bytes("broken"))
+    u[6] := u[6] ^ 1
+    to_group(ONE, w.ip(who.friend, ONE, w.P_UDP, u))
+    want("nor what is damaged", kit.says("h"), "nothing")
+    want("other programs here get it too", kit.call("u", 9200, ONE), "5")
+    want("and it arrives", kit.says("h"), "hello")
+
+    # Routers that ask.
+    kit.call("j", 0, TWO)
+    report("another group", named(JOINED, TWO), 2)
+    kit.call("j", 0, SIX_FAR)
+    report("and one for IPv6", named(JOINED, SIX_FAR), 2)
+    ask4(who.router, 0, 3, 12)
+    report("a router that asks gets an answer", named(LISTENS, ONE), 1)
+    ask4(who.router, TWO, 3, 12)
+    report("also about one group", named(LISTENS, TWO), 1)
+    ask4(who.router, OTHER, 3, 12)
+    alloc r := reported("nothing", 1, SHORT)
+    check("but not about one that nobody here wants", r == "0 times, but []", r)
+    ask6(w.ANY6, 300, 28)
+    report("with IPv6", named(LISTENS, SIX), 1)
+    ask6(SIX_FAR, 300, 28)
+    report("also about one", named(LISTENS, SIX_FAR), 1)
+    ask6(OTHER6, 300, 28)
+    r := reported("nothing", 1, SHORT)
+    check("and not about another", r == "0 times, but []", r)
+
+    # Leaving.
+    want("the program leaves", kit.call("k", 0, TWO), "0")
+    report("which the routers are told, twice", named(LEFT, TWO), 2)
+    want("with IPv6", kit.call("k", 0, SIX_FAR), "0")
+    report("too", named(LEFT, SIX_FAR), 2)
+    tell(who.friend, TWO, 7000, "too late")
+    want("then nothing arrives any more", kit.says("h"), "nothing")
+
+    # Some of the 500 are told, when it is time for that just then.
+    want("a program joins and leaves many groups", kit.call("l", 0, MANY), "0")
+    alloc until := time_ms() + SHORT
+    alloc told := 0
+    alloc many := []
+    for i in 0..500 { append(many, f"{MANY + i}") }
+    r := net.expect(is_report, SHORT)
+    loop r != none {
+        for g in groups_in(r) {
+            if str.split(g, " ")[1] in many { told += 1 }
+        }
+        r := net.expect(is_report, until - time_ms())
+    }
+    check("the routers do not hear about each of them", told < 50, told)
+
+    # Routers that know only the version before. Some switches ask without an address.
+    ask4(0, 0, 3, 8)
+    report("an old router gets an old answer", named(0x16, ONE), 1)
+    kit.call("j", 0, TWO)
+    report("and is told in the old way who joins", named(0x16, TWO), 2)
+    kit.call("k", 0, TWO)
+    report("and leaves", named(0x17, TWO), 2)
+    ask4(who.router, 0, 0, 8)
+    kit.call("k", 0, ONE)
+    kit.call("j", 0, ONE)
+    report("one that is still older", named(0x12, ONE), 2)
+    ask6(w.ANY6, 300, 24)
+    report("an old one for IPv6", named(131, SIX), 1)
+    kit.call("k", 0, SIX)
+    report("is told who leaves", named(132, SIX), 2)
+    kit.call("k", 0, ONE)
+    # The checks after these start from the rules before.
+    kit.rules(who.first, "rule 0 in allow udp 9000 from 2001:db8:7::/64\n")
+    return none
+}
