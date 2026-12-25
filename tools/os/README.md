@@ -323,6 +323,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `lsdisk` | List the disks: how each is connected, its model and size, and which one has the files |
 | `net` | Show the network card, the link, the address DHCP gave, and how much was sent and received |
 | `arp` | List the neighbours whose Ethernet address is known |
+| `sockets` | List what listens and what is connected, how many bytes wait there to be read and to be acknowledged, and whose it is |
 | `ping <name> [count]` | Send echo requests, one a second (default 4), and show how long each answer took. Takes a name or an address |
 | `host <name>` | Look up the address of a name |
 | `fetch <url> [file]` | Get a page or file by `http://` and show its first 40 lines, or save it |
