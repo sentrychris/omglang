@@ -467,6 +467,7 @@ files that `omg` runs with no source required.
 | Bytecode reader for the back ends | `src/bytecode.omg` |
 | Bytecode → x86-64, ELF, PE | `src/backends/native-x64.omg` |
 | Bytecode → C   | `src/backends/native-c.omg`       |
+| Raw mode → C   | `src/backends/raw-c.omg`, `src/runtime/raw_rt.h` |
 | Bytecode → JS  | `src/backends/native-js.omg`      |
 | Scope analysis shared by the back ends | `src/backends/backend.omg` |
 | Runtime for machine code | `src/runtime/x64/*.omg` |

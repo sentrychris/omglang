@@ -69,7 +69,7 @@ bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
 bin/omg --build foo.omg foo --target c   # through cc
 bin/omg --build --debug foo.omg foo # with debug information, for gdb and perf (Linux)
-bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md)
+bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md); --target c for ARM
 bin/omg --emit-c foo.omg foo.c      # C source
 bin/omg --emit-js foo.omg foo.js    # JavaScript (node foo.js)
 bin/omg --compile foo.omg foo.omgb  # bytecode only
@@ -128,8 +128,8 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
-| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `dwarf.omg` (debug information) |
-| `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js` |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `raw-c.omg` (raw mode as C, for other processors), `backend.omg` (shared scope analysis), `kinds.omg` (what variables and lists can hold, for certain), `sources.omg` (which lists hold bytes, a guess), `homes.omg` (which variables of raw mode get a register), `dwarf.omg` (debug information) |
+| `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js`, `raw_rt.h` (raw mode through C) |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |
 | `std/` | The standard library, plain OMG. `build.sh` copies it to `bin/std/` |

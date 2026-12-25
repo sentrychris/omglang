@@ -35,6 +35,7 @@ src/
 | [`bytecode.omg`](bytecode.omg)   | Reads a `.omgb` file back into instructions, for the back ends and `--disasm`. |
 | [`backends/native-x64.omg`](backends/native-x64.omg) | The machine-code back end: bytecode to x86-64, written out as an ELF (Linux) or PE (Windows) executable. Instruction encoder, code generator, linker and file writers in one module. Used by `--build`. |
 | [`backends/native-c.omg`](backends/native-c.omg)   | The C back end: bytecode to one C file with `omg_rt.h` pasted in. Used by `--build --target c` and `--emit-c`. |
+| [`backends/raw-c.omg`](backends/raw-c.omg)         | [Raw mode](../docs/12-raw-mode.md) as C, for processors other than x86-64: `--build --raw --target c`, `--emit-c --raw`, and kernels. |
 | [`backends/native-js.omg`](backends/native-js.omg) | The JS back end: bytecode to one JavaScript file with `omg_rt.js` pasted in. Used by `--emit-js` and by the web builds. |
 | [`backends/backend.omg`](backends/backend.omg)     | What the back ends share: the scope analysis (is each name a parameter, a local, captured, or a global?) and the output buffer. |
 
@@ -73,10 +74,11 @@ A built program carries a runtime, and each back end has its own.
 | ------------------------ | ---------- | ---------------- |
 | [`runtime/x64/*.omg`](runtime/x64/) | The runtime for machine code, written in OMG in a restricted dialect ("raw mode": one machine word per value, memory and system calls through reserved `__names`). `core`, `float` and `builtins` are shared; `linux` and `windows` are the system layer. | Compiled by `omg --build` on every build and linked into the executable; only the procs the program reaches are kept |
 | [`runtime/omg_rt.h`](runtime/omg_rt.h)   | The runtime in C | The top of every `.c` from `omg --build --target c` / `omg --emit-c` |
+| [`runtime/raw_rt.h`](runtime/raw_rt.h)   | The intrinsics of raw mode in C, for x86-64 and 64-bit ARM | The top of every `.c` from `omg --emit-c --raw` |
 | [`runtime/omg_rt.js`](runtime/omg_rt.js) | The runtime in JavaScript | The top of every `.js` from `omg --emit-js` |
 
 `build.sh` copies all of them into `bin/` (`bin/x64/`, `bin/omg_rt.h`,
-`bin/omg_rt.js`), where `omg` finds them next to itself (through the
+`bin/raw_rt.h`, `bin/omg_rt.js`), where `omg` finds them next to itself (through the
 `executable_path` builtin). When `omg.omg` is run from source, it
 reads the originals in `runtime/`.
 

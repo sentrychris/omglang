@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build the OMG native toolchain into bin/. The toolchain is one
 # program, `omg`, plus the runtime files it adds to what it generates:
-# x64/*.omg for machine code, omg_rt.h for C, omg_rt.js for JavaScript.
+# x64/*.omg for machine code, omg_rt.h and raw_rt.h for C, omg_rt.js for
+# JavaScript.
 #
 # On Linux and Windows (x86-64) nothing but OMG takes part: `omg`
 # writes executables itself, its own included.
@@ -32,9 +33,9 @@
 #      rust/target/release/omg runs omg.omg from source. This is the
 #      route from source alone, and nothing in daily use takes it.
 #
-# src/omg.omg imports the compiler, the VM and the three back ends
-# (compiler.omg, vm.omg, native-x64.omg, native-c.omg, native-js.omg,
-# plus the shared bytecode.omg and backend.omg), so that one file is
+# src/omg.omg imports the compiler, the VM and the back ends
+# (compiler.omg, vm.omg, native-x64.omg, native-c.omg, raw-c.omg,
+# native-js.omg, plus the shared bytecode.omg and backend.omg), so that one file is
 # the whole toolchain.
 set -e
 
@@ -154,6 +155,7 @@ trap 'rm -rf "$WORK"' EXIT
 # src/ and reads the originals there.)
 echo "[2/3] Installing runtime files"
 cp "$SRC_DIR/runtime/omg_rt.h"  "$BIN_DIR/omg_rt.h"
+cp "$SRC_DIR/runtime/raw_rt.h"  "$BIN_DIR/raw_rt.h"
 cp "$SRC_DIR/runtime/omg_rt.js" "$BIN_DIR/omg_rt.js"
 if [ -d "std" ]; then
     rm -rf "$BIN_DIR/std"

@@ -82,7 +82,7 @@ bin/omg --emit-c src/omg.omg "$WORK/omg.c"
 folder() {
     local dir="$WORK/$1"
     mkdir -p "$dir/bin"
-    cp -R bin/std bin/x64 bin/omg_rt.h bin/omg_rt.js "$dir/bin/"
+    cp -R bin/std bin/x64 bin/omg_rt.h bin/raw_rt.h bin/omg_rt.js "$dir/bin/"
     cp -R examples "$dir/"
     cp LICENSE CHANGELOG.md "$dir/"
     echo "$dir"

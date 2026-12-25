@@ -39,7 +39,7 @@ check() {
 check omg     bin/SOURCES.sha256
 check omg.exe bin/SOURCES-windows.sha256
 
-for f in omg_rt.h omg_rt.js x64/core.omg x64/float.omg x64/builtins.omg x64/linux.omg x64/windows.omg; do
+for f in omg_rt.h raw_rt.h omg_rt.js x64/core.omg x64/float.omg x64/builtins.omg x64/linux.omg x64/windows.omg; do
     if ! cmp -s "src/runtime/$f" "bin/$f"; then
         echo "bin/$f differs from src/runtime/$f"
         stale=1

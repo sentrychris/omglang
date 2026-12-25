@@ -52,8 +52,9 @@ Say `omg.exe`, not `omg`, when you run it from the repository:
 in the same folder.
 
 To have `omg` on your `PATH`, copy `omg.exe` and the `x64` folder
-beside it into one folder that is on it (and `omg_rt.h` and
-`omg_rt.js` too, if you use `--target c`, `--emit-c` or `--emit-js`).
+beside it into one folder that is on it (and `omg_rt.h`,
+`raw_rt.h` and `omg_rt.js` too, if you use `--target c`, `--emit-c` or
+`--emit-js`).
 `omg` reads these runtime files from the folder it lives in and builds
 them into what it generates, so they travel together.
 

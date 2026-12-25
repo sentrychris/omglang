@@ -1,6 +1,6 @@
 # Build the OMG native toolchain on Windows: bin\omg.exe plus the
 # runtime files it adds to what it generates (x64\*.omg for machine
-# code, omg_rt.h for C, omg_rt.js for JavaScript).
+# code, omg_rt.h and raw_rt.h for C, omg_rt.js for JavaScript).
 #
 # This is scripts/build.sh for PowerShell; the two do the same thing.
 #
@@ -103,6 +103,7 @@ try {
     # back end that it does not have yet.
     Write-Host '[2/3] Installing runtime files'
     Copy-Item -Force "$SrcDir/runtime/omg_rt.h" "$BinDir/omg_rt.h"
+    Copy-Item -Force "$SrcDir/runtime/raw_rt.h" "$BinDir/raw_rt.h"
     Copy-Item -Force "$SrcDir/runtime/omg_rt.js" "$BinDir/omg_rt.js"
     if (Test-Path 'std') {
         if (Test-Path "$BinDir/std") { Remove-Item -Recurse -Force "$BinDir/std" }

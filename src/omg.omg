@@ -16,7 +16,7 @@
 #   omg --check <file.omg>             Static-check without running
 #   omg --build <in.omg> [<out>]       Build a native executable
 #       [--target linux-x64 | windows-x64 | c] [--debug] [--raw]
-#   omg --emit-c <in> <out.c>          Write the program as C source
+#   omg --emit-c [--raw] <in> <out.c>  Write the program as C source
 #   omg --emit-js <in> <out.js>        Write the program as JavaScript
 #   omg --disasm <file>                Disassemble .omg or .omgb
 #
@@ -31,6 +31,7 @@
 #   profile.omg      adds up where the time went  (--profile)
 #   native-x64.omg   bytecode -> x86-64 executable  (--build)
 #   native-c.omg     bytecode -> C     (--emit-c, --build --target c)
+#   raw-c.omg        raw mode -> C     (the same two with --raw)
 #   native-js.omg    bytecode -> JS    (--emit-js)
 #
 # This file is also the toolchain's own build step: scripts/build.sh
@@ -43,6 +44,7 @@ import "vm.omg" as vm
 import "bytecode.omg" as bc
 import "profile.omg" as prof
 import "backends/native-c.omg" as ncc
+import "backends/raw-c.omg" as rawc
 import "backends/native-js.omg" as njs
 import "backends/native-x64.omg" as nx
 
@@ -451,6 +453,15 @@ proc write_text(path, text) {
     file_close(out_h)
 }
 
+# For a file in /tmp: a new one that nobody else can read. Others can guess
+# its name and leave a link in its place.
+proc write_own(path, text) {
+    try { file_remove(path) } except err { }
+    alloc out_h := file_open(path, "xb", 384)
+    file_write(out_h, string_bytes(text))
+    file_close(out_h)
+}
+
 # Write UTF-8 text verbatim in binary mode so line endings stay `\n` even
 # on platforms whose C stdio text mode translates `\n` to `\r\n`.
 proc write_utf8(path, text) {
@@ -459,12 +470,33 @@ proc write_utf8(path, text) {
     file_close(out_h)
 }
 
-proc emit_c(in_path, out_path) {
+proc c_source(in_path) {
     alloc parsed := bytecode_for("--emit-c", in_path)
     alloc runtime_header := read_runtime("omg_rt.h")
     # parsed[2] and parsed[3] are the source map: they are what gives
     # a native binary the same traceback the interpreter prints.
-    write_text(out_path, ncc.generate(parsed[0], parsed[1], parsed[2], parsed[3], runtime_header, in_path))
+    return ncc.generate(parsed[0], parsed[1], parsed[2], parsed[3], runtime_header, in_path)
+}
+
+# The same for a program in raw mode.
+proc raw_c_source(step, in_path) {
+    alloc parsed := bytecode_for(step, in_path)
+    alloc runtime := read_runtime("raw_rt.h")
+    proc text() { return rawc.generate_program(parsed, runtime) }
+    return raw_or_exit(step + " --raw", text)
+}
+
+# What a back end for raw mode says is about the program, not a bug in omg.
+proc raw_or_exit(step, make) {
+    try {
+        return make()
+    } except err {
+        alloc text := "" + err
+        for start in ["RuntimeError: ", "native-x64: "] {
+            if length(text) > length(start) and text[0:length(start)] == start { text := text[length(start):] }
+        }
+        exit_with_error("omg " + step + ": " + text)
+    }
 }
 
 proc emit_js(in_path, out_path) {
@@ -485,23 +517,6 @@ proc on_windows() {
 }
 
 proc on_macos() { return file_exists("/System/Library/CoreServices/SystemVersion.plist") }
-
-# `path` with every "/" turned into "\". cmd.exe reads a leading "/" as
-# the start of an option, so paths handed to it must use backslashes.
-proc backslashed(path) {
-    alloc out := ""
-    alloc i := 0
-    alloc n := length(path)
-    loop i < n {
-        if path[i] == "/" {
-            out := out + "\\"
-        } else {
-            out := out + path[i]
-        }
-        i := i + 1
-    }
-    return out
-}
 
 # Run the first C compiler in `names` that can be started, with `flags`
 # after its name. Returns its exit code, or -1 if none could be started.
@@ -592,23 +607,44 @@ proc build_x64(in_path, out_path, target) {
 # nothing else in it.
 proc build_raw(in_path, out_path) {
     alloc parsed := bytecode_for("--build", in_path)
-    alloc image := none
-    try {
-        image := nx.generate_raw(parsed)
-    } except err {
-        # What the back end says is about the program, not a bug in omg.
-        alloc text := "" + err
-        alloc prefix := "RuntimeError: native-x64: "
-        if text[0:length(prefix)] == prefix {
-            text := text[length(prefix):]
-        }
-        exit_with_error("omg --build --raw: " + text)
-    }
+    proc image() { return nx.generate_raw(parsed) }
+    alloc made := raw_or_exit("--build --raw", image)
     alloc out_h := file_open(out_path, "wb")
-    file_write(out_h, image)
+    file_write(out_h, made)
     file_close(out_h)
     try { chmod(out_path, 493) } except err { }
     emit "built: " + out_path
+}
+
+# --build --raw --target c: the same for the processor of this computer,
+# which can be one that the x86-64 back end does not know. The flags are
+# explained in raw_rt.h.
+proc build_raw_c(in_path, out_path) {
+    if on_windows() or on_macos() {
+        exit_with_error("omg --build --raw --target c: such a program runs on Linux only. omg --emit-c --raw writes its C")
+    }
+    alloc tmp_c := "/tmp/omg-raw-" + getpid() + ".c"
+    write_own(tmp_c, raw_c_source("--build", in_path))
+    alloc flags := ["-O2", "-w", "-ffreestanding", "-fno-builtin", "-fno-strict-aliasing", "-fno-stack-protector",
+        "-fno-tree-loop-distribute-patterns", "-nostdlib", "-static", tmp_c, "-o", out_path, "-lgcc"]
+    if on_arm64() { append(flags, "-mno-outline-atomics") }
+    alloc rc := run_c_compiler(["cc"], flags)
+    try { file_remove(tmp_c) } except err { }
+    if rc == -1 { exit_with_error("omg --build --target c needs a C compiler: no `cc` on PATH") }
+    if rc != 0 { exit(rc) }
+    emit "built: " + out_path
+}
+
+# Whether this very program is one for 64-bit ARM: its ELF header says so.
+proc on_arm64() {
+    try {
+        alloc h := file_open(own_exe(), "rb")
+        alloc start := file_read(h, 20)
+        file_close(h)
+        return start[0] == 127 and start[18] == 183
+    } except err {
+        return false
+    }
 }
 
 proc build_aot(in_path, out_path, target) {
@@ -641,16 +677,12 @@ proc build_aot(in_path, out_path, target) {
         # ws2_32: Winsock, for the tcp_* builtins.
         flags := ["-O3", "-w", tmp_c, "-o", out_path, "-static", "-lm", "-lws2_32"]
     }
-    emit_c(in_path, tmp_c)
+    write_own(tmp_c, c_source(in_path))
 
     # The last step hands the C to a C compiler; that is the only
     # external program a build needs.
     alloc rc := run_c_compiler(compilers, flags)
-    if win {
-        try { subprocess(["cmd", "/c", "del", "/q", backslashed(tmp_c)]) } except err { }
-    } else {
-        subprocess(["rm", "-f", tmp_c])
-    }
+    try { file_remove(tmp_c) } except err { }
     if rc == -1 {
         if win {
             exit_with_error("omg --build --target c needs a C compiler: install GCC or Clang (MinGW-w64) and put gcc or clang on PATH")
@@ -1627,8 +1659,9 @@ proc usage() {
     emit "      [--debug | -g]                  with lines, variables and calls for"
     emit "                                      gdb and perf (Linux x86-64)"
     emit "      [--raw]                         a raw-mode program for Linux x86-64,"
-    emit "                                      with no runtime in it"
-    emit "  omg --emit-c <in> <out.c>           Write the program as C source"
+    emit "                                      with no runtime in it; with --target c"
+    emit "                                      for the processor of this computer"
+    emit "  omg --emit-c [--raw] <in> <out.c>   Write the program as C source"
     emit "  omg --emit-js <in> <out.js>         Write the program as JavaScript"
     emit "                                      (<in> is a .omg or a .omgb)"
     emit "  omg --disasm <file>                 Disassemble .omg or .omgb"
@@ -1738,11 +1771,15 @@ if cmd == "-h" or cmd == "--help" {
         out_path := paths[1]
     }
     if raw {
-        if target != "" and target != "linux-x64" {
-            exit_with_error("omg --build --raw: only linux-x64 is supported")
+        if target == "c" {
+            if debug { exit_with_error("omg --build --raw --debug: only linux-x64 is supported, not c") }
+            build_raw_c(in_path, out_path)
+        } elif target != "" and target != "linux-x64" {
+            exit_with_error("omg --build --raw: only linux-x64 and c are supported")
+        } else {
+            nx.debug_wanted(debug, current_dir)
+            build_raw(in_path, out_path)
         }
-        nx.debug_wanted(debug, current_dir)
-        build_raw(in_path, out_path)
     } else {
         if target == "" {
             target := default_target()
@@ -1754,10 +1791,12 @@ if cmd == "-h" or cmd == "--help" {
         build_aot(in_path, out_path, target)
     }
 } elif cmd == "--emit-c" {
+    alloc as_raw := length(args) > 2 and args[2] == "--raw"
+    if as_raw { list_pop(args, 2) }
     if length(args) < 4 {
-        exit_with_error("usage: omg --emit-c <in.omg | in.omgb> <out.c>")
+        exit_with_error("usage: omg --emit-c [--raw] <in.omg | in.omgb> <out.c>")
     }
-    emit_c(args[2], args[3])
+    write_text(args[3], as_raw ? raw_c_source("--emit-c", args[2]) : c_source(args[2]))
 } elif cmd == "--emit-js" {
     if length(args) < 4 {
         exit_with_error("usage: omg --emit-js <in.omg | in.omgb> <out.js>")

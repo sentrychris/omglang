@@ -6,9 +6,9 @@ allocated, counted or checked for you. The x86-64 runtime
 ([06-runtime.md](06-runtime.md)) and the OMG OS kernel (`tools/os/`)
 are written in it.
 
-The syntax is ordinary OMG and the ordinary compiler parses it. Only the
-x86-64 back end can build it: the VM, the C back end and the JavaScript
-back end cannot run a raw-mode program.
+The syntax is ordinary OMG and the ordinary compiler parses it. It becomes
+machine code for x86-64, or [C](#through-c-for-other-processors) for
+another processor. The VM and JavaScript cannot run a raw-mode program.
 
 ## A program
 
@@ -61,6 +61,63 @@ gdb -ex 'target remote 127.0.0.1:1234' -ex 'hbreak kernel_main' kernel.elf
 
 `bt` in the [dispatcher](#interrupts-in-a-kernel-image) goes on through
 the interrupt to the code that was interrupted.
+
+## Through C, for other processors
+
+```sh
+omg --build --raw --target c hello.omg hello    # for the processor of this computer
+omg --emit-c --raw hello.omg hello.c            # only the C
+```
+
+There is no machine code back end for any processor but x86-64. Through C
+the same program runs on 64-bit ARM as well, and does the same there: what
+overflows, how `//` cuts, the bits of floats. The C file needs no library
+and no other file. For a compiler for another computer, take the flags from
+the top of [`raw_rt.h`](../src/runtime/raw_rt.h):
+
+```sh
+aarch64-linux-gnu-gcc -O2 -w -ffreestanding -fno-builtin -fno-strict-aliasing \
+    -fno-stack-protector -fno-tree-loop-distribute-patterns \
+    -mno-outline-atomics -nostdlib -static hello.c -o hello -lgcc
+```
+
+- `__syscall` takes the numbers of x86-64 and turns those of the 17 commonest
+  calls into the ones of ARM; any other gives -38 (`ENOSYS`) there.
+- An x86-64 processor shows its writes to other processors in the order in
+  which they were made, an ARM one does not. With `-DRAW_ORDERED` every
+  `__peek`, `__poke` and global variable keeps that order on ARM too. Use
+  it for a program with threads that was written for x86-64.
+- Not there: `__fsin` and the others that need a C library (`__fcos`,
+  `__ftan`, `__flog`, `__fpow` and the three with `_turns`), `__unwind`,
+  calls of Windows and C functions, and what only a kernel for x86-64
+  does (ports, control and model-specific registers, descriptor tables).
+  These are errors when the C is written. `__fxsave`, `__fxrstor`,
+  `__fninit` and `__cpuid` are there on x86-64.
+- `--debug` is only for machine code. The C has `#line`, so give your C
+  compiler `-g` and gdb shows the lines of the OMG program.
+
+These are there only through C, for what has no intrinsic. The text is a
+string literal in the program:
+
+| Call | What it does |
+| ---- | ------------ |
+| `__asm0("text")` | an instruction, or a few with `\n` between them, that takes nothing |
+| `__asm1("text", v)` | the same with one value, which is `%0` in the text, a 64-bit register |
+| `__mrs("name")` | read a system register of ARM |
+| `__msr("name", v)` | write one |
+
+A kernel calls `generate` in
+[`raw-c.omg`](../src/backends/raw-c.omg) itself:
+
+```
+rawc.generate(parsed, ["kernel_main", "on_interrupt"], "", "#include \"raw_rt.h\"")
+```
+
+It gives the C for those procs and what they reach. They are functions of
+C under their own names, with one `uint64_t` for each parameter, for the
+start and the interrupts that are written in assembler. Call
+`raw_globals()` before any of them: it gives the globals their values.
+`__sym("name")` is the address of a symbol of the linker there.
 
 ## The rules
 
@@ -264,7 +321,8 @@ use floats has to do that with `__fxsave` and `__fxrstor`.
 
 ## Tests
 
-`tests/run.sh raw` builds and runs the programs in `tests/raw/`, checks
-the bytes of the instructions only a kernel may execute, and checks the
+`tests/run.sh raw` builds and runs the programs in `tests/raw/`, also
+through C, on x86-64 and, with `gcc-aarch64-linux-gnu` and `qemu-user`
+installed, on 64-bit ARM. It checks the bytes of the instructions only a kernel may execute, and checks the
 interrupt stubs of a kernel image. Nothing in it executes a privileged
 instruction.

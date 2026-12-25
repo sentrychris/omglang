@@ -37,13 +37,13 @@ starts another program (`cc`).
 | `--compile` | `compile_only` |
 | `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `types.check` |
 | `--build` | `build_aot` → `build_x64` (x64 runtime from `x64_runtime(os)`, then `nx.generate`) or the C route through `run_c_compiler` |
-| `--emit-c`, `--emit-js` | `emit_c`, `emit_js` (accept `.omg` or `.omgb`: `bytecode_for`) |
+| `--emit-c`, `--emit-js` | `c_source` or, with `--raw`, `raw_c_source`; `emit_js` (accept `.omg` or `.omgb`: `bytecode_for`) |
 | `--disasm` | `disasm`, `disasm_op_name` |
 
 `default_target()` asks `call_builtin("platform", [])`, which only an
 x64-built program answers (`linux-x64` / `windows-x64`); elsewhere the
 default is `c`. `read_runtime(name)` looks for runtime files beside
-the executable (`bin/x64/`, `bin/omg_rt.h`, `bin/omg_rt.js`), then in
+the executable (`bin/x64/`, `bin/omg_rt.h`, `bin/raw_rt.h`, `bin/omg_rt.js`), then in
 `<dir>/runtime/` (when `omg.omg` itself runs from source). The version
 string is `VERSION` near the top of the file.
 
@@ -524,6 +524,11 @@ it as `RK_VAR`, a register that may be read and not changed. Only procs the
 program reaches are linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
 `omg --build --raw` builds a program of your own in it (`generate_raw`);
 `generate_bare` makes a kernel image.
+
+`raw-c.omg` writes the same dialect as C, for other processors; its
+intrinsics are in `src/runtime/raw_rt.h`. It has no front of its own: it
+asks `raw_front` and `raw_proc` in `native-x64.omg`, which work out
+constants and layouts and find mistakes for both.
 
 ### C: `src/backends/native-c.omg` + `src/runtime/omg_rt.h`
 

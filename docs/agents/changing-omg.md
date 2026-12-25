@@ -114,6 +114,10 @@ binary understands.
   `emit` or `try` there (see
   [toolchain.md](toolchain.md#the-x64-runtime-srcruntimex64)). New
   structures get a [`__layout`](../12-raw-mode.md#layouts).
+- A new intrinsic of raw mode goes into `RW_INTRINSICS` and
+  `rw_intrinsic` (`native-x64.omg`), into `raw_rt.h` as `i__name`, or into
+  `NOT_HERE` (`raw-c.omg`) if C cannot have it, and into the tables of
+  [the manual](../12-raw-mode.md#intrinsics).
 
 ## Rust is frozen
 
@@ -166,7 +170,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `browser` | the web browser's parts, offline; the JavaScript engine against Node's output |
 | `apps` | OMG-DOOM, OMG-Craft, OMG-GPT and Pulse: each one's own `_test.omg`, built |
 | `process` | `process_start` and its options, `std/process`, sockets that are a file, `tcp_poll` with pipes and files |
-| `raw` | raw mode: programs with no runtime, privileged instruction bytes, interrupt stubs |
+| `raw` | raw mode: programs with no runtime, also through C and on 64-bit ARM, privileged instruction bytes, interrupt stubs |
 | `draw` | the drawing library: kerning against HarfBuzz, letters against FreeType, one picture on every back end |
 | `os` | OMG-OS builds, and its disk images are laid out as they should be |
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
