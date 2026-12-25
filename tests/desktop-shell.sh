@@ -9,6 +9,8 @@
 #   bar       buttons, menus, the logo key, more windows than have room
 #   messages  from commands and programs, also nonsense
 #   settings  that change while it runs
+#   follow    what the window server makes of them: frames, keys, pointer;
+#             and the window to change them with (tools/apps/settings)
 #   crash     the shell is killed and comes back
 #   leave     out of the desktop, with a window that does not close
 #
@@ -81,6 +83,7 @@ else
         ds_build deaf tests/desktop-shell/deaf.omg &
         ds_build full tests/desktop-shell/full.omg &
         ds_build speak tests/desktop-shell/speak.omg &
+        ds_build settings tools/apps/settings/settings.omg &
         ds_build many tests/desktop-shell/many.omg &
         wait)"
 
@@ -93,7 +96,7 @@ else
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
-    for name in launcher bar messages settings crash leave; do ds_run $name & done
+    for name in launcher bar messages settings follow crash leave; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -101,6 +104,7 @@ else
     assert_eq "programs that send nonsense get an answer" \
         "$(cat tests/desktop-shell/spoken.expected)" "$(cat "$DS/messages/spoken")"
     ds_check settings "settings change while it runs"
+    ds_check follow "frames, keyboard and pointer follow them too"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
     assert_eq "nothing is left behind" "" "$(find "$DS"/*/run -type s -o -name 'display-*')"

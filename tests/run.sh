@@ -40,6 +40,7 @@ BESIDE=(
     ui
     edit
     term
+    settings
     desktop
     desktop-shell
     init

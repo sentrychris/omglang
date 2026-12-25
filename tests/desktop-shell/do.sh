@@ -31,5 +31,13 @@ colour = 3' ;;
     program)
         sed -e 's/^Name=.*/Name=Echo two/' "$DIR/data/applications/echo.desktop" > "$DIR/data/applications/two.desktop"
         settings <<< 'pinned = ["two"]' ;;
+    german)
+        settings <<< 'theme = "dark"
+scale = 2.0
+layout = "de"
+pinned = ["echo"]' ;;
+    install)
+        printf '[Desktop Entry]\nType=Application\nName=Settings\nExec=%s/settings %%f\n' "$BIN" > "$DIR/data/applications/settings.desktop"
+        settings <<< 'pinned = ["settings"]' ;;
     kill) kill -9 "$(cat "$DIR/pid")" ;;
 esac
