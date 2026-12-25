@@ -113,7 +113,7 @@ else
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
-    for name in launcher bar messages settings follow volume keyboards crash leave silent trouble; do ds_run $name & done
+    for name in launcher bar messages settings follow volume keyboards keys crash leave silent trouble; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -124,6 +124,7 @@ else
     ds_check follow "frames, keyboard and pointer follow them too"
     ds_check volume "the volume, for everything and for one program"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
+    ds_check keys "all of it without a mouse, and keys one after the other"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"

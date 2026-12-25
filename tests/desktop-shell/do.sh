@@ -50,6 +50,10 @@ colour = 3' ;;
     program)
         sed -e 's/^Name=.*/Name=Echo two/' "$DIR/data/applications/echo.desktop" > "$DIR/data/applications/two.desktop"
         settings <<< 'pinned = ["two"]' ;;
+    sticky)
+        settings <<< 'theme = "dark"
+contrast = true
+sticky = true' ;;
     german)
         settings <<< 'theme = "dark"
 scale = 2.0
