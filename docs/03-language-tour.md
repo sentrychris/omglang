@@ -655,6 +655,10 @@ them, and only root may give a file away),
 `file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
 Windows it only checks that the file exists)
 
+An empty path names nothing, and neither does one with a zero byte in it:
+`file_exists("")` is `false` and `read_dir("")` a `ValueError`. The current
+folder is `"."`.
+
 What cannot be done is a `ValueError`, also when there is no more room:
 `file_write`, `file_close`, `emit` and `print` raise one when the disk
 is full, and a file that cannot be read is not an empty one. (`emit` in

@@ -1347,6 +1347,11 @@ function _omg_path_arg(path, name) {
     if (typeof path !== 'string') omg_panic('TypeError', name + '() expects a path');
 }
 
+// An empty path names nothing, and neither does one with a zero byte.
+function _omg_names_nothing(path) {
+    return path === '' || path.includes('\0');
+}
+
 function omg_read_file(path) {
     _omg_path_arg(path, 'read_file');
     try {
@@ -1380,6 +1385,7 @@ function omg_read_dir(path) {
 
 function omg_make_dir(path) {
     _omg_path_arg(path, 'make_dir');
+    if (_omg_names_nothing(path)) omg_panic('ValueError', 'make_dir(): invalid path');
     // Not with { recursive: true }: that never ends where nothing can be
     // made, such as in /proc.
     for (let at = 1; at <= path.length; at++) {
@@ -1575,6 +1581,7 @@ function omg_file_info(path, follow) {
     if (typeof path !== 'string' || typeof follow !== 'boolean') {
         omg_panic('TypeError', 'file_info() expects (path: str, follow: bool)');
     }
+    if (_omg_names_nothing(path)) return null;
     let st;
     const exact = { bigint: true };
     try { st = follow ? _omg_fs.statSync(path, exact) : _omg_fs.lstatSync(path, exact); }
@@ -1617,6 +1624,7 @@ function omg_make_link(target, path) {
     if (typeof target !== 'string' || typeof path !== 'string') {
         omg_panic('TypeError', 'make_link() expects (target: str, path: str)');
     }
+    if (_omg_names_nothing(target)) omg_panic('ValueError', 'make_link: a link has to lead somewhere');
     try { _omg_fs.symlinkSync(target, path); }
     catch (e) { omg_panic('ValueError', "cannot make the link '" + path + "': " + ((e && e.code) || 'error')); }
     return null;
@@ -1825,7 +1833,13 @@ function omg_subprocess(argv) {
         omg_panic('TypeError', 'subprocess() requires node');
     }
     const { spawnSync } = require('child_process');
-    if (!Array.isArray(argv)) omg_panic('TypeError', 'subprocess() expects a list');
+    if (!Array.isArray(argv) || argv.some(a => typeof a !== 'string')) {
+        omg_panic('TypeError', 'subprocess() expects a list of strings');
+    }
+    if (argv.length === 0) omg_panic('ValueError', 'subprocess() needs at least the command');
+    if (argv.some(a => a.includes('\0'))) {
+        omg_panic('ValueError', 'subprocess(): a zero byte cannot be passed on');
+    }
     const cmd = argv[0];
     const args = argv.slice(1);
     const r = spawnSync(cmd, args, { stdio: 'inherit' });
