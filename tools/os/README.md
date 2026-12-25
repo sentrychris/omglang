@@ -207,7 +207,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 
 ### Network
 
-One task, `sys/netd`, does all the work on packets. It sleeps until the card interrupts, takes the frames out of the receive ring, and passes each up through ARP, IP and TCP or UDP. It also runs the timers. Tasks that send or receive call procs of `ip.omg` and `tcp.omg`, which work on the same data. `net_lock` keeps them apart: whoever holds it may use everything in these files, and interrupt handlers never take it. A task that waits for the network sleeps on `CHAN_NET_EVENT` and looks again when anything happens.
+One task, `sys/netd`, does all the work on packets. It sleeps until the card interrupts, takes the frames out of the receive ring, and passes each up through ARP, IP and TCP or UDP. It also runs the timers. Packets to the machine itself go through a queue: whoever sent a datagram works through it before the call returns, and `sys/netd` does it for connections. Tasks that send or receive call procs of `ip.omg` and `tcp.omg`, which work on the same data. `net_lock` keeps them apart: whoever holds it may use everything in these files, and interrupt handlers never take it. A task that waits for the network sleeps on `CHAN_NET_EVENT` and looks again when anything happens.
 
 A packet from this machine to itself goes into a queue and not straight up again, so that TCP never calls itself.
 
