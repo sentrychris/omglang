@@ -1,0 +1,291 @@
+;;;omg
+
+# ssh: a shell or a command on another computer, through a connection that
+# nobody in between can read or change.
+
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/version.omg" as version
+import "lib/client.omg" as client
+import "lib/config.omg" as config
+import "lib/forward.omg" as forward
+import "lib/known.omg" as known
+import "lib/session.omg" as session
+import "lib/terminal.omg" as terminal
+import "lib/wire.omg" as wire
+
+cmd.st.wrong := 255
+cmd.st.usage := "[OPTION]... [USER@]HOST [COMMAND [WORD]...]\n\nwhom:     -p PORT  -l USER  -i KEYFILE  -J [USER@]HOST[:PORT]  -F FILE  -o 'WORD=VALUE'\nwhat:     -t  a terminal, also for a command    -T  none    -N  no command\n          -s  the command is the name of a subsystem    -n  nothing from standard input\nforwards: -L [ADDRESS:]PORT:HOST:PORT  a port here leads to HOST, seen from over there\n          -R [ADDRESS:]PORT:HOST:PORT  a port there leads to HOST, seen from here\n          -D [ADDRESS:]PORT            programs here choose where to (SOCKS)\n          -W HOST:PORT                 standard input and output go to HOST\n          -g  let other computers use the ports here\ntelling:  -v  -q  -e CHAR|none  -G  -V"
+
+alloc st := {code: 0}
+
+proc main() {
+    # What comes behind the computer is the command, with its own options.
+    alloc o := cmd.options("+p:l:i:J:F:o:tTNsnL:R:D:W:gvqe:GVfaAxXYyKkCc:m:b:E:46|h", {help: "h"})
+    if o.h > 0 { cmd.help() }
+    if o.V > 0 {
+        cmd.to_stderr("OMG ssh, SSH-2.0\n")
+        return none
+    }
+    for letter in ["f", "X", "Y", "E", "b", "A"] {
+        if o[letter] != 0 and o[letter] != none { cmd.fail(f"-{letter} is not there yet") }
+    }
+    client.st.loud := o.v
+    client.st.quiet := o.q > 0
+    alloc rest := o.rest
+    if length(rest) == 0 { cmd.bad_usage("to which computer?") }
+    # options may stand behind the computer too, as long as no command has begun
+    alloc place := config.place(rest[0], false)
+    rest := rest[1:]
+    if length(rest) > 0 and rest[0][:1] == "-" and length(rest[0]) > 1 {
+        alloc more := cmd.parse(rest, "+p:l:i:J:F:o:tTNsnL:R:D:W:gvqe:GVfaAxXYyKkCc:m:b:E:46|h", {help: "h"})
+        for pair in more.given {
+            append(o.given, pair)
+            o[pair[0]] := type_of(o[pair[0]]) == 2 ? o[pair[0]] + 1 : pair[1]
+        }
+        rest := more.rest
+        client.st.loud := o.v
+        client.st.quiet := o.q > 0
+    }
+    if place == none { cmd.fail("this is no name of a computer") }
+    alloc words := {p: "port", l: "user", i: "identityfile", J: "proxyjump", L: "localforward", R: "remoteforward", D: "dynamicforward",
+        c: "ciphers", m: "macs", e: "escapechar"}
+    alloc plain := {t: ["requesttty", o.t > 1 ? "force" : "yes"], T: ["requesttty", "no"], N: ["sessiontype", "none"], s: ["sessiontype", "subsystem"],
+        n: ["stdinnull", "yes"], g: ["gatewayports", "yes"]}
+    alloc [s, wrong] := config.of_options(o.given, words, plain)
+    if wrong != "" { cmd.bad_usage(wrong) }
+    alloc w := client.wanted(place, s, o.F)
+    if said(s, "loglevel") in ["quiet", "fatal"] { client.st.quiet := true }
+    if o.G > 0 { return show(w) }
+    alloc command := length(rest) > 0 ? list_join(rest, " ") : s.get("remotecommand")
+    if command == "none" { command := none }
+    if o.W != none { return through(w, o.W) }
+    alloc c := client.connect(w)
+    try { work(w, c, command) } except e {
+        terminal.raw(false)
+        cmd.fail(f"{w.host}: {cmd.why(e)}")
+    }
+    c.close()
+    cmd.st.code := st.code
+}
+
+proc said(s, word) { return known.str_lower(s.get(word)) }
+
+# -G: what would count.
+proc show(w) {
+    cmd.line(f"host {w.typed}")
+    cmd.line(f"user {w.user}")
+    cmd.line(f"hostname {w.host}")
+    cmd.line(f"port {w.port}")
+    for word in dict_keys(config.WORDS) {
+        if word in ["user", "hostname", "port"] { continue }
+        alloc v := w.settings.get(word)
+        if v == none { continue }
+        if type_of(v) == 5 {
+            for one in v { cmd.line(f"{word} {one}") }
+        } else {
+            cmd.line(f"{word} {v}")
+        }
+    }
+    return none
+}
+
+# -W: standard input and output go on to somebody else.
+proc through(w, text) {
+    alloc to := config.place(text, true)
+    if to == none or to.port == none { cmd.bad_usage(f"-W {text}: HOST:PORT") }
+    alloc c := client.connect(w)
+    alloc ch := forward.direct(c, to.host, to.port, none, {refused: proc(why) { cmd.fail(f"{text}: {why}") }})
+    alloc over := [false]
+    alloc out := c.add(session.Stream(ch, cmd.stdin(), file_open("/dev/fd/1", "ab"), 4096, 0))
+    ch.call({data: proc(b, kind) { return out.take(b) }, end: proc() { return ch.leave() }, gone: proc() { over[0] := true }})
+    try {
+        loop not over[0] or out.writes() { c.step(-1) }
+    } except e { cmd.fail(f"{w.host}: {cmd.why(e)}") }
+    c.close()
+    return none
+}
+
+proc work(w, c, command) {
+    alloc s := w.settings
+    alloc kind := s.get("sessiontype")
+    if not s.yes("clearallforwardings") { forwards(w, c) }
+    c.channels.on.asked := proc(name, i) { return none }
+    alloc waits := [none]
+    signal_action("WINCH", "count")
+    signal_action("TERM", "count")
+    signal_action("HUP", "count")
+    alloc main := none
+    if kind != "none" { main := shell(w, c, command, kind == "subsystem") }
+    alloc every := (s.number("serveraliveinterval") ?? 0) * 1000
+    alloc most := s.number("serveralivecountmax") ?? 3
+    alloc silent := 0
+    loop true {
+        if main != none and main.gone and not main.out.writes() and not main.errors.writes() and c.channels.count() == 0 { break }
+        if c.over {
+            terminal.raw(false)
+            if main != none and main.gone { break }
+            cmd.fail(f"the connection to {w.host} was closed")
+        }
+        alloc wait := -1
+        if every > 0 {
+            wait := c.heard + every * (silent + 1) - clock_ms()
+            if wait <= 0 {
+                if silent >= most { raise("no sign of life") }
+                silent += 1
+                c.channels.ask("keepalive@openssh.com", none, proc(ok, i) { silent := 0 })
+                wait := every
+            }
+        }
+        c.step(wait)
+        for name in signals_seen() {
+            if name == "WINCH" and main != none and main.terminal {
+                alloc size := terminal_size(0) ?? terminal_size(1)
+                if size != none { main.ch.ask("window-change", wire.Out().number(size[1]).number(size[0]).number(0).number(0).bytes(), none) }
+            } elif name == "TERM" or name == "HUP" {
+                terminal.raw(false)
+                cmd.finish(name == "TERM" ? 143 : 129)
+            }
+        }
+    }
+    terminal.raw(false)
+    return none
+}
+
+proc forwards(w, c) {
+    alloc s := w.settings
+    alloc strict := s.yes("exitonforwardfailure")
+    alloc wide := s.yes("gatewayports")
+    proc judge(text, why) {
+        if why == "" { return none }
+        if strict { cmd.fail(f"{text}: {why}") }
+        return client.say(f"ssh: {text}: {why}\n")
+    }
+    for [word, how] in [["localforward", forward.from_here], ["dynamicforward", forward.choosing]] {
+        for text in s.list(word) {
+            alloc f := forward.read(text, word == "dynamicforward")
+            if f == none { cmd.fail(f"{text} is no port to forward") }
+            judge(text, how(c, f, wide))
+        }
+    }
+    alloc wishes := []
+    for text in s.list("remoteforward") {
+        alloc f := forward.read(text, false)
+        if f == none { cmd.fail(f"{text} is no port to forward") }
+        f.text := text
+        append(wishes, f)
+    }
+    if length(wishes) > 0 { forward.from_there(c, wishes, proc(f, why) { return judge(f.text, why) }) }
+    return none
+}
+
+# The channel of a shell or a command, with everything that belongs to it.
+class Main {
+    proc init(ch, terminal) {
+        self.ch := ch
+        self.terminal := terminal
+        self.gone := false
+        self.out := none
+        self.errors := none
+    }
+}
+
+proc shell(w, c, command, subsystem) {
+    alloc s := w.settings
+    alloc how := said(s, "requesttty")
+    alloc size := terminal_size(0)
+    alloc terminal_ := how == "force" or how == "yes" and size != none or how == "auto" and size != none and command == none
+    if how == "yes" and size == none { client.say("ssh: there is no terminal here, so there is none over there either\n") }
+    alloc ch := c.channels.open("session", none, {refused: proc(why) { cmd.fail(f"{w.host}: {why}") }})
+    alloc m := Main(ch, terminal_)
+    alloc nothing := s.yes("stdinnull")
+    alloc to_pipe := file_info("/dev/fd/1", true)
+    alloc piece := to_pipe != none and to_pipe.kind == "file" ? 65536 : 4096
+    m.out := c.add(session.Stream(ch, none, file_open("/dev/fd/1", "ab"), piece, 0))
+    m.errors := c.add(session.Stream(ch, none, file_open("/dev/fd/2", "ab"), 4096, 1))
+    # Nobody reads what the command says: then it need not go on.
+    m.out.on_lost := proc() { return ch.close() }
+    ch.call({
+        data: proc(b, kind) { return kind == 0 ? m.out.take(b) : m.errors.take(b) },
+        gone: proc() { m.gone := true },
+        asked: proc(name, i) {
+            if name == "exit-status" {
+                st.code := i.number() & 255
+                return true
+            }
+            if name == "exit-signal" {
+                alloc signal := wire.harmless(i.words())
+                terminal.raw(false)
+                client.say(f"ssh: over there the command was ended by the signal {signal}\n")
+                st.code := 255
+                return true
+            }
+            return none
+        },
+        ready: proc() {
+            for pair in s.list("setenv") {
+                for one in config.words(pair) {
+                    alloc at := str_find(one, "=")
+                    if at > 0 { ch.ask("env", wire.Out().text(one[:at]).text(one[at + 1:]).bytes(), none) }
+                }
+            }
+            for list in s.list("sendenv") {
+                for name in config.words(list) {
+                    # without a list of all, only names that are written out
+                    alloc v := str_find(name, "*") < 0 ? env_get(name) : none
+                    if v != none { ch.ask("env", wire.Out().text(name).text(v).bytes(), none) }
+                }
+            }
+            if terminal_ {
+                size := size ?? [24, 80]
+                alloc o := wire.Out().text(env_get("TERM") ?? "xterm-256color").number(size[1]).number(size[0]).number(0).number(0)
+                ch.ask("pty-req", o.text(terminal.packed()).bytes(), proc(ok) {
+                    if not ok { client.say("ssh: the server has no terminal for us\n") }
+                })
+            }
+            alloc name := subsystem ? "subsystem" : command == none ? "shell" : "exec"
+            ch.ask(name, command == none ? none : wire.Out().text(command).bytes(), proc(ok) {
+                if not ok { cmd.fail(f"{w.host}: " + (subsystem ? f"there is no {command}" : "it starts nothing for us")) }
+                if terminal_ and size != none and terminal_size(0) != none { terminal.raw(true) }
+                m.out.source := nothing ? none : cmd.stdin()
+                if nothing { ch.finish() }
+                if terminal_ { m.out.filter := escapes(w, s.get("escapechar")) }
+            })
+        }
+    })
+    return m
+}
+
+# With a terminal every key goes over there. ~. at the beginning of a line is for
+# this program: it ends a connection that hangs.
+proc escapes(w, sign) {
+    if sign == "none" or sign == "" { return none }
+    alloc mark := string_bytes(sign)[0]
+    if mark == 94 and length(sign) == 2 { mark := string_bytes(sign)[1] & 31 }
+    alloc fresh := true
+    alloc begun := false
+    return proc(b) {
+        alloc out := []
+        for c in b {
+            if begun {
+                begun := false
+                if c == 46 {
+                    terminal.raw(false)
+                    cmd.fail(f"the connection to {w.host} was closed from here")
+                }
+                if c == 63 {
+                    cmd.to_stderr(f"\r\n{sign}.  end the connection\r\n{sign}{sign}  the sign itself\r\n")
+                    continue
+                }
+                if c != mark { append(out, mark) }
+            } elif fresh and c == mark {
+                begun := true
+                continue
+            }
+            append(out, c)
+            fresh := c == 13 or c == 10
+        }
+        return to_bytes(out)
+    }
+}
+
+cmd.run("ssh", main)

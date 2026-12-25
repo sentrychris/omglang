@@ -1,0 +1,155 @@
+;;;omg
+
+# tools/ssh/lib/terminal.omg: the terminal in front of somebody
+#
+# Questions go to the terminal itself and not to standard input and output,
+# which may be files: `cat notes | ssh kitchen cat > copy`.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "wire.omg" as wire
+
+alloc st := {saved: none, raw: false}
+
+# Is there a terminal, wherever standard input comes from?
+proc there() {
+    try {
+        file_close(file_open("/dev/tty", "rb"))
+        return true
+    } except e { return false }
+}
+
+# Every key goes to the program as it is, and what the program writes to the
+# screen too.
+proc raw(on) {
+    if on == st.raw { return none }
+    if on {
+        st.saved := terminal_settings(0)
+        if st.saved == none { return none }
+        alloc s := st.saved
+        alloc chars := s.chars[:]
+        chars[MIN] := 1
+        chars[TIME] := 0
+        # what cfmakeraw does
+        terminal_settings(0, {input: s.input & ~0x5EB, output: s.output & ~1, control: s.control & ~0x130 | 0x30, local: s.local & ~0x804B, chars: chars})
+    } else {
+        terminal_settings(0, st.saved)
+    }
+    st.raw := on
+    return none
+}
+
+# --- the settings of a terminal, as they travel (RFC 4254, 8) -----------------------------
+
+alloc TIME := 5         # where these are among the characters
+alloc MIN := 6
+
+# The number that SSH has for each character: 1 is the one at 0 (Ctrl-C).
+alloc CHARS := [[1, 0], [2, 1], [3, 2], [4, 3], [5, 4], [6, 11], [7, 16], [8, 8], [9, 9], [10, 10], [12, 12], [13, 14], [14, 15], [18, 13]]
+
+# And for each bit of input, output and local.
+alloc BITS := [
+    ["input", [[30, 4], [31, 8], [32, 16], [33, 32], [34, 64], [35, 128], [36, 256], [37, 512], [38, 1024], [39, 2048], [40, 4096], [41, 8192], [42, 16384]]],
+    ["local", [[50, 1], [51, 2], [52, 4], [53, 8], [54, 16], [55, 32], [56, 64], [57, 128], [58, 256], [59, 32768], [60, 512], [61, 2048], [62, 16384]]],
+    ["output", [[70, 1], [71, 2], [72, 4], [73, 8], [74, 16], [75, 32]]]
+]
+
+# The settings of the terminal in front of us, none for the usual ones.
+proc packed() {
+    alloc s := terminal_settings(0)
+    alloc o := wire.Out()
+    if s != none {
+        # 0 is "no such key" here and 255 is it there
+        for [n, at] in CHARS { o.byte(n).number(s.chars[at] == 0 ? 255 : s.chars[at]) }
+        for [word, bits] in BITS {
+            for [n, bit] in bits { o.byte(n).number(s[word] & bit != 0 ? 1 : 0) }
+        }
+    }
+    # both speeds, as some programs ask for them, and the end of the list
+    return o.byte(128).number(38400).byte(129).number(38400).byte(0).bytes()
+}
+
+# Gives the terminal `t` the settings that came.
+proc unpack(t, b) {
+    alloc s := terminal_settings(t)
+    if s == none { return none }
+    alloc said := {}
+    alloc at := 0
+    loop at + 5 <= length(b) and b[at] > 0 and b[at] < 160 {
+        said[f"{b[at]}"] := wire.number_at(b, at + 1)
+        at += 5
+    }
+    for [n, place] in CHARS {
+        if has_key(said, f"{n}") { s.chars[place] := said[f"{n}"] > 254 ? 0 : said[f"{n}"] }
+    }
+    for [word, bits] in BITS {
+        for [n, bit] in bits {
+            if has_key(said, f"{n}") { s[word] := said[f"{n}"] != 0 ? s[word] | bit : s[word] & ~bit }
+        }
+    }
+    try { terminal_settings(t, s) } except e { }
+    return none
+}
+
+# --- questions ----------------------------------------------------------------------------
+
+proc tell(text) {
+    alloc h := none
+    try { h := file_open("/dev/tty", "ab") } except e { return cmd.to_stderr(text) }
+    try { file_write(h, to_bytes(text)) } finally { file_close(h) }
+    return none
+}
+
+# A line that somebody types, or none when there is nobody. With `hidden` nobody
+# sees it.
+proc ask(question, hidden) {
+    alloc helper := env_get("SSH_ASKPASS")
+    alloc forced := env_get("SSH_ASKPASS_REQUIRE")
+    if helper != none and helper != "" and forced != "never" and (forced == "force" or not there()) { return _ask_helper(helper, question) }
+    if not there() { return none }
+    alloc h := file_open("/dev/tty", "rb")
+    alloc saved := hidden ? terminal_settings("/dev/tty") : none
+    alloc out := []
+    # Ctrl-C must not leave a terminal behind that shows nothing.
+    alloc told := []
+    alloc before := [signal_action(name, "count") for name in ["INT", "TERM", "HUP"]]
+    try {
+        # without echo, but for the end of the line
+        if saved != none { terminal_settings("/dev/tty", {local: saved.local & ~0x78 | 0x40}) }
+        tell(question)
+        loop true {
+            tcp_poll([h], [], -1)
+            told := signals_seen()
+            if length(told) > 0 { return none }
+            alloc b := tcp_read(h, 1)
+            if length(b) == 0 { return none }
+            if b[0] == 10 { break }
+            append(out, b[0])
+        }
+    } finally {
+        if saved != none { terminal_settings("/dev/tty", saved) }
+        file_close(h)
+        for i, name in ["INT", "TERM", "HUP"] { signal_action(name, before[i]) }
+        for name in told { if name in ["INT", "TERM", "HUP"] { process_signal(getpid(), name) } }
+    }
+    if length(out) > 0 and out[length(out) - 1] == 13 { list_pop(out) }
+    return bytes_to_string(to_bytes(out))
+}
+
+# Another program asks, for instance one with a window. What it writes is the
+# answer, and it ends with 0 when there is one.
+proc _ask_helper(helper, question) {
+    try {
+        alloc p := process_start([helper, question], {stdin: "null", stdout: "pipe"})
+        alloc parts := []
+        loop true {
+            alloc b := tcp_read(p.stdout, 4096)
+            if length(b) == 0 { break }
+            append(parts, b)
+        }
+        tcp_close(p.stdout)
+        if process_wait(p.process, -1) != 0 { return none }
+        alloc t := bytes_to_string(cmd.join(parts))
+        alloc end := str_find(t, "\n")
+        return end < 0 ? t : t[:end]
+    } except e { return none }
+}
