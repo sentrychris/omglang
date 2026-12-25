@@ -526,6 +526,24 @@ else
     assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
 fi
 
+# === The Clock ==============================================================
+section "OMG-OS: how fast the processor counts"
+
+# The kernel's own code for that, with made-up measurements.
+{
+    cat tests/raw/lib.omg
+    sed -n '/^# === Which Measurement Is Right/,/^# === Reading It/p' tools/os/kernel/timing.omg
+    cat tests/os/timing.omg
+} > "$OS_W/timing.omg"
+timing_out=$("$OMG_NATIVE" --build --raw "$OS_W/timing.omg" "$OS_W/timing" 2>&1)
+if [ "$(file_magic "$OS_W/timing")" != 7f454c46 ]; then
+    fail "tests/os/timing.omg builds" "$timing_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/timing.omg builds (not run here)"
+else
+    assert_eq "a measurement that is wrong does not count" "$(cat tests/os/timing.expected)" "$("$OS_W/timing" 2>&1)"
+fi
+
 # === FAT Disks ==============================================================
 section "OMG-OS: FAT disks and partitions"
 
