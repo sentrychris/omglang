@@ -377,7 +377,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`,
 `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
-`netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
+`netcfg.omg`, `firewall.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
 `handlers.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
@@ -455,7 +455,10 @@ does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours, groups),
 `frag.omg` (packets that arrive in pieces, of both kinds),
 `tcp.omg`, `tcp_loss.omg` (what is lost, and how fast to send), `dns.omg`,
-`dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP);
+`dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP),
+`firewall.omg` (the rules in `/etc/firewall`; `tools/lib/firewall.omg` reads
+the same file for programs, and `tests/os-net/lines.omg` holds both to the
+same meaning of a line);
 `syssock.omg`, `sockmsg.omg` and `sockopt.omg` give it to programs. An address is 16 bytes in memory, passed as
 a pointer, and an IPv4 address starts with `::ffff:` (`addr_v4`,
 `addr_set_v4`); only ARP, DHCP and the settings have IPv4 addresses as numbers.

@@ -106,8 +106,12 @@ ls /run/user/100 > /dev/null || echo "not what the login screen has"
 cat /dev/fb0 > /dev/null || echo "not the screen"
 kill 1 || echo "not the first program"
 service stop desktop > /dev/null || echo "no service"
+firewall allow tcp 80 || echo "not who may call this machine"
 rm -f /tmp/said-desktop || echo "not the files of others in /tmp"
 ' > /check/ada.out 2> /check/ada.err
+
+# Who may call this machine, before and after somebody else may
+{ firewall && firewall allow tcp 8080 from network && firewall; } > /check/firewall 2>&1
 
 # Two programs at once. The bar has a loudspeaker for them.
 until_said 'button "Volume" = 100 %'

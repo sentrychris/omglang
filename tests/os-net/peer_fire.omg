@@ -1,0 +1,382 @@
+;;;omg
+# The other end of the cable for a machine with a firewall. Prints "ok <check>" or
+# "FAIL <check>: <what happened>", and "done" at the end. On the machine runs ufire.omg,
+# which writes the rules and calls whom this program says. It starts with the rules in
+# FIRST below, which tests/os-net.sh has put into /etc/firewall.
+
+import "wire.omg" as w
+import "lines.omg" as lines
+
+alloc OS := 0xC0A8073C              # 192.168.7.60, as /etc/network says
+alloc ME := 0xC0A80701              # 192.168.7.1: the router
+alloc FRIEND := 0xC0A80763          # another machine on this cable
+alloc FAR := 0x08080404             # behind the router
+alloc OS6 := w.a6("2001:db8:7::60")
+alloc ROUTER6 := w.a6("fe80::1")
+alloc FRIEND6 := w.a6("2001:db8:7::99")
+alloc FAR6 := w.a6("2001:db8:ffff::8")
+alloc NONE := to_bytes([])
+alloc SHORT := 700                  # how long to wait for what must not come
+
+alloc FIRST := "# who may call\nin allow ping from network\n  in allow tcp 8000-8001 from network # both\nin ignore tcp 8002\nin ignore tcp 8005\nin allow udp 9000 from 192.168.7.1\nin allow udp 9009\nin allow udp 9000 from 2001:db8:7::/64\n\nout refuse tcp 25\nout refuse udp 26 to 192.168.7.0/24\nout ignore any to 2001:db8:ffff::8\nin refuse\n"
+
+if length(args) > 1 {
+    emit FIRST
+    exit(0)
+}
+
+alloc net := w.listen(20000)
+net.me.six := true
+net.me.answers_for := [ME, FRIEND, ROUTER6, FRIEND6]
+net.me.routers := [ROUTER6]
+net.me.os_mac := to_bytes([0x52, 0x54, 0, 0x12, 0x34, 0x56])
+alloc count := {seq: 0, port: 20000, mark: 0}
+
+proc check(name, good, detail) {
+    if good {
+        emit f"ok {name}"
+    } else {
+        emit f"FAIL {name}: {detail}"
+    }
+    return good
+}
+
+proc has(text, part) { return part in text }
+
+proc is6(a) { return type_of(a) == type_of(NONE) }
+
+proc send(src, dst, proto, data) {
+    if is6(src) {
+        return net.send_ip(w.ip6(src, dst, proto, 64, data))
+    }
+    return net.send_ip(w.ip(src, dst, proto, data))
+}
+
+proc home(src) {
+    if is6(src) {
+        return OS6
+    }
+    return OS
+}
+
+# === Asking the Machine =====================================================
+
+# Let the program on the machine do something: `letter`, and what belongs to it. Returns
+# what it answers. Always from the same port, so that it works too when the rules let
+# nobody in: these are answers to what the machine has sent.
+proc order(letter, bytes) {
+    count.mark := count.mark % 250 + 1
+    alloc mark := count.mark
+    alloc tries := 0
+    loop tries < 20 {
+        send(ME, OS, w.P_UDP, w.udp(ME, OS, 9999, 9009, string_bytes(letter) + to_bytes([mark]) + bytes))
+        alloc r := net.expect(proc(r) { return is_done(r, mark) }, w.LONG // 10)
+        if r != none {
+            return bytes_to_string(r.data[1:])
+        }
+        tries += 1
+    }
+    return "no answer"
+}
+
+proc is_done(r, mark) { return r.kind == "udp" and r.sport == 9009 and r.data[0] == mark }
+
+proc says(letter) { return order(letter, NONE) }
+
+proc place(a) {
+    if is6(a) {
+        return a
+    }
+    return bytes_repeat(0, 10) + to_bytes([255, 255]) + w.be32(a)
+}
+
+proc call(letter, port, a) { return order(letter, w.be16(port) + place(a)) }
+
+# Write the rules, and wait until they count: until /proc/net/firewall has `line`.
+proc rules(text, line) {
+    order("w", string_bytes(text))
+    return wait_for(line)
+}
+
+proc wait_for(line) {
+    alloc until := time_ms() + w.LONG
+    alloc seen := ""
+    loop time_ms() < until {
+        seen := says("p")
+        if has("\n" + seen, "\n" + line) {
+            return true
+        }
+        sleep_ms(100)
+    }
+    emit "FAIL new rules count: /proc/net/firewall has no line " + line + " but " + seen
+    return false
+}
+
+# === Calling the Machine ====================================================
+
+# What becomes of a call by TCP: "yes", "refused" or "nothing".
+proc tcp_call(src, port) {
+    count.port += 1
+    alloc mine := count.port
+    alloc dst := home(src)
+    send(src, dst, w.P_TCP, w.tcp(src, dst, mine, port, 5000, 0, 2, 1000, NONE, NONE))
+    alloc r := net.expect(proc(r) { return r.kind == "tcp" and r.dport == mine and r.dip == src }, wait_ms(port))
+    if r == none {
+        return "nothing"
+    }
+    if r.flags & 4 != 0 {
+        return "refused"
+    }
+    send(src, dst, w.P_TCP, w.tcp(src, dst, mine, port, 5001, r.seq + 1, 4, 0, NONE, NONE))
+    return "yes"
+}
+
+proc wait_ms(port) {
+    if port == 8002 or port == 8005 {
+        return SHORT
+    }
+    return w.LONG
+}
+
+proc udp_call(src, port) {
+    count.port += 1
+    alloc mine := count.port
+    alloc dst := home(src)
+    alloc tries := 0
+    # Complaints are limited in number.
+    loop tries < 5 {
+        send(src, dst, w.P_UDP, w.udp(src, dst, mine, port, w.pattern(20, 1)))
+        alloc r := net.expect(proc(r) {
+            return (r.kind == "udp" and r.dport == mine or r.kind == "icmp" and r.op == 3 and r.code == 3 or r.kind == "icmp6" and r.op == 1 and r.code == 4) and r.dip == src
+        }, SHORT)
+        if r != none {
+            if r.kind == "udp" {
+                return "yes"
+            }
+            return "refused"
+        }
+        tries += 1
+        if port == 9002 { break }
+    }
+    return "nothing"
+}
+
+# A packet of a protocol that does not exist: "refused" or "nothing".
+proc strange(src) {
+    send(src, home(src), 199, w.pattern(20, 1))
+    alloc r := net.expect(proc(r) {
+        return (r.kind == "icmp" and r.op == 3 or r.kind == "icmp6" and r.op == 4) and r.dip == src
+    }, SHORT)
+    if r == none {
+        return "nothing"
+    }
+    return "refused"
+}
+
+proc ping(src, ms) {
+    count.seq += 1
+    alloc seq := count.seq
+    if is6(src) {
+        send(src, OS6, w.P_ICMP6, w.icmp6(src, OS6, 128, 0, w.be16(77) + w.be16(seq)))
+    } else {
+        send(src, OS, w.P_ICMP, w.icmp(8, 0, 77, seq, NONE))
+    }
+    alloc r := net.expect(proc(r) {
+        return (r.kind == "icmp" and r.op == 0 and r.seq == seq or r.kind == "icmp6" and r.op == 129 and w.r16(r.data, 2) == seq) and r.dip == src
+    }, ms)
+    if r == none {
+        return "nothing"
+    }
+    return "yes"
+}
+
+proc want(name, got, wanted) { return check(name, got == wanted, f"{got} and not {wanted}") }
+
+# === The Checks =============================================================
+
+proc test_in() {
+    want("who is in this network may call", tcp_call(ME, 8000), "yes")
+    want("the last port of several too", tcp_call(FRIEND, 8001), "yes")
+    want("others may not", tcp_call(FAR, 8000), "refused")
+    want("a port without a rule of its own is refused", tcp_call(ME, 8003), "refused")
+    want("as one where nobody listens", tcp_call(ME, 8004), "refused")
+    want("and nothing is said about one that is ignored", tcp_call(ME, 8002), "nothing")
+    want("nor about a port where nobody listens", tcp_call(ME, 8005), "nothing")
+    want("the same with IPv6: who is in this network", tcp_call(FRIEND6, 8000), "yes")
+    want("others", tcp_call(FAR6, 8000), "refused")
+    want("ignored", tcp_call(FRIEND6, 8002), "nothing")
+    want("a ping from this network", ping(FRIEND, w.LONG), "yes")
+    want("and from elsewhere", ping(FAR, SHORT), "nothing")
+    want("a ping by IPv6", ping(FRIEND6, w.LONG), "yes")
+    want("and from elsewhere by IPv6", ping(FAR6, SHORT), "nothing")
+    want("datagrams from the one that may", udp_call(ME, 9000), "yes")
+    want("from another", udp_call(FRIEND, 9000), "refused")
+    want("to another port", udp_call(ME, 9001), "refused")
+    want("datagrams by IPv6", udp_call(FRIEND6, 9000), "yes")
+    want("and from elsewhere by IPv6", udp_call(FAR6, 9000), "refused")
+    return none
+}
+
+# Answer calls from the machine: with "nobody listens here".
+proc refuse_calls(ms) {
+    alloc until := time_ms() + ms
+    alloc n := 0
+    loop time_ms() < until {
+        alloc r := net.recv(50)
+        if r != none {
+            if r.kind == "tcp" and r.flags & 2 != 0 {
+                send(r.dip, r.sip, w.P_TCP, w.tcp(r.dip, r.sip, r.dport, r.sport, 0, r.seq + 1, 20, 0, NONE, NONE))
+                n += 1
+            }
+            if is_done(r, count.mark) {
+                return {calls: n, says: bytes_to_string(r.data[1:])}
+            }
+        }
+    }
+    return {calls: n, says: "no answer"}
+}
+
+# The machine calls by TCP: how many packets came, and what the program was told.
+proc tcp_out(port, a) {
+    count.mark := count.mark % 250 + 1
+    send(ME, OS, w.P_UDP, w.udp(ME, OS, 9999, 9009, string_bytes("t") + to_bytes([count.mark]) + w.be16(port) + place(a)))
+    return refuse_calls(w.LONG)
+}
+
+proc test_out() {
+    alloc r := tcp_out(25, ME)
+    check("a call that a rule forbids fails", r.says == "-1" and r.calls == 0, f"{r}")
+    r := tcp_out(24, ME)
+    check("another port is reached", r.says == "-111" and r.calls == 1, f"{r}")
+    r := tcp_out(24, FAR6)
+    check("nobody is called at a forbidden address", r.says == "-1" and r.calls == 0, f"{r}")
+    want("nor is a ping sent there", call("e", 0, FAR6), "-1")
+    want("but to others", call("e", 0, FRIEND6), "8")
+    want("datagrams that a rule forbids", call("u", 26, FRIEND), "-1")
+    want("and from a connected socket", call("s", 26, FRIEND), "-1")
+    count.mark := count.mark % 250 + 1
+    send(ME, OS, w.P_UDP, w.udp(ME, OS, 9999, 9009, string_bytes("u") + to_bytes([count.mark]) + w.be16(26) + place(FAR)))
+    r := net.expect(proc(r) { return r.kind == "udp" and r.dport == 26 }, w.LONG)
+    check("but to elsewhere they go", r != none and r.dip == FAR and bytes_to_string(r.data) == "hello", "none came")
+    return none
+}
+
+proc give(src, sport) {
+    send(src, home(src), w.P_UDP, w.udp(src, home(src), sport, 9100, string_bytes(f"from {sport}")))
+    return says("g")
+}
+
+proc test_answers() {
+    want("nobody may send to a port of a program", give(FRIEND, 5000), "nothing")
+    call("u", 5000, FRIEND)
+    want("but the answer to a datagram arrives", give(FRIEND, 5000), "from 5000")
+    want("and another one", give(FRIEND, 5000), "from 5000")
+    want("not from another port", give(FRIEND, 5001), "nothing")
+    want("not from another machine", give(ME, 5000), "nothing")
+    call("u", 5000, FAR6)
+    want("by IPv6 not where nothing could be sent", give(FAR6, 5000), "nothing")
+    call("u", 5000, FRIEND6)
+    want("but else", give(FRIEND6, 5000), "from 5000")
+    return none
+}
+
+# The machine calls itself: that has nothing to do with the rules.
+proc test_itself() {
+    want("the machine can call itself", call("t", 8003, 0x7F000001), "0")
+    want("at its address too", call("t", 8003, OS), "0")
+    want("and by IPv6", call("t", 8003, OS6), "0")
+    want("also where calls to others are forbidden", call("t", 25, 0x7F000001), "-111")
+    return none
+}
+
+proc test_change() {
+    # A connection that exists when the rules change.
+    send(ME, OS, w.P_TCP, w.tcp(ME, OS, 33333, 8000, 7000, 0, 2, 1000, NONE, NONE))
+    alloc s := net.expect(proc(r) { return r.kind == "tcp" and r.dport == 33333 }, w.LONG)
+    if s == none {
+        return check("a connection before the change", false, "no answer")
+    }
+    send(ME, OS, w.P_TCP, w.tcp(ME, OS, 33333, 8000, 7001, s.seq + 1, 16, 1000, NONE, NONE))
+    if not rules("in allow udp 9009\nin refuse tcp 8000-8001\nin allow tcp 8003 from 192.168.7.99/32\nin ignore\n", "rule 0 in ignore\n") {
+        return none
+    }
+    want("new rules count without a restart", tcp_call(ME, 8000), "refused")
+    want("for others", tcp_call(FRIEND, 8003), "yes")
+    want("and what is ignored", ping(ME, SHORT), "nothing")
+    want("also a datagram for nobody", udp_call(ME, 9002), "nothing")
+    want("and by IPv6", udp_call(FRIEND6, 9002), "nothing")
+    want("and a protocol that nobody knows", strange(ME), "nothing")
+    want("in either kind", strange(FRIEND6), "nothing")
+    send(ME, OS, w.P_TCP, w.tcp(ME, OS, 33333, 8000, 7001, s.seq + 1, 24, 1000, NONE, string_bytes("more")))
+    alloc r := net.expect(proc(r) { return r.kind == "tcp" and r.dport == 33333 and r.ack == 7005 }, w.LONG)
+    check("a connection that existed goes on", r != none, "no answer")
+
+    alloc says_now := says("p")
+    check("the machine says which rules counted", has(says_now, "rule 1 in refuse tcp 8000-8001\nrule 1 in allow tcp 8003 from 192.168.7.99\n"), says_now)
+    check("and who was turned away", has(says_now, " in tcp 8000 192.168.7.1\n"), says_now)
+
+    if rules("in allow udp 9009\nin allow tcp 8000 form network\nin refuse\n", "error line 2\n") {
+        want("a line that makes no sense changes nothing", tcp_call(FRIEND, 8003), "yes")
+        want("not even the lines before it", tcp_call(ME, 8000), "refused")
+    }
+    order("v", string_bytes("in refuse tcp 8003\n"))
+    says("r")
+    if wait_for("rule 0 in refuse tcp 8003\n") {
+        alloc seen := says("p")
+        check("without the file those of the system count", has(seen, "state on\nfile /usr/lib/firewall\nrule "), seen)
+        want("and no others", tcp_call(FAR, 8000), "yes")
+    }
+    says("m")
+    if wait_for("error it cannot be read\n") {
+        want("a file that cannot be read changes nothing", tcp_call(ME, 8003), "refused")
+    }
+    says("r")
+    says("q")
+    if wait_for("state off\n") {
+        want("a protocol that nobody knows is refused", strange(ME), "refused")
+        want("without any file everybody may call", tcp_call(FAR, 8003), "yes")
+        want("and ping", ping(FAR6, w.LONG), "yes")
+    }
+    if rules("everybody out\n", "state closed\n") {
+        want("a first file that makes no sense lets nobody in", tcp_call(ME, 8000), "refused")
+        want("not by IPv6 either", tcp_call(FRIEND6, 8000), "refused")
+        alloc r := tcp_out(25, ME)
+        check("but the machine can call others", r.says == "-111" and r.calls == 1, f"{r}")
+    }
+    return none
+}
+
+proc test_lines() {
+    alloc text := ""
+    alloc all := ""
+    for l in lines.GOOD {
+        text := text + l[0] + "\n#in\n\n"
+        all := all + "rule 0 " + l[1] + "\n"
+    }
+    if rules(text, "rule 0 out allow udp 53 to fe80::1\n") {
+        alloc seen := says("p")
+        check("each line means what it says", has(seen, "state on\nfile /etc/firewall\n" + all), seen)
+    }
+    # Each on another line, so that it is seen when the machine has read it.
+    alloc before := "\n"
+    alloc line := 2
+    alloc fine := true
+    for l in lines.BAD {
+        fine := rules(before + l, f"error line {line}\n") and fine
+        before := before + "\n"
+        line += 1
+    }
+    check("and what makes no sense is an error", fine, "see above")
+    return none
+}
+
+alloc ready := says("p")
+if check("the rules in /etc/firewall count from the start", has(ready, "state on\nfile /etc/firewall\nrule ") and has(ready, " in allow tcp 8000-8001 from network\n"), ready) {
+    test_in()
+    test_out()
+    test_answers()
+    test_itself()
+    test_change()
+    test_lines()
+}
+emit "done"

@@ -4,7 +4,8 @@
 # Each file tests/unix/NAME.sh is a script that uses them, and NAME.expected
 # is what it printed with the commands of a GNU system (coreutils 9.4, grep
 # 3.11). It runs here with ours, in a directory of its own. What goes to
-# stderr is not compared: the words are different on purpose.
+# stderr is not compared: the words are different on purpose. firewall is our
+# own; what it has to say was written by hand.
 #
 #   tests/unix.sh --system NAME...
 #
@@ -89,6 +90,8 @@ assert_eq "rm refuses to remove everything, or the place where you are" "asked" 
 
 "$OMG_NATIVE" tests/unix/when.omg "${UX_DATES[@]}" > "$UX/when.out" 2>&1
 assert_eq "dates, in five time zones, as date -d reads them" "" "$(diff tests/unix/when.expected "$UX/when.out" | head -n 20)"
+
+assert_eq "firewall reads a line as the kernel does" "asked" "$("$OMG_NATIVE" tests/unix/rules.omg 2>&1)"
 
 for script in tests/unix/*.sh; do
     name=$(basename "$script" .sh)

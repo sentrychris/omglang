@@ -92,7 +92,7 @@ osn_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSN_W/build_os" 2>&1 \
     && cp -r tools/os/kernel "$OSN_W/kernel" \
     && "$OSN_W/build_os" "$OSN_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osn_build"
-for osn_peer_name in peer_ip peer_ip6 peer_frag peer_tcp peer_addr; do
+for osn_peer_name in peer_ip peer_ip6 peer_frag peer_tcp peer_addr peer_fire; do
     osn_build=$("$OMG_NATIVE" --build "tests/os-net/$osn_peer_name.omg" "$OSN_W/$osn_peer_name" 2>&1)
     assert_contains "the test network $osn_peer_name builds" "built:" "$osn_build"
 done
@@ -170,7 +170,7 @@ for osn_p in usys udns; do
     osn_build=$("$OMG_NATIVE" --build --raw "tests/os-net/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p, which makes its own system calls" "built:" "$osn_build"
 done
-for osn_p in umsg uicmp urights upackets unet uroute ulong; do
+for osn_p in umsg uicmp urights upackets unet uroute ulong ufire; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/os-net/$osn_p.omg"; } > "$OSN_W/$osn_p.omg"
     osn_build=$("$OMG_NATIVE" --build --raw "$OSN_W/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
     assert_contains "and $osn_p too" "built:" "$osn_build"
@@ -196,7 +196,10 @@ if command -v openssl >/dev/null 2>&1; then
         eval "osn_https_$osn_p=$osn_https_port"
     done
 fi
-osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
+osn_build=$("$OMG_NATIVE" --build tools/unix/firewall.omg "$OSN_W/firewall-command" 2>&1)
+assert_contains "the command firewall builds" "built:" "$osn_build"
+osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/firewall-command=bin/firewall" --add tools/desktop/usr/lib/firewall=usr/lib/firewall \
+    --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
     --add "$OSN_W/usys=bin/usys" --add "$OSN_W/umsg=bin/umsg" --add "$OSN_W/uicmp=bin/uicmp" --add "$OSN_W/urights=bin/urights" --add "$OSN_W/upackets=bin/upackets" --add "$OSN_W/unet=bin/unet" --add "$OSN_W/uroute=bin/uroute" --add "$OSN_W/ulong=bin/ulong" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
     --add "$OSN_W/network=etc/network" \
     --add "$OSN_W/www/page.txt=www/page.txt" --add "$OSN_W/www/big.bin=www/big.bin" "$OSN_W/programs-disk" 2>&1)
@@ -251,6 +254,36 @@ osn_address() {
     wait "$qemu"
 }
 osn_address &
+osn_jobs="$osn_jobs $!"
+
+# osn_fire: a machine with a firewall. The program ufire on it does what peer_fire says.
+"$OSN_W/peer_fire" rules > "$OSN_W/firewall"
+osn_build=$("$OSN_W/build_os" --add "$OSN_W/ufire=bin/ufire" --add "$OSN_W/fixed=etc/network" \
+    --add "$OSN_W/firewall=etc/firewall" "$OSN_W/fire-disk" 2>&1)
+assert_contains "and one with rules in /etc/firewall" "OMG-OS Image Build Complete" "$osn_build"
+osn_fire() {
+    local run="$OSN_W/peer_fire-e1000" port peer qemu
+    trap '' PIPE
+    timeout $((OSN_TIMEOUT * 4)) "$OSN_W/peer_fire" > "$run.out" 2>&1 &
+    peer=$!
+    osn_wait "$run.out" '^port '
+    port=$(sed -n 's/^port //p' "$run.out" | tr -d '\r')
+    mkfifo "$run.mon"
+    "$OSN_QEMU" -m 128M -display none -snapshot -drive "format=raw,file=$OSN_W/fire-disk.img" \
+        -serial "file:$run.log" -monitor stdio \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+        -netdev "socket,id=n0,connect=127.0.0.1:$port" -device e1000,netdev=n0 \
+        < "$run.mon" > "$run.qemu" 2>&1 &
+    qemu=$!
+    exec 8> "$run.mon"
+    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_type "ufire"
+    wait "$peer"
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$qemu"
+}
+osn_fire &
 osn_jobs="$osn_jobs $!"
 
 # osn_programs: the machine that runs them. Leaves its log in programs.log, and
@@ -314,8 +347,19 @@ osn_programs() {
         osn_type "^"
         osn_times $n "$log" '^\[TERM\] usock .* ended, exit code 130'
     done
+    # The rules of a new system let nobody in, until somebody changes them.
     osn_type "http_server /www 8080 --quiet --host 0.0.0.0"
     osn_wait "$log" '^\[TERM\] serving files'
+    sleep 0.5
+    timeout 20 "$OSN_W/usock" get 127.0.0.1 "$port" /page.txt > "$host.refused" 2>&1
+    osn_type "^"
+    osn_wait "$log" '^\[TERM\] stopped$'
+    osn_type "firewall allow tcp 8080 from 10.0.2.0/24"
+    osn_wait "$log" '^\[NET\] firewall: 3 rules'
+    osn_type "firewall"
+    osn_wait "$log" '^\[TERM\] Turned away:'
+    osn_type "http_server /www 8080 --quiet --host 0.0.0.0"
+    osn_times 2 "$log" '^\[TERM\] serving files'
     sleep 0.5
     {
         timeout 20 "$OSN_W/usock" get 127.0.0.1 "$port" /page.txt
@@ -324,10 +368,10 @@ osn_programs() {
         timeout 20 "$OSN_W/usock" many 127.0.0.1 "$port" /page.txt 4
     } > "$host" 2>&1
     osn_type "^"
-    osn_wait "$log" '^\[TERM\] stopped$'
+    osn_times 2 "$log" '^\[TERM\] stopped$'
     # Without --host it is for this machine only.
     osn_type "http_server /www 8080 --quiet &"
-    osn_times 2 "$log" '^\[TERM\] serving files'
+    osn_times 3 "$log" '^\[TERM\] serving files'
     sleep 0.5
     timeout 20 "$OSN_W/usock" get 127.0.0.1 "$port" /page.txt > "$host.closed" 2>&1
     for w in 1 2 3 4; do
@@ -439,7 +483,15 @@ assert_eq "OMG's web server serves pages from OMG-OS" \
 $("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /big.bin)
 $("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /missing)
 4 of 4 $osn_page" "$(cat "$OSN_W/programs.host")"
-assert_eq "and stops by itself when Ctrl+C is pressed" "1" "$(osn_said 'stopped')"
+assert_eq "and stops by itself when Ctrl+C is pressed" "2" "$(osn_said 'stopped')"
+assert_eq "the rules of a new system let nobody call it" "0" "$(grep -c '^got status 200' "$OSN_W/programs.host.refused")"
+assert_eq "firewall says who may call, and who was turned away" "  1  in allow tcp 8080 from 10.0.2.0/24
+  2  in allow ping from network
+  3  in refuse                           once
+What no rule is about is allowed.
+Turned away:
+  tcp 8080 from 10.0.2.2, once, N s ago" \
+    "$(tr -d '\r' < "$OSN_LOG" | sed -n '/\$ firewall$/,/ ago$/s/^\[TERM\] //p' | sed '1d;/^$/d;s/, [0-9]* s ago/, N s ago/')"
 assert_eq "without --host it does not answer other computers" "0" "$(grep -c '^got status 200' "$OSN_W/programs.host.closed")"
 assert_eq "connections that programs leave open are closed" "4" "$(osn_said 'leaving 25 open')"
 assert_eq "it serves fifty at once" "50 of 50 $osn_page" \
@@ -497,6 +549,9 @@ address 192.168.7.60/24
 address6 2001:db8:7::61/64
 address6 fe80::5054:ff:fe12:3456/64
 gateway6 fe80::3" "$(osn_status 2)"
+
+section "OMG-OS: a firewall, and who gets past it"
+osn_report peer_fire e1000
 
 section "OMG-OS: TCP against a clumsy and a hostile machine"
 osn_report peer_tcp e1000e

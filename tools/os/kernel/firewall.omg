@@ -1,0 +1,640 @@
+# tools/os/kernel/firewall.omg
+#
+# Who may call this machine, and whom it may call (raw-mode x86-64). The file /etc/firewall
+# says so, or /usr/lib/firewall as long as this machine has none of its own. A rule to a
+# line, and # starts a comment:
+#
+#     in allow ping
+#     in allow tcp 22 from 192.168.1.0/24
+#     in allow tcp 8000-8010 from network
+#     out refuse tcp 25
+#     in refuse
+#
+# The first rule that fits counts, and what none fits is allowed. "in" is about calls from
+# other machines, "out" about calls to them. "refuse" answers as if nobody were there,
+# "ignore" does not answer at all. "network" are the machines that are reached without a
+# router. Without either file everything is allowed.
+#
+# Only the beginning is looked at. What belongs to a connection that exists is let through,
+# and so are answers to datagrams, in both directions, for two minutes.
+# Programs on this machine can always call each other. What the kernel itself needs for the
+# network is not concerned either: DHCP, DNS and finding neighbours.
+#
+# When a line makes no sense, the rules from before go on. If there are none yet, nobody can
+# call from outside: whoever writes such a file wants to be careful.
+
+alloc FW_MAX            := 16384           # longest file
+alloc FW_RULES          := 256
+alloc FW_DISK_TICKS     := 3000            # how long to wait for a disk after the start
+
+alloc FW_ALLOW          := 0
+alloc FW_REFUSE         := 1
+alloc FW_IGNORE         := 2
+
+# A rule.
+alloc RU_OUT            := 0               # 1: about calls from here
+alloc RU_DO             := 8               # FW_ALLOW and so on
+alloc RU_PROTO          := 16              # IP_TCP, IP_UDP, IP_ICMP (ping), 0: any
+alloc RU_LOW            := 24              # ports, 0 to 65535 when it names none
+alloc RU_HIGH           := 32
+alloc RU_WHERE          := 40              # FP_*
+alloc RU_BITS           := 48              # of RU_ADDR have to be the same
+alloc RU_ADDR           := 56
+alloc RU_HITS           := 72              # how often it was the one that counted; the last one
+alloc RU_SIZE           := 80
+
+alloc FP_ANY            := 0
+alloc FP_NETWORK        := 1
+alloc FP_ADDR           := 2
+
+alloc fw_rules          := 0
+alloc fw_count          := 0
+alloc fw_outs           := 0               # how many of them are about calls from here
+alloc fw_state          := 2               # 0: no file, 1: the rules count, 2: nobody may call
+alloc fw_bad            := 0               # the line that makes no sense, -1: it cannot be read, or 0
+alloc fw_text           := 0               # the file as it was read last
+alloc fw_new            := 0
+alloc fw_word           := 0
+alloc fw_own            := 0               # 1: it is /etc/firewall
+alloc fw_vol            := 0               # which state of the disk that was
+alloc fw_serial         := -1
+
+# Datagrams went from a port of ours to there or came from there, a short while ago.
+alloc FF_ADDR           := 0
+alloc FF_PORTS          := 16              # ours in the upper half
+alloc FF_WHEN           := 24              # tick, 0: empty
+alloc FF_SIZE           := 32
+alloc FW_FLOWS          := 512             # in rows of eight
+alloc FW_FLOW_TICKS     := 12000
+alloc fw_flows          := 0
+alloc fw_all            := 0               # an address with which everybody is called
+
+# Who was turned away last.
+alloc FL_PROTO          := 0
+alloc FL_PORT           := 8
+alloc FL_COUNT          := 16
+alloc FL_WHEN           := 24
+alloc FL_OUT            := 32
+alloc FL_ADDR           := 40
+alloc FL_SIZE           := 56
+alloc FW_LAST           := 8
+alloc fw_last           := 0
+
+# === Reading the File =======================================================
+
+# A number at p up to `max`, and where it ends in fw_end. -1 when there is none.
+alloc fw_end            := 0
+proc fw_number(p, max) {
+    alloc n := 0
+    alloc from := p
+    loop __peek8(p) >= 48 and __peek8(p) <= 57 and n <= max {
+        n := n * 10 + __peek8(p) - 48
+        p += 1
+    }
+    fw_end := p
+    if p == from or n > max {
+        return -1
+    }
+    return n
+}
+
+# "22" or "8000-8010". Returns whether it was that.
+proc fw_ports(word, rule) {
+    alloc low := fw_number(word, 65535)
+    alloc high := low
+    if low > 0 and __peek8(fw_end) == 45 { high := fw_number(fw_end + 1, 65535) }
+    __poke64(rule + RU_LOW, low)
+    __poke64(rule + RU_HIGH, high)
+    return low > 0 and high >= low and __peek8(fw_end) == 0
+}
+
+# "10.0.0.5", "10.0.0.0/8", the same for IPv6, or "network".
+proc fw_place(word, rule) {
+    if cstr_eq_omg(word, "network") != 0 {
+        __poke64(rule + RU_WHERE, FP_NETWORK)
+        return 1
+    }
+    alloc at := word
+    loop __peek8(at) != 0 and __peek8(at) != 47 {
+        at += 1
+    }
+    alloc slash := __peek8(at)
+    __poke8(at, 0)
+    if parse_addr(word, rule + RU_ADDR) == 0 {
+        return 0
+    }
+    alloc before := addr_is_v4(rule + RU_ADDR) * 96
+    alloc bits := 128 - before
+    if slash != 0 {
+        bits := fw_number(at + 1, bits)
+        if bits < 0 or __peek8(fw_end) != 0 {
+            return 0
+        }
+    }
+    __poke64(rule + RU_WHERE, FP_ADDR)
+    __poke64(rule + RU_BITS, before + bits)
+    return 1
+}
+
+# One line at p, into `rule`. Returns 1, 0 when there is nothing on it, -1 when it makes no
+# sense.
+proc fw_line(p, rule, word) {
+    __memset(rule, 0, RU_SIZE)
+    __poke64(rule + RU_HIGH, 65535)
+    p := cfg_word(p, word, CFG_WORD)
+    if __peek8(word) == 0 {
+        return 0
+    }
+    __poke64(rule + RU_OUT, cstr_eq_omg(word, "out") != 0)
+    if cstr_eq_omg(word, "in") == 0 and cstr_eq_omg(word, "out") == 0 {
+        return -1
+    }
+    p := cfg_word(p, word, CFG_WORD)
+    if cstr_eq_omg(word, "refuse") != 0 {
+        __poke64(rule + RU_DO, FW_REFUSE)
+    } elif cstr_eq_omg(word, "ignore") != 0 {
+        __poke64(rule + RU_DO, FW_IGNORE)
+    } elif cstr_eq_omg(word, "allow") == 0 {
+        return -1
+    }
+    p := cfg_word(p, word, CFG_WORD)
+    alloc proto := 0
+    if cstr_eq_omg(word, "tcp") != 0 { proto := IP_TCP }
+    if cstr_eq_omg(word, "udp") != 0 { proto := IP_UDP }
+    if cstr_eq_omg(word, "ping") != 0 { proto := IP_ICMP }
+    __poke64(rule + RU_PROTO, proto)
+    if proto != 0 or cstr_eq_omg(word, "any") != 0 {
+        p := cfg_word(p, word, CFG_WORD)
+    }
+    if (proto == IP_TCP or proto == IP_UDP) and __peek8(word) >= 48 and __peek8(word) <= 57 {
+        if fw_ports(word, rule) == 0 {
+            return -1
+        }
+        p := cfg_word(p, word, CFG_WORD)
+    }
+    if __peek8(word) == 0 {
+        return 1
+    }
+    # Somebody calls from there, or we call to there.
+    alloc side := cstr_eq_omg(word, "from") != 0
+    if __peek64(rule + RU_OUT) != 0 { side := cstr_eq_omg(word, "to") != 0 }
+    if side == 0 {
+        return -1
+    }
+    p := cfg_word(p, word, CFG_WORD)
+    if fw_place(word, rule) == 0 {
+        return -1
+    }
+    cfg_word(p, word, CFG_WORD)
+    if __peek8(word) != 0 {
+        return -1
+    }
+    return 1
+}
+
+# A whole file, NUL-terminated, into `rules`. Returns how many there are, or
+# 0 - the number of the first line that makes no sense.
+proc fw_parse(text, rules) {
+    alloc n := 0
+    alloc line := 1
+    alloc p := text
+    loop __peek8(p) != 0 {
+        alloc r := -1
+        if n < FW_RULES { r := fw_line(p, rules + n * RU_SIZE, fw_word) }
+        if r < 0 {
+            n := 0 - line
+            break
+        }
+        n += r
+        loop __peek8(p) != 0 and __peek8(p) != 10 {
+            p += 1
+        }
+        if __peek8(p) == 10 { p += 1 }
+        line += 1
+    }
+    return n
+}
+
+# Look whether the file says something new. Costs next to nothing as long as nobody writes
+# to the disk.
+proc fw_look() {
+    alloc flags := hal_irq_save()
+    alloc vol := fs_vol
+    alloc serial := 0
+    if vol != 0 { serial := __peek64(vol + V_SERIAL) }
+    hal_irq_restore(flags)
+    if fw_text == 0 or (vol == fw_vol and serial == fw_serial) or (vol == 0 and pit_ticks < FW_DISK_TICKS) {
+        return 0
+    }
+    alloc first := fw_serial == -1
+    fw_vol := vol
+    fw_serial := serial
+    alloc n := -1
+    alloc own := 1
+    if vol != 0 { n := fs_read(FS_ROOT, omg_cstr("/etc/firewall"), fw_new, FW_MAX) }
+    if vol != 0 and n < 0 {
+        own := n != 0 - ENOENT
+        if own == 0 { n := fs_read(FS_ROOT, omg_cstr("/usr/lib/firewall"), fw_new, FW_MAX) }
+    }
+    alloc is_file := vol != 0 and n != 0 - ENOENT
+    __poke8(fw_new + max2(min2(n, FW_MAX - 1), 0), 0)
+    alloc same := first == 0 and own == fw_own and is_file == (fw_state != 0) and n >= 0 and fw_bad != -1 and cstr_eq(fw_new, fw_text) != 0
+    fw_own := own
+    if same != 0 {
+        return 0
+    }
+    alloc was := fw_text
+    fw_text := fw_new
+    fw_new := was
+    alloc count := 0
+    alloc rules := 0
+    alloc bad := 0
+    if is_file != 0 {
+        rules := kcalloc(FW_RULES * RU_SIZE)
+        bad := -1
+        # Half of a line could mean anything.
+        if rules != 0 and n >= 0 and n < FW_MAX {
+            count := fw_parse(fw_text, rules)
+            bad := max2(0 - count, 0)
+        }
+    }
+    if bad != 0 {
+        kfree(rules)
+        fw_bad := bad
+        if fw_state == 0 { fw_state := 2 }
+    } else {
+        net_acquire()
+        fw_carry(rules, count)
+        was := fw_rules
+        fw_rules := rules
+        fw_count := count
+        fw_outs := 0
+        loop count > 0 {
+            count -= 1
+            fw_outs += __peek64(rules + count * RU_SIZE + RU_OUT)
+        }
+        fw_state := is_file
+        fw_bad := 0
+        net_release()
+        kfree(was)
+    }
+    return fw_say()
+}
+
+# Rules that are the same as before keep their count.
+proc fw_carry(rules, count) {
+    alloc r := rules
+    loop r < rules + count * RU_SIZE {
+        alloc old := fw_rules
+        loop old < fw_rules + fw_count * RU_SIZE {
+            if __memcmp(old, r, RU_HITS) == 0 {
+                __poke64(r + RU_HITS, __peek64(old + RU_HITS))
+                break
+            }
+            old += RU_SIZE
+        }
+        r += RU_SIZE
+    }
+    return 0
+}
+
+proc fw_file() {
+    if fw_own != 0 {
+        return "/etc/firewall"
+    }
+    return "/usr/lib/firewall"
+}
+
+proc fw_say() {
+    alloc text := kcalloc(NET_SAY_MAX)
+    if text == 0 {
+        return 0
+    }
+    if fw_bad != 0 {
+        status_line(text, fw_file())
+        if fw_bad > 0 {
+            cstr_cat_omg(text, ": line ", NET_SAY_MAX)
+            fmt_dec(text + cstr_len(text), fw_bad)
+            cstr_cat_omg(text, " makes no sense, so ", NET_SAY_MAX)
+        } else {
+            cstr_cat_omg(text, " cannot be read, so ", NET_SAY_MAX)
+        }
+        if fw_state == 2 {
+            cstr_cat_omg(text, "nobody can call this machine", NET_SAY_MAX)
+        } else {
+            cstr_cat_omg(text, "the rules from before go on", NET_SAY_MAX)
+        }
+    } elif fw_state != 0 {
+        fmt_dec(status_line(text, "firewall: "), fw_count)
+        cstr_cat_omg(text, " rules", NET_SAY_MAX)
+    } else {
+        kfree(text)
+        return 0
+    }
+    return net_say(text)
+}
+
+# The task that does this. It is there before the machine has an address.
+proc daemon_firewall() {
+    loop 1 {
+        fw_look()
+        sched_sleep(100)
+    }
+    return 0
+}
+
+# === Deciding ===============================================================
+
+# Whether the machine at `a` is reached without a router.
+proc fw_is_near(a) {
+    if addr_is_v4(a) {
+        return net_is_local(addr_v4(a))
+    }
+    return ip6_is_link_local(a) != 0 or p6_has(a) != 0
+}
+
+# What the rules say about a call. `addr` is the other machine, and `port` the port that is
+# called, here or there.
+proc fw_decide(out, proto, addr, port) {
+    if fw_state == 2 {
+        return (out == 0) * FW_REFUSE
+    }
+    alloc i := 0
+    loop i < fw_count {
+        alloc r := fw_rules + i * RU_SIZE
+        alloc fits := __peek64(r + RU_OUT) == out
+        if __peek64(r + RU_PROTO) != 0 and __peek64(r + RU_PROTO) != proto { fits := 0 }
+        if port < __peek64(r + RU_LOW) or port > __peek64(r + RU_HIGH) { fits := 0 }
+        if fits != 0 and __peek64(r + RU_WHERE) == FP_NETWORK { fits := fw_is_near(addr) }
+        if fits != 0 and __peek64(r + RU_WHERE) == FP_ADDR {
+            fits := addr_is_v4(addr) == addr_is_v4(r + RU_ADDR) and ip6_common(addr, r + RU_ADDR) >= __peek64(r + RU_BITS)
+        }
+        if fits != 0 {
+            __poke64(r + RU_HITS, __peek64(r + RU_HITS) + 1)
+            return __peek64(r + RU_DO)
+        }
+        i += 1
+    }
+    return FW_ALLOW
+}
+
+# Remember whom a rule has turned away, for people who wonder why something does not work.
+proc fw_turned(out, proto, addr, port) {
+    alloc oldest := fw_last
+    alloc i := 0
+    loop i < FW_LAST {
+        alloc e := fw_last + i * FL_SIZE
+        if __peek64(e + FL_COUNT) != 0 and __peek64(e + FL_PROTO) == proto and __peek64(e + FL_PORT) == port {
+            if __peek64(e + FL_OUT) == out and addr_same(e + FL_ADDR, addr) {
+                oldest := e
+                break
+            }
+        }
+        if __peek64(e + FL_WHEN) < __peek64(oldest + FL_WHEN) { oldest := e }
+        i += 1
+    }
+    if i == FW_LAST {
+        __poke64(oldest + FL_PROTO, proto)
+        __poke64(oldest + FL_PORT, port)
+        __poke64(oldest + FL_COUNT, 0)
+        __poke64(oldest + FL_OUT, out)
+        addr_copy(oldest + FL_ADDR, addr)
+    }
+    __poke64(oldest + FL_COUNT, __peek64(oldest + FL_COUNT) + 1)
+    __poke64(oldest + FL_WHEN, pit_ticks)
+    return 0
+}
+
+# Somebody calls. What programs on this machine say to each other does not come from the
+# card, whatever address a packet from there claims to be from. All of this is under the lock.
+proc fw_in(proto, src, port) {
+    if fw_state == 0 or lo_now != 0 {
+        return FW_ALLOW
+    }
+    alloc r := fw_decide(0, proto, src, port)
+    if r != FW_ALLOW { fw_turned(0, proto, src, port) }
+    return r
+}
+
+# Somebody calls where nobody is. That is refused anyway, but not when the rules want
+# silence: a port that says nothing among others that refuse would give itself away.
+proc fw_silent(proto, src, port) {
+    return fw_state == 1 and lo_now == 0 and fw_decide(0, proto, src, port) == FW_IGNORE
+}
+
+# We call: 0, or an error.
+proc fw_out(proto, dst, port) {
+    if fw_state != 1 or addr_is_ours(dst) {
+        return 0
+    }
+    if fw_decide(1, proto, dst, port) == FW_ALLOW {
+        return 0
+    }
+    fw_turned(1, proto, dst, port)
+    return NET_EPERM
+}
+
+# Whether datagrams have gone between these two places lately. If so they may go on.
+proc fw_knows(addr, ports) {
+    if fw_flows == 0 {
+        return 0
+    }
+    alloc e := fw_flow(addr, ports, 0)
+    if e == 0 {
+        return 0
+    }
+    if pit_ticks - __peek64(e + FF_WHEN) >= FW_FLOW_TICKS {
+        return 0
+    }
+    __poke64(e + FF_WHEN, pit_ticks + 1)
+    return 1
+}
+
+proc fw_flow_new(addr, ports) {
+    if fw_flows != 0 { __poke64(fw_flow(addr, ports, 1) + FF_WHEN, pit_ticks + 1) }
+    return 0
+}
+
+# The entry for datagrams between these two places, or 0. With `add` there will be one.
+proc fw_flow(addr, ports, add) {
+    alloc mix := __peek64(addr) ^ __peek64(addr + 8) ^ ports
+    mix := ((mix ^ __lsr(mix, 32)) & 0xFFFFFFFF) * 0x9E3779B1
+    alloc e := fw_flows + (__lsr(mix, 20) & (FW_FLOWS // 8 - 1)) * 8 * FF_SIZE
+    alloc oldest := e
+    alloc i := 0
+    loop i < 8 {
+        if __peek64(e + FF_PORTS) == ports and __peek64(e + FF_WHEN) != 0 and addr_same(e, addr) {
+            return e
+        }
+        if __peek64(e + FF_WHEN) < __peek64(oldest + FF_WHEN) { oldest := e }
+        e += FF_SIZE
+        i += 1
+    }
+    if add == 0 {
+        return 0
+    }
+    addr_copy(oldest, addr)
+    __poke64(oldest + FF_PORTS, ports)
+    return oldest
+}
+
+# A datagram leaves: 0, or an error. Its answer may come in.
+proc fw_send(sk, dst, port) {
+    if fw_state == 0 or __peek64(sk + SK_IN_FILE) == 0 or addr_is_ours(dst) {
+        return 0
+    }
+    alloc ports := (__peek64(sk + SK_LPORT) << 16) | port
+    if fw_knows(dst, ports) == 0 {
+        alloc err := fw_out(IP_UDP, dst, port)
+        if err != 0 {
+            return err
+        }
+        if addr_is_none(sk + SK_RADDR) { fw_flow_new(dst, ports) }
+    }
+    return 0
+}
+
+# A datagram for the socket: FW_ALLOW and so on.
+proc fw_datagram(sk, src, sport) {
+    if fw_state == 0 or lo_now != 0 or __peek64(sk + SK_IN_FILE) == 0 or addr_is_none(sk + SK_RADDR) == 0 {
+        return FW_ALLOW                     # a connected socket only takes answers anyway
+    }
+    alloc ports := (__peek64(sk + SK_LPORT) << 16) | sport
+    if fw_knows(src, ports) != 0 {
+        return FW_ALLOW
+    }
+    if addr_is_v4(src) and net_is_local(addr_v4(src)) {
+        # An answer to a question to everybody in this network?
+        addr_set_v4(fw_all, IP_BROADCAST)
+        if fw_knows(fw_all, ports) != 0 {
+            return FW_ALLOW
+        }
+        addr_set_v4(fw_all, net_ip | (net_mask ^ 0xFFFFFFFF))
+        if fw_knows(fw_all, ports) != 0 {
+            return FW_ALLOW
+        }
+    }
+    alloc verdict := fw_in(IP_UDP, src, __peek64(sk + SK_LPORT))
+    # The program may answer, whatever the rules say about calls from here.
+    if verdict == FW_ALLOW and fw_outs != 0 { fw_flow_new(src, ports) }
+    return verdict
+}
+
+proc fw_init() {
+    fw_text := kcalloc(FW_MAX)
+    fw_new := kcalloc(FW_MAX)
+    fw_word := kcalloc(CFG_WORD)
+    fw_flows := kcalloc(FW_FLOWS * FF_SIZE)
+    fw_last := kcalloc(FW_LAST * FL_SIZE)
+    fw_all := kcalloc(16)
+    return fw_text != 0 and fw_new != 0 and fw_word != 0 and fw_last != 0 and fw_all != 0
+}
+
+# === /proc/net/firewall =====================================================
+
+# "in allow tcp 8000-8010 from 10.0.0.0/8"
+proc fw_text_rule(t, r) {
+    alloc out := __peek64(r + RU_OUT)
+    alloc proto := __peek64(r + RU_PROTO)
+    alloc verdict := __peek64(r + RU_DO)
+    if out != 0 { text_say(t, "out ") } else { text_say(t, "in ") }
+    if verdict == FW_ALLOW  { text_say(t, "allow") }
+    if verdict == FW_REFUSE { text_say(t, "refuse") }
+    if verdict == FW_IGNORE { text_say(t, "ignore") }
+    fw_text_what(t, proto)
+    if __peek64(r + RU_LOW) != 0 {
+        text_char(t, 32)
+        text_dec(t, __peek64(r + RU_LOW))
+        if __peek64(r + RU_HIGH) != __peek64(r + RU_LOW) {
+            text_char(t, 45)
+            text_dec(t, __peek64(r + RU_HIGH))
+        }
+    }
+    alloc place := __peek64(r + RU_WHERE)
+    if place != FP_ANY {
+        if out != 0 { text_say(t, " to ") } else { text_say(t, " from ") }
+    }
+    if place == FP_NETWORK { text_say(t, "network") }
+    if place == FP_ADDR {
+        fw_text_addr(t, r + RU_ADDR)
+        alloc before := addr_is_v4(r + RU_ADDR) * 96
+        if __peek64(r + RU_BITS) != 128 {
+            text_char(t, 47)
+            text_dec(t, __peek64(r + RU_BITS) - before)
+        }
+    }
+    return text_char(t, 10)
+}
+
+proc fw_text_what(t, proto) {
+    if proto == IP_TCP  { text_say(t, " tcp") }
+    if proto == IP_UDP  { text_say(t, " udp") }
+    if proto == IP_ICMP { text_say(t, " ping") }
+    return 0
+}
+
+proc fw_text_addr(t, a) {
+    alloc at := text_room(t, ADDR_TEXT)
+    if at != 0 {
+        fmt_addr(at, a)
+        __poke64(t + T_LEN, __peek64(t + T_LEN) + cstr_len(at))
+    }
+    return 0
+}
+
+# A word and its value on each line:
+#   state      off, on, or closed: the first file made no sense, and nobody may call
+#   file       where the rules are from
+#   error      "line 3" makes no sense, or it cannot be read: the rules are those from before
+#   rule       how often it counted, and the rule
+#   turned     how often, how many seconds ago, in or out, what, the port, the other machine
+proc fw_table(t) {
+    net_acquire()
+    text_say(t, "state ")
+    if fw_state == 0 { text_say(t, "off\n") }
+    if fw_state == 1 { text_say(t, "on\n") }
+    if fw_state == 2 { text_say(t, "closed\n") }
+    if fw_state != 0 {
+        text_say(t, "file ")
+        text_say(t, fw_file())
+        text_char(t, 10)
+    }
+    if fw_bad != 0 {
+        if fw_bad > 0 {
+            text_say(t, "error line ")
+            text_dec(t, fw_bad)
+            text_char(t, 10)
+        } else {
+            text_say(t, "error it cannot be read\n")
+        }
+    }
+    alloc i := 0
+    loop i < fw_count {
+        alloc r := fw_rules + i * RU_SIZE
+        text_say(t, "rule ")
+        text_dec(t, __peek64(r + RU_HITS))
+        text_char(t, 32)
+        fw_text_rule(t, r)
+        i += 1
+    }
+    i := 0
+    loop i < FW_LAST {
+        alloc e := fw_last + i * FL_SIZE
+        if __peek64(e + FL_COUNT) != 0 {
+            text_say(t, "turned ")
+            text_dec(t, __peek64(e + FL_COUNT))
+            text_char(t, 32)
+            text_dec(t, __udiv(pit_ticks - __peek64(e + FL_WHEN), pit_hz))
+            if __peek64(e + FL_OUT) != 0 { text_say(t, " out") } else { text_say(t, " in") }
+            fw_text_what(t, __peek64(e + FL_PROTO))
+            text_char(t, 32)
+            text_dec(t, __peek64(e + FL_PORT))
+            text_char(t, 32)
+            fw_text_addr(t, e + FL_ADDR)
+            text_char(t, 10)
+        }
+        i += 1
+    }
+    net_release()
+    return 0
+}

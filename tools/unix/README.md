@@ -41,6 +41,7 @@ mistake, never ignored.
 | `expand`, `unexpand` | `-i -t STOPS`; `-a -t STOPS`, `--first-only` | `-t 4`, `-t 2,8,20`, `-t 4,/8`, `-t 4,+8` |
 | `expr` | | Whole numbers of any size. `:`, `match`, `substr`, `index`, `length` |
 | `find` | `-H -L -P`; `-name -path -regex -lname` and the same with `i`; `-type -xtype -size -empty -perm -links -inum -samefile -user -group -uid -gid -nouser -nogroup -readable -writable -executable -mtime -mmin -newer` and the same with `a` and `c`; `-newerXY -daystart -fstype -maxdepth -mindepth -depth -xdev -prune -quit`; `-print -print0 -printf -ls -exec -execdir -ok -delete` and the ones that write to a file; `! -a -o , ( )` | Lists each folder in the order of the alphabet |
+| `firewall` | `allow`, `refuse` or `ignore` with a rule, `remove NUMBER...`, `check [FILE]`, `--root DIR` | Who may call this machine: without arguments the rules, how often each counted, and who was turned away. A new rule comes in front of the others. Only for OMG OS, see [there](../os/README.md) |
 | `fold` | `-b -s -w WIDTH` | Counts characters; GNU's counts bytes |
 | `free` | `-b -k -m -g -h` | |
 | `grep` | `-E -F -i -n -v -w -x -c -l -L -o -q -s -r -h -H -b -a -m -A -B -C -e -f`, `--include`, `--exclude`, `--exclude-dir` | See [expressions](#expressions) |
