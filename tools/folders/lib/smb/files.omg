@@ -15,6 +15,7 @@
 #   for such servers: a small file that says so, which only they understand.
 
 import "../../../lib/fuse.omg" as fuse
+import "../tree.omg" as tree
 import "link.omg" as link
 import "sums.omg" as sums
 import "wire.omg" as wire
@@ -52,6 +53,7 @@ alloc ODD := [0x80000023, 0x80000024, 0x80000025, 0x80000026]      # sockets, pi
 alloc SAME := bytes_repeat(255, 16)         # the file that the question before has opened
 alloc LINK_SIZE := 1067
 alloc GONE := ".omg-gone-"
+alloc NAMES := 500_000              # in one directory; a server that gives more never ends
 
 class Files {
     proc init(l, base) {
@@ -122,11 +124,13 @@ class Files {
         })
     }
 
-    proc list(path, then) {
+    proc list(path, then) { return self._list(path, proc(fault, o) { return then(fault, fault == 0 ? o.out : none) }) }
+    # {out: what is there, gone: the names of files that only wait for their end}
+    proc _list(path, then) {
         alloc name := self._name(path, then)
         if name == none { return none }
         alloc most := self.l.most.list
-        alloc o := {path: path, out: [], looks: [], then: then, most: most}
+        alloc o := {path: path, out: [], gone: [], looks: [], then: then, most: most}
         return self.l.ask([_open(name, READ_DATA | READ_ABOUT | WAITS, OPEN, DIRECTORY, 0), _list(SAME, most)], proc(a) {
             return a[0][0] != 0 ? then(_fault(a[0][0]), none) : self._page(o, _id(a[0][1]), a[1])
         })
@@ -135,19 +139,20 @@ class Files {
     proc _page(o, h, a) {
         alloc [status, m] := a
         if status == 0 {
-            try { _names(m, o.out, o.looks) } except e { return self.l.fail("the server's answer makes no sense") }
+            _names(m, o)
+            if length(o.out) > NAMES { raise("a directory that never ends") }
             return self.l.ask([_list(h, o.most)], proc(b) { return self._page(o, h, b[0]) })
         }
         self.l.ask([_close(h)], proc(b) { return none })
         # no more, or nothing at all
         if status != 0x80000006 and status != 0xC000000F { return o.then(_fault(status), none) }
         alloc left := [length(o.looks)]
-        if left[0] == 0 { return o.then(0, o.out) }
+        if left[0] == 0 { return o.then(0, o) }
         for e in o.looks {
             self._more(o.path == "" ? e.name : o.path + "/" + e.name, e.raw, proc(fault, found) {
                 for key, v in found { e.about[key] := v }
                 left[0] -= 1
-                return left[0] == 0 ? o.then(0, o.out) : none
+                return left[0] == 0 ? o.then(0, o) : none
             })
         }
         return none
@@ -159,8 +164,7 @@ class Files {
             if fault != 0 { return then(fault, none) }
             alloc b := _info(a[1][1])
             alloc unit := wire.u32(b, 24) * wire.u32(b, 28)
-            alloc [total, ours, free] := [wire.u64(b, 0), wire.u64(b, 8), wire.u64(b, 16)]
-            return then(0, {total: total * unit, used: (total - free) * unit, free: ours * unit, files: 0, files_free: 0})
+            return then(0, tree.room_of(wire.u64(b, 0), wire.u64(b, 16), wire.u64(b, 8), unit, 0, 0))
         })
     }
 
@@ -212,7 +216,10 @@ class Files {
             self.l.ask([[*_read(h.id, at + k * piece, size), size]], proc(a) {
                 left -= 1
                 alloc [status, m] := a[0]
-                if status == 0 { parts[k] := _data(m) } elif status != 0xC0000011 { bad := _fault(status) }
+                if status == 0 {
+                    parts[k] := _data(m)
+                    if length(parts[k]) > size { raise("the server's answer makes no sense") }
+                } elif status != 0xC0000011 { bad := _fault(status) }
                 if left > 0 { return none }
                 if bad != 0 { return then(bad, none) }
                 # up to the first one that is not full: that is where the file ends
@@ -303,7 +310,25 @@ class Files {
         if has_key(self.handles, path) { return self._put_away(path, then) }
         return self._remove(path, NO_DIRECTORY, true, then)
     }
-    proc remove_dir(path, then) { return self._remove(path, DIRECTORY, true, then) }
+    proc remove_dir(path, then) {
+        return self._remove(path, DIRECTORY, true, proc(fault, v) {
+            if fault != fuse.ENOTEMPTY { return then(fault, none) }
+            # Files that nobody sees may have been left there when a connection broke.
+            return self._list(path, proc(f, o) {
+                if f != 0 or length(o.out) > 0 { return then(fault, none) }
+                alloc old := [x for x in o.gone if not has_key(self.handles, path + "/" + x)]
+                alloc left := [length(old)]
+                if left[0] == 0 or left[0] < length(o.gone) { return then(fault, none) }
+                for x in old {
+                    self._remove(path + "/" + x, NO_DIRECTORY, true, proc(g, w) {
+                        left[0] -= 1
+                        return left[0] == 0 ? self._remove(path, DIRECTORY, true, then) : none
+                    })
+                }
+                return none
+            })
+        })
+    }
     proc _remove(path, option, again, then) {
         alloc name := self._name(path, then)
         if name == none { return none }
@@ -330,15 +355,23 @@ class Files {
         alloc name := self._name(path, then)
         if name == none { return none }
         return self._ask([_open(name, REMOVE | WAITS, OPEN, NO_DIRECTORY | ITSELF, 0), _set(10, _new_name(wire.path16(self._path(aside)), false), SAME), _set(13, to_bytes([1]), SAME), _close(SAME)], proc(fault, a) {
-            if fault == 0 and has_key(self.handles, path) {
-                for h in self.handles[path] {
-                    h.gone := true
-                    h.path := aside
+            alloc done := proc(f, v) {
+                if f == 0 and has_key(self.handles, path) {
+                    for h in self.handles[path] {
+                        h.gone := true
+                        h.path := aside
+                    }
+                    self.handles[aside] := self.handles[path]
+                    dict_delete(self.handles, path)
                 }
-                self.handles[aside] := self.handles[path]
-                dict_delete(self.handles, path)
+                return then(f, none)
             }
-            return then(fault, none)
+            # It has the other name, but it may not go, most often because it is not to be
+            # written: _remove knows what to do. If that is no use either, all is as it was.
+            if fault == 0 or a[0][0] != 0 or a[1][0] != 0 { return done(fault, none) }
+            return self._remove(aside, NO_DIRECTORY, true, proc(f, v) {
+                return f == 0 ? done(0, none) : self._rename(aside, path, true, false, proc(g, w) { return then(f, none) })
+            })
         })
     }
 
@@ -435,7 +468,7 @@ proc _plain(a) {
     return {kind: is_dir ? "dir" : "file", size: is_dir ? 4096 : a.size < 0 ? 0 : a.size, mode: mode, atime: wire.to_ns(a.atime), mtime: wire.to_ns(a.mtime), ctime: wire.to_ns(a.ctime)}
 }
 
-proc _names(m, out, looks) {
+proc _names(m, o) {
     alloc b := _info(m)
     alloc at := 0
     loop true {
@@ -444,14 +477,15 @@ proc _names(m, out, looks) {
         alloc name := wire.name(wire.cut(b, at + 68, wire.u32(b, at + 60)))
         alloc tag := wire.u32(b, at + 64)
         # A name that leads elsewhere would make somebody open what the server wants.
-        if name != "" and name != "." and name != ".." and str_find(name, "/") < 0 and str_find(name, "\0") < 0 and name[:length(GONE)] != GONE {
+        if name[:length(GONE)] == GONE { append(o.gone, name) } elif name != "" and name != "." and name != ".." and str_find(name, "/") < 0 and str_find(name, "\0") < 0 {
             alloc a := {**_plain(raw), name: name}
-            append(out, a)
+            append(o.out, a)
             if raw.marks & SPECIAL != 0 ? tag in ODD or tag in [LINK_OF_WINDOWS, PLACE_OF_WINDOWS, LINK_OF_WSL, OF_NFS] : raw.marks & IS_DIR == 0 and raw.size == LINK_SIZE {
-                append(looks, {name: name, raw: raw, about: a})
+                append(o.looks, {name: name, raw: raw, about: a})
             }
         }
         if next == 0 { return none }
+        if next < 72 { raise("the server's answer makes no sense") }
         at += next
     }
 }
