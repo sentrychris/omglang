@@ -402,19 +402,19 @@ osb_screen() {
     "$OMG_NATIVE" "$OSB_W/screen.omg" "$1" 2>&1 | tr -d '\r'
 }
 # A disk that fails, by QEMU's blkdebug: one read and one write that go wrong
-# once (sector 2064 has the header of the second copy of the file table), then
+# once (sector 4112 has the header of the second copy of the file table), then
 # every write, then one flush of the cache.
 cat > "$OSB_W/once.cfg" <<'EOS'
 [inject-error]
 event = "read_aio"
 errno = "5"
 once = "on"
-sector = "2064"
+sector = "4112"
 [inject-error]
 event = "write_aio"
 errno = "5"
 once = "on"
-sector = "2064"
+sector = "4112"
 EOS
 cat > "$OSB_W/bad.cfg" <<'EOS'
 [inject-error]
@@ -466,7 +466,7 @@ osb_failing() {
     wait
     osb_check "$name-once"
     assert_eq "and both are reported" "2" \
-        "$(grep -c "WARN: $called: command .* at sector 2064 failed" "$OSB_W/$name-once.log")"
+        "$(grep -c "WARN: $called: command .* at sector 4112 failed" "$OSB_W/$name-once.log")"
     assert_eq "a disk that refuses to write is not reported as saved" "0" "$(cat "$OSB_W/$name-bad.res")"
     assert_eq "nor is a write whose flush fails" "0" "$(cat "$OSB_W/$name-flush.res")"
     assert_eq "and the next one works again" "0" "$(cat "$OSB_W/$name-again.res")"
@@ -1131,7 +1131,7 @@ cat > "$OSB_W/pieces.omg" <<EOS
 ;;;omg
 import "$REPO_ROOT/tools/os/omgfs.omg" as fs
 alloc h := file_open(args[1], "rb")
-alloc v := fs.open(file_read(h), 2048 * 512)
+alloc v := fs.open(file_read(h), 4096 * 512)
 emit length(fs.extents(v, fs.find(v, args[2]))[0]) >= 10
 EOS
 assert_eq "it is in ten pieces or more" "true" "$("$OMG_NATIVE" "$OSB_W/pieces.omg" "$OSB_W/files.img" work/scatter 2>&1)"
@@ -1326,7 +1326,7 @@ cp "$OSB_W/zero.img" "$OSB_W/empty5.img"
 # 4 GiB, and cannot start from it itself. So start from a SATA disk, one without
 # a file system.
 cp "$osb_img" "$OSB_W/startonly.img"
-dd if=/dev/zero of="$OSB_W/startonly.img" bs=512 seek=2048 count=1 conv=notrunc 2>/dev/null
+dd if=/dev/zero of="$OSB_W/startonly.img" bs=512 seek=4096 count=1 conv=notrunc 2>/dev/null
 (osb_try nvme-high "registers above 4 GiB" - -M q35 -m 5G "${osb_full[@]}" \
     -drive "if=none,id=start,format=raw,file=$OSB_W/startonly.img" -device ide-hd,drive=start,bus=ide.0,bootindex=0 \
     -drive "if=none,id=os,format=raw,file=$osb_img" -device nvme,serial=1,drive=os) &
@@ -1368,7 +1368,7 @@ osb_type "cat virtio.txt"
 osb_wait '^\[TERM\] on a virtio disk$'
 assert_eq "the file is still there after the reboot" "0" "$?"
 osb_type "lsdisk"
-osb_wait '^\[TERM\]     vda1, 15 MiB, OMGFS, at /$'
+osb_wait '^\[TERM\]     vda1, 14 MiB, OMGFS, at /$'
 assert_eq "it is called as on Linux" "0" "$?"
 osb_stop
 assert_eq "no command failed but the one of disk-restart, in each boot" "2 0" \
@@ -2155,7 +2155,7 @@ osb_d="$OSB_W/gpt"
 mkdir -p "$osb_d"
 truncate -s 128M "$osb_d/disk.img"
 printf '%s\n' 'label: gpt' 'start=2048,size=16384,type=21686148-6449-6E6F-744E-656564454649' \
-    'start=18432,size=131072,type=U' 'start=149504,size=30720,type=EDA1483A-C765-4D17-A9D8-7F614E070F28' \
+    'start=18432,size=131072,type=U' 'start=149504,size=28672,type=EDA1483A-C765-4D17-A9D8-7F614E070F28' \
     | sfdisk -q "$osb_d/disk.img"
 "$OSB_W/image" get "$osb_img" /usr/lib/boot/bios.bin "$osb_d/bios.bin"
 "$OSB_W/image" get "$osb_img" /usr/lib/boot/bootx64.efi "$osb_d/bootx64.efi"
@@ -2165,7 +2165,7 @@ tail -c +513 "$osb_d/bios.bin" | dd of="$osb_d/disk.img" bs=1M seek=1 conv=notru
 mkfs.fat -F 32 -s 1 --offset 18432 "$osb_d/disk.img" 65536 >/dev/null 2>&1
 mmd -i "$osb_d/disk.img@@9M" ::/EFI ::/EFI/BOOT
 mcopy -i "$osb_d/disk.img@@9M" "$osb_d/bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
-dd if="$osb_img" of="$osb_d/disk.img" bs=1M skip=1 seek=73 count=15 conv=notrunc status=none
+dd if="$osb_img" of="$osb_d/disk.img" bs=1M skip=2 seek=73 count=14 conv=notrunc status=none
 assert_contains "image.omg finds the files on it" ", 0 problems" "$("$OSB_W/image" check "$osb_d/disk.img")"
 cp "$osb_d/disk.img" "$osb_d/hurt.img"
 dd if=/dev/zero of="$osb_d/hurt.img" bs=512 seek=1 count=1 conv=notrunc status=none
