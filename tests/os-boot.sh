@@ -1003,6 +1003,7 @@ else
         -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device nvme,serial=1,drive=os
     osb_wait '^\[OMG-OS\] Desktop ready'
     assert_contains "UEFI starts the loader from the same disk image" "[BOOT] UEFI loader" "$(cat "$OSB_LOG")"
+    assert_contains "the loader finds the ACPI tables" "[BOOT] ACPI tables: RSDP at 0x" "$(cat "$OSB_LOG")"
     osb_verdict=$(osb_result "$OSB_LOG")
     case "$osb_verdict" in
         *"RESULT PASS "*" fail=0 skip=0") pass "self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
