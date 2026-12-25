@@ -97,9 +97,9 @@ sk_exfat terabyte 1999999 131072 15999488
 sk_part locked 100
 sk_try() { printf '%s' "$1" | cryptsetup open --test-passphrase --key-file - "$SK_W/locked.part" 2> /dev/null; echo "$?"; }
 assert_eq "locked.img: cryptsetup takes its password and no other" "0 2" "$(sk_try "open sesame") $(sk_try "open sesamE")"
-"$SK_W/sticks_test" plain "$SK_W/locked.img" "open sesame" "$SK_W/plain" 512
+"$SK_W/sticks_test" plain "$SK_W/locked.img" "open sesame" "$SK_W/plain"
 assert_contains "locked.img: and fsck.fat finds nothing wrong inside" "1 files, 1/" "$(fsck.fat -n "$SK_W/plain" 2>&1)"
-"$SK_W/sticks_test" plain "$SK_W/both.img" "open sesame" "$SK_W/plain" 512
+"$SK_W/sticks_test" plain "$SK_W/both.img" "open sesame" "$SK_W/plain"
 assert_contains "both.img: nor does fsck.exfat" "clean. directories 1, files 0" "$(fsck.exfat -n "$SK_W/plain" 2>&1)"
 
 # With sectors of 4096 bytes. sfdisk cannot be told that an image has those, fdisk can.
@@ -109,9 +109,12 @@ sk_part fat-4k 40
 truncate -s 299M "$SK_W/fat-4k.part"
 assert_eq "fat-4k.img: fsck.fat finds nothing wrong" "fat-4k.part: 1 files, 1/76362 clusters" "$(cd "$SK_W" && fsck.fat -n fat-4k.part 2>&1 | tail -n +2)"
 assert_contains "fat-4k.img: with sectors of that size" "4096 bytes per logical sector" "$(fsck.fat -vn "$SK_W/fat-4k.part" 2>&1)"
-assert_eq "exfat-4k.img: fdisk finds its partition" "256 767999744 7" "$(sk_table exfat-4k | sed 's/^ //')"
-sk_part exfat-4k 200
-truncate -s 2999999M "$SK_W/exfat-4k.part"
+assert_eq "huge-4k.img: fdisk finds its partition" "256 767999744 7" "$(sk_table huge-4k | sed 's/^ //')"
+sk_part huge-4k 200
+truncate -s 2999999M "$SK_W/huge-4k.part"
+assert_eq "huge-4k.img: fsck.exfat finds nothing wrong" "huge-4k.part: clean. directories 1, files 0" "$(cd "$SK_W" && fsck.exfat -n huge-4k.part 2>&1 | tail -n +2)"
+assert_eq "exfat-4k.img: fdisk finds its partition" "256 76544 7" "$(sk_table exfat-4k | sed 's/^ //')"
+sk_part exfat-4k 299
 assert_eq "exfat-4k.img: fsck.exfat finds nothing wrong" "exfat-4k.part: clean. directories 1, files 0" "$(cd "$SK_W" && fsck.exfat -n exfat-4k.part 2>&1 | tail -n +2)"
 assert_eq "exfat-4k.img: nor is the map of clusters" "" "$(exfat_look_at_map "$SK_W/exfat-4k.part")"
 assert_eq "exfat-4k.img: its capitals" "$sk_theirs" "$(sk_capitals "$SK_W/exfat-4k.part")"
