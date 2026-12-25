@@ -1249,6 +1249,52 @@ assert_eq "nothing was written to the others" "0" "$?"
 osb_failing virtio "Virtio 0" virtio-blk-pci,drive=os
 }
 
+# === Virtio SCSI ============================================================
+osb_part_vscsi() {
+section "OMG-OS: disks at a virtio SCSI controller"
+
+# As Proxmox builds a machine: the controller is behind a PCI bridge.
+cp "$osb_img" "$OSB_W/vscsi.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty8.img"
+osb_start vscsi - "${osb_audio[@]}" "${osb_full[@]}" \
+    -device pci-bridge,id=pci.3,chassis_nr=3,addr=0x15 -device virtio-scsi-pci,id=scsi,bus=pci.3,addr=0x1 \
+    -drive "if=none,id=os,format=raw,file=$OSB_W/vscsi.img" -device scsi-hd,bus=scsi.0,scsi-id=2,lun=1,drive=os,bootindex=1 \
+    -drive "if=none,id=e8,format=raw,snapshot=off,file=$OSB_W/empty8.img" -device scsi-hd,bus=scsi.0,scsi-id=2,lun=300,drive=e8 \
+    -drive "if=none,id=cd,format=raw,media=cdrom,file=$OSB_W/zero.img" -device scsi-cd,bus=scsi.0,scsi-id=7,drive=cd
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+    *) fail "self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+osb_seen="$(grep '\] Disk [0-9]' "$OSB_LOG" | tr -d '\r')"
+assert_contains "the disk with the files is found" "Virtio 0 SCSI 2:1, QEMU QEMU HARDDISK, 20 MiB, has the files" "$osb_seen"
+assert_contains "and one with a high number" "Virtio 0 SCSI 2:300, QEMU QEMU HARDDISK, " "$osb_seen"
+assert_eq "a CD drive is not a disk" "2" "$(printf '%s\n' "$osb_seen" | wc -l)"
+osb_monitor "block_resize os 40M"
+osb_type "write scsi.txt on a scsi disk"
+osb_wait '^\[TERM\] Saved'
+assert_eq "a file is saved after the disk was made larger" "0" "$?"
+osb_wait 'WARN: Virtio 0: command .* came after a change to the disk'
+assert_eq "which the disk says once" "0" "$?"
+osb_type "reboot"
+osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "the machine starts again" "0" "$?"
+osb_type "cat scsi.txt"
+osb_wait '^\[TERM\] on a scsi disk$'
+assert_eq "the file is still there after the reboot" "0" "$?"
+osb_stop
+cmp -s "$OSB_W/zero.img" "$OSB_W/empty8.img"
+assert_eq "nothing was written to the other disk" "0" "$?"
+
+osb_try vscsi-old "the older dialect, and four processor cores" - -smp 4 "${osb_full[@]}" \
+    -device virtio-scsi-pci,disable-modern=on \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device scsi-hd,drive=os
+osb_check vscsi-old
+
+osb_failing vscsi "Virtio 0" scsi-hd,drive=os -device virtio-scsi-pci
+}
+
 # === USB ====================================================================
 osb_part_usb() {
 section "OMG-OS: USB keyboards and mice"
@@ -2004,7 +2050,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio usb sticks fat gpt install power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
