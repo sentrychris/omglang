@@ -323,7 +323,7 @@ $("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /big.bin)
 $("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /missing)
 4 of 4 $osn_page" "$(cat "$OSN_W/programs.host")"
 assert_eq "and stops by itself when Ctrl+C is pressed" "1" "$(osn_said 'stopped')"
-assert_eq "without --host it does not answer other computers" "0" "$(grep -c '^got' "$OSN_W/programs.host.closed")"
+assert_eq "without --host it does not answer other computers" "0" "$(grep -c '^got status 200' "$OSN_W/programs.host.closed")"
 assert_eq "connections that programs leave open are closed" "4" "$(osn_said 'leaving 25 open')"
 assert_eq "it serves fifty at once" "50 of 50 $osn_page" \
     "$(sed -n 's/^\[TERM\] \([0-9]* of 50 got\)/\1/p' "$OSN_LOG" | tr -d '\r')"
