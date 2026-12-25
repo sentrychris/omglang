@@ -160,6 +160,7 @@ else
     reader=false rd_run web "$RD/bin/browser" "$REPO_ROOT/tests/reader/page.html" &
     rd_run settings "$RD/bin/settings" &
     rd_run edit "$RD/bin/edit" "$RD/edit/letter" &
+    rd_run signs "$RD/bin/edit" "$RD/signs/letter" &
     rd_run files "$RD/bin/files" "$RD/files/home" &
     rd_run music "$RD/bin/music" &
     wait
@@ -178,6 +179,7 @@ else
     rd_check terminal "a terminal: typing, output, earlier commands"
     rd_check web "a web page: links, fields, a message, and searching"
     rd_check settings "the settings for it"
+    rd_check signs "emoji and signs by their names"
     rd_check edit "a text in the editor, without the number of the line after each key"
     rd_check files "files: rows, several of them, a new folder, an empty one, a search"
     rd_check music "the music player: albums, and the songs of one"

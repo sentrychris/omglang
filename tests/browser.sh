@@ -398,7 +398,8 @@ $(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/page
         "$(tr -d '\r' < tests/browser/want/js-compose.txt)" \
         "$(br_writes jp-us "Tab Home Right Right n e k o Space Enter , Tab a"
            br_writes cn "Tab Tab Tab Home n i h a o Space w o Escape x i"
-           br_writes kr "Control+f g k s r n r d j Escape Tab")"
+           br_writes kr "Control+f g k s r n r d j Escape Tab"
+           br_writes de "Tab End Control+. k a t z e Down Enter x")"
     # pages twice as large in a window twice as large
     assert_eq "scripts measure the same on a page that is enlarged" \
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
