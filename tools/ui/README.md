@@ -4,14 +4,16 @@ Buttons, text fields, lists, tables, menus and dialogs for programs that
 open a window. It is written in OMG, draws with
 [`tools/draw`](../draw/README.md), and needs nothing else: no C, no
 system library. A window looks the same on every system, in a light and
-a dark theme and at any scale, and all of it can be used from the
-keyboard.
+a dark theme, both also with high contrast, and at any scale. All of it
+can be used from the keyboard, and on OMG's desktop a
+[screen reader](../desktop/reader/README.md) reads it aloud.
 
 To see everything it has:
 
 ```sh
 bin/omg --build tools/ui/gallery/gallery.omg gallery && ./gallery
 OMG_SCALE=2 OMG_THEME=dark ./gallery
+OMG_THEME=strong-light ./gallery         # or strong-dark
 ```
 
 ## A first window
@@ -118,7 +120,8 @@ each class.
 - `win.shortcut("Ctrl+F", fn)` for keys that are in no menu.
 - `win.restyle(scale, theme)` changes the scale and the theme of the
   whole program at once. `ui.use_wishes()` takes them from `OMG_SCALE` and
-  `OMG_THEME` before the window is made.
+  `OMG_THEME` before the window is made, and on OMG's desktop from the
+  settings while the program runs.
 - `win.copy(text)` and `win.paste()` are the clipboard.
 - `win.set_focus(widget)` gives the keyboard to a widget.
 - `win.to_front()` brings the window before those of other programs, for
@@ -165,7 +168,7 @@ user is offered to end it.
 | arrows, Home, End, Page Up, Page Down | choose in a list, a table, tabs, a slider, a menu |
 | letters | in a list or a menu, to the next row that starts with them, one letter or several |
 | F10, or Alt with the first letter of a menu | to the menu bar |
-| Shift+F10 | the menu of the right mouse button |
+| Shift+F10, or the key with the menu | the menu of the right mouse button |
 | Ctrl+Page Up, Ctrl+Page Down | turn the pages of `Tabs` |
 | Escape | closes the menu or the dialog |
 | F1 | the page about this program in the help |
@@ -291,6 +294,7 @@ again. [`drag.omg`](drag.omg) says the rest.
 | [`controls.omg`](controls.omg), [`icons.omg`](icons.omg) | labels, buttons, sliders, tabs; icons drawn from lines |
 | [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
 | [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
+| [`access.omg`](access.omg) | what a screen reader is told |
 | [`drag.omg`](drag.omg), [`xdnd.omg`](xdnd.omg) | what is dragged from one widget to another, and from one program to another |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
 | [`files.omg`](files.omg) | a table that shows a folder; asking for a file |

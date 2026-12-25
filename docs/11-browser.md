@@ -221,6 +221,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | ---- | ----- | ---------- |
 | `browser.omg` | 4,750 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `reach.omg` | 300 | A page without a mouse: the order of Tab, and where a text stands. |
+| `aloud.omg` | 310 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is. |
 | `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |

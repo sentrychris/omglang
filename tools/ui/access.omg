@@ -1,0 +1,220 @@
+;;;omg
+
+# tools/ui/access.omg
+#
+# What a screen reader is told of a window: what the user is at, and on
+# request all that there is. A window passes it on as JSON to its host
+# (screen.omg), and that to the reader (tools/desktop/reader). A program
+# that draws its window without the toolkit can say the same, and then is
+# read aloud as well.
+#
+#     {title: "Notes",                 the window
+#      box: {id, name, text} or none   the dialog that is open in it
+#      path: [{role, name}, ...]       what holds the thing that has the keyboard, the
+#                                      outermost first, if it has a name
+#      at: none or {id, role, name, value, states, tip,
+#          quiet: true if its name and value change by themselves, like a clock,
+#          here: none or {role, name, value, states, at, of, cells},
+#                                      which of its rows, items, ... the user is at. With an
+#                                      `id` as well when a row changes by itself: it is said
+#                                      again only when that is another one
+#          text: none or {line, row, rows, col, part, selected, secret, out}},
+#                                      a text: the line with the caret, where in the line
+#                                      that is, what is selected. `part` is [from, to] of what
+#                                      is in one row with it on the screen, or none for the
+#                                      whole line. `out` is for a terminal:
+#                                      [number of the first line, line, ...] of its screen
+#      live: [[id, role, text], ...]}  what tells the user something when it changes; a
+#                                      fourth is what there is to it for who asks
+#
+# The roles and states are those of describe(), so those of ARIA.
+
+import "std/json" as json
+import "std/str" as str
+import "core.omg" as core
+
+alloc MOST := 4000                 # letters of a line, or of what is selected
+alloc WHOLE := 150000              # and of one text when all is asked for
+alloc ROOM := 1000000              # bytes that a window server takes for all of it
+
+alloc QUIET := {group: true, "none": true, text: true, separator: true, scrollbar: true, img: true}
+
+proc cut(text, n) { return length(text) > n ? text[:n] : text }
+
+# Texts one after the other, with a stop after each.
+proc sentences(list) {
+    alloc out := ""
+    for t in list { out += (out == "" ? "" : (out[length(out) - 1] in ".?!:" ? " " : ". ")) + t }
+    return cut(out, MOST)
+}
+
+# The words that a dialog or a message shows, but none of `known`, and not
+# what is in its buttons and fields.
+proc words_in(k, known, out) {
+    words_until(k, none, known, out)
+    return out
+}
+# Those before a widget in it. True when it was found.
+proc words_until(k, end, known, out) {
+    if k.shown == false { return false }
+    if end != none and k.id == end.id { return true }
+    if k.role == "text" or k.role == "alert" or k.role == "status" {
+        alloc t := k.label()
+        if t != "" and t not in known { append(out, t) }
+    }
+    for each in k.kids { if words_until(each, end, known, out) { return true } }
+    return false
+}
+# The names of the fields and buttons in it. They are often a text beside
+# them too, and said when the user comes there.
+proc names_in(k, out) {
+    if k.focusable and k.label() != "" { append(out, k.label()) }
+    for each in k.kids { names_in(each, out) }
+    return out
+}
+
+# What says something by itself: messages, states, how far something is.
+proc live_in(k, out) {
+    if k.shown == false { return out }
+    if k.role == "alert" or k.role == "status" {
+        alloc name := k.label()
+        alloc list := name == "" ? [] : [name]
+        for each in k.kids { words_in(each, [name], list) }
+        if k.value() != "" { append(list, k.value()) }
+        append(out, k.news == none ? [k.id, k.role, sentences(list)] : [k.id, k.role, cut(k.news, MOST), sentences(list)])
+    } elif k.role == "progressbar" {
+        append(out, [k.id, k.role, k.value() == "" ? list_join(k.states(), " ") : k.value()])
+    }
+    for each in k.kids { live_in(each, out) }
+    return out
+}
+
+proc here_of(k) {
+    alloc h := (k.leads != none ? k.leads : k).here()
+    if h == none {
+        # what a list says that has nothing
+        return k.leads != none and has_key(k.leads, "empty") and k.leads.empty != "" ? {role: "status", name: k.leads.empty, value: "", states: [], at: 0, of: 0, cells: []} : none
+    }
+    alloc out := {role: h.role, name: h.name, value: h.value, states: h.states, at: h.at, of: h.of,
+        cells: [c.name for c in h.kids if c.role == "cell" and c.name != "" and c.name != h.name]}
+    if has_key(h, "id") { out.id := h.id }
+    return out
+}
+
+proc box_of(k, end) {
+    alloc text := []
+    words_until(k, end, names_in(k, [k.label()]), text)
+    return {id: k.id, name: k.label(), text: sentences(text)}
+}
+
+# How far the user is in a window of the toolkit.
+proc now(win) {
+    alloc out := {title: win.title, box: none, path: [], at: none, live: []}
+    for l in win.layers {
+        live_in(l.root, out.live)
+        if l.kind == "dialog" { out.box := box_of(l.root, none) }
+    }
+    alloc k := win.focused
+    if k == none {
+        # something that opened, and has nothing in it for the keys: all of it
+        alloc l := length(win.layers) > 0 ? win.top() : none
+        if l != none and l.kind == "popup" {
+            out.at := {id: l.root.id, role: "text", name: sentences(words_in(l.root, [], [])), value: "", states: [], tip: "", quiet: false, here: none, text: none}
+        }
+        return out
+    }
+    # one that is no layer but part of the window: what one would read first
+    alloc over := k
+    loop over != none and out.box == none {
+        if over.role == "dialog" { out.box := box_of(over, k) }
+        over := over.up
+    }
+    alloc up := k.up
+    alloc path := []
+    loop up != none {
+        if up.label() != "" and up.role != "dialog" and (out.box == none or up.label() != out.box.name) { append(path, {role: up.role, name: up.label()}) }
+        up := up.up
+    }
+    out.path := path[::-1]
+    alloc states := k.states()
+    if k.usable() == false { append(states, "disabled") }
+    alloc text := k.reading()
+    out.at := {id: k.id, role: k.role, name: k.label(), value: text != none ? "" : (k.role == "alert" ? sentences(words_in(k, [k.label()], [])) : cut(k.value(), MOST)), states: states, tip: k.tip, quiet: k.quiet, here: here_of(k), text: text}
+    return out
+}
+
+# Everything in it, in the order in which one reads: a list of
+# {role, name, value, states}. The thing that has the keyboard has `here`
+# as well. Of a very long text only what is around the caret is there, and
+# `from` says how many lines before that were left out.
+proc whole(win) {
+    alloc out := []
+    flat(win.describe(), out, win.focused == none ? none : win.focused.reading())
+    return out
+}
+proc flat(d, out, text) {
+    alloc cells := [c.name for c in d.kids if c.role == "cell" and c.name != "" and c.name != d.name]
+    alloc says := d.name != "" or d.value != ""
+    if d.role == "text" ? says : (not has_key(QUIET, d.role) or d.role == "group" and says) {
+        alloc value := length(cells) > 0 ? list_join(cells, ", ") : d.value
+        alloc it := {role: d.role, name: d.name, value: value, states: d.states}
+        if "focused" in d.states {
+            it.here := true
+            if length(value) > WHOLE and text != none {
+                alloc [part, from] := around(value, text.row)
+                it.value := part
+                it.from := from
+            }
+        }
+        it.value := cut(it.value, WHOLE)
+        append(out, it)
+    }
+    for k in d.kids { if k.role != "cell" { flat(k, out, text) } }
+    return none
+}
+
+# The lines of a long text around this one, and the number of the first.
+proc around(value, row) {
+    alloc lines := str.split(value, "\n")
+    row := core.most_of(0, core.least_of(row, length(lines) - 1))
+    alloc from := row
+    alloc n := 0
+    loop from > 0 and n + length(lines[from - 1]) < WHOLE // 4 {
+        from -= 1
+        n += length(lines[from]) + 1
+    }
+    alloc to := row
+    loop to < length(lines) and n < WHOLE {
+        n += length(lines[to]) + 1
+        to += 1
+    }
+    return [list_join(lines[from:to], "\n"), from]
+}
+
+# As text, for the host.
+proc packed(v) { return json.stringify(v) }
+# The same for whole(): as much as there is room for, around the thing
+# that has the keyboard.
+proc packed_whole(list) {
+    alloc parts := [json.stringify(x) for x in list]
+    alloc sizes := [length(string_bytes(p)) + 1 for p in parts]
+    alloc n := 2
+    for s in sizes { n += s }
+    if n > ROOM {
+        alloc here := 0
+        for i, x in list { if has_key(x, "here") { here := i } }
+        alloc from := here
+        n := 2 + (length(list) > 0 ? sizes[here] : 0)
+        loop from > 0 and n + sizes[from - 1] <= ROOM // 4 {
+            from -= 1
+            n += sizes[from]
+        }
+        alloc to := here + 1
+        loop to < length(list) and n + sizes[to] <= ROOM {
+            n += sizes[to]
+            to += 1
+        }
+        parts := parts[from:to]
+    }
+    return "[" + list_join(parts, ",") + "]"
+}
