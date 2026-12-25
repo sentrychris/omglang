@@ -369,15 +369,15 @@ proc main() {
     alloc h := file_open(args[1], "rb")
     alloc b := file_read(h, file_size(args[1]))
     file_close(h)
-    alloc head := bytes_to_string(b[:15])
-    if head != "P6\n1024 768\n255" {
+    alloc head := f"P6\n{args[2]}\n255"
+    if bytes_to_string(b[:length(head)]) != head {
         emit "bad header"
         return none
     }
     alloc empty := 0
     alloc text := 0
     alloc red := 0
-    alloc i := 16
+    alloc i := length(head) + 1
     loop i + 2 < length(b) {
         alloc rgb := (b[i] << 16) | (b[i + 1] << 8) | b[i + 2]
         if rgb == 0x5A1020 {
@@ -402,8 +402,9 @@ proc main() {
 }
 main()
 EOS
+# osb_screen <picture> [<its size>]
 osb_screen() {
-    "$OMG_NATIVE" "$OSB_W/screen.omg" "$1" 2>&1 | tr -d '\r'
+    "$OMG_NATIVE" "$OSB_W/screen.omg" "$1" "${2:-1024 768}" 2>&1 | tr -d '\r'
 }
 # A disk that fails, by QEMU's blkdebug: one read and one write that go wrong
 # once (sector 4112 has the header of the second copy of the file table), then
@@ -2566,13 +2567,14 @@ else
     ) &
     (osb_try uefi-old "an older board, with an IDE disk" "$osb_img" -bios "$osb_ovmf") &
     (osb_try uefi-nvme "an NVMe disk, and no old timer chip" - -bios "$osb_ovmf" -M q35,pit=off \
+        -vga none -device VGA,edid=off \
         -drive "if=none,id=os,format=raw,file=$osb_img" -device nvme,serial=1,drive=os) &
     # What a PC made today looks like when it is started from a stick: no old
-    # timer chip, no old keyboard controller, and everything on USB.
+    # timer chip, no old keyboard controller, everything on USB, and a wide screen.
     cp "$osb_img" "$OSB_W/uefi.img"
     osb_start uefi - -M q35,pit=off,i8042=off -smp 4 -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
         -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device qemu-xhci -device usb-storage,drive=os \
-        -device usb-kbd
+        -device usb-kbd -vga none -device VGA,xres=1920,yres=1080
     osb_wait '^\[OMG-OS\] Console ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
     assert_contains "UEFI starts the loader from the same disk image" "[BOOT] UEFI loader" "$(cat "$OSB_LOG")"
     assert_contains "the loader finds the ACPI tables" "[BOOT] ACPI tables: RSDP at 0x" "$(cat "$OSB_LOG")"
@@ -2591,12 +2593,14 @@ else
     osb_wait '^\[TERM\] from uefi$'
     assert_eq "the file is still there after the reboot" "0" "$?"
     osb_stop
-    assert_eq "the console is drawn at 1024x768" "text" \
-        "$(osb_screen "$OSB_W/uefi.ppm")"
+    assert_eq "the console is as large as the screen says it is" "text" \
+        "$(osb_screen "$OSB_W/uefi.ppm" "1920 1080")"
 
     wait
     osb_check uefi-old
     osb_check uefi-nvme
+    assert_contains "a screen that does not say its size gets that of the firmware" \
+        "[BOOT] Screen 1280x800x32" "$(cat "$OSB_W/uefi-nvme.log")"
     assert_contains "without a screen it says so" \
         "[BOOT] FATAL: the firmware has no graphics output" "$(cat "$OSB_W/uefi-blind.log")"
     assert_contains "and the firmware goes on" "BdsDxe: failed to start" "$(cat "$OSB_W/uefi-blind.log")"
