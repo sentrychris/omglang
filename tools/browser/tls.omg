@@ -790,7 +790,7 @@ proc connect(h, host) {
         script: to_bytes([]), version: 0, first: 1, rd: false, wr: false, rd_next: false,
         cipher: "", key_len: 0, hash: "sha256", random: random_bytes(32), session: random_bytes(32),
         x_secret: false, x_public: false, ec: {}, retried: false, c_ap: false, s_ap: false,
-        pending: to_bytes([]), ended: false, ders: [], chain: [], proof: none
+        pending: to_bytes([]), ended: false, goodbye: false, ders: [], chain: [], proof: none
     }
     try {
         handshake(t)
@@ -818,59 +818,86 @@ proc describe(t) {
     return f"{v}, AES-{t.key_len * 8}-GCM"
 }
 
-proc read_inner(t) {
-    loop true {
-        if t.ended {
-            return to_bytes([])
-        }
-        alloc r := read_record(t)
-        if r == false {
-            t.ended := true
-            return to_bytes([])
-        }
-        if r[0] == 23 {
-            if length(r[1]) > 0 {
-                return r[1]
-            }
-        } elif r[0] == 21 {
-            alert(t, r[1])
-            t.ended := true
-            return to_bytes([])
-        } elif r[0] == 22 and t.version == 13 {
-            # after the handshake: tickets (not used) and changes of key
-            t.hs += r[1]
-            loop length(t.hs) >= 4 {
-                alloc len := (t.hs[1] << 16) | (t.hs[2] << 8) | t.hs[3]
-                if length(t.hs) < 4 + len {
-                    break
-                }
-                alloc kind := t.hs[0]
-                alloc body := t.hs[4:4 + len]
-                t.hs := t.hs[4 + len:]
-                if kind == 24 {
-                    alloc hl := sha.size(t.hash)
-                    t.s_ap := expand_label(t.hash, t.s_ap, "traffic upd", to_bytes([]), hl)
-                    t.rd := keys13(t, t.s_ap)
-                    if length(body) > 0 and body[0] == 1 {
-                        write_record(t, 22, to_bytes([24, 0, 0, 1, 0]))
-                        t.c_ap := expand_label(t.hash, t.c_ap, "traffic upd", to_bytes([]), hl)
-                        t.wr := keys13(t, t.c_ap)
-                    }
-                }
-            }
-        }
-        # anything else (a 1.2 server asking to start over, say) is
-        # passed by
+# What the next record says, or none when that was nothing for the caller.
+proc read_one(t) {
+    if t.ended {
+        return to_bytes([])
     }
-    return false
+    alloc r := read_record(t)
+    if r == false {
+        t.ended := true
+        return to_bytes([])
+    }
+    if r[0] == 23 {
+        return length(r[1]) > 0 ? r[1] : none
+    }
+    if r[0] == 21 {
+        alert(t, r[1])
+        t.ended := true
+        t.goodbye := true            # the other side has said that this was all
+        return to_bytes([])
+    }
+    if r[0] == 22 and t.version == 13 {
+        # after the handshake: tickets (not used) and changes of key
+        t.hs += r[1]
+        loop length(t.hs) >= 4 {
+            alloc len := (t.hs[1] << 16) | (t.hs[2] << 8) | t.hs[3]
+            if length(t.hs) < 4 + len {
+                break
+            }
+            alloc kind := t.hs[0]
+            alloc body := t.hs[4:4 + len]
+            t.hs := t.hs[4 + len:]
+            if kind == 24 {
+                alloc hl := sha.size(t.hash)
+                t.s_ap := expand_label(t.hash, t.s_ap, "traffic upd", to_bytes([]), hl)
+                t.rd := keys13(t, t.s_ap)
+                if length(body) > 0 and body[0] == 1 {
+                    write_record(t, 22, to_bytes([24, 0, 0, 1, 0]))
+                    t.c_ap := expand_label(t.hash, t.c_ap, "traffic upd", to_bytes([]), hl)
+                    t.wr := keys13(t, t.c_ap)
+                }
+            }
+        }
+    }
+    # anything else (a 1.2 server asking to start over, say) is passed by
+    return none
 }
 
 # The next bytes from the server: an empty byte list when it has
 # closed the connection, false on an error (see error()).
 proc read(t) {
-    alloc data := false
+    alloc data := none
     try {
-        data := read_inner(t)
+        loop data == none {
+            data := read_one(t)
+        }
+    } except e {
+        t.ended := true
+        return failure(e)
+    }
+    return data
+}
+
+# The same without waiting: none when nothing has come yet.
+proc read_now(t) {
+    alloc data := none
+    try {
+        loop data == none {
+            alloc there := length(t.buf) - t.bp
+            if t.ended == false and (there < 5 or there < 5 + ((t.buf[t.bp + 3] << 8) | t.buf[t.bp + 4])) {
+                if length(tcp_poll([t.h], [], 0)[0]) == 0 {
+                    return none
+                }
+                alloc more := tcp_read(t.h, 65_536)
+                if length(more) > 0 {
+                    t.buf := t.buf[t.bp:] + more
+                    t.bp := 0
+                    continue
+                }
+            }
+            data := read_one(t)      # it is all here, or nothing more comes
+        }
     } except e {
         t.ended := true
         return failure(e)
