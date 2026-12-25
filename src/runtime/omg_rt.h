@@ -6347,8 +6347,10 @@ static Value omg_builtin_process_stop(Value h, Value force) {
 #ifdef _WIN32
     HANDLE p = omg_proc_table[i].p;
     if (!TerminateProcess(p, hard ? 137 : 143)) {
+        /* A process that has ended, or is just ending, says that access is
+         * denied. This program started it, so that is all it can mean. */
         DWORD e = GetLastError();
-        if (WaitForSingleObject(p, 0) != WAIT_OBJECT_0) {
+        if (e != ERROR_ACCESS_DENIED) {
             omg_panicf("ValueError", "process_stop: os error %lu", (unsigned long)e);
         }
     }
