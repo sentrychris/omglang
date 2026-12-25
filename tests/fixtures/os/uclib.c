@@ -9,6 +9,7 @@
 #include <math.h>
 #include <poll.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -131,9 +132,174 @@ static void times(void) {
     printf("a time: %s\n", text);
 }
 
+static volatile sig_atomic_t signals_seen, last_signal;
+static sigjmp_buf out_of_it;
+static char *volatile nowhere;
+
+static void count_it(int sig) { signals_seen++; last_signal = sig; }
+
+static void look(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    last_signal = sig;
+    signals_seen = info->si_addr == nowhere && info->si_code == SEGV_MAPERR;
+    siglongjmp(out_of_it, 1);
+}
+
+/* Until the stack is full. */
+static int deeper(int n) {
+    volatile char block[4000];
+    block[0] = (char)n;
+    return n < 0 ? 0 : deeper(n + 1) + block[0];
+}
+
+static void on_full_stack(int sig) {
+    (void)sig;
+    siglongjmp(out_of_it, 1);
+}
+
+static void handle(int sig, void (*handler)(int), int flags) {
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = handler;
+    act.sa_flags = flags;
+    if (sigaction(sig, &act, NULL) != 0) printf("sigaction: %s\n", strerror(errno));
+}
+
+static void signals(void) {
+    int fds[2], status;
+    char text[20] = "";
+    sigset_t set, old;
+    struct sigaction act;
+    pid_t pid;
+
+    printf("signal: %d\n", signal(SIGUSR1, count_it) == SIG_DFL);
+    raise(SIGUSR1);
+    raise(SIGUSR1);
+    printf("handled: %d, the last was %s\n", signals_seen, strsignal(last_signal));
+
+    /* An alarm while a program reads: with sigaction the read is cut short, with
+     * signal() it goes on. */
+    if (pipe(fds) != 0) return;
+    signals_seen = 0;
+    handle(SIGALRM, count_it, 0);
+    ualarm(50000, 0);
+    ssize_t n = read(fds[0], text, sizeof text);
+    printf("read: %zd %s, alarms: %d\n", n, strerror(errno), signals_seen);
+    signal(SIGALRM, count_it);
+    pid = fork();
+    if (pid == 0) {
+        usleep(200000);
+        _exit(write(fds[1], "at last", 7) != 7);
+    }
+    ualarm(50000, 0);
+    n = read(fds[0], text, sizeof text);
+    printf("read: %zd %.7s, alarms: %d\n", n, text, signals_seen);
+    waitpid(pid, NULL, 0);
+    alarm(1);
+    printf("sleep was cut short: %d\n", sleep(3) > 0);
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    signals_seen = 0;
+    raise(SIGUSR1);
+    printf("held back: %d", signals_seen);
+    printf(", sigsuspend: %d %s", sigsuspend(&old), strerror(errno));
+    printf(", then: %d\n", signals_seen);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+
+    /* Out of a handler with a jump, from a fault and from a stack that is full. */
+    memset(&act, 0, sizeof act);
+    act.sa_sigaction = look;
+    act.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &act, NULL);
+    nowhere = (char *)0x1234;
+    for (int i = 0; i < 3; i++) {
+        signals_seen = 0;
+        if (sigsetjmp(out_of_it, 1) == 0) printf("%d\n", *nowhere);
+        else printf("caught: %d\n", signals_seen);
+    }
+    stack_t alt;
+    memset(&alt, 0, sizeof alt);
+    alt.ss_size = 65536;
+    alt.ss_sp = malloc(alt.ss_size);
+    sigaltstack(&alt, NULL);
+    handle(SIGSEGV, on_full_stack, SA_ONSTACK);
+    if (sigsetjmp(out_of_it, 1) == 0) printf("%d\n", deeper(0));
+    else printf("the stack was full\n");
+    signal(SIGSEGV, SIG_DFL);
+
+    /* Ends that a parent sees. */
+    pid = fork();
+    if (pid == 0) abort();
+    waitpid(pid, &status, 0);
+    printf("abort: %d\n", WIFSIGNALED(status) ? WTERMSIG(status) : -1);
+    handle(SIGCHLD, count_it, SA_RESTART);
+    signals_seen = 0;
+    pid = fork();
+    if (pid == 0) _exit(5);
+    waitpid(pid, &status, 0);
+    printf("child: %d, SIGCHLD: %d\n", WEXITSTATUS(status), signals_seen);
+    signal(SIGCHLD, SIG_DFL);
+
+    /* What is handled is not in the next program, what is ignored is. */
+    signal(SIGUSR1, count_it);
+    signal(SIGUSR2, SIG_IGN);
+    pid = fork();
+    if (pid == 0) {
+        char *const argv[] = { "uclib", "signals", "again", NULL };
+        execve("/proc/self/exe", argv, environ);
+        _exit(127);
+    }
+    waitpid(pid, &status, 0);
+    printf("the next program: %d\n", WEXITSTATUS(status));
+    signal(SIGUSR2, SIG_DFL);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+/* Signals all the time, while the program computes with numbers of every kind and
+ * writes a file. */
+static void under_fire(void) {
+    struct itimerval every = { { 0, 10000 }, { 0, 10000 } }, never = { { 0, 0 }, { 0, 0 } };
+    double sum = 0;
+    unsigned long whole = 0;
+    int bad = 0;
+    char block[1000];
+    signals_seen = 0;
+    signal(SIGALRM, count_it);
+    setitimer(ITIMER_REAL, &every, NULL);
+    for (int round = 0; signals_seen < 40; round++) {
+        FILE *f = fopen("fire.tmp", "w+");
+        if (!f) { bad++; break; }
+        for (int i = 0; i < 50; i++) {
+            memset(block, round + i, sizeof block);
+            if (fwrite(block, 1, sizeof block, f) != sizeof block) bad++;
+        }
+        rewind(f);
+        for (int i = 0; i < 50; i++) {
+            if (fread(block, 1, sizeof block, f) != sizeof block || block[999] != (char)(round + i)) bad++;
+        }
+        fclose(f);
+        sum = 0;
+        whole = 0;
+        for (int i = 1; i < 20000; i++) { sum += 1.0 / i; whole = whole * 31 + i; }
+        if (whole != 6815359206200444688UL || sum < 10.480678 || sum > 10.480679) bad++;
+    }
+    setitimer(ITIMER_REAL, &never, NULL);
+    unlink("fire.tmp");
+    printf("under fire: %d mistakes, sum %.10f\n", bad, sum);
+}
+
 int main(int argc, char **argv) {
     static jmp_buf back;
     struct utsname u;
+    if (argc == 3) {
+        struct sigaction a, b;
+        sigaction(SIGUSR1, NULL, &a);
+        sigaction(SIGUSR2, NULL, &b);
+        return (a.sa_handler == SIG_DFL) + 2 * (b.sa_handler == SIG_IGN);
+    }
     if (argc == 2) {
         printf("%s, %s\n", argv[1], getenv("PATH") ? "with a PATH" : "without a PATH");
         return 7;
@@ -148,6 +314,8 @@ int main(int argc, char **argv) {
     files();
     programs(argv[0][0] == '/' ? argv[0] : "/proc/self/exe");
     times();
+    signals();
+    under_fire();
     fprintf(stderr, "to the other stream\n");
     return 0;
 }

@@ -210,7 +210,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`, `timing.omg`,
 `fs.omg`, `fat.omg`, `mount.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
 `net_test.omg`, `dhcp.omg`, `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
-`pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`, `screen.omg`,
+`handlers.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`, `screen.omg`,
 `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`, `syscall.omg`,
 `syssock.omg`, `linux.omg`,
 `main.omg`) via
@@ -252,8 +252,8 @@ call there needs one here too, or the builtin that uses it fails on OMG-OS.
 `tools/os/programs/` holds the ones every image has.
 
 Linux is the reference for system calls. `uproc.omg`, `ulocal.omg`,
-`ulinux.omg`, `ulinks.omg` and `uusers.omg` in `tests/fixtures/os/` make
-them in raw mode, right and wrong ones, and print what comes back; `tests/os-boot.sh` runs the same executables (made by
+`ulinux.omg`, `ulinks.omg`, `usignals.omg` and `uusers.omg` in
+`tests/fixtures/os/` make them in raw mode, right and wrong ones, and print what comes back; `tests/os-boot.sh` runs the same executables (made by
 `omg --build --raw`) on Linux and on OMG-OS and wants the same output. Add a
 line there for each new call. `uscreen.omg` is the same for the screen, the
 keyboard and the mouse as files; a Linux without a screen cannot run it, so
@@ -264,7 +264,10 @@ call that opens or changes something has to ask `users.omg` whether the
 program may: `fs_may` for an entry of the filesystem, `user_may` for anything
 else with an owner, `user_is_root` for the machine as a whole. In the
 kernel, whatever can make a descriptor ready for `poll` calls `poll_wake()`,
-and `poll_ready` in `syscall.omg` says what it is ready for.
+and `poll_ready` in `syscall.omg` says what it is ready for. A call that
+waits for something other than a disk stops when `called_away(p)` says so,
+and returns what it has done so far or `CALL_AGAIN` (`signal.omg`), or a
+signal would not get through to the program.
 
 The terminal is `kernel/vt.omg` (the screen and the escape sequences, with no
 drawing in it) and the part of `gui.omg` that draws it. With `console=serial`

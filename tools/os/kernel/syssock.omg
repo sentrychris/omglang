@@ -5,14 +5,14 @@
 # FD_FILE is a socket of ip.omg or tcp.omg.
 #
 # Those are asked without waiting, always. The waiting is done here, where it
-# can stop when the program is told to end (P_KILL). What a call returns then
-# does not matter: the program never sees it.
+# can stop when a signal comes for the program (called_away in signal.omg).
 
 alloc FD_SOCKET         := 4               # FD_POS: SOCK_STREAM or SOCK_DGRAM
 
 alloc SOCK_STREAM       := 1
 alloc SOCK_DGRAM        := 2
 alloc SOCK_SHUT_READ    := 16              # added to the type: reads find the end
+alloc SOCK_CALLS        := 32              # and here: a connect came back before there was an answer
 
 alloc MSG_DONTWAIT      := 64
 alloc MSG_NOSIGNAL      := 16384           # an error instead of SIGPIPE
@@ -54,10 +54,10 @@ proc sock_waits(d, msg_flags) {
 }
 
 # Sleep until something happens on the network that was not counted in `seen`
-# yet, or the program is told to end, or for `ticks` (-1: no limit).
+# yet, or a signal comes for the program, or for `ticks` (-1: no limit).
 proc sock_sleep(p, seen, ticks) {
     alloc flags := hal_irq_save()
-    if net_events == seen and __peek64(p + P_KILL) == 0 {
+    if net_events == seen and called_away(p) == 0 {
         sched_wait(CHAN_NET_EVENT, ticks)
     }
     hal_irq_restore(flags)
@@ -286,11 +286,24 @@ proc sys_connect(p, fd, uaddr, len) {
     if sock_is_stream(d) == 0 {
         return udp_connect(sk, ip, port)
     }
+    # As on Linux, the connect after one that came back too early gets the answer.
+    alloc again := __peek64(d + FD_POS) & SOCK_CALLS
+    __poke64(d + FD_POS, __peek64(d + FD_POS) & (-1 ^ SOCK_CALLS))
     r := stream_connect(sk, ip, port, 0)
-    if r != NET_EINPROGRESS or sock_waits(d, 0) == 0 {
+    if r == NET_EISCONN and again != 0 {
+        return 0
+    }
+    if r != NET_EINPROGRESS {
         return r
     }
-    loop __peek64(p + P_KILL) == 0 {
+    if sock_waits(d, 0) == 0 {
+        __poke64(d + FD_POS, __peek64(d + FD_POS) | SOCK_CALLS)
+        if again != 0 {
+            return 0 - EALREADY
+        }
+        return r
+    }
+    loop called_away(p) == 0 {
         alloc seen := net_events
         alloc st := tk(sk, TK_STATE)
         if st == TS_CLOSED {
@@ -305,7 +318,8 @@ proc sys_connect(p, fd, uaddr, len) {
         }
         sock_sleep(p, seen, -1)
     }
-    return 0 - EINTR
+    __poke64(d + FD_POS, __peek64(d + FD_POS) | SOCK_CALLS)
+    return CALL_AGAIN
 }
 
 proc sys_accept(p, fd, uaddr, ulen, flags) {
@@ -337,8 +351,8 @@ proc sys_accept(p, fd, uaddr, ulen, flags) {
                 break
             }
             sock_sleep(p, seen, -1)
-            if __peek64(p + P_KILL) != 0 {
-                sk := 0 - EINTR
+            if called_away(p) != 0 {
+                sk := CALL_AGAIN
             }
         }
     }
@@ -411,12 +425,15 @@ proc sock_send_stream(p, d, ubuf, n, msg_flags) {
                 }
                 return r
             }
+            if called_away(p) != 0 {
+                return cut_short(done)
+            }
             sock_sleep(p, seen, -1)
         } elif done > 0 {
             break
         } else {
             if r == 0 - EPIPE and (msg_flags & MSG_NOSIGNAL) == 0 {
-                proc_signal(p, SIGPIPE)
+                signal_by(p, p, SIGPIPE, SI_USER)
             }
             return r
         }
@@ -483,7 +500,7 @@ proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
         return 0
     }
     alloc done := 0
-    loop __peek64(p + P_KILL) == 0 {
+    loop 1 {
         alloc seen := net_events
         alloc r := 0
         if stream {
@@ -494,6 +511,9 @@ proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
         if r == NET_EAGAIN {
             if sock_waits(d, msg_flags) == 0 {
                 return r
+            }
+            if called_away(p) != 0 {
+                return cut_short(done)
             }
             sock_sleep(p, seen, -1)
             continue
@@ -518,7 +538,7 @@ proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
             return done
         }
     }
-    return 0 - EINTR
+    return 0
 }
 
 proc sys_sendto(p, fd, ubuf, n, msg_flags, uaddr, len) {

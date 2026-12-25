@@ -1,0 +1,672 @@
+;;;omg
+# Handlers for signals: when they run, what they find out, what they interrupt
+# and what comes after them (tools/os/kernel/handlers.omg). tests/os-boot.sh runs
+# this on OMG-OS and on Linux, and both must print the same.
+
+alloc EINTR_IS := -4
+alloc RESTORER := 0x04000000        # flags of sigaction
+alloc INFO := 4
+alloc ON_ALT := 0x08000000
+alloc RESTART := 0x10000000
+alloc NODEFER := 0x40000000
+alloc RESETHAND := 0x80000000
+alloc NOCLDWAIT := 2
+
+alloc code := 0                     # a page of machine code
+alloc act := 0                      # room for a struct sigaction, and one that was
+alloc was := 0
+alloc box := 0                      # other results
+alloc set_x := 0                    # small procs in machine code
+alloc get_x := 0
+alloc load_from := 0
+alloc divide := 0
+alloc no_code := 0
+alloc trap := 0
+alloc switch_off := 0
+alloc give_back := 0
+
+alloc runs := 0                     # how often a handler ran, and what the last one saw
+alloc last_sig := 0
+alloc last_code := 0
+alloc last_pid := 0
+alloc last_mask := 0
+alloc order := 0
+alloc last_status := 0
+alloc last_value := 0
+alloc last_x := 0
+alloc last_alt := 0
+alloc last_sp := 0
+alloc last_addr := 0
+alloc last_ip := 0
+alloc skip := 0
+alloc tell := 0                     # a pipe that a handler writes to
+
+proc call(nr, a, b, c, d) {
+    return __syscall(nr, a, b, c, d, 0, 0)
+}
+
+proc s32(v) {
+    return (v << 32) >> 32
+}
+
+# === Handlers ===============================================================
+
+# Machine code from hexadecimal digits, at a place of the page.
+proc put_code(at, digits) {
+    alloc p := text(digits)
+    alloc i := 0
+    alloc v := 0
+    loop __peek8(p) != 0 {
+        alloc c := __peek8(p)
+        if c != 32 {
+            c := c - 48
+            if c > 9 { c := c - 39 }
+            v := (v << 4 | c) & 255
+            i := i + 1
+            if i % 2 == 0 { __poke8(code + at + i // 2 - 1, v) }
+        }
+        p := p + 1
+    }
+    return code + at
+}
+
+# The kernel passes what a handler gets in registers, and a proc wants it on the
+# stack.
+proc as_handler(at, what) {
+    # push rdi; push rsi; push rdx; mov rax, proc; call rax; add rsp, 24; ret
+    put_code(at, "57 56 52 48b80000000000000000 ffd0 4883c418 c3")
+    __poke64(code + at + 5, what)
+    return code + at
+}
+
+proc note(sig, info, context) {
+    runs := runs + 1
+    order := order * 100 + sig
+    last_sig := sig
+    last_code := s32(__peek32(info + 8))
+    last_pid := __peek32(info + 16)
+    last_status := __peek32(info + 24)
+    last_value := __peek64(info + 24)
+    last_addr := __peek64(info + 16)
+    last_ip := __peek64(context + 40 + 128)
+    last_x := __icall0(get_x)
+    __icall1(set_x, 99)
+    call(14, 0, 0, box + 64, 8)
+    last_mask := __peek64(box + 64)
+    call(131, 0, box + 128, 0, 0)
+    last_alt := __peek32(box + 136)
+    last_sp := __peek64(context + 40 + 120)
+    if tell != 0 { call(1, tell, info, 1, 0) }
+    if skip != 0 {
+        # Go on behind the instruction that went wrong, with 4711 as its result.
+        __poke64(context + 40 + 128, last_ip + skip)
+        __poke64(context + 40 + 104, 4711)
+    }
+    return 0
+}
+
+alloc noted := 0
+
+alloc said := 0
+
+proc handle(sig, handler, flags, held) {
+    __poke64(act, handler)
+    __poke64(act + 8, flags | RESTORER | INFO)
+    __poke64(act + 16, give_back)
+    __poke64(act + 24, held)
+    return call(13, sig, act, was, 8)
+}
+
+proc setup() {
+    act := mem + 0x10000
+    was := act + 64
+    box := act + 256
+    code := __syscall(9, 0, 4096, 3, 34, -1, 0)
+    give_back := put_code(0, "b80f000000 0f05")         # mov eax, 15; syscall
+    noted := as_handler(32, note)
+    said := as_handler(64, change_alt)
+    set_x := put_code(96, "66480f6e442408 c3")          # movq xmm0, [rsp+8]; ret
+    get_x := put_code(128, "66480f7ec0 c3")             # movq rax, xmm0; ret
+    load_from := put_code(160, "488b442408 488b00 c3")  # mov rax, [rsp+8]; mov rax, [rax]; ret
+    divide := put_code(192, "b801000000 31d2 31c9 f7f1 c3")     # eax = 1; edx = ecx = 0; div ecx; ret
+    no_code := put_code(224, "0f0b c3")                 # ud2; ret
+    trap := put_code(256, "cc c3")                      # int3; ret
+    switch_off := put_code(288, "fa c3")                # cli; ret
+    call(10, code, 4096, 5, 0)
+    return 0
+}
+
+proc fresh() {
+    runs := 0
+    order := 0
+    last_sig := 0
+    last_code := 0
+    last_pid := 0
+    return 0
+}
+
+# === One Program ============================================================
+
+proc test_simple() {
+    got("the first handler", handle(10, noted, 0, 0))
+    got("there was none", __peek64(was))
+    fresh()
+    __icall1(set_x, 1234)
+    got("a signal to oneself", kill(my_pid(), 10))
+    got("the handler ran", runs)
+    got("for signal", last_sig)
+    got("sent by a program", last_code)
+    got("which one", last_pid == my_pid())
+    got("held back in it", last_mask)
+    got("floating point starts empty in it", last_x)
+    got("and is what it was after it", __icall0(get_x))
+    got("the mask too", mask(0, 0))
+    got("from a call for threads", call(234, my_pid(), my_pid(), 10, 0))
+    got("the reason", last_code)
+    got("asking for the handler", call(13, 10, 0, was, 8))
+    got("is this one", __peek64(was) == noted)
+    got("with these flags", __peek64(was + 8))
+    got("no handler for SIGKILL", handle(9, noted, 0, 0))
+    got("nor for SIGSTOP", handle(19, noted, 0, 0))
+    got("nor for 65", handle(65, noted, 0, 0))
+    got("but for the last", handle(64, noted, 0, 0))
+    fresh()
+    kill(my_pid(), 64)
+    got("which runs", last_sig)
+    got("none from address 1000", call(13, 10, 1000, 0, 8))
+
+    handle(10, noted, 0, 0x2800)
+    fresh()
+    kill(my_pid(), 10)
+    got("a handler that holds back others", last_mask)
+    handle(10, noted, NODEFER, 0x40100)
+    fresh()
+    kill(my_pid(), 10)
+    got("nothing, not even itself", last_mask)
+    handle(10, noted, RESETHAND, 0)
+    fresh()
+    kill(my_pid(), 10)
+    got("a handler for once", runs)
+    call(13, 10, 0, was, 8)
+    got("is gone", __peek64(was))
+    alloc pid := new_child()
+    if pid == 0 {
+        kill(my_pid(), 10)
+        quit(0)
+    }
+    ended("and the next signal ends the program", pid)
+    return 0
+}
+
+proc test_held() {
+    handle(10, noted, 0, 0)
+    handle(12, noted, 0, 0)
+    mask(0, 0xA00)
+    fresh()
+    kill(my_pid(), 12)
+    kill(my_pid(), 10)
+    kill(my_pid(), 10)
+    got("held back", runs)
+    call(127, box, 8, 0, 0)
+    got("they wait", __peek64(box))
+    mask(1, 0xA00)
+    got("then they run", runs)
+    got("the last one first", order)
+    call(127, box, 8, 0, 0)
+    got("and none waits", __peek64(box))
+
+    mask(0, 0x200)
+    kill(my_pid(), 10)
+    signal(10, 1)
+    fresh()
+    handle(10, noted, 0, 0)
+    mask(1, 0x200)
+    got("ignored while it waits, it is gone", runs)
+
+    # For the length of one call.
+    mask(0, 0x200)
+    kill(my_pid(), 10)
+    __poke64(box, 0)
+    fresh()
+    got("wait with another mask", call(130, box, 8, 0, 0))
+    got("the handler ran", runs)
+    got("with that mask", last_mask)
+    got("and the old one is back", mask(1, 0x200))
+    mask(0, 0x200)
+    kill(my_pid(), 10)
+    fresh()
+    __poke64(box, 0)
+    got("ppoll", __syscall(271, 0, 0, 0, box, 8, 0))
+    got("the handler ran", runs)
+    kill(my_pid(), 10)
+    __poke64(box + 8, box)
+    __poke64(box + 16, 8)
+    got("pselect", __syscall(270, 0, 0, 0, 0, 0, box + 8))
+    got("the handler ran", runs)
+    __poke64(box + 24, 0)
+    __poke64(box + 32, 1000000)
+    got("ppoll without a signal", __syscall(271, 0, 0, box + 24, box, 8, 0))
+    got("the old mask is back", mask(1, 0x200))
+    got("a mask of another size", __syscall(271, 0, 0, 0, box, 4, 0))
+    return 0
+}
+
+# === Calls That Are Cut Short ===============================================
+
+# A child that sends us signal 10 after a while, and then does what `then` says.
+proc child_sends(then) {
+    alloc parent := my_pid()
+    alloc pid := new_child()
+    if pid != 0 {
+        return pid
+    }
+    sleep(120)
+    kill(parent, 10)
+    sleep(120)
+    if then != 0 { call(1, wr, text("late"), 4, 0) }
+    return quit(3)
+}
+
+proc test_calls() {
+    alloc i := 0
+    loop i < 2 {
+        if i == 0 {
+            say("calls that a signal cuts short")
+        } else {
+            say("and with SA_RESTART")
+        }
+        say_end()
+        handle(10, noted, i * RESTART, 0)
+        pipe(0)
+        fresh()
+        alloc pid := child_sends(1)
+        got("  read", read(rd, box, 100))
+        got("  runs", runs)
+        wait_for(pid, 0)
+        got("  runs", runs)
+        pid := child_sends(0)
+        got("  wait", wait_for(pid, 0) == pid)
+        wait_for(pid, 0)
+        # A pipe that is full: what fits goes in.
+        pid := child_sends(0)
+        got("  what a full pipe took", write(wr, mem + 0x20000, 100000) > 1000)
+        wait_for(pid, 0)
+        if i == 0 {
+            pid := child_sends(0)
+            got("  and then", write(wr, mem + 0x20000, 100000))
+            wait_for(pid, 0)
+        }
+        pid := child_sends(0)
+        __poke64(box, 5)
+        __poke64(box + 8, 0)
+        got("  sleep", call(35, box, box + 16, 0, 0))
+        got("  what was left", __peek64(box + 16))
+        wait_for(pid, 0)
+        pid := child_sends(0)
+        got("  poll", __syscall(7, 0, 0, 3000, 0, 0, 0))
+        wait_for(pid, 0)
+        pid := child_sends(0)
+        got("  select", __syscall(23, 0, 0, 0, 0, 0, 0))
+        wait_for(pid, 0)
+        pid := child_sends(0)
+        got("  pause", call(34, 0, 0, 0, 0))
+        wait_for(pid, 0)
+        pid := child_sends(0)
+        __poke64(box, 0x800)
+        got("  waiting for another signal", call(128, box, 0, 0, 8))
+        wait_for(pid, 0)
+        close(rd)
+        close(wr)
+        i := i + 1
+    }
+    # A signal that has no effect cuts nothing short.
+    signal(10, 1)
+    pipe(0)
+    alloc pid := child_sends(1)
+    got("a signal that is ignored", read(rd, box, 100))
+    wait_for(pid, 0)
+    close(rd)
+    fresh()
+    handle(13, noted, 0, 0)
+    got("a pipe that nobody reads", write(wr, box, 10))
+    got("the handler for that", last_sig)
+    got("sent by oneself", last_pid == my_pid())
+    close(wr)
+    signal(13, 0)
+    return 0
+}
+
+# A socket that waits for a call.
+proc test_accept() {
+    handle(10, noted, 0, 0)
+    alloc fd := call(41, 1, 1, 0, 0)
+    __memset(box, 0, 32)
+    __poke16(box, 1)
+    __poke64(box + 3, my_pid() + 100000)
+    got("listen", call(49, fd, box, 12, 0) + call(50, fd, 5, 0, 0))
+    alloc pid := child_sends(0)
+    got("accept", call(43, fd, 0, 0, 0))
+    wait_for(pid, 0)
+    close(fd)
+    return 0
+}
+
+# === Alarms =================================================================
+
+proc set_timer(first, every) {
+    __poke64(box, 0)
+    __poke64(box + 8, every * 1000)
+    __poke64(box + 16, 0)
+    __poke64(box + 24, first * 1000)
+    return call(38, 0, box, box + 32, 0)
+}
+
+proc test_alarm() {
+    handle(14, noted, 0, 0)
+    fresh()
+    got("no alarm yet", call(37, 100, 0, 0, 0))
+    got("now there is one", call(37, 0, 0, 0, 0))
+    got("and no more", call(37, 0, 0, 0, 0))
+    got("a timer", set_timer(50, 30))
+    got("there was none", __peek64(box + 32) + __peek64(box + 40) + __peek64(box + 48) + __peek64(box + 56))
+    call(34, 0, 0, 0, 0)
+    got("the first one", runs)
+    got("from the kernel", last_code)
+    call(34, 0, 0, 0, 0)
+    call(34, 0, 0, 0, 0)
+    got("two more", runs)
+    got("asking for it", call(36, 0, box, 0, 0))
+    got("each time after", __peek64(box) * 1000000 + __peek64(box + 8))
+    got("and now some time is left", __peek64(box + 24) > 0 and __peek64(box + 24) <= 30000)
+    # While it runs, a program has all its registers.
+    alloc at := runs + 5
+    alloc a := 1
+    alloc b := 0
+    loop runs < at {
+        a := a + 1
+        b := b + 1
+        if a != b + 1 { at := 0 }
+    }
+    got("a program that computes goes on right", at != 0)
+    alloc pid := new_child()
+    if pid == 0 {
+        fresh()
+        sleep(150)
+        quit(runs)
+    }
+    loop wait_for(pid, 0) == EINTR_IS { }
+    got("a child has no timer", status)
+    set_timer(0, 0)
+    fresh()
+    sleep(80)
+    got("switched off", runs)
+    got("no such timer", call(38, 7, box, 0, 0))
+    __poke64(box + 24, 1000000)
+    got("nor such a time", call(38, 0, box, 0, 0))
+    pid := new_child()
+    if pid == 0 {
+        signal(14, 0)
+        set_timer(50, 0)
+        call(34, 0, 0, 0, 0)
+        quit(1)
+    }
+    ended("without a handler it ends the program", pid)
+    return 0
+}
+
+# === A Stack for Handlers ===================================================
+
+proc alt(at, how, size) {
+    __poke64(box, at)
+    __poke64(box + 8, how)
+    __poke64(box + 16, size)
+    return call(131, box, box + 32, 0, 0)
+}
+
+alloc alt_at := 0
+
+proc change_alt(sig, info, context) {
+    got("  not while it is used", alt(alt_at, 0, 8192))
+    return 0
+}
+
+proc test_alt_stack() {
+    alt_at := mem + 0x30000
+    got("a stack for handlers", alt(alt_at, 0, 16384))
+    got("there was none", __peek32(box + 40))
+    got("too small", alt(alt_at, 0, 1000))
+    got("a strange flag", alt(alt_at, 8, 16384))
+    fresh()
+    handle(10, noted, 0, 0)
+    kill(my_pid(), 10)
+    got("not used unless a handler asks for it", last_alt)
+    handle(10, noted, ON_ALT, 0)
+    kill(my_pid(), 10)
+    got("used", last_alt)
+    handle(12, said, ON_ALT, 0)
+    kill(my_pid(), 12)
+    got("the old stack is another", last_sp < alt_at or last_sp > alt_at + 16384)
+    alloc pid := new_child()
+    if pid == 0 {
+        call(131, 0, box + 32, 0, 0)
+        got("a child has it too", __peek64(box + 32) == alt_at)
+        alt(4096, 0, 8192)
+        kill(my_pid(), 10)
+        quit(1)
+    }
+    ended("one that is no memory ends the program", pid)
+    alt(0, 2, 0)
+    call(131, 0, box + 32, 0, 0)
+    got("switched off", __peek32(box + 40))
+    kill(my_pid(), 10)
+    got("not used then", last_alt)
+    return 0
+}
+
+# === Faults =================================================================
+
+proc test_faults() {
+    fresh()
+    __icall1(set_x, 5)
+    handle(11, noted, 0, 0)
+    skip := 3
+    got("read what is not there", __icall1(load_from, 0x5000))
+    got("signal", last_sig)
+    got("why", last_code)
+    got("where", last_addr)
+    got("in that instruction", last_ip - load_from)
+    got("floating point is left alone", __icall0(get_x))
+    alloc page := __syscall(9, 0, 4096, 0, 34, -1, 0)
+    got("read what one may not", __icall1(load_from, page))
+    got("why", last_code)
+    got("where", last_addr == page)
+    skip := 1
+    got("an instruction for the kernel", __icall0(switch_off))
+    got("why", last_code)
+    got("where", last_addr)
+    handle(8, noted, 0, 0)
+    skip := 2
+    got("divide by zero", __icall0(divide))
+    got("signal", last_sig)
+    got("why", last_code)
+    got("where", last_addr - divide)
+    handle(4, noted, 0, 0)
+    got("no instruction", __icall0(no_code))
+    got("signal", last_sig)
+    got("why", last_code)
+    got("where", last_addr - no_code)
+    skip := 0
+    handle(5, noted, 0, 0)
+    __icall0(trap)
+    got("a breakpoint: signal", last_sig)
+    got("why", last_code)
+    got("it stands behind it", last_ip - trap)
+
+    alloc pid := new_child()
+    if pid == 0 {
+        mask(0, 0x400)
+        __icall1(load_from, 0x5000)
+        quit(1)
+    }
+    ended("a fault that is held back ends the program", pid)
+    pid := new_child()
+    if pid == 0 {
+        handle(11, noted, ON_ALT, 0)
+        alt(4096, 0, 8192)
+        __icall1(load_from, 0x5000)
+        quit(1)
+    }
+    ended("so does one in the way to the handler", pid)
+    signal(11, 0)
+    signal(8, 0)
+    signal(4, 0)
+    signal(5, 0)
+    pid := new_child()
+    if pid == 0 { quit(__icall1(load_from, 0x5000)) }
+    ended("without a handler: memory", pid)
+    pid := new_child()
+    if pid == 0 { quit(__icall0(divide)) }
+    ended("division", pid)
+    pid := new_child()
+    if pid == 0 { quit(__icall0(no_code)) }
+    ended("instruction", pid)
+    pid := new_child()
+    if pid == 0 { quit(__icall0(trap)) }
+    ended("breakpoint", pid)
+    pid := new_child()
+    if pid == 0 {
+        signal(8, 1)
+        quit(__icall0(divide))
+    }
+    ended("ignored", pid)
+    return 0
+}
+
+# === Children, and Signals With a Value =====================================
+
+proc test_children() {
+    handle(17, noted, RESTART, 0)
+    fresh()
+    alloc pid := new_child()
+    if pid == 0 { quit(7) }
+    ended("a child", pid)
+    got("its parent hears of it", last_sig)
+    got("which", last_pid == pid)
+    got("it ended by itself", last_code)
+    got("with", last_status)
+    pid := new_child()
+    if pid == 0 {
+        got("a child has the handlers", call(13, 17, 0, was, 8) == 0 and __peek64(was) == noted)
+        kill(my_pid(), 9)
+    }
+    ended("another", pid)
+    got("ended by a signal", last_code)
+    got("which", last_status)
+    handle(17, noted, NOCLDWAIT, 0)
+    fresh()
+    pid := new_child()
+    if pid == 0 { quit(7) }
+    got("nobody asks how it ended", wait_for(pid, 0))
+    signal(17, 0)
+
+    # sigqueue
+    handle(12, noted, 0, 0)
+    __memset(box, 0, 128)
+    __poke32(box + 8, -1)
+    __poke32(box + 16, 77)
+    __poke64(box + 24, 123456789012)
+    got("a signal with a value", call(129, my_pid(), 12, box, 0))
+    got("sent so", last_code)
+    got("from whom it says", last_pid)
+    got("the value", last_value)
+    pid := new_child()
+    if pid == 0 {
+        sleep(3000)
+        quit(0)
+    }
+    __poke32(box + 8, 0)
+    got("nobody is somebody else", call(129, pid, 12, box, 0))
+    __poke32(box + 8, -1)
+    got("but it can be sent", call(129, pid, 9, box, 0))
+    ended("and does what it does", pid)
+
+    # Those that are read.
+    mask(0, 0x800)
+    __poke64(box, 0x800)
+    alloc fd := call(289, -1, box, 8, 0)
+    kill(my_pid(), 12)
+    got("read a signal", read(fd, box, 200))
+    got("which", __peek32(box))
+    got("from", __peek32(box + 12) == my_pid())
+    close(fd)
+    __memset(box, 0, 256)
+    __poke64(box, 0x800)
+    kill(my_pid(), 12)
+    got("wait for one", call(128, box, box + 16, 0, 8))
+    got("from", __peek32(box + 32) == my_pid())
+    mask(1, 0x800)
+    # One that is not held back: the handler does not run, but without a handler
+    # it has its usual effect.
+    __poke64(box, 0x800)
+    fresh()
+    pid := child_sends_12()
+    got("wait for one that has a handler", call(128, box, 0, 0, 8))
+    got("which did not run", runs)
+    wait_for(pid, 0)
+    pid := new_child()
+    if pid == 0 {
+        signal(12, 0)
+        child_sends_12()
+        got("still here", call(128, box, 0, 0, 8))
+        quit(0)
+    }
+    ended("wait for one that ends the program", pid)
+    return 0
+}
+
+proc child_sends_12() {
+    alloc parent := my_pid()
+    alloc pid := new_child()
+    if pid == 0 {
+        sleep(100)
+        kill(parent, 12)
+        quit(0)
+    }
+    return pid
+}
+
+# What the kernel says about a program: the mask of the signals with a handler.
+proc test_status() {
+    handle(10, noted, 0, 0)
+    handle(12, noted, 0, 0)
+    signal(10, 1)
+    alloc fd := open(text("/proc/self/status"), 0)
+    alloc n := read(fd, mem + 0x40000, 8000)
+    close(fd)
+    alloc i := 0
+    loop i < n {
+        if __peek32(mem + 0x40000 + i) == 0x43676953 { show("handlers", mem + 0x40000 + i + 8, 16) }
+        if __peek32(mem + 0x40000 + i) == 0x49676953 { show("ignored", mem + 0x40000 + i + 8, 16) }
+        i := i + 1
+    }
+    return 0
+}
+
+proc main() {
+    raw_start()
+    setup()
+    test_simple()
+    test_held()
+    test_calls()
+    test_accept()
+    test_alarm()
+    test_alt_stack()
+    test_faults()
+    test_children()
+    test_status()
+    say("signals done")
+    say_end()
+    return quit(0)
+}
+
+main()
