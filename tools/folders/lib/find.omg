@@ -1,0 +1,312 @@
+;;;omg
+
+# tools/folders/lib/find.omg: computers on this network that have folders for others
+#
+#     find.all(argv, proc(c) { emit f"{c.name}  {c.url}" })
+#
+# Most say so by themselves (DNS-SD): a NAS, a Mac, Linux. The service of tools/names asks
+# them. Windows has another way, WS-Discovery: a question to everybody, and whoever answers
+# is asked for its name.
+#
+# Each way takes a few seconds in a program of its own, `argv` and then its name, and what it
+# finds is said as soon as it is known: {name, kind, url}.
+
+import "std/json" as json
+import "std/str" as str
+import "../../names/address.omg" as names
+import "../../names/front.omg" as front
+import "../../names/message.omg" as message
+import "../../names/questions.omg" as questions
+import "../../unix/lib/nets.omg" as nets
+import "address.omg" as address
+
+# --- all at the same time -------------------------------------------------------------------------
+
+alloc WAYS := ["_smb._tcp", "_sftp-ssh._tcp", "_ssh._tcp", "windows"]
+alloc LONGEST := 15_000             # ms
+
+# Says each computer once. Gives how many there were.
+proc all(argv, found) {
+    alloc running := []
+    for way in WAYS {
+        alloc p := process_start([*argv, way], {stdin: "null", stdout: "pipe", stderr: "null", group: true})
+        append(running, {p: p, parts: []})
+    }
+    alloc known := {}
+    alloc until := clock_ms() + LONGEST
+    alloc count := 0
+    loop length(running) > 0 {
+        alloc left := until - clock_ms()
+        alloc ready := left > 0 ? tcp_poll([r.p.stdout for r in running], [], left)[0] : []
+        if length(ready) == 0 {
+            # whoever has not come back by now will not
+            for r in running { process_kill(r.p.pid, true) }
+        }
+        for r in running[:] {
+            if length(ready) > 0 and r.p.stdout not in ready { continue }
+            alloc b := tcp_read(r.p.stdout, 65536)
+            if length(b) > 0 {
+                append(r.parts, bytes_to_string(b))
+                continue
+            }
+            tcp_close(r.p.stdout)
+            process_wait(r.p.process, -1)
+            running := [x for x in running if x.p.pid != r.p.pid]
+            for line in str.split(list_join(r.parts, ""), "\n") {
+                if line == "" { continue }
+                alloc c := json.parse(line)
+                # one computer may say it in several ways: ssh and sftp, or Samba and Windows
+                alloc key := f"{c.kind} {_plain(c.name)}"
+                if has_key(known, key) or has_key(known, c.url) { continue }
+                known[key] := true
+                known[c.url] := true
+                count += 1
+                found(c)
+            }
+        }
+    }
+    return count
+}
+proc _plain(name) {
+    alloc out := ""
+    for c in str.to_lower(name) { if c >= "a" and c <= "z" or c >= "0" and c <= "9" or c > "~" { out += c } }
+    return out
+}
+
+# One of the ways: a line of JSON for each computer.
+proc one(way) {
+    try {
+        for c in way == "windows" ? by_windows() : by_names(way) { emit json.stringify(c) }
+    } except e { }          # nobody can be asked: then there is nobody
+    return none
+}
+
+# --- those that say so ----------------------------------------------------------------------------
+
+# The port of the service is another one in tests.
+proc by_names(type) {
+    alloc out := []
+    alloc kind := type == "_smb._tcp" ? "smb" : "sftp"
+    for s in questions.services(type, int(env_get("OMG_NAMES_PORT") ?? f"{questions.PORT}")) {
+        if s.host == "" or s.port == 0 { continue }
+        alloc c := named(s.name, kind, s.host, s.port)
+        if c != none { append(out, c) }
+    }
+    return out
+}
+
+# What comes from the network is an address only if it can be read as one.
+proc named(name, kind, host, port) {
+    loop length(host) > 0 and host[length(host) - 1] == "." { host := host[:length(host) - 1] }
+    alloc usual := kind == "smb" ? 445 : 22
+    alloc shown := ""
+    for c in str.trim(name) { if c >= " " and c != "\x7f" and length(shown) < 80 { shown += c } }
+    try {
+        alloc a := address.computer(f"{kind}://{":" in host ? f"[{host}]" : host}{port == usual ? "" : f":{port}"}")
+        return {name: shown == "" ? host : shown, kind: kind, url: a.text}
+    } except e { return none }
+}
+
+# --- Windows: WS-Discovery, and the Devices Profile for Web Services -------------------------------------
+
+alloc GROUP := "239.255.255.250"
+alloc PORT := 3702
+alloc TIMES := [0, 400, 1000]       # ms, at which everybody is asked
+alloc LISTEN := 2600
+alloc MOST := 60                    # computers that are asked for their name
+alloc ANSWER := 1200                # ms for that
+alloc NAMES := 2500                 # and for the address of their names
+alloc LARGEST := 200_000
+
+alloc ENVELOPE := "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:wsd=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\"><soap:Header>"
+
+proc _probe() {
+    return ENVELOPE + "<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To><wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</wsa:Action><wsa:MessageID>urn:uuid:" + uuid() + "</wsa:MessageID></soap:Header><soap:Body><wsd:Probe><wsd:Types>wsdp:Device</wsd:Types></wsd:Probe></soap:Body></soap:Envelope>"
+}
+# Where is it? For those who only say who they are.
+proc _where(device) {
+    return ENVELOPE + "<wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To><wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Resolve</wsa:Action><wsa:MessageID>urn:uuid:" + uuid() + "</wsa:MessageID></soap:Header><soap:Body><wsd:Resolve><wsa:EndpointReference><wsa:Address>" + device + "</wsa:Address></wsa:EndpointReference></wsd:Resolve></soap:Body></soap:Envelope>"
+}
+proc _get(device) {
+    return ENVELOPE + "<wsa:To>" + device + "</wsa:To><wsa:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/Get</wsa:Action><wsa:MessageID>urn:uuid:" + uuid() + "</wsa:MessageID><wsa:ReplyTo><wsa:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:Address></wsa:ReplyTo><wsa:From><wsa:Address>urn:uuid:" + uuid() + "</wsa:Address></wsa:From></soap:Header><soap:Body/></soap:Envelope>"
+}
+proc uuid() {
+    alloc b := random_bytes(16)
+    b[6] := b[6] & 15 | 64
+    b[8] := b[8] & 63 | 128
+    alloc out := ""
+    for i, x in b { out += (i in [4, 6, 8, 10] ? "-" : "") + "0123456789abcdef"[x >> 4] + "0123456789abcdef"[x & 15] }
+    return out
+}
+
+proc by_windows() {
+    # One socket for each address of this computer: so everybody hears it, in all networks.
+    alloc sockets := []
+    for a in _mine() { try { append(sockets, udp_open(a, 0)) } except e { } }
+    alloc met := {}
+    alloc order := []
+    alloc start := clock_ms()
+    alloc asked := 0
+    loop length(sockets) > 0 {
+        alloc now := clock_ms() - start
+        if now >= LISTEN { break }
+        if asked < length(TIMES) and now >= TIMES[asked] {
+            asked += 1
+            for h in sockets { try { udp_send(h, string_bytes(_probe()), GROUP, PORT) } except e { } }
+        }
+        alloc until := asked < length(TIMES) ? TIMES[asked] : LISTEN
+        for h in tcp_poll(sockets, [], until > now ? until - now : 0)[0] {
+            alloc got := none
+            try { got := udp_recv(h, 0) } except e { }
+            if got == none { continue }
+            alloc m := answered(bytes_to_string(got[0]))
+            # the address in the message is only believed as far as it is the one that it came from
+            if m == none or has_key(met, got[1]) or length(order) >= MOST { continue }
+            if m.port == none {
+                try { udp_send(h, string_bytes(_where(m.device)), GROUP, PORT) } except e { }
+                continue
+            }
+            met[got[1]] := true
+            append(order, {host: got[1], port: m.port, path: m.path, device: m.device})
+        }
+    }
+    for h in sockets { tcp_close(h) }
+    for m in order {
+        m.name := none
+        try { m.name := computer_in(_asked(m)) } except e { }
+    }
+    alloc computers := [m for m in order if m.name != none]
+    _better(computers)
+    alloc out := []
+    for m in computers {
+        alloc c := named(m.name, "smb", m.host, 445)
+        if c != none { append(out, c) }
+    }
+    return out
+}
+proc _mine() {
+    # OMG OS says which one it has; elsewhere the system chooses the way
+    try {
+        alloc a := nets.said(nets.status(), "address")
+        if a != "" { return [str.split(a, "/")[0]] }
+    } except e { }
+    return ["0.0.0.0"]
+}
+# NAME.local is the better address, because it stays; but only if that is the same computer. The
+# service of tools/names is asked for all of them at once.
+proc _better(list) {
+    alloc port := int(env_get("OMG_NAMES_PORT") ?? f"{questions.PORT}")
+    alloc h := udp_open("127.0.0.1", 0)
+    alloc waits := {}
+    try {
+        for i, m in list {
+            alloc low := str.to_lower(m.name)
+            alloc plain := length(low) < 64
+            for c in low { if not (c >= "a" and c <= "z" or c >= "0" and c <= "9" or c == "-") { plain := false } }
+            if not plain { continue }
+            udp_send(h, message.write({id: i + 1, flags: message.ASK_OTHERS, questions: [{name: low + ".local", kind: message.A}]}), front.HOST, port)
+            waits[f"{i + 1}"] := low + ".local"
+        }
+        alloc until := clock_ms() + NAMES
+        loop length(waits) > 0 {
+            alloc left := until - clock_ms()
+            alloc got := left > 0 ? udp_recv(h, left) : none
+            if got == none { break }
+            alloc a := message.read(got[0])
+            if a == none or not has_key(waits, a.id) { continue }
+            alloc m := list[a.id - 1]
+            for r in a.answers { if r.kind == message.A and names.text(r.data) == m.host { m.host := waits[a.id] } }
+            dict_delete(waits, f"{a.id}")
+        }
+    } except e { }          # nobody to ask
+    tcp_close(h)
+    return none
+}
+
+# What an answer to everybody says: {device, port, path}, or none if it is something else.
+# `port` is none when it does not say where to ask.
+proc answered(t) {
+    alloc m := inside(t, "ProbeMatch") ?? inside(t, "ResolveMatch")
+    alloc device := inside(m, "Address")
+    if device == none or length(device) > 200 or "&" in device or "<" in device { return none }
+    device := str.trim(device)
+    alloc at := inside(m, "XAddrs")
+    if at == none { return {device: device, port: none, path: none} }
+    for word in str.split(str.trim(at), " ") {
+        if word[:7] != "http://" { continue }
+        alloc rest := word[7:]
+        alloc slash := str_find(rest, "/")
+        alloc host := slash < 0 ? rest : rest[:slash]
+        alloc path := slash < 0 ? "/" : rest[slash:]
+        # an address of version 6 has colons of its own
+        alloc from := str_find(host, "]")
+        alloc colon := str_find(host, ":", from < 0 ? 0 : from)
+        alloc port := colon < 0 ? "80" : host[colon + 1:]
+        if port == "" or length(port) > 5 or length(path) > 500 { continue }
+        alloc right := true
+        for c in port { if c < "0" or c > "9" { right := false } }
+        for c in path { if c <= " " or c > "~" { right := false } }
+        if right and int(port) > 0 and int(port) < 65536 { return {device: device, port: int(port), path: path} }
+    }
+    return none
+}
+# "NAS/Workgroup:HOME" in what it says of itself, or none if it is no computer (a printer).
+proc computer_in(t) {
+    alloc name := inside(t, "Computer")
+    if name == none { return none }
+    for sign in ["/", "\\"] {
+        alloc at := str_find(name, sign)
+        if at >= 0 { name := name[:at] }
+    }
+    name := str.trim(name)
+    return name == "" ? none : name
+}
+# What is in the first element of XML with this name, whatever stands before the colon.
+proc inside(t, name) {
+    if t == none { return none }
+    alloc at := 0
+    loop true {
+        at := str_find(t, "<", at)
+        if at < 0 { return none }
+        alloc end := str_find(t, ">", at)
+        if end < 0 { return none }
+        alloc tag := t[at + 1:end]
+        alloc word := tag
+        for i, c in tag { if c in " \t\r\n/" {
+            if i == 0 { word := "" } else { word := tag[:i] }
+            break
+        } }
+        alloc colon := str_find(word, ":")
+        if word != "" and word[colon + 1:] == name {
+            if tag[length(tag) - 1] == "/" { return "" }
+            alloc close := str_find(t, f"</{word}", end)
+            return close < 0 ? none : t[end + 1:close]
+        }
+        at := end
+    }
+}
+
+# Asks a computer what it is: a POST of HTTP to where the answer came from.
+proc _asked(m) {
+    alloc body := string_bytes(_get(m.device))
+    alloc h := tcp_connect(m.host, m.port, ANSWER)
+    try {
+        alloc b := string_bytes(f"POST {m.path} HTTP/1.1\r\nHost: {m.host}:{m.port}\r\nContent-Type: application/soap+xml\r\nContent-Length: {length(body)}\r\nConnection: close\r\n\r\n") + body
+        alloc at := 0
+        loop at < length(b) { at += tcp_write(h, b, at) }
+        alloc parts := []
+        alloc size := 0
+        alloc until := clock_ms() + ANSWER
+        loop size < LARGEST {
+            alloc left := until - clock_ms()
+            if left <= 0 or length(tcp_poll([h], [], left)[0]) == 0 { break }
+            alloc more := tcp_read(h, 65536)
+            if length(more) == 0 { break }
+            append(parts, bytes_to_string(more))
+            size += length(more)
+            # some keep the connection although they were asked not to
+            if str_find(list_join(parts, ""), ":Envelope>") >= 0 and str_find(list_join(parts, ""), "</") >= 0 { if inside(list_join(parts, ""), "Computer") != none { break } }
+        }
+        return list_join(parts, "")
+    } finally { tcp_close(h) }
+}
