@@ -16,6 +16,7 @@ mouse button on the background.
 | Look (`look`) | Light or dark, the size of everything from 100 % to 300 %, a colour or a picture for the background |
 | Keyboard (`keys`) | What is printed on the keys, and which programs the logo key starts together with another one |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
+| Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. Only on OMG OS |
 | This computer (`about`) | The system, the processor, the memory, and since when it is on |
 
 A change counts at once. It is written to `~/.config/omg/desktop.toml`,
@@ -24,18 +25,26 @@ of that file stays as it is, with its comments, and when somebody changes
 it by hand, this window shows that too. If the file is written in a way
 that the program does not know, it says so and leaves it alone.
 
+The network belongs to the computer and not to one user, so that page
+writes `/etc/network`, when "Use this" is pressed. The kernel ignores the
+whole file when one line makes no sense; the window checks each field by
+the same rules first. Then the page shows what the kernel says:
+that it is checking whether another computer has the address, that one
+has, or that all is well ([both files](../../os/README.md)).
+
 | File | |
 | ---- | - |
 | [`settings.omg`](settings.omg) | Opens the window |
 | [`window.omg`](window.omg) | The pages, and what a change does |
 | [`colors.omg`](colors.omg) | Squares of colour to choose from |
+| [`network.omg`](network.omg) | Reads and writes the network's files, and knows which addresses can be right |
 | [`computer.omg`](computer.omg) | What `/proc` and `/etc` say about the computer |
 
 ## Limits
 
 - The date and the time themselves cannot be set.
-- There are no pages for sound, the network and users yet. They come with
-  the parts of the system that they are about.
+- There are no pages for sound and users yet. They come with the parts of
+  the system that they are about.
 - Programs that are open keep their theme and scale until they are
   started again.
 - Time zones come from the system's own list where it has one, and from
