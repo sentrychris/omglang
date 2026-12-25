@@ -323,6 +323,11 @@ the calculator ([`calculator/`](../../tools/apps/calculator/README.md)):
   as one.
 - Suites: `tests/run.sh pictures calculator`.
 
+The installer ([`installer/`](../../tools/apps/installer/README.md)) is
+only the window. `omg-install --talk` does the work as root and must
+never trust it: whatever has to be checked before a disk is erased is
+checked in `tools/os/install/talk.omg` or below. Suite: `installer`.
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
@@ -371,7 +376,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `syscall.omg`, `syssock.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
-OMGFS 2 partition pre-loaded with 14 files, packs the same kernel
+OMGFS 2 partition pre-loaded with 15 files, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
 on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
@@ -397,7 +402,7 @@ powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox 
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS 2 + all 14 files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
+OMGFS 2 + all 15 files, the UEFI partition, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
@@ -462,8 +467,14 @@ runs the same code as a Linux program on disk images, cuts the power at random
 places and has `fsck.fat` judge the result (`tests/run.sh os`); it needs
 `dosfstools` and `mtools`.
 
-Stage 1 and 2 in `build_os.omg` serve the image and a disk with a GPT alike,
-so a change to either wants `tests/run.sh os-boot` with all parts.
+The installer is `tools/os/install/` (its README has the layout of an
+installed disk and the rules that keep other disks safe). On every system but
+OMG OS it may write to ordinary files only: keep it that way, and let nothing
+but `targets.omg` open a file for writing. Never try it, or a test of it, on a
+device that exists. On OMG OS it writes to `/dev/sdb` and the like, which are
+`kernel/blockdev.omg`; that asks for every write whether something on the disk
+is in use. Stage 1 and 2 in `build_os.omg` serve the image and an installed
+disk alike, so a change to either wants `tests/run.sh os-boot` with all parts.
 
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
 (about two minutes): it boots the image in QEMU and reads the kernel's

@@ -1,0 +1,447 @@
+;;;omg
+
+# tests/installer/installer_test.omg
+#
+# The window of the installer (tools/apps/installer) without a screen, with a user who
+# has a mouse and a keyboard, the real program behind it (tools/os/install/talk.omg)
+# and disks that are only in memory. Run from the root of the repository:
+#
+#     omg --build tests/installer/installer_test.omg installer_test
+#     OMG_FONTS=tools/draw/fonts ./installer_test [--quick]
+
+import "std/str" as str
+import "std/test" as test
+import "../../tools/ui/ui.omg" as ui
+import "../../tools/ui/core.omg" as core
+import "../../tools/os/install/choices.omg" as choices
+import "../../tools/os/install/look.omg" as look
+import "../../tools/os/install/talk.omg" as talk
+import "../../tools/os/omgfs.omg" as fs
+import "../../tools/os/install/engine.omg" as engine
+import "../../tools/apps/installer/pipes.omg" as pipes
+import "../../tools/apps/installer/window.omg" as window
+import "pretend.omg" as pretend
+
+alloc t := test.suite("installer")
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+alloc seed := [7]
+proc random(n) {
+    seed[0] := (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed[0] >> 8) % n
+}
+
+# --- a computer that is not there -------------------------------------------------------
+
+# Three disks: sda, which the system runs from, sdb, which is free and does with write
+# number k what bad(k) says, and sdc, which is too small. What the installer says
+# waits in `mail` until pump() delivers it.
+class Computer {
+    proc init(bad) {
+        self.sdb := pretend.new_disk({}, proc(k, at, n) { return bad(k) })
+        self.open := 0
+        self.deaf := false
+        self.there := true               # false when sdb was pulled out
+        self.off := false
+        self.why := ""                   # why it cannot be switched off
+        self.mail := []
+        self.stopped := false
+        self.talk := talk.begin()
+        self.about := {
+            hear: none, about: choices.about, system: pretend.system,
+            now: proc() { return 1_800_000_000 },
+            say: proc(line) { append(self.mail, line) },
+            disks: proc() { return self.disks() },
+            disk: proc(name) {
+                if name != "sdb" or not self.there { panic(f"there is no disk {name}") }
+                return self.opened()
+            },
+        }
+    }
+    # sdb, open. What is on it cannot be read when `deaf` is set.
+    proc opened() {
+        self.open += 1
+        alloc d := self.sdb
+        return {
+            name: "sdb", size: d.size, write: d.write,
+            read: proc(at, n) {
+                if self.deaf { panic("cannot be read") }
+                return d.read(at, n)
+            },
+            close: proc() {
+                self.open -= 1
+                return none
+            }
+        }
+    }
+    proc disks() {
+        alloc out := [
+            {name: "sda", size: 64_000_000_000, model: "Pretend", removable: true, use: "this system is running from it", lines: ["partition 1, 15 MB: files of OMG OS"]},
+            {name: "sdc", size: 1_000_000, model: "", removable: false, use: "it is too small", lines: []},
+        ]
+        if self.there { append(out, {name: "sdb", size: self.sdb.size, model: "Pretend 2", removable: false, use: "", lines: look.at(self.sdb)}) }
+        return out
+    }
+}
+
+proc open(computer) {
+    alloc win := ui.Window("Install OMG OS", 640, 520)
+    win.clock := proc() { return 1000 }
+    alloc s := window.Installer(win, {
+        zone: "Europe/Berlin",
+        off: proc() {
+            computer.off := true
+            return computer.why
+        },
+        start: proc(on_bytes, on_end) {
+            computer.tell := on_bytes
+            computer.end := on_end
+            return {
+                send: proc(b) { return talk.take(computer.about, computer.talk, str.trim(bytes_to_string(b))) },
+                stop: proc() {
+                    computer.stopped := true
+                    return none
+                }
+            }
+        }
+    })
+    s.computer := computer
+    return s
+}
+
+# Deliver `n` of the answers, or all with -1, cut up as a pipe may do that.
+proc pump(s, n) {
+    loop length(s.computer.mail) > 0 and n != 0 {
+        alloc b := string_bytes(list_pop(s.computer.mail, 0) + "\n")
+        alloc cut := random(length(b))
+        s.computer.tell(b[:cut])
+        s.computer.tell(b[cut:])
+        n -= 1
+    }
+    s.win.tick()
+    return none
+}
+
+# --- a user -----------------------------------------------------------------------------
+
+proc find(d, role, name) {
+    if d.role == role and str.starts_with(d.name, name) { return d }
+    for k in d.kids {
+        alloc f := find(k, role, name)
+        if f != none { return f }
+    }
+    return none
+}
+proc click(s, role, name) {
+    alloc d := find(s.win.describe(), role, name)
+    if d == none {
+        holds(f"there is a {role} {name}: {s.win.outline()}", false)
+        return none
+    }
+    alloc x := d.rect[0] + d.rect[2] // 2
+    alloc y := d.rect[1] + d.rect[3] // 2
+    s.win.handle(["down", x, y, 1])
+    s.win.handle(["up", x, y, 1])
+    s.win.tick()
+    return none
+}
+proc keys(s, list) {
+    for k in list { s.win.handle(["key", k, 0]) }
+    s.win.tick()
+    return none
+}
+proc type(s, field, text) {
+    s.win.set_focus(field)
+    s.win.handle(["key", "a", core.CTRL])
+    return keys(s, ["backspace", *letters(text)])
+}
+proc letters(text) { return [c == " " ? "space" : c for c in text] }
+proc said(s, line) { return str_find(s.win.outline(), line) >= 0 }
+proc can(s, button) {
+    alloc d := find(s.win.describe(), "button", button)
+    return d != none and str_find(list_join(d.states, " "), "disabled") < 0
+}
+
+# As far as the last question, with sdb.
+proc to_last(s) {
+    pump(s, -1)
+    s.list.choose(2, 0)
+    click(s, "button", "Go on")
+    type(s, s.name, "attic")
+    click(s, "button", "Go on")
+    return pump(s, -1)
+}
+
+# --- one page after the other -----------------------------------------------------------
+
+proc test_pages() {
+    alloc c := Computer(proc(k) { return "" })
+    alloc s := open(c)
+    s.win.tick()
+    holds("it says that it is looking", said(s, "Install OMG OS") and not can(s, "Go on"))
+    pump(s, -1)
+    holds("the disks", said(s, "sda, 64 GB, Pretend, can be pulled out") and said(s, "sdb, 136 MB, Pretend 2"))
+    holds("nothing is chosen to begin with", s.list.at == -1 and not can(s, "Go on"))
+    s.list.choose(0, 0)
+    s.win.tick()
+    holds("why one cannot be chosen", said(s, "sda cannot be chosen: this system is running from it.") and not can(s, "Go on"))
+    holds("and what is on it", said(s, "files of OMG OS"))
+    keys(s, ["enter"])
+    same("no key gets past that", s.at, "disks")
+    s.list.choose(1, 0)
+    holds("nor a disk that is too small", not can(s, "Go on"))
+    s.list.choose(2, 0)
+    s.win.tick()
+    holds("an empty one can be chosen", said(s, "looks empty") and can(s, "Go on"))
+    click(s, "button", "Look again")
+    pump(s, -1)
+    same("it stays chosen when the list is new", s.disk()["name"], "sdb")
+
+    click(s, "button", "Go on")
+    same("the next page", s.at, "computer")
+    holds("the zone that it was given", said(s, "text \"Europe/Berlin\""))
+    type(s, s.name, "my pc")
+    holds("a name that cannot be one", said(s, "Only letters, digits and hyphens can be in it.") and not can(s, "Go on"))
+    type(s, s.name, "attic")
+    holds("one that can", can(s, "Go on"))
+    click(s, "textbox", "Find a place")
+    keys(s, ["n", "e", "w", "space", "y"])
+    same("a place", s.found, ["America/New_York"])
+    keys(s, ["enter"])
+    same("Enter takes it, and does not leave the page", [s.zone, s.at], ["America/New_York", "computer"])
+    holds("is shown as people write it", said(s, "text \"America/New York\""))
+
+    click(s, "button", "Go on")
+    pump(s, -1)
+    same("the last question", s.at, "last")
+    holds("which disk that is", said(s, "OMG OS will be installed on sdb, 136 MB, Pretend 2.") and said(s, "To go on, type: erase sdb"))
+    holds("what was said about the computer", said(s, "The computer will be called attic, and its time zone is America/New York."))
+    holds("and that it is empty", said(s, "nothing, it looks empty"))
+    holds("the button does nothing yet", not can(s, "Erase and install"))
+    for words in ["yes", "erase", "erase sda", "Erase sdb", "erase sdb "] {
+        type(s, s.typed, words)
+        keys(s, ["enter"])
+        click(s, "button", "Erase and install")
+        holds(f"'{words}' is not enough", not can(s, "Erase and install") and s.at == "last")
+    }
+    type(s, s.typed, "erase sdb")
+    keys(s, ["enter"])
+    same("Enter alone does not do it", s.at, "last")
+    pump(s, -1)
+    same("and nothing was written until now", length(c.sdb.writes), 0)
+    click(s, "button", "Back")
+    same("there is a way back", s.at, "computer")
+    click(s, "button", "Go on")
+    pump(s, -1)
+    same("after which the words are wanted again", s.typed.text(), "")
+    type(s, s.typed, "erase sdb")
+    click(s, "button", "Erase and install")
+    same("now it does it", s.at, "work")
+    pump(s, 1)
+    holds("it says what it is doing", said(s, "Clearing the disk"))
+    pump(s, 2)
+    holds("and how far it is", said(s, "Copying the system") and s.bar.at > 0.02 and s.bar.at < 0.6)
+
+    s.win.handle(["close"])
+    holds("the window cannot be closed now", not s.win.ended and not c.stopped and said(s, "OMG OS is being installed"))
+    keys(s, ["enter"])
+    pump(s, -1)
+    holds("it ends well", s.at == "end" and said(s, "OMG OS is installed") and s.bar.at == 1.0)
+    holds("there is nothing to begin again", find(s.win.describe(), "button", "Begin again") == none)
+    same("three partitions", length(look.at(c.sdb)), 3)
+    alloc v := fs.open(c.sdb, engine.FILES_FIRST * 512)
+    same("the name of the computer", bytes_to_string(fs.read(v, fs.find(v, "/etc/hostname"))), "attic\n")
+    same("and its zone", bytes_to_string(fs.read(v, fs.find(v, "/etc/timezone"))), "America/New_York\n")
+    same("the disk is not open any more", c.open, 0)
+    c.why := "Not now"
+    click(s, "button", "Switch off")
+    holds("the computer can be switched off, or says why not", c.off and said(s, "Not now"))
+    keys(s, ["enter"])
+    click(s, "button", "Close")
+    holds("closing ends the other program too", s.win.ended and c.stopped)
+    return none
+}
+
+# The same without a mouse.
+proc test_keyboard() {
+    alloc c := Computer(proc(k) { return "" })
+    alloc s := open(c)
+    pump(s, -1)
+    keys(s, ["down", "down", "down", "enter"])
+    same("the disk", [s.at, s.disk()["name"]], ["computer", "sdb"])
+    s.win.handle(["key", "a", core.CTRL])
+    keys(s, [*letters("cellar"), "tab", *letters("oslo"), "enter", "tab", "enter"])
+    pump(s, -1)
+    same("the computer", [s.at, s.name.text(), s.zone], ["last", "cellar", "Europe/Oslo"])
+    keys(s, [*letters("erase sdb"), "tab", "tab", "space"])
+    same("the last question", s.at, "work")
+    pump(s, -1)
+    same("installed", [s.at, length(look.at(c.sdb))], ["end", 3])
+    return none
+}
+
+# --- what goes wrong ---------------------------------------------------------------------
+
+proc test_faults() {
+    alloc c := Computer(proc(k) { return k == 9 ? "error" : "" })
+    alloc s := open(c)
+    to_last(s)
+    type(s, s.typed, "erase sdb")
+    click(s, "button", "Erase and install")
+    pump(s, -1)
+    holds("a write that fails", said(s, "OMG OS is not installed") and said(s, "The write failed. What was on sdb may be gone"))
+    holds("does not look like success", find(s.win.describe(), "button", "Switch off") == none)
+    click(s, "button", "Begin again")
+    pump(s, -1)
+    holds("one can begin again", s.at == "disks" and length(s.disks) == 3)
+
+    c := Computer(proc(k) { return "" })
+    s := open(c)
+    pump(s, -1)
+    s.list.choose(2, 0)
+    click(s, "button", "Go on")
+    c.there := false
+    click(s, "button", "Go on")
+    pump(s, -1)
+    holds("a disk that was pulled out", said(s, "This disk cannot be used") and said(s, "There is no disk sdb."))
+    holds("is not in the list any more", s.at == "disks" and length(s.disks) == 2 and not can(s, "Go on"))
+    keys(s, ["enter"])
+    c.there := true
+    click(s, "button", "Look again")
+    pump(s, -1)
+    s.list.choose(2, 0)
+    click(s, "button", "Go on")
+    holds("and one can go on with another disk", s.at == "computer" and can(s, "Go on"))
+
+    # The answer comes when the user has already gone back.
+    click(s, "button", "Go on")
+    click(s, "button", "Back")
+    s.list.choose(2, 0)
+    click(s, "button", "Go on")
+    pump(s, -1)
+    same("an answer that is too late asks nothing", s.at, "computer")
+    click(s, "button", "Go on")
+    pump(s, -1)
+    same("the next one does", s.at, "last")
+
+    # The user does not say the password.
+    c := Computer(proc(k) { return "" })
+    s := open(c)
+    c.end(none, "")
+    holds("no password, no window", s.win.ended)
+
+    # The program behind the window ends: at the beginning, and in the middle.
+    c := Computer(proc(k) { return "" })
+    s := open(c)
+    c.tell(string_bytes("omg-install: only root can look at the disks and write to them\n"))
+    c.end(1, "")
+    s.win.tick()
+    holds("why it has ended", said(s, "OMG OS is not installed") and said(s, "only root can look at the disks"))
+    c := Computer(proc(k) { return "" })
+    s := open(c)
+    to_last(s)
+    type(s, s.typed, "erase sdb")
+    click(s, "button", "Erase and install")
+    pump(s, 5)
+    c.end(137, "")
+    s.win.tick()
+    holds("in the middle of the work", said(s, "What was on sdb may be gone, and nothing starts from it."))
+
+    # Whatever the window says, the other side wants the words.
+    c := Computer(proc(k) { return "" })
+    alloc st := talk.begin()
+    for line in [
+        "{\"do\": \"install\", \"name\": \"a\", \"zone\": \"UTC\", \"words\": \"erase sdb\"}", "{\"do\": \"hold\", \"disk\": \"sda\"}",
+        "{\"do\": \"hold\", \"disk\": \"sdb\"}", "{\"do\": \"install\", \"name\": \"a\", \"zone\": \"UTC\", \"words\": \"erase sda\"}",
+        "{\"do\": \"install\", \"name\": \"a b\", \"zone\": \"UTC\", \"words\": \"erase sdb\"}",
+        "{\"do\": \"install\", \"name\": \"a\", \"zone\": \"Mars\", \"words\": \"erase sdb\"}",
+        "{\"do\": \"install\", \"name\": \"a\", \"zone\": \"UTC\"}", "{\"do\": \"erase\"}", "erase sdb", "[]", ""
+    ] { talk.take(c.about, st, line) }
+    c.deaf := true
+    talk.take(c.about, st, "{\"do\": \"hold\", \"disk\": \"sdb\"}")
+    talk.take(c.about, st, "{\"do\": \"install\", \"name\": \"a\", \"zone\": \"UTC\", \"words\": \"erase sdb\"}")
+    same("a disk that cannot be read is let go", c.open, 0)
+    same("without a disk, with another one, or without the words it does nothing", length(c.sdb.writes), 0)
+    same("and says why", length([m for m in c.mail if str_find(m, "\"fault\"") >= 0 and str_find(m, "\"erased\":false") >= 0]), 12)
+    return none
+}
+
+# Somebody who pushes and types without looking. Nothing of that may write to a disk.
+proc test_random(steps) {
+    alloc c := Computer(proc(k) { return "" })
+    alloc s := open(c)
+    alloc words := ["e", "r", "a", "s", "space", "d", "b", "tab", "enter", "space", "down", "up", "home", "end", "escape", "backspace"]
+    for i in 0..steps {
+        alloc what := random(10)
+        if what < 5 {
+            alloc x := random(s.win.w)
+            alloc y := random(s.win.h)
+            s.win.handle(["down", x, y, 1])
+            s.win.handle(["up", x, y, 1])
+        } elif what < 9 {
+            s.win.handle(["key", words[random(length(words))], 0])
+        } else {
+            pump(s, 1)
+        }
+        if s.at == "last" and random(4) == 0 { type(s, s.typed, "erase sd") }
+        s.win.tick()
+        if s.win.ended { s := open(c) }
+    }
+    return same(f"{steps} things done at random write nothing", length(c.sdb.writes), 0)
+}
+
+# --- a program behind a pipe --------------------------------------------------------------
+
+proc test_pipes() {
+    alloc win := ui.Window("Pipes", 100, 100)
+    alloc got := {text: "", code: none}
+    alloc wait := proc() {
+        alloc until := time_ms() + 20_000
+        loop got.code == none and time_ms() < until {
+            win.tick()
+            sleep_ms(5)
+        }
+        return none
+    }
+    alloc on_bytes := proc(b) {
+        got.text += bytes_to_string(b)
+        return none
+    }
+    alloc on_end := proc(code, why) {
+        got.code := code ?? why
+        return none
+    }
+    alloc p := pipes.start(win, [executable_path(), "--echo"], on_bytes, on_end)
+    p.send(string_bytes("one\n"))
+    p.send(string_bytes("end\n"))
+    wait()
+    same("what goes in comes out", str.replace_all(got.text, "\r", ""), "you said one\nyou said end\n")
+    same("and its exit code", got.code, 3)
+    got.text := ""
+    got.code := none
+    pipes.start(win, ["/no/such/program"], on_bytes, on_end)
+    wait()
+    same("a program that is not there", got.code, "/no/such/program cannot be started")
+    got.code := none
+    p := pipes.start(win, [executable_path(), "--echo"], on_bytes, on_end)
+    p.stop()
+    win.tick()
+    same("one that was stopped does not call back", got.code, none)
+    return none
+}
+
+if length(args) > 1 and args[1] == "--echo" {
+    loop true {
+        alloc line := stdin_readline()
+        if line == false { exit(0) }
+        emit "you said " + line
+        if line == "end" { exit(3) }
+    }
+}
+test_pages()
+test_keyboard()
+test_faults()
+test_random(length(args) > 1 and args[1] == "--quick" ? 400 : 3000)
+test_pipes()
+t.finish()
