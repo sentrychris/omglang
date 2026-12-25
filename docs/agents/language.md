@@ -61,6 +61,29 @@ inside `{...}` and concatenates their string forms (matching
 an empty `{}` or lone `}` is a SyntaxError. Standard escapes and nested
 `f"..."` strings work inside them.
 
+`{value:format}` lays the value out. A format is these parts in this
+order, each only if it is wanted:
+
+| Part | Meaning |
+| ---- | ------- |
+| `<`, `>`, `^`, or a character and one of them (`*^`) | left, right or in the middle, filled with spaces or that character. Numbers are at the right by default, everything else at the left |
+| `+` | a sign in front of numbers that have none |
+| `0` | fill with zeros behind the sign |
+| `12` | the width, in characters. Longer text stays whole |
+| `,` | a comma after every three digits |
+| `.2` | digits behind the point, for an Int too; for a String the most characters it may have |
+| `x` `X` `b` `o` | an Int in base 16, 2 or 8 (`-ff` for -255). `f` changes nothing, but alone it means `.6` |
+
+`f"{7:02}"` is `07`, `f"{2.5:8.2}"` is `    2.50`, `f"{n:,}"` is
+`1,234,567`, `f"{255:08b}"` is `11111111`, `f"{name:<{width}}"` takes the
+width from an expression, and so may the digits. The digits are those of
+the exact value, rounded to the nearest and from the middle to the even one
+(`f"{2.5:.0}"` is `2`), and a number that is rounded to nothing has no
+minus. Unlike in Python, `.2` alone means two digits behind the point, and
+there is no `e`, `%` or `_`. The fill character cannot be a bracket, a
+quote or `#`. An unknown format is a SyntaxError; a value that does not fit
+(`f"{"a":x}"`) a TypeError, and a negative width a ValueError.
+
 How values print with `emit`: strings without quotes, also inside
 lists (`[1, a, [2], {k: v}]`); none as nothing; floats with the fewest
 digits that read back as the same number, in plain decimal from `0.0001`

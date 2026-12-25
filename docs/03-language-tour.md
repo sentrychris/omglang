@@ -426,7 +426,20 @@ emit s[1]                  # é
 Supported string escapes include `\n`, `\t`, `\r`, `\\`, `\"`, `\'`,
 `\0`, `\xNN`, `\uNNNN`, and `\u{H...}` (e.g. `"\u{1F600}"`). Prefix a
 string with `f` for interpolation (`f"{a} + {b} = {a + b}"`; use `{{`
-and `}}` for literal braces). `chr(n)` accepts any Unicode scalar value
+and `}}` for literal braces). Behind a `:` in the braces stands how the value
+is laid out: a side, a width, zeros in front, digits behind the point, commas,
+another base:
+
+```omg
+emit f"{9:02}:{5:02}"                       # 09:05
+emit f"{3.14159:.2} {1234567:,}"            # 3.14 1,234,567
+emit f"[{"left":<8}] [{42:8}] [{"mid":*^9}]"    # [left    ] [      42] [***mid***]
+emit f"{255:x} {5:08b} {7:+}"               # ff 00000101 +7
+alloc width := 10
+emit f"[{"right":>{width}}]"                # [     right]
+```
+
+`chr(n)` accepts any Unicode scalar value
 `0..0x10FFFF` (excluding UTF-16 surrogates) on all back ends, making
 `chr` and `ascii` true inverses. To join many strings in linear time,
 use `list_join(parts, sep)`.

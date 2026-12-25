@@ -320,6 +320,7 @@ alloc greeting := "Hello"
 alloc name := "world"
 emit greeting + ", " + name + "!"   # Hello, world!
 emit f"{greeting}, {name}!"         # Hello, world!
+emit f"{3.14159:.2} {7:03} {1234567:,} [{name:>8}]"   # 3.14 007 1,234,567 [   world]
 
 emit length(greeting)               # 5
 emit greeting[0]                    # H

@@ -70,6 +70,13 @@ bad_program "invalid braced unicode"    'emit "\\u{110000}"\n'         "Invalid 
 bad_program "lone rbrace in f-string"   'emit f"a } b"\n'              "Single '}' in f-string"
 bad_program "empty f-string expr"       'emit f"{}"\n'                 "Empty expression in f-string"
 bad_program "unterminated f-string expr" 'emit f"{1'                   "Unterminated expression in f-string"
+bad_program "f-string: no format"        'emit f"{1:}"\n'               "Unknown format in f-string"
+bad_program "f-string: an unknown format" 'emit f"{1:5q}"\n'            "Unknown format in f-string"
+bad_program "f-string: no digits"        'emit f"{1:5.}"\n'             "Unknown format in f-string"
+bad_program "f-string: an empty width"   'emit f"{1:{}}"\n'             "Unknown format in f-string"
+bad_program "f-string: zeros and a side" 'emit f"{1:<05}"\n'            "The parts of this format do not go together"
+bad_program "f-string: a base and digits" 'emit f"{1:.2x}"\n'           "The parts of this format do not go together"
+bad_program "f-string: a format alone"   'emit f"{:5}"\n'               "Empty expression in f-string"
 bad_program "for missing second ident"  'for k, in [1] {}\n'           "Expected identifier after ','"
 # A nested proc cannot use a variable that its enclosing proc declares
 # further down: the closure is built before that variable exists.

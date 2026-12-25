@@ -338,7 +338,12 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
      * right after `{`). Stops with `i` pointing at the matching `}` and
      * returns true, or at `n` and returns false if unterminated.
      */
+    /** Where a `:` began the format of the value that skipBalancedFExpr went over, or -1. */
+    let formatAt = -1;
+
     function skipBalancedFExpr(): boolean {
+        let format = -1;
+        let asked = 0;               // the `?` that still wait for their `:`
         let braceDepth = 0;
         let parenDepth = 0;
         let brackDepth = 0;
@@ -369,7 +374,10 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
                 braceDepth++;
                 i++;
             } else if (ec === 125) {
-                if (braceDepth === 0 && parenDepth === 0 && brackDepth === 0) return true;
+                if (braceDepth === 0 && parenDepth === 0 && brackDepth === 0) {
+                    formatAt = format;
+                    return true;
+                }
                 if (braceDepth > 0) braceDepth--;
                 i++;
             } else if (ec === 40) {
@@ -384,11 +392,74 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
             } else if (ec === 93) {
                 if (brackDepth > 0) brackDepth--;
                 i++;
+            } else if (ec === 63 && src.charCodeAt(i + 1) === 63) {
+                i += 2;
+            } else if ((ec === 63 || ec === 58) && braceDepth + parenDepth + brackDepth === 0) {
+                if (ec === 63) asked++;
+                else if (asked > 0) asked--;
+                else if (format < 0) format = i;
+                i++;
             } else {
                 i++;
             }
         }
         return false;
+    }
+
+    /**
+     * What stands behind the `:` of `{value:format}`, as `read_format` in
+     * src/compiler.omg reads it. The expressions for its width and its
+     * digits go into `parts`.
+     */
+    function readFormat(lo: number, hi: number, fromLine: number, parts: FStrPart[]): void {
+        const wrong = (message: string, hint: string, at = lo, end = hi): void => {
+            errors.push({ message, hint, start: baseOffset + at, end: baseOffset + Math.max(end, at + 1), line: fromLine });
+        };
+        const unknown = 'Unknown format in f-string';
+        const grammar = 'A format is `[fill]<`, `>` or `^`, then `+`, `0`, the width, `,`, `.digits` and `x`, `X`, `b`, `o` or `f`, each only if it is wanted.';
+        let at = lo;
+        const count = (): 'number' | 'expr' | 'none' | 'bad' => {
+            if (src[at] === '{' && at < hi) {
+                const outer = i;
+                const outerLine = line;
+                i = at + 1;
+                const closed = skipBalancedFExpr() && i < hi;
+                const end = i;
+                i = outer;
+                line = outerLine;
+                if (!closed || formatAt >= 0 || /^[ \t\r\n]*$/.test(src.slice(at + 1, end))) return 'bad';
+                parts.push({ kind: 'expr', text: src.slice(at + 1, end), start: baseOffset + at + 1, end: baseOffset + end, line: fromLine });
+                at = end + 1;
+                return 'expr';
+            }
+            const from = at;
+            while (at < hi && isDigit(src.charCodeAt(at))) at++;
+            return at === from ? 'none' : at - from > 5 ? 'bad' : 'number';
+        };
+        const fill = /^(?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[^])(?=[<>^])/.exec(src.slice(lo, hi));
+        if (fill) at += fill[0].length;
+        const side = at < hi && '<>^'.includes(src[at]);
+        if (side) at++;
+        if (at < hi && src[at] === '+') at++;
+        const zero = at < hi && src[at] === '0';
+        if (zero) at++;
+        const width = count();
+        const group = at < hi && src[at] === ',';
+        if (group) at++;
+        let digits: ReturnType<typeof count> = 'none';
+        if (at < hi && src[at] === '.' && width !== 'bad') {
+            at++;
+            digits = count();
+            if (digits === 'none') digits = 'bad';
+        }
+        const base = at < hi && 'xXbo'.includes(src[at]);
+        if (base || (at < hi && src[at] === 'f')) at++;
+        if (width === 'bad' || digits === 'bad' || at !== hi || lo === hi) {
+            wrong(unknown, grammar);
+        } else if ((zero && (side || group)) || (base && (group || digits !== 'none'))) {
+            wrong('The parts of this format do not go together',
+                '`0` puts zeros in front of a number up to its width, so it takes no side and no `,`. `x`, `X`, `b` and `o` take neither `,` nor digits.');
+        }
     }
 
     while (i < n) {
@@ -692,7 +763,9 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
                         });
                         break;
                     }
-                    const exprEnd = i;
+                    const format = formatAt;
+                    const wholeEnd = i;
+                    const exprEnd = format < 0 ? wholeEnd : format;
                     i++;
                     const exprText = src.slice(exprStart, exprEnd);
                     if (/^[ \t\r\n]*$/.test(exprText)) {
@@ -709,6 +782,7 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
                         end: baseOffset + exprEnd,
                         line: exprLine
                     });
+                    if (format >= 0) readFormat(format + 1, wholeEnd, line, parts);
                     litStart = i;
                 } else {
                     if (ch === 10) line++;
