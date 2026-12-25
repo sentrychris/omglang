@@ -108,7 +108,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 2 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
 | [`tools/os/install/table.omg`](install/table.omg) | Partition tables from the outside: reads MBR and GPT, makes GPT |
-| [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 64-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
+| [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 256-entry 64-bit IDT, turning interrupts off and on together with the kernel lock, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
 | [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `xsave`, `xsetbv`, `rdrand` and the like), assembled into one page at boot; the x87, SSE, AVX and AVX-512 registers of programs; the kernel's GDT and TSS; the `SYSCALL` entry point |
@@ -121,6 +121,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic synthesizer (`Sine`/`Square`/`Saw`/`Tri`) for either sound card, with live 128-sample oscilloscope and PC speaker fallback |
 | [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses (also above 4 GiB), switching a device on, DMA memory, and interrupt lines with several handlers |
 | [`tools/os/kernel/acpi.omg`](kernel/acpi.omg) | The firmware's ACPI tables: finds and checks them, lists processors and interrupt controllers, switches the machine off, restarts it, and takes the power button |
+| [`tools/os/kernel/cores.omg`](kernel/cores.omg) | More than one processor core: starts the others, waits for the kernel lock, and passes work and the clock from one core to another ([Processor Cores](#processor-cores)) |
 | [`tools/os/kernel/random.omg`](kernel/random.omg) | Random numbers nobody can predict, for what a network must not be able to guess: `RDRAND` where the CPU has it and the timing of interrupts, stretched with ChaCha20 (no outside review) |
 | [`tools/os/kernel/msi.omg`](kernel/msi.omg) | Interrupts that PCI devices send as messages (MSI, MSI-X), and waiting for them: a task that waits for a disk sleeps, and the driver goes on by looking when they get lost |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
@@ -226,7 +227,15 @@ The kernel reads the ACPI tables that the firmware leaves in memory. A table is 
 
 The power button shuts the system down as `shutdown` does. All of this is tested in QEMU, on its PC and Q35 boards and on one without ACPI tables. **It has not been tried on a real machine.**
 
-Of the processors that `acpi` lists, the kernel uses one.
+### Processor Cores
+
+The kernel uses up to 16 of the processor cores that the ACPI tables name. All of them take the next ready task from one list, so a program can run on one core now and on another later. There is no way to tie it to one. A program has a single thread, so one program alone is not faster than on one core; several at the same time are.
+
+Kernel code that must not be interrupted has one lock for all cores ([decision 6](../../docs/adr/0006-several-cores.md)). Programs run without it, and so does most of the work that a system call makes. So programs that compute, take new memory or make many small system calls gain from more cores: four of them at once ran 2 to 2.7 times as fast on four cores as on one, in QEMU. Four that only read files took as long, and four that only pass bytes through pipes took longer, because the kernel does nearly all of that work. `lscpu` shows how busy each core is, and how often and how long it waited for the kernel.
+
+A core stays off when it does not start, or when its clock differs from the first one's by more than 1,000 cycles, because time would jump for a program that changes cores. All others stay off when the processor has no local APIC, or when the firmware still needs the page of memory in which cores start. The machine then goes on with those it has, and says so on COM1. The option `cpus=1` leaves the others off.
+
+This is tested in QEMU with up to 16 cores, started by a BIOS, and with 4, started by UEFI. QEMU ran on a computer without hardware virtualisation, where its cores are threads of an emulator. **It has not been tried on a real machine**, where memory is shared between cores in ways that an emulator does not show in full.
 
 ### Memory Protection
 
@@ -290,6 +299,7 @@ On a PC with HD Audio a program plays sound by writing samples to `/dev/dsp`, as
 What the machine and its programs are doing is in files below `/proc`, in the format that Linux has for them, so that a program that shows it works on both:
 
 - `uptime`, `loadavg`, `stat` (processor time in hundredths of a second, switches between tasks, when the machine started), `meminfo`, `cpuinfo`, `version`, `mounts`, `net/dev` and `net/status` ([Network](#network)), and in `sys/kernel` the names `hostname`, `ostype` and `osrelease`.
+- `cpuinfo` has a block for each processor core that runs, and `/sys/devices/system/cpu` has the files `online`, `present` and `possible`.
 - For the program with PID N, `N/stat`, `N/statm`, `N/status`, `N/cmdline` and `N/comm`, and the links `N/exe` and `N/cwd` to its file and its directory. `self` is a link to the directory of the program that asks. The tasks of the kernel are there too, without arguments and memory; the desktop is the exception, its PID is 0.
 - Reading such a file from its start again gives the present state. What the kernel does not count, such as page faults, is 0 where the format has a place for it, and otherwise the line is not there. Processor time is what a program was found doing at each of the 100 ticks in a second, so one that never works for long may show none.
 
@@ -307,7 +317,7 @@ The kernel answers these Linux system calls:
 
 - Files: `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `open`, `creat`, `close`, `stat`, `lstat`, `fstat`, `lseek`, `truncate`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `mount` and `umount2` (the kernel sees itself which filesystem it is; the only flag is the one for reading only), `statfs`, `fstatfs`, `sync`, `chmod`, `fchmod`, `umask`, `access`, `utimensat` (the time of the last change), `fchdir`, `symlink`, `readlink`, `link` (always "not permitted": a file has one name), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `ppoll`, `select`, `pselect6`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
 - The same with a directory to start from: `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `renameat`, `renameat2` (with `RENAME_NOREPLACE`), `symlinkat`, `readlinkat`, `fchmodat`, `faccessat`, `faccessat2`
-- Programs: `fork`, `vfork`, `clone` (for these two, not for threads), `execve`, `exit`, `exit_group`, `wait4`, `waitid`, `getpid`, `gettid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `sched_yield`, `prctl` (the name), `arch_prctl` (the register `fs`), `set_tid_address`, `getrusage` and `times` (processor time only)
+- Programs: `fork`, `vfork`, `clone` (for these two, not for threads), `execve`, `exit`, `exit_group`, `wait4`, `waitid`, `getpid`, `gettid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `sched_yield`, `sched_getaffinity` (always all cores), `getcpu`, `prctl` (the name), `arch_prctl` (the register `fs`), `set_tid_address`, `getrusage` and `times` (processor time only)
 - Users: `getuid`, `getgid`, `geteuid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `chown`, `fchown`, `lchown`, `fchownat`
 - Signals: `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_sigaction`, `rt_sigreturn`, `sigaltstack`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `signalfd4`, `alarm`, `setitimer` and `getitimer` (the timer for real time only)
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
@@ -407,12 +417,13 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0000_7E00` – `0x0000_8DFF` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `0x0001_0000` – `0x0001_3FFF` | 16 KiB | Stage 2 INT 13h disk bounce buffer (32 sectors per read) |
 | `0x0002_0000` – `0x0002_5FFF` | 24 KiB | 64-bit page tables: PML4 (`0x20000`), PDPT (`0x21000`), 4× PD (`0x22000`–`0x25FFF` → 2,048 × 2 MiB identity pages = 4 GiB) |
-| `0x0002_8000` – `0x0002_8089` | 138 B | 64-bit GDT (`0x28000`) & GDTR (`0x28080`); the bootloader's own GDTR is at `0x28030` |
-| `0x0002_9000` – `0x0002_940F` | ~1 KiB | 64-entry 64-bit IDT (`0x29000`) & IDTR (`0x29400`) |
+| `0x0002_8000` – `0x0002_8219` | 538 B | 64-bit GDT (`0x28000`), with a TSS descriptor for each processor core, its GDTR (`0x28200`) and the IDTR (`0x28210`); the bootloader's own GDTR is at `0x28030` |
+| `0x0002_9000` – `0x0002_9FFF` | 4 KiB | 256-entry 64-bit IDT |
 | `0x0002_A000` – `0x0002_AFFF` | 4 KiB | Hand-assembled privileged instructions (`cpu.omg`) |
-| `0x0002_B000` – `0x0002_BFFF` | 4 KiB | TSS |
+| `0x0002_B000` – `0x0002_BFFF` | 4 KiB | A TSS for each processor core, and the kernel lock (`0x2BA00`) |
 | `0x0002_C000` – `0x0002_FFFF` | 16 KiB | The kernel's log (`klog.omg`) |
 | `0x0003_0000` – `0x0003_0FFF` | 4 KiB | **Sound Blaster 16 ISA DMA** Channel 1 auto-init ring buffer (two 2,048-byte half-buffers in low DMA-addressable RAM, page `0x03`, offset `0x0000`) |
+| `0x0003_1000` – `0x0003_1FFF` | 4 KiB | Where the other processor cores start, in 16-bit mode (`cores.omg`) |
 | `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the desktop task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
 | `0x0010_0000` – `0x001F_DFFF` | ≤ 1,016 KiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
 | `0x0040_0000`+ | 32 KiB per GiB | The bitmap of free pages. It goes into the first free piece of memory above 4 MiB that is large enough, which is nearly always here |
@@ -473,10 +484,10 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `run <file.omg>` | Execute an OMG script from OMGFS on **OMG-VM 2.0** (CLI or live **OMG App** canvas) |
 | `<program> [arguments] [&]` | Run a compiled program from the current directory or `/bin` ([Programs](#programs)), such as `about`; `run <program>` does the same. `Ctrl+C` stops it, and `Ctrl+Shift+C` one that takes over the keyboard |
 | `eval <code>` | Evaluate an inline OMG snippet directly on **OMG-VM 2.0** |
-| `ps` | Show all preemptive kernel tasks (`PID`, state, ticks, name) |
+| `ps` | Show all preemptive kernel tasks (`PID`, state, ticks, name). With several processor cores `RUN/2` is a task that runs on core 2 |
 | `kill <pid>` | Terminate a program or a background task (PID 0 `kernel/wm` is protected) |
 | `mem` | Inspect E820 physical RAM pages, coalescing kernel heap stats and the closed files kept in memory |
-| `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
+| `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags; with several processor cores also how busy each one is and how long it waited for the kernel |
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
 | `acpi` | List the ACPI tables, the processors and the interrupt controllers that they name, and say whether the machine can switch itself off |
 | `lsusb` | List what is plugged into USB, and where the pointer is |
@@ -681,6 +692,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
 | `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8, and look up the names that arrive on UDP port 9 |
 | `init=none` | `/bin/init` is not started, if there is one |
+| `cpus=2` | Use no more than two processor cores |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.

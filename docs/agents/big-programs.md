@@ -223,8 +223,10 @@ on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
 its own page tables (nothing writable is executable, guard pages below
-every stack, a faulting task is ended), 8259A PIC + 64-vector IDT + 100 Hz PIT preemptive
-multitasking, E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
+every stack, a faulting task is ended), 8259A PIC + 256-vector IDT + 100 Hz PIT preemptive
+multitasking on up to 16 processor cores (one kernel lock that goes with the
+interrupt flag, see `docs/adr/0006-several-cores.md`: use `hal_irq_save`,
+`hal_irq_restore`, `hal_irq_off` and `hal_irq_on`, never `__cli` and `__sti`), E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
 calibration, PCI bus scanner, HD Audio and Sound Blaster 16 sound with a
 4-voice synthesizer (+ PC speaker fallback), PS/2 and USB (xHCI) keyboards
 and mice, CMOS RTC, ATA PIO, AHCI (SATA), NVMe and USB disks + OMGFS, an in-kernel
@@ -254,7 +256,8 @@ call there needs one here too, or the builtin that uses it fails on OMG-OS.
 `tools/os/programs/` holds the ones every image has.
 
 Linux is the reference for system calls. `uproc.omg`, `ulocal.omg`,
-`ulinux.omg`, `ulinks.omg`, `usignals.omg`, `uavx.omg`, `ujobs.omg` and `uusers.omg` in
+`ulinux.omg`, `ulinks.omg`, `usignals.omg`, `uavx.omg`, `ujobs.omg`,
+`uusers.omg` and `ucores.omg` in
 `tests/fixtures/os/` make them in raw mode, right and wrong ones, and print what comes back; `tests/os-boot.sh` runs the same executables (made by
 `omg --build --raw`) on Linux and on OMG-OS and wants the same output. Add a
 line there for each new call. `uscreen.omg` is the same for the screen, the

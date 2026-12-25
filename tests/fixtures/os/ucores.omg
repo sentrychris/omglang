@@ -1,0 +1,242 @@
+;;;omg
+# Many programs at once, for a machine with several processor cores: each of them
+# starts others, sends bytes and signals around, takes memory and gives it back, and
+# checks what it gets. tests/os-boot.sh runs this on OMG-OS and on Linux, and both
+# must print the same.
+
+alloc WORKERS := 8
+
+proc cores() {
+    __syscall(204, 0, 1024, mem + 0x2000, 0, 0, 0)
+    alloc n := 0
+    alloc i := 0
+    loop i < 128 {
+        alloc b := __peek8(mem + 0x2000 + i)
+        loop b != 0 {
+            n := n + (b & 1)
+            b := b >> 1
+        }
+        i := i + 1
+    }
+    return n
+}
+
+proc core_here() {
+    __syscall(309, mem + 0x400, 0, 0, 0, 0, 0)
+    return __peek32(mem + 0x400)
+}
+
+proc now_ms() {
+    __syscall(228, 1, mem + 0x100, 0, 0, 0, 0)
+    return __peek64(mem + 0x100) * 1000 + __peek64(mem + 0x108) // 1000000
+}
+
+# === What Each of Them Does =================================================
+
+# A child for each round, which ends with the number of the round.
+proc forks(me) {
+    alloc i := 0
+    loop i < 60 {
+        alloc pid := new_child()
+        if pid == 0 { quit((i + me) & 127) }
+        if pid < 0 or wait_for(pid, 0) != pid or status != ((i + me) & 127) << 8 {
+            return 0
+        }
+        i := i + 1
+    }
+    return 1
+}
+
+# Two programs pass a number on to each other, and each adds one.
+proc talk(me) {
+    pipe(0)
+    alloc in_rd := rd
+    alloc in_wr := wr
+    pipe(0)
+    alloc pid := new_child()
+    alloc at := mem + 0x500
+    alloc i := 0
+    if pid == 0 {
+        loop i < 400 {
+            if read(in_rd, at, 8) != 8 { quit(1) }
+            __poke64(at, __peek64(at) + 1)
+            if write(wr, at, 8) != 8 { quit(1) }
+            i := i + 1
+        }
+        quit(0)
+    }
+    __poke64(at, me)
+    loop i < 400 {
+        write(in_wr, at, 8)
+        if read(rd, at, 8) != 8 { return 0 }
+        __poke64(at, __peek64(at) + 1)
+        i := i + 1
+    }
+    wait_for(pid, 0)
+    close(in_rd)
+    close(in_wr)
+    close(rd)
+    close(wr)
+    return status == 0 and __peek64(at) == me + 800
+}
+
+# New memory is empty, stays what it was made, and a child has a copy.
+proc memory(me) {
+    alloc size := 1048576
+    alloc round := 0
+    loop round < 4 {
+        alloc at := __syscall(9, 0, size, 3, 34, -1, 0)
+        if at < 0 { return 0 }
+        alloc k := 0
+        loop k < size {
+            if __peek64(at + k) != 0 { return 0 }
+            __poke64(at + k, me * 1000000 + k)
+            k := k + 4096
+        }
+        alloc pid := new_child()
+        k := 0
+        loop k < size {
+            if __peek64(at + k) != me * 1000000 + k { return 0 }
+            __poke64(at + k, pid + k)
+            k := k + 4096
+        }
+        k := 0
+        loop k < size {
+            if __peek64(at + k) != pid + k { return 0 }
+            k := k + 4096
+        }
+        if pid == 0 { quit(9) }
+        if wait_for(pid, 0) != pid or status != 9 << 8 { return 0 }
+        __syscall(11, at, size, 0, 0, 0, 0)
+        round := round + 1
+    }
+    return 1
+}
+
+# A file of its own, which another program changes at the same time.
+proc files(me) {
+    alloc name := mem + 0x600
+    __memcpy(name, text("./ucores-0"), 11)
+    __poke8(name + 9, 48 + me)
+    alloc at := mem + 0x10000
+    alloc round := 0
+    alloc good := 1
+    loop round < 6 {
+        alloc fd := open(name, 0x242)           # O_RDWR | O_CREAT | O_TRUNC
+        if fd < 0 { return 0 }
+        alloc pid := new_child()
+        alloc half := pid != 0
+        __memset(at, 65 + me + half, 20000)
+        __syscall(18, fd, at, 20000, half * 20000, 0, 0)
+        if pid == 0 { quit(0) }
+        wait_for(pid, 0)
+        __syscall(17, fd, at, 40000, 0, 0, 0)
+        alloc i := 0
+        loop i < 40000 {
+            if __peek8(at + i) != 65 + me + (i >= 20000) { good := 0 }
+            i := i + 1
+        }
+        close(fd)
+        round := round + 1
+    }
+    __syscall(87, name, 0, 0, 0, 0, 0)
+    return good
+}
+
+# A child that never stops by itself is stopped, goes on, and is ended.
+proc signals(me) {
+    alloc i := 0
+    loop i < 10 {
+        alloc pid := new_child()
+        if pid == 0 {
+            loop 1 { }
+        }
+        kill(pid, 19)
+        if wait_for(pid, 2) != pid or (status & 255) != 127 { return 0 }
+        kill(pid, 18)
+        kill(pid, 9)
+        if wait_for(pid, 0) != pid or status != 9 { return 0 }
+        i := i + 1
+    }
+    return 1
+}
+
+# === All at Once ============================================================
+
+proc work(what, me) {
+    if what == 0 { return forks(me) }
+    if what == 1 { return talk(me) }
+    if what == 2 { return memory(me) }
+    if what == 3 { return files(me) }
+    return signals(me)
+}
+
+# How many of WORKERS programs that do the same found nothing wrong. With what = 5
+# each does something else.
+proc all_at_once(name, what) {
+    alloc i := 0
+    loop i < WORKERS {
+        if new_child() == 0 {
+            alloc mine := what
+            if what == 5 { mine := i % 5 }
+            quit(work(mine, i) == 1)
+        }
+        i := i + 1
+    }
+    alloc good := 0
+    loop i > 0 {
+        if wait_for(-1, 0) > 0 and status == 1 << 8 { good := good + 1 }
+        i := i - 1
+    }
+    return got(name, good)
+}
+
+# Programs that only compute, one for each core: they all have to get one.
+proc spread() {
+    alloc n := cores()
+    if n > 8 { n := 8 }
+    pipe(0)
+    alloc i := 0
+    loop i < n {
+        if new_child() == 0 {
+            alloc until := now_ms() + 600
+            alloc seen := 0
+            loop now_ms() < until { seen := seen | (1 << core_here()) }
+            __poke64(mem + 0x500, seen)
+            write(wr, mem + 0x500, 8)
+            quit(0)
+        }
+        i := i + 1
+    }
+    alloc all := 0
+    loop i > 0 {
+        read(rd, mem + 0x500, 8)
+        all := all | __peek64(mem + 0x500)
+        wait_for(-1, 0)
+        i := i - 1
+    }
+    alloc used := 0
+    loop all != 0 {
+        used := used + 1
+        all := all & (all - 1)                  # without its lowest bit
+    }
+    return used
+}
+
+proc main(start) {
+    raw_start()
+    if __peek64(start) == 2 {
+        got("cores", cores())
+        got("used", spread())
+        return quit(0)
+    }
+    all_at_once("starting programs", 0)
+    all_at_once("talking to each other", 1)
+    all_at_once("taking memory", 2)
+    all_at_once("writing files", 3)
+    all_at_once("stopping and ending", 4)
+    all_at_once("all of that", 5)
+    say("cores done")
+    say_end()
+    return quit(0)
+}

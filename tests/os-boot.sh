@@ -216,7 +216,7 @@ assert_contains "and with full-screen programs on it" "17 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers uscreen ukmsg usound; do
+for osb_p in uproc ulocal ulinux ulinks usignals uavx ujobs uusers uscreen ukmsg usound ucores; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
@@ -235,7 +235,7 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((27 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((28 + osb_c)) files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -552,6 +552,8 @@ osb_terminal() {
     osb_keys left spc
     osb_look "and is played with the keyboard" ' score: [1-9]'
     osb_keys q
+    osb_wait '^\[TERM\] Game over'
+    sleep 0.5                               # until then the keys are the game's
     osb_expect "and ends" "eval emit 6*8" '^\[TERM\] 48$'
     osb_stop
 }
@@ -1539,7 +1541,7 @@ done
 osb_part_panic() {
 section "OMG-OS: a kernel panic"
 
-osb_start panic "$osb_img" -snapshot -fw_cfg "name=opt/omgos/cmdline,string=fault=panic"
+osb_start panic "$osb_img" -snapshot -smp 2 -fw_cfg "name=opt/omgos/cmdline,string=fault=panic"
 for ((osb_i = 0; osb_i < OSB_TIMEOUT * 10; osb_i++)); do
     grep -q 'the machine has stopped' "$OSB_LOG" && break
     sleep 0.1
@@ -1550,6 +1552,50 @@ osb_stop
 assert_contains "COM1 says what happened and where" \
     "[PANIC] page fault: write to 0x0 (not mapped) in task kernel/wm (pid 0) at rip 0x" "$(cat "$OSB_W/panic.log")"
 assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")"
+}
+
+# === Several cores ==========================================================
+osb_part_cores() {
+section "OMG-OS: several processor cores"
+
+(osb_try cores_max "three cores with every feature QEMU has" "$osb_img" -cpu max -smp 3 "${osb_audio[@]}") &
+(osb_try cores_two "two of four cores, as cpus=2 says" "$osb_img" -smp 4 -fw_cfg "name=opt/omgos/cmdline,string=cpus=2") &
+(osb_try cores_many "twenty cores, more than it can use" "$osb_img" -smp 20) &
+wait
+for osb_m in "cores_max 3 of 3" "cores_two 2 of 4" "cores_many 16 of 20"; do
+    osb_check "${osb_m%% *}"
+    assert_contains "and it uses ${osb_m#* }" "Processor cores: ${osb_m#* }" "$(cat "$OSB_W/${osb_m%% *}.log")"
+done
+
+cp "$OSB_W/spawn.img" "$OSB_W/cores.img"
+osb_start cores "$OSB_W/cores.img" -M q35 -cpu max -smp 4 "${osb_audio[@]}" \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial selftest=full"
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "four cores, self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+    *) fail "four cores, self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+osb_type "ucores"
+osb_wait '^\[TERM\] cores done'
+osb_type "ucores all"
+osb_wait '^\[TERM\] used = '
+osb_type "uavx"
+osb_wait '^\[TERM\] avx done'
+osb_type "lscpu"
+osb_wait '^\[TERM\] 3 .*%'
+osb_type "reboot"
+osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "it starts again with all of them" "2" "$(grep -c '^\[OMG-OS\] Processor cores: 4 of 4' "$OSB_LOG")"
+osb_type "shutdown"
+osb_off "and switches off"
+osb_log="$OSB_W/cores.log"
+(cd "$OSB_W" && timeout 60 ./ucores > ucores.linux 2>&1; timeout 20 ./uavx > uavx.linux4 2>&1)
+assert_eq "many programs at once do not get in each other's way" "$(cat "$OSB_W/ucores.linux")" "$(osb_shown ucores)"
+assert_eq "and four that compute get a core each" $'cores = 4\nused = 4' "$(osb_shown "ucores all")"
+assert_eq "every program has the AVX registers for itself on all cores" "$(cat "$OSB_W/uavx.linux4")" "$(osb_shown uavx)"
+assert_contains "lscpu shows the cores" "Cores:    4 of 4" "$(osb_shown lscpu)"
+assert_eq "no fault was the kernel's" "" "$(grep '^\[PANIC\]' "$osb_log")"
 }
 
 # === UEFI ===================================================================
@@ -1575,12 +1621,13 @@ else
     # What a PC made today looks like when it is started from a stick: no old
     # timer chip, no old keyboard controller, and everything on USB.
     cp "$osb_img" "$OSB_W/uefi.img"
-    osb_start uefi - -M q35,pit=off,i8042=off -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
+    osb_start uefi - -M q35,pit=off,i8042=off -smp 4 -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
         -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device qemu-xhci -device usb-storage,drive=os \
         -device usb-kbd
     osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
     assert_contains "UEFI starts the loader from the same disk image" "[BOOT] UEFI loader" "$(cat "$OSB_LOG")"
     assert_contains "the loader finds the ACPI tables" "[BOOT] ACPI tables: RSDP at 0x" "$(cat "$OSB_LOG")"
+    assert_contains "and all processor cores start" "Processor cores: 4 of 4" "$(cat "$OSB_LOG")"
     osb_verdict=$(osb_result "$OSB_LOG")
     case "$osb_verdict" in
         *"RESULT PASS "*" fail=0 skip=0") pass "self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
@@ -1716,7 +1763,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat gpt power acpi network uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat gpt power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
