@@ -34,6 +34,28 @@ is ended and counts as failed, with what it had printed and what it was
 doing. In a suite, `within SECONDS COMMAND...` does the same for one
 command: use it for programs that wait for others.
 
+What a suite writes is deleted at the end. With `OMG_TEST_LOGS=DIR` the logs
+of those that fail are copied to `DIR` first, for OMG OS what each machine said
+on its serial line. CI keeps them for two weeks: `os-boot-logs-1` on the page of
+the run.
+
+### Tests of OMG OS on a crowded computer
+
+The runners of CI are shared, and a machine in QEMU can stand still there for
+half a second, or get a tenth of the time it is used to. A check that is only
+right on a computer with nothing else to do fails there once in a while, which
+costs everybody time. So:
+
+- Wait for the thing itself: a line on the serial line, a counter, the end of a
+  program. A limit is for a broken kernel, and can be long.
+- "Not later than" is the best of several tries. "Not earlier than" always holds.
+- Try new checks with a QEMU that stands still again and again, and next to
+  programs that keep all processors busy:
+
+```sh
+QEMU=tests/os/qemu-stops.sh tests/run.sh os-boot os-net   # OMG_OS_STOPS=700: the longest, in ms
+```
+
 After changing anything under `src/`, run `scripts/build.sh` first:
 the tests exercise `bin/omg`.
 

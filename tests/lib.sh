@@ -350,6 +350,17 @@ side_by_side() {
     rm -rf "$dir"
 }
 
+# keep_logs <directory> <name>: with OMG_TEST_LOGS=<where>, copy the logs that
+# something that failed wrote in <directory> to <where>/<name>, before they are
+# deleted with everything else. CI hands them out.
+keep_logs() {
+    local log
+    [ -n "${OMG_TEST_LOGS:-}" ] || return 0
+    find "$1" \( -name '*.log' -o -name '*.out' \) -type f -size +0 -size -20480 2>/dev/null | while IFS= read -r log; do
+        mkdir -p "$OMG_TEST_LOGS/$2" && cp "$log" "$OMG_TEST_LOGS/$2/"
+    done
+}
+
 # Takes the items nobody has taken yet, one after the other. The claim is
 # a file that must not exist before: with -C the shell itself creates it,
 # in one step, so only one worker can. (`mkdir` will not do. The one in
@@ -373,6 +384,10 @@ side_by_side_worker() {
         echo "$SECONDS" > "$dir/$i/started"
         echo "$!" > "$dir/$i/pid"
         wait "$!" 2>/dev/null
+        case "$(cat "$dir/$i/counts" 2>/dev/null)" in
+            *" 0") ;;
+            *) keep_logs "$dir/$i/tmp" "$(basename "$item")" ;;
+        esac
         rm -rf "$dir/$i/tmp"
         : > "$dir/$i/done"
     done
