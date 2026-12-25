@@ -40,6 +40,8 @@ alloc LAPIC_STRAY      := 63              # the vector for interrupts that were 
 alloc lapic_regs       := 0               # where they are; 0 in x2APIC mode
 alloc lapic_on         := 0
 alloc lapic_ticks      := 0               # 1: the clock is this timer
+alloc lapic_per_tick   := 0               # how far the timer counts in one 100 Hz tick, at divide-by-16
+alloc VEC_DEADLINE     := 0xF1            # a one-shot that wakes a task before the next tick
 
 proc lapic_read(reg) {
     if lapic_regs == 0 {
@@ -93,12 +95,17 @@ proc lapic_id() {
     return __lsr(lapic_read(LAPIC_ID), 24)
 }
 
-# Make the processor's own timer the clock. Returns 0 if there is none.
-proc lapic_clock_start() {
+# How far the timer counts in one 100 Hz tick, at divide-by-16, measured against
+# the TSC that timing.omg has calibrated. Kept in lapic_per_tick so a one-shot
+# can be armed on any core even where the 8254 drives the tick and
+# lapic_clock_start never runs. Returns 0 if there is no usable local APIC.
+proc lapic_rate_measure() {
+    if lapic_per_tick != 0 {
+        return lapic_per_tick
+    }
     if lapic_init() == 0 {
         return 0
     }
-    # How far does it count in a fiftieth of a second?
     lapic_write(LAPIC_DIVIDE, 0x3)              # one step for 16 of the bus clock
     lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)
     alloc flags := hal_irq_save()
@@ -107,18 +114,56 @@ proc lapic_clock_start() {
     udelay(20_000)
     alloc counted := 0xFFFFFFFF - lapic_read(LAPIC_CURRENT)
     alloc cycles := __rdtsc() - t0
+    lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)
+    hal_irq_restore(flags)
     alloc tick_us := __udiv(1_000_000, pit_hz)
-    alloc count := __udiv(counted * tick_us * tsc_per_us, cycles)
-    if count == 0 {
-        hal_irq_restore(flags)
+    lapic_per_tick := __udiv(counted * tick_us * tsc_per_us, cycles)
+    return lapic_per_tick
+}
+
+# Make the processor's own timer the clock. Returns 0 if there is none.
+proc lapic_clock_start() {
+    if lapic_rate_measure() == 0 {
         return 0
     }
+    alloc flags := hal_irq_save()
     __outb(PIC1_DATA, __inb(PIC1_DATA) | 0x01)  # no more from the 8254
     lapic_ticks := 1
+    lapic_write(LAPIC_DIVIDE, 0x3)
     lapic_write(LAPIC_LVT_TIMER, LVT_PERIODIC | 32)
-    lapic_write(LAPIC_COUNT, count)
+    lapic_write(LAPIC_COUNT, lapic_per_tick)
     hal_irq_restore(flags)
     return 1
+}
+
+# Whether this core may arm its LAPIC timer as a one-shot. On core 0 where the
+# LAPIC is the periodic 100 Hz clock it cannot do both (first version), so its
+# timer is busy; every other core's timer is free once the rate is known.
+proc lapic_can_arm() {
+    if lapic_per_tick == 0 {
+        return 0
+    }
+    if lapic_ticks != 0 and core_self() == 0 {
+        return 0
+    }
+    return 1
+}
+
+# Arm this core's LAPIC timer as a one-shot to fire `us` microseconds from now,
+# raising VEC_DEADLINE. A count of 0 switches the timer off, so never below 1.
+# Interrupts are off and lapic_can_arm() has said yes.
+proc lapic_arm_oneshot(us) {
+    alloc count := __udiv(us * lapic_per_tick, __udiv(1_000_000, pit_hz))
+    if count < 1 {
+        count := 1
+    }
+    if count > 0xFFFFFFFF {
+        count := 0xFFFFFFFF
+    }
+    lapic_write(LAPIC_DIVIDE, 0x3)
+    lapic_write(LAPIC_LVT_TIMER, VEC_DEADLINE)   # one-shot: no periodic bit, not masked
+    lapic_write(LAPIC_COUNT, count)
+    return 0
 }
 
 # For vector 32: whether this timer raised it, and not a task that yields.
@@ -152,6 +197,9 @@ proc clock_check() {
         ser_puts("[OMG-OS] WARN: the 8254 timer runs but its interrupt does not arrive")
         ser_nl()
         lapic_clock_start()
+    }
+    if lapic_ticks == 0 {
+        lapic_rate_measure()        # so the deadline timer can arm though the 8254 drives the tick
     }
     ser_puts("[OMG-OS] Clock: 100 Hz from ")
     if lapic_ticks != 0 {

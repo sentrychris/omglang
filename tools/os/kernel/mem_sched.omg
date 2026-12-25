@@ -42,6 +42,7 @@ alloc TASK_START          := 112           # the tick it was started at
 alloc TASK_FS             := 120           # what a program has in its register fs
 alloc TASK_CORE           := 128           # the core that runs it + 1, or 0
 alloc TASK_DOOMED         := 136           # 1: ends as soon as its core notices
+alloc TASK_WAKE_AT        := 144           # a finer wake time in TSC cycles, or 0 for tick-only
 
 # A wake time that never comes.
 alloc WAKE_NEVER          := 0x7FFFFFFFFFFFFFFF
@@ -83,6 +84,7 @@ alloc sched_started       := 0             # tasks ever started
 alloc sched_in_irq        := 0
 alloc sched_top           := 1             # no slot from here on was ever used, but for the idle tasks
 alloc sched_prefer        := -1            # the task an interrupt has just woken
+alloc timer_armed_until   := 0             # the TSC deadline the one-shot is set for, 0 = none
 alloc fs_owner            := 0             # slot + 1 of the task in the filesystem
 alloc fs_depth            := 0
 
@@ -323,6 +325,7 @@ proc sched_init() {
     __poke64(s0 + TASK_STACK, 0)
     __poke64(s0 + TASK_TICKS, 0)
     __poke64(s0 + TASK_WAKE, 0)
+    __poke64(s0 + TASK_WAKE_AT, 0)
     __poke64(s0 + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
     cstr_copy_omg(s0 + TASK_NAME, "kernel/wm", 24)
 
@@ -526,6 +529,80 @@ proc sched_spawn(name_omg_s, entry_fn) {
     return sched_spawn_cstr(omg_cstr(name_omg_s), entry_fn)
 }
 
+# Arm this core's one-shot for the soonest fine deadline `tsc`, when a free LAPIC
+# timer is here and nothing sooner is already armed. `tsc` is 0 when nothing waits
+# on a fine deadline. One global records what is armed, to skip redundant arming;
+# the periodic tick (and a one-shot that fires with nobody due) rearms as needed.
+# Interrupts are off and the kernel lock is held.
+proc sched_arm(tsc) {
+    if tsc == 0 or lapic_can_arm() == 0 {
+        return 0
+    }
+    if timer_armed_until != 0 and tsc - timer_armed_until >= 0 {
+        return 0
+    }
+    alloc us := 0
+    alloc left := tsc - __rdtsc()
+    if left > 0 {
+        us := __udiv(left, tsc_per_us)
+    }
+    lapic_arm_oneshot(us)
+    timer_armed_until := tsc
+    return 0
+}
+
+# Is any sleeping task's fine deadline already past?
+proc sched_any_due() {
+    alloc now := __rdtsc()
+    alloc i := 0
+    loop i < sched_top {
+        alloc s := sched_slot_ptr(i)
+        if __peek64(s + TASK_STATE) == TASK_SLEEPING {
+            alloc at := __peek64(s + TASK_WAKE_AT)
+            if at != 0 and now - at >= 0 {
+                return 1
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Arm the timer again for the soonest fine deadline still waiting. Used when the
+# one-shot fired with nobody due; interrupts off, kernel lock held.
+proc sched_rearm() {
+    alloc i := 0
+    alloc soonest := 0
+    loop i < sched_top {
+        alloc s := sched_slot_ptr(i)
+        if __peek64(s + TASK_STATE) == TASK_SLEEPING {
+            alloc at := __peek64(s + TASK_WAKE_AT)
+            if at != 0 {
+                if soonest == 0 or at - soonest < 0 {
+                    soonest := at
+                }
+            }
+        }
+        i += 1
+    }
+    return sched_arm(soonest)
+}
+
+# This core's one-shot deadline timer (VEC_DEADLINE) has fired. Wake the tasks
+# whose fine deadline has come and run one; if none is due, leave the running
+# task its turn and arm again for the next deadline. The kernel lock is held on
+# the way in; EOI goes to the local APIC. Do not take the tick path, which would
+# count this as the running task's processor time.
+proc deadline_on_irq(frame_ptr) {
+    lapic_write(LAPIC_EOI, 0)
+    timer_armed_until := 0
+    if sched_any_due() == 0 {
+        sched_rearm()
+        return frame_ptr
+    }
+    return sched_on_tick(frame_ptr, 1)
+}
+
 # Pick the task that this core runs next. Called from the interrupt handler with
 # the frame of the current task, on every tick of the clock and for a voluntary
 # __yield(); returns the frame to resume.
@@ -550,22 +627,37 @@ proc sched_on_tick(frame_ptr, force_switch) {
     }
 
     # Wake any sleeping tasks whose timer has expired, and count those that wait
-    # for a core.
+    # for a core. A task may also carry a finer TSC deadline (TASK_WAKE_AT) that
+    # a one-shot was armed for; of those not yet due, remember the soonest, to
+    # arm this core's timer for it at the end.
     alloc ready := 0
     alloc i := 0
+    alloc now := __rdtsc()
+    alloc soonest := 0
     loop i < sched_top {
         alloc s := sched_slot_ptr(i)
         alloc st := __peek64(s + TASK_STATE)
         if st == TASK_SLEEPING {
-            if pit_ticks >= __peek64(s + TASK_WAKE) {
+            alloc at := __peek64(s + TASK_WAKE_AT)
+            alloc tsc_due := at != 0 and now - at >= 0
+            if pit_ticks >= __peek64(s + TASK_WAKE) or tsc_due {
                 __poke64(s + TASK_STATE, TASK_READY)
+                __poke64(s + TASK_WAKE_AT, 0)
+                if tsc_due and sched_prefer < 0 {
+                    sched_prefer := i
+                }
                 ready += 1
+            } elif at != 0 {
+                if soonest == 0 or at - soonest < 0 {
+                    soonest := at
+                }
             }
         } elif st == TASK_READY {
             ready += 1
         }
         i += 1
     }
+    sched_arm(soonest)
 
     # A task that input has woken does not wait for this one's turn to end, but
     # if another core has nothing to do, it goes on there.
@@ -674,12 +766,35 @@ proc sched_wait(chan, ticks) {
     } else {
         __poke64(s + TASK_WAKE, pit_ticks + ticks)
     }
+    __poke64(s + TASK_WAKE_AT, 0)
     __poke64(s + TASK_CHAN, chan)
     __poke64(s + TASK_STATE, TASK_SLEEPING)
     __yield()
     # Whoever wakes a task clears its channel.
     alloc woken := __peek64(s + TASK_CHAN) != chan
     __poke64(s + TASK_CHAN, 0)
+    hal_irq_restore(flags)
+    return woken
+}
+
+# Like sched_wait, but also wake at the fine TSC deadline `tsc`: before the next
+# tick when a core with a free LAPIC timer can be armed for it. `ticks` is the
+# tick backstop, so a task still wakes where no timer can be armed (core 0 with
+# no 8254). Returns 1 when woken by sched_wake, 0 when a deadline came.
+proc sched_wait_until(chan, ticks, tsc) {
+    alloc flags := hal_irq_save()
+    alloc s := sched_slot_ptr(sched_self())
+    if ticks < 1 {
+        ticks := 1
+    }
+    __poke64(s + TASK_WAKE, pit_ticks + ticks)
+    __poke64(s + TASK_WAKE_AT, tsc)
+    __poke64(s + TASK_CHAN, chan)
+    __poke64(s + TASK_STATE, TASK_SLEEPING)
+    __yield()
+    alloc woken := __peek64(s + TASK_CHAN) != chan
+    __poke64(s + TASK_CHAN, 0)
+    __poke64(s + TASK_WAKE_AT, 0)
     hal_irq_restore(flags)
     return woken
 }
