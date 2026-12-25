@@ -1556,6 +1556,9 @@ const _omg_builtins = {
     pty_close: omg_pty_close,
     pty_resize: omg_pty_resize,
     subprocess: omg_subprocess,
+    process_start: omg_process_start,
+    process_wait: omg_process_wait,
+    process_stop: omg_process_stop,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
     env_get: omg_env_get,
@@ -1652,6 +1655,15 @@ function omg_stdin_read_key() {
 // its turn, and an OMG program is one straight run. These exist so
 // that a program which mentions them still translates; calling one is
 // an error the program can catch.
+function omg_process_start(_argv, _options) {
+    omg_panic('RuntimeError', 'process_start is not supported in the JS runtime');
+}
+function omg_process_wait(_p, _timeout) {
+    omg_panic('RuntimeError', 'process_wait is not supported in the JS runtime');
+}
+function omg_process_stop(_p, _force) {
+    omg_panic('RuntimeError', 'process_stop is not supported in the JS runtime');
+}
 function omg_tcp_listen(_host, _port) {
     omg_panic('RuntimeError', 'tcp_listen is not supported in the JS runtime');
 }

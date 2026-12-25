@@ -985,7 +985,61 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'int',
         raises: ['ValueError: the program cannot be started.'],
         example: 'alloc code := subprocess(["git", "status", "--short"])\nif code != 0 {\n    emit "git failed"\n}',
-        runnable: false
+        runnable: false,
+        see: ['process_start']
+    }),
+    b({
+        name: 'process_start',
+        category: 'Time and process',
+        signatures: ['process_start(argv, options)'],
+        params: [
+            { name: 'argv', doc: 'A list of strings: the program, then its arguments.' },
+            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir` and `env`, all optional.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Starts another program, with streams of its own, and goes on.',
+        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
+        returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`.',
+        returnType: 'dict',
+        raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],
+        example: 'alloc p := process_start(["sort"], {stdin: "pipe", stdout: "pipe"})\ntcp_write(p.stdin, "b\\na\\n")\ntcp_close(p.stdin)\nemit bytes_to_string(tcp_read(p.stdout, 100))\ntcp_close(p.stdout)\nprocess_wait(p.process, -1)',
+        runnable: false,
+        see: ['process_wait', 'process_stop', 'tcp_poll', 'subprocess']
+    }),
+    b({
+        name: 'process_wait',
+        category: 'Time and process',
+        signatures: ['process_wait(process, timeout_ms)'],
+        params: [
+            { name: 'process', doc: 'The `process` that `process_start` returned.' },
+            { name: 'timeout_ms', doc: 'How long to wait. Negative waits without limit; 0 only looks.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Waits for a program to end.',
+        details: 'The exit code is given once. A program that a signal ended has 128 and the number of the signal.',
+        returns: 'The exit code, as an int, or `none` when the time was up first.',
+        returnType: 'any',
+        raises: ['ValueError: there is no such process, or its exit code was already given.'],
+        example: 'if process_wait(p.process, 5000) == none {\n    process_stop(p.process, true)\n    process_wait(p.process, -1)\n}',
+        runnable: false,
+        see: ['process_start', 'process_stop']
+    }),
+    b({
+        name: 'process_stop',
+        category: 'Time and process',
+        signatures: ['process_stop(process, force)'],
+        params: [
+            { name: 'process', doc: 'The `process` that `process_start` returned.' },
+            { name: 'force', doc: '`false` asks it to end (SIGTERM), `true` ends it (SIGKILL). On Windows both end it at once.' }
+        ],
+        minArgs: 2, maxArgs: 2,
+        summary: 'Asks a program to end, or ends it.',
+        details: 'It still has to be waited for, with `process_wait`.',
+        returns: 'Nothing.',
+        raises: ['ValueError: there is no such process, or its exit code was already given.'],
+        example: 'process_stop(p.process, false)\nemit process_wait(p.process, 2000)',
+        runnable: false,
+        see: ['process_start', 'process_wait']
     }),
     b({
         name: 'fork',
@@ -1109,7 +1163,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         category: 'Networking',
         signatures: ['tcp_listen(host, port)'],
         params: [
-            { name: 'host', doc: 'The address to listen on: `"127.0.0.1"` for this machine only, `"0.0.0.0"` for everyone.' },
+            { name: 'host', doc: 'The address to listen on: `"127.0.0.1"` for this machine only, `"0.0.0.0"` for everyone, `"unix:<path>"` for a socket that is a file on this machine.' },
             { name: 'port', doc: 'The port number.' }
         ],
         minArgs: 2, maxArgs: 2,
@@ -1216,7 +1270,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         category: 'Networking',
         signatures: ['tcp_nonblocking(handle, on)'],
         params: [
-            { name: 'handle', doc: 'A listener or connection handle.' },
+            { name: 'handle', doc: 'A listener or connection handle, or a pipe of `process_start`.' },
             { name: 'on', doc: '`true` so that calls on this socket never wait.' }
         ],
         minArgs: 2, maxArgs: 2,
@@ -1237,7 +1291,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
             { name: 'timeout_ms', doc: 'How long to wait. Negative waits without limit; 0 only looks.' }
         ],
         minArgs: 3, maxArgs: 3,
-        summary: 'Waits until one of several sockets is ready, or the time is up.',
+        summary: 'Waits until one of several sockets, pipes or files is ready, or the time is up.',
         details: 'A socket in trouble is reported as ready, so that the read or write that follows finds out. It returns early when the program is interrupted (see `interrupted`).',
         returns: '`[readable, writable]`: two lists of the handles that are ready, in the order they were given.',
         returnType: 'list',

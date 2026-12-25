@@ -956,6 +956,7 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/csv` | RFC 4180 `parse`, `parse_dicts`, `stringify`, and custom-delimiter variants (`*_with_delim`) |
 | `std/regex` | Linear-time Thompson-NFA `compile`, `is_match`, `find`, `find_all`, `replace`, `replace_all`, `split` (immune to catastrophic backtracking) |
 | `std/cli` | Declarative CLI parser `make_parser` (`--long`, `-s`, bundled `-vf`, `--no-flag`, typed `"str"`/`"int"`/`"float"`, `--`, auto `-h`/`--help`) |
+| `std/process` | Run programs and pipelines: `run(argv, options)`, `pipeline(commands, options)` with `input`, `timeout_ms`, and the output and exit codes as the result |
 | `std/heap` | Binary heap & priority queue `make_heap` / `make_min_heap` / `make_max_heap`, O(N log N) `heap_sort`, O(N log k) `nlargest` / `nsmallest` |
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make` / `from_list` with `union`, `intersect`, `diff`, `sym_diff`, subset/superset/disjoint |
 | `std/url` | RFC 3986 `parse`, `format`, `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query` (IPv6, userinfo, ports) |
@@ -1051,7 +1052,7 @@ Always available, no import needed.
 | `panic(msg)` / `raise(msg)`    | raise a runtime error (catchable with `try`/`except`) |
 | `exit_with_error(msg)`         | print `msg` to stderr verbatim and exit 1 (uncatchable) |
 | **Networking**                 | (see [docs/09-http-server.md](docs/09-http-server.md)) |
-| `tcp_listen(host, port)`       | a listening TCP socket                                |
+| `tcp_listen(host, port)`       | a listening TCP socket; with the host `"unix:<path>"`, one that is a file on this machine |
 | `tcp_accept(listener)`         | the next connection to it                             |
 | `tcp_connect(host, port)`      | a connection to somewhere else                        |
 | `tcp_read(h, max)`             | up to `max` bytes as a byte list; empty once the other side has closed |
@@ -1059,7 +1060,7 @@ Always available, no import needed.
 | `tcp_close(h)`                 | close a socket                                        |
 | `tcp_peer(h)`                  | the other end's address, as `"203.0.113.9:53012"`     |
 | `tcp_nonblocking(h, on)`       | with it on, `tcp_accept` and `tcp_read` return `false` rather than wait, and `tcp_write` sends what fits |
-| `tcp_poll(reads, writes, ms)`  | wait until one of these sockets can be read or written, or `ms` pass; returns `[readable, writable]` |
+| `tcp_poll(reads, writes, ms)`  | wait until one of these sockets, pipes or files can be read or written, or `ms` pass; returns `[readable, writable]` |
 | **A window**                   | (programs run by `omg` or built to machine code, on Linux and Windows; see [docs/10-video.md](docs/10-video.md)) |
 | `window_open(title, w, h)`     | open a window `w` x `h` pixels inside; returns a handle |
 | `window_draw(win, pixels, width)` | show a picture: a list with one int per pixel (`red * 65536 + green * 256 + blue`), in rows of `width`; scaled to fit the window |
@@ -1079,6 +1080,9 @@ Always available, no import needed.
 | `random_bytes(n)`              | `n` bytes nobody can guess, from the system, as a byte list |
 | **Process control**            |                                                       |
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
+| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`) and environment (`env`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
+| `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
+| `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `exit(code)`                   | exit the current process with the given status       |
 | `getpid()`                     | current process ID (useful for unique tempfile names) |
 | `env_get(name)`                | value of environment variable `name` as a string, or `none` if unset |

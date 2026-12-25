@@ -99,7 +99,7 @@ places where Windows shows through.
 
 | Area | On Windows |
 | ---- | ---------- |
-| `fork()` | Raises a catchable `ValueError`; Windows has no `fork`. Use `subprocess()`. |
+| `fork()` | Raises a catchable `ValueError`; Windows has no `fork`. Use `subprocess()` or `process_start()`. |
 | `interrupted()` | Counts Ctrl-C and Ctrl-Break in the console, where elsewhere it counts SIGINT and SIGTERM. A `tcp_poll` in progress notices within a tenth of a second. |
 | Sockets | The `tcp_*` builtins, `tcp_poll` included, behave as elsewhere, so the [HTTP server](09-http-server.md) serves many connections at once here too. |
 | A window | The `window_` builtins work as on Linux. An executable that uses them imports `user32.dll` and `gdi32.dll` beside `kernel32.dll`; others do not. While the user drags or resizes the window the program waits inside `window_poll`. See [10-video.md](10-video.md). |
@@ -110,6 +110,8 @@ places where Windows shows through.
 | Text | Strings are UTF-8. Paths, command lines and arguments are converted to and from UTF-16 where they meet Windows, so non-ASCII file names and arguments work. |
 | Console | Output is UTF-8 and ANSI escape sequences are switched on, so colours and cursor movement work in the classic console as well as in Windows Terminal. The console's previous code page is put back when the program ends. |
 | `subprocess(argv)` | The program is looked up on `PATH`, with `.exe` added if needed. Arguments are quoted the way Windows programs expect to parse them. A batch file needs `["cmd", "/c", "script.bat"]`. |
+| `process_start`, `process_stop` | As `subprocess()`. Windows has no way to ask a program to end that every program hears, so `process_stop` ends it at once; the exit code is 143, or 137 with `force`, as on Linux. |
+| `"unix:<path>"` sockets | Work on Windows 10 (version 1803) and later. The programs at both ends have to be on the same machine. |
 | `--build` | Adds `.exe` to the output name if it is missing. |
 | Recursion in a built executable | The executable asks Windows for a 64 MiB stack, which is good for several hundred thousand nested calls, as on Linux. Past that it raises `RuntimeError: maximum recursion depth exceeded`. |
 

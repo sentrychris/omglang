@@ -415,10 +415,25 @@ of socket builtins, available on every system OMG runs on:
 | `tcp_close(h)`                       | |
 | `tcp_nonblocking(h, on)`             | With it on, `tcp_accept` and `tcp_read` return `false` instead of waiting when there is nothing, and `tcp_write` sends what fits and says how much that was. |
 | `tcp_poll(reads, writes, timeout_ms)`| Wait until a socket in `reads` has something to read (or accept), or one in `writes` has room, or the time runs out. Returns `[readable, writable]`. A negative timeout waits for ever; `0` only looks. |
-| `tcp_peer(h)`                        | The other end's address: `"203.0.113.9:53012"`. |
+| `tcp_peer(h)`                        | The other end's address: `"203.0.113.9:53012"`, or `"unix"`. |
 | `interrupted()`                      | How many times the program has been asked to stop (Ctrl-C, SIGTERM) since it first called this. The first call takes those requests over: they no longer end the program, and a `tcp_poll` in progress returns early so the program can act. |
 | `file_read(h, max)`                  | The next `max` bytes of an open file, so a large file can be sent a piece at a time. `file_read(h)` still reads all that is left. |
 | `file_size(path)`, `file_mtime(path)`| A file's length in bytes, and when it was last changed (milliseconds since 1970). |
+
+A host of the form `"unix:/run/app/socket"` is not a machine but a file
+on this one: `tcp_listen("unix:" + path, 0)` makes it, and only programs
+on this machine that may open the file can connect. On Linux and macOS
+those are the programs of the same user (its mode is `0600` from the
+start); `chmod(path, 0o666)` lets everyone in. The path has 1 to
+107 bytes, and the port is not looked at. The file stays when the server
+has ended. The next `tcp_listen` at that path takes its place when
+nobody answers there, and raises a `ValueError` when somebody does or
+when the file is not a socket.
+
+`tcp_read`, `tcp_write` and `tcp_poll` take more than sockets: the pipes
+of a program started with
+[`process_start`](03-language-tour.md#starting-programs), and the
+handles of open files. A file is always ready.
 
 A non-blocking client is the same loop pointed the other way;
 `tools/dev/http-bench.omg` is one in 400 lines.

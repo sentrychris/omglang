@@ -538,6 +538,7 @@ OMG ships 17 zero-dependency pure-OMG standard library modules:
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
 | `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers) |
+| `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run programs, feed them `input`, and get `{code, codes, stdout, stderr, timed_out}`; options also `stdin`, `stdout`, `stderr`, `dir`, `env`, `timeout_ms`, `bytes`. Not in JavaScript |
 | `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), plus `sizeof`, `alignof`, `libc` |
 
 ## Errors
@@ -649,6 +650,9 @@ There is no `write_file`: open, write, close.
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
 | `time_ms()`, `sleep_ms(n)` | |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
+| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none` |
+| `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
+| `process_stop(p, force)` | ask it to end (SIGTERM), or with `true` end it (SIGKILL); wait for it afterwards |
 | `fork()` | Unix fork; ValueError on Windows |
 | `pty_spawn(argv)`, `pty_read(fd)`, `pty_write(fd, s)`, `pty_resize(fd, rows, cols)`, `pty_close(fd)` | pseudo-terminals (Unix only, not in JS) |
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
@@ -666,6 +670,12 @@ There is no `write_file`: open, write, close.
 `tcp_nonblocking(h, on)`, `tcp_poll(reads, writes, ms)` →
 `[readable, writable]`. Not available in JavaScript output. Details:
 [`docs/09-http-server.md`](../09-http-server.md#the-builtins-underneath).
+The host `"unix:<path>"` is a socket that is a file on this machine (1
+to 107 bytes of path; the port is ignored; `tcp_peer` gives `"unix"`).
+Only the same user can connect until the server calls `chmod`.
+`tcp_read`, `tcp_write` and `tcp_poll` also take the pipes of
+`process_start` and the handles of open files; `tcp_nonblocking` and
+`tcp_close` take the pipes.
 
 `window_open(title, w, h)`, `window_draw(win, pixels, width)` (one Int
 `0xRRGGBB` per pixel, plain list), `window_poll(win)`,

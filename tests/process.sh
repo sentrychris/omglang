@@ -1,0 +1,72 @@
+#!/bin/bash
+# Programs that a program starts and talks to (process_start,
+# process_wait, process_stop, std/process), the sockets that are a file on this
+# machine, and tcp_poll with files and pipes. The checks are in
+# tests/process/*.omg; here they are run on the VM, as machine code and
+# through C. The JavaScript runtime has none of this.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+PROC_W="$TMPDIR_TEST/process"
+mkdir -p "$PROC_W"
+
+# `process_check NAME LABEL COMMAND...`: run a test in an empty directory.
+# It gets that directory, and the command that starts it once more.
+process_check() {
+    local name="$1" label="$2" out
+    shift 2
+    # A short path, because the path of a socket has 107 bytes at most.
+    local dir
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
+    [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1 && dir=$(cygpath -m "$dir")
+    # With nothing masked, a file has the permissions its program gave it.
+    out=$(umask 000; OMG_TEST_SET=yes "$@" "$dir" "$@" 2>&1 | tr -d '\r')
+    if [ "$(printf '%s\n' "$out" | tail -n 1)" = "all passed" ]; then
+        pass "$name: $(printf '%s\n' "$out" | grep -c '^ok: ') checks ($label)"
+    else
+        fail "$name ($label)" "$(printf '%s\n' "$out" | grep -v '^ok: ')"
+    fi
+    rm -rf "$dir"
+}
+
+process_suite() {
+    local name label target what
+    section "Programs started by a program, and local sockets (tests/process)"
+    for name in process_test local_test std_test; do
+        process_check "$name" "VM" "$OMG_NATIVE" "$REPO_ROOT/tests/process/$name.omg"
+    done
+    for target in "" c; do
+        if [ "$target" = c ]; then
+            [ "$(omg_default_target)" = c ] && continue
+            if [ -z "$(omg_c_compiler)" ]; then
+                echo "  (through C: skipped, no C compiler installed)"
+                continue
+            fi
+        fi
+        label="${target:+through C}"
+        for name in process_test local_test std_test; do
+            what="$PROC_W/$name$target"
+            if ! "$OMG_NATIVE" --build "tests/process/$name.omg" "$what" ${target:+--target $target} >"$PROC_W/log" 2>&1; then
+                fail "$name builds (${label:-built})" "$(cat "$PROC_W/log")"
+                continue
+            fi
+            [ -f "$what.exe" ] && what="$what.exe"
+            process_check "$name" "${label:-built}" "$what"
+        done
+    done
+
+    [ -n "$OMG_WINDOWS" ] && return
+    section "fork and the exit codes of other children"
+    assert_stdout "a program that forks learns how others ended (VM)" $'9\n8\ntrue' "$OMG_NATIVE" tests/process/fork_test.omg
+    for target in "" c; do
+        [ "$target" = c ] && { [ -z "$(omg_c_compiler)" ] || [ "$(omg_default_target)" = c ]; } && continue
+        label="${target:+through C}"
+        "$OMG_NATIVE" --build tests/process/fork_test.omg "$PROC_W/fork$target" ${target:+--target $target} >/dev/null 2>&1
+        assert_stdout "a program that forks learns how others ended (${label:-built})" $'9\n8\ntrue' "$PROC_W/fork$target"
+    done
+}
+process_suite

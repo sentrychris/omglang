@@ -1,0 +1,164 @@
+;;;omg
+# Sockets that are a file on this machine ("unix:<path>"), and tcp_poll
+# with files and pipes among the sockets. Run by tests/process.sh, once
+# for each way of running a program:
+#
+#   local_test DIR COMMAND...
+#
+# DIR is an empty directory to work in, and COMMAND... starts this
+# program. `COMMAND... --child PATH` is a server at that socket that
+# answers one line and ends.
+
+import "std/process" as process
+
+alloc at := 1
+loop at < length(args) and args[at] != "--child" { at := at + 1 }
+if at < length(args) {
+    alloc server := tcp_listen("unix:" + args[at + 1], 0)
+    emit "ready"
+    alloc c := tcp_accept(server)
+    alloc got := bytes_to_string(tcp_read(c, 100))
+    tcp_write(c, "you said " + got)
+    tcp_close(c)
+    exit(0)
+}
+
+alloc DIR := args[1]
+alloc COMMAND := args[2:]
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+}
+
+proc kind_of(run) {
+    try { run() } except e { return e[0:str_find(e, ":")] }
+    return "no error"
+}
+
+proc test_talk() {
+    alloc where := "unix:" + DIR + "/talk"
+    alloc server := tcp_listen(where, 0)
+    check("nobody has called yet", tcp_poll([server], [], 0), [[], []])
+    # The file is its owner's alone, whatever the umask is.
+    if file_exists("/bin/ls") {
+        alloc listed := process.run(["/bin/ls", "-ld", DIR + "/talk"], {})
+        check("whom the socket lets in", listed["stdout"][0:10], "srw-------")
+    }
+    alloc a := tcp_connect(where, 0)
+    check("somebody calls", tcp_poll([server], [], 20000), [[server], []])
+    alloc b := tcp_accept(server)
+    check("who it is", [tcp_peer(a), tcp_peer(b)], ["unix", "unix"])
+    tcp_write(a, "hello")
+    tcp_write(b, [0, 255, 10])
+    check("what one hears", bytes_to_string(tcp_read(b, 100)), "hello")
+    check("what the other hears", tcp_read(a, 100), [0, 255, 10])
+    tcp_nonblocking(a, true)
+    check("nothing more yet", tcp_read(a, 100), false)
+    # Three callers at once.
+    alloc more := [tcp_connect(where, 0), tcp_connect(where, 0), tcp_connect(where, 0)]
+    alloc theirs := []
+    for c in more { append(theirs, tcp_accept(server)) }
+    for i in 0..3 { tcp_write(more[i], "caller " + i) }
+    for i in 0..3 { check("caller " + i, bytes_to_string(tcp_read(theirs[i], 100)), "caller " + i) }
+    for c in more + theirs { tcp_close(c) }
+    tcp_close(b)
+    check("the end", length(tcp_read(a, 100)), 0)
+    tcp_close(a)
+    tcp_close(server)
+}
+
+# The file of a socket stays when its server has gone. The next server
+# takes its place; one that still answers, and any other file, is left.
+proc test_names() {
+    alloc where := "unix:" + DIR + "/name"
+    alloc first := tcp_listen(where, 0)
+    check("one server at a time", kind_of(proc() { tcp_listen(where, 0) }), "ValueError")
+    alloc c := tcp_connect(where, 0)
+    check("the first still answers", tcp_poll([first], [], 20000)[0], [first])
+    tcp_close(c)
+    tcp_close(first)
+    check("nobody answers", kind_of(proc() { tcp_connect(where, 0) }), "ValueError")
+    alloc second := tcp_listen(where, 0)
+    c := tcp_connect(where, 0)
+    check("the second answers", tcp_poll([second], [], 20000)[0], [second])
+    tcp_close(c)
+    tcp_close(second)
+
+    alloc h := file_open(DIR + "/plain", "w")
+    file_write(h, "keep me")
+    file_close(h)
+    check("a file that is no socket", kind_of(proc() { tcp_listen("unix:" + DIR + "/plain", 0) }), "ValueError")
+    check("is still there", read_file(DIR + "/plain"), "keep me")
+    check("nor can it be called", kind_of(proc() { tcp_connect("unix:" + DIR + "/plain", 0) }), "ValueError")
+    check("no such directory", kind_of(proc() { tcp_listen("unix:" + DIR + "/none/x", 0) }), "ValueError")
+    check("nobody there", kind_of(proc() { tcp_connect("unix:" + DIR + "/nobody", 0) }), "ValueError")
+    check("no path", kind_of(proc() { tcp_listen("unix:", 0) }), "ValueError")
+    alloc long := ""
+    for i in 0..30 { long := long + "/long" }
+    check("a path that is too long", kind_of(proc() { tcp_listen("unix:" + long, 0) }), "ValueError")
+}
+
+# Another program at the other end, and nobody inherits a socket.
+proc test_processes() {
+    alloc p := process_start(COMMAND + ["--child", DIR + "/other"], {stdout: "pipe"})
+    alloc said := bytes_to_string(tcp_read(p.stdout, 100))
+    check("the server is ready", said[0:5], "ready")
+    alloc c := tcp_connect("unix:" + DIR + "/other", 0)
+    tcp_write(c, "good evening")
+    alloc answer := ""
+    loop true {
+        alloc got := tcp_read(c, 100)
+        if length(got) == 0 { break }
+        answer := answer + bytes_to_string(got)
+    }
+    check("its answer", answer, "you said good evening")
+    tcp_close(c)
+    check("its exit code", process_wait(p.process, -1), 0)
+    tcp_close(p.stdout)
+
+    # While a program runs that was started in between, closing our end
+    # is still the end for the one who listens.
+    alloc server := tcp_listen("unix:" + DIR + "/end", 0)
+    alloc a := tcp_connect("unix:" + DIR + "/end", 0)
+    alloc b := tcp_accept(server)
+    p := process_start(COMMAND + ["--child", DIR + "/later"], {stdout: "pipe"})
+    tcp_read(p.stdout, 100)
+    tcp_close(a)
+    check("closed is closed", [tcp_poll([b], [], 20000)[0], length(tcp_read(b, 10))], [[b], 0])
+    tcp_close(b)
+    tcp_close(server)
+    process_stop(p.process, true)
+    process_wait(p.process, -1)
+    tcp_close(p.stdout)
+}
+
+proc test_poll() {
+    alloc server := tcp_listen("unix:" + DIR + "/poll", 0)
+    alloc h := file_open(DIR + "/plain", "rb")
+    check("a file can always be read", tcp_poll([server, h], [], 20000), [[h], []])
+    check("and written", tcp_poll([server], [h], 20000), [[], [h]])
+    file_close(h)
+    check("not once it is closed", kind_of(proc() { tcp_poll([h], [], 0) }), "ValueError")
+    check("a number that is no handle", kind_of(proc() { tcp_poll([-1], [], 0) }), "ValueError")
+    check("nor a very large one", kind_of(proc() { tcp_poll([4294967297], [], 0) }), "ValueError")
+    alloc t := time_ms()
+    check("the time is up", tcp_poll([server], [], 60), [[], []])
+    check("after 60 ms", time_ms() - t >= 55, true)
+    tcp_close(server)
+}
+
+alloc tests := [test_talk, test_names, test_processes, test_poll]
+for test in tests {
+    try { test() } except e {
+        emit "NOT OK: an error: " + e
+        append(failed, e)
+    }
+}
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)

@@ -1,0 +1,297 @@
+;;;omg
+# process_start, process_wait and process_stop, with this program itself
+# as the child. Run by tests/process.sh, once for each way of running a
+# program:
+#
+#   process_test DIR COMMAND...
+#
+# DIR is an empty directory to work in, and COMMAND... starts this
+# program. `COMMAND... --child ROLE ...` is what the children are.
+
+# --- the children ------------------------------------------------------
+
+proc child(role, rest) {
+    if role == "upper" {
+        # Its input in capitals, a line at a time.
+        loop true {
+            alloc line := stdin_readline()
+            if line == false { return 0 }
+            alloc out := []
+            for b in string_bytes(line) { append(out, b >= 97 and b <= 122 ? b - 32 : b) }
+            emit bytes_to_string(out)
+        }
+    }
+    if role == "count" {
+        emit length(stdin_read_bytes())
+        return 0
+    }
+    if role == "many" {
+        for i in 0..int(rest[0]) { emit "line " + i }
+        return 0
+    }
+    if role == "both" {
+        emit "to the output"
+        exit_with_error("to the errors")
+    }
+    if role == "env" {
+        for name in rest {
+            alloc v := env_get(name)
+            emit name + "=" + (v == none ? "(not set)" : v)
+        }
+        return 0
+    }
+    if role == "files" {
+        emit read_dir(".")
+        return 0
+    }
+    if role == "exit" { return int(rest[0]) }
+    if role == "wait" {
+        emit "waiting"
+        sleep_ms(60000)
+        return 0
+    }
+}
+
+alloc at := 1
+loop at < length(args) and args[at] != "--child" { at := at + 1 }
+if at < length(args) {
+    exit(child(args[at + 1], args[at + 2:]))
+}
+
+# --- the tests ---------------------------------------------------------
+
+alloc DIR := args[1]
+alloc COMMAND := args[2:]
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+}
+
+proc start(words, options) { return process_start(COMMAND + ["--child"] + words, options) }
+
+# Everything a handle still has to give, as text without "\r".
+proc rest_of(h) {
+    alloc all := []
+    loop true {
+        alloc got := tcp_read(h, 65536)
+        if length(got) == 0 { break }
+        for b in got { if b != 13 { append(all, b) } }
+    }
+    tcp_close(h)
+    return bytes_to_string(all)
+}
+
+proc kind_of(run) {
+    try { run() } except e { return e[0:str_find(e, ":")] }
+    return "no error"
+}
+
+proc test_pipes() {
+    alloc p := start(["upper"], {stdin: "pipe", stdout: "pipe"})
+    check("an unused stream is none", p.stderr, none)
+    check("there is a process id", p.pid > 0, true)
+    # A line there and back, while both programs go on.
+    for word in ["one", "two"] {
+        tcp_write(p.stdin, word + "\n")
+        alloc ready := tcp_poll([p.stdout], [], 20000)
+        check("poll says there is an answer", ready, [[p.stdout], []])
+        check("the answer to " + word, bytes_to_string(tcp_read(p.stdout, 100))[0:3], word == "one" ? "ONE" : "TWO")
+    }
+    tcp_close(p.stdin)
+    check("the end of the output", rest_of(p.stdout), "")
+    check("its exit code", process_wait(p.process, -1), 0)
+}
+
+proc test_errors_apart() {
+    alloc p := start(["both"], {stdout: "pipe", stderr: "pipe"})
+    check("output", rest_of(p.stdout), "to the output\n")
+    check("errors", rest_of(p.stderr), "to the errors\n")
+    check("exit code 1", process_wait(p.process, -1), 1)
+    p := start(["both"], {stdout: "pipe", stderr: "stdout"})
+    check("both in one", rest_of(p.stdout), "to the output\nto the errors\n")
+    process_wait(p.process, -1)
+}
+
+# a | b: the second reads what the first writes, directly.
+proc test_pipeline() {
+    alloc a := start(["many", "20000"], {stdout: "pipe"})
+    alloc b := start(["upper"], {stdin: a.stdout, stdout: "pipe"})
+    tcp_close(a.stdout)
+    alloc c := start(["count"], {stdin: b.stdout, stdout: "pipe"})
+    tcp_close(b.stdout)
+    # "LINE " and a number of 1 to 5 digits and a line end of 1 or 2 bytes
+    alloc size := int(rest_of(c.stdout)[0:6])
+    alloc digits := 10 + 90 * 2 + 900 * 3 + 9000 * 4 + 10000 * 5
+    check("three programs in a row", size == digits + 20000 * 6 or size == digits + 20000 * 7, true)
+    check("the first ended", process_wait(a.process, -1), 0)
+    check("the second ended", process_wait(b.process, -1), 0)
+    check("the third ended", process_wait(c.process, -1), 0)
+}
+
+# More than a pipe holds, both ways at once, without a deadlock.
+proc test_large() {
+    alloc p := start(["upper"], {stdin: "pipe", stdout: "pipe"})
+    alloc line := string_bytes("abcdefghijklmnopqrstuvwxyz012345678901234567890123456789012345\n")
+    alloc data := bytes_repeat(0, 0)
+    for i in 0..4000 { for b in line { append(data, b) } }
+    tcp_nonblocking(p.stdin, true)
+    tcp_nonblocking(p.stdout, true)
+    alloc sent := 0
+    alloc lines := 0
+    alloc letters := 0
+    alloc open := true
+    alloc writing := true
+    loop open {
+        alloc ready := tcp_poll([p.stdout], writing ? [p.stdin] : [], 20000)
+        if length(ready[0]) > 0 {
+            alloc got := tcp_read(p.stdout, 65536)
+            if got != false {
+                if length(got) == 0 { open := false }
+                for b in got {
+                    if b == 10 { lines := lines + 1 }
+                    if b == 65 { letters := letters + 1 }
+                }
+            }
+        }
+        if writing and length(ready[1]) > 0 {
+            sent := sent + tcp_write(p.stdin, data, sent)
+            if sent == length(data) {
+                tcp_close(p.stdin)
+                writing := false
+            }
+        }
+    }
+    check("all lines came back", [lines, letters], [4000, 4000])
+    tcp_close(p.stdout)
+    check("and it ended", process_wait(p.process, -1), 0)
+}
+
+proc test_files() {
+    alloc out := DIR + "/out.txt"
+    alloc p := start(["many", "3"], {stdout: ">" + out})
+    process_wait(p.process, -1)
+    p := start(["exit", "0"], {stdout: ">> " + out})
+    process_wait(p.process, -1)
+    p := start(["many", "1"], {stdout: ">> " + out})
+    process_wait(p.process, -1)
+    p := start(["upper"], {stdin: "< " + out, stdout: "pipe"})
+    check("from a file, to a file and more to it", rest_of(p.stdout), "LINE 0\nLINE 1\nLINE 2\nLINE 0\n")
+    process_wait(p.process, -1)
+    alloc h := file_open(out, "rb")
+    p := start(["upper"], {stdin: h, stdout: "pipe"})
+    file_close(h)
+    check("from an open file", rest_of(p.stdout)[0:7], "LINE 0\n")
+    process_wait(p.process, -1)
+    p := start(["count"], {stdin: "null", stdout: "pipe"})
+    check("nothing to read", rest_of(p.stdout), "0\n")
+    process_wait(p.process, -1)
+    p := start(["many", "5000"], {stdout: "null"})
+    check("nowhere to write", process_wait(p.process, -1), 0)
+}
+
+proc test_env_and_dir() {
+    alloc before := env_get("OMG_TEST_ONE")
+    alloc p := start(["env", "OMG_TEST_ONE", "OMG_TEST_TWO"], {stdout: "pipe", env: {OMG_TEST_ONE: "a b=c", OMG_TEST_TWO: "é"}})
+    check("two new variables", rest_of(p.stdout), "OMG_TEST_ONE=a b=c\nOMG_TEST_TWO=é\n")
+    process_wait(p.process, -1)
+    check("ours did not change", env_get("OMG_TEST_ONE"), before)
+    p := start(["env", "OMG_TEST_SET"], {stdout: "pipe"})
+    check("one that is inherited", rest_of(p.stdout), "OMG_TEST_SET=yes\n")
+    process_wait(p.process, -1)
+    p := start(["env", "OMG_TEST_SET"], {stdout: "pipe", env: {OMG_TEST_SET: none}})
+    check("one that is taken away", rest_of(p.stdout), "OMG_TEST_SET=(not set)\n")
+    process_wait(p.process, -1)
+    p := start(["env", "OMG_TEST_SET"], {stdout: "pipe", env: {OMG_TEST_SET: "no"}})
+    check("one that is replaced", rest_of(p.stdout), "OMG_TEST_SET=no\n")
+    process_wait(p.process, -1)
+    make_dir(DIR + "/inside")
+    alloc h := file_open(DIR + "/inside/here", "w")
+    file_close(h)
+    p := start(["files"], {stdout: "pipe", dir: DIR + "/inside"})
+    check("in another directory", rest_of(p.stdout), "[here]\n")
+    process_wait(p.process, -1)
+}
+
+proc test_wait_and_stop() {
+    for code in [0, 3, 200] {
+        check("exit code " + code, process_wait(start(["exit", "" + code], {}).process, -1), code)
+    }
+    alloc p := start(["wait"], {stdout: "pipe"})
+    tcp_poll([p.stdout], [], 20000)
+    check("still running", process_wait(p.process, 0), none)
+    alloc t := time_ms()
+    check("still running after 60 ms", process_wait(p.process, 60), none)
+    check("which took that long", time_ms() - t >= 55, true)
+    process_stop(p.process, false)
+    check("stopped", process_wait(p.process, 20000), 143)
+    check("its pipe has ended", length(rest_of(p.stdout)) > 0, true)
+    check("its code is given once", kind_of(proc() { process_wait(p.process, 0) }), "ValueError")
+    check("nothing to stop any more", kind_of(proc() { process_stop(p.process, true) }), "ValueError")
+    p := start(["wait"], {stdout: "pipe"})
+    tcp_poll([p.stdout], [], 20000)
+    process_stop(p.process, true)
+    check("ended by force", process_wait(p.process, -1), 137)
+    tcp_close(p.stdout)
+}
+
+# Writing to a program that has gone is an error, and nothing worse.
+proc test_nobody_reads() {
+    alloc p := start(["exit", "0"], {stdin: "pipe"})
+    process_wait(p.process, -1)
+    check("nobody reads any more", kind_of(proc() { tcp_write(p.stdin, "hello") }), "ValueError")
+    tcp_close(p.stdin)
+}
+
+proc test_mistakes() {
+    alloc nothing := proc() { process_start(["no-such-program-anywhere"], {}) }
+    check("no such program", kind_of(nothing), "ValueError")
+    check("no such directory", kind_of(proc() { start(["exit", "0"], {dir: DIR + "/none"}) }), "ValueError")
+    check("no such file", kind_of(proc() { start(["exit", "0"], {stdin: "<" + DIR + "/none"}) }), "ValueError")
+    check("a word that means nothing", kind_of(proc() { start(["exit", "0"], {stdout: "pip"}) }), "ValueError")
+    check("a sign the wrong way", kind_of(proc() { start(["exit", "0"], {stdout: "<x"}) }), "ValueError")
+    check("no such option", kind_of(proc() { start(["exit", "0"], {output: "pipe"}) }), "ValueError")
+    check("no such handle", kind_of(proc() { start(["exit", "0"], {stdin: 99}) }), "ValueError")
+    check("no command", kind_of(proc() { process_start([], {}) }), "ValueError")
+    check("not a list", kind_of(proc() { process_start("ls", {}) }), "TypeError")
+    check("not a dict", kind_of(proc() { process_start(["ls"], none) }), "TypeError")
+    check("env is not a dict", kind_of(proc() { start(["exit", "0"], {env: "A=1"}) }), "TypeError")
+    check("a value in env that is no text", kind_of(proc() { start(["exit", "0"], {env: {A: 1}}) }), "TypeError")
+    check("a name that cannot be", kind_of(proc() { start(["exit", "0"], {env: {"A=B": "1"}}) }), "ValueError")
+    alloc p := start(["upper"], {stdin: "pipe", stdout: "pipe"})
+    check("reading what is written to", kind_of(proc() { tcp_read(p.stdin, 1) }), "ValueError")
+    check("writing what is read from", kind_of(proc() { tcp_write(p.stdout, "x") }), "ValueError")
+    check("a pipe has no peer", kind_of(proc() { tcp_peer(p.stdout) }), "ValueError")
+    check("a pipe accepts nobody", kind_of(proc() { tcp_accept(p.stdout) }), "ValueError")
+    tcp_close(p.stdin)
+    tcp_close(p.stdout)
+    process_wait(p.process, -1)
+}
+
+# Processes and pipes are given back: the next ones get the same handles.
+proc test_many() {
+    alloc first := none
+    for i in 0..40 {
+        alloc p := start(["exit", "7"], {stdin: "pipe", stdout: "pipe", stderr: "pipe"})
+        alloc handles := [p.process, p.stdin, p.stdout, p.stderr]
+        if first == none { first := handles }
+        for h in handles[1:] { tcp_close(h) }
+        if process_wait(p.process, -1) != 7 or handles != first { return check("forty in a row", i, 40) }
+    }
+    check("forty in a row", 40, 40)
+}
+
+for test in [test_pipes, test_errors_apart, test_pipeline, test_large, test_files, test_env_and_dir,
+    test_wait_and_stop, test_nobody_reads, test_mistakes, test_many] {
+    try { test() } except e {
+        emit "NOT OK: an error: " + e
+        append(failed, e)
+    }
+}
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)
