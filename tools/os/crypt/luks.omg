@@ -41,6 +41,11 @@ alloc SLOTS := 8                    # passwords, at most
 alloc CIPHER := "aes-xts-plain64"
 alloc ALL := "sha256"
 alloc OURS := "omg-os"              # a note of ours that others leave alone
+alloc SLOTS_MAX := 32               # as many as the format allows
+alloc LINE := 256                   # the longest text that is shown to people
+alloc WORK := 100_663_296           # passes times KiB, for all passwords together: twice what
+                                    # eight of the hardest take that we make, some minutes
+alloc TURNS := 10_000_000           # of PBKDF2, for all of them together
 
 # --- small things -------------------------------------------------------------------
 
@@ -52,10 +57,15 @@ proc _text(b, at, n) {
 
 proc _put(b, at, text) { return bytes_copy(string_bytes(text), 0, b, at, length(string_bytes(text))) }
 
+alloc INT := 2                      # what type_of says
+alloc STRING := 4
+alloc LIST := 5
+alloc DICT := 6
+
 # A number that the text has as a text, because JSON has no whole numbers of 64 bits.
 proc _number(v) {
-    if type_of(v) == 2 { return v }
-    if type_of(v) != 4 or length(v) == 0 or length(v) > 18 { panic(DAMAGED) }
+    if type_of(v) == INT { return v }
+    if type_of(v) != STRING or length(v) == 0 or length(v) > 18 { panic(DAMAGED) }
     for c in v { if str_find("0123456789", c) < 0 { panic(DAMAGED) } }
     return int(v)
 }
@@ -79,6 +89,92 @@ proc _digest(key, salt, times) {
         for k in 0..32 { out[k] := out[k] ^ u[k] }
     }
     return out
+}
+
+# --- what a stranger may have written -------------------------------------------------
+#
+# The text comes from the disk, which can be anybody's, and it is read by a program of
+# root's. So everything that is used of it later is looked at first: here is what kind
+# each thing has to be.
+
+proc _must(yes) {
+    if not yes { panic(DAMAGED) }
+    return none
+}
+
+# `v` has at least these: {name: kind}.
+proc _has(v, kinds) {
+    _must(type_of(v) == DICT)
+    for name, kind in kinds { _must(name in v and type_of(v[name]) == kind) }
+    return none
+}
+
+proc _all_strings(v) {
+    _must(type_of(v) == LIST and length(v) <= SLOTS_MAX)
+    for one in v { _must(type_of(one) == STRING) }
+    return none
+}
+
+# Something that is shown to people: one short line. A disk must not stay closed because
+# somebody's name for a password is an odd one.
+proc _line(v) {
+    alloc out := ""
+    for c in v[:LINE] { out += ascii(c) < 32 or ascii(c) == 127 ? " " : c }
+    return out
+}
+
+proc _look_at(text) {
+    _has(text, {keyslots: DICT, digests: DICT, segments: DICT, tokens: DICT, config: DICT})
+    for part in [text.keyslots, text.digests, text.segments, text.tokens] {
+        _must(length(part) <= SLOTS_MAX)
+        for name, v in part {
+            _must(length(name) <= LINE)
+            _has(v, {type: STRING})
+        }
+    }
+    for name, slot in text.keyslots {
+        # Others are refused when somebody wants to use them.
+        if slot.type != "luks2" { continue }
+        _has(slot, {key_size: INT, af: DICT, area: DICT, kdf: DICT})
+        _has(slot.af, {type: STRING})
+        _has(slot.area, {encryption: STRING, offset: STRING, size: STRING, key_size: INT})
+        _has(slot.kdf, {type: STRING, salt: STRING})
+        if slot.kdf.type == "argon2id" {
+            _has(slot.kdf, {time: INT, memory: INT, cpus: INT})
+            _must(slot.kdf.time > 0 and slot.kdf.cpus > 0 and slot.kdf.cpus <= 64 and slot.kdf.memory >= 8 * slot.kdf.cpus)
+        }
+    }
+    for name, d in text.digests {
+        _has(d, {keyslots: LIST, segments: LIST, salt: STRING, digest: STRING})
+        _all_strings(d.keyslots)
+        _all_strings(d.segments)
+        if d.type == "pbkdf2" {
+            _has(d, {hash: STRING, iterations: INT})
+            _must(d.iterations > 0)
+        }
+    }
+    for name, note in text.tokens {
+        _has(note, {keyslots: LIST})
+        _all_strings(note.keyslots)
+        if note.type != OURS { continue }
+        if "keyboard" in note {
+            _has(note, {keyboard: STRING})
+            note.keyboard := _line(note.keyboard)
+        }
+        if "recovery" in note { _all_strings(note.recovery) }
+        if "names" in note {
+            _must(type_of(note.names) == DICT and length(note.names) <= SLOTS_MAX)
+            for number in dict_keys(note.names) {
+                _must(type_of(note.names[number]) == STRING)
+                note.names[number] := _line(note.names[number])
+            }
+        }
+    }
+    return none
+}
+
+proc _bytes(text) {
+    try { return bytes.base64_decode(text) } except e { panic(DAMAGED) }
 }
 
 # --- a key spread over many bytes ----------------------------------------------------
@@ -136,17 +232,16 @@ proc read(disk, at) {
     if h == none or (other != none and other.number > h.number) { h := other }
     if h == none { panic(DAMAGED) }
     alloc text := none
-    alloc first := 0
-    try {
-        text := json.parse(h.text)
-        alloc part := text.segments["0"]
-        if part.type != "crypt" or part.encryption != CIPHER or part.sector_size != 512 or _number(part.iv_tweak) != 0 or part.size != "dynamic" {
-            panic("only AES-XTS in sectors of 512 bytes is known here")
-        }
-        first := _number(part.offset)
-    } except e {
-        panic(str_find(e, "known here") >= 0 ? "it is encrypted in a way that is not known here" : DAMAGED)
-    }
+    try { text := json.parse(h.text) } except e { panic(DAMAGED) }
+    _look_at(text)
+    _must("0" in text.segments)
+    alloc part := text.segments["0"]
+    alloc unknown := "it is encrypted in a way that is not known here"
+    # Linux says there when it is in the middle of encrypting it with another key.
+    if length(text.segments) != 1 or "requirements" in text.config or part.type != "crypt" { panic(unknown) }
+    _has(part, {encryption: STRING, sector_size: INT, iv_tweak: STRING, size: STRING, offset: STRING})
+    if part.encryption != CIPHER or part.sector_size != 512 or _number(part.iv_tweak) != 0 or part.size != "dynamic" { panic(unknown) }
+    alloc first := _number(part.offset)
     if first < h.size * 2 or first % 512 != 0 or at + first >= disk.size { panic(DAMAGED) }
     return {disk: disk, at: at, number: h.number, uuid: h.uuid, size: h.size, text: text, first: first, hurt: hurt, second: second, memory: computer_memory()}
 }
@@ -220,9 +315,10 @@ proc computer_memory() {
 # The key that `password` (bytes) opens, or none.
 proc open(h, password) {
     alloc wrong := none
+    alloc left := {work: WORK, turns: TURNS}
     for number in numbers(h) {
         alloc key := none
-        try { key := _try(h, number, password) } except e { wrong := e }
+        try { key := _try(h, number, password, left) } except e { wrong := e }
         if key != none { return {key: key, number: number} }
     }
     # Somebody whose password is right has to hear that something else is not.
@@ -230,31 +326,38 @@ proc open(h, password) {
     return none
 }
 
-proc _try(h, number, password) {
+# `left` is how much may still be calculated, or a disk could keep us busy for days.
+proc _try(h, number, password, left) {
     alloc slot := h.text.keyslots[number]
     if slot.type != "luks2" or slot.key_size != KEY or slot.kdf.type != "argon2id" or slot.area.encryption != CIPHER or slot.area.key_size != KEY {
         panic("a password is kept in a way that is not known here")
     }
-    if slot.af.stripes != STRIPES or slot.af.hash != ALL { panic("a password is kept in a way that is not known here") }
+    if not ("stripes" in slot.af and "hash" in slot.af) or slot.af.stripes != STRIPES or slot.af.hash != ALL { panic("a password is kept in a way that is not known here") }
     if slot.kdf.memory > 4_194_304 or slot.kdf.time > 10_000 or slot.kdf.cpus > 64 { panic(DAMAGED) }
     # Linux may have made it on a computer with more memory. A program that wants more than
     # there is ends at once, and here nobody could try another password after that.
     alloc wants := slot.kdf.memory * 2 + 65_536
     if h.memory > 0 and wants > h.memory { panic(f"password {number} takes {wants // 1024} MiB of memory to try, and this computer has {h.memory // 1024}") }
+    if slot.kdf.time * slot.kdf.memory > left.work { panic(f"password {number} would take too long to try") }
+    left.work -= slot.kdf.time * slot.kdf.memory
     alloc place := _number(slot.area.offset)
     if place < h.size * 2 or place + KEY * STRIPES > h.first { panic(DAMAGED) }
-    alloc hides := argon2.id(password, bytes.base64_decode(slot.kdf.salt), slot.kdf.time, slot.kdf.memory, slot.kdf.cpus, KEY)
+    alloc salt := _bytes(slot.kdf.salt)
+    _must(length(salt) >= 8)
+    alloc hides := argon2.id(password, salt, slot.kdf.time, slot.kdf.memory, slot.kdf.cpus, KEY)
     alloc b := h.disk.read(h.at + place, KEY * STRIPES)
     xts.open(xts.key(hides), b, 0, length(b), 0)
     alloc key := _merge(b)
-    return _is_key(h, number, key) ? key : none
+    return _is_key(h, number, key, left) ? key : none
 }
 
-proc _is_key(h, number, key) {
+proc _is_key(h, number, key, left) {
     for name, d in h.text.digests {
         if not (number in d.keyslots) or not ("0" in d.segments) { continue }
         if d.type != "pbkdf2" or d.hash != ALL { panic("a password is kept in a way that is not known here") }
-        if _same(_digest(key, bytes.base64_decode(d.salt), d.iterations), bytes.base64_decode(d.digest)) { return true }
+        if d.iterations > left.turns { panic(f"password {number} would take too long to try") }
+        left.turns -= d.iterations
+        if _same(_digest(key, _bytes(d.salt), d.iterations), _bytes(d.digest)) { return true }
     }
     return false
 }
@@ -324,7 +427,7 @@ proc name(h, number) {
 proc set_name(h, number, whose) {
     alloc t := notes(h)
     alloc all := "names" in t ? t.names : {}
-    all[number] := whose
+    all[number] := _line(whose)
     return note(h, "names", all)
 }
 proc note(h, name, value) {

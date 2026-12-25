@@ -9,6 +9,7 @@
 #
 #     omg --build tests/crypt/crypt_test.omg crypt_test
 #     ./crypt_test                                  all of that
+#     ./crypt_test strangers NUMBER SEED            as many damaged headers
 #     ./crypt_test make FILE PASSWORD               an encrypted disk with nothing in it
 #     ./crypt_test open FILE PASSWORD               the number of the password, or "no"
 #     ./crypt_test add FILE PASSWORD NEW            and with a new one, how much it costs
@@ -173,6 +174,122 @@ proc format() {
     same("the rest of a sector stays", files.read(h.first + 512, 5000), b)
     says("nothing in front of the files", proc() { return files.read(h.first - 512, 512) }, "not among the encrypted files")
     says("nor in the middle of a sector", proc() { return files.write(h.first + 100, b) }, "not among the encrypted files")
+    return none
+}
+
+# --- a disk from a stranger ----------------------------------------------------------
+
+alloc seed := 1
+proc pick(n) {
+    seed := (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+    return (seed >> 8) % n
+}
+
+proc copied(v) { return json.parse(json.stringify(v)) }
+
+# Something else than what it was.
+proc other(was) {
+    alloc all := [none, true, -1, 0, 1, 7, 1.5, 0 - 2 ** 62, 2 ** 31, 2 ** 40, 2 ** 62, "", "0", "x", "argon2i", "pbkdf2", "99999999999999999", "-5", "\n\t", "/../", [], [[]], ["0", 0], {}, {"0": 0}, {"type": "omg-os"}]
+    if pick(6) == 0 { return [was] }
+    if pick(6) == 0 { return {"0": was, "type": was} }
+    return all[pick(length(all))]
+}
+
+# Change one thing somewhere in `v`, which is a dict or a list.
+proc spoil(v) {
+    alloc names := type_of(v) == 6 ? dict_keys(v) : [i for i in 0..length(v)]
+    if length(names) == 0 { return none }
+    alloc name := names[pick(length(names))]
+    alloc inner := v[name]
+    alloc deeper := (type_of(inner) == 6 or type_of(inner) == 5) and length(inner) > 0
+    if deeper and pick(5) != 0 { return spoil(inner) }
+    if type_of(v) == 6 and pick(4) == 0 {
+        dict_delete(v, name)
+    } elif type_of(v) == 6 and pick(6) == 0 {
+        v[pick(2) == 0 ? "1" : "\n"] := inner
+    } else {
+        v[name] := other(inner)
+    }
+    return none
+}
+
+# The programs that read this run as root. Whatever is written there, they have to say
+# something that was thought of, and soon.
+proc strangers(turns) {
+    alloc known := ["is damaged", "not known here", "too long to try", "MiB of memory to try"]
+    alloc all := bytes_repeat(0, SIZE)
+    alloc disk := memory(all, -1, false)
+    alloc key := luks.make(disk, 0, secret("first"), CHEAP, {keyboard: "de"})
+    alloc h := luks.read(disk, 0)
+    luks.add(h, key, secret("second"), CHEAP)
+    luks.set_name(h, "1", "Ada")
+    luks.note(h, "recovery", ["1"])
+    alloc right := copied(h.text)
+    alloc wrong := []
+    alloc opened := 0
+    alloc slowest := 0
+    for turn in 0..turns {
+        h.text := copied(right)
+        for k in 0..1 + pick(3) { spoil(h.text) }
+        h.hurt := true
+        luks.mend(h)
+        alloc began := time_ms()
+        try {
+            alloc now := luks.read(disk, 0)
+            alloc about := [luks.notes(now), luks.recoveries(now), [luks.name(now, n) for n in luks.numbers(now)]]
+            if "keyboard" in about[0] { typing.Typing(about[0].keyboard) }
+            alloc found := luks.open(now, secret("second"))
+            if found != none {
+                opened += 1
+                if found.key != key { append(wrong, f"{turn}: another key") }
+            }
+        } except e {
+            if length([k for k in known if str_find(e, k) >= 0]) == 0 { append(wrong, f"{turn}: {e}") }
+        }
+        alloc took := time_ms() - began
+        if took > slowest { slowest := took }
+    }
+    same("nothing that a stranger writes makes a mistake of ours", wrong[:5], [])
+    holds(f"some of it does no harm ({opened} of {turns})", opened > turns // 10 and opened < turns - turns // 10)
+    holds(f"and none of it takes long ({slowest} ms)", slowest < 5000)
+
+    # Text that is no such text.
+    for [what, text] in [["brackets", str.repeat("[", 12_000)], ["braces", str.repeat("{\"a\":", 2000)], ["a long number", "{\"keyslots\": " + str.repeat("9", 12_000) + "}"], ["a word", "none"], ["nothing", ""]] {
+        alloc b := bytes_repeat(0, luks.COPY)
+        bytes_copy(all[:4096], 0, b, 0, 4096)
+        bytes_copy(string_bytes(text), 0, b, 4096, length(text))
+        bytes_copy(bytes_repeat(0, 64), 0, b, 448, 64)
+        bytes_copy(sha.sha256(b), 0, b, 448, 32)
+        bytes_copy(b, 0, all, 0, luks.COPY)
+        bytes_copy(bytes_repeat(0, 4096), 0, all, luks.COPY, 4096)
+        says(what, proc() { return luks.read(disk, 0) }, "is damaged")
+    }
+
+    # An odd name is no reason to keep a disk closed.
+    h.text := copied(right)
+    luks.set_name(h, "1", "Ada\tLovelace\n" + str.repeat("x", 400))
+    same("a name is one short line", luks.name(luks.read(disk, 0), "1"), "Ada Lovelace " + str.repeat("x", 243))
+    alloc notes := luks.notes(h)
+    notes.names["1"] := "Ada\x7f"
+    notes.keyboard := "d\ne"
+    h.hurt := true
+    luks.mend(h)
+    alloc again := luks.read(disk, 0)
+    same("also when somebody else wrote it", [luks.name(again, "1"), luks.notes(again).keyboard], ["Ada ", "d e"])
+    same("and the disk opens", luks.open(again, secret("second")).key, key)
+
+    # Eight of the hardest that cost() has are all tried.
+    holds("our own passwords do not take too long", luks.WORK >= 8 * 100 * 65_536)
+
+    # It would be tried for days.
+    h.text := copied(right)
+    h.text.keyslots["0"].kdf.time := 5000
+    h.text.keyslots["0"].kdf.memory := 262_144
+    same("what takes too long is left out", luks.open(h, secret("second")).key, key)
+    says("and that is said", proc() { return luks.open(h, secret("nothing")) }, "password 0 would take too long to try")
+    h.text := copied(right)
+    h.text.digests["0"].iterations := 2 ** 40
+    says("also what tells whether it is the right key", proc() { return luks.open(h, secret("second")) }, "would take too long to try")
     return none
 }
 
@@ -398,12 +515,17 @@ proc with_file(what, file) {
     return save(file, disk2)
 }
 
-if length(args) > 1 {
+if length(args) > 1 and args[1] == "strangers" {
+    seed := int(args[3])
+    strangers(int(args[2]))
+    t.finish()
+} elif length(args) > 1 {
     with_file(args[1], args[2])
 } else {
     ciphers()
     format()
     power()
+    strangers(150)
     words()
     for_a_window()
     keys()
