@@ -380,7 +380,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
 `handlers.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`,
-`syscall.omg`, `syssock.omg`, `linux.omg`,
+`syscall.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 15 files, packs the same kernel
@@ -451,7 +451,7 @@ does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, ICMP, UDP),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours, groups),
 `tcp.omg`, `tcp_loss.omg` (what is lost, and how fast to send), `dns.omg`,
 `dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP);
-`syssock.omg` gives it to programs. An address is 16 bytes in memory, passed as
+`syssock.omg`, `sockmsg.omg` and `sockopt.omg` give it to programs. An address is 16 bytes in memory, passed as
 a pointer, and an IPv4 address starts with `::ffff:` (`addr_v4`,
 `addr_set_v4`); only ARP, DHCP and the settings have IPv4 addresses as numbers.
 All of it runs under `net_lock`, and nothing sleeps while it holds that. TLS stays in programs:
@@ -461,7 +461,7 @@ and `tests/os-net/usys.omg` makes the same socket calls on Linux and on
 OMG-OS, whose answers must be the same. `usys 6` does that with IPv6. A Linux in
 a container often has none, so what Linux 6.8 answers is in
 `usys6.expected`; to make it anew, run the program on a Linux with IPv6 and
-`ulimit -n 64`.
+`ulimit -n 64`. `umsg.omg` does the same for messages and options.
 
 The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
 there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same

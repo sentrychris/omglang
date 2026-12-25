@@ -102,19 +102,31 @@ proc pipe_used(pipe) {
 }
 
 # What is there, at most n bytes; 0 when nothing is and nobody can write any more.
-# `waits` is 0 for a descriptor that is not to wait.
-proc pipe_read(p, pipe, waits, ubuf, n) {
+# `until` says how long it may wait (wait_left).
+proc pipe_read(p, pipe, until, ubuf, n) {
+    return pipe_take(p, pipe, until, ubuf, n, -1)
+}
+
+# The same. A `skip` that is not -1 leaves the bytes where they are, and starts that
+# many further on.
+proc pipe_take(p, pipe, until, ubuf, n, skip) {
     alloc flags := hal_irq_save()
-    loop pipe_used(pipe) == 0 and __peek64(pipe + PIPE_WRITERS) != 0 {
-        if waits == 0 {
+    loop pipe_used(pipe) <= max2(skip, 0) and __peek64(pipe + PIPE_WRITERS) != 0 {
+        alloc left := wait_left(until)
+        if left == 0 {
             hal_irq_restore(flags)
             return 0 - EAGAIN
         }
         if called_away(p) != 0 {
             hal_irq_restore(flags)
-            return CALL_AGAIN
+            return wait_cut(until)
         }
-        sched_wait(pipe, -1)
+        sched_wait(pipe, left)
+    }
+    if skip >= 0 {
+        alloc got := pipe_look(p, pipe, ubuf, min2(n, pipe_used(pipe) - skip), skip)
+        hal_irq_restore(flags)
+        return got
     }
     if pipe_used(pipe) == 0 and __peek64(pipe + PIPE_ERROR) != 0 {
         alloc err := __peek64(pipe + PIPE_ERROR)
@@ -146,9 +158,23 @@ proc pipe_read(p, pipe, waits, ubuf, n) {
     return done
 }
 
-# All n bytes, waiting for room. Without a reader the writer gets SIGPIPE, unless
-# `noisy` is 0.
-proc pipe_write(p, pipe, waits, ubuf, n, noisy) {
+# With interrupts off: copy n bytes that are there, and leave them.
+proc pipe_look(p, pipe, ubuf, n, skip) {
+    alloc done := 0
+    loop done < n {
+        alloc at := (__peek64(pipe + PIPE_TAIL) + skip + done) & (PIPE_MAX - 1)
+        alloc part := min2(n - done, min2(PIPE_MAX - at, PAGE_SIZE))
+        if copy_to_user(__peek64(p + P_AS), ubuf + done, __peek64(pipe + PIPE_RING) + at, part) == 0 {
+            return 0 - EFAULT
+        }
+        done += part
+    }
+    return done
+}
+
+# All n bytes, waiting for room, but not longer than `until` says. Without a reader the
+# writer gets SIGPIPE, unless `noisy` is 0.
+proc pipe_write(p, pipe, until, ubuf, n, noisy) {
     alloc done := 0
     alloc err := 0
     alloc flags := hal_irq_save()
@@ -160,12 +186,13 @@ proc pipe_write(p, pipe, waits, ubuf, n, noisy) {
         } elif __peek64(p + P_KILL) != 0 {
             err := EPIPE
         } elif room == 0 or (n <= PIPE_ATOMIC and room < n - done) {
-            if waits == 0 {
+            alloc left := wait_left(until)
+            if left == 0 {
                 err := EAGAIN
             } elif called_away(p) != 0 {
-                err := 0 - CALL_AGAIN
+                err := 0 - wait_cut(until)
             } else {
-                sched_wait(pipe, -1)
+                sched_wait(pipe, left)
             }
         } else {
             alloc head := __peek64(pipe + PIPE_HEAD)
