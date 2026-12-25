@@ -1,0 +1,426 @@
+# tools/os/kernel/disk.omg
+#
+# The disks of the machine, whatever they are connected to, and which of them
+# holds the files. The file system calls disk_read and disk_write; the drivers
+# under them are ATA PIO (drivers.omg) and AHCI (ahci.omg). A new one adds its
+# disks with disk_add and gets a line in disk_io.
+
+alloc DISK_ATA         := 1
+alloc DISK_AHCI        := 2
+
+alloc DISK_MAX         := 32
+alloc DISK_STRIDE      := 96
+alloc DK_KIND          := 0
+alloc DK_UNIT          := 8             # what the driver knows the disk by
+alloc DK_PORT          := 16
+alloc DK_SECTORS       := 24            # 0 when unknown
+alloc DK_MODEL         := 32            # 40 characters + NUL
+alloc DK_OMGFS         := 80            # it has a file system of ours
+
+alloc KERNEL_LBA       := 16            # where build_os.omg puts the kernel
+
+alloc disk_table       := 0
+alloc disk_count       := 0
+alloc disk_fs          := 0             # the disk with the file system, or 0
+alloc disk_lock        := 0             # task slot + 1 of whoever is using a disk
+
+proc disk_ptr(idx) {
+    if disk_table == 0 or idx < 0 or idx >= disk_count {
+        return 0
+    }
+    return disk_table + idx * DISK_STRIDE
+}
+
+proc disk_add(kind, unit, port, sectors, model_cstr) {
+    if disk_table == 0 or disk_count >= DISK_MAX {
+        ser_puts("[OMG-OS] WARN: too many disks, one is ignored")
+        ser_nl()
+        return 0
+    }
+    alloc d := disk_table + disk_count * DISK_STRIDE
+    __poke64(d + DK_KIND, kind)
+    __poke64(d + DK_UNIT, unit)
+    __poke64(d + DK_PORT, port)
+    __poke64(d + DK_SECTORS, sectors)
+    cstr_copy(d + DK_MODEL, model_cstr, 41)
+    disk_count += 1
+    return 1
+}
+
+proc disk_kind_omg(d) {
+    if __peek64(d + DK_KIND) == DISK_AHCI {
+        return "SATA"
+    }
+    return "IDE"
+}
+
+# One line about a disk, such as "SATA port 0, QEMU HARDDISK, 16 MiB, has the
+# files".
+proc disk_describe(d, buf, max_len) {
+    cstr_copy_omg(buf, disk_kind_omg(d), max_len)
+    cstr_cat_omg(buf, " port ", max_len)
+    fmt_dec(buf + cstr_len(buf), __peek64(d + DK_PORT))
+    if __peek8(d + DK_MODEL) != 0 {
+        cstr_cat_omg(buf, ", ", max_len)
+        cstr_cat(buf, d + DK_MODEL, max_len)
+    }
+    alloc mib := __lsr(__peek64(d + DK_SECTORS), 11)
+    if mib != 0 {
+        cstr_cat_omg(buf, ", ", max_len)
+        if mib >= 10240 {
+            fmt_dec(buf + cstr_len(buf), __lsr(mib, 10))
+            cstr_cat_omg(buf, " GiB", max_len)
+        } else {
+            fmt_dec(buf + cstr_len(buf), mib)
+            cstr_cat_omg(buf, " MiB", max_len)
+        }
+    }
+    if d == disk_fs {
+        cstr_cat_omg(buf, ", has the files", max_len)
+    } elif __peek64(d + DK_OMGFS) != 0 {
+        cstr_cat_omg(buf, ", another OMG-OS disk, not used", max_len)
+    }
+    return 0
+}
+
+# === Reading and Writing ====================================================
+
+proc disk_acquire() {
+    loop 1 {
+        alloc flags := hal_irq_save()
+        if disk_lock == 0 {
+            disk_lock := sched_cur + 1
+            hal_irq_restore(flags)
+            return 0
+        }
+        hal_irq_restore(flags)
+        sched_yield()
+        __pause()
+    }
+    return 0
+}
+
+proc disk_release() {
+    disk_lock := 0
+    return 0
+}
+
+proc disk_io(d, writing, lba, count, buf) {
+    if d == 0 or buf == 0 or count <= 0 or lba < 0 {
+        return 0
+    }
+    alloc kind := __peek64(d + DK_KIND)
+    alloc limit := __peek64(d + DK_SECTORS)
+    if limit == 0 {
+        limit := 1 << 28                # as far as ATA PIO can count
+    }
+    if count > limit or lba > limit - count {
+        return 0
+    }
+    disk_acquire()
+    alloc ok := 0
+    if kind == DISK_AHCI {
+        ok := ahci_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
+    } elif kind == DISK_ATA {
+        if writing != 0 {
+            ok := ata_write_sectors(lba, count, buf)
+        } else {
+            ok := ata_read_sectors(lba, count, buf)
+        }
+    }
+    disk_release()
+    return ok
+}
+
+# Everything below is about the disk with the file system, and returns 1 when all
+# of it worked and 0 when not.
+
+proc disk_read(lba, count, buf) {
+    return disk_io(disk_fs, 0, lba, count, buf)
+}
+
+# Write without waiting for the disk's cache. Until disk_flush has returned 1,
+# losing power can lose any of these writes, in any order:
+#
+#   alloc mark := disk_mark()
+#   ... any number of disk_write_nf ...
+#   disk_flush(mark)
+proc disk_write_nf(lba, count, buf) {
+    return disk_io(disk_fs, 1, lba, count, buf)
+}
+
+# How often the disk may have lost what was in its cache so far.
+proc disk_mark() {
+    if disk_fs == 0 {
+        return 0
+    }
+    if __peek64(disk_fs + DK_KIND) == DISK_AHCI {
+        return __peek64(__peek64(disk_fs + DK_UNIT) + AP_LOST)
+    }
+    return ata_lost
+}
+
+# Returns 1 when everything written since disk_mark() returned `mark` is on the
+# medium. When it returns 0 any of it may be lost, and flushing again does not
+# bring it back: the disk may have dropped it and have nothing left to flush.
+# That is also why it is not enough that this one flush works, when the disk was
+# gone for a moment or somebody else's flush failed in between.
+proc disk_flush(mark) {
+    if disk_fs == 0 {
+        return 0
+    }
+    disk_acquire()
+    alloc ok := 0
+    if __peek64(disk_fs + DK_KIND) == DISK_AHCI {
+        ok := ahci_flush(__peek64(disk_fs + DK_UNIT))
+    } else {
+        ok := ata_flush()
+    }
+    if disk_mark() != mark {
+        ok := 0
+    }
+    disk_release()
+    return ok
+}
+
+# Write, and return 1 only once the data is on the medium.
+proc disk_write(lba, count, buf) {
+    alloc mark := disk_mark()
+    if disk_write_nf(lba, count, buf) == 0 {
+        return 0
+    }
+    return disk_flush(mark)
+}
+
+# === Start-Up ===============================================================
+
+# Whether the kernel on this disk is the one that is running. Its code is never
+# written to, so the two must be the same, byte for byte.
+proc disk_has_this_kernel(d, buf) {
+    alloc code := __sym("kernel_code")
+    alloc n := __lsr(__sym("kernel_data") - code, 9)
+    alloc i := 0
+    loop i < n {
+        if disk_io(d, 0, KERNEL_LBA + i, 1, buf) == 0 {
+            return 0
+        }
+        if __memcmp(buf, code + i * 512, 512) != 0 {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+# The disk to keep files on: the one with an OMGFS superblock, of any version,
+# where the boot loader said it is. When several have one, it is the one that
+# the running kernel came from, as far as that can be told: exact copies look
+# the same, and the first of them is taken. Without any, the kernel never writes
+# to a disk.
+proc disk_choose(buf) {
+    alloc count := 0
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        if disk_io(d, 0, bi_fs_lba, 1, buf) != 0 {
+            if __memcmp(buf, omg_cstr("OMGFS"), 5) == 0 {
+                __poke64(d + DK_OMGFS, 1)
+                count += 1
+                if disk_fs == 0 {
+                    disk_fs := d
+                }
+            }
+        }
+        i += 1
+    }
+    if count < 2 {
+        return 0
+    }
+    alloc same := 0
+    i := 0
+    loop i < disk_count {
+        alloc c := disk_ptr(i)
+        if __peek64(c + DK_OMGFS) != 0 {
+            if disk_has_this_kernel(c, buf) != 0 {
+                if same == 0 {
+                    disk_fs := c
+                }
+                same += 1
+            }
+        }
+        i += 1
+    }
+    if same != 1 {
+        ser_puts("[OMG-OS] WARN: cannot tell which disk the system started from, using the first that fits")
+        ser_nl()
+    }
+    return 0
+}
+
+# Find the disks, choose one for the files, and say so on COM1.
+proc disk_init() {
+    disk_count := 0
+    disk_fs := 0
+    disk_lock := 0
+    disk_table := kcalloc(DISK_MAX * DISK_STRIDE)
+    alloc buf := kcalloc(512)
+    if disk_table == 0 or buf == 0 {
+        return 0
+    }
+    if ata_init() != 0 {
+        disk_add(DISK_ATA, 0, 0, 0, 0)
+    }
+    ahci_init()
+    disk_choose(buf)
+    alloc i := 0
+    loop i < disk_count {
+        disk_describe(disk_ptr(i), buf, 512)
+        ser_puts("[OMG-OS] Disk ")
+        ser_dec(i)
+        ser_puts(": ")
+        ser_puts_cstr(buf)
+        ser_nl()
+        i += 1
+    }
+    kfree(buf)
+    return disk_fs != 0
+}
+
+# === Self-Test ==============================================================
+
+# Reading many sectors at once, across what a driver does in one command and to
+# an odd address, gives the same as reading them one by one. Reading past the
+# end is refused.
+proc selftest_disk_read() {
+    alloc n := 200
+    alloc many := kcalloc(n * 512 + 16)
+    alloc one := kcalloc(512)
+    alloc ok := 0
+    if many != 0 and one != 0 {
+        ok := disk_read(0, n, many + 1)
+        alloc i := 0
+        loop i < n and ok != 0 {
+            if disk_read(i, 1, one) == 0 or __memcmp(one, many + 1 + i * 512, 512) != 0 {
+                ok := 0
+            }
+            i += 1
+        }
+        # The boot sector ends in 55 AA: this really is the disk.
+        if __peek8(many + 1 + 510) != 0x55 or __peek8(many + 1 + 511) != 0xAA {
+            ok := 0
+        }
+        alloc size := __peek64(disk_fs + DK_SECTORS)
+        if size != 0 {
+            if disk_read(size - 1, 1, one) == 0 { ok := 0 }
+            if disk_read(size - 1, 2, one) != 0 { ok := 0 }
+            if disk_read(size, 1, one) != 0 { ok := 0 }
+        }
+        if disk_read(-1, 1, one) != 0 or disk_read(0, 0, one) != 0 { ok := 0 }
+    }
+    kfree(many)
+    kfree(one)
+    return ok
+}
+
+# Numbers that differ from sector to sector, so that one in the wrong place
+# shows.
+proc selftest_disk_fill(p, nbytes, seed) {
+    alloc i := 0
+    loop i < nbytes {
+        __poke64(p + i, (i + seed) * 2_654_435_761)
+        i += 8
+    }
+    return 0
+}
+
+# The same for writing, in the space of the last two files, which is only used
+# when nothing is there. Returns -1 when it is taken.
+proc selftest_disk_write() {
+    alloc slot := FS_MAX_FILES - 2
+    if fs_slot_active(slot) != 0 or fs_slot_active(slot + 1) != 0 {
+        return -1
+    }
+    alloc n := 200
+    alloc lba := bi_fs_lba + FS_DATA_REL + slot * FS_SLOT_SECTORS
+    alloc a := kcalloc(n * 512 + 16)
+    alloc b := kcalloc(n * 512 + 16)
+    alloc ok := 0
+    if a != 0 and b != 0 {
+        selftest_disk_fill(a + 1, n * 512, 5)
+        ok := disk_write(lba, n, a + 1)
+        # One sector in the middle of it, and nothing next to it.
+        selftest_disk_fill(a, 512, 9)
+        if disk_write(lba + 100, 1, a) == 0 { ok := 0 }
+        selftest_disk_fill(a + 1, n * 512, 5)
+        selftest_disk_fill(a + 1 + 100 * 512, 512, 9)
+        if disk_read(lba, n, b + 1) == 0 { ok := 0 }
+        if __memcmp(a + 1, b + 1, n * 512) != 0 { ok := 0 }
+        __memset(a, 0, n * 512 + 16)
+        if disk_write(lba, n, a) == 0 { ok := 0 }
+        # A flush answers only for a time in which nothing was lost.
+        if disk_flush(disk_mark()) == 0 { ok := 0 }
+        if disk_flush(disk_mark() - 1) != 0 { ok := 0 }
+    }
+    kfree(a)
+    kfree(b)
+    return ok
+}
+
+alloc st_disk_writes := 0
+alloc st_disk_buf    := 0
+
+# Stops by itself in the end, or a kernel that cannot take the CPU away from it
+# would hang here instead of failing the check.
+proc selftest_disk_writer() {
+    alloc until := pit_ticks + 50
+    loop pit_ticks < until {
+        disk_write(bi_fs_lba + FS_DATA_REL + (FS_MAX_FILES - 2) * FS_SLOT_SECTORS, 200, st_disk_buf)
+        st_disk_writes += 1
+    }
+    return 0
+}
+
+# A task that is ended while it is writing must not leave the disk or the driver
+# in a state that spoils what others read and write after it, and what they
+# write must not end up where it was writing.
+proc selftest_disk_kill() {
+    alloc slot := FS_MAX_FILES - 2
+    if fs_slot_active(slot) != 0 or fs_slot_active(slot + 1) != 0 {
+        return -1
+    }
+    alloc n := 200
+    alloc lba := bi_fs_lba + FS_DATA_REL + slot * FS_SLOT_SECTORS
+    alloc back := kcalloc(n * 512)
+    st_disk_buf := kcalloc(n * 512)
+    alloc ok := back != 0 and st_disk_buf != 0
+    alloc i := 0
+    loop i < 8 and ok != 0 {
+        selftest_disk_fill(st_disk_buf, n * 512, i)
+        alloc before := st_disk_writes
+        alloc pid := sched_spawn("selftest", selftest_disk_writer)
+        alloc until := pit_ticks + 100
+        loop pit_ticks < until and (st_disk_writes == before or disk_lock == 0) {
+            sched_yield()
+        }
+        if disk_lock == 0 { ok := 0 }
+        sched_kill(pid)
+        if (i & 1) == 0 {
+            if disk_read(0, 1, back) == 0 { ok := 0 }
+            if __peek8(back + 510) != 0x55 or __peek8(back + 511) != 0xAA { ok := 0 }
+        } else {
+            selftest_disk_fill(back, 50 * 512, 1000 + i)
+            if disk_write(lba + n, 50, back) == 0 { ok := 0 }
+        }
+        if disk_read(lba, n, back) == 0 { ok := 0 }
+        if __memcmp(back, st_disk_buf, n * 512) != 0 { ok := 0 }
+        i += 1
+    }
+    if st_disk_buf != 0 {
+        __memset(st_disk_buf, 0, n * 512)
+        if disk_write(lba, n, st_disk_buf) == 0 { ok := 0 }
+        if disk_write(lba + n, 50, st_disk_buf) == 0 { ok := 0 }
+    }
+    kfree(back)
+    kfree(st_disk_buf)
+    return ok
+}

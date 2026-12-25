@@ -97,6 +97,7 @@ alloc mouse_wheel       := 0
 
 alloc ata_present       := 0
 alloc ata_lock          := 0
+alloc ata_lost          := 0             # flushes that failed: see disk_flush
 
 alloc fs_mounted        := 0
 alloc fs_dir_buf        := 0
@@ -544,33 +545,32 @@ proc ata_delay400() {
     return 0
 }
 
-# Whether to wait for the disk any longer: for 30 seconds by the clock, because
-# a disk may take seconds to write its cache out. At boot, before interrupts
-# are on, the clock stands still, and it is a number of turns.
-proc ata_patient(turn, since) {
-    __pause()
-    if (__get_rflags() & 0x200) == 0 {
-        return turn < 20_000_000
-    }
-    return pit_ticks - since < 3000
-}
+# How long a disk may take: to spin up before it moves data, and to write out
+# its cache.
+alloc ATA_LIMIT_US      := 15_000_000
+alloc ATA_FLUSH_US      := 30_000_000
 
-proc ata_wait_not_bsy() {
-    alloc since := pit_ticks
-    alloc turn := 0
-    loop (__inb(ATA_STAT) & ATA_SR_BSY) != 0 {
-        if ata_patient(turn, since) == 0 {
+# The time is looked at before the disk, so that a task that did not get to run
+# is not taken for a disk that did not answer.
+proc ata_wait_not_bsy(us) {
+    alloc deadline := deadline_us(us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        if (__inb(ATA_STAT) & ATA_SR_BSY) == 0 {
+            return 1
+        }
+        if late != 0 {
             return 0
         }
-        turn += 1
+        __pause()
     }
-    return 1
+    return 0
 }
 
 proc ata_wait_drq() {
-    alloc since := pit_ticks
-    alloc turn := 0
+    alloc deadline := deadline_us(ATA_LIMIT_US)
     loop 1 {
+        alloc late := deadline_passed(deadline)
         alloc st := __inb(ATA_STAT)
         if (st & ATA_SR_BSY) == 0 {
             if (st & (ATA_SR_ERR | ATA_SR_DF)) != 0 {
@@ -580,19 +580,20 @@ proc ata_wait_drq() {
                 return 1
             }
         }
-        if ata_patient(turn, since) == 0 {
+        if late != 0 {
             return 0
         }
-        turn += 1
+        __pause()
     }
     return 0
 }
 
 # Ready for a new command? A task that was ended in the middle of a transfer
 # leaves the disk waiting for the rest of it. It would ignore the new command
-# and pass off the old data as the answer, so it is reset first.
+# and pass off the old data as the answer, so it is reset first. Or it is still
+# writing out its cache for a task that is gone.
 proc ata_ready() {
-    if ata_wait_not_bsy() == 0 {
+    if ata_wait_not_bsy(ATA_FLUSH_US) == 0 {
         return 0
     }
     if (__inb(ATA_STAT) & ATA_SR_DRQ) != 0 {
@@ -600,7 +601,7 @@ proc ata_ready() {
         udelay(10)
         __outb(ATA_CTRL, 0x02)
         udelay(2000)
-        return ata_wait_not_bsy()
+        return ata_wait_not_bsy(ATA_FLUSH_US)
     }
     return 1
 }
@@ -642,7 +643,7 @@ proc ata_init() {
     if st == 0xFF or st == 0x00 {
         return 0
     }
-    if ata_wait_not_bsy() == 0 {
+    if ata_wait_not_bsy(1_000_000) == 0 {
         return 0
     }
     ata_present := 1
@@ -699,6 +700,29 @@ proc ata_read_sectors(lba, count, buf) {
     return 1
 }
 
+# Have the disk write out its cache. This may take it seconds.
+proc ata_flush() {
+    if ata_present == 0 {
+        return 0
+    }
+    ata_acquire()
+    alloc ok := ata_ready()
+    if ok != 0 {
+        __outb(ATA_DRV, 0xE0)
+        ata_delay400()
+        __outb(ATA_CMD, 0xE7)
+        ata_delay400()
+        ata_wait_not_bsy(ATA_FLUSH_US)
+        ok := (__inb(ATA_STAT) & (ATA_SR_BSY | ATA_SR_ERR | ATA_SR_DF)) == 0
+    }
+    if ok == 0 {
+        ata_lost += 1
+    }
+    ata_release()
+    return ok
+}
+
+# The data may still be in the disk's cache when this returns: see ata_flush.
 proc ata_write_sectors(lba, count, buf) {
     if ata_present == 0 or count <= 0 or buf == 0 {
         return 0
@@ -742,7 +766,7 @@ proc ata_write_sectors(lba, count, buf) {
             s += 1
         }
 
-        if ata_wait_not_bsy() == 0 {
+        if ata_wait_not_bsy(ATA_LIMIT_US) == 0 {
             ata_release()
             return 0
         }
@@ -750,17 +774,6 @@ proc ata_write_sectors(lba, count, buf) {
             ata_release()
             return 0
         }
-        __outb(ATA_CMD, 0xE7)        # Flush write cache
-        ata_delay400()
-        if ata_wait_not_bsy() == 0 {
-            ata_release()
-            return 0
-        }
-        if (__inb(ATA_STAT) & (ATA_SR_ERR | ATA_SR_DF)) != 0 {
-            ata_release()
-            return 0
-        }
-
         cur_lba += chunk
         rem -= chunk
     }
@@ -784,10 +797,10 @@ proc fs_init() {
         return 0
     }
 
-    if ata_present != 0 {
-        if ata_read_sectors(bi_fs_lba, 1, fs_io_buf) != 0 {
+    if disk_fs != 0 {
+        if disk_read(bi_fs_lba, 1, fs_io_buf) != 0 {
             if __memcmp(fs_io_buf, omg_cstr("OMGFS01"), 8) == 0 {
-                if ata_read_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) != 0 {
+                if disk_read(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) != 0 {
                     fs_disk_ok := 1
                     fs_mounted := 1
                     return 1
@@ -904,12 +917,12 @@ proc fs_read(name_cstr, out_buf, max_len) {
     alloc rem_bytes := to_read & 511
     alloc lba := bi_fs_lba + start_rel
     if full_secs > 0 {
-        if ata_read_sectors(lba, full_secs, out_buf) == 0 {
+        if disk_read(lba, full_secs, out_buf) == 0 {
             return -1
         }
     }
     if rem_bytes > 0 {
-        if ata_read_sectors(lba + full_secs, 1, fs_io_buf) == 0 {
+        if disk_read(lba + full_secs, 1, fs_io_buf) == 0 {
             return -1
         }
         __memcpy(out_buf + full_secs * 512, fs_io_buf, rem_bytes)
@@ -960,14 +973,14 @@ proc fs_write(name_cstr, data_ptr, data_len) {
         alloc rem_bytes := nbytes & 511
         alloc lba := bi_fs_lba + start_rel
         if full_secs > 0 {
-            if ata_write_sectors(lba, full_secs, data_ptr) == 0 {
+            if disk_write(lba, full_secs, data_ptr) == 0 {
                 return 0
             }
         }
         if rem_bytes > 0 {
             __memset(fs_io_buf, 0, 512)
             __memcpy(fs_io_buf, data_ptr + full_secs * 512, rem_bytes)
-            if ata_write_sectors(lba + full_secs, 1, fs_io_buf) == 0 {
+            if disk_write(lba + full_secs, 1, fs_io_buf) == 0 {
                 return 0
             }
         }
@@ -981,7 +994,7 @@ proc fs_write(name_cstr, data_ptr, data_len) {
     __poke32(ent + FSE_SIZE, nbytes)
     __poke32(ent + FSE_MTIME, rtc_unix_approx() & 0xFFFFFFFF)
 
-    if ata_write_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
+    if disk_write(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
         return 0
     }
     return 1
@@ -998,7 +1011,7 @@ proc fs_delete(name_cstr) {
     alloc ent := fs_slot_ptr(idx)
     __memset(ent, 0, FS_ENTRY_SIZE)
     if fs_disk_ok != 0 {
-        if ata_write_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
+        if disk_write(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
             return 0
         }
     }
@@ -1077,7 +1090,7 @@ proc fs_rename(old_cstr, new_cstr) {
     __memset(ent + FSE_NAME, 0, 32)
     cstr_copy(ent + FSE_NAME, new_cstr, 32)
     if fs_disk_ok != 0 {
-        if ata_write_sectors(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
+        if disk_write(bi_fs_lba + 1, FS_DIR_SECTORS, fs_dir_buf) == 0 {
             if fs_io_buf != 0 {
                 __memcpy(ent + FSE_NAME, fs_io_buf, 32)
             }

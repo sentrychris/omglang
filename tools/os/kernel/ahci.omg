@@ -1,0 +1,604 @@
+# tools/os/kernel/ahci.omg
+#
+# SATA disks behind an AHCI controller (Serial ATA AHCI 1.3.1; the commands are
+# from ATA8-ACS). This is what a PC made since about 2008 has instead of the IDE
+# ports that drivers.omg talks to, and what QEMU's q35 board has.
+#
+# How it works: a port reads commands from a list in memory, moves the data by
+# DMA and clears a bit when it is done. The driver uses one of the 32 command
+# slots and polls that bit, giving way to other tasks when it takes long.
+#
+# Three decisions:
+#
+#   - Data goes through a buffer the driver owns, never straight to or from the
+#     caller's. A device needs physical, even addresses, in one piece; callers
+#     have whatever they have. The copy costs little next to the transfer.
+#   - The controller as a whole is not reset, only its ports are stopped and set
+#     up again. The BIOS has just booted from it, so it works, and a full reset
+#     loses settings that only the BIOS knows on some boards.
+#   - A failed read or write is tried again, a failed cache flush is not: the
+#     disk may have dropped the data already, and then a second flush succeeds
+#     without having written it.
+#
+# Not here: interrupts, native command queuing, hot plug, port multipliers, CD
+# drives, disks with sectors other than 512 bytes, and controllers in RAID mode.
+#
+# disk.omg takes the lock before it calls in here, so one command runs at a time.
+
+# === Controller Registers (BAR 5) ===========================================
+
+alloc HBA_GHC          := 0x04
+alloc HBA_PI           := 0x0C
+alloc HBA_CAP2         := 0x24
+alloc HBA_BOHC         := 0x28
+alloc HBA_PORTS        := 0x100
+alloc HBA_PORT_STRIDE  := 0x80
+
+alloc GHC_IE           := 0x00000002
+alloc GHC_AE           := 0x80000000
+alloc CAP2_BOH         := 0x01
+alloc BOHC_BOS         := 0x01          # the BIOS owns the controller
+alloc BOHC_OOS         := 0x02          # the OS wants it
+alloc BOHC_BB          := 0x10          # the BIOS is still busy with it
+
+# === Port Registers =========================================================
+
+alloc PX_CLB           := 0x00
+alloc PX_CLBU          := 0x04
+alloc PX_FB            := 0x08
+alloc PX_FBU           := 0x0C
+alloc PX_IS            := 0x10
+alloc PX_IE            := 0x14
+alloc PX_CMD           := 0x18
+alloc PX_TFD           := 0x20
+alloc PX_SIG           := 0x24
+alloc PX_SSTS          := 0x28
+alloc PX_SCTL          := 0x2C
+alloc PX_SERR          := 0x30
+alloc PX_CI            := 0x38
+
+alloc PXCMD_ST         := 0x00000001    # run the command list
+alloc PXCMD_SUD        := 0x00000002    # spin up
+alloc PXCMD_POD        := 0x00000004    # power on
+alloc PXCMD_FRE        := 0x00000010    # receive what the disk sends
+alloc PXCMD_FR         := 0x00004000    # ... and still at it
+alloc PXCMD_CR         := 0x00008000    # the command list is still running
+alloc PXCMD_KEEP       := 0x03FFFFFF    # without link power management
+alloc PXCMD_ACTIVE     := 0x10000000
+
+alloc PXIS_ERRORS      := 0x78000000    # interface, host bus (2), task file
+alloc PXSCTL_NO_SLEEP  := 0x300         # the link may not go to a low-power state
+alloc PXSCTL_KEEP      := 0xFFFFF0F0
+alloc PXSERR_RELINK    := 0x04010000    # the link went away and came back
+alloc SATA_SIG_DISK    := 0x00000101
+alloc SATA_SIG_NONE    := 0xFFFFFFFF    # nothing received yet
+
+alloc ATA_IDENTIFY     := 0xEC
+
+# === The Memory of a Port ===================================================
+#
+# One page: 32 command headers (1 KiB), what the disk sends (256 bytes), the one
+# command table in use, and room for the answer to IDENTIFY.
+
+alloc AM_FIS           := 1024
+alloc AM_TABLE         := 1280
+alloc AM_PRD           := 128           # offset in the table: where the data is
+alloc AM_IDENT         := 2048
+
+alloc AHCI_CHUNK       := 128           # sectors in one command (64 KiB)
+
+alloc AP_REGS          := 0
+alloc AP_MEM           := 8
+alloc AP_BUF           := 16            # AHCI_CHUNK sectors of DMA memory
+alloc AP_NUM           := 24
+alloc AP_SECTORS       := 32
+alloc AP_LBA48         := 40
+alloc AP_FLUSH         := 48            # the flush command this disk knows
+alloc AP_DEAD          := 56            # set when it stopped answering for good
+alloc AP_LOST          := 64            # how often its cache may have been lost
+alloc AP_MODEL         := 72            # 40 characters + NUL
+alloc AP_SIZE          := 120
+
+alloc AHCI_TRIES       := 3
+alloc AHCI_LIMIT_US    := 15_000_000    # a sleeping disk needs seconds to spin up
+alloc AHCI_FLUSH_US    := 30_000_000
+
+# === Waiting ================================================================
+
+# Between two looks at a register. Most commands end within microseconds; after
+# that, let others run, if this caller can be interrupted at all.
+proc ahci_relax(since) {
+    if __rdtsc() - since > 100 * tsc_per_us and (__get_rflags() & 0x200) != 0 {
+        sched_yield()
+    }
+    __pause()
+    return 0
+}
+
+# Wait until the bits in mask read as want. The time is looked at before the
+# register, so that a task that did not get to run is not taken for a disk that
+# did not answer.
+proc ahci_wait_reg(reg, mask, want, us) {
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        if (__peek32(reg) & mask) == want {
+            return 1
+        }
+        if late != 0 {
+            return 0
+        }
+        ahci_relax(since)
+    }
+    return 0
+}
+
+proc ahci_link_up(regs) {
+    return (__peek32(regs + PX_SSTS) & 0x0F) == 3
+}
+
+# Wait for the command in slot 0. Returns 1 when it succeeded.
+proc ahci_wait_command(regs, us) {
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        alloc running := __peek32(regs + PX_CI) & 1
+        if (__peek32(regs + PX_IS) & PXIS_ERRORS) != 0 {
+            return 0
+        }
+        if running == 0 {
+            return (__peek32(regs + PX_TFD) & (ATA_SR_ERR | ATA_SR_DF)) == 0
+        }
+        if late != 0 or ahci_link_up(regs) == 0 {
+            return 0
+        }
+        ahci_relax(since)
+    }
+    return 0
+}
+
+# === Starting and Stopping a Port ===========================================
+
+proc ahci_stop_commands(regs) {
+    __poke32(regs + PX_CMD, __peek32(regs + PX_CMD) & (PXCMD_ST ^ 0xFFFFFFFF))
+    return ahci_wait_reg(regs + PX_CMD, PXCMD_CR, 0, 500_000)
+}
+
+proc ahci_stop_receive(regs) {
+    __poke32(regs + PX_CMD, __peek32(regs + PX_CMD) & (PXCMD_FRE ^ 0xFFFFFFFF))
+    return ahci_wait_reg(regs + PX_CMD, PXCMD_FR, 0, 500_000)
+}
+
+# Reset the link and the disk behind it. The command list must be stopped, or
+# be stuck so that nothing else helps.
+proc ahci_reset_link(regs) {
+    alloc ctl := (__peek32(regs + PX_SCTL) & PXSCTL_KEEP) | PXSCTL_NO_SLEEP
+    __poke32(regs + PX_SCTL, ctl | 1)
+    __peek32(regs + PX_SCTL)                    # so that the write has arrived
+    udelay(2000)
+    __poke32(regs + PX_SCTL, ctl)
+    return ahci_wait_reg(regs + PX_SSTS, 0x0F, 3, 1_000_000)
+}
+
+proc ahci_idle(regs, us) {
+    return ahci_wait_reg(regs + PX_TFD, ATA_SR_BSY | ATA_SR_DRQ, 0, us)
+}
+
+# Get a port with a disk on it ready to run commands, whatever state it is in.
+# Errors are cleared first: a port that has one noted down since the link came
+# up does not take in the disk's report that it is ready. Returns 0 when it
+# cannot be done, and 2 when it took a reset of the link.
+proc ahci_start(regs) {
+    alloc result := 1
+    alloc stopped := ahci_stop_commands(regs)
+    __poke32(regs + PX_SERR, 0xFFFFFFFF)
+    if stopped == 0 or ahci_idle(regs, 1_000_000) == 0 {
+        if ahci_reset_link(regs) == 0 {
+            return 0
+        }
+        __poke32(regs + PX_SERR, 0xFFFFFFFF)
+        if ahci_stop_commands(regs) == 0 or ahci_idle(regs, 10_000_000) == 0 {
+            return 0
+        }
+        result := 2
+    }
+    __poke32(regs + PX_SERR, 0xFFFFFFFF)
+    __poke32(regs + PX_IS, 0xFFFFFFFF)
+    __poke32(regs + PX_CMD, __peek32(regs + PX_CMD) | PXCMD_ST)
+    return result
+}
+
+# === Commands ===============================================================
+
+# A disk whose link was gone may have been without power, and then its cache is
+# gone too. Count that, so that nobody is told that their data is safe: see
+# disk_flush.
+proc ahci_lost(p) {
+    __poke64(p + AP_LOST, __peek64(p + AP_LOST) + 1)
+    return 0
+}
+
+proc ahci_check_link(p) {
+    alloc regs := __peek64(p + AP_REGS)
+    if (__peek32(regs + PX_SERR) & PXSERR_RELINK) != 0 or ahci_link_up(regs) == 0 {
+        __poke32(regs + PX_SERR, PXSERR_RELINK)
+        ahci_lost(p)
+    }
+    return 0
+}
+
+# Say on COM1 what went wrong, and get the port working again.
+proc ahci_failed(p, cmd, lba) {
+    alloc regs := __peek64(p + AP_REGS)
+    ser_puts("[OMG-OS] WARN: SATA port ")
+    ser_dec(__peek64(p + AP_NUM))
+    ser_puts(": command 0x")
+    ser_hex(cmd)
+    ser_puts(" at sector ")
+    ser_dec(lba)
+    ser_puts(" failed (IS=0x")
+    ser_hex(__peek32(regs + PX_IS))
+    ser_puts(" TFD=0x")
+    ser_hex(__peek32(regs + PX_TFD))
+    ser_puts(" SERR=0x")
+    ser_hex(__peek32(regs + PX_SERR))
+    ser_puts(")")
+    ser_nl()
+    ahci_check_link(p)
+    alloc started := ahci_start(regs)
+    if started != 1 {
+        ahci_lost(p)
+    }
+    if started == 0 {
+        __poke64(p + AP_DEAD, 1)
+        ser_puts("[OMG-OS] WARN: SATA port ")
+        ser_dec(__peek64(p + AP_NUM))
+        ser_puts(" no longer answers, its disk is not used any more")
+        ser_nl()
+    }
+    return 0
+}
+
+# Run one ATA command with nbytes of data at `data`, which is DMA memory.
+proc ahci_command(p, cmd, lba, count, data, nbytes, writing, limit_us) {
+    alloc regs := __peek64(p + AP_REGS)
+    alloc mem := __peek64(p + AP_MEM)
+    if __peek64(p + AP_DEAD) != 0 {
+        return 0
+    }
+
+    alloc table := mem + AM_TABLE
+    __memset(table, 0, AM_PRD + 16)
+    __poke8(table + 0, 0x27)                    # a command, from host to disk
+    __poke8(table + 1, 0x80)
+    __poke8(table + 2, cmd)
+    __poke8(table + 4, lba & 0xFF)
+    __poke8(table + 5, __lsr(lba, 8) & 0xFF)
+    __poke8(table + 6, __lsr(lba, 16) & 0xFF)
+    alloc device := 0x40                        # LBA, not cylinders and heads
+    if __peek64(p + AP_LBA48) != 0 {
+        __poke8(table + 8, __lsr(lba, 24) & 0xFF)
+        __poke8(table + 9, __lsr(lba, 32) & 0xFF)
+        __poke8(table + 10, __lsr(lba, 40) & 0xFF)
+    } else {
+        device := device | (__lsr(lba, 24) & 0x0F)
+    }
+    __poke8(table + 7, device)
+    __poke8(table + 12, count & 0xFF)
+    __poke8(table + 13, __lsr(count, 8) & 0xFF)
+
+    alloc pieces := 0
+    if nbytes > 0 {
+        alloc from := virt_to_phys(data)
+        __poke32(table + AM_PRD, from & 0xFFFFFFFF)
+        __poke32(table + AM_PRD + 4, __lsr(from, 32))
+        __poke32(table + AM_PRD + 12, nbytes - 1)
+        pieces := 1
+    }
+    alloc at := virt_to_phys(table)
+    __poke32(mem, 5 | (writing << 6) | (pieces << 16))
+    __poke32(mem + 4, 0)
+    __poke32(mem + 8, at & 0xFFFFFFFF)
+    __poke32(mem + 12, __lsr(at, 32))
+
+    __poke32(regs + PX_IS, 0xFFFFFFFF)
+    __poke32(regs + PX_CI, 1)
+    alloc ok := ahci_wait_command(regs, limit_us)
+    if ok != 0 and nbytes > 0 and cmd != ATA_IDENTIFY and __peek32(mem + 4) != nbytes {
+        ok := 0                                 # less was moved than asked for
+    }
+    if ok != 0 {
+        ahci_check_link(p)
+    } else {
+        ahci_failed(p, cmd, lba)
+    }
+    return ok
+}
+
+# A task that is ended while it waits leaves its command running, or the port
+# stopped half way through a recovery. Put that right before anything else: the
+# disk may still be reading from the buffer, and new data in it would go where
+# the old command says.
+proc ahci_settle(p) {
+    alloc regs := __peek64(p + AP_REGS)
+    if __peek64(p + AP_DEAD) != 0 {
+        return 0
+    }
+    if (__peek32(regs + PX_CI) & 1) != 0 {
+        if ahci_wait_command(regs, AHCI_FLUSH_US) == 0 {
+            ahci_lost(p)                        # it may have been a flush
+            ahci_failed(p, 0, 0)
+        }
+    } elif (__peek32(regs + PX_CMD) & PXCMD_ST) == 0 {
+        ahci_failed(p, 0, 0)
+    }
+    return __peek64(p + AP_DEAD) == 0
+}
+
+proc ahci_flush(p) {
+    if ahci_settle(p) == 0 {
+        return 0
+    }
+    if ahci_command(p, __peek64(p + AP_FLUSH), 0, 0, 0, 0, 0, AHCI_FLUSH_US) == 0 {
+        ahci_lost(p)
+        return 0
+    }
+    return 1
+}
+
+# Read or write sectors. What was written may still be in the disk's cache when
+# this returns: see ahci_flush.
+proc ahci_rw(p, writing, lba, count, buf) {
+    alloc bounce := __peek64(p + AP_BUF)
+    alloc cmd := 0xC8                           # READ DMA
+    if __peek64(p + AP_LBA48) != 0 {
+        cmd := 0x25                             # READ DMA EXT
+    }
+    if writing != 0 {
+        cmd := 0xCA                             # WRITE DMA
+        if __peek64(p + AP_LBA48) != 0 {
+            cmd := 0x35                         # WRITE DMA EXT
+        }
+    }
+    if ahci_settle(p) == 0 {
+        return 0
+    }
+    loop count > 0 {
+        alloc n := count
+        if n > AHCI_CHUNK {
+            n := AHCI_CHUNK
+        }
+        alloc nbytes := n * 512
+        if writing != 0 {
+            __memcpy(bounce, buf, nbytes)
+        }
+        alloc tries := AHCI_TRIES
+        loop ahci_command(p, cmd, lba, n, bounce, nbytes, writing, AHCI_LIMIT_US) == 0 {
+            tries -= 1
+            if tries == 0 or __peek64(p + AP_DEAD) != 0 {
+                return 0
+            }
+        }
+        if writing == 0 {
+            __memcpy(buf, bounce, nbytes)
+        }
+        buf += nbytes
+        lba += n
+        count -= n
+    }
+    return 1
+}
+
+# === Finding Disks ==========================================================
+
+# What the disk says about itself. Returns 1 if this driver can use it.
+proc ahci_identify(p) {
+    alloc id := __peek64(p + AP_MEM) + AM_IDENT
+    alloc tries := AHCI_TRIES
+    loop ahci_command(p, ATA_IDENTIFY, 0, 0, id, 512, 0, AHCI_LIMIT_US) == 0 {
+        tries -= 1
+        if tries == 0 or __peek64(p + AP_DEAD) != 0 {
+            return 0
+        }
+    }
+    if __peek8(id + 510) == 0xA5 {
+        alloc sum := 0
+        alloc i := 0
+        loop i < 512 {
+            sum += __peek8(id + i)
+            i += 1
+        }
+        if (sum & 0xFF) != 0 {
+            return 0
+        }
+    }
+
+    # Word 0: an ATA device. Word 49: it takes sector numbers and does DMA.
+    if (__peek16(id) & 0x8000) != 0 or (__peek16(id + 49 * 2) & 0x0300) != 0x0300 {
+        return 0
+    }
+    # Word 83, valid when its top bits are 01: 48-bit sector numbers, and the
+    # flush command that goes with them.
+    alloc sets := __peek16(id + 83 * 2)
+    if (sets & 0xC000) != 0x4000 {
+        sets := 0
+    }
+    __poke64(p + AP_FLUSH, 0xE7)
+    if (sets & 0x0400) != 0 {
+        __poke64(p + AP_LBA48, 1)
+        __poke64(p + AP_SECTORS, __peek64(id + 100 * 2))
+        if (sets & 0x2000) != 0 {
+            __poke64(p + AP_FLUSH, 0xEA)
+        }
+    } else {
+        __poke64(p + AP_SECTORS, __peek32(id + 60 * 2))
+    }
+    # Word 106: sectors longer than 512 bytes.
+    if (__peek16(id + 106 * 2) & 0xD000) == 0x5000 and __peek32(id + 117 * 2) != 256 {
+        ser_puts("[OMG-OS] WARN: SATA disk ignored, its sectors are not 512 bytes")
+        ser_nl()
+        return 0
+    }
+    if __peek64(p + AP_SECTORS) <= 0 {
+        return 0
+    }
+
+    # Words 27 to 46: the model, two characters to a word, swapped, padded.
+    alloc model := p + AP_MODEL
+    alloc k := 0
+    loop k < 40 {
+        alloc ch := __peek8(id + 27 * 2 + (k ^ 1))
+        if ch < 32 or ch > 126 {
+            ch := 32
+        }
+        __poke8(model + k, ch)
+        k += 1
+    }
+    loop k > 0 and __peek8(model + k - 1) == 32 {
+        k -= 1
+    }
+    __poke8(model + k, 0)
+    return 1
+}
+
+# First half of setting up a port: take it from the BIOS, give it our memory and
+# switch it on. Returns its record, or 0.
+proc ahci_port_open(regs, num) {
+    __poke32(regs + PX_IE, 0)
+    if ahci_stop_commands(regs) == 0 or ahci_stop_receive(regs) == 0 {
+        ahci_reset_link(regs)
+        if ahci_stop_commands(regs) == 0 or ahci_stop_receive(regs) == 0 {
+            return 0
+        }
+    }
+    alloc p := kcalloc(AP_SIZE)
+    alloc mem := dma_alloc(PAGE_SIZE)
+    if p == 0 or mem == 0 {
+        kfree(p)
+        dma_free(mem, PAGE_SIZE)
+        return 0
+    }
+    __poke64(p + AP_REGS, regs)
+    __poke64(p + AP_MEM, mem)
+    __poke64(p + AP_NUM, num)
+
+    alloc at := virt_to_phys(mem)
+    __poke32(regs + PX_CLB, at & 0xFFFFFFFF)
+    __poke32(regs + PX_CLBU, __lsr(at, 32))
+    __poke32(regs + PX_FB, (at + AM_FIS) & 0xFFFFFFFF)
+    __poke32(regs + PX_FBU, __lsr(at + AM_FIS, 32))
+
+    __poke32(regs + PX_SCTL, (__peek32(regs + PX_SCTL) & PXSCTL_KEEP) | PXSCTL_NO_SLEEP)
+    __poke32(regs + PX_SERR, 0xFFFFFFFF)
+    alloc cmd := __peek32(regs + PX_CMD) & PXCMD_KEEP
+    __poke32(regs + PX_CMD, cmd | PXCMD_FRE | PXCMD_SUD | PXCMD_POD | PXCMD_ACTIVE)
+    return p
+}
+
+# Second half: see what is there. Returns 1 if it is a disk we can use.
+proc ahci_port_probe(p) {
+    alloc regs := __peek64(p + AP_REGS)
+    if (__peek32(regs + PX_SSTS) & 0x0F) == 0 {
+        return 0                                # nothing connected
+    }
+    if ahci_wait_reg(regs + PX_SSTS, 0x0F, 3, 1_000_000) == 0 {
+        return 0
+    }
+    if ahci_start(regs) == 0 {
+        return 0
+    }
+    if __peek32(regs + PX_SIG) == SATA_SIG_NONE {
+        # The disk said what it is before anyone listened. Make it say it again.
+        ahci_stop_commands(regs)
+        ahci_reset_link(regs)
+        if ahci_start(regs) == 0 {
+            return 0
+        }
+    }
+    if __peek32(regs + PX_SIG) != SATA_SIG_DISK {
+        return 0
+    }
+    if ahci_identify(p) == 0 {
+        return 0
+    }
+    alloc buf := dma_alloc(AHCI_CHUNK * 512)
+    __poke64(p + AP_BUF, buf)
+    return buf != 0
+}
+
+# Switch off a port that has nothing for us. Its memory is only free again when
+# the port has stopped writing to it.
+proc ahci_port_close(p) {
+    alloc regs := __peek64(p + AP_REGS)
+    if ahci_stop_commands(regs) != 0 and ahci_stop_receive(regs) != 0 {
+        dma_free(__peek64(p + AP_MEM), PAGE_SIZE)
+    }
+    kfree(p)
+    return 0
+}
+
+proc ahci_controller_init(ent) {
+    alloc hba := pci_bar(ent, 5)
+    if hba == 0 {
+        return 0
+    }
+    pci_enable(ent)
+    pci_ent_write32(ent, PCI_REG_COMMAND, (pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF) | PCI_CMD_INTX_OFF)
+
+    # Ask the BIOS to let go, if it says that it can be asked.
+    if (__peek32(hba + HBA_CAP2) & CAP2_BOH) != 0 {
+        __poke32(hba + HBA_BOHC, __peek32(hba + HBA_BOHC) | BOHC_OOS)
+        if ahci_wait_reg(hba + HBA_BOHC, BOHC_BOS, 0, 25_000) == 0 or (__peek32(hba + HBA_BOHC) & BOHC_BB) != 0 {
+            ahci_wait_reg(hba + HBA_BOHC, BOHC_BOS | BOHC_BB, 0, 2_000_000)
+        }
+    }
+    __poke32(hba + HBA_GHC, __peek32(hba + HBA_GHC) | GHC_AE)
+    __poke32(hba + HBA_GHC, __peek32(hba + HBA_GHC) & (GHC_IE ^ 0xFFFFFFFF))
+
+    alloc ports := kcalloc(32 * 8)
+    if ports == 0 {
+        return 0
+    }
+    alloc present := __peek32(hba + HBA_PI)
+    alloc i := 0
+    loop i < 32 {
+        if (__lsr(present, i) & 1) != 0 {
+            __poke64(ports + i * 8, ahci_port_open(hba + HBA_PORTS + i * HBA_PORT_STRIDE, i))
+        }
+        i += 1
+    }
+    # A disk makes itself known within 10 ms. All ports wait together.
+    udelay(20_000)
+    alloc found := 0
+    i := 0
+    loop i < 32 {
+        alloc p := __peek64(ports + i * 8)
+        if p != 0 {
+            if ahci_port_probe(p) != 0 {
+                found += disk_add(DISK_AHCI, p, i, __peek64(p + AP_SECTORS), p + AP_MODEL)
+            } else {
+                ahci_port_close(p)
+            }
+        }
+        i += 1
+    }
+    kfree(ports)
+    return found
+}
+
+# Find every disk on every AHCI controller. Returns how many.
+proc ahci_init() {
+    alloc found := 0
+    alloc nth := 0
+    loop 1 {
+        alloc ent := pci_find_class(0x01, 0x06, 0x01, nth)
+        if ent == 0 {
+            return found
+        }
+        found += ahci_controller_init(ent)
+        nth += 1
+    }
+    return found
+}
