@@ -128,7 +128,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
-| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis), `dwarf.omg` (debug information) |
+| `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis), `sources.omg` (which lists hold bytes), `dwarf.omg` (debug information) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js` |
 | `src/browser/` | Entry points of the two web bundles (playground, explorer) |
 | `bin/` | The built toolchain and installed runtime copies. Generated |

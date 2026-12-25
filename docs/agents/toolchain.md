@@ -398,6 +398,29 @@ One self-contained module. Entry point
   - `mg_arith` and `mg_float_arith` compute straight into the register
     of a variable when the next instruction stores there; they do that
     store as well and set `mg_stored`, so `mg_run` skips it.
+- **Lists, byte lists, dictionaries and texts** are all read with `a[i]`.
+  [`sources.omg`](../../src/backends/sources.omg) says which of them the
+  code should have first: it goes back from the use to where the value is
+  made, over variables, parameters, fields, results and items. That is a
+  guess as well. `mg_guess_seqs` asks it for every index in a proc, and a
+  loop tests at its head what it reads in every turn, once for all turns.
+- **Ints that wait for the other operand are in R8 to R11** (`VK_REG`,
+  given out by `mg_free_reg`), and arithmetic with a constant changes
+  them there. Only the fast version does this. An instruction that can
+  call the runtime and come back has to call `mg_park` first, which puts
+  them on the machine stack. The runtime rarely touches R8 to R11, so a
+  missing `mg_park` goes unnoticed for long: to look for one, let
+  `x_call` overwrite these registers before every call.
+- **Tests that cannot fail are left out.** `mg_ranges` and the third part
+  of a `VK_REG` say between which numbers an Int lies, because it is a
+  byte, or was masked, shifted or computed from such. No overflow test
+  is written where the result fits for certain, and no test for 0 to 255
+  when it goes into a byte list. Ranges are forgotten at every label. In
+  `s[i + 2]` the test of the index finds the overflow too
+  (`mg_goes_into_list`).
+- **Variables that never hold anything with a count** (`mg_light`) are
+  not released when they are stored to or when the proc ends. This one is
+  no guess: whatever is not certain is not in there.
 - **A place remembers where it found a field.** `a.b`, `a.b := v`,
   `a["b"]` and `a.b()` each have a word of their own (`mg_site`) with the
   number of the entry the name was in last time. The next time that entry

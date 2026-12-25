@@ -1831,8 +1831,11 @@ function omg_file_set_mtime(path, ms) {
 
 // terminal_size(n): [rows, columns] of the terminal that stream n of the
 // program is (0 its input, 1 its output, 2 its errors), or null when it
-// is something else.
+// is something else. Node has no other terminals.
 function omg_terminal_size(n) {
+    if (typeof n === 'string' || Array.isArray(n) || (typeof n === 'bigint' && n > 65536n)) {
+        omg_panic('RuntimeError', 'terminal_size of another terminal is not supported in the JS runtime');
+    }
     if (typeof n !== 'bigint') omg_panic('TypeError', 'terminal_size() expects 0, 1 or 2');
     if (n < 0n || n > 2n) omg_panic('ValueError', 'terminal_size() expects 0, 1 or 2');
     if (typeof process === 'undefined' || !process.stdout) return null;
@@ -2125,6 +2128,7 @@ const _omg_builtins = {
     file_set_owner: omg_file_set_owner,
     user_ids: omg_user_ids,
     terminal_size: omg_terminal_size,
+    terminal_settings: omg_terminal_settings,
     umask: omg_umask,
     file_write: omg_file_write,
     file_close: omg_file_close,
@@ -2185,6 +2189,9 @@ const _omg_builtins = {
     udp_open: omg_udp_open,
     udp_send: omg_udp_send,
     udp_recv: omg_udp_recv,
+    udp_set: omg_udp_set,
+    udp_error: omg_udp_error,
+    tcp_finish: omg_tcp_finish,
     dns_lookup: omg_dns_lookup,
     interrupted: omg_interrupted,
     window_open: omg_window_open,
@@ -2421,6 +2428,22 @@ function omg_udp_send(_h, _data, _host, _port) {
 function omg_udp_recv(_h, _ms) {
     omg_panic('RuntimeError', 'udp_recv is not supported in the JS runtime');
 }
+function omg_udp_set(_h, _changes) {
+    omg_panic('RuntimeError', 'udp_set is not supported in the JS runtime');
+}
+function omg_udp_error(_h) {
+    omg_panic('RuntimeError', 'udp_error is not supported in the JS runtime');
+}
+function omg_terminal_settings(which, changes) {
+    if (typeof which !== 'bigint') _omg_path_arg(which, 'terminal_settings() expects 0, 1, 2, a terminal or the path of one');
+    if (changes !== undefined && !omg_is_dict(changes)) {
+        omg_panic('TypeError', 'terminal_settings() expects (which, changes: dict)');
+    }
+    omg_panic('RuntimeError', 'terminal_settings is not supported in the JS runtime');
+}
+function omg_tcp_finish(_h) {
+    omg_panic('RuntimeError', 'tcp_finish is not supported in the JS runtime');
+}
 function omg_dns_lookup(_name) {
     omg_panic('RuntimeError', 'dns_lookup is not supported in the JS runtime');
 }
@@ -2615,7 +2638,20 @@ class OmgProc {
 const omg_func_table = new Map();
 
 function omg_arity_error(f, got) {
-    omg_panic('TypeError', "function '" + f.name + "' expects " + (f.count - f.hidden) + ' arguments, got ' + (got - f.hidden));
+    const least = f.count - (f.fn.shorter ? f.fn.shorter.length : 0);
+    const range = least < f.count ? (least - f.hidden) + ' to ' : '';
+    omg_panic('TypeError', "function '" + f.name + "' expects " + range + (f.count - f.hidden) + ' arguments, got ' + (got - f.hidden));
+}
+
+// The value f is called with less than all arguments: by the version of its
+// proc that takes those and works out the rest. `shorter` has the versions,
+// the one that takes most arguments first, and `itself` says whether they
+// get the value as their first argument.
+function omg_call_shorter(f, args) {
+    const all = f.fn.shorter;
+    const missing = f.count - args.length;
+    if (missing < 1 || !all || missing > all.length) omg_arity_error(f, args.length);
+    return all.itself ? all[missing - 1](f.method === null ? f : f.method, ...args) : all[missing - 1](...args);
 }
 
 // The OmgProc that a value stands for when it is called.
@@ -2643,7 +2679,7 @@ function omg_callable(v) {
 function omg_call(f, ...args) {
     f = omg_callable(f);
     if (f.method !== null) args.unshift(f.self);
-    if (f.count !== args.length) omg_arity_error(f, args.length);
+    if (f.count !== args.length) return omg_call_shorter(f, args);
     return f.cells === null ? f.fn(...args) : f.fn(f.method === null ? f : f.method, ...args);
 }
 
