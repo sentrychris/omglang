@@ -813,6 +813,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8, and look up the names that arrive on UDP port 9 |
 | `net=deaf` | For tests: a network card that never interrupts |
 | `init=none` | `/bin/init` is not started, if there is one |
+| `terminal=root` | For tests: OMG Terminal takes commands also while `/bin/init` runs. All of them are root's |
 | `cpus=2` | Use no more than two processor cores |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
