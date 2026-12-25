@@ -30,12 +30,27 @@ requests have the rest.
   programs ([ADR 4](docs/adr/0004-the-desktop-is-programs.md)).
 - The window server shows itself on a bare screen too, on OMG OS and
   with Linux's `/dev/fb0`.
+- [The shell of the desktop](tools/desktop/README.md#the-shell): a bar, a
+  launcher that finds installed programs, a background, messages from
+  programs, a light and a dark theme, settings in one file.
+- `tools/lib/clock.omg`: the date and the time where the user is.
+- [`tools/ui/`](tools/ui/README.md): a toolkit for programs with a
+  window, from buttons to dialogs, and a text editor made with it.
 - [`tools/init/`](tools/init/README.md): the first program of OMG OS,
   which starts all others, and
   [how the system is laid out](docs/adr/0005-layout-and-start.md).
 - [`tools/draw/`](tools/draw/README.md): one drawing library for every
   program with a window, with kerning, smooth shapes, shadows, pointers,
   and fonts that come with OMG (#147).
+- Programs can start others and talk to them (`process_start`,
+  `std/process`), use sockets that are a file on this machine, and have
+  up to 64 windows (#151).
+- OMG OS runs programs built with `omg`, unchanged, in user mode (#149),
+  and has drivers for NVMe disks (#150) and the e1000 network card (#148).
+- [A fuzzer](tests/fuzz/README.md) for the compiler and the back ends,
+  and the C runtime under sanitizers in CI (#143).
+- [Releases](docs/agents/releasing.md) from a tag, and a comparison of
+  speed on pull requests that change the toolchain (#152).
 - OMG OS protects its memory, and a fault ends one task instead of the
   machine (#142).
 - OMG OS finds SATA disks, and so has files on QEMU's `q35` board (#141).
@@ -57,6 +72,11 @@ requests have the rest.
 
 ### Fixed
 
+- Objects of classes with methods are given back, and strings in C
+  builds: 100,000 rounds of three objects kept 105 MB, now under 1 MB
+  (#151).
+- Eleven differences between the back ends that the fuzzer found, and a
+  crash on text that is not UTF-8 (#151).
 - Numbers are read from text the same way on every back end. C builds
   refused very small and very large ones, which kept the macOS CI job
   red from 2026-12-07 on, and took text such as `" 1.5"` and `"0x10"`
