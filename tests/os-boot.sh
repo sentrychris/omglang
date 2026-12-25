@@ -652,11 +652,14 @@ osb_takeover() {
     osb_picture desktop
     osb_expect "a program draws on the whole screen" "uscreen" '^\[TERM\] press$'
     osb_picture drawn
+    # The two take different ways, and one could overtake the other.
     osb_keys a shift-b up pause f12
+    osb_wait '^\[TERM\] key 1 88 0$'
     osb_monitor "mouse_move 5 -3"
     osb_monitor "mouse_button 1"
     osb_monitor "mouse_button 0"
     osb_monitor "mouse_move 0 0 1"
+    osb_wait '^\[TERM\] mouse 2 8 1$'
     osb_keys q
     osb_seen "it gets the keys and the mouse" '^\[TERM\] sleep$'
     for ((i = 0; i < 40; i++)); do
