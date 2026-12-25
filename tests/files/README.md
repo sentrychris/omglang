@@ -14,7 +14,8 @@ It writes only into the folders it is given.
   file that was there must be there still, in the tree or in the bin, no
   unfinished copy may be left, and the tree must be what a simple model
   of the job says. Taking the job back must give the tree as it was.
-- **The whole window**, with the keys of a user.
+- **The whole window**, with the keys and the mouse of a user, who also
+  drags files about.
 - **How it looks.** `pictures.txt` has the checksums of three pictures.
   After a change that is meant to be seen, look at the pictures, which
   the test program saves in the folder it is given, and put the new
