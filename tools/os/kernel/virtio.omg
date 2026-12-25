@@ -5,7 +5,7 @@
 # many cloud providers offer network cards and disks of this kind. This file is what all
 # of them have in common, after the "Virtual I/O Device (VIRTIO) Version 1.2" standard
 # of OASIS: finding the registers, agreeing on features, and queues. The network card is
-# in virtio_net.omg.
+# in virtio_net.omg, the disk in virtio_blk.omg.
 #
 # A device can speak two dialects. The modern one (1.0 and later) says in its PCI
 # capabilities where in memory its registers are. The legacy one, from before the
@@ -13,10 +13,10 @@
 # speaks both, and then we take the modern one.
 #
 # A queue is three arrays in memory that both sides can see. The descriptors say where
-# buffers are. We put the number of a descriptor into the "available" ring, and the
-# device puts it into the "used" ring when it is done with it. What a driver lends to a
-# device is a pair of descriptors: first the header that the kind of device wants, then
-# the data. Legacy devices may insist on that split.
+# buffers are; one buffer can take several of them, which form a chain. We put the number
+# of the first into the "available" ring, and the device puts it into the "used" ring
+# when it is done with all of them. The header that each kind of device wants has a
+# descriptor of its own, because legacy devices may insist on that.
 
 alloc VIRTIO_VENDOR     := 0x1AF4
 alloc PCI_CAP_VENDOR    := 0x09            # "ask whoever made it"
@@ -32,9 +32,11 @@ alloc VR_OFFER_WORD     := 0x00            # which 32 of the features it offers 
 alloc VR_OFFER          := 0x04
 alloc VR_TAKE_WORD      := 0x08            # and which 32 of those we take are at 0C
 alloc VR_TAKE           := 0x0C
+alloc VR_CONFIG_VECTOR  := 0x10            # u16
 alloc VR_STATUS         := 0x14            # u8
 alloc VR_QUEUE          := 0x16            # u16: the queue that the ones below are about
 alloc VR_QUEUE_SIZE     := 0x18            # u16
+alloc VR_QUEUE_VECTOR   := 0x1A            # u16
 alloc VR_QUEUE_ON       := 0x1C            # u16
 alloc VR_QUEUE_BELL     := 0x1E            # u16: where to say that something is in it
 alloc VR_QUEUE_DESC     := 0x20            # u64
@@ -50,13 +52,18 @@ alloc VP_QUEUE          := 14              # u16
 alloc VP_BELL           := 16              # u16
 alloc VP_STATUS         := 18              # u8
 alloc VP_ISR            := 19              # u8
-alloc VP_DEVICE         := 20
+alloc VP_CONFIG_VECTOR  := 20              # u16, only while it interrupts by message
+alloc VP_QUEUE_VECTOR   := 22              # u16, the same
+alloc VP_DEVICE         := 20              # or 24
 
 # How far the driver is.
 alloc VS_SEEN           := 1
 alloc VS_DRIVER         := 2
 alloc VS_RUNS           := 4
 alloc VS_AGREED         := 8
+alloc VS_BROKEN         := 64              # the device cannot go on without a reset
+
+alloc VIRTIO_RESET_US   := 1_000_000
 
 alloc VIRTIO_MODERN     := 1 << 32         # a feature that every modern device offers
 
@@ -69,7 +76,8 @@ alloc VD_BELL_STEP      := 32
 alloc VD_ISR            := 40
 alloc VD_DEVICE         := 48              # the registers of this kind of device
 alloc VD_FEATURES       := 56              # agreed on
-alloc VD_SIZE           := 64
+alloc VD_MESSAGES       := 64              # 1: it interrupts by message
+alloc VD_SIZE           := 72
 
 # One queue.
 alloc VQ_DEV            := 0
@@ -82,7 +90,8 @@ alloc VQ_BELL           := 48              # an address, or a port
 alloc VQ_NEXT           := 56              # how many we have ever put in,
 alloc VQ_SEEN           := 64              # and taken back
 alloc VQ_LEN            := 72              # how much the device wrote into the last one
-alloc VQ_SIZE           := 80
+alloc VQ_ROOM           := 80              # bytes from VQ_DESC on
+alloc VQ_SIZE           := 88
 
 alloc VQ_COUNT_MOST     := 4096
 
@@ -155,8 +164,7 @@ proc virtio_find_modern(dev, ent) {
     return __peek64(dev + VD_COMMON) != 0 and __peek64(dev + VD_BELLS) != 0 and __peek64(dev + VD_ISR) != 0
 }
 
-# Take a device from whatever state it is in to where features can be agreed on. Needs
-# the timer. Returns what to give to the other procs here, or 0.
+# Find out how to talk to a device. Returns what to give to the other procs here, or 0.
 proc virtio_open(ent) {
     alloc dev := kcalloc(VD_SIZE)
     if dev == 0 {
@@ -173,19 +181,36 @@ proc virtio_open(ent) {
         }
         __poke64(dev + VD_PORT, bar & 0xFFFC)
     }
+    return dev
+}
+
+# Take it from whatever state it is in to where features can be agreed on. Returns 0
+# when it does not answer.
+proc virtio_reset(dev) {
     # Writing 0 resets it, and it says 0 when that is done.
     virtio_say(dev, 0)
-    alloc until := pit_ticks + 100
-    loop virtio_status(dev) != 0 {
-        if pit_ticks >= until {
-            kfree(dev)
-            return 0
-        }
-        sched_sleep(1)
+    if virtio_wait_off(dev) == 0 {
+        return 0
     }
     virtio_say(dev, VS_SEEN)
     virtio_say(dev, VS_SEEN | VS_DRIVER)
-    return dev
+    return 1
+}
+
+proc virtio_wait_off(dev) {
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(VIRTIO_RESET_US)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        if virtio_status(dev) == 0 {
+            return 1
+        }
+        if late != 0 {
+            return 0
+        }
+        poll_relax(since)
+    }
+    return 0
 }
 
 # Of the features in `want`, take the ones that the device has. Returns 0 when it does
@@ -233,12 +258,22 @@ proc virtio_stop(dev) {
 # Byte `off` of the registers that only this kind of device has.
 proc virtio_read8(dev, off) {
     if __peek64(dev + VD_COMMON) == 0 {
-        return __inb(__peek64(dev + VD_PORT) + VP_DEVICE + off)
+        return __inb(__peek64(dev + VD_PORT) + VP_DEVICE + __peek64(dev + VD_MESSAGES) * 4 + off)
     }
     if __peek64(dev + VD_DEVICE) == 0 {
         return 0
     }
     return __peek8(__peek64(dev + VD_DEVICE) + off)
+}
+
+proc virtio_read32(dev, off) {
+    alloc v := 0
+    alloc i := 3
+    loop i >= 0 {
+        v := (v << 8) | virtio_read8(dev, off + i)
+        i -= 1
+    }
+    return v
 }
 
 # Whether it was this device that has interrupted. Asking quiets it.
@@ -268,7 +303,7 @@ proc virtio_queue(dev, index, most) {
     if count < 2 or count > VQ_COUNT_MOST or (count & (count - 1)) != 0 {
         return 0
     }
-    # The places that a legacy device expects: the descriptors, the available ring right
+    # The places that a legacy device wants: the descriptors, the available ring right
     # behind them, and the used ring at the start of the next page.
     alloc avail := count * 16
     alloc used := (avail + 6 + count * 2 + PAGE_SIZE - 1) & (0 - PAGE_SIZE)
@@ -286,7 +321,33 @@ proc virtio_queue(dev, index, most) {
     __poke64(vq + VQ_DESC, mem)
     __poke64(vq + VQ_AVAIL, mem + avail)
     __poke64(vq + VQ_USED, mem + used)
+    __poke64(vq + VQ_ROOM, room)
+    virtio_queue_on(vq)
+    return vq
+}
+
+# The device must be off.
+proc virtio_queue_free(vq) {
+    if vq == 0 {
+        return 0
+    }
+    dma_free(__peek64(vq + VQ_DESC), __peek64(vq + VQ_ROOM))
+    return kfree(vq)
+}
+
+# Tell the device where the queue is, with nothing in it. This is needed again after
+# every virtio_reset.
+proc virtio_queue_on(vq) {
+    alloc dev := __peek64(vq + VQ_DEV)
+    alloc regs := __peek64(dev + VD_COMMON)
+    alloc port := __peek64(dev + VD_PORT)
+    alloc count := __peek64(vq + VQ_COUNT)
+    alloc mem := __peek64(vq + VQ_DESC)
+    __memset(mem, 0, __peek64(vq + VQ_ROOM))
+    __poke64(vq + VQ_NEXT, 0)
+    __poke64(vq + VQ_SEEN, 0)
     if regs != 0 {
+        __poke16(regs + VR_QUEUE, __peek64(vq + VQ_INDEX))
         __poke16(regs + VR_QUEUE_SIZE, count)
         __poke64(vq + VQ_BELL, __peek64(dev + VD_BELLS) + __peek16(regs + VR_QUEUE_BELL) * __peek64(dev + VD_BELL_STEP))
         # As two halves each, which every device has to understand.
@@ -297,45 +358,38 @@ proc virtio_queue(dev, index, most) {
             __poke32(regs + VR_QUEUE_DESC + i * 8 + 4, __lsr(phys, 32))
             i += 1
         }
+        if __peek64(dev + VD_MESSAGES) != 0 {
+            __poke16(regs + VR_CONFIG_VECTOR, 0)
+            __poke16(regs + VR_QUEUE_VECTOR, 0)
+        }
         __poke16(regs + VR_QUEUE_ON, 1)
     } else {
         __poke64(vq + VQ_BELL, port + VP_BELL)
+        __outw(port + VP_QUEUE, __peek64(vq + VQ_INDEX))
+        if __peek64(dev + VD_MESSAGES) != 0 {
+            __outw(port + VP_CONFIG_VECTOR, 0)
+            __outw(port + VP_QUEUE_VECTOR, 0)
+        }
         __outl(port + VP_QUEUE_PAGE, __lsr(virt_to_phys(mem), 12))
     }
-    return vq
-}
-
-# How many pairs of descriptors it has.
-proc vq_pairs(vq) {
-    return __lsr(__peek64(vq + VQ_COUNT), 1)
-}
-
-# Let pair n be this header and this data, for good. `write`: the device writes them.
-proc vq_pair(vq, n, header, header_len, data, len, write) {
-    alloc d := __peek64(vq + VQ_DESC) + n * 32
-    alloc flags := 0
-    if write { flags := VQ_DESC_WRITE }
-    __poke64(d, virt_to_phys(header))
-    __poke32(d + 8, header_len)
-    __poke16(d + 12, flags | VQ_DESC_MORE)
-    __poke16(d + 14, n * 2 + 1)
-    __poke64(d + 16, virt_to_phys(data))
-    __poke32(d + 24, len)
-    __poke16(d + 28, flags)
-    __poke16(d + 30, 0)
     return 0
 }
 
-# How much data is in pair n.
-proc vq_pair_len(vq, n, len) {
-    __poke32(__peek64(vq + VQ_DESC) + n * 32 + 24, len)
+# Descriptor i: `len` bytes at p. With VQ_DESC_MORE in the flags the next one belongs to
+# it.
+proc vq_describe(vq, i, p, len, flags) {
+    alloc d := __peek64(vq + VQ_DESC) + i * 16
+    __poke64(d, virt_to_phys(p))
+    __poke32(d + 8, len)
+    __poke16(d + 12, flags)
+    __poke16(d + 14, (i + 1) * (flags & VQ_DESC_MORE))
     return 0
 }
 
-# Lend pair n to the device. It learns of it with vq_ring.
+# Lend the device what descriptor n begins. It learns of it with vq_ring.
 proc vq_put(vq, n) {
     alloc i := __peek64(vq + VQ_NEXT)
-    __poke16(__peek64(vq + VQ_AVAIL) + 4 + (i & (__peek64(vq + VQ_COUNT) - 1)) * 2, n * 2)
+    __poke16(__peek64(vq + VQ_AVAIL) + 4 + (i & (__peek64(vq + VQ_COUNT) - 1)) * 2, n)
     __poke64(vq + VQ_NEXT, i + 1)
     return 0
 }
@@ -357,8 +411,8 @@ proc vq_ring(vq) {
     return 0
 }
 
-# The number of a pair that the device is done with, or -1. VQ_LEN is how many bytes it
-# wrote.
+# The first descriptor of something that the device is done with, or -1. VQ_LEN is how
+# many bytes it wrote.
 proc vq_take(vq) {
     alloc used := __peek64(vq + VQ_USED)
     alloc i := __peek64(vq + VQ_SEEN)
@@ -368,9 +422,9 @@ proc vq_take(vq) {
         i += 1
         __poke64(vq + VQ_SEEN, i)
         # Nonsense from the device must not lead us out of our memory.
-        if (n & 1) == 0 and n < __peek64(vq + VQ_COUNT) {
+        if n < __peek64(vq + VQ_COUNT) {
             __poke64(vq + VQ_LEN, __peek32(e + 4))
-            return __lsr(n, 1)
+            return n
         }
     }
     return -1

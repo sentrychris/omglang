@@ -1,0 +1,387 @@
+# tools/os/kernel/virtio_blk.omg
+#
+# Driver for the disk of virtual machines (virtio.omg says what that is):
+#
+#   1AF4:1001  transitional
+#   1AF4:1042  modern only
+#
+# Every disk is a device of its own with one queue. A command is a header, then the data,
+# then one byte in which the disk says how it went.
+#
+# As in nvme.omg, data goes through a buffer that the driver owns, one command runs at a
+# time, failed reads and writes are tried again and failed flushes are not. The driver
+# looks for the answer for a moment and then sleeps until the disk interrupts (msi.omg).
+#
+# Not here: more than one command at a time, disks with sectors other than 512 bytes, and
+# virtio SCSI, which is another kind of device.
+#
+# disk.omg takes the lock before it calls in here.
+
+alloc VB_READ          := 0
+alloc VB_WRITE         := 1
+alloc VB_FLUSH         := 4
+alloc VB_NAME          := 8             # 20 bytes that whoever set up the machine chose
+
+alloc VB_F_MOST        := 1             # it says how long the data can be
+alloc VB_F_SECTOR      := 6             # and how long its sectors are
+alloc VB_F_FLUSH       := 9             # it may have a cache, and can empty it
+
+# What it says about itself.
+alloc VB_DEVICE_SECTORS := 0            # u64, always in units of 512 bytes
+alloc VB_DEVICE_MOST   := 8             # u32
+alloc VB_DEVICE_SECTOR := 20            # u32
+
+alloc VB_CHUNK         := 128           # sectors (64 KiB), if it may be so many
+alloc VB_TRIES         := 3
+alloc VB_LIMIT_US      := 15_000_000
+alloc VB_FLUSH_US      := 30_000_000
+alloc VB_NO_ANSWER     := -1            # in BD_STATUS
+
+# One disk.
+alloc BD_NUM           := 0
+alloc BD_DEV           := 8             # virtio_open
+alloc BD_QUEUE         := 16
+alloc BD_HEAD          := 24            # DMA memory: 16 bytes of header, then the status
+alloc BD_BUF           := 32            # VB_CHUNK sectors of it
+alloc BD_CHUNK         := 40            # how many of them to use
+alloc BD_MSI           := 48            # msi_attach, or 0
+alloc BD_STATUS        := 56            # how the last command went
+alloc BD_PENDING       := 64            # 1: a command is on its way
+alloc BD_LOST          := 72            # how often its cache may have been lost
+alloc BD_READY         := 80            # 0: it is being started
+alloc BD_DEAD          := 88            # 1: it is not used any more
+alloc BD_NEXT          := 96
+alloc BD_NAME          := 104           # 40 characters + NUL
+alloc BD_SIZE          := 152
+
+alloc vb_count         := 0
+alloc vb_first         := 0
+
+proc vb_warn(b, omg_s) {
+    ser_puts("[OMG-OS] WARN: Virtio ")
+    ser_dec(__peek64(b + BD_NUM))
+    ser_puts(omg_s)
+    ser_nl()
+    return 0
+}
+
+# === One Command ============================================================
+
+# Wait for the answer to the command that is on its way, and take it. What the disk says
+# goes to BD_STATUS. Returns 1 when the command succeeded.
+proc vb_answer(b, us) {
+    alloc vq := __peek64(b + BD_QUEUE)
+    alloc row := __peek64(b + BD_MSI)
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(us)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        alloc seen := msi_seen(row)
+        # All at once, so that a task that is ended here has either taken the answer or
+        # not, and nothing in between.
+        alloc flags := hal_irq_save()
+        alloc done := vq_take(vq) == 0
+        if done {
+            __poke64(b + BD_PENDING, 0)
+            __poke64(b + BD_STATUS, __peek8(__peek64(b + BD_HEAD) + 16))
+        }
+        hal_irq_restore(flags)
+        if done {
+            msi_done(row)
+            return __peek64(b + BD_STATUS) == 0
+        }
+        if late != 0 or (virtio_status(__peek64(b + BD_DEV)) & (VS_RUNS | VS_BROKEN)) != VS_RUNS {
+            __poke64(b + BD_STATUS, VB_NO_ANSWER)
+            return 0
+        }
+        msi_wait(row, seen, since)
+    }
+    return 0
+}
+
+# Give the disk a command with `len` bytes of BD_BUF, and wait for the answer. While an
+# earlier one has none, this fails: the disk may still be using the buffer.
+proc vb_run(b, type, lba, len, us) {
+    if __peek64(b + BD_PENDING) != 0 {
+        __poke64(b + BD_STATUS, VB_NO_ANSWER)
+        return 0
+    }
+    alloc vq := __peek64(b + BD_QUEUE)
+    alloc head := __peek64(b + BD_HEAD)
+    __poke32(head, type)
+    __poke32(head + 4, 0)
+    __poke64(head + 8, lba)
+    __poke8(head + 16, 0xFF)
+    alloc n := 0
+    vq_describe(vq, n, head, 16, VQ_DESC_MORE)
+    n += 1
+    if len > 0 {
+        alloc flags := VQ_DESC_MORE
+        if type != VB_WRITE { flags := VQ_DESC_MORE | VQ_DESC_WRITE }
+        vq_describe(vq, n, __peek64(b + BD_BUF), len, flags)
+        n += 1
+    }
+    vq_describe(vq, n, head + 16, 1, VQ_DESC_WRITE)
+    alloc saved := hal_irq_save()
+    __poke64(b + BD_PENDING, 1)
+    vq_put(vq, 0)
+    vq_ring(vq)
+    hal_irq_restore(saved)
+    return vb_answer(b, us)
+}
+
+# === Starting a Disk ========================================================
+
+# From whatever state it is in to taking commands. The queue is made the first time.
+proc vb_start(b) {
+    alloc dev := __peek64(b + BD_DEV)
+    __poke64(b + BD_READY, 0)
+    if virtio_reset(dev) == 0 or virtio_agree(dev, (1 << VB_F_MOST) | (1 << VB_F_SECTOR) | (1 << VB_F_FLUSH)) == 0 {
+        return 0
+    }
+    if __peek64(b + BD_QUEUE) == 0 {
+        __poke64(b + BD_QUEUE, virtio_queue(dev, 0, 16))
+        if __peek64(b + BD_QUEUE) == 0 or __peek64(__peek64(b + BD_QUEUE) + VQ_COUNT) < 4 {
+            return 0
+        }
+    } else {
+        virtio_queue_on(__peek64(b + BD_QUEUE))
+    }
+    virtio_run(dev)
+    __poke64(b + BD_PENDING, 0)
+    __poke64(b + BD_READY, 1)
+    return 1
+}
+
+# Start again after the disk stopped answering. Its cache may be gone, so count that: see
+# disk_flush.
+proc vb_restart(b) {
+    __poke64(b + BD_LOST, __peek64(b + BD_LOST) + 1)
+    if vb_start(b) == 0 {
+        __poke64(b + BD_DEAD, 1)
+        vb_warn(b, " no longer answers, it is not used any more")
+        return 0
+    }
+    return 1
+}
+
+proc vb_failed(b, type, lba) {
+    alloc status := __peek64(b + BD_STATUS)
+    ser_puts("[OMG-OS] WARN: Virtio ")
+    ser_dec(__peek64(b + BD_NUM))
+    ser_puts(": command 0x")
+    ser_hex(type)
+    ser_puts(" at sector ")
+    ser_dec(lba)
+    if status == VB_NO_ANSWER {
+        ser_puts(" was not answered")
+        ser_nl()
+        return vb_restart(b)
+    }
+    ser_puts(" failed (status 0x")
+    ser_hex(status)
+    ser_puts(")")
+    ser_nl()
+    return 1
+}
+
+# A task that is ended while it waits leaves its command on its way, or the disk half
+# started. Put that right before anything else: the disk may still be reading from the
+# buffer, and new data in it would go where the old command says.
+proc vb_settle(b) {
+    if __peek64(b + BD_DEAD) != 0 {
+        return 0
+    }
+    if __peek64(b + BD_READY) == 0 {
+        return vb_restart(b)
+    }
+    if __peek64(b + BD_PENDING) != 0 {
+        if vb_answer(b, VB_FLUSH_US) == 0 {
+            __poke64(b + BD_LOST, __peek64(b + BD_LOST) + 1)   # it may have been a flush
+            return vb_failed(b, 0, 0)
+        }
+    }
+    return 1
+}
+
+# === Reading and Writing ====================================================
+
+# Read or write sectors. What was written may still be in the disk's cache when this
+# returns: see vb_flush.
+proc vb_rw(b, writing, lba, count, buf) {
+    alloc bounce := __peek64(b + BD_BUF)
+    alloc type := VB_READ
+    if writing != 0 {
+        type := VB_WRITE
+    }
+    if vb_settle(b) == 0 {
+        return 0
+    }
+    loop count > 0 {
+        alloc n := min2(count, __peek64(b + BD_CHUNK))
+        if writing != 0 {
+            __memcpy(bounce, buf, n * 512)
+        }
+        alloc tries := VB_TRIES
+        loop vb_run(b, type, lba, n * 512, VB_LIMIT_US) == 0 {
+            vb_failed(b, type, lba)
+            tries -= 1
+            if tries == 0 or __peek64(b + BD_DEAD) != 0 {
+                return 0
+            }
+        }
+        if writing == 0 {
+            __memcpy(buf, bounce, n * 512)
+        }
+        buf += n * 512
+        lba += n
+        count -= n
+    }
+    return 1
+}
+
+proc vb_flush(b) {
+    if vb_settle(b) == 0 {
+        return 0
+    }
+    if virtio_has(__peek64(b + BD_DEV), VB_F_FLUSH) == 0 {
+        return 1                        # then what it has written is on the medium
+    }
+    if vb_run(b, VB_FLUSH, 0, 0, VB_FLUSH_US) == 0 {
+        __poke64(b + BD_LOST, __peek64(b + BD_LOST) + 1)
+        vb_failed(b, VB_FLUSH, 0)
+        return 0
+    }
+    return 1
+}
+
+# The machine is about to be reset or switched off. Nothing can be read or written after
+# this.
+proc vb_shutdown() {
+    alloc b := vb_first
+    loop b != 0 {
+        if __peek64(b + BD_DEAD) == 0 {
+            vb_flush(b)
+            virtio_stop(__peek64(b + BD_DEV))
+            __poke64(b + BD_DEAD, 1)
+        }
+        b := __peek64(b + BD_NEXT)
+    }
+    return 0
+}
+
+# === Finding Disks ==========================================================
+
+# The answer is in memory by now, for vb_answer to find.
+proc vb_on_irq(b) {
+    return 0
+}
+
+# The name that the disk was given, if it has one.
+proc vb_ask_name(b) {
+    if vb_run(b, VB_NAME, 0, 20, VB_LIMIT_US) == 0 {
+        if __peek64(b + BD_STATUS) == VB_NO_ANSWER {
+            return vb_restart(b)
+        }
+        return 1                        # it does not know the question
+    }
+    alloc i := 0
+    loop i < 20 {
+        alloc ch := __peek8(__peek64(b + BD_BUF) + i)
+        if ch == 0 {
+            break
+        }
+        if ch < 32 or ch > 126 {
+            ch := 63
+        }
+        __poke8(b + BD_NAME + i, ch)
+        i += 1
+    }
+    return 1
+}
+
+# Give everything back. The disk is off by now, or does not answer: then it keeps what it
+# may still be using.
+proc vb_free(b) {
+    alloc dev := __peek64(b + BD_DEV)
+    if dev != 0 {
+        virtio_stop(dev)
+        if virtio_wait_off(dev) == 0 {
+            return 0
+        }
+        virtio_queue_free(__peek64(b + BD_QUEUE))
+        kfree(dev)
+    }
+    dma_free(__peek64(b + BD_HEAD), 32)
+    dma_free(__peek64(b + BD_BUF), VB_CHUNK * 512)
+    kfree(b)
+    return 0
+}
+
+# Returns 1 if it is a disk we can use.
+proc vb_disk_init(ent, num) {
+    alloc b := kcalloc(BD_SIZE)
+    if b == 0 {
+        return 0
+    }
+    __poke64(b + BD_NUM, num)
+    __poke64(b + BD_HEAD, dma_alloc(32))
+    __poke64(b + BD_BUF, dma_alloc(VB_CHUNK * 512))
+    __poke64(b + BD_DEV, virtio_open(ent))
+    alloc dev := __peek64(b + BD_DEV)
+    if __peek64(b + BD_HEAD) == 0 or __peek64(b + BD_BUF) == 0 or dev == 0 {
+        vb_warn(b, " ignored, its registers are out of reach")
+        vb_free(b)
+        return 0
+    }
+    pci_ent_write32(ent, PCI_REG_COMMAND, (pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF) | PCI_CMD_INTX_OFF)
+    __poke64(b + BD_MSI, msi_attach(ent, -1, 0, vb_on_irq, b))
+    __poke64(dev + VD_MESSAGES, __peek64(b + BD_MSI) != 0)
+    if vb_start(b) == 0 {
+        vb_warn(b, " ignored, it does not start")
+        vb_free(b)
+        return 0
+    }
+    if virtio_has(dev, VB_F_SECTOR) and virtio_read32(dev, VB_DEVICE_SECTOR) != 512 {
+        vb_warn(b, ": disk ignored, its sectors are not 512 bytes")
+        vb_free(b)
+        return 0
+    }
+    __poke64(b + BD_CHUNK, VB_CHUNK)
+    if virtio_has(dev, VB_F_MOST) {
+        alloc most := __lsr(virtio_read32(dev, VB_DEVICE_MOST), 9)
+        if most > 0 and most < VB_CHUNK { __poke64(b + BD_CHUNK, most) }
+    }
+    alloc sectors := virtio_read32(dev, VB_DEVICE_SECTORS) | (virtio_read32(dev, VB_DEVICE_SECTORS + 4) << 32)
+    if sectors <= 0 or vb_ask_name(b) == 0 {
+        vb_free(b)
+        return 0
+    }
+    if disk_add(DISK_VIRTIO, b, num, sectors, b + BD_NAME) == 0 {
+        vb_free(b)
+        return 0
+    }
+    __poke64(b + BD_NEXT, vb_first)
+    vb_first := b
+    return 1
+}
+
+# Find every disk of this kind. Returns how many.
+proc vb_init() {
+    alloc found := 0
+    vb_count := 0
+    vb_first := 0
+    alloc i := 0
+    loop i < pci_dev_count {
+        alloc ent := pci_entry_ptr(i)
+        if __peek16(ent + PCI_OFF_VENDOR) == VIRTIO_VENDOR {
+            alloc device := __peek16(ent + PCI_OFF_DEVICE)
+            if device == 0x1001 or device == 0x1042 {
+                found += vb_disk_init(ent, vb_count)
+                vb_count += 1
+            }
+        }
+        i += 1
+    }
+    return found
+}

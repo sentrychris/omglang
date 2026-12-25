@@ -1007,7 +1007,7 @@ section "OMG-OS: boot on other machines"
 (osb_memory > "$OSB_W/memory.res") &
 (osb_try cpumax "a CPU with every feature QEMU has" "$osb_img" -cpu max "${osb_audio[@]}") &
 (osb_try nodisk "a Q35 board, no sound card, a disk the kernel has no driver for" - -M q35 \
-    -drive "if=virtio,format=raw,file=$osb_img") &
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device lsi53c895a -device scsi-hd,drive=os) &
 (osb_try no8254 "a PC whose old timer chip is switched off" "$osb_img" -M pc,pit=off "${osb_audio[@]}") &
 wait
 for osb_m in mem32 mem5g cpumax nodisk no8254; do
@@ -1159,7 +1159,7 @@ osb_type "cat nvme.txt"
 osb_wait '^\[TERM\] on an nvme disk$'
 assert_eq "the file is still there after the reboot" "0" "$?"
 osb_stop
-assert_eq "no command failed but the one of nvme-restart, in each boot" "2 0" \
+assert_eq "no command failed but the one of disk-restart, in each boot" "2 0" \
     "$(grep -c 'WARN: NVMe 0: command 0x2 at sector 0 was not answered' "$OSB_LOG") $(grep 'WARN: NVMe' "$OSB_LOG" | grep -vc 'at sector 0 was not answered')"
 
 # Three controllers: an empty disk, ours on one that takes 8 KiB at a time, and
@@ -1196,6 +1196,57 @@ cmp -s "$OSB_W/zero.img" "$OSB_W/empty3.img" && cmp -s "$OSB_W/zero.img" "$OSB_W
 assert_eq "nothing was written to the others" "0" "$?"
 
 osb_failing nvme "NVMe 0" nvme,serial=1,drive=os
+}
+
+# === Virtio =================================================================
+osb_part_virtio() {
+section "OMG-OS: the disks of virtual machines (virtio)"
+
+cp "$osb_img" "$OSB_W/virtio.img"
+osb_start virtio - "${osb_audio[@]}" "${osb_full[@]}" \
+    -drive "if=none,id=os,format=raw,file=$OSB_W/virtio.img" -device virtio-blk-pci,serial=SYSTEM,drive=os -device virtio-rng-pci
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_verdict=$(osb_result "$OSB_LOG")
+case "$osb_verdict" in
+    *"RESULT PASS "*" fail=0 skip=0") pass "self-test with nothing skipped: ${osb_verdict#*RESULT }" ;;
+    *) fail "self-test with nothing skipped" "$osb_verdict $(osb_tail "$OSB_LOG")" ;;
+esac
+assert_contains "the kernel names the disk" "Disk 0: Virtio 0, SYSTEM, 20 MiB, has the files" "$(cat "$OSB_LOG")"
+assert_contains "and takes random numbers from the host" "Random numbers: 64 bytes from the host" "$(cat "$OSB_LOG")"
+osb_type "write virtio.txt on a virtio disk"
+osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "a file is saved and the machine starts again" "0" "$?"
+osb_type "cat virtio.txt"
+osb_wait '^\[TERM\] on a virtio disk$'
+assert_eq "the file is still there after the reboot" "0" "$?"
+osb_type "lsdisk"
+osb_wait '^\[TERM\]     vda1, 15 MiB, OMGFS, at /$'
+assert_eq "it is called as on Linux" "0" "$?"
+osb_stop
+assert_eq "no command failed but the one of disk-restart, in each boot" "2 0" \
+    "$(grep -c 'WARN: Virtio 0: command 0x0 at sector 0 was not answered' "$OSB_LOG") $(grep 'WARN: Virtio' "$OSB_LOG" | grep -vc 'at sector 0 was not answered')"
+
+# An empty disk that speaks the dialect of the standard only, ours, which speaks only the
+# older one, and one with 4096-byte sectors, which we cannot use.
+cp "$OSB_W/zero.img" "$OSB_W/empty6.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty7.img"
+(osb_try virtio-many "ours is the second of three, and an old one" - -smp 2 "${osb_full[@]}" \
+    -drive "if=none,id=e6,format=raw,snapshot=off,file=$OSB_W/empty6.img" -device virtio-blk-pci,disable-legacy=on,drive=e6 \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device virtio-blk-pci,disable-modern=on,drive=os,bootindex=0 \
+    -drive "if=none,id=e7,format=raw,snapshot=off,file=$OSB_W/empty7.img" \
+    -device virtio-blk-pci,drive=e7,logical_block_size=4096,physical_block_size=4096) &
+(osb_try virtio-quiet "one that cannot interrupt by message" - "${osb_full[@]}" \
+    -drive "if=none,id=os,format=raw,file=$osb_img" -device virtio-blk-pci,vectors=0,drive=os) &
+wait
+osb_check virtio-many
+osb_seen="$(grep '\] Disk [0-9]\|WARN: Virtio' "$OSB_W/virtio-many.log" | tr -d '\r')"
+assert_contains "and it is the one that is used" "Disk 1: Virtio 1, 20 MiB, has the files" "$osb_seen"
+assert_contains "one with 4096-byte sectors is refused" "Virtio 2: disk ignored, its sectors are not 512 bytes" "$osb_seen"
+osb_check virtio-quiet
+cmp -s "$OSB_W/zero.img" "$OSB_W/empty6.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty7.img"
+assert_eq "nothing was written to the others" "0" "$?"
+
+osb_failing virtio "Virtio 0" virtio-blk-pci,drive=os
 }
 
 # === USB ====================================================================
@@ -1953,7 +2004,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat gpt install power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio usb sticks fat gpt install power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi
