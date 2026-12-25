@@ -70,7 +70,7 @@ reference: the same file runs on both and must print the same.
 | --------- | ----: | -------- | ----------- |
 | Starting from BIOS and UEFI | 4 | `os-boot` starts machines of 32 MiB to 5 GiB both ways and reads the verdict of the kernel's self-test | Not with Secure Boot |
 | Physical memory | 3 | All of it, up to 512 GiB by design; tried with 5 GiB | |
-| Memory protection | 3 | Each program in ring 3 in memory of its own; no page is both writable and executable, stacks have guard pages; the suite breaks these rules on purpose | The old desktop inside the kernel can still do anything (K11) |
+| Memory protection | 3 | Each program in ring 3 in memory of its own; no page is both writable and executable, stacks have guard pages; the suite breaks these rules on purpose | A driver or a filesystem with a mistake in it can still do anything: they run in ring 0 |
 | Interrupts and timer | 3 | Message interrupts for disks, USB and network; PCs without the old timer | |
 | Scheduler | 3 | Preemptive, up to 16 processor cores under one kernel lock; `os-boot` starts up to 80 programs on 2, 3, 4 and 20 cores; a sleep ends within a third of a millisecond | Files, network and pipes wait for one another; no program can be tied to a core |
 | Processes and system calls | 3 | About 145 of Linux's calls: `fork`, `execve`, pipes, terminals, sessions, signals with handlers, job control. GNU bash and busybox run. 500 rounds of random calls by hand | No threads, no files mapped into memory (K28) |
@@ -90,7 +90,7 @@ reference: the same file runs on both and must print the same.
 | Building itself | 3 | `os-self`: on OMG OS, `omg` compiles its own source, and the result builds the kernel and a disk, both the same as on Linux, byte for byte; the disk starts and passes the self-test | The disk with the whole desktop takes too long there without KVM to be tested |
 | Installing | 3 | [The installer](tools/os/install/README.md) puts the system on a whole disk and erases what was there, after asking; in text or in a window. `os-install` starts from that disk alone | Not beside another system on the same disk; seen in QEMU only |
 | Updating, recovery | 0 | | I3 |
-| Desktop inside the kernel, with its ten applications | 2 | What a disk without `/bin/init` starts. All open and draw | To be deleted (K11) |
+| The console of the kernel | 3 | What is on the screen until a program takes it, with commands for files, disks, programs and the network; used all through `os-boot` | Its font has no letters beyond ASCII |
 | Real hardware | 0 | No record of any machine it was tried on | Needs a person with a machine (T9) |
 
 ## Programs in `tools/`

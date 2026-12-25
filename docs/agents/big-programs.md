@@ -430,6 +430,15 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 3 partition pre-loaded with 17 files, packs the same kernel
+OMGFS 3 partition pre-loaded with 15 files, packs the same kernel
+`netcfg.omg`, `vt.omg`, `draw.omg`, `console.omg`,
+`net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
+`handlers.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
+`screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`,
+`syscall.omg`, `syssock.omg`, `linux.omg`,
+`main.omg`) via
+`native-x64.generate_bare()`, formats a persistent
+OMGFS 2 partition with 8 files on it, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
 on a FAT16 partition, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
@@ -489,8 +498,10 @@ ready for. A call that waits for something other than a disk stops when `called_
 and returns what it has done so far or `CALL_AGAIN` (`signal.omg`), or a
 signal would not get through to the program.
 
-The terminal is `kernel/vt.omg` (the screen and the escape sequences, with no
-drawing in it) and the part of `gui.omg` that draws it. With `console=serial`
+The console is `kernel/vt.omg` (the screen and the escape sequences, with no
+drawing in it), `console.omg`, which has the commands and draws the characters
+that have changed, and `draw.omg` for the letters. It is all the kernel shows:
+what people use are programs (`tools/desktop`). With `console=serial`
 every finished line goes to COM1 as `[TERM] ...`, and F12 prints the whole
 screen as `[SCREEN] ...`, which is how `osb_look` in `tests/os-boot.sh` sees
 what a full-screen program has drawn.
