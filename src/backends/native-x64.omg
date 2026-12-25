@@ -679,6 +679,46 @@ proc x_load8_x(dst, base, index) {
     x_sib(dst, base, index, 0, 0)
 }
 
+# The same for 16 and 32 bits at [base + index + disp].
+proc x_load16_x(dst, base, index, disp) {
+    x_rex_sib(dst, base, index)
+    x_bytes2(15, 183)
+    x_sib(dst, base, index, 0, disp)
+}
+
+proc x_store16_x(base, index, disp, src) {
+    append(x_code, 102)
+    x_byte(64 + ((src >> 3) & 1) * 4 + ((index >> 3) & 1) * 2 + ((base >> 3) & 1))
+    append(x_code, 137)
+    x_sib(src, base, index, 0, disp)
+}
+
+proc x_load32_x(dst, base, index, disp) {
+    x_byte(64 + ((dst >> 3) & 1) * 4 + ((index >> 3) & 1) * 2 + ((base >> 3) & 1))
+    append(x_code, 139)
+    x_sib(dst, base, index, 0, disp)
+}
+
+proc x_store32_x(base, index, disp, src) {
+    x_byte(64 + ((src >> 3) & 1) * 4 + ((index >> 3) & 1) * 2 + ((base >> 3) & 1))
+    append(x_code, 137)
+    x_sib(src, base, index, 0, disp)
+}
+
+# Put the bytes of the low 32 bits, or with `wide` of all 64, in the opposite
+# order.
+proc x_bswap(wide, reg) {
+    x_rex(wide, 0, reg)
+    x_bytes2(15, 200 + (reg & 7))
+}
+
+# The same for the low 16 bits; the others stay.
+proc x_rol8(reg) {
+    append(x_code, 102)
+    x_rex(0, 0, reg)
+    x_bytes3(193, 192 + (reg & 7), 8)
+}
+
 proc x_store8_x(base, index, src) {
     x_rex_sib(src, base, index)
     append(x_code, 136)
@@ -1323,7 +1363,7 @@ proc pp_depths(code, lo, hi, funcs) {
                 d := d - 2 * instr[1] + 1
             } elif op == "SLICE" or op == "STORE_ATTR" {
                 d := d - 2
-            } elif op == "STORE_INDEX" {
+            } elif op == "STORE_INDEX" or op == "SPLIT" {
                 d := d - 3
             } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" or op == "ATTR" or op == "EXPECT" or op == "NOP" or op == "POP_BLOCK" or op == "MAKE_FUNC" {
                 d := d
@@ -6772,7 +6812,7 @@ proc mg_index() {
         xmm := mg_new_xmm(2)
     }
     # One that goes straight into other arithmetic is guessed to be an Int.
-    alloc spec := mg_fast and xmm < 0 and (has_key(mg_spec_index, mg_at) or ity == TY_INT)
+    alloc spec := mg_fast and xmm < 0 and ity != TY_BOOL and ity != TY_FLOAT and (has_key(mg_spec_index, mg_at) or ity == TY_INT)
     if mg_needs_drop(l) or mg_fast == false or (spec == false and xmm < 0 and from != TAG_BYTES) {
         mg_park(2)
     }
@@ -7394,6 +7434,101 @@ proc mg_store_index() {
     }
     if safe == false { mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1]) }
     return false
+}
+
+# JOIN and SPLIT (kinds.omg): 2, 4 or 8 items of a byte list are one number.
+# Both variables are certain to hold a byte list and an Int. Where these items
+# are not all there, the runtime goes from one to the next, as the program does.
+proc mg_join(how) {
+    mg_free_acc(0)
+    alloc l := mg_vs[mg_vn - 2]
+    alloc r := mg_vs[mg_vn - 1]
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    alloc many := how[1]
+    alloc at := mg_word_at(l, r, how, slow)
+    if many == 2 {
+        x_load16_x(RAX, RDI, at, how[0])
+        if how[2] { x_rol8(RAX) }
+    } elif many == 4 {
+        x_load32_x(RAX, RDI, at, how[0])
+        if how[2] { x_bswap(0, RAX) }
+    } else {
+        x_load_x(RAX, RDI, at, 0, how[0])
+        if how[2] { x_bswap(1, RAX) }
+    }
+    x_bind(back)
+    mg_defer(mg_vn - 2, ["join", slow, mg_at, l, mg_pin(r), how, back])
+    mg_forget(2)
+    mg_push_int(many == 2 ? [0, 65535] : many == 4 ? [0, 4294967295] : none)
+}
+
+proc mg_split(how) {
+    mg_free_acc(0)
+    alloc l := mg_vs[mg_vn - 3]
+    alloc r := mg_vs[mg_vn - 2]
+    alloc v := mg_vs[mg_vn - 1]
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    alloc many := how[1]
+    alloc at := mg_word_at(l, r, how, slow)
+    mg_load(RDX, mg_loc(v, 0))
+    if many == 2 {
+        if how[2] { x_rol8(RDX) }
+        x_store16_x(RDI, at, how[0], RDX)
+    } elif many == 4 {
+        if how[2] { x_bswap(0, RDX) }
+        x_store32_x(RDI, at, how[0], RDX)
+    } else {
+        if how[2] { x_bswap(1, RDX) }
+        x_store_x(RDI, at, 0, how[0], RDX)
+    }
+    x_bind(back)
+    mg_defer(mg_vn - 3, ["split", slow, mg_at, l, mg_pin(r), mg_pin(v), how, back])
+    mg_forget(3)
+}
+
+# Where the items of the byte list l are goes to RDI. Gives the register that
+# has the index r, once it is certain that all of these items are there. Uses
+# RCX, RDX and RSI.
+proc mg_word_at(l, r, how, slow) {
+    if l[0] != VK_VAR { mg_fail("a byte list that is no variable") }
+    alloc fixed := mg_fixed_at(l)
+    alloc need := how[0] + how[1]
+    alloc at := mg_reg_of(r)
+    if at < 0 {
+        mg_load(RSI, mg_loc(r, 0))
+        at := RSI
+    }
+    if fixed == none {
+        mg_load(RCX, mg_loc(l, 0))
+        x_load(RDX, RCX, 8)
+        x_alu_ri(ALU_SUB, RDX, need)
+        x_jcc(CC_B, slow)
+        x_alu_rr(ALU_CMP, at, RDX)
+        x_jcc(CC_A, slow)
+        x_load(RDI, RCX, 24)
+    } else {
+        alloc range := mg_range(r)
+        if need > fixed[0] {
+            x_jmp(slow)
+        } elif range == none or range[0] < 0 or range[1] > fixed[0] - need {
+            x_alu_ri(ALU_CMP, at, fixed[0] - need)
+            x_jcc(CC_A, slow)
+        }
+        x_lea(RDI, BSS, fixed[1])
+    }
+    return at
+}
+
+# What is in this entry, a variable or a number, without its tag.
+proc mg_push_payload(e) {
+    if mg_loc(e, 0)[0] == 1 {
+        x_push_m(e[1], e[2])
+    } else {
+        mg_load(RCX, mg_loc(e, 0))
+        x_push(RCX)
+    }
 }
 
 # STORE_INDEX when the container is not a list: the same for a byte
@@ -8460,7 +8595,8 @@ proc mg_release(base, disp) {
 # Store the top entry into a plain slot.
 proc mg_store_slot(base, disp) {
     alloc e := mg_vs[mg_vn - 1]
-    if base == RBP and has_key(mg_sure, disp) and mg_ty(e) != TY_ANY {
+    # A text or none would only be stored here by code that never runs.
+    if base == RBP and has_key(mg_sure, disp) and mg_ty(e) != TY_ANY and e[0] != VK_STR and e[0] != VK_NONE {
         mg_store_payload(disp)
         return false
     }
@@ -9180,6 +9316,30 @@ proc mg_emit_deferred() {
             mg_index_bytes(d)
         } elif kind == "bstore" {
             mg_store_bytes(d)
+        } elif kind == "join" {
+            mg_push_payload(d[3])
+            mg_push_payload(d[4])
+            x_push_i(d[5][0])
+            x_push_i(d[5][1])
+            x_push_i(d[5][2] ? 1 : 0)
+            x_call(rw_need("rt_bytes_join"))
+            mg_note_held(mg_under[0])
+            x_alu_ri(ALU_ADD, RSP, 40)
+            x_jmp(d[6])
+        } elif kind == "split" {
+            alloc how := d[6]
+            for k, store in how[3] {
+                mg_note_line(store)
+                mg_push_payload(d[3])
+                mg_push_payload(d[4])
+                x_push_i(how[0] + k)
+                mg_push_payload(d[5])
+                x_push_i(8 * (how[2] ? how[1] - 1 - k : k))
+                x_call(rw_need("rt_bytes_put"))
+                mg_note_held(mg_under[0])
+                x_alu_ri(ALU_ADD, RSP, 40)
+            }
+            x_jmp(d[7])
         } elif kind == "farith" {
             mg_arith_float_deferred(d)
         } elif kind == "fcmp" {
@@ -9419,6 +9579,10 @@ proc mg_run(lo, hi, depths, jl) {
         } elif op == "SWITCH" {
             mg_switch(arg)
             mg_reach := false
+        } elif op == "JOIN" {
+            mg_join(arg)
+        } elif op == "SPLIT" {
+            mg_split(arg)
         } elif op == "JUMP" {
             mg_land()
             if mg_fast {
@@ -10899,7 +11063,7 @@ proc mg_setup(parsed) {
     for nm, many in kinds.fixed_lists() {
         mg_fixed[mg_globals[nm]] := [many, x_bss(kinds.held("", nm) == kinds.LIST ? 16 * many : many)]
     }
-    mg_code := kinds.shorter(main_end)
+    mg_code := kinds.shorter(main_end, mg_lines)
     return main_end
 }
 
