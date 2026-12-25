@@ -65,6 +65,7 @@ pinned = ["echo"]' ;;
 pinned = ["echo", "paint"]' ;;
     korean) settings <<< 'layout = "kr"' ;;
     chinese) settings <<< 'layout = "cn"' ;;
+    japanese) settings <<< 'layout = "jp"' ;;
     russian)
         settings <<< 'layout = "ru"
 pinned = ["echo"]
