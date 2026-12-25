@@ -2435,6 +2435,19 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
     omg_bytes_done(key, k);
 }
 
+/* A dict from n keys and values that follow each other. It takes the
+ * values over and lets go of the keys. */
+OMG_NOINLINE static Value omg_dict_build(Value *kv, int n) {
+    Value d;
+    d.tag = OMG_DICT;
+    d.v.d = omg_dict_alloc();
+    for (int i = 0; i < n; i++) {
+        omg_dict_set_val(d.v.d, kv[2 * i], kv[2 * i + 1]);
+        omg_dec(kv[2 * i]);
+    }
+    return d;
+}
+
 /* === Classes ===
  *
  * An instance is a dict that holds its fields and, under "__class__", its
