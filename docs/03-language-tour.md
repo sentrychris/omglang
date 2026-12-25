@@ -772,9 +772,12 @@ when there is nothing new, `false` once it is over), `pty_write` (what
 is typed; it returns how much was taken, 0 when the program takes no
 more for now), `pty_resize(p.pty, rows, columns)` and `pty_close`. `TERM`
 is `xterm-256color` unless `env` says otherwise. `pty_spawn(argv)` is the
-short form, and gives only that end. Read until `false` before you wait
-for the program: macOS does not let it end while something it wrote to
-its terminal is still unread.
+short form, and gives only that end.
+
+Two things are different on macOS. A program does not end while something
+it wrote to its terminal is still unread, so read until `false` before
+you wait for it. And of a line that is typed, what is more than 1,024
+bytes is dropped instead of not being taken.
 
 With `user` the program has the rights of that user and of no one else:
 it is in the groups named and in no other, and it cannot go back. The
