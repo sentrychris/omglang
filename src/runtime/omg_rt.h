@@ -8824,6 +8824,34 @@ static int omg_become(const OmgUser *u) {
 #endif
 }
 
+/* Wait until the child has become its program, which closes the pipe rd: 0.
+ * Or until it has written there why it cannot: 1. Ctrl-Z halts a child that
+ * has the terminal but is not the program yet: then nothing would ever
+ * come. It has to go on, and the signal is for the program. */
+static int omg_start_wait(int rd, void *report, size_t size, pid_t child) {
+    int halted = 0, ready;
+    for (;;) {
+        struct pollfd one = {rd, POLLIN, 0};
+        siginfo_t info;
+        ready = poll(&one, 1, 10);
+        if (ready > 0 || (ready < 0 && errno != EINTR)) break;
+        memset(&info, 0, sizeof(info));
+        if (waitid(P_PID, (id_t)child, &info, WNOHANG | WSTOPPED | WNOWAIT) == 0 && info.si_pid == child) {
+            halted = info.si_status;
+            kill(child, SIGCONT);
+        }
+    }
+    ssize_t got;
+    do { got = read(rd, report, size); } while (got < 0 && errno == EINTR);
+    if (got == (ssize_t)size) return 1;
+    if (halted) {
+        siginfo_t info;                 /* that it went on is nobody else's business */
+        waitid(P_PID, (id_t)child, &info, WNOHANG | WCONTINUED);
+        kill(child, halted);
+    }
+    return 0;
+}
+
 static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
                               omg_proc_t *out, int64_t *pid, OmgStartError *err) {
     const char *dir = opt->dir;
@@ -8945,9 +8973,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     if (child < 0) {
         report[0] = e;
     } else {
-        ssize_t got;
-        do { got = read(rd, report, sizeof(report)); } while (got < 0 && errno == EINTR);
-        if (got == (ssize_t)sizeof(report)) {
+        if (omg_start_wait(rd, report, sizeof(report), child)) {
             while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
             if (opt->front) (void)omg_terminal_give(0);     /* nobody has it now */
         } else {
