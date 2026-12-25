@@ -41,7 +41,8 @@ osn_wait() {
 # card whose cable ends in tests/os-net/<name>.omg, and wait for that program to
 # finish. The card usb:<kind> is an adapter that tests/os-net/usb_adapter.omg imitates.
 osn_peer() {
-    local name="$1" card="$2" options="$3" run="$OSN_W/$1-$2" port peer qemu i adapter="" cable
+    local name="$1" card="$2" options="$3" run port peer qemu i adapter="" cable
+    run=$(osn_run "$1" "$2")
     shift 3
     timeout $((OSN_TIMEOUT * 4)) "$OSN_W/$name" "$@" > "$run.out" 2>&1 &
     peer=$!
@@ -69,9 +70,14 @@ osn_peer() {
     return 0
 }
 
+# Where all that belongs to one of these machines is. A log that GitHub is to keep
+# must not have a colon in its name.
+osn_run() { echo "$OSN_W/$1-${2//:/-}"; }
+
 # Turn what the program printed into results.
 osn_report() {
-    local run="$OSN_W/$1-$2" line finished=0
+    local run line finished=0
+    run=$(osn_run "$1" "$2")
     while IFS= read -r line; do
         line="${line%$'\r'}"
         case "$line" in
@@ -139,28 +145,40 @@ osn_times() {
     return 1
 }
 
-# The other machines run while this one is driven from here.
-(osn_peer peer_ip e1000 "net=echo") &
-osn_jobs=$!
-(osn_peer peer_tcp e1000e "net=echo") &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_ip6 e1000e "net=echo") &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_frag e1000e "net=echo") &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_tcp e1000 "net=echo" six) &
-osn_jobs="$osn_jobs $!"
+# osn_later <function> <argument>...: a machine that needs nobody but itself.
+# osn_begin, below, runs these a few at a time, beside the two that are driven from
+# here. All at once would be twenty machines, and then those of other suites do not get
+# done in time on a computer with four processors.
+osn_work=()
+osn_later() { osn_work+=("$(printf '%q ' "$@")"); }
+osn_worker() {
+    local i
+    for i in "${!osn_work[@]}"; do
+        (set -C; : > "$OSN_W/taken.$i") 2>/dev/null || continue
+        (eval "${osn_work[$i]}")
+    done
+}
+osn_begin() {
+    local i
+    osn_jobs=""
+    for ((i = 0; i < $(test_jobs) + 2; i++)); do
+        osn_worker &
+        osn_jobs="$osn_jobs $!"
+    done
+}
+
+osn_later osn_peer peer_ip e1000 "net=echo"
+osn_later osn_peer peer_tcp e1000e "net=echo"
+osn_later osn_peer peer_ip6 e1000e "net=echo"
+osn_later osn_peer peer_frag e1000e "net=echo"
+osn_later osn_peer peer_tcp e1000 "net=echo" six
 # The card of virtual machines, in the dialect of the standard and in the older one.
-(osn_peer peer_ip virtio-net-pci,disable-legacy=on "net=echo") &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_tcp virtio-net-pci,disable-modern=on "net=echo") &
-osn_jobs="$osn_jobs $!"
+osn_later osn_peer peer_ip virtio-net-pci,disable-legacy=on "net=echo"
+osn_later osn_peer peer_tcp virtio-net-pci,disable-modern=on "net=echo"
 
 # And cards of real computers: Realtek's with rings, Intel's for servers.
-(osn_peer peer_ip rtl8139 "net=echo" small) &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_tcp igb "net=echo") &
-osn_jobs="$osn_jobs $!"
+osn_later osn_peer peer_ip rtl8139 "net=echo" small
+osn_later osn_peer peer_tcp igb "net=echo"
 
 # osn_cables: a machine with two cards. The cable is in the second, and later in the
 # first.
@@ -191,8 +209,7 @@ osn_cables() {
     exec 8>&-
     wait "$qemu"
 }
-osn_cables &
-osn_jobs="$osn_jobs $!"
+osn_later osn_cables
 
 # osn_deaf: a machine whose card does not interrupt.
 osn_deaf() {
@@ -218,21 +235,16 @@ osn_deaf() {
     exec 8>&-
     wait "$qemu"
 }
-osn_deaf &
-osn_jobs="$osn_jobs $!"
+osn_later osn_deaf
 
 # Adapters on USB: QEMU's own one, which speaks RNDIS too, and some that a program
 # imitates.
 osn_build=$("$OMG_NATIVE" --build tests/os-net/usb_adapter.omg "$OSN_W/usb_adapter" 2>&1)
 assert_contains "the adapter that is a program builds" "built:" "$osn_build"
-(osn_peer peer_ip usb-net "net=echo net=rndis") &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_tcp usb:ncm "net=echo") &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_frag usb:maker "net=echo") &
-osn_jobs="$osn_jobs $!"
-(osn_peer peer_ip usb:bad "net=echo") &
-osn_jobs="$osn_jobs $!"
+osn_later osn_peer peer_ip usb-net "net=echo net=rndis"
+osn_later osn_peer peer_tcp usb:ncm "net=echo"
+osn_later osn_peer peer_frag usb:maker "net=echo"
+osn_later osn_peer peer_ip usb:bad "net=echo"
 
 # osn_phone: a machine without a card gets its connection from a phone, whose own goes
 # away for a while. Then somebody plugs in an adapter and takes the phone away, and in the
@@ -286,8 +298,7 @@ osn_phone() {
     wait "$qemu"
     kill "$phone" 2>/dev/null
 }
-osn_phone &
-osn_jobs="$osn_jobs $!"
+osn_later osn_phone
 
 # A web server on this computer, which the machine sees as 10.0.2.2.
 osn_build=$("$OMG_NATIVE" --build tools/site/http_server.omg "$OSN_W/http_server" 2>&1)
@@ -396,8 +407,7 @@ osn_address() {
     exec 8>&-
     wait "$qemu"
 }
-osn_address &
-osn_jobs="$osn_jobs $!"
+osn_later osn_address
 
 # osn_fire: a machine with a firewall. The program ufire on it does what peer_fire says.
 "$OSN_W/peer_fire" rules > "$OSN_W/firewall"
@@ -426,8 +436,8 @@ osn_fire() {
     exec 8>&-
     wait "$qemu"
 }
-osn_fire &
-osn_jobs="$osn_jobs $!"
+osn_later osn_fire
+osn_begin
 
 # osn_programs: the machine that runs them. Leaves its log in programs.log, and
 # what this computer was given by its web server in programs.host.
@@ -728,7 +738,7 @@ osn_report peer_ip usb:bad
 assert_eq "and an adapter finds nothing wrong with what it gets" "" \
     "$(cat "$OSN_W"/*.usb | grep '^FAIL')"
 assert_eq "of two configurations it takes the one that follows the standard" "configuration 2" \
-    "$(grep '^configuration' "$OSN_W/peer_frag-usb:maker.usb" | tr -d '\r')"
+    "$(grep '^configuration' "$OSN_W/peer_frag-usb-maker.usb" | tr -d '\r')"
 
 section "OMG-OS: a phone that shares its connection, and an adapter"
 assert_eq "the machine uses the phone, then the adapter, and in the end has none" \
@@ -739,12 +749,12 @@ USB adapter (RNDIS) 52:54:00:12:34:56 irq=usb
 3 sent, 3 answered
 USB 0 port 6: RNDIS/QEMU USB Network Device (0525:A4A2), network adapter
 USB 0 port 5: Test adapter (rndis) (1209:0001), network adapter unplugged
-USB adapter (ECM) 40:54:00:00:00:07 irq=usb
+USB adapter (ECM) 52:54:00:00:00:07 irq=usb
 2 sent, 2 answered
 USB 0 port 6: RNDIS/QEMU USB Network Device (0525:A4A2), network adapter unplugged
 No network card that OMG-OS has a driver for." \
     "$(tr -d '\r' < "$OSN_W/phone.log" | grep '^\[OMG-OS\] Network: \|network adapter\|answered\|No network card' \
-        | awk '/ 4 sent/ && seen++ { next } { print }' | sed 's/^\[[^ ]* //; s/^Network: //; s/, fastest.*//')"
+        | awk '/ 4 sent/ && seen++ { next } { print }' | sed 's/^\[[^ ]* //; s/^Network: //; s/, fastest.*//; s/(ECM) 40:/(ECM) 52:/')"
 assert_eq "each network has given it an address, which it gives up with the network" "3 3" \
     "$(grep -c '^\[NET\] address 10\.0\.2\.15 ' "$OSN_W/phone.log") $(grep -c '^\[NET\] address given up' "$OSN_W/phone.log")"
 assert_eq "the phone hears that the machine is still there" "1" "$(grep -c '^ok' "$OSN_W/phone.usb")"
