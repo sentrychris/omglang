@@ -1,0 +1,1085 @@
+;;;omg
+
+# tools/draw/path.omg
+#
+# Paths: lines and curves that enclose something or are drawn along with
+# a pen. From what SVG writes ("M10 10 h20 a5 5 0 0 1 5 5 z") to how much
+# of every pixel is covered, inside the path (fill) or along it (stroke).
+#
+#     import "path.omg" as path
+#     alloc p := path.start(0.1)
+#     path.parse(p, "M2 2 L30 8 Q40 30 6 20 Z")
+#     alloc map := path.cover(p.subs, path.SAME, 48, 48, false)
+#     alloc pen := path.stroke(p.subs, path.pen(3), 0.1)
+#     alloc line := path.cover(pen, path.SAME, 48, 48, false)
+#
+# Curves become straight pieces at once, so short that nobody sees the
+# difference: `tol` is how far off they may be, in the path's own units.
+# A path that is drawn eight times as large needs an eighth of it.
+#
+# A path is {subs, tol, ...}, and .subs what this file works with: a list
+# of [points, closed], where points is a flat list x, y, x, y ... The ends
+# of the pieces it was made of are in .knots, for arrows and the like.
+#
+# A matrix [a, b, c, d, e, f] takes (x, y) to (a x + c y + e, b x + d y + f).
+#
+# What cover() returns is a coverage map as in shape.omg, [w, h, left,
+# top, coverage], cut off at the edges of the picture.
+
+import "std/math" as maths
+
+alloc PI := 3.141592653589793
+alloc SAME := [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+# --- matrices -----------------------------------------------------------------------
+
+# First n, then m.
+proc times(m, n) {
+    return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]
+}
+
+# The way back, or false when m makes everything flat.
+proc back(m) {
+    alloc det := m[0] * m[3] - m[1] * m[2]
+    if abs(det) < 0.000000000001 {
+        return false
+    }
+    return [m[3] / det, 0 - m[1] / det, 0 - m[2] / det, m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det]
+}
+
+# How many times as large m makes things, more or less.
+proc scale_of(m) {
+    return sqrt(abs(m[0] * m[3] - m[1] * m[2]))
+}
+
+# Is this a matrix whose results are numbers to work with?
+proc sane(m) {
+    for v in m {
+        if v > 1000000000000.0 or v < -1000000000000.0 {
+            return false
+        }
+    }
+    return true
+}
+
+# --- building a path -------------------------------------------------------------------
+
+proc start(tol) {
+    return {subs: [], pts: [], knots: [], x: 0.0, y: 0.0, x0: 0.0, y0: 0.0, tol: tol * 1.0, ways: false, count: 0}
+}
+
+proc move_to(p, x, y) {
+    p.pts := [x, y]
+    p.x := x
+    p.y := y
+    p.x0 := x
+    p.y0 := y
+    append(p.subs, [p.pts, false])
+    return true
+}
+
+# After "close" the next line begins where the last piece began.
+proc begin_again(p) {
+    if length(p.pts) == 0 {
+        move_to(p, p.x, p.y)
+    }
+    return p.pts
+}
+
+proc line_to(p, x, y) {
+    alloc pts := begin_again(p)
+    append(pts, x)
+    append(pts, y)
+    p.x := x
+    p.y := y
+    return true
+}
+
+proc close(p) {
+    if length(p.pts) > 0 {
+        p.subs[length(p.subs) - 1][1] := true
+    }
+    p.pts := []
+    p.x := p.x0
+    p.y := p.y0
+    return true
+}
+
+# How many straight pieces a curve needs whose second differences are
+# (ax, ay) and (bx, by) at most, by Wang's formula. `k` is n (n - 1) / 8
+# for a curve of degree n.
+proc pieces(p, ax, ay, bx, by, k) {
+    alloc a := ax * ax + ay * ay
+    alloc b := bx * bx + by * by
+    alloc n := ceil(sqrt(k * sqrt(a > b ? a : b) / p.tol))
+    # and there is an end to it, however long the path is
+    n := n < 1 or p.count > 300000 ? 1 : (n > 300 ? 300 : n)
+    p.count += n
+    return n
+}
+
+# The first of three directions that is one.
+proc first_way(ax, ay, bx, by, cx, cy) {
+    if abs(ax) > 0.000001 or abs(ay) > 0.000001 {
+        return [ax, ay]
+    }
+    return abs(bx) > 0.000001 or abs(by) > 0.000001 ? [bx, by] : [cx, cy]
+}
+
+proc curve_to(p, x1, y1, x2, y2, x3, y3) {
+    alloc pts := begin_again(p)
+    alloc x0 := p.x
+    alloc y0 := p.y
+    alloc n := pieces(p, x0 - 2 * x1 + x2, y0 - 2 * y1 + y2, x1 - 2 * x2 + x3, y1 - 2 * y2 + y3, 0.75)
+    for i in 1..n {
+        alloc t := i / n
+        alloc s := 1.0 - t
+        alloc a := s * s * s
+        alloc b := 3.0 * s * s * t
+        alloc c := 3.0 * s * t * t
+        alloc d := t * t * t
+        append(pts, a * x0 + b * x1 + c * x2 + d * x3)
+        append(pts, a * y0 + b * y1 + c * y2 + d * y3)
+    }
+    append(pts, x3)
+    append(pts, y3)
+    p.ways := first_way(x1 - x0, y1 - y0, x2 - x0, y2 - y0, x3 - x0, y3 - y0) + first_way(x3 - x2, y3 - y2, x3 - x1, y3 - y1, x3 - x0, y3 - y0)
+    p.x := x3
+    p.y := y3
+    return true
+}
+
+proc quad_to(p, x1, y1, x2, y2) {
+    alloc pts := begin_again(p)
+    alloc x0 := p.x
+    alloc y0 := p.y
+    alloc n := pieces(p, x0 - 2 * x1 + x2, y0 - 2 * y1 + y2, 0, 0, 0.25)
+    for i in 1..n {
+        alloc t := i / n
+        alloc s := 1.0 - t
+        append(pts, s * s * x0 + 2.0 * s * t * x1 + t * t * x2)
+        append(pts, s * s * y0 + 2.0 * s * t * y1 + t * t * y2)
+    }
+    append(pts, x2)
+    append(pts, y2)
+    p.ways := first_way(x1 - x0, y1 - y0, x2 - x0, y2 - y0, 0, 0) + first_way(x2 - x1, y2 - y1, x2 - x0, y2 - y0, 0, 0)
+    p.x := x2
+    p.y := y2
+    return true
+}
+
+# The angle that one piece of a circle of radius r may span.
+proc step_of(r, tol) {
+    if r <= tol {
+        return PI / 2
+    }
+    alloc a := 2.0 * maths.acos(1.0 - tol / r)
+    return a > PI / 4 ? PI / 4 : (a < 0.01 ? 0.01 : a)
+}
+
+# Along an ellipse around (cx, cy), turned by the angle whose cosine and
+# sine are c and s, from the angle `from` on, `sweep` further.
+proc round_to(p, cx, cy, rx, ry, c, s, from, sweep) {
+    alloc n := ceil(abs(sweep) / step_of(rx > ry ? rx : ry, p.tol))
+    if n < 1 {
+        n := 1
+    }
+    for i in 1..n + 1 {
+        alloc a := from + sweep * i / n
+        alloc ex := rx * cos(a)
+        alloc ey := ry * sin(a)
+        line_to(p, cx + c * ex - s * ey, cy + s * ex + c * ey)
+    }
+    return true
+}
+
+# SVG's arc: from where the pen is to (x, y) along an ellipse, of which
+# the two flags choose one way out of four.
+proc arc_to(p, rx, ry, turn, large, sweep, x, y) {
+    rx := abs(rx)
+    ry := abs(ry)
+    alloc x0 := p.x
+    alloc y0 := p.y
+    if x0 == x and y0 == y {
+        return true
+    }
+    if rx < 0.000001 or ry < 0.000001 {
+        return line_to(p, x, y)
+    }
+    alloc c := cos(turn * PI / 180)
+    alloc s := sin(turn * PI / 180)
+    alloc hx := (x0 - x) / 2.0
+    alloc hy := (y0 - y) / 2.0
+    alloc ax := (c * hx + s * hy) / rx
+    alloc ay := (c * hy - s * hx) / ry
+    alloc far := ax * ax + ay * ay
+    alloc k := 0.0
+    if far > 1 {
+        # too small to reach: as large as it takes
+        rx := rx * sqrt(far)
+        ry := ry * sqrt(far)
+        ax := ax / sqrt(far)
+        ay := ay / sqrt(far)
+    } elif far > 0 {
+        k := sqrt((1.0 - far) / far)
+        if large == sweep {
+            k := 0 - k
+        }
+    }
+    alloc mx := k * ay
+    alloc my := 0 - k * ax
+    alloc from := maths.atan2(ay - my, ax - mx)
+    alloc to := maths.atan2(0 - ay - my, 0 - ax - mx)
+    alloc by := to - from
+    if sweep and by < 0 {
+        by += 2 * PI
+    } elif not sweep and by > 0 {
+        by -= 2 * PI
+    }
+    alloc cx := (x0 + x) / 2.0 + c * mx * rx - s * my * ry
+    alloc cy := (y0 + y) / 2.0 + s * mx * rx + c * my * ry
+    round_to(p, cx, cy, rx, ry, c, s, from, by)
+    proc along(a) {
+        alloc ex := (by < 0 ? rx : 0 - rx) * sin(a)
+        alloc ey := (by < 0 ? 0 - ry : ry) * cos(a)
+        return [c * ex - s * ey, s * ex + c * ey]
+    }
+    p.ways := along(from) + along(from + by)
+    # exactly there, whatever the sines say
+    alloc n := length(p.pts)
+    p.pts[n - 2] := x
+    p.pts[n - 1] := y
+    p.x := x
+    p.y := y
+    return true
+}
+
+# A whole ellipse, beginning at its right, as SVG has it.
+proc ellipse(p, cx, cy, rx, ry) {
+    move_to(p, cx + rx, cy)
+    round_to(p, cx, cy, rx, ry, 1.0, 0.0, 0.0, 2 * PI)
+    list_truncate(p.pts, length(p.pts) - 2)
+    return close(p)
+}
+
+proc rect(p, x, y, w, h, rx, ry) {
+    if rx <= 0 or ry <= 0 {
+        move_to(p, x, y)
+        line_to(p, x + w, y)
+        line_to(p, x + w, y + h)
+        line_to(p, x, y + h)
+        return close(p)
+    }
+    move_to(p, x + rx, y)
+    line_to(p, x + w - rx, y)
+    round_to(p, x + w - rx, y + ry, rx, ry, 1.0, 0.0, 0 - PI / 2, PI / 2)
+    line_to(p, x + w, y + h - ry)
+    round_to(p, x + w - rx, y + h - ry, rx, ry, 1.0, 0.0, 0.0, PI / 2)
+    line_to(p, x + rx, y + h)
+    round_to(p, x + rx, y + h - ry, rx, ry, 1.0, 0.0, PI / 2, PI / 2)
+    line_to(p, x, y + ry)
+    round_to(p, x + rx, y + ry, rx, ry, 1.0, 0.0, PI, PI / 2)
+    return close(p)
+}
+
+# --- reading ----------------------------------------------------------------------------
+
+# The number at b[i], with what may stand in front of it: [number, where
+# it ends], or false.
+proc number_at(b, i) {
+    alloc n := length(b)
+    loop i < n and (b[i] <= 32 or b[i] == 44) {
+        i += 1
+    }
+    alloc minus := false
+    if i < n and (b[i] == 45 or b[i] == 43) {
+        minus := b[i] == 45
+        i += 1
+    }
+    alloc v := 0.0
+    alloc some := false
+    loop i < n and b[i] >= 48 and b[i] <= 57 {
+        v := v * 10.0 + (b[i] - 48)
+        some := true
+        i += 1
+    }
+    if i < n and b[i] == 46 {
+        i += 1
+        alloc unit := 1.0
+        alloc part := 0.0
+        loop i < n and b[i] >= 48 and b[i] <= 57 {
+            if unit < 1000000000000000.0 {
+                part := part * 10.0 + (b[i] - 48)
+                unit := unit * 10.0
+            }
+            some := true
+            i += 1
+        }
+        v += part / unit
+    }
+    if not some {
+        return false
+    }
+    # an "e" may begin a unit too: "2em"
+    if i + 1 < n and (b[i] == 101 or b[i] == 69) {
+        alloc k := i + 1
+        alloc down := b[k] == 45
+        if down or b[k] == 43 {
+            k += 1
+        }
+        if k < n and b[k] >= 48 and b[k] <= 57 {
+            alloc e := 0
+            loop k < n and b[k] >= 48 and b[k] <= 57 {
+                if e < 400 {
+                    e := e * 10 + b[k] - 48
+                }
+                k += 1
+            }
+            i := k
+            loop e > 0 and v != 0 and v < 1e30 {
+                v := down ? v / 10.0 : v * 10.0
+                e -= 1
+            }
+        }
+    }
+    if v > MOST {
+        v := MOST
+    }
+    return [minus ? 0 - v : v, i]
+}
+
+# No picture needs a number larger than this. Without an end to them,
+# what is made of them would not fit into an Int.
+alloc MOST := 10000000.0
+
+# How many numbers each letter of a path takes.
+alloc TAKES := {m: 2, l: 2, h: 1, v: 1, c: 6, s: 4, q: 4, t: 2, a: 7, z: 0}
+
+# Add what `text` says, as in the "d" of SVG's <path>. At the first
+# mistake it stops, and what was there before it counts.
+proc parse(p, text) {
+    alloc b := string_bytes(text)
+    alloc n := length(b)
+    alloc i := 0
+    alloc cmd := ""
+    alloc small := false
+    alloc before := ""               # the command before, for the smooth curves
+    alloc kx := 0.0                  # the point that has pulled last
+    alloc ky := 0.0
+    alloc v := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    loop true {
+        loop i < n and (b[i] <= 32 or b[i] == 44) {
+            i += 1
+        }
+        if i >= n {
+            return true
+        }
+        alloc c := b[i]
+        if c >= 65 and c <= 90 or c >= 97 and c <= 122 {
+            small := c >= 97
+            cmd := chr(small ? c : c + 32)
+            i += 1
+            if not has_key(TAKES, cmd) or before == "" and cmd != "m" {
+                return false
+            }
+            if cmd == "z" {
+                if length(p.pts) > 0 {
+                    append(p.knots, [length(p.subs) - 1, -1, false, false])
+                }
+                close(p)
+                before := "z"
+                continue
+            }
+        } elif cmd == "" or cmd == "z" {
+            return false
+        }
+        alloc want := TAKES[cmd]
+        for k in 0..want {
+            if cmd == "a" and (k == 3 or k == 4) {
+                # a flag is one digit, and nothing need follow it
+                loop i < n and (b[i] <= 32 or b[i] == 44) {
+                    i += 1
+                }
+                if i >= n or b[i] != 48 and b[i] != 49 {
+                    return false
+                }
+                v[k] := b[i] - 48
+                i += 1
+                continue
+            }
+            alloc got := number_at(b, i)
+            if got == false {
+                return false
+            }
+            v[k] := got[0]
+            i := got[1]
+        }
+        alloc ox := small ? p.x : 0.0
+        alloc oy := small ? p.y : 0.0
+        if cmd == "m" {
+            move_to(p, ox + v[0], oy + v[1])
+            knot(p)
+            before := "m"
+            cmd := "l"               # more numbers are lines
+            continue
+        }
+        if cmd == "l" {
+            line_to(p, ox + v[0], oy + v[1])
+        } elif cmd == "h" {
+            line_to(p, ox + v[0], p.y)
+        } elif cmd == "v" {
+            line_to(p, p.x, oy + v[0])
+        } elif cmd == "c" {
+            kx := ox + v[2]
+            ky := oy + v[3]
+            curve_to(p, ox + v[0], oy + v[1], kx, ky, ox + v[4], oy + v[5])
+        } elif cmd == "s" {
+            alloc sx := p.x
+            alloc sy := p.y
+            if before == "c" or before == "s" {
+                sx := 2 * p.x - kx
+                sy := 2 * p.y - ky
+            }
+            kx := ox + v[0]
+            ky := oy + v[1]
+            curve_to(p, sx, sy, kx, ky, ox + v[2], oy + v[3])
+        } elif cmd == "q" {
+            kx := ox + v[0]
+            ky := oy + v[1]
+            quad_to(p, kx, ky, ox + v[2], oy + v[3])
+        } elif cmd == "t" {
+            if before == "q" or before == "t" {
+                kx := 2 * p.x - kx
+                ky := 2 * p.y - ky
+            } else {
+                kx := p.x
+                ky := p.y
+            }
+            quad_to(p, kx, ky, ox + v[0], oy + v[1])
+        } else {
+            arc_to(p, v[0], v[1], v[2], v[3] == 1, v[4] == 1, ox + v[5], oy + v[6])
+        }
+        before := cmd
+        knot(p)
+    }
+}
+
+# Remember where the pen is as the end of a piece. A curve knows better
+# than its last straight piece which way it went.
+proc knot(p) {
+    alloc sub := length(p.subs) - 1
+    alloc n := length(p.knots)
+    alloc w := p.ways
+    if w != false and n > 0 and p.knots[n - 1][0] == sub and p.knots[n - 1][1] >= 0 {
+        p.knots[n - 1][3] := w[:2]
+    }
+    append(p.knots, [sub, length(p.pts) // 2 - 1, w == false ? false : w[2:], false])
+    p.ways := false
+    return true
+}
+
+# The place of a knot and which way the path comes to it and leaves it:
+# [x, y, ax, ay, bx, by]. A direction that there is not is 0, 0.
+proc at_knot(p, k) {
+    alloc sub := p.subs[k[0]]
+    alloc pts := sub[0]
+    alloc n := length(pts) // 2
+    alloc i := k[1] < 0 ? 0 : k[1]
+    alloc x := pts[i * 2]
+    alloc y := pts[i * 2 + 1]
+    alloc ways := []
+    for step in [-1, 1] {
+        alloc known := k[step < 0 ? 2 : 3]
+        if known != false {
+            append(ways, known[0])
+            append(ways, known[1])
+            continue
+        }
+        alloc j := i + step
+        alloc dx := 0.0
+        alloc dy := 0.0
+        for turn in 0..n {
+            if j < 0 or j >= n {
+                if not sub[1] {
+                    break
+                }
+                j := j < 0 ? n - 1 : 0
+            }
+            dx := (pts[j * 2] - x) * step
+            dy := (pts[j * 2 + 1] - y) * step
+            if abs(dx) > 0.000001 or abs(dy) > 0.000001 {
+                break
+            }
+            j += step
+        }
+        append(ways, dx)
+        append(ways, dy)
+    }
+    return [x, y] + ways
+}
+
+# --- a pen ---------------------------------------------------------------------------------
+
+# How a line is drawn. The caps are "butt", "round" and "square", the
+# joins "miter", "round" and "bevel". `dash` is a list of lengths, on,
+# off, on ...; empty for a line without gaps.
+proc pen(width) {
+    return {width: width, cap: "butt", join: "miter", limit: 4.0, dash: [], offset: 0.0}
+}
+
+# The outlines of what the pen draws along `subs`, to be covered with
+# even_odd false.
+proc stroke(subs, pen, tol) {
+    alloc half := pen.width / 2.0
+    alloc out := []
+    if half <= 0 {
+        return out
+    }
+    for sub in dashed(subs, pen) {
+        alloc pts := without_doubles(sub[0], sub[1])
+        alloc n := length(pts) // 2
+        if n == 1 {
+            # a point: only a cap shows
+            alloc x := pts[0]
+            alloc y := pts[1]
+            if pen.cap == "round" {
+                alloc dot := start(tol)
+                ellipse(dot, x, y, half, half)
+                append(out, dot.subs[0])
+            } elif pen.cap == "square" {
+                append(out, [[x - half, y - half, x + half, y - half, x + half, y + half, x - half, y + half], true])
+            }
+            continue
+        }
+        if sub[1] and n > 2 {
+            append(out, [side(pts, true, half, pen, tol, false), true])
+            append(out, [side(turned(pts), true, half, pen, tol, false), true])
+        } else {
+            alloc line := side(pts, false, half, pen, tol, true)
+            for v in side(turned(pts), false, half, pen, tol, true) {
+                append(line, v)
+            }
+            append(out, [line, true])
+        }
+    }
+    return out
+}
+
+proc turned(pts) {
+    alloc out := []
+    alloc i := length(pts) - 2
+    loop i >= 0 {
+        append(out, pts[i])
+        append(out, pts[i + 1])
+        i -= 2
+    }
+    return out
+}
+
+# The points but those that are where the one before them is.
+proc without_doubles(pts, closed) {
+    alloc out := [pts[0], pts[1]]
+    alloc i := 2
+    loop i < length(pts) {
+        alloc k := length(out)
+        if abs(pts[i] - out[k - 2]) > 0.000001 or abs(pts[i + 1] - out[k - 1]) > 0.000001 {
+            append(out, pts[i])
+            append(out, pts[i + 1])
+        }
+        i += 2
+    }
+    alloc n := length(out)
+    if closed and n > 2 and abs(out[0] - out[n - 2]) < 0.000001 and abs(out[1] - out[n - 1]) < 0.000001 {
+        list_truncate(out, n - 2)
+    }
+    return out
+}
+
+# The line that runs along `pts` at the distance `half` on one side, with
+# the joins, and with the cap at the end of a line that is not closed.
+proc side(pts, closed, half, pen, tol, cap) {
+    alloc out := []
+    alloc n := length(pts) // 2
+    alloc last := closed ? n : n - 1
+    # the direction and the length of the first piece, and of the one
+    # before it
+    alloc dx := 0.0
+    alloc dy := 0.0
+    alloc long := 0.0
+    if closed {
+        dx := pts[0] - pts[n * 2 - 2]
+        dy := pts[1] - pts[n * 2 - 1]
+        long := sqrt(dx * dx + dy * dy)
+        dx := dx / long
+        dy := dy / long
+    }
+    for i in 0..last {
+        alloc x := pts[i * 2]
+        alloc y := pts[i * 2 + 1]
+        alloc j := i + 1 == n ? 0 : i + 1
+        alloc ex := pts[j * 2] - x
+        alloc ey := pts[j * 2 + 1] - y
+        alloc far := sqrt(ex * ex + ey * ey)
+        ex := ex / far
+        ey := ey / far
+        if i == 0 and not closed {
+            append(out, x + ey * half)
+            append(out, y - ex * half)
+        } else {
+            join(out, x, y, dx, dy, long, ex, ey, far, half, pen, tol)
+        }
+        dx := ex
+        dy := ey
+        long := far
+    }
+    if cap {
+        alloc x1 := pts[n * 2 - 2]
+        alloc y1 := pts[n * 2 - 1]
+        if pen.cap == "square" {
+            x1 += dx * half
+            y1 += dy * half
+        }
+        append(out, x1 + dy * half)
+        append(out, y1 - dx * half)
+        if pen.cap == "square" {
+            append(out, x1 - dy * half)
+            append(out, y1 + dx * half)
+        } elif pen.cap == "round" {
+            bow(out, x1, y1, dy, 0 - dx, PI, half, tol)
+        }
+    }
+    return out
+}
+
+# Points on the circle around (x, y), from the direction (nx, ny) on, by
+# the angle `sweep`, without the first and the last.
+proc bow(out, x, y, nx, ny, sweep, half, tol) {
+    alloc n := ceil(abs(sweep) / step_of(half, tol))
+    for i in 1..n {
+        alloc a := sweep * i / n
+        alloc c := cos(a) * half
+        alloc s := sin(a) * half
+        append(out, x + nx * c - ny * s)
+        append(out, y + ny * c + nx * s)
+    }
+    return true
+}
+
+# The corner at (x, y) between a piece in direction (dx, dy) and one in
+# direction (ex, ey), on the side where (dy, -dx) points.
+proc join(out, x, y, dx, dy, long, ex, ey, far, half, pen, tol) {
+    alloc cross := dx * ey - dy * ex
+    alloc dot := dx * ex + dy * ey
+    alloc nx := x + dy * half
+    alloc ny := y - dx * half
+    alloc mx := x + ey * half
+    alloc my := y - ex * half
+    if abs(cross) < 0.0001 and dot > 0 {
+        append(out, mx)
+        append(out, my)
+        return true
+    }
+    # half of the angle's tangent: how much longer or shorter this side is
+    alloc t := dot > -0.999999 ? cross / (1.0 + dot) : (cross < 0 ? -1000000.0 : 1000000.0)
+    if cross < 0 {
+        # the inside of the corner
+        alloc less := 0 - t * half
+        if less < long and less < far {
+            append(out, nx - dx * less)
+            append(out, ny - dy * less)
+            return true
+        }
+        append(out, nx)
+        append(out, ny)
+        append(out, x)
+        append(out, y)
+        append(out, mx)
+        append(out, my)
+        return true
+    }
+    alloc smooth := dot > 0.97       # a piece of a curve, more likely than not
+    if smooth or pen.join == "miter" and sqrt(1.0 + t * t) <= pen.limit {
+        append(out, nx + dx * t * half)
+        append(out, ny + dy * t * half)
+        return true
+    }
+    append(out, nx)
+    append(out, ny)
+    if pen.join == "round" {
+        bow(out, x, y, dy, 0 - dx, maths.atan2(cross, dot), half, tol)
+    }
+    append(out, mx)
+    append(out, my)
+    return true
+}
+
+# The pieces of a line with gaps.
+proc dashed(subs, pen) {
+    alloc dash := pen.dash
+    alloc round := 0.0
+    for d in dash {
+        if d < 0 {
+            return subs
+        }
+        round += d
+    }
+    if round < 0.000001 {
+        return subs
+    }
+    if length(dash) % 2 == 1 {
+        dash := dash + dash
+        round := round * 2
+    }
+    alloc out := []
+    alloc count := 0
+    for sub in subs {
+        alloc pts := sub[0]
+        alloc closed := sub[1]
+        alloc n := length(pts) // 2
+        # where in the pattern the line begins
+        alloc at := pen.offset - floor(pen.offset / round) * round
+        alloc k := 0
+        loop at >= dash[k] {
+            at -= dash[k]
+            k := (k + 1) % length(dash)
+        }
+        alloc left := dash[k] - at
+        alloc on := k % 2 == 0
+        alloc piece := on ? [pts[0], pts[1]] : []
+        alloc first := on and closed ? piece : false
+        alloc many := closed ? n : n - 1
+        for i in 0..many {
+            alloc x := pts[i * 2]
+            alloc y := pts[i * 2 + 1]
+            alloc j := i + 1 == n ? 0 : i + 1
+            alloc ex := pts[j * 2] - x
+            alloc ey := pts[j * 2 + 1] - y
+            alloc far := sqrt(ex * ex + ey * ey)
+            alloc gone := 0.0
+            loop far - gone > left and count < 20000 {
+                gone += left
+                alloc px := x + ex * gone / far
+                alloc py := y + ey * gone / far
+                if on {
+                    append(piece, px)
+                    append(piece, py)
+                    append(out, [piece, false])
+                    count += 1
+                    piece := []
+                } else {
+                    piece := [px, py]
+                }
+                on := not on
+                k := (k + 1) % length(dash)
+                left := dash[k]
+            }
+            left -= far - gone
+            if on {
+                append(piece, pts[j * 2])
+                append(piece, pts[j * 2 + 1])
+            }
+        }
+        if on and length(piece) > 0 {
+            if first != false and length(out) > 0 and count > 0 and out[length(out) - 1][0] != first and length(first) > 2 {
+                # the last piece goes on into the first one
+                for v in first[2:] {
+                    append(piece, v)
+                }
+                list_truncate(first, 0)
+            }
+            append(out, [piece, false])
+        }
+    }
+    alloc some := []
+    for s in out {
+        if length(s[0]) > 0 {
+            append(some, s)
+        }
+    }
+    return some
+}
+
+# --- from lines to pixels --------------------------------------------------------------------
+#
+# The method is the one of shape.omg: each piece of the outline says how
+# much of a pixel lies to its right, and a sum along the row gives how
+# often the outline goes around each pixel.
+
+# The box around `subs` after the matrix m: [x0, y0, x1, y1], or false.
+proc box(subs, m) {
+    alloc x0 := 1e30
+    alloc y0 := 1e30
+    alloc x1 := -1e30
+    alloc y1 := -1e30
+    for sub in subs {
+        alloc pts := sub[0]
+        alloc i := 0
+        alloc n := length(pts)
+        loop i < n {
+            alloc x := m[0] * pts[i] + m[2] * pts[i + 1] + m[4]
+            alloc y := m[1] * pts[i] + m[3] * pts[i + 1] + m[5]
+            if x < x0 { x0 := x }
+            if x > x1 { x1 := x }
+            if y < y0 { y0 := y }
+            if y > y1 { y1 := y }
+            i += 2
+        }
+    }
+    # not a number, or nothing there
+    if not (x0 <= x1 and y0 <= y1) {
+        return false
+    }
+    return [x0, y0, x1, y1]
+}
+
+# How long the outline `subs` is, or with `at` the point [x, y] so far
+# along it.
+proc along(subs, at) {
+    alloc gone := 0.0
+    alloc last := [0.0, 0.0]
+    for sub in subs {
+        alloc pts := sub[0]
+        alloc n := length(pts) // 2
+        for i in 0..(sub[1] ? n : n - 1) {
+            alloc j := (i + 1) % n
+            alloc dx := pts[j * 2] - pts[i * 2]
+            alloc dy := pts[j * 2 + 1] - pts[i * 2 + 1]
+            alloc far := sqrt(dx * dx + dy * dy)
+            if at != false {
+                if gone + far >= at and far > 0 {
+                    alloc t := at <= gone ? 0.0 : (at - gone) / far
+                    return [pts[i * 2] + dx * t, pts[i * 2 + 1] + dy * t]
+                }
+                last := [pts[j * 2] * 1.0, pts[j * 2 + 1] * 1.0]
+            }
+            gone += far
+        }
+    }
+    return at == false ? gone : last
+}
+
+# How much of each pixel of a picture w x h lies inside `subs`, after the
+# matrix m; false when none does. With even_odd, what the outline goes
+# around twice is outside again.
+#
+# The sums cannot tell half a pixel covered twice from a whole one. Where
+# an outline lies over itself, the same is done with pixels a quarter as
+# large, unless there are too many.
+proc cover(subs, m, w, h, even_odd) {
+    alloc got := cover_once(subs, m, w, h, even_odd, true)
+    return got != true ? got : quarter(cover_once(subs, times([4.0, 0.0, 0.0, 4.0, 0.0, 0.0], m), w * 4, h * 4, even_odd, false))
+}
+
+proc quarter(big) {
+    if big == false {
+        return false
+    }
+    alloc left := big[2] >> 2
+    alloc top := big[3] >> 2
+    alloc w := (big[2] + big[0] + 3 >> 2) - left
+    alloc h := (big[3] + big[1] + 3 >> 2) - top
+    alloc sums := list_repeat(0, w * h)
+    alloc src := big[4]
+    alloc i := 0
+    for y in 0..big[1] {
+        alloc row := ((big[3] + y >> 2) - top) * w - left
+        for x in big[2]..big[2] + big[0] {
+            sums[row + (x >> 2)] += src[i]
+            i += 1
+        }
+    }
+    alloc out := bytes_repeat(0, w * h)
+    for k, sum in sums {
+        out[k] := sum + 8 >> 4
+    }
+    return [w, h, left, top, out]
+}
+
+# cover() without that. With `ask` it gives true when it would be better
+# to look closer.
+proc cover_once(subs, m, w, h, even_odd, ask) {
+    alloc b := box(subs, m)
+    if b == false or b[0] >= w or b[1] >= h or b[2] <= 0 or b[3] <= 0 {
+        return false
+    }
+    alloc left := b[0] < 0 ? 0 : floor(b[0])
+    alloc top := b[1] < 0 ? 0 : floor(b[1])
+    alloc cw := (b[2] > w ? w : ceil(b[2])) - left
+    alloc ch := (b[3] > h ? h : ceil(b[3])) - top
+    if cw <= 0 or ch <= 0 {
+        return false
+    }
+    alloc stride := cw + 2
+    alloc acc := list_repeat(0.0, stride * ch)
+    alloc m0 := m[0]
+    alloc m1 := m[1]
+    alloc m2 := m[2]
+    alloc m3 := m[3]
+    alloc m4 := m[4] - left
+    alloc m5 := m[5] - top
+    for sub in subs {
+        alloc pts := sub[0]
+        alloc n := length(pts)
+        if n < 6 {
+            continue
+        }
+        alloc px := m0 * pts[n - 2] + m2 * pts[n - 1] + m4
+        alloc py := m1 * pts[n - 2] + m3 * pts[n - 1] + m5
+        alloc i := 0
+        loop i < n {
+            alloc x := m0 * pts[i] + m2 * pts[i + 1] + m4
+            alloc y := m1 * pts[i] + m3 * pts[i + 1] + m5
+            if py < y {
+                edge(acc, stride, cw, ch, px, py, x, y, 1.0)
+            } elif py > y {
+                edge(acc, stride, cw, ch, x, y, px, py, -1.0)
+            }
+            px := x
+            py := y
+            i += 2
+        }
+    }
+    alloc out := bytes_repeat(0, cw * ch)
+    alloc o := 0
+    ask := ask and cw * ch <= 90000
+    for y in 0..ch {
+        alloc sum := 0.0
+        alloc k := y * stride
+        for x in 0..cw {
+            sum += acc[k + x]
+            alloc v := sum < 0 ? 0 - sum : sum
+            if ask and v > 1.02 {
+                return true
+            }
+            if even_odd and v > 1.0 {
+                v := v - 2.0 * floor(v / 2.0)
+                if v > 1.0 {
+                    v := 2.0 - v
+                }
+            }
+            if v >= 1.0 {
+                out[o] := 255
+            } elif v > 0.001 {
+                out[o] := floor(v * 255.0 + 0.5)
+            }
+            o += 1
+        }
+    }
+    return [cw, ch, left, top, out]
+}
+
+# One piece of the outline, downwards from (x0, y0) to (x1, y1), cut off
+# at the edges of the picture. What is left of it counts for every pixel
+# of the row, what is right of it for none.
+proc edge(acc, stride, w, h, x0, y0, x1, y1, dir) {
+    if y1 <= 0 or y0 >= h {
+        return true
+    }
+    alloc slope := (x1 - x0) / (y1 - y0)
+    if y0 < 0 {
+        x0 := x0 - y0 * slope
+        y0 := 0.0
+    }
+    if y1 > h {
+        x1 := x1 - (y1 - h) * slope
+        y1 := h * 1.0
+    }
+    if x0 >= 0 and x1 >= 0 and x0 <= w and x1 <= w {
+        return add_line(acc, stride, x0, y0, x1, y1, slope, dir)
+    }
+    if x0 <= 0 and x1 <= 0 {
+        return add_line(acc, stride, 0.0, y0, 0.0, y1, 0.0, dir)
+    }
+    if x0 >= w and x1 >= w {
+        return true
+    }
+    # it crosses an edge, or both
+    alloc cuts := [y0]
+    alloc a := y0 + (0 - x0) / slope
+    alloc c := y0 + (w - x0) / slope
+    if a > c {
+        alloc t := a
+        a := c
+        c := t
+    }
+    if a > y0 and a < y1 {
+        append(cuts, a)
+    }
+    if c > y0 and c < y1 {
+        append(cuts, c)
+    }
+    append(cuts, y1)
+    for i in 1..length(cuts) {
+        alloc from := cuts[i - 1]
+        alloc to := cuts[i]
+        alloc xa := x0 + (from - y0) * slope
+        alloc xb := x0 + (to - y0) * slope
+        alloc middle := (xa + xb) / 2
+        if to <= from or middle >= w {
+            continue
+        }
+        if middle <= 0 {
+            add_line(acc, stride, 0.0, from, 0.0, to, 0.0, dir)
+        } else {
+            xa := xa < 0 ? 0.0 : (xa > w ? w * 1.0 : xa)
+            xb := xb < 0 ? 0.0 : (xb > w ? w * 1.0 : xb)
+            add_line(acc, stride, xa, from, xb, to, (xb - xa) / (to - from), dir)
+        }
+    }
+    return true
+}
+
+proc add_line(acc, stride, x0, y0, x1, y1, slope, dir) {
+    alloc x := x0
+    alloc y := floor(y0)
+    alloc low := x0 < x1 ? x0 : x1
+    alloc high := x0 < x1 ? x1 : x0
+    loop y < y1 {
+        alloc from := y0 > y ? y0 : y
+        alloc to := y1 < y + 1 ? y1 : y + 1
+        alloc dy := to - from
+        alloc next := x + slope * dy
+        # the sums run away by a hair on long lines
+        if next < low {
+            next := low
+        }
+        if next > high {
+            next := high
+        }
+        alloc d := dy * dir
+        alloc xa := x < next ? x : next
+        alloc xb := x < next ? next : x
+        alloc i := floor(xa)
+        alloc j := ceil(xb)
+        alloc row := y * stride
+        if j <= i + 1 {
+            alloc part := (0.5 * (x + next) - i) * d
+            acc[row + i] += d - part
+            acc[row + i + 1] += part
+        } else {
+            alloc s := 1.0 / (xb - xa)
+            alloc fa := 1.0 - xa + i
+            alloc a0 := 0.5 * s * fa * fa
+            alloc fb := xb - j + 1.0
+            alloc am := 0.5 * s * fb * fb
+            acc[row + i] += d * a0
+            if j == i + 2 {
+                acc[row + i + 1] += d * (1.0 - a0 - am)
+            } else {
+                alloc a1 := s * (0.5 + fa)
+                acc[row + i + 1] += d * (a1 - a0)
+                for k in i + 2..j - 1 {
+                    acc[row + k] += d * s
+                }
+                acc[row + j - 1] += d * (1.0 - a1 - (j - i - 3) * s - am)
+            }
+            acc[row + j] += d * am
+        }
+        x := next
+        y += 1
+    }
+    return true
+}

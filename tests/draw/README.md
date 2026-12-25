@@ -1,7 +1,8 @@
 # Fixtures of the drawing library's tests
 
 `tests/draw.sh` builds and runs `draw_test.omg`, which tests
-[`tools/draw/`](../../tools/draw/README.md).
+[`tools/draw/`](../../tools/draw/README.md), and `svg_test.omg`, which
+tests the part of it that draws SVG.
 
 Where the expected answers come from:
 
@@ -16,6 +17,7 @@ Where the expected answers come from:
 | `woff/` | web fonts, and the plain ones (`small.ttf`, `odd.ttf`, `three.ttc`) that they have to be when they are unpacked | [`woff/make.py`](woff/make.py) with [fontTools](https://github.com/fonttools/fonttools). `small` is a part of Inter, which comes with OMG ([license](../../tools/draw/fonts/Inter-LICENSE.txt)), `odd` is noise. Those called `usual` and `plain` are as fontTools writes them. `any` are by a writer of our own, which writes every number in one of the ways that the standard allows |
 | `cff/` | two fonts whose outlines are in the CFF format, and how many curves each glyph has, the box around it and its area | [`cff/make.py`](cff/make.py) wrote the fonts, whose letters are noise but use every command of the format. [FreeType](https://freetype.org/) says what they look like |
 | `slide/` | three fonts with a sliding weight, and what their letters, lines and kerning are at four places among their looks | [`slide/make.py`](slide/make.py) wrote the fonts, whose letters and changes are noise. [HarfBuzz](https://harfbuzz.github.io/) says what they look like |
+| `drawings.txt`, `drawings.png` | sixty SVG drawings, one to a line, and what they look like: ten in a row, 64 x 64 pixels each | the drawings were made up at random, out of everything that SVG has but text, and chosen from two thousand so that nothing is left out; `drawings.js` had Chromium draw them. Edges are softened differently, so each picture may differ a little |
 | the checksum in `draw.sh` | the CRC-32 of a picture with a bit of everything | the library itself, after the picture was looked at. It is the same as machine code, through C, on the VM and as JavaScript. To look at it: `draw_test FOLDER --picture` writes `FOLDER/picture.png` |
 
 After a change to `webp.omg`, compare a few thousand pictures more with
@@ -47,6 +49,9 @@ After a change to `slide.omg` the same with `tests/draw/slide/make.py` and
 `@fontsource-variable/...` on npm, and `getGlyphSet(location=...)` of fontTools
 says what they are to look like. Where the two disagree about the left edge of a
 letter that moves, `slide.omg` does as HarfBuzz does.
+
+`svg_test --random SEED ROUNDS` damages more of the drawings at random
+and draws them; none may stop the program.
 
 A change that is meant to change how letters look has to change that
 checksum, and the one of `text.html` in `tests/browser.sh` too if it

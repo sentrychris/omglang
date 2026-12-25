@@ -48,6 +48,16 @@ if [ -n "$dr_summary" ]; then
 else
     fail "fonts, shapes, symbols and pictures" "$(printf '%s\n' "$dr_out" | tail -n 11)"
 fi
+# SVG: sixty drawings beside Chromium's, damaged ones, and ones that ask
+# for too much.
+"$OMG_NATIVE" --build tests/draw/svg_test.omg "$DR_W/svg_test" >/dev/null 2>&1
+dr_out2=$(dr "$DR_W/svg_test")
+dr_summary=$(printf '%s\n' "$dr_out2" | sed -n 's/^PASS \[svg\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
+if [ -n "$dr_summary" ]; then
+    pass "SVG drawings: $dr_summary checks"
+else
+    fail "SVG drawings" "$(printf '%s\n' "$dr_out2" | tail -n 11)"
+fi
 if command -v gunzip >/dev/null 2>&1; then
     assert_eq "gunzip reads what tools/lib/deflate.omg packs" "same" \
         "$(gunzip -c "$DR_W/packed.gz" 2>&1 | cmp - tools/draw/image.omg && echo same)"

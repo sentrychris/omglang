@@ -1,0 +1,2278 @@
+;;;omg
+
+# tools/draw/svg.omg
+#
+# SVG: pictures made of shapes instead of pixels, sharp at every size.
+#
+#     import "svg.omg" as svg
+#     alloc doc := svg.read(bytes)            # false when it is none
+#     alloc size := svg.size(doc)             # [width, height, width / height]
+#     alloc im := svg.picture(doc, 64, 64)    # [w, h, red green blue alpha ...]
+#
+# A file is read into a tree of elements as html.omg makes one, {t: 1,
+# tag, attrs, kids}, names in small letters. The browser draws the <svg>
+# of its own pages with draw(), which takes such a tree and two procs: one
+# says what the style of an element is, the other finds one by its id.
+#
+# Drawing goes through the tree once. What an element hands down to those
+# in it (its colours, its pen) is a dict that is copied when something
+# changes. A group that is see-through as a whole, or cut out by a mask,
+# is drawn into a layer of its own first.
+#
+# A picture can be made to take forever: a <use> of ten elements that each
+# use ten others, ten times over. So there is an end to the number of
+# elements and of pixels that go into one picture; what comes after that
+# is left out.
+#
+# Scripts and animations do not run, and nothing is fetched: a picture
+# shows what is in it. Not here: <foreignObject>, text along a path, and
+# the filters that make light and noise.
+
+import "std/bytes" as bytes
+import "std/math" as maths
+import "../lib/utf8.omg" as utf8
+import "colors.omg" as colors
+import "image.omg" as image
+import "layer.omg" as layer
+import "path.omg" as path
+
+alloc MOST_ELEMENTS := 30000
+alloc MOST_PIXELS := 150000000
+alloc MOST_LOOKS := 3000000
+alloc MOST_TIME := 4000          # milliseconds for one picture
+alloc looks := [0]               # how often a rule was held against an element
+alloc PI := 3.141592653589793
+
+# --- reading ----------------------------------------------------------------------------
+
+alloc ENTITIES := {lt: "<", gt: ">", amp: "&", quot: "\"", apos: "'"}
+
+proc is_space(c) { return c == 32 or c == 10 or c == 13 or c == 9 }
+
+# A text with "&lt;" and the like as what they stand for. `more` are the
+# names that the file has given meanings to.
+proc plain_text(s, more) {
+    if str_find(s, "&") < 0 {
+        return s
+    }
+    alloc out := []
+    alloc i := 0
+    loop true {
+        alloc at := str_find(s, "&", i)
+        alloc end := at < 0 ? -1 : str_find(s, ";", at)
+        if at < 0 or end < 0 {
+            append(out, s[i:])
+            break
+        }
+        append(out, s[i:at])
+        alloc name := s[at + 1:end]
+        i := end + 1
+        if name[:1] == "#" {
+            alloc v := code_of(string_bytes(name))
+            append(out, v > 0 and v < 0x110000 and (v < 0xD800 or v > 0xDFFF) ? chr(v) : "")
+        } elif has_key(ENTITIES, name) {
+            append(out, ENTITIES[name])
+        } elif has_key(more, name) {
+            append(out, more[name])
+        }
+    }
+    return list_join(out, "")
+}
+
+# The number that "#38" or "#x26" names.
+proc code_of(b) {
+    alloc hx := length(b) > 1 and (b[1] == 120 or b[1] == 88)
+    alloc v := 0
+    for c in b[hx ? 2 : 1:] {
+        alloc d := colors.digit(c)
+        if d < 0 or d > 9 and not hx or v > 0x110000 {
+            return 0
+        }
+        v := v * (hx ? 16 : 10) + d
+    }
+    return v
+}
+
+proc lower(s) {
+    alloc b := string_bytes(s)
+    alloc some := false
+    for i, c in b {
+        if c >= 65 and c <= 90 {
+            b[i] := c + 32
+            some := true
+        }
+    }
+    return some ? bytes_to_string(b) : s
+}
+
+# The place of the bytes of `what` in b from i on, or the end.
+proc seek(b, i, what) {
+    alloc w := string_bytes(what)
+    alloc n := length(b) - length(w)
+    loop i <= n {
+        if b[i] == w[0] {
+            alloc k := 1
+            loop k < length(w) and b[i + k] == w[k] {
+                k += 1
+            }
+            if k == length(w) {
+                return i
+            }
+        }
+        i += 1
+    }
+    return length(b)
+}
+
+# A file as a tree: {root, ids}, or false when there is no <svg> in it.
+proc read(b) {
+    if length(b) > 2 and (b[0] == 0xFF and b[1] == 0xFE or b[0] == 0xFE and b[1] == 0xFF) {
+        return false                 # sixteen bits for each letter: nobody does that
+    }
+    alloc n := length(b)
+    alloc more := {}
+    alloc root := false
+    alloc open := []
+    alloc i := 0
+    loop i < n {
+        if b[i] != 60 {
+            alloc end := seek(b, i, "<")
+            if length(open) > 0 {
+                append(open[length(open) - 1].kids, {t: 3, text: plain_text(text_at(b, i, end), more)})
+            }
+            i := end
+            continue
+        }
+        alloc c := i + 1 < n ? b[i + 1] : 0
+        if c == 33 {
+            if i + 3 < n and b[i + 2] == 45 and b[i + 3] == 45 {
+                i := seek(b, i + 4, "-->") + 3
+            } elif i + 2 < n and b[i + 2] == 91 {
+                alloc end := seek(b, i + 9, "]]>")
+                if length(open) > 0 and i + 9 < n {
+                    append(open[length(open) - 1].kids, {t: 3, text: text_at(b, i + 9, end)})
+                }
+                i := end + 3
+            } else {
+                i := declared(b, i + 2, more)
+            }
+            continue
+        }
+        if c == 63 {
+            i := seek(b, i, "?>") + 2
+            continue
+        }
+        if c == 47 {
+            alloc end := seek(b, i, ">")
+            if length(open) > 0 {
+                list_pop(open)
+            }
+            i := end + 1
+            if length(open) == 0 and root != false {
+                break
+            }
+            continue
+        }
+        alloc got := tag_at(b, i + 1, more)
+        alloc node := got[0]
+        i := got[2]
+        if root == false {
+            if node.tag != "svg" {
+                return false
+            }
+            root := node
+        } elif length(open) > 0 {
+            append(open[length(open) - 1].kids, node)
+        }
+        if not got[1] {
+            append(open, node)
+        }
+    }
+    if root == false {
+        return false
+    }
+    alloc doc := {root: root, ids: {}}
+    alloc rules := []
+    collect(root, doc.ids, rules, 0)
+    looks[0] := 0
+    dress(root, rules, [])
+    return doc
+}
+
+proc text_at(b, from, to) {
+    alloc t := b[from:to]
+    try {
+        return bytes_to_string(t)
+    } except e {
+        return ""                    # not UTF-8
+    }
+}
+
+# What <!DOCTYPE svg ... [<!ENTITY name "text">]> says. Programs that
+# draw write the names of things there.
+proc declared(b, i, more) {
+    alloc n := length(b)
+    alloc inside := false
+    loop i < n {
+        alloc c := b[i]
+        if c == 34 or c == 39 {
+            i := seek(b, i + 1, chr(c))
+        } elif c == 91 {
+            inside := true
+        } elif c == 93 {
+            inside := false
+        } elif c == 62 and not inside {
+            return i + 1
+        } elif c == 60 and inside and seek(b, i, "<!ENTITY") == i {
+            i += 8
+            loop i < n and is_space(b[i]) {
+                i += 1
+            }
+            alloc from := i
+            loop i < n and not is_space(b[i]) {
+                i += 1
+            }
+            alloc name := text_at(b, from, i)
+            loop i < n and is_space(b[i]) {
+                i += 1
+            }
+            if i < n and (b[i] == 34 or b[i] == 39) {
+                alloc end := seek(b, i + 1, chr(b[i]))
+                if end - i < 2000 {
+                    more[name] := text_at(b, i + 1, end)
+                }
+                i := end
+            } else {
+                i -= 1
+            }
+        }
+        i += 1
+    }
+    return n
+}
+
+# The element whose name begins at i: [node, is there nothing in it, where
+# it ends].
+proc tag_at(b, i, more) {
+    alloc n := length(b)
+    alloc from := i
+    loop i < n and not is_space(b[i]) and b[i] != 62 and b[i] != 47 {
+        i += 1
+    }
+    alloc tag := lower(text_at(b, from, i))
+    if tag[:4] == "svg:" {
+        tag := tag[4:]
+    }
+    alloc attrs := {}
+    alloc node := {t: 1, tag: tag, attrs: attrs, kids: []}
+    loop i < n {
+        alloc c := b[i]
+        if c == 62 {
+            return [node, false, i + 1]
+        }
+        if c == 47 and i + 1 < n and b[i + 1] == 62 {
+            return [node, true, i + 2]
+        }
+        if is_space(c) or c == 47 {
+            i += 1
+            continue
+        }
+        from := i
+        loop i < n and b[i] != 61 and b[i] != 62 and not is_space(b[i]) {
+            i += 1
+        }
+        alloc name := lower(text_at(b, from, i))
+        loop i < n and (is_space(b[i]) or b[i] == 61) {
+            i += 1
+        }
+        if i < n and (b[i] == 34 or b[i] == 39) {
+            alloc end := seek(b, i + 1, chr(b[i]))
+            attrs[name] := plain_text(text_at(b, i + 1, end), more)
+            i := end + 1
+        }
+    }
+    return [node, true, n]
+}
+
+# The ids of all elements, and the rules of all <style>.
+proc collect(node, ids, rules, deep) {
+    if has_key(node.attrs, "id") and not has_key(ids, node.attrs["id"]) {
+        ids[node.attrs["id"]] := node
+    }
+    if node.tag == "style" {
+        alloc text := []
+        for k in node.kids {
+            if k.t == 3 {
+                append(text, k.text)
+            }
+        }
+        read_rules(list_join(text, ""), rules)
+        return true
+    }
+    if deep > 200 {
+        node.kids := []
+    }
+    for k in node.kids {
+        if k.t == 1 {
+            collect(k, ids, rules, deep + 1)
+        }
+    }
+    return true
+}
+
+# --- style ---------------------------------------------------------------------------------
+#
+# The part of CSS that programs write into pictures: rules for elements,
+# classes and ids, one inside of the other.
+
+# What can be written as an attribute as well as in a style.
+alloc NAMES := {
+    color: 1,
+    fill: 1,
+    "fill-opacity": 1,
+    "fill-rule": 1,
+    stroke: 1,
+    "stroke-width": 1,
+    "stroke-opacity": 1,
+    "stroke-linecap": 1,
+    "stroke-linejoin": 1,
+    "stroke-miterlimit": 1,
+    "stroke-dasharray": 1,
+    "stroke-dashoffset": 1,
+    "clip-rule": 1,
+    "clip-path": 1,
+    mask: 1,
+    "mask-type": 1,
+    filter: 1,
+    opacity: 1,
+    display: 1,
+    visibility: 1,
+    overflow: 1,
+    "stop-color": 1,
+    "stop-opacity": 1,
+    "flood-color": 1,
+    "flood-opacity": 1,
+    "color-interpolation-filters": 1,
+    "vector-effect": 1,
+    "paint-order": 1,
+    "font-size": 1,
+    "font-family": 1,
+    "font-weight": 1,
+    "font-style": 1,
+    "text-anchor": 1,
+    "dominant-baseline": 1,
+    "marker-start": 1,
+    "marker-mid": 1,
+    "marker-end": 1,
+    transform: 1
+}
+
+proc trim(s) {
+    alloc b := string_bytes(s)
+    alloc from := 0
+    alloc to := length(b)
+    loop from < to and is_space(b[from]) {
+        from += 1
+    }
+    loop to > from and is_space(b[to - 1]) {
+        to -= 1
+    }
+    return from == 0 and to == length(b) ? s : bytes_to_string(b[from:to])
+}
+
+# The parts of a text between `sep`.
+proc split(s, sep) {
+    alloc out := []
+    alloc i := 0
+    loop true {
+        alloc at := str_find(s, sep, i)
+        if at < 0 {
+            append(out, s[i:])
+            return out
+        }
+        append(out, s[i:at])
+        i := at + length(sep)
+    }
+}
+
+proc words(s) {
+    alloc out := []
+    for w in split(replaced(replaced(replaced(s, "\n", " "), "\t", " "), "\r", " "), " ") {
+        if w != "" {
+            append(out, w)
+        }
+    }
+    return out
+}
+
+proc replaced(s, what, by) { return str_find(s, what) < 0 ? s : list_join(split(s, what), by) }
+
+# "a: b; c: d !important" as [[name, value, is it important], ...].
+proc read_style(text) {
+    alloc out := []
+    for part in split(text, ";") {
+        alloc at := str_find(part, ":")
+        if at > 0 {
+            alloc v := trim(part[at + 1:])
+            alloc bang := str_find(v, "!")
+            append(out, [lower(trim(part[:at])), bang < 0 ? v : trim(v[:bang]), bang >= 0])
+        }
+    }
+    return out
+}
+
+# Each rule is [selector, declarations, weight]; a selector a list of
+# [tag, id, classes, is it a direct child], the outermost first.
+proc read_rules(text, out) {
+    loop true {
+        alloc from := str_find(text, "/*")
+        if from < 0 {
+            break
+        }
+        alloc to := str_find(text, "*/", from + 2)
+        text := text[:from] + (to < 0 ? "" : text[to + 2:])
+    }
+    alloc i := 0
+    loop true {
+        alloc open := str_find(text, "{", i)
+        if open < 0 {
+            return true
+        }
+        alloc head := trim(text[i:open])
+        alloc end := str_find(text, "}", open)
+        if end < 0 {
+            end := length(text)
+        }
+        if head[:1] == "@" {
+            if head[:6] == "@media" and (str_find(head, "prefers") >= 0 or str_find(head, "print") >= 0) or head[:6] != "@media" {
+                # over all that is in it
+                alloc deep := 1
+                alloc k := open + 1
+                loop k < length(text) and deep > 0 {
+                    alloc a := str_find(text, "{", k)
+                    alloc z := str_find(text, "}", k)
+                    if z < 0 {
+                        return true
+                    }
+                    deep += a >= 0 and a < z ? 1 : -1
+                    k := (a >= 0 and a < z ? a : z) + 1
+                }
+                i := k
+            } else {
+                i := open + 1        # its rules follow as if it were not there
+            }
+            continue
+        }
+        if head[:1] == "}" {
+            head := trim(head[1:])
+        }
+        alloc decls := read_style(text[open + 1:end])
+        for one in split(head, ",") {
+            alloc sel := read_selector(one)
+            if sel != false {
+                append(out, [sel[0], decls, sel[1]])
+            }
+        }
+        i := end + 1
+    }
+}
+
+proc read_selector(text) {
+    alloc out := []
+    alloc weight := 0
+    alloc child := false
+    for w in words(replaced(text, ">", " > ")) {
+        if w == ">" {
+            child := true
+            continue
+        }
+        alloc one := ["", "", [], child]
+        child := false
+        alloc b := string_bytes(w)
+        alloc i := 0
+        loop i < length(b) {
+            alloc kind := b[i]
+            if kind == 46 or kind == 35 {
+                i += 1
+            } elif kind == 42 {
+                i += 1
+                continue
+            } elif i > 0 or kind == 58 or kind == 91 {
+                return false
+            }
+            alloc from := i
+            loop i < length(b) and b[i] != 46 and b[i] != 35 and b[i] != 58 and b[i] != 91 and b[i] != 42 {
+                i += 1
+            }
+            alloc name := bytes_to_string(b[from:i])
+            if name == "" {
+                return false
+            }
+            if kind == 46 {
+                append(one[2], name)
+                weight += 100
+            } elif kind == 35 {
+                one[1] := name
+                weight += 10000
+            } else {
+                one[0] := lower(name)
+                weight += 1
+            }
+        }
+        append(out, one)
+    }
+    return length(out) == 0 ? false : [out, weight]
+}
+
+proc suits(one, node) {
+    looks[0] += 1
+    if one[0] != "" and one[0] != node.tag {
+        return false
+    }
+    if one[1] != "" and (not has_key(node.attrs, "id") or node.attrs["id"] != one[1]) {
+        return false
+    }
+    if length(one[2]) > 0 {
+        alloc has := has_key(node.attrs, "class") ? words(node.attrs["class"]) : []
+        for c in one[2] {
+            if c not in has {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+# Does the selector up to its k-th part fit the element that ends `line`,
+# the elements from the outermost on?
+proc fits(sel, k, line, at) {
+    if not suits(sel[k], line[at]) {
+        return false
+    }
+    if k == 0 {
+        return true
+    }
+    alloc i := at - 1
+    loop i >= 0 {
+        if fits(sel, k - 1, line, i) {
+            return true
+        }
+        if sel[k][3] {
+            return false
+        }
+        i -= 1
+    }
+    return false
+}
+
+# Give every element .said: what its attributes, the rules and its own
+# style say, the strongest of them.
+proc dress(node, rules, line) {
+    append(line, node)
+    alloc said := {}
+    for name, v in node.attrs {
+        if has_key(NAMES, name) {
+            said[name] := trim(v)
+        }
+    }
+    alloc fit := []
+    for r in rules {
+        if looks[0] > MOST_LOOKS {
+            break
+        }
+        if fits(r[0], length(r[0]) - 1, line, length(line) - 1) {
+            # in the order of their weight, and among equals in that of the text
+            alloc k := length(fit)
+            append(fit, r)
+            loop k > 0 and fit[k - 1][2] > r[2] {
+                fit[k] := fit[k - 1]
+                k -= 1
+            }
+            fit[k] := r
+        }
+    }
+    alloc own := has_key(node.attrs, "style") ? read_style(node.attrs["style"]) : []
+    for loud in [false, true] {
+        for r in fit {
+            for d in r[1] {
+                if d[2] == loud {
+                    said[d[0]] := d[1]
+                }
+            }
+        }
+        for d in own {
+            if d[2] == loud {
+                said[d[0]] := d[1]
+            }
+        }
+    }
+    node.said := said
+    for k in node.kids {
+        if k.t == 1 {
+            dress(k, rules, line)
+        }
+    }
+    list_pop(line)
+    return true
+}
+
+# --- values ----------------------------------------------------------------------------------
+
+# A number of a text or a number, or `otherwise`.
+proc number(v, otherwise) {
+    if type_of(v) != 4 {
+        return type_of(v) == 2 or type_of(v) == 3 ? v : otherwise
+    }
+    alloc b := string_bytes(v)
+    alloc got := path.number_at(b, 0)
+    if got == false {
+        return otherwise
+    }
+    return got[1] < length(b) and b[got[1]] == 37 ? got[0] / 100 : got[0]
+}
+
+# A length in the units of the picture. `whole` is what a percentage is
+# of, `size` the size of the letters.
+proc long(v, whole, size, otherwise) {
+    if type_of(v) != 4 {
+        return number(v, otherwise)
+    }
+    alloc b := string_bytes(v)
+    alloc got := path.number_at(b, 0)
+    if got == false {
+        return otherwise
+    }
+    return got[0] * unit_of(lower(trim(bytes_to_string(b[got[1]:]))), whole, size)
+}
+
+alloc UNITS := {pt: 1.3333333333333333, pc: 16.0, mm: 3.7795275590551185, cm: 37.79527559055118, "in": 96.0, q: 0.9448818897637796}
+
+proc unit_of(unit, whole, size) {
+    if unit == "%" {
+        return whole / 100.0
+    }
+    if unit == "em" {
+        return size
+    }
+    if unit == "rem" {
+        return 16
+    }
+    if unit == "ex" or unit == "ch" {
+        return size / 2.0
+    }
+    return has_key(UNITS, unit) ? UNITS[unit] : 1
+}
+
+# All numbers in a text, without their units.
+proc numbers(text) {
+    alloc out := []
+    alloc b := string_bytes(text)
+    alloc i := 0
+    loop true {
+        alloc got := path.number_at(b, i)
+        if got == false {
+            return out
+        }
+        append(out, got[0])
+        i := got[1]
+        # over the unit
+        loop i < length(b) and (b[i] == 37 or b[i] >= 97 and b[i] <= 122 or b[i] >= 65 and b[i] <= 90) {
+            i += 1
+        }
+    }
+}
+
+# What "transform" says, as a matrix. After a mistake nothing counts.
+proc moves(text) {
+    alloc m := moves_in(text)
+    return path.sane(m) ? m : path.SAME
+}
+
+proc moves_in(text) {
+    alloc m := path.SAME
+    alloc i := 0
+    loop true {
+        alloc open := str_find(text, "(", i)
+        if open < 0 {
+            return m
+        }
+        alloc end := str_find(text, ")", open)
+        if end < 0 {
+            return path.SAME
+        }
+        alloc name := lower(trim(replaced(text[i:open], ",", " ")))
+        alloc inner := text[open + 1:end]
+        alloc v := numbers(inner)
+        alloc n := length(v)
+        i := end + 1
+        if n == 0 {
+            return path.SAME
+        }
+        alloc turn := v[0] * PI / 180
+        if str_find(inner, "rad") >= 0 {
+            turn := v[0]
+        } elif str_find(inner, "turn") >= 0 {
+            turn := v[0] * 2 * PI
+        }
+        if name == "translate" {
+            m := path.times(m, [1.0, 0.0, 0.0, 1.0, v[0], n > 1 ? v[1] : 0.0])
+        } elif name == "translatex" {
+            m := path.times(m, [1.0, 0.0, 0.0, 1.0, v[0], 0.0])
+        } elif name == "translatey" {
+            m := path.times(m, [1.0, 0.0, 0.0, 1.0, 0.0, v[0]])
+        } elif name == "scale" {
+            m := path.times(m, [v[0], 0.0, 0.0, n > 1 ? v[1] : v[0], 0.0, 0.0])
+        } elif name == "scalex" {
+            m := path.times(m, [v[0], 0.0, 0.0, 1.0, 0.0, 0.0])
+        } elif name == "scaley" {
+            m := path.times(m, [1.0, 0.0, 0.0, v[0], 0.0, 0.0])
+        } elif name == "rotate" {
+            alloc r := [cos(turn), sin(turn), 0 - sin(turn), cos(turn), 0.0, 0.0]
+            if n >= 3 {
+                r := path.times(path.times([1.0, 0.0, 0.0, 1.0, v[1], v[2]], r), [1.0, 0.0, 0.0, 1.0, 0 - v[1], 0 - v[2]])
+            }
+            m := path.times(m, r)
+        } elif name == "skewx" {
+            m := path.times(m, [1.0, 0.0, tan(turn), 1.0, 0.0, 0.0])
+        } elif name == "skewy" {
+            m := path.times(m, [1.0, tan(turn), 0.0, 1.0, 0.0, 0.0])
+        } elif name == "matrix" and n == 6 {
+            m := path.times(m, v)
+        } else {
+            return path.SAME
+        }
+    }
+}
+
+# The id in "url(#id)" or "#id"; "" for the address of something else.
+proc id_in(v) {
+    if type_of(v) != 4 {
+        return ""
+    }
+    v := trim(v)
+    if v[:4] == "url(" {
+        alloc end := str_find(v, ")")
+        v := trim(v[4:end < 0 ? length(v) : end])
+        if v[:1] == "\"" or v[:1] == "'" {
+            v := trim(v[1:length(v) - 1])
+        }
+    }
+    return v[:1] == "#" ? v[1:] : ""
+}
+
+proc link_of(node) {
+    alloc a := node.attrs
+    return has_key(a, "href") ? a["href"] : (has_key(a, "xlink:href") ? a["xlink:href"] : "")
+}
+
+# A paint: a colour, "none", or ["the id of a gradient or pattern", what
+# to take when it is not there].
+proc paint_of(v, color) {
+    if type_of(v) != 4 {
+        return type_of(v) == 2 or type_of(v) == 5 ? v : false
+    }
+    v := trim(v)
+    if lower(v[:4]) == "url(" {
+        alloc end := str_find(v, ")")
+        alloc rest := end < 0 ? "" : trim(v[end + 1:])
+        return [id_in(v), rest == "" ? "none" : paint_of(rest, color)]
+    }
+    v := lower(v)
+    if v == "none" {
+        return v
+    }
+    if v == "currentcolor" {
+        return color
+    }
+    return colors.read(v)
+}
+
+# --- what is handed down ------------------------------------------------------------------------
+
+# What an <svg> begins with.
+proc first_state(color) {
+    return {
+        color: color,
+        fill: 0xFF000000,
+        stroke: "none",
+        fill_opacity: 1.0,
+        stroke_opacity: 1.0,
+        fill_even: false,
+        clip_even: false,
+        width: 1.0,
+        cap: "butt",
+        join: "miter",
+        limit: 4.0,
+        dash: [],
+        offset: 0.0,
+        shown: true,
+        size: 16.0,
+        family: "",
+        bold: false,
+        italic: false,
+        marks: ["none", "none", "none"],
+        anchor: "start",
+        baseline: "auto",
+        order: "normal"
+    }
+}
+
+proc part(v) {
+    alloc n := number(v, 1.0)
+    return n < 0 ? 0.0 : (n > 1 ? 1.0 : n)
+}
+
+# The state inside an element that says `said`, where `st` is that around
+# it. `vp` is the size of what percentages are of.
+proc state(st, said, vp) {
+    if length(said) == 0 {
+        return st
+    }
+    alloc s := {**st}
+    if has_key(said, "color") {
+        alloc c := paint_of(said["color"], st.color)
+        if type_of(c) == 2 {
+            s.color := c
+        }
+    }
+    if has_key(said, "font-size") {
+        s.size := font_size(said["font-size"], st.size)
+    }
+    alloc across := sqrt((vp[0] * vp[0] + vp[1] * vp[1]) / 2.0)
+    for name, v in said {
+        if type_of(v) == 4 and (v == "inherit" or v == "") {
+            continue
+        }
+        if name == "fill" or name == "stroke" {
+            alloc p := paint_of(v, s.color)
+            if p != false {
+                s[name] := p
+            }
+        } elif name == "fill-opacity" {
+            s.fill_opacity := part(v)
+        } elif name == "stroke-opacity" {
+            s.stroke_opacity := part(v)
+        } elif name == "fill-rule" {
+            s.fill_even := v == "evenodd"
+        } elif name == "clip-rule" {
+            s.clip_even := v == "evenodd"
+        } elif name == "stroke-width" {
+            alloc w := long(v, across, s.size, st.width)
+            s.width := w < 0 ? st.width : w
+        } elif name == "stroke-linecap" {
+            if v in ["butt", "round", "square"] {
+                s.cap := v
+            }
+        } elif name == "stroke-linejoin" {
+            if v in ["miter", "round", "bevel"] {
+                s.join := v
+            }
+        } elif name == "stroke-miterlimit" {
+            alloc l := number(v, 4.0)
+            if l >= 1 {
+                s.limit := l
+            }
+        } elif name == "stroke-dasharray" {
+            s.dash := []
+            if v != "none" {
+                for one in words(replaced(v, ",", " ")) {
+                    append(s.dash, long(one, across, s.size, 0.0))
+                }
+            }
+        } elif name == "stroke-dashoffset" {
+            s.offset := long(v, across, s.size, 0.0)
+        } elif name == "visibility" {
+            s.shown := v == "visible"
+        } elif name == "marker" {
+            s.marks := [v, v, v]
+        } elif name == "marker-start" {
+            s.marks := [v, s.marks[1], s.marks[2]]
+        } elif name == "marker-mid" {
+            s.marks := [s.marks[0], v, s.marks[2]]
+        } elif name == "marker-end" {
+            s.marks := [s.marks[0], s.marks[1], v]
+        } elif name == "font-family" {
+            s.family := v
+        } elif name == "font-weight" {
+            s.bold := v == "bold" or v == "bolder" or number(v, 400) >= 600
+        } elif name == "font-style" {
+            s.italic := v != "normal"
+        } elif name == "text-anchor" {
+            s.anchor := v
+        } elif name == "dominant-baseline" {
+            s.baseline := v
+        } elif name == "paint-order" {
+            s.order := v
+        }
+    }
+    return s
+}
+
+alloc SIZES := {"xx-small": 9, "x-small": 10, small: 13, medium: 16, large: 18, "x-large": 24, "xx-large": 32}
+
+proc font_size(v, around) {
+    if type_of(v) == 4 and has_key(SIZES, v) {
+        return SIZES[v]
+    }
+    if v == "larger" {
+        return around * 1.2
+    }
+    if v == "smaller" {
+        return around / 1.2
+    }
+    alloc s := long(v, around, around, around)
+    return s < 0 ? around : s
+}
+
+# --- where things go --------------------------------------------------------------------------------
+
+# The four numbers of a "viewBox", or false.
+proc view_box(node) {
+    if not has_key(node.attrs, "viewbox") {
+        return false
+    }
+    alloc v := numbers(node.attrs["viewbox"])
+    return length(v) == 4 and v[2] > 0 and v[3] > 0 ? v : false
+}
+
+# The matrix that puts the box `vb` into w x h as "preserveAspectRatio"
+# wants it.
+proc fitted(vb, w, h, how) {
+    alloc sx := w / vb[2]
+    alloc sy := h / vb[3]
+    how := trim(how)
+    if how[:6] == "defer " {
+        how := trim(how[6:])
+    }
+    if how[:4] != "none" {
+        alloc slice := str_find(how, "slice") >= 0
+        alloc s := (sx < sy) == slice ? sy : sx
+        alloc ax := how[:4] == "xMin" ? 0.0 : (how[:4] == "xMax" ? 1.0 : 0.5)
+        alloc ay := how[4:8] == "YMin" ? 0.0 : (how[4:8] == "YMax" ? 1.0 : 0.5)
+        return [s, 0.0, 0.0, s, (w - vb[2] * s) * ax - vb[0] * s, (h - vb[3] * s) * ay - vb[1] * s]
+    }
+    return [sx, 0.0, 0.0, sy, 0 - vb[0] * sx, 0 - vb[1] * sy]
+}
+
+# The matrix from what is in an element to the w x h that it has itself.
+proc to_view(node, w, h) {
+    alloc vb := view_box(node)
+    return vb == false or w <= 0 or h <= 0 ? path.SAME : fitted(vb, w, h, attr(node, "preserveaspectratio", "xMidYMid meet"))
+}
+
+# What percentages are of inside it.
+proc view_size(node, w, h) {
+    alloc vb := view_box(node)
+    return vb == false ? [w, h] : [vb[2], vb[3]]
+}
+
+proc attr(node, name, otherwise) { return has_key(node.attrs, name) ? node.attrs[name] : otherwise }
+
+# The size that a picture has by itself: [width, height, width / height].
+# 0 for what it does not say.
+proc size(doc) { return size_of(doc.root) }
+
+proc size_of(root) {
+    alloc w := own_length(root, "width")
+    alloc h := own_length(root, "height")
+    alloc vb := view_box(root)
+    alloc ratio := 0.0
+    if vb != false {
+        ratio := vb[2] / vb[3]
+    }
+    if w > 0 and h > 0 {
+        ratio := w * 1.0 / h
+    } elif ratio > 0 and w > 0 {
+        h := w / ratio
+    } elif ratio > 0 and h > 0 {
+        w := h * ratio
+    }
+    return [w, h, ratio]
+}
+
+proc own_length(root, name) {
+    alloc v := has_key(root, "said") and has_key(root.said, name) ? root.said[name] : attr(root, name, "")
+    return v == "" or str_find(v, "%") >= 0 or v == "auto" ? 0 : long(v, 0, 16, 0)
+}
+
+# --- drawing -----------------------------------------------------------------------------------------
+
+# A picture of w x h pixels.
+proc picture(doc, w, h) {
+    proc look(node) { return node.said }
+    proc find(id) { return has_key(doc.ids, id) ? doc.ids[id] : false }
+    alloc own := size_of(doc.root)
+    return draw(doc.root, w, h, [own[0] > 0 ? own[0] : w, own[1] > 0 ? own[1] : h], 0xFF000000, look, find)
+}
+
+# The <svg> element `root` as a picture of w x h pixels, which are `units`
+# of its own. `color` is what "currentColor" means around it. look(node) gives a dict of what the
+# style of an element says, find(id) an element or false. What is drawn
+# because an element refers to it (gradients, clips, masks) counts its
+# percentages from the whole picture, `cx.vp`, as if it stood in the root.
+proc draw(root, w, h, units, color, look, find) {
+    alloc cx := {w: w, h: h, look: look, find: find, elements: MOST_ELEMENTS, pixels: MOST_PIXELS, using: [], vp: [w, h], until: time_ms() + MOST_TIME}
+    alloc l := layer.make(w, h)
+    alloc m := [w * 1.0 / units[0], 0.0, 0.0, h * 1.0 / units[1], 0.0, 0.0]
+    alloc vb := view_box(root)
+    alloc vp := units
+    if vb != false {
+        # straight to the size that is asked for
+        m := fitted(vb, w, h, attr(root, "preserveaspectratio", "xMidYMid meet"))
+        vp := [vb[2], vb[3]]
+    }
+    cx.vp := vp
+    alloc said := look(root)
+    if has_key(said, "display") and said["display"] == "none" {
+        return layer.picture(l)
+    }
+    alloc st := state(first_state(color), said, vp)
+    within(cx, root, st, m, l, false, vp)
+    return layer.picture(l)
+}
+
+proc within(cx, node, st, m, l, clip, vp) {
+    for k in node.kids {
+        if k.t == 1 {
+            element(cx, k, st, m, l, clip, vp)
+        }
+    }
+    return true
+}
+
+# The matrix from the inside of an element to what is around it.
+proc placed_at(node, said, st, vp) {
+    alloc to := has_key(said, "transform") ? moves(said["transform"]) : path.SAME
+    if node.tag != "use" {
+        return to
+    }
+    return path.times(to, [1.0, 0.0, 0.0, 1.0, long(attr(node, "x", "0"), vp[0], st.size, 0.0), long(attr(node, "y", "0"), vp[1], st.size, 0.0)])
+}
+
+# What is only drawn when something else asks for it, and what is never.
+alloc UNSEEN := {
+    defs: 1,
+    symbol: 1,
+    clippath: 1,
+    mask: 1,
+    marker: 1,
+    pattern: 1,
+    lineargradient: 1,
+    radialgradient: 1,
+    filter: 1,
+    title: 1,
+    desc: 1,
+    metadata: 1,
+    style: 1,
+    script: 1,
+    foreignobject: 1
+}
+alloc SHAPES := {path: 1, rect: 1, circle: 1, ellipse: 1, line: 1, polyline: 1, polygon: 1}
+
+# Draw an element into the layer l. `m` takes its places to pixels; `clip`
+# says how much of each pixel may show, or is false.
+proc element(cx, node, st, m, l, clip, vp) {
+    alloc tag := node.tag
+    if has_key(UNSEEN, tag) or cx.elements <= 0 or cx.pixels <= 0 {
+        return true
+    }
+    if time_ms() > cx.until {
+        cx.pixels := 0           # what is there by now has to do
+        return true
+    }
+    cx.elements -= 1
+    alloc look := cx.look
+    alloc said := look(node)
+    if has_key(said, "display") and said["display"] == "none" {
+        return true
+    }
+    st := state(st, said, vp)
+    m := path.times(m, placed_at(node, said, st, vp))
+    if path.scale_of(m) < 0.000000001 or not path.sane(m) {
+        return true              # flat, or far too large: there is nothing to see
+    }
+    alloc opacity := has_key(said, "opacity") ? part(said["opacity"]) : 1.0
+    if opacity <= 0 {
+        return true
+    }
+    if has_key(said, "clip-path") {
+        alloc by := id_in(said["clip-path"])
+        if by != "" {
+            alloc map := clip_map(cx, by, node, st, m, vp, 0)
+            if map != false {
+                clip := both(clip, map)
+            }
+        }
+    }
+    alloc mask := has_key(said, "mask") ? id_in(said["mask"]) : ""
+    alloc shape := has_key(SHAPES, tag)
+    alloc effect := has_key(said, "filter") ? id_in(said["filter"]) : ""
+    alloc find := cx.find
+    if effect != "" and find(effect) != false and find(effect).tag == "filter" {
+        cx.pixels -= cx.w * cx.h * 4
+        alloc seen := filtered(cx, find(effect), node, st, m, vp)
+        if mask != "" {
+            alloc map := mask_map(cx, mask, node, st, m, vp)
+            if map != false {
+                clip := both(clip, map)
+            }
+        }
+        layer.lay(l, seen, opacity, clip)
+        return true
+    }
+    if mask == "" and (opacity >= 1 or shape and (st.fill == "none" or st.stroke == "none") and not has_marks(st)) {
+        return inner(cx, node, st, m, l, clip, vp, opacity)
+    }
+    cx.pixels -= cx.w * cx.h * 2
+    alloc top := layer.make(cx.w, cx.h)
+    inner(cx, node, st, m, top, false, vp, 1.0)
+    if mask != "" {
+        alloc map := mask_map(cx, mask, node, st, m, vp)
+        if map != false {
+            clip := both(clip, map)
+        }
+    }
+    layer.lay(l, top, opacity, clip)
+    return true
+}
+
+# Two clips at once.
+proc both(a, b) {
+    if a == false {
+        return b
+    }
+    alloc out := bytes_repeat(0, length(a))
+    for i, v in a {
+        if v != 0 {
+            out[i] := (v * b[i] + 127) // 255
+        }
+    }
+    return out
+}
+
+# A coverage map as large as the picture, for a clip.
+proc spread(cx, map, into) {
+    if map == false {
+        return into
+    }
+    alloc w := map[0]
+    alloc from := map[4]
+    alloc i := 0
+    for y in 0..map[1] {
+        alloc o := (map[3] + y) * cx.w + map[2]
+        for x in 0..w {
+            alloc v := from[i]
+            if v != 0 {
+                alloc was := into[o + x]
+                into[o + x] := was == 0 ? v : v + was - (v * was + 127) // 255
+            }
+            i += 1
+        }
+    }
+    return into
+}
+
+proc inner(cx, node, st, m, l, clip, vp, opacity) {
+    alloc tag := node.tag
+    if has_key(SHAPES, tag) {
+        return draw_shape(cx, node, st, m, l, clip, vp, opacity)
+    }
+    if tag == "g" or tag == "a" {
+        return within(cx, node, st, m, l, clip, vp)
+    }
+    if tag == "use" {
+        return draw_use(cx, node, st, m, l, clip, vp)
+    }
+    if tag == "svg" {
+        return draw_viewport(cx, node, st, m, l, clip, vp, attr(node, "width", "100%"), attr(node, "height", "100%"), true)
+    }
+    if tag == "switch" {
+        for k in node.kids {
+            if k.t == 1 and not has_key(k.attrs, "requiredextensions") and (not has_key(k.attrs, "systemlanguage") or k.attrs["systemlanguage"][:2] == "en") {
+                return element(cx, k, st, m, l, clip, vp)
+            }
+        }
+        return true
+    }
+    if tag == "image" {
+        return draw_image(cx, node, st, m, l, clip, vp, opacity)
+    }
+    return true
+}
+
+proc draw_use(cx, node, st, m, l, clip, vp) {
+    alloc id := id_in(link_of(node))
+    alloc find := cx.find
+    alloc what := id == "" ? false : find(id)
+    # nothing may use itself, nor what uses it
+    if what == false or id in cx.using or length(cx.using) > 20 {
+        return true
+    }
+    append(cx.using, id)
+    if what.tag == "symbol" or what.tag == "svg" {
+        alloc look := cx.look
+        alloc said := look(what)
+        if not has_key(said, "display") or said["display"] != "none" {
+            alloc inside := state(st, said, vp)
+            if has_key(said, "transform") {
+                m := path.times(m, moves(said["transform"]))
+            }
+            alloc w := attr(node, "width", what.tag == "svg" ? attr(what, "width", "100%") : "100%")
+            alloc h := attr(node, "height", what.tag == "svg" ? attr(what, "height", "100%") : "100%")
+            draw_viewport(cx, what, inside, m, l, clip, vp, w, h, what.tag == "svg")
+        }
+    } else {
+        element(cx, what, st, m, l, clip, vp)
+    }
+    list_pop(cx.using)
+    return true
+}
+
+# An <svg> inside another one, or a <symbol>: it has a place of its own,
+# and nothing shows outside of that.
+proc draw_viewport(cx, node, st, m, l, clip, vp, w, h, placed) {
+    w := long(w, vp[0], st.size, vp[0])
+    h := long(h, vp[1], st.size, vp[1])
+    if w <= 0 or h <= 0 {
+        return true
+    }
+    alloc x := placed ? long(attr(node, "x", "0"), vp[0], st.size, 0.0) : 0.0
+    alloc y := placed ? long(attr(node, "y", "0"), vp[1], st.size, 0.0) : 0.0
+    alloc look := cx.look
+    alloc said := look(node)
+    if not has_key(said, "overflow") or said["overflow"] != "visible" and said["overflow"] != "auto" {
+        alloc p := path.start(0.1)
+        path.rect(p, x, y, w, h, 0, 0)
+        alloc b := path.box(p.subs, m)
+        # most often it is the whole picture anyway
+        if b[0] > 0.01 or b[1] > 0.01 or b[2] < cx.w - 0.01 or b[3] < cx.h - 0.01 {
+            cx.pixels -= cx.w * cx.h
+            alloc map := spread(cx, path.cover(p.subs, m, cx.w, cx.h, false), bytes_repeat(0, cx.w * cx.h))
+            clip := both(clip, map)
+        }
+    }
+    m := path.times(m, [1.0, 0.0, 0.0, 1.0, x, y])
+    return within(cx, node, st, path.times(m, to_view(node, w, h)), l, clip, view_size(node, w, h))
+}
+
+# --- shapes ---------------------------------------------------------------------------------------------
+
+# The outline of a shape, or false when it has none.
+proc path_of(node, st, vp, tol) {
+    alloc p := path_in(node, st, vp, tol)
+    return p == false ? false : p.subs
+}
+
+# The path (see path.omg) of a shape, or false. `tol` is how far off a
+# curve may be.
+proc path_in(node, st, vp, tol) {
+    alloc a := node.attrs
+    alloc tag := node.tag
+    alloc p := path.start(tol)
+    if tag == "path" {
+        if not has_key(a, "d") {
+            return false
+        }
+        path.parse(p, a["d"])
+        return p
+    }
+    if tag == "polyline" or tag == "polygon" {
+        alloc v := numbers(attr(node, "points", ""))
+        for i in 0..length(v) // 2 {
+            if i == 0 {
+                path.move_to(p, v[0], v[1])
+            } else {
+                path.line_to(p, v[i * 2], v[i * 2 + 1])
+            }
+            path.knot(p)
+        }
+        if tag == "polygon" and length(v) > 1 {
+            append(p.knots, [0, -1, false, false])
+            path.close(p)
+        }
+        return p
+    }
+    alloc across := sqrt((vp[0] * vp[0] + vp[1] * vp[1]) / 2.0)
+    proc at(name, whole) { return has_key(a, name) ? long(a[name], whole, st.size, 0.0) : 0.0 }
+    if tag == "circle" {
+        alloc r := at("r", across)
+        if r <= 0 {
+            return false
+        }
+        path.ellipse(p, at("cx", vp[0]), at("cy", vp[1]), r, r)
+        return p
+    }
+    if tag == "line" {
+        path.move_to(p, at("x1", vp[0]), at("y1", vp[1]))
+        path.knot(p)
+        path.line_to(p, at("x2", vp[0]), at("y2", vp[1]))
+        path.knot(p)
+        return p
+    }
+    alloc rx := has_key(a, "rx") and a["rx"] != "auto" ? at("rx", vp[0]) : -1
+    alloc ry := has_key(a, "ry") and a["ry"] != "auto" ? at("ry", vp[1]) : -1
+    if rx < 0 {
+        rx := ry
+    }
+    if ry < 0 {
+        ry := rx
+    }
+    if tag == "ellipse" {
+        if rx <= 0 or ry <= 0 {
+            return false
+        }
+        path.ellipse(p, at("cx", vp[0]), at("cy", vp[1]), rx, ry)
+        return p
+    }
+    alloc w := at("width", vp[0])
+    alloc h := at("height", vp[1])
+    if w <= 0 or h <= 0 {
+        return false
+    }
+    path.rect(p, at("x", vp[0]), at("y", vp[1]), w, h, rx * 2 > w ? w / 2.0 : rx, ry * 2 > h ? h / 2.0 : ry)
+    return p
+}
+
+# How far off a curve may be under the matrix m.
+proc tolerance(m) {
+    alloc s := path.scale_of(m)
+    return s < 0.000001 ? 1000.0 : 0.08 / s
+}
+
+proc draw_shape(cx, node, st, m, l, clip, vp, opacity) {
+    if not st.shown {
+        return true
+    }
+    alloc tol := tolerance(m)
+    alloc p := path_in(node, st, vp, tol)
+    if p == false or length(p.subs) == 0 {
+        return true
+    }
+    alloc subs := p.subs
+    alloc look := cx.look
+    alloc said := look(node)
+    alloc still := has_key(said, "vector-effect") and said["vector-effect"] == "non-scaling-stroke"
+    if st.order[:6] == "stroke" {
+        draw_line(cx, subs, st, m, l, clip, vp, opacity, tol, still)
+        draw_inside(cx, node, subs, st, m, l, clip, vp, opacity)
+    } else {
+        draw_inside(cx, node, subs, st, m, l, clip, vp, opacity)
+        draw_line(cx, subs, st, m, l, clip, vp, opacity, tol, still)
+    }
+    if has_marks(st) and length(p.knots) > 0 {
+        if still {
+            st := {**st}
+            st.width := st.width / path.scale_of(m)
+        }
+        alloc last := length(p.knots) - 1
+        for i, k in p.knots {
+            if i > 0 and i < last {
+                draw_marker(cx, st.marks[1], path.at_knot(p, k), false, st, m, l, clip)
+            }
+        }
+        draw_marker(cx, st.marks[0], path.at_knot(p, p.knots[0]), true, st, m, l, clip)
+        draw_marker(cx, st.marks[2], path.at_knot(p, p.knots[last]), false, st, m, l, clip)
+    }
+    return true
+}
+
+proc has_marks(st) { return st.marks[0] != "none" or st.marks[1] != "none" or st.marks[2] != "none" }
+
+# The <marker> that `v` names, at a knot of a path.
+proc draw_marker(cx, v, at, first, st, m, l, clip) {
+    alloc id := id_in(v)
+    alloc find := cx.find
+    alloc node := id == "" ? false : find(id)
+    if node == false or node.tag != "marker" or id in cx.using or length(cx.using) > 20 or cx.elements <= 0 or cx.pixels <= 0 {
+        return true
+    }
+    alloc orient := attr(node, "orient", "0")
+    alloc turn := number(orient, 0) * PI / 180
+    if orient[:4] == "auto" {
+        # half way between how the path comes and how it goes
+        alloc ways := []
+        for i in [2, 4] {
+            alloc far := sqrt(at[i] * at[i] + at[i + 1] * at[i + 1])
+            append(ways, far == 0 ? 0.0 : at[i] / far)
+            append(ways, far == 0 ? 0.0 : at[i + 1] / far)
+        }
+        alloc x := ways[0] + ways[2]
+        alloc y := ways[1] + ways[3]
+        turn := x == 0 and y == 0 ? 0.0 : maths.atan2(y, x)
+        if first and orient == "auto-start-reverse" {
+            turn += PI
+        }
+    }
+    alloc w := long(attr(node, "markerwidth", "3"), 0, st.size, 3.0)
+    alloc h := long(attr(node, "markerheight", "3"), 0, st.size, 3.0)
+    alloc by := attr(node, "markerunits", "strokeWidth") == "userSpaceOnUse" ? 1.0 : st.width
+    if w <= 0 or h <= 0 or by <= 0 {
+        return true
+    }
+    m := path.times(m, path.times([1.0, 0.0, 0.0, 1.0, at[0], at[1]], [cos(turn) * by, sin(turn) * by, 0 - sin(turn) * by, cos(turn) * by, 0.0, 0.0]))
+    alloc fit := to_view(node, w, h)
+    alloc rx := long(attr(node, "refx", "0"), w, st.size, 0.0)
+    alloc ry := long(attr(node, "refy", "0"), h, st.size, 0.0)
+    m := path.times(m, [1.0, 0.0, 0.0, 1.0, 0 - fit[0] * rx - fit[4], 0 - fit[3] * ry - fit[5]])
+    alloc look := cx.look
+    alloc said := look(node)
+    if not has_key(said, "overflow") or said["overflow"] != "visible" and said["overflow"] != "auto" {
+        alloc p := path.start(0.1)
+        path.rect(p, 0.0, 0.0, w, h, 0, 0)
+        cx.pixels -= cx.w * cx.h
+        clip := both(clip, spread(cx, path.cover(p.subs, m, cx.w, cx.h, false), bytes_repeat(0, cx.w * cx.h)))
+    }
+    append(cx.using, id)
+    alloc size := view_size(node, w, h)
+    within(cx, node, state(first_state(st.color), said, size), path.times(m, fit), l, clip, size)
+    list_pop(cx.using)
+    return true
+}
+
+proc draw_inside(cx, node, subs, st, m, l, clip, vp, opacity) {
+    if st.fill == "none" or st.fill == 0 or node.tag == "line" {
+        return true
+    }
+    charge(cx, subs)
+    alloc map := path.cover(subs, m, cx.w, cx.h, st.fill_even)
+    if map != false {
+        cx.pixels -= map[0] * map[1]
+        layer.paint(l, map, paint_for(cx, st.fill, subs, st, m), opacity * st.fill_opacity, clip)
+    }
+    return true
+}
+
+# Outlines take time as well, even those of which nothing is seen.
+proc charge(cx, subs) {
+    alloc n := 0
+    for sub in subs {
+        n += length(sub[0])
+    }
+    cx.pixels -= n * 10 + length(subs) * 400
+    return subs
+}
+
+proc draw_line(cx, subs, st, m, l, clip, vp, opacity, tol, still) {
+    if st.stroke == "none" or st.stroke == 0 or st.width <= 0 {
+        return true
+    }
+    alloc pen := {width: st.width, cap: st.cap, join: st.join, limit: st.limit, dash: st.dash, offset: st.offset}
+    alloc map := false
+    if still {
+        # as wide as it says, however large the shape is drawn
+        alloc there := []
+        for sub in subs {
+            alloc pts := []
+            for i in 0..length(sub[0]) // 2 {
+                alloc x := sub[0][i * 2]
+                alloc y := sub[0][i * 2 + 1]
+                append(pts, m[0] * x + m[2] * y + m[4])
+                append(pts, m[1] * x + m[3] * y + m[5])
+            }
+            append(there, [pts, sub[1]])
+        }
+        map := path.cover(charge(cx, path.stroke(there, pen, 0.08)), path.SAME, cx.w, cx.h, false)
+    } else {
+        map := path.cover(charge(cx, path.stroke(subs, pen, tol)), m, cx.w, cx.h, false)
+    }
+    if map != false {
+        cx.pixels -= map[0] * map[1]
+        layer.paint(l, map, paint_for(cx, st.stroke, subs, st, m), opacity * st.stroke_opacity, clip)
+    }
+    return true
+}
+
+# --- colours that change ----------------------------------------------------------------------------------
+
+# The paint (see layer.omg) for a colour or for the id of something else.
+proc paint_for(cx, v, subs, st, m) {
+    if type_of(v) == 2 {
+        return layer.plain(v)
+    }
+    alloc find := cx.find
+    alloc node := find(v[0])
+    if node == false or node.tag not in ["lineargradient", "radialgradient", "pattern"] {
+        return layer.plain(type_of(v[1]) == 2 ? v[1] : 0)
+    }
+    alloc box := path.box(subs, path.SAME)
+    # What is as large as the shape is nothing on a shape without a size.
+    # This is for the colour that was given beside it.
+    if box == false or box[2] <= box[0] or box[3] <= box[1] {
+        alloc a := inherited(cx, node).attrs
+        alloc units := node.tag == "pattern" ? "patternunits" : "gradientunits"
+        if not has_key(a, units) or a[units] != "userSpaceOnUse" {
+            return layer.plain(type_of(v[1]) == 2 ? v[1] : 0)
+        }
+    }
+    alloc p := node.tag == "pattern" ? pattern(cx, node, box, st, m) : gradient(cx, node, box, st, m)
+    return p == false ? layer.plain(0) : p
+}
+
+# The attributes of an element, and those it has from the ones it refers
+# to. Where the first of them has children, those are in `kids`.
+proc inherited(cx, node) {
+    alloc out := {attrs: {}, kids: [], tag: node.tag}
+    alloc find := cx.find
+    for turn in 0..10 {
+        for name, v in node.attrs {
+            if not has_key(out.attrs, name) {
+                out.attrs[name] := v
+            }
+        }
+        if length(out.kids) == 0 {
+            for k in node.kids {
+                if k.t == 1 and (k.tag == "stop") == (out.tag != "pattern") {
+                    append(out.kids, k)
+                }
+            }
+        }
+        alloc id := id_in(link_of(node))
+        node := id == "" ? false : find(id)
+        if node == false {
+            break
+        }
+    }
+    return out
+}
+
+proc gradient(cx, node, box, st, m) {
+    alloc g := inherited(cx, node)
+    alloc look := cx.look
+    alloc stops := []
+    alloc last := 0.0
+    for k in g.kids {
+        alloc said := look(k)
+        alloc at := part(attr(k, "offset", "0"))
+        if at < last {
+            at := last
+        }
+        last := at
+        alloc around := has_key(said, "color") ? paint_of(said["color"], st.color) : st.color
+        alloc c := has_key(said, "stop-color") ? paint_of(said["stop-color"], around) : 0xFF000000
+        if type_of(c) != 2 {
+            c := 0xFF000000
+        }
+        if has_key(said, "stop-opacity") {
+            c := floor((c >> 24) * part(said["stop-opacity"]) + 0.5) << 24 | c & 0xFFFFFF
+        }
+        append(stops, [at, c])
+    }
+    if length(stops) == 0 {
+        return false
+    }
+    if length(stops) == 1 and g.tag == "lineargradient" {
+        return layer.plain(stops[0][1])
+    }
+    alloc a := g.attrs
+    alloc whole := cx.vp
+    if not has_key(a, "gradientunits") or a["gradientunits"] != "userSpaceOnUse" {
+        m := path.times(m, [box[2] - box[0], 0.0, 0.0, box[3] - box[1], box[0], box[1]])
+        whole := [1.0, 1.0]
+    }
+    if has_key(a, "gradienttransform") {
+        m := path.times(m, moves(a["gradienttransform"]))
+    }
+    proc at(name, along, otherwise) { return long(has_key(a, name) ? a[name] : otherwise, along, st.size, 0.0) }
+    alloc spread := has_key(a, "spreadmethod") ? a["spreadmethod"] : "pad"
+    if g.tag == "lineargradient" {
+        return layer.linear(at("x1", whole[0], "0%"), at("y1", whole[1], "0%"), at("x2", whole[0], "100%"), at("y2", whole[1], "0%"), stops, spread, m)
+    }
+    alloc cx0 := at("cx", whole[0], "50%")
+    alloc cy0 := at("cy", whole[1], "50%")
+    alloc r := at("r", sqrt((whole[0] * whole[0] + whole[1] * whole[1]) / 2.0), "50%")
+    return layer.radial(cx0, cy0, r, has_key(a, "fx") ? at("fx", whole[0], "") : cx0, has_key(a, "fy") ? at("fy", whole[1], "") : cy0, stops, spread, m)
+}
+
+proc pattern(cx, node, box, st, m) {
+    alloc g := inherited(cx, node)
+    alloc a := g.attrs
+    alloc id := attr(node, "id", "")
+    if box == false or id in cx.using or length(cx.using) > 20 {
+        return false
+    }
+    alloc bw := box[2] - box[0]
+    alloc bh := box[3] - box[1]
+    alloc own := has_key(a, "patternunits") and a["patternunits"] == "userSpaceOnUse"
+    alloc whole := own ? cx.vp : [1.0, 1.0]
+    proc at(name, along) { return has_key(a, name) ? long(a[name], along, st.size, 0.0) : 0.0 }
+    alloc x := at("x", whole[0])
+    alloc y := at("y", whole[1])
+    alloc w := at("width", whole[0])
+    alloc h := at("height", whole[1])
+    if not own {
+        x := box[0] + x * bw
+        y := box[1] + y * bh
+        w := w * bw
+        h := h * bh
+    }
+    if w <= 0 or h <= 0 {
+        return false
+    }
+    if has_key(a, "patterntransform") {
+        m := path.times(m, moves(a["patterntransform"]))
+    }
+    alloc back := path.back(m)
+    if back == false {
+        return false
+    }
+    # one tile, as many pixels large as it takes on the picture
+    alloc tw := ceil(w * sqrt(m[0] * m[0] + m[1] * m[1]) - 0.01)
+    alloc th := ceil(h * sqrt(m[2] * m[2] + m[3] * m[3]) - 0.01)
+    tw := tw < 1 ? 1 : (tw > 2000 ? 2000 : tw)
+    th := th < 1 ? 1 : (th > 2000 ? 2000 : th)
+    cx.pixels -= tw * th
+    alloc to := [tw / w, 0.0, 0.0, th / h, 0 - x * tw / w, 0 - y * th / h]
+    alloc inside := to
+    alloc size := cx.vp
+    if has_key(a, "viewbox") {
+        alloc vb := numbers(a["viewbox"])
+        if length(vb) != 4 or vb[2] <= 0 or vb[3] <= 0 {
+            return false
+        }
+        inside := path.times([tw / w, 0.0, 0.0, th / h, 0.0, 0.0], fitted(vb, w, h, has_key(a, "preserveaspectratio") ? a["preserveaspectratio"] : "xMidYMid meet"))
+        size := [vb[2], vb[3]]
+    } elif has_key(a, "patterncontentunits") and a["patterncontentunits"] == "objectBoundingBox" {
+        inside := path.times(to, [bw, 0.0, 0.0, bh, box[0], box[1]])
+    }
+    alloc tile := layer.make(tw, th)
+    alloc sub := {**cx}
+    sub.w := tw
+    sub.h := th
+    append(cx.using, id)
+    alloc look := cx.look
+    for k in g.kids {
+        element(sub, k, state(first_state(st.color), look(node), size), inside, tile, false, size)
+    }
+    list_pop(cx.using)
+    cx.elements := sub.elements
+    cx.pixels := sub.pixels
+    return layer.tiles(tile, path.times(to, back), false)
+}
+
+# --- filters ------------------------------------------------------------------------------------------------
+#
+# A filter is a list of steps, each of which makes a new picture of the
+# ones before it: a shadow is the picture in black, moved, blurred, and
+# laid under the picture.
+
+# An element drawn and sent through the <filter> `by`, as a layer.
+proc filtered(cx, by, node, st, m, vp) {
+    alloc a := by.attrs
+    alloc own := has_key(a, "filterunits") and a["filterunits"] == "userSpaceOnUse"
+    alloc boxed := has_key(a, "primitiveunits") and a["primitiveunits"] == "objectBoundingBox"
+    alloc b := own and not boxed ? false : extent(cx, node, st, tolerance(m), vp, 0)
+    if b == false and (not own or boxed) {
+        return layer.make(cx.w, cx.h)
+    }
+    alloc whole := own ? cx.vp : [1.0, 1.0]
+    proc at(name, along, otherwise) { return long(has_key(a, name) ? a[name] : otherwise, along, st.size, 0.0) }
+    alloc x := at("x", whole[0], "-10%")
+    alloc y := at("y", whole[1], "-10%")
+    alloc w := at("width", whole[0], "120%")
+    alloc h := at("height", whole[1], "120%")
+    if not own {
+        x := b[0] + x * (b[2] - b[0])
+        y := b[1] + y * (b[3] - b[1])
+        w := w * (b[2] - b[0])
+        h := h * (b[3] - b[1])
+    }
+    alloc sx := sqrt(m[0] * m[0] + m[1] * m[1])
+    alloc sy := sqrt(m[2] * m[2] + m[3] * m[3])
+    alloc way := [m[0], m[1], m[2], m[3]]
+    if boxed {
+        sx := sx * (b[2] - b[0])
+        sy := sy * (b[3] - b[1])
+        way := [m[0] * (b[2] - b[0]), m[1] * (b[2] - b[0]), m[2] * (b[3] - b[1]), m[3] * (b[3] - b[1])]
+    }
+    # what lies outside of the picture can come into it
+    alloc far := 0
+    for k in by.kids {
+        if k.t == 1 and (k.tag == "fegaussianblur" or k.tag == "fedropshadow" or k.tag == "feoffset") {
+            alloc s := numbers(attr(k, "stddeviation", "0"))
+            far += (length(s) > 0 ? abs(s[0]) * 3 : 0) + abs(number(attr(k, "dx", "0"), 0)) + abs(number(attr(k, "dy", "0"), 0))
+        }
+    }
+    far := ceil(far * (sx > sy ? sx : sy))
+    far := far > 300 ? 300 : far
+    alloc big := {**cx}
+    big.w := cx.w + 2 * far
+    big.h := cx.h + 2 * far
+    big.pixels := cx.pixels - big.w * big.h * (length(by.kids) + 1)
+    if big.pixels < 0 {
+        cx.pixels := big.pixels
+        return layer.make(cx.w, cx.h)
+    }
+    alloc wide := path.times([1.0, 0.0, 0.0, 1.0, far * 1.0, far * 1.0], m)
+    alloc source := layer.make(big.w, big.h)
+    inner(big, node, st, wide, source, false, vp, 1.0)
+    alloc last := steps(big, by, source, st, sx, sy, way)
+    cx.pixels := big.pixels
+    cx.elements := big.elements
+    # what lies in the region of the filter, back at the size of the picture
+    alloc p := path.start(1)
+    path.rect(p, x, y, w, h, 0, 0)
+    alloc region := path.cover(p.subs, wide, big.w, big.h, false)
+    alloc cut := layer.make(big.w, big.h)
+    alloc all := layer.tiles(last, path.SAME, true)
+    layer.paint(cut, region, all, 1.0, false)
+    alloc out := layer.make(cx.w, cx.h)
+    for row in 0..cx.h {
+        alloc from := (row + far) * big.w + far
+        for col in 0..cx.w {
+            out.px[row * cx.w + col] := cut.px[from + col]
+        }
+    }
+    return out
+}
+
+# `sx` and `sy` are how large the units of the filter are in pixels, `way`
+# is where they point.
+proc steps(cx, by, source, st, sx, sy, way) {
+    alloc made := {sourcegraphic: source}
+    alloc last := source
+    alloc look := cx.look
+    alloc all := look(by)
+    for k in by.kids {
+        if k.t != 1 {
+            continue
+        }
+        alloc said := look(k)
+        alloc how := has_key(said, "color-interpolation-filters") ? said["color-interpolation-filters"] : (has_key(all, "color-interpolation-filters") ? all["color-interpolation-filters"] : attr(k, "color-interpolation-filters", attr(by, "color-interpolation-filters", "linearRGB")))
+        alloc linear := lower(how) != "srgb"
+        proc input(name) {
+            alloc v := lower(attr(k, name, ""))
+            alloc got := last
+            if v == "sourcealpha" {
+                got := layer.shadow(source)
+            } elif has_key(made, v) {
+                got := made[v]
+            }
+            return linear ? layer.lit(got) : got
+        }
+        alloc color := has_key(said, "flood-color") ? paint_of(said["flood-color"], st.color) : 0xFF000000
+        if type_of(color) == 2 and has_key(said, "flood-opacity") {
+            color := floor((color >> 24) * part(said["flood-opacity"]) + 0.5) << 24 | color & 0xFFFFFF
+        }
+        alloc tag := k.tag
+        alloc now := false
+        proc shifted(l, otherwise) {
+            alloc dx := number(attr(k, "dx", otherwise), 0)
+            alloc dy := number(attr(k, "dy", otherwise), 0)
+            return layer.moved(l, floor(way[0] * dx + way[2] * dy + 0.5), floor(way[1] * dx + way[3] * dy + 0.5))
+        }
+        if tag == "fegaussianblur" {
+            alloc s := numbers(attr(k, "stddeviation", "0"))
+            now := length(s) == 0 ? input("in") : layer.blurred(input("in"), s[0] * sx, (length(s) > 1 ? s[1] : s[0]) * sy)
+        } elif tag == "feoffset" {
+            now := shifted(input("in"), "0")
+        } elif tag == "feflood" {
+            now := layer.make(cx.w, cx.h)
+            alloc px := layer.wet(color)
+            for i in 0..length(now.px) {
+                now.px[i] := px
+            }
+            linear := false
+        } elif tag == "fedropshadow" {
+            alloc s := numbers(attr(k, "stddeviation", "2"))
+            alloc top := input("in")
+            alloc below := shifted(layer.blurred(layer.shadow(top), s[0] * sx, (length(s) > 1 ? s[1] : s[0]) * sy), "2")
+            alloc flood := layer.make(cx.w, cx.h)
+            alloc px := layer.wet(color)
+            for i in 0..length(flood.px) {
+                flood.px[i] := px
+            }
+            now := layer.combined(top, layer.combined(linear ? layer.lit(flood) : flood, below, "in", []), "over", [])
+        } elif tag == "femerge" {
+            now := layer.make(cx.w, cx.h)
+            for one in k.kids {
+                if one.t == 1 {
+                    alloc v := lower(attr(one, "in", ""))
+                    alloc got := v == "sourcealpha" ? layer.shadow(source) : (has_key(made, v) ? made[v] : last)
+                    layer.lay(now, linear ? layer.lit(got) : got, 1.0, false)
+                }
+            }
+        } elif tag == "fecomposite" {
+            now := layer.combined(input("in"), input("in2"), lower(attr(k, "operator", "over")), [number(attr(k, "k1", "0"), 0), number(attr(k, "k2", "0"), 0), number(attr(k, "k3", "0"), 0), number(attr(k, "k4", "0"), 0)])
+        } elif tag == "feblend" {
+            now := layer.blended(input("in"), input("in2"), attr(k, "mode", "normal"))
+        } elif tag == "fecolormatrix" {
+            alloc matrix := color_matrix(attr(k, "type", "matrix"), numbers(attr(k, "values", "")))
+            now := matrix == false ? input("in") : layer.changed(input("in"), proc(c) { return mixed_by(matrix, c) })
+        } elif tag == "fecomponenttransfer" {
+            now := input("in")
+            alloc curves := [false, false, false, false]
+            for one in k.kids {
+                alloc at := one.t == 1 and one.tag in ["fefunca", "fefuncr", "fefuncg", "fefuncb"] ? ["fefunca", "fefuncr", "fefuncg", "fefuncb"] : []
+                for i, name in at {
+                    if name == one.tag {
+                        curves[i] := curve_of(one)
+                    }
+                }
+            }
+            now := layer.changed(now, proc(c) {
+                alloc out := 0
+                for i, curve in curves {
+                    alloc v := c >> 24 - i * 8 & 255
+                    out := out << 8 | (curve == false ? v : curve[v])
+                }
+                return out
+            })
+        } else {
+            continue                 # one that is not here changes nothing
+        }
+        last := linear ? layer.unlit(now) : now
+        if has_key(k.attrs, "result") {
+            made[lower(k.attrs["result"])] := last
+        }
+    }
+    return last
+}
+
+# The twenty numbers of a <feColorMatrix>, or false for none.
+proc color_matrix(kind, v) {
+    if kind == "matrix" {
+        return length(v) == 20 ? v : false
+    }
+    if kind == "luminanceToAlpha" {
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2125, 0.7154, 0.0721, 0, 0]
+    }
+    if length(v) == 0 {
+        return false
+    }
+    alloc s := v[0]
+    alloc c := 1.0
+    alloc n := 0.0
+    if kind == "hueRotate" {
+        c := cos(v[0] * PI / 180)
+        n := sin(v[0] * PI / 180)
+        s := 1.0
+        return [
+            0.213 + c * 0.787 - n * 0.213,
+            0.715 - c * 0.715 - n * 0.715,
+            0.072 - c * 0.072 + n * 0.928,
+            0,
+            0,
+            0.213 - c * 0.213 + n * 0.143,
+            0.715 + c * 0.285 + n * 0.140,
+            0.072 - c * 0.072 - n * 0.283,
+            0,
+            0,
+            0.213 - c * 0.213 - n * 0.787,
+            0.715 - c * 0.715 + n * 0.715,
+            0.072 + c * 0.928 + n * 0.072,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0
+        ]
+    }
+    return [
+        0.213 + 0.787 * s,
+        0.715 - 0.715 * s,
+        0.072 - 0.072 * s,
+        0,
+        0,
+        0.213 - 0.213 * s,
+        0.715 + 0.285 * s,
+        0.072 - 0.072 * s,
+        0,
+        0,
+        0.213 - 0.213 * s,
+        0.715 - 0.715 * s,
+        0.072 + 0.928 * s,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0
+    ]
+}
+
+proc mixed_by(k, c) {
+    alloc a := c >> 24
+    alloc r := c >> 16 & 255
+    alloc g := c >> 8 & 255
+    alloc b := c & 255
+    alloc out := []
+    for i in [15, 0, 5, 10] {
+        append(out, colors.byte_of(k[i] * r + k[i + 1] * g + k[i + 2] * b + k[i + 3] * a + k[i + 4] * 255))
+    }
+    return out[0] << 24 | out[1] << 16 | out[2] << 8 | out[3]
+}
+
+# What one of <feFuncR> and the like makes of 0 to 255.
+proc curve_of(node) {
+    alloc kind := attr(node, "type", "identity")
+    alloc v := numbers(attr(node, "tablevalues", ""))
+    alloc out := []
+    for i in 0..256 {
+        alloc c := i / 255.0
+        if kind == "linear" {
+            c := number(attr(node, "slope", "1"), 1) * c + number(attr(node, "intercept", "0"), 0)
+        } elif kind == "gamma" {
+            c := number(attr(node, "amplitude", "1"), 1) * layer.power(c, number(attr(node, "exponent", "1"), 1)) + number(attr(node, "offset", "0"), 0)
+        } elif kind == "table" and length(v) > 1 {
+            alloc k := floor(c * (length(v) - 1))
+            c := k >= length(v) - 1 ? v[length(v) - 1] : v[k] + (c * (length(v) - 1) - k) * (v[k + 1] - v[k])
+        } elif kind == "discrete" and length(v) > 0 {
+            alloc k := floor(c * length(v))
+            c := v[k >= length(v) ? length(v) - 1 : k]
+        }
+        append(out, colors.byte_of(c * 255))
+    }
+    return out
+}
+
+# --- cutting out ---------------------------------------------------------------------------------------------
+
+# The box around a box after the matrix m.
+proc turned_box(b, m) {
+    return b == false ? false : path.box([[[b[0], b[1], b[2], b[1], b[2], b[3], b[0], b[3]], true]], m)
+}
+
+# The box around everything in an element, in its own units, or false. A
+# child that is turned counts with the box that it has itself, turned.
+proc extent(cx, node, st, tol, vp, deep) {
+    if has_key(UNSEEN, node.tag) or deep > 30 or cx.elements <= 0 {
+        return false
+    }
+    cx.elements -= 1
+    if has_key(SHAPES, node.tag) {
+        alloc subs := path_of(node, st, vp, tol)
+        return subs == false ? false : path.box(subs, path.SAME)
+    }
+    if node.tag == "image" {
+        alloc p := path.start(1)
+        path.rect(p, long(attr(node, "x", "0"), vp[0], st.size, 0.0), long(attr(node, "y", "0"), vp[1], st.size, 0.0), long(attr(node, "width", "0"), vp[0], st.size, 0.0), long(attr(node, "height", "0"), vp[1], st.size, 0.0), 0, 0)
+        return path.box(p.subs, path.SAME)
+    }
+    alloc kids := node.kids
+    alloc inside := path.SAME
+    if node.tag == "svg" and deep > 0 {
+        alloc w := long(attr(node, "width", "100%"), vp[0], st.size, vp[0])
+        alloc h := long(attr(node, "height", "100%"), vp[1], st.size, vp[1])
+        inside := [1.0, 0.0, 0.0, 1.0, long(attr(node, "x", "0"), vp[0], st.size, 0.0), long(attr(node, "y", "0"), vp[1], st.size, 0.0)]
+        inside := path.times(inside, to_view(node, w, h))
+        vp := view_size(node, w, h)
+    }
+    if node.tag == "use" {
+        alloc find := cx.find
+        alloc what := find(id_in(link_of(node)))
+        if what == false {
+            return false
+        }
+        alloc around := {t: 1, tag: "g", attrs: {}, kids: [what]}
+        alloc size := vp
+        alloc to := path.SAME
+        if what.tag == "symbol" {
+            alloc w := long(attr(node, "width", "100%"), vp[0], st.size, vp[0])
+            alloc h := long(attr(node, "height", "100%"), vp[1], st.size, vp[1])
+            around.kids := what.kids
+            to := to_view(what, w, h)
+            size := view_size(what, w, h)
+        }
+        return turned_box(extent(cx, around, st, tol, size, deep + 1), to)
+    }
+    alloc out := false
+    alloc look := cx.look
+    for k in kids {
+        if k.t != 1 {
+            continue
+        }
+        alloc said := look(k)
+        if has_key(said, "display") and said["display"] == "none" {
+            continue
+        }
+        alloc b := extent(cx, k, st, tol, vp, deep + 1)
+        if k.tag == "use" or has_key(said, "transform") {
+            b := turned_box(b, placed_at(k, said, st, vp))
+        }
+        if b != false {
+            if out == false {
+                out := b
+            } else {
+                out := [b[0] < out[0] ? b[0] : out[0], b[1] < out[1] ? b[1] : out[1], b[2] > out[2] ? b[2] : out[2], b[3] > out[3] ? b[3] : out[3]]
+            }
+        }
+    }
+    return inside == path.SAME ? out : turned_box(out, inside)
+}
+
+# Where an element stands, for whoever asks without drawing: `line` is
+# the way down to it, from the outermost <svg>; the rest is as for draw().
+# [the box around it in its own units or false, the matrix from those to
+# `units`, its outline or false].
+proc place_of(line, units, color, look, find) {
+    alloc cx := {look: look, find: find, elements: MOST_ELEMENTS}
+    alloc vb := view_box(line[0])
+    alloc vp := vb == false ? units : [vb[2], vb[3]]
+    alloc m := vb == false ? path.SAME : fitted(vb, units[0], units[1], attr(line[0], "preserveaspectratio", "xMidYMid meet"))
+    alloc st := state(first_state(color), look(line[0]), vp)
+    alloc last := line[length(line) - 1]
+    alloc shift := path.SAME
+    for node in line[1:] {
+        alloc said := look(node)
+        st := state(st, said, vp)
+        if node == last and node.tag == "use" {
+            # its x and y count as inside of it
+            m := path.times(m, has_key(said, "transform") ? moves(said["transform"]) : path.SAME)
+            shift := placed_at(node, {}, st, vp)
+        } else {
+            m := path.times(m, placed_at(node, said, st, vp))
+        }
+        if node.tag == "svg" {
+            alloc w := long(attr(node, "width", "100%"), vp[0], st.size, vp[0])
+            alloc h := long(attr(node, "height", "100%"), vp[1], st.size, vp[1])
+            m := path.times(m, [1.0, 0.0, 0.0, 1.0, long(attr(node, "x", "0"), vp[0], st.size, 0.0), long(attr(node, "y", "0"), vp[1], st.size, 0.0)])
+            m := path.times(m, to_view(node, w, h))
+            vp := view_size(node, w, h)
+        }
+    }
+    alloc subs := has_key(SHAPES, last.tag) ? path_of(last, st, vp, 0.001) : false
+    return [turned_box(extent(cx, last, st, 0.001, vp, 0), shift), m, subs]
+}
+
+# What the <clipPath> `id` leaves of `node`; false when there is no such
+# thing, and then nothing is cut.
+proc clip_map(cx, id, node, st, m, vp, deep) {
+    alloc find := cx.find
+    alloc by := find(id)
+    if by == false or by.tag != "clippath" or deep > 5 {
+        return false
+    }
+    alloc look := cx.look
+    alloc said := look(by)
+    alloc out := bytes_repeat(0, cx.w * cx.h)
+    cx.pixels -= cx.w * cx.h * 2
+    alloc inside := m
+    alloc whole := cx.vp
+    if has_key(by.attrs, "clippathunits") and by.attrs["clippathunits"] == "objectBoundingBox" {
+        alloc b := extent(cx, node, st, tolerance(m), vp, 0)
+        if b == false {
+            return out
+        }
+        inside := path.times(m, [b[2] - b[0], 0.0, 0.0, b[3] - b[1], b[0], b[1]])
+        whole := [1.0, 1.0]
+    }
+    if has_key(said, "transform") {
+        inside := path.times(inside, moves(said["transform"]))
+    }
+    alloc around := state(first_state(0xFF000000), said, whole)
+    for k in by.kids {
+        if k.t == 1 and cx.pixels > 0 {
+            clip_shape(cx, k, around, inside, whole, out, deep)
+        }
+    }
+    if has_key(said, "clip-path") {
+        alloc more := clip_map(cx, id_in(said["clip-path"]), node, st, m, vp, deep + 1)
+        if more != false {
+            return both(out, more)
+        }
+    }
+    return out
+}
+
+# One shape of a <clipPath>, added to what is there.
+proc clip_shape(cx, node, st, m, vp, out, deep) {
+    alloc look := cx.look
+    alloc said := look(node)
+    if has_key(said, "display") and said["display"] == "none" {
+        return true
+    }
+    st := state(st, said, vp)
+    m := path.times(m, placed_at(node, said, st, vp))
+    alloc what := node
+    if node.tag == "use" {
+        alloc find := cx.find
+        what := find(id_in(link_of(node)))
+        if what == false {
+            return true
+        }
+        alloc more := look(what)
+        st := state(st, more, vp)
+        if has_key(more, "transform") {
+            m := path.times(m, moves(more["transform"]))
+        }
+    }
+    if not has_key(SHAPES, what.tag) or not st.shown {
+        return true
+    }
+    alloc subs := path_of(what, st, vp, tolerance(m))
+    if subs == false {
+        return true
+    }
+    alloc map := path.cover(subs, m, cx.w, cx.h, st.clip_even)
+    alloc cut := has_key(said, "clip-path") ? clip_map(cx, id_in(said["clip-path"]), node, st, m, vp, deep + 1) : false
+    if cut == false {
+        spread(cx, map, out)
+        return true
+    }
+    alloc mine := both(spread(cx, map, bytes_repeat(0, cx.w * cx.h)), cut)
+    for i, v in mine {
+        if v > out[i] {
+            out[i] := v
+        }
+    }
+    return true
+}
+
+# What the <mask> `id` leaves of `node`.
+proc mask_map(cx, id, node, st, m, vp) {
+    alloc find := cx.find
+    alloc by := find(id)
+    if by == false or by.tag != "mask" or id in cx.using or length(cx.using) > 20 {
+        return false
+    }
+    alloc a := by.attrs
+    alloc own := has_key(a, "maskunits") and a["maskunits"] == "userSpaceOnUse"
+    alloc boxed := has_key(a, "maskcontentunits") and a["maskcontentunits"] == "objectBoundingBox"
+    alloc b := own and not boxed ? false : extent(cx, node, st, tolerance(m), vp, 0)
+    cx.pixels -= cx.w * cx.h * 3
+    if b == false and (not own or boxed) {
+        return bytes_repeat(0, cx.w * cx.h)
+    }
+    alloc whole := own ? cx.vp : [1.0, 1.0]
+    proc at(name, along, otherwise) { return long(has_key(a, name) ? a[name] : otherwise, along, st.size, 0.0) }
+    alloc x := at("x", whole[0], "-10%")
+    alloc y := at("y", whole[1], "-10%")
+    alloc w := at("width", whole[0], "120%")
+    alloc h := at("height", whole[1], "120%")
+    if not own {
+        x := b[0] + x * (b[2] - b[0])
+        y := b[1] + y * (b[3] - b[1])
+        w := w * (b[2] - b[0])
+        h := h * (b[3] - b[1])
+    }
+    alloc p := path.start(1)
+    path.rect(p, x, y, w, h, 0, 0)
+    alloc region := spread(cx, path.cover(p.subs, m, cx.w, cx.h, false), bytes_repeat(0, cx.w * cx.h))
+    alloc top := layer.make(cx.w, cx.h)
+    alloc look := cx.look
+    alloc said := look(by)
+    alloc inside := boxed ? path.times(m, [b[2] - b[0], 0.0, 0.0, b[3] - b[1], b[0], b[1]]) : m
+    append(cx.using, id)
+    within(cx, by, state(first_state(st.color), said, cx.vp), inside, top, false, boxed ? [1.0, 1.0] : cx.vp)
+    list_pop(cx.using)
+    alloc out := both(region, layer.brightness(top, has_key(said, "mask-type") and said["mask-type"] == "alpha"))
+    if has_key(said, "mask") {
+        alloc more := mask_map(cx, id_in(said["mask"]), node, st, m, vp)
+        if more != false {
+            return both(out, more)
+        }
+    }
+    return out
+}
+
+# --- pictures in pictures -------------------------------------------------------------------------------------
+
+# The picture in a "data:" address as image.omg gives them, or a
+# document of this file, or false.
+proc data_of(address) {
+    address := trim(address)
+    if lower(address[:5]) != "data:" {
+        return false
+    }
+    alloc comma := str_find(address, ",")
+    if comma < 0 {
+        return false
+    }
+    alloc head := lower(address[5:comma])
+    alloc body := address[comma + 1:]
+    alloc b := false
+    if str_find(head, ";base64") >= 0 {
+        try {
+            b := bytes.base64_decode(list_join(words(body), ""))
+        } except e {
+            return false
+        }
+    } else {
+        b := unescaped(string_bytes(body))
+    }
+    return head[:13] == "image/svg+xml" ? read(b) : image.decode(b)
+}
+
+# "%41" as the byte it stands for.
+proc unescaped(b) {
+    alloc out := to_bytes([])
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 37 and i + 2 < length(b) and colors.digit(b[i + 1]) >= 0 and colors.digit(b[i + 2]) >= 0 {
+            append(out, colors.digit(b[i + 1]) * 16 + colors.digit(b[i + 2]))
+            i += 3
+        } else {
+            append(out, b[i])
+            i += 1
+        }
+    }
+    return out
+}
+
+proc draw_image(cx, node, st, m, l, clip, vp, opacity) {
+    if not has_key(node, "data") {
+        node.data := data_of(link_of(node))
+    }
+    alloc im := node.data
+    if im == false or not st.shown or length(cx.using) > 5 {
+        return true
+    }
+    alloc drawn := type_of(im) == 6
+    alloc sz := drawn ? size(im) : [im[0], im[1], im[0] * 1.0 / im[1]]
+    alloc w := long(attr(node, "width", "auto"), vp[0], st.size, -1)
+    alloc h := long(attr(node, "height", "auto"), vp[1], st.size, -1)
+    if w < 0 and h < 0 {
+        w := sz[0]
+        h := sz[1]
+    } elif w < 0 {
+        w := h * sz[2]
+    } elif h < 0 and sz[2] > 0 {
+        h := w / sz[2]
+    }
+    if w <= 0 or h <= 0 {
+        return true
+    }
+    if sz[0] <= 0 or sz[1] <= 0 {
+        sz := [w, h, w / h]
+    }
+    alloc x := long(attr(node, "x", "0"), vp[0], st.size, 0.0)
+    alloc y := long(attr(node, "y", "0"), vp[1], st.size, 0.0)
+    m := path.times(m, [1.0, 0.0, 0.0, 1.0, x, y])
+    alloc fit := fitted([0.0, 0.0, sz[0], sz[1]], w, h, attr(node, "preserveaspectratio", "xMidYMid meet"))
+    alloc full := path.times(m, fit)
+    # as many pixels as there will be on the picture
+    alloc pw := ceil(sz[0] * sqrt(full[0] * full[0] + full[1] * full[1]) - 0.01)
+    alloc ph := ceil(sz[1] * sqrt(full[2] * full[2] + full[3] * full[3]) - 0.01)
+    if pw < 1 or ph < 1 {
+        return true
+    }
+    if drawn {
+        pw := pw > 2000 ? 2000 : pw
+        ph := ph > 2000 ? 2000 : ph
+        cx.pixels -= pw * ph * 10
+        im := picture(im, pw, ph)
+    } elif pw < im[0] or ph < im[1] {
+        im := image.shrink(im, pw < im[0] ? pw : im[0], ph < im[1] ? ph : im[1])
+    }
+    alloc back := path.back(full)
+    if back == false {
+        return true
+    }
+    # what shows is the picture, inside the place that it has
+    alloc p := path.start(1)
+    alloc x0 := fit[4] < 0 ? 0.0 : fit[4]
+    alloc y0 := fit[5] < 0 ? 0.0 : fit[5]
+    alloc x1 := fit[4] + sz[0] * fit[0]
+    alloc y1 := fit[5] + sz[1] * fit[3]
+    path.rect(p, x0, y0, (x1 > w ? w : x1) - x0, (y1 > h ? h : y1) - y0, 0, 0)
+    alloc paint := layer.tiles(layer.of_picture(im), path.times([im[0] * 1.0 / sz[0], 0.0, 0.0, im[1] * 1.0 / sz[1], 0.0, 0.0], back), true)
+    alloc map := path.cover(p.subs, m, cx.w, cx.h, false)
+    if map != false {
+        cx.pixels -= map[0] * map[1]
+        layer.paint(l, map, paint, opacity, clip)
+    }
+    return true
+}
