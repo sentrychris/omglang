@@ -24,12 +24,13 @@ their hand and can delete every file on it anyway, and no other system asks
 here. The service runs this one program and passes nothing on from who asks
 but what goes into the pipe.
 
-**A new stick has one partition with FAT32**, in a table of the old kind
-(MBR), because everything else can read that, up to 2 TiB. exFAT, which
-sticks above 32 GB are sold with, would hold files above 4 GB, and our
-kernel uses such sticks, but this does not make them yet.
+**A new stick has one partition**, in a table of the old kind (MBR), because
+everything else can read that, up to 2 TiB. **It gets FAT32 up to 32 GB and
+exFAT above**, which is what such sticks are sold with, unless the user
+chooses otherwise: FAT32 can be read by everything, exFAT holds files above
+4 GB.
 
-**An encrypted one is LUKS2 with FAT32 inside**, made in the same way as an
+**An encrypted one is LUKS2 with the same inside**, made in the same way as an
 encrypted disk. Linux opens it too. Windows and macOS do not, and the window
 says so before it erases anything.
 
