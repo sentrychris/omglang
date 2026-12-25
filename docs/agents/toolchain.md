@@ -515,8 +515,13 @@ constants, memory and system calls through reserved names (`__peek64`,
 lists, dicts, indexing, builtins, closures,
 `emit` or `try`. A builtin receives each argument as two words (tag,
 payload), returns the payload and sets the global `rt_tag`. A raw proc
-may not have 500 or more locals. Only procs the program reaches are
-linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
+may not have 500 or more locals. Its variables that are used most live in
+registers, which [`homes.omg`](../../src/backends/homes.omg) gives out:
+R8 to R10 to those that are not needed after any call, RBX and R12 to R15
+to those that are worth keeping these for the caller (`WORTH`). A home is
+the only place where such a variable is, so a pending expression refers to
+it as `RK_VAR`, a register that may be read and not changed. Only procs the
+program reaches are linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
 `omg --build --raw` builds a program of your own in it (`generate_raw`);
 `generate_bare` makes a kernel image.
 

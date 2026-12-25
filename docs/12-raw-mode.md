@@ -87,8 +87,13 @@ the interrupt to the code that was interrupted.
 - A proc may not have 500 or more locals.
 
 Arguments are pushed left to right, the caller removes them, and the
-result comes back in RAX. Generated code does not touch RBX or R12 to
-R15.
+result comes back in RAX. A proc brings back what was in RBX and R12 to
+R15; machine code that is called with `__icall` has to do the same. All
+other registers can be overwritten.
+
+The variables of a proc that are used most are in registers and have no
+address, except those that `__addr` is asked for. With `--debug` all of
+them are in the frame, where the debugger finds them.
 
 ## Layouts
 

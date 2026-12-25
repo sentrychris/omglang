@@ -41,6 +41,25 @@ raw_out=$("$OMG_NATIVE" --build --raw "$RAW_W/hello.omg" "$RAW_W/hello" 2>&1)
 [ -n "$raw_runs" ] && raw_out=$("$RAW_W/hello" 2>&1)
 assert_contains "the first program in docs/12-raw-mode.md" "${raw_runs:+Hello from raw mode}" "$raw_out"
 
+# Random procs with many variables, in loops and beside calls: the same ones
+# as ordinary OMG have to give the same numbers.
+raw_random() {
+    local seed out=""
+    for seed in "$@"; do
+        "$OMG_NATIVE" tests/raw/check/random.omg "$seed" 60 plain > "$RAW_W/plain.omg"
+        { cat tests/raw/lib.omg; "$OMG_NATIVE" tests/raw/check/random.omg "$seed" 60 raw; } > "$RAW_W/random.omg"
+        "$OMG_NATIVE" "$RAW_W/plain.omg" > "$RAW_W/plain.out" 2>&1
+        out+=$("$OMG_NATIVE" --build --raw "$RAW_W/random.omg" "$RAW_W/random" 2>&1 | grep -v '^built')
+        out+=$("$RAW_W/random" 2>&1 | diff "$RAW_W/plain.out" - | head -5)
+        [ "$(wc -l < "$RAW_W/plain.out")" = 60 ] || out+="60 lines were expected"
+        [ -n "$out" ] && { out="seed $seed: $out"; break; }
+    done
+    printf '%s' "$out"
+}
+if [ -n "$raw_runs" ]; then
+    assert_eq "360 random procs keep their variables" "" "$(raw_random 1 2 3 4 5 6)"
+fi
+
 section "Raw mode: what only a kernel can run (tests/raw/check)"
 
 raw_out=$("$OMG_NATIVE" tests/raw/check/encodings.omg "$RAW_W/privileged" 2>&1 | tr -d '\r')

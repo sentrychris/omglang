@@ -44,6 +44,7 @@
 # once everything has been emitted.
 
 import "backend.omg" as be
+import "homes.omg" as homes
 import "kinds.omg" as kinds
 import "sources.omg" as sources
 import "dwarf.omg" as dwarf
@@ -1480,12 +1481,13 @@ proc symbols() {
 # new intrinsic goes into the table there as well.
 #
 # Calling convention: arguments are pushed left to right, the caller
-# removes them, the result comes back in RAX. RBX and R12-R15 are not
-# touched by generated code, except that __wincall borrows R12.
+# removes them, the result comes back in RAX. A proc that uses RBX or R12 to
+# R15 brings back what was in them; all others are anybody's.
 #
-# Expressions are evaluated on a small virtual stack whose entries are
-# constants, registers, or memory operands not loaded yet, so that
-# `__peek64(p + 8)` becomes a single instruction.
+# The variables that are used most live in registers (homes.omg), the others
+# in the frame. Expressions are evaluated on a small virtual stack whose
+# entries are constants, registers, variables, or memory operands not loaded
+# yet, so that `__peek64(p + 8)` becomes a single instruction.
 
 alloc RW_INTRINSICS := {
     __peek8: 1, __peek16: 1, __peek32: 1, __peek64: 1,
@@ -1530,6 +1532,7 @@ alloc RK_ADDR  := 3     # [kind, base, disp]     the address of a data / bss ite
 alloc RK_LABEL := 4     # [kind, label]          the address of code
 alloc RK_SPILL := 5     # [kind]                 pushed on the machine stack
 alloc RK_STR   := 6     # [kind, text]           a string literal, not emitted yet
+alloc RK_VAR   := 7     # [kind, reg, disp]      a variable's own register + disp, not to be changed
 
 alloc RW_POOL := [0, 1, 2, 6, 7, 8, 9, 10]    # RAX RCX RDX RSI RDI R8 R9 R10; R11 is scratch
 
@@ -1553,6 +1556,9 @@ alloc rw_stack := []
 alloc rw_sp := 0
 alloc rw_tmp := []             # registers claimed inside one operation
 alloc rw_locals := {}          # name -> displacement from RBP
+alloc rw_homes := {}           # name -> its register, for those that have one
+alloc rw_pool := RW_POOL       # the registers that no variable has
+alloc rw_kept := []            # flat: a register of the caller's, where it is kept in the frame
 alloc rw_var_types := {}       # name -> its type, for those that have a layout
 alloc rw_fn := ""
 alloc rw_at := 0               # index of the instruction being compiled
@@ -2081,7 +2087,7 @@ proc rw_set_field(offset, bits) {
     if a[0] == RK_SPILL {
         rw_reg(rw_sp - 1)      # what is on the machine stack comes off from the top
         rw_reg_d(rw_sp - 2)
-    } elif a[0] != RK_ADDR {
+    } elif a[0] != RK_ADDR and a[0] != RK_VAR {
         rw_reg_d(rw_sp - 2)
     }
     a := rw_stack[rw_sp - 2]
@@ -2093,7 +2099,7 @@ proc rw_set_field(offset, bits) {
 
 proc rw_set_element(size, bits) {
     alloc v := rw_stack[rw_sp - 1]
-    if v[0] != RK_CONST { rw_reg(rw_sp - 1) }
+    if v[0] != RK_CONST and v[0] != RK_VAR { rw_reg(rw_sp - 1) }
     # The address and the index become one entry below the value.
     v := rw_stack[rw_sp - 1]
     alloc held := rw_tmp
@@ -2101,7 +2107,7 @@ proc rw_set_element(size, bits) {
     rw_sp := rw_sp - 1
     rw_scale(size)
     rw_add_sub(true)
-    rw_reg_d(rw_sp - 1)
+    rw_read_d(rw_sp - 1)
     rw_tmp := held
     rw_push(v)
     rw_poke(bits)
@@ -2170,9 +2176,11 @@ proc rw_spill(k) {
             x_lea(e[1], e[1], e[2])
         }
         x_push(e[1])
+    } elif kind == RK_VAR and e[2] == 0 {
+        x_push(e[1])
     } elif kind == RK_MEM {
         x_push_m(e[1], e[2])
-    } elif kind == RK_ADDR {
+    } elif kind == RK_ADDR or kind == RK_VAR {
         x_lea(R11, e[1], e[2])
         x_push(R11)
     } elif kind == RK_LABEL {
@@ -2201,7 +2209,7 @@ proc rw_flush() {
 }
 
 proc rw_alloc() {
-    for r in RW_POOL {
+    for r in rw_pool {
         if rw_reg_busy(r) == false {
             return r
         }
@@ -2224,7 +2232,7 @@ proc rw_load_into(r, e) {
     alloc kind := e[0]
     if kind == RK_CONST {
         x_mov_ri(r, e[1])
-    } elif kind == RK_REG {
+    } elif kind == RK_REG or kind == RK_VAR {
         if e[2] != 0 {
             x_lea(r, e[1], e[2])
         } else {
@@ -2267,18 +2275,67 @@ proc rw_reg(k) {
     return e[1]
 }
 
+# The register of entry `k`, which is only read: for a variable its own.
+proc rw_read(k) {
+    alloc e := rw_stack[k]
+    return e[0] == RK_VAR and e[2] == 0 ? e[1] : rw_reg(k)
+}
+
+# The same with the displacement left over: an entry [_, register, disp].
+proc rw_read_d(k) {
+    alloc e := rw_stack[k]
+    return e[0] == RK_VAR ? e : rw_reg_d(k)
+}
+
 # Move the top entries into the given registers (the deepest of them
 # into regs[0]) and take them off the stack. Everything else is
 # spilled, so every register is free afterwards.
 proc rw_take_fixed(regs) {
-    rw_flush()
     alloc n := length(regs)
-    alloc i := n - 1
-    loop i >= 0 {
-        x_pop(regs[i])
+    alloc first := rw_sp - n
+    if first > 0 { rw_spill_upto(first - 1) }
+    # What is on the machine stack already is at the bottom. The others go
+    # where they belong, each one before its register gets something else.
+    alloc spilled := 0
+    loop spilled < n and rw_stack[first + spilled][0] == RK_SPILL { spilled := spilled + 1 }
+    alloc left := n - spilled
+    alloc loaded := list_repeat(false, n)
+    alloc moved := true
+    loop left > 0 and moved {
+        moved := false
+        alloc i := n - 1
+        loop i >= spilled {
+            if loaded[i] == false and rw_overwrites(regs[i], first, spilled, n, i, loaded) == false {
+                rw_load_into(regs[i], rw_stack[first + i])
+                loaded[i] := true
+                left := left - 1
+                moved := true
+            }
+            i := i - 1
+        }
+    }
+    alloc i := spilled
+    loop i < n {                   # these wait for each other
+        if loaded[i] == false { rw_spill(first + i) }
+        i := i + 1
+    }
+    loop i > 0 {
         i := i - 1
+        if loaded[i] == false { x_pop(regs[i]) }
     }
     rw_sp := rw_sp - n
+}
+
+# Does an entry other than number i, which is still to be moved, need what is
+# in register r?
+proc rw_overwrites(r, first, from, n, i, loaded) {
+    alloc k := from
+    loop k < n {
+        alloc e := rw_stack[first + k]
+        if k != i and loaded[k] == false and (e[0] == RK_REG or e[0] == RK_VAR) and e[1] == r { return true }
+        k := k + 1
+    }
+    return false
 }
 
 proc rw_small(v) {
@@ -2306,10 +2363,37 @@ proc rw_add_sub(is_add) {
         l := rw_stack[rw_sp - 2]
         r := rw_stack[rw_sp - 1]
     }
+    if l[0] == RK_VAR and r[0] == RK_CONST {
+        alloc d := is_add ? l[2] + r[1] : l[2] - r[1]
+        if x_fits32(d) {
+            rw_sp := rw_sp - 1
+            rw_stack[rw_sp - 1] := [RK_VAR, l[1], d]
+            return false
+        }
+    }
+    if is_add and l[0] == RK_VAR and (r[0] == RK_REG or r[0] == RK_VAR) {
+        alloc d := l[2] + r[2]
+        if x_fits32(d) {
+            rw_sp := rw_sp - 1
+            if r[0] == RK_REG {
+                x_alu_rr(ALU_ADD, r[1], l[1])
+                rw_stack[rw_sp - 1] := [RK_REG, r[1], d]
+            } else {
+                rw_sp := rw_sp - 1
+                alloc sum := rw_alloc()
+                x_lea_x(sum, l[1], r[1], 0, d)
+                rw_push([RK_REG, sum, 0])
+            }
+            return false
+        }
+    }
     if r[0] == RK_SPILL or r[0] == RK_ADDR or r[0] == RK_LABEL or r[0] == RK_STR {
         rw_reg_d(rw_sp - 1)
         r := rw_stack[rw_sp - 1]
     } elif r[0] == RK_CONST and x_fits32(r[1]) == false {
+        rw_reg_d(rw_sp - 1)
+        r := rw_stack[rw_sp - 1]
+    } elif r[0] == RK_VAR and r[2] != 0 {
         rw_reg_d(rw_sp - 1)
         r := rw_stack[rw_sp - 1]
     }
@@ -2352,10 +2436,23 @@ proc rw_logic(opname) {
         rw_stack[rw_sp - 1] := l
         l := rw_stack[rw_sp - 2]
         r := rw_stack[rw_sp - 1]
+    } elif l[0] == RK_VAR and r[0] == RK_REG {
+        # The register that may be changed gets the result.
+        rw_reg(rw_sp - 1)
+        rw_stack[rw_sp - 2] := r
+        rw_stack[rw_sp - 1] := l
+        l := rw_stack[rw_sp - 2]
+        r := rw_stack[rw_sp - 1]
+    }
+    if r[0] == RK_CONST and opname == "MUL" and l[0] == RK_VAR and l[2] == 0 and x_fits32(r[1]) {
+        rw_sp := rw_sp - 2
+        alloc product := rw_alloc()
+        x_imul_rri(product, l[1], r[1])
+        rw_push([RK_REG, product, 0])
+        return false
     }
     if r[0] != RK_MEM and (r[0] != RK_CONST or x_fits32(r[1]) == false) {
-        rw_reg(rw_sp - 1)
-        r := rw_stack[rw_sp - 1]
+        r := [RK_REG, rw_read(rw_sp - 1), 0]
     }
     alloc lr := rw_reg(rw_sp - 2)
     if opname == "MUL" {
@@ -2544,13 +2641,12 @@ proc rw_compare(cmp) {
         if cmp == "ULT" { cc := CC_A }
     }
     if r[0] != RK_MEM and (r[0] != RK_CONST or x_fits32(r[1]) == false) {
-        rw_reg(rw_sp - 1)
-        r := rw_stack[rw_sp - 1]
+        r := [RK_REG, rw_read(rw_sp - 1), 0]
     }
     if l[0] == RK_MEM and r[0] == RK_CONST {
         x_alu_mi(ALU_CMP, l[1], l[2], r[1])
     } else {
-        alloc lr := rw_reg(rw_sp - 2)
+        alloc lr := rw_read(rw_sp - 2)
         if r[0] == RK_CONST {
             if r[1] == 0 {
                 x_test_rr(lr, lr)
@@ -2574,7 +2670,7 @@ proc rw_test_top() {
     if e[0] == RK_MEM {
         x_alu_mi(ALU_CMP, e[1], e[2], 0)
     } else {
-        alloc r := rw_reg(rw_sp - 1)
+        alloc r := rw_read(rw_sp - 1)
         x_test_rr(r, r)
     }
     rw_sp := rw_sp - 1
@@ -2705,7 +2801,7 @@ proc rw_peek(size) {
     alloc base := 0
     alloc disp := 0
     alloc r := 0
-    if e[0] == RK_ADDR {
+    if e[0] == RK_ADDR or e[0] == RK_VAR {
         base := e[1]
         disp := e[2]
         r := rw_alloc()
@@ -2728,8 +2824,7 @@ proc rw_poke(size) {
     if size == 64 and v[0] == RK_CONST and x_fits32(v[1]) {
         imm := true
     } else {
-        rw_reg(rw_sp - 1)
-        v := rw_stack[rw_sp - 1]
+        v := [RK_REG, rw_read(rw_sp - 1), 0]
     }
     alloc p := rw_stack[rw_sp - 2]
     alloc base := 0
@@ -2738,7 +2833,7 @@ proc rw_poke(size) {
         base := p[1]
         disp := p[2]
     } else {
-        alloc pe := rw_reg_d(rw_sp - 2)
+        alloc pe := rw_read_d(rw_sp - 2)
         base := pe[1]
         disp := pe[2]
     }
@@ -3409,6 +3504,9 @@ proc rw_intrinsic(name) {
 # --- one proc -------------------------------------------------------------
 
 proc rw_var_entry(name) {
+    if has_key(rw_homes, name) {
+        return [RK_VAR, rw_homes[name], 0]
+    }
     if has_key(rw_locals, name) {
         return [RK_MEM, RBP, rw_locals[name]]
     }
@@ -3427,6 +3525,22 @@ proc rw_var_entry(name) {
 proc rw_store(name) {
     alloc base := BSS
     alloc disp := 0
+    if has_key(rw_homes, name) {
+        alloc e := rw_stack[rw_sp - 1]
+        alloc home := rw_homes[name]
+        alloc i := 0
+        loop i < rw_sp - 1 {
+            if rw_stack[i][0] == RK_VAR and rw_stack[i][1] == home { rw_fail("internal error: a variable changes while it is read") }
+            i := i + 1
+        }
+        if e[0] == RK_VAR and e[1] == home and e[2] != 0 {
+            x_alu_ri(ALU_ADD, home, e[2])
+        } else {
+            rw_load_into(home, e)
+        }
+        rw_sp := rw_sp - 1
+        return false
+    }
     if has_key(rw_locals, name) {
         base := RBP
         disp := rw_locals[name]
@@ -3509,6 +3623,29 @@ proc rw_debug(name, params, lo) {
     gen_debug(gen_symtab[length(gen_symtab) - 1], vars, place)
 }
 
+# The conditional jump number i, taken if cc holds. Returns the last
+# instruction that is done with it: one that only jumps over another jump, as
+# in `if done { break }`, becomes that jump, turned round.
+proc rw_jump_if(cc, i, hi, jl) {
+    alloc to := rw_code[i][1]
+    if to == i + 2 and i + 1 < hi and rw_code[i + 1][0] == "JUMP" and has_key(jl, i + 1) == false {
+        x_jcc(rw_cc_invert(cc), jl[rw_code[i + 1][1]])
+        return i + 1
+    }
+    x_jcc(cc, jl[to])
+    return i
+}
+
+proc rw_return() {
+    alloc i := 0
+    loop i < length(rw_kept) {
+        x_load(rw_kept[i], RBP, rw_kept[i + 1])
+        i := i + 2
+    }
+    x_leave()
+    x_ret()
+}
+
 # Compile instructions [lo, hi) as one proc with the given parameters.
 proc rw_body(name, params, lo, hi, label) {
     rw_fn := name
@@ -3525,6 +3662,10 @@ proc rw_body(name, params, lo, hi, label) {
     }
     # Frame: parameters above the return address, locals below RBP.
     rw_locals := {}
+    rw_homes := name != "" and (x_debug and gen_raw) == false ? homes.choose(rw_code, lo, hi, params, rw_funcs) : {}
+    alloc given := {}
+    for v in rw_homes { given[rw_homes[v]] := true }
+    rw_pool := length(given) == 0 ? RW_POOL : [r for r in RW_POOL if has_key(given, r) == false]
     alloc np := length(params)
     alloc i := 0
     loop i < np {
@@ -3535,11 +3676,20 @@ proc rw_body(name, params, lo, hi, label) {
     if name != "" {
         i := lo
         loop i < hi {
-            if rw_code[i][0] == "STORE_LOCAL" and has_key(rw_locals, rw_code[i][1]) == false {
+            if rw_code[i][0] == "STORE_LOCAL" and has_key(rw_locals, rw_code[i][1]) == false and has_key(rw_homes, rw_code[i][1]) == false {
                 nl := nl + 1
                 rw_locals[rw_code[i][1]] := 0 - 8 * nl
             }
             i := i + 1
+        }
+    }
+    # What the caller has in its registers is kept below the variables.
+    rw_kept := []
+    for r in homes.CALLERS {
+        if has_key(given, r) {
+            nl := nl + 1
+            append(rw_kept, r)
+            append(rw_kept, 0 - 8 * nl)
         }
     }
     x_bind(label)
@@ -3558,6 +3708,14 @@ proc rw_body(name, params, lo, hi, label) {
             rw_fail("too many locals in one runtime proc")
         }
         x_alu_ri(ALU_SUB, RSP, 8 * nl)
+    }
+    i := 0
+    loop i < length(rw_kept) {
+        x_store(RBP, rw_kept[i + 1], rw_kept[i])
+        i := i + 2
+    }
+    for p in params {
+        if has_key(rw_homes, p) { x_load(rw_homes[p], RBP, rw_locals[p]) }
     }
     rw_sp := 0
     rw_tmp := []
@@ -3641,8 +3799,7 @@ proc rw_body(name, params, lo, hi, label) {
                 if next_op == "JUMP_IF_FALSE" {
                     cc := rw_cc_invert(cc)
                 }
-                x_jcc(cc, jl[rw_code[i + 1][1]])
-                i := i + 1
+                i := rw_jump_if(cc, i + 1, hi, jl)
             } else {
                 alloc r := rw_alloc()
                 x_setcc(cc, r)
@@ -3684,11 +3841,7 @@ proc rw_body(name, params, lo, hi, label) {
             } else {
                 rw_test_top()
                 rw_flush()
-                if op == "JUMP_IF_FALSE" {
-                    x_jcc(CC_E, jl[arg])
-                } else {
-                    x_jcc(CC_NE, jl[arg])
-                }
+                i := rw_jump_if(op == "JUMP_IF_FALSE" ? CC_E : CC_NE, i, hi, jl)
             }
         } elif op == "CALL" or op == "TCALL" {
             if has_key(rw_funcs, arg) {
@@ -3708,8 +3861,7 @@ proc rw_body(name, params, lo, hi, label) {
             if op == "TCALL" {
                 rw_load_into(RAX, rw_stack[rw_sp - 1])
                 rw_sp := rw_sp - 1
-                x_leave()
-                x_ret()
+                rw_return()
             }
         } elif op == "ATTR" and type_of(arg) == 5 {
             rw_get_field(arg[0], arg[1])
@@ -3727,12 +3879,10 @@ proc rw_body(name, params, lo, hi, label) {
         } elif op == "RET" {
             rw_load_into(RAX, rw_stack[rw_sp - 1])
             rw_sp := rw_sp - 1
-            x_leave()
-            x_ret()
+            rw_return()
         } elif op == "HALT" {
             x_mov_ri(RAX, 0)
-            x_leave()
-            x_ret()
+            rw_return()
         } else {
             alloc what := op
             if op == "BUILTIN" { what := "the builtin " + instr[1][0] }
