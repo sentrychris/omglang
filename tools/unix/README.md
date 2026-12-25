@@ -32,22 +32,22 @@ mistake, never ignored.
 | `cmp` | `-b -l -s -n BYTES -i SKIP[:SKIP2]` | |
 | `column` | `-c WIDTH -x -L`; `-t -s SIGNS -o TEXT -l COLUMNS -N NAMES -d -R COLUMNS -H COLUMNS -O COLUMNS`; `-J -n NAME` | A list in columns; with `-t` a table; with `-J` the table as JSON |
 | `comm` | `-1 -2 -3 -z`, `--total`, `--check-order`, `--nocheck-order`, `--output-delimiter=TEXT` | |
-| `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
+| `cp` | `-r -a -p -P -f -i -n -L -T -d -l -u -v -t DIR` | `-p` keeps permissions, the times and, for root, the owner. With `-a` and `-d` files that are one with several names stay one. It never writes through a link that came with the same copy, or into its own beginning |
 | `crontab` | `-e -l -r -i -u USER -T FILE -n FILE`, `--next`, `FILE`, `-` | Again and again, at set times. Through a service: [`tools/cron`](../cron/README.md) |
 | `csplit` | `-k -s -z -f BEGINNING -n DIGITS -b FORMAT`, `--suppress-matched` | Cuts at `NUMBER`, `/RE/+N` or `%RE%`, and `{N}` or `{*}` times more. See [expressions](#expressions) |
 | `curl` | `-o FILE -O -J -R -C OFFSET`, `--output-dir`, `--create-dirs`; `-X METHOD -H HEADER -A -e -r -u -b -c -I -G`, `-d` and its like, `--json`, `-F -T`; `-L -f -i -D FILE -s -S -v -w FORMAT -m SECONDS -x PROXY -U`, `--retry`, `--compressed`, `--cacert FILE`, `--resolve`, `--unix-socket`, `--limit-rate` and others, see `--help` | HTTP and HTTPS. See [the network](#the-network) |
 | `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |
 | `date` | `-d DATE -f FILE -r FILE -s DATE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT`, `MMDDhhmm[[CC]YY][.ss]` | `-s` and the bare digits set the clock, for root. Dates are explained [below](#dates) |
-| `dd` | `if= of= bs= ibs= obs= cbs= count= skip= seek= conv= iflag= oflag= status=` | `conv=` has `lcase ucase swab sync noerror notrunc nocreat excl sparse block unblock ascii ebcdic ibm` |
+| `dd` | `if= of= bs= ibs= obs= cbs= count= skip= seek= conv= iflag= oflag= status=` | `conv=` has `lcase ucase swab sync noerror notrunc nocreat excl sparse block unblock ascii ebcdic ibm fsync fdatasync` |
 | `df` | `-a -h -H -k -B UNIT -i -l -P -T -t TYPE -x TYPE`, `--total`, `--output=FIELDS` | |
 | `diff` | `-u -c -U N -C N -e -n -y -q -s -r -N -i -w -b -B -E -Z -I RE -p -F RE -L LABEL -x PATTERN -X FILE -S FILE -W WIDTH -a -d -t -T -P`, `--strip-trailing-cr`, `--left-column`, `--suppress-common-lines` | |
 | `dmesg` | `-t -r -w` | The kernel's messages, from `/dev/kmsg` |
 | `du` | `-a -b -c -h -k -m -s -B UNIT -d LEVELS -D -L -l -S -t SIZE -x -X FILE -0`, `--si`, `--inodes`, `--time`, `--time-style`, `--exclude`, `--files0-from` | |
 | `echo`, `true`, `false` | `-n` | The shell has its own; these are for programs that start others |
 | `ed` | `-E -l -p TEXT -r -s -v` | The editor of lines: all commands of POSIX and those that GNU adds. `-r` runs no programs and stays in the directory |
-| `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | |
-| `git` | `git help -a` lists 119 commands | Keeps versions of files, and shares them: [`tools/git`](../git/README.md) |
+| `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | The command takes its place, in the same process. The same for `nice` and `nohup` |
 | `ex`, `vi`, `view` | `-R -r FILE -c COMMAND -u FILE -n -s -w LINES`, `+COMMAND` | The editor for the terminal, with what people know from vim: [`tools/vi`](../vi/README.md) |
+| `git` | `git help -a` lists 119 commands | Keeps versions of files, and shares them: [`tools/git`](../git/README.md) |
 | `expand`, `unexpand` | `-i -t STOPS`; `-a -t STOPS`, `--first-only` | `-t 4`, `-t 2,8,20`, `-t 4,/8`, `-t 4,+8` |
 | `expr` | | Whole numbers of any size. `:`, `match`, `substr`, `index`, `length` |
 | `file` | `-b -i -L -h -F TEXT -f LIST -n -0`, `--mime-type`, `--mime-encoding` | What is in a file, whatever it is called. Pictures, sound, films, archives, programs, disks, fonts, documents, and texts with their language |
@@ -72,17 +72,20 @@ mistake, never ignored.
 | `kill` | `-SIGNAL -s SIGNAL -l` | By name or number. `kill -- -5` is for the group 5; `-1`, which means every program, is refused |
 | `killall` | `-SIGNAL -I -q -v -w -u USER` | By the exact name |
 | `less`, `more` | `-N -S -i -I -F -X -R`, `+LINE`, `+/TEXT` | See [on a terminal](#on-a-terminal) |
-| `ln` | `-s -f -n -T -v -t DIR` | Only with `-s`: OMG cannot give a file a second name of the other kind yet |
+| `link` | | `ln` without options |
+| `ln` | `-s -f -i -n -r -L -P -T -v -t DIR` | |
 | `ls` | `-1 -a -A -c -C -d -f -F -g -h -H -i -k -l -L -m -n -N -o -p -q -r -R -s -S -t -u -U -v -w COLUMNS -x -X`, `--color`, `--sort`, `--time`, `--time-style`, `--full-time`, `--group-directories-first` | Columns and colours on a terminal, where a sign that the terminal would obey is a `?` |
 | `make` | `-f FILE -C DIR -j COUNT -l LOAD -n -q -t -B -k -S -i -s -w -O KIND -o FILE -W FILE -I DIR -e -E TEXT -L -r -R -p -d -v`, `--trace`, `--no-print-directory`, `--no-silent`, `--warn-undefined-variables` | Makefiles as for GNU make 4.3. See [make](#make) |
 | `man` | `-k -f -w -P PROGRAM` | Shows the pages of [the help](../help/README.md). Pages in the format of roff, which other systems have, it cannot read |
 | `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum` | `-b -t -c -w -z`, `--tag`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | |
 | `mkdir` | `-p -v -m MODE` | |
+| `mkfifo` | `-m MODE` | |
 | `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | |
 | `mv` | `-f -i -n -T -v -t DIR` | To another disk it copies under a passing name, renames, then removes: nothing is lost when that ends in the middle |
 | `nc` | `-u -v -z -C -d -n -N -w SECONDS -q SECONDS -p PORT -4 -6`; `-l -k`; `-U` | TCP, UDP with `-u`, or a socket that is a file. See [the network](#the-network) |
 | `net` | `show`, `dhcp`, `ADDRESS/BITS [ROUTER [NAME-SERVER]]`, `dns ADDRESS`, `ipv6 on` or `off`, `--root DIR` | How the network is, in words, and the settings in `/etc/network`. Only for OMG OS, see [there](../os/README.md) |
 | `nl` | `-b -h -f STYLE -d SIGNS -i STEP -l LINES -n FORM -p -s TEXT -v FIRST -w WIDTH` | |
+| `nice` | `-n N`, `-5` | |
 | `nohup` | | What the program writes to a terminal goes to `nohup.out`, which only you can read |
 | `od` | `-A BASE -j SKIP -N COUNT -t TYPE -v -w WIDTH -S LENGTH`, `--endian`, `-a -b -c -d -f -h -i -l -o -s -x` | |
 | `passwd` | | Your own password, through the [login service](../login/) |
@@ -97,6 +100,7 @@ mistake, never ignored.
 | `printf`, `test` | | The same as in the shell; these are for programs that start others |
 | `ps` | `-e -f -l -o COLUMNS -p NUMBERS`, `aux` | Without options: what runs on this terminal |
 | `readlink`, `realpath` | `-e -f -m -n -z`; `-e -m -s -z` | |
+| `renice` | `-n -p -g -u`, `--relative` | |
 | `rev`, `tac` | `-b -s TEXT` for `tac` | `rev` keeps the bytes of a letter together |
 | `rm` | `-r -f -i -d -v` | Refuses `/`, and the directory you are in or one above it, also through links |
 | `rmdir` | `-p -v`, `--ignore-fail-on-non-empty` | |
@@ -108,18 +112,21 @@ mistake, never ignored.
 | `split` | `-l LINES -b SIZE -C SIZE -n PIECES -a LENGTH -d -x -e -t SIGN`, `--additional-suffix`, `--filter=COMMAND`, `--verbose` | |
 | `ss` | `-t -u -w -x -a -l -n -4 -6 -e -o -p -H -s`, `state NAME`, `exclude NAME`, filters such as `sport = :22 and not dst 10.0.0.0/8` | What sockets there are. How many may wait at a listening one is not known, and shown as 0 |
 | `stat` | `-L -f -t -c FORMAT`, `--printf=FORMAT` | When a file was made is not known |
+| `stty` | `-a -g -F TERMINAL`, all settings that Linux has | The size of a terminal it can say and, so far, not change. The line discipline is always 0 |
 | `strings` | `-a -f -n LENGTH -t BASE` | |
+| `sync` | `-d -f` | |
 | `tail` | `-n LINES -c BYTES -f -F -q -v -z -s SECONDS`, `--pid`, `--retry`, `-5`, `+5` | `-f` looks every second, or as `-s` says |
 | `tar` | `-c -x -t -f FILE -z -j -J -a -v -C DIR -k -m -p -O -h -T FILE -X FILE`, `--exclude`, `--strip-components`, `--owner`, `--group`, `--numeric-owner`, `--mtime`, `--sort=name` and more, see `--help` | See [archives](#archives) |
 | `tee` | `-a -i` | |
 | `time` | `-p -a -o FILE` | The shell has none of its own, so this one also measures no pipelines |
 | `timeout` | `-s SIGNAL -k TIME -p -f -v` | Ends all that the command has started, and passes on the signals that it gets |
 | `top` | `-b -n TIMES -d SECONDS -o ORDER -u USER -p NUMBERS -c -i` | See [on a terminal](#on-a-terminal). `-b` writes lists |
-| `touch` | `-c -m -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
+| `touch` | `-a -c -h -m -d DATE -t STAMP -r FILE`, `--time` | Dates are explained [below](#dates) |
 | `tput` | `-T TERMINAL -S` | `bold`, `setaf 1`, `cols`, `cup 3 7` and so on, for terminals that do what xterm does, and for `dumb` |
 | `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
 | `traceroute` | `-I -F -n -f FIRST -m MOST -q QUESTIONS -N AT-ONCE -p PORT -s ADDRESS -w MOST,HERE,NEAR -4 -6 HOST [BYTES]` | |
 | `tree` | `-a -d -f -F -h -s -L DEPTH`, `--noreport` | |
+| `truncate` | `-c -o -r FILE -s SIZE` | |
 | `tsort` | | |
 | `uname` | `-a -m -n -r -s -v` | |
 | `uniq` | `-c -d -D -u -i -z -f FIELDS -s SIGNS -w SIGNS`, `--group`, `--all-repeated` | |
@@ -242,10 +249,10 @@ unpacked in: names with `..` are refused, and nothing is written through a
 link that came with the same archive. As root `tar` gives files their
 owners back, everybody else gets them as their own.
 
-What they do not do: a second name of a file (a hard link) is unpacked as a
-copy, and packed as a file of its own. Pipes, devices and files with holes
-in GNU's or pax's way are left out, and they say so. A link has the time
-when it was unpacked. No passwords, no archives in several parts, and
+What they do not do: devices and files with holes in GNU's or pax's way are
+left out, and they say so. Several names of one file (hard links) stay that
+in `tar`; where the disk cannot do it they become copies, as they do in
+`zip`. No passwords, no archives in several parts, and
 nothing packed with `compress`, `lzip`, 7-Zip or RAR.
 
 The sources of Linux 6.12, a `.tar.xz` of 148 MB, come out as GNU's `tar`
@@ -391,18 +398,10 @@ unpacks something in a folder where somebody else may write, that person has
 a moment to put a link in the way. `rm -r`, `cp -r`, `mv`, `find`, `chown -R`
 and `chmod -R` hold on to the folders they are in, see below.
 
-`env`, `time`, `timeout` and `nohup` stay while the program they have started
-runs, where GNU's `env` and `nohup` become that program. They pass on the
-signals that they get and end the way it did, but `kill -KILL` reaches only
-them.
+`ls -U` gets the names by the alphabet, not as they lie on the disk.
 
-`touch` sets when a file was changed and not when it was read, so `touch -a`
-says that it cannot, and `ls -U` gets the names by the alphabet, not as they
-lie on the disk.
-
-`dd conv=fsync` says that it cannot wait for the disk. There is no `sync`,
-`truncate`, `link`, `mkfifo`, `nice` or `stty` yet: OMG has no calls for
-these.
+`stty rows` and `stty cols` need a terminal that a program has made itself:
+OMG has no call yet for the size of another one, and `stty` says so.
 
 An address of IPv6 in `https://[...]/` has never been tried with a real server.
 

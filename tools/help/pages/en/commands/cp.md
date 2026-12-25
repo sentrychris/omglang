@@ -9,11 +9,14 @@ A file that is there already is replaced without a question, unless you ask
 for one with `-i`.
 
 - `-r`: folders too
-- `-a`: folders too, with links as links, and rights, times and owners as they
-  are: for a copy of everything
+- `-a`: folders too, with links as links, and rights, times, owners and further
+  names as they are: for a copy of everything
 - `-p`: keeps rights, times and, for root, owners
 - `-P`: copies links as links
 - `-L`: copies what links lead to
+- `-d`: like `-P`, and files that are one with several names stay one, as with `-a`
+- `-l`: makes no copies, but further names of the same files, as [ln](ln.md) does
+- `-u`: only what is newer than the copy that is there
 - `-i`: asks before it replaces something
 - `-n`: replaces nothing
 - `-f`: removes a file that cannot be written to, and makes a new one

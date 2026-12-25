@@ -86,8 +86,8 @@ goes on in the next line.
 - Built in: `.` `:` `[` `alias` `bg` `break` `cd` `command` `continue`
   `echo` `eval` `exec` `exit` `export` `false` `fc` `fg` `getopts` `hash`
   `history` `jobs` `kill` `local` `printf` `pwd` `read` `readonly`
-  `return` `set` `shift` `test` `trap` `true` `type` `umask` `unalias`
-  `unset` `wait`.
+  `return` `set` `shift` `test` `times` `trap` `true` `type` `ulimit`
+  `umask` `unalias` `unset` `wait`.
 
 ## What is missing
 
@@ -104,9 +104,10 @@ goes on in the next line.
   that comes while it runs waits until it has ended. A loop typed at the
   terminal ends when Ctrl-Z halts a program in it; only that program is
   left as a job.
-- `exec program` does not replace the shell. It waits for the program and
-  ends with its status.
-- No `ulimit`, `times`, `fc`, and no `!!`.
+- `exec program` takes the place of the shell, but not in `( … )` or at the
+  end of a pipe in a script, which are no processes of their own: there the
+  shell waits for the program.
+- No `fc`, and no `!!`.
 
 ## How it works
 
@@ -143,7 +144,7 @@ owner can read; above 100,000 bytes in a file with a random name in
 ## How it is tested
 
 `tests/run.sh shell`. Every test script also runs in `dash`, and both
-must print the same and end with the same status: 297 scripts written by
+must print the same and end with the same status: 332 scripts written by
 hand, 25 pipelines of the programs in [`../unix/`](../unix/), and 500
 made up from a seed. Then a program types at it on a terminal and looks
 at the screen. See [`tests/shell/README.md`](../../tests/shell/README.md).
