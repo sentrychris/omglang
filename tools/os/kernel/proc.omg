@@ -40,7 +40,12 @@ alloc FD_DIR           := 3
 # === Console ================================================================
 #
 # What programs print waits in one ring until the desktop shows it. What is
-# typed goes to the foreground program, a line at a time.
+# typed goes to the foreground program, a line at a time, or key by key when the
+# program has asked for that. It does so as on Linux, by changing the termios
+# structure of the terminal. These parts of it mean something here: in the local
+# flags ICANON (lines) and ISIG (Ctrl+C ends the program), and VMIN and VTIME,
+# how many bytes a read waits for and how long. Each program that is started in
+# the foreground finds the usual settings.
 
 alloc CON_OUT_MAX      := 16384           # a power of two, like CON_IN_MAX
 alloc CON_IN_MAX       := 1024
@@ -53,11 +58,40 @@ alloc con_in_head      := 0
 alloc con_in_tail      := 0
 alloc con_in_eof       := 0
 alloc con_fg           := 0               # the process that gets the keyboard, or 0
+alloc con_termios      := 0
+
+alloc TERMIOS_SIZE     := 36
+alloc TERMIOS_LFLAG    := 12
+alloc TERMIOS_VTIME    := 22
+alloc TERMIOS_VMIN     := 23
+alloc LFLAG_ISIG       := 1
+alloc LFLAG_ICANON     := 2
 
 proc proc_init() {
     con_out := kcalloc(CON_OUT_MAX)
     con_in := kcalloc(CON_IN_MAX)
-    return con_out != 0 and con_in != 0
+    con_termios := kcalloc(TERMIOS_SIZE)
+    if con_termios != 0 { con_reset_termios() }
+    return con_out != 0 and con_in != 0 and con_termios != 0
+}
+
+proc con_reset_termios() {
+    alloc t := con_termios
+    __memset(t, 0, TERMIOS_SIZE)
+    __poke32(t, 0x500)                          # ICRNL IXON
+    __poke32(t + 4, 5)                          # OPOST ONLCR
+    __poke32(t + 8, 0xBF)                       # 38400 baud, 8 bits, CREAD
+    __poke32(t + TERMIOS_LFLAG, 0x8A3B)         # ISIG ICANON ECHO and their like
+    # Ctrl+C, Ctrl+\, Delete, Ctrl+U, Ctrl+D, VTIME, VMIN, ...
+    return __memcpy(t + 17, omg_cstr("\x03\x1c\x7f\x15\x04\x00\x01\x00\x11\x13\x1a\x00\x12\x0f\x17\x16"), 16)
+}
+
+proc con_wants_lines() {
+    return (__peek32(con_termios + TERMIOS_LFLAG) & LFLAG_ICANON) != 0
+}
+
+proc con_wants_signals() {
+    return (__peek32(con_termios + TERMIOS_LFLAG) & LFLAG_ISIG) != 0
 }
 
 proc proc_current() {
@@ -126,10 +160,17 @@ proc con_type_eof() {
     return 0
 }
 
-# Read at most one line of what was typed. 0 at the end of input.
-proc con_read(p, dst, n) {
-    if p != con_fg {
+# Read what was typed. 0 at the end of input. `wait` is 0 for a descriptor that
+# is not to wait.
+proc con_read(p, dst, n, wait) {
+    if p != con_fg or n == 0 {
         return 0
+    }
+    if wait == 0 and con_in_head == con_in_tail and con_in_eof == 0 {
+        return 0 - EAGAIN
+    }
+    if con_wants_lines() == 0 {
+        return con_read_keys(p, dst, n)
     }
     alloc flags := hal_irq_save()
     loop con_in_head == con_in_tail and con_in_eof == 0 and __peek64(p + P_KILL) == 0 {
@@ -151,6 +192,43 @@ proc con_read(p, dst, n) {
     }
     hal_irq_restore(flags)
     return i
+}
+
+# The same for a program that reads single keys.
+proc con_read_keys(p, dst, n) {
+    alloc least := __peek8(con_termios + TERMIOS_VMIN)
+    alloc patience := __peek8(con_termios + TERMIOS_VTIME) * 10
+    if least > n { least := n }
+    alloc until := -1
+    if patience > 0 and least == 0 { until := pit_ticks + patience }
+    alloc got := 0
+    alloc flags := hal_irq_save()
+    loop 1 {
+        loop got < n and con_in_tail < con_in_head {
+            __poke8(dst + got, __peek8(con_in + (con_in_tail & (CON_IN_MAX - 1))))
+            con_in_tail += 1
+            got += 1
+            if patience > 0 and least > 0 { until := pit_ticks + patience }
+        }
+        if __peek64(p + P_KILL) != 0 or con_in_eof != 0 {
+            con_in_eof := 0
+            break
+        }
+        if got > 0 and got >= least {
+            break
+        }
+        if least == 0 and patience == 0 {
+            break
+        }
+        alloc left := -1
+        if until >= 0 {
+            left := until - pit_ticks
+            if left <= 0 { break }
+        }
+        sched_wait(CHAN_CON_INPUT, left)
+    }
+    hal_irq_restore(flags)
+    return got
 }
 
 # === Descriptors ============================================================
@@ -313,6 +391,7 @@ proc proc_build_stack(space, line) {
     }
     alloc n := cstr_len(line)
     alloc text := USER_STACK_TOP - 16 - ((n + 16) & (-16))
+    alloc env := text - 64
     alloc vec := kcalloc(8 * 80)
     alloc copy := kcalloc(n + 1)
     if vec == 0 or copy == 0 {
@@ -339,14 +418,20 @@ proc proc_build_stack(space, line) {
         i += 1
     }
     __poke64(vec, argc)
-    # vec: argc, argv..., null, null (no environment), then the auxiliary
+    # vec: argc, argv..., null, the environment, null, then the auxiliary
     # vector: 6 (page size), 4096, 0, 0.
-    alloc k := argc + 3
+    __poke64(vec + (argc + 2) * 8, env)
+    __poke64(vec + (argc + 3) * 8, env + 20)
+    __poke64(vec + (argc + 4) * 8, env + 30)
+    alloc k := argc + 6
     __poke64(vec + k * 8, 6)
     __poke64(vec + (k + 1) * 8, PAGE_SIZE)
     alloc words := k + 4
-    alloc sp := (text - words * 8) & (-16)
+    alloc sp := (env - words * 8) & (-16)
     alloc ok := uvm_copy(space, copy, text, n + 1, UVM_WRITE)
+    if ok != 0 {
+        ok := uvm_copy(space, omg_cstr("TERM=xterm-256color\x00PATH=/bin\x00HOME=/"), env, 37, UVM_WRITE)
+    }
     if ok != 0 {
         ok := uvm_copy(space, vec, sp, words * 8, UVM_WRITE)
     }
@@ -460,6 +545,7 @@ proc proc_spawn(dir, path, line, fg) {
         con_in_head := 0
         con_in_tail := 0
         con_in_eof := 0
+        con_reset_termios()
         con_fg := p
     }
     __poke64(p + P_PID, sched_start(idx))

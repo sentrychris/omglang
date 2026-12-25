@@ -1,0 +1,871 @@
+# tools/os/kernel/vt.omg
+#
+# The screen of OMG Terminal (raw-mode x86-64): a grid of characters, each with
+# its own colours, that understands the escape sequences of an xterm. What
+# scrolls off the top is kept, so that one can look back.
+#
+# gui.omg feeds it bytes with vt_put and draws the grid. Nothing here knows
+# about windows or pixels.
+#
+# A cell is 8 bytes: the character in bits 0 to 15 (Unicode, up to U+FFFF), the
+# colour of the text in 16 to 39, the colour behind it in 40 to 63.
+
+alloc VT_LINES         := 512             # lines kept, the screen included. A power of two
+alloc VT_PARAMS        := 16
+
+alloc VT_DEFAULT_FG    := 0x00E6ECF8      # COL_TEXT
+alloc VT_DEFAULT_BG    := 0x000F121A      # COL_BG_SUB
+
+alloc VT_BOLD          := 1
+alloc VT_DIM           := 2
+alloc VT_INVERSE       := 4
+
+alloc vt_main          := 0               # a ring of VT_LINES lines
+alloc vt_alt_page      := 0               # the alternate screen: vt_max_rows lines
+alloc vt_stride        := 0               # cells in a line, as stored
+alloc vt_max_rows      := 0
+alloc vt_top           := 0               # lines that ever left the top of the screen
+alloc vt_kept          := 0               # how many of those can still be looked at
+alloc vt_rows          := 24
+alloc vt_cols          := 80
+alloc vt_row           := 0
+alloc vt_col           := 0
+alloc vt_wrapping      := 0               # 1: the next character starts a new line first
+alloc vt_first         := 0               # the lines that scroll
+alloc vt_last          := 23
+alloc vt_alt           := 0               # 1: the alternate screen is shown
+alloc vt_cursor        := 1               # 1: the cursor is visible
+alloc vt_autowrap      := 1
+alloc vt_app_keys      := 0               # 1: the arrow keys send ESC O instead of ESC [
+alloc vt_newline       := 1               # 1: a line feed also returns to the first column
+alloc vt_log           := 0               # 1: each finished line goes to COM1
+
+alloc vt_fg            := VT_DEFAULT_FG
+alloc vt_bg            := VT_DEFAULT_BG
+alloc vt_attr          := 0
+alloc vt_fg_index      := -1              # 0 to 7 when it is one of the colours that bold brightens
+
+alloc vt_saved         := 0               # what ESC 7 keeps, for each of the two screens
+alloc vt_state         := 0
+alloc vt_params        := 0
+alloc vt_nparams       := 0
+alloc vt_private       := 0               # the ? or > at the start of a sequence
+alloc vt_u8_left       := 0
+alloc vt_u8            := 0
+alloc vt_graphics      := 0               # 1: letters are line drawing characters
+
+# What the parser is in the middle of.
+alloc VT_GROUND        := 0
+alloc VT_ESC           := 1
+alloc VT_CSI           := 2
+alloc VT_OSC           := 3               # a string that ends with BEL or ESC \
+alloc VT_OSC_ESC       := 4
+alloc VT_CHARSET       := 5               # ESC ( and one more
+alloc VT_SKIP          := 6               # ESC and one more, neither of which matters
+
+# A screen that can grow to max_cols by max_rows. It has that size at first.
+proc vt_init(max_cols, max_rows) {
+    vt_stride := max_cols
+    vt_max_rows := max_rows
+    vt_main := kcalloc(VT_LINES * vt_stride * 8)
+    vt_alt_page := kcalloc(vt_max_rows * vt_stride * 8)
+    vt_params := kcalloc(VT_PARAMS * 8)
+    vt_saved := kcalloc(2 * 48)
+    if vt_main == 0 or vt_alt_page == 0 or vt_params == 0 or vt_saved == 0 {
+        return vt_free()
+    }
+    vt_top := 0
+    vt_kept := 0
+    vt_rows := max_rows
+    vt_cols := max_cols
+    vt_alt := 0
+    vt_end_program()
+    alloc i := 0
+    loop i < VT_LINES {
+        vt_blank(vt_main + i * vt_stride * 8, 0, vt_stride)
+        i += 1
+    }
+    vt_go(0, 0)
+    return 1
+}
+
+proc vt_free() {
+    kfree(vt_main)
+    kfree(vt_alt_page)
+    kfree(vt_params)
+    kfree(vt_saved)
+    vt_main := 0
+    vt_alt_page := 0
+    vt_params := 0
+    vt_saved := 0
+    return 0
+}
+
+# === The Grid ===============================================================
+
+# The cells of a line of the screen. On the main one, line -1 is the last that
+# left it, and so on.
+proc vt_line(row) {
+    if vt_alt != 0 {
+        return vt_alt_page + row * vt_stride * 8
+    }
+    return vt_main + ((vt_top + row) & (VT_LINES - 1)) * vt_stride * 8
+}
+
+proc vt_cell(ch, fg, bg) {
+    return ch | (fg << 16) | (bg << 40)
+}
+
+# Cells from `from` up to `to` become empty, in the colour behind the text.
+proc vt_blank(line, from, to) {
+    alloc cell := vt_cell(32, VT_DEFAULT_FG, vt_bg)
+    alloc i := from
+    loop i < to {
+        __poke64(line + i * 8, cell)
+        i += 1
+    }
+    return 0
+}
+
+# The text of a line, without the spaces at its end. Returns its length.
+proc vt_text(row, dst, max) {
+    alloc line := vt_line(row)
+    alloc n := 0
+    alloc i := 0
+    loop i < vt_cols and i < max - 1 {
+        alloc ch := __peek16(line + i * 8)
+        if ch < 32 or ch > 126 { ch := 63 }
+        __poke8(dst + i, ch)
+        i += 1
+        if ch != 32 { n := i }
+    }
+    __poke8(dst + n, 0)
+    return n
+}
+
+proc vt_log_line(row, label) {
+    alloc buf := kcalloc(vt_stride + 1)
+    if buf != 0 {
+        vt_text(row, buf, vt_stride + 1)
+        ser_puts(label)
+        ser_puts_cstr(buf)
+        ser_nl()
+    }
+    return kfree(buf)
+}
+
+# The whole screen on COM1, for tests.
+proc vt_dump() {
+    alloc row := 0
+    loop row < vt_rows {
+        vt_log_line(row, "[SCREEN] ")
+        row += 1
+    }
+    ser_puts("[SCREEN] cursor ")
+    ser_dec(vt_row)
+    ser_puts(" ")
+    ser_dec(vt_col)
+    return ser_nl()
+}
+
+# Lines `first` to `last` move up by n; what leaves the top of a whole main
+# screen is kept.
+proc vt_scroll_up(first, last, n) {
+    if first == 0 and last == vt_rows - 1 and vt_alt == 0 {
+        loop n > 0 {
+            vt_top += 1
+            if vt_kept < VT_LINES - vt_max_rows { vt_kept += 1 }
+            vt_blank(vt_line(last), 0, vt_stride)
+            n -= 1
+        }
+        return 0
+    }
+    alloc row := first
+    loop row <= last {
+        if row + n <= last {
+            __memcpy(vt_line(row), vt_line(row + n), vt_stride * 8)
+        } else {
+            vt_blank(vt_line(row), 0, vt_stride)
+        }
+        row += 1
+    }
+    return 0
+}
+
+proc vt_scroll_down(first, last, n) {
+    alloc row := last
+    loop row >= first {
+        if row - n >= first {
+            __memcpy(vt_line(row), vt_line(row - n), vt_stride * 8)
+        } else {
+            vt_blank(vt_line(row), 0, vt_stride)
+        }
+        row -= 1
+    }
+    return 0
+}
+
+proc vt_clamp(x, lo, hi) {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+proc vt_go(row, col) {
+    vt_row := vt_clamp(row, 0, vt_rows - 1)
+    vt_col := vt_clamp(col, 0, vt_cols - 1)
+    vt_wrapping := 0
+    return 0
+}
+
+proc vt_line_feed() {
+    if vt_log != 0 and vt_alt == 0 {
+        vt_log_line(vt_row, "[TERM] ")
+    }
+    if vt_row == vt_last {
+        vt_scroll_up(vt_first, vt_last, 1)
+    } elif vt_row < vt_rows - 1 {
+        vt_row += 1
+    }
+    vt_wrapping := 0
+    return 0
+}
+
+# Another size. The text stays as it is, and the cursor on its line: when there
+# is less room, lines leave at the top, and when there is more, they come back.
+proc vt_resize(rows, cols) {
+    rows := vt_clamp(rows, 2, vt_max_rows)
+    cols := vt_clamp(cols, 10, vt_stride)
+    if vt_main == 0 or (rows == vt_rows and cols == vt_cols) {
+        return 0
+    }
+    alloc alt := vt_alt
+    alloc bg := vt_bg
+    alloc row := vt_row
+    vt_bg := VT_DEFAULT_BG
+    if alt != 0 {
+        vt_blank_lines(vt_rows, rows)
+        row := __peek64(vt_saved)
+        vt_alt := 0
+    }
+    alloc moved := 0
+    if rows < vt_rows {
+        moved := row - (rows - 1)
+        if moved < 0 { moved := 0 }
+    } else {
+        moved := vt_rows - rows
+        if moved < 0 - vt_kept { moved := 0 - vt_kept }
+    }
+    vt_top += moved
+    vt_kept := vt_clamp(vt_kept + moved, 0, VT_LINES - vt_max_rows)
+    row -= moved
+    vt_blank_lines(vt_rows - moved, rows)
+    vt_bg := bg
+    if alt != 0 {
+        __poke64(vt_saved, row)
+        vt_alt := 1
+        row := vt_row
+    }
+    vt_rows := rows
+    vt_cols := cols
+    vt_first := 0
+    vt_last := rows - 1
+    return vt_go(row, vt_col)
+}
+
+# === Characters =============================================================
+
+proc vt_emit(ch) {
+    if vt_wrapping != 0 {
+        vt_line_feed()
+        vt_col := 0
+    }
+    alloc fg := vt_fg
+    alloc bg := vt_bg
+    if vt_attr != 0 {
+        if (vt_attr & VT_BOLD) != 0 and vt_fg_index >= 0 {
+            fg := vt_colour(vt_fg_index + 8)
+        }
+        if (vt_attr & VT_DIM) != 0 {
+            # Halfway to the colour behind it.
+            fg := __lsr(fg & 0xFEFEFE, 1) + __lsr(bg & 0xFEFEFE, 1)
+        }
+        if (vt_attr & VT_INVERSE) != 0 {
+            alloc t := fg
+            fg := bg
+            bg := t
+        }
+    }
+    __poke64(vt_line(vt_row) + vt_col * 8, vt_cell(ch, fg, bg))
+    if vt_col < vt_cols - 1 {
+        vt_col += 1
+    } else {
+        vt_wrapping := vt_autowrap
+    }
+    return 0
+}
+
+# One of the 256 colours of an xterm.
+proc vt_colour(n) {
+    if n < 16 {
+        if n == 0 { return 0x001E2433 }
+        if n == 1 { return 0x00E05561 }
+        if n == 2 { return 0x003FB950 }
+        if n == 3 { return 0x00D29922 }
+        if n == 4 { return 0x004C8DFF }
+        if n == 5 { return 0x00B877DB }
+        if n == 6 { return 0x0039C5CF }
+        if n == 7 { return 0x00C9D1D9 }
+        if n == 8 { return 0x006E7681 }
+        if n == 9 { return 0x00FF7B85 }
+        if n == 10 { return 0x0056D364 }
+        if n == 11 { return 0x00F2CC60 }
+        if n == 12 { return 0x0079B8FF }
+        if n == 13 { return 0x00D8A6FF }
+        if n == 14 { return 0x0067E8F9 }
+        return 0x00FFFFFF
+    }
+    if n < 232 {
+        alloc c := n - 16
+        alloc r := __udiv(c, 36)
+        alloc g := __udiv(c - r * 36, 6)
+        alloc b := c - r * 36 - g * 6
+        if r != 0 { r := 55 + r * 40 }
+        if g != 0 { g := 55 + g * 40 }
+        if b != 0 { b := 55 + b * 40 }
+        return (r << 16) | (g << 8) | b
+    }
+    alloc y := 8 + (n - 232) * 10
+    return (y << 16) | (y << 8) | y
+}
+
+# The letters of the DEC line drawing set, as Unicode.
+proc vt_line_drawing(ch) {
+    if ch == 113 { return 0x2500 }        # q
+    if ch == 120 { return 0x2502 }        # x
+    if ch == 108 { return 0x250C }        # l
+    if ch == 107 { return 0x2510 }        # k
+    if ch == 109 { return 0x2514 }        # m
+    if ch == 106 { return 0x2518 }        # j
+    if ch == 116 { return 0x251C }        # t
+    if ch == 117 { return 0x2524 }        # u
+    if ch == 119 { return 0x252C }        # w
+    if ch == 118 { return 0x2534 }        # v
+    if ch == 110 { return 0x253C }        # n
+    if ch == 97  { return 0x2592 }        # a
+    return ch
+}
+
+# One byte of output.
+proc vt_put(byte) {
+    if vt_main == 0 {
+        return 0
+    }
+    if vt_state != VT_GROUND {
+        return vt_escape(byte)
+    }
+    if byte >= 0x80 {
+        if byte < 0xC0 {
+            # The next part of a character.
+            if vt_u8_left == 0 {
+                return 0
+            }
+            vt_u8 := (vt_u8 << 6) | (byte & 0x3F)
+            vt_u8_left -= 1
+            if vt_u8_left != 0 {
+                return 0
+            }
+            if vt_u8 > 0xFFFF { vt_u8 := 63 }
+            return vt_emit(vt_u8)
+        }
+        if byte < 0xE0 {
+            vt_u8 := byte & 0x1F
+            vt_u8_left := 1
+        } elif byte < 0xF0 {
+            vt_u8 := byte & 0x0F
+            vt_u8_left := 2
+        } else {
+            vt_u8 := byte & 0x07
+            vt_u8_left := 3
+        }
+        return 0
+    }
+    vt_u8_left := 0
+    if byte >= 32 {
+        if byte == 127 {
+            return 0
+        }
+        if vt_graphics != 0 {
+            return vt_emit(vt_line_drawing(byte))
+        }
+        return vt_emit(byte)
+    }
+    if byte == 10 or byte == 11 or byte == 12 {
+        vt_line_feed()
+        if vt_newline != 0 { vt_col := 0 }
+        return 0
+    }
+    if byte == 13 {
+        return vt_go(vt_row, 0)
+    }
+    if byte == 8 {
+        return vt_go(vt_row, vt_col - 1)
+    }
+    if byte == 9 {
+        return vt_go(vt_row, (vt_col + 8) & (-8))
+    }
+    if byte == 27 {
+        vt_state := VT_ESC
+    }
+    return 0
+}
+
+# Text of the kernel's own, in one colour.
+proc vt_print(cstr, fg) {
+    alloc was_fg := vt_fg
+    alloc was_attr := vt_attr
+    alloc was_index := vt_fg_index
+    vt_fg := fg
+    vt_attr := 0
+    vt_fg_index := -1
+    alloc i := 0
+    loop __peek8(cstr + i) != 0 {
+        vt_put(__peek8(cstr + i))
+        i += 1
+    }
+    vt_fg := was_fg
+    vt_attr := was_attr
+    vt_fg_index := was_index
+    return i
+}
+
+# === Escape Sequences =======================================================
+
+proc vt_escape(ch) {
+    if vt_state == VT_CSI {
+        return vt_csi_byte(ch)
+    }
+    if vt_state == VT_OSC {
+        if ch == 7 { vt_state := VT_GROUND }
+        if ch == 27 { vt_state := VT_OSC_ESC }
+        return 0
+    }
+    if vt_state == VT_OSC_ESC {
+        vt_state := VT_OSC
+        if ch == 92 { vt_state := VT_GROUND }
+        return 0
+    }
+    if vt_state == VT_CHARSET {
+        vt_graphics := ch == 48                                # 0
+        vt_state := VT_GROUND
+        return 0
+    }
+    if vt_state == VT_SKIP {
+        vt_state := VT_GROUND
+        return 0
+    }
+    vt_state := VT_GROUND
+    if ch == 91 {                                              # [
+        vt_state := VT_CSI
+        vt_nparams := 0
+        vt_private := 0
+        __memset(vt_params, 0, VT_PARAMS * 8)
+        return 0
+    }
+    if ch == 93 or ch == 80 or ch == 94 or ch == 95 {          # ] P ^ _
+        vt_state := VT_OSC
+        return 0
+    }
+    if ch == 40 {                                              # (
+        vt_state := VT_CHARSET
+        return 0
+    }
+    if ch == 41 or ch == 42 or ch == 43 or ch == 35 or ch == 32 or ch == 37 {
+        vt_state := VT_SKIP
+        return 0
+    }
+    if ch == 27 {
+        vt_state := VT_ESC
+        return 0
+    }
+    if ch == 55 { return vt_save() }                           # 7
+    if ch == 56 { return vt_restore() }                        # 8
+    if ch == 68 { return vt_line_feed() }                      # D
+    if ch == 69 {                                              # E
+        vt_line_feed()
+        return vt_go(vt_row, 0)
+    }
+    if ch == 77 {                                              # M
+        if vt_row == vt_first {
+            return vt_scroll_down(vt_first, vt_last, 1)
+        }
+        return vt_go(vt_row - 1, vt_col)
+    }
+    if ch == 99 { return vt_reset() }                          # c
+    return 0
+}
+
+# Everything as at the start, and an empty screen. What scrolled off stays.
+proc vt_reset() {
+    vt_end_program()
+    vt_blank_lines(0, vt_rows)
+    return vt_go(0, 0)
+}
+
+# After a program: nothing that it changed about the terminal stays, but what
+# it printed does.
+proc vt_end_program() {
+    vt_state := VT_GROUND
+    vt_u8_left := 0
+    vt_graphics := 0
+    vt_use_alt(0)
+    vt_fg := VT_DEFAULT_FG
+    vt_bg := VT_DEFAULT_BG
+    vt_attr := 0
+    vt_fg_index := -1
+    vt_first := 0
+    vt_last := vt_rows - 1
+    vt_cursor := 1
+    vt_autowrap := 1
+    vt_app_keys := 0
+    return 0
+}
+
+proc vt_save() {
+    alloc s := vt_saved + vt_alt * 48
+    __poke64(s, vt_row)
+    __poke64(s + 8, vt_col)
+    __poke64(s + 16, vt_fg)
+    __poke64(s + 24, vt_bg)
+    __poke64(s + 32, vt_attr)
+    __poke64(s + 40, vt_fg_index)
+    return 0
+}
+
+proc vt_restore() {
+    alloc s := vt_saved + vt_alt * 48
+    if __peek64(s + 16) == 0 and __peek64(s + 24) == 0 {
+        return vt_go(0, 0)                                     # nothing was saved
+    }
+    vt_fg := __peek64(s + 16)
+    vt_bg := __peek64(s + 24)
+    vt_attr := __peek64(s + 32)
+    vt_fg_index := __peek64(s + 40)
+    return vt_go(__peek64(s), __peek64(s + 8))
+}
+
+# To the alternate screen, which starts empty, or back to the main one, which
+# is as it was.
+proc vt_use_alt(on) {
+    if on == vt_alt {
+        return 0
+    }
+    if on != 0 {
+        vt_save()
+        vt_alt := 1
+        vt_blank_lines(0, vt_rows)
+        return vt_go(0, 0)
+    }
+    vt_alt := 0
+    return vt_restore()
+}
+
+proc vt_blank_lines(from, to) {
+    loop from < to {
+        vt_blank(vt_line(from), 0, vt_stride)
+        from += 1
+    }
+    return 0
+}
+
+proc vt_csi_byte(ch) {
+    if ch >= 48 and ch <= 57 {
+        if vt_nparams == 0 { vt_nparams := 1 }
+        alloc at := vt_params + (vt_nparams - 1) * 8
+        alloc value := __peek64(at) * 10 + ch - 48
+        if value > 9999 { value := 9999 }
+        __poke64(at, value)
+        return 0
+    }
+    if ch == 59 or ch == 58 {
+        if vt_nparams == 0 { vt_nparams := 1 }
+        if vt_nparams < VT_PARAMS { vt_nparams += 1 }
+        return 0
+    }
+    if ch >= 60 and ch <= 63 {
+        vt_private := ch
+        return 0
+    }
+    if ch >= 32 and ch < 48 {
+        # Not one that is known here: it goes on to its last byte.
+        vt_private := 255
+        return 0
+    }
+    if ch == 27 {
+        vt_state := VT_ESC
+        return 0
+    }
+    if ch < 32 {
+        # A control character in the middle still does what it does.
+        vt_state := VT_GROUND
+        vt_put(ch)
+        vt_state := VT_CSI
+        return 0
+    }
+    vt_state := VT_GROUND
+    if vt_private == 0 {
+        return vt_csi(ch, __peek64(vt_params), __peek64(vt_params + 8))
+    }
+    if vt_private == 63 and (ch == 104 or ch == 108) {
+        alloc i := 0
+        loop i < vt_nparams {
+            vt_mode(__peek64(vt_params + i * 8), ch == 104)
+            i += 1
+        }
+    }
+    return 0
+}
+
+proc vt_mode(n, on) {
+    if n == 25 { vt_cursor := on }
+    if n == 7 { vt_autowrap := on }
+    if n == 1 { vt_app_keys := on }
+    if n == 47 or n == 1047 or n == 1049 { vt_use_alt(on) }
+    return 0
+}
+
+# ESC [ a ; b and the letter ch. A count that is left out is 1.
+proc vt_csi(ch, a, b) {
+    alloc n := a
+    if n == 0 { n := 1 }
+    alloc line := vt_line(vt_row)
+    if ch == 109 { return vt_sgr() }                           # m
+    if ch == 72 or ch == 102 {                                 # H f
+        if b == 0 { b := 1 }
+        return vt_go(n - 1, b - 1)
+    }
+    if ch == 65 { return vt_go(vt_row - n, vt_col) }           # A
+    if ch == 66 or ch == 101 { return vt_go(vt_row + n, vt_col) }   # B e
+    if ch == 67 or ch == 97 { return vt_go(vt_row, vt_col + n) }    # C a
+    if ch == 68 { return vt_go(vt_row, vt_col - n) }           # D
+    if ch == 69 { return vt_go(vt_row + n, 0) }                # E
+    if ch == 70 { return vt_go(vt_row - n, 0) }                # F
+    if ch == 71 or ch == 96 { return vt_go(vt_row, n - 1) }    # G `
+    if ch == 100 { return vt_go(n - 1, vt_col) }               # d
+    if ch == 74 {                                              # J
+        if a == 0 {
+            vt_blank(line, vt_col, vt_stride)
+            return vt_blank_lines(vt_row + 1, vt_rows)
+        }
+        if a == 1 {
+            vt_blank_lines(0, vt_row)
+            return vt_blank(line, 0, vt_col + 1)
+        }
+        if a == 3 {
+            vt_kept := 0
+            return 0
+        }
+        return vt_blank_lines(0, vt_rows)
+    }
+    if ch == 75 {                                              # K
+        if a == 0 { return vt_blank(line, vt_col, vt_stride) }
+        if a == 1 { return vt_blank(line, 0, vt_col + 1) }
+        return vt_blank(line, 0, vt_stride)
+    }
+    if ch == 76 or ch == 77 {                                  # L M
+        if vt_row < vt_first or vt_row > vt_last {
+            return 0
+        }
+        if ch == 76 {
+            vt_scroll_down(vt_row, vt_last, n)
+        } elif vt_row == 0 and vt_alt == 0 {
+            # Lines that are deleted are not kept.
+            alloc r := 0
+            loop r <= vt_last {
+                if r + n <= vt_last {
+                    __memcpy(vt_line(r), vt_line(r + n), vt_stride * 8)
+                } else {
+                    vt_blank(vt_line(r), 0, vt_stride)
+                }
+                r += 1
+            }
+        } else {
+            vt_scroll_up(vt_row, vt_last, n)
+        }
+        return vt_go(vt_row, 0)
+    }
+    if ch == 80 {                                              # P: delete characters
+        if n > vt_cols - vt_col { n := vt_cols - vt_col }
+        alloc i := vt_col
+        loop i + n < vt_cols {
+            __poke64(line + i * 8, __peek64(line + (i + n) * 8))
+            i += 1
+        }
+        return vt_blank(line, vt_cols - n, vt_cols)
+    }
+    if ch == 64 {                                              # @: make room for them
+        if n > vt_cols - vt_col { n := vt_cols - vt_col }
+        alloc i := vt_cols - 1
+        loop i - n >= vt_col {
+            __poke64(line + i * 8, __peek64(line + (i - n) * 8))
+            i -= 1
+        }
+        return vt_blank(line, vt_col, vt_col + n)
+    }
+    if ch == 88 {                                              # X
+        if n > vt_cols - vt_col { n := vt_cols - vt_col }
+        return vt_blank(line, vt_col, vt_col + n)
+    }
+    if n > vt_rows and (ch == 83 or ch == 84) { n := vt_rows }
+    if ch == 83 { return vt_scroll_up(vt_first, vt_last, n) }  # S
+    if ch == 84 { return vt_scroll_down(vt_first, vt_last, n) }     # T
+    if ch == 114 {                                             # r
+        if b == 0 or b > vt_rows { b := vt_rows }
+        if n < b {
+            vt_first := n - 1
+            vt_last := b - 1
+            return vt_go(0, 0)
+        }
+        return 0
+    }
+    if ch == 115 { return vt_save() }                          # s
+    if ch == 117 { return vt_restore() }                       # u
+    if ch == 110 {                                             # n: a question
+        if a == 5 { con_type(omg_cstr("\x1b[0n"), 4) }
+        if a == 6 {
+            alloc buf := kcalloc(32)
+            if buf != 0 {
+                cstr_copy_omg(buf, "\x1b[", 32)
+                fmt_dec(buf + cstr_len(buf), vt_row + 1)
+                cstr_cat_omg(buf, ";", 32)
+                fmt_dec(buf + cstr_len(buf), vt_col + 1)
+                cstr_cat_omg(buf, "R", 32)
+                con_type(buf, cstr_len(buf))
+            }
+            kfree(buf)
+        }
+        return 0
+    }
+    if ch == 99 and a == 0 {                                   # c: what are you
+        con_type(omg_cstr("\x1b[?1;2c"), 7)
+    }
+    return 0
+}
+
+# Colours and the like.
+proc vt_sgr() {
+    alloc i := 0
+    loop i == 0 or i < vt_nparams {
+        alloc n := __peek64(vt_params + i * 8)
+        i += 1
+        if n == 0 {
+            vt_fg := VT_DEFAULT_FG
+            vt_bg := VT_DEFAULT_BG
+            vt_fg_index := -1
+            vt_attr := 0
+        } elif n == 1 { vt_attr := vt_attr | VT_BOLD
+        } elif n == 2 { vt_attr := vt_attr | VT_DIM
+        } elif n == 7 { vt_attr := vt_attr | VT_INVERSE
+        } elif n == 22 { vt_attr := vt_attr & VT_INVERSE
+        } elif n == 27 { vt_attr := vt_attr & (VT_BOLD | VT_DIM)
+        } elif n >= 30 and n <= 37 {
+            vt_fg := vt_colour(n - 30)
+            vt_fg_index := n - 30
+        } elif n >= 90 and n <= 97 {
+            vt_fg := vt_colour(n - 82)
+            vt_fg_index := -1
+        } elif n == 39 {
+            vt_fg := VT_DEFAULT_FG
+            vt_fg_index := -1
+        } elif n >= 40 and n <= 47 { vt_bg := vt_colour(n - 40)
+        } elif n >= 100 and n <= 107 { vt_bg := vt_colour(n - 92)
+        } elif n == 49 { vt_bg := VT_DEFAULT_BG
+        } elif n == 38 or n == 48 {
+            alloc colour := -1
+            if __peek64(vt_params + i * 8) == 5 and i + 1 < vt_nparams {
+                colour := vt_colour(__peek64(vt_params + (i + 1) * 8) & 255)
+                i += 2
+            } elif __peek64(vt_params + i * 8) == 2 and i + 3 < vt_nparams {
+                colour := (__peek64(vt_params + (i + 1) * 8) & 255) << 16
+                colour := colour | (__peek64(vt_params + (i + 2) * 8) & 255) << 8
+                colour := colour | __peek64(vt_params + (i + 3) * 8) & 255
+                i += 4
+            } else {
+                return 0
+            }
+            if n == 38 {
+                vt_fg := colour
+                vt_fg_index := -1
+            } else {
+                vt_bg := colour
+            }
+        }
+    }
+    return 0
+}
+
+# === Keys ===================================================================
+
+# What a key sends to a program that reads single keys, as text in `out`.
+# Returns how many bytes.
+proc vt_key(key, out) {
+    if key == KEY_BS {
+        __poke8(out, 127)
+        return 1
+    }
+    if key == (KEY_CTRL_MASK | KEY_BS) {
+        __poke8(out, 8)
+        return 1
+    }
+    if key > 0 and key < 128 {
+        __poke8(out, key)
+        return 1
+    }
+    if (key & KEY_CTRL_MASK) != 0 {
+        alloc ch := key & 255
+        if ch >= 97 and ch <= 122 { ch -= 32 }
+        if (key & 0x100) == 0 and ch >= 64 and ch <= 95 {
+            __poke8(out, ch & 31)
+            return 1
+        }
+        if ch == 32 {
+            __poke8(out, 0)
+            return 1
+        }
+        return 0
+    }
+    alloc last := 0
+    if key == KEY_UP { last := 65 }
+    if key == KEY_DOWN { last := 66 }
+    if key == KEY_RIGHT { last := 67 }
+    if key == KEY_LEFT { last := 68 }
+    if key == KEY_HOME { last := 72 }
+    if key == KEY_END { last := 70 }
+    __poke8(out, 27)
+    __poke8(out + 1, 91)
+    if last != 0 {
+        if vt_app_keys != 0 { __poke8(out + 1, 79) }
+        __poke8(out + 2, last)
+        return 3
+    }
+    if key >= KEY_F1 and key < KEY_F1 + 4 {
+        __poke8(out + 1, 79)
+        __poke8(out + 2, 80 + key - KEY_F1)
+        return 3
+    }
+    alloc n := 0
+    if key == KEY_INS { n := 2 }
+    if key == KEY_DEL { n := 3 }
+    if key == KEY_PGUP { n := 5 }
+    if key == KEY_PGDN { n := 6 }
+    if key == KEY_F1 + 4 { n := 15 }
+    if key >= KEY_F1 + 5 and key <= KEY_F1 + 9 { n := 17 + key - (KEY_F1 + 5) }
+    if key >= KEY_F1 + 10 and key <= KEY_F1 + 11 { n := 23 + key - (KEY_F1 + 10) }
+    if n == 0 {
+        return 0
+    }
+    fmt_dec(out + 2, n)
+    alloc len := cstr_len(out)
+    __poke8(out + len, 126)
+    return len + 1
+}

@@ -32,10 +32,12 @@ proc path_get(p, uva) {
 
 alloc O_ACCMODE        := 3
 alloc O_WRONLY         := 1
+alloc O_RDWR           := 2
 alloc O_CREAT          := 64
 alloc O_EXCL           := 128
 alloc O_TRUNC          := 512
 alloc O_APPEND         := 1024
+alloc O_NONBLOCK       := 2048
 alloc O_DIRECTORY      := 65536
 
 alloc S_IFREG          := 0x81A4          # a file, rw-r--r--
@@ -131,7 +133,10 @@ proc sys_read(p, fd, ubuf, n) {
     if kind == FD_CONSOLE {
         alloc want := n
         if want > PAGE_SIZE { want := PAGE_SIZE }
-        alloc got := con_read(p, __peek64(p + P_BUF), want)
+        alloc got := con_read(p, __peek64(p + P_BUF), want, (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0)
+        if got < 0 {
+            return got
+        }
         if copy_to_user(__peek64(p + P_AS), ubuf, __peek64(p + P_BUF), got) == 0 {
             return 0 - EFAULT
         }
@@ -613,6 +618,136 @@ proc sys_getrandom(p, ubuf, n) {
     return want
 }
 
+# === The Terminal ===========================================================
+
+# Terminal settings and size. Everything else that ioctl can do on Linux is for
+# devices that are not here.
+proc sys_ioctl(p, fd, request, uarg) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_CONSOLE {
+        return 0 - ENOTTY
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if request == 0x5401 {                      # TCGETS
+        if copy_to_user(space, uarg, con_termios, TERMIOS_SIZE) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    if request >= 0x5402 and request <= 0x5404 {        # TCSETS, TCSETSW, TCSETSF
+        if copy_from_user(space, buf, uarg, TERMIOS_SIZE) == 0 {
+            return 0 - EFAULT
+        }
+        if p != con_fg {
+            return 0 - EIO                      # the keyboard is not its
+        }
+        alloc flags := hal_irq_save()
+        __memcpy(con_termios, buf, TERMIOS_SIZE)
+        if request == 0x5404 { con_in_tail := con_in_head }
+        hal_irq_restore(flags)
+        sched_wake(CHAN_DESKTOP)
+        return 0
+    }
+    if request == 0x5413 {                      # TIOCGWINSZ
+        __poke16(buf, vt_rows)
+        __poke16(buf + 2, vt_cols)
+        __poke32(buf + 4, 0)
+        if copy_to_user(space, uarg, buf, 8) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    return 0 - EINVAL
+}
+
+# F_GETFL and F_SETFL, of which O_NONBLOCK and O_APPEND can be changed.
+proc sys_fcntl(p, fd, command, arg) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc flags := __peek64(d + FD_FLAGS)
+    if command == 1 or command == 2 {           # close on exec: there is no exec
+        return 0
+    }
+    if command == 3 {
+        if __peek64(d + FD_KIND) == FD_CONSOLE { flags := flags | O_RDWR }
+        return flags
+    }
+    if command == 4 {
+        alloc may := O_NONBLOCK | O_APPEND
+        __poke64(d + FD_FLAGS, (flags & (-1 ^ may)) | (arg & may))
+        return 0
+    }
+    return 0 - EINVAL
+}
+
+# What a descriptor is ready for, in the bits of poll: 1 to read, 4 to write.
+proc poll_ready(p, fd, events) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 32                               # POLLNVAL
+    }
+    if __peek64(d + FD_KIND) != FD_CONSOLE {
+        return events & 5
+    }
+    alloc ready := events & 4
+    if (events & 1) != 0 and (p != con_fg or con_in_head != con_in_tail or con_in_eof != 0) {
+        ready := ready | 1
+    }
+    return ready
+}
+
+# Wait until one of `n` descriptors is ready, at most `ms` milliseconds, or for
+# ever if that is negative. Returns how many are ready.
+proc sys_poll(p, ufds, n, ms) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if n < 0 or n > 256 {
+        return 0 - EINVAL
+    }
+    if n > 0 {
+        if copy_from_user(space, buf, ufds, n * 8) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    ms := (ms << 32) >> 32                      # an int
+    alloc until := pit_ticks + __udiv(ms + 9, 10) + 1
+    loop 1 {
+        alloc count := 0
+        alloc flags := hal_irq_save()
+        alloc i := 0
+        loop i < n {
+            alloc e := buf + i * 8
+            alloc got := 0
+            if (__peek32(e) >> 31) == 0 {
+                got := poll_ready(p, __peek32(e), __peek16(e + 4))
+            }
+            __poke16(e + 6, got)
+            if got != 0 { count += 1 }
+            i += 1
+        }
+        alloc left := -1
+        if ms >= 0 { left := until - pit_ticks }
+        if count != 0 or ms == 0 or left == 0 or (ms > 0 and left < 0) or __peek64(p + P_KILL) != 0 {
+            hal_irq_restore(flags)
+            if n > 0 {
+                if copy_to_user(space, ufds, buf, n * 8) == 0 {
+                    return 0 - EFAULT
+                }
+            }
+            return count
+        }
+        sched_wait(CHAN_CON_INPUT, left)
+        hal_irq_restore(flags)
+    }
+    return 0
+}
+
 # === Dispatch ===============================================================
 
 proc syscall_run(p, nr, a, b, c, r10) {
@@ -622,12 +757,15 @@ proc syscall_run(p, nr, a, b, c, r10) {
     if nr == 3   { return sys_close(p, a) }
     if nr == 4   { return sys_stat(p, a, b) }
     if nr == 5   { return sys_fstat(p, a, b) }
+    if nr == 7   { return sys_poll(p, a, b, c) }
     if nr == 8   { return sys_lseek(p, a, b, c) }
     if nr == 9   { return sys_mmap(p, b, c, r10) }
     if nr == 11  { return sys_munmap(p, a, b) }
+    if nr == 16  { return sys_ioctl(p, a, b, c) }
     if nr == 35  { return sys_nanosleep(p, a) }
     if nr == 39  { return __peek64(p + P_PID) }
     if nr == 60  { return proc_exit(a & 255) }
+    if nr == 72  { return sys_fcntl(p, a, b, c) }
     if nr == 74 or nr == 75 { return sys_fsync(p, a) }
     if nr == 77  { return sys_truncate_fd(p, a, b) }
     if nr == 79  { return sys_getcwd(p, a, b) }
@@ -644,7 +782,6 @@ proc syscall_run(p, nr, a, b, c, r10) {
     if nr == 228 { return sys_clock_gettime(p, a, b) }
     if nr == 231 { return proc_exit(a & 255) }
     if nr == 318 { return sys_getrandom(p, a, b) }
-    if nr == 16  { return 0 - ENOTTY }          # ioctl: no terminal modes yet
     if nr == 160 { return 0 - EPERM }           # setrlimit
     return 0 - ENOSYS
 }
