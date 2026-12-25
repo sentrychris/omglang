@@ -1,0 +1,439 @@
+;;;omg
+
+# tools/desktop/x11.omg
+#
+# Talk to the window server directly. A program with one window does not
+# need this: `window_open` and its friends do it. It is for programs
+# that `window_open` is too little for, such as the bar with the menu,
+# which has to know what other windows there are, and for tests.
+#
+#   alloc x := x11.connect(none)
+#   alloc id := x11.window(x, 0, 0, 300, 200, 0xFFFFFF, x11.KEYS)
+#   x11.name(x, id, "hello")
+#   x11.show(x, id)
+#   alloc e := x11.event(x, 1000)
+#
+# A connection is a dict. Calls that ask for something wait for the
+# answer and return none when the server says no; the reason is in
+# x.error then.
+
+import "server/wire.omg" as w
+
+alloc ROOT := 0x26
+
+# What to be told about a window: add up those that are wanted.
+alloc KEYS := 3
+alloc BUTTONS := 12
+alloc CROSSING := 48
+alloc MOTION := 64
+alloc EXPOSURE := 32768
+alloc STRUCTURE := 131072
+alloc FOCUS := 0x200000
+alloc PROPERTIES := 0x400000
+
+# The secret for a display, from the file that XAUTHORITY names.
+proc secret(number) {
+    alloc path := env_get("XAUTHORITY")
+    if path == none or path == "" {
+        return to_bytes([])
+    }
+    alloc b := to_bytes([])
+    try {
+        alloc f := file_open(path, "rb")
+        b := file_read(f)
+        file_close(f)
+    } except e {
+        return b
+    }
+    # records of five fields: a kind, an address, a display, a method, a secret
+    alloc at := 0
+    loop at + 2 < length(b) {
+        alloc parts := []
+        at += 2
+        loop length(parts) < 4 and at + 2 <= length(b) {
+            alloc n := b[at] * 256 + b[at + 1]
+            append(parts, b[at + 2:at + 2 + n])
+            at += 2 + n
+        }
+        if length(parts) == 4 {
+            alloc display := bytes_to_string(parts[1])
+            if (display == "" or display == number) and bytes_to_string(parts[2]) == "MIT-MAGIC-COOKIE-1" {
+                return parts[3]
+            }
+        }
+    }
+    return to_bytes([])
+}
+
+# Connect to a display such as "127.0.0.1:20"; none is the one that
+# DISPLAY names. Raises a RuntimeError when that does not work.
+proc connect(display) {
+    display := display == none ? env_get("DISPLAY") : display
+    if display == none {
+        raise("DISPLAY is not set")
+    }
+    alloc colon := str_find(display, ":")
+    if colon < 0 {
+        raise(f"{display} is not a display")
+    }
+    alloc dot := str_find(display, ".", colon)
+    alloc number := dot < 0 ? display[colon + 1:] : display[colon + 1:dot]
+    alloc x := connect_with(display[:colon], int(number), secret(number))
+    if x.error != none {
+        raise(x.error)
+    }
+    return x
+}
+
+proc connect_with(host, number, cookie) {
+    alloc x := {fd: tcp_connect(host == "" ? "127.0.0.1" : host, 6000 + number), seq: 0, have: to_bytes([]),
+                events: [], error: none, atoms: {}, ids: 0, base: 0, open: true, width: 0, height: 0}
+    alloc method := string_bytes("MIT-MAGIC-COOKIE-1")
+    alloc hello := bytes_repeat(0, 12)
+    hello[0] := 108
+    hello[2] := 11
+    if length(cookie) > 0 {
+        hello[6] := length(method)
+        hello[8] := length(cookie)
+        hello := hello + method + bytes_repeat(0, 2) + cookie + bytes_repeat(0, w.pad4(length(cookie)) - length(cookie))
+    }
+    send(x, hello)
+    if not need(x, 8, -1) {
+        x.error := "the server closed the connection"
+        return x
+    }
+    alloc size := 8 + w.u16(x.have, 6) * 4
+    need(x, size, -1)
+    alloc b := taken(x, size)
+    if b[0] != 1 {
+        x.error := bytes_to_string(b[8:8 + b[1]])
+        tcp_close(x.fd)
+        x.open := false
+        return x
+    }
+    x.base := w.u32(b, 12)
+    alloc screen := 40 + w.pad4(w.u16(b, 24)) + b[29] * 8
+    x.width := w.u16(b, screen + 20)
+    x.height := w.u16(b, screen + 22)
+    return x
+}
+
+proc close(x) {
+    if x.open {
+        x.open := false
+        tcp_close(x.fd)
+    }
+    return none
+}
+
+proc send(x, b) {
+    alloc at := 0
+    try {
+        loop at < length(b) {
+            at += tcp_write(x.fd, b, at)
+        }
+    } except e {
+        x.open := false
+    }
+    return none
+}
+
+# Wait until `n` bytes are there, `ms` at most (-1 for as long as it
+# takes).
+proc need(x, n, ms) {
+    alloc end := time_ms() + ms
+    loop length(x.have) < n {
+        if not x.open {
+            return false
+        }
+        if ms >= 0 {
+            alloc left := end - time_ms()
+            alloc [ready, _] := tcp_poll([x.fd], [], left < 0 ? 0 : left)
+            if length(ready) == 0 {
+                return false
+            }
+        }
+        alloc got := to_bytes([])
+        try { got := tcp_read(x.fd, 262144) } except e { }
+        if length(got) == 0 {
+            x.open := false
+            return false
+        }
+        x.have := x.have + got
+    }
+    return true
+}
+
+proc taken(x, n) {
+    alloc b := x.have[:n]
+    x.have := x.have[n:]
+    return b
+}
+
+# A request: its number, its small byte, and the rest as a byte list
+# whose length is a multiple of four.
+proc ask(x, op, small, body) {
+    alloc b := bytes_repeat(0, 4 + length(body))
+    b[0] := op
+    b[1] := small
+    w.put16(b, 2, 1 + length(body) // 4)
+    bytes_copy(body, 0, b, 4, length(body))
+    x.seq := (x.seq + 1) & 65535
+    send(x, b)
+    return none
+}
+
+# Take the next block from the server: an event, an error or a reply.
+proc block(x, ms) {
+    if not need(x, 32, ms) {
+        return none
+    }
+    if x.have[0] == 1 {
+        alloc size := 32 + w.u32(x.have, 4) * 4
+        if not need(x, size, 10000) {
+            return none
+        }
+        return taken(x, size)
+    }
+    return taken(x, 32)
+}
+
+# The answer to the last request, or none when that was an error.
+proc answer(x) {
+    loop true {
+        alloc b := block(x, 10000)
+        if b == none {
+            x.error := "no answer"
+            return none
+        }
+        if b[0] > 1 {
+            append(x.events, b)
+        } elif w.u16(b, 2) == x.seq {
+            if b[0] == 0 {
+                x.error := b[1]
+                return none
+            }
+            return b
+        } elif b[0] == 0 {
+            append(x.events, b)      # an error about something earlier
+        }
+    }
+}
+
+# Wait for the server to have dealt with everything so far. Returns the
+# number of the error that the last request led to, or 0.
+proc settle(x) {
+    alloc before := x.seq
+    ask(x, 43, 0, to_bytes([]))
+    answer(x)
+    alloc keep := []
+    alloc code := 0
+    for b in x.events {
+        if b[0] == 0 {
+            if w.u16(b, 2) == before { code := b[1] }
+        } else {
+            append(keep, b)
+        }
+    }
+    x.events := keep
+    return code
+}
+
+# The next event as a byte list, or none when nothing happens for `ms`.
+# The bytes are those of the X11 protocol; `w.u32` and the like read them.
+proc event(x, ms) {
+    if length(x.events) > 0 {
+        alloc b := x.events[0]
+        list_pop(x.events, 0)
+        return b
+    }
+    return block(x, ms)
+}
+
+proc words(list) {
+    alloc b := bytes_repeat(0, length(list) * 4)
+    for i, v in list {
+        w.put32(b, i * 4, v)
+    }
+    return b
+}
+
+proc padded(b) {
+    return b + bytes_repeat(0, w.pad4(length(b)) - length(b))
+}
+
+# --- what one can ask for -----------------------------------------------------------------
+
+proc atom(x, name) {
+    if not has_key(x.atoms, name) {
+        alloc b := string_bytes(name)
+        alloc head := bytes_repeat(0, 4)
+        w.put16(head, 0, length(b))
+        ask(x, 16, 0, head + padded(b))
+        alloc r := answer(x)
+        if r == none { return 0 }
+        x.atoms[name] := w.u32(r, 8)
+    }
+    return x.atoms[name]
+}
+
+proc atom_name(x, number) {
+    for name, n in x.atoms {
+        if n == number { return name }
+    }
+    ask(x, 17, 0, words([number]))
+    alloc r := answer(x)
+    return r == none ? none : bytes_to_string(r[32:32 + w.u16(r, 8)])
+}
+
+# A new number for something.
+proc fresh(x) {
+    x.ids := x.ids + 1
+    return x.base + x.ids
+}
+
+# Make a window, which is not shown yet. Returns its number.
+proc window(x, left, top, ww, h, back, mask) {
+    alloc id := fresh(x)
+    alloc b := bytes_repeat(0, 36)
+    w.put32(b, 0, id)
+    w.put32(b, 4, ROOT)
+    w.put16(b, 8, left & 65535)
+    w.put16(b, 10, top & 65535)
+    w.put16(b, 12, ww)
+    w.put16(b, 14, h)
+    w.put16(b, 18, 1)
+    w.put32(b, 24, 2050)
+    w.put32(b, 28, back)
+    w.put32(b, 32, mask)
+    ask(x, 1, 0, b)
+    return id
+}
+
+proc show(x, id) {
+    return ask(x, 8, 0, words([id]))
+}
+
+proc hide(x, id) {
+    return ask(x, 10, 0, words([id]))
+}
+
+proc destroy(x, id) {
+    return ask(x, 4, 0, words([id]))
+}
+
+# Ask to be told about a window, also one of another program.
+proc watch(x, id, mask) {
+    return ask(x, 2, 0, words([id, 2048, mask]))
+}
+
+# Set a property: `format` is 8 for text and 32 for a list of numbers.
+proc set_property(x, id, name, kind, format, data) {
+    alloc head := words([id, atom(x, name), atom(x, kind), format, length(data) // (format // 8)])
+    return ask(x, 18, 0, head + padded(data))
+}
+
+proc set_text(x, id, name, text) {
+    return set_property(x, id, name, "UTF8_STRING", 8, string_bytes(text))
+}
+
+proc set_numbers(x, id, name, kind, list) {
+    return set_property(x, id, name, kind, 32, words(list))
+}
+
+proc name(x, id, title) {
+    return set_text(x, id, "_NET_WM_NAME", title)
+}
+
+# What kind of window it is: "DOCK" for a bar, "DESKTOP" for what lies
+# under everything, "NORMAL" for the rest. Before it is shown.
+proc kind(x, id, what) {
+    return set_numbers(x, id, "_NET_WM_WINDOW_TYPE", "ATOM", [atom(x, "_NET_WM_WINDOW_TYPE_" + what)])
+}
+
+# The bytes of a property, or none when there is no such one.
+proc get_property(x, id, name) {
+    ask(x, 20, 0, words([id, atom(x, name), 0, 0, 262144]))
+    alloc r := answer(x)
+    if r == none or w.u32(r, 8) == 0 {
+        return none
+    }
+    return r[32:32 + w.u32(r, 16) * (r[1] // 8)]
+}
+
+proc get_text(x, id, name) {
+    alloc b := get_property(x, id, name)
+    return b == none ? none : bytes_to_string(b)
+}
+
+proc get_numbers(x, id, name) {
+    alloc b := get_property(x, id, name)
+    alloc out := []
+    if b != none {
+        alloc i := 0
+        loop i + 4 <= length(b) {
+            append(out, w.u32(b, i))
+            i += 4
+        }
+    }
+    return out
+}
+
+# The windows on the screen, those that a user would call so.
+proc windows(x) {
+    return get_numbers(x, ROOT, "_NET_CLIENT_LIST")
+}
+
+proc front(x) {
+    alloc list := get_numbers(x, ROOT, "_NET_ACTIVE_WINDOW")
+    return length(list) == 0 ? 0 : list[0]
+}
+
+# Ask the server for something about a window: "_NET_ACTIVE_WINDOW"
+# brings it to the front, "_NET_CLOSE_WINDOW" closes it,
+# "WM_CHANGE_STATE" with [3] minimises it, and "_NET_WM_STATE" with
+# [0 off, 1 on or 2 the other way, atom] changes what it is.
+proc wish(x, id, what, list) {
+    alloc b := bytes_repeat(0, 40)
+    w.put32(b, 0, ROOT)
+    w.put32(b, 4, 0x180000)
+    b[8] := w.CLIENT_MESSAGE
+    b[9] := 32
+    w.put32(b, 12, id)
+    w.put32(b, 16, atom(x, what))
+    for i, v in list {
+        w.put32(b, 20 + i * 4, v)
+    }
+    return ask(x, 25, 0, b)
+}
+
+# Put a picture into a window: four bytes for each pixel, blue first.
+proc put(x, id, data, pw, ph, left, top) {
+    alloc rows := 262000 // (pw * 4)
+    alloc y := 0
+    loop y < ph {
+        alloc n := ph - y < rows ? ph - y : rows
+        alloc b := bytes_repeat(0, 20 + n * pw * 4)
+        w.put32(b, 0, id)
+        w.put16(b, 8, pw)
+        w.put16(b, 10, n)
+        w.put16(b, 12, left & 65535)
+        w.put16(b, 14, (top + y) & 65535)
+        b[17] := 24
+        bytes_copy(data, y * pw * 4, b, 20, n * pw * 4)
+        ask(x, 72, 2, b)
+        y += n
+    }
+    return none
+}
+
+# Hear of a key whatever window is in front. `key` is the number of the
+# key plus 8, and `mods` what is held: 1 Shift, 4 Ctrl, 8 Alt, 64 the
+# key with the logo.
+proc grab_key(x, key, mods) {
+    alloc b := bytes_repeat(0, 12)
+    w.put32(b, 0, ROOT)
+    w.put16(b, 4, mods)
+    b[6] := key
+    return ask(x, 33, 0, b)
+}

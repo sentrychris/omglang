@@ -1,0 +1,489 @@
+;;;omg
+
+# tools/desktop/server/input.omg
+#
+# What the user does with the mouse and the keyboard, and who hears of
+# it: the server itself, when it is about the frame of a window or one
+# of its own shortcuts, and otherwise the program that the window
+# belongs to.
+
+import "wire.omg" as w
+import "peers.omg" as peers
+import "screen.omg" as screen
+import "windows.omg" as windows
+import "frames.omg" as frames
+import "keyboard.omg" as keyboard
+import "requests.omg" as requests
+
+alloc SHIFT := 1
+alloc CAPS := 2
+alloc CTRL := 4
+alloc ALT := 8
+alloc NUM := 16
+alloc SUPER := 64
+alloc ALTGR := 128
+
+alloc WANTS_ENTER := 16
+alloc WANTS_LEAVE := 32
+
+# The keys that are held down with others, by number.
+alloc MODIFIERS := {"42": 1, "54": 1, "29": 4, "97": 4, "56": 8, "125": 64, "126": 64, "100": 128}
+
+alloc TAB := 15
+alloc F4 := 62
+alloc F10 := 68
+
+alloc DOUBLE := 400                  # two clicks within this many ms are a double click
+
+alloc st := {
+    x: 0, y: 0, buttons: 0,
+    locks: 0, forced: -1,            # Caps Lock and Num Lock; what is held, when a caller says so
+    grab: false,                     # the window that gets the pointer while a button is down
+    drag: false,                     # the window that is being moved or given another size
+    pressed: "",                     # the button of a frame that went down
+    under: false, over: false,       # the window the pointer is in, and whose button it is on
+    clicked: 0, clicked_id: 0,
+    round: false, round_at: 0,       # the windows Alt+Tab goes through
+    front: false                     # the window that had the keyboard when we last looked
+}
+alloc held := {}                     # keys that are down: by number, the window that heard of it
+
+proc setup() {
+    st.x := screen.width() // 2
+    st.y := screen.height() // 2
+    windows.move_pointer(st.x, st.y)
+    return none
+}
+
+# What is held down, as X11 programs are told: a bit for each.
+proc mods() {
+    if st.forced >= 0 {
+        return st.forced | st.buttons
+    }
+    alloc m := st.locks | st.buttons
+    for key, win in held {
+        if has_key(MODIFIERS, key) {
+            m := m | MODIFIERS[key]
+        }
+    }
+    return m
+}
+
+# Tell a window about a key, a button or the pointer.
+proc report(win, wants, code, detail, state) {
+    return windows.tell(win, wants, code, detail, proc(b) {
+        w.put32(b, 4, windows.now())
+        w.put32(b, 8, windows.ROOT)
+        w.put32(b, 12, win.id)
+        w.put16(b, 20, st.x)
+        w.put16(b, 22, st.y)
+        w.put16(b, 24, st.x - win.x)
+        w.put16(b, 26, st.y - win.y)
+        w.put16(b, 28, state)
+        b[30] := 1
+        if code == 7 or code == 8 {
+            b[31] := 3
+        }
+    })
+}
+
+proc alive(win) {
+    return win != false and win.mapped and windows.find(win.id) != false
+}
+
+# --- the pointer ------------------------------------------------------------------------
+
+alloc SHAPES := {n: "size-v", s: "size-v", e: "size-h", w: "size-h",
+                 nw: "size-down", se: "size-down", ne: "size-up", sw: "size-up"}
+
+# Look again what the pointer is on: after it moved, or after windows
+# did.
+proc look() {
+    if st.drag != false {
+        return none
+    }
+    alloc win := st.grab
+    alloc part := "in"
+    if win == false {
+        alloc [found, where] := windows.at(st.x, st.y)
+        win := found
+        part := where
+    }
+    hover(win, part)
+    alloc now := part == "in" ? win : false
+    if not same(now, st.under) {
+        if alive(st.under) {
+            report(st.under, WANTS_LEAVE, 8, 0, mods())
+        }
+        st.under := now
+        if now != false {
+            report(now, WANTS_ENTER, 7, 0, mods())
+        }
+    }
+    if part == "in" {
+        windows.set_cursor(win.cursor)
+    } elif has_key(SHAPES, part) {
+        windows.set_cursor(SHAPES[part])
+    } else {
+        windows.set_cursor("arrow")
+    }
+    return none
+}
+
+proc same(a, b) {
+    if a == false or b == false {
+        return type_of(a) == type_of(b)
+    }
+    return a.id == b.id
+}
+
+# The button in a frame that the pointer is on lights up.
+proc hover(win, part) {
+    alloc over := part == "close" or part == "max" or part == "min" ? part : ""
+    if st.over != false and (over == "" or not same(st.over, win)) {
+        light(st.over, "")
+        st.over := false
+    }
+    if over != "" {
+        light(win, over)
+        st.over := win
+    }
+    return none
+}
+
+proc light(win, over) {
+    if win.over != over {
+        win.over := over
+        win.bar := false
+        windows.touch(win)
+    }
+    return none
+}
+
+proc pointer(x, y) {
+    x := x < 0 ? 0 : (x >= screen.width() ? screen.width() - 1 : x)
+    y := y < 0 ? 0 : (y >= screen.height() ? screen.height() - 1 : y)
+    if x == st.x and y == st.y {
+        return none
+    }
+    st.x := x
+    st.y := y
+    windows.move_pointer(x, y)
+    if st.drag != false {
+        st.drag.moved := true
+        return none
+    }
+    look()
+    if st.under != false {
+        alloc wants := w.WANTS_MOTION | (st.buttons != 0 ? w.WANTS_BUTTON_MOTION : 0)
+        report(st.under, wants, w.MOTION, 0, mods())
+    }
+    return none
+}
+
+proc button(n, down) {
+    alloc state := mods()
+    alloc bit := 128 << n
+    if down {
+        if st.drag != false or st.pressed != "" {
+            return none
+        }
+        if st.grab != false {
+            st.buttons := st.buttons | bit
+            report(st.grab, w.WANTS_BUTTON_PRESS, w.BUTTON_PRESS, n, state)
+            return none
+        }
+        alloc [win, part] := windows.at(st.x, st.y)
+        if win == false {
+            return none
+        }
+        if win.layer == windows.NORMAL {
+            windows.activate(win)
+        }
+        if part == "in" {
+            st.buttons := st.buttons | bit
+            st.grab := win
+            look()
+            report(win, w.WANTS_BUTTON_PRESS, w.BUTTON_PRESS, n, state)
+        } elif n == 1 {
+            frame_down(win, part)
+        }
+        return none
+    }
+    if n == 1 and st.drag != false {
+        drag_now()
+        st.drag := false
+        look()
+        return none
+    }
+    if n == 1 and st.pressed != "" {
+        alloc [win, part] := windows.at(st.x, st.y)
+        alloc was := st.pressed
+        st.pressed := ""
+        if win != false and f"{part} {win.id}" == was {
+            frame_click(win, part)
+        }
+        look()
+        return none
+    }
+    if st.grab != false and (st.buttons & bit) != 0 {
+        st.buttons := st.buttons & (-1 ^ bit)
+        if alive(st.grab) {
+            report(st.grab, w.WANTS_BUTTON_RELEASE, w.BUTTON_RELEASE, n, state)
+        }
+        if st.buttons == 0 {
+            st.grab := false
+            look()
+        }
+    }
+    return none
+}
+
+# A notch of the wheel: 1 away from the user, -1 towards. X11 has two
+# more buttons for that.
+proc wheel(turn) {
+    alloc [win, part] := windows.at(st.x, st.y)
+    if win != false and part == "in" {
+        alloc n := turn > 0 ? 4 : 5
+        report(win, w.WANTS_BUTTON_PRESS, w.BUTTON_PRESS, n, mods())
+        report(win, w.WANTS_BUTTON_RELEASE, w.BUTTON_RELEASE, n, mods() | (128 << n))
+    }
+    return none
+}
+
+# --- frames ---------------------------------------------------------------------------------
+
+proc frame_down(win, part) {
+    if part == "close" or part == "max" or part == "min" {
+        st.pressed := f"{part} {win.id}"
+        return none
+    }
+    if part == "title" {
+        alloc t := time_ms()
+        if st.clicked_id == win.id and t - st.clicked < DOUBLE {
+            st.clicked_id := 0
+            windows.maximise(win, not win.max)
+            return none
+        }
+        st.clicked := t
+        st.clicked_id := win.id
+    }
+    st.drag := {win: win, part: part, px: st.x, py: st.y, x: win.x, y: win.y, w: win.w, h: win.h, moved: false}
+    return none
+}
+
+proc frame_click(win, part) {
+    if part == "close" {
+        windows.close(win)
+    } elif part == "max" {
+        windows.maximise(win, not win.max)
+    } else {
+        windows.minimise(win)
+    }
+    return none
+}
+
+# Move the window that is being dragged to where the pointer is. This
+# happens once for each picture and not for each step of the mouse,
+# because a window of another size has to be drawn by its program.
+proc drag_now() {
+    alloc d := st.drag
+    if d == false or not d.moved {
+        return none
+    }
+    d.moved := false
+    alloc win := d.win
+    if not alive(win) or win.min or win.full {
+        st.drag := false
+        return none
+    }
+    alloc dx := st.x - d.px
+    alloc dy := st.y - d.py
+    alloc [ax, ay, aw, ah] := windows.work_area()
+    if d.part == "title" {
+        if win.max {
+            if abs(dx) < 8 and abs(dy) < 8 {
+                return none
+            }
+            # it comes off the edge, and stays under the pointer
+            alloc share := (d.px - win.x) * 1000 // win.w
+            windows.maximise(win, false)
+            d.x := d.px - win.w * share // 1000
+            d.y := ay + frames.TITLE
+        }
+        alloc [x, y] := windows.reachable(d.x + dx, d.y + dy, win.w)
+        windows.place(win, x, y, win.w, win.h)
+        return none
+    }
+    alloc x0 := d.x
+    alloc y0 := d.y
+    alloc x1 := d.x + d.w
+    alloc y1 := d.y + d.h
+    alloc least_w := windows.SMALLEST_W
+    alloc least_h := windows.SMALLEST_H
+    for c in d.part {
+        if c == "w" { x0 := x0 + dx > x1 - least_w ? x1 - least_w : x0 + dx }
+        if c == "e" { x1 := x1 + dx < x0 + least_w ? x0 + least_w : x1 + dx }
+        if c == "s" { y1 := y1 + dy < y0 + least_h ? y0 + least_h : y1 + dy }
+        if c == "n" {
+            y0 := y0 + dy > y1 - least_h ? y1 - least_h : y0 + dy
+            y0 := y0 < ay + frames.TITLE ? ay + frames.TITLE : y0
+        }
+    }
+    windows.place(win, x0, y0, x1 - x0, y1 - y0)
+    return none
+}
+
+# --- keys ---------------------------------------------------------------------------------------
+
+# A key went down or up. A key that is held down goes down again and
+# again.
+proc key(code, down) {
+    follow()
+    alloc state := mods()
+    alloc name := f"{code}"
+    if not down {
+        if not has_key(held, name) {
+            return none
+        }
+        alloc win := held[name]
+        dict_delete(held, name)
+        if win != false and alive(win) {
+            report(win, w.WANTS_KEY_RELEASE, w.KEY_RELEASE, code + 8, state)
+        }
+        if has_key(MODIFIERS, name) and MODIFIERS[name] == ALT {
+            st.round := false
+        }
+        return none
+    }
+    alloc again := has_key(held, name)
+    if not again {
+        if code == 58 { st.locks := st.locks ^ CAPS }
+        if code == 69 { st.locks := st.locks ^ NUM }
+    }
+    if shortcut(code, state, again) {
+        held[name] := false
+        return none
+    }
+    alloc win := again ? held[name] : windows.front()
+    held[name] := win
+    if win != false and alive(win) {
+        report(win, w.WANTS_KEY_PRESS, w.KEY_PRESS, code + 8, state)
+    }
+    return none
+}
+
+# A key together with what is held, from a caller that knows both.
+proc key_with(code, down, state) {
+    st.forced := state
+    key(code, down)
+    st.forced := -1
+    return none
+}
+
+# When another window has come to the front, the one before it is told
+# that its keys are up, because it will not hear when they are.
+proc follow() {
+    alloc old := st.front
+    alloc now := windows.front()
+    if same(old, now) {
+        return none
+    }
+    st.front := now
+    if old != false {
+        for name, win in held {
+            if win != false and same(win, old) {
+                if alive(old) {
+                    report(old, w.WANTS_KEY_RELEASE, w.KEY_RELEASE, int(name) + 8, mods())
+                }
+                held[name] := false
+            }
+        }
+    }
+    return none
+}
+
+proc shortcut(code, state, again) {
+    alloc plain := state & (SHIFT | CTRL | ALT | SUPER)
+    if code == TAB and (plain == ALT or plain == ALT | SHIFT) {
+        turn(plain == ALT ? 1 : -1)
+        return true
+    }
+    alloc win := windows.front()
+    if code == F4 and plain == ALT {
+        if win != false and not again {
+            windows.close(win)
+        }
+        return true
+    }
+    if code == F10 and plain == ALT {
+        if win != false and not again {
+            windows.maximise(win, not win.max)
+        }
+        return true
+    }
+    alloc g := requests.grabbed(code + 8, plain)
+    if g != false {
+        alloc p := g[0]
+        alloc b := w.event(p.seq, w.KEY_PRESS, code + 8)
+        w.put32(b, 4, windows.now())
+        w.put32(b, 8, windows.ROOT)
+        w.put32(b, 12, g[1])
+        w.put16(b, 20, st.x)
+        w.put16(b, 22, st.y)
+        w.put16(b, 28, state)
+        b[30] := 1
+        peers.send(p, b)
+        return true
+    }
+    return false
+}
+
+# Alt+Tab: the window used before this one, and the one before that as
+# long as Alt stays down.
+proc turn(step) {
+    if st.round == false {
+        st.round := windows.latest()
+        st.round_at := 0
+    }
+    alloc n := length(st.round)
+    alloc tries := 0
+    loop tries < n {
+        st.round_at := (st.round_at + step + n) % n
+        alloc win := st.round[st.round_at]
+        if alive(win) {
+            windows.activate(win)
+            break
+        }
+        tries += 1
+    }
+    if st.forced >= 0 {
+        st.round := false              # nobody will tell us when Alt goes up
+    }
+    return none
+}
+
+# Windows came, went or moved: do not hold on to one that is gone, and
+# look again what is under the pointer.
+proc tidy() {
+    follow()
+    if st.grab != false and not alive(st.grab) {
+        st.grab := false
+        st.buttons := 0
+    }
+    if st.drag != false and not alive(st.drag.win) {
+        st.drag := false
+    }
+    if st.under != false and not alive(st.under) {
+        st.under := false
+    }
+    if st.over != false and not alive(st.over) {
+        st.over := false
+    }
+    look()
+    return none
+}
+
+proc place() {
+    return [st.x, st.y]
+}
