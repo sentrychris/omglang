@@ -69,7 +69,7 @@ alloc SV_ACTIVE         := 0              # u32: 0 or 1
 alloc SV_WAVE           := 4              # u32: WAVE_* (0..3)
 alloc SV_VOL            := 8              # u32: 0..100
 alloc SV_HZ             := 12             # u32: frequency in Hz
-alloc SV_PHASE          := 16             # u64: 0..65535 phase accumulator
+alloc SV_PHASE          := 16             # u64: how far into the wave, 1 << 32 is once around
 alloc SV_PHASE_INC      := 24             # u64: per-sample phase step
 alloc SV_SAMPLES_LEFT   := 32             # u64: remaining samples
 alloc SV_TOTAL_SAMP     := 40             # u64: initial total samples
@@ -82,11 +82,26 @@ alloc sb16_ver_min      := 0
 alloc sb16_half         := 0
 alloc sb16_irqs         := 0
 
+# The sound card that plays, if there is one. The PC speaker is not a card: it
+# plays one note at a time, all of them equally loud.
+alloc SND_NONE          := 0
+alloc SND_SB16          := 1
+alloc SND_HDA           := 2              # hda.omg
+alloc snd_card          := 0
+
+alloc SYNTH_MIX_MAX     := 2048           # most samples that synth_mix makes at once
+alloc SYNTH_LOUDEST     := 30_720         # of a wave, 120 / 128 of full scale
+
+alloc synth_rate        := 11025          # samples a second, as the card wants them
 alloc synth_voices      := 0              # 4 x 48-byte voice table
-alloc synth_sine_tbl    := 0              # 256 B biased (+128) sine table
+alloc synth_sine_tbl    := 0              # 257 x i64, once around a sine
 alloc synth_scope_buf   := 0              # 128 signed bytes (-128..+127)
-alloc synth_mix_buf     := 0              # 2,048 x i64 mix scratch buffer
+alloc synth_mix_buf     := 0              # SYNTH_MIX_MAX x i64
 alloc synth_scope_seq   := 0              # Monotonic scope update counter
+alloc synth_scope_next  := 0              # the 128 bytes that are being collected
+alloc synth_scope_have  := 0              # how many of them there are
+alloc synth_scope_rest  := 0              # samples to let pass before the next picture
+alloc synth_scope_flat  := 1              # 1: nothing plays, and the scope shows that
 
 # === Real CPUID & Calibrated MHz ============================================
 
@@ -421,85 +436,92 @@ proc synth_init() {
     } else {
         __memset(synth_voices, 0, SYNTH_VOICES * SYNTH_VOICE_SIZE)
     }
-    if synth_sine_tbl == 0 {
-        synth_sine_tbl := kcalloc(256)
-    }
     if synth_scope_buf == 0 {
         synth_scope_buf := kcalloc(SYNTH_SCOPE_LEN)
     } else {
         __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
     }
+    if synth_scope_next == 0 {
+        synth_scope_next := kcalloc(SYNTH_SCOPE_LEN)
+    }
     if synth_mix_buf == 0 {
-        synth_mix_buf := kcalloc(SB_HALF_BYTES * 8)
+        synth_mix_buf := kcalloc(SYNTH_MIX_MAX * 8)
     }
     synth_scope_seq := 0
-
-    # Precompute 256-entry signed sine wave (-120..+120, stored biased +128)
-    # using Bhaskara's pure-integer approximation (max error < 0.2 LSB).
     if synth_sine_tbl != 0 {
-        alloc i := 0
-        loop i < 256 {
-            alloc t := i
-            alloc neg := 0
-            if t >= 128 {
-                t -= 128
-                neg := 1
-            }
-            alloc p := t * (128 - t)
-            alloc num := 1920 * p
-            alloc den := 81920 - 4 * p
-            alloc v := __udiv(num + __lsr(den, 1), den)
-            if neg != 0 {
-                v := 0 - v
-            }
-            __poke8(synth_sine_tbl + i, (128 + v) & 0xFF)
-            i += 1
-        }
+        return 1
     }
+
+    # Once around a sine in 256 steps, and the first step again at the end. The
+    # formula is Bhaskara's, which needs no fractions and is off by 0.2 % at most.
+    alloc table := kcalloc(257 * 8)
+    if table == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < 256 {
+        alloc t := i & 127
+        alloc p := t * (128 - t)
+        alloc v := __udiv(16 * SYNTH_LOUDEST * p, 81920 - 4 * p)
+        if i >= 128 {
+            v := 0 - v
+        }
+        __poke64(table + i * 8, v)
+        i += 1
+    }
+    synth_sine_tbl := table
     return 1
 }
 
-proc synth_wave_sample(wave, idx) {
+# How far a wave is from its middle, -SYNTH_LOUDEST to +SYNTH_LOUDEST.
+proc synth_wave_at(wave, phase) {
+    alloc at := __lsr(phase, 16) & 0xFFFF       # 65,536 is once around
     if wave == WAVE_SINE {
-        return __peek8(synth_sine_tbl + idx) - 128
+        alloc entry := synth_sine_tbl + __lsr(at, 8) * 8
+        alloc v := __peek64(entry)
+        return v + (((__peek64(entry + 8) - v) * (at & 0xFF)) >> 8)
     }
     if wave == WAVE_SQUARE {
-        if idx < 128 {
-            return 96
+        if at < 32768 {
+            return 24576
         }
-        return -96
+        return -24576
     }
     if wave == WAVE_SAW {
-        return __lsr(idx * 240, 8) - 120
+        return ((at * 2 * SYNTH_LOUDEST) >> 16) - SYNTH_LOUDEST
     }
-    # WAVE_TRI (triangle wave -120..+120)
-    if idx < 64 {
-        return __lsr(idx * 120, 6)
+    # WAVE_TRI
+    if at < 16384 {
+        return (at * SYNTH_LOUDEST) >> 14
     }
-    if idx < 192 {
-        return 120 - __lsr((idx - 64) * 240, 7)
+    if at < 49152 {
+        return SYNTH_LOUDEST - (((at - 16384) * SYNTH_LOUDEST) >> 14)
     }
-    return __lsr((idx - 192) * 120, 6) - 120
+    return (((at - 49152) * SYNTH_LOUDEST) >> 14) - SYNTH_LOUDEST
+}
+
+# The phase step of a note that is played at `rate` samples a second.
+proc synth_step(hz, rate) {
+    return __udiv(hz << 32, rate)
 }
 
 proc synth_preview_scope(hz, wave, vol) {
     if synth_scope_buf == 0 or synth_sine_tbl == 0 {
         return 0
     }
-    alloc phase_inc := __udiv(hz * 65536, SB_RATE)
+    alloc phase_inc := synth_step(hz, SB_RATE)
     alloc phase := 0
     alloc flags := hal_irq_save()
     alloc s := 0
     loop s < SYNTH_SCOPE_LEN {
-        alloc idx := __lsr(phase, 8) & 0xFF
-        alloc raw := synth_wave_sample(wave, idx)
-        alloc m := (raw * vol * 3) >> 9
+        alloc m := (synth_wave_at(wave, phase) * vol) >> 16
         if m > 127 { m := 127 }
         if m < -127 { m := -127 }
         __poke8(synth_scope_buf + s, m & 0xFF)
-        phase := (phase + phase_inc) & 0xFFFF
+        phase += phase_inc
         s += 1
     }
+    synth_scope_flat := 0
     synth_scope_seq += 1
     hal_irq_restore(flags)
     return 0
@@ -512,9 +534,9 @@ proc synth_preview_chord_scope(h1, h2, h3, wave, vol) {
     alloc inc1 := 0
     alloc inc2 := 0
     alloc inc3 := 0
-    if h1 > 0 { inc1 := __udiv(h1 * 65536, SB_RATE) }
-    if h2 > 0 { inc2 := __udiv(h2 * 65536, SB_RATE) }
-    if h3 > 0 { inc3 := __udiv(h3 * 65536, SB_RATE) }
+    if h1 > 0 { inc1 := synth_step(h1, SB_RATE) }
+    if h2 > 0 { inc2 := synth_step(h2, SB_RATE) }
+    if h3 > 0 { inc3 := synth_step(h3, SB_RATE) }
     alloc p1 := 0
     alloc p2 := 0
     alloc p3 := 0
@@ -523,67 +545,60 @@ proc synth_preview_chord_scope(h1, h2, h3, wave, vol) {
     loop s < SYNTH_SCOPE_LEN {
         alloc acc := 0
         if inc1 != 0 {
-            acc += (synth_wave_sample(wave, __lsr(p1, 8) & 0xFF) * vol * 3) >> 9
-            p1 := (p1 + inc1) & 0xFFFF
+            acc += (synth_wave_at(wave, p1) * vol) >> 16
+            p1 += inc1
         }
         if inc2 != 0 {
-            acc += (synth_wave_sample(wave, __lsr(p2, 8) & 0xFF) * vol * 3) >> 9
-            p2 := (p2 + inc2) & 0xFFFF
+            acc += (synth_wave_at(wave, p2) * vol) >> 16
+            p2 += inc2
         }
         if inc3 != 0 {
-            acc += (synth_wave_sample(wave, __lsr(p3, 8) & 0xFF) * vol * 3) >> 9
-            p3 := (p3 + inc3) & 0xFFFF
+            acc += (synth_wave_at(wave, p3) * vol) >> 16
+            p3 += inc3
         }
         if acc > 127 { acc := 127 }
         if acc < -127 { acc := -127 }
         __poke8(synth_scope_buf + s, acc & 0xFF)
         s += 1
     }
+    synth_scope_flat := 0
     synth_scope_seq += 1
     hal_irq_restore(flags)
     return 0
 }
 
-proc synth_mix_voice(v) {
-    if __peek32(v + SV_ACTIVE) == 0 {
-        return 0
-    }
+# Add the next `count` samples of a voice to synth_mix_buf. A note gets quieter
+# evenly until it ends, and starts within 12 ms instead of with a click.
+proc synth_mix_voice(v, count) {
     alloc left := __peek64(v + SV_SAMPLES_LEFT)
-    if left <= 0 {
+    if __peek32(v + SV_ACTIVE) == 0 or left <= 0 {
         __poke32(v + SV_ACTIVE, 0)
         return 0
     }
     alloc total := __peek64(v + SV_TOTAL_SAMP)
-    if total <= 0 {
-        total := 1
-    }
     alloc wave := __peek32(v + SV_WAVE)
-    alloc vol := __peek32(v + SV_VOL)
     alloc phase := __peek64(v + SV_PHASE)
     alloc inc := __peek64(v + SV_PHASE_INC)
+    alloc fade := __udiv(__peek32(v + SV_VOL) << 24, total)     # for each sample left
+    alloc rise := __udiv(synth_rate * 128, SB_RATE)             # samples until it is loud
 
-    alloc count := left
-    if count > SB_HALF_BYTES {
-        count := SB_HALF_BYTES
+    if count > left {
+        count := left
     }
     alloc s := 0
     loop s < count {
-        alloc idx := __lsr(phase, 8) & 0xFF
-        alloc raw := synth_wave_sample(wave, idx)
-        # Decay envelope across note duration + smooth 128-sample linear attack.
-        alloc env := __udiv(vol * left, total)
+        alloc env := (fade * left) >> 16
         alloc played := total - left
-        if played < 128 {
-            env := __lsr(env * played, 7)
+        if played < rise {
+            env := __udiv(env * played, rise)
         }
-        alloc sample := (raw * env * 3) >> 9
         alloc slot := synth_mix_buf + s * 8
-        __poke64(slot, __peek64(slot) + sample)
-        phase := (phase + inc) & 0xFFFF
+        __poke64(slot, __peek64(slot) + ((synth_wave_at(wave, phase) * env) >> 16))
+        phase += inc
         left -= 1
         s += 1
     }
-    __poke64(v + SV_PHASE, phase)
+    __poke64(v + SV_PHASE, phase & 0xFFFFFFFF)
     __poke64(v + SV_SAMPLES_LEFT, left)
     if left <= 0 {
         __poke32(v + SV_ACTIVE, 0)
@@ -591,53 +606,80 @@ proc synth_mix_voice(v) {
     return 1
 }
 
-proc synth_mix_half(dst) {
+# Is a note playing?
+proc synth_busy() {
     if synth_voices == 0 or synth_mix_buf == 0 or synth_sine_tbl == 0 {
-        __memset(dst, 0x80, SB_HALF_BYTES)
         return 0
     }
-
-    # Fast path when all voices are silent.
-    alloc has_any := 0
     alloc i := 0
     loop i < SYNTH_VOICES {
-        alloc v := synth_voices + i * SYNTH_VOICE_SIZE
-        if __peek32(v + SV_ACTIVE) != 0 and __peek64(v + SV_SAMPLES_LEFT) > 0 {
-            has_any := 1
-            break
+        if __peek32(synth_voices + i * SYNTH_VOICE_SIZE + SV_ACTIVE) != 0 {
+            return 1
         }
         i += 1
     }
-    if has_any == 0 {
-        __memset(dst, 0x80, SB_HALF_BYTES)
-        if synth_scope_buf != 0 {
+    return 0
+}
+
+# The scope shows 128 samples, taken about 11,000 times a second whatever the
+# card's rate is, and takes a new picture about six times a second.
+proc synth_scope_take(count) {
+    if synth_scope_buf == 0 or synth_scope_next == 0 {
+        return 0
+    }
+    if synth_scope_rest > 0 {
+        synth_scope_rest -= count
+        return 0
+    }
+    alloc every := __udiv(synth_rate, SB_RATE)
+    alloc s := 0
+    loop s < count and synth_scope_have < SYNTH_SCOPE_LEN {
+        __poke8(synth_scope_next + synth_scope_have, (__peek64(synth_mix_buf + s * 8) >> 8) & 0xFF)
+        synth_scope_have += 1
+        s += every
+    }
+    if synth_scope_have >= SYNTH_SCOPE_LEN {
+        __memcpy(synth_scope_buf, synth_scope_next, SYNTH_SCOPE_LEN)
+        synth_scope_have := 0
+        synth_scope_rest := __udiv(synth_rate, 6)
+        synth_scope_flat := 0
+        synth_scope_seq += 1
+    }
+    return 0
+}
+
+# Mix the next `count` samples, SYNTH_MIX_MAX at the most, into synth_mix_buf:
+# one signed 64-bit word each, with the value of a 16-bit sample. Returns 0, with
+# nothing in the buffer, when no note plays. Interrupts are off.
+proc synth_mix(count) {
+    if synth_busy() == 0 {
+        if synth_scope_flat == 0 and synth_scope_buf != 0 {
             __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
+            synth_scope_flat := 1
+            synth_scope_have := 0
+            synth_scope_rest := 0
             synth_scope_seq += 1
         }
         return 0
     }
-
-    __memset(synth_mix_buf, 0, SB_HALF_BYTES * 8)
-    i := 0
+    __memset(synth_mix_buf, 0, count * 8)
+    alloc i := 0
     loop i < SYNTH_VOICES {
-        synth_mix_voice(synth_voices + i * SYNTH_VOICE_SIZE)
+        synth_mix_voice(synth_voices + i * SYNTH_VOICE_SIZE, count)
         i += 1
     }
-
-    # Clamp mixed signal to signed [-127, +127], bias to unsigned 8-bit PCM
-    # (128 = silence), and capture 128 contiguous samples into the scope buffer.
     alloc s := 0
-    loop s < SB_HALF_BYTES {
-        alloc m := __peek64(synth_mix_buf + s * 8)
-        if m > 127 { m := 127 }
-        if m < -127 { m := -127 }
-        __poke8(dst + s, (128 + m) & 0xFF)
-        if synth_scope_buf != 0 and s >= 64 and s < 192 {
-            __poke8(synth_scope_buf + (s - 64), m & 0xFF)
+    loop s < count {
+        alloc slot := synth_mix_buf + s * 8
+        alloc m := __peek64(slot)
+        if m > 32767 {
+            __poke64(slot, 32767)
+        } elif m < -32767 {
+            __poke64(slot, -32767)
         }
         s += 1
     }
-    synth_scope_seq += 1
+    synth_scope_take(count)
     return 1
 }
 
@@ -725,7 +767,6 @@ proc sb16_init() {
     sb16_half    := 0
     sb16_irqs    := 0
 
-    synth_init()
     # Fill full 4 KiB ISA DMA buffer with unsigned 8-bit silence (0x80).
     __memset(SB_DMA_ADDR, 0x80, SB_DMA_BYTES)
 
@@ -759,6 +800,8 @@ proc sb16_init() {
     sb16_dma_setup()
     alloc half_cnt := SB_HALF_BYTES - 1
     sb16_present := 1
+    snd_card := SND_SB16
+    synth_rate := SB_RATE
     if sb16_ver_maj >= 4 {
         # SB16 DSP 4.xx: 0x41 sets output rate (hi, lo); 0xC6 starts 8-bit auto-init.
         sb16_dsp_write(0x41)
@@ -781,6 +824,20 @@ proc sb16_init() {
     return 1
 }
 
+# Half of the DMA buffer: unsigned 8-bit samples, 128 is silence.
+proc sb16_fill(dst) {
+    if synth_mix(SB_HALF_BYTES) == 0 {
+        __memset(dst, 0x80, SB_HALF_BYTES)
+        return 0
+    }
+    alloc s := 0
+    loop s < SB_HALF_BYTES {
+        __poke8(dst + s, 128 + (__peek64(synth_mix_buf + s * 8) >> 8))
+        s += 1
+    }
+    return 0
+}
+
 proc sb16_on_irq() {
     if sb16_present == 0 {
         return 0
@@ -790,7 +847,7 @@ proc sb16_on_irq() {
     sb16_irqs += 1
     alloc dst := SB_DMA_ADDR + sb16_half * SB_HALF_BYTES
     sb16_half := sb16_half ^ 1
-    synth_mix_half(dst)
+    sb16_fill(dst)
     return 0
 }
 
@@ -812,7 +869,7 @@ proc synth_note_vol(hz, ms, wave, vol) {
     if vvol < 1 { vvol := 1 }
     if vvol > 100 { vvol := 100 }
 
-    if sb16_present == 0 {
+    if snd_card == SND_NONE {
         alloc ticks := __udiv(dur + 9, 10)
         if ticks < 1 {
             ticks := 1
@@ -826,8 +883,8 @@ proc synth_note_vol(hz, ms, wave, vol) {
         return 0
     }
 
-    alloc phase_inc := __udiv(hz * 65536, SB_RATE)
-    alloc total := __udiv(dur * SB_RATE, 1000)
+    alloc phase_inc := synth_step(hz, synth_rate)
+    alloc total := __udiv(dur * synth_rate, 1000)
     if total < 64 {
         total := 64
     }
@@ -877,6 +934,17 @@ proc synth_note_vol(hz, ms, wave, vol) {
     return 1
 }
 
+# What plays, for people: added to the text in buf.
+proc snd_cat_name(buf, max_len) {
+    if snd_card == SND_HDA {
+        return cstr_cat_omg(buf, "HD Audio", max_len)
+    }
+    if snd_card == SND_SB16 {
+        return cstr_cat_omg(buf, "SB16 DMA", max_len)
+    }
+    return cstr_cat_omg(buf, "PC Spkr", max_len)
+}
+
 proc synth_note(hz, ms, wave) {
     return synth_note_vol(hz, ms, wave, 90)
 }
@@ -893,7 +961,7 @@ proc synth_chord(h1, h2, h3, ms, wave) {
         synth_init()
     }
     alloc w := wave & 3
-    if sb16_present == 0 {
+    if snd_card == SND_NONE {
         alloc lead := h1
         if lead <= 0 { lead := h2 }
         if lead <= 0 { lead := h3 }
@@ -927,7 +995,7 @@ proc synth_stop() {
 
 proc synth_boot_chime() {
     # Lush rising C-major startup chord (C4=262, E4=330, G4=392, C5=523 Hz).
-    if sb16_present == 0 {
+    if snd_card == SND_NONE {
         synth_preview_chord_scope(262, 392, 523, WAVE_SINE, 72)
         beep_start(523, 12)
         return 1
@@ -945,7 +1013,7 @@ proc synth_sfx(kind) {
         return synth_note_vol(1200, 28, WAVE_TRI, 48)
     }
     if kind == 1 {
-        if sb16_present != 0 {
+        if snd_card != SND_NONE {
             synth_note_vol(440, 110, WAVE_SINE, 55)
         }
         return synth_note_vol(659, 130, WAVE_TRI, 52)
@@ -954,13 +1022,13 @@ proc synth_sfx(kind) {
         return synth_chord(523, 659, 784, 240, WAVE_SINE)
     }
     if kind == 3 {
-        if sb16_present != 0 {
+        if snd_card != SND_NONE {
             synth_note_vol(880, 75, WAVE_SQUARE, 55)
         }
         return synth_note_vol(1319, 95, WAVE_TRI, 52)
     }
     if kind == 4 {
-        if sb16_present != 0 {
+        if snd_card != SND_NONE {
             synth_note_vol(140, 280, WAVE_SAW, 82)
         }
         return synth_note_vol(98, 320, WAVE_SQUARE, 68)
@@ -969,7 +1037,7 @@ proc synth_sfx(kind) {
 }
 
 proc synth_active_voices() {
-    if sb16_present == 0 {
+    if snd_card == SND_NONE {
         if beep_active != 0 {
             return 1
         }
