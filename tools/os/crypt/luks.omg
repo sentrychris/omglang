@@ -10,13 +10,15 @@
 #     key := luks.make(disk, at, password, {keyboard: "de"})
 #     h := luks.read(disk, at)               # what is written in front of the files
 #     key := luks.open(h, password)          # or none, when it is the wrong one
-#     files := luks.over(disk, at + h.first, key)   # a disk that can be read and written
+#     files := luks.over(disk, at + h.first, key, h.sector)  # a disk to read and write
 #     luks.add(h, key, password)             # another password
 #     luks.remove(h, number)
 #     luks.mend(h)                           # both copies are whole again
 #
 # `disk` is {size, read(at, n), write(at, bytes)}, a write is done when it returns, and
-# `at` is the place of the partition in it, in bytes.
+# `at` is the place of the partition in it, in bytes. With `sector` it is a disk whose
+# sectors do not have 512 bytes. As many are encrypted together as a sector has; Linux
+# often takes 4096 for other disks too.
 #
 # The files are encrypted with a key that is drawn once and never changes. It is
 # in front of them once for each password, encrypted with what Argon2id makes of
@@ -221,7 +223,7 @@ proc _copy(disk, at, place, magic) {
 }
 
 # What is written in front of the files that begin at `at`: {disk, at, number, uuid, size,
-# text, first}. An error when it cannot be used. `hurt` says that only one of the copies
+# text, first, sector}. An error when it cannot be used. `hurt` says that only one of the copies
 # has all of that, and `second` that it is the first one. `memory` is what this computer has.
 proc read(disk, at) {
     if not is_at(disk, at) { panic("it is not encrypted in a way that is known here") }
@@ -240,10 +242,10 @@ proc read(disk, at) {
     # Linux says there when it is in the middle of encrypting it with another key.
     if length(text.segments) != 1 or "requirements" in text.config or part.type != "crypt" { panic(unknown) }
     _has(part, {encryption: STRING, sector_size: INT, iv_tweak: STRING, size: STRING, offset: STRING})
-    if part.encryption != CIPHER or part.sector_size != 512 or _number(part.iv_tweak) != 0 or part.size != "dynamic" { panic(unknown) }
+    if part.encryption != CIPHER or not (part.sector_size in [512, 4096]) or _number(part.iv_tweak) != 0 or part.size != "dynamic" { panic(unknown) }
     alloc first := _number(part.offset)
-    if first < h.size * 2 or first % 512 != 0 or at + first >= disk.size { panic(DAMAGED) }
-    return {disk: disk, at: at, number: h.number, uuid: h.uuid, size: h.size, text: text, first: first, hurt: hurt, second: second, memory: computer_memory()}
+    if first < h.size * 2 or first % part.sector_size != 0 or at + first >= disk.size { panic(DAMAGED) }
+    return {disk: disk, at: at, number: h.number, uuid: h.uuid, size: h.size, text: text, first: first, sector: part.sector_size, hurt: hurt, second: second, memory: computer_memory()}
 }
 
 # Write to the disk, and see whether it has kept that.
@@ -458,9 +460,10 @@ proc _uuid() {
 proc make(disk, at, password, how, more) {
     alloc key := random_bytes(KEY)
     alloc salt := random_bytes(32)
-    alloc h := {disk: disk, at: at, number: 0, uuid: _uuid(), size: COPY, first: FIRST, hurt: false, second: false, memory: 0, text: {
+    alloc sector := "sector" in disk ? disk.sector : 512
+    alloc h := {disk: disk, at: at, number: 0, uuid: _uuid(), size: COPY, first: FIRST, sector: sector, hurt: false, second: false, memory: 0, text: {
         keyslots: {}, tokens: {"0": {type: OURS, keyslots: [], **more}},
-        segments: {"0": {type: "crypt", offset: f"{FIRST}", size: "dynamic", iv_tweak: "0", encryption: CIPHER, sector_size: 512}},
+        segments: {"0": {type: "crypt", offset: f"{FIRST}", size: "dynamic", iv_tweak: "0", encryption: CIPHER, sector_size: sector}},
         digests: {"0": {type: "pbkdf2", keyslots: [], segments: ["0"], hash: ALL, iterations: 1000,
             salt: bytes.base64_encode(salt), digest: bytes.base64_encode(_digest(key, salt, 1000))}},
         config: {json_size: f"{COPY - HEAD}", keyslots_size: f"{FIRST - 2 * COPY}"}
@@ -477,26 +480,38 @@ proc make(disk, at, password, how, more) {
 }
 
 # The files behind it as a disk: the places are those of `disk`, and only what is at
-# `first` and behind it can be read and written, from the beginning of a sector of 512
-# bytes on.
-proc over(disk, first, key) {
+# `first` and behind it can be read and written, from the beginning of 512 bytes on.
+# `sector` is how many are encrypted together.
+proc over(disk, first, key, sector) {
     alloc k := xts.key(key)
-    alloc read := proc(at, n) {
+    if sector != 512 { k := xts.large(k) }
+    alloc all := proc(at, n) {
+        alloc b := disk.read(at, n)
+        xts.open(k, b, 0, n, (at - first) // 512)
+        return b
+    }
+    # How far `at` is in its sector.
+    alloc into := proc(at) {
         if at < first or (at - first) % 512 != 0 { panic("that is not among the encrypted files") }
-        alloc b := disk.read(at, (n + 511) // 512 * 512)
-        xts.open(k, b, 0, length(b), (at - first) // 512)
-        return length(b) == n ? b : b[:n]
+        return (at - first) % sector
     }
     return {
         size: disk.size,
-        read: read,
+        sector: sector,
+        read: proc(at, n) {
+            alloc skip := into(at)
+            alloc b := all(at - skip, (skip + n + sector - 1) // sector * sector)
+            return length(b) == n ? b : b[skip:skip + n]
+        },
         write: proc(at, b) {
-            alloc rest := length(b) % 512
-            # What is behind it in the last sector stays, and b as it is.
-            b := rest == 0 ? b[:] : b + read(at + length(b) - rest, 512)[rest:]
-            if at < first or (at - first) % 512 != 0 { panic("that is not among the encrypted files") }
-            xts.seal(k, b, 0, length(b), (at - first) // 512)
-            return disk.write(at, b)
+            # What is beside it in the first and the last sector stays, and b as it is.
+            alloc skip := into(at)
+            alloc rest := (skip + length(b)) % sector
+            alloc before := skip == 0 ? to_bytes([]) : all(at - skip, sector)[:skip]
+            alloc behind := rest == 0 ? to_bytes([]) : all(at + length(b) - rest, sector)[rest:]
+            b := before + b + behind
+            xts.seal(k, b, 0, length(b), (at - skip - first) // 512)
+            return disk.write(at - skip, b)
         }
     }
 }

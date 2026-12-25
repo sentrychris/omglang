@@ -11,7 +11,9 @@
 # can open. Each write to that is one of these lines:
 #
 #   open sda3 32768 0 KEY    what is in sda3 from sector 32768 on, 0 sectors long: all of
-#                            it. KEY has 128 hexadecimal digits, for AES-256-XTS
+#                            it. KEY has 128 hexadecimal digits, for AES-256-XTS. With
+#                            " 4096" behind that, 4096 bytes are encrypted together
+#                            instead of 512, as Linux does it on many disks
 #   root crypt0              the files of the system are on that disk
 #   close crypt0             forget the key
 #
@@ -30,7 +32,8 @@ alloc CR_ROOM          := 32              # what is written is encrypted in here
 alloc CR_ROW           := 40              # its row in the table of disks
 alloc CR_USERS         := 48              # how many tasks are reading or writing
 alloc CR_NEXT          := 56
-alloc CR_SIZE          := 64
+alloc CR_PAGE          := 64              # for a part of a large unit, under the lock of the files
+alloc CR_SIZE          := 72
 alloc CRYPT_CHUNK      := 128             # sectors in that room
 
 alloc CRYPT_LINE       := 256             # the longest line that is understood
@@ -75,7 +78,25 @@ proc crypt_give(d, c) {
     return 0
 }
 
+# As disk_io, which calls this.
 proc crypt_rw(d, writing, lba, count, buf) {
+    if ((lba | count) & ((1 << __peek64(d + DK_BIG)) - 1)) == 0 {
+        return crypt_whole(d, writing, lba, count, buf)
+    }
+    # The page is there for as long as somebody has the key.
+    if crypt_take(d) == 0 {
+        return 0
+    }
+    alloc c := __peek64(d + DK_UNIT)
+    fs_enter()
+    alloc ok := disk_large(d, writing, lba, count, buf, __peek64(c + CR_PAGE))
+    fs_leave()
+    crypt_give(d, c)
+    return ok
+}
+
+# For sectors that are whole units.
+proc crypt_whole(d, writing, lba, count, buf) {
     alloc under := crypt_take(d)
     if under == 0 {
         return 0
@@ -134,6 +155,8 @@ proc crypt_free(c) {
     __memset(__peek64(c + CR_KEY), 0, XTS_KEY_SIZE)
     kfree(__peek64(c + CR_KEY))
     pmm_free_range(__peek64(c + CR_ROOM), CRYPT_CHUNK >> 3)
+    __memset(__peek64(c + CR_PAGE), 0, PAGE_SIZE)
+    pmm_free_page(__peek64(c + CR_PAGE))
     return kfree(c)
 }
 
@@ -200,26 +223,30 @@ proc crypt_wipe() {
     return 0
 }
 
-# Returns the new disk, or an error.
-proc crypt_open(name, first, sectors, key) {
+# Returns the new disk, or an error. 512 << big bytes are encrypted together.
+proc crypt_open(name, first, sectors, key, big) {
     alloc r := kcalloc(PA_SIZE)
     alloc c := kcalloc(CR_SIZE)
     alloc k := kcalloc(XTS_KEY_SIZE)
     alloc room := pmm_alloc_pages(CRYPT_CHUNK >> 3)
+    alloc page := pmm_alloc_page()
     alloc err := 0 - ENOENT
-    if r == 0 or c == 0 or k == 0 or room == 0 {
+    if r == 0 or c == 0 or k == 0 or room == 0 or page == 0 {
         err := 0 - ENOMEM
     } elif part_find(name, r) != 0 {
         alloc under := __peek64(r + PA_DISK)
         alloc most := __peek64(r + PA_SECTORS) - first
         if sectors == 0 { sectors := most }
-        if first < 0 or sectors <= 0 or sectors > most {
+        # Its sectors are as large as those of the disk that it is on, or larger.
+        alloc large := max2(big, __peek64(under + DK_BIG))
+        sectors := sectors & ~((1 << large) - 1)
+        if first < 0 or sectors <= 0 or sectors > most or ((__peek64(r + PA_LBA) + first) & ((1 << __peek64(under + DK_BIG)) - 1)) != 0 {
             err := 0 - EINVAL
         } elif __peek64(under + DK_KIND) == DISK_CRYPT {
             err := 0 - EINVAL
         } elif mount_overlaps(under, __peek64(r + PA_LBA) + first, sectors) != 0 or crypt_overlaps(under, __peek64(r + PA_LBA) + first, sectors) != 0 {
             err := 0 - EBUSY
-        } elif xts_key(k, key) == 0 {
+        } elif xts_key(k, key, big) == 0 {
             err := 0 - ENOMEM
         } else {
             __poke64(c + CR_DISK, under)
@@ -227,6 +254,7 @@ proc crypt_open(name, first, sectors, key) {
             __poke64(c + CR_LBA, __peek64(r + PA_LBA) + first)
             __poke64(c + CR_KEY, k)
             __poke64(c + CR_ROOM, room)
+            __poke64(c + CR_PAGE, page)
             alloc number := 0
             alloc other := crypt_all
             loop other != 0 {
@@ -237,7 +265,7 @@ proc crypt_open(name, first, sectors, key) {
                     other := __peek64(other + CR_NEXT)
                 }
             }
-            err := disk_add(DISK_CRYPT, c, number, sectors, omg_cstr("encrypted"))
+            err := disk_add_big(DISK_CRYPT, c, number, sectors, large, omg_cstr("encrypted"))
             if err != 0 {
                 __poke64(err + DK_NEW, 0)
                 __poke64(c + CR_ROW, err)
@@ -258,6 +286,7 @@ proc crypt_open(name, first, sectors, key) {
         kfree(c)
         kfree(k)
         if room != 0 { pmm_free_range(room, CRYPT_CHUNK >> 3) }
+        if page != 0 { pmm_free_page(page) }
     }
     return err
 }
@@ -372,8 +401,13 @@ proc crypt_write(p, ubuf, n) {
         if cstr_eq_omg(what, "open") != 0 {
             alloc first := crypt_number(crypt_word(crypt_rest))
             alloc sectors := crypt_number(crypt_word(crypt_rest))
-            if first >= 0 and sectors >= 0 and crypt_hex(crypt_word(crypt_rest), key, CRYPT_KEY_BYTES) != 0 {
-                err := crypt_open(name, first, sectors, key)
+            alloc digits := crypt_word(crypt_rest)
+            alloc unit := crypt_word(crypt_rest)
+            alloc big := -1
+            if __peek8(unit) == 0 or cstr_eq_omg(unit, "512") != 0 { big := 0 }
+            if cstr_eq_omg(unit, "4096") != 0 { big := 3 }
+            if first >= 0 and sectors >= 0 and big >= 0 and crypt_hex(digits, key, CRYPT_KEY_BYTES) != 0 {
+                err := crypt_open(name, first, sectors, key, big)
             }
         } elif cstr_eq_omg(what, "root") != 0 {
             err := crypt_root(name)
