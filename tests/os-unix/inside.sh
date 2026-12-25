@@ -17,4 +17,6 @@ if [ -e /check/typing ]; then
     touch "/home/type/work/a file" /home/type/work/alpha /home/type/work/beta/inner
     PATH="/home/type/bin:$PATH" /check/typing /home/type > /check/said/typing 2>&1
 fi
+# Somebody puts links in the way of commands (tests/unix/swap.omg).
+if [ -e /check/swap ]; then /check/swap /bin /home/swapped 5000 > /check/said/swap 2>&1; fi
 poweroff
