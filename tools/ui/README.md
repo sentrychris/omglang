@@ -138,6 +138,11 @@ each class.
   window. It can say false, ask them something in a dialog, and close it
   later with `win.shut_by_user()`. `win.on_close` is called when it is
   gone.
+- `win.help := "programs/files"` is the page that F1 opens in
+  [the help](../apps/help/README.md). `win.run()` sets it to the one with
+  the name of the program, so most programs need not. A window that is
+  shown with `win.start()` alone has none: login screens do that, and must
+  start nothing. `win.on_help := proc(page) { ... }` shows it another way.
 
 On an X server (every Linux desktop, and that of OMG OS) a window speaks
 to the server itself, in [`xwindow.omg`](xwindow.omg); elsewhere, and with
@@ -163,6 +168,7 @@ user is offered to end it.
 | Shift+F10 | the menu of the right mouse button |
 | Ctrl+Page Up, Ctrl+Page Down | turn the pages of `Tabs` |
 | Escape | closes the menu or the dialog |
+| F1 | the page about this program in the help |
 | Ctrl+C, X, V, A, Z, Y | in text, as everywhere |
 
 ## A widget of your own
