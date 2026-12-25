@@ -1034,13 +1034,22 @@ proc path_leaf(path) {
     return at
 }
 
-# A process object with nothing in it but its buffers, or 0.
-proc proc_new() {
+# A copy of a path that takes no more memory than it must, or 0.
+proc path_keep(path) {
+    alloc n := cstr_len(path) + 1
+    alloc copy := kmalloc(n)
+    if copy != 0 { __memcpy(copy, path, n) }
+    return copy
+}
+
+# A process object of a program from the file `path` with nothing else in it but its
+# buffers, or 0.
+proc proc_new(path) {
     alloc p := kcalloc(P_SIZE)
     if p == 0 {
         return 0
     }
-    __poke64(p + P_PATH, kmalloc(PATH_MAX))
+    __poke64(p + P_PATH, path_keep(path))
     __poke64(p + P_BUF, pmm_alloc_page())
     __poke64(p + P_FX, pmm_alloc_page())
     __poke64(p + P_SIGNALS, kcalloc(SIGNALS_SIZE))
@@ -1154,16 +1163,22 @@ proc proc_spawn(dir, path, line, where) {
     if f < 0 {
         return f
     }
-    alloc p := proc_new()
+    alloc p := 0
     alloc a := args_from_line(line)
     alloc d := file_new(FD_CONSOLE, O_RDWR, 0)
     alloc err := 0 - ENOMEM
     alloc frame := 0
-    if p != 0 and a != 0 and d != 0 {
-        err := fs_full_path(dir, path, __peek64(p + P_PATH), PATH_MAX)
+    alloc full := kmalloc(PATH_MAX)
+    if full != 0 {
+        err := fs_full_path(dir, path, full, PATH_MAX)
         if err > 0 {
-            err := proc_load(f, a, __peek64(p + P_PATH), p)
+            p := proc_new(full)
+            err := 0 - ENOMEM
         }
+        kfree(full)
+    }
+    if p != 0 and a != 0 and d != 0 {
+        err := proc_load(f, a, __peek64(p + P_PATH), p)
         if err > 0 {
             __poke64(p + P_AS, err)
             frame := proc_take_task(p, path_leaf(path))
@@ -1222,7 +1237,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     if limit_programs(p) != 0 {
         return 0 - EAGAIN
     }
-    alloc c := proc_new()
+    alloc c := proc_new(__peek64(p + P_PATH))
     if c == 0 {
         return 0 - ENOMEM
     }
@@ -1250,7 +1265,6 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     __poke64(frame + IFRAME_RAX, 0)
     __poke64(sched_slot_ptr(__peek64(c + P_SLOT)) + TASK_FS, __peek64(sched_slot_ptr(sched_self()) + TASK_FS))
     cpu_fxsave(__peek64(c + P_FX))          # the kernel has left the registers alone
-    cstr_copy(__peek64(c + P_PATH), __peek64(p + P_PATH), PATH_MAX)
     fs_enter()                              # another thread may be changing it
     __poke64(c + P_CWD, fs_hold(prog_dir(p)))
     fs_leave()
@@ -1329,12 +1343,15 @@ proc proc_exec(p, frame, path, a) {
         return f
     }
     alloc full := kmalloc(PATH_MAX)
+    alloc kept := 0
     alloc space := 0 - ENOMEM
     if full != 0 {
         space := fs_full_path(__peek64(p + P_CWD), path, full, PATH_MAX)
         if space > 0 {
-            space := proc_load(f, a, full, p)
+            kept := path_keep(full)
+            space := kept != 0 ? proc_load(f, a, full, p) : 0 - ENOMEM
         }
+        kfree(full)
     }
     of_put(f)
     if space > 0 {
@@ -1345,7 +1362,7 @@ proc proc_exec(p, frame, path, a) {
         }
     }
     if space <= 0 {
-        kfree(full)
+        kfree(kept)
         return space
     }
 
@@ -1363,7 +1380,8 @@ proc proc_exec(p, frame, path, a) {
     sched_set_fs(0)
     fpu_area_clear(__peek64(p + P_FX))
     cpu_fxrstor(__peek64(p + P_FX))
-    cstr_copy(__peek64(p + P_PATH), full, PATH_MAX)
+    alloc old_path := __peek64(p + P_PATH)
+    __poke64(p + P_PATH, kept)
     cstr_copy(s + TASK_NAME, path_leaf(path), 24)
     cstr_copy(p + P_NAME, path_leaf(path), 16)
     user_exec(p)
@@ -1371,7 +1389,7 @@ proc proc_exec(p, frame, path, a) {
     hal_irq_restore(flags)
     as_free(old)
     proc_give_back(p)
-    kfree(full)
+    kfree(old_path)
     limits_apply(p)
     alloc fd := 0
     loop fd < fd_room(p) {

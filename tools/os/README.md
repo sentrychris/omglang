@@ -518,7 +518,7 @@ Every block has a checksum, also those with the contents of files, and it is kep
 
 A program sees the disk as Linux would show it: paths with `/`, `.` and `..`, a current directory, `rename` that replaces what was there, and files that can still be read after they were removed. Every file has an owner and permissions: see [Users and Permissions](#users-and-permissions).
 
-There are symbolic links, which can lead anywhere, also to another disk, to `/dev` or `/proc`, or to nothing. A path can go through 40 of them, as on Linux, and has at most 1023 characters with what they say put in. `ls` on the console shows where a link leads, and OMG Files goes there.
+There are symbolic links, which can lead anywhere, also to another disk, to `/dev` or `/proc`, or to nothing. A path can go through 40 of them, as on Linux, and has at most 4,095 bytes with what they say put in, as there. `ls` on the console shows where a link leads, and OMG Files goes there.
 
 A file can have several names (hard links), all of them equal, also in several directories. It is gone when the last name is removed and nobody has it open any more. The two kinds of links are what `ln` and `ln -s` make.
 
