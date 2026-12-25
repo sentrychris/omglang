@@ -1,0 +1,105 @@
+;;;omg
+# A small name server for host.sh, that also does what servers should not do.
+#
+#   nameserver PORT
+#
+# It answers at 127.0.0.1 over UDP and TCP, for names below "test" and for addresses
+# in 192.0.2.0/24. The name end.test stops it.
+
+import "../../tools/names/message.omg" as message
+
+alloc PORT := int(args[1])
+
+proc half(n) { return [n >> 8, n & 255] }
+proc said(text) { return [length(string_bytes(text))] + [b for b in string_bytes(text)] }
+proc name(text) { return [b for b in message.name_data(text)] }
+
+alloc V6 := [0x20, 1, 13, 0xB8] + list_repeat(0, 11)
+# name: [kind, data] for each record
+alloc ZONE := {
+    "one.test": [[1, [192, 0, 2, 1]]],
+    "both.test": [[1, [192, 0, 2, 1]], [1, [192, 0, 2, 2]], [28, V6 + [1]], [15, half(10) + name("mail.both.test")], [15, half(20) + name("mail.one.test")]],
+    "six.test": [[28, V6 + [6]]],
+    "alias.test": [[5, name("second.test")]],
+    "second.test": [[5, name("both.test")]],
+    "nomail.test": [[15, half(0) + name("")]],
+    "text.test": [[16, said("v=spf1 -all")], [16, said("two") + said("parts; \"quoted\" \\ and \x1b[31m")], [16, said("")]],
+    "test": [[2, name("ns.test")], [6, name("ns.test") + name("some\\.body.test") + [0, 0, 0, 7, 0, 0, 14, 16, 0, 0, 3, 132, 0, 9, 58, 128, 0, 0, 1, 44]]],
+    "_ldap._tcp.test": [[33, half(0) + half(5) + half(389) + name("one.test")]],
+    "strange.test": [[4711, [1, 2, 255]], [4712, []]],
+    "caa.test": [[257, [0, 5] + [b for b in string_bytes("issueca.example")]]],
+    "1.2.0.192.in-addr.arpa": [[12, name("one.test")]],
+    "6.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa": [[12, name("six.test")]],
+    "lies.test": [[1, [192, 0, 2, 8]]],
+    "empty.test": []
+}
+alloc CODES := {"broken.test": 2, "refused.test": 5}
+
+alloc tries := {}
+
+# The bytes to send back, or none for silence.
+proc answer(data, stream) {
+    alloc m := message.read(data)
+    if m == none or length(m.questions) != 1 { return none }
+    alloc q := m.questions[0]
+    alloc asked := message.low(q.name)
+    if asked == "end.test" { exit(0) }
+    alloc out := {id: m.id, flags: 0x8400 | (m.flags & message.ASK_OTHERS), questions: m.questions, answers: []}
+    if asked == "silent.test" { return none }
+    if asked == "second-try.test" {
+        tries[asked] := (has_key(tries, asked) ? tries[asked] : 0) + 1
+        if tries[asked] == 1 { return none }
+        append(out.answers, message.record(q.name, 1, 60, [192, 0, 2, 9]))
+    } elif asked == "large.test" {
+        if stream { out.answers := [message.record(q.name, 16, 60, said(f"{i} " + list_join(list_repeat("x", 100), ""))) for i in 0..9] } else {
+            out.flags := out.flags | message.CUT
+        }
+    } elif asked == "torn.test" {
+        out.answers := [message.record(q.name, q.kind, 60, [1, 2])]
+    } elif has_key(CODES, asked) { out.flags := out.flags | CODES[asked] } elif not has_key(ZONE, asked) { out.flags := out.flags | message.NO_SUCH } else {
+        alloc at := asked
+        loop at != none {
+            alloc next := none
+            for [kind, data] in ZONE[at] {
+                if kind == q.kind or kind == 5 or q.kind == message.ANY { append(out.answers, message.record(at, kind, 60, data)) }
+                if kind == 5 and q.kind != 5 and q.kind != message.ANY { next := message.name_in({kind: 5, data: to_bytes(data)}) }
+            }
+            at := next
+        }
+    }
+    return message.write(out)
+}
+
+proc main() {
+    alloc udp := udp_open("127.0.0.1", PORT)
+    alloc tcp := tcp_listen("127.0.0.1", PORT)
+    loop true {
+        for h in tcp_poll([udp, tcp], [], -1)[0] {
+            if h == udp {
+                alloc got := udp_recv(udp, 0)
+                if got == none { continue }
+                alloc out := answer(got[0], false)
+                if out == none { continue }
+                if message.low(message.read(got[0]).questions[0].name) == "lies.test" {
+                    # Somebody who guesses: another number, another question.
+                    udp_send(udp, to_bytes([out[0] ^ 1]) + out[1:], got[1], got[2])
+                    udp_send(udp, message.write({id: out[0] * 256 + out[1], flags: 0x8400, questions: [{name: "one.test", kind: 1}], answers: [message.record("one.test", 1, 60, [6, 6, 6, 6])]}), got[1], got[2])
+                }
+                udp_send(udp, out, got[1], got[2])
+            } else {
+                alloc c := tcp_accept(tcp)
+                alloc all := to_bytes([])
+                loop length(all) < 2 or length(all) < 2 + (all[0] << 8 | all[1]) {
+                    alloc more := tcp_read(c, 65535)
+                    if length(more) == 0 { break }
+                    all := all + more
+                }
+                alloc out := length(all) < 2 ? none : answer(all[2:], true)
+                if out != none { tcp_write(c, to_bytes(half(length(out))) + out) }
+                tcp_close(c)
+            }
+        }
+    }
+}
+
+main()
