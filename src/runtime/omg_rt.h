@@ -3422,6 +3422,80 @@ static inline void omg_bset_val(OmgBytes *b, unsigned char *data, int64_t len,
     omg_bset_val_slow(b, idx, val, ln);
 }
 
+/* Item at + add of the byte list, for a number that is made of several. */
+static int64_t omg_byte_at(const OmgBytes *b, int64_t at, int add, int ln) {
+    omg_current_line = (uint32_t)ln;
+    return omg_normalise_index(omg_add_i64(at, add, ln), b->len, "list");
+}
+
+OMG_NOINLINE static int64_t omg_bytes_join_slow(const OmgBytes *b, int64_t at, int first, int many, int high_first, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    uint64_t out = 0;
+    for (int k = 0; k < many; k++) {
+        uint64_t v = b->data[omg_byte_at(b, at, first + k, ln)];
+        out = high_first ? out << 8 | v : out | v << 8 * k;
+    }
+    omg_current_line = saved_ln;
+    return (int64_t)out;
+}
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define OMG_HIGH_FIRST 1
+#else
+#define OMG_HIGH_FIRST 0
+#endif
+
+/* The number of 2, 4 or 8 bytes that is in the byte list from item at + first on. */
+static inline int64_t omg_bytes_join(const OmgBytes *b, const unsigned char *data, int64_t len,
+                                     int64_t at, int first, int many, int high_first, int ln) {
+    if (__builtin_expect(len >= first + many && (uint64_t)at <= (uint64_t)(len - first - many), 1)) {
+        const unsigned char *from = data + at + first;
+        if (many == 2) {
+            uint16_t v;
+            memcpy(&v, from, 2);
+            return high_first == OMG_HIGH_FIRST ? v : __builtin_bswap16(v);
+        }
+        if (many == 4) {
+            uint32_t v;
+            memcpy(&v, from, 4);
+            return high_first == OMG_HIGH_FIRST ? v : __builtin_bswap32(v);
+        }
+        uint64_t v;
+        memcpy(&v, from, 8);
+        return (int64_t)(high_first == OMG_HIGH_FIRST ? v : __builtin_bswap64(v));
+    }
+    return omg_bytes_join_slow(b, at, first, many, high_first, ln);
+}
+
+/* The other way round. Gives 0 if these items are not all there; then the
+ * program stores one after the other, with omg_bytes_put. */
+static inline int omg_bytes_split(OmgBytes *b, unsigned char *data, int64_t len,
+                                  int64_t at, int first, int many, int high_first, int64_t v) {
+    (void)b;
+    if (__builtin_expect(len < first + many || (uint64_t)at > (uint64_t)(len - first - many), 0)) return 0;
+    unsigned char *to = data + at + first;
+    if (many == 2) {
+        uint16_t w = (uint16_t)v;
+        if (high_first != OMG_HIGH_FIRST) w = __builtin_bswap16(w);
+        memcpy(to, &w, 2);
+    } else if (many == 4) {
+        uint32_t w = (uint32_t)v;
+        if (high_first != OMG_HIGH_FIRST) w = __builtin_bswap32(w);
+        memcpy(to, &w, 4);
+    } else {
+        uint64_t w = (uint64_t)v;
+        if (high_first != OMG_HIGH_FIRST) w = __builtin_bswap64(w);
+        memcpy(to, &w, 8);
+    }
+    return 1;
+}
+
+OMG_NOINLINE static void omg_bytes_put(OmgBytes *b, int64_t at, int add, int64_t v, int shift, int ln) {
+    uint32_t saved_ln = omg_current_line;
+    b->data[omg_byte_at(b, at, add, ln)] = (unsigned char)(v >> shift);
+    omg_current_line = saved_ln;
+}
+
 OMG_NOINLINE static int64_t omg_lget_i64_slow(const OmgList *l, int64_t idx, int ln) {
     uint32_t saved_ln = omg_current_line;
     omg_current_line = (uint32_t)ln;

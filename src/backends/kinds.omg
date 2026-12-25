@@ -742,18 +742,25 @@ proc find_modules(main_end) {
             k := k + 2
         }
         if k == i - 1 and has_key(joins, k) == false and has_key(joins, i) == false and has_key(joins, i + 1) == false {
+            all[""] := i - 1
             modules[to[1]] := all
-            in_modules[i - 1] := true
         }
     }
     alloc stored := {}
-    for i, instr in code {
-        if (instr[0] == "STORE" or instr[0] == "STORE_LOCAL") and has_key(modules, instr[1]) {
-            if has_key(stored, instr[1]) { dict_delete(modules, instr[1]) } else { stored[instr[1]] := true }
-        }
-    }
+    see_stores({}, 0, main_end, stored)
+    for who, about in info { see_stores(locals[who], about["body_start"], about["body_end"], stored) }
     for name, all in modules {
         for field, at in all { in_modules[at] := true }
+        dict_delete(all, "")
+    }
+}
+
+proc see_stores(mine, lo, hi, stored) {
+    for i in lo..hi {
+        alloc name := code[i][1]
+        if (code[i][0] == "STORE" or code[i][0] == "STORE_LOCAL") and has_key(modules, name) and has_key(mine, name) == false {
+            if has_key(stored, name) { dict_delete(modules, name) } else { stored[name] := true }
+        }
     }
 }
 
@@ -990,8 +997,8 @@ proc is_set(who, name, i) {
 
 # The program once more, with the names of imports read from the variables that
 # hold them, and the values of global variables that never change in place of
-# those. Each instruction stays where it is.
-proc shorter(main_end) {
+# those. Each instruction stays where it is. `lines` has [file, line] for each.
+proc shorter(main_end, lines) {
     alloc out := code[:]
     alloc constants := {}
     for name, at in stored_at {
@@ -1003,10 +1010,42 @@ proc shorter(main_end) {
     shorten(out, "", 0, main_end, constants)
     for who, about in info { shorten(out, who, about["body_start"], about["body_end"], constants) }
     if lost == false {
-        find_switches(out, "", 0, main_end)
-        for who, about in info { find_switches(out, who, about["body_start"], about["body_end"]) }
+        if find_switches(out, "", 0, main_end) { leave_out(out, 0, main_end) }
+        find_words(out, "", 0, main_end, lines)
+        for who, about in info {
+            alloc lo := about["body_start"]
+            alloc hi := about["body_end"]
+            if find_switches(out, who, lo, hi) { leave_out(out, lo, hi) }
+            find_words(out, who, lo, hi, lines)
+        }
     }
     return out
+}
+
+# What nothing leads to is left out, that is the tests that a SWITCH stands
+# for. Where a `try` begins and ends stays.
+proc leave_out(out, lo, hi) {
+    alloc met := {}
+    alloc ways := [lo]
+    alloc k := 0
+    loop k < length(ways) {
+        alloc i := ways[k]
+        k += 1
+        loop i < hi and has_key(met, i) == false {
+            met[i] := true
+            for t in be.goes_to(out[i]) { append(ways, t) }
+            if goes_on(out[i]) == false { break }
+            i += 1
+        }
+    }
+    for i in lo..hi {
+        if has_key(met, i) == false and out[i][0] != "SETUP_EXCEPT" and out[i][0] != "POP_BLOCK" { out[i] := ["NOP", false] }
+    }
+}
+
+proc goes_on(instr) {
+    alloc op := instr[0]
+    return op != "JUMP" and op != "SWITCH" and op != "RET" and op != "RAISE" and op != "TCALL"
 }
 
 proc shorten(out, who, lo, hi, constants) {
@@ -1041,6 +1080,7 @@ proc find_switches(out, who, lo, hi) {
         }
     }
     alloc seen := {}           # the tests that are part of a row
+    alloc found := false
     for i in lo..hi - 2 {
         if out[i][0] != "LOAD" or out[i + 1][0] != "PUSH_INT" or out[i + 2][0] != "EQ" or levels[i] != 0 or has_key(seen, i) or has_key(joins, i + 1) { continue }
         alloc name := out[i][1]
@@ -1053,7 +1093,9 @@ proc find_switches(out, who, lo, hi) {
             append(arg, follow_tests(out, name, i, number, heads, [], {}))
         }
         out[i + 1] := ["SWITCH", arg]
+        found := true
     }
+    return found
 }
 
 # Where the program is, with nothing on the stack, once it has done all from
@@ -1117,6 +1159,140 @@ alloc COMPARES := freeze({EQ: 1, NE: 1, LT: 1, LE: 1, GT: 1, GE: 1})
 
 proc not_in(numbers, number) {
     return (number in numbers) == false
+}
+
+# Numbers of 2, 4 or 8 bytes that a program puts together from the items of a
+# byte list or takes apart into them,
+#     b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24
+#     b[at] := v & 255
+#     b[at + 1] := v >> 8 & 255
+# and the same with the highest byte first. After the reads of b and at comes
+# JOIN then, which takes these two and leaves the number; after those of b, at
+# and v SPLIT, which takes three. They have [what is added to `at` for the first
+# byte, how many, is the highest first?], and SPLIT also the STORE_INDEX that it
+# is there for, for what is said of an error.
+
+# Is there an Int, or a byte list, for certain in the variable that instruction
+# i of the proc reads?
+proc reads_kind(out, who, i, kind) {
+    alloc name := out[i][1]
+    return out[i][0] == "LOAD" and held(who, name) == kind and (is_global(who, name) ? is_set(who, name, i) : always_set(who, name))
+}
+
+proc find_words(out, who, lo, hi, lines) {
+    alloc i := lo
+    loop i < hi - 6 {
+        alloc end := -1
+        if out[i][0] == "LOAD" and out[i + 1][0] == "LOAD" and (out[i + 2][0] == "INDEX" or out[i + 2][0] == "PUSH_INT" or out[i + 2][0] == "LOAD") {
+            if reads_kind(out, who, i, BYTES) and reads_kind(out, who, i + 1, INT) {
+                end := out[i + 2][0] == "INDEX" or out[i + 4][0] == "INDEX" ? find_join(out, i, hi, lines) : find_split(out, who, i, hi)
+            }
+        }
+        i := end < 0 ? i + 1 : end
+    }
+}
+
+# How many bytes are one number, when the shifts of them are these? 0 if they
+# are none; negative when the highest comes first.
+proc word_of(shifts) {
+    alloc first := shifts[0]
+    alloc many := 1
+    loop many < length(shifts) and shifts[many] == (first == 0 ? 8 * many : first - 8 * many) { many := many + 1 }
+    if first == 0 { return many >= 8 ? 8 : many >= 4 ? 4 : many >= 2 ? 2 : 0 }
+    if first != 8 and first != 24 and first != 56 { return 0 }
+    return many > first // 8 ? -(first // 8 + 1) : 0
+}
+
+# Both give the instruction to go on with, or -1 if there is no such number.
+proc find_join(out, i, hi, lines) {
+    alloc k := i
+    alloc first := 0
+    alloc shifts := []
+    alloc ends := []
+    loop k < hi - 3 and length(shifts) < 8 {
+        # b[at + n] << s |
+        if out[k][0] != "LOAD" or out[k][1] != out[i][1] or out[k + 1][0] != "LOAD" or out[k + 1][1] != out[i + 1][1] { break }
+        k := k + 2
+        alloc add := 0
+        if out[k][0] == "PUSH_INT" and out[k + 1][0] == "ADD" {
+            add := out[k][1]
+            k := k + 2
+        }
+        if out[k][0] != "INDEX" { break }
+        k := k + 1
+        alloc shift := 0
+        if out[k][0] == "PUSH_INT" and out[k + 1][0] == "SHL" {
+            shift := out[k][1]
+            k := k + 2
+        }
+        if length(shifts) == 0 {
+            if add < 0 or add > 1048576 { break }
+            first := add
+        } else {
+            if add != first + length(shifts) or out[k][0] != "BOR" { break }
+            k := k + 1
+        }
+        append(shifts, shift)
+        append(ends, k)
+    }
+    if length(shifts) < 2 { return -1 }
+    alloc many := word_of(shifts)
+    if many == 0 { return -1 }
+    alloc end := ends[abs(many) - 1]
+    for j in i + 1..end {
+        if has_key(joins, j) or lines[j][1] != lines[i][1] or lines[j][0] != lines[i][0] { return -1 }
+    }
+    out[i + 2] := ["JOIN", [first, abs(many), many < 0]]
+    for j in i + 3..end { out[j] := ["NOP", false] }
+    return end
+}
+
+proc find_split(out, who, i, hi) {
+    alloc k := i
+    alloc first := 0
+    alloc from := none         # the read of the number
+    alloc shifts := []
+    alloc stores := []
+    loop k < hi - 5 and length(shifts) < 8 {
+        # b[at + n] := v >> s & 255
+        if out[k][0] != "LOAD" or out[k][1] != out[i][1] or out[k + 1][0] != "LOAD" or out[k + 1][1] != out[i + 1][1] { break }
+        k := k + 2
+        alloc add := 0
+        if out[k][0] == "PUSH_INT" and out[k + 1][0] == "ADD" {
+            add := out[k][1]
+            k := k + 2
+        }
+        alloc read := out[k]
+        if read[0] != "LOAD" or (from != none and read[1] != from[1]) { break }
+        k := k + 1
+        alloc shift := 0
+        if out[k][0] == "PUSH_INT" and out[k + 1][0] == "SHR" {
+            shift := out[k][1]
+            k := k + 2
+        }
+        if k > hi - 3 or out[k][0] != "PUSH_INT" or out[k][1] != 255 or out[k + 1][0] != "BAND" or out[k + 2][0] != "STORE_INDEX" { break }
+        if length(shifts) == 0 {
+            if add < 0 or add > 1048576 or reads_kind(out, who, k - (shift == 0 ? 1 : 3), INT) == false { break }
+            first := add
+            from := read
+        } elif add != first + length(shifts) {
+            break
+        }
+        append(shifts, shift)
+        append(stores, k + 2)
+        k := k + 3
+    }
+    if length(shifts) < 2 { return -1 }
+    alloc many := word_of(shifts)
+    if many == 0 { return -1 }
+    alloc end := stores[abs(many) - 1] + 1
+    for j in i + 1..end {
+        if has_key(joins, j) { return -1 }
+    }
+    out[i + 2] := from
+    out[i + 3] := ["SPLIT", [first, abs(many), many < 0, stores[:abs(many)]]]
+    for j in i + 4..end { out[j] := ["NOP", false] }
+    return end
 }
 
 # The global lists and byte lists that have the same number of items from the
