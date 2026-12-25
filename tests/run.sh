@@ -57,6 +57,7 @@ BESIDE=(
     space
     calculator
     archives
+    keep
     installer
     gb
     gba

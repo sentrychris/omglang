@@ -30,7 +30,7 @@ tools/
 ├── doom/        OMG-DOOM (Neon Citadel): 3D textured raycaster FPS engine with OOP entities & synth-metal audio
 ├── pulse/       Pulse: full-stack web framework (router, Jinja SSR templates, ORM, JWT auth, OpenAPI /docs, TestClient)
 ├── init/        the first program of OMG OS, which starts the others, and the `service` command
-├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), big.omg (whole numbers of any size), utf8.omg
+├── lib/         modules the tools import: lib.omg (helpers), http.omg (the HTTP server library), inflate.omg and deflate.omg (gzip and zlib), keep.omg (names and values on disk that several running programs share), big.omg (whole numbers of any size), utf8.omg
 └── test-all.omg runs every tool once and reports pass or fail
 ```
 

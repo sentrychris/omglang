@@ -174,6 +174,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
 | `archives` | tar, zip, gzip, bzip2, xz and Zstandard: archives of other programs, trees at random there and back, archives made to do harm, damage at every byte |
 | `calculator` | the calculator: sums and functions against Python, its keys, a random user, sums as arguments |
+| `keep` | `tools/lib/keep.omg`: a store cut off, damaged, and shared by several programs at once |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side; the compile cache of the macOS job |
 | `docs` | links, headings and template tags in the Markdown pages |

@@ -1,0 +1,847 @@
+;;;omg
+
+# tools/lib/keep.omg
+#
+# Names with values on the disk, for things that a program has to know when
+# it is started again. Several running programs can have the same ones open:
+# what one of them changes, the others see.
+#
+#   import "tools/lib/keep.omg" as keep
+#   alloc s := keep.Store("/home/ada/.local/share/omg/browser", "cookies")
+#   s.put("taste", {value: "ginger"})        # anything that JSON can say
+#   s.save()                                 # false: s.trouble says why not
+#   emit s.get("taste")                      # none when there is no such name
+#   for name in s.look() { ... }             # what others changed since
+#
+# With "" for the folder everything works as well, but nothing is written.
+#
+# How it is written. Each program that has something to say starts a file of
+# its own, and each change is a line at the end of it. A line is never
+# changed again:
+#
+#   cookies.0001798200000000-9f31c2a7
+#     omg-keep 1
+#     5d1c30fe [1798200000123,"taste",{"value":"ginger"}]
+#     a0c4d911 [1798200000456,"taste"]        the name is gone
+#     0b77e2d4 [1798200000789]                all names are gone
+#
+# In front is a checksum of the rest. When the program or the whole machine
+# stops in the middle of a line, that line does not count, and those before
+# it are not touched by it. For each name the latest time counts, wherever it
+# stands, so it does no harm when a line is there twice.
+#
+# From time to time somebody writes all that still counts to a new file, with
+# a line at its end that says how far it had read the others:
+#
+#     77c01ab3 [0,{"cookies.0001798200000000-9f31c2a7":[1406,1406]},25,0]
+#
+# (whole lines up to the byte 1406, where the file ended; 25 lines before this
+# one; names that were dropped up to the time 0 are not in there any more). What it covers is
+# not read any more, but removed only some minutes later: when the new file
+# did not reach the disk as a whole, that line does not count (there are
+# fewer than 25 good ones before it), and the old ones do.
+#
+# Nobody waits for anybody, and there is no lock that a crash could leave
+# behind. Two things keep a line from being lost that is written at the very
+# moment in which its file is removed: whoever removes a file gives it
+# another name first and then looks whether it became longer, and whoever has
+# written a line looks whether the file still has its name, and if not writes
+# it again to a new one.
+#
+# Only the owner can read any of it, from the moment that a file is there.
+
+import "std/json" as json
+import "std/crypto" as crypto
+import "std/list" as list
+
+alloc HEAD := "omg-keep 1"
+alloc LONG := 64                     # characters, after which a name that was dropped is known by a sum
+alloc KEPT := 600000                 # ms for which those are still mentioned,
+alloc GONE_MOST := 5000              # and how many of them
+alloc SAFE := 300000                 # ms after which what was written is on the disk; systems take half a minute
+alloc PACE := 100                    # bytes for each ms, and not more in the long run
+alloc MUCH := 8000000                # bytes after which it is time to tidy up
+alloc GONE := "-gone"
+
+proc greater(a, b) { return a > b ? a : b }
+
+proc starts(text, with) { return length(text) >= length(with) and text[:length(with)] == with }
+
+proc ends(text, with) { return length(text) >= length(with) and text[length(text) - length(with):] == with }
+
+alloc ZEROS := "0000000000000000"
+proc padded(text, n) { return length(text) < n ? ZEROS[:n - length(text)] + text : text }
+
+proc sum_of(bytes) { return padded(hex(crypto.crc32(bytes)), 8) }
+
+# What a name is called in here. The names of others can be very long, and
+# what was dropped should not go on taking up room.
+proc key_of(name) { return length(name) <= LONG ? "." + name : "#" + crypto.sha256_hex(name)[:40] }
+
+# [time, name, value] is put, [time, name] dropped, and [time, sum, 0, 0]
+# dropped as well.
+proc key_in(change) { return length(change) == 4 ? "#" + change[1] : key_of(change[1]) }
+
+proc dropped(time, key) { return key[:1] == "#" ? [time, key[1:], 0, 0] : [time, key[1:]] }
+
+proc line_of(change) {
+    alloc text := json.stringify(change)
+    return f"{sum_of(string_bytes(text))} {text}\n"
+}
+
+# What a line says, or false when it is not whole.
+proc change_of(line) {
+    if length(line) < 12 or line[8] != 32 {
+        return false
+    }
+    alloc rest := line[9:]
+    try {
+        if bytes_to_string(line[:8]) != sum_of(rest) {
+            return false
+        }
+        return json.parse(bytes_to_string(rest))
+    } except e {
+        return false
+    }
+}
+
+# Who runs this program; none where files do not say whose they are.
+proc my_number() {
+    try {
+        return user_ids().uid
+    } except e {
+        return none
+    }
+}
+
+# Do something with files that nobody else may read, from their first moment.
+proc in_private(work) {
+    alloc before := umask(0o077)
+    try {
+        work()
+    } finally {
+        umask(before)
+    }
+}
+
+# Make sure that there is a folder that only its owner can look into. The
+# answer is "", or what is wrong with it.
+proc prepare(dir, me) {
+    try {
+        in_private(proc() { make_dir(dir) })
+        alloc about := file_info(dir)
+        if about == none or about.kind != "dir" {
+            return f"{dir} is not a folder"
+        }
+        if me != none and about.uid != me {
+            return f"{dir} belongs to somebody else"
+        }
+        if me != none and (about.mode & 0o077) != 0 {
+            chmod(dir, 0o700)
+        }
+    } except e {
+        return f"{dir} cannot be used: {e}"
+    }
+    return ""
+}
+
+# The name a file had before somebody set out to remove it.
+proc named(file) { return ends(file, GONE) ? file[:length(file) - length(GONE)] : file }
+
+class Store {
+    alloc live := {}                  # key_of(name) -> [time, value, name]
+    alloc gone := {}                  # key_of(name) -> time, for names that were dropped
+    alloc heard := {}                 # key_of(name) -> name, for what look() has to tell
+    alloc young := {}                 # key_of(name) -> true, for those that are in no file yet
+    alloc telling := false            # is it we who say something new?
+    alloc maybe := {}                 # the same, for those that may be in one: writing it has failed
+    alloc unsaid := true              # is nothing of what is waiting in a file?
+    alloc lost := 0                   # what was dropped until then may be mentioned nowhere
+    alloc wiped := 0                  # up to when everything was dropped
+    alloc seen := 0                   # the latest time in any line
+    alloc lines := 0                  # how many were read
+    alloc bad := 0                    # how many of them were not whole
+    alloc read := {}                  # file -> [up to where it was read or need not be, where it ended]
+    alloc good := {}                  # file -> how many good lines were read from it
+    alloc covers := {}                # file that has all that counted -> what it covers
+    alloc missed := false             # was a file removed while we asked what it is?
+    alloc stale := false              # did somebody else write such a file?
+    alloc own := ""                   # the file that we write to
+    alloc handle := none
+    alloc waiting := {}               # key_of(name) -> the change that is still to be written, its line
+    alloc wipe := ""                  # and the line to go before them
+    alloc written := 0                # bytes since tidy()
+    alloc rest := 0                   # until when save() has nothing to do, see there
+    alloc since := 0                  # and from when on
+    alloc newer := false              # is there a file of another kind?
+    alloc trouble := ""               # why nothing is kept, or was not the last time
+
+    proc init(dir, name) {
+        self.dir := dir
+        self.name := name
+        self.me := my_number()
+        if dir != "" {
+            self.trouble := prepare(dir, self.me)
+            if self.trouble != "" {
+                self.dir := ""
+            }
+        }
+        self.load()
+        self.tidy()
+        self.heard := {}
+    }
+
+    # --- names and values ---------------------------------------------------------------
+
+    proc get(name) {
+        alloc key := key_of(name)
+        return has_key(self.live, key) ? self.live[key][1] : none
+    }
+
+    proc has(name) { return has_key(self.live, key_of(name)) }
+
+    proc names() { return [now[2] for key, now in self.live] }
+
+    # When a name was put there, in ms since 1970; 0 when it is not there.
+    proc time_of(name) {
+        alloc key := key_of(name)
+        return has_key(self.live, key) ? self.live[key][0] : 0
+    }
+
+    # The value is written as it is now, whatever becomes of it until save().
+    proc put(name, value) { self.change([self.now(key_of(name)), name, value]) }
+
+    # Has nobody but us heard of this name yet?
+    proc is_new(name) { return has_key(self.young, key_of(name)) }
+
+    proc drop(name) {
+        if self.has(name) {
+            self.change(dropped(self.now(key_of(name)), key_of(name)))
+        }
+    }
+
+    # Say something else about what is there, or drop it, without getting in
+    # the way of another program that has changed it since we have looked:
+    # for a note that it was used, or because it is out of date.
+    proc amend(name, value) {
+        if self.has(name) {
+            self.change([self.next(key_of(name)), name, value])
+        }
+    }
+
+    proc retire(name) {
+        if self.has(name) {
+            self.change(dropped(self.next(key_of(name)), key_of(name)))
+        }
+    }
+
+    # Drop everything, and leave nothing of it on the disk. (A single name
+    # that was dropped is still in old files until some minutes after the
+    # next rewrite().)
+    proc clear() {
+        # later than everything there is, also when the clock was set back
+        alloc what := [greater(time_ms(), self.seen + 1)]
+        self.apply(what)
+        self.waiting := {}
+        self.young := {}
+        self.heard := {}
+        if self.dir != "" {
+            self.wipe := line_of(what)
+        }
+        return self.erase()
+    }
+
+    # Write everything anew, and remove the old files at once, although the
+    # new one may not have reached the disk: nobody wants to have those back.
+    # False when that is not possible yet, because another program has a file
+    # open (Windows).
+    proc erase() {
+        alloc tries := 0
+        loop tries < 5 {
+            tries += 1
+            if self.rewrite() == false {
+                return false
+            }
+            if self.sweep(0) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # The time for a change to a name. A clock that is set back must not make
+    # the past win. But nor may somebody who changes it all the time get ahead
+    # of the clock: nobody else could drop it then.
+    proc now(key) { return greater(greater(time_ms(), self.wiped + 1), self.next(key)) }
+
+    # The first time after what there is.
+    proc next(key) {
+        if self.is_ours(key) {
+            return self.waiting[key][0][0]
+        }
+        alloc last := has_key(self.live, key) ? self.live[key][0] : (has_key(self.gone, key) ? self.gone[key] : 0)
+        return last + 1
+    }
+
+    # Is what we have said about it in no file, so that we can say something
+    # else instead?
+    proc is_ours(key) { return self.unsaid and has_key(self.waiting, key) }
+
+    proc change(what) {
+        alloc key := key_in(what)
+        if length(what) != 3 and has_key(self.young, key) {
+            self.gather()             # somebody may have come up with it as well
+        }
+        alloc young := has_key(self.young, key) or (not has_key(self.live, key) and not has_key(self.gone, key))
+        if self.is_ours(key) and has_key(self.live, key) and self.live[key][0] == what[0] {
+            # at the same time, and still the later one of both
+            if length(what) == 3 {
+                self.live[key] := [what[0], what[2], what[1]]
+                self.waiting[key] := [what, line_of(what)]
+                return none
+            }
+            dict_delete(self.live, key)
+        }
+        self.telling := true
+        self.apply(what)
+        self.telling := false
+        if self.dir != "" {
+            self.waiting[key] := [what, line_of(what)]
+        }
+        if young and length(what) == 3 {
+            self.young[key] := true
+        } elif young {
+            # it came and went before anybody could hear of it
+            dict_delete(self.gone, key)
+            if has_key(self.waiting, key) {
+                dict_delete(self.waiting, key)
+            }
+        }
+        if has_key(self.heard, key) {
+            dict_delete(self.heard, key)  # the caller knows
+        }
+    }
+
+    proc apply(what) {
+        alloc time := what[0]
+        self.seen := greater(self.seen, time)
+        if length(what) == 1 {
+            if time > self.wiped {
+                self.wiped := time
+                for key, now in self.live {
+                    if now[0] <= time {
+                        self.heard[key] := now[2]
+                    }
+                }
+                self.live := {key: now for key, now in self.live if now[0] > time}
+                self.gone := {key: when for key, when in self.gone if when > time}
+                self.waiting := {key: each for key, each in self.waiting if each[0][0] > time}
+            }
+            return none
+        }
+        alloc key := key_in(what)
+        if has_key(self.young, key) {
+            dict_delete(self.young, key)
+        }
+        if time <= self.wiped or (has_key(self.gone, key) and self.gone[key] > time) {
+            return none
+        }
+        if has_key(self.live, key) {
+            alloc now := self.live[key]
+            # At the same time a value wins over none, and of two always the
+            # same one, whoever reads them in whatever order.
+            if now[0] > time or (now[0] == time and (length(what) != 3 or json.stringify(now[1]) >= json.stringify(what[2]))) {
+                return none
+            }
+        }
+        if has_key(self.waiting, key) and self.waiting[key][0][0] < time and self.telling == false {
+            dict_delete(self.waiting, key)
+        }
+        if length(what) != 3 {
+            if has_key(self.live, key) {
+                self.heard[key] := self.live[key][2]
+                dict_delete(self.live, key)
+            }
+            self.gone[key] := time
+        } else {
+            self.heard[key] := what[1]
+            if has_key(self.gone, key) {
+                dict_delete(self.gone, key)
+            }
+            self.live[key] := [time, what[2], what[1]]
+        }
+    }
+
+    # --- reading ------------------------------------------------------------------------
+
+    # The files of this store, the oldest first.
+    proc files() {
+        alloc out := []
+        try {
+            for file in read_dir(self.dir) {
+                if starts(file, self.name + ".") and (has_key(self.read, named(file)) or self.is_mine(file)) {
+                    append(out, file)
+                }
+            }
+        } except e { }
+        return out
+    }
+
+    # Did we write it, and not somebody who could once get into the folder?
+    proc is_mine(file) {
+        alloc about := file_info(f"{self.dir}/{file}")
+        self.missed := self.missed or about == none
+        return about != none and about.kind == "file" and (self.me == none or about.uid == self.me)
+    }
+
+    # When a file was begun, in ms since 1970.
+    proc born(file) {
+        try {
+            return int(file[length(self.name) + 1:length(self.name) + 17])
+        } except e {
+            return 0
+        }
+    }
+
+    # Read everything, from the start.
+    proc load() {
+        self.live := {}
+        self.gone := {}
+        self.wiped := 0
+        self.lines := 0
+        self.bad := 0
+        self.read := {}
+        self.good := {}
+        self.covers := {}
+        self.lost := 0
+        alloc young := {**self.maybe, **self.young}
+        self.read_all()
+        self.stale := false
+        # what is not on the disk yet
+        if self.wipe != "" {
+            self.apply(change_of(string_bytes(self.wipe[:length(self.wipe) - 1])))
+        }
+        for key, each in {**self.waiting} {
+            alloc known := has_key(self.live, key) or has_key(self.gone, key)
+            if known == false and not has_key(young, key) and each[0][0] <= self.lost {
+                # it was there, and somebody has dropped it since
+                dict_delete(self.waiting, key)
+                continue
+            }
+            self.apply(each[0])
+            if known == false and has_key(young, key) and not has_key(self.maybe, key) {
+                self.young[key] := true
+            }
+        }
+    }
+
+    proc read_all() {
+        alloc tries := 0
+        alloc whole := self.dir == ""
+        loop whole == false and tries < 9 {
+            tries += 1
+            self.missed := false
+            # the newest first: it may cover others
+            alloc files := self.files()
+            whole := not self.missed
+            loop length(files) > 0 {
+                # one may have been removed since we asked for the names
+                whole := self.take(list_pop(files)) and whole
+            }
+        }
+        if self.newer {
+            self.dir := ""
+            self.waiting := {}
+            self.wipe := ""
+            self.trouble := "a newer program has written it"
+        }
+    }
+
+    # Read what is new, and say for which names there is another value now, or
+    # none any more, than when this was asked for the last time. (When `wiped`
+    # has grown, somebody has dropped everything.)
+    proc look() {
+        self.gather()
+        alloc names := [name for key, name in self.heard]
+        self.heard := {}
+        return names
+    }
+
+    proc gather() {
+        if self.dir == "" {
+            return none
+        }
+        self.read_all()
+        if self.stale {
+            # Somebody has written down all that counts. Names that were
+            # dropped before are not in there, and we may not have heard of it.
+            alloc before := self.live
+            alloc heard := self.heard
+            self.heard := {}
+            self.load()
+            self.leave()
+            for key, now in {**before, **self.live} {
+                if not has_key(self.live, key) or not has_key(before, key) or before[key][0] != now[0] {
+                    heard[key] := now[2]
+                }
+            }
+            self.heard := heard
+        }
+    }
+
+    # Read the rest of a file. False when it is not there.
+    proc take(file) {
+        alloc path := f"{self.dir}/{file}"
+        alloc base := named(file)
+        alloc from := 0
+        alloc bytes := to_bytes([])
+        try {
+            alloc size := file_size(path)
+            if has_key(self.read, base) {
+                if size <= self.read[base][1] {
+                    return true
+                }
+                from := self.read[base][0]
+            }
+            alloc h := file_open(path, "rb")
+            try {
+                file_seek(h, from)
+                bytes := file_read(h)
+            } finally {
+                file_close(h)
+            }
+        } except e {
+            return file_exists(path)
+        }
+        alloc start := 0
+        alloc at := 0
+        for b in bytes {
+            at += 1
+            if b == 10 {
+                self.hear(bytes[start:at - 1], base)
+                start := at
+            }
+        }
+        # The last line may still be on its way, and is read again then. But
+        # it counts when all that is missing is its end.
+        alloc rest := change_of(bytes[start:])
+        if rest != false and rest[0] != 0 {
+            self.apply(rest)
+        }
+        self.read[base] := [from + start, from + length(bytes)]
+        return true
+    }
+
+    proc hear(line, file) {
+        if length(line) > 0 and line[0] == 111 {
+            # "omg-keep 1"
+            if length(line) != length(HEAD) or bytes_to_string(line) != HEAD {
+                self.newer := true
+            }
+            return none
+        }
+        self.lines += 1
+        alloc what := change_of(line)
+        alloc before := has_key(self.good, file) ? self.good[file] : 0
+        if what == false {
+            self.bad += 1
+        } elif what[0] == 0 {
+            if before == what[2] {
+                self.covers[file] := what[1]
+                self.lost := greater(self.lost, what[3])
+                self.stale := true
+                for other, far in what[1] {
+                    if not has_key(self.read, other) or self.read[other][0] < far[0] {
+                        self.read[other] := far
+                    }
+                }
+            }
+        } else {
+            self.good[file] := before + 1
+            self.apply(what)
+        }
+    }
+
+    # --- writing ------------------------------------------------------------------------
+
+    # Write what is waiting. False when that was not possible: it goes on
+    # waiting then, and `trouble` says why. This can be called all the time:
+    # it leaves the disk alone for a while when a lot was written, or when
+    # that has failed. close() does not wait.
+    proc save() {
+        if self.dir == "" or (self.wipe == "" and length(self.waiting) == 0) {
+            return true
+        }
+        alloc now := time_ms()
+        if now >= self.since and now < self.rest {
+            return self.trouble == ""
+        }
+        # what others have dropped in the meantime should not be written
+        self.gather()
+        if self.wipe == "" and length(self.waiting) == 0 {
+            return true
+        }
+        return self.write(self.wipe + list_join([each[1] for key, each in self.waiting], ""))
+    }
+
+    # Write lines to our file, or to a new one, and forget what was waiting.
+    proc write(text) {
+        alloc tries := 0
+        self.rest := 0
+        self.since := time_ms()
+        loop tries < 20 {
+            tries += 1
+            alloc first := self.handle == none
+            try {
+                alloc all := text
+                if self.handle == none {
+                    self.own := self.new_name()
+                    all := HEAD + "\n" + text
+                    self.read[self.own] := [0, 0]
+                    in_private(proc() { self.handle := file_open(f"{self.dir}/{self.own}", "ab") })
+                }
+                alloc bytes := string_bytes(all)
+                file_write(self.handle, bytes)
+                alloc size := self.read[self.own][0] + length(bytes)
+                self.read[self.own] := [size, size]
+                self.written += length(bytes)
+            } except e {
+                self.trouble := f"{self.dir} cannot be written to: {e}"
+                # a part of it may be there: nothing may come after that
+                alloc file := self.own
+                self.leave()
+                if first {
+                    # nor is there anything before it
+                    self.read := {name: far for name, far in self.read if name != file}
+                    try { file_remove(f"{self.dir}/{file}") } except e { }
+                }
+                if first == false or file_exists(f"{self.dir}/{file}") {
+                    self.doubt()
+                }
+                if first {
+                    if tries == 1 and not is_dir(self.dir) {
+                        # somebody has removed all of it
+                        self.trouble := prepare(self.dir, self.me)
+                        if self.trouble == "" {
+                            continue
+                        }
+                    }
+                }
+                self.rest := self.since + 30000
+                return false
+            }
+            if file_exists(f"{self.dir}/{self.own}") {
+                self.lines += 1 + length(self.waiting)
+                self.waiting := {}
+                self.young := {}
+                self.maybe := {}
+                self.unsaid := true
+                self.wipe := ""
+                self.trouble := ""
+                if length(text) > 1000 * PACE {
+                    self.rest := self.since + length(text) // PACE
+                }
+                return true
+            }
+            # somebody is about to remove it, or has done so
+            self.leave()
+        }
+        self.trouble := f"{self.dir} changes all the time"
+        return false
+    }
+
+    # Write no more to our file. Others can remove it then. False when it
+    # turns out only now that not all of it could be written, as with a disk
+    # on the network: then all that counts is waiting again.
+    proc leave() {
+        alloc good := true
+        if self.handle != none {
+            try {
+                file_close(self.handle)
+            } except e {
+                good := false
+                self.trouble := f"{self.dir} cannot be written to: {e}"
+                self.waiting := {**{key: self.waiting_line(key) for key in dict_keys({**self.live, **self.gone})}, **self.waiting}
+                self.doubt()
+                self.maybe := {key: true for key in dict_keys(self.waiting)}
+                if self.wiped > 0 {
+                    self.wipe := line_of([self.wiped])
+                }
+            }
+            self.handle := none
+        }
+        self.own := ""
+        return good
+    }
+
+    # What is waiting may stand in a file or not.
+    proc doubt() {
+        self.unsaid := false
+        self.maybe := {key: true for key in dict_keys({**self.maybe, **self.young})}
+        self.young := {}
+    }
+
+    proc waiting_line(key) {
+        alloc what := has_key(self.live, key) ? [self.live[key][0], self.live[key][2], self.live[key][1]] : dropped(self.gone[key], key)
+        return [what, line_of(what)]
+    }
+
+    # The end: write what is waiting. The store can still be used after that.
+    proc close() {
+        alloc tries := 0
+        loop tries < 2 {
+            tries += 1
+            self.rest := 0
+            if self.save() == false {
+                self.leave()
+                return false
+            }
+            if self.leave() {
+                return true
+            }
+        }
+        return false
+    }
+
+    # A name that no file ever had.
+    proc new_name() {
+        alloc time := time_ms()
+        for file in dict_keys(self.read) {
+            time := greater(time, self.born(file) + 1)
+        }
+        alloc tail := list_join([padded(hex(b), 2) for b in random_bytes(8)], "")
+        return f"{self.name}.{padded("" + time, 16)}-{tail}"
+    }
+
+    # --- tidying up ---------------------------------------------------------------------
+
+    # Write everything down again when most lines do not count any more, or
+    # stand in many files, or take up much more room than what counts; and
+    # remove files that are not needed. To be called every few minutes, and
+    # when is_full().
+    proc tidy() {
+        if self.dir == "" {
+            return true
+        }
+        alloc many := 0
+        alloc bytes := 0
+        for file in self.files() {
+            if not self.is_covered(named(file)) {
+                many += 1
+                bytes += has_key(self.read, named(file)) ? self.read[named(file)][1] : 0
+            }
+        }
+        if self.lines > 2 * length(self.live) + 200 or many > 8 or (bytes > MUCH // 8 and bytes > 3 * self.size()) {
+            self.rewrite()
+        }
+        self.written := 0
+        return self.sweep(SAFE)
+    }
+
+    proc is_full() { return self.written > MUCH }
+
+    # How many characters what counts takes up, about.
+    proc size() {
+        alloc size := 0
+        for key, now in self.live {
+            size += length(json.stringify(now[1])) + length(now[2]) + 30
+        }
+        return size
+    }
+
+    proc is_covered(file) {
+        for by, what in self.covers {
+            if by != file and has_key(what, file) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # Write all that counts to a new file.
+    proc rewrite() {
+        if self.dir == "" {
+            return true
+        }
+        self.gather()
+        alloc parts := []
+        if self.wiped > 0 {
+            append(parts, line_of([self.wiped]))
+        }
+        for key, now in self.live {
+            append(parts, line_of([now[0], now[2], now[1]]))
+        }
+        # Names that were dropped a while ago are not mentioned any more: the
+        # lines that had them are covered.
+        alloc after := greater(self.lost, self.seen - KEPT)
+        if length(self.gone) > GONE_MOST {
+            after := greater(after, list.sort([when for key, when in self.gone])[length(self.gone) - GONE_MOST])
+        }
+        self.gone := {key: when for key, when in self.gone if when > after}
+        for key, when in self.gone {
+            append(parts, line_of(dropped(when, key)))
+        }
+        self.leave()
+        alloc covered := {**self.read}
+        append(parts, line_of([0, covered, length(parts), after]))
+        if self.write(list_join(parts, "")) == false {
+            return false
+        }
+        # nothing is removed for its sake before it is known to be whole
+        alloc file := self.own
+        if self.leave() == false {
+            try { file_remove(f"{self.dir}/{file}") } except e { }
+            self.read := {name: far for name, far in self.read if name != file}
+            return false
+        }
+        self.covers[file] := covered
+        self.lines := length(parts)
+        self.lost := greater(self.lost, after)
+        return true
+    }
+
+    # Remove the files that another one covers which is `age` ms old. False
+    # when one had to stay.
+    proc sweep(age) {
+        alloc files := self.files()
+        alloc all := true
+        alloc left := {}
+        for file in files {
+            left[named(file)] := file
+        }
+        for by, what in {**self.covers} {
+            if not has_key(left, by) or (age > 0 and time_ms() - self.born(by) < age) {
+                continue
+            }
+            for base, far in what {
+                if has_key(left, base) and has_key(left, by) {
+                    if self.remove(left[base], far[1]) {
+                        dict_delete(left, base)
+                    } else {
+                        all := false
+                    }
+                }
+            }
+        }
+        return all
+    }
+
+    # Remove a file, of which what counts in the first `size` bytes stands
+    # elsewhere too.
+    # False when it is longer, or cannot be removed.
+    proc remove(file, size) {
+        alloc path := f"{self.dir}/{named(file)}{GONE}"
+        try {
+            if ends(file, GONE) == false {
+                file_rename(f"{self.dir}/{file}", path)
+            }
+            if file_size(path) > size {
+                return false
+            }
+            file_remove(path)
+            return true
+        } except e {
+            return not file_exists(path) and not file_exists(f"{self.dir}/{file}")
+        }
+    }
+}
