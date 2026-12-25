@@ -1,0 +1,103 @@
+# Logging in
+
+What stands between switching the computer on and the desktop: who you
+are, and what you may do. [ADR 10](../../docs/adr/0010-users-and-logging-in.md)
+says why it is like this.
+
+| File | What it is |
+| ---- | ---------- |
+| [`login.omg`](login.omg) | `/bin/omg-login`, a service that runs as root: checks passwords, starts sessions, does what only root may do |
+| [`greeter.omg`](greeter.omg), [`screen.omg`](screen.omg) | `/bin/omg-greeter`, the login screen: the program, and what is on it |
+| [`ask.omg`](ask.omg) | How other programs talk to the service, and all that it can be asked |
+| [`rights.omg`](rights.omg) | The same for programs with a window, with the question for the password |
+| [`face.omg`](face.omg) | The sign and the name of a person |
+| [`sticks.omg`](sticks.omg) | USB sticks with FAT belong to who is logged in |
+| [`asroot.omg`](asroot.omg), [`frames.omg`](frames.omg) | A program that somebody runs as root with the command `admin`, on a terminal of its own, and how that terminal travels over the connection |
+
+[`tools/lib/users.omg`](../lib/users.omg) reads and writes `/etc/passwd`,
+`/etc/group` and `/etc/shadow`, and [`tools/lib/crypt.omg`](../lib/crypt.omg)
+is the scheme for passwords. Both work for a system in another directory
+too, which is what an installer needs:
+
+```omg
+import "tools/lib/users.omg" as users
+
+users.add("/mnt/new", "ada", "Ada Lovelace", "secret", users.MAY_ALL)
+```
+
+The home directory is made when somebody logs in for the first time.
+
+## What happens
+
+1. `/bin/init` starts `omg-login`. It starts a window server and
+   `omg-greeter`, both as the user `desktop`.
+2. On a new system the login screen asks for the first person's name
+   and password. Otherwise it asks who you are, and for your password.
+3. Both programs end. The service makes `/run/user/NUMBER`, starts a
+   window server for the person, and `omg-shell` on it, in their home
+   directory. It starts the shell again when it crashes.
+4. When the shell ends, the service ends everything that the person has
+   left running, and begins again with 1.
+
+The login screen looks like the desktop of the last person who logged
+in: theme, size, clock, and what is printed on the keys. That is kept in
+`/etc/login`.
+
+A single person without a password does not see the login screen when
+the computer has just been switched on.
+
+## The locked screen
+
+The logo key with L, "Lock" in the launcher, or ten minutes in which
+nothing was done (the setting `lock`). Only somebody with a password can
+lock their screen. A window that fills the screen, such as a film, keeps
+it from being locked by itself.
+
+The window server does it. One program asks for the lock, and from then
+on only the windows of that program are shown and hear of the user. That
+program is `omg-greeter --lock`, started by the shell. When it crashes,
+the screen stays locked and black, and the shell starts it again; when
+the shell crashes too, the service starts the shell and that finds the
+screen locked. When the window server itself ends, the session ends with
+it, and what comes next is the login screen.
+
+## In the session
+
+| Name | |
+| ---- | --- |
+| `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH` | as everywhere |
+| `XDG_RUNTIME_DIR` | `/run/user/NUMBER`, for sockets; nobody else can look into it |
+| `DISPLAY`, `XAUTHORITY` | the window server, and the file with its secret |
+| `PULSE_SERVER` | the sound server, where there is one |
+| `OMG_LOGIN` | the socket of the login service |
+
+```sh
+passwd                      # another password for yourself
+id                          # who you are, and your groups
+admin service restart sound # one program as root, after your password
+admin                       # or a shell
+```
+
+## Trying it on Linux
+
+Without root, everything runs as you, below a directory:
+
+```sh
+P=/tmp/try; mkdir -p $P/bin $P/root
+bin/omg --build tools/login/login.omg $P/bin/omg-login
+bin/omg --build tools/login/greeter.omg $P/bin/omg-greeter
+bin/omg --build tools/desktop/shell/shell.omg $P/bin/omg-shell
+bin/omg --build tools/desktop/server/server.omg $P/server
+printf '#!/bin/sh\nexec %s/server --window --display $3\n' $P > $P/bin/omg-desktop
+chmod +x $P/bin/omg-desktop
+$P/bin/omg-login --root $P/root --same-user --bin $P/bin --display 9
+```
+
+## Limits
+
+- The disk is not encrypted.
+- People can be added and removed, but not renamed.
+- Nobody outside the project has reviewed any of this.
+
+Tests: `tests/run.sh login`, and a login on OMG OS itself in
+`tests/run.sh os-system`.

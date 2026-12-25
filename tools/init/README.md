@@ -41,10 +41,11 @@ or `/etc/services/NAME.toml` for one of your own. Where both exist, the
 second one only has to have what is different:
 
 ```toml
-run = ["/bin/omg-desktop", "--screen", "--display", "0"]
-after = ["clock"]
-ready = "/tmp/.X11-unix/X0"
-env = { XDG_RUNTIME_DIR = "/run" }
+run = ["/bin/soundd", "--out", "/dev/dsp", "--socket", "/run/pulse/native", "--shared"]
+user = "sound"
+owns = "/run/pulse"
+ready = "/run/pulse/native"
+restart = "failure"
 ```
 
 All keys and what they are when they are left out are at the top of
@@ -58,6 +59,9 @@ wrong kind of value is an error: the service is not started, and
 - A service that ends is started again after 0.2 seconds, then 0.4, 0.8
   and so on up to 30 seconds. After a run of 10 seconds it begins with
   0.2 again.
+- A service runs as root unless it names a `user` from `/etc/passwd`.
+  `owns` is a directory below `/run` that is made for that user before
+  the service starts.
 - `service off NAME` writes `enabled = false` into the file in
   `/etc/services`, and leaves the rest of it alone.
 
@@ -70,13 +74,12 @@ gets longer than 256 KB becomes `NAME.log.1` and a new one begins.
 
 ## Limits
 
-- Everything runs as the same user; OMG OS has no others yet.
+- With `--root` everything runs as you, whatever `user` says.
 - `ready` can only be a file that appears. A service that crashes leaves
   its file behind, so init removes it before it starts the service again.
 - A service is one process. When it is stopped, programs that it has
   started go on unless it stops them itself.
 - OMG cannot remove a directory yet, so directories in `/tmp` and `/run`
   stay, empty, after a restart.
-- The kernel of OMG OS does not start it yet.
 
 Tests: `tests/run.sh init`.
