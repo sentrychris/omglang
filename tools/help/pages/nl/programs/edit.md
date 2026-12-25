@@ -1,4 +1,4 @@
-<!-- Translated from English page 42d7c2e2. -->
+<!-- Translated from English page fcaf536f. -->
 
 # Teksteditor
 
@@ -12,6 +12,7 @@ Het bestand zelf verandert pas als u het bewaart met `Ctrl+S`.
 
 - `Ctrl+N`, `Ctrl+O`, `Ctrl+S`: een nieuwe tekst, opent er een, bewaart hem
 - `Ctrl+Shift+S`: bewaart hem onder een andere naam
+- `Ctrl+P`: [drukt](print.md) hem af, bewaard of niet
 - `Ctrl+W`: sluit deze tekst; `Ctrl+Page Up`, `Ctrl+Page Down` gaan naar de andere
 - `Ctrl+F`, `F3`: zoekt, en zoekt de volgende; `Ctrl+H` vervangt
 - `Ctrl+G`: gaat naar een regel
