@@ -90,7 +90,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and the **OMGFS v1** persistent filesystem (read/write/delete/copy/rename) |
-| [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, up to 32 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
+| [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
 | [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses, switching a device on, DMA memory, and interrupt lines with several handlers |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
@@ -192,7 +192,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `kill <pid>` | Terminate a background task (PID 0 `kernel/wm` is protected) |
 | `mem` | Inspect E820 physical RAM pages and coalescing kernel heap stats |
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
-| `lspci` | List all PCI devices discovered on buses 0–7 (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
+| `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
 | `lsdisk` | List the disks: how each is connected, its model and size, and which one has the files |
 | `e820` | Dump the BIOS INT 15h E820 physical memory map |
 | `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
