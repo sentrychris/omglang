@@ -1,0 +1,609 @@
+;;;omg
+# A network adapter on USB that is a program: QEMU puts it into a machine with
+# `-device usb-redir`, and its cable is a TCP socket as QEMU's `-netdev socket` has one,
+# so any of the peers here can be at the other end.
+#
+#   usb_adapter ecm|ncm|rndis|maker|bad <port of the cable>
+#
+# The peer has to listen. It can also be the same QEMU, with its network for programs
+# (-netdev user) and a hub in between. This prints "port <n>", where QEMU has to connect
+# to, and "FAIL ..." for what is wrong with what the machine sends. The kinds:
+#
+#   ecm     frames as they are, and news about its cable
+#   ncm     blocks with many frames, and a special wish for where frames begin; USB 3
+#   rndis   as a phone does it, with several frames in one transfer
+#   maker   two configurations, first one for a driver of its maker, then ECM
+#   bad     NCM, but every other block is nonsense
+#
+# USR1 pulls out the cable, or puts it in again. USR2 has the next transfer in each
+# direction fail, and nothing goes on there until the machine has cleared the endpoint.
+#
+# How QEMU and we talk is "USB redirection protocol version 0.7" of the usbredir project.
+
+import "./wire.omg" as w
+
+alloc HELLO := 0
+alloc CONNECT := 1
+alloc RESET := 3
+alloc INTERFACES := 4
+alloc ENDPOINTS := 5
+alloc SET_CONFIG := 6
+alloc GET_CONFIG := 7
+alloc CONFIG_IS := 8
+alloc SET_SETTING := 9
+alloc GET_SETTING := 10
+alloc SETTING_IS := 11
+alloc START_NEWS := 15
+alloc STOP_NEWS := 16
+alloc NEWS_IS := 17
+alloc CANCEL := 21
+alloc CONTROL := 100
+alloc BULK := 101
+alloc NEWS := 103
+
+alloc OK := 0
+alloc CANCELLED := 1
+alloc STALL := 4
+
+alloc CAPS := (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6)    # version, packet size, long ids and lengths
+
+alloc MAC := to_bytes([0x52, 0x54, 0, 0x12, 0x34, 0x56])  # as QEMU's cards
+alloc WAITING_MOST := 256                   # frames, then it loses some
+
+proc le16(v) { return to_bytes([v & 255, (v >> 8) & 255]) }
+proc le32(v) { return le16(v & 0xFFFF) + le16((v >> 16) & 0xFFFF) }
+proc g16(b, i) { return b[i] | (b[i + 1] << 8) }
+proc g32(b, i) { return g16(b, i) | (g16(b, i + 2) << 16) }
+proc least(a, b) { return a < b ? a : b }
+proc bad(text) { emit "FAIL the machine and its USB adapter: " + text }
+
+# === What It Says About Itself ==============================================
+
+proc interface(number, setting, endpoints, cls) {
+    return to_bytes([9, 4, number, setting, endpoints]) + to_bytes(cls) + to_bytes([0])
+}
+
+proc endpoint(address, kind, packet, every, fast) {
+    alloc d := to_bytes([7, 5, address, kind]) + le16(packet) + to_bytes([every])
+    if fast {
+        d := d + to_bytes([6, 0x30, kind == 2 ? 3 : 0, 0, 0, 0])
+    }
+    return d
+}
+
+proc configuration(value, interfaces, body) {
+    return to_bytes([9, 2]) + le16(9 + length(body)) + to_bytes([interfaces, value, 0, 0x80, 50]) + body
+}
+
+# The interface for news with the descriptors of its class, and the one for frames.
+proc ethernet(kind, packet, fast) {
+    alloc ncm := kind == "ncm"
+    alloc about := to_bytes([5, 0x24, 0, 0x10, 1]) + to_bytes([5, 0x24, 6, 0, 1])
+    about := about + to_bytes([13, 0x24, 0x0F, 3, 0, 0, 0, 0]) + le16(1514) + to_bytes([0, 0, 0])
+    if ncm {
+        about := about + to_bytes([6, 0x24, 0x1A, 0, 1, 0x11])
+    }
+    return interface(0, 0, 1, [2, ncm ? 13 : 6, 0]) + about + endpoint(0x81, 3, 16, 8, fast) + interface(1, 0, 0, [10, 0, ncm ? 1 : 0]) + interface(1, 1, 2, [10, 0, ncm ? 1 : 0]) + endpoint(0x82, 2, packet, 0, fast) + endpoint(0x02, 2, packet, 0, fast)
+}
+
+proc phone(packet) {
+    return to_bytes([8, 11, 0, 2, 0xE0, 1, 3, 0]) + interface(0, 0, 1, [0xE0, 1, 3]) + to_bytes([5, 0x24, 0, 0x10, 1]) + to_bytes([5, 0x24, 1, 0, 1]) + to_bytes([4, 0x24, 2, 0]) + to_bytes([5, 0x24, 6, 0, 1]) + endpoint(0x81, 3, 8, 8, false) + interface(1, 0, 2, [10, 0, 0]) + endpoint(0x82, 2, packet, 0, false) + endpoint(0x02, 2, packet, 0, false)
+}
+
+proc text16(s) {
+    alloc b := to_bytes([2 + 2 * length(s), 3])
+    for c in string_bytes(s) {
+        b := b + to_bytes([c, 0])
+    }
+    return b
+}
+
+proc make_adapter(qemu, cable, kind) {
+    alloc hostile := kind == "bad"
+    alloc shape := hostile ? "ncm" : kind == "maker" ? "ecm" : kind
+    alloc fast := kind == "ncm"
+    alloc packet := fast ? 1024 : 512
+    alloc configs := []
+    if kind == "maker" {
+        append(configs, configuration(1, 1, interface(0, 0, 2, [255, 255, 0]) + endpoint(0x82, 2, packet, 0, false) + endpoint(0x02, 2, packet, 0, false)))
+        append(configs, configuration(2, 2, ethernet("ecm", packet, false)))
+    } elif kind == "rndis" {
+        append(configs, configuration(1, 2, phone(packet)))
+    } else {
+        append(configs, configuration(1, 2, ethernet(shape, packet, fast)))
+    }
+
+    alloc me := {config: 0, setting: 0, plugged: true, listening: false, ids64: false, ready: false, off: false}
+    alloc wants := []                       # transfers that wait for frames: [id, room]
+    alloc frames := []                      # from the cable, for the machine
+    alloc broken := [false, false]          # out, in: it stands still
+    alloc break_next := [false, false]
+    alloc messages := []                    # RNDIS: answers to be fetched
+    alloc st := {bytes: to_bytes([]), serial: 0, news: 0, blocks: 0, next_block: none, input: 32768, hello: true}
+
+    proc write_all(h, out) {
+        alloc at := 0
+        loop at < length(out) {
+            alloc n := tcp_write(h, out, at)
+            if n == false or n == 0 {
+                tcp_poll([], [h], 1000)
+            } else {
+                at += n
+            }
+        }
+        return none
+    }
+
+    proc tell(type, id, body) {
+        alloc head := le32(type) + le32(length(body)) + le32(id & 0xFFFFFFFF)
+        if me.ids64 {
+            head := head + le32((id >> 32) & 0xFFFFFFFF)
+        }
+        return write_all(qemu, head + body)
+    }
+
+    # Which endpoints there are now, as the protocol wants to hear it.
+    proc tell_endpoints() {
+        alloc kinds := bytes_repeat(255, 32)
+        alloc every := bytes_repeat(0, 32)
+        alloc of := bytes_repeat(0, 32)
+        alloc sizes := bytes_repeat(0, 64)
+        kinds[0] := 0
+        kinds[16] := 0
+        w.put16(sizes, 0, 0x4000)
+        w.put16(sizes, 32, 0x4000)
+        alloc real := me.config == 0 or (kind == "maker" and me.config == 1)
+        if me.config != 0 and (kind != "maker" or me.config == 2) {
+            kinds[17] := 3
+            every[17] := 8
+            sizes[34] := 16
+        }
+        if me.config != 0 and (kind == "rndis" or me.setting == 1 or (kind == "maker" and me.config == 1)) {
+            for n in [2, 18] {
+                kinds[n] := 2
+                of[n] := 1
+                sizes[n * 2] := packet & 255
+                sizes[n * 2 + 1] := packet >> 8
+            }
+        }
+        tell(ENDPOINTS, 0, kinds + every + of + sizes)
+        alloc four := bytes_repeat(0, 128)
+        four[1] := 1
+        four[32] := 2
+        four[33] := 10
+        return tell(INTERFACES, 0, le32(2) + four)
+    }
+
+    proc tell_news(b) {
+        if me.listening {
+            tell(NEWS, st.news, to_bytes([0x81, OK]) + le16(length(b)) + b)
+            st.news += 1
+        }
+        return none
+    }
+
+    proc tell_cable() {
+        if kind == "rndis" {
+            # A message without a question.
+            append(messages, le32(7) + le32(20) + le32(me.plugged ? 0x4001000B : 0x4001000C) + le32(0) + le32(0))
+            return tell_news(to_bytes([1, 0, 0, 0, 0, 0, 0, 0]))
+        }
+        tell_news(to_bytes([0xA1, 0x2A, 0, 0, 0, 0, 8, 0]) + le32(100000000) + le32(100000000))
+        return tell_news(to_bytes([0xA1, 0, me.plugged ? 1 : 0, 0, 0, 0, 0, 0]))
+    }
+
+    # === Frames to the Machine ==============================================
+
+    # As many frames as there are, in one block, half of them in a second table.
+    proc block(room) {
+        alloc n := 0
+        alloc size := 12 + 2 * 16 + 64
+        loop n < length(frames) and n < 12 and size + length(frames[n]) + 8 <= room {
+            size += length(frames[n]) + 8
+            n += 1
+        }
+        alloc first := n > 2 ? n // 2 : n
+        alloc tables := first < n ? 2 : 1
+        alloc at := 12
+        alloc one := 8 + 4 * (first + 1)
+        alloc two := 8 + 4 * (n - first + 1)
+        alloc body := to_bytes([])
+        alloc places := []
+        alloc where := at + one + (tables == 2 ? two : 0)
+        for i in 0..n {
+            append(places, [where + length(body), length(frames[i])])
+            body := body + frames[i] + bytes_repeat(0xEE, (4 - length(frames[i]) % 4) % 4)
+        }
+        proc table(from, to, next) {
+            alloc t := le32(0x304D434E) + le16(8 + 4 * (to - from + 1)) + le16(next)
+            for p in places[from:to] {
+                t := t + le16(p[0]) + le16(p[1])
+            }
+            return t + le32(0)
+        }
+        alloc b := table(0, first, tables == 2 ? at + one : 0)
+        if tables == 2 {
+            b := b + table(first, n, 0)
+        }
+        for i in 0..n {
+            list_pop(frames, 0)
+        }
+        st.serial += 1
+        b := b + body
+        return le32(0x484D434E) + le16(12) + le16(st.serial & 0xFFFF) + le16(12 + length(b)) + le16(12) + b
+    }
+
+    # Blocks that no adapter should send. None may do harm, nor be taken for a frame.
+    proc nonsense(n, room) {
+        alloc f := w.ALL_MAC + bytes_repeat(0x11, 100)
+        alloc head := le32(0x484D434E) + le16(12) + le16(n) + le16(200)
+        alloc kinds := [
+            to_bytes([]),
+            to_bytes([1]),
+            bytes_repeat(255, room),
+            head + le16(0xFFFF) + f,
+            head + le16(3) + f,
+            head + le16(12) + le32(0x304D434E) + le16(0xFFFF) + le16(12) + le16(28) + le16(0xFFFF) + f,
+            head + le16(12) + le32(0x304D434E) + le16(16) + le16(12) + le16(1) + le16(5) + le32(0) + f,
+            head + le16(12) + le32(0x304D434E) + le16(0) + le16(0) + le32(0) + f,
+            head + le16(12) + le32(0x304D434E) + le16(0xFFFF) + le16(12) + bytes_repeat(9, 2000),
+            head + le16(12) + le32(0x304D434E) + le16(16) + le16(0) + le16(28) + le16(3) + le32(0) + f
+        ]
+        return kinds[n % length(kinds)]
+    }
+
+    proc several(room) {
+        alloc b := to_bytes([])
+        alloc n := 0
+        loop length(frames) > 0 and n < 5 and length(b) + 48 + length(frames[0]) <= room {
+            alloc f := list_pop(frames, 0)
+            alloc fill := (8 - (44 + length(f)) % 8) % 8
+            b := b + le32(1) + le32(44 + length(f) + fill) + le32(36) + le32(length(f)) + bytes_repeat(0, 28) + f + bytes_repeat(0, fill)
+            n += 1
+        }
+        return b
+    }
+
+    proc answer_bulk(id, address, status, size, data) {
+        return tell(BULK, id, to_bytes([address, status]) + le16(size & 0xFFFF) + le32(0) + le16(size >> 16) + data)
+    }
+
+    proc feed() {
+        loop length(wants) > 0 {
+            if break_next[1] {
+                break_next[1] := false
+                broken[1] := true
+            }
+            if broken[1] {
+                answer_bulk(list_pop(wants, 0)[0], 0x82, STALL, 0, to_bytes([]))
+                continue
+            }
+            if length(frames) == 0 {
+                break
+            }
+            alloc want := list_pop(wants, 0)
+            alloc b := none
+            st.blocks += 1
+            if hostile and st.blocks % 2 == 1 {
+                b := nonsense(st.blocks // 2, want[1])
+            } elif shape == "ncm" {
+                b := block(want[1])
+            } elif shape == "rndis" {
+                b := several(want[1])
+            } else {
+                b := list_pop(frames, 0)
+            }
+            answer_bulk(want[0], 0x82, OK, length(b), b)
+        }
+        return none
+    }
+
+    # === Frames from the Machine ============================================
+
+    proc to_cable(f) {
+        if length(f) < 14 or length(f) > 1515 {
+            return bad(f"a frame of {length(f)} bytes")
+        }
+        if not me.plugged or not me.ready {
+            return none
+        }
+        if length(f) < 60 {
+            f := f + bytes_repeat(0, 60 - length(f))
+        }
+        return write_all(cable, w.be32(length(f)) + f)
+    }
+
+    proc unpack(b) {
+        if length(b) % packet == 0 {
+            bad("a transfer that ends with a full packet")
+        }
+        if shape == "ecm" {
+            return to_cable(b)
+        }
+        if shape == "rndis" {
+            if length(b) < 44 or g32(b, 0) != 1 or g32(b, 8) + 8 + g32(b, 12) > g32(b, 4) or g32(b, 4) != length(b) {
+                return bad("a message with a frame that makes no sense")
+            }
+            return to_cable(b[8 + g32(b, 8):8 + g32(b, 8) + g32(b, 12)])
+        }
+        alloc at := length(b) >= 28 ? g16(b, 10) : 0
+        if at < 12 or at % 8 != 0 or at + 16 > length(b) or g32(b, 0) != 0x484D434E or g16(b, 4) != 12 or g16(b, 8) != length(b) or g32(b, at) != 0x304D434E {
+            return bad("a block that makes no sense")
+        }
+        if st.next_block != none and g16(b, 6) != st.next_block {
+            bad("a block with a wrong number")
+        }
+        st.next_block := (g16(b, 6) + 1) & 0xFFFF
+        alloc where := g16(b, at + 8)
+        if where % 32 != 2 or where + g16(b, at + 10) > length(b) or g32(b, at + 12) != 0 {
+            return bad("a frame at the wrong place of a block")
+        }
+        return to_cable(b[where:where + g16(b, at + 10)])
+    }
+
+    # === Requests ===========================================================
+
+    proc descriptor(value) {
+        alloc which := value & 255
+        if value >> 8 == 1 {
+            return to_bytes([18, 1]) + le16(fast ? 0x0300 : 0x0200) + to_bytes([0, 0, 0, fast ? 9 : 64]) + le16(0x1209) + le16(0x0001) + le16(0x0100) + to_bytes([1, 2, 0, length(configs)])
+        }
+        if value >> 8 == 2 and which < length(configs) {
+            return configs[which]
+        }
+        if value >> 8 == 3 and which < 4 {
+            return [to_bytes([4, 3, 9, 4]), text16("OMG"), text16("Test adapter (" + kind + ")"), text16("525400123456")][which]
+        }
+        if value >> 8 == 15 and fast {
+            return to_bytes([5, 15, 15, 0, 1]) + to_bytes([10, 16, 3, 0, 14, 0, 1, 10, 0, 0])
+        }
+        return none
+    }
+
+    # A message of RNDIS. The answer waits until it is fetched.
+    proc message(b) {
+        if length(b) < 12 or g32(b, 4) != length(b) {
+            return none
+        }
+        alloc what := g32(b, 0)
+        alloc id := le32(g32(b, 8))
+        if what == 2 {
+            append(messages, le32(0x80000002) + le32(52) + id + le32(0) + le32(1) + le32(0) + le32(1) + le32(0) + le32(5) + le32(16384) + le32(3) + le32(0) + le32(0))
+        } elif what == 4 {
+            alloc found := g32(b, 12) == 0x01010101 ? MAC : g32(b, 12) == 0x00010114 ? le32(me.plugged ? 0 : 1) : none
+            if found == none {
+                append(messages, le32(0x80000004) + le32(24) + id + le32(0xC00000BB) + le32(0) + le32(0))
+            } else {
+                append(messages, le32(0x80000004) + le32(24 + length(found)) + id + le32(0) + le32(length(found)) + le32(16) + found)
+            }
+        } elif what == 5 {
+            me.ready := g32(b, 12) == 0x0001010E and g32(b, 28) != 0
+            append(messages, le32(0x80000005) + le32(16) + id + le32(0))
+            # It wants to know at once if we are still here.
+            append(messages, le32(8) + le32(12) + le32(77))
+        } elif what == 0x80000008 {
+            if g32(b, 8) != 77 { bad("an answer to another question") }
+            emit "ok the machine says that it is still there"
+            return to_bytes([])
+        } else {
+            return none
+        }
+        tell_news(to_bytes([1, 0, 0, 0, 0, 0, 0, 0]))
+        return to_bytes([])
+    }
+
+    # Returns the answer, or none to refuse.
+    proc request(type, what, value, index, size, data) {
+        if type == 0x80 and what == 6 {
+            return descriptor(value)
+        }
+        if type == 0x80 and what == 0 {
+            return to_bytes([0, 0])
+        }
+        if type == 0x02 and what == 1 and value == 0 {
+            broken[index >> 7] := false
+            st.next_block := none           # those that went wrong had numbers too
+            emit f"cleared {index}"
+            return to_bytes([])
+        }
+        if type == 0x00 {
+            return to_bytes([])             # USB 3: how fast it can wake up
+        }
+        if kind == "rndis" {
+            if type == 0x21 and what == 0 { return message(data) }
+            if type == 0xA1 and what == 1 { return length(messages) > 0 ? list_pop(messages, 0) : to_bytes([0]) }
+            return none
+        }
+        if type == 0x21 and what == 0x43 {
+            return none                     # many do not know which frames one wants
+        }
+        if shape == "ncm" {
+            if me.setting != 0 { bad("a question about blocks too late") }
+            if type == 0xA1 and what == 0x80 {
+                return le16(28) + le16(3) + le32(32768) + le16(4) + le16(0) + le16(4) + le16(0) + le32(8192) + le16(32) + le16(2) + le16(8) + le16(0)
+            }
+            if type == 0x21 and what == 0x84 and value == 0 { return to_bytes([]) }
+            if type == 0x21 and what == 0x8A and value == 0 { return to_bytes([]) }
+            if type == 0x21 and what == 0x86 and size == 4 {
+                st.input := g32(data, 0)
+                return to_bytes([])
+            }
+        }
+        return none
+    }
+
+    # === What QEMU Tells ====================================================
+
+    proc on_packet(type, id, b) {
+        if type == HELLO {
+            me.ids64 := length(b) >= 68 and (g32(b, 64) & (1 << 5)) != 0
+            tell_endpoints()
+            tell(CONNECT, 0, to_bytes([fast ? 3 : 2, 0, 0, 0]) + le16(0x1209) + le16(1) + le16(0x0100))
+        } elif type == RESET {
+            me.config := 0
+            me.setting := 0
+            me.listening := false
+            me.ready := false
+            broken[0] := false
+            broken[1] := false
+            wants := []
+        } elif type == SET_CONFIG {
+            me.config := b[0]
+            me.setting := 0
+            emit f"configuration {me.config}"
+            tell_endpoints()
+            tell(CONFIG_IS, id, to_bytes([OK, me.config]))
+        } elif type == GET_CONFIG {
+            tell(CONFIG_IS, id, to_bytes([OK, me.config]))
+        } elif type == SET_SETTING {
+            if b[0] == 1 {
+                me.setting := b[1]
+                me.ready := b[1] == 1
+            }
+            tell_endpoints()
+            tell(SETTING_IS, id, to_bytes([OK, b[0], b[1]]))
+            if me.ready { tell_cable() }
+        } elif type == GET_SETTING {
+            tell(SETTING_IS, id, to_bytes([OK, b[0], b[0] == 1 ? me.setting : 0]))
+        } elif type == START_NEWS {
+            me.listening := true
+            tell(NEWS_IS, id, to_bytes([OK, b[0]]))
+            if me.ready { tell_cable() }
+        } elif type == STOP_NEWS {
+            me.listening := false
+            tell(NEWS_IS, id, to_bytes([OK, b[0]]))
+        } elif type == CANCEL {
+            alloc kept := []
+            for x in wants {
+                if x[0] == id {
+                    answer_bulk(id, 0x82, CANCELLED, 0, to_bytes([]))
+                } else {
+                    append(kept, x)
+                }
+            }
+            wants := kept
+        } elif type == CONTROL {
+            alloc size := g16(b, 8)
+            alloc a := request(b[2], b[1], g16(b, 4), g16(b, 6), size, b[10:])
+            alloc status := a == none ? STALL : OK
+            a := a == none ? to_bytes([]) : a[0:size]
+            alloc done := (b[2] & 0x80) != 0 ? length(a) : a == none ? 0 : size
+            tell(CONTROL, id, to_bytes([b[0], b[1], b[2], status]) + b[4:8] + le16(done) + a)
+        } elif type == BULK {
+            alloc size := g16(b, 2) | (g16(b, 8) << 16)
+            if (b[0] & 0x80) != 0 {
+                append(wants, [id, least(size, shape == "ncm" ? st.input : size)])
+                return feed()
+            }
+            if break_next[0] {
+                break_next[0] := false
+                broken[0] := true
+            }
+            if broken[0] {
+                return answer_bulk(id, b[0], STALL, 0, to_bytes([]))
+            }
+            unpack(b[10:])
+            answer_bulk(id, b[0], OK, size, to_bytes([]))
+        }
+        return none
+    }
+
+    # Take what is there from QEMU. Returns false at its end.
+    proc from_qemu() {
+        alloc more := tcp_read(qemu, 262144)
+        if more == false { return true }
+        if length(more) == 0 { return false }
+        st.bytes := length(st.bytes) == 0 ? more : st.bytes + more
+        alloc at := 0
+        loop true {
+            alloc head := me.ids64 and not st.hello ? 16 : 12
+            if length(st.bytes) - at < head { break }
+            alloc size := g32(st.bytes, at + 4)
+            if length(st.bytes) - at < head + size { break }
+            alloc id := g32(st.bytes, at + 8) | (head == 16 ? g32(st.bytes, at + 12) << 32 : 0)
+            st.hello := false
+            on_packet(g32(st.bytes, at), id, st.bytes[at + head:at + head + size])
+            at += head + size
+        }
+        st.bytes := st.bytes[at:]
+        return true
+    }
+
+    alloc line := {bytes: to_bytes([])}
+    proc from_cable() {
+        alloc more := tcp_read(cable, 262144)
+        if more == false { return true }
+        if length(more) == 0 { return false }
+        line.bytes := length(line.bytes) == 0 ? more : line.bytes + more
+        alloc at := 0
+        loop length(line.bytes) - at >= 4 {
+            alloc size := w.r32(line.bytes, at)
+            if length(line.bytes) - at < 4 + size { break }
+            if me.plugged and me.ready and length(frames) < WAITING_MOST {
+                append(frames, line.bytes[at + 4:at + 4 + size])
+            }
+            at += 4 + size
+        }
+        line.bytes := line.bytes[at:]
+        feed()
+        return true
+    }
+
+    proc run() {
+        write_all(qemu, le32(HELLO) + le32(68) + le32(0) + to_bytes("omg test adapter") + bytes_repeat(0, 48) + le32(CAPS))
+        loop true {
+            alloc ready := tcp_poll([qemu, cable], [], 1000)[0]
+            for s in signals_seen() {
+                if s == "USR1" {
+                    me.plugged := not me.plugged
+                    tell_cable()
+                } elif s == "USR2" {
+                    break_next[0] := true
+                    break_next[1] := true
+                    feed()
+                }
+            }
+            for h in ready {
+                if h == qemu and not from_qemu() { return none }
+                if h == cable and not from_cable() { return none }
+            }
+        }
+        return none
+    }
+    return {run: run}
+}
+
+proc main() {
+    signal_action("USR1", "count")
+    signal_action("USR2", "count")
+    alloc l := tcp_listen("127.0.0.1", 0)
+    alloc at := tcp_local(l)
+    emit "port " + at[str_find(at, ":") + 1:]
+    if length(tcp_poll([l], [], 60000)[0]) == 0 {
+        raise("QEMU did not connect")
+    }
+    alloc qemu := tcp_accept(l)
+    # The other end can be the same QEMU, which listens only after it has connected.
+    alloc cable := none
+    alloc tries := 0
+    loop cable == none {
+        try {
+            cable := tcp_connect("127.0.0.1", int(args[2]))
+        } except e {
+            tries += 1
+            if tries > 100 { raise(e) }
+            sleep_ms(100)
+        }
+    }
+    tcp_nonblocking(qemu, true)
+    tcp_nonblocking(cable, true)
+    try {
+        make_adapter(qemu, cable, args[1]).run()
+    } except e {
+        # QEMU ends when the other end of the cable is through with its test.
+        emit "ended: " + e
+    }
+    return none
+}
+
+main()

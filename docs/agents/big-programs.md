@@ -374,7 +374,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
 `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
-`fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`,
+`usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fat.omg`, `mount.omg`, `blockdev.omg`, `e1000.omg`,
 `igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `frag.omg`,
 `tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `firewall.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
@@ -449,8 +449,9 @@ what a full-screen program has drawn.
 
 The network is `random.omg`, `pci.omg`, `e1000.omg` and `igb.omg` (Intel),
 `realtek.omg`, `virtio.omg` (what all virtio devices share),
-`virtio_net.omg`, `card.omg` (a driver is a row of procs there; it finds the
-cards and passes calls on to the one in use), `net.omg` (the task that
+`virtio_net.omg`, `usb_net.omg` and `usb_rndis.omg` (adapters on USB, which come
+and go: the USB task takes them on), `card.omg` (a driver is a row of procs
+there; it finds the cards and passes calls on to the one in use), `net.omg` (the task that
 does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
 `icmp.omg` (ICMP, and who is told that a packet did not arrive),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours, groups),
@@ -467,6 +468,7 @@ All of it runs under `net_lock`, and nothing sleeps while it holds that. TLS sta
 `tools/os/programs/fetch.omg` uses `tools/browser/net.omg`. In
 `tests/run.sh os-net` an OMG program is the other end of the network cable
 (`peer_frag linux` can be that for a real Linux too, to see whether its checks are right),
+`tests/os-net/usb_adapter.omg` is an adapter on USB with such a cable,
 and `tests/os-net/usys.omg` makes the same socket calls on Linux and on
 OMG-OS, whose answers must be the same. `usys 6` does that with IPv6. A Linux in
 a container often has none, so what Linux 6.8 answers is in
