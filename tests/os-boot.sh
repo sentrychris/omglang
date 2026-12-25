@@ -30,12 +30,14 @@
 #   7. SATA and NVMe disks: the same self-test and a file that survives a
 #      reboot, the right disk among several with the others left untouched,
 #      and a disk that reports errors.
-#   8. UEFI: the same disk image starts from OVMF, QEMU's UEFI firmware, passes
-#      the self-test, draws the desktop, and keeps a file across a reboot. A
-#      machine that cannot be used is handed back to the firmware.
-#   9. A fault in the kernel itself stops the machine and says why, on COM1
+#   8. A keyboard and a mouse on USB, behind a hub too, unplugged and plugged in.
+#   9. UEFI: the same disk image starts from OVMF, QEMU's UEFI firmware, on a
+#      board like those of today, passes the self-test, draws the desktop, and
+#      keeps a file across a reboot. A machine that cannot be used is handed
+#      back to the firmware.
+#  10. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#  10. The test can fail: a kernel that is broken on purpose is reported.
+#  11. The test can fail: a kernel that is broken on purpose is reported.
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -936,6 +938,43 @@ assert_eq "nothing was written to the others" "0" "$?"
 
 osb_failing nvme "NVMe 0" nvme,serial=1,drive=os
 
+# === USB ====================================================================
+section "OMG-OS: USB keyboards and mice"
+
+# Without the old keyboard controller, everything typed comes in through USB.
+osb_start usb - -M q35,i8042=off -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -device qemu-xhci,id=usb -device usb-hub,bus=usb.0,port=1 \
+    -device usb-kbd,id=kbd,bus=usb.0,port=1.2 -device usb-mouse,bus=usb.0,port=2 \
+    -drive "if=none,id=os,format=raw,snapshot=on,file=$osb_img" -device ide-hd,drive=os
+osb_wait '^\[OMG-OS\] USB 0 port .*: QEMU USB Mouse (0627:0001), mouse$' \
+    && osb_wait '^\[OMG-OS\] USB 0 port .*\.2: QEMU USB Keyboard (0627:0001), keyboard$'
+assert_eq "a mouse and a keyboard behind a hub are found" "0" "$?"
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "eval emit 6*7"
+osb_wait '^\[TERM\] 42$'
+assert_eq "a command typed on the USB keyboard runs" "0" "$?"
+osb_monitor "sendkey a 1000"
+sleep 1.2
+osb_type ""
+osb_wait '^\[TERM\] omg@bare:/\$ aaaaa*$'
+assert_eq "a key that is held down repeats" "0" "$?"
+osb_monitor "mouse_move 100 -84"
+sleep 0.3
+osb_type "lsusb"
+osb_wait '^\[TERM\] The pointer is at 612, 300$'
+assert_eq "the pointer goes where the mouse does" "0" "$?"
+osb_wait '^\[TERM\] USB 0 port .*, hub$' && osb_wait '^\[TERM\] USB 0 port .*, mouse$' \
+    && osb_wait '^\[TERM\] USB 0 port .*, keyboard$'
+assert_eq "and lsusb shows all three" "0" "$?"
+osb_monitor "device_del kbd"
+osb_wait 'keyboard unplugged$'
+osb_monitor "device_add usb-kbd,bus=usb.0,port=3"
+osb_wait '^\[OMG-OS\] USB 0 port .*, keyboard$' 2
+osb_type "eval emit 6*9"
+osb_wait '^\[TERM\] 54$'
+assert_eq "another keyboard can be plugged in instead" "0" "$?"
+osb_stop
+
 # === Power cuts =============================================================
 section "OMG-OS: the power goes while a program writes"
 osb_report power 2
@@ -997,11 +1036,14 @@ else
         done
         osb_stop
     ) &
-    (osb_try uefi-no8254 "a PC whose old timer chip is switched off" "$osb_img" -bios "$osb_ovmf" -M pc,pit=off) &
+    (osb_try uefi-old "an older board, with an IDE disk" "$osb_img" -bios "$osb_ovmf") &
+    # What a PC made today looks like: no old timer chip, no old keyboard
+    # controller, an NVMe disk, and the keyboard on USB.
     cp "$osb_img" "$OSB_W/uefi.img"
-    osb_start uefi - -M q35 -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
-        -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device nvme,serial=1,drive=os
-    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_start uefi - -M q35,pit=off,i8042=off -bios "$osb_ovmf" "${osb_audio[@]}" "${osb_full[@]}" \
+        -drive "if=none,id=os,format=raw,file=$OSB_W/uefi.img" -device nvme,serial=1,drive=os \
+        -device qemu-xhci -device usb-kbd
+    osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
     assert_contains "UEFI starts the loader from the same disk image" "[BOOT] UEFI loader" "$(cat "$OSB_LOG")"
     assert_contains "the loader finds the ACPI tables" "[BOOT] ACPI tables: RSDP at 0x" "$(cat "$OSB_LOG")"
     osb_verdict=$(osb_result "$OSB_LOG")
@@ -1011,7 +1053,7 @@ else
     esac
     osb_monitor "screendump $OSB_W/uefi.ppm"
     osb_type "write uefi.txt from uefi"
-    osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] Desktop ready' 2
+    osb_wait '^\[TERM\] Saved' && osb_type "reboot" && osb_wait '^\[OMG-OS\] USB .* keyboard$' 2
     assert_eq "a file is saved and the machine starts again" "0" "$?"
     osb_type "cat uefi.txt"
     osb_wait '^\[TERM\] from uefi$'
@@ -1021,7 +1063,7 @@ else
         "$(osb_screen "$OSB_W/uefi.ppm")"
 
     wait
-    osb_check uefi-no8254
+    osb_check uefi-old
     assert_contains "without a screen it says so" \
         "[BOOT] FATAL: the firmware has no graphics output" "$(cat "$OSB_W/uefi-blind.log")"
     assert_contains "and the firmware goes on" "BdsDxe: failed to start" "$(cat "$OSB_W/uefi-blind.log")"
