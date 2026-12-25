@@ -59,7 +59,7 @@ omg --build foo.omg foo   # Build a standalone executable
 | Mode      | What happens                              | Output         | When to use            |
 | --------- | ----------------------------------------- | -------------- | ---------------------- |
 | `omg -e 'emit 2 ** 10'` | Evaluate an inline snippet          | runs           | quick one-liners       |
-| `omg --check foo.omg` | Static-check names and module calls (no run) | diagnostics | catch typos before running |
+| `omg --check foo.omg` | Static-check names, module calls and kinds of values (no run) | diagnostics | catch typos and wrong types before running |
 | `omg --fmt [--check] foo.omg` | Format source files (`--check` exits 1 on diff) | formatted `.omg` | keep code tidy / CI |
 | `omg --test [path...]` | Discover and run `*_test.omg` files  | pass/fail summary | run test suites     |
 | `omg foo.omg`  | Compile + run in-process (no temp files)      | runs   | dev loop               |

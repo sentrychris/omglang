@@ -12,8 +12,8 @@ ends guess the same facts again from how a value is used.
 
 ## Decision
 
-A type can be written behind a parameter, a variable, a field and a
-parameter list:
+A type can be written behind a parameter, a variable and a parameter
+list:
 
 ```omg
 proc find(xs: [Int], wanted: Int): Int? {
@@ -21,12 +21,11 @@ proc find(xs: [Int], wanted: Int): Int? {
     return none
 }
 alloc names: [String] := []
-class Dog { alloc legs: Int := 4 }
 ```
 
 | Type | Values |
 | ---- | ------ |
-| `Bool` `Int` `Float` `String` `List` `Bytes` `Dict` `Proc` `None` | of that kind |
+| `Bool` `Int` `Float` `String` `List` `Dict` `Proc` `None` | of that kind. A byte list is a `List` |
 | `Dog` | an object of the class or of one that extends it |
 | `[Int]` | a list, whose items are Ints. Also `[[Int]]`, `[Dog]` |
 | `{Int}` | a dict, whose values are Ints |
@@ -36,8 +35,8 @@ class Dog { alloc legs: Int := 4 }
 
 **What is written holds.** `omg --check` finds what cannot be right
 without running the program. What it cannot know is tested when the
-program runs: at the start of a proc, at every store into a variable or
-field with a type, and at `return`. A value of another kind is a
+program runs: at the start of a proc, at every store into a variable with a
+type, and at `return`. A value of another kind is a
 TypeError that names the parameter, there and not three calls later.
 
 **Nothing else changes.** Without types a program means what it meant.
@@ -51,9 +50,16 @@ long. `--check` believes the item type, and the back ends do not: they
 test an item before they use it as a number, as they do now.
 
 **No type is no opinion.** A value without a type may go anywhere, and
-`--check` does not complain about it. It does work out the type of a
-variable where every store agrees, so types in the signatures are most
+`--check` does not complain about it. It works out what a variable can
+hold from all that is stored into it, so types in the signatures are most
 of what there is to write.
+
+**`--check` reports only what cannot be right**: a line that fails every
+time it runs, or something put into a `[Int]` that is no Int. A line that
+may fail is not reported. A tool that is often wrong is not used, and the
+test while the program runs is there for the rest. The fuzzer holds it to
+this: 1,060 reported lines in 329 random programs, and none of them went
+well.
 
 ## Why not something else
 
@@ -68,6 +74,11 @@ of what there is to write.
   slower and `==` strange.
 - **`Float` takes Ints and converts them.** Then `emit x` prints `3.0`
   with the type and `3` without it.
+- **Types for the fields of a class.** Any line in any file can store
+  into a field of a value it knows nothing about (`x.legs := "four"`), so
+  each such line would have to ask whether the value is an object with a
+  type for that field. That makes every program with objects slower. Not
+  now; the syntax is kept free, and writing one is a SyntaxError.
 - **Type parameters** (`proc first(xs: [T]): T`). Left out until there is
   a need that `Any` does not cover. The syntax has room for them.
 
@@ -76,6 +87,10 @@ of what there is to write.
 - One new instruction, `EXPECT`, with the kinds that are allowed and the
   words for the error. All four executors have it. After it the x86-64
   and C back ends know the kind of the variable, and guess no more.
+- Types cost next to nothing. The 13 programs in `benchmarks/runtime`,
+  with every parameter and result typed, as machine code against the same
+  without types (least processor time of 7 runs on one machine): `matmul`
+  took 13% less, `nbody` 6% less, the others from 4% less to 5% more.
 - The compiler stays one file without imports. What `--check` knows
   about types is in `src/types.omg`, which only the `omg` command has.
 - `omg --fmt`, the fuzzer's printer and the editor's grammar have to know

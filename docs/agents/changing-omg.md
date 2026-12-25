@@ -45,12 +45,15 @@ lands in all four in one change, with a test that runs on all four.
    `vm.omg` (it uses `call_builtin`).
 6. Up to five arguments are wired through every route, `call_builtin`
    included.
-7. The editor: an entry in `vscode/server/src/builtins.ts` and the name
+7. `src/types.omg`: what it takes and gives, in `BUILTINS`, for
+   `omg --check`, and a right call of it in `tests/types/tables.omg`. A
+   builtin that is not in the table may take and give anything.
+8. The editor: an entry in `vscode/server/src/builtins.ts` and the name
    in the builtin list of `vscode/syntaxes/omg.tmLanguage.json`. CI's
    *VS Code extension* job fails until both match `cc_builtins`.
-8. Docs: the README's builtin table, and the builtin tables in
+9. Docs: the README's builtin table, and the builtin tables in
    [language.md](language.md).
-9. A test: a line in a `tests/conformance/*.omg` program and its
+10. A test: a line in a `tests/conformance/*.omg` program and its
    `.expected` (or a new pair). Builtins that touch processes, files or
    sockets also get a check in `tests/builtins.sh`.
 

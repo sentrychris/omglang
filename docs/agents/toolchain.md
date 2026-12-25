@@ -35,7 +35,7 @@ starts another program (`cc`).
 | `omg --test [path...]` | `run_tests` → `test_collect_files` + `test_run_one` (discovers and runs `*_test.omg` files with timing & pass/fail summary) |
 | REPL | `run_repl`, `repl_compile_and_run` (globals persist: `compile_source_with_globals`) |
 | `--compile` | `compile_only` |
-| `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks) |
+| `--check` | `check_only` → `cc.check_file` (static undefined-name and static-module export/arity checks), then `types.check` |
 | `--build` | `build_aot` → `build_x64` (x64 runtime from `x64_runtime(os)`, then `nx.generate`) or the C route through `run_c_compiler` |
 | `--emit-c`, `--emit-js` | `emit_c`, `emit_js` (accept `.omg` or `.omgb`: `bytecode_for`) |
 | `--disasm` | `disasm`, `disasm_op_name` |
@@ -162,6 +162,25 @@ reports undefined identifiers/functions and static-module missing
 exports or wrong argument counts across the entry file and every
 imported module without changing normal runtime semantics.
 
+### `src/types.omg`: which kinds of value can there be?
+
+`check_only` in `omg.omg` hands it the trees that `check_file` read.
+A type in there is a list: a mask of kinds (one bit for each number that
+`type_of` gives), the classes of an object, the type of the items, of the
+values, and what is known of a proc or class. Every variable, proc result
+and class has one. The program is read again and again, and what is stored
+into a variable is joined to its type, until nothing changes (3 or 4
+rounds for the programs here). One more round reports.
+
+It reports only what cannot be right: two types with nothing in common.
+Where nothing is known the mask is `ALL`, which has something in common
+with everything. So a change there must keep to one rule: when in doubt,
+`T_ANY`. `failing_nodes()` gives the nodes it said fail each time, and the
+fuzzer's reference interpreter complains when one of them goes well.
+`operator_kinds` and `BUILTINS` are the tables of what operators and
+builtins take and give; `tests/types/tables.omg` tries every entry with
+values of all kinds, both ways.
+
 ## The bytecode (`.omgb`)
 
 Defined three times, in `src/compiler.omg` (writer), `src/vm.omg`
@@ -202,7 +221,7 @@ Strings are `u32 len + UTF-8` inline; there is no constant pool.
 | 44 | SETUP_EXCEPT | u32 handler | | 53 | STORE_LOCAL | str |
 | 45 | POP_BLOCK | | | 54 | PUSH_FLOAT | f64 bits |
 | 46 | RAISE | u8 kind | | 55 | FLOOR_DIV | |
-| | | | | 56 | CALL_METHOD | str name, u32 argc |
+| 57 | EXPECT | str what, u32 kinds | | 56 | CALL_METHOD | str name, u32 argc |
 
 47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
 2 type, 3 undefined identifier, 4 value, 5 module import.
@@ -225,6 +244,14 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   else (a nested proc, a value, a reassigned/shadowed/conditional or
   wrong-arity module member) is LOAD/ATTR then CALL_VALUE, or
   CALL_METHOD when it is written `x.name(...)`.
+- EXPECT looks at the value on top of the stack and leaves it there: a
+  TypeError (`<what>, not <kind>`) unless its kind is one of those in the
+  mask (bit n for kind n of `type_of`). It stands behind LOAD, POP at the
+  start of a body for each parameter with a type, before the store into a
+  variable with one, and before RET. It is left out where `cc_kinds_of`
+  sees that the value fits. A type with a class in it is tested by a proc
+  that the compiler adds, `__omg_expect`; procs the compiler adds have
+  line 0, and tracebacks leave such lines out.
 - MAKE_FUNC binds a proc's name to a value where it is defined. A
   top-level proc can be *called* from the start of the program, because
   a CALL finds it in the function table; as a value (`f` without
