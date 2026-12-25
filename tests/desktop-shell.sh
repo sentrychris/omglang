@@ -158,6 +158,7 @@ else
     ds_check wireless "wireless networks, from no adapter to one that is pulled out"
     ds_check songs "the keys for music"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
+    ds_check keys "all of it without a mouse, and keys one after the other"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"
