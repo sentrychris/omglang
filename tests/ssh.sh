@@ -1,0 +1,288 @@
+#!/bin/bash
+# SSH (tools/ssh): logging in to other computers, copying files, and letting others in.
+#
+#   1. The parts by themselves (tests/ssh/parts.omg): curves, key files, two ends of a
+#      connection with somebody in between, and what lines of settings mean.
+#   2. The programs against each other, over this computer's own network: ssh, scp and
+#      sftp call a sshd that runs as whoever runs the tests.
+#   3. sshd and people who mean no good: silent callers, broken messages.
+#   4. OpenSSH against ours and ours against OpenSSH, where it is installed (CI has it).
+#
+# Passwords and other users need root's files: tests/os-ssh.sh does that inside OMG OS.
+#
+# Linux only, like OMG OS programs.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+section "SSH (tools/ssh)"
+
+if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
+    echo "  - skipped (Linux only)"
+    end_suite
+fi
+
+W="$TMPDIR_TEST/ssh"
+mkdir -p "$W/bin" "$W/written"
+export USER="$(id -un)"
+unset SSH_ASKPASS SSH_ASKPASS_REQUIRE SSH_AUTH_SOCK
+SSH_PIDS=""
+
+for part in ssh scp sftp ssh-keygen ssh-copy-id sshd sftp-server; do
+    assert_eq "omg --check finds nothing wrong with $part" "" "$("$OMG_NATIVE" --check "tools/ssh/$part.omg" 2>&1)"
+    assert_contains "$part builds" "built" "$("$OMG_NATIVE" --build "tools/ssh/$part.omg" "$W/bin/$part" 2>&1)"
+done
+for part in parts helper; do
+    assert_contains "$part.omg builds" "built" "$("$OMG_NATIVE" --build "tests/ssh/$part.omg" "$W/$part" 2>&1)"
+done
+
+# Each line is a check of its own.
+while IFS= read -r line; do
+    case "$line" in
+        *FAILED*|*Error*|*Traceback*|*"exit code "[1-9]*) fail "by itself: ${line%%: FAILED*}" "$line" ;;
+        *) pass "by itself: $line" ;;
+    esac
+done < <("$W/parts" tests/ssh "$W/written" 2>&1; echo "it got to the end, exit code $?")
+
+# === Keys ===================================================================
+section "SSH: keys"
+KG="$W/bin/ssh-keygen"
+assert_eq "a new key" "0" "$("$KG" -q -t ed25519 -N '' -C 'one' -f "$W/one" < /dev/null; echo $?)"
+assert_eq "only its owner can read it" "600 644" "$(stat -c %a "$W/one" "$W/one.pub" | xargs)"
+assert_eq "its public half" "$(cut -d' ' -f1,2 "$W/one.pub")" "$("$KG" -y -f "$W/one" | cut -d' ' -f1,2)"
+assert_eq "a key is not written over by accident" "$(cat "$W/one.pub")" "$("$KG" -q -t ed25519 -N '' -f "$W/one" < /dev/null > /dev/null 2>&1; cat "$W/one.pub")"
+"$KG" -q -t ed25519 -N 'with a password' -C 'two' -f "$W/two" < /dev/null
+assert_eq "a password is needed" "1" "$("$KG" -y -P 'another' -f "$W/two" < /dev/null > /dev/null 2>&1; echo $?)"
+assert_eq "and fits" "$(cut -d' ' -f1,2 "$W/two.pub")" "$("$KG" -y -P 'with a password' -f "$W/two" 2>&1 | cut -d' ' -f1,2)"
+"$KG" -q -p -P 'with a password' -N 'a new one' -f "$W/two" < /dev/null > /dev/null 2>&1
+assert_eq "it can be changed" "$(cut -d' ' -f1,2 "$W/two.pub")" "$("$KG" -y -P 'a new one' -f "$W/two" 2>&1 | cut -d' ' -f1,2)"
+"$KG" -q -t ed25519 -N '' -C 'three' -f "$W/three" < /dev/null
+"$KG" -q -t ed25519 -N '' -C 'the computer' -f "$W/host" < /dev/null
+
+# === The Service ============================================================
+# ssh_begin <name> [setting...]: a sshd with these settings. PORT is where it is.
+ssh_begin() {
+    local name="$1" tries=0
+    shift
+    printf '%s\n' "Port 0" "ListenAddress 127.0.0.1" "HostKey $W/host" "PidFile none" "StrictModes no" "PermitRootLogin yes" "$@" \
+        | grep -v '^PidFile' > "$W/$name.conf"
+    grep -q '^AuthorizedKeysFile' "$W/$name.conf" || echo "AuthorizedKeysFile $W/allowed" >> "$W/$name.conf"
+    "$W/bin/sshd" -f "$W/$name.conf" > "$W/$name.log" 2>&1 &
+    SSH_PID=$!
+    SSH_PIDS="$SSH_PIDS $SSH_PID"
+    until grep -q '^waiting at' "$W/$name.log" || [ $tries -ge 200 ]; do
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    PORT=$(sed -n 's/^waiting at .*://p' "$W/$name.log")
+}
+# The processes that a sshd has beside itself, and what they have started.
+ssh_children() { local c; for c in $(pgrep -P "$1"); do ps -o pid=,etimes=,args= -p "$c"; pgrep -a -P "$c"; done; }
+
+# The shell of whoever runs this decides whether they can log in at all.
+SSH_SHELL=$(getent passwd "$USER" | cut -d: -f7)
+case "$SSH_SHELL" in
+    */false|*/nologin)
+        echo "  - the rest is skipped: $USER cannot log in"
+        end_suite
+        ;;
+esac
+
+cat "$W/one.pub" > "$W/allowed"
+ssh_begin main
+HERE=$PORT MAIN=$SSH_PID
+OPTIONS="-F none -o BatchMode=yes -o UserKnownHostsFile=$W/known"
+S="within 30 $W/bin/ssh $OPTIONS -p $HERE -i $W/one"
+
+section "SSH: ours to ours"
+assert_eq "a server that nobody knows" "255 is not known here" \
+    "$($S 127.0.0.1 true < /dev/null > "$W/out" 2>&1; echo "$?" "$(grep -o 'is not known here' "$W/out")")"
+assert_eq "a new one is taken when that is asked for" "in" "$($S -o StrictHostKeyChecking=accept-new 127.0.0.1 'echo in' 2> /dev/null < /dev/null)"
+assert_eq "and known from then on" "[127.0.0.1]:$HERE $(cut -d' ' -f1,2 "$W/host.pub")" "$(cat "$W/known")"
+assert_eq "a command, and how it ends" "out|err|7" "$($S 127.0.0.1 'echo out; echo err >&2; exit 7' < /dev/null 2> "$W/err" | tr '\n' '|'; echo "$(cat "$W/err")|${PIPESTATUS[0]}")"
+assert_eq "who is in" "$(id)" "$($S 127.0.0.1 id < /dev/null)"
+assert_eq "what it knows of itself" "$USER $(getent passwd "$USER" | cut -d: -f6) $SSH_SHELL 127.0.0.1 $HERE" \
+    "$($S 127.0.0.1 'echo $USER $HOME $SHELL ${SSH_CONNECTION% *} ${SSH_CONNECTION##* }' < /dev/null | awk '{print $1, $2, $3, $4, $NF}')"
+assert_eq "nothing of the service's own" "" "$(SECRET=1 $S 127.0.0.1 'echo $SECRET$OMG_NATIVE' < /dev/null)"
+assert_eq "what somebody types" "got words, and then the end" "$(echo words | $S 127.0.0.1 'read a; read b || echo "got $a, and then the end"')"
+assert_eq "a command that a signal ends" "255 KILL" "$($S 127.0.0.1 'kill -KILL $$' < /dev/null > "$W/out" 2>&1; echo "$?" "$(grep -o 'KILL' "$W/out")")"
+assert_eq "only words about the language come along" "de " "$(LC_WORDS=de EVIL=x $S -o SendEnv=LC_WORDS -o SetEnv=EVIL=y 127.0.0.1 'echo $LC_WORDS $EVIL' < /dev/null) "
+head -c 8000000 /dev/urandom > "$W/data"
+SUM=$(md5sum < "$W/data")
+assert_eq "8 MB from there" "$SUM" "$($S 127.0.0.1 "cat $W/data" < /dev/null | md5sum)"
+assert_eq "8 MB to there" "$SUM" "$($S 127.0.0.1 md5sum < "$W/data")"
+assert_eq "nobody reads what it says" "y" "$($S 127.0.0.1 yes < /dev/null 2> /dev/null | head -1)"
+assert_eq "a key that is not allowed" "255" "$(within 30 "$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/three" 127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
+assert_eq "somebody who is not there" "255" "$($S nobody-like-that@127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
+
+assert_eq "a terminal: its size, Ctrl-C, another size, and the end" "30 100
+interrupted
+40 120
+[9]" "$(within 40 "$W/helper" terminal -e 100 '^C' -e interrupted 'size 40 120' -- "$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -t 127.0.0.1 \
+    "stty -echo -echoctl; stty size; trap 'echo interrupted' INT; sleep 20; until stty size | grep 120; do sleep 0.1; done; exit 9" 2>&1 | grep -v '^$')"
+assert_contains "~. ends it from here" "was closed from here
+[255]" "$(within 40 "$W/helper" terminal -e ready $'^M~.' -- "$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -t 127.0.0.1 'echo ready; sleep 20' 2>&1)"
+echo "[127.0.0.1]:$HERE $(cut -d' ' -f1,2 "$W/three.pub")" > "$W/wrong"
+assert_eq "a server with another key than before is refused" "255" \
+    "$(within 30 "$W/bin/ssh" -F none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$W/wrong" -p "$HERE" -i "$W/one" 127.0.0.1 true < /dev/null > "$W/out" 2>&1; echo $?)"
+
+section "SSH: files"
+mkdir -p "$W/tree/inside"
+echo eins > "$W/tree/one"
+echo zwei > "$W/tree/zwei worte"
+cp "$W/data" "$W/tree/inside/data"
+chmod 750 "$W/tree/one"
+touch -d '2020-02-02 02:02:02' "$W/tree/one"
+C="within 60 $W/bin/scp -q $OPTIONS -P $HERE -i $W/one"
+assert_eq "scp takes a tree there" "0" "$($C -rp "$W/tree" "127.0.0.1:$W/there"; echo $?)"
+assert_eq "and back" "0" "$($C -rp "127.0.0.1:$W/there" "$W/back"; echo $?)"
+assert_eq "nothing is missing" "" "$(diff -r "$W/tree" "$W/back" 2>&1)"
+assert_eq "rights and times too" "750 1580608922" "$(TZ=UTC stat -c '%a %Y' "$W/back/one" | sed "s/$(date -d '2020-02-02 02:02:02' +%s)/1580608922/")"
+assert_eq "patterns are looked up over there" "one zwei worte" "$(mkdir "$W/some"; $C "127.0.0.1:$W/tree/*e*" "$W/some" 2> /dev/null; ls "$W/some" | xargs)"
+assert_eq "what is not there" "1" "$($C "127.0.0.1:$W/nothing" "$W/x" 2> /dev/null; echo $?)"
+assert_eq "sftp" "eins
+0" "$(printf 'cd %s\nmkdir new\nput %s new/first\nrename new/first new/second\nchmod 600 new/second\nget new/second %s\nrm new/second\nrmdir new\n' \
+    "$W/there" "$W/tree/one" "$W/again" | within 60 "$W/bin/sftp" -q -b - $OPTIONS -P "$HERE" -i "$W/one" 127.0.0.1 > "$W/out" 2>&1; code=$?; cat "$W/again"; echo $code)"
+assert_eq "and it has cleaned up" "inside one zwei worte" "$(ls "$W/there" | xargs)"
+head -c 3000000 "$W/data" > "$W/part"
+assert_eq "sftp goes on where it stopped" "$SUM" "$(echo "reget $W/data $W/part" | within 60 "$W/bin/sftp" -q -b - $OPTIONS -P "$HERE" -i "$W/one" 127.0.0.1 > "$W/out" 2>&1; md5sum < "$W/part")"
+
+section "SSH: other connections through this one"
+"$W/bin/ssh" $OPTIONS -p "$HERE" -i "$W/one" -o ServerAliveInterval=1 -N -L "0:127.0.0.1:$HERE" -L "127.0.0.1:$((HERE ^ 1)):127.0.0.1:$HERE" -R "0:127.0.0.1:$HERE" -D "$((HERE ^ 2))" 127.0.0.1 < /dev/null > "$W/forward" 2>&1 &
+FORWARD=$!
+SSH_PIDS="$SSH_PIDS $FORWARD"
+tries=0
+until grep -q 'over there leads to' "$W/forward" || [ $tries -ge 100 ]; do sleep 0.1; tries=$((tries + 1)); done
+sleep 0.3
+ssh_by() { within 30 "$W/bin/ssh" $OPTIONS -o HostKeyAlias=main -o StrictHostKeyChecking=accept-new -p "$1" -i "$W/one" 127.0.0.1 "echo by $2" < /dev/null 2> /dev/null; }
+assert_eq "a port here that leads there" "by L" "$(ssh_by $((HERE ^ 1)) L)"
+assert_eq "a port there that leads here" "by R" "$(ssh_by "$(sed -n 's/.*port \([0-9]*\) over there.*/\1/p' "$W/forward")" R)"
+assert_eq "a proxy" "SSH-2.0-OMG_1.0" "$(within 30 "$W/helper" socks $((HERE ^ 2)) localhost "$HERE")"
+assert_contains "a port where nobody is" "refused" "$(within 30 "$W/helper" socks $((HERE ^ 2)) 127.0.0.1 1)"
+kill $FORWARD
+wait $FORWARD 2> /dev/null
+printf 'Host first\n HostName 127.0.0.1\n Port %s\nHost second\n HostName 127.0.0.1\n Port %s\n ProxyJump first\nHost *\n IdentityFile %s\n UserKnownHostsFile %s\n BatchMode yes\n' \
+    "$HERE" "$HERE" "$W/one" "$W/known" > "$W/config"
+assert_eq "over another computer, by the settings" "there" "$(within 40 "$W/bin/ssh" -F "$W/config" second 'echo there' < /dev/null 2>&1)"
+
+section "SSH: who gets in, and what they may do"
+# ssh_with <options before the key> <ssh's arguments...>
+ssh_with() {
+    echo "$1$(cat "$W/one.pub")" > "$W/allowed"
+    shift
+    $S "$@" < /dev/null 2>&1
+    echo "[$?]"
+}
+assert_eq "one command only" "only this, not id
+[0]" "$(ssh_with 'command="echo only this, not $SSH_ORIGINAL_COMMAND" ' 127.0.0.1 id)"
+assert_contains "no terminal and no ports" "not permitted
+[255]" "$(ssh_with 'restrict ' -W "127.0.0.1:$HERE" 127.0.0.1)"
+assert_contains "not from elsewhere" "[255]" "$(ssh_with 'from="10.0.0.0" ' 127.0.0.1 id)"
+assert_contains "an option that nobody knows" "[255]" "$(ssh_with 'only-on-sundays ' 127.0.0.1 id)"
+assert_eq "without any" "in
+[0]" "$(ssh_with '' 127.0.0.1 'echo in')"
+
+mkdir -p "$W/keys"
+cat "$W/one.pub" > "$W/keys/mine"
+ssh_begin strict "StrictModes yes" "AuthorizedKeysFile $W/keys/mine"
+sed -i '/^StrictModes no/d' "$W/strict.conf"
+kill $SSH_PID
+ssh_again() {
+    "$W/bin/sshd" -f "$W/strict.conf" "$@" > "$W/strict.log" 2>&1 &
+    SSH_PID=$!
+    SSH_PIDS="$SSH_PIDS $SSH_PID"
+    local tries=0
+    until grep -q '^waiting at' "$W/strict.log" || [ $tries -ge 200 ]; do sleep 0.05; tries=$((tries + 1)); done
+    PORT=$(sed -n 's/^waiting at .*://p' "$W/strict.log")
+}
+ssh_again
+T="within 30 $W/bin/ssh $OPTIONS -o StrictHostKeyChecking=accept-new -i $W/one"
+chmod 666 "$W/keys/mine"
+$T -p "$PORT" 127.0.0.1 true < /dev/null > /dev/null 2>&1
+assert_contains "a list of keys that others can write does not count" "$W/keys/mine does not count" "$(cat "$W/strict.log")"
+kill $SSH_PID
+ssh_again -o "DenyUsers $USER" -o "StrictModes no"
+assert_eq "somebody who is not wanted" "255" "$($T -p "$PORT" 127.0.0.1 true < /dev/null > /dev/null 2>&1; echo $?)"
+kill $SSH_PID
+for wrong in "Nonsense yes" "PermitEmptyPasswords yes" "PermitRootLogin maybe" "MaxAuthTries many" "Port 99999" "Match User ada"; do
+    echo "$wrong" > "$W/wrong.conf"
+    assert_eq "a setting that makes no sense: $wrong" "1" "$("$W/bin/sshd" -t -f "$W/wrong.conf" -h "$W/host" > "$W/out" 2>&1; echo $?)"
+done
+
+section "SSH: callers who mean no good"
+ssh_begin small "LoginGraceTime 2" "MaxStartups 6"
+assert_eq "ten who say nothing from one address" "3 taken, and not for long" "$(within 60 "$W/helper" silent "$PORT" 10)"
+assert_eq "and then others get in again" "in" "$($T -p "$PORT" 127.0.0.1 'echo in' < /dev/null 2> /dev/null)"
+kill $SSH_PID
+assert_eq "150 who say broken things" "some got in" "$(within 300 "$W/helper" broken "$HERE" "$W/one" 1 150)"
+assert_eq "20 who are in and say odd things" "20 got in" "$(within 300 "$W/helper" broken "$HERE" "$W/one" 2 20 in)"
+assert_eq "it still lets others in" "in" "$($S 127.0.0.1 'echo in' < /dev/null 2>&1)"
+sleep 1
+assert_eq "and nothing of them is left" "" "$(ssh_children $MAIN)"
+assert_eq "no mistake of the program itself" "" "$(grep -E 'Error|Traceback|expects|undefined' "$W/main.log" | head -5)"
+kill -TERM $MAIN
+wait $MAIN 2> /dev/null
+assert_eq "it ends when it is told to" "0" "$?"
+
+# === OpenSSH ================================================================
+section "SSH: with OpenSSH"
+if ! command -v ssh > /dev/null || ! command -v sftp > /dev/null; then
+    echo "  - skipped (no OpenSSH here)"
+else
+    ssh_begin main
+    HERE=$PORT
+    O="-F none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$W/known-open -o IdentitiesOnly=yes -i $W/one"
+    for cipher in chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr; do
+        assert_eq "its ssh, $cipher" "$SUM" "$(within 60 ssh $O -p "$HERE" -c $cipher -o RekeyLimit=3M 127.0.0.1 md5sum < "$W/data" 2>> "$W/open.err")"
+    done
+    for way in mlkem768x25519-sha256 curve25519-sha256 ecdh-sha2-nistp256 ecdh-sha2-nistp384 ecdh-sha2-nistp521; do
+        # OpenSSH has the first one from 9.9 on
+        ssh -Q kex | grep -q -x "$way" || continue
+        assert_eq "its ssh, $way" "in" "$(within 60 ssh $O -p "$HERE" -o KexAlgorithms=$way 127.0.0.1 'echo in' < /dev/null 2>> "$W/open.err")"
+    done
+    assert_eq "its scp, there and back" "" "$(within 60 scp -q -rp $O -P "$HERE" "$W/tree" "127.0.0.1:$W/there2" 2>&1; within 60 scp -q -rp $O -P "$HERE" "127.0.0.1:$W/there2" "$W/back2" 2>&1; diff -r "$W/tree" "$W/back2" 2>&1)"
+    if command -v ssh-keygen > /dev/null; then
+        assert_eq "it reads our keys" "$(cut -d' ' -f1,2 "$W/two.pub")" "$(ssh-keygen -y -P 'a new one' -f "$W/two" 2>&1 | cut -d' ' -f1,2)"
+        # keys that ours only check
+        for kind in rsa:3072 ecdsa:256 ecdsa:384 ecdsa:521; do
+            ssh-keygen -q -t "${kind%:*}" -b "${kind#*:}" -N '' -f "$W/${kind/:/-}" < /dev/null
+            cat "$W/${kind/:/-}.pub" >> "$W/allowed"
+            assert_eq "its $kind key lets somebody in" "in" "$(within 60 ssh ${O% *} "$W/${kind/:/-}" -p "$HERE" 127.0.0.1 'echo in' < /dev/null 2>&1 | tail -1)"
+        done
+    fi
+    kill $SSH_PID
+
+    SSHD=$(command -v sshd || ls /usr/sbin/sshd 2> /dev/null)
+    if [ -z "$SSHD" ]; then
+        echo "  - its server is not here"
+    else
+        [ "$(id -u)" = 0 ] && mkdir -p /run/sshd
+        for kind in one rsa-3072 ecdsa-256 ecdsa-384 ecdsa-521; do
+            [ -f "$W/$kind" ] || continue
+            HERE=$((20000 + RANDOM % 20000))
+            printf '%s\n' "Port $HERE" "ListenAddress 127.0.0.1" "HostKey $W/$kind" "PidFile $W/open.pid" "StrictModes no" "PermitRootLogin yes" \
+                "AuthorizedKeysFile $W/allowed" "UsePAM no" "Subsystem sftp internal-sftp" > "$W/open.conf"
+            "$SSHD" -D -f "$W/open.conf" -E "$W/open.log" &
+            SSH_PIDS="$SSH_PIDS $!"
+            tries=0
+            until grep -q listening "$W/open.log" 2> /dev/null || [ $tries -ge 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+            rm -f "$W/known-$kind"
+            T="$W/bin/ssh -F none -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$W/known-$kind -p $HERE -i $W/one"
+            assert_eq "our ssh and its server with the key $kind" "in
+5" "$(within 60 $T 127.0.0.1 'echo in; exit 5' < /dev/null 2> "$W/err"; echo $?)"
+            if [ $kind = one ]; then
+                for cipher in chacha20-poly1305@openssh.com aes256-gcm@openssh.com aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr; do
+                    assert_eq "its server, $cipher" "$SUM" "$(within 60 $T -c $cipher 127.0.0.1 md5sum < "$W/data" 2>&1)"
+                done
+                assert_eq "our scp and its server" "" "$(P="-q -rp -F none -o BatchMode=yes -o UserKnownHostsFile=$W/known-$kind -P $HERE -i $W/one"; \
+                    within 60 "$W/bin/scp" $P "$W/tree" "127.0.0.1:$W/there3" 2>&1; within 60 "$W/bin/scp" $P "127.0.0.1:$W/there3" "$W/back3" 2>&1; diff -r "$W/tree" "$W/back3" 2>&1)"
+            fi
+            kill "$(cat "$W/open.pid")" 2> /dev/null
+            rm -f "$W/open.log"
+        done
+    fi
+fi
+kill $SSH_PIDS 2> /dev/null

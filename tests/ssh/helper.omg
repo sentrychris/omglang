@@ -1,0 +1,242 @@
+;;;omg
+
+# tests/ssh/helper.omg: what tests/ssh.sh needs beside the programs of tools/ssh
+#
+#     helper terminal [-e TEXT WHAT]... -- PROGRAM ARGUMENT...
+#         runs a program in a terminal of 30 x 100, types WHAT as soon as it has
+#         written TEXT, and prints what it wrote and how it ended. ^X in WHAT is
+#         Ctrl-X, and "size R C" changes the size of the terminal.
+#     helper socks PORT HOST PORT        what a server says first, by way of a SOCKS proxy
+#     helper silent PORT COUNT           calls and says nothing: how many calls are taken
+#     helper broken PORT KEY SEED COUNT [in]
+#         calls sshd COUNT times and says things that are wrong or odd: before there are
+#         keys, while it logs in with the key, and afterwards; with "in" only
+#         afterwards, and in messages that make sense
+
+import "../../tools/ssh/lib/keys.omg" as keys
+import "../../tools/ssh/lib/link.omg" as link
+import "../../tools/ssh/lib/wire.omg" as wire
+import "../../tools/unix/lib/cmd.omg" as cmd
+
+proc terminal() {
+    alloc i := 2
+    alloc steps := []
+    loop args[i] == "-e" {
+        append(steps, [args[i + 1], args[i + 2]])
+        i += 3
+    }
+    alloc p := process_start(args[i + 1:], {pty: [30, 100], env: {TERM: "xterm"}})
+    alloc out := ""
+    alloc from := 0
+    alloc until := clock_ms() + 30000
+    loop clock_ms() < until {
+        if length(steps) > 0 {
+            alloc at := str_find(out, steps[0][0], from)
+            if at >= 0 {
+                from := at + length(steps[0][0])
+                alloc what := list_pop(steps, 0)[1]
+                if what[:5] == "size " {
+                    alloc w := cmd.fields_of(what, " ")
+                    pty_resize(p.pty, int(w[1]), int(w[2]))
+                } else {
+                    alloc b := []
+                    alloc control := false
+                    for c in string_bytes(what) {
+                        if control { append(b, c & 31) } elif c != 94 { append(b, c) }
+                        control := c == 94 and not control
+                    }
+                    tcp_write(p.pty, to_bytes(b))
+                }
+                continue
+            }
+        }
+        alloc [r, w] := tcp_poll([p.pty], [], 1000)
+        if length(r) == 0 { continue }
+        alloc b := tcp_read(p.pty, 4096)
+        if length(b) == 0 { break }
+        out += bytes_to_string(b)
+    }
+    print(bytes_to_string(to_bytes([c for c in string_bytes(out) if c != 13])))
+    if length(steps) > 0 { emit f"it never said {steps[0][0]}" }
+    alloc e := process_event(p.process, 5000)
+    emit e == none ? "still running" : f"[{e.code}]"
+    if e == none { process_kill(p.pid, true) }
+    return none
+}
+
+proc socks() {
+    alloc h := tcp_connect("127.0.0.1", int(args[2]), 5000)
+    tcp_write(h, to_bytes([5, 1, 0]))
+    alloc a := tcp_read(h, 2)
+    alloc name := string_bytes(args[3])
+    alloc port := int(args[4])
+    tcp_write(h, to_bytes([5, 1, 0, 3, length(name)]) + name + to_bytes([port >> 8, port & 255]))
+    a := tcp_read(h, 10)
+    if a[1] != 0 {
+        emit f"refused, {a[1]}"
+        return none
+    }
+    alloc b := tcp_read(h, 100)
+    emit cmd.fields_of(bytes_to_string(b[:30]), "\r")[0]
+    return none
+}
+
+proc silent() {
+    alloc all := []
+    loop length(all) < int(args[3]) { append(all, tcp_connect("127.0.0.1", int(args[2]), 5000)) }
+    alloc taken := 0
+    alloc begun := clock_ms()
+    for h in all {
+        try { if length(tcp_read(h, 5)) == 5 { taken += 1 } } except e { }
+    }
+    # and then nothing, until nobody waits for us any more
+    for h in all {
+        try { loop length(tcp_read(h, 4096)) > 0 { } } except e { }
+    }
+    emit f"{taken} taken, " + (clock_ms() - begun < 10000 ? "and not for long" : f"and that took {clock_ms() - begun} ms")
+    return none
+}
+
+# --- broken messages ------------------------------------------------------------------------
+
+alloc st := {r: 0}
+proc some(n) {
+    st.r := (st.r * 1103515245 + 12345) & 0x7FFFFFFF
+    return (st.r >> 8) % n
+}
+
+proc spoiled(b) {
+    b := b[:]
+    alloc n := length(b)
+    alloc how := some(6)
+    if how == 0 and n > 0 {
+        b[some(n)] := some(256)
+        b[some(n)] := some(256)
+    } elif how == 1 {
+        b := b[:some(n + 1)]
+    } elif how == 2 {
+        b := b + random_bytes(some(200))
+    } elif how == 3 and n > 5 {
+        # a length that cannot be
+        alloc at := 1 + some(n - 4)
+        b[at] := 255
+        b[at + 1] := 255
+        b[at + 2] := some(256)
+    } elif how == 4 {
+        b := to_bytes([some(256)]) + random_bytes(some(100))
+    } elif n > 1 {
+        b[0] := some(101)
+    }
+    return b
+}
+
+# One of the things that somebody can say who is in. `ids` are the numbers of the
+# channels that are open over there.
+proc request(ids, ended, next) {
+    alloc what := some(10)
+    alloc to := length(ids) == 0 ? 0 : ids[some(length(ids))]
+    if length(ids) == 0 and what > 1 and what < 8 { what := 0 }
+    alloc o := wire.Out()
+    if what <= 1 { return o.byte(90).text("session").number(next).number(100000).number(32768) }
+    if what == 2 { return o.byte(98).number(to).text(["exec", "subsystem"][some(2)]).truth(true).text("echo x") }
+    if what == 3 { return o.byte(98).number(to).text("pty-req").truth(true).text("xterm").number(some(100000)).number(some(100000)).number(0).number(0).text("\x01\x00\x00\x00\x03\x35") }
+    if what == 4 { return o.byte(98).number(to).text(["window-change", "signal", "env", "nonsense"][some(4)]).truth(true).number(some(5)).plain(random_bytes(some(40))) }
+    if what == 5 and not has_key(ended, f"{to}") { return o.byte(94).number(to).text("some data") }
+    if what <= 6 { return o.byte(93).number(to).number(some(2000000)) }
+    if what == 7 {
+        ended[f"{to}"] := true
+        return o.byte(96).number(to)
+    }
+    if what == 8 { return o.byte(80).text(["tcpip-forward", "cancel-tcpip-forward", "nonsense"][some(3)]).truth(true).text("localhost").number(0) }
+    return o.byte(90).text("direct-tcpip").number(next).number(1000).number(1000).text("127.0.0.1").number(some(70000)).text("x").number(1)
+}
+
+proc one(port, key, only_in) {
+    alloc h := tcp_connect("127.0.0.1", port, 5000)
+    alloc l := link.Link(link.CLIENT, {algs: keys.ALGS, trust: proc(blob, alg) { return true }})
+    alloc when := only_in ? 3 : some(3)     # before there are keys, while logging in, or when in
+    alloc stage := 0
+    alloc ids := []
+    alloc ended := {}
+    alloc next := 0
+    alloc rounds := 0
+    alloc until := clock_ms() + 10000
+    proc say(b, wrong) { return l.send(wrong ? spoiled(b) : b) }
+    try {
+        loop clock_ms() < until {
+            for p in l.out { tcp_write(h, when == 0 and stage == 0 and some(3) == 0 ? spoiled(p) : p) }
+            l.out := []
+            if stage == 0 and l.ready() {
+                stage := 1
+                say(wire.Out().byte(5).text("ssh-userauth").bytes(), when == 1 and some(4) == 0)
+                alloc m := wire.Out().byte(50).text(user_name()).text("ssh-connection").text("publickey").truth(true).text("ssh-ed25519").text(key.blob())
+                alloc sum := wire.Out().text(l.id).plain(m.bytes()).bytes()
+                m.text(key.sign("ssh-ed25519", sum))
+                if when == 1 {
+                    alloc n := some(5)
+                    loop n > 0 {
+                        say(m.bytes(), true)
+                        n -= 1
+                    }
+                }
+                l.send(m.bytes())
+                continue
+            }
+            if stage == 2 {
+                rounds += 1
+                if rounds > 15 { break }
+                alloc n := 1 + some(20)
+                loop n > 0 {
+                    say(request(ids, ended, next).bytes(), when == 2 and some(6) == 0)
+                    next += 1
+                    n -= 1
+                }
+                for p in l.out { tcp_write(h, p) }
+                l.out := []
+            }
+            alloc [r, w] := tcp_poll([h], [], stage == 2 ? 10 : 200)
+            if length(r) == 0 {
+                if stage == 2 { continue }
+                break
+            }
+            alloc b := tcp_read(h, 65536)
+            if length(b) == 0 { break }
+            l.feed(b)
+            loop true {
+                alloc m := l.next()
+                if m == none { break }
+                if m[0] == 52 { stage := 2 }
+                if m[0] == 91 { append(ids, wire.number_at(m, 5)) }
+                # which of ours it was is not remembered
+                if m[0] == 97 {
+                    ids := []
+                    ended := {}
+                }
+            }
+        }
+    } except e { }
+    tcp_close(h)
+    return stage == 2
+}
+
+proc user_name() { return env_get("USER") ?? "root" }
+
+proc broken() {
+    alloc key := keys.of_file(read_file(args[3]), none)
+    st.r := int(args[4])
+    alloc in_ := 0
+    alloc n := int(args[5])
+    loop n > 0 {
+        if one(int(args[2]), key, length(args) > 6) { in_ += 1 }
+        n -= 1
+    }
+    emit length(args) > 6 ? f"{in_} got in" : in_ > 0 ? "some got in" : "nobody got in"
+    return none
+}
+
+match args[1] {
+    case "terminal" { terminal() }
+    case "socks" { socks() }
+    case "silent" { silent() }
+    case "broken" { broken() }
+}
