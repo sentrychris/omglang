@@ -205,6 +205,8 @@ assert_eq "which servers are only asked over HTTPS (RFC 6797)" "49 questions, 0 
     "$(br https tests/browser/https.txt)"
 assert_eq "the HTML parser builds the expected tree" \
     "$(tr -d '\r' < tests/browser/want/dom.txt)" "$(br dom tests/browser/pages/dom.html)"
+assert_eq "... and those of Chromium for drawings in pages" "130 trees, 0 wrong" \
+    "$(br trees tests/browser/trees.txt)"
 assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
@@ -252,13 +254,20 @@ if [ "$(br fonts)" = "found" ]; then
     "$BR_W/browser" tests/browser/pages/paint.html --page-only --size 240x190 \
         --screenshot "$BR_W/paint.png" >/dev/null 2>&1
     assert_eq "a page is painted to the same pixels everywhere" \
-        "5ce9cd6aea8076ae2001b2177f5168ecfc8cd8617c715504f7e67f76c3fb4abb" "$(br sum "$BR_W/paint.png")"
+        "c6f6599a2740438e550ce5a46ddc383d011e7cff9f2086ff9eb9f8de6676ab21" "$(br sum "$BR_W/paint.png")"
+
+    # drawings and photos in every way that pages show them, round corners,
+    # menus, things that are cut off or see-through
+    "$BR_W/browser" tests/browser/shown/page.html --page-only --size 800x1339 \
+        --screenshot "$BR_W/shown.png" >/dev/null 2>&1
+    assert_eq "pictures and drawings look as in Chromium" "91 parts, 0 differ" \
+        "$(br alike "$BR_W/shown.png" tests/browser/shown/chromium.png 133 103 1.5)"
 
     # The page with text: with the fonts that come with OMG and no others.
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
         --screenshot "$BR_W/text.png" >/dev/null 2>&1
     assert_eq "... and so is one with text, in our own fonts" \
-        "91c32c7c68b9226ff628ffa2326242c842679bb2268f8ea0d0911ad00a8cabf4" "$(br sum "$BR_W/text.png")"
+        "8089c69dfe84fd1af3b4e8bc5ed810ceae05c8edc17c812ef427f4ab98890174" "$(br sum "$BR_W/text.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
@@ -360,6 +369,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-random.txt)" "$(br_page tests/browser/pages/js/random.html)"
     assert_eq "events, forms, timers, styles and sizes as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
+    assert_eq "what scripts learn about drawings, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-drawing.txt)" "$(br_page tests/browser/pages/js/drawing.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask

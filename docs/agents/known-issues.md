@@ -115,5 +115,5 @@ Planned work, with its order and size, is in
 - HTTP server: TLS, HTTP/2, WebSockets, compression, more than one
   core.
 - Video: smooth playback above 640x360, fragmented MP4.
-- Browser: SVG, HTTP/2, `:hover`, animations, `@font-face`,
+- Browser: text in SVG, HTTP/2, `:hover`, animations, `@font-face`,
   IPv6; JavaScript modules, BigInt, Intl.
