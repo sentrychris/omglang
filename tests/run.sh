@@ -70,6 +70,7 @@ BESIDE=(
     os-install
     os-self
     os-net
+    os-ssh
     web
     scripts
     docs

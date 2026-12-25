@@ -224,7 +224,7 @@ if [ ${#oss_stick[@]} -gt 0 ]; then
         "$(oss_file check/stick.out | sed 's/^\(-rw[^ ]*\) .*/\1/' | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
 fi
-assert_contains "she is told that the disk is nearly full" "MB of 25" "$(oss_file check/disk)"
+assert_contains "she is told that the disk is nearly full" "MB of 39" "$(oss_file check/disk)"
 assert_contains "the password is not in the file" "ada:\$6\$rounds=" "$(oss_file etc/shadow)"
 assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pattern 2 100 % pattern" \
     "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"
@@ -248,9 +248,23 @@ if [ -z "$OSS_OVMF" ]; then
     fi
     end_suite
 fi
-oss_start uefi -bios "$OSS_OVMF"
+"$OMG_NATIVE" --build tools/ssh/ssh.omg "$OSS_W/ssh" > /dev/null
+for oss_i in 1 2 3 4 5; do
+    oss_port=$((20000 + RANDOM % 20000))
+    oss_start uefi -bios "$OSS_OVMF" -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$oss_port-:22" -device virtio-net-pci,netdev=n0
+    sleep 0.5
+    kill -0 "$OSS_PID" 2> /dev/null && break
+done
 oss_check "note: written Here" "what was saved is there after a restart"
 oss_check login "now it asks for a password"
 oss_keys e n g i n e ret
 oss_check desktop "the desktop comes up there too"
+# SSH was off, and somebody inside has turned it on and told the firewall.
+oss_until "sshd: "
+sed -n "s/.*test: sshd: \([^ ]* [^ ]*\).*/[127.0.0.1]:$oss_port \1/p" "$OSS_LOG" | tr -d '\r' > "$OSS_W/known"
+printf '#!/bin/sh\necho engine\n' > "$OSS_W/password"
+chmod +x "$OSS_W/password"
+assert_eq "she logs in over the network with the same password" "uid=1000(ada) /home/ada note.txt" \
+    "$(SSH_ASKPASS="$OSS_W/password" SSH_ASKPASS_REQUIRE=force within 60 "$OSS_W/ssh" -F none -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$OSS_W/known" \
+        -p "$oss_port" ada@127.0.0.1 'id | cut -d" " -f1; pwd; ls note.txt' < /dev/null 2>&1 | tr '\n' ' ' | sed 's/ $//')"
 oss_quit

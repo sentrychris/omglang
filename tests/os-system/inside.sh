@@ -10,7 +10,14 @@ until_said() { until grep -q -e "$1" $said 2> /dev/null; do sleep 0.2; done; }
 # As Ada, who can hear and make sounds
 ada() { /check/as 1000 1000 27,29 "$@"; }
 
-[ -e /home/ada/note.txt ] && say "note: $(head -n 1 /home/ada/note.txt)"
+if [ -e /home/ada/note.txt ]; then
+    # The second start. From now on others are let in.
+    service on sshd
+    firewall allow tcp 22
+    until [ -s /etc/ssh/ssh_host_ed25519_key.pub ]; do sleep 0.2; done
+    say "sshd: $(cat /etc/ssh/ssh_host_ed25519_key.pub)"
+    say "note: $(head -n 1 /home/ada/note.txt)"
+fi
 
 until grep -q -e 'dialog "Welcome"' -e 'textbox "Password" \[focused\]' /tmp/said-desktop 2> /dev/null; do sleep 0.2; done
 ls -ld "/media/ADAS_STICK" > /check/stick 2> /dev/null
