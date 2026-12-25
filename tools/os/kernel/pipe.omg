@@ -6,9 +6,11 @@
 alloc PIPE_RING        := 0
 alloc PIPE_HEAD        := 8               # bytes ever written
 alloc PIPE_TAIL        := 16              # bytes ever read
-alloc PIPE_READERS     := 24              # open files: 1 or 0
+alloc PIPE_READERS     := 24              # 1 while somebody can read from it, and write to it
 alloc PIPE_WRITERS     := 32
-alloc PIPE_SIZE        := 40
+alloc PIPE_ENDS        := 40              # how many ends are open: with none it goes
+alloc PIPE_ERROR       := 48              # what a reader is told once, before the end
+alloc PIPE_SIZE        := 56
 
 alloc PIPE_MAX         := 65536           # a power of two, as on Linux
 alloc PIPE_PAGES       := 16
@@ -27,7 +29,22 @@ proc pipe_new() {
     __poke64(pipe + PIPE_RING, ring)
     __poke64(pipe + PIPE_READERS, 1)
     __poke64(pipe + PIPE_WRITERS, 1)
+    __poke64(pipe + PIPE_ENDS, 2)
     return pipe
+}
+
+# For one that nobody has got yet.
+proc pipe_drop(pipe) {
+    pmm_free_range(__peek64(pipe + PIPE_RING), PIPE_PAGES)
+    return kfree(pipe)
+}
+
+# Nothing more goes in. What is there can still be read.
+proc pipe_end(pipe) {
+    __poke64(pipe + PIPE_READERS, 0)
+    __poke64(pipe + PIPE_WRITERS, 0)
+    sched_wake(pipe)
+    return poll_wake()
 }
 
 # One of its ends was closed.
@@ -38,13 +55,13 @@ proc pipe_close(pipe, kind) {
     } else {
         __poke64(pipe + PIPE_WRITERS, 0)
     }
-    alloc over := __peek64(pipe + PIPE_READERS) == 0 and __peek64(pipe + PIPE_WRITERS) == 0
+    alloc left := __peek64(pipe + PIPE_ENDS) - 1
+    __poke64(pipe + PIPE_ENDS, left)
     sched_wake(pipe)
     poll_wake()
     hal_irq_restore(flags)
-    if over != 0 {
-        pmm_free_range(__peek64(pipe + PIPE_RING), PIPE_PAGES)
-        kfree(pipe)
+    if left == 0 {
+        pipe_drop(pipe)
     }
     return 0
 }
@@ -85,15 +102,21 @@ proc pipe_used(pipe) {
 }
 
 # What is there, at most n bytes; 0 when nothing is and nobody can write any more.
-proc pipe_read(p, d, ubuf, n) {
-    alloc pipe := __peek64(d + FD_FILE)
+# `waits` is 0 for a descriptor that is not to wait.
+proc pipe_read(p, pipe, waits, ubuf, n) {
     alloc flags := hal_irq_save()
     loop pipe_used(pipe) == 0 and __peek64(pipe + PIPE_WRITERS) != 0 and __peek64(p + P_KILL) == 0 {
-        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+        if waits == 0 {
             hal_irq_restore(flags)
             return 0 - EAGAIN
         }
         sched_wait(pipe, -1)
+    }
+    if pipe_used(pipe) == 0 and __peek64(pipe + PIPE_ERROR) != 0 {
+        alloc err := __peek64(pipe + PIPE_ERROR)
+        __poke64(pipe + PIPE_ERROR, 0)
+        hal_irq_restore(flags)
+        return 0 - err
     }
     alloc done := 0
     alloc bad := 0
@@ -119,21 +142,21 @@ proc pipe_read(p, d, ubuf, n) {
     return done
 }
 
-# All n bytes, waiting for room. Without a reader the writer gets SIGPIPE.
-proc pipe_write(p, d, ubuf, n) {
-    alloc pipe := __peek64(d + FD_FILE)
+# All n bytes, waiting for room. Without a reader the writer gets SIGPIPE, unless
+# `noisy` is 0.
+proc pipe_write(p, pipe, waits, ubuf, n, noisy) {
     alloc done := 0
     alloc err := 0
     alloc flags := hal_irq_save()
     loop done < n and err == 0 {
         alloc room := PIPE_MAX - pipe_used(pipe)
         if __peek64(pipe + PIPE_READERS) == 0 {
-            proc_signal(p, SIGPIPE)
+            if noisy != 0 and done == 0 { proc_signal(p, SIGPIPE) }
             err := EPIPE
         } elif __peek64(p + P_KILL) != 0 {
             err := EPIPE
         } elif room == 0 or (n <= PIPE_ATOMIC and room < n - done) {
-            if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            if waits == 0 {
                 err := EAGAIN
             } else {
                 sched_wait(pipe, -1)

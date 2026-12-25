@@ -206,13 +206,13 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`,
 `cpu.omg`, `mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`,
 `hw_ext.omg`, `random.omg`, `pci.omg`, `ahci.omg`, `nvme.omg`,
-`disk.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
-`http.omg`, `net_test.omg`, `dhcp.omg`, `fs.omg`, `omg_vm.omg`,
-`vt.omg`, `apps_ext.omg`, `gui.omg`, `net_cmds.omg`, `uvm.omg`,
-`proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`,
-`syscall.omg`, `main.omg`) via `native-x64.generate_bare()`, formats a
-persistent
-OMGFS 2 partition pre-loaded with 11 starter files, and writes bootable
+`disk.omg`, `fs.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`,
+`dns.omg`, `net_test.omg`, `dhcp.omg`, `omg_vm.omg`, `vt.omg`,
+`apps_ext.omg`, `gui.omg`, `net_cmds.omg`, `uvm.omg`, `proc.omg`,
+`signal.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `local.omg`,
+`syscall.omg`, `syssock.omg`, `main.omg`) via
+`native-x64.generate_bare()`, formats a persistent
+OMGFS 2 partition pre-loaded with 12 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
 Hyper-V) disk images with zero external tools. The OMG-OS 2.0 kernel runs
 its own page tables (nothing writable is executable, guard pages below
@@ -234,7 +234,7 @@ powershell -File tools/os/run-vbox.ps1 -VhdPath omgos.vhd  # boot in VirtualBox 
 ```
 
 Suite: `tests/run.sh os` (binary verification of MBR, Stage 2, kernel,
-OMGFS 2 + all 11 starter files, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
+OMGFS 2 + all 12 starter files, `image.omg`, VHD checksum, `run-qemu.sh -device sb16`
 & custom `--kernel`; set `OMG_OS_LIVE_BOOT=1` on Windows with VirtualBox
 for a live headless boot + COM1 self-test check covering CPUID/MHz, PCI,
 PIT preemption, SB16 DMA, `fib.omg` & `sysinfo.omg`, and PNG capture).
@@ -246,18 +246,28 @@ call there needs one here too, or the builtin that uses it fails on OMG-OS.
 `build_os.omg --add <file>` puts a program on the disk image, and
 `tools/os/programs/` holds the ones every image has.
 
-Linux is the reference for system calls. `tests/fixtures/os/uproc.omg` makes
-them in raw mode, right and wrong ones, and prints what comes back;
-`tests/os-boot.sh` runs the same executable (made by `omg --build --raw`)
-on Linux and on OMG-OS and wants the same output. Add a line there for each new
-call. In the kernel, whatever can make a descriptor ready for `poll` calls
-`poll_wake()`, and `poll_ready` in `syscall.omg` says what it is ready for.
+Linux is the reference for system calls. `uproc.omg` and `ulocal.omg` in
+`tests/fixtures/os/` make them in raw mode, right and wrong ones, and print
+what comes back; `tests/os-boot.sh` runs the same executables (made by
+`omg --build --raw`) on Linux and on OMG-OS and wants the same output. Add a
+line there for each new call. In the kernel, whatever can make a descriptor
+ready for `poll` calls `poll_wake()`, and `poll_ready` in `syscall.omg` says
+what it is ready for.
 
 The terminal is `kernel/vt.omg` (the screen and the escape sequences, with no
 drawing in it) and the part of `gui.omg` that draws it. With `console=serial`
 every finished line goes to COM1 as `[TERM] ...`, and F12 prints the whole
 screen as `[SCREEN] ...`, which is how `osb_look` in `tests/os-boot.sh` sees
 what a full-screen program has drawn.
+
+The network is `random.omg`, `pci.omg`, `e1000.omg`, `net.omg` (the task that
+does all the work on packets, and the lock), `ip.omg` (ARP, IP, ICMP, UDP),
+`tcp.omg`, `dhcp.omg` and `dns.omg`; `syssock.omg` gives it to programs. All
+of it runs under `net_lock`, and nothing sleeps while it holds that. TLS stays
+in programs: `tools/os/programs/fetch.omg` uses `tools/browser/net.omg`. In
+`tests/run.sh os-net` an OMG program is the other end of the network cable,
+and `tests/os-net/usys.omg` makes the same socket calls on Linux and on
+OMG-OS, whose answers must be the same.
 
 The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
 there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same
@@ -266,8 +276,8 @@ in and out of an image and checks it). A change to the format goes into both.
 The rule that keeps it safe is that nothing in use is written over and that
 the header of a table copy is written last, after a flush.
 
-After any change under `tools/os/kernel/`, run `tests/run.sh os-boot`
-(about 80 s): it boots the image in QEMU and reads the kernel's
+After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
+(about two minutes): it boots the image in QEMU and reads the kernel's
 self-test verdict from COM1. It needs `qemu-system-x86_64`
 (`apt-get install qemu-system-x86`) and skips itself without it. A new
 kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or

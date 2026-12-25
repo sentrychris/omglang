@@ -47,6 +47,7 @@ alloc S_IFDIR          := 0x41ED          # a directory, rwxr-xr-x
 alloc S_IFCHR          := 0x2190          # a terminal, rw--w----
 alloc S_IFCHR_ALL      := 0x21B6          # another device, rw-rw-rw-
 alloc S_IFIFO          := 0x1180          # a pipe, rw-------
+alloc S_IFSOCK         := 0xC1FF          # a socket, rwxrwxrwx
 
 # A new open file with the lowest free descriptor. Returns that or an error.
 proc fd_open(p, kind, flags, file) {
@@ -84,6 +85,9 @@ proc sys_open(p, upath, flags) {
     fs_enter()
     alloc r := sys_open_locked(p, fd_ptr(p, fd), path, flags)
     fs_leave()
+    if r == 0 - ENOENT {
+        r := text_open(fd_ptr(p, fd), path, flags)
+    }
     if r < 0 {
         fd_drop(p, fd)
         return r
@@ -183,6 +187,12 @@ proc sys_read(p, fd, ubuf, n) {
     if n == 0 {
         return 0
     }
+    if kind == FD_SOCKET {
+        return sock_recv(p, d, ubuf, n, 0, 0, 0)
+    }
+    if kind == FD_TEXT {
+        return text_read(p, d, ubuf, n)
+    }
     if kind == FD_CONSOLE {
         alloc want := n
         if want > PAGE_SIZE { want := PAGE_SIZE }
@@ -198,7 +208,9 @@ proc sys_read(p, fd, ubuf, n) {
     if (__peek64(d + FD_FLAGS) & O_ACCMODE) == O_WRONLY {
         return 0 - EBADF
     }
-    if kind == FD_PIPE_READ  { return pipe_read(p, d, ubuf, n) }
+    alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
+    if kind == FD_PIPE_READ  { return pipe_read(p, __peek64(d + FD_FILE), waits, ubuf, n) }
+    if kind == FD_LOCAL      { return local_recv(p, __peek64(d + FD_FILE), waits, ubuf, n) }
     if kind == FD_SIGNAL     { return sigfd_read(p, d, ubuf, n) }
     if kind == FD_DEVICE     { return dev_read(p, d, ubuf, n) }
     if kind == FD_PTY        { return pty_slave_read(p, d, ubuf, n) }
@@ -246,10 +258,15 @@ proc sys_write(p, fd, ubuf, n) {
     if (__peek64(d + FD_FLAGS) & O_ACCMODE) == 0 {
         return 0 - EBADF
     }
+    if kind == FD_SOCKET {
+        return sock_send(p, d, ubuf, n, 0, 0, 0)
+    }
     if n == 0 {
         return 0
     }
-    if kind == FD_PIPE_WRITE { return pipe_write(p, d, ubuf, n) }
+    alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
+    if kind == FD_PIPE_WRITE { return pipe_write(p, __peek64(d + FD_FILE), waits, ubuf, n, 1) }
+    if kind == FD_LOCAL      { return local_send(p, __peek64(d + FD_FILE), waits, ubuf, n, 1) }
     if kind == FD_DEVICE     { return n }       # it goes nowhere
     if kind == FD_PTY        { return pty_slave_write(p, d, ubuf, n) }
     if kind == FD_PTY_MASTER { return pty_master_write(p, d, ubuf, n) }
@@ -316,6 +333,7 @@ proc stat_entry(p, idx, ustat) {
     if fs_is_dir(idx) == 0 {
         size := fs_entry_size(idx)
         kind := S_IFREG & 0xF000
+        if (__peek32(ent + E_MODE) & MODE_TYPE) != 0 { kind := 0 }      # it says so itself
         alloc f := of_find(fs_vol, idx)
         if f != 0 {
             if __peek64(f + OF_CHANGED) != 0 { mtime := clock_unix() }
@@ -353,10 +371,14 @@ proc sys_fstat(p, fd, ustat) {
         return 0 - EBADF
     }
     alloc kind := __peek64(d + FD_KIND)
+    if kind == FD_TEXT {
+        return stat_put(p, ustat, S_IFREG, __peek64(__peek64(d + FD_FILE)), clock_unix(), 0)
+    }
     if kind != FD_DISK and kind != FD_DIR {
         alloc mode := S_IFCHR
         if kind == FD_DEVICE { mode := S_IFCHR_ALL }
         if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { mode := S_IFIFO }
+        if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
         if kind == FD_SIGNAL { mode := 0x180 }
         return stat_put(p, ustat, mode, 0, clock_unix(), 0)
     }
@@ -417,6 +439,7 @@ proc dir_read(p, d, ubuf, n) {
                 continue
             }
             if kind == ENT_FILE { type := 8 }
+            if (__peek32(fs_ent(fs_vol, idx) + E_MODE) & MODE_TYPE) == MODE_SOCKET { type := 12 }
             ino := idx + 1
             cstr_copy(ent + 19, fs_name(idx), ENT_NAME_MAX + 1)
         }
@@ -682,37 +705,35 @@ proc sys_nanosleep(p, uts) {
     return 0
 }
 
-# Put at least n random bytes, rounded up to 8, at `buf`. 0 or an error.
-proc random_fill(buf, n) {
-    if cpu_has_rdrand == 0 {
-        # No source of random numbers, and none is made up.
-        return 0 - ENOSYS
-    }
-    alloc i := 0
-    loop i < n {
-        alloc tries := 0
-        loop cpu_rdrand(buf + i) == 0 {
-            tries += 1
-            if tries > 100 {
-                return 0 - EAGAIN
-            }
+# Put n random bytes at `buf`. In the first seconds of a machine without RDRAND
+# nothing is good enough for a key yet: wait for that, or say so if `wait` is 0.
+proc random_fill(p, buf, n, wait) {
+    loop rng_ready() == 0 {
+        if wait == 0 {
+            return 0 - EAGAIN
         }
-        i += 8
+        if __peek64(p + P_KILL) != 0 {
+            return 0 - EINTR
+        }
+        sched_sleep(5)
     }
+    rng_bytes(buf, n)
     return 0
 }
 
-proc sys_getrandom(p, ubuf, n) {
-    if n < 0 {
+proc sys_getrandom(p, ubuf, n, flags) {
+    if n < 0 or (flags & (-4)) != 0 {
         return 0 - EINVAL
     }
     alloc want := min2(n, 256)
     alloc buf := __peek64(p + P_BUF)
-    alloc r := random_fill(buf, want)
+    alloc r := random_fill(p, buf, want, (flags & 1) == 0)      # GRND_NONBLOCK
     if r < 0 {
         return r
     }
-    if copy_to_user(__peek64(p + P_AS), ubuf, buf, want) == 0 {
+    r := copy_to_user(__peek64(p + P_AS), ubuf, buf, want)
+    __memset(buf, 0, want)
+    if r == 0 {
         return 0 - EFAULT
     }
     return want
@@ -817,27 +838,32 @@ alloc POLL_ERROR       := 8
 alloc POLL_HANG_UP     := 16
 alloc POLL_BAD         := 32
 
-# What a descriptor is ready for. A program always hears about errors and about
-# the other end having gone, also when it has not asked.
-proc poll_ready(p, fd, events) {
+# What a descriptor is ready for, in the bits of poll.
+proc poll_ready(p, fd) {
     alloc d := fd_ptr(p, fd)
     if d == 0 {
         return POLL_BAD
     }
     alloc kind := __peek64(d + FD_KIND)
-    alloc ready := POLL_IN | POLL_OUT           # files and simple devices always are
-    if kind == FD_CONSOLE {
-        ready := POLL_OUT
-        if con_readable(p) != 0 { ready := ready | POLL_IN }
-    } elif kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
-        ready := pipe_poll(d)
-    } elif kind == FD_PTY or kind == FD_PTY_MASTER {
-        ready := pty_poll(d)
-    } elif kind == FD_SIGNAL {
-        ready := 0
-        if (__peek64(p + P_PENDING) & __peek64(d + FD_FILE)) != 0 { ready := POLL_IN }
+    if kind == FD_SOCKET {
+        return sock_ready(d)
     }
-    return ready & (events | POLL_ERROR | POLL_HANG_UP)
+    if kind == FD_LOCAL {
+        return local_poll(__peek64(d + FD_FILE))
+    }
+    if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE {
+        return pipe_poll(d)
+    }
+    if kind == FD_PTY or kind == FD_PTY_MASTER {
+        return pty_poll(d)
+    }
+    if kind == FD_SIGNAL {
+        return (__peek64(p + P_PENDING) & __peek64(d + FD_FILE)) != 0
+    }
+    if kind == FD_CONSOLE and con_readable(p) == 0 {
+        return POLL_OUT
+    }
+    return POLL_IN | POLL_OUT                   # files and simple devices always are
 }
 
 # Wait until one of `n` descriptors is ready, at most `ms` milliseconds, or for
@@ -846,49 +872,52 @@ proc poll_ready(p, fd, events) {
 # Whatever can make a descriptor ready calls poll_wake. That wakes every task
 # that waits here, and each looks at its own descriptors again.
 proc sys_poll(p, ufds, n, ms) {
-    alloc space := __peek64(p + P_AS)
-    alloc buf := __peek64(p + P_BUF)
     if n < 0 or n > POLL_MAX {
         return 0 - EINVAL
     }
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
     if n > 0 {
         if copy_from_user(space, buf, ufds, n * 8) == 0 {
             return 0 - EFAULT
         }
     }
     ms := (ms << 32) >> 32                      # an int
-    alloc until := pit_ticks + __udiv(ms + 9, 10) + 1
-    loop 1 {
-        alloc count := 0
-        alloc flags := hal_irq_save()
+    # One tick more, because the current one is partly over.
+    alloc until := pit_ticks + __udiv(max2(ms, 0) + 9, 10) + (ms > 0)
+    alloc ready := 0
+    loop __peek64(p + P_KILL) == 0 {
+        alloc seen := poll_events
         alloc i := 0
         loop i < n {
             alloc e := buf + i * 8
             alloc got := 0
-            if (__peek32(e) >> 31) == 0 {
-                got := poll_ready(p, __peek32(e), __peek16(e + 4))
+            if __peek32(e) < 0x80000000 {       # a negative one is left out
+                got := poll_ready(p, __peek32(e)) & (__peek16(e + 4) | POLL_ERROR | POLL_HANG_UP | POLL_BAD)
             }
             __poke16(e + 6, got)
-            if got != 0 { count += 1 }
+            ready += got != 0
             i += 1
         }
-        alloc left := -1
-        if ms >= 0 { left := until - pit_ticks }
-        if count != 0 or ms == 0 or left == 0 or (ms > 0 and left < 0) or __peek64(p + P_KILL) != 0 {
-            hal_irq_restore(flags)
-            if n > 0 {
-                if copy_to_user(space, ufds, buf, n * 8) == 0 {
-                    return 0 - EFAULT
-                }
-            }
-            return count
+        alloc left := until - pit_ticks
+        if ready > 0 or (ms >= 0 and left <= 0) {
+            break
         }
-        poll_waiting += 1
-        sched_wait(CHAN_POLL, left)
-        poll_waiting -= 1
+        if ms < 0 {
+            left := -1
+        }
+        alloc flags := hal_irq_save()
+        if poll_events == seen and __peek64(p + P_KILL) == 0 {
+            sched_wait(CHAN_POLL, left)
+        }
         hal_irq_restore(flags)
     }
-    return 0
+    if n > 0 {
+        if copy_to_user(space, ufds, buf, n * 8) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return ready
 }
 
 # === Programs ===============================================================
@@ -925,7 +954,7 @@ proc sys_execve(p, frame, upath, uargv, uenv) {
 # === Dispatch ===============================================================
 
 # `frame` has the registers of the program, for the two calls that need them all.
-proc syscall_run(p, nr, a, b, c, r10, frame) {
+proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 0   { return sys_read(p, a, b, c) }
     if nr == 1   { return sys_write(p, a, b, c) }
     if nr == 2   { return sys_open(p, a, b) }
@@ -980,15 +1009,15 @@ proc syscall_run(p, nr, a, b, c, r10, frame) {
         return sys_dup2(p, a, b, c)
     }
     if nr == 293 { return sys_pipe(p, a, b) }
-    if nr == 318 { return sys_getrandom(p, a, b) }
+    if nr == 318 { return sys_getrandom(p, a, b, c) }
     if nr == 160 { return 0 - EPERM }           # setrlimit
-    return 0 - ENOSYS
+    return syscall_net(p, nr, a, b, c, r10, r8, r9)
 }
 
 proc syscall_dispatch(frame) {
     alloc p := proc_current()
     __sti()
-    alloc r := syscall_run(p, __peek64(frame + IFRAME_RAX), __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10), frame)
+    alloc r := syscall_run(p, __peek64(frame + IFRAME_RAX), __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10), __peek64(frame + IFRAME_R8), __peek64(frame + IFRAME_R9), frame)
     __cli()
     __poke64(frame + IFRAME_RAX, r)
     return frame

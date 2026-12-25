@@ -2,7 +2,7 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 11 starter files, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 12 starter files, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
 OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE, SATA (AHCI) or NVMe disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
@@ -115,7 +115,6 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
 | [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission and congestion control (NewReno), and the defences against forged packets of RFC 5961 |
 | [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS server that DHCP named, over UDP and, for long answers, TCP, and remembers 16 names |
-| [`tools/os/kernel/http.omg`](kernel/http.omg) | Fetches a page or file from a web server (HTTP/1.0, `http://` only) |
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
 | [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: the `sys/dhcp` task asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
@@ -128,7 +127,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/pipe.omg`](kernel/pipe.omg) | Pipes |
 | [`tools/os/kernel/pty.omg`](kernel/pty.omg) | Pseudo-terminals: echo, line editing, Ctrl+C and Ctrl+D between a terminal emulator and the programs in it |
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The files in `/dev` |
+| [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
+| [`tools/os/kernel/syssock.omg`](kernel/syssock.omg) | The system calls for sockets: TCP and UDP over IPv4 |
 | [`tools/os/programs/`](programs/) | OMG programs that `build_os.omg` compiles onto the disk |
 | [`tools/os/kernel/net_cmds.omg`](kernel/net_cmds.omg) | The terminal's network commands, each run as a task so that the desktop goes on while it waits |
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
@@ -151,7 +152,11 @@ What tasks use:
 
 They return a count, 0, or an error, which is the negative of Linux's number for it. Those that can wait take a limit in ticks of 10 ms: 0 never waits, -1 waits for as long as it takes. When a task ends, the kernel closes its sockets.
 
-Not there yet: encryption (TLS), IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives. DHCP does not check whether somebody else has the address already. Programs cannot use the network yet, only the kernel can.
+Programs use the network through Linux's socket calls ([Programs](#programs)), so everything in OMG that needs a network works in them: the `tcp_` and `udp_` builtins, `tools/lib/http.omg`, `tools/site/http_server.omg`. Encryption (TLS) is a matter for programs too. `fetch` uses the one of the OMG browser and accepts a server when one of the authorities built into it vouches for the server, or one in the file `/etc/ca.pem`.
+
+Not there yet: IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives. DHCP does not check whether somebody else has the address already.
+
+Random numbers for the network and for programs come from ChaCha20. Its key takes in `RDRAND`, where the CPU has it, and the exact time of every interrupt, and is replaced after every use, so that a later look at the kernel's memory does not tell what earlier numbers were. Without `RDRAND`, programs that ask for random numbers in the first 2.6 seconds after the start wait until enough interrupts have come in. Neither this code nor the browser's TLS has been reviewed by a cryptographer.
 
 ### Memory Protection
 
@@ -200,15 +205,16 @@ The kernel answers these Linux system calls, which are the ones the OMG runtime 
 - Files: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `readlink` (`/proc/self/exe` only), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
 - Programs: `fork`, `vfork` (the same as `fork`), `execve`, `exit`, `exit_group`, `wait4` (without the resources used), `getpid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `getuid` (always 0)
 - Signals: `kill`, `rt_sigaction` (the usual effect or none: there are no handlers), `rt_sigprocmask`, `rt_sigtimedwait`, `signalfd4` (which signal, not who sent it)
+- Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
 - The rest: `mmap` (private anonymous memory only), `munmap`, `getrlimit`, `nanosleep`, `clock_gettime`, `getrandom`
 
-Random numbers need a CPU with `RDRAND`; without one that call and `/dev/random` fail, because the kernel has no other source. Any other call fails with "function not implemented", so in a program sockets, windows and sound raise an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
+A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP named. Any other call fails with "function not implemented", so in a program windows and sound raise an error. Signals that stop and continue a program (Ctrl+Z on Linux) have no effect.
 
 Limits to know about:
 
 - What a program writes to a file is safe on the disk when the program closes the file or calls `fsync`, and at `reboot` and `shutdown`.
-- A program can have 64 descriptors, the three of the console among them, and all programs together 64 files of the disk.
-- 60 programs can run at once. The terminal itself starts at most 8.
+- A program can have 64 descriptors, the three of the console among them. All programs together can have 64 files of the disk open and, with the kernel, 128 sockets of the network.
+- About 60 programs can run at once. The terminal itself starts at most 8.
 - Programs may not use the last 1 MiB of free memory, so that the kernel can still end them.
 - The time of day comes from the RTC, which is taken to be in UTC, in steps of 10 ms.
 
@@ -326,7 +332,6 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `sockets` | List what listens and what is connected, how many bytes wait there to be read and to be acknowledged, and whose it is |
 | `ping <name> [count]` | Send echo requests, one a second (default 4), and show how long each answer took. Takes a name or an address |
 | `host <name>` | Look up the address of a name |
-| `fetch <url> [file]` | Get a page or file by `http://` and show its first 40 lines, or save it |
 | `e820` | Dump the BIOS INT 15h E820 physical memory map |
 | `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
 | `uptime` | Show formatted uptime (`h m s`), PIT ticks, and preemptive context switches |

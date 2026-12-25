@@ -7,6 +7,8 @@
 #   1. QEMU's own (-netdev user): the machine gets an address from it by DHCP
 #      and then, with commands typed on the keyboard, pings the gateway, which
 #      is QEMU itself, and fetches a page from a web server on this computer.
+#      A second machine runs programs that use the network, among them OMG's
+#      own web server, which this computer then calls.
 #   2. A program in tests/os-net/, connected straight to the machine's network
 #      card. It plays the rest of the network, and also loses, damages and
 #      forges packets. It prints "ok <check>" or "FAIL <check>: <why>".
@@ -93,6 +95,38 @@ for osn_peer_name in peer_ip peer_tcp; do
     assert_contains "the test network $osn_peer_name builds" "built:" "$osn_build"
 done
 
+# Type a line on the keyboard of the machine whose monitor is file
+# descriptor 8. ^ is Ctrl+C.
+osn_type() {
+    local i ch
+    for ((i = 0; i < ${#1}; i++)); do
+        ch="${1:$i:1}"
+        case "$ch" in
+            ' ') ch=spc ;;
+            '.') ch=dot ;;
+            '/') ch=slash ;;
+            '-') ch=minus ;;
+            '_') ch=shift-minus ;;
+            ':') ch=shift-semicolon ;;
+            '&') ch=shift-7 ;;
+            '^') echo "sendkey ctrl-c 20" >&8 2>/dev/null; return ;;
+        esac
+        echo "sendkey $ch 20" >&8 2>/dev/null
+        sleep 0.04
+    done
+    echo "sendkey ret 20" >&8 2>/dev/null
+}
+
+# osn_times <n> <file> <pattern>: wait until n lines match.
+osn_times() {
+    local i
+    for ((i = 0; i < OSN_TIMEOUT * 10; i++)); do
+        [ "$(grep -c -- "$3" "$2" 2>/dev/null)" -ge "$1" ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 # The other machines run while this one is driven from here.
 (osn_peer peer_ip e1000 "net=echo") &
 osn_jobs=$!
@@ -112,6 +146,119 @@ for osn_try in 1 2 3 4 5; do
     kill -0 "$osn_http" 2>/dev/null && break
 done
 
+# What the programs are to be given to serve, and what is right about it.
+head -c 600000 /dev/urandom > "$OSN_W/www/big.bin"
+echo "for /etc" > "$OSN_W/motd"
+osn_build=$("$OMG_NATIVE" --build tests/os-net/usock.omg "$OSN_W/usock" 2>&1)
+assert_contains "a program that uses the network builds" "built:" "$osn_build"
+for osn_p in usys udns; do
+    osn_build=$("$OMG_NATIVE" --build --raw "tests/os-net/$osn_p.omg" "$OSN_W/$osn_p" 2>&1)
+    assert_contains "and $osn_p, which makes its own system calls" "built:" "$osn_build"
+done
+# Two servers for https. /etc/ca.pem says that the first one can be trusted.
+osn_tls=""
+osn_ca="$OSN_W/motd=etc/no-ca"
+if command -v openssl >/dev/null 2>&1; then
+    osn_ca="$OSN_W/good.pem=etc/ca.pem"
+    for osn_p in good bad; do
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+            -keyout "$OSN_W/$osn_p.key" -out "$OSN_W/$osn_p.pem" -subj "/CN=$osn_p" \
+            -addext "subjectAltName=IP:10.0.2.2" >/dev/null 2>&1
+        for osn_try in 1 2 3 4 5; do
+            osn_https_port=$((20000 + RANDOM % 20000))
+            (cd "$OSN_W/www" && exec openssl s_server -accept "$osn_https_port" -WWW -quiet \
+                -cert "$OSN_W/$osn_p.pem" -key "$OSN_W/$osn_p.key") >/dev/null 2>&1 &
+            osn_pid=$!
+            sleep 0.3
+            kill -0 "$osn_pid" 2>/dev/null && break
+        done
+        osn_tls="$osn_tls $osn_pid"
+        eval "osn_https_$osn_p=$osn_https_port"
+    done
+fi
+osn_build=$("$OSN_W/build_os" --add "$osn_ca" --add "$OSN_W/http_server=bin/http_server" --add "$OSN_W/usock=bin/usock" \
+    --add "$OSN_W/usys=bin/usys" --add "$OSN_W/udns=bin/udns" --add "$OSN_W/motd=etc/motd" \
+    --add "$OSN_W/www/page.txt=www/page.txt" --add "$OSN_W/www/big.bin=www/big.bin" "$OSN_W/programs-disk" 2>&1)
+assert_contains "a disk image with programs builds" "OMG-OS Image Build Complete" "$osn_build"
+
+# osn_programs: the machine that runs them. Leaves its log in programs.log, and
+# what this computer was given by its web server in programs.host.
+osn_programs() {
+    local log="$OSN_W/programs.log" host="$OSN_W/programs.host" port try pid w n=0
+    trap '' PIPE
+    mkfifo "$OSN_W/programs.mon"
+    for try in 1 2 3 4 5; do
+        port=$((20000 + RANDOM % 20000))
+        : > "$log"
+        "$OSN_QEMU" -m 256M -display none -snapshot -drive "format=raw,file=$OSN_W/programs-disk.img" \
+            -serial "file:$log" -monitor stdio \
+            -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+            -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080" -device e1000e,netdev=n0 \
+            < "$OSN_W/programs.mon" > "$OSN_W/programs.out" 2>&1 &
+        pid=$!
+        exec 8> "$OSN_W/programs.mon"
+        sleep 0.5
+        kill -0 "$pid" 2>/dev/null && break
+    done
+    osn_wait "$log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$log" '^\[NET\] address '
+    osn_type "usys"
+    osn_wait "$log" '^\[TERM\] sys done\|^\[TERM\] usys .* ended'
+    osn_type "usock dns"
+    osn_wait "$log" '^\[TERM\] nameserver '
+    osn_type "usock refused"
+    osn_wait "$log" '^\[TERM\] refused ok\|^\[TERM\] usock .* ended'
+    osn_type "usock dns 127.0.0.1"
+    osn_wait "$log" '^\[TERM\] dns is'
+    osn_type "udns &"
+    osn_wait "$log" '^\[TERM\] udns '
+    osn_type "usock get web.test $osn_http_port /page.txt"
+    osn_wait "$log" '^\[TERM\] got status\|^\[TERM\] usock .* ended'
+    for w in accept read write poll; do
+        n=$((n + 1))
+        osn_type "usock wait $w"
+        osn_wait "$log" "^\[TERM\] waiting in $w"
+        sleep 0.3
+        osn_type "^"
+        osn_times $n "$log" '^\[TERM\] usock .* ended, exit code 130'
+    done
+    osn_type "http_server /www 8080 --quiet --host 0.0.0.0"
+    osn_wait "$log" '^\[TERM\] serving files'
+    sleep 0.5
+    {
+        timeout 20 "$OSN_W/usock" get 127.0.0.1 "$port" /page.txt
+        timeout 20 "$OSN_W/usock" get 127.0.0.1 "$port" /big.bin
+        timeout 20 "$OSN_W/usock" get 127.0.0.1 "$port" /missing
+        timeout 20 "$OSN_W/usock" many 127.0.0.1 "$port" /page.txt 4
+    } > "$host" 2>&1
+    osn_type "^"
+    osn_wait "$log" '^\[TERM\] stopped$'
+    # Without --host it is for this machine only.
+    osn_type "http_server /www 8080 --quiet &"
+    osn_times 2 "$log" '^\[TERM\] serving files'
+    sleep 0.5
+    timeout 20 "$OSN_W/usock" get 127.0.0.1 "$port" /page.txt > "$host.closed" 2>&1
+    for w in 1 2 3 4; do
+        osn_type "usock leave 25"
+        osn_times $w "$log" '^\[TERM\] leaving 25 open'
+    done
+    osn_type "usock many 127.0.0.1 8080 /page.txt 50"
+    osn_wait "$log" '^\[TERM\] [0-9]* of 50 got\|^\[TERM\] ValueError'
+    if [ -n "$osn_tls" ]; then
+        osn_type "fetch https://10.0.2.2:$osn_https_good/page.txt tls.txt"
+        osn_wait "$log" '^\[TERM\] Saved as tls.txt\|^\[TERM\] fetch'
+        osn_type "ls"
+        osn_wait "$log" '^\[TERM\] .* files, '
+        osn_type "fetch https://10.0.2.2:$osn_https_bad/page.txt"
+        osn_wait "$log" '^\[TERM\] fetch .* ended, exit code 1'
+    fi
+    echo quit >&8 2>/dev/null
+    exec 8>&-
+    wait "$pid"
+}
+osn_programs &
+osn_programs_pid=$!
+
 trap '' PIPE
 OSN_LOG="$OSN_W/user.log"
 : > "$OSN_LOG"
@@ -123,22 +270,6 @@ mkfifo "$OSN_W/user.mon"
     < "$OSN_W/user.mon" > "$OSN_W/user.out" 2>&1 &
 osn_pid=$!
 exec 8> "$OSN_W/user.mon"
-
-osn_type() {
-    local i ch
-    for ((i = 0; i < ${#1}; i++)); do
-        ch="${1:$i:1}"
-        case "$ch" in
-            ' ') ch=spc ;;
-            '.') ch=dot ;;
-            '/') ch=slash ;;
-            ':') ch=shift-semicolon ;;
-        esac
-        echo "sendkey $ch 20" >&8 2>/dev/null
-        sleep 0.05
-    done
-    echo "sendkey ret 20" >&8 2>/dev/null
-}
 
 osn_wait "$OSN_LOG" '^\[OMG-OS\] Desktop ready'
 osn_wait "$OSN_LOG" '^\[NET\] address 10.0.2.15 mask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3 lease 86400 s'
@@ -155,8 +286,8 @@ assert_eq "sockets shows the one that DHCP uses" "0" "$?"
 osn_type "host 10.0.2.2"
 osn_wait "$OSN_LOG" '^\[TERM\] 10.0.2.2 has address 10.0.2.2'
 assert_eq "host answers for an address" "0" "$?"
-osn_type "fetch 10.0.2.2:$osn_http_port/page.txt page.txt"
-osn_wait "$OSN_LOG" '^\[TERM\] Status 200, 50020 bytes from 10.0.2.2'
+osn_type "fetch http://10.0.2.2:$osn_http_port/page.txt page.txt"
+osn_wait "$OSN_LOG" '^\[TERM\] Status 200, 50020 bytes in '
 assert_eq "fetch gets a page from a web server" "0" "$?"
 osn_wait "$OSN_LOG" '^\[TERM\] Saved as page.txt'
 osn_type "cat page.txt"
@@ -167,10 +298,49 @@ osn_wait "$OSN_LOG" '^\[TERM\] Status 404'
 assert_eq "fetch tells when there is no such page" "0" "$?"
 echo quit >&8 2>/dev/null
 exec 8>&-
-kill "$osn_http" 2>/dev/null
-wait "$osn_http" 2>/dev/null
 wait "$osn_pid"
 trap - PIPE
+
+section "OMG-OS: programs on the network"
+wait "$osn_programs_pid"
+OSN_LOG="$OSN_W/programs.log"
+osn_said() { grep -c -- "^\[TERM\] $1" "$OSN_LOG"; }
+
+# The same executable, here and there.
+(ulimit -n 64; timeout 20 "$OSN_W/usys" > "$OSN_W/usys.linux" 2>&1)
+assert_eq "every system call for sockets gives what it gives on Linux" "$(cat "$OSN_W/usys.linux")" \
+    "$(sed -n 's/^\[TERM\] sys /sys /p' "$OSN_LOG" | tr -d '\r')"
+assert_eq "/etc/resolv.conf names the DNS server of the network" "1" "$(osn_said 'nameserver 10.0.2.3')"
+assert_eq "what goes wrong raises an error" "5 1" "$(osn_said 'raises: ') $(osn_said 'refused ok')"
+osn_page=$("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /page.txt)
+assert_contains "this computer's web server gives out the page" "got status 200, 50020 bytes" "$osn_page"
+assert_eq "a program looks up a name and fetches the page there" "$osn_page" \
+    "$(grep '^\[TERM\] got ' "$OSN_LOG" | sed 's/^\[TERM\] //' | tr -d '\r')"
+assert_eq "one that waits in accept, read, write or poll can be stopped" "4" "$(osn_said 'usock .* ended, exit code 130')"
+assert_eq "OMG's web server serves pages from OMG-OS" \
+    "$osn_page
+$("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /big.bin)
+$("$OSN_W/usock" get 127.0.0.1 "$osn_http_port" /missing)
+4 of 4 $osn_page" "$(cat "$OSN_W/programs.host")"
+assert_eq "and stops by itself when Ctrl+C is pressed" "1" "$(osn_said 'stopped')"
+assert_eq "without --host it does not answer other computers" "0" "$(grep -c '^got' "$OSN_W/programs.host.closed")"
+assert_eq "connections that programs leave open are closed" "4" "$(osn_said 'leaving 25 open')"
+assert_eq "it serves fifty at once" "50 of 50 $osn_page" \
+    "$(sed -n 's/^\[TERM\] \([0-9]* of 50 got\)/\1/p' "$OSN_LOG" | tr -d '\r')"
+if [ -n "$osn_tls" ]; then
+    assert_eq "fetch gets a page over https, on a machine without RDRAND" "1 1" \
+        "$(osn_said 'Status 200, 50020 bytes in ') $(osn_said ' *tls.txt  *50020 B')"
+    assert_eq "but not from a server that nobody vouches for" "1" \
+        "$(osn_said 'fetch: the secure connection to 10.0.2.2 failed: its certificate')"
+    # shellcheck disable=SC2086
+    kill $osn_tls 2>/dev/null
+else
+    echo "  (no openssl here: https is not tested)"
+fi
+assert_eq "no program failed, and nothing panicked" "" \
+    "$(grep '^\[TERM\] FAIL\|^\[TERM\] Traceback\|^\[FAULT\] .* in task [^d]\|^\[PANIC\]' "$OSN_LOG" | tr -d '\r')"
+kill "$osn_http" 2>/dev/null
+wait "$osn_http" 2>/dev/null
 
 wait $osn_jobs
 
