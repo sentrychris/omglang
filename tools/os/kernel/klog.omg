@@ -1,0 +1,251 @@
+# tools/os/kernel/klog.omg
+#
+# The kernel's log (raw-mode x86-64): the lines that the kernel writes to COM1,
+# kept in memory so that programs can read them from /dev/kmsg. The format is
+# Linux's: each read gives one line,
+#
+#   6,17,1204000,-;[NET] address 10.0.2.15 by DHCP
+#
+# with its importance (0 the most, 7 the least; 8 more for a line that a
+# program has written), its number, the microseconds since the start, and the
+# text. When the memory is full the oldest lines go.
+#
+# What the terminal and the first program write goes to COM1 too, but is not a
+# message of the kernel: klog_quiet keeps it out.
+
+# A page range of its own that is there from the first instruction on: nothing
+# is lost that comes before there is a heap. The last part of it is the line
+# being written.
+alloc KLOG_ADDR        := 0x0002C000
+alloc KLOG_BYTES       := 16384
+alloc KLOG_LINE_MAX    := 512
+alloc KLOG_RING        := 15872             # KLOG_BYTES - KLOG_LINE_MAX
+alloc KLOG_LINE        := 0x0002FE00        # KLOG_ADDR + KLOG_RING
+
+# A record: its size (4) and the length of the text (2), the importance (2), the
+# time in microseconds (8), the text, all of it a multiple of 8 bytes long.
+alloc KLOG_SIZE        := 0
+alloc KLOG_LEN         := 4
+alloc KLOG_LEVEL       := 6
+alloc KLOG_TIME        := 8
+alloc KLOG_TEXT        := 16
+
+alloc klog_head        := 0                 # bytes ever written to the ring
+alloc klog_tail        := 0                 # where the oldest record starts
+alloc klog_first       := 0                 # and its number
+alloc klog_next        := 0                 # the number of the next record
+alloc klog_len         := 0                 # of the line being written
+alloc klog_muted       := 0                 # a bit for each task whose output is no message
+
+# Where byte `off` of all that was ever written is.
+proc klog_at(off) {
+    return KLOG_ADDR + __umod(off, KLOG_RING)
+}
+
+# Keep what this task writes to COM1 out of the log, until it says 0.
+proc klog_quiet(on) {
+    alloc flags := hal_irq_save()
+    if on != 0 {
+        klog_muted := klog_muted | (1 << sched_cur)
+    } else {
+        klog_muted := klog_muted & (-1 ^ (1 << sched_cur))
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc klog_add(level, text, n) {
+    alloc flags := hal_irq_save()
+    alloc size := KLOG_TEXT + ((n + 7) & (-8))
+    loop klog_head + size - klog_tail > KLOG_RING {
+        klog_tail += __peek32(klog_at(klog_tail) + KLOG_SIZE)
+        klog_first += 1
+    }
+    alloc r := klog_at(klog_head)
+    __poke32(r + KLOG_SIZE, size)
+    __poke16(r + KLOG_LEN, n)
+    __poke16(r + KLOG_LEVEL, level)
+    __poke64(klog_at(klog_head + KLOG_TIME), pit_ticks * 10_000)
+    alloc i := 0
+    loop i < n {
+        __poke8(klog_at(klog_head + KLOG_TEXT + i), __peek8(text + i))
+        i += 1
+    }
+    klog_head += size
+    klog_next += 1
+    sched_wake(CHAN_KLOG)
+    poll_wake()
+    hal_irq_restore(flags)
+    return 0
+}
+
+# How important a line of the kernel is, by its first words.
+proc klog_level(text, n) {
+    if n >= 7 and __memcmp(text, omg_cstr("[PANIC]"), 7) == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i + 6 <= n and i < 16 {
+        if __memcmp(text + i, omg_cstr("] WARN"), 6) == 0 {
+            return 4
+        }
+        i += 1
+    }
+    return 6
+}
+
+# A character on its way to COM1.
+proc klog_char(ch) {
+    if ((klog_muted >> sched_cur) & 1) != 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    if ch != 10 and ch != 13 {
+        __poke8(KLOG_LINE + klog_len, ch)
+        klog_len += 1
+    }
+    if (ch == 10 and klog_len > 0) or klog_len == KLOG_LINE_MAX {
+        klog_add(klog_level(KLOG_LINE, klog_len), KLOG_LINE, klog_len)
+        klog_len := 0
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# === /dev/kmsg ==============================================================
+
+alloc KMSG_TEXT_MAX    := 1024              # of a line that a program writes
+alloc KMSG_SHOWN_MAX   := 2048              # of a line that a program reads
+
+# Write a record as text to `out`. Returns the length of it, KMSG_SHOWN_MAX at
+# most: the rest of the line is left out.
+proc klog_show(off, number, out) {
+    alloc r := klog_at(off)
+    alloc at := out + fmt_dec(out, __peek16(r + KLOG_LEVEL))
+    __poke8(at, 44)
+    at += 1
+    at += fmt_dec(at, number)
+    __poke8(at, 44)
+    at += 1
+    at += fmt_dec(at, __peek64(klog_at(off + KLOG_TIME)))
+    at += cstr_copy_omg(at, ",-;", 8)
+    alloc n := __peek16(r + KLOG_LEN)
+    alloc i := 0
+    loop i < n and at - out < KMSG_SHOWN_MAX - 4 {
+        alloc ch := __peek8(klog_at(off + KLOG_TEXT + i))
+        if ch < 32 or ch > 126 or ch == 92 {
+            __poke8(at, 92)
+            __poke8(at + 1, 120)
+            __poke8(at + 2, klog_digit(__lsr(ch, 4)))
+            __poke8(at + 3, klog_digit(ch & 15))
+            at += 4
+        } else {
+            __poke8(at, ch)
+            at += 1
+        }
+        i += 1
+    }
+    __poke8(at, 10)
+    return at + 1 - out
+}
+
+proc klog_digit(n) {
+    if n < 10 { return 48 + n }
+    return 87 + n
+}
+
+# One line for each read. FD_POS is the number of the next one.
+proc klog_read(p, d, ubuf, n) {
+    alloc flags := hal_irq_save()
+    alloc number := __peek64(d + FD_POS)
+    loop number >= klog_next {
+        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            hal_irq_restore(flags)
+            return 0 - EAGAIN
+        }
+        if __peek64(p + P_KILL) != 0 {
+            hal_irq_restore(flags)
+            return 0 - EINTR
+        }
+        sched_wait(CHAN_KLOG, -1)
+        number := __peek64(d + FD_POS)
+    }
+    if number < klog_first {
+        # Lines are gone that it has not seen. It learns that once.
+        __poke64(d + FD_POS, klog_first)
+        hal_irq_restore(flags)
+        return 0 - EPIPE
+    }
+    alloc off := klog_tail
+    alloc i := klog_first
+    loop i < number {
+        off += __peek32(klog_at(off) + KLOG_SIZE)
+        i += 1
+    }
+    __poke64(d + FD_POS, number + 1)
+    alloc buf := __peek64(p + P_BUF)
+    alloc len := klog_show(off, number, buf)
+    hal_irq_restore(flags)
+    if len > n {
+        return 0 - EINVAL
+    }
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf, len) == 0 {
+        return 0 - EFAULT
+    }
+    return len
+}
+
+# A line from a program. It can say how important it is: "<3>the disk is full".
+proc klog_write(p, ubuf, n) {
+    if n > KMSG_TEXT_MAX {
+        return 0 - EINVAL
+    }
+    alloc text := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), text, ubuf, n) == 0 {
+        return 0 - EFAULT
+    }
+    alloc len := n
+    if len > 0 and __peek8(text + len - 1) == 10 { len -= 1 }
+    alloc level := 12                       # 4, from a program
+    if len > 0 and __peek8(text) == 60 {
+        alloc value := 0
+        alloc i := 1
+        loop i < len and i < 5 and __peek8(text + i) >= 48 and __peek8(text + i) <= 57 {
+            value := value * 10 + __peek8(text + i) - 48
+            i += 1
+        }
+        if i > 1 and i < len and __peek8(text + i) == 62 {
+            level := value
+            if level < 8 { level += 8 }
+            text += i + 1
+            len -= i + 1
+        }
+    }
+    klog_add(level, text, len)
+    klog_quiet(1)
+    alloc k := 0
+    loop k < len {
+        alloc ch := __peek8(text + k)
+        if ch < 32 or ch > 126 { ch := 63 }     # nothing that a terminal would act on
+        ser_putc(ch)
+        k += 1
+    }
+    ser_nl()
+    klog_quiet(0)
+    return n
+}
+
+# To the first line, or behind the last one.
+proc klog_seek(d, off, whence) {
+    if off != 0 {
+        return 0 - ESPIPE
+    }
+    if whence == 0 or whence == 3 {
+        __poke64(d + FD_POS, klog_first)
+    } elif whence == 2 {
+        __poke64(d + FD_POS, klog_next)
+    } else {
+        return 0 - EINVAL
+    }
+    return 0
+}

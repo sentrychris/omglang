@@ -1,0 +1,677 @@
+# tools/os/kernel/procfs.omg
+#
+# What the machine and its programs are doing, as the text files below /proc
+# (raw-mode x86-64), in the format of Linux, so that a program that shows it
+# runs on both:
+#
+#   uptime loadavg stat meminfo cpuinfo version mounts net/dev
+#   N/stat N/statm N/status N/cmdline N/comm     the program with PID N
+#   N/exe N/cwd                                  links to its file and directory
+#   self                                         a link to who asks
+#
+# A number that the kernel does not keep is 0 where the format needs one, and
+# otherwise the line is not there.
+#
+# Programs may end at any time, so all of this looks at them with interrupts
+# off. It only adds up what is there, which takes some microseconds.
+
+# === Processor Time =========================================================
+
+# In ticks of a hundredth of a second, which is also what Linux gives.
+alloc ticks_user       := 0
+alloc ticks_system     := 0
+alloc ticks_idle       := 0
+
+# How many tasks wanted to run over the last 1, 5 and 15 minutes, times 2048,
+# the way Linux adds it up: every 5 seconds.
+alloc load_1           := 0
+alloc load_5           := 0
+alloc load_15          := 0
+alloc LOAD_ONE         := 2048
+alloc LOAD_TICKS       := 500
+alloc load_countdown   := 500
+
+proc load_step(load, keep, tasks) {
+    alloc new := load * keep + tasks * LOAD_ONE * (LOAD_ONE - keep)
+    if tasks * LOAD_ONE >= load { new += LOAD_ONE - 1 }
+    return new // LOAD_ONE
+}
+
+# How many tasks run or could. The idle task does not count.
+proc sched_ready_count() {
+    alloc n := 0
+    alloc i := 0
+    loop i < TASK_IDLE_SLOT {
+        alloc state := __peek64(sched_slot_ptr(i) + TASK_STATE)
+        if state == TASK_READY or state == TASK_RUNNING { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+# Every tick of the clock: the task in `slot` gets it. `cs` says whether its
+# program was running or the kernel for it.
+proc account_tick(slot, cs) {
+    __poke64(slot + TASK_TICKS, __peek64(slot + TASK_TICKS) + 1)
+    if slot == sched_slot_ptr(TASK_IDLE_SLOT) {
+        ticks_idle += 1
+    } elif (cs & 3) != 0 {
+        __poke64(slot + TASK_USER, __peek64(slot + TASK_USER) + 1)
+        ticks_user += 1
+    } else {
+        ticks_system += 1
+    }
+    load_countdown -= 1
+    if load_countdown <= 0 {
+        load_countdown := LOAD_TICKS
+        alloc n := sched_ready_count()
+        load_1 := load_step(load_1, 1884, n)
+        load_5 := load_step(load_5, 2014, n)
+        load_15 := load_step(load_15, 2037, n)
+    }
+    return 0
+}
+
+# === Who There Is ===========================================================
+
+# The task of the kernel's own with this PID, or 0. Interrupts are off.
+proc ktask_find(pid) {
+    alloc i := 1
+    loop i < TASK_IDLE_SLOT {
+        alloc s := sched_slot_ptr(i)
+        if __peek64(s + TASK_PID) == pid and ktask_is(s) != 0 {
+            return s
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc ktask_is(s) {
+    alloc state := __peek64(s + TASK_STATE)
+    return (state == TASK_READY or state == TASK_RUNNING or state == TASK_SLEEPING) and __peek64(s + TASK_PROC) == 0
+}
+
+# The lowest PID above `pid`, or 0.
+proc pid_after(pid) {
+    alloc flags := hal_irq_save()
+    alloc best := 0
+    alloc p := proc_list
+    loop p != 0 {
+        alloc n := __peek64(p + P_PID)
+        if n > pid and (best == 0 or n < best) { best := n }
+        p := __peek64(p + P_NEXT)
+    }
+    alloc i := 1
+    loop i < TASK_IDLE_SLOT {
+        alloc s := sched_slot_ptr(i)
+        alloc n := __peek64(s + TASK_PID)
+        if n > pid and (best == 0 or n < best) and ktask_is(s) != 0 { best := n }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return best
+}
+
+proc pid_exists(pid) {
+    return pid > 0 and pid_after(pid - 1) == pid
+}
+
+# The number that a path starts with, up to its end or a slash, or -1.
+proc pid_parse(name) {
+    alloc n := 0
+    alloc i := 0
+    loop __peek8(name + i) >= 48 and __peek8(name + i) <= 57 and i < 18 {
+        n := n * 10 + __peek8(name + i) - 48
+        i += 1
+    }
+    if i == 0 or (__peek8(name + i) != 0 and __peek8(name + i) != 47) {
+        return -1
+    }
+    return n
+}
+
+# What comes behind the first name in a path, or an empty text.
+proc path_rest(name) {
+    loop __peek8(name) != 0 and __peek8(name) != 47 { name += 1 }
+    loop __peek8(name) == 47 { name += 1 }
+    return name
+}
+
+# === Links ==================================================================
+
+# Where the link `path` leads, written to `out` (PATH_MAX bytes): its length,
+# or an error if it is no link.
+proc link_read(p, path, out) {
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        return 0 - EINVAL
+    }
+    alloc name := path + 6
+    if cstr_eq_omg(name, "self") != 0 {
+        return fmt_dec(out, __peek64(p + P_PID))
+    }
+    alloc pid := pid_parse(name)
+    if cstr_starts_omg(name, "self/") != 0 { pid := __peek64(p + P_PID) }
+    alloc what := path_rest(name)
+    alloc is_exe := cstr_eq_omg(what, "exe")
+    if pid < 0 or (is_exe == 0 and cstr_eq_omg(what, "cwd") == 0) {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    alloc r := 0 - ENOENT
+    if q != 0 and __peek64(q + P_AS) != 0 {
+        if is_exe != 0 {
+            r := cstr_copy(out, __peek64(q + P_PATH), PATH_MAX)
+            hal_irq_restore(flags)
+            return r
+        }
+        # The directory may be of any depth: not with interrupts off.
+        alloc dir := __peek64(q + P_CWD)
+        hal_irq_restore(flags)
+        return fs_path_of(dir, out, PATH_MAX)
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# Follow the links at the start of a path below /proc, in place. The last name
+# of the path only if `last` is not 0.
+proc link_follow(p, path, last) {
+    if cstr_starts_omg(path, "/proc/") == 0 {
+        return 0
+    }
+    alloc target := kmalloc(PATH_MAX * 2)
+    if target == 0 {
+        return 0 - ENOMEM
+    }
+    if cstr_starts_omg(path, "/proc/self") != 0 and __peek8(path + 10) == 47 or (last != 0 and cstr_eq_omg(path, "/proc/self") != 0) {
+        cstr_copy_omg(target, "/proc/", PATH_MAX)
+        fmt_dec(target + 6, __peek64(p + P_PID))
+        cstr_cat(target, path + 10, PATH_MAX)
+        cstr_copy(path, target, PATH_MAX)
+    }
+    # N/exe and N/cwd.
+    alloc name := path_rest(path + 6)
+    alloc end := name
+    loop __peek8(end) != 0 and __peek8(end) != 47 { end += 1 }
+    alloc more := __peek8(end)
+    if end - name == 3 and (last != 0 or more != 0) {
+        __poke8(end, 0)
+        alloc r := link_read(p, path, target)
+        __poke8(end, more)
+        if r > 0 {
+            cstr_cat(target, end, PATH_MAX)
+            cstr_copy(path, target, PATH_MAX)
+        } elif r != 0 - EINVAL {
+            kfree(target)
+            return r
+        }
+    }
+    kfree(target)
+    return 0
+}
+
+# === The Machine ============================================================
+
+# The text of /proc/`name`. Returns 0 or an error.
+proc procfs_write(t, name) {
+    alloc pid := pid_parse(name)
+    if pid >= 0 {
+        return procfs_pid(t, pid, path_rest(name))
+    }
+    if cstr_eq_omg(name, "uptime")  { return procfs_uptime(t) }
+    if cstr_eq_omg(name, "loadavg") { return procfs_loadavg(t) }
+    if cstr_eq_omg(name, "stat")    { return procfs_stat(t) }
+    if cstr_eq_omg(name, "meminfo") { return procfs_meminfo(t) }
+    if cstr_eq_omg(name, "cpuinfo") { return procfs_cpuinfo(t) }
+    if cstr_eq_omg(name, "version") { return text_say(t, "OMG-OS version 2.0\n") }
+    if cstr_eq_omg(name, "mounts")  { return procfs_mounts(t) }
+    if cstr_eq_omg(name, "net/dev") { return procfs_net_dev(t) }
+    return 0 - ENOENT
+}
+
+# Hundredths as "12.34".
+proc text_hundredths(t, n) {
+    text_dec(t, n // 100)
+    text_char(t, 46)
+    return text_dec_wide(t, n % 100, 2, 48)
+}
+
+proc procfs_uptime(t) {
+    text_hundredths(t, pit_ticks)
+    text_char(t, 32)
+    text_hundredths(t, ticks_idle)
+    return text_char(t, 10)
+}
+
+proc text_load(t, load) {
+    alloc a := load + LOAD_ONE // 200
+    text_dec(t, a // LOAD_ONE)
+    text_char(t, 46)
+    text_dec_wide(t, (a % LOAD_ONE) * 100 // LOAD_ONE, 2, 48)
+    return text_char(t, 32)
+}
+
+proc procfs_loadavg(t) {
+    text_load(t, load_1)
+    text_load(t, load_5)
+    text_load(t, load_15)
+    alloc all := 0
+    alloc pid := pid_after(0)
+    loop pid != 0 {
+        all += 1
+        pid := pid_after(pid)
+    }
+    text_dec(t, sched_ready_count())
+    text_char(t, 47)
+    text_dec(t, all)
+    text_next(t, sched_next_pid - 1)
+    return text_char(t, 10)
+}
+
+proc procfs_stat(t) {
+    alloc flags := hal_irq_save()
+    alloc user := ticks_user
+    alloc system := ticks_system
+    alloc idle := ticks_idle
+    hal_irq_restore(flags)
+    alloc i := 0
+    loop i < 2 {
+        # All of them together, then the first and only one.
+        if i == 0 { text_say(t, "cpu ") } else { text_say(t, "cpu0") }
+        text_next(t, user)
+        text_say(t, " 0")
+        text_next(t, system)
+        text_next(t, idle)
+        text_say(t, " 0 0 0 0 0 0\n")
+        i += 1
+    }
+    text_say(t, "ctxt")
+    text_next(t, sched_switches)
+    text_say(t, "\nbtime")
+    text_next(t, clock_base_ms // 1000)
+    text_say(t, "\nprocesses")
+    text_next(t, sched_started)
+    text_say(t, "\nprocs_running")
+    text_next(t, sched_ready_count())
+    return text_say(t, "\nprocs_blocked 0\n")
+}
+
+proc text_kib(t, name, pages) {
+    text_say(t, name)
+    text_dec_wide(t, pages * 4, 8, 32)
+    return text_say(t, " kB\n")
+}
+
+proc procfs_meminfo(t) {
+    alloc flags := hal_irq_save()
+    alloc total := pmm_total_pages
+    alloc free := pmm_free_pages
+    alloc kept := 0                             # of files, and on the disk too
+    alloc dirty := 0
+    alloc i := 0
+    loop i < OF_MAX and of_table != 0 {
+        alloc f := of_table + i * OF_SIZE
+        if __peek64(f + OF_REFS) != 0 {
+            kept += __peek64(f + OF_CLEAN)
+            dirty += __peek64(f + OF_DIRTY)
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    # Programs do not get the last pages: see as_page.
+    alloc rest := free + kept - UVM_KEEP_FREE
+    if rest < 0 { rest := 0 }
+    text_kib(t, "MemTotal:       ", total)
+    text_kib(t, "MemFree:        ", free)
+    text_kib(t, "MemAvailable:   ", rest)
+    text_kib(t, "Buffers:        ", 0)
+    text_kib(t, "Cached:         ", kept + dirty)
+    text_kib(t, "SwapCached:     ", 0)
+    text_kib(t, "SwapTotal:      ", 0)
+    text_kib(t, "SwapFree:       ", 0)
+    text_kib(t, "Dirty:          ", dirty)
+    return text_kib(t, "Slab:           ", heap_total_bytes // PAGE_SIZE)
+}
+
+# The names of the bits of a register that are set. A bit without a name is "-"
+# in the list. So are those that need XSAVE, which the kernel does not switch
+# on: programs cannot use them.
+proc text_flags(t, bits, names) {
+    alloc at := omg_cstr(names)
+    alloc bit := 0
+    loop __peek8(at) != 0 {
+        alloc n := 0
+        loop __peek8(at + n) != 32 { n += 1 }
+        if ((bits >> bit) & 1) != 0 and __peek8(at) != 45 {
+            text_char(t, 32)
+            text_bytes(t, at, n)
+        }
+        at += n + 1
+        bit += 1
+    }
+    return 0
+}
+
+proc procfs_cpuinfo(t) {
+    alloc flags := hal_irq_save()               # all of them share what they write to
+    alloc id := 0
+    alloc more_d := 0
+    alloc more_c := 0
+    alloc sizes := 0
+    if cpu_max_leaf >= 1 { id := cpu_cpuid_reg(1, 0, 0) }
+    if __ult(0x80000000, cpu_max_ext) {
+        more_c := cpu_cpuid_reg(0x80000001, 0, 2)
+        more_d := cpu_cpuid_reg(0x80000001, 0, 3)
+    }
+    if __ult(0x80000007, cpu_max_ext) { sizes := cpu_cpuid_reg(0x80000008, 0, 0) }
+    hal_irq_restore(flags)
+    alloc family := (id >> 8) & 15
+    alloc model := (id >> 4) & 15
+    if family == 6 or family == 15 { model := model | ((id >> 12) & 0xF0) }
+    if family == 15 { family += (id >> 20) & 255 }
+    text_say(t, "processor\t: 0\nvendor_id\t: ")
+    text_cstr(t, cpu_vendor_str)
+    text_say(t, "\ncpu family\t: ")
+    text_dec(t, family)
+    text_say(t, "\nmodel\t\t: ")
+    text_dec(t, model)
+    text_say(t, "\nmodel name\t: ")
+    text_cstr(t, cpu_brand_str)
+    text_say(t, "\nstepping\t: ")
+    text_dec(t, id & 15)
+    text_say(t, "\ncpu MHz\t\t: ")
+    text_dec(t, cpu_mhz)
+    text_say(t, ".000\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\ncpuid level\t: ")
+    text_dec(t, cpu_max_leaf)
+    text_say(t, "\nflags\t\t:")
+    text_flags(t, cpu_feat_edx, "fpu vme de pse tsc msr pae mce cx8 apic - sep mtrr pge mca cmov pat pse36 pn clflush - dts acpi mmx fxsr sse sse2 ss ht tm ia64 pbe ")
+    text_flags(t, more_d, "- - - - - - - - - - - syscall - - - - - - - mp nx - mmxext - - fxsr_opt pdpe1gb rdtscp - lm 3dnowext 3dnow ")
+    text_flags(t, cpu_feat_ecx, "pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 cid sdbg - cx16 xtpr pdcm - pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes - - - - rdrand hypervisor ")
+    text_flags(t, more_c, "lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs - skinit wdt - - - - - - - - topoext - - - - - - - - - ")
+    text_flags(t, cpu_ext7_ebx, "fsgsbase tsc_adjust sgx bmi1 hle - - smep bmi2 erms invpcid rtm - - - - - - rdseed adx smap - - clflushopt clwb intel_pt - - - sha_ni - - ")
+    if sizes != 0 {
+        text_say(t, "\naddress sizes\t: ")
+        text_dec(t, sizes & 255)
+        text_say(t, " bits physical, ")
+        text_dec(t, (sizes >> 8) & 255)
+        text_say(t, " bits virtual")
+    }
+    return text_say(t, "\n\n")
+}
+
+proc procfs_mounts(t) {
+    if fs_vol != 0 {
+        alloc how := omg_cstr("rw")
+        if __peek64(fs_vol + V_READONLY) != 0 { how := omg_cstr("ro") }
+        if disk_fs != 0 { text_say(t, "omgfs") } else { text_say(t, "none") }
+        text_say(t, " / omgfs ")
+        text_cstr(t, how)
+        text_say(t, " 0 0\n")
+    }
+    return text_say(t, "proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n")
+}
+
+# One line for the card, if there is one.
+proc procfs_net_dev(t) {
+    text_say(t, "Inter-|   Receive                                                |  Transmit\n")
+    text_say(t, " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n")
+    if net_present == 0 {
+        return 0
+    }
+    text_say(t, "  eth0:")
+    text_dec_wide(t, net_rx_bytes, 8, 32)
+    text_dec_wide(t, net_rx_frames, 8, 32)
+    text_dec_wide(t, net_rx_errors, 5, 32)
+    text_say(t, "    0    0     0          0         0 ")
+    text_dec_wide(t, net_tx_bytes, 8, 32)
+    text_dec_wide(t, net_tx_frames, 8, 32)
+    text_say(t, "    0")
+    text_dec_wide(t, net_tx_dropped, 5, 32)
+    return text_say(t, "    0     0       0          0\n")
+}
+
+# === A Program ==============================================================
+
+# A program that has ended and whose parent has not asked yet has no task and no
+# memory. A task of the kernel has no program: q is 0 then, and s is 0 for a
+# program that has ended.
+proc procfs_pid(t, pid, what) {
+    if cstr_eq_omg(what, "cmdline") != 0 {
+        return procfs_cmdline(t, pid)
+    }
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    alloc s := 0
+    if q == 0 {
+        s := ktask_find(pid)
+    } elif __peek64(q + P_STATE) == P_RUNNING {
+        s := sched_slot_ptr(__peek64(q + P_SLOT))
+    }
+    alloc r := 0 - ENOENT
+    if q != 0 or s != 0 {
+        if cstr_eq_omg(what, "stat") != 0 {
+            r := procfs_pid_stat(t, pid, q, s)
+        } elif cstr_eq_omg(what, "statm") != 0 {
+            r := procfs_pid_statm(t, q)
+        } elif cstr_eq_omg(what, "status") != 0 {
+            r := procfs_pid_status(t, pid, q, s)
+        } elif cstr_eq_omg(what, "comm") != 0 {
+            text_pid_name(t, q, s)
+            r := text_char(t, 10)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# The first 15 characters, as on Linux. The names of the kernel's tasks are not
+# cut.
+proc text_pid_name(t, q, s) {
+    if q == 0 {
+        return text_cstr(t, s + TASK_NAME)
+    }
+    alloc name := path_leaf(__peek64(q + P_PATH))
+    return text_bytes(t, name, min2(cstr_len(name), 15))
+}
+
+proc pid_state(s) {
+    if s == 0 { return 90 }                                     # Z: it has ended
+    if __peek64(s + TASK_STATE) == TASK_SLEEPING { return 83 }  # S
+    return 82                                                   # R: it runs, or could
+}
+
+proc pid_parent(q) {
+    if q == 0 { return 0 }
+    alloc parent := __peek64(q + P_PARENT)
+    if parent == 0 { return 0 }
+    return __peek64(parent + P_PID)
+}
+
+# The number of its terminal, as in a file of /dev, or 0.
+proc pid_tty(q) {
+    alloc t := __peek64(q + P_TTY)
+    if t == 0 { return 0 }
+    if t == TTY_CONSOLE { return 1025 }                         # tty1
+    alloc n := 0
+    loop n < PTY_COUNT {
+        if pty_find(n) == t { return (136 << 8) | n }
+        n += 1
+    }
+    return 0                                                    # it is closed
+}
+
+# The group that has the keyboard there.
+proc pid_tty_group(q) {
+    if pid_tty(q) == 0 { return -1 }
+    alloc t := __peek64(q + P_TTY)
+    if t == TTY_CONSOLE { return con_group }
+    return __peek64(t + PTY_GROUP)
+}
+
+# Pages and bytes of a program, 0 when there is none.
+proc pid_pages(q) {
+    if q == 0 { return 0 }
+    alloc space := __peek64(q + P_AS)
+    if space == 0 { return 0 }
+    return __peek64(space + AS_PAGES)
+}
+
+proc pid_bytes(q) {
+    if q == 0 { return 0 }
+    alloc space := __peek64(q + P_AS)
+    if space == 0 { return 0 }
+    return __peek64(space + AS_BYTES)
+}
+
+# 52 numbers in one line. The comments have their places, from 1.
+proc procfs_pid_stat(t, pid, q, s) {
+    alloc user := 0
+    alloc system := 0
+    if s != 0 {
+        user := __peek64(s + TASK_USER)
+        system := __peek64(s + TASK_TICKS) - user
+    } else {
+        user := __peek64(q + P_USER)
+        system := __peek64(q + P_SYSTEM)
+    }
+    text_dec(t, pid)
+    text_say(t, " (")
+    text_pid_name(t, q, s)
+    text_say(t, ") ")
+    text_char(t, pid_state(s))
+    text_next(t, pid_parent(q))
+    if q != 0 {
+        text_next(t, __peek64(q + P_GROUP))
+        text_next(t, __peek64(q + P_SESSION))
+        text_next(t, pid_tty(q))
+        text_next(t, pid_tty_group(q))
+        text_say(t, " 0")
+    } else {
+        text_say(t, " 0 0 0 -1 2097152")        # 9: a task of the kernel
+    }
+    text_say(t, " 0 0 0 0")                     # 10: page faults
+    text_next(t, user)                          # 14
+    text_next(t, system)
+    if q != 0 {
+        text_next(t, __peek64(q + P_CHILD_USER))
+        text_next(t, __peek64(q + P_CHILD_SYSTEM))
+    } else {
+        text_say(t, " 0 0")
+    }
+    text_say(t, " 20 0 1 0")                    # 18: priority, nice, threads
+    if s != 0 {
+        text_next(t, __peek64(s + TASK_START))  # 22
+    } else {
+        text_next(t, __peek64(q + P_START))
+    }
+    text_next(t, pid_bytes(q))                  # 23
+    text_next(t, pid_pages(q))
+    text_say(t, " 18446744073709551615 0 0 0 0 0")      # 25: no limit; addresses
+    if q != 0 {
+        alloc some := 0x7FFFFFFF                # 31: the first 31 signals
+        text_next(t, __peek64(q + P_PENDING) & some)
+        text_next(t, __peek64(q + P_BLOCKED) & some)
+        text_next(t, __peek64(q + P_IGNORED) & some)
+        text_say(t, " 0")
+    } else {
+        text_say(t, " 0 0 0 0")
+    }
+    text_say(t, " 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0")  # 35: 17 is SIGCHLD
+    if q != 0 { text_next(t, __peek64(q + P_STATUS)) } else { text_say(t, " 0") }
+    return text_char(t, 10)
+}
+
+proc procfs_pid_statm(t, q) {
+    alloc size := pid_bytes(q) // PAGE_SIZE
+    text_dec(t, size)
+    text_next(t, pid_pages(q))
+    text_say(t, " 0 0 0")
+    text_next(t, size)
+    return text_say(t, " 0\n")
+}
+
+proc text_kib_line(t, name, bytes) {
+    text_say(t, name)
+    text_dec_wide(t, bytes // 1024, 8, 32)
+    return text_say(t, " kB\n")
+}
+
+proc text_signals(t, name, bits) {
+    text_say(t, name)
+    text_hex64(t, bits)
+    return text_char(t, 10)
+}
+
+proc procfs_pid_status(t, pid, q, s) {
+    alloc state := pid_state(s)
+    text_say(t, "Name:\t")
+    text_pid_name(t, q, s)
+    text_say(t, "\nState:\t")
+    if state == 82 { text_say(t, "R (running)") }
+    if state == 83 { text_say(t, "S (sleeping)") }
+    if state == 90 { text_say(t, "Z (zombie)") }
+    text_say(t, "\nTgid:\t")
+    text_dec(t, pid)
+    text_say(t, "\nPid:\t")
+    text_dec(t, pid)
+    text_say(t, "\nPPid:\t")
+    text_dec(t, pid_parent(q))
+    text_say(t, "\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n")
+    if q == 0 {
+        return text_say(t, "Threads:\t1\n")
+    }
+    text_say(t, "FDSize:\t")
+    text_dec(t, FD_MAX)
+    text_char(t, 10)
+    if __peek64(q + P_AS) != 0 {
+        text_kib_line(t, "VmSize:\t", pid_bytes(q))
+        text_kib_line(t, "VmRSS:\t", pid_pages(q) * PAGE_SIZE)
+    }
+    text_say(t, "Threads:\t1\n")
+    text_signals(t, "SigPnd:\t", __peek64(q + P_PENDING))
+    text_signals(t, "SigBlk:\t", __peek64(q + P_BLOCKED))
+    text_signals(t, "SigIgn:\t", __peek64(q + P_IGNORED))
+    return text_signals(t, "SigCgt:\t", 0)      # no program can handle one
+}
+
+# The program's arguments, with a NUL behind each, as they are in its memory. A
+# page at a time, so that interrupts are not off for long.
+proc procfs_cmdline(t, pid) {
+    alloc done := 0
+    alloc start := 0
+    loop 1 {
+        alloc flags := hal_irq_save()
+        alloc q := proc_find(pid)
+        if q == 0 {
+            alloc known := ktask_find(pid)
+            hal_irq_restore(flags)
+            if known == 0 { return 0 - ENOENT }
+            return 0
+        }
+        alloc space := __peek64(q + P_AS)
+        alloc part := 0
+        if space != 0 {
+            alloc at := __peek64(space + AS_ARGS) + done
+            part := min2(__peek64(space + AS_ARGS_LEN) - done, PAGE_SIZE - (at & 4095))
+            if start == 0 { start := space }
+            if space != start { part := 0 }     # it has become another program
+            alloc pte := 0
+            if part > 0 { pte := as_pte(space, at) }
+            if pte == 0 {
+                part := 0
+            } elif (__peek64(pte) & PTE_P) == 0 {
+                part := 0
+            } else {
+                text_bytes(t, phys_to_virt(__peek64(pte) & PTE_ADDR_MASK) + (at & 4095), part)
+            }
+        }
+        hal_irq_restore(flags)
+        if part <= 0 {
+            return 0
+        }
+        done += part
+    }
+    return 0
+}

@@ -203,15 +203,18 @@ assert_contains "and with full-screen programs on it" "15 files" "$osb_build"
 # raw mode and can make any system call. That mode has no import, so what they
 # share is put in front of each.
 osb_add=()
-for osb_p in uproc ulocal uscreen; do
+for osb_p in uproc ulocal uscreen ukmsg; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     osb_raw=$("$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" 2>&1)
     assert_contains "$osb_p, a program in raw mode, builds" "built: " "$osb_raw"
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
-"$OMG_NATIVE" --build tests/fixtures/os/uspawn.omg "$OSB_W/uspawn" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" "${osb_add[@]}" --add "$OSB_W/uspawn=bin/uspawn" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "16 files" "$osb_build"
+for osb_p in uspawn uinfo; do
+    "$OMG_NATIVE" --build "tests/fixtures/os/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
+    osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
+done
+osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
+assert_contains "and with programs that start programs on it" "18 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -511,6 +514,11 @@ osb_spawn() {
     osb_expect "a program makes every system call for programs, pipes, signals and terminals" \
         "uproc" '^\[TERM\] sys done$'
     osb_expect "and those for sockets between programs" "ulocal" '^\[TERM\] local done$'
+    osb_expect "/proc tells about the machine and its programs" "uinfo" '^\[TERM\] info done$'
+    osb_expect "a machine that waits is idle" "uinfo idle" '^\[TERM\] a machine that sleeps is idle: yes$'
+    osb_expect "the kernel's log starts with its first line" "uinfo log" \
+        '^\[TERM\] 6,0,0,-;\[OMG-OS\] Booting '
+    osb_expect "a program reads the log and writes to it" "ukmsg" '^\[TERM\] log done$'
     osb_expect "memory runs out for a child that changes what it shares" "uspawn share 60" \
         '^\[TERM\] Stopped: it needs more memory than there is$'
     osb_seen "and its parent keeps its own" "^\\[TERM\\] the parent's memory: 0 pages wrong\$"
@@ -771,15 +779,20 @@ osb_part_spawn() {
 section "OMG-OS: programs that start programs"
 osb_spawn > "$OSB_W/spawn.res"
 osb_log="$OSB_W/spawn.log"
-osb_report spawn 10
+osb_report spawn 14
 
 for osb_p in uproc ulocal; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
     assert_eq "every one of the calls of $osb_p gives what it gives on Linux" \
         "$(cat "$OSB_W/$osb_p.linux")" "$(osb_shown "$osb_p")"
 done
-(cd "$OSB_W" && PATH="$OSB_W:$PATH" timeout 60 ./uspawn > uspawn.linux 2>&1)
-assert_eq "and so does each of the builtins" "$(cat "$OSB_W/uspawn.linux")" "$(osb_shown uspawn)"
+for osb_p in uspawn uinfo; do
+    (cd "$OSB_W" && PATH="$OSB_W:$PATH" timeout 60 "./$osb_p" > "$osb_p.linux" 2>&1)
+    assert_eq "and so does each of the builtins in $osb_p" \
+        "$(cat "$OSB_W/$osb_p.linux")" "$(osb_shown "$osb_p")"
+done
+assert_eq "what /proc says is true" "" "$(osb_shown uinfo | grep ': NO: ')"
+assert_eq "the kernel's log works as on Linux" "$(cat tests/fixtures/os/ukmsg.expected)" "$(osb_shown ukmsg)"
 osb_mem=$(tr -d '\r' < "$osb_log" | grep '^\[TERM\] \(Physical RAM\|Kernel Heap\)' | sort -u)
 assert_eq "all of their memory comes back" "2" "$(grep -c . <<< "$osb_mem")"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
