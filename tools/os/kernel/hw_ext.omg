@@ -4,8 +4,8 @@
 #   - Real CPUID identification, feature flags, and PIT/RDTSC MHz calibration
 #   - Real PCI Configuration Space bus enumerator (ports 0xCF8 / 0xCFC)
 #   - Real Sound Blaster 16 ISA DMA Ch. 1 audio driver (base 0x220, IRQ 5)
-#   - 4-voice polyphonic wavetable synthesizer with live 128-sample oscilloscope
-#     and seamless PC speaker fallback when SB16 hardware is absent.
+#   - Four notes at once, for the sounds of the kernel itself, on the PC speaker
+#     one at a time when there is no sound card.
 
 # === CPUID & Calibrated MHz Globals =========================================
 
@@ -58,7 +58,6 @@ alloc SB_RATE           := 11025          # 11,025 Hz unsigned 8-bit mono
 
 alloc SYNTH_VOICES      := 4
 alloc SYNTH_VOICE_SIZE  := 48
-alloc SYNTH_SCOPE_LEN   := 128
 
 alloc WAVE_SINE         := 0
 alloc WAVE_SQUARE       := 1
@@ -95,13 +94,7 @@ alloc SYNTH_LOUDEST     := 30_720         # of a wave, 120 / 128 of full scale
 alloc synth_rate        := 11025          # samples a second, as the card wants them
 alloc synth_voices      := 0              # 4 x 48-byte voice table
 alloc synth_sine_tbl    := 0              # 257 x i64, once around a sine
-alloc synth_scope_buf   := 0              # 128 signed bytes (-128..+127)
 alloc synth_mix_buf     := 0              # SYNTH_MIX_MAX x i64
-alloc synth_scope_seq   := 0              # Monotonic scope update counter
-alloc synth_scope_next  := 0              # the 128 bytes that are being collected
-alloc synth_scope_have  := 0              # how many of them there are
-alloc synth_scope_rest  := 0              # samples to let pass before the next picture
-alloc synth_scope_flat  := 1              # 1: nothing plays, and the scope shows that
 
 # === Real CPUID & Calibrated MHz ============================================
 
@@ -428,7 +421,7 @@ proc pci_class_omg(cls, sub) {
     return "PCI Device"
 }
 
-# === 4-Voice Polyphonic Synthesizer & Live Oscilloscope =====================
+# === Notes, Four at Once ====================================================
 
 proc synth_init() {
     if synth_voices == 0 {
@@ -436,18 +429,9 @@ proc synth_init() {
     } else {
         __memset(synth_voices, 0, SYNTH_VOICES * SYNTH_VOICE_SIZE)
     }
-    if synth_scope_buf == 0 {
-        synth_scope_buf := kcalloc(SYNTH_SCOPE_LEN)
-    } else {
-        __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
-    }
-    if synth_scope_next == 0 {
-        synth_scope_next := kcalloc(SYNTH_SCOPE_LEN)
-    }
     if synth_mix_buf == 0 {
         synth_mix_buf := kcalloc(SYNTH_MIX_MAX * 8)
     }
-    synth_scope_seq := 0
     if synth_sine_tbl != 0 {
         return 1
     }
@@ -505,68 +489,6 @@ proc synth_step(hz, rate) {
     return __udiv(hz << 32, rate)
 }
 
-proc synth_preview_scope(hz, wave, vol) {
-    if synth_scope_buf == 0 or synth_sine_tbl == 0 {
-        return 0
-    }
-    alloc phase_inc := synth_step(hz, SB_RATE)
-    alloc phase := 0
-    alloc flags := hal_irq_save()
-    alloc s := 0
-    loop s < SYNTH_SCOPE_LEN {
-        alloc m := (synth_wave_at(wave, phase) * vol) >> 16
-        if m > 127 { m := 127 }
-        if m < -127 { m := -127 }
-        __poke8(synth_scope_buf + s, m & 0xFF)
-        phase += phase_inc
-        s += 1
-    }
-    synth_scope_flat := 0
-    synth_scope_seq += 1
-    hal_irq_restore(flags)
-    return 0
-}
-
-proc synth_preview_chord_scope(h1, h2, h3, wave, vol) {
-    if synth_scope_buf == 0 or synth_sine_tbl == 0 {
-        return 0
-    }
-    alloc inc1 := 0
-    alloc inc2 := 0
-    alloc inc3 := 0
-    if h1 > 0 { inc1 := synth_step(h1, SB_RATE) }
-    if h2 > 0 { inc2 := synth_step(h2, SB_RATE) }
-    if h3 > 0 { inc3 := synth_step(h3, SB_RATE) }
-    alloc p1 := 0
-    alloc p2 := 0
-    alloc p3 := 0
-    alloc flags := hal_irq_save()
-    alloc s := 0
-    loop s < SYNTH_SCOPE_LEN {
-        alloc acc := 0
-        if inc1 != 0 {
-            acc += (synth_wave_at(wave, p1) * vol) >> 16
-            p1 += inc1
-        }
-        if inc2 != 0 {
-            acc += (synth_wave_at(wave, p2) * vol) >> 16
-            p2 += inc2
-        }
-        if inc3 != 0 {
-            acc += (synth_wave_at(wave, p3) * vol) >> 16
-            p3 += inc3
-        }
-        if acc > 127 { acc := 127 }
-        if acc < -127 { acc := -127 }
-        __poke8(synth_scope_buf + s, acc & 0xFF)
-        s += 1
-    }
-    synth_scope_flat := 0
-    synth_scope_seq += 1
-    hal_irq_restore(flags)
-    return 0
-}
-
 # Add the next `count` samples of a voice to synth_mix_buf. A note gets quieter
 # evenly until it ends, and starts within 12 ms instead of with a click.
 proc synth_mix_voice(v, count) {
@@ -621,45 +543,11 @@ proc synth_busy() {
     return 0
 }
 
-# The scope shows 128 samples, taken about 11,000 times a second whatever the
-# card's rate is, and takes a new picture about six times a second.
-proc synth_scope_take(count) {
-    if synth_scope_buf == 0 or synth_scope_next == 0 {
-        return 0
-    }
-    if synth_scope_rest > 0 {
-        synth_scope_rest -= count
-        return 0
-    }
-    alloc every := __udiv(synth_rate, SB_RATE)
-    alloc s := 0
-    loop s < count and synth_scope_have < SYNTH_SCOPE_LEN {
-        __poke8(synth_scope_next + synth_scope_have, (__peek64(synth_mix_buf + s * 8) >> 8) & 0xFF)
-        synth_scope_have += 1
-        s += every
-    }
-    if synth_scope_have >= SYNTH_SCOPE_LEN {
-        __memcpy(synth_scope_buf, synth_scope_next, SYNTH_SCOPE_LEN)
-        synth_scope_have := 0
-        synth_scope_rest := __udiv(synth_rate, 6)
-        synth_scope_flat := 0
-        synth_scope_seq += 1
-    }
-    return 0
-}
-
 # Mix the next `count` samples, SYNTH_MIX_MAX at the most, into synth_mix_buf:
 # one signed 64-bit word each, with the value of a 16-bit sample. Returns 0, with
 # nothing in the buffer, when no note plays. Interrupts are off.
 proc synth_mix(count) {
     if synth_busy() == 0 {
-        if synth_scope_flat == 0 and synth_scope_buf != 0 {
-            __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
-            synth_scope_flat := 1
-            synth_scope_have := 0
-            synth_scope_rest := 0
-            synth_scope_seq += 1
-        }
         return 0
     }
     __memset(synth_mix_buf, 0, count * 8)
@@ -679,7 +567,6 @@ proc synth_mix(count) {
         }
         s += 1
     }
-    synth_scope_take(count)
     return 1
 }
 
@@ -851,7 +738,7 @@ proc sb16_on_irq() {
     return 0
 }
 
-# === High-Level Synthesizer & Sound Effects API =============================
+# === Playing a Note =========================================================
 
 proc synth_note_vol(hz, ms, wave, vol) {
     if hz < 20 or hz > 5000 or ms <= 0 {
@@ -875,7 +762,6 @@ proc synth_note_vol(hz, ms, wave, vol) {
             ticks := 1
         }
         beep_start(hz, ticks)
-        synth_preview_scope(hz, w, vvol)
         return 1
     }
 
@@ -927,22 +813,7 @@ proc synth_note_vol(hz, ms, wave, vol) {
     __poke64(slot + SV_SAMPLES_LEFT, total)
     __poke64(slot + SV_TOTAL_SAMP, total)
     hal_irq_restore(flags)
-
-    if prev_active == 0 {
-        synth_preview_scope(hz, w, vvol)
-    }
     return 1
-}
-
-# What plays, for people: added to the text in buf.
-proc snd_cat_name(buf, max_len) {
-    if snd_card == SND_HDA {
-        return cstr_cat_omg(buf, "HD Audio", max_len)
-    }
-    if snd_card == SND_SB16 {
-        return cstr_cat_omg(buf, "SB16 DMA", max_len)
-    }
-    return cstr_cat_omg(buf, "PC Spkr", max_len)
 }
 
 proc synth_note(hz, ms, wave) {
@@ -970,7 +841,6 @@ proc synth_chord(h1, h2, h3, ms, wave) {
             if ticks < 1 { ticks := 1 }
             beep_start(lead, ticks)
         }
-        synth_preview_chord_scope(h1, h2, h3, w, 72)
         return 1
     }
     if h1 > 0 { synth_note_vol(h1, dur, w, 72) }
@@ -979,24 +849,9 @@ proc synth_chord(h1, h2, h3, ms, wave) {
     return 1
 }
 
-proc synth_stop() {
-    alloc flags := hal_irq_save()
-    if synth_voices != 0 {
-        __memset(synth_voices, 0, SYNTH_VOICES * SYNTH_VOICE_SIZE)
-    }
-    if synth_scope_buf != 0 {
-        __memset(synth_scope_buf, 0, SYNTH_SCOPE_LEN)
-        synth_scope_seq += 1
-    }
-    hal_irq_restore(flags)
-    beep_off()
-    return 0
-}
-
 proc synth_boot_chime() {
     # Lush rising C-major startup chord (C4=262, E4=330, G4=392, C5=523 Hz).
     if snd_card == SND_NONE {
-        synth_preview_chord_scope(262, 392, 523, WAVE_SINE, 72)
         beep_start(523, 12)
         return 1
     }
@@ -1005,57 +860,4 @@ proc synth_boot_chime() {
     synth_note_vol(392, 760, WAVE_SINE, 64)
     synth_note_vol(523, 680, WAVE_TRI,  68)
     return 1
-}
-
-proc synth_sfx(kind) {
-    # 0=UI click, 1=window open, 2=save chime, 3=snake eat, 4=snake crash
-    if kind == 0 {
-        return synth_note_vol(1200, 28, WAVE_TRI, 48)
-    }
-    if kind == 1 {
-        if snd_card != SND_NONE {
-            synth_note_vol(440, 110, WAVE_SINE, 55)
-        }
-        return synth_note_vol(659, 130, WAVE_TRI, 52)
-    }
-    if kind == 2 {
-        return synth_chord(523, 659, 784, 240, WAVE_SINE)
-    }
-    if kind == 3 {
-        if snd_card != SND_NONE {
-            synth_note_vol(880, 75, WAVE_SQUARE, 55)
-        }
-        return synth_note_vol(1319, 95, WAVE_TRI, 52)
-    }
-    if kind == 4 {
-        if snd_card != SND_NONE {
-            synth_note_vol(140, 280, WAVE_SAW, 82)
-        }
-        return synth_note_vol(98, 320, WAVE_SQUARE, 68)
-    }
-    return synth_note_vol(660, 60, WAVE_SINE, 55)
-}
-
-proc synth_active_voices() {
-    if snd_card == SND_NONE {
-        if beep_active != 0 {
-            return 1
-        }
-        return 0
-    }
-    if synth_voices == 0 {
-        return 0
-    }
-    alloc flags := hal_irq_save()
-    alloc cnt := 0
-    alloc i := 0
-    loop i < SYNTH_VOICES {
-        alloc v := synth_voices + i * SYNTH_VOICE_SIZE
-        if __peek32(v + SV_ACTIVE) != 0 and __peek64(v + SV_SAMPLES_LEFT) > 0 {
-            cnt += 1
-        }
-        i += 1
-    }
-    hal_irq_restore(flags)
-    return cnt
 }

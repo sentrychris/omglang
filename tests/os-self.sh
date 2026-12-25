@@ -93,6 +93,6 @@ assert_eq "and so is the disk" "the same" "$(cmp "$OSF_W/next.img" "$OSF_W/next-
 assert_contains "nothing is wrong with the disk that did it" ", 0 problems" "$(osf_image check "$OSF_W/os.img" 2>&1)"
 assert_contains "nothing is wrong with the new disk" ", 0 problems" "$(osf_image check "$OSF_W/next.img" 2>&1)"
 [ -e "$OSF_W/next.img" ] || end_suite
-osf_run next "Desktop ready"
+osf_run next "Console ready"
 assert_contains "a machine starts from it, and its kernel finds nothing wrong with itself" "fail=0" \
     "$(tr -d '\r' < "$OSF_W/next.log" | grep -a "RESULT PASS")"

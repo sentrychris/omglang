@@ -132,7 +132,7 @@ boot_ms() {
     pid=$!
     t=timeout
     while [ $(( $(now_ms) - t0 )) -lt 30000 ]; do
-        if grep -aq "Desktop ready" "$log"; then
+        if grep -aEq "(Desktop|Console) ready" "$log"; then
             t=$(( $(now_ms) - t0 ))
             break
         fi
