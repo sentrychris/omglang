@@ -15,6 +15,7 @@ tools/
 ├── unix/        the commands of OMG OS: ls, cat, cp, grep, sort, find, sed, awk and many more
 ├── *.omg        json, base64, tmpl, md2html, nano.omg (the terminal editor)
 ├── dev/         tools for working on OMG code: omg-fmt, omg-bundle, omg-deps, http-bench
+├── pkg/         omg-pkg: packages for projects, programs to install, and sources of both
 ├── db/          omgdb, a small SQL database
 ├── site/        a static-site generator, an HTTP server, an example web app and a sample site
 ├── video/       an MP4 reader, an H.264 decoder and a video player
@@ -91,7 +92,8 @@ that's a *compile-time* path concern, not a runtime one.)
 |------------------|--------------|
 | `dev/omg-fmt.omg`    | Minimal formatter: re-indents every line using 4-space units sized by accumulated `{ } ( ) [ ]` depth, strips trailing whitespace, preserves blank lines and the contents of strings, `f"..."` interpolated strings, and block comments. Idempotent. |
 | `dev/omg-bundle.omg` | Inlines `import` statements into a single self-contained `.omg` file. Top-level names from each imported module are mangled to `__alias__name` (including inside `f"..."` interpolations) and exposed via a `freeze({ ... })` namespace dict; calls like `math.is_prime(97)` continue to work because the dict holds first-class closures. |
-| `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree. Detects cycles, marks unreadable files. |
+| `dev/omg-deps.omg`   | Prints the import graph of an OMG program as an indented tree, also into the packages of a project. Detects cycles, marks unreadable files. |
+| `pkg/pkg.omg` | `omg-pkg`: fetches the packages that a project names in `omg.toml`, chooses their versions, keeps them in `omg.lock`, builds and installs programs, and runs the signed directories that packages come from. The guide is [`docs/13-packages.md`](../docs/13-packages.md). |
 | `dev/http-bench.omg` | A load generator for HTTP servers (`-c` connections, `-n` requests or `-t` seconds): requests a second, failures, and how long answers took. A non-blocking client in one loop around `tcp_poll`. |
 
 ### Advanced

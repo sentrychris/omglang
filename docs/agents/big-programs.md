@@ -226,6 +226,34 @@ Things to know before changing it:
 - Docs, including the full list of what is and is not supported:
   [`docs/11-browser.md`](../11-browser.md).
 
+## Packages: `tools/pkg/`
+
+`omg-pkg`: packages for projects, and programs to install. The guide is
+[`docs/13-packages.md`](../13-packages.md), the reasons are in
+[decision record 11](../adr/0011-packages.md).
+
+| File | What it does |
+| ---- | ------------ |
+| `pkg.omg` | the command line; nothing else prints |
+| `home.omg` | which `omg` and which sources a person has; what the command line and the window share |
+| `names.omg`, `version.omg`, `manifest.omg` | what may be called how, versions, reading and changing `omg.toml` |
+| `archive.omg` | packing, and reading archives that nobody vouches for |
+| `signify.omg`, `../lib/ed25519.omg` | keys and signed files as OpenBSD's `signify` has them |
+| `source.omg`, `publish.omg` | using a source, and running one |
+| `resolve.omg`, `project.omg` | which versions; `omg.lock` and `packages/` |
+| `programs.omg` | installing, upgrading, taking away |
+
+- What comes from outside goes through `names.path_fault` before it is a
+  path, and through `names.printable` before it is on a terminal.
+- Nothing that somebody made is overwritten. What `omg-pkg` put there it
+  knows by its hash (`packages/NAME/.omg-package`,
+  `share/omg-pkg/NAME.toml`).
+- An archive is the same bytes for the same files, forever: published
+  hashes depend on it. A change in `archive.pack` or in
+  `tools/lib/deflate.omg` gives other hashes to what is packed from then
+  on, so `publish` of an unchanged version would be refused.
+- Suite: `tests/run.sh pkg`.
+
 ## Drawing library: `tools/draw/`
 
 Fonts, shapes and pictures for every program with a window: `canvas.omg`
