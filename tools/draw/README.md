@@ -7,7 +7,8 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | File | What it is |
 | ---- | ---------- |
 | [`canvas.omg`](canvas.omg) | A picture to draw into: rectangles, text, other pictures, gradients, a clip. Saves PNG files |
-| [`font.omg`](font.omg) | TrueType fonts: finding and reading them, how wide a text is, letters as pictures |
+| [`font.omg`](font.omg) | TrueType and OpenType fonts: finding and reading them, how wide a text is, letters as pictures |
+| [`cff.omg`](cff.omg) | The outlines of most `.otf` files, and of many icon fonts |
 | [`woff.omg`](woff.omg) | The fonts that web pages bring along, WOFF and WOFF2 |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
@@ -88,8 +89,8 @@ over bytes: a pointer, a shadow.
 ## Limits
 
 - No hinting, no ligatures, no text from right to left, no marks placed
-  by the font's rules. Fonts with CFF outlines (most `.otf` files)
-  cannot be read.
+  by the font's rules. Of fonts with a sliding weight only the usual one
+  is drawn.
 - Colour letters (emoji) are drawn in one colour, if a font has them.
 - `shape.cover` makes maps of up to 4,000 x 4,000 pixels, and nothing
   for larger ones.

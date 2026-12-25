@@ -445,9 +445,9 @@ others. On a system without fonts the browser takes those that come with
 OMG, and with `OMG_FONTS=FOLDER` in the environment it takes them from
 that folder only.
 
-There is no hinting, the browser does not use the kerning that
-`font.omg` can read, and fonts whose outlines are in the CFF format (most
-`.otf` files) are passed over.
+There is no hinting, and the browser does not use the kerning that
+`font.omg` can read. Fonts whose outlines are in the CFF format (most
+`.otf` files) are drawn too, with `cff.omg`.
 
 ## Pictures
 
