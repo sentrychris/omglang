@@ -278,7 +278,7 @@ assert_contains "and with a first program on it" "16 files" "$osb_build"
 
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
-    --add tests/fixtures/os/made-here.omg "$OSB_W/files" 2>&1)
+    --add tests/fixtures/os/made-here.omg --size 32 "$OSB_W/files" 2>&1)
 assert_contains "and with omg on it" "OMG-OS Image Build Complete" "$osb_build"
 "$OMG_NATIVE" --build tools/os/image.omg "$OSB_W/image" >/dev/null 2>&1
 "$OSB_W/image" link "$OSB_W/spawn.img" ../fib.omg bin/by-link
