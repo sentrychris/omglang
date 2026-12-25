@@ -13,7 +13,8 @@
 #   2. The desktop is on the screen: a screen dump is not blank.
 #   3. A matrix of other machines boots to a passing self-test: little
 #      memory, more memory than the kernel uses, a CPU with every feature,
-#      and one with no IDE disk and no sound card.
+#      and one with no IDE disk and no sound card. One with a very slow disk
+#      still saves a file.
 #   4. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
 #   5. The test can fail: a kernel that is broken on purpose is reported.
@@ -284,6 +285,16 @@ wait
 for osb_m in mem32 mem5g cpumax q35; do
     osb_check "$osb_m"
 done
+
+# Four writes a second, so that each takes longer than a driver would wait that
+# counts turns instead of looking at the clock.
+osb_start slow "$osb_img" -snapshot -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+osb_monitor "block_set_io_throttle ide0-hd0 0 0 0 0 0 4"
+osb_wait '^\[OMG-OS\] Desktop ready'
+osb_type "write slow.txt patience"
+osb_wait '^\[TERM\] Saved' && osb_type "cat slow.txt" && osb_wait '^\[TERM\] patience$'
+assert_eq "a disk that takes its time is waited for" "0" "$?"
+osb_stop
 
 # === A fault the kernel cannot survive ======================================
 section "OMG-OS: a kernel panic"
