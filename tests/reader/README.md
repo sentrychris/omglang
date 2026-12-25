@@ -1,0 +1,36 @@
+# The tests of the screen reader
+
+`tests/reader.sh` starts the real window server, the real
+[reader](../../tools/desktop/reader/README.md) and real programs, with a
+user made of text ([`script.omg`](../../tools/desktop/server/script.omg)).
+The reader runs with `--log`: it writes down what it would say, a line
+with a number for each text, and makes no sound.
+
+- `NAME.script` is what the user does. After every key it waits for the
+  line that this key must bring (`until file DIR/heard 5 Cancel, button`),
+  so a line too many or too few is noticed where it happens.
+- `NAME.expected` is all that was heard, and after it what the programs
+  printed, which should be nothing.
+- `DIR`, `BIN`, `TODAY` and `LASTMONTH` are filled in by `reader.sh`, and
+  the time, the date and the directory are replaced in what comes out.
+
+| Name | |
+| ---- | - |
+| `toolkit` | every control of [`tools/ui`](../../tools/ui/README.md): its gallery |
+| `shell` | the launcher, the bar and its calendar, a message; the keys of the reader |
+| `terminal` | what is typed, what programs write, and selecting with the keys |
+| `web` | `page.html` in the browser: links, fields, a message, finding text |
+| `settings` | the page for all of this in the settings |
+| `edit` | a text in the [editor](../../tools/apps/edit/README.md) |
+| `files` | the [file manager](../../tools/apps/files/README.md): several rows, a new folder, a search |
+| `long` | reading on in a page of 14,000 lines |
+| `trouble` | a program that does not answer, a full disk and [what is on it](../../tools/apps/space/README.md), a battery |
+| `kept` | what the keys change where the settings cannot be written, as at the login screen |
+| `spy` | `spy.omg`, a program that tries to find out what other programs tell the reader (`spied.expected`: nothing), and then says nonsense about itself |
+
+When a change is meant to change what is said, run it with
+`READER_KEEP=1`, which writes the expected files anew, and read the
+difference.
+
+The login screen and the locked one are read aloud in the suite `login`.
+The voice has a suite of its own, [`speech`](../speech/README.md).

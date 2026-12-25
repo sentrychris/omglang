@@ -40,8 +40,11 @@ The home directory is made when somebody logs in for the first time.
    left running, and begins again with 1.
 
 The login screen looks like the desktop of the last person who logged
-in: theme, size, clock, and what is printed on the keys. That is kept in
-`/etc/login`.
+in: theme, size, clock, and what is printed on the keys, and the same help
+for eyes, ears and hands is on. That is kept in `/etc/login`. The
+[screen reader](../desktop/reader/README.md) can also be turned on here,
+with the logo key, Alt and S, before there is anybody; whoever logs in
+then has it on their desktop too.
 
 A single person without a password does not see the login screen when
 the computer has just been switched on.
