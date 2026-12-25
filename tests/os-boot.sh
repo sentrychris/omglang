@@ -1596,6 +1596,7 @@ osb_monitor "change card $OSB_W/empty7.img raw"
 osb_type "write lost.txt gone"
 osb_wait '^\[TERM\] Error writing'
 assert_eq "with another card in the reader nothing is reported as saved" "0" "$?"
+sleep 4             # by then that card is known, and nobody reads from it
 osb_monitor "eject card"
 osb_type "write lost.txt gone"
 osb_wait '^\[TERM\] Error writing' 2
