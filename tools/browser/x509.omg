@@ -10,8 +10,8 @@
 # The trusted authorities are Mozilla's list, in roots.omg; more can
 # be added from a PEM file.
 #
-# What is not checked: whether a certificate has been revoked, and
-# certificate policies.
+# Whether an authority has taken a certificate back since is the work of
+# revoked.omg. Certificate policies are not checked.
 
 import "util.omg" as u
 import "../lib/utf8.omg" as utf8
@@ -207,6 +207,26 @@ proc hash_name(id) {
     return ""
 }
 
+# [kind, hash] of the signature method (an "algorithm identifier") in
+# element t, both "" for one that is not accepted.
+proc method_at(b, t) {
+    alloc parts := elements(b, t[1], t[2])
+    alloc method := sig_method(oid(b, parts[0][1], parts[0][2]))
+    if method == false {
+        return ["", ""]
+    }
+    if method[0] == "pss" and length(parts) > 1 {
+        # the hash is the first of the parameters: [0] { algorithm }
+        alloc ps := elements(b, parts[1][1], parts[1][2])
+        if length(ps) > 0 and ps[0][0] == 0xA0 {
+            alloc ha := elements(b, ps[0][1], ps[0][2])
+            alloc hid := elements(b, ha[0][1], ha[0][2])
+            method[1] := hash_name(oid(b, hid[0][1], hid[0][2]))
+        }
+    }
+    return method
+}
+
 # The most readable part of a name: its common name, or failing that
 # its organisation.
 proc name_text(b, from, to) {
@@ -266,6 +286,46 @@ proc name_limits(der, from, to) {
     return out
 }
 
+# The http: addresses in the names (of a list of revoked certificates)
+# between `from` and `to`.
+proc web_names(der, from, to) {
+    alloc out := []
+    for nm in elements(der, from, to) {
+        if nm[0] == 0x86 {
+            alloc text := bytes_to_string(der[nm[1]:nm[2]])
+            if u.starts_with(u.lower(text), "http://") {
+                append(out, text)
+            }
+        }
+    }
+    return out
+}
+
+# Where the lists are that a certificate would stand on once it was
+# revoked: [addresses, whether that is all it says]. Left out are lists
+# kept by somebody else than its issuer, and lists for only some of the
+# reasons there may be; no public authority has such.
+proc list_addresses(der, from, to) {
+    alloc out := []
+    alloc all := true
+    alloc points := tlv(der, from, to)
+    for point in elements(der, points[1], points[2]) {
+        alloc parts := elements(der, point[1], point[2])
+        alloc names := []
+        if length(parts) == 1 and parts[0][0] == 0xA0 {
+            alloc name := tlv(der, parts[0][1], parts[0][2])
+            if name[0] == 0xA0 {
+                names := web_names(der, name[1], name[2])
+            }
+        }
+        for name in names {
+            append(out, name)
+        }
+        all := all and length(names) > 0
+    }
+    return [out, all]
+}
+
 # Extensions about the policies a certificate was issued under. This
 # browser asks for none, so there is nothing in them to check.
 alloc POLICIES := ["2.5.29.32", "2.5.29.33", "2.5.29.36", "2.5.29.54"]
@@ -286,23 +346,11 @@ proc parse_inner(der) {
         sig_kind: "", sig_hash: "", issuer: false, subject: false, issuer_text: "", subject_text: "",
         not_before: 0, not_after: 0, key_alg: "", curve: "", key: false, rsa_n: false, rsa_e: false,
         old: false, basic: false, ca: false, path_len: -1, names: [], ips: [], dirs: [], others: [], usage: -1, eku: false,
-        limits: false, unknown: false
+        limits: false, unknown: false, serial: false, lists: [], must_staple: false
     }
-    alloc salg := elements(der, parts[1][1], parts[1][2])
-    alloc method := sig_method(oid(der, salg[0][1], salg[0][2]))
-    if method != false {
-        c.sig_kind := method[0]
-        c.sig_hash := method[1]
-        if method[0] == "pss" and length(salg) > 1 {
-            # the hash is the first of the parameters: [0] { algorithm }
-            alloc ps := elements(der, salg[1][1], salg[1][2])
-            if length(ps) > 0 and ps[0][0] == 0xA0 {
-                alloc ha := elements(der, ps[0][1], ps[0][2])
-                alloc hid := elements(der, ha[0][1], ha[0][2])
-                c.sig_hash := hash_name(oid(der, hid[0][1], hid[0][2]))
-            }
-        }
-    }
+    alloc method := method_at(der, parts[1])
+    c.sig_kind := method[0]
+    c.sig_hash := method[1]
     alloc f := elements(der, tbs[1], tbs[2])
     alloc i := 0
     # versions 1 and 2 are from before there were extensions
@@ -316,6 +364,7 @@ proc parse_inner(der) {
     if der[f[i + 1][3]:f[i + 1][2]] != der[parts[1][3]:parts[1][2]] {
         raise("the part that is signed names another method")
     }
+    c.serial := der[f[i][1]:f[i][2]]
     alloc issuer := f[i + 2]
     alloc dates := elements(der, f[i + 3][1], f[i + 3][2])
     alloc subject := f[i + 4]
@@ -364,6 +413,7 @@ proc parse_inner(der) {
                 }
                 seen[id] := true
                 alloc v := e[length(e) - 1]
+                alloc critical := length(e) > 2 and der[e[1][1]] != 0
                 if id == "2.5.29.19" {
                     c.basic := true
                     alloc bc := tlv(der, v[1], v[2])
@@ -402,7 +452,24 @@ proc parse_inner(der) {
                     c.eku := ids
                 } elif id == "2.5.29.30" {
                     c.limits := name_limits(der, v[1], v[2])
-                } elif length(e) > 2 and der[e[1][1]] != 0 and not (id in POLICIES) {
+                } elif id == "2.5.29.31" {
+                    alloc lists := list_addresses(der, v[1], v[2])
+                    c.lists := lists[0]
+                    if critical and not lists[1] {
+                        c.unknown := true
+                    }
+                } elif id == "1.3.6.1.5.5.7.1.24" {
+                    # what a server with this certificate has to do in TLS:
+                    # 5 is to send along proof that it was not revoked
+                    alloc features := tlv(der, v[1], v[2])
+                    for feature in elements(der, features[1], features[2]) {
+                        if digits_be(der, feature[1], feature[2]) == 5 {
+                            c.must_staple := true
+                        } elif critical {
+                            c.unknown := true
+                        }
+                    }
+                } elif critical and not (id in POLICIES) {
                     # marked critical: who does not know it must refuse the
                     # certificate
                     c.unknown := true
@@ -953,8 +1020,26 @@ proc signer_problem(c, path, on_list, now) {
 
 alloc why := ""
 
-# When the first certificate of the chain climb() found runs out.
+# When the first certificate of the chain climb() found runs out, and
+# that chain: the server's own certificate first, the authority last.
 alloc good_until := 0
+alloc good_chain := []
+
+# Certificates of issuers that turned out to be revoked (revoked.omg), by
+# their hash, each with what to tell the user. Another way up, past
+# another certificate for the same issuer, may still be good.
+alloc refused := {}
+
+proc refuse(c, reason) {
+    refused["" + sha.sha256(c.der)] := reason
+    good := {}
+    return true
+}
+
+proc refuse_none() {
+    refused := {}
+    return true
+}
 
 # How many more signatures climb() may check. Certificates that all
 # have one name and one key can each stand above any other, so that
@@ -989,6 +1074,7 @@ proc climb(path, certs, used, now) {
                 alloc problem := signer_problem(a, path, true, now)
                 if problem == "" {
                     good_until := a.not_after
+                    good_chain := path + [a]
                     return true
                 }
                 why := problem
@@ -1005,6 +1091,12 @@ proc climb(path, certs, used, now) {
             alloc trouble := "a signature in its chain of certificates is wrong"
             if signed_within_reason(c, up) {
                 trouble := signer_problem(up, path, false, now)
+                if trouble == "" and length(refused) > 0 {
+                    alloc hash := "" + sha.sha256(up.der)
+                    if has_key(refused, hash) {
+                        trouble := refused[hash]
+                    }
+                }
             }
             if trouble != "" {
                 why := trouble
@@ -1024,14 +1116,16 @@ proc climb(path, certs, used, now) {
     return false
 }
 
-# Chains that were found good, and until when they are, so that a
+# Chains that were found good, each [until when, the chain], so that a
 # second connection to the same server need not do the sums again.
 alloc good := {}
 
 # Is the chain of certificates `ders` (the server's own first) good
 # for `host` at time `now` (seconds since 1970)? Returns [problem,
-# certificate]: problem is "" when all is well, and the certificate
-# is the server's own, parsed (false if it cannot be read).
+# certificate, chain]: problem is "" when all is well, and the
+# certificate is the server's own, parsed (false if it cannot be read).
+# chain is there when all is well: the parsed certificates from the
+# server's own up to the trusted authority.
 proc check(ders, host, now) {
     if length(ders) == 0 {
         return ["the server sent no certificate", false]
@@ -1071,8 +1165,8 @@ proc check(ders, host, now) {
         all += sha.sha256(d)
     }
     alloc memo := "" + sha.sha256(all)
-    if has_key(good, memo) and now <= good[memo] {
-        return ["", leaf]
+    if has_key(good, memo) and now <= good[memo][0] {
+        return ["", leaf, good[memo][1]]
     }
     load_anchors()
     alloc certs := [leaf]
@@ -1094,6 +1188,7 @@ proc check(ders, host, now) {
             if a.der == leaf.der {
                 trusted := true
                 good_until := leaf.not_after
+                good_chain := [leaf]
             }
         }
     }
@@ -1109,6 +1204,6 @@ proc check(ders, host, now) {
         }
         return [why, leaf]
     }
-    good[memo] := good_until
-    return ["", leaf]
+    good[memo] := [good_until, good_chain]
+    return ["", leaf, good_chain]
 }

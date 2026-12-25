@@ -1,0 +1,669 @@
+;;;omg
+
+# tools/browser/revoked.omg
+#
+# Whether an authority has taken a certificate back before it ran out,
+# because its key was stolen, say. There are two ways to find out, and
+# in both the authority signs what it says, so that it does not matter
+# who hands it over:
+#
+#   answers   (OCSP, RFC 6960) about one certificate, good for some days.
+#             A server can fetch the one about itself and send it along
+#             in the handshake: "stapling". A certificate may even demand
+#             that ("must staple").
+#   lists     (CRLs, RFC 5280) of all the certificates taken back, by
+#             serial number. A certificate says where its list is, and
+#             the browser fetches it over plain HTTP.
+#
+# The browser never asks an authority for an answer itself: that would
+# tell the authority who visits which site. A list tells it next to
+# nothing, being about thousands of certificates.
+#
+# A certificate found revoked is refused. When there is no way to find
+# out, the page is shown: a list that cannot be fetched is far more often
+# a broken line than an attack (docs/adr/0014-revoked-certificates.md).
+
+import "util.omg" as u
+import "sha.omg" as sha
+import "x509.omg" as x509
+
+# Clocks differ a little: an answer or a list may be from this many
+# seconds in the future.
+alloc CLOCK_ERROR := 300
+
+proc broken() {
+    raise("broken DER")
+}
+
+# The one element that all of b is.
+proc only_element(b, tag) {
+    alloc t := x509.tlv(b, 0, length(b))
+    if t == false or t[0] != tag or t[2] != length(b) {
+        broken()
+    }
+    return t
+}
+
+# The elements inside element t. Nothing here has many, but for the entries
+# of a list, which entry_at() reads. The limit keeps those who send eight
+# megabytes of tiny elements from filling the memory with their places.
+alloc MOST_INSIDE := 100
+
+proc inside(b, t) {
+    alloc out := []
+    alloc p := t[1]
+    loop p < t[2] {
+        alloc e := x509.tlv(b, p, t[2])
+        if e == false or length(out) == MOST_INSIDE {
+            broken()
+        }
+        append(out, e)
+        p := e[2]
+    }
+    return out
+}
+
+# The one element inside element t.
+proc within(b, t) {
+    alloc parts := inside(b, t)
+    if length(parts) != 1 {
+        broken()
+    }
+    return parts[0]
+}
+
+# An element's bytes without tag and length.
+proc content(b, t) {
+    return b[t[1]:t[2]]
+}
+
+# The bytes of a signature (a "bit string" of whole bytes).
+proc signature_at(b, t) {
+    if t[0] != 0x03 or t[2] <= t[1] or b[t[1]] != 0 {
+        broken()
+    }
+    return b[t[1] + 1:t[2]]
+}
+
+# [kind, hash] of the signature method in element t, as x509.method_at.
+proc method_of(b, t) {
+    if t[2] - t[1] > 200 {
+        broken()
+    }
+    return x509.method_at(b, t)
+}
+
+proc time_at(b, t) {
+    # in UTC, to the second, as DER has it: "261105120000Z"
+    alloc size := 13
+    if t[0] == 0x18 {
+        size := 15
+    } elif t[0] != 0x17 {
+        broken()
+    }
+    if t[2] - t[1] != size or b[t[2] - 1] != 90 {
+        broken()
+    }
+    return x509.time_of(b, t)
+}
+
+# An extension: [identifier, critical, its value's element].
+proc extension_at(b, t) {
+    alloc parts := inside(b, t)
+    alloc n := length(parts)
+    if n < 2 or n > 3 or parts[n - 1][0] != 0x04 {
+        broken()
+    }
+    return [x509.oid(b, parts[0][1], parts[0][2]), n == 3 and b[parts[1][1]] != 0, parts[n - 1]]
+}
+
+# --- answers (OCSP) -------------------------------------------------------------------
+
+# Who may sign an answer: the authority `by` itself, and whom it gave a
+# certificate for just this work, which then lies beside the answer. What
+# lies there is the server's choice, so not many are looked at.
+proc signers(b, certs, by, now) {
+    alloc out := [by]
+    if length(certs) > 4 {
+        certs := certs[:4]
+    }
+    for t in certs {
+        alloc c := x509.parse(b[t[3]:t[2]])
+        if c != false and c.issuer == by.subject and c.eku != false and "1.3.6.1.5.5.7.3.9" in c.eku {
+            alloc current := c.not_before <= now + CLOCK_ERROR and now <= c.not_after
+            if current and not c.unknown and (c.usage < 0 or (c.usage & 0x80) != 0) and x509.signed_by(c, by) {
+                append(out, c)
+            }
+        }
+    }
+    return out
+}
+
+# Whether an answer's name for a certificate means certificate c, which
+# `by` issued.
+proc means(b, id, c, by) {
+    alloc parts := inside(b, id)
+    if length(parts) != 4 or content(b, parts[3]) != c.serial {
+        return false
+    }
+    alloc alg := inside(b, parts[0])
+    alloc kind := x509.oid(b, alg[0][1], alg[0][2])
+    alloc issuer := content(b, parts[1])
+    alloc key := content(b, parts[2])
+    if kind == "1.3.14.3.2.26" {
+        return issuer == sha.sha1(c.issuer) and key == sha.sha1(by.key)
+    }
+    alloc name := x509.hash_name(kind)
+    return name != "" and issuer == sha.hash(name, c.issuer) and key == sha.hash(name, by.key)
+}
+
+alloc NOTHING_SAID := ["", 0, 0]
+
+proc read_answer(b, c, by, now) {
+    alloc top := inside(b, only_element(b, 0x30))
+    # 0 is "successful"; the others are excuses, and carry no signature
+    if content(b, top[0]) != to_bytes([0]) or length(top) != 2 {
+        return NOTHING_SAID
+    }
+    alloc wrapped := inside(b, within(b, top[1]))
+    if length(wrapped) != 2 or x509.oid(b, wrapped[0][1], wrapped[0][2]) != "1.3.6.1.5.5.7.48.1.1" {
+        return NOTHING_SAID
+    }
+    # from here on it is the "basic" answer inside
+    b := content(b, wrapped[1])
+    alloc parts := inside(b, only_element(b, 0x30))
+    alloc certs := []
+    if length(parts) == 4 and parts[3][0] == 0xA0 {
+        certs := inside(b, within(b, parts[3]))
+    } elif length(parts) != 3 {
+        broken()
+    }
+    alloc f := inside(b, parts[0])
+    alloc i := 0
+    # maybe a version, then who answers, and when. The signature will tell
+    # whether it is one of those who may; the name adds nothing to that
+    if f[0][0] == 0xA0 {
+        i := 1
+    }
+    i += 2
+    if length(f) > i + 1 {
+        for e in inside(b, within(b, f[i + 1])) {
+            if extension_at(b, e)[1] {
+                return NOTHING_SAID
+            }
+        }
+    }
+    for one in inside(b, f[i]) {
+        alloc s := inside(b, one)
+        if not means(b, s[0], c, by) {
+            continue
+        }
+        alloc from := time_at(b, s[2])
+        alloc until := 0
+        alloc k := 3
+        loop k < length(s) {
+            if s[k][0] == 0xA0 {
+                until := time_at(b, within(b, s[k]))
+            } else {
+                for e in inside(b, within(b, s[k])) {
+                    if extension_at(b, e)[1] {
+                        return NOTHING_SAID
+                    }
+                }
+            }
+            k += 1
+        }
+        if from > now + CLOCK_ERROR or until < now {
+            return NOTHING_SAID
+        }
+        # is it the authority who says so?
+        alloc method := method_of(b, parts[1])
+        alloc signed := b[parts[0][3]:parts[0][2]]
+        alloc believed := false
+        for who in signers(b, certs, by, now) {
+            if not believed and x509.verify(who, method[0], method[1], signed, signature_at(b, parts[2])) {
+                believed := true
+            }
+        }
+        if not believed {
+            return NOTHING_SAID
+        }
+        if s[1][0] == 0x80 {
+            return ["good", 0, from]
+        }
+        if s[1][0] == 0xA1 {
+            alloc when := false
+            try {
+                when := time_at(b, inside(b, s[1])[0])
+            } except { }
+            return ["revoked", when, from]
+        }
+        # "unknown": the authority has never heard of it
+        return NOTHING_SAID
+    }
+    return NOTHING_SAID
+}
+
+# What the answer b, in DER, says about certificate c, which `by`
+# issued: [word, when, from]. The word is "good", "revoked" (then `when`
+# says since when, or is false when that cannot be read), or "" when the answer is of no use: damaged, signed by
+# somebody else, out of date, or about something else. `from` is when the
+# authority said so. Times are in seconds since 1970.
+proc answer(b, c, by, now) {
+    alloc said := NOTHING_SAID
+    try {
+        said := read_answer(b, c, by, now)
+    } except e {
+        return NOTHING_SAID
+    }
+    return said
+}
+
+# What the server sent along (an answer, or false) about the first
+# certificate of `chain`, which is checked already: [problem, proof].
+# problem is "" when there is nothing against it. proof is the time from
+# which the authority's word is that it is good, or none.
+proc stapled(chain, sent, now) {
+    alloc c := chain[0]
+    alloc said := NOTHING_SAID
+    if sent != false and length(chain) > 1 {
+        said := answer(sent, c, chain[1], now)
+    }
+    if said[0] == "revoked" {
+        return [problem(c, said[1]), none]
+    }
+    if said[0] != "good" and c.must_staple {
+        return ["its certificate promises proof that it was not revoked, and the server sent none", none]
+    }
+    return ["", said[0] == "good" ? said[2] : none]
+}
+
+# --- lists (CRLs) ---------------------------------------------------------------------
+
+# The entry of a list that starts at byte `from`: [start of its serial
+# number, end, its date's element, its extensions' element or false, where
+# the next entry starts].
+proc entry_at(b, from, to) {
+    alloc t := x509.tlv(b, from, to)
+    if t == false or t[0] != 0x30 {
+        broken()
+    }
+    alloc serial := x509.tlv(b, t[1], t[2])
+    if serial == false or serial[0] != 0x02 {
+        broken()
+    }
+    alloc date := x509.tlv(b, serial[2], t[2])
+    if date == false {
+        broken()
+    }
+    alloc more := false
+    if date[2] < t[2] {
+        more := x509.tlv(b, date[2], t[2])
+        if more == false or more[0] != 0x30 or more[2] != t[2] {
+            broken()
+        }
+    }
+    return [serial[1], serial[2], date, more, t[2]]
+}
+
+proc read_list_inner(b) {
+    alloc parts := inside(b, only_element(b, 0x30))
+    if length(parts) != 3 {
+        broken()
+    }
+    alloc method := method_of(b, parts[1])
+    alloc l := {
+        b: b, issuer: false, from: 0, until: 0, kind: method[0], hash: method[1],
+        signed: parts[0], sig: signature_at(b, parts[2]), signer: false,
+        first: 0, end: 0, extensions: false, count: -1, names: false, users: false, cas: false
+    }
+    alloc f := inside(b, parts[0])
+    alloc i := 0
+    if f[0][0] == 0x02 {
+        i := 1
+    }
+    if b[f[i][3]:f[i][2]] != b[parts[1][3]:parts[1][2]] {
+        # signed in another way than it says inside
+        broken()
+    }
+    l.issuer := b[f[i + 1][3]:f[i + 1][2]]
+    l.from := time_at(b, f[i + 2])
+    # every public authority says when the next list comes; one that does
+    # not is of no use here (until stays 0)
+    i += 3
+    if i < length(f) and (f[i][0] == 0x17 or f[i][0] == 0x18) {
+        l.until := time_at(b, f[i])
+        i += 1
+    }
+    if i < length(f) and f[i][0] == 0x30 {
+        l.first := f[i][1]
+        l.end := f[i][2]
+        i += 1
+    }
+    if i < length(f) and f[i][0] == 0xA0 {
+        l.extensions := f[i]
+        i += 1
+    }
+    if i != length(f) {
+        broken()
+    }
+    return l
+}
+
+# Which certificates list l is about, from its extension "issuing
+# distribution point" in element v.
+proc read_scope(l, v) {
+    alloc b := l.b
+    for part in inside(b, within(b, v)) {
+        alloc tag := part[0]
+        if tag == 0xA0 {
+            alloc name := within(b, part)
+            l.names := []
+            if name[0] == 0xA0 {
+                l.names := x509.web_names(b, name[1], name[2])
+            }
+        } elif tag == 0x81 {
+            l.users := b[part[1]] != 0
+        } elif tag == 0x82 {
+            l.cas := b[part[1]] != 0
+        } elif tag == 0x83 or b[part[1]] != 0 {
+            # lists for only some of the reasons to revoke, lists that also
+            # speak for other authorities, or about another kind of
+            # certificate
+            unknown_condition()
+        }
+    }
+    return true
+}
+
+proc unknown_condition() {
+    raise("a condition nobody here knows")
+}
+
+# Read the rest of list l, once it is known who wrote it: what it is about,
+# and whether all its entries can be read.
+proc look_through(l) {
+    alloc b := l.b
+    if l.extensions != false {
+        for t in inside(b, within(b, l.extensions)) {
+            alloc e := extension_at(b, t)
+            if e[0] == "2.5.29.28" {
+                read_scope(l, e[2])
+            } elif e[1] {
+                # among others: "only what changed since the last list"
+                unknown_condition()
+            }
+        }
+    }
+    alloc count := 0
+    alloc p := l.first
+    loop p < l.end {
+        alloc one := entry_at(b, p, l.end)
+        if one[3] != false {
+            for t in inside(b, one[3]) {
+                if extension_at(b, t)[1] {
+                    unknown_condition()
+                }
+            }
+        }
+        count += 1
+        p := one[4]
+    }
+    l.count := count
+    return true
+}
+
+# A list in DER, or false when the bytes are none. It is not believed yet,
+# and only its outside has been read: see speaks_for().
+proc read_list(b) {
+    alloc l := false
+    try {
+        l := read_list_inner(b)
+    } except e {
+        return false
+    }
+    return l
+}
+
+# Whether list l is signed by `by`.
+proc written_by(l, by) {
+    if l.signer == by.key {
+        return true
+    }
+    if by.usage >= 0 and (by.usage & 2) == 0 {
+        return false
+    }
+    if not x509.verify(by, l.kind, l.hash, l.b[l.signed[3]:l.signed[2]], l.sig) {
+        return false
+    }
+    try {
+        look_through(l)
+    } except e {
+        return false
+    }
+    l.signer := by.key
+    return true
+}
+
+# Whether list l is about certificate c, which `by` issued, is signed by
+# `by`, and is still good at time `now`.
+proc speaks_for(l, c, by, now) {
+    if l.issuer != c.issuer or l.from > now + CLOCK_ERROR or l.until < now or not written_by(l, by) {
+        return false
+    }
+    if (l.users and c.ca) or (l.cas and not c.ca) {
+        return false
+    }
+    if l.names != false {
+        # authorities cut their lists into many: is this c's piece?
+        for name in l.names {
+            if name in c.lists {
+                return true
+            }
+        }
+        return false
+    }
+    return true
+}
+
+# Since when certificate serial number `serial` is on list l, none when it
+# is not on it, or false when it is and the date cannot be read.
+proc on_list(l, serial) {
+    alloc b := l.b
+    alloc n := length(serial)
+    alloc p := l.first
+    loop p < l.end {
+        alloc one := entry_at(b, p, l.end)
+        if one[1] - one[0] == n and b[one[0]:one[1]] == serial {
+            alloc when := false
+            try {
+                when := time_at(b, one[2])
+            } except { }
+            return when
+        }
+        p := one[4]
+    }
+    return none
+}
+
+# --- lists that were fetched ----------------------------------------------------------
+
+# Address of a list -> [the list, when to fetch it again]. An authority
+# has 24 hours to put a certificate on its list, so one that is a day old
+# is worth fetching anew however long it says it is good.
+alloc kept := {}
+alloc kept_bytes := 0
+alloc KEEP := 86_400
+alloc MOST_KEPT := 32_000_000
+
+# Address -> when to try again, for lists that could not be had.
+alloc missing := {}
+alloc TRY_AGAIN := 600
+
+# The longest list that is read. The longest seen in 2026 on some 300
+# addresses was 1.5 MB, most have about 150 KB.
+alloc MOST_BYTES := 8_000_000
+
+# How long a page may be held up for the lists, in milliseconds. Each
+# certificate of a chain has its share of that.
+alloc PATIENCE := 5000
+
+# How the last connection's certificates were checked, in words.
+alloc last := ""
+
+proc info() {
+    return last
+}
+
+proc forget() {
+    kept := {}
+    kept_bytes := 0
+    missing := {}
+    return x509.refuse_none()
+}
+
+proc keep(address, l, now) {
+    if has_key(kept, address) {
+        kept_bytes -= length(kept[address][0].b)
+    }
+    if kept_bytes + length(l.b) > MOST_KEPT {
+        kept := {}
+        kept_bytes := 0
+    }
+    kept[address] := [l, now + KEEP]
+    kept_bytes += length(l.b)
+    return true
+}
+
+# The list at `address` when it speaks for c, or false. A list from before
+# yesterday (see is_old) is given when there is no newer one to be had.
+# `fetch` is asked for what is not there yet: fetch(address, milliseconds,
+# most bytes) gives bytes, false when there is nothing to be had, or none
+# when the user has stopped it. Without a `fetch` only kept lists are looked
+# at.
+proc list_for(address, c, by, now, fetch, deadline) {
+    alloc have := false
+    if has_key(kept, address) and speaks_for(kept[address][0], c, by, now) {
+        have := kept[address][0]
+        if now < kept[address][1] {
+            return have
+        }
+    }
+    if fetch == none or (has_key(missing, address) and now < missing[address]) {
+        return have
+    }
+    alloc left := deadline - time_ms()
+    if left < 500 {
+        # too little for a fair try, so nothing can be concluded from it
+        return have
+    }
+    alloc bytes := fetch(address, left, MOST_BYTES)
+    if bytes == none {
+        return have
+    }
+    alloc l := false
+    if bytes != false {
+        l := read_list(bytes)
+    }
+    if l == false or not speaks_for(l, c, by, now) {
+        missing[address] := now + TRY_AGAIN
+        return have
+    }
+    # An older list than the one from yesterday is not the authority's
+    # doing: somebody on the way would like us to forget something.
+    if have != false and l.from < have.from {
+        missing[address] := now + TRY_AGAIN
+        return have
+    }
+    keep(address, l, now)
+    return l
+}
+
+# Whether the kept list from `address` is due to be fetched again.
+proc is_old(address, now) {
+    return now >= kept[address][1]
+}
+
+# How a certificate is called when it is said to be revoked.
+proc text_of(c) {
+    if c.subject_text == "" and length(c.names) > 0 {
+        return c.names[0]
+    }
+    return c.subject_text
+}
+
+# What to tell the user about certificate c, revoked at `when` (false when
+# that is not known).
+proc problem(c, when) {
+    alloc text := f"its certificate ({text_of(c)}) was revoked by {c.issuer_text}"
+    if type_of(when) == type_of(false) {
+        return text
+    }
+    return f"{text} on {x509.day_text(when)}"
+}
+
+# Look for the certificates of `chain` (the server's own first, the
+# trusted authority last) on the lists that they name. [-1, ""] when none
+# is found there, otherwise which one it is and what to tell the user.
+#
+# `proof` is what stapled() gave for the first one. The authority's word
+# from today saves fetching its list. An older one does not: the thief of a
+# key can go on sending the last good answer until it runs out. A list that
+# is here already is asked in any case.
+proc on_lists(chain, proof, now, fetch) {
+    alloc end := time_ms() + PATIENCE
+    alloc how := []
+    alloc i := 0
+    loop i + 1 < length(chain) {
+        alloc c := chain[i]
+        alloc word := "not known"
+        alloc ask := fetch
+        if i == 0 and proof != none {
+            word := "good by the answer the server sent"
+            if proof > now - KEEP {
+                ask := none
+            }
+        }
+        alloc share := (end - time_ms()) // (length(chain) - 1 - i)
+        alloc deadline := time_ms() + share
+        for address in c.lists {
+            alloc l := list_for(address, c, chain[i + 1], now, ask, deadline)
+            if l != false {
+                alloc when := on_list(l, c.serial)
+                if when != none {
+                    return [i, problem(c, when)]
+                }
+                word := f"not on the list of {l.count}"
+                if not is_old(address, now) {
+                    break
+                }
+            }
+        }
+        append(how, f"{text_of(c)}: {word}")
+        i += 1
+    }
+    last := list_join(how, "; ")
+    return [-1, ""]
+}
+
+# The same for the certificates `ders` that a server for `host` sent, with
+# the good chain that x509.check() found among them. An issuer often has
+# certificates from two authorities: when the one in the chain is revoked,
+# there may be another way up. "" when all is well.
+proc look_up(ders, host, chain, proof, now, fetch) {
+    alloc tries := 0
+    loop tries < 4 {
+        alloc found := on_lists(chain, proof, now, fetch)
+        if found[0] <= 0 {
+            return found[1]
+        }
+        x509.refuse(chain[found[0]], found[1])
+        alloc again := x509.check(ders, host, now)
+        if again[0] != "" {
+            return found[1]
+        }
+        chain := again[2]
+        tries += 1
+    }
+    return "too many of the certificates above its own were revoked"
+}
