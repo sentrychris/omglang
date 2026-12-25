@@ -1,16 +1,19 @@
 /*
- * omg_bare_hal.h: screen, buttons and sound straight from a Linux kernel
+ * omg_bare_hal.h: screen, buttons and sound straight from a kernel
  *
- * The first card for the RG35XXSP has a kernel and one program on it, and
+ * The cards for the RG35XXSP have a kernel and one program on them, and
  * nothing else: no X, no SDL, no shell. This file gives that program the
  * window and sound builtins of OMG, and lets it be process 1.
  *
- *   gcc -O3 -static -DOMG_SDL2_HAL='"omg_bare_hal.h"' -Itools/rg35xxsp ...
+ *   clang -O3 -static -DOMG_SDL2_HAL='"omg_bare_hal.h"' -Itools/rg35xxsp ...
  *
- * Screen: DRM with buffers in plain memory. A second thread scales each
- * picture and shows it, so that the emulator has a processor for itself.
- * Buttons: every /dev/input/event*. Sound: the ALSA kernel interface.
- * Process 1: see omg_first_program() at the end.
+ * With -DOMG_BARE_OS it is for OMG OS's own kernel (omg_bare_os.h), else for
+ * Linux (omg_bare_linux.h). Those two files have what differs: the screen,
+ * the sound, the light and how the card is found.
+ *
+ * A second thread scales each picture and shows it, so that the emulator has
+ * a processor for itself. Buttons: every /dev/input/event*. Process 1: see
+ * omg_first_program() in omg_bare_first.h.
  */
 #ifndef OMG_BARE_HAL_H
 #define OMG_BARE_HAL_H
@@ -24,7 +27,6 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
-#include <sys/klog.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -33,9 +35,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/input.h>
-#include <drm/drm.h>
-#include <drm/drm_mode.h>
-#include <sound/asound.h>
 #include "font5x7.h"
 
 #define BARE_CARD "/mnt/mmc"
@@ -61,6 +60,7 @@ static int64_t bare_us(void) {
 
 #define BARE_BUFFERS 3
 
+/* A picture that can be drawn into. */
 typedef struct {
     uint32_t handle, fb, pitch;
     uint64_t size;
@@ -68,13 +68,8 @@ typedef struct {
 } BareBuffer;
 
 static struct {
-    int open;
-    int fd;                 /* -1: no screen, pictures go nowhere (tests) */
-    uint32_t connector, crtc;
-    struct drm_mode_modeinfo mode;
-    int w, h;
+    int open, fd, w, h;
     BareBuffer buf[BARE_BUFFERS];
-    int shown, next;        /* buffer on the screen, buffer asked for (-1: none) */
 
     /* From the program to the thread that shows pictures. */
     pthread_t thread;
@@ -87,118 +82,22 @@ static struct {
 
     /* What it cost, for the log. */
     int64_t shown_count, dropped, scale_us, scale_max;
-} bare = { .fd = -1, .shown = -1, .next = -1,
-           .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
+} bare = { .fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
 
-static int bare_ioctl(int fd, unsigned long what, void *arg) {
-    int r;
-    do r = ioctl(fd, what, arg); while (r < 0 && (errno == EINTR || errno == EAGAIN));
-    return r;
-}
-
-/* The first connected screen of a card, its best mode and something to
- * drive it. The panel comes before HDMI, because its connector does. */
-static int bare_find_screen(int fd) {
-    uint32_t cons[16], crtcs[16], encs[16];
-    struct drm_mode_card_res res = {0};
-    res.connector_id_ptr = (uintptr_t)cons;
-    res.crtc_id_ptr = (uintptr_t)crtcs;
-    res.encoder_id_ptr = (uintptr_t)encs;
-    res.count_connectors = res.count_crtcs = res.count_encoders = 16;
-    if (bare_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) return 0;
-    if (res.count_connectors > 16) res.count_connectors = 16;
-    if (res.count_crtcs > 16) res.count_crtcs = 16;
-    for (uint32_t i = 0; i < res.count_connectors; i++) {
-        static struct drm_mode_modeinfo modes[64];
-        uint32_t props[64], cenc[16];
-        uint64_t vals[64];
-        struct drm_mode_get_connector con = {0};
-        con.connector_id = cons[i];
-        if (bare_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &con) < 0) continue;
-        bare_say("connector %u type %u connection %u modes %u",
-                 con.connector_id, con.connector_type, con.connection, con.count_modes);
-        if (con.connection != 1 || con.count_modes == 0) continue;
-        if (con.count_modes > 64) con.count_modes = 64;
-        if (con.count_props > 64) con.count_props = 64;
-        if (con.count_encoders > 16) con.count_encoders = 16;
-        con.modes_ptr = (uintptr_t)modes;
-        con.props_ptr = (uintptr_t)props;
-        con.prop_values_ptr = (uintptr_t)vals;
-        con.encoders_ptr = (uintptr_t)cenc;
-        if (bare_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &con) < 0) continue;
-        int best = 0;
-        for (uint32_t m = 0; m < con.count_modes && m < 64; m++) {
-            bare_say("  mode %ux%u@%u clock %u total %ux%u type 0x%x", modes[m].hdisplay,
-                     modes[m].vdisplay, modes[m].vrefresh, modes[m].clock,
-                     modes[m].htotal, modes[m].vtotal, modes[m].type);
-            /* 60 a second: what the games were made for. */
-            if (modes[m].hdisplay == modes[best].hdisplay && modes[m].vdisplay == modes[best].vdisplay
-                && abs((int)modes[m].vrefresh - 60) < abs((int)modes[best].vrefresh - 60)) best = (int)m;
-        }
-        for (uint32_t e = 0; e < con.count_encoders; e++) {
-            struct drm_mode_get_encoder enc = { .encoder_id = cenc[e] };
-            if (bare_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) < 0) continue;
-            for (uint32_t c = 0; c < res.count_crtcs; c++) {
-                if (!(enc.possible_crtcs & (1u << c))) continue;
-                bare.connector = con.connector_id;
-                bare.crtc = crtcs[c];
-                bare.mode = modes[best];
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-static int bare_make_buffer(BareBuffer *b) {
-    struct drm_mode_create_dumb mk = { .width = (uint32_t)bare.w, .height = (uint32_t)bare.h, .bpp = 32 };
-    if (bare_ioctl(bare.fd, DRM_IOCTL_MODE_CREATE_DUMB, &mk) < 0) return 0;
-    b->handle = mk.handle;
-    b->pitch = mk.pitch;
-    b->size = mk.size;
-    struct drm_mode_fb_cmd fb = { .width = mk.width, .height = mk.height, .pitch = mk.pitch,
-                                  .bpp = 32, .depth = 24, .handle = mk.handle };
-    if (bare_ioctl(bare.fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) return 0;
-    b->fb = fb.fb_id;
-    struct drm_mode_map_dumb map = { .handle = mk.handle };
-    if (bare_ioctl(bare.fd, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0) return 0;
-    void *p = mmap(NULL, mk.size, PROT_READ | PROT_WRITE, MAP_SHARED, bare.fd, (off_t)map.offset);
-    if (p == MAP_FAILED) return 0;
-    b->mem = (uint8_t *)p;
-    memset(p, 0, mk.size);
-    return 1;
-}
-
-/* Screens that are not read from memory all the time, as an emulator's, are
- * told that a buffer has changed. The handheld's does not need it. */
-static void bare_changed(BareBuffer *b) {
-    struct drm_mode_fb_dirty_cmd d = { .fb_id = b->fb };
-    ioctl(bare.fd, DRM_IOCTL_MODE_DIRTYFB, &d);
-}
-
-/* A flip that was asked for is done when its event arrives. */
-static void bare_wait_flip(int ms) {
-    while (bare.next >= 0) {
-        struct pollfd p = { .fd = bare.fd, .events = POLLIN };
-        if (poll(&p, 1, ms) <= 0) {
-            /* No sign of life from the screen: go on without it. */
-            bare.shown = bare.next;
-            bare.next = -1;
-            return;
-        }
-        char ev[256];
-        ssize_t n = read(bare.fd, ev, sizeof ev);
-        for (ssize_t at = 0; at + (ssize_t)sizeof(struct drm_event) <= n;) {
-            struct drm_event *e = (struct drm_event *)(ev + at);
-            if (e->type == DRM_EVENT_FLIP_COMPLETE) {
-                bare.shown = bare.next;
-                bare.next = -1;
-            }
-            if (e->length == 0) break;
-            at += e->length;
-        }
-    }
-}
+/* What the two kernels do in their own way. */
+static int bare_open_screen(void);              /* sets bare.w and bare.h */
+static BareBuffer *bare_next_buffer(void);      /* waits until one is free */
+static void bare_show_buffer(BareBuffer *b);
+static void bare_close_screen(void);
+static void bare_brightness(int percent);
+static void bare_light(int on);
+static void bare_open_mixer(void);
+static void bare_set_volume(int step);          /* 0 to 10 */
+static int bare_open_pcm(int rate, int channels);
+static int bare_write_pcm(const int16_t *pcm, int frames);  /* how many; -1: it ran dry */
+static int64_t bare_queued(void);               /* frames not heard yet */
+static void bare_stop_pcm(void);                /* forget what waits */
+static void bare_start_pcm(void);
 
 /* Each pixel of the screen covers a piece of the picture. Where that piece
  * lies on two pixels, it is mixed from both by how much it has of each.
@@ -238,7 +137,6 @@ static void bare_line(uint32_t *out, const uint32_t *in, const BareSteps *x) {
 static void bare_hud(uint32_t *mem, int stride);
 static void bare_note_frame(void);
 static void bare_ask_screen(void);
-static void bare_brightness(int percent);
 
 static void bare_scale(BareBuffer *b, const uint32_t *pic, int pw, int ph) {
     static BareSteps sx, sy;
@@ -295,55 +193,16 @@ static void *bare_show(void *arg) {
         pthread_mutex_unlock(&bare.lock);
         if (!own) continue;
 
-        bare_wait_flip(100);
-        int b = (bare.shown + 1) % BARE_BUFFERS;
+        BareBuffer *b = bare_next_buffer();
         int64_t t0 = bare_us();
-        bare_scale(&bare.buf[b], own, pw, ph);
-        bare_hud((uint32_t *)bare.buf[b].mem, (int)(bare.buf[b].pitch / 4));
+        bare_scale(b, own, pw, ph);
+        bare_hud((uint32_t *)b->mem, (int)(b->pitch / 4));
         int64_t dt = bare_us() - t0;
         bare.scale_us += dt;
         if (dt > bare.scale_max) bare.scale_max = dt;
         bare.shown_count++;
-        struct drm_mode_crtc_page_flip flip = { .crtc_id = bare.crtc, .fb_id = bare.buf[b].fb,
-                                                .flags = DRM_MODE_PAGE_FLIP_EVENT };
-        if (bare_ioctl(bare.fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) == 0) {
-            bare.next = b;
-        } else {
-            struct drm_mode_crtc set = { .crtc_id = bare.crtc, .fb_id = bare.buf[b].fb, .mode_valid = 1,
-                                         .count_connectors = 1, .set_connectors_ptr = (uintptr_t)&bare.connector,
-                                         .mode = bare.mode };
-            bare_ioctl(bare.fd, DRM_IOCTL_MODE_SETCRTC, &set);
-            bare.shown = b;
-        }
+        bare_show_buffer(b);
     }
-}
-
-static int bare_open_screen(void) {
-    for (int i = 0; i < 8; i++) {
-        char path[32];
-        snprintf(path, sizeof path, "/dev/dri/card%d", i);
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
-        if (bare_find_screen(fd)) { bare.fd = fd; bare_say("screen %s", path); break; }
-        close(fd);
-    }
-    if (bare.fd < 0) return 0;
-    bare.w = bare.mode.hdisplay;
-    bare.h = bare.mode.vdisplay;
-    if (bare.w > 2048) return 0;
-    for (int i = 0; i < BARE_BUFFERS; i++)
-        if (!bare_make_buffer(&bare.buf[i])) { bare_say("no memory for the screen: %s", strerror(errno)); return 0; }
-    struct drm_mode_crtc set = { .crtc_id = bare.crtc, .fb_id = bare.buf[0].fb, .mode_valid = 1,
-                                 .count_connectors = 1, .set_connectors_ptr = (uintptr_t)&bare.connector,
-                                 .mode = bare.mode };
-    if (bare_ioctl(bare.fd, DRM_IOCTL_MODE_SETCRTC, &set) < 0) {
-        bare_say("the screen does not take its mode: %s", strerror(errno));
-        return 0;
-    }
-    bare.shown = 0;
-    bare.stop = 0;
-    bare_brightness(75);
-    return 1;
 }
 
 static struct {
@@ -420,8 +279,12 @@ static void bare_push(int down, const char *name) {
     bare_in.q[at].name = name;
 }
 
-static void bare_volume(int step);
-static void bare_light(int on);
+static void bare_volume(int step) {
+    bare_snd.volume += step;
+    if (bare_snd.volume < 0) bare_snd.volume = 0;
+    if (bare_snd.volume > 10) bare_snd.volume = 10;
+    bare_set_volume(bare_snd.volume);
+}
 
 static void bare_key(int code, int down) {
     if (code == KEY_VOLUMEUP || code == KEY_VOLUMEDOWN) {
@@ -454,7 +317,7 @@ static void bare_key(int code, int down) {
 static void bare_wait_for_lid(void) {
     bare_light(0);
     int sound = bare_snd.open && !bare_snd.paused;
-    if (sound) ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_DROP);
+    if (sound) bare_stop_pcm();
     int64_t begin = bare_us();
     while (bare_in.lid) {
         struct pollfd p[BARE_MAX_INPUTS];
@@ -469,7 +332,7 @@ static void bare_wait_for_lid(void) {
         }
         if (bare_us() - begin > 600 * 1000000LL) { bare_push(-1, NULL); break; }
     }
-    if (sound) ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_PREPARE);
+    if (sound) bare_start_pcm();
     bare_light(1);
 }
 
@@ -490,157 +353,6 @@ static void bare_read_inputs(void) {
 
 /* === Sound ================================================================ */
 
-
-/* The handheld has more than one sound card (its speaker, HDMI). The one
- * with a "Line Out" is the speaker and the headphones; elsewhere the first
- * one that plays. */
-static int bare_card = -1;
-
-static void bare_find_card(void) {
-    if (bare_card >= 0) return;
-    for (int i = 0; i < 8; i++) {
-        char path[40];
-        snprintf(path, sizeof path, "/dev/snd/pcmC%dD0p", i);
-        if (access(path, F_OK) != 0) continue;
-        if (bare_card < 0) bare_card = i;
-        snprintf(path, sizeof path, "/dev/snd/controlC%d", i);
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
-        struct snd_ctl_elem_info info = {0};
-        info.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-        snprintf((char *)info.id.name, sizeof info.id.name, "Line Out Playback Volume");
-        int is = ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info) == 0;
-        close(fd);
-        if (is) { bare_card = i; return; }
-    }
-}
-
-static int bare_set_control(const char *name, int percent) {
-    struct snd_ctl_elem_info info = {0};
-    info.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
-    snprintf((char *)info.id.name, sizeof info.id.name, "%s", name);
-    if (ioctl(bare_snd.ctl, SNDRV_CTL_IOCTL_ELEM_INFO, &info) < 0) return 0;
-    struct snd_ctl_elem_value v = {0};
-    v.id = info.id;
-    long to = info.type == SNDRV_CTL_ELEM_TYPE_INTEGER
-            ? info.value.integer.min + (info.value.integer.max - info.value.integer.min) * percent / 100
-            : percent > 0;
-    for (uint32_t i = 0; i < info.count; i++) {
-        if (info.type == SNDRV_CTL_ELEM_TYPE_ENUMERATED) v.value.enumerated.item[i] = 0;
-        else v.value.integer.value[i] = to;
-    }
-    return ioctl(bare_snd.ctl, SNDRV_CTL_IOCTL_ELEM_WRITE, &v) >= 0;
-}
-
-static void bare_volume(int step) {
-    bare_snd.volume += step;
-    if (bare_snd.volume < 0) bare_snd.volume = 0;
-    if (bare_snd.volume > 10) bare_snd.volume = 10;
-    if (bare_snd.ctl < 0) return;
-    /* The steps of this control are even in dB, so its lower half is
-     * nearly silent: 1 begins at 45 percent. */
-    int p = bare_snd.volume == 0 ? 0 : 40 + bare_snd.volume * 6;
-    bare_set_control("Line Out Playback Volume", p);
-    bare_set_control("Line Out Playback Switch", bare_snd.volume > 0);
-}
-
-static void bare_open_mixer(void) {
-    if (bare_snd.ctl >= 0) return;
-    bare_find_card();
-    char path[40];
-    snprintf(path, sizeof path, "/dev/snd/controlC%d", bare_card);
-    bare_snd.ctl = open(path, O_RDWR | O_CLOEXEC);
-    if (bare_snd.ctl < 0) { bare_say("no sound card: %s", strerror(errno)); return; }
-    struct snd_ctl_card_info card = {0};
-    if (ioctl(bare_snd.ctl, SNDRV_CTL_IOCTL_CARD_INFO, &card) == 0) bare_say("sound card %s (%s)", card.name, card.driver);
-    struct snd_ctl_elem_list list = {0};
-    static struct snd_ctl_elem_id ids[128];
-    list.space = 128;
-    list.pids = ids;
-    if (ioctl(bare_snd.ctl, SNDRV_CTL_IOCTL_ELEM_LIST, &list) == 0)
-        for (uint32_t i = 0; i < list.used; i++) bare_say("  control %s", ids[i].name);
-    int on = bare_set_control("DAC Playback Switch", 100);
-    on += bare_set_control("DAC Playback Volume", 100);
-    on += bare_set_control("Line Out Source Playback Route", 0);
-    on += bare_set_control("Speaker Switch", 100);
-    bare_say("sound controls set: %d of 4", on);
-    bare_volume(0);
-}
-
-static void bare_hw_any(struct snd_pcm_hw_params *p) {
-    memset(p, 0, sizeof *p);
-    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
-        memset(p->masks[i].bits, 0xff, sizeof p->masks[i].bits);
-    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL; i++)
-        p->intervals[i].max = ~0u;
-    p->rmask = ~0u;
-    p->info = ~0u;
-}
-
-static void bare_hw_mask(struct snd_pcm_hw_params *p, int which, unsigned bit) {
-    struct snd_mask *m = &p->masks[which - SNDRV_PCM_HW_PARAM_FIRST_MASK];
-    memset(m->bits, 0, sizeof m->bits);
-    m->bits[bit >> 5] = 1u << (bit & 31);
-}
-
-static struct snd_interval *bare_hw_int(struct snd_pcm_hw_params *p, int which) {
-    return &p->intervals[which - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
-}
-
-static void bare_hw_is(struct snd_pcm_hw_params *p, int which, unsigned v) {
-    struct snd_interval *i = bare_hw_int(p, which);
-    i->min = i->max = v;
-    i->integer = 1;
-}
-
-static int bare_open_pcm(int rate, int channels) {
-    bare_open_mixer();
-    char path[40];
-    snprintf(path, sizeof path, "/dev/snd/pcmC%dD0p", bare_card);
-    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return 0;
-    /* Short periods first; what the card does not take, twice as long. */
-    for (uint32_t period = 256; period <= 1024; period *= 2) {
-        struct snd_pcm_hw_params p;
-        bare_hw_any(&p);
-        bare_hw_mask(&p, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
-        bare_hw_mask(&p, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
-        bare_hw_mask(&p, SNDRV_PCM_HW_PARAM_SUBFORMAT, SNDRV_PCM_SUBFORMAT_STD);
-        bare_hw_is(&p, SNDRV_PCM_HW_PARAM_CHANNELS, (unsigned)channels);
-        bare_hw_is(&p, SNDRV_PCM_HW_PARAM_RATE, (unsigned)rate);
-        bare_hw_int(&p, SNDRV_PCM_HW_PARAM_PERIOD_SIZE)->min = period;
-        bare_hw_int(&p, SNDRV_PCM_HW_PARAM_PERIOD_SIZE)->max = period;
-        bare_hw_int(&p, SNDRV_PCM_HW_PARAM_BUFFER_SIZE)->min = 4096;
-        bare_hw_int(&p, SNDRV_PCM_HW_PARAM_BUFFER_SIZE)->max = 8192;
-        if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p) < 0) {
-            bare_say("sound: %d a second, %d channels, periods of %u: %s", rate, channels, period, strerror(errno));
-            continue;
-        }
-        bare_snd.period = period;
-        bare_snd.room = bare_hw_int(&p, SNDRV_PCM_HW_PARAM_BUFFER_SIZE)->max;
-        struct snd_pcm_sw_params s = {0};
-        s.tstamp_mode = SNDRV_PCM_TSTAMP_ENABLE;
-        s.period_step = 1;
-        s.avail_min = period;
-        s.start_threshold = period * 2;
-        s.stop_threshold = bare_snd.room;
-        s.boundary = bare_snd.room;
-        while (s.boundary * 2 <= 0x7fffffffffffffffUL - bare_snd.room) s.boundary *= 2;
-        if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &s) < 0) bare_say("sound: sw params: %s", strerror(errno));
-        if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) bare_say("sound: prepare: %s", strerror(errno));
-        bare_snd.fd = fd;
-        bare_say("sound %d a second, %d channels, period %u, buffer %u", rate, channels, period, bare_snd.room);
-        return 1;
-    }
-    close(fd);
-    return 0;
-}
-
-static int64_t bare_queued(void) {
-    snd_pcm_sframes_t d = 0;
-    if (ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_DELAY, &d) < 0) return 0;
-    return d < 0 ? 0 : d;
-}
 
 /* === The builtins ========================================================= */
 
@@ -730,8 +442,7 @@ static Value omg_builtin_window_close(Value win) {
              (long long)(bare.shown_count ? bare.scale_us / bare.shown_count : 0), (long long)bare.scale_max);
     for (int i = 0; i < bare_in.count; i++) close(bare_in.fd[i]);
     bare_in.count = bare_in.len = 0;
-    close(bare.fd);
-    bare.fd = -1;
+    bare_close_screen();
     bare.open = 0;
     return omg_none();
 }
@@ -798,24 +509,19 @@ static Value omg_builtin_audio_write(Value a, Value samples, Value from) {
         pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
     }
     if (take == 0) return omg_int(0);
-    struct snd_xferi x = { .buf = pcm, .frames = (snd_pcm_uframes_t)(take / bare_snd.channels) };
-    if (ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) {
-        if (errno == EPIPE) {           /* it ran dry: begin again */
-            bare_snd.breaks++;
-            ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_PREPARE);
-            /* With a little silence in front, or it runs dry again at the
-             * next picture that takes a moment longer. */
-            static const int16_t quiet[2048];
-            struct snd_xferi q = { .buf = (void *)quiet, .frames = (snd_pcm_uframes_t)(1024 / bare_snd.channels) };
-            ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &q);
-            x.result = 0;
-            if (ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) < 0) return omg_int(0);
-        } else {
-            return omg_int(0);
-        }
+    int frames = take / bare_snd.channels, went = bare_write_pcm(pcm, frames);
+    if (went < 0) {                     /* it ran dry: begin again */
+        bare_snd.breaks++;
+        bare_start_pcm();
+        /* With a little silence in front, or it runs dry again at the next
+         * picture that takes a moment longer. */
+        static const int16_t quiet[2048];
+        bare_write_pcm(quiet, 1024 / bare_snd.channels);
+        went = bare_write_pcm(pcm, frames);
+        if (went < 0) went = 0;
     }
-    bare_snd.written += x.result;
-    return omg_int(x.result * bare_snd.channels);
+    bare_snd.written += went;
+    return omg_int(went * bare_snd.channels);
 }
 
 static Value omg_builtin_audio_played(Value a) {
@@ -829,10 +535,10 @@ static Value omg_builtin_audio_pause(Value a, Value on) {
     bare_check_snd(a, "audio_pause()");
     if (on.tag != OMG_BOOL) omg_panic("TypeError", "audio_pause() expects (audio, on: bool)");
     if (on.v.b && !bare_snd.paused) {
-        ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_DROP);
+        bare_stop_pcm();
         bare_snd.paused = 1;
     } else if (!on.v.b && bare_snd.paused) {
-        ioctl(bare_snd.fd, SNDRV_PCM_IOCTL_PREPARE);
+        bare_start_pcm();
         bare_snd.paused = 0;
     }
     return omg_none();
@@ -847,5 +553,10 @@ static Value omg_builtin_audio_close(Value a) {
     return omg_none();
 }
 
+#ifdef OMG_BARE_OS
+#include "omg_bare_os.h"
+#else
+#include "omg_bare_linux.h"
+#endif
 #include "omg_bare_first.h"
 #endif
