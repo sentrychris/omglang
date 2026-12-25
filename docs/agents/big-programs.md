@@ -507,6 +507,13 @@ device that exists. On OMG OS it writes to `/dev/sdb` and the like, which are
 is in use. Stage 1 and 2 in `build_os.omg` serve the image and an installed
 disk alike, so a change to either wants `tests/run.sh os-boot` with all parts.
 
+Updates are `tools/os/update/` (ADR 12). What chooses between the two systems of
+a disk is written twice, `build_chooser` in `build_os.omg` for a BIOS and
+`efi/chooser.omg` for UEFI: change both, and the table in `osb_part_choose` of
+`tests/os-boot.sh`. No update replaces them on disks that are out there, so they
+have to go on reading the record as it is. `/bin` and `/usr` of an installed disk
+are links into `/system/now`, which `fs_child` in `kernel/fs.omg` resolves.
+
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
 (about two minutes): it boots the image in QEMU and reads the kernel's
 self-test verdict from COM1. It needs `qemu-system-x86_64`

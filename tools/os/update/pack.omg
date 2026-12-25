@@ -1,0 +1,144 @@
+;;;omg
+
+# tools/os/update/pack.omg
+#
+# An update file: a whole system, and who says so.
+#
+#   16 bytes   "OMG OS UPDATE 1" and a line end
+#   4 bytes    how long the list is, lowest byte first
+#   the list   JSON: {"name", "when", "key", "files"}. `when` is the time at which the
+#              system was made, in seconds, and `key` the name of the key. Each file is
+#              {"path", "size", "mode", "sha256", "packed"}, or {"path", "link"}
+#   64 bytes   the signature (keys.omg) of everything before it
+#   the files  one after the other as in the list, each as `packed` bytes of gzip
+#
+# With the list, all the files are signed, because it has their SHA-256.
+
+import "keys.omg" as keys
+import "../../browser/sha.omg" as sha
+import "../../lib/deflate.omg" as deflate
+import "../../lib/inflate.omg" as inflate
+import "std/json" as json
+
+alloc MAGIC := string_bytes("OMG OS UPDATE 1\n")
+alloc LIST_MOST := 16_777_216
+alloc FILE_MOST := 1_073_741_824
+alloc PARTS := ["/bin/", "/usr/"]
+
+proc _u32(n) { return to_bytes([n & 255, n >> 8 & 255, n >> 16 & 255, n >> 24 & 255]) }
+
+# Write `system` (as in install/engine.omg) with write(bytes).
+proc make(system, name, when, key, write, say) {
+    alloc packed := []
+    alloc list := []
+    for i, file in system.files {
+        if "link" in file {
+            append(list, {path: file.path, link: file.link})
+            continue
+        }
+        alloc f := system.open(file)
+        alloc b := f.next(file.size)
+        f.close()
+        if length(b) != file.size { panic(f"{file.path} cannot be read") }
+        alloc small := deflate.gzip(b)
+        append(list, {path: file.path, size: file.size, mode: file.mode & 0o777, sha256: keys.hex_of(sha.sha256(b)), packed: length(small)})
+        append(packed, small)
+        say(i + 1, length(system.files))
+    }
+    alloc text := string_bytes(json.stringify({name: name, when: when, key: key.name, files: list}))
+    alloc head := MAGIC + _u32(length(text)) + text
+    write(head)
+    write(keys.sign(key, head))
+    for b in packed { write(b) }
+    return none
+}
+
+# --- reading -----------------------------------------------------------------------
+
+proc _need(ok) {
+    if not ok { panic("this is not an update for OMG OS, or it is damaged") }
+}
+
+proc _is_number(x, most) { return type_of(x) == type_of(1) and x >= 0 and x <= most }
+
+proc _is_text(x) { return type_of(x) == type_of("") }
+
+# Whether a path is one of a file of the system, and nothing else that it could mean.
+proc good_path(path) {
+    if not _is_text(path) or length(path) > 1000 { return false }
+    if not (path[:5] in PARTS) { return false }
+    alloc name := ""
+    for c in path[1:] + "/" {
+        if c != "/" {
+            name += c
+            continue
+        }
+        if name == "" or name == "." or name == ".." or length(string_bytes(name)) > 63 { return false }
+        name := ""
+    }
+    return str_find(path, "\0") < 0
+}
+
+# Open the update that `h`, an open file, has. Returns {name, when, key, files,
+# signed_by(key), contents()}. Nothing in it may be used before signed_by has said yes
+# to a key that is trusted.
+proc open(h) {
+    file_seek(h, 0)
+    alloc start := file_read(h, 20)
+    _need(length(start) == 20 and start[:16] == MAGIC)
+    alloc n := start[16] | start[17] << 8 | start[18] << 16 | start[19] << 24
+    _need(n <= LIST_MOST)
+    alloc text := file_read(h, n)
+    alloc signature := file_read(h, 64)
+    _need(length(text) == n and length(signature) == 64)
+    alloc list := none
+    try { list := json.parse(bytes_to_string(text)) } except e { }
+    _need(type_of(list) == type_of({}))
+    for name in ["name", "when", "key", "files"] { _need(name in list) }
+    _need(_is_text(list.name) and _is_text(list.key) and _is_number(list.when, 1 << 40))
+    _need(type_of(list.files) == type_of([]))
+    alloc seen := {}
+    alloc size := 0
+    for file in list.files {
+        _need(type_of(file) == type_of({}) and "path" in file and good_path(file.path) and not (file.path in seen))
+        seen[file.path] := true
+        if "link" in file {
+            _need(_is_text(file.link) and length(file.link) > 0 and length(file.link) < 1024 and str_find(file.link, "\0") < 0)
+            continue
+        }
+        for name in ["size", "mode", "sha256", "packed"] { _need(name in file) }
+        _need(_is_number(file.size, FILE_MOST) and _is_number(file.packed, FILE_MOST) and _is_number(file.mode, 0o777))
+        _need(_is_text(file.sha256) and length(file.sha256) == 64)
+        size += file.size
+    }
+    # A file cannot be a directory for another one.
+    for file in list.files {
+        alloc at := ""
+        for c in file.path {
+            if c == "/" { _need(not (at in seen)) }
+            at += c
+        }
+    }
+    return {
+        name: list.name, when: list.when, key: list.key, files: list.files, size: size,
+        signed_by: proc(key) { return keys.is_signed(key, start + text, signature) },
+        contents: proc() { return _contents(h, 20 + n + 64) },
+    }
+}
+
+# next(file) gives the bytes of one file after the other, in the order of the list.
+# What is not as the list says is an error.
+proc _contents(h, at) {
+    alloc st := {at: at}
+    return {next: proc(file) {
+        file_seek(h, st.at)
+        alloc small := file_read(h, file.packed)
+        _need(length(small) == file.packed)
+        st.at += file.packed
+        alloc b := false
+        try { b := inflate.gunzip(small) } except e { }
+        _need(b != false and length(b) == file.size)
+        _need(keys.hex_of(sha.sha256(b)) == file.sha256)
+        return b
+    }}
+}

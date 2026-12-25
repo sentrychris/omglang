@@ -43,7 +43,9 @@
 #      without, restart, and go off when somebody presses the power button.
 #  13. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#  14. An installed disk with two systems starts the right one.
+#  14. An installed disk with two systems starts the right one, and an update that
+#      does not work, or whose installation is cut off, ends with the old one running.
+#      A disk that does not start any more is repaired.
 #  15. The test can fail: a kernel that is broken on purpose is reported.
 #
 # These parts run side by side (OMG_TEST_JOBS), and some of them start several
@@ -1794,6 +1796,192 @@ for osb_how in bios ${osb_ovmf:+uefi}; do
 done
 }
 
+# === Updates ================================================================
+# osb_system <name> <when> <service> [build_os options...]: a small system with
+# /bin/init, omg-update and one service, and the update that brings it.
+osb_system() {
+    local name="$1" when="$2" service="$3" u="$OSB_W/update"
+    shift 3
+    mkdir -p "$u/$name/lib/services" "$u/$name/lib/update-keys"
+    printf 'PRETTY_NAME="System %s"\nBUILD_ID=%s\n' "$name" "$when" > "$u/$name/lib/os-release"
+    cp "$u/test.pub" "$u/$name/lib/update-keys/"
+    cp tools/desktop/usr/lib/services/update.toml "$u/$name/lib/services/"
+    printf 'run = ["/bin/work"]\n' > "$u/$name/lib/services/work.toml"
+    "$OSB_W/build_os" --source tools/os --size 32 --add "$u/init=bin/init" --add "$u/service=bin/service" \
+        --add "$u/omg-update=bin/omg-update" --add "$u/$service=bin/work" --add "$u/$name=usr" "$@" "$u/$name"
+    "$u/build_update" --key "$u/test.key" "$u/$name.img" "$u/$name.update"
+}
+
+# osb_updating <name> <qemu options...>: start such a system from a disk of its own.
+osb_updating() {
+    local name="$1"
+    shift
+    osb_start "$name" - -m 256M -M q35 -smp 2 -fw_cfg "name=opt/omgos/cmdline,string=console=serial terminal=root" "$@"
+    osb_until 'init: update: done$'
+}
+osb_sata() { echo -drive "if=none,id=os,format=raw,file=$1" -device ide-hd,drive=os,bus=ide.0; }
+
+# As osb_seen, where a panic may be on the way.
+osb_comes() {
+    if osb_until "$2" "${3:-1}"; then
+        printf 'ok\t%s\n' "$1"
+    else
+        printf 'no\t%s\n' "$1"
+    fi
+}
+
+osb_record_is() {
+    local got
+    got=$("$OSB_W/record" show "$2")
+    [ "$got" = "$3" ] && printf 'ok\t%s\n' "$1" || printf 'no\t%s: %s\n' "$1" "$got"
+}
+
+osb_update_good() {
+    local d="$OSB_W/update/good.img"
+    osb_updating update-good $(osb_sata "$d")
+    osb_expect "there is no way back to nothing" "omg-update --back" '^\[TERM\] omg-update: there is no other system'
+    osb_expect "an older system is not installed by accident" "omg-update old.update" '^\[TERM\] omg-update: that is older than this system'
+    osb_expect "an update is installed" "omg-update new.update" '^\[TERM\] It is tried at the next start'
+    osb_type "reboot"
+    osb_seen "the new system is started on trial" '^\[OMG-OS\] This is system 2, on trial for 300 seconds'
+    osb_seen "and when its services run, it stays" '^\[OMG-OS\] The new system works'
+    osb_wait 'init: update: done$' 2
+    osb_expect "omg-update knows both" "omg-update" '^\[TERM\] Running:  system 2, System new$'
+    osb_seen "and the one before is still there" '^\[TERM\] Other:    system 1, System one$'
+    osb_stop
+    osb_record_is "that is written down" "$d" "2 0 0 0 300"
+}
+
+osb_update_crash() {
+    local d="$OSB_W/update/crash.img"
+    osb_updating update-crash $(osb_sata "$d")
+    osb_expect "a system whose service crashes is installed" "omg-update --wait 60 crash.update" '^\[TERM\] It is tried at the next start'
+    osb_type "reboot"
+    osb_comes "it starts" '^\[OMG-OS\] This is system 2, on trial for 60 seconds'
+    OSB_TIMEOUT=$((OSB_TIMEOUT + 60))
+    osb_comes "and the time runs out" '^\[OMG-OS\] The watchdog starts the machine again'
+    osb_comes "the one before is back" '^\[OMG-OS\] This is system 1$' 2
+    osb_until 'init: update: done$' 2
+    osb_expect "and says so" "omg-update" '^\[TERM\] Other:    system 2, System crash, was tried and did not prove itself'
+    osb_stop
+    osb_record_is "that is written down too" "$d" "1 0 0 2 60"
+}
+
+osb_update_dead() {
+    local d="$OSB_W/update/dead.img"
+    osb_updating update-dead -bios "$osb_ovmf" -drive "if=none,id=os,format=raw,file=$d" -device nvme,serial=1,drive=os
+    osb_expect "UEFI: a system whose kernel cannot run is installed" "omg-update dead.update" '^\[TERM\] It is tried at the next start'
+    osb_type "reboot"
+    osb_comes "UEFI: it is tried" '^\[BOOT\] A new system is tried'
+    osb_comes "UEFI: and the one before is back" '^\[OMG-OS\] This is system 1$' 2
+    osb_until 'init: update: done$' 2
+    osb_stop
+    osb_record_is "UEFI: that is written down" "$d" "1 0 0 2 300"
+}
+
+osb_update_cut() {
+    local d="$OSB_W/update/cut.img"
+    osb_updating update-cut -drive "if=none,id=os,format=raw,throttling.bps-write=1000000,file=$d" -device ide-hd,drive=os,bus=ide.0
+    osb_type "omg-update new.update"
+    osb_until '^\[TERM\] .*Copying'
+    sleep 0.5
+    kill -9 "$OSB_PID"
+    osb_stop
+    if grep -q "It is tried" "$OSB_LOG"; then printf 'no\t'; else printf 'ok\t'; fi
+    echo "the power goes while an update is copied"
+    osb_record_is "nothing is to be tried after that" "$d" "1 0 0 0 0"
+    osb_updating update-again $(osb_sata "$d")
+    osb_comes "and the system starts as before" '^\[OMG-OS\] This is system 1$'
+    osb_expect "a system that panics is installed over the rest" "omg-update panic.update" '^\[TERM\] It is tried at the next start'
+    osb_type "reboot"
+    osb_comes "it panics" '^\[PANIC\] a new system on trial: starting the machine again'
+    osb_comes "and the one before is back" '^\[OMG-OS\] This is system 1$' 2
+    osb_until 'init: update: done$' 2
+    osb_stop
+    if "$OSB_W/image" check "$d" | grep -q ", 0 problems"; then printf 'ok\t'; else printf 'no\t'; fi
+    echo "nothing is wrong with the files"
+}
+
+osb_update_repair() {
+    local d="$OSB_W/update/broken.img" u="$OSB_W/update"
+    # Whatever a disk starts from is gone: stage 1, the record, the slots, UEFI's files.
+    dd if=/dev/zero of="$d" bs=440 count=1 conv=notrunc status=none
+    dd if=/dev/zero of="$d" bs=1M seek=1 count=40 conv=notrunc status=none
+    osb_updating update-repair -drive "if=none,id=stick,format=raw,snapshot=on,file=$u/new.img" -device ide-hd,drive=stick,bus=ide.0,bootindex=0 \
+        -drive "if=none,id=os,format=raw,file=$d" -device ide-hd,drive=os,bus=ide.1
+    osb_expect "a disk that does not start any more can be repaired" "omg-install --repair" '^\[TERM\] Which one is to be repaired'
+    osb_type "sda"
+    osb_seen "but not the one that is running" '^\[TERM\] sda cannot be chosen: this system is running from it'
+    osb_type "sdb"
+    osb_wait '^\[TERM\] To go on, type: repair sdb'
+    osb_type "repair sdb"
+    osb_seen "after a last question" '^\[TERM\] OMG OS is repaired'
+    osb_stop
+    osb_updating update-repaired $(osb_sata "$d")
+    osb_comes "it starts" 'init: update: done$'
+    osb_expect "with the files that were on it" "cat kept.txt" '^\[TERM\] still here$'
+    osb_stop
+    if [ -n "$osb_ovmf" ]; then
+        osb_updating update-repaired-uefi -bios "$osb_ovmf" -drive "if=none,id=os,format=raw,file=$d" -device nvme,serial=1,drive=os
+        osb_comes "from UEFI too" 'init: update: done$'
+        osb_stop
+    fi
+}
+
+osb_part_update() {
+section "OMG-OS: updates that can be undone"
+osb_d="$OSB_W/update"
+mkdir -p "$osb_d"
+for osb_p in install/install init/init init/service update/update; do
+    case "$osb_p" in init/*) osb_f="tools/$osb_p" ;; *) osb_f="tools/os/$osb_p" ;; esac
+    "$OMG_NATIVE" --build "$osb_f.omg" "$osb_d/$(basename "$osb_p")" >/dev/null 2>&1
+done
+mv "$osb_d/update" "$osb_d/omg-update"
+"$OMG_NATIVE" --build tools/os/build_update.omg "$osb_d/build_update" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
+printf ';;;omg\nloop true { sleep_ms(1000) }\n' > "$osb_d/ticks.omg"
+printf ';;;omg\nexit(1)\n' > "$osb_d/crashes.omg"
+for osb_p in ticks crashes; do "$OMG_NATIVE" --build "$osb_d/$osb_p.omg" "$osb_d/$osb_p" >/dev/null 2>&1; done
+(cd "$osb_d" && ./build_update --new-key test) >/dev/null
+
+# A kernel that stops the processor before it can say why, and one that panics later.
+for osb_p in dead panic; do
+    mkdir -p "$osb_d/src-$osb_p"
+    cp -r tools/os/kernel tools/os/efi "$osb_d/src-$osb_p/"
+done
+sed -i 's/^proc kernel_main() {$/&\n    __poke64(0x0000700000000000, 1)/' "$osb_d/src-dead/kernel/main.omg"
+sed -i 's/^proc term_run_init() {$/&\n    kernel_panic("broken on purpose")/' "$osb_d/src-panic/kernel/gui.omg"
+osb_made=$({
+    osb_system one 1800000000 ticks
+    osb_system old 1700000000 ticks
+    osb_system new 1800000100 ticks --add "$osb_d/install=bin/omg-install"
+    osb_system crash 1800000100 crashes
+    osb_system dead 1800000100 ticks --source "$osb_d/src-dead"
+    osb_system panic 1800000100 ticks --source "$osb_d/src-panic"
+} 2>&1)
+assert_eq "six systems and their updates are made" "6" "$(printf '%s\n' "$osb_made" | grep -c 'signed by test')"
+
+"$osb_d/install" --from "$osb_d/one.img" --image "$osb_d/disk.img" --size 160M >/dev/null 2>&1
+printf 'still here\n' > "$osb_d/kept.txt"
+"$OSB_W/image" put "$osb_d/disk.img" "$osb_d/kept.txt" kept.txt >/dev/null
+for osb_p in old new crash dead panic; do
+    "$OSB_W/image" put "$osb_d/disk.img" "$osb_d/$osb_p.update" "$osb_p.update" >/dev/null
+done
+for osb_p in good crash dead cut broken; do cp --sparse=always "$osb_d/disk.img" "$osb_d/$osb_p.img"; done
+
+osb_update_good > "$OSB_W/update-good.res" &
+osb_update_crash > "$OSB_W/update-crash.res" &
+(osb_update_cut > "$OSB_W/update-cut.res") &
+if [ -n "$osb_ovmf" ]; then osb_update_dead > "$OSB_W/update-dead.res"; fi
+osb_update_repair > "$OSB_W/update-repair.res"
+wait
+osb_report update-good 8
+osb_report update-crash 6
+osb_report update-cut 7
+if [ -n "$osb_ovmf" ]; then osb_report update-dead 4; fi
+osb_report update-repair $((5 + (${#osb_ovmf} > 0)))
+}
+
 # === A disk with a GPT ======================================================
 
 osb_part_gpt() {
@@ -2176,7 +2364,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi

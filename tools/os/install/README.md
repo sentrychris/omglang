@@ -21,9 +21,15 @@ Which one is for OMG OS? Its number, or nothing to stop.
 > 2
 ```
 
-A stick that was plugged in while the system runs is in use, because its files are in `/media`. `umount` it first. The disk needs about 110 MB more than the system itself takes up. `--name` and `--zone` answer two of the questions in advance. Nothing answers the last one: there is no option that erases a disk without asking. The program `Install OMG OS` in the desktop asks the same in a [window](../../apps/installer/README.md). `--list` shows the disks and ends.
+A stick that was plugged in while the system runs is in use, because its files are in `/media`. `umount` it first. The disk needs room for the system twice, because an [update](../update/README.md) goes beside it, and about 130 MB more. `--name` and `--zone` answer two of the questions in advance. Nothing answers the last one: there is no option that erases a disk without asking. The program `Install OMG OS` in the desktop asks the same in a [window](../../apps/installer/README.md). `--list` shows the disks and ends.
 
 What is copied is `/bin` and `/usr`, the directories that are the system's, and all of it belongs to root. Files that people made stay where they are, so do the example programs of the small image. `/etc/hostname`, `/etc/timezone` and `/etc/localtime` keep the answers. There is no question about people: a system that was just installed asks who uses it when it starts for the first time.
+
+## Repairing
+
+`admin omg-install --repair`, on a computer that was started from a stick, makes a disk with OMG OS start again. It shows the disks, asks which one, and at last to type `repair sdb`. Then it puts the system of the stick on that disk, beside the one that is there, and writes again whatever is missing or damaged of the partition tables and the programs that start a disk. Everything in `/home` and `/etc` stays.
+
+It refuses a disk whose files are damaged, because a repair would write to them, and one that something else has been put on since: other partitions, or another filesystem over its beginning. It cannot bring back files. The EFI partition is made anew unless it is exactly as the installer left it, so files that somebody else put there are lost.
 
 ## On Linux, macOS and Windows
 
@@ -49,17 +55,19 @@ What cannot be undone is the last answer itself. The size, the name and the cont
 
 ## How the disk is divided
 
-The reasons are in [decision 9](../../../docs/adr/0009-an-installed-disk.md).
+The reasons are in [decision 9](../../../docs/adr/0009-an-installed-disk.md), and those for two systems in [decision 12](../../../docs/adr/0012-updates-that-can-be-undone.md).
 
 | First sector | Size | What it is |
 | ------------ | ---- | ---------- |
 | 0 | 1 MiB | Stage 1 for a BIOS, then the GPT |
-| 2,048 | 8 MiB | "BIOS boot": stage 2, and the kernel at sector 15 of it. The second half is free, for another kernel |
-| 18,432 | 64 MiB | "EFI system": FAT32 with `\EFI\BOOT\BOOTX64.EFI` |
-| 149,504 | the rest, at most 2 TiB | OMGFS, type `eda1483a-c765-4d17-a9d8-7f614e070f28` |
+| 2,048 | 32 MiB | "BIOS boot": what chooses one of two systems, and the kernels of both ([how it is divided](../update/README.md#the-first-partition)) |
+| 67,584 | 64 MiB | "EFI system": FAT32 with `\EFI\BOOT\BOOTX64.EFI`, which chooses too |
+| 198,656 | the rest, at most 2 TiB | OMGFS, type `eda1483a-c765-4d17-a9d8-7f614e070f28` |
 | the last 33 | | The copy of the GPT |
 
-Stage 1 has the first sector of stage 2 in its bytes 432 to 439. The kernel learns from the loader which disk that was, by the GPT's GUID (BIOS) or the partition's (UEFI), and takes the OMGFS on the same disk.
+The system is in `/system/1`, the next one will be in `/system/2`, and `/bin` and `/usr` are links to `/system/now/bin` and `/system/now/usr`: `now` is whichever was started.
+
+Stage 1 has the first sector of what it loads in its bytes 432 to 439. The kernel learns from the loader which disk that was, by the GPT's GUID (BIOS) or the partition's (UEFI), and takes the OMGFS on the same disk.
 
 ## The parts
 
