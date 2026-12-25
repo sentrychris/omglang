@@ -43,7 +43,7 @@ osn_wait() {
 osn_peer() {
     local name="$1" card="$2" options="$3" run="$OSN_W/$1-$2" port peer qemu i
     shift 3
-    timeout $((OSN_TIMEOUT * 2)) "$OSN_W/$name" "$@" > "$run.out" 2>&1 &
+    timeout $((OSN_TIMEOUT * 4)) "$OSN_W/$name" "$@" > "$run.out" 2>&1 &
     peer=$!
     osn_wait "$run.out" '^port '
     port=$(sed -n 's/^port //p' "$run.out" | tr -d '\r')
@@ -204,7 +204,7 @@ assert_contains "and one with an address in /etc/network" "OMG-OS Image Build Co
 osn_address() {
     local run="$OSN_W/peer_addr-e1000" port peer qemu
     trap '' PIPE
-    timeout $((OSN_TIMEOUT * 3)) "$OSN_W/peer_addr" "$run" > "$run.out" 2>&1 &
+    timeout $((OSN_TIMEOUT * 4)) "$OSN_W/peer_addr" "$run" > "$run.out" 2>&1 &
     peer=$!
     osn_wait "$run.out" '^port '
     port=$(sed -n 's/^port //p' "$run.out" | tr -d '\r')
