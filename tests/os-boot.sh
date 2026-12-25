@@ -273,6 +273,31 @@ for osb_m in mem32 mem5g cpumax q35; do
     osb_check "$osb_m"
 done
 
+# === Network cards ==========================================================
+section "OMG-OS: every network card it has a driver for"
+
+# The full self-test sends 300 frames through the card and back, and checks
+# that it interrupts. The run above did so with QEMU's default card.
+osb_nic() {
+    osb_try "$1" "$2" "$osb_img" "${osb_audio[@]}" -nic "$3" \
+        -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
+}
+osb_nics="nic82545 nic82544 nic82574 nonic"
+(osb_nic nic82545 "Intel 82545EM" user,model=e1000-82545em) &
+(osb_nic nic82544 "Intel 82544GC" user,model=e1000-82544gc) &
+wait
+(osb_nic nic82574 "Intel 82574L" user,model=e1000e) &
+(osb_nic nonic "no card at all" none) &
+wait
+for osb_m in $osb_nics; do
+    osb_check "$osb_m"
+    case "$osb_m" in
+        nonic) osb_want="skip net-loopback" ;;
+        *) osb_want="ok   net-loopback" ;;
+    esac
+    assert_contains "  $osb_want" "[SELFTEST] $osb_want" "$(cat "$OSB_W/$osb_m.log")"
+done
+
 # === A fault the kernel cannot survive ======================================
 section "OMG-OS: a kernel panic"
 

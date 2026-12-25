@@ -66,6 +66,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/os/run-vbox.ps1 `
 qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga std -device sb16
 ```
 
+#### Network cards
+
+The kernel drives four Intel gigabit cards. Each is tested in QEMU on every pull request; none has been tried on a real machine yet.
+
+| Card | PCI id | Where it is found | QEMU option |
+| ---- | ------ | ----------------- | ----------- |
+| 82540EM | `8086:100E` | QEMU's default card, VirtualBox | `-nic user,model=e1000` |
+| 82545EM | `8086:100F` | VMware, VirtualBox | `-nic user,model=e1000-82545em` |
+| 82544GC | `8086:100C` | | `-nic user,model=e1000-82544gc` |
+| 82574L | `8086:10D3` | Real boards, QEMU's default on `-M q35` | `-nic user,model=e1000e` |
+
 ### 4. Boot on Real x86-64 Hardware
 
 `omgos.img` is a standard legacy-BIOS MBR raw disk image. On an x86-64 machine configured for Legacy BIOS / CSM boot with VESA VBE 32bpp graphics, PS/2 (or BIOS USB legacy emulation) input, and IDE/ATA compatibility mode, write `omgos.img` directly to a spare USB flash drive (e.g., `dd if=omgos.img of=/dev/sdX bs=1M status=progress` on Linux — **double-check `/dev/sdX` carefully**, as writing to the wrong device destroys data!). If SB16 ISA hardware is not present, audio falls back seamlessly to the PC speaker.
@@ -89,6 +100,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and **OMGFS v1** persistent filesystem (read/write/delete/copy/rename) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, up to 32 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
 | [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses, switching a device on, DMA memory, and interrupt lines with several handlers |
+| [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 64 send buffers |
+| [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
@@ -188,6 +201,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `mem` | Inspect E820 physical RAM pages and coalescing kernel heap stats |
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
 | `lspci` | List all PCI devices discovered on buses 0–7 (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
+| `net` | Show the network card, its address, the link, and how much it has sent and received |
 | `e820` | Dump the BIOS INT 15h E820 physical memory map |
 | `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
 | `uptime` | Show formatted uptime (`h m s`), PIT ticks, and preemptive context switches |
