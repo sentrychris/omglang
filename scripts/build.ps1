@@ -95,16 +95,15 @@ $Work = Join-Path ([System.IO.Path]::GetTempPath()) ('omg-build-' + [Guid]::NewG
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 
 try {
-    # Install the runtime files FIRST. The driver reads them from the
-    # directory it lives in and builds them into what it generates, so
-    # a change to any of them must be in place before the rebuilt
-    # binary is generated.
+    # The driver reads the runtime files from the directory it lives in
+    # and builds them into what it generates. Those for C and JavaScript
+    # are copied now, so that the C route has the new ones. Those for
+    # x86-64 wait until the build is through: until then the driver at
+    # hand goes with the ones beside it, because the new ones may need a
+    # back end that it does not have yet.
     Write-Host '[2/3] Installing runtime files'
     Copy-Item -Force "$SrcDir/runtime/omg_rt.h" "$BinDir/omg_rt.h"
     Copy-Item -Force "$SrcDir/runtime/omg_rt.js" "$BinDir/omg_rt.js"
-    if (Test-Path "$BinDir/x64") { Remove-Item -Recurse -Force "$BinDir/x64" }
-    New-Item -ItemType Directory -Force -Path "$BinDir/x64" | Out-Null
-    Copy-Item -Force "$SrcDir/runtime/x64/*.omg" "$BinDir/x64/"
     if (Test-Path 'std') {
         if (Test-Path "$BinDir/std") { Remove-Item -Recurse -Force "$BinDir/std" }
         New-Item -ItemType Directory -Force -Path "$BinDir/std" | Out-Null
@@ -123,10 +122,11 @@ try {
     } else {
         Write-Host '[3/3] Building omg.exe'
         # Twice. The first pass is the new source built by whatever
-        # `omg` was at hand; the second is the new source built by
-        # itself, which is what gets installed.
+        # `omg` was at hand, on the runtime it came with; the second is
+        # the new source and the new runtime, built by itself, which is
+        # what gets installed.
         New-Item -ItemType Directory -Force -Path "$Work/stage1/x64" | Out-Null
-        Copy-Item -Force "$BinDir/x64/*.omg" "$Work/stage1/x64/"
+        Copy-Item -Force "$SrcDir/runtime/x64/*.omg" "$Work/stage1/x64/"
         & $Omg[0] @OmgArgs --build "$SrcDir/omg.omg" "$Work/stage1/omg.exe" --target windows-x64 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "omg --build failed (exit code $LASTEXITCODE)" }
         & "$Work/stage1/omg.exe" --build "$SrcDir/omg.omg" "$Work/omg-new.exe" --target windows-x64 | Out-Null
@@ -136,6 +136,9 @@ try {
     # Built under a temporary name and moved into place. By now the
     # omg.exe that started this has exited, so it can be replaced.
     Move-Item -Force "$Work/omg-new.exe" $OmgExe
+    if (Test-Path "$BinDir/x64") { Remove-Item -Recurse -Force "$BinDir/x64" }
+    New-Item -ItemType Directory -Force -Path "$BinDir/x64" | Out-Null
+    Copy-Item -Force "$SrcDir/runtime/x64/*.omg" "$BinDir/x64/"
 } finally {
     Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
 }

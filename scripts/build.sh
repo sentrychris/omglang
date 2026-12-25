@@ -141,18 +141,16 @@ fi
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# Install the runtime files FIRST. The driver reads them from the
-# directory it lives in and builds them into what it generates, so a
-# change to any of them must be in place before the rebuilt binary is
-# generated — otherwise it would be built on a stale runtime. (When
-# bootstrapping, the driver runs from src/ and reads the originals
-# there.)
+# The driver reads the runtime files from the directory it lives in and
+# builds them into what it generates. Those for C and JavaScript are
+# copied now, so that the C route below has the new ones. Those for
+# x86-64 wait until the build is through: until then the driver at hand
+# goes with the ones beside it, because the new ones may need a back end
+# that it does not have yet. (When bootstrapping, the driver runs from
+# src/ and reads the originals there.)
 echo "[2/3] Installing runtime files"
 cp "$SRC_DIR/runtime/omg_rt.h"  "$BIN_DIR/omg_rt.h"
 cp "$SRC_DIR/runtime/omg_rt.js" "$BIN_DIR/omg_rt.js"
-rm -rf "$BIN_DIR/x64"
-mkdir -p "$BIN_DIR/x64"
-cp "$SRC_DIR"/runtime/x64/*.omg "$BIN_DIR/x64/"
 if [ -d "std" ]; then
     rm -rf "$BIN_DIR/std"
     mkdir -p "$BIN_DIR/std"
@@ -175,11 +173,12 @@ if [ "$TARGET" = c ]; then
 else
     echo "[3/3] Building omg$EXE"
     # Twice. The first pass is the new source built by whatever `omg`
-    # was at hand; the second is the new source built by itself, which
-    # is what gets installed. A third pass would write the same bytes:
-    # tests/parity.sh checks exactly that.
+    # was at hand, on the runtime it came with; the second is the new
+    # source and the new runtime, built by itself, which is what gets
+    # installed. A third pass would write the same bytes: tests/parity.sh
+    # checks exactly that.
     mkdir -p "$WORK/stage1/x64"
-    cp "$BIN_DIR"/x64/*.omg "$WORK/stage1/x64/"
+    cp "$SRC_DIR"/runtime/x64/*.omg "$WORK/stage1/x64/"
     "${OMG[@]}" --build "$SRC_DIR/omg.omg" "$WORK/stage1/omg$EXE" --target "$TARGET" >/dev/null
     # Build to a temp name and move into place: the target may be the
     # very program that started this, and some systems refuse to
@@ -194,6 +193,9 @@ else
     fi
     mv -f "$WORK/omg-new$EXE" "$OMG_BIN"
 fi
+rm -rf "$BIN_DIR/x64"
+mkdir -p "$BIN_DIR/x64"
+cp "$SRC_DIR"/runtime/x64/*.omg "$BIN_DIR/x64/"
 
 # Earlier versions of the toolchain were four binaries. `omg` does all
 # of it now; clear out leftovers from an older build.
