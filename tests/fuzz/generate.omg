@@ -9,9 +9,12 @@
 # now and then one of another type is put in, because the back ends guess
 # types to go faster and a wrong guess is what we are after. Loops are
 # counted and procs only call procs made before them, so programs end.
+# Some programs are several files. What a file gets from another one is in
+# reach under a name with a dot in it, "lib7.x1".
 #
 # Types: "int" "float" "str" "bool" "none" "bytes", ["list", T],
-# ["dict", T], ["proc", [T...], T] and ["obj", class number].
+# ["dict", T], ["proc", [T...], T], ["obj", class number], and ["file"] for
+# the name of an import.
 
 alloc gn_below := false     # gn_below(n): 0 .. n-1
 alloc gn_names := 0         # counter for fresh names
@@ -27,6 +30,8 @@ alloc gn_blocks := 0        # blocks around it
 alloc gn_self := -1         # class whose method is being written, or -1
 alloc gn_method_limit := 0  # methods of `self` numbered below this may be called
 alloc gn_plain := 0         # above 0: no procs written inside expressions
+alloc gn_files := []        # files so far: {name, vars, procs, classes}
+alloc gn_members := 0       # counter for the names of members of classes
 
 # Differences that are known and not fixed: see tests/fuzz/known/. What
 # the reference cannot tell while it runs is left out here instead.
@@ -97,6 +102,13 @@ proc fresh(prefix) {
     return prefix + gn_names
 }
 
+# A class can extend one of another file, where the same names are in use.
+# Those of members are not: a class cannot have two of one name.
+proc fresh_member(prefix) {
+    gn_members += 1
+    return prefix + gn_members
+}
+
 # === Building trees =======================================================
 
 proc num(v) {
@@ -110,7 +122,17 @@ proc str(s) {
     return ["str", s, 0]
 }
 
+# The part of a name before its dot, "" when it has none.
+proc owner(name) {
+    alloc dot := str_find(name, ".")
+    return dot < 0 ? "" : name[0:dot]
+}
+
 proc id(name) {
+    alloc file := owner(name)
+    if file != "" {
+        return ["dot", ["id", file, 0], name[length(file) + 1:], 0]
+    }
     return ["id", name, 0]
 }
 
@@ -127,7 +149,7 @@ proc call(f, args) {
 }
 
 proc call_name(name, args) {
-    return ["call", ["id", name, 0], args, 0]
+    return ["call", id(name), args, 0]
 }
 
 proc block(stmts) {
@@ -162,6 +184,10 @@ proc is_proc(t) {
 
 proc is_obj(t) {
     return type_of(t) == 5 and t[0] == "obj"
+}
+
+proc is_file(t) {
+    return type_of(t) == 5 and t[0] == "file"
 }
 
 proc scalar_type() {
@@ -323,8 +349,10 @@ proc add_var(name, type, fixed, least := 1000) {
 # Does the entry at `i` mean something, or has a later one its name?
 proc is_shadowed(i) {
     alloc k := i + 1
+    alloc name := gn_vars[i].name
+    alloc file := owner(name)
     loop k < length(gn_vars) {
-        if gn_vars[k].name == gn_vars[i].name {
+        if gn_vars[k].name == name or gn_vars[k].name == file {
             return true
         }
         k += 1
@@ -503,7 +531,7 @@ proc typed(type, depth) {
     if is_list(type)   { return list_expr(type, depth) }
     if is_dict(type)   { return dict_expr(type, depth) }
     if is_proc(type)   { return anon_proc(type, depth) }
-    if is_obj(type)    { return new_object(type[1], depth) }
+    if is_obj(type)    { return object_expr(type, depth) }
     return leaf(type)
 }
 
@@ -681,6 +709,14 @@ proc method_call(type, depth) {
     for p in some_of(m.params, m.least) {
         append(args, expr(p, depth))
     }
+    if chance(8) {
+        # By a name in a string.
+        return call(["index", target[0], str(m.name), 0], args)
+    }
+    if chance(8) {
+        # As a value, which keeps its object.
+        return call(["index", ["list", [["dot", target[0], m.name, 0]], 0], num(0), 0], args)
+    }
     return call(["dot", target[0], m.name, 0], args)
 }
 
@@ -715,6 +751,34 @@ proc field_read(type) {
         }
     }
     return false
+}
+
+# A copy of an object is one too, also a frozen one or with a field
+# changed.
+proc object_expr(type, depth) {
+    if chance(75) {
+        return new_object(type[1], depth)
+    }
+    alloc pairs := [["spread", expr(type, depth - 1), 0]]
+    for f in members(type[1], "fields") {
+        if chance(25) {
+            append(pairs, [f.name, expr(f.type, depth - 1)])
+        }
+    }
+    alloc node := ["dict", pairs, 0]
+    if chance(15) {
+        node := call_name("freeze", [node])
+    }
+    return node
+}
+
+# The name of something an object of class `c` has, or perhaps not.
+proc member_name(c) {
+    alloc all := members(c, "fields") + members(c, "methods")
+    if length(all) == 0 or chance(10) {
+        return pick(["a", "init", "__call__", "no_such_name"])
+    }
+    return pick(all).name
 }
 
 proc new_object(c, depth) {
@@ -956,6 +1020,12 @@ proc class_name() {
 
 proc bool_expr(depth) {
     alloc d := depth - 1
+    if chance(8) {
+        alloc about := object_question(d)
+        if about != false {
+            return about
+        }
+    }
     alloc op := below(18)
     if op < 5 {
         alloc t := pick(["int", "int", "float", "str"])
@@ -990,6 +1060,29 @@ proc bool_expr(depth) {
         return [pick(["is", "is", "is_not"]), target[0], class_name(), 0]
     }
     return leaf("bool")
+}
+
+# Is it equal, does it have that name?
+proc object_question(depth) {
+    alloc target := some_object()
+    if target == false {
+        return false
+    }
+    alloc op := below(4)
+    if op == 0 {
+        return call_name("has_key", [target[0], str(member_name(target[1]))])
+    }
+    if op == 1 {
+        return [pick(["in", "not_in"]), str(member_name(target[1])), target[0], 0]
+    }
+    alloc other := expr(["obj", target[1]], depth)
+    alloc a := target[0]
+    alloc methods := members(target[1], "methods")
+    if op == 2 and length(methods) > 0 {
+        a := ["dot", a, pick(methods).name, 0]
+        other := ["dot", chance(50) ? other : target[0], pick(methods).name, 0]
+    }
+    return bin(pick(["eq", "ne"]), a, other)
 }
 
 proc membership(d) {
@@ -1068,8 +1161,9 @@ proc comprehension(is_dict, type, depth) {
     alloc var2 := false
     if chance(8) {
         # A name that hides another one for as long as it lasts.
-        alloc names := vars_of("int", false)
+        alloc names := vars_of("int", false) + vars_of(["file"], false)
         if length(names) > 0 { var1 := pick(names) }
+        if owner(var1) != "" { var1 := owner(var1) }
     }
     alloc iter := over[0]
     if chance(12) {
@@ -1134,6 +1228,9 @@ proc list_expr(type, depth) {
         return small_range(d)
     }
     if op == 9 and item == "str" {
+        if length(gn_classes) > 0 and chance(30) {
+            return call_name("dict_keys", [expr(["obj", below(length(gn_classes))], d)])
+        }
         return call_name("dict_keys", [expr(["dict", scalar_type()], d)])
     }
     return leaf(type)
@@ -1189,7 +1286,7 @@ proc proc_body(params, result, size, self_class) {
     }
     if chance(10) {
         # A local that hides a global, declared before anything uses it.
-        alloc names := vars_of("int", true)
+        alloc names := vars_of("int", true) + vars_of(["file"], false)
         if length(names) > 0 {
             alloc name := pick(names)
             alloc t := scalar_type()
@@ -1328,7 +1425,7 @@ proc new_class(stmts) {
     gn_budget := 30
     for i in 0..below(4) {
         alloc t := data_type(1)
-        alloc f := fresh("m")
+        alloc f := fresh_member("a")
         append(fields, [f, literal(t), 0])
         append(cls.fields, {name: f, type: t})
     }
@@ -1347,8 +1444,8 @@ proc new_class(stmts) {
     }
     for i in 0..1 + below(4) {
         gn_budget := 30
-        gn_names += 1
-        alloc m := {name: "m" + gn_names, number: gn_names, params: param_types(), result: data_type(1)}
+        alloc called := fresh_member("m")
+        alloc m := {name: called, number: gn_members, params: param_types(), result: data_type(1)}
         alloc inherited := []
         if parent >= 0 {
             inherited := members(parent, "methods")
@@ -1399,7 +1496,7 @@ proc new_class(stmts) {
     }
     for i in 0..below(3) {
         alloc t := data_type(1)
-        alloc f := fresh("t")
+        alloc f := fresh_member("t")
         append(static_fields, [f, literal(t), 0])
         append(cls.static_fields, {name: f, type: t})
     }
@@ -1408,7 +1505,7 @@ proc new_class(stmts) {
         alloc types := param_types()
         alloc result := data_type(1)
         alloc params := new_params(types)
-        alloc s := fresh("s")
+        alloc s := fresh_member("s")
         append(statics, with_head([s, names_of(params), proc_body(params, result, below(3), -1), 0], params, result, -1))
         append(cls.static_procs, {name: s, params: types, result: result, least: gn_least})
     }
@@ -1470,6 +1567,12 @@ proc statement(stmts) {
     if gn_blocks >= 3 and kind in ["if", "for", "loop", "match", "try", "hot loop"] {
         kind := "assign"
     }
+    if kind == "decl" and chance(5) {
+        return keep_method(stmts)
+    }
+    if kind == "decl" and gn_in_proc and gn_blocks > 0 and chance(8) {
+        return hide_name(stmts)
+    }
     if kind == "decl" {
         alloc t := any_type()
         alloc value := expr(t, 3)
@@ -1507,6 +1610,9 @@ proc statement(stmts) {
     }
     if kind == "store" {
         return store_inside(stmts)
+    }
+    if kind == "facts" and length(gn_files) > 0 and chance(50) {
+        return about_file(stmts)
     }
     if kind == "if" {
         alloc tail := false
@@ -1592,6 +1698,54 @@ proc statement(stmts) {
     }
 }
 
+# An import where it stands, or something that a file does not have or
+# does not let happen.
+proc about_file(stmts) {
+    alloc names := vars_of(["file"], false)
+    if chance(60) or length(names) == 0 {
+        return import_file(stmts, pick(gn_files), false)
+    }
+    alloc name := pick(names)
+    alloc op := below(3)
+    if op == 0 {
+        append(stmts, ["attr_assign", id(name), pick(["x1", "x2", "new"]), num(1), 0])
+    } elif op == 1 {
+        append(stmts, out(["index", id(name), str(pick(["x1", "f3", "nothing"])), 0]))
+    } else {
+        append(stmts, out(["in", str(pick(["x1", "x2", "x3", "caught"])), id(name), 0]))
+    }
+}
+
+# alloc x := object.method
+proc keep_method(stmts) {
+    alloc target := some_object()
+    if target == false or gn_self >= 0 {
+        return none
+    }
+    alloc methods := members(target[1], "methods")
+    if length(methods) == 0 {
+        return none
+    }
+    alloc m := pick(methods)
+    alloc name := fresh("x")
+    append(stmts, decl(name, ["dot", target[0], m.name, 0]))
+    add_var(name, ["proc", m.params, m.result], true)
+}
+
+# In a block, declare a name that is in use outside of it already. If the
+# outer one is a global, the proc has no such global any more: below, it
+# is the proc's own variable or, when the block did not run, nothing.
+proc hide_name(stmts) {
+    alloc t := scalar_type()
+    alloc names := vars_of(t, true) + vars_of(["file"], false)
+    if length(names) == 0 {
+        return none
+    }
+    alloc name := pick(names)
+    append(stmts, decl(name, chance(20) ? id(name) : expr(t, 2)))
+    add_var(name, t, false)
+}
+
 proc aug_value(t) {
     if t == "int" {
         alloc op := pick(["add", "add", "add", "sub", "sub", "mul", "floor_div", "mod", "band", "bor", "bxor", "shl", "shr"])
@@ -1635,6 +1789,15 @@ proc store_inside(stmts) {
     if shared != false and chance(20) {
         target := shared
         fields := [shared[1]]
+    }
+    if target != false and length(fields) > 0 and target != shared and chance(8) {
+        alloc methods := members(target[1], "methods")
+        if length(methods) > 0 {
+            # A field that hides a method.
+            alloc m := pick(methods)
+            append(stmts, ["attr_assign", target[0], m.name, anon_proc(["proc", m.params, m.result], 1), 0])
+            return none
+        }
     }
     if length(fields) > 0 {
         for f in fields {
@@ -1701,6 +1864,15 @@ proc for_loop(stmts) {
     alloc over := loop_over(2)
     alloc var1 := loop_name()
     alloc var2 := false
+    if length(gn_classes) > 0 and chance(5) {
+        # An object's names. What they hold can be anything.
+        alloc object := expr(["obj", below(length(gn_classes))], 1)
+        add_var(var1, "str", false)
+        if chance(50) { var2 := fresh("v") }
+        append(stmts, ["for", var1, object, block(loop_block(1 + below(3))), var2, 0])
+        list_truncate(gn_vars, mark)
+        return none
+    }
     if chance(30) {
         var2 := fresh("v")
         add_var(var1, over[2], false)
@@ -1757,6 +1929,13 @@ proc call_statement(stmts) {
     if op == 3 and length(dicts) > 0 {
         append(stmts, do(call_name("dict_delete", [id(pick(dicts).name), str(pick(KEYS))])))
         return none
+    }
+    if chance(5) {
+        alloc target := some_object()
+        if target != false {
+            append(stmts, out(call_name("dict_delete", [target[0], str(member_name(target[1]))])))
+            return none
+        }
     }
     alloc made := false
     if chance(50) {
@@ -1817,9 +1996,33 @@ proc hot_loop(stmts) {
     add_var(counter, "int", true)
     gn_loops += 1
     gn_blocks += 1
-    alloc body := []
     alloc mark := length(gn_vars)
-    for i in 0..1 + below(4) {
+    alloc body := hot_body(names, counter, 1 + below(4))
+    if chance(35) {
+        # A loop inside, often as the last thing, with a counter that may
+        # become another kind of number on the way.
+        alloc inner := fresh("n")
+        append(stmts, decl(inner, num(0)))
+        add_var(inner, "int", true)
+        mark := length(gn_vars)
+        alloc step := chance(75) ? num(1) : ["fnum", pick(["0.5", "1.0", "1.5"]), 0]
+        append(body, ["assign", inner, chance(85) ? num(0) : ["fnum", "0.0", 0], 0])
+        append(body, ["loop", bin("lt", id(inner), num(1 + below(6))),
+            block([["aug_assign", inner, "add", step, 0]] + hot_body(names, inner, 1 + below(3))), 0])
+        if chance(30) { body := body + hot_body(names, counter, 1) }
+    }
+    list_truncate(gn_vars, mark)
+    gn_loops -= 1
+    gn_blocks -= 1
+    alloc step := ["aug_assign", counter, "add", num(1), 0]
+    append(stmts, ["loop", bin("lt", id(counter), num(pick([3, 8, 20, 40]))), block([step] + body), 0])
+    append(stmts, out(["list", [id(x) for x in names], 0]))
+}
+
+# `n` things that a hot loop does with these variables.
+proc hot_body(names, counter, n) {
+    alloc body := []
+    for i in 0..n {
         alloc name := pick(names)
         alloc t := "int"
         for v in gn_vars {
@@ -1839,25 +2042,49 @@ proc hot_loop(stmts) {
     if chance(15) {
         append(body, ["if", condition(2), block([[pick(["break", "continue"]), 0]]), false, 0])
     }
-    list_truncate(gn_vars, mark)
-    gn_loops -= 1
-    gn_blocks -= 1
-    alloc step := ["aug_assign", counter, "add", num(1), 0]
-    append(stmts, ["loop", bin("lt", id(counter), num(pick([3, 8, 20, 40]))), block([step] + body), 0])
-    append(stmts, out(["list", [id(x) for x in names], 0]))
+    return body
 }
 
 # === Programs =============================================================
 
 # A random program: the list of its statements. `random_below(n)` gives a
 # whole number from 0 to n-1, `cases` says how many cases to write.
+# A program: a list of statements. One in three has other files that it
+# imports; those stand at its start, each as ["file", name, block].
 proc program(random_below, cases) {
     gn_below := random_below
+    gn_classes := []
+    gn_files := []
+    gn_members := 0
+    alloc stmts := []
+    if chance(35) {
+        for i in 1..=1 + below(2) {
+            alloc name := "m" + i + ".omg"
+            append(stmts, ["file", name, block(one_file(name, 1 + below(3)))])
+        }
+    }
+    stmts := stmts + one_file("", cases)
+    if chance(20) {
+        # End with an error that nothing catches.
+        gn_budget := 30
+        append(stmts, pick([
+            ["facts", ["bool", false, 0], 0],
+            do(call_name("raise", [str("user end")])),
+            out(["index", ["list", [], 0], num(0), 0]),
+            out(expr("int", 3))
+        ]))
+    }
+    return stmts
+}
+
+# The statements of one file. It imports all those written before it, and
+# counts its names from the start again, so that many are in use in more
+# than one.
+proc one_file(file, cases) {
     gn_names := 0
     gn_taken := {}
     gn_vars := []
     gn_procs := []
-    gn_classes := []
     gn_result := false
     gn_in_proc := false
     gn_loops := 0
@@ -1867,6 +2094,10 @@ proc program(random_below, cases) {
     gn_plain := 0
     alloc stmts := []
     alloc procs := []
+    for other in gn_files {
+        import_file(stmts, other, true)
+    }
+    alloc first_class := length(gn_classes)
     for i in 0..3 + below(5) {
         alloc t := data_type(2)
         alloc name := fresh("x")
@@ -1891,6 +2122,11 @@ proc program(random_below, cases) {
     }
     for i in 0..cases {
         gn_budget := 70
+        if length(gn_files) > 0 and chance(10) {
+            # Again, under another name. The variables may have other
+            # values by now.
+            import_file(stmts, pick(gn_files), false)
+        }
         if chance(75) {
             alloc name := fresh("case")
             alloc result := data_type(2)
@@ -1907,22 +2143,35 @@ proc program(random_below, cases) {
             append(stmts, guarded(body))
         }
     }
-    if chance(20) {
-        # End with an error that nothing catches.
-        gn_budget := 30
-        append(stmts, pick([
-            ["facts", ["bool", false, 0], 0],
-            do(call_name("raise", [str("user end")])),
-            out(["index", ["list", [], 0], num(0), 0]),
-            out(expr("int", 3))
-        ]))
-    }
     # Procs exist from the start, so they can be written anywhere.
     for p in procs {
         alloc at := below(length(stmts) + 1)
         stmts := stmts[0:at] + [p] + stmts[at:]
     }
+    append(gn_files, {name: file,
+        vars: [v for v in gn_vars if owner(v.name) == "" and is_file(v.type) == false],
+        procs: gn_procs,
+        classes: [{number: n, name: gn_classes[n].name} for n in first_class..length(gn_classes)]})
     return stmts
+}
+
+# An `import`, and what it brings into reach. `with_classes`: call the
+# classes of the file by this name from now on.
+proc import_file(stmts, file, with_classes) {
+    alloc name := fresh("lib")
+    append(stmts, ["import", file.name, name, 0])
+    add_var(name, ["file"], true)
+    for v in file.vars {
+        add_var(name + "." + v.name, v.type, true, v.least)
+    }
+    for p in file.procs {
+        add_var(name + "." + p.name, ["proc", p.params, p.result], true, p.least)
+    }
+    if with_classes {
+        for c in file.classes {
+            gn_classes[c.number].name := name + "." + c.name
+        }
+    }
 }
 
 proc guarded(body) {
