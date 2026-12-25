@@ -801,25 +801,18 @@ proc signals_on_return(p, frame) {
 
 # === Alarms =================================================================
 
-alloc alarm_next       := 0               # the tick of the first of all, or 0
+alloc alarm_next       := 0               # when the first of all is due, on clock_ns, or 0
 
-# Every hundredth of a second, in the interrupt of the timer.
-proc alarm_tick() {
-    if alarm_next == 0 or pit_ticks < alarm_next {
-        return 0
-    }
+# In the interrupt of the timer (timers_tick).
+proc alarms_due(now) {
     alarm_next := 0
     alloc p := proc_list
     loop p != 0 {
         alloc at := __peek64(p + P_ALARM)
         if at != 0 and __peek64(p + P_STATE) == P_RUNNING {
-            if pit_ticks >= at {
+            if now >= at {
                 alloc every := __peek64(p + P_ALARM_EVERY)
-                if every != 0 {
-                    at := max2(at + every, pit_ticks + 1)
-                } else {
-                    at := 0
-                }
+                if every != 0 { at += (__udiv(now - at, every) + 1) * every } else { at := 0 }
                 __poke64(p + P_ALARM, at)
                 proc_signal(p, SIGALRM)
             }
@@ -830,51 +823,52 @@ proc alarm_tick() {
     return 0
 }
 
-# Ticks until the next one, or 0. The current tick is partly over, so this counts
-# one less than was set.
+# Nanoseconds until the next one, or 0 if there is none.
 proc alarm_left(p) {
-    p := __peek64(p + P_LEAD)
-    if __peek64(p + P_ALARM) == 0 {
+    alloc at := __peek64(__peek64(p + P_LEAD) + P_ALARM)
+    if at == 0 {
         return 0
     }
-    return max2(__peek64(p + P_ALARM) - pit_ticks - 1, 0)
+    return max2(at - clock_ns(), 1)
 }
 
-proc alarm_set(p, ticks, every) {
+proc alarm_set(p, length, every) {
     p := __peek64(p + P_LEAD)
     alloc flags := hal_irq_save()
     alloc at := 0
-    if ticks != 0 { at := pit_ticks + ticks }
+    if length != 0 { at := clock_ns() + length }
     __poke64(p + P_ALARM, at)
     __poke64(p + P_ALARM_EVERY, every)
-    if at != 0 and (alarm_next == 0 or at < alarm_next) { alarm_next := at }
+    if at != 0 {
+        if alarm_next == 0 or at < alarm_next { alarm_next := at }
+        timers_arm(0)
+    }
     hal_irq_restore(flags)
     return 0
 }
 
+# Returns the seconds that were left, to the nearest, but not 0 if there was an alarm.
 proc sys_alarm(p, seconds) {
-    p := __peek64(p + P_LEAD)
-    alloc left := 0
-    if __peek64(p + P_ALARM) != 0 {
-        left := max2(__udiv(alarm_left(p) + 50, 100), 1)
+    alloc left := alarm_left(p)
+    alarm_set(p, (seconds & 0xFFFFFFFF) * 1_000_000_000, 0)
+    if left == 0 {
+        return 0
     }
-    seconds := seconds & 0xFFFFFFFF
-    alarm_set(p, time_from_now(seconds, 0), 0)
-    return left
+    return max2(__udiv(left + 500_000_000, 1_000_000_000), 1)
+}
+
+# A part of a microsecond counts as one, so that what is still to come is never 0.
+proc itimer_put_one(at, ns) {
+    alloc us := __udiv(ns + 999, 1000)
+    __poke64(at, __udiv(us, 1_000_000))
+    return __poke64(at + 8, __umod(us, 1_000_000))
 }
 
 # struct itimerval at `at`: the time from one to the next, and until the next.
 # Seconds and microseconds.
 proc itimer_put(p, at) {
-    p := __peek64(p + P_LEAD)
-    alloc left := alarm_left(p)
-    alloc every := __peek64(p + P_ALARM_EVERY)
-    __poke64(at, __udiv(every, 100))
-    __poke64(at + 8, __umod(every, 100) * 10_000)
-    __poke64(at + 16, __udiv(left, 100))
-    __poke64(at + 24, __umod(left, 100) * 10_000)
-    if __peek64(p + P_ALARM) != 0 and left == 0 { __poke64(at + 24, 1) }
-    return 0
+    itimer_put_one(at, __peek64(__peek64(p + P_LEAD) + P_ALARM_EVERY))
+    return itimer_put_one(at + 16, alarm_left(p))
 }
 
 # Of the three timers only the one that counts real time.
@@ -902,8 +896,10 @@ proc sys_setitimer(p, which, unew, uold) {
     if which != 0 or __peek64(buf + 8) < 0 or __peek64(buf + 8) > 999_999 or __peek64(buf + 24) < 0 or __peek64(buf + 24) > 999_999 {
         return 0 - EINVAL
     }
-    alloc every := time_to_ticks(__peek64(buf), __peek64(buf + 8) * 1000)
-    alloc first := time_from_now(__peek64(buf + 16), __peek64(buf + 24) * 1000)
+    __poke64(buf + 8, __peek64(buf + 8) * 1000)
+    __poke64(buf + 24, __peek64(buf + 24) * 1000)
+    alloc every := time_get(buf)
+    alloc first := time_get(buf + 16)
     if every < 0 or first < 0 {
         return 0 - EINVAL
     }
