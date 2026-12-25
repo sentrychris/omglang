@@ -162,6 +162,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `os-boot`, `os-net` | OMG-OS in an emulated machine, alone and on a network (needs `qemu-system-x86_64`) |
 | `ui` | the toolkit: widgets driven by events with no window, pictures of the gallery at two scales, a random user |
 | `edit` | the text editor: files, colours, finding, drafts, running programs, a random user, its window |
+| `term` | the terminal: compared with tmux, keys, pictures, `nano.omg` in it, a random program and user, its window |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side; the compile cache of the macOS job |
 | `docs` | links, headings and template tags in the Markdown pages |

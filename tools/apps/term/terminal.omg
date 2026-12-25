@@ -1,0 +1,340 @@
+;;;omg
+
+# tools/apps/term/terminal.omg
+#
+# The window of the terminal: tabs with a program in each, a menu, and
+# the search. A test makes one without a screen and gives it programs of
+# its own (`o.start`).
+
+import "std/path" as path
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/menus.omg" as menus
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "view.omg" as view
+
+alloc NAME := "Terminal"
+alloc POLL := 8                    # milliseconds between two looks at what the programs say
+alloc HERE := 12                   # and how long to listen to the one that is shown,
+alloc THERE := 4                   # and to each of the others
+alloc QUICK := 1000                # one that ends sooner has something to say that must not vanish
+
+# Holds the tabs' views, of which one is shown.
+class Stage extends core.Widget {
+    proc wide() { return self.best("wide", 0) }
+    proc tall(w) { return self.best("tall", w) }
+    proc best(which, w) {
+        for k in self.kids {
+            if k.shown { return which == "wide" ? k.widths() : k.heights(w) }
+        }
+        return [0, 0]
+    }
+    proc arrange() {
+        for k in self.kids {
+            if k.shown { k.put(self.x, self.y, self.w, self.h) }
+        }
+        return none
+    }
+}
+
+class Terminal {
+    alloc tabs := []               # [{view, program, title, rang, argv}, ...]
+    alloc at := 0
+    alloc ended := false
+
+    # `o` has `argv`, what runs in a tab; `start`, proc(argv, rows,
+    # columns) that starts it and returns a Program; `stays`, true to
+    # keep a tab when its program has ended.
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.size := 13
+        self.set := theme.now.name
+        self.gives_mouse := true
+        self.build()
+        win.on_close := proc() { self.end() }
+        win.every(POLL, proc() { self.poll() })
+        self.new_tab(o.argv, o.stays)
+    }
+
+    proc build() {
+        self.row := ui.set(ui.TabRow([], 0, proc(at) { self.turn_to(at) }), {grow: 1, name: "Terminals"})
+        self.row.on_shut := proc(at) { self.shut(self.tabs[at]) }
+        alloc plus := ui.set(ui.Button("", proc() { self.another() }), {icon: "plus", flat: true, tip: "New tab (Ctrl+Shift+T)"})
+        self.more := ui.set(ui.Button("", proc() { self.open_menu() }), {icon: "menu", flat: true, tip: "Menu"})
+        for b in [self.row, plus, self.more] { b.focusable := false }
+        self.stage := ui.set(Stage(), {grow: 1})
+        self.build_find()
+        self.win.show(ui.set(ui.Column([
+            ui.set(ui.Box(ui.set(ui.Row([self.row, plus, self.more]), {gap: 2})), {fill: "head", pad: 0}),
+            self.stage, self.find_bar
+            ]), {gap: 0}))
+        for key, fn in {
+            "Ctrl+Shift+T": proc() { self.another() },
+            "Ctrl+Shift+W": proc() { self.shut(self.tab()) },
+            "Ctrl+PageDown": proc() { self.turn(1) },
+            "Ctrl+PageUp": proc() { self.turn(-1) },
+            "Ctrl+Shift+C": proc() { self.view().copy() },
+            "Ctrl+Shift+V": proc() { self.view().paste() },
+            "Ctrl+Shift+A": proc() { self.view().select_all() },
+            "Ctrl+Shift+F": proc() { self.show_find() },
+            "Ctrl++": proc() { self.letters(self.size + 1) },
+            "Ctrl+Shift++": proc() { self.letters(self.size + 1) },
+            "Ctrl+=": proc() { self.letters(self.size + 1) },
+            "Ctrl+-": proc() { self.letters(self.size - 1) },
+            "Ctrl+0": proc() { self.letters(13) }
+        } { self.win.shortcut(key, fn) }
+        return none
+    }
+
+    # --- tabs ---
+
+    proc tab() { return self.tabs[self.at] }
+    proc view() { return self.tab().view }
+
+    proc another() { return self.new_tab(self.o.shell, false) }
+    proc new_tab(argv, stays) {
+        alloc t := {program: none, argv: argv, title: "", rang: false, over: false, stays: stays}
+        alloc v := view.View(proc(text) { self.typed(t, text) })
+        t.view := v
+        v.size := self.size
+        v.gives_mouse := self.gives_mouse
+        v.use_set(self.set)
+        v.more_items := proc() { return self.items() }
+        v.on_title := proc(text) {
+            t.title := text
+            self.name_tabs()
+        }
+        v.on_bell := proc() {
+            if t.view.shown == false {
+                t.rang := true
+                self.name_tabs()
+            }
+        }
+        # the size is known as soon as the view has its place
+        v.on_size := proc(rows, columns) {
+            if t.program == none and t.over == false {
+                self.start(t, rows, columns)
+            } elif t.program != none {
+                t.program.size(rows, columns)
+            }
+        }
+        append(self.tabs, t)
+        self.stage.add(v)
+        self.turn_to(length(self.tabs) - 1)
+        return t
+    }
+    proc start(t, rows, columns) {
+        try {
+            t.program := self.o.start(t.argv, rows, columns)
+        } except e {
+            self.finish(t, f"{t.argv[0]} could not be started: {e}")
+        }
+        return none
+    }
+    # Its program is no more, but what it said can still be read.
+    proc finish(t, says) {
+        t.over := true
+        alloc below := t.view.screen.x > 0 ? "\r\n" : ""
+        t.view.feed(string_bytes(f"\x1b[0m\x1b[?25l{below}\x1b[2m{says} Press Enter to close this tab.\x1b[0m"))
+        t.view.refresh()
+        return none
+    }
+    proc typed(t, text) {
+        if t.over {
+            if text == "\r" { self.shut(t) }
+            return none
+        }
+        if t.program != none { t.program.send(text) }
+        return none
+    }
+
+    proc index_of(t) {
+        for i, each in self.tabs {
+            if each.view.id == t.view.id { return i }
+        }
+        return -1
+    }
+    proc shut(t) {
+        alloc i := self.index_of(t)
+        if i < 0 { return none }
+        if t.program != none { t.program.end() }
+        if length(self.tabs) == 1 {
+            self.end()
+            self.win.quit()
+            return none
+        }
+        self.stage.take(t.view)
+        self.tabs := [*self.tabs[0:i], *self.tabs[i + 1:]]
+        return self.turn_to(i < self.at or self.at == length(self.tabs) ? self.at - 1 : self.at)
+    }
+    proc turn(by) {
+        alloc n := length(self.tabs)
+        return self.turn_to((self.at + by + n) % n)
+    }
+    proc turn_to(at) {
+        self.at := at
+        for i, t in self.tabs {
+            if t.view.shown != (i == at) { t.view.show(i == at) }
+        }
+        alloc now := self.tab()
+        now.rang := false
+        self.name_tabs()
+        self.tell_find("")
+        self.win.set_focus(self.view())
+        return none
+    }
+    proc name_of(t) {
+        if t.title != "" { return t.title }
+        return path.basename(t.argv[0])
+    }
+    proc name_tabs() {
+        alloc names := [(t.rang ? "\u2022 " : "") + short(self.name_of(t)) for t in self.tabs]
+        if names != self.row.names or self.at != self.row.at { self.row.set_names(names, self.at) }
+        alloc title := self.name_of(self.tab())
+        if title != self.win.title { self.win.set_title(title) }
+        return none
+    }
+
+    # --- what the programs say ---
+
+    proc poll() {
+        for t in self.tabs[:] {
+            if t.program == none { continue }
+            alloc some := t.program.poll(t.view.shown ? HERE : THERE, proc(b) { t.view.feed(b) })
+            if some or t.view.held_since > 0 { t.view.refresh() }
+            if t.program.running { continue }
+            alloc quick := time_ms() - t.program.since < QUICK
+            t.program := none
+            if t.stays or quick {
+                self.finish(t, "The program has ended.")
+            } else {
+                self.shut(t)
+            }
+            if self.ended { return none }
+        }
+        return none
+    }
+    # The window goes.
+    proc end() {
+        if self.ended { return none }
+        self.ended := true
+        for t in self.tabs {
+            if t.program != none { t.program.end() }
+        }
+        return none
+    }
+
+    # --- the menu ---
+
+    proc letters(size) {
+        self.size := core.most_of(6, core.least_of(size, 40))
+        for t in self.tabs { t.view.set_size(self.size) }
+        return none
+    }
+    proc use_set(name) {
+        self.set := name
+        for t in self.tabs { t.view.use_set(name) }
+        return none
+    }
+    # What the menu of a click with the right button has below its own.
+    proc items() {
+        return [
+            ui.item("Find...", "Ctrl+Shift+F", proc() { self.show_find() }),
+            ui.line(),
+            ui.item("New tab", "Ctrl+Shift+T", proc() { self.another() }),
+            ui.item("Close this tab", "Ctrl+Shift+W", proc() { self.shut(self.tab()) }),
+            ui.line(),
+            ui.item("Larger letters", "Ctrl++", proc() { self.letters(self.size + 1) }),
+            ui.item("Smaller letters", "Ctrl+-", proc() { self.letters(self.size - 1) }),
+            ui.item("Normal letters", "Ctrl+0", proc() { self.letters(13) }),
+            ui.line(),
+            ui.tick("Dark background", self.set == "dark", proc(on) { self.use_set(on ? "dark" : "light") }),
+            ui.tick("Programs can use the mouse", self.gives_mouse, proc(on) {
+                self.gives_mouse := on
+                for t in self.tabs { t.view.gives_mouse := on }
+            })
+        ]
+    }
+    proc open_menu() {
+        return menus.open_at(self.win, self.view().menu_at(-1, -1), self.more.x, self.more.y + self.more.h)
+    }
+
+    # --- finding ---
+
+    proc build_find() {
+        self.find := ui.set(ui.Field("Find", "", proc(x) { self.find_again() }), {icon: "search", hint: "Find", grow: 1})
+        self.find.on_enter := proc(f) { self.find_next(-1) }
+        self.find_bar := ui.set(FindBar(ui.set(ui.Row([
+            self.find,
+            ui.set(ui.Button("", proc() { self.find_next(-1) }), {icon: "up", tip: "The one before (Enter)"}),
+            ui.set(ui.Button("", proc() { self.find_next(1) }), {icon: "down", tip: "The next one (Shift+Enter)"}),
+            ui.set(ui.Button("", proc() { self.hide_find() }), {icon: "close", flat: true, tip: "Close (Escape)"})
+            ]), {gap: 6})), {pad: 8, shown: false})
+        self.find_bar.on_escape := proc() { self.hide_find() }
+        self.find_bar.on_forward := proc() { self.find_next(1) }
+        return none
+    }
+    proc show_find() {
+        alloc s := self.view().selected()
+        if s != "" and has_newline(s) == false { self.find.set_text(s) }
+        self.find_bar.show(true)
+        self.win.set_focus(self.find)
+        self.find.select_all()
+        return none
+    }
+    proc hide_find() {
+        self.find_bar.show(false)
+        self.win.set_focus(self.view())
+        return none
+    }
+    proc wanted() { return [view.small(c) for c in utf8.cps(self.find.text())] }
+    # The text to find has changed: from the end up.
+    proc find_again() {
+        self.view().drop()
+        return self.find_next(-1)
+    }
+    proc find_next(by) {
+        alloc want := self.wanted()
+        alloc found := self.view().find(want, by)
+        return self.tell_find(found or length(want) == 0 ? "" : "There is no other")
+    }
+    proc tell_find(bad) {
+        self.find.bad := bad
+        self.find.damage()
+        return none
+    }
+}
+
+# The size of a window for 24 rows of 80 letters.
+proc usual_size() {
+    alloc r := view.room_for(24, 80, 13)
+    return [r[0], r[1] + 32]
+}
+
+# Escape closes it, and Shift+Enter goes the other way.
+class FindBar extends core.Box {
+    alloc on_escape := none
+    alloc on_forward := none
+    proc key(name, held) {
+        if name == "escape" and held == 0 {
+            self.on_escape()
+            return true
+        }
+        if name == "enter" and held == core.SHIFT {
+            self.on_forward()
+            return true
+        }
+        return false
+    }
+}
+
+proc has_newline(s) { return 10 in string_bytes(s) }
+
+# A title that fits on a tab: the end says more than the beginning.
+proc short(s) {
+    alloc c := utf8.cps(s)
+    if length(c) <= 28 { return s }
+    return "\u2026" + utf8.encode(c[length(c) - 27:])
+}

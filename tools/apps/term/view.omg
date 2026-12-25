@@ -1,0 +1,829 @@
+;;;omg
+
+# tools/apps/term/view.omg
+#
+# A widget that shows a terminal: it draws a Screen, moves back through
+# what has scrolled away, lets the mouse select, and turns keys into
+# what the program behind it is sent. It does not know that program:
+#
+#     alloc v := view.View(proc(text) { ... })       # the user typed this
+#     v.on_size := proc(rows, columns) { ... }
+#     v.feed(bytes)                                  # the program said this
+
+import "../../draw/canvas.omg" as canvas
+import "../../draw/font.omg" as letters
+import "../../lib/utf8.omg" as utf8
+import "../../ui/core.omg" as core
+import "../../ui/scroll.omg" as scroll
+import "../../ui/theme.omg" as theme
+import "../../ui/ui.omg" as ui
+import "../../ui/window.omg" as window
+import "boxes.omg" as boxes
+import "colors.omg" as colors
+import "keys.omg" as keys
+import "screen.omg" as screen
+
+alloc PAD := 5                     # around the cells
+alloc BLINK := 530
+alloc NOTCH := 3                   # rows for a notch of the wheel
+alloc PATIENCE := 200              # how long a program may hold back a picture that it is making
+alloc SETTLE := 60                 # after the last change of the size, before the rows are laid out for it
+alloc PLAIN := 1 << 50             # a look below this has colours only
+
+# What was selected last, in any terminal: for the middle button.
+alloc picked := [""]
+
+class View extends core.Widget {
+    alloc role := "terminal"
+    alloc clips := true
+    alloc name := "Terminal"
+    alloc focusable := true
+    alloc size := 13               # of the letters, at a scale of 1
+    alloc set := "dark"            # one of colors.sets
+    alloc gives_mouse := true      # do programs that ask for the mouse get it?
+    alloc on_size := none          # proc(rows, columns)
+    alloc on_title := none         # proc(text), when the program names itself
+    alloc on_bell := none          # proc()
+
+    alloc top := none              # the row that is shown first while the user looks back; none to follow the program
+    alloc sel := none              # what is selected: [[row, column], [row, column]], the second one not included
+    alloc sel_text := {}           # what rows of it on the screen said when it was made
+    alloc anchor := none           # the same for where the mouse went down
+    alloc by := 0                  # 1 for letters, 2 words, 3 lines
+    alloc pull := 0                # the timer that scrolls while the mouse is outside
+    alloc spot := [0, 0]           # where the mouse is, while a button is down
+    alloc told := 0                # the button that the program has been told of,
+    alloc told_held := 0           # and the keys held down with it
+    alloc cell := none             # the cell that the program has been told of
+    alloc carets := []             # where the picture shows a caret: [[row, column], ...]
+    alloc shape := none            # and which kind of one
+    alloc lit := true
+    alloc lit_at := 0
+    alloc blink := 0
+    alloc held_since := 0
+    alloc rung := false            # the edge shows that the bell rings
+    alloc settling := 0            # the timer for a new size
+    alloc styled := none
+    alloc bells := 0
+    alloc titled := ""
+
+    proc init(fn) {
+        super.init()
+        self.fn := fn
+        self.screen := screen.Screen(24, 80)
+        self.screen.answer := proc(text) { self.fn(text) }
+        self.bar := scroll.ScrollBar()
+        self.kids := [self.bar]
+        self.sized := false
+        self.use_set(self.set)
+    }
+
+    # --- its measure ---
+
+    # Font, and the size of a cell in whole pixels.
+    proc measure() {
+        alloc want := [self.size, theme.now.serial]
+        if self.styled == want { return none }
+        self.styled := want
+        alloc px := self.size * theme.now.scale
+        self.faces := [letters.own("mono", px, (i & 1) != 0, (i & 2) != 0) for i in 0..4]
+        if self.faces[0] == false { raise("no font was found: set OMG_FONTS to the folder tools/draw/fonts") }
+        self.cw := core.most_of(1, floor(letters.advance(self.faces[0], 77) + 0.5))
+        self.ch := self.faces[0].line + theme.px(1)
+        self.base := (self.ch - self.faces[0].asc - self.faces[0].desc + 1) // 2 + self.faces[0].asc
+        return none
+    }
+    proc wide() {
+        self.measure()
+        alloc more := theme.px(PAD) * 2 + theme.px(scroll.BAR)
+        return [self.cw * 10 + more, self.cw * 80 + more]
+    }
+    proc tall(w) {
+        self.measure()
+        return [self.ch * 2 + theme.px(PAD) * 2, self.ch * 24 + theme.px(PAD) * 2]
+    }
+    # [rows, columns] that there is room for.
+    proc room() {
+        alloc rows := (self.h - theme.px(PAD) * 2) // self.ch
+        alloc columns := (self.w - theme.px(PAD) * 2 - theme.px(scroll.BAR)) // self.cw
+        return [core.most_of(1, core.least_of(rows, 1000)), core.most_of(2, core.least_of(columns, 1000))]
+    }
+    proc x0() { return self.x + theme.px(PAD) }
+    proc y0() { return self.y + theme.px(PAD) }
+
+    proc arrange() {
+        self.measure()
+        self.bar.put(self.x + self.w - theme.px(scroll.BAR), self.y, theme.px(scroll.BAR), self.h)
+        if self.w <= 0 or self.h <= 0 { return none }
+        alloc r := self.room()
+        if r[0] == self.screen.h and r[1] == self.screen.w {
+            if self.sized == false { self.fit() }
+            return none
+        }
+        # A window that is dragged has a new size many times a second;
+        # the program and ten thousand rows need only the last one.
+        if self.sized == false or self.win == none { return self.fit() }
+        if self.settling != 0 { self.win.cancel(self.settling) }
+        self.settling := self.win.after(SETTLE, proc() {
+            self.settling := 0
+            self.fit()
+        })
+        return none
+    }
+    # As many rows and columns as there is room for.
+    proc fit() {
+        alloc r := self.room()
+        alloc first := self.sized == false
+        self.sized := true
+        if r[0] == self.screen.h and r[1] == self.screen.w and first == false { return none }
+        self.drop()
+        self.top := none
+        self.screen.resize(r[0], r[1])
+        if self.on_size != none { self.on_size(r[0], r[1]) }
+        return self.refresh()
+    }
+
+    # --- its colours ---
+
+    # "dark" or "light".
+    proc use_set(name) {
+        self.set := name
+        alloc c := colors.sets[name]
+        self.screen.own_colors := [c.text & 0xFFFFFF, c.back & 0xFFFFFF]
+        self.damage()
+        return none
+    }
+    proc set_size(size) {
+        size := core.most_of(6, core.least_of(size, 40))
+        if size == self.size { return none }
+        self.size := size
+        self.changed()
+        return none
+    }
+
+    # --- what the program says ---
+
+    proc feed(b) {
+        self.screen.feed(b)
+        return none
+    }
+
+    # Draw what feed() has changed. A program can ask to hold that back
+    # until its picture is complete, but not for long.
+    proc refresh() {
+        alloc s := self.screen
+        if s.holds {
+            alloc now := self.win == none ? time_ms() : self.win.now()
+            if self.held_since == 0 { self.held_since := now }
+            if now - self.held_since < PATIENCE { return none }
+        }
+        self.held_since := 0
+        if s.title != self.titled {
+            self.titled := s.title
+            if self.on_title != none { self.on_title(s.title) }
+        }
+        if s.bells != self.bells {
+            self.bells := s.bells
+            self.ring()
+        }
+        self.check_selection()
+        alloc first := s.first_row()
+        alloc end := s.end_row()
+        if self.top != none and (self.top < first or s.other != none) {
+            self.top := s.other != none ? none : first
+            self.damage()
+        }
+        self.set_bar()
+        if self.w <= 0 or self.win == none { return none }
+        alloc shape := [s.caret_shown, s.caret_shape]
+        if s.all_touched {
+            self.damage()
+        } else {
+            self.damage_touched()
+            alloc c := [end - s.h + s.y, s.x]
+            if self.carets != [c] or shape != self.shape {
+                for each in [*self.carets, c] { self.damage_rows(each[0], each[0] + 1) }
+            }
+        }
+        self.carets := [[end - s.h + s.y, s.x]]
+        self.shape := shape
+        s.all_touched := false
+        s.touched := list_repeat(false, s.h)
+        return none
+    }
+    proc damage_touched() {
+        alloc s := self.screen
+        alloc n := s.end_row() - s.h
+        alloc from := -1
+        for y in 0..s.h + 1 {
+            alloc on := y < s.h and s.touched[y]
+            if on and from < 0 { from := y }
+            if on == false and from >= 0 {
+                self.damage_rows(n + from, n + y)
+                from := -1
+            }
+        }
+        return none
+    }
+    # The rows from `a` up to `b`, as far as they are in sight.
+    proc damage_rows(a, b) {
+        alloc top := self.first_shown()
+        a := core.most_of(a - top, 0)
+        b := core.least_of(b - top, self.screen.h)
+        if a >= b or self.win == none { return none }
+        alloc y := self.y0() + a * self.ch
+        self.win.damage_rect(self.x, y, self.bar.x, y + (b - a) * self.ch)
+        return none
+    }
+    proc first_shown() { return self.top == none ? self.screen.end_row() - self.screen.h : self.top }
+
+    proc ring() {
+        if self.on_bell != none { self.on_bell() }
+        if self.win == none or self.rung { return none }
+        self.rung := true
+        self.damage()
+        self.win.after(120, proc() {
+            self.rung := false
+            self.damage()
+        })
+        return none
+    }
+
+    # --- moving back ---
+
+    proc set_bar() {
+        alloc s := self.screen
+        alloc total := s.other != none ? s.h : s.end_row() - s.first_row()
+        self.bar.shown := self.bar.set_to(self.first_shown() - s.first_row(), s.h, total)
+        return none
+    }
+    # Show the row `at` first, counted from the oldest one there is.
+    proc roll_to(at) {
+        alloc s := self.screen
+        if s.other != none { return none }
+        alloc last := s.end_row() - s.h
+        alloc to := core.most_of(s.first_row(), core.least_of(s.first_row() + at, last))
+        alloc was := self.first_shown()
+        self.top := to == last ? none : to
+        if to != was {
+            self.damage()
+            self.set_bar()
+        }
+        return none
+    }
+    proc roll(rows) { return self.roll_to(self.first_shown() - self.screen.first_row() + rows) }
+    proc wheel(turn, x, y) {
+        alloc s := self.screen
+        if self.takes_mouse() {
+            alloc at := self.cell_at(x, y)
+            self.send(keys.mouse("wheel", turn, at[1], at[0], 0, s))
+            return true
+        }
+        if s.other != none {
+            # a program over the whole screen, such as less: the arrows do it
+            for i in 0..NOTCH { self.send(keys.of(turn > 0 ? "up" : "down", 0, s)) }
+            return true
+        }
+        self.roll(0 - turn * NOTCH)
+        return true
+    }
+
+    # --- keys ---
+
+    proc send(text) {
+        if text != "" { self.fn(text) }
+        return none
+    }
+
+    proc key(name, held) {
+        # what the program around it has a use for
+        if self.win != none and has_key(self.win.shortcuts, window.key_text(name, held)) { return false }
+        if name == "f10" and held == core.SHIFT { return false }
+        alloc s := self.screen
+        if held == core.SHIFT and s.other == none {
+            if name == "pageup" { return self.rolled(1 - s.h) }
+            if name == "pagedown" { return self.rolled(s.h - 1) }
+            if name == "home" { return self.rolled(s.first_row() - s.end_row()) }
+            if name == "end" { return self.rolled(s.end_row() - s.first_row()) }
+        }
+        alloc text := keys.of(name, held, s)
+        if text == "" { return false }
+        self.to_end()
+        self.send(text)
+        self.light()
+        return true
+    }
+    proc rolled(rows) {
+        self.roll(rows)
+        return true
+    }
+    proc to_end() { return self.top == none ? none : self.roll_to(self.screen.end_row()) }
+
+    proc paste_text(text) {
+        if text == "" { return none }
+        self.to_end()
+        return self.send(keys.paste(text, self.screen))
+    }
+    proc paste() { return self.win == none ? none : self.paste_text(self.win.paste()) }
+
+    # The caret does not blink while the user types.
+    proc light() {
+        if self.lit == false { self.damage_caret() }
+        self.lit := true
+        self.lit_at := self.win == none ? 0 : self.win.now()
+        return none
+    }
+    proc damage_caret() {
+        for each in self.carets { self.damage_rows(each[0], each[0] + 1) }
+        return none
+    }
+    proc focus() {
+        self.light()
+        if self.win != none and self.blink == 0 {
+            self.blink := self.win.every(BLINK, proc() {
+                alloc shape := self.screen.caret_shape
+                alloc steady := shape != 0 and shape % 2 == 0 or self.win.now() - self.lit_at < BLINK
+                alloc now := steady or self.lit == false
+                if now != self.lit { self.damage_caret() }
+                self.lit := now
+            })
+        }
+        if self.screen.tells_focus { self.send("\x1b[I") }
+        self.damage()
+        return none
+    }
+    proc blur() {
+        if self.blink != 0 and self.win != none { self.win.cancel(self.blink) }
+        self.blink := 0
+        self.stop_pull()
+        if self.screen.tells_focus { self.send("\x1b[O") }
+        self.damage()
+        return none
+    }
+
+    # --- the mouse ---
+
+    # Does the mouse belong to the program?
+    proc takes_mouse() {
+        return self.screen.mouse != 0 and self.gives_mouse and self.top == none
+    }
+    # [row, column] of the cell at a pixel, on the screen.
+    proc cell_at(x, y) {
+        alloc r := (y - self.y0()) // self.ch
+        alloc c := (x - self.x0()) // self.cw
+        return [core.most_of(0, core.least_of(r, self.screen.h - 1)), core.most_of(0, core.least_of(c, self.screen.w - 1))]
+    }
+    # The gap between two letters that is nearest: [row, column], with
+    # the row counted as Screen.row() does.
+    proc gap_at(x, y) {
+        alloc r := core.most_of(0, core.least_of((y - self.y0()) // self.ch, self.screen.h - 1))
+        alloc c := (x - self.x0() + self.cw // 2) // self.cw
+        return [self.first_shown() + r, core.most_of(0, core.least_of(c, self.screen.w))]
+    }
+    proc tell_mouse(what, button, x, y) {
+        alloc at := self.cell_at(x, y)
+        if (what == "drag" or what == "move") and at == self.cell { return none }
+        self.cell := at
+        return self.send(keys.mouse(what, button, at[1], at[0], self.told_held, self.screen))
+    }
+
+    proc press(x, y, button, clicks, held) {
+        if self.takes_mouse() and (held & core.SHIFT) == 0 {
+            self.told := button
+            self.told_held := held
+            self.tell_mouse("down", button, x, y)
+            return true
+        }
+        if button == 2 {
+            self.paste_text(picked[0] != "" or self.win == none ? picked[0] : self.win.paste())
+            return true
+        }
+        if button != 1 { return false }
+        alloc at := self.gap_at(x, y)
+        self.spot := [x, y]
+        if (held & core.SHIFT) != 0 and self.sel != none {
+            # the end that is nearer moves
+            alloc far := before(at, self.sel[0]) ? 1 : 0
+            self.anchor := [self.sel[far], self.sel[far]]
+            self.by := 1
+            self.stretch()
+            return true
+        }
+        self.by := (clicks - 1) % 3 + 1
+        alloc on := [at[0], core.least_of(core.most_of((x - self.x0()) // self.cw, 0), self.screen.w - 1)]
+        self.anchor := self.by == 1 ? [at, at] : (self.by == 2 ? self.word_at(on) : self.line_at(on[0]))
+        self.pick(self.anchor[0], self.anchor[1])
+        return true
+    }
+    proc drag(x, y) {
+        self.spot := [x, y]
+        if self.told != 0 { return self.tell_mouse("drag", self.told, x, y) }
+        if self.anchor == none { return none }
+        self.stretch()
+        alloc outside := y < self.y0() or y >= self.y0() + self.screen.h * self.ch
+        if outside == false { return self.stop_pull() }
+        if self.pull == 0 and self.win != none {
+            self.pull := self.win.every(40, proc() {
+                alloc over := self.spot[1] < self.y0()
+                alloc by := over ? self.y0() - self.spot[1] : self.spot[1] - self.y0() - self.screen.h * self.ch
+                self.roll((over ? -1 : 1) * (1 + by // (self.ch * 2)))
+                self.stretch()
+            })
+        }
+        return none
+    }
+    proc release(x, y, button) {
+        if self.told != 0 {
+            alloc was := self.told
+            self.told := 0
+            self.tell_mouse("up", was, x, y)
+            self.told_held := 0
+            return none
+        }
+        self.stop_pull()
+        self.anchor := none
+        if self.sel != none { picked[0] := self.selected() }
+        return none
+    }
+    proc moved(x, y) {
+        if self.takes_mouse() { return self.tell_mouse("move", 0, x, y) }
+        return none
+    }
+    proc stop_pull() {
+        if self.pull != 0 and self.win != none { self.win.cancel(self.pull) }
+        self.pull := 0
+        return none
+    }
+    proc pointer(x, y) { return self.takes_mouse() ? "arrow" : "text" }
+
+    # --- what is selected ---
+
+    # From where the mouse went down to where it is.
+    proc stretch() {
+        if self.anchor == none { return none }
+        alloc at := self.gap_at(self.spot[0], self.spot[1])
+        alloc a := self.anchor[0]
+        alloc b := self.anchor[1]
+        if self.by > 1 {
+            alloc on := [at[0], core.least_of(core.most_of((self.spot[0] - self.x0()) // self.cw, 0), self.screen.w - 1)]
+            alloc w := self.by == 2 ? self.word_at(on) : self.line_at(on[0])
+            return self.pick(before(w[0], a) ? w[0] : a, before(b, w[1]) ? w[1] : b)
+        }
+        return before(at, a) ? self.pick(at, b) : self.pick(a, at)
+    }
+    # Select from one gap up to another. Nothing in between is no selection.
+    proc pick(a, b) {
+        alloc was := self.sel
+        alloc now := before(a, b) ? [self.whole(a, 0), self.whole(b, 1)] : none
+        if now == was { return none }
+        self.sel := now
+        for s in [was, now] {
+            if s != none { self.damage_rows(s[0][0], s[1][0] + 1) }
+        }
+        # to notice when the program writes over it
+        self.sel_text := {}
+        if now != none {
+            alloc end := self.screen.end_row()
+            for n in core.most_of(now[0][0], end - self.screen.h)..core.least_of(now[1][0] + 1, end) {
+                self.sel_text[n] := self.picked_in(n)
+            }
+        }
+        return none
+    }
+    # A gap that is not in the middle of a wide letter.
+    proc whole(at, by) {
+        alloc r := self.screen.row(at[0])
+        if r == none or at[1] <= 0 or at[1] >= length(r.cells) or r.cells[at[1]] != screen.WIDE_TAIL { return at }
+        return [at[0], at[1] + (by > 0 ? 1 : -1)]
+    }
+    # The columns of row n that are selected: [from, to].
+    proc columns_in(n) {
+        alloc s := self.sel
+        if s == none or n < s[0][0] or n > s[1][0] { return none }
+        return [n == s[0][0] ? s[0][1] : 0, n == s[1][0] ? s[1][1] : self.screen.w]
+    }
+    proc picked_in(n) {
+        alloc c := self.columns_in(n)
+        return c == none ? "" : self.screen.text_in([n, c[0]], [n, c[1]])
+    }
+    proc drop() { return self.pick([0, 0], [0, 0]) }
+    # A selection that no longer holds what the user has selected goes.
+    proc check_selection() {
+        if self.sel == none { return none }
+        alloc s := self.screen
+        if self.sel[0][0] < s.first_row() or self.sel[1][0] >= s.end_row() { return self.drop() }
+        alloc n := s.end_row() - s.h
+        for y in 0..s.h {
+            if s.touched[y] and has_key(self.sel_text, n + y) and self.sel_text[n + y] != self.picked_in(n + y) { return self.drop() }
+        }
+        return none
+    }
+    proc selected() { return self.sel == none ? "" : self.screen.text_in(self.sel[0], self.sel[1]) }
+    proc select_all() {
+        alloc s := self.screen
+        alloc n := s.end_row() - 1
+        loop n > s.first_row() and screen.is_empty(s.row(n)) { n -= 1 }
+        self.pick([s.first_row(), 0], [n, s.w])
+        picked[0] := self.selected()
+        return none
+    }
+    # Look for `want`, small letters as numbers, from what is selected on,
+    # up (`by` is -1) or down, and select it. False if there is no more.
+    proc find(want, by) {
+        alloc s := self.screen
+        if length(want) == 0 { return false }
+        alloc first := s.first_row()
+        alloc end := s.end_row()
+        alloc at := self.sel == none ? (by < 0 ? [end, 0] : [first, 0]) : (by < 0 ? self.sel[0] : self.sel[1])
+        alloc n := core.least_of(at[0], end - 1)
+        loop n >= first and n < end {
+            # rows that belong together are searched as one line
+            alloc a := n
+            alloc b := n
+            loop a > first and n - a < 200 and s.row(a - 1).wrapped { a -= 1 }
+            loop b < end - 1 and b - n < 200 and s.row(b).wrapped { b += 1 }
+            alloc line := []
+            alloc places := []
+            for k in a..b + 1 {
+                for x, c in s.row(k).cells {
+                    if c == screen.WIDE_TAIL or c == screen.FILLER { continue }
+                    append(line, small(s.letters_of(c)[0]))
+                    append(places, [k, x])
+                }
+            }
+            append(places, [b, s.w])
+            alloc hit := -1
+            alloc long := length(want)
+            for i in 0..length(line) - long + 1 {
+                if line[i] != want[0] { continue }
+                alloc k2 := 1
+                loop k2 < long and line[i + k2] == want[k2] { k2 += 1 }
+                if k2 < long { continue }
+                if by < 0 and before(places[i], at) == false or by > 0 and before(places[i], at) { continue }
+                hit := i
+                if by > 0 { break }
+            }
+            if hit >= 0 {
+                alloc last := places[hit + long - 1]
+                self.anchor := none
+                self.pick(places[hit], [last[0], last[1] + 1])
+                self.into_sight(places[hit][0])
+                return true
+            }
+            n := by < 0 ? a - 1 : b + 1
+        }
+        return false
+    }
+    proc into_sight(n) {
+        alloc top := self.first_shown()
+        if n >= top and n < top + self.screen.h { return none }
+        return self.roll_to(n - self.screen.first_row() - self.screen.h // 2)
+    }
+    proc copy() {
+        if self.sel != none and self.win != none { self.win.copy(self.selected()) }
+        return none
+    }
+
+    # The line that row n is a part of, wrapped as it may be: the first
+    # row and the last.
+    proc rows_of(n) {
+        alloc s := self.screen
+        alloc a := n
+        alloc b := n
+        loop a > s.first_row() and n - a < 200 and s.row(a - 1).wrapped { a -= 1 }
+        loop b < s.end_row() - 1 and b - n < 200 and s.row(b).wrapped { b += 1 }
+        return [a, b]
+    }
+    proc line_at(n) {
+        alloc r := self.rows_of(n)
+        return [[r[0], 0], [r[1], self.screen.w]]
+    }
+    # The word at a cell: letters and what stands in the names of files and
+    # in addresses, but not a colon or a full stop at its end.
+    proc word_at(at) {
+        alloc rows := self.rows_of(at[0])
+        alloc w := self.screen.w
+        alloc line := []
+        for n in rows[0]..rows[1] + 1 {
+            alloc c := self.screen.row(n).cells
+            for k in 0..w { append(line, k < length(c) ? c[k] : 32) }
+        }
+        alloc i := (at[0] - rows[0]) * w + at[1]
+        alloc a := i
+        alloc b := i + 1
+        if in_word(line[i]) {
+            loop a > 0 and in_word(line[a - 1]) { a -= 1 }
+            loop b < length(line) and in_word(line[b]) { b += 1 }
+            loop b - 1 > i and (line[b - 1] == 46 or line[b - 1] == 58 or line[b - 1] == 44) { b -= 1 }
+        }
+        proc place(k) { return [rows[0] + k // w, k % w] }
+        alloc end := place(b - 1)
+        return [place(a), [end[0], end[1] + 1]]
+    }
+
+    # The menu of the right button. The program around it adds to that.
+    alloc more_items := none       # proc() for a list of items
+    proc menu_at(x, y) {
+        if self.takes_mouse() and x >= 0 { return none }
+        alloc some := self.sel != none
+        proc it(text, key, on, fn) { return ui.set(ui.item(text, key, fn), {enabled: on}) }
+        return proc() {
+            return [
+                it("Copy", "Ctrl+Shift+C", some, proc() { self.copy() }),
+                it("Paste", "Ctrl+Shift+V", true, proc() { self.paste() }),
+                it("Select all", "Ctrl+Shift+A", true, proc() { self.select_all() }),
+                *(self.more_items == none ? [] : self.more_items())
+            ]
+        }
+    }
+    proc menu_spot() { return [self.x0() + self.screen.x * self.cw, self.y0() + (self.screen.y + 1) * self.ch] }
+
+    # --- drawing ---
+
+    proc paint() {
+        alloc s := self.screen
+        alloc set := colors.sets[self.set]
+        canvas.fill(self.x, self.y, self.w, self.h, s.reversed ? set.text : set.back)
+        alloc clip := canvas.get_clip()
+        alloc from := core.most_of(0, (clip[1] - self.y0()) // self.ch)
+        alloc to := core.least_of(s.h, (clip[3] - self.y0() + self.ch - 1) // self.ch)
+        alloc top := self.first_shown()
+        for r in from..to {
+            # a letter that is too high must not reach into another row,
+            # which may be drawn without this one
+            alloc y := self.y0() + r * self.ch
+            alloc was := scroll.clip_to(self.x, y, self.bar.x - self.x, self.ch)
+            if was == none { continue }
+            self.paint_row(top + r, y, set)
+            if top + r == s.end_row() - s.h + s.y { self.paint_caret(y, set) }
+            scroll.clip_back(was)
+        }
+        if self.rung { canvas.frame(self.x, self.y, self.w, self.h, theme.px(2), set.sixteen[3]) }
+        return none
+    }
+
+    proc paint_row(n, y, set) {
+        alloc row := self.screen.row(n)
+        if row == none { return none }
+        alloc cells := row.cells
+        alloc looks := row.looks
+        alloc x := self.x0()
+        alloc cw := self.cw
+        alloc ch := self.ch
+        alloc end := core.least_of(length(cells), self.screen.w)
+        alloc reversed := self.screen.reversed
+        alloc ground := reversed ? set.text : set.back
+        alloc sel := self.columns_in(n)
+        if sel != none and sel[1] > sel[0] {
+            canvas.fill(x + sel[0] * cw, y, (sel[1] - sel[0]) * cw, ch, set.pick)
+        }
+        alloc k := 0
+        loop k < end {
+            alloc look := looks[k]
+            alloc e := k + 1
+            loop e < end and looks[e] == look { e += 1 }
+            alloc c := look == 0 and reversed == false ? [set.text, ground] : colors.of(set, look, reversed)
+            if c[1] != ground {
+                if sel == none or e <= sel[0] or k >= sel[1] {
+                    canvas.fill(x + k * cw, y, (e - k) * cw, ch, c[1])
+                } else {
+                    if k < sel[0] { canvas.fill(x + k * cw, y, (sel[0] - k) * cw, ch, c[1]) }
+                    if e > sel[1] { canvas.fill(x + sel[1] * cw, y, (e - sel[1]) * cw, ch, c[1]) }
+                    # its colour was chosen for what is behind it
+                    alloc a := core.most_of(k, sel[0])
+                    alloc b := core.least_of(e, sel[1])
+                    self.paint_letters(cells, k, a, y, c[0], look)
+                    self.paint_letters(cells, a, b, y, set.text, look)
+                    k := b
+                    if b == e { continue }
+                }
+            }
+            self.paint_letters(cells, k, e, y, c[0], look)
+            k := e
+        }
+        return none
+    }
+    # The letters from column `from` up to `to`, all of one look.
+    proc paint_letters(cells, from, to, y, color, look) {
+        alloc cw := self.cw
+        alloc x := self.x0()
+        alloc f := self.faces[0]
+        if look >= PLAIN {
+            if (look & screen.HIDDEN) != 0 { return none }
+            f := self.faces[((look & screen.BOLD) != 0 ? 1 : 0) + ((look & screen.ITALIC) != 0 ? 2 : 0)]
+        }
+        alloc base := y + self.base
+        for k in from..to {
+            alloc c := cells[k]
+            if c == 32 or c == screen.WIDE_TAIL or c == screen.FILLER { continue }
+            alloc at := x + k * cw
+            if c > 0 and c < 127 {
+                alloc g := letters.glyph_at(f, c, 0)
+                canvas.blit(g[4], g[0], g[1], at + g[2], base + g[3], color)
+            } else {
+                self.paint_other(f, c, at, y, color)
+            }
+        }
+        if look >= PLAIN and to > from {
+            alloc t := boxes.thin(self.ch)
+            if (look & screen.UNDER) != 0 {
+                alloc low := core.least_of(base + t + 1, y + self.ch - t)
+                canvas.fill(x + from * cw, low, (to - from) * cw, t, color)
+            }
+            if (look & screen.STRIKE) != 0 {
+                canvas.fill(x + from * cw, base - self.faces[0].asc * 3 // 10, (to - from) * cw, t, color)
+            }
+        }
+        return none
+    }
+    # A letter that is not on every keyboard, perhaps with marks on it.
+    proc paint_other(f, c, x, y, color) {
+        if boxes.draws(c) { return boxes.draw(c, x, y, self.cw, self.ch, color) }
+        alloc cps := self.screen.letters_of(c)
+        alloc cells := self.screen.wide_at(c) ? 2 : 1
+        # a font that is not made for terminals: in the middle of its place
+        alloc off := floor((cells * self.cw - letters.advance(f, cps[0])) / 2)
+        if off < 0 { off := 0 }
+        alloc g := letters.glyph_at(f, cps[0], 0)
+        x += off
+        y += self.base
+        canvas.blit(g[4], g[0], g[1], x + g[2], y + g[3], color)
+        alloc middle := g[2] * 2 + g[0]
+        alloc high := g[3]
+        for k in 1..length(cps) {
+            alloc m := letters.glyph_at(f, cps[k], 0)
+            alloc left := m[2]
+            alloc up := m[3]
+            # fonts leave it to the program where a mark goes: over the
+            # middle of the letter, and not into it
+            if letters.advance(f, cps[k]) == 0 {
+                left := (middle - m[0]) // 2
+                if up + m[1] < 0 {
+                    if up + m[1] >= high { up := high - m[1] - 1 }
+                    high := up
+                }
+            }
+            canvas.blit(m[4], m[0], m[1], x + left, y + up, color)
+        }
+        return none
+    }
+
+    # In the row at y.
+    proc paint_caret(y, set) {
+        alloc s := self.screen
+        alloc spot := [s.end_row() - s.h + s.y, s.x]
+        if spot not in self.carets { append(self.carets, spot) }
+        if s.caret_shown == false { return none }
+        alloc row := s.rows[s.y]
+        alloc c := s.x < length(row.cells) ? row.cells[s.x] : 32
+        alloc x := self.x0() + s.x * self.cw
+        alloc w := self.cw * (s.x + 1 < length(row.cells) and row.cells[s.x + 1] == screen.WIDE_TAIL ? 2 : 1)
+        alloc t := core.most_of(1, theme.px(1))
+        if self.focused() == false { return canvas.frame(x, y, w, self.ch, t, set.caret) }
+        if self.lit == false { return none }
+        if s.caret_shape == 3 or s.caret_shape == 4 { return canvas.fill(x, y + self.ch - t * 2, w, t * 2, set.caret) }
+        if s.caret_shape >= 5 { return canvas.fill(x, y, t * 2, self.ch, set.caret) }
+        canvas.fill(x, y, w, self.ch, set.caret)
+        if c != 32 and c != screen.WIDE_TAIL {
+            self.paint_letters(row.cells, s.x, s.x + 1, y, set.back, row.looks[s.x])
+        }
+        return none
+    }
+
+    # --- for a screen reader, and for tests ---
+
+    proc value() {
+        alloc s := self.screen
+        alloc n := self.first_shown()
+        alloc out := [s.text_of(n + r) for r in 0..s.h]
+        alloc k := length(out)
+        loop k > 0 and out[k - 1] == "" { k -= 1 }
+        return list_join(out[0:k], "\n")
+    }
+}
+
+# A letter as a small one; only A to Z have one here.
+proc small(c) { return c >= 65 and c <= 90 ? c + 32 : c }
+
+# How wide and high a view is that shows so many rows and columns, for a
+# scale of 1.
+proc room_for(rows, columns, size) {
+    alloc v := View(none)
+    v.size := size
+    v.measure()
+    alloc w := v.cw * columns + theme.px(PAD) * 2 + theme.px(scroll.BAR)
+    alloc h := v.ch * rows + theme.px(PAD) * 2
+    return [ceil(w / theme.now.scale), ceil(h / theme.now.scale)]
+}
+
+# Does place a come before b?
+proc before(a, b) { return a[0] < b[0] or a[0] == b[0] and a[1] < b[1] }
+
+alloc SIGNS := string_bytes("-_./~:@%+=?&#,")
+alloc in_words := [c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 for c in 0..128]
+for sign in SIGNS { in_words[sign] := true }
+proc in_word(c) {
+    if c <= screen.FILLER { return true }             # the second half of a letter, or one with marks
+    if c < 128 { return in_words[c] }
+    return c != 0xA0 and boxes.draws(c) == false and (c < 0x2000 or c > 0x206F) and (c < 0x3000 or c > 0x3003)
+}

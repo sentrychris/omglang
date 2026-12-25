@@ -39,6 +39,7 @@ BESIDE=(
     draw
     ui
     edit
+    term
     gb
     gba
     process
