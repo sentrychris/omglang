@@ -139,6 +139,12 @@ plain Referer=http://one.test/ Cookie=lax=1
 silent Cookie=lax=1
 form Origin=http://one.test Referer=http://one.test/ Content-Type=application/x-www-form-urlencoded <a=1>
 typed Cookie=strict=1; lax=1" "$(curl -s -m 5 "$BR_AT/heard" | sed -n 's/^[A-Z]* [a-z.]*\/say\/\(blank\|plain\|silent\|form\|typed\)/\1/p' | awk '!($1 == "blank" && seen++)')"
+    assert_eq "menus with several lines and sliders do what the mouse says, and tell the page" "a line of a menu that shows several
+not one that is switched off, and nothing changes when it is the same
+the last, and nothing below it
+a slider goes to the mouse
+and stays with it until the button is let go
+in the steps that the page wants" "$(br_at_window controls start)"
     printf '#!/bin/sh\nexec "%s/browser" "$@"\n' "$BR_W" > "$BR_W/direct"
     chmod +x "$BR_W/direct"
     assert_eq "files are saved while the page goes on" "a page may save one file, and goes on where it was
