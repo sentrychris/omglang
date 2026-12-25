@@ -1,0 +1,1177 @@
+;;;omg
+# A filesystem that a program looks after, seen from both sides: a child of this program
+# answers the kernel, and the program itself uses the files.
+#
+#   ufuse              what is as on Linux: both have to print the same
+#   ufuse alone        what only OMG-OS does: programs that hang, die or lie
+#   ufuse mad SEED N   n mounts with wrong answers, killed programs and calls at random
+#
+# tests/os-boot.sh runs all of them on OMG-OS, tests/foreign.sh the first on Linux.
+
+alloc shared := 0                   # both sides see this: [op] how often each request came
+alloc BAD := 1024                   # what the kernel has said to the last lie
+alloc SIZE_SELF := 1032
+alloc req := 0                      # a request and an answer, with room for 1 MiB each
+alloc ans := 0
+alloc room := 0
+alloc st := 0                       # a struct stat
+alloc fuse := 0                     # /dev/fuse
+alloc myself := 0                     # this program, open
+alloc seed := 0
+alloc mad := 0
+
+alloc ROOT := 1
+alloc GOOD := 2
+alloc DIR := 3
+alloc LINK := 4
+alloc PROGRAM := 5
+alloc SECRET := 6
+alloc BROKEN := 7
+alloc PART := 8
+alloc SLOW := 9
+alloc OWN := 10
+alloc EMPTY := 11
+alloc STUCK := 13
+alloc PIPE := 14
+alloc SOCKET := 15
+alloc BIG := 16
+alloc LIES := 100                   # to 199
+alloc MANY := 1000                  # the files in DIR, of which there are 1000
+alloc MORE := 100000                # m0, m1 and so on in the topmost directory
+
+proc call(nr, a, b, c, d) { return __syscall(nr, a, b, c, d, 0, 0) }
+
+proc count(at) {
+    alloc n := 0
+    loop __peek8(at + n) != 0 { n := n + 1 }
+    return n
+}
+
+proc same(a, b) {
+    alloc i := 0
+    loop __peek8(a + i) == __peek8(b + i) {
+        if __peek8(a + i) == 0 { return 1 }
+        i := i + 1
+    }
+    return 0
+}
+
+proc number(at) {
+    alloc n := 0
+    loop __peek8(at) >= 48 and __peek8(at) <= 57 {
+        n := n * 10 + __peek8(at) - 48
+        at := at + 1
+    }
+    return n
+}
+
+proc rnd(n) {
+    seed := (seed * 1000005 + 11) & 0x3FFFFFFFFFF
+    return __umod(__lsr(seed, 16), n)
+}
+
+proc memory(n) { return __syscall(9, 0, n, 3, 34, -1, 0) }
+
+# === What Is There ==========================================================
+
+proc byte_at(nr, at) { return (at * 7 + __lsr(at, 12) + nr) & 255 }
+
+proc size_of(nr) {
+    if nr == GOOD or nr == OWN or nr == SECRET { return 100000 }
+    if nr == LINK { return 4 }
+    if nr == PROGRAM { return __peek64(shared + SIZE_SELF) }
+    if nr == BROKEN { return 5000 }
+    if nr == PART { return 200000 }
+    if nr == STUCK { return 10 }
+    if nr == BIG { return 40000000 }
+    if nr == LIES + 3 { return -5 }
+    if nr == LIES + 4 { return 1 << 60 }
+    if nr >= LIES and nr < LIES + 100 { return 10000 }
+    if nr >= MORE { return nr - MORE }
+    if nr >= MANY { return nr - MANY }
+    return 0
+}
+
+proc mode_of(nr) {
+    if nr == ROOT or nr == DIR { return 0x4000 | 493 }
+    if nr == LINK { return 0xA000 | 511 }
+    if nr == PROGRAM { return 0x8000 | 493 }
+    if nr == SECRET or nr == OWN { return 0x8000 | 384 }
+    if nr == PIPE { return 0x1000 | 420 }
+    if nr == SOCKET { return 0xC000 | 420 }
+    if nr == LIES + 5 { return 420 }
+    if (nr >= LIES + 16 and nr <= LIES + 18) or nr == LIES + 29 { return 0xA000 | 511 }
+    if nr >= LIES + 19 and nr <= LIES + 27 { return 0x4000 | 493 }
+    return 0x8000 | 420
+}
+
+# A struct fuse_attr.
+proc put_attr(at, nr) {
+    __memset(at, 0, 88)
+    __poke64(at, nr)
+    __poke64(at + 8, size_of(nr))
+    __poke64(at + 16, __lsr(max2(size_of(nr), 0) + 4095, 12) * 8)
+    __poke64(at + 24, 1700000001)
+    __poke64(at + 32, 1700000002)
+    __poke64(at + 40, 1700000003)
+    __poke32(at + 48, 111)
+    __poke32(at + 52, 222000000)
+    __poke32(at + 56, 333)
+    if nr == LIES + 30 { __poke32(at + 52, 0xFFFFFFFF) }
+    __poke32(at + 60, mode_of(nr))
+    __poke32(at + 64, 1)
+    if nr == GOOD { __poke32(at + 64, 3) }
+    if nr == LIES + 31 { __poke32(at + 64, 0) }
+    if nr == OWN {
+        __poke32(at + 68, 1000)
+        __poke32(at + 72, 1000)
+    }
+    return 88
+}
+
+proc max2(a, b) {
+    if a > b { return a }
+    return b
+}
+
+proc min2(a, b) {
+    if a < b { return a }
+    return b
+}
+
+# The number of a name, 0 if there is none, or an error. -1000: there will be no answer.
+proc look(dir, name) {
+    if __peek8(name) == 108 and __peek8(name + 1) == 105 and __peek8(name + 2) == 101 and __peek8(name + 3) >= 48 and __peek8(name + 3) <= 57 {
+        return LIES + number(name + 3)
+    }
+    if dir == DIR and __peek8(name) == 110 { return MANY + number(name + 1) }
+    if dir != ROOT { return -2 }
+    if same(name, text("good")) or same(name, text("again")) { return GOOD }
+    if same(name, text("dir")) { return DIR }
+    if __peek8(name) == 109 { return MORE + number(name + 1) }
+    if same(name, text("link")) { return LINK }
+    if same(name, text("program")) { return PROGRAM }
+    if same(name, text("secret")) { return SECRET }
+    if same(name, text("broken")) { return BROKEN }
+    if same(name, text("part")) { return PART }
+    if same(name, text("own")) { return OWN }
+    if same(name, text("empty")) { return EMPTY }
+    if same(name, text("stuck")) { return STUCK }
+    if same(name, text("pipe")) { return PIPE }
+    if same(name, text("socket")) { return SOCKET }
+    if same(name, text("big")) { return BIG }
+    if same(name, text("denied")) { return -13 }
+    if same(name, text("none")) { return 0 }
+    if same(name, text("never")) { return -1000 }
+    if same(name, text("slow")) {
+        sleep(300)
+        return SLOW
+    }
+    return -2
+}
+
+# === The Side That Answers ==================================================
+
+proc answer(unique, error, len) {
+    __poke32(ans, 16 + len)
+    __poke32(ans + 4, error)
+    __poke64(ans + 8, unique)
+    if mad == 0 { return write(fuse, ans, 16 + len) }
+    alloc r := write(fuse, ans, 16 + spoil(len))
+    if r < 0 and rnd(4) != 0 {
+        # Now something that makes sense, so that it goes on.
+        __poke32(ans, 16)
+        __poke32(ans + 4, -5)
+        __poke64(ans + 8, unique)
+        r := write(fuse, ans, 16)
+    }
+    return r
+}
+
+# Change something in an answer, or do not send it.
+proc spoil(len) {
+    if rnd(4) != 0 { return len }
+    alloc what := rnd(9)
+    if what == 0 { __poke64(ans + 8, __peek64(ans + 8) + rnd(5) - 2) }
+    if what == 1 { __poke32(ans + 4, 0 - rnd(600)) }
+    if what == 2 {
+        __poke32(ans + 4, 0 - 1 - rnd(133))
+        len := 0
+        __poke32(ans, 16)
+    }
+    if what == 3 {
+        len := rnd(5000)
+        __poke32(ans, 16 + len)
+    }
+    if what == 4 and len > 0 {
+        len := rnd(len + 1)
+        __poke32(ans, 16 + len)
+    }
+    if what >= 5 {
+        alloc times := 1 + rnd(8)
+        loop times > 0 and len > 0 {
+            alloc at := ans + 16 + rnd(min2(len, 400))
+            if rnd(2) == 0 { __poke8(at, rnd(256)) } else { __poke64(at, special()) }
+            times := times - 1
+        }
+    }
+    if what == 8 and rnd(8) == 0 { quit(1) }
+    if what == 7 and rnd(4) == 0 { sleep(rnd(30)) }
+    return len
+}
+
+proc special() {
+    alloc n := rnd(12)
+    if n == 0 { return 0 }
+    if n == 1 { return -1 }
+    if n == 2 { return 1 << 63 }
+    if n == 3 { return (1 << 63) - 1 }
+    if n == 4 { return 1 }
+    if n == 5 { return 1 << rnd(64) }
+    if n == 6 { return rnd(20) }
+    if n == 7 { return LIES + rnd(40) }
+    if n == 8 { return MANY + rnd(1000) }
+    if n == 9 { return 0x41ED41ED }
+    if n == 10 { return 4096 * rnd(100) }
+    return (rnd(1 << 30) << 32) | rnd(1 << 30)
+}
+
+# What the kernel says to a lie.
+proc lied(r) {
+    __poke64(shared + BAD, r)
+    return r
+}
+
+# Names from place `from` on into at most `room` bytes: those in DIR, or in the topmost
+# directory only one.
+proc put_names(nr, from, most) {
+    alloc at := ans + 16
+    alloc n := 0
+    alloc last := 1000
+    if nr == ROOT { last := 1 }
+    loop from < last and n + 40 <= most {
+        __poke64(at + n, MANY + from)
+        __poke64(at + n + 8, from + 1)
+        __poke32(at + n + 16, 5)
+        __poke32(at + n + 20, 8)
+        __poke64(at + n + 24, 0)
+        __poke8(at + n + 24, 110)
+        __poke8(at + n + 25, 48 + from // 1000)
+        __poke8(at + n + 26, 48 + (from // 100) % 10)
+        __poke8(at + n + 27, 48 + (from // 10) % 10)
+        __poke8(at + n + 28, 48 + from % 10)
+        n := n + 32
+        from := from + 1
+    }
+    return n
+}
+
+# One name of `len` letters.
+proc put_name(n, place, len) {
+    alloc at := ans + 16 + n
+    __poke64(at, 5)
+    __poke64(at + 8, place)
+    __poke32(at + 16, len)
+    __poke32(at + 20, 8)
+    __memset(at + 24, 97, len)
+    __memset(at + 24 + len, 0, 8)
+    return n + ((24 + len + 7) & (-8))
+}
+
+proc lie_names(which, unique, from) {
+    alloc n := 0
+    if from > 0 { return answer(unique, 0, 0) }
+    if which == 19 { n := put_name(0, 1, 0) }
+    if which == 20 { n := put_name(0, 1, 256) }
+    if which == 21 { n := put_name(put_name(0, 5, 3), 5, 4) }
+    if which == 22 { n := put_name(0, 1 << 59, 3) }
+    if which == 23 { n := put_name(0, 1, 30) - 8 }
+    if which == 24 {
+        n := put_name(0, 1, 5)
+        __poke8(ans + 16 + 26, 47)
+    }
+    if which == 25 {
+        n := put_name(0, 1, 5)
+        __poke8(ans + 16 + 26, 0)
+    }
+    if which == 26 {
+        loop n < 8000 { n := put_name(n, n + 1, 20) }
+    }
+    if which == 27 { n := 10 }
+    return lied(answer(unique, 0, n))
+}
+
+proc on_lookup(unique, nr, name) {
+    alloc child := look(nr, name)
+    if child == -1000 { return 0 }
+    if child < 0 { return answer(unique, child, 0) }
+    alloc at := ans + 16
+    __memset(at, 0, 40)
+    __poke64(at, child)
+    if child >= LIES and child < LIES + 100 { __poke64(at, child) }
+    __poke64(at + 16, 1000)
+    __poke64(at + 24, 1000)
+    put_attr(at + 40, child)
+    alloc lie := child - LIES
+    if lie < 0 or lie > 31 { return answer(unique, 0, 128) }
+    if lie == 0 { return lied(answer(unique, 0, 127)) }
+    if lie == 1 { return lied(answer(unique, 0, 129)) }
+    if lie == 2 {
+        __poke64(at, ROOT)
+        put_attr(at + 40, ROOT)
+    }
+    # The next four are no answers at all, and the kernel waits for one after them.
+    if lie == 6 { lied(answer(unique, 5, 0)) }
+    if lie == 7 { lied(answer(unique, -600, 0)) }
+    if lie == 8 { lied(answer(unique, -2, 128)) }
+    if lie == 9 {
+        __poke32(ans, 100)
+        __poke32(ans + 4, 0)
+        __poke64(ans + 8, unique)
+        lied(write(fuse, ans, 144))
+    }
+    if lie >= 6 and lie <= 9 { return answer(unique, -5, 0) }
+    if lie == 10 {
+        __poke64(at, GOOD)
+        __poke32(at + 100, 0x41ED)
+    }
+    if lie == 11 {
+        __poke64(at, DIR)
+        put_attr(at + 40, DIR)
+    }
+    alloc r := answer(unique, 0, 128)
+    if lie == 28 { r := answer(unique, 0, 128) }
+    return lied(r)
+}
+
+proc on_read(unique, nr, at, size) {
+    alloc n := max2(min2(size, size_of(nr) - at), 0)
+    if nr == STUCK { return 0 }
+    if nr == BROKEN or (nr == PART and at + n > 40960) { return answer(unique, -5, 0) }
+    if nr == PROGRAM {
+        __syscall(17, myself, ans + 16, n, at, 0, 0)
+        return answer(unique, 0, n)
+    }
+    if mad != 0 and nr == BIG { n := min2(n, 20000) }
+    alloc i := 0
+    loop i < n {
+        __poke8(ans + 16 + i, byte_at(nr, at + i))
+        i := i + 1
+    }
+    alloc lie := nr - LIES
+    if lie == 13 { return lied(answer(unique, 0, size + 1)) }
+    if lie == 14 { return lied(answer(unique, 0, n - 1)) }
+    if lie == 15 { return lied(answer(unique, 0, 0)) }
+    return answer(unique, 0, n)
+}
+
+proc on_link(unique, nr) {
+    alloc at := ans + 16
+    alloc lie := nr - LIES
+    __memset(at, 97, 5000)
+    if lie == 16 { return lied(answer(unique, 0, 0)) }
+    if lie == 17 {
+        __poke8(at + 3, 0)
+        return lied(answer(unique, 0, 6))
+    }
+    if lie == 18 { return lied(answer(unique, 0, 4096)) }
+    __poke32(at, 0x646F6F67)                                # "good"
+    if lie == 29 {
+        __poke32(at, 0x3265696C)                            # "lie29"
+        __poke8(at + 4, 57)
+        return lied(answer(unique, 0, 5))
+    }
+    return answer(unique, 0, 4)
+}
+
+# One request. Returns 0 at the end.
+proc serve_one() {
+    alloc n := read(fuse, req, 0x100000)
+    if n == -2 or n == -4 or n == -11 { return 1 }          # nobody waits for it any more
+    if n < 0 { return 0 }
+    alloc op := __peek32(req + 4)
+    alloc unique := __peek64(req + 8)
+    alloc nr := __peek64(req + 16)
+    alloc body := req + 40
+    if op < 128 { __poke64(shared + op * 8, __peek64(shared + op * 8) + 1) }
+    if op == 26 {
+        put_init(__peek32(shared + 512))
+        answer(unique, 0, 64)
+    } elif op == 1 {
+        on_lookup(unique, nr, body)
+    } elif op == 3 {
+        __memset(ans + 16, 0, 16)
+        __poke64(ans + 16, 1000)
+        put_attr(ans + 32, nr)
+        answer(unique, 0, 104)
+    } elif op == 14 or op == 27 {
+        __poke64(ans + 16, nr * 3)
+        __poke64(ans + 24, 2)                               # what is in memory stays
+        if nr == LIES + 12 { lied(answer(unique, 0, 15)) } else { answer(unique, 0, 16) }
+    } elif op == 15 {
+        if __peek64(body) != nr * 3 { __poke64(shared + 1040, 1) }
+        on_read(unique, nr, __peek64(body + 8), __peek32(body + 16))
+    } elif op == 28 {
+        if nr >= LIES and nr < LIES + 100 {
+            lie_names(nr - LIES, unique, __peek64(body + 8))
+        } else {
+            answer(unique, 0, put_names(nr, __peek64(body + 8), __peek32(body + 16)))
+        }
+    } elif op == 5 {
+        on_link(unique, nr)
+    } elif op == 17 {
+        __memset(ans + 16, 0, 80)
+        __poke64(ans + 16, 1000)
+        __poke64(ans + 24, 400)
+        __poke64(ans + 32, 300)
+        __poke32(ans + 56, 4096)
+        __poke32(ans + 60, 255)
+        __poke32(ans + 64, 4096)
+        answer(unique, 0, 80)
+    } elif op == 18 or op == 29 {
+        answer(unique, 0, 0)
+    } elif op == 36 {
+        answer(__peek64(body), -4, 0)                       # Linux asks before it lets somebody go
+    } elif op != 2 and op != 42 {
+        answer(unique, -38, 0)
+    }
+    return 1
+}
+
+proc put_init(major) {
+    __memset(ans + 16, 0, 64)
+    if major == 0 { major := 7 }
+    __poke32(ans + 16, major)
+    __poke32(ans + 20, 31)
+    __poke32(ans + 24, 131072)
+    __poke32(ans + 36, 4096)
+    __poke32(ans + 40, 1)
+    return 0
+}
+
+proc serve() {
+    loop serve_one() != 0 { }
+    return quit(0)
+}
+
+# === The Side That Uses Them ================================================
+
+proc mount(fd, how, flags) {
+    alloc at := room + 0x8000
+    __memcpy(at, text("fd="), 3)
+    alloc n := 3
+    if fd >= 10 {
+        __poke8(at + n, 48 + fd // 10)
+        n := n + 1
+    }
+    __poke8(at + n, 48 + fd % 10)
+    __memcpy(at + n + 1, text(how), count(text(how)) + 1)
+    return __syscall(165, text("the-disk"), text("uf"), text("fuse.test"), flags, at, 0)
+}
+
+alloc OPTIONS := ",rootmode=40000,user_id=0,group_id=0,default_permissions,allow_other"
+
+proc umount(flags) { return call(166, text("uf"), flags, 0, 0) }
+
+proc lstat(path) { return call(6, path, st, 0, 0) }
+
+# With a child that answers. Returns its number.
+proc start() {
+    fuse := open(text("/dev/fuse"), 2)
+    alloc r := mount(fuse, OPTIONS, 7)
+    if r != 0 { got("mount", r) }
+    alloc pid := new_child()
+    if pid == 0 { serve() }
+    close(fuse)
+    return pid
+}
+
+proc told(name, path) {
+    alloc r := lstat(path)
+    if r < 0 { return got(name, r) }
+    say(name)
+    say(" = ")
+    say_dec(__peek32(st + 24))
+    say(" ")
+    say_dec(__peek64(st + 48))
+    say(" ")
+    say_dec(__peek64(st + 16))
+    say(" ")
+    say_dec(__peek32(st + 28))
+    say(" ")
+    say_dec(__peek64(st + 64))
+    say_end()
+    return 0
+}
+
+# Whether n bytes at `at` are those of the file from `from` on.
+proc right(nr, at, from, n) {
+    alloc i := 0
+    loop i < n {
+        if __peek8(at + i) != byte_at(nr, from + i) { return i }
+        i := i + 1
+    }
+    return -1
+}
+
+# The whole file in pieces: how much it is, then what comes in the end, and whether it is right.
+proc read_all(name, path, nr, piece) {
+    alloc fd := open(path, 0)
+    if fd < 0 { return got(name, fd) }
+    alloc at := 0
+    alloc wrong := 0
+    alloc n := read(fd, room, piece)
+    loop n > 0 {
+        if right(nr, room, at, n) != -1 { wrong := wrong + 1 }
+        at := at + n
+        n := read(fd, room, piece)
+    }
+    close(fd)
+    say(name)
+    say(" = ")
+    say_dec(at)
+    say(" ")
+    say_dec(n)
+    say(" ")
+    say_dec(wrong)
+    return say_end()
+}
+
+# How many names there are, and a sum that depends on their order.
+proc names(name, path) {
+    alloc fd := open(path, 0x10000)
+    if fd < 0 { return got(name, fd) }
+    alloc many := 0
+    alloc sum := 0
+    alloc n := call(217, fd, room, 3000, 0)
+    loop n > 0 {
+        alloc at := 0
+        loop at < n {
+            alloc entry := room + at + 19
+            alloc i := 0
+            # Linux has "." and ".." only if the other side says so.
+            loop __peek8(entry) != 46 and __peek8(entry + i) != 0 {
+                sum := (sum * 31 + __peek8(entry + i)) & 0xFFFFFFFF
+                i := i + 1
+            }
+            if i > 0 { many := many + 1 }
+            at := at + __peek16(room + at + 16)
+        }
+        n := call(217, fd, room, 3000, 0)
+    }
+    close(fd)
+    say(name)
+    say(" = ")
+    say_dec(many)
+    say(" ")
+    say_dec(sum)
+    say(" ")
+    say_dec(n)
+    return say_end()
+}
+
+proc asked(op) { return __peek64(shared + op * 8) }
+
+# --- the first requests, by hand ---
+
+proc test_talk() {
+    alloc fd := open(text("/dev/fuse"), 2050)
+    fuse := fd
+    got("open", fd > 0)
+    got("poll before it is mounted", poll(fd, 5, 0))
+    got("read before it is mounted", read(fd, req, 0x10000))
+    got("write before it is mounted", write(fd, ans, 16))
+    got("mount without a mode", mount(fd, ",user_id=0,group_id=0,default_permissions,allow_other", 7))
+    got("mount without a user", mount(fd, ",rootmode=40000,group_id=0,default_permissions,allow_other", 7))
+    got("mount with another file", mount(myself, OPTIONS, 7))
+    got("mount with a number that is no file", mount(77, OPTIONS, 7))
+    got("mount", mount(fd, OPTIONS, 7))
+    got("poll", poll(fd, 5, 1000))
+    got("read with too little room", read(fd, req, 8191))
+    alloc n := read(fd, req, 0x10000)
+    got("the first request", __peek32(req + 4))
+    got("its length is right", __peek32(req) == n)
+    got("its version", __peek32(req + 40))
+    alloc unique := __peek64(req + 8)
+    put_init(7)
+    __poke64(ans + 8, unique + 1000)
+    __poke32(ans, 80)
+    __poke32(ans + 4, 0)
+    got("an answer to something else", write(fd, ans, 80))
+    __poke64(ans + 8, unique)
+    got("an answer that is too short", write(fd, ans, 8))
+    __poke32(ans, 81)
+    got("an answer with the wrong length", write(fd, ans, 80))
+    __poke32(ans, 80)
+    __poke32(ans + 4, 5)
+    got("an answer with a wrong error", write(fd, ans, 80))
+    __poke32(ans + 4, 0)
+    got("the answer", write(fd, ans, 80))
+    got("the answer again", write(fd, ans, 80))
+    call(72, fd, 4, 2, 0)                                   # it may wait from now on
+    alloc pid := new_child()
+    if pid == 0 { serve() }
+    close(fd)
+    return pid
+}
+
+proc test_files() {
+    told("the topmost directory", text("uf"))
+    told("a file", text("uf/good"))
+    got("its times", __peek64(st + 72) == 1700000001 and __peek64(st + 88) == 1700000002 and __peek64(st + 104) == 1700000003 and __peek64(st + 96) == 222000000)
+    read_all("all of it", text("uf/good"), GOOD, 5000)
+    read_all("in large pieces", text("uf/good"), GOOD, 0x40000)
+    alloc fd := open(text("uf/good"), 0)
+    got("in the middle", __syscall(17, fd, room, 100, 50001, 0, 0))
+    got("is right", right(GOOD, room, 50001, 100))
+    got("at the end", __syscall(17, fd, room, 100, 99990, 0, 0))
+    got("behind the end", __syscall(17, fd, room, 100, 200000, 0, 0))
+    got("to nowhere", __syscall(17, fd, 8, 100, 0, 0, 0))
+    got("write to it", __syscall(1, fd, room, 100, 0, 0, 0))
+    got("seek", call(8, fd, -10, 2, 0))
+    got("change its mode", call(91, fd, 511, 0, 0))
+    got("flush it", call(74, fd, 0, 0, 0))
+    close(fd)
+    told("another name", text("uf/again"))
+    alloc before := asked(1) + asked(3)
+    told("the same once more", text("uf/good"))
+    got("and nothing was asked for that", asked(1) + asked(3) - before)
+    told("a file with nothing in it", text("uf/empty"))
+    read_all("read it", text("uf/empty"), EMPTY, 100)
+    told("a pipe", text("uf/pipe"))
+    told("a socket", text("uf/socket"))
+    got("open it", open(text("uf/socket"), 0))
+    told("a name that is not there", text("uf/nothing"))
+    told("one with a number of 0", text("uf/none"))
+    told("one that may not be known", text("uf/denied"))
+    told("a file as a directory", text("uf/good/x"))
+    read_all("a file that cannot be read", text("uf/broken"), BROKEN, 100)
+    read_all("one that can be read in part", text("uf/part"), PART, 5000)
+    read_all("the same in large pieces", text("uf/part"), PART, 0x40000)
+    names("a directory", text("uf/dir"))
+    names("the same again", text("uf/dir"))
+    told("a file in it", text("uf/dir/n0077"))
+    read_all("with these", text("uf/dir/n0999"), MANY + 999, 100)
+    told("a link", text("uf/link"))
+    __memset(room, 0, 100)
+    alloc n := call(89, text("uf/link"), room, 100, 0)
+    show("leads to", room, max2(n, 0))
+    read_all("through it", text("uf/link"), GOOD, 60000)
+    got("the numbers of open files were right", __peek64(shared + 1040))
+    return 0
+}
+
+proc test_changes() {
+    got("open to write", open(text("uf/good"), 1))
+    got("make a file", open(text("uf/new"), 65))
+    got("make a directory", call(83, text("uf/new"), 493, 0, 0))
+    got("make a link", call(88, text("good"), text("uf/new"), 0, 0))
+    got("one more name", call(86, text("uf/good"), text("uf/new"), 0, 0))
+    got("remove a file", call(87, text("uf/good"), 0, 0, 0))
+    got("remove a directory", call(84, text("uf/dir"), 0, 0, 0))
+    got("rename", call(82, text("uf/good"), text("uf/new"), 0, 0))
+    got("make it shorter", call(76, text("uf/good"), 5, 0, 0))
+    got("the mode", call(90, text("uf/good"), 511, 0, 0))
+    got("the owner", call(92, text("uf/good"), 1, 1, 0))
+    got("the time", call(280, -100, text("uf/good"), 0, 0))
+    got("may it be written", call(21, text("uf/good"), 2, 0, 0))
+    return got("may it be read", call(21, text("uf/good"), 4, 0, 0))
+}
+
+proc test_space() {
+    got("statfs", call(137, text("uf"), room, 0, 0))
+    got("its kind", __peek64(room))
+    got("blocks", __peek64(room + 16))
+    got("free", __peek64(room + 24))
+    got("the length of a name", __peek64(room + 64))
+    alloc fd := open(text("/proc/mounts"), 0)
+    alloc n := 0
+    alloc more := read(fd, room, 0x8000)
+    loop more > 0 {
+        n := n + more
+        more := read(fd, room + n, 0x8000)
+    }
+    __poke8(room + n, 0)
+    close(fd)
+    alloc at := 0
+    alloc there := 0
+    loop at < n {
+        if __memcmp(room + at, text("the-disk "), 9) == 0 { there := there + 1 }
+        loop at < n and __peek8(room + at) != 10 { at := at + 1 }
+        at := at + 1
+    }
+    return got("in /proc/mounts", there)
+}
+
+proc test_user() {
+    alloc pid := new_child()
+    if pid == 0 {
+        call(106, 1000, 0, 0, 0)
+        call(105, 1000, 0, 0, 0)
+        read_all("as a user: a file of root", text("uf/secret"), SECRET, 1000)
+        read_all("a file of this user", text("uf/own"), OWN, 1000)
+        read_all("a file for all", text("uf/good"), GOOD, 1000)
+        got("umount", umount(0) < 0)
+        got("/dev/fuse", open(text("/dev/fuse"), 2) != 0)
+        quit(0)
+    }
+    return ended("ended", pid)
+}
+
+proc map(path, prot, flags, n) {
+    alloc fd := open(path, 0)
+    alloc at := __syscall(9, 0, n, prot, flags, fd, 0)
+    close(fd)
+    return at
+}
+
+proc test_maps() {
+    alloc at := map(text("uf/dir/n0998"), 1, 2, 4096)
+    got("in memory", right(MANY + 998, at, 0, 998))
+    got("and then zeros", __peek32(at + 998))
+    call(11, at, 4096, 0, 0)
+    at := map(text("uf/again"), 1, 1, 100000)
+    got("shared", right(GOOD, at, 0, 100000))
+    call(11, at, 100000, 0, 0)
+    at := map(text("uf/good"), 3, 2, 100000)
+    __poke64(at + 50000, 0)
+    got("its own copy, up to there", right(GOOD, at, 0, 100000))
+    got("and after it", right(GOOD, at + 50008, 50008, 49992))
+    call(11, at, 100000, 0, 0)
+    read_all("the file has not changed", text("uf/good"), GOOD, 100000)
+    alloc pid := new_child()
+    if pid == 0 {
+        at := map(text("uf/broken"), 1, 2, 5000)
+        got("one that cannot be read", at > 0 or at < -4096)
+        pipe(0)
+        got("give that to the kernel", write(wr, at, 10))
+        got("use it", __peek8(at))
+        quit(0)
+    }
+    ended("ended", pid)
+    return 0
+}
+
+proc run(path) {
+    alloc pid := new_child()
+    if pid == 0 {
+        __poke64(room, path)
+        __poke64(room + 8, text("hello"))
+        __poke64(room + 16, 0)
+        got("exec", call(59, path, room, room + 16, 0))
+        quit(1)
+    }
+    return ended("ended", pid)
+}
+
+# Somebody who waits for a name for which there is no answer.
+proc waiter(path) {
+    alloc pid := new_child()
+    if pid == 0 {
+        close(fuse)                                         # or it waits for itself
+        quit(0 - lstat(path))
+    }
+    sleep(100)
+    return pid
+}
+
+proc test_waits() {
+    alloc a := new_child()
+    if a == 0 { quit(0 - lstat(text("uf/slow"))) }
+    alloc b := new_child()
+    if b == 0 { quit(0 - lstat(text("uf/slow"))) }
+    alloc before := asked(1)
+    told("a slow answer", text("uf/slow"))
+    ended("the second who waits", a)
+    ended("the third", b)
+    alloc pid := waiter(text("uf/never"))
+    got("no answer", wait_for(pid, 1))
+    kill(pid, 15)
+    ended("then somebody ends it", pid)
+    pid := waiter(text("uf/never"))
+    alloc other := waiter(text("uf/never"))
+    got("two of them", wait_for(pid, 1))
+    kill(pid, 9)
+    kill(other, 9)
+    ended("ended", pid)
+    ended("ended", other)
+    return told("others can go on", text("uf/dir/n0001"))
+}
+
+proc main_same() {
+    call(83, text("uf"), 493, 0, 0)
+    alloc pid := test_talk()
+    test_files()
+    test_changes()
+    test_space()
+    test_user()
+    test_maps()
+    run(text("uf/program"))
+    run(text("uf/good"))
+    test_waits()
+    alloc fd := open(text("uf/good"), 0)
+    got("umount while a file is open", umount(0))
+    close(fd)
+    got("umount", umount(0))
+    ended("the program that answers", pid)
+    told("nothing is there", text("uf/good"))
+    return got("remove the directory", call(84, text("uf"), 0, 0, 0))
+}
+
+# === Only on OMG-OS =========================================================
+
+proc lie(which) {
+    alloc path := room + 0x9000
+    __memcpy(path, text("uf/lie"), 7)
+    alloc n := 6
+    if which == 11 {
+        __memcpy(path, text("uf/dir/lie"), 11)
+        n := 10
+    }
+    if which >= 10 {
+        __poke8(path + n, 48 + which // 10)
+        n := n + 1
+    }
+    __poke8(path + n, 48 + which % 10)
+    __poke8(path + n + 1, 0)
+    __poke64(shared + BAD, 777)
+    say("lie ")
+    say_dec(which)
+    say(": ")
+    alloc r := lstat(path)
+    say_dec(r)
+    alloc type := __lsr(__peek32(st + 24), 12)
+    if r == 0 {
+        say(" ")
+        alloc fd := 0
+        if type == 10 {
+            say_dec(call(89, path, room, 5000, 0))
+            say(" ")
+            fd := open(path, 0)
+        } elif type == 4 {
+            fd := open(path, 0x10000)
+            if fd >= 0 {
+                call(217, fd, room, 60, 0)                  # "." and "..", which are the kernel's
+                fd := call(217, fd, room, 5000, 0)
+            }
+        } else {
+            fd := open(path, 0)
+            if fd >= 0 { fd := __syscall(17, fd, room, 100, 9950, 0, 0) }
+        }
+        say_dec(fd)
+    }
+    say(", ")
+    sleep(5)
+    say_dec(__peek64(shared + BAD))
+    say_end()
+    return fd_all()
+}
+
+# "../m17", as seen from uf/dir.
+proc more(n) {
+    alloc path := room + 0x9000
+    __memcpy(path, text("../m"), 4)
+    alloc at := path + 9
+    __poke8(at, 0)
+    loop at > path + 4 {
+        at := at - 1
+        __poke8(at, 48 + n % 10)
+        n := n // 10
+    }
+    return path
+}
+
+proc free_memory() {
+    call(99, room, 0, 0, 0)
+    return __peek64(room + 40) * max2(__peek32(room + 104), 1)
+}
+
+proc main_alone() {
+    call(83, text("uf"), 493, 0, 0)
+    fuse := open(text("/dev/fuse"), 2)
+    got("mount to write", mount(fuse, OPTIONS, 6))
+    got("mount", mount(fuse, OPTIONS, 7))
+    got("mount it again", mount(fuse, OPTIONS, 7))
+    got("umount", umount(0))
+    got("read", read(fuse, req, 0x10000))
+    got("write", write(fuse, ans, 16))
+    got("poll", poll(fuse, 5, 0))
+    got("mount that once more", mount(fuse, OPTIONS, 7))
+    close(fuse)
+    fuse := open(text("/dev/fuse"), 2)
+    got("mount for one user", mount(fuse, ",rootmode=40000,user_id=0,group_id=0,default_permissions", 7))
+    close(fuse)
+
+    alloc pid := start()
+    lstat(text("uf/good"))
+    lstat(text("uf/dir"))
+    alloc i := 0
+    loop i < 32 {
+        lie(i)
+        i := i + 1
+    }
+    read_all("after all that", text("uf/good"), GOOD, 5000)
+    fd_all()
+    got("umount", umount(0))
+    ended("the program that answers", pid)
+
+    # More names than stay in memory, with two files and a directory in use.
+    pid := start()
+    alloc fd := open(text("uf/good"), 0)
+    alloc big := open(text("uf/big"), 0)
+    got("go there", call(80, text("uf/dir"), 0, 0, 0))
+    alloc before := asked(2)
+    alloc wrong := 0
+    i := 0
+    loop i < 6000 {
+        lstat(more(i))
+        if __peek64(st + 48) != i or __peek64(st + 8) != MORE + i { wrong := wrong + 1 }
+        i := i + 1
+    }
+    got("wrong ones", wrong)
+    got("most of them were forgotten", asked(2) - before > 1000)
+    got("the open file", __syscall(17, fd, room, 100, 60000, 0, 0))
+    got("is right", right(GOOD, room, 60000, 100))
+    got("the other one", __syscall(17, big, room, 100, 20000000, 0, 0))
+    got("is right", right(BIG, room, 20000000, 100))
+    told("where this program is", text("n0123"))
+    told("one that was forgotten", more(3))
+    got("back", call(80, text("../.."), 0, 0, 0))
+    close(fd)
+    close(big)
+    got("umount", umount(0))
+    ended("the program that answers", pid)
+
+    pid := start()
+    alloc w := waiter(text("uf/never"))
+    got("umount while somebody waits for an answer", umount(0))
+    ended("who gets", w)
+    ended("the program that answers", pid)
+
+    pid := start()
+    fd := open(text("uf/stuck"), 0)
+    w := new_child()
+    if w == 0 { quit(0 - read(fd, room, 10)) }
+    sleep(100)
+    got("umount while somebody reads", umount(0))
+    got("umount -f", umount(1))
+    ended("who gets", w)
+    got("read it now", read(fd, room, 10))
+    close(fd)
+    ended("the program that answers", pid)
+
+    pid := start()
+    w := waiter(text("uf/never"))
+    fd := open(text("uf/good"), 0)
+    got("read", read(fd, room, 100))
+    big := open(text("uf/big"), 0)
+    kill(pid, 9)
+    ended("the program that answers is killed", pid)
+    ended("who has waited gets", w)
+    told("a file that was there", text("uf/good"))
+    got("what was read before", __syscall(17, fd, room, 100, 0, 0, 0))
+    got("what was not", read(big, room, 100))
+    got("umount", umount(0))
+    close(fd)
+    close(big)
+
+    __poke32(shared + 512, 6)
+    pid := start()
+    ended("an answer with another version", pid)
+    __poke32(shared + 512, 0)
+    told("so nothing is there", text("uf/good"))
+    got("umount", umount(0))
+
+    # It hangs from the start.
+    fuse := open(text("/dev/fuse"), 2)
+    got("mount", mount(fuse, OPTIONS, 7))
+    w := waiter(text("uf/good"))
+    got("nobody answers", wait_for(w, 1))
+    got("/proc/mounts does not wait", open(text("/proc/mounts"), 0) > 0)
+    kill(w, 9)
+    ended("ended", w)
+    w := waiter(text("uf"))
+    close(fuse)
+    fd_all()
+    ended("when it is closed all is over", w)
+    told("and the directory is as before", text("uf"))
+
+    # What it takes comes back.
+    i := 0
+    before := 0
+    loop i < 30 {
+        if i == 10 {
+            sleep(200)
+            before := free_memory()
+        }
+        pid := start()
+        fd := open(text("uf/big"), 0)
+        read(fd, room, 0x10000)
+        w := new_child()
+        if w == 0 {
+            fd := open(text("uf/dir"), 0x10000)
+            loop call(217, fd, room, 3000, 0) > 0 { }
+            quit(0)
+        }
+        wait_for(w, 0)
+        lstat(text("uf/dir/n0001"))
+        w := waiter(text("uf/never"))
+        if i % 3 == 0 { kill(pid, 9) }
+        if i % 3 == 1 { umount(1) }
+        close(fd)
+        if i % 3 == 2 { umount(0) }
+        wait_for(pid, 0)
+        wait_for(w, 0)
+        i := i + 1
+    }
+    sleep(200)
+    alloc less := before - free_memory()
+    if less < 200000 { put(1, "the memory is there again\n") } else { got("memory that is gone", less) }
+    told("nothing is there", text("uf/good"))
+    return got("remove the directory", call(84, text("uf"), 0, 0, 0))
+}
+
+# Closes all but what this program always has.
+proc fd_all() {
+    alloc fd := 3
+    loop fd < 60 {
+        if fd != myself { close(fd) }
+        fd := fd + 1
+    }
+    return 0
+}
+
+# === At Random ==============================================================
+
+proc some_path() {
+    alloc path := room + 0xA000
+    alloc n := rnd(24)
+    alloc s := "uf"
+    if n == 1 { s := "uf/good" }
+    if n == 2 { s := "uf/dir" }
+    if n == 3 { s := "uf/link" }
+    if n == 4 { s := "uf/program" }
+    if n == 5 { s := "uf/part" }
+    if n == 6 { s := "uf/big" }
+    if n == 7 { s := "uf/empty" }
+    if n == 8 { s := "uf/none" }
+    if n == 9 { s := "uf/dir/../link" }
+    if n == 10 { s := "uf/link/x" }
+    if n == 11 { s := "uf/pipe" }
+    if n == 12 { s := "uf/never" }
+    if n == 13 { s := "uf/broken" }
+    __memcpy(path, text(s), count(text(s)) + 1)
+    if n >= 14 {
+        __memcpy(path, text("uf/dir/n0000"), 13)
+        if n >= 18 { __memcpy(path, text("uf/lie00"), 9) }
+        alloc end := path + count(path)
+        __poke8(end - 1, 48 + rnd(10))
+        __poke8(end - 2, 48 + rnd(4))
+    }
+    return path
+}
+
+proc some_calls(times) {
+    loop times > 0 {
+        alloc path := some_path()
+        alloc what := rnd(12)
+        if what <= 1 { lstat(path) }
+        if what == 2 { call(4, path, st, 0, 0) }
+        if what == 3 { call(89, path, room, 100, 0) }
+        if what == 4 { call(137, path, room, 0, 0) }
+        if what == 5 { call(80, path, 0, 0, 0) }
+        if what == 6 { call(80, text("/"), 0, 0, 0) }
+        if what == 7 { __syscall(9, 0, 4096 * (1 + rnd(40)), 1 + rnd(3), 2, open(path, 0), 4096 * rnd(3)) }
+        if what >= 8 {
+            alloc fd := open(path, 0)
+            alloc i := rnd(5)
+            loop fd >= 0 and i > 0 {
+                if rnd(2) == 0 { read(fd, room, rnd(100000)) } else { call(217, fd, room, 5000, 0) }
+                if rnd(4) == 0 { call(8, fd, rnd(300000), 0, 0) }
+                i := i - 1
+            }
+            if rnd(3) != 0 { close(fd) }
+        }
+        times := times - 1
+    }
+    return quit(0)
+}
+
+proc main_mad(from, times) {
+    call(83, text("uf"), 493, 0, 0)
+    alloc round := 0
+    alloc kids := room + 0xB000
+    alloc before := 0
+    loop round < times {
+        if round == 5 { before := free_memory() }
+        seed := from + round
+        alloc mode := rnd(6)
+        mad := 1
+        fuse := open(text("/dev/fuse"), 2)
+        alloc r := mount(fuse, OPTIONS, 7)
+        if r != 0 { got("mount", r) }
+        alloc pid := new_child()
+        if pid == 0 {
+            seed := seed + 7777
+            serve()
+        }
+        mad := 0
+        close(fuse)
+        alloc i := 0
+        loop i < 4 {
+            alloc kid := new_child()
+            if kid == 0 {
+                seed := seed + 1000 * (i + 1)
+                some_calls(60)
+            }
+            __poke64(kids + i * 8, kid)
+            i := i + 1
+        }
+        sleep(20 + rnd(150))
+        if mode == 0 { kill(pid, 9) }
+        if mode == 1 { umount(1) }
+        if mode == 2 { umount(0) }
+        if mode == 3 { sleep(200) }
+        i := 0
+        loop i < 4 {
+            kill(__peek64(kids + i * 8), 9)
+            wait_for(__peek64(kids + i * 8), 0)
+            i := i + 1
+        }
+        umount(1)
+        kill(pid, 9)
+        wait_for(pid, 0)
+        r := umount(0)
+        if r != -22 { got("still there", r) }
+        round := round + 1
+    }
+    sleep(200)
+    alloc less := before - free_memory()
+    if less < 300000 { put(1, "the memory is there again\n") } else { got("memory that is gone", less) }
+    return got("remove the directory", call(84, text("uf"), 0, 0, 0))
+}
+
+proc main(stack) {
+    raw_start()
+    signal(17, 0)
+    room := memory(0x100000)
+    st := memory(4096)
+    req := memory(0x100000)
+    ans := memory(0x101000)
+    shared := __syscall(9, 0, 4096, 3, 33, -1, 0)
+    alloc args := __peek64(stack)
+    if args == 2 {
+        if same(__peek64(stack + 16), text("hello")) {
+            put(1, "a program that came from another program\n")
+            quit(7)
+        }
+    }
+    myself := open(text("/proc/self/exe"), 0)
+    call(5, myself, st, 0, 0)
+    __poke64(shared + SIZE_SELF, __peek64(st + 48))
+    if args == 1 { main_same() }
+    if args == 2 { main_alone() }
+    if args == 4 { main_mad(number(__peek64(stack + 24)), number(__peek64(stack + 32))) }
+    put(1, "fuse done\n")
+    return quit(0)
+}

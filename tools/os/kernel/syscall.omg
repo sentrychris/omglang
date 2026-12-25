@@ -223,6 +223,9 @@ proc sys_open_locked(p, d, path, flags, mode) {
         return 0 - ENOTDIR
     }
     if idx >= 0 {
+        if writing and __peek64(fs_vol_of(idx) + V_READONLY) != 0 and (Ent(fs_node_ent(idx)).mode & MODE_TYPE) == 0 {
+            return 0 - EROFS
+        }
         if fs_may(idx, open_wants(flags)) == 0 {
             return 0 - EACCES
         }
@@ -343,6 +346,7 @@ proc sys_read(p, fd, ubuf, n) {
     if kind == FD_COUNT      { return count_read(p, d, ubuf, n) }
     if kind == FD_TIMER      { return timerfd_read(p, d, ubuf, n) }
     if kind == FD_NOTIFY     { return notify_read(p, d, ubuf, n) }
+    if kind == FD_FUSE       { return talk_read(p, d, ubuf, n) }
     if fd_has_place(kind) == 0 {
         return 0 - EINVAL
     }
@@ -378,6 +382,7 @@ proc file_move(p, d, at, ubuf, n, writing) {
         r := block_move(p, f, pos, ubuf, n, writing)
     } elif writing == OF_READ {
         r := of_move(f, pos, __peek64(p + P_AS), ubuf, n, writing, how)
+        if __peek64(p + P_ASKS) != 0 { r := file_read_on(p, f, pos, ubuf, n, r) }
     } else {
         alloc adds := (__peek64(d + FD_FLAGS) & O_APPEND) != 0
         if adds { pos := __peek64(f + OF_LEN) }
@@ -531,6 +536,7 @@ proc sys_write(p, fd, ubuf, n) {
     if kind == FD_PTY_MASTER { return pty_master_write(p, d, ubuf, n) }
     if kind == FD_SOUND      { return dsp_write(p, d, ubuf, n) }
     if kind == FD_COUNT      { return count_write(p, d, ubuf, n) }
+    if kind == FD_FUSE       { return talk_write(p, d, ubuf, n) }
     if fd_has_place(kind) == 0 {
         return 0 - EINVAL
     }
@@ -663,13 +669,10 @@ proc stat_entry(p, idx, ustat) {
         }
     }
     stat_fill(p, kind | e.mode | (fs_owner_now(idx, e) << 16), size, mtime, 1 + (idx >> NODE_SHIFT), 1 + (idx & NODE_MASK))
-    if Kind(kind_of(fs_vol_of(idx))).whole != 0 {
-        alloc st := __peek64(p + P_BUF)
-        # What is in the tree itself takes no blocks, but a file with something in it
-        # must not look like one that is a hole from end to end.
-        if e.blocks != 0 or size > SMALL_MOST { __poke64(st + 64, e.blocks * FS_BLOCK_SECTORS) }
-        stat_time(st + 72, e.atime)
-        stat_time(st + 104, max2_time(e.ctime, mtime))
+    alloc more := Kind(kind_of(fs_vol_of(idx))).stat
+    if more != 0 and e.kind != ENT_FREE {
+        alloc r := __icall3(more, fs_vol_of(idx), e, __peek64(p + P_BUF))
+        if r != 0 { return r }
     }
     return stat_give(p, ustat)
 }
@@ -743,6 +746,7 @@ proc file_dev(d) {
     if kind == FD_SCREEN { return DEV_SCREEN }
     if kind == FD_EVENTS { return __peek64(file + EQ_SOURCE) }
     if kind == FD_SOUND { return DEV_SOUND }
+    if kind == FD_FUSE { return DEV_FUSE }
     if kind == FD_BLOCK { return block_dev(file) }
     return 0
 }
@@ -781,6 +785,10 @@ proc file_stat(p, d, ustat) {
         if kind == FD_SOUND {
             mode := S_IFCHR_SOME
             owner := owner_pack(0, GROUP_AUDIO)
+        }
+        if kind == FD_FUSE {
+            mode := dev_mode(DEV_FUSE)
+            owner := 0
         }
         if kind == FD_PTY { owner := __peek64(__peek64(d + FD_FILE) + PTY_OWNER) }
         if kind == FD_BLOCK {
@@ -1094,10 +1102,20 @@ proc two_names(p, old_dir, uold, new_dir, unew, how) {
 }
 
 # mount: what is on the partition `usource`, "/dev/sdb1", is in the directory
-# `utarget` from now on. The kernel sees itself what kind of filesystem it is.
-proc sys_mount(p, usource, utarget, flags) {
+# `utarget` from now on. The kernel sees itself what kind of filesystem it is, and wants to
+# know `utype` only if a program looks after it: fuse.omg.
+proc sys_mount(p, usource, utarget, utype, flags, udata) {
     if user_is_root(p) == 0 {
         return 0 - EPERM
+    }
+    if utype != 0 {
+        alloc type := __peek64(p + P_BUF)
+        if copy_cstr_from_user(__peek64(p + P_AS), type, utype, PATH_MAX) < 0 {
+            return 0 - EFAULT
+        }
+        if cstr_eq_omg(type, "fuse") or cstr_starts_omg(type, "fuse.") {
+            return fuse_mount(p, usource, utarget, flags, udata)
+        }
     }
     alloc row := kcalloc(PA_SIZE)
     if row == 0 {
@@ -1131,7 +1149,10 @@ proc sys_umount(p, utarget, flags) {
     if path < 0 {
         return path
     }
-    return mount_out(__peek64(p + P_CWD), path, (flags & 1) != 0 ? DROP_NOW : DROP_IDLE)
+    alloc r := mount_out(__peek64(p + P_CWD), path, (flags & 1) != 0 ? DROP_NOW : DROP_IDLE)
+    # That does not change when a program has answered.
+    if r == 0 - EBUSY { asked_forget(p) }
+    return r
 }
 
 # How much room the disk has on which a file is.
@@ -1209,7 +1230,10 @@ proc statfs_made(p, kind, ustat) {
 proc statfs_put(p, v, ustat) {
     alloc st := __peek64(p + P_BUF)
     __memset(st, 0, 256)
-    fs_space(v, st + 128)
+    alloc r := fs_space(v, st + 128)
+    if r != 0 {
+        return r
+    }
     alloc size := __peek64(st + 128 + 16)
     __poke64(st, Kind(kind_of(v)).magic)
     __poke64(st + 8, size)
@@ -1921,6 +1945,9 @@ proc file_ready(p, d) {
     if kind == FD_PROGRAM {
         return pidfd_ready(__peek64(d + FD_FILE))
     }
+    if kind == FD_FUSE {
+        return talk_poll(__peek64(d + FD_FILE))
+    }
     if kind == FD_DEVICE and __peek64(d + FD_FILE) == DEV_KMSG and __peek64(d + FD_POS) >= klog_next {
         return POLL_OUT
     }
@@ -2119,7 +2146,7 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 138 { return sys_fstatfs(p, a, b) }
     if nr == 162 { return fs_sync_all() * 0 }
     if nr == 306 { return sys_syncfs(p, a) }
-    if nr == 165 { return sys_mount(p, a, b, r10) }
+    if nr == 165 { return sys_mount(p, a, b, c, r10, r8) }
     if nr == 166 { return sys_umount(p, a, b) }
     if nr == 110 { return sys_getppid(p) }
     if nr == 111 { return __peek64(p + P_GROUP) }
@@ -2182,10 +2209,20 @@ proc syscall_dispatch(frame) {
     alloc nr := __peek64(frame + IFRAME_RAX)
     __sti()                                 # not hal_irq_on: see isr_dispatch
     if __peek64(p + P_TRACE) != 0 { nr := trace_call_begins(p, frame, nr) }
-    alloc r := nr < 0 ? __peek64(frame + IFRAME_RAX) : syscall_run(p, nr, __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10), __peek64(frame + IFRAME_R8), __peek64(frame + IFRAME_R9), frame)
-    p := proc_current()                     # execve in a thread: see threads_end
-    if __peek64(p + P_HELD) != 0 { files_let_go(p) }
-    if __peek64(p + P_DIR_KEPT) != 0 { dir_let_go(p) }
+    alloc r := 0
+    alloc again := true
+    loop again {
+        again := false
+        r := nr < 0 ? __peek64(frame + IFRAME_RAX) : syscall_run(p, nr, __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10), __peek64(frame + IFRAME_R8), __peek64(frame + IFRAME_R9), frame)
+        p := proc_current()                 # execve in a thread: see threads_end
+        if __peek64(p + P_HELD) != 0 { files_let_go(p) }
+        if __peek64(p + P_DIR_KEPT) != 0 { dir_let_go(p) }
+        # Some files are looked after by a program, which had to be asked: fuse.omg.
+        if __peek64(p + P_ASKED) != 0 {
+            r := asked_end(p, r)
+            again := r == CALL_ONCE_MORE
+        }
+    }
     signals_make_room(p)
     if r == 0 - ENOSYS and nr >= 0 { call_is_missing(p, nr) }
     if __peek64(p + P_TRACE) != 0 { r := trace_call_ends(p, frame, nr, r) }

@@ -51,6 +51,12 @@ error at once, and `umount -f` ends it all.
 ## Consequences
 
 - The numbers of FUSE become a promise of the kernel, as its system calls are.
+- In the kernel nobody waits for a program with the lock of the filesystem. A
+  call that needs an answer notes the question and fails, the lock is given back,
+  the task waits, and the call is made again (`tools/os/kernel/fuse.omg`). So a
+  call may not have changed anything when it fails, which was the rule before.
+- What a program has said once stays valid until its volume is gone. A
+  filesystem that changes, or that can be written to, needs more than this.
 - Every read goes through two programs more. That is slower than FAT; what was
   read once stays in the kernel's memory.
 - Somebody who wants another filesystem writes a class with six procs
