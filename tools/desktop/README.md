@@ -229,7 +229,8 @@ out, both end.
   or of what the program is for, and press Enter. The right button pins
   a program to the bar. The button below is for leaving: log out, and on
   a machine that [`tools/init`](../init/README.md) has started also
-  restart and switch off. All windows are asked to close first; the user
+  restart and switch off, and restart into Windows or another system that
+  [the firmware](../os/firmware/README.md) of the computer knows. All windows are asked to close first; the user
   is asked about those that are still there after five seconds.
 - **Messages** come up in the corner above the bar for six seconds, and
   stay while the mouse is on them. They wait while a window fills the

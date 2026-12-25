@@ -148,6 +148,12 @@ mv new desktop.toml
 EOF
 chmod +x "$LG/bin/crash" "$LG/bin/russian"
 
+# The firmware of the computer, in files.
+for name in service screen; do
+    mkdir -p "$LG/$name/root/sys/firmware/efi/efivars"
+    "$LG/bin/users_test" firmware "$LG/$name/root"
+done
+
 # Displays that nobody else has, also when the tests run twice at once.
 lg_display=$((200 + $$ % 700))
 (
@@ -173,6 +179,9 @@ assert_eq "it finds the sticks that are plugged in" '[/media/MY STICK, /media/ba
 lg_same service "the service does what it may do, and nothing else"
 assert_eq "and writes the files that it was asked to" "$(printf 'address 10.0.0.5/24\nlayout = "fr"\nlayout = "fr"')" \
     "$(cd "$LG/service/root" && cat etc/network etc/login/omg/desktop.toml home/ada/.config/omg/desktop.toml)"
+assert_eq "somebody restarts the computer" '{"do":"reboot"}' "$(cat "$LG/service/init" 2>&1)"
+assert_eq "and the firmware starts Windows then, once" "07 00 00 00 01 00" \
+    "$(od -An -tx1 "$LG/service/root/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c" | sed 's/^ *//')"
 assert_eq "nobody needs a password for USB sticks" "root --talk" "$(cat "$LG/service/sticks" 2>&1)"
 lg_same screen "a new system asks who uses it, and lets them in"
 assert_eq "home directories are for their owners" "700 700" \
