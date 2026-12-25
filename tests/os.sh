@@ -759,9 +759,31 @@ kernel_files() {
     cat tests/os/around.omg "tests/os/$1.omg"
 }
 
+# kernel_procs <part> <name>...: these procs and constants of one of the kernel's files.
+kernel_procs() {
+    local file="tools/os/kernel/$1.omg"
+    shift
+    awk -v names="$*" '
+        BEGIN { split(names, list, " "); for (i in list) wanted[list[i]] = 1 }
+        { name = $2; sub(/\(.*/, "", name) }
+        $1 == "alloc" && /^alloc/ && name in wanted { print }
+        /^proc / && name in wanted { on = 1 }
+        on { print }
+        on && (/^}/ || /^proc .*}$/) { on = 0 }' "$file"
+}
+
+# Of two procs with one name only the last stays: a stand-in for what the kernel has.
+last_counts() {
+    awk '
+        /^proc / { name = $2; sub(/\(.*/, "", name); count[name]++; on = 1 }
+        { line[NR] = $0; if (on) { of[NR] = name; which[NR] = count[name] } }
+        on && (/^}/ || /^proc .*}$/) { on = 0 }
+        END { for (i = 1; i <= NR; i++) if (!(i in of) || which[i] == count[of[i]]) print line[i] }'
+}
+
 FILES_W="$OS_W/files"
 mkdir -p "$FILES_W"
-kernel_files files > "$FILES_W/files.omg"
+kernel_files files | last_counts > "$FILES_W/files.omg"
 # With few different hashes and few entries in a block of the tree.
 sed -e 's/^alloc HASH_MASK  *:= .*/alloc HASH_MASK := 0x1F/' \
     -e 's/^alloc CHILDREN_MOST  *:= .*/alloc CHILDREN_MOST := 10/' "$FILES_W/files.omg" > "$FILES_W/few.omg"
@@ -851,7 +873,7 @@ section "OMG-OS: filesystems that programs look after"
 
 # The same with a program that answers what the kernel asks: at random, often wrongly or not
 # at all, while memory runs out and signals come.
-kernel_files fuse > "$OS_W/fuse.omg"
+kernel_files fuse | last_counts > "$OS_W/fuse.omg"
 fuse_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/fuse.omg" "$OS_W/fuse" 2>&1)
 if [ "$(file_magic "$OS_W/fuse")" != 7f454c46 ]; then
     fail "tests/os/fuse.omg builds" "$fuse_out"
@@ -860,6 +882,33 @@ elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
 else
     fuse_out=$("$OS_W/fuse" 1 800 2>&1)
     assert_contains "every call ends, nothing wrong is read, and all memory comes back" \
+        "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
+fi
+
+# And one that lets files be changed. Three programs make calls at random, there and on an
+# ordinary filesystem of OMG OS, which has to do the same. Then two calls at the same time, in
+# every order.
+{
+    kernel_files changes
+    kernel_procs users ID_MAX ID_SAME files_uid files_gid user_in_group user_may vol_may ent_may fs_may fs_owns \
+        fs_may_share fs_may_remove fs_may_link fs_new_owner fs_chown_entry fs_chown_locked id_is_bad
+    kernel_procs syscall S_IFREG S_IFDIR S_IFLNK DIRENT_NAME DIR_VOLUMES OPEN_GO_ON dir_next dir_type dir_ino \
+        sys_open_look sys_open_locked sys_open_file file_move file_fill file_set_len file_cut stat_fill stat_time stat_give stat_entry \
+        dirent_put dir_look dir_read sys_fsync
+    kernel_procs dev open_wants
+    kernel_procs linux utimes_set
+} | last_counts > "$OS_W/changes.omg"
+fuse_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/changes.omg" "$OS_W/changes" 2>&1)
+if [ "$(file_magic "$OS_W/changes")" != 7f454c46 ]; then
+    fail "tests/os/changes.omg builds" "$fuse_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/changes.omg builds (not run here)"
+else
+    fuse_out=$("$OS_W/changes" 1 800 2>&1)
+    assert_contains "changes are made once, and all is as on an ordinary filesystem" \
+        "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
+    fuse_out=$("$OS_W/changes" pairs 0 23 2>&1)
+    assert_contains "also when two calls are made at the same time, in every order" \
         "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
 fi
 
