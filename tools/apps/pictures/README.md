@@ -22,6 +22,8 @@ bin/omg --build tools/apps/pictures/pictures.omg omg-pictures
 - **Turned** with `R` and `L`, mirrored with `M`. This does not change
   the file. Photos stand upright from the start when the camera wrote
   down how it was held.
+- **Print...** (Ctrl+P) opens the [window for that](../../print/README.md) with the
+  picture as it is seen.
 - **Save a copy** (Ctrl+S) writes a PNG file of the picture as it is
   turned.
 - **Animated GIFs** move, as fast and as often as they say.
