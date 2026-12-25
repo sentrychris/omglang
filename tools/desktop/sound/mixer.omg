@@ -1,0 +1,496 @@
+;;;omg
+
+# tools/desktop/sound/mixer.omg: several programs' sound made into one.
+#
+# A mixer makes sound a block at a time, each a hundredth of a second,
+# 16 bits, left and right, at the rate it was made for. A stream is what
+# one program sends: samples wait in it until their block comes, are
+# brought to the mixer's rate, and are made louder or softer.
+#
+# Nothing in here knows of sockets or loudspeakers. The server is
+# soundd.omg.
+#
+# A stream at the mixer's own rate and at full volume comes out as it
+# went in, bit for bit.
+
+# As it is: the volume that changes nothing.
+alloc FULL := 65536
+
+# --- from one rate to another
+#
+# Between two samples a wave is where the sum of all the samples around
+# puts it, each weighed by a sinc function that a window brings to an
+# end after some samples to either side (the "windowed sinc" filter).
+# The weights only depend on how far between two samples we are, and
+# with two whole-numbered rates there are only so many places for that.
+
+alloc AROUND := 32             # samples that are looked at for each new one
+alloc MOST_WEIGHTS := 32768    # beyond, the nearest place is taken
+alloc PI := 3.141592653589793
+
+# The window's edge: Bessel's function I0.
+proc bessel(x) {
+    alloc sum := 1.0
+    alloc term := 1.0
+    alloc k := 1.0
+    loop term > sum * 0.000000001 {
+        term := term * (x / (2.0 * k)) * (x / (2.0 * k))
+        sum += term
+        k += 1.0
+    }
+    return sum
+}
+
+proc gcd(a, b) {
+    loop b != 0 {
+        alloc rest := a % b
+        a := b
+        b := rest
+    }
+    return a
+}
+
+# How to get from rate `from` to rate `to`.
+#   taps      samples looked at for each new one
+#   places    how many places between two samples have weights
+#   weights   taps for each place, 32768 in all
+proc converter(from, to) {
+    # Going down, what the lower rate cannot carry has to go: the
+    # filter gets that much longer.
+    alloc taps := AROUND
+    alloc cut := 1.0
+    if from > to {
+        taps := (AROUND * from + to - 1) // to
+        taps += taps % 2
+        cut := float(to) / from
+    }
+    alloc half := taps // 2
+    alloc places := to // gcd(from, to)
+    if places * taps > MOST_WEIGHTS {
+        places := MOST_WEIGHTS // taps
+    }
+    alloc weights := list_repeat(0, places * taps)
+    alloc line := list_repeat(0.0, taps)
+    alloc edge := bessel(8.0)
+    alloc p := 0
+    loop p < places {
+        alloc sum := 0.0
+        alloc k := 0
+        loop k < taps {
+            # how far this sample is from the place, in samples
+            alloc d := float(k - half + 1) - float(p) / places
+            alloc x := PI * d * cut
+            alloc w := cut
+            if x > 0.000001 or x < -0.000001 {
+                w := cut * sin(x) / x
+            }
+            alloc e := d / half
+            alloc inside := 1.0 - e * e
+            w := inside > 0.0 ? w * bessel(8.0 * sqrt(inside)) / edge : 0.0
+            line[k] := w
+            sum += w
+            k += 1
+        }
+        # Whole numbers, and all together exactly 32768, so that a wave
+        # that stands still stays where it is.
+        alloc left := 32768
+        k := 0
+        loop k < taps {
+            alloc v := int(round(line[k] / sum * 32768.0))
+            weights[p * taps + k] := v
+            left -= v
+            k += 1
+        }
+        weights[p * taps + half - 1 + (2 * p >= places ? 1 : 0)] += left
+        p += 1
+    }
+    return {from: from, to: to, taps: taps, places: places, weights: weights}
+}
+
+# --- streams
+
+# options: rate, channels (1 or 2), and in bytes:
+#   most      as much as may wait here
+#   target    as much as should wait here
+#   start     no sound before this much has come (and again after
+#             having run dry)
+#   step      do not ask for less than this
+proc stream(id, options) {
+    alloc frame := 2 * options.channels
+    return {
+        id: id, rate: options.rate, channels: options.channels, frame: frame,
+        most: options.most, target: options.target, start: options.start, step: options.step,
+        # what waits: the bytes at `at` up to `end`
+        wait: bytes_repeat(0, 16384), at: 0, end: 0,
+        came: 0,               # bytes that came in all
+        read: 0,               # bytes that were played in all
+        asked: 0,              # bytes asked for that have not come yet
+        lost: 0,               # bytes there was no room for
+        skip: 0,               # bytes to throw away before the next moment
+        playing: false, held: false, dry: false, short: false,
+        last: 0,               # the block that held the end of its sound, and
+        # the moment in it: counted from the mixer's start
+        volume: [FULL, FULL], muted: false,
+        now_left: FULL, now_right: FULL,
+        conv: false, between: 0, ring: 0, before_left: [], before_right: []
+    }
+}
+
+proc waiting(s) {
+    return s.end - s.at
+}
+
+# Take in sound: the bytes of `b` from `from` up to `to`. Returns how
+# many there was room for.
+proc put(s, b, from, to) {
+    alloc have := s.end - s.at
+    alloc n := to - from
+    s.came += n
+    s.asked := s.asked > n ? s.asked - n : 0
+    alloc lost := n < s.skip ? n : s.skip
+    s.skip -= lost
+    s.read += lost
+    from += lost
+    n -= lost
+    if n > s.most - have {
+        # Whole moments are lost, or left would become right.
+        lost := n - (s.most - have)
+        s.skip := (s.frame - lost % s.frame) % s.frame
+        s.read += lost
+        s.lost += lost
+        n -= lost
+    }
+    if s.end + n > length(s.wait) {
+        if (have + n) * 2 > length(s.wait) {
+            alloc wider := bytes_repeat(0, (have + n) * 2)
+            bytes_copy(s.wait, s.at, wider, 0, have)
+            s.wait := wider
+        } else {
+            bytes_copy(s.wait, s.at, s.wait, 0, have)
+        }
+        s.at := 0
+        s.end := have
+    }
+    bytes_copy(b, from, s.wait, s.end, n)
+    s.end += n
+    return n
+}
+
+# How many bytes to ask the program for now; 0 for none yet.
+proc wanted(s) {
+    alloc n := s.target - (s.end - s.at) - s.asked
+    if n < s.step or n <= 0 {
+        return 0
+    }
+    n -= n % s.frame
+    s.asked += n
+    return n
+}
+
+# Throw away what waits.
+proc flush(s) {
+    alloc n := s.end - s.at
+    n -= n % s.frame
+    s.read += n
+    s.at += n
+    s.playing := false
+    return none
+}
+
+# Play what there is, however little.
+proc start(s) {
+    if s.end - s.at >= s.frame {
+        s.playing := true
+    }
+    return none
+}
+
+# --- volume
+
+# What to multiply with, 65536 for as it is. Ears hear steps of a volume
+# as equal when each is a certain part more, so PulseAudio takes the
+# third power, and so do we: half the volume is an eighth of the wave.
+proc gain(volume) {
+    if volume >= 4 * FULL {
+        volume := 4 * FULL
+    }
+    return ((volume * volume >> 16) * volume) >> 16
+}
+
+# --- mixing
+
+proc mixer(rate) {
+    alloc block := rate // 100
+    return {
+        rate: rate, block: block, made: 0,
+        streams: [], ways: {},
+        volume: [FULL, FULL], muted: false, now_left: FULL, now_right: FULL,
+        sum: list_repeat(0, block * 2),
+        left: list_repeat(0, block), right: list_repeat(0, block)
+    }
+}
+
+alloc MOST_WAYS := 16
+
+proc add(m, s) {
+    if s.rate != m.rate {
+        alloc key := f"{s.rate}"
+        if not has_key(m.ways, key) {
+            if length(m.ways) >= MOST_WAYS {
+                m.ways := {}
+            }
+            m.ways[key] := converter(s.rate, m.rate)
+        }
+        s.conv := m.ways[key]
+        s.before_left := list_repeat(0, s.conv.taps)
+        s.before_right := s.channels == 2 ? list_repeat(0, s.conv.taps) : []
+    }
+    # no sliding up to the volume at the start
+    s.now_left := s.muted ? 0 : gain(s.volume[0])
+    s.now_right := s.muted ? 0 : gain(s.volume[1])
+    append(m.streams, s)
+    return none
+}
+
+proc remove(m, s) {
+    alloc i := 0
+    loop i < length(m.streams) {
+        if m.streams[i].id == s.id {
+            list_pop(m.streams, i)
+            return none
+        }
+        i += 1
+    }
+    return none
+}
+
+# Read `n` samples that lie `step` bytes apart onto the end of `out`.
+proc unpack(b, at, step, n, out) {
+    alloc i := 0
+    loop i < n {
+        alloc v := b[at] | (b[at + 1] << 8)
+        append(out, v >= 32768 ? v - 65536 : v)
+        at += step
+        i += 1
+    }
+    return none
+}
+
+proc unpack_into(b, at, step, n, out) {
+    alloc i := 0
+    loop i < n {
+        alloc v := b[at] | (b[at + 1] << 8)
+        out[i] := v >= 32768 ? v - 65536 : v
+        at += step
+        i += 1
+    }
+    return none
+}
+
+# New samples for one channel: `count` of them from the samples in
+# `src`, which begin with those from before.
+proc convert(c, src, between, count, out) {
+    alloc taps := c.taps
+    alloc places := c.places
+    alloc weights := c.weights
+    alloc from := c.from
+    alloc to := c.to
+    alloc first := 0
+    alloc i := 0
+    loop i < count {
+        alloc w := between * places // to * taps
+        alloc sum := 16384
+        alloc k := 0
+        loop k < taps {
+            sum += src[first + k] * weights[w + k]
+            k += 1
+        }
+        out[i] := sum >> 15
+        between += from
+        loop between >= to {
+            between -= to
+            first += 1
+        }
+        i += 1
+    }
+    return none
+}
+
+# The next samples of one stream, in m.left and m.right (the same list
+# for a stream of one channel). Returns how many there are before the
+# stream runs dry.
+proc fetch(m, s) {
+    alloc block := m.block
+    alloc have := (s.end - s.at) // s.frame
+    alloc c := s.conv
+    alloc need := block
+    if c != false {
+        need := (s.between + c.from * block) // c.to
+    }
+    alloc n := have < need ? have : need
+    s.short := have < need
+    alloc sounding := block
+    if c == false {
+        unpack_into(s.wait, s.at, s.frame, n, m.left)
+        if s.channels == 2 {
+            unpack_into(s.wait, s.at + 2, s.frame, n, m.right)
+        }
+        sounding := n
+    } else {
+        # After the last sample the filter still rings: it has half its
+        # length to go.
+        if n > 0 {
+            s.ring := c.taps // 2
+        }
+        alloc silent := need - n
+        if silent > 0 {
+            if silent > s.ring {
+                sounding := (n + s.ring) * c.to // c.from
+                sounding := sounding > block ? block : sounding
+                silent := s.ring
+            }
+            s.ring -= silent
+        }
+        alloc lists := [s.before_left, s.before_right]
+        alloc ch := 0
+        loop ch < s.channels {
+            alloc src := lists[ch]
+            unpack(s.wait, s.at + 2 * ch, s.frame, n, src)
+            loop length(src) < need + c.taps {
+                append(src, 0)
+            }
+            convert(c, src, s.between, block, ch == 0 ? m.left : m.right)
+            alloc keep := src[need:]
+            if ch == 0 {
+                s.before_left := keep
+            } else {
+                s.before_right := keep
+            }
+            ch += 1
+        }
+        s.between := (s.between + c.from * block) % c.to
+    }
+    s.at += n * s.frame
+    s.read += n * s.frame
+    return sounding
+}
+
+# Add `n` samples to every second place of `sum`, while the volume
+# goes from `old` to `new` over a block: a jump would be heard as a
+# click.
+proc add_in(sum, at, src, n, block, old, new) {
+    alloc i := 0
+    if old == new {
+        if new == 65536 {
+            loop i < n {
+                sum[at] += src[i]
+                at += 2
+                i += 1
+            }
+        } elif new != 0 {
+            loop i < n {
+                sum[at] += src[i] * new >> 16
+                at += 2
+                i += 1
+            }
+        }
+        return none
+    }
+    loop i < n {
+        sum[at] += src[i] * (old + (new - old) * i // block) >> 16
+        at += 2
+        i += 1
+    }
+    return none
+}
+
+proc clear(xs, n) {
+    alloc i := 0
+    loop i < n {
+        xs[i] := 0
+        i += 1
+    }
+    return none
+}
+
+# The volume for all, and no further than 16 bits go.
+proc finish(sum, n, old_l, new_l, old_r, new_r) {
+    alloc same := old_l == 65536 and new_l == 65536 and old_r == 65536 and new_r == 65536
+    alloc i := 0
+    loop i < n {
+        alloc l := sum[2 * i]
+        alloc r := sum[2 * i + 1]
+        if not same {
+            l := l * (old_l + (new_l - old_l) * i // n) >> 16
+            r := r * (old_r + (new_r - old_r) * i // n) >> 16
+        }
+        sum[2 * i] := l > 32767 ? 32767 : (l < -32768 ? -32768 : l)
+        sum[2 * i + 1] := r > 32767 ? 32767 : (r < -32768 ? -32768 : r)
+        i += 1
+    }
+    return none
+}
+
+# Whether any stream has something to play now.
+proc busy(m) {
+    for s in m.streams {
+        if s.playing and not s.held {
+            return true
+        }
+        if not s.held and s.end - s.at >= s.start and s.end - s.at >= s.frame {
+            return true
+        }
+    }
+    return false
+}
+
+# Make the next block. It is left in m.sum: left and right in turn.
+# Streams that ran dry in it get `dry` set.
+proc mix(m) {
+    alloc block := m.block
+    clear(m.sum, block * 2)
+    for s in m.streams {
+        alloc left := s.muted ? 0 : gain(s.volume[0])
+        alloc right := s.muted ? 0 : gain(s.volume[1])
+        if not s.held and not s.playing and s.end - s.at >= s.start {
+            start(s)
+        }
+        if not s.held and s.playing {
+            alloc n := fetch(m, s)
+            add_in(m.sum, 0, m.left, n, block, s.now_left, left)
+            add_in(m.sum, 1, s.channels == 2 ? m.right : m.left, n, block, s.now_right, right)
+            if n > 0 {
+                s.last := m.made + n
+            }
+            if s.short and s.ring == 0 {
+                s.playing := false
+                s.dry := true
+            }
+        }
+        # Also while it is silent, or it would go on at its old volume.
+        s.now_left := left
+        s.now_right := right
+    }
+    alloc all_left := m.muted ? 0 : gain(m.volume[0])
+    alloc all_right := m.muted ? 0 : gain(m.volume[1])
+    finish(m.sum, block, m.now_left, all_left, m.now_right, all_right)
+    m.now_left := all_left
+    m.now_right := all_right
+    m.made += block
+    return none
+}
+
+# m.sum as bytes, lowest first.
+proc packed(m) {
+    alloc n := m.block * 2
+    alloc sum := m.sum
+    alloc out := bytes_repeat(0, n * 2)
+    alloc i := 0
+    loop i < n {
+        alloc v := sum[i]
+        out[2 * i] := v & 255
+        out[2 * i + 1] := (v >> 8) & 255
+        i += 1
+    }
+    return out
+}

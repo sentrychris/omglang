@@ -159,87 +159,7 @@ try {
 }
 EOF
 
-# Two seconds of quiet sound, start to finish. Where there is nothing to
-# play sound on, the first line says so and the program stops there.
-cat > "$TMPDIR_TEST/audio-play.omg" <<'EOF'
-alloc a := 0
-try {
-    a := audio_open(8000, 1)
-} except e {
-    emit "no device: " + e
-    exit(0)
-}
-emit "open " + a
-try { audio_open(8000, 1) } except e { emit e }
-try { audio_write(a, [1, "x"], 0) } except e { emit e }
-try { audio_write(a, [1, 2], 5) } except e { emit e }
-try { audio_pause(a, 1) } except e { emit e }
-emit audio_write(a, [], 0)
-
-# a second of sound: a slow ramp, quiet
-alloc n := 8000
-alloc pcm := list_repeat(0, n)
-alloc i := 0
-loop i < n {
-    pcm[i] := i % 200 - 100
-    i := i + 1
-}
-# The count of what was heard never runs ahead of what was written,
-# never goes back, and arrives at all of it.
-alloc at := 0
-alloc bad := 0
-alloc last := 0
-alloc t0 := time_ms()
-loop audio_played(a) < n and time_ms() - t0 < 20000 {
-    at := at + audio_write(a, pcm, at)
-    alloc p := audio_played(a)
-    if p < last or p > at {
-        bad := bad + 1
-    }
-    last := p
-    sleep_ms(5)
-}
-emit "written " + at + ", heard " + audio_played(a) + ", wrong counts " + bad
-
-# another second; part of the way through it is held, and let go again
-at := 0
-t0 := time_ms()
-loop audio_played(a) < n + 2000 and time_ms() - t0 < 20000 {
-    at := at + audio_write(a, pcm, at)
-    sleep_ms(5)
-}
-audio_pause(a, true)
-sleep_ms(150)
-alloc p1 := audio_played(a)
-sleep_ms(300)
-alloc p2 := audio_played(a)
-emit "held: moved on by " + (p2 - p1) + ", heard all " + (p2 >= 2 * n)
-audio_pause(a, false)
-t0 := time_ms()
-loop audio_played(a) < 2 * n and time_ms() - t0 < 20000 {
-    at := at + audio_write(a, pcm, at)
-    sleep_ms(5)
-}
-emit "let go: written " + at + ", heard " + (audio_played(a) - n)
-emit audio_close(a)
-try { audio_played(a) } except e { emit e }
-a := audio_open(44100, 2)
-emit "open " + a
-emit audio_close(a)
-EOF
-audio_play_want="open 1
-ValueError: audio_open: a sound stream is already open (one at a time)
-TypeError: audio_write() expects every sample to be an integer
-ValueError: audio_write: \`from\` is outside the samples
-TypeError: audio_pause() expects (audio, on: bool)
-0
-written 8000, heard 8000, wrong counts 0
-held: moved on by 0, heard all false
-let go: written 8000, heard 8000
-
-ValueError: audio_played(): no such sound stream
-open 1
-"
+audio_play_want=$(cat "$REPO_ROOT/tests/video/audio-play.want")
 
 target=$(omg_default_target)
 sound_pid=""
@@ -250,7 +170,7 @@ if [ "$target" = "linux-x64" ] || [ "$target" = "windows-x64" ]; then
     "$OMG_NATIVE" --build "$TMPDIR_TEST/audio-errors.omg" "$TMPDIR_TEST/audio-errors-built" >/dev/null 2>&1
     assert_eq "the sound builtins refuse what makes no sense (built)" "$audio_errors_want" \
         "$("$TMPDIR_TEST/audio-errors-built" 2>&1 | tr -d '\r')"
-    "$OMG_NATIVE" --build "$TMPDIR_TEST/audio-play.omg" "$TMPDIR_TEST/audio-play-built" >/dev/null 2>&1
+    "$OMG_NATIVE" --build "$REPO_ROOT/tests/video/audio-play.omg" "$TMPDIR_TEST/audio-play-built" >/dev/null 2>&1
 fi
 if [ "$target" = "windows-x64" ]; then
     # A machine without a sound card (the ones tests run on, often) has
@@ -260,7 +180,7 @@ if [ "$target" = "windows-x64" ]; then
         "no device: ValueError: audio_open: Windows has no device to play sound on")
             pass "without a sound device, audio_open says so" ;;
         *)
-            assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" "$out"$'\n' ;;
+            assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" "$out" ;;
     esac
 elif [ "$target" = "linux-x64" ]; then
     # From here on the tests keep away from the sound server of whoever
@@ -270,35 +190,39 @@ elif [ "$target" = "linux-x64" ]; then
     assert_eq "without a sound server, audio_open says what is missing" \
         'ValueError: audio_open: no sound server answers (PulseAudio or PipeWire, at $XDG_RUNTIME_DIR/pulse/native or $PULSE_SERVER)' \
         "$("$OMG_NATIVE" "$TMPDIR_TEST/audio-none.omg" 2>&1)"
-    # With PulseAudio installed, a server of our own is started that
-    # plays into nothing (a "null sink"), and the builtins are tried for
-    # real against it. Without, those checks are skipped.
-    if command -v pulseaudio >/dev/null 2>&1; then
-        mkdir -p "$TMPDIR_TEST/sound/home"
-        chmod 700 "$TMPDIR_TEST/sound"
+    # A sound server of our own is started that plays into nothing, and
+    # the builtins are tried for real against it: PulseAudio where it is
+    # installed, else the one in tools/desktop/sound (which
+    # OMG_TEST_SOUND=omg asks for in any case).
+    mkdir -p "$TMPDIR_TEST/sound/home"
+    chmod 700 "$TMPDIR_TEST/sound"
+    if [ "${OMG_TEST_SOUND:-}" != omg ] && command -v pulseaudio >/dev/null 2>&1; then
+        sound_name=PulseAudio
         HOME="$TMPDIR_TEST/sound/home" XDG_RUNTIME_DIR="$TMPDIR_TEST/sound" \
             pulseaudio --daemonize=no --exit-idle-time=-1 --system=false -n \
             --load="module-native-protocol-unix auth-anonymous=1" \
             --load="module-null-sink sink_name=omgtest rate=48000" >/dev/null 2>&1 &
-        sound_pid=$!
-        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
-            [ -S "$TMPDIR_TEST/sound/pulse/native" ] && break
-            sleep 0.1
-        done
-        if [ -S "$TMPDIR_TEST/sound/pulse/native" ] && kill -0 "$sound_pid" 2>/dev/null; then
-            sound_server="$TMPDIR_TEST/sound"
-            export XDG_RUNTIME_DIR="$sound_server"
-            assert_eq "sound is written, counted, held and let go (interpreted)" "$audio_play_want" \
-                "$("$OMG_NATIVE" "$TMPDIR_TEST/audio-play.omg" 2>&1)"$'\n'
-            assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" \
-                "$("$TMPDIR_TEST/audio-play-built" 2>&1)"$'\n'
-        else
-            kill "$sound_pid" 2>/dev/null
-            sound_pid=""
-            echo "  (sound checks skipped: PulseAudio did not start)"
-        fi
     else
-        echo "  (sound checks skipped: they need PulseAudio, to play into nothing)"
+        sound_name="the sound server"
+        "$OMG_NATIVE" --build tools/desktop/sound/soundd.omg "$TMPDIR_TEST/soundd" >/dev/null 2>&1
+        "$TMPDIR_TEST/soundd" --socket "$TMPDIR_TEST/sound/pulse/native" >/dev/null 2>&1 &
+    fi
+    sound_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        [ -S "$TMPDIR_TEST/sound/pulse/native" ] && break
+        sleep 0.1
+    done
+    if [ -S "$TMPDIR_TEST/sound/pulse/native" ] && kill -0 "$sound_pid" 2>/dev/null; then
+        sound_server="$TMPDIR_TEST/sound"
+        export XDG_RUNTIME_DIR="$sound_server"
+        assert_eq "sound is written, counted, held and let go (interpreted)" "$audio_play_want" \
+            "$("$OMG_NATIVE" "$REPO_ROOT/tests/video/audio-play.omg" 2>&1)"
+        assert_eq "sound is written, counted, held and let go (built)" "$audio_play_want" \
+            "$("$TMPDIR_TEST/audio-play-built" 2>&1)"
+    else
+        kill "$sound_pid" 2>/dev/null
+        sound_pid=""
+        fail "$sound_name starts"
     fi
 else
     echo "  (sound checks skipped: this omg builds through C, which has no sound)"

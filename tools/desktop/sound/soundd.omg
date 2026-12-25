@@ -1,0 +1,944 @@
+;;;omg
+
+# tools/desktop/sound/soundd.omg: a sound server.
+#
+#     omg --build tools/desktop/sound/soundd.omg soundd
+#     ./soundd --out play
+#
+# Programs that play sound with the audio_ builtins do not open the
+# sound card. They connect to a sound server, which plays all of them at
+# once. On a Linux desktop that is PipeWire or PulseAudio; on OMG OS it
+# is this program. It answers the part of PulseAudio's protocol that the
+# builtins use, and the part that lists programs and sets their volume,
+# so that PulseAudio's own `pactl` can be pointed at it too.
+#
+# One process, one loop: sound first, then whatever the programs have to
+# say. No socket is ever waited for, so a program that stops half way
+# through a sentence, or never reads its answers, holds up nobody.
+#
+#   wire.omg      the packets
+#   mixer.omg     the sound
+#   out.omg       where it goes
+#   volume.omg    a command to see and set volumes
+#
+# More in README.md.
+
+import "wire.omg" as w
+import "mixer.omg" as x
+import "out.omg" as out
+
+# What programs may take. All of them belong to one person, who can
+# open the socket; the limits are for programs that have gone wrong.
+alloc MOST_CLIENTS := 64
+alloc MOST_STREAMS := 32       # of all programs together
+alloc MOST_COMMAND := 65_536   # bytes in a command
+alloc MOST_SOUND := 1_048_576  # bytes that wait in a stream
+alloc MOST_PACKET := 16_777_216
+alloc MOST_UNREAD := 262_144   # bytes of answers that a program has not read
+alloc MOST_NAME := 200         # bytes of a name that are kept
+alloc MOST_DRAINS := 16
+
+alloc SINK := "omg"            # what this output is called in the protocol
+alloc QUIET_AFTER := 200       # milliseconds of silence, and the output rests
+
+# What events are about, and what happened (SUBSCRIBE, EVENT).
+alloc ABOUT_SINK := 0
+alloc ABOUT_INPUT := 2
+alloc ABOUT_CLIENT := 5
+alloc IS_NEW := 0
+alloc CHANGED := 16
+alloc GONE := 32
+
+alloc S := {
+    clients: [], mixer: false, out: false, heard: 0, busy_at: 0,
+    next_client: 1, next_input: 1, streams: 0, talk: true
+}
+
+proc say(line) {
+    if S.talk {
+        emit line
+    }
+    return none
+}
+
+# --- answering
+
+proc send(c, b) {
+    if c.gone {
+        return none
+    }
+    append(c.out, w.sealed(b))
+    c.out_size += length(b)
+    if c.out_size > MOST_UNREAD {
+        c.gone := true
+    }
+    return none
+}
+
+proc flush(c) {
+    loop length(c.out) > 0 {
+        alloc b := c.out[0]
+        alloc n := tcp_write(c.h, b, c.out_at)
+        c.out_at += n
+        c.out_size -= n
+        if c.out_at < length(b) {
+            return none
+        }
+        list_pop(c.out, 0)
+        c.out_at := 0
+    }
+    return none
+}
+
+proc answer(tag) {
+    return w.command(w.REPLY, tag)
+}
+
+proc refuse(c, tag, why) {
+    alloc b := w.command(w.ERROR, tag)
+    w.put_u32(b, why)
+    return send(c, b)
+}
+
+proc tell_stream(c, command, s) {
+    alloc b := w.command(command, w.NONE)
+    w.put_u32(b, s.channel)
+    return send(c, b)
+}
+
+# Tell whoever asked to be told.
+proc event(about, what, id) {
+    for c in S.clients {
+        if (c.mask >> about) & 1 == 1 {
+            alloc b := w.command(w.EVENT, w.NONE)
+            w.put_u32(b, about | what)
+            w.put_u32(b, id)
+            send(c, b)
+        }
+    }
+    return none
+}
+
+# --- streams
+
+proc ask_more(c, s) {
+    alloc n := x.wanted(s)
+    if n > 0 {
+        alloc b := w.command(w.REQUEST, w.NONE)
+        w.put_u32(b, s.channel)
+        w.put_u32(b, n)
+        send(c, b)
+    }
+    return none
+}
+
+# Whether everything the stream was sent has been heard.
+proc is_over(s) {
+    return not s.playing and x.waiting(s) < s.frame and S.heard >= s.last
+}
+
+proc answer_drains(c, s) {
+    if length(s.drains) > 0 {
+        if not s.playing and not s.held {
+            x.start(s)
+        }
+        if is_over(s) {
+            for tag in s.drains {
+                send(c, answer(tag))
+            }
+            s.drains := []
+        }
+    }
+    return none
+}
+
+proc drop_stream(c, s) {
+    dict_delete(c.streams, f"{s.channel}")
+    x.remove(S.mixer, s)
+    s.gone := true
+    S.streams -= 1
+    return event(ABOUT_INPUT, GONE, s.id)
+}
+
+# Make as much sound as the output should have by now.
+proc make_sound() {
+    alloc m := S.mixer
+    alloc o := S.out
+    alloc now := time_ms()
+    S.heard := out.heard(o, now)
+    if x.busy(m) {
+        S.busy_at := now
+    }
+    if now < S.busy_at {
+        S.busy_at := now       # the clock was set back
+    }
+    loop o.written - S.heard < o.lead and now - S.busy_at < QUIET_AFTER {
+        x.mix(m)
+        out.write(o, m.block, m.sum, o.kind == "wav" or o.kind == "file" ? x.packed(m) : false)
+    }
+    for c in S.clients {
+        for channel, s in c.streams {
+            if s.dry {
+                s.dry := false
+                tell_stream(c, w.UNDERFLOW, s)
+            }
+            answer_drains(c, s)
+            ask_more(c, s)
+        }
+    }
+    return none
+}
+
+# How long until the output needs more, in milliseconds.
+proc time_left() {
+    alloc m := S.mixer
+    alloc o := S.out
+    if not x.busy(m) and time_ms() - S.busy_at >= QUIET_AFTER {
+        # Resting. Somebody may still wait to hear that all was heard.
+        return S.heard < o.written ? 10 : 1000
+    }
+    alloc ahead := o.written - S.heard - o.lead
+    alloc ms := ahead < 0 ? 0 : ahead * 1000 // o.rate + 1
+    return ms > 10 ? 10 : ms
+}
+
+# --- commands
+
+# A name to keep: not too long, and up to its first zero, which is where
+# it will end when we send it to others.
+proc short(text) {
+    if text == false {
+        return to_bytes("")
+    }
+    alloc end := 0
+    loop end < length(text) and text[end] != 0 {
+        end += 1
+    }
+    text := text[:end]
+    if length(text) <= MOST_NAME {
+        return text
+    }
+    alloc n := MOST_NAME
+    loop n > 0 and (text[n] & 192) == 128 {
+        n -= 1                 # not in the middle of a letter
+    }
+    return text[:n]
+}
+
+proc whole(r) {
+    if r.at != length(r.b) {
+        w.broken()
+    }
+    return none
+}
+
+# Volumes for left and right from those of a stream's channels.
+proc both(volumes) {
+    if length(volumes) > 2 {
+        return false
+    }
+    return [volumes[0], volumes[length(volumes) - 1]]
+}
+
+proc own(volumes, channels) {
+    return channels == 1 ? volumes[:1] : volumes
+}
+
+# What a program would like for its stream, made into what it gets.
+proc create_stream(c, tag, r) {
+    alloc format := w.get_format(r)
+    alloc places := w.get_places(r)
+    w.get_u32(r)               # which output: there is one
+    w.get_text(r)
+    alloc most := w.get_u32(r)
+    alloc held := w.get_bool(r)
+    alloc target := w.get_u32(r)
+    alloc begin := w.get_u32(r)
+    alloc step := w.get_u32(r)
+    w.get_u32(r)               # streams to start together with
+    alloc volume := w.get_volume(r)
+    alloc i := 0
+    loop i < 7 {
+        w.get_bool(r)          # how to treat other formats, and moving
+        i += 1
+    }
+    alloc muted := w.get_bool(r)
+    w.get_bool(r)
+    alloc props := w.get_props(r)
+    whole(r)
+    alloc channels := format[1]
+    alloc rate := format[2]
+    if length(places) != channels or length(volume) != channels {
+        return refuse(c, tag, w.E_INVALID)
+    }
+    if format[0] != 3 or channels > 2 or rate < 4000 or rate > 192_000 {
+        return refuse(c, tag, w.E_NOT_SUPPORTED)
+    }
+    if S.streams >= MOST_STREAMS {
+        return refuse(c, tag, w.E_TOO_LARGE)
+    }
+    alloc frame := 2 * channels
+    # When all was quiet the output takes `lead` at once. A stream that
+    # has less than that to begin with would run dry on the spot. On top
+    # comes what a block and its way here need.
+    alloc ahead := frame * (S.out.lead * rate // S.out.rate)
+    alloc least := ahead + frame * (rate // 25)
+    most := most > MOST_SOUND ? MOST_SOUND : most
+    most := most < least ? least : most
+    target := target == w.NONE ? frame * rate // 2 : target
+    target := target > most ? most : target
+    target := target < least ? least : target
+    target -= target % frame
+    step := step == w.NONE ? frame * (rate // 50) : step
+    step := step > (target - ahead) // 2 ? (target - ahead) // 2 : step
+    step := step < frame ? frame : step
+    begin := begin > 0 and begin < ahead ? ahead : begin
+    begin := begin > target - step ? target - step : begin
+    alloc s := x.stream(S.next_input, {
+        rate: rate, channels: channels, most: most, target: target, start: begin, step: step
+    })
+    S.next_input += 1
+    S.streams += 1
+    alloc channel := 0
+    loop has_key(c.streams, f"{channel}") {
+        channel += 1
+    }
+    s.channel := channel
+    s.client := c.id
+    s.title := short(has_key(props, "media.name") ? props["media.name"] : false)
+    s.drains := []
+    s.gone := false
+    s.held := held
+    s.volume := both(volume)
+    s.muted := muted
+    s.asked := target
+    c.streams[f"{channel}"] := s
+    x.add(S.mixer, s)
+
+    alloc b := answer(tag)
+    w.put_u32(b, channel)
+    w.put_u32(b, s.id)
+    w.put_u32(b, target)       # send this much right away
+    w.put_u32(b, most)
+    w.put_u32(b, target)
+    w.put_u32(b, begin)
+    w.put_u32(b, step)
+    w.put_format(b, channels, rate)
+    w.put_places(b, channels)
+    w.put_u32(b, 0)
+    w.put_text(b, SINK)
+    w.put_bool(b, false)       # the output is not asleep
+    w.put_usec(b, S.out.lead * 1_000_000 // S.out.rate)
+    send(c, b)
+    return event(ABOUT_INPUT, IS_NEW, s.id)
+}
+
+proc latency(c, tag, s, time) {
+    alloc now := time_ms()
+    S.heard := out.heard(S.out, now)
+    alloc ahead := s.last - S.heard
+    alloc usec := 0
+    if ahead > 0 {
+        usec := ahead * 1_000_000 // S.out.rate
+    }
+    if s.playing and s.conv != false {
+        usec += s.conv.taps // 2 * 1_000_000 // s.rate
+    }
+    alloc b := answer(tag)
+    w.put_usec(b, usec)
+    w.put_usec(b, 0)
+    w.put_bool(b, (s.playing and not s.held) or ahead > 0)
+    w.put_time(b, time[0], time[1])
+    w.put_time(b, now // 1000, now % 1000 * 1000)
+    w.put_s64(b, s.came)
+    w.put_s64(b, s.read)
+    append(b, 82)              # "R": for how long dry, for how long playing
+    w.raw64(b, 0)
+    append(b, 82)
+    w.raw64(b, s.playing ? s.read : 0)
+    return send(c, b)
+}
+
+proc about_sink(b) {
+    alloc m := S.mixer
+    w.put_u32(b, 0)
+    w.put_text(b, SINK)
+    w.put_text(b, "OMG sound server")
+    w.put_format(b, 2, m.rate)
+    w.put_places(b, 2)
+    w.put_u32(b, w.NONE)
+    w.put_volume(b, m.volume)
+    w.put_bool(b, m.muted)
+    w.put_u32(b, w.NONE)
+    w.put_no_text(b)
+    w.put_usec(b, S.out.lead * 1_000_000 // S.out.rate)
+    w.put_text(b, "soundd.omg")
+    w.put_u32(b, 0)
+    w.put_props(b, {})
+    return w.put_usec(b, S.out.lead * 1_000_000 // S.out.rate)
+}
+
+proc about_client(b, c) {
+    w.put_u32(b, c.id)
+    w.put_text(b, c.name)
+    w.put_u32(b, w.NONE)
+    w.put_text(b, "soundd.omg")
+    return w.put_props(b, {"application.name": c.name})
+}
+
+proc about_input(b, s, c) {
+    w.put_u32(b, s.id)
+    w.put_text(b, s.title)
+    w.put_u32(b, w.NONE)
+    w.put_u32(b, s.client)
+    w.put_u32(b, 0)
+    w.put_format(b, s.channels, s.rate)
+    w.put_places(b, s.channels)
+    w.put_volume(b, own(s.volume, s.channels))
+    w.put_usec(b, x.waiting(s) // s.frame * 1_000_000 // s.rate)
+    w.put_usec(b, S.out.lead * 1_000_000 // S.out.rate)
+    w.put_text(b, s.conv == false ? "copy" : "sinc")
+    w.put_text(b, "soundd.omg")
+    w.put_bool(b, s.muted)
+    return w.put_props(b, {"application.name": c.name, "media.name": s.title})
+}
+
+# The stream with this number, and its program: [c, s], or false.
+proc find_input(id) {
+    for c in S.clients {
+        for channel, s in c.streams {
+            if s.id == id {
+                return [c, s]
+            }
+        }
+    }
+    return false
+}
+
+# Whether a command that names an output by number or name means ours.
+proc is_our_sink(id, name) {
+    if name != false {
+        alloc text := bytes_to_string(name)
+        return text == SINK or text == "@DEFAULT_SINK@"
+    }
+    return id == 0 or id == w.NONE
+}
+
+# Commands about one of the program's own streams.
+proc stream_command(c, number, tag, r) {
+    alloc channel := w.get_u32(r)
+    alloc key := f"{channel}"
+    alloc s := has_key(c.streams, key) ? c.streams[key] : false
+    alloc on := false
+    alloc time := false
+    if number == w.CORK_STREAM {
+        on := w.get_bool(r)
+    } elif number == w.STREAM_LATENCY {
+        time := w.get_time(r)
+    } elif number == w.NAME_STREAM {
+        time := w.get_text(r)
+    }
+    whole(r)
+    if s == false {
+        return refuse(c, tag, w.E_NO_ENTITY)
+    }
+    if number == w.STREAM_LATENCY {
+        return latency(c, tag, s, time)
+    }
+    if number == w.DRAIN_STREAM {
+        if length(s.drains) >= MOST_DRAINS {
+            return refuse(c, tag, w.E_TOO_LARGE)
+        }
+        append(s.drains, tag)
+        return answer_drains(c, s)
+    }
+    if number == w.CORK_STREAM {
+        s.held := on
+        event(ABOUT_INPUT, CHANGED, s.id)
+    } elif number == w.FLUSH_STREAM {
+        x.flush(s)
+    } elif number == w.TRIGGER_STREAM {
+        x.start(s)
+    } elif number == w.PREBUF_STREAM {
+        s.playing := false
+    } elif number == w.NAME_STREAM {
+        s.title := short(time)
+        event(ABOUT_INPUT, CHANGED, s.id)
+    } elif number == w.DELETE_STREAM {
+        drop_stream(c, s)
+    }
+    return send(c, answer(tag))
+}
+
+# Commands that look at or change what others play.
+proc control_command(c, number, tag, r) {
+    alloc b := answer(tag)
+    if number == w.INPUT_VOLUME or number == w.INPUT_MUTE or number == w.KILL_INPUT or number == w.INPUT_INFO {
+        alloc id := w.get_u32(r)
+        alloc volume := number == w.INPUT_VOLUME ? w.get_volume(r) : false
+        alloc on := number == w.INPUT_MUTE ? w.get_bool(r) : false
+        whole(r)
+        alloc found := find_input(id)
+        if found == false {
+            return refuse(c, tag, w.E_NO_ENTITY)
+        }
+        alloc s := found[1]
+        if number == w.INPUT_INFO {
+            about_input(b, s, found[0])
+        } elif number == w.KILL_INPUT {
+            tell_stream(found[0], w.STREAM_KILLED, s)
+            drop_stream(found[0], s)
+        } else {
+            if number == w.INPUT_VOLUME {
+                volume := both(volume)
+                if volume == false {
+                    return refuse(c, tag, w.E_INVALID)
+                }
+                s.volume := volume
+            } else {
+                s.muted := on
+            }
+            event(ABOUT_INPUT, CHANGED, id)
+        }
+    } elif number == w.SINK_VOLUME or number == w.SINK_MUTE or number == w.SINK_INFO {
+        alloc id := w.get_u32(r)
+        alloc name := w.get_text(r)
+        alloc volume := number == w.SINK_VOLUME ? w.get_volume(r) : false
+        alloc on := number == w.SINK_MUTE ? w.get_bool(r) : false
+        whole(r)
+        if not is_our_sink(id, name) {
+            return refuse(c, tag, w.E_NO_ENTITY)
+        }
+        if number == w.SINK_INFO {
+            about_sink(b)
+        } else {
+            if number == w.SINK_VOLUME {
+                volume := both(volume)
+                if volume == false {
+                    return refuse(c, tag, w.E_INVALID)
+                }
+                S.mixer.volume := volume
+            } else {
+                S.mixer.muted := on
+            }
+            event(ABOUT_SINK, CHANGED, 0)
+        }
+    } elif number == w.LOOKUP_SINK {
+        alloc name := w.get_text(r)
+        whole(r)
+        if not is_our_sink(w.NONE, name) {
+            return refuse(c, tag, w.E_NO_ENTITY)
+        }
+        w.put_u32(b, 0)
+    } elif number == w.CLIENT_INFO {
+        alloc id := w.get_u32(r)
+        whole(r)
+        alloc found := false
+        for other in S.clients {
+            if other.id == id and not other.gone {
+                about_client(b, other)
+                found := true
+            }
+        }
+        if not found {
+            return refuse(c, tag, w.E_NO_ENTITY)
+        }
+    } elif number == w.SUBSCRIBE {
+        c.mask := w.get_u32(r)
+        whole(r)
+    } elif number in [w.SINK_LIST, w.CLIENT_LIST, w.INPUT_LIST, w.SERVER_INFO, w.SOURCE_LIST] {
+        whole(r)
+        if number == w.SINK_LIST {
+            about_sink(b)
+        } elif number == w.CLIENT_LIST {
+            for other in S.clients {
+                about_client(b, other)
+            }
+        } elif number == w.INPUT_LIST {
+            for other in S.clients {
+                for channel, s in other.streams {
+                    about_input(b, s, other)
+                }
+            }
+        } elif number == w.SERVER_INFO {
+            w.put_text(b, "OMG sound server")
+            w.put_text(b, "1")
+            w.put_text(b, "")
+            w.put_text(b, "")
+            w.put_format(b, 2, S.mixer.rate)
+            w.put_text(b, SINK)
+            w.put_text(b, "")
+            w.put_u32(b, 0)
+        }
+    } else {
+        return refuse(c, tag, w.E_COMMAND)
+    }
+    return send(c, b)
+}
+
+proc command(c, body) {
+    alloc r := w.reader(body, 0)
+    alloc number := w.get_u32(r)
+    alloc tag := w.get_u32(r)
+    c.tag := tag
+    if number == w.AUTH {
+        alloc version := w.get_u32(r) & 65535
+        # The secret in here is not looked at. Who may open the socket is
+        # up to its file, which only its owner can.
+        w.get_blob(r)
+        whole(r)
+        if version < w.VERSION {
+            refuse(c, tag, w.E_VERSION)
+            c.leaving := true
+            return none
+        }
+        c.known := true
+        alloc b := answer(tag)
+        w.put_u32(b, w.VERSION)
+        return send(c, b)
+    }
+    if not c.known {
+        refuse(c, tag, w.E_ACCESS)
+        c.leaving := true
+        return none
+    }
+    if number == w.SET_CLIENT_NAME {
+        alloc props := w.get_props(r)
+        whole(r)
+        if has_key(props, "application.name") {
+            c.name := short(props["application.name"])
+        }
+        alloc b := answer(tag)
+        w.put_u32(b, c.id)
+        send(c, b)
+        return event(ABOUT_CLIENT, CHANGED, c.id)
+    }
+    if number == w.CREATE_STREAM {
+        return create_stream(c, tag, r)
+    }
+    if number in [w.DELETE_STREAM, w.DRAIN_STREAM, w.STREAM_LATENCY, w.CORK_STREAM, w.FLUSH_STREAM, w.TRIGGER_STREAM, w.PREBUF_STREAM, w.NAME_STREAM] {
+        return stream_command(c, number, tag, r)
+    }
+    return control_command(c, number, tag, r)
+}
+
+# --- programs
+
+proc new_client(h) {
+    alloc c := {
+        id: S.next_client, h: h, name: to_bytes(""), known: false, mask: 0, streams: {},
+        tag: w.NONE,
+        head: bytes_repeat(0, 20), have: 0,      # the header being read
+        left: 0, body: false, to: false,         # what is left of its body, and
+        # where that goes
+        out: [], out_at: 0, out_size: 0,
+        leaving: false,                          # goes once it has its answers
+        gone: false
+    }
+    S.next_client += 1
+    append(S.clients, c)
+    return event(ABOUT_CLIENT, IS_NEW, c.id)
+}
+
+# A header is complete.
+proc packet(c) {
+    alloc size := w.u32_at(c.head, 0)
+    alloc channel := w.u32_at(c.head, 4)
+    c.left := size
+    c.body := false
+    c.to := false
+    if channel == w.NONE {
+        if size < 10 or size > MOST_COMMAND {
+            w.broken()
+        }
+        c.body := bytes_repeat(0, size)
+    } else {
+        # Sound for another place than the end of what waits is not
+        # something the audio_ builtins send.
+        if size > MOST_PACKET or w.u32_at(c.head, 8) != 0 or w.u32_at(c.head, 12) != 0 or w.u32_at(c.head, 16) != 0 {
+            w.broken()
+        }
+        alloc key := f"{channel}"
+        if has_key(c.streams, key) {
+            c.to := c.streams[key]
+        }
+    }
+    return none
+}
+
+# What a program sent, however it was cut up on its way.
+proc feed(c, b) {
+    alloc at := 0
+    alloc end := length(b)
+    loop at < end and not c.gone and not c.leaving {
+        if c.have < 20 {
+            alloc n := 20 - c.have
+            n := n > end - at ? end - at : n
+            bytes_copy(b, at, c.head, c.have, n)
+            c.have += n
+            at += n
+            if c.have == 20 {
+                packet(c)
+            }
+        } else {
+            alloc n := c.left > end - at ? end - at : c.left
+            if c.body != false {
+                bytes_copy(b, at, c.body, length(c.body) - c.left, n)
+            } elif c.to != false and not c.to.gone {
+                alloc lost := c.to.lost
+                x.put(c.to, b, at, at + n)
+                if c.to.lost != lost {
+                    tell_stream(c, w.OVERFLOW, c.to)
+                }
+            }
+            at += n
+            c.left -= n
+        }
+        if c.have == 20 and c.left == 0 {
+            c.have := 0
+            c.to := false
+            if c.body != false {
+                alloc body := c.body
+                c.body := false
+                command(c, body)
+            }
+        }
+    }
+    return none
+}
+
+proc drop_client(c) {
+    c.gone := true
+    for channel in dict_keys(c.streams) {
+        drop_stream(c, c.streams[channel])
+    }
+    alloc i := 0
+    loop i < length(S.clients) {
+        if S.clients[i].id == c.id {
+            list_pop(S.clients, i)
+            break
+        }
+        i += 1
+    }
+    try {
+        tcp_close(c.h)
+    } except e {
+        # it was closed already
+        c.h := false
+    }
+    return event(ABOUT_CLIENT, GONE, c.id)
+}
+
+proc read_from(c) {
+    alloc b := false
+    try {
+        b := tcp_read(c.h, 65_536)
+    } except e {
+        b := to_bytes([])
+    }
+    if b == false {
+        return none
+    }
+    if length(b) == 0 {
+        c.gone := true
+        return none
+    }
+    try {
+        feed(c, b)
+    } except e {
+        if not (str_find(e, "not a packet of this protocol") >= 0) {
+            say(f"soundd: a mistake in here, please report it: {e}")
+        }
+        refuse(c, c.tag, w.E_PROTOCOL)
+        c.leaving := true
+    }
+    return none
+}
+
+proc write_to(c) {
+    try {
+        flush(c)
+    } except e {
+        c.gone := true
+    }
+    if c.leaving and length(c.out) == 0 {
+        c.gone := true
+    }
+    return none
+}
+
+# --- the loop
+
+proc run(listener) {
+    loop interrupted() == 0 {
+        make_sound()
+        for c in S.clients[:] {
+            write_to(c)
+            if c.gone {
+                drop_client(c)
+            }
+        }
+        alloc reads := [listener]
+        alloc writes := []
+        for c in S.clients {
+            if not c.leaving {
+                append(reads, c.h)
+            }
+            if length(c.out) > 0 {
+                append(writes, c.h)
+            }
+        }
+        alloc ready := tcp_poll(reads, writes, time_left())
+        for c in S.clients[:] {
+            if c.h in ready[0] and not c.gone {
+                read_from(c)
+                make_sound()
+            }
+        }
+        if listener in ready[0] {
+            alloc h := tcp_accept(listener)
+            if h != false {
+                if length(S.clients) >= MOST_CLIENTS {
+                    tcp_close(h)
+                } else {
+                    tcp_nonblocking(h, true)
+                    new_client(h)
+                }
+            }
+        }
+    }
+    return none
+}
+
+# --- the command
+
+proc usage() {
+    emit "usage: soundd [options]"
+    emit ""
+    emit "  --socket PATH    listen here (default: where programs look:"
+    emit "                   $PULSE_SERVER, $PULSE_RUNTIME_PATH/native or"
+    emit "                   $XDG_RUNTIME_DIR/pulse/native)"
+    emit "  --out WHERE      none        nowhere (the default)"
+    emit "                   play        the sound server or device of this system"
+    emit "                   FILE.wav    a sound file"
+    emit "                   FILE        bare samples, for a device or a pipe"
+    emit "  --rate N         moments a second (default 48000)"
+    emit "  --lead MS        how much sound the output holds"
+    emit "  --volume N       the volume for all, in percent (default 100)"
+    emit "  --quiet          say nothing"
+    return exit(0)
+}
+
+proc number(name, text, least, most) {
+    alloc n := -1
+    try {
+        n := int(text)
+    } except e {
+        n := -1
+    }
+    if n < least or n > most {
+        exit_with_error(f"soundd: {name} has to be a number from {least} to {most}")
+    }
+    return n
+}
+
+# The folder that a path is in, made when it is not there and then
+# open to nobody else.
+proc make_folder(path) {
+    alloc i := length(path) - 1
+    loop i > 0 and path[i] != "/" {
+        i -= 1
+    }
+    if i > 0 and not is_dir(path[:i]) {
+        make_dir(path[:i])
+        chmod(path[:i], 0o700)
+    }
+    return none
+}
+
+proc main() {
+    alloc path := w.usual_path()
+    alloc where := "none"
+    alloc rate := 48_000
+    alloc lead := 0
+    alloc volume := 100
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        alloc v := i + 1 < length(args) ? args[i + 1] : ""
+        if a == "--quiet" {
+            S.talk := false
+        } elif a == "--help" or a == "-h" {
+            usage()
+        } elif not (a in ["--socket", "--out", "--rate", "--lead", "--volume"]) {
+            exit_with_error(f"soundd: what is {a}? See soundd --help")
+        } elif v == "" {
+            exit_with_error(f"soundd: {a} needs a value")
+        } else {
+            i += 1
+            if a == "--socket" {
+                path := v
+            } elif a == "--out" {
+                where := v
+            } elif a == "--rate" {
+                rate := number(a, v, 8000, 192_000)
+            } elif a == "--lead" {
+                lead := number(a, v, 20, 2000)
+            } else {
+                volume := number(a, v, 0, 400)
+            }
+        }
+        i += 1
+    }
+    if path == false {
+        exit_with_error("soundd: where should programs find me? Say --socket PATH")
+    }
+    S.mixer := x.mixer(rate)
+    S.mixer.volume := [volume * x.FULL // 100, volume * x.FULL // 100]
+    S.mixer.now_left := x.gain(S.mixer.volume[0])
+    S.mixer.now_right := S.mixer.now_left
+    if where == "/dev/stdout" {
+        S.talk := false
+    }
+    try {
+        # before listening, or `play` could find this very server
+        S.out := out.open(where, rate, lead)
+    } except e {
+        exit_with_error(f"soundd: cannot play to {where}: {e}")
+    }
+    alloc listener := false
+    try {
+        make_folder(path)
+        listener := tcp_listen("unix:" + path, 0)
+        chmod(path, 0o600)
+        tcp_nonblocking(listener, true)
+    } except e {
+        exit_with_error(f"soundd: cannot listen at {path}: {e}")
+    }
+    interrupted()
+    say(f"soundd: listening at {path}")
+    alloc trouble := ""
+    try {
+        run(listener)
+    } except e {
+        trouble := e
+    }
+    for c in S.clients[:] {
+        drop_client(c)
+    }
+    tcp_close(listener)
+    try {
+        out.close(S.out)
+    } except e {
+        trouble := trouble == "" ? e : trouble
+    }
+    if file_exists(path) {
+        file_remove(path)
+    }
+    if trouble != "" {
+        exit_with_error(f"soundd: {trouble}")
+    }
+    return none
+}
+
+main()

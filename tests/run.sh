@@ -30,6 +30,7 @@ BESIDE=(
     repl
     syntax
     regression
+    sound
     tools
     http
     db
