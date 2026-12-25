@@ -13,6 +13,7 @@ import "arith.omg" as arith
 import "numbers.omg" as numbers
 import "streams.omg" as streams
 import "expand.omg" as expand
+import "../lib/filetest.omg" as filetest
 
 # Write to descriptor 1. Nobody reading any more ends the shell, as the
 # signal for that would.
@@ -56,9 +57,41 @@ proc simple_escape(c) {
     return -1
 }
 
-# Add `text` to the byte list `out` with the escapes of echo replaced.
-# Returns true when \c says that nothing follows.
-proc unescape(out, text) {
+proc hex_digit(c) {
+    if c >= 48 and c <= 57 { return c - 48 }
+    c := c | 32
+    return c >= 97 and c <= 102 ? c - 87 : -1
+}
+
+# What printf knows besides, as other systems do: \xHH is a byte, \uHHHH and
+# \UHHHHHHHH are characters, \e is Escape. The letter is b[i - 1]. Returns
+# where to go on, or -1 if this is none of them.
+proc coded(out, b, i) {
+    alloc c := b[i - 1]
+    if c == 101 {
+        append(out, 27)
+        return i
+    }
+    alloc most := c == 120 ? 2 : (c == 117 ? 4 : (c == 85 ? 8 : 0))
+    alloc v := 0
+    alloc k := 0
+    loop k < most and i < length(b) and hex_digit(b[i]) >= 0 {
+        v := v * 16 + hex_digit(b[i])
+        i += 1
+        k += 1
+    }
+    if k == 0 { return -1 }
+    if c == 120 { append(out, v) } else {
+        if v > 0x10ffff or v >= 0xd800 and v < 0xe000 { v := 0xfffd }
+        for one in string_bytes(chr(v)) { append(out, one) }
+    }
+    return i
+}
+
+# Add `text` to the byte list `out` with the escapes of echo replaced, or
+# `all` that printf knows. Returns true when \c says that nothing
+# follows.
+proc unescape(out, text, all) {
     alloc b := string_bytes(text)
     alloc n := length(b)
     alloc i := 0
@@ -74,9 +107,9 @@ proc unescape(out, text) {
         if c == 99 {
             return true
         }
-        if c == 48 {
-            alloc v := 0
-            alloc k := 0
+        if c == 48 or all and hex_or_octal(c) >= 0 {
+            alloc v := c - 48
+            alloc k := c == 48 ? 0 : 1
             loop k < 3 and i < n and hex_or_octal(b[i]) >= 0 {
                 v := v * 8 + b[i] - 48
                 i += 1
@@ -86,8 +119,11 @@ proc unescape(out, text) {
         } elif simple_escape(c) >= 0 {
             append(out, simple_escape(c))
         } else {
-            append(out, 92)
-            append(out, c)
+            alloc next := all ? coded(out, b, i) : -1
+            if next >= 0 { i := next } else {
+                append(out, 92)
+                append(out, c)
+            }
         }
     }
     return false
@@ -103,7 +139,7 @@ proc echo(sh, argv) {
     alloc text := list_join(argv[i:], " ")
     if "\\" in text {
         alloc out := to_bytes([])
-        if unescape(out, text) {
+        if unescape(out, text, false) {
             newline := false
         }
         text := bytes_to_string(out)
@@ -132,13 +168,20 @@ proc whole_number(sh, text) {
     return [0, text == ""]
 }
 
-proc float_number(text) {
+proc float_number(sh, text) {
     if text != "" and (text[0] == "'" or text[0] == "\"") {
         return [float(length(text) > 1 ? ascii(text[1]) : 0), true]
     }
     alloc end := length(text)
     if end == 0 {
         return [0.0, true]
+    }
+    # 0x1f, which only the other way of reading numbers knows
+    if str_find(text, "x") >= 0 or str_find(text, "X") >= 0 {
+        alloc [value, all] := whole_number(sh, text)
+        if all {
+            return [float(value), true]
+        }
     }
     loop end > 0 {
         try {
@@ -232,8 +275,11 @@ proc printf(sh, argv) {
                 } elif c == 34 {
                     append(out, c)
                 } else {
-                    append(out, 92)
-                    append(out, c)
+                    alloc next := coded(out, f, i)
+                    if next >= 0 { i := next } else {
+                        append(out, 92)
+                        append(out, c)
+                    }
                 }
                 continue
             }
@@ -303,7 +349,7 @@ proc printf(sh, argv) {
                     alloc stop := false
                     if letter == "b" {
                         alloc plain := to_bytes([])
-                        stop := unescape(plain, bytes_to_string(text))
+                        stop := unescape(plain, bytes_to_string(text), true)
                         text := plain
                     }
                     if precision >= 0 {
@@ -315,7 +361,11 @@ proc printf(sh, argv) {
                         return status
                     }
                 }
-                case "c" { add_padded(string_bytes(next_text())[:1], width, left, false) }
+                case "c" {
+                    # an empty text ends at once: its first byte is the 0
+                    alloc bytes := string_bytes(next_text())
+                    add_padded(length(bytes) > 0 ? bytes[:1] : to_bytes([0]), width, left, false)
+                }
                 case "d", "i" {
                     alloc v := number_text()
                     alloc text := "" + v
@@ -352,7 +402,7 @@ proc printf(sh, argv) {
                 }
                 case "e", "E", "f", "F", "g", "G" {
                     alloc text := next_text()
-                    alloc got := float_number(text)
+                    alloc got := float_number(sh, text)
                     if not got[1] {
                         expand.complain(sh, f"printf: \"{text}\" is not a number")
                         status := 1
@@ -410,89 +460,50 @@ proc at(sh, name) {
     return pattern.place(sh.dir, name)
 }
 
-# What OMG cannot tell about a file, the program `test` can, where there
-# is one. `other` is the answer where there is none.
-proc ask_system(sh, argv, other) {
-    alloc options := {dir: sh.dir, stderr: "null"}
-    if argv[0] == "-t" {
-        # It has to look at the same stream, at its descriptor 0.
-        alloc e := sh.fds[int(argv[1])]
-        if e == none or streams.handle_of(e) == none {
-            return false
-        }
-        options.stdin := e.h
-        argv := ["-t", "0"]
-    }
-    try {
-        alloc p := process_start(["test", *argv], options)
-        return process_wait(p.process, -1) == 0
-    } except { }
-    return other
+# Does a descriptor lead to a terminal? Of the first three that this process
+# was started with it can tell itself. Another it hands to the program
+# `test`, where there is one, to look at its descriptor 0.
+proc is_terminal(sh, n) {
+    alloc e := sh.fds[n]
+    if e != none and e.kind == "own" and e.n < 3 { return terminal_size(e.n) != none }
+    return ask_stream(e, ["-t", "0"])
 }
 
-proc modified(sh, name) {
-    if name == "" {
-        return -1
-    }
+# What `test` says about a stream that a command was given. Only a program
+# that gets it as its input can find out.
+proc ask_stream(e, question) {
+    if e == none or streams.handle_of(e) == none { return false }
     try {
-        return file_mtime(at(sh, name))
+        alloc p := process_start(["test", *question], {stdin: e.h, stderr: "null"})
+        return process_wait(p.process, -1) == 0
     } except { }
+    return false
+}
+
+# The number of the stream that a name such as /dev/stdin means, or -1.
+proc stream_number(name) {
+    if length(name) == 9 and name[:8] == "/dev/fd/" and syntax.is_number(name[8:]) { return int(name[8:]) }
+    alloc names := ["/dev/stdin", "/dev/stdout", "/dev/stderr"]
+    for n, one in names {
+        if one == name { return n }
+    }
     return -1
 }
 
-alloc FILE_TESTS := [
-    "-e", "-d", "-s", "-t", "-f", "-L", "-h", "-x", "-r", "-w", "-b", "-c", "-g", "-p", "-u", "-k", "-O", "-G", "-S"
-]
-
 proc test_one(sh, op, value) {
-    alloc file := at(sh, value)
     match op {
         case "-n" { return value != "" }
         case "-z" { return value == "" }
+        case "-t" { return syntax.is_number(value) and length(value) == 1 and is_terminal(sh, int(value)) }
     }
-    if value == "" {
-        return op in FILE_TESTS ? false : none
+    alloc n := stream_number(value)
+    if n >= 0 and op in filetest.QUESTIONS and (sh.fds[n] == none or sh.fds[n].kind != "own") {
+        alloc e := sh.fds[n]
+        # what the shell keeps itself is a pipe to a script
+        if e != none and e.kind in ["text", "memory"] { return op in ["-e", "-p", "-r", "-w", "-O", "-G"] }
+        return ask_stream(e, [op, "/dev/fd/0"])
     }
-    match op {
-        case "-e" { return file_info(file, true) != none }
-        case "-d" { return is_dir(file) }
-        case "-s" {
-            alloc about := file_info(file, true)
-            return about != none and about.size > 0
-        }
-        case "-t" {
-            if not syntax.is_number(value) or length(value) > 1 {
-                return false
-            }
-            return ask_system(sh, [op, value], false)
-        }
-        case "-f" {
-            alloc about := file_info(file, true)
-            return about != none and about.kind == "file"
-        }
-        case "-L", "-h" {
-            alloc about := file_info(file)
-            return about != none and about.kind == "link"
-        }
-        case "-x" { return can_run(sh, file) }
-        case "-r", "-w" {
-            return file_info(file, true) != none and ask_system(sh, [op, file], true)
-        }
-        case "-b", "-c", "-g", "-p", "-u", "-k", "-O", "-G", "-S" {
-            return file_info(file) != none and ask_system(sh, [op, file], false)
-        }
-    }
-    return none
-}
-
-# May this user run the file? Only when some may and others may not is the
-# system asked, which knows who we are.
-proc can_run(sh, file) {
-    alloc about := file_info(file, true)
-    if about == none or (about.mode & 0o111) == 0 {
-        return false
-    }
-    return (about.mode & 0o111) == 0o111 or ask_system(sh, ["-x", file], true)
+    return filetest.one(op, value == "" ? "" : at(sh, value))
 }
 
 alloc PAIRS := {
@@ -534,10 +545,8 @@ proc test_two(sh, a, op, b) {
         case "-ge" { return test_number(a) >= test_number(b) }
         case "-lt" { return test_number(a) < test_number(b) }
         case "-le" { return test_number(a) <= test_number(b) }
-        case "-nt" { return modified(sh, a) > modified(sh, b) }
-        case "-ot" { return modified(sh, a) < modified(sh, b) }
     }
-    return ask_system(sh, [at(sh, a), op, at(sh, b)], false)
+    return filetest.two(a == "" ? "" : at(sh, a), op, b == "" ? "" : at(sh, b))
 }
 
 # t is {sh, argv, at}
@@ -1139,9 +1148,12 @@ proc cd(sh, argv) {
     if not can_enter(full) {
         return wrong(sh, argv, f"{to}: Permission denied")
     }
+    # Programs are told as well, as other shells do it: pwd -L needs that.
     expand.set(sh, "OLDPWD", sh.dir)
+    sh.exported.OLDPWD := true
     sh.dir := full
     expand.set(sh, "PWD", sh.dir)
+    sh.exported.PWD := true
     if sh.jump != "" {
         return 2
     }
@@ -1255,7 +1267,7 @@ proc find_command(sh, name) {
     for dir in expand.cut(path, ":") {
         alloc file := pattern.place(dir == "" ? "." : dir, name)
         alloc full := at(sh, file)
-        if file_exists(full) and not is_dir(full) and can_run(sh, full) {
+        if file_exists(full) and not is_dir(full) and filetest.one("-x", full) {
             return file
         }
     }
