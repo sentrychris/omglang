@@ -1,0 +1,358 @@
+# tools/os/kernel/frag.omg
+#
+# Packets that arrive in pieces, of IPv4 (RFC 791) and IPv6 (RFC 8200, 4.5). Whoever
+# sends more at once than a line on the way takes splits it, and the machine it is for
+# puts it together again. How we split ours is in ip.omg and ip6.omg.
+#
+# The pieces of a packet wait here until all are there, in the order in which they
+# belong. They can come in any other. Anybody can send us pieces of something that never
+# gets complete, so there is a limit to how many packets wait, how much memory they
+# take, how many pieces one has, and how long it waits.
+#
+# Pieces that overlap are never an accident. They are a way to get something past
+# whoever looks at packets on the way, so the whole packet is dropped then (RFC 5722),
+# for IPv4 too. A piece that is only there twice does no harm.
+#
+# Everything runs under net_lock.
+
+alloc FR_MAX           := 64              # packets that wait
+alloc FR_ROOM          := 1048576         # bytes that all of them take
+alloc FR_PIECES        := 256             # pieces of one packet
+alloc FR_SECONDS       := 30              # how long one waits, as with Linux,
+alloc FR_SECONDS6      := 60              # and as RFC 8200 wants it
+
+# A packet that waits.
+alloc FR_STATE         := 0               # 0 free, 4 or 6
+alloc FR_SRC           := 8
+alloc FR_DST           := 24
+alloc FR_ID            := 40
+alloc FR_PROTO         := 48              # IPv4 only: the number is only good for one protocol
+alloc FR_UNTIL         := 56
+alloc FR_HEAD          := 64              # its pieces
+alloc FR_TAIL          := 72
+alloc FR_COUNT         := 80
+alloc FR_GOT           := 88              # bytes of it that are there,
+alloc FR_END           := 96              # where the last of them ends,
+alloc FR_TOTAL         := 104             # and how many it has, -1: the last piece is missing
+alloc FR_BYTES         := 112             # memory that it takes
+alloc FR_FULL          := 120             # 1: one of its pieces met a line that was full
+alloc FR_SIZE          := 128
+
+# A piece: a packet as it came in, of which the data starts FP_SKIP bytes behind FP_HDR.
+alloc FP_NEXT          := 0
+alloc FP_AT            := 8               # where its data belongs
+alloc FP_LEN           := 16
+alloc FP_SKIP          := 24
+alloc FP_HDR           := 32
+
+alloc fr_table         := 0
+alloc fr_bytes         := 0
+alloc fr_count         := 0
+alloc fr_whole         := 0               # 1: the packet that is looked at was in pieces
+alloc fr_done          := 0               # packets put together,
+alloc fr_failed        := 0               # and given up
+
+proc fr_init() {
+    fr_table := kcalloc(FR_MAX * FR_SIZE)
+    return fr_table != 0
+}
+
+proc fr_drop(e) {
+    if __peek64(e + FR_STATE) == 0 {
+        return 0
+    }
+    alloc one := __peek64(e + FR_HEAD)
+    loop one != 0 {
+        alloc next := __peek64(one + FP_NEXT)
+        kfree(one)
+        one := next
+    }
+    fr_bytes -= __peek64(e + FR_BYTES)
+    fr_count -= 1
+    __memset(e, 0, FR_SIZE)
+    return 0
+}
+
+proc fr_give_up(e) {
+    fr_failed += 1
+    return fr_drop(e)
+}
+
+# The one that will be given up first, but for `not_this`, or 0.
+proc fr_oldest(not_this) {
+    alloc oldest := 0
+    alloc e := fr_table
+    alloc end := e + FR_MAX * FR_SIZE
+    loop e < end {
+        if __peek64(e + FR_STATE) != 0 and e != not_this {
+            if oldest == 0 { oldest := e }
+            if __peek64(e + FR_UNTIL) < __peek64(oldest + FR_UNTIL) { oldest := e }
+        }
+        e += FR_SIZE
+    }
+    return oldest
+}
+
+# The packet that this piece belongs to. A new one takes the place of the oldest if
+# there is no other.
+proc fr_find(kind, src, dst, id, proto) {
+    alloc free := 0
+    alloc e := fr_table
+    alloc end := e + FR_MAX * FR_SIZE
+    loop e < end {
+        if __peek64(e + FR_STATE) == 0 {
+            free := e
+        } elif __peek64(e + FR_ID) == id and __peek64(e + FR_STATE) == kind and __peek64(e + FR_PROTO) == proto {
+            if addr_same(e + FR_SRC, src) and addr_same(e + FR_DST, dst) {
+                return e
+            }
+        }
+        e += FR_SIZE
+    }
+    if free == 0 {
+        free := fr_oldest(0)
+        fr_give_up(free)
+    }
+    fr_count += 1
+    __poke64(free + FR_STATE, kind)
+    __poke64(free + FR_ID, id)
+    __poke64(free + FR_PROTO, proto)
+    addr_copy(free + FR_SRC, src)
+    addr_copy(free + FR_DST, dst)
+    __poke64(free + FR_TOTAL, -1)
+    __poke64(free + FR_UNTIL, pit_ticks + FR_SECONDS * pit_hz)
+    if kind == 6 { __poke64(free + FR_UNTIL, pit_ticks + FR_SECONDS6 * pit_hz) }
+    return free
+}
+
+alloc FR_AGAIN         := -1              # these bytes are there already
+alloc FR_OVERLAP       := -2
+
+# Behind which piece the bytes from `at` to `end` belong (0: they are the first), or
+# one of those two.
+proc fr_place(e, at, end) {
+    alloc last := __peek64(e + FR_TAIL)
+    if last == 0 {
+        return 0
+    }
+    if at >= __peek64(last + FP_AT) + __peek64(last + FP_LEN) {
+        return last                             # as it is most of the time
+    }
+    alloc before := 0
+    alloc one := __peek64(e + FR_HEAD)
+    loop one != 0 {
+        alloc from := __peek64(one + FP_AT)
+        alloc to := from + __peek64(one + FP_LEN)
+        if end <= from {
+            break
+        }
+        if at < to {
+            if at < from {
+                return FR_OVERLAP
+            }
+            # Pieces without a gap between them count as one.
+            loop to < end {
+                one := __peek64(one + FP_NEXT)
+                if one == 0 {
+                    return FR_OVERLAP
+                }
+                if __peek64(one + FP_AT) != to {
+                    return FR_OVERLAP
+                }
+                to += __peek64(one + FP_LEN)
+            }
+            return FR_AGAIN
+        }
+        before := one
+        one := __peek64(one + FP_NEXT)
+    }
+    return before
+}
+
+# A piece of the packet e: the `size` bytes of a packet at h, whose data starts after
+# `skip` bytes and belongs `at` bytes behind the start of the whole. `more`: it is not
+# the last one. Returns 1 when everything is there.
+proc fr_add(e, h, skip, size, at, more) {
+    alloc end := at + size - skip
+    if __peek64(e + FR_STATE) == 4 and more { end := end & (-8) }
+    alloc total := __peek64(e + FR_TOTAL)
+    alloc bad := end <= at or end > 65535 or __peek64(e + FR_COUNT) >= FR_PIECES
+    if more {
+        if total >= 0 and end > total { bad := 1 }
+    } else {
+        if end < __peek64(e + FR_END) or (total >= 0 and end != total) { bad := 1 }
+    }
+    alloc before := 0
+    if bad == 0 { before := fr_place(e, at, end) }
+    if bad or before == FR_OVERLAP {
+        fr_give_up(e)
+        return 0
+    }
+    if before == FR_AGAIN {
+        return 0
+    }
+    alloc need := FP_HDR + size
+    loop fr_bytes + need > FR_ROOM {
+        alloc other := fr_oldest(e)
+        if other == 0 {
+            fr_give_up(e)
+            return 0
+        }
+        fr_give_up(other)
+    }
+    alloc one := kmalloc(need)
+    if one == 0 {
+        fr_give_up(e)
+        return 0
+    }
+    __poke64(one + FP_AT, at)
+    __poke64(one + FP_LEN, end - at)
+    __poke64(one + FP_SKIP, skip)
+    __memcpy(one + FP_HDR, h, size)
+    if before == 0 {
+        __poke64(one + FP_NEXT, __peek64(e + FR_HEAD))
+        __poke64(e + FR_HEAD, one)
+    } else {
+        __poke64(one + FP_NEXT, __peek64(before + FP_NEXT))
+        __poke64(before + FP_NEXT, one)
+    }
+    if __peek64(one + FP_NEXT) == 0 { __poke64(e + FR_TAIL, one) }
+    fr_bytes += need
+    __poke64(e + FR_BYTES, __peek64(e + FR_BYTES) + need)
+    __poke64(e + FR_COUNT, __peek64(e + FR_COUNT) + 1)
+    __poke64(e + FR_GOT, __peek64(e + FR_GOT) + end - at)
+    if end > __peek64(e + FR_END) { __poke64(e + FR_END, end) }
+    if more == 0 { __poke64(e + FR_TOTAL, end) }
+    return __peek64(e + FR_GOT) == __peek64(e + FR_TOTAL)
+}
+
+# The first `head` bytes of the first piece and behind them the data of all, or 0. The
+# caller frees it. The packet does not wait any more.
+proc fr_join(e, head) {
+    alloc whole := kmalloc(head + __peek64(e + FR_TOTAL))
+    if whole == 0 {
+        fr_give_up(e)
+        return 0
+    }
+    alloc one := __peek64(e + FR_HEAD)
+    __memcpy(whole, one + FP_HDR, head)
+    loop one != 0 {
+        mem_copy(whole + head + __peek64(one + FP_AT), one + FP_HDR + __peek64(one + FP_SKIP), __peek64(one + FP_LEN))
+        one := __peek64(one + FP_NEXT)
+    }
+    fr_done += 1
+    fr_drop(e)
+    return whole
+}
+
+# === IPv4 ===================================================================
+
+# A piece of `total` bytes, the header included, whose header has been looked at.
+proc fr_input(h, hlen, total) {
+    alloc word := get_be16(h + 6)
+    alloc e := fr_find(4, ip_src, ip_dst, get_be16(h + 4), __peek8(h + 9))
+    if (__peek8(h + 1) & 3) == 3 { __poke64(e + FR_FULL, 1) }
+    alloc full := __peek64(e + FR_FULL)
+    if fr_add(e, h, hlen, total, (word & 0x1FFF) * 8, (word & 0x2000) != 0) == 0 {
+        return 0
+    }
+    # The header is that of the first piece, which can have more options.
+    alloc head := __peek64(__peek64(e + FR_HEAD) + FP_SKIP)
+    total := head + __peek64(e + FR_TOTAL)
+    if total > 65535 {
+        return fr_give_up(e)
+    }
+    alloc whole := fr_join(e, head)
+    if whole == 0 {
+        return 0
+    }
+    put_be16(whole + 2, total)
+    __poke16(whole + 6, 0)
+    if full { __poke8(whole + 1, __peek8(whole + 1) | 3) }
+    __poke16(whole + 10, 0)
+    __poke16(whole + 10, net_sum_end(net_sum(0, whole, head)))
+    fr_whole := 1
+    ip_input(whole, total)
+    fr_whole := 0
+    return kfree(whole)
+}
+
+# === IPv6 ===================================================================
+
+# A piece of `size` bytes with the header of the fragment `skip` - 8 bytes behind h.
+proc fr_input6(h, skip, size) {
+    alloc f := h + skip - 8
+    alloc word := get_be16(f + 2)
+    if fr_whole != 0 {
+        fr_failed += 1                          # nobody splits a packet twice
+        return 0
+    }
+    if (word & 1) != 0 and ((size - skip) & 7) != 0 {
+        return icmp6_complain(h, ICMP6_PROBLEM, 0, 4)
+    }
+    if (word & 0xFFF8) + size - skip > 65535 {
+        return icmp6_complain(h, ICMP6_PROBLEM, 0, f + 2 - h)
+    }
+    alloc e := fr_find(6, h + 8, h + 24, get_be32(f + 4), 0)
+    alloc tos := (get_be16(h) >> 4) & 3
+    if tos == 3 { __poke64(e + FR_FULL, 1) }
+    alloc full := __peek64(e + FR_FULL)
+    if fr_add(e, h, skip, size, word & 0xFFF8, word & 1) == 0 {
+        return 0
+    }
+    # The headers before that of the fragment have been looked at. What comes next stands
+    # in the one of the first piece.
+    alloc first := __peek64(e + FR_HEAD)
+    alloc next := __peek8(first + FP_HDR + __peek64(first + FP_SKIP) - 8)
+    alloc total := __peek64(e + FR_TOTAL)
+    alloc whole := fr_join(e, IP6_HDR)
+    if whole == 0 {
+        return 0
+    }
+    put_be16(whole + 4, total)
+    __poke8(whole + 6, next)
+    if full { put_be16(whole, get_be16(whole) | 0x30) }
+    fr_whole := 1
+    ip6_input(whole, IP6_HDR + total)
+    fr_whole := 0
+    return kfree(whole)
+}
+
+# === Time ===================================================================
+
+# Called ten times a second. Whoever has sent the first piece is told when the others do not
+# come: then the message says which packet it was.
+proc fr_tick() {
+    if fr_count == 0 {
+        return 0
+    }
+    alloc e := fr_table
+    alloc end := e + FR_MAX * FR_SIZE
+    loop e < end {
+        if __peek64(e + FR_STATE) != 0 and pit_ticks >= __peek64(e + FR_UNTIL) {
+            alloc first := __peek64(e + FR_HEAD)
+            if __peek64(first + FP_AT) == 0 {
+                alloc h := first + FP_HDR
+                if __peek64(e + FR_STATE) == 6 {
+                    icmp6_complain(h, ICMP6_TIME, 1, 0)
+                } elif net_is_ours(get_be32(h + 16)) != 0 {
+                    icmp_complain(h, ICMP_TIME, 1)
+                }
+            }
+            fr_give_up(e)
+        }
+        e += FR_SIZE
+    }
+    return 0
+}
+
+# When the network changes, nothing of what waits is for us any more.
+proc fr_clear() {
+    alloc e := fr_table
+    alloc end := e + FR_MAX * FR_SIZE
+    loop e < end {
+        fr_drop(e)
+        e += FR_SIZE
+    }
+    return 0
+}

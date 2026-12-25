@@ -1,0 +1,570 @@
+;;;omg
+# Packets in pieces, as OMG-OS has to put them together and as it splits its own, for
+# IPv4 and IPv6. Prints "ok <check>" or "FAIL <check>: <what happened>", and "done" at
+# the end. The kernel runs with net=echo: an echo on UDP port 7.
+#
+#   peer_frag            OMG-OS, which asks for its address with DHCP
+#   peer_frag linux      a Linux with 192.168.7.50 and an echo on UDP port 7, to see
+#                        whether these checks are right
+
+import "wire.omg" as w
+
+alloc OS_IP := 0xC0A80732           # 192.168.7.50
+alloc ME := 0xC0A80701              # 192.168.7.1
+alloc OTHER := 0xC0A80702
+alloc ALL := 0xFFFFFFFF
+alloc OS_MAC := to_bytes([0x52, 0x54, 0, 0x12, 0x34, 0x56])
+alloc OS6 := w.own6(OS_MAC)
+alloc ME6 := w.a6("fe80::1")
+alloc NONE := to_bytes([])
+alloc FRAGMENT := 44
+
+alloc net := w.listen(20000)
+net.me.answers_for := [ME, OTHER, ME6]
+net.me.six := true
+
+alloc count := {id: 100, seq: 1, seed: 4711}
+
+proc min(a, b) { if a < b { return a } else { return b } }
+proc max(a, b) { if a > b { return a } else { return b } }
+
+# The same numbers each time.
+proc random(from, to) {
+    count.seed := (count.seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return from + (count.seed >> 8) % (to - from + 1)
+}
+
+proc check(name, good, detail) {
+    if good {
+        emit f"ok {name}"
+    } else {
+        emit f"FAIL {name}: {detail}"
+    }
+    return good
+}
+
+proc drain(ms) {
+    loop net.recv(ms) != none { }
+    return none
+}
+
+proc new_id() {
+    count.id += 1
+    return count.id
+}
+
+# === Pieces =================================================================
+
+# `data` cut into parts of `size` bytes: where each belongs, the part, and whether
+# there are more.
+proc cut(data, size) {
+    alloc out := []
+    alloc at := 0
+    loop at < length(data) {
+        alloc end := min(at + size, length(data))
+        append(out, [at, data[at:end], end < length(data)])
+        at := end
+    }
+    return out
+}
+
+proc piece4(src, proto, id, p, options) {
+    alloc data := p[1]
+    alloc h := to_bytes([0x45 + length(options) // 4, 0]) + w.be16(20 + length(options) + length(data)) + w.be16(id) + w.be16(p[0] // 8 | p[2] * 0x2000) + to_bytes([64, proto, 0, 0]) + w.be32(src) + w.be32(OS_IP) + options
+    return w.put16(h, 10, w.sum16(h)) + data
+}
+
+proc fragment(next, id, p) {
+    return to_bytes([next, 0]) + w.be16(p[0] | p[2] * 1) + w.be32(id) + p[1]
+}
+
+proc piece6(next, id, p) {
+    return w.ip6(ME6, OS6, FRAGMENT, 64, fragment(next, id, p))
+}
+
+proc send_all(packets) {
+    for p in packets { net.send_ip(p) }
+    return none
+}
+
+# The next packet for which `want` says yes, put together: its data, the pieces that it
+# came in, and what else is of interest. `v6` says which kind.
+proc receive(v6, want, ms) {
+    alloc until := time_ms() + ms
+    alloc have := {}
+    loop time_ms() < until {
+        alloc r := net.recv(max(until - time_ms(), 1))
+        if r == none { return none }
+        if r.type != w.T_IP and r.type != w.T_IP6 { continue }
+        if (r.type == w.T_IP6) != v6 or "packet" not in r { continue }
+        alloc h := r.packet
+        alloc g := {at: 0, more: false, id: 0, proto: 0, data: NONE, keep: false, size: length(h)}
+        if v6 {
+            g.proto := h[6]
+            g.data := h[40:]
+            if h[6] == FRAGMENT {
+                g.proto := h[40]
+                g.at := w.r16(h, 42) & 0xFFF8
+                g.more := (h[43] & 1) != 0
+                g.id := w.r32(h, 44)
+                g.data := h[48:]
+            }
+        } else {
+            g.proto := h[9]
+            g.data := h[20:]
+            g.id := w.r16(h, 4)
+            g.at := (w.r16(h, 6) & 0x1FFF) * 8
+            g.more := (h[6] & 0x20) != 0
+            g.keep := (h[6] & 0x40) != 0
+        }
+        alloc key := f"{g.proto} {g.id}"
+        if key not in have { have[key] := [] }
+        append(have[key], g)
+        alloc whole := join(have[key])
+        if whole != none {
+            have[key] := []
+            if want(whole) { return whole }
+        }
+    }
+    return none
+}
+
+# In the order in which they are sent, without gaps.
+proc join(list) {
+    alloc data := NONE
+    alloc sizes := []
+    for g in list {
+        if g.at != length(data) { return none }
+        data := data + g.data
+        append(sizes, g.size)
+    }
+    if list[length(list) - 1].more { return none }
+    return {data: data, sizes: sizes, id: list[0].id, proto: list[0].proto, keep: list[0].keep}
+}
+
+# === Pings ==================================================================
+
+proc question(v6, seq, data) {
+    if v6 { return w.icmp6(ME6, OS6, 128, 0, w.be16(77) + w.be16(seq) + data) }
+    return w.icmp(8, 0, 77, seq, data)
+}
+
+# The answer to that ping, whole, or none.
+proc answer(v6, seq, ms) {
+    alloc type := 0
+    alloc proto := w.P_ICMP
+    if v6 {
+        type := 129
+        proto := w.P_ICMP6
+    }
+    return receive(v6, proc(a) {
+        return a.proto == proto and a.data[0] == type and w.r16(a.data, 4) == 77 and w.r16(a.data, 6) == seq
+    }, ms)
+}
+
+# Send a ping of `n` bytes in the pieces that `make` turns it into: it gets the message
+# and gives a list of pieces. Returns what is wrong with the answer, or "".
+proc ping(v6, n, make) {
+    count.seq += 1
+    alloc seq := count.seq
+    alloc data := w.pattern(n, seq & 255)
+    alloc id := new_id()
+    for p in make(question(v6, seq, data)) {
+        if v6 {
+            net.send_ip(piece6(w.P_ICMP6, id, p))
+        } else {
+            net.send_ip(piece4(ME, w.P_ICMP, id, p, NONE))
+        }
+    }
+    alloc a := answer(v6, seq, 1500)
+    if a == none { return "no answer" }
+    if a.data[8:] != data { return f"{length(a.data)} bytes that are not right" }
+    return ""
+}
+
+# Whether nothing comes back for one that is made this way, but still for a good one.
+proc refused(v6, n, make) {
+    count.seq += 1
+    alloc seq := count.seq
+    alloc id := new_id()
+    for p in make(question(v6, seq, w.pattern(n, seq & 255))) {
+        if v6 {
+            net.send_ip(piece6(w.P_ICMP6, id, p))
+        } else {
+            net.send_ip(piece4(ME, w.P_ICMP, id, p, NONE))
+        }
+    }
+    if answer(v6, seq, 150) != none { return "it answered" }
+    return ping(v6, 100, proc(m) { return cut(m, 1000) })
+}
+
+proc both(name, n, make) {
+    alloc a := ping(false, n, make)
+    check(name, a == "", a)
+    a := ping(true, n, make)
+    return check(f"{name}, IPv6", a == "", a)
+}
+
+proc neither(name, n, make) {
+    alloc a := refused(false, n, make)
+    check(name, a == "", a)
+    a := refused(true, n, make)
+    return check(f"{name}, IPv6", a == "", a)
+}
+
+proc backwards(list) {
+    alloc out := []
+    alloc i := length(list)
+    loop i > 0 {
+        i -= 1
+        append(out, list[i])
+    }
+    return out
+}
+
+proc mixed(list) {
+    alloc i := length(list) - 1
+    loop i > 0 {
+        alloc k := random(0, i)
+        alloc x := list[i]
+        list[i] := list[k]
+        list[k] := x
+        i -= 1
+    }
+    return list
+}
+
+proc test_order() {
+    both("puts a ping in three pieces together", 3500, proc(m) { return cut(m, 1400) })
+    both("whose last piece comes first", 3500, proc(m) { return backwards(cut(m, 1400)) })
+    both("or whose twenty pieces come in any order", 4000, proc(m) { return mixed(cut(m, 208)) })
+    both("or are only eight bytes long", 700, proc(m) { return mixed(cut(m, 8)) })
+    both("or come twice", 4000, proc(m) {
+        alloc list := cut(m, 1000)
+        return mixed([list[0], list[0], list[1], list[1], list[2], list[2], list[3]]) + [list[4]]
+    })
+    both("takes a piece that lies inside others", 4000, proc(m) {
+        alloc list := cut(m, 1000)
+        return [list[1], list[2], [1200, m[1200:2600], true], list[0], list[3], list[4]]
+    })
+    alloc most := 65535 - 20 - 8
+    alloc a := ping(false, most, proc(m) { return cut(m, 1480) })
+    check("puts the longest packet there is together", a == "", a)
+    a := ping(true, 65535 - 8, proc(m) { return cut(m, 1448) })
+    return check("and with IPv6", a == "", a)
+}
+
+proc test_wrong() {
+    neither("drops a packet whose pieces overlap", 3000, proc(m) {
+        return [[0, m[0:1000], true], [992, m[992:2000], true], [2000, m[2000:], false]]
+    })
+    neither("also when the later one comes first", 3000, proc(m) {
+        return [[2000, m[2000:], false], [992, m[992:2000], true], [0, m[0:1000], true]]
+    })
+    neither("or when one covers another", 2000, proc(m) {
+        return [[400, m[400:800], true], [0, m[0:1200], true], [1200, m[1200:], false]]
+    })
+    neither("and one with bytes behind the last piece", 3000, proc(m) {
+        return [[0, m[0:1000], true], [1000, m[1000:2000], false], [2000, m[2000:], true]]
+    })
+    neither("or with two ends", 3000, proc(m) {
+        return [[1000, m[1000:2000], false], [2000, m[2000:], false], [0, m[0:1000], true]]
+    })
+    neither("or with an empty piece", 2000, proc(m) {
+        return [[0, m[0:1000], true], [1000, NONE, true], [1000, m[1000:], false]]
+    })
+    alloc a := ping(false, 2000, proc(m) { return [[0, m[0:1005], true], [1000, m[1000:], false]] })
+    check("counts only whole eight bytes of a piece in the middle", a == "", a)
+    a := refused(false, 3000, proc(m) {
+        return cut(m, 1000)[0:3] + [[65528, m[0:1000], false]]
+    })
+    return check("does not take more than a packet can have", a == "", a)
+}
+
+# Pieces that look alike but belong to different packets.
+proc test_apart() {
+    alloc id := new_id()
+    alloc m := question(false, 7001, w.pattern(2000, 1))
+    alloc k := question(false, 7002, w.pattern(2000, 2))
+    alloc a := cut(m, 1000)
+    alloc b := cut(k, 1000)
+    net.send_ip(piece4(ME, w.P_ICMP, id, a[0], NONE))
+    net.send_ip(piece4(OTHER, w.P_ICMP, id, b[0], NONE))
+    net.send_ip(piece4(ME, w.P_UDP, id, [1000, b[1][1], true], NONE))
+    net.send_ip(piece4(OTHER, w.P_ICMP, id, b[1], NONE))
+    net.send_ip(piece4(ME, w.P_ICMP, id, a[1], NONE))
+    net.send_ip(piece4(OTHER, w.P_ICMP, id, b[2], NONE))
+    alloc r := answer(false, 7002, 1500)
+    net.send_ip(piece4(ME, w.P_ICMP, id, a[2], NONE))
+    alloc q := answer(false, 7001, 1500)
+    alloc good := false
+    if r != none and q != none { good := q.data[8:] == m[8:] and r.data[8:] == k[8:] }
+    check("keeps the packets of two machines apart", good, f"{r == none} {q == none}")
+
+    # The first piece can have options that the others do not have.
+    id := new_id()
+    net.send_ip(piece4(ME, w.P_ICMP, id, a[1], NONE))
+    net.send_ip(piece4(ME, w.P_ICMP, id, a[0], to_bytes([1, 1, 1, 0])))
+    net.send_ip(piece4(ME, w.P_ICMP, id, a[2], NONE))
+    q := answer(false, 7001, 1500)
+    good := false
+    if q != none { good := q.data[8:] == m[8:] }
+    return check("takes options in the first piece", good, "no or a wrong answer")
+}
+
+# === What It Sends Itself ===================================================
+
+proc test_sending() {
+    count.seq += 1
+    send_all([w.ip(ME, OS_IP, w.P_ICMP, question(false, count.seq, w.pattern(100, 3)))])
+    alloc one := answer(false, count.seq, 1500)
+    alloc ids := []
+    for v6 in [false, true] {
+        alloc name := ""
+        alloc sizes := [1500, 1500, 1060]
+        if v6 {
+            name := ", IPv6"
+            sizes := [1496, 1496, 1152]
+        }
+        count.seq += 1
+        alloc data := w.pattern(4000 - 8, 9)
+        for p in cut(question(v6, count.seq, data), 1200) {
+            if v6 { net.send_ip(piece6(w.P_ICMP6, count.seq, p)) } else { net.send_ip(piece4(ME, w.P_ICMP, count.seq, p, NONE)) }
+        }
+        alloc a := answer(v6, count.seq, 1500)
+        if a == none {
+            check(f"splits what is too long{name}", false, "no answer")
+            continue
+        }
+        check(f"splits what is too long{name}", a.data[8:] == data and a.sizes == sizes, f"{a.sizes}")
+        append(ids, a.id)
+        if not v6 { check("and lets nobody split the pieces of others only", a.keep == false and one != none, "it says not to split a piece") }
+    }
+    return none
+}
+
+proc udp(v6, port, data) {
+    if v6 { return w.udp(ME6, OS6, 5000, port, data) }
+    return w.udp(ME, OS_IP, 5000, port, data)
+}
+
+proc echo(v6, n) {
+    alloc data := w.pattern(n, n & 255)
+    alloc id := new_id()
+    for p in cut(udp(v6, 7, data), 1000) {
+        if v6 { net.send_ip(piece6(w.P_UDP, id, p)) } else { net.send_ip(piece4(ME, w.P_UDP, id, p, NONE)) }
+    }
+    alloc r := receive(v6, proc(a) { return a.proto == w.P_UDP and w.r16(a.data, 2) == 5000 }, 1500)
+    if r == none { return none }
+    if r.data[8:] != data { return none }
+    alloc sum := 0
+    if v6 {
+        sum := w.sum16(w.pseudo(OS6, ME6, w.P_UDP, length(r.data)) + r.data)
+    } else {
+        sum := w.sum16(w.pseudo(OS_IP, ME, w.P_UDP, length(r.data)) + r.data)
+    }
+    if sum != 0 { return none }
+    return r
+}
+
+proc test_udp() {
+    for v6 in [false, true] {
+        alloc name := ""
+        if v6 { name := ", IPv6" }
+        alloc r := echo(v6, 9000)
+        if not check(f"a program gets a long datagram and sends one{name}", r != none, "none or a wrong one came back") { continue }
+        alloc ids := [r.id]
+        # Somewhere on the way packets can only be shorter. The first piece comes back.
+        alloc sizes := []
+        alloc most := 1000
+        if v6 {
+            most := 1280
+            alloc first := w.ip6(OS6, ME6, FRAGMENT, 64, fragment(w.P_UDP, r.id, [0, r.data[0:1432], true]))
+            net.send_ip(w.ip6(ME6, OS6, w.P_ICMP6, 64, w.icmp6(ME6, OS6, 2, 0, w.be32(most) + first[0:1200])))
+        } else {
+            alloc first := w.ip(OS_IP, ME, w.P_UDP, r.data[0:1480])
+            net.send_ip(w.ip(ME, OS_IP, w.P_ICMP, w.icmp(3, 4, 0, most, first[0:500])))
+        }
+        alloc again := echo(v6, 9000)
+        if again == none {
+            check(f"its pieces get shorter when a router asks for it{name}", false, "no answer")
+            continue
+        }
+        append(ids, again.id)
+        alloc longest := 0
+        for s in again.sizes { longest := max(longest, s) }
+        check(f"its pieces get shorter when a router asks for it{name}", longest <= most and longest > most - 50, f"{again.sizes}")
+        check(f"every packet has its own number{name}", ids[0] != ids[1], f"{ids}")
+        # A short one is not split because of that.
+        r := echo(v6, 500)
+        check(f"short ones stay whole{name}", r != none and length(r.sizes) == 1, "they do not")
+    }
+    # Nobody is at this port.
+    alloc id := new_id()
+    alloc u := udp(false, 9999, w.pattern(3000, 5))
+    for p in cut(u, 1000) { net.send_ip(piece4(ME, w.P_UDP, id, p, NONE)) }
+    alloc r := net.expect(proc(r) { return r.kind == "icmp" and r.op == 3 }, 1500)
+    return check("says that nobody takes a long one, once and with its start", r != none and r.code == 3 and r.data[20:120] == u[0:100], "no or a wrong message")
+}
+
+# === IPv6 Alone =============================================================
+
+proc complaint(packet) {
+    sleep_ms(120)
+    net.send_ip(packet)
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and r.op < 5 }, 1000)
+    if r == none { return "" }
+    if r.data[4:4 + 48] != packet[0:48] { return "about something else" }
+    return f"{r.op} {r.code} {w.r32(r.data, 0)}"
+}
+
+proc test_six() {
+    alloc data := w.pattern(2000, 8)
+    alloc got := complaint(piece6(w.P_ICMP6, new_id(), [0, data[0:1001], true]))
+    check("a piece in the middle must fill whole eight bytes", got == "4 0 4", got)
+    got := complaint(piece6(w.P_ICMP6, new_id(), [65000, data[0:1000], false]))
+    check("and not go beyond what a packet can have", got == "4 0 42", got)
+
+    # One piece that is everything does not wait for others, even if some with the
+    # same number are there (RFC 6946).
+    alloc id := new_id()
+    net.send_ip(piece6(w.P_ICMP6, id, [0, data[0:1000], true]))
+    alloc m := question(true, 7101, data[0:500])
+    net.send_ip(piece6(w.P_ICMP6, id, [0, m, false]))
+    alloc a := answer(true, 7101, 1500)
+    check("a piece that is the whole packet waits for nothing", a != none, "no answer")
+
+    # Options before the pieces, and in what was split.
+    m := to_bytes([w.P_ICMP6, 0, 1, 4, 0, 0, 0, 0]) + question(true, 7102, data)
+    id := new_id()
+    for p in cut(m, 1000) {
+        net.send_ip(w.ip6(ME6, OS6, 0, 64, to_bytes([FRAGMENT, 0, 1, 4, 0, 0, 0, 0]) + fragment(60, id, p)))
+    }
+    a := answer(true, 7102, 1500)
+    check("options can come before and in the pieces", a != none, "no answer")
+
+    # A question about a neighbour in pieces is nothing but a trick (RFC 6980).
+    alloc ask := w.icmp6(ME6, OS6, 135, 0, w.be32(0) + OS6 + to_bytes([1, 1]) + w.PEER_MAC)
+    net.send_ip(w.ip6(ME6, OS6, w.P_ICMP6, 255, ask))
+    alloc r := net.expect(proc(r) { return r.kind == "icmp6" and r.op == 136 }, 1000)
+    id := new_id()
+    for p in cut(ask, 16) { net.send_ip(w.ip6(ME6, OS6, FRAGMENT, 255, fragment(w.P_ICMP6, id, p))) }
+    alloc q := net.expect(proc(r) { return r.kind == "icmp6" and r.op == 136 }, 200)
+    return check("answers no question about neighbours that comes in pieces", r != none and q == none, f"{r != none} {q != none}")
+}
+
+# === What Never Gets Complete ===============================================
+
+# Sent at the start, so that the time is up while the other checks run.
+alloc lonely := {data: question(false, 1, w.pattern(992, 6)), data6: question(true, 1, w.pattern(992, 6)), t0: 0, wrong: 0}
+
+proc start_waiting() {
+    lonely.t0 := time_ms()
+    alloc refusal := to_bytes([3, 1]) + lonely.data[2:]
+    net.send_ip(piece4(ME, w.P_ICMP, 5005, [0, refusal, true], NONE))
+    net.send_ip(piece6(w.P_ICMP6, 5006, [0, refusal, true]))
+    net.send_ip(piece4(ME, w.P_ICMP, 5001, [0, lonely.data, true], NONE))
+    net.send_ip(piece4(ME, w.P_ICMP, 5002, [1000, lonely.data, true], NONE))
+    net.send_ip(piece6(w.P_ICMP6, 5003, [0, lonely.data6, true]))
+    net.send_ip(piece6(w.P_ICMP6, 5004, [1000, lonely.data, true]))
+    return none
+}
+
+# The message that the time for the packet with this number is up.
+proc gave_up(v6, id, ms) {
+    return net.expect(proc(r) {
+        alloc about := 0
+        if r.kind == "icmp6" and r.op == 3 and r.code == 1 { about := w.r32(r.data, 48) }
+        if r.kind == "icmp" and r.op == 11 and r.code == 1 { about := w.r16(r.data, 4) }
+        if about == 5005 or about == 5006 { lonely.wrong += 1 }
+        return about == id and (r.kind == "icmp6") == v6
+    }, ms)
+}
+
+proc test_waiting() {
+    alloc r := gave_up(false, 5001, 45000)
+    alloc took := time_ms() - lonely.t0
+    check("tells the sender after half a minute that pieces are missing", r != none and took > 25000, f"no message after {took} ms")
+    if r != none { check("and which packet it was", r.data[0:120] == piece4(ME, w.P_ICMP, 5001, [0, lonely.data, true], NONE)[0:120], f"{r.data[0:40]}") }
+    check("but not if the first piece is not there", gave_up(false, 5002, 1500) == none, "it did")
+    check("nor if that is a complaint itself", lonely.wrong == 0, "it did")
+    r := gave_up(true, 5003, 50000)
+    took := time_ms() - lonely.t0
+    check("after a whole one with IPv6", r != none and took > 50000, f"no message after {took} ms")
+    if r != none { check("and which packet it was, IPv6", r.data[4:120] == piece6(w.P_ICMP6, 5003, [0, lonely.data6, true])[0:116], f"{r.data[4:60]}") }
+    check("and there too not without the first piece", gave_up(true, 5004, 1500) == none, "it did")
+    return check("nor about a complaint", lonely.wrong == 0, "it did")
+}
+
+proc test_flood() {
+    alloc data := w.pattern(1400, 4)
+    alloc i := 0
+    loop i < 3000 {
+        i += 1
+        if i % 2 == 0 {
+            net.send_ip(piece4(0x0A000000 + i, w.P_UDP, i, [0, data, true], NONE))
+        } else {
+            net.send_ip(piece6(w.P_UDP, 100000 + i, [1400, data, true]))
+        }
+        if i % 100 == 0 { drain(5) }
+    }
+    drain(300)
+    alloc a := ping(false, 3000, proc(m) { return cut(m, 1000) })
+    alloc b := ping(true, 3000, proc(m) { return cut(m, 1000) })
+    return check("thousands of packets that never get complete keep nobody out", a == "" and b == "", f"{a} {b}")
+}
+
+proc test_fuzz(times) {
+    alloc i := 0
+    loop i < times {
+        i += 1
+        alloc size := random(0, 200)
+        if random(0, 20) == 0 { size := random(0, 1400) }
+        alloc p := [random(0, 60) * 8, w.pattern(size, i & 255), random(0, 3) != 0]
+        if random(0, 30) == 0 { p[0] := random(0, 8191) * 8 }
+        alloc id := random(1, 6)
+        alloc proto := [w.P_ICMP, w.P_UDP, w.P_TCP, w.P_ICMP6, FRAGMENT, 0, 60, 43][random(0, 7)]
+        if random(0, 1) == 0 {
+            net.send_ip(piece4(ME, proto, id, p, bytes_repeat(1, random(0, 10) * 4)))
+        } else {
+            net.send_ip(piece6(proto, id, p))
+        }
+        if i % 100 == 0 { drain(2) }
+    }
+    drain(300)
+    alloc a := ping(false, 3000, proc(m) { return cut(m, 1000) })
+    alloc b := ping(true, 3000, proc(m) { return cut(m, 1000) })
+    return check(f"still works after {times} pieces that make no sense", a == "" and b == "", f"{a} {b}")
+}
+
+proc main() {
+    alloc linux := length(args) > 1
+    alloc ready := linux
+    if linux { net.me.os_mac := OS_MAC } else { ready := w.give_address(net, ME, OS_IP) }
+    if ready {
+        # Until it has made sure that nobody else has its addresses.
+        alloc tries := 0
+        ready := false
+        loop not ready and tries < 40 {
+            tries += 1
+            ready := ping(false, 50, proc(m) { return cut(m, 1000) }) == ""
+            if ready { ready := ping(true, 50, proc(m) { return cut(m, 1000) }) == "" }
+        }
+    }
+    if check("answers pings, IPv4 and IPv6", ready, "it does not") {
+        drain(300)
+        start_waiting()
+        test_order()
+        test_wrong()
+        test_apart()
+        test_sending()
+        test_udp()
+        test_six()
+        test_waiting()
+        test_flood()
+        test_fuzz(6000)
+    }
+    emit "done"
+    return none
+}
+main()
