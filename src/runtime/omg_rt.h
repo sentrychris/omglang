@@ -5988,6 +5988,10 @@ static int omg_unix_left_over(const OmgUnixAddr *sa) {
 #endif
     omg_sock_t s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (OMG_SOCK_BAD(s)) return 0;
+#ifndef _WIN32
+    /* Nor is this the place to wait for a server whose queue is full. */
+    fcntl(s, F_SETFL, O_NONBLOCK);
+#endif
     int refused = connect(s, (const struct sockaddr *)sa, OMG_UNIX_LEN) != 0 && OMG_REFUSED();
     omg_sock_close(s);
     if (!refused) return 0;
