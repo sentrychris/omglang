@@ -536,6 +536,156 @@ true
 no such file
 0" yes "$TMPDIR_TEST/file_pieces.txt"
 
+section "Builtins: file_info, remove_dir, std/files, and the program's own streams by name"
+
+cat > "$TMPDIR_TEST/file_info.omg" <<'EOF'
+;;;omg
+alloc d := args[1]
+alloc h := file_open(d + "/f", "w")
+file_write(h, "12345")
+file_close(h)
+alloc i := file_info(d + "/f")
+emit [i.kind, i.size, i.mtime == file_mtime(d + "/f"), i.mode & 256]
+emit [file_info(d).kind, file_info(d, true).kind]
+emit [file_info(d + "/none"), file_info(d + "/none", true), file_info(d + "/f/none")]
+emit call_builtin("file_info", [d + "/f"]).size
+emit call_builtin("file_info", [d + "/f", false]).size
+make_dir(d + "/empty")
+proc kind_of(run) {
+    try { run() } except e { return e[0:str_find(e, ":")] }
+    return "no error"
+}
+for bad in [proc() { file_info(3) }, proc() { file_info(d, 1) }, proc() { remove_dir(d) },
+    proc() { remove_dir(d + "/f") }, proc() { file_remove(d + "/empty") }, proc() { remove_dir(d + "/none") },
+    proc() { remove_dir("") }, proc() { remove_dir(4) }] {
+    emit kind_of(bad)
+}
+emit remove_dir(d + "/empty") == none and file_info(d + "/empty") == none
+file_remove(d + "/f")
+EOF
+mkdir -p "$TMPDIR_TEST/info"
+assert_every_path "file_info tells what is at a path, remove_dir takes an empty directory away" \
+    "$TMPDIR_TEST/file_info.omg" \
+    "[file, 5, true, 256]
+[dir, dir]
+[, , ]
+5
+5
+TypeError
+TypeError
+ValueError
+ValueError
+ValueError
+ValueError
+ValueError
+TypeError
+true" yes "$TMPDIR_TEST/info"
+
+cat > "$TMPDIR_TEST/trees.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+alloc d := args[1] + "/tree"
+files.remove_tree(d)
+for name in ["/b/c", "/a", "/b/e"] { make_dir(d + name) }
+for name in ["/b/c/one", "/b/two", "/three"] { file_close(file_open(d + name, "w")) }
+for path in files.walk(d) { emit path[length(d):] }
+files.remove_tree(d + "/three")
+files.remove_tree(d + "/b")
+emit read_dir(d)
+files.remove_tree(d)
+emit file_info(d) == none
+EOF
+assert_every_path "std/files walks a directory and removes it" \
+    "$TMPDIR_TEST/trees.omg" \
+    "/a
+/b
+/b/c
+/b/c/one
+/b/e
+/b/two
+/three
+[a]
+true" yes "$TMPDIR_TEST/info"
+
+if [ -z "$OMG_WINDOWS" ]; then
+    mkdir -p "$TMPDIR_TEST/links/kept"
+    printf 12345 > "$TMPDIR_TEST/links/f"
+    printf x > "$TMPDIR_TEST/links/kept/file"
+    chmod 640 "$TMPDIR_TEST/links/f"
+    cat > "$TMPDIR_TEST/file_links.omg" <<'EOF'
+;;;omg
+import "std/files" as files
+alloc d := args[1] + "/"
+make_dir(d + "tree")
+for pair in [["../f", "to-f"], ["../kept", "to-dir"], ["nowhere", "to-nothing"]] {
+    subprocess(["ln", "-s", pair[0], d + "tree/" + pair[1]])
+}
+emit file_info(d + "f").mode
+for name in ["to-f", "to-dir", "to-nothing"] {
+    alloc there := file_info(d + "tree/" + name, true)
+    emit [file_info(d + "tree/" + name).kind, there == none ? none : there.kind]
+}
+emit [file_info(d + "tree/to-f").size, file_info(d + "tree/to-f", true).size]
+emit file_info("/dev/null").kind
+# What a link leads to stays.
+emit length(files.walk(d + "tree"))
+try { remove_dir(d + "tree/to-dir") } except e { emit e[0:10] }
+files.remove_tree(d + "tree")
+emit [file_exists(d + "tree"), file_exists(d + "kept/file"), file_exists(d + "f")]
+EOF
+    assert_every_path "file_info and links, permissions and devices" \
+        "$TMPDIR_TEST/file_links.omg" \
+        "416
+[link, file]
+[link, dir]
+[link, ]
+[4, 5]
+other
+3
+ValueError
+[false, true, true]" yes "$TMPDIR_TEST/links"
+fi
+
+# The order in which output and errors come out is kept as well.
+cat > "$TMPDIR_TEST/own_streams.omg" <<'EOF'
+;;;omg
+alloc from := file_open("/dev/stdin", "rb")
+alloc to := file_open("/dev/stdout", "w")
+alloc errors := file_open("/dev/stderr", "wb")
+emit "one"
+file_write(to, "two\n")
+emit "three"
+file_write(errors, [111, 111, 112, 115, 10])
+emit file_read(from, 3)
+emit [bytes_to_string(file_read(from)), length(file_read(from))]
+file_close(to)
+emit "four"
+try { file_open("/dev/stdout", "x") } except e { emit e[0:10] }
+EOF
+own_streams_check() {
+    local label="$1"
+    shift
+    assert_eq "a program's own streams by name ($label)" "one
+two
+three
+oops
+[97, 98, 99]
+[defg, 0]
+four
+ValueError" "$(printf 'abcdefg' | "$@" 2>&1 | tr -d '\r')"
+}
+own_streams_check "interpreted" "$OMG_NATIVE" --vm "$TMPDIR_TEST/own_streams.omg"
+"$OMG_NATIVE" --build "$TMPDIR_TEST/own_streams.omg" "$TMPDIR_TEST/own_streams-built" >/dev/null 2>&1
+own_streams_check "built" "$TMPDIR_TEST/own_streams-built"
+if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != "c" ]; then
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/own_streams.omg" "$TMPDIR_TEST/own_streams-viac" --target c >/dev/null 2>&1
+    own_streams_check "through C" "$TMPDIR_TEST/own_streams-viac"
+fi
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/own_streams.omg" "$TMPDIR_TEST/own_streams.js" >/dev/null 2>&1
+    own_streams_check "JavaScript" node "$TMPDIR_TEST/own_streams.js"
+fi
+
 section "Builtins: tcp_nonblocking / tcp_poll / tcp_peer / tcp_write(h, data, offset)"
 
 # One program holds both ends of a connection, so the order of events

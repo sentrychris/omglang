@@ -12,7 +12,7 @@ OMG has the usual stuff every language has — variables, math, strings,
 lists, dictionaries, conditionals, loops, functions, first-class classes
 and inheritance, pipes (`|>`), comprehensions, `try`/`except`/`finally`,
 files, native C FFI (zero-`libffi` dynamic library calls, re-entrant C
-callbacks, heap buffers, and C structs), and a 17-module pure-OMG
+callbacks, heap buffers, and C structs), and a 19-module pure-OMG
 standard library — plus a
 self-hosted compiler with a bytecode peephole optimizer and native
 x86-64 (with inline SSE2 floats), C, and JavaScript back ends. It exists
@@ -938,7 +938,7 @@ facts x == 3            # AssertionError: assertion failed
 
 ## Standard library (`std/`)
 
-OMG ships a 17-module, zero-dependency standard library written in pure
+OMG ships a 19-module, zero-dependency standard library written in pure
 OMG under [`std/`](std/). Import any module directly with
 `import "std/<name>" as <alias>` (the `.omg` suffix is optional):
 
@@ -949,6 +949,7 @@ OMG under [`std/`](std/). Import any module directly with
 | `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
 | `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `clamp`, `gcd`, `lcm`, `is_prime`, `factorial`, `hypot`, `exp`, `log2`, `log10`, `atan`/`atan2`/`asin`/`acos`, `mean`/`median`/`variance`/`stddev`, deterministic `make_rng` (xoshiro128++) |
 | `std/path` | Cross-platform POSIX/Windows `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `is_abs`, `split_parts` |
+| `std/files` | Whole directories: `walk(dir)` (every path below it), `remove_tree(path)`; neither follows a link |
 | `std/test` | Lightweight `suite(name)` test runner (`check`, `eq`, `ne`, `approx`, `raises`, `summary`, `finish`) |
 | `std/json` | RFC 8259 `parse`, `stringify`, and `pretty` (with `\uXXXX` and UTF-16 surrogate pairs) |
 | `std/bytes` | Hex and RFC 4648 Base64 codecs, little/big-endian `u16`/`u32`/`u64` pack/read/write, `concat`, `find`, repeating-key `xor` |
@@ -1025,7 +1026,7 @@ Always available, no import needed.
 | `bytes_copy(src, from, dst, to, count)` | copy `count` bytes of byte list `src`, from index `from`, into byte list `dst` at index `to` |
 | **File I/O**                   |                                                       |
 | `read_file(path)`              | read a whole text file as a string (raises `ModuleImportError` if missing) |
-| `file_open(path, mode)`        | open and return a handle (`r`, `rb`, `w`, `wb`, `a`, `ab`) |
+| `file_open(path, mode)`        | open and return a handle (`r`, `rb`, `w`, `wb`, `a`, `ab`); `/dev/stdin`, `/dev/stdout` and `/dev/stderr` are the program's own streams on every system |
 | `file_read(handle)`            | read everything remaining from a handle: a string, or a byte list in binary mode |
 | `file_read(handle, max)`       | read at most `max` bytes: for going through a large file a piece at a time |
 | `file_write(handle, data)`     | write to a handle: a string, or in binary mode a byte list or a list of bytes |
@@ -1033,10 +1034,13 @@ Always available, no import needed.
 | `file_exists(path)`            | does the file exist?                                  |
 | `file_size(path)`              | a file's length in bytes                              |
 | `file_mtime(path)`             | when a file was last changed, in ms since 1970        |
+| `file_info(path)`              | what is there: a dict with `kind` (`"file"`, `"dir"`, `"link"`, `"other"`), `size`, `mtime` and `mode` (permission bits), or `none` |
+| `file_info(path, true)`        | the same for what a link leads to                     |
 | `is_dir(path)`                 | is the path a directory?                              |
 | `read_dir(path)`               | list of entry names (sorted, no `.`/`..`)             |
 | `make_dir(path)`               | create directories (mkdir -p semantics)               |
-| `file_remove(path)`            | delete a file (not a directory); returns `none` (missing/invalid path raises `ValueError`) |
+| `remove_dir(path)`             | delete an empty directory; returns `none` (`std/files` has `remove_tree`) |
+| `file_remove(path)`            | delete a file or a link (not a directory); returns `none` (missing/invalid path raises `ValueError`) |
 | `file_rename(old, new)`        | rename or move a file or directory (overwriting an existing destination file); returns `none` |
 | `chmod(path, mode)`            | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
 | **Standard input**             |                                                       |
@@ -1080,7 +1084,7 @@ Always available, no import needed.
 | `random_bytes(n)`              | `n` bytes nobody can guess, from the system, as a byte list |
 | **Process control**            |                                                       |
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
-| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`) and environment (`env`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
+| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`) and process group (`group`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `exit(code)`                   | exit the current process with the given status       |
@@ -1267,7 +1271,7 @@ omglang/
 │   └── browser/         entry points of the two web bundles
 │       ├── omg-web.omg      the playground: compiler + VM
 │       └── omg-explorer.omg the compiler explorer: + the C and JS back ends
-├── std/             17-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
+├── std/             19-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
 │                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`,
 │                    `cli`, `heap`, `set`, `url`, `toml`, `ffi`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),

@@ -65,7 +65,7 @@ take its place:
 | ---------------------- | ---------------------------------------------------- |
 | `tests/run.sh`         | Top-level runner: which suites there are, and which can run beside each other |
 | `tests/lib.sh`         | Shared assertions (`assert_eq`, `assert_stdout`, …), and `side_by_side` |
-| `tests/builtins.sh`    | Process & I/O builtins: `subprocess`, `exit`, `getpid`, `stdin_readline`, `stdin_read`, file seeking, `print`; interpreted and built |
+| `tests/builtins.sh`    | Process & I/O builtins: `subprocess`, `exit`, `getpid`, `stdin_readline`, `stdin_read`, file seeking, `file_info`, `remove_dir`, `std/files`, the program's own streams by name, `print`; interpreted and built |
 | `tests/driver.sh`      | Every `omg` mode: run `.omg` / run `.omgb` / `--compile` / `--build` and its `--target`s / `--emit-c` / `--emit-js` / `--disasm` / `--help` |
 | `tests/repl.sh`        | REPL behaviour: state persistence, multi-line input, error recovery, exit/quit/EOF, closures |
 | `tests/syntax.sh`      | Malformed programs: a one-line `SyntaxError`, exit code 1, the same message from run, `--compile` and `--build`, and nothing written |
@@ -86,7 +86,7 @@ take its place:
 | `tests/web.sh`         | The browser bundles: built by `scripts/build-web.sh`, then loaded and run the way the site's playground loads them (`tests/web-bundles.mjs`): the playground bundle, every stage of the explorer bundle, and the JavaScript the explorer generates, linked with the runtime. Needs `node` |
 | `tests/scripts.sh`     | `scripts/ci-systems.sh`, which decides when a pull request can do without macOS; and that `side_by_side` adds up counts and notices a suite that stops early; and that `scripts/cc-cache/cc`, which keeps what the C compiler made on the macOS machines of CI, compiles whatever is new and nothing twice |
 | `tests/docs.sh`        | The Markdown pages: every relative link and heading exists, and no page holds a template tag that would stop the website from building (`tests/docs/check.omg`) |
-| `tests/process.sh`     | Programs that a program starts: `process_start`, `process_wait` and `process_stop` with pipes, files, a directory and an environment of their own, `std/process`, `fork` beside them; sockets that are a file on this machine; `tcp_poll` with pipes and files. On the VM, built, and through C (`tests/process/*.omg`) |
+| `tests/process.sh`     | Programs that a program starts: `process_start`, `process_wait` and `process_stop` with pipes, files, a directory, an environment and a process group of their own, `std/process`, `fork` beside them; sockets that are a file on this machine; `tcp_poll` with pipes and files. On the VM, built, and through C (`tests/process/*.omg`) |
 | `tests/release.sh`     | The notes that `scripts/release-notes.omg` takes out of the changelog. The files of a release are built and tried by the Release workflow instead (`docs/agents/releasing.md`) |
 | `tests/raw.sh`         | Raw mode ([docs/12-raw-mode.md](../docs/12-raw-mode.md)): programs built with `--build --raw` and run on Linux, the bytes of the privileged instructions, the 256 interrupt stubs of a kernel image, and mistakes reported with their line |
 | `tests/bench.sh`       | The benchmark programs in `benchmarks/` build, run and give the right answers. It does not judge the times. A toolchain made slow on purpose has to be noticed when two are compared |

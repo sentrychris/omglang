@@ -523,7 +523,7 @@ resolve in order: (1) relative to the importing file, (2) beside the
 running executable (`bin/std/`), (3) relative to `current_dir`, and
 (4) the parent of the executable's directory (`<repo>/std/`). Both
 `"std/str"` and `"std/str.omg"` resolve to the same cached module.
-OMG ships 17 zero-dependency pure-OMG standard library modules:
+OMG ships 19 zero-dependency pure-OMG standard library modules:
 
 | Module | What it provides |
 | ------ | ---------------- |
@@ -532,6 +532,7 @@ OMG ships 17 zero-dependency pure-OMG standard library modules:
 | `std/dict` | `keys`, `values`, `items`, `get`, `copy`, `merge`, `is_empty`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
 | `std/math` | Constants (`PI`, `TAU`, `E`, `SQRT2`, `LN2`, `LN10`), `min`, `max`, `clamp`, `sign`, `lerp`, `approx_eq`, `gcd`, `lcm`, `is_prime`, `factorial`, `deg_to_rad`, `rad_to_deg`, `hypot`, `exp`, `log2`, `log10`, `atan`, `atan2`, `asin`, `acos`, `mean`, `median`, `variance`, `stddev`, deterministic `make_rng(seed)` (xoshiro128++) |
 | `std/path` | Cross-platform POSIX/Windows `is_abs`, `normalize`, `join`, `join_all`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `split_parts` |
+| `std/files` | `walk(dir)`: every path below it, each directory before what is in it; `remove_tree(path)`: a file, a link or a directory with everything in it. Neither follows a link |
 | `std/test` | `suite(name)` returning a frozen test harness (`check`, `eq`, `ne`, `approx`, `raises`, `passed`, `failed`, `summary`, `finish`) |
 | `std/json` | RFC 8259 `parse`, `stringify`, `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
 | `std/bytes` | `to_hex`, `from_hex`, RFC 4648 `base64_encode`/`base64_decode`, LE/BE `u16`/`u32`/`u64` pack/read/write, `equal`, `concat`, `find`, repeating-key `xor` |
@@ -631,15 +632,17 @@ list; `[] + b` turns one into a plain list.
 | Call | Result |
 | ---- | ------ |
 | `read_file(path)` | whole text file as a string. A missing file raises ModuleImportError |
-| `file_open(path, mode)` | handle; modes `r rb w wb a ab`. Failure raises ValueError |
+| `file_open(path, mode)` | handle; modes `r rb w wb a ab`. Failure raises ValueError. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for the program's own stream, on every system; closing it leaves the stream open |
 | `file_read(h)` / `file_read(h, max)` | rest of the file, or at most `max` bytes: a string, or a byte list in binary mode |
 | `file_write(h, data)` | a string, or in binary mode a byte list or list of bytes |
 | `file_seek(h, pos)`, `file_tell(h)`, `file_close(h)` | |
 | `file_exists(p)`, `is_dir(p)` | Bool |
 | `file_size(p)`, `file_mtime(p)` | bytes; ms since 1970. Missing path raises ValueError |
 | `read_dir(p)` | sorted entry names, no `.` or `..` |
+| `file_info(p)`, `file_info(p, follow)` | `{kind, size, mtime, mode}`, or `none` when there is nothing. `kind` is `"file"`, `"dir"`, `"link"` or `"other"`; `mode` the permission bits. A link is a link unless `follow` is `true`. For a program that goes through directories: `is_dir` is also true for a link to one |
 | `make_dir(p)` | like `mkdir -p` |
-| `file_remove(p)` | delete a file (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |
+| `remove_dir(p)` | delete an empty directory; returns `none`. Otherwise ValueError. `files.remove_tree` of `std/files` deletes one with everything in it |
+| `file_remove(p)` | delete a file or a link (not a directory); returns `none`. Missing/invalid path or failure raises ValueError |
 | `file_rename(old, new)` | rename or move a file or directory (overwriting an existing destination file); returns `none`. Failure raises ValueError |
 | `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
@@ -655,7 +658,7 @@ There is no `write_file`: open, write, close.
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
 | `time_ms()`, `sleep_ms(n)` | |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
-| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none` |
+| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none` |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
 | `process_stop(p, force)` | ask it to end (SIGTERM), or with `true` end it (SIGKILL); wait for it afterwards |
 | `fork()` | Unix fork; ValueError on Windows |

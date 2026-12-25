@@ -418,7 +418,7 @@ of socket builtins, available on every system OMG runs on:
 | `tcp_peer(h)`                        | The other end's address: `"203.0.113.9:53012"`, or `"unix"`. |
 | `interrupted()`                      | How many times the program has been asked to stop (Ctrl-C, SIGTERM) since it first called this. The first call takes those requests over: they no longer end the program, and a `tcp_poll` in progress returns early so the program can act. |
 | `file_read(h, max)`                  | The next `max` bytes of an open file, so a large file can be sent a piece at a time. `file_read(h)` still reads all that is left. |
-| `file_size(path)`, `file_mtime(path)`| A file's length in bytes, and when it was last changed (milliseconds since 1970). |
+| `file_size(path)`, `file_mtime(path)`| A file's length in bytes, and when it was last changed (milliseconds since 1970). `file_info(path)` gives both at once, and what is there. |
 
 A host of the form `"unix:/run/app/socket"` is not a machine but a file
 on this one: `tcp_listen("unix:" + path, 0)` makes it, and only programs

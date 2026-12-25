@@ -585,7 +585,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Opens a file and returns a handle for the other `file_*` builtins.',
-        details: 'Text modes read and write strings. Binary modes read and write lists of bytes (ints 0 to 255). Close the handle with `file_close` when done.',
+        details: 'Text modes read and write strings. Binary modes read and write lists of bytes (ints 0 to 255). Close the handle with `file_close` when done. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for a stream of the program itself, on every system.',
         returns: 'An int handle.',
         returnType: 'int',
         raises: ['ValueError: the file cannot be opened, the mode is unknown, or too many files are open.'],
@@ -708,6 +708,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         example: 'alloc h := file_open("notes.txt", "w")\nfile_close(h)\nalloc age := time_ms() - file_mtime("notes.txt")\nemit age < 5000               # → true'
     }),
     b({
+        name: 'file_info',
+        category: 'Files',
+        signatures: ['file_info(path)', 'file_info(path, follow)'],
+        params: [
+            { name: 'path', doc: 'A path.' },
+            { name: 'follow', doc: '`true` to tell what a link leads to. A link is a link without it.' }
+        ],
+        minArgs: 1, maxArgs: 2,
+        summary: 'What is at a path: its kind, size, age and permissions.',
+        returns: 'A dict with `kind` (`"file"`, `"dir"`, `"link"` or `"other"`), `size` in bytes, `mtime` in milliseconds since 1970 and `mode`, the permission bits. `none` when nothing is there.',
+        returnType: 'dict',
+        see: ['is_dir', 'file_size', 'file_mtime', 'chmod'],
+        example: 'emit file_info(".").kind               # → dir\nemit file_info("no/such/file") == none  # → true'
+    }),
+    b({
         name: 'is_dir',
         category: 'Files',
         signatures: ['is_dir(path)'],
@@ -744,6 +759,20 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'bool',
         raises: ['ValueError: the directory cannot be created.'],
         example: 'make_dir("build/out/logs")\nemit is_dir("build/out")      # → true'
+    }),
+    b({
+        name: 'remove_dir',
+        category: 'Files',
+        signatures: ['remove_dir(path)'],
+        params: [{ name: 'path', doc: 'An empty directory.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Deletes an empty directory.',
+        details: '`remove_tree` of `std/files` deletes one with everything in it.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: it is not empty, not a directory, or not there.'],
+        see: ['make_dir', 'file_remove'],
+        example: 'make_dir("build/tmp")\nremove_dir("build/tmp")\nemit is_dir("build/tmp")      # → false'
     }),
     b({
         name: 'chmod',
@@ -994,11 +1023,11 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         signatures: ['process_start(argv, options)'],
         params: [
             { name: 'argv', doc: 'A list of strings: the program, then its arguments.' },
-            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir` and `env`, all optional.' }
+            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env` and `group`, all optional.' }
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Starts another program, with streams of its own, and goes on.',
-        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
+        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
         returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`.',
         returnType: 'dict',
         raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],

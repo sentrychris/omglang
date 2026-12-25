@@ -533,7 +533,7 @@ check undefined names and static-module exports/arities without running.
 
 ## The standard library (`std/`)
 
-OMG ships a **17-module, zero-dependency standard library** written in
+OMG ships a **19-module, zero-dependency standard library** written in
 pure OMG under [`std/`](../std/). Import any module with
 `import "std/<name>" as <alias>` (the `.omg` extension is optional):
 
@@ -544,6 +544,7 @@ pure OMG under [`std/`](../std/). Import any module with
 | `std/dict` | `keys`, `values`, `items`, `get`, `merge`, `from_items`, `filter`, `map_values`, `invert`, `pick`, `omit` |
 | `std/math` | Constants (`PI`, `TAU`, `E`), `clamp`, `gcd`/`lcm`, `is_prime`, `exp`/`log2`/`log10`, inverse trig, `mean`/`median`/`stddev`, `make_rng` |
 | `std/path` | Cross-platform POSIX/Windows `normalize`, `join`, `dirname`, `basename`, `ext`, `stem`, `with_ext`, `is_abs` |
+| `std/files` | `walk` and `remove_tree` for whole directories; neither follows a link |
 | `std/test` | Lightweight `suite(name)` test runner (`check`, `eq`, `ne`, `approx`, `raises`, `summary`, `finish`) |
 | `std/json` | RFC 8259 `parse`, `stringify`, and `pretty` (full `\uXXXX` and UTF-16 surrogate pairs) |
 | `std/bytes` | Hex & RFC 4648 Base64 codecs, LE/BE `u16`/`u32`/`u64` pack/read/write, `concat`, `find`, `xor` |
@@ -598,8 +599,11 @@ or a byte list from a binary handle),
 `file_read(h, max)` (at most `max` bytes), `file_write(h, data)`,
 `file_close(h)`,
 `file_exists(p)`, `file_size(p)`, `file_mtime(p)` (ms since 1970),
+`file_info(p)` (a dict with `kind`, `size`, `mtime` and `mode`, or
+`none`; `file_info(p, true)` follows a link),
 `is_dir(p)`, `read_dir(p)` (sorted list of names),
-`make_dir(p)` (mkdir -p), `file_remove(p)` (delete a file),
+`make_dir(p)` (mkdir -p), `remove_dir(p)` (an empty one),
+`file_remove(p)` (delete a file or a link),
 `file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
 Windows it only checks that the file exists)
 
@@ -704,11 +708,16 @@ The options of `process_start`, all of them optional:
 | `stdout`, `stderr` | `"pipe"`, `"null"` (thrown away), `">path"`, `">>path"` (added to the end), or a handle; for `stderr` also `"stdout"`, to go where the output goes |
 | `dir` | the directory to start in |
 | `env` | a dict of changes to the environment it inherits; `none` as a value takes a name away |
+| `group` | `true` puts it in a process group of its own, so that Ctrl-C in the terminal ends your program and not this one |
 
 A stream that is not named is the one your program has. A handle is one
 from `file_open`, the pipe of another program or a connection; give the
 `stdout` of one program as the `stdin` of the next, then close it, and
-the two talk to each other directly. The result is a dict: `process` for
+the two talk to each other directly. Your own streams have handles too:
+`file_open("/dev/stdin", "rb")`, and `/dev/stdout` and `/dev/stderr`
+with `"wb"`, on every system. What `emit` wrote before comes out before
+what goes through such a handle; what `stdin_readline` has read ahead is
+not in it any more. The result is a dict: `process` for
 the two other builtins, `pid`, and in `stdin`, `stdout` and `stderr`
 your ends of the pipes, or `none`. They are read, written, waited for
 and closed with `tcp_read`, `tcp_write`, `tcp_poll` and `tcp_close`.

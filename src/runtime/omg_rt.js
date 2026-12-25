@@ -1223,20 +1223,30 @@ function omg_chmod(path, mode) {
     return true;
 }
 
+// file_remove(path) takes away a file or a link, whatever that leads to,
+// and remove_dir(path) a directory with nothing in it.
 function omg_file_remove(path) {
-    if (arguments.length !== 1) {
-        omg_panic('TypeError', 'file_remove() expects 1 argument');
+    return _omg_remove(path, 'file_remove', arguments.length, (fs) => fs.unlinkSync(path));
+}
+
+function omg_remove_dir(path) {
+    return _omg_remove(path, 'remove_dir', arguments.length, (fs) => fs.rmdirSync(path));
+}
+
+function _omg_remove(path, what, argc, remove) {
+    if (argc !== 1) {
+        omg_panic('TypeError', what + '() expects 1 argument');
     }
     if (typeof path !== 'string') {
-        omg_panic('TypeError', 'file_remove() expects a path');
+        omg_panic('TypeError', what + '() expects a path');
     }
     if (path.length === 0 || path.includes('\0')) {
-        omg_panic('ValueError', 'file_remove(): invalid path');
+        omg_panic('ValueError', what + '(): invalid path');
     }
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.unlinkSync !== 'function') {
-        omg_panic('ValueError', 'file_remove() requires file I/O (node-only)');
+        omg_panic('ValueError', what + '() requires file I/O (node-only)');
     }
-    try { _omg_fs.unlinkSync(path); }
+    try { remove(_omg_fs); }
     catch (e) { omg_panic('ValueError', "cannot remove '" + path + "': " + ((e && e.message) || 'error')); }
     return null;
 }
@@ -1272,6 +1282,10 @@ function omg_file_open(path, mode) {
         omg_panic('TypeError', 'file_open() expects path and mode');
     }
     const binary = mode.includes('b');
+    const own = ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(path);
+    if (own >= 0 && ['r', 'rb', 'w', 'wb', 'a', 'ab', 'rb+', 'wb+'].includes(mode)) {
+        return _omg_own_stream(own, path, mode, binary);
+    }
     const fd = _omg_next_fd++;
     let buf;
     if (mode === 'r' || mode === 'rb' || mode === 'rb+') {
@@ -1309,6 +1323,22 @@ function omg_file_open(path, mode) {
     return BigInt(fd);
 }
 
+// A stream of the program itself, under the name it has on every
+// system. What is read of it is read at once, as with every file here;
+// what is written goes out at once, after what `emit` wrote.
+function _omg_own_stream(own, path, mode, binary) {
+    if ((own === 0) !== mode.startsWith('r')) {
+        omg_panic('ValueError', "cannot open '" + path + "': it goes the other way");
+    }
+    const h = { path, mode, binary, buf: Buffer.alloc(0), pos: 0, own };
+    if (own === 0) {
+        try { h.buf = _omg_fs.readFileSync(0); } catch (_e) { /* closed: nothing to read */ }
+    }
+    const fd = _omg_next_fd++;
+    _omg_handles.set(fd, h);
+    return BigInt(fd);
+}
+
 // file_read(handle) reads everything that remains; file_read(handle,
 // max) at most max bytes, fewer only when the file ends first.
 function omg_file_read(handle, max) {
@@ -1343,6 +1373,28 @@ function omg_file_mtime(path) {
     return BigInt(Math.floor(_omg_stat(path, 'file_mtime').mtimeMs));
 }
 
+// file_info(path): what is at a path, or null when there is nothing. A
+// link is a link; with a true `follow` it is what it leads to.
+function omg_file_info(path, follow) {
+    _need_fs('file_info');
+    if (follow === undefined) follow = false;
+    if (typeof path !== 'string' || typeof follow !== 'boolean') {
+        omg_panic('TypeError', 'file_info() expects (path: str, follow: bool)');
+    }
+    let st;
+    try { st = follow ? _omg_fs.statSync(path) : _omg_fs.lstatSync(path); }
+    catch (e) {
+        if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return null;
+        omg_panic('ValueError', "cannot stat '" + path + "': " + ((e && e.code) || 'error'));
+    }
+    const out = new Map();
+    out.set('kind', st.isFile() ? 'file' : st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'other');
+    out.set('size', BigInt(st.size));
+    out.set('mtime', BigInt(Math.floor(st.mtimeMs)));
+    out.set('mode', BigInt(st.mode & 0o7777));
+    return out;
+}
+
 function omg_file_write(handle, data) {
     const h = _omg_handles.get(Number(omg_as_int(handle)));
     if (!h) omg_panic('ValueError', 'invalid file handle');
@@ -1363,7 +1415,9 @@ function omg_file_write(handle, data) {
         if (typeof data !== 'string') omg_panic('TypeError', 'file_write() text handle expects string');
         chunk = Buffer.from(data, 'utf8');
     }
-    if (h.pos < h.buf.length) {
+    if (h.own) {
+        (h.own === 1 ? process.stdout : process.stderr).write(chunk);
+    } else if (h.pos < h.buf.length) {
         // Overwrite in place, growing if needed.
         const need = h.pos + chunk.length;
         if (need > h.buf.length) {
@@ -1383,7 +1437,7 @@ function omg_file_close(handle) {
     const fd = Number(omg_as_int(handle));
     const h = _omg_handles.get(fd);
     if (!h) omg_panic('ValueError', 'invalid file handle');
-    if (h.mode !== 'r' && h.mode !== 'rb') {
+    if (h.mode !== 'r' && h.mode !== 'rb' && h.own === undefined) {
         try { _omg_fs.writeFileSync(h.path, h.buf); }
         catch (_e) { omg_panic('ValueError', 'cannot write ' + h.path + ': ' + _e.message); }
     }
@@ -1533,6 +1587,7 @@ const _omg_builtins = {
     file_read: omg_file_read,
     file_size: omg_file_size,
     file_mtime: omg_file_mtime,
+    file_info: omg_file_info,
     file_write: omg_file_write,
     file_close: omg_file_close,
     file_seek: omg_file_seek,
@@ -1541,6 +1596,7 @@ const _omg_builtins = {
     is_dir: omg_is_dir,
     read_dir: omg_read_dir,
     make_dir: omg_make_dir,
+    remove_dir: omg_remove_dir,
     file_remove: omg_file_remove,
     file_rename: omg_file_rename,
     stdin_readline: omg_stdin_readline,
@@ -1844,7 +1900,7 @@ function omg_call_builtin(name, args) {
     return fn(...args);
 }
 _omg_builtins.call_builtin = omg_call_builtin;
-const _omg_builtins_spare = new Set(['binary', 'file_read', 'list_pop', 'str_find', 'tcp_write']);
+const _omg_builtins_spare = new Set(['binary', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_write']);
 
 // === Closure helper =======================================================
 
