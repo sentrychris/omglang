@@ -1,0 +1,189 @@
+# tools/os/kernel/tasklock.omg
+#
+# Locks for tasks (raw-mode x86-64): for what takes longer than anybody should keep the
+# interrupts off, such as the filesystem and each disk. Whoever wants one that another
+# task has sleeps until it is free.
+#
+# One task at a time. The lock may be taken again by the task that has it, so that a
+# caller can hold it over several calls.
+#
+# Those that wait stand in a queue. When the lock becomes free the first of them is
+# woken, and until it runs anybody can have the lock: that saves a change to another
+# task for each short call. But who has waited for the lock's patience is given it. Else
+# a program that writes to a slow disk would have the filesystem again and again, for
+# seconds, before one that only wants to know the size of a file. With a patience of 0
+# everybody has their turn, which is right where each turn takes long anyway.
+#
+# A task can only wait for one of them at a time, so its place in the queue is noted down
+# in its slot: TASK_LOCK_NEXT, TASK_LOCK_SINCE and TASK_LOCK_AT. When it ends, it leaves
+# the queue and lets go of what it has (sched_release_locks).
+
+alloc TaskLock := __layout({
+    owner: 8,                   # slot + 1 of the task that has it, or 0. The first word: lock_is_near
+    depth: 8,                   # how often that has taken it; 0 while it does not know yet that it has it
+    first: 8, last: 8,          # slot + 1 of those that wait
+    patience: 8,                # microseconds
+    next: 8                     # they are all in a list
+})
+
+alloc tl_all           := 0
+
+# A new one, which stays for ever. Returns 0 if there is no memory.
+proc tl_new(patience) {
+    alloc l := TaskLock(kcalloc(__sizeof(TaskLock)))
+    if l != 0 {
+        l.patience := patience
+        alloc flags := hal_irq_save()
+        l.next := tl_all
+        tl_all := l
+        hal_irq_restore(flags)
+    }
+    return l
+}
+
+# Returns how often this task has it now.
+proc tl_take(l) {
+    l := TaskLock(l)
+    alloc me := sched_self() + 1
+    if l.owner == me {                          # nobody else can change that
+        l.depth += 1
+        return l.depth
+    }
+    alloc flags := hal_irq_save()
+    if l.owner != 0 { tl_wait(l, me, flags) }
+    l.owner := me
+    l.depth := 1
+    hal_irq_restore(flags)
+    return 1
+}
+
+# The same if nobody has it. Returns 0 if somebody does.
+proc tl_try(l) {
+    l := TaskLock(l)
+    alloc me := sched_self() + 1
+    alloc flags := hal_irq_save()
+    if l.owner == 0 or l.owner == me {
+        l.owner := me
+        l.depth += 1
+        hal_irq_restore(flags)
+        return l.depth
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Until nobody has the lock, or it was given to this task. Interrupts are off, and
+# `flags` says whether they were before.
+proc tl_wait(l, me, flags) {
+    l := TaskLock(l)
+    alloc s := sched_slot_ptr(me - 1)
+    loop l.owner != 0 and l.owner != me {
+        alloc near := 0
+        if (flags & 0x200) != 0 and __peek64(s + TASK_LOCK_SINCE) == 0 {
+            hal_irq_restore(flags)
+            near := lock_is_near(l)
+            hal_irq_save()
+        }
+        if near == 0 and l.owner != 0 {
+            if __peek64(s + TASK_LOCK_SINCE) == 0 {
+                __poke64(s + TASK_LOCK_SINCE, __rdtsc() | 1)
+                __poke64(s + TASK_LOCK_AT, l)
+                __poke64(s + TASK_LOCK_NEXT, 0)
+                if l.last != 0 { __poke64(sched_slot_ptr(l.last - 1) + TASK_LOCK_NEXT, me) } else { l.first := me }
+                l.last := me
+            }
+            sched_wait(s + TASK_LOCK_NEXT, -1)
+        }
+    }
+    return tl_wait_no_more(me - 1)
+}
+
+# Take a task out of the queue that it stands in, if it does.
+proc tl_wait_no_more(slot) {
+    alloc s := sched_slot_ptr(slot)
+    if __peek64(s + TASK_LOCK_SINCE) == 0 {
+        return 0
+    }
+    __poke64(s + TASK_LOCK_SINCE, 0)
+    alloc l := TaskLock(__peek64(s + TASK_LOCK_AT))
+    alloc next := __peek64(s + TASK_LOCK_NEXT)
+    if l.first == slot + 1 {
+        l.first := next
+        if next == 0 { l.last := 0 }
+        return 0
+    }
+    alloc before := l.first
+    loop __peek64(sched_slot_ptr(before - 1) + TASK_LOCK_NEXT) != slot + 1 {
+        before := __peek64(sched_slot_ptr(before - 1) + TASK_LOCK_NEXT)
+    }
+    __poke64(sched_slot_ptr(before - 1) + TASK_LOCK_NEXT, next)
+    if next == 0 { l.last := before }
+    return 0
+}
+
+# Returns how often this task still has it.
+proc tl_give(l) {
+    l := TaskLock(l)
+    l.depth -= 1
+    if l.depth != 0 {
+        return l.depth
+    }
+    alloc flags := hal_irq_save()
+    l.owner := 0
+    if l.first != 0 { tl_pass_on(l) }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# The lock is free: tell the one that waits longest, if there is one.
+proc tl_pass_on(l) {
+    l := TaskLock(l)
+    if l.first == 0 {
+        return 0
+    }
+    alloc s := sched_slot_ptr(l.first - 1)
+    if __rdtsc() - __peek64(s + TASK_LOCK_SINCE) >= l.patience * tsc_per_us {
+        l.owner := l.first
+        tl_wait_no_more(l.first - 1)
+    }
+    return sched_wake(s + TASK_LOCK_NEXT)
+}
+
+# A task has ended. Interrupts are off.
+proc tl_ended(slot) {
+    tl_wait_no_more(slot)
+    alloc l := TaskLock(tl_all)
+    loop l != 0 {
+        if l.owner == slot + 1 {
+            l.owner := 0
+            l.depth := 0
+            tl_pass_on(l)
+        }
+        l := l.next
+    }
+    return 0
+}
+
+# For the self-test: whether this task waits, and whether the queue is whole.
+proc tl_is_waiting(l, pid) {
+    alloc at := TaskLock(l).first
+    loop at != 0 {
+        if __peek64(sched_slot_ptr(at - 1) + TASK_PID) == pid { return 1 }
+        at := __peek64(sched_slot_ptr(at - 1) + TASK_LOCK_NEXT)
+    }
+    return 0
+}
+
+proc tl_check(l) {
+    alloc at := TaskLock(l).first
+    alloc last := 0
+    alloc n := 0
+    loop at != 0 and n < TASK_MAX {
+        if __peek64(sched_slot_ptr(at - 1) + TASK_LOCK_SINCE) == 0 { return 0 }
+        if __peek64(sched_slot_ptr(at - 1) + TASK_LOCK_AT) != l { return 0 }
+        last := at
+        at := __peek64(sched_slot_ptr(at - 1) + TASK_LOCK_NEXT)
+        n += 1
+    }
+    return at == 0 and last == TaskLock(l).last
+}

@@ -412,7 +412,7 @@ fast path of the GBA's processor (`cpu_run`) and in single steps
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
-`timing.omg`, `walltime.omg`, `adjtime.omg`, `cpu.omg`, `pmm.omg`, `heap.omg`, `mem_sched.omg`, `turns.omg`, `vmm.omg`,
+`timing.omg`, `walltime.omg`, `adjtime.omg`, `cpu.omg`, `pmm.omg`, `heap.omg`, `tasklock.omg`, `mem_sched.omg`, `turns.omg`, `vmm.omg`,
 `lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
