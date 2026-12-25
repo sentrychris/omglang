@@ -723,6 +723,10 @@ that cannot be started raises a catchable `ValueError`),
 `process_start(argv, options)`, `process_wait(process, timeout_ms)`,
 `process_stop(process, force)`,
 `process_kill(pid, force)` (see [Starting programs](#starting-programs)),
+`process_event(process, timeout_ms)`, `process_signal(pid, name)`,
+`signal_action(name)`, `signal_action(name, how)`, `signals_seen()`,
+`terminal_group()`, `terminal_group(group)` (see
+[Signals and job control](#signals-and-job-control)),
 `terminal_size(n)` (`[rows, columns]` of the terminal behind stdin (0),
 stdout (1) or stderr (2), or `none` when that is no terminal),
 `exit(code)`, `getpid()`, `env_get(name)` (environment variable string or `none`),
@@ -783,7 +787,9 @@ The options of `process_start`, all of them optional:
 | `stdout`, `stderr` | `"pipe"`, `"null"` (thrown away), `">path"`, `">>path"` (added to the end), or a handle; for `stderr` also `"stdout"`, to go where the output goes |
 | `dir` | the directory to start in |
 | `env` | a dict of changes to the environment it inherits; `none` as a value takes a name away |
-| `group` | `true` puts it in a process group of its own, so that Ctrl-C in the terminal ends your program and not this one |
+| `group` | `true` puts it in a process group of its own, so that Ctrl-C in the terminal ends your program and not this one; a number puts it in that group (not on Windows) |
+| `foreground` | `true` puts it in a group of its own and gives that the terminal: Ctrl-C and Ctrl-Z reach this program and not yours; see [Signals and job control](#signals-and-job-control) |
+| `ignore` | a list of signals that it does not hear, such as `["HUP"]`. Not on Windows |
 | `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below. Not on Windows |
 | `user` | `{uid: 1000, gid: 1000, groups: [29, 44]}`: who it runs as. Only root may; see below. Not on Windows |
 | `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
@@ -838,6 +844,75 @@ and the rest of the environment are yours to set, with `env`.
 A pipe holds only so much. A program that writes a lot to one pipe while
 nobody empties the other waits for ever, so when both are in use wait
 for either with `tcp_poll`, or leave it to `std/process`.
+
+### Signals and job control
+
+On Linux and macOS a program can be told more than to end. Ctrl-Z in a
+terminal stops it, `fg` in the shell makes it go on, and Ctrl-C is a
+signal as well. Six builtins are for programs that look after others: a
+shell, a supervisor, a program that must not end in the middle of its
+work.
+
+```omg
+;;;omg
+alloc p := process_start(["sleep", "60"], {})
+process_signal(p.pid, "STOP")
+emit process_event(p.process, -1).what          # stopped
+process_signal(p.pid, "CONT")
+emit process_event(p.process, -1).what          # continued
+process_signal(p.pid, "HUP")
+alloc e := process_event(p.process, -1)
+emit [e.what, e.signal, e.code]                 # [killed, HUP, 129]
+```
+
+`process_event(process, timeout_ms)` waits as `process_wait` does, but
+also tells of a stop and of what follows it, and whether a program ended
+by itself (`"ended"`, with its exit code in `code`) or was ended by a
+signal (`"killed"`, with the name in `signal`). `process_signal(pid,
+name)` sends any signal, by its name without `SIG`; `-pid` stands for a
+process group, and the signal `"0"` only looks whether the process is
+there.
+
+What a signal does to your own program is up to it, but for KILL, STOP
+and those that come from a fault:
+
+```omg
+;;;omg
+signal_action("HUP", "ignore")                  # returns what it was
+signal_action("WINCH", "count")
+process_signal(getpid(), "WINCH")
+emit signals_seen()                             # [WINCH]
+signal_action("WINCH", "default")
+```
+
+A signal that is counted has no other effect. `signals_seen()` names
+those that came since it was last called, and a `tcp_poll` that is
+waiting ends when one comes, so a loop around `tcp_poll` can look at
+sockets, pipes and signals together: CHLD tells that a program which was
+started has ended or stopped. A program you start hears all signals as
+usual, whatever yours does with them; what it is not to hear goes into
+the option `ignore`. (What your program did not hear when it was started
+itself, as in a script's `omg program.omg &`, they do not hear either,
+unless they get a terminal of their own.)
+
+Of all programs in a terminal one process group is in front: it can read
+what is typed, and Ctrl-C and Ctrl-Z go to it. This is how a shell runs a
+program there and takes the terminal back:
+
+```omg
+;;;omg
+for name in ["INT", "QUIT", "TSTP", "TTIN", "TTOU"] { signal_action(name, "ignore") }
+alloc job := process_start(["cat"], {foreground: true})
+alloc e := process_event(job.process, -1)
+terminal_group(0)                               # ours again
+if e.what == "stopped" {
+    terminal_group(job.pid)                     # what `fg` does
+    process_signal(0 - job.pid, "CONT")
+}
+```
+
+The programs of a pipeline belong together: start the first one with
+`foreground: true` and the others with `group: first.pid`.
 
 ## Work on several processors
 

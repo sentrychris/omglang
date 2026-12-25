@@ -4429,7 +4429,7 @@ static void omg_os_sleep_ms(int64_t n) {
     struct timespec ts;
     ts.tv_sec = (time_t)(n / 1000);
     ts.tv_nsec = (long)((n % 1000) * 1000000);
-    nanosleep(&ts, NULL);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}      /* a signal came; the rest */
 #endif
 }
 
@@ -5067,6 +5067,277 @@ static char **omg_argv_of(Value v, const char *what) {
     return argv;
 }
 
+/* === Signals =============================================================
+ *
+ * A program can have a signal ignored, or counted: then it no longer has
+ * its usual effect, and signals_seen() and interrupted() tell of it. */
+
+typedef enum { OMG_SIG_USUAL, OMG_SIG_IGNORE, OMG_SIG_COUNT } OmgSigHow;
+static const char *const omg_sig_hows[3] = { "default", "ignore", "count" };
+
+#define OMG_SIGNALS 65
+
+#ifdef _WIN32
+/* The names of the others are known, so that a program can ask. */
+static const struct { const char *name; int sig; } omg_signal_names[] = {
+    { "HUP", 1 }, { "INT", 2 }, { "QUIT", 3 }, { "KILL", 9 }, { "USR1", 10 }, { "USR2", 12 }, { "PIPE", 13 },
+    { "ALRM", 14 }, { "TERM", 15 }, { "CHLD", 17 }, { "CONT", 18 }, { "STOP", 19 }, { "TSTP", 20 },
+    { "TTIN", 21 }, { "TTOU", 22 }, { "WINCH", 28 }
+};
+#else
+static const struct { const char *name; int sig; } omg_signal_names[] = {
+    { "HUP", SIGHUP }, { "INT", SIGINT }, { "QUIT", SIGQUIT }, { "ILL", SIGILL }, { "TRAP", SIGTRAP },
+    { "ABRT", SIGABRT }, { "BUS", SIGBUS }, { "FPE", SIGFPE }, { "KILL", SIGKILL }, { "USR1", SIGUSR1 },
+    { "SEGV", SIGSEGV }, { "USR2", SIGUSR2 }, { "PIPE", SIGPIPE }, { "ALRM", SIGALRM }, { "TERM", SIGTERM },
+    { "CHLD", SIGCHLD }, { "CONT", SIGCONT }, { "STOP", SIGSTOP }, { "TSTP", SIGTSTP }, { "TTIN", SIGTTIN },
+    { "TTOU", SIGTTOU }, { "URG", SIGURG }, { "XCPU", SIGXCPU }, { "XFSZ", SIGXFSZ }, { "VTALRM", SIGVTALRM },
+    { "PROF", SIGPROF }, { "WINCH", SIGWINCH }, { "IO", SIGIO }, { "SYS", SIGSYS },
+#ifdef SIGSTKFLT
+    { "STKFLT", SIGSTKFLT },
+#endif
+#ifdef SIGPWR
+    { "PWR", SIGPWR },
+#endif
+#ifdef SIGEMT
+    { "EMT", SIGEMT },
+#endif
+#ifdef SIGINFO
+    { "INFO", SIGINFO },
+#endif
+};
+#endif
+#define OMG_SIGNAL_NAMES (sizeof(omg_signal_names) / sizeof(omg_signal_names[0]))
+
+/* The name of a signal; one that has none is its number. */
+static Value omg_signal_name(int sig) {
+    for (size_t i = 0; i < OMG_SIGNAL_NAMES; i++) {
+        if (omg_signal_names[i].sig == sig) return omg_str(omg_signal_names[i].name);
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", sig);
+    return omg_str(buf);
+}
+
+/* The signal of that name, or of that number as a text; the number 0 is
+ * none, and process_signal only looks then. Raises for any other text. */
+static int omg_signal_number(const OmgStr *s, const char *what) {
+    if (!omg_has_nul(s)) {
+        for (size_t i = 0; i < OMG_SIGNAL_NAMES; i++) {
+            if (strcmp(s->data, omg_signal_names[i].name) == 0) return omg_signal_names[i].sig;
+        }
+        for (int n = 0; n < OMG_SIGNALS; n++) {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d", n);
+            if (strcmp(s->data, buf) == 0) return n;
+        }
+    }
+    omg_panicf("ValueError", "%s: there is no signal %s", what, s->data);
+    return -1;
+}
+
+/* How often the program was asked to stop: Ctrl-C and SIGTERM. */
+#ifdef _WIN32
+static volatile LONG omg_interrupt_count = 0;       /* counted on a thread of its own */
+static int omg_interrupt_armed = 0;
+
+static BOOL WINAPI omg_on_ctrl(DWORD kind) {
+    (void)kind;
+    InterlockedIncrement(&omg_interrupt_count);
+    return TRUE;
+}
+#else
+static volatile sig_atomic_t omg_interrupt_count = 0;
+static int omg_interrupt_armed = 0;
+
+static volatile sig_atomic_t omg_sig_came[OMG_SIGNALS];     /* since signals_seen() */
+static struct { unsigned char how, start, touched; } omg_sig[OMG_SIGNALS];
+/* What comes is also written to a pipe, so that a wait in tcp_poll ends
+ * also when a signal comes just before it begins. */
+static int omg_sig_pipe[2] = { -1, -1 };
+
+static void omg_on_signal(int sig) {
+    int e = errno;
+    if (sig == SIGINT || sig == SIGTERM) omg_interrupt_count++;
+    omg_sig_came[sig] = 1;
+    if (omg_sig_pipe[1] >= 0) {
+        ssize_t n = write(omg_sig_pipe[1], "", 1);
+        (void)n;
+    }
+    errno = e;
+}
+
+static void omg_sig_pipe_make(void) {
+    int ends[2];
+    if (pipe(ends) != 0) return;            /* then only waits that have begun end */
+    for (int i = 0; i < 2; i++) {
+        fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+        fcntl(ends[i], F_SETFL, O_NONBLOCK);
+    }
+    omg_sig_pipe[0] = ends[0];
+    omg_sig_pipe[1] = ends[1];
+}
+
+static void omg_sig_collect(void) {
+    char buf[64];
+    while (omg_sig_pipe[0] >= 0 && read(omg_sig_pipe[0], buf, sizeof(buf)) == (ssize_t)sizeof(buf)) {}
+}
+
+static int omg_sig_act(int sig, OmgSigHow how) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = how == OMG_SIG_COUNT ? omg_on_signal : how == OMG_SIG_IGNORE ? SIG_IGN : SIG_DFL;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    return sigaction(sig, &sa, NULL);
+}
+
+/* What happens at a signal from now on (-1: leave it). What it was, or -1
+ * with errno. */
+static int omg_sig_change(int sig, int how) {
+    if (!omg_sig[sig].touched) {
+        struct sigaction sa;
+        if (sigaction(sig, NULL, &sa) != 0) return -1;
+        omg_sig[sig].start = omg_sig[sig].how = sa.sa_handler == SIG_IGN ? OMG_SIG_IGNORE : OMG_SIG_USUAL;
+    }
+    int former = omg_sig[sig].how;
+    if (how < 0 || how == former) return former;
+    if (how == OMG_SIG_COUNT && omg_sig_pipe[0] < 0) omg_sig_pipe_make();
+    if (omg_sig_act(sig, (OmgSigHow)how) != 0) return -1;
+    omg_sig[sig].how = (unsigned char)how;
+    omg_sig[sig].touched = 1;
+    return former;
+}
+
+/* In a child about to become another program: every signal is what it was
+ * when this program started. That program does not get what this one made
+ * of them, but the ones in `ignore` (bit n - 1) it does not hear. With
+ * `fresh` it hears all the others, also when this program did not: in a
+ * terminal of its own Ctrl-C has to work, whatever started us. */
+static void omg_sig_release(uint64_t ignore, int fresh) {
+    if (fresh) {
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+    }
+    for (int sig = 1; sig < OMG_SIGNALS; sig++) {
+        if (fresh) omg_sig_act(sig, OMG_SIG_USUAL);
+        else if (omg_sig[sig].touched) omg_sig_act(sig, (OmgSigHow)omg_sig[sig].start);
+        if ((ignore >> (sig - 1)) & 1) omg_sig_act(sig, OMG_SIG_IGNORE);
+    }
+}
+#endif
+
+/* interrupted(): how many times the program has been asked to stop (Ctrl-C,
+ * or a request to terminate) since it first called this. The first call
+ * takes these requests over: from then on they no longer end the program,
+ * they are counted for it to act on. */
+static Value omg_builtin_interrupted(void) {
+#ifdef _WIN32
+    if (!omg_interrupt_armed) SetConsoleCtrlHandler(omg_on_ctrl, TRUE);
+#else
+    if (!omg_interrupt_armed) {
+        omg_sig_change(SIGINT, OMG_SIG_COUNT);
+        omg_sig_change(SIGTERM, OMG_SIG_COUNT);
+    }
+    omg_sig_collect();
+#endif
+    omg_interrupt_armed = 1;
+    return omg_int((int64_t)omg_interrupt_count);
+}
+
+/* signal_action(name): what happens when a signal comes: "default",
+ * "ignore" or "count". signal_action(name, how) changes that and returns
+ * what it was. The counted ones are told by signals_seen(). */
+static Value omg_signal_action(Value name, int how) {
+    if (name.tag != OMG_STR) omg_panic("TypeError", "signal_action() expects (signal: str, how: str)");
+    int sig = omg_signal_number(name.v.s, "signal_action");
+    if (sig == 0 || sig > 31) omg_panic("ValueError", "signal_action: only signals with a name can be treated");
+#ifdef _WIN32
+    if (how > OMG_SIG_USUAL) omg_panic("ValueError", "signal_action: Windows has no signals");
+    return omg_str(omg_sig_hows[OMG_SIG_USUAL]);
+#else
+    /* KILL and STOP cannot be, and the others come from a fault in the
+     * program itself, which cannot go on. */
+    if (how >= 0 && (sig == SIGKILL || sig == SIGSTOP || sig == SIGILL || sig == SIGTRAP || sig == SIGBUS ||
+                     sig == SIGFPE || sig == SIGSEGV)) {
+        omg_panicf("ValueError", "signal_action: nothing else can happen at %s", name.v.s->data);
+    }
+    int former = omg_sig_change(sig, how);
+    if (former < 0) omg_panicf("ValueError", "signal_action: %s (os error %d)", strerror(errno), errno);
+    return omg_str(omg_sig_hows[former]);
+#endif
+}
+
+static Value omg_builtin_signal_action(Value name) { return omg_signal_action(name, -1); }
+
+static Value omg_builtin_signal_action2(Value name, Value how) {
+    if (how.tag != OMG_STR) omg_panic("TypeError", "signal_action() expects (signal: str, how: str)");
+    for (int i = 0; i < 3; i++) {
+        if (strcmp(how.v.s->data, omg_sig_hows[i]) == 0) return omg_signal_action(name, i);
+    }
+    omg_panic("ValueError", "signal_action: how is \"default\", \"ignore\" or \"count\"");
+    return omg_none();
+}
+
+/* signals_seen(): the names of the counted signals that came since the
+ * last call, each of them once, however often it came. */
+static Value omg_builtin_signals_seen(void) {
+    Value out = omg_list_new();
+#ifndef _WIN32
+    omg_sig_collect();
+    for (int sig = 1; sig < OMG_SIGNALS; sig++) {
+        if (!omg_sig_came[sig]) continue;
+        omg_sig_came[sig] = 0;          /* first: one that comes now is told next time */
+        omg_list_push(out.v.l, omg_signal_name(sig));
+    }
+#endif
+    return out;
+}
+
+/* terminal_group(): the process group that the terminal belongs to, or none
+ * when no stream of this program is one: it can read, and Ctrl-C and Ctrl-Z
+ * go to it. terminal_group(g) gives the terminal to the group g, 0 for the
+ * one that this program is in, and returns the one before. */
+#ifndef _WIN32
+static int omg_terminal_give(pid_t group) {
+    int fd = 0;
+    while (fd < 3 && tcgetpgrp(fd) < 0) fd++;
+    if (fd == 3) return 0;
+    /* Who does not have the terminal is stopped for this, unless it holds
+     * the signal back. */
+    sigset_t held, before;
+    sigemptyset(&held);
+    sigaddset(&held, SIGTTOU);
+    sigprocmask(SIG_BLOCK, &held, &before);
+    int r = tcsetpgrp(fd, group > 0 ? group : getpgrp()), e = errno;
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    errno = e;
+    return r;
+}
+#endif
+
+static Value omg_builtin_terminal_group(void) {
+#ifndef _WIN32
+    for (int fd = 0; fd < 3; fd++) {
+        pid_t g = tcgetpgrp(fd);
+        if (g > 0) return omg_int((int64_t)g);
+    }
+#endif
+    return omg_none();
+}
+
+static Value omg_builtin_terminal_group1(Value group) {
+    if (group.tag != OMG_INT) omg_panic("TypeError", "terminal_group() expects a process group");
+    if (group.v.i < 0 || group.v.i > INT32_MAX) omg_panic("ValueError", "terminal_group: there is no such process group");
+    Value former = omg_builtin_terminal_group();
+#ifndef _WIN32
+    if (omg_terminal_give((pid_t)group.v.i) != 0) {
+        omg_panicf("ValueError", "terminal_group: %s (os error %d)", strerror(errno), errno);
+    }
+#endif
+    return former;
+}
+
 /* === Pseudo-terminal primitives ========================================
  *
  * Five tiny shims around forkpty / read / write / close / TIOCSWINSZ
@@ -5137,6 +5408,7 @@ static Value omg_builtin_pty_spawn(Value v) {
         /* Child. Set TERM, exec, and _exit on failure so we don't
          * unwind back into the OMG runtime. */
         omg_pty_keep();
+        omg_sig_release(0, 1);
         setenv("TERM", "xterm-256color", 1);
         execvp(argv[0], argv);
         _exit(127);
@@ -5334,6 +5606,7 @@ static Value omg_builtin_subprocess(Value v) {
     if (pid == 0) {
         /* Child: exec replaces this process. */
         close(report[0]);
+        omg_sig_release(0, 0);
         execvp(argv[0], argv);
         int e = errno;
         ssize_t w = write(report[1], &e, sizeof(e));
@@ -7318,51 +7591,6 @@ static Value omg_builtin_tcp_peer(Value h) {
     return omg_str_take(out, strlen(out));
 }
 
-/* --- requests to stop ----------------------------------------------------
- *
- * interrupted(): how many times the program has been asked to stop
- * (Ctrl-C, or a request to terminate) since it first called this. The
- * first call takes these requests over: from then on they no longer
- * end the program, they are counted for it to act on. */
-#ifdef _WIN32
-typedef LONG omg_interrupt_t;           /* counted on a thread of its own */
-#else
-typedef sig_atomic_t omg_interrupt_t;
-#endif
-static volatile omg_interrupt_t omg_interrupt_count = 0;
-static int omg_interrupt_armed = 0;
-
-#ifdef _WIN32
-static BOOL WINAPI omg_on_ctrl(DWORD kind) {
-    (void)kind;
-    InterlockedIncrement(&omg_interrupt_count);
-    return TRUE;
-}
-#else
-static void omg_on_signal(int sig) {
-    (void)sig;
-    omg_interrupt_count++;
-}
-#endif
-
-static Value omg_builtin_interrupted(void) {
-    if (!omg_interrupt_armed) {
-        omg_interrupt_armed = 1;
-#ifdef _WIN32
-        SetConsoleCtrlHandler(omg_on_ctrl, TRUE);
-#else
-        /* No SA_RESTART: a wait in tcp_poll must end when one arrives. */
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = omg_on_signal;
-        sigemptyset(&sa.sa_mask);
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
-#endif
-    }
-    return omg_int((int64_t)omg_interrupt_count);
-}
-
 /* window_open / window_draw / window_poll / window_close: a window is
  * opened by OMG's own runtime, which speaks to the display server
  * itself. Doing the same here would mean a second copy of that, or a
@@ -7540,7 +7768,7 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
     size_t set_bytes = sizeof(u_int) * 2 + sizeof(SOCKET) * (size_t)(n + 1);
     fd_set *rs = (fd_set *)malloc(set_bytes), *ws = (fd_set *)malloc(set_bytes), *es = (fd_set *)malloc(set_bytes);
     if (!rs || !ws || !es) { fprintf(stderr, "out of memory\n"); exit(1); }
-    omg_interrupt_t seen = omg_interrupt_count;
+    LONG seen = omg_interrupt_count;
     int others = 0, nap = 1;
     for (int i = 0; i < n; i++) others += other[i];
     for (;;) {
@@ -7608,7 +7836,10 @@ static Value omg_builtin_tcp_poll(Value reads, Value writes, Value timeout) {
         fds[i].fd = socks[i];
         fds[i].events = i < nr ? POLLIN : POLLOUT;
     }
-    int got = poll(fds, (nfds_t)n, left < 0 ? -1 : (int)left);
+    /* A signal that the program counts ends the wait. */
+    fds[n].fd = omg_sig_pipe[0];        /* below zero, it is left out */
+    fds[n].events = POLLIN;
+    int got = poll(fds, (nfds_t)n + 1, left < 0 ? -1 : (int)left);
     if (got < 0 && errno != EINTR) {
         free(fds); free(socks); free(other); free(ready);
         omg_panicf("ValueError", "tcp_poll: %s", strerror(errno));
@@ -7672,8 +7903,17 @@ static Value omg_builtin_fork(void) {
     if (pid < 0) {
         omg_panicf("ValueError", "fork: %s", strerror(errno));
     }
-    if (pid > 0) omg_kids[omg_kids_n++] = pid;
-    else omg_kids_n = 0;
+    if (pid > 0) {
+        omg_kids[omg_kids_n++] = pid;
+    } else {
+        omg_kids_n = 0;
+        if (omg_sig_pipe[0] >= 0) {     /* that one tells the parent */
+            close(omg_sig_pipe[0]);
+            close(omg_sig_pipe[1]);
+            omg_sig_pipe[0] = omg_sig_pipe[1] = -1;
+            omg_sig_pipe_make();
+        }
+    }
     return omg_int((int64_t)pid);
 #endif
 }
@@ -7824,7 +8064,8 @@ static void omg_user_option(OmgUser *u, OmgDict *d) {
 /* The options that are not about a stream. */
 /* `group`: 1 for a process group of its own, 2 for a session of its own
  * with the terminal that its streams are. */
-typedef struct { const char *dir; OmgDict *env; int group; OmgGiven *fds; int nfds; OmgUser user; } OmgStartOptions;
+typedef struct { const char *dir; OmgDict *env; int group; OmgGiven *fds; int nfds; OmgUser user;
+                 int64_t join; int front; uint64_t ignore; } OmgStartOptions;
 
 #ifdef _WIN32
 static HANDLE omg_dup_for_child(HANDLE h) {
@@ -7880,6 +8121,11 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     memset(&pi, 0, sizeof(pi));
     if (opt->user.set) {
         err->what = "cannot become the user"; err->name = "of that number"; err->code = ERROR_NOT_SUPPORTED;
+        return 0;
+    }
+    if (opt->join || opt->ignore) {
+        err->what = "cannot start in the group of another program, or with signals to ignore:"; err->name = "Windows";
+        err->code = ERROR_NOT_SUPPORTED;
         return 0;
     }
     /* Windows starts a program with three streams and no more. */
@@ -8044,6 +8290,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     pid_t child = fork();
     if (child == 0) {
         int report[2] = {0, 0};
+        omg_sig_release(opt->ignore, opt->group == 2);
         if (user) {
             /* The terminal belongs to who works at it. */
             if (opt->group == 2 && fchown(io[0].child, user->uid, (gid_t)-1) != 0) errno = 0;
@@ -8054,7 +8301,15 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
             }
         }
         if (opt->group == 2) setsid();
-        else if (opt->group) setpgid(0, 0);     /* Ctrl-C goes to our group */
+        else if (opt->group) {
+            /* Ctrl-C goes to our group. */
+            if (setpgid(0, (pid_t)opt->join) != 0) {
+                report[0] = errno;
+                report[1] = 6;
+                goto tell;
+            }
+            if (opt->front) (void)omg_terminal_give(0);
+        }
         for (int i = 0; i < 3; i++) {
             if (user && io[i].kind >= OMG_IO_READ && io[i].kind <= OMG_IO_APPEND) {
                 io[i].child = omg_io_open(&io[i]);
@@ -8105,6 +8360,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         do { got = read(rd, report, sizeof(report)); } while (got < 0 && errno == EINTR);
         if (got == (ssize_t)sizeof(report)) {
             while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+            if (opt->front) (void)omg_terminal_give(0);     /* nobody has it now */
         } else {
             report[0] = 0;
         }
@@ -8118,7 +8374,8 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
             snprintf(who, sizeof(who), "%lu", (unsigned long)user->uid);
             err->what = "cannot become the user"; err->name = who;
         }
-        if (report[1] >= 3) { err->what = "cannot open"; err->name = io[report[1] - 3].path; }
+        if (report[1] >= 3 && report[1] < 6) { err->what = "cannot open"; err->name = io[report[1] - 3].path; }
+        if (report[1] == 6) { err->what = "cannot join the process group of"; }
         return 0;
     }
     *out = child;
@@ -8146,6 +8403,21 @@ static int omg_pty_open(int *master, int *slave) {
 #endif
 }
 
+/* The signals in a list of names: bit n - 1 for signal n. */
+static uint64_t omg_signal_set(const OmgList *l) {
+    uint64_t set = 0;
+    for (int i = 0; i < l->len; i++) {
+        if (l->items[i].tag != OMG_STR) omg_panic("TypeError", "process_start: ignore is a list of signals or none");
+        int sig = omg_signal_number(l->items[i].v.s, "process_start");
+#ifndef _WIN32
+        if (sig == SIGKILL || sig == SIGSTOP) sig = 0;
+#endif
+        if (sig == 0 || sig > 31) omg_panic("ValueError", "process_start: a signal in ignore cannot be ignored");
+        set |= (uint64_t)1 << (sig - 1);
+    }
+    return set;
+}
+
 /* process_start(argv, options): start a program and go on. Returns a
  * dict: `process` for process_wait and process_stop, `pid`, and under
  * `stdin`, `stdout` and `stderr` our ends of the pipes, or none; for a
@@ -8158,7 +8430,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
     OmgIo io[3];
     memset(io, 0, sizeof(io));
     for (int i = 0; i < 3; i++) io[i].child = io[i].ours = OMG_NO_FD;
-    OmgStartOptions opt = { NULL, NULL, 0, NULL, 0, { 0, 0, 0, 0, NULL } };
+    OmgStartOptions opt = { NULL, NULL, 0, NULL, 0, { 0, 0, 0, 0, NULL }, 0, 0, 0 };
     int pty = 0, master = -1, slave = -1;
     Value rows = omg_int(0), cols = omg_int(0), own_env = omg_none();
     OmgDict *o = options.v.d;
@@ -8176,8 +8448,20 @@ static Value omg_builtin_process_start(Value v, Value options) {
             if (e->val.tag != OMG_DICT && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: env is a dict or none");
             if (e->val.tag == OMG_DICT) { opt.env = e->val.v.d; omg_env_check(opt.env); }
         } else if (strcmp(e->key, "group") == 0) {
-            if (e->val.tag != OMG_BOOL && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: group is a bool or none");
-            opt.group = e->val.tag == OMG_BOOL && omg_truthy(e->val);
+            if (e->val.tag != OMG_BOOL && e->val.tag != OMG_INT && e->val.tag != OMG_NONE) {
+                omg_panic("TypeError", "process_start: group is a bool, a process group or none");
+            }
+            if (e->val.tag == OMG_INT && (e->val.v.i < 1 || e->val.v.i > INT32_MAX)) {
+                omg_panic("ValueError", "process_start: there is no such process group");
+            }
+            opt.group = e->val.tag != OMG_NONE && omg_truthy(e->val);
+            opt.join = e->val.tag == OMG_INT ? e->val.v.i : 0;
+        } else if (strcmp(e->key, "foreground") == 0) {
+            if (e->val.tag != OMG_BOOL && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: foreground is a bool or none");
+            opt.front = e->val.tag == OMG_BOOL && omg_truthy(e->val);
+        } else if (strcmp(e->key, "ignore") == 0) {
+            if (e->val.tag != OMG_LIST && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: ignore is a list of signals or none");
+            opt.ignore = e->val.tag == OMG_LIST ? omg_signal_set(e->val.v.l) : 0;
         } else if (strcmp(e->key, "user") == 0) {
             if (e->val.tag != OMG_DICT && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: user is a dict or none");
             if (e->val.tag == OMG_DICT) omg_user_option(&opt.user, e->val.v.d);
@@ -8229,6 +8513,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
         }
         opt.env = own_env.v.d;
     }
+    if (opt.front && !opt.group) opt.group = 1;
     int h = 0;
     while (h < OMG_MAX_PROCS && omg_proc_table[h].used) h++;
     if (h == OMG_MAX_PROCS) omg_panic("ValueError", "process_start: too many processes that nobody waited for");
@@ -8282,6 +8567,50 @@ static int omg_proc_get(Value h, const char *what) {
     return (int)i;
 }
 
+/* What happened to a process, with the number that comes with it: its exit
+ * code, or a signal. */
+typedef enum { OMG_HAS_ENDED, OMG_WAS_KILLED, OMG_HAS_STOPPED, OMG_HAS_CONTINUED } OmgHappened;
+
+/* Wait for that, up to so many milliseconds (negative: without limit; 0
+ * only looks). With `all` also for a stop and what follows it. 0 when the
+ * time is up. A process that is gone also leaves the table. */
+static int omg_proc_wait(int i, int64_t left, int all, OmgHappened *what, int64_t *number, const char *who) {
+    fflush(stdout);
+#ifdef _WIN32
+    (void)all; (void)who;
+    HANDLE p = omg_proc_table[i].p;
+    DWORD r = WaitForSingleObject(p, left < 0 ? INFINITE : left > 0xFFFFFFFE ? 0xFFFFFFFE : (DWORD)left);
+    if (r == WAIT_TIMEOUT) return 0;
+    DWORD got = 0;
+    if (r != WAIT_OBJECT_0 || !GetExitCodeProcess(p, &got)) got = (DWORD)-1;
+    *what = OMG_HAS_ENDED;
+    *number = (int64_t)(int32_t)got;
+    CloseHandle(p);
+#else
+    int status = 0;
+    for (int nap = 1;;) {
+        pid_t r = waitpid(omg_proc_table[i].p, &status, (left >= 0 ? WNOHANG : 0) | (all ? WUNTRACED | WCONTINUED : 0));
+        if (r == omg_proc_table[i].p) break;
+        if (r < 0 && errno != EINTR) {
+            omg_proc_table[i].used = 0;
+            omg_panicf("ValueError", "%s: %s", who, strerror(errno));
+        }
+        if (left < 0) continue;
+        if (left == 0) return 0;
+        if (nap > left) nap = (int)left;
+        omg_os_sleep_ms(nap);
+        left -= nap;
+        if (nap < 8) nap *= 2;
+    }
+    if (WIFCONTINUED(status))     { *what = OMG_HAS_CONTINUED; *number = SIGCONT; }
+    else if (WIFSTOPPED(status))  { *what = OMG_HAS_STOPPED; *number = WSTOPSIG(status); }
+    else if (WIFSIGNALED(status)) { *what = OMG_WAS_KILLED; *number = WTERMSIG(status); }
+    else                          { *what = OMG_HAS_ENDED; *number = WEXITSTATUS(status); }
+#endif
+    if (*what <= OMG_WAS_KILLED) omg_proc_table[i].used = 0;
+    return 1;
+}
+
 /* process_wait(p, timeout_ms): the exit code of a process once it has
  * ended, as subprocess gives it, or none when it is still running after
  * that time. A negative timeout waits without limit; 0 only looks. */
@@ -8289,38 +8618,31 @@ static Value omg_builtin_process_wait(Value h, Value timeout) {
     if (h.tag != OMG_INT || timeout.tag != OMG_INT) {
         omg_panic("TypeError", "process_wait() expects (process: int, timeout_ms: int)");
     }
-    int i = omg_proc_get(h, "process_wait");
-    int64_t left = timeout.v.i, code;
-    fflush(stdout);
-#ifdef _WIN32
-    HANDLE p = omg_proc_table[i].p;
-    DWORD r = WaitForSingleObject(p, left < 0 ? INFINITE : left > 0xFFFFFFFE ? 0xFFFFFFFE : (DWORD)left);
-    if (r == WAIT_TIMEOUT) return omg_none();
-    DWORD got = 0;
-    if (r != WAIT_OBJECT_0 || !GetExitCodeProcess(p, &got)) got = (DWORD)-1;
-    code = (int64_t)(int32_t)got;
-    CloseHandle(p);
-#else
-    int status = 0;
-    for (int nap = 1;;) {
-        pid_t r = waitpid(omg_proc_table[i].p, &status, left >= 0 ? WNOHANG : 0);
-        if (r == omg_proc_table[i].p) break;
-        if (r < 0 && errno != EINTR) {
-            omg_proc_table[i].used = 0;
-            omg_panicf("ValueError", "process_wait: %s", strerror(errno));
-        }
-        if (left < 0) continue;
-        if (left == 0) return omg_none();
-        if (nap > left) nap = (int)left;
-        struct timespec ts = { 0, nap * 1000000L };
-        nanosleep(&ts, NULL);
-        left -= nap;
-        if (nap < 8) nap *= 2;
+    OmgHappened what;
+    int64_t number;
+    if (!omg_proc_wait(omg_proc_get(h, "process_wait"), timeout.v.i, 0, &what, &number, "process_wait")) return omg_none();
+    return omg_int(what == OMG_WAS_KILLED ? 128 + number : number);
+}
+
+/* process_event(p, timeout_ms): what happened to a process, or none when
+ * the time is up. A dict: `what` is "ended", "killed" by a signal, "stopped"
+ * by one, or "continued"; `signal` is its name, else none; `code` is what
+ * process_wait gives, or none while the process is still there. */
+static Value omg_builtin_process_event(Value h, Value timeout) {
+    if (h.tag != OMG_INT || timeout.tag != OMG_INT) {
+        omg_panic("TypeError", "process_event() expects (process: int, timeout_ms: int)");
     }
-    code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
-#endif
-    omg_proc_table[i].used = 0;
-    return omg_int(code);
+    static const char *const names[4] = { "ended", "killed", "stopped", "continued" };
+    OmgHappened what;
+    int64_t number;
+    if (!omg_proc_wait(omg_proc_get(h, "process_event"), timeout.v.i, 1, &what, &number, "process_event")) return omg_none();
+    Value out;
+    out.tag = OMG_DICT;
+    out.v.d = omg_dict_alloc();
+    omg_dict_set(out.v.d, "what", omg_str(names[what]));
+    omg_dict_set(out.v.d, "code", what == OMG_HAS_ENDED ? omg_int(number) : what == OMG_WAS_KILLED ? omg_int(128 + number) : omg_none());
+    omg_dict_set(out.v.d, "signal", what == OMG_HAS_ENDED ? omg_none() : omg_signal_name((int)number));
+    return out;
 }
 
 /* process_stop(p, force): ask a process to end, or with a true `force`
@@ -8349,17 +8671,14 @@ static Value omg_builtin_process_stop(Value h, Value force) {
     return omg_none();
 }
 
-/* process_kill(pid, force): what process_stop does, to any process, by
- * its number; -g stands for every process of the group g. Returns
- * whether there was one. */
-static Value omg_builtin_process_kill(Value pid, Value force) {
-    if (pid.tag != OMG_INT) omg_panic("TypeError", "process_kill() expects (pid: int, force: bool)");
-    int64_t n = pid.v.i;
-    int hard = omg_truthy(force);
+/* Send a signal to any process, by its number; -g stands for every process
+ * of the group g. The signal 0 only looks. Returns whether there was one. */
+static Value omg_send_signal(int64_t n, int sig, const char *who) {
     /* To the system 0 is the caller's own group, and -1 everybody. */
-    if (n == 0 || n == -1) omg_panic("ValueError", "process_kill: 0 and -1 are no processes");
+    if (n == 0 || n == -1) omg_panicf("ValueError", "%s: 0 and -1 are no processes", who);
 #ifdef _WIN32
-    if (n < 0) omg_panic("ValueError", "process_kill: Windows has no process groups that can be ended");
+    if (sig != 0 && sig != 9 && sig != 15) omg_panicf("ValueError", "%s: Windows knows only TERM and KILL", who);
+    if (n < 0) omg_panicf("ValueError", "%s: Windows has no process groups that can be ended", who);
     if (n > 0xFFFFFFFFLL) return omg_bool(0);
     HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)n);
     DWORD e = p ? 0 : GetLastError();
@@ -8368,19 +8687,33 @@ static Value omg_builtin_process_kill(Value pid, Value force) {
     if (p) {
         /* One that has ended is still there while somebody holds a handle. */
         if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) there = 0;
-        else if (!TerminateProcess(p, hard ? 137 : 143)) e = GetLastError();
+        else if (sig != 0 && !TerminateProcess(p, 128 + (UINT)sig)) e = GetLastError();
         CloseHandle(p);
     }
-    if (e) omg_panicf("ValueError", "process_kill: os error %lu", (unsigned long)e);
+    if (e) omg_panicf("ValueError", "%s: os error %lu", who, (unsigned long)e);
     return omg_bool(there);
 #else
     if (n > INT32_MAX || n < -INT32_MAX) return omg_bool(0);
-    if (kill((pid_t)n, hard ? SIGKILL : SIGTERM) != 0) {
+    if (kill((pid_t)n, sig) != 0) {
         if (errno == ESRCH) return omg_bool(0);
-        omg_panicf("ValueError", "process_kill: %s (os error %d)", strerror(errno), errno);
+        omg_panicf("ValueError", "%s: %s (os error %d)", who, strerror(errno), errno);
     }
     return omg_bool(1);
 #endif
+}
+
+/* process_kill(pid, force): what process_stop does, to any process. */
+static Value omg_builtin_process_kill(Value pid, Value force) {
+    if (pid.tag != OMG_INT) omg_panic("TypeError", "process_kill() expects (pid: int, force: bool)");
+    return omg_send_signal(pid.v.i, omg_truthy(force) ? 9 : 15, "process_kill");
+}
+
+/* process_signal(pid, name): any signal. */
+static Value omg_builtin_process_signal(Value pid, Value name) {
+    if (pid.tag != OMG_INT || name.tag != OMG_STR) {
+        omg_panic("TypeError", "process_signal() expects (pid: int, signal: str)");
+    }
+    return omg_send_signal(pid.v.i, omg_signal_number(name.v.s, "process_signal"), "process_signal");
 }
 
 /* === Native C FFI ========================================================= */
@@ -9720,12 +10053,16 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "link_target") == 0)     return omg_builtin_link_target(a[0]);
         if (strcmp(n, "terminal_size") == 0)   return omg_builtin_terminal_size(a[0]);
         if (strcmp(n, "umask") == 0)           return omg_builtin_umask1(a[0]);
+        if (strcmp(n, "signal_action") == 0)   return omg_builtin_signal_action(a[0]);
+        if (strcmp(n, "terminal_group") == 0)  return omg_builtin_terminal_group1(a[0]);
         if (strcmp(n, "file_remove") == 0)     return omg_builtin_file_remove(a[0]);
         if (strcmp(n, "env_get") == 0)         return omg_builtin_env_get(a[0]);
     }
     if (argc == 0) {
         if (strcmp(n, "getpid") == 0)            return omg_builtin_getpid();
         if (strcmp(n, "umask") == 0)             return omg_builtin_umask();
+        if (strcmp(n, "signals_seen") == 0)      return omg_builtin_signals_seen();
+        if (strcmp(n, "terminal_group") == 0)    return omg_builtin_terminal_group();
         if (strcmp(n, "user_ids") == 0)          return omg_builtin_user_ids();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
@@ -9778,6 +10115,9 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "file_set_mtime") == 0) return omg_builtin_file_set_mtime(a[0], a[1]);
         if (strcmp(n, "process_start") == 0) return omg_builtin_process_start(a[0], a[1]);
         if (strcmp(n, "process_wait") == 0)  return omg_builtin_process_wait(a[0], a[1]);
+        if (strcmp(n, "process_event") == 0) return omg_builtin_process_event(a[0], a[1]);
+        if (strcmp(n, "process_signal") == 0) return omg_builtin_process_signal(a[0], a[1]);
+        if (strcmp(n, "signal_action") == 0) return omg_builtin_signal_action2(a[0], a[1]);
         if (strcmp(n, "process_stop") == 0)  return omg_builtin_process_stop(a[0], a[1]);
         if (strcmp(n, "process_kill") == 0)  return omg_builtin_process_kill(a[0], a[1]);
         if (strcmp(n, "tcp_read") == 0)    return omg_builtin_tcp_read(a[0], a[1]);

@@ -1,0 +1,314 @@
+;;;omg
+# Signals and job control: process_event, process_signal, signal_action,
+# signals_seen, terminal_group and the options group, foreground and
+# ignore of process_start. Run like process_test, which says how.
+
+# --- the children ------------------------------------------------------
+
+alloc TREATED := ["HUP", "INT", "QUIT", "PIPE", "TERM", "TSTP", "TTIN", "TTOU", "CHLD", "USR1"]
+
+proc child(role, rest) {
+    if role == "exit" { exit(int(rest[0])) }
+    if role == "wait" {
+        emit "ready"
+        sleep_ms(60000)
+    }
+    if role == "hears" {
+        emit [name for name in TREATED if signal_action(name) != "default"]
+        return 0
+    }
+    if role == "later" {
+        sleep_ms(100)
+        process_signal(int(rest[0]), rest[1])
+        return 0
+    }
+    if role == "terminal" { emit terminal_group() }
+    if role == "reader" {
+        emit "reader ready"
+        loop true {
+            alloc line := stdin_readline()
+            if line == false { return 0 }
+            emit "reader got " + line
+        }
+    }
+    if role == "shell" { shell(rest) }
+}
+
+# What a shell does for a program it runs in front: give it the terminal,
+# see what happens to it, take the terminal back.
+proc shell(command) {
+    for name in ["INT", "QUIT", "TSTP", "TTIN", "TTOU"] { signal_action(name, "ignore") }
+    alloc own := terminal_group()
+    alloc job := none
+    proc follow() {
+        alloc e := process_event(job.process, 20000)
+        loop e != none and e.what == "continued" { e := process_event(job.process, 20000) }
+        alloc its := terminal_group(0)
+        emit f"{e.what} {e.signal} {e.code}, its terminal {its == job.pid}, now ours {terminal_group() == own}"
+    }
+    emit "shell ready"
+    loop true {
+        alloc line := stdin_readline()
+        if line == false or line == "exit" { return 0 }
+        if line == "run" {
+            job := process_start(command + ["--child", "reader"], {foreground: true})
+            follow()
+        } elif line == "fg" {
+            terminal_group(job.pid)
+            process_signal(0 - job.pid, "CONT")
+            follow()
+        } elif line == "bg" {
+            # It goes on, and stops at once because it reads. A shell that
+            # looks late is only told of the second.
+            process_signal(0 - job.pid, "CONT")
+            alloc e := process_event(job.process, 20000)
+            loop e != none and e.what == "continued" { e := process_event(job.process, 20000) }
+            emit f"behind: {e.what} {e.signal}"
+        }
+    }
+}
+
+alloc at := 1
+loop at < length(args) and args[at] != "--child" { at := at + 1 }
+if at < length(args) {
+    child(args[at + 1], args[at + 2:])
+    exit(0)
+}
+
+# --- the tests ---------------------------------------------------------
+
+alloc DIR := args[1]
+alloc COMMAND := args[2:]
+alloc ON_WINDOWS := current_dir[1] == ":"
+alloc failed := []
+
+proc check(what, got, want) {
+    if got == want {
+        emit "ok: " + what
+    } else {
+        emit f"NOT OK: {what}: got {got}, want {want}"
+        append(failed, what)
+    }
+}
+
+proc start(words, options) { return process_start(COMMAND + ["--child"] + words, options) }
+
+proc kind_of(run) {
+    try { run() } except e { return e[0:str_find(e, ":")] }
+    return "no error"
+}
+
+# The first line that a child writes; the rest is thrown away.
+proc line_of(h) {
+    alloc all := []
+    loop not (10 in all) {
+        alloc got := tcp_read(h, 1000)
+        if length(got) == 0 { break }
+        for b in got { if b != 13 { append(all, b) } }
+    }
+    tcp_close(h)
+    alloc text := bytes_to_string(all)
+    alloc end := str_find(text, "\n")
+    return end < 0 ? text : text[0:end]
+}
+
+proc wait_ready(p) {
+    check("it has begun", line_of(p.stdout), "ready")
+}
+
+# What happens to a program, on every system.
+proc test_ends() {
+    alloc p := start(["exit", "3"], {})
+    check("ended", process_event(p.process, -1), {what: "ended", code: 3, signal: none})
+    check("told once", kind_of(proc() { process_event(p.process, 0) }), "ValueError")
+    p := start(["wait"], {stdout: "pipe", group: true})
+    wait_ready(p)
+    check("nothing yet", process_event(p.process, 0), none)
+    alloc t := clock_ms()
+    check("nothing in 60 ms", process_event(p.process, 60), none)
+    check("which took that long", clock_ms() - t >= 55, true)
+    check("it is there", process_signal(p.pid, "0"), true)
+    check("ended by its number", process_signal(p.pid, "KILL"), true)
+    if ON_WINDOWS {
+        check("killed", process_event(p.process, 20000), {what: "ended", code: 137, signal: none})
+    } else {
+        check("killed", process_event(p.process, 20000), {what: "killed", code: 137, signal: "KILL"})
+    }
+    check("it is not there", process_signal(p.pid, "0"), false)
+    check("no such signal", kind_of(proc() { process_signal(getpid(), "SIGTERM") }), "ValueError")
+    check("nobody has the number 0", kind_of(proc() { process_signal(0, "TERM") }), "ValueError")
+    check("not everybody", kind_of(proc() { process_signal(-1, "TERM") }), "ValueError")
+    check("a number for a name", kind_of(proc() { process_signal(getpid(), 15) }), "TypeError")
+    check("no such process", kind_of(proc() { process_event(4000, 0) }), "ValueError")
+    check("group is no group", kind_of(proc() { start(["exit", "0"], {group: "x"}) }), "TypeError")
+    check("nor is that", kind_of(proc() { start(["exit", "0"], {group: 0}) }), "ValueError")
+    check("ignore is no list", kind_of(proc() { start(["exit", "0"], {ignore: "INT"}) }), "TypeError")
+    check("nobody ignores KILL", kind_of(proc() { start(["exit", "0"], {ignore: ["KILL"]}) }), "ValueError")
+    check("foreground is no bool", kind_of(proc() { start(["exit", "0"], {foreground: 1}) }), "TypeError")
+}
+
+proc test_windows() {
+    check("only what a signal does by itself", [signal_action("INT"), signal_action("INT", "default")], ["default", "default"])
+    check("nothing is ignored", kind_of(proc() { signal_action("INT", "ignore") }), "ValueError")
+    check("no signal comes", signals_seen(), [])
+    check("nobody owns the terminal", terminal_group(), none)
+    check("only an end", kind_of(proc() { process_signal(getpid(), "STOP") }), "ValueError")
+    check("no groups", kind_of(proc() { start(["exit", "0"], {group: getpid()}) }), "ValueError")
+    check("nothing to ignore", kind_of(proc() { start(["exit", "0"], {ignore: ["INT"]}) }), "ValueError")
+}
+
+proc test_stop() {
+    alloc p := start(["wait"], {stdout: "pipe"})
+    wait_ready(p)
+    check("stop it", process_signal(p.pid, "STOP"), true)
+    check("stopped", process_event(p.process, 20000), {what: "stopped", code: none, signal: "STOP"})
+    check("told once", process_event(p.process, 0), none)
+    check("it has not ended", process_wait(p.process, 0), none)
+    process_signal(p.pid, "CONT")
+    check("continued", process_event(p.process, 20000), {what: "continued", code: none, signal: "CONT"})
+    process_signal(p.pid, "ALRM")
+    check("process_wait names no signal", process_wait(p.process, 20000), 142)
+}
+
+proc test_groups() {
+    alloc first := start(["wait"], {stdout: "pipe", group: true})
+    alloc second := start(["wait"], {stdout: "pipe", group: first.pid})
+    wait_ready(first)
+    wait_ready(second)
+    process_signal(0 - first.pid, "STOP")
+    check("both stop", [process_event(p.process, 20000).what for p in [first, second]], ["stopped", "stopped"])
+    process_signal(0 - first.pid, "KILL")
+    check("both end", [process_event(p.process, 20000).what for p in [first, second]], ["killed", "killed"])
+    check("a group that is gone", kind_of(proc() { start(["exit", "0"], {group: first.pid}) }), "ValueError")
+}
+
+proc test_actions() {
+    check("as it is", signal_action("USR1"), "default")
+    check("what it was", [signal_action("USR1", "ignore"), signal_action("USR1", "count"), signal_action("USR1")],
+        ["default", "ignore", "count"])
+    process_signal(getpid(), "USR1")
+    process_signal(getpid(), "USR1")
+    check("each once", signals_seen(), ["USR1"])
+    check("and not again", signals_seen(), [])
+    signal_action("WINCH", "count")
+    process_signal(getpid(), "WINCH")
+    process_signal(getpid(), "USR1")
+    alloc both := signals_seen()
+    check("two of them", [length(both), "WINCH" in both, "USR1" in both], [2, true, true])
+    signal_action("WINCH", "default")
+    signal_action("USR1", "ignore")
+    process_signal(getpid(), "USR1")
+    check("ignored", signals_seen(), [])
+    check("nothing else can happen at KILL", kind_of(proc() { signal_action("KILL", "ignore") }), "ValueError")
+    check("nor at a fault", kind_of(proc() { signal_action("SEGV", "count") }), "ValueError")
+    check("no such signal", kind_of(proc() { signal_action("NONE") }), "ValueError")
+    check("no such treatment", kind_of(proc() { signal_action("INT", "catch") }), "ValueError")
+    check("not a name", kind_of(proc() { signal_action(2) }), "TypeError")
+}
+
+# A wait for sockets ends when a counted signal comes, also when it came
+# just before.
+proc test_wakes() {
+    signal_action("USR2", "count")
+    alloc t := clock_ms()
+    alloc p := start(["later", "" + getpid(), "USR2"], {})
+    tcp_poll([], [], 60000)
+    check("a signal ends the wait", signals_seen(), ["USR2"])
+    process_wait(p.process, -1)
+    process_signal(getpid(), "USR2")
+    tcp_poll([], [], 60000)
+    check("one that was there already", signals_seen(), ["USR2"])
+    signal_action("CHLD", "count")
+    p := start(["exit", "0"], {})
+    tcp_poll([], [], 60000)
+    check("the end of a program does as well", signals_seen(), ["CHLD"])
+    check("which is then over", process_event(p.process, 20000).what, "ended")
+    # Being counted after it was ignored is the same.
+    signal_action("CHLD", "ignore")
+    signal_action("CHLD", "count")
+    alloc from := clock_ms()
+    p := start(["exit", "4"], {})
+    sleep_ms(300)
+    check("a signal does not cut a pause short", clock_ms() - from >= 295, true)
+    check("the program ended in it", signals_seen(), ["CHLD"])
+    check("and how is known", process_wait(p.process, 20000), 4)
+    signal_action("CHLD", "default")
+    check("none waited to the end", clock_ms() - t < 50000, true)
+    t := clock_ms()
+    tcp_poll([], [], 60)
+    check("no signal is left over", clock_ms() - t >= 55, true)
+}
+
+# What this program made of its signals is not passed on.
+proc test_passed_on() {
+    alloc p := start(["hears"], {stdout: "pipe"})
+    alloc before := line_of(p.stdout)
+    process_wait(p.process, -1)
+    signal_action("INT", "ignore")
+    signal_action("TERM", "count")
+    p := start(["hears"], {stdout: "pipe"})
+    check("not what we ignore or count", line_of(p.stdout), before)
+    process_wait(p.process, -1)
+    p := start(["hears"], {stdout: "pipe", ignore: ["TSTP", "HUP"]})
+    alloc told := line_of(p.stdout)
+    check("only what it is to ignore", [str_find(told, "TSTP") > 0, str_find(told, "HUP") > 0], [true, true])
+    process_wait(p.process, -1)
+    signal_action("INT", "default")
+    signal_action("TERM", "default")
+}
+
+# A shell in a terminal, with a program that it stops, continues and ends.
+proc test_job_control() {
+    alloc p := start(["terminal"], {stdin: "null", stdout: "pipe", stderr: "null"})
+    check("no terminal, no group", line_of(p.stdout), "")
+    process_wait(p.process, -1)
+    p := start(["shell"] + COMMAND, {pty: true})
+    alloc said := ""
+    # Type something, and wait for what is said then.
+    proc talk(what, keys, wanted) {
+        said := ""
+        pty_write(p.pty, keys)
+        alloc until := clock_ms() + 20000
+        loop str_find(said, wanted) < 0 and clock_ms() < until {
+            alloc piece := pty_read(p.pty)
+            if piece == false { break }
+            if piece == "" { sleep_ms(5) }
+            said := said + piece
+        }
+        check(what, str_find(said, wanted) >= 0 ? wanted : said, wanted)
+    }
+    talk("the shell begins", "", "shell ready")
+    talk("a program in front", "run\n", "reader ready")
+    talk("it reads the terminal", "one\n", "reader got one")
+    talk("Ctrl-Z stops it, not the shell", chr(26), "stopped TSTP , its terminal true, now ours true")
+    talk("behind, it cannot read", "bg\n", "behind: stopped TTIN")
+    talk("in front again", "fg\n", "")
+    talk("it goes on reading", "two\n", "reader got two")
+    talk("Ctrl-C ends it, not the shell", chr(3), "killed INT 130, its terminal true, now ours true")
+    talk("the next one", "run\n", "reader ready")
+    talk("the end of its input", chr(4), "ended  0, its terminal true, now ours true")
+    pty_write(p.pty, "exit\n")
+    loop pty_read(p.pty) != false { sleep_ms(5) }
+    check("the shell ends", process_event(p.process, 20000), {what: "ended", code: 0, signal: none})
+    pty_close(p.pty)
+}
+
+# Last, because the requests to stop stay with interrupted().
+proc test_interrupted() {
+    check("nobody has asked", interrupted(), 0)
+    check("they are counted now", [signal_action("INT"), signal_action("TERM")], ["count", "count"])
+    process_signal(getpid(), "TERM")
+    check("one has", interrupted(), 1)
+    check("and which", signals_seen(), ["TERM"])
+}
+
+alloc tests := ON_WINDOWS ? [test_ends, test_windows] : [test_ends, test_stop, test_groups, test_actions,
+    test_wakes, test_passed_on, test_job_control, test_interrupted]
+for test in tests {
+    try { test() } except e {
+        emit "NOT OK: an error: " + e
+        append(failed, e)
+    }
+}
+emit length(failed) == 0 ? "all passed" : "" + length(failed) + " failed"
+exit(length(failed) == 0 ? 0 : 1)

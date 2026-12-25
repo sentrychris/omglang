@@ -775,10 +775,11 @@ file_close(home)
 | `time_ms()`, `sleep_ms(n)` | the time of day in ms since 1970, which jumps when somebody sets the clock |
 | `clock_ms()` | ms on a clock that nobody sets and that never goes back, from a moment that means nothing: for how long something takes, and until when to wait |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
-| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `user` (`{uid, gid, groups}`: runs as that user, in no other groups, and the files of its streams are opened with its rights; only root may, else ValueError; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream, and not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
+| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach; a number: that group), `foreground` (`true`: a group of its own that has the terminal), `ignore` (names of signals it is not to hear), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `user` (`{uid, gid, groups}`: runs as that user, in no other groups, and the files of its streams are opened with its rights; only root may, else ValueError; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream, and not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
 | `process_stop(p, force)` | ask it to end (SIGTERM), or with `true` end it (SIGKILL); wait for it afterwards |
 | `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ValueError |
+| `process_event(p, ms)`, `process_signal(pid, name)`, `signal_action(name[, how])`, `signals_seen()`, `terminal_group([group])` | [signals and job control](#signals-and-job-control) |
 | `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); ValueError on Windows |
 | `fork()` | Unix fork; ValueError on Windows |
 | `pty_spawn(argv)`, `pty_read(fd)`, `pty_write(fd, s)`, `pty_resize(fd, rows, cols)`, `pty_close(fd)` | pseudo-terminals (Unix only, not in JS). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. With a directory, an environment or a size: `process_start` with `pty` |
@@ -789,6 +790,38 @@ file_close(home)
 | `interrupted()` | count of Ctrl-C / SIGTERM since the first call (which takes them over) |
 | `random_bytes(n)` | `n` unpredictable bytes from the system, as a byte list |
 | `call_builtin(name, args)` | call a builtin by name with a list of up to 5 arguments |
+
+#### Signals and job control
+
+What a shell needs, and a program that looks after others. A signal is a
+name without `SIG` (`"INT"`, `"TSTP"`, `"USR1"`); one that has no name is
+its number as a text.
+
+| Call | Result |
+| ---- | ------ |
+| `process_event(p, ms)` | what happened to a program that `process_start` began, or `none` when the time is up (as in `process_wait`): `{what, code, signal}`. `what` is `"ended"` (`code` is its exit code), `"killed"` (`signal`, and `code` is 128 + its number), `"stopped"` (`signal`) or `"continued"`. Of a stop and a going on that follow each other before anybody asks, only the last is told. After the first two the process is gone, as after `process_wait` |
+| `process_signal(pid, name)` | send any signal to a process, or to the group g with `-g`; `"0"` only looks. `true`, or `false` when there is no such process; not permitted, and the pids 0 and -1: ValueError |
+| `signal_action(name)` | what happens in this program when that signal comes: `"default"`, `"ignore"` or `"count"` |
+| `signal_action(name, how)` | change that; returns what it was. KILL, STOP and those of a fault (SEGV, BUS, ILL, FPE, TRAP) cannot be changed: ValueError |
+| `signals_seen()` | the names of the counted signals that came since the last call, each once, in the order of their numbers |
+| `terminal_group()` | the process group that has the terminal, or `none` without one |
+| `terminal_group(g)` | give the terminal to the group g, 0 for the one this program is in; returns the one before |
+
+- A counted signal has no other effect, and ends a `tcp_poll` that is
+  waiting. `interrupted()` has INT and TERM counted, so `signals_seen()`
+  names them too.
+- Programs that are started get none of this: for them every signal does
+  what it did when this program was started, but for those in `ignore`.
+  In a terminal of its own (`pty`, `pty_spawn`) a program hears them all.
+- With CHLD ignored the system forgets how programs ended, and
+  `process_wait` raises.
+- A program in front: start it with `foreground: true`, wait with
+  `process_event`, then take the terminal back with `terminal_group(0)`.
+  The program that does so should ignore TSTP, TTIN and TTOU.
+- On Windows `process_event` only tells of an end, `process_signal` knows
+  `"KILL"`, `"TERM"` and `"0"`, nothing can be ignored or counted, and
+  there is no terminal group. In JavaScript there is only
+  `process_signal`.
 
 ### Network, window, sound
 

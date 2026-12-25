@@ -1101,11 +1101,16 @@ Always available, no import needed.
 | `random_bytes(n)`              | `n` bytes nobody can guess, from the system, as a byte list |
 | **Process control**            |                                                       |
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
-| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`), as another user (`user`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
+| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`, `foreground`), as another user (`user`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
 | `user_ids()`                   | who the program runs as: a dict with `uid`, `gid` and `groups` (not on Windows) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `process_kill(pid, force)`     | the same for any process, by its number, or with `-g` for the process group `g`; `false` when there is none |
+| `process_event(p, ms)`         | what happened to it: a dict with `what` (`"ended"`, `"killed"`, `"stopped"` or `"continued"`), `code` and `signal`, or `none` when `ms` have passed first |
+| `process_signal(pid, name)`    | send any signal, by its name (`"TSTP"`, `"CONT"`, `"HUP"`); `false` when there is no such process |
+| `signal_action(name[, how])`   | what happens when a signal comes, `"default"`, `"ignore"` or `"count"`; with `how`, change it |
+| `signals_seen()`               | the names of the counted signals that came since the last call |
+| `terminal_group([group])`      | the process group that has the terminal, or `none`; with `group`, give it to that one |
 | `exit(code)`                   | exit the current process with the given status       |
 | `getpid()`                     | current process ID (useful for unique tempfile names) |
 | `env_get(name)`                | value of environment variable `name` as a string, or `none` if unset |
