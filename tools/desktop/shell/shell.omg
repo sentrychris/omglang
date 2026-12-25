@@ -1,0 +1,292 @@
+;;;omg
+
+# tools/desktop/shell/shell.omg
+#
+# The shell of the desktop: the bar, the launcher, the background and
+# messages, on the window server in ../server. README.md in the directory
+# above says how to use it.
+#
+#   bin/omg --build tools/desktop/server/server.omg omg-desktop
+#   bin/omg --build tools/desktop/shell/shell.omg omg-shell
+#   ./omg-desktop --window --session ./omg-shell
+#
+# With `--outline FILE` it writes what its windows say, as a screen reader
+# would, to FILE whenever that changes: for tests.
+#
+# One loop waits for the server, for programs with messages, and for the
+# clock. When the shell ends with 0 the user has logged out.
+
+import "std/str" as str
+import "../../ui/ui.omg" as ui
+import "../../ui/theme.omg" as theme
+import "../../init/control.omg" as control
+import "../x11.omg" as x11
+import "../server/wire.omg" as w
+import "host.omg" as host
+import "desk.omg" as desk
+import "settings.omg" as settings
+import "pictures.omg" as pictures
+import "background.omg" as background
+import "bar.omg" as bar
+import "launcher.omg" as launcher
+import "messages.omg" as messages
+
+alloc LOGO := [133, 134]            # the keys with the logo, left and right
+alloc FAREWELL := 5000              # how long windows have to close when the user leaves
+
+alloc st := {
+    x: none, file: "", seen: 0, wish: none,       # the settings, and when their file was changed
+    apps_seen: 0, looked: 0,                      # when we last looked at files
+    logo: 0, alone: false,                        # the logo key is down, and no other has been
+    leaving: "", until: 0, surely: false,         # what happens when all windows are closed
+    outline: "", said: ""                         # for tests: the file, and what is in it
+}
+
+# --- what the parts of the shell can ask for --------------------------------------------
+
+proc start(id) {
+    alloc a := desk.app(id)
+    if a == none { return messages.tell("Program not found", f"There is no program called {id} on this computer.") }
+    alloc why := desk.launch(a, [])
+    if why != "" { messages.tell(f"{a.name} could not be started", why) }
+    desk.st.changed := true
+    return none
+}
+
+proc pin(id, yes) {
+    alloc list := [p for p in st.wish.pinned if p != id]
+    if yes { append(list, id) }
+    try {
+        settings.put(st.file, "pinned", list)
+    } except e {
+        messages.tell("The setting could not be saved", f"{e}")
+    }
+    return look_at_settings()
+}
+
+# How to leave: always out of this desktop, and off or round again where
+# the first program of OMG OS listens.
+proc ways_out() {
+    alloc out := [ui.item("Log out", "", proc() { return leave("") })]
+    if file_exists(control.SOCKET) {
+        append(out, ui.item("Restart", "", proc() { return leave("reboot") }))
+        append(out, ui.set(ui.item("Switch off", "", proc() { return leave("poweroff") }), {icon: "power"}))
+    }
+    return out
+}
+
+# Ask every window to close, and go when they are gone. A program that
+# wants to save something first has a few seconds to say so; then the
+# user is asked.
+proc leave(how) {
+    for win in desk.st.windows { desk.close_window(win) }
+    st.leaving := how == "" ? "logout" : how
+    st.until := time_ms() + FAREWELL
+    return none
+}
+
+# Returns false when the shell is to end. What is still open then ends
+# with the window server, or with the computer.
+proc go(how) {
+    st.leaving := ""
+    st.surely := false
+    if how != "logout" {
+        alloc why := ""
+        try {
+            alloc r := control.ask("", {"do": how})
+            if not r.ok { why := r.why }
+        } except e {
+            why := f"{e}"
+        }
+        if why != "" {
+            messages.tell(how == "reboot" ? "The computer cannot be restarted" : "The computer cannot be switched off", why)
+            return true
+        }
+    }
+    return false
+}
+
+# Is it time to go? False when the shell is to end.
+proc farewell() {
+    if st.leaving == "" { return true }
+    if length(desk.st.windows) == 0 or st.surely { return go(st.leaving) }
+    if time_ms() < st.until { return true }
+    alloc how := st.leaving
+    st.leaving := ""
+    launcher.show()
+    alloc names := [win.title for win in desk.st.windows]
+    ui.confirm(launcher.st.win, how == "logout" ? "Log out anyway?" : (how == "reboot" ? "Restart anyway?" : "Switch off anyway?"),
+        f"Still open: {list_join(names[:5], ", ")}{length(names) > 5 ? ", …" : ""}. What is not saved there is lost.",
+        how == "logout" ? "Log out" : (how == "reboot" ? "Restart" : "Switch off"), true, proc() {
+            st.leaving := how
+            st.surely := true
+        })
+    return true
+}
+
+alloc act := {
+    start: start, pin: pin, ways_out: ways_out,
+    launcher: proc() { return launcher.toggle() }
+}
+
+# --- settings ---------------------------------------------------------------------------
+
+# Read them again. All parts share the dict `wish`.
+proc look_at_settings() {
+    alloc new := settings.read(st.file)
+    st.seen := settings.changed(st.file)
+    alloc other := new.scale != st.wish.scale or new.theme != st.wish.theme
+    for k, v in new { st.wish[k] := v }
+    for why in new.faults { messages.tell("A setting is wrong", f"{st.file}: {why}") }
+    desk.st.env := {OMG_SCALE: f"{new.scale}", OMG_THEME: new.theme}
+    if other {
+        theme.apply(new.scale, new.theme)
+        bar.fit()
+        launcher.hide()
+        messages.fit()
+    }
+    alloc fault := background.use(new.wallpaper)
+    if fault != "" { messages.tell("No background picture", fault) }
+    desk.st.changed := true
+    return bar.tell_time()
+}
+
+# --- keys -------------------------------------------------------------------------------
+
+# With the logo key down every key comes here. Alone it opens the
+# launcher, when it goes up; with a number it is a button of the bar.
+proc logo_key(e) {
+    alloc down := (e[0] & 127) == 2
+    alloc key := e[1]
+    if key == LOGO[0] or key == LOGO[1] {
+        if down {
+            if st.logo == 0 { st.alone := true }
+            st.logo := key
+        } elif key == st.logo {
+            st.logo := 0
+            if st.alone { launcher.toggle() }
+        }
+        return none
+    }
+    if not down { return none }
+    st.alone := false
+    # the same whatever is held down as well
+    alloc plain := bytes_repeat(0, 32)
+    plain[1] := key
+    alloc name := str.to_lower(x11.key_name(host.st.keys, plain))
+    if has_key(st.wish.keys, name) { return start(st.wish.keys[name]) }
+    if length(name) == 1 and name >= "1" and name <= "9" { return bar.go(int(name)) }
+    if name == "d" { return desk.clear_desk() }
+    return none
+}
+
+# --- the loop ---------------------------------------------------------------------------
+
+proc take(e) {
+    alloc code := e[0] & 127
+    if (code == 2 or code == 3) and w.u32(e, 12) == x11.ROOT { return logo_key(e) }
+    if host.deliver(e) { return none }
+    return desk.heard(e)
+}
+
+# What does not tell us that it has changed: files, and programs that
+# have ended.
+proc look_around() {
+    if settings.changed(st.file) != st.seen { look_at_settings() }
+    alloc t := desk.apps_changed()
+    if t != st.apps_seen {
+        st.apps_seen := t
+        desk.look_for_apps()
+    }
+    for gone in desk.ended() {
+        alloc a := desk.app(gone[0])
+        messages.tell(f"{a == none ? gone[0] : a.name} has ended unexpectedly", gone[1] > 128 ? f"Signal {gone[1] - 128}" : f"It returned {gone[1]}")
+    }
+    return bar.tell_time()
+}
+
+proc windows() { return [win for win in [bar.st.win, launcher.st.win, *messages.windows()] if win.open] }
+
+proc write_outline() {
+    alloc text := list_join([win.outline() for win in windows()], "\n") + "\n"
+    if text != st.said {
+        st.said := text
+        alloc f := file_open(st.outline + ".new", "wb")
+        file_write(f, string_bytes(text))
+        file_close(f)
+        file_rename(st.outline + ".new", st.outline)
+    }
+    return none
+}
+
+# The earliest timer of a window, in ms from now.
+proc next_timer(win, most) {
+    alloc now := win.now()
+    for t in win.timers {
+        if t.off == false and t.at - now < most { most := t.at - now }
+    }
+    return most < 0 ? 0 : most
+}
+
+proc main() {
+    if length(args) == 3 and args[1] == "--outline" {
+        st.outline := args[2]
+    } elif length(args) > 1 {
+        exit_with_error("usage: omg-shell [--outline FILE]")
+    }
+    alloc x := none
+    try { x := x11.connect(none) } except e { exit_with_error(f"omg-shell: no window server: {e}") }
+    st.x := x
+    st.file := settings.file()
+    st.wish := settings.read("")
+    host.setup(x)
+    pictures.add_symbols()
+    alloc first := settings.read(st.file)
+    for k, v in first { st.wish[k] := v }
+    theme.apply(first.scale, first.theme)
+    background.setup(x)
+    if not messages.setup(act, bar.HIGH) { exit_with_error("omg-shell: there is one on this display already") }
+    desk.setup(x)
+    st.apps_seen := desk.apps_changed()
+    launcher.setup(act, st.wish, bar.HIGH)
+    bar.setup(act, st.wish)
+    look_at_settings()
+    for key in LOGO { x11.grab_key(x, key, 0) }
+    interrupted()
+    alloc going := true
+    loop going and interrupted() == 0 {
+        alloc e := x11.event(x, 0)
+        loop e != none {
+            take(e)
+            e := x11.event(x, 0)
+        }
+        if not x.open { break }
+        host.settle()
+        alloc now := time_ms()
+        if now - st.looked >= 1000 or now < st.looked {
+            st.looked := now
+            look_around()
+        }
+        if desk.st.changed {
+            desk.st.changed := false
+            bar.update()
+        }
+        messages.turn()
+        going := farewell()
+        alloc wait := messages.patience(st.looked + 1000 - time_ms())
+        for win in windows() {
+            win.turn()
+            if win.open { wait := next_timer(win, wait) }
+        }
+        if st.outline != "" { write_outline() }
+        if length(x.events) > 0 or desk.st.changed { wait := 0 }
+        alloc [ready, _] := tcp_poll([x.fd, *messages.handles()], [], wait < 0 ? 0 : wait)
+        messages.serve(ready)
+    }
+    messages.close()
+    if not x.open { exit_with_error("omg-shell: the window server is gone") }
+    x11.close(x)
+    return none
+}
+
+main()

@@ -41,6 +41,7 @@ BESIDE=(
     edit
     term
     desktop
+    desktop-shell
     init
     gb
     gba

@@ -214,8 +214,8 @@ file is for.
 
 ## Desktop: `tools/desktop/`
 
-The window server and, later, the shell and the applications of the
-desktop, as ordinary programs
+The window server and the shell (bar, launcher, background, messages) of
+the desktop, as ordinary programs
 ([ADR 4](../adr/0004-the-desktop-is-programs.md)). Linux and OMG OS.
 Guide: [its README](../../tools/desktop/README.md), with a table of the
 files.
@@ -225,6 +225,8 @@ bin/omg --build tools/desktop/server/server.omg omg-desktop
 ./omg-desktop --window --run ./browser      # in a window
 ./omg-desktop --screen --run ./browser      # on /dev/fb0 with /dev/input
 ./omg-desktop --script steps.txt            # no screen: clicks, types, saves pictures
+bin/omg --build tools/desktop/shell/shell.omg omg-shell
+./omg-desktop --window --session ./omg-shell
 ```
 
 - Any program with a window can be tested this way, without Xvfb:
@@ -237,7 +239,12 @@ bin/omg --build tools/desktop/server/server.omg omg-desktop
 - Everything that arrives from a program is untrusted: check lengths and
   who owns a window before using them. The random requests in the suite
   find what was forgotten; `protocol SEED ROUNDS` runs more of them.
-- Suite: `tests/run.sh desktop`.
+- The shell is tested by what a screen reader would say about it:
+  `omg-shell --outline FILE`, and `until file FILE TEXT` in a script. Its
+  windows are the toolkit's; `shell/host.omg` puts them on the screen.
+- A program for the launcher needs a `.desktop` file; those that come
+  with OMG OS go to `tools/desktop/usr/share/applications`.
+- Suites: `tests/run.sh desktop desktop-shell`.
 
 ## The first program of OMG OS: `tools/init/`
 

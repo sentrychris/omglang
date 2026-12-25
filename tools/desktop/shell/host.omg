@@ -1,0 +1,251 @@
+;;;omg
+
+# tools/desktop/shell/host.omg
+#
+# Where the windows of the shell are. A window of the toolkit (tools/ui)
+# is shown by a Host, which is a window of the window server without a
+# frame, at a place that the shell chooses: a bar, the background, a
+# menu. All of them share one connection. Whoever reads from it gives
+# every event to deliver() and calls settle() when there are no more.
+
+import "../../ui/screen.omg" as screen
+import "../../draw/canvas.omg" as canvas
+import "../x11.omg" as x11
+import "../server/wire.omg" as w
+
+alloc st := {
+    x: none, keys: none,
+    hosts: {},                         # by the number of their window
+    copied: "",                        # the text that was copied here last
+    pressed: 0, ask: false             # a window that was clicked; has one lost the keyboard?
+}
+
+proc setup(x) {
+    st.x := x
+    st.keys := x11.keys(x)
+    return none
+}
+
+class Host extends screen.Native {
+    # kind is "DOCK" (over the windows), "DESKTOP" (under them) or "BARE"
+    # (a menu: over all). where(w, h) gives the place, [left, top].
+    proc init(kind, where) {
+        self.kind := kind
+        self.where := where
+        self.id := 0
+        self.left := 0
+        self.top := 0
+        self.w := 0
+        self.h := 0
+        self.shown := false
+        self.events := []
+        self.owner := none             # for a menu: the window it belongs to
+        self.menu := 0                 # the menu of this one that has the keyboard
+        self.acted := false            # was the last event something the user did?
+        self.remade := false           # was its menu closed a moment ago?
+        self.active := false           # it has the keyboard, or had it a moment ago
+        self.strut := false            # windows keep out of the room it takes
+        self.quiet := false            # it never takes the keyboard
+        self.on_away := none           # proc(), when the keyboard went elsewhere
+    }
+
+    proc open(title, w, h) {
+        alloc where := self.where
+        alloc [left, top] := where(w, h)
+        self.make(left, top, w, h)
+        x11.name(st.x, self.id, title)
+        return none
+    }
+
+    proc make(left, top, w, h) {
+        alloc x := st.x
+        alloc bare := self.kind == "BARE"
+        self.id := x11.window(x, left, top, w, h, 0, x11.KEYS | x11.BUTTONS | x11.CROSSING | x11.MOTION | x11.STRUCTURE | x11.FOCUS)
+        self.left := left
+        self.top := top
+        self.w := w
+        self.h := h
+        self.shown := false
+        self.events := []
+        if bare { x11.bare(x, self.id) } else { x11.kind(x, self.id, self.kind) }
+        st.hosts[self.id] := self
+        if self.strut { self.keep_free() }
+        return none
+    }
+
+    # Windows that fill the screen leave room for it.
+    proc keep_free() {
+        return x11.set_numbers(st.x, self.id, "_NET_WM_STRUT", "CARDINAL", [0, 0, 0, self.h])
+    }
+
+    # Another place, another size, or both.
+    proc move(left, top, w, h) {
+        if self.id == 0 or (left == self.left and top == self.top and w == self.w and h == self.h) { return none }
+        self.left := left
+        self.top := top
+        x11.place(st.x, self.id, left, top, w, h)
+        if w != self.w or h != self.h {
+            self.w := w
+            self.h := h
+            append(self.events, ["resize", w, h])
+            if self.strut { self.keep_free() }
+        }
+        return none
+    }
+
+    # It is put on the screen with its first picture, not before. The
+    # server keeps what was drawn, so there is no need to do it again.
+    proc draw(pic, parts) {
+        alloc before := canvas.target(pic)
+        for r in parts {
+            alloc w := r[2] - r[0]
+            alloc h := r[3] - r[1]
+            alloc out := bytes_repeat(0, w * h * 4)
+            canvas.to_bgrx(r[0], r[1], w, h, out, 0, w * 4)
+            x11.put(st.x, self.id, out, w, h, r[0], r[1])
+        }
+        canvas.target(before)
+        if not self.shown {
+            self.shown := true
+            x11.show(st.x, self.id)
+            if self.kind == "BARE" and not self.quiet and (self.owner == none or self.owner.menu == self.id) { self.take_keyboard() }
+        }
+        return none
+    }
+
+    proc take_keyboard() {
+        self.active := true
+        return x11.wish(st.x, self.id, "_NET_ACTIVE_WINDOW", [])
+    }
+
+    proc poll() {
+        self.acted := false
+        self.remade := false
+        if length(self.events) == 0 { return false }
+        alloc ev := list_pop(self.events, 0)
+        self.acted := ev[0] == "down" or ev[0] == "up" or ev[0] == "key"
+        return ev
+    }
+
+    proc title(text) { return x11.name(st.x, self.id, text) }
+    proc cursor(name) { return x11.pointer(st.x, self.id, name) }
+    proc copy(text) {
+        st.copied := text
+        return x11.copy(st.x, self.id)
+    }
+    proc paste() { return x11.paste(st.x, self.id) }
+
+    proc room() {
+        # the menus of a bar open over it, not on it
+        return [0 - self.left, 0 - self.top, st.x.width - self.left, self.strut ? 0 : st.x.height - self.top]
+    }
+
+    # A menu gets the keyboard, so that it can be used with it, and is
+    # told when the user goes elsewhere. A tip does not: it comes up when
+    # the user does nothing. A menu that gets another size is closed and
+    # made again at once, and then it is still the menu.
+    proc popup(x, y, w, h) {
+        alloc p := Host("BARE", none)
+        p.owner := self
+        p.make(self.left + x, self.top + y, w, h)
+        if self.menu == 0 and (self.acted or self.remade) {
+            self.menu := p.id
+            self.active := true
+        }
+        return p
+    }
+
+    proc close() {
+        if self.id == 0 { return none }
+        dict_delete(st.hosts, self.id)
+        x11.destroy(st.x, self.id)
+        if self.owner != none and self.owner.menu == self.id {
+            self.owner.menu := 0
+            self.owner.remade := true
+            self.owner.active := false
+        }
+        self.id := 0
+        self.active := false
+        return none
+    }
+
+    # An event of the server, as window_poll() would tell it.
+    proc heard(code, e) {
+        alloc x := w.s16(e, 24)
+        alloc y := w.s16(e, 26)
+        alloc state := w.u16(e, 28)
+        alloc button := e[1]
+        alloc out := self.events
+        if code == 2 {
+            alloc name := x11.key_name(st.keys, e)
+            if name != "" { append(out, ["key", name, held_of(state)]) }
+        } elif code == 4 and button <= 3 {
+            append(out, ["down", x, y, button, held_of(state)])
+            st.pressed := self.owner == none ? self.id : self.owner.id
+        } elif code == 4 and button <= 5 {
+            append(out, ["wheel", x, y, 9 - button * 2])
+        } elif code == 5 and button <= 3 {
+            append(out, ["up", x, y, button])
+        } elif code == 6 or code == 7 {
+            append(out, ["move", x, y])
+        } elif code == 8 and (state & 0x700) == 0 {
+            append(out, ["move", -1, -1])
+        } elif code == 9 {
+            self.active := true
+        } elif code == 10 {
+            st.ask := true
+        } elif code == 33 {
+            append(out, ["close"])
+        } elif code == 30 {
+            x11.hand_over(st.x, e, st.copied)
+        }
+        return none
+    }
+
+    # The keyboard is with window `front`, or with one of its menus?
+    proc has_front(front) {
+        if front == self.id { return true }
+        return has_key(st.hosts, front) and st.hosts[front].owner != none and st.hosts[front].owner.id == self.id
+    }
+}
+
+# Shift 1, Ctrl 2, Alt 4, as window_poll() has them.
+proc held_of(state) {
+    return (state & 1) | ((state & 4) >> 1) | ((state & 8) >> 1)
+}
+
+# Give an event to the window it is for. False when that is none of ours.
+proc deliver(e) {
+    alloc code := e[0] & 127
+    alloc id := w.u32(e, code >= 2 and code <= 8 ? 12 : (code == 30 ? 8 : 4))
+    if code == 34 {
+        st.keys := x11.keys(st.x)
+        return true
+    }
+    if not has_key(st.hosts, id) { return false }
+    st.hosts[id].heard(code, e)
+    return true
+}
+
+# After the last event: menus close, and on_away() is called, where the
+# keyboard went to somebody else or another window was clicked.
+proc settle() {
+    alloc pressed := st.pressed
+    st.pressed := 0
+    if pressed != 0 {
+        for id, h in st.hosts {
+            if h.menu != 0 and h.id != pressed { append(h.events, ["away"]) }
+        }
+    }
+    if not st.ask { return none }
+    st.ask := false
+    alloc front := x11.front(st.x)
+    for id2, h2 in st.hosts {
+        if h2.active and h2.owner == none and not h2.has_front(front) {
+            h2.active := false
+            append(h2.events, ["away"])
+            if h2.on_away != none { h2.on_away() }
+        }
+    }
+    return none
+}
