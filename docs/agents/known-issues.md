@@ -80,12 +80,8 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Memory
 
-- An instance of a class that has methods is never freed: it holds its
-  bound methods and they hold it (L1 in the
-  [backlog](../../BACKLOG.md)).
 - C builds leak a little on f-strings and slices, dict literals and
-  caught errors (L3), and look dict keys up one by one, so a dict with
-  tens of thousands of keys is very slow there (L2).
+  caught errors (L3 in the [backlog](../../BACKLOG.md)).
 
 ## Not implemented
 
