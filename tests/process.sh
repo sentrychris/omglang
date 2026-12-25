@@ -30,7 +30,8 @@ process_check() {
     if [ "$(printf '%s\n' "$out" | tail -n 1)" = "all passed" ]; then
         pass "$name: $(printf '%s\n' "$out" | grep -c '^ok: ') checks ($label)"
     else
-        fail "$name ($label)" "$(printf '%s\n' "$out" | grep -v '^ok: ')"
+        fail "$name ($label)" "after \"$(printf '%s\n' "$out" | grep '^ok: ' | tail -n 1)\":
+$(printf '%s\n' "$out" | grep -v '^ok: ')"
     fi
     rm -rf "$dir"
 }

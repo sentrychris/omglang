@@ -53,6 +53,8 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   valid UTF-8. A byte that is not part of a whole character is a
   character on its own (`length`, `s[i]`, `for`, `str_find`), and
   `ascii` of it is the byte. JavaScript has U+FFFD in its place.
+- In JavaScript on Windows a file time before 1970 reads as one after
+  2106: Node keeps the seconds in 32 bits there.
 - File reads and writes are not buffered.
 - When an error is caught, the parameters and variables of the procs it
   left are freed. What an expression was still working with is not: the
