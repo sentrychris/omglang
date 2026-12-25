@@ -44,6 +44,7 @@
 # once everything has been emitted.
 
 import "backend.omg" as be
+import "sources.omg" as sources
 import "dwarf.omg" as dwarf
 
 alloc RAX := 0
@@ -3854,7 +3855,7 @@ alloc mg_facts := {}           # fast: slot displacement -> what is known of the
 alloc mg_homes := {}           # fast: slot displacement -> its register in the loop being compiled
 alloc mg_fhomes := {}          # fast: the same for when it holds a Float: 16 + the xmm register
 alloc mg_home_at := {}         # fast: instruction -> [mg_homes, mg_fhomes] from there on
-alloc mg_from_bytes := {}      # fast: INDEX and STORE_INDEX of what is probably a byte list
+alloc mg_seq_at := {}          # fast: INDEX and STORE_INDEX -> what they probably work on (mg_guess_seqs)
 alloc mg_want_float := {}      # fast: arithmetic whose operands are probably Floats
 alloc mg_no_ints := {}         # fast: additions and orderings of what is no number
 alloc mg_loop_uses := {}       # loop head -> how much the loop computes with each slot
@@ -3873,6 +3874,7 @@ alloc mg_loop_end := {}        # loop head -> the last instruction that jumps ba
 alloc mg_loop_kill := {}       # loop head -> slots the loop may leave something else in
 alloc mg_loop_kill_float := {} # loop head -> slots the loop may leave a non-float in
 alloc mg_loop_guess := {}      # loop head -> slots worth testing before the loop
+alloc mg_loop_stored := {}     # loop head -> slots the loop stores into
 alloc mg_float_ranges := []    # flat [head, end] pairs of loops containing float ops
 alloc mg_deopts := {}          # instruction -> the changeovers asked for there
 alloc mg_slow_jl := {}         # the careful version's jump labels
@@ -3917,8 +3919,8 @@ proc mg_ty(e) {
     if k == VK_FLOAT { return TY_FLOAT }
     if k == VK_VAR {
         if mg_fast and e[1] == RBP and has_key(mg_facts, e[2]) {
-            if mg_facts[e[2]][1] == TAG_FLOAT { return TY_FLOAT }
-            return TY_INT
+            alloc tag := mg_facts[e[2]][1]
+            return tag == TAG_INT ? TY_INT : (tag == TAG_FLOAT ? TY_FLOAT : TY_ANY)
         }
         return TY_ANY
     }
@@ -4123,10 +4125,8 @@ proc mg_ovf_label(what, nops) {
 
 # A fact is [displacement of a local's slot, the tag it certainly
 # holds, the register that has the same payload or -1], and the tag is
-# Int or Float. A set of them is a dict keyed by the displacement. (What
-# a variable that is indexed holds is not a fact: it may be a list on one
-# call and a byte list on the next, so every INDEX looks, which costs one
-# compare.) A fact is never changed, only replaced: sets share them.
+# Int, Float, List or that of a byte list. A set of them is a dict keyed by
+# the displacement. A fact is never changed, only replaced: sets share them.
 #
 # Registers are only ever copies. Every assignment goes to the slot as
 # well, so that the careful version, an error handler, a traceback and the
@@ -4182,6 +4182,29 @@ proc mg_learn_home(e) {
     mg_learn(e)
     if e[0] == VK_VAR and e[1] == RBP {
         mg_fetch(e[2])
+    }
+    return false
+}
+
+# Fast version: is the local variable at `disp` known to hold a number?
+proc mg_holds_number(disp) {
+    return has_key(mg_facts, disp) and (mg_facts[disp][1] == TAG_INT or mg_facts[disp][1] == TAG_FLOAT)
+}
+
+# Is this entry a variable that is known to hold a list or a byte list?
+# Then which one, as a tag, and otherwise -1.
+proc mg_seq_of(e) {
+    if mg_fast and e[0] == VK_VAR and e[1] == RBP and has_key(mg_facts, e[2]) {
+        alloc tag := mg_facts[e[2]][1]
+        if tag == TAG_LIST or tag == TAG_BYTES { return tag }
+    }
+    return -1
+}
+
+# The same variable has just been found to hold one.
+proc mg_learn_seq(e, tag) {
+    if e[0] == VK_VAR and e[1] == RBP {
+        mg_facts[e[2]] := [e[2], tag, -1]
     }
     return false
 }
@@ -4492,6 +4515,9 @@ proc mg_label_facts(i) {
             if mg_loop_in[i] < 0 and has_key(mg_loop_slots[i], k[key][0]) == false {
                 continue
             }
+            if (tag == TAG_LIST or tag == TAG_BYTES) and has_key(mg_loop_stored[i], k[key][0]) == false {
+                k2[key] := k[key]
+            }
             if (tag == TAG_INT and has_key(kills, k[key][0]) == false) or (tag == TAG_FLOAT and has_key(fkills, k[key][0]) == false) {
                 k2[key] := k[key]
             }
@@ -4795,6 +4821,8 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
             if slot != false {
                 append(stores, [i, slot, top])
             }
+        } elif op == "INDEX" and has_key(mg_seq_at, i) and mg_seq_at[i][0] == TAG_BYTES {
+            mg_kinds[i - lo] := GK_INT
         } elif has_key(MG_GK_PUSH, op) {
             mg_kinds[i - lo] := MG_GK_PUSH[op]
         } elif op == "BUILTIN" and has_key(MG_BUILTIN_TY, mg_code[i][1][0]) {
@@ -4954,12 +4982,6 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
         if kind == GK_ANY {
             kind := want[i - lo]
         }
-        if op == "INDEX" or op == "STORE_INDEX" {
-            alloc m := mg_makers[i - lo]
-            if m != false and m[0] >= 0 and mg_kinds[m[0] - lo] == GK_BYTES {
-                mg_from_bytes[i] := true
-            }
-        }
         if op == "INDEX" and kind == GK_INT {
             mg_spec_index[i] := true
         } elif (op == "INDEX" or op == "ATTR") and kind == GK_FLOAT {
@@ -4975,6 +4997,31 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
     return false
 }
 
+# Note in mg_seq_at which INDEX and STORE_INDEX of [lo, hi) work on a list,
+# or on a byte list, as far as the program shows where that comes from. For
+# each: the tag, and the slot when it is a plain local variable, or false.
+proc mg_guess_seqs(lo, hi, depths, targets) {
+    mg_seq_at := {}
+    alloc i := lo
+    loop i < hi {
+        alloc op := mg_code[i][0]
+        if (op == "INDEX" or op == "STORE_INDEX") and depths[i - lo] >= 0 {
+            alloc who := sources.maker(i, op == "INDEX" ? 1 : 2)
+            alloc kinds := sources.of(mg_name, who)
+            # A variable is often [] until it is given what it is for.
+            kinds := kinds == sources.EMPTY ? sources.LISTS : kinds & ~sources.EMPTY
+            # A file gives texts or bytes, and texts are not computed with.
+            if kinds == (sources.BYTES | sources.TEXTS) and op == "INDEX" and mg_feeds_int(i, lo, hi, depths, targets) { kinds := sources.BYTES }
+            if kinds == sources.LISTS or kinds == sources.BYTES {
+                alloc slot := mg_code[who][0] == "LOAD" ? mg_plain_slot(mg_code[who][1]) : false
+                mg_seq_at[i] := [kinds == sources.LISTS ? TAG_LIST : TAG_BYTES, slot]
+            }
+        }
+        i := i + 1
+    }
+    return false
+}
+
 # Find the loops of [lo, hi) and, for each, what the fast version
 # should and should not take for granted at its head.
 proc mg_find_loops(lo, hi, targets, cover, depths) {
@@ -4982,6 +5029,7 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
     mg_loop_kill := {}
     mg_loop_kill_float := {}
     mg_loop_guess := {}
+    mg_loop_stored := {}
     mg_loop_uses := {}
     mg_loop_first := {}
     mg_loop_calls := {}
@@ -4989,7 +5037,6 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
     mg_loop_slots := {}
     mg_want_float := {}
     mg_no_ints := {}
-    mg_from_bytes := {}
     mg_float_ranges := []
     alloc i := lo
     loop i < hi {
@@ -5057,6 +5104,14 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
         k := t + 1
         loop k <= end {
             alloc op := mg_code[k][0]
+            if has_key(mg_seq_at, k) and cover[k - lo] <= cover[end - lo] {
+                # A list the loop reads or writes on every turn.
+                alloc disp := mg_seq_at[k][1]
+                if disp != false and has_key(stored, disp) == false and has_key(seen, disp) == false {
+                    seen[disp] := true
+                    append(guesses, [disp, mg_seq_at[k][0], -1])
+                }
+            }
             if has_key(MG_GUESS, op) and cover[k - lo] <= cover[end - lo] {
                 if has_float and (op == "ADD" or op == "SUB" or op == "MUL") {
                     k := k + 1
@@ -5087,6 +5142,7 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
         mg_loop_kill[t] := kills
         mg_loop_kill_float[t] := fkills
         mg_loop_guess[t] := guesses
+        mg_loop_stored[t] := stored
         mg_loop_wants(t, mg_loop_all[t], targets)
         if has_float {
             append(mg_float_ranges, t)
@@ -5972,7 +6028,7 @@ proc mg_float_home() {
         return -1
     }
     alloc slot := mg_next_slot()
-    if slot == none or slot[0] != RBP or has_key(mg_fhomes, slot[1]) == false or has_key(mg_facts, slot[1]) == false {
+    if slot == none or slot[0] != RBP or has_key(mg_fhomes, slot[1]) == false or mg_holds_number(slot[1]) == false {
         return -1
     }
     return mg_fhomes[slot[1]] - 16
@@ -6351,18 +6407,14 @@ proc mg_index() {
     alloc offs := mg_pair_offs(l, r)
     # One that goes straight into other arithmetic is guessed to be an Int.
     alloc spec := mg_fast and xmm < 0 and has_key(mg_spec_index, mg_at)
-    alloc slow := -1
-    alloc back := x_new_label()
-    if spec or xmm >= 0 {
-        slow := mg_deopt()
-    } else {
-        slow := x_new_label()
-    }
-    if mg_fast and has_key(mg_from_bytes, mg_at) and (spec or xmm >= 0) {
-        # Made by a builtin that makes byte lists: that comes first then.
-        mg_index_bytes(["", 0, 0, l, r, offs, spec, rint, slow, -1, xmm, meets])
+    # What it is read from, as far as that is known or can be guessed.
+    alloc seq := mg_seq_of(l)
+    alloc from := seq < 0 and mg_fast and has_key(mg_seq_at, mg_at) ? mg_seq_at[mg_at][0] : seq
+    if from == TAG_BYTES {
+        mg_index_bytes(["", 0, 0, l, r, offs, true, rint, mg_deopt(), -1, xmm, meets])
+        mg_learn_seq(l, TAG_BYTES)
+        if rint == false { mg_learn(r) }
         mg_forget(2)
-        x_bind(back)
         if xmm >= 0 {
             mg_push([VK_XMM, xmm])
         } else {
@@ -6370,10 +6422,22 @@ proc mg_index() {
         }
         return false
     }
-    # Not a list: a byte list is read after the body (mg_index_bytes).
-    alloc other := x_new_label()
-    mg_tag_cmp(l, offs[1], TAG_LIST)
-    x_jcc(CC_NE, other)
+    alloc slow := -1
+    alloc back := x_new_label()
+    if spec or xmm >= 0 {
+        slow := mg_deopt()
+    } else {
+        slow := x_new_label()
+    }
+    # Not a list: a byte list is read after the body (mg_index_bytes),
+    # unless what is known says that there is none.
+    alloc other := from < 0 ? x_new_label() : slow
+    if seq < 0 {
+        mg_tag_cmp(l, offs[1], TAG_LIST)
+        x_jcc(CC_NE, other)
+        # Then nothing comes back from there.
+        if from == TAG_LIST and (spec or xmm >= 0) { mg_learn_seq(l, TAG_LIST) }
+    }
     if rint == false {
         mg_int_check(r, offs[2], slow)
         if spec {
@@ -6438,7 +6502,9 @@ proc mg_index() {
     }
     mg_forget(2)
     x_bind(back)
-    mg_defer(mg_vn, ["bindex", other, mg_at, l, mg_pin(r), offs, spec, rint, slow, back, xmm, meets])
+    if from < 0 {
+        mg_defer(mg_vn, ["bindex", other, mg_at, l, mg_pin(r), offs, spec, rint, slow, back, xmm, meets])
+    }
     if xmm >= 0 {
         mg_push([VK_XMM, xmm])
         return false
@@ -6509,8 +6575,10 @@ proc mg_index_bytes(d) {
         x_jmp(slow)
         return false
     }
-    mg_tag_cmp(l, offs[1], TAG_BYTES)
-    x_jcc(CC_NE, slow)
+    if d[9] >= 0 or mg_seq_of(l) != TAG_BYTES {
+        mg_tag_cmp(l, offs[1], TAG_BYTES)
+        x_jcc(CC_NE, slow)
+    }
     if d[7] == false {
         mg_int_check(r, offs[2], slow)
     }
@@ -6919,19 +6987,24 @@ proc mg_store_index() {
     alloc voff := 0
     alloc slow := x_new_label()
     alloc back := x_new_label()
-    # Not a list: a byte list is written after the body (mg_store_bytes).
-    alloc other := x_new_label()
+    # Not a list: a byte list is written after the body (mg_store_bytes),
+    # unless what is known says that there is none.
+    alloc seq := mg_seq_of(b)
+    alloc from := seq < 0 and mg_fast and has_key(mg_seq_at, mg_at) ? mg_seq_at[mg_at][0] : seq
+    alloc other := from < 0 ? x_new_label() : slow
     alloc xint := mg_ty(x) == TY_INT
     alloc vtag := mg_const_tag(v)
-    if has_key(mg_from_bytes, mg_at) {
+    if from == TAG_BYTES {
         mg_store_bytes(["", 0, 0, b, x, v, [nstk, boff, xoff, voff], xint, vtag, slow, -1])
         mg_forget(3)
         x_bind(back)
         mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
         return false
     }
-    mg_tag_cmp(b, boff, TAG_LIST)
-    x_jcc(CC_NE, other)
+    if seq < 0 {
+        mg_tag_cmp(b, boff, TAG_LIST)
+        x_jcc(CC_NE, other)
+    }
     if xint == false {
         mg_int_check(x, xoff, slow)
     }
@@ -6955,7 +7028,9 @@ proc mg_store_index() {
     }
     mg_forget(3)
     x_bind(back)
-    mg_defer(mg_vn, ["bstore", other, mg_at, b, mg_pin(x), mg_pin(v), [nstk, boff, xoff, voff], xint, vtag, slow, back])
+    if from < 0 {
+        mg_defer(mg_vn, ["bstore", other, mg_at, b, mg_pin(x), mg_pin(v), [nstk, boff, xoff, voff], xint, vtag, slow, back])
+    }
     mg_defer(mg_vn, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
     return false
 }
@@ -6970,8 +7045,10 @@ proc mg_store_bytes(d) {
     alloc o := d[6]
     alloc slow := d[9]
     alloc vk := v[0]
-    mg_tag_cmp(b, o[1], TAG_BYTES)
-    x_jcc(CC_NE, slow)
+    if d[10] >= 0 or mg_seq_of(b) != TAG_BYTES {
+        mg_tag_cmp(b, o[1], TAG_BYTES)
+        x_jcc(CC_NE, slow)
+    }
     if (d[8] >= 0 and d[8] != TAG_INT) or (vk == VK_INT and (v[1] < 0 or v[1] > 255)) {
         # nothing a byte list holds: the runtime says so
         x_jmp(slow)
@@ -7973,7 +8050,7 @@ proc mg_store_fast(disp) {
     alloc k := e[0]
     if tag == TAG_FLOAT {
         alloc x := mg_xreg_of(e)
-        if has_key(mg_facts, disp) == false {
+        if mg_holds_number(disp) == false {
             mg_store_slot(RBP, disp)
             mg_facts[disp] := [disp, tag, -1]
             alloc home := mg_home_of(disp, tag)
@@ -7999,7 +8076,7 @@ proc mg_store_fast(disp) {
         return false
     }
     alloc home := mg_home_of(disp, tag)
-    if has_key(mg_facts, disp) == false {
+    if mg_holds_number(disp) == false {
         mg_store_slot(RBP, disp)
         mg_unlearn(disp)
         mg_facts[disp] := [disp, tag, -1]
@@ -9175,6 +9252,7 @@ proc mg_body(name, lo, hi, label) {
         for key in dict_keys(targets) {
             mg_slow_jl[key] := x_new_label()
         }
+        mg_guess_seqs(lo, hi, depths, targets)
         mg_find_loops(lo, hi, targets, cover, depths)
         alloc ii := lo
         loop ii < hi {
@@ -10253,6 +10331,7 @@ proc mg_setup(parsed) {
         }
         i := i + 1
     }
+    sources.start(mg_code, mg_funcs, mg_info, main_end)
     # Globals bound on every path before the first call the top-level
     # code makes are set by the time any proc can run.
     pp_raw := false
