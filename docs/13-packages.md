@@ -137,6 +137,9 @@ upgrade keeps yours beside the new one as `NAME.before`, and `uninstall`
 leaves it. If the computer goes off in the middle of an upgrade, the next
 `omg-pkg install`, `upgrade` or `installed` finishes it.
 
+[A window](../tools/apps/software/README.md) does the same for whoever
+prefers one: `tools/apps/software`.
+
 A program that would come before another one with the same name in `PATH`
 is only installed with `--instead`. With `--prefix /opt`, `install`,
 `uninstall`, `upgrade` and `installed` work on `/opt/bin` and

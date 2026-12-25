@@ -1,0 +1,520 @@
+;;;omg
+
+# tools/apps/software/window.omg
+#
+# What is in the window: a list of pages, the programs of the page, and
+# beside them what there is to know and to do about the chosen one. What
+# is there to be installed comes from the lists that were fetched last
+# (tools/pkg/source.omg), and what is installed from what omg-pkg wrote
+# down (tools/pkg/programs.omg), so this window and omg-pkg always agree.
+
+import "std/str" as str
+import "../../ui/ui.omg" as ui
+import "../../ui/icons.omg" as icons
+import "../../ui/files.omg" as sizes
+import "../../lang/order.omg" as order
+import "../../lang/say.omg" as say
+import "../../lib/clock.omg" as clock
+import "../../lib/utf8.omg" as utf8
+import "../../desktop/shell/apps.omg" as apps
+import "../../pkg/names.omg" as names
+import "../../pkg/version.omg" as version
+import "../../pkg/source.omg" as source
+import "../../pkg/disk.omg" as disk
+import "../../pkg/home.omg" as home
+import "../../pkg/programs.omg" as programs
+import "../../draw/image.omg" as image
+import "../files/opener.omg" as opener
+import "work.omg" as work
+
+# say in these: 1
+alloc PAGES := [["All programs", "list"], ["Installed", "check"], ["Sources", "globe"]]
+alloc ALL := 0
+alloc MINE := 1
+alloc SOURCES := 2
+
+icons.ICONS["globe"] := [["ring", 8, 8, 6], ["line", [2, 8, 14, 8]], ["line", [8, 2, 5.4, 5, 5.4, 11, 8, 14, 10.6, 11, 10.6, 5, 8, 2]]]
+icons.ICONS["package"] := [["box", 2.2, 5.4, 11.6, 8.4, 1.0], ["line", [2.4, 5.6, 4.4, 2.4, 11.6, 2.4, 13.6, 5.6]], ["line", [8, 2.4, 8, 8.2]]]
+
+# The day in "2026-12-25T06:00:00Z", where the user is and as people write it.
+proc day(made) {
+    if length(made) != 20 or made[4] != "-" or made[10] != "T" { return made }
+    try {
+        alloc days := clock.days_of(int(made[:4]), int(made[5:7]), int(made[8:10]))
+        return say.date(clock.local((days * 1440 + int(made[11:13]) * 60 + int(made[14:16])) * 60000), "long")
+    } except { return made }
+}
+
+proc packages(n) { return say.many(n, "{n} package", "{n} packages", []) }
+
+# The picture of an installed program, or the one for all.
+proc picture_of(to, r) {
+    for f in dict_keys(r.files) {
+        if not str.starts_with(f, "share/icons/") or not str.ends_with(f, ".png") { continue }
+        try {
+            alloc im := image.decode(disk.bytes(f"{to.share}/{f[6:]}"))
+            if im != false { return ui.icon_of(im) }
+        } except { }
+    }
+    return "package"
+}
+
+proc buttons_in(w) {
+    alloc all := w.focusable ? [w] : []
+    for k in w.kids { all := [*all, *buttons_in(k)] }
+    return all
+}
+
+# `o` has `start`, which does the work: work.start, or for tests something
+# that answers at once.
+class Software {
+    proc init(win, o) {
+        self.win := win
+        self.start := o.start
+        self.to := programs.place("")
+        self.task := none              # the work that goes on
+        self.doing := ""               # the name of the package it is about
+        self.queue := []               # the keys of those to install after this
+        self.fetched := false
+        self.opened := []              # programs that somebody has opened here
+        self.problems := []
+        self.rows := []
+        self.chosen := ""              # "clock home"
+        self.sources := {}
+        self.page := ALL
+
+        self.pages := ui.set(ui.List("Pages", [{text: say.of(p[0]), icon: p[1]} for p in PAGES], proc(l) { return self.turn(l.at) }), {width: 160, row: 34})
+        self.search := ui.set(ui.Field("Search", "", proc(f) { return self.fill() }), {hint: "Search", icon: "search", grow: 1})
+        self.again := ui.set(ui.Button("", proc() { return self.fetch() }), {icon: "refresh", tip: "Look for new programs and versions"})
+        self.all := ui.set(ui.Button("Update all", proc() { return self.update_all() }), {})
+        self.list := ui.set(ui.List("Programs", [], proc(l) { return self.choose(l.at) }), {grow: 1, row: 34, icon_size: 20})
+        self.add := ui.set(ui.Button("Add a source…", proc() { return self.ask_source() }), {icon: "plus"})
+        self.note := ui.set(ui.Label(""), {kind: "small", wrap: true, role: "status"})
+        self.top := ui.Row([self.search, self.all, self.add, self.again])
+        self.middle := ui.set(ui.Column([self.top, self.list, self.note]), {grow: 1, gap: 8})
+        self.about := ui.set(ui.Column([]), {gap: 10, pad: 4})
+        self.beside := ui.set(ui.Scroll(self.about), {width: 310})
+
+        win.show(ui.set(ui.Row([self.pages, self.middle, self.beside]), {pad: 12, gap: 14}))
+        try {
+            for n in programs.recover(self.to) { append(self.problems, say.fill("{1}: an update that was cut off is finished now", [n])) }
+        } except e { append(self.problems, work.plain(e)) }
+        self.pages.set_at(ALL)
+        self.turn(ALL)
+        win.may_close := proc() { return self.may_close() }
+        win.shortcut("Ctrl+F", proc() { return win.set_focus(self.search) })
+        win.shortcut("F5", proc() { return self.fetch() })
+        win.set_focus(self.search)
+        if length(dict_keys(self.sources)) > 0 { self.fetch() }
+    }
+
+    # --- what there is ---
+
+    # Read the lists that are there, and what is installed.
+    proc read() {
+        self.known := []
+        self.lists := {}
+        try { self.sources := home.known_sources() } except e {
+            self.sources := {}
+            self.problems := [work.plain(e)]
+        }
+        alloc mine := {}
+        alloc all := {}
+        for r in programs.installed(self.to) {
+            mine[r.name] := r
+            all[r.name] := r
+        }
+        for s in dict_keys(self.sources) {
+            alloc l := source.known_list(self.sources[s])
+            self.lists[s] := l
+            if l == none { continue }
+            for n in dict_keys(l.packages) {
+                alloc good := [x for x in l.packages[n] if x.withdrawn == "" and length(x.programs) > 0]
+                if length(good) == 0 { continue }
+                alloc x := good[length(good) - 1]
+                alloc r := has_key(mine, n) and programs.source_of(mine[n], self.sources) == s ? mine[n] : none
+                if r != none { dict_delete(mine, n) }
+                append(self.known, {key: f"{n} {s}", name: n, title: x.title != "" ? x.title : n, about: x.description, source: s, x: x, mine: r, other: r == none and has_key(all, n) ? all[n] : none})
+            }
+        }
+        # installed, and in no source: from a directory, or its source is gone
+        for n in dict_keys(mine) {
+            append(self.known, {key: n + " ", name: n, title: mine[n].title != "" ? mine[n].title : n, about: mine[n].description, source: "", x: none, mine: mine[n], other: none})
+        }
+        self.known := ordered(self.known)
+        return true
+    }
+
+    proc is_newer(p) { return p.mine != none and p.x != none and version.compare(p.x.version, p.mine.version) > 0 }
+    proc newer() { return [p for p in self.known if self.is_newer(p)] }
+
+    # The rows of the page, as far as they fit what is searched for.
+    proc fill() {
+        if self.page == SOURCES {
+            self.rows := [{key: n, name: n} for n in dict_keys(self.sources)]
+            self.list.set_items([{text: r.name, icon: "globe", note: self.lists[r.name] == none ? say.of("never read") : packages(length(dict_keys(self.lists[r.name].packages)))} for r in self.rows])
+        } else {
+            alloc word := order.plain(str.trim(self.search.text()))
+            self.rows := []
+            for p in self.known {
+                if self.page == MINE and p.mine == none { continue }
+                if word != "" and not str.contains(order.plain(f"{p.title} {p.name} {p.about}"), word) { continue }
+                append(self.rows, p)
+            }
+            self.list.set_items([{text: p.title, icon: p.mine == none ? "package" : picture_of(self.to, p.mine), note: self.page == MINE ? (self.is_newer(p) ? say.of("update") : version.text(p.mine.version)) : p.about} for p in self.rows])
+        }
+        self.list.empty := self.nothing()
+        alloc at := -1
+        for i, r in self.rows { if r.key == self.chosen { at := i } }
+        self.list.set_at(at)
+        return self.tell()
+    }
+
+    # What to say when there are no rows.
+    proc nothing() {
+        if self.page == SOURCES { return say.of("No sources yet") }
+        if str.trim(self.search.text()) != "" { return say.of("Nothing found") }
+        if self.page == MINE { return say.of("Nothing is installed yet") }
+        if length(dict_keys(self.sources)) == 0 { return say.of("Add a source to get programs from") }
+        return self.task != none ? say.of("Looking…") : say.of("There are no programs in your sources")
+    }
+
+    proc turn(page) {
+        self.page := page
+        self.chosen := ""
+        self.search.show(page != SOURCES)
+        self.add.show(page == SOURCES)
+        return self.refresh()
+    }
+
+    proc refresh() {
+        self.read()
+        alloc n := length(self.newer())
+        self.all.show(self.page == MINE)
+        self.all.enable(n > 0)
+        self.add.enable(self.task == none)
+        self.pages.set_items([{text: say.of(p[0]), icon: p[1], note: i == MINE and n > 0 ? f"{n}" : ""} for i, p in PAGES])
+        self.pages.set_at(self.page)
+        return self.fill()
+    }
+
+    proc choose(at) {
+        self.chosen := at >= 0 and at < length(self.rows) ? self.rows[at].key : ""
+        return self.tell()
+    }
+
+    proc current() {
+        for r in self.rows { if r.key == self.chosen { return r } }
+        return none
+    }
+
+    # --- the right side ---
+
+    proc fact(name, text) {
+        if text != "" { self.about.add(ui.set(ui.Label(say.about(name, text)), {kind: "small", wrap: true})) }
+        return none
+    }
+
+    proc tell() {
+        # whoever pressed Install with the keyboard goes on at Stop
+        alloc k := self.win.focused
+        loop k != none and k.id != self.about.id { k := k.up }
+        self.about.clear()
+        self.note.set_text(length(self.problems) > 0 ? str.join(self.problems, "\n") : "")
+        self.note.show(length(self.problems) > 0)
+        alloc p := self.current()
+        if p == none {
+            if self.page == ALL and length(dict_keys(self.sources)) == 0 { self.first_steps() }
+        } elif self.page == SOURCES {
+            self.tell_source(p.name)
+        } else {
+            self.tell_program(p)
+        }
+        self.about.changed()
+        if k != none {
+            for b in buttons_in(self.about) {
+                if b.usable() {
+                    self.win.set_focus(b)
+                    break
+                }
+            }
+        }
+        return none
+    }
+
+    proc first_steps() {
+        self.about.add(ui.set(ui.Label("Where programs come from"), {kind: "heading", wrap: true}))
+        self.about.add(ui.paragraph("Programs come from sources. A source is run by somebody: a friend, a school, a project. They choose what is in it, and they vouch for it with a key."))
+        self.about.add(ui.paragraph("An installed program can do everything that you can do. So add only sources of people you trust."))
+        self.about.add(ui.Row([ui.set(ui.Button("Add a source…", proc() { return self.ask_source() }), {primary: true}), ui.Space()]))
+        return none
+    }
+
+    proc tell_program(p) {
+        self.about.add(ui.set(ui.Label(p.title), {kind: "title", wrap: true}))
+        if p.about != "" { self.about.add(ui.paragraph(p.about)) }
+        if self.doing == p.key or p.key in self.queue {
+            if self.doing != p.key {
+                self.about.add(ui.paragraph("Waits for its turn"))
+                self.about.add(ui.Row([ui.Button("Cancel", proc() {
+                    self.queue := [k for k in self.queue if k != p.key]
+                    return self.tell()
+                    }), ui.Space()]))
+            } else {
+                self.about.add(self.now)
+                self.about.add(ui.Progress(say.fill("Installing {1}", [p.title]), -1))
+                self.about.add(ui.Row([ui.Button("Stop", proc() { return self.stop() }), ui.Space()]))
+            }
+        } else {
+            alloc buttons := []
+            if p.mine != none and self.opens(p) != none { append(buttons, ui.set(ui.Button("Open", proc() { return self.open(p) }), {primary: not self.is_newer(p)})) }
+            if p.mine == none { append(buttons, ui.set(ui.Button("Install", proc() { return self.ask_install(p) }), {primary: true})) }
+            if self.is_newer(p) { append(buttons, ui.set(ui.Button("Update", proc() { return self.install(p, false) }), {primary: true})) }
+            if p.mine != none { append(buttons, ui.Button("Remove…", proc() { return self.ask_remove(p) })) }
+            self.about.add(ui.Flow(buttons))
+        }
+        alloc commands := p.mine != none ? p.mine.programs : p.x.programs
+        self.fact(say.of("Installed version"), p.mine == none ? "" : version.text(p.mine.version))
+        self.fact(p.mine == none ? say.of("Version") : say.of("Newest version"), p.x == none or p.mine != none and not self.is_newer(p) ? "" : version.text(p.x.version))
+        self.fact(length(commands) == 1 ? say.of("Command") : say.of("Commands"), say.joined(commands))
+        self.fact(say.of("Source"), p.source != "" ? p.source : (p.mine.source == "" ? p.mine.url : say.fill("{1}, which is not known any more", [p.mine.source])))
+        if p.x != none {
+            self.fact(say.of("License"), p.x.license)
+            self.fact(say.of("Website"), p.x.website)
+            self.fact(say.of("Needs"), say.joined([f"{n} {version.as_need(p.x.needs[n])}" for n in dict_keys(p.x.needs)]))
+            self.fact(say.of("Size"), say.fill("{1} to fetch", [sizes.size_text(p.x.size)]))
+        }
+        return none
+    }
+
+    proc tell_source(name) {
+        alloc s := self.sources[name]
+        alloc l := self.lists[name]
+        self.about.add(ui.set(ui.Label(name), {kind: "title", wrap: true}))
+        self.about.add(ui.Row([ui.set(ui.Button("Remove…", proc() { return self.ask_forget(name) }), {enabled: self.task == none}), ui.Space()]))
+        self.fact(say.of("Address"), s.url)
+        self.fact(say.of("As of"), l == none ? say.of("never read") : day(l.made))
+        self.fact(say.of("Key"), s.key)
+        return none
+    }
+
+    # --- work that takes time ---
+
+    # Begin it: `then(x)` is called with the last line, {done} or {failed}.
+    # `key`: that of the program it is about.
+    proc begin(words, key, line, then) {
+        self.doing := key
+        self.now := ui.set(ui.Label("starting"), {wrap: true, role: "status"})
+        proc tell(x) {
+            if has_key(x, "say") {
+                # only this: a button that somebody is pressing has to stay
+                self.now.set_text(x.say)
+                return none
+            }
+            if has_key(x, "problem") { append(self.problems, x.problem) }
+            line(x)
+            if has_key(x, "done") or has_key(x, "failed") {
+                self.task := none
+                self.doing := ""
+                then(x)
+                self.refresh()
+                self.next()
+            }
+            return none
+        }
+        self.again.enable(false)
+        try {
+            self.task := self.start(words, tell)
+        } except e {
+            # it may have been done already, and `task` is what tells that
+            tell({failed: work.plain(e)})
+        }
+        self.refresh()
+        self.look()
+        return true
+    }
+
+    # What the work has said since.
+    proc look() {
+        if self.task != none { self.task.poll() }
+        if self.task == none {
+            self.again.enable(true)
+            return none
+        }
+        return self.win.after(60, proc() { return self.look() })
+    }
+
+    proc next() {
+        if self.task != none or length(self.queue) == 0 { return none }
+        alloc key := self.queue[0]
+        self.queue := self.queue[1:]
+        for p in self.known {
+            if p.key == key and (p.mine == none or self.is_newer(p)) { return self.install(p, false) }
+        }
+        return self.next()
+    }
+
+    proc fetch() {
+        if length(dict_keys(self.sources)) == 0 or self.task != none { return none }
+        self.problems := []
+        return self.begin(["lists"], "", proc(x) { return none }, proc(x) {
+            self.fetched := true
+            if has_key(x, "failed") { append(self.problems, x.failed) }
+            return none
+        })
+    }
+
+    proc ask_install(p) {
+        if p.other == none { return self.install(p, false) }
+        alloc o := p.other
+        return ui.confirm(self.win, say.fill("Install {1} from {2} instead?", [p.title, p.source]), say.fill("{1} from {2} goes, because there can be only one that is called {3}.", [f"{o.title != "" ? o.title : o.name} {version.text(o.version)}", o.source != "" ? o.source : o.url, p.name]), "Install", true, proc() { return self.install(p, false) })
+    }
+
+    proc install(p, instead) {
+        if self.task != none {
+            append(self.queue, p.key)
+            return self.tell()
+        }
+        self.problems := []
+        alloc clash := []
+        return self.begin(["install", p.name, p.source, *(instead ? ["instead"] : [])], p.key, proc(x) {
+            if has_key(x, "clash") { clash := x.clash }
+            return none
+            }, proc(x) {
+                if has_key(x, "failed") {
+                    if x.failed != work.STOPPED { ui.message(self.win, say.fill("{1} could not be installed", [p.title]), say.raised(x.failed), "error") }
+                } elif length(clash) > 0 {
+                    ui.confirm(self.win, say.fill("Install {1} all the same?", [p.title]), say.sentence(say.joined(clash)) + " " + say.fill("After the installation you get what {1} brings instead.", [p.title]), "Install", true, proc() { return self.install(p, true) })
+                }
+                return none
+        })
+    }
+
+    proc update_all() {
+        self.queue := [p.key for p in self.newer() if p.key != self.doing]
+        self.next()
+        return self.tell()
+    }
+
+    proc stop() {
+        self.queue := []
+        if self.task != none { self.task.stop() }
+        return none
+    }
+
+    proc may_close() {
+        if self.task == none or self.doing == "" { return true }
+        ui.confirm(self.win, "Stop the installation?", say.fill("{1} is being installed. If you close the window now, it is not.", [str.split(self.doing, " ")[0]]), "Stop and close", true, proc() {
+            self.stop()
+            return self.win.shut_by_user()
+        })
+        return false
+    }
+
+    # --- what is quick ---
+
+    # How the desktop starts an installed program, or none if it is one
+    # for a terminal.
+    proc opens(p) {
+        for f in dict_keys(p.mine.files) {
+            if not str.starts_with(f, "share/applications/") { continue }
+            try {
+                alloc a := apps.parse(utf8.clean(string_bytes(read_file(f"{self.to.share}/{f[6:]}"))), p.name, say.locale())
+                if a != none and a.shown and not a.terminal and not a.gone { return apps.command(a, []) }
+            } except { }
+        }
+        return none
+    }
+
+    proc open(p) {
+        try {
+            append(self.opened, {title: p.title, process: opener.start(self.opens(p), "")})
+        } except e { return ui.message(self.win, say.fill("{1} could not be started", [p.title]), say.raised(work.plain(e)), "error") }
+        return length(self.opened) == 1 ? self.listen() : none
+    }
+
+    # How they end: one that fails at once would leave whoever opened it
+    # wondering.
+    proc listen() {
+        alloc on := []
+        for o in self.opened {
+            alloc code := process_wait(o.process, 0)
+            if code == none {
+                append(on, o)
+            } elif not (code in opener.ENDED) {
+                ui.message(self.win, say.fill("{1} has failed", [o.title]), say.fill("It ended with the code {1}. In a terminal it says more.", [code]), "error")
+            }
+        }
+        self.opened := on
+        return length(on) > 0 ? self.win.after(300, proc() { return self.listen() }) : none
+    }
+
+    proc ask_remove(p) {
+        return ui.confirm(self.win, say.fill("Remove {1}?", [p.title]), "The program goes. What you made with it stays.", "Remove", true, proc() {
+            self.problems := []
+            try {
+                for f in programs.uninstall(self.to, p.name) { append(self.problems, say.fill("{1} stays, because somebody changed it", [f])) }
+            } except e { ui.message(self.win, say.fill("{1} could not be removed", [p.title]), say.raised(work.plain(e)), "error") }
+            return self.refresh()
+        })
+    }
+
+    # --- sources ---
+
+    proc ask_source() {
+        alloc name := ui.set(ui.Field("Name", "", none), {hint: "what you want to call it", width: 340})
+        alloc url := ui.set(ui.Field("Address", "", none), {hint: "https://… or a folder", width: 340})
+        alloc key := ui.set(ui.Field("Key", "", none), {hint: "if its owner gave you one", width: 340})
+        proc go() {
+            alloc n := str.trim(name.text())
+            alloc u := str.trim(url.text())
+            alloc k := str.trim(key.text())
+            name.set_bad(not names.is_source(n) ? say.of("a word of small letters and digits") : (has_key(self.sources, n) ? say.of("there is one with this name") : ""))
+            url.set_bad(u == "" ? say.of("where is it?") : "")
+            key.set_bad(k == "" and str.starts_with(u, "http://") ? say.of("needed with http://") : "")
+            for f in [name, url, key] {
+                if f.bad != "" {
+                    self.win.set_focus(f)
+                    return false
+                }
+            }
+            self.look_at(n, u, k)
+            return true
+        }
+        ui.dialog(self.win, "Add a source", ui.form([name, url, key]), [["Cancel", none, ""], ["Continue", go, "primary"]], none)
+        self.win.set_focus(name)
+        return none
+    }
+
+    proc look_at(name, url, key) {
+        self.problems := []
+        alloc got := none
+        return self.begin(["look", name, url, key], "", proc(x) {
+            if has_key(x, "source") { got := x }
+            return none
+            }, proc(x) {
+                if has_key(x, "failed") {
+                    ui.message(self.win, "The source could not be read", say.raised(x.failed), "error")
+                    return none
+                }
+                alloc says := f"{got.source.url}\n{say.fill("{1}, as of {2}", [packages(got.packages), day(got.made)])}\n\n{say.of("Whoever runs it can give you any program under any name, and an installed program can do everything that you can do.")}"
+                if got.seen { says := says + f"\n\n{say.of("Its key is")}\n{got.source.key}\n{say.of("Compare it with one that its owner told you in another way. From now on only this one counts.")}" }
+                ui.confirm(self.win, say.fill("Do you trust {1}?", [name]), says, "Add it", false, proc() {
+                    try { home.remember(got.source) } except e { ui.message(self.win, "The source could not be added", say.raised(work.plain(e)), "error") }
+                    self.chosen := name
+                    return self.refresh()
+                })
+                return none
+        })
+    }
+
+    proc ask_forget(name) {
+        return ui.confirm(self.win, say.fill("Remove the source {1}?", [name]), "What you installed from it stays, and gets no updates any more.", "Remove", true, proc() {
+            try { home.forget(name) } except e { ui.message(self.win, "The source could not be removed", say.raised(work.plain(e)), "error") }
+            return self.refresh()
+        })
+    }
+}
+
+# By title, and by name where they are the same.
+proc ordered(list) { return order.sorted_by(list, proc(p) { return f"{p.title} {p.key}" }) }
