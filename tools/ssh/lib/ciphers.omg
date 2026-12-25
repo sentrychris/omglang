@@ -1,0 +1,205 @@
+;;;omg
+
+# tools/ssh/lib/ciphers.omg: how packets are hidden and vouched for
+#
+# A packet before this is its length (4 bytes), how many bytes of filling it
+# has (1), what it says, and the filling. Each cipher is an object for one
+# direction, with a key of its own:
+#
+#   seal(seq, packet)         what goes over the wire
+#   length(seq, b, at)        the length of the packet that begins at `at`; needs `first` bytes
+#   open(seq, b, at, n)       the packet without its length, or none when somebody changed it
+#
+# `seq` is the number of the packet, `block` what the length has to be a
+# multiple of, and `tag` how many bytes come after the packet. The ciphers
+# themselves are those of the browser's TLS.
+
+import "../../browser/aead.omg" as aead
+import "../../browser/sha.omg" as sha
+import "wire.omg" as wire
+
+# For the first packets, before both sides have a key.
+class Plain {
+    alloc block := 8
+    alloc apart := false            # is the length itself no part of what is rounded up?
+    alloc first := 4
+    alloc tag := 0
+    proc seal(seq, packet) { return packet }
+    proc length(seq, b, at) { return wire.number_at(b, at) }
+    proc open(seq, b, at, n) { return b[at + 4:at + 4 + n] }
+}
+
+# chacha20-poly1305@openssh.com: the second half of the key hides the length
+# alone, so that the length says nothing about the other half.
+class ChaCha {
+    alloc block := 8
+    alloc apart := true
+    alloc first := 4
+    alloc tag := 16
+    proc init(key, iv, mac_key) {
+        self.main := aead.new("chacha", key[:32]).kw
+        self.head := aead.new("chacha", key[32:64]).kw
+        self.zero := bytes_repeat(0, 64)
+    }
+    # The number of the packet, highest byte first, taken as two words with
+    # their lowest byte first.
+    proc _nonce(seq) {
+        return [0, 0, ((seq >> 24) & 0xFF) | ((seq >> 8) & 0xFF00) | ((seq << 8) & 0xFF0000) | ((seq & 0xFF) << 24)]
+    }
+    proc _tag(nonce, b, at, n) {
+        alloc once := bytes_repeat(0, 64)
+        aead.chacha_xor(self.main, nonce, 0, self.zero, 0, once, 0, 64)
+        return aead.poly1305(once, b, at, n)
+    }
+    proc seal(seq, packet) {
+        alloc nonce := self._nonce(seq)
+        alloc n := length(packet)
+        alloc out := bytes_repeat(0, n + 16)
+        aead.chacha_xor(self.head, nonce, 0, packet, 0, out, 0, 4)
+        aead.chacha_xor(self.main, nonce, 1, packet, 4, out, 4, n - 4)
+        bytes_copy(self._tag(nonce, out, 0, n), 0, out, n, 16)
+        return out
+    }
+    proc length(seq, b, at) {
+        alloc four := bytes_repeat(0, 4)
+        aead.chacha_xor(self.head, self._nonce(seq), 0, b, at, four, 0, 4)
+        return wire.number_at(four, 0)
+    }
+    proc open(seq, b, at, n) {
+        alloc nonce := self._nonce(seq)
+        if not wire.same(self._tag(nonce, b, at, n + 4), b[at + 4 + n:at + 20 + n]) { return none }
+        alloc out := bytes_repeat(0, n)
+        aead.chacha_xor(self.main, nonce, 1, b, at + 4, out, 0, n)
+        return out
+    }
+}
+
+# aes128-gcm@openssh.com and aes256-gcm@openssh.com (RFC 5647): the length can be
+# read by everybody, but not changed. The nonce counts by itself.
+class Gcm {
+    alloc block := 16
+    alloc apart := true
+    alloc first := 4
+    alloc tag := 16
+    proc init(key, iv, mac_key) {
+        self.c := aead.new("aes", key)
+        self.nonce := iv[:12]
+    }
+    proc _next() {
+        alloc i := 11
+        loop i >= 4 {
+            self.nonce[i] := (self.nonce[i] + 1) & 0xFF
+            if self.nonce[i] != 0 { return none }
+            i -= 1
+        }
+        return none
+    }
+    proc seal(seq, packet) {
+        alloc out := aead.seal(self.c, self.nonce, packet[:4], packet[4:])
+        self._next()
+        return packet[:4] + out
+    }
+    proc length(seq, b, at) { return wire.number_at(b, at) }
+    proc open(seq, b, at, n) {
+        alloc out := aead.open(self.c, self.nonce, b[at:at + 4], b[at + 4:at + 20 + n])
+        self._next()
+        return out == false ? none : out
+    }
+    # The same for the text of a key file, which has nothing in front.
+    proc unhide(b, tag) {
+        alloc out := length(tag) == 16 ? aead.open(self.c, self.nonce, to_bytes([]), b + tag) : false
+        return out == false ? none : out
+    }
+}
+
+# aes128-ctr and its brothers, together with a sum that has a key (HMAC). With
+# `late`, the way of newer servers, the sum is over the hidden bytes and the
+# length stays readable, else it is over the open ones and the length is hidden.
+class Counter {
+    alloc block := 16
+    proc init(key, iv, mac_key, alg, late) {
+        self.rk := aead.aes_keys(key)
+        self.n := [wire.number_at(iv, 0), wire.number_at(iv, 4), wire.number_at(iv, 8), wire.number_at(iv, 12)]
+        self.mac_key := mac_key
+        self.alg := alg
+        self.late := late
+        self.apart := late
+        self.first := late ? 4 : 16
+        self.tag := sha.size(alg)
+        self.begun := none          # the first block of a packet, already open
+    }
+    # `count` bytes of b from `at`, whole blocks, hidden or shown again.
+    proc _turn(b, at, count) {
+        alloc out := bytes_repeat(0, count)
+        alloc k := [0, 0, 0, 0]
+        alloc n := self.n
+        alloc i := 0
+        loop i < count {
+            aead.aes_block(self.rk, n[0], n[1], n[2], n[3], k)
+            alloc j := 3
+            loop j >= 0 {
+                n[j] := (n[j] + 1) & 0xFFFFFFFF
+                if n[j] != 0 { break }
+                j -= 1
+            }
+            for w in 0..4 {
+                alloc v := k[w]
+                alloc from := at + i + 4 * w
+                alloc to := i + 4 * w
+                out[to] := b[from] ^ (v >> 24)
+                out[to + 1] := b[from + 1] ^ ((v >> 16) & 0xFF)
+                out[to + 2] := b[from + 2] ^ ((v >> 8) & 0xFF)
+                out[to + 3] := b[from + 3] ^ (v & 0xFF)
+            }
+            i += 16
+        }
+        return out
+    }
+    proc _sum(seq, b) { return sha.hmac(self.alg, self.mac_key, wire.of_number(seq) + b) }
+    proc seal(seq, packet) {
+        if not self.late { return self._turn(packet, 0, length(packet)) + self._sum(seq, packet) }
+        alloc out := packet[:4] + self._turn(packet, 4, length(packet) - 4)
+        return out + self._sum(seq, out)
+    }
+    proc length(seq, b, at) {
+        if self.late { return wire.number_at(b, at) }
+        if self.begun == none { self.begun := self._turn(b, at, 16) }
+        return wire.number_at(self.begun, 0)
+    }
+    proc open(seq, b, at, n) {
+        alloc sum := b[at + 4 + n:at + 4 + n + self.tag]
+        if self.late {
+            if not wire.same(self._sum(seq, b[at:at + 4 + n]), sum) { return none }
+            return self._turn(b, at + 4, n)
+        }
+        alloc packet := self.begun + self._turn(b, at + 16, n - 12)
+        self.begun := none
+        return wire.same(self._sum(seq, packet), sum) ? packet[4:] : none
+    }
+}
+
+# What this program can, best first. ChaCha20 stands before AES because AES
+# looks things up in tables here, which takes a time that depends on the key.
+alloc CIPHERS := ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com", "aes256-ctr", "aes192-ctr", "aes128-ctr"]
+alloc SUMS := ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512"]
+
+# [bytes of the key, does it bring its own sum?]
+proc about(cipher) {
+    match cipher {
+        case "chacha20-poly1305@openssh.com" { return [64, true] }
+        case "aes256-gcm@openssh.com" { return [32, true] }
+        case "aes128-gcm@openssh.com" { return [16, true] }
+        case "aes256-ctr" { return [32, false] }
+        case "aes192-ctr" { return [24, false] }
+        case "aes128-ctr" { return [16, false] }
+    }
+    raise("no such cipher: " + cipher)
+}
+
+proc sum_size(sum) { return str_find(sum, "512") > 0 ? 64 : 32 }
+
+proc make(cipher, sum, key, iv, mac_key) {
+    if cipher[:6] == "chacha" { return ChaCha(key, iv, mac_key) }
+    if str_find(cipher, "gcm") > 0 { return Gcm(key, iv, mac_key) }
+    return Counter(key, iv, mac_key, sum_size(sum) == 64 ? "sha512" : "sha256", str_find(sum, "-etm") > 0)
+}

@@ -1,0 +1,334 @@
+;;;omg
+
+# tools/ssh/lib/channels.omg: many streams over one connection (RFC 4254)
+#
+# A channel carries bytes both ways for a shell, a command or a forwarded
+# connection. Each side says how much more it can take, so that a slow
+# channel does not hold up the others.
+#
+#     alloc c := channels.Channels(link, {opened: proc(kind, i, ch) { ... }})
+#     c.take(message)                       # each message from link.next()
+#     alloc ch := c.open("session", none, {data: proc(b, kind) { ... }, ...})
+#     ch.ask("exec", wire.Out().text("ls").bytes(), proc(ok) { ... })
+#     ch.send(bytes, 0)
+#
+# What a channel calls, all optional: `ready()` when the other side has agreed,
+# `refused(text)` when not, `data(bytes, kind)` with the kind 0 for output and
+# 1 for errors, `end()` when no more data comes, `asked(name, i)` for a request
+# (true, false, or none for one that is not known), `drained()` when all that
+# waited has been sent, and `gone()` at the end.
+# Whoever has used up data says so with ch.used(count).
+
+import "wire.omg" as wire
+
+alloc ROOM := 2 * 1024 * 1024       # what the other side may send before we have used it
+alloc LARGEST := 32768              # bytes in one message
+alloc FORBIDDEN := "not permitted"
+alloc UNKNOWN := "nothing like that here"
+alloc MOST := 1024                  # channels at the same time that the other side may open
+
+class Channels {
+    # `on.opened(kind, i, ch)` judges a channel that the other side opens: "" and
+    # it is open, a reason why not, or none when ch.settle(why) will say so later. `on.asked(name, i)` answers a request
+    # about the whole connection as for a channel; the answer may be bytes too.
+    proc init(link, on) {
+        self.link := link
+        self.on := {opened: none, asked: none, **on}
+        self.all := {}
+        self.next := 0
+        self.theirs := 0
+        self.answers := []          # who waits for answers to requests about the connection
+    }
+
+    proc _new(on) {
+        alloc id := self.next
+        self.next += 1
+        alloc ch := Channel(self, id, on)
+        self.all[id] := ch
+        return ch
+    }
+
+    proc open(kind, extra, on) {
+        alloc ch := self._new(on)
+        alloc o := wire.Out().byte(90).text(kind).number(ch.id).number(ROOM).number(LARGEST)
+        if extra != none { o.plain(extra) }
+        self.link.send(o.bytes())
+        return ch
+    }
+
+    # A request about the connection. `then(ok, i)` gets the answer.
+    proc ask(name, extra, then) {
+        alloc o := wire.Out().byte(80).text(name).truth(then != none)
+        if extra != none { o.plain(extra) }
+        if then != none { append(self.answers, then) }
+        self.link.send(o.bytes())
+        return none
+    }
+
+    proc count() { return length(self.all) }
+
+    # A message from the other side. Is it one about channels?
+    proc take(m) {
+        alloc what := m[0]
+        if what < 80 or what > 100 { return false }
+        alloc i := wire.In(m)
+        i.byte()
+        if what == 80 {
+            self._asked(i)
+        } elif what == 81 or what == 82 {
+            if length(self.answers) == 0 { raise("an answer came to a question that nobody asked") }
+            alloc then := list_pop(self.answers, 0)
+            then(what == 81, i)
+        } elif what == 90 {
+            self._opened(i)
+        } else {
+            alloc id := i.number()
+            if not has_key(self.all, id) { raise(f"message {what} is about a channel that is not open") }
+            self.all[id]._take(what, i)
+        }
+        return true
+    }
+
+    proc _asked(i) {
+        alloc name := i.words()
+        alloc wants := i.truth()
+        alloc a := self.on.asked == none ? none : self.on.asked(name, i)
+        if not wants { return none }
+        if a == none or a == false {
+            self.link.send(to_bytes([82]))
+        } else {
+            self.link.send(a == true ? to_bytes([81]) : to_bytes([81]) + a)
+        }
+        return none
+    }
+
+    proc _opened(i) {
+        alloc kind := i.words()
+        alloc id := i.number()
+        alloc room := i.number()
+        alloc largest := i.number()
+        alloc ch := self._new({})
+        ch.mine := false
+        ch.asks := [id, room, largest]
+        self.theirs += 1
+        alloc why := UNKNOWN
+        if self.theirs > MOST {
+            why := "too many channels"
+        } elif self.on.opened != none {
+            why := self.on.opened(kind, i, ch)
+        }
+        return why == none ? none : ch.settle(why)
+    }
+
+    # The connection is gone, and with it everything on it.
+    proc lost() {
+        for id in dict_keys(self.all) {
+            alloc ch := self.all[id]
+            dict_delete(self.all, id)
+            if ch.on.gone != none { ch.on.gone() }
+        }
+        return none
+    }
+}
+
+alloc NOTHING := {ready: none, refused: none, data: none, end: none, asked: none, drained: none, gone: none}
+
+class Channel {
+    proc init(all, id, on) {
+        self.all := all
+        self.id := id
+        self.on := {**NOTHING, **on}
+        self.mine := true           # opened from here?
+        self.asks := none           # what they said when they opened it
+        self.to := -1               # its number over there, -1 until they have agreed
+        self.room := 0              # what they can take
+        self.largest := 0
+        self.given := ROOM          # what they may still send
+        self.owed := 0              # used up here, and not told yet
+        self.waiting := []          # [bytes, how many of them are sent, kind]
+        self.size := 0              # bytes in there
+        self.answers := []
+        self.last := false          # nothing more comes from here
+        self.ended := false         # and they know
+        self.leaving := false       # close it when all has been sent
+        self.heard_end := false
+        self.shut := false          # we have sent CLOSE
+        self.early := []            # requests from before they agreed
+    }
+
+    proc call(on) {
+        self.on := {**self.on, **on}
+        return none
+    }
+
+    # The answer to the other side, which wants to open this channel: "" lets it.
+    # Reasons have numbers: 1 forbidden, 2 it did not work, 3 no such kind.
+    proc settle(why) {
+        alloc [id, room, largest] := self.asks
+        if why != "" or self.shut {
+            dict_delete(self.all.all, f"{self.id}")
+            self.all.theirs -= 1
+            self.all.link.send(wire.Out().byte(92).number(id).number(why == FORBIDDEN ? 1 : why == UNKNOWN ? 3 : 2).text(why).text("").bytes())
+            return none
+        }
+        self.all.link.send(wire.Out().byte(91).number(id).number(self.id).number(ROOM).number(LARGEST).bytes())
+        return self._begin(id, room, largest)
+    }
+
+    proc _begin(to, room, largest) {
+        self.to := to
+        self.room := room
+        self.largest := largest < LARGEST ? largest : LARGEST
+        if self.largest < 1 { raise("a channel that takes nothing") }
+        alloc early := self.early
+        self.early := []
+        for [name, extra, then] in early { self.ask(name, extra, then) }
+        if self.on.ready != none { self.on.ready() }
+        return self._pump()
+    }
+
+    # `kind` is 0 for data and 1 for errors.
+    proc send(bytes, kind) {
+        if self.last or self.shut { return none }
+        if length(bytes) > 0 {
+            append(self.waiting, [bytes, 0, kind])
+            self.size += length(bytes)
+        }
+        return self._pump()
+    }
+
+    # Should whoever has data for this channel hold it back?
+    proc full() { return self.to < 0 or self.size > 0 }
+
+    proc _pump() {
+        if self.to < 0 or self.shut { return none }
+        alloc had := self.size
+        loop length(self.waiting) > 0 and self.room > 0 {
+            alloc w := self.waiting[0]
+            alloc n := length(w[0]) - w[1]
+            if n > self.largest { n := self.largest }
+            if n > self.room { n := self.room }
+            alloc piece := w[1] == 0 and n == length(w[0]) ? w[0] : w[0][w[1]:w[1] + n]
+            alloc o := wire.Out().byte(w[2] == 0 ? 94 : 95).number(self.to)
+            if w[2] != 0 { o.number(w[2]) }
+            self.all.link.send(o.text(piece).bytes())
+            self.room -= n
+            self.size -= n
+            w[1] += n
+            if w[1] == length(w[0]) { list_pop(self.waiting, 0) }
+        }
+        if self.size == 0 {
+            if self.last and not self.ended {
+                self.ended := true
+                self.all.link.send(wire.Out().byte(96).number(self.to).bytes())
+            }
+            if had > 0 and self.on.drained != none { self.on.drained() }
+            if self.leaving { self.close() }
+        }
+        return none
+    }
+
+    # Nothing more will be sent; what waits still goes.
+    proc finish() {
+        self.last := true
+        return self._pump()
+    }
+
+    # The same, and then the end in both directions.
+    proc leave() {
+        self.leaving := true
+        return self.finish()
+    }
+
+    # The end in both directions. What waits is dropped.
+    proc close() {
+        if self.shut { return none }
+        self.shut := true
+        if self.to >= 0 { self.all.link.send(wire.Out().byte(97).number(self.to).bytes()) }
+        return none
+    }
+
+    # `count` bytes that came are used up: they may send as many more.
+    proc used(count) {
+        self.owed += count
+        if self.owed > ROOM // 4 and self.to >= 0 and not self.shut and not self.heard_end {
+            self.all.link.send(wire.Out().byte(93).number(self.to).number(self.owed).bytes())
+            self.given += self.owed
+            self.owed := 0
+        }
+        return none
+    }
+
+    # A request about this channel. `then(ok)` gets the answer, none wants none.
+    proc ask(name, extra, then) {
+        if self.shut { return none }
+        if self.to < 0 {
+            append(self.early, [name, extra, then])
+            return none
+        }
+        if then != none { append(self.answers, then) }
+        alloc o := wire.Out().byte(98).number(self.to).text(name).truth(then != none)
+        if extra != none { o.plain(extra) }
+        self.all.link.send(o.bytes())
+        return none
+    }
+
+    proc _take(what, i) {
+        if what == 91 or what == 92 {
+            if self.to >= 0 or not self.mine { raise("a channel was opened twice") }
+            if what == 91 {
+                alloc to := i.number()
+                alloc room := i.number()
+                self._begin(to, room, i.number())
+                if self.shut { self.all.link.send(wire.Out().byte(97).number(to).bytes()) }
+                return none
+            }
+            i.number()
+            dict_delete(self.all.all, f"{self.id}")
+            alloc why := wire.harmless(i.words())
+            if self.on.refused != none { self.on.refused(why) }
+            return none
+        }
+        if self.to < 0 { raise("a channel speaks before it is open") }
+        if what == 93 {
+            self.room += i.number()
+            if self.room > 0xFFFFFFFF { raise("a channel has too much room") }
+            return self._pump()
+        }
+        if what == 94 or what == 95 {
+            alloc kind := what == 94 ? 0 : i.number()
+            alloc b := i.text()
+            if self.heard_end { raise("data came after its end") }
+            self.given -= length(b)
+            if self.given < 0 { raise("a channel sends more than it may") }
+            if self.shut or self.on.data == none { return self.used(length(b)) }
+            return self.on.data(b, kind)
+        }
+        if what == 96 {
+            if not self.heard_end {
+                self.heard_end := true
+                if self.on.end != none { self.on.end() }
+            }
+            return none
+        }
+        if what == 97 {
+            # Both have to say it. Then the number is free again.
+            self.close()
+            dict_delete(self.all.all, f"{self.id}")
+            if not self.mine { self.all.theirs -= 1 }
+            if self.on.gone != none { self.on.gone() }
+            return none
+        }
+        if what == 98 {
+            alloc name := i.words()
+            alloc wants := i.truth()
+            alloc a := self.on.asked == none ? none : self.on.asked(name, i)
+            if wants and not self.shut { self.all.link.send(wire.Out().byte(a == true ? 99 : 100).number(self.to).bytes()) }
+            return none
+        }
+        if length(self.answers) == 0 { raise("an answer came to a question that nobody asked") }
+        alloc then := list_pop(self.answers, 0)
+        then(what == 99)
+        return none
+    }
+}
