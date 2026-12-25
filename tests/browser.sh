@@ -52,11 +52,11 @@ else
     fail "the checker builds"
 fi
 
-# 106 vectors: SHA-2, HMAC, HKDF, both ciphers (and that a changed
+# 116 vectors: SHA-1, SHA-2, HMAC, HKDF, both ciphers (and that a changed
 # byte is noticed), X25519 with the two examples of RFC 7748, key
 # agreement and ECDSA on P-256, P-384 and P-521, RSA signatures old and PSS.
 assert_eq "hashes, ciphers and public-key sums give the reference answers" \
-    "hash: 30
+    "hash: 40
 hmac: 15
 hkdf: 9
 aead: 24
@@ -186,6 +186,11 @@ assert_eq "a name is the same in every kind of text that certificates use" "wron
     "$(br names tests/browser/names.txt | tail -n 1)"
 assert_eq "170 chains that are hard to judge (tests/browser/hard)" \
     "$(tr -d '\r' < tests/browser/want/hard.txt)" "$(br hard tests/browser/hard/chains.txt)"
+
+# Lists of revoked certificates and answers about them, on one day in
+# January 2027.
+assert_eq "91 cases of revoked certificates, and of lists and answers that are worth nothing" \
+    "$(tr -d '\r' < tests/browser/want/revoked.txt)" "$(br revoked tests/browser/revoked.txt)"
 
 assert_eq "addresses are taken apart and links resolved" \
     "$(tr -d '\r' < tests/browser/want/urls.txt)" "$(br url tests/browser/urls.txt)"
@@ -390,24 +395,34 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
         -keyout "$BR_W/p521.key" -out "$BR_W/p521.pem" -days 2 -subj "/CN=localhost" \
         -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
 
-    # `br_tls NAME WANT CERT s_server-options...`: start the server,
-    # fetch a page from it, and compare the two lines that say how.
-    br_tls() {
-        local name="$1" want="$2" cert="$3"
-        shift 3
+    # `br_against CERT COMMAND s_server-options...`: start the server, run
+    # the command until it is there, and leave what it printed in BR_GOT.
+    br_against() {
+        local cert="$1" command="$2"
+        shift 2
         openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/$cert.pem" -key "$BR_W/$cert.key" \
             -www -quiet "$@" >/dev/null 2>&1 &
         local pid=$!
-        local tries=0 got=""
+        local tries=0
         while [ $tries -lt 25 ]; do
-            got=$(br fetch "https://127.0.0.1:$BR_TLS_PORT/" "$BR_W/$cert.pem" | head -n 2)
-            case "$got" in *"could not connect"*) sleep 0.2 ;; *) break ;; esac
+            BR_GOT=$($command)
+            case "$BR_GOT" in *"could not connect"*) sleep 0.2 ;; *) break ;; esac
             tries=$((tries + 1))
         done
         kill $pid 2>/dev/null
         wait $pid 2>/dev/null
-        assert_eq "$name" "$want" "$got"
         BR_TLS_PORT=$((BR_TLS_PORT + 1))
+    }
+
+    # `br_tls NAME WANT CERT s_server-options...`: fetch a page, and
+    # compare the two lines that say how.
+    br_fetch() { br fetch "https://127.0.0.1:$BR_TLS_PORT/" "$BR_W/$br_cert.pem" | head -n 2; }
+    br_tls() {
+        local name="$1" want="$2"
+        br_cert="$3"
+        shift 3
+        br_against "$br_cert" br_fetch "$@"
+        assert_eq "$name" "$want" "$BR_GOT"
     }
     br_ok() { printf '200 text/html https://127.0.0.1:%s/\n%s' "$BR_TLS_PORT" "$1"; }
 
@@ -446,6 +461,96 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
         "$(br fetch "https://127.0.0.1:$BR_TLS_PORT/")"
     kill $br_pid 2>/dev/null
     wait $br_pid 2>/dev/null
+
+    # --- revoked certificates
+    # An authority made on the spot, with an issuer under it. LibreSSL's
+    # s_server has no answers to send along.
+    if openssl s_server -help 2>&1 | grep -q -- -status_file; then
+        mkdir -p "$BR_W/lists"
+        "$BR_W/server" $BR_PORT "$BR_W/lists" >/dev/null 2>&1 &
+        br_pid=$!
+        source tests/browser/authority.sh
+        br_how() { br how "$BR_W/top.pem" "$BR_AT/cookie" "https://127.0.0.1:$BR_TLS_PORT/" "https://127.0.0.1:$BR_TLS_PORT/" "$BR_AT/asked" | tail -n 3; }
+        # `br_revoked NAME WANT CERT s_server-options...`: fetch a page
+        # twice, then ask which lists the browser wanted, and with what
+        # cookies. A cookie for the server of the lists is there.
+        br_revoked() {
+            local name="$1" want="$2" cert="$3"
+            shift 3
+            br_against "$cert" br_how -cert_chain "$BR_W/issuer.pem" "$@"
+            assert_eq "$name" "$want" "$BR_GOT"
+        }
+        br_no="failed: the secure connection to 127.0.0.1 failed: its certificate"
+        br_day=$(LC_ALL=C date -u "+%-d %B %Y")
+        for br_v in 3 2; do
+            br_revoked "TLS 1.$br_v: a revoked certificate is refused by the answer that its own server sends" \
+                "$br_no (gone) was revoked by OMG Issuer on $br_day
+$br_no (gone) was revoked by OMG Issuer on $br_day
+200 " gone -tls1_$br_v -status_file "$BR_W/gone.answer"
+            br_revoked "TLS 1.$br_v: a good answer saves asking for the list" \
+                "200 fine: good by the answer the server sent; OMG Issuer: not on the list of 0
+200 fine: good by the answer the server sent; OMG Issuer: not on the list of 0
+200 top.crl []" fine -tls1_$br_v -status_file "$BR_W/fine.answer"
+        done
+        br_revoked "a revoked certificate is refused by its authority's list, fetched once, without cookies" \
+            "$br_no (gone) was revoked by OMG Issuer on $br_day
+$br_no (gone) was revoked by OMG Issuer on $br_day
+200 issuer.crl []" gone
+        br_revoked "a certificate that is not on the list is good" \
+            "200 fine: not on the list of 2; OMG Issuer: not on the list of 0
+200 fine: not on the list of 2; OMG Issuer: not on the list of 0
+200 issuer.crl [] top.crl []" fine
+        br_revoked "an answer about another certificate is worth nothing" \
+            "$br_no (gone) was revoked by OMG Issuer on $br_day
+$br_no (gone) was revoked by OMG Issuer on $br_day
+200 issuer.crl []" gone -status_file "$BR_W/fine.answer"
+        br_revoked "a certificate that promises an answer is refused without one" \
+            "$br_no promises proof that it was not revoked, and the server sent none
+$br_no promises proof that it was not revoked, and the server sent none
+200 " must
+        br_revoked "... and good with one" \
+            "200 must: good by the answer the server sent; OMG Issuer: not on the list of 0
+200 must: good by the answer the server sent; OMG Issuer: not on the list of 0
+200 top.crl []" must -status_file "$BR_W/must.answer"
+        br_revoked "an authority may have moved its list" \
+            "$br_no (moved) was revoked by OMG Issuer on $br_day
+$br_no (moved) was revoked by OMG Issuer on $br_day
+200 new-place.crl []" moved
+        # nothing to connect to, no such list, one that never ends, headers
+        # that never end, one that stops after its first byte: the page
+        # comes all the same
+        for br_c in dead missing endless headers; do
+            br_revoked "a list that cannot be had does not keep a page away ($br_c)" \
+                "200 $br_c: not known; OMG Issuer: not on the list of 0
+200 $br_c: not known; OMG Issuer: not on the list of 0
+200 $([ $br_c = missing ] && echo "missing.crl [] ")top.crl []" $br_c
+        done
+        br_start=$(date +%s)
+        br_revoked "... and not for long either (slow)" \
+            "200 slow: not known; OMG Issuer: not on the list of 0
+200 slow: not known; OMG Issuer: not on the list of 0
+200 top.crl []" slow
+        br_took=$(($(date +%s) - br_start))
+        if [ $br_took -ge 2 ] && [ $br_took -le 15 ]; then
+            pass "... for two seconds and a half, once"
+        else
+            fail "... for two seconds and a half, once" "it took $br_took seconds"
+        fi
+        br_list top 01
+        br_revoked "an issuer that was revoked takes its certificates with it" \
+            "$br_no (OMG Issuer) was revoked by OMG Top on $br_day
+$br_no (OMG Issuer) was revoked by OMG Top on $br_day
+200 issuer.crl [] top.crl []" fine
+        br_revoked "... also when the list about the certificate itself is slow" \
+            "$br_no (OMG Issuer) was revoked by OMG Top on $br_day
+$br_no (OMG Issuer) was revoked by OMG Top on $br_day
+200 top.crl []" slow
+        curl -s -m 5 "$BR_AT/quit" >/dev/null 2>&1
+        kill $br_pid 2>/dev/null
+        wait $br_pid 2>/dev/null
+    else
+        echo "  (this openssl cannot send answers about certificates: revoked ones not tested over a line)"
+    fi
 else
     echo "  (no openssl here, or Windows: the handshakes are not tested)"
 fi

@@ -21,12 +21,16 @@ import "url.omg" as url
 import "../lib/inflate.omg" as zip
 import "io.omg" as io
 import "tls.omg" as tls
+import "revoked.omg" as revoked
 
 alloc AGENT := "Mozilla/5.0 (X11; Linux x86_64) OMGBrowser/0.1"
 alloc pool := {}               # "https://host:port" -> connections waiting to be used again
 alloc jar := []                # cookies: [domain, host only, path, name, value, secure]
 alloc proxy := false           # [host, port] of an HTTP proxy to go through
 alloc TIMEOUT := 30000
+alloc MOST_BODY := 0x1000_0000 # the longest body that is read
+alloc MOST_LINES := 2000       # of the headers of one answer
+alloc MOVED := [301, 302, 303, 307, 308]
 
 proc set_proxy(host, port) {
     proxy := [host, port]
@@ -140,14 +144,27 @@ proc conn_fill(c) {
     if c.tls != false {
         data := tls.read(c.tls)
     } else {
+        alloc wait := TIMEOUT
+        if c.deadline != 0 {
+            wait := c.deadline - time_ms()
+            if wait <= 0 {
+                return false
+            }
+        }
         try {
-            data := io.read(c.h, 65536, TIMEOUT)
+            data := io.read(c.h, 65536, wait)
         } except e {
             data := false
         }
     }
     if data == false or length(data) == 0 {
         return false
+    }
+    if c.deadline != 0 {
+        c.left -= length(data)
+        if c.left < 0 {
+            return false
+        }
     }
     alloc rest := length(c.buf) - c.pos
     if rest == 0 {
@@ -228,31 +245,40 @@ proc read_n(c, n) {
     return out
 }
 
+# Bytes that arrive in pieces, however small: {b, n}, where the first n
+# bytes of b count.
+proc add_piece(all, piece) {
+    alloc need := all.n + length(piece)
+    if need > length(all.b) {
+        alloc bigger := bytes_repeat(0, need * 2)
+        bytes_copy(all.b, 0, bigger, 0, all.n)
+        all.b := bigger
+    }
+    bytes_copy(piece, 0, all.b, all.n, length(piece))
+    all.n := need
+    return true
+}
+
 proc read_rest(c) {
-    alloc chunks := []
-    alloc total := 0
+    alloc all := {b: to_bytes([]), n: 0}
     loop true {
         alloc have := length(c.buf) - c.pos
         if have > 0 {
-            append(chunks, c.buf[c.pos:])
-            total += have
+            add_piece(all, c.buf[c.pos:])
             c.pos := length(c.buf)
         }
-        if total > 0x1000_0000 or conn_fill(c) == false {
+        if all.n > MOST_BODY or conn_fill(c) == false {
             break
         }
     }
-    alloc out := bytes_repeat(0, total)
-    alloc at := 0
-    for ch in chunks {
-        bytes_copy(ch, 0, out, at, length(ch))
-        at += length(ch)
-    }
-    return out
+    return all.b[:all.n]
 }
 
-# Open a connection to the site of p. Returns it, or {err: why}.
-proc open_once(p) {
+# Open a connection to the site of p. Returns it, or {err: why}. `lists`
+# is asked for lists of revoked certificates that are not here yet (see
+# revoked.omg), or none. The server has `ms` milliseconds to take the
+# connection.
+proc open_once(p, lists, ms) {
     alloc port := p.port
     if port == 0 {
         port := url.default_port(p.scheme)
@@ -265,10 +291,10 @@ proc open_once(p) {
     alloc via := false
     try {
         if proxy != false {
-            h := tcp_connect(proxy[0], proxy[1])
+            h := tcp_connect(proxy[0], proxy[1], ms)
             via := true
         } else {
-            h := tcp_connect(host, port)
+            h := tcp_connect(host, port, ms)
         }
     } except e {
         if not via and proxy != false {
@@ -276,7 +302,7 @@ proc open_once(p) {
         }
         return {err: f"could not connect to {host}"}
     }
-    alloc c := {h: h, tls: false, buf: to_bytes([]), pos: 0, proxied: false, err: ""}
+    alloc c := {h: h, tls: false, buf: to_bytes([]), pos: 0, proxied: false, err: "", deadline: 0, left: 0, slow: false}
     if proxy != false {
         if p.scheme == "http" {
             c.proxied := true
@@ -306,23 +332,90 @@ proc open_once(p) {
             return {err: f"the secure connection to {host} failed: {tls.error()}"}
         }
         c.tls := t
+        alloc start := time_ms()
+        alloc bad := revoked.look_up(t.ders, t.host, t.chain, t.proof, start // 1000, lists)
+        if io.is_stopped() {
+            # nothing goes to a server that was not looked up to the end
+            conn_close(c)
+            return {err: "stopped"}
+        }
+        if bad != "" {
+            conn_close(c)
+            return {err: f"the secure connection to {host} failed: {bad}"}
+        }
+        c.slow := time_ms() - start > 1000
     }
     return c
+}
+
+# A list of revoked certificates from its address: bytes, false when
+# there is none to be had in `ms` milliseconds, or none when the user
+# stopped it. Nothing goes along that says who asks: no cookies, no page
+# it is for. It comes over plain HTTP because it is signed itself, and
+# because a list fetched over HTTPS would need a list first.
+proc fetch_list(address, ms, most) {
+    alloc deadline := time_ms() + ms
+    alloc hops := 0
+    loop hops < 4 {
+        hops += 1
+        alloc p := url.parse(address)
+        if io.is_stopped() {
+            return none
+        }
+        if p == false or p.scheme != "http" {
+            return false
+        }
+        alloc left := deadline - time_ms()
+        if left <= 0 {
+            return false
+        }
+        alloc c := open_once(p, none, left)
+        if c.err != "" {
+            return false
+        }
+        c.deadline := deadline
+        c.left := most
+        alloc r := false
+        if conn_write(c, string_bytes(f"GET {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n")) {
+            r := read_answer(c, "GET")
+        }
+        conn_close(c)
+        if io.is_stopped() {
+            return none
+        }
+        if r == false {
+            return false
+        }
+        if r.status == 200 {
+            return r.body
+        }
+        if not (r.status in MOVED) or not has_key(r.headers, "location") {
+            return false
+        }
+        address := url.resolve(address, r.headers["location"])
+    }
+    return false
 }
 
 # A fresh connection for address parts p. A server that hangs up
 # before saying anything gets a second try: on a busy site one of
 # many machines may be down.
+#
+# So does one that had to wait for lists of revoked certificates: some
+# servers hang up when nothing is asked for a few seconds. The second time
+# only the lists that are here are looked at.
 proc open(p) {
-    alloc c := open_once(p)
+    alloc c := open_once(p, fetch_list, TIMEOUT)
     if c.err != "" and u.contains(c.err, "closed the connection during the handshake") and io.is_stopped() == false {
-        c := open_once(p)
+        c := open_once(p, fetch_list, TIMEOUT)
+    }
+    if c.err == "" and c.slow {
+        conn_close(c)
+        c := open_once(p, none, TIMEOUT)
     }
     return c
 }
 
-# Send a request on c and read the answer: {status, headers, cookies,
-# body, keep} or false if the connection failed.
 # Headers a script asked to be sent with the next requests, each
 # [name, value]; fetch() and XMLHttpRequest set them and take them
 # off again.
@@ -333,16 +426,26 @@ proc set_extra(list) {
     return true
 }
 
-proc exchange(c, p, method, body, ctype, referer) {
+# What to ask for on connection c to get p.
+proc target_of(c, p) {
     alloc target := p.path + p.query
     if c.proxied {
         target := url.origin(p) + target
     }
-    target := url.escape(target, false)
-    alloc host := p.host
+    return url.escape(target, false)
+}
+
+proc host_of(p) {
     if p.port != 0 {
-        host += f":{p.port}"
+        return p.host + f":{p.port}"
     }
+    return p.host
+}
+
+# Send a request on c and read the answer (see read_answer).
+proc exchange(c, p, method, body, ctype, referer) {
+    alloc target := target_of(c, p)
+    alloc host := host_of(p)
     alloc accept := "text/html,application/xhtml+xml,image/png,image/jpeg,image/gif,*/*;q=0.8"
     alloc more := []
     for h in extra {
@@ -381,10 +484,17 @@ proc exchange(c, p, method, body, ctype, referer) {
     if conn_write(c, out) == false {
         return false
     }
+    return read_answer(c, method)
+}
+
+# Read what comes back for a request: {status, headers, cookies, body,
+# keep}, or false if the connection failed.
+proc read_answer(c, method) {
     alloc status := 0
     alloc headers := {}
     alloc cookies := []
     alloc version := ""
+    alloc lines := 0
     loop true {
         alloc line := read_line(c)
         if line == false {
@@ -399,7 +509,8 @@ proc exchange(c, p, method, body, ctype, referer) {
         headers := {}
         loop true {
             alloc hl := read_line(c)
-            if hl == false {
+            lines += 1
+            if hl == false or lines > MOST_LINES {
                 return false
             }
             if hl == "" {
@@ -433,8 +544,7 @@ proc exchange(c, p, method, body, ctype, referer) {
     if method == "HEAD" or status == 204 or status == 304 {
         data := to_bytes([])
     } elif has_key(headers, "transfer-encoding") and u.contains(u.lower(headers["transfer-encoding"]), "chunked") {
-        alloc chunks := []
-        alloc total := 0
+        alloc all := {b: to_bytes([]), n: 0}
         loop true {
             alloc sl := read_line(c)
             if sl == false {
@@ -451,7 +561,7 @@ proc exchange(c, p, method, body, ctype, referer) {
                     return false
                 }
                 size := size * 16 + hv
-                if size > 0x1000_0000 {
+                if all.n + size > MOST_BODY or (c.deadline != 0 and size > c.left + length(c.buf)) {
                     return false
                 }
             }
@@ -468,19 +578,13 @@ proc exchange(c, p, method, body, ctype, referer) {
             if chunk == false {
                 return false
             }
-            append(chunks, chunk)
-            total += size
+            add_piece(all, chunk)
             read_line(c)
         }
-        data := bytes_repeat(0, total)
-        alloc at := 0
-        for ch in chunks {
-            bytes_copy(ch, 0, data, at, length(ch))
-            at += length(ch)
-        }
+        data := all.b[:all.n]
     } elif has_key(headers, "content-length") {
         alloc len := u.to_int(headers["content-length"], -1)
-        if len < 0 or len > 0x1000_0000 {
+        if len < 0 or len > MOST_BODY or (c.deadline != 0 and len > c.left + length(c.buf)) {
             return false
         }
         data := read_n(c, len)
@@ -501,8 +605,8 @@ proc failure(address, why) {
 # --- other kinds of address ---------------------------------------------------------------
 
 alloc TYPES := {html: "text/html", htm: "text/html", css: "text/css", png: "image/png", jpg: "image/jpeg",
-                jpeg: "image/jpeg", gif: "image/gif", txt: "text/plain", md: "text/plain", omg: "text/plain",
-                svg: "image/svg+xml", json: "application/json", js: "text/javascript", xml: "text/xml"}
+    jpeg: "image/jpeg", gif: "image/gif", txt: "text/plain", md: "text/plain", omg: "text/plain",
+    svg: "image/svg+xml", json: "application/json", js: "text/javascript", xml: "text/xml"}
 
 proc html_escape(s) {
     return u.replace(u.replace(u.replace(s, "&", "&amp;"), "<", "&lt;"), "\"", "&quot;")
@@ -684,7 +788,7 @@ proc fetch(address, method, body, ctype, referer) {
             set_cookie(p, line)
         }
         alloc status := r.status
-        if (status == 301 or status == 302 or status == 303 or status == 307 or status == 308) and has_key(r.headers, "location") {
+        if status in MOVED and has_key(r.headers, "location") {
             alloc next := url.resolve(address, r.headers["location"])
             if next == "" {
                 return failure(address, "the site sent the browser to an address that makes no sense")

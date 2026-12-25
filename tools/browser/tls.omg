@@ -13,8 +13,12 @@
 # The key is agreed on with X25519, P-256, P-384 or P-521; the records are
 # sealed with ChaCha20-Poly1305 or AES-GCM; the server's certificate
 # must lead to an authority on Mozilla's list (x509.omg) and be good
-# for the name asked for. Older versions of TLS, RSA key exchange and
-# the CBC ciphers are refused: no server that is kept up needs them.
+# for the name asked for. When the server sends along what the authority
+# says about that certificate today, a revoked one is refused; looking it
+# up on the authority's lists is left to the caller (revoked.look_up with
+# t.ders, t.chain and t.proof), because it takes other connections. Older
+# versions of TLS, RSA key exchange and the CBC ciphers are refused: no
+# server that is kept up needs them.
 #
 # Inside, a failure is raised as an error whose text starts "tls: "
 # and connect(), read() and write() turn it into false and error().
@@ -25,6 +29,7 @@ import "sha.omg" as sha
 import "aead.omg" as aead
 import "pk.omg" as pk
 import "x509.omg" as x509
+import "revoked.omg" as revoked
 
 alloc last_error := ""
 alloc last_info := ""
@@ -439,6 +444,8 @@ proc send_hello(t, group, cookie) {
     if x509.ipv4(t.host) == false {
         ext += extension(0, vec16(to_bytes([0]) + vec16(string_bytes(t.host))))
     }
+    # please send what your authority says about your certificate (OCSP)
+    ext += extension(5, to_bytes([1, 0, 0, 0, 0]))
     ext += extension(10, vec16(u16(29) + u16(23) + u16(24) + u16(25)))
     ext += extension(11, to_bytes([1, 0]))
     ext += extension(13, vec16(u16(0x0403) + u16(0x0503) + u16(0x0603) + u16(0x0804) + u16(0x0805) + u16(0x0806) + u16(0x0401) + u16(0x0501) + u16(0x0601)))
@@ -514,13 +521,32 @@ proc finished13(t, secret) {
     return sha.hmac(t.hash, fk, transcript_hash(t))
 }
 
-# Check the server's certificates and its signature over the
-# handshake so far (`signed` is what it signed).
-proc check_server(t, ders, scheme_id, signed, sig) {
-    alloc r := x509.check(ders, t.host, time_ms() // 1000)
+# The authority's answer in the message or extension that brings it, or
+# false when it is one of an unknown kind.
+proc status_of(data) {
+    alloc c := cursor(data)
+    if r8(c) != 1 {
+        return false
+    }
+    return take(c, r24(c))
+}
+
+# Check the server's certificates, what their authority says about the
+# first (`status`, false when the server sent nothing), and the server's
+# signature over the handshake so far (`signed` is what it signed).
+proc check_server(t, ders, status, scheme_id, signed, sig) {
+    alloc now := time_ms() // 1000
+    alloc r := x509.check(ders, t.host, now)
     if r[0] != "" {
         raise("tls: " + r[0])
     }
+    t.ders := ders
+    t.chain := r[2]
+    alloc said := revoked.stapled(t.chain, status, now)
+    if said[0] != "" {
+        raise("tls: " + said[0])
+    }
+    t.proof := said[1]
     alloc how := scheme(scheme_id)
     if how == false or (t.version == 13 and how[0] == "rsa") {
         raise("tls: the server signed in a way this browser does not accept")
@@ -565,14 +591,22 @@ proc handshake13(t, sh) {
     take(cc, r8(cc))
     alloc lc := cursor(take(cc, r24(cc)))
     alloc ders := []
+    alloc status := false
     loop lc.p < lc.end {
         append(ders, take(lc, r24(lc)))
-        take(lc, r16(lc))
+        alloc ec := cursor(take(lc, r16(lc)))
+        loop ec.p < ec.end {
+            alloc id := r16(ec)
+            alloc data := take(ec, r16(ec))
+            if id == 5 and length(ders) == 1 {
+                status := status_of(data)
+            }
+        }
     }
     alloc signed := bytes_repeat(32, 64) + string_bytes("TLS 1.3, server CertificateVerify") + to_bytes([0]) + transcript_hash(t)
     alloc vc := cursor(expect(t, 15, "the proof of the certificate"))
     alloc scheme_id := r16(vc)
-    check_server(t, ders, scheme_id, signed, take(vc, r16(vc)))
+    check_server(t, ders, status, scheme_id, signed, take(vc, r16(vc)))
     alloc want := finished13(t, s_hs)
     if expect(t, 20, "the end of the handshake") != want {
         raise("tls: the handshake was tampered with")
@@ -622,7 +656,16 @@ proc handshake12(t, sh) {
     loop lc.p < lc.end {
         append(ders, take(lc, r24(lc)))
     }
-    alloc kx := expect(t, 12, "the server's key")
+    alloc status := false
+    alloc m := next_handshake(t)
+    if m[0] == 22 {
+        status := status_of(m[1])
+        m := next_handshake(t)
+    }
+    if m[0] != 12 {
+        raise(f"tls: the server sent message {m[0]} where its key should come")
+    }
+    alloc kx := m[1]
     alloc kc := cursor(kx)
     if r8(kc) != 3 {
         raise("tls: the server chose a curve this browser does not know")
@@ -634,8 +677,8 @@ proc handshake12(t, sh) {
     alloc theirs := take(kc, r8(kc))
     alloc params := kx[:kc.p]
     alloc scheme_id := r16(kc)
-    check_server(t, ders, scheme_id, t.random + sh.random + params, take(kc, r16(kc)))
-    alloc m := next_handshake(t)
+    check_server(t, ders, status, scheme_id, t.random + sh.random + params, take(kc, r16(kc)))
+    m := next_handshake(t)
     alloc wants_cert := false
     if m[0] == 13 {
         wants_cert := true
@@ -747,7 +790,7 @@ proc connect(h, host) {
         script: to_bytes([]), version: 0, first: 1, rd: false, wr: false, rd_next: false,
         cipher: "", key_len: 0, hash: "sha256", random: random_bytes(32), session: random_bytes(32),
         x_secret: false, x_public: false, ec: {}, retried: false, c_ap: false, s_ap: false,
-        pending: to_bytes([]), ended: false
+        pending: to_bytes([]), ended: false, ders: [], chain: [], proof: none
     }
     try {
         handshake(t)
