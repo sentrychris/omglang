@@ -1,0 +1,1269 @@
+;;;omg
+
+# sed: changes text by commands that are run for every line.
+
+import "lib/cmd.omg" as cmd
+import "lib/letters.omg" as letters
+import "lib/links.omg" as links
+import "lib/pattern.omg" as pattern
+
+cmd.st.usage := "[-nEsz] [-i[ENDING]] [-l N] {SCRIPT | -e SCRIPT... | -f FILE...} [FILE...]"
+
+alloc LONG := {"quiet": "n", "silent": "n", "expression": "e", "file": "f", "regexp-extended": "E",
+    "in-place": "i", "line-length": "l", "separate": "s", "unbuffered": "u", "null-data": "z",
+    "posix": "p", "follow-symlinks": "F", "sandbox": "S", "debug": "D", "binary": "b"}
+
+# === the script ===============================================================
+#
+# It becomes a list of commands: {name, from, to, not, ...}. A { has the place
+# after its }, a branch the one of its label. Addresses are
+#
+#   {kind: "line", n}   {kind: "last"}   {kind: "text", re}   {kind: "step", first, by}
+#
+# and for the second one also {kind: "more", n} for +N and {kind: "until", n}
+# for ~N. `re` is none for //, which is the last expression that was used.
+
+alloc p := {b: to_bytes([]), at: 0, where: "", commands: [], open: [], labels: {}, jumps: []}
+alloc st := {extended: false, quiet: false, sign: 10, separate: false, wrap: 70, regex: none, posix: false,
+    at_once: false, sandbox: false, follow: false}
+
+proc wrong(text) {
+    cmd.fail(f"{p.where}, character {p.at}: {text}")
+}
+
+proc more() { return p.at < length(p.b) }
+
+proc peek() { return p.at < length(p.b) ? p.b[p.at] : -1 }
+
+proc take() {
+    alloc c := peek()
+    p.at += 1
+    return c
+}
+
+proc blank(c) { return c == 32 or c == 9 or (c >= 11 and c <= 13) }
+
+proc skip_blanks() { loop blank(peek()) { p.at += 1 } }
+
+proc number_here() {
+    alloc n := 0
+    loop peek() >= 48 and peek() <= 57 { n := n > 1 << 50 ? n : n * 10 + take() - 48 }
+    return n
+}
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+# A sign that is written as a number, after the backslash: \d065 \o101 \x41
+# and \cA. Returns -1 when it is none; p.at is then where it was.
+proc coded() {
+    alloc c := peek()
+    alloc from := p.at
+    if c == 99 {
+        p.at += 1
+        if not more() { wrong("\\c without a letter") }
+        c := take()
+        if c >= 97 and c <= 122 { c -= 32 }
+        return c ^ 64
+    }
+    alloc base := c == 100 ? 10 : (c == 111 ? 8 : (c == 120 ? 16 : 0))
+    if base == 0 {
+        alloc signs := {"97": 7, "102": 12, "118": 11, "114": 13}
+        if not has_key(signs, c) { return -1 }
+        p.at += 1
+        return signs[c]
+    }
+    p.at += 1
+    alloc n := 0
+    alloc digits := 0
+    loop digits < (base == 16 ? 2 : 3) {
+        alloc d := peek()
+        d := is_digit(d) ? d - 48 : (d >= 97 and d <= 102 ? d - 87 : (d >= 65 and d <= 70 ? d - 55 : 99))
+        if d >= base { break }
+        n := n * base + d
+        digits += 1
+        p.at += 1
+    }
+    if digits == 0 {
+        p.at := from
+        return -1
+    }
+    return n & 255
+}
+
+# What is between two signs of s, y or an address, as it was written. A
+# backslash before the sign is left out, and in [ ] the sign is no end.
+proc until_sign(sign, name, expression) {
+    alloc out := to_bytes([])
+    alloc set := -1                     # where a [ began that is still open
+    loop true {
+        if not more() { wrong(f"{name} has no end") }
+        alloc c := take()
+        if set >= 0 {
+            if c == 93 and length(out) > set { set := -1 }
+            if c == 91 and (peek() == 58 or peek() == 46 or peek() == 61) and set >= 0 {
+                # [:alpha:] and the like
+                alloc kind := peek()
+                alloc end := p.at + 1
+                loop end + 1 < length(p.b) and p.b[end] != 10 and not (p.b[end] == kind and p.b[end + 1] == 93) { end += 1 }
+                if end + 1 < length(p.b) and p.b[end] == kind {
+                    append(out, c)
+                    loop p.at < end + 1 { append(out, take()) }
+                    c := take()
+                }
+            }
+            append(out, c)
+            continue
+        }
+        if c == sign { return out }
+        if c == 10 { wrong(f"{name} has no end") }
+        if c == 92 {
+            if not more() { wrong(f"{name} has no end") }
+            c := take()
+            if c == sign and not (expression == false and c == 38) {
+                append(out, c)
+                continue
+            }
+            append(out, 92)
+            append(out, c)
+            continue
+        }
+        append(out, c)
+        if c == 91 and expression {
+            if peek() == 94 { append(out, take()) }
+            set := length(out)
+            if no_end_of_set() { set := -1 }
+        }
+    }
+}
+
+# Is there no ] any more in this line? Then a [ is not the beginning of a set.
+proc no_end_of_set() {
+    alloc i := p.at + 1
+    loop i < length(p.b) and p.b[i] != 10 {
+        if p.b[i] == 93 { return false }
+        i += 1
+    }
+    return true
+}
+
+# Signs written as numbers, outside and inside of [ ], become the signs.
+proc plain(b) {
+    alloc any := false
+    for i, c in b { if c == 92 and i + 1 < length(b) and b[i + 1] in [97, 99, 100, 102, 111, 114, 118, 120] { any := true } }
+    if not any { return b }
+    alloc held := [p.b, p.at]
+    p.b := b
+    p.at := 0
+    alloc out := to_bytes([])
+    loop more() {
+        alloc c := take()
+        append(out, c)
+        if c != 92 or not more() { continue }
+        c := coded()
+        if c < 0 {
+            append(out, take())
+        } else {
+            out[length(out) - 1] := c
+        }
+    }
+    p.b := held[0]
+    p.at := held[1]
+    return out
+}
+
+proc expression(b, fold, lines) {
+    if length(b) == 0 {
+        if fold or lines { wrong("an empty expression is the last one again, and cannot have I or M") }
+        return none
+    }
+    try {
+        return pattern.compile([plain(b)], {extended: st.extended, fold: fold, lines: lines, escapes: true})
+    } except e {
+        wrong(cmd.why(e))
+    }
+}
+
+proc address(second) {
+    alloc c := peek()
+    if is_digit(c) {
+        alloc n := number_here()
+        skip_blanks()
+        if peek() == 126 {
+            p.at += 1
+            skip_blanks()
+            alloc by := is_digit(peek()) ? number_here() : 0
+            return by == 0 ? {kind: "line", n: n} : {kind: "step", first: n, by: by}
+        }
+        return {kind: "line", n: n}
+    }
+    if (c == 43 or c == 126) and second {
+        p.at += 1
+        if not is_digit(peek()) { wrong("after + and ~ a number is needed") }
+        return {kind: c == 43 ? "more" : "until", n: number_here()}
+    }
+    if c == 36 {
+        p.at += 1
+        return {kind: "last"}
+    }
+    if c == 47 or c == 92 {
+        p.at += 1
+        if c == 92 { c := take() }
+        if c < 0 or c == 10 or c == 92 { wrong("the expression of an address has no end") }
+        alloc b := until_sign(c, "the expression of an address", true)
+        alloc fold := false
+        alloc lines := false
+        loop peek() == 73 or peek() == 77 {
+            if take() == 73 { fold := true } else { lines := true }
+        }
+        return {kind: "text", re: expression(b, fold, lines)}
+    }
+    return none
+}
+
+# A command ends with the line, with ; or before }.
+proc end_of_command() {
+    skip_blanks()
+    alloc c := peek()
+    if c == 35 or c == 125 or c < 0 { return none }
+    p.at += 1
+    if c != 10 and c != 59 { wrong("there is something after the command that does not belong to it") }
+    return none
+}
+
+proc rest_of_line() {
+    alloc from := p.at
+    loop more() and peek() != 10 { p.at += 1 }
+    alloc out := p.b[from:p.at]
+    p.at += 1
+    return out
+}
+
+# The name of a label; `behind` b, t and T it ends before a } too.
+proc label(behind) {
+    skip_blanks()
+    alloc from := p.at
+    loop more() and not blank(peek()) and peek() != 10 and peek() != 59 and not (behind and peek() == 125) { p.at += 1 }
+    return bytes_to_string(p.b[from:p.at])
+}
+
+# The text of a, i and c: lines that end with a backslash go on.
+proc text_here() {
+    alloc out := to_bytes([])
+    skip_blanks()
+    if not more() { wrong("a, i and c need a text") }
+    if peek() == 92 {
+        p.at += 1
+        alloc from := p.at
+        skip_blanks()
+        if not more() { return out }        # only a line that has no end gets one
+        if peek() == 10 {
+            p.at += 1
+        } else {
+            p.at := from
+        }
+    }
+    loop more() {
+        alloc c := take()
+        if c == 10 { break }
+        if c == 92 {
+            if not more() { break }
+            alloc sign := coded()
+            if sign >= 0 {
+                append(out, sign)
+                continue
+            }
+            c := take()
+            if c == 116 { c := 9 }
+        }
+        append(out, c)
+    }
+    append(out, 10)
+    return out
+}
+
+# What s puts in: a list of bytes as they are, of numbers for the groups, and
+# of letters for what changes the case of what follows.
+proc replacement(b) {
+    alloc out := []
+    alloc text := to_bytes([])
+    alloc held := [p.b, p.at]
+    p.b := b
+    p.at := 0
+    proc add(part) {
+        if length(text) > 0 {
+            append(out, text[:])
+            list_truncate(text, 0)
+        }
+        append(out, part)
+    }
+    loop more() {
+        alloc c := take()
+        if c == 38 {
+            add(0)
+        } elif c == 92 and more() {
+            alloc sign := coded()
+            if sign >= 0 {
+                append(text, sign)
+                continue
+            }
+            c := take()
+            if is_digit(c) {
+                add(c - 48)
+            } elif c == 110 {
+                append(text, 10)
+            } elif c == 116 {
+                append(text, 9)
+            } elif c in [76, 85, 69, 108, 117] and not st.posix {
+                add(chr(c))
+            } else {
+                append(text, c)
+            }
+        } else {
+            append(text, c)
+        }
+    }
+    p.b := held[0]
+    p.at := held[1]
+    if length(text) > 0 { append(out, text) }
+    return out
+}
+
+proc groups_in(b) {
+    alloc n := 0
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 92 {
+            if not st.extended and i + 1 < length(b) and b[i + 1] == 40 { n += 1 }
+            i += 1
+        } elif b[i] == 40 and st.extended {
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+proc substitution(c) {
+    alloc sign := take()
+    if sign < 0 or sign == 10 or sign == 92 { wrong("s needs a sign between its parts") }
+    alloc from := until_sign(sign, "s", true)
+    alloc to := until_sign(sign, "s", false)
+    c.to_text := replacement(to)
+    c.all := false
+    c.number := 0
+    c.print := 0
+    c.file := none
+    alloc fold := false
+    alloc lines := false
+    loop true {
+        skip_blanks()
+        alloc flag := peek()
+        if flag == 103 {
+            if c.all { wrong("s with two g") }
+            c.all := true
+        } elif flag == 112 {
+            if c.print > 0 { wrong("s with two p") }
+            c.print := 1
+        } elif flag == 105 or flag == 73 {
+            fold := true
+        } elif flag == 109 or flag == 77 {
+            lines := true
+        } elif flag == 101 {
+            wrong("s with e, which runs a command, is not there")
+        } elif is_digit(flag) {
+            if c.number > 0 { wrong("s with two numbers") }
+            c.number := number_here()
+            if c.number == 0 { wrong("s counts from 1") }
+            continue
+        } elif flag == 119 {
+            p.at += 1
+            c.file := file_name("w")
+            break
+        } else {
+            end_of_command()
+            break
+        }
+        p.at += 1
+    }
+    c.re := expression(from, fold, lines)
+    if c.re != none {
+        for part in c.to_text {
+            if type_of(part) == 2 and part > groups_in(from) { wrong(f"\\{part} in what s puts in, but there is no such group") }
+        }
+    }
+}
+
+proc file_name(name) {
+    if st.sandbox { wrong(f"{name} is not allowed with --sandbox") }
+    skip_blanks()
+    alloc b := rest_of_line()
+    if length(b) == 0 { wrong(f"{name} needs the name of a file") }
+    return bytes_to_string(b)
+}
+
+# The characters of y, each as a string.
+proc characters(b) {
+    alloc held := [p.b, p.at]
+    p.b := b
+    p.at := 0
+    alloc out := []
+    loop more() {
+        alloc from := p.at
+        alloc c := take()
+        if c == 92 and more() {
+            alloc sign := coded()
+            if sign >= 0 {
+                append(out, bytes_to_string([sign]))
+                continue
+            }
+            c := take()
+            if c == 110 {
+                append(out, "\n")
+            } elif c == 116 {
+                append(out, "\t")
+            } else {
+                append(out, chr(c))
+            }
+            continue
+        }
+        if c >= 192 { loop peek() >= 128 and peek() < 192 { p.at += 1 } }
+        append(out, bytes_to_string(b[from:p.at]))
+    }
+    p.b := held[0]
+    p.at := held[1]
+    return out
+}
+
+proc read_script(b, where) {
+    p.b := b
+    p.at := 0
+    p.where := where
+    loop true {
+        loop blank(peek()) or peek() == 10 or peek() == 59 { p.at += 1 }
+        if not more() { return none }
+        if peek() == 35 {
+            rest_of_line()
+            continue
+        }
+        alloc c := {name: "", from: address(false), to: none, turned: false, on: false, over: false, end: 0}
+        if c.from != none {
+            skip_blanks()
+            if peek() == 44 {
+                p.at += 1
+                skip_blanks()
+                c.to := address(true)
+                if c.to == none { wrong("after the comma there has to be an address") }
+            }
+            if c.from.kind == "line" and c.from.n == 0 {
+                if c.to == none or c.to.kind != "text" { wrong("line 0 can only be the beginning up to an expression") }
+                c.on := true
+                c.over := true
+            }
+        }
+        skip_blanks()
+        loop peek() == 33 {
+            if c.turned { wrong("two !") }
+            c.turned := true
+            p.at += 1
+            skip_blanks()
+        }
+        if not more() { wrong("there is no command") }
+        c.name := chr(take())
+        alloc here := length(p.commands)
+        append(p.commands, c)
+        match c.name {
+            case "{" { append(p.open, here) }
+            case "}" {
+                if length(p.open) == 0 { wrong("} without {") }
+                if c.from != none { wrong("} cannot have an address") }
+                p.commands[list_pop(p.open)].jump := here
+                end_of_command()
+            }
+            case "=", "d", "D", "g", "G", "h", "H", "n", "N", "p", "P", "x", "z", "F" { end_of_command() }
+            case "a", "i", "c" {
+                c.text := text_here()
+                # with -z the text of i and c ends like a line, the one of a does not
+                if c.name != "a" and length(c.text) > 0 { c.text[length(c.text) - 1] := st.sign }
+            }
+            case ":" {
+                if c.from != none { wrong(": cannot have an address") }
+                alloc name := label(false)
+                if name == "" { wrong(": needs a name") }
+                p.labels[name] := here
+            }
+            case "b", "t", "T" {
+                c.label := label(true)
+                end_of_command()
+            }
+            case "q", "Q", "l", "L" {
+                skip_blanks()
+                c.n := is_digit(peek()) ? number_here() : -1
+                if c.to != none and c.name in "qQ" { wrong(f"{c.name} takes one address") }
+                end_of_command()
+            }
+            case "v" {                          # the version of sed that is needed
+                label(true)
+                end_of_command()
+            }
+            case "r", "R", "w", "W" { c.file := file_name(c.name) }
+            case "s" { substitution(c) }
+            case "y" {
+                alloc sign := take()
+                if sign < 0 or sign == 10 or sign == 92 { wrong("y needs a sign between its parts") }
+                alloc from := characters(until_sign(sign, "y", false))
+                alloc to := characters(until_sign(sign, "y", false))
+                if length(from) != length(to) { wrong("the two parts of y are not of the same length") }
+                c.table := {}
+                for i, x in from { if not has_key(c.table, x) { c.table[x] := string_bytes(to[i]) } }
+                end_of_command()
+            }
+            else { wrong(f"there is no command {c.name}") }
+        }
+    }
+}
+
+proc finish_script() {
+    p.at := length(p.b)
+    if length(p.open) > 0 { wrong("{ without }") }
+    for c in p.commands {
+        if c.name in "btT" {
+            if c.label == "" {
+                c.jump := length(p.commands)
+            } elif has_key(p.labels, c.label) {
+                c.jump := p.labels[c.label]
+            } else {
+                cmd.fail(f"there is no label {c.label}")
+            }
+        }
+    }
+}
+
+# === reading ==================================================================
+
+alloc input := {files: [], next: 0, h: none, name: "-", b: to_bytes([]), at: 0, number: 0, whole: true}
+
+# With -u nothing is held back, and of a pipe no more is read than the line
+# that is needed: { sed -u 2q; cat; }.
+proc one_line(h) {
+    cmd.flush()
+    if h == -1 { return cmd.piece(h) }
+    alloc out := to_bytes([])
+    loop length(out) == 0 or out[length(out) - 1] != st.sign {
+        alloc b := tcp_read(h, 1)
+        if length(b) == 0 { break }
+        append(out, b[0])
+    }
+    return out
+}
+
+# Gets more of the file. False at its end.
+proc fill() {
+    if input.h == none { return false }
+    alloc b := to_bytes([])
+    try { b := st.at_once ? one_line(input.h) : cmd.piece(input.h) } except e {
+        # half a file must not take the place of a whole one
+        if out.edit { panic(cmd.why(e)) }
+        cmd.complain(f"{input.name}: {cmd.why(e)}")
+        cmd.st.code := 2
+    }
+    if length(b) == 0 {
+        cmd.close(input.h)
+        input.h := none
+        return false
+    }
+    input.b := input.at < length(input.b) ? cmd.join([input.b[input.at:], b]) : b
+    input.at := 0
+    return true
+}
+
+# With -s and -i every file is one by itself: lines are counted from 1,
+# nothing is kept, what is between two addresses begins again and so do the
+# files of R.
+proc begin_again() {
+    input.number := 0
+    set(hold, to_bytes([]))
+    for c in p.commands {
+        c.on := c.from != none and c.from.kind == "line" and c.from.n == 0
+        c.over := c.on
+    }
+    for _, s in sources { s.at := 0 }
+}
+
+# Opens the next file that can be opened. False when there is none.
+proc next_file() {
+    loop input.next < length(input.files) {
+        alloc name := input.files[input.next]
+        input.next += 1
+        input.h := none
+        alloc about := name == "-" ? {kind: "file"} : cmd.info(name, true)
+        if about == none {
+            cmd.complain(f"{name}: No such file or directory")
+        } elif about.kind == "dir" {
+            if not out.edit { cmd.fail_with(4, f"{name}: it is a directory") }
+            cmd.complain(f"{name}: it is a directory")
+            cmd.st.code := 4
+            continue
+        } elif out.edit and about.kind != "file" {
+            cmd.complain(f"{name}: only ordinary files can be changed in place")
+            cmd.st.code := 4
+            continue
+        } else {
+            input.h := cmd.open(name)
+        }
+        if input.h == none {
+            cmd.st.code := 2
+            continue
+        }
+        input.name := name
+        if st.separate { begin_again() }
+        return true
+    }
+    return false
+}
+
+# Is there nothing after the line that was read last, in this file or, unless
+# they count one by one, in the ones after it?
+proc at_end() {
+    loop true {
+        if input.at < length(input.b) or fill() { return false }
+        if st.separate or not next_file() { return true }
+    }
+}
+
+# The next line of this file, or none at the end. input.whole says whether it
+# had an end.
+proc next_line() {
+    alloc from := input.at
+    loop true {
+        alloc b := input.b
+        alloc n := length(b)
+        loop from < n {
+            if b[from] == st.sign {
+                alloc one := b[input.at:from]
+                input.at := from + 1
+                input.whole := true
+                input.number += 1
+                return one
+            }
+            from += 1
+        }
+        from := n - input.at
+        if not fill() { break }
+    }
+    if input.at == length(input.b) { return none }
+    alloc one := input.b[input.at:]
+    input.at := length(input.b)
+    input.whole := false
+    input.number += 1
+    return one
+}
+
+# === writing ==================================================================
+
+# Where text goes: `open` says that the last line written there had no end, so
+# that it gets one before more comes.
+alloc out := {edit: false, main: {h: none, open: false}, files: {}, new: none}
+
+proc put(o, b) {
+    if o.h == none { cmd.put(b) } else { cmd.write_all(o.h, b) }
+}
+
+proc close_line(o) {
+    if o.open { put(o, SIGN.b) }
+    o.open := false
+}
+
+alloc SIGN := {b: to_bytes([10])}
+
+proc put_line(o, b, whole) {
+    close_line(o)
+    put(o, b)
+    # what waits to be written must stay as it is
+    space.own := false
+    if whole { put(o, SIGN.b) } else { o.open := true }
+}
+
+# The file of a w command. /dev/stdout is where everything else goes, unless
+# files are changed in place.
+proc file_of(name) {
+    if name == "/dev/stdout" {
+        if not out.edit {
+            if not has_key(out.files, name) { out.files[name] := {h: none, open: false} }
+            return out.files[name]
+        }
+        name := "/dev/fd/1"
+    } elif name == "/dev/stderr" {
+        name := "/dev/fd/2"
+    }
+    if not has_key(out.files, name) { out.files[name] := {h: file_open(name, name[:8] == "/dev/fd/" ? "ab" : "wb"), open: false} }
+    return out.files[name]
+}
+
+# === running ==================================================================
+
+# `own` says that nobody else has the same bytes, so that they may grow where
+# they are.
+alloc space := {b: to_bytes([]), whole: true, own: false}
+alloc hold := {b: to_bytes([]), whole: true, own: false}
+alloc later := []                       # what a, r and R put after the line
+alloc sources := {}                     # the files of R
+alloc last := {re: none, again: false, changed: false}
+
+# Puts a line behind what is there. Scripts do that for every line of a file,
+# and all of it must not be copied each time.
+proc add_line(to, b) {
+    if to.own and length(b) < length(to.b) // 8 {
+        append(to.b, st.sign)
+        for c in b { append(to.b, c) }
+    } else {
+        to.b := cmd.join([to.b, SIGN.b, b])
+        to.own := true
+    }
+    return none
+}
+
+proc set(to, b) {
+    to.b := b
+    to.own := false
+}
+
+proc fits(a) {
+    match a.kind {
+        case "line" { return input.number == a.n }
+        case "last" { return at_end() }
+        case "step" { return input.number >= a.first and (input.number - a.first) % a.by == 0 }
+        case "text" { return pattern.found(used(a.re), space.b) }
+    }
+    return false
+}
+
+# The expression, or the last one that was used.
+proc used(re) {
+    if re != none { last.re := re }
+    if last.re == none {
+        drop_new()
+        cmd.fail_with(1, "there is no expression yet that // could mean")
+    }
+    return last.re
+}
+
+proc chosen(c) {
+    if c.from == none { return true }
+    if c.to == none { return fits(c.from) }
+    alloc number := input.number
+    if c.on {
+        if c.to.kind == "text" or c.to.kind == "last" or c.to.kind == "step" {
+            if fits(c.to) { c.on := false }
+            return true
+        }
+        # when that has been passed by n or N, + and ~ still take one more
+        if number >= c.end { c.on := false }
+        return number <= c.end or c.to.kind != "line"
+    }
+    if c.from.kind == "line" {
+        # n and N can go past the line where it begins
+        if c.over or number < c.from.n { return false }
+        if c.to.kind == "line" and number != c.from.n and number > c.to.n { return false }
+        c.over := true
+    } elif not fits(c.from) {
+        return false
+    }
+    match c.to.kind {
+        case "line" { c.end := c.to.n }
+        case "more" { c.end := number + c.to.n }
+        case "until" { c.end := c.to.n < 1 ? number : (number // c.to.n + 1) * c.to.n }
+        case "last" {
+            c.on := not at_end()
+            return true
+        }
+        case "step" {
+            c.on := not fits(c.to)
+            return true
+        }
+        else { c.end := number + 1 }
+    }
+    c.on := c.end > number
+    return true
+}
+
+# Puts the lines in that a, r and R left, after the line.
+proc put_later() {
+    if length(later) == 0 { return none }
+    close_line(out.main)
+    for [kind, what] in later {
+        if kind == "text" {
+            put(out.main, what)
+        } else {
+            try {
+                alloc h := what == "/dev/stdin" ? cmd.stdin() : file_open(what, "rb")
+                loop true {
+                    alloc b := cmd.piece(h)
+                    if length(b) == 0 { break }
+                    put(out.main, b)
+                }
+                cmd.close(h)
+            } except e { }
+        }
+    }
+    list_truncate(later, 0)
+    return none
+}
+
+proc end_cycle() {
+    if not st.quiet { put_line(out.main, space.b, space.whole) }
+    put_later()
+}
+
+# One more line for R, with its end, or none.
+proc line_from(name) {
+    if not has_key(sources, name) {
+        alloc h := none
+        try { h := name == "/dev/stdin" ? cmd.stdin() : file_open(name, "rb") } except e { }
+        sources[name] := {b: to_bytes([]), at: 0, h: h}
+    }
+    alloc s := sources[name]
+    if s.h != none {
+        alloc parts := []
+        loop true {
+            alloc b := cmd.piece(s.h)
+            if length(b) == 0 { break }
+            append(parts, b)
+        }
+        cmd.close(s.h)
+        s.h := none
+        s.b := cmd.join(parts)
+    }
+    if s.at >= length(s.b) { return none }
+    alloc from := s.at
+    loop s.at < length(s.b) and s.b[s.at] != st.sign { s.at += 1 }
+    if s.at < length(s.b) { s.at += 1 }
+    return s.b[from:s.at]
+}
+
+# Small and capital letters. `how` is L, U or nothing, and `first` l or u for
+# the first letter alone.
+proc add_case(parts, b, mode) {
+    if length(b) == 0 { return none }
+    if mode.how == "" and mode.first == "" {
+        append(parts, b)
+        return none
+    }
+    alloc text := bytes_to_string(b)
+    alloc out := []
+    for c in text {
+        alloc how := mode.first != "" ? mode.first : mode.how
+        mode.first := ""
+        append(out, how == "L" or how == "l" ? letters.lower(c) : (how == "U" or how == "u" ? letters.upper(c) : c))
+    }
+    append(parts, string_bytes(list_join(out, "")))
+    return none
+}
+
+proc substitute(c) {
+    alloc re := used(c.re)
+    alloc b := space.b
+    alloc n := length(b)
+    alloc parts := []
+    alloc size := 0
+    alloc from := 0                     # what is before this is done
+    alloc at := 0
+    alloc count := 0
+    alloc before := -1                  # where the last one ended
+    alloc hit := false
+    loop at <= n {
+        alloc one := pattern.find(re, b, at)
+        if one == none { break }
+        alloc [a, z] := one
+        if a == z and a == before {
+            # nothing, right after the last one, is not one more
+            at := next_place(b, at)
+            continue
+        }
+        before := z
+        count += 1
+        if count >= c.number {
+            hit := true
+            if a > from { append(parts, b[from:a]) }
+            put_in(c, re, b, a, z, parts)
+            from := z
+            if not c.all { break }
+        }
+        at := z == a ? next_place(b, z) : z
+    }
+    if not hit { return false }
+    if from < n { append(parts, b[from:]) }
+    set(space, length(parts) == 0 ? to_bytes([]) : cmd.join(parts))
+    return true
+}
+
+# After the character at `at`.
+proc next_place(b, at) {
+    at += 1
+    loop at < length(b) and b[at] >= 128 and b[at] < 192 { at += 1 }
+    return at
+}
+
+proc put_in(c, re, b, a, z, parts) {
+    alloc groups := none
+    alloc mode := {how: "", first: ""}
+    for part in c.to_text {
+        if type_of(part) == 5 {
+            add_case(parts, part, mode)
+        } elif type_of(part) == 4 {
+            if part == "l" or part == "u" {
+                mode.first := part
+            } else {
+                mode.how := part == "E" ? "" : part
+                mode.first := ""
+            }
+        } elif part == 0 {
+            add_case(parts, b[a:z], mode)
+        } else {
+            if groups == none { groups := pattern.groups(re, b, a, z) }
+            if part < length(groups) and groups[part] != none { add_case(parts, b[groups[part][0]:groups[part][1]], mode) }
+        }
+    }
+}
+
+# The line as l shows it: what cannot be seen as in C, and in pieces that fit.
+proc listed(b, wrap) {
+    alloc out := []
+    alloc end := chr(st.sign)
+    alloc column := 0
+    alloc signs := {"7": "\\a", "8": "\\b", "9": "\\t", "10": "\\n", "11": "\\v", "12": "\\f", "13": "\\r", "92": "\\\\"}
+    for c in b {
+        alloc text := has_key(signs, c) ? signs[c] : (c >= 32 and c < 127 ? chr(c) : f"\\{c >> 6}{c >> 3 & 7}{c & 7}")
+        if wrap > 0 and column + length(text) > wrap - 1 {
+            append(out, "\\" + end)
+            column := 0
+        }
+        append(out, text)
+        column += length(text)
+    }
+    append(out, "$" + end)
+    return string_bytes(list_join(out, ""))
+}
+
+proc exchange(table) {
+    alloc out := to_bytes([])
+    alloc b := space.b
+    alloc at := 0
+    loop at < length(b) {
+        alloc end := next_place(b, at)
+        alloc c := bytes_to_string(b[at:end])
+        if has_key(table, c) { for x in table[c] { append(out, x) } } else { for k in at..end { append(out, b[k]) } }
+        at := end
+    }
+    set(space, out)
+}
+
+proc first_end(b) {
+    for i, c in b { if c == st.sign { return i } }
+    return -1
+}
+
+proc first_line_to(o) {
+    alloc end := first_end(space.b)
+    put_line(o, end < 0 ? space.b : space.b[:end], end >= 0 or space.whole)
+}
+
+# Gets the next line into the space, or behind what is there.
+proc read_on(add) {
+    put_later()
+    alloc b := next_line()
+    if add { add_line(space, b) } else { set(space, b) }
+    space.whole := input.whole
+    last.changed := false
+    return none
+}
+
+# Runs the script for the line in the space. The answer is none for the next
+# line, or how to end: {code, print}.
+proc run_script() {
+    alloc commands := p.commands
+    alloc n := length(commands)
+    alloc i := 0
+    loop i < n {
+        alloc c := commands[i]
+        if (c.from == none or chosen(c)) == c.turned {
+            i := c.name == "{" ? c.jump : i + 1
+            continue
+        }
+        i += 1
+        match c.name {
+            case "s" {
+                if substitute(c) {
+                    last.changed := true
+                    if c.print > 0 { put_line(out.main, space.b, space.whole) }
+                    if c.file != none { put_line(file_of(c.file), space.b, space.whole) }
+                }
+            }
+            case "p" { put_line(out.main, space.b, space.whole) }
+            case "d" {
+                put_later()
+                return none
+            }
+            case "b" { i := c.jump }
+            case "t" {
+                if last.changed { i := c.jump }
+                last.changed := false
+            }
+            case "T" {
+                if not last.changed { i := c.jump }
+                last.changed := false
+            }
+            case "D" {
+                alloc end := first_end(space.b)
+                if end < 0 {
+                    put_later()
+                    return none
+                }
+                set(space, space.b[end + 1:])
+                last.again := true
+                put_later()
+                return none
+            }
+            case "h" {
+                space.own := false
+                set(hold, space.b)
+                hold.whole := space.whole
+            }
+            case "H" {
+                add_line(hold, space.b)
+                hold.whole := space.whole
+            }
+            case "g" {
+                hold.own := false
+                set(space, hold.b)
+                space.whole := hold.whole
+            }
+            case "G" {
+                add_line(space, hold.b)
+                space.whole := hold.whole
+            }
+            case "x" {
+                alloc other := space
+                space := hold
+                hold := other
+            }
+            case "n" {
+                if at_end() {
+                    end_cycle()
+                    return none
+                }
+                if not st.quiet { put_line(out.main, space.b, space.whole) }
+                read_on(false)
+            }
+            case "N" {
+                if at_end() {
+                    if not st.posix { end_cycle() } else { put_later() }
+                    return none
+                }
+                read_on(true)
+            }
+            case "P" { first_line_to(out.main) }
+            case "a" { append(later, ["text", c.text]) }
+            case "i" {
+                close_line(out.main)
+                put(out.main, c.text)
+            }
+            case "c" {
+                if c.to == none or not c.on or c.turned {
+                    close_line(out.main)
+                    put(out.main, c.text)
+                }
+                put_later()
+                return none
+            }
+            case "=" {
+                close_line(out.main)
+                put(out.main, cmd.join([string_bytes(f"{input.number}"), SIGN.b]))
+            }
+            case "l", "L" {
+                close_line(out.main)
+                put(out.main, listed(space.b, c.n < 0 ? st.wrap : c.n))
+            }
+            case "q" { return {code: c.n < 0 ? 0 : c.n, print: true} }
+            case "Q" { return {code: c.n < 0 ? 0 : c.n, print: false} }
+            case "r" { append(later, ["file", c.file]) }
+            case "R" {
+                alloc b := line_from(c.file)
+                if b != none { append(later, ["text", b]) }
+            }
+            case "w" { put_line(file_of(c.file), space.b, space.whole) }
+            case "W" { first_line_to(file_of(c.file)) }
+            case "y" { exchange(c.table) }
+            case "z" { set(space, to_bytes([])) }
+            case "F" {
+                close_line(out.main)
+                put(out.main, cmd.join([string_bytes(input.name), SIGN.b]))
+            }
+        }
+    }
+    end_cycle()
+    return none
+}
+
+# Runs the script for all lines there are. The answer is as of run_script.
+proc run_all() {
+    loop true {
+        if last.again {
+            last.again := false
+        } else {
+            if at_end() { return none }
+            last.changed := false
+            set(space, next_line())
+            space.whole := input.whole
+        }
+        alloc end := run_script()
+        if end != none {
+            if end.print {
+                end_cycle()
+                close_line(out.main)
+            }
+            return end
+        }
+    }
+}
+
+proc drop_new() {
+    if out.new == none { return none }
+    file_close(out.main.h)
+    file_remove(out.new)
+    return none
+}
+
+# What the old file is called: with the ending, or in place of the * in it.
+proc name_before(name, ending) {
+    alloc base := cmd.base(name)
+    alloc old := str_find(ending, "*") < 0 ? base + ending : list_join(cmd.fields_of(ending, "*"), base)
+    return str_find(old, "/") >= 0 or cmd.above(name) == "." ? old : cmd.under(cmd.above(name), old)
+}
+
+# Every file by itself, into a new one that then takes its place.
+proc run_in_place(ending) {
+    loop next_file() {
+        # a link itself is replaced, unless --follow-symlinks
+        alloc name := st.follow ? (links.real(input.name, "all") ?? input.name) : input.name
+        alloc new := f"{cmd.under(cmd.above(name), "sed")}{getpid()}.{time_ms() % 1000000}"
+        if cmd.above(name) == "." { new := cmd.base(new) }
+        # until it has its owner and mode it is for nobody else to read
+        if cmd.info(new, false) != none { cmd.fail(f"{new}: File exists") }
+        alloc mask := umask(0o077)
+        try { out.main := {h: file_open(new, "wb"), open: false} } finally { umask(mask) }
+        out.new := new
+        alloc end := none
+        try {
+            # the same owner, where we may
+            alloc old := file_info(name, true)
+            if old.uid != -1 { try { file_set_owner(new, old.uid, old.gid) } except e { } }
+            chmod(new, old.mode)
+            end := run_all()
+        } except e {
+            drop_new()
+            cmd.fail_with(4, f"{name}: {cmd.why(e)}")
+        }
+        file_close(out.main.h)
+        try {
+            if ending != "" { file_rename(name, name_before(name, ending)) }
+            file_rename(new, name)
+        } except e {
+            file_remove(new)
+            cmd.fail_with(4, f"{name}: {cmd.why(e)}")
+        }
+        if end != none { return end }
+    }
+    return none
+}
+
+# === the command ==============================================================
+
+# -i and --in-place may have an ending right behind them, never as the next
+# word.
+proc completed(words) {
+    alloc out := []
+    alloc going := true
+    for w in words {
+        if w == "--" { going := false }
+        if going and length(w) > 1 and w[0] == "-" and w[1] != "-" {
+            alloc k := 1
+            loop k < length(w) and w[k] not in "efl" {
+                if w[k] == "i" {
+                    if k > 1 { append(out, w[:k]) }
+                    w := "--in-place=" + w[k + 1:]
+                    break
+                }
+                k += 1
+            }
+        } elif going and w == "--in-place" {
+            w := "--in-place="
+        }
+        append(out, w)
+    }
+    return out
+}
+
+proc main() {
+    alloc o := cmd.parse(completed(args[1:]), "ne:f:Eri:l:suzb|pFSD", LONG)
+    st.extended := o.E + o.r > 0
+    st.quiet := o.n > 0
+    st.posix := o.p > 0
+    st.at_once := o.u > 0
+    st.sandbox := o.S > 0
+    st.follow := o.F > 0
+    st.separate := o.s > 0 or o.i != none
+    st.wrap := o.l == none ? 70 : cmd.number(o.l, "length of a line")
+    if o.z > 0 { st.sign := 0 }
+    SIGN.b := to_bytes([st.sign])
+    # all -e are one text, line by line, and so is every file
+    alloc text := to_bytes([])
+    alloc parts := []
+    for [letter, value] in o.given {
+        if letter == "e" {
+            append(parts, ["the script", string_bytes(value)])
+        } elif letter == "f" {
+            alloc b := cmd.all_of(value)
+            if b == none { cmd.finish(4) }
+            if length(b) > 0 and b[length(b) - 1] == 10 { b := b[:length(b) - 1] }
+            append(parts, [value, b])
+        }
+    }
+    if length(parts) == 0 {
+        if length(o.rest) == 0 { cmd.bad_usage("there is no script") }
+        append(parts, ["the script", string_bytes(o.rest[0])])
+        o.rest := o.rest[1:]
+    }
+    if parts[0][1][:2] == string_bytes("#n") { st.quiet := true }
+    alloc i := 0
+    loop i < length(parts) {
+        alloc [where, b] := parts[i]
+        i += 1
+        loop i < length(parts) and where == "the script" and parts[i][0] == where {
+            b := cmd.join([b, to_bytes([10]), parts[i][1]])
+            i += 1
+        }
+        read_script(b, where)
+    }
+    finish_script()
+    cmd.st.wrong := 4
+    input.files := length(o.rest) > 0 ? o.rest : ["-"]
+    out.edit := o.i != none
+    # files that are written to are empty from the beginning
+    for c in p.commands { if has_key(c, "file") and c.file != none and c.name in "wWs" { file_of(c.file) } }
+    alloc end := none
+    if out.edit {
+        end := run_in_place(o.i)
+    } else {
+        loop end == none and next_file() {
+            input.b := to_bytes([])
+            input.at := 0
+            end := run_all()
+        }
+    }
+    for _, f in out.files { if f.h != none { file_close(f.h) } }
+    # who reads on after q begins with the next line
+    if input.h != none { cmd.unread(input.h, length(input.b) - input.at) }
+    if end != none and cmd.st.code == 0 { cmd.finish(end.code) }
+}
+
+cmd.run("sed", main)
