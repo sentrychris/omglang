@@ -39,16 +39,17 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   builtins (up to 6 typed arguments, static 64-slot re-entrant callback
   trampolines, zero `libffi`, zero RWX/W^X JIT).
 - `pow`, `sin`, `cos`, `tan` and `log` use x87 instructions and can
-  differ from libm in the last digit; `tan(1.0)` differs by one ulp
-  between the Linux and Windows runtimes. Tests print such results
-  rounded. A float literal with more than 19 significant digits may be
-  one ulp off.
+  differ from a C library or a JavaScript engine in the last digit;
+  `tan(1.0)` differs by one ulp between the Linux and Windows runtimes.
+  Tests print such results rounded. The larger the angle, the fewer
+  digits of `sin`, `cos` and `tan` are right: all at 10^9, seven at
+  10^12, one at 10^18. A float literal with more than 19 significant
+  digits may be one ulp off.
 - `bytes_to_string` does not check that its input is valid UTF-8.
 - File reads and writes are not buffered.
-- On `try`/`except` unwinding, the runtime walks the frame chain and
-  drops owned parameter and local slots of unwound managed frames;
-  only transient operand-stack values and raw-runtime intermediates
-  may still leak.
+- When an error is caught, the parameters and variables of the procs it
+  left are freed. What an expression was still working with is not: the
+  first list of `[1, 2] + f()` stays when `f` raises.
 - Reference counting: cycles are never freed.
 - A built executable contains the absolute paths of its sources (for
   tracebacks), so builds are byte-identical only within one checkout.
@@ -80,8 +81,9 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Memory
 
-- C builds leak a little on f-strings and slices, dict literals and
-  caught errors (L3 in the [backlog](../../BACKLOG.md)).
+- In C builds a caught error leaves more behind than in x86-64 builds:
+  also the parameters and variables of the procs between the `raise` and
+  the `except`. A server that catches an error for every request grows.
 
 ## Not implemented
 

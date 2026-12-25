@@ -11,12 +11,11 @@ them are in [language.md](language.md).
 | `x = 1` or `let x = 1` | SyntaxError | `alloc x := 1` the first time, `x := 1` after |
 | `while c { }` | SyntaxError | `loop c { }` |
 | `!done` | SyntaxError | `not done` |
-| `2 ** 8` | SyntaxError | `pow(2, 8)` |
 | `'text'` | SyntaxError | `"text"` |
-| `return` with no value | SyntaxError | `return none` (or any value) |
 | `print(x)` for a line | `print` takes a string and adds no newline | `emit x` |
 | `null`, `None`, `nil` | UndefinedIdentError | `none` (lowercase keyword), or `false` |
 | `s.length`, `xs.push(v)`, `s.split(",")` | TypeError ("is not indexable"): only dicts have attributes, and values have no methods | `length(s)`, `append(xs, v)`, `str_find`, `list_join`, or a loop |
+| `a if c else b` | SyntaxError | `c ? a : b` |
 | `lambda x: ...` or `x => x + 1` | SyntaxError | `proc(x) { return ... }` (inline anonymous `proc`) |
 | `{1: "a"}` | SyntaxError (Invalid dict key) | `{"1": "a"}`, or a list |
 | `a < b < c` | TypeError (a Bool ordered against a number) | `a < b and b < c` |
@@ -146,8 +145,8 @@ them are in [language.md](language.md).
 - `omg --build` into a file that is still running fails with "Text file
   busy". Kill the old process first.
 - Recursion depth differs: the VM is limited by memory, machine code
-  manages about a million small frames, C-built programs about 15,000
-  (under 2,000 on macOS), JavaScript depends on the engine. Keep tests
+  manages about a million small frames, C-built programs about 800,000
+  (fewer on macOS), JavaScript about 4,000. Keep tests
   under a few hundred levels deep.
 - In machine-code and C builds, memory is reference counted. A cycle
   (a child that points back at its parent) is never freed. Keep trees

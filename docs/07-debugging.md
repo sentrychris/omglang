@@ -252,10 +252,10 @@ omg --emit-js foo.omg /tmp/foo.js && node /tmp/foo.js
   builtins separately. Reduce the program to the one call that
   differs; that is the bug report, and the line to add to
   `tests/conformance/`.
-- **Float formatting**: all runtimes print the shortest form that
-  reads back exactly. `pow` and the trigonometric functions can differ
-  in the last digit between the machine-code runtime (x87) and a C
-  library.
+- **Float formatting**: all runtimes print the same text for the same
+  number: the fewest digits that read back exactly. `pow`, `log` and the
+  trigonometric functions can differ in the last digit between the
+  machine-code runtime (x87), a C library and a JavaScript engine.
 - **Path resolution**: relative paths get joined with `current_dir`. If
   the program runs from a different cwd in one path vs the other, paths
   resolve differently. See [06-runtime.md#file-io-and-path-resolution](06-runtime.md#file-io-and-path-resolution).
