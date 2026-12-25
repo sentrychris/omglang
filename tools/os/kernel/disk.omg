@@ -3,8 +3,10 @@
 # The disks of the machine, whatever they are connected to, and which of them
 # holds the files. The file system calls disk_read and disk_write; the drivers
 # under them are ATA PIO (drivers.omg), AHCI (ahci.omg), NVMe (nvme.omg), USB
-# (usb_disk.omg) and virtio (virtio_blk.omg). A new one adds its disks with disk_add and gets a line in
-# disk_describe, disk_io, disk_mark, disk_flush and disk_shutdown.
+# (usb_disk.omg) and virtio (virtio_blk.omg). A new one adds its disks with disk_add
+# and gets a line in disk_describe, disk_io, disk_mark, disk_flush and disk_shutdown.
+# An encrypted partition that is open is a disk too, which is on another one
+# (crypt.omg).
 
 alloc DISK_ATA         := 1
 alloc DISK_AHCI        := 2
@@ -12,9 +14,10 @@ alloc DISK_NVME        := 3
 alloc DISK_USB         := 4
 alloc DISK_VIRTIO      := 5
 alloc DISK_VSCSI       := 6             # a disk at a virtio SCSI controller
+alloc DISK_CRYPT       := 7
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 128
+alloc DISK_STRIDE      := 144
 alloc DK_KIND          := 0             # 0 when it has been unplugged
 alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
@@ -26,6 +29,8 @@ alloc DK_LOST          := 96            # for disks that come and go: disk_lose
 alloc DK_LOOK          := 104           # mount_new_disks has not looked at it yet
 alloc DK_FILES_LEN     := 112           # with DK_FILES: how many sectors it can have
 alloc DK_BORN          := 120           # a number that no other disk ever has
+alloc DK_LOCKED        := 128           # it has the files of an OMG OS, but encrypted
+alloc DK_LETTER        := 136           # 1 for sda, 2 for sdb; 0 for those with other names
 
 alloc DISK_SHUTDOWN_US := 30_000_000
 
@@ -53,21 +58,48 @@ proc disk_ptr(idx) {
     return disk_table + idx * DISK_STRIDE
 }
 
-# Returns the disk's row in the table, or 0 when there is no room. Rows of disks
-# that are gone are used again, but not the one that had the files: open files
-# must not end up on another disk by themselves (disk_on_news).
+# Whether this row belongs to a disk. Rows of disks that are gone are used again,
+# but not while something still knows them, and not the one that had the files: open
+# files must not end up on another disk by themselves (disk_on_news).
+proc disk_row_taken(d) {
+    if __peek64(d + DK_UNIT) != 0 or disk_present(d) != 0 or d == disk_fs {
+        return 1
+    }
+    return mount_uses(d) != 0 or crypt_on(d, 0) != 0
+}
+
+# The first letter that no disk has. A disk keeps it for as long as it is there,
+# whatever comes and goes beside it.
+proc disk_free_letter(kind) {
+    alloc letter := 1
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        i += 1
+        if __peek64(d + DK_LETTER) == letter and disk_row_taken(d) != 0 and (__peek64(d + DK_KIND) == DISK_VIRTIO) == (kind == DISK_VIRTIO) {
+            letter += 1
+            i := 0
+        }
+    }
+    return letter
+}
+
+# Returns the disk's row in the table, or 0 when there is no room.
 proc disk_add(kind, unit, port, sectors, model_cstr) {
+    alloc flags := hal_irq_save()
     alloc idx := 0
-    loop idx < disk_count and (__peek64(disk_ptr(idx) + DK_UNIT) != 0 or disk_present(disk_ptr(idx)) != 0 or disk_ptr(idx) == disk_fs or mount_uses(disk_ptr(idx)) != 0) {
+    loop idx < disk_count and disk_row_taken(disk_ptr(idx)) != 0 {
         idx += 1
     }
     if disk_table == 0 or idx >= DISK_MAX {
+        hal_irq_restore(flags)
         ser_puts("[OMG-OS] WARN: too many disks, one is ignored")
         ser_nl()
         return 0
     }
     alloc d := disk_table + idx * DISK_STRIDE
-    alloc flags := hal_irq_save()
+    alloc letter := 0
+    if kind != DISK_NVME and kind != DISK_CRYPT { letter := disk_free_letter(kind) }
     __memset(d, 0, DISK_STRIDE)
     __poke64(d + DK_KIND, kind)
     __poke64(d + DK_UNIT, unit)
@@ -75,6 +107,7 @@ proc disk_add(kind, unit, port, sectors, model_cstr) {
     __poke64(d + DK_SECTORS, sectors)
     __poke64(d + DK_NEW, 1)
     __poke64(d + DK_LOOK, 1)
+    __poke64(d + DK_LETTER, letter)
     cstr_copy(d + DK_MODEL, model_cstr, 41)
     disk_lose(d)
     __poke64(d + DK_BORN, disk_losses)
@@ -107,6 +140,7 @@ proc disk_remove(d) {
         __poke64(d + DK_FILES, 0)
         __poke64(d + DK_NEW, 0)
         mount_lost(d)
+        crypt_lost(d)
     }
     return 0
 }
@@ -142,6 +176,9 @@ proc disk_place_omg(d) {
     }
     if kind == DISK_VIRTIO or kind == DISK_VSCSI {
         return "Virtio "
+    }
+    if kind == DISK_CRYPT {
+        return "encrypted "
     }
     if kind == 0 {
         return "unplugged, was at port "
@@ -257,6 +294,9 @@ proc disk_io(d, writing, lba, count, buf) {
     if count > limit or lba > limit - count {
         return 0
     }
+    if kind == DISK_CRYPT {
+        return crypt_rw(d, writing, lba, count, buf)
+    }
     disk_acquire(d)
     kind := __peek64(d + DK_KIND)       # it may have gone meanwhile
     alloc ok := 0
@@ -319,6 +359,9 @@ proc disk_mark_on(d) {
     if kind == DISK_VIRTIO or kind == DISK_VSCSI {
         return __peek64(__peek64(__peek64(d + DK_UNIT) + VU_DEV) + BD_LOST)
     }
+    if kind == DISK_CRYPT {
+        return disk_mark_on(crypt_under(d))
+    }
     if kind == DISK_USB or kind == 0 {
         return __peek64(d + DK_LOST)
     }
@@ -333,6 +376,9 @@ proc disk_mark_on(d) {
 proc disk_flush_on(d, mark) {
     if d == 0 {
         return 0
+    }
+    if __peek64(d + DK_KIND) == DISK_CRYPT {
+        return disk_flush_on(crypt_under(d), mark)
     }
     disk_acquire(d)
     alloc ok := 0
@@ -452,10 +498,12 @@ proc disk_started(d, buf) {
 
 # Whether it has the files of an OMG OS, for one that was started like this one:
 # behind the kernel on a disk as build_os.omg makes it, in a partition of their
-# own on one that the system was installed on. Notes where that is.
+# own on one that the system was installed on. Notes where that is, or that they
+# are encrypted.
 proc disk_has_files(d, buf) {
     alloc lba := 0
     alloc sectors := 0
+    __poke64(d + DK_LOCKED, 0)
     if bi_disk_by == BOOT_BY_PLACE {
         if disk_io(d, 0, bi_fs_lba, 1, buf) != 0 {
             if __memcmp(buf, omg_cstr("OMGFS"), 5) == 0 {
@@ -474,6 +522,7 @@ proc disk_has_files(d, buf) {
                 lba := __peek64(r + PA_LBA)
                 sectors := __peek64(r + PA_SECTORS)
             }
+            if __peek64(r + PA_ROLE) == ROLE_OMGOS and __peek64(r + PA_HAS) == PART_LUKS { __poke64(d + DK_LOCKED, 1) }
             i += 1
         }
         kfree(rows)
@@ -486,15 +535,17 @@ proc disk_has_files(d, buf) {
 # The disk to keep files on. When several have some, it is the one that the
 # running kernel came from, as far as that can be told: exact copies look the
 # same, and the first of them is taken. Without any, the kernel never writes to a
-# disk. Returns how many hold this kernel.
+# disk. Returns how many hold this kernel. When that is the one whose files are
+# encrypted, there are none to begin with: crypt_asks.
 proc disk_choose(buf) {
     alloc best := 0
     alloc same := 0
     alloc i := 0
     loop i < disk_count {
         alloc d := disk_ptr(i)
-        if disk_has_files(d, buf) != 0 {
-            if best == 0 {
+        alloc plain := disk_has_files(d, buf)
+        if plain != 0 or __peek64(d + DK_LOCKED) != 0 {
+            if best == 0 and plain != 0 {
                 best := d
             }
             if disk_started(d, buf) != 0 {
@@ -507,6 +558,13 @@ proc disk_choose(buf) {
         i += 1
     }
     disk_fs := best
+    crypt_wanted := 0
+    if best != 0 {
+        if __peek64(best + DK_FILES) == 0 {
+            crypt_wanted := best
+            disk_fs := 0
+        }
+    }
     return same
 }
 

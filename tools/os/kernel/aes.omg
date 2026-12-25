@@ -1,0 +1,557 @@
+# tools/os/kernel/aes.omg
+#
+# AES with keys of 256 bits in the mode XTS (IEEE 1619), for encrypted disks
+# (crypt.omg): raw-mode x86-64. Every sector of 512 bytes is encrypted by itself,
+# with its number.
+#
+# Where the processor has instructions for AES, they do it. Older ones get a way
+# without tables: the usual tables are looked up at places that depend on the key,
+# and other programs can measure which. Four blocks are done at once instead, each
+# bit of them in words of its own, with nothing but AND, XOR and shifts. That is
+# the way of BearSSL's aes_ct64 (Thomas Pornin), and the S-box in it a circuit by
+# Joan Boyar and Rene Peralta.
+#
+# Checked against OpenSSL (tests/os/aes.omg). Nobody outside has reviewed it.
+
+# A key: 240 bytes for the numbers of the sectors, 256 for encrypting and 256 for
+# decrypting, in the order that the instructions want them; the four bytes behind
+# the last 240 say which way it goes. Behind that the same round keys for the way
+# without instructions, 15 times 8 words each.
+alloc XTS_NUMBER       := 0
+alloc XTS_SEAL         := 240
+alloc XTS_OPEN         := 496
+alloc XTS_BITS_NUMBER  := 752
+alloc XTS_BITS_DATA    := 1712
+alloc XTS_KEY_SIZE     := 2672
+
+alloc AES_ROUNDS       := 14
+alloc AES_AT_ONCE      := 4               # sectors, with interrupts off
+alloc AES_ASM          := 0x800           # where in the CPU_OPS page, behind all of cpu.omg's
+
+alloc aes_fast         := 0               # the processor has the instructions
+
+# === With the Instructions ==================================================
+
+# aes_op(key, from, to, sectors, number, round keys). The kernel uses no SSE
+# registers otherwise, so they are put back as they were, and interrupts have to
+# be off until then.
+proc aes_asm() {
+    # mov r9,[rsp+48]; mov rsi,[rsp+40]; mov rdx,[rsp+32]; mov rcx,[rsp+24]
+    cpu_asm(AES_ASM, "4c8b4c2430 488b742428 488b542420 488b4c2418")
+    # mov r8,[rsp+16]; mov rdi,[rsp+8]; sub rsp,176
+    cpu_asm(AES_ASM + 0x14, "4c8b442410 488b7c2408 4881ecb0000000")
+    # movups [rsp],xmm0 and so on up to [rsp+160],xmm10
+    cpu_asm(AES_ASM + 0x25, "0f110424 0f114c2410 0f11542420 0f115c2430 0f11642440 0f116c2450")
+    cpu_asm(AES_ASM + 0x42, "0f11742460 0f117c2470 440f11842480000000 440f118c2490000000 440f119424a0000000")
+    # mov eax,0x87; movq xmm9,rax; mov eax,1; movq xmm10,rax; punpcklqdq xmm9,xmm10
+    cpu_asm(AES_ASM + 0x67, "b887000000 664c0f6ec8 b801000000 664c0f6ed0 66450f6cca")
+
+    # sector: xmm4 := its number, encrypted
+    # movq xmm4,r8; movups xmm8,[r9]; pxor xmm4,xmm8; lea rax,[r9+16]; mov r10d,13
+    cpu_asm(AES_ASM + 0x80, "66490f6ee0 450f1001 66410fefe0 498d4110 41ba0d000000")
+    # 1: movups xmm8,[rax]; aesenc xmm4,xmm8; add rax,16; dec r10d; jnz 1b
+    cpu_asm(AES_ASM + 0x98, "440f1000 66410f38dce0 4883c010 41ffca 75ed")
+    # movups xmm8,[rax]; aesenclast xmm4,xmm8; mov r11d,8
+    cpu_asm(AES_ASM + 0xAB, "440f1000 66410f38dde0 41bb08000000")
+
+    # four: xmm5, xmm6 and xmm7 := twice the one before, in the field of XTS
+    # pshufd xmm10,xmm4,0x13; movdqa xmm5,xmm4; psrad xmm10,31; paddq xmm5,xmm5;
+    # pand xmm10,xmm9; pxor xmm5,xmm10
+    cpu_asm(AES_ASM + 0xBB, "66440f70d413 660f6fec 66410f72e21f 660fd4ed 66450fdbd1 66410fefea")
+    cpu_asm(AES_ASM + 0xD9, "66440f70d513 660f6ff5 66410f72e21f 660fd4f6 66450fdbd1 66410feff2")
+    cpu_asm(AES_ASM + 0xF7, "66440f70d613 660f6ffe 66410f72e21f 660fd4ff 66450fdbd1 66410feffa")
+    # movups xmm0,[rsi] ... xmm3,[rsi+48]; pxor xmm0,xmm4 ... xmm3,xmm7
+    cpu_asm(AES_ASM + 0x115, "0f1006 0f104e10 0f105620 0f105e30 660fefc4 660fefcd 660fefd6 660fefdf")
+    # test dword [rdi+240],1; jnz back
+    cpu_asm(AES_ASM + 0x134, "f787f000000001000000 7565")
+    # movups xmm8,[rdi]; pxor xmm0,xmm8 ... xmm3,xmm8; lea rax,[rdi+16]; mov r10d,13
+    cpu_asm(AES_ASM + 0x140, "440f1007 66410fefc0 66410fefc8 66410fefd0 66410fefd8 488d4710 41ba0d000000")
+    # 2: movups xmm8,[rax]; aesenc xmm0,xmm8 ... xmm3,xmm8; add rax,16; dec r10d; jnz 2b
+    cpu_asm(AES_ASM + 0x162, "440f1000 66410f38dcc0 66410f38dcc8 66410f38dcd0 66410f38dcd8 4883c010 41ffca 75db")
+    # movups xmm8,[rax]; aesenclast xmm0,xmm8 ... xmm3,xmm8; jmp done
+    cpu_asm(AES_ASM + 0x187, "440f1000 66410f38ddc0 66410f38ddc8 66410f38ddd0 66410f38ddd8 eb63")
+    # back: the same with aesdec and aesdeclast
+    cpu_asm(AES_ASM + 0x1A5, "440f1007 66410fefc0 66410fefc8 66410fefd0 66410fefd8 488d4710 41ba0d000000")
+    cpu_asm(AES_ASM + 0x1C7, "440f1000 66410f38dec0 66410f38dec8 66410f38ded0 66410f38ded8 4883c010 41ffca 75db")
+    cpu_asm(AES_ASM + 0x1EC, "440f1000 66410f38dfc0 66410f38dfc8 66410f38dfd0 66410f38dfd8")
+
+    # done: pxor xmm0,xmm4 ... xmm3,xmm7; movups [rdx],xmm0 ... [rdx+48],xmm3
+    cpu_asm(AES_ASM + 0x208, "660fefc4 660fefcd 660fefd6 660fefdf 0f1102 0f114a10 0f115220 0f115a30")
+    # xmm4 := twice xmm7
+    cpu_asm(AES_ASM + 0x227, "66440f70d713 660f6fe7 66410f72e21f 660fd4e4 66450fdbd1 66410fefe2")
+    # add rsi,64; add rdx,64; dec r11d; jnz four; inc r8; dec rcx; jnz sector
+    cpu_asm(AES_ASM + 0x245, "4883c640 4883c240 41ffcb 0f8565feffff 49ffc0 48ffc9 0f851efeffff")
+    # movups xmm0,[rsp] and so on; add rsp,176; ret
+    cpu_asm(AES_ASM + 0x262, "0f100424 0f104c2410 0f10542420 0f105c2430 0f10642440 0f106c2450")
+    cpu_asm(AES_ASM + 0x27F, "0f10742460 0f107c2470 440f10842480000000 440f108c2490000000 440f109424a0000000")
+    return cpu_asm(AES_ASM + 0x2A4, "4881c4b0000000 c3")
+}
+
+# Before vmm_init makes the page read-only.
+proc aes_init() {
+    aes_asm()
+    aes_fast := (cpu_cpuid_reg(1, 0, 2) & (1 << 25)) != 0
+    return aes_fast
+}
+
+# === Without Them ===========================================================
+#
+# Eight words at q: word i has bit i of every byte of four blocks.
+
+proc aes_swap(p, r, low, shift) {
+    alloc a := __peek64(p)
+    alloc b := __peek64(r)
+    __poke64(p, (a & low) | ((b & low) << shift))
+    __poke64(r, (__lsr(a, shift) & low) | (b & ~low))
+    return 0
+}
+
+# From bytes to bits, and back.
+proc aes_turn(q) {
+    alloc i := 0
+    loop i < 8 {
+        aes_swap(q + i * 8, q + i * 8 + 8, 0x5555555555555555, 1)
+        i += 2
+    }
+    i := 0
+    loop i < 8 {
+        aes_swap(q + i * 8, q + i * 8 + 16, 0x3333333333333333, 2)
+        i += 1
+        if i == 2 { i := 4 }
+        if i == 6 { i := 8 }
+    }
+    i := 0
+    loop i < 4 {
+        aes_swap(q + i * 8, q + i * 8 + 32, 0x0F0F0F0F0F0F0F0F, 4)
+        i += 1
+    }
+    return 0
+}
+
+proc aes_wide(x) {
+    x := (x | (x << 16)) & 0x0000FFFF0000FFFF
+    return (x | (x << 8)) & 0x00FF00FF00FF00FF
+}
+
+proc aes_narrow(x) {
+    x := x & 0x00FF00FF00FF00FF
+    x := (x | __lsr(x, 8)) & 0x0000FFFF0000FFFF
+    return (x | __lsr(x, 16)) & 0xFFFFFFFF
+}
+
+# Four blocks at `p` into q, and out of it.
+proc aes_take(q, p) {
+    alloc i := 0
+    loop i < 4 {
+        __poke64(q + i * 8, aes_wide(__peek32(p)) | (aes_wide(__peek32(p + 8)) << 8))
+        __poke64(q + i * 8 + 32, aes_wide(__peek32(p + 4)) | (aes_wide(__peek32(p + 12)) << 8))
+        p += 16
+        i += 1
+    }
+    return aes_turn(q)
+}
+
+proc aes_give(q, p) {
+    aes_turn(q)
+    alloc i := 0
+    loop i < 4 {
+        alloc x := __peek64(q + i * 8)
+        alloc y := __peek64(q + i * 8 + 32)
+        __poke32(p, aes_narrow(x))
+        __poke32(p + 4, aes_narrow(y))
+        __poke32(p + 8, aes_narrow(__lsr(x, 8)))
+        __poke32(p + 12, aes_narrow(__lsr(y, 8)))
+        p += 16
+        i += 1
+    }
+    return 0
+}
+
+# The S-box for all 64 bytes. The names are those of the paper: "A small depth-16
+# circuit for the AES S-box", 2012.
+proc aes_box(q) {
+    alloc x0 := __peek64(q + 56)
+    alloc x1 := __peek64(q + 48)
+    alloc x2 := __peek64(q + 40)
+    alloc x3 := __peek64(q + 32)
+    alloc x4 := __peek64(q + 24)
+    alloc x5 := __peek64(q + 16)
+    alloc x6 := __peek64(q + 8)
+    alloc x7 := __peek64(q)
+
+    alloc y14 := x3 ^ x5
+    alloc y13 := x0 ^ x6
+    alloc y9 := x0 ^ x3
+    alloc y8 := x0 ^ x5
+    alloc t0 := x1 ^ x2
+    alloc y1 := t0 ^ x7
+    alloc y4 := y1 ^ x3
+    alloc y12 := y13 ^ y14
+    alloc y2 := y1 ^ x0
+    alloc y5 := y1 ^ x6
+    alloc y3 := y5 ^ y8
+    alloc t1 := x4 ^ y12
+    alloc y15 := t1 ^ x5
+    alloc y20 := t1 ^ x1
+    alloc y6 := y15 ^ x7
+    alloc y10 := y15 ^ t0
+    alloc y11 := y20 ^ y9
+    alloc y7 := x7 ^ y11
+    alloc y17 := y10 ^ y11
+    alloc y19 := y10 ^ y8
+    alloc y16 := t0 ^ y11
+    alloc y21 := y13 ^ y16
+    alloc y18 := x0 ^ y16
+
+    alloc t2 := y12 & y15
+    alloc t4 := (y3 & y6) ^ t2
+    alloc t6 := (y4 & x7) ^ t2
+    alloc t7 := y13 & y16
+    alloc t9 := (y5 & y1) ^ t7
+    alloc t11 := (y2 & y7) ^ t7
+    alloc t12 := y9 & y11
+    alloc t14 := (y14 & y17) ^ t12
+    alloc t16 := (y8 & y10) ^ t12
+    alloc t21 := t4 ^ t14 ^ y20
+    alloc t22 := t6 ^ t16 ^ y19
+    alloc t23 := t9 ^ t14 ^ y21
+    alloc t24 := t11 ^ t16 ^ y18
+    alloc t25 := t21 ^ t22
+    alloc t26 := t21 & t23
+    alloc t27 := t24 ^ t26
+    alloc t29 := (t25 & t27) ^ t22
+    alloc t33 := ((t22 ^ t26) & (t23 ^ t24)) ^ t24
+    alloc t36 := t24 & (t27 ^ t33)
+    alloc t37 := t36 ^ t23 ^ t33
+    alloc t40 := t25 ^ (t29 & (t27 ^ t36))
+    alloc t41 := t40 ^ t37
+    alloc t42 := t29 ^ t33
+    alloc t43 := t29 ^ t40
+    alloc t44 := t33 ^ t37
+    alloc t45 := t42 ^ t41
+
+    alloc z2 := t33 & x7
+    alloc z3 := t43 & y16
+    alloc z4 := t40 & y1
+    alloc z5 := t29 & y7
+    alloc z7 := t45 & y17
+    alloc z10 := t37 & y3
+    alloc z12 := t43 & y13
+    alloc z16 := t45 & y14
+
+    alloc t46 := (t42 & y9) ^ z16
+    alloc t48 := z5 ^ (t40 & y5)
+    alloc t53 := (t44 & y15) ^ z3
+    alloc t57 := z2 ^ z12 ^ t53
+    alloc t58 := z4 ^ t46
+    alloc t59 := z3 ^ (t42 & y11) ^ z7
+    alloc t62 := z7 ^ (t41 & y10) ^ t58
+    alloc t63 := (t44 & y12) ^ z10 ^ t58
+    alloc t64 := z4 ^ t59
+    alloc t65 := (t29 & y2) ^ t57 ^ t62
+    alloc t66 := (t37 & y6) ^ t63
+    alloc s3 := t53 ^ t66
+
+    __poke64(q + 56, t59 ^ t63)
+    __poke64(q + 48, t64 ^ ~s3)
+    __poke64(q + 40, z16 ^ (t41 & y8) ^ ~(t64 ^ t65))
+    __poke64(q + 32, s3)
+    __poke64(q + 24, z2 ^ z5 ^ t66)
+    __poke64(q + 16, z10 ^ (t33 & y4) ^ t65)
+    __poke64(q + 8, z12 ^ t48 ^ ~t62)
+    __poke64(q, t48 ^ ~(t46 ^ t57))
+    return 0
+}
+
+# Undo what the S-box does after it has turned a byte into its inverse. The inverse
+# of the inverse is the byte, so with this before and after it the S-box is its own.
+proc aes_unmix_bits(q) {
+    alloc a := ~__peek64(q)
+    alloc b := ~__peek64(q + 8)
+    alloc c := __peek64(q + 16)
+    alloc d := __peek64(q + 24)
+    alloc e := __peek64(q + 32)
+    alloc f := ~__peek64(q + 40)
+    alloc g := ~__peek64(q + 48)
+    alloc h := __peek64(q + 56)
+    __poke64(q + 56, b ^ e ^ g)
+    __poke64(q + 48, a ^ d ^ f)
+    __poke64(q + 40, h ^ c ^ e)
+    __poke64(q + 32, g ^ b ^ d)
+    __poke64(q + 24, f ^ a ^ c)
+    __poke64(q + 16, e ^ h ^ b)
+    __poke64(q + 8, d ^ g ^ a)
+    __poke64(q, c ^ f ^ h)
+    return 0
+}
+
+proc aes_box_back(q) {
+    aes_unmix_bits(q)
+    aes_box(q)
+    return aes_unmix_bits(q)
+}
+
+proc aes_rows(q) {
+    alloc end := q + 64
+    loop q < end {
+        alloc x := __peek64(q)
+        alloc y := (x & 0xFFFF) | (__lsr(x, 4) & 0x000000000FFF0000) | ((x & 0x00000000000F0000) << 12)
+        y := y | (__lsr(x, 8) & 0x000000FF00000000) | ((x & 0x000000FF00000000) << 8)
+        __poke64(q, y | (__lsr(x, 12) & 0x000F000000000000) | ((x & 0x0FFF000000000000) << 4))
+        q += 8
+    }
+    return 0
+}
+
+proc aes_rows_back(q) {
+    alloc end := q + 64
+    loop q < end {
+        alloc x := __peek64(q)
+        alloc y := (x & 0xFFFF) | ((x & 0x000000000FFF0000) << 4) | (__lsr(x, 12) & 0x00000000000F0000)
+        y := y | (__lsr(x, 8) & 0x000000FF00000000) | ((x & 0x000000FF00000000) << 8)
+        __poke64(q, y | ((x & 0x000F000000000000) << 12) | (__lsr(x, 4) & 0x0FFF000000000000))
+        q += 8
+    }
+    return 0
+}
+
+proc aes_columns(q) {
+    alloc high := __peek64(q + 56)
+    high := high ^ (__lsr(high, 16) | (high << 48))
+    alloc last := high
+    alloc i := 0
+    loop i < 8 {
+        # x plus the row below it, and that twice; what falls out at the top of a
+        # byte comes back as 0x1B.
+        alloc x := __peek64(q + i * 8)
+        alloc r := __lsr(x, 16) | (x << 48)
+        alloc both := x ^ r
+        alloc y := last ^ r ^ ((both << 32) | __lsr(both, 32))
+        if i == 1 or i == 3 or i == 4 { y := y ^ high }
+        __poke64(q + i * 8, y)
+        last := both
+        i += 1
+    }
+    return 0
+}
+
+# The inverse is the same after four times (x plus the row two below it).
+proc aes_columns_back(q) {
+    alloc i := 0
+    alloc before := 0
+    alloc last := 0
+    alloc x6 := __peek64(q + 48)
+    alloc x7 := __peek64(q + 56)
+    x6 := x6 ^ ((x6 << 32) | __lsr(x6, 32))
+    x7 := x7 ^ ((x7 << 32) | __lsr(x7, 32))
+    loop i < 8 {
+        alloc x := __peek64(q + i * 8)
+        alloc y := before
+        if i == 0 or i == 1 or i == 3 or i == 4 { y := y ^ x6 }
+        if i == 1 or i == 2 or i == 4 or i == 5 { y := y ^ x7 }
+        __poke64(q + i * 8, x ^ y)
+        before := last
+        last := x ^ ((x << 32) | __lsr(x, 32))
+        i += 1
+    }
+    return aes_columns(q)
+}
+
+proc aes_add(q, k) {
+    alloc end := q + 64
+    loop q < end {
+        __poke64(q, __peek64(q) ^ __peek64(k))
+        q += 8
+        k += 8
+    }
+    return 0
+}
+
+# Four blocks at `p`, in place, with the round keys `bits`; q is 64 bytes of room.
+proc aes_seal4(bits, p, q) {
+    aes_take(q, p)
+    aes_add(q, bits)
+    alloc i := 1
+    loop i < AES_ROUNDS {
+        aes_box(q)
+        aes_rows(q)
+        aes_columns(q)
+        aes_add(q, bits + i * 64)
+        i += 1
+    }
+    aes_box(q)
+    aes_rows(q)
+    aes_add(q, bits + AES_ROUNDS * 64)
+    return aes_give(q, p)
+}
+
+proc aes_open4(bits, p, q) {
+    aes_take(q, p)
+    aes_add(q, bits + AES_ROUNDS * 64)
+    alloc i := AES_ROUNDS - 1
+    loop i > 0 {
+        aes_rows_back(q)
+        aes_box_back(q)
+        aes_add(q, bits + i * 64)
+        aes_columns_back(q)
+        i -= 1
+    }
+    aes_rows_back(q)
+    aes_box_back(q)
+    aes_add(q, bits)
+    return aes_give(q, p)
+}
+
+# === Keys ===================================================================
+
+# The S-box for the four bytes of a word; q is room.
+proc aes_box_word(w, q) {
+    __memset(q, 0, 64)
+    __poke64(q, w)
+    aes_turn(q)
+    aes_box(q)
+    aes_turn(q)
+    return __peek32(q)
+}
+
+# The round keys for the 32 bytes at `key`: 15 times 16 bytes at `out`.
+proc aes_schedule(key, out, q) {
+    __memcpy(out, key, 32)
+    alloc round := 1
+    alloc i := 8
+    loop i < 60 {
+        alloc t := __peek32(out + i * 4 - 4)
+        if (i & 7) == 0 {
+            t := aes_box_word(__lsr(t, 8) | ((t << 24) & 0xFF000000), q) ^ round
+            round := round << 1
+        } elif (i & 7) == 4 {
+            t := aes_box_word(t, q)
+        }
+        __poke32(out + i * 4, __peek32(out + i * 4 - 32) ^ t)
+        i += 1
+    }
+    return 0
+}
+
+# The same as bits. `room` is for four blocks.
+proc aes_schedule_bits(keys, bits, room) {
+    alloc i := 0
+    loop i <= AES_ROUNDS {
+        alloc k := 0
+        loop k < 4 {
+            __memcpy(room + k * 16, keys + i * 16, 16)
+            k += 1
+        }
+        aes_take(bits + i * 64, room)
+        i += 1
+    }
+    return 0
+}
+
+# Make the XTS_KEY_SIZE bytes at `k` from the 64 of a key: 32 for the data and 32
+# for the numbers of the sectors.
+proc xts_key(k, key) {
+    alloc q := kcalloc(128)
+    if q == 0 {
+        return 0
+    }
+    alloc room := q + 64
+    aes_schedule(key, k + XTS_SEAL, q)
+    aes_schedule(key + 32, k + XTS_NUMBER, q)
+    __poke32(k + XTS_SEAL + 240, 0)
+    __poke32(k + XTS_OPEN + 240, 1)
+    aes_schedule_bits(k + XTS_SEAL, k + XTS_BITS_DATA, room)
+    aes_schedule_bits(k + XTS_NUMBER, k + XTS_BITS_NUMBER, room)
+    # For the instructions the way back has the keys in the other order, and all but
+    # the first and the last with their columns unmixed.
+    alloc i := 0
+    loop i <= AES_ROUNDS {
+        __memcpy(q, k + XTS_BITS_DATA + (AES_ROUNDS - i) * 64, 64)
+        if i > 0 and i < AES_ROUNDS { aes_columns_back(q) }
+        aes_give(q, room)
+        __memcpy(k + XTS_OPEN + i * 16, room, 16)
+        i += 1
+    }
+    __memset(q, 0, 128)
+    kfree(q)
+    return 1
+}
+
+# === Sectors ================================================================
+
+# Encrypt (or decrypt, when `opening` is 1) `n` sectors, the first of which has this
+# number, from `src` to `dst`, which may be the same.
+proc xts_run(k, src, dst, n, number, opening) {
+    alloc keys := k + XTS_SEAL
+    if opening != 0 { keys := k + XTS_OPEN }
+    if aes_fast == 0 {
+        return xts_run_bits(k, src, dst, n, number, opening)
+    }
+    loop n > 0 {
+        alloc part := min2(n, AES_AT_ONCE)
+        alloc flags := hal_stay()
+        __icall6(CPU_OPS + AES_ASM, k, src, dst, part, number, keys)
+        hal_stay_end(flags)
+        src += part * 512
+        dst += part * 512
+        number += part
+        n -= part
+    }
+    return 1
+}
+
+# x := twice x in the field of XTS, for the two words at x.
+proc xts_twice(from, to) {
+    alloc lo := __peek64(from)
+    alloc hi := __peek64(from + 8)
+    alloc over := __lsr(hi, 63)
+    __poke64(to, (lo << 1) ^ (over * 0x87))
+    __poke64(to + 8, (hi << 1) | __lsr(lo, 63))
+    return 0
+}
+
+proc xts_run_bits(k, src, dst, n, number, opening) {
+    alloc q := kcalloc(192)
+    if q == 0 {
+        return 0
+    }
+    alloc t := q + 64
+    alloc b := q + 128
+    loop n > 0 {
+        __memset(b, 0, 64)
+        __poke64(b, number)
+        aes_seal4(k + XTS_BITS_NUMBER, b, q)
+        __memcpy(t, b, 16)
+        alloc end := src + 512
+        loop src < end {
+            alloc i := 0
+            loop i < 3 {
+                xts_twice(t + i * 16, t + i * 16 + 16)
+                i += 1
+            }
+            i := 0
+            loop i < 64 {
+                __poke64(b + i, __peek64(src + i) ^ __peek64(t + i))
+                i += 8
+            }
+            if opening != 0 {
+                aes_open4(k + XTS_BITS_DATA, b, q)
+            } else {
+                aes_seal4(k + XTS_BITS_DATA, b, q)
+            }
+            i := 0
+            loop i < 64 {
+                __poke64(dst + i, __peek64(b + i) ^ __peek64(t + i))
+                i += 8
+            }
+            xts_twice(t + 48, t)
+            src += 64
+            dst += 64
+        }
+        number += 1
+        n -= 1
+    }
+    __memset(q, 0, 192)
+    kfree(q)
+    return 1
+}
