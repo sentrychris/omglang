@@ -3884,7 +3884,7 @@ static int omg_os_stat(const char *path, int64_t *size, int64_t *mtime_ms) {
 typedef struct {
     const char *kind, *special;
     int64_t size, mtime, mode, uid, gid, links;
-    int64_t dev, inode, blocks, atime, ctime, rdev;
+    int64_t dev, inode, blocks, atime, ctime, rdev, block_size;
 } OmgFileInfo;
 
 #ifndef _WIN32
@@ -3947,6 +3947,7 @@ static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
     out->uid = out->gid = 0;    /* it has no numbers for these */
     out->special = "";
     out->rdev = 0;
+    out->block_size = 4096;        /* a page: what Windows writes at once */
     out->atime = omg_os_file_ms(d.ftLastAccessTime);
     /* The rest only an open file tells, which here means: opened to look
      * at it, not to read. Where that is refused, this is what is left. */
@@ -3999,6 +4000,7 @@ static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
     out->inode = (int64_t)st.st_ino;
     out->blocks = (int64_t)st.st_blocks;
     out->rdev = (int64_t)st.st_rdev;
+    out->block_size = (int64_t)st.st_blksize;
 #endif
     return 0;
 }
@@ -5058,6 +5060,7 @@ static Value omg_builtin_file_info2(Value path, Value follow) {
     omg_dict_set(out.v.d, "ctime", omg_int(at.ctime));
     omg_dict_set(out.v.d, "special", omg_str(at.special));
     omg_dict_set(out.v.d, "rdev", omg_int(at.rdev));
+    omg_dict_set(out.v.d, "block_size", omg_int(at.block_size));
     return out;
 }
 
@@ -5232,11 +5235,13 @@ static Value omg_builtin_terminal_size(Value n) {
 }
 
 /* disk_space(path): how large the disk is that a path is on, how much of
- * it is in use, and how much this user can still write, in bytes. */
+ * it is in use, and how much this user can still write, in bytes; then
+ * how many files it can hold and can still take (0 on Windows, which has
+ * no such limit), and the size of its blocks. */
 static Value omg_builtin_disk_space(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "disk_space() expects a path string");
     const char *full = omg_resolve_path(path.v.s->data);
-    int64_t total, used, left;
+    int64_t total, used, left, files = 0, files_left = 0, unit = 0;
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
     ULARGE_INTEGER mine, all, all_left;
@@ -5253,6 +5258,10 @@ static Value omg_builtin_disk_space(Value path) {
         ok = ok && GetDiskFreeSpaceExW(w, &mine, &all, &all_left);
     }
     DWORD e = GetLastError();
+    DWORD sectors, bytes, unused, clusters;
+    if (ok && GetDiskFreeSpaceW(w, &sectors, &bytes, &unused, &clusters)) {
+        unit = (int64_t)sectors * (int64_t)bytes;
+    }
     free(w);
     if (!ok) omg_panicf("ValueError", "cannot tell the space at '%s': os error %lu", full, (unsigned long)e);
     total = (int64_t)all.QuadPart;
@@ -5263,11 +5272,11 @@ static Value omg_builtin_disk_space(Value path) {
     /* Its statvfs counts blocks with 32 bits. */
     struct statfs at;
     int failed = statfs(full, &at);
-    int64_t unit = (int64_t)at.f_bsize;
+    unit = (int64_t)at.f_bsize;
 #else
     struct statvfs at;
     int failed = statvfs(full, &at);
-    int64_t unit = (int64_t)(at.f_frsize ? at.f_frsize : at.f_bsize);
+    unit = (int64_t)(at.f_frsize ? at.f_frsize : at.f_bsize);
 #endif
     if (failed) {
         omg_panicf("ValueError", "cannot tell the space at '%s': %s (os error %d)", full, strerror(errno), errno);
@@ -5275,6 +5284,8 @@ static Value omg_builtin_disk_space(Value path) {
     total = (int64_t)at.f_blocks * unit;
     used = (int64_t)(at.f_blocks - at.f_bfree) * unit;
     left = (int64_t)at.f_bavail * unit;
+    files = (int64_t)at.f_files;
+    files_left = (int64_t)at.f_ffree;
 #endif
     Value out;
     out.tag = OMG_DICT;
@@ -5282,6 +5293,9 @@ static Value omg_builtin_disk_space(Value path) {
     omg_dict_set(out.v.d, "total", omg_int(total));
     omg_dict_set(out.v.d, "used", omg_int(used));
     omg_dict_set(out.v.d, "free", omg_int(left));
+    omg_dict_set(out.v.d, "files", omg_int(files));
+    omg_dict_set(out.v.d, "files_free", omg_int(files_left));
+    omg_dict_set(out.v.d, "block_size", omg_int(unit));
     return out;
 }
 

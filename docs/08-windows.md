@@ -114,7 +114,8 @@ places where Windows shows through.
 | `process_kill` | Ends one process at once, as `process_stop` does. A negative number, elsewhere a process group, is a `ValueError`. |
 | `umask` | Always 0: Windows has nothing like it. |
 | `user_ids`, `file_set_owner`, `tcp_peer_user`, `process_start` with `user` | Raise a catchable `ValueError`: users have no numbers on Windows. |
-| `file_info`, `chmod` | The only permission Windows keeps is the one to write, so `mode` is `0o666`, `0o444` for a file that is read-only, and `0o777` for a directory. A directory mounted at a path counts as a link. `uid`, `gid` and `rdev` are 0. `dev` is the serial number of the volume. A file that may not even be looked at has `dev` and `inode` 0. |
+| `file_info`, `chmod` | The only permission Windows keeps is the one to write, so `mode` is `0o666`, `0o444` for a file that is read-only, and `0o777` for a directory. A directory mounted at a path counts as a link. `uid`, `gid` and `rdev` are 0, and `block_size` is always 4096. `dev` is the serial number of the volume. A file that may not even be looked at has `dev` and `inode` 0. |
+| `disk_space` | `files` and `files_free` are 0: Windows has no such limit. |
 | `make_link` | Needs the right to make links, which administrators have and everybody has in Developer Mode; otherwise a catchable `ValueError`. A link to a directory is taken away with `remove_dir`, one to a file with `file_remove`. |
 | `/dev/stdin`, `/dev/stdout`, `/dev/stderr` | `file_open` knows these three names. No other path below `/dev` means anything here. |
 | `"unix:<path>"` sockets | Work on Windows 10 (version 1803) and later. The programs at both ends have to be on the same machine. |
