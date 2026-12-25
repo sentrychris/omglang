@@ -55,106 +55,42 @@ fi
 # referee each other: the interpreter (bytecode on the OMG VM), a
 # built executable, the same through C where a C compiler is
 # installed, and JavaScript under node.
-section "Parity: omg --build vs omg <file.omg>"
+section "Parity: every example built, through C and as JavaScript"
 
-for src in "${EXAMPLES[@]}"; do
-    name=$(basename "$src" .omg)
-    bin="$TMPDIR_TEST/aot-$name"
-    if ! "$OMG_NATIVE" --build "$src" "$bin" >/dev/null 2>&1; then
-        fail "AOT build: $name"
-        continue
-    fi
-    # Run the example from the repo root so relative paths in the
-    # source resolve the same way for both.
-    nat_out=$("$OMG_NATIVE" "$src" 2>&1)
-    aot_out=$("$bin" 2>&1)
-    if [ "$nat_out" = "$aot_out" ]; then
-        pass "built == interpreted: $name"
-    else
-        fail "built == interpreted: $name" "stdout differs (truncated)"
-    fi
-done
-
+PARITY_WAYS="built"
 if [ "$(omg_default_target)" != c ] && [ -n "$(omg_c_compiler)" ]; then
-    section "Parity: omg --build --target c vs omg <file.omg>"
-    for src in "${EXAMPLES[@]}"; do
-        name=$(basename "$src" .omg)
-        bin="$TMPDIR_TEST/aotc-$name"
-        if ! "$OMG_NATIVE" --build "$src" "$bin" --target c >/dev/null 2>&1; then
-            fail "build through C: $name"
-            continue
-        fi
-        nat_out=$("$OMG_NATIVE" "$src" 2>&1)
-        aot_out=$("$bin" 2>&1)
-        if [ "$nat_out" = "$aot_out" ]; then
-            pass "built through C == interpreted: $name"
-        else
-            fail "built through C == interpreted: $name" "stdout differs (truncated)"
-        fi
-    done
+    PARITY_WAYS="$PARITY_WAYS through-C"
 fi
-
-# === native-js (OMG → JS, run via node) parity ========================
-# Skipped if `node` isn't installed — the JS backend is opt-in.
-
 if command -v node >/dev/null 2>&1; then
-    section "Parity: native-js (node) vs omg <file.omg>"
-    for src in "${EXAMPLES[@]}"; do
-        name=$(basename "$src" .omg)
-        jsfile="$TMPDIR_TEST/$name.js"
-        if ! "$OMG_NATIVE" --emit-js "$src" "$jsfile" >/dev/null 2>&1; then
-            fail "JS == interpreted: $name (--emit-js)"
-            continue
-        fi
-        nat_out=$("$OMG_NATIVE" "$src" 2>&1)
-        js_out=$(node "$jsfile" 2>&1)
-        if [ "$nat_out" = "$js_out" ]; then
-            pass "JS == interpreted: $name"
+    PARITY_WAYS="$PARITY_WAYS JS"
+fi
+
+# Run from the repo root, so that relative paths in the source resolve
+# the same way for all of them.
+parity_example() {
+    local src="$1" name way made expected actual
+    name=$(basename "$src" .omg)
+    expected=$("$OMG_NATIVE" "$src" 2>&1)
+    for way in $PARITY_WAYS; do
+        made=0
+        case "$way" in
+            built)
+                "$OMG_NATIVE" --build "$src" "$TMPDIR_TEST/built" >/dev/null 2>&1 && made=1
+                actual=$([ "$made" = 1 ] && "$TMPDIR_TEST/built" 2>&1) ;;
+            through-C)
+                "$OMG_NATIVE" --build "$src" "$TMPDIR_TEST/via-c" --target c >/dev/null 2>&1 && made=1
+                actual=$([ "$made" = 1 ] && "$TMPDIR_TEST/via-c" 2>&1) ;;
+            JS)
+                "$OMG_NATIVE" --emit-js "$src" "$TMPDIR_TEST/p.js" >/dev/null 2>&1 && made=1
+                actual=$([ "$made" = 1 ] && node "$TMPDIR_TEST/p.js" 2>&1) ;;
+        esac
+        if [ "$made" = 0 ]; then
+            fail "$way == interpreted: $name" "it does not build"
+        elif [ "$expected" = "$actual" ]; then
+            pass "$way == interpreted: $name"
         else
-            fail "JS == interpreted: $name" "stdout differs"
+            fail "$way == interpreted: $name" "stdout differs"
         fi
     done
-fi
-
-# === Toolchain self-rebuild ===========================================
-section "Parity: native toolchain self-rebuild"
-
-# The toolchain should be able to rebuild itself with nothing else
-# involved. We trigger a fresh build and check the resulting binary
-# runs, and that it is at its fixed point: the C that `omg` writes for
-# its own source must be the same before and after the rebuild. (The C
-# is compared, not the binary, because the binary records the absolute
-# paths of its sources and so differs from one checkout to the next.)
-"$OMG_NATIVE" --emit-c "$REPO_ROOT/src/omg.omg" "$TMPDIR_TEST/self-before.c" >/dev/null 2>&1
-build_out=$("$REPO_ROOT/scripts/build.sh" 2>&1)
-if echo "$build_out" | grep -q "Self-rebuild"; then
-    pass "build script chose self-rebuild path"
-else
-    fail "build script didn't self-rebuild" "$build_out"
-fi
-
-if "$OMG_NATIVE" --help >/dev/null 2>&1; then
-    pass "rebuilt omg works"
-else
-    fail "rebuilt omg is broken"
-fi
-"$OMG_NATIVE" --emit-c "$REPO_ROOT/src/omg.omg" "$TMPDIR_TEST/self-after.c" >/dev/null 2>&1
-if [ -s "$TMPDIR_TEST/self-before.c" ] && cmp -s "$TMPDIR_TEST/self-before.c" "$TMPDIR_TEST/self-after.c"; then
-    pass "self-rebuild is a fixed point (omg writes the same C for itself)"
-else
-    fail "self-rebuild is not a fixed point" \
-         "bin/omg was built from older sources; run scripts/build.sh and commit"
-fi
-
-# Where omg writes the executable itself there is a stronger statement:
-# rebuilding again gives the same file, byte for byte.
-case "$(omg_default_target)" in
-    linux-x64|windows-x64)
-        cp "$OMG_NATIVE" "$TMPDIR_TEST/omg-rebuilt-once"
-        "$REPO_ROOT/scripts/build.sh" >/dev/null 2>&1
-        if cmp -s "$OMG_NATIVE" "$TMPDIR_TEST/omg-rebuilt-once"; then
-            pass "a second rebuild is byte-identical"
-        else
-            fail "a second rebuild is byte-identical"
-        fi ;;
-esac
+}
+side_by_side parity_example "${EXAMPLES[@]}"

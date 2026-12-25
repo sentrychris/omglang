@@ -123,7 +123,11 @@ tests/run.sh                     # everything, before you commit
 scripts/check-bin.sh             # bin/ matches src/
 ```
 
-Suites, run as `tests/run.sh NAME...` (in this order when run whole):
+Suites, run as `tests/run.sh NAME...`. A full run takes about three
+minutes on four processors: suites run beside each other, except the last
+three, which run after the rest because the first two use every
+processor themselves and `rebuild` replaces `bin/omg`. Put a new suite
+in one of the two lists in `tests/run.sh`.
 
 | Suite | Checks |
 | ----- | ------ |
@@ -132,7 +136,6 @@ Suites, run as `tests/run.sh NAME...` (in this order when run whole):
 | `repl` | the REPL |
 | `syntax` | bad programs give one SyntaxError line, exit 1, no output file |
 | `regression` | specific old bugs |
-| `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
 | `tools` | the programs in `tools/`, interpreted and built |
 | `http` | the HTTP server library against real requests |
 | `db` | omgdb results and its file format |
@@ -140,9 +143,11 @@ Suites, run as `tests/run.sh NAME...` (in this order when run whole):
 | `browser` | the web browser's parts, offline; the JavaScript engine against Node's output |
 | `apps` | OMG-DOOM, OMG-Craft, OMG-GPT and Pulse: each one's own `_test.omg`, built |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
-| `scripts` | the rule for when a pull request can skip macOS |
+| `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side |
 | `docs` | links, headings and template tags in the Markdown pages |
-| `parity` | compiler compiled vs interpreted, examples every way, self-rebuild twice |
+| `conformance` | the corpus on the VM, x64, C and JS; x64-only strictness checks |
+| `parity` | compiler compiled vs interpreted, examples every way |
+| `rebuild` | the toolchain rebuilds itself twice and gets the same one |
 
 `tests/standalone.sh` (not in `run.sh`) checks the toolchain with no
 compiler installed. Checks that need `node` or a C compiler are skipped

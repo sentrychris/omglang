@@ -1,11 +1,13 @@
 #!/bin/bash
-# Top-level test runner. Sources each suite in turn, aggregates
-# pass/fail counts, prints a summary, and returns non-zero if anything
-# failed.
+# Top-level test runner. Sources the suites, several at a time,
+# aggregates pass/fail counts, prints a summary, and returns non-zero
+# if anything failed.
 #
 # Usage:
 #   tests/run.sh                 Run every suite
 #   tests/run.sh builtins        Run a single suite (no .sh extension)
+#   OMG_TEST_JOBS=1 tests/run.sh One thing at a time (normally as many
+#                                as there are processors)
 #
 # Exit codes:
 #   0  all tests passed
@@ -15,30 +17,39 @@
 set -u
 cd "$(dirname "$0")/.."
 
-# Suites in the order they should run. Cheaper / more focused first;
-# expensive parity checks last so a quick fail surfaces fast.
-SUITES=(
-    builtins
+# Suites that can run beside each other. They write only to their own
+# $TMPDIR_TEST and to files nobody else uses, and each listens on ports
+# of its own. The three that take longest come first, so that they do not
+# start last.
+BESIDE=(
+    apps
     ffi
+    video
+    builtins
     driver
     repl
     syntax
     regression
-    conformance
     tools
     http
     db
-    video
     browser
     gb
     gba
-    apps
     os
     os-boot
     web
     scripts
     docs
+)
+
+# Suites that run after those, one at a time: the first two keep every
+# processor busy themselves, and `rebuild` replaces bin/omg, which all
+# the others use.
+ALONE=(
+    conformance
     parity
+    rebuild
 )
 
 # Allow filtering: `tests/run.sh builtins repl`.
@@ -47,7 +58,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -v|--verbose) ;;  # accepted for old habits; nothing is hidden any more
         -h|--help)
-            grep '^# ' "$0" | sed 's/^# //'
+            sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
             exit 0
             ;;
         *) FILTER+=("$1") ;;
@@ -55,30 +66,47 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# Keep the chosen suites, each in the group it belongs to.
 if [ ${#FILTER[@]} -gt 0 ]; then
-    SUITES=("${FILTER[@]}")
+    beside=() alone=()
+    for suite in "${FILTER[@]}"; do
+        if [ ! -f "tests/$suite.sh" ]; then
+            echo "No such suite: $suite"
+            exit 2
+        fi
+        case " ${ALONE[*]} " in
+            *" $suite "*) alone+=("$suite") ;;
+            *) beside+=("$suite") ;;
+        esac
+    done
+    BESIDE=(${beside[@]+"${beside[@]}"})
+    ALONE=(${alone[@]+"${alone[@]}"})
 fi
 
 # Source the helper library before any suite so our colour vars and
 # counters are initialised exactly once.
 source tests/lib.sh
 
-# Each suite runs in this shell so PASS_COUNT etc. accumulate. Tempdir
-# is shared across suites for ease of cross-suite reuse, then cleaned.
-trap "rm -rf $TMPDIR_TEST" EXIT
+require_native_toolchain
+
+trap 'rm -rf "$TMPDIR_TEST"' EXIT
+trap '[ -z "$SIDE_PIDS" ] || kill $SIDE_PIDS; exit 130' INT TERM
 
 START=$(date +%s)
 echo "OMG test suite"
 echo "  repo:    $REPO_ROOT"
 echo "  tempdir: $TMPDIR_TEST"
 
-for suite in "${SUITES[@]}"; do
-    suite_file="tests/$suite.sh"
-    if [ ! -f "$suite_file" ]; then
-        echo -e "${RED}No such suite: $suite${NC}"
-        exit 2
-    fi
-    source "$suite_file"
+# What a suite prints is shown when it has finished, in the order above.
+# A suite on its own, or one of ALONE, prints as it goes.
+run_suite() { source "tests/$1.sh"; }
+if [ ${#BESIDE[@]} -eq 1 ]; then
+    run_suite "${BESIDE[0]}"
+elif [ ${#BESIDE[@]} -gt 1 ]; then
+    side_by_side run_suite "${BESIDE[@]}"
+fi
+for suite in ${ALONE[@]+"${ALONE[@]}"}; do
+    run_suite "$suite"
 done
 
 END=$(date +%s)
