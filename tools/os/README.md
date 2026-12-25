@@ -148,6 +148,8 @@ Other disks are only read, to see whether they hold OMGFS and how they are divid
 
 `Install OMG OS` in the list of programs, or `admin omg-install` in the terminal, puts the system on another disk of the computer, which then starts by itself, from a BIOS and from UEFI. It shows all disks and what is on them, and **everything on the chosen one is lost**. On Linux the same program makes an image file of any size. [`install/README.md`](install/README.md) says how it works and what keeps the other disks safe. Installing has been tested in QEMU only.
 
+An installed disk has room for two systems. `admin omg-update FILE` puts a new one beside the one that is running, which starts once and has to prove itself; if it does not, the old one comes back by itself. A disk that does not start any more is repaired from a stick. See [`update/README.md`](update/README.md).
+
 ---
 
 ## Architecture
@@ -162,6 +164,9 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 2 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
 | [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
+| [`tools/os/update/`](update/) | `omg-update`, update files and the keys that sign them, and the record of which system starts: see its [README](update/README.md) |
+| [`tools/os/build_update.omg`](build_update.omg) | Makes keys, and update files from the image of a system |
+| [`tools/os/kernel/trial.omg`](kernel/trial.omg) | A new system that has to prove itself, and `/dev/watchdog` |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 256-entry 64-bit IDT, turning interrupts off and on together with the kernel lock, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
@@ -249,6 +254,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
+| [`tools/os/efi/firmware.omg`](efi/firmware.omg) | What the two programs for UEFI share: the firmware's calls, messages, memory |
+| [`tools/os/efi/chooser.omg`](efi/chooser.omg) | On an installed disk, the program for UEFI that chooses which of two systems is started. The one for a BIOS is `build_chooser` in `build_os.omg` |
 | [`tools/os/efi/loader.omg`](efi/loader.omg) | The UEFI loader, not part of the kernel: chooses a graphics mode, turns the firmware's memory map into the BIOS's format, ends the firmware's services, and puts the kernel, page tables, GDT and `BOOT_INFO` where the BIOS boot loader puts them |
 
 ### Network
@@ -415,6 +422,8 @@ On a PC with HD Audio a program plays sound by writing samples to `/dev/dsp`, as
 - 170 milliseconds fit into it. Then a write waits, or fails with `EAGAIN` if the file was opened with `O_NONBLOCK`; `poll` says when there is room again. `SNDCTL_DSP_GETODELAY` tells how much has not been heard yet, and so does `delay` in `/proc/asound/card0/pcm0p/sub0/status`, for programs that cannot use `ioctl`.
 - Closing it does not wait, and what is left is still played. There is no recording and no `/dev/mixer`. The Sound Blaster 16 plays only the kernel's own notes, so without HD Audio the file does not exist.
 
+`/dev/watchdog` restarts the machine when nobody has written to it for a minute, as on Linux. It runs from the moment that a program opens it, only one can, and it stops when the last thing written before the file is closed is a `V`. For a system [on trial](update/README.md) it runs from the start.
+
 What the machine and its programs are doing is in files below `/proc`, in the format that Linux has for them, so that a program that shows it works on both:
 
 - `uptime`, `loadavg`, `stat` (processor time in hundredths of a second, switches between tasks, when the machine started), `meminfo`, `cpuinfo`, `version`, `mounts`, `net/status` ([Network](#network)), and in `sys/kernel` the names `hostname`, `ostype` and `osrelease`.
@@ -532,7 +541,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0000_0500` | 1 B | BIOS boot drive number saved by Stage 1 |
 | `0x0000_0600` – `0x0000_09FF` | 1 KiB | VESA VBE controller info (`0x0600`) & selected `ModeInfoBlock` (`0x0800`) |
 | `0x0000_5000` – `0x0000_5C03` | ~3 KiB | BIOS INT 15h E820 memory map (`0x5000` count + up to 128 × 24 B entries at `0x5004`) |
-| `0x0000_6000` – `0x0000_60FF` | 256 B | `BOOT_INFO` handoff block (`!OMGOS64` magic, VBE LFB address/geometry/RGB masks, E820 count, kernel/BSS sizes, OMGFS bounds, from UEFI the address of the ACPI RSDP at `+0x50`, 0 when unknown, and which disk this came from: a GUID at `+0x58`, what kind of GUID at `+0x68`, the kernel's sector at `+0x70`) |
+| `0x0000_6000` – `0x0000_60FF` | 256 B | `BOOT_INFO` handoff block (`!OMGOS64` magic, VBE LFB address/geometry/RGB masks, E820 count, kernel/BSS sizes, OMGFS bounds, from UEFI the address of the ACPI RSDP at `+0x50`, 0 when unknown, and which disk this came from: a GUID at `+0x58`, what kind of GUID at `+0x68`, the kernel's sector at `+0x70`, and on an installed disk which system this is at `+0x69` and its seconds on trial at `+0x6A`) |
 | `0x0000_7C00` – `0x0000_7DFF` | 512 B | Stage 1 MBR bootloader |
 | `0x0000_7E00` – `0x0000_8DFF` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `0x0001_0000` – `0x0001_3FFF` | 16 KiB | Stage 2 INT 13h disk bounce buffer (32 sectors per read) |
@@ -767,13 +776,13 @@ Every freshly built image has these files:
 10. `sysinfo.omg` — full hardware/OS telemetry report (`cpu_mhz()`, `pci_count()`, RAM, tasks, OMGFS, uptime — also verified during boot self-test)
 11. `bin/about` — a compiled program ([`programs/about.omg`](programs/about.omg)) that says where and when it runs (run by the boot self-test)
 12. `bin/fetch` — a program that gets a file from the web ([`programs/fetch.omg`](programs/fetch.omg))
-13. `bin/omg-install` — [the installer](install/README.md), and `usr/lib/boot/bios.bin` and `bootx64.efi`, the boot loaders with the kernel, which it writes to a disk
+13. `bin/omg-install` — [the installer](install/README.md), and in `usr/lib/boot` what it writes to a disk: `bios.bin` and `bootx64.efi`, the boot loaders with the kernel, and `choose.bin` and `choose.efi`, which choose one of [two systems](update/README.md)
 
 ---
 
 ## Running the Test Suite
 
-Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~4 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS 2 superblock & all 11 starter files, `image.omg` and `omgfs.omg` (compared with a model of a filesystem), Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
+Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~4 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS 2 superblock & all starter files, `image.omg` and `omgfs.omg` (compared with a model of a filesystem), Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
 
 ```sh
 tests/run.sh os

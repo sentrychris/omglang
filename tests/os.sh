@@ -864,6 +864,56 @@ else
 fi
 rm -f "$OS_W/disk.img" "$OS_W/efi.img"
 
+# === Updates =================================================================
+section "OMG-OS: updates (tools/os/update)"
+
+for os_p in update/update build_update; do
+    assert_eq "tools/os/$os_p.omg builds" "0" \
+        "$("$OMG_NATIVE" --build "tools/os/$os_p.omg" "$OS_W/$(basename "$os_p")" >/dev/null 2>&1; echo $?)"
+done
+rm -rf "$OS_W/up"
+mkdir -p "$OS_W/up/files"
+out=$("$OMG_NATIVE" --build tests/update/update_test.omg "$OS_W/update_test" 2>&1 \
+    && (umask 077; "$OS_W/update_test" "$OS_W/up/files" 2>&1) | tr -d '\r')
+OS_SUM=$(printf '%s\n' "$out" | sed -n 's/^PASS \[update\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
+if [ -n "$OS_SUM" ] && [ -n "$OMG_WINDOWS" ]; then
+    # Files have no permissions there, so nothing can be installed.
+    pass "a damaged file, and what is wrong in a signed one: $OS_SUM checks"
+elif [ -n "$OS_SUM" ]; then
+    pass "a damaged file, every write that fails, a power cut at any step: $OS_SUM checks"
+else
+    fail "a damaged file, every write that fails, a power cut at any step" "$(printf '%s\n' "$out" | tail -n 25)"
+fi
+if command -v openssl >/dev/null; then
+    assert_eq "OpenSSL says that a signature is right" "Verified OK" "$(cd "$OS_W/up/files" \
+        && openssl dgst -sha256 -verify key.der -keyform DER -signature signature.der signed 2>&1)"
+fi
+
+# The two commands. There is nothing to update here, but a file can be looked at.
+OS_UP="$OS_W/up"
+(cd "$OS_UP" && "$OS_W/build_update" --new-key good && "$OS_W/build_update" --new-key other) >/dev/null 2>&1
+assert_contains "a key is never written over" "is there already" "$(cd "$OS_UP" && "$OS_W/build_update" --new-key good 2>&1)"
+[ -n "$OMG_WINDOWS" ] || assert_eq "a secret key is for its owner only" "600" "$(stat -c %a "$OS_UP/good.key" 2>/dev/null || stat -f %Lp "$OS_UP/good.key")"
+assert_contains "an update is made from an image" "7 files, " "$("$OS_W/build_update" --key "$OS_UP/good.key" \
+    --name "The next one" --when 1800000000 "$OS_W/omgos.img" "$OS_UP/next.update" 2>&1)"
+assert_contains "whoever has the key can read it" "The next one, made 2027-01-15, 7 files, " \
+    "$("$OS_W/update" --key "$OS_UP/good.pub" --check "$OS_UP/next.update" 2>&1)"
+assert_contains "without it nobody trusts it" "signed with the key 'good', which this system does not know" \
+    "$("$OS_W/update" --key "$OS_UP/other.pub" --check "$OS_UP/next.update" 2>&1)"
+sed 's/ other / good /' "$OS_UP/other.pub" > "$OS_UP/false.pub"
+assert_contains "nor with another one of the same name" "is not what was signed with the key 'good'" \
+    "$("$OS_W/update" --key "$OS_UP/false.pub" --check "$OS_UP/next.update" 2>&1)"
+for os_do in "$OS_UP/next.update" --back --works --when-up ""; do
+    out=$("$OS_W/update" --key "$OS_UP/good.pub" $os_do 2>&1)
+    os_rc=$?
+    if [ "$os_do" = --when-up ]; then
+        assert_eq "at the start of another system it has nothing to do" "0 " "$os_rc $out"
+    else
+        assert_contains "'omg-update${os_do:+ ${os_do##*/}}' is for an installed OMG OS" "this is not an installed OMG OS" "$out"
+    fi
+done
+rm -rf "$OS_UP"
+
 # === Launcher Scripts ========================================================
 section "OMG-OS: launcher scripts"
 

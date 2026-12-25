@@ -1,0 +1,227 @@
+;;;omg
+
+# tools/os/update/apply.omg
+#
+# Puts a new system beside the one that is running, and says that it is to be tried.
+# Asks nothing and prints nothing: update.omg does that.
+#
+# Where that happens is a dict, so that tests can do it anywhere:
+#
+#   start      the partition that the disk starts from, with read(at, n) and
+#              write(at, bytes): slots.omg
+#   running    the slot of the system that is running
+#   root       what is in front of /system/1 and /system/2: "", or a directory
+#   to_disk()  returns when everything written to files so far is on the disk, and what
+#              is read after it comes from there
+#
+# The order is what makes it safe. Nothing of the running system is touched. Before
+# the first change to the other slot both copies of the record say that this one works
+# and that there is nothing to try, and only when all of the new system is on the disk
+# and has been read back does the record say that it is to be tried. So whenever the
+# power goes, the running system is the one that starts.
+
+import "keys.omg" as keys
+import "slots.omg" as slots
+import "../../browser/sha.omg" as sha
+
+alloc WAIT := 300                       # seconds for a new system to prove itself
+alloc BLOCK := 4096                     # of OMGFS
+alloc MARGIN := 4_194_304               # bytes that stay free: for directories, and to go on with
+
+proc other(slot) { return 3 - slot }
+
+proc home(at, slot) { return f"{at.root}/system/{slot}" }
+
+# The record, or an error when this is not an installed system.
+proc record(at) {
+    alloc rec := slots.read(at.start, 0)
+    if rec == none { panic("this disk has no record of its systems") }
+    return rec
+}
+
+# "" or why there can be no update now.
+proc fault(at) {
+    alloc rec := record(at)
+    if rec.works != at.running {
+        if rec.trying == at.running { return "this system has not said yet that it works" }
+        return "the system that is running is not the one that starts by itself"
+    }
+    return ""
+}
+
+proc _remove(path) {
+    alloc info := file_info(path, false)
+    if info == none { return none }
+    if info.kind == "dir" {
+        for name in read_dir(path) { _remove(path + "/" + name) }
+        remove_dir(path)
+    } else {
+        file_remove(path)
+    }
+    return none
+}
+
+proc _write_file(path, b, mode) {
+    alloc h := file_open(path, "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+    chmod(path, mode)
+    return none
+}
+
+proc _read_file(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+# How many bytes everything in a directory takes up on the disk.
+proc _taken(path) {
+    alloc info := file_info(path, false)
+    if info == none { return 0 }
+    if info.kind != "dir" { return _blocks(info.size) }
+    alloc n := BLOCK
+    for name in read_dir(path) { n += _taken(path + "/" + name) }
+    return n
+}
+
+proc _blocks(size) { return (size + BLOCK - 1) // BLOCK * BLOCK }
+
+# "" or why the files of `pack` do not fit where slot `slot` has its own.
+proc _room_fault(at, pack, slot) {
+    alloc need := MARGIN
+    for file in pack.files { need += "link" in file ? BLOCK : _blocks(file.size) }
+    alloc have := disk_space(at.root + "/system").free + _taken(home(at, slot))
+    if have >= need { return "" }
+    return f"the disk is too full: another {(need - have) // 1_000_000 + 1} MB have to be free"
+}
+
+# A directory that everybody may look into, whatever the umask is.
+proc _make_dir(path) {
+    make_dir(path)
+    chmod(path, 0o755)
+    return none
+}
+
+# Whether all the files of `pack` are in the directory as they should be.
+proc _is_there(dir, pack, say) {
+    for i, file in pack.files {
+        say("Checking", i + 1, length(pack.files))
+        alloc path := dir + file.path
+        alloc info := file_info(path, false)
+        if info == none { return false }
+        for i, c in file.path {
+            if c == "/" and file_info(dir + file.path[:i], false).mode & 0o777 != 0o755 { return false }
+        }
+        if "link" in file {
+            if info.kind != "link" or link_target(path) != file.link { return false }
+            continue
+        }
+        if info.kind != "file" or info.size != file.size or info.mode & 0o777 != file.mode { return false }
+        if keys.hex_of(sha.sha256(_read_file(path))) != file.sha256 { return false }
+    }
+    return true
+}
+
+proc _copy(dir, pack, say) {
+    alloc made := {}
+    alloc inside := pack.contents()
+    for i, file in pack.files {
+        alloc path := dir + file.path
+        alloc at := length(dir)
+        # Every directory on the way, the one of the system first.
+        for c in file.path {
+            if c == "/" and not (path[:at] in made) {
+                _make_dir(path[:at])
+                made[path[:at]] := true
+            }
+            at += 1
+        }
+        if "link" in file {
+            make_link(file.link, path)
+        } else {
+            _write_file(path, inside.next(file), file.mode)
+        }
+        say("Copying", i + 1, length(pack.files))
+    }
+    return none
+}
+
+# Install `pack` (pack.omg), whose signature has been checked. It has `wait` seconds
+# to prove itself. say(what, done, of) is called again and again.
+proc install(at, pack, wait, say) {
+    alloc wrong := fault(at)
+    if wrong != "" { panic(wrong) }
+
+    # Before anything is changed: whether all of it can be read, and has room.
+    alloc slot := other(at.running)
+    wrong := _room_fault(at, pack, slot)
+    if wrong != "" { panic(wrong) }
+    alloc count := length(pack.files)
+    alloc inside := pack.contents()
+    for i, file in pack.files {
+        if not ("link" in file) { inside.next(file) }
+        say("Reading", i + 1, count)
+    }
+
+    alloc rec := record(at)
+    rec.trying := 0
+    rec.tried := false
+    rec.failed := 0
+    rec.names[slot - 1] := "empty"
+    slots.write_both(at.start, 0, rec)
+    slots.clear(at.start, 0, slot)
+
+    alloc dir := home(at, slot)
+    say("Removing", 0, 1)
+    _remove(dir)
+    alloc whole := false
+    try {
+        _copy(dir, pack, say)
+        at.to_disk()
+        if not _is_there(dir, pack, say) { panic(slots.bad) }
+        whole := true
+    } finally {
+        # Half a system is of no use, and takes room.
+        if not whole {
+            try { _remove(dir) } except e { }
+        }
+    }
+    slots.fill(at.start, 0, slot, _read_file(dir + "/usr/lib/boot/bios.bin"), _read_file(dir + "/usr/lib/boot/bootx64.efi"))
+
+    # Now, and not before.
+    rec.names[slot - 1] := pack.name
+    rec.trying := slot
+    rec.wait := wait
+    slots.write(at.start, 0, rec)
+    say("Done", 1, 1)
+    return none
+}
+
+# The running system works, and is the one to start from now on.
+proc works(at) {
+    alloc rec := record(at)
+    rec.works := at.running
+    if rec.failed == at.running { rec.failed := 0 }
+    # Another one that was tried before this one started did not prove itself.
+    alloc lost := slots.given_up(rec, at.running)
+    rec.failed := lost
+    rec.trying := 0
+    rec.tried := false
+    slots.write_both(at.start, 0, rec)
+    return none
+}
+
+# Start the other system next time, as one that has to prove itself again.
+proc back(at) {
+    alloc rec := record(at)
+    alloc slot := other(at.running)
+    if file_info(home(at, slot) + "/usr/lib/boot/bios.bin", false) == none or rec.names[slot - 1] == "empty" {
+        panic("there is no other system on this disk")
+    }
+    if rec.works != at.running { panic(fault(at)) }
+    rec.trying := slot
+    rec.tried := false
+    rec.failed := 0
+    if rec.wait == 0 { rec.wait := WAIT }
+    slots.write(at.start, 0, rec)
+    return none
+}

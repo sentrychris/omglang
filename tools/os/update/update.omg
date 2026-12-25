@@ -1,0 +1,357 @@
+;;;omg
+
+# tools/os/update/update.omg
+#
+# omg-update: a new system beside the one that is running, which is tried once and
+# has to prove itself. See README.md.
+
+import "apply.omg" as apply
+import "keys.omg" as keys
+import "pack.omg" as pack
+import "release.omg" as release
+import "slots.omg" as slots
+import "../install/targets.omg" as targets
+import "../../init/control.omg" as control
+import "../../lib/clock.omg" as clock
+import "std/json" as json
+
+alloc USAGE := "Usage: omg-update                  show the two systems on this disk
+       omg-update FILE             install the system in this file beside this one
+       omg-update --check FILE     only say what is in the file, and who signed it
+       omg-update --back           start the other system next time
+       omg-update --works          keep the system that is running
+
+A new system is started once. If it does not prove itself, because it does not
+start or its services do not run, the one before it comes back.
+
+  --key FILE      also trust this key, as well as those in /usr/lib/update-keys
+                  and /etc/update-keys
+  --older         also install a system that is older than this one
+  --wait SECONDS  how long a new system has to prove itself (default: 300)"
+
+alloc KEY_DIRS := ["/usr/lib/update-keys", "/etc/update-keys"]
+alloc SAID := "/run/omg-update.json"    # for programs that may not read the disk
+alloc TOLD := "/var/lib/omg-update/told"
+alloc STEADY := 20                      # so many seconds all services have to run
+
+proc fail(text) { exit_with_error("omg-update: " + text) }
+
+# The text of an error, without its kind.
+proc why(e) {
+    alloc at := str_find(e, ": ")
+    return at < 0 ? e : e[at + 2:]
+}
+
+proc text_of(file) {
+    alloc h := file_open(file, "r")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+proc options() {
+    alloc o := {do: "", file: "", key: "", older: false, wait: apply.WAIT}
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        i += 1
+        if a == "-h" or a == "--help" {
+            emit USAGE
+            exit(0)
+        }
+        if a == "--older" {
+            o.older := true
+        } elif a in ["--check", "--back", "--works", "--when-up"] {
+            if o.do != "" { fail(f"{o.do} or {a}?") }
+            o.do := a
+        } elif a in ["--key", "--wait"] {
+            if i == length(args) { fail(f"{a} needs something behind it") }
+            if a == "--key" { o.key := args[i] } else { o.wait := seconds(args[i]) }
+            i += 1
+        } elif a[:1] == "-" or o.file != "" {
+            fail(f"what does '{a}' mean? See omg-update --help")
+        } else {
+            o.file := a
+        }
+    }
+    if (o.do == "" or o.do == "--check") != (o.file != "") and o.do != "" { fail("see omg-update --help") }
+    return o
+}
+
+proc seconds(text) {
+    alloc n := 0
+    for c in text {
+        alloc d := str_find("0123456789", c)
+        if d < 0 or n > 65_535 { fail(f"'{text}' is no number of seconds") }
+        n := n * 10 + d
+    }
+    if n < 60 or n > 65_535 { fail("the time to prove itself is from 60 to 65535 seconds") }
+    return n
+}
+
+# --- this computer ---------------------------------------------------------------------
+
+proc words_of(text) {
+    alloc out := []
+    alloc word := ""
+    for c in text + " " {
+        if c != " " and c != "\n" {
+            word += c
+        } elif word != "" {
+            append(out, word)
+            word := ""
+        }
+    }
+    return out
+}
+
+# What the boot loader said: {slot, trial}. Slot 0 is a system without a second one.
+proc started() {
+    alloc said := []
+    try { said := words_of(text_of("/proc/cmdline")) } except e { }
+    return {slot: "slot=1" in said ? 1 : "slot=2" in said ? 2 : 0, trial: "trial" in said}
+}
+
+# The first partition of the disk that has the files. They are in the third.
+proc start_partition() {
+    alloc words := words_of(text_of("/proc/mounts"))
+    for i, w in words {
+        if w == "/" and i > 0 and words[i - 1][:5] == "/dev/" {
+            alloc name := words[i - 1]
+            alloc last := length(name) - 1
+            if name[last] == "3" { return name[:last] + "1" }
+        }
+    }
+    panic("this system is not on a disk that has a partition to start from")
+}
+
+# This computer for apply.omg.
+proc here(slot) {
+    if not targets.on_omg_os() or slot == 0 { fail("this is not an installed OMG OS: it has no room for a second system") }
+    if user_ids().uid != 0 { fail("only root can do this. Try: admin omg-update") }
+    alloc file := start_partition()
+    alloc back := file_open(file, "rb")
+    alloc out := file_open(file, "wb")
+    return {
+        start: {
+            read: proc(at, n) {
+                file_seek(back, at)
+                alloc b := file_read(back, n)
+                if length(b) != n { panic(f"{file} cannot be read") }
+                return b
+            },
+            write: proc(at, b) {
+                file_seek(out, at)
+                file_write(out, b)
+            },
+        },
+        running: slot,
+        root: "",
+        to_disk: proc() {
+            write_text("/proc/sysrq-trigger", "s")
+            write_text("/proc/sys/vm/drop_caches", "3")
+        },
+    }
+}
+
+proc write_text(file, text) {
+    alloc h := file_open(file, "w")
+    try { file_write(h, text) } finally { file_close(h) }
+    return none
+}
+
+# Two at the same time would write into the same files. Whoever listens here is the
+# only one, until it ends.
+proc only_one() {
+    alloc at := "unix:/run/omg-update"
+    try {
+        tcp_close(tcp_connect(at, 0))
+    } except e {
+        try { file_remove("/run/omg-update") } except e2 { }
+        return tcp_listen(at, 0)
+    }
+    fail("another omg-update is at work")
+}
+
+# --- keys --------------------------------------------------------------------------------
+
+# The keys that updates may be signed with.
+proc trusted(more) {
+    alloc out := []
+    for dir in KEY_DIRS {
+        if not is_dir(dir) { continue }
+        for name in read_dir(dir) {
+            if name[length(name) - 4:] != ".pub" { continue }
+            try { append(out, keys.read_public(text_of(dir + "/" + name))) } except e { emit f"{dir}/{name}: {why(e)}" }
+        }
+    }
+    if more != "" {
+        try { append(out, keys.read_public(text_of(more))) } except e { fail(f"{more}: {why(e)}") }
+    }
+    return out
+}
+
+proc date(when) {
+    alloc f := clock.date_of(when // 86400)
+    return f"{f[0]}-{clock.two(f[1])}-{clock.two(f[2])}"
+}
+
+# The update in a file, signed by somebody who may do that.
+proc open_update(o) {
+    alloc u := none
+    try { u := pack.open(file_open(o.file, "rb")) } except e { fail(f"{o.file}: {why(e)}") }
+    alloc who := [k for k in trusted(o.key) if k.name == u.key]
+    if length(who) == 0 { fail(f"{o.file} is signed with the key '{u.key}', which this system does not know") }
+    if length([1 for k in who if u.signed_by(k)]) == 0 { fail(f"{o.file} is not what was signed with the key '{u.key}'") }
+    return u
+}
+
+# --- what it does ---------------------------------------------------------------------------
+
+proc show(slot) {
+    alloc at := here(slot)
+    alloc rec := apply.record(at)
+    alloc other := apply.other(slot)
+    emit f"Running:  system {slot}, {rec.names[slot - 1]}{rec.works == slot ? "" : rec.trying == slot ? ", on trial" : ", this once"}"
+    alloc state := rec.works == other ? ", starts by itself" : ""
+    if slots.given_up(rec, slot) == other {
+        state := ", was tried and did not prove itself"
+    } elif rec.trying == other and not rec.tried {
+        state := ", is tried at the next start"
+    }
+    emit f"Other:    system {other}, {rec.names[other - 1]}{state}"
+    return none
+}
+
+# A line for each step, with the percentages it comes past.
+proc progress() {
+    alloc st := {what: "", tenth: 0}
+    return proc(what, done, all) {
+        if what != st.what {
+            if st.what != "" { emit "" }
+            print(what)
+            st.what := what
+            st.tenth := 0
+        }
+        if what == "Done" {
+            emit "."
+            return none
+        }
+        loop st.tenth < done * 10 // all and st.tenth < 10 {
+            st.tenth += 1
+            print(f" {st.tenth * 10}%")
+        }
+    }
+}
+
+proc install(o, slot) {
+    alloc at := here(slot)
+    alloc lock := only_one()
+    alloc u := open_update(o)
+    alloc mine := {when: 0}
+    try { mine := release.of(text_of(release.FILE)) } except e { }
+    emit f"{u.name}, made {date(u.when)}, signed by {u.key}"
+    if u.when < mine.when and not o.older {
+        fail(f"that is older than this system, which was made {date(mine.when)}. With --older it is installed all the same")
+    }
+    try { apply.install(at, u, o.wait, progress()) } except e { fail(why(e)) }
+    emit "It is tried at the next start. If it does not prove itself, this one comes back."
+    return none
+}
+
+# --- proving itself -----------------------------------------------------------------------
+
+# Whether the services that come with the system are up, and have been for `ms`: "" if so,
+# and otherwise what is missing. Those that somebody added are not its fault.
+proc missing(ms) {
+    alloc said := none
+    try { said := control.ask("", {"do": "list"}) } except e { return "init does not answer" }
+    alloc own := [n[:length(n) - 5] for n in read_dir("/usr/lib/services")]
+    for s in said.services {
+        if not (s.name in own) or s.name == "update" { continue }
+        if s.state == "running" and s.for_ms < ms { return f"{s.name} has only just started" }
+        if not (s.state in ["running", "done", "off", "stopped"]) { return f"{s.name} is {s.state}" }
+        if s.state == "running" and s.ready != "" and not file_exists(s.ready) { return f"{s.name} is not ready" }
+    }
+    return ""
+}
+
+# The watchdog has run since the start of a system on trial (trial.omg in the kernel).
+proc keep(slot) {
+    apply.works(here(slot))
+    if started().trial { write_text("/dev/watchdog", "V") }
+    return none
+}
+
+# What everybody may know about the systems on this disk, for the desktop. `news` is
+# "works" or "failed" from the start at which that turned out until the next one.
+proc tell(slot, proved) {
+    alloc rec := apply.record(here(slot))
+    alloc failed := slots.given_up(rec, slot)
+    alloc news := proved ? "works" : ""
+    if failed != 0 and not proved {
+        # Which record had it, when that was said last.
+        alloc told := ""
+        try { told := text_of(TOLD) } except e { }
+        if told != f"{rec.serial}\n" {
+            news := "failed"
+            make_dir(TOLD[:length(TOLD) - 5])
+            write_text(TOLD, f"{rec.serial}\n")
+        }
+    }
+    write_text(SAID + ".new", json.stringify({running: slot, works: rec.works, trying: rec.trying, failed: failed, news: news, names: rec.names}) + "\n")
+    chmod(SAID + ".new", 0o644)
+    file_rename(SAID + ".new", SAID)
+    return none
+}
+
+# The service `update` runs this at every start.
+proc when_up(slot) {
+    if slot == 0 { return none }
+    alloc trial := started().trial
+    if trial {
+        # Not only at one moment: a program that crashes again and again is ready
+        # now and then.
+        alloc last := ""
+        alloc good := 0
+        loop good < STEADY {
+            alloc now := missing(good * 1000)
+            good := now == "" ? good + 1 : 0
+            if now != "" and now != last { emit f"not yet: {now}" }
+            last := now
+            sleep_ms(1000)
+            # Somebody has said by hand that it works, and may have said more since.
+            if not started().trial { return none }
+        }
+        keep(slot)
+        emit "this system works"
+    }
+    return tell(slot, trial)
+}
+
+proc main() {
+    alloc o := options()
+    if o.do == "--check" {
+        alloc u := open_update(o)
+        alloc inside := u.contents()
+        try {
+            for file in u.files { if not ("link" in file) { inside.next(file) } }
+        } except e { fail(f"{o.file}: {why(e)}") }
+        emit f"{u.name}, made {date(u.when)}, {length(u.files)} files, {u.size // 1_000_000} MB, signed by {u.key}"
+        return none
+    }
+    alloc slot := started().slot
+    if o.file != "" { return install(o, slot) }
+    if o.do == "--when-up" { return when_up(slot) }
+    if o.do == "--works" {
+        keep(slot)
+        emit "This system is started from now on."
+        return tell(slot, false)
+    }
+    if o.do == "--back" {
+        try { apply.back(here(slot)) } except e { fail(why(e)) }
+        emit "The other system is tried at the next start."
+        return none
+    }
+    return show(slot)
+}
+
+main()

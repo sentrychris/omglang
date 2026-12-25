@@ -1,0 +1,381 @@
+;;;omg
+
+# tests/update/update_test.omg
+#
+# Update files and what omg-update does with them (tools/os/update), without a machine:
+# the files of the systems go to a directory, and the partition that a disk starts
+# from is only in memory and fails. Run from the root of the repository:
+#
+#     omg --build tests/update/update_test.omg update_test
+#     ./update_test EMPTY-DIRECTORY
+#
+# It leaves key.der, signature.der and signed in there, for OpenSSL to check.
+
+import "std/test" as test
+import "../../tools/browser/pk.omg" as pk
+import "../../tools/os/install/engine.omg" as engine
+import "../../tools/os/update/apply.omg" as apply
+import "../../tools/os/update/keys.omg" as keys
+import "../../tools/os/update/pack.omg" as pack
+import "../../tools/os/update/release.omg" as release
+import "../../tools/os/update/slots.omg" as slots
+import "../installer/pretend.omg" as pretend
+
+alloc t := test.suite("update")
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+alloc dir := args[1]
+
+proc fault_of(work) {
+    try {
+        work()
+        return ""
+    } except e {
+        return e
+    }
+}
+
+proc says(what, work, part) {
+    alloc got := fault_of(work)
+    return t.check(str_find(got, part) >= 0, f"{what}: '{got}'")
+}
+
+# --- signatures -------------------------------------------------------------------------
+
+# The example of RFC 6979, A.2.5.
+alloc known := {name: "rfc", bytes: pk.hex_bytes("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")}
+same("the public key of the example", keys.hex_of(keys.public_of(known).bytes),
+    "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+same("its first signature", keys.hex_of(keys.sign(known, string_bytes("sample"))),
+    "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+same("its second one", keys.hex_of(keys.sign(known, string_bytes("test"))),
+    "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+
+alloc pair := keys.new_pair("tests")
+alloc secret := keys.read_secret(pair.secret)
+alloc public := keys.read_public(pair.public)
+alloc stranger := keys.read_public(keys.new_pair("tests").public)
+same("a pair belongs together", keys.public_of(secret).bytes, public.bytes)
+holds("two pairs are different", stranger.bytes != public.bytes)
+says("a secret key is no public one", proc() { keys.read_public(pair.secret) }, "not such a key")
+says("nor is half a line", proc() { keys.read_public(pair.public[:80]) }, "not such a key")
+says("a key needs a sensible name", proc() { keys.new_pair("a b") }, "cannot be the name")
+for text in ["", "x", "a longer message, of more than one block: " + pair.public] {
+    alloc b := string_bytes(text)
+    alloc s := keys.sign(secret, b)
+    holds("a signature is right", keys.is_signed(public, b, s))
+    holds("but not for somebody else", not keys.is_signed(stranger, b, s))
+    holds("nor for another message", not keys.is_signed(public, b + to_bytes([0]), s))
+    holds("nor without its end", not keys.is_signed(public, b, s[:63]))
+}
+proc save(name, b) {
+    alloc h := file_open(dir + "/" + name, "wb")
+    file_write(h, b)
+    file_close(h)
+}
+proc der_number(b) {
+    alloc from := 0
+    loop b[from] == 0 { from += 1 }
+    alloc n := (b[from] >= 128 ? [0] : []) + b[from:]
+    return [2, length(n)] + n
+}
+alloc checked := keys.sign(secret, string_bytes("for OpenSSL\n"))
+alloc both := der_number(checked[:32]) + der_number(checked[32:])
+save("signed", string_bytes("for OpenSSL\n"))
+save("signature.der", to_bytes([0x30, length(both)] + both))
+save("key.der", pk.hex_bytes("3059301306072a8648ce3d020106082a8648ce3d030107034200") + public.bytes)
+holds("nothing but zeros is no signature", not keys.is_signed(public, string_bytes("x"), bytes_repeat(0, 64)))
+
+# --- what a system says about itself -----------------------------------------------------
+
+same("name and time", release.of(release.text("OMG OS, 2026-12-25", 1_798_156_800)), {name: "OMG OS, 2026-12-25", when: 1_798_156_800})
+same("nothing", release.of(""), {name: "OMG OS", when: 0})
+same("nonsense", release.of("PRETTY_NAME=x\nBUILD_ID=12a\n"), {name: "x", when: 0})
+
+# --- update files --------------------------------------------------------------------------
+
+proc made(system) {
+    alloc out := {b: to_bytes([])}
+    pack.make(system, "Second", 1_700_000_100, secret, proc(b) { out.b := out.b + b }, proc(done, all) { return none })
+    return out.b
+}
+
+proc opened(bytes) {
+    alloc file := dir + "/test.update"
+    alloc h := file_open(file, "wb")
+    file_write(h, bytes)
+    file_close(h)
+    return pack.open(file_open(file, "rb"))
+}
+
+# All that has to be right before anything is installed, and what is installed then.
+proc accept(bytes) {
+    alloc u := opened(bytes)
+    if not u.signed_by(public) { panic("not signed") }
+    alloc inside := u.contents()
+    return {list: u, bytes: {f.path: inside.next(f) for f in u.files if not ("link" in f)}}
+}
+
+alloc good := made(pretend.system)
+alloc u := accept(good).list
+same("its name", [u.name, u.when, u.key], ["Second", 1_700_000_100, "tests"])
+same("its files", [f.path for f in u.files], [f.path for f in pretend.system.files])
+holds("somebody else has not signed it", not u.signed_by(stranger))
+same("what is in them", accept(good).bytes, pretend.contents)
+# Every byte of the start and the list counts. One in a file is seen, or it is one that
+# says nothing about what the file has in it, like the last four, its length.
+alloc list_end := 20 + (good[16] | good[17] << 8 | good[18] << 16)
+alloc places := [i for i in 0..list_end + 64 if i < 40 or i % 37 == 0 or i >= list_end]
+alloc place := list_end + 64
+for file in u.files {
+    if "link" in file { continue }
+    append(places, place + file.packed // 2)
+    append(places, place + file.packed - 1)
+    place += file.packed
+}
+same("nothing is behind the last file", place, length(good))
+proc is_missed(i) {
+    alloc changed := good[:]
+    changed[i] := changed[i] ^ 4
+    try {
+        return accept(changed).bytes != pretend.contents or i < list_end + 64
+    } except e {
+        return false
+    }
+}
+same(f"a change in any of {length(places)} places is seen", [i for i in places if is_missed(i)], [])
+alloc short := [n for n in [0, 10, 19, 20, 100, list_end, list_end + 63, length(good) - 1] if fault_of(proc() { accept(good[:n]) }) == ""]
+same("and an end that is missing", short, [])
+
+for path in ["/bin/x", "/usr/lib/a.b/c", "/bin/.x"] { holds(f"{path} can be in it", pack.good_path(path)) }
+for path in ["", "/", "bin/x", "/bin", "/bin/", "/bin//x", "/bin/../etc/passwd", "/bin/.", "/usr/..", "/etc/passwd", "/binx/y", "/home/ada", "/usr/a/../../etc/x", "/bin/a\0b", 7] {
+    holds(f"{path} cannot", not pack.good_path(path))
+}
+# Signed, but wrong all the same.
+proc with_files(files) {
+    return fault_of(proc() { made_from(files) })
+}
+proc made_from(files) {
+    return accept(made({files: files, open: proc(file) { return {next: proc(n) { return bytes_repeat(65, n) }, close: proc() { return none }} }}))
+}
+same("a file and a link are fine", with_files([{path: "/bin/a", size: 5, mode: 0o755}, {path: "/bin/b", link: "a"}]), "")
+for [what, files] in [
+    ["a file outside of the system", [{path: "/etc/passwd", size: 5, mode: 0o644}]],
+    ["the same file twice", [{path: "/bin/a", size: 5, mode: 0o755}, {path: "/bin/a", size: 5, mode: 0o755}]],
+    ["a file in a file", [{path: "/bin/a", size: 5, mode: 0o755}, {path: "/bin/a/b", size: 5, mode: 0o755}]],
+    ["a file in a link", [{path: "/bin/a/b", size: 5, mode: 0o755}, {path: "/bin/a", link: "/etc"}]],
+    ["a link to nothing", [{path: "/bin/a", link: ""}]],
+] {
+    holds(f"{what} is refused", str_find(with_files(files), "not an update") >= 0)
+}
+
+# --- the record ------------------------------------------------------------------------------
+
+proc memory(bytes, bad) {
+    alloc d := {bytes: bytes, writes: 0}
+    d.read := proc(at, n) { return d.bytes[at:at + n] }
+    d.write := proc(at, b) {
+        d.writes += 1
+        alloc what := bad(d.writes)
+        if what == "error" { panic("the write failed") }
+        if what != "lost" { bytes_copy(b, 0, d.bytes, at, length(b)) }
+        return none
+    }
+    return d
+}
+proc fine(k) { return "" }
+
+alloc disk := memory(bytes_repeat(0, 40 * 512), fine)
+same("no record", slots.read(disk, 0), none)
+alloc rec := slots.fresh(1, "First")
+slots.write(disk, 0, rec)
+same("the first", slots.read(disk, 0), {works: 1, trying: 0, tried: false, failed: 0, wait: 0, names: ["First", "empty"], serial: 1})
+rec.trying := 2
+rec.wait := 65_535
+rec.names[1] := "a name that is much too long for it"
+slots.write(disk, 0, rec)
+alloc read := slots.read(disk, 0)
+same("the newer one counts", [read.trying, read.wait, read.serial, read.names[1]], [2, 65_535, 2, "a name that is much too"])
+rec.names[1] := "A name that is cut in ö"
+slots.write(disk, 0, rec)
+same("a name ends with a whole character", slots.read(disk, 0).names[1], "A name that is cut in ")
+for i, at in slots.COPIES {
+    alloc hurt := memory(disk.bytes[:], fine)
+    hurt.bytes[at * 512 + 20] := hurt.bytes[at * 512 + 20] ^ 1
+    same("a damaged copy does not count", slots.read(hurt, 0).serial, 2 + i)
+    slots.write(hurt, 0, slots.fresh(1, "New"))
+    same("and is the one that is written over", slots.read(hurt, 0).names[0], "New")
+    holds("so both are whole again", [c for c in slots._copies(hurt, 0) if c == none] == [])
+}
+
+# The rest is about files with permissions, which Windows does not have. An update is only
+# ever installed on OMG OS.
+save("mode", to_bytes([]))
+chmod(dir + "/mode", 0o700)
+if file_info(dir + "/mode", false).mode & 0o777 != 0o700 {
+    t.finish()
+    exit(0)
+}
+
+# --- installing an update --------------------------------------------------------------------
+
+# A disk on which slot 1 has the small system, and `root` with its files.
+alloc start := memory(bytes_repeat(0, slots.COUNT * 512), fine)
+slots.write_both(start, 0, slots.fresh(1, "First"))
+slots.fill(start, 0, 1, pretend.bios, pretend.efi)
+alloc root := dir + "/root"
+make_dir(root + "/system/1/bin")
+alloc h := file_open(root + "/system/1/bin/mine", "w")
+file_write(h, "the running system")
+file_close(h)
+make_dir(root + "/system/1/usr/lib/boot")
+alloc h2 := file_open(root + "/system/1/usr/lib/boot/bios.bin", "wb")
+file_write(h2, pretend.bios)
+file_close(h2)
+
+# The next system, which starts from other files.
+alloc bios2 := pretend.bios[:]
+bios2[5000] := bios2[5000] ^ 1
+alloc efi2 := pretend.efi[:]
+efi2[5000] := efi2[5000] ^ 1
+alloc next_files := {}
+for path, b in pretend.contents { next_files[path] := b }
+next_files["/usr/lib/boot/bios.bin"] := bios2
+next_files["/usr/lib/boot/bootx64.efi"] := efi2
+alloc second := opened(made({files: pretend.system.files, open: proc(file) {
+    alloc at := 0
+    return {next: proc(n) { at += n return next_files[file.path][at - n:at] }, close: proc() { return none }}
+}}))
+
+proc place_with(disk, running) { return {start: disk, running: running, root: root, to_disk: proc() { return none }} }
+
+proc quiet(what, done, all) { return none }
+
+proc slot_bytes(disk, slot) { return disk.bytes[slot * slots.SLOT * 512:(slot + 1) * slots.SLOT * 512] }
+
+proc is_whole(slot) {
+    alloc home := f"{root}/system/{slot}"
+    # Everybody has to get in, whatever umask this runs with.
+    for dir in ["", "/bin", "/usr", "/usr/lib", "/usr/lib/boot"] { if file_info(home + dir, false).mode & 0o777 != 0o755 { return false } }
+    for file in second.files {
+        alloc info := file_info(home + file.path, false)
+        if info == none { return false }
+        if "link" in file {
+            if info.kind != "link" or link_target(home + file.path) != file.link { return false }
+            continue
+        }
+        if info.mode & 0o777 != 0o755 or apply._read_file(home + file.path) != next_files[file.path] { return false }
+    }
+    return true
+}
+
+alloc first_slot := slot_bytes(start, 1)
+alloc before := start.bytes[:]
+
+# What has to be true whenever the machine stops: the running system starts, unless all
+# of the new one is there.
+proc safe(what, disk) {
+    alloc r := slots.read(disk, 0)
+    holds(f"{what}: there is a record", r != none)
+    same(f"{what}: the running system works", r.works, 1)
+    holds(f"{what}: and is as it was", slot_bytes(disk, 1) == first_slot and apply._read_file(root + "/system/1/bin/mine") == string_bytes("the running system"))
+    if r.trying == 2 {
+        holds(f"{what}: only a whole system is tried", is_whole(2) and slots.whole(bios2[512:]) == disk.bytes[2 * slots.SLOT * 512:][:19 * 512])
+    }
+    return r
+}
+
+alloc one := memory(before[:], fine)
+apply.install(place_with(one, 1), second, 77, quiet)
+alloc r1 := safe("an update", one)
+same("it is to be tried", [r1.trying, r1.tried, r1.wait, r1.names], [2, false, 77, ["First", "Second"]])
+alloc count := one.writes
+proc bad_write(k, how) {
+    alloc d := memory(before[:], proc(i) { return i == k ? how : "" })
+    alloc fault := fault_of(proc() { apply.install(place_with(d, 1), second, 77, quiet) })
+    holds(f"write {k} of {count}: {how}, is said or does no harm", fault != "" or (how == "lost" and slots.read(d, 0).trying == 2))
+    safe(f"write {k} of {count}: {how}", d)
+}
+for k in 1..count + 1 { for how in ["error", "lost"] { bad_write(k, how) } }
+
+# The power goes while files are copied.
+alloc steps := {n: 0}
+apply.install(place_with(memory(before[:], fine), 1), second, 77, proc(what, done, all) { steps.n += 1 })
+proc cut_off(k) {
+    alloc d := memory(before[:], fine)
+    alloc seen := {n: 0}
+    fault_of(proc() {
+        apply.install(place_with(d, 1), second, 77, proc(what, done, all) {
+            seen.n += 1
+            if seen.n == k { panic("the power goes") }
+        })
+    })
+    same(f"cut off at step {k}: nothing is tried", safe(f"cut off at step {k} of {steps.n}", d).trying, 0)
+}
+for k in 1..steps.n { cut_off(k) }
+
+# One that does not fit.
+says("there has to be room", proc() {
+    if apply._room_fault(place_with(memory(before[:], fine), 1), second, 2) != "" { panic("a small one fits") }
+    panic(apply._room_fault(place_with(memory(before[:], fine), 1), {files: [{path: "/bin/a", size: 1 << 50}]}, 2))
+}, "the disk is too full")
+
+# A file that is not on the disk as it should be.
+alloc spoilt := memory(before[:], fine)
+alloc place2 := place_with(spoilt, 1)
+place2.to_disk := proc() {
+    alloc f := file_open(root + "/system/2/bin/tool", "wb")
+    file_write(f, bytes_repeat(1, 70_000))
+    file_close(f)
+}
+says("a disk that loses a file", proc() { apply.install(place2, second, 77, quiet) }, "does not keep")
+same("and then nothing is tried", safe("a disk that loses a file", spoilt).trying, 0)
+holds("and half a system does not stay", not file_exists(root + "/system/2/bin"))
+
+# --- afterwards ------------------------------------------------------------------------------
+
+# What the chooser does with the record at the start.
+proc choose(disk) {
+    alloc r := slots.read(disk, 0)
+    alloc slot := r.works
+    if r.trying != 0 and not r.tried {
+        r.tried := true
+        slot := r.trying
+        slots.write(disk, 0, r)
+    } elif r.trying != 0 {
+        r.failed := r.trying
+        r.trying := 0
+        r.tried := false
+        slots.write(disk, 0, r)
+    }
+    return slot
+}
+
+apply.install(place_with(memory(before[:], fine), 1), second, 77, quiet)
+alloc well := memory(one.bytes[:], fine)
+same("the new one is tried", choose(well), 2)
+says("no update while it is on trial", proc() { apply.install(place_with(well, 2), second, 77, quiet) }, "has not said yet")
+apply.works(place_with(well, 2))
+alloc r2 := slots.read(well, 0)
+same("it works", [r2.works, r2.trying, r2.tried, r2.failed], [2, 0, false, 0])
+same("and is started from then on", [choose(well), choose(well)], [2, 2])
+apply.back(place_with(well, 2))
+same("the one before can be tried again", choose(well), 1)
+same("and if it does not work", [choose(well), slots.given_up(slots.read(well, 0), 2)], [2, 1])
+says("somebody chose the other one", proc() { apply.install(place_with(well, 1), second, 77, quiet) }, "not the one that starts by itself")
+apply.works(place_with(well, 1))
+same("and keeps it", choose(well), 1)
+
+alloc ill := memory(one.bytes[:], fine)
+same("one that fails is tried", choose(ill), 2)
+same("once", [choose(ill), choose(ill)], [1, 1])
+alloc r3 := slots.read(ill, 0)
+same("and that is written down", [r3.works, r3.trying, r3.failed, slots.given_up(r3, 1)], [1, 0, 2, 2])
+apply.install(place_with(ill, 1), second, 77, quiet)
+same("until the next one", [slots.given_up(slots.read(ill, 0), 1), choose(ill)], [0, 2])
+
+alloc alone := memory(before[:], fine)
+says("there is no way back to nothing", proc() { apply.back(place_with(alone, 1)) }, "no other system")
+
+t.finish()

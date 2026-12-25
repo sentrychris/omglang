@@ -46,6 +46,11 @@ in: theme, size, clock, and what is printed on the keys. That is kept in
 A single person without a password does not see the login screen when
 the computer has just been switched on.
 
+`/run/login/up` is there as long as somebody can use the screen: when the
+login screen or a desktop has run for five seconds, until it ends. With
+it a system that was just [updated](../os/update/README.md) knows that it
+works.
+
 ## The locked screen
 
 The logo key with L, "Lock" in the launcher, or ten minutes in which
