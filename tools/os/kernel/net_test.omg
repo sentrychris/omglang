@@ -10,15 +10,15 @@
 
 proc daemon_echo() {
     alloc buf := kcalloc(UDP_MAX)
-    alloc from := kcalloc(16)
-    alloc sk := udp_open(7)
+    alloc from := kcalloc(24)
+    alloc sk := udp_open(7, SPEAKS_BOTH)
     if buf == 0 or from == 0 or sk <= 0 {
         return 0
     }
     loop 1 {
         alloc n := udp_recv(sk, buf, UDP_MAX, from, -1)
         if n >= 0 {
-            udp_send(sk, __peek64(from), __peek64(from + 8), buf, n)
+            udp_send(sk, from, __peek64(from + 16), buf, n)
         }
     }
     return 0
@@ -26,23 +26,31 @@ proc daemon_echo() {
 
 # === Looking Up Names =======================================================
 
-# A datagram on UDP port 9 holds a name. Send its address back, or the error, as
-# 8 bytes.
+# A datagram on UDP port 9 holds a name. Send its address back: 8 bytes for an IPv4
+# address or an error, and 16 for an IPv6 address.
 proc daemon_ask() {
     alloc buf := kcalloc(300)
-    alloc from := kcalloc(16)
-    alloc sk := udp_open(9)
-    if buf == 0 or from == 0 or sk <= 0 {
+    alloc from := kcalloc(24)
+    alloc addr := kcalloc(16)
+    alloc sk := udp_open(9, SPEAKS_BOTH)
+    if buf == 0 or addr == 0 or from == 0 or sk <= 0 {
         return 0
     }
     loop 1 {
         alloc n := udp_recv(sk, buf, 299, from, -1)
         if n >= 0 {
             __poke8(buf + n, 0)
-            alloc r := dns_lookup(buf)
-            put_be32(buf, (r >> 32) & 0xFFFFFFFF)
-            put_be32(buf + 4, r & 0xFFFFFFFF)
-            udp_send(sk, __peek64(from), __peek64(from + 8), buf, 8)
+            alloc r := dns_lookup(buf, addr, SPEAKS_BOTH)
+            n := 8
+            if r == 0 and addr_is_v4(addr) == 0 {
+                addr_copy(buf, addr)
+                n := 16
+            } else {
+                if r == 0 { r := addr_v4(addr) }
+                put_be32(buf, (r >> 32) & 0xFFFFFFFF)
+                put_be32(buf + 4, r & 0xFFFFFFFF)
+            }
+            udp_send(sk, from, __peek64(from + 16), buf, n)
         }
     }
     return 0
@@ -117,8 +125,8 @@ proc daemon_echo_tcp() {
     alloc table := kcalloc(ECHO_MAX * ECHO_STRIDE)
     alloc bufs := kcalloc(ECHO_MAX * ECHO_BUF)
     alloc ask := kcalloc(64)
-    alloc udp := udp_open(8)
-    alloc listener := stream_open()
+    alloc udp := udp_open(8, SPEAKS_BOTH)
+    alloc listener := stream_open(SPEAKS_BOTH)
     if table == 0 or bufs == 0 or ask == 0 or udp <= 0 or listener <= 0 {
         return 0
     }
@@ -127,7 +135,7 @@ proc daemon_echo_tcp() {
         __poke64(table + i * ECHO_STRIDE + 8, bufs + i * ECHO_BUF)
         i += 1
     }
-    if stream_bind(listener, 0, 7) != 0 or stream_listen(listener, 8) != 0 {
+    if stream_bind(listener, addr_any, 7) != 0 or stream_listen(listener, 8) != 0 {
         return 0
     }
     loop 1 {
@@ -140,9 +148,9 @@ proc daemon_echo_tcp() {
         }
         # Two bytes on UDP port 8: call the sender back on that TCP port.
         if udp_recv(udp, ask, 32, ask + 32, 0) == 2 {
-            sk := stream_open()
+            sk := stream_open(SPEAKS_BOTH)
             if sk > 0 {
-                alloc r := stream_connect(sk, __peek64(ask + 32), get_be16(ask), 0)
+                alloc r := stream_connect(sk, ask + 32, get_be16(ask), 0)
                 if r == 0 or r == NET_EINPROGRESS {
                     echo_add(table, sk)
                 } else {
@@ -175,13 +183,13 @@ alloc nt_target         := 0
 # Opens two sockets that it never closes, and keeps the network busy for five
 # seconds at most, should nobody be able to end it.
 proc net_test_talker() {
-    alloc sk := stream_open()
-    alloc udp := udp_open(0)
+    alloc sk := stream_open(SPEAKS_BOTH)
+    alloc udp := udp_open(0, SPEAKS_BOTH)
     if sk > 0 and udp > 0 {
-        stream_connect(sk, 0x7F000001, 9997, 0)
+        stream_connect(sk, addr_self, 9997, 0)
         alloc until := pit_ticks + 2 * ST_LONG  # net_test_catch looks for half as long
         loop pit_ticks < until {
-            udp_send(udp, 0x7F000001, nt_target, omg_cstr("some text"), 9)
+            udp_send(udp, addr_self, nt_target, omg_cstr("some text"), 9)
         }
     }
     return 0
@@ -235,7 +243,7 @@ proc net_test_catch(pid) {
 # may be locked or left over, and packets still get through.
 proc net_selftest_kill() {
     alloc buf := kcalloc(64)
-    alloc sk := udp_open(0)
+    alloc sk := udp_open(0, SPEAKS_BOTH)
     if buf == 0 or sk <= 0 {
         return 0
     }
@@ -266,7 +274,7 @@ proc net_selftest_kill() {
     }
     # What the tasks sent, 9 characters each. More of it can come at any time.
     loop udp_recv(sk, buf, 64, 0, 5) >= 0 { }
-    udp_send(sk, 0x7F000001, nt_target, omg_cstr("still here"), 10)
+    udp_send(sk, addr_self, nt_target, omg_cstr("still here"), 10)
     alloc got := 9
     loop got == 9 {
         got := udp_recv(sk, buf, 64, 0, ST_LONG)
@@ -289,9 +297,9 @@ alloc NT_BUF            := 16384
 # Nine calls from the same port, one right after the other. The side that was
 # called hangs up, so it still remembers the last call when the next one comes.
 proc net_selftest_again() {
-    alloc me := 0x7F000001
+    alloc me := addr_self
     alloc b := kmalloc(16)
-    alloc listener := stream_open()
+    alloc listener := stream_open(SPEAKS_BOTH)
     alloc ok := b != 0 and listener > 0
     if ok {
         ok := stream_bind(listener, me, 9997) == 0 and stream_listen(listener, 1) == 0
@@ -300,7 +308,7 @@ proc net_selftest_again() {
     alloc twice := 0
     loop ok and round < 9 {
         alloc until := pit_ticks + ST_LONG
-        alloc out := stream_open()
+        alloc out := stream_open(SPEAKS_BOTH)
         if out < 0 {
             ok := 0
             break
@@ -347,13 +355,12 @@ proc net_selftest_again() {
     return ok
 }
 
-proc net_selftest_tcp() {
+proc net_selftest_tcp(me) {
     alloc a := kmalloc(NT_BUF)
     alloc b := kmalloc(NT_BUF)
-    alloc me := 0x7F000001
-    alloc listener := stream_open()
-    alloc out := stream_open()
-    alloc refused := stream_open()
+    alloc listener := stream_open(SPEAKS_BOTH)
+    alloc out := stream_open(SPEAKS_BOTH)
+    alloc refused := stream_open(SPEAKS_BOTH)
     alloc inc := 0
     alloc ok := a != 0 and b != 0 and listener > 0 and out > 0 and refused > 0
     if ok != 0 {
@@ -439,8 +446,5 @@ proc net_selftest_tcp() {
     if refused > 0 { stream_close(refused) }
     kfree(a)
     kfree(b)
-    if ok != 0 {
-        ok := net_selftest_again()
-    }
     return ok
 }

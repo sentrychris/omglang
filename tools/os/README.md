@@ -158,10 +158,12 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/blockdev.omg`](kernel/blockdev.omg) | Disks and partitions as files (`/dev/sda`, `/dev/nvme0n1p2`), and what `/proc/partitions` and `/sys/block` say about them |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
-| [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
+| [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast |
+| [`tools/os/kernel/ip6.omg`](kernel/ip6.omg) | IPv6 and ICMPv6 |
+| [`tools/os/kernel/nd.omg`](kernel/nd.omg) | How the machine finds its way in an IPv6 network by itself: its own addresses, routers, neighbours, and the groups it is in |
 | [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission after a timeout, and the defences against forged packets of RFC 5961 |
 | [`tools/os/kernel/tcp_loss.omg`](kernel/tcp_loss.omg) | What TCP has lost and how fast it may send: selective acknowledgements, loss detection by time (RACK), a probe for the last segments of a row, and the rate after a loss. NewReno for an other side without selective acknowledgements |
-| [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS server that DHCP named, over UDP and, for long answers, TCP, and remembers 16 names |
+| [`tools/os/kernel/dns.omg`](kernel/dns.omg) | The address behind a name: asks the DNS servers that DHCP, an IPv6 router or `/etc/network` named, over UDP and, for long answers, TCP, and remembers 16 names |
 | [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
 | [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
 | [`tools/os/kernel/netcfg.omg`](kernel/netcfg.omg) | Where the address comes from: the `sys/address` task does what `/etc/network` says, or asks by DHCP, and checks that nobody else has the address |
@@ -185,7 +187,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/listing.omg`](kernel/listing.omg) | The directories of all these files |
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
-| [`tools/os/kernel/syssock.omg`](kernel/syssock.omg) | The system calls for sockets: TCP and UDP over IPv4 |
+| [`tools/os/kernel/syssock.omg`](kernel/syssock.omg) | The system calls for sockets: TCP and UDP over IPv4 and IPv6 |
 | [`tools/os/programs/`](programs/) | OMG programs that `build_os.omg` compiles onto the disk |
 | [`tools/os/kernel/net_cmds.omg`](kernel/net_cmds.omg) | The terminal's network commands, each run as a task so that the desktop goes on while it waits |
 | [`tools/os/kernel/linux.omg`](kernel/linux.omg) | System calls that programs of other compilers make (`brk`, `clone`, `openat`, `writev`, ...) |
@@ -212,7 +214,9 @@ They return a count, 0, or an error, which is the negative of Linux's number for
 
 Programs use the network through Linux's socket calls ([Programs](#programs)), so everything in OMG that needs a network works in them: the `tcp_` and `udp_` builtins, `tools/lib/http.omg`, `tools/site/http_server.omg`. Encryption (TLS) is a matter for programs too. `fetch` uses the one of the OMG browser and accepts a server when one of the authorities built into it vouches for the server, or one in the file `/etc/ca.pem`.
 
-Not there yet: IPv6, fragments, multicast, and in TCP time stamps and keep-alives.
+Inside the kernel an address is 16 bytes of memory, and an IPv4 address is one that starts with `::ffff:`, as programs see it on a socket for both. So UDP, TCP and names have one path for both kinds, and only `ip_send` and what is below it tell them apart.
+
+Not there yet: fragments (they are dropped and counted), multicast for programs, DHCPv6, redirects from routers, and in TCP time stamps and keep-alives.
 
 The address comes from DHCP, or from the text file `/etc/network`:
 
@@ -227,6 +231,16 @@ dns 192.168.1.1
 
 Before it uses an address, the kernel asks the network three times, in 0.6 seconds, whether somebody has it. If so, it refuses the address (to the DHCP server, too) and tries again after 10 seconds. When another machine takes the address later, the kernel keeps it, contradicts at most every 10 seconds, and `net` names the other one.
 
+With IPv6 nobody has to set anything up. The kernel makes an address for this network out of the number of the card (`fe80::…`) and asks for a router. If one says which network this is, the kernel takes one more address there. Its second half is random and changes with every start, so that nobody can recognise the machine by it. The router can name DNS servers too. A second one is used when the first does not answer, and so are other routers. Before it uses an address, the kernel asks for a second whether somebody has it. It makes up another random one in that case, up to three times. `/etc/network` can say more, on lines of their own:
+
+```
+address 2001:db8::20/64
+gateway fe80::1
+dns 2001:db8::53
+```
+
+With an IPv6 address in the file the kernel makes up none, but keeps the one for this network. `ipv6 off` switches all of it off. A program that asks for a name gets an IPv6 address first when there is one and the machine has a way out for it.
+
 Programs can read `/proc/net/status`, which has a word and its value on each line:
 
 | | |
@@ -235,6 +249,8 @@ Programs can read `/proc/net/status`, which has a word and its value on each lin
 | `from` | `dhcp` or `file` |
 | `state` | `none` (no link), `asking` (by DHCP), `checking` (whether somebody has it), `taken` (the one in the file is), `ok` |
 | `address`, `gateway`, `dns`, `lease` | What is in use, and for how many more seconds DHCP granted it. A line is missing when there is no such thing |
+| `address6`, `gateway6`, `dns6` | The same for IPv6. There can be several `address6`, the one for this network only last, and several `dns6`. After an address stands `checking` or `taken` when it is not in use for that reason |
+| `ipv6` | `off`: `/etc/network` has switched it off |
 | `rival` | The Ethernet address of another machine with our address, seen in the last ten minutes |
 | `error` | `line 3`: the line of `/etc/network` that makes no sense |
 
@@ -339,7 +355,7 @@ The kernel answers these Linux system calls:
 - Programs: `fork`, `vfork`, `clone` (for these two, not for threads), `execve`, `exit`, `exit_group`, `wait4`, `waitid`, `getpid`, `gettid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `sched_yield`, `sched_getaffinity` (always all cores), `getcpu`, `prctl` (the name), `arch_prctl` (the register `fs`), `set_tid_address`, `getrusage` and `times` (processor time only)
 - Users: `getuid`, `getgid`, `geteuid`, `getegid`, `getresuid`, `getresgid`, `getgroups`, `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `chown`, `fchown`, `lchown`, `fchownat`
 - Signals: `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_sigaction`, `rt_sigreturn`, `sigaltstack`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `signalfd4`, `alarm`, `setitimer` and `getitimer` (the timer for real time only)
-- Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
+- Sockets, for TCP and UDP over IPv4 and IPv6 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
 - The rest: `brk`, `mmap` (private anonymous memory only), `munmap`, `mprotect` (no memory can be both written and run), `getrlimit`, `prlimit64` (to ask), `nanosleep`, `clock_nanosleep`, `clock_gettime`, `clock_getres`, `gettimeofday`, `time`, `uname`, `sysinfo`, `getrandom`
 
 A local socket has a path as its name, which appears on the disk and stays there until somebody removes it, or a name that starts with a NUL and is not on the disk. A program that looks up names on the network reads `/etc/resolv.conf`; when there is no such file, the kernel makes one up with the name server that DHCP or `/etc/network` named. Any other call fails with "function not implemented", so in a program sound raises an error.
@@ -512,7 +528,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `lsusb` | List what is plugged into USB, and where the pointer is |
 | `lsdisk` | List the disks: how each is connected, its model and size, which one has the files, and the partitions |
 | `net` | Show the network card, the link, the address and where it comes from, and how much was sent and received |
-| `net <address>/<bits> [gateway] [dns]` | Use this address from now on, such as `net 192.168.1.20/24 192.168.1.1 192.168.1.1`. `net dhcp` asks the network for one again. Both write `/etc/network` |
+| `net <address>/<bits> [gateway] [dns]` | Use this address from now on, such as `net 192.168.1.20/24 192.168.1.1 192.168.1.1`, or the same with IPv6. What the file says about the other kind stays. `net dhcp` leaves everything to the network again. Both write `/etc/network` |
 | `arp` | List the neighbours whose Ethernet address is known |
 | `sockets` | List what listens and what is connected, how many bytes wait there to be read and to be acknowledged, and whose it is |
 | `ping <name> [count]` | Send echo requests, one a second (default 4), and show how long each answer took. Takes a name or an address |

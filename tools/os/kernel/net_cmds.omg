@@ -35,6 +35,14 @@ proc cmd_ip(ip) {
     return fmt_ip(cmd_line + at, ip)
 }
 
+proc cmd_addr(addr) {
+    alloc at := cstr_len(cmd_line)
+    if at + ADDR_TEXT > CMD_LINE_MAX {
+        return 0
+    }
+    return fmt_addr(cmd_line + at, addr)
+}
+
 proc cmd_say(col) {
     term_post(cmd_line, col)
     __poke8(cmd_line, 0)
@@ -107,6 +115,7 @@ proc cmd_net() {
         }
         cmd_say(COL_ACCENT_AMBER)
     }
+    cmd_net6()
     if arp_rival != 0 {
         cat_mac(cmd_line, arp_rival)
         if net_ip != 0 {
@@ -146,40 +155,156 @@ proc cmd_net() {
     return cmd_say(COL_TEXT)
 }
 
+proc cmd_net6() {
+    alloc i := 0
+    loop i < A6_MAX {
+        net_acquire()
+        alloc e := a6_table + i * A6_SIZE
+        alloc st := __peek64(e + A6_STATE)
+        alloc from := __peek64(e + A6_FROM)
+        if st != 0 {
+            cmd_text("Address ")
+            cmd_addr(e + A6_ADDR)
+            cmd_text("/")
+            cmd_dec(__peek64(e + A6_BITS))
+            if from == FROM_SELF { cmd_text(", for this network only") }
+            if from == FROM_FILE { cmd_text(", set in /etc/network") }
+            if st == A6_CHECKING { cmd_text(" (checking whether it is free)") }
+            if st == A6_TAKEN { cmd_text(" (not used, somebody has it)") }
+        }
+        net_release()
+        if st != 0 {
+            cmd_say(COL_TEXT)
+        }
+        i += 1
+    }
+    net_acquire()
+    alloc r := r6_best()
+    if r != 0 {
+        cmd_text("Router ")
+        cmd_addr(r + R6_ADDR)
+    }
+    net_release()
+    if r != 0 {
+        cmd_say(COL_TEXT)
+    }
+    i := 0
+    loop i < DNS6_MAX {
+        net_acquire()
+        alloc have := i < ip6_dns_count
+        if have {
+            cmd_text("DNS ")
+            cmd_addr(ip6_dns + i * 16)
+        }
+        net_release()
+        if have {
+            cmd_say(COL_TEXT)
+        }
+        i += 1
+    }
+    return 0
+}
+
 # === net dhcp, net <address>/<bits> [gateway] [dns] =========================
+
+alloc cmd_file          := 0               # the file that is being put together
+
+proc cmd_file_text(omg_s) {
+    return cstr_cat_omg(cmd_file, omg_s, CFG_MAX)
+}
 
 # Put the next word of the command, if there is one, on a line of the file.
 proc cmd_net_line(p, name) {
     p := term_skip_ws(p)
     if __peek8(p) != 0 {
-        cmd_text(name)
-        alloc at := cmd_line + cstr_len(cmd_line)
-        p := term_next_token(p, at, CMD_LINE_MAX - 1 - cstr_len(cmd_line))
-        cmd_text("\n")
+        cmd_file_text(name)
+        alloc at := cmd_file + cstr_len(cmd_file)
+        p := term_next_token(p, at, CFG_WORD)
+        cmd_file_text("\n")
     }
     return p
 }
 
-# Write /etc/network. The task sys/address does what it says.
+# Put an address there, with its bits unless there are 0.
+proc cmd_net_keep(name, addr, bits) {
+    if addr_is_none(addr) {
+        return 0
+    }
+    cmd_file_text(name)
+    fmt_addr(cmd_file + cstr_len(cmd_file), addr)
+    if bits > 0 {
+        cmd_file_text("/")
+        fmt_dec(cmd_file + cstr_len(cmd_file), bits)
+    }
+    return cmd_file_text("\n")
+}
+
+# The other kind of address stays what the file says: `said` is what the command says.
+proc cmd_net_rest(said) {
+    alloc text := kcalloc(CFG_MAX)
+    alloc was := kcalloc(CFG_SIZE)
+    alloc four := kcalloc(16)
+    if text == 0 or was == 0 or four == 0 {
+        return 0
+    }
+    if fs_read(FS_ROOT, omg_cstr("/etc/network"), text, CFG_MAX - 1) > 0 {
+        cfg_parse(text, was)
+    }
+    kfree(text)
+    if addr_is_none(said + CFG_ADDR6) {
+        cmd_net_keep("address ", was + CFG_ADDR6, __peek64(was + CFG_BITS6))
+        cmd_net_keep("gateway ", was + CFG_GATEWAY6, 0)
+        if addr_is_none(said + CFG_DNS6) {
+            cmd_net_keep("dns ", was + CFG_DNS6, 0)
+        }
+        if __peek64(was + CFG_NO6) != 0 {
+            cmd_file_text("ipv6 off\n")
+        }
+    } elif __peek64(was + CFG_IP) != 0 {
+        alloc bits := 0
+        loop ((__peek64(was + CFG_MASK) << bits) & 0x80000000) != 0 {
+            bits += 1
+        }
+        addr_set_v4(four, __peek64(was + CFG_IP))
+        cmd_net_keep("address ", four, bits)
+        if __peek64(was + CFG_GATEWAY) != 0 {
+            addr_set_v4(four, __peek64(was + CFG_GATEWAY))
+            cmd_net_keep("gateway ", four, 0)
+        }
+    }
+    if addr_is_none(said + CFG_ADDR6) == 0 and __peek64(said + CFG_DNS) == 0 and __peek64(was + CFG_DNS) != 0 {
+        addr_set_v4(four, __peek64(was + CFG_DNS))
+        cmd_net_keep("dns ", four, 0)
+    }
+    kfree(was)
+    return kfree(four)
+}
+
+# Write /etc/network. The task sys/address does what it says. After "net dhcp" the
+# machine finds everything out by itself.
 proc cmd_net_set() {
     __poke8(cmd_line, 0)
+    alloc said := kcalloc(CFG_SIZE)
+    cmd_file := kcalloc(CFG_MAX)
+    if said == 0 or cmd_file == 0 {
+        return 0
+    }
     alloc p := cmd_net_line(cmd_arg, "address ")
     p := cmd_net_line(p, "gateway ")
     p := cmd_net_line(p, "dns ")
-    alloc said := kcalloc(CFG_SIZE)
-    if said == 0 {
-        return 0
+    alloc bad := cfg_parse(cmd_file, said) != 0 or __peek8(term_skip_ws(p)) != 0
+    if bad == 0 and (__peek64(said + CFG_IP) != 0 or addr_is_none(said + CFG_ADDR6) == 0) {
+        cmd_net_rest(said)
     }
-    alloc bad := cfg_parse(cmd_line, said)
     kfree(said)
-    if bad != 0 or __peek8(term_skip_ws(p)) != 0 {
-        __poke8(cmd_line, 0)
-        cmd_text("Usage: net dhcp, or net 192.168.1.20/24 [gateway] [dns server]")
+    if bad {
+        kfree(cmd_file)
+        cmd_text("Usage: net dhcp, or net 192.168.1.20/24 [gateway] [dns server], or IPv6 addresses")
         return cmd_say(COL_ACCENT_AMBER)
     }
     fs_mkdir(FS_ROOT, omg_cstr("/etc"))
-    alloc err := fs_write(FS_ROOT, omg_cstr("/etc/network"), cmd_line, cstr_len(cmd_line))
-    __poke8(cmd_line, 0)
+    alloc err := fs_write(FS_ROOT, omg_cstr("/etc/network"), cmd_file, cstr_len(cmd_file))
+    kfree(cmd_file)
     if err < 0 {
         cmd_text("/etc/network: ")
         cmd_text(fs_error_text(err))
@@ -213,6 +338,26 @@ proc cmd_arp() {
         }
         i += 1
     }
+    i := 0
+    loop i < N6_MAX {
+        net_acquire()
+        alloc e := n6_table + i * N6_SIZE
+        alloc known := __peek64(e + N6_STATE) > N6_ASKING
+        if known {
+            cmd_addr(e + N6_ADDR)
+            loop cstr_len(cmd_line) < 17 {
+                cmd_text(" ")
+            }
+            cmd_text(" ")
+            fmt_mac(cmd_line + cstr_len(cmd_line), e + N6_MAC)
+        }
+        net_release()
+        if known {
+            cmd_say(COL_TEXT)
+            shown += 1
+        }
+        i += 1
+    }
     if shown == 0 {
         cmd_text("No neighbours known.")
         cmd_say(COL_MUTED)
@@ -230,11 +375,15 @@ proc cmd_pad(width) {
 }
 
 # An address and a port, or * when it is anybody's.
-proc cmd_place(ip, port) {
-    if ip == 0 {
+proc cmd_place(addr, port) {
+    if addr_is_none(addr) {
         cmd_text("*")
+    } elif addr_is_v4(addr) {
+        cmd_addr(addr)
     } else {
-        cmd_ip(ip)
+        cmd_text("[")
+        cmd_addr(addr)
+        cmd_text("]")
     }
     cmd_text(":")
     if port == 0 {
@@ -275,9 +424,9 @@ proc cmd_sockets() {
                     show := 0
                 } else {
                     cmd_text("tcp ")
-                    cmd_place(__peek64(sk + TK_LIP), __peek64(sk + SK_LPORT))
+                    cmd_place(sk + SK_LADDR, __peek64(sk + SK_LPORT))
                     cmd_pad(26)
-                    cmd_place(__peek64(sk + TK_RIP), __peek64(sk + TK_RPORT))
+                    cmd_place(sk + SK_RADDR, __peek64(sk + SK_RPORT))
                     cmd_pad(48)
                     cmd_state(st)
                     cmd_pad(58)
@@ -287,9 +436,9 @@ proc cmd_sockets() {
                 }
             } else {
                 cmd_text("udp ")
-                cmd_place(__peek64(sk + UK_LIP), __peek64(sk + SK_LPORT))
+                cmd_place(sk + SK_LADDR, __peek64(sk + SK_LPORT))
                 cmd_pad(26)
-                cmd_place(__peek64(sk + UK_RIP), __peek64(sk + UK_RPORT))
+                cmd_place(sk + SK_RADDR, __peek64(sk + SK_RPORT))
                 cmd_pad(58)
                 cmd_dec(__peek64(sk + SK_RX_BYTES))
                 cmd_text("/0")
@@ -316,15 +465,35 @@ proc cmd_host() {
         cmd_text("Usage: host <name>")
         return cmd_say(COL_ACCENT_AMBER)
     }
-    alloc ip := dns_lookup(cmd_arg)
-    cmd_cstr(cmd_arg)
-    if ip < 0 {
-        cmd_text(": ")
-        cmd_error(ip)
-        return cmd_say(COL_ACCENT_AMBER)
+    alloc addr := kcalloc(16)
+    if addr == 0 {
+        return 0
     }
+    alloc four := dns_lookup(cmd_arg, addr, SPEAKS_4)
+    if four == 0 {
+        cmd_host_has(addr)
+    }
+    alloc six := four
+    if four == 0 or four == NET_ENOENT {
+        six := dns_lookup(cmd_arg, addr, SPEAKS_6)
+        if six == 0 {
+            cmd_host_has(addr)
+        }
+    }
+    kfree(addr)
+    if four != 0 and six != 0 {
+        cmd_cstr(cmd_arg)
+        cmd_text(": ")
+        cmd_error(six)
+        cmd_say(COL_ACCENT_AMBER)
+    }
+    return 0
+}
+
+proc cmd_host_has(addr) {
+    cmd_cstr(cmd_arg)
     cmd_text(" has address ")
-    cmd_ip(ip)
+    cmd_addr(addr)
     return cmd_say(COL_TEXT)
 }
 
@@ -332,7 +501,7 @@ proc cmd_host() {
 
 proc cmd_ping() {
     __poke8(cmd_line, 0)
-    alloc name := kcalloc(128)
+    alloc name := kcalloc(128 + 16)
     if name == 0 {
         return 0
     }
@@ -349,15 +518,15 @@ proc cmd_ping() {
         cmd_text("Usage: ping <name or address> [count]")
         return cmd_say(COL_ACCENT_AMBER)
     }
-    alloc ip := dns_lookup(name)
-    if ip < 0 {
+    alloc addr := name + 128
+    alloc err := dns_lookup(name, addr, SPEAKS_BOTH)
+    if err < 0 {
         cmd_cstr(name)
         kfree(name)
         cmd_text(": ")
-        cmd_error(ip)
+        cmd_error(err)
         return cmd_say(COL_ACCENT_AMBER)
     }
-    kfree(name)
     alloc got := 0
     alloc best := 0
     alloc worst := 0
@@ -365,14 +534,14 @@ proc cmd_ping() {
     alloc seq := 1
     loop seq <= count {
         alloc started := pit_ticks
-        alloc us := ping(ip, seq, 100)
+        alloc us := ping(addr, seq, 100)
         if us >= 0 {
             if got == 0 or us < best { best := us }
             if us > worst { worst := us }
             got += 1
             sum += us
             cmd_text("answer from ")
-            cmd_ip(ip)
+            cmd_addr(addr)
             cmd_text(" seq=")
             cmd_dec(seq)
             cmd_text(" time=")
@@ -391,6 +560,7 @@ proc cmd_ping() {
             sched_sleep(100 - (pit_ticks - started))
         }
     }
+    kfree(name)
     cmd_dec(count)
     cmd_text(" sent, ")
     cmd_dec(got)

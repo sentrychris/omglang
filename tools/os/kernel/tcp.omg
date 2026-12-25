@@ -19,9 +19,7 @@
 alloc SK_TCP            := 2
 
 alloc TK_STATE          := 64
-alloc TK_LIP            := 72
-alloc TK_RIP            := 80
-alloc TK_RPORT          := 88
+                                           # 72 to 95: see SK_LADDR
 alloc TK_ERROR          := 96              # why it ended, once
 alloc TK_DETACHED       := 104             # 1: no task holds it any more
 alloc TK_PARENT         := 112             # the listening socket it came from
@@ -233,7 +231,7 @@ proc tk_set(sk, field, v) {
 }
 
 proc tcp_new() {
-    alloc sk := sk_new(SK_TCP)
+    alloc sk := sk_new(SK_TCP, SPEAKS_BOTH)
     if sk == 0 {
         # A connection that no task holds any more makes room: the oldest that
         # only waits for stragglers, or else the oldest.
@@ -259,7 +257,7 @@ proc tcp_new() {
             return 0
         }
         tcp_destroy(oldest)
-        sk := sk_new(SK_TCP)
+        sk := sk_new(SK_TCP, SPEAKS_BOTH)
         if sk == 0 {
             return 0
         }
@@ -344,13 +342,13 @@ proc tcp_time_wait(sk) {
 }
 
 # The connection a packet belongs to.
-proc tcp_find(lip, lport, rip, rport) {
+proc tcp_find(laddr, lport, raddr, rport) {
     alloc i := 0
     loop i < SK_MAX {
         alloc sk := __peek64(sk_table + i * 8)
         if sk != 0 {
-            if tk(sk, SK_LPORT) == lport and tk(sk, TK_RPORT) == rport and tk(sk, SK_KIND) == SK_TCP {
-                if tk(sk, TK_RIP) == rip and tk(sk, TK_LIP) == lip and tk(sk, TK_STATE) > TS_LISTEN {
+            if tk(sk, SK_LPORT) == lport and tk(sk, SK_RPORT) == rport and tk(sk, SK_KIND) == SK_TCP {
+                if addr_same(sk + SK_RADDR, raddr) and addr_same(sk + SK_LADDR, laddr) and tk(sk, TK_STATE) > TS_LISTEN {
                     return sk
                 }
             }
@@ -360,13 +358,13 @@ proc tcp_find(lip, lport, rip, rport) {
     return 0
 }
 
-proc tcp_find_listener(lip, port) {
+proc tcp_find_listener(laddr, port) {
     alloc i := 0
     loop i < SK_MAX {
         alloc sk := __peek64(sk_table + i * 8)
         if sk != 0 {
             if tk(sk, SK_LPORT) == port and tk(sk, SK_KIND) == SK_TCP and tk(sk, TK_STATE) == TS_LISTEN {
-                if tk(sk, TK_LIP) == 0 or tk(sk, TK_LIP) == lip {
+                if sk_is_at(sk, laddr) {
                     return sk
                 }
             }
@@ -377,6 +375,14 @@ proc tcp_find_listener(lip, port) {
 }
 
 # === Sending Packets ========================================================
+
+# How long a segment can be for us, with its header.
+proc tcp_most(sk) {
+    if addr_is_v4(sk + SK_RADDR) {
+        return IP_MTU - IP_HDR
+    }
+    return ip6_mtu - IP6_HDR
+}
 
 # How much room the receive buffer has.
 proc tcp_room(sk) {
@@ -406,7 +412,7 @@ proc tcp_segment(sk, seq, len, flags) {
     alloc p := net_tx + IP_PAYLOAD
     alloc hlen := TCP_HDR
     put_be16(p, tk(sk, SK_LPORT))
-    put_be16(p + 2, tk(sk, TK_RPORT))
+    put_be16(p + 2, tk(sk, SK_RPORT))
     put_be32(p + 4, seq)
     alloc window := tcp_window(sk)
     if (flags & TF_ACK) != 0 {
@@ -430,7 +436,7 @@ proc tcp_segment(sk, seq, len, flags) {
         # Our segment size, by how much windows are shifted, and that we would
         # like to know what arrives. In an answer the last two are only there if
         # the question had them.
-        put_be32(p + 20, 0x02040000 | TCP_MSS)
+        put_be32(p + 20, 0x02040000 | (tcp_most(sk) - TCP_HDR))
         hlen := 24
         if (flags & TF_ACK) == 0 or tk(sk, TK_RCV_SCALE) != 0 {
             put_be32(p + 24, 0x01030300 | TCP_RX_SCALE)
@@ -462,9 +468,9 @@ proc tcp_segment(sk, seq, len, flags) {
         ring_get(tk(sk, TK_TX_BUF), TCP_TX_SIZE, at, p + hlen, len)
     }
     alloc total := hlen + len
-    alloc sum := net_sum_pseudo(tk(sk, TK_LIP), tk(sk, TK_RIP), IP_TCP, total)
+    alloc sum := net_sum_pseudo(sk + SK_LADDR, sk + SK_RADDR, IP_TCP, total)
     __poke16(p + 16, net_sum_end(net_sum(sum, p, total)))
-    alloc r := ip_send(IP_TCP, tk(sk, TK_LIP), tk(sk, TK_RIP), total)
+    alloc r := ip_send(IP_TCP, sk + SK_LADDR, sk + SK_RADDR, total)
     if r == NET_ENOBUFS {
         # The queue is full. tcp_tick tries again very soon.
         tcp_stalled := 1
@@ -1069,7 +1075,7 @@ proc tcp_read_options(p, end) {
 proc tcp_take_syn(sk) {
     tk_set(sk, TK_RCV_NXT, seq_add(sg_seq, 1))
     tk_set(sk, TK_RCV_ADV, seq_add(sg_seq, 1))
-    tk_set(sk, TK_MSS, sg_mss)
+    tk_set(sk, TK_MSS, min2(sg_mss, ip_room(sk + SK_RADDR) - TCP_HDR))
     if sg_scale >= 0 {
         tk_set(sk, TK_SND_SCALE, sg_scale)
         tk_set(sk, TK_RCV_SCALE, TCP_RX_SCALE)
@@ -1104,7 +1110,9 @@ proc tcp_begin(sk, state) {
     # places they go up all the time, by 16 every microsecond, so that a new
     # call cannot be taken for the rest of an earlier one, and the other side
     # can tell that it is new. Where they started from is a secret.
-    alloc place := rng_name((tk(sk, TK_LIP) << 32) | tk(sk, TK_RIP), (tk(sk, SK_LPORT) << 16) | tk(sk, TK_RPORT))
+    alloc place := rng_name(tk(sk, SK_LADDR), tk(sk, SK_LADDR + 8))
+    place := rng_name(place ^ tk(sk, SK_RADDR), tk(sk, SK_RADDR + 8))
+    place := rng_name(place, (tk(sk, SK_LPORT) << 16) | tk(sk, SK_RPORT))
     alloc us := pit_ticks * 10000
     if cpu_mhz > 0 {
         us := __udiv(__rdtsc(), cpu_mhz)
@@ -1170,9 +1178,10 @@ proc tcp_on_listen(parent) {
     }
     tk_set(sk, SK_OWNER, tk(parent, SK_OWNER))
     tk_set(sk, SK_LPORT, sg_dport)
-    tk_set(sk, TK_LIP, sg_dst)
-    tk_set(sk, TK_RIP, sg_src)
-    tk_set(sk, TK_RPORT, sg_sport)
+    tk_set(sk, SK_SPEAKS, tk(parent, SK_SPEAKS))
+    addr_copy(sk + SK_LADDR, sg_dst)
+    addr_copy(sk + SK_RADDR, sg_src)
+    tk_set(sk, SK_RPORT, sg_sport)
     tk_set(sk, TK_PARENT, parent)
     tcp_take_syn(sk)
     return tcp_begin(sk, TS_SYN_RCVD)
@@ -1260,18 +1269,40 @@ proc tcp_input(src, dst, p, len) {
     return tcp_on_segment(sk)
 }
 
-# The network says that packet `h` of ours did not get there. Only its header
-# and 8 bytes more are sure to be there. That matters while a connection is
-# being opened; later it may be a passing fault, or forged (RFC 5927).
-proc tcp_unreachable(h, err) {
-    alloc p := h + (__peek8(h) & 15) * 4
-    alloc sk := tcp_find(get_be32(h + 12), get_be16(p), get_be32(h + 16), get_be16(p + 2))
+# The network says that a segment of ours did not get there. Only the first 8
+# bytes of its header, at p, are sure to be there. That matters while a connection
+# is being opened; later it may be a passing fault, or forged (RFC 5927).
+proc tcp_unreachable(src, dst, p, err) {
+    alloc sk := tcp_find(src, get_be16(p), dst, get_be16(p + 2))
     if sk != 0 {
         if tk(sk, TK_STATE) == TS_SYN_SENT and get_be32(p + 4) == tk(sk, TK_ISS) {
             tcp_end(sk, err)
         }
     }
     return 0
+}
+
+# Whether the byte `seq` is on its way.
+proc tcp_is_out(sk, seq) {
+    alloc off := seq_diff(seq, tk(sk, TK_SND_UNA))
+    return tk(sk, TK_STATE) >= TS_ESTABLISHED and off >= 0 and off < seq_diff(tk(sk, TK_SND_MAX), tk(sk, TK_SND_UNA))
+}
+
+# Nothing on its way arrives, because the segments are too long: `room` bytes is what
+# one may have, with its header. Send it all again in shorter ones.
+proc tcp_too_big(sk, room) {
+    if room - TCP_HDR >= tk(sk, TK_MSS) {
+        return 0
+    }
+    tcp_slow_down(sk, TM_SLOW)
+    tk_set(sk, TK_MSS, room - TCP_HDR)
+    tk_set(sk, TK_CWND, 2 * tk(sk, TK_MSS))
+    tk_set(sk, TK_DUPACKS, 0)
+    tk_set(sk, TK_LOSS_AT, 0)
+    tk_set(sk, TK_RTT_SEQ, -1)
+    seg_forget_all(sk)
+    tk_set(sk, TK_SND_NXT, tk(sk, TK_SND_UNA))
+    return tcp_output(sk)
 }
 
 # A segment for a connection that both sides know about.
@@ -1409,10 +1440,14 @@ proc tcp_sleep(seen, until, ticks) {
     return ok
 }
 
-# A socket that is not connected yet. Returns it, or an error.
-proc stream_open() {
+# A socket that is not connected yet, for the kinds of IP in `speaks` (ip.omg).
+# Returns it, or an error.
+proc stream_open(speaks) {
     net_acquire()
     alloc sk := tcp_new()
+    if sk != 0 {
+        tk_set(sk, SK_SPEAKS, speaks)
+    }
     net_release()
     if sk == 0 {
         return NET_ENOBUFS
@@ -1420,12 +1455,12 @@ proc stream_open() {
     return sk
 }
 
-proc tcp_port_used(port) {
+proc tcp_port_used(port, hears) {
     alloc i := 0
     loop i < SK_MAX {
         alloc sk := __peek64(sk_table + i * 8)
         if sk != 0 {
-            if tk(sk, SK_KIND) == SK_TCP and tk(sk, SK_LPORT) == port {
+            if tk(sk, SK_KIND) == SK_TCP and tk(sk, SK_LPORT) == port and (sk_hears(tk(sk, SK_SPEAKS), sk + SK_LADDR) & hears) != 0 {
                 alloc st := tk(sk, TK_STATE)
                 if st == TS_LISTEN or (st == TS_CLOSED and tk(sk, TK_ERROR) == 0) {
                     return 1
@@ -1437,22 +1472,22 @@ proc tcp_port_used(port) {
     return 0
 }
 
-# Choose the port of this end, and its address: 0 takes calls at every address
+# Choose the port of this end, and its address: :: takes calls at every address
 # we have.
-proc stream_bind(sk, ip, port) {
+proc stream_bind(sk, addr, port) {
     alloc r := 0
     net_acquire()
-    if tk(sk, SK_LPORT) != 0 or port < 0 or port > 65535 or (ip != 0 and net_is_ours(ip) == 0) {
+    if tk(sk, SK_LPORT) != 0 or port < 0 or port > 65535 or (addr_is_none(addr) == 0 and addr_is_ours(addr) == 0) {
         r := NET_EINVAL
     } elif port == 0 {
         tk_set(sk, SK_LPORT, sk_free_port(SK_TCP))
-    } elif tcp_port_used(port) != 0 {
+    } elif tcp_port_used(port, sk_hears(tk(sk, SK_SPEAKS), addr)) != 0 {
         r := NET_EADDRINUSE
     } else {
         tk_set(sk, SK_LPORT, port)
     }
     if r == 0 {
-        tk_set(sk, TK_LIP, ip)
+        addr_copy(sk + SK_LADDR, addr)
     }
     net_release()
     return r
@@ -1516,10 +1551,13 @@ proc stream_accept(parent, ticks) {
 
 # Call somebody. Returns 0 when the connection stands, NET_EINPROGRESS when
 # `ticks` ran out first (the call goes on; stream_poll tells), or an error.
-proc stream_connect(sk, ip, port, ticks) {
+proc stream_connect(sk, addr, port, ticks) {
     alloc until := pit_ticks + ticks
-    if port <= 0 or port > 65535 or ip == 0 or net_is_broadcast(ip) != 0 or __lsr(ip, 28) >= 14 {
+    if port <= 0 or port > 65535 or addr_is_none(addr) {
         return NET_EINVAL
+    }
+    if addr_is_many(addr) {
+        return NET_ENETUNREACH
     }
     net_acquire()
     alloc r := 0
@@ -1527,23 +1565,23 @@ proc stream_connect(sk, ip, port, ticks) {
     if st == TS_CLOSED and tk(sk, TK_CALLED) != 0 {
         r := NET_EISCONN                    # it has had its connection
     } elif st == TS_CLOSED {
-        alloc lip := tk(sk, TK_LIP)
-        if lip == 0 {
-            lip := net_source_for(ip)
+        alloc here := sk + SK_LADDR
+        if addr_is_none(here) {
+            here := net_source_for(addr)
         }
-        if lip == 0 {
-            r := NET_ENETUNREACH
-        } else {
+        r := NET_ENETUNREACH
+        if addr_is_none(here) == 0 { r := ip_cannot(here, addr) }
+        if r == 0 {
             if tk(sk, SK_LPORT) == 0 {
                 tk_set(sk, SK_LPORT, sk_free_port(SK_TCP))
             }
-            if tcp_find(lip, tk(sk, SK_LPORT), ip, port) != 0 {
+            if tcp_find(here, tk(sk, SK_LPORT), addr, port) != 0 {
                 r := NET_EADDRINUSE
             } else {
                 tk_set(sk, TK_ERROR, 0)
-                tk_set(sk, TK_LIP, lip)
-                tk_set(sk, TK_RIP, ip)
-                tk_set(sk, TK_RPORT, port)
+                addr_copy(sk + SK_LADDR, here)
+                addr_copy(sk + SK_RADDR, addr)
+                tk_set(sk, SK_RPORT, port)
                 tcp_begin(sk, TS_SYN_SENT)
                 if ticks == 0 {
                     r := NET_EINPROGRESS    # even if the answer is there already
