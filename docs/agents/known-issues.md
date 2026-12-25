@@ -49,7 +49,10 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   digits of `sin`, `cos` and `tan` are right: all at 10^9, seven at
   10^12, one at 10^18. A float literal with more than 19 significant
   digits may be one ulp off.
-- `bytes_to_string` does not check that its input is valid UTF-8.
+- `bytes_to_string` and `read_file` do not check that their text is
+  valid UTF-8. A byte that is not part of a whole character is a
+  character on its own (`length`, `s[i]`, `for`, `str_find`), and
+  `ascii` of it is the byte. JavaScript has U+FFFD in its place.
 - File reads and writes are not buffered.
 - When an error is caught, the parameters and variables of the procs it
   left are freed. What an expression was still working with is not: the

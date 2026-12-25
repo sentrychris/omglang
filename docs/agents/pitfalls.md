@@ -104,10 +104,11 @@ them are in [language.md](language.md).
 ## Strings and bytes
 
 - Strings index by code point; `length("héllo")` is 5. Once a string
-  holds any non-ASCII character, `s[i]` walks from the start: indexing
-  every character of a 20,000-character string takes about 0.9 s, built
-  or not (an ASCII string: under 1 ms built). For heavy text work
-  convert once with `string_bytes(s)` and work on the byte list.
+  holds any non-ASCII character, `s[i]` walks there from the place that
+  was looked up last, or from the start or the end if that is nearer.
+  Going through a text in order costs a step per character; jumping
+  about in a long one costs a walk each time. For such work convert once
+  with `string_bytes(s)` and use the byte list.
 - `chr(n)` accepts any Unicode scalar value `0..0x10FFFF` (excluding
   UTF-16 surrogates `0xD800..0xDFFF`) across all four back ends, and
   raises ValueError out of range. Embedded NUL bytes (`\0` / `chr(0)`)
