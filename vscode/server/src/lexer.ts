@@ -634,10 +634,10 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
                     end: baseOffset + Math.min(n, start + 1),
                     line: startLine
                 });
-                tokens.push({ kind: 'STR', text: src.slice(start, n), value: out, start: baseOffset + start, end: baseOffset + n, line });
+                tokens.push({ kind: 'STR', text: src.slice(start, n), value: out, start: baseOffset + start, end: baseOffset + n, line: startLine });
             } else {
                 i++;
-                tokens.push({ kind: 'STR', text: src.slice(start, i), value: out, start: baseOffset + start, end: baseOffset + i, line });
+                tokens.push({ kind: 'STR', text: src.slice(start, i), value: out, start: baseOffset + start, end: baseOffset + i, line: startLine });
             }
         } else if (c === 102 && d === 34) {
             const start = i;
@@ -729,13 +729,13 @@ export function tokenize(src: string, opts?: TokenizeOptions): LexResult {
                 }
                 tokens.push({
                     kind: 'FSTR', text: src.slice(start, n), fparts: parts,
-                    start: baseOffset + start, end: baseOffset + n, line
+                    start: baseOffset + start, end: baseOffset + n, line: startLine
                 });
             } else {
                 i++;
                 tokens.push({
                     kind: 'FSTR', text: src.slice(start, i), fparts: parts,
-                    start: baseOffset + start, end: baseOffset + i, line
+                    start: baseOffset + start, end: baseOffset + i, line: startLine
                 });
             }
         } else if (isAlpha(c)) {

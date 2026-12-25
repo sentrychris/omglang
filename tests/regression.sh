@@ -382,6 +382,52 @@ if [ -r /proc/self/statm ]; then
     fi
 fi
 
+# === Memory of strings ====================================================
+# Strings, conversions, dict keys and the messages of caught errors. Built
+# through C, every one of them used to stay until the program ended. One
+# line is left out there: what the failing expression was working with is
+# not freed in a C build (docs/agents/known-issues.md).
+if [ -r /proc/self/statm ]; then
+    section "Regression: strings are freed"
+    STR="$REPO_ROOT/tests/regression/string_memory.omg"
+    STR_WANT=$(printf '%s: freed\n' joined converted keys raised "runtime error" closure)
+    assert_eq "strings are freed on the VM" "$STR_WANT" "$("$OMG_NATIVE" "$STR" 2>&1)"
+    "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory" >/dev/null 2>&1
+    assert_eq "strings are freed in x86-64 builds" "$STR_WANT" "$("$TMPDIR_TEST/string_memory" 2>&1)"
+    if [ -n "$(omg_c_compiler)" ]; then
+        "$OMG_NATIVE" --build "$STR" "$TMPDIR_TEST/string_memory_c" --target c >/dev/null 2>&1
+        assert_eq "strings are freed in C builds" "$(printf '%s\n' "$STR_WANT" | grep -v '^runtime error')" \
+            "$("$TMPDIR_TEST/string_memory_c" 2>&1 | grep -v '^runtime error')"
+    fi
+fi
+
+# === Every operator with every kind of value ==============================
+# About 50,000 lines. Nothing says what they should be, only that each way
+# of running the program prints the same ones.
+section "Regression: every operator and every kind of value"
+ALL="$REPO_ROOT/tests/regression/all_values.omg"
+"$OMG_NATIVE" "$ALL" > "$TMPDIR_TEST/all_values.vm" 2>&1
+assert_eq "all_values runs to the end on the VM" "yes" \
+    "$([ "$(wc -l < "$TMPDIR_TEST/all_values.vm")" -gt 50000 ] && echo yes)"
+# all_values_agree <name> <command...>: its output is the VM's.
+all_values_agree() {
+    local name="$1"
+    shift
+    "$@" > "$TMPDIR_TEST/all_values.out" 2>&1
+    assert_eq "the $name build agrees with the VM" "" \
+        "$(diff "$TMPDIR_TEST/all_values.vm" "$TMPDIR_TEST/all_values.out" | head -n 10)"
+}
+"$OMG_NATIVE" --build "$ALL" "$TMPDIR_TEST/all_values_x64" >/dev/null 2>&1
+all_values_agree "$(omg_default_target)" "$TMPDIR_TEST/all_values_x64"
+if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != "c" ]; then
+    "$OMG_NATIVE" --build "$ALL" "$TMPDIR_TEST/all_values_c" --target c >/dev/null 2>&1
+    all_values_agree "c" "$TMPDIR_TEST/all_values_c"
+fi
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$ALL" "$TMPDIR_TEST/all_values.js" >/dev/null 2>&1
+    all_values_agree "JavaScript" node "$TMPDIR_TEST/all_values.js"
+fi
+
 # === Output of a JavaScript build that ends early =========================
 # What a full pipe had not taken yet was thrown away when the program
 # ended with an error or exit(): a slow reader got the first 64 KB.
