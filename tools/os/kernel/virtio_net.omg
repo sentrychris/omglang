@@ -9,8 +9,8 @@
 #
 # The card has one queue for frames that arrive and one for frames to send. In front of
 # each frame is a header about work that card and driver could leave to each other, such
-# as checksums. We agree on none of that, so what we send there is zeros. Every pair of
-# descriptors keeps the same 2 KiB buffer for good.
+# as checksums. We agree on none of that, so what we send there is zeros. Every frame
+# has two descriptors and a buffer of 2 KiB, which belong together for good.
 
 alloc VN_F_MAC          := 5               # it knows its address
 alloc VN_F_STATUS       := 16              # and whether a cable is in
@@ -33,9 +33,10 @@ alloc vn_rx_heads       := 0
 alloc vn_rx_bufs        := 0
 alloc vn_tx_head        := 0               # one for all, of zeros
 alloc vn_tx_bufs        := 0
-alloc vn_tx_free        := 0               # numbers of the pairs that nobody uses,
+alloc vn_tx_free        := 0               # numbers of the buffers that nobody uses,
 alloc vn_tx_count       := 0               # and how many there are
-alloc vn_tx_pairs       := 0
+alloc vn_tx_all         := 0
+alloc vn_rx_all         := 0
 
 proc vn_model_omg(ent) {
     if __peek16(ent + PCI_OFF_VENDOR) != VIRTIO_VENDOR { return 0 }
@@ -73,7 +74,7 @@ proc vn_on_irq() {
 
 # Everything but the first step, which gave vn_dev.
 proc vn_set_up(mac) {
-    if virtio_agree(vn_dev, (1 << VN_F_MAC) | (1 << VN_F_STATUS)) == 0 {
+    if virtio_reset(vn_dev) == 0 or virtio_agree(vn_dev, (1 << VN_F_MAC) | (1 << VN_F_STATUS)) == 0 {
         return 0
     }
     vn_header := VN_HEADER_LEGACY
@@ -99,8 +100,9 @@ proc vn_set_up(mac) {
     if vn_rx == 0 or vn_tx == 0 {
         return 0
     }
-    alloc rx := min2(vq_pairs(vn_rx), VN_FRAMES)
-    alloc tx := min2(vq_pairs(vn_tx), VN_FRAMES)
+    # Two descriptors each: the header, and the frame.
+    alloc rx := min2(__lsr(__peek64(vn_rx + VQ_COUNT), 1), VN_FRAMES)
+    alloc tx := min2(__lsr(__peek64(vn_tx + VQ_COUNT), 1), VN_FRAMES)
     vn_rx_heads := dma_alloc(rx * 16)
     vn_rx_bufs := dma_alloc(rx * VN_BUF)
     vn_tx_head := dma_alloc(16)
@@ -111,20 +113,22 @@ proc vn_set_up(mac) {
     }
     i := 0
     loop i < tx {
-        vq_pair(vn_tx, i, vn_tx_head, vn_header, vn_tx_bufs + i * VN_BUF, 0, 0)
+        vq_describe(vn_tx, i * 2, vn_tx_head, vn_header, VQ_DESC_MORE)
         __poke64(vn_tx_free + i * 8, i)
         i += 1
     }
-    vn_tx_pairs := tx
+    vn_tx_all := tx
     vn_tx_count := tx
     # We look for sent frames when we need their buffers.
     vq_be_quiet(vn_tx)
     i := 0
     loop i < rx {
-        vq_pair(vn_rx, i, vn_rx_heads + i * 16, vn_header, vn_rx_bufs + i * VN_BUF, VN_BUF, 1)
-        vq_put(vn_rx, i)
+        vq_describe(vn_rx, i * 2, vn_rx_heads + i * 16, vn_header, VQ_DESC_MORE | VQ_DESC_WRITE)
+        vq_describe(vn_rx, i * 2 + 1, vn_rx_bufs + i * VN_BUF, VN_BUF, VQ_DESC_WRITE)
+        vq_put(vn_rx, i * 2)
         i += 1
     }
+    vn_rx_all := rx
     virtio_run(vn_dev)
     vq_ring(vn_rx)
     return 1
@@ -161,8 +165,8 @@ proc vn_has_room(frames) {
     alloc flags := hal_irq_save()
     alloc n := vq_take(vn_tx)
     loop n >= 0 {
-        if vn_tx_count < vn_tx_pairs {
-            __poke64(vn_tx_free + vn_tx_count * 8, n)
+        if vn_tx_count < vn_tx_all {
+            __poke64(vn_tx_free + vn_tx_count * 8, __lsr(n, 1))
             vn_tx_count += 1
         }
         n := vq_take(vn_tx)
@@ -193,8 +197,8 @@ proc vn_send(frame, len) {
         __memset(buf + len, 0, 60 - len)
         len := 60
     }
-    vq_pair_len(vn_tx, n, len)
-    vq_put(vn_tx, n)
+    vq_describe(vn_tx, n * 2 + 1, buf, len, 0)
+    vq_put(vn_tx, n * 2)
     hal_irq_restore(flags)
     return 1
 }
@@ -216,7 +220,11 @@ proc vn_poll(sink) {
     alloc seen := 0
     loop seen < VN_FRAMES {
         alloc n := vq_take(vn_rx)
-        if n < 0 or n >= min2(vq_pairs(vn_rx), VN_FRAMES) {
+        if n < 0 {
+            break
+        }
+        n := __lsr(n, 1)
+        if n >= vn_rx_all {
             break
         }
         alloc len := __peek64(vn_rx + VQ_LEN) - vn_header
@@ -230,7 +238,7 @@ proc vn_poll(sink) {
         } else {
             net_rx_errors += 1
         }
-        vq_put(vn_rx, n)
+        vq_put(vn_rx, n * 2)
         seen += 1
     }
     if seen > 0 {
