@@ -97,8 +97,15 @@ assert_eq "dates, in five time zones, as date -d reads them" "" "$(diff tests/un
 assert_eq "firewall reads a line as the kernel does" "asked" "$("$OMG_NATIVE" tests/unix/rules.omg 2>&1)"
 assert_eq "net reads /etc/network as the kernel does" "asked" "$("$OMG_NATIVE" tests/unix/settings.omg 2>&1)"
 
+# Whether a program may ask with the messages of ping is up to the system.
+read -r ux_first ux_last < /proc/sys/net/ipv4/ping_group_range
+ux_group=$(id -g)
 for script in tests/unix/*.sh; do
     name=$(basename "$script" .sh)
+    if [ "$name" = ping ] && { [ "$ux_group" -lt "$ux_first" ] || [ "$ux_group" -gt "$ux_last" ]; }; then
+        echo "  - ping: skipped, this Linux does not let group $ux_group use it (ping_group_range)"
+        continue
+    fi
     # only ours: a command that is missing must not be the system's
     ux_run "$name" "$UX/bin" > "$UX/$name.out"
     if cmp -s "$UX/$name.out" "tests/unix/$name.expected"; then
