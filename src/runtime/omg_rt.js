@@ -1340,7 +1340,9 @@ function _need_fs(name) {
     }
 }
 
-const _omg_separator = typeof process !== 'undefined' && process.platform === 'win32' ? '\\' : '/';
+// (A page has no `process`.)
+const _omg_on_windows = typeof process !== 'undefined' && process.platform === 'win32';
+const _omg_separator = _omg_on_windows ? '\\' : '/';
 
 // What a program gives for a path: a text, or [folder, name] for a name in a
 // folder that is open. `at` is the path for the calls of the system, and
@@ -1403,6 +1405,7 @@ function omg_read_file(path) {
     const p = _omg_path_arg(path, 'read_file() expects a file path');
     path = p.at;
     try {
+        if (_omg_on_windows) _omg_no_link(p);       // it has no O_NOFOLLOW
         return _omg_fs.readFileSync(path, { encoding: 'utf8', flag: p.held ? _omg_fs.constants.O_NOFOLLOW | 0 : 'r' });
     } catch (e) {
         // A missing or unreadable file raises, as it does on the Rust VM
@@ -1468,23 +1471,23 @@ function omg_chmod(path, mode) {
 // file_remove(path) takes away a file or a link, whatever that leads to,
 // and remove_dir(path) a directory with nothing in it.
 function omg_file_remove(path) {
-    return _omg_remove(path, 'file_remove', arguments.length, (fs, at) => fs.unlinkSync(at));
+    return _omg_remove(path, 'file_remove', arguments.length, (fs, p) => fs.unlinkSync(p.at));
 }
 
 function omg_remove_dir(path) {
-    return _omg_remove(path, 'remove_dir', arguments.length, (fs, at) => fs.rmdirSync(at));
+    return _omg_remove(path, 'remove_dir', arguments.length, (fs, p) => fs.rmdirSync(_omg_no_link(p)));
 }
 
 function _omg_remove(path, what, argc, remove) {
     if (argc !== 1) {
         omg_panic('TypeError', what + '() expects 1 argument');
     }
-    const { at } = _omg_path_arg(path, what + '() expects a path');
+    const p = _omg_path_arg(path, what + '() expects a path'), at = p.at;
     if (_omg_names_nothing(at)) omg_panic('ValueError', what + '(): invalid path');
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.unlinkSync !== 'function') {
         omg_panic('ValueError', what + '() requires file I/O (node-only)');
     }
-    try { remove(_omg_fs, at); }
+    try { remove(_omg_fs, p); }
     catch (e) { omg_panic('ValueError', "cannot remove '" + at + "': " + ((e && e.message) || 'error')); }
     return null;
 }
@@ -1539,7 +1542,7 @@ function omg_file_open(path, mode, allowed) {
         const how = mode === 'r' || mode === 'rb' ? c.O_RDONLY : mode === 'rb+' ? c.O_RDWR
             : c.O_RDWR | c.O_CREAT | (mode.startsWith('w') ? c.O_TRUNC : 0);
         try {
-            if (process.platform === 'win32') {
+            if (_omg_on_windows) {
                 try { _omg_no_link(p); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
             }
             made = _omg_fs.openSync(path, how | (c.O_NOFOLLOW | 0), perms);
@@ -1558,6 +1561,8 @@ function omg_file_open(path, mode, allowed) {
         // permissions may not let this program open it again. From here
         // on it is one that is written.
         try {
+            // Windows would make the file that a link leads to.
+            if (_omg_on_windows && _omg_fs.lstatSync(path, { throwIfNoEntry: false })) throw new Error('it is there');
             made = _omg_fs.openSync(path, 'wx', perms);
         } catch (_e) {
             omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
@@ -1789,7 +1794,7 @@ function omg_file_set_owner(path, uid, gid) {
     if (uid < -1n || gid < -1n || uid >= 0xFFFFFFFFn || gid >= 0xFFFFFFFFn) {
         omg_panic('ValueError', 'file_set_owner: there is no such user or group');
     }
-    if (process.platform === 'win32') omg_panic('ValueError', 'file_set_owner: not on Windows');
+    if (_omg_on_windows) omg_panic('ValueError', 'file_set_owner: not on Windows');
     try { _omg_fs.lchownSync(path, Number(uid), Number(gid)); }
     catch (e) { omg_panic('ValueError', "cannot set the owner of '" + path + "': " + ((e && e.code) || 'error')); }
     return null;
