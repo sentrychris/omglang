@@ -16,13 +16,14 @@ import "ext4.omg" as ext4
 import "ntfs.omg" as ntfs
 import "serve.omg" as serve
 
-alloc USAGE := "Usage: omg-mount DISK DIR          show the files on a disk in a directory
+alloc USAGE := "Usage: omg-mount DISK [DIR]        show the files on a disk in a directory
        omg-mount --look DISK       say what is on it
        omg-mount --list DISK [DIR]
        omg-mount --get DISK PATH FILE
 
 For disks of Windows (NTFS) and Linux (ext4, ext3, ext2), which are only read. DISK is
-a partition like /dev/sda3, or a file with one in it. \"umount DIR\" ends it.
+a partition like /dev/sda3, or a file with one in it. \"umount DIR\" ends it. On OMG OS the
+files are in /media, under the name of the disk, if you do not say where.
 
   --owner UID:GID  everything belongs to this user, who may read all of it
   --stay           do not go on in the background"
@@ -164,8 +165,55 @@ proc look_as_root(what, path, rest) {
 # This program, also when others may not go where it is.
 proc myself() { return file_exists("/proc/self/exe") ? "/proc/self/exe" : args[0] }
 
-# Root's part. The disk is opened here, but not a byte of it is read.
+alloc MEDIA := "/media"
+
+# A name for the files of a disk in /media, which a comma would cut off. Without one it is
+# that of the partition.
+proc name_of(label, path) {
+    alloc out := ""
+    for c in str.trim(label) {
+        alloc b := string_bytes(c)
+        alloc odd := b[0] < 32 or b[0] == 127 or c in ["/", ","] or length(b) == 1 and b[0] > 127 or b[0] == 0xC2 and b[1] < 0xA0
+        if length(string_bytes(out)) < 100 { out += odd ? "_" : c }
+    }
+    alloc parts := str.split(path, "/")
+    return out in ["", ".", ".."] ? parts[length(parts) - 1] : out
+}
+
+# Where the volume is that was mounted last: the kernel has given it a name that was free.
+proc place_of(path) {
+    alloc at := ""
+    for line in str.split_lines(file_read(file_open("/proc/mounts", "r"))) {
+        alloc words := str.split(line, " ")
+        if length(words) > 2 and words[2] == "fuse" and plain(words[0]) == path { at := plain(words[1]) }
+    }
+    return at
+}
+
+# A path as it is: the kernel writes a space as \\040.
+proc plain(path) {
+    alloc parts := str.split(path, "\\")
+    alloc out := string_bytes(parts[0])
+    for part in parts[1:] {
+        alloc b := string_bytes(part)
+        out := out + to_bytes([(b[0] - 48) * 64 + (b[1] - 48) * 8 + b[2] - 48]) + b[3:]
+    }
+    return bytes_to_string(out)
+}
+
+proc on_omg_os() {
+    try { return str.trim(file_read(file_open("/proc/sys/kernel/ostype", "r"))) == "OMG-OS" } except e { return false }
+}
+
+# Root's part. The disk is opened here, but not a byte of it is read. Without a directory (none)
+# it is one in /media.
 proc mount_at(o, path, dir) {
+    alloc named := dir == none
+    if named {
+        if not on_omg_os() { panic(USAGE) }
+        dir := MEDIA
+        if not is_dir(dir) { make_dir(dir) }
+    }
     if dir[:1] != "/" { panic("the directory needs its whole path, from / on") }
     if not is_dir(dir) { panic(f"there is no directory {dir}") }
     alloc size := disk.size_of(path)
@@ -174,23 +222,28 @@ proc mount_at(o, path, dir) {
     alloc uid := o.owner == none ? "" : f"{o.owner[0]}:{o.owner[1]}"
     alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", group: true, dir: "/", fds: {"3": image, "4": h}}
     if user_ids().uid == 0 { how.user := NOBODY }
-    alloc p := process_start([myself(), "--serve", path, f"{size}", dir, uid], how)
+    alloc p := process_start([myself(), "--serve", path, f"{size}", uid, o.stay ? "tell" : ""], how)
     alloc line := _line(p.stdout)
     if line == "" { panic("the part that reads the disk has ended") }
     alloc said := json.parse(line)
     if "fault" in said { panic(said.fault) }
     alloc owner := o.owner ?? [0, 0]
     alloc m := process_start(["/bin/mount", "-i", "-t", "fuse.omg", "-o",
-        f"ro,nosuid,nodev,fd=0,rootmode=40000,user_id={owner[0]},group_id={owner[1]},default_permissions,allow_other", path, dir],
+        f"ro,nosuid,nodev,fd=0,rootmode=40000,user_id={owner[0]},group_id={owner[1]},default_permissions,allow_other{named ? ",label=" + name_of(said.label, path) : ""}", path, dir],
         {stdin: h, stdout: "null", stderr: "pipe"})
     alloc why := _line(m.stderr)
-    if process_wait(m.process, -1) != 0 { panic(f"{dir} cannot be used for that: {why}") }
-    tcp_write(p.stdin, "go\n")
+    if process_wait(m.process, -1) != 0 {
+        # Which directory it was is only interesting for whoever has chosen it.
+        panic(named and str.starts_with(why, "mount: ") ? why[7:] : f"{dir} cannot be used for that: {why}")
+    }
+    if named { dir := place_of(path) }
+    tcp_write(p.stdin, json.stringify({at: dir}) + "\n")
     # Until it has answered the kernel for the first time.
     if _line(p.stdout) != "ready" {
         process_wait(process_start(["/bin/umount", "-l", dir], {stderr: "null"}).process, -1)
         panic("the part that reads the disk has ended")
     }
+    if named { emit f"The files are in {shown(dir)}" }
     for n in said.notes { emit n }
     if o.stay {
         loop true {
@@ -215,18 +268,23 @@ proc _line(pipe) {
 # --- the part without rights ------------------------------------------------------------
 
 # It has the disk as descriptor 3 and /dev/fuse as 4.
-proc answer_for(path, size, dir, owner) {
+proc answer_for(path, size, owner, tell) {
     alloc fs := none
     try { fs := open_disk(disk.open_handle(file_open("/dev/fd/3", "rb"), size), path) } except e {
         emit json.stringify({fault: disk.reason(e)})
         return none
     }
     emit about(fs)
-    if stdin_readline() != "go" { return none }
-    # What goes wrong later nobody may be there to hear.
-    alloc say := proc(line) { try { emit line } except e { } }
-    alloc s := serve.Server(fs, {owner: owner, at: dir, say: say})
-    return s.run(file_open("/dev/fd/4", "rb"), file_open("/dev/fd/4", "wb"), proc() { return say("ready") })
+    alloc line := stdin_readline()                  # when it is mounted, and where
+    if line == false or line == "" { return none }
+    alloc dir := json.parse(line).at
+    # What goes wrong later is only for --stay. Otherwise nobody is there to hear it, and to
+    # write into a pipe that nobody reads would be the end of this program.
+    alloc s := serve.Server(fs, {owner: owner, at: dir, say: proc(line) {
+        if tell { emit line }
+        return none
+    }})
+    return s.run(file_open("/dev/fd/4", "rb"), file_open("/dev/fd/4", "wb"), proc() { emit "ready" })
 }
 
 proc look_for(path, size, what, rest) {
@@ -256,7 +314,7 @@ proc _owner(text) {
 
 proc main(words) {
     if length(words) == 5 and words[0] == "--serve" {
-        return answer_for(words[1], int(words[2]), words[3], words[4] == "" ? none : _owner(words[4]))
+        return answer_for(words[1], int(words[2]), words[3] == "" ? none : _owner(words[3]), words[4] != "")
     }
     if length(words) > 3 and words[0] == "--read" { return look_for(words[1], int(words[2]), words[3], words[4:]) }
     alloc o := {what: "", rest: [], owner: none, stay: false}
@@ -276,7 +334,7 @@ proc main(words) {
         } else { append(o.rest, w) }
     }
     alloc [n, rest] := [length(o.rest), o.rest]
-    if o.what == "" and n == 2 { return mount_at(o, rest[0], rest[1]) }
+    if o.what == "" and n in [1, 2] { return mount_at(o, rest[0], n == 2 ? rest[1] : none) }
     if not (o.what == "--look" and n == 1 or o.what == "--list" and n in [1, 2] or o.what == "--get" and n == 3) { panic(USAGE) }
     alloc is_root := false
     try { is_root := user_ids().uid == 0 } except e { }         # Windows has no numbers for them

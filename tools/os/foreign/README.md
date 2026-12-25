@@ -1,6 +1,8 @@
 # Disks of Windows and Linux
 
-`omg-mount` shows the files on a disk of Windows (NTFS) or Linux (ext4, ext3, ext2) in a directory. They can only be read. It is an ordinary program: the kernel passes on what others ask of the files, and `omg-mount` answers.
+In the desktop, a USB stick with files of Windows (NTFS) or Linux (ext4, ext3, ext2) shows them by itself, in the file manager and in `/media`, to who is logged in and nobody else. "Eject" lets go of it, and logging out does, too. The disks of the computer itself are in the file manager as well, and ask for the password of somebody who may change the system. For all others, and without the desktop, there is a command:
+
+`omg-mount` shows the files on such a disk in a directory. They can only be read. It is an ordinary program: the kernel passes on what others ask of the files, and `omg-mount` answers.
 
 It has never seen a disk that Windows itself made, nor a real one. The Linux disks were made by the real Linux, the NTFS disks by ntfs-3g.
 
@@ -13,7 +15,8 @@ $ ls /mnt/Users
 
 | Command | What it does |
 | ------- | ------------ |
-| `omg-mount DISK DIR` | Shows the files of a partition, like `/dev/sda3`, in a directory. Only for root. `umount DIR` ends it |
+| `omg-mount DISK DIR` | Shows the files of a partition, like `/dev/sda3`, in a directory. Only for root. `umount DIR` or `umount /dev/sda3` ends it |
+| `omg-mount DISK` | The same in `/media`, under the name of the disk, on OMG OS. It says where |
 | `omg-mount --look DISK` | Says what is on it, as JSON: the kind, its name, its size, and what somebody should know about it |
 | `omg-mount --list DISK [DIR]` | Lists a directory without mounting anything |
 | `omg-mount --get DISK PATH FILE` | Copies one file from it |
@@ -23,7 +26,7 @@ $ ls /mnt/Users
 | `--owner UID:GID` | Everything belongs to this user, who may read all of it, and nobody else sees it. Without it the files belong to the same numbers as on the other system, or to root on a disk of Windows |
 | `--stay` | Does not go on in the background, and says what goes wrong |
 
-DISK can be a file with a partition in it. It runs on Linux too, with FUSE, which is how it is tested.
+DISK can be a file with a partition in it. It runs on Linux too, with FUSE.
 
 ## What it reads
 
@@ -50,7 +53,7 @@ Absolute links on a disk of Windows lead to the same disk, wherever it is mounte
 | File | What it does |
 | ---- | ------------ |
 | [`mount.omg`](mount.omg) | The command |
-| [`serve.omg`](serve.omg) | Answers the kernel, in the protocol that Linux has for this: FUSE, version 7 |
+| [`serve.omg`](serve.omg) | Answers the kernel, in the protocol that Linux has for this: FUSE, version 7. The other side in OMG OS is [`kernel/fuse.omg`](../kernel/fuse.omg) |
 | [`ext4.omg`](ext4.omg), [`journal.omg`](journal.omg) | Reads ext4 and the older two, and their journal |
 | [`ntfs.omg`](ntfs.omg), [`lznt1.omg`](lznt1.omg) | Reads NTFS, and what it compresses |
 | [`disk.omg`](disk.omg) | Reads pieces of a disk, never beyond its end, and keeps the last ones. Numbers and checksums |
@@ -77,8 +80,10 @@ Every error is a `panic` whose text begins with `damaged:`, `encrypted:`, `not s
 
 `tests/run.sh foreign`. It reads seven small disks and compares every name, time, owner and content with what the real system says; reads them again after random changes, which may only give errors, and soon; asks nonsense; and mounts them in the real Linux where it can. [`tests/foreign/make.sh`](../../../tests/foreign/make.sh) makes the disks. For more random changes: `OMG_FOREIGN_TIMES=20000 OMG_FOREIGN_SEED=7 tests/run.sh foreign`.
 
+The part `foreign` of `tests/os-boot.sh` does it on OMG OS: the same seven disks have to show the same files, and one more is on a stick that is pulled out. `tests/os-sticks.sh` has one in a stick beside others, in the whole system with its desktop. [`ufuse.omg`](../../../tests/fixtures/os/ufuse.omg) is a small filesystem with nothing behind it. It has to print the same on Linux and on OMG OS, and then hangs, dies, gives wrong answers and gives random ones. More of those, on OMG OS: `ufuse mad SEED ROUNDS`.
+
 ## Not there yet
 
 - Writing. Windows and Linux both have programs to read other disks, so files can go the other way on a stick with exFAT.
-- BitLocker, and Linux disks in LUKS or LVM.
+- BitLocker, and Linux disks in LVM. A Linux disk in LUKS has to be a stick: [`omg-sticks`](../sticks/README.md) asks for its password.
 - btrfs, XFS, and APFS of Macs.

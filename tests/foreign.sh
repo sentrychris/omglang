@@ -152,11 +152,26 @@ assert_eq "when the program dies, reading gives an error" "1" \
     "$($fg_root timeout 10 cat "$fg_dir/a/numbers" 2>&1 | grep -ci 'not connected')"
 $fg_root umount "$fg_dir"
 
+# The end of a disk goes away while it is mounted, as when a stick is pulled out.
+cp "$FG_W/ext4.img" "$FG_W/cut.img"
+$fg_root "$FG_W/omg-mount" "$FG_W/cut.img" "$fg_dir"
+: > "$FG_W/cut.img"
+$fg_root cat "$fg_dir/a/numbers" "$fg_dir/a/short" "$fg_dir/tiny" > /dev/null 2>&1
+assert_eq "when the disk is gone, the program is still there" "1" "$($fg_root cat "$fg_dir/a/numbers" 2>&1 | grep -ci 'input/output')"
+$fg_root umount "$fg_dir"
+
 # The kernel does not take a link as long as this one. The others are there all the same.
 $fg_root "$FG_W/omg-mount" "$FG_W/harm.img" "$fg_dir"
 $fg_root readlink "$fg_dir/long" > /dev/null
 assert_eq "a link that is too long harms nobody else" "tiny" "$($fg_root cat "$fg_dir/tiny" 2>&1)"
 $fg_root umount "$fg_dir"
+
+# What the kernel of OMG OS has to do as Linux does it: tests/os-boot.sh has the other half.
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufuse.omg; } > "$FG_W/ufuse.omg"
+"$OMG_NATIVE" --build --raw "$FG_W/ufuse.omg" "$FG_W/ufuse" > /dev/null 2>&1
+assert_eq "a filesystem that a program looks after, on Linux" "" \
+    "$(cd "$fg_dir" && $fg_root timeout 60 "$FG_W/ufuse" 2>&1 | diff "$REPO_ROOT/tests/fixtures/os/ufuse.out" - | head -8)"
+rmdir "$fg_dir/uf" 2> /dev/null
 
 # From a place where nobody else may go, and through the C back end.
 mkdir -m 700 "$FG_W/closed"
