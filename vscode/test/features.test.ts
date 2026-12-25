@@ -318,7 +318,10 @@ test('diagnostics: mistakes the compiler leaves for run time', () => {
     assert.deepEqual(problems(';;;omg\nimport "./shapes.omg" as shapes\nshapes.PI := 3\n'), ['3 frozen-write 2']);
     assert.deepEqual(problems(';;;omg\nproc f() {\n    return 1\n    emit 2\n}\nemit f()\n'), ['4 unreachable 4']);
     assert.deepEqual(problems(';;;omg\nproc f(a) {\n    alloc spare := 1\n    return a\n}\nemit f(1)\n'), ['3 unused 4']);
-    assert.deepEqual(problems(';;;omg\nproc length(x) {\n    return 0\n}\n'), ['2 shadows-builtin 2']);
+    assert.deepEqual(problems(';;;omg\nproc panic(x) {\n    return 0\n}\n'), ['2 shadows-builtin 2']);
+    // A proc of the program goes before the builtin with its name.
+    assert.deepEqual(problems(';;;omg\nproc length(a, b) {\n    return a + b\n}\nemit length(1, 2)\n'), []);
+    assert.deepEqual(problems(';;;omg\nproc length(a, b) {\n    return a + b\n}\nemit length(1)\n'), ['5 arity 1']);
 });
 
 test('diagnostics: settings switch the optional ones off', () => {

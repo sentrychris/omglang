@@ -89,7 +89,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   everywhere.
 - Module exports are value snapshots, and procs are exported as
   strings that name them.
-- A proc named like a builtin is never called; the builtin wins.
 
 ## Memory
 

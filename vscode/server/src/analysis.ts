@@ -843,10 +843,10 @@ class Walker {
                 });
             }
         }
-        if (!f.rawMode && (isBuiltin(s.name.name) || raiser(s.name.name))) {
+        if (!f.rawMode && raiser(s.name.name)) {
             f.diagnostics.push({
                 severity: 'warning', code: 'shadows-builtin',
-                message: "'" + s.name.name + "' is a builtin. A call to " + s.name.name + '(...) always runs the builtin, never this proc. Pick another name.',
+                message: "A call to " + s.name.name + '(...) always raises an error and never runs this proc. Pick another name.',
                 start: s.name.start, end: s.name.end
             });
         }
@@ -1425,7 +1425,8 @@ class Walker {
         const site: CallSite = { call: e, checked: false };
         f.calls.push(site);
 
-        // The compiler's order: raise helpers, then builtins, then names
+        // The compiler's order: raise helpers, then builtins unless the
+        // program has a proc or class of its own with that name, then names
         // bound to a value, then top-level procs.
         if (raiser(name) || isInternalRaiser(name)) {
             const target: Target = { t: 'raiser', name };
@@ -1443,7 +1444,7 @@ class Walker {
             for (const a of e.args) this.expr(a);
             return;
         }
-        if (isBuiltin(name) && !f.rawMode) {
+        if (isBuiltin(name) && !f.rawMode && !this.hasOwnProc(name)) {
             const target: Target = { t: 'builtin', name };
             f.idTargets.set(callee, target);
             this.note(callee, target, { call: true });
@@ -1523,6 +1524,14 @@ class Walker {
         }
         if (this.topClassNames.has(name)) return true;
         return false;
+    }
+
+    /** `cc_calls_builtin`: is there a proc or class of this name in reach, wherever it stands? */
+    private hasOwnProc(name: string): boolean {
+        return this.scopes.some((s) => {
+            const kind = s.all.get(name)?.kind;
+            return kind === 'proc' || kind === 'class';
+        });
     }
 
     /** `cc_enclosing_nested_key`: an enclosing nested proc of that name, unless shadowed. */

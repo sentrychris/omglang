@@ -779,7 +779,9 @@ name, because the programs that need it (an interpreter looking at
 every value it handles) ask millions of times a second.
 
 `call_builtin(name, args_list)` — dispatches to another builtin. Used by
-the OMG-in-OMG interpreter; rarely useful in user code.
+the OMG-in-OMG interpreter; rarely useful in user code. It also reaches
+a builtin whose name you gave to a proc of your own: a call of the name
+then means your proc.
 
 ## Starting programs
 

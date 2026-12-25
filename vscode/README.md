@@ -58,7 +58,7 @@ never:
 | A name that does not exist | with a "did you mean" and a quick fix |
 | Assigning without `alloc` | with a quick fix that adds it |
 | `alloc` of the same name twice | with a quick fix that turns it into an assignment |
-| A proc named like a builtin | calls would run the builtin, never your proc |
+| A proc named `raise` or `panic` | calls would raise an error, never run your proc |
 | `return`, `break`, `continue` in the wrong place | |
 | Imports that cannot be found, or import each other in a circle | |
 | Writing to an imported module, or reading something it does not export | |
