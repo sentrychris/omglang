@@ -864,6 +864,7 @@ The options of `process_start`, all of them optional:
 | `env` | a dict of changes to the environment it inherits; `none` as a value takes a name away |
 | `group` | `true` puts it in a process group of its own, so that Ctrl-C in the terminal ends your program and not this one; a number puts it in that group (not on Windows) |
 | `foreground` | `true` puts it in a group of its own and gives that the terminal: Ctrl-C and Ctrl-Z reach this program and not yours; see [Signals and job control](#signals-and-job-control) |
+| `session` | `true` puts it in a session of its own without a terminal, as a service: Ctrl-C does not reach it, and it cannot open `/dev/tty`. Not on Windows |
 | `ignore` | a list of signals that it does not hear, such as `["HUP"]`. Not on Windows |
 | `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below. Not on Windows |
 | `user` | `{uid: 1000, gid: 1000, groups: [29, 44]}`: who it runs as. Only root may; see below. Not on Windows |
