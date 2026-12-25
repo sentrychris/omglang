@@ -297,13 +297,13 @@ assert_contains "and with files in memory on it" "17 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll urest unames ulimits; do
+for osb_p in uthreads uepoll ufine urest unames ulimits; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "21 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "22 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -2235,6 +2235,7 @@ osb_last() {
     case $1 in
         uthreads) echo "threads done" ;;
         uepoll) echo "epoll done" ;;
+        ufine) echo "fine done" ;;
         urest) echo "rest done" ;;
         ulimits) echo "limits done" ;;
         *) echo "the end" ;;
@@ -2273,21 +2274,24 @@ wait
 osb_as_linux uthreads threads_one:2 threads_two:4 threads_four:6
 }
 
-# Waiting for many files and for time, calls that programs seldom make, and files with
-# several names or none, and what a program may use at most.
+# Waiting for many files and for time, and how exactly, calls that programs seldom
+# make, files with several names or none, and what a program may use at most.
 osb_part_calls() {
 section "OMG-OS: epoll, timers, names of files, limits, and other calls"
 (osb_same epoll_two uepoll 2 -cpu max -smp 2) &
+(osb_same fine_one ufine 2) &
+(osb_same fine_two ufine 2 -M q35 -smp 2) &
 (osb_same rest_one urest 2) &
 (osb_same names_one unames 2 -cpu max) &
 (osb_same names_two unames 2 -M q35 -smp 2 -m 64M) &
 (osb_same limits_two ulimits 2 -smp 2) &
 wait
 local osb_p
-for osb_p in uepoll urest unames ulimits; do
+for osb_p in uepoll ufine urest unames ulimits; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
 done
 osb_as_linux uepoll epoll_two:2
+osb_as_linux ufine fine_one:2 fine_two:2
 osb_as_linux urest rest_one:2
 osb_as_linux unames names_one:2 names_two:2
 osb_as_linux ulimits limits_two:2

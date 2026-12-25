@@ -722,7 +722,7 @@ proc set_add(set, fd) {
     return 1
 }
 
-proc sys_select(p, n, uread, uwrite, uother, ticks) {
+proc sys_select(p, n, uread, uwrite, uother, end_ns) {
     if n < 0 {
         return 0 - EINVAL
     }
@@ -731,12 +731,12 @@ proc sys_select(p, n, uread, uwrite, uother, ticks) {
     if buf == 0 {
         return 0 - ENOMEM
     }
-    alloc r := select_with(p, n, uread, uwrite, uother, ticks, buf)
+    alloc r := select_with(p, n, uread, uwrite, uother, end_ns, buf)
     buf_give(p, buf)
     return r
 }
 
-proc select_with(p, n, uread, uwrite, uother, ticks, buf) {
+proc select_with(p, n, uread, uwrite, uother, end_ns, buf) {
     alloc space := __peek64(p + P_AS)
     alloc wants := buf
     alloc list := buf + SELECT_SETS
@@ -768,7 +768,7 @@ proc select_with(p, n, uread, uwrite, uother, ticks, buf) {
         }
         fd += 1
     }
-    alloc ready := poll_until(p, list, count, ticks)
+    alloc ready := poll_until(p, list, count, end_ns)
     if ready < 0 {
         return ready
     }
@@ -802,9 +802,9 @@ proc select_with(p, n, uread, uwrite, uother, ticks, buf) {
     return bits
 }
 
-# A time that one may leave out, in ticks: -1 for ever. `unit` is how many
-# nanoseconds its second number counts in.
-proc wait_ticks(p, utime, unit) {
+# When a wait is over that takes at most the time at `utime`, on clock_ns: -1 for never,
+# or an error below that. `unit` is how many nanoseconds the second number counts in.
+proc wait_deadline(p, utime, unit) {
     if utime == 0 {
         return -1
     }
@@ -812,18 +812,48 @@ proc wait_ticks(p, utime, unit) {
     if copy_from_user(__peek64(p + P_AS), buf, utime, 16) == 0 {
         return 0 - EFAULT
     }
-    if __peek64(buf + 8) < 0 or __peek64(buf + 8) > 1_000_000_000 {
-        return 0 - EINVAL
+    alloc part := __peek64(buf + 8)
+    if unit != 1 and part >= 0 {                # select takes 1,500,000 microseconds too
+        alloc most := __udiv(1_000_000_000, unit)
+        __poke64(buf, __peek64(buf) + __udiv(part, most))
+        __poke64(buf + 8, __umod(part, most) * unit)
     }
-    return time_from_now(__peek64(buf), __peek64(buf + 8) * unit)
+    alloc length := time_get(buf)
+    if length < 0 {
+        return length
+    }
+    return clock_ns() + length
+}
+
+# As on Linux, select, pselect6 and ppoll leave there how much of the time was left.
+proc wait_rest(p, utime, unit, end_ns, r) {
+    if utime == 0 {
+        return r
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    if copy_from_user(space, buf, utime, 16) == 0 {
+        return r
+    }
+    if __peek64(buf) == 0 and __peek64(buf + 8) == 0 {
+        return r
+    }
+    alloc left := max2(end_ns - clock_ns(), 0)
+    __poke64(buf, __udiv(left, 1_000_000_000))
+    __poke64(buf + 8, __udiv(__umod(left, 1_000_000_000), unit))
+    if copy_to_user(space, utime, buf, 16) == 0 and call_was_cut(r) {
+        return 0 - EINTR                        # it cannot be told how long to go on
+    }
+    return r
 }
 
 proc sys_select_for(p, n, uread, uwrite, uother, utime, unit) {
-    alloc ticks := wait_ticks(p, utime, unit)
-    if ticks < -1 {
-        return ticks
+    alloc end_ns := wait_deadline(p, utime, unit)
+    if end_ns < -1 {
+        return end_ns
     }
-    return sys_select(p, to_int(n), uread, uwrite, uother, ticks)
+    alloc r := sys_select(p, to_int(n), uread, uwrite, uother, end_ns)
+    return wait_rest(p, utime, unit, end_ns, r)
 }
 
 # === Dispatch ===============================================================
@@ -877,7 +907,7 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     }
     if nr == 222 { return sys_timer_create(p, a, b, c) }
     if nr >= 223 and nr <= 226 { return sys_timer(p, nr, a, b, c, r10) }
-    if nr == 232 { return sys_epoll_wait(p, a, b, c, poll_ticks(r10)) }
+    if nr == 232 { return sys_epoll_wait(p, a, b, c, ms_deadline(r10)) }
     if nr == 233 { return sys_epoll_ctl(p, a, b, c, r10) }
     if nr == 257 { return at_call(p, a, 2, b, c, r10) }
     if nr == 258 { return at_call(p, a, 83, b, c, 0) }
@@ -890,7 +920,7 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 269 { return sys_faccessat(p, a, b, c, 0) }
     if nr == 309 { return sys_getcpu(p, a, b) }
     if nr == 439 { return sys_faccessat(p, a, b, c, r10) }
-    if nr == 441 { return sys_epoll_pwait(p, a, b, c, wait_ticks(p, r10, 1), r8, r9) }
+    if nr == 441 { return sys_epoll_pwait(p, a, b, c, wait_deadline(p, r10, 1), r8, r9) }
     if nr == 247 { return sys_waitid(p, a, b, c, r10, r8) }
     if nr == 270 {                              # pselect6: r9 has the address of a mask, and its size
         if r9 != 0 {
@@ -906,20 +936,20 @@ proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
         return sys_select_for(p, a, b, c, r10, r8, 1)
     }
     if nr == 271 {                              # ppoll
-        alloc ticks := wait_ticks(p, c, 1)
-        if ticks < -1 {
-            return ticks
+        alloc end_ns := wait_deadline(p, c, 1)
+        if end_ns < -1 {
+            return end_ns
         }
         alloc bad := mask_for_call(p, r10, r8)
         if bad != 0 {
             return bad
         }
-        return sys_poll_for(p, a, b, ticks)
+        return wait_rest(p, c, 1, end_ns, sys_poll_for(p, a, b, end_ns))
     }
     if nr == 273 { return sys_set_robust_list(p, a, b) }
     if nr == 274 { return sys_get_robust_list(p, a, b, c) }
     if nr == 280 { return sys_utimensat(p, a, b, c, r10) }
-    if nr == 281 { return sys_epoll_pwait(p, a, b, c, poll_ticks(r10), r8, r9) }
+    if nr == 281 { return sys_epoll_pwait(p, a, b, c, ms_deadline(r10), r8, r9) }
     if nr == 283 { return sys_timerfd_create(p, a, b) }
     if nr == 284 { return sys_eventfd(p, a, 0) }
     if nr == 286 { return sys_timerfd_settime(p, a, b, c, r10) }

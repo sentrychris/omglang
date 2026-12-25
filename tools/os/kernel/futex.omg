@@ -110,8 +110,9 @@ proc futex_leave(p) {
     return 0
 }
 
-# Sleep while the word is `value`: at most `ticks`, or for ever if that is below 0.
-proc futex_wait(p, at, value, ticks, bits) {
+# Sleep while the word is `value`: until clock_ns is `end_ns`, or for ever if that is
+# below 0.
+proc futex_wait(p, at, value, end_ns, bits) {
     alloc word := futex_word(__peek64(p + P_AS), at, UVM_READ)
     if word == 0 {
         return 0 - EFAULT
@@ -124,19 +125,16 @@ proc futex_wait(p, at, value, ticks, bits) {
     __poke64(p + P_FUTEX_AT, futex_at)
     __poke64(p + P_FUTEX_BITS, bits)
     futex_join(p)
-    alloc until := 0
-    if ticks >= 0 { until := wait_until(p, ticks) }
+    end_ns := wait_end(p, end_ns)
     alloc r := 0
     loop __peek64(p + P_FUTEX_OF) != 0 and r == 0 {
-        alloc left := -1
-        if ticks >= 0 { left := max2(until - pit_ticks, 0) }
-        if called_away(p) != 0 {
-            r := CALL_AGAIN
-            if ticks >= 0 { r := CALL_AGAIN_ONLY }
-        } elif left == 0 {
+        if end_ns >= 0 and clock_ns() >= end_ns {
             r := 0 - ETIMEDOUT
+        } elif called_away(p) != 0 {
+            r := CALL_AGAIN
+            if end_ns >= 0 { r := CALL_AGAIN_ONLY }
         } else {
-            sched_wait(p + P_FUTEX_OF, left)
+            wait_till(p + P_FUTEX_OF, end_ns)
         }
     }
     if __peek64(p + P_FUTEX_OF) != 0 { futex_leave(p) } else { r := 0 }
@@ -249,9 +247,9 @@ proc futex_wake_op(p, at, n, n2, at2, what) {
     return count
 }
 
-# How long to wait, in ticks: -1 for ever, or an error below that. `at_time` is for a
-# time of the clock, and not a length.
-proc futex_ticks(p, utime, at_time, real) {
+# Until when to wait, on clock_ns: -1 for ever, or an error below that. The time is
+# one of the clock, and not a length.
+proc futex_end(p, utime, real) {
     if utime == 0 {
         return -1
     }
@@ -259,18 +257,12 @@ proc futex_ticks(p, utime, at_time, real) {
     if copy_from_user(__peek64(p + P_AS), buf, utime, 16) == 0 {
         return 0 - EFAULT
     }
-    alloc seconds := __peek64(buf)
-    alloc ns := __peek64(buf + 8)
-    if time_to_ticks(seconds, ns) < 0 {
-        return 0 - EINVAL
+    alloc at := time_get(buf)
+    if at < 0 {
+        return at
     }
-    if at_time == 0 {
-        return time_from_now(seconds, ns)
-    }
-    alloc now := clock_ns()
-    if real != 0 { now += clock_base_ms * 1_000_000 }
-    alloc left := max2(min2(seconds, 9_000_000_000) * 1_000_000_000 + ns - now, 0)
-    return time_from_now(__udiv(left, 1_000_000_000), __umod(left, 1_000_000_000))
+    if real != 0 { at -= clock_base_ms * 1_000_000 }
+    return max2(at, 0)
 }
 
 proc sys_futex(p, at, what, value, utime, at2, value3) {
@@ -294,11 +286,13 @@ proc sys_futex(p, at, what, value, utime, at2, value3) {
     }
     value := to_int(value)
     if op == FUTEX_WAIT or op == FUTEX_WAIT_BITS {
-        alloc ticks := futex_ticks(p, utime, op == FUTEX_WAIT_BITS, what & FUTEX_REALTIME)
-        if ticks < -1 {
-            return ticks
+        alloc end_ns := 0
+        if op == FUTEX_WAIT { end_ns := wait_deadline(p, utime, 1) }
+        else { end_ns := futex_end(p, utime, what & FUTEX_REALTIME) }
+        if end_ns < -1 {
+            return end_ns
         }
-        return futex_wait(p, at, value, ticks, bits)
+        return futex_wait(p, at, value, end_ns, bits)
     }
     if op == FUTEX_WAKE or op == FUTEX_WAKE_BITS {
         return futex_wake(p, at, max2(value, 1), bits)
