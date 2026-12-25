@@ -25,6 +25,8 @@ dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --picture > "$DR_W/vm.txt
 dr_vm=$!
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --webp tests/draw/webp/list.txt > "$DR_W/webp-vm.txt" &
 dr_webp_vm=$!
+dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --woff > "$DR_W/woff-vm.txt" &
+dr_woff_vm=$!
 "$OMG_NATIVE" --build tests/draw/draw_test.omg "$DR_W/draw_test" >/dev/null 2>&1
 if is_executable "$DR_W/draw_test"; then
     pass "the tests build"
@@ -49,11 +51,15 @@ wait $dr_vm
 assert_eq "... and on the VM" "$DR_PICTURE" "$(cat "$DR_W/vm.txt")"
 wait $dr_webp_vm
 assert_eq "WebP pictures are the same on the VM" "[21, []]" "$(cat "$DR_W/webp-vm.txt")"
+wait $dr_woff_vm
+assert_eq "web fonts are the same on the VM" "[8, []]" "$(cat "$DR_W/woff-vm.txt")"
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/draw/draw_test.omg "$DR_W/draw_test.js" >/dev/null 2>&1
     assert_eq "... and as JavaScript" "$DR_PICTURE" "$(dr node "$DR_W/draw_test.js" "$DR_W" --picture)"
     assert_eq "WebP pictures are the same as JavaScript" "[21, []]" \
         "$(dr node "$DR_W/draw_test.js" "$DR_W" --webp tests/draw/webp/list.txt)"
+    assert_eq "web fonts are the same as JavaScript" "[8, []]" \
+        "$(dr node "$DR_W/draw_test.js" "$DR_W" --woff)"
 fi
 # The same without being told where the fonts are.
 assert_eq "a program started in the repository finds the fonts" "$DR_PICTURE" \

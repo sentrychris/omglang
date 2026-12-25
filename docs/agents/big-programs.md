@@ -34,6 +34,7 @@ General rules for all of them:
 | `tools/lib/lib.omg` | shared helpers: `split_lines`, `trim`, `starts_with`, `contains`, `sort_strings`, `parse_int`, `path_split`, ... |
 | `tools/lib/big.omg` | whole numbers of any size: `add`, `mul`, `split`, `power`, `text`, `parse`, ... |
 | `tools/lib/inflate.omg`, `deflate.omg` | unpack and pack gzip and zlib, as a whole or a piece at a time |
+| `tools/lib/brotli.omg` | unpacks Brotli, for web pages ("br") and WOFF2 fonts. Its dictionary, `brotli_words.omg`, is made by `make_brotli_words.omg` and adds 120 KB to a program |
 | `tools/lib/archives.omg` | whole archives for programs with a window. Under it `packed.omg` (unpacks gzip, bzip2, xz and Zstandard: `gz.omg`, `bz2.omg`, `xz.omg`, `zstd.omg`), `tar.omg`, `zip.omg`, and `place.omg`, which keeps what comes out inside one directory |
 | `tools/lib/charset.omg` | about 60 character sets to Unicode and back, a piece at a time. `charset_tables.omg` is made by `make_charsets.omg` |
 | `tools/lib/kinds.omg` | what a file is by its bytes: words for people, and a mime type |

@@ -11,6 +11,7 @@ Where the expected answers come from:
 | `letters.txt` | letters as pictures: font, size, Unicode number, width, height, left, top, then the cover of every pixel, 0 to 255 | [FreeType](https://freetype.org/) without hinting at sixteen times the size, every 16 x 16 pixels averaged to one. Some of the letters have curves that lie over one another |
 | `film.gif`, and the checksums of its frames in `draw_test.omg` | five frames, with each way to leave the ground to the next one | [ImageMagick](https://imagemagick.org/): `convert` made it, and `convert film.gif -coalesce rgba:` says what the frames look like (see-through pixels counted as black) |
 | `webp/`, and the checksums in `webp/list.txt` | 21 small WebP files that together reach every part of `webp.omg` that a whole file can reach | [libwebp](https://chromium.googlesource.com/webm/libwebp/) wrote those called `alpha`, `film`, `lossless`, `lossy` and `photo`, from pictures drawn for this; [`webp/make.py`](webp/make.py) wrote the `odd` ones, with settings that no usual encoder uses. libwebp says what the pixels are |
+| `woff/` | web fonts, and the plain ones (`small.ttf`, `odd.ttf`, `three.ttc`) that they have to be when they are unpacked | [`woff/make.py`](woff/make.py) with [fontTools](https://github.com/fonttools/fonttools). `small` is a part of Inter, which comes with OMG ([license](../../tools/draw/fonts/Inter-LICENSE.txt)), `odd` is noise. Those called `usual` and `plain` are as fontTools writes them. `any` are by a writer of our own, which writes every number in one of the ways that the standard allows |
 | the checksum in `draw.sh` | the CRC-32 of a picture with a bit of everything | the library itself, after the picture was looked at. It is the same as machine code, through C, on the VM and as JavaScript. To look at it: `draw_test FOLDER --picture` writes `FOLDER/picture.png` |
 
 After a change to `webp.omg`, compare a few thousand pictures more with
@@ -21,6 +22,11 @@ bin/omg --build tests/draw/draw_test.omg draw_test
 python3 tests/draw/webp/make.py FOLDER 1 1000      # another number, other pictures
 ./draw_test FOLDER --webp FOLDER/list.txt          # how many are right, and which are not
 ```
+
+After a change to `woff.omg`, the same script makes web fonts at random, and
+real ones are in the packages `@fontsource/...` on npm. fontTools can read
+them too, so its glyphs can be compared with those of the file that
+`woff.open` gives.
 
 A change that is meant to change how letters look has to change that
 checksum, and the one of `text.html` in `tests/browser.sh` too if it
