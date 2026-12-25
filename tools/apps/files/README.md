@@ -29,6 +29,8 @@ yet.
   become one.
 - Moving to another disk is copying and deleting. The original goes only
   when all of it has been copied, and only what has not changed since.
+- Closing the window stops what is going on: what has been copied or
+  moved by then stays, and the file in hand is left alone.
 - What a link leads to is never copied through the link or deleted with
   it.
 
