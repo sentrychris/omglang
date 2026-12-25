@@ -76,22 +76,22 @@ t tail -c 3 -n +12 twelve
 
 echo "-- files that come, go and are replaced"
 echo one > log
-tail -f -s 0.05 log > seen & p=$!
+rm -f seen said; tail -f -s 0.05 log > seen & p=$!
 soon holds seen one; mv log log.1; : > log; sleep 0.3; echo two >> log; echo three >> log.1; soon holds seen three; kill $p
 cat seen
 echo one > log
-tail -F -s 0.05 log > seen 2> said & p=$!
+rm -f seen said; tail -F -s 0.05 log > seen 2> said & p=$!
 soon holds seen one; mv log log.1; : > log; soon holds said following; echo two >> log; echo three >> log.1; soon holds seen two; kill $p
 cat seen
 echo one > log
-tail -f -s 0.05 log > seen 2> said & p=$!
+rm -f seen said; tail -f -s 0.05 log > seen 2> said & p=$!
 soon holds seen one; : > log; soon holds said truncated; echo two >> log; soon holds seen two; kill $p
 cat seen
 rm log
-tail -f --retry -s 0.05 log > seen & p=$!
+rm -f seen said; tail -f --retry -s 0.05 log > seen & p=$!
 sleep 0.3; echo one > log; soon holds seen one; mv log log.1; echo two > log; echo three >> log.1; soon holds seen three; kill $p
 cat seen
-(tail --follow=name -s 0.05 log > seen; echo "ended $?" >> seen) &
+rm -f seen said; (tail --follow=name -s 0.05 log > seen; echo "ended $?" >> seen) &
 soon holds seen two; rm log; wait
 cat seen
 t tail -f no/such
