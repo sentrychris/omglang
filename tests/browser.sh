@@ -116,6 +116,11 @@ assert_eq "a certificate signed by one that may not sign is refused" \
     "$(br cert $BR_PKI/chain-below.pem below.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "a certificate signed with RSA-PSS is good" "good" \
     "$(br cert $BR_PKI/rsa.pem rsa.test $BR_NOW $BR_PKI/root.pem)"
+# Seven authorities with one name and one key, so that each vouches for
+# all the others: 13,699 chains to try, minutes of sums.
+assert_eq "a maze of certificates is given up on" \
+    "there are too many ways through its chain of certificates" \
+    "$(br cert $BR_PKI/chain-maze.pem maze.test $BR_NOW $BR_PKI/root.pem)"
 assert_eq "a self-signed certificate is refused" \
     "its certificate was issued by site.test, which this browser does not know" \
     "$(br cert $BR_PKI/lone.pem site.test $BR_NOW $BR_PKI/root.pem)"
