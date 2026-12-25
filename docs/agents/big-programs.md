@@ -170,6 +170,29 @@ and `fonts/` with Inter and Liberation. Start with
   letters with FreeType; `tests/draw/README.md` says how the answers
   were made.
 
+## Toolkit: `tools/ui/`
+
+Buttons, text, lists, tables, menus and dialogs on top of the drawing
+library, for every program with a window. Start with
+[its README](../../tools/ui/README.md); `tools/ui/gallery/` shows all
+of it. Use it for new programs instead of drawing buttons by hand.
+
+- Widgets form a tree. Layout asks each for `wide()` and `tall(w)`,
+  then `put()` gives it a place. **A widget that shows something else
+  must call `damage()`, or `changed()` if its size may differ too**: a
+  window draws again only what was damaged.
+- Compare widgets by `id`. `==` walks through all they hold, and they
+  hold one another.
+- `set_at()`, `set_on()` and `set_text()` do not call the program back;
+  `choose()` does, as when the user chooses.
+- Sizes in fields are for a scale of 1. What is drawn goes through
+  `theme.px()`, colours come from `theme.color`, and never from a
+  number in a widget.
+- Suite: `tests/run.sh ui`. It opens no window: it hands `Window.handle`
+  the events and reads `Window.outline()`. A change that is meant to
+  change how things look has to change `tests/ui/pictures.txt`
+  ([how](../../tests/ui/README.md)).
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),
