@@ -129,8 +129,10 @@ over bytes: a pointer, a shadow.
 - The scripts of India and of much of South East Asia (Devanagari,
   Bengali, Tamil, Khmer, Burmese ...) are drawn letter by letter, which
   is wrong for them: their letters change places and melt together by
-  rules of their own. OMG brings no fonts for them, nor for Chinese,
-  Japanese and Korean; those of the system are used.
+  rules of their own. OMG brings no fonts for them; those of the system
+  are used.
+- Han characters have the shapes of China in every language, and there is
+  no writing from top to bottom.
 - Ligatures of Latin ("fi") are not used, and Arabic needs a font with
   OpenType's tables, which all have had since about 2005.
 - The library writes a line; it does not say where a line may be broken.
