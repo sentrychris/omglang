@@ -667,8 +667,10 @@ OMG ships 19 zero-dependency pure-OMG standard library modules:
 
 Always available, no import (121 builtins total). Calls to them compile
 to one `BUILTIN` instruction. The authoritative list is `cc_builtins` in
-`src/compiler.omg`. A user proc with a builtin's name does **not**
-override it (see [pitfalls.md](pitfalls.md)).
+`src/compiler.omg`. A proc or class of the program with a builtin's name
+takes its place where it is in reach (see [pitfalls.md](pitfalls.md)), so
+a program does not break when a later version brings a builtin with the
+name of one of its procs.
 
 ### Text and conversion
 

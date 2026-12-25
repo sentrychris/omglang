@@ -24,12 +24,14 @@ them are in [language.md](language.md).
 
 ## Builtin names
 
-- **A proc named like a builtin is never called.** `proc length(x)
-  { return 99 }` compiles, and `length([1])` still calls the builtin.
-  With a different argument count it fails far from the cause, with an
-  arity TypeError. The usual victims are `hex`, `log`, `pow`, `round`,
-  `print`, `append`, `length`. Pick another name (`hx`, `lg`, `pw`).
-- A *variable* named like a builtin is fine until you call it.
+- **A proc or class named like a builtin takes its place**, in the file
+  or proc that declares it and in the procs inside, also above the
+  declaration. So `proc length(x) { return length(x) + 1 }` calls itself
+  for ever; `call_builtin("length", [x])` calls the builtin. Files that
+  import this one, and that it imports, keep the builtin.
+- A *variable* named like a builtin does not: `alloc length := length(xs)`
+  is fine, and a call after it still calls the builtin.
+- A proc named `raise` or `panic` is never called.
 - Builtins are not values: `alloc f := length` raises
   UndefinedIdentError. Wrap one: `proc len(x) { return length(x) }`.
 - `panic` and `raise` are not values either.
