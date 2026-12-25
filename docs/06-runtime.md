@@ -481,9 +481,10 @@ the compiler, but a call through a value is not, and without the check a
 missing argument would be read as whatever happened to be in the slot.
 Then `OMG_STACK_CHECK()` compares the frame address with a limit that
 `omg_stack_init` computed at start-up from `RLIMIT_STACK` (which it first
-raises to 64 MiB on Linux where the hard limit allows; on macOS the
-main thread's stack size is fixed when the process starts, 8 MB, so the
-limit is used as found). On Windows the program runs on a thread
+raises to 64 MiB on Linux where the hard limit allows). On macOS the size
+of the main thread's stack is written into the executable: `omg --build`
+asks the linker for 64 MiB (`-Wl,-stack_size,0x4000000`; without it there
+are 8), and the runtime asks the system how much there is. On Windows the program runs on a thread
 created with a 64 MiB stack, and the limit comes from asking the system
 where that stack ends (`VirtualQuery`). Past the limit the proc
 raises `RuntimeError: maximum recursion depth exceeded` instead of

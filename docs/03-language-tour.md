@@ -254,10 +254,9 @@ Three cases are ordinary calls instead, and do use a stack frame each:
 How deep ordinary recursion can go depends on how the program is run.
 The interpreter (`omg --vm foo.omg`) keeps its call stack on the heap
 and is limited only by memory. Machine code, which is what `omg foo.omg`
-and a built executable are, uses the machine stack, 64 MiB of it on Linux
-and Windows: several hundred thousand frames when built to machine code, about 15,000 when built through C (whose
-frames are much larger), and under 2,000 through C on macOS, where the
-main thread's stack is fixed at 8 MB. JavaScript uses the engine's.
+and a built executable are, uses the machine stack, 64 MiB of it: several
+hundred thousand frames when built to machine code, and about 15,000 when
+built through C, whose frames are much larger. JavaScript uses the engine's.
 Running out is not a crash anywhere: it raises
 `RuntimeError: maximum recursion depth exceeded`, which `try` /
 `except` can catch.
