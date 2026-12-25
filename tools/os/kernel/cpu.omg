@@ -7,13 +7,14 @@
 # === Low-Memory Addresses ===================================================
 
 alloc GDT_ADDR         := 0x00028000
-alloc GDTR_ADDR        := 0x00028080
+alloc GDTR_ADDR        := 0x00028200
 alloc CPU_OPS          := 0x0002A000      # hand-assembled instructions, read + execute
-alloc CPU_OPS_MAX      := 512
-alloc TSS_ADDR         := 0x0002B000
+alloc TSS_ADDR         := 0x0002B000      # one for each core, TSS_STRIDE apart
 alloc TSS_SIZE         := 104
+alloc TSS_STRIDE       := 128
+alloc TSS_USER_RSP     := 112             # behind it: the user's rsp, for a few instructions
 alloc CPU_ZERO         := 0x0002B800      # 16 bytes that stay zero (see sys_reboot)
-alloc CPU_USER_RSP     := 0x0002B900      # the user's rsp, for a few instructions
+alloc KLOCK            := 0x0002BA00      # the kernel lock: SEL_TSS of the core that has it
 
 # === Segment Selectors ======================================================
 #
@@ -23,7 +24,7 @@ alloc SEL_KCODE        := 0x08
 alloc SEL_KDATA        := 0x10
 alloc SEL_UDATA        := 0x1B            # 0x18 | ring 3
 alloc SEL_UCODE        := 0x23            # 0x20 | ring 3
-alloc SEL_TSS          := 0x28
+alloc SEL_TSS          := 0x28            # of the first core, 0x38 of the second...
 
 # === Control Bits ===========================================================
 
@@ -70,9 +71,15 @@ alloc OP_LTR           := 192
 alloc OP_FXSAVE        := 224
 alloc OP_FXRSTOR       := 256
 alloc OP_RDRAND        := 288
-alloc OP_SYSCALL       := 320             # where SYSCALL lands (see syscall_init)
-alloc OP_CLAC          := 448
+alloc OP_CLAC          := 320
+alloc OP_STR           := 352
+alloc OP_KLOCK_TRY     := 384
+alloc OP_KLOCK_DROP    := 416
 alloc OP_XSETBV        := 480
+alloc OP_CORE_START    := 512             # see cores.omg
+alloc OP_ISR_COMMON    := 768
+alloc OP_SYSCALL       := 1024            # where SYSCALL lands, for each core its own
+alloc OP_SYSCALL_SIZE  := 64
 
 proc cpu_hex_digit(ch) {
     if ch >= 48 and ch <= 57 {
@@ -129,7 +136,45 @@ proc cpu_ops_init() {
     cpu_asm(OP_CLAC, "0f01ca c3")
     # xor ecx,ecx; mov eax,[rsp+8]; xor edx,edx; xsetbv; ret
     cpu_asm(OP_XSETBV, "31c9 8b442408 31d2 0f01d1 c3")
+    # str eax; ret
+    cpu_asm(OP_STR, "0f00c8 c3")
+    # str ecx; xor eax,eax; lock cmpxchg [KLOCK],ecx; ret
+    alloc p := cpu_asm(OP_KLOCK_TRY, "0f00c9 31c0 f00fb10c25")
+    p := cpu_asm32(p, KLOCK)
+    cpu_asm(p - CPU_OPS, "c3")
+    p := cpu_asm_klock_drop(CPU_OPS + OP_KLOCK_DROP)
+    cpu_asm(p - CPU_OPS, "c3")
     return 0
+}
+
+# str eax; cmp eax,[KLOCK]; je +2; ud2; mov dword [KLOCK],0
+#
+# The ud2 is for a core that gives back what it does not have. A plain store is
+# enough: x86 makes everything written before it visible first.
+proc cpu_asm_klock_drop(at) {
+    alloc p := cpu_asm(at - CPU_OPS, "0f00c8 3b0425")
+    p := cpu_asm32(p, KLOCK)
+    p := cpu_asm(p - CPU_OPS, "7402 0f0b c70425")
+    p := cpu_asm32(p, KLOCK)
+    return cpu_asm32(p, 0)
+}
+
+proc cpu_asm32(at, value) {
+    __poke32(at, value & 0xFFFFFFFF)
+    return at + 4
+}
+
+# Whose turn it is to run kernel code with interrupts off (see hal_irq_save).
+# Taking it returns when this core has it.
+proc klock_take() {
+    if __icall0(CPU_OPS + OP_KLOCK_TRY) == 0 {
+        return 0
+    }
+    return klock_wait()
+}
+
+proc klock_drop() {
+    return __icall0(CPU_OPS + OP_KLOCK_DROP)
 }
 
 proc cpu_rdmsr(msr) {
@@ -250,39 +295,58 @@ proc cpu_has_nx() {
 # === GDT, TSS and Fault Stacks ==============================================
 
 # The boot loader's GDT has no user segments and no TSS. The accessed bit is
-# already set in every descriptor, so the CPU never has to write to the table
-# and vmm_init can make it read-only.
+# already set in every descriptor, and the other cores load their TSS before they
+# use the kernel's page tables, so vmm_init can make the table read-only.
+#
+# The TSS also says which core this is: STR reads its selector.
 proc gdt_init() {
     __memset(TSS_ADDR, 0, 4096)
-    __poke16(TSS_ADDR + 102, TSS_SIZE)          # no I/O permission bitmap
-
-    __memset(GDT_ADDR, 0, 256)
+    __memset(GDT_ADDR, 0, GDTR_ADDR - GDT_ADDR)
     __poke64(GDT_ADDR + 0x08, 0x00AF9B000000FFFF)
     __poke64(GDT_ADDR + 0x10, 0x00CF93000000FFFF)
     __poke64(GDT_ADDR + 0x18, 0x00CFF3000000FFFF)
     __poke64(GDT_ADDR + 0x20, 0x00AFFB000000FFFF)
-    # A TSS descriptor is 16 bytes: limit, base, type 9 (available), present.
-    __poke16(GDT_ADDR + 0x28, TSS_SIZE - 1)
-    __poke16(GDT_ADDR + 0x2A, TSS_ADDR & 0xFFFF)
-    __poke8(GDT_ADDR + 0x2C, __lsr(TSS_ADDR, 16) & 0xFF)
-    __poke8(GDT_ADDR + 0x2D, 0x89)
-    __poke16(GDTR_ADDR, 0x38 - 1)
+    alloc c := 0
+    loop c < CORE_MAX {
+        # A TSS descriptor is 16 bytes: limit, base, type 9 (available), present.
+        alloc at := GDT_ADDR + SEL_TSS + c * 16
+        alloc tss := tss_at(c)
+        __poke16(tss + 102, TSS_SIZE)           # no I/O permission bitmap
+        __poke16(at, TSS_SIZE - 1)
+        __poke16(at + 2, tss & 0xFFFF)
+        __poke8(at + 4, __lsr(tss, 16) & 0xFF)
+        __poke8(at + 5, 0x89)
+        c += 1
+    }
+    __poke16(GDTR_ADDR, SEL_TSS + CORE_MAX * 16 - 1)
     __poke64(GDTR_ADDR + 2, GDT_ADDR)
     __lgdt(GDTR_ADDR)
     cpu_ltr(SEL_TSS)
+    # Interrupts have been off since the boot loader, so this core has the lock.
+    __poke32(KLOCK, SEL_TSS)
     return 0
 }
 
-# The stack the CPU switches to for interrupt stack table slot `ist`.
-proc tss_set_ist(ist, top) {
-    __poke64(TSS_ADDR + 36 + (ist - 1) * 8, top)
+proc tss_at(core) {
+    return TSS_ADDR + core * TSS_STRIDE
+}
+
+# The stack a core switches to for interrupt stack table slot `ist`.
+proc tss_set_ist(core, ist, top) {
+    __poke64(tss_at(core) + 36 + (ist - 1) * 8, top)
     return 0
 }
 
 # The stack an interrupt from ring 3 arrives on.
-proc tss_set_rsp0(top) {
-    __poke64(TSS_ADDR + 4, top)
+proc tss_set_rsp0(core, top) {
+    __poke64(tss_at(core) + 4, top)
     return 0
+}
+
+# Which core runs this. Only true for longer than a moment with interrupts off,
+# because a task can go on at another one.
+proc core_self() {
+    return __lsr(__icall0(CPU_OPS + OP_STR) - SEL_TSS, 4)
 }
 
 # === System Call Entry ======================================================
@@ -308,32 +372,75 @@ proc cpu_isr_common() {
     return stub + 9 + rel
 }
 
-proc cpu_asm32(at, value) {
-    __poke32(at, value & 0xFFFFFFFF)
-    return at + 4
-}
+alloc isr_common_at    := 0
+alloc isr_common_was   := 0           # its first 8 bytes, before
 
-proc cpu_syscall_stub_init() {
+# The way out of an interrupt has to give the lock back, and it can only do that
+# when it has left the stack of the task that was interrupted: from then on another
+# core may go on with that task. So the end of isr_common is not good enough, and
+# this takes its place: the same frame, and the lock in between.
+proc cpu_isr_init() {
     alloc common := cpu_isr_common()
     if common == 0 {
         return 0
     }
-    alloc p := cpu_asm(OP_SYSCALL, "48892425")          # mov [CPU_USER_RSP], rsp
-    p := cpu_asm32(p, CPU_USER_RSP)
-    p := cpu_asm(p - CPU_OPS, "488b2425")               # mov rsp, [TSS.rsp0]
-    p := cpu_asm32(p, TSS_ADDR + 4)
-    p := cpu_asm(p - CPU_OPS, "6a1b ff3425")            # push user ss; push [CPU_USER_RSP]
-    p := cpu_asm32(p, CPU_USER_RSP)
-    p := cpu_asm(p - CPU_OPS, "4153 6a23 51 6a00 68")   # push r11, user cs, rcx, 0
-    p := cpu_asm32(p, VEC_SYSCALL)                      # push 0x80
-    p := cpu_asm(p - CPU_OPS, "e9")                     # jmp isr_common
-    cpu_asm32(p, common - (p + 4))
+    # cld; push rax, rbx, rcx, rdx, rsi, rdi, rbp, r8-r15
+    alloc p := cpu_asm(OP_ISR_COMMON, "fc 50 53 51 52 56 57 55 4150 4151 4152 4153 4154 4155 4156 4157")
+    # mov rbx,rsp; and rsp,-16; sub rsp,8; push rbx; mov eax,isr_dispatch; call rax
+    p := cpu_asm(p - CPU_OPS, "4889e3 4883e4f0 4883ec08 53 b8")
+    p := cpu_asm32(p, isr_dispatch)
+    # mov rsp,rax; test byte [rsp + IFRAME_RFLAGS + 1],2 (are interrupts on there?)
+    p := cpu_asm(p - CPU_OPS, "ffd0 4889c4 f6842499000000 02")
+    # jz over the next part
+    alloc jump := p
+    p := cpu_asm_klock_drop(cpu_asm(p - CPU_OPS, "7400"))
+    __poke8(jump + 1, p - jump - 2)
+    # pop r15-r8, rbp, rdi, rsi, rdx, rcx, rbx, rax; add rsp,16; iretq
+    cpu_asm(p - CPU_OPS, "415f 415e 415d 415c 415b 415a 4159 4158 5d 5f 5e 5a 59 5b 58 4883c410 48cf")
+    # The stubs of all vectors jump to isr_common: jmp there.
+    isr_common_at := common
+    isr_common_was := __peek64(common)
+    __poke8(common, 0xE9)
+    __poke32(common + 1, (CPU_OPS + OP_ISR_COMMON - (common + 5)) & 0xFFFFFFFF)
     return 1
 }
 
-proc syscall_init() {
+# `buf` is a copy of `n` bytes of the kernel's code, which starts at `at` in
+# memory, as the build made it. Change it as cpu_isr_init changed the code.
+proc cpu_isr_patch(buf, at, n) {
+    alloc i := 0
+    loop i < 8 {
+        alloc b := isr_common_at + i - at
+        if b >= 0 and b < n {
+            if __peek8(buf + b) == (__lsr(isr_common_was, i * 8) & 255) {
+                __poke8(buf + b, __peek8(isr_common_at + i))
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc cpu_syscall_stub_init(core) {
+    alloc user_rsp := tss_at(core) + TSS_USER_RSP
+    alloc p := cpu_asm(OP_SYSCALL + core * OP_SYSCALL_SIZE, "48892425")
+    p := cpu_asm32(p, user_rsp)                         # mov [user_rsp], rsp
+    p := cpu_asm(p - CPU_OPS, "488b2425")               # mov rsp, [TSS.rsp0]
+    p := cpu_asm32(p, tss_at(core) + 4)
+    p := cpu_asm(p - CPU_OPS, "6a1b ff3425")            # push user ss; push [user_rsp]
+    p := cpu_asm32(p, user_rsp)
+    p := cpu_asm(p - CPU_OPS, "4153 6a23 51 6a00 68")   # push r11, user cs, rcx, 0
+    p := cpu_asm32(p, VEC_SYSCALL)                      # push 0x80
+    p := cpu_asm(p - CPU_OPS, "e9")                     # jmp to the common part
+    cpu_asm32(p, CPU_OPS + OP_ISR_COMMON - (p + 4))
+    return 1
+}
+
+# Each core has its own way in, because there is no register free yet to find
+# out which one it is.
+proc syscall_init(core) {
     cpu_wrmsr(MSR_EFER, cpu_rdmsr(MSR_EFER) | EFER_SCE)
-    cpu_wrmsr(MSR_LSTAR, CPU_OPS + OP_SYSCALL)
+    cpu_wrmsr(MSR_LSTAR, CPU_OPS + OP_SYSCALL + core * OP_SYSCALL_SIZE)
     # Kernel cs 0x08 and ss 0x10 on the way in.
     cpu_wrmsr(MSR_STAR, (0x10 << 48) | (SEL_KCODE << 32))
     # Cleared on entry: TF, IF, DF, IOPL, NT, AC.

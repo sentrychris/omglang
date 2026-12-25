@@ -15,8 +15,8 @@ alloc HEAP_MAGIC          := 0x48454150424C4B31   # "HEAPBLK1"
 # === Preemptive Scheduler Constants =========================================
 
 alloc TASK_MAX            := 64            # a power of two
-alloc TASK_IDLE_SLOT      := 63            # runs only when nothing else can
-alloc TASK_STRIDE         := 128
+alloc TASK_IDLE_SLOT      := 64            # from here on, one for each core that has nothing to do
+alloc TASK_STRIDE         := 256
 alloc TASK_STACK_SIZE     := 16384
 
 alloc TASK_FREE           := 0
@@ -40,6 +40,8 @@ alloc TASK_FX             := 96            # fpu_size bytes for its x87, SSE and
 alloc TASK_USER           := 104           # of TASK_TICKS, those in the program itself
 alloc TASK_START          := 112           # the tick it was started at
 alloc TASK_FS             := 120           # what a program has in its register fs
+alloc TASK_CORE           := 128           # the core that runs it + 1, or 0
+alloc TASK_DOOMED         := 136           # 1: ends as soon as its core notices
 
 # A wake time that never comes.
 alloc WAKE_NEVER          := 0x7FFFFFFFFFFFFFFF
@@ -57,6 +59,7 @@ alloc CHAN_SIGNAL         := 6             # a signal that a program holds back
 alloc CHAN_POLL           := 7             # anything that poll can wait for: see poll_wake
 alloc CHAN_LOCAL          := 8             # a local socket has room for another caller
 alloc CHAN_KLOG           := 9             # a new line in the kernel's log
+alloc CHAN_ENDED          := 10            # a task of the kernel that sched_kill has doomed
 alloc CHAN_TEST           := 15
 
 # === Kernel Heap Globals ====================================================
@@ -73,14 +76,10 @@ alloc heap_alloc_count    := 0
 alloc sched_table         := 0
 alloc poll_events         := 0             # counts calls of poll_wake, to miss none
 alloc sched_enabled       := 0
-alloc sched_cur           := 0
 alloc PID_INIT            := 1               # kept for /bin/init (see proc_spawn)
 alloc sched_next_pid      := PID_INIT + 1
-alloc sched_quantum       := 0
 alloc sched_switches      := 0
-alloc sched_fs            := 0             # what the register fs holds
 alloc sched_started       := 0             # tasks ever started
-alloc sched_force         := 0
 alloc sched_in_irq        := 0
 alloc sched_prefer        := -1            # the task an interrupt has just woken
 alloc fs_owner            := 0             # slot + 1 of the task in the filesystem
@@ -302,7 +301,7 @@ proc sched_task_count() {
     alloc i := 0
     loop i < TASK_MAX {
         alloc st := __peek64(sched_slot_ptr(i) + TASK_STATE)
-        if st != TASK_FREE and st != TASK_DEAD and i != TASK_IDLE_SLOT {
+        if st != TASK_FREE and st != TASK_DEAD {
             cnt += 1
         }
         i += 1
@@ -311,7 +310,7 @@ proc sched_task_count() {
 }
 
 proc sched_init() {
-    sched_table := kcalloc(TASK_MAX * TASK_STRIDE)
+    sched_table := kcalloc((TASK_MAX + CORE_MAX) * TASK_STRIDE)
     if sched_table == 0 {
         sched_enabled := 0
         return 0
@@ -326,16 +325,36 @@ proc sched_init() {
     __poke64(s0 + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
     cstr_copy_omg(s0 + TASK_NAME, "kernel/wm", 24)
 
-    sched_cur      := 0
+    __poke64(s0 + TASK_CORE, 1)
     sched_next_pid := PID_INIT + 1
-    sched_quantum  := 0
     sched_switches := 0
-    sched_force    := 0
+    if sched_idle_init(0) == 0 {
+        return 0
+    }
+    sched_enabled  := 1
+    return 1
+}
 
-    # The idle task is not counted, cannot be killed, and has no PID to give
-    # away: PIDs start at 1 with the first real task.
-    alloc idle := sched_slot_ptr(TASK_IDLE_SLOT)
-    alloc top := kstack_get(TASK_IDLE_SLOT)
+# The slot of the task that runs this. It follows from the stack, so it is right
+# at any moment, even if the task goes on at another core in between.
+proc sched_self() {
+    alloc at := __rsp() - KSTACK_BASE
+    if at < 0 {
+        return 0                            # the boot stack
+    }
+    alloc slot := __lsr(at, KSTACK_SHIFT)
+    if slot >= KSTACK_FAULT {
+        return __peek64(core_here() + CO_TASK)
+    }
+    return slot
+}
+
+# What a core does when there is nothing to do. These tasks are not counted,
+# cannot be killed, and have no PID to give away: PIDs start at 1 with the first
+# real task.
+proc sched_idle_init(core) {
+    alloc idle := sched_slot_ptr(TASK_IDLE_SLOT + core)
+    alloc top := kstack_get(TASK_IDLE_SLOT + core)
     if top == 0 {
         return 0
     }
@@ -343,13 +362,13 @@ proc sched_init() {
     cstr_copy_omg(idle + TASK_NAME, "idle", 24)
     __poke64(idle + TASK_PID, -1)
     __poke64(idle + TASK_STATE, TASK_READY)
-    sched_enabled  := 1
     return 1
 }
 
+# Whoever has work for an idle core sends it an interrupt, and the interrupt does
+# not come back here if there is something to run. So nothing can be missed.
 proc sched_idle() {
     loop 1 {
-        __sti()
         __hlt()
     }
     return 0
@@ -382,7 +401,7 @@ proc sched_reap() {
     alloc i := 1
     loop i < TASK_MAX {
         alloc s := sched_slot_ptr(i)
-        if i != sched_cur and __peek64(s + TASK_STATE) == TASK_DEAD {
+        if __peek64(s + TASK_STATE) == TASK_DEAD and __peek64(s + TASK_CORE) == 0 {
             __memset(s, 0, TASK_STRIDE)
         }
         i += 1
@@ -415,12 +434,11 @@ proc sched_release_locks(slot_idx) {
 }
 
 proc sched_task_exit() {
-    __cli()
+    hal_irq_off()
     if sched_enabled != 0 and sched_table != 0 {
-        alloc s := sched_slot_ptr(sched_cur)
-        __poke64(s + TASK_STATE, TASK_DEAD)
+        __poke64(sched_slot_ptr(sched_self()) + TASK_STATE, TASK_DEAD)
     }
-    __sti()
+    hal_irq_on()
     loop 1 {
         __yield()
         __hlt()
@@ -481,6 +499,7 @@ proc sched_start_as(idx, pid) {
     __poke64(s + TASK_START, pit_ticks)
     __poke64(s + TASK_STATE, TASK_READY)
     sched_started += 1
+    core_share(1)
     hal_irq_restore(flags)
     return pid
 }
@@ -501,54 +520,74 @@ proc sched_spawn(name_omg_s, entry_fn) {
     return sched_spawn_cstr(omg_cstr(name_omg_s), entry_fn)
 }
 
-# Pick the task to run next. Called from the interrupt handler with the frame
-# of the current task, on every timer tick and for a voluntary __yield();
-# returns the frame to resume.
+# Pick the task that this core runs next. Called from the interrupt handler with
+# the frame of the current task, on every tick of the clock and for a voluntary
+# __yield(); returns the frame to resume.
 proc sched_on_tick(frame_ptr, force_switch) {
     if sched_enabled == 0 or sched_table == 0 {
         return frame_ptr
     }
 
-    alloc cur_slot := sched_slot_ptr(sched_cur)
+    alloc core := core_self()
+    alloc me := core_row(core)
+    alloc cur := __peek64(me + CO_TASK)
+    alloc cur_slot := sched_slot_ptr(cur)
     if force_switch == 0 {
-        account_tick(cur_slot, __peek64(frame_ptr + IFRAME_CS))
-        sched_quantum += 1
+        account_tick(me, cur_slot, __peek64(frame_ptr + IFRAME_CS))
+        __poke64(me + CO_QUANTUM, __peek64(me + CO_QUANTUM) + 1)
+    }
+    if __peek64(cur_slot + TASK_DOOMED) != 0 and net_lock != cur + 1 {
+        __poke64(cur_slot + TASK_STATE, TASK_DEAD)
+        __poke64(cur_slot + TASK_DOOMED, 0)
+        sched_release_locks(cur)
+        sched_wake(CHAN_ENDED)
     }
 
-    # Wake any sleeping tasks whose timer has expired.
+    # Wake any sleeping tasks whose timer has expired, and count those that wait
+    # for a core.
+    alloc ready := 0
     alloc i := 0
     loop i < TASK_MAX {
         alloc s := sched_slot_ptr(i)
-        if __peek64(s + TASK_STATE) == TASK_SLEEPING {
+        alloc st := __peek64(s + TASK_STATE)
+        if st == TASK_SLEEPING {
             if pit_ticks >= __peek64(s + TASK_WAKE) {
                 __poke64(s + TASK_STATE, TASK_READY)
+                ready += 1
             }
+        } elif st == TASK_READY {
+            ready += 1
         }
         i += 1
     }
 
-    # A task that input has woken does not wait for this one's turn to end.
-    alloc forced := 0
-    if force_switch != 0 or sched_force != 0 or sched_prefer >= 0 {
-        forced := 1
+    # A task that input has woken does not wait for this one's turn to end, but
+    # if another core has nothing to do, it goes on there.
+    if sched_prefer >= 0 and cur < TASK_IDLE_SLOT {
+        if core_share(ready) != 0 {
+            sched_prefer := -1
+        }
     }
-    sched_force := 0
 
     # A task runs for two ticks before it has to share. The idle task gives
     # way at once.
     alloc cur_state := __peek64(cur_slot + TASK_STATE)
-    if forced == 0 and cur_state == TASK_RUNNING and sched_quantum < 2 and sched_cur != TASK_IDLE_SLOT {
+    if force_switch == 0 and sched_prefer < 0 and cur_state == TASK_RUNNING and __peek64(me + CO_QUANTUM) < 2 and cur < TASK_IDLE_SLOT {
+        core_share(ready)
         return frame_ptr
     }
 
     __poke64(cur_slot + TASK_RSP, frame_ptr)
     if cur_state == TASK_RUNNING {
         __poke64(cur_slot + TASK_STATE, TASK_READY)
+        if cur < TASK_IDLE_SLOT {
+            ready += 1
+        }
     }
 
     # A task an interrupt has just woken goes first. Otherwise round-robin over
     # the other slots, then this one again, then idle.
-    alloc pick := TASK_IDLE_SLOT
+    alloc pick := TASK_IDLE_SLOT + core
     alloc step := 1
     if sched_prefer >= 0 {
         if __peek64(sched_slot_ptr(sched_prefer) + TASK_STATE) == TASK_READY {
@@ -557,19 +596,27 @@ proc sched_on_tick(frame_ptr, force_switch) {
         }
         sched_prefer := -1
     }
+    alloc last := cur
+    if cur >= TASK_IDLE_SLOT {
+        last := __peek64(me + CO_LAST)
+    }
     loop step <= TASK_MAX {
-        alloc cand := (sched_cur + step) & (TASK_MAX - 1)
-        if cand != TASK_IDLE_SLOT and __peek64(sched_slot_ptr(cand) + TASK_STATE) == TASK_READY {
+        alloc cand := (last + step) & (TASK_MAX - 1)
+        if __peek64(sched_slot_ptr(cand) + TASK_STATE) == TASK_READY {
             pick := cand
             break
         }
         step += 1
     }
+    if pick < TASK_IDLE_SLOT {
+        core_share(ready - 1)
+        __poke64(me + CO_LAST, pick)
+    }
 
     alloc next := sched_slot_ptr(pick)
     __poke64(next + TASK_STATE, TASK_RUNNING)
-    sched_quantum := 0
-    if pick != sched_cur {
+    __poke64(me + CO_QUANTUM, 0)
+    if pick != cur {
         # The kernel itself uses no SSE or x87 registers, so they still hold
         # what the last program left there.
         if __peek64(cur_slot + TASK_FX) != 0 {
@@ -581,11 +628,13 @@ proc sched_on_tick(frame_ptr, force_switch) {
         if __peek64(next + TASK_CR3) != __peek64(cur_slot + TASK_CR3) {
             __write_cr3(__peek64(next + TASK_CR3))
         }
-        if __peek64(next + TASK_FS) != sched_fs {
+        if __peek64(next + TASK_FS) != __peek64(me + CO_FS) {
             sched_set_fs(__peek64(next + TASK_FS))
         }
-        tss_set_rsp0(kstack_top(pick))
-        sched_cur := pick
+        tss_set_rsp0(core, kstack_top(pick))
+        __poke64(cur_slot + TASK_CORE, 0)
+        __poke64(next + TASK_CORE, core + 1)
+        __poke64(me + CO_TASK, pick)
         sched_switches += 1
     }
     return __peek64(next + TASK_RSP)
@@ -594,7 +643,7 @@ proc sched_on_tick(frame_ptr, force_switch) {
 # The kernel does not use fs, so it is only changed for a program that has
 # another one. Interrupts are off.
 proc sched_set_fs(at) {
-    sched_fs := at
+    __poke64(core_here() + CO_FS, at)
     return cpu_wrmsr(MSR_FS_BASE, at)
 }
 
@@ -612,7 +661,7 @@ proc sched_set_fs(at) {
 #   hal_irq_restore(flags)
 proc sched_wait(chan, ticks) {
     alloc flags := hal_irq_save()
-    alloc s := sched_slot_ptr(sched_cur)
+    alloc s := sched_slot_ptr(sched_self())
     if ticks < 0 {
         __poke64(s + TASK_WAKE, WAKE_NEVER)
     } else {
@@ -636,17 +685,21 @@ proc sched_wake(chan) {
     }
     alloc flags := hal_irq_save()
     alloc i := 0
+    alloc woken := 0
     loop i < TASK_MAX {
         alloc s := sched_slot_ptr(i)
         if __peek64(s + TASK_STATE) == TASK_SLEEPING and __peek64(s + TASK_CHAN) == chan {
             __poke64(s + TASK_CHAN, 0)
             __poke64(s + TASK_STATE, TASK_READY)
             if sched_in_irq != 0 {
-                sched_prefer := i
+                sched_prefer := i           # sched_on_tick decides where it runs
+            } else {
+                woken += 1
             }
         }
         i += 1
     }
+    core_share(woken)
     hal_irq_restore(flags)
     return 0
 }
@@ -658,15 +711,29 @@ proc poll_wake() {
     return sched_wake(CHAN_POLL)
 }
 
-# Wake one task from whatever it waits for.
+# Wake one task from whatever it waits for. When it runs, on another core, that
+# core is interrupted, and on the way back it sees what there is for the task.
 proc sched_wake_slot(idx) {
     alloc flags := hal_irq_save()
     alloc s := sched_slot_ptr(idx)
     if __peek64(s + TASK_STATE) == TASK_SLEEPING {
         __poke64(s + TASK_CHAN, 0)
         __poke64(s + TASK_STATE, TASK_READY)
+        core_share(1)
+    } else {
+        sched_poke(idx)
     }
     hal_irq_restore(flags)
+    return 0
+}
+
+# Have the core that runs this task look at it, if that is another one.
+# Interrupts are off.
+proc sched_poke(idx) {
+    alloc on := __peek64(sched_slot_ptr(idx) + TASK_CORE) - 1
+    if on >= 0 and on != core_self() {
+        core_ask(on, ASK_LOOK)
+    }
     return 0
 }
 
@@ -691,7 +758,7 @@ proc sched_sleep(ticks) {
     if sched_enabled == 0 or sched_table == 0 {
         alloc target := pit_ticks + ticks
         loop pit_ticks < target {
-            __sti()
+            hal_irq_on()
             __hlt()
         }
         return 0
@@ -703,7 +770,6 @@ proc sched_yield() {
     if sched_enabled == 0 or sched_table == 0 {
         return 0
     }
-    sched_force := 1
     __yield()
     return 0
 }
@@ -724,14 +790,20 @@ proc sched_kill(pid) {
                 hal_irq_restore(flags)
                 return 1
             }
-            if net_lock == i + 1 and i != sched_cur {
-                net_doomed := i + 1         # as soon as it lets go of the lock
+            alloc is_self := i == sched_self()
+            if is_self == 0 and (net_lock == i + 1 or __peek64(s + TASK_CORE) != 0) {
+                # It is in the middle of something: changing a list of the network
+                # (see net_release), or anything at all, on another core.
+                __poke64(s + TASK_DOOMED, 1)
+                sched_poke(i)
+                loop (flags & 0x200) != 0 and __peek64(s + TASK_DOOMED) != 0 and __peek64(s + TASK_PID) == pid {
+                    sched_wait(CHAN_ENDED, 1)
+                }
                 hal_irq_restore(flags)
                 return 1
             }
             __poke64(s + TASK_STATE, TASK_DEAD)
             sched_release_locks(i)
-            alloc is_self := i == sched_cur
             hal_irq_restore(flags)
             if is_self {
                 loop 1 {

@@ -43,6 +43,9 @@ proc kernel_isr_dispatch(frame_ptr) {
     # Query 8259A Master PIC In-Service Register (OCW3 0x0B) so software
     # int 0x20 yields never double-count pit_ticks or send spurious EOIs.
     if vec == 32 {
+        if core_self() != 0 {
+            return sched_on_tick(frame_ptr, 1)  # the clock is the first core's
+        }
         if lapic_ticks != 0 {
             if lapic_take_tick() == 0 {
                 return sched_on_tick(frame_ptr, 1)
@@ -56,6 +59,10 @@ proc kernel_isr_dispatch(frame_ptr) {
             return kernel_tick(frame_ptr)
         }
         return sched_on_tick(frame_ptr, 1)
+    }
+
+    if vec == VEC_CORE {
+        return core_on_asked(frame_ptr)
     }
 
     sched_irq_enter()
@@ -72,6 +79,8 @@ proc kernel_tick(frame_ptr) {
     hda_tick()
     alarm_tick()
     sched_in_irq := 0
+    cores_tick()
+    account_load()
     return sched_on_tick(frame_ptr, 0)
 }
 
@@ -138,8 +147,16 @@ proc kernel_irq(vec) {
 }
 
 proc isr_dispatch(frame_ptr) {
-    if (__peek64(frame_ptr + IFRAME_RFLAGS) & RFLAGS_AC) != 0 {
+    alloc flags := __peek64(frame_ptr + IFRAME_RFLAGS)
+    if (flags & RFLAGS_AC) != 0 {
         cpu_clac()
+    }
+    # Where interrupts were on, this core does not have the kernel lock yet. A
+    # system call takes it when it needs it, and those that stop the machine must
+    # not wait. The way out gives it back (cpu_isr_init).
+    alloc vec := __peek64(frame_ptr + IFRAME_VEC)
+    if (flags & 0x200) != 0 and vec != VEC_SYSCALL and vec != VEC_NMI and vec != VEC_MC {
+        klock_take()
     }
     return proc_on_return(kernel_isr_dispatch(frame_ptr))
 }
@@ -164,6 +181,7 @@ alloc st_skip      := 0
 alloc st_spin      := 0
 alloc st_spin_stop := 0
 alloc st_spin_done := 0
+alloc st_spins     := 0       # for each spinner how far it is, and how far it was
 alloc st_survived  := 0
 alloc st_block     := 0
 
@@ -586,30 +604,62 @@ proc selftest_heap() {
 }
 
 proc selftest_spinner() {
+    alloc flags := hal_irq_save()
+    alloc at := st_spins + st_spin * 16
+    st_spin += 1
+    hal_irq_restore(flags)
     loop st_spin_stop == 0 {
-        st_spin += 1
+        __poke64(at, __peek64(at) + 1)
     }
-    st_spin_done := 1
+    flags := hal_irq_save()
+    st_spin_done += 1
+    hal_irq_restore(flags)
     return 0
 }
 
-# Two loops that never yield: this one, and a second task. Both can only move
-# if the timer interrupt takes the CPU away from each of them.
+# Whether all `n` of them have got on since the last time.
+proc selftest_spun(n) {
+    alloc i := 0
+    loop i < n {
+        alloc at := st_spins + i * 16
+        if __peek64(at) == __peek64(at + 8) {
+            return 0
+        }
+        i += 1
+    }
+    i := 0
+    loop i < n {
+        __poke64(st_spins + i * 16 + 8, __peek64(st_spins + i * 16))
+        i += 1
+    }
+    return 1
+}
+
+# Loops that never yield: this one, and a task for each core, which is one more
+# than there are cores. All of them can only move if the timer interrupt takes the
+# cores away from them.
 proc selftest_preempt() {
     alloc tasks0 := sched_task_count()
+    alloc n := core_count
+    st_spins := kcalloc(n * 16)
+    if st_spins == 0 {
+        return 0
+    }
     st_spin := 0
     st_spin_stop := 0
     st_spin_done := 0
-    alloc pid := sched_spawn("selftest", selftest_spinner)
-    if pid < 0 {
-        return 0
+    alloc i := 0
+    loop i < n {
+        if sched_spawn("selftest", selftest_spinner) < 0 {
+            n := i
+            tasks0 := -1
+        }
+        i += 1
     }
-    alloc last := 0
     alloc turns := 0
-    alloc until := pit_ticks + 100
+    alloc until := pit_ticks + 200
     loop pit_ticks < until and turns < 3 {
-        if st_spin != last {
-            last := st_spin
+        if selftest_spun(n) != 0 {
             turns += 1
             alloc t := pit_ticks
             loop pit_ticks == t {
@@ -618,14 +668,15 @@ proc selftest_preempt() {
         }
     }
     st_spin_stop := 1
-    until := pit_ticks + 100
-    loop pit_ticks < until and st_spin_done == 0 {
+    until := pit_ticks + 200
+    loop pit_ticks < until and st_spin_done < n {
         __pause()
     }
     sched_sleep(4)
-    if turns < 3 or st_spin_done == 0 or sched_task_count() != tasks0 {
-        return 0
+    if turns < 3 or st_spin_done < n or sched_task_count() != tasks0 {
+        return 0                        # some may still be there, and use st_spins
     }
+    kfree(st_spins)
     return 1
 }
 
@@ -1032,7 +1083,7 @@ proc selftest_fpu() {
 # A fault in the kernel while it works for a program ends that program. The
 # "program" here is a kernel task with a process object.
 proc selftest_bad_syscall() {
-    __poke64(sched_slot_ptr(sched_cur) + TASK_PROC, st_block)
+    __poke64(sched_slot_ptr(sched_self()) + TASK_PROC, st_block)
     st_survived := __peek64(0x30) | 1
     return 0
 }
@@ -1354,9 +1405,9 @@ proc kernel_main() {
     rtc_read()
     clock_sync()
     if pit_runs != 0 {
-        ser_puts("[OMG-OS] PIC + IDT(64) + PIT(100Hz) + RTC ready")
+        ser_puts("[OMG-OS] PIC + IDT(256) + PIT(100Hz) + RTC ready")
     } else {
-        ser_puts("[OMG-OS] PIC + IDT(64) + RTC ready, the 8254 timer is switched off")
+        ser_puts("[OMG-OS] PIC + IDT(256) + RTC ready, the 8254 timer is switched off")
     }
     ser_nl()
 
@@ -1368,8 +1419,10 @@ proc kernel_main() {
     fault_init()
     cpu_ops_init()
     cpu_fpu_init()
-    alloc has_syscall := cpu_syscall_stub_init()
+    core_ops_init()
+    alloc has_stubs := cpu_isr_init()
     gdt_init()
+    cores_init()
     if vmm_init() == 0 {
         kernel_panic("not enough memory for the kernel's page tables")
     }
@@ -1389,10 +1442,10 @@ proc kernel_main() {
 
     # 4. CPUID hardware identification & PCI Configuration Space bus scan.
     cpu_init()
-    if has_syscall == 0 {
-        kernel_panic("the interrupt stubs are not what the system call entry expects")
+    if has_stubs == 0 {
+        kernel_panic("the interrupt stubs are not what the kernel expects")
     }
-    syscall_init()
+    syscall_init(0)
     alloc guards := cpu_user_guards()
     pci_init()
     alloc feat_buf := kcalloc(128)
@@ -1492,7 +1545,7 @@ proc kernel_main() {
 
     # 8. Enable hardware interrupts, spawn daemons, calibrate CPU MHz & play chime.
     sysmon_hist_init()
-    __sti()
+    hal_irq_on()
     clock_check()
     sched_spawn("sys/clockd", daemon_clock)
     sched_spawn("sys/sysmond", daemon_sysmon)
@@ -1505,6 +1558,7 @@ proc kernel_main() {
     rng_init()
     acpi_button_init()
     net_init()
+    cores_start()
 
     # 9. Automated COM1 boot self-test. The tasks of the network and the one that
     #    takes on USB devices start only after the checks that compare how much
@@ -1528,7 +1582,7 @@ proc kernel_main() {
 
     if boot_opt("fault=panic") != 0 {
         # For the test suite: a fault the kernel cannot recover from.
-        __cli()
+        hal_irq_off()
         __poke64(0, 1)
     }
 

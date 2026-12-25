@@ -459,9 +459,9 @@ osb_programs() {
     osb_wait '^\[TERM\] spinning$' 2
     osb_expect "the shell answers while a program hogs the CPU" "eval emit 6*7" '^\[TERM\] 42$'
     osb_type "ps"
-    osb_wait '^\[TERM\] [0-9]* *RDY .* ubad$'
+    osb_wait '^\[TERM\] [0-9]* *R[DU][YN] .* ubad$'
     osb_expect "kill ends it" \
-        "kill $(sed -n 's/^\[TERM\] \([0-9]*\) *RDY .* ubad\r*$/\1/p' "$OSB_LOG" | tail -n 1)" \
+        "kill $(sed -n 's/^\[TERM\] \([0-9]*\) *R[DU][YN] .* ubad\r*$/\1/p' "$OSB_LOG" | tail -n 1)" \
         'ended, exit code 137$'
     osb_stop
 }
@@ -1196,12 +1196,14 @@ osb_stop
 osb_part_sticks() {
 section "OMG-OS: USB sticks"
 
-# The node "stick" outlives the device that uses it, so it can be plugged in again.
+# The same file is there twice, to be plugged in again: the self-test cuts off
+# commands, and after that QEMU can keep a stick that was unplugged, and its node.
 cp "$osb_img" "$OSB_W/stick.img"
 cp "$OSB_W/other.img" "$OSB_W/other2.img"
 cp "$OSB_W/zero.img" "$OSB_W/empty6.img"
 osb_start stick - -M q35 "${osb_audio[@]}" "${osb_full[@]}" -device qemu-xhci,id=usb \
-    -blockdev "driver=raw,node-name=stick,file.driver=file,file.filename=$OSB_W/stick.img" \
+    -blockdev "driver=raw,node-name=stick,file.driver=file,file.locking=off,file.filename=$OSB_W/stick.img" \
+    -blockdev "driver=raw,node-name=again,file.driver=file,file.locking=off,file.filename=$OSB_W/stick.img" \
     -blockdev "driver=raw,node-name=empty,file.driver=file,file.filename=$OSB_W/empty6.img" \
     -device usb-storage,id=st1,drive=stick,bus=usb.0,bootindex=0 \
     -drive "if=none,id=old,format=raw,snapshot=off,file=$OSB_W/other2.img" -device ide-hd,drive=old,bus=ide.0
@@ -1221,7 +1223,7 @@ osb_wait '^\[OMG-OS\] USB .*, disk$' 3
 osb_type "write lost.txt gone"
 osb_wait '^\[TERM\] Error writing'
 assert_eq "without the stick nothing is reported as saved" "0" "$?"
-osb_monitor "device_add usb-storage,id=st2,drive=stick,bus=usb.0"
+osb_monitor "device_add usb-storage,id=st2,drive=again,bus=usb.0"
 osb_wait '^\[TERM\] The files on the USB disk can be used now' && osb_type "cat stick.txt" \
     && osb_wait '^\[TERM\] on a stick$'
 assert_eq "plugged in again, its files are there" "0" "$?"
@@ -1609,7 +1611,7 @@ section "OMG-OS: a broken kernel is caught"
 # The scheduler never switches tasks away on a timer tick, and ring 0
 # ignores read-only pages. The second one forgets the SSE registers of the
 # task it switches to.
-sed 's/sched_quantum < 2/sched_quantum < 1000000/' \
+sed 's/CO_QUANTUM) < 2 and/CO_QUANTUM) < 1000000 and/' \
     tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
 sed 's/ | CR0_WP//' \
     tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
