@@ -15,6 +15,11 @@ any at all. `font.own()` in [`font.omg`](../font.omg) hands them out.
 | ... for emoji, in colours | `Twemoji`: all 3,944 emoji of Unicode 17 | [Twemoji](https://github.com/jdecked/twemoji) 17.0.3, Copyright 2019 Twitter, Inc and other contributors | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), [`Twemoji-LICENSE.txt`](Twemoji-LICENSE.txt): whoever shows them names their makers, as the settings do under "This computer" |
 | any of them, for text in Chinese, Japanese and Korean | `DroidSansFallback`: 20,902 Han characters, kana, bopomofo and all 11,172 syllables of Korean, in one weight (bold is made from it) | Droid Sans Fallback | Apache License 2.0, [`Droid-LICENSE.txt`](Droid-LICENSE.txt) |
 
+`words.data` is no font: it has the words of Thai, Lao, Khmer and Burmese,
+which say where a line may end ([`words.omg`](../words.omg)). They come from
+[ICU](https://icu.unicode.org) 79.1, the library of Unicode
+([`words-LICENSE.txt`](words-LICENSE.txt)).
+
 A Han character looks a little different in China, Taiwan, Japan and
 Korea: this font has the forms of China for all of them.
 
