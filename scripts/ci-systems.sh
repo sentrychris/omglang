@@ -23,7 +23,7 @@ while IFS= read -r file; do
     seen=1
     case "$file" in
         *.md|LICENSE|_config.yml) ;;
-        tools/os/*|tests/os.sh|tests/os-*|tests/fixtures/os/*) ;;
+        tools/os/*|tests/os.sh|tests/os/*|tests/os-*|tests/fixtures/os/*) ;;
         benchmarks/*|vscode/*|web/*) ;;
         *) echo "$all"; exit 0 ;;
     esac
