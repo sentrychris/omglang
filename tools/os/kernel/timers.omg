@@ -1,0 +1,507 @@
+# tools/os/kernel/timers.omg
+#
+# Timers of programs (raw-mode x86-64), of which a program can have many: open files
+# that can be waited for (timerfd), and those that send a signal (timer_create). The
+# one timer that every program has by itself is in handlers.omg.
+#
+# Times are in nanoseconds. TM_AT is when a timer is next due, on the clock that
+# counts from the start of the machine, or for a timer of the program's own time, on
+# that one. The interrupt of the clock looks which are due.
+
+alloc FD_TIMER         := 22              # FD_FILE: one of these
+
+alloc TM_NEXT          := 0               # the list of all, timer_all
+alloc TM_OWNER         := 8               # the program, for one that sends signals, or 0
+alloc TM_ID            := 16              # its number in that program
+alloc TM_CLOCK         := 24              # as the program named it
+alloc TM_AT            := 32              # 0: it is not set
+alloc TM_EVERY         := 40              # and how long after that again, or 0
+alloc TM_COUNT         := 48              # how often it was due since it was last asked
+alloc TM_HOW           := 56              # TIMER_*, as it was set
+alloc TM_MOVED         := 64              # 1: the clock was set, and the program wants to know
+alloc TM_SIGNAL        := 72              # 0: none
+alloc TM_VALUE         := 80
+alloc TM_THREAD        := 88              # the PID of the thread that gets the signal, or 0
+alloc TM_MISSED        := 96              # how often it was due before the last signal was taken
+alloc TM_SIZE          := 104
+
+alloc TIMER_AT_TIME    := 1               # set to a time, and not to a length
+alloc TIMER_TELL       := 2               # TFD_TIMER_CANCEL_ON_SET
+alloc TIMERS_MOST      := 256             # of one program
+alloc SI_TIMER         := -2
+alloc ECANCELED        := 125
+
+alloc timer_all        := 0
+alloc timer_next       := 0               # when the first one is due, or 0
+alloc timer_own_time   := 0               # how many count a program's own time
+
+# Whether there is such a clock for timers. 2 and 3 count the time that a program
+# runs, 7 is 1 with another name, and 8 and 9 would wake a machine that sleeps.
+proc timer_clock(which, own) {
+    if which == 0 or which == 1 or which == 7 {
+        return 1
+    }
+    return own != 0 and (which == 2 or which == 3)
+}
+
+proc timer_is_own(t) {
+    return __peek64(t + TM_CLOCK) == 2 or __peek64(t + TM_CLOCK) == 3
+}
+
+proc timer_now(t) {
+    if timer_is_own(t) {
+        alloc p := __peek64(t + TM_OWNER)
+        return (proc_ticks(p, 0) + proc_ticks(p, 1)) * 10_000_000
+    }
+    return clock_ns()
+}
+
+proc timer_new(which) {
+    alloc t := kcalloc(TM_SIZE)
+    if t != 0 { __poke64(t + TM_CLOCK, which) }
+    return t
+}
+
+proc timer_join(t) {
+    alloc flags := hal_irq_save()
+    __poke64(t + TM_NEXT, timer_all)
+    timer_all := t
+    timer_own_time += timer_is_own(t)
+    hal_irq_restore(flags)
+    return 0
+}
+
+proc timer_drop(t) {
+    alloc flags := hal_irq_save()
+    if timer_all == t {
+        timer_all := __peek64(t + TM_NEXT)
+    } else {
+        alloc at := timer_all
+        loop __peek64(at + TM_NEXT) != t {
+            at := __peek64(at + TM_NEXT)
+        }
+        __poke64(at + TM_NEXT, __peek64(t + TM_NEXT))
+    }
+    timer_own_time -= timer_is_own(t)
+    kfree(t)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# A program ends, or becomes another one: its timers go.
+proc timers_forget(p) {
+    alloc flags := hal_irq_save()
+    alloc t := timer_all
+    loop t != 0 {
+        alloc next := __peek64(t + TM_NEXT)
+        if __peek64(t + TM_OWNER) == p { timer_drop(t) }
+        t := next
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Every tick, in the interrupt of the clock.
+proc timers_tick() {
+    alloc now := clock_ns()
+    if timer_own_time == 0 and (timer_next == 0 or now < timer_next) {
+        return 0
+    }
+    timer_next := 0
+    alloc t := timer_all
+    loop t != 0 {
+        alloc at := __peek64(t + TM_AT)
+        if at != 0 {
+            alloc time := now
+            alloc own := timer_is_own(t)
+            if own { time := timer_now(t) }
+            if time >= at { at := timer_due(t, at, time) }
+            if at != 0 and own == 0 { timer_first(at) }
+        }
+        t := __peek64(t + TM_NEXT)
+    }
+    return 0
+}
+
+proc timer_first(at) {
+    if timer_next == 0 or at < timer_next { timer_next := at }
+    return 0
+}
+
+# Returns when it is due again.
+proc timer_due(t, at, now) {
+    alloc every := __peek64(t + TM_EVERY)
+    alloc times := 1
+    if every != 0 {
+        times += __udiv(now - at, every)
+        at += times * every
+    } else {
+        at := 0
+    }
+    __poke64(t + TM_AT, at)
+    alloc before := __peek64(t + TM_COUNT)
+    __poke64(t + TM_COUNT, before + times)
+    alloc p := __peek64(t + TM_OWNER)
+    if p == 0 {
+        if before == 0 {                        # else nobody has asked since
+            sched_wake(t)
+            poll_wake_at(t)
+        }
+        return at
+    }
+    alloc sig := __peek64(t + TM_SIGNAL)
+    if sig == 0 {
+        return at
+    }
+    alloc to := 0
+    if __peek64(t + TM_THREAD) != 0 {
+        to := thread_find(__peek64(t + TM_THREAD))
+        if to == 0 {
+            return at
+        }
+        if __peek64(to + P_LEAD) != p {
+            return at
+        }
+    }
+    # One signal waits at most. What comes before it is taken only counts.
+    if timer_waits(t, p, to, sig) != 0 {
+        __poke64(t + TM_MISSED, __peek64(t + TM_MISSED) + times)
+        return at
+    }
+    __poke64(t + TM_MISSED, times - 1)
+    if to != 0 {
+        signal_thread(to, sig, SI_TIMER, __peek64(t + TM_ID), times - 1, __peek64(t + TM_VALUE))
+    } else {
+        signal_send(p, sig, SI_TIMER, __peek64(t + TM_ID), times - 1, 0, __peek64(t + TM_VALUE))
+    }
+    return at
+}
+
+# Whether the last signal of this timer has not been taken yet.
+proc timer_waits(t, p, to, sig) {
+    alloc set := __peek64(__peek64(p + P_SIGNALS) + SIGNALS_PENDING)
+    alloc about := __peek64(p + P_SIGNALS) + SIGNALS_ABOUT + (sig - 1) * ACT_SIZE
+    if to != 0 {
+        set := __peek64(to + P_PENDING)
+        about := __peek64(to + P_ABOUT) + (sig - 1) * ACT_SIZE
+    }
+    if (set & sig_bit(sig)) == 0 {
+        return 0
+    }
+    if to_int(__peek32(about + ABOUT_CODE)) != SI_TIMER or __peek32(about + ABOUT_PID) != __peek64(t + TM_ID) {
+        return 0
+    }
+    __poke32(about + ABOUT_UID, __peek64(t + TM_MISSED) + 1)
+    return 1
+}
+
+# The clock of the wall has been set, `off` nanoseconds further. Timers that wait for
+# a time on it go with it.
+proc timers_clock_set(off) {
+    alloc flags := hal_irq_save()
+    alloc t := timer_all
+    loop t != 0 {
+        if __peek64(t + TM_CLOCK) == 0 and __peek64(t + TM_AT) != 0 and (__peek64(t + TM_HOW) & TIMER_AT_TIME) != 0 {
+            __poke64(t + TM_AT, max2(__peek64(t + TM_AT) - off, 1))
+            timer_first(__peek64(t + TM_AT))
+            if (__peek64(t + TM_HOW) & TIMER_TELL) != 0 {
+                __poke64(t + TM_MOVED, 1)
+                sched_wake(t)
+                poll_wake_at(t)
+            }
+        }
+        t := __peek64(t + TM_NEXT)
+    }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Whether timer `id` of the program is still this one: another thread can delete it.
+# An open file cannot go during a call, and has -1. Interrupts are off.
+proc timer_is(p, t, id) {
+    return id < 0 or timer_find(p, id) == t
+}
+
+# struct itimerspec at `at`: from one time to the next, and until the next.
+proc timer_put(p, t, id, at) {
+    __memset(at, 0, 32)
+    alloc flags := hal_irq_save()
+    if timer_is(p, t, id) == 0 {
+        hal_irq_restore(flags)
+        return 0 - EINVAL
+    }
+    alloc left := 0
+    if __peek64(t + TM_AT) != 0 { left := max2(__peek64(t + TM_AT) - timer_now(t), 1) }
+    alloc every := __peek64(t + TM_EVERY)
+    hal_irq_restore(flags)
+    __poke64(at, __udiv(every, 1_000_000_000))
+    __poke64(at + 8, __umod(every, 1_000_000_000))
+    __poke64(at + 16, __udiv(left, 1_000_000_000))
+    __poke64(at + 24, __umod(left, 1_000_000_000))
+    return 0
+}
+
+# Seconds and nanoseconds at `at` in nanoseconds, or an error.
+proc time_get(at) {
+    alloc seconds := __peek64(at)
+    alloc ns := __peek64(at + 8)
+    if seconds < 0 or ns < 0 or ns >= 1_000_000_000 {
+        return 0 - EINVAL
+    }
+    return min2(seconds, 9_000_000_000) * 1_000_000_000 + ns
+}
+
+proc timer_set(p, t, id, how, unew, uold) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(space, buf, unew, 32) == 0 {
+        return 0 - EFAULT
+    }
+    alloc every := time_get(buf)
+    alloc first := time_get(buf + 16)
+    if every < 0 or first < 0 {
+        return 0 - EINVAL
+    }
+    timer_put(p, t, id, buf + 32)
+    alloc flags := hal_irq_save()
+    if timer_is(p, t, id) == 0 {
+        hal_irq_restore(flags)
+        return 0 - EINVAL
+    }
+    alloc at := 0
+    if first != 0 {
+        at := first
+        if (how & TIMER_AT_TIME) == 0 { at := timer_now(t) + first }
+        elif __peek64(t + TM_CLOCK) == 0 { at := max2(first - clock_base_ms * 1_000_000, 1) }
+    }
+    __poke64(t + TM_AT, at)
+    __poke64(t + TM_EVERY, every)
+    __poke64(t + TM_COUNT, 0)
+    __poke64(t + TM_MISSED, 0)
+    __poke64(t + TM_MOVED, 0)
+    __poke64(t + TM_HOW, how)
+    if at != 0 and timer_is_own(t) == 0 { timer_first(at) }
+    hal_irq_restore(flags)
+    if uold != 0 {
+        if copy_to_user(space, uold, buf + 32, 32) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return 0
+}
+
+proc timer_get(p, t, id, uat) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc r := timer_put(p, t, id, buf)
+    if r != 0 {
+        return r
+    }
+    if copy_to_user(__peek64(p + P_AS), uat, buf, 32) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# === Timers as Files ========================================================
+
+proc sys_timerfd_create(p, which, flags) {
+    if (which == 8 or which == 9) and user_is_root(p) == 0 {
+        return 0 - EPERM
+    }
+    if timer_clock(which, 0) == 0 or (flags & (-1 ^ (O_CLOEXEC | O_NONBLOCK))) != 0 {
+        return 0 - EINVAL
+    }
+    alloc t := timer_new(which)
+    if t == 0 {
+        return 0 - ENOMEM
+    }
+    alloc fd := fd_open(p, FD_TIMER, flags | O_RDWR, t)
+    if fd < 0 {
+        kfree(t)
+        return fd
+    }
+    timer_join(t)
+    return fd
+}
+
+proc timerfd_of(p, fd) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_TIMER {
+        return 0 - EINVAL
+    }
+    return __peek64(d + FD_FILE)
+}
+
+proc sys_timerfd_settime(p, fd, how, unew, uold) {
+    if (how & (-1 ^ (TIMER_AT_TIME | TIMER_TELL))) != 0 {
+        return 0 - EINVAL
+    }
+    alloc t := timerfd_of(p, fd)
+    if t < 0 {
+        return t
+    }
+    return timer_set(p, t, -1, how, unew, uold)
+}
+
+proc sys_timerfd_gettime(p, fd, uat) {
+    alloc t := timerfd_of(p, fd)
+    if t < 0 {
+        return t
+    }
+    return timer_get(p, t, -1, uat)
+}
+
+proc timerfd_ready(t) {
+    return (__peek64(t + TM_COUNT) != 0 or __peek64(t + TM_MOVED) != 0) * POLL_IN
+}
+
+# How often it was due since the last time. Waits until that is at least once.
+proc timerfd_read(p, d, ubuf, n) {
+    if n < 8 {
+        return 0 - EINVAL
+    }
+    alloc t := __peek64(d + FD_FILE)
+    alloc flags := hal_irq_save()
+    alloc r := 0
+    loop r == 0 and timerfd_ready(t) == 0 {
+        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            r := 0 - EAGAIN
+        } elif called_away(p) != 0 {
+            r := CALL_AGAIN
+        } else {
+            sched_wait(t, -1)
+        }
+    }
+    alloc count := __peek64(t + TM_COUNT)
+    if r == 0 {
+        if __peek64(t + TM_MOVED) != 0 { r := 0 - ECANCELED }
+        __poke64(t + TM_MOVED, 0)
+        __poke64(t + TM_COUNT, 0)
+    }
+    hal_irq_restore(flags)
+    if r == 0 {
+        r := give_64(p, ubuf, count)
+        if r == 0 { r := 8 }
+    }
+    return r
+}
+
+# === Timers That Send Signals ===============================================
+
+# Interrupts are off.
+proc timer_find(p, id) {
+    p := __peek64(p + P_LEAD)
+    alloc t := timer_all
+    loop t != 0 {
+        if __peek64(t + TM_OWNER) == p and __peek64(t + TM_ID) == id {
+            return t
+        }
+        t := __peek64(t + TM_NEXT)
+    }
+    return 0
+}
+
+proc timer_count(lead) {
+    alloc t := timer_all
+    alloc n := 0
+    loop t != 0 {
+        n += __peek64(t + TM_OWNER) == lead
+        t := __peek64(t + TM_NEXT)
+    }
+    return n
+}
+
+# struct sigevent: a value, the signal, 0 for a signal to the program, 1 for none, or
+# 4 for one to a thread, whose number is behind that.
+proc sys_timer_create(p, which, uevent, uid) {
+    which := to_int(which)
+    if timer_clock(which, 1) == 0 {
+        return 0 - EINVAL
+    }
+    alloc lead := __peek64(p + P_LEAD)
+    # A number is not used again soon, as on Linux.
+    alloc flags := hal_irq_save()
+    alloc many := timer_count(lead) >= TIMERS_MOST
+    alloc id := __peek64(lead + P_TIMERS)
+    loop timer_find(p, id) != 0 {
+        id := (id + 1) & 0x7FFFFFFF
+    }
+    __poke64(lead + P_TIMERS, (id + 1) & 0x7FFFFFFF)
+    hal_irq_restore(flags)
+    if many {
+        return 0 - EAGAIN
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc sig := SIGALRM
+    alloc value := id
+    alloc thread := 0
+    if uevent != 0 {
+        if copy_from_user(__peek64(p + P_AS), buf, uevent, 24) == 0 {
+            return 0 - EFAULT
+        }
+        value := __peek64(buf)
+        sig := __peek32(buf + 8)
+        alloc how := __peek32(buf + 12)
+        if how == 1 {
+            sig := 0
+        } elif (how != 0 and how != 4) or sig < 1 or sig > 64 {
+            return 0 - EINVAL
+        }
+        if how == 4 {
+            thread := __peek32(buf + 16)
+            if timer_thread(lead, thread) == 0 {
+                return 0 - EINVAL
+            }
+        }
+    }
+    alloc t := timer_new(which)
+    if t == 0 {
+        return 0 - EAGAIN
+    }
+    __poke64(t + TM_OWNER, lead)
+    __poke64(t + TM_ID, id)
+    __poke64(t + TM_SIGNAL, sig)
+    __poke64(t + TM_VALUE, value)
+    __poke64(t + TM_THREAD, thread)
+    __poke32(buf, id)
+    if copy_to_user(__peek64(p + P_AS), uid, buf, 4) == 0 {
+        kfree(t)
+        return 0 - EFAULT
+    }
+    return timer_join(t)
+}
+
+# Whether this is a thread of the program.
+proc timer_thread(lead, pid) {
+    alloc flags := hal_irq_save()
+    alloc t := thread_find(pid)
+    alloc yes := 0
+    if t != 0 { yes := __peek64(t + P_LEAD) == lead }
+    hal_irq_restore(flags)
+    return yes
+}
+
+proc sys_timer(p, nr, id, a, b, c) {
+    id := to_int(id)
+    if id < 0 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc t := timer_find(p, id)
+    alloc missed := 0
+    if t != 0 {
+        missed := min2(__peek64(t + TM_MISSED), 0x7FFFFFFF)
+        if nr == 226 { timer_drop(t) }
+    }
+    hal_irq_restore(flags)
+    if t == 0 {
+        return 0 - EINVAL
+    }
+    if nr == 223 { return timer_set(p, t, id, a & TIMER_AT_TIME, b, c) }
+    if nr == 224 { return timer_get(p, t, id, a) }
+    if nr == 225 { return missed }
+    return 0
+}
