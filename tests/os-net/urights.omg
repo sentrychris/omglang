@@ -1,0 +1,591 @@
+;;;omg
+# Open files that go from one program to another through a local socket, and who has sent
+# something, through Linux's system calls, in raw mode.
+#
+# It prints one line per call: a name and what came back. Linux is the reference: the
+# same executable runs there and on OMG-OS, as root, and both must print the same. What
+# Linux 6.8 says is in urights.expected. The helpers are in tests/fixtures/os/rawlib.omg.
+
+alloc msg := 0                      # a struct msghdr
+alloc ctl := 0                      # control messages, and how long they are
+alloc ctl_n := 0
+alloc buf := 0                      # what is received
+alloc a := 0                        # two sockets that are connected
+alloc b := 0
+
+alloc DONTWAIT := 64
+alloc PEEK := 2
+alloc CLOSE_ON_EXEC := 0x40000000
+
+proc i(name, v) {
+    say("fd ")
+    return got(name, v)
+}
+
+proc pair() {
+    alloc r := __syscall(53, 1, 1, 0, mem + 32, 0, 0)
+    a := __peek32(mem + 32)
+    b := __peek32(mem + 36)
+    return r
+}
+
+proc unpair() {
+    close(a)
+    return close(b)
+}
+
+proc set(s, name, v) {
+    __poke32(mem + 64, v)
+    return __syscall(54, s, 1, name, mem + 64, 4, 0)
+}
+
+# === Control Messages =======================================================
+
+proc ctl_none() {
+    ctl_n := 0
+    return __memset(ctl, 0, 0x1000)
+}
+
+# One of `len` bytes, which are for the caller to fill in. Returns where they go.
+proc ctl_new(level, type, len) {
+    alloc at := ctl + ctl_n
+    __poke64(at, 16 + len)
+    __poke32(at + 8, level)
+    __poke32(at + 12, type)
+    ctl_n := ctl_n + ((len + 23) & (-8))
+    return at + 16
+}
+
+proc ctl_fds(x, y) {
+    alloc n := 4
+    if y >= 0 { n := 8 }
+    alloc at := ctl_new(1, 1, n)
+    __poke32(at, x)
+    if y >= 0 { __poke32(at + 4, y) }
+    return 0
+}
+
+proc ctl_who(pid, uid, gid) {
+    alloc at := ctl_new(1, 2, 12)
+    __poke32(at, pid)
+    __poke32(at + 4, uid)
+    return __poke32(at + 8, gid)
+}
+
+proc send_flags(s, words, flags) {
+    alloc p := text(words)
+    alloc n := 0
+    loop __peek8(p + n) != 0 { n := n + 1 }
+    __memset(msg, 0, 64)
+    __poke64(mem + 48, p)
+    __poke64(mem + 56, n)
+    __poke64(msg + 16, mem + 48)
+    __poke64(msg + 24, 1)
+    if ctl_n > 0 {
+        __poke64(msg + 32, ctl)
+        __poke64(msg + 40, ctl_n)
+    }
+    alloc r := __syscall(46, s, msg, flags | 16384, 0, 0, 0)
+    ctl_none()
+    return r
+}
+
+proc send(s, words) {
+    return send_flags(s, words, 0)
+}
+
+proc send_fd(s, words, fd) {
+    ctl_none()
+    ctl_fds(fd, -1)
+    return send(s, words)
+}
+
+# Receive at most n bytes, with `room` for control messages.
+proc recv(s, n, room, flags) {
+    ctl_none()
+    __memset(msg, 0, 64)
+    __memset(buf, 0, 0x1000)
+    __poke64(mem + 48, buf)
+    __poke64(mem + 56, n)
+    __poke64(msg + 16, mem + 48)
+    __poke64(msg + 24, 1)
+    if room > 0 { __poke64(msg + 32, ctl) }
+    __poke64(msg + 40, room)
+    return __syscall(47, s, msg, flags, 0, 0, 0)
+}
+
+# How many descriptors have come.
+proc fds() {
+    if __peek64(msg + 40) < 16 or __peek32(ctl + 12) != 1 {
+        return 0
+    }
+    return (__peek64(ctl) - 16) // 4
+}
+
+# Number k of them.
+proc fd(k) {
+    if k >= fds() {
+        return -1
+    }
+    return __peek32(ctl + 16 + k * 4)
+}
+
+# What recv has brought. Descriptors are closed, but for the first one, which is returned.
+proc show_got(name, r) {
+    if r < 0 {
+        i(name, r)
+        return -1
+    }
+    say("fd ")
+    show(name, buf, r)
+    i(" flags", __peek32(msg + 48))
+    i(" control messages", __peek64(msg + 40))
+    i(" files", fds())
+    alloc k := 1
+    loop k < fds() {
+        close(fd(k))
+        k := k + 1
+    }
+    return fd(0)
+}
+
+# === What Arrives ===========================================================
+
+# Whether the pipe has an end that can be written to.
+proc writers(name) {
+    __memset(buf, 0, 100)
+    alloc flags := __syscall(72, rd, 3, 0, 0, 0, 0)
+    __syscall(72, rd, 4, flags | NONBLOCK, 0, 0, 0)
+    i(name, read(rd, buf, 100))
+    return __syscall(72, rd, 4, flags, 0, 0, 0)
+}
+
+proc test_pass() {
+    pair()
+    pipe(0)
+    i("send the end of a pipe", send_fd(a, "here", wr))
+    close(wr)
+    writers("it is open on the way")
+    alloc f := show_got("receive it", recv(b, 100, 100, 0))
+    i("not closed by execve", __syscall(72, f, 1, 0, 0, 0, 0))
+    i("write to it", put(f, "xyz"))
+    i("read that", read(rd, buf, 100))
+    close(f)
+    writers("closed again")
+    close(rd)
+
+    # It is the same open file, with one position.
+    alloc o := open(text("urights.tmp"), 66)
+    i("a file", put(o, "0123456789"))
+    __syscall(8, o, 2, 0, 0, 0, 0)
+    send_fd(a, "f", o)
+    f := show_got("receive the file", recv(b, 100, 100, CLOSE_ON_EXEC))
+    i("closed by execve", __syscall(72, f, 1, 0, 0, 0, 0))
+    read(f, buf, 3)
+    say("fd ")
+    show("read from it", buf, 3)
+    i("the position of the first one", __syscall(8, o, 0, 1, 0, 0, 0))
+    close(o)
+    close(f)
+    __syscall(87, text("urights.tmp"), 0, 0, 0, 0, 0)
+
+    # Two in one message, and two messages.
+    pipe(0)
+    ctl_fds(rd, wr)
+    ctl_fds(wr, -1)
+    i("three", send(a, "3"))
+    close(wr)
+    close(show_got("receive them", recv(b, 100, 100, 0)))
+    ctl_fds(rd, wr)
+    i("a closed one", send(a, "3"))
+    ctl_fds(-1, -1)
+    i("none at all", send(a, "3"))
+    ctl_new(1, 1, 0)
+    i("an empty list", send(a, "3"))
+    close(show_got("receive that", recv(b, 100, 100, 0)))
+    ctl_fds(rd, -1)
+    i("without a byte", send(a, ""))
+    i("nothing comes", recv(b, 100, 100, DONTWAIT))
+    writers("and it is closed")
+    close(rd)
+    return unpair()
+}
+
+# === How Far a Call Reads ===================================================
+
+proc test_reach() {
+    pair()
+    pipe(0)
+    send(a, "ab")
+    send_fd(a, "cdef", wr)
+    send(a, "gh")
+    send(a, "ij")
+    show_got("only the bytes before", recv(b, 2, 100, 0))
+    alloc f := show_got("one of those with a file", recv(b, 1, 100, 0))
+    close(f)
+    show_got("the rest", recv(b, 100, 100, 0))
+    send(a, "ab")
+    send_fd(a, "cdef", wr)
+    send_fd(a, "gh", wr)
+    send(a, "ij")
+    close(show_got("up to the first file", recv(b, 100, 100, 0)))
+    close(show_got("the next one", recv(b, 100, 100, 256)))
+    show_got("and what is left", recv(b, 100, 100, 0))
+
+    # Looking at it gives the file as well, each time.
+    send_fd(a, "peek", wr)
+    send(a, "more")
+    f := show_got("look", recv(b, 100, 100, PEEK))
+    i("it works", put(f, "1"))
+    close(f)
+    close(show_got("look again", recv(b, 2, 100, PEEK)))
+    close(show_got("take it", recv(b, 100, 100, 0)))
+    show_got("no second time", recv(b, 100, 100, 0))
+
+    # In several pieces.
+    ctl_fds(wr, -1)
+    __memset(msg, 0, 64)
+    __poke64(mem + 400, text("one"))
+    __poke64(mem + 408, 3)
+    __poke64(mem + 416, text("two"))
+    __poke64(mem + 424, 3)
+    __poke64(msg + 16, mem + 400)
+    __poke64(msg + 24, 2)
+    __poke64(msg + 32, ctl)
+    __poke64(msg + 40, ctl_n)
+    i("in two pieces", __syscall(46, a, msg, 0, 0, 0, 0))
+    close(show_got("they arrive together", recv(b, 100, 100, 0)))
+
+    # Who does not ask does not get it.
+    send_fd(a, "read", wr)
+    close(wr)
+    i("read", read(b, buf, 100))
+    writers("closes it")
+    close(rd)
+    return unpair()
+}
+
+# === Too Little Room ========================================================
+
+proc test_room() {
+    pair()
+    pipe(0)
+    ctl_fds(wr, wr)
+    send(a, "a")
+    close(show_got("room for one of two", recv(b, 100, 20, 0)))
+    ctl_fds(wr, wr)
+    send(a, "a")
+    close(show_got("for one and a half", recv(b, 100, 23, 0)))
+    ctl_fds(wr, wr)
+    send(a, "a")
+    close(show_got("for both, but not a byte more", recv(b, 100, 24, 0)))
+    send_fd(a, "a", wr)
+    show_got("only for the header", recv(b, 100, 16, 0))
+    send_fd(a, "a", wr)
+    show_got("not even for that", recv(b, 100, 7, 0))
+    send_fd(a, "a", wr)
+    show_got("for nothing", recv(b, 100, 0, 0))
+    send_fd(a, "a", wr)
+    close(wr)
+    __memset(msg, 0, 64)
+    __poke64(mem + 48, buf)
+    __poke64(mem + 56, 10)
+    __poke64(msg + 16, mem + 48)
+    __poke64(msg + 24, 1)
+    __poke64(msg + 32, 64)
+    __poke64(msg + 40, 100)
+    i("to a wrong address", __syscall(47, b, msg, 0, 0, 0, 0))
+    i(" flags", __peek32(msg + 48))
+    writers("all of them are closed")
+    close(rd)
+    return unpair()
+}
+
+proc test_wrong() {
+    pair()
+    ctl_new(1, 9, 4)
+    i("an unknown type", send(a, "x"))
+    ctl_new(0, 9, 4)
+    i("another level", send(a, "x"))
+    ctl_new(1, 1, 4)
+    __poke64(ctl, 15)
+    i("shorter than its header", send(a, "x"))
+    ctl_new(1, 1, 4)
+    __poke64(ctl, 100)
+    i("longer than the list", send(a, "x"))
+    alloc at := ctl_new(1, 1, 253 * 4)
+    alloc k := 0
+    loop k < 254 {
+        __poke32(at + k * 4, 0)
+        k := k + 1
+    }
+    i("253 files", send(a, "y"))
+    at := ctl_new(1, 1, 254 * 4)
+    k := 0
+    loop k < 254 {
+        __poke32(at + k * 4, 0)
+        k := k + 1
+    }
+    i("one too many", send(a, "x"))
+    alloc r := recv(b, 100, 2000, 0)
+    i("the 253", r)
+    i("not all find a descriptor", fds() > 20 and fds() < 64)
+    i("which it says", __peek32(msg + 48))
+    k := 0
+    loop k < fds() {
+        close(fd(k))
+        k := k + 1
+    }
+    close(b)
+    i("to nobody", send_fd(a, "x", 0))
+    close(a)
+    a := __syscall(41, 1, 1, 0, 0, 0, 0)
+    i("without a partner", send_fd(a, "x", 0))
+    ctl_fds(77, -1)
+    i("the file is looked at first", send(a, "x"))
+    close(a)
+    # Datagrams of the network do not carry files, and do not mind.
+    a := __syscall(41, 2, 2, 0, 0, 0, 0)
+    __memset(mem + 500, 0, 16)
+    __poke16(mem + 500, 2)
+    __poke32(mem + 504, 0x0100007F)
+    __syscall(49, a, mem + 500, 16, 0, 0, 0)
+    __poke32(mem + 520, 16)
+    __syscall(51, a, mem + 500, mem + 520, 0, 0, 0)
+    __syscall(42, a, mem + 500, 16, 0, 0, 0)
+    i("with UDP", send_fd(a, "udp", 0))
+    show_got("nothing but bytes arrives", recv(a, 100, 100, 0))
+    return close(a)
+}
+
+# === Who It Is ==============================================================
+
+alloc parent := 0
+alloc child := 0
+
+proc show_who(name, r) {
+    if r < 0 {
+        return i(name, r)
+    }
+    say("fd ")
+    show(name, buf, r)
+    i(" flags", __peek32(msg + 48))
+    i(" control messages", __peek64(msg + 40))
+    if __peek64(msg + 40) < 28 {
+        return 0
+    }
+    i(" type", __peek32(ctl + 12))
+    alloc pid := __peek32(ctl + 16)
+    if pid == parent {
+        pid := 1111
+    } elif pid == child {
+        pid := 2222
+    }
+    i(" process", pid)
+    i(" user", __peek32(ctl + 20))
+    return i(" group", __peek32(ctl + 24))
+}
+
+proc test_who() {
+    parent := my_pid()
+    pair()
+    send(a, "before")
+    i("want to know", set(b, 16, 1))
+    show_who("nobody said it", recv(b, 100, 100, 0))
+    send(a, "ab")
+    write(a, text("cd"), 2)
+    show_who("this program", recv(b, 100, 100, 0))
+    ctl_who(parent, 0, 0)
+    i("say it", send(a, "ab"))
+    ctl_who(parent, 7, 9)
+    i("as somebody else", send(a, "cd"))
+    show_who("the first", recv(b, 100, 100, 0))
+    show_who("the second", recv(b, 100, 100, 0))
+    ctl_who(999999, 0, 0)
+    i("a process that is not there", send(a, "x"))
+    ctl_new(1, 2, 8)
+    i("too short", send(a, "x"))
+    send(a, "yes")
+    show_who("no room to say it", recv(b, 100, 0, 0))
+    send(a, "yes")
+    show_who("not enough", recv(b, 100, 20, 0))
+    send(a, "me ")
+    alloc c := new_child()
+    if c == 0 {
+        send(a, "child ")
+        __syscall(106, 1000, 0, 0, 0, 0, 0)
+        __syscall(105, 1000, 0, 0, 0, 0, 0)
+        ctl_who(my_pid(), 1000, 1000)
+        i("without rights", send(a, "1000"))
+        ctl_who(parent, 1000, 1000)
+        i("as its parent", send(a, "x"))
+        ctl_who(my_pid(), 0, 1000)
+        i("as root", send(a, "x"))
+        ctl_who(my_pid(), 1000, 0)
+        i("in its group", send(a, "x"))
+        quit(0)
+    }
+    child := c
+    wait_for(c, 0)
+    show_who("one", recv(b, 100, 100, 0))
+    show_who("two", recv(b, 100, 100, 0))
+    show_who("three", recv(b, 100, 100, 0))
+    pipe(0)
+    ctl_fds(rd, -1)
+    send(a, "file")
+    alloc r := recv(b, 100, 100, 0)
+    show_who("with a file", r)
+    i(" and that", __peek32(ctl + 32 + 12))
+    close(__peek32(ctl + 32 + 16))
+    close(rd)
+    close(wr)
+    return unpair()
+}
+
+# === Between Programs =======================================================
+
+proc test_programs() {
+    # A server gives a connection to another program.
+    pair()
+    alloc c := new_child()
+    if c == 0 {
+        close(a)
+        alloc r := recv(b, 100, 100, 0)
+        alloc s := fd(0)
+        put(s, "served")
+        quit(0)
+    }
+    close(b)
+    __memset(mem + 500, 0, 16)
+    __poke16(mem + 500, 2)
+    __poke32(mem + 504, 0x0100007F)
+    alloc l := __syscall(41, 2, 1, 0, 0, 0, 0)
+    __syscall(49, l, mem + 500, 16, 0, 0, 0)
+    __syscall(50, l, 5, 0, 0, 0, 0)
+    __poke32(mem + 520, 16)
+    __syscall(51, l, mem + 500, mem + 520, 0, 0, 0)
+    alloc one := __syscall(41, 2, 1, 0, 0, 0, 0)
+    i("connect", __syscall(42, one, mem + 500, 16, 0, 0, 0))
+    alloc two := __syscall(43, l, 0, 0, 0, 0, 0)
+    i("give it away", send_fd(a, "take", two))
+    close(two)
+    __memset(buf, 0, 100)
+    alloc r := read(one, buf, 100)
+    say("fd ")
+    show("the other one answers", buf, r)
+    i("and is done", read(one, buf, 100))
+    wait_for(c, 0)
+    close(one)
+    close(l)
+    return close(a)
+}
+
+# === Sockets in Sockets =====================================================
+
+# Wait until nobody has the end of the pipe any more.
+proc gone(name) {
+    close(__syscall(41, 1, 1, 0, 0, 0, 0))
+    alloc r := poll(rd, 1, 2000)
+    return i(name, r)
+}
+
+proc test_nested() {
+    # A socket that waits in itself, with the end of a pipe.
+    pipe(0)
+    pair()
+    ctl_fds(b, wr)
+    i("into itself", send(a, "x"))
+    close(wr)
+    unpair()
+    gone("it goes")
+    close(rd)
+    # Two of them, each in the other.
+    pipe(0)
+    pair()
+    ctl_fds(a, wr)
+    send(a, "x")
+    ctl_fds(b, wr)
+    send(b, "x")
+    close(wr)
+    unpair()
+    gone("so do two")
+    close(rd)
+    # One that waits to be accepted by one that waits in it.
+    pipe(0)
+    __memset(mem + 500, 0, 120)
+    __poke16(mem + 500, 1)
+    __poke32(mem + 503, 0x74736574)
+    alloc l := __syscall(41, 1, 1, 0, 0, 0, 0)
+    i("a name", __syscall(49, l, mem + 500, 7, 0, 0, 0))
+    __syscall(50, l, 5, 0, 0, 0, 0)
+    alloc c := __syscall(41, 1, 1, 0, 0, 0, 0)
+    i("connect", __syscall(42, c, mem + 500, 7, 0, 0, 0))
+    ctl_fds(l, wr)
+    i("send the listener", send(c, "x"))
+    close(wr)
+    close(l)
+    writers("it can still be accepted")
+    alloc d := __syscall(42, __syscall(41, 1, 1, 0, 0, 0, 0), mem + 500, 7, 0, 0, 0)
+    i("and connected to", d)
+    close(c)
+    gone("then not")
+    close(rd)
+    # A chain, of which only the end is open.
+    pipe(0)
+    alloc last := wr
+    alloc k := 0
+    loop k < 200 {
+        pair()
+        send_fd(a, "x", last)
+        close(a)
+        close(last)
+        last := b
+        k := k + 1
+    }
+    writers("200 in each other")
+    close(last)
+    gone("all go")
+    return close(rd)
+}
+
+# As many as one user can have on the way.
+proc test_many() {
+    alloc c := new_child()
+    if c == 0 {
+        __syscall(105, 1000, 0, 0, 0, 0, 0)
+        pair()
+        alloc r := 1
+        alloc k := 0
+        loop k < 5000 and r == 1 {
+            r := send_fd(a, "x", 1)
+            k := k + 1
+        }
+        i("too many on the way", r)
+        i("bytes still go", send(a, "x"))
+        i("some went", k > 50)
+        close(a)
+        close(b)
+        pair()
+        i("then again", send_fd(a, "x", 1))
+        quit(0)
+    }
+    return wait_for(c, 0)
+}
+
+proc main(start) {
+    raw_start()
+    msg := mem + 0x7000
+    ctl := mem + 0x8000
+    buf := mem + 0x10000
+    test_pass()
+    test_reach()
+    test_room()
+    test_wrong()
+    test_who()
+    test_programs()
+    test_nested()
+    test_many()
+    say("fd done")
+    say_end()
+    return quit(0)
+}

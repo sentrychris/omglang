@@ -1,0 +1,581 @@
+# tools/os/kernel/rights.omg
+#
+# What goes through a local socket besides bytes: open files that a program hands to
+# another one (SCM_RIGHTS), and who has sent something (SCM_CREDENTIALS).
+#
+# It hangs on the pipe (pipe.omg) as a list of notes, the oldest first. A note belongs
+# to a stretch of the bytes. Its files go to whoever reads the first of these, and that
+# call reads no further than to the end of the stretch, as on Linux.
+#
+# An open file in a note counts as open, so it stays when the sender closes it. That
+# makes one thing possible that needs care: a socket that is open only because it waits
+# in a socket that nobody has open either. flying_collect finds those.
+#
+# The notes change with interrupts off. Closing files can take time, so that comes after.
+
+alloc NT_NEXT          := 0
+alloc NT_FROM          := 8               # the bytes it is for, counted as PIPE_HEAD does
+alloc NT_TO            := 16
+alloc NT_KNOWN         := 24              # 1: it says who sent them
+alloc NT_PID           := 32
+alloc NT_OWNER         := 40              # user and group
+alloc NT_FILES         := 48              # a bundle, or 0
+alloc NT_SIZE          := 56
+
+# A bundle of open files.
+alloc FB_NEXT          := 0               # when they wait to be closed
+alloc FB_COUNT         := 8
+alloc FB_USER          := 16              # who has sent them
+alloc FB_LOCALS        := 24              # how many are local sockets
+alloc FB_LIST          := 32
+alloc FB_MAX           := 253             # as on Linux
+
+# What a call that sends has to say, in the program's buffer.
+alloc TAG_NOTE         := 0               # the note with its files, until that is in the list
+alloc TAG_OPEN         := 8               # 1: what is put in next belongs to the last note
+alloc TAG_KNOWN        := 16
+alloc TAG_PID          := 24
+alloc TAG_OWNER        := 32
+alloc TAG_SIZE         := 40
+
+# And what one that receives has found.
+alloc GOT_FILES        := 0               # a bundle, or 0
+alloc GOT_STOP         := 8               # 1: it reads no more
+alloc GOT_WANTS        := 16              # 1: it asks who sent it
+alloc GOT_SEEN         := 24              # 1: it has read something, which is from:
+alloc GOT_PID          := 32
+alloc GOT_OWNER        := 40
+alloc GOT_SIZE         := 48
+
+alloc NOBODY           := 0xFFFEFFFE      # user and group when nobody said who it was
+
+alloc FLYING_MAX       := 1024            # open files that a user can have on the way
+
+alloc ETOOMANYREFS     := 109
+
+alloc flying_locals    := 0               # local sockets that are in notes
+
+# === Bundles ================================================================
+
+# With a copy of the note's files, for one who only looks. Returns 0 without memory.
+proc files_copy(b) {
+    alloc n := __peek64(b + FB_COUNT)
+    alloc c := kmalloc(FB_LIST + n * 8)
+    if c != 0 {
+        __memcpy(c, b, FB_LIST + n * 8)
+        alloc i := 0
+        loop i < n {
+            file_hold(__peek64(c + FB_LIST + i * 8))
+            i += 1
+        }
+    }
+    return c
+}
+
+alloc files_dead       := 0               # bundles to be closed
+alloc files_busy       := 0               # 1: a task is at it
+
+# Close them. A socket among them can have others in it, and those again, so there is a
+# list and nothing calls itself.
+proc files_drop(b) {
+    alloc flags := hal_irq_save()
+    if b != 0 {
+        __poke64(b + FB_NEXT, files_dead)
+        files_dead := b
+    }
+    if files_busy != 0 {
+        return hal_irq_restore(flags)
+    }
+    files_busy := 1
+    loop files_dead != 0 {
+        b := files_dead
+        files_dead := __peek64(b + FB_NEXT)
+        hal_irq_restore(flags)
+        alloc i := 0
+        loop i < __peek64(b + FB_COUNT) {
+            file_put(__peek64(b + FB_LIST + i * 8))
+            i += 1
+        }
+        kfree(b)
+        flags := hal_irq_save()
+    }
+    files_busy := 0
+    return hal_irq_restore(flags)
+}
+
+# === Notes ==================================================================
+
+# With interrupts off: the caller that `tag` is about has just put `n` bytes into the
+# pipe, the first of them number `from`.
+proc note_put(pipe, from, n, tag) {
+    alloc q := __peek64(tag + TAG_NOTE)
+    alloc known := __peek64(tag + TAG_KNOWN)
+    if q == 0 and known == 0 and __peek64(tag + TAG_OPEN) == 0 {
+        return 0
+    }
+    alloc last := pipe + PIPE_NOTES - NT_NEXT
+    loop __peek64(last + NT_NEXT) != 0 {
+        last := __peek64(last + NT_NEXT)
+    }
+    if q == 0 {
+        if last != pipe + PIPE_NOTES - NT_NEXT {
+            if __peek64(last + NT_TO) == from and (__peek64(tag + TAG_OPEN) != 0 or note_is_by(last, tag)) {
+                return __poke64(last + NT_TO, from + n)
+            }
+        }
+        if known != 0 { q := kcalloc(NT_SIZE) }
+        if q == 0 {
+            return 0
+        }
+    }
+    __poke64(q + NT_FROM, from)
+    __poke64(q + NT_TO, from + n)
+    __poke64(q + NT_KNOWN, known)
+    __poke64(q + NT_PID, __peek64(tag + TAG_PID))
+    __poke64(q + NT_OWNER, __peek64(tag + TAG_OWNER))
+    __poke64(last + NT_NEXT, q)
+    if __peek64(q + NT_FILES) != 0 { flying_locals += __peek64(__peek64(q + NT_FILES) + FB_LOCALS) }
+    __poke64(tag + TAG_NOTE, 0)
+    return __poke64(tag + TAG_OPEN, 1)
+}
+
+# Whether a note without files says the same as `tag`.
+proc note_is_by(q, tag) {
+    if __peek64(q + NT_FILES) != 0 or __peek64(q + NT_KNOWN) == 0 or __peek64(tag + TAG_KNOWN) == 0 {
+        return 0
+    }
+    return __peek64(q + NT_PID) == __peek64(tag + TAG_PID) and __peek64(q + NT_OWNER) == __peek64(tag + TAG_OWNER)
+}
+
+# Take the files off a note. Returns the bundle or 0.
+proc note_strip(q) {
+    alloc b := __peek64(q + NT_FILES)
+    if b != 0 {
+        __poke64(q + NT_FILES, 0)
+        flying_locals -= __peek64(b + FB_LOCALS)
+    }
+    return b
+}
+
+# With interrupts off: how many of `n` bytes, which are there from number `from` on, a
+# call can have in one go.
+proc note_limit(pipe, from, n, got) {
+    alloc at := from
+    alloc to := from + n
+    alloc q := __peek64(pipe + PIPE_NOTES)
+    loop at < to {
+        # Next is a stretch with a note, or the one before it, without.
+        loop q != 0 and note_ends(q) <= at {
+            q := __peek64(q + NT_NEXT)
+        }
+        alloc end := to
+        alloc pid := 0
+        alloc owner := NOBODY
+        alloc stop := 0
+        if q != 0 {
+            if __peek64(q + NT_FROM) > at {
+                end := min2(to, __peek64(q + NT_FROM))
+            } else {
+                end := min2(to, __peek64(q + NT_TO))
+                stop := __peek64(q + NT_FILES) != 0
+                if __peek64(q + NT_KNOWN) != 0 {
+                    pid := __peek64(q + NT_PID)
+                    owner := __peek64(q + NT_OWNER)
+                }
+            }
+        }
+        if __peek64(got + GOT_WANTS) != 0 {
+            if __peek64(got + GOT_SEEN) == 0 {
+                __poke64(got + GOT_SEEN, 1)
+                __poke64(got + GOT_PID, pid)
+                __poke64(got + GOT_OWNER, owner)
+            } elif __peek64(got + GOT_PID) != pid or __peek64(got + GOT_OWNER) != owner {
+                __poke64(got + GOT_STOP, 1)         # not from the same one
+                return at - from
+            }
+        }
+        at := end
+        if stop {
+            break
+        }
+    }
+    return at - from
+}
+
+proc note_ends(q) {
+    return __peek64(q + NT_TO)
+}
+
+# With interrupts off: the call has these bytes now, and gets the files that belong to
+# them. If it only looks (`peek`), others will get them too.
+proc note_take(pipe, from, n, got, peek) {
+    alloc q := __peek64(pipe + PIPE_NOTES)
+    loop q != 0 {
+        if __peek64(q + NT_FROM) < from + n and note_ends(q) > from and __peek64(q + NT_FILES) != 0 {
+            if peek {
+                __poke64(got + GOT_FILES, files_copy(__peek64(q + NT_FILES)))
+            } else {
+                __poke64(got + GOT_FILES, note_strip(q))
+            }
+            __poke64(got + GOT_STOP, 1)
+            break
+        }
+        q := __peek64(q + NT_NEXT)
+    }
+    if peek {
+        return 0
+    }
+    q := __peek64(pipe + PIPE_NOTES)
+    loop q != 0 and note_ends(q) <= from + n {
+        __poke64(pipe + PIPE_NOTES, __peek64(q + NT_NEXT))
+        kfree(q)
+        q := __peek64(pipe + PIPE_NOTES)
+    }
+    return 0
+}
+
+# Nobody will read from this pipe any more.
+proc notes_drop(pipe) {
+    alloc flags := hal_irq_save()
+    alloc q := __peek64(pipe + PIPE_NOTES)
+    __poke64(pipe + PIPE_NOTES, 0)
+    loop q != 0 {
+        alloc next := __peek64(q + NT_NEXT)
+        alloc b := note_strip(q)
+        if b != 0 {
+            __poke64(b + FB_NEXT, files_dead)
+            files_dead := b
+        }
+        kfree(q)
+        q := next
+    }
+    hal_irq_restore(flags)
+    if files_dead != 0 { files_drop(0) }
+    return 0
+}
+
+# === Files on the Way =======================================================
+#
+# These go through all of them, with interrupts off.
+
+alloc FLY_COUNT        := 0               # how many there are of user `arg`
+alloc FLY_FOUND        := 1               # count for each local socket how often it is there
+alloc FLY_REACH        := 2               # local sockets that are there can be reached
+alloc FLY_ROOT         := 3               # volume `arg` is gone, see proc_to_root
+alloc FLY_SCREEN       := 4               # whoever gets the screen this way does not have it
+
+proc flying_do(d, b, what, arg) {
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if what == FLY_COUNT {
+        return __peek64(b + FB_USER) == arg
+    }
+    if what == FLY_ROOT {
+        if kind == FD_DIR and file >> NODE_SHIFT == arg { __poke64(d + FD_FILE, fs_hold(FS_ROOT)) }
+        return 0
+    }
+    if what == FLY_SCREEN {
+        if kind == FD_SCREEN and (__peek64(d + FD_FLAGS) & O_ACCMODE) != O_RDONLY {
+            screen_close(d)
+            __poke64(d + FD_KIND, FD_NONE)
+        }
+        return 0
+    }
+    if kind != FD_LOCAL {
+        return 0
+    }
+    if what == FLY_FOUND {
+        __poke64(file + LS_FOUND, __peek64(file + LS_FOUND) + 1)
+        __poke64(file + LS_OF, d)
+        return 1
+    }
+    if __peek64(file + LS_REACHED) != 0 {
+        return 0
+    }
+    __poke64(file + LS_REACHED, 1)
+    return 1
+}
+
+# In what waits to be read from the socket s. Returns the sum of what flying_do said.
+proc flying_in(s, what, arg) {
+    alloc sum := 0
+    if __peek64(s + LS_STATE) != LS_CONNECTED {
+        return 0
+    }
+    alloc q := __peek64(__peek64(s + LS_RX) + PIPE_NOTES)
+    loop q != 0 {
+        alloc b := __peek64(q + NT_FILES)
+        if b != 0 {
+            alloc i := 0
+            loop i < __peek64(b + FB_COUNT) {
+                sum += flying_do(__peek64(b + FB_LIST + i * 8), b, what, arg)
+                i += 1
+            }
+        }
+        q := __peek64(q + NT_NEXT)
+    }
+    return sum
+}
+
+proc flying_all(what, arg) {
+    alloc sum := 0
+    alloc flags := hal_irq_save()
+    alloc s := local_list
+    loop s != 0 {
+        sum += flying_in(s, what, arg)
+        s := __peek64(s + LS_ALL)
+    }
+    hal_irq_restore(flags)
+    return sum
+}
+
+# Whether this user has so many on the way that no more are taken.
+proc flying_too_many(user) {
+    if user == 0 or flying_all(FLY_COUNT, user) <= FLYING_MAX {
+        return 0
+    }
+    flying_collect()
+    return flying_all(FLY_COUNT, user) > FLYING_MAX
+}
+
+# Close the local sockets that only other such sockets have open: nobody can get at
+# them. A socket that is open somewhere, by a descriptor or a call that is under way, has
+# more references than there are in notes. From those the others are reached that wait in
+# them, or wait to be accepted.
+proc flying_collect() {
+    if flying_locals == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc s := local_list
+    loop s != 0 {
+        __poke64(s + LS_FOUND, 0)
+        __poke64(s + LS_REACHED, 0)
+        s := __peek64(s + LS_ALL)
+    }
+    flying_all(FLY_FOUND, 0)
+    s := local_list
+    loop s != 0 {
+        if __peek64(s + LS_FOUND) == 0 {
+            if (__peek64(s + LS_PASS) & LP_WAITS) == 0 { __poke64(s + LS_REACHED, 1) }
+        } elif __peek64(__peek64(s + LS_OF) + FD_REFS) > __peek64(s + LS_FOUND) {
+            __poke64(s + LS_REACHED, 1)
+        }
+        s := __peek64(s + LS_ALL)
+    }
+    # LS_REACHED is 2 when it has been looked into.
+    alloc more := 1
+    loop more != 0 {
+        more := 0
+        s := local_list
+        loop s != 0 {
+            if __peek64(s + LS_REACHED) == 1 {
+                __poke64(s + LS_REACHED, 2)
+                more += flying_in(s, FLY_REACH, 0)
+                alloc c := __peek64(s + LS_QUEUE)
+                loop c != 0 {
+                    __poke64(c + LS_REACHED, 1)
+                    more += 1
+                    c := __peek64(c + LS_NEXT)
+                }
+            }
+            s := __peek64(s + LS_ALL)
+        }
+    }
+    s := local_list
+    loop s != 0 {
+        if __peek64(s + LS_REACHED) == 0 and __peek64(s + LS_STATE) == LS_CONNECTED {
+            alloc q := __peek64(__peek64(s + LS_RX) + PIPE_NOTES)
+            loop q != 0 {
+                alloc b := note_strip(q)
+                if b != 0 {
+                    __poke64(b + FB_NEXT, files_dead)
+                    files_dead := b
+                }
+                q := __peek64(q + NT_NEXT)
+            }
+        }
+        s := __peek64(s + LS_ALL)
+    }
+    hal_irq_restore(flags)
+    if files_dead != 0 { files_drop(0) }
+    return 0
+}
+
+# === For the Program ========================================================
+
+alloc SCM_RIGHTS       := 1
+alloc SCM_CREDENTIALS  := 2
+
+# Read the control messages of a call that sends into `tag`, and see whether the other
+# side is to know who it is. Returns 0 or an error; tag_end is due in both cases.
+proc tag_get(p, s, tag, uctl, ctl_len) {
+    __memset(tag, 0, TAG_SIZE)
+    alloc one := __peek64(p + P_BUF) + CTL_ONE
+    alloc at := 0
+    loop at + 16 <= ctl_len {
+        if copy_from_user(__peek64(p + P_AS), one, uctl + at, 16) == 0 {
+            return 0 - EFAULT
+        }
+        alloc len := __peek64(one) - 16
+        if len < 0 or len > ctl_len - at - 16 {
+            return 0 - EINVAL
+        }
+        if __peek32(one + 8) == SOL_SOCKET {
+            alloc type := __peek32(one + 12)
+            alloc r := 0 - EINVAL
+            if type == SCM_RIGHTS { r := tag_files(p, tag, uctl + at + 16, len // 4, ctl_len // 4) }
+            if type == SCM_CREDENTIALS and len == 12 { r := tag_sender(p, tag, uctl + at + 16) }
+            if r < 0 {
+                return r
+            }
+        }
+        at += (len + 23) & (-8)
+    }
+    if __peek64(tag + TAG_KNOWN) == 0 and local_tells(s) {
+        __poke64(tag + TAG_KNOWN, 1)
+        __poke64(tag + TAG_PID, __peek64(p + P_PID))
+        __poke64(tag + TAG_OWNER, owner_pack(__peek64(p + P_UID), __peek64(p + P_GID)))
+    }
+    if __peek64(tag + TAG_NOTE) != 0 and flying_too_many(__peek64(p + P_UID)) {
+        return 0 - ETOOMANYREFS
+    }
+    return 0
+}
+
+# The `n` descriptors at `ufds`. There can be more in the messages that follow, in all at
+# most `most`.
+proc tag_files(p, tag, ufds, n, most) {
+    if n == 0 {
+        return 0
+    }
+    alloc q := __peek64(tag + TAG_NOTE)
+    if q == 0 {
+        q := kcalloc(NT_SIZE)
+        if q == 0 {
+            return 0 - ENOMEM
+        }
+        __poke64(tag + TAG_NOTE, q)
+        __poke64(q + NT_FILES, kcalloc(FB_LIST + min2(most, FB_MAX) * 8))
+        if __peek64(q + NT_FILES) == 0 {
+            return 0 - ENOMEM
+        }
+        __poke64(__peek64(q + NT_FILES) + FB_USER, __peek64(p + P_UID))
+    }
+    alloc b := __peek64(q + NT_FILES)
+    alloc count := __peek64(b + FB_COUNT)
+    if count + n > FB_MAX {
+        return 0 - EINVAL
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc i := 0
+    loop i < n {
+        if copy_from_user(__peek64(p + P_AS), buf, ufds + i * 4, 4) == 0 {
+            return 0 - EFAULT
+        }
+        alloc d := fd_ptr(p, __peek32(buf))
+        if d == 0 {
+            return 0 - EBADF
+        }
+        file_hold(d)
+        __poke64(b + FB_LIST + (count + i) * 8, d)
+        __poke64(b + FB_COUNT, count + i + 1)
+        if __peek64(d + FD_KIND) == FD_LOCAL { __poke64(b + FB_LOCALS, __peek64(b + FB_LOCALS) + 1) }
+        i += 1
+    }
+    return 0
+}
+
+# A struct ucred: who the program says it is. Only root can say something else than what
+# is true.
+proc tag_sender(p, tag, ucred) {
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, ucred, 12) == 0 {
+        return 0 - EFAULT
+    }
+    alloc pid := to_int(__peek32(buf))
+    alloc uid := __peek32(buf + 4)
+    alloc gid := __peek32(buf + 8)
+    if user_is_root(p) == 0 {
+        if pid != __peek64(p + P_PID) {
+            return 0 - EPERM
+        }
+        if uid != __peek64(p + P_UID) and uid != __peek64(p + P_EUID) and uid != __peek64(p + P_SUID) {
+            return 0 - EPERM
+        }
+        if gid != __peek64(p + P_GID) and gid != __peek64(p + P_EGID) and gid != __peek64(p + P_SGID) {
+            return 0 - EPERM
+        }
+    }
+    if pid_exists(pid) == 0 {
+        return 0 - ESRCH
+    }
+    if uid > 0xFFFF or gid > 0xFFFF {
+        return 0 - EINVAL
+    }
+    __poke64(tag + TAG_KNOWN, 1)
+    __poke64(tag + TAG_PID, pid)
+    __poke64(tag + TAG_OWNER, owner_pack(uid, gid))
+    return 0
+}
+
+# The call is over. Files that did not go anywhere are closed.
+proc tag_end(tag) {
+    alloc q := __peek64(tag + TAG_NOTE)
+    if q == 0 {
+        return 0
+    }
+    __poke64(tag + TAG_NOTE, 0)
+    alloc b := __peek64(q + NT_FILES)
+    kfree(q)
+    if b != 0 { files_drop(b) }
+    return 0
+}
+
+# The control messages for whoever has received something: who sent it, and descriptors
+# for the files that came with it. As on Linux those that do not fit are lost, and
+# MSG_CTRUNC says so.
+proc got_give(p, got, umsg, msg_flags) {
+    alloc one := __peek64(p + P_BUF) + CTL_ONE
+    alloc r := controls_begin(p, umsg)
+    if r == 0 and __peek64(got + GOT_WANTS) != 0 {
+        __poke32(one + 16, __peek64(got + GOT_PID))
+        __poke32(one + 20, owner_uid(__peek64(got + GOT_OWNER)))
+        __poke32(one + 24, owner_gid(__peek64(got + GOT_OWNER)))
+        r := control_give(p, SOL_SOCKET, SCM_CREDENTIALS, 12)
+    }
+    if r == 0 and __peek64(got + GOT_FILES) != 0 {
+        got_files(p, __peek64(got + GOT_FILES), (msg_flags & MSG_CMSG_CLOEXEC) != 0)
+    }
+    if r == 0 { r := controls_end(p, umsg, msg_flags & MSG_CMSG_CLOEXEC) }
+    return r
+}
+
+proc got_files(p, b, close_on_exec) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc one := buf + SOCK_DATA
+    alloc n := __peek64(b + FB_COUNT)
+    alloc room := (__peek64(buf + CTL_LEFT) - 16) // 4
+    alloc i := 0
+    loop i < min2(n, room) {
+        alloc fd := fd_unused(p, 0)
+        if fd < 0 {
+            break
+        }
+        fd_set(p, fd, __peek64(b + FB_LIST + i * 8), close_on_exec)
+        __poke32(one + 16 + i * 4, fd)
+        i += 1
+    }
+    if i < n { __poke64(buf + CTL_LOST, 1) }
+    if i > 0 {
+        if control_put(p, one, SOL_SOCKET, SCM_RIGHTS, i * 4) < 0 {
+            # The program will never know them.
+            __poke64(buf + CTL_LOST, 1)
+            loop i > 0 {
+                i -= 1
+                fd_drop(p, __peek32(one + 16 + i * 4))
+            }
+        }
+    }
+    return 0
+}
