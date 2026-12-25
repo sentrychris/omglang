@@ -13,7 +13,7 @@ mouse button on the background.
 
 | Page | |
 | ---- | - |
-| Look (`look`) | Light or dark, the size of everything from 100 % to 300 %, a colour or a picture for the background |
+| Look (`look`) | Light or dark, the size of everything from 100 % to 300 % or what suits the screen, a colour or a picture for the background |
 | Keyboard (`keys`) | What is printed on the keys ([39 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. Only on OMG OS |
