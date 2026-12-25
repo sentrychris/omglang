@@ -49,6 +49,7 @@ BESIDE=(
     login
     desktop
     desktop-shell
+    speech
     drag
     init
     monitor
