@@ -131,6 +131,16 @@ assert_eq "AOT: output before the overflow is kept" "200" "$out"
 assert_eq "AOT: runaway recursion is a RuntimeError" \
     "RuntimeError: maximum recursion depth exceeded" \
     "$(tail -n 1 "$CONF_DIR/deep.err")"
+assert_contains "and it is in the proc's first statement" "line 3, in depth" \
+    "$(tail -n 2 "$CONF_DIR/deep.err" | head -n 1)"
+if command -v cc >/dev/null 2>&1; then
+    # Of a call at the end of a proc the C compiler makes a loop.
+    sed -e 's/return 1 + depth(n - 1)/return depth(n - 1) + depth(n - 2)/' -e '/depth(200)/d' "$CONF_DIR/deep.omg" > "$CONF_DIR/deep_c.omg"
+    "$OMG_NATIVE" --build --target c "$CONF_DIR/deep_c.omg" "$CONF_DIR/deep_c" >/dev/null 2>&1
+    "$CONF_DIR/deep_c" >/dev/null 2>"$CONF_DIR/deep.err"
+    assert_contains "the same through C" "line 3, in depth
+RuntimeError: maximum" "$(tail -n 2 "$CONF_DIR/deep.err")"
+fi
 
 # ...and catchable, after which the program carries on with a usable
 # stack.
