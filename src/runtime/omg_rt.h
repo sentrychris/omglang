@@ -87,21 +87,23 @@
 
 typedef enum {
     OMG_INT,
-    OMG_STR,
     OMG_BOOL,
     OMG_FLOAT,
+    /* Not an OMG value: the state of a variable slot that nothing has
+     * been stored into yet. LOAD and STORE check for it and raise
+     * UndefinedIdentError, the way the VMs do when a name is missing
+     * from the environment. It never reaches the operand stack. */
+    OMG_UNSET,
     OMG_NONE,
+    /* From here on a value points to an object on the heap that begins
+     * with its reference count. */
+    OMG_STR,
     OMG_CLOSURE,
     OMG_LIST,
     OMG_DICT,
     /* A byte list: a list that holds only whole numbers from 0 to 255,
      * one byte each. Reads like a list everywhere. */
-    OMG_BYTES,
-    /* Not an OMG value: the state of a variable slot that nothing has
-     * been stored into yet. LOAD and STORE check for it and raise
-     * UndefinedIdentError, the way the VMs do when a name is missing
-     * from the environment. It never reaches the operand stack. */
-    OMG_UNSET
+    OMG_BYTES
 } omg_tag;
 
 /* Forward-declared so Value can hold pointers. */
@@ -121,6 +123,7 @@ typedef struct {
         struct OmgList *l;
         struct OmgDict *d;
         struct OmgBytes *y;
+        int *rc;        /* the count, first in every object */
         double f;
     } v;
 } Value;
@@ -128,10 +131,13 @@ typedef struct {
 /* Length-tracked, NUL-safe string. `data` is always NUL-terminated at
  * `data[len] == '\0'` so OS APIs can read `data` as a C string, while
  * OMG semantics always use `len`. `chars` caches the UTF-8 codepoint
- * count (OMG_STR_CHARS_UNSET until first needed). */
+ * count (OMG_STR_CHARS_UNSET until first needed). The text follows the
+ * struct, or is a buffer of its own that goes with it (omg_str_take). */
 #define OMG_STR_CHARS_UNSET ((size_t)-1)
+#define OMG_RC_STATIC (-1)      /* a literal: not counted, never freed */
 
 typedef struct OmgStr {
+    int rc;
     size_t len;
     size_t chars;
     const char *data;
@@ -198,6 +204,7 @@ static OmgStr *omg_str_alloc_raw(size_t len, size_t chars, char **out_buf) {
     if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
     char *buf = (char *)(s + 1);
     buf[len] = '\0';
+    s->rc = 1;
     s->len = len;
     s->chars = chars;
     s->data = buf;
@@ -221,11 +228,12 @@ static Value omg_str_n_chars(const char *data, size_t len, size_t chars) {
     return omg_str_from_obj(s);
 }
 
-/* Wrap an already-allocated NUL-terminated buffer (`data[len] == '\0'`)
- * without copying its contents. */
+/* Wrap a NUL-terminated buffer from malloc (`data[len] == '\0'`) without
+ * copying its contents. The string frees it. */
 static Value omg_str_take(const char *data, size_t len) {
     OmgStr *s = (OmgStr *)malloc(sizeof(OmgStr));
     if (!s) { fprintf(stderr, "out of memory\n"); exit(1); }
+    s->rc = 1;
     s->len = len;
     s->chars = OMG_STR_CHARS_UNSET;
     s->data = data;
@@ -239,7 +247,7 @@ static Value omg_str(const char *s) {
 
 /* Zero-allocation wrapper for generated C string literals (NUL-safe). */
 #define omg_str_lit(lit, n) __extension__({ \
-    static OmgStr _omg_lit = { (size_t)(n), OMG_STR_CHARS_UNSET, (lit) }; \
+    static OmgStr _omg_lit = { OMG_RC_STATIC, (size_t)(n), OMG_STR_CHARS_UNSET, (lit) }; \
     omg_str_from_obj(&_omg_lit); \
 })
 
@@ -332,6 +340,8 @@ static int omg_bytes_len(struct OmgBytes *b);
  * later, alongside the rest of the string utilities. */
 static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t *out_len);
 static const char *omg_value_to_cstr(Value v, char *buf, size_t bufsize);
+static void omg_bytes_done(Value v, const char *text);
+static inline void omg_dec(Value v);
 
 /* === Source map + call-frame stack ========================================
  * For Python-style tracebacks. The transpiler emits a `omg_src_files`
@@ -501,8 +511,7 @@ static OmgBlock *omg_block_take(void) {
     return NULL;
 }
 
-/* Build "<prefix>: <msg>" as an OmgStr on the heap. Leaked — exception
- * messages are rare enough that this isn't worth tracking. */
+/* Build "<prefix>: <msg>" as an OmgStr on the heap. */
 static OmgStr *omg_format_error_n(const char *prefix, const char *msg, size_t lm) {
     size_t lp = strlen(prefix);
     char *buf;
@@ -519,8 +528,7 @@ static OmgStr *omg_format_error_n(const char *prefix, const char *msg, size_t lm
  * formatted message to stderr and exit with status 1 (mirroring the OMG
  * VM's main-loop failure path). All recoverable errors in this runtime
  * go through here, so they're catchable from OMG. */
-OMG_NORETURN static void omg_panic_n(const char *prefix, const char *msg, size_t lm) {
-    OmgStr *full = omg_format_error_n(prefix, msg, lm);
+OMG_NORETURN static void omg_throw(OmgStr *full) {
     if (omg_block_top > 0) {
         omg_pending_error = omg_str_from_obj(full);
         OmgBlock *b = omg_block_stack[--omg_block_top];
@@ -543,6 +551,10 @@ OMG_NORETURN static void omg_panic_n(const char *prefix, const char *msg, size_t
         fputc('\n', stderr);
     }
     exit(1);
+}
+
+OMG_NORETURN static void omg_panic_n(const char *prefix, const char *msg, size_t lm) {
+    omg_throw(omg_format_error_n(prefix, msg, lm));
 }
 
 OMG_NORETURN static void omg_panic(const char *prefix, const char *msg) {
@@ -636,13 +648,16 @@ static const char *omg_kind_prefix(int kind) {
     }
 }
 
-/* RAISE handler: stringify the popped value and panic with the
+/* RAISE handler: stringify the popped value, drop it, and panic with the
  * caller-supplied error-kind prefix. Doesn't return. */
 OMG_NORETURN static void omg_raise(int kind, Value msg) {
     char buf[64];
     size_t mlen = 0;
     const char *m = omg_value_to_bytes(msg, buf, sizeof(buf), &mlen);
-    omg_panic_n(omg_kind_prefix(kind), m, mlen);
+    OmgStr *full = omg_format_error_n(omg_kind_prefix(kind), m, mlen);
+    omg_bytes_done(msg, m);
+    omg_dec(msg);
+    omg_throw(full);
 }
 
 /* Cold line-annotated panic helpers used by unboxed fast paths so hot code
@@ -663,12 +678,10 @@ OMG_NORETURN static void omg_panic_shift_ln(int ln, int64_t b) {
 }
 
 /* === Reference counting ===================================================
- * Lists, dicts, and closures live on the heap and are managed by a simple
- * non-cycle-collecting refcount. Strings are *not* refcounted in this
- * phase — heap-allocated strings (concat / slice / chr / etc. results)
- * leak; literal strings live in static C storage and don't need
- * collection at all. Strings are a smaller leaker than lists/dicts and
- * can be folded in later.
+ * Strings, lists, byte lists, dicts, and closures live on the heap and
+ * are managed by a simple non-cycle-collecting refcount. Literal strings
+ * live in static C storage and have the count OMG_RC_STATIC, which
+ * nothing changes.
  *
  * Codegen contract:
  *
@@ -691,18 +704,16 @@ OMG_NORETURN static void omg_panic_shift_ln(int ln, int64_t b) {
  *     `dec`s all locals/params/captured before returning.
  */
 
-/* Slow refcount paths live after OmgList/OmgDict/OmgBytes/OmgClosure are
- * defined. Because omg_tag puts INT=0, STR=1, BOOL=2, FLOAT=3, NONE=4 first,
- * every non-heap primitive skips the call with one predicted branch. */
-OMG_NOINLINE static void omg_inc_slow(Value v);
-OMG_NOINLINE static void omg_dec_slow(Value v);
+/* omg_tag puts INT, BOOL, FLOAT and NONE first, so a value that is not
+ * counted costs one predicted branch. */
+OMG_NOINLINE static void omg_free_object(Value v);
 
 static inline void omg_inc(Value v) {
-    if (__builtin_expect(v.tag > OMG_NONE, 0)) omg_inc_slow(v);
+    if (v.tag > OMG_NONE && *v.v.rc > 0) ++*v.v.rc;
 }
 
 static inline void omg_dec(Value v) {
-    if (__builtin_expect(v.tag > OMG_NONE, 0)) omg_dec_slow(v);
+    if (v.tag > OMG_NONE && *v.v.rc > 0 && --*v.v.rc == 0) omg_free_object(v);
 }
 
 static inline void omg_assign(Value *slot, Value v) {
@@ -1437,9 +1448,7 @@ static inline Value omg_and(Value a, Value b) { return omg_bool(omg_truthy(a) &&
 static inline Value omg_or (Value a, Value b) { return omg_bool(omg_truthy(a) || omg_truthy(b)); }
 
 /* === Strings ==============================================================
- * Phase 4: real string concat / index / slice. Heap-allocated strings
- * are leaked deliberately — phase 5+ will introduce refcounting along
- * with proper list/dict GC. UTF-8-aware where it matters: indexing and
+ * Concat, index, slice. UTF-8-aware where it matters: indexing and
  * slicing operate on Unicode code points (matching the OMG VM), not raw
  * bytes; ASCII strings work as you'd expect.
  */
@@ -1481,6 +1490,11 @@ static const char *omg_value_to_bytes(Value v, char *buf, size_t bufsize, size_t
     return "";
 }
 
+/* The text omg_value_to_bytes gave for v is not needed any more. */
+static void omg_bytes_done(Value v, const char *text) {
+    if (v.tag == OMG_LIST || v.tag == OMG_DICT || v.tag == OMG_BYTES) free((char *)text);
+}
+
 static const char *omg_value_to_cstr(Value v, char *buf, size_t bufsize) {
     size_t len = 0;
     return omg_value_to_bytes(v, buf, bufsize, &len);
@@ -1495,6 +1509,8 @@ static Value omg_str_concat(Value a, Value b) {
     OmgStr *r = omg_str_alloc_raw(la + lb, OMG_STR_CHARS_UNSET, &buf);
     if (la > 0) memcpy(buf, as, la);
     if (lb > 0) memcpy(buf + la, bs, lb);
+    omg_bytes_done(a, as);
+    omg_bytes_done(b, bs);
     return omg_str_from_obj(r);
 }
 
@@ -2104,19 +2120,6 @@ static int omg_dict_len(OmgDict *d) { return d ? d->len : 0; }
  * Fast inline wrappers (`omg_inc`, `omg_dec`, `omg_assign`) live near the
  * top and skip calling these for non-heap primitives (INT/STR/BOOL/NONE).
  */
-OMG_NOINLINE static void omg_inc_slow(Value v) {
-    switch (v.tag) {
-        case OMG_LIST:    v.v.l->rc++; break;
-        case OMG_DICT:    v.v.d->rc++; break;
-        case OMG_CLOSURE: v.v.c->rc++; break;
-        case OMG_BYTES:   v.v.y->rc++; break;
-        default: break;
-    }
-}
-
-/* Decrement rc for refcounted heap values; on zero, recursively
- * release nested references and free the storage. No-op for
- * unrefcounted tags (float/unset). */
 /* Objects whose last reference went while others were being freed deep
  * down. Freeing a list frees what it holds, and so on: a linked list of a
  * million dicts would take a million calls inside each other. After a
@@ -2135,8 +2138,19 @@ static void omg_free_later(Value v) {
     omg_dying[omg_dying_len++] = v;
 }
 
-/* Free a list, dict or closure and drop what it holds. */
-static void omg_free_object(Value v) {
+/* Free an object without references, and drop what it holds. */
+OMG_NOINLINE static void omg_free_object(Value v) {
+    if (v.tag == OMG_STR) {
+        OmgStr *t = v.v.s;
+        if (t->data != (const char *)(t + 1)) free((char *)t->data);
+        free(t);
+        return;
+    }
+    if (v.tag == OMG_BYTES) {
+        free(v.v.y->data);
+        free(v.v.y);
+        return;
+    }
     if (omg_free_depth >= OMG_FREE_DEPTH) { omg_free_later(v); return; }
     omg_free_depth++;
     if (v.tag == OMG_LIST) {
@@ -2164,23 +2178,6 @@ static void omg_free_object(Value v) {
      * one level, so that what they free does not come here too. */
     while (omg_free_depth == 1 && omg_dying_len > 0) omg_free_object(omg_dying[--omg_dying_len]);
     omg_free_depth--;
-}
-
-OMG_NOINLINE static void omg_dec_slow(Value v) {
-    switch (v.tag) {
-        case OMG_LIST:    if (--v.v.l->rc == 0) omg_free_object(v); break;
-        case OMG_DICT:    if (--v.v.d->rc == 0) omg_free_object(v); break;
-        case OMG_CLOSURE: if (--v.v.c->rc == 0) omg_free_object(v); break;
-        case OMG_BYTES: {
-            OmgBytes *b = v.v.y;
-            if (--b->rc == 0) {
-                free(b->data);
-                free(b);
-            }
-            break;
-        }
-        default: break;
-    }
 }
 
 static inline int omg_dict_entry_is(const OmgDictEntry *e, const char *key, size_t klen, uint32_t h) {
@@ -2285,6 +2282,7 @@ static void omg_dict_set_val(OmgDict *d, Value key, Value v) {
     size_t klen = 0;
     const char *k = omg_value_to_bytes(key, buf, sizeof(buf), &klen);
     omg_dict_set_n(d, k, klen, v);
+    omg_bytes_done(key, k);
 }
 
 /* === Classes ===
@@ -2449,6 +2447,7 @@ static Value omg_has_key(Value v, Value k) {
     const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
     uint32_t h = omg_str_hash_n(ks, klen);
     r.v.b = (omg_dict_find_nh(v.v.d, ks, klen, h) >= 0 || omg_method_of(v.v.d, ks, klen, h)) ? 1 : 0;
+    omg_bytes_done(k, ks);
     return r;
 }
 
@@ -2577,9 +2576,7 @@ static Value omg_builtin_dict_delete(Value d, Value k) {
     size_t klen = 0;
     const char *ks = omg_value_to_bytes(k, kbuf, sizeof(kbuf), &klen);
     int idx = omg_dict_find_n(dict, ks, klen);
-    if (k.tag == OMG_LIST || k.tag == OMG_BYTES || k.tag == OMG_DICT) {
-        free((void *)ks);
-    }
+    omg_bytes_done(k, ks);
     if (idx < 0) {
         return omg_bool(0);
     }
@@ -2918,7 +2915,7 @@ static inline void omg_lset_int_safe(OmgList *l, int64_t idx, int64_t val, int l
     if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
         Value old = l->items[idx];
         l->items[idx] = omg_int(val);
-        if (__builtin_expect(old.tag > OMG_NONE, 0)) omg_dec_slow(old);
+        omg_dec(old);
         return;
     }
     omg_lset_int_safe_slow(l, idx, val, ln);
@@ -2967,7 +2964,7 @@ static inline void omg_lset_f64_safe(OmgList *l, int64_t idx, double val, int ln
     if (__builtin_expect((uint64_t)idx < (uint64_t)l->len, 1)) {
         Value old = l->items[idx];
         l->items[idx] = omg_float(val);
-        if (__builtin_expect(old.tag > OMG_NONE, 0)) omg_dec_slow(old);
+        omg_dec(old);
         return;
     }
     omg_lset_f64_safe_slow(l, idx, val, ln);
@@ -3022,7 +3019,9 @@ OMG_NOINLINE static Value omg_index_slow(Value base, Value idx) {
         char buf[64];
         size_t klen = 0;
         const char *k = omg_value_to_bytes(idx, buf, sizeof(buf), &klen);
-        return omg_dict_get_n(base.v.d, k, klen);
+        Value found = omg_dict_get_n(base.v.d, k, klen);
+        omg_bytes_done(idx, k);
+        return found;
     }
     {
         /* Same wording as the Rust VM ("<value> is not indexable"). */
@@ -3423,17 +3422,12 @@ static Value omg_builtin_bits_to_float(Value v) {
 
 /* === panic / raise builtins ============================================== */
 
-static Value omg_builtin_panic(Value v) {
-    if (v.tag != OMG_STR) omg_panic("TypeError", "panic() expects a string (type mismatch)");
-    omg_panic_n("RuntimeError", v.v.s->data, v.v.s->len);
-    return omg_none(); /* unreachable */
-}
-
 static Value omg_builtin_raise(Value v) {
-    if (v.tag != OMG_STR) omg_panic("TypeError", "raise() expects a string (type mismatch)");
-    omg_panic_n("RuntimeError", v.v.s->data, v.v.s->len);
+    omg_inc(v);
+    omg_raise(0, v);
     return omg_none(); /* unreachable */
 }
+#define omg_builtin_panic omg_builtin_raise
 
 /* Print msg to stderr verbatim (no kind prefix) and exit 1. Used by
  * vm.omg to surface an already-formatted error string at top level
@@ -6936,7 +6930,7 @@ static Value omg_call_builtin(Value name, Value args) {
     if (argc == 5) {
         if (strcmp(n, "bytes_copy") == 0) return omg_builtin_bytes_copy(a[0], a[1], a[2], a[3], a[4]);
     }
-    omg_panicf("TypeError", "unknown builtin: %s", n);
+    omg_panicf("TypeError", "there is no builtin %s that takes %d argument(s)", n, argc);
     return omg_none(); /* unreachable */
 }
 
