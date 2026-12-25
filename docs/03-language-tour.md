@@ -262,6 +262,40 @@ Running out is not a crash anywhere: it raises
 `RuntimeError: maximum recursion depth exceeded`, which `try` /
 `except` can catch.
 
+### Types, where you want them
+
+You can write down what a parameter, a result or a variable is:
+
+```omg
+proc average(numbers: [Float]): Float? {
+    if length(numbers) == 0 { return none }
+    alloc sum: Float := 0.0
+    for n in numbers { sum += n }
+    return sum / length(numbers)
+}
+```
+
+`Int?` is "an Int or `none`", `Int | Float` is one or the other, `[Int]`
+is a list of Ints, `{Int}` a dict whose values are Ints, and the name of a
+class means an object of that class or of one that extends it. `Any` says
+nothing.
+
+Types are never needed, but what is written holds. This raises a
+TypeError that names the parameter, at the call and not three calls later:
+
+```omg
+average("1, 2, 3")      # TypeError: numbers of average() must be [Float], not String
+```
+
+Nothing is converted on the way (`average([1])` takes the Int as it is,
+because only the list itself is tested while a program runs, not every
+item in it). [`omg --check`](07-debugging.md#static-checking) reads the
+program without running it and finds the lines that cannot be right,
+items included. It also knows what operators and builtins take, so it
+finds `length(5)` in a program that has no types at all.
+
+The [decision record](adr/0013-optional-types.md) says why it is this way.
+
 ## Classes & inheritance
 
 OMG has first-class single-inheritance classes with implicit `self`,

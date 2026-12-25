@@ -84,7 +84,9 @@ Also memory-only. The parser is the second part of `compiler.omg`.
 Running `omg --check foo.omg` stops after parsing and runs the static
 checker (`check_file` in `compiler.omg`) across the entry file and every
 imported module, reporting undefined names and static-module export or
-argument-count mismatches without executing the program.
+argument-count mismatches without executing the program. When every name
+is right, `src/types.omg` reads the same trees and reports lines that
+cannot be right because of the kinds of their values.
 
 ## Stage 3 — Bytecode (`.omgb`)
 

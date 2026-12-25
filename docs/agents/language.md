@@ -382,6 +382,50 @@ emit s.pop()      # 2
 emit s.size()     # 1
 ```
 
+## Types that are written
+
+A type may be written behind a parameter, a parameter list (for the
+result) and a variable. None is needed anywhere, and a program without
+types means what it always meant.
+
+```omg
+proc find(xs: [Int], wanted: Int): Int? {
+    for i, x in xs {
+        if x == wanted { return i }
+    }
+    return none
+}
+alloc total: Int := 0
+alloc double := proc(x: Int): Int { return x * 2 }
+class Dog { proc speak(times: Int): String { return "woof" + times } }
+```
+
+| Type | Values |
+| ---- | ------ |
+| `None` `Bool` `Int` `Float` `String` `List` `Dict` `Proc` | of that kind; a byte list is a `List` |
+| `Dog`, `zoo.Dog` | an object of the class, or of one that extends it |
+| `[Int]`, `{Int}` | a list of Ints; a dict whose values are Ints |
+| `Int?` | an Int or `none` |
+| `Int \| Float` | one or the other |
+| `Any` | everything, the same as no type |
+
+- **What is written holds.** A value of another kind raises a TypeError
+  when it is given to the parameter, stored into the variable or
+  returned, and so does falling off the end of a proc whose result cannot
+  be `none`. A parameter or variable keeps its type for as long as it is
+  there, in nested procs too.
+- Nothing is converted: an Int is no `Float`, and a Bool is no `Int`.
+- Only the outside is tested while the program runs. `[Int]` tests that
+  it is a list; that its items are Ints is only looked at by `--check`.
+- `omg --check` finds lines that cannot be right without running them,
+  also where no types are written (`length(5)`, `"-" * 20`). It says
+  nothing when it does not know.
+- The fields of a class cannot have a type, names in
+  `alloc [a, b] := ...`, `for` and `except` neither. Raw mode has no
+  types.
+- `return f(x)` stays a tail call only when the result of `f` is known to
+  fit the type of the result.
+
 ## Classes and OOP
 
 OMG has first-class single-inheritance classes lowered directly to

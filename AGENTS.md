@@ -125,6 +125,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/compiler.omg` | Lexer, parser, code generator, `.omgb` writer. One file, no imports, no `try`, no closures, by design |
 | `src/vm.omg` | The bytecode interpreter behind `omg --vm`, the REPL and every system without x86-64 code |
 | `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
+| `src/types.omg` | Finds wrong kinds of values for `omg --check`, from types that are written and from what is stored where |
 | `src/profile.omg` | Watches a program for `omg --profile` and writes the report |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
 | `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis), `dwarf.omg` (debug information) |

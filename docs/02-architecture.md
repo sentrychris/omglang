@@ -38,7 +38,7 @@ program that went down the first path: `omg --build src/omg.omg`.
 | Phase                    | What's running                |
 | ------------------------ | ----------------------------- |
 | Editing source           | A `.omg` text file            |
-| Check: `omg --check`     | `compiler.omg` (inside `omg`) statically checking undefined names and static-module exports/arities without running |
+| Check: `omg --check`     | `compiler.omg` (inside `omg`) statically checking undefined names and static-module exports/arities without running, then `types.omg` the kinds of values |
 | `.omg` → `.omgb`         | `compiler.omg` (inside `omg`, as machine code), lowering modern syntax to existing opcodes and static top-level import calls directly to `CALL`/`TCALL`, with a linear-time bytecode writer (~11× faster than the earlier quadratic one) |
 | Run: `omg foo.omg`       | `native-x64.omg` (inside `omg`) turning the bytecode into machine code in memory, then your program in the same process ([how](compilation-pipeline.md#starting-over-in-the-same-process)) |
 | Run: `omg --vm foo.omg`, the REPL | `vm.omg` (inside `omg`, as machine code) interpreting the bytecode |
