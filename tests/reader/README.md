@@ -24,6 +24,7 @@ with a number for each text, and makes no sound.
 | `signs` | looking for an emoji by its name, and going over it in a text |
 | `edit` | a text in the [editor](../../tools/apps/edit/README.md) |
 | `print` | the same text on paper, with a printer that is [made up](../print/printer.omg) |
+| `network` | [folders of other computers](../../tools/folders/README.md): a password, a new key; behind it is a program that [only pretends](../folders/window_test.omg) |
 | `files` | the [file manager](../../tools/apps/files/README.md): several rows, a new folder, a search |
 | `long` | reading on in a page of 14,000 lines |
 | `trouble` | a program that does not answer, a full disk and [what is on it](../../tools/apps/space/README.md), a battery |
