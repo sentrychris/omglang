@@ -117,6 +117,10 @@ top of `core.omg`:
   supports in-place `append`, `list_pop`, and `list_truncate`.
 - **Dict**: count, length, capacity, entries (key, hash, value), an
   index of 32-bit slots for hashing, and how many entries are in use.
+  Keys are texts. One that is a whole number of up to 18 characters has
+  the number itself for a hash (`rt_number_hash`), which no other text
+  has, so `d[42]` and `has_key(d, 42)` find their entry without making a
+  text; only a new key needs one. All other texts have FNV-1a.
   Small dicts are scanned and have no index. Entries keep insertion
   order. `dict_delete` (`rt_dict_delete`) closes the gap in a small
   dict; in an indexed one it leaves a hole, an entry whose key is 0, so
@@ -426,7 +430,7 @@ and `list_truncate` operations.
 typedef struct {
     char *key;          /* owned; NULL marks a hole */
     size_t klen;
-    uint32_t hash;
+    uint64_t hash;      /* the number, or FNV-1a of the key */
     Value val;
 } OmgDictEntry;
 
@@ -445,7 +449,8 @@ typedef struct OmgDict {
 
 The same design as the x86-64 runtime's: entries in insertion order, an
 open-addressing hash index once there are more than eight, and holes for
-deleted keys that `omg_dict_refit` closes in bulk. Keys are NUL-safe
+deleted keys that `omg_dict_refit` closes in bulk, and whole numbers are
+looked up without a text of them (`omg_dict_find_val`). Keys are NUL-safe
 copies; values are owning slots. `omg_builtin_dict_delete` calls
 `omg_dec` on the removed value; frozen dicts raise `FrozenWriteError`.
 
