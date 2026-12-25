@@ -94,6 +94,12 @@
 #include <netdb.h>
 #include <signal.h>
 #include <sys/resource.h> /* getrlimit / setrlimit for the stack guard */
+#ifdef __APPLE__
+#include <sys/param.h>
+#include <sys/mount.h>    /* statfs */
+#else
+#include <sys/statvfs.h>
+#endif
 #include <dlfcn.h>        /* dlopen / dlsym / dlclose for FFI */
 #endif
 
@@ -4799,6 +4805,60 @@ static Value omg_builtin_file_info(Value path) {
     return omg_builtin_file_info2(path, omg_bool(0));
 }
 
+/* disk_space(path): how large the disk is that a path is on, how much of
+ * it is in use, and how much this user can still write, in bytes. */
+static Value omg_builtin_disk_space(Value path) {
+    if (path.tag != OMG_STR) omg_panic("TypeError", "disk_space() expects a path string");
+    const char *full = omg_resolve_path(path.v.s->data);
+    int64_t total, used, left;
+#ifdef _WIN32
+    wchar_t *w = omg_os_wide(full);
+    ULARGE_INTEGER mine, all, all_left;
+    int ok = w != NULL;
+    if (ok) {
+        DWORD a = GetFileAttributesW(w);
+        ok = a != INVALID_FILE_ATTRIBUTES;
+        if (ok && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+            /* Only a directory can be asked: take the one the file is in. */
+            wchar_t *end = w;
+            for (wchar_t *p = w; *p; p++) if (*p == L'\\' || *p == L'/') end = p + 1;
+            *end = 0;
+        }
+        ok = ok && GetDiskFreeSpaceExW(w, &mine, &all, &all_left);
+    }
+    DWORD e = GetLastError();
+    free(w);
+    if (!ok) omg_panicf("ValueError", "cannot tell the space at '%s': os error %lu", full, (unsigned long)e);
+    total = (int64_t)all.QuadPart;
+    used = (int64_t)(all.QuadPart - all_left.QuadPart);
+    left = (int64_t)mine.QuadPart;
+#else
+#ifdef __APPLE__
+    /* Its statvfs counts blocks with 32 bits. */
+    struct statfs at;
+    int failed = statfs(full, &at);
+    int64_t unit = (int64_t)at.f_bsize;
+#else
+    struct statvfs at;
+    int failed = statvfs(full, &at);
+    int64_t unit = (int64_t)(at.f_frsize ? at.f_frsize : at.f_bsize);
+#endif
+    if (failed) {
+        omg_panicf("ValueError", "cannot tell the space at '%s': %s (os error %d)", full, strerror(errno), errno);
+    }
+    total = (int64_t)at.f_blocks * unit;
+    used = (int64_t)(at.f_blocks - at.f_bfree) * unit;
+    left = (int64_t)at.f_bavail * unit;
+#endif
+    Value out;
+    out.tag = OMG_DICT;
+    out.v.d = omg_dict_alloc();
+    omg_dict_set(out.v.d, "total", omg_int(total));
+    omg_dict_set(out.v.d, "used", omg_int(used));
+    omg_dict_set(out.v.d, "free", omg_int(left));
+    return out;
+}
+
 /* umask(): the permissions that a new file does not get, and
  * umask(mask), which sets them and returns the ones before. Windows has
  * no such thing: always 0. */
@@ -6676,6 +6736,40 @@ static Value omg_builtin_process_stop(Value h, Value force) {
     return omg_none();
 }
 
+/* process_kill(pid, force): what process_stop does, to any process, by
+ * its number; -g stands for every process of the group g. Returns
+ * whether there was one. */
+static Value omg_builtin_process_kill(Value pid, Value force) {
+    if (pid.tag != OMG_INT) omg_panic("TypeError", "process_kill() expects (pid: int, force: bool)");
+    int64_t n = pid.v.i;
+    int hard = omg_truthy(force);
+    /* To the system 0 is the caller's own group, and -1 everybody. */
+    if (n == 0 || n == -1) omg_panic("ValueError", "process_kill: 0 and -1 are no processes");
+#ifdef _WIN32
+    if (n < 0) omg_panic("ValueError", "process_kill: Windows has no process groups that can be ended");
+    if (n > 0xFFFFFFFFLL) return omg_bool(0);
+    HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)n);
+    DWORD e = p ? 0 : GetLastError();
+    if (e == ERROR_INVALID_PARAMETER) return omg_bool(0);
+    int there = 1;
+    if (p) {
+        /* One that has ended is still there while somebody holds a handle. */
+        if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) there = 0;
+        else if (!TerminateProcess(p, hard ? 137 : 143)) e = GetLastError();
+        CloseHandle(p);
+    }
+    if (e) omg_panicf("ValueError", "process_kill: os error %lu", (unsigned long)e);
+    return omg_bool(there);
+#else
+    if (n > INT32_MAX || n < -INT32_MAX) return omg_bool(0);
+    if (kill((pid_t)n, hard ? SIGKILL : SIGTERM) != 0) {
+        if (errno == ESRCH) return omg_bool(0);
+        omg_panicf("ValueError", "process_kill: %s (os error %d)", strerror(errno), errno);
+    }
+    return omg_bool(1);
+#endif
+}
+
 /* === Native C FFI ========================================================= */
 
 typedef enum {
@@ -8009,6 +8103,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "file_size") == 0)       return omg_builtin_file_size(a[0]);
         if (strcmp(n, "file_mtime") == 0)      return omg_builtin_file_mtime(a[0]);
         if (strcmp(n, "file_info") == 0)       return omg_builtin_file_info(a[0]);
+        if (strcmp(n, "disk_space") == 0)      return omg_builtin_disk_space(a[0]);
         if (strcmp(n, "umask") == 0)           return omg_builtin_umask1(a[0]);
         if (strcmp(n, "file_remove") == 0)     return omg_builtin_file_remove(a[0]);
         if (strcmp(n, "env_get") == 0)         return omg_builtin_env_get(a[0]);
@@ -8062,6 +8157,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "process_start") == 0) return omg_builtin_process_start(a[0], a[1]);
         if (strcmp(n, "process_wait") == 0)  return omg_builtin_process_wait(a[0], a[1]);
         if (strcmp(n, "process_stop") == 0)  return omg_builtin_process_stop(a[0], a[1]);
+        if (strcmp(n, "process_kill") == 0)  return omg_builtin_process_kill(a[0], a[1]);
         if (strcmp(n, "tcp_read") == 0)    return omg_builtin_tcp_read(a[0], a[1]);
         if (strcmp(n, "tcp_write") == 0)   return omg_builtin_tcp_write(a[0], a[1]);
         if (strcmp(n, "tcp_nonblocking") == 0) return omg_builtin_tcp_nonblocking(a[0], a[1]);
