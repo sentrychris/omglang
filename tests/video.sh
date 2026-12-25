@@ -368,50 +368,12 @@ window_checks() {
         "$("$TMPDIR_TEST/play" tests/video/sound.mp4 --mute 2>&1)"
 }
 
-if [ "$target" = "windows-x64" ]; then
-    window_checks
-elif [ "$target" = "linux-x64" ]; then
+if [ "$target" = "linux-x64" ]; then
     assert_eq "without DISPLAY, window_open says what is missing" \
         "ValueError: window_open: DISPLAY is not set, so there is no X server to show a window on" \
         "$(env -u DISPLAY "$OMG_NATIVE" "$TMPDIR_TEST/window-none.omg" 2>&1)"
-    # A window needs a display. Xvfb is an X server that draws into
-    # memory; with it the checks run anywhere, and without it they are
-    # skipped (the display of whoever runs the tests is left alone).
-    if command -v Xvfb >/dev/null 2>&1; then
-        xvfb_pid=""
-        for n in 91 92 93 94 95 96 97 98; do
-            [ -e "/tmp/.X11-unix/X$n" ] && continue
-            Xvfb ":$n" -screen 0 640x480x24 -nolisten tcp >/dev/null 2>&1 &
-            xvfb_pid=$!
-            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-                [ -e "/tmp/.X11-unix/X$n" ] && break
-                sleep 0.1
-            done
-            if [ -e "/tmp/.X11-unix/X$n" ] && kill -0 "$xvfb_pid" 2>/dev/null; then
-                break
-            fi
-            kill "$xvfb_pid" 2>/dev/null
-            xvfb_pid=""
-        done
-        if [ -n "$xvfb_pid" ]; then
-            saved_display="${DISPLAY-}"
-            saved_xauthority="${XAUTHORITY-}"
-            export DISPLAY=":$n"
-            unset XAUTHORITY
-            window_checks
-            kill "$xvfb_pid" 2>/dev/null
-            wait "$xvfb_pid" 2>/dev/null
-            if [ -n "$saved_display" ]; then export DISPLAY="$saved_display"; else unset DISPLAY; fi
-            [ -n "$saved_xauthority" ] && export XAUTHORITY="$saved_xauthority"
-        else
-            echo "  (window checks skipped: Xvfb did not start)"
-        fi
-    else
-        echo "  (window checks skipped: they need Xvfb, an X server without a screen)"
-    fi
-else
-    echo "  (window checks skipped: this omg builds through C, which has no window)"
 fi
+with_display window_checks
 
 # A program built through C, or run as JavaScript, has the four names
 # and an error that says where a window can be had.

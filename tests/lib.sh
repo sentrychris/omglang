@@ -169,6 +169,55 @@ assert_combined() {
     assert_eq "$name" "$expected" "$actual"
 }
 
+# `with_display <function>`: run a function whose programs open windows.
+# On Linux they need a display. Xvfb is an X server that draws into
+# memory; with it the checks run anywhere, and without it they are
+# skipped (the display of whoever runs the tests is left alone).
+with_display() {
+    case "$(omg_default_target)" in
+        windows-x64)
+            "$1"
+            return
+            ;;
+        linux-x64) ;;
+        *)
+            echo "  (window checks skipped: this omg builds through C, which has no window)"
+            return
+            ;;
+    esac
+    if ! command -v Xvfb >/dev/null 2>&1; then
+        echo "  (window checks skipped: they need Xvfb, an X server without a screen)"
+        return
+    fi
+    local pid="" n
+    for n in 91 92 93 94 95 96 97 98; do
+        [ -e "/tmp/.X11-unix/X$n" ] && continue
+        Xvfb ":$n" -screen 0 640x480x24 -nolisten tcp >/dev/null 2>&1 &
+        pid=$!
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            [ -e "/tmp/.X11-unix/X$n" ] && break
+            sleep 0.1
+        done
+        if [ -e "/tmp/.X11-unix/X$n" ] && kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        kill "$pid" 2>/dev/null
+        pid=""
+    done
+    if [ -z "$pid" ]; then
+        echo "  (window checks skipped: Xvfb did not start)"
+        return
+    fi
+    local saved_display="${DISPLAY-}" saved_xauthority="${XAUTHORITY-}"
+    export DISPLAY=":$n"
+    unset XAUTHORITY
+    "$1"
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    if [ -n "$saved_display" ]; then export DISPLAY="$saved_display"; else unset DISPLAY; fi
+    if [ -n "$saved_xauthority" ]; then export XAUTHORITY="$saved_xauthority"; fi
+}
+
 # `assert_program_path <name> <expected> <actual>`: the path a built
 # program reports for itself (args[0]). Elsewhere that is exactly the
 # path it was started with. Windows hands a program its path in its own
