@@ -1,0 +1,220 @@
+# tools/os/kernel/privileges.omg
+#
+# What a program may do beyond its user, and what it says about itself (raw-mode
+# x86-64): capabilities as programs from Linux ask for them, and prctl.
+#
+# Here root may do everything, and nobody else has anything of root's. There is no
+# setuid bit either (see docs/engineering). So capabilities can be read, and they say
+# just that. A program that wants to give up some of them and stay root is told that it
+# may not: if it got no error it would believe that it is confined.
+
+alloc CAPS_LAST        := 40
+alloc CAPS_ALL         := (1 << (CAPS_LAST + 1)) - 1
+alloc CAPS_V1          := 0x19980330      # in the header: which form the rest has
+alloc CAPS_V2          := 0x20071026
+alloc CAPS_V3          := 0x20080522
+
+# Those that count now, or with `could` those that it can take up again.
+proc caps_of(p, could) {
+    if __peek64(p + P_EUID) == 0 {
+        return CAPS_ALL
+    }
+    return could != 0 and (__peek64(p + P_UID) == 0 or __peek64(p + P_SUID) == 0) ? CAPS_ALL : 0
+}
+
+# Read the header into P_BUF. Returns how many bytes of data there are, or an error.
+proc caps_header(p, uhead, udata) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    if copy_from_user(space, buf, uhead, 8) == 0 {
+        return 0 - EFAULT
+    }
+    alloc version := __peek32(buf)
+    if version == CAPS_V1 {
+        return 12
+    }
+    if version == CAPS_V2 or version == CAPS_V3 {
+        return 24
+    }
+    __poke32(buf, CAPS_V3)
+    if copy_to_user(space, uhead, buf, 4) == 0 {
+        return 0 - EFAULT
+    }
+    return udata == 0 ? 0 : 0 - EINVAL          # that is how to ask which form there is
+}
+
+# Three sets, first the lower halves of all and then the upper ones: what counts, what
+# can be taken up, and what other programs would inherit, which is nothing.
+proc sys_capget(p, uhead, udata) {
+    alloc size := caps_header(p, uhead, udata)
+    if size <= 0 {
+        return size
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc pid := to_int(__peek32(buf + 4))
+    if pid < 0 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc q := pid == 0 ? p : thread_find(pid)
+    alloc now := 0
+    alloc could := 0
+    if q != 0 {
+        now := caps_of(q, 0)
+        could := caps_of(q, 1)
+    }
+    hal_irq_restore(flags)
+    if q == 0 {
+        return 0 - ESRCH
+    }
+    if udata == 0 {
+        return 0
+    }
+    __memset(buf, 0, 24)
+    __poke32(buf, now & 0xFFFFFFFF)
+    __poke32(buf + 4, could & 0xFFFFFFFF)
+    __poke32(buf + 12, __lsr(now, 32))
+    __poke32(buf + 16, __lsr(could, 32))
+    return copy_to_user(__peek64(p + P_AS), udata, buf, size) == 0 ? 0 - EFAULT : 0
+}
+
+proc sys_capset(p, uhead, udata) {
+    alloc size := caps_header(p, uhead, udata)
+    if size <= 0 {
+        return size
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc pid := to_int(__peek32(buf + 4))
+    if pid != 0 and pid != __peek64(p + P_PID) {
+        return 0 - EPERM
+    }
+    __memset(buf, 0, 24)
+    if copy_from_user(__peek64(p + P_AS), buf, udata, size) == 0 {
+        return 0 - EFAULT
+    }
+    alloc now := __peek32(buf) | (__peek32(buf + 12) << 32)
+    alloc could := __peek32(buf + 4) | (__peek32(buf + 16) << 32)
+    alloc others := __peek32(buf + 8) | (__peek32(buf + 20) << 32)
+    if size == 12 and (now | could) == 0xFFFFFFFF { return 0 }
+    return now == caps_of(p, 0) and could == caps_of(p, 1) and others == 0 ? 0 : 0 - EPERM
+}
+
+# === What a Program Says About Itself =======================================
+
+# P_SAYS, of each thread:
+alloc SAYS_NO_MORE     := 1               # it and what it starts get no more rights
+alloc SAYS_HIDDEN      := 2               # of the first one: others may not look into it
+
+alloc SLACK_USUAL      := 50000           # ns
+
+# It has another user or group now. What others could learn from it is from before.
+proc user_changed(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    __poke64(lead + P_SAYS, __peek64(lead + P_SAYS) | SAYS_HIDDEN)
+    return __poke64(lead + P_WHEN_ALONE, 0)
+}
+
+# May p look into the memory and the open files of q?
+proc user_may_look(p, q) {
+    alloc lead := __peek64(q + P_LEAD)
+    if lead == __peek64(p + P_LEAD) or __peek64(p + P_EUID) == 0 {
+        return 1
+    }
+    return (__peek64(lead + P_SAYS) & SAYS_HIDDEN) == 0 and user_may_touch(p, q) != 0
+}
+
+# The parent of this program has ended.
+proc parent_is_gone(c) {
+    alloc sig := __peek64(c + P_WHEN_ALONE)
+    if sig != 0 { signal_send(c, sig, SI_USER, 0, 0, 0, 0) }
+    return 0
+}
+
+# `a` is the first argument, `rest` the others.
+proc sys_prctl(p, what, a, b, rest) {
+    alloc name := sched_slot_ptr(sched_self()) + TASK_NAME
+    alloc buf := __peek64(p + P_BUF)
+    alloc space := __peek64(p + P_AS)
+    alloc lead := __peek64(p + P_LEAD)
+    alloc says := __peek64(p + P_SAYS)
+    alloc all := b | rest
+
+    if what == 1 {                              # PR_SET_PDEATHSIG: when the parent ends
+        if __ult(64, a) { return 0 - EINVAL }
+        __poke64(lead + P_WHEN_ALONE, a)
+        return 0
+    }
+    if what == 2 {                              # PR_GET_PDEATHSIG
+        __poke32(buf, __peek64(lead + P_WHEN_ALONE))
+        return copy_to_user(space, a, buf, 4) == 0 ? 0 - EFAULT : 0
+    }
+    if what == 3 {                              # PR_GET_DUMPABLE
+        return (__peek64(lead + P_SAYS) & SAYS_HIDDEN) == 0
+    }
+    if what == 4 {                              # PR_SET_DUMPABLE
+        if __ult(1, a) { return 0 - EINVAL }
+        __poke64(lead + P_SAYS, __peek64(lead + P_SAYS) & (-1 ^ SAYS_HIDDEN) | (a == 0 ? SAYS_HIDDEN : 0))
+        return 0
+    }
+    if what == 7 or what == 27 or what == 21 {  # PR_GET_KEEPCAPS, _SECUREBITS, _SECCOMP
+        return 0
+    }
+    if what == 8 {                              # PR_SET_KEEPCAPS
+        if __ult(1, a) { return 0 - EINVAL }
+        return a == 0 ? 0 : 0 - EPERM
+    }
+    if what == 15 {                             # PR_SET_NAME: 15 bytes of it
+        alloc n := copy_cstr_from_user(space, buf, a, 16)
+        if n < 0 and n != -2 {
+            return 0 - EFAULT
+        }
+        __poke8(buf + 15, 0)
+        cstr_copy(name, buf, 24)
+        cstr_copy(p + P_NAME, buf, 16)
+        return 0
+    }
+    if what == 16 {                             # PR_GET_NAME
+        __memset(buf, 0, 24)
+        cstr_copy(buf, name, 16)
+        return copy_to_user(space, a, buf, 16) == 0 ? 0 - EFAULT : 0
+    }
+    if what == 23 or what == 24 {               # PR_CAPBSET_READ, _DROP
+        if __ult(CAPS_LAST, a) { return 0 - EINVAL }
+        return what == 23 ? 1 : 0 - EPERM
+    }
+    if what == 29 {                             # PR_SET_TIMERSLACK: waits are exact anyway
+        __poke64(p + P_SLACK, a > 0 ? a : 0)
+        return 0
+    }
+    if what == 30 {                             # PR_GET_TIMERSLACK
+        return __peek64(p + P_SLACK) != 0 ? __peek64(p + P_SLACK) : SLACK_USUAL
+    }
+    if what == 38 {                             # PR_SET_NO_NEW_PRIVS: once and for all
+        if a != 1 or all != 0 { return 0 - EINVAL }
+        __poke64(p + P_SAYS, says | SAYS_NO_MORE)
+        return 0
+    }
+    if what == 39 {                             # PR_GET_NO_NEW_PRIVS
+        return (a | all) != 0 ? 0 - EINVAL : says & SAYS_NO_MORE
+    }
+    if what == 47 {                             # PR_CAP_AMBIENT: none, so none can be added
+        if a == 4 { return (all) == 0 ? 0 : 0 - EINVAL }
+        if a < 1 or a > 4 or rest != 0 or __ult(CAPS_LAST, b) { return 0 - EINVAL }
+        return a == 2 ? 0 - EPERM : 0
+    }
+    if what == 65 {                             # PR_SET_MDWE: once and for all
+        alloc no_code := __peek64(space + AS_NO_CODE)
+        if all != 0 or (a & (-4)) != 0 or a == MDWE_ONLY_HERE {
+            return 0 - EINVAL
+        }
+        if no_code != 0 and no_code != a {
+            return 0 - EPERM
+        }
+        __poke64(space + AS_NO_CODE, a)
+        return 0
+    }
+    if what == 66 {                             # PR_GET_MDWE
+        return (a | all) == 0 ? __peek64(space + AS_NO_CODE) : 0 - EINVAL
+    }
+    return 0 - EINVAL
+}
