@@ -975,6 +975,8 @@ proc remove_attr(node, name) {
     VERSION += 1
     if name == "class" or name == "id" or name == "style" {
         css.prepare_attrs(node)
+    } elif (node.tag == "link" or node.tag == "style" and name == "media") and is_connected(node) {
+        SHEETS := true
     }
     return true
 }
@@ -1410,8 +1412,12 @@ proc s_hidden(h, node, v) {
 }
 
 proc sub_object(h, node, key, cls) {
+    return sub_object_at(h, node, "@@" + key, key, cls)
+}
+
+# The same, kept under a name of its own.
+proc sub_object_at(h, node, hk, key, cls) {
     alloc o := H[h]
-    alloc hk := "@@" + key
     if has_key(o[2], hk) {
         return o[2][hk]
     }
@@ -1444,7 +1450,7 @@ proc g_class_list(h, node) {
 }
 
 proc n_rel_list(this, args) {
-    alloc list := sub_object(this, node_of(this, "relList"), "DOMTokenList", C_TOKENS)
+    alloc list := sub_object_at(this, node_of(this, "relList"), "@@relList", "DOMTokenList", C_TOKENS)
     define_hidden(list, "@@attr", "rel")
     return list
 }
@@ -4514,6 +4520,10 @@ proc n_remove_event_listener(this, args) {
 # first time. 0 when there is none.
 alloc ON_NAMES := {}           # "onclick" and the others
 alloc OF_WINDOW := {}          # those of <body> that are really the window's
+
+# Events that this browser never sends, so `"onplay" in el` is false; but a
+# script may send them itself, and el.onplay hears of that.
+alloc UNSENT := u.words("abort animationcancel animationend animationiteration animationstart beforeinput beforetoggle cancel canplay canplaythrough close command contextlost contextrestored copy cuechange cut drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended formdata fullscreenchange fullscreenerror gotpointercapture invalid loadeddata loadedmetadata loadstart lostpointercapture mousewheel paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange scrollend search seeked seeking selectionchange selectstart slotchange stalled suspend timeupdate transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkittransitionend visibilitychange freeze resume")
 alloc ON_ERROR := "event, source, lineno, colno, error"
 
 # Is there something in on<name>?
@@ -4533,6 +4543,9 @@ proc set_handler(id, key) {
         return X["is_obj"](v) ? v : 0
     }
     alloc own := H[h][2]
+    if not has_key(ON_NAMES, key) {
+        return key[2:] in UNSENT and has_key(own, key) and X["is_obj"](own[key]) ? own[key] : 0
+    }
     return has_key(own, "@@" + key) and X["is_obj"](own["@@" + key]) ? own["@@" + key] : 0
 }
 
@@ -6310,14 +6323,19 @@ proc abort_signal(signal, why) {
     alloc told := [signal]
     x[2] := true
     x[3] := why
-    for s in x[1] {
-        if not H[s][3][2] {
-            H[s][3][2] := true
-            H[s][3][3] := why
-            append(told, s)
+    alloc i := 0
+    loop i < length(told) {
+        alloc followers := H[told[i]][3][1]
+        H[told[i]][3][1] := []
+        for s in followers {
+            if not H[s][3][2] {
+                H[s][3][2] := true
+                H[s][3][3] := why
+                append(told, s)
+            }
         }
+        i += 1
     }
-    x[1] := []
     for s2 in told {
         alloc gone := H[s2][3][0]
         H[s2][3][0] := []
@@ -7494,9 +7512,9 @@ proc turn_of(node) {
 
 # What the page hears of before its next script has come: scripts that
 # cannot come at all, and promises broken so far.
-proc tell_early(late) {
-    alloc nodes := late[0]
-    late[0] := []
+proc tell_early() {
+    alloc nodes := LATE[0]
+    LATE[0] := []
     for node in nodes {
         run_script_node(node, false)
     }
@@ -7534,55 +7552,64 @@ proc is_in_body(node) {
 
 # Run the scripts the page came with. `stop` is a proc that says when to
 # give up (the page asked to go somewhere else).
+# When it is called again it goes on where it was.
+alloc LATE := [[], [], []]     # scripts that cannot come; those that wait for the document; async
+alloc STAGE := 0               # 1: the body has begun, 2: the document is read, 3: DOMContentLoaded
+
 proc run_scripts(stop) {
-    alloc late := [[], [], []]
-    alloc first := READY == "loading"
-    alloc begun := not first
     for node in collect(DOC, "script", [], []) {
-        if not begun and is_in_body(node) {
-            begun := body_begins()
+        if STAGE == 0 and is_in_body(node) {
+            STAGE := 1
+            body_begins()
         }
         if is_connected(node) == false or starts(node) == false {
             continue
         }
         if unfit(node) != "" {
-            append(late[0], node)
+            append(LATE[0], node)
             continue
         }
         alloc turn := turn_of(node)
         if turn > 0 {
-            append(late[turn], node)
+            append(LATE[turn], node)
             continue
         }
         if has_key(node.attrs, "src") and turn == 0 {
             # the page can go on while this comes
-            tell_early(late)
+            tell_early()
         }
         run_script_node(node, false)
         if stop() {
             return false
         }
     }
-    if not begun {
+    if STAGE == 0 {
+        STAGE := 1
         body_begins()
     }
-    tell_early(late)
-    if first {
+    tell_early()
+    if STAGE == 1 {
+        STAGE := 2
         tell_links(true)
         promise.run_microtasks()
         READY := "interactive"
         fire(DOC_NID, "readystatechange", false, false, {}, "Event")
         promise.run_microtasks()
     }
-    for node2 in [*late[1], *late[2]] {
-        run_script_node(node2, true)
-        if stop() {
-            return false
+    for turn2 in [1, 2] {
+        loop length(LATE[turn2]) > 0 {
+            alloc node2 := LATE[turn2][0]
+            LATE[turn2] := LATE[turn2][1:]
+            run_script_node(node2, true)
+            if stop() {
+                return false
+            }
         }
     }
-    if not first {
+    if STAGE == 3 {
         return true                  # the page has heard this already
     }
+    STAGE := 3
     fire(DOC_NID, "DOMContentLoaded", true, false, {}, "Event")
     promise.run_microtasks()
     return true
@@ -7657,9 +7684,10 @@ proc tell_error(v) {
 
 # Promises that were broken while nobody listened.
 proc say_errors() {
-    for p in promise.take_unhandled() {
+    for [p, file] in promise.take_unhandled() {
         alloc why := promise.state_of(p)[1]
-        if fire(0, "unhandledrejection", false, true, {promise: p, reason: why}, "PromiseRejectionEvent") {
+        alloc made := X["is_obj"](why) and H[why][0] == 3 ? X["thrown_at"](why) : false
+        if has_key(muted, file) or made != false and has_key(muted, made[0]) or fire(0, "unhandledrejection", false, true, {promise: p, reason: why}, "PromiseRejectionEvent") {
             complain("Uncaught (in promise) " + X["describe"](why))
         }
     }
@@ -8257,7 +8285,7 @@ proc setup() {
     for name in ["click", "dblclick", "mousedown", "mouseup", "mousemove", "mouseover", "mouseout",
                  "mouseenter", "mouseleave", "keydown", "keyup", "keypress", "input", "change",
                  "submit", "reset", "focus", "blur", "load", "error",
-                 "scroll", "wheel", "contextmenu", "select", "toggle", "securitypolicyviolation"] {
+                 "scroll", "wheel", "contextmenu", "auxclick", "select", "toggle", "securitypolicyviolation"] {
         ON_NAMES["on" + name] := true
         define_hidden(np, "on" + name, 0)
         define_hidden(g, "on" + name, 0)
@@ -8869,6 +8897,8 @@ proc attach(doc, address, base, host) {
     TASKS := []
     TASK_AT := 0
     READY := "loading"
+    LATE := [[], [], []]
+    STAGE := 0
     CURRENT_SCRIPT := false
     UNHEARD := false
     telling := false
