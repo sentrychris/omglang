@@ -204,9 +204,8 @@ assert_eq "a gzip file unpacks to what was packed" \
     "14740 cd6584ac61db682c9ff7e4e8a0cb9db59aa6015c9b924caef45b7f770628d936" \
     "$(br gunzip tests/browser/pages/twenty.gz)"
 
-# PNG and GIF decode exactly, so these are Pillow's pixels. JPEG
-# decoders may differ by a unit or two; those three are this decoder's
-# own, kept after they were seen to be within 2 of Pillow's.
+# These are Pillow's pixels, for JPEG too: tools/draw/jpeg.omg rounds as
+# libjpeg does.
 while read -r br_name br_want; do
     [ -z "$br_name" ] && continue
     assert_eq "picture $br_name decodes to the expected pixels" "44x30 $br_want" \
@@ -218,9 +217,9 @@ palette.png 5c4144e7dd69fc685a475a85a4ba276eb5e9da2b6da2f0de76d8fe846bdeb43f
 gray.png ca3b073eab02fb43e969c8e0b29004185082fff7dd470bfb4b791cbd4a2f87c4
 plain.gif 6773c563c0daf7af7b8eb6f74a03094d9d246aebb55c7efaccf35f0d250d64cb
 see-through.gif b509e7948256cfe3cf6b01c52b3a5eaa71d115bad4a61f9169288c4859932f71
-baseline.jpg 8427e5bcbd1278f74c13f96ab99ab7a0b79d8495cd4f4a0d91ad455fdc33e5bc
-progressive.jpg 5c4771c11fcb68a950e38c06d51d3721cb4df054ce06bcd44c2a7727b4411847
-gray.jpg d4835f941e0d9fae85208274c4d4f0fd1af6a7ebabf1e6daab2a3f65104dcf2d
+baseline.jpg dae74e8bdd0b0f5ea08fe3aca40b829385f682c14be834e0cae420b50d955b70
+progressive.jpg 01567d35410d79ca3cca0e0a6e14a90973fbb47f1711783df1965321b8a326e3
+gray.jpg 18762f2575cfba6f8658099b7814f02d60a3d9429d3ccfba175b33b37a62a11c
 EOF
 
 # === Layout and painting =====================================================
@@ -248,7 +247,7 @@ if [ "$(br fonts)" = "found" ]; then
     "$BR_W/browser" tests/browser/pages/paint.html --page-only --size 240x190 \
         --screenshot "$BR_W/paint.png" >/dev/null 2>&1
     assert_eq "a page is painted to the same pixels everywhere" \
-        "b85dbcc9f1f5c18db816c69f16b63a36bd5e4ddf2f3350f72f114469dda66b43" "$(br sum "$BR_W/paint.png")"
+        "5ce9cd6aea8076ae2001b2177f5168ecfc8cd8617c715504f7e67f76c3fb4abb" "$(br sum "$BR_W/paint.png")"
 
     # The page with text: with the fonts that come with OMG and no others.
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \

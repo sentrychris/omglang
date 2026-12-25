@@ -181,8 +181,9 @@ Things to know before changing it:
 
 Fonts, shapes and pictures for every program with a window: `canvas.omg`
 (what is drawn into), `font.omg`, `shape.omg` (curves to pixels),
-`symbols.omg` (pointers, window buttons), `image.omg` (PNG, JPEG, GIF, WebP),
-and `fonts/` with Inter and Liberation. Start with
+`symbols.omg` (pointers, window buttons), `image.omg` (PNG and GIF; JPEG
+and WebP have files of their own), and `fonts/` with Inter and
+Liberation. Start with
 [its README](../../tools/draw/README.md).
 
 - **The browser must go on painting the same pixels.** It uses

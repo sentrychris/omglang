@@ -22,7 +22,7 @@ Where the expected answers come from:
 | `authority.sh` | makes an authority with `openssl` when the suite runs, for the real connections: its lists and answers must be good on the day | |
 | `pki/*.pem` | the others: certificates only, no keys: a root (RSA 2048), an issuer under it (P-384, may sign servers only), server certificates under that (P-256), one signed by the root with RSA-PSS, one that ran out after a day, one signed by a certificate that may not sign, one with a bit flipped, one self-signed | `openssl req` and `openssl x509`, valid for a hundred years from November 2026 |
 | `pages/*.png`, `*.gif` | 44x30 pictures: colour, colour with alpha, 16 colours, grey; a plain GIF and an interlaced one with a transparent colour | Pillow; the checksums in `browser.sh` are of Pillow's own pixels (with transparent pixels black) |
-| `pages/*.jpg` | baseline 4:2:0, progressive 4:4:4, grey | Pillow; JPEG decoders may differ in the last bits, so the checksums are this decoder's, recorded when its pixels were within 2 of Pillow's |
+| `pages/*.jpg` | baseline 4:2:0, progressive 4:4:4, grey | Pillow; the checksums in `tests/browser.sh` are those of its pixels |
 | `pages/twenty.gz` | `dom.html` twenty times over, gzip -9 | Python's `gzip` |
 | `pages/dom.html`, `want/dom.txt` | awkward HTML and the tree it should become | by hand, the tree read through once |
 | `pages/boxes.html`, `want/boxes.txt` | boxes without text, and where each must be | by hand: every line of `boxes.txt` was worked out from the CSS rules before it was kept |

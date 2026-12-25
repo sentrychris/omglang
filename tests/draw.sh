@@ -23,8 +23,10 @@ dr() { OMG_FONTS=tools/draw/fonts "$@" 2>&1 | tr -d '\r'; }
 # The picture on the VM takes some seconds: beside the build.
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --picture > "$DR_W/vm.txt" &
 dr_vm=$!
-dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --webp tests/draw/webp/list.txt > "$DR_W/webp-vm.txt" &
-dr_webp_vm=$!
+for each in webp jpeg png gif; do
+    dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --pictures tests/draw/$each/list.txt
+done > "$DR_W/pictures-vm.txt" &
+dr_pictures_vm=$!
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --woff > "$DR_W/woff-vm.txt" &
 dr_woff_vm=$!
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --cff tests/draw/cff/ > "$DR_W/cff-vm.txt" &
@@ -53,8 +55,10 @@ fi
 assert_eq "a picture has the same pixels everywhere" "$DR_PICTURE" "$(printf '%s\n' "$dr_out" | head -n 1)"
 wait $dr_vm
 assert_eq "... and on the VM" "$DR_PICTURE" "$(cat "$DR_W/vm.txt")"
-wait $dr_webp_vm
-assert_eq "WebP pictures are the same on the VM" "[21, []]" "$(cat "$DR_W/webp-vm.txt")"
+DR_PICTURES="[21, []] [22, []] [17, []] [15, []]"
+wait $dr_pictures_vm
+assert_eq "WebP, JPEG, PNG and GIF pictures are the same on the VM" "$DR_PICTURES" \
+    "$(tr '\n' ' ' < "$DR_W/pictures-vm.txt" | sed 's/ $//')"
 wait $dr_woff_vm
 assert_eq "web fonts are the same on the VM" "[8, []]" "$(cat "$DR_W/woff-vm.txt")"
 wait $dr_cff_vm
@@ -64,8 +68,10 @@ assert_eq "fonts with a sliding weight are the same on the VM" "[445, []]" "$(ca
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/draw/draw_test.omg "$DR_W/draw_test.js" >/dev/null 2>&1
     assert_eq "... and as JavaScript" "$DR_PICTURE" "$(dr node "$DR_W/draw_test.js" "$DR_W" --picture)"
-    assert_eq "WebP pictures are the same as JavaScript" "[21, []]" \
-        "$(dr node "$DR_W/draw_test.js" "$DR_W" --webp tests/draw/webp/list.txt)"
+    assert_eq "WebP, JPEG, PNG and GIF pictures are the same as JavaScript" "$DR_PICTURES" \
+        "$(for each in webp jpeg png gif; do
+            dr node "$DR_W/draw_test.js" "$DR_W" --pictures tests/draw/$each/list.txt
+        done | tr '\n' ' ' | sed 's/ $//')"
     assert_eq "web fonts are the same as JavaScript" "[8, []]" \
         "$(dr node "$DR_W/draw_test.js" "$DR_W" --woff)"
     assert_eq "outlines in the CFF format are the same as JavaScript" "[60, []]" \

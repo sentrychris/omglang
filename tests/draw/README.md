@@ -11,18 +11,22 @@ Where the expected answers come from:
 | `letters.txt` | letters as pictures: font, size, Unicode number, width, height, left, top, then the cover of every pixel, 0 to 255 | [FreeType](https://freetype.org/) without hinting at sixteen times the size, every 16 x 16 pixels averaged to one. Some of the letters have curves that lie over one another |
 | `film.gif`, and the checksums of its frames in `draw_test.omg` | five frames, with each way to leave the ground to the next one | [ImageMagick](https://imagemagick.org/): `convert` made it, and `convert film.gif -coalesce rgba:` says what the frames look like (see-through pixels counted as black) |
 | `webp/`, and the checksums in `webp/list.txt` | 21 small WebP files that together reach every part of `webp.omg` that a whole file can reach | [libwebp](https://chromium.googlesource.com/webm/libwebp/) wrote those called `alpha`, `film`, `lossless`, `lossy` and `photo`, from pictures drawn for this; [`webp/make.py`](webp/make.py) wrote the `odd` ones, with settings that no usual encoder uses. libwebp says what the pixels are |
+| `jpeg/`, with the checksums in `jpeg/list.txt` | 22 small JPEG files that together reach every part of `jpeg.omg` that a whole file can reach | [`jpeg/make.py`](jpeg/make.py): how the colours are stored, what comes in which pass, codes, steps and restarts are random. [libjpeg-turbo](https://libjpeg-turbo.org/) says what the pixels are |
+| `png/`, `gif/`, with their `list.txt` | 17 PNG and 15 GIF files, of every kind that there is | [`png/make.py`](png/make.py) and [`gif/make.py`](gif/make.py), which also work out the pixels from the standards. Chromium shows the same ones |
 | `woff/` | web fonts, and the plain ones (`small.ttf`, `odd.ttf`, `three.ttc`) that they have to be when they are unpacked | [`woff/make.py`](woff/make.py) with [fontTools](https://github.com/fonttools/fonttools). `small` is a part of Inter, which comes with OMG ([license](../../tools/draw/fonts/Inter-LICENSE.txt)), `odd` is noise. Those called `usual` and `plain` are as fontTools writes them. `any` are by a writer of our own, which writes every number in one of the ways that the standard allows |
 | `cff/` | two fonts whose outlines are in the CFF format, and how many curves each glyph has, the box around it and its area | [`cff/make.py`](cff/make.py) wrote the fonts, whose letters are noise but use every command of the format. [FreeType](https://freetype.org/) says what they look like |
 | `slide/` | three fonts with a sliding weight, and what their letters, lines and kerning are at four places among their looks | [`slide/make.py`](slide/make.py) wrote the fonts, whose letters and changes are noise. [HarfBuzz](https://harfbuzz.github.io/) says what they look like |
 | the checksum in `draw.sh` | the CRC-32 of a picture with a bit of everything | the library itself, after the picture was looked at. It is the same as machine code, through C, on the VM and as JavaScript. To look at it: `draw_test FOLDER --picture` writes `FOLDER/picture.png` |
 
 After a change to `webp.omg`, compare a few thousand pictures more with
-libwebp. It takes seconds, but needs Python with Pillow:
+libwebp. It takes seconds, but needs Python with Pillow. The same goes for
+`jpeg.omg` with `jpeg/make.py`, and for `image.omg` with `png/make.py` and
+`gif/make.py`, which need nothing but Python:
 
 ```sh
 bin/omg --build tests/draw/draw_test.omg draw_test
 python3 tests/draw/webp/make.py FOLDER 1 1000      # another number, other pictures
-./draw_test FOLDER --webp FOLDER/list.txt          # how many are right, and which are not
+./draw_test FOLDER --pictures FOLDER/list.txt          # how many are right, and which are not
 ```
 
 After a change to `woff.omg`, the same script makes web fonts at random, and
