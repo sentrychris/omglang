@@ -51,6 +51,7 @@ BESIDE=(
     init
     monitor
     pictures
+    space
     calculator
     installer
     gb

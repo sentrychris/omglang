@@ -1,0 +1,381 @@
+;;;omg
+
+# tools/apps/space/pages.omg
+#
+# What the window of space.omg shows and does, apart from it so that
+# tests/space/space_test.omg can use it without a window on a screen:
+#
+#     alloc v := pages.View(win, {places: [["Your folder", "/home/ada"]], bin: a_bin, files: none})
+#     win.show(v.root)
+
+import "../../draw/canvas.omg" as canvas
+import "../../ui/ui.omg" as ui
+import "../../ui/core.omg" as core
+import "../../ui/files.omg" as sizes
+import "../../ui/lists.omg" as lists
+import "../../ui/theme.omg" as theme
+import "../files/jobs.omg" as jobs
+import "../files/sys.omg" as sys
+import "measure.omg" as measure
+
+alloc SLICE := 12                  # milliseconds of work before the window is looked after again
+alloc LOOK := 700                  # how often the rows are shown anew while it counts
+alloc LOW := 0.1                   # less than this part of the disk is little
+
+alloc size_text := sizes.size_text
+
+proc thousands(n) {
+    return n < 1000 ? f"{n}" : thousands(n // 1000) + "," + f"{1000 + n % 1000}"[1:]
+}
+proc files_text(n) { return f"{thousands(n)} {n == 1 ? "file" : "files"}" }
+
+# How full a disk is.
+class Level extends core.Widget {
+    alloc role := "meter"
+    alloc name := "Used"
+    alloc part := 0.0
+    proc wide() { return [theme.px(60), theme.px(200)] }
+    proc tall(w) { return [theme.px(10), theme.px(10)] }
+    proc value() { return f"{floor(self.part * 100)}%" }
+    proc paint() {
+        alloc c := theme.color
+        alloc h := theme.px(10)
+        alloc y := self.y + (self.h - h) // 2
+        canvas.round_rect(self.x, y, self.w, h, h // 2, 0, c.pick_idle)
+        alloc w := floor(self.w * self.part)
+        if w > 0 { canvas.round_rect(self.x, y, core.most_of(w, h), h, h // 2, 0, 1.0 - self.part < LOW ? c.danger : c.accent) }
+        return none
+    }
+    proc set_part(part) {
+        self.part := part < 0.0 ? 0.0 : (part > 1.0 ? 1.0 : part)
+        self.damage()
+        return none
+    }
+}
+
+# What is in a folder. A row is [name, room, part, files, thing]: `thing`
+# is {kind: "folder", node}, {kind: "file"} or {kind: "rest"}.
+class Rooms extends lists.Table {
+    alloc on_up := none            # proc(): to the folder that this one is in
+    alloc on_bin := none           # proc(): away with what is chosen
+    proc init(fn) {
+        alloc name := core.set(lists.column("Name", 0), {icon: proc(row) {
+            return row[4].kind == "folder" ? "folder" : (row[4].kind == "file" ? "file" : "more")
+        }})
+        alloc room := core.set(lists.column("Room", 90), {align: "end", show: size_text})
+        alloc part := core.set(lists.column("Part", 170), {show: proc(v) { return f"{floor(v * 100 + 0.5)}%" }})
+        alloc files := core.set(lists.column("Files", 120), {align: "end", show: proc(v) { return type_of(v) == 2 ? thousands(v) : v }, sorts: false})
+        super.init("What is in it", [name, room, part, files], [], fn)
+        self.sort_by := 1
+        self.sort_down := true
+    }
+    # Other rows, or the same ones with other numbers: what was chosen stays
+    # chosen, and nothing scrolls.
+    proc set_same(rows) {
+        alloc was := self.at >= 0 and self.at < length(self.rows) ? self.rows[self.at] : none
+        self.set_rows(rows)
+        self.at := -1
+        for i, row in rows {
+            if was != none and row[0] == was[0] and row[4].kind == was[4].kind { self.at := i }
+        }
+        self.from := self.at
+        return none
+    }
+    proc paint_cells(i, x, y, w, h, ink, muted) {
+        # the part as a bar behind its number
+        alloc s := self.spots()[2]
+        alloc full := s[1] - theme.px(12)
+        alloc long := floor(full * self.rows[i][2])
+        if long > 0 { canvas.fill(x + s[0] + theme.px(6), y + theme.px(4), long, h - theme.px(8), theme.color.pick) }
+        return super.paint_cells(i, x, y, w, h, ink, muted)
+    }
+    proc key(name, held) {
+        if held == 0 and (name == "backspace" or name == "left") and self.on_up != none {
+            self.on_up()
+            return true
+        }
+        if held == 0 and name == "delete" and self.on_bin != none {
+            self.on_bin()
+            return true
+        }
+        return super.key(name, held)
+    }
+}
+
+class View {
+    # o: `places`, what can be looked at, [[name, path], ...]; `bin`, see
+    # ../files/bin.omg; `files`, proc(path) that shows a file or a folder in
+    # the file manager, or none when there is no such program. A test can
+    # give `disk`, a proc in place of disk_space.
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.count := none             # measure.Count, of the place that is looked at
+        self.here := none              # the folder that is shown
+        self.bins := []                # {path, count} for each bin
+        self.job := none               # emptying them
+        self.shown_at := 0             # when the rows were last shown
+        self.waking := false
+        self.make()
+    }
+
+    proc make() {
+        self.place := ui.set(ui.Choice("Look at", [p[0] for p in self.o.places], 0, proc(at) { return self.look_at(self.o.places[at][1]) }), {width: 200})
+        self.level := Level()
+        self.disk := ui.set(ui.Label(""), {grow: 1})
+        self.up := ui.set(ui.Button("", proc() { return self.go_up() }), {icon: "up", name: "Up", tip: "To the folder that this one is in"})
+        self.where := ui.set(ui.Label(""), {kind: "strong", grow: 1})
+        self.again := ui.set(ui.Button("", proc() { return self.start_over() }), {icon: "refresh", name: "Count again", tip: "Count again"})
+        self.table := ui.set(Rooms(proc(t) { return self.tell() }), {grow: 1, empty: "There is nothing here"})
+        self.table.on_open := proc(t) { return self.open_it() }
+        self.table.on_up := proc() { return self.go_up() }
+        self.table.on_bin := proc() { return self.throw_away() }
+        self.table.menu := proc() { return self.items() }
+        self.in_files := ui.set(ui.Button("Show in Files", proc() { return self.show_in_files() }), {icon: "open"})
+        self.away := ui.set(ui.Button("Move to the bin...", proc() { return self.throw_away() }), {icon: "trash"})
+        self.empty := ui.Button("Empty the bin...", proc() { return self.empty_bin() })
+        self.says := ui.set(ui.Label(""), {kind: "small", color: "muted", grow: 1})
+        self.root := ui.set(ui.Column([
+            ui.set(ui.Box(ui.set(ui.Column([
+                ui.set(ui.Row([ui.labelled(self.place), self.level, self.disk]), {gap: 12}),
+                ui.Row([self.up, self.where, self.again]),
+                self.table,
+                ui.Row([self.in_files, self.away, ui.Space(), self.empty])
+                ]), {gap: 10})), {pad: 12, grow: 1}),
+            ui.set(ui.Box(self.says), {pad: 6, fill: "head"})
+            ]), {gap: 0})
+        return none
+    }
+
+    # --- counting ---
+
+    # Look at this place from now on.
+    proc look_at(path) {
+        self.wanted := ""
+        self.count := measure.Count(path)
+        self.here := self.count.top
+        self.table.set_at(-1)
+        self.table.roll_to(0)
+        self.look_at_bins()
+        self.show()
+        return self.wake()
+    }
+    proc start_over() {
+        # which may not have been found again since the last time
+        alloc path := self.wanted != "" ? self.wanted : measure.path_of(self.here)
+        self.look_at(self.count.path)
+        # as soon as it is known again, back to it
+        self.wanted := path
+        return none
+    }
+    alloc wanted := ""
+
+    proc look_at_bins() {
+        self.bins := [{path: each[0], count: measure.Count(each[0])} for each in self.o.bin.all() if is_dir(each[0])]
+        return none
+    }
+    # What is in the bins; the folders of a bin itself are nothing.
+    proc in_bins() {
+        alloc files := 0
+        alloc room := 0
+        for b in self.bins {
+            for kid in b.count.top.kids {
+                if kid.name == "files" {
+                    room += kid.room
+                    files += kid.files
+                }
+            }
+        }
+        return [room, files]
+    }
+
+    proc wake() {
+        if not self.waking {
+            self.waking := true
+            self.win.after(1, proc() { return self.work() })
+        }
+        return none
+    }
+    # One slice of what there is to do.
+    proc work() {
+        self.waking := false
+        alloc more := false
+        if self.job != none {
+            more := self.job.step(SLICE)
+            if not more { self.emptied() }
+        } else {
+            for b in self.bins {
+                if not more and b.count.turn(SLICE) { more := true }
+            }
+            if not more { more := self.count.turn(SLICE) }
+        }
+        alloc now := self.win.now()
+        if not more or now - self.shown_at >= LOOK { self.show() }
+        return more or self.job != none ? self.wake() : none
+    }
+    proc counting() { return not self.count.top.done }
+
+    # --- what is shown ---
+
+    proc show() {
+        self.shown_at := self.win.now()
+        if self.wanted != "" {
+            self.here := measure.find(self.count.top, self.wanted)
+            if measure.path_of(self.here) == self.wanted or not self.counting() { self.wanted := "" }
+        }
+        alloc here := self.here
+        # a folder that is still being counted has at least what is known of its parts
+        alloc all := here.room
+        if not here.done {
+            all += here.own
+            for kid in here.kids { if not kid.done { all += kid.room } }
+        }
+        alloc rows := [[kid.name, kid.room, share(kid.room, all), kid.note != "" ? kid.note : (kid.done ? kid.files : "..."), {kind: "folder", node: kid}] for kid in here.kids]
+        alloc rest := here.own
+        for each in here.large {
+            rest -= each[0]
+            append(rows, [each[1], each[0], share(each[0], all), 1, {kind: "file"}])
+        }
+        if here.loose > length(here.large) {
+            alloc n := here.loose - length(here.large)
+            append(rows, [f"{thousands(n)} smaller {n == 1 ? "file" : "files"}", rest, share(rest, all), n, {kind: "rest"}])
+        }
+        self.table.set_same(rows)
+        self.table.empty := here.note != "" ? f"This cannot be shown: {here.note}" : (here.done ? "There is nothing here" : "Counting...")
+        self.where.set_text(measure.path_of(here))
+        self.up.enable(here.up != none)
+        self.tell_disk()
+        return self.tell()
+    }
+
+    proc tell_disk() {
+        alloc d := none
+        try { d := has_key(self.o, "disk") ? self.o.disk(self.count.path) : disk_space(self.count.path) } except e { }
+        self.level.show(d != none and d.total > 0)
+        if d == none or d.total <= 0 { return self.disk.set_text("") }
+        self.level.set_part(1.0 - d.free / d.total)
+        return self.disk.set_text(f"{size_text(d.free)} free of {size_text(d.total)}")
+    }
+
+    # What is said below, and what the buttons can do.
+    proc tell() {
+        alloc c := self.count
+        alloc [room, files] := self.in_bins()
+        alloc row := self.row()
+        alloc some := row != none and row[4].kind != "rest"
+        self.in_files.show(self.o.files != none)
+        self.away.enable(some and self.job == none)
+        self.empty.set_text(room > 0 ? f"Empty the bin ({size_text(room)})..." : "Empty the bin...")
+        self.empty.enable(files > 0 and self.job == none)
+        if self.job != none { return self.says.set_text("Emptying the bin...") }
+        alloc text := f"{size_text(c.room)} in {files_text(c.files)}"
+        if self.counting() { return self.says.set_text(f"Counting... {text} so far") }
+        if c.closed > 0 { text += f". You may not look at {thousands(c.closed)} {c.closed == 1 ? "folder" : "folders"} there" }
+        return self.says.set_text(text)
+    }
+
+    # --- what the user does ---
+
+    proc row() { return self.table.at >= 0 and self.table.at < length(self.table.rows) ? self.table.rows[self.table.at] : none }
+    proc path_of(row) { return sys.join(measure.path_of(self.here), row[0]) }
+
+    proc go(node) {
+        alloc from := self.here
+        self.wanted := ""
+        self.here := node
+        self.table.set_at(-1)
+        self.table.roll_to(0)
+        self.show()
+        # coming out of a folder one stands on it
+        for i, row in self.table.rows {
+            if row[4].kind == "folder" and from.up != none and row[4].node.name == from.name and from.up.name == node.name and self.table.at < 0 { self.table.set_at(i) }
+        }
+        if self.table.at < 0 and length(self.table.order) > 0 { self.table.set_at(self.table.order[0]) }
+        return self.tell()
+    }
+    proc go_up() { return self.here.up == none ? none : self.go(self.here.up) }
+    proc open_it() {
+        alloc row := self.row()
+        if row == none { return none }
+        if row[4].kind == "folder" { return self.go(row[4].node) }
+        return row[4].kind == "file" ? self.show_in_files() : none
+    }
+    proc items() {
+        alloc row := self.row()
+        if row == none or row[4].kind == "rest" { return [ui.item("Count again", "F5", proc() { return self.start_over() })] }
+        alloc out := []
+        if row[4].kind == "folder" { append(out, ui.item("Open", "Enter", proc() { return self.open_it() })) }
+        if self.o.files != none { append(out, ui.item("Show in Files", "", proc() { return self.show_in_files() })) }
+        append(out, ui.line())
+        append(out, ui.set(ui.item("Move to the bin...", "Delete", proc() { return self.throw_away() }), {icon: "trash", enabled: self.job == none}))
+        append(out, ui.line())
+        append(out, ui.item("Count again", "F5", proc() { return self.start_over() }))
+        return out
+    }
+
+    proc show_in_files() {
+        if self.o.files == none { return none }
+        alloc row := self.row()
+        alloc why := self.o.files(row == none or row[4].kind == "rest" ? measure.path_of(self.here) : self.path_of(row))
+        if why != "" { ui.message(self.win, "The file manager could not be started", why, "warning") }
+        return none
+    }
+
+    # Things go to the bin and not away for good: from there they can be
+    # taken back. But the disk is no emptier before the bin is.
+    proc throw_away() {
+        alloc row := self.row()
+        if row == none or row[4].kind == "rest" or self.job != none { return none }
+        alloc path := self.path_of(row)
+        alloc what := row[4].kind == "folder" ? f"{size_text(row[1])} in {files_text(row[4].node.files)}" : size_text(row[1])
+        if row[4].kind == "folder" and not row[4].node.done { return ui.message(self.win, "Not yet", "This folder is still being counted.", "info") }
+        ui.confirm(self.win, f"Move {row[0]} to the bin?", f"{path}: {what}. It takes the same room there until the bin is emptied.", "Move to the bin", false, proc() {
+            return self.away_with(row, path)
+        })
+        return none
+    }
+    proc away_with(row, path) {
+        alloc node := self.here
+        alloc entry := none
+        try {
+            entry := self.o.bin.put(path)
+        } except e {
+            return ui.message(self.win, f"{row[0]} is still there", f"It could not be moved to the bin: {sys.told(e)}.", "warning")
+        }
+        alloc files := row[4].kind == "folder" ? row[4].node.files : 1
+        alloc room := row[1]
+        if row[4].kind == "folder" { self.count.drop(row[4].node) } else { self.count.drop_file(node, row[0]) }
+        # and it is in the bin, which can be a part of what is shown
+        alloc folder := sys.parent(entry.file)
+        if sys.inside(folder, self.count.path) {
+            alloc to := measure.find(self.count.top, folder)
+            self.count.change(to, room, files)
+        }
+        self.look_at_bins()
+        self.show()
+        return self.wake()
+    }
+
+    proc empty_bin() {
+        alloc list := self.o.bin.list()
+        if length(list) == 0 or self.job != none { return none }
+        alloc [room, files] := self.in_bins()
+        ui.confirm(self.win, "Empty the bin?", f"{files_text(files)}, {size_text(room)}, will be gone for good.", "Empty the bin", true, proc() {
+            self.job := jobs.Job("delete", [{do: "delete", from: e.file, note: e.note} for e in list], self.o.bin)
+            self.tell()
+            return self.wake()
+        })
+        return none
+    }
+    proc emptied() {
+        alloc errors := self.job.errors
+        self.job := none
+        self.start_over()
+        if length(errors) > 0 {
+            ui.message(self.win, "Something is still in the bin", f"{errors[0].path}: {errors[0].why}.{length(errors) > 1 ? f" And {length(errors) - 1} more." : ""}", "warning")
+        }
+        return none
+    }
+}
+
+proc share(room, all) { return all > 0 ? room / all : 0.0 }
