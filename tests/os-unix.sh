@@ -73,7 +73,7 @@ osu_machine() {
     "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-unix/system.toml --size 128 \
         --add tests/os-unix/inside.sh=check/inside.sh --add tests/os-unix/check.toml=etc/services/check.toml \
         "${add[@]}" "$at/os" > "$at/build" 2>&1 || return 1
-    timeout "$OSU_TIMEOUT" "$OSU_QEMU" -m 256M -display none -monitor none -no-reboot -serial "file:$at/log" \
+    timeout "$OSU_TIMEOUT" "$OSU_QEMU" -m 256M -display none -monitor none -no-reboot -serial "file:$at.log" \
         -drive "format=raw,file=$at/os.img" < /dev/null > "$at/qemu" 2>&1
 }
 
@@ -91,8 +91,8 @@ wait
 for osu_at in one two; do
     [ -d "$OSU_W/$osu_at" ] || continue
     if [ "$osu_at" = one ]; then osu_names=("${osu_one[@]}"); else osu_names=("${osu_two[@]}"); fi
-    assert_contains "machine $osu_at runs its scripts and switches itself off" "all services have stopped" "$(tail -n 5 "$OSU_W/$osu_at/log" 2>&1)"
-    assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSU_W/$osu_at/log")"
+    assert_contains "machine $osu_at runs its scripts and switches itself off" "all services have stopped" "$(tail -n 5 "$OSU_W/$osu_at.log" 2>&1)"
+    assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSU_W/$osu_at.log")"
     for osu_name in "${osu_names[@]}"; do
         osu_said="$OSU_W/$osu_name.said"
         osu_image get "$OSU_W/$osu_at/os.img" "check/said/$osu_name" "$osu_said" > /dev/null 2>&1 || : > "$osu_said"

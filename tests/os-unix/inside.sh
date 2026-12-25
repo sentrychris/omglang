@@ -3,12 +3,35 @@
 # goes to /check/said.
 
 mkdir -p /check/said
+
+# say TEXT: on the serial line, with the seconds since the start
+say() {
+    read -r up rest < /proc/uptime
+    echo "test: $1 ($up s)" > /dev/kmsg
+}
+
+# What a script is stuck in, if it does not end: a check that fails once in
+# many runs has to be found from the log.
+watchman() {
+    sleep 100
+    say "$1 is still not done"
+    ps -ef | while read -r line; do echo "test: $line" > /dev/kmsg; done
+    sleep 3
+    for p in /proc/[0-9]*; do
+        read -r line < "$p/stat"
+        echo "test: $line" > /dev/kmsg
+    done
+    tail -n 5 "/check/said/$1" "/check/said/$1.err" | while read -r line; do echo "test: $line" > /dev/kmsg; done
+}
+
 for script in /check/scripts/*.sh; do
     name=$(basename "$script" .sh)
-    echo "test: $name" > /dev/kmsg
+    say "$name"
+    watchman "$name" &
     mkdir -p "/home/$name"
     cd "/home/$name"
     env -i PATH=/bin HOME="/home/$name" TZ=UTC LC_ALL=C.UTF-8 /bin/sh "$script" > "/check/said/$name" 2> "/check/said/$name.err" < /dev/null
+    kill $!
 done
 # Somebody types at the shell, with Ctrl-Z and all (tests/shell/typing.omg).
 if [ -e /check/typing ]; then
