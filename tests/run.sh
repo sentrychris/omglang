@@ -44,6 +44,7 @@ BESIDE=(
     settings
     desktop
     desktop-shell
+    drag
     init
     gb
     gba
