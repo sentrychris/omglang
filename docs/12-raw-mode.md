@@ -152,6 +152,15 @@ The variables of a proc that are used most are in registers and have no
 address, except those that `__addr` is asked for. With `--debug` all of
 them are in the frame, where the debugger finds them.
 
+A proc of a line or two, without a loop, costs no call: what it does is
+put in place of the call, also when it calls others like it. So give a
+field or a test of a bit a name of its own where that reads better.
+`--debug` keeps these calls. A proc whose address is taken is there as
+well, and `__rsp`, `__rbp` and the like always mean the proc they are
+written in, because one that uses them stays a call. Four or more tests of
+one variable for different numbers, one after the other or as `elif`, are
+one jump.
+
 ## Layouts
 
 A layout says what is where in a piece of memory, so that a program can

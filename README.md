@@ -1313,6 +1313,8 @@ omglang/
 │   │   ├── kinds.omg        works out what each variable and list can hold
 │   │   ├── sources.omg      guesses which lists hold bytes
 │   │   ├── homes.omg        gives the variables of raw mode their registers
+│   │   ├── inline.omg       puts small procs of raw mode in place of their calls
+│   │   ├── rows.omg         finds rows of tests that can be one jump
 │   │   ├── native-c.omg     optimizing, type-specializing C back end (`omg --build --target c`, `omg --emit-c`)
 │   │   ├── raw-c.omg        raw mode as C, for other processors (`--raw --target c`)
 │   │   └── native-js.omg    JS back end (`omg --emit-js`, the browser builds)

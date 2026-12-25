@@ -1,0 +1,274 @@
+;;;omg
+# Small procs of raw mode without a call.
+#
+# Much of the runtime and of a kernel is procs of one line that read a field or
+# test a bit. The call costs more than what they do: the arguments go to the
+# stack, there is a frame to make and to leave, and what waits in registers has
+# to go away first. So the instructions of such a proc are put in place of the
+# call, with its variables under names of their own. That is done before
+# registers are given out (homes.omg), which then sees all of it as one proc.
+#
+# A long row of `if nr == 1 { ... }` becomes a jump on the way (rows.omg).
+
+import "backend.omg" as be
+import "rows.omg" as rows
+
+# The largest proc that is put in place, in instructions, and how many of them
+# may be more than the reading of a variable or a number.
+alloc MOST := 18
+alloc MOST_WORK := 8
+
+# What such a proc may do. No loops: there the call is what costs least.
+alloc PLAIN := freeze({
+    LOAD: 0, PUSH_INT: 0, PUSH_BOOL: 0, PUSH_NONE: 0, NOP: 0, RET: 0, JUMP: 0, POP: 0, SETTLE: 0,
+    STORE: 1, STORE_LOCAL: 0, ADD: 1, SUB: 1, MUL: 1, BAND: 1, BOR: 1, BXOR: 1, SHL: 1, SHR: 1,
+    FLOOR_DIV: 2, MOD: 2, NEG: 1, NOT: 1, TRUTHY: 1, LNOT: 1, EQ: 1, NE: 1, LT: 1, LE: 1, GT: 1, GE: 1,
+    JUMP_IF_FALSE: 1, JUMP_IF_TRUE: 1, ATTR: 1, STORE_ATTR: 1, INDEX: 2, STORE_INDEX: 2
+})
+# The intrinsics that are one or two instructions and do not ask in which proc
+# they are.
+alloc PLAIN_CALLS := freeze({
+    __peek8: 1, __peek16: 1, __peek32: 1, __peek64: 1, __poke8: 1, __poke16: 1, __poke32: 1, __poke64: 1,
+    __udiv: 2, __umod: 2, __ult: 1, __lsr: 1, __mulhi: 1, __xchg: 1, __cmpxchg: 1, __xadd: 1, __mfence: 1,
+    __inb: 1, __inw: 1, __inl: 1, __outb: 1, __outw: 1, __outl: 1, __pause: 1, __rdtsc: 1,
+    __cli: 1, __sti: 1, __invlpg: 1, __read_cr2: 1, __read_cr3: 1, __sizeof: 0
+})
+alloc CALL_WORK := 3           # a call of another proc
+# Those that only read. After any other a variable may have another value.
+alloc READS := ["__peek8", "__peek16", "__peek32", "__peek64", "__udiv", "__umod", "__ult", "__lsr", "__mulhi", "__pause",
+    "__rdtsc", "__sizeof"]
+
+alloc code := []               # all of the program; what is made here goes to its end
+alloc lines := []              # [file, line] of each instruction, or shorter
+alloc funcs := {}
+alloc ranges := {}             # proc -> [its first instruction, the one after its last]
+alloc constants := {}
+alloc prepare := none          # called with a proc before it is read: may it be put in place of a call?
+alloc made := {}               # proc -> where its own code is with others in it
+alloc small := {}              # proc -> what goes in place of a call of it, or none
+
+proc start(program, its_lines, its_funcs, its_ranges, its_constants, its_prepare) {
+    code := program
+    lines := its_lines
+    funcs := its_funcs
+    ranges := its_ranges
+    constants := its_constants
+    prepare := its_prepare
+    made := {}
+    small := {}
+}
+
+# The variables of the proc `name` at [lo, hi).
+proc variables(name, lo, hi) {
+    alloc own := {}
+    for p in funcs[name][0] { own[p] := true }
+    for i in lo..hi {
+        if code[i][0] == "STORE_LOCAL" { own[code[i][1]] := true }
+    }
+    return own
+}
+
+# Where the instructions of the proc `name` are, as [first, one after the
+# last], with all small procs in place that it calls.
+proc expand(name) {
+    if has_key(made, name) { return made[name] }
+    # Until this is done, a call of itself finds it as it was written.
+    made[name] := ranges[name]
+    small[name] := none
+    alloc clean := prepare(name)
+    alloc [lo, hi] := ranges[name]
+    here := {out: [], lines: [], within: [], own: variables(name, lo, hi), fixed: {}, sites: 0, label: 0}
+    # What __addr is asked of can change without being named.
+    for i in lo..hi - 1 {
+        if code[i][0] == "LOAD" and has_key(here.own, code[i][1]) and (code[i + 1][0] != "CALL" or code[i + 1][1] != "__addr") { here.fixed[code[i][1]] := true }
+    }
+    for i in lo..hi - 1 {
+        if code[i + 1][0] == "CALL" and code[i + 1][1] == "__addr" and has_key(here.fixed, code[i][1]) { dict_delete(here.fixed, code[i][1]) }
+    }
+    alloc joins := be.collect_jump_targets(code, lo, hi)
+    alloc place := list_repeat(0, hi - lo + 1)
+    alloc jumps := []          # instructions of `out` that lead to one of the original
+    for i in lo..hi {
+        place[i - lo] := length(here.out)
+        if has_key(joins, i) { here.label := length(here.out) }
+        alloc [op, arg] := code[i]
+        if op == "NOP" { continue }
+        if op == "LOAD" and has_key(here.own, arg) == false and has_key(constants, arg) {
+            op := "PUSH_INT"
+            arg := constants[arg]
+        }
+        if op == "NEG" and length(here.out) > here.label and here.out[-1][0] == "PUSH_INT" and here.out[-1][1] > -9223372036854775807 {
+            here.out[-1] := ["PUSH_INT", 0 - here.out[-1][1]]
+            continue
+        }
+        alloc line := i < length(lines) ? lines[i] : [0, 0]
+        if (op == "CALL" or op == "TCALL") and has_key(funcs, arg) {
+            alloc mine := here
+            expand(arg)
+            here := mine
+            if small[arg] != none and clashes(small[arg]) == false {
+                put(small[arg], op == "TCALL", line)
+                continue
+            }
+        }
+        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" { append(jumps, length(here.out)) }
+        write(op, arg, line)
+    }
+    place[hi - lo] := length(here.out)
+    alloc out := here.out
+    alloc first := length(code)
+    for at in jumps { out[at] := [out[at][0], first + place[out[at][1] - lo]] }
+    for at in here.within { out[at] := [out[at][0], first + out[at][1]] }
+    loop length(lines) < first { append(lines, [0, 0]) }
+    for k, instr in out {
+        append(code, instr)
+        append(lines, here.lines[k])
+    }
+    made[name] := [first, length(code)]
+    if clean { small[name] := look(name, first, length(code)) }
+    return made[name]
+}
+
+# The proc that is being written: its instructions so far and the line of each,
+# which of them lead to an instruction of `out`, its variables, those of them
+# that only change where they are named, how many calls were replaced, and the
+# last place that something may jump to.
+alloc here := none
+
+proc not_in(all, one) { return (one in all) == false }
+
+proc write(op, arg, line) {
+    append(here.out, [op, arg])
+    append(here.lines, line)
+}
+
+# Does what a small proc calls a global have the name of a variable here?
+proc clashes(body) {
+    for name in body.globals {
+        if has_key(here.own, name) { return true }
+    }
+    return false
+}
+
+# Is the proc `name` at [lo, hi) small enough? Then what is in it, without
+# what never runs: {params, its instructions, with places in this list as the
+# targets of jumps, the line of each, how often each variable is read, which
+# are stored into, the other names it uses, whether it changes anything outside
+# of itself}.
+proc look(name, lo, hi) {
+    if hi - lo > 2 * MOST { return none }
+    alloc runs := {}
+    alloc place := {}
+    alloc body := []
+    alloc its_lines := []
+    alloc goes_on := true
+    alloc work := 0
+    alloc changes := false
+    for i in lo..hi {
+        if goes_on == false and has_key(runs, i) == false { continue }
+        alloc [op, arg] := code[i]
+        goes_on := op != "JUMP" and op != "RET" and op != "TCALL"
+        place[i] := length(body)
+        if op == "STORE_ATTR" or op == "STORE_INDEX" or ((op == "CALL" or op == "TCALL") and not_in(READS, arg)) { changes := true }
+        if op == "CALL" or op == "TCALL" {
+            if has_key(funcs, arg) { work += CALL_WORK } elif has_key(PLAIN_CALLS, arg) { work += PLAIN_CALLS[arg] } else { return none }
+        } elif has_key(PLAIN, op) {
+            work += PLAIN[op]
+        } else {
+            return none
+        }
+        for t in be.goes_to(code[i]) {
+            if t <= i { return none }
+            runs[t] := true
+        }
+        append(body, [op, arg])
+        append(its_lines, lines[i])
+    }
+    if length(body) > MOST or work > MOST_WORK { return none }
+    alloc own := variables(name, lo, hi)
+    alloc out := {params: funcs[name][0], code: body, lines: its_lines, own: own, reads: {}, stored: {}, globals: {}, changes: changes}
+    for v in own { out.reads[v] := 0 }
+    for k, instr in body {
+        alloc [op, arg] := instr
+        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" { body[k] := [op, place[arg]] }
+        if op != "LOAD" and op != "STORE" and op != "STORE_LOCAL" { continue }
+        if has_key(own, arg) == false {
+            out.globals[arg] := true
+            if op != "LOAD" { out.changes := true }
+        } elif op == "LOAD" {
+            out.reads[arg] := out.reads[arg] + 1
+        } else {
+            out.stored[arg] := true
+        }
+    }
+    return out
+}
+
+# Write a small proc in place of a call of it. Its arguments are on the stack.
+# `last` says that the proc at hand ends with the call.
+proc put(body, last, line) {
+    alloc out := here.out
+    alloc params := body.params
+    alloc many := length(params)
+    here.sites += 1
+    # Names for its variables. One is free again when the code of the proc is
+    # over, but each of them has one register only.
+    alloc names := {}
+    for v in body.own { names[v] := v + "$" + here.sites % 16 }
+    # The last arguments that are nothing but a number or a variable need no
+    # place of their own.
+    alloc passed := {}
+    loop many > 0 and length(out) > here.label {
+        alloc [op, arg] := out[-1]
+        if has_key(body.stored, params[many - 1]) or (op != "PUSH_INT" and (op != "LOAD" or has_key(here.fixed, arg) == false)) { break }
+        many -= 1
+        passed[params[many]] := list_pop(out)
+        list_pop(here.lines)
+    }
+    # Neither do the first ones, if it begins with reading them, each once.
+    alloc from := 0
+    loop from < many and body.code[from][0] == "LOAD" and body.code[from][1] == params[from] and body.reads[params[from]] == 1 and has_key(body.stored, params[from]) == false { from += 1 }
+    loop many > from {
+        many -= 1
+        if body.reads[params[many]] == 0 and has_key(body.stored, params[many]) == false { write("POP", 0, line) } else { write("STORE_LOCAL", names[params[many]], line) }
+    }
+    if body.changes { write("SETTLE", 0, line) }
+    alloc place := list_repeat(0, length(body.code) + 1)
+    alloc jumps := []          # flat: where in `out`, and where to in the proc
+    for k in from..length(body.code) {
+        place[k] := length(out)
+        alloc [op, arg] := body.code[k]
+        line := body.lines[k]
+        if op == "LOAD" and has_key(passed, arg) {
+            write(passed[arg][0], passed[arg][1], line)
+        } elif (op == "LOAD" or op == "STORE" or op == "STORE_LOCAL") and has_key(names, arg) {
+            write(op, names[arg], line)
+        } elif (op == "RET" or op == "TCALL") and last == false {
+            if op == "TCALL" { write("CALL", arg, line) }
+            if k < length(body.code) - 1 {
+                append(jumps, length(out))
+                append(jumps, length(body.code))
+                write("JUMP", 0, line)
+            }
+        } elif op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" {
+            append(jumps, length(out))
+            append(jumps, arg)
+            write(op, 0, line)
+        } elif op != "NOP" {
+            write(op, arg, line)
+        }
+    }
+    place[length(body.code)] := length(out)
+    for k in 0..length(jumps) // 2 {
+        out[jumps[2 * k]] := [out[jumps[2 * k]][0], place[jumps[2 * k + 1]]]
+        append(here.within, jumps[2 * k])
+    }
+    if length(jumps) > 0 { here.label := length(out) }
+}
+
+# The same proc again, with one jump for each row of tests of one variable.
+# `depths` says how many operands are on the stack before each instruction.
+proc find_rows(range, depths) {
+    alloc [lo, hi] := range
+    rows.find(code, lo, hi, lo, depths, be.collect_jump_targets(code, lo, hi), proc(name, i) { return true })
+}

@@ -530,7 +530,13 @@ registers, which [`homes.omg`](../../src/backends/homes.omg) gives out:
 R8 to R10 to those that are not needed after any call, RBX and R12 to R15
 to those that are worth keeping these for the caller (`WORTH`). A home is
 the only place where such a variable is, so a pending expression refers to
-it as `RK_VAR`, a register that may be read and not changed. Only procs the
+it as `RK_VAR`, a register that may be read and not changed. Before that
+[`inline.omg`](../../src/backends/inline.omg) puts small procs in place of
+their calls (`MOST` instructions, `MOST_WORK` of them more than reading a
+name), with their variables renamed (`name$3`), and `SETTLE` in front of a
+body that changes anything: what was read before it has to be loaded by
+then. [`rows.omg`](../../src/backends/rows.omg), which `kinds.omg` uses as
+well, turns rows of tests into a `SWITCH`. Only procs the
 program reaches are linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
 `omg --build --raw` builds a program of your own in it (`generate_raw`);
 `generate_bare` makes a kernel image.
