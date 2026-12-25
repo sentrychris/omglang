@@ -2389,6 +2389,12 @@ alloc cc_nested_procs := []
 # it; cc_check_not_declared_later turns that into a compile error.
 # Mirrors `later_decls` in rust/src/compiler.rs.
 alloc cc_later_decls := []
+# For each enclosing proc body, outermost first: the variables of its
+# own that need another name in the bytecode. See cc_name_own.
+alloc cc_own_names := []
+# Every name that is a global of the running program: what the entry
+# file declares at its top level, and what the runtime puts there.
+alloc cc_program_names := {}
 
 # Names declared at the top level of the file being compiled (the entry
 # file, or the module currently being inlined). A nested proc may
@@ -2442,8 +2448,71 @@ proc cc_make_set(xs) {
 
 alloc cc_builtins_set := cc_make_set(cc_builtins)
 
+proc cc_add_names(set, names) {
+    alloc i := 0
+    alloc n := length(names)
+    loop i < n {
+        set[names[i]] := true
+        i := i + 1
+    }
+}
+
 proc cc_is_builtin(name) {
     return has_key(cc_builtins_set, name)
+}
+
+# How many arguments a builtin takes, where that is not one.
+alloc cc_builtin_counts := freeze({
+    "getpid": [0], "executable_path": [0], "fork": [0],
+    "interrupted": [0], "time_ms": [0], "stdin_readline": [0],
+    "stdin_read": [0], "stdin_read_bytes": [0], "stdin_read_key": [0],
+    "binary": [1, 2], "file_read": [1, 2], "list_pop": [1, 2],
+    "append": [2], "audio_open": [2], "audio_pause": [2],
+    "bytes_repeat": [2], "call_builtin": [2], "chmod": [2],
+    "clipboard_set": [2], "dict_delete": [2], "ffi_callback": [2],
+    "ffi_sym": [2], "file_open": [2], "file_rename": [2],
+    "file_seek": [2], "file_write": [2], "has_key": [2],
+    "list_join": [2], "list_repeat": [2], "list_truncate": [2],
+    "pow": [2], "pty_write": [2], "tcp_connect": [2],
+    "tcp_listen": [2], "tcp_nonblocking": [2], "tcp_read": [2],
+    "window_cursor": [2], "window_title": [2],
+    "str_find": [2, 3], "tcp_write": [2, 3],
+    "audio_write": [3], "ffi_call": [3], "ffi_read": [3],
+    "pty_resize": [3], "tcp_poll": [3], "window_draw": [3],
+    "window_open": [3],
+    "ffi_write": [4],
+    "bytes_copy": [5]
+})
+
+proc cc_builtin_takes(name, n) {
+    if has_key(cc_builtin_counts, name) {
+        return n in cc_builtin_counts[name]
+    }
+    return n == 1
+}
+
+# A call of the builtin `name`. A call with a number of arguments that
+# it does not take becomes `call_builtin(name, [args])`, which raises
+# the TypeError when, and only when, the call is reached. The back ends
+# need to know nothing about it.
+proc compile_builtin_call(name, args) {
+    alloc n := length(args)
+    alloc fits := cc_builtin_takes(name, n)
+    if fits == false {
+        cc_emit(["PUSH_STR", name])
+    }
+    alloc i := 0
+    loop i < n {
+        compile_expr(args[i])
+        i := i + 1
+    }
+    if fits {
+        cc_emit(["BUILTIN", [name, n]])
+    } else {
+        cc_emit(["BUILD_LIST", n])
+        cc_emit(["BUILTIN", ["call_builtin", 2]])
+    }
+    return false
 }
 
 # RAISE-helper names map to ErrorKind codes.
@@ -2457,6 +2526,24 @@ proc cc_raise_kind(name) {
     if name == "_omg_vm_value_error_handle"         { return EK_VALUE         }
     if name == "_omg_vm_module_import_error_handle" { return EK_MODULE_IMPORT }
     return -1
+}
+
+# `raise(msg)`, `panic(msg)` and the VM's own ways to raise. Without a
+# message the text is empty; with more than one argument it is a
+# TypeError, as for any other builtin.
+proc compile_raise(name, kind, args) {
+    if length(args) > 1 {
+        return compile_builtin_call(name, args)
+    }
+    if length(args) == 1 {
+        compile_expr(args[0])
+    } else {
+        cc_emit(["PUSH_STR", ""])
+    }
+    # RAISE always unwinds, so nothing after it runs. The stack is left
+    # logically unbalanced; the unwinding does not care.
+    cc_emit(["RAISE", kind])
+    return false
 }
 
 proc cc_is_reserved(name) {
@@ -2679,6 +2766,226 @@ proc cc_check_not_declared_later(name) {
     return false
 }
 
+# --- A proc's own variables --------------------------------------------------
+#
+# A name that a proc declares with `alloc` is the proc's own variable in
+# all of the proc, also above the `alloc` and when the `alloc` stands in
+# a branch that was not taken: reading it then is an
+# UndefinedIdentError. It never means the global of the same name. In
+# the bytecode both would be called the same, and the VM, which looks a
+# name up while the program runs, would find the global. So such a
+# variable gets a name that no global has, `__mod_0__x`, which is shown
+# as `x` in messages. Most variables are always set before they are
+# read, and keep their names.
+#
+# With an enclosing proc's variable of the same name it is the same,
+# except above the `alloc`, where the name means the enclosing proc's:
+# `alloc i := i` gives a nested proc its own copy.
+
+# Does the name occur anywhere in this piece of the AST? A string or an
+# attribute that is spelled the same counts too, which does no harm.
+proc cc_mentions(node, name) {
+    alloc t := type_of(node)
+    if t == 4 {
+        return node == name
+    }
+    if t != 5 {
+        return false
+    }
+    alloc i := 0
+    alloc n := length(node)
+    loop i < n {
+        if cc_mentions(node[i], name) {
+            return true
+        }
+        i := i + 1
+    }
+    return false
+}
+
+# What happens to `name` first in this statement, reading from top to
+# bottom: 0 nothing, 1 it is declared, 2 it is used.
+proc cc_first_touch(node, name) {
+    alloc kind := node[0]
+    alloc t := 0
+    alloc i := 0
+    if kind == "decl" or kind == "destr_decl" {
+        if cc_mentions(node[2], name) {
+            return 2
+        }
+        if has_key(cc_collect_declared(node, {}), name) {
+            return 1
+        }
+        return 0
+    }
+    if kind == "func" or kind == "class" {
+        if node[1] == name {
+            return 1
+        }
+    } elif kind == "import" {
+        if node[2] == name {
+            return 1
+        }
+        return 0
+    } elif kind == "block" {
+        loop i < length(node[1]) and t == 0 {
+            t := cc_first_touch(node[1][i], name)
+            i := i + 1
+        }
+        return t
+    } elif kind == "if" or kind == "loop" {
+        if cc_mentions(node[1], name) {
+            return 2
+        }
+        t := cc_first_touch(node[2], name)
+        if t == 0 and kind == "if" and node[3] != false {
+            t := cc_first_touch(node[3], name)
+        }
+        return t
+    } elif kind == "for" {
+        if cc_mentions(node[2], name) {
+            return 2
+        }
+        if cc_for_binds(node, name) {
+            return 1
+        }
+        return cc_first_touch(node[3], name)
+    } elif kind == "try" {
+        t := cc_first_touch(node[1], name)
+        if t == 0 and node[2] == name {
+            return 1
+        }
+        if t == 0 and node[3] != false {
+            t := cc_first_touch(node[3], name)
+        }
+        if t == 0 and node[4] != false {
+            t := cc_first_touch(node[4], name)
+        }
+        return t
+    } elif kind == "match" {
+        if cc_mentions(node[1], name) {
+            return 2
+        }
+        loop i < length(node[2]) and t == 0 {
+            if cc_mentions(node[2][i][0], name) {
+                return 2
+            }
+            t := cc_first_touch(node[2][i][1], name)
+            i := i + 1
+        }
+        if t == 0 and node[3] != false {
+            t := cc_first_touch(node[3], name)
+        }
+        return t
+    }
+    if cc_mentions(node, name) {
+        return 2
+    }
+    return 0
+}
+
+proc cc_for_binds(node, name) {
+    alloc names := {}
+    cc_collect_target_names(node[1], names)
+    cc_collect_target_names(node[4], names)
+    return has_key(names, name)
+}
+
+# Is `name` certain to be set whenever this statement reads it, by the
+# statement itself? False when in doubt.
+proc cc_always_set(node, name) {
+    if node == false or cc_mentions(node, name) == false {
+        return true
+    }
+    alloc kind := node[0]
+    alloc i := 0
+    if kind == "decl" or kind == "destr_decl" or kind == "func" or kind == "class" or kind == "import" {
+        return cc_first_touch(node, name) == 1
+    }
+    if kind == "block" {
+        loop i < length(node[1]) {
+            alloc stmt := node[1][i]
+            alloc sk := stmt[0]
+            if cc_always_set(stmt, name) == false {
+                return false
+            }
+            if (sk == "decl" or sk == "destr_decl" or sk == "func" or sk == "class" or sk == "import") and cc_first_touch(stmt, name) == 1 {
+                return true
+            }
+            i := i + 1
+        }
+        return true
+    }
+    if kind == "if" {
+        return cc_mentions(node[1], name) == false and cc_always_set(node[2], name) and cc_always_set(node[3], name)
+    }
+    if kind == "loop" {
+        return cc_mentions(node[1], name) == false and cc_always_set(node[2], name)
+    }
+    if kind == "for" {
+        return cc_mentions(node[2], name) == false and (cc_for_binds(node, name) or cc_always_set(node[3], name))
+    }
+    if kind == "try" {
+        return cc_always_set(node[1], name) and (node[2] == name or cc_always_set(node[3], name)) and cc_always_set(node[4], name)
+    }
+    return false
+}
+
+# The names that a proc's own variables get in the bytecode, for those
+# that cannot keep theirs. Called before the proc's scope is entered.
+proc cc_name_own(params, declared, body) {
+    alloc own := {}
+    alloc names := dict_keys(declared)
+    alloc i := 0
+    alloc n := length(names)
+    loop i < n {
+        alloc name := names[i]
+        i := i + 1
+        alloc outer := cc_scope_name(name)
+        if outer == false and has_key(cc_program_names, name) == false {
+            continue
+        }
+        if name in params or cc_always_set(body, name) {
+            continue
+        }
+        if outer != false and cc_first_touch(body, name) == 2 {
+            own[name] := outer
+        } else {
+            own[name] := "__mod_" + list_join(list_repeat("0", length(cc_local_scopes)), "") + "__" + name
+        }
+    }
+    return own
+}
+
+# What the bytecode calls the variable that `name` means here, when it
+# is one of a proc: this proc's or one around it. False when it is not.
+proc cc_scope_name(name) {
+    alloc i := length(cc_local_scopes) - 1
+    loop i > 0 {
+        alloc scope := cc_local_scopes[i]
+        if has_key(scope, name) {
+            if scope[name] == true {
+                return name
+            }
+            return scope[name]
+        }
+        i := i - 1
+    }
+    return false
+}
+
+# The same for a variable that this proc declares further down.
+proc cc_later_name(name) {
+    alloc top := length(cc_later_decls) - 1
+    if length(cc_local_scopes) < 2 or top < 0 or has_key(cc_later_decls[top], name) == false {
+        return false
+    }
+    if has_key(cc_own_names[top], name) {
+        return cc_own_names[top][name]
+    }
+    return name
+}
+
 proc cc_in_function_scope(name) {
     alloc n := length(cc_local_scopes)
     if n <= 1 {
@@ -2780,12 +3087,34 @@ proc cc_is_value_binding(name) {
 proc cc_declare_local(name) {
     alloc top := length(cc_local_scopes) - 1
     alloc scope := cc_local_scopes[top]
-    scope[name] := true
+    alloc owns := length(cc_own_names) - 1
+    if top > 0 and owns >= 0 and has_key(cc_own_names[owns], name) {
+        scope[name] := cc_own_names[owns][name]
+    } else {
+        scope[name] := true
+    }
+}
+
+# What a branch that is left out declares is still the proc's own.
+proc cc_declare_dropped(stmt) {
+    if length(cc_local_scopes) > 1 {
+        alloc names := dict_keys(cc_collect_declared(stmt, {}))
+        alloc i := 0
+        alloc n := length(names)
+        loop i < n {
+            cc_declare_local(names[i])
+            i := i + 1
+        }
+    }
 }
 
 proc cc_resolve_load(name) {
-    if cc_in_function_scope(name) {
-        return name
+    alloc own := cc_scope_name(name)
+    if own == false {
+        own := cc_later_name(name)
+    }
+    if own != false {
+        return own
     }
     if cc_is_reserved(name) {
         return name
@@ -2793,23 +3122,10 @@ proc cc_resolve_load(name) {
     return cc_mangle(name)
 }
 
+# Writes to names declared at a module's top level get mangled, so that
+# they update the module's own global slot.
 proc cc_resolve_store(name) {
-    # Reserved globals always pass through unprefixed.
-    if cc_is_reserved(name) {
-        return name
-    }
-    # Inside a function body: only function-scope locals stay unprefixed.
-    # Writes to names declared at the module's top level get mangled so they
-    # update the module's actual global slot — without this, `tok_len := n`
-    # inside an imported module would create a stray function-local instead
-    # of mutating the module's `tok_len` global.
-    if length(cc_local_scopes) > 1 {
-        if cc_in_function_scope(name) {
-            return name
-        }
-        return cc_mangle(name)
-    }
-    return cc_mangle(name)
+    return cc_resolve_load(name)
 }
 
 # --- Instruction emission -------------------------------------------------
@@ -4473,26 +4789,10 @@ proc compile_expr(node) {
             alloc cname := callee[1]
             alloc rk := cc_raise_kind(cname)
             if rk != -1 {
-                if length(args) > 0 {
-                    compile_expr(args[0])
-                } else {
-                    cc_emit(["PUSH_STR", ""])
-                }
-                cc_emit(["RAISE", rk])
-                # RAISE always unwinds, so no follow-up bytecode runs.  We
-                # match the Rust compiler exactly and leave the stack
-                # logically unbalanced — the unwind code path doesn't care.
-                return false
+                return compile_raise(cname, rk, args)
             }
             if cc_is_builtin(cname) {
-                alloc i := 0
-                alloc n := length(args)
-                loop i < n {
-                    compile_expr(args[i])
-                    i := i + 1
-                }
-                cc_emit(["BUILTIN", [cname, n]])
-                return false
+                return compile_builtin_call(cname, args)
             }
             alloc comp_call_tmp := cc_lookup_comp_var(cname)
             if comp_call_tmp != false {
@@ -5722,6 +6022,7 @@ proc compile_import(path, alias, line) {
         alloc saved_safe_aliases := cc_safe_aliases
         alloc saved_nested := cc_nested_procs
         alloc saved_later := cc_later_decls
+        alloc saved_own := cc_own_names
         alloc saved_top_names := cc_file_top_names
         alloc saved_breaks := cc_break_stack
         alloc saved_try_depth := cc_try_depth
@@ -5744,6 +6045,7 @@ proc compile_import(path, alias, line) {
         cc_safe_aliases := cc_find_safe_import_aliases(ast)
         cc_nested_procs := []
         cc_later_decls := []
+        cc_own_names := []
         cc_file_top_names := cc_collect_top_names(ast)
         cc_break_stack := []
         cc_try_depth := 0
@@ -5773,6 +6075,7 @@ proc compile_import(path, alias, line) {
         cc_break_stack := saved_breaks
         cc_file_top_names := saved_top_names
         cc_later_decls := saved_later
+        cc_own_names := saved_own
         cc_nested_procs := saved_nested
         cc_safe_aliases := saved_safe_aliases
         cc_static_imports := saved_static_imports
@@ -6952,6 +7255,7 @@ proc compile_stmt(stmt) {
             if else_block != false {
                 compile_block_node(else_block)
             }
+            cc_declare_dropped(stmt)
             return false
         }
         alloc end_jumps := []
@@ -6975,6 +7279,9 @@ proc compile_stmt(stmt) {
         loop i < m {
             cc_patch(end_jumps[i], here)
             i := i + 1
+        }
+        if nl < n {
+            cc_declare_dropped(stmt)
         }
         return false
     }
@@ -7210,6 +7517,8 @@ proc compile_stmt(stmt) {
         # the same order.
         alloc nested := length(cc_local_scopes) > 1
         alloc mangled := cc_mangle(name)
+        alloc own_scope := false
+        alloc own_name := true
         if nested {
             cc_module_counter := cc_module_counter + 1
             mangled := "__mod_" + cc_module_counter + "__" + name
@@ -7219,7 +7528,13 @@ proc compile_stmt(stmt) {
             # its body: a recursive call becomes LOAD + CALL_VALUE and
             # goes through the closure (keeping its captured variables),
             # not a direct CALL that would start from an empty frame.
+            #
+            # That binding has the proc's plain name, also when the
+            # variable has another (cc_name_own); it is copied below.
             cc_declare_local(name)
+            own_scope := cc_local_scopes[length(cc_local_scopes) - 1]
+            own_name := own_scope[name]
+            own_scope[name] := true
             append(cc_nested_procs, [name, mangled, length(cc_local_scopes)])
         }
         alloc body_pair := compile_function_body(params, body)
@@ -7231,6 +7546,11 @@ proc compile_stmt(stmt) {
         alloc fn_file_idx := cc_current_file_idx
         append(cc_pending_funcs, [mangled, params, body_code, body_lines, fn_file_idx])
         cc_emit(["MAKE_FUNC", mangled])
+        if own_name != true {
+            own_scope[name] := own_name
+            cc_emit(["LOAD", name])
+            cc_emit(["STORE_LOCAL", own_name])
+        }
         return false
     }
     if kind == "return" {
@@ -7246,12 +7566,10 @@ proc compile_stmt(stmt) {
             alloc cname := expr[1][1]
             alloc rk := cc_raise_kind(cname)
             if rk != -1 {
-                if length(expr[2]) > 0 {
-                    compile_expr(expr[2][0])
-                } else {
-                    cc_emit(["PUSH_STR", ""])
+                compile_raise(cname, rk, expr[2])
+                if length(expr[2]) > 1 {
+                    cc_emit_simple("RET")
                 }
-                cc_emit(["RAISE", rk])
                 return false
             }
             if cc_is_builtin(cname) == false and cc_is_value_binding(cname) == false and cc_lookup_comp_var(cname) == false and cc_try_depth == 0 and length(cc_finally_stack) == 0 {
@@ -7447,10 +7765,13 @@ proc compile_function_body(params, body) {
         new_scope[params[i]] := true
         i := i + 1
     }
+    alloc declared := cc_collect_declared(body, {})
+    append(cc_own_names, cc_name_own(params, declared, body))
     append(cc_local_scopes, new_scope)
-    append(cc_later_decls, cc_collect_declared(body, {}))
+    append(cc_later_decls, declared)
     compile_block_node(body)
     cc_later_decls := cc_later_decls[0:length(cc_later_decls) - 1]
+    cc_own_names := cc_own_names[0:length(cc_own_names) - 1]
     # Implicit return for procs that fall off the end. PUSH_NONE ensures
     # RET pops a real value rather than consuming whatever the caller
     # left on the operand stack (e.g. `xs + [void_proc()]` would have
@@ -7773,7 +8094,11 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_top_level_declared := {}
     cc_nested_procs := []
     cc_later_decls := []
+    cc_own_names := []
     cc_file_top_names := cc_collect_top_names(ast)
+    cc_program_names := {args: true, module_file: true, current_dir: true}
+    cc_add_names(cc_program_names, dict_keys(top_scope))
+    cc_add_names(cc_program_names, dict_keys(cc_file_top_names))
     cc_static_imports := {}
     if length(known_globals) == 0 and file != "<repl>" {
         cc_safe_aliases := cc_find_safe_import_aliases(ast)
@@ -8194,6 +8519,8 @@ proc compile_reset() {
     cc_proc_arity := {}
     cc_nested_procs := []
     cc_later_decls := []
+    cc_own_names := []
+    cc_program_names := {}
     cc_file_top_names := {}
     cc_safe_aliases := {}
     cc_static_imports := {}
