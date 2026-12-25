@@ -297,13 +297,13 @@ assert_contains "and with files in memory on it" "18 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine urest unames ulimits; do
+for osb_p in uthreads uepoll ufine ushares urest unames ulimits; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "23 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "24 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -660,8 +660,8 @@ osb_spawn() {
     osb_start spawn "$OSB_W/spawn.img" -snapshot -cpu max "${osb_audio[@]}" \
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
     osb_wait '^\[OMG-OS\] Desktop ready'
-    osb_expect "over 50 programs run at once, and one more is refused" "uspawn crowd" \
-        '^\[TERM\] crowd of 5[0-9], no room for another: true$'
+    osb_expect "hundreds of programs run at once, until there is no room for one more" "uspawn crowd" \
+        '^\[TERM\] crowd of [0-9]\{3,4\}, no room for another: true$'
     osb_seen "when they have ended there is room again" '^\[TERM\] \[there is room again\]$'
     osb_expect "subprocess, fork and pty_spawn work" "uspawn" '^\[TERM\] spawn done$'
     osb_type "uspawn forget"
@@ -2238,6 +2238,7 @@ osb_last() {
         ufine) echo "fine done" ;;
         urest) echo "rest done" ;;
         ulimits) echo "limits done" ;;
+        ushares) echo "shares done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -2281,6 +2282,8 @@ section "OMG-OS: epoll, timers, names of files, limits, and other calls"
 (osb_same epoll_two uepoll 2 -cpu max -smp 2) &
 (osb_same fine_one ufine 2) &
 (osb_same fine_two ufine 2 -M q35 -smp 2) &
+(osb_same shares_one ushares 1) &
+(osb_same shares_four ushares 2 -M q35 -smp 4) &
 (osb_same rest_one urest 2) &
 (osb_same names_one unames 2 -cpu max) &
 (osb_same names_two unames 2 -M q35 -smp 2 -m 64M) &
@@ -2292,6 +2295,8 @@ for osb_p in uepoll ufine urest unames ulimits; do
 done
 osb_as_linux uepoll epoll_two:2
 osb_as_linux ufine fine_one:2 fine_two:2
+cp tests/fixtures/os/ushares.expected "$OSB_W/ushares.linux"
+osb_as_linux ushares shares_one:1 shares_four:2
 osb_as_linux urest rest_one:2
 osb_as_linux unames names_one:2 names_two:2
 osb_as_linux ulimits limits_two:2
@@ -2502,7 +2507,7 @@ section "OMG-OS: a broken kernel is caught"
 # The scheduler never switches tasks away on a timer tick, and ring 0
 # ignores read-only pages. The second one forgets the SSE registers of the
 # task it switches to.
-sed 's/CO_QUANTUM) < 2 and/CO_QUANTUM) < 1000000 and/' \
+sed 's/ahead <= far \* tsc_per_us/0 == 0/' \
     tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
 sed 's/ | CR0_WP//' \
     tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
