@@ -91,7 +91,7 @@ osu_machine() {
         --add tests/os-unix/inside.sh=check/inside.sh --add tests/os-unix/check.toml=etc/services/check.toml \
         "${add[@]}" "$at/os" > "$at/build" 2>&1 || return 1
     osu_while_it_talks "$at.log" "$OSU_QEMU" -m 256M -display none -monitor none -no-reboot -serial "file:$at.log" \
-        -drive "format=raw,file=$at/os.img" < /dev/null > "$at/qemu" 2>&1
+        -drive "if=none,id=os,format=raw,file=$at/os.img" -device nvme,serial=os,drive=os < /dev/null > "$at/qemu" 2>&1
 }
 
 # Two machines beside each other, with about the same work.
