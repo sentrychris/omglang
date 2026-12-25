@@ -9,9 +9,7 @@
 #
 # Where another answer is right on OMG OS, tests/os-unix/NAME.differs has
 # it, as diff prints it: programs with the rights of their file's owner do
-# not exist there, a directory has no size and nothing counts its links, a
-# device has no number, /proc is no file system of its own, and there is no
-# /dev/full.
+# not exist there, and a directory has no size and nothing counts its links.
 #
 #   OS_UNIX="sed awk" tests/run.sh os-unix      only these scripts
 #
