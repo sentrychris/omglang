@@ -25,6 +25,8 @@ replaced it.
 | [17](0017-pages-kept-apart.md) | The browser keeps pages apart as the standards say, with Chromium as the judge | accepted; built |
 | [18](0018-values-that-hold-each-other.md) | Values that hold each other are looked for now and then | accepted; built |
 | [22](0022-names-in-an-open-folder.md) | A path can be a name in a folder that is open | accepted; built |
+| [24](0024-filesystem.md) | OMGFS 3: nothing is written over, everything has a checksum | accepted; built |
+| [25](0025-who-runs-next.md) | Whoever has had least of the processor runs next, and the kernel's memory grows | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

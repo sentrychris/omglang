@@ -5,7 +5,7 @@ rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
 changed since then rest on the suites they name; the last of them came
-with the desktop on 2026-12-25 (#156).
+with the new file system on 2026-12-25 (#173).
 
 | Level | Name | Means |
 | ----: | ---- | ----- |
@@ -60,9 +60,9 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 
 ## OMG OS
 
-Seen in QEMU, on its `pc` and `q35` boards. The suites are `os-boot` (345
-checks), `os-net` (173), `os-install`, `os-unix`, `os-self`, and `os-system`, which starts
-the whole system and uses it as a person would. All run on pull requests that
+Seen in QEMU, on its `pc` and `q35` boards. The suites are `os-boot`,
+`os-net`, `os-install`, `os-unix`, `os-self`, and `os-system`, which starts
+the whole system and uses it as a person would: about 1,600 checks. All run on pull requests that
 touch the system. Where a program calls the kernel, Linux is the
 reference: the same file runs on both and must print the same.
 
@@ -72,13 +72,13 @@ reference: the same file runs on both and must print the same.
 | Physical memory | 3 | All of it, up to 512 GiB by design; tried with 5 GiB | |
 | Memory protection | 3 | Each program in ring 3 in memory of its own; no page is both writable and executable, stacks have guard pages; the suite breaks these rules on purpose | A driver or a filesystem with a mistake in it can still do anything: they run in ring 0 |
 | Interrupts and timer | 3 | Message interrupts for disks, USB and network; PCs without the old timer | |
-| Scheduler | 3 | Preemptive, up to 16 processor cores under one kernel lock; `os-boot` starts up to 80 programs on 2, 3, 4 and 20 cores; a sleep ends within a third of a millisecond | Files, network and pipes wait for one another; no program can be tied to a core |
-| Processes and system calls | 3 | About 145 of Linux's calls: `fork`, `execve`, pipes, terminals, sessions, signals with handlers, job control. GNU bash and busybox run. 500 rounds of random calls by hand | No threads, no files mapped into memory (K28) |
+| Scheduler | 3 | Preemptive, up to 16 processor cores under one kernel lock; up to 1,024 tasks, and whoever has had least is next ([ADR 25](docs/adr/0025-who-runs-next.md)), with `nice` and programs tied to a core. Starting a program while 900 others run takes 3 ms. Waits end to the microsecond | One lock for the kernel; files wait for one another (K34) |
+| Processes and system calls | 3 | More than 200 of Linux's calls: `fork`, `execve`, threads, files in memory, shared libraries, `epoll`, timers, pipes, terminals, sessions, signals, job control, limits. GNU bash, busybox, Python, git and Perl as Ubuntu builds them printed the same as on Linux, by hand. Random calls from many programs at once in every run | No `inotify`, no `/proc/PID/fd` (K41); no extended attributes, no classes for real time |
 | Faults | 3 | A fault ends the program that made it, says what and where, and the rest goes on | |
 | ACPI, power | 3 | Switches off through the tables on both boards; the power button is heard; damaged tables are refused | No sleep, no battery |
 | Keyboard, mouse, USB | 3 | PS/2; xHCI with hubs, keyboards, mice and sticks that come and go | No other kind of USB controller, no touchpads beyond a mouse |
-| Disk drivers | 3 | IDE, SATA, NVMe and USB sticks, with interrupts; retries, disks that report errors | |
-| File system (OMGFS 2) | 3 | Folders, long names, files of any size, links, owners; power cut in the middle of writes on every run of `os-boot`, and no older file was lost | No hard links, no checksums of what is in files |
+| Disk drivers | 3 | IDE with DMA, SATA, NVMe, virtio and USB sticks, with interrupts; retries, disks that report errors, sticks that are pulled out | Only sectors of 512 bytes (K36) |
+| File system ([OMGFS 3](tools/os/OMGFS.md)) | 3 | Names of 255 bytes, files with several names, a checksum for every block, nothing written over that is still needed ([ADR 24](docs/adr/0024-filesystem.md)). Over 10,000 power cuts, one at each write, disks that refuse, and 1,400 disks made to do harm, in `os`; a second reader written from the description alone; power cuts in `os-boot` | Never on a real disk. Renaming takes twice as long as with the one before, `fsync` too |
 | Disks of other systems | 3 | FAT12, 16 and 32, MBR and GPT; `fsck.fat`, `mtools` and `sfdisk` are the judges | Not NTFS, exFAT or ext4 |
 | Network | 3 | IPv4 and IPv6, DHCP, TCP with selective acknowledgements, UDP, DNS; eight programs make the same socket calls here and on Linux and get the same answers; a program at the other end of the cable loses, repeats and forges packets; `ping`, `ip` and `netstat` of BusyBox run unchanged; `http_server.omg` serves pages to Linux | No multicast (K38), no DHCPv6; never in a real IPv6 network |
 | Firewall | 2 | Rules for who may call and be called, over both kinds of addresses; a whole system starts with one that lets nobody in; part of `os-net` | No review from outside |
@@ -89,7 +89,8 @@ reference: the same file runs on both and must print the same.
 | Users, passwords, permissions | 3 | [A login screen](tools/login/README.md), `admin`, a screen that locks; hashes compared with OpenSSL; `login` suite on Linux, the real thing in `os-system` ([ADR 10](docs/adr/0010-users-and-logging-in.md)) | No review from outside (K29) |
 | Building itself | 3 | `os-self`: on OMG OS, `omg` compiles its own source, and the result builds the kernel and a disk, both the same as on Linux, byte for byte; the disk starts and passes the self-test | The disk with the whole desktop takes too long there without KVM to be tested |
 | Installing | 3 | [The installer](tools/os/install/README.md) puts the system on a whole disk and erases what was there, after asking; in text or in a window. `os-install` starts from that disk alone | Not beside another system on the same disk; seen in QEMU only |
-| Updating, recovery | 0 | | I3 |
+| Encrypted disks | 3 | [LUKS2](tools/os/crypt/README.md) as Linux writes it, opened by `cryptsetup` and the other way round; the password is asked for before the system starts ([ADR 15](docs/adr/0015-encrypted-disks.md)); part of `os` and `os-boot` | Nobody outside has reviewed the cryptography |
+| Updating, recovery | 3 | Two systems on a disk; [an update](tools/os/update/README.md) is signed, tried once, and undone when it does not prove itself ([ADR 12](docs/adr/0012-updates-that-can-be-undone.md)); a disk that does not start can be repaired. `os` fails or loses every single write of an update and a repair once; `os-boot` does it from BIOS and UEFI | No key of the project, so no official updates (I9); no window for it (I8) |
 | The console of the kernel | 3 | What is on the screen until a program takes it, with commands for files, disks, programs and the network; used all through `os-boot` | Its font has no letters beyond ASCII |
 | Real hardware | 0 | No record of any machine it was tried on | Needs a person with a machine (T9) |
 
