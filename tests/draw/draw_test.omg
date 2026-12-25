@@ -1,0 +1,338 @@
+;;;omg
+
+# tests/draw/draw_test.omg
+#
+# Tests of the drawing library, tools/draw. Run from the root of the
+# repository:
+#
+#     omg --build tests/draw/draw_test.omg draw_test
+#     ./draw_test [folder for picture.png [--picture]]
+#
+# With --picture it draws that one and tests nothing, which is as much as
+# the VM does in a few seconds.
+#
+# What letters and kerning should be was worked out by other programs:
+# tests/draw/README.md.
+
+import "std/test" as test
+import "std/str" as str
+import "std/crypto" as crypto
+import "../../tools/lib/utf8.omg" as utf8
+import "../../tools/draw/font.omg" as font
+import "../../tools/draw/shape.omg" as shape
+import "../../tools/draw/canvas.omg" as canvas
+import "../../tools/draw/image.omg" as image
+import "../../tools/draw/symbols.omg" as symbols
+
+alloc t := test.suite("draw")
+alloc HERE := "tests/draw/"
+alloc FONTS := "tools/draw/fonts/"
+alloc BLACK := 0xFF000000
+
+proc fields(name) {
+    alloc out := []
+    for line in str.split_lines(read_file(HERE + name)) {
+        if line != "" {
+            append(out, str.split(line, " "))
+        }
+    }
+    return out
+}
+
+proc total(bytes) {
+    alloc sum := 0
+    for v in bytes { sum += v }
+    return sum
+}
+
+# A pixel of a coverage map by its place, 0 outside it.
+proc at(map, x, y) {
+    x -= map[2]
+    y -= map[3]
+    if x < 0 or y < 0 or x >= map[0] or y >= map[1] {
+        return 0
+    }
+    return map[4][y * map[0] + x]
+}
+
+# --- fonts ---------------------------------------------------------------------------
+
+proc test_kerning() {
+    alloc wrong := []
+    for p in fields("kerning.txt") {
+        alloc got := font.units_kern(font.load(FONTS + p[0] + ".ttf"), int(p[1]), int(p[2]))
+        if got != int(p[3]) {
+            append(wrong, list_join(p, " ") + f" got {got}")
+        }
+    }
+    t.eq(list_join(wrong, "; "), "", "pairs of letters are kerned as HarfBuzz does")
+}
+
+# Every pixel close to what FreeType makes of the letter at sixteen
+# times the size, and the average much closer.
+proc test_letters() {
+    for p in fields("letters.txt") {
+        alloc f := font.fine(font.sized(font.load(FONTS + p[0] + ".ttf"), int(p[1]), false, false))
+        alloc want := [int(p[3]), int(p[4]), int(p[5]), int(p[6]), [int(v) for v in p[7:]]]
+        alloc got := font.glyph(f, int(p[2]))
+        alloc worst := 0
+        alloc sum := 0
+        for y in want[3] - 2..want[3] + want[1] + 2 {
+            for x in want[2] - 2..want[2] + want[0] + 2 {
+                alloc d := abs(at(got, x, y) - at(want, x, y))
+                sum += d
+                worst := d > worst ? d : worst
+            }
+        }
+        t.check(worst <= 28 and sum <= want[0] * want[1] * 2, f"{p[0]} {p[2]} at {p[1]} looks right (worst {worst}, sum {sum})")
+    }
+}
+
+proc test_text() {
+    alloc f := font.own("ui", 14, false, false)
+    alloc list := utf8.cps("AVATAR To, Wave")
+    alloc n := length(list)
+    alloc places := font.places(f, list, 0, n)
+    t.eq(length(places), n + 1, "a place for every letter and one for the end")
+    t.eq(places[n], font.measure(f, list, 0, n), "the last place is the width")
+    alloc loose := 0.0
+    for c in list { loose += font.advance(f, c) }
+    t.check(places[n] < loose - 5, "kerning brings the letters of AVATAR together")
+    canvas.resize(200, 30)
+    t.approx(canvas.text(f, list, 0, n, 3.25, 20, BLACK), 3.25 + places[n], 0.000001, "text() ends where measure() says")
+
+    alloc whole := font.sized(f.face, 14, false, false)
+    t.eq(font.measure(whole, list, 0, n), floor(font.measure(whole, list, 0, n)), "a font that is not fine has whole widths")
+    t.eq(font.kern(whole, 65, 86), 0, "... and no kerning")
+
+    # the four shifts of a letter cover the same surface
+    alloc l0 := total(font.glyph_at(f, 111, 0)[4])
+    for q in 1..4 {
+        t.check(abs(total(font.glyph_at(f, 111, q)[4]) - l0) < 60, f"an o moved by {q} quarters is as heavy")
+    }
+
+    alloc s := "A window title that is too long"
+    t.eq(font.fit(f, s, 1000), s, "fit() leaves what fits")
+    alloc cut := font.fit(f, s, 100)
+    alloc cl := utf8.cps(cut)
+    t.check(font.measure(f, cl, 0, length(cl)) <= 100 and length(cl) > 10, "fit() cuts to the width")
+    t.eq(cl[length(cl) - 1], 0x2026, "... and ends in an ellipsis")
+    t.check(cl[length(cl) - 2] != 32, "... that does not follow a space")
+    t.eq(font.fit(f, s, 2), "", "... or gives nothing where nothing fits")
+    t.eq(font.fit(f, "", 0), "", "fit() of an empty text")
+
+    alloc mono := font.own("mono", 13, false, false)
+    font.own("mono", 20, false, false)
+    t.eq(length(mono.face.sizes), 2, "a font file is read once, whatever the size")
+    t.eq(font.advance(mono, 105), font.advance(mono, 87), "i and W are as wide in the mono font")
+    t.eq(font.advance(f, 0x200B), 0, "a zero width space has no width")
+    # Inter has a check mark, Liberation Mono does not
+    t.check(font.glyph(mono, 0x2713)[0] > 0, "a character the font lacks comes from another")
+}
+
+# A font file with bytes changed or missing may draw nonsense or
+# nothing, but the program goes on.
+proc test_damaged_fonts() {
+    alloc h := file_open(FONTS + "Inter-Regular.ttf", "rb")
+    alloc good := file_read(h)
+    file_close(h)
+    alloc seed := 12345
+    alloc read := 0
+    for turn in 0..60 {
+        alloc b := good[:]
+        if turn % 4 == 0 {
+            seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            b := good[:seed % length(good)]
+        }
+        for i in 0..40 {
+            seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+            # half of them in the first tables, where they do most harm
+            alloc p := (seed >> 8) % (i % 2 == 0 ? 2000 : length(b))
+            if p < length(b) {
+                b[p] := seed & 255
+            }
+        }
+        alloc face := false
+        try {
+            face := font.parse(b, 0)
+        } except e { }
+        if face != false {
+            read += 1
+            alloc f := font.fine(font.sized(face, 12, false, false))
+            for c in [65, 86, 103, 0x416, 0x2713] {
+                font.glyph(f, c)
+                font.advance(f, c)
+                font.kern(f, 65, c)
+            }
+        }
+    }
+    t.check(read > 5, f"damaged fonts do no harm ({read} of 60 could still be read)")
+}
+
+# --- shapes --------------------------------------------------------------------------
+
+proc test_shapes() {
+    t.eq(shape.cover([shape.rect(2, 3, 4, 2)])[4][0:4], [255, 255, 255, 255], "a rectangle on whole pixels is solid")
+    t.eq(at(shape.cover([shape.rect(0.5, 0, 1, 1)]), 0, 0), 128, "half a pixel is half covered")
+    alloc disc := shape.cover([shape.circle(20, 20, 10)])
+    t.approx(total(disc[4]) / 255.0, 314.159, 0.6, "a circle has the surface of one")
+    alloc ring := shape.cover([shape.circle(20, 20, 10), shape.hole(shape.circle(20, 20, 6))])
+    t.approx(total(ring[4]) / 255.0, 314.159 - 113.097, 0.6, "a hole is cut out")
+    alloc round := shape.cover([shape.rounded(1, 1, 30, 20, 5)])
+    t.approx(total(round[4]) / 255.0, 600 - 100 + 78.54, 0.6, "round corners take away what they should")
+    # which way a line is drawn, or the points of a corner go, is no matter
+    t.eq(shape.cover([shape.line(1, 1, 9, 5, 2)]), shape.cover([shape.line(9, 5, 1, 1, 2)]), "a line is the same from both ends")
+    t.eq(shape.cover([shape.poly([0, 0, 8, 0, 4, 6])]), shape.cover([shape.poly([4, 6, 8, 0, 0, 0])]), "corners may go either way round")
+    alloc twice := [shape.rect(0.5, 0, 4, 4), shape.rect(0.5, 0, 4, 4)]
+    t.eq(at(shape.union(twice), 0, 1), 128, "union() counts what lies over one another once")
+    t.eq(shape.cover([])[0], 0, "no curves cover nothing")
+    t.eq(shape.union([shape.line(3, 3, 3, 3, 1)])[0], 0, "a line of no length neither")
+
+    alloc soft := shape.blur(shape.cover([shape.rect(0, 0, 40, 30)]), 3)
+    t.check(abs(total(soft[4]) - 40 * 30 * 255) < 40 * 30 * 3, "a shadow is as heavy as what casts it")
+    t.eq(at(soft, 20, 15), 255, "... solid in the middle")
+    t.check(abs(at(soft, 0, 15) + at(soft, -1, 15) - 255) <= 2, "... and half as dark at the edge")
+    t.eq(at(soft, -5, 15), at(soft, 44, 15), "... the same on both sides")
+}
+
+proc test_symbols() {
+    for name in symbols.POINTERS {
+        alloc p := symbols.pointer(name, 1.0)
+        alloc big := symbols.pointer(name, 2.0)
+        t.check(total(p.edge[4]) > total(p.body[4]) and total(p.body[4]) > 0, f"pointer {name}: the edge goes around the body")
+        t.approx(total(big.body[4]) * 1.0 / total(p.body[4]), 4.0, 0.05, f"pointer {name}: twice the size is four times the surface")
+    }
+    for name2 in symbols.MARKS {
+        for size in [10, 13, 24] {
+            alloc m := symbols.mark(name2, size)
+            t.check(m[2] >= 0 and m[3] >= 0, f"mark {name2} starts inside its square")
+            alloc outside := 0
+            for y in 0..m[1] {
+                for x in 0..m[0] {
+                    if x + m[2] >= size or y + m[3] >= size { outside += m[4][y * m[0] + x] }
+                }
+            }
+            t.eq(outside, 0, f"mark {name2} stays inside {size} pixels")
+        }
+    }
+    t.raises(proc() { symbols.pointer("nose", 1.0) }, "RuntimeError", "an unknown pointer is refused")
+}
+
+# --- pictures ------------------------------------------------------------------------
+
+proc test_canvas() {
+    alloc a := canvas.make(40, 30)
+    alloc b := canvas.make(10, 10)
+    canvas.target(a)
+    canvas.clip(5, 5, 20, 20)
+    t.eq(canvas.target(b) == a, true, "target() returns the picture before")
+    t.eq([canvas.width(), canvas.height()], [10, 10], "... and changes to the new one")
+    canvas.fill(0, 0, 100, 100, 0xFF112233)
+    canvas.target(a)
+    t.eq(canvas.get_clip(), [5, 5, 20, 20], "a picture keeps its clip")
+    t.eq(a.px[0], 0xFFFFFF, "drawing into one leaves the other alone")
+    canvas.paste(b, 15, 2)
+    t.eq([a.px[4 * 40 + 16], a.px[5 * 40 + 16], a.px[5 * 40 + 19], a.px[5 * 40 + 20]],
+         [0xFFFFFF, 0x112233, 0x112233, 0xFFFFFF], "paste() stops at the clip")
+    canvas.paste(b, -50, -50)
+    canvas.paste(b, 500, 500)
+
+    # the same shape laid over the same picture, as numbers and as bytes
+    alloc c := canvas.make(32, 24)
+    canvas.target(c)
+    canvas.gradient(0, 0, 32, 24, 135, [[0xFF204060, 0.0], [0xFFF0C040, 1.0]])
+    alloc stride := 40 * 4
+    alloc out := bytes_repeat(7, stride * 24)
+    canvas.to_bgrx(0, 0, 32, 24, out, 0, stride)
+    t.eq([out[0] | (out[1] << 8) | (out[2] << 16), out[32 * 4]], [c.px[0], 7], "to_bgrx() copies, and only its rectangle")
+    alloc map := shape.cover([shape.circle(8, 8, 7.3)])
+    for spot in [[4, 3, 0xFF3366CC], [-5, -6, 0x80FFFFFF], [26, 18, 0x40000000], [200, 200, 0xFF000000]] {
+        canvas.over(map, spot[0], spot[1], spot[2])
+        canvas.over_bgrx(map, spot[0], spot[1], spot[2], out, stride, [0, 0, 32, 24])
+    }
+    alloc differ := 0
+    for y in 0..24 {
+        for x in 0..32 {
+            alloc o := y * stride + x * 4
+            alloc v := out[o] | (out[o + 1] << 8) | (out[o + 2] << 16)
+            for shift in [0, 8, 16] {
+                if abs(((v >> shift) & 255) - ((c.px[y * 32 + x] >> shift) & 255)) > 1 { differ += 1 }
+            }
+        }
+        if out[y * stride + 32 * 4] != 7 { differ += 1000 }
+    }
+    t.eq(differ, 0, "over_bgrx() does what over() does, and stays inside its clip")
+}
+
+proc test_images() {
+    alloc flat := bytes_repeat(0, 9 * 7 * 4)
+    for i in 0..9 * 7 {
+        flat[i * 4] := 200
+        flat[i * 4 + 1] := 100
+        flat[i * 4 + 2] := 50
+        flat[i * 4 + 3] := i % 9 < 4 ? 255 : 0
+        if i % 9 >= 4 { flat[i * 4] := 0 }       # another colour where nobody sees it
+    }
+    for size in [[20, 20], [4, 3], [9, 20], [3, 21], [9, 7], [1, 1]] {
+        alloc r := image.resize([9, 7, flat], size[0], size[1])
+        t.eq([r[0], r[1], length(r[2])], [size[0], size[1], size[0] * size[1] * 4], f"resize() to {size}")
+        alloc odd := 0
+        for i2 in 0..size[0] * size[1] {
+            if r[2][i2 * 4 + 3] > 0 and (r[2][i2 * 4] < 199 or r[2][i2 * 4 + 1] != 100) { odd += 1 }
+        }
+        t.eq(odd, 0, "... what is see-through does not colour the edge")
+    }
+    # columns 0, 1, 2 ... 99: cover() must take the middle ones
+    alloc wide := bytes_repeat(255, 100 * 20 * 4)
+    for k in 0..100 * 20 { wide[k * 4] := k % 100 }
+    alloc c := image.cover([100, 20, wide], 40, 40)
+    t.eq([c[0], c[1]], [40, 40], "cover() has the size asked for")
+    t.check(abs(c[2][0] - 40) <= 1 and abs(c[2][39 * 4] - 59) <= 1, "... and shows the middle")
+}
+
+# One picture with a bit of everything, whose pixels must be the same on
+# every machine and every back end.
+proc picture() {
+    canvas.resize(260, 150)
+    canvas.gradient(0, 0, 260, 150, 160, [[0xFF2B5876, 0.0], [0xFF9FC5D8, 1.0]])
+    canvas.over(shape.blur(shape.cover([shape.rounded(0, 0, 200, 110, 8)]), 4), 20, 20, 0x70000000)
+    canvas.over(shape.cover([shape.rounded(20, 16, 200, 110, 8)]), 0, 0, 0xFFFAFAFA)
+    alloc ui := font.own("ui", 13, false, false)
+    alloc bold := font.own("ui", 13, true, false)
+    canvas.write(bold, font.fit(bold, "AVATAR: The Way of Type, a long title", 120), 30, 34, 0xFF202020)
+    alloc x := 156
+    for m in symbols.MARKS {
+        if m != "restore" {
+            canvas.over(symbols.mark(m, 10), x, 25, 0xFF404040)
+            x += 20
+        }
+    }
+    canvas.write(ui, "To Wave \u2014 na\u00EFve \u0416\u03A9 \u2192 \u2713", 30, 56, 0xFF303030)
+    canvas.write(font.own("serif", 15.5, false, true), "Serif, leaning", 30, 76, 0xFF1A5276)
+    canvas.write(font.own("mono", 12, true, false), "if x != 0 {}", 30, 94, 0xFF7D3C98)
+    canvas.write(font.own("sans", 11, true, true), "Sans 0123", 130, 94, 0xFF117A65)
+    canvas.over(shape.cover([shape.rounded(30, 100, 60, 20, 5)]), 0, 0, 0xFF1976D2)
+    canvas.write(bold, "Save", 46, 114, 0xFFFFFFFF)
+    alloc p := symbols.pointer("arrow", 1.5)
+    canvas.over(p.edge, 80, 108, 0xFFFFFFFF)
+    canvas.over(p.body, 80, 108, 0xFF000000)
+    if length(args) > 1 {
+        canvas.save_png(args[1] + "/picture.png")
+    }
+    alloc out := bytes_repeat(0, 260 * 150 * 4)
+    canvas.to_bgrx(0, 0, 260, 150, out, 0, 260 * 4)
+    emit f"picture {hex(crypto.crc32(out))}"
+}
+
+picture()
+if length(args) < 3 or args[2] != "--picture" {
+    test_kerning()
+    test_letters()
+    test_text()
+    test_damaged_fonts()
+    test_shapes()
+    test_symbols()
+    test_canvas()
+    test_images()
+    t.finish()
+}

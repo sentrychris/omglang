@@ -35,6 +35,7 @@ BESIDE=(
     http
     db
     browser
+    draw
     gb
     gba
     process
