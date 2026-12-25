@@ -1,11 +1,12 @@
 # tools/os/kernel/locks.omg
 #
-# Locks on files that programs agree on, as flock has them (raw-mode x86-64).
-# They keep nobody from the file itself, only from having the same lock.
+# Locks on files that programs agree on (raw-mode x86-64). They keep nobody from the
+# file itself, only from having the same lock. Either one has it alone, or any number
+# share it.
 #
-# A lock belongs to an open file, with all the descriptors that dup and fork have
-# made of it, and goes when the last of them is closed. Either one has it alone,
-# or any number share it.
+# Those of flock are for a whole file. Such a lock belongs to an open file, with all the
+# descriptors that dup and fork have made of it, and goes when the last of them is
+# closed. Those of fcntl are further down.
 
 alloc LK_NEXT          := 0
 alloc LK_FILE          := 8               # what is locked: see lock_file
@@ -122,5 +123,307 @@ proc sys_flock(p, fd, how) {
     }
     hal_irq_restore(flags)
     if r != 0 { kfree(k) }
+    return r
+}
+
+# === Parts of Files =========================================================
+#
+# With fcntl a program locks bytes, from one to another, also where the file has none
+# yet. Such a lock belongs to the program, and all of its locks on a file go as soon as it
+# closes any descriptor of that file. Or it belongs to an open file (F_OFD_*), and then it
+# goes with that. Who has a part and asks for it again, in the same way or another, has
+# it the new way.
+
+alloc RL_NEXT          := 0
+alloc RL_FILE          := 8               # what is locked: see lock_file
+alloc RL_OWNER         := 16              # a program or an open file
+alloc RL_FIRST         := 24              # the first and the last byte
+alloc RL_LAST          := 32
+alloc RL_ALONE         := 40              # 1: for writing
+alloc RL_PID           := 48              # -1 for one of an open file
+alloc RL_SIZE          := 56
+
+alloc FLOCK_SIZE       := 32              # struct flock
+alloc F_RDLCK          := 0
+alloc F_WRLCK          := 1
+alloc F_UNLCK          := 2
+alloc F_OFD            := 31              # F_OFD_GETLK and so on are so much more
+
+alloc RLOCKS_MOST      := 8192            # of all programs together: every call looks through them
+alloc RLOCK_END        := 0x7FFFFFFFFFFFFFFF
+
+alloc rlock_locks      := 0               # those that are held
+alloc rlock_waits      := 0               # and those that somebody waits for, with the same fields
+alloc rlock_count      := 0
+
+proc rlock_meets(k, file, first, last) {
+    return __peek64(k + RL_FILE) == file and __peek64(k + RL_FIRST) <= last and __peek64(k + RL_LAST) >= first
+}
+
+# The first lock that is in the way of this one, or 0.
+proc rlock_in_the_way(want) {
+    alloc k := rlock_locks
+    loop k != 0 {
+        if rlock_meets(k, __peek64(want + RL_FILE), __peek64(want + RL_FIRST), __peek64(want + RL_LAST)) != 0 and __peek64(k + RL_OWNER) != __peek64(want + RL_OWNER) {
+            if (__peek64(k + RL_ALONE) | __peek64(want + RL_ALONE)) != 0 { return k }
+        }
+        k := __peek64(k + RL_NEXT)
+    }
+    return 0
+}
+
+# Whether this program would wait for one that waits for it, perhaps through others.
+proc rlock_goes_round(want) {
+    alloc other := rlock_in_the_way(want)
+    alloc steps := 0
+    loop other != 0 and steps < 64 {
+        alloc who := __peek64(other + RL_OWNER)
+        if who == __peek64(want + RL_OWNER) {
+            return 1
+        }
+        other := 0
+        alloc w := rlock_waits
+        loop w != 0 {
+            if __peek64(w + RL_OWNER) == who {
+                other := rlock_in_the_way(w)
+                break
+            }
+            w := __peek64(w + RL_NEXT)
+        }
+        steps += 1
+    }
+    return 0
+}
+
+# Take one out of the list whose first one is `list`. Returns the new first one.
+proc rlock_unlink(list, k) {
+    if list == k {
+        return __peek64(k + RL_NEXT)
+    }
+    alloc at := list
+    loop __peek64(at + RL_NEXT) != k {
+        at := __peek64(at + RL_NEXT)
+    }
+    __poke64(at + RL_NEXT, __peek64(k + RL_NEXT))
+    return list
+}
+
+proc rlock_forget(k) {
+    rlock_locks := rlock_unlink(rlock_locks, k)
+    rlock_count -= 1
+    return kfree(k)
+}
+
+proc rlock_add(k) {
+    __poke64(k + RL_NEXT, rlock_locks)
+    rlock_locks := k
+    rlock_count += 1
+    return 0
+}
+
+# Give the owner of `new` this part in the new way: `keep` 0 for not at all. What it has
+# there already goes, or gets shorter, or becomes one with it. A lock out of whose middle
+# something is taken is two afterwards: that is what `spare` is for. Both are used or freed
+# here. Interrupts are off.
+proc rlock_change(new, spare, keep) {
+    alloc file := __peek64(new + RL_FILE)
+    alloc first := __peek64(new + RL_FIRST)
+    alloc last := __peek64(new + RL_LAST)
+    alloc k := rlock_locks
+    loop k != 0 {
+        alloc next := __peek64(k + RL_NEXT)
+        alloc from := __peek64(k + RL_FIRST)
+        alloc to := __peek64(k + RL_LAST)
+        if __peek64(k + RL_OWNER) != __peek64(new + RL_OWNER) or __peek64(k + RL_FILE) != file {
+            k := next
+            continue
+        }
+        if keep != 0 and __peek64(k + RL_ALONE) == __peek64(new + RL_ALONE) {
+            # The same way, and they touch: one lock.
+            if from - 1 <= last and first - 1 <= to {
+                first := min2(first, from)
+                last := max2(last, to)
+                rlock_forget(k)
+            }
+        } elif from <= last and to >= first {
+            if from < first and to > last {
+                __memcpy(spare, k, RL_SIZE)
+                __poke64(spare + RL_FIRST, last + 1)
+                rlock_add(spare)
+                spare := 0
+                __poke64(k + RL_LAST, first - 1)
+            } elif from < first {
+                __poke64(k + RL_LAST, first - 1)
+            } elif to > last {
+                __poke64(k + RL_FIRST, last + 1)
+            } else {
+                rlock_forget(k)
+            }
+        }
+        k := next
+    }
+    __poke64(new + RL_FIRST, first)
+    __poke64(new + RL_LAST, last)
+    if keep != 0 { rlock_add(new) } else { kfree(new) }
+    kfree(spare)
+    return sched_wake(CHAN_LOCKS)
+}
+
+# All locks of this owner on the file, or with 0 on any, go.
+proc rlocks_drop(owner, file) {
+    if rlock_locks == 0 {
+        return 0
+    }
+    alloc flags := hal_irq_save()
+    alloc k := rlock_locks
+    alloc gone := 0
+    loop k != 0 {
+        alloc next := __peek64(k + RL_NEXT)
+        if __peek64(k + RL_OWNER) == owner and (file == 0 or __peek64(k + RL_FILE) == file) {
+            rlock_forget(k)
+            gone := 1
+        }
+        k := next
+    }
+    if gone != 0 { sched_wake(CHAN_LOCKS) }
+    hal_irq_restore(flags)
+    return 0
+}
+
+# Where the part of a struct flock at `at` begins and ends, into `want`. 0, or an error.
+proc rlock_read(d, at, want) {
+    alloc whence := __peek16(at + 2)
+    alloc start := __peek64(at + 8)
+    alloc length := __peek64(at + 16)
+    alloc kind := __peek64(d + FD_KIND)
+    alloc base := 0
+    if whence == 1 {
+        base := __peek64(d + FD_POS)
+    } elif whence == 2 {
+        if kind == FD_DISK { base := __peek64(__peek64(d + FD_FILE) + OF_LEN) }
+    } elif whence != 0 {
+        return 0 - EINVAL
+    }
+    if start > RLOCK_END - base {
+        return 0 - EOVERFLOW
+    }
+    start += base
+    if start < 0 {
+        return 0 - EINVAL
+    }
+    alloc last := RLOCK_END
+    if length > 0 {
+        if length - 1 > RLOCK_END - start {
+            return 0 - EOVERFLOW
+        }
+        last := start + length - 1
+    } elif length < 0 {                         # the bytes before
+        if start + length < 0 {
+            return 0 - EINVAL
+        }
+        last := start - 1
+        start += length
+    }
+    __poke64(want + RL_FIRST, start)
+    __poke64(want + RL_LAST, last)
+    return 0
+}
+
+# F_GETLK (5), F_SETLK (6) and F_SETLKW (7), which waits, and the same for open files.
+proc sys_rlock(p, d, command, uflock) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc ofd := command > F_OFD
+    if ofd { command -= F_OFD }
+    if copy_from_user(space, buf, uflock, FLOCK_SIZE) == 0 {
+        return 0 - EFAULT
+    }
+    alloc how := __peek16(buf)
+    if ofd and __peek32(buf + 24) != 0 {
+        return 0 - EINVAL
+    }
+    if how > F_UNLCK or (command == 5 and how == F_UNLCK) {
+        return 0 - EINVAL
+    }
+    alloc want := kcalloc(RL_SIZE)
+    alloc spare := kcalloc(RL_SIZE)
+    if want == 0 or spare == 0 or rlock_count > RLOCKS_MOST {
+        kfree(want)
+        kfree(spare)
+        return 0 - ENOLCK
+    }
+    alloc r := rlock_read(d, buf, want)
+    __poke64(want + RL_FILE, lock_file(d))
+    __poke64(want + RL_ALONE, how == F_WRLCK)
+    if ofd {
+        __poke64(want + RL_OWNER, d)
+        __poke64(want + RL_PID, -1)
+    } else {
+        __poke64(want + RL_OWNER, __peek64(p + P_LEAD))
+        __poke64(want + RL_PID, prog_pid(p))
+    }
+    alloc access := __peek64(d + FD_FLAGS) & O_ACCMODE
+    if r == 0 and command != 5 and ((how == F_RDLCK and access == O_WRONLY) or (how == F_WRLCK and access == 0)) {
+        r := 0 - EBADF
+    }
+    if r != 0 {
+        kfree(want)
+        kfree(spare)
+        return r
+    }
+
+    alloc flags := hal_irq_save()
+    if command == 5 {
+        alloc k := rlock_in_the_way(want)
+        __poke16(buf, F_UNLCK)
+        if k != 0 {
+            __poke16(buf, __peek64(k + RL_ALONE))
+            __poke16(buf + 2, 0)
+            __poke64(buf + 8, __peek64(k + RL_FIRST))
+            __poke64(buf + 16, __peek64(k + RL_LAST) - __peek64(k + RL_FIRST) + 1)
+            if __peek64(k + RL_LAST) == RLOCK_END { __poke64(buf + 16, 0) }
+            __poke32(buf + 24, __peek64(k + RL_PID))
+        }
+        hal_irq_restore(flags)
+        kfree(want)
+        kfree(spare)
+        if copy_to_user(space, uflock, buf, FLOCK_SIZE) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    if how != F_UNLCK { r := rlock_wait(p, want, command == 7, ofd) }
+    if r == 0 {
+        rlock_change(want, spare, how != F_UNLCK)
+    }
+    hal_irq_restore(flags)
+    if r != 0 {
+        kfree(want)
+        kfree(spare)
+    }
+    return r
+}
+
+# Until nobody is in the way of this lock. Interrupts are off.
+proc rlock_wait(p, want, patient, ofd) {
+    if rlock_in_the_way(want) == 0 {
+        return 0
+    }
+    if patient == 0 {
+        return 0 - EAGAIN
+    }
+    alloc r := 0
+    __poke64(want + RL_NEXT, rlock_waits)
+    rlock_waits := want
+    loop r == 0 and rlock_in_the_way(want) != 0 {
+        if ofd == 0 and rlock_goes_round(want) != 0 {
+            r := 0 - EDEADLK
+        } elif called_away(p) != 0 {
+            r := cut_short(0)
+        } else {
+            sched_wait(CHAN_LOCKS, -1)
+        }
+    }
+    rlock_waits := rlock_unlink(rlock_waits, want)
     return r
 }
