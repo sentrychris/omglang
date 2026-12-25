@@ -90,6 +90,9 @@ say saved
 ps -e -o user=,comm= > /check/running
 { namesd status; cat /etc/resolv.conf; } > /check/names 2>&1
 ls -l /home /run/user /home/ada/note.txt > /check/owners
+until_said 'button "Text editor - Help" \[open\]'
+man -f ls > /check/man
+say helped
 until ls /home/ada/Pictures/*.png > /dev/null 2>&1; do sleep 0.2; done
 ls -l /home/ada/Pictures | sed 1d > /check/pictures
 cp /home/ada/Pictures/*.png /check/screen.png

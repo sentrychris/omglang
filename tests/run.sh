@@ -59,6 +59,7 @@ BESIDE=(
     drag
     init
     monitor
+    help
     pictures
     music
     films
