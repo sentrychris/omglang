@@ -29,6 +29,11 @@ prints its part when it is done. `conformance`, `parity`, `bench` and
 `rebuild` run after the others. On four processors a full run takes
 about four minutes.
 
+A suite that takes longer than 25 minutes (`OMG_TEST_LIMIT`, in seconds)
+is ended and counts as failed, with what it had printed and what it was
+doing. In a suite, `within SECONDS COMMAND...` does the same for one
+command: use it for programs that wait for others.
+
 After changing anything under `src/`, run `scripts/build.sh` first:
 the tests exercise `bin/omg`.
 

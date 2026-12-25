@@ -890,8 +890,16 @@ show(proc() { return run(["pwd"], {uid: 12345, gid: 5}, {dir: d}) })
 show(proc() { return run(["no-such-program"], {uid: 12345, gid: 5}, {}) })
 # A terminal belongs to who works at it.
 alloc p := process_start(["sh", "-c", "test -O \"$(tty)\" && echo mine"], {pty: true, user: {uid: 12345, gid: 77}})
-alloc code := process_wait(p.process, -1)
-emit [code, bytes_to_string(to_bytes(pty_read(p.pty)))[0:4]]
+# Read first: on macOS a program does not end before what it wrote to its
+# terminal has been read.
+alloc said := ""
+loop true {
+    alloc more := pty_read(p.pty)
+    if more == false { break }
+    if more == "" { sleep_ms(5) }
+    said := said + more
+}
+emit [process_wait(p.process, -1), said[0:4]]
 pty_close(p.pty)
 files.remove_tree(d)
 emit file_info(d) == none
@@ -949,10 +957,11 @@ ValueError"
     fi
     for way in $users_ways; do
         if [ "$way" = interpreted ]; then
-            got=$($as_root "$OMG_NATIVE" --vm "$TMPDIR_TEST/as_user.omg" "$users_dir" 2>&1)
+            within 120 $as_root "$OMG_NATIVE" --vm "$TMPDIR_TEST/as_user.omg" "$users_dir"
         else
-            got=$($as_root "$TMPDIR_TEST/as_user-$way" "$users_dir" 2>&1)
-        fi
+            within 120 $as_root "$TMPDIR_TEST/as_user-$way" "$users_dir"
+        fi > "$TMPDIR_TEST/as_user.out" 2>&1
+        got=$(cat "$TMPDIR_TEST/as_user.out")
         assert_eq "a program as another user, and its files${as_root:+, with sudo} ($way)" "$expected" "$got"
     done
     $as_root rm -rf "$users_dir"

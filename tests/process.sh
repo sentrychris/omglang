@@ -24,7 +24,9 @@ process_check() {
     dir=$(mktemp -d "${TMPDIR:-/tmp}/omgp.XXXXXX")
     [ -n "$OMG_WINDOWS" ] && command -v cygpath >/dev/null 2>&1 && dir=$(cygpath -m "$dir")
     # With nothing masked, a file has the permissions its program gave it.
-    out=$(umask 000; OMG_TEST_SET=yes "$@" "$dir" "$@" 2>&1 | tr -d '\r')
+    # Into a file: a child that is left over would hold a pipe open.
+    (umask 000; OMG_TEST_SET=yes within 180 "$@" "$dir" "$@") > "$PROC_W/said" 2>&1
+    out=$(tr -d '\r' < "$PROC_W/said")
     if [ "$(printf '%s\n' "$out" | tail -n 1)" = "all passed" ]; then
         pass "$name: $(printf '%s\n' "$out" | grep -c '^ok: ') checks ($label)"
     else

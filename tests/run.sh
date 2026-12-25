@@ -101,7 +101,7 @@ source tests/lib.sh
 require_native_toolchain
 
 trap 'rm -rf "$TMPDIR_TEST"' EXIT
-trap '[ -z "$SIDE_PIDS" ] || kill $SIDE_PIDS; exit 130' INT TERM
+trap 'for pid in $SIDE_PIDS; do end_tree "$pid" >/dev/null; done; exit 130' INT TERM
 
 START=$(date +%s)
 echo "OMG test suite"
