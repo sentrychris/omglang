@@ -43,6 +43,18 @@ else
     fail "tools/os/build_os.omg passes --check with 0 diagnostics" "rc=$chk_rc out=$chk_out"
 fi
 
+# Who sleeps on a channel is woken by its number, so two with the same one wake each
+# other. The devices' interrupts have a range, from CHAN_MSI on.
+chan_twice=$(cat tools/os/kernel/*.omg | awk '
+    $1 == "alloc" && $2 ~ /^CHAN_/ { n[$2] = $4 }
+    $1 == "alloc" && $2 == "MSI_MOST" { most = $4 }
+    END {
+        for (a in n) for (b in n) if (a < b && n[a] == n[b]) print a " and " b
+        for (a in n) if (a != "CHAN_MSI" && n[a] >= n["CHAN_MSI"] && n[a] < n["CHAN_MSI"] + most) print a " and an interrupt"
+        if (!("CHAN_MSI" in n) || most == 0) print "nothing found"
+    }')
+assert_eq "every kind of waiting in the kernel has its own number" "" "$chan_twice"
+
 # Copy the sources beside the temporary AOT-built builder so module_file
 # resolution finds them without writing build artifacts into tools/os/.
 rm -rf "$OS_W/kernel" "$OS_W/efi"
