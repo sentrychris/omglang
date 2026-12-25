@@ -1,0 +1,247 @@
+# tools/os/kernel/net_test.omg
+#
+# The network's own tests, and the other end for tests that run outside.
+#
+# With net=echo on the command line the machine answers on UDP port 7 and TCP
+# port 7 (RFC 862), and calls back whoever asks for it on UDP port 8. That is
+# what tests/os-net talks to.
+
+# === UDP Echo ===============================================================
+
+proc daemon_echo() {
+    alloc buf := kcalloc(UDP_MAX)
+    alloc from := kcalloc(16)
+    alloc sk := udp_open(7)
+    if buf == 0 or from == 0 or sk <= 0 {
+        return 0
+    }
+    loop 1 {
+        alloc n := udp_recv(sk, buf, UDP_MAX, from, -1)
+        if n >= 0 {
+            udp_send(sk, __peek64(from), __peek64(from + 8), buf, n)
+        }
+    }
+    return 0
+}
+
+# === TCP Echo ===============================================================
+#
+# One task serves every connection. It never waits for one of them, only for
+# something to happen anywhere.
+
+alloc ECHO_MAX          := 16
+alloc ECHO_STRIDE       := 40              # socket, buffer, from, to, ended
+alloc ECHO_BUF          := 8192
+
+# Move what can be moved. Returns 1 if anything was, and closes the connection
+# when it is over.
+proc echo_serve(c) {
+    alloc sk := __peek64(c)
+    alloc buf := __peek64(c + 8)
+    alloc from := __peek64(c + 16)
+    alloc to := __peek64(c + 24)
+    if from == to and __peek64(c + 32) == 0 {
+        alloc n := stream_recv(sk, buf, ECHO_BUF, 0)
+        if n == NET_EAGAIN {
+            return 0
+        }
+        if n < 0 {
+            stream_close(sk)
+            __poke64(c, 0)
+            return 1
+        }
+        if n == 0 {
+            stream_close(sk)                   # everything was sent back already
+            __poke64(c, 0)
+            return 1
+        }
+        from := 0
+        to := n
+        __poke64(c + 24, to)
+    }
+    alloc n := stream_send(sk, buf + from, to - from, 0)
+    if n == NET_EAGAIN {
+        __poke64(c + 16, from)
+        return 0
+    }
+    if n < 0 {
+        stream_close(sk)
+        __poke64(c, 0)
+        return 1
+    }
+    __poke64(c + 16, from + n)
+    return 1
+}
+
+proc echo_add(table, sk) {
+    alloc i := 0
+    loop i < ECHO_MAX {
+        alloc c := table + i * ECHO_STRIDE
+        if __peek64(c) == 0 {
+            __poke64(c, sk)
+            __poke64(c + 16, 0)
+            __poke64(c + 24, 0)
+            return 1
+        }
+        i += 1
+    }
+    stream_close(sk)
+    return 0
+}
+
+proc daemon_echo_tcp() {
+    alloc table := kcalloc(ECHO_MAX * ECHO_STRIDE)
+    alloc bufs := kcalloc(ECHO_MAX * ECHO_BUF)
+    alloc ask := kcalloc(64)
+    alloc udp := udp_open(8)
+    alloc listener := stream_open()
+    if table == 0 or bufs == 0 or ask == 0 or udp <= 0 or listener <= 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < ECHO_MAX {
+        __poke64(table + i * ECHO_STRIDE + 8, bufs + i * ECHO_BUF)
+        i += 1
+    }
+    if stream_bind(listener, 7) != 0 or stream_listen(listener, 8) != 0 {
+        return 0
+    }
+    loop 1 {
+        alloc seen := net_events
+        alloc busy := 0
+        alloc sk := stream_accept(listener, 0)
+        if sk > 0 {
+            echo_add(table, sk)
+            busy := 1
+        }
+        # Two bytes on UDP port 8: call the sender back on that TCP port.
+        if udp_recv(udp, ask, 32, ask + 32, 0) == 2 {
+            sk := stream_open()
+            if sk > 0 {
+                alloc r := stream_connect(sk, __peek64(ask + 32), get_be16(ask), 0)
+                if r == 0 or r == NET_EINPROGRESS {
+                    echo_add(table, sk)
+                } else {
+                    stream_close(sk)
+                }
+            }
+            busy := 1
+        }
+        i := 0
+        loop i < ECHO_MAX {
+            alloc c := table + i * ECHO_STRIDE
+            if __peek64(c) != 0 {
+                if echo_serve(c) != 0 {
+                    busy := 1
+                }
+            }
+            i += 1
+        }
+        if busy == 0 {
+            tcp_sleep(seen, 0, -1)
+        }
+    }
+    return 0
+}
+
+# === TCP Self-Test ==========================================================
+
+alloc NT_BYTES          := 4194304
+alloc NT_BUF            := 16384
+
+# Send a stream from this machine to itself and compare what comes out. Prints
+# how fast it was. Then a call that nobody answers must be refused.
+proc net_selftest_tcp() {
+    alloc a := kmalloc(NT_BUF)
+    alloc b := kmalloc(NT_BUF)
+    alloc me := 0x7F000001
+    alloc listener := stream_open()
+    alloc out := stream_open()
+    alloc refused := stream_open()
+    alloc inc := 0
+    alloc ok := a != 0 and b != 0 and listener > 0 and out > 0 and refused > 0
+    if ok != 0 {
+        ok := stream_bind(listener, 9999) == 0 and stream_listen(listener, 1) == 0
+    }
+    if ok != 0 {
+        ok := stream_connect(out, me, 9999, 300) == 0
+    }
+    if ok != 0 {
+        inc := stream_accept(listener, 300)
+        ok := inc > 0
+    }
+    alloc sent := 0
+    alloc got := 0
+    alloc t0 := __rdtsc()
+    alloc until := pit_ticks + 3000
+    # Byte i of the stream is i * 7 + (i >> 8).
+    loop ok != 0 and got < NT_BYTES and pit_ticks < until {
+        alloc seen := net_events
+        alloc moved := 0
+        if sent < NT_BYTES {
+            alloc n := min2(NT_BUF, NT_BYTES - sent)
+            alloc i := 0
+            loop i < n {
+                alloc at := sent + i
+                __poke8(a + i, at * 7 + __lsr(at, 8))
+                i += 1
+            }
+            n := stream_send(out, a, n, 0)
+            if n > 0 {
+                sent += n
+                moved := 1
+            } elif n != NET_EAGAIN {
+                ok := 0
+            }
+        }
+        alloc m := stream_recv(inc, b, NT_BUF, 0)
+        if m > 0 {
+            alloc i := 0
+            loop i < m {
+                alloc at := got + i
+                if __peek8(b + i) != ((at * 7 + __lsr(at, 8)) & 255) {
+                    ok := 0
+                }
+                i += 1
+            }
+            got += m
+            moved := 1
+        } elif m != NET_EAGAIN {
+            ok := 0
+        }
+        if moved == 0 {
+            tcp_sleep(seen, until, 1)
+        }
+    }
+    alloc us := 0
+    if cpu_mhz > 0 {
+        us := __udiv(__rdtsc() - t0, cpu_mhz)
+    }
+    if got != NT_BYTES {
+        ok := 0
+    }
+    if ok != 0 {
+        # The end of the stream goes over, and the other way still works.
+        stream_shutdown(out)
+        ok := stream_recv(inc, b, NT_BUF, 300) == 0
+        if stream_send(inc, a, 100, 0) != 100 or stream_recv(out, b, NT_BUF, 300) != 100 {
+            ok := 0
+        }
+        if stream_connect(refused, me, 9998, 300) != NET_ECONNREFUSED {
+            ok := 0
+        }
+        if us > 0 {
+            ser_puts("[NET] TCP to itself: ")
+            ser_dec(__udiv(NT_BYTES, us))
+            ser_puts(" MB/s")
+            ser_nl()
+        }
+    }
+    if inc > 0 { stream_close(inc) }
+    if listener > 0 { stream_close(listener) }
+    if out > 0 { stream_close(out) }
+    if refused > 0 { stream_close(refused) }
+    kfree(a)
+    kfree(b)
+    return ok
+}

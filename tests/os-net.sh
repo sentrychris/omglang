@@ -88,12 +88,16 @@ osn_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSN_W/build_os" 2>&1 \
     && cp -r tools/os/kernel "$OSN_W/kernel" \
     && "$OSN_W/build_os" "$OSN_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osn_build"
-osn_build=$("$OMG_NATIVE" --build tests/os-net/peer_ip.omg "$OSN_W/peer_ip" 2>&1)
-assert_contains "the test network builds" "built:" "$osn_build"
+for osn_peer_name in peer_ip peer_tcp; do
+    osn_build=$("$OMG_NATIVE" --build "tests/os-net/$osn_peer_name.omg" "$OSN_W/$osn_peer_name" 2>&1)
+    assert_contains "the test network $osn_peer_name builds" "built:" "$osn_build"
+done
 
 # The other machines run while this one is driven from here.
 (osn_peer peer_ip e1000 "net=echo") &
 osn_jobs=$!
+(osn_peer peer_tcp e1000e "net=echo") &
+osn_jobs="$osn_jobs $!"
 
 trap '' PIPE
 OSN_LOG="$OSN_W/user.log"
@@ -135,8 +139,11 @@ exec 8>&-
 wait "$osn_pid"
 trap - PIPE
 
-wait "$osn_jobs"
+wait $osn_jobs
 
 section "OMG-OS: ARP, IP, ICMP, UDP and DHCP against a hostile network"
 osn_report peer_ip e1000
+
+section "OMG-OS: TCP against a clumsy and a hostile machine"
+osn_report peer_tcp e1000e
 fi

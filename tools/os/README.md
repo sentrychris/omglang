@@ -110,9 +110,11 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/nvme.omg`](kernel/nvme.omg) | NVMe disks: every namespace of every controller that has 512-byte sectors, one pair of queues, retries, a restart when a controller stops answering, and the notice it wants before the power goes |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
-| [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 64 send buffers |
+| [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
+| [`tools/os/kernel/tcp.omg`](kernel/tcp.omg) | TCP: calls in both directions, window scaling, retransmission and congestion control (NewReno), and the defences against forged packets of RFC 5961 |
+| [`tools/os/kernel/net_test.omg`](kernel/net_test.omg) | The network's part of the boot self-test, and the services that `tests/os-net` talks to with `net=echo` |
 | [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: the `sys/dhcp` task asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/vt.omg`](kernel/vt.omg) | The screen of OMG Terminal: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
@@ -130,6 +132,23 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
+
+### Network
+
+One task, `sys/netd`, does all the work on packets. It sleeps until the card interrupts, takes the frames out of the receive ring, and passes each up through ARP, IP and TCP or UDP. It also runs the timers. Tasks that send or receive call procs of `ip.omg` and `tcp.omg`, which work on the same data. `net_lock` keeps them apart: whoever holds it may use everything in these files, and interrupt handlers never take it. A task that waits for the network sleeps on `CHAN_NET_EVENT` and looks again when anything happens.
+
+A packet from this machine to itself goes into a queue and not straight up again, so that TCP never calls itself.
+
+What tasks use:
+
+| | |
+| --- | --- |
+| UDP | `udp_open`, `udp_send`, `udp_recv`, `udp_close` |
+| TCP | `stream_open`, `stream_connect`, `stream_bind`, `stream_listen`, `stream_accept`, `stream_send`, `stream_recv`, `stream_poll`, `stream_shutdown`, `stream_close` |
+
+They return a count, 0, or an error, which is the negative of Linux's number for it. Those that can wait take a limit in ticks of 10 ms: 0 never waits, -1 waits for as long as it takes. When a task ends, the kernel closes its sockets.
+
+Not there yet: IPv6, fragments, multicast, and in TCP selective acknowledgements, time stamps and keep-alives. DHCP does not check whether somebody else has the address already. Programs cannot use the network yet, only the kernel can.
 
 ### Memory Protection
 
@@ -492,7 +511,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | ------ | ------ |
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
-| `net=echo` | Send every datagram that arrives on UDP port 7 back, for tests |
+| `net=echo` | For tests: send back what arrives on UDP and TCP port 7, and call whoever asks for it on UDP port 8 |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.
