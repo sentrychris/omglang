@@ -5,8 +5,8 @@
 # tests/archives/archives_test.omg does the testing (tests/archives/
 # README.md): archives of other programs, trees at random there and back,
 # archives that were made to do harm, and damaged ones.
-# tests/archives/packed_test.omg does it for what unpacks xz, bzip2 and
-# Zstandard. That the commands say the same as GNU's is in tests/unix.
+# tests/archives/packed_test.omg does it for what unpacks xz, bzip2,
+# Zstandard and Brotli. That the commands say the same as GNU's is in tests/unix.
 
 set -u
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -58,4 +58,4 @@ ar_test() {
 }
 
 ar_test archives "" "archives of others, at random, harmful and damaged"
-ar_test packed 2 "xz, bzip2 and Zstandard: files of others, damaged ones"
+ar_test packed 2 "xz, bzip2, Zstandard and Brotli: files of others, damaged ones"

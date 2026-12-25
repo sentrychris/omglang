@@ -1,0 +1,798 @@
+;;;omg
+
+# tools/lib/brotli.omg
+#
+# Unpacking Brotli (RFC 7932), which web servers pack pages with ("br") and
+# which is inside of every WOFF2 font:
+#
+#     brotli.unpack(bytes, most)      # the bytes, or false
+#
+# Like deflate it is a stream of bits with Huffman codes, for single bytes
+# ("literals") and for copies of what came before. What is new:
+#
+# - A command says two things at once: how many literals come now, and how
+#   many bytes to copy after them.
+# - There are up to 256 codes for literals. Which one is right for the next
+#   byte depends on the two bytes before it, through a map.
+# - The codes may also change on the way: the stream says after how many
+#   literals, commands and distances ("block types").
+# - A copy from further back than there is anything means a word of a
+#   dictionary that everybody has, often with something done to it: with a
+#   capital letter, or a space behind.
+
+import "std/bytes" as bytes
+import "./inflate.omg" as inflate
+import "./brotli_words.omg" as brotli_words
+
+proc _broken() { raise("ValueError: this is not Brotli, or it is damaged") }
+
+# --- the bits --------------------------------------------------------------------------------
+#
+# The first bit of a byte is its lowest. _v holds the next _n bits.
+
+alloc _d := to_bytes([])       # the stream, and some zeros after its end
+alloc _p := 0
+alloc _v := 0
+alloc _n := 0
+
+# At least 32 bits are there after this.
+proc _fill() {
+    if _n < 32 {
+        _v |= (_d[_p] | (_d[_p + 1] << 8) | (_d[_p + 2] << 16) | (_d[_p + 3] << 24)) << _n
+        _p += 4
+        _n += 32
+    }
+    return none
+}
+
+# A number of n bits, 32 at most.
+proc _bits(n) {
+    _fill()
+    alloc x := _v & ((1 << n) - 1)
+    _v >>= n
+    _n -= n
+    return x
+}
+
+# On to the next byte. The bits between have to be zeros.
+proc _align() {
+    if _bits(_n & 7) != 0 { _broken() }
+    return none
+}
+
+# A number from 1 to 256.
+proc _count() {
+    if _bits(1) == 0 { return 1 }
+    alloc more := _bits(3)
+    return (1 << more) + 1 + _bits(more)
+}
+
+# --- Huffman codes ------------------------------------------------------------------------------
+#
+# All tables of a piece of the stream are in one list. Each begins with 256
+# entries, one for every possible next 8 bits: the length of the code times
+# 65536 plus the symbol. For longer codes it is LONG plus where a second table
+# is, and times 2^32 how many more bits that one takes.
+
+alloc LONG := 1 << 40
+alloc _codes := []
+
+# The table for symbols with codes of these lengths, which have to add up.
+# Returns where it begins.
+proc _table(lens) {
+    alloc count := list_repeat(0, 16)
+    alloc deep := 0
+    for l in lens {
+        if l > 0 {
+            count[l] := count[l] + 1
+            if l > deep { deep := l }
+        }
+    }
+    alloc next := list_repeat(0, 17)
+    alloc code := 0
+    alloc l := 1
+    loop l <= 15 {
+        code <<= 1
+        next[l] := code
+        code += count[l]
+        l += 1
+    }
+    alloc at := length(_codes)
+    alloc table := list_repeat(0, 256)
+    alloc more := deep - 8
+    alloc rest := []
+    alloc s := 0
+    for l in lens {
+        if l > 0 {
+            # the bits of a code come from the stream the other way round
+            alloc c := next[l]
+            next[l] := c + 1
+            alloc turned := 0
+            alloc i := 0
+            loop i < l {
+                turned := (turned << 1) | (c & 1)
+                c >>= 1
+                i += 1
+            }
+            alloc e := (l << 16) | s
+            if l <= 8 {
+                alloc step := 1 << l
+                loop turned < 256 {
+                    table[turned] := e
+                    turned += step
+                }
+            } else {
+                alloc second := table[turned & 255]
+                if second == 0 {
+                    second := LONG | (more << 32) | (at + 256 + length(rest))
+                    table[turned & 255] := second
+                    i := 0
+                    loop i < 1 << more {
+                        append(rest, 0)
+                        i += 1
+                    }
+                }
+                second := (second & 0xFFFFFFFF) - at - 256
+                alloc step := 1 << (l - 8)
+                turned >>= 8
+                loop turned < 1 << more {
+                    rest[second + turned] := e
+                    turned += step
+                }
+            }
+        }
+        s += 1
+    }
+    for e in table { append(_codes, e) }
+    for e in rest { append(_codes, e) }
+    return at
+}
+
+# The table for a symbol that is alone: it takes no bits.
+proc _only(s) {
+    alloc at := length(_codes)
+    for i in 0..256 { append(_codes, s) }
+    return at
+}
+
+# The next symbol, for what is not in a hurry.
+proc _symbol(at) {
+    _fill()
+    alloc e := _codes[at + (_v & 255)]
+    if e >= LONG { e := _codes[(e & 0xFFFFFFFF) + ((_v >> 8) & ((1 << ((e >> 32) & 15)) - 1))] }
+    alloc l := e >> 16
+    _v >>= l
+    _n -= l
+    return e & 0xFFFF
+}
+
+alloc ORDER := [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+# How the lengths 0 to 5 are written there, by the next four bits: the length,
+# and how many of the bits it takes.
+alloc FIRST := [[0, 2], [4, 2], [3, 2], [2, 3], [0, 2], [4, 2], [3, 2], [1, 4], [0, 2], [4, 2], [3, 2], [2, 3], [0, 2], [4, 2], [3, 2], [5, 4]]
+
+# Read a code for the symbols from 0 to size - 1.
+proc _code(size) {
+    alloc skip := _bits(2)
+    if skip == 1 { return _simple(size) }
+
+    # the lengths have a code of their own
+    alloc first := list_repeat(0, 18)
+    alloc space := 32
+    alloc used := 0
+    alloc i := skip
+    loop i < 18 and space > 0 {
+        _fill()
+        alloc [l, taken] := FIRST[_v & 15]
+        _bits(taken)
+        first[ORDER[i]] := l
+        if l > 0 {
+            space -= 32 >> l
+            used += 1
+        }
+        i += 1
+    }
+    if space != 0 and used != 1 { _broken() }
+    alloc before := length(_codes)
+    alloc at := 0
+    if used == 1 {
+        for s, l in first { if l > 0 { at := _only(s) } }
+    } else {
+        at := _table(first)
+    }
+
+    alloc lens := bytes_repeat(0, size)
+    space := 32768
+    alloc last := 8
+    alloc again := 0           # how often a length was just repeated, and which
+    alloc value := 0
+    i := 0
+    loop i < size and space > 0 {
+        alloc s := _symbol(at)
+        if s < 16 {
+            again := 0
+            lens[i] := s
+            i += 1
+            if s > 0 {
+                last := s
+                space -= 32768 >> s
+            }
+        } else {
+            alloc more := s - 14
+            alloc now := s == 16 ? last : 0
+            if now != value {
+                again := 0
+                value := now
+            }
+            alloc had := again
+            # the second of two in a row makes the first one larger
+            if again > 0 { again := (again - 2) << more }
+            again += _bits(more) + 3
+            alloc to := i + again - had
+            if to > size { _broken() }
+            if value > 0 { space -= (to - i) * (32768 >> value) }
+            loop i < to {
+                lens[i] := value
+                i += 1
+            }
+        }
+    }
+    if space != 0 { _broken() }
+    list_truncate(_codes, before)
+    return _table(lens)
+}
+
+# A code for one to four symbols.
+proc _simple(size) {
+    alloc many := _bits(2) + 1
+    alloc width := 0
+    loop (1 << width) < size { width += 1 }
+    alloc lens := bytes_repeat(0, size)
+    alloc symbols := []
+    for i in 0..many {
+        alloc s := _bits(width)
+        if s >= size or s in symbols { _broken() }
+        append(symbols, s)
+    }
+    if many == 1 { return _only(symbols[0]) }
+    alloc how := [[1, 1], [1, 2, 2], [2, 2, 2, 2]][many - 2]
+    if many == 4 and _bits(1) == 1 { how := [1, 2, 3, 3] }
+    for i, s in symbols { lens[s] := how[i] }
+    return _table(lens)
+}
+
+# --- what stands before the data ------------------------------------------------------------------
+
+# Commands: how many literals, and how many bytes to copy, by the parts of the
+# symbol, as [smallest, more bits].
+alloc INSERT := [
+    [0, 0], [1, 0], [2, 0], [3, 0], [4, 0], [5, 0], [6, 1], [8, 1], [10, 2], [14, 2], [18, 3], [26, 3], [34, 4], [50, 4], [66, 5], [98, 5], [130, 6], [194, 7],
+    [322, 8], [578, 9], [1090, 10], [2114, 12], [6210, 14], [22594, 24]
+]
+alloc COPY := [
+    [2, 0], [3, 0], [4, 0], [5, 0], [6, 0], [7, 0], [8, 0], [9, 0], [10, 1], [12, 1], [14, 2], [18, 2], [22, 3], [30, 3], [38, 4], [54, 4], [70, 5], [102, 5],
+    [134, 6], [198, 7], [326, 8], [582, 9], [1094, 10], [2118, 24]
+]
+# Where in these the 64 symbols of each of the eleven groups begin.
+alloc GROUPS := [[0, 0], [0, 8], [0, 0], [0, 8], [8, 0], [8, 8], [0, 16], [16, 0], [8, 16], [16, 8], [16, 16]]
+
+alloc BLOCKS := [
+    [1, 2], [5, 2], [9, 2], [13, 2], [17, 3], [25, 3], [33, 3], [41, 3], [49, 4], [65, 4], [81, 4], [97, 4], [113, 5], [145, 5], [177, 5], [209, 5], [241, 6],
+    [305, 6], [369, 7], [497, 8], [753, 9], [1265, 10], [2289, 11], [4337, 12], [8433, 13], [16625, 24]
+]
+
+# The same by the whole symbol, in four lists.
+proc _commands() {
+    alloc out := [[], [], [], []]
+    for s in 0..704 {
+        alloc [i, c] := GROUPS[s >> 6]
+        alloc a := INSERT[i + ((s >> 3) & 7)]
+        alloc b := COPY[c + (s & 7)]
+        append(out[0], a[0])
+        append(out[1], a[1])
+        append(out[2], b[0])
+        append(out[3], b[1])
+    }
+    return out
+}
+alloc COMMANDS := _commands()
+
+# One of the three things whose code can change on the way: literals, commands
+# and distances.
+class Kind {
+    proc init() {
+        self.many := _count()
+        self.now := 0
+        self.before := 1
+        self.left := 1 << 24   # until the next change
+        if self.many > 1 {
+            self.types := _code(self.many + 2)
+            self.counts := _code(26)
+            self.left := self.count()
+        }
+    }
+
+    proc count() {
+        alloc [least, more] := BLOCKS[_symbol(self.counts)]
+        return least + _bits(more)
+    }
+
+    # Change to the code that comes now. Returns for how long.
+    proc change() {
+        if self.many == 1 { return 1 << 24 }
+        alloc s := _symbol(self.types)
+        alloc new := s == 0 ? self.before : s == 1 ? self.now + 1 : s - 2
+        if new >= self.many { new -= self.many }
+        self.before := self.now
+        self.now := new
+        return self.count()
+    }
+}
+
+# Which of the codes is meant for each of `size` cases, and how many there are.
+proc _map(size) {
+    alloc many := _count()
+    alloc out := bytes_repeat(0, size)
+    if many == 1 { return [out, 1] }
+    alloc runs := _bits(1) == 1 ? _bits(4) + 1 : 0
+    alloc before := length(_codes)
+    alloc at := _code(many + runs)
+    alloc i := 0
+    loop i < size {
+        alloc s := _symbol(at)
+        if s == 0 {
+            i += 1
+        } elif s <= runs {
+            i += (1 << s) + _bits(s)
+            if i > size { _broken() }
+        } else {
+            out[i] := s - runs
+            i += 1
+        }
+    }
+    list_truncate(_codes, before)
+    if _bits(1) == 1 {
+        # each number says how long ago the code was used
+        alloc recent := [k for k in 0..256]
+        i := 0
+        loop i < size {
+            alloc k := out[i]
+            alloc v := recent[k]
+            out[i] := v
+            loop k > 0 {
+                recent[k] := recent[k - 1]
+                k -= 1
+            }
+            recent[0] := v
+            i += 1
+        }
+    }
+    return [out, many]
+}
+
+# The four ways to make one of 64 cases of the two bytes before a literal. Each
+# is two lists of 256, for the last byte and the one before it.
+proc _cases() {
+    alloc bytes_ := [i for i in 0..256]
+    # texts: what kind of letter was the last one, and roughly the one before
+    alloc last := []
+    for i in 0..128 { append(last, 0) }
+    for i in 128..256 { append(last, (i & 1) + (i >= 192 ? 2 : 0)) }
+    alloc sign := 0
+    for v in [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 4, 3, 3, 5, 3, 4, 6, 7, 3, 3, 8, 3, 9, 3, 11, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 8, 8, 6, 10, 7, 3, 3, 12, 13, 13, 13, 12, 13, 13, 13, 12, 13, 13, 13, 13, 13, 12, 13, 13, 13, 13, 13, 12, 13, 13, 13, 13, 13,
+        6, 3, 7, 3, 3, 3, 14, 15, 15, 15, 14, 15, 15, 15, 14, 15, 15, 15, 15, 15, 14, 15, 15, 15, 15, 15, 14, 15, 15, 15, 15, 15, 6, 3, 7, 3, 0
+    ] {
+        last[sign] := v * 4
+        sign += 1
+    }
+    proc rough(c) {
+        if c >= 224 { return 2 }
+        if c <= 32 or c >= 127 { return 0 }
+        if c >= 97 and c <= 122 { return 3 }
+        return c >= 65 and c <= 90 or c >= 48 and c <= 57 ? 2 : 1
+    }
+    # numbers with a sign: how far from 0
+    proc size(c) { return c == 0 ? 0 : c < 16 ? 1 : c < 64 ? 2 : c < 128 ? 3 : c < 192 ? 4 : c < 240 ? 5 : c < 255 ? 6 : 7 }
+    alloc none_ := list_repeat(0, 256)
+    return [
+        [[c & 63 for c in bytes_], none_], [[c >> 2 for c in bytes_], none_], [last, [rough(c) for c in bytes_]],
+        [[size(c) << 3 for c in bytes_], [size(c) for c in bytes_]]
+    ]
+}
+alloc CASES := _cases()
+
+# --- the words that everybody has ------------------------------------------------------------------
+
+alloc _words := none           # the dictionary, once it was asked for
+# How many words there are with 4 to 24 letters, as a power of two.
+alloc MANY := [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+alloc _begins := []            # where those of each length begin
+
+# What is done to a word: something before it, a change, something behind it.
+# The changes are 0 for none, 1 a capital letter, 2 all of them, -n to leave
+# out the first n letters, 10 + n the last n.
+alloc FORMS := [
+    ["", 0, ""], ["", 0, " "], [" ", 0, " "], ["", -1, ""], ["", 1, " "], ["", 0, " the "], [" ", 0, ""], ["s ", 0, " "], ["", 0, " of "], ["", 1, ""],
+    ["", 0, " and "], ["", -2, ""], ["", 11, ""], [", ", 0, " "], ["", 0, ", "], [" ", 1, " "], ["", 0, " in "], ["", 0, " to "], ["e ", 0, " "], ["", 0, "\""],
+    ["", 0, "."], ["", 0, "\">"], ["", 0, "\n"], ["", 13, ""], ["", 0, "]"], ["", 0, " for "], ["", -3, ""], ["", 12, ""], ["", 0, " a "], ["", 0, " that "],
+    [" ", 1, ""], ["", 0, ". "], [".", 0, ""], [" ", 0, ", "], ["", -4, ""], ["", 0, " with "], ["", 0, "'"], ["", 0, " from "], ["", 0, " by "], ["", -5, ""],
+    ["", -6, ""], [" the ", 0, ""], ["", 14, ""], ["", 0, ". The "], ["", 2, ""], ["", 0, " on "], ["", 0, " as "], ["", 0, " is "], ["", 17, ""], ["", 11, "ing "],
+    ["", 0, "\n\t"], ["", 0, ":"], [" ", 0, ". "], ["", 0, "ed "], ["", -9, ""], ["", -7, ""], ["", 16, ""], ["", 0, "("], ["", 1, ", "], ["", 18, ""],
+    ["", 0, " at "], ["", 0, "ly "], [" the ", 0, " of "], ["", 15, ""], ["", 19, ""], [" ", 1, ", "], ["", 1, "\""], [".", 0, "("], ["", 2, " "], ["", 1, "\">"],
+    ["", 0, "=\""], [" ", 0, "."], [".com/", 0, ""], [" the ", 0, " of the "], ["", 1, "'"], ["", 0, ". This "], ["", 0, ","], [".", 0, " "], ["", 1, "("],
+    ["", 1, "."], ["", 0, " not "], [" ", 0, "=\""], ["", 0, "er "], [" ", 2, " "], ["", 0, "al "], [" ", 2, ""], ["", 0, "='"], ["", 2, "\""], ["", 1, ". "],
+    [" ", 0, "("], ["", 0, "ful "], [" ", 1, ". "], ["", 0, "ive "], ["", 0, "less "], ["", 2, "'"], ["", 0, "est "], [" ", 1, "."], ["", 2, "\">"], [" ", 0, "='"],
+    ["", 1, ","], ["", 0, "ize "], ["", 2, "."], ["\u00A0", 0, ""], [" ", 0, ","], ["", 1, "=\""], ["", 2, "=\""], ["", 0, "ous "], ["", 2, ", "], ["", 1, "='"],
+    [" ", 1, ","], [" ", 2, "=\""], [" ", 2, ", "], ["", 2, ","], ["", 2, "("], ["", 2, ". "], [" ", 2, "."], ["", 2, "='"], [" ", 2, ". "], [" ", 1, "=\""],
+    [" ", 2, "='"], [" ", 1, "='"]
+]
+
+# The word with this number among those of n letters, in one of its forms.
+proc _word(n, number) {
+    if n < 4 or n > 24 or number >> MANY[n] >= length(FORMS) { _broken() }
+    if _words == none {
+        alloc at := 0
+        for l in 0..25 {
+            append(_begins, at)
+            if l >= 4 { at += l << MANY[l] }
+        }
+        _words := inflate.inflate(bytes.base64_decode(list_join(brotli_words.WORDS, "")), 0, at)[0]
+    }
+    alloc at := _begins[n] + (number & ((1 << MANY[n]) - 1)) * n
+    alloc [front, change, back] := FORMS[number >> MANY[n]]
+    alloc w := _words[at:at + n]
+    if change < 0 {
+        w := w[(0 - change < n ? 0 - change : n):]
+    } elif change > 10 {
+        w := w[0:(change - 10 < n ? n - change + 10 : 0)]
+    } elif change > 0 {
+        alloc i := 0
+        loop i < n {
+            alloc c := w[i]
+            if c < 192 {
+                if c >= 97 and c <= 122 { w[i] := c ^ 32 }
+                i += 1
+            } elif c < 224 {
+                if i + 1 < n { w[i + 1] := w[i + 1] ^ 32 }
+                i += 2
+            } else {
+                if i + 2 < n { w[i + 2] := w[i + 2] ^ 5 }
+                i += 3
+            }
+            if change == 1 { break }
+        }
+    }
+    return string_bytes(front) + w + string_bytes(back)
+}
+
+# --- all of it ------------------------------------------------------------------------------------
+
+# What is packed in b, or false if it is damaged or has more than `most` bytes.
+proc unpack(b, most) {
+    alloc r := false
+    try {
+        r := _run(b, most)
+    } except e {
+        r := false
+    }
+    _d := to_bytes([])
+    _codes := []
+    return r
+}
+
+proc _run(b, most) {
+    alloc end := length(b)
+    if end == 0 { return false }
+    _d := b + bytes_repeat(0, 16)
+    _p := 0
+    _v := 0
+    _n := 0
+
+    # how far back a copy can reach
+    alloc window := 16
+    if _bits(1) == 1 {
+        alloc x := _bits(3)
+        if x > 0 {
+            window := 17 + x
+        } else {
+            x := _bits(3)
+            if x == 1 { _broken() }
+            window := x == 0 ? 17 : 8 + x
+        }
+    }
+    window := (1 << window) - 16
+
+    alloc out := to_bytes([])
+    alloc op := 0
+    alloc ring := [4, 11, 15, 16]              # the last four distances
+    alloc last := false
+    loop not last {
+        last := _bits(1) == 1
+        if last and _bits(1) == 1 { break }
+        alloc nibbles := _bits(2) + 4
+        if nibbles == 7 {
+            # something for others, not part of the data
+            if _bits(1) != 0 { _broken() }
+            alloc many := _bits(2)
+            alloc size := many == 0 ? 0 : _bits(many * 8) + 1
+            if many > 1 and size - 1 < 1 << (many - 1) * 8 { _broken() }
+            _align()
+            _p := _p - _n // 8 + size
+            _v := 0
+            _n := 0
+            if _p > end { _broken() }
+            continue
+        }
+        alloc size := _bits(nibbles * 4) + 1
+        if nibbles > 4 and size - 1 < 1 << (nibbles - 1) * 4 { _broken() }
+        if op + size > most { return false }
+        if op + size > length(out) {
+            alloc bigger := bytes_repeat(0, op + size > length(out) * 2 ? op + size : length(out) * 2)
+            bytes_copy(out, 0, bigger, 0, op)
+            out := bigger
+        }
+        if not last and _bits(1) == 1 {
+            # as it is
+            _align()
+            _p -= _n // 8
+            _v := 0
+            _n := 0
+            if _p + size > end { _broken() }
+            bytes_copy(_d, _p, out, op, size)
+            _p += size
+        } else {
+            _piece(out, op, op + size, window, ring)
+        }
+        op += size
+        if _p * 8 - _n > end * 8 { _broken() }
+    }
+    _align()
+    if _p - _n // 8 > end { _broken() }
+    return length(out) == op ? out : out[0:op]
+}
+
+# One piece of the stream with its own codes: into out[op:stop].
+proc _piece(out, op, stop, window, ring) {
+    _codes := []
+    alloc literals := Kind()
+    alloc commands := Kind()
+    alloc distances := Kind()
+    alloc low := _bits(2)                      # how many bits of a distance are in its symbol
+    alloc direct := _bits(4) << low            # up to here distances have symbols of their own
+    alloc low_mask := (1 << low) - 1
+    alloc cases := []
+    for i in 0..literals.many { append(cases, CASES[_bits(2)]) }
+    alloc [literal_map, literal_codes] := _map(64 * literals.many)
+    alloc [distance_map, distance_codes] := _map(4 * distances.many)
+    alloc tables := [_code(256) for i in 0..literal_codes]
+    # where the table is for each of the 64 cases of each block type, or only
+    # one if they all have the same
+    alloc literal_tables := []
+    for i in 0..literals.many {
+        alloc own := [tables[k] for k in literal_map[i * 64:i * 64 + 64]]
+        append(literal_tables, own == list_repeat(own[0], 64) ? [own[0]] : own)
+    }
+    alloc command_tables := [_code(704) for i in 0..commands.many]
+    tables := [_code(16 + direct + (48 << low)) for i in 0..distance_codes]
+    alloc distance_tables := [tables[k] for k in distance_map]
+
+    alloc c := _codes
+    alloc d := _d
+    alloc p := _p
+    alloc v := _v
+    alloc n := _n
+    alloc [insert_least, insert_more, copy_least, copy_more] := COMMANDS
+    alloc [d1, d2, d3, d4] := ring
+    alloc literals_left := literals.left
+    alloc commands_left := commands.left
+    alloc distances_left := distances.left
+    alloc at := command_tables[0]
+    alloc own := literal_tables[0]
+    alloc [by_last, by_other] := cases[0]
+    alloc distance_at := 0
+    alloc empty_at := -1
+
+    loop op < stop {
+        if commands_left == 0 {
+            _p := p
+            _v := v
+            _n := n
+            commands_left := commands.change()
+            at := command_tables[commands.now]
+            p := _p
+            v := _v
+            n := _n
+        }
+        commands_left -= 1
+        if n < 32 {
+            v |= (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) << n
+            p += 4
+            n += 32
+        }
+        alloc e := c[at + (v & 255)]
+        if e >= LONG { e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))] }
+        alloc l := e >> 16
+        v >>= l
+        n -= l
+        alloc command := e & 0xFFFF
+        alloc add := insert_least[command]
+        alloc copy := copy_least[command]
+        alloc more := insert_more[command]
+        if more > 0 {
+            if n < 32 {
+                v |= (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) << n
+                p += 4
+                n += 32
+            }
+            add += v & ((1 << more) - 1)
+            v >>= more
+            n -= more
+        }
+        more := copy_more[command]
+        if more > 0 {
+            if n < 32 {
+                v |= (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) << n
+                p += 4
+                n += 32
+            }
+            copy += v & ((1 << more) - 1)
+            v >>= more
+            n -= more
+        }
+
+        # the literals
+        if op + add > stop { _broken() }
+        loop add > 0 {
+            if literals_left == 0 {
+                _p := p
+                _v := v
+                _n := n
+                literals_left := literals.change()
+                own := literal_tables[literals.now]
+                by_last := cases[literals.now][0]
+                by_other := cases[literals.now][1]
+                p := _p
+                v := _v
+                n := _n
+            }
+            alloc run := add < literals_left ? add : literals_left
+            add -= run
+            literals_left -= run
+            run += op
+            if length(own) == 1 {
+                alloc t := own[0]
+                loop op < run {
+                    if n < 16 {
+                        v |= (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) << n
+                        p += 4
+                        n += 32
+                    }
+                    e := c[t + (v & 255)]
+                    if e >= LONG { e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))] }
+                    l := e >> 16
+                    v >>= l
+                    n -= l
+                    out[op] := e & 0xFF
+                    op += 1
+                }
+            } else {
+                alloc one := op > 0 ? out[op - 1] : 0
+                alloc two := op > 1 ? out[op - 2] : 0
+                loop op < run {
+                    if n < 16 {
+                        v |= (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) << n
+                        p += 4
+                        n += 32
+                    }
+                    e := c[own[by_last[one] | by_other[two]] + (v & 255)]
+                    if e >= LONG { e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))] }
+                    l := e >> 16
+                    v >>= l
+                    n -= l
+                    two := one
+                    one := e & 0xFF
+                    out[op] := one
+                    op += 1
+                }
+            }
+        }
+        # the last command may stop here, whatever it says of a copy
+        if op == stop { break }
+
+        # how far back
+        alloc back := d1
+        alloc known := true                    # is it the last distance again?
+        if command >= 128 {
+            if distances_left == 0 {
+                _p := p
+                _v := v
+                _n := n
+                distances_left := distances.change()
+                distance_at := distances.now * 4
+                p := _p
+                v := _v
+                n := _n
+            }
+            distances_left -= 1
+            if n < 32 {
+                v |= (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) << n
+                p += 4
+                n += 32
+            }
+            e := c[distance_tables[distance_at + (copy > 4 ? 3 : copy - 2)] + (v & 255)]
+            if e >= LONG { e := c[(e & 0xFFFFFFFF) + ((v >> 8) & ((1 << ((e >> 32) & 15)) - 1))] }
+            l := e >> 16
+            v >>= l
+            n -= l
+            alloc s := e & 0xFFFF
+            known := s == 0
+            if s >= 16 + direct {
+                s -= 16 + direct
+                more := 1 + (s >> (low + 1))
+                if n < 32 {
+                    v |= (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) << n
+                    p += 4
+                    n += 32
+                }
+                back := ((((2 + ((s >> low) & 1)) << more) - 4 + (v & ((1 << more) - 1))) << low) + (s & low_mask) + direct + 1
+                v >>= more
+                n -= more
+            } elif s >= 16 {
+                back := s - 15
+            } elif s >= 4 {
+                # near one of the last two: 1, 2 or 3 less or more
+                back := s < 10 ? d1 : d2
+                alloc far := s < 10 ? s - 4 : s - 10
+                back += (far & 1) == 0 ? -1 - (far >> 1) : 1 + (far >> 1)
+                if back <= 0 { _broken() }
+            } elif s > 0 {
+                back := s == 1 ? d2 : s == 2 ? d3 : d4
+            }
+        }
+
+        alloc most := op < window ? op : window
+        if back <= most {
+            if not known {
+                d4 := d3
+                d3 := d2
+                d2 := d1
+                d1 := back
+            }
+            if op + copy > stop { _broken() }
+            if back >= copy {
+                bytes_copy(out, op - back, out, op, copy)
+                op += copy
+            } else {
+                alloc from := op - back
+                alloc to := op + copy
+                loop op < to {
+                    out[op] := out[from]
+                    op += 1
+                    from += 1
+                }
+            }
+        } else {
+            alloc w := _word(copy, back - most - 1)
+            alloc size := length(w)
+            if op + size > stop { _broken() }
+            bytes_copy(w, 0, out, op, size)
+            op += size
+            # A word of which nothing is left, twice without a bit between,
+            # would come for ever.
+            if size == 0 {
+                if p * 8 - n + op == empty_at { _broken() }
+                empty_at := p * 8 - n + op
+            }
+        }
+    }
+    _p := p
+    _v := v
+    _n := n
+    ring[0] := d1
+    ring[1] := d2
+    ring[2] := d3
+    ring[3] := d4
+    return none
+}

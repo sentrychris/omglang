@@ -28,6 +28,8 @@
 # text has the same pixels on every machine. pick() takes those of the
 # system, by the names that style sheets use.
 #
+# woff.omg reads the fonts that web pages bring along.
+#
 # A font file holds, for each character, a list of closed curves made
 # of straight lines and quadratic Bezier arcs, in a grid of (usually)
 # 1000 or 2048 units to the letter height. Drawing a letter at 16
@@ -262,12 +264,21 @@ proc cmap_lookup(face, cp) {
     return u32(b, gp + 8) + cp - u32(b, gp)
 }
 
+# The same, and 0 where the table is damaged.
+proc cmap_safe(face, cp) {
+    try {
+        return cmap_lookup(face, cp)
+    } except e {
+        return 0
+    }
+}
+
 # Which outline of the font draws character cp; 0 when it has none.
 proc glyph_index(face, cp) {
     if cp < 128 {
         alloc g := face.ga[cp]
         if g < 0 {
-            g := cmap_lookup(face, cp)
+            g := cmap_safe(face, cp)
             face.ga[cp] := g
         }
         return g
@@ -276,7 +287,7 @@ proc glyph_index(face, cp) {
     if has_key(gx, cp) {
         return gx[cp]
     }
-    alloc g2 := cmap_lookup(face, cp)
+    alloc g2 := cmap_safe(face, cp)
     gx[cp] := g2
     return g2
 }
@@ -346,10 +357,30 @@ proc overlaps(face, g, depth) {
     }
 }
 
+# Fonts come from web pages too, and one that was made to do harm must not
+# keep a program busy. So much is done for one glyph: this many points,
+# where a part of a glyph counts as 16, and this many rows of pixels that
+# its lines go through. The largest glyphs of real fonts have a few
+# thousand points.
+alloc MOST_POINTS := 200_000
+alloc MOST_ROWS := 1_000_000
+alloc spent := 0
+
+proc spend(n) {
+    spent += n
+    if spent > MOST_POINTS {
+        raise("ValueError: this glyph is too large")
+    }
+    return none
+}
+
 # The outline of glyph g: a list of closed curves, each a flat list
 # x, y, on, x, y, on ... in font units. `on` is 1 for a point the
 # curve goes through and 0 for one that only pulls it.
 proc outline(face, g, depth) {
+    if depth == 0 {
+        spent := 0
+    }
     alloc b := face.b
     alloc out := []
     alloc p := outline_at(face, g)
@@ -370,6 +401,7 @@ proc outline(face, g, depth) {
         if nc > 0 {
             npts := ends[nc - 1] + 1
         }
+        spend(npts + nc)
         p += 2 + u16(b, p)                       # the hinting program: skipped
         alloc flags := bytes_repeat(0, npts)
         i := 0
@@ -449,6 +481,7 @@ proc outline(face, g, depth) {
     }
     alloc more := true
     loop more {
+        spend(16)
         alloc fl := u16(b, p)
         alloc gi := u16(b, p + 2)
         p += 4
@@ -540,6 +573,7 @@ proc tag4(b, p) {
 proc read_kerning(face) {
     alloc b := face.b
     alloc out := {scripts: {}, lists: []}
+    alloc left := 50_000                         # so many things are looked at
     if face.gpos != 0 {
         alloc gp := face.gpos
         alloc scripts := gp + u16(b, gp + 4)
@@ -552,13 +586,20 @@ proc read_kerning(face) {
                 continue
             }
             alloc found := []
+            alloc seen := {}
             for k in 0..u16(b, sp + lang + 4) {
                 alloc fr := features + 2 + u16(b, sp + lang + 6 + k * 2) * 6
+                left -= 1
+                if left < 0 {
+                    raise("ValueError: too much about kerning")
+                }
                 if tag4(b, fr) == "kern" {
                     alloc fp := features + u16(b, fr + 4)
+                    left -= u16(b, fp + 2)
                     for j in 0..u16(b, fp + 2) {
                         alloc n := u16(b, fp + 4 + j * 2)
-                        if n not in found {
+                        if not has_key(seen, n) {
+                            seen[n] := true
                             append(found, n)
                         }
                     }
@@ -567,6 +608,10 @@ proc read_kerning(face) {
             alloc subs := []
             for each in found {
                 alloc lp := lookups + u16(b, lookups + 2 + each * 2)
+                left -= u16(b, lp + 4)
+                if left < 0 {
+                    raise("ValueError: too much about kerning")
+                }
                 alloc list := pair_subtables(b, lp)
                 if length(list) > 0 {
                     append(subs, list)
@@ -838,6 +883,8 @@ proc units_kern(face, a, b) {
 # by a part of one, and `times` is how closely curves are followed.
 proc raster(face, g, scale, shear, bold, shift, times) {
     alloc cs := outline(face, g, 0)
+    alloc rows := 0
+    alloc before := 0
     for c in cs {
         alloc n := length(c)
         alloc i := 0
@@ -845,8 +892,13 @@ proc raster(face, g, scale, shear, bold, shift, times) {
             alloc up := c[i + 1]
             c[i] := (c[i] + up * shear) * scale + shift
             c[i + 1] := 0.0 - up * scale
+            rows += up > before ? up - before : before - up
+            before := up
             i += 3
         }
+    }
+    if rows * scale > MOST_ROWS {
+        raise("ValueError: this glyph is too large")
     }
     alloc map := times == 2 and overlaps(face, g, 0) ? shape.union(cs) : shape.cover_with(cs, times)
     return bold ? shape.thicker(map) : map

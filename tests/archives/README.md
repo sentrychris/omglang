@@ -4,7 +4,7 @@
 `tools/lib/archives.omg` and what is under it: `tar.omg`, `zip.omg`,
 `gz.omg`, and `place.omg`, which puts on the disk what comes out. It runs
 natively, through C, and a part of it on the VM. So does `packed_test.omg`,
-for what unpacks xz, bzip2 and Zstandard.
+for what unpacks xz, bzip2, Zstandard and Brotli.
 
 - **Archives of other programs**, in `given/`: GNU tar in four formats,
   Info-ZIP, and Python's `zipfile` for what is rare, such as names in the
@@ -25,6 +25,12 @@ for what unpacks xz, bzip2 and Zstandard.
   `zstd` make in many ways, with every filter, check and level that changes
   how it is unpacked. [`make-packed.sh`](make-packed.sh) made them; what is
   in them is made again by the test. They are damaged like the archives.
+- **Brotli**, in `brotli/`: usual encoders use a part of the format, so
+  [`make-brotli.py`](make-brotli.py) writes streams that use the rest too, at
+  random. Those that are kept go through all of `brotli.omg` together. One
+  has a word of the dictionary in each of its 121 forms. `list.txt` says what
+  is in them, and `damaged.txt` what the reference program makes of them
+  with one wrong bit, or cut off: mostly it refuses them, and so has OMG to.
 - **Memory**: 64 MB there and back take less than 24 MB.
 
 For a longer hunt, with a seed and a number of trees, and 20,000 wrong bits:
@@ -32,6 +38,14 @@ For a longer hunt, with a seed and a number of trees, and 20,000 wrong bits:
 ```sh
 bin/omg --build tests/archives/archives_test.omg archives_test    # or packed_test
 mkdir -p /tmp/archives && ./archives_test /tmp/archives --random 5 200
+```
+
+For Brotli, make a few thousand streams (this needs the package `brotli`
+from PyPI) and read them:
+
+```sh
+python3 tests/archives/make-brotli.py FOLDER 5 2000    # another number, other streams
+./packed_test FOLDER --brotli                          # how many are right, and which are not
 ```
 
 That the commands print what GNU's and Info-ZIP's print is tested in

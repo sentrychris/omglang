@@ -1,0 +1,656 @@
+;;;omg
+
+# tools/draw/woff.omg
+#
+# The fonts that web pages bring along. They come in a wrapper:
+#
+#     alloc face := woff.face(bytes)        # for font.sized(), or false
+#     alloc plain := woff.open(bytes)       # the plain font file, or false
+#
+# WOFF (.woff) is a font file whose parts ("tables") are packed one by one
+# with deflate. WOFF2 (.woff2) is packed with Brotli in one piece, and the
+# outlines of the letters are written in another way before that, which packs
+# better: coordinates take one to four bytes for x and y together, what
+# belongs together stands together, and what can be worked out is left out.
+# Here all that is put back. What comes out is not the same file, byte for
+# byte, as the one that was packed, but the same font.
+#
+# https://www.w3.org/TR/WOFF/ and https://www.w3.org/TR/WOFF2/. A file that
+# breaks a rule for which they say that it must be refused is refused.
+
+import "../lib/brotli.omg" as brotli
+import "../lib/inflate.omg" as inflate
+import "font.omg" as font
+
+alloc MOST := 64 << 20          # no plain font file is larger than this
+
+proc _broken() { raise("ValueError: this font is damaged") }
+
+proc _u16(b, p) { return (b[p] << 8) | b[p + 1] }
+proc _u32(b, p) { return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3] }
+proc _put16(b, p, v) {
+    b[p] := (v >> 8) & 255
+    b[p + 1] := v & 255
+    return none
+}
+proc _put32(b, p, v) {
+    _put16(b, p, v >> 16)
+    return _put16(b, p + 2, v)
+}
+proc _even(n) { return (n + 3) & ~3 }          # tables begin where 4 divides
+
+# The font in b, wrapped or plain, or false if it is none that font.omg can
+# draw.
+proc face(b) {
+    try {
+        alloc plain := open(b)
+        return plain == false ? false : font.parse(plain, 0)
+    } except e {
+        return false
+    }
+}
+
+# The plain font in b, which may be one already. false if it is damaged or
+# no font.
+proc open(b) {
+    if length(b) < 12 { return false }
+    alloc kind := _u32(b, 0)
+    if kind == 0x00010000 or kind == 0x74727565 or kind == 0x4F54544F or kind == 0x74746366 { return b }
+    try {
+        if kind == 0x774F4646 { return _woff(b) }
+        if kind == 0x774F4632 { return _woff2(b) }
+    } except e {
+        return false
+    }
+    return false
+}
+
+# --- a plain font file ---------------------------------------------------------------------
+
+proc _sum(b, from, to) {
+    alloc sum := 0
+    alloc p := from
+    loop p < to {
+        sum += (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]
+        p += 4
+    }
+    return sum & 0xFFFFFFFF
+}
+
+# The file with these fonts, each [kind, numbers of its tables]. A table is
+# [name, bytes]; several fonts may have the same one.
+proc _file(fonts, tables, collection) {
+    alloc size := collection ? 12 + 4 * length(fonts) : 0
+    for f in fonts { size += 12 + 16 * length(f[1]) }
+    alloc places := []
+    for t in tables {
+        append(places, size)
+        size += _even(length(t[1]))
+    }
+    if size > MOST { _broken() }
+    alloc out := bytes_repeat(0, size)
+    alloc sums := []
+    for i, t in tables {
+        bytes_copy(t[1], 0, out, places[i], length(t[1]))
+        # the sum of all is written into this one, and is 0 until then
+        if t[0] == "head" {
+            if length(t[1]) < 54 { _broken() }
+            _put32(out, places[i] + 8, 0)
+        }
+        append(sums, _sum(out, places[i], places[i] + _even(length(t[1]))))
+    }
+    alloc p := 0
+    if collection {
+        bytes_copy(string_bytes("ttcf"), 0, out, 0, 4)
+        _put32(out, 4, 0x00010000)
+        _put32(out, 8, length(fonts))
+        p := 12 + 4 * length(fonts)
+    }
+    for k, f in fonts {
+        alloc [kind, own] := f
+        if collection { _put32(out, 12 + 4 * k, p) }
+        alloc many := length(own)
+        alloc power := 0
+        loop 2 << power <= many { power += 1 }
+        _put32(out, p, kind)
+        _put16(out, p + 4, many)
+        _put16(out, p + 6, 16 << power)
+        _put16(out, p + 8, power)
+        _put16(out, p + 10, 16 * many - (16 << power))
+        p += 12
+        # by name; no name twice
+        alloc names := {}
+        for i in own {
+            if has_key(names, tables[i][0]) { _broken() }
+            names[tables[i][0]] := i
+        }
+        for name in _sorted(dict_keys(names)) {
+            alloc i := names[name]
+            bytes_copy(tables[i][2], 0, out, p, 4)
+            _put32(out, p + 4, sums[i])
+            _put32(out, p + 8, places[i])
+            _put32(out, p + 12, length(tables[i][1]))
+            p += 16
+        }
+    }
+    if not collection {
+        for i, t in tables { if t[0] == "head" { _put32(out, places[i] + 8, (0xB1B0AFBA - _sum(out, 0, size)) & 0xFFFFFFFF) } }
+    }
+    return out
+}
+
+# By their bytes: "OS/2" comes before "cmap".
+proc _sorted(names) {
+    alloc out := []
+    for n in names {
+        append(out, n)
+        alloc i := length(out) - 1
+        loop i > 0 and out[i - 1] > n {
+            out[i] := out[i - 1]
+            i -= 1
+        }
+        out[i] := n
+    }
+    return out
+}
+
+# A name of four bytes as a String, whatever is in it.
+proc _name(b) { return list_join([chr(c) for c in b], "") }
+
+# --- WOFF ------------------------------------------------------------------------------------
+
+# Do these parts of the file, each [from, length], lie one behind the other
+# from `at` to its end, with nothing between them but up to three zeros?
+proc _tiled(b, at, parts) {
+    for i in 0..length(parts) {
+        alloc next := none
+        for x in parts { if x[0] >= at and (next == none or x[0] < next[0] or x[0] == next[0] and x[1] < next[1]) { next := x } }
+        if next == none or next[0] != _even(at) and next[0] != at or next[0] + next[1] > length(b) { return false }
+        loop at < next[0] {
+            if b[at] != 0 { return false }
+            at += 1
+        }
+        at += next[1]
+        next[0] := -1
+    }
+    return at == length(b) or _even(at) == length(b)
+}
+
+# The two parts that may follow the tables, about the font and for its maker.
+proc _others(b, p) {
+    alloc out := []
+    for at in [p, p + 12] {
+        alloc from := _u32(b, at)
+        alloc size := _u32(b, at + 4)
+        if from == 0 and size == 0 { continue }
+        if from == 0 or size == 0 { _broken() }
+        append(out, [from, size])
+    }
+    return out
+}
+
+proc _woff(b) {
+    if _u32(b, 8) != length(b) or _u16(b, 14) != 0 { return false }
+    alloc many := _u16(b, 12)
+    if many == 0 { return false }
+    alloc parts := _others(b, 24)
+    alloc tables := []
+    alloc size := 12 + 16 * many
+    for i in 0..many {
+        alloc p := 44 + 20 * i
+        alloc from := _u32(b, p + 4)
+        alloc packed := _u32(b, p + 8)
+        alloc whole := _u32(b, p + 12)
+        size += _even(whole)
+        if packed > whole or from + packed > length(b) or size > MOST { return false }
+        if packed > 0 { append(parts, [from, packed]) }
+        alloc data := b[from:from + packed]
+        if packed < whole { data := _inflated(data, whole) }
+        append(tables, [_name(b[p:p + 4]), data, b[p:p + 4]])
+    }
+    if _u32(b, 16) != size or not _tiled(b, 44 + 20 * many, parts) { return false }
+    return _file([[_u32(b, 4), [i for i in 0..many]]], tables, false)
+}
+
+# What is packed in b, which has to be `size` bytes.
+proc _inflated(b, size) {
+    alloc out := bytes_repeat(0, size)
+    alloc got := [0]
+    if (b[0] & 15) != 8 or _u16(b, 0) % 31 != 0 { _broken() }
+    alloc r := inflate.stream(b, 2, proc() { return [] }, proc(piece, from, to) {
+        if got[0] + to - from > size { _broken() }
+        bytes_copy(piece, from, out, got[0], to - from)
+        got[0] := got[0] + to - from
+    })
+    if r == false or got[0] != size { _broken() }
+    return out
+}
+
+# --- WOFF2 ------------------------------------------------------------------------------------
+
+alloc NAMES := "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+# A number of one to three bytes at p: [the number, where the next thing is].
+proc _short(b, p) {
+    alloc c := b[p]
+    if c < 253 { return [c, p + 1] }
+    if c == 253 { return [_u16(b, p + 1), p + 3] }
+    return [b[p + 1] + (c == 255 ? 253 : 506), p + 2]
+}
+
+# A number of one to five bytes, seven bits in each.
+proc _long(b, p) {
+    if b[p] == 0x80 { _broken() }
+    alloc v := 0
+    for i in 0..5 {
+        v := (v << 7) | (b[p + i] & 127)
+        if b[p + i] < 128 {
+            if v > 0xFFFFFFFF { _broken() }
+            return [v, p + i + 1]
+        }
+    }
+    return _broken()
+}
+
+proc _woff2(b) {
+    if _u32(b, 8) != length(b) { return false }
+    alloc kind := _u32(b, 4)
+    alloc many := _u16(b, 12)
+    if many == 0 { return false }
+    alloc tables := []                  # [name, bytes, the name's bytes]
+    alloc changed := []                 # is it written in another way?
+    alloc sizes := []
+    alloc plain_sizes := []
+    alloc whole := 0
+    alloc p := 48
+    for i in 0..many {
+        alloc flags := b[p]
+        p += 1
+        alloc tag := none
+        if (flags & 63) == 63 {
+            tag := b[p:p + 4]
+            p += 4
+        } else {
+            tag := string_bytes(NAMES[(flags & 63) * 4:(flags & 63) * 4 + 4])
+        }
+        alloc name := _name(tag)
+        alloc [size, next] := _long(b, p)
+        append(plain_sizes, size)
+        alloc way := flags >> 6
+        alloc other := name == "glyf" or name == "loca" ? way == 0 : way == 1 and name == "hmtx"
+        if not other and way != (name == "glyf" or name == "loca" ? 3 : 0) { return false }
+        if other { [size, next] := _long(b, next) }
+        p := next
+        append(changed, other)
+        append(sizes, size)
+        append(tables, [name, none, tag])
+        whole += size
+    }
+    alloc fonts := [[kind, [i for i in 0..many]]]
+    if kind == 0x74746366 {
+        fonts := []
+        alloc [count, next] := _short(b, p + 4)
+        p := next
+        for i in 0..count {
+            alloc [size, at] := _short(b, p)
+            alloc own := []
+            p := at + 4
+            for k in 0..size {
+                alloc [t, after] := _short(b, p)
+                if t >= many { return false }
+                append(own, t)
+                p := after
+            }
+            append(fonts, [_u32(b, at), own])
+        }
+        if count == 0 { return false }
+    }
+    alloc packed := _u32(b, 20)
+    alloc parts := _others(b, 28)
+    append(parts, [p, packed])
+    if whole > MOST or not _tiled(b, p, parts) { return false }
+    alloc data := brotli.unpack(b[p:p + packed], whole)
+    if data == false or length(data) != whole { return false }
+
+    p := 0
+    for i, t in tables {
+        t[1] := data[p:p + sizes[i]]
+        p += sizes[i]
+    }
+    alloc pairs := {}                   # which loca belongs to which glyf
+    alloc least := {}                   # the smallest x of each glyph of these
+    for i, t in tables {
+        if t[0] != "glyf" { continue }
+        alloc k := i + 1
+        loop k < many and tables[k][0] != "loca" { k += 1 }
+        if k == many or changed[k] != changed[i] or kind == 0x74746366 and k != i + 1 { return false }
+        pairs[f"{i}"] := k
+        if not changed[i] { continue }
+        alloc made := _outlines(t[1])
+        if sizes[k] != 0 or plain_sizes[k] != length(made[2]) * (made[1] ? 4 : 2) { return false }
+        t[1] := made[0]
+        least[f"{i}"] := made[3]
+        tables[k][1] := _offsets(tables, fonts, i, made)
+    }
+    for f in fonts {
+        # the tables of one font by their names
+        alloc own := {}
+        for i in f[1] { own[tables[i][0]] := i }
+        if has_key(own, "glyf") != has_key(own, "loca") { return false }
+        if not has_key(own, "glyf") {
+            if has_key(own, "hmtx") and changed[own["hmtx"]] { return false }
+            continue
+        }
+        alloc g := own["glyf"]
+        if pairs[f"{g}"] != own["loca"] { return false }
+        if has_key(own, "hmtx") and changed[own["hmtx"]] {
+            alloc xs := has_key(least, f"{g}") ? least[f"{g}"] : _left_sides(tables, own)
+            tables[own["hmtx"]][1] := _widths(tables[own["hmtx"]][1], _u16(tables[own["hhea"]][1], 34), xs)
+            changed[own["hmtx"]] := false
+        }
+    }
+    return _file(fonts, tables, kind == 0x74746366)
+}
+
+# The table "loca": where the outline of each glyph begins.
+proc _offsets(tables, fonts, glyf, made) {
+    alloc [outlines, long, places, xs] := made
+    if not long and length(outlines) > 0x1FFFE {
+        # It has become too large for short numbers, so the font says now
+        # that they are long.
+        long := true
+        for f in fonts {
+            if glyf in f[1] { for i in f[1] { if tables[i][0] == "head" { _put16(tables[i][1], 50, 1) } } }
+        }
+    }
+    alloc out := bytes_repeat(0, length(places) * (long ? 4 : 2))
+    alloc p := 0
+    for v in places {
+        if long {
+            _put32(out, p, v)
+            p += 4
+        } else {
+            _put16(out, p, v >> 1)
+            p += 2
+        }
+    }
+    return out
+}
+
+# The smallest x of each glyph where the outlines were left as they are.
+proc _left_sides(tables, own) {
+    alloc glyf := tables[own["glyf"]][1]
+    alloc loca := tables[own["loca"]][1]
+    alloc long := _u16(tables[own["head"]][1], 50) != 0
+    alloc out := []
+    for g in 0.._u16(tables[own["maxp"]][1], 4) {
+        alloc from := long ? _u32(loca, g * 4) : _u16(loca, g * 2) * 2
+        alloc to := long ? _u32(loca, g * 4 + 4) : _u16(loca, g * 2 + 2) * 2
+        append(out, to > from ? _u16(glyf, from + 2) : 0)
+    }
+    return out
+}
+
+# The table "hmtx": how wide the glyphs are, and where they begin. The first
+# `many` have both, the others are as wide as the last of them.
+proc _widths(b, many, xs) {
+    alloc flags := b[0]
+    if flags < 1 or flags > 3 or many < 1 or many > length(xs) { _broken() }
+    alloc out := bytes_repeat(0, 2 * many + 2 * length(xs))
+    alloc p := 1 + 2 * many             # where those that are written are
+    for g, x in xs {
+        alloc to := g < many ? 4 * g + 2 : 2 * many + 2 * g
+        if g < many { _put16(out, 4 * g, _u16(b, 1 + 2 * g)) }
+        if (flags & (g < many ? 1 : 2)) == 0 {
+            x := _u16(b, p)
+            p += 2
+        }
+        _put16(out, to, x)
+    }
+    if p != length(b) { _broken() }
+    return out
+}
+
+# The table "glyf" from the way WOFF2 writes it: [the table, whether "loca"
+# has long numbers, where each glyph begins and where the last one ends, the
+# smallest x of each].
+proc _outlines(b) {
+    alloc many := _u16(b, 4)
+    alloc places := []
+    alloc least := []
+    # what is written one after the other: counts of curves, counts of points,
+    # how each point is written, the points, glyphs made of others, boxes,
+    # programs, and which outlines overlap
+    alloc begins := [36]
+    for i in 0..7 { append(begins, begins[i] + _u32(b, 8 + 4 * i)) }
+    alloc ends := begins[1:]
+    alloc [curves, counts, ways, points, parts, boxes, programs, overlaps] := begins
+    alloc has_box := boxes
+    alloc overlapping := (b[3] & 1) == 1
+    alloc bits := (many + 31) // 32 * 4
+    boxes += bits
+    if boxes > ends[5] or overlaps + (overlapping ? (many + 7) // 8 : 0) > length(b) or ends[0] - curves < 2 * many { _broken() }
+
+    alloc out := bytes_repeat(0, length(b) * 2 + 1024)
+    alloc op := 0
+    alloc flags := to_bytes([])         # of the points of one glyph
+    alloc xs := to_bytes([])            # and their coordinates, as in the file
+    alloc ys := to_bytes([])
+    for g in 0..many {
+        append(places, op)
+        alloc some := _u16(b, curves)
+        curves += 2
+        alloc box := (b[has_box + (g >> 3)] >> (7 - (g & 7))) & 1
+        if some == 0 {
+            if box == 1 { _broken() }
+            append(least, 0)
+            continue
+        }
+        alloc code := -1                # how long its program is
+        alloc start := op
+        if some == 0xFFFF {
+            # made of others
+            if box == 0 { _broken() }
+            alloc from := parts
+            alloc more := true
+            alloc has_code := false
+            loop more {
+                alloc f := _u16(b, parts)
+                parts += 6 + ((f & 1) * 2) + ((f & 8) != 0 ? 2 : (f & 0x40) != 0 ? 4 : (f & 0x80) != 0 ? 8 : 0)
+                has_code := has_code or (f & 0x100) != 0
+                more := (f & 0x20) != 0
+            }
+            if parts > ends[4] { _broken() }
+            if has_code { [code, points] := _short(b, points) }
+            alloc room := op + 16 + parts - from + (has_code ? code : 0)
+            if room > length(out) { out := _larger(out, op, room) }
+            op += 10
+            bytes_copy(b, from, out, op, parts - from)
+            op += parts - from
+        } else {
+            if some > 0x7FFF { _broken() }
+            # how many points each curve has
+            alloc room := op + 16 + 2 * some
+            if room > length(out) { out := _larger(out, op, room) }
+            op += 10
+            alloc n := 0
+            for i in 0..some {
+                alloc c := b[counts]
+                counts += 1
+                if c > 252 { [c, counts] := _short(b, counts - 1) }
+                n += c
+                out[op] := ((n - 1) >> 8) & 255
+                out[op + 1] := (n - 1) & 255
+                op += 2
+            }
+            if n > 0xFFFF or ways + n > ends[2] { _broken() }
+            if n > length(flags) {
+                flags := bytes_repeat(0, n + 256)
+                xs := bytes_repeat(0, 2 * n + 512)
+                ys := bytes_repeat(0, 2 * n + 512)
+            }
+            alloc fp := 0
+            alloc xp := 0
+            alloc yp := 0
+            alloc x := 0
+            alloc y := 0
+            alloc x0 := 0x7FFFFFFF
+            alloc y0 := 0x7FFFFFFF
+            alloc x1 := -0x7FFFFFFF
+            alloc y1 := -0x7FFFFFFF
+            alloc before := -1          # the flags of the point before
+            alloc again := 0            # how many had the same after the first
+            # the first point says whether the curves lie over one another
+            alloc first := overlapping and ((b[overlaps + (g >> 3)] >> (7 - (g & 7))) & 1) == 1 ? 0x40 : 0
+            alloc stop := ways + n
+            loop ways < stop {
+                alloc way := b[ways]
+                ways += 1
+                alloc on := way < 128 ? 1 : 0
+                way &= 127
+                # how far x and y are from those of the point before
+                alloc dx := 0
+                alloc dy := 0
+                if way < 84 {
+                    alloc v := b[points]
+                    points += 1
+                    if way >= 20 {
+                        alloc w := way - 20
+                        dx := 1 + (w & 0x30) + (v >> 4)
+                        dy := 1 + ((w & 12) << 2) + (v & 15)
+                    } elif way >= 10 {
+                        dx := (((way - 10) & 14) << 7) + v
+                    } else {
+                        dy := ((way & 14) << 7) + v
+                    }
+                } elif way < 120 {
+                    alloc w := way - 84
+                    dx := 1 + ((w // 12) << 8) + b[points]
+                    dy := 1 + ((w % 12 >> 2) << 8) + b[points + 1]
+                    points += 2
+                } elif way < 124 {
+                    alloc v := b[points + 1]
+                    dx := (b[points] << 4) + (v >> 4)
+                    dy := ((v & 15) << 8) + b[points + 2]
+                    points += 3
+                } else {
+                    dx := (b[points] << 8) + b[points + 1]
+                    dy := (b[points + 2] << 8) + b[points + 3]
+                    points += 4
+                }
+                # its sign: of x in the lowest bit, of y in the next one, or
+                # in the lowest too where there is no x
+                alloc f := on | first
+                first := 0
+                if dx == 0 {
+                    f |= 0x10
+                } else {
+                    if (way & 1) == 0 { dx := 0 - dx }
+                    x += dx
+                    if dx > 0 and dx < 256 {
+                        f |= 0x12
+                        xs[xp] := dx
+                        xp += 1
+                    } elif dx < 0 and dx > -256 {
+                        f |= 2
+                        xs[xp] := 0 - dx
+                        xp += 1
+                    } else {
+                        xs[xp] := (dx >> 8) & 255
+                        xs[xp + 1] := dx & 255
+                        xp += 2
+                    }
+                }
+                if dy == 0 {
+                    f |= 0x20
+                } else {
+                    if (way < 10 ? way & 1 : way & 2) == 0 { dy := 0 - dy }
+                    y += dy
+                    if dy > 0 and dy < 256 {
+                        f |= 0x24
+                        ys[yp] := dy
+                        yp += 1
+                    } elif dy < 0 and dy > -256 {
+                        f |= 4
+                        ys[yp] := 0 - dy
+                        yp += 1
+                    } else {
+                        ys[yp] := (dy >> 8) & 255
+                        ys[yp + 1] := dy & 255
+                        yp += 2
+                    }
+                }
+                if x < x0 { x0 := x }
+                if x > x1 { x1 := x }
+                if y < y0 { y0 := y }
+                if y > y1 { y1 := y }
+                # the same flags several times are written once, with a number
+                if f == before and again < 255 {
+                    again += 1
+                    if again == 1 {
+                        flags[fp - 1] := f | 8
+                        fp += 1
+                    }
+                    flags[fp - 1] := again
+                } else {
+                    before := f
+                    again := 0
+                    flags[fp] := f
+                    fp += 1
+                }
+            }
+            if points > ends[3] { _broken() }
+            if n == 0 {
+                x0 := 0
+                y0 := 0
+                x1 := 0
+                y1 := 0
+            }
+            [code, points] := _short(b, points)
+            room := op + 8 + code + fp + xp + yp
+            if room > length(out) { out := _larger(out, op, room) }
+            _put16(out, start + 2, x0)
+            _put16(out, start + 4, y0)
+            _put16(out, start + 6, x1)
+            _put16(out, start + 8, y1)
+            if x0 < -0x8000 or y0 < -0x8000 or x1 > 0x7FFF or y1 > 0x7FFF { _broken() }
+        }
+        _put16(out, start, some)
+        if box == 1 {
+            if boxes + 8 > ends[5] { _broken() }
+            bytes_copy(b, boxes, out, start + 2, 8)
+            boxes += 8
+        }
+        if code >= 0 {
+            if programs + code > ends[6] { _broken() }
+            _put16(out, op, code)
+            bytes_copy(b, programs, out, op + 2, code)
+            programs += code
+            op += 2 + code
+        }
+        if some != 0xFFFF {
+            bytes_copy(flags, 0, out, op, fp)
+            op += fp
+            bytes_copy(xs, 0, out, op, xp)
+            op += xp
+            bytes_copy(ys, 0, out, op, yp)
+            op += yp
+        }
+        append(least, _u16(out, start + 2))
+        # they begin where 4 divides; what is there from before is not wanted
+        loop (op & 3) != 0 {
+            out[op] := 0
+            op += 1
+        }
+        if op > MOST { _broken() }
+    }
+    append(places, op)
+    if counts > ends[1] { _broken() }
+    return [out[:op], _u16(b, 6) != 0, places, least]
+}
+
+proc _larger(out, op, room) {
+    alloc bigger := bytes_repeat(0, room * 2)
+    bytes_copy(out, 0, bigger, 0, op)
+    return bigger
+}

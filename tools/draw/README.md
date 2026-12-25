@@ -8,6 +8,7 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | ---- | ---------- |
 | [`canvas.omg`](canvas.omg) | A picture to draw into: rectangles, text, other pictures, gradients, a clip. Saves PNG files |
 | [`font.omg`](font.omg) | TrueType fonts: finding and reading them, how wide a text is, letters as pictures |
+| [`woff.omg`](woff.omg) | The fonts that web pages bring along, WOFF and WOFF2 |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG, GIF and WebP files, animated GIFs too (`Film`), and scales pictures |
@@ -59,6 +60,11 @@ A text is a list of Unicode numbers; `utf8.cps("...")` in
 - `font.pick(names, size, bold, italic)` finds a font of the system by
   the names that style sheets use, with letters a whole number of pixels
   wide and no kerning. The browser's layout is made for that.
+- `woff.face(bytes)` makes a font of the bytes of a `.woff2`, `.woff` or
+  `.ttf` file, or `false`, and `font.sized(face, size, bold, italic)`
+  gives it a size. Such files may come from strangers: a damaged one, or
+  one that was made to keep a program busy, draws nothing or nonsense and
+  does no other harm.
 - `font.measure`, `font.places` (where each letter starts: for a caret
   or a selection), `font.fit` (a text cut short with an ellipsis).
   `f.asc`, `f.desc` and `f.line` are the pixels above the baseline,
