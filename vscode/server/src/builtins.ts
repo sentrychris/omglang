@@ -725,6 +725,25 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         runnable: false
     }),
     b({
+        name: 'file_set_owner',
+        category: 'Files',
+        signatures: ['file_set_owner(path, uid, gid)'],
+        params: [
+            { name: 'path', doc: 'A file, a directory or a link. A link is given away itself, not what it leads to.' },
+            { name: 'uid', doc: 'The number of the user, or -1 to leave it as it is.' },
+            { name: 'gid', doc: 'The number of the group, or -1 to leave it as it is.' }
+        ],
+        minArgs: 3, maxArgs: 3,
+        summary: 'Sets whom a file belongs to.',
+        details: 'Only root may give a file to another user.',
+        returns: '`none`.',
+        returnType: 'none',
+        raises: ['ValueError: there is nothing at the path, this user may not do it, or the program runs on Windows.'],
+        see: ['file_info', 'chmod', 'user_ids'],
+        example: 'file_set_owner("/home/ada/notes.txt", 1000, 1000)',
+        runnable: false
+    }),
+    b({
         name: 'file_info',
         category: 'Files',
         signatures: ['file_info(path)', 'file_info(path, follow)'],
@@ -1106,16 +1125,31 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['process_start']
     }),
     b({
+        name: 'user_ids',
+        category: 'Time and process',
+        signatures: ['user_ids()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'Who this program runs as.',
+        details: 'The numbers that count when the program opens something (the effective ones).',
+        returns: 'A dict: `uid`, `gid`, and in `groups` a list of the other groups.',
+        returnType: 'dict',
+        raises: ['ValueError: users have no numbers on Windows.'],
+        see: ['process_start', 'file_set_owner', 'file_info'],
+        example: 'emit user_ids().uid == 0       # is this root?',
+        runnable: false
+    }),
+    b({
         name: 'process_start',
         category: 'Time and process',
         signatures: ['process_start(argv, options)'],
         params: [
             { name: 'argv', doc: 'A list of strings: the program, then its arguments.' },
-            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env`, `group`, `fds` and `pty`, all optional.' }
+            { name: 'options', doc: 'A dict: `stdin`, `stdout`, `stderr`, `dir`, `env`, `group`, `user`, `fds` and `pty`, all optional.' }
         ],
         minArgs: 2, maxArgs: 2,
         summary: 'Starts another program, with streams of its own, and goes on.',
-        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. `pty: true`, or `pty: [rows, columns]`, gives it a terminal of its own instead of streams (not on Windows). Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
+        details: 'A stream is `"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, or for `stderr` `"stdout"`; one that is left out is shared with this program. `env` holds changes to the environment, where `none` takes a name away. With `group: true` it is in a process group of its own, which Ctrl-C does not reach. `fds` gives it more descriptors: numbers from 3 on, as strings, and their handles, or `none` to close one. `user: {uid, gid, groups}` runs it as somebody else, which only root may (not on Windows). `pty: true`, or `pty: [rows, columns]`, gives it a terminal of its own instead of streams (not on Windows). Read, write and wait for the pipes with `tcp_read`, `tcp_write` and `tcp_poll`, and close them with `tcp_close`. To run a program and have what it prints, `std/process` is easier.',
         returns: 'A dict: `process` (for `process_wait` and `process_stop`), `pid`, and in `stdin`, `stdout` and `stderr` the handles of the pipes, or `none`. With the option `pty` also `pty`, for `pty_read` and the others.',
         returnType: 'dict',
         raises: ['ValueError: the program, the directory or a file cannot be used, or an option means nothing.'],
@@ -1399,6 +1433,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'string',
         raises: ['ValueError: the handle is not an open connection.'],
         example: 'alloc conn := tcp_accept(server)\nemit "connection from " + tcp_peer(conn)',
+        runnable: false
+    }),
+    b({
+        name: 'tcp_peer_user',
+        category: 'Networking',
+        signatures: ['tcp_peer_user(handle)'],
+        params: [{ name: 'handle', doc: 'A connection handle.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Who is at the other end of a local socket.',
+        details: 'As they were when it connected or began to listen. The system says so, not the other program.',
+        returns: 'A dict with `pid`, `uid` and `gid`, or `none` for a connection over a network.',
+        returnType: 'any',
+        raises: ['ValueError: the handle is not an open connection, or the program runs on Windows.'],
+        see: ['tcp_peer', 'user_ids'],
+        example: 'alloc conn := tcp_accept(server)\nif tcp_peer_user(conn).uid != user_ids().uid { tcp_close(conn) }',
         runnable: false
     }),
     b({

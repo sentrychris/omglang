@@ -1512,6 +1512,36 @@ function omg_disk_space(path) {
     return out;
 }
 
+// user_ids(): the numbers of the user this program runs as and of the
+// groups it is in, as the system looks at them when it opens something.
+function omg_user_ids() {
+    if (typeof process === 'undefined' || !process.geteuid) {
+        omg_panic('ValueError', 'user_ids: users have no numbers here');
+    }
+    const out = new Map();
+    out.set('uid', BigInt(process.geteuid()));
+    out.set('gid', BigInt(process.getegid()));
+    out.set('groups', process.getgroups().map(BigInt));
+    return out;
+}
+
+// file_set_owner(path, uid, gid): whom a file belongs to. -1 leaves the
+// user or the group as it is. A link is given away itself, not what it
+// points to.
+function omg_file_set_owner(path, uid, gid) {
+    _need_fs('file_set_owner');
+    if (typeof path !== 'string' || typeof uid !== 'bigint' || typeof gid !== 'bigint') {
+        omg_panic('TypeError', 'file_set_owner() expects (path: str, uid: int, gid: int)');
+    }
+    if (uid < -1n || gid < -1n || uid >= 0xFFFFFFFFn || gid >= 0xFFFFFFFFn) {
+        omg_panic('ValueError', 'file_set_owner: there is no such user or group');
+    }
+    if (process.platform === 'win32') omg_panic('ValueError', 'file_set_owner: not on Windows');
+    try { _omg_fs.lchownSync(path, Number(uid), Number(gid)); }
+    catch (e) { omg_panic('ValueError', "cannot set the owner of '" + path + "': " + ((e && e.code) || 'error')); }
+    return null;
+}
+
 // umask(): the permissions that a new file does not get, and
 // umask(mask), which sets them and returns the ones before.
 function omg_umask(mask) {
@@ -1725,6 +1755,8 @@ const _omg_builtins = {
     link_target: omg_link_target,
     make_link: omg_make_link,
     file_set_mtime: omg_file_set_mtime,
+    file_set_owner: omg_file_set_owner,
+    user_ids: omg_user_ids,
     terminal_size: omg_terminal_size,
     umask: omg_umask,
     file_write: omg_file_write,
@@ -1766,6 +1798,7 @@ const _omg_builtins = {
     tcp_close: omg_tcp_close,
     tcp_nonblocking: omg_tcp_nonblocking,
     tcp_peer: omg_tcp_peer,
+    tcp_peer_user: omg_tcp_peer_user,
     tcp_poll: omg_tcp_poll,
     interrupted: omg_interrupted,
     window_open: omg_window_open,
@@ -1894,6 +1927,9 @@ function omg_tcp_close(_h) {
 }
 function omg_tcp_nonblocking(_h, _on) {
     omg_panic('RuntimeError', 'tcp_nonblocking is not supported in the JS runtime');
+}
+function omg_tcp_peer_user(_h) {
+    omg_panic('RuntimeError', 'tcp_peer_user is not supported in the JS runtime');
 }
 function omg_tcp_peer(_h) {
     omg_panic('RuntimeError', 'tcp_peer is not supported in the JS runtime');

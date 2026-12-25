@@ -49,11 +49,21 @@ alloc SYS_SYMLINK := 88
 alloc SYS_READLINK := 89
 alloc SYS_CHMOD := 90
 alloc SYS_FCHMOD := 91
+alloc SYS_FCHOWN := 93
+alloc SYS_LCHOWN := 94
 alloc SYS_UMASK := 95
 alloc SYS_GETRLIMIT := 97
 alloc SYS_GETUID := 102
+alloc SYS_SETUID := 105
+alloc SYS_SETGID := 106
+alloc SYS_GETEUID := 107
+alloc SYS_GETEGID := 108
 alloc SYS_SETPGID := 109
 alloc SYS_SETSID := 112
+alloc SYS_GETGROUPS := 115
+alloc SYS_SETGROUPS := 116
+alloc SYS_SETRESUID := 117
+alloc SYS_SETRESGID := 119
 alloc SYS_RT_SIGTIMEDWAIT := 128
 alloc SYS_STATFS := 137
 alloc SYS_SETRLIMIT := 160
@@ -77,6 +87,7 @@ alloc EINVAL := 22
 alloc EFBIG := 27
 alloc ENOSPC := 28
 alloc EPIPE := 32
+alloc ENOSYS := 38
 alloc EADDRINUSE := 98
 alloc ETIMEDOUT := 110
 alloc ECONNREFUSED := 111
@@ -900,13 +911,83 @@ proc os_env_with(env, texts) {
     return envp
 }
 
+# The numbers of this program's user and groups, those that count when it
+# opens something: [uid, gid, how many more, those of 4 bytes each] at p,
+# which rt_free(p, os_user_size) frees. 0 when there is no such thing.
+alloc os_user_size := 0
+proc os_user_ids() {
+    alloc n := os_sys2(SYS_GETGROUPS, 0, 0)
+    if n < 0 {
+        n := 0
+    }
+    os_user_size := USER_GROUPS + n * 4 + 8
+    alloc p := rt_alloc(os_user_size)
+    __poke64(p, os_sys1(SYS_GETEUID, 0))
+    __poke64(p + 8, os_sys1(SYS_GETEGID, 0))
+    n := os_sys2(SYS_GETGROUPS, n, p + USER_GROUPS)
+    if n < 0 {
+        n := 0
+    }
+    __poke64(p + 16, n)
+    return p
+}
+
+# From now on this process is the user that `user` describes, as
+# os_user_ids does, and cannot go back. The groups come first: afterwards
+# it is not allowed to change them any more.
+proc os_become(user) {
+    alloc r := os_sys2(SYS_SETGROUPS, __peek64(user + 16), user + USER_GROUPS)
+    alloc uid := __peek64(user)
+    alloc gid := __peek64(user + 8)
+    if r == 0 {
+        r := os_sys3(SYS_SETRESGID, gid, gid, gid)
+        if r == 0 - ENOSYS {
+            r := os_sys1(SYS_SETGID, gid)
+        }
+    }
+    if r == 0 {
+        r := os_sys3(SYS_SETRESUID, uid, uid, uid)
+        if r == 0 - ENOSYS {
+            r := os_sys1(SYS_SETUID, uid)
+        }
+    }
+    return r
+}
+
+# Whom the file at `path` belongs to, or the link there. -1 leaves one as
+# it is.
+proc os_set_owner(path, uid, gid) {
+    return os_sys3(SYS_LCHOWN, path + S_DATA, uid, gid)
+}
+
+# Who is at the other end of the local socket s: the process, the user and
+# the group, 4 bytes each, at `out`. 1, or 0 when it is not a local one.
+proc os_peer_user(s, out) {
+    alloc cell := rt_alloc(32)
+    __memset(cell, 0, 32)
+    __poke32(cell + 28, 28)
+    alloc r := os_sys3(SYS_GETPEERNAME, s, cell, cell + 28)
+    alloc local := r == 0 and __peek16(cell) == 1
+    if local {
+        __poke32(cell, 12)
+        r := __syscall(SYS_GETSOCKOPT, s, 1, 17, out, cell, 0)    # SO_PEERCRED
+    }
+    rt_free(cell, 32)
+    if r < 0 {
+        return r
+    }
+    return local
+}
+
 # Start argv with its three streams as `io` says (see rt_io in
 # builtins.omg) and the descriptors in `fds` (rt_fds_option, or 0), in
 # the directory `dir` and with the environment `env` (0: ours). `group`:
 # 1 for a process group of its own, 2 for a session of its own with the
-# terminal that its streams are. Returns the process, or a negative
-# errno, with what it was about in rt_start_stage.
-proc os_process_start(list, argv, io, dir, env, group, fds) {
+# terminal that its streams are. `user` is who the program runs as, like
+# os_user_ids has it, or 0; the files of its streams are then opened with
+# the rights of that user. Returns the process, or a negative errno, with
+# what it was about in rt_start_stage.
+proc os_process_start(list, argv, io, dir, env, group, fds, user) {
     alloc mem := rt_alloc(16)
     alloc r := 0
     alloc i := 0
@@ -923,12 +1004,14 @@ proc os_process_start(list, argv, io, dir, env, group, fds) {
             }
         } elif kind == IO_NULL {
             fd := os_sys3(SYS_OPEN, "/dev/null" + S_DATA, out | O_CLOEXEC, 0)
-        } elif kind == IO_READ or kind == IO_WRITE or kind == IO_APPEND {
-            fd := os_open(__peek64(rec + IO_VALUE), kind - IO_READ)
+        } elif kind >= IO_READ and kind <= IO_APPEND {
+            if user == 0 {
+                fd := os_open(__peek64(rec + IO_VALUE), kind - IO_READ)
+            }
         } elif kind == IO_FD {
             fd := os_sys3(SYS_FCNTL, __peek64(rec + IO_VALUE), F_DUPFD_CLOEXEC, 3)
         }
-        if kind != IO_SHARE and kind != IO_STDOUT and r >= 0 {
+        if kind != IO_SHARE and kind != IO_STDOUT and r >= 0 and (user == 0 or kind < IO_READ or kind > IO_APPEND) {
             r := os_above(fd, 2)
             __poke64(rec + IO_CHILD, r)
         }
@@ -973,18 +1056,34 @@ proc os_process_start(list, argv, io, dir, env, group, fds) {
         if r == 0 {
             # The child. What goes wrong here is written to the pipe, which
             # closes by itself when the program starts.
+            alloc e := 0
+            alloc stage := 0
             os_sig_release()
+            if user != 0 {
+                if group == 2 {
+                    # The terminal belongs to who works at it.
+                    os_sys3(SYS_FCHOWN, __peek64(io + IO_CHILD), __peek64(user), -1)
+                }
+                e := os_become(user)
+                stage := 6
+            }
             if group == 2 {
                 os_sys1(SYS_SETSID, 0)
             } elif group {
                 os_sys2(SYS_SETPGID, 0, 0)     # Ctrl-C goes to our group
             }
             i := 0
-            loop i < 3 {
+            loop i < 3 and e >= 0 {
                 alloc rec := io + i * IO_SIZE
-                if __peek64(rec) == IO_STDOUT {
+                alloc kind := __peek64(rec)
+                if user != 0 and kind >= IO_READ and kind <= IO_APPEND {
+                    e := os_above(os_open(__peek64(rec + IO_VALUE), kind - IO_READ), 2)
+                    stage := i + 1
+                    __poke64(rec + IO_CHILD, e)
+                }
+                if kind == IO_STDOUT {
                     os_sys2(SYS_DUP2, 1, i)
-                } elif __peek64(rec) != IO_SHARE {
+                } elif kind != IO_SHARE and e >= 0 {
                     os_sys2(SYS_DUP2, __peek64(rec + IO_CHILD), i)
                 }
                 i := i + 1
@@ -1002,13 +1101,11 @@ proc os_process_start(list, argv, io, dir, env, group, fds) {
                 }
                 i := i + 1
             }
-            alloc e := 0
-            alloc stage := 0
-            if dir != 0 {
+            if dir != 0 and e >= 0 {
                 e := os_sys1(SYS_CHDIR, dir + S_DATA)
                 stage := 4
             }
-            if e == 0 {
+            if e >= 0 {
                 os_envp := envp            # its PATH says where to look
                 e := os_execvp(argv, envp)
                 stage := 0

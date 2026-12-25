@@ -548,7 +548,7 @@ OMG ships 19 zero-dependency pure-OMG standard library modules:
 | `std/set` | Insertion-ordered, cross-type-safe hash set `make()`, `from_list(xs)` with `add`, `remove`, `has`, `size`, `is_empty`, `clear`, `to_list`, `union`, `intersect`, `diff`, `sym_diff`, `is_subset`, `is_superset`, `is_disjoint` |
 | `std/url` | RFC 3986 URL & query codec: `encode_component`, `decode_component`, `parse_query`, `parse_query_pairs`, `build_query`, `parse`, `format` (IPv6 literals, userinfo, ports, relative URLs) |
 | `std/toml` | Pure-OMG TOML 1.0 `parse` and lossless `stringify` (tables, arrays of tables `[[...]]`, dotted keys, inline tables, multiline & literal strings, Unicode escapes, radix integers) |
-| `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run programs, feed them `input`, and get `{code, codes, stdout, stderr, timed_out}`; options also `stdin`, `stdout`, `stderr`, `dir`, `env`, `timeout_ms`, `bytes`. Not in JavaScript |
+| `std/process` | `run(argv, options)` and `pipeline(commands, options)`: run programs, feed them `input`, and get `{code, codes, stdout, stderr, timed_out}`; options also `stdin`, `stdout`, `stderr`, `dir`, `env`, `user`, `timeout_ms`, `bytes`. Not in JavaScript |
 | `std/ffi` | Native C FFI OOP wrappers: `Library` (`open`, `sym`, `call`, `bind` returning exact-arity 0–6 arg closures, `close`), `Buffer` (`from_bytes`, `from_cstr`, `read`, `write`, `bytes`, `cstr`, `free`), `Struct` / `StructInstance` (automatic 64-bit C ABI alignment & padding, inline arrays, `allocate`/`new`, `wrap`, `get`, `set`, `to_dict`, `free`), `Callback` (`Callback(sig, fn)` / `callback(sig, fn)` with `.ptr`, `.sig`, idempotent `.free()`), plus `sizeof`, `alignof`, `libc` |
 
 ## Errors
@@ -576,7 +576,7 @@ OMG ships 19 zero-dependency pure-OMG standard library modules:
 
 ## Builtins
 
-Always available, no import (106 builtins total). Calls to them compile
+Always available, no import (121 builtins total). Calls to them compile
 to one `BUILTIN` instruction. The authoritative list is `cc_builtins` in
 `src/compiler.omg`. A user proc with a builtin's name does **not**
 override it (see [pitfalls.md](pitfalls.md)).
@@ -653,6 +653,7 @@ list; `[] + b` turns one into a plain list.
 | `link_target(p)` | what a link leads to, as it was written. No link there: ValueError |
 | `disk_space(p)` | `{total, used, free}` in bytes for the disk that a path is on; `free` is what this user can still write. No such path: ValueError. In JS only with Node 18.15 or later |
 | `umask()`, `umask(mask)` | the permissions that a new file does not get, as an Int; with an argument it sets them and returns the ones before. Always 0 on Windows |
+| `file_set_owner(p, uid, gid)` | whom a file belongs to; `-1` leaves one of them; a link itself, not what it leads to. Returns `none`. Not allowed, not there, or on Windows: ValueError |
 | `chmod(p, mode)` | permission bits as an Int (`0o755`, or `493`); Windows only checks the file exists |
 
 There is no `write_file`: open, write, close. A full disk is a
@@ -672,10 +673,11 @@ and reading a file that was opened to write, are ValueErrors too.
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
 | `time_ms()`, `sleep_ms(n)` | |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
-| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream, and not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
+| `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `user` (`{uid, gid, groups}`: runs as that user, in no other groups, and the files of its streams are opened with its rights; only root may, else ValueError; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream, and not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |
 | `process_stop(p, force)` | ask it to end (SIGTERM), or with `true` end it (SIGKILL); wait for it afterwards |
 | `process_kill(pid, force)` | the same for any process, by its number, or for the process group g with `-g` (not on Windows). `true`, or `false` when there is no such process; one that this user may not end: ValueError |
+| `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); ValueError on Windows |
 | `fork()` | Unix fork; ValueError on Windows |
 | `pty_spawn(argv)`, `pty_read(fd)`, `pty_write(fd, s)`, `pty_resize(fd, rows, cols)`, `pty_close(fd)` | pseudo-terminals (Unix only, not in JS). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. With a directory, an environment or a size: `process_start` with `pty` |
 | `terminal_size(n)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2); `none` when it is no terminal |
@@ -697,7 +699,9 @@ name is not counted, and a negative number is no limit),
 `[readable, writable]`. Not available in JavaScript output. Details:
 [`docs/09-http-server.md`](../09-http-server.md#the-builtins-underneath).
 The host `"unix:<path>"` is a socket that is a file on this machine (1
-to 107 bytes of path; the port is ignored; `tcp_peer` gives `"unix"`).
+to 107 bytes of path; the port is ignored; `tcp_peer` gives `"unix"`,
+and `tcp_peer_user(h)` says who is there: `{pid, uid, gid}`, or `none`
+for a connection over a network; ValueError on Windows).
 Only the same user can connect until the server calls `chmod`.
 `tcp_read`, `tcp_write` and `tcp_poll` also take the pipes of
 `process_start` and the handles of open files; `tcp_nonblocking` and

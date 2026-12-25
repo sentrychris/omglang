@@ -113,6 +113,7 @@ places where Windows shows through.
 | `process_start`, `process_stop` | As `subprocess()`. Windows has no way to ask a program to end that every program hears, so `process_stop` ends it at once; the exit code is 143, or 137 with `force`, as on Linux. With `group: true` the program gets a console process group of its own, which Ctrl-C does not reach and Ctrl-Break does. There are no descriptors above 2 to hand on, so a handle in `fds` raises ValueError. |
 | `process_kill` | Ends one process at once, as `process_stop` does. A negative number, elsewhere a process group, is a `ValueError`. |
 | `umask` | Always 0: Windows has nothing like it. |
+| `user_ids`, `file_set_owner`, `tcp_peer_user`, `process_start` with `user` | Raise a catchable `ValueError`: users have no numbers on Windows. |
 | `file_info`, `chmod` | The only permission Windows keeps is the one to write, so `mode` is `0o666`, `0o444` for a file that is read-only, and `0o777` for a directory. A directory mounted at a path counts as a link. `uid`, `gid` and `rdev` are 0. `dev` is the serial number of the volume. A file that may not even be looked at has `dev` and `inode` 0. |
 | `make_link` | Needs the right to make links, which administrators have and everybody has in Developer Mode; otherwise a catchable `ValueError`. A link to a directory is taken away with `remove_dir`, one to a file with `file_remove`. |
 | `/dev/stdin`, `/dev/stdout`, `/dev/stderr` | `file_open` knows these three names. No other path below `/dev` means anything here. |

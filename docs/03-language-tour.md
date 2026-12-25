@@ -612,6 +612,8 @@ link),
 the disk that a path is on),
 `umask(mask)` (the permissions that new files do not get; returns the
 mask before, and `umask()` only tells it),
+`file_set_owner(p, uid, gid)` (whom a file belongs to; `-1` leaves one of
+them, and only root may give a file away),
 `file_rename(old, new)` (rename or move), `chmod(p, mode)` (permission bits; on
 Windows it only checks that the file exists)
 
@@ -630,6 +632,8 @@ and `tcp_connect(host, port, ms)` (waits no longer than `ms`),
 `tcp_read(h, max)` (a byte list; empty once the other side has closed),
 `tcp_write(h, data)` and `tcp_write(h, data, offset)` (return the bytes
 sent), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`),
+`tcp_peer_user(h)` (`{pid, uid, gid}` of the program at the other end of
+a local socket, `none` for one over a network),
 `tcp_nonblocking(h, on)` (accept and read then return `false` rather
 than wait), `tcp_poll(reads, writes, timeout_ms)` (waits for any of
 several sockets, pipes and files; returns `[readable, writable]`). The
@@ -664,6 +668,7 @@ Ctrl-C or SIGTERM; from the first call on they are counted instead of
 ending it),
 `subprocess(argv_list)` (run a child, return its exit code; a program
 that cannot be started raises a catchable `ValueError`),
+`user_ids()` (`{uid, gid, groups}` of the user your program runs as),
 `process_start(argv, options)`, `process_wait(process, timeout_ms)`,
 `process_stop(process, force)`,
 `process_kill(pid, force)` (see [Starting programs](#starting-programs)),
@@ -729,6 +734,7 @@ The options of `process_start`, all of them optional:
 | `env` | a dict of changes to the environment it inherits; `none` as a value takes a name away |
 | `group` | `true` puts it in a process group of its own, so that Ctrl-C in the terminal ends your program and not this one |
 | `pty` | `true` or `[rows, columns]` gives it a terminal of its own instead of streams; see below. Not on Windows |
+| `user` | `{uid: 1000, gid: 1000, groups: [29, 44]}`: who it runs as. Only root may; see below. Not on Windows |
 | `fds` | a dict of more descriptors for it: numbers from 3 on, written as strings, and the handles it gets under them; `none` closes one that it would inherit. Not on Windows |
 
 A stream that is not named is the one your program has. A handle is one
@@ -765,6 +771,13 @@ is typed; it returns how much was taken, 0 when the program takes no
 more for now), `pty_resize(p.pty, rows, columns)` and `pty_close`. `TERM`
 is `xterm-256color` unless `env` says otherwise. `pty_spawn(argv)` is the
 short form, and gives only that end.
+
+With `user` the program has the rights of that user and of no one else:
+it is in the groups named and in no other, and it cannot go back. The
+files after `<` and `>` are opened with those rights as well, and a
+terminal it is given with `pty` belongs to that user. What your program
+opened before and hands on as a handle stays open for it. `HOME`, `USER`
+and the rest of the environment are yours to set, with `env`.
 
 A pipe holds only so much. A program that writes a lot to one pipe while
 nobody empties the other waits for ever, so when both are in use wait

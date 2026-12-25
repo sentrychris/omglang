@@ -1047,6 +1047,7 @@ Always available, no import needed.
 | `link_target(path)`            | what a link leads to, as it was written               |
 | `disk_space(path)`             | the disk that a path is on, in bytes: a dict with `total`, `used` and `free` (what this user can still write) |
 | `umask()`, `umask(mask)`       | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
+| `file_set_owner(path, uid, gid)` | whom a file belongs to; `-1` leaves the user or the group as it is (not on Windows) |
 | `chmod(path, mode)`            | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
 | **Standard input**             |                                                       |
 | `stdin_readline()`             | read one line from stdin, or `false` on EOF           |
@@ -1069,6 +1070,7 @@ Always available, no import needed.
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
 | `tcp_close(h)`                 | close a socket                                        |
 | `tcp_peer(h)`                  | the other end's address, as `"203.0.113.9:53012"`     |
+| `tcp_peer_user(h)`             | who is at the other end of a local socket: a dict with `pid`, `uid` and `gid`; `none` for one over a network |
 | `tcp_nonblocking(h, on)`       | with it on, `tcp_accept` and `tcp_read` return `false` rather than wait, and `tcp_write` sends what fits |
 | `tcp_poll(reads, writes, ms)`  | wait until one of these sockets, pipes or files can be read or written, or `ms` pass; returns `[readable, writable]` |
 | **A window**                   | (programs run by `omg` or built to machine code, on Linux and Windows; see [docs/10-video.md](docs/10-video.md)) |
@@ -1090,7 +1092,8 @@ Always available, no import needed.
 | `random_bytes(n)`              | `n` bytes nobody can guess, from the system, as a byte list |
 | **Process control**            |                                                       |
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
-| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
+| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`), as another user (`user`), a terminal of its own (`pty`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
+| `user_ids()`                   | who the program runs as: a dict with `uid`, `gid` and `groups` (not on Windows) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `process_kill(pid, force)`     | the same for any process, by its number, or with `-g` for the process group `g`; `false` when there is none |
