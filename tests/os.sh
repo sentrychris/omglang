@@ -7,7 +7,7 @@
 #    exact 20 MiB / 20 MiB + 512 B image sizes, MBR boot signature & active
 #    OMGFS partition entry 1, Stage 2 bootloader at LBA 1..8, kernel binary at
 #    LBA 16 (0xFC entry stub & < 1,016 KiB budget), OMGFS 2 superblock at
-#    LBA 2048, all 12 starter files by way of the file table, the EFI system
+#    LBA 2048, all 14 files by way of the file table, the EFI system
 #    partition at LBA 32768 with a BOOTX64.EFI that holds the same kernel, and
 #    Microsoft Fixed VHD footer + one's-complement checksum.
 # 4. Verifies custom `--kernel` mode builds a minimal bare-metal kernel into
@@ -318,7 +318,7 @@ proc main() {
         bad("superblock", f"magic={sb_magic} ver={sb_ver} block={sb_bs} blocks={sb_blocks} table={sb_table}")
     }
 
-    # 6. All 12 starter files, by the newer copy of the file table: blocks 1 and
+    # 6. All files that are on it from the start, by the newer copy of the file table: blocks 1 and
     # 2 have the serial numbers of the copies, which start at blocks 3 and 33
     alloc copy_at := 3
     if u32_le(read_at(hi, fs_off + 2 * FS_BLOCK, 16), 8) > u32_le(read_at(hi, fs_off + FS_BLOCK, 16), 8) {
@@ -338,6 +338,8 @@ proc main() {
         ["sysinfo.omg", "cpu_mhz()"],
         ["about", "It is a compiled OMG program"],
         ["fetch", "give a file name to save"],
+        ["bios.bin", "[BOOT] Stage 2"],
+        ["bootx64.efi", "UEFI loader"],
     ]
     alloc fs_err := ""
     alloc active_cnt := 0
@@ -355,7 +357,8 @@ proc main() {
         }
         alloc ent := places[exp_name] * 128
         alloc parent := 0
-        if exp_name == "about" or exp_name == "fetch" { parent := places["bin"] }
+        if exp_name in ["about", "fetch"] { parent := places["bin"] }
+        if exp_name in ["bios.bin", "bootx64.efi"] { parent := places["boot"] }
         alloc fsize := u32_le(table, ent + 8)
         alloc start := u32_le(table, ent + 40)
         if u32_le(table, ent + 4) != parent or fsize == 0 or u32_le(table, ent + 16) == 0 {
@@ -488,7 +491,7 @@ check_verify_tag mbr         "MBR signature 0x55 0xAA & partitions: active OMGFS
 check_verify_tag stage2      "Stage 2 bootloader non-empty code at LBA 1..8" "$verify_out"
 check_verify_tag kernel      "Kernel binary at LBA 16 starts with 0xFC (cld) & fits < 1,016 KiB (1,040,384 B)" "$verify_out"
 check_verify_tag superblock  "OMGFS 2 superblock at LBA 2048 (3840 blocks of 4096 bytes, 30 for the file table)" "$verify_out"
-check_verify_tag omgfs_files "All 12 starter files are in the file table, with their contents where it says" "$verify_out"
+check_verify_tag omgfs_files "All 14 files are in the file table, with their contents where it says" "$verify_out"
 check_verify_tag vhd_footer  "Fixed VHD footer (conectix, v1.0, type=2, CHS 602/4/17, CRC match)" "$verify_out"
 check_verify_tag vhd_sync    "VHD payload matches raw omgos.img across boot & filesystem sectors" "$verify_out"
 check_verify_tag efi         "The FAT16 partition has a BOOTX64.EFI for UEFI with the same kernel" "$verify_out"
@@ -620,7 +623,7 @@ FS_OFF=$((2048 * 512))
 
 # How much is free depends on the size of the programs on it.
 OS_NEW=$(image check "$OS_W/files.img")
-assert_eq "a new image has 12 files and nothing wrong" "12 files, 1 directories, N KiB free, 0 problems" \
+assert_eq "a new image has 14 files and nothing wrong" "14 files, 4 directories, N KiB free, 0 problems" \
     "$(printf '%s\n' "$OS_NEW" | sed 's/[0-9]* KiB/N KiB/')"
 image put "$OS_W/files.img" "$OS_W/large.bin" some/where/large.bin
 image put "$OS_W/files.img" "$OS_W/short.txt"
@@ -638,7 +641,7 @@ assert_contains "a directory with something in it stays" "is not empty" "$(image
 assert_contains "a file that is not there is an error" "there is no nothing.txt" "$(image rm "$OS_W/files.img" nothing.txt)"
 image link "$OS_W/files.img" ../../short.txt some/where/link
 assert_contains "a link is shown with what it leads to" "link -> ../../short.txt" "$(image ls "$OS_W/files.img" some/where)"
-assert_contains "check counts it" "14 files, 3 directories, 1 links, " "$(image check "$OS_W/files.img")"
+assert_contains "check counts it" "16 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
 assert_contains "it has no contents of its own" "is a link to ../../short.txt" "$(image get "$OS_W/files.img" some/where/link "$OS_W/link.txt")"
 assert_contains "and is not written over" "is a link to ../../short.txt" "$(image put "$OS_W/files.img" "$OS_W/short.txt" some/where/link)"
 assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_W/files.img" x short.txt)"

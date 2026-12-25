@@ -12,20 +12,29 @@ alloc DISK_NVME        := 3
 alloc DISK_USB         := 4
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 112
+alloc DISK_STRIDE      := 128
 alloc DK_KIND          := 0             # 0 when it has been unplugged
 alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
 alloc DK_SECTORS       := 24            # 0 when unknown
 alloc DK_MODEL         := 32            # 40 characters + NUL
-alloc DK_OMGFS         := 80            # it has a file system of ours
+alloc DK_FILES         := 80            # the first sector of a file system of ours
 alloc DK_NEW           := 88            # disk_on_news has not looked at it yet
 alloc DK_LOST          := 96            # for disks that come and go: disk_lose
 alloc DK_LOOK          := 104           # mount_new_disks has not looked at it yet
+alloc DK_FILES_LEN     := 112           # with DK_FILES: how many sectors it can have
+alloc DK_BORN          := 120           # a number that no other disk ever has
 
 alloc DISK_SHUTDOWN_US := 30_000_000
 
 alloc KERNEL_LBA       := 16            # where build_os.omg puts the kernel
+
+# How to tell the disk that the system was started from, bi_disk_by. The boot
+# loaders set it.
+alloc BOOT_BY_PLACE    := 0             # one as build_os.omg makes it, with this kernel
+alloc BOOT_BY_DISK     := 1             # one with this GUID in its GPT
+alloc BOOT_BY_PARTITION := 2            # one with a partition that has this GUID
+alloc BOOT_BY_KERNEL   := 3             # one with a GPT that has this kernel
 
 alloc disk_table       := 0
 alloc disk_count       := 0
@@ -66,6 +75,7 @@ proc disk_add(kind, unit, port, sectors, model_cstr) {
     __poke64(d + DK_LOOK, 1)
     cstr_copy(d + DK_MODEL, model_cstr, 41)
     disk_lose(d)
+    __poke64(d + DK_BORN, disk_losses)
     if idx == disk_count {
         disk_count += 1
     }
@@ -92,7 +102,7 @@ proc disk_remove(d) {
     if d != 0 {
         disk_lose(d)
         __poke64(d + DK_KIND, 0)
-        __poke64(d + DK_OMGFS, 0)
+        __poke64(d + DK_FILES, 0)
         __poke64(d + DK_NEW, 0)
         mount_lost(d)
     }
@@ -166,7 +176,7 @@ proc disk_describe(d, buf, max_len) {
         cstr_cat_omg(buf, ", had the files", max_len)
     } elif d == disk_fs {
         cstr_cat_omg(buf, ", has the files", max_len)
-    } elif __peek64(d + DK_OMGFS) != 0 {
+    } elif __peek64(d + DK_FILES) != 0 {
         cstr_cat_omg(buf, ", another OMG-OS disk, not used", max_len)
     }
     return 0
@@ -371,9 +381,11 @@ proc disk_shutdown(off) {
 proc disk_has_this_kernel(d, buf) {
     alloc code := __sym("kernel_code")
     alloc n := __lsr(__sym("kernel_data") - code, 9)
+    alloc lba := bi_kernel_lba
+    if lba == 0 { lba := KERNEL_LBA }
     alloc i := 0
     loop i < n {
-        if disk_io(d, 0, KERNEL_LBA + i, 1, buf) == 0 {
+        if disk_io(d, 0, lba + i, 1, buf) == 0 {
             return 0
         }
         if __memcmp(buf, code + i * 512, 512) != 0 {
@@ -384,15 +396,63 @@ proc disk_has_this_kernel(d, buf) {
     return 1
 }
 
-# Whether it has an OMGFS superblock, of any version, where the boot loader said
-# that it is.
-proc disk_has_files(d, buf) {
-    alloc yes := 0
-    if disk_io(d, 0, bi_fs_lba, 1, buf) != 0 {
-        yes := __memcmp(buf, omg_cstr("OMGFS"), 5) == 0
+# Whether a boot loader has said that it was started from this disk. Without that
+# it is enough when the disk has the same kernel.
+proc disk_started(d, buf) {
+    if bi_disk_by == BOOT_BY_DISK {
+        if disk_io(d, 0, 1, 1, buf) == 0 {
+            return 0
+        }
+        return __peek64(buf) == GPT_MAGIC and __memcmp(buf + 56, bi_disk_id, 16) == 0
     }
-    __poke64(d + DK_OMGFS, yes)
+    if bi_disk_by != BOOT_BY_PARTITION {
+        return disk_has_this_kernel(d, buf)
+    }
+    alloc yes := 0
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    if rows != 0 {
+        alloc n := part_scan(d, rows)
+        alloc i := 0
+        loop i < n {
+            if __memcmp(rows + i * PA_SIZE + PA_GUID, bi_disk_id, 16) == 0 { yes := 1 }
+            i += 1
+        }
+        kfree(rows)
+    }
     return yes
+}
+
+# Whether it has the files of an OMG OS, for one that was started like this one:
+# behind the kernel on a disk as build_os.omg makes it, in a partition of their
+# own on one that the system was installed on. Notes where that is.
+proc disk_has_files(d, buf) {
+    alloc lba := 0
+    alloc sectors := 0
+    if bi_disk_by == BOOT_BY_PLACE {
+        if disk_io(d, 0, bi_fs_lba, 1, buf) != 0 {
+            if __memcmp(buf, omg_cstr("OMGFS"), 5) == 0 {
+                lba := bi_fs_lba
+                sectors := disk_room(d) - lba
+            }
+        }
+    } else {
+        alloc rows := kcalloc(PART_MAX * PA_SIZE)
+        alloc n := 0
+        if rows != 0 { n := part_scan(d, rows) }
+        alloc i := 0
+        loop i < n and lba == 0 {
+            alloc r := rows + i * PA_SIZE
+            if __peek64(r + PA_ROLE) == ROLE_OMGOS and __peek64(r + PA_HAS) == PART_OMGFS {
+                lba := __peek64(r + PA_LBA)
+                sectors := __peek64(r + PA_SECTORS)
+            }
+            i += 1
+        }
+        kfree(rows)
+    }
+    __poke64(d + DK_FILES, lba)
+    __poke64(d + DK_FILES_LEN, sectors)
+    return lba != 0
 }
 
 # The disk to keep files on. When several have some, it is the one that the
@@ -409,7 +469,7 @@ proc disk_choose(buf) {
             if best == 0 {
                 best := d
             }
-            if disk_has_this_kernel(d, buf) != 0 {
+            if disk_started(d, buf) != 0 {
                 same += 1
                 if same == 1 {
                     best := d
@@ -466,11 +526,11 @@ proc disk_init() {
     disk_lock := 0
     disk_table := kcalloc(DISK_MAX * DISK_STRIDE)
     alloc buf := kcalloc(512)
-    if disk_table == 0 or buf == 0 {
+    if disk_table == 0 or buf == 0 or fs_crc_init() == 0 {
         return 0
     }
     if ata_init() != 0 {
-        disk_add(DISK_ATA, 0, 0, 0, 0)
+        disk_add(DISK_ATA, 0, 0, ata_sectors, ata_name)
     }
     ahci_init()
     nvme_init()
@@ -513,7 +573,7 @@ proc disk_on_news() {
             if disk_has_files(d, buf) != 0 {
                 if best == 0 {
                     best := d
-                } elif disk_has_this_kernel(best, buf) == 0 and disk_has_this_kernel(d, buf) != 0 {
+                } elif disk_started(best, buf) == 0 and disk_started(d, buf) != 0 {
                     best := d
                 }
             }
@@ -614,7 +674,7 @@ proc selftest_disk_irq() {
     alloc ok := 1
     alloc i := 0
     loop i < 8 {
-        ok := ok and disk_read(bi_fs_lba, 64, buf) != 0
+        ok := ok and disk_read(__peek64(disk_fs + DK_FILES), 64, buf) != 0
         i += 1
     }
     kfree(buf)

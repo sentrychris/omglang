@@ -31,10 +31,16 @@ alloc SECTOR_SIZE := 512
 alloc TOTAL_SECTORS := 40_960
 alloc DISK_BYTES := TOTAL_SECTORS * SECTOR_SIZE      # 20,971,520 (20 MiB)
 
+# Stage 1 has the address of stage 2 at this byte of its sector, so an installer
+# can put the rest of them where it likes, and stage 2 looks for the kernel
+# KERNEL_BEHIND sectors after itself.
+alloc STAGE1_NEXT := 432
+alloc STAGE1_MAX := 440                              # then come a disk's number and its partitions
+alloc KERNEL_BEHIND := 15
 alloc STAGE1_LBA := 0
 alloc STAGE2_LBA := 1
 alloc STAGE2_SECTORS := 8                            # 4,096 B @ 0x7E00
-alloc KERNEL_LBA := 16
+alloc KERNEL_LBA := STAGE2_LBA + KERNEL_BEHIND
 alloc KERNEL_MAX_SECTORS := 2032                     # LBA 16..2047 = 1,016 KiB
 alloc KERNEL_LOAD_ADDR := 0x0010_0000
 alloc KERNEL_MAX_MEM := 0x0030_0000                  # 3 MiB (stays below PMM_BITMAP_ADDR 0x400000)
@@ -51,8 +57,8 @@ alloc BOOT_MAGIC_HI := 0x3436_534F                   # "OS64"
 
 alloc DEFAULT_KERNEL_PARTS := ["hal", "klog", "timing", "cpu", "pmm", "mem_sched", "vmm", "lapic", "fault", "drivers", "hw_ext", "random", "pci", "acpi", "msi", "hda", "ahci", "nvme", "disk", "xhci", "usb", "usb_hid", "usb_disk", "fs", "fat", "mount", "e1000", "net", "ip", "tcp", "tcp_loss", "dns", "net_test", "dhcp", "netcfg", "omg_vm", "vt", "apps_ext", "gui", "net_cmds", "uvm", "proc", "users", "signal", "handlers", "jobs", "pipe", "pty", "dev", "events", "screen", "sound", "text", "procfs", "listing", "local", "syscall", "syssock", "linux", "main"]
 
-# Programs that go on the disk, compiled from tools/os/programs/.
-alloc PROGRAMS := ["about", "fetch"]
+# Programs that go on the disk, compiled from tools/os/.
+alloc PROGRAMS := [["about", "programs/about.omg"], ["fetch", "programs/fetch.omg"]]
 
 # === Byte & Path Helpers ===================================================
 
@@ -310,7 +316,8 @@ proc build_stage1() {
         0xFB,                   # sti
     ])
 
-    # Load Stage 2 (LBA 1, 8 sectors -> 0x0000:0x7E00) via INT 13h AH=42h (LBA).
+    # Load Stage 2 (8 sectors -> 0x0000:0x7E00) via INT 13h AH=42h (LBA). A BIOS
+    # without that has no way to read the kernel either.
     em_bytes(a, [
         0xB4, 0x42,             # mov ah, 0x42
         0x8A, 0x16, 0x00, 0x05, # mov dl, [0x0500]
@@ -319,21 +326,6 @@ proc build_stage1() {
     em_abs16(a, "s1_dap", 0)
     em_bytes(a, [0xCD, 0x13])   # int 0x13
     em_u8(a, 0x73)              # jnc s1_loaded
-    em_rel8(a, "s1_loaded")
-
-    # Fallback: reset disk & load via CHS INT 13h AH=02h (cyl 0, head 0, sec 2).
-    em_bytes(a, [
-        0x31, 0xC0,             # xor ax, ax
-        0x8A, 0x16, 0x00, 0x05, # mov dl, [0x0500]
-        0xCD, 0x13,             # int 0x13
-        0xB8, STAGE2_SECTORS, 0x02,  # mov ax, 0x0208
-        0xB9, 0x02, 0x00,       # mov cx, 0x0002 (CH=0, CL=2)
-        0xB6, 0x00,             # mov dh, 0
-        0x8A, 0x16, 0x00, 0x05, # mov dl, [0x0500]
-        0xBB, 0x00, 0x7E,       # mov bx, 0x7E00
-        0xCD, 0x13,             # int 0x13
-        0x73,                   # jnc s1_loaded
-    ])
     em_rel8(a, "s1_loaded")
 
     # Fatal disk error: print 'E' via BIOS teletype and halt.
@@ -355,8 +347,14 @@ proc build_stage1() {
         0xEA, 0x00, 0x7E, 0x00, 0x00,  # jmp 0x0000:0x7E00
     ])
 
-    # 16-byte INT 13h Disk Address Packet for Stage 2.
-    em_align(a, 4)
+    # 16-byte INT 13h Disk Address Packet for Stage 2, whose last 8 bytes are at
+    # STAGE1_NEXT.
+    if length(a.buf) > STAGE1_NEXT - 8 {
+        panic(f"stage1 overflow: {length(a.buf)} bytes (max {STAGE1_NEXT - 8})")
+    }
+    loop length(a.buf) < STAGE1_NEXT - 8 {
+        em_u8(a, 0)
+    }
     em_label(a, "s1_dap")
     em_bytes(a, [0x10, 0x00])               # size=16, reserved=0
     em_u16(a, STAGE2_SECTORS)               # sector count = 8
@@ -366,8 +364,8 @@ proc build_stage1() {
     em_u32(a, 0)                            # LBA high = 0
 
     alloc code := em_fixup(a)
-    if length(code) > 446 {
-        panic(f"stage1 overflow: {length(code)} bytes (max 446)")
+    if length(code) != STAGE1_MAX {
+        panic(f"stage1 has {length(code)} bytes instead of {STAGE1_MAX}")
     }
 
     alloc sector := bytes_repeat(0, SECTOR_SIZE)
@@ -726,7 +724,65 @@ proc build_stage2(kernel_file_size, kernel_bss_size) {
     ])
     em_rel16(a, "vbe_fail")
 
-    # --- Load Kernel from LBA 16.. to 0x00100000 via Bounce + Unreal Mode --
+    # --- Where the kernel is, and what tells the disk from others ----------
+    # KERNEL_BEHIND sectors after this stage, wherever stage 1 found it. BootInfo
+    # +0x58: the GUID of the disk when it has a GPT, +0x68: which of the ways to
+    # find the disk again the kernel has (BOOT_BY_* in kernel/disk.omg), +0x70:
+    # where the kernel was.
+    em_bytes(a, [0x66, 0xA1])                   # mov eax, [stage 1 + STAGE1_NEXT]
+    em_u16(a, 0x7C00 + STAGE1_NEXT)
+    em_bytes(a, [0x66, 0x83, 0xC0, KERNEL_BEHIND, 0x66, 0xA3]) # add eax, 15; mov [s2_cur_lba], eax
+    em_abs16(a, "s2_cur_lba", 0)
+    em_bytes(a, [
+        0x66, 0xA3, 0x70, 0x60,                 # mov [0x6070], eax
+        0xC7, 0x06,                             # mov word [s2_dap + 2], 1
+    ])
+    em_abs16(a, "s2_dap", 2)
+    em_u16(a, 1)
+    em_bytes(a, [0x66, 0xC7, 0x06])             # mov dword [s2_dap + 8], 1
+    em_abs16(a, "s2_dap", 8)
+    em_u32(a, 1)
+    em_bytes(a, [
+        0xB4, 0x42,                             # mov ah, 0x42
+        0x8A, 0x16, 0x00, 0x05,                 # mov dl, [0x0500]
+        0xBE,                                   # mov si, s2_dap
+    ])
+    em_abs16(a, "s2_dap", 0)
+    em_bytes(a, [0xCD, 0x13, 0x72])             # int 0x13; jc s2_no_gpt
+    em_rel8(a, "s2_no_gpt")
+    em_bytes(a, [
+        0x1E,                                   # push ds
+        0xB8, 0x00, 0x10, 0x8E, 0xD8,           # mov ax, 0x1000; mov ds, ax
+        0x66, 0xA1, 0x00, 0x00,                 # mov eax, [0]
+        0x66, 0x8B, 0x1E, 0x04, 0x00,           # mov ebx, [4]
+        0xBE, 0x38, 0x00,                       # mov si, 56
+        0xBF, 0x58, 0x60,                       # mov di, 0x6058
+        0xB9, 0x08, 0x00,                       # mov cx, 8
+        0xFC, 0xF3, 0xA5,                       # cld; rep movsw
+        0x1F,                                   # pop ds
+        0xC6, 0x06, 0x68, 0x60, 0x01,           # mov byte [0x6068], BOOT_BY_DISK
+        0x66, 0x3D, 0x45, 0x46, 0x49, 0x20,     # cmp eax, "EFI "
+        0x75,                                   # jne s2_no_gpt
+    ])
+    em_rel8(a, "s2_no_gpt")
+    em_bytes(a, [
+        0x66, 0x81, 0xFB, 0x50, 0x41, 0x52, 0x54, # cmp ebx, "PART"
+        0x74,                                   # je s2_known
+    ])
+    em_rel8(a, "s2_known")
+    em_label(a, "s2_no_gpt")
+    # The layout of build_os.omg, or a disk whose first table is damaged.
+    em_bytes(a, [
+        0xC6, 0x06, 0x68, 0x60, 0x00,           # mov byte [0x6068], BOOT_BY_PLACE
+        0x66, 0x83, 0x3E,                       # cmp dword [stage 1 + STAGE1_NEXT], 1
+    ])
+    em_u16(a, 0x7C00 + STAGE1_NEXT)
+    em_bytes(a, [STAGE2_LBA, 0x74])             # je s2_known
+    em_rel8(a, "s2_known")
+    em_bytes(a, [0xC6, 0x06, 0x68, 0x60, 0x03]) # mov byte [0x6068], BOOT_BY_KERNEL
+    em_label(a, "s2_known")
+
+    # --- Load the kernel to 0x00100000 via Bounce + Unreal Mode ------------
     em_label(a, "kload_loop")
     em_bytes(a, [0x66, 0xA1])                   # mov eax, [s2_rem_secs]
     em_abs16(a, "s2_rem_secs", 0)
@@ -1100,11 +1156,11 @@ proc build_stage2(kernel_file_size, kernel_bss_size) {
     em_u16(a, 0)                                # sector count (filled per chunk)
     em_u16(a, 0x0000)                           # bounce offset = 0x0000
     em_u16(a, 0x1000)                           # bounce segment = 0x1000 (0x00010000)
-    em_u32(a, KERNEL_LBA)                       # LBA low
+    em_u32(a, 0)                                # LBA low (filled in)
     em_u32(a, 0)                                # LBA high
 
     em_label(a, "s2_cur_lba")
-    em_u32(a, KERNEL_LBA)
+    em_u32(a, 0)
     em_label(a, "s2_rem_secs")
     em_u32(a, kernel_sectors)
     em_label(a, "s2_dst_addr")
@@ -2253,17 +2309,10 @@ proc main() {
     }
 
     alloc files := starter_files()
-    alloc runtime := program_runtime(base_dir)
-    for name in PROGRAMS {
-        alloc rel := f"programs/{name}.omg"
-        append(files, [f"bin/{name}", compile_program(first_existing([f"{base_dir}/{rel}", f"tools/os/{rel}"]), runtime)])
-    }
-    for item in extra {
-        for file in extra_files(item) {
-            append(files, file)
-        }
-    }
-    alloc volume := fill_omgfs(img, files)
+    # What an installer puts on a disk, before that has partitions.
+    alloc bios := img[:(KERNEL_LBA + ksectors) * SECTOR_SIZE]
+    bytes_copy(bytes_repeat(0, 510 - STAGE1_MAX), 0, bios, STAGE1_MAX, 510 - STAGE1_MAX)
+    append(files, ["usr/lib/boot/bios.bin", bios])
 
     # The builder runs from source, where the loader is next to it, and as a built
     # program, which may be anywhere.
@@ -2273,6 +2322,7 @@ proc main() {
             alloc loader := compile_kernel([path], "<efi loader>", "efi_main", "")
             alloc efi := build_efi_file(loader, kernel)
             format_esp(img, efi)
+            append(files, ["usr/lib/boot/bootx64.efi", efi])
             uefi := f"LBA {ESP_LBA_START}..{TOTAL_SECTORS - 1} (FAT16, BOOTX64.EFI {length(efi)} B)"
             break
         }
@@ -2280,6 +2330,17 @@ proc main() {
     if uefi[:4] == "none" {
         put_bytes(img, 462, bytes_repeat(0, 16))        # no partition either
     }
+
+    alloc runtime := program_runtime(base_dir)
+    for [name, rel] in PROGRAMS {
+        append(files, [f"bin/{name}", compile_program(first_existing([f"{base_dir}/{rel}", f"tools/os/{rel}"]), runtime)])
+    }
+    for item in extra {
+        for file in extra_files(item) {
+            append(files, file)
+        }
+    }
+    alloc volume := fill_omgfs(img, files)
 
     alloc vhd_footer := build_vhd_footer(DISK_BYTES, kbytes)
     alloc img_path := f"{out_prefix}.img"

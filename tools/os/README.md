@@ -2,7 +2,7 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 12 starter files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, compiles a UEFI loader, also in OMG, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 14 files, and writes both a 20 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
 OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, 4-voice polyphonic sound on HD Audio or a Sound Blaster 16 (or, one note at a time, on the PC speaker), PS/2 and USB keyboards and mice, files kept on an IDE, SATA (AHCI), NVMe or USB disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
@@ -107,6 +107,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), the starter files (one of them a compiled program), and Fixed VHD writer |
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 2 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
+| [`tools/os/install/table.omg`](install/table.omg) | Partition tables from the outside: reads MBR and GPT, makes GPT |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 64-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
@@ -361,7 +362,9 @@ What FAT cannot do, or does differently: a file has less than 4 GiB. `HOLIDAY` a
 
 Left out: exFAT, which sticks and cards above 32 GiB are usually sold with, NTFS, ext4 and other filesystems, sectors that are not 512 bytes, making partitions, and formatting. At most 15 volumes can be mounted besides the one with the root directory. All of this was tested with disks made by `mkfs.fat`, `mcopy` and `sfdisk` and checked by `fsck.fat`, after thousands of random changes and power cuts, and in QEMU, but never with a real stick, nor with one that Windows, a Mac or a camera has formatted.
 
-Files can be moved in and out of an image while no machine is running from it:
+### Files in an Image
+
+Files can be moved in and out of an image while no machine is running from it. The image can have a GPT, as that of a disk made with other tools:
 
 ```sh
 bin/omg tools/os/image.omg ls omgos.img
@@ -390,7 +393,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `0x0000_0500` | 1 B | BIOS boot drive number saved by Stage 1 |
 | `0x0000_0600` – `0x0000_09FF` | 1 KiB | VESA VBE controller info (`0x0600`) & selected `ModeInfoBlock` (`0x0800`) |
 | `0x0000_5000` – `0x0000_5C03` | ~3 KiB | BIOS INT 15h E820 memory map (`0x5000` count + up to 128 × 24 B entries at `0x5004`) |
-| `0x0000_6000` – `0x0000_60FF` | 256 B | `BOOT_INFO` handoff block (`!OMGOS64` magic, VBE LFB address/geometry/RGB masks, E820 count, kernel/BSS sizes, OMGFS bounds, and from UEFI the address of the ACPI RSDP at `+0x50`, 0 when unknown) |
+| `0x0000_6000` – `0x0000_60FF` | 256 B | `BOOT_INFO` handoff block (`!OMGOS64` magic, VBE LFB address/geometry/RGB masks, E820 count, kernel/BSS sizes, OMGFS bounds, from UEFI the address of the ACPI RSDP at `+0x50`, 0 when unknown, and which disk this came from: a GUID at `+0x58`, what kind of GUID at `+0x68`, the kernel's sector at `+0x70`) |
 | `0x0000_7C00` – `0x0000_7DFF` | 512 B | Stage 1 MBR bootloader |
 | `0x0000_7E00` – `0x0000_8DFF` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `0x0001_0000` – `0x0001_3FFF` | 16 KiB | Stage 2 INT 13h disk bounce buffer (32 sectors per read) |
@@ -411,9 +414,11 @@ Started by UEFI, the kernel finds the same things in the same places, except tho
 
 ### 20 MiB Disk & Fixed VHD Map
 
+This is the image that `build_os.omg` makes. The system also starts from a disk with a GPT: stage 1 in the first sector, with the sector of stage 2 in its bytes 432 to 439, stage 2 and the kernel 15 sectors after it in a partition of the type "BIOS boot", `BOOTX64.EFI` in an EFI system partition, and OMGFS, of up to 2 TiB, in one of the type `eda1483a-c765-4d17-a9d8-7f614e070f28`. The files for that are on every image: `/usr/lib/boot/bios.bin`, which is stage 1, stage 2 and the kernel one after the other, and `/usr/lib/boot/bootx64.efi`.
+
 | Sector (LBA) | Byte Offset | Size | Contents |
 | ------------ | ----------- | ---- | -------- |
-| `0` | `0x000000` | 512 B | Stage 1 MBR bootloader, active partition #1 (`0x80`, type `0x83`, LBA `2048`, `30,720` sectors), partition #2 (type `0xEF`, LBA `32768`, `8,192` sectors), signature `0x55AA` |
+| `0` | `0x000000` | 512 B | Stage 1 MBR bootloader, the sector of stage 2 in its bytes 432 to 439, active partition #1 (`0x80`, type `0x83`, LBA `2048`, `30,720` sectors), partition #2 (type `0xEF`, LBA `32768`, `8,192` sectors), signature `0x55AA` |
 | `1` – `8` | `0x000200` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `9` – `15` | `0x001200` | 3.5 KiB | Reserved |
 | `16` – `2047` | `0x002000` | ≤ 1,016 KiB | 64-bit OMG kernel flat binary (loaded to `0x0010_0000`, starts with `0xFC` `cld`) |
@@ -608,7 +613,7 @@ Hosted in the **OMG App** window (`64×64` up to `384×260×32bpp`):
 
 ### Pre-Installed Starter Files
 
-Every freshly built image has 11 files:
+Every freshly built image has these files:
 
 1. `readme.txt` — OMG-OS 2.0 welcome guide and command quick-reference
 2. `hello.omg` — prints live uptime ticks and free physical RAM
@@ -621,6 +626,8 @@ Every freshly built image has 11 files:
 9. `bounce.omg` — interactive `320×220` neon bouncing orbs with `arr_*` physics, mouse magnet attraction (`gfx_mouse_*`), and SB16 `synth_play` chimes
 10. `sysinfo.omg` — full hardware/OS telemetry report (`cpu_mhz()`, `pci_count()`, RAM, tasks, OMGFS, uptime — also verified during boot self-test)
 11. `bin/about` — a compiled program ([`programs/about.omg`](programs/about.omg)) that says where and when it runs (run by the boot self-test)
+12. `bin/fetch` — a program that gets a file from the web ([`programs/fetch.omg`](programs/fetch.omg))
+13. `usr/lib/boot/bios.bin` and `bootx64.efi` — the boot loaders with the kernel, for [disks with a GPT](#20-mib-disk--fixed-vhd-map)
 
 ---
 
