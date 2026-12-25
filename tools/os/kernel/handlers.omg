@@ -453,8 +453,9 @@ proc signal_of_fault(p, frame, cr2) {
 #
 # struct rt_sigframe, from where the stack points when the handler starts: the
 # address that it returns to; struct ucontext with the old mask and the registers;
-# struct siginfo. The SSE and x87 registers lie above, on an address that is a
-# multiple of 64.
+# struct siginfo. The x87, SSE and AVX registers lie above, on an address that is a
+# multiple of 64: as XSAVE writes them, with what Linux puts into and behind them
+# to say so.
 
 alloc SF_CONTEXT       := 8               # flags, link, and the stack for handlers
 alloc SF_ALT           := 24
@@ -463,6 +464,13 @@ alloc SF_MASK          := 304
 alloc SF_INFO          := 312
 alloc SF_SIZE          := 440
 alloc SF_FX_PLACE      := 232             # SF_REGS + 184: the address of the SSE registers
+
+alloc FX_MAGIC         := 464             # u32, 0x46505853 when there is more than FXSAVE has,
+alloc FX_ALL           := 468             # u32: size with the 4 bytes behind it,
+alloc FX_PARTS         := 472             # u64: fpu_parts,
+alloc FX_SIZE          := 480             # u32: fpu_size
+alloc FX_MAGIC_IS      := 0x46505853
+alloc FX_END_IS        := 0x46505845      # behind it
 
 alloc RED_ZONE         := 128             # below the stack pointer, and in use
 
@@ -515,13 +523,13 @@ proc handler_enter(p, frame, sig) {
         sp := __peek64(p + P_ALT_STACK) + __peek64(p + P_ALT_SIZE)
         on_alt := 1
     }
-    alloc fx := (sp - 512) & (-64)
+    alloc fx := (sp - fpu_size - 4) & (-64)
     alloc base := ((fx - SF_SIZE) & (-16)) - 8
     alloc handler := __peek64(act)
     if (on_alt != 0 and alt_stack_has(p, base) == 0) or (how & SA_RESTORER) == 0 {
         return 0
     }
-    if base < USER_MIN or fx > USER_END - 512 or handler < 0 or handler >= USER_END {
+    if base < USER_MIN or fx > USER_END - PAGE_SIZE or handler < 0 or handler >= USER_END {
         return 0
     }
 
@@ -541,7 +549,8 @@ proc handler_enter(p, frame, sig) {
     alloc regs := buf + SF_REGS
     __memset(buf, 0, SF_SIZE + 64)
     __poke64(buf, __peek64(act + ACT_RESTORER))
-    __poke64(buf + SF_CONTEXT, 6)               # the context says which ss, and means it
+    # The context says which ss, and means it. Bit 0: there is more than FXSAVE has.
+    __poke64(buf + SF_CONTEXT, 6 | (fpu_parts != 0))
     __poke64(buf + SF_ALT, __peek64(p + P_ALT_STACK))
     if __peek64(p + P_ALT_SIZE) == 0 { __poke64(buf + SF_ALT + 8, SS_DISABLE) }
     __poke64(buf + SF_ALT + 16, __peek64(p + P_ALT_SIZE))
@@ -565,9 +574,16 @@ proc handler_enter(p, frame, sig) {
     siginfo_put(p, sig, buf + SF_INFO)
     alloc area := __peek64(p + P_FX)            # free while the program runs
     cpu_fxsave(area)
-    __memset(area + 464, 0, 48)                 # nothing more than FXSAVE has
-    __memcpy(buf + (fx - base), area, 512)
-    alloc done := user_put_now(__peek64(p + P_AS), base, buf, fx - base + 512)
+    __memset(area + FX_MAGIC, 0, 48)
+    if fpu_parts != 0 {
+        __poke32(area + FX_MAGIC, FX_MAGIC_IS)
+        __poke32(area + FX_ALL, fpu_size + 4)
+        __poke64(area + FX_PARTS, fpu_parts)
+        __poke32(area + FX_SIZE, fpu_size)
+    }
+    __memcpy(buf + (fx - base), area, fpu_size)
+    __poke32(buf + (fx - base) + fpu_size, FX_END_IS)
+    alloc done := user_put_now(__peek64(p + P_AS), base, buf, fx - base + fpu_size + 4)
     if done != 1 {
         return done
     }
@@ -583,8 +599,7 @@ proc handler_enter(p, frame, sig) {
         __poke64(act, 0)
         __poke64(p + P_CAUGHT, __peek64(p + P_CAUGHT) & (-1 ^ sig_bit(sig)))
     }
-    __memset(area, 0, 512)
-    fpu_area_init(area)
+    fpu_area_clear(area)
     cpu_fxrstor(area)
     __poke64(frame + IFRAME_RIP, handler)
     __poke64(frame + IFRAME_RSP, base)
@@ -596,6 +611,34 @@ proc handler_enter(p, frame, sig) {
     return 1
 }
 
+# Get the registers that a handler leaves behind, at `fx` in the program's memory,
+# into `state`, which is cleared. Without the marks they are only what FXSAVE has,
+# and the rest is as at the start. Returns 0 if they are not there, or if XRSTOR
+# would not take them: that must not be found out in the kernel.
+proc fpu_from_user(space, state, fx) {
+    if copy_from_user(space, state, fx, 512) == 0 {
+        return 0
+    }
+    if fpu_parts == 0 or __peek32(state + FX_MAGIC) != FX_MAGIC_IS or __peek32(state + FX_SIZE) != fpu_size {
+        return 1
+    }
+    if copy_from_user(space, state + 512, fx + 512, fpu_size - 512 + 4) == 0 {
+        return 0
+    }
+    if __peek32(state + fpu_size) != FX_END_IS {
+        __memset(state + FPU_HEADER, 0, 64)
+        __poke64(state + FPU_HEADER, 3)
+        return 1
+    }
+    alloc bad := __peek64(state + FPU_HEADER) & (-1 ^ fpu_parts)
+    alloc i := 8
+    loop i < 64 {
+        bad := bad | __peek64(state + FPU_HEADER + i)
+        i += 8
+    }
+    return bad == 0
+}
+
 # The way back. The result is what the program had in rax.
 proc sys_sigreturn(p, frame) {
     alloc space := __peek64(p + P_AS)
@@ -605,9 +648,8 @@ proc sys_sigreturn(p, frame) {
     alloc ok := copy_from_user(space, buf, __peek64(frame + IFRAME_RSP) - 8, SF_SIZE)
     alloc fx := 0
     if ok != 0 { fx := __peek64(buf + SF_FX_PLACE) }
-    __memset(state, 0, 512)
-    fpu_area_init(state)
-    if fx != 0 { ok := copy_from_user(space, state, fx, 512) }
+    fpu_area_clear(state)
+    if fx != 0 { ok := fpu_from_user(space, state, fx) }
     if ok == 0 or __peek64(regs + 16 * 8) < 0 or __peek64(regs + 16 * 8) >= USER_END {
         proc_end_by(p, SIGSEGV)
         return 0
@@ -628,7 +670,7 @@ proc sys_sigreturn(p, frame) {
     cpu_fxsave(area)
     alloc may := __peek32(area + 28)
     if may == 0 { may := 0xFFBF }
-    __memcpy(area, state, 512)
+    __memcpy(area, state, fpu_size)
     __poke32(area + 24, __peek32(area + 24) & may)
     cpu_fxrstor(area)
     hal_irq_restore(flags)

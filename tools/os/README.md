@@ -111,7 +111,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 64-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
-| [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `fxrstor`, `rdrand`), assembled into one page at boot; the kernel's GDT and TSS; the `SYSCALL` entry point |
+| [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `xsave`, `xsetbv`, `rdrand` and the like), assembled into one page at boot; the x87, SSE, AVX and AVX-512 registers of programs; the kernel's GDT and TSS; the `SYSCALL` entry point |
 | [`tools/os/kernel/pmm.omg`](kernel/pmm.omg) | Physical memory: a bitmap of 4 KiB pages made from the firmware's E820 map, up to 512 GiB. Programs and the kernel get memory above 4 GiB first, devices always below |
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (63 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
@@ -256,6 +256,8 @@ bin/omg tools/os/build_os.omg --add hello omgos
 ```
 
 Each program has page tables of its own and runs in ring 3. Memory it asks for costs nothing until it is touched; its stack can grow to 64 MiB. A program that touches anything outside its memory is stopped with exit code 139, one that `Ctrl+C` ended with 130, and one that `kill` or `Ctrl+Shift+C` ended with 137. When it ends, for whatever reason, its files are closed and all of its memory is given back.
+
+The x87, SSE, AVX and AVX-512 registers belong to the program that uses them: no other program gets to see what is in them, and a handler for a signal starts with empty ones and gives back the old ones, as on Linux. AMX and protection keys are switched off, and so is everything after SSE on a processor without `XSAVE`.
 
 While a program runs in the foreground, the terminal is its screen and keyboard. Input goes to it a line at a time; `Ctrl+D` is the end of input. With `&` at the end of the command it runs in the background, with its input at its end from the start.
 
