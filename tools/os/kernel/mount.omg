@@ -527,8 +527,8 @@ proc mount_over(r, dir, path) {
 }
 
 # Take out the volume whose topmost directory has this path, or that is on the
-# partition with this name.
-proc mount_out(dir, path) {
+# partition with this name. `how` is DROP_IDLE or DROP_NOW.
+proc mount_out(dir, path, how) {
     fs_enter()
     alloc node := -1
     alloc r := kcalloc(PA_SIZE)
@@ -537,7 +537,7 @@ proc mount_out(dir, path) {
     }
     kfree(r)
     if node < 0 { node := fs_find(dir, path) }
-    if node >= 0 { node := mount_drop(node, 0) }
+    if node >= 0 { node := mount_drop(node, how) }
     fs_leave()
     return node
 }
@@ -596,9 +596,12 @@ proc mount_choose_name(v, r, up) {
     return 0
 }
 
-# Take a volume out of the tree. Without `force` it must not be in use, and what
-# was changed is on the disk first. Returns 0 or an error.
-proc mount_drop(node, force) {
+alloc DROP_IDLE        := 0               # only when nobody uses it, and then everything is written
+alloc DROP_LOST        := 1               # the disk is gone already
+alloc DROP_NOW         := 2               # what there is is written; who has a file open gets an error from now on
+
+# Take a volume out of the tree. Returns 0 or an error.
+proc mount_drop(node, how) {
     fs_enter()
     alloc k := node >> NODE_SHIFT
     alloc v := fs_vol_of(node)
@@ -606,14 +609,14 @@ proc mount_drop(node, force) {
         fs_leave()
         return 0 - EINVAL
     }
-    if force == 0 {
+    if how != DROP_LOST {
         alloc r := 0
-        if mount_busy(v, k) != 0 {
+        if how == DROP_IDLE and mount_busy(v, k) != 0 {
             r := 0 - EBUSY
         } elif __peek64(v + V_DEAD) == 0 and __peek64(v + V_READONLY) == 0 {
             if __peek64(v + V_KIND) == VOL_FAT { r := fat_rest(v) } else { r := fs_settle(v) }
         }
-        if r != 0 {
+        if r != 0 and how == DROP_IDLE {
             fs_leave()
             return r
         }
@@ -623,7 +626,7 @@ proc mount_drop(node, force) {
     loop i < VOL_MAX {
         alloc other := __peek64(fs_vols + i * 8)
         if other != 0 and i != k {
-            if __peek64(other + V_UP) >> NODE_SHIFT == k { mount_drop(i << NODE_SHIFT, 1) }
+            if __peek64(other + V_UP) >> NODE_SHIFT == k { mount_drop(i << NODE_SHIFT, how == DROP_LOST ? DROP_LOST : DROP_NOW) }
         }
         i += 1
     }
@@ -701,6 +704,23 @@ proc mount_media() {
     return dir
 }
 
+alloc LOOK_NEW         := 1
+alloc LOOK_AGAIN       := 2               # it was there before, but something was written to it
+
+# Something that can be pulled out, or an open encrypted partition on that.
+proc disk_is_stick(d) {
+    if __peek64(d + DK_KIND) == DISK_CRYPT { d := crypt_under(d) }
+    if d == 0 { return 0 }
+    return __peek64(d + DK_KIND) == DISK_USB
+}
+
+# mount_new_disks is to look at this one soon.
+proc mount_look_at(d, how) {
+    __poke64(d + DK_LOOK, how)
+    mount_look := 1
+    return sched_wake(CHAN_CONSOLE)
+}
+
 # Put what is on USB disks that have not been looked at yet into /media. The
 # console calls this, and is told in one line for every volume by the proc `say`.
 # Other disks belong to other systems, and nobody asked for those.
@@ -714,8 +734,9 @@ proc mount_new_disks(say) {
         if disk_present(d) == 0 or __peek64(d + DK_LOOK) == 0 {
             continue
         }
+        alloc look := __peek64(d + DK_LOOK)
         __poke64(d + DK_LOOK, 0)
-        if __peek64(d + DK_KIND) != DISK_USB or d == disk_fs {
+        if disk_is_stick(d) == 0 or d == disk_fs {
             continue
         }
         alloc n := part_scan(d, rows)
@@ -725,6 +746,10 @@ proc mount_new_disks(say) {
             k += 1
             alloc role := __peek64(r + PA_ROLE)
             if __peek64(r + PA_HAS) == PART_OTHER or role == ROLE_EFI or role == ROLE_BIOS {
+                continue
+            }
+            # Not a system that has just been installed, nor what is still in its place.
+            if look == LOOK_AGAIN and (role == ROLE_OMGOS or mount_of(d, __peek64(r + PA_LBA)) >= 0) {
                 continue
             }
             # Of an encrypted one there is nothing to mount before somebody opens it.
@@ -775,7 +800,7 @@ proc mount_tidy(say) {
                     ser_line(line)
                     __icall1(say, line)
                 }
-                mount_drop(i << NODE_SHIFT, 1)
+                mount_drop(i << NODE_SHIFT, DROP_LOST)
             }
         }
         i += 1

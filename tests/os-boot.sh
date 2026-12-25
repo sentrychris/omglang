@@ -2946,29 +2946,44 @@ osb_type "cat kept.txt"
 osb_wait '^\[TERM\] behind a password$'
 assert_eq "the file is there" "0" "$?"
 osb_type "ucrypt open sda 32768 0"
-osb_wait '^\[TERM\] open sda 32768 0: ok' && osb_type "mount crypt1 /safe" && osb_type "cat /safe/new.txt" \
+osb_wait '^\[TERM\] open sda 32768 0: ok' && osb_wait '^\[OMG-OS\] crypt1, .* is at /media/SAFE$' && osb_type "cat /media/SAFE/new.txt" \
     && osb_wait '^\[TERM\] also kept$'
-assert_eq "an encrypted stick is opened" "0" "$?"
+assert_eq "an encrypted stick is opened, and its files turn up in /media" "0" "$?"
 osb_monitor "device_del st1"
 osb_wait 'disk unplugged$'
-osb_type "cat /safe/inside.txt"
+osb_type "cat /media/SAFE/inside.txt"
 osb_type "ucrypt close crypt1"
 osb_wait '^\[TERM\] close crypt1: os error 2'
 assert_eq "when it is pulled out, what was in it is gone too" "0" "$?"
 osb_monitor "device_add usb-storage,id=st2,drive=stick,bus=usb.0,port=2"
 osb_wait '^\[OMG-OS\] USB .*, disk$' 2
 osb_type "ucrypt open sda 32768 0"
-osb_wait '^\[TERM\] open sda 32768 0: ok' 2 && osb_type "mount crypt1 /safe" && osb_type "cat /safe/new.txt" \
+osb_wait '^\[TERM\] open sda 32768 0: ok' 2 && osb_wait '^\[OMG-OS\] crypt1, .* is at /media/SAFE$' 2 && osb_type "cat /media/SAFE/new.txt" \
     && osb_wait '^\[TERM\] also kept$' 2
 assert_eq "and it can be opened again" "0" "$?"
 osb_monitor "device_add usb-storage,id=st3,drive=empty,bus=usb.0,port=3"
 osb_wait '^\[OMG-OS\] USB .*, disk$' 3
-osb_type "umount /safe"
+osb_type "umount /media/SAFE"
 osb_type "ucrypt close crypt1"
 osb_wait '^\[TERM\] close crypt1: ok' && osb_type "ucrypt disks" && osb_wait '^\[TERM\] disks: crypt0 sda sdb$'
 assert_eq "closing it gives no other disk another name" "0" "$?"
 osb_stop
 assert_contains "the system still has no problems" "0 problems" "$("$osb_d/locked" check "$osb_d/disk.img" "words 2 and 3" 2>&1)"
+
+# The whole system on a stick. Its files are those of the system, and not one more thing for /media.
+osb_start crypt-stick - -M q35,pit=off,i8042=off -m 512M -cpu max -smp 4 -bios "$osb_ovmf" "${osb_full[@]}" \
+    -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0,port=1 \
+    -drive "if=none,id=os,format=raw,file=$osb_d/disk.img" -device usb-storage,drive=os,bus=usb.0,port=2,removable=on
+osb_wait 'unlock: asking for the password of sda3' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
+osb_type "words 2 and 3"
+osb_wait 'unlock: crypt0 is open' && osb_wait 'init (pid 1) ended, exit code 0'
+osb_type "cat kept.txt"
+osb_wait '^\[TERM\] behind a password$'
+assert_eq "an encrypted system starts from a stick" "0" "$?"
+osb_type "umount /media/OMGOS"
+osb_wait '^\[TERM\] /media/OMGOS: '
+assert_eq "and its files are not in /media as well" "0" "$(grep -c 'crypt0.* is at /media' "$OSB_LOG")"
+osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
