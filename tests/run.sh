@@ -43,6 +43,7 @@ BESIDE=(
     raw
     os
     os-boot
+    os-net
     web
     scripts
     docs

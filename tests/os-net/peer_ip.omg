@@ -1,0 +1,396 @@
+;;;omg
+# A network for OMG-OS to live in, and what it must do there: DHCP, ARP, IPv4,
+# ICMP and UDP. Prints "ok <check>" or "FAIL <check>: <what happened>", and
+# "done" at the end. The kernel runs with net=echo, a UDP echo on port 7.
+
+import "wire.omg" as w
+
+alloc OS_IP := 0xC0A80732           # 192.168.7.50, what DHCP hands out
+alloc ME := 0xC0A80701              # 192.168.7.1: router, DHCP server, neighbour
+alloc FAR := 0x08080404             # somebody behind the router
+alloc MASK := 0xFFFFFF00
+alloc ALL := 0xFFFFFFFF
+
+alloc net := w.listen(20000)
+
+proc check(name, good, detail) {
+    if good {
+        emit f"ok {name}"
+    } else {
+        emit f"FAIL {name}: {detail}"
+    }
+    return good
+}
+
+# === DHCP ===================================================================
+
+proc dhcp_options(b) {
+    alloc o := {}
+    alloc i := 240
+    loop i < length(b) and b[i] != 255 {
+        if b[i] == 0 {
+            i += 1
+            continue
+        }
+        o["" + b[i]] := b[i + 2:i + 2 + b[i + 1]]
+        i += 2 + b[i + 1]
+    }
+    return o
+}
+
+proc dhcp_question(type, ms) {
+    alloc r := net.expect(proc(r) {
+        return r.kind == "udp" and r.dport == 67 and dhcp_options(r.data)["53"][0] == type
+    }, ms)
+    if r != none {
+        r.opt := dhcp_options(r.data)
+        r.xid := w.r32(r.data, 4)
+        r.held := w.r32(r.data, 12)
+    }
+    return r
+}
+
+proc dhcp_answer(q, xid, type, ip, options) {
+    alloc b := bytes_repeat(0, 236)
+    b[0] := 2
+    b[1] := 1
+    b[2] := 6
+    alloc x := w.be32(xid)
+    alloc y := w.be32(ip)
+    for i in 0..4 {
+        b[4 + i] := x[i]
+        b[16 + i] := y[i]
+    }
+    for i in 0..6 {
+        b[28 + i] := q.data[28 + i]
+    }
+    return b + w.be32(0x63825363) + to_bytes([53, 1, type]) + options
+}
+
+proc dhcp_send(b) {
+    return net.send(w.eth(w.ALL_MAC, w.PEER_MAC, w.T_IP, w.ip(ME, ALL, w.P_UDP, w.udp(ME, ALL, 67, 68, b))))
+}
+
+proc lease_options(lease, t1, t2) {
+    return to_bytes([54, 4]) + w.be32(ME) + to_bytes([1, 4]) + w.be32(MASK) + to_bytes([3, 4]) + w.be32(ME) + to_bytes([6, 4]) + w.be32(ME) + to_bytes([51, 4]) + w.be32(lease) + to_bytes([58, 4]) + w.be32(t1) + to_bytes([59, 4]) + w.be32(t2) + to_bytes([255])
+}
+
+proc test_dhcp() {
+    alloc q := dhcp_question(1, 15000)
+    if not check("asks for an address", q != none, "no DHCPDISCOVER") {
+        return false
+    }
+    net.me.os_mac := q.src
+    check("the question is well formed", q.bad == "" and q.sip == 0 and q.dip == ALL and q.dst == w.ALL_MAC and q.sport == 68 and q.data[28:34] == q.src and (w.r16(q.data, 10) & 0x8000) != 0, f"{q.bad} from {hex(q.sip)} to {hex(q.dip)}")
+
+    # The first question gets lost. It must ask again.
+    alloc t0 := time_ms()
+    q := dhcp_question(1, 8000)
+    check("asks again when nobody answers", q != none, "no second DHCPDISCOVER")
+    if q == none {
+        return false
+    }
+
+    # Answers it must not take: somebody else's, a cut-off option, none at all.
+    alloc good := lease_options(60, 1, 2)
+    dhcp_send(dhcp_answer(q, q.xid ^ 1, 2, 0xC0A80763, good))
+    dhcp_send(dhcp_answer(q, q.xid, 2, 0xC0A80764, to_bytes([54, 4]) + w.be32(ME) + to_bytes([1, 200, 255])))
+    dhcp_send(bytes_repeat(0, 10))
+    dhcp_send(dhcp_answer(q, q.xid, 2, OS_IP, good))
+    alloc r := dhcp_question(3, 3000)
+    check("takes the one good offer", r != none and r.opt["50"] == w.be32(OS_IP) and r.opt["54"] == w.be32(ME) and r.dip == ALL, "no matching DHCPREQUEST")
+    if r == none {
+        return false
+    }
+
+    # Refused: it has to start over.
+    dhcp_send(dhcp_answer(r, r.xid, 6, 0, to_bytes([54, 4]) + w.be32(ME) + to_bytes([255])))
+    q := dhcp_question(1, 8000)
+    check("starts over when refused", q != none, "no DHCPDISCOVER after a DHCPNAK")
+    if q == none {
+        return false
+    }
+    dhcp_send(dhcp_answer(q, q.xid, 2, OS_IP, good))
+    r := dhcp_question(3, 3000)
+    if r == none {
+        return check("asks for the second offer", false, "no DHCPREQUEST")
+    }
+    dhcp_send(dhcp_answer(r, r.xid, 5, OS_IP, good))
+    return true
+}
+
+# The lease above has T1 at 1 s and T2 at 2 s.
+proc test_renewal() {
+    alloc r := dhcp_question(3, 6000)
+    check("renews with its server", r != none and r.dip == ME and r.dst == w.PEER_MAC and r.held == OS_IP and r.sip == OS_IP, "no unicast DHCPREQUEST")
+    r := dhcp_question(3, 6000)
+    check("then asks everybody", r != none and r.dip == ALL and r.held == OS_IP, "no broadcast DHCPREQUEST")
+    if r != none {
+        dhcp_send(dhcp_answer(r, r.xid, 5, OS_IP, lease_options(86400, 43200, 75600)))
+    }
+    return none
+}
+
+# === ARP and ICMP ===========================================================
+
+proc is_echo_reply(id) {
+    return proc(r) { return r.kind == "icmp" and r.op == 0 and r.id == id }
+}
+
+proc ping_os(id, data) {
+    net.send_ip(w.ip(ME, OS_IP, w.P_ICMP, w.icmp(8, 0, id, 1, data)))
+    return net.expect(is_echo_reply(id), 1500)
+}
+
+proc test_arp() {
+    # It has just been given the address, so asking is a race with that.
+    alloc r := none
+    alloc tries := 0
+    loop r == none and tries < 20 {
+        net.send(w.eth(w.ALL_MAC, w.PEER_MAC, w.T_ARP, w.arp(1, w.PEER_MAC, ME, bytes_repeat(0, 6), OS_IP)))
+        r := net.expect(proc(r) { return r.kind == "arp" and r.op == 2 }, 200)
+        tries += 1
+    }
+    check("answers ARP", r != none and r.smac == net.me.os_mac and r.sip == OS_IP and r.tmac == w.PEER_MAC and r.dst == w.PEER_MAC, "no or a wrong answer")
+
+    net.send(w.eth(w.ALL_MAC, w.PEER_MAC, w.T_ARP, w.arp(1, w.PEER_MAC, ME, bytes_repeat(0, 6), OS_IP + 1)))
+    r := net.expect(proc(r) { return r.kind == "arp" and r.op == 2 }, 200)
+    check("stays quiet about other addresses", r == none, "it answered")
+
+    # An answer nobody asked for must not be believed: it has to ask itself.
+    alloc other := ME + 1
+    net.send(w.eth(net.me.os_mac, w.PEER_MAC, w.T_ARP, w.arp(2, to_bytes([2, 6, 6, 6, 6, 6]), other, net.me.os_mac, OS_IP)))
+    net.me.answers_for := []
+    net.send_ip(w.ip(other, OS_IP, w.P_ICMP, w.icmp(8, 0, 77, 1, w.pattern(32, 1))))
+    r := net.expect(proc(r) { return (r.kind == "arp" and r.op == 1) or r.kind == "icmp" }, 1500)
+    check("does not believe answers it did not ask for", r != none and r.kind == "arp" and r.tip == other, "no question")
+    net.send(w.eth(net.me.os_mac, w.PEER_MAC, w.T_ARP, w.arp(2, w.PEER_MAC, other, net.me.os_mac, OS_IP)))
+    r := net.expect(is_echo_reply(77), 1500)
+    check("sends what waited for the answer", r != none and r.data == w.pattern(32, 1), "the reply was lost")
+
+    # Asked, and never answered: three times, then it gives up.
+    net.send_ip(w.ip(ME + 2, OS_IP, w.P_ICMP, w.icmp(8, 0, 78, 1, w.pattern(8, 1))))
+    alloc n := 0
+    loop n < 5 {
+        r := net.expect(proc(r) { return r.kind == "arp" and r.op == 1 and r.tip == ME + 2 }, 1300)
+        if r == none {
+            break
+        }
+        n += 1
+    }
+    check("asks three times and then gives up", n == 3, f"{n} times")
+    net.me.answers_for := [ME, other]
+    return none
+}
+
+proc test_icmp() {
+    alloc worked := true
+    for n in [0, 1, 2, 3, 47, 56, 57, 1000, 1471, 1472] {
+        alloc data := w.pattern(n, n)
+        alloc r := ping_os(1000 + n, data)
+        if r == none {
+            worked := check(f"echo of {n} bytes", false, "no reply")
+        } elif r.bad != "" or r.data != data or r.sip != OS_IP or r.dst != w.PEER_MAC {
+            worked := check(f"echo of {n} bytes", false, f"wrong reply {r.bad}")
+        }
+    }
+    check("echoes pings of every size", worked, "see above")
+
+    # Through the router: the reply goes to the router's Ethernet address.
+    net.send_ip(w.ip(FAR, OS_IP, w.P_ICMP, w.icmp(8, 0, 40, 1, w.pattern(20, 2))))
+    alloc r := net.expect(is_echo_reply(40), 1500)
+    check("answers far machines through the gateway", r != none and r.dip == FAR and r.dst == w.PEER_MAC, "no reply")
+
+    r := none
+    net.send_ip(w.ip_options(ME, OS_IP, w.P_ICMP, to_bytes([1, 1, 1, 0]), w.icmp(8, 0, 41, 1, w.pattern(20, 2))))
+    r := net.expect(is_echo_reply(41), 1500)
+    check("skips IP options", r != none and r.data == w.pattern(20, 2), "no reply")
+    return none
+}
+
+# Packets that must have no answer. All go out, then one good one: whatever
+# comes back before its reply is a mistake.
+proc test_silence() {
+    proc echo(id) { return w.icmp(8, 0, id, 1, w.pattern(40, 3)) }
+    alloc cases := []
+    proc add(name, packet) { append(cases, [name, packet]) }
+
+    alloc p := w.ip(ME, OS_IP, w.P_ICMP, echo(200))
+    add("a wrong header checksum", w.put16(p, 10, w.r16(p, 10) ^ 1))
+    p := w.ip(ME, OS_IP, w.P_ICMP, w.put16(echo(201), 2, 0))
+    add("a wrong ICMP checksum", p)
+    p := w.ip(ME, OS_IP, w.P_ICMP, echo(202))
+    p[0] := 0x65
+    p := w.put16(p, 10, 0)
+    add("IP version 6 in an IPv4 frame", w.put16(p, 10, w.sum16(p[0:20])))
+    p := w.ip(ME, OS_IP, w.P_ICMP, echo(203))
+    p[0] := 0x44
+    p := w.put16(p, 10, 0)
+    add("a header shorter than a header", w.put16(p, 10, w.sum16(p[0:16])))
+    p := w.ip(ME, OS_IP, w.P_ICMP, echo(204))
+    p := w.put16(w.put16(p, 2, 1400), 10, 0)
+    add("a length beyond the frame", w.put16(p, 10, w.sum16(p[0:20])))
+    p := w.ip(ME, OS_IP, w.P_ICMP, echo(205))
+    p := w.put16(w.put16(p, 2, 10), 10, 0)
+    add("a length shorter than the header", w.put16(p, 10, w.sum16(p[0:20])))
+    p := w.ip(ME, OS_IP, w.P_ICMP, echo(206))
+    p := w.put16(w.put16(p, 6, 0x2000), 10, 0)
+    add("a first fragment", w.put16(p, 10, w.sum16(p[0:20])))
+    p := w.ip(ME, OS_IP, w.P_ICMP, echo(207))
+    p := w.put16(w.put16(p, 6, 100), 10, 0)
+    add("a later fragment", w.put16(p, 10, w.sum16(p[0:20])))
+    add("a ping for everybody", w.ip(ME, ALL, w.P_ICMP, echo(208)))
+    add("a ping for the whole subnet", w.ip(ME, 0xC0A807FF, w.P_ICMP, echo(209)))
+    add("a ping from everybody", w.ip(ALL, OS_IP, w.P_ICMP, echo(210)))
+    add("a ping from itself", w.ip(OS_IP, OS_IP, w.P_ICMP, echo(211)))
+    add("a ping from 127.0.0.1", w.ip(0x7F000001, OS_IP, w.P_ICMP, echo(212)))
+    add("a ping to 127.0.0.1", w.ip(ME, 0x7F000001, w.P_ICMP, echo(213)))
+    add("a ping for another machine", w.ip(ME, OS_IP + 9, w.P_ICMP, echo(214)))
+    add("a ping from nobody", w.ip(0, OS_IP, w.P_ICMP, echo(215)))
+    add("a ping from a group", w.ip(0xE0000001, OS_IP, w.P_ICMP, echo(216)))
+    alloc u := w.udp(ME, OS_IP, 5000, 7, w.pattern(9, 1))
+    add("a wrong UDP checksum", w.ip(ME, OS_IP, w.P_UDP, w.put16(u, 6, w.r16(u, 6) ^ 0x0101)))
+    add("a UDP length beyond the packet", w.ip(ME, OS_IP, w.P_UDP, w.put16(w.udp(ME, OS_IP, 5000, 7, w.pattern(9, 1)), 4, 900)))
+    add("a UDP packet of 7 bytes", w.ip(ME, OS_IP, w.P_UDP, bytes_repeat(0, 7)))
+    add("a UDP packet for everybody to a closed port", w.ip(ME, ALL, w.P_UDP, w.udp(ME, ALL, 5000, 999, w.pattern(9, 1))))
+
+    alloc clean := true
+    for c in cases {
+        net.send_ip(c[1])
+        net.send_ip(w.ip(ME, OS_IP, w.P_ICMP, w.icmp(8, 0, 900, 1, w.pattern(8, 1))))
+        alloc r := net.expect(proc(r) { return r.kind != "arp" }, 1500)
+        if r == none {
+            clean := check(f"silence after {c[0]}", false, "it no longer answers at all")
+        } elif r.kind != "icmp" or r.op != 0 or r.id != 900 {
+            clean := check(f"silence after {c[0]}", false, f"it sent {r.kind}")
+            net.recv(200)
+        }
+    }
+    check(f"no answer to {length(cases)} kinds of broken or misdirected packets", clean, "see above")
+    return none
+}
+
+# === UDP ====================================================================
+
+proc udp_echo(sport, data) {
+    net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, sport, 7, data)))
+    return net.expect(proc(r) { return r.kind == "udp" and r.dport == sport }, 1500)
+}
+
+proc test_udp() {
+    alloc worked := true
+    for n in [0, 1, 2, 99, 1471, 1472] {
+        alloc r := udp_echo(6000 + n, w.pattern(n, n))
+        if r == none {
+            worked := check(f"UDP echo of {n} bytes", false, "no answer")
+        } elif r.bad != "" or r.data != w.pattern(n, n) or r.sport != 7 {
+            worked := check(f"UDP echo of {n} bytes", false, f"wrong answer {r.bad}")
+        }
+    }
+    check("UDP works in both directions", worked, "see above")
+
+    # A checksum of 0 means that the sender did not make one.
+    alloc u := w.put16(w.udp(ME, OS_IP, 6100, 7, w.pattern(30, 5)), 6, 0)
+    net.send_ip(w.ip(ME, OS_IP, w.P_UDP, u))
+    alloc r := net.expect(proc(r) { return r.kind == "udp" and r.dport == 6100 }, 1500)
+    check("takes UDP without a checksum", r != none and r.data == w.pattern(30, 5), "no answer")
+
+    alloc sent := w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 6200, 999, w.pattern(30, 5)))
+    net.send_ip(sent)
+    r := net.expect(proc(r) { return r.kind == "icmp" and r.op == 3 }, 1500)
+    check("says when a port is closed", r != none and r.code == 3 and r.bad == "" and r.data == sent[0:28], "no port unreachable")
+    net.send_ip(w.ip(ME, OS_IP, 99, w.pattern(30, 5)))
+    r := net.expect(proc(r) { return r.kind == "icmp" and r.op == 3 }, 1500)
+    check("says when a protocol is unknown", r != none and r.code == 2, "no protocol unreachable")
+
+    # A burst of 300, more than the card's ring holds. Some may be lost, as on
+    # any network, but none may come back damaged or twice.
+    alloc burst := 300
+    alloc seen := {}
+    alloc wrong := 0
+    for i in 0..burst {
+        net.send_ip(w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 6300, 7, w.be16(i) + w.pattern(100 + i, i))))
+    }
+    loop length(seen) < burst {
+        r := net.expect(proc(r) { return r.kind == "udp" and r.dport == 6300 }, 600)
+        if r == none {
+            break
+        }
+        alloc i := w.r16(r.data, 0)
+        if r.bad != "" or has_key(seen, "" + i) or r.data[2:] != w.pattern(100 + i, i) {
+            wrong += 1
+        }
+        seen["" + i] := true
+    }
+    check("a burst of 300 datagrams", wrong == 0 and length(seen) >= 200, f"{length(seen)} came back, {wrong} wrong")
+    return none
+}
+
+# === Damage =================================================================
+
+# Good packets with a few bytes changed, half of them with their checksums made
+# right again so that they get past the first check.
+proc test_fuzz(count) {
+    alloc rng := {s: 20261224}
+    proc rand(n) {
+        rng.s := (rng.s * 1103515245 + 12345) % 2147483648
+        return (rng.s >> 8) % n
+    }
+    alloc seeds := [
+        w.ip(ME, OS_IP, w.P_ICMP, w.icmp(8, 0, 5, 1, w.pattern(60, 1))),
+        w.ip(ME, OS_IP, w.P_UDP, w.udp(ME, OS_IP, 7000, 7, w.pattern(60, 1))),
+        w.ip(ME, OS_IP, w.P_TCP, w.pattern(40, 9)),
+        w.ip(ME, OS_IP, w.P_ICMP, w.icmp(3, 1, 0, 0, w.ip(OS_IP, FAR, w.P_ICMP, w.icmp(8, 0, 1, 1, w.pattern(8, 1))))),
+        w.ip_options(ME, OS_IP, w.P_UDP, to_bytes([1, 1, 1, 0]), w.udp(ME, OS_IP, 7000, 68, w.pattern(300, 1)))
+    ]
+    for n in 0..count {
+        alloc p := seeds[rand(length(seeds))][:]
+        alloc changes := 1 + rand(6)
+        for c in 0..changes {
+            alloc at := rand(length(p))
+            if rand(2) == 0 {
+                at := rand(28)
+            }
+            p[at] := rand(256)
+        }
+        if rand(2) == 0 {
+            p := w.put16(p, 10, 0)
+            alloc hlen := (p[0] & 15) * 4
+            if hlen >= 20 and hlen <= length(p) {
+                p := w.put16(p, 10, w.sum16(p[0:hlen]))
+            }
+        }
+        if rand(8) == 0 {
+            p := p[0:rand(length(p))]
+        }
+        if rand(20) == 0 {
+            net.send(w.eth(net.me.os_mac, w.PEER_MAC, w.T_ARP, p))
+        } else {
+            net.send_ip(p)
+        }
+        if n % 50 == 0 {
+            loop net.recv(0) != none { }
+        }
+    }
+    loop net.recv(300) != none { }
+    # Damaged ARP may have told it wrong addresses for us. Set that right.
+    net.send(w.eth(net.me.os_mac, w.PEER_MAC, w.T_ARP, w.arp(1, w.PEER_MAC, ME, bytes_repeat(0, 6), OS_IP)))
+    alloc r := ping_os(4242, w.pattern(56, 1))
+    check(f"still answers after {count} damaged packets", r != none and r.data == w.pattern(56, 1), "no reply")
+    return none
+}
+
+proc main() {
+    if test_dhcp() {
+        net.me.answers_for := [ME]
+        test_renewal()
+        test_arp()
+        test_icmp()
+        test_silence()
+        test_udp()
+        test_fuzz(5000)
+    }
+    emit "done"
+    return none
+}
+main()
