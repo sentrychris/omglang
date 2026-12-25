@@ -1,0 +1,417 @@
+;;;omg
+
+# tools/lib/deflate.omg
+#
+# Making bytes smaller, the way zip, gzip and PNG files do it. The other
+# direction is inflate.omg.
+#
+#     import "tools/lib/deflate.omg" as deflate
+#     alloc small := deflate.zlib(bytes)       # for PNG files, and HTTP's "deflate"
+#     alloc file := deflate.gzip(bytes)        # what gunzip reads
+#     alloc raw := deflate.raw(bytes)          # without a head, as in zip files
+#
+# What was there before, up to 32 KB back, is written as "so many bytes
+# from so far back". The rest, and those numbers, get codes that are
+# short for what is frequent (RFC 1951).
+
+import "std/crypto" as crypto
+
+alloc TOKENS := 40000              # in one block, which has codes of its own
+alloc CHAIN := 48                  # so many places are tried for a longer match
+alloc GOOD := 64                   # and with one of this length there is no more looking
+
+alloc LENGTH_BASE := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+alloc LENGTH_MORE := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+alloc BACK_BASE := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+alloc BACK_MORE := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+alloc ORDER := [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+# Which code a length, or a distance, belongs to: filled in below. The
+# distances from 257 on are looked up by their upper bits.
+alloc length_code := list_repeat(0, 259)
+alloc back_code := list_repeat(0, 512)
+
+proc _tables() {
+    for i, base in LENGTH_BASE {
+        for n in base..base + (1 << LENGTH_MORE[i]) {
+            if n <= 258 { length_code[n] := i }
+        }
+    }
+    for k, from in BACK_BASE {
+        for d in from..from + (1 << BACK_MORE[k]) {
+            if d <= 256 { back_code[d - 1] := k } else { back_code[256 + ((d - 1) >> 7)] := k }
+        }
+    }
+    return true
+}
+alloc _ready := _tables()
+
+# How long the code of each symbol is, given how often each occurs: the
+# more often, the shorter, and none longer than `most`. 0 for those that
+# do not occur.
+proc lengths(counts, most) {
+    alloc out := list_repeat(0, length(counts))
+    alloc some := [i for i, n in counts if n > 0]
+    if length(some) == 0 { return out }
+    if length(some) == 1 {
+        out[some[0]] := 1
+        return out
+    }
+    loop true {
+        # Huffman's way: put the two rarest together until one is left.
+        # Both queues are in order, so the rarest is at the front of one.
+        alloc leaves := _sorted([(counts[i] << 16) | i for i in some])
+        alloc n := length(leaves)
+        alloc weight := [v >> 16 for v in leaves]
+        alloc up := list_repeat(0, n * 2 - 1)
+        alloc a := 0
+        alloc b := n
+        loop length(weight) < n * 2 - 1 {
+            alloc sum := 0
+            for pick in 0..2 {
+                alloc one := a
+                if a < n and (b >= length(weight) or weight[a] <= weight[b]) {
+                    a += 1
+                } else {
+                    one := b
+                    b += 1
+                }
+                sum += weight[one]
+                up[one] := length(weight)
+            }
+            append(weight, sum)
+        }
+        alloc deep := list_repeat(0, n * 2 - 1)
+        alloc longest := 0
+        alloc i := n * 2 - 3
+        loop i >= 0 {
+            deep[i] := deep[up[i]] + 1
+            if deep[i] > longest { longest := deep[i] }
+            i -= 1
+        }
+        if longest <= most {
+            for k, v in leaves { out[v & 0xFFFF] := deep[k] }
+            return out
+        }
+        # Too long. With the rare ones made less rare it is a little worse,
+        # and shorter.
+        counts := [c > 0 ? (c >> 1) + 1 : 0 for c in counts]
+    }
+}
+
+proc _sorted(list) {
+    alloc n := length(list)
+    if n < 2 { return list }
+    alloc a := _sorted(list[0:n // 2])
+    alloc b := _sorted(list[n // 2:])
+    alloc out := []
+    alloc i := 0
+    alloc j := 0
+    loop i < length(a) and j < length(b) {
+        if a[i] <= b[j] {
+            append(out, a[i])
+            i += 1
+        } else {
+            append(out, b[j])
+            j += 1
+        }
+    }
+    return [*out, *a[i:], *b[j:]]
+}
+
+# The codes that belong to these lengths, written backwards, since the
+# first bit of a code goes into the lowest place that is free.
+proc codes(lens) {
+    alloc many := list_repeat(0, 17)
+    for l in lens { many[l] += 1 }
+    many[0] := 0
+    alloc next := list_repeat(0, 17)
+    alloc code := 0
+    for n in 1..17 {
+        code := (code + many[n - 1]) << 1
+        next[n] := code
+    }
+    alloc out := []
+    for l2 in lens {
+        alloc c := next[l2]
+        next[l2] += 1
+        alloc back := 0
+        for i in 0..l2 {
+            back := (back << 1) | (c & 1)
+            c >>= 1
+        }
+        append(out, l2 == 0 ? 0 : back)
+    }
+    return out
+}
+
+# Bits on their way into `out`, a byte list.
+class Bits {
+    proc init(out) {
+        self.out := out
+        self.held := 0
+        self.n := 0
+    }
+    # The lowest n bits of v, 32 at most.
+    proc put(v, n) {
+        self.held |= v << self.n
+        self.n += n
+        loop self.n >= 8 {
+            append(self.out, self.held & 0xFF)
+            self.held >>= 8
+            self.n -= 8
+        }
+        return none
+    }
+    # Up to the end of a byte.
+    proc end() {
+        if self.n > 0 { self.put(0, 8 - self.n) }
+        return none
+    }
+}
+
+# Write a block. Its tokens are a byte, or how many bytes << 16 | from how
+# far back. src[from:to] is the same as plain bytes, in case that is
+# shorter.
+proc _block(bits, tokens, src, from, to, last) {
+    alloc often := list_repeat(0, 286)
+    alloc far := list_repeat(0, 30)
+    often[256] := 1
+    alloc extra := 0
+    for t in tokens {
+        if t < 256 {
+            often[t] += 1
+        } else {
+            alloc l := length_code[t >> 16]
+            alloc d := (t & 0xFFFF) - 1
+            alloc k := back_code[d < 256 ? d : 256 + (d >> 7)]
+            often[257 + l] += 1
+            far[k] += 1
+            extra += LENGTH_MORE[l] + BACK_MORE[k]
+        }
+    }
+    alloc a := lengths(often, 15)
+    alloc b := lengths(far, 15)
+    alloc na := 286
+    loop na > 257 and a[na - 1] == 0 { na -= 1 }
+    alloc nb := 30
+    loop nb > 1 and b[nb - 1] == 0 { nb -= 1 }
+    # The lengths of both are packed as well: 16 is "the last again, 3 to 6
+    # times", 17 and 18 are 3 to 10 and 11 to 138 zeros.
+    alloc both := [*a[0:na], *b[0:nb]]
+    alloc packed := []                 # [symbol, extra bits, how many of them]
+    alloc i := 0
+    loop i < length(both) {
+        alloc v := both[i]
+        alloc n := 1
+        loop i + n < length(both) and both[i + n] == v { n += 1 }
+        i += n
+        if v == 0 {
+            loop n >= 3 {
+                alloc m := n > 138 ? 138 : n
+                if m >= 11 { append(packed, [18, m - 11, 7]) } else { append(packed, [17, m - 3, 3]) }
+                n -= m
+            }
+        } else {
+            append(packed, [v, 0, 0])
+            n -= 1
+            loop n >= 3 {
+                alloc m2 := n > 6 ? 6 : n
+                append(packed, [16, m2 - 3, 2])
+                n -= m2
+            }
+        }
+        for rest in 0..n { append(packed, [v, 0, 0]) }
+    }
+    alloc uses := list_repeat(0, 19)
+    for p in packed { uses[p[0]] += 1 }
+    alloc c := lengths(uses, 7)
+    alloc nc := 19
+    loop nc > 4 and c[ORDER[nc - 1]] == 0 { nc -= 1 }
+
+    alloc size := 17 + nc * 3 + extra
+    for p2 in packed { size += c[p2[0]] + p2[2] }
+    for s, times in often { size += times * a[s] }
+    for s2, times2 in far { size += times2 * b[s2] }
+    if size >= (to - from) * 8 + ((to - from) // 65535 + 1) * 40 { return _stored(bits, src, from, to, last) }
+
+    bits.put((last ? 1 : 0) | 4, 3)
+    bits.put((na - 257) | ((nb - 1) << 5) | ((nc - 4) << 10), 14)
+    for o in ORDER[0:nc] { bits.put(c[o], 3) }
+    alloc cc := codes(c)
+    for p3 in packed {
+        bits.put(cc[p3[0]], c[p3[0]])
+        if p3[2] > 0 { bits.put(p3[1], p3[2]) }
+    }
+    alloc ca := codes(a)
+    alloc cb := codes(b)
+    # The same as put(), without a call for each: this is where the time goes.
+    alloc out := bits.out
+    alloc held := bits.held
+    alloc have := bits.n
+    for t2 in tokens {
+        if t2 < 256 {
+            held |= ca[t2] << have
+            have += a[t2]
+        } else {
+            alloc run := t2 >> 16
+            alloc l3 := length_code[run]
+            held |= ca[257 + l3] << have
+            have += a[257 + l3]
+            held |= (run - LENGTH_BASE[l3]) << have
+            have += LENGTH_MORE[l3]
+            alloc d3 := (t2 & 0xFFFF) - 1
+            alloc k3 := back_code[d3 < 256 ? d3 : 256 + (d3 >> 7)]
+            held |= cb[k3] << have
+            have += b[k3]
+            held |= (d3 + 1 - BACK_BASE[k3]) << have
+            have += BACK_MORE[k3]
+        }
+        loop have >= 8 {
+            append(out, held & 0xFF)
+            held >>= 8
+            have -= 8
+        }
+    }
+    bits.held := held
+    bits.n := have
+    return bits.put(ca[256], a[256])
+}
+
+proc _stored(bits, src, from, to, last) {
+    loop true {
+        alloc n := to - from > 65535 ? 65535 : to - from
+        bits.put(last and from + n == to ? 1 : 0, 3)
+        bits.end()
+        bits.put(n | ((n ^ 0xFFFF) << 16), 32)
+        for i in from..from + n { append(bits.out, src[i]) }
+        from += n
+        if from >= to { return none }
+    }
+}
+
+proc _into(out, src, places) {
+    alloc bits := Bits(out)
+    alloc n := length(src)
+    # The last place where three bytes with this hash began, and from each
+    # place the one before with the same: both count from 1, 0 is none.
+    alloc head := list_repeat(0, 32768)
+    alloc before := list_repeat(0, 32768)
+    alloc tokens := []
+    alloc start := 0                   # of this block
+    alloc i := 0
+    alloc kept := 0                    # a match that began one byte ago
+    alloc kept_back := 0
+    loop i < n {
+        alloc best := 2
+        alloc back := 0
+        if i + 2 < n {
+            alloc h := ((src[i] << 10) ^ (src[i + 1] << 5) ^ src[i + 2]) & 32767
+            alloc at := head[h]
+            head[h] := i + 1
+            before[i & 32767] := at
+            alloc tries := kept >= 32 ? places >> 2 : places
+            alloc most := n - i > 258 ? 258 : n - i
+            if kept > 2 { best := kept }
+            loop at > 0 and tries > 0 and i + 1 - at <= 32768 and best < most {
+                alloc p := at - 1
+                # it has to be longer than the best one, so look there first
+                if src[p + best] == src[i + best] and src[p] == src[i] and src[p + 1] == src[i + 1] {
+                    alloc m := 2
+                    loop m < most and src[p + m] == src[i + m] { m += 1 }
+                    if m > best {
+                        best := m
+                        back := i - p
+                        if m >= GOOD { break }
+                    }
+                }
+                at := before[p & 32767]
+                tries -= 1
+            }
+            # three bytes from far away take more bits than three bytes
+            if best == 3 and back > 4096 { back := 0 }
+        }
+        if kept > 0 {
+            if back == 0 {
+                # what began one byte ago is better: take it
+                append(tokens, (kept << 16) | kept_back)
+                alloc end := i - 1 + kept
+                i += 1
+                loop i < end {
+                    if i + 2 < n {
+                        alloc g := ((src[i] << 10) ^ (src[i + 1] << 5) ^ src[i + 2]) & 32767
+                        before[i & 32767] := head[g]
+                        head[g] := i + 1
+                    }
+                    i += 1
+                }
+                kept := 0
+            } else {
+                append(tokens, src[i - 1])
+                kept := best
+                kept_back := back
+                i += 1
+            }
+        } elif back > 0 {
+            kept := best
+            kept_back := back
+            i += 1
+        } else {
+            append(tokens, src[i])
+            i += 1
+        }
+        if length(tokens) >= TOKENS and kept == 0 {
+            _block(bits, tokens, src, start, i, i == n)
+            tokens := []
+            start := i
+            if i == n { return bits.end() }
+        }
+    }
+    if kept > 0 { append(tokens, (kept << 16) | kept_back) }
+    _block(bits, tokens, src, start, n, true)
+    return bits.end()
+}
+
+# The bytes made smaller, with nothing around them.
+proc raw(src) {
+    alloc out := to_bytes([])
+    _into(out, src, CHAIN)
+    return out
+}
+
+# The same in a zlib stream, with a sum that shows whether it is whole.
+proc zlib(src) { return zlib_with(src, CHAIN) }
+
+# The same, trying only so many places for each match: 4 takes less than
+# half the time of 48. For pictures of a camera the difference in size is
+# small, because little in them is there twice.
+proc zlib_with(src, places) {
+    alloc out := to_bytes([0x78, 0x9C])
+    _into(out, src, places)
+    alloc a := 1
+    alloc b := 0
+    alloc i := 0
+    alloc n := length(src)
+    loop i < n {
+        alloc stop := i + 3800 < n ? i + 3800 : n
+        loop i < stop {
+            a += src[i]
+            b += a
+            i += 1
+        }
+        a %= 65521
+        b %= 65521
+    }
+    for v in [b >> 8, b & 255, a >> 8, a & 255] { append(out, v) }
+    return out
+}
+
+# The same as a .gz file, up to 4 GB.
+proc gzip(src) {
+    alloc out := to_bytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255])
+    _into(out, src, CHAIN)
+    for v in [crypto.crc32(src), length(src)] {
+        for shift in [0, 8, 16, 24] { append(out, (v >> shift) & 255) }
+    }
+    return out
+}
