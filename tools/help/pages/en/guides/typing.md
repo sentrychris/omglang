@@ -58,4 +58,4 @@ each vowel, and a second keyboard that needs no method.
 
 Words that you have chosen come first the next time. They are kept in a file that only you
 can read, and never leave the computer. "Forget the words I chose" on the page "Keyboard"
-removes them.
+removes them. A private window of the browser writes nothing there.

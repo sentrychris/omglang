@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Écrire en chinois, japonais, coréen et autres
 
@@ -62,4 +62,5 @@ méthode.
 
 Les mots que vous avez choisis viennent en premier la fois suivante. Ils sont gardés dans un
 fichier que vous seul pouvez lire, et ne quittent jamais l’ordinateur. « Oublier les mots
-choisis » à la page « Clavier » les supprime.
+choisis » à la page « Clavier » les supprime. Une fenêtre privée du navigateur n’y écrit
+rien.

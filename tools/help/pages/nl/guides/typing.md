@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Chinees, Japans, Koreaans en meer schrijven
 
@@ -61,4 +61,4 @@ voor elke klinker, en een tweede toetsenbord dat geen methode nodig heeft.
 
 Woorden die u hebt gekozen, komen de volgende keer eerst. Ze staan in een bestand dat alleen
 u kunt lezen, en verlaten de computer nooit. ‘De gekozen woorden vergeten’ op de pagina
-‘Toetsenbord’ haalt ze weg.
+‘Toetsenbord’ haalt ze weg. Een privévenster van de browser schrijft er niets in.

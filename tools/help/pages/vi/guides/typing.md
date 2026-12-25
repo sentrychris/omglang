@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Gõ tiếng Trung, tiếng Nhật, tiếng Hàn và các tiếng khác
 
@@ -58,4 +58,4 @@ một phím, và một bàn phím thứ hai không cần phương pháp nào.
 
 Những từ bạn đã chọn sẽ đứng đầu ở lần sau. Chúng nằm trong một tệp chỉ bạn đọc được, và
 không bao giờ rời khỏi máy tính. “Quên những từ tôi đã chọn” ở trang “Bàn phím” sẽ xóa
-chúng.
+chúng. Cửa sổ riêng tư của trình duyệt không ghi gì vào đó.
