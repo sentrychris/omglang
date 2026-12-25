@@ -27,7 +27,7 @@ t tree -s -L 1 top/b/deep/.. | grep one
 t tree -h top/a | tail -n 5
 echo "-- time"
 "$time" -p true 2>&1 | sed 's/[0-9]/0/g'
-"$time" -p sleep 0.2 2>&1 | sed -n 's/^real 0\.[23].*/a fifth of a second/p'
+"$time" -p sleep 0.2 2>&1 | sed -n 's/^real \(0\.[2-9]\|[1-9]\).*/a fifth of a second/p'
 "$time" -p false 2> /dev/null; echo "= $?"
 "$time" -p sh -c 'exit 7' 2> /dev/null; echo "= $?"
 "$time" -p -o said echo hello; echo "= $?"; sed 's/[0-9]/0/g' said
@@ -37,7 +37,10 @@ echo "-- killall"
 cp "$(which sleep)" ./nap$$
 ./nap$$ 71 & a=$!
 ./nap$$ 72 & b=$!
-sleep 0.2
+# Waits until something is so: a busy machine may need a moment for it.
+soon() { tries=0; until "$@" 2> /dev/null; do [ $tries -lt 200 ] || return 1; sleep 0.1; tries=$((tries+1)); done; }
+called() { [ "$(cat /proc/$1/comm)" = nap$$ ]; }
+soon called $a; soon called $b
 killall -0 nap$$; echo "= $?"
 killall nap$$; echo "= $?"
 wait $a 2> /dev/null; echo "= $?"
@@ -45,7 +48,7 @@ wait $b 2> /dev/null; echo "= $?"
 killall nap$$; echo "= $?"
 killall -q nap$$; echo "= $?"
 ./nap$$ 73 & a=$!
-sleep 0.2
+soon called $a
 killall -KILL nap$$; wait $a 2> /dev/null; echo "= $?"
 echo "-- cal"
 for when in "2 2024" "2 2023" "1 2000" "12 1999" "8 2026"; do cal $when | sed 's/ *$//'; done

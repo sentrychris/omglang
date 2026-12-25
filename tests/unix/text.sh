@@ -52,12 +52,15 @@ cat twelve | t tail -c +80
 t tail -c 2k twelve
 
 echo "-- tail -f"
+# Waits until something is so: a busy machine may need a moment for it.
+soon() { tries=0; until "$@" 2> /dev/null; do [ $tries -lt 200 ] || return 1; sleep 0.1; tries=$((tries+1)); done; }
+holds() { grep -q "$2" "$1"; }
 printf 'a\nb\n' > grows
 tail -f -n 1 -s 0.05 grows > seen &
 one=$!
-sleep 0.3
+soon holds seen b
 echo c >> grows
-sleep 0.3
+soon holds seen c
 kill $one
 wait $one 2> /dev/null
 cat seen
@@ -74,22 +77,22 @@ t tail -c 3 -n +12 twelve
 echo "-- files that come, go and are replaced"
 echo one > log
 tail -f -s 0.05 log > seen & p=$!
-sleep 0.3; mv log log.1; : > log; sleep 0.3; echo two >> log; echo three >> log.1; sleep 0.3; kill $p
+soon holds seen one; mv log log.1; : > log; sleep 0.3; echo two >> log; echo three >> log.1; soon holds seen three; kill $p
 cat seen
 echo one > log
-tail -F -s 0.05 log > seen & p=$!
-sleep 0.3; mv log log.1; : > log; sleep 0.3; echo two >> log; echo three >> log.1; sleep 0.3; kill $p
+tail -F -s 0.05 log > seen 2> said & p=$!
+soon holds seen one; mv log log.1; : > log; soon holds said following; echo two >> log; echo three >> log.1; soon holds seen two; kill $p
 cat seen
 echo one > log
-tail -f -s 0.05 log > seen & p=$!
-sleep 0.3; : > log; sleep 0.3; echo two >> log; sleep 0.3; kill $p
+tail -f -s 0.05 log > seen 2> said & p=$!
+soon holds seen one; : > log; soon holds said truncated; echo two >> log; soon holds seen two; kill $p
 cat seen
 rm log
 tail -f --retry -s 0.05 log > seen & p=$!
-sleep 0.3; echo one > log; sleep 0.3; mv log log.1; echo two > log; sleep 0.2; echo three >> log.1; sleep 0.3; kill $p
+sleep 0.3; echo one > log; soon holds seen one; mv log log.1; echo two > log; echo three >> log.1; soon holds seen three; kill $p
 cat seen
 (tail --follow=name -s 0.05 log > seen; echo "ended $?" >> seen) &
-sleep 0.3; rm log; wait
+soon holds seen two; rm log; wait
 cat seen
 t tail -f no/such
 t tail --follow=name no/such
