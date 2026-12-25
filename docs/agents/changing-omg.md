@@ -37,7 +37,7 @@ lands in all four in one change, with a test that runs on all four.
    `omg_call_builtin`; then a case in `emit_builtin` in
    `src/backends/native-c.omg`.
 4. `src/runtime/omg_rt.js`: the function and its entry in the builtin
-   table; then a case in `emit_builtin` in
+   table; then its number of arguments in `JS_BUILTINS` in
    `src/backends/native-js.omg`. If its last argument may be left
    out, add the name to `_omg_builtins_spare` too. If it cannot work in
    JavaScript, make it raise a clear RuntimeError there.
@@ -69,7 +69,8 @@ lands in all four in one change, with a test that runs on all four.
    refuses the program) and `mg_body`; `rw_body` too if the runtime's
    own source will use it.
 6. `native-c.omg`: `emit_c_for_instr` and `stack_need`.
-   `native-js.omg`: `emit_js_for_instr`.
+   `backend.omg`: `STACK_EFFECTS`. `native-js.omg`: `push_value` if it
+   leaves a value and does nothing else, else `write_instruction`.
 7. If the file format changes, bump `BC_VERSION` in all three tables.
 8. Prefer lowering a new construct to existing opcodes; it touches one
    file instead of nine.
