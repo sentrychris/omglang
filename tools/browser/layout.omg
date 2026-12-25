@@ -115,6 +115,7 @@ proc metrics(st) {
         line := floor(lh[1] + 0.5)
     }
     alloc half := floor((line - f.asc - f.desc) / 2)
+    f.families := css.get(st, "font-family")
     alloc m := [f, f.asc + half, line - f.asc - half]
     st["-m"] := m
     return m
@@ -251,18 +252,13 @@ proc pseudo_box(st, key, node, link) {
         }
     }
     alloc d := css.get(ps, "display")
-    alloc box := false
-    if d == "inline" {
-        box := new_box(K_INLINE, d, false, ps, link)
-        box.inl := true
-    } else {
-        box := new_box(K_BLOCK, d, false, ps, link)
-        if d == "inline-block" or d == "inline-flex" or d == "inline-table" or d == "inline-grid" {
-            box.inl := true
-        } else {
-            box.d := "block"
-        }
+    alloc kind := kind_of(d)
+    alloc box := new_box(kind, d, false, ps, link)
+    box.inl := d == "inline" or u.starts_with(d, "inline-")
+    if kind != K_INLINE {
         flags(box, ps)
+    } else {
+        box.pos := css.get(ps, "position")
     }
     if length(out) > 0 {
         append(box.kids, text_box(out, ps, link, false))
@@ -293,39 +289,20 @@ proc flags(box, st) {
     return true
 }
 
+alloc KINDS := {
+    inline: K_INLINE, table: K_TABLE, "inline-table": K_TABLE, "table-row-group": K_GROUP,
+    "table-header-group": K_GROUP, "table-footer-group": K_GROUP, "table-row": K_ROW,
+    "table-column-group": K_COLUMNS, "table-column": K_COLUMN, flex: K_FLEX,
+    "inline-flex": K_FLEX, grid: K_GRID, "inline-grid": K_GRID
+}
+
+# What kind of box a value of `display` makes.
+proc kind_of(d) { return has_key(KINDS, d) ? KINDS[d] : K_BLOCK }
+
 proc element_box(node, st, d, link) {
     alloc tag := node.tag
-    alloc kind := K_BLOCK
-    alloc inl := false
-    if d == "inline" {
-        kind := K_INLINE
-        inl := true
-    } elif d == "inline-block" {
-        inl := true
-    } elif d == "table" {
-        kind := K_TABLE
-    } elif d == "inline-table" {
-        kind := K_TABLE
-        inl := true
-    } elif d == "table-row-group" or d == "table-header-group" or d == "table-footer-group" {
-        kind := K_GROUP
-    } elif d == "table-row" {
-        kind := K_ROW
-    } elif d == "table-column-group" {
-        kind := K_COLUMNS
-    } elif d == "table-column" {
-        kind := K_COLUMN
-    } elif d == "flex" {
-        kind := K_FLEX
-    } elif d == "inline-flex" {
-        kind := K_FLEX
-        inl := true
-    } elif d == "grid" {
-        kind := K_GRID
-    } elif d == "inline-grid" {
-        kind := K_GRID
-        inl := true
-    }
+    alloc kind := kind_of(d)
+    alloc inl := d == "inline" or u.starts_with(d, "inline-")
     alloc replaced := has_key(REPLACED, tag)
     if tag == "img" and has_key(node, "img") == false {
         # a picture that has not come (yet): its words instead, unless
@@ -334,7 +311,8 @@ proc element_box(node, st, d, link) {
         if has_key(node.attrs, "alt") {
             alt := node.attrs["alt"]
         }
-        if css.get(st, "width")[0] == 3 or css.get(st, "height")[0] == 3 {
+        alloc open := (css.get(st, "width")[0] == 3 ? 1 : 0) + (css.get(st, "height")[0] == 3 ? 1 : 0)
+        if open == 2 or open == 1 and css.get(st, "aspect-ratio") == "auto" {
             replaced := false
             alloc ib := new_box(K_INLINE, "inline", node, st, link)
             ib.inl := true
@@ -345,8 +323,10 @@ proc element_box(node, st, d, link) {
         }
     }
     if replaced {
-        alloc rb := new_box(K_REPL, d, node, st, link)
-        rb.inl := inl
+        # a picture is no part of a table: it stands in a line then
+        alloc in_table := u.starts_with(d, "table-")
+        alloc rb := new_box(K_REPL, in_table ? "inline" : d, node, st, link)
+        rb.inl := inl or in_table
         flags(rb, st)
         return rb
     }
@@ -358,6 +338,17 @@ proc element_box(node, st, d, link) {
         box.pos := css.get(st, "position")
     }
     build_kids(box, node, link)
+    if tag == "fieldset" and kind != K_INLINE {
+        # its legend stands in the line around it
+        for k in box.kids {
+            if k.node != false and k.node != node and k.node.tag == "legend" and k.kind != K_INLINE and k.pos != "absolute" and k.pos != "fixed" and k.fl == "none" {
+                k.in_line := true
+                k.bfc := true
+                box.legend := k
+                break
+            }
+        }
+    }
     return box
 }
 
@@ -532,7 +523,8 @@ proc finish_items(box) {
         if k.kind == K_TEXT or k.kind == K_BR or k.kind == K_INLINE {
             if out_of_flow(k) == false {
                 append(run, k)
-                if real == false and is_real(k) {
+                # (nothing but spaces is no item, whatever white-space says)
+                if real == false and (k.kind == K_TEXT ? not all_ws(k.raw) : is_real(k)) {
                     real := true
                 }
                 continue
@@ -754,8 +746,57 @@ proc split_inline(box, around) {
     box.kind := K_BLOCK
     box.d := "block"
     box.inl := false
+    box.broken := true
     flags(box, box.st)
     return true
+}
+
+# What comes before the first block of such a span is on one line with what
+# comes before the span, and so is what comes after the last with what follows.
+proc join_ends(box, lines) {
+    alloc any := false
+    for k in box.kids {
+        any := any or has_key(k, "broken")
+    }
+    if not any {
+        return true
+    }
+    alloc out := []
+    alloc held := false            # the last piece of the span before this
+    for i, k in box.kids {
+        if held != false {
+            append(out, held)
+            held := false
+        }
+        if has_key(k, "broken") {
+            if lines and length(out) > 0 and out[length(out) - 1].inl and length(k.kids) > 0 and k.kids[0].kind == K_INLINE {
+                append(out, on_its_own(k.kids[0]))
+                k.kids := k.kids[1:]
+            }
+            alloc n := length(k.kids)
+            alloc then := i + 1 < length(box.kids) ? box.kids[i + 1] : false
+            if lines and then != false and n > 0 and k.kids[n - 1].kind == K_INLINE and (then.inl or has_key(then, "broken") and length(then.kids) > 0 and then.kids[0].kind == K_INLINE) {
+                held := on_its_own(k.kids[n - 1])
+                k.goes_on := true      # (for who asks where the span is)
+                k.kids := k.kids[:n - 1]
+            }
+        }
+        append(out, k)
+    }
+    box.kids := out
+    for k in out {
+        if has_key(k, "broken") {
+            dict_delete(k, "broken")
+            finish_block(k)
+        }
+    }
+    return true
+}
+
+proc on_its_own(piece) {
+    flags(piece, piece.st)
+    piece.inl := true
+    return piece
 }
 
 # `around` is the style of the block that the box is in.
@@ -766,6 +807,7 @@ proc fix(box, around) {
             fix(k, kind == K_INLINE ? around : box.st)
         }
     }
+    join_ends(box, kind == K_INLINE or kind == K_BLOCK)
     if kind == K_INLINE {
         give_tables(box, true)
         alloc blocky := false
@@ -779,7 +821,7 @@ proc fix(box, around) {
             return true
         }
         split_inline(box, around)
-        kind := K_BLOCK
+        return true                # it is finished where it stands
     }
     if kind == K_BLOCK {
         finish_block(box)
@@ -891,6 +933,16 @@ proc edges(box, cbw) {
         box.mb := lenpx(v, cbw)
     }
     box.am := am
+    box.part_of := cbw
+    return true
+}
+
+# Its edges as they were before it was asked how wide it would like to be,
+# when percentages are of nothing.
+proc edges_back(box, before) {
+    if before != false and box.part_of != before {
+        edges(box, before)
+    }
     return true
 }
 
@@ -1013,7 +1065,7 @@ proc selected_option(node) {
             return o
         }
     }
-    return opts[0]
+    return is_list(node) ? false : opts[0]
 }
 
 proc option_label(o) {
@@ -1021,6 +1073,43 @@ proc option_label(o) {
         return o.attrs["label"]
     }
     return list_join(u.words(list_join(node_text(o, []), "")), " ")
+}
+
+# In a style: how far the baseline is below the top of a line, and how high
+# the line is.
+proc line_of(st) {
+    alloc m := metrics(st)
+    return [m[1], m[1] + m[2]]
+}
+
+# Does a menu show several lines at once, and how many?
+proc is_list(node) { return has_key(node.attrs, "multiple") or u.to_int(get_attr(node, "size"), 0) > 1 }
+
+proc get_attr(node, name) { return has_key(node.attrs, name) ? node.attrs[name] : "" }
+
+proc rows_of(node) {
+    alloc said := u.to_int(get_attr(node, "size"), 0)
+    return said > 0 ? min(said, 1000) : 4
+}
+
+# How high a line of it is.
+proc row_of(f) { return ceil(f.px * 1.2) + 1 }
+
+# Which of its lines are chosen: one true or false for each.
+proc picked_options(node) {
+    alloc opts := options_of(node, [])
+    alloc by_user := has_key(node, "sel")
+    alloc out := [by_user ? i == node.sel : has_key(o.attrs, "selected") for i, o in opts]
+    if not by_user and not has_key(node.attrs, "multiple") {
+        # the last one that says so counts
+        alloc found := false
+        for i in 0..length(out) {
+            alloc at := length(out) - 1 - i
+            out[at] := out[at] and not found
+            found := found or out[at]
+        }
+    }
+    return out
 }
 
 # The words on a control: a button's label, a field's content.
@@ -1053,7 +1142,7 @@ proc control_text(node) {
         return "Reset"
     }
     if t == "file" {
-        return "Choose file"
+        return "No file chosen"
     }
     if t == "image" {
         if has_key(node.attrs, "alt") {
@@ -1089,18 +1178,13 @@ proc natural_size(box) {
     alloc f := font_of(box.st)
     alloc t := input_type(node)
     if tag == "input" or tag == "select" or tag == "textarea" {
-        if t == "checkbox" or t == "radio" {
-            return [13, 13, 0]
+        if t == "checkbox" or t == "radio" or t == "range" or t == "color" {
+            return [0, 0, 0]
         }
-        if t == "range" {
-            return [129, 16, 0]
-        }
-        if t == "color" {
-            return [44, 23, 0]
-        }
-        alloc ch := font.advance(f, 48)
+        alloc line := metrics(box.st)[1] + metrics(box.st)[2]
         if t == "textarea" {
-            return [floor(attr_num(node, "cols", 20) * ch), floor(attr_num(node, "rows", 2)) * f.line, 0]
+            # (with room for a scroll bar)
+            return [ceil(attr_num(node, "cols", 20) * font.advance(f, 48)) + 16, floor(attr_num(node, "rows", 2)) * line, 0]
         }
         if t == "select" {
             alloc widest := 0
@@ -1111,13 +1195,22 @@ proc natural_size(box) {
                     widest := ow
                 }
             }
-            return [ceil(widest) + 20, f.line, 0]
+            if is_list(node) {
+                return [ceil(widest) + 4, rows_of(node) * row_of(f), 0]
+            }
+            # (with room for the arrow)
+            return css.get(box.st, "appearance") == "none" ? [ceil(widest), line == f.line ? f.asc + f.desc : line, 0] : [ceil(widest) + 20, f.asc + f.desc + 2, 0]
         }
-        if t == "submit" or t == "reset" or t == "button" or t == "file" or t == "image" {
+        if t == "file" {
+            return [253, 21, 0]
+        }
+        if t == "submit" or t == "reset" or t == "button" or t == "image" {
             alloc lcps := utf8.cps(control_text(node))
             return [ceil(font.measure(f, lcps, 0, length(lcps))), f.line, 0]
         }
-        return [floor(attr_num(node, "size", 20) * ch), f.line, 0]
+        # so many letters of middling width and a wide one, as in Chromium
+        alloc each := f.px * 0.5794
+        return [ceil(max(each, floor(each + 0.5)) * (attr_num(node, "size", 20) - 1)) + floor(f.px * 1.85 + 0.5), max(f.line, line), 0]
     }
     if tag == "svg" {
         return pictures.natural_inline(node)
@@ -1128,10 +1221,17 @@ proc natural_size(box) {
         }
         return [0, 0, 0]
     }
-    if tag == "meter" or tag == "progress" {
-        return [160, 16, 0]
+    if tag == "canvas" {
+        alloc cw := attr_num(node, "width", 300)
+        alloc ch := attr_num(node, "height", 150)
+        return [cw, ch, cw * 1.0 / ch]
     }
-    return [300, 150, 2.0]
+    return [300, 150, 0]
+}
+
+proc between(v, least, most) {
+    v := most != false and v > most ? most : v
+    return least != false and v < least ? least : v
 }
 
 proc size_replaced(box, cbw, cbh, mode, fw, fh) {
@@ -1139,15 +1239,14 @@ proc size_replaced(box, cbw, cbh, mode, fw, fh) {
     alloc hpb := box.bl + box.br + box.pl + box.pr
     alloc vpb := box.bt + box.bb + box.pt + box.pb
     alloc nat := natural_size(box)
-    alloc ratio := nat[2]
-    alloc ar := css.get(st, "aspect-ratio")
-    if ar != "auto" and ratio == 0 {
-        ratio := ar
-    }
+    alloc shape := shape_of(box)
+    alloc sized_so := shape > 0
     alloc sw := spec(st, "width", cbw, hpb)
     alloc sh := spec(st, "height", cbh, vpb)
     if mode == 2 {
         sw := fw
+    } elif sw == false and css.get(st, "width")[0] == 16 and css.get(st, "width")[1] == "stretch" {
+        sw := max(hpb, cbw - box.ml - box.mr)
     }
     if fh != false {
         sh := fh
@@ -1157,48 +1256,50 @@ proc size_replaced(box, cbw, cbh, mode, fw, fh) {
     if nat[0] <= 0 and nat[1] <= 0 and nat[2] > 0 {
         # a drawing that says nothing but its shape takes the room there is
         w := max(hpb, (has_key(box, "room") ? box.room : cbw) - box.ml - box.mr)
-        h := (w - hpb) / ratio + vpb
+        h := down(box, shape, w)
+    } elif sized_so and shape != nat[2] {
+        h := down(box, shape, w)
     }
     if sw != false and sh != false {
         w := sw
         h := sh
     } elif sw != false {
         w := sw
-        if ratio > 0 {
-            h := (w - hpb) / ratio + vpb
+        if sized_so {
+            h := down(box, shape, w)
         }
     } elif sh != false {
         h := sh
-        if ratio > 0 {
-            w := (h - vpb) * ratio + hpb
+        if sized_so {
+            w := across(box, shape, h)
         }
     }
     alloc mxw := spec(st, "max-width", cbw, hpb)
     if mxw != false and w > mxw {
         w := mxw
-        if sh == false and ratio > 0 {
-            h := (w - hpb) / ratio + vpb
+        if sh == false and sized_so {
+            h := down(box, shape, w)
         }
     }
     alloc mnw := spec(st, "min-width", cbw, hpb)
     if mnw != false and w < mnw {
         w := mnw
-        if sh == false and ratio > 0 {
-            h := (w - hpb) / ratio + vpb
+        if sh == false and sized_so {
+            h := down(box, shape, w)
         }
     }
     alloc mxh := spec(st, "max-height", cbh, vpb)
     if mxh != false and h > mxh {
         h := mxh
-        if sw == false and ratio > 0 {
-            w := (h - vpb) * ratio + hpb
+        if sw == false and sized_so {
+            w := between(across(box, shape, h), mnw, mxw)
         }
     }
     alloc mnh := spec(st, "min-height", cbh, vpb)
     if mnh != false and h < mnh {
         h := mnh
-        if sw == false and ratio > 0 {
-            w := (h - vpb) * ratio + hpb
+        if sw == false and sized_so {
+            w := between(across(box, shape, h), mnw, mxw)
         }
     }
     if mode == 0 {
@@ -1207,11 +1308,11 @@ proc size_replaced(box, cbw, cbh, mode, fw, fh) {
         if free > 0 {
             alloc am := box.am
             if (am & 3) == 3 {
-                box.ml := box.ml + floor(free / 2)
+                box.ml := box.ml + free / 2.0
             } elif (am & 1) != 0 {
                 box.ml := box.ml + free
             } elif has_key(box, "pc") {
-                box.ml := box.ml + floor(free / 2)
+                box.ml := box.ml + free / 2.0
             }
         }
     }
@@ -1224,7 +1325,7 @@ proc size_replaced(box, cbw, cbh, mode, fw, fh) {
         alloc f := font_of(st)
         alloc t := input_type(box.node)
         if t == "checkbox" or t == "radio" {
-            box.base := h - 2
+            box.base := h
         } else {
             box.base := box.bt + box.pt + floor((h - vpb - f.asc - f.desc) / 2) + f.asc
         }
@@ -1247,6 +1348,7 @@ proc intrinsic(box) {
     if has_key(box, "imax") {
         return true
     }
+    alloc before := has_key(box, "part_of") ? box.part_of : false
     alloc st := box.st
     alloc kind := box.kind
     alloc pbw := hpadding(st)
@@ -1281,18 +1383,16 @@ proc intrinsic(box) {
             if border_box {
                 w := max(0, w - pbw)
             }
-        } elif hv[0] == 0 and nat[2] > 0 {
-            w := hv[1] * nat[2]
+        } elif shape_of(box) > 0 {
+            edges(box, 0)
+            alloc tall := known_height(box)
+            w := (tall != false ? across(box, shape_of(box), tall) : in_shape(box, shape_of(box), w + pbw, room_of(box), box.bt + box.bb + box.pt + box.pb)) - pbw
         }
         mn := w
         mx := w
         if wv[0] in OF_ROOM or css.get(st, "max-width")[0] in OF_ROOM {
             mn := 0
         }
-    } elif wv[0] != 0 and shape_of(box) != 0 and css.get(st, "height")[0] == 0 {
-        edges(box, 0)
-        mn := across(box, shape_of(box), height_of(box, false, box.bt + box.bb + box.pt + box.pb)) - pbw
-        mx := mn
     } elif wv[0] == 0 and box.d != "table-cell" {
         mn := wv[1]
         if border_box {
@@ -1300,16 +1400,24 @@ proc intrinsic(box) {
         }
         mx := mn
     } else {
-        contents(box)
-        mn := wv[0] == 16 and wv[1] == "max-content" ? box.cmax : box.cmin
-        mx := wv[0] == 16 and wv[1] == "min-content" ? box.cmin : box.cmax
+        alloc shape := shape_of(box)
+        if shape != 0 {
+            edges(box, 0)
+        }
+        alloc wide := wishes(box, room_of(box), pbw)
+        if shape != 0 and known_height(box) != false {
+            alloc w := least_by_height(box, shape, wide[0] + pbw, pbw, room_of(box), box.bt + box.bb + box.pt + box.pb) - pbw
+            wide := [w, w]
+        }
+        mn := wv[0] == 16 and wv[1] == "max-content" ? wide[1] : wide[0]
+        mx := wv[0] == 16 and wv[1] == "min-content" ? wide[0] : wide[1]
     }
     alloc hi := css.get(st, "max-width")
     if hi[0] == 0 or hi[0] == 16 and hi[1] != "stretch" and kind != K_REPL {
         alloc hiv := hi[1]
         if hi[0] == 16 {
-            contents(box)
-            hiv := hi[1] == "min-content" ? box.cmin : box.cmax
+            edges(box, 0)
+            hiv := wishes(box, room_of(box), pbw)[hi[1] == "min-content" ? 0 : 1]
         } elif border_box {
             hiv := max(0, hiv - pbw)
         }
@@ -1320,8 +1428,8 @@ proc intrinsic(box) {
     if lo[0] == 0 or lo[0] == 16 and lo[1] != "stretch" and kind != K_REPL {
         alloc lov := lo[1]
         if lo[0] == 16 {
-            contents(box)
-            lov := lo[1] == "max-content" ? box.cmax : box.cmin
+            edges(box, 0)
+            lov := wishes(box, room_of(box), pbw)[lo[1] == "max-content" ? 1 : 0]
         } elif border_box {
             lov := max(0, lov - pbw)
         }
@@ -1336,7 +1444,7 @@ proc intrinsic(box) {
     box.imin := sums.held(mn + pbw)
     box.imax := sums.held(mx + pbw)
     box.ipb := pbw
-    return true
+    return edges_back(box, before)
 }
 
 # The same of what is inside of a box, whatever its own width: cmin and
@@ -1345,10 +1453,12 @@ proc contents(box) {
     if has_key(box, "cmax") {
         return true
     }
+    alloc before := has_key(box, "part_of") ? box.part_of : false
     alloc st := box.st
     alloc kind := box.kind
     alloc mn := 0
     alloc mx := 0
+    alloc deep := room_inside(box)
     if kind == K_FLEX {
         alloc dir := css.get(st, "flex-direction")
         alloc row := dir == "row" or dir == "row-reverse"
@@ -1359,12 +1469,20 @@ proc contents(box) {
             if k.pos == "absolute" or k.pos == "fixed" {
                 continue
             }
+            k.cbh := deep
+            if row and not wrap and deep != false and flex.own_align(k, css.get(st, "align-items")) == "stretch" and css.get(k.st, "height")[0] == 3 {
+                # it will be as high as the box
+                edges(k, 0)
+                k.tall := (k.am & 12) != 0 ? false : max(0, deep - k.mt - k.mb)
+            }
             intrinsic(k)
             alloc m := hmargins(k.st)
             alloc kmin := k.imin
             alloc kmax := k.imax
             alloc basis := css.get(k.st, "flex-basis")
-            if row and basis[0] == 0 {
+            if row and wrap and basis[0] == 0 and css.get(k.st, "flex-shrink") == 0 {
+                kmax := max(kmax, css.get(k.st, "box-sizing") == "border-box" ? max(basis[1], hpadding(k.st)) : basis[1] + hpadding(k.st))
+            } elif row and basis[0] == 0 and not wrap {
                 # what cannot grow does not become wider than it starts out,
                 # what cannot shrink not narrower
                 alloc start := css.get(k.st, "box-sizing") == "border-box" ? max(basis[1], hpadding(k.st)) : basis[1] + hpadding(k.st)
@@ -1374,14 +1492,14 @@ proc contents(box) {
                         least := k.imin
                         if k.kind != K_REPL and k.kind != K_TABLE {
                             contents(k)
-                            least := min(k.imin, k.cmin + hpadding(k.st))
+                            least := shape_of(k) != 0 ? k.imin : min(k.imin, k.cmin + hpadding(k.st))
                         }
                     }
                     kmin := min(kmin, max(start, least))
                     kmax := min(kmax, max(start, least))
                 }
                 if css.get(k.st, "flex-shrink") == 0 {
-                    kmin := wrap ? kmin : max(kmin, start)
+                    kmin := max(kmin, start)
                     kmax := max(kmax, start)
                 }
             }
@@ -1406,20 +1524,22 @@ proc contents(box) {
                 mn := mn + gap * (count - 1)
             }
         }
-        if wrap and not row and css.get(st, "height")[0] == 0 {
-            edges(box, 0)
+        if wrap and not row {
             alloc vpb := box.bt + box.bb + box.pt + box.pb
-            mx := flex.several_columns(box, max(0, height_of(box, false, vpb) - vpb))
+            alloc most := deep != false ? deep + vpb : spec(st, "max-height", room_of(box), vpb)
+            if most != false {
+                mx := flex.several_columns(box, max(0, most - vpb))
+            }
         }
     } elif kind == K_GRID {
-        alloc both := grid.widths(box)
+        alloc both := grid.widths(box, deep)
         mn := both[0]
         mx := both[1]
     } elif kind == K_TABLE {
         mn := tables.plan_of(box).least
         mx := tables.plan_of(box).liked
     } elif box.ifc {
-        alloc r := inline_widths(box)
+        alloc r := inline_widths(box, deep)
         mn := r[0]
         mx := r[1]
     } else {
@@ -1429,6 +1549,7 @@ proc contents(box) {
             if k3.pos == "absolute" or k3.pos == "fixed" {
                 continue
             }
+            k3.cbh := deep
             intrinsic(k3)
             alloc m3 := hmargins(k3.st)
             if k3.node == false and k3.ifc {
@@ -1462,12 +1583,12 @@ proc contents(box) {
     }
     box.cmin := mn
     box.cmax := mx
-    return true
+    return edges_back(box, before)
 }
 
 # How wide a style says a box is, out to the border, as spec() says, and
 # by its content too ("fit-content"). `room` is the width there is for it.
-proc sized(box, name, base, hpb, room) {
+proc sized(box, name, base, hpb, room, cbh) {
     alloc v := css.get(box.st, name)
     if v[0] != 16 or box.kind == K_REPL {
         return spec(box.st, name, base, hpb)
@@ -1481,9 +1602,9 @@ proc sized(box, name, base, hpb, room) {
         least := tables.plan_of(box).least
         most := v[1] == "max-content" ? tables.plan_of(box).liked : tables.plan_of(box).most
     } else {
-        contents(box)
-        least := box.cmin
-        most := box.cmax
+        alloc wide := wishes(box, cbh, hpb)
+        least := wide[0]
+        most := wide[1]
     }
     if length(v) > 2 {
         room := css.resolve(v[2], base)
@@ -1605,20 +1726,31 @@ proc joined(a, b) { return [max(a[0], b[0]), min(a[1], b[1])] }
 
 # The width w, or that of the room when it is false, between what
 # max-width and min-width of a box allow.
-proc wide_as(box, w, cbw, hpb) {
+proc wide_as(box, w, cbw, hpb, cbh) {
     alloc room := cbw - box.ml - box.mr
     w := w == false ? room : w
-    alloc most := sized(box, "max-width", cbw, hpb, room)
+    alloc most := sized(box, "max-width", cbw, hpb, room, cbh)
     if most != false and w > most {
         w := most
     }
-    alloc least := sized(box, "min-width", cbw, hpb, room)
+    alloc least := sized(box, "min-width", cbw, hpb, room, cbh)
     return least != false and w < least ? least : w
 }
 
 # Has an inline element anything at its left (or right) side that takes room
 # or could?
 proc has_edge(st, side) { return css.get(st, f"border-{side}-width") != 0 or css.get(st, "padding-" + side)[1] != 0 or css.get(st, "margin-" + side)[1] != 0 }
+
+# The right edges of what ends right behind item j: they stay with it.
+proc closing(items, j) {
+    alloc w := 0
+    loop j + 1 < length(items) and items[j + 1][0] == I_CLOSE {
+        j += 1
+        alloc b := items[j][1]
+        w += b.pr + b.br + b.mr
+    }
+    return w
+}
 
 # Is there anything on the lines of a box, or would they all be empty?
 proc has_lines(box) {
@@ -1632,19 +1764,34 @@ proc has_lines(box) {
 }
 
 # Does `side` ("left", "right", "both") name a side with floats?
+# The sides of the floats between the words of a box.
+proc floats_of(box, seen) {
+    for k in box.kids {
+        if k.pos == "absolute" or k.pos == "fixed" {
+            continue
+        }
+        if k.fl != "none" {
+            append(seen, k.fl)
+        } elif k.kind == K_INLINE {
+            floats_of(k, seen)
+        }
+    }
+    return true
+}
+
 proc has_floats(fc, side) { return fc.any and (side != "right" and length(fc.l) > 0 or side != "left" and length(fc.r) > 0) }
 
 # The margins that touch the top of a box in a room cbw x cbh, its own and
 # those of what is first in it: [largest, least, thin]. A box is thin when
 # there is nothing in it to keep them apart from those at its bottom, which
-# are counted in then. The room so far ends at `y` with the margins `so_far`,
+# are counted in then; the last is the sides of the floats in it. The room so far ends at `y` with the margins `so_far`,
 # in the coordinates of the floats `fc`. `clears` is noted of a box that
 # goes below floats, whose margins stay with it.
 proc above(box, cbw, cbh, fc, y, so_far) {
     alloc st := box.st
     alloc m := one_margin(lenpx(css.get(st, "margin-top"), cbw))
     if box.kind != K_BLOCK or box.bfc or css.get(st, "border-top-width") != 0 or lenpx(css.get(st, "padding-top"), cbw) != 0 {
-        return [m[0], m[1], false]
+        return [m[0], m[1], false, EMPTY]
     }
     if has_key(box, "above") and box.above[0] == cbw and box.above[1] == cbh {
         return box.above[2]
@@ -1652,13 +1799,14 @@ proc above(box, cbw, cbh, fc, y, so_far) {
     alloc keep := true
     alloc open := true             # nothing yet between the top and the bottom
     alloc tall := spec(st, "height", cbh, 0)
+    alloc seen := []
     if box.ifc {
         open := not has_lines(box)
+        floats_of(box, seen)
     } else {
         edges(box, cbw)
         alloc hpb := box.bl + box.br + box.pl + box.pr
-        alloc width := max(0, wide_as(box, sized(box, "width", cbw, hpb, cbw - box.ml - box.mr), cbw, hpb) - hpb)
-        alloc seen := []
+        alloc width := max(0, wide_as(box, sized(box, "width", cbw, hpb, cbw - box.ml - box.mr, false), cbw, hpb, false) - hpb)
         for k in box.kids {
             if k.pos == "absolute" or k.pos == "fixed" {
                 continue
@@ -1686,6 +1834,9 @@ proc above(box, cbw, cbh, fc, y, so_far) {
                 open := false
                 break
             }
+            for side in its[3] {
+                append(seen, side)
+            }
         }
     }
     if open and shape_of(box) == 0 and (tall == false or tall == 0) and css.get(st, "border-bottom-width") == 0 and lenpx(css.get(st, "padding-bottom"), cbw) == 0 {
@@ -1697,7 +1848,7 @@ proc above(box, cbw, cbh, fc, y, so_far) {
     if open {
         m := joined(m, one_margin(lenpx(css.get(st, "margin-bottom"), cbw)))
     }
-    alloc out := [m[0], m[1], open]
+    alloc out := [m[0], m[1], open, seen]
     if keep {
         box.above := [cbw, cbh, out]
     } else {
@@ -1726,7 +1877,17 @@ proc moved_by(st, cbw, cbh) {
 # nothing is said. The shape is that of the box which width and height name.
 proc shape_of(box) {
     alloc v := css.get(box.st, "aspect-ratio")
-    return v == "auto" or box.kind == K_REPL or box.kind == K_TABLE or box.d == "table-cell" ? 0 : v
+    if box.kind == K_REPL {
+        alloc own := type_of(v) == 3 ? 0 : natural_size(box)[2]
+        return own > 0 ? own : v == "auto" ? 0 : type_of(v) == 5 ? v[0] : v
+    }
+    return v == "auto" or box.kind == K_TABLE or box.d == "table-cell" ? 0 : type_of(v) == 5 ? v[0] : v
+}
+
+# Is it the shape of the box with its borders? Not what "auto 16 / 9" says,
+# nor the shape that something has by itself.
+proc shape_with_borders(box) {
+    return css.get(box.st, "box-sizing") == "border-box" and type_of(css.get(box.st, "aspect-ratio")) == 3
 }
 
 # How wide a box of that shape is with this height (both with their borders),
@@ -1734,13 +1895,13 @@ proc shape_of(box) {
 proc across(box, shape, h) {
     alloc hpb := box.bl + box.br + box.pl + box.pr
     alloc vpb := box.bt + box.bb + box.pt + box.pb
-    return sums.held(css.get(box.st, "box-sizing") == "border-box" ? max(hpb, h * shape) : max(0, h - vpb) * shape + hpb)
+    return sums.held(shape_with_borders(box) ? max(hpb, h * shape) : max(0, h - vpb) * shape + hpb)
 }
 
 proc down(box, shape, w) {
     alloc hpb := box.bl + box.br + box.pl + box.pr
     alloc vpb := box.bt + box.bb + box.pt + box.pb
-    return sums.held(css.get(box.st, "box-sizing") == "border-box" ? max(vpb, w / shape) : max(0, w - hpb) / shape + vpb)
+    return sums.held(shape_with_borders(box) ? max(vpb, w / shape) : max(0, w - hpb) / shape + vpb)
 }
 
 # The height that the style of a box gives it, if it does not need the content.
@@ -1755,6 +1916,34 @@ proc height_of(box, cbh, vpb) {
     return least != false and h < least ? least : h
 }
 
+# While it is asked how wide something would like to be: how high the room is
+# that it is in, how high it will be itself, and the room in it, with false
+# for what is not known.
+proc room_of(box) { return has_key(box, "cbh") ? box.cbh : false }
+
+proc known_height(box) {
+    alloc vpb := box.bt + box.bb + box.pt + box.pb
+    if not has_key(box, "tall") or box.tall == false {
+        return height_of(box, room_of(box), vpb)
+    }
+    alloc most := spec(box.st, "max-height", room_of(box), vpb)
+    alloc h := most != false and box.tall > most ? most : box.tall
+    alloc least := spec(box.st, "min-height", room_of(box), vpb)
+    return max(vpb, least != false and h < least ? least : h)
+}
+
+proc room_inside(box) {
+    if box.node == false and box.kind == K_BLOCK and box.d != "table-cell" {
+        return room_of(box)
+    }
+    if css.get(box.st, "height")[0] == 3 and (not has_key(box, "tall") or box.tall == false) {
+        return false
+    }
+    edges(box, 0)
+    alloc h := known_height(box)
+    return h == false ? false : max(0, h - box.bt - box.bb - box.pt - box.pb)
+}
+
 # A width that comes from nothing but the room or the content keeps to what
 # max-height and min-height leave a box of that shape.
 proc in_shape(box, shape, w, cbh, vpb) {
@@ -1762,21 +1951,77 @@ proc in_shape(box, shape, w, cbh, vpb) {
     if most != false {
         w := min(w, across(box, shape, most))
     }
+    # (nothing is less high than its padding and borders)
     alloc least := spec(box.st, "min-height", cbh, vpb)
-    return least == false ? w : max(w, across(box, shape, least))
+    return max(w, across(box, shape, least == false ? vpb : max(least, vpb)))
+}
+
+# How wide a box would be by itself: [least, most], without its borders. One
+# with a shape goes by its height, if that is known, and then is no narrower
+# than what is in it, unless it cuts that off.
+proc wishes(box, cbh, hpb) {
+    if cbh != false {
+        box.cbh := cbh
+    }
+    contents(box)
+    alloc shape := shape_of(box)
+    if shape == 0 {
+        return [box.cmin, box.cmax]
+    }
+    alloc vpb := box.bt + box.bb + box.pt + box.pb
+    box.cbh := cbh
+    alloc tall := known_height(box)
+    if tall != false {
+        alloc w := across(box, shape, tall) - box.bl - box.br - box.pl - box.pr
+        return [w, w]
+    }
+    return [in_shape(box, shape, box.cmin + hpb, cbh, vpb) - hpb, in_shape(box, shape, box.cmax + hpb, cbh, vpb) - hpb]
+}
+
+# How wide a box whose width comes from its height has to be at least: what
+# is in it has room, unless it is cut off, or the style says something else.
+proc least_by_height(box, shape, w, hpb, cbh, vpb) {
+    alloc st := box.st
+    alloc over := css.get(st, "overflow-x")
+    if css.get(st, "min-width")[0] != 3 or over != "visible" and over != "clip" {
+        return w
+    }
+    contents(box)
+    alloc most := spec(st, "max-height", cbh, vpb)
+    return max(w, most == false ? box.cmin + hpb : min(box.cmin + hpb, across(box, shape, most)))
 }
 
 # How high a box of this width is by what is in it, whatever its style says
 # of its height. Asked again it answers from memory: boxes inside boxes
 # would otherwise be laid out twice as often with every step inwards.
-proc measured(box, cbw, cbh, w) {
+proc measured(box, cbw, cbh, w, vague) {
     if has_key(box, "told") and box.told[0] == w {
         return box.told[1]
     }
-    box.vague := false
+    box.vague := vague
+    # (a flex box or a grid as if it said nothing of its height: else what is
+    # in it would be stretched to that)
+    box.asked := (box.kind == K_FLEX or box.kind == K_GRID) and css.get(box.st, "height")[0] != 3
     lay(box, cbw, cbh, 2, w, false, 0, 0, false)
+    if box.asked {
+        box.asked := false
+        dict_delete(box, "memo")
+    }
     box.told := [w, box.ch]
     return box.ch
+}
+
+# Forget how wide a box would like to be, for its height is known now.
+proc forget_widths(box) {
+    for name in ["imin", "imax", "cmin", "cmax"] {
+        if has_key(box, name) {
+            dict_delete(box, name)
+        }
+    }
+    for k in box.kids {
+        forget_widths(k)
+    }
+    return true
 }
 
 # Does anything in a box go by the height of it? Then it has to be laid out
@@ -1805,6 +2050,21 @@ proc passes_height(box) {
         }
     }
     return false
+}
+
+# The legend of a <fieldset> stands in the line above what is in it, which
+# becomes as thick as that. Returns by how much.
+proc lay_legend(box, cw) {
+    alloc k := box.legend
+    lay(k, cw, false, 1, false, false, 0, 0, false)
+    alloc high := k.mt + k.h + k.mb
+    alloc more := max(0, high - box.bt)
+    alloc way := u.lower(get_attr(k.node, "align"))
+    alloc free := cw - k.w - k.ml - k.mr
+    k.x := box.bl + box.pl + k.ml + ((k.am & 3) == 3 ? max(0, free) / 2.0 : (k.am & 1) != 0 or way == "right" ? free : way == "center" ? free / 2.0 : 0)
+    k.y := max(0, box.bt - high) / 2.0 + k.mt
+    box.bt += more
+    return more
 }
 
 proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
@@ -1842,22 +2102,22 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
     alloc hpb := box.bl + box.br + box.pl + box.pr
     alloc vpb := box.bt + box.bb + box.pt + box.pb
     alloc shape := shape_of(box)
+    alloc is_button := box.node != false and box.node.tag == "button" and kind != K_INLINE
     alloc w := 0
     if mode == 2 {
         w := fw
     } else {
-        alloc sw := sized(box, "width", cbw, hpb, cbw - box.ml - box.mr)
+        alloc sw := sized(box, "width", cbw, hpb, cbw - box.ml - box.mr, cbh)
         alloc avail := cbw - box.ml - box.mr
-        if sw == false {
-            alloc tall := shape == 0 ? false : fh != false ? fh : height_of(box, cbh, vpb)
-            if tall != false {
-                w := across(box, shape, tall)
-            } elif mode == 0 and box.side == false {
+        alloc tall := shape == 0 ? false : fh != false ? fh : height_of(box, cbh, vpb)
+        if tall != false and (sw == false or css.get(st, "width")[0] == 16) {
+            w := least_by_height(box, shape, sw == false ? across(box, shape, tall) : sw, hpb, cbh, vpb)
+        } elif sw == false {
+            if mode == 0 and box.side == false and not is_button {
                 w := avail
             } else {
-                # percentages of padding count only now
-                intrinsic(box)
-                w := max(min(box.imax - box.ipb + hpb, avail), box.imin - box.ipb + hpb)
+                alloc by := wishes(box, cbh, hpb)
+                w := max(min(by[1] + hpb, avail), by[0] + hpb)
             }
             if shape != 0 {
                 w := in_shape(box, shape, w, cbh, vpb)
@@ -1865,7 +2125,7 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
         } else {
             w := sw
         }
-        w := wide_as(box, w, cbw, hpb)
+        w := wide_as(box, w, cbw, hpb, cbh)
         if mode == 0 {
             alloc free := cbw - w - box.ml - box.mr
             shared(box, free, 0)
@@ -1874,11 +2134,11 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
                 box.ml += free * align.part(box.side, false, free)
             } elif free > 0 {
                 if (am & 3) == 3 {
-                    box.ml := box.ml + floor(free / 2)
+                    box.ml := box.ml + free / 2.0
                 } elif (am & 1) != 0 {
                     box.ml := box.ml + free
                 } elif (am & 2) == 0 and has_key(box, "pc") {
-                    box.ml := box.ml + floor(free / 2)
+                    box.ml := box.ml + free / 2.0
                 }
             }
         }
@@ -1887,6 +2147,9 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
         w := hpb
     }
     box.w := w
+    if has_key(box, "legend") {
+        vpb += lay_legend(box, max(0, w - hpb))
+    }
     alloc sh := fh
     alloc cell := box.d == "table-cell" and kind == K_BLOCK
     if sh == false and not cell {
@@ -1903,7 +2166,7 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
         mnh := cbh
     }
     alloc inner := false
-    if sh != false {
+    if sh != false and not (shaped and box.vague) {
         alloc ih := sh
         if mxh != false and ih > mxh {
             ih := mxh
@@ -1911,9 +2174,9 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
         if mnh != false and ih < mnh {
             ih := mnh
         }
-        inner := box.vague and fh != false ? false : max(0, ih - vpb)
+        inner := box.vague and fh != false or has_key(box, "asked") and box.asked ? false : max(0, ih - vpb)
     }
-    if inner == false and box.node == false and box.ifc or box.kind == K_BLOCK and css.get(st, "display") == "inline" {
+    if inner == false and box.node == false and box.ifc or kind == K_BLOCK and not cell and css.get(st, "display") == "inline" {
         # lines without an element of their own, and blocks in the middle of
         # words: a percentage is of the block around them
         inner := cbh
@@ -1921,6 +2184,10 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
     alloc ch := 0
     if kind == K_FLEX {
         ch := lay_flex(box, inner, mnh == false ? false : max(0, mnh - vpb), mxh == false ? false : max(0, mxh - vpb))
+        if shaped and inner != false and ch > inner and css.get(st, "overflow-y") == "visible" and css.get(st, "min-height")[0] == 3 {
+            # what is in it makes it higher than its shape
+            ch := lay_flex(box, ch, false, false)
+        }
     } elif kind == K_GRID {
         ch := lay_grid(box, inner, mnh == false ? false : max(0, mnh - vpb), mxh == false ? false : max(0, mxh - vpb))
     } else {
@@ -1931,9 +2198,12 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
     # something that would scroll in another browser grows instead:
     # nothing here scrolls inside the page, and this way all of it shows
     alloc grows := fh == false and css.get(st, "overflow-y") != "visible" and css.get(st, "overflow-y") != "hidden"
-    if shaped and css.get(st, "overflow-y") == "visible" and css.get(st, "min-height")[0] == 3 {
+    if shaped and css.get(st, "overflow-y") == "visible" and css.get(st, "min-height")[0] == 3 and css.get(st, "height")[0] == 3 {
         # what is in it may make it higher than its shape
         h := max(h, sh)
+        box.ch := h
+    } elif shaped {
+        h := grows ? max(h, sh) : sh
         box.ch := h
     } elif sh != false and (grows == false or h < sh) {
         h := sh
@@ -1948,6 +2218,11 @@ proc lay(box, cbw, cbh, mode, fw, fh, ox, oy, fc) {
     if cell {
         # tables.omg moves what is in it
         box.dy := 0
+    } elif is_button and h > box.ch and (kind == K_BLOCK or css.get(st, "height")[0] != 3) and not has_key(st, "align-content") {
+        # what is on a button stands in the middle
+        if kind == K_BLOCK {
+            shift_content(box, (h - box.ch) / 2.0)
+        }
     } elif box.kind == K_BLOCK and has_key(st, "align-content") and h > box.ch {
         # what is in it stands lower
         shift_content(box, (h - box.ch) * align.part(align.alone(css.get(st, "align-content")), false, 1))
@@ -2002,7 +2277,7 @@ proc beside_floats(kid, cw, inner, ox, oy, y, fc) {
     alloc mr := kid.mr
     alloc am := kid.am
     alloc hpb := kid.bl + kid.br + kid.pl + kid.pr
-    alloc told := kid.kind == K_REPL or kid.kind == K_TABLE or sized(kid, "width", cw, hpb, cw) != false
+    alloc told := kid.kind == K_REPL or kid.kind == K_TABLE or sized(kid, "width", cw, hpb, cw, false) != false
     if told {
         lay(kid, cw, inner, 0, false, false, 0, 0, fc)
     }
@@ -2017,7 +2292,7 @@ proc beside_floats(kid, cw, inner, ox, oy, y, fc) {
             if not told {
                 kid.ml := 0
                 kid.mr := 0
-                alloc w := max(hpb, wide_as(kid, max(0, room), cw, hpb))
+                alloc w := max(hpb, wide_as(kid, max(0, room), cw, hpb, false))
                 lay(kid, cw, inner, 2, w, false, 0, 0, fc)
             }
             if not free and kid.w > room + 0.01 {
@@ -2030,7 +2305,7 @@ proc beside_floats(kid, cw, inner, ox, oy, y, fc) {
                 kid.mr := mr
                 kid.am := am
                 shared(kid, spare, 0)
-                kid.x := left + ((am & 3) == 3 ? floor(spare / 2) : (am & 1) != 0 ? spare : (am & 2) == 0 and has_key(kid, "pc") ? floor(spare / 2) : 0)
+                kid.x := left + ((am & 3) == 3 ? spare / 2.0 : (am & 1) != 0 ? spare : (am & 2) == 0 and has_key(kid, "pc") ? spare / 2.0 : 0)
                 return y
             }
             h := kid.h
@@ -2083,6 +2358,9 @@ proc lay_blocks(box, cw, inner, cx, cy, ox, oy, fc) {
             kid.y := p[1] - oy + cy + kid.mt
             continue
         }
+        if has_key(kid, "in_line") {
+            continue
+        }
         alloc clr := css.get(kid.st, "clear")
         alloc its := above(kid, cw, inner, fc, oy + y, pending)
         alloc now := gone ? pending : joined(pending, its)
@@ -2118,10 +2396,16 @@ proc lay_blocks(box, cw, inner, cx, cy, ox, oy, fc) {
         }
     }
     alloc st := box.st
-    if box.bfc == false and box.bb == 0 and box.pb == 0 and box.kind == K_BLOCK and inner == false and box.root == false and not sealed {
-        # they go on below this box
-        box.below := joined(one_margin(box.mb), pending)
-        return max(0, y)
+    if box.bfc == false and box.bb == 0 and box.pb == 0 and box.kind == K_BLOCK and box.root == false and not sealed {
+        if inner == false {
+            # they go on below this box
+            box.below := joined(one_margin(box.mb), pending)
+            return max(0, y)
+        }
+        if css.get(st, "height")[0] == 3 and shape_of(box) != 0 {
+            # they get lost in what the shape is higher
+            return max(0, y)
+        }
     }
     return max(0, y + pending[0] + pending[1])
 }
@@ -2160,24 +2444,33 @@ proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
     alloc room := (l == false and r == false ? max(0, cbw - (sx - px0)) : cbw - (l == false ? 0 : l) - (r == false ? 0 : r)) - box.ml - box.mr
     alloc fw := false
     if replaced == false {
-        fw := sized(box, "width", cbw, hpb, room)
+        fw := sized(box, "width", cbw, hpb, room, cbh)
         aside := l != false and r != false ? self_of(st, "justify-self") : false
         alloc tall := shape == 0 ? false : fh != false ? fh : height_of(box, cbh, vpb)
+        if shape != 0 and fw != false and tall != false and css.get(st, "width")[0] == 16 {
+            fw := least_by_height(box, shape, fw, hpb, cbh, vpb)
+        }
         if shape != 0 and (fw != false or l != false and r != false) {
             # its height comes from its width, not from the room
             fh := false
         } elif tall != false {
-            fw := across(box, shape, tall)
+            fw := least_by_height(box, shape, across(box, shape, tall), hpb, cbh, vpb)
+            fh := false
         }
         if fw == false and l != false and r != false and box.kind != K_TABLE and aside == false {
             fw := max(hpb, room)
         } elif fw == false {
+            box.cbh := cbh
+            box.tall := fh
             intrinsic(box)
             alloc more := box.kind == K_TABLE ? box.pl + box.pr - fixed_len(st, "padding-left") - fixed_len(st, "padding-right") : hpb - box.ipb
             fw := max(min(box.imax + more, room), box.imin + more)
         }
-        alloc most := sized(box, "max-width", cbw, hpb, room)
-        alloc least := sized(box, "min-width", cbw, hpb, room)
+        if shape != 0 and css.get(st, "width")[0] == 3 and tall == false {
+            fw := in_shape(box, shape, fw, cbh, vpb)
+        }
+        alloc most := sized(box, "max-width", cbw, hpb, room, cbh)
+        alloc least := sized(box, "min-width", cbw, hpb, room, cbh)
         fw := most != false and fw > most ? most : fw
         fw := least != false and fw < least ? least : fw
     }
@@ -2195,7 +2488,7 @@ proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
         if r != false {
             alloc free := cbw - l - r - box.w - box.ml - box.mr
             if (am & 3) == 3 {
-                x := x + floor(max(0, free) / 2)
+                x := x + max(0, free) / 2.0
             } elif (am & 1) != 0 {
                 x := x + free
             } elif aside != false and (am & 2) == 0 {
@@ -2213,7 +2506,7 @@ proc lay_abs(box, cbw, cbh, px0, py0, sx, sy) {
         if b != false {
             alloc vfree := cbh - t - b - box.h - box.mt - box.mb
             if (am & 12) == 12 {
-                y := y + floor(vfree / 2)
+                y := y + vfree / 2.0
             } elif (am & 4) != 0 {
                 y := y + vfree
             } elif along != false and (am & 8) == 0 {
@@ -2302,7 +2595,8 @@ proc fixed_walk(box, dx, dy) {
 
 # Give every box of the tree its place, for a window w x h.
 proc layout(root, w, h) {
-    alloc procs := {all_ws: all_ws, shift_content: shift_content, lay: lay, edges: edges, spec: spec, sized: sized, intrinsic: intrinsic, contents: contents, shape_of: shape_of, across: across,
+    alloc procs := {all_ws: all_ws, shift_content: shift_content, lay: lay, edges: edges, spec: spec, sized: sized, intrinsic: intrinsic, contents: contents, shape_of: shape_of, across: across, wishes: wishes, least_by_height: least_by_height, wide_as: wide_as, passes_height: passes_height, forget_widths: forget_widths, height_of: height_of, in_shape: in_shape,
+               
                 shared: shared, find_baseline: find_baseline, measured: measured, wants_height: wants_height, resolve_abs: resolve_abs, moved_by: moved_by, hmargins: hmargins}
     flex.begin(procs)
     grid.begin(procs)
@@ -2518,7 +2812,7 @@ proc items_of(box) {
 
 # [narrowest, widest] the inline content of a block can be: the
 # longest stretch no line can end in, and everything on one line.
-proc inline_widths(box) {
+proc inline_widths(box, deep) {
     alloc items := items_of(box)
     alloc mx := 0
     alloc floats := 0              # what floats take of the line
@@ -2531,10 +2825,9 @@ proc inline_widths(box) {
     alloc may := false             # may the line end here? Edges that close come before that
     alloc loose := 0               # what elements that begin after its last word add to it: they
     alloc opens := 0               # stay there if they end before the next word
-    alloc closed := false
     for it in items {
         alloc t := it[0]
-        alloc apart := may and t != I_CLOSE and t != I_OPEN or t == I_BR or t == I_TEXT and it[6] or t == I_SPACE and not it[4] or t == I_ATOM and not it[2] and (filled or closed)
+        alloc apart := may and t != I_CLOSE and t != I_OPEN or t == I_BR or t == I_TEXT and it[6] or t == I_SPACE and not it[4] or t == I_ATOM and not it[2] and filled
         if apart {
             alloc on := t == I_TEXT or t == I_ATOM ? loose : 0
             mn := max(mn, run - hang - on)
@@ -2578,9 +2871,9 @@ proc inline_widths(box) {
             run := run + e2
             opens -= opens > 0 ? 1 : 0
             loose := opens > 0 ? loose + e2 : 0
-            closed := true
         } elif t == I_ATOM {
             alloc b := it[1]
+            b.cbh := deep
             intrinsic(b)
             alloc m := hmargins(b.st)
             cur := cur + b.imax + m
@@ -2596,6 +2889,7 @@ proc inline_widths(box) {
             trail := 0
         } elif t == I_FLOAT {
             alloc fb := it[1]
+            fb.cbh := deep
             intrinsic(fb)
             alloc fm := hmargins(fb.st)
             if css.get(fb.st, "clear") != "none" {
@@ -2677,6 +2971,25 @@ proc baseline_in(box, last) {
     return false
 }
 
+# How wide a 0 is and how high an x in one of these fonts, as parts of the
+# size of its letters: what "ch" and "ex" mean.
+alloc measured_fonts := {}
+
+proc letter_sizes(families) {
+    alloc key := list_join(families, ",")
+    if not has_key(measured_fonts, key) {
+        alloc f := font.pick(families, 1000, false, false)
+        alloc x := f == false ? 0 : font.glyph(f, 120)[1] / 1000.0
+        measured_fonts[key] := [f == false ? 0.5 : font.advance(f, 48) / 1000.0, x > 0 ? x : 0.5]
+    }
+    return measured_fonts[key]
+}
+
+css.letters_by(letter_sizes)
+
+# Half as high as an x in this font, in pixels.
+proc half_x(f) { return f.px * letter_sizes(f.families)[1] / 2 }
+
 # How far an inline element's baseline is moved down from the
 # baseline of what it sits in (up when negative).
 proc valign_shift(st, pm, m) {
@@ -2686,14 +2999,8 @@ proc valign_shift(st, pm, m) {
     }
     alloc pf := pm[0]
     alloc f := m[0]
-    if va == "sub" {
-        return floor(pf.px * 0.2 + 0.5)
-    }
-    if va == "super" {
-        return 0 - floor(pf.px * 0.34 + 0.5)
-    }
     if va == "middle" {
-        return floor((f.asc - f.desc) / 2 - pf.px * 0.25)
+        return (f.asc - f.desc) / 2.0 - half_x(pf)
     }
     if va == "text-top" {
         return f.asc - pf.asc
@@ -2701,7 +3008,19 @@ proc valign_shift(st, pm, m) {
     if va == "text-bottom" {
         return pf.desc - f.desc
     }
-    return 0 - va[1]
+    return raised(st, va, pf)
+}
+
+# How far below the line something stands that is lowered or raised by a word
+# or a length.
+proc raised(st, va, pf) {
+    if va == "sub" {
+        return pf.px / 5.0 + 1
+    }
+    if va == "super" {
+        return -1 - pf.px / 3.0
+    }
+    return va == "baseline" ? 0 : 0 - lenpx(va, metrics(st)[1] + metrics(st)[2])
 }
 
 # Break the inline content of a block into lines. cw is the width
@@ -2813,15 +3132,22 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
             alloc bk_sp := 0
             alloc spaces := 0
             alloc xe := x
-            alloc closed := false      # has an element ended here with nothing in it?
             alloc j := i
             end := -1
             split_at := -1
             forced := false
             cut_x := -1
+            alloc spot := [i, x, 0]    # where the elements that begin now have begun
+            alloc free := false        # may the line end behind what is before this?
             loop j < n {
                 alloc it := items[j]
                 alloc t := it[0]
+                if free and t != I_CLOSE {
+                    bk := j
+                    bk_x := xe
+                    bk_sp := spaces
+                    free := false
+                }
                 if t == I_TEXT {
                     alloc w := it[4]
                     alloc from := it[2]
@@ -2829,7 +3155,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                         from := part
                         w := font.measure(font_of(it[1].st), it[1].cps, from, it[3])
                     }
-                    if x + w > avail + 0.01 {
+                    if x + w + closing(items, j) > avail + 0.01 {
                         if bk >= 0 {
                             end := bk
                             cut_x := bk_x
@@ -2894,6 +3220,9 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     }
                 } elif t == I_OPEN {
                     alloc ob := it[1]
+                    if j == i or items[j - 1][0] != I_OPEN {
+                        spot := [j, xe, spaces]
+                    }
                     x := x + ob.ml + ob.bl + ob.pl
                     xe := has_edge(ob.st, "left") ? x : xe
                 } elif t == I_CLOSE {
@@ -2902,15 +3231,15 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     if started or has_edge(cb.st, "right") {
                         xe := x
                     }
-                    closed := true
                 } elif t == I_ATOM {
                     alloc ab := it[1]
                     alloc aw := ab.ml + ab.w + ab.mr
-                    if x + aw > avail + 0.01 {
-                        if (started or closed) and it[2] == false {
-                            end := j
-                            cut_x := xe
-                            cut_sp := spaces
+                    alloc here := j > i and items[j - 1][0] == I_OPEN ? spot : [j, xe, spaces]
+                    if x + aw + closing(items, j) > avail + 0.01 {
+                        if started and it[2] == false {
+                            end := here[0]
+                            cut_x := here[1]
+                            cut_sp := here[2]
                             break
                         }
                         if bk >= 0 {
@@ -2929,18 +3258,14 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                         }
                     }
                     if started and it[2] == false {
-                        bk := j
-                        bk_x := xe
-                        bk_sp := spaces
+                        bk := here[0]
+                        bk_x := here[1]
+                        bk_sp := here[2]
                     }
                     x := x + aw
                     xe := x
                     started := true
-                    if it[2] == false and j + 1 < n {
-                        bk := j + 1
-                        bk_x := xe
-                        bk_sp := spaces
-                    }
+                    free := it[2] == false
                 } elif t == I_BR {
                     end := j + 1
                     # what ends here ends on this line
@@ -2968,6 +3293,12 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                 }
                 j := j + 1
             }
+        }
+        if end == -1 and bk > i and xe > avail + 0.01 and items[n - 1][0] == I_OPEN {
+            # what begins here goes on behind a block
+            end := bk
+            cut_x := bk_x
+            cut_sp := bk_sp
         }
         if end == -1 {
             end := n
@@ -3190,7 +3521,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                 } elif va == "bottom" {
                     mode := 2
                 } elif va == "middle" {
-                    off := aps - floor(apm[0].px * 0.25) - floor(oh / 2)
+                    off := aps - half_x(apm[0]) - oh / 2.0
                 } elif va == "text-top" {
                     off := aps - apm[0].asc
                 } elif va == "text-bottom" {
@@ -3202,15 +3533,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     } else {
                         base := base + ab2.mt
                     }
-                    alloc extra := 0
-                    if va == "sub" {
-                        extra := floor(apm[0].px * 0.2 + 0.5)
-                    } elif va == "super" {
-                        extra := 0 - floor(apm[0].px * 0.34 + 0.5)
-                    } elif va != "baseline" {
-                        extra := 0 - va[1]
-                    }
-                    off := aps + extra - base
+                    off := aps + raised(ab2.st, va, apm[0]) - base
                 }
                 if mode == 0 {
                     asc := max(asc, 0 - off)
@@ -3269,7 +3592,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
             o2 := o2 + 1
         }
         alloc side := avail - (pend - lx)      # how far everything is moved to the right
-        side := side <= 0 ? 0 : ta == "center" or ta == "-center" ? floor(side / 2) : ta == "right" ? side : 0
+        side := side <= 0 ? 0 : ta == "center" or ta == "-center" ? side / 2.0 : ta == "right" ? side : 0
         alloc top := y
         if real {
             alloc lh := asc + desc

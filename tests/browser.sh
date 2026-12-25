@@ -301,7 +301,7 @@ if [ "$(br fonts)" = "found" ]; then
     OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/text.html --page-only --size 330x300 \
         --screenshot "$BR_W/text.png" >/dev/null 2>&1
     assert_eq "... and so is one with text, in our own fonts" \
-        "8089c69dfe84fd1af3b4e8bc5ed810ceae05c8edc17c812ef427f4ab98890174" "$(br sum "$BR_W/text.png")"
+        "18182e9819db105bfb4d73ec8974b598742276ab89117f74bb8309f29b6f1ef8" "$(br sum "$BR_W/text.png")"
 
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
@@ -429,6 +429,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-computed.txt)" "$(br_page tests/browser/pages/js/computed.html)"
     assert_eq "floats in a line, margins that are auto, sizes of letters as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-places.txt)" "$(br_page tests/browser/pages/js/places.html)"
+    assert_eq "where boxes go on 757 small pages, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-layout.txt)" "$(br_page tests/browser/pages/js/layout.html)"
     # to ask for a transform that is not there costs no layout of the page
     printf '%s' '<p>a<p>b<p>c<p>d<p>e<script>for (var p of document.querySelectorAll("p")) { p.style.color = "red"; console.log(getComputedStyle(p).transform) }</script>' > "$BR_W/asked.html"
     assert_eq "questions about styles do not lay the page out again and again" "5 answers, 2 layouts" \
