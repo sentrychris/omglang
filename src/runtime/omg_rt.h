@@ -4824,6 +4824,34 @@ static Value omg_builtin_time_ms(void) {
     return omg_int(omg_os_time_ms());
 }
 
+/* time_set(ms): set the clock of the machine, for time_ms and everybody
+ * else. The system lets only an administrator do that. */
+static Value omg_builtin_time_set(Value ms_v) {
+    if (ms_v.tag != OMG_INT) omg_panic("TypeError", "time_set() expects milliseconds since 1970");
+    int64_t ms = ms_v.v.i;
+    if (ms < 0 || ms > 253402300799999LL) {
+        omg_panic("ValueError", "time_set: the time is from 1970 to the end of 9999");
+    }
+#ifdef _WIN32
+    uint64_t t = (uint64_t)(ms * 10000 + 116444736000000000LL);
+    FILETIME ft;
+    SYSTEMTIME st;
+    ft.dwLowDateTime = (DWORD)t;
+    ft.dwHighDateTime = (DWORD)(t >> 32);
+    if (!FileTimeToSystemTime(&ft, &st) || !SetSystemTime(&st)) {
+        omg_panicf("ValueError", "time_set: os error %lu", (unsigned long)GetLastError());
+    }
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)(ms % 1000 * 1000000);
+    if (clock_settime(CLOCK_REALTIME, &ts) != 0) {
+        omg_panicf("ValueError", "time_set: %s (os error %d)", strerror(errno), errno);
+    }
+#endif
+    return omg_none();
+}
+
 /* clock_ms(): milliseconds on a clock that nobody sets, from a moment that
  * means nothing. */
 static Value omg_builtin_clock_ms(void) {
@@ -10122,6 +10150,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "link_target") == 0)     return omg_builtin_link_target(a[0]);
         if (strcmp(n, "terminal_size") == 0)   return omg_builtin_terminal_size(a[0]);
         if (strcmp(n, "umask") == 0)           return omg_builtin_umask1(a[0]);
+        if (strcmp(n, "time_set") == 0)        return omg_builtin_time_set(a[0]);
         if (strcmp(n, "signal_action") == 0)   return omg_builtin_signal_action(a[0]);
         if (strcmp(n, "terminal_group") == 0)  return omg_builtin_terminal_group1(a[0]);
         if (strcmp(n, "file_remove") == 0)     return omg_builtin_file_remove(a[0]);
