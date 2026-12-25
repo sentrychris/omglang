@@ -1,0 +1,224 @@
+# tools/os/kernel/events.omg
+#
+# The keyboard and the mouse as files (raw-mode x86-64): /dev/input/event0 and
+# /dev/input/event1, with the records that Linux has for them.
+#
+# A record is 24 bytes: seconds and microseconds since 1970 (8 bytes each), a
+# kind and a code (2 bytes each) and a value (4 bytes, signed).
+#
+#   EV_KEY  a key or a mouse button: 1 pressed, 0 released, 2 repeated. A key's
+#           code is where it is on the keyboard, not what is printed on it.
+#   EV_REL  the mouse has moved by this much, to the right or down; or the wheel
+#           has been turned up (1) or down (-1)
+#   EV_SYN  what came since the last one of these belongs together
+#
+# Every open file has a queue of its own. When a program does not read for so
+# long that its queue is full, the queue is emptied and starts again with
+# SYN_DROPPED, as on Linux.
+
+alloc EVENT_SIZE       := 24
+alloc EV_SYN           := 0
+alloc EV_KEY           := 1
+alloc EV_REL           := 2
+alloc SYN_REPORT       := 0
+alloc SYN_DROPPED      := 3
+alloc KEY_CODE_PAUSE   := 119
+alloc BTN_LEFT         := 0x110           # then the right and the middle one
+alloc REL_WHEEL        := 8
+
+alloc EQ_MAX           := 128             # records, a power of two
+alloc EQ_NEXT          := 0
+alloc EQ_SOURCE        := 8               # DEV_KEYBOARD or DEV_MOUSE
+alloc EQ_HEAD          := 16              # where the next record goes
+alloc EQ_TAIL          := 24              # the next one to read
+alloc EQ_READY         := 32              # behind the last EV_SYN: up to here it can be read
+alloc EQ_RING          := 40
+alloc EQ_SIZE          := 3112            # EQ_RING + EQ_MAX * EVENT_SIZE
+
+alloc ev_queues        := 0
+alloc ev_time          := 0               # of the records being made, in milliseconds
+alloc ev_down          := 0               # a byte for each key: it is down
+alloc ev_buttons       := 0               # of the mouse, as last told
+
+# === Making Records (in the interrupt of the device) ========================
+
+proc ev_record(q, kind, code, value) {
+    alloc r := q + EQ_RING + __peek64(q + EQ_HEAD) * EVENT_SIZE
+    __poke64(r, ev_time // 1000)
+    __poke64(r + 8, (ev_time % 1000) * 1000)
+    __poke16(r + 16, kind)
+    __poke16(r + 18, code)
+    __poke32(r + 20, value)
+    __poke64(q + EQ_HEAD, (__peek64(q + EQ_HEAD) + 1) & (EQ_MAX - 1))
+    return 0
+}
+
+proc ev_add(source, kind, code, value) {
+    alloc q := ev_queues
+    loop q != 0 {
+        if __peek64(q + EQ_SOURCE) == source {
+            ev_record(q, kind, code, value)
+            alloc head := __peek64(q + EQ_HEAD)
+            if head == __peek64(q + EQ_TAIL) {
+                # Full. What is left is SYN_DROPPED and this record.
+                __poke64(q + EQ_HEAD, (head - 2) & (EQ_MAX - 1))
+                __poke64(q + EQ_TAIL, __peek64(q + EQ_HEAD))
+                __poke64(q + EQ_READY, __peek64(q + EQ_HEAD))
+                ev_record(q, EV_SYN, SYN_DROPPED, 0)
+                __poke64(q + EQ_HEAD, head)
+            }
+            if kind == EV_SYN {
+                __poke64(q + EQ_READY, __peek64(q + EQ_HEAD))
+                sched_wake(q)
+            }
+        }
+        q := __peek64(q + EQ_NEXT)
+    }
+    return 0
+}
+
+proc ev_done(source) {
+    ev_add(source, EV_SYN, SYN_REPORT, 0)
+    return poll_wake()
+}
+
+# The number that Linux has for a key, or 0. `code` is what the keyboard sends
+# (scan code set 1), without the bit for "released"; `extended` says that 0xE0
+# came first.
+proc ev_key_code(code, extended) {
+    if extended == 0 {
+        if code == 0x54 { return 99 }                       # Alt+Print
+        if code > 0x58 or code == 0x55 { return 0 }
+        return code
+    }
+    if code >= 0x47 and code <= 0x49 { return code + 31 }   # Home, up, page up
+    if code == 0x4B { return 105 }                          # left
+    if code == 0x4D { return 106 }                          # right
+    if code >= 0x4F and code <= 0x53 { return code + 28 }   # End to Delete
+    if code >= 0x5B and code <= 0x5D { return code + 34 }   # the Windows keys, Menu
+    if code == 0x1C { return 96 }                           # Enter of the number pad
+    if code == 0x1D { return 97 }                           # Ctrl on the right
+    if code == 0x35 { return 98 }                           # / of the number pad
+    if code == 0x37 { return 99 }                           # Print
+    if code == 0x38 { return 100 }                          # AltGr
+    if code == 0x46 { return KEY_CODE_PAUSE }               # Ctrl+Pause
+    if code == 0x20 { return 113 }                          # sound off
+    if code == 0x2E { return 114 }                          # softer
+    if code == 0x30 { return 115 }                          # louder
+    if code == 0x5E { return 116 }                          # power
+    if code == 0x5F { return 142 }                          # sleep
+    if code == 0x63 { return 143 }                          # wake up
+    return 0
+}
+
+proc ev_key(key, released) {
+    if key == 0 or ev_down == 0 {
+        return 0
+    }
+    alloc value := 1
+    if released != 0 {
+        value := 0
+    } elif __peek8(ev_down + key) != 0 {
+        value := 2
+    }
+    if value == 0 and __peek8(ev_down + key) == 0 {
+        return 0                                # it went down before the machine started
+    }
+    __poke8(ev_down + key, value != 0)
+    ev_time := clock_unix_ms()
+    ev_add(DEV_KEYBOARD, EV_KEY, key, value)
+    return ev_done(DEV_KEYBOARD)
+}
+
+# `buttons`: bit 0 left, 1 right, 2 in the middle. `dy` counts downwards.
+proc ev_mouse(buttons, dx, dy, wheel) {
+    alloc changed := buttons ^ ev_buttons
+    if changed == 0 and dx == 0 and dy == 0 and wheel == 0 {
+        return 0
+    }
+    ev_buttons := buttons
+    ev_time := clock_unix_ms()
+    alloc i := 0
+    loop i < 3 {
+        if (__lsr(changed, i) & 1) != 0 {
+            ev_add(DEV_MOUSE, EV_KEY, BTN_LEFT + i, __lsr(buttons, i) & 1)
+        }
+        i += 1
+    }
+    if dx != 0 { ev_add(DEV_MOUSE, EV_REL, 0, dx) }
+    if dy != 0 { ev_add(DEV_MOUSE, EV_REL, 1, dy) }
+    if wheel != 0 { ev_add(DEV_MOUSE, EV_REL, REL_WHEEL, wheel) }
+    return ev_done(DEV_MOUSE)
+}
+
+# === The Files ==============================================================
+
+proc ev_open(p, source, flags) {
+    alloc q := kcalloc(EQ_SIZE)
+    if q == 0 {
+        return 0 - ENOMEM
+    }
+    __poke64(q + EQ_SOURCE, source)
+    alloc fd := fd_open(p, FD_EVENTS, flags, q)
+    if fd < 0 {
+        kfree(q)
+        return fd
+    }
+    alloc save := hal_irq_save()
+    __poke64(q + EQ_NEXT, ev_queues)
+    ev_queues := q
+    hal_irq_restore(save)
+    return fd
+}
+
+proc ev_close(q) {
+    alloc save := hal_irq_save()
+    if ev_queues == q {
+        ev_queues := __peek64(q + EQ_NEXT)
+    } else {
+        alloc other := ev_queues
+        loop other != 0 {
+            if __peek64(other + EQ_NEXT) == q {
+                __poke64(other + EQ_NEXT, __peek64(q + EQ_NEXT))
+                break
+            }
+            other := __peek64(other + EQ_NEXT)
+        }
+    }
+    hal_irq_restore(save)
+    return kfree(q)
+}
+
+proc ev_has(q) {
+    return __peek64(q + EQ_TAIL) != __peek64(q + EQ_READY)
+}
+
+# As many records as there are and fit. Waits for the first.
+proc ev_read(p, d, ubuf, n) {
+    if n < EVENT_SIZE {
+        return 0 - EINVAL
+    }
+    alloc q := __peek64(d + FD_FILE)
+    alloc buf := __peek64(p + P_BUF)
+    alloc got := 0
+    alloc save := hal_irq_save()
+    loop ev_has(q) == 0 and __peek64(p + P_KILL) == 0 {
+        if (__peek64(d + FD_FLAGS) & O_NONBLOCK) != 0 {
+            hal_irq_restore(save)
+            return 0 - EAGAIN
+        }
+        sched_wait(q, -1)
+    }
+    # They all fit in the page at `buf`.
+    loop ev_has(q) != 0 and got + EVENT_SIZE <= n {
+        alloc tail := __peek64(q + EQ_TAIL)
+        __memcpy(buf + got, q + EQ_RING + tail * EVENT_SIZE, EVENT_SIZE)
+        __poke64(q + EQ_TAIL, (tail + 1) & (EQ_MAX - 1))
+        got += EVENT_SIZE
+    }
+    hal_irq_restore(save)
+    if copy_to_user(__peek64(p + P_AS), ubuf, buf, got) == 0 {
+        return 0 - EFAULT
+    }
+    return got
+}

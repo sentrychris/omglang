@@ -1,0 +1,164 @@
+# tools/os/kernel/screen.omg
+#
+# The screen as a file (raw-mode x86-64): /dev/fb0.
+#
+# It holds the pixels row by row, four bytes each: blue, green, red, and one
+# that means nothing. A row follows the one before it at once, whatever the
+# graphics card does. The files in /sys/class/graphics/fb0 say how large it is.
+#
+# Whoever opens it for writing gets the screen: the desktop stops drawing, and
+# keys and mouse go only to the files of events.omg. When the last such file is
+# closed, which also happens when its program ends or crashes, the desktop
+# draws itself again. Ctrl+Alt+Backspace ends every program that has the screen,
+# for one that does not listen any more.
+
+alloc SCREEN_PIXEL     := 4
+
+alloc screen_held      := 0               # open files that may write to it
+alloc screen_drawing   := 0               # the desktop is copying to it right now
+
+proc screen_row() {
+    return bi_fb_w * SCREEN_PIXEL
+}
+
+proc screen_size() {
+    return screen_row() * bi_fb_h
+}
+
+# The desktop asks before it touches the screen, and says when it has finished.
+proc screen_begin() {
+    alloc save := hal_irq_save()
+    alloc mine := screen_held == 0
+    screen_drawing := mine
+    hal_irq_restore(save)
+    return mine
+}
+
+proc screen_end() {
+    screen_drawing := 0
+    return 0
+}
+
+proc screen_open(p, flags) {
+    alloc fd := fd_open(p, FD_SCREEN, flags, 0)
+    if fd < 0 or (flags & O_ACCMODE) == O_RDONLY {
+        return fd
+    }
+    alloc save := hal_irq_save()
+    screen_held += 1
+    hal_irq_restore(save)
+    # What the desktop has begun to draw must not come out on top.
+    loop screen_drawing != 0 {
+        sched_wait(CHAN_NONE, 1)
+    }
+    return fd
+}
+
+proc screen_close(d) {
+    if (__peek64(d + FD_FLAGS) & O_ACCMODE) == O_RDONLY {
+        return 0
+    }
+    alloc save := hal_irq_save()
+    if screen_held > 0 { screen_held -= 1 }
+    hal_irq_restore(save)
+    return sched_wake(CHAN_DESKTOP)
+}
+
+# The kernel needs the screen, to say that it has stopped.
+proc screen_seize() {
+    screen_held := 0
+    screen_drawing := 0
+    return 0
+}
+
+# Ctrl+Alt+Backspace, from the keyboard's interrupt.
+proc screen_free() {
+    alloc p := proc_list
+    loop p != 0 {
+        if __peek64(p + P_STATE) == P_RUNNING {
+            alloc fd := 0
+            loop fd < FD_MAX {
+                alloc d := fd_ptr(p, fd)
+                if d != 0 {
+                    if __peek64(d + FD_KIND) == FD_SCREEN and (__peek64(d + FD_FLAGS) & O_ACCMODE) != O_RDONLY {
+                        proc_kill(p)
+                    }
+                }
+                fd += 1
+            }
+        }
+        p := __peek64(p + P_NEXT)
+    }
+    return 0
+}
+
+# Where the graphics card has a byte of a pixel: `at` is 0 for blue, 1 for
+# green, 2 for red and 3 for the one that means nothing.
+proc screen_lane(at) {
+    if at == 0 { return __lsr(bi_blue_pos, 3) }
+    if at == 1 { return __lsr(bi_green_pos, 3) }
+    if at == 2 { return __lsr(bi_red_pos, 3) }
+    return 6 - __lsr(bi_blue_pos + bi_green_pos + bi_red_pos, 3)
+}
+
+# `n` bytes between the program and one row of the card, whose pixels are in
+# another order than the file's.
+proc screen_reorder(p, row, col, ubuf, n, how) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    if how == UVM_READ and copy_from_user(space, buf, ubuf, n) == 0 {
+        return 0
+    }
+    alloc i := 0
+    loop i < n {
+        alloc at := row + ((col + i) & (-1 ^ 3)) + screen_lane((col + i) & 3)
+        if how == UVM_READ {
+            __poke8(at, __peek8(buf + i))
+        } else {
+            __poke8(buf + i, __peek8(at))
+        }
+        i += 1
+    }
+    if how == UVM_READ {
+        return 1
+    }
+    return copy_to_user(space, ubuf, buf, n)
+}
+
+# Read (UVM_WRITE, into the program's memory) or write (UVM_READ) at `pos`.
+# Returns how many bytes.
+proc screen_move(p, pos, ubuf, n, how) {
+    alloc left := screen_size() - pos
+    if left <= 0 {
+        if how == UVM_WRITE { return 0 }
+        if left < 0 { return 0 - EFBIG }
+        return 0 - ENOSPC
+    }
+    n := min2(n, left)
+    alloc space := __peek64(p + P_AS)
+    alloc row := phys_to_virt(bi_fb_addr) + __udiv(pos, screen_row()) * bi_fb_pitch
+    alloc col := pos % screen_row()
+    alloc ordered := bi_blue_pos == 0 and bi_green_pos == 8 and bi_red_pos == 16
+    alloc done := 0
+    loop done < n and __peek64(p + P_KILL) == 0 {
+        alloc part := min2(n - done, screen_row() - col)
+        alloc ok := 0
+        if ordered == 0 {
+            part := min2(part, PAGE_SIZE)
+            ok := screen_reorder(p, row, col, ubuf + done, part, how)
+        } else {
+            ok := uvm_copy(space, row + col, ubuf + done, part, how)
+        }
+        if ok == 0 {
+            if done > 0 { return done }
+            return 0 - EFAULT
+        }
+        done += part
+        col += part
+        if col == screen_row() {
+            col := 0
+            row += bi_fb_pitch
+        }
+    }
+    return done
+}

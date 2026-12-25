@@ -210,7 +210,8 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
 `fs.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
 `net_test.omg`, `dhcp.omg`, `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`,
-`dev.omg`, `local.omg`, `syscall.omg`, `syssock.omg`, `main.omg`) via
+`dev.omg`, `events.omg`, `screen.omg`, `text.omg`, `listing.omg`,
+`local.omg`, `syscall.omg`, `syssock.omg`, `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`
@@ -252,9 +253,12 @@ Linux is the reference for system calls. `uproc.omg` and `ulocal.omg` in
 `tests/fixtures/os/` make them in raw mode, right and wrong ones, and print
 what comes back; `tests/os-boot.sh` runs the same executables (made by
 `omg --build --raw`) on Linux and on OMG-OS and wants the same output. Add a
-line there for each new call. In the kernel, whatever can make a descriptor
-ready for `poll` calls `poll_wake()`, and `poll_ready` in `syscall.omg` says
-what it is ready for.
+line there for each new call. `uscreen.omg` is the same for the screen, the
+keyboard and the mouse as files; a Linux without a screen cannot run it, so
+`uscreen.expected` has what it must print. A new file of the kernel's needs its
+name in `dev_find` or `text_make`, and in `listed()` in `listing.omg`. In the
+kernel, whatever can make a descriptor ready for `poll` calls `poll_wake()`,
+and `poll_ready` in `syscall.omg` says what it is ready for.
 
 The terminal is `kernel/vt.omg` (the screen and the escape sequences, with no
 drawing in it) and the part of `gui.omg` that draws it. With `console=serial`
