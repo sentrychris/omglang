@@ -61,6 +61,13 @@ wrong kind of value is an error: the service is not started, and
 - `service off NAME` writes `enabled = false` into the file in
   `/etc/services`, and leaves the rest of it alone.
 
+## Logs
+
+What a service prints goes to `/var/log/NAME.log`, and what init itself
+says to `/var/log/init.log`. The kernel's own messages (`/dev/kmsg`) go to
+`/var/log/kernel.log`, with the time at which each happened. A file that
+gets longer than 256 KB becomes `NAME.log.1` and a new one begins.
+
 ## Limits
 
 - Everything runs as the same user; OMG OS has no others yet.
