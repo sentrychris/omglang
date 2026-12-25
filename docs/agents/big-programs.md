@@ -388,6 +388,18 @@ the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
   OMG OS has to offer the same ones: add to that list when you read more.
 - Suite: `tests/run.sh monitor`.
 
+The help ([`help/`](../../tools/apps/help/README.md)) and its pages
+([`tools/help/`](../../tools/help/README.md)):
+
+- **A command that gets a new option, and a program that gets a new
+  key, gets it in its page as well.** The suite compares the options in
+  the pages with the source, both ways round: an option that a page
+  names must exist, and a program of the system must have a page.
+- `F1` opens the page `programs/NAME`, by the name of the program. Only
+  windows that are shown with `run()` have it: login screens call
+  `start()`, and must not start programs.
+- Suite: `tests/run.sh help`.
+
 The picture viewer ([`pictures/`](../../tools/apps/pictures/README.md)) and
 the calculator ([`calculator/`](../../tools/apps/calculator/README.md)):
 
