@@ -1,0 +1,2670 @@
+# tools/os/kernel/fat.omg
+#
+# FAT32, FAT16 and FAT12 (raw-mode x86-64): what USB sticks, memory cards and
+# the partition that UEFI starts from are formatted with. fs.omg finds the way
+# along a path, keeps the open files and calls the procs here for a volume that
+# is not an OMGFS one.
+#
+# A disk like this can be pulled out at any moment, and FAT has nothing that
+# makes several changes one. What this driver does instead is keep to an order.
+# Everything that was changed is in memory first, and fat_commit writes
+#
+#   1. what is in files, new directories, and which clusters they have taken,
+#   2. then the directory entries that refer to those,
+#   3. and only then are clusters given back that nothing refers to any more.
+#
+# Being cut off anywhere in that leaves clusters that belong to nobody, never one
+# that belongs to two files. That is also the only thing fsck.fat finds.
+#
+# Directories are read when somebody looks into them. After that they are in the
+# table of entries that fs.omg uses for every volume.
+
+# === What the Volume Object Has Besides =====================================
+
+alloc FV_BITS          := 512             # 12, 16 or 32
+alloc FV_FAT           := 520             # first sector of the FAT that is used
+alloc FV_FAT_SIZE      := 528             # sectors in one FAT
+alloc FV_COPIES        := 536             # how many more follow it, to be kept the same
+alloc FV_ROOT_SEC      := 544             # FAT12 and FAT16: the topmost directory
+alloc FV_ROOT_SLOTS    := 552
+alloc FV_DATA          := 560             # sector of cluster 2
+alloc FV_SPC           := 568             # sectors in a cluster
+alloc FV_SHIFT         := 576             # a cluster is 1 << this bytes
+alloc FV_LAST          := 584             # the highest cluster number
+alloc FV_INFO          := 592             # the FSInfo sector, or 0
+alloc FV_FREE          := 600             # free clusters, -1 when nobody knows
+alloc FV_NEXT          := 608             # where to look for a free one
+alloc FV_MARKED        := 616             # the disk says that it is being changed
+alloc FV_UNCLEAN       := 624             # it said so already when it was mounted
+alloc FV_TICK          := 632             # when it was last changed
+alloc FV_BUFS          := 640             # the cache: BH_SIZE bytes for every buffer
+alloc FV_NBUFS         := 648
+alloc FV_HASH          := 656             # u16 for every hash value: buffer + 1
+alloc FV_HAND          := 664             # the next buffer to think of using again
+alloc FV_SORT          := 672             # room for a u64 for every buffer
+alloc FV_CHANGED       := 680             # there may be something to write
+alloc FV_PEND          := 688             # clusters to give back: u32 for every chain
+alloc FV_NPEND         := 696
+alloc FV_ENT_FREE      := 704             # entries that can be used again
+alloc FV_ENT_USED      := 712             # and how many ever were
+alloc FV_CUR_DIR       := 720             # where fat_slot was last: directory, how many
+alloc FV_CUR_I         := 728             # clusters into it, and which cluster that is
+alloc FV_CUR_C         := 736
+alloc FV_LABEL         := 744             # 11 characters and a NUL
+alloc FV_TAKEN         := 760             # the last cluster taken since the last commit
+alloc FV_NLINK         := 768             # clusters at the end of a chain on the disk that
+alloc FV_LINKS         := 776             # got another after them: u32, and the other one
+alloc FV_SIZE          := 904
+
+# A buffer holds 8 sectors, counted from the start of the partition.
+alloc BH_BLOCK         := 0               # u64: which 8, plus 1; 0 = unused
+alloc BH_PAGE          := 8               # u64
+alloc BH_OK            := 16              # u8: a bit for every sector that is there
+alloc BH_FIRST         := 17              # u8: changed, to be written in step 1
+alloc BH_THEN          := 18              # u8: changed, to be written in step 2
+alloc BH_USED          := 19              # u8: used since the hand came by
+alloc BH_NEXT          := 20              # u16: with the same hash value, plus 1
+alloc BH_SIZE          := 24
+
+alloc FAT_BUFS_MAX     := 1024            # 4 MiB
+alloc FAT_BUFS_MIN     := 48
+alloc FAT_PEND_MAX     := 256
+alloc FAT_LINK_MAX     := 16
+alloc FAT_COUNT_MAX    := 16384           # sectors of FAT that it is worth to read for that
+alloc FAT_AHEAD        := 256             # sectors: what fits in V_BUF
+
+# What fat_get says about a cluster besides the number of the next one.
+alloc FAT_FREE         := 0
+alloc FAT_BAD          := 1
+alloc FAT_END          := 0x0FFFFFFF
+
+# An entry of the table has other things than one of OMGFS where the extents
+# would be, and in the fields for those before it.
+alloc E_CLUSTER        := 28              # u32: its first cluster, 0 = none
+alloc E_SLOT           := 32              # u32: place in its directory, counted in slots
+alloc E_NEXT           := 40              # u32: the next one in the same directory, or 0
+alloc E_CHILD          := 44              # u32: the first in this directory, or 0
+alloc E_LFN            := 48              # u8: slots before E_SLOT that have the long name
+alloc E_ATTR           := 49              # u8
+alloc E_LOADED         := 50              # u8: this directory has been read
+alloc E_KEEP           := 51              # u8: for fat_forget
+alloc E_HOLDS          := 52              # u16: who is in this directory (fs_hold)
+alloc E_LONG           := 72              # u64: the name, when E_NAME has no room for it
+
+alloc FAT_NAME_MAX     := 765             # bytes: 255 UTF-16 units, 3 each at most
+alloc FAT_UNITS_MAX    := 255
+alloc FAT_ENTS_MIN     := 256
+alloc FAT_ENTS_MAX     := 262_144
+alloc FAT_SLOTS_MAX    := 65536
+alloc FAT_FILE_MAX     := 0xFFFFFFFF
+
+# A slot of a directory.
+alloc DS_NAME          := 0               # 8 and 3 characters
+alloc DS_ATTR          := 11
+alloc DS_CASE          := 12              # 8: the name is in small letters, 16: the extension
+alloc DS_MADE_TENTH    := 13
+alloc DS_MADE_TIME     := 14
+alloc DS_MADE_DATE     := 16
+alloc DS_READ_DATE     := 18
+alloc DS_CLUSTER_HI    := 20
+alloc DS_TIME          := 22
+alloc DS_DATE          := 24
+alloc DS_CLUSTER_LO    := 26
+alloc DS_LEN           := 28
+alloc DS_SIZE          := 32
+
+alloc DA_READONLY      := 0x01
+alloc DA_LABEL         := 0x08
+alloc DA_DIR           := 0x10
+alloc DA_ARCHIVE       := 0x20
+alloc DA_LONG          := 0x0F
+
+# === The Cache ==============================================================
+
+proc fat_buf(v, i) {
+    return __peek64(v + FV_BUFS) + i * BH_SIZE
+}
+
+proc fat_hash(v, block) {
+    return __peek64(v + FV_HASH) + __umod(block, __peek64(v + FV_NBUFS)) * 2
+}
+
+# The buffer that has this block, or 0.
+proc fat_lookup(v, block) {
+    alloc i := __peek16(fat_hash(v, block))
+    loop i != 0 {
+        alloc b := fat_buf(v, i - 1)
+        if __peek64(b + BH_BLOCK) == block + 1 {
+            return b
+        }
+        i := __peek16(b + BH_NEXT)
+    }
+    return 0
+}
+
+proc fat_unhash(v, b) {
+    alloc me := __udiv(b - __peek64(v + FV_BUFS), BH_SIZE) + 1
+    alloc at := fat_hash(v, __peek64(b + BH_BLOCK) - 1)
+    loop __peek16(at) != me {
+        at := fat_buf(v, __peek16(at) - 1) + BH_NEXT
+    }
+    __poke16(at, __peek16(b + BH_NEXT))
+    __poke64(b + BH_BLOCK, 0)
+    return 0
+}
+
+# A buffer for a block that is in none, without anything in it. 0 when there is
+# no memory or when what was in all of them cannot be written. With `keep`, that
+# buffer is left alone, and nothing is written to make room.
+proc fat_new_buf(v, block, keep) {
+    alloc n := __peek64(v + FV_NBUFS)
+    alloc hand := __peek64(v + FV_HAND)
+    alloc tries := 0
+    alloc b := 0
+    loop 1 {
+        if tries == 2 * n {
+            if keep != 0 {
+                return 0
+            }
+            # Nothing but changes. Files can always be written ahead of time.
+            if fat_write_first(v) == 0 {
+                return 0
+            }
+        }
+        if tries >= 5 * n {
+            return 0
+        }
+        hand += 1
+        if hand >= n { hand := 0 }
+        tries += 1
+        b := fat_buf(v, hand)
+        if __peek64(b + BH_BLOCK) == 0 {
+            if __peek64(b + BH_PAGE) == 0 {
+                alloc page := pmm_alloc_page()
+                if page == 0 {
+                    continue
+                }
+                __poke64(b + BH_PAGE, page)
+            }
+            break
+        }
+        if __peek8(b + BH_FIRST) != 0 or __peek8(b + BH_THEN) != 0 or b == keep {
+            continue
+        }
+        if __peek8(b + BH_USED) != 0 {
+            __poke8(b + BH_USED, 0)
+            continue
+        }
+        fat_unhash(v, b)
+        break
+    }
+    __poke64(v + FV_HAND, hand)
+    alloc at := fat_hash(v, block)
+    __poke8(b + BH_OK, 0)
+    __poke16(b + BH_NEXT, __peek16(at))
+    __poke64(b + BH_BLOCK, block + 1)
+    __poke16(at, hand + 1)
+    return b
+}
+
+# Read the block of a buffer, and as many of the `ahead` sectors after it as
+# nobody has yet. Sectors that are in memory already stay as they are.
+proc fat_load(v, b, ahead) {
+    alloc block := __peek64(b + BH_BLOCK) - 1
+    alloc n := 1
+    alloc most := (ahead + 7) >> 3
+    if most > FS_BOUNCE { most := FS_BOUNCE }
+    loop n < most {
+        if fat_lookup(v, block + n) != 0 {
+            break
+        }
+        n += 1
+    }
+    alloc sectors := n * 8
+    alloc rest := __peek64(v + V_SECTORS) - block * 8
+    if sectors > rest { sectors := rest }
+    alloc buf := __peek64(v + V_BUF)
+    alloc ok := vol_read(v, block * 8, sectors, buf)
+    if ok == 0 and n > 1 {
+        # Perhaps only one after it cannot be read.
+        n := 1
+        if sectors > 8 { sectors := 8 }
+        ok := vol_read(v, block * 8, sectors, buf)
+    }
+    if ok == 0 {
+        return 0
+    }
+    alloc have := __peek8(b + BH_OK)
+    alloc page := __peek64(b + BH_PAGE)
+    alloc s := 0
+    loop s < 8 {
+        if ((have >> s) & 1) == 0 {
+            __memcpy(page + s * 512, buf + s * 512, 512)
+        }
+        s += 1
+    }
+    __poke8(b + BH_OK, 255)
+    __poke8(b + BH_USED, 1)
+    alloc k := 1
+    loop k < n and k * 8 < sectors {
+        alloc more := fat_new_buf(v, block + k, b)
+        if more == 0 {
+            break
+        }
+        __memcpy(__peek64(more + BH_PAGE), buf + k * FS_BLOCK, FS_BLOCK)
+        __poke8(more + BH_OK, 255)
+        __poke8(more + BH_USED, 0)
+        k += 1
+    }
+    return 1
+}
+
+alloc FAT_READ         := 0
+alloc FAT_NEW          := 1               # the caller writes over all of it
+
+# `n` sectors from `sec` on, which are all in one block, in memory. The address is
+# good until the next call. 0: the disk could not be read.
+proc fat_sec(v, sec, n, how, ahead) {
+    if sec < 0 or sec + n > __peek64(v + V_SECTORS) {
+        return 0
+    }
+    alloc b := fat_lookup(v, sec >> 3)
+    if b == 0 {
+        b := fat_new_buf(v, sec >> 3, 0)
+        if b == 0 {
+            return 0
+        }
+    }
+    alloc want := ((1 << n) - 1) << (sec & 7)
+    if how == FAT_NEW {
+        __poke8(b + BH_OK, __peek8(b + BH_OK) | want)
+    } elif (__peek8(b + BH_OK) & want) != want {
+        if fat_load(v, b, (sec & 7) + ahead) == 0 {
+            return 0
+        }
+    }
+    __poke8(b + BH_USED, 1)
+    return __peek64(b + BH_PAGE) + (sec & 7) * 512
+}
+
+# The n sectors were changed, and are written in this step (BH_FIRST, BH_THEN).
+proc fat_mark(v, sec, n, step) {
+    alloc b := fat_lookup(v, sec >> 3)
+    if b != 0 {
+        __poke8(b + step, __peek8(b + step) | (((1 << n) - 1) << (sec & 7)))
+    }
+    __poke64(v + FV_CHANGED, 1)
+    __poke64(v + FV_TICK, pit_ticks)
+    return 0
+}
+
+# Put n numbers in order.
+proc fat_sort(a, n) {
+    alloc gap := n >> 1
+    loop gap > 0 {
+        alloc i := gap
+        loop i < n {
+            alloc x := __peek64(a + i * 8)
+            alloc j := i
+            loop j >= gap and __peek64(a + (j - gap) * 8) > x {
+                __poke64(a + j * 8, __peek64(a + (j - gap) * 8))
+                j -= gap
+            }
+            __poke64(a + j * 8, x)
+            i += 1
+        }
+        gap := gap >> 1
+    }
+    return 0
+}
+
+# Write the sectors that were marked for `step`, in as few commands as possible.
+# Returns 1 when the disk took them all.
+proc fat_write(v, step) {
+    alloc list := __peek64(v + FV_SORT)
+    alloc count := 0
+    alloc i := 0
+    loop i < __peek64(v + FV_NBUFS) {
+        alloc b := fat_buf(v, i)
+        if __peek8(b + step) != 0 {
+            __poke64(list + count * 8, (__peek64(b + BH_BLOCK) << 16) | i)
+            count += 1
+        }
+        i += 1
+    }
+    fat_sort(list, count)
+    alloc buf := __peek64(v + V_BUF)
+    alloc from := 0
+    alloc n := 0
+    alloc ok := 1
+    i := 0
+    loop i < count and ok != 0 {
+        alloc bh := fat_buf(v, __peek64(list + i * 8) & 0xFFFF)
+        alloc base := (__peek64(bh + BH_BLOCK) - 1) * 8
+        alloc s := 0
+        loop s < 8 and ok != 0 {
+            if ((__peek8(bh + step) >> s) & 1) != 0 {
+                if n != 0 and (base + s != from + n or n == FAT_AHEAD) {
+                    ok := fat_write_run(v, from, n, buf)
+                    n := 0
+                }
+                if n == 0 { from := base + s }
+                __memcpy(buf + n * 512, __peek64(bh + BH_PAGE) + s * 512, 512)
+                n += 1
+            }
+            s += 1
+        }
+        i += 1
+    }
+    if n != 0 and ok != 0 {
+        ok := fat_write_run(v, from, n, buf)
+    }
+    if ok == 0 {
+        return 0
+    }
+    i := 0
+    loop i < count {
+        __poke8(fat_buf(v, __peek64(list + i * 8) & 0xFFFF) + step, 0)
+        i += 1
+    }
+    return 1
+}
+
+# What belongs to the FAT also goes to its copies.
+proc fat_write_run(v, sec, n, buf) {
+    if vol_write(v, sec, n, buf) == 0 {
+        return 0
+    }
+    alloc lo := __peek64(v + FV_FAT)
+    alloc hi := lo + __peek64(v + FV_FAT_SIZE)
+    if lo < sec { lo := sec }
+    if hi > sec + n { hi := sec + n }
+    if lo >= hi {
+        return 1
+    }
+    alloc k := 1
+    loop k <= __peek64(v + FV_COPIES) {
+        if vol_write(v, lo + k * __peek64(v + FV_FAT_SIZE), hi - lo, buf + (lo - sec) * 512) == 0 {
+            return 0
+        }
+        k += 1
+    }
+    return 1
+}
+
+# Step 1. A chain that is on the disk already does not go on there yet: what is
+# in its next cluster, and that this is the end, may arrive later than the link.
+proc fat_write_first(v) {
+    alloc n := __peek64(v + FV_NLINK)
+    if n == 0 {
+        return fat_write(v, BH_FIRST)
+    }
+    # These sectors are marked, so they are all in memory.
+    alloc i := 0
+    loop i < n {
+        alloc at := v + FV_LINKS + i * 8
+        __poke32(at + 4, fat_get(v, __peek32(at)))
+        fat_set(v, __peek32(at), FAT_END)
+        i += 1
+    }
+    alloc ok := fat_write(v, BH_FIRST)
+    i := 0
+    loop i < n {
+        fat_set(v, __peek32(v + FV_LINKS + i * 8), __peek32(v + FV_LINKS + i * 8 + 4))
+        i += 1
+    }
+    return ok
+}
+
+# === Commit =================================================================
+
+# The disk did not take something, or what is on it makes no sense. Nothing is
+# written any more: it can only get worse. Reading goes on.
+proc fat_give_up(v, why) {
+    if __peek64(v + V_READONLY) == 0 {
+        __poke64(v + V_READONLY, 1)
+        ser_puts("[FS] /")
+        ser_puts_cstr(v + V_NAME)
+        ser_puts(why)
+        ser_puts(" Nothing more will be written to it.\n")
+    }
+    alloc i := 0
+    loop i < __peek64(v + FV_NBUFS) {
+        __poke8(fat_buf(v, i) + BH_FIRST, 0)
+        __poke8(fat_buf(v, i) + BH_THEN, 0)
+        i += 1
+    }
+    __poke64(v + FV_CHANGED, 0)
+    __poke64(v + FV_NPEND, 0)
+    __poke64(v + FV_NLINK, 0)
+    return 0 - EIO
+}
+
+proc fat_damaged(v) {
+    return fat_give_up(v, ": its FAT is damaged.")
+}
+
+# Make everything that was changed permanent. Returns 0 or an error.
+proc fat_commit(v) {
+    if __peek64(v + V_DEAD) != 0 or __peek64(v + V_READONLY) != 0 {
+        return 0 - EIO
+    }
+    if __peek64(v + FV_CHANGED) == 0 {
+        return 0
+    }
+    alloc then := 0
+    alloc i := 0
+    loop i < __peek64(v + FV_NBUFS) {
+        then := then | __peek8(fat_buf(v, i) + BH_THEN)
+        i += 1
+    }
+    alloc ok := fat_write_first(v)
+    if ok != 0 and __peek64(v + FV_NLINK) != 0 {
+        ok := vol_flush(v)
+        if ok != 0 { ok := fat_write(v, BH_FIRST) }
+    }
+    if ok != 0 and then != 0 {
+        ok := vol_flush(v)
+        if ok != 0 { ok := fat_write(v, BH_THEN) }
+    }
+    if ok != 0 { ok := vol_flush(v) }
+    if ok == 0 {
+        return fat_give_up(v, ": the disk does not take writes.")
+    }
+    __poke64(v + FV_CHANGED, 0)
+    __poke64(v + FV_NLINK, 0)
+    __poke64(v + FV_TAKEN, 0)
+    # Nothing on the disk refers to these now.
+    i := 0
+    loop i < __peek64(v + FV_NPEND) {
+        alloc c := __peek32(__peek64(v + FV_PEND) + i * 4)
+        loop c >= 2 and c <= __peek64(v + FV_LAST) {
+            alloc next := fat_get(v, c)
+            if next <= FAT_FREE {
+                break
+            }
+            if fat_set(v, c, FAT_FREE) == 0 {
+                break
+            }
+            if __peek64(v + FV_FREE) >= 0 { __poke64(v + FV_FREE, __peek64(v + FV_FREE) + 1) }
+            if c < __peek64(v + FV_NEXT) { __poke64(v + FV_NEXT, c) }
+            c := next
+        }
+        i += 1
+    }
+    __poke64(v + FV_NPEND, 0)
+    return 0
+}
+
+# Nothing on the disk will refer to the chain that starts with cluster c after
+# the next commit. Until then it is not used again.
+proc fat_pend(v, c) {
+    if c == 0 {
+        return 0
+    }
+    if __peek64(v + FV_NPEND) == FAT_PEND_MAX {
+        fat_commit(v)
+    }
+    alloc n := __peek64(v + FV_NPEND)
+    __poke32(__peek64(v + FV_PEND) + n * 4, c)
+    __poke64(v + FV_NPEND, n + 1)
+    __poke64(v + FV_CHANGED, 1)
+    __poke64(v + FV_TICK, pit_ticks)
+    return 0
+}
+
+# Before the first change after a while: the disk says that it is in use, so that
+# others look at it more closely if it is pulled out now. Returns 0 or an error.
+proc fat_begin(v) {
+    if __peek64(v + V_DEAD) != 0 {
+        return 0 - EIO
+    }
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    if __peek64(v + FV_MARKED) != 0 {
+        return 0
+    }
+    if fat_say(v, 1) == 0 or fat_write(v, BH_FIRST) == 0 or vol_flush(v) == 0 {
+        return fat_give_up(v, ": the disk does not take writes.")
+    }
+    __poke64(v + FV_MARKED, 1)
+    return 0
+}
+
+# Linux keeps that in a byte of the boot sector, and Windows in the FAT entry of
+# cluster 1, the other way round.
+proc fat_say(v, in_use) {
+    if __peek64(v + FV_UNCLEAN) != 0 {
+        return 1                                # somebody should still look at it
+    }
+    alloc bits := __peek64(v + FV_BITS)
+    alloc at := 0x25
+    if bits == 32 { at := 0x41 }
+    alloc p := fat_sec(v, 0, 1, FAT_READ, 0)
+    if p == 0 {
+        return 0
+    }
+    __poke8(p + at, (__peek8(p + at) & 0xFE) | in_use)
+    fat_mark(v, 0, 1, BH_FIRST)
+    if bits != 12 {
+        p := fat_sec(v, __peek64(v + FV_FAT), 1, FAT_READ, 0)
+        if p == 0 {
+            return 0
+        }
+        if bits == 32 {
+            __poke32(p + 4, (__peek32(p + 4) & 0xF7FFFFFF) | ((1 - in_use) << 27))
+        } else {
+            __poke16(p + 2, (__peek16(p + 2) & 0x7FFF) | ((1 - in_use) << 15))
+        }
+        fat_mark(v, __peek64(v + FV_FAT), 1, BH_FIRST)
+    }
+    return 1
+}
+
+# Nobody has changed anything for a while, or the disk is about to go. After this
+# it is as if it had never been in use.
+proc fat_rest(v) {
+    if __peek64(v + V_DEAD) != 0 or __peek64(v + V_READONLY) != 0 {
+        return 0
+    }
+    alloc open := 0
+    alloc i := 0
+    loop i < OF_MAX {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == v {
+            of_sync_all(f)
+            if __peek64(f + OF_ENT) < 0 { open := 1 }
+        }
+        i += 1
+    }
+    alloc r := fat_commit(v)
+    if r == 0 { r := fat_commit(v) }                # the clusters given back
+    if r != 0 or __peek64(v + FV_MARKED) == 0 {
+        return r
+    }
+    if __peek64(v + FV_FAT_SIZE) <= FAT_COUNT_MAX { fat_free_count(v) }
+    if __peek64(v + FV_INFO) != 0 {
+        alloc p := fat_sec(v, __peek64(v + FV_INFO), 1, FAT_READ, 0)
+        if p != 0 {
+            __poke32(p + 488, __peek64(v + FV_FREE))
+            __poke32(p + 492, __peek64(v + FV_NEXT))
+            fat_mark(v, __peek64(v + FV_INFO), 1, BH_FIRST)
+        }
+        r := fat_commit(v)
+    }
+    # A file that was deleted and is still open has clusters that nobody would
+    # ever give back if the disk went now.
+    if open == 0 and r == 0 {
+        fat_say(v, 0)
+        r := fat_commit(v)
+        __poke64(v + FV_MARKED, 0)
+    }
+    return r
+}
+
+# === The FAT ================================================================
+
+# What comes after cluster c in its file: a cluster, FAT_END, FAT_FREE, FAT_BAD,
+# or -1 when the FAT could not be read.
+proc fat_get(v, c) {
+    alloc bits := __peek64(v + FV_BITS)
+    alloc fat := __peek64(v + FV_FAT)
+    alloc n := 0
+    alloc end := 0
+    if c < 2 or c > __peek64(v + FV_LAST) {
+        return FAT_BAD
+    }
+    if bits == 32 {
+        alloc p := fat_sec(v, fat + (c >> 7), 1, FAT_READ, 64)
+        if p == 0 {
+            return -1
+        }
+        n := __peek32(p + (c & 127) * 4) & 0x0FFFFFFF
+        end := 0x0FFFFFF8
+    } elif bits == 16 {
+        alloc q := fat_sec(v, fat + (c >> 8), 1, FAT_READ, 64)
+        if q == 0 {
+            return -1
+        }
+        n := __peek16(q + (c & 255) * 2)
+        end := 0xFFF8
+    } else {
+        alloc at := c + (c >> 1)
+        alloc lo := fat_byte(v, at)
+        alloc hi := fat_byte(v, at + 1)
+        if lo < 0 or hi < 0 {
+            return -1
+        }
+        n := lo | (hi << 8)
+        if (c & 1) != 0 { n := n >> 4 }
+        n := n & 0xFFF
+        end := 0xFF8
+    }
+    if n >= end {
+        return FAT_END
+    }
+    if n > __peek64(v + FV_LAST) {
+        return FAT_BAD
+    }
+    return n
+}
+
+proc fat_byte(v, at) {
+    alloc p := fat_sec(v, __peek64(v + FV_FAT) + (at >> 9), 1, FAT_READ, 16)
+    if p == 0 {
+        return -1
+    }
+    return __peek8(p + (at & 511))
+}
+
+# Returns 1, or 0 when the FAT could not be read.
+proc fat_set(v, c, next) {
+    alloc bits := __peek64(v + FV_BITS)
+    alloc fat := __peek64(v + FV_FAT)
+    alloc p := 0
+    if bits == 32 {
+        p := fat_sec(v, fat + (c >> 7), 1, FAT_READ, 0)
+        if p == 0 {
+            return 0
+        }
+        p += (c & 127) * 4
+        __poke32(p, (__peek32(p) & 0xF0000000) | next)
+        fat_mark(v, fat + (c >> 7), 1, BH_FIRST)
+        return 1
+    }
+    if bits == 16 {
+        p := fat_sec(v, fat + (c >> 8), 1, FAT_READ, 0)
+        if p == 0 {
+            return 0
+        }
+        __poke16(p + (c & 255) * 2, next)
+        fat_mark(v, fat + (c >> 8), 1, BH_FIRST)
+        return 1
+    }
+    alloc at := c + (c >> 1)
+    # It can be in two sectors. Both have to be there first: getting one may write
+    # what was changed so far, and that must not be half of this.
+    alloc k := 0
+    loop k == 0 {
+        if fat_sec(v, fat + (at >> 9), 1, FAT_READ, 0) == 0 or fat_sec(v, fat + ((at + 1) >> 9), 1, FAT_READ, 0) == 0 {
+            return 0
+        }
+        k := fat_lookup(v, (fat + (at >> 9)) >> 3)
+    }
+    alloc old := 0
+    k := 0
+    loop k < 2 {
+        p := fat_sec(v, fat + ((at + k) >> 9), 1, FAT_READ, 0)
+        if p == 0 {
+            return 0
+        }
+        p += (at + k) & 511
+        old := __peek8(p)
+        if (c & 1) == 0 {
+            if k == 0 {
+                __poke8(p, next)
+            } else {
+                __poke8(p, (old & 0xF0) | ((next >> 8) & 15))
+            }
+        } else {
+            if k == 0 {
+                __poke8(p, (old & 15) | ((next & 15) << 4))
+            } else {
+                __poke8(p, next >> 4)
+            }
+        }
+        fat_mark(v, fat + ((at + k) >> 9), 1, BH_FIRST)
+        k += 1
+    }
+    return 1
+}
+
+# The first free cluster from c on, up to `last`, or 0, or -1.
+proc fat_search(v, c, last) {
+    alloc bits := __peek64(v + FV_BITS)
+    loop c <= last {
+        if bits == 12 {
+            alloc n := fat_get(v, c)
+            if n <= 0 {
+                if n == FAT_FREE { return c }
+                return -1
+            }
+            c += 1
+            continue
+        }
+        # A sector of the FAT at a time: a disk can have millions of clusters.
+        alloc shift := 7
+        if bits == 16 { shift := 8 }
+        alloc p := fat_sec(v, __peek64(v + FV_FAT) + (c >> shift), 1, FAT_READ, FAT_AHEAD)
+        if p == 0 {
+            return -1
+        }
+        alloc mask := (1 << shift) - 1
+        alloc end := (c | mask) + 1
+        if end > last + 1 { end := last + 1 }
+        if bits == 32 {
+            loop c < end {
+                if (__peek32(p + (c & 127) * 4) & 0x0FFFFFFF) == 0 { return c }
+                c += 1
+            }
+        } else {
+            loop c < end {
+                if __peek16(p + (c & 255) * 2) == 0 { return c }
+                c += 1
+            }
+        }
+    }
+    return 0
+}
+
+# How many clusters are free.
+proc fat_free_count(v) {
+    if __peek64(v + FV_FREE) < 0 {
+        alloc n := 0
+        alloc c := 2
+        loop c <= __peek64(v + FV_LAST) {
+            c := fat_search(v, c, __peek64(v + FV_LAST))
+            if c < 2 {
+                break
+            }
+            n += 1
+            c += 1
+        }
+        if c < 0 {
+            return 0
+        }
+        __poke64(v + FV_FREE, n)
+    }
+    return __peek64(v + FV_FREE)
+}
+
+# The chain that ends with c on the disk goes on (fat_write_first). The FAT says so
+# already, in memory: only what is changed there is sure to stay there.
+proc fat_link_later(v, c) {
+    alloc n := __peek64(v + FV_NLINK)
+    alloc i := 0
+    loop i < n {
+        if __peek32(v + FV_LINKS + i * 8) == c {
+            return 0
+        }
+        i += 1
+    }
+    __poke32(v + FV_LINKS + n * 8, c)
+    __poke64(v + FV_NLINK, n + 1)
+    return 0
+}
+
+# Take a free cluster, the end of a chain, and put it after `prev` if that is not
+# 0. Returns it, or an error.
+proc fat_take(v, prev) {
+    alloc last := __peek64(v + FV_LAST)
+    alloc from := __peek64(v + FV_NEXT)
+    if from < 2 or from > last { from := 2 }
+    alloc c := 0
+    if prev != 0 and prev < last { c := fat_search(v, prev + 1, prev + 1) }
+    if c == 0 { c := fat_search(v, from, last) }
+    if c == 0 { c := fat_search(v, 2, from - 1) }
+    if c == 0 and __peek64(v + FV_NPEND) != 0 {
+        # Some were given up, but the disk does not know that yet.
+        alloc r := fat_commit(v)
+        if r != 0 {
+            return r
+        }
+        c := fat_search(v, 2, last)
+    }
+    if c == 0 {
+        __poke64(v + FV_FREE, 0)
+        return 0 - ENOSPC
+    }
+    if c < 0 or fat_set(v, c, FAT_END) == 0 {
+        return 0 - EIO
+    }
+    if prev != 0 {
+        if __peek64(v + FV_NLINK) == FAT_LINK_MAX {
+            if fat_commit(v) != 0 { return 0 - EIO }
+        }
+        if fat_set(v, prev, c) == 0 {
+            return 0 - EIO
+        }
+        if prev != __peek64(v + FV_TAKEN) { fat_link_later(v, prev) }
+    }
+    __poke64(v + FV_TAKEN, c)
+    __poke64(v + FV_NEXT, c + 1)
+    if __peek64(v + FV_FREE) > 0 { __poke64(v + FV_FREE, __peek64(v + FV_FREE) - 1) }
+    return c
+}
+
+# The first sector of a cluster.
+proc fat_place(v, c) {
+    return __peek64(v + FV_DATA) + (c - 2) * __peek64(v + FV_SPC)
+}
+
+# === Files ==================================================================
+#
+# An open file knows where in its chain it was last, and OF_MARKS more places
+# spread over the chain, so that no place in a large file is far away.
+
+alloc OF_MARKS         := 512
+
+# Cluster number i of the file, counted from 0. 0 when it does not have that
+# many: OF_CUR_C is then its last one, or 0. -1 for a FAT that is damaged or
+# cannot be read.
+proc fat_seek(f, i) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc c := __peek64(f + OF_FIRST)
+    alloc at := 0
+    if c == 0 {
+        __poke64(f + OF_CUR_C, 0)
+        return 0
+    }
+    alloc marks := __peek64(f + OF_LIST)
+    alloc have := __peek64(f + OF_NLIST)
+    alloc step := __peek64(f + OF_STEP)
+    if have > 0 {
+        alloc k := __lsr(i, step)
+        if k > have - 1 { k := have - 1 }
+        at := k << step
+        c := __peek32(marks + k * 4)
+    }
+    if __peek64(f + OF_CUR_C) != 0 and __peek64(f + OF_CUR_I) <= i and __peek64(f + OF_CUR_I) >= at {
+        at := __peek64(f + OF_CUR_I)
+        c := __peek64(f + OF_CUR_C)
+    }
+    loop 1 {
+        if marks != 0 and (at & ((1 << step) - 1)) == 0 and __lsr(at, step) == have {
+            if have == OF_MARKS {
+                have := have >> 1
+                step += 1
+                alloc j := 0
+                loop j < have {
+                    __poke32(marks + j * 4, __peek32(marks + j * 8))
+                    j += 1
+                }
+                __poke64(f + OF_STEP, step)
+            }
+            if __lsr(at, step) == have {
+                __poke32(marks + have * 4, c)
+                have += 1
+            }
+            __poke64(f + OF_NLIST, have)
+        }
+        __poke64(f + OF_CUR_I, at)
+        __poke64(f + OF_CUR_C, c)
+        if at == i {
+            return c
+        }
+        alloc next := fat_get(v, c)
+        if next == FAT_END {
+            return 0
+        }
+        if next < 2 {
+            if next >= 0 { fat_damaged(v) }
+            return -1
+        }
+        c := next
+        at += 1
+    }
+    return 0
+}
+
+# The chain is another one or shorter now.
+proc fat_lose_place(f) {
+    __poke64(f + OF_CUR_C, 0)
+    __poke64(f + OF_CUR_I, 0)
+    __poke64(f + OF_NLIST, 0)
+    __poke64(f + OF_STEP, 0)
+    return 0
+}
+
+# What of_get does for one of these volumes.
+proc fat_open(f, idx) {
+    alloc e := fs_ent(__peek64(f + OF_VOL), idx)
+    __poke64(f + OF_LIST, kmalloc(OF_MARKS * 4))    # without it things are slower
+    __poke64(f + OF_FIRST, __peek32(e + E_CLUSTER))
+    __poke64(f + OF_LEN, __peek64(e + E_SIZE))
+    __poke64(f + OF_ENT, idx)
+    return f
+}
+
+# Cluster i of the file, which gets as many more as it takes. Returns it or an
+# error.
+proc fat_reach(f, i) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc c := fat_seek(f, i)
+    if c < 0 {
+        return 0 - EIO
+    }
+    loop c == 0 {
+        alloc prev := __peek64(f + OF_CUR_C)
+        alloc new := fat_take(v, prev)
+        if new < 0 {
+            return new
+        }
+        if prev == 0 {
+            __poke64(f + OF_FIRST, new)
+        }
+        __poke64(f + OF_CHANGED, 1)
+        c := fat_seek(f, i)
+        if c < 0 {
+            return 0 - EIO
+        }
+    }
+    return c
+}
+
+# How many sectors of the file from cluster number i on, which is c, are next to
+# each other on the disk. For reading ahead: it need not look further than that.
+proc fat_stretch(f, i, c) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc spc := __peek64(v + FV_SPC)
+    alloc n := spc
+    alloc left := ((__peek64(f + OF_LEN) + 511) >> 9) - i * spc
+    loop n < FAT_AHEAD and n < left {
+        alloc next := fat_get(v, c)
+        if next != c + 1 {
+            break
+        }
+        c := next
+        n += spc
+    }
+    if n > left { n := left }
+    return n
+}
+
+# What of_move does for one of these volumes: the same arguments, with `want`
+# bytes that are known to be in the file when reading. `space` -1 writes zeros.
+proc fat_move(f, pos, space, addr, want, writing, how) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc shift := __peek64(v + FV_SHIFT)
+    alloc done := 0
+    alloc err := 0
+    # What a program writes goes through V_PAGE, a part at a time: `from` up to
+    # `ready` is there. Its memory may turn out to be missing, and that has to be
+    # known before the file gets longer or another cluster.
+    alloc page := __peek64(v + V_PAGE)
+    alloc from := 0
+    alloc ready := want
+    if writing != 0 and space != 0 and space != -1 and want > 0 {
+        ready := fat_fetch(space, page, addr, pos, want, how)
+        if ready == 0 {
+            return 0 - EFAULT
+        }
+    }
+    if writing != 0 {
+        err := fat_begin(v)
+        if err == 0 and pos > __peek64(f + OF_LEN) {
+            err := fat_grow(f, pos)
+        }
+        if err != 0 {
+            return err
+        }
+    }
+    loop done < want {
+        alloc at := pos + done
+        if done == ready {
+            from := done
+            ready := done + fat_fetch(space, page, addr + done, at, want - done, how)
+            if ready == done {
+                err := 0 - EFAULT
+                break
+            }
+        }
+        alloc i := __lsr(at, shift)
+        alloc c := 0
+        if writing != 0 {
+            c := fat_reach(f, i)
+            if c < 0 {
+                err := c
+                break
+            }
+        } else {
+            c := fat_seek(f, i)
+            if c <= 0 {
+                if c == 0 { fat_damaged(v) }
+                err := 0 - EIO
+                break
+            }
+        }
+        alloc in_cluster := at & ((1 << shift) - 1)
+        alloc sec := fat_place(v, c) + (in_cluster >> 9)
+        alloc off := at & 511
+        alloc part := (1 << shift) - in_cluster
+        if part > FS_BLOCK - (sec & 7) * 512 - off { part := FS_BLOCK - (sec & 7) * 512 - off }
+        if part > ready - done { part := ready - done }
+        alloc n := (off + part + 511) >> 9
+        alloc p := 0
+        if writing == 0 {
+            alloc ahead := 0
+            alloc b := fat_lookup(v, sec >> 3)
+            if b == 0 { ahead := fat_stretch(f, i, c) - (in_cluster >> 9) }
+            p := fat_sec(v, sec, n, FAT_READ, ahead)
+        } else {
+            p := fat_room(f, sec, n, at - off, off, part)
+        }
+        if p == 0 {
+            err := 0 - EIO
+            break
+        }
+        p += off
+        if writing == 0 {
+            if space == 0 {
+                __memcpy(addr + done, p, part)
+            } elif uvm_copy(space, p, addr + done, part, how) == 0 {
+                err := 0 - EFAULT
+                break
+            }
+        } elif space == 0 {
+            __memcpy(p, addr + done, part)
+        } elif space == -1 {
+            __memset(p, 0, part)
+        } else {
+            __memcpy(p, page + done - from, part)
+        }
+        done += part
+        if writing != 0 {
+            fat_mark(v, sec, n, BH_FIRST)
+            __poke64(f + OF_CHANGED, 1)
+            if pos + done > __peek64(f + OF_LEN) { __poke64(f + OF_LEN, pos + done) }
+        }
+    }
+    if done == 0 {
+        return err
+    }
+    return done
+}
+
+# Get bytes from a program that go to `at` in a file: as many as there are up to
+# the end of a page of the file, or of the program's memory if the next page of
+# that is not there. Returns how many, 0 when there is nothing.
+proc fat_fetch(space, page, addr, at, want, how) {
+    alloc n := FS_BLOCK - (at & (FS_BLOCK - 1))
+    if n > want { n := want }
+    if uvm_copy(space, page, addr, n, how) != 0 {
+        return n
+    }
+    alloc less := 4096 - (addr & 4095)
+    if less >= n or uvm_copy(space, page, addr, less, how) == 0 {
+        return 0
+    }
+    return less
+}
+
+# n sectors to write `part` bytes to, `off` bytes into the first one, which is at
+# `start` in the file. What is there now is read only if some of it stays.
+proc fat_room(f, sec, n, start, off, part) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc len := __peek64(f + OF_LEN)
+    alloc k := 0
+    alloc p := 0
+    loop k < n {
+        alloc whole := (k > 0 or off == 0) and off + part >= (k + 1) * 512
+        if whole == 0 and start + k * 512 < len {
+            p := fat_sec(v, sec + k, 1, FAT_READ, 0)
+            if p == 0 {
+                return 0
+            }
+        } else {
+            p := fat_sec(v, sec + k, 1, FAT_NEW, 0)
+            if p == 0 {
+                return 0
+            }
+            # Nothing that was in this memory before may end up in the file.
+            __memset(p, 0, 512)
+        }
+        k += 1
+    }
+    return p - (n - 1) * 512
+}
+
+# Zeros from the end of the file up to `len`: FAT has no way to leave them out.
+proc fat_grow(f, len) {
+    alloc old := __peek64(f + OF_LEN)
+    alloc at := old
+    loop at < len {
+        alloc part := len - at
+        if part > 65536 { part := 65536 }
+        # Up to a boundary first, and not from the start again: pos is the end.
+        alloc r := fat_move(f, at, -1, 0, part, 1, 0)
+        if r <= 0 {
+            fat_truncate(f, old)
+            if r == 0 { r := 0 - EIO }
+            return r
+        }
+        at += r
+    }
+    return 0
+}
+
+# What of_truncate does. What the file had is not given back before the disk
+# knows, and when all of it goes, the disk does not know before the next sync:
+# until then it has the old file.
+proc fat_truncate(f, len) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc r := fat_begin(v)
+    if r != 0 {
+        return r
+    }
+    if len > __peek64(f + OF_LEN) {
+        return fat_grow(f, len)
+    }
+    alloc first := __peek64(f + OF_FIRST)
+    alloc idx := __peek64(f + OF_ENT)
+    if len == 0 {
+        if __peek64(f + OF_OLD) == 0 and idx >= 0 and first != 0 and first == __peek32(fs_ent(v, idx) + E_CLUSTER) {
+            __poke64(f + OF_OLD, first)
+        } else {
+            fat_pend(v, first)
+        }
+        __poke64(f + OF_FIRST, 0)
+        fat_lose_place(f)
+    } else {
+        alloc i := __lsr(len - 1, __peek64(v + FV_SHIFT))
+        alloc c := fat_seek(f, i)
+        if c <= 0 {
+            return 0 - EIO
+        }
+        alloc tail := fat_get(v, c)
+        if tail >= 2 and tail != FAT_END {
+            __poke64(f + OF_LEN, len)
+            if idx >= 0 and __peek64(f + OF_OLD) == 0 {
+                # The new length first: it may not be more than what there is.
+                r := fat_update(f)
+                if r == 0 { r := fat_commit(v) }
+                if r != 0 {
+                    return r
+                }
+            }
+            if fat_set(v, c, FAT_END) == 0 {
+                return 0 - EIO
+            }
+            fat_lose_place(f)
+            fat_pend(v, tail)
+        }
+    }
+    __poke64(f + OF_LEN, len)
+    __poke64(f + OF_CHANGED, 1)
+    return r
+}
+
+# Put the start, the length and the time of a file into its directory entry.
+proc fat_update(f) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc e := fs_ent(v, __peek64(f + OF_ENT))
+    alloc now := clock_unix()
+    __poke32(e + E_CLUSTER, __peek64(f + OF_FIRST))
+    __poke64(e + E_SIZE, __peek64(f + OF_LEN))
+    __poke64(e + E_MTIME, now & (-2))
+    __poke8(e + E_ATTR, __peek8(e + E_ATTR) | DA_ARCHIVE)
+    alloc p := fat_slot(v, __peek32(e + E_PARENT), __peek32(e + E_SLOT))
+    if p == 0 {
+        return 0 - EIO
+    }
+    __poke8(p + DS_ATTR, __peek8(e + E_ATTR))
+    fat_put_file(p, __peek64(f + OF_FIRST), __peek64(f + OF_LEN))
+    fat_put_time(p, now)
+    fat_mark(v, fat_slot_sec, 1, BH_THEN)
+    return 0
+}
+
+proc fat_put_file(p, cluster, size) {
+    __poke16(p + DS_CLUSTER_HI, __lsr(cluster, 16))
+    __poke16(p + DS_CLUSTER_LO, cluster)
+    __poke32(p + DS_LEN, size)
+    return 0
+}
+
+# What of_sync does, once it is known that there is something to do.
+proc fat_sync(f) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc r := fat_begin(v)
+    if r == 0 { r := fat_update(f) }
+    if r == 0 {
+        fat_pend(v, __peek64(f + OF_OLD))
+        __poke64(f + OF_OLD, 0)
+        r := fat_commit(v)
+    }
+    if r == 0 {
+        __poke64(f + OF_CHANGED, 0)
+    }
+    return r
+}
+
+# The last user is done with it. The clusters of a file that is no more become
+# free.
+proc fat_close(f) {
+    alloc v := __peek64(f + OF_VOL)
+    if __peek64(f + OF_ENT) < 0 and __peek64(v + V_READONLY) == 0 and __peek64(v + V_DEAD) == 0 {
+        fat_pend(v, __peek64(f + OF_FIRST))
+        fat_pend(v, __peek64(f + OF_OLD))
+    }
+    return kfree(__peek64(f + OF_LIST))
+}
+
+# Forget what was written since fat_truncate(f, 0).
+proc fat_revert(f) {
+    alloc v := __peek64(f + OF_VOL)
+    alloc idx := __peek64(f + OF_ENT)
+    if idx < 0 {
+        return 0
+    }
+    alloc e := fs_ent(v, idx)
+    if __peek64(f + OF_FIRST) != __peek32(e + E_CLUSTER) {
+        fat_pend(v, __peek64(f + OF_FIRST))
+        __poke64(f + OF_FIRST, __peek32(e + E_CLUSTER))
+        fat_lose_place(f)
+    }
+    __poke64(f + OF_OLD, 0)
+    __poke64(f + OF_LEN, __peek64(e + E_SIZE))
+    __poke64(f + OF_CHANGED, 0)
+    return 0
+}
+
+# === Names ==================================================================
+
+alloc utf_len          := 0               # how many bytes utf_next went over
+
+# The character at p, which ends before `end`, or -1 when that is not UTF-8.
+proc utf_next(p, end) {
+    alloc c := __peek8(p)
+    utf_len := 1
+    if c < 0x80 {
+        return c
+    }
+    alloc more := 0
+    alloc least := 0
+    if (c & 0xE0) == 0xC0 {
+        more := 1
+        least := 0x80
+        c := c & 0x1F
+    } elif (c & 0xF0) == 0xE0 {
+        more := 2
+        least := 0x800
+        c := c & 0x0F
+    } elif (c & 0xF8) == 0xF0 {
+        more := 3
+        least := 0x10000
+        c := c & 0x07
+    } else {
+        return -1
+    }
+    if p + more >= end {
+        return -1
+    }
+    alloc i := 1
+    loop i <= more {
+        alloc b := __peek8(p + i)
+        if (b & 0xC0) != 0x80 {
+            return -1
+        }
+        c := (c << 6) | (b & 0x3F)
+        i += 1
+    }
+    if c < least or c > 0x10FFFF or (c >= 0xD800 and c < 0xE000) {
+        return -1
+    }
+    utf_len := more + 1
+    return c
+}
+
+# Write character c at p. Returns how many bytes that took, 1 to 4.
+proc utf_put(p, c) {
+    if c < 0x80 {
+        __poke8(p, c)
+        return 1
+    }
+    if c < 0x800 {
+        __poke8(p, 0xC0 | (c >> 6))
+        __poke8(p + 1, 0x80 | (c & 0x3F))
+        return 2
+    }
+    if c < 0x10000 {
+        __poke8(p, 0xE0 | (c >> 12))
+        __poke8(p + 1, 0x80 | ((c >> 6) & 0x3F))
+        __poke8(p + 2, 0x80 | (c & 0x3F))
+        return 3
+    }
+    __poke8(p, 0xF0 | (c >> 18))
+    __poke8(p + 1, 0x80 | ((c >> 12) & 0x3F))
+    __poke8(p + 2, 0x80 | ((c >> 6) & 0x3F))
+    __poke8(p + 3, 0x80 | (c & 0x3F))
+    return 4
+}
+
+# The capital of a letter, for the alphabets where that is simple: "readme" and
+# "README" are the same file on these volumes.
+proc fat_upper(c) {
+    if c < 0x80 {
+        if c >= 97 and c <= 122 { return c - 32 }
+        return c
+    }
+    if c < 0x100 {
+        if c >= 0xE0 and c != 0xF7 and c != 0xFF { return c - 32 }
+        if c == 0xFF { return 0x178 }
+        return c
+    }
+    if c < 0x180 {
+        if (c >= 0x139 and c <= 0x148) or c >= 0x179 {
+            if (c & 1) == 0 { return c - 1 }
+            return c
+        }
+        if (c & 1) != 0 and c != 0x131 and c != 0x17F and c != 0x149 { return c - 1 }
+        return c
+    }
+    if c >= 0x3B1 and c <= 0x3CB {
+        if c == 0x3C2 { return 0x3A3 }
+        return c - 32
+    }
+    if c == 0x3AC { return 0x386 }
+    if c >= 0x3AD and c <= 0x3AF { return c - 37 }
+    if c == 0x3CC { return 0x38C }
+    if c == 0x3CD or c == 0x3CE { return c - 63 }
+    if c >= 0x430 and c <= 0x44F { return c - 32 }
+    if c >= 0x450 and c <= 0x45F { return c - 80 }
+    if (c >= 0x460 and c <= 0x481) or (c >= 0x48A and c <= 0x4BF) or (c >= 0x4D0 and c <= 0x52F) {
+        return c & (-2)
+    }
+    return c
+}
+
+# Whether two names of la and lb bytes are the same to FAT.
+proc fat_same(a, la, b, lb) {
+    alloc ea := a + la
+    alloc eb := b + lb
+    loop a < ea and b < eb {
+        alloc ca := __peek8(a)
+        alloc cb := __peek8(b)
+        if ca < 0x80 and cb < 0x80 {
+            a += 1
+            b += 1
+        } else {
+            ca := utf_next(a, ea)
+            a += utf_len
+            cb := utf_next(b, eb)
+            b += utf_len
+        }
+        if ca != cb {
+            if fat_upper(ca) != fat_upper(cb) {
+                return 0
+            }
+        }
+    }
+    return a == ea and b == eb
+}
+
+alloc fat_units        := 0               # the long name in UTF-16, from fat_check_name
+alloc fat_count        := 0               # how many units there are
+
+# Whether a file may have this name: 0 or an error. Leaves it in fat_units.
+proc fat_check_name(name, len) {
+    alloc end := name + len
+    alloc p := name
+    fat_count := 0
+    loop p < end {
+        alloc c := utf_next(p, end)
+        if c < 32 or c == 127 {
+            return 0 - EINVAL
+        }
+        if c == 34 or c == 42 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 92 or c == 124 {
+            return 0 - EINVAL
+        }
+        p += utf_len
+        if fat_count + 2 > FAT_UNITS_MAX + 1 {
+            return 0 - ENAMETOOLONG
+        }
+        if c >= 0x10000 {
+            __poke16(fat_units + fat_count * 2, 0xD800 + ((c - 0x10000) >> 10))
+            __poke16(fat_units + fat_count * 2 + 2, 0xDC00 + (c & 0x3FF))
+            fat_count += 2
+        } else {
+            __poke16(fat_units + fat_count * 2, c)
+            fat_count += 1
+        }
+    }
+    if fat_count > FAT_UNITS_MAX {
+        return 0 - ENAMETOOLONG
+    }
+    # Windows would not find it again.
+    if __peek8(end - 1) == 46 or __peek8(end - 1) == 32 {
+        return 0 - EINVAL
+    }
+    return 0
+}
+
+# The character that stands for c in a short name, or 0 when it is left out.
+# fat_fits becomes 0 when it is not the same.
+alloc fat_fits         := 0
+
+proc fat_short_char(c) {
+    alloc u := c
+    if c >= 97 and c <= 122 { u := c - 32 }
+    if u == 32 or u == 46 {
+        fat_fits := 0
+        return 0
+    }
+    if u >= 0x80 or u == 43 or u == 44 or u == 59 or u == 61 or u == 91 or u == 93 { u := 95 }
+    if u != c { fat_fits := 0 }
+    return u
+}
+
+# Make the short name for a file of this name in directory `dir`, 11 bytes at
+# `out`. Returns 1 when it needs the long one as well, 0 when not, or an error.
+proc fat_short(v, dir, name, len, out) {
+    alloc end := name + len
+    alloc p := name
+    loop p < end and __peek8(p) == 46 {
+        p += 1
+    }
+    fat_fits := p == name
+    alloc dot := end - 1
+    loop dot > p and __peek8(dot) != 46 {
+        dot -= 1
+    }
+    if dot <= p { dot := end }
+    __memset(out, 32, 11)
+    alloc n := 0
+    loop p < dot {
+        alloc u := fat_short_char(utf_next(p, end))
+        p += utf_len
+        if u != 0 {
+            if n == 8 {
+                fat_fits := 0
+                break
+            }
+            __poke8(out + n, u)
+            n += 1
+        }
+    }
+    if n == 0 {
+        __poke8(out, 95)
+        n := 1
+        fat_fits := 0
+    }
+    p := dot + 1
+    alloc x := 0
+    loop p < end {
+        alloc w := fat_short_char(utf_next(p, end))
+        p += utf_len
+        if w != 0 {
+            if x == 3 {
+                fat_fits := 0
+                break
+            }
+            __poke8(out + 8 + x, w)
+            x += 1
+        }
+    }
+    if fat_fits != 0 {
+        alloc there := fat_short_used(v, dir, out)
+        if there <= 0 {
+            return there
+        }
+    }
+    # NAME~1 to NAME~4, and then NA and a number made from the name.
+    alloc nr := 1
+    alloc sum := fs_crc(name, len) & 0xFFFF
+    loop nr < 100000 {
+        alloc keep := n
+        if nr <= 4 {
+            if keep > 6 { keep := 6 }
+            __poke8(out + keep, 126)
+            __poke8(out + keep + 1, 48 + nr)
+        } else {
+            if keep > 2 { keep := 2 }
+            alloc k := 0
+            loop k < 4 {
+                alloc digit := (sum >> (12 - k * 4)) & 15
+                if digit > 9 { digit += 7 }
+                __poke8(out + keep + k, 48 + digit)
+                k += 1
+            }
+            __poke8(out + keep + 4, 126)
+            __poke8(out + keep + 5, 49)
+            sum := (sum + 1) & 0xFFFF
+        }
+        alloc used := fat_short_used(v, dir, out)
+        if used < 0 {
+            return used
+        }
+        if used == 0 {
+            return 1
+        }
+        nr += 1
+    }
+    return 0 - ENOSPC
+}
+
+# Whether something in the directory has this short name.
+proc fat_short_used(v, dir, short) {
+    alloc slot := 0
+    loop slot < FAT_SLOTS_MAX {
+        alloc p := fat_slot(v, dir, slot)
+        if p == 0 {
+            if fat_slot_end != 0 { return 0 }
+            return 0 - EIO
+        }
+        if __peek8(p) == 0 {
+            return 0
+        }
+        if __peek8(p) != 0xE5 and (__peek8(p + DS_ATTR) & 0x3F) != DA_LONG {
+            if __memcmp(p, short, 11) == 0 {
+                return 1
+            }
+        }
+        slot += 1
+    }
+    return 0
+}
+
+# What ties the slots of a long name to the short one.
+proc fat_short_sum(short) {
+    alloc sum := 0
+    alloc i := 0
+    loop i < 11 {
+        sum := (((sum & 1) << 7) + (sum >> 1) + __peek8(short + i)) & 255
+        i += 1
+    }
+    return sum
+}
+
+# Where unit i of the 13 in a slot is.
+proc fat_unit_at(i) {
+    if i < 5 { return 1 + i * 2 }
+    if i < 11 { return 14 + (i - 5) * 2 }
+    return 28 + (i - 11) * 2
+}
+
+# === Time ===================================================================
+
+# Seconds since 1970 for what a slot says, or 0.
+proc fat_time(date, time) {
+    alloc y := (date >> 9) + 1980
+    alloc m := (date >> 5) & 15
+    alloc d := date & 31
+    if m < 1 or m > 12 or d < 1 {
+        return 0
+    }
+    if m <= 2 {
+        y -= 1
+        m += 12
+    }
+    alloc days := 365 * y + y // 4 - y // 100 + y // 400 + (153 * (m - 3) + 2) // 5 + d - 719469
+    return days * 86400 + (time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2
+}
+
+# The other way round, into a slot: when it was changed.
+proc fat_put_time(p, unix) {
+    if unix < 315532800 { unix := 315532800 }           # 1980
+    alloc days := unix // 86400 + 719468
+    alloc secs := unix % 86400
+    alloc era := days // 146097
+    alloc doe := days % 146097
+    alloc yoe := (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    alloc doy := doe - (365 * yoe + yoe // 4 - yoe // 100)
+    alloc mp := (5 * doy + 2) // 153
+    alloc d := doy - (153 * mp + 2) // 5 + 1
+    alloc m := mp + 3
+    alloc y := yoe + era * 400
+    if m > 12 {
+        m -= 12
+        y += 1
+    }
+    alloc date := ((y - 1980) << 9) | (m << 5) | d
+    alloc time := ((secs // 3600) << 11) | (((secs // 60) % 60) << 5) | ((secs % 60) >> 1)
+    __poke16(p + DS_TIME, time)
+    __poke16(p + DS_DATE, date)
+    __poke16(p + DS_READ_DATE, date)
+    return 0
+}
+
+# === Directories ============================================================
+
+alloc fat_slot_sec     := 0               # the sector that fat_slot found it in
+alloc fat_slot_end     := 0               # or that there are no more slots
+
+# The address of a slot of directory `dir`, good until something else is read, or
+# 0: after the last one, with fat_slot_end set, or when the disk cannot be read.
+proc fat_slot(v, dir, slot) {
+    alloc first := __peek32(fs_ent(v, dir) + E_CLUSTER)
+    fat_slot_end := 0
+    alloc sec := 0
+    alloc ahead := 0
+    if first == 0 {
+        if dir != 0 or slot >= __peek64(v + FV_ROOT_SLOTS) {
+            fat_slot_end := 1
+            return 0
+        }
+        sec := __peek64(v + FV_ROOT_SEC) + (slot >> 4)
+        ahead := (__peek64(v + FV_ROOT_SLOTS) - slot) >> 4
+    } else {
+        alloc i := slot >> (__peek64(v + FV_SHIFT) - 5)
+        alloc at := 0
+        alloc c := first
+        if __peek64(v + FV_CUR_DIR) == dir + 1 and __peek64(v + FV_CUR_I) <= i {
+            at := __peek64(v + FV_CUR_I)
+            c := __peek64(v + FV_CUR_C)
+        }
+        loop at < i {
+            alloc next := fat_get(v, c)
+            if next == FAT_END {
+                fat_slot_end := 1
+                return 0
+            }
+            if next < 2 {
+                if next >= 0 { fat_damaged(v) }
+                return 0
+            }
+            c := next
+            at += 1
+        }
+        __poke64(v + FV_CUR_DIR, dir + 1)
+        __poke64(v + FV_CUR_I, i)
+        __poke64(v + FV_CUR_C, c)
+        alloc in_cluster := (slot >> 4) & (__peek64(v + FV_SPC) - 1)
+        sec := fat_place(v, c) + in_cluster
+        ahead := __peek64(v + FV_SPC) - in_cluster
+    }
+    alloc p := fat_sec(v, sec, 1, FAT_READ, ahead)
+    if p == 0 {
+        return 0
+    }
+    fat_slot_sec := sec
+    return p + (slot & 15) * DS_SIZE
+}
+
+# An unused entry, with nothing in it. Returns its number or an error. The table
+# may be somewhere else after this.
+proc fat_new_ent(v) {
+    alloc idx := __peek64(v + FV_ENT_FREE)
+    if idx == 0 {
+        alloc have := __peek64(v + V_ENTRIES)
+        if __peek64(v + FV_ENT_USED) == have {
+            alloc pages := __peek64(v + V_TABLE)
+            alloc more := 0
+            if have * 2 <= FAT_ENTS_MAX { more := pmm_alloc_pages(pages * 2) }
+            if more == 0 {
+                return 0 - ENOMEM
+            }
+            __memcpy(more, __peek64(v + V_ENTS), pages * FS_BLOCK)
+            __memset(more + pages * FS_BLOCK, 0, pages * FS_BLOCK)
+            pmm_free_range(__peek64(v + V_ENTS), pages)
+            __poke64(v + V_ENTS, more)
+            __poke64(v + V_TABLE, pages * 2)
+            __poke64(v + V_ENTRIES, have * 2)
+        }
+        idx := __peek64(v + FV_ENT_USED)
+        __poke64(v + FV_ENT_USED, idx + 1)
+    } else {
+        __poke64(v + FV_ENT_FREE, __peek32(fs_ent(v, idx) + E_NEXT))
+    }
+    __memset(fs_ent(v, idx), 0, ENT_SIZE)
+    return idx
+}
+
+proc fat_drop_ent(v, idx) {
+    alloc e := fs_ent(v, idx)
+    if __peek8(e + E_NAME) == 0 { kfree(__peek64(e + E_LONG)) }
+    if __peek64(v + FV_CUR_DIR) == idx + 1 { __poke64(v + FV_CUR_DIR, 0) }
+    __memset(e, 0, ENT_SIZE)
+    __poke32(e + E_NEXT, __peek64(v + FV_ENT_FREE))
+    __poke64(v + FV_ENT_FREE, idx)
+    return 0
+}
+
+proc fat_link(v, dir, idx) {
+    alloc d := fs_ent(v, dir)
+    alloc e := fs_ent(v, idx)
+    __poke32(e + E_PARENT, dir)
+    __poke32(e + E_NEXT, __peek32(d + E_CHILD))
+    __poke32(d + E_CHILD, idx)
+    return 0
+}
+
+proc fat_unlink(v, idx) {
+    alloc at := fs_ent(v, __peek32(fs_ent(v, idx) + E_PARENT)) + E_CHILD
+    loop __peek32(at) != idx {
+        if __peek32(at) == 0 {
+            return 0
+        }
+        at := fs_ent(v, __peek32(at)) + E_NEXT
+    }
+    __poke32(at, __peek32(fs_ent(v, idx) + E_NEXT))
+    return 0
+}
+
+# Returns 0 or an error.
+proc fat_set_name(e, name, len) {
+    alloc keep := 0
+    if len > ENT_NAME_MAX {
+        keep := kmalloc(len + 1)
+        if keep == 0 {
+            return 0 - ENOMEM
+        }
+        __memcpy(keep, name, len)
+        __poke8(keep + len, 0)
+    }
+    if __peek8(e + E_NAME) == 0 { kfree(__peek64(e + E_LONG)) }
+    __memset(e + E_NAME, 0, ENT_NAME_MAX + 1)
+    if keep == 0 {
+        __memcpy(e + E_NAME, name, len)
+    } else {
+        __poke64(e + E_LONG, keep)
+    }
+    return 0
+}
+
+# Entry e gets the name of entry t, which has none after that.
+proc fat_move_name(e, t) {
+    if __peek8(e + E_NAME) == 0 { kfree(__peek64(e + E_LONG)) }
+    __memcpy(e + E_NAME, t + E_NAME, ENT_NAME_MAX + 1)
+    __memset(t + E_NAME, 0, ENT_NAME_MAX + 1)
+    return 0
+}
+
+# What a program sees as the mode: these volumes only know "do not write".
+proc fat_mode(attr) {
+    if (attr & DA_READONLY) != 0 {
+        return 0x16D                            # r-xr-xr-x
+    }
+    return 0x1ED                                # rwxr-xr-x
+}
+
+# Read a directory into the table, if that has not been done. Returns 0 or an
+# error.
+proc fat_load_dir(v, dir) {
+    if __peek8(fs_ent(v, dir) + E_LOADED) != 0 {
+        return 0
+    }
+    if __peek64(v + V_DEAD) != 0 {
+        return 0 - EIO
+    }
+    alloc name := __peek64(v + V_PAGE)          # FAT_NAME_MAX bytes and a NUL
+    alloc units := name + 1024
+    alloc r := fat_read_dir(v, dir, name, units)
+    if r == 0 - ENOMEM {
+        # Forget directories that nobody is looking at, and try again.
+        fat_drop_children(v, dir)
+        fat_forget(v, dir)
+        r := fat_read_dir(v, dir, name, units)
+    }
+    if r != 0 {
+        fat_drop_children(v, dir)
+        return r
+    }
+    __poke8(fs_ent(v, dir) + E_LOADED, 1)
+    return 0
+}
+
+proc fat_read_dir(v, dir, name, units) {
+    alloc slot := 0
+    alloc due := 0                              # which part of it comes next, 0 = none
+    alloc parts := 0
+    alloc sum := 0
+    loop slot < FAT_SLOTS_MAX {
+        alloc p := fat_slot(v, dir, slot)
+        if p == 0 {
+            if fat_slot_end != 0 { break }
+            return 0 - EIO
+        }
+        alloc mark := __peek8(p)
+        alloc attr := __peek8(p + DS_ATTR)
+        if mark == 0 {
+            break
+        }
+        slot += 1
+        if mark == 0xE5 {
+            due := 0
+            parts := 0
+            continue
+        }
+        if (attr & 0x3F) == DA_LONG {
+            alloc nr := mark & 0x3F
+            if (mark & 0x40) != 0 {
+                parts := nr
+                due := nr
+                sum := __peek8(p + 13)
+                __memset(units, 0, 1024)
+            }
+            if nr == 0 or nr > 20 or nr != due or __peek8(p + 13) != sum {
+                due := 0
+                parts := 0
+                continue
+            }
+            alloc u := 0
+            loop u < 13 {
+                __poke16(units + ((nr - 1) * 13 + u) * 2, __peek16(p + fat_unit_at(u)))
+                u += 1
+            }
+            due -= 1
+            continue
+        }
+        if parts != 0 and (due != 0 or fat_short_sum(p) != sum) {
+            parts := 0
+        }
+        if (attr & DA_LABEL) != 0 or mark == 46 {
+            if (attr & DA_LABEL) != 0 and dir == 0 { __memcpy(v + FV_LABEL, p, 11) }
+            parts := 0
+            continue
+        }
+        alloc len := 0
+        if parts != 0 {
+            len := fat_long_name(units, name)
+        }
+        if len == 0 {
+            parts := 0
+            len := fat_plain_name(p, name)
+        }
+        alloc cluster := __peek16(p + DS_CLUSTER_LO)
+        if __peek64(v + FV_BITS) == 32 { cluster := cluster | (__peek16(p + DS_CLUSTER_HI) << 16) }
+        alloc size := __peek32(p + DS_LEN)
+        alloc mtime := fat_time(__peek16(p + DS_DATE), __peek16(p + DS_TIME))
+        alloc is_dir := (attr & DA_DIR) != 0
+        if len == 0 or (is_dir and fat_above(v, dir, cluster)) {
+            fat_damaged(v)                      # a directory inside itself
+            parts := 0
+            continue
+        }
+        if cluster != 0 and (cluster < 2 or cluster > __peek64(v + FV_LAST)) {
+            fat_damaged(v)
+            cluster := 0
+            size := 0
+        }
+        alloc idx := fat_new_ent(v)
+        if idx < 0 {
+            return idx
+        }
+        alloc e := fs_ent(v, idx)
+        if fat_set_name(e, name, len) != 0 {
+            fat_drop_ent(v, idx)
+            return 0 - ENOMEM
+        }
+        __poke32(e + E_KIND, ENT_FILE)
+        if is_dir {
+            __poke32(e + E_KIND, ENT_DIR)
+            size := 0
+        }
+        __poke64(e + E_SIZE, size)
+        __poke64(e + E_MTIME, mtime)
+        __poke32(e + E_MODE, fat_mode(attr))
+        __poke32(e + E_CLUSTER, cluster)
+        __poke32(e + E_SLOT, slot - 1)
+        __poke8(e + E_LFN, parts)
+        __poke8(e + E_ATTR, attr)
+        fat_link(v, dir, idx)
+        parts := 0
+    }
+    return 0
+}
+
+# Whether this cluster is where `dir` or a directory above it starts.
+proc fat_above(v, dir, cluster) {
+    loop 1 {
+        if __peek32(fs_ent(v, dir) + E_CLUSTER) == cluster {
+            return 1
+        }
+        if dir == 0 {
+            return cluster == 0
+        }
+        dir := __peek32(fs_ent(v, dir) + E_PARENT)
+    }
+    return 0
+}
+
+# The long name in `units` as UTF-8. Returns its length, 0 when it is not one that
+# could be asked for.
+proc fat_long_name(units, name) {
+    alloc len := 0
+    alloc i := 0
+    loop i < 260 {
+        alloc c := __peek16(units + i * 2)
+        if c == 0 or i == FAT_UNITS_MAX {
+            break
+        }
+        i += 1
+        if c >= 0xD800 and c < 0xE000 {
+            alloc low := __peek16(units + i * 2)
+            if c < 0xDC00 and low >= 0xDC00 and low < 0xE000 {
+                c := 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                i += 1
+            } else {
+                c := 0xFFFD
+            }
+        }
+        if c == 47 {
+            return 0
+        }
+        len += utf_put(name + len, c)
+    }
+    __poke8(name + len, 0)
+    return len
+}
+
+# The name of a slot that has only a short one.
+proc fat_plain_name(p, name) {
+    alloc len := 0
+    alloc end := 8
+    loop end > 0 and __peek8(p + end - 1) == 32 {
+        end -= 1
+    }
+    alloc small := __peek8(p + DS_CASE)
+    alloc i := 0
+    loop i < 11 {
+        if i == 8 {
+            end := 11
+            loop end > 8 and __peek8(p + end - 1) == 32 {
+                end -= 1
+            }
+            if end > 8 {
+                __poke8(name + len, 46)
+                len += 1
+            }
+            small := small >> 1
+        }
+        if i < end {
+            alloc c := __peek8(p + i)
+            if i == 0 and c == 5 { c := 0xE5 }
+            if (small & 8) != 0 and c >= 65 and c <= 90 { c += 32 }
+            if c < 32 or c == 47 { c := 95 }
+            if c >= 0x80 { c := fat_oem(c) }
+            len += utf_put(name + len, c)
+        }
+        i += 1
+    }
+    __poke8(name + len, 0)
+    return len
+}
+
+# Short names are in the character set of the PC of 1981.
+proc fat_oem(c) {
+    alloc all := "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+    alloc p := omg_cstr(all)
+    alloc end := p + omg_slen(all)
+    alloc i := 0x80
+    loop i < c {
+        utf_next(p, end)
+        p += utf_len
+        i += 1
+    }
+    return utf_next(p, end)
+}
+
+proc fat_drop_children(v, dir) {
+    loop __peek32(fs_ent(v, dir) + E_CHILD) != 0 {
+        alloc idx := __peek32(fs_ent(v, dir) + E_CHILD)
+        fat_drop_children(v, idx)
+        __poke32(fs_ent(v, dir) + E_CHILD, __peek32(fs_ent(v, idx) + E_NEXT))
+        fat_drop_ent(v, idx)
+    }
+    __poke8(fs_ent(v, dir) + E_LOADED, 0)
+    return 0
+}
+
+# Make room in the table: forget what is in directories, except where somebody
+# is, has something open, or is on the way to `dir`.
+proc fat_forget(v, dir) {
+    alloc i := 0
+    loop i < __peek64(v + FV_ENT_USED) {
+        __poke8(fs_ent(v, i) + E_KEEP, i == 0)
+        i += 1
+    }
+    fat_keep(v, dir)
+    i := 0
+    loop i < __peek64(v + FV_ENT_USED) {
+        if __peek16(fs_ent(v, i) + E_HOLDS) != 0 { fat_keep(v, i) }
+        i += 1
+    }
+    i := 0
+    loop i < OF_MAX {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == v and __peek64(f + OF_ENT) > 0 {
+            fat_keep(v, __peek64(f + OF_ENT))
+        }
+        i += 1
+    }
+    fat_forget_in(v, 0)
+    return 0
+}
+
+proc fat_keep(v, idx) {
+    loop idx != 0 {
+        __poke8(fs_ent(v, idx) + E_KEEP, 1)
+        idx := __peek32(fs_ent(v, idx) + E_PARENT)
+    }
+    return 0
+}
+
+proc fat_forget_in(v, dir) {
+    alloc idx := __peek32(fs_ent(v, dir) + E_CHILD)
+    loop idx != 0 {
+        if __peek32(fs_ent(v, idx) + E_CHILD) != 0 {
+            alloc keep := 0
+            alloc c := __peek32(fs_ent(v, idx) + E_CHILD)
+            loop c != 0 {
+                if __peek8(fs_ent(v, c) + E_KEEP) != 0 { keep := 1 }
+                c := __peek32(fs_ent(v, c) + E_NEXT)
+            }
+            if keep == 0 and __peek16(fs_ent(v, idx) + E_HOLDS) == 0 {
+                fat_drop_children(v, idx)
+            } else {
+                fat_forget_in(v, idx)
+            }
+        }
+        idx := __peek32(fs_ent(v, idx) + E_NEXT)
+    }
+    return 0
+}
+
+# What fs_child does for one of these volumes.
+proc fat_child(v, dir, name, len) {
+    alloc r := fat_load_dir(v, dir)
+    if r != 0 {
+        return r
+    }
+    alloc idx := __peek32(fs_ent(v, dir) + E_CHILD)
+    loop idx != 0 {
+        alloc e := fs_ent(v, idx)
+        alloc other := fs_ent_name(e)
+        if fat_same(name, len, other, cstr_len(other)) != 0 {
+            return idx
+        }
+        idx := __peek32(e + E_NEXT)
+    }
+    return 0 - ENOENT
+}
+
+# n slots in a row that nothing is in, in a directory that is made longer if it
+# takes that. Returns the first or an error.
+proc fat_free_slots(v, dir, n) {
+    alloc slot := 0
+    alloc run := 0
+    alloc ended := 0
+    loop slot < FAT_SLOTS_MAX {
+        alloc p := fat_slot(v, dir, slot)
+        if p == 0 {
+            if fat_slot_end == 0 { return 0 - EIO }
+            alloc r := fat_lengthen(v, dir)
+            if r != 0 {
+                return r
+            }
+            continue
+        }
+        if ended == 0 and __peek8(p) == 0 { ended := 1 }
+        if ended != 0 or __peek8(p) == 0xE5 {
+            # After the end there may be anything. It has to say that it ends
+            # again after what is put here.
+            if ended != 0 and __peek8(p) != 0 {
+                __memset(p, 0, DS_SIZE)
+                fat_mark(v, fat_slot_sec, 1, BH_THEN)
+            }
+            run += 1
+            if run == n {
+                if ended != 0 { fat_end_slot(v, dir, slot + 1) }
+                return slot + 1 - n
+            }
+        } else {
+            run := 0
+        }
+        slot += 1
+    }
+    return 0 - ENOSPC
+}
+
+proc fat_end_slot(v, dir, slot) {
+    alloc p := 0
+    if slot < FAT_SLOTS_MAX { p := fat_slot(v, dir, slot) }
+    if p != 0 {
+        if __peek8(p) != 0 {
+            __memset(p, 0, DS_SIZE)
+            fat_mark(v, fat_slot_sec, 1, BH_THEN)
+        }
+    }
+    return 0
+}
+
+# One more cluster of empty slots.
+proc fat_lengthen(v, dir) {
+    if __peek32(fs_ent(v, dir) + E_CLUSTER) == 0 {
+        return 0 - ENOSPC                       # FAT12 and FAT16, the topmost one
+    }
+    # fat_slot has just been at its last cluster.
+    alloc last := __peek64(v + FV_CUR_C)
+    loop 1 {
+        alloc next := fat_get(v, last)
+        if next == FAT_END {
+            break
+        }
+        if next < 2 {
+            return 0 - EIO
+        }
+        last := next
+    }
+    alloc c := fat_take(v, last)
+    if c < 0 {
+        return c
+    }
+    return fat_clear(v, c)
+}
+
+proc fat_clear(v, c) {
+    alloc s := 0
+    loop s < __peek64(v + FV_SPC) {
+        alloc sec := fat_place(v, c) + s
+        alloc p := fat_sec(v, sec, 1, FAT_NEW, 0)
+        if p == 0 {
+            return 0 - EIO
+        }
+        __memset(p, 0, 512)
+        fat_mark(v, sec, 1, BH_FIRST)
+        s += 1
+    }
+    return 0
+}
+
+# Put a name into directory `dir`: the slots of the long one, if it takes that,
+# and the short one, whose slot gets the other 21 bytes from `like`. `short` is
+# the short name to use, or 0. Returns the slot of the short one, with fat_lfn
+# telling how many are before it, or an error.
+alloc fat_lfn          := 0
+
+proc fat_put_name(v, dir, name, len, like, short) {
+    alloc r := fat_check_name(name, len)
+    if r != 0 {
+        return r
+    }
+    alloc alias := fat_units + 1024
+    alloc rest := alias + 16
+    __memcpy(rest, like, DS_SIZE)
+    alloc long := 1
+    if short != 0 {
+        __memcpy(alias, short, 11)
+    } else {
+        long := fat_short(v, dir, name, len, alias)
+        if long < 0 {
+            return long
+        }
+    }
+    __memcpy(rest, alias, 11)
+    __poke8(rest + DS_CASE, 0)
+    alloc parts := 0
+    if long != 0 { parts := (fat_count + 12) // 13 }
+    alloc slot := fat_free_slots(v, dir, parts + 1)
+    if slot < 0 {
+        return slot
+    }
+    alloc sum := fat_short_sum(alias)
+    alloc k := 0
+    loop k <= parts {
+        alloc p := fat_slot(v, dir, slot + k)
+        if p == 0 {
+            return 0 - EIO
+        }
+        if k == parts {
+            __memcpy(p, rest, DS_SIZE)
+        } else {
+            alloc nr := parts - k
+            __memset(p, 255, DS_SIZE)
+            __poke8(p, nr | (0x40 * (k == 0)))
+            __poke8(p + DS_ATTR, DA_LONG)
+            __poke8(p + 12, 0)
+            __poke8(p + 13, sum)
+            __poke16(p + DS_CLUSTER_LO, 0)
+            alloc u := 0
+            loop u < 13 {
+                alloc at := (nr - 1) * 13 + u
+                if at < fat_count { __poke16(p + fat_unit_at(u), __peek16(fat_units + at * 2)) }
+                if at == fat_count { __poke16(p + fat_unit_at(u), 0) }
+                u += 1
+            }
+        }
+        fat_mark(v, fat_slot_sec, 1, BH_THEN)
+        k += 1
+    }
+    fat_lfn := parts
+    return slot + parts
+}
+
+# Take the name of something out of its directory.
+proc fat_erase(v, dir, slot, lfn) {
+    alloc s := slot - lfn
+    loop s <= slot {
+        alloc p := fat_slot(v, dir, s)
+        if p == 0 {
+            return 0 - EIO
+        }
+        __poke8(p, 0xE5)
+        fat_mark(v, fat_slot_sec, 1, BH_THEN)
+        s += 1
+    }
+    return 0
+}
+
+# === Making and Removing ====================================================
+
+# A new, empty file or directory. It is on the disk after the next commit.
+# Returns its number or an error.
+proc fat_create(v, dir, name, len, kind) {
+    alloc r := fat_begin(v)
+    if r != 0 {
+        return r
+    }
+    r := fat_load_dir(v, dir)
+    if r != 0 {
+        return r
+    }
+    alloc now := clock_unix()
+    alloc cluster := 0
+    alloc attr := DA_ARCHIVE
+    alloc like := kcalloc(DS_SIZE)
+    if like == 0 {
+        return 0 - ENOMEM
+    }
+    fat_put_time(like, now)
+    __poke16(like + DS_MADE_TIME, __peek16(like + DS_TIME))
+    __poke16(like + DS_MADE_DATE, __peek16(like + DS_DATE))
+    if kind == ENT_DIR {
+        attr := DA_DIR
+        cluster := fat_take(v, 0)
+        r := cluster
+        if cluster > 0 { r := fat_clear(v, cluster) }
+        if r == 0 { r := fat_dots(v, cluster, dir, like) }
+        if r != 0 {
+            kfree(like)
+            if cluster > 0 { fat_pend(v, cluster) }
+            return r
+        }
+    }
+    __poke8(like + DS_ATTR, attr)
+    fat_put_file(like, cluster, 0)
+    alloc idx := fat_new_ent(v)
+    if idx == 0 - ENOMEM {
+        fat_forget(v, dir)
+        idx := fat_new_ent(v)
+    }
+    r := idx
+    if idx > 0 { r := fat_set_name(fs_ent(v, idx), name, len) }
+    if r == 0 { r := fat_put_name(v, dir, name, len, like, 0) }
+    kfree(like)
+    if r < 0 {
+        if idx > 0 { fat_drop_ent(v, idx) }
+        fat_pend(v, cluster)
+        return r
+    }
+    alloc e := fs_ent(v, idx)
+    __poke32(e + E_KIND, kind)
+    __poke64(e + E_MTIME, now & (-2))
+    __poke32(e + E_MODE, fat_mode(attr))
+    __poke32(e + E_CLUSTER, cluster)
+    __poke32(e + E_SLOT, r)
+    __poke8(e + E_LFN, fat_lfn)
+    __poke8(e + E_ATTR, attr)
+    __poke8(e + E_LOADED, kind == ENT_DIR)
+    fat_link(v, dir, idx)
+    return idx
+}
+
+# The first two slots of a directory: itself, and the one it is in.
+proc fat_dots(v, cluster, parent, like) {
+    alloc p := fat_sec(v, fat_place(v, cluster), 1, FAT_READ, 0)
+    if p == 0 {
+        return 0 - EIO
+    }
+    alloc k := 0
+    loop k < 2 {
+        __memcpy(p, like, DS_SIZE)
+        __memset(p, 32, 11)
+        __memset(p, 46, k + 1)
+        __poke8(p + DS_ATTR, DA_DIR)
+        if k == 0 {
+            fat_put_file(p, cluster, 0)
+        } else {
+            fat_put_file(p, fat_dir_cluster(v, parent), 0)
+        }
+        p += DS_SIZE
+        k += 1
+    }
+    fat_mark(v, fat_place(v, cluster), 1, BH_FIRST)
+    return 0
+}
+
+# What ".." in a directory says about the one above: 0 for the topmost one.
+proc fat_dir_cluster(v, dir) {
+    if dir == 0 {
+        return 0
+    }
+    return __peek32(fs_ent(v, dir) + E_CLUSTER)
+}
+
+# Remove a file or an empty directory. The clusters of a file are given back when
+# its object is closed. Returns 0 or an error.
+proc fat_remove(v, idx) {
+    alloc r := fat_begin(v)
+    if r != 0 {
+        return r
+    }
+    alloc e := fs_ent(v, idx)
+    r := fat_erase(v, __peek32(e + E_PARENT), __peek32(e + E_SLOT), __peek8(e + E_LFN))
+    if r != 0 {
+        return r
+    }
+    if __peek32(e + E_KIND) == ENT_DIR {
+        fat_pend(v, __peek32(e + E_CLUSTER))
+    }
+    fat_unlink(v, idx)
+    fat_drop_ent(v, idx)
+    return fat_commit(v)
+}
+
+# Give entry idx another name in directory `dir`. `there` is what has that name
+# now, which goes away, or -1.
+proc fat_rename(v, idx, dir, name, len, there) {
+    alloc r := fat_begin(v)
+    if r != 0 {
+        return r
+    }
+    alloc e := fs_ent(v, idx)
+    alloc old_dir := __peek32(e + E_PARENT)
+    alloc old_slot := __peek32(e + E_SLOT)
+    alloc old_lfn := __peek8(e + E_LFN)
+    alloc like := kcalloc(DS_SIZE)
+    if like == 0 {
+        return 0 - ENOMEM
+    }
+    alloc p := fat_slot(v, old_dir, old_slot)
+    if p == 0 {
+        kfree(like)
+        return 0 - EIO
+    }
+    __memcpy(like, p, DS_SIZE)
+    alloc slot := 0
+    alloc lfn := 0
+    if there >= 0 and there != idx {
+        # The slot that has the name already gets the other file. That is one
+        # sector, so at every moment one of the two files has this name.
+        alloc t := fs_ent(v, there)
+        slot := __peek32(t + E_SLOT)
+        lfn := __peek8(t + E_LFN)
+        p := fat_slot(v, dir, slot)
+        if p == 0 {
+            kfree(like)
+            return 0 - EIO
+        }
+        alloc letters := __peek8(p + DS_CASE)       # which of its letters are small
+        __memcpy(p + 11, like + 11, DS_SIZE - 11)
+        __poke8(p + DS_CASE, letters)
+        fat_mark(v, fat_slot_sec, 1, BH_THEN)
+        fat_move_name(e, t)
+        if __peek32(t + E_KIND) == ENT_DIR { fat_pend(v, __peek32(t + E_CLUSTER)) }
+        fat_unlink(v, there)
+        fat_drop_ent(v, there)
+    } else {
+        alloc short := 0
+        if there == idx { short := like }
+        # First what may fail, and then what is changed: a file must not end up
+        # with two names.
+        alloc t := kcalloc(ENT_SIZE)
+        r := 0 - ENOMEM
+        if t != 0 { r := fat_set_name(t, name, len) }
+        if r == 0 { r := fat_put_name(v, dir, name, len, like, short) }
+        if r >= 0 {
+            slot := r
+            lfn := fat_lfn
+            fat_move_name(e, t)
+            r := 0
+        } elif t != 0 {
+            if __peek8(t + E_NAME) == 0 { kfree(__peek64(t + E_LONG)) }
+        }
+        kfree(t)
+    }
+    kfree(like)
+    if r < 0 {
+        return r
+    }
+    if old_dir != dir and __peek32(e + E_KIND) == ENT_DIR {
+        p := fat_sec(v, fat_place(v, __peek32(e + E_CLUSTER)), 1, FAT_READ, 0)
+        if p != 0 {
+            alloc up := fat_dir_cluster(v, dir)
+            fat_put_file(p + DS_SIZE, up, 0)
+            fat_mark(v, fat_place(v, __peek32(e + E_CLUSTER)), 1, BH_THEN)
+        }
+    }
+    fat_unlink(v, idx)
+    fat_link(v, dir, idx)
+    __poke32(e + E_SLOT, slot)
+    __poke8(e + E_LFN, lfn)
+    # For a moment it has both names, as the other way round it could have none.
+    # Only where all of it is in one sector there is no such moment.
+    alloc one := 0
+    if dir == old_dir and (slot >> 4) == (old_slot >> 4) and ((old_slot - old_lfn) >> 4) == (slot >> 4) {
+        one := (there >= 0 and there != idx) or ((slot - lfn) >> 4) == (slot >> 4)
+    }
+    if one == 0 { r := fat_commit(v) }
+    if r == 0 { r := fat_erase(v, old_dir, old_slot, old_lfn) }
+    if r == 0 { r := fat_commit(v) }
+    return r
+}
+
+proc fat_chmod(v, idx, mode) {
+    alloc r := fat_begin(v)
+    if r != 0 {
+        return r
+    }
+    alloc e := fs_ent(v, idx)
+    if idx == 0 {
+        return 0
+    }
+    alloc attr := __peek8(e + E_ATTR) & (255 ^ DA_READONLY)
+    if (mode & 0x80) == 0 { attr := attr | DA_READONLY }
+    alloc p := fat_slot(v, __peek32(e + E_PARENT), __peek32(e + E_SLOT))
+    if p == 0 {
+        return 0 - EIO
+    }
+    __poke8(p + DS_ATTR, attr)
+    fat_mark(v, fat_slot_sec, 1, BH_THEN)
+    __poke8(e + E_ATTR, attr)
+    __poke32(e + E_MODE, fat_mode(attr))
+    return fat_commit(v)
+}
+
+# === Mounting ===============================================================
+
+# Whether a boot sector is that of a FAT volume of at most `sectors` sectors.
+# Returns the number of bits in a FAT entry, or 0.
+proc fat_probe(b, sectors) {
+    if __peek16(b + 510) != 0xAA55 or __peek16(b + 11) != 512 {
+        return 0
+    }
+    if __peek8(b) != 0xEB and __peek8(b) != 0xE9 {
+        return 0
+    }
+    alloc spc := __peek8(b + 13)
+    if spc == 0 or (spc & (spc - 1)) != 0 or __peek16(b + 14) == 0 {
+        return 0
+    }
+    alloc fats := __peek8(b + 16)
+    if fats == 0 or fats > 4 or __peek8(b + 21) < 0xF0 {
+        return 0
+    }
+    alloc total := __peek16(b + 19)
+    if total == 0 { total := __peek32(b + 32) }
+    alloc size := __peek16(b + 22)
+    if size == 0 { size := __peek32(b + 36) }
+    alloc root := (__peek16(b + 17) + 15) >> 4
+    alloc data := __peek16(b + 14) + fats * size + root
+    if size == 0 or total > sectors or data >= total {
+        return 0
+    }
+    alloc clusters := __udiv(total - data, spc)
+    if clusters == 0 or clusters > 0x0FFFFFF5 {
+        return 0
+    }
+    alloc bits := 16
+    if __peek16(b + 22) == 0 {
+        bits := 32
+        if __peek16(b + 17) != 0 { return 0 }
+    } elif clusters < 4085 {
+        bits := 12
+    } elif clusters >= 65525 {
+        return 0
+    }
+    # There has to be an entry in the FAT for every cluster.
+    if ((clusters + 2) * bits + 4095) >> 12 > size {
+        return 0
+    }
+    return bits
+}
+
+proc fat_close_volume(v) {
+    if __peek64(v + V_ENTS) != 0 {
+        fat_drop_children(v, 0)
+        pmm_free_range(__peek64(v + V_ENTS), __peek64(v + V_TABLE))
+    }
+    alloc bufs := __peek64(v + FV_BUFS)
+    alloc i := 0
+    loop bufs != 0 and i < __peek64(v + FV_NBUFS) {
+        pmm_free_page(__peek64(bufs + i * BH_SIZE + BH_PAGE))
+        i += 1
+    }
+    kfree(bufs)
+    kfree(__peek64(v + FV_HASH))
+    kfree(__peek64(v + FV_SORT))
+    kfree(__peek64(v + FV_PEND))
+    if __peek64(v + V_BUF) != 0 { pmm_free_range(__peek64(v + V_BUF), FS_BOUNCE) }
+    pmm_free_page(__peek64(v + V_PAGE))
+    kfree(v)
+    return 0
+}
+
+# The volume of `sectors` sectors from `lba` on. Returns it, or 0 when it is not
+# FAT or there is no memory.
+proc fat_mount(disk, lba, sectors) {
+    alloc v := kcalloc(FV_SIZE)
+    if fat_units == 0 { fat_units := kcalloc(1024 + 16 + DS_SIZE) }
+    if v == 0 or fat_units == 0 {
+        kfree(v)
+        return 0
+    }
+    alloc n := pmm_free_pages >> 4
+    if n > FAT_BUFS_MAX { n := FAT_BUFS_MAX }
+    if n < FAT_BUFS_MIN { n := FAT_BUFS_MIN }
+    __poke64(v + V_KIND, VOL_FAT)
+    __poke64(v + V_DISK, disk)
+    __poke64(v + V_LBA, lba)
+    __poke64(v + V_SECTORS, sectors)
+    __poke64(v + V_MARK, -1)
+    __poke64(v + V_TABLE, FAT_ENTS_MIN // ENT_PER_BLOCK)
+    __poke64(v + V_ENTRIES, FAT_ENTS_MIN)
+    __poke64(v + V_ENTS, pmm_alloc_pages(FAT_ENTS_MIN // ENT_PER_BLOCK))
+    __poke64(v + V_BUF, pmm_alloc_pages(FS_BOUNCE))
+    __poke64(v + V_PAGE, pmm_alloc_page())
+    __poke64(v + FV_NBUFS, n)
+    __poke64(v + FV_BUFS, kcalloc(n * BH_SIZE))
+    __poke64(v + FV_HASH, kcalloc(n * 2))
+    __poke64(v + FV_SORT, kmalloc(n * 8))
+    __poke64(v + FV_PEND, kmalloc(FAT_PEND_MAX * 4))
+    alloc ok := __peek64(v + V_ENTS) != 0 and __peek64(v + V_BUF) != 0 and __peek64(v + V_PAGE) != 0
+    if __peek64(v + FV_BUFS) == 0 or __peek64(v + FV_HASH) == 0 { ok := 0 }
+    if __peek64(v + FV_SORT) == 0 or __peek64(v + FV_PEND) == 0 { ok := 0 }
+    if ok != 0 { ok := fat_read_boot(v) }
+    if ok == 0 {
+        fat_close_volume(v)
+        return 0
+    }
+    alloc root := __peek64(v + V_ENTS)
+    __memset(root, 0, FAT_ENTS_MIN * ENT_SIZE)
+    __poke32(root + E_KIND, ENT_DIR)
+    __poke32(root + E_MODE, 0x1ED)
+    __poke32(root + E_CLUSTER, __peek64(v + FV_CUR_C))
+    __poke64(v + FV_CUR_C, 0)
+    __poke64(v + FV_ENT_USED, 1)
+    # Nothing can be done with a volume whose topmost directory cannot be read.
+    if fat_load_dir(v, 0) != 0 {
+        fat_close_volume(v)
+        return 0
+    }
+    return v
+}
+
+# What the boot sector says. Leaves the cluster of the topmost directory in
+# FV_CUR_C.
+proc fat_read_boot(v) {
+    alloc b := fat_sec(v, 0, 1, FAT_READ, 32)
+    if b == 0 {
+        return 0
+    }
+    alloc bits := fat_probe(b, __peek64(v + V_SECTORS))
+    if bits == 0 {
+        return 0
+    }
+    alloc spc := __peek8(b + 13)
+    alloc fats := __peek8(b + 16)
+    alloc total := __peek16(b + 19)
+    if total == 0 { total := __peek32(b + 32) }
+    alloc size := __peek16(b + 22)
+    alloc fat := __peek16(b + 14)
+    alloc slots := __peek16(b + 17)
+    alloc info := 0
+    alloc used := 0
+    alloc root := 0
+    alloc state := __peek8(b + 0x25)
+    __memcpy(v + FV_LABEL, b + 43, 11)
+    if bits == 32 {
+        size := __peek32(b + 36)
+        state := __peek8(b + 0x41)
+        root := __peek32(b + 44)
+        info := __peek16(b + 48)
+        __memcpy(v + FV_LABEL, b + 71, 11)
+        # Bit 7: only the FAT with this number is kept up to date.
+        if (__peek16(b + 40) & 0x80) != 0 {
+            used := __peek16(b + 40) & 15
+            if used >= fats { return 0 }
+            fats := 1
+        }
+    }
+    alloc rest := fat + __peek8(b + 16) * size
+    alloc shift := 9
+    loop (1 << shift) < spc * 512 {
+        shift += 1
+    }
+    __poke64(v + V_SECTORS, total)
+    __poke64(v + FV_BITS, bits)
+    __poke64(v + FV_FAT, fat + used * size)
+    __poke64(v + FV_FAT_SIZE, size)
+    __poke64(v + FV_COPIES, fats - 1)
+    __poke64(v + FV_ROOT_SEC, rest)
+    __poke64(v + FV_ROOT_SLOTS, slots)
+    __poke64(v + FV_DATA, rest + ((slots + 15) >> 4))
+    __poke64(v + FV_SPC, spc)
+    __poke64(v + FV_SHIFT, shift)
+    __poke64(v + FV_LAST, __udiv(total - __peek64(v + FV_DATA), spc) + 1)
+    __poke64(v + FV_CUR_C, root)
+    __poke64(v + FV_FREE, -1)
+    __poke64(v + FV_NEXT, 2)
+    if bits == 32 and (root < 2 or root > __peek64(v + FV_LAST)) {
+        return 0
+    }
+    # It was not switched off or pulled out as it should have been.
+    alloc p := fat_sec(v, __peek64(v + FV_FAT), 1, FAT_READ, 32)
+    if p == 0 {
+        return 0
+    }
+    if (state & 1) != 0 { __poke64(v + FV_UNCLEAN, 1) }
+    if bits == 32 and (__peek32(p + 4) & 0x08000000) == 0 { __poke64(v + FV_UNCLEAN, 1) }
+    if bits == 16 and (__peek16(p + 2) & 0x8000) == 0 { __poke64(v + FV_UNCLEAN, 1) }
+    if info != 0 and info < fat {
+        p := fat_sec(v, info, 1, FAT_READ, 0)
+        if p != 0 {
+            if __peek32(p) == 0x41615252 and __peek32(p + 484) == 0x61417272 {
+                __poke64(v + FV_INFO, info)
+                alloc free := __peek32(p + 488)
+                alloc next := __peek32(p + 492)
+                if free <= __peek64(v + FV_LAST) - 1 { __poke64(v + FV_FREE, free) }
+                if next >= 2 and next <= __peek64(v + FV_LAST) { __poke64(v + FV_NEXT, next) }
+            }
+        }
+    }
+    # Better to count than to believe it, where that takes no time (fat_rest).
+    if size <= FAT_COUNT_MAX or __peek64(v + FV_UNCLEAN) != 0 {
+        __poke64(v + FV_FREE, -1)
+    }
+    return 1
+}

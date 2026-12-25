@@ -12,7 +12,7 @@ alloc DISK_NVME        := 3
 alloc DISK_USB         := 4
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 104
+alloc DISK_STRIDE      := 112
 alloc DK_KIND          := 0             # 0 when it has been unplugged
 alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
@@ -21,6 +21,7 @@ alloc DK_MODEL         := 32            # 40 characters + NUL
 alloc DK_OMGFS         := 80            # it has a file system of ours
 alloc DK_NEW           := 88            # disk_on_news has not looked at it yet
 alloc DK_LOST          := 96            # for disks that come and go: disk_lose
+alloc DK_LOOK          := 104           # mount_new_disks has not looked at it yet
 
 alloc DISK_SHUTDOWN_US := 30_000_000
 
@@ -46,7 +47,7 @@ proc disk_ptr(idx) {
 # must not end up on another disk by themselves (disk_on_news).
 proc disk_add(kind, unit, port, sectors, model_cstr) {
     alloc idx := 0
-    loop idx < disk_count and (__peek64(disk_ptr(idx) + DK_UNIT) != 0 or disk_present(disk_ptr(idx)) != 0 or disk_ptr(idx) == disk_fs) {
+    loop idx < disk_count and (__peek64(disk_ptr(idx) + DK_UNIT) != 0 or disk_present(disk_ptr(idx)) != 0 or disk_ptr(idx) == disk_fs or mount_uses(disk_ptr(idx)) != 0) {
         idx += 1
     }
     if disk_table == 0 or idx >= DISK_MAX {
@@ -62,6 +63,7 @@ proc disk_add(kind, unit, port, sectors, model_cstr) {
     __poke64(d + DK_PORT, port)
     __poke64(d + DK_SECTORS, sectors)
     __poke64(d + DK_NEW, 1)
+    __poke64(d + DK_LOOK, 1)
     cstr_copy(d + DK_MODEL, model_cstr, 41)
     disk_lose(d)
     if idx == disk_count {
@@ -92,6 +94,7 @@ proc disk_remove(d) {
         __poke64(d + DK_KIND, 0)
         __poke64(d + DK_OMGFS, 0)
         __poke64(d + DK_NEW, 0)
+        mount_lost(d)
     }
     return 0
 }
@@ -211,15 +214,20 @@ proc disk_release() {
     return 0
 }
 
+# How many sectors can be used.
+proc disk_room(d) {
+    if __peek64(d + DK_SECTORS) == 0 {
+        return 1 << 28                  # as far as ATA PIO can count
+    }
+    return __peek64(d + DK_SECTORS)
+}
+
 proc disk_io(d, writing, lba, count, buf) {
     if disk_present(d) == 0 or buf == 0 or count <= 0 or lba < 0 {
         return 0
     }
     alloc kind := __peek64(d + DK_KIND)
-    alloc limit := __peek64(d + DK_SECTORS)
-    if limit == 0 {
-        limit := 1 << 28                # as far as ATA PIO can count
-    }
+    alloc limit := disk_room(d)
     if count > limit or lba > limit - count {
         return 0
     }
@@ -243,8 +251,8 @@ proc disk_io(d, writing, lba, count, buf) {
     return ok
 }
 
-# Everything below is about the disk with the file system, and returns 1 when all
-# of it worked and 0 when not.
+# These are about the disk with the file system, and return 1 when all of it worked
+# and 0 when not.
 
 proc disk_read(lba, count, buf) {
     return disk_io(disk_fs, 0, lba, count, buf)
@@ -260,31 +268,38 @@ proc disk_write_nf(lba, count, buf) {
     return disk_io(disk_fs, 1, lba, count, buf)
 }
 
-# How often the disk may have lost what was in its cache so far.
 proc disk_mark() {
-    if disk_fs == 0 {
+    return disk_mark_on(disk_fs)
+}
+
+proc disk_flush(mark) {
+    return disk_flush_on(disk_fs, mark)
+}
+
+# How often a disk may have lost what was in its cache so far.
+proc disk_mark_on(d) {
+    if d == 0 {
         return 0
     }
-    alloc kind := __peek64(disk_fs + DK_KIND)
+    alloc kind := __peek64(d + DK_KIND)
     if kind == DISK_AHCI {
-        return __peek64(__peek64(disk_fs + DK_UNIT) + AP_LOST)
+        return __peek64(__peek64(d + DK_UNIT) + AP_LOST)
     }
     if kind == DISK_NVME {
-        return nvme_lost(__peek64(disk_fs + DK_UNIT))
+        return nvme_lost(__peek64(d + DK_UNIT))
     }
     if kind == DISK_USB or kind == 0 {
-        return __peek64(disk_fs + DK_LOST)
+        return __peek64(d + DK_LOST)
     }
     return ata_lost
 }
 
-# Returns 1 when everything written since disk_mark() returned `mark` is on the
+# Returns 1 when everything written since disk_mark_on(d) returned `mark` is on the
 # medium. When it returns 0 any of it may be lost, and flushing again does not
 # bring it back: the disk may have dropped it and have nothing left to flush.
 # That is also why it is not enough that this one flush works, when the disk was
 # gone for a moment or somebody else's flush failed in between.
-proc disk_flush(mark) {
-    alloc d := disk_fs
+proc disk_flush_on(d, mark) {
     if d == 0 {
         return 0
     }
@@ -300,7 +315,7 @@ proc disk_flush(mark) {
     } elif kind == DISK_ATA {
         ok := ata_flush()
     }
-    if disk_mark() != mark {
+    if disk_mark_on(d) != mark {
         ok := 0
     }
     disk_release()

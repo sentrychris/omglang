@@ -1,0 +1,755 @@
+# tools/os/kernel/mount.omg
+#
+# Where a disk is divided and what is where in the tree of files (raw-mode
+# x86-64): partition tables (MBR with logical partitions, and GPT), the volumes
+# besides the one with the root directory, and USB disks, which get a directory
+# in /media by themselves.
+#
+# A volume is at a name in a directory (V_UP, V_NAME), whether or not something
+# else has that name. Nothing on the disk with the directory changes for it.
+
+# === Partitions =============================================================
+#
+# part_scan reads a disk every time and fills in rows like these. Nothing keeps
+# them, so nothing has to be told when a disk is divided anew.
+
+alloc PA_DISK          := 0
+alloc PA_NR            := 8               # from 1, as Linux counts; 0 = the whole disk
+alloc PA_LBA           := 16
+alloc PA_SECTORS       := 24
+alloc PA_EFI           := 32              # the one that UEFI starts from
+alloc PA_HAS           := 40              # PART_*, what is in it
+alloc PA_BITS          := 48              # of a FAT
+alloc PA_LABEL         := 56              # 11 characters and a NUL
+alloc PA_SIZE          := 72
+alloc PART_MAX         := 64              # of one disk
+
+alloc PART_OTHER       := 0
+alloc PART_OMGFS       := 1
+alloc PART_FAT         := 2
+
+alloc GPT_MAGIC        := 0x5452415020494645             # "EFI PART"
+alloc GPT_EFI_LO       := 0x11D2F81FC12A7328             # its type, as 16 bytes
+alloc GPT_EFI_HI       := 0x3BC93EC9A0004BBA
+alloc GPT_ARRAY_MAX    := 128             # sectors
+
+# Fill `rows` with the partitions of disk d, in the order of its table. Returns
+# how many there are, or -1 when the disk cannot be read.
+proc part_scan(d, rows) {
+    alloc b := pmm_alloc_page()
+    if b == 0 {
+        return -1
+    }
+    alloc n := 0
+    if disk_io(d, 0, 0, 1, b) == 0 {
+        pmm_free_page(b)
+        return -1
+    }
+    alloc gpt := 0
+    if fat_probe(b, disk_room(d)) != 0 and part_has_table(b) == 0 {
+        # No table at all: sticks can be like that.
+        n := part_add(rows, n, d, 0, 0, disk_room(d), 0)
+    } elif __peek16(b + 510) == 0xAA55 {
+        alloc i := 0
+        loop i < 4 {
+            if __peek8(b + 446 + i * 16 + 4) == 0xEE { gpt := 1 }
+            i += 1
+        }
+        if gpt != 0 { n := part_gpt(d, rows, b) }
+        if gpt == 0 or n < 0 { n := part_mbr(d, rows, b) }
+    }
+    alloc k := 0
+    loop k < n {
+        part_look(rows + k * PA_SIZE, b)
+        k += 1
+    }
+    pmm_free_page(b)
+    return n
+}
+
+# Whether a sector that could be the first one of a FAT volume has a table of
+# partitions. Then the volume is what was on the disk before it was divided, and
+# writing to it would damage what is there now.
+proc part_has_table(b) {
+    alloc n := 0
+    alloc i := 0
+    loop i < 4 {
+        alloc e := b + 446 + i * 16
+        if (__peek8(e) & 0x7F) != 0 {
+            return 0                            # that is text or a program
+        }
+        if __peek8(e + 4) != 0 and __peek32(e + 8) != 0 and __peek32(e + 12) != 0 { n += 1 }
+        i += 1
+    }
+    return n != 0
+}
+
+proc part_add(rows, n, d, nr, lba, sectors, efi) {
+    if n >= PART_MAX or sectors <= 0 or lba < 0 or lba >= disk_room(d) {
+        return n
+    }
+    if sectors > disk_room(d) - lba {
+        return n
+    }
+    alloc r := rows + n * PA_SIZE
+    __memset(r, 0, PA_SIZE)
+    __poke64(r + PA_DISK, d)
+    __poke64(r + PA_NR, nr)
+    __poke64(r + PA_LBA, lba)
+    __poke64(r + PA_SECTORS, sectors)
+    __poke64(r + PA_EFI, efi)
+    return n + 1
+}
+
+proc part_mbr(d, rows, b) {
+    alloc n := 0
+    alloc i := 0
+    alloc outer := 0
+    loop i < 4 {
+        alloc e := b + 446 + i * 16
+        alloc type := __peek8(e + 4)
+        alloc lba := __peek32(e + 8)
+        alloc sectors := __peek32(e + 12)
+        i += 1
+        if type == 0 or type == 0xEE or lba == 0 or (__peek8(e) & 0x7F) != 0 {
+            continue
+        }
+        if type == 0x05 or type == 0x0F or type == 0x85 {
+            if outer == 0 { outer := lba }
+            continue
+        }
+        n := part_add(rows, n, d, i, lba, sectors, type == 0xEF)
+    }
+    # The logical ones: each has a sector like this one, with where it is and
+    # where the next of these sectors is.
+    alloc nr := 5
+    alloc at := outer
+    loop at != 0 and nr < 5 + PART_MAX {
+        if disk_io(d, 0, at, 1, b) == 0 {
+            break
+        }
+        if __peek16(b + 510) != 0xAA55 {
+            break
+        }
+        if __peek8(b + 450) != 0 and __peek32(b + 454) != 0 {
+            n := part_add(rows, n, d, nr, at + __peek32(b + 454), __peek32(b + 458), __peek8(b + 450) == 0xEF)
+        }
+        nr += 1
+        alloc next := __peek32(b + 470)
+        if __peek8(b + 466) == 0 or next == 0 {
+            break
+        }
+        at := outer + next
+    }
+    return n
+}
+
+# Returns how many there are, or -1 when neither the table nor the copy of it at
+# the end of the disk is whole.
+proc part_gpt(d, rows, b) {
+    alloc n := part_gpt_at(d, rows, b, 1)
+    if n < 0 and __peek64(d + DK_SECTORS) != 0 {
+        n := part_gpt_at(d, rows, b, __peek64(d + DK_SECTORS) - 1)
+    }
+    if n < 0 {
+        ser_puts("[OMG-OS] WARN: a disk has a damaged partition table\n")
+        # The first sector again, for part_mbr. It has nothing but the type 0xEE.
+        disk_io(d, 0, 0, 1, b)
+    }
+    return n
+}
+
+proc part_gpt_at(d, rows, b, lba) {
+    if disk_io(d, 0, lba, 1, b) == 0 {
+        return -1
+    }
+    alloc size := __peek32(b + 12)
+    if __peek64(b) != GPT_MAGIC or size < 92 or size > 512 or __peek64(b + 24) != lba {
+        return -1
+    }
+    alloc crc := __peek32(b + 16)
+    __poke32(b + 16, 0)
+    if fs_crc(b, size) != crc {
+        return -1
+    }
+    alloc start := __peek64(b + 72)
+    alloc count := __peek32(b + 80)
+    alloc each := __peek32(b + 84)
+    crc := __peek32(b + 88)
+    if each < 128 or each > 4096 or count == 0 or count > 1024 or (each & 7) != 0 {
+        return -1
+    }
+    alloc sectors := (count * each + 511) >> 9
+    if sectors > GPT_ARRAY_MAX {
+        return -1
+    }
+    alloc a := pmm_alloc_pages((sectors + 7) >> 3)
+    if a == 0 {
+        return -1
+    }
+    alloc n := -1
+    if disk_io(d, 0, start, sectors, a) != 0 {
+        if fs_crc(a, count * each) == crc {
+            n := 0
+            alloc i := 0
+            loop i < count {
+                alloc e := a + i * each
+                alloc first := __peek64(e + 32)
+                alloc last := __peek64(e + 40)
+                if (__peek64(e) | __peek64(e + 8)) != 0 and first > 0 and last >= first {
+                    n := part_add(rows, n, d, i + 1, first, last - first + 1, __peek64(e) == GPT_EFI_LO and __peek64(e + 8) == GPT_EFI_HI)
+                }
+                i += 1
+            }
+        }
+    }
+    pmm_free_range(a, (sectors + 7) >> 3)
+    return n
+}
+
+# What is in it, going by its first sector.
+proc part_look(r, b) {
+    if disk_io(__peek64(r + PA_DISK), 0, __peek64(r + PA_LBA), 1, b) == 0 {
+        return 0
+    }
+    alloc bits := fat_probe(b, __peek64(r + PA_SECTORS))
+    if bits != 0 {
+        __poke64(r + PA_HAS, PART_FAT)
+        __poke64(r + PA_BITS, bits)
+        if bits == 32 {
+            __memcpy(r + PA_LABEL, b + 71, 11)
+        } else {
+            __memcpy(r + PA_LABEL, b + 43, 11)
+        }
+    } elif __peek64(b + SB_MAGIC) == FS_SB_MAGIC {
+        __poke64(r + PA_HAS, PART_OMGFS)
+    }
+    return 0
+}
+
+# === Names of Disks =========================================================
+
+# Like on Linux: sda, sdb and so on, and nvme0n1 for NVMe.
+proc disk_name(d, buf) {
+    if __peek64(d + DK_KIND) == DISK_NVME {
+        cstr_copy_omg(buf, "nvme", 32)
+        fmt_dec(buf + cstr_len(buf), __peek64(d + DK_PORT))
+        cstr_append_char(buf, 110, 32)
+        fmt_dec(buf + cstr_len(buf), __peek64(__peek64(d + DK_UNIT) + ND_NSID))
+        return 0
+    }
+    alloc n := 0
+    alloc i := 0
+    loop disk_ptr(i) != d and i < disk_count {
+        if __peek64(disk_ptr(i) + DK_KIND) != DISK_NVME { n += 1 }
+        i += 1
+    }
+    cstr_copy_omg(buf, "sd", 32)
+    if n >= 26 {
+        cstr_append_char(buf, 97, 32)
+        n -= 26
+    }
+    cstr_append_char(buf, 97 + n, 32)
+    return 0
+}
+
+# With the number of the partition, "sda1" or "nvme0n1p1".
+proc part_name(r, buf) {
+    alloc d := __peek64(r + PA_DISK)
+    disk_name(d, buf)
+    if __peek64(r + PA_NR) != 0 {
+        if __peek64(d + DK_KIND) == DISK_NVME { cstr_append_char(buf, 112, 32) }
+        fmt_dec(buf + cstr_len(buf), __peek64(r + PA_NR))
+    }
+    return 0
+}
+
+# Find the partition with this name, which may start with "/dev/", and put its row
+# at `out`. Returns 1 when there is one.
+proc part_find(name, out) {
+    if cstr_starts_omg(name, "/dev/") != 0 { name += 5 }
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc buf := kcalloc(32)
+    alloc found := 0
+    alloc i := 0
+    loop i < disk_count and rows != 0 and buf != 0 and found == 0 {
+        alloc d := disk_ptr(i)
+        i += 1
+        if disk_present(d) == 0 {
+            continue
+        }
+        disk_name(d, buf)
+        if __memcmp(buf, name, cstr_len(buf)) != 0 {
+            continue
+        }
+        alloc n := part_scan(d, rows)
+        alloc k := 0
+        loop k < n and found == 0 {
+            part_name(rows + k * PA_SIZE, buf)
+            if cstr_eq(buf, name) != 0 {
+                __memcpy(out, rows + k * PA_SIZE, PA_SIZE)
+                found := 1
+            }
+            k += 1
+        }
+    }
+    kfree(rows)
+    kfree(buf)
+    return found
+}
+
+# One line about a partition: "sdb1, 512 MiB, FAT32, STICK".
+proc part_describe(r, buf, max) {
+    part_name(r, buf)
+    cstr_cat_omg(buf, ", ", max)
+    alloc mib := __lsr(__peek64(r + PA_SECTORS) + 1024, 11)
+    if mib >= 10240 {
+        fmt_dec(buf + cstr_len(buf), __lsr(mib + 512, 10))
+        cstr_cat_omg(buf, " GiB", max)
+    } else {
+        fmt_dec(buf + cstr_len(buf), mib)
+        cstr_cat_omg(buf, " MiB", max)
+    }
+    if __peek64(r + PA_HAS) == PART_OMGFS { cstr_cat_omg(buf, ", OMGFS", max) }
+    if __peek64(r + PA_HAS) == PART_FAT {
+        cstr_cat_omg(buf, ", FAT", max)
+        fmt_dec(buf + cstr_len(buf), __peek64(r + PA_BITS))
+    }
+    if __peek64(r + PA_EFI) != 0 { cstr_cat_omg(buf, ", for UEFI", max) }
+    alloc at := cstr_len(buf)
+    cstr_cat_omg(buf, ", ", max)
+    if mount_label(r + PA_LABEL, buf + at + 2, max - at - 2) == 0 { __poke8(buf + at, 0) }
+    return 0
+}
+
+# === The Table of Volumes ===================================================
+
+alloc mount_news       := 0               # a disk with a volume on it is gone
+alloc mount_look       := 1               # nobody has looked at the disks yet
+
+# The topmost directory of the volume that is at this name in `dir`, or -1.
+proc mount_at(dir, name, len) {
+    alloc any_case := 0                         # as for everything in a FAT directory
+    if fs_vol_of(dir) != 0 { any_case := __peek64(fs_vol_of(dir) + V_KIND) == VOL_FAT }
+    alloc i := 1
+    loop i < VOL_MAX and fs_vols != 0 {
+        alloc v := __peek64(fs_vols + i * 8)
+        if v != 0 {
+            if __peek64(v + V_UP) == dir and any_case != 0 {
+                if fat_same(name, len, v + V_NAME, cstr_len(v + V_NAME)) != 0 { return i << NODE_SHIFT }
+            } elif __peek64(v + V_UP) == dir and cstr_len(v + V_NAME) == len {
+                if __memcmp(v + V_NAME, name, len) == 0 { return i << NODE_SHIFT }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+# Whether part of these sectors belongs to a volume that is in use.
+proc mount_overlaps(d, lba, sectors) {
+    alloc i := 0
+    loop i < VOL_MAX {
+        alloc v := fs_vol_of(i << NODE_SHIFT)
+        if v != 0 {
+            if __peek64(v + V_RAM) == 0 and __peek64(v + V_DEAD) == 0 and __peek64(v + V_DISK) == d {
+                if lba < __peek64(v + V_LBA) + __peek64(v + V_SECTORS) and __peek64(v + V_LBA) < lba + sectors {
+                    return 1
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Whether a volume still refers to a row of the table of disks. disk_add must not
+# give that to another disk then.
+proc mount_uses(d) {
+    alloc i := 1
+    loop i < VOL_MAX and fs_vols != 0 {
+        alloc v := __peek64(fs_vols + i * 8)
+        if v != 0 {
+            if __peek64(v + V_DISK) == d { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# A disk has been pulled out. Its volumes stay where they are for now, but every
+# use of them fails: whoever is in the middle of something must not lose them.
+proc mount_lost(d) {
+    alloc i := 1
+    loop i < VOL_MAX and fs_vols != 0 {
+        alloc v := __peek64(fs_vols + i * 8)
+        if v != 0 {
+            if __peek64(v + V_DISK) == d {
+                __poke64(v + V_DEAD, 1)
+                mount_news := 1
+            }
+        }
+        i += 1
+    }
+    if mount_news != 0 { sched_wake(CHAN_DESKTOP) }
+    return 0
+}
+
+# Put what is in the partition of row r into the tree: at `name` in directory
+# `up`, or, when `name` is 0, at a name made from its label. Returns the topmost
+# directory of the new volume, or an error.
+proc mount_part(r, up, name) {
+    fs_enter()
+    alloc k := 1
+    loop k < VOL_MAX and __peek64(fs_vols + k * 8) != 0 {
+        k += 1
+    }
+    alloc d := __peek64(r + PA_DISK)
+    alloc err := 0
+    if k == VOL_MAX {
+        err := 0 - EMFILE
+    } elif mount_overlaps(d, __peek64(r + PA_LBA), __peek64(r + PA_SECTORS)) != 0 {
+        err := 0 - EBUSY
+    } elif name != 0 {
+        if cstr_len(name) > ENT_NAME_MAX { err := 0 - ENAMETOOLONG }
+    }
+    alloc v := 0
+    if err == 0 {
+        if __peek64(r + PA_HAS) == PART_FAT {
+            v := fat_mount(d, __peek64(r + PA_LBA), __peek64(r + PA_SECTORS))
+        } elif __peek64(r + PA_HAS) == PART_OMGFS {
+            v := fs_mount_disk(d, __peek64(r + PA_LBA), __peek64(r + PA_SECTORS))
+        }
+        if v == 0 { err := 0 - EINVAL }
+    }
+    if err != 0 {
+        fs_leave()
+        return err
+    }
+    if name != 0 {
+        cstr_copy(v + V_NAME, name, ENT_NAME_MAX + 1)
+    } else {
+        mount_choose_name(v, r, up)
+    }
+    __poke64(v + V_ID, k << NODE_SHIFT)
+    __poke64(v + V_UP, fs_hold(up))
+    __poke64(fs_vols + k * 8, v)
+    fs_leave()
+    return k << NODE_SHIFT
+}
+
+# The same for a directory that is there, which cannot be seen until the volume is
+# taken out again. What is in it stays as it is.
+proc mount_over(r, dir, path) {
+    fs_enter()
+    alloc node := fs_find(dir, path)
+    if node >= 0 {
+        if fs_is_dir(node) == 0 {
+            node := 0 - ENOTDIR
+        } elif (node & NODE_MASK) == 0 {
+            node := 0 - EBUSY                   # the root, or there is one already
+        } else {
+            node := mount_part(r, fs_up(node), fs_name(node))
+        }
+    }
+    fs_leave()
+    return node
+}
+
+# Take out the volume whose topmost directory has this path, or that is on the
+# partition with this name.
+proc mount_out(dir, path) {
+    fs_enter()
+    alloc node := -1
+    alloc r := kcalloc(PA_SIZE)
+    if r != 0 {
+        if part_find(path, r) != 0 { node := mount_of(__peek64(r + PA_DISK), __peek64(r + PA_LBA)) }
+    }
+    kfree(r)
+    if node < 0 { node := fs_find(dir, path) }
+    if node >= 0 { node := mount_drop(node, 0) }
+    fs_leave()
+    return node
+}
+
+# The topmost directory of the volume that starts at this sector, or -1.
+proc mount_of(d, lba) {
+    alloc i := 0
+    loop i < VOL_MAX {
+        alloc v := fs_vol_of(i << NODE_SHIFT)
+        if v != 0 {
+            if __peek64(v + V_RAM) == 0 and __peek64(v + V_DISK) == d and __peek64(v + V_LBA) == lba {
+                return i << NODE_SHIFT
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+# The label without the spaces at its end, and with nothing in it that is hard to
+# type. Returns its length, 0 when there is none.
+proc mount_label(label, out, max) {
+    alloc n := 0
+    alloc keep := 0
+    __poke8(out, 0)
+    if __memcmp(label, omg_cstr("NO NAME    "), 11) == 0 {
+        return 0
+    }
+    loop n < 11 and n < max - 1 {
+        alloc c := __peek8(label + n)
+        if c == 0 {
+            break
+        }
+        if c <= 32 or c >= 127 or c == 47 { c := 95 }
+        __poke8(out + n, c)
+        n += 1
+        if __peek8(label + n - 1) > 32 { keep := n }
+    }
+    __poke8(out + keep, 0)
+    return keep
+}
+
+proc mount_choose_name(v, r, up) {
+    alloc name := v + V_NAME
+    alloc label := r + PA_LABEL
+    if __peek64(v + V_KIND) == VOL_FAT { label := v + FV_LABEL }
+    if mount_label(label, name, 32) == 0 { part_name(r, name) }
+    if cstr_eq_omg(name, ".") != 0 or cstr_eq_omg(name, "..") != 0 { part_name(r, name) }
+    alloc len := cstr_len(name)
+    alloc nr := 2
+    loop fs_child(up, name, cstr_len(name)) >= 0 {
+        __poke8(name + len, 45)
+        fmt_dec(name + len + 1, nr)
+        nr += 1
+    }
+    return 0
+}
+
+# Take a volume out of the tree. Without `force` it must not be in use, and what
+# was changed is on the disk first. Returns 0 or an error.
+proc mount_drop(node, force) {
+    fs_enter()
+    alloc k := node >> NODE_SHIFT
+    alloc v := fs_vol_of(node)
+    if v == 0 or k == 0 or (node & NODE_MASK) != 0 {
+        fs_leave()
+        return 0 - EINVAL
+    }
+    if force == 0 {
+        alloc r := 0
+        if mount_busy(v, k) != 0 {
+            r := 0 - EBUSY
+        } elif __peek64(v + V_KIND) == VOL_FAT and __peek64(v + V_DEAD) == 0 and __peek64(v + V_READONLY) == 0 {
+            r := fat_rest(v)
+        }
+        if r != 0 {
+            fs_leave()
+            return r
+        }
+    }
+    # Volumes that are somewhere in this one go with it.
+    alloc i := 1
+    loop i < VOL_MAX {
+        alloc other := __peek64(fs_vols + i * 8)
+        if other != 0 and i != k {
+            if __peek64(other + V_UP) >> NODE_SHIFT == k { mount_drop(i << NODE_SHIFT, 1) }
+        }
+        i += 1
+    }
+    fs_disown(v)
+    __poke64(v + V_DEAD, 1)
+    proc_to_root(k)
+    gui_to_root(k)
+    fs_unhold(__peek64(v + V_UP))
+    __poke64(fs_vols + k * 8, 0)
+    fs_bury(v)
+    fs_leave()
+    return 0
+}
+
+proc mount_busy(v, k) {
+    alloc i := 0
+    loop i < OF_MAX {
+        if __peek64(of_ptr(i) + OF_REFS) != 0 and __peek64(of_ptr(i) + OF_VOL) == v { return 1 }
+        i += 1
+    }
+    i := 0
+    loop i < __peek64(v + V_ENTRIES) {
+        if __peek16(fs_holds(v, i)) != 0 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+# Other files are at the root now (fs_remount): the volumes that were somewhere
+# in the old ones go to /media.
+proc mount_again() {
+    alloc i := 1
+    loop i < VOL_MAX {
+        alloc v := __peek64(fs_vols + i * 8)
+        if v != 0 {
+            if __peek64(v + V_UP) >> NODE_SHIFT == 0 {
+                __poke64(v + V_UP, -1)
+                __poke64(v + V_UP, fs_hold(mount_media()))
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# The name of the partition that a volume is on.
+proc mount_source(v, buf) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc d := __peek64(v + V_DISK)
+    alloc i := 0
+    alloc n := 0
+    disk_name(d, buf)
+    if rows != 0 { n := part_scan(d, rows) }
+    loop i < n {
+        if __peek64(rows + i * PA_SIZE + PA_LBA) == __peek64(v + V_LBA) { part_name(rows + i * PA_SIZE, buf) }
+        i += 1
+    }
+    return kfree(rows)
+}
+
+# === USB Disks ==============================================================
+
+# The directory for disks that come and go. Without a place for it they are at
+# the top.
+proc mount_media() {
+    alloc dir := fs_find(FS_ROOT, omg_cstr("/media"))
+    if dir == 0 - ENOENT {
+        fs_mkdir(FS_ROOT, omg_cstr("/media"))
+        dir := fs_find(FS_ROOT, omg_cstr("/media"))
+    }
+    if dir < 0 or fs_is_dir(dir) == 0 {
+        return FS_ROOT
+    }
+    return dir
+}
+
+# Put what is on USB disks that have not been looked at yet into /media. The
+# desktop calls this, and is told in one line for every volume by the proc `say`.
+# Other disks belong to other systems, and nobody asked for those.
+proc mount_new_disks(say) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc line := kcalloc(192)
+    alloc i := 0
+    loop i < disk_count and rows != 0 and line != 0 {
+        alloc d := disk_ptr(i)
+        i += 1
+        if disk_present(d) == 0 or __peek64(d + DK_LOOK) == 0 {
+            continue
+        }
+        __poke64(d + DK_LOOK, 0)
+        if __peek64(d + DK_KIND) != DISK_USB or d == disk_fs {
+            continue
+        }
+        alloc n := part_scan(d, rows)
+        alloc k := 0
+        loop k < n {
+            alloc r := rows + k * PA_SIZE
+            k += 1
+            if __peek64(r + PA_HAS) == PART_OTHER or __peek64(r + PA_EFI) != 0 {
+                continue
+            }
+            alloc node := mount_part(r, mount_media(), 0)
+            part_describe(r, line, 192)
+            if node < 0 {
+                cstr_cat_omg(line, ": ", 192)
+                cstr_cat_omg(line, fs_error_text(node), 192)
+            } else {
+                cstr_cat_omg(line, " is at ", 192)
+                fs_path_of(node, line + cstr_len(line), 192 - cstr_len(line))
+            }
+            ser_puts("[OMG-OS] ")
+            ser_line(line)
+            __icall1(say, line)
+            if node >= 0 and fs_vol_mark(node) != 0 {
+                __icall1(say, omg_cstr("It was pulled out while in use and should be checked."))
+            }
+        }
+    }
+    kfree(rows)
+    kfree(line)
+    return 0
+}
+
+# Whether it was still in use when it was pulled out or switched off.
+proc fs_vol_mark(node) {
+    alloc v := fs_vol_of(node)
+    return __peek64(v + V_KIND) == VOL_FAT and __peek64(v + FV_UNCLEAN) != 0
+}
+
+# Take the volumes of disks that are gone out of the tree. The desktop calls this
+# too, when it is not in the middle of anything.
+proc mount_tidy(say) {
+    mount_news := 0
+    alloc line := kcalloc(192)
+    alloc i := 1
+    loop i < VOL_MAX {
+        alloc v := __peek64(fs_vols + i * 8)
+        if v != 0 {
+            if __peek64(v + V_DEAD) != 0 {
+                if line != 0 {
+                    fs_path_of(i << NODE_SHIFT, line, 128)
+                    cstr_cat_omg(line, " was pulled out", 192)
+                    if mount_unsaved(v) != 0 { cstr_cat_omg(line, " before everything was on it", 192) }
+                    ser_puts("[OMG-OS] ")
+                    ser_line(line)
+                    __icall1(say, line)
+                }
+                mount_drop(i << NODE_SHIFT, 1)
+            }
+        }
+        i += 1
+    }
+    kfree(line)
+    return 0
+}
+
+# Whether there are changes that are not on the disk.
+proc mount_unsaved(v) {
+    alloc i := 0
+    loop i < OF_MAX {
+        alloc f := of_ptr(i)
+        if __peek64(f + OF_REFS) != 0 and __peek64(f + OF_VOL) == v and __peek64(f + OF_CHANGED) != 0 {
+            return 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+# The task sys/diskd: a FAT volume that nobody has changed for a second is made as
+# if it had never been in use, so that it can be pulled out.
+alloc mount_task_pid   := -1
+
+proc mount_task() {
+    loop 1 {
+        sched_sleep(50)
+        alloc i := 1
+        loop i < VOL_MAX {
+            alloc v := __peek64(fs_vols + i * 8)
+            if v != 0 {
+                fs_enter()
+                if __peek64(fs_vols + i * 8) == v and __peek64(v + V_KIND) == VOL_FAT {
+                    if (__peek64(v + FV_MARKED) != 0 or __peek64(v + FV_CHANGED) != 0) and pit_ticks - __peek64(v + FV_TICK) > 100 {
+                        fat_rest(v)
+                        __poke64(v + FV_TICK, pit_ticks)
+                    }
+                }
+                fs_leave()
+            }
+            i += 1
+        }
+    }
+    return 0
+}
+
+proc mount_init() {
+    mount_task_pid := sched_spawn("sys/diskd", mount_task)
+    return 0
+}

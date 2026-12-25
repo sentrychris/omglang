@@ -2407,6 +2407,10 @@ proc term_cmd_ls(path) {
     }
     alloc files := 0
     alloc dirs := 0
+    alloc err := fs_look_into(dir)
+    if err != 0 {
+        return term_file_error(path, err)
+    }
     fs_enter()
     alloc idx := fs_next(dir, -1)
     loop idx >= 0 {
@@ -2620,6 +2624,7 @@ proc term_cmd_lsdisk() {
         hal_irq_restore(flags)
         if shown != 0 {
             term_print_cstr(gui_fmt_buf, COL_TEXT)
+            term_partitions(d)
         }
         i += 1
     }
@@ -2629,6 +2634,29 @@ proc term_cmd_lsdisk() {
         term_print_omg("No disk has OMGFS on it: files cannot be saved.", COL_ACCENT_RED)
     }
     return 0
+}
+
+# The partitions of a disk, and where the volumes on them are.
+proc term_partitions(d) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc line := kcalloc(PATH_MAX + 200)
+    alloc i := 0
+    alloc n := 0
+    if rows != 0 and line != 0 and disk_present(d) != 0 { n := part_scan(d, rows) }
+    loop i < n {
+        alloc r := rows + i * PA_SIZE
+        cstr_copy_omg(line, "    ", 64)
+        part_describe(r, line + 4, 190)
+        alloc node := mount_of(d, __peek64(r + PA_LBA))
+        if node >= 0 {
+            cstr_cat_omg(line, ", at ", PATH_MAX + 200)
+            fs_path_of(node, line + cstr_len(line), PATH_MAX)
+        }
+        term_print_cstr(line, COL_MUTED)
+        i += 1
+    }
+    kfree(rows)
+    return kfree(line)
 }
 
 proc term_cmd_e820() {
@@ -2695,7 +2723,121 @@ proc term_cmd_df() {
     if __peek64(fs_vol + V_READONLY) != 0 {
         term_print_omg("Nothing can be written until the next start.", COL_ACCENT_RED)
     }
+    alloc i := 1
+    loop i < VOL_MAX {
+        term_volume(i << NODE_SHIFT)
+        i += 1
+    }
     return 0
+}
+
+# One line about a volume that was mounted, if there is one: where it is, what it
+# is and how much is free.
+proc term_volume(node) {
+    fs_enter()
+    alloc v := fs_vol_of(node)
+    alloc line := kcalloc(PATH_MAX + 200)
+    if v == 0 or line == 0 {
+        fs_leave()
+        return kfree(line)
+    }
+    fs_path_of(node, line, PATH_MAX)
+    if __peek64(v + V_KIND) == VOL_FAT {
+        cstr_cat_omg(line, ": FAT", PATH_MAX + 200)
+        fmt_dec(line + cstr_len(line), __peek64(v + FV_BITS))
+    } else {
+        cstr_cat_omg(line, ": OMGFS", PATH_MAX + 200)
+    }
+    cstr_cat_omg(line, " on ", PATH_MAX + 200)
+    if __peek64(v + V_DEAD) == 0 {
+        fs_space(v, gui_fmt_buf)
+        alloc all := __peek64(gui_fmt_buf)
+        alloc free := __peek64(gui_fmt_buf + 8)
+        mount_source(v, line + cstr_len(line))
+        cstr_cat_omg(line, ", ", PATH_MAX + 200)
+        term_cat_size(line, free, PATH_MAX + 200)
+        cstr_cat_omg(line, " of ", PATH_MAX + 200)
+        term_cat_size(line, all, PATH_MAX + 200)
+        cstr_cat_omg(line, " free", PATH_MAX + 200)
+        if __peek64(v + V_READONLY) != 0 { cstr_cat_omg(line, ", can only be read", PATH_MAX + 200) }
+    } else {
+        cstr_cat_omg(line, "a disk that was pulled out", PATH_MAX + 200)
+    }
+    fs_leave()
+    term_print_cstr(line, COL_TEXT)
+    return kfree(line)
+}
+
+proc term_cat_size(line, bytes, max) {
+    if bytes >= 10 << 30 {
+        fmt_dec(line + cstr_len(line), __lsr(bytes, 30))
+        return cstr_cat_omg(line, " GiB", max)
+    }
+    if bytes >= 10 << 20 {
+        fmt_dec(line + cstr_len(line), __lsr(bytes, 20))
+        return cstr_cat_omg(line, " MiB", max)
+    }
+    fmt_dec(line + cstr_len(line), __lsr(bytes, 10))
+    return cstr_cat_omg(line, " KiB", max)
+}
+
+proc term_say(line) {
+    return term_print_cstr(line, COL_TEXT)
+}
+
+# mount: all volumes. mount <partition>: in /media, with its label for a name.
+# mount <partition> <directory>: there, and the directory is made if there is none.
+proc term_cmd_mount(arg) {
+    if __peek8(arg) == 0 {
+        alloc i := 1
+        alloc any := 0
+        loop i < VOL_MAX {
+            if fs_vol_of(i << NODE_SHIFT) != 0 {
+                term_volume(i << NODE_SHIFT)
+                any := 1
+            }
+            i += 1
+        }
+        if any == 0 { term_print_omg("Nothing is mounted. lsdisk shows what there is.", COL_TEXT) }
+        return 0
+    }
+    alloc name := kcalloc(TERM_IN_MAX)
+    alloc row := kcalloc(PA_SIZE)
+    if name == 0 or row == 0 {
+        kfree(name)
+        return kfree(row)
+    }
+    alloc dir := term_skip_ws(term_next_token(arg, name, TERM_IN_MAX))
+    alloc r := 0 - ENOENT
+    if part_find(name, row) == 0 {
+        term_print_omg("There is no such disk or partition. lsdisk shows what there is.", COL_ACCENT_RED)
+    } elif __peek64(row + PA_HAS) == PART_OTHER {
+        term_print_omg("There is no filesystem on it that OMG OS knows.", COL_ACCENT_RED)
+    } else {
+        if __peek8(dir) == 0 {
+            r := mount_part(row, mount_media(), 0)
+        } else {
+            alloc made := 0
+            if fs_find(term_dir, dir) == 0 - ENOENT { made := fs_mkdir(term_dir, dir) == 0 }
+            r := mount_over(row, term_dir, dir)
+            if r < 0 and made != 0 { fs_rmdir(term_dir, dir) }
+        }
+        if r < 0 {
+            term_file_error(name, r)
+        } else {
+            term_volume(r)
+        }
+    }
+    kfree(name)
+    return kfree(row)
+}
+
+proc term_cmd_umount(path) {
+    alloc r := mount_out(term_dir, path)
+    if r != 0 {
+        return term_file_error(path, r)
+    }
+    return term_print_omg("Done. It can be pulled out.", COL_ACCENT_GREEN)
 }
 
 proc term_cmd_uptime() {
@@ -2844,6 +2986,15 @@ proc term_cmd_cp_mv(arg, is_mv) {
     alloc r := 0
     if is_mv != 0 {
         r := fs_rename(term_dir, src, dst)
+        if r == 0 - EXDEV {
+            # To another disk: copy it and delete it here.
+            alloc from := fs_find(term_dir, src)
+            if from >= 0 and fs_is_dir(from) == 0 {
+                r := 0 - EEXIST
+                if fs_find(term_dir, dst) < 0 { r := fs_copy(term_dir, src, dst) }
+                if r >= 0 { r := fs_delete(term_dir, src) }
+            }
+        }
     } else {
         r := fs_copy(term_dir, src, dst)
     }
@@ -2956,11 +3107,12 @@ proc term_exec(cmd_cstr) {
         term_print_omg("OMG-OS 2.0 Shell Commands:", COL_ACCENT_AMBER)
         term_print_omg("  Files: ls [dir] | cd <dir> | pwd | mkdir | rmdir | cat <f> | df", COL_TEXT)
         term_print_omg("         write <f> <text> | cp <f> <to> | mv <f> <to> | touch | rm", COL_TEXT)
+        term_print_omg("  Disks: lsdisk | mount [<partition> [<dir>]] | umount <dir>", COL_TEXT)
         term_print_omg("  OMG:   run <file.omg> | eval <code> | edit [file]", COL_TEXT)
         term_print_omg("  Programs: <name> [arguments], for example: about", COL_TEXT)
         term_print_omg("         Ctrl+C stops one, Ctrl+D ends its input, & at the end runs it", COL_TEXT)
         term_print_omg("         in the background", COL_TEXT)
-        term_print_omg("  HW/OS: lscpu | lspci | lsusb | lsdisk | e820 | mem | ps | kill <pid> | uptime | date", COL_TEXT)
+        term_print_omg("  HW/OS: lscpu | lspci | lsusb | e820 | mem | ps | kill <pid> | uptime | date", COL_TEXT)
         term_print_omg("  Net:   net | arp | sockets | host <name> | ping <name> | fetch <url> [file]", COL_TEXT)
         term_print_omg("         net <address>/<bits> [gateway] [dns] | net dhcp", COL_TEXT)
         term_print_omg("  UX:    theme <0..3> | audio | beep [hz] | synth | calc | 3d | paint | snake", COL_TEXT)
@@ -3001,6 +3153,12 @@ proc term_exec(cmd_cstr) {
         term_cmd_lsusb()
     } elif cstr_eq_omg(p, "lsdisk") != 0 {
         term_cmd_lsdisk()
+    } elif cstr_eq_omg(p, "mount") != 0 {
+        term_cmd_mount(p + 5)
+    } elif cstr_starts_omg(p, "mount ") != 0 {
+        term_cmd_mount(term_skip_ws(p + 6))
+    } elif cstr_starts_omg(p, "umount ") != 0 {
+        term_cmd_umount(term_skip_ws(p + 7))
     } elif cstr_eq_omg(p, "e820") != 0 {
         term_cmd_e820()
     } elif cstr_eq_omg(p, "uptime") != 0 {
@@ -3076,6 +3234,8 @@ proc term_exec(cmd_cstr) {
             term_print_omg("Cannot kill PID 0 (kernel/wm).", COL_ACCENT_RED)
         } elif pid == usb_task_pid() {
             term_print_omg("Cannot kill sys/usbd, disks and keyboards depend on it.", COL_ACCENT_RED)
+        } elif pid == mount_task_pid {
+            term_print_omg("Cannot kill sys/diskd, it finishes what is written to disks.", COL_ACCENT_RED)
         } elif sched_kill(pid) != 0 {
             term_print_omg("Task terminated.", COL_ACCENT_AMBER)
         } else {
@@ -4090,43 +4250,58 @@ proc edit_draw() {
 
 proc files_init() {
     files_status := kcalloc(64)
-    files_sel := fs_next(files_dir, -1)
+    files_look()
+    files_sel := files_row(0)
     files_scroll := 0
     cstr_copy_omg(files_status, "Ready", 64)
     return 0
 }
 
-# Row n of the list, or -1. The rows are the directory's entries by name, after
-# a row 0 for the way up when there is one.
-alloc FILES_UP := -2
+# The rows of the list: the directory's entries by name, after a row 0 for the way
+# up when there is one. files_look gets them anew, which everything here does once
+# before it uses them, as programs make and remove files at any time. It waits for
+# the filesystem only where the directory may have to be read (fs_look_into), so
+# that the desktop does not stand still while a program writes to a slow disk.
+alloc FILES_UP         := -2
+alloc files_list       := 0               # the node of each, u64
+alloc files_pages      := 0               # room for them
+alloc files_rows       := 0               # how many there are
 
+proc files_look() {
+    alloc n := fs_children(files_dir, 0, 0)
+    alloc pages := (n * 8 + 4095) >> 12
+    if pages > files_pages {
+        if files_pages != 0 { pmm_free_range(files_list, files_pages) }
+        files_list := pmm_alloc_pages(pages)
+        files_pages := pages
+        if files_list == 0 { files_pages := 0 }
+    }
+    files_rows := fs_children(files_dir, files_list, files_pages * 512)
+    if files_rows > files_pages * 512 { files_rows := files_pages * 512 }
+    fs_sort(files_list, files_rows)
+    if files_dir != FS_ROOT { files_rows += 1 }
+    return files_rows
+}
+
+# Row n, or -1.
 proc files_row(n) {
-    alloc k := 0
     if files_dir != FS_ROOT {
         if n == 0 { return FILES_UP }
-        k := 1
+        n -= 1
     }
-    alloc idx := fs_next(files_dir, -1)
-    loop idx >= 0 and k < n {
-        idx := fs_next(files_dir, idx)
-        k += 1
+    if n < 0 or n >= files_rows - (files_dir != FS_ROOT) {
+        return -1
     }
-    return idx
+    return __peek64(files_list + n * 8)
 }
 
-proc files_rows() {
-    alloc n := 0
-    loop files_row(n) != -1 {
-        n += 1
+# Volume k is no more, or volume 0 has other files now (fs_remount).
+proc gui_to_root(k) {
+    if term_dir >> NODE_SHIFT == k { term_dir := fs_hold(FS_ROOT) }
+    if files_dir >> NODE_SHIFT == k {
+        files_dir := fs_hold(FS_ROOT)
+        if gui_ready != 0 { files_show_dir(FS_ROOT) }
     }
-    return n
-}
-
-# The filesystem is another one now (fs_remount).
-proc gui_to_root() {
-    term_dir := fs_hold(FS_ROOT)
-    files_dir := fs_hold(FS_ROOT)
-    if gui_ready != 0 { files_show_dir(FS_ROOT) }
     return 0
 }
 
@@ -4134,6 +4309,7 @@ proc files_show_dir(dir) {
     fs_hold(dir)
     fs_unhold(files_dir)
     files_dir := dir
+    files_look()
     files_sel := files_row(0)
     files_scroll := 0
     alloc path := kcalloc(PATH_MAX)
@@ -4165,7 +4341,7 @@ proc files_selected() {
         return FILES_UP
     }
     if files_sel > 0 {
-        if fs_kind(fs_vol, files_sel) != ENT_FREE and __peek32(fs_ent(fs_vol, files_sel) + E_PARENT) == files_dir {
+        if fs_node_kind(files_sel) != ENT_FREE and fs_up(files_sel) == files_dir {
             return files_sel
         }
     }
@@ -4176,7 +4352,7 @@ proc files_selected() {
 proc files_open() {
     alloc idx := files_selected()
     if idx == FILES_UP {
-        files_show_dir(__peek32(fs_ent(fs_vol, files_dir) + E_PARENT))
+        files_show_dir(fs_up(files_dir))
     } elif idx > 0 {
         if fs_is_dir(idx) {
             files_show_dir(idx)
@@ -4228,6 +4404,7 @@ proc files_delete() {
     } else {
         cstr_copy_omg(files_status, "Deleted", 64)
         files_sel := next
+        files_look()
         if next < 0 { files_sel := files_row(0) }
     }
     return gui_dirty_win(WIN_FILES)
@@ -4252,6 +4429,7 @@ proc files_on_click(rx, ry) {
     alloc wh := __peek64(wp + WIN_H) - TITLEBAR_H
     if ry >= 52 and ry < wh - 22 {
         alloc row := files_scroll + __udiv(ry - 52, 22)
+        files_look()
         alloc idx := files_row(row)
         if idx == FILES_UP or (idx == files_sel and idx > 0 and fs_is_dir(idx)) {
             # The way up at the first click, a directory at the second.
@@ -4264,7 +4442,7 @@ proc files_on_click(rx, ry) {
 }
 
 proc files_on_key(key) {
-    alloc cnt := files_rows()
+    alloc cnt := files_look()
     if key == KEY_BS and files_dir != FS_ROOT {
         files_sel := FILES_UP
         return files_open()
@@ -4323,13 +4501,6 @@ proc files_is_text(name_cstr) {
     return cstr_eq_omg(name_cstr + n - 4, ".txt") != 0 or cstr_eq_omg(name_cstr + n - 3, ".md") != 0
 }
 
-proc files_row_after(idx) {
-    if idx == FILES_UP {
-        return fs_next(files_dir, -1)
-    }
-    return fs_next(files_dir, idx)
-}
-
 proc files_draw() {
     alloc wp := win_ptr(WIN_FILES)
     alloc wx := __peek64(wp + WIN_X)
@@ -4362,6 +4533,7 @@ proc files_draw() {
     if max_rows < 1 { max_rows := 1 }
     alloc b := gui_fmt_buf
 
+    files_look()
     alloc row := 0
     alloc idx := files_row(files_scroll)
     loop row < max_rows {
@@ -4400,8 +4572,8 @@ proc files_draw() {
                 gui_draw_cstr(wx + ww - 86, ry + 4, b, COL_ACCENT_CYAN)
             }
         }
-        idx := files_row_after(idx)
         row += 1
+        idx := files_row(files_scroll + row)
     }
 
     # Bottom status bar
@@ -5750,7 +5922,7 @@ proc gui_handle_wheel(mx, my, delta) {
         if edit_scroll < 0 { edit_scroll := 0 }
         gui_dirty_win(WIN_EDIT)
     } elif wid == WIN_FILES {
-        alloc cnt := files_rows()
+        alloc cnt := files_look()
         files_scroll -= delta * 2
         if files_scroll < 0 { files_scroll := 0 }
         if cnt > 0 and files_scroll >= cnt { files_scroll := cnt - 1 }
@@ -6198,11 +6370,22 @@ proc gui_main_loop() {
 
         # Lines that other tasks have for the terminal.
         term_show_posted()
-        # A USB stick was plugged in.
-        if disk_news != 0 and disk_on_news() != 0 {
-            term_print_omg("The files on the USB disk can be used now.", COL_TEXT)
-            snake_new_files()
-            edit_new_files()
+        # A USB stick was pulled out or plugged in.
+        if mount_news != 0 {
+            mount_tidy(term_say)
+            gui_dirty_all()
+        }
+        if disk_news != 0 or mount_look != 0 {
+            mount_look := 0
+            if disk_news != 0 and disk_on_news() != 0 {
+                term_print_omg("The files on the USB disk can be used now.", COL_TEXT)
+                if __peek64(fs_vol + V_READONLY) != 0 {
+                    term_print_omg("The list of files is damaged. Nothing will be written to the disk.", COL_ACCENT_RED)
+                }
+                snake_new_files()
+                edit_new_files()
+            }
+            mount_new_disks(term_say)
             gui_dirty_all()
         }
 

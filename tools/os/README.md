@@ -91,7 +91,7 @@ Files are kept on the disk that holds the image, if that is an IDE disk, a SATA 
 
 A stick can be pulled out while the system runs. Then saving says that it failed, and once the stick is plugged in again, into any port, its files can be used as before. Wait until saving has finished before you pull it out. The same goes for the card in a card reader; what was going to the old card is never written to the new one. Of a reader with several slots only the first is used. Another stick with OMGFS on it takes the place of one that is gone, but a disk that was there all the time does not. When the system starts, it looks for its files on USB only if no other disk holds the same kernel, because sticks take a second or so to turn up.
 
-Other disks are only read, one sector each, to see whether they hold OMGFS. `reboot` and `shutdown` let the disks finish first. The SATA, NVMe and USB drivers have so far run in QEMU only.
+Other disks are only read, to see whether they hold OMGFS and how they are divided, until somebody [mounts](#disks-from-other-systems) them. The partitions of USB sticks are mounted by themselves. `reboot` and `shutdown` let the disks finish first. The SATA, NVMe and USB drivers have so far run in QEMU only.
 
 ---
 
@@ -128,6 +128,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/usb_disk.omg`](kernel/usb_disk.omg) | USB sticks and disks (bulk-only transport, SCSI commands): retries, starting over when the two sides disagree, and being pulled out |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
+| [`tools/os/kernel/fat.omg`](kernel/fat.omg) | FAT32, FAT16 and FAT12, for disks that other systems use too: the order in which changes are written, long names, and directories, which are read when somebody looks into them |
+| [`tools/os/kernel/mount.omg`](kernel/mount.omg) | Partition tables (MBR with logical partitions, GPT), which volume is at which directory, and the task `sys/diskd`, which finishes the changes on FAT disks a second or so after the last one |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 256 send buffers |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
 | [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
@@ -271,7 +273,7 @@ If the disk has a program `/bin/init`, the kernel starts it as `/bin/init --boot
 
 The kernel answers these Linux system calls, which are the ones the OMG runtime needs and what else belongs to them:
 
-- Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `lstat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `fchmod`, `umask`, `readlink` (of the links in `/proc`; the filesystem has none), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
+- Files: `read`, `write`, `pread64`, `pwrite64`, `open`, `close`, `stat`, `lstat`, `fstat`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getdents64`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `mount` and `umount2` (the kernel sees itself which filesystem it is; the only flag is the one for reading only), `statfs`, `fstatfs`, `sync`, `chmod`, `fchmod`, `umask`, `readlink` (of the links in `/proc`; the filesystem has none), `dup`, `dup2`, `dup3`, `fcntl` (flags and copies of descriptors), `poll`, `pipe`, `pipe2`, `ioctl` (terminals: settings, size, the group that has the keyboard)
 - Programs: `fork`, `vfork` (the same as `fork`), `execve`, `exit`, `exit_group`, `wait4` (without the resources used), `getpid`, `getppid`, `getpgid`, `getpgrp`, `setpgid`, `getsid`, `setsid`, `getuid` (always 0)
 - Signals: `kill`, `rt_sigaction` (the usual effect or none: there are no handlers), `rt_sigprocmask`, `rt_sigtimedwait`, `signalfd4` (which signal, not who sent it)
 - Sockets, for TCP and UDP over IPv4 and between programs on the machine (`AF_UNIX`, streams only): `socket`, `socketpair` (the second kind), `bind`, `listen`, `accept`, `accept4`, `connect`, `sendto`, `recvfrom`, `shutdown`, `getsockname`, `getpeername`, `setsockopt` and `getsockopt` (few options)
@@ -298,6 +300,22 @@ Nothing that is in use is ever written over. A change goes to free blocks, then 
 A program sees the disk as Linux would show it: paths with `/`, `.` and `..`, a current directory, `rename` that replaces what was there, and files that can still be read after they were removed. There are no users, links or permissions; the mode of a file is kept but not enforced.
 
 Without a disk, the volume is 1 MiB of memory and is gone at the end.
+
+### Disks From Other Systems
+
+A USB stick or a memory card that Linux, Windows, a Mac or a camera has formatted with FAT32, FAT16 or FAT12 can be used as well. When it is plugged in, or was when the system started, each of its partitions gets a directory below `/media`, with the label of the partition as its name, and the terminal says so:
+
+```
+sdb1, 14 GiB, FAT32, HOLIDAY is at /media/HOLIDAY
+```
+
+Partitions of other disks are listed by `lsdisk` and mounted only when somebody asks: `mount sda2` puts one below `/media`, `mount sda2 /data` at `/data`. An OMGFS 2 partition can be mounted too, so one system can look into another one's disk. Disks are called `sda`, `sdb` and so on in the order in which they were found, NVMe disks `nvme0n1`, and their partitions as on Linux: `sda1`, `nvme0n1p1`. All programs find the files on such a disk by their paths, and those that make Linux's system calls can use `mount`, `umount2`, `statfs` and `sync`.
+
+What was changed is on the disk after `fsync`, when a program closes the file, after `sync`, and otherwise after a second or two without changes. From then on the disk is marked as in order and can be pulled out without `umount`. If it is pulled out earlier, or the power fails, what was finished before stays, and no file gets a part of another one, but space can be left that belongs to no file. The system says when that may have happened, the next time it sees the disk, and `fsck.fat` on Linux or "Error checking" on Windows gives the space back; OMG OS cannot do that itself.
+
+What FAT cannot do, or does differently: a file has less than 4 GiB. `HOLIDAY` and `holiday` are the same name. A name cannot have any of `\ : * ? " < > |` in it or a dot or space at its end, and has up to 255 characters. The only permission is whether a file can be written to. A program's local socket cannot have its name there. Times are taken to be in UTC, because the clock of the PC is.
+
+Left out: exFAT, which sticks and cards above 32 GiB are usually sold with, NTFS, ext4 and other filesystems, sectors that are not 512 bytes, making partitions, and formatting. At most 15 volumes can be mounted besides the one with the root directory. All of this was tested with disks made by `mkfs.fat`, `mcopy` and `sfdisk` and checked by `fsck.fat`, after thousands of random changes and power cuts, and in QEMU, but never with a real stick, nor with one that Windows, a Mac or a camera has formatted.
 
 Files can be moved in and out of an image while no machine is running from it:
 
@@ -386,10 +404,12 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `cat <file>` | Print the contents of a file |
 | `write <file> <text>` | Create or overwrite a file |
 | `cp <src> <dst>` | Copy a file, also into a directory |
-| `mv <old> <new>` | Rename a file or directory, or move it into another directory |
+| `mv <old> <new>` | Rename a file or directory, or move it into another directory. Between two disks a file is copied and then deleted |
 | `touch <file>` | Create an empty file on OMGFS if it does not already exist |
 | `rm <file>` | Delete a file from OMGFS |
-| `df` | Show how much of the disk is in use |
+| `df` | Show how much of each disk that is mounted is in use |
+| `mount [<partition> [<directory>]]` | Show what is mounted, or mount a partition, such as `sdb1`: in the directory, or below `/media` with its label for a name |
+| `umount <directory>` | Write what is left and take a volume out again |
 | `edit [file]` | Open **OMG Edit** (optionally loading or creating `<file>`) |
 | `run <file.omg>` | Execute an OMG script from OMGFS on **OMG-VM 2.0** (CLI or live **OMG App** canvas) |
 | `<program> [arguments] [&]` | Run a compiled program from the current directory or `/bin` ([Programs](#programs)), such as `about`; `run <program>` does the same. `Ctrl+C` stops it, and `Ctrl+Shift+C` one that takes over the keyboard |
@@ -400,7 +420,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
 | `lsusb` | List what is plugged into USB, and where the pointer is |
-| `lsdisk` | List the disks: how each is connected, its model and size, and which one has the files |
+| `lsdisk` | List the disks: how each is connected, its model and size, which one has the files, and the partitions |
 | `net` | Show the network card, the link, the address and where it comes from, and how much was sent and received |
 | `net <address>/<bits> [gateway] [dns]` | Use this address from now on, such as `net 192.168.1.20/24 192.168.1.1 192.168.1.1`. `net dhcp` asks the network for one again. Both write `/etc/network` |
 | `arp` | List the neighbours whose Ethernet address is known |

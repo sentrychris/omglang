@@ -207,7 +207,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`, `timing.omg`,
 `cpu.omg`, `mem_sched.omg`, `vmm.omg`, `lapic.omg`, `fault.omg`, `drivers.omg`,
 `hw_ext.omg`, `random.omg`, `pci.omg`, `msi.omg`, `hda.omg`, `ahci.omg`,
 `nvme.omg`, `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`,
-`fs.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
+`fs.omg`, `fat.omg`, `mount.omg`, `e1000.omg`, `net.omg`, `ip.omg`, `tcp.omg`, `dns.omg`,
 `net_test.omg`, `dhcp.omg`, `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`,
 `dev.omg`, `events.omg`, `screen.omg`, `text.omg`, `procfs.omg`,
@@ -284,10 +284,20 @@ in and out of an image and checks it). A change to the format goes into both.
 The rule that keeps it safe is that nothing in use is written over and that
 the header of a table copy is written last, after a flush.
 
+Other volumes are mounted in its tree (`kernel/mount.omg`). A file or directory
+is known by a node number, the volume shifted left by 24 bits plus the entry in
+that volume's table, so code outside `fs.omg` asks `fs_vol_of(node)`,
+`fs_name`, `fs_mode`, `fs_up` and so on, and does not take `fs_vol` for
+granted. FAT (`kernel/fat.omg`) has no copies to fall back on, so what keeps it
+safe is the order of writing, given at the top of that file. `tests/os/fat.sh`
+runs the same code as a Linux program on disk images, cuts the power at random
+places and has `fsck.fat` judge the result (`tests/run.sh os`); it needs
+`dosfstools` and `mtools`.
+
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
 (about two minutes): it boots the image in QEMU and reads the kernel's
 self-test verdict from COM1. It needs `qemu-system-x86_64`
-(`apt-get install qemu-system-x86 ovmf`) and skips itself without it. A new
+(`apt-get install qemu-system-x86 ovmf dosfstools mtools fdisk`) and skips itself without it. A new
 kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or
 in the suite if it has to be driven from outside. Kernel options for
 tests come from the command line (`boot_opt("...")` in `hal.omg`).
