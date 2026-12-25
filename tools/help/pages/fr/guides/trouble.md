@@ -1,0 +1,71 @@
+<!-- Translated from English page 654df2c0. -->
+
+# Quand quelque chose ne va pas
+
+Ce que vous pouvez essayer, et où regarder.
+
+## Un programme ne répond pas
+
+Après cinq secondes, sa fenêtre pâlit et un message demande s’il faut l’arrêter. Son bouton dans la
+barre a « Arrêter le programme » dans le menu du bouton droit. Le
+[moniteur système](../programs/monitor.md) peut arrêter tout ce qui est à vous, et
+[kill](../commands/kill.md) aussi, dans le terminal. Ce qui n’y était pas enregistré est perdu ;
+l’éditeur de texte garde tout de même votre texte.
+
+## Le bureau ne répond pas
+
+`Ctrl+Alt+Backspace` l’arrête avec tous les programmes qui s’y trouvent, et ramène à l’écran de
+connexion.
+
+## L’ordinateur ne démarre pas après une mise à jour
+
+Démarrez-le encore une fois : après un essai manqué, le système d’avant la mise à jour revient de
+lui-même. Pour choisir à la main, gardez la barre d’espace enfoncée pendant que l’ordinateur démarre.
+Si aucun des deux ne démarre, [une clé USB répare le disque](install.md).
+
+## Le disque est plein
+
+Videz la corbeille, et regardez avec [Espace disque](../programs/space.md) ce qui est gros. Tant
+qu’il n’y a plus de place, les programmes ne peuvent rien enregistrer.
+
+## Pas de réseau
+
+La page « Réseau » des paramètres dit ce que l’ordinateur sait. Dans le terminal :
+
+    cat /proc/net/status
+
+- `card none`: il n’y a pas de carte réseau, ou OMG OS ne la connaît pas.
+- `link down`: regardez le câble.
+- `state asking`: le routeur n’a pas encore donné d’adresse. Est-il allumé ?
+- `state taken`: un autre ordinateur a l’adresse qui a été tapée à la main.
+- Une page ne s’ouvre pas par son nom, mais d’autres oui : c’est le serveur qui est absent, pas
+  votre réseau.
+- D’autres ne peuvent pas joindre un programme d’ici : il lui faut une règle, voir
+  [Le réseau](network.md).
+
+## Pas de son
+
+Est-il coupé ? La barre a un signe avec un haut-parleur, et dedans un curseur pour chaque
+programme. Si le signe manque, aucune carte son n’a été trouvée, ou le service s’est arrêté :
+`service log sound` dit pourquoi, et `admin service restart sound` le relance.
+
+## Les mauvaises lettres
+
+Choisissez votre clavier à la page « Clavier » des paramètres. Sur les claviers à deux alphabets, le
+signe dans la barre dit lequel est actif.
+
+## Une commande dit « Permission denied »
+
+Le fichier appartient à quelqu’un d’autre. `ls -l` dit à qui. Pour les fichiers du système
+lui-même, il y a [admin](../commands/admin.md).
+
+## Quelqu’un devrait y jeter un œil
+
+Voici ce qui en dit le plus à quelqu’un qui connaît le système :
+
+    uname -a
+    dmesg > kernel.txt
+    service > services.txt
+
+On peut les envoyer comme fichiers. Lisez-les avant : les noms de vos fichiers et de vos programmes
+peuvent s’y trouver.

@@ -1,0 +1,62 @@
+<!-- Translated from English page 654df2c0. -->
+
+# Kiedy coś nie działa
+
+Czego spróbować i gdzie zajrzeć.
+
+## Program nie odpowiada
+
+Po pięciu sekundach jego okno blednie, a wiadomość pyta, czy go zakończyć. Jego przycisk na pasku ma „Zakończ program” w menu prawego
+przycisku. [Monitor systemu](../programs/monitor.md) może zakończyć wszystko, co jest twoje, podobnie jak
+[kill](../commands/kill.md) w terminalu. To, czego w nim nie zapisano, przepada; edytor tekstu mimo to zachowuje twój tekst.
+
+## Pulpit nie odpowiada
+
+`Ctrl+Alt+Backspace` kończy go razem ze wszystkimi programami i pokazuje ekran logowania.
+
+## Komputer nie uruchamia się po aktualizacji
+
+Uruchom go jeszcze raz: po nieudanej próbie system sprzed aktualizacji wraca sam. Aby wybrać ręcznie, przytrzymaj spację
+podczas uruchamiania komputera. Jeśli nie uruchamia się żaden z dwóch, [dysk naprawi pendrive](install.md).
+
+## Dysk jest pełny
+
+Opróżnij kosz i sprawdź w programie [Miejsce na dysku](../programs/space.md), co jest duże. Dopóki nic się nie mieści, programy nie mogą
+zapisywać.
+
+## Brak sieci
+
+Strona „Sieć” w ustawieniach mówi, co wie komputer. W terminalu:
+
+    cat /proc/net/status
+
+- `card none`: nie ma karty sieciowej albo OMG OS jej nie zna.
+- `link down`: sprawdź kabel.
+- `state asking`: router nie przydzielił jeszcze adresu. Czy jest włączony?
+- `state taken`: inny komputer ma adres, który wpisano ręcznie.
+- Strona nie otwiera się po nazwie, ale inne tak: nie działa serwer, a nie twoja sieć.
+- Inni nie mogą się połączyć z programem tutaj: potrzebuje reguły, zobacz [Sieć](network.md).
+
+## Brak dźwięku
+
+Czy jest wyciszony? Na pasku jest znak z głośnikiem, a w nim suwak dla każdego programu. Jeśli znaku nie ma, nie znaleziono karty
+dźwiękowej albo usługa się zakończyła: `service log sound` mówi, dlaczego, a `admin service restart sound` uruchamia ją znowu.
+
+## Złe litery
+
+Wybierz swoją klawiaturę na stronie „Klawiatura” w ustawieniach. Na klawiaturach z dwoma alfabetami znak na pasku mówi, który jest
+włączony.
+
+## Polecenie mówi „Permission denied”
+
+Plik należy do kogoś innego. `ls -l` mówi, do kogo. Dla plików samego systemu jest [admin](../commands/admin.md).
+
+## Ktoś powinien na to spojrzeć
+
+To mówi najwięcej komuś, kto zna system:
+
+    uname -a
+    dmesg > kernel.txt
+    service > services.txt
+
+Można to wysłać jako pliki. Najpierw je przeczytaj: mogą w nich być nazwy twoich plików i programów.
