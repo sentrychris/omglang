@@ -123,10 +123,21 @@ the toolchain share one set of builtins.
 
 ### Errors
 
-A compile error is reported as one line and exit code 1. The driver
-runs the compiler inside a `try`, so you see
-`SyntaxError: Unexpected token ... on line 12 in /path/foo.omg` and
-not a traceback through the compiler's own source.
+The compiler stops at the first error and says its line. The driver runs
+it inside a `try`, and hands the message to `src/diagnostics.omg`. That
+reads the program again, with the place of every token, goes on after
+each error at the next statement that starts at the left margin, and
+prints every error it finds (up to ten) with its line and a marker:
+
+```
+SyntaxError: Unexpected token ')' on line 12 in /path/foo.omg
+  12:18 | emit total(a, b) )
+        |                  ^
+```
+
+The exit code is 1. A compile that goes well pays nothing for this. A
+mistake in a name, such as a second `alloc` at the top level, is found
+after parsing and only when nothing else is wrong, one at a time.
 
 A runtime error that nothing catches prints a traceback with the files
 and lines of *your* program, and the exit code is 1. Machine code finds

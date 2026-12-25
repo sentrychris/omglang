@@ -122,6 +122,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `src/omg.omg` | The `omg` command: driver, REPL, `--build` and friends |
 | `src/compiler.omg` | Lexer, parser, code generator, `.omgb` writer. One file, no imports, no `try`, no closures, by design |
 | `src/vm.omg` | The bytecode interpreter behind `omg --vm`, the REPL and every system without x86-64 code |
+| `src/diagnostics.omg` | Shows a syntax error with its line, a marker and a hint, and finds the ones after it |
 | `src/bytecode.omg` | Reads `.omgb` back in for the back ends and `--disasm` |
 | `src/backends/` | `native-x64.omg` (machine code, ELF and PE writers), `native-c.omg`, `native-js.omg`, `backend.omg` (shared scope analysis) |
 | `src/runtime/` | What a built program carries: `x64/*.omg` (runtime in raw-mode OMG), `omg_rt.h`, `omg_rt.js` |

@@ -47,13 +47,28 @@ the executable (`bin/x64/`, `bin/omg_rt.h`, `bin/omg_rt.js`), then in
 `<dir>/runtime/` (when `omg.omg` itself runs from source). The version
 string is `VERSION` near the top of the file.
 
+## `src/diagnostics.omg`: showing syntax errors
+
+`explain(message, file, text)` turns the compiler's one line into what
+`omg` prints: every error with its source line, a marker and a hint. It
+only runs after a compile has failed. It tokenizes again with
+`keep_places(true)`, calls `parse_stmt` from one statement to the next,
+and catches what they raise; the compiler itself has no `try`. The first
+line of each error is the compiler's message word for word: the editor's
+problem matcher and `vscode/test/corpus.test.ts` read it. If explaining
+fails, the plain message is printed; `OMG_DEBUG_DIAGNOSTICS=1` shows why.
+
+An error of the lexer goes through `lex_error(msg, at, line, file)` and
+one of the parser through `syntax_error(msg, i)`, which keep the place.
+
 ## `src/compiler.omg`: source to bytecode
 
 One file, no imports, no `try`, no closures, no negative slice bounds,
 on purpose: it must build with every older `omg` and stay embeddable.
 State lives in `cc_*` globals; `compile_reset` clears them.
 
-- **Lexer** `tokenize(src, file)`: tokens are `[KIND, value, line]`.
+- **Lexer** `tokenize(src, file)`: tokens are `[KIND, value, line]`,
+  and after `keep_places(true)` also the bytes where they start and end.
   `strip_header` drops the optional `;;;omg`. `CC_KEYWORDS` /
   `keyword_kind` classify keywords; `decode_string_escape` /
   `decode_escape` handle string escapes (`\x`, `\u`, `\u{...}`,

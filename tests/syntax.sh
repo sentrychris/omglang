@@ -144,3 +144,92 @@ bad_program "invalid stmt in class body" 'class A { emit 1 }\n'                 
 bad_program "bad static in class body"   'class A { static emit 1 }\n'          "Expected 'alloc' or 'proc' after 'static' in class body"
 bad_program "is missing rhs"             'emit 1 is\n'                          "Unexpected token"
 bad_program "is not missing rhs"         'emit 1 is not\n'                      "Unexpected token"
+
+# What is shown: every error with its line and a marker, whatever the
+# command, and after an error the next ones.
+section "Syntax: where the error is"
+
+shown() {
+    local name="$1" body="$2" want="$3" out
+    printf "$body" > "$TMPDIR_TEST/shown.omg"
+    out=$("$OMG_NATIVE" --check "$TMPDIR_TEST/shown.omg" 2>&1 | tr -d '\r' | sed 's/ in [^ ]*shown\.omg$/ in FILE/')
+    assert_eq "$name" "$want" "$out"
+}
+
+shown "a marker under the token" 'emit 1\nalloc xs := [1, two three]\n' \
+"SyntaxError: Expected ']' but got 'identifier' on line 2 in FILE
+  2:21 | alloc xs := [1, two three]
+       |                     ^^^^^"
+shown "columns are characters, a tab is four wide" '\tif "caf\xc3\xa9" { x ) }\n' \
+"SyntaxError: Unexpected token ')' on line 1 in FILE
+  1:16 |     if \"café\" { x ) }
+       |                   ^"
+shown "several errors, and a hint for each" \
+'x = 1\nproc f(a) {\n    return a +\n}\nif !f(1) {\n    emit 2\n}\nalloc in := 3\nemit "fine"\nemit 0x\n' \
+"SyntaxError: Unexpected character '=' on line 1 in FILE
+  1:3 | x = 1
+      |   ^
+  hint: ':=' gives a variable a value, '==' compares
+SyntaxError: Unexpected token 'newline' on line 3 in FILE
+  3:15 |     return a +
+       |               ^
+SyntaxError: Unexpected character '!' on line 5 in FILE
+  5:4 | if !f(1) {
+      |    ^
+  hint: it is written 'not'
+SyntaxError: Expected identifier after 'alloc' on line 8 in FILE
+  8:7 | alloc in := 3
+      |       ^^
+  hint: 'in' is a word of the language and cannot be a name
+SyntaxError: Empty hex literal on line 10 in FILE
+  10:6 | emit 0x
+       |      ^"
+shown "the bracket that is not closed" \
+'proc f(x) {\n    if x {\n        emit x\n}\nproc g() {\n    return 1\n}\n' \
+"SyntaxError: Unexpected token '<eof>' on line 8 in FILE
+  2:10 |     if x {
+       |          ^ this is not closed"
+shown "the string that is not closed" 'emit "one\nemit "two"\n' \
+"SyntaxError: Unterminated string starting on line 2 in FILE
+  2:10 | emit \"two\"
+       |          ^
+  1:6  | emit \"one
+       |      ^^^^ does this one lack its closing quote?"
+shown "inside of an f-string" 'emit f"a {f"{1 +}"} b"\n' \
+"SyntaxError: Unexpected token '<eof>' on line 1 in FILE
+  1:17 | emit f\"a {f\"{1 +}\"} b\"
+       |                 ^"
+shown "a name the compiler finds later" 'alloc count := 1\nproc f(a) { return a }\nalloc count := f(1, 2)\n' \
+"SyntaxError: 'count' is already declared at the top level on line 3 in FILE
+  3:7 | alloc count := f(1, 2)
+      |       ^^^^^
+  1:7 | alloc count := 1
+      |       ^^^^^ it is declared here first"
+shown "words of other languages" 'while true {\n    emit 1\n}\nfunction f(x) {\n}\nretrun 5\n' \
+"SyntaxError: Unexpected token 'true' on line 1 in FILE
+  1:7 | while true {
+      |       ^^^^
+  hint: a loop is written 'loop CONDITION { ... }'
+SyntaxError: Unexpected token '{' on line 4 in FILE
+  4:15 | function f(x) {
+       |               ^
+  hint: a function is written 'proc name(a, b) { ... }'
+SyntaxError: Unexpected token 'number' on line 6 in FILE
+  6:8 | retrun 5
+      |        ^
+  hint: did you mean 'return'?"
+shown "a long line is cut" "emit \"$(printf '%0120d' 0)\" 5 )\n" \
+"SyntaxError: Unexpected token 'number' on line 1 in FILE
+  1:129 | ... $(printf '%048d' 0)\" 5 )
+        |                                                       ^"
+printf 'emit 1 )\n%.0s' $(seq 13) > "$TMPDIR_TEST/shown.omg"
+assert_eq "not more than ten" "10 and 3 more" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/shown.omg" 2>&1 | tr -d '\r' | awk '/^SyntaxError/ { n++ } END { print n, $0 }')"
+printf 'emit 1 +\n' > "$TMPDIR_TEST/shown_module.omg"
+printf 'import "shown_module.omg" as m\nemit 2\n' > "$TMPDIR_TEST/shown.omg"
+assert_eq "an error in a module shows the module's line" "  1:9 | emit 1 +" \
+    "$("$OMG_NATIVE" "$TMPDIR_TEST/shown.omg" 2>&1 | tr -d '\r' | sed -n 2p)"
+assert_eq "an error in --eval" "  1:10 | emit 1 + )" \
+    "$("$OMG_NATIVE" --eval 'emit 1 + )' 2>&1 | tr -d '\r' | sed -n 2p)"
+assert_eq "an error in the REPL" "  hint: ':=' gives a variable a value, '==' compares" \
+    "$(printf 'x = 1\n' | "$OMG_NATIVE" 2>&1 | tr -d '\r' | grep hint)"
