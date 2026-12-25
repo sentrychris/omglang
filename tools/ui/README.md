@@ -71,7 +71,7 @@ same as when the user chooses.
 | --- | --- |
 | `Button(text, fn)` | nothing. `primary` (Enter pushes it), `danger`, `flat`, `icon`, `icon_size`, `upright` (the icon stands above the text) |
 | `Check(text, on, fn)`, `Switch(text, on, fn)` | whether it is on |
-| `Radio(name, options, at, fn)`, `Choice(name, options, at, fn)` | the number of the one chosen, from 0 |
+| `Radio(name, options, at, fn)`, `Choice(name, options, at, fn)` | the number of the one chosen, from 0. `set_options(texts)` of a radio gives them other words |
 | `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
 | `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `set_bad(s)` (what is wrong with the text, "" for nothing), `on_enter` |
 | `Number(name, low, high, at, fn)` | the number. `step` |
