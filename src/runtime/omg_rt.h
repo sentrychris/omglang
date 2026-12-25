@@ -4970,6 +4970,30 @@ static Value omg_builtin_stdin_read_key(void) {
 
 #endif /* _WIN32 */
 
+/* === What the system is given ===========================================
+ * The system reads a name up to a zero byte, so a string with one in it
+ * would be another name there than in the program. */
+static int omg_has_nul(const OmgStr *s) {
+    return memchr(s->data, '\0', s->len) != NULL;
+}
+
+/* The arguments of a program that `what` starts, ending with NULL. The
+ * strings stay with the list. */
+static char **omg_argv_of(Value v, const char *what) {
+    if (v.tag != OMG_LIST) omg_panicf("TypeError", "%s() expects a list of strings", what);
+    OmgList *l = v.v.l;
+    for (int i = 0; i < l->len; i++) {
+        if (l->items[i].tag != OMG_STR) omg_panicf("TypeError", "%s() expects a list of strings", what);
+        if (omg_has_nul(l->items[i].v.s)) omg_panicf("ValueError", "%s(): a zero byte cannot be passed on", what);
+    }
+    if (l->len == 0) omg_panicf("ValueError", "%s() needs at least the command", what);
+    char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
+    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
+    for (int i = 0; i < l->len; i++) argv[i] = (char *)l->items[i].v.s->data;
+    argv[l->len] = NULL;
+    return argv;
+}
+
 /* === Pseudo-terminal primitives ========================================
  *
  * Five tiny shims around forkpty / read / write / close / TIOCSWINSZ
@@ -5017,19 +5041,7 @@ static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
 }
 #else
 static Value omg_builtin_pty_spawn(Value v) {
-    if (v.tag != OMG_LIST) omg_panic("TypeError", "pty_spawn() expects a list");
-    OmgList *l = v.v.l;
-    if (l->len == 0) omg_panic("ValueError", "pty_spawn() needs at least the command");
-    char **argv = (char **)malloc((l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int i = 0; i < l->len; i++) {
-        if (l->items[i].tag != OMG_STR) {
-            free(argv);
-            omg_panic("TypeError", "pty_spawn() argv must be all strings");
-        }
-        argv[i] = (char *)l->items[i].v.s->data;
-    }
-    argv[l->len] = NULL;
+    char **argv = omg_argv_of(v, "pty_spawn");
 
     int master;
     pid_t pid = forkpty(&master, NULL, NULL, NULL);
@@ -5159,12 +5171,8 @@ static void omg_cmd_arg(OmgCmdBuf *b, const char *arg) {
 }
 
 static Value omg_builtin_subprocess(Value v) {
-    if (v.tag != OMG_LIST) omg_panic("TypeError", "subprocess() expects a list of strings");
+    free(omg_argv_of(v, "subprocess"));
     OmgList *l = v.v.l;
-    if (l->len == 0) omg_panic("ValueError", "subprocess() needs at least the command");
-    for (int i = 0; i < l->len; i++) {
-        if (l->items[i].tag != OMG_STR) omg_panic("TypeError", "subprocess() expects a list of strings");
-    }
     OmgCmdBuf cmd = {NULL, 0, 0};
     for (int i = 0; i < l->len; i++) omg_cmd_arg(&cmd, l->items[i].v.s->data);
     wchar_t *wcmd = omg_os_wide(cmd.p);
@@ -5210,23 +5218,7 @@ static Value omg_builtin_subprocess(Value v) {
 }
 #else
 static Value omg_builtin_subprocess(Value v) {
-    if (v.tag != OMG_LIST) omg_panic("TypeError", "subprocess() expects a list of strings");
-    OmgList *l = v.v.l;
-    if (l->len == 0) omg_panic("ValueError", "subprocess() needs at least the command");
-
-    /* Build NULL-terminated argv array. We borrow the string pointers
-     * from the OMG values; execvp doesn't require them to be writable
-     * even though its prototype says char *const[]. */
-    char **argv = (char **)malloc(((size_t)l->len + 1) * sizeof(char *));
-    if (!argv) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int i = 0; i < l->len; i++) {
-        if (l->items[i].tag != OMG_STR) {
-            free(argv);
-            omg_panic("TypeError", "subprocess() expects a list of strings");
-        }
-        argv[i] = (char *)l->items[i].v.s->data;
-    }
-    argv[l->len] = NULL;
+    char **argv = omg_argv_of(v, "subprocess");
 
     /* Flush stdio so output ordering matches Rust's behaviour around
      * the fork. */
@@ -5334,6 +5326,13 @@ static const char *omg_resolve_path(const char *p) {
     return buf;
 }
 
+/* The same for a path that a program gives. An empty one names nothing, and
+ * neither does one with a zero byte in it, where the system would stop to
+ * read: for both it is empty. */
+static const char *omg_path_of(const OmgStr *s) {
+    return s->len == 0 || omg_has_nul(s) ? "" : omg_resolve_path(s->data);
+}
+
 typedef struct {
     FILE *fp;
     int binary;
@@ -5384,7 +5383,7 @@ static Value omg_builtin_file_open(Value path, Value mode) {
     else if (strcmp(m, "rb+") == 0) fm = "rb+";
     else if (strcmp(m, "wb+") == 0) fm = "wb+";
     else omg_panic("ValueError", "invalid file mode");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     int own = omg_own_stream(full);
     if (own >= 0) fflush(stdout);
     FILE *fp = own >= 0 ? omg_os_own_stream(own, fm[0] != 'r') : omg_os_fopen(full, fm);
@@ -5509,7 +5508,7 @@ static Value omg_builtin_file_read2(Value h, Value maxbytes) {
 
 static Value omg_builtin_file_size(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "file_size() expects a path");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     int64_t size = 0, mtime = 0;
     if (omg_os_stat(full, &size, &mtime) != 0) {
         omg_panicf("ValueError", "cannot stat '%s': %s (os error %d)", full, strerror(errno), errno);
@@ -5519,7 +5518,7 @@ static Value omg_builtin_file_size(Value path) {
 
 static Value omg_builtin_file_mtime(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "file_mtime() expects a path");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     int64_t size = 0, mtime = 0;
     if (omg_os_stat(full, &size, &mtime) != 0) {
         omg_panicf("ValueError", "cannot stat '%s': %s (os error %d)", full, strerror(errno), errno);
@@ -5535,7 +5534,7 @@ static Value omg_builtin_file_info2(Value path, Value follow) {
     if (path.tag != OMG_STR || follow.tag != OMG_BOOL) {
         omg_panic("TypeError", "file_info() expects (path: str, follow: bool)");
     }
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     OmgFileInfo at;
     if (omg_os_info(full, omg_truthy(follow), &at) != 0) {
         if (errno == ENOENT || errno == ENOTDIR) return omg_none();
@@ -5578,7 +5577,7 @@ OMG_NORETURN static void omg_path_panic(const char *what, const char *path) {
 /* link_target(path): where a symbolic link leads, as it is written there. */
 static Value omg_builtin_link_target(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "link_target() expects a path string");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
@@ -5629,7 +5628,11 @@ static Value omg_builtin_make_link(Value target, Value path) {
     if (target.tag != OMG_STR || path.tag != OMG_STR) {
         omg_panic("TypeError", "make_link() expects (target: str, path: str)");
     }
-    const char *full = omg_resolve_path(path.v.s->data), *to = target.v.s->data;
+    if (target.v.s->len == 0 || omg_has_nul(target.v.s)) {
+        omg_panic("ValueError", "make_link: a link has to lead somewhere");
+    }
+    const char *full = omg_path_of(path.v.s), *to = target.v.s->data;
+    if (!full[0]) omg_panic("ValueError", "cannot make the link: no name for it");
 #ifdef _WIN32
     /* Windows wants to know whether a link will lead to a directory.
      * Making one takes a permission, or the developer mode of Windows 10
@@ -5668,7 +5671,7 @@ static Value omg_builtin_file_set_mtime(Value path, Value ms_v) {
     if (ms < -11644473600000LL || ms > 253402300799999LL) {
         omg_panic("ValueError", "file_set_mtime: that is no time for a file");
     }
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
     HANDLE h = !w ? INVALID_HANDLE_VALUE
@@ -5738,7 +5741,7 @@ static Value omg_builtin_terminal_size(Value n) {
  * no such limit), and the size of its blocks. */
 static Value omg_builtin_disk_space(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "disk_space() expects a path string");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     int64_t total, used, left, files = 0, files_left = 0, unit = 0;
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
@@ -5832,7 +5835,7 @@ static Value omg_builtin_file_set_owner(Value path, Value uid, Value gid) {
     if (uid.v.i < -1 || gid.v.i < -1 || uid.v.i >= 0xFFFFFFFFLL || gid.v.i >= 0xFFFFFFFFLL) {
         omg_panic("ValueError", "file_set_owner: there is no such user or group");
     }
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
 #ifdef _WIN32
     SetLastError(ERROR_NOT_SUPPORTED);
     omg_path_panic("cannot set the owner of", full);
@@ -5947,7 +5950,7 @@ static Value omg_builtin_file_tell(Value h) {
 
 static Value omg_builtin_read_file(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "read_file() expects a file path");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     FILE *fp = omg_os_fopen(full, "r");
     if (!fp) {
         omg_panicf("ModuleImportError", "failed to read '%s': %s (os error %d)",
@@ -5966,13 +5969,13 @@ static Value omg_builtin_read_file(Value path) {
 
 static Value omg_builtin_file_exists(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "file_exists() expects a path");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     return omg_bool(omg_os_exists(full));
 }
 
 static Value omg_builtin_is_dir(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "is_dir() expects a path");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     return omg_bool(omg_os_is_dir(full));
 }
 
@@ -5983,7 +5986,8 @@ static int omg_order_texts(const void *a, const void *b) {
 
 static Value omg_builtin_read_dir(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "read_dir() expects a directory path");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
+    if (!full[0]) omg_panic("ValueError", "cannot read directory: no name for it");
     Value out;
 #ifdef _WIN32
     /* FindFirstFile wants a pattern: "<dir>\*". */
@@ -6037,8 +6041,9 @@ static Value omg_call_builtin(Value name, Value args);
 
 static Value omg_builtin_make_dir(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "make_dir() expects a path");
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
     size_t len = strlen(full);
+    if (len == 0) omg_panic("ValueError", "cannot create directory: no name for it");
     if (len + 1 > 1024) omg_panic("ValueError", "path too long");
     char buf[1024];
     memcpy(buf, full, len + 1);
@@ -6068,7 +6073,7 @@ static Value omg_builtin_chmod(Value path, Value mode) {
     if (path.tag != OMG_STR || mode.tag != OMG_INT) {
         omg_panic("TypeError", "chmod() expects (path, int)");
     }
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
 #ifdef _WIN32
     if (!omg_os_exists(full)) {
         omg_panicf("ValueError", "cannot chmod '%s': no such file", full);
@@ -6088,10 +6093,10 @@ static Value omg_remove(Value path, int dir, const char *what) {
     if (path.tag != OMG_STR) {
         omg_panicf("TypeError", "%s() expects a path", what);
     }
-    if (path.v.s->len == 0 || memchr(path.v.s->data, '\0', path.v.s->len) != NULL) {
+    if (path.v.s->len == 0 || omg_has_nul(path.v.s)) {
         omg_panicf("ValueError", "%s(): invalid path", what);
     }
-    const char *full = omg_resolve_path(path.v.s->data);
+    const char *full = omg_path_of(path.v.s);
 #ifdef _WIN32
     wchar_t *w = omg_os_wide(full);
     if (!w) {
@@ -6130,12 +6135,12 @@ static Value omg_builtin_file_rename(Value old_path, Value new_path) {
         omg_panic("TypeError", "file_rename() expects (old_path, new_path)");
     }
     if (old_path.v.s->len == 0 || new_path.v.s->len == 0 ||
-        memchr(old_path.v.s->data, '\0', old_path.v.s->len) != NULL ||
-        memchr(new_path.v.s->data, '\0', new_path.v.s->len) != NULL) {
+        omg_has_nul(old_path.v.s) ||
+        omg_has_nul(new_path.v.s)) {
         omg_panic("ValueError", "file_rename(): invalid path");
     }
-    const char *full_old = omg_resolve_path(old_path.v.s->data);
-    const char *full_new = omg_resolve_path(new_path.v.s->data);
+    const char *full_old = omg_path_of(old_path.v.s);
+    const char *full_new = omg_path_of(new_path.v.s);
 #ifdef _WIN32
     wchar_t *wold = omg_os_wide(full_old);
     wchar_t *wnew = omg_os_wide(full_new);
@@ -6591,7 +6596,7 @@ static Value omg_builtin_tcp_listen(Value host, Value port) {
     }
     OmgUnixAddr un;
     if (omg_unix_addr(host, &un, "tcp_listen")) return omg_unix_listen(&un, host.v.s->data);
-    struct addrinfo *res = omg_resolve_addr(host.v.s->data, (int)port.v.i, 1);
+    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 1);
     if (!res) {
         omg_panicf("ValueError", "tcp_listen: cannot resolve '%s'", host.v.s->data);
     }
@@ -6737,7 +6742,7 @@ static Value omg_builtin_tcp_connect3(Value host, Value port, Value ms) {
     }
     OmgUnixAddr un;
     if (omg_unix_addr(host, &un, "tcp_connect")) return omg_unix_connect(&un, host.v.s->data);
-    struct addrinfo *res = omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
+    struct addrinfo *res = omg_has_nul(host.v.s) ? NULL : omg_resolve_addr(host.v.s->data, (int)port.v.i, 0);
     if (!res) {
         omg_panicf("ValueError", "tcp_connect: cannot resolve '%s'", host.v.s->data);
     }
@@ -7492,7 +7497,7 @@ static void omg_io_option(OmgIo *io, int i, const char *name, Value v) {
         return;
     }
     if (v.tag != OMG_STR) omg_panic("TypeError", "process_start: a stream is a string, a handle or none");
-    const char *t = v.v.s->data;
+    const char *t = omg_has_nul(v.v.s) ? "" : v.v.s->data;
     if (strcmp(t, "pipe") == 0) { io->kind = OMG_IO_PIPE; return; }
     if (strcmp(t, "null") == 0) { io->kind = OMG_IO_NULL; return; }
     if (i == 2 && strcmp(t, "stdout") == 0) { io->kind = OMG_IO_STDOUT; return; }
@@ -7922,12 +7927,8 @@ static int omg_pty_open(int *master, int *slave) {
  * program in a terminal of its own also `pty`, for the pty_ builtins. */
 static Value omg_builtin_process_start(Value v, Value options) {
     if (options.tag != OMG_DICT) omg_panic("TypeError", "process_start() expects (argv: [str], options: dict)");
-    if (v.tag != OMG_LIST) omg_panic("TypeError", "process_start() expects a list of strings");
+    free(omg_argv_of(v, "process_start"));
     OmgList *l = v.v.l;
-    for (int i = 0; i < l->len; i++) {
-        if (l->items[i].tag != OMG_STR) omg_panic("TypeError", "process_start() expects a list of strings");
-    }
-    if (l->len == 0) omg_panic("ValueError", "process_start() needs at least the command");
     static const char *const names[3] = { "stdin", "stdout", "stderr" };
     OmgIo io[3];
     memset(io, 0, sizeof(io));
@@ -7945,7 +7946,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
             omg_io_option(&io[i], i, names[i], e->val);
         } else if (strcmp(e->key, "dir") == 0) {
             if (e->val.tag != OMG_STR && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: dir is a string or none");
-            if (e->val.tag == OMG_STR) opt.dir = omg_resolve_path(e->val.v.s->data);
+            if (e->val.tag == OMG_STR) opt.dir = omg_path_of(e->val.v.s);
         } else if (strcmp(e->key, "env") == 0) {
             if (e->val.tag != OMG_DICT && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: env is a dict or none");
             if (e->val.tag == OMG_DICT) { opt.env = e->val.v.d; omg_env_check(opt.env); }
@@ -8175,10 +8176,6 @@ typedef enum {
     OMG_FFI_F64  = 12
 } omg_ffi_type;
 
-static int omg_ffi_has_nul(const OmgStr *s) {
-    return memchr(s->data, '\0', s->len) != NULL;
-}
-
 static int omg_ffi_is_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
@@ -8221,7 +8218,7 @@ static Value omg_builtin_ffi_open(Value path) {
     if (path.tag != OMG_STR) {
         omg_panic("TypeError", "ffi_open() expects (path: str)");
     }
-    if (path.v.s->len == 0 || omg_ffi_has_nul(path.v.s)) {
+    if (path.v.s->len == 0 || omg_has_nul(path.v.s)) {
         omg_panic("ValueError", "ffi_open: path must be a non-empty string without NUL bytes");
     }
 #ifdef _WIN32
@@ -8253,7 +8250,7 @@ static Value omg_builtin_ffi_sym(Value lib, Value name) {
     if (lib.v.i == 0) {
         omg_panic("ValueError", "ffi_sym: library handle is null");
     }
-    if (name.v.s->len == 0 || omg_ffi_has_nul(name.v.s)) {
+    if (name.v.s->len == 0 || omg_has_nul(name.v.s)) {
         omg_panic("ValueError", "ffi_sym: symbol name must be a non-empty string without NUL bytes");
     }
 #ifdef _WIN32
@@ -8329,7 +8326,7 @@ static Value omg_builtin_ffi_read(Value ptr, Value kind, Value offset) {
         }
         return omg_bytes_from(addr, (size_t)kind.v.i);
     }
-    if (omg_ffi_has_nul(kind.v.s)) {
+    if (omg_has_nul(kind.v.s)) {
         omg_panic("ValueError", "ffi_read: invalid type name");
     }
     const char *k = kind.v.s->data;
@@ -8359,7 +8356,7 @@ static Value omg_builtin_ffi_write(Value ptr, Value kind, Value offset, Value va
     if (offset.v.i < 0) {
         omg_panic("ValueError", "ffi_write: offset must be non-negative");
     }
-    if (omg_ffi_has_nul(kind.v.s)) {
+    if (omg_has_nul(kind.v.s)) {
         omg_panic("ValueError", "ffi_write: invalid type name");
     }
     unsigned char *addr = (unsigned char *)(uintptr_t)ptr.v.i + (size_t)offset.v.i;
@@ -8399,7 +8396,7 @@ static Value omg_builtin_ffi_write(Value ptr, Value kind, Value offset, Value va
         memcpy(addr, &v, 8);
     } else if (strcmp(k, "cstr") == 0) {
         if (val.tag != OMG_STR) omg_panic("TypeError", "ffi_write: expected str for cstr");
-        if (omg_ffi_has_nul(val.v.s)) omg_panic("ValueError", "ffi_write: cstr cannot contain NUL bytes");
+        if (omg_has_nul(val.v.s)) omg_panic("ValueError", "ffi_write: cstr cannot contain NUL bytes");
         if (val.v.s->len > 0) memcpy(addr, val.v.s->data, val.v.s->len);
         addr[val.v.s->len] = '\0';
     } else if (strcmp(k, "bytes") == 0) {
@@ -8477,7 +8474,7 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
     if (al->len > 6) {
         omg_panic("ValueError", "ffi_call: at most 6 arguments are supported");
     }
-    if (omg_ffi_has_nul(sig.v.s)) {
+    if (omg_has_nul(sig.v.s)) {
         omg_panic("ValueError", "ffi_call: signature cannot contain NUL bytes");
     }
     const char *sp = sig.v.s->data;
@@ -8565,7 +8562,7 @@ static Value omg_builtin_ffi_call(Value fn_ptr, Value sig, Value args) {
             if (av.tag == OMG_NONE) {
                 sv = 0;
             } else if (av.tag == OMG_STR) {
-                if (omg_ffi_has_nul(av.v.s)) {
+                if (omg_has_nul(av.v.s)) {
                     omg_ffi_free_tmps(tmp_strs);
                     omg_panic("ValueError", "ffi_call: str argument cannot contain NUL bytes");
                 }
@@ -8826,7 +8823,7 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
             omg_dec(res);
             omg_panic("TypeError", "ffi_callback: expected str or none for str return");
         }
-        if (omg_ffi_has_nul(res.v.s)) {
+        if (omg_has_nul(res.v.s)) {
             omg_dec(res);
             omg_panic("ValueError", "ffi_callback: str return cannot contain NUL bytes");
         }
@@ -9273,7 +9270,7 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
     if (sig.tag != OMG_STR) {
         omg_panic("TypeError", "ffi_callback() expects (sig: str, fn: callable)");
     }
-    if (omg_ffi_has_nul(sig.v.s)) {
+    if (omg_has_nul(sig.v.s)) {
         omg_panic("ValueError", "ffi_callback: signature cannot contain NUL bytes");
     }
     const char *sp = sig.v.s->data;

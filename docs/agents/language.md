@@ -694,6 +694,10 @@ list; `[] + b` turns one into a plain list.
 
 ### Files
 
+A path is absolute, or counts from the folder the program is in (`"."`).
+An empty one names nothing, and neither does one with a zero byte in it:
+there is no file, and what needs one raises.
+
 | Call | Result |
 | ---- | ------ |
 | `read_file(path)` | whole text file as a string. A missing file raises ModuleImportError |
