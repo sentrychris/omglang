@@ -42,6 +42,7 @@ desktop.
 | `--display N` | The number of the display; the first free one from 20 on |
 | `--script FILE` | Take mouse and keyboard from a file. [`script.omg`](server/script.omg) lists the steps |
 | `--run COMMAND ...` | Start this program too. Must come last |
+| `--session COMMAND ...` | The same for the program that the desktop is there for, its shell. It is started again when it crashes, and when it ends with 0 the server ends too. Must come last |
 
 **With the mouse:** drag a title to move a window, an edge or a corner to
 give it another size, and click the title twice to fill the screen or
@@ -107,7 +108,13 @@ desktops on X11 share (EWMH):
   `WM_CHANGE_STATE` to minimise, `_NET_WM_STATE` for the full screen and
   as large as it goes.
 - `x11.grab_key` hears of a key whatever window is in front, but not of
-  one that types something unless Ctrl, Alt or the logo key is held.
+  one that types something unless Ctrl, Alt or the logo key is held. As
+  long as such a key stays down, its owner hears of all others too, and
+  the window in front of none.
+- `x11.bare` makes a window without a frame that lies over the others and
+  is in no list, for a menu. It gets the keyboard only when it asks with
+  `_NET_ACTIVE_WINDOW`, and hears that it lost it (`x11.FOCUS`) when the
+  user goes elsewhere.
 
 `tests/desktop/protocol.omg` does all of this and is a good example.
 
