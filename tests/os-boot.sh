@@ -841,6 +841,23 @@ cmp -s "$OSB_W/other.img" "$OSB_W/other1.img"
 assert_eq "and the other one is not written to" "0" "$?"
 
 osb_failing sata "SATA port 0" ide-hd,drive=os,bus=ide.0
+
+# A board on which the interrupts of the controller get lost: here because the
+# kernel is changed to ask for them at a vector that nobody listens to.
+mkdir -p "$OSB_W/deaf"
+cp "$OSB_W/build_os" "$OSB_W/deaf/build_os"
+cp -r tools/os/kernel tools/os/efi "$OSB_W/deaf/"
+sed 's/MSI_FIRST + msi_count)$/MSI_FIRST + 14)/' tools/os/kernel/msi.omg > "$OSB_W/deaf/kernel/msi.omg"
+osb_build=$("$OSB_W/deaf/build_os" "$OSB_W/deaf" 2>&1)
+osb_start deaf - -M q35 -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -drive "if=none,id=os,format=raw,file=$OSB_W/deaf.img" -device ide-hd,drive=os,bus=ide.0
+osb_wait '^\[OMG-OS\] Desktop ready'
+assert_contains "when interrupts get lost the self-test says so" "FAIL disk-irq" "$(cat "$OSB_LOG")"
+assert_contains "and the driver goes on without them" "get lost, going on without" "$(cat "$OSB_LOG")"
+osb_type "write deaf.txt can you hear me"
+osb_wait '^\[TERM\] Saved' && osb_type "cat deaf.txt" && osb_wait '^\[TERM\] can you hear me$'
+assert_eq "files are saved and read all the same" "0" "$?"
+osb_stop
 }
 
 # === NVMe ===================================================================

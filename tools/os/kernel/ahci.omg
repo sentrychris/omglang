@@ -5,8 +5,9 @@
 # ports that drivers.omg talks to, and what QEMU's q35 board has.
 #
 # How it works: a port reads commands from a list in memory, moves the data by
-# DMA and clears a bit when it is done. The driver uses one of the 32 command
-# slots and polls that bit, giving way to other tasks when it takes long.
+# DMA, clears a bit when it is done, and interrupts (msi.omg). The driver uses
+# one of the 32 command slots. It looks at that bit for a moment, because many
+# commands are done at once, and then sleeps until the interrupt.
 #
 # Three decisions:
 #
@@ -20,7 +21,7 @@
 #     disk may have dropped the data already, and then a second flush succeeds
 #     without having written it.
 #
-# Not here: interrupts, native command queuing, hot plug, port multipliers, CD
+# Not here: native command queuing, hot plug, port multipliers, CD
 # drives, disks with sectors other than 512 bytes, and controllers in RAID mode.
 #
 # disk.omg takes the lock before it calls in here, so one command runs at a time.
@@ -28,6 +29,7 @@
 # === Controller Registers (BAR 5) ===========================================
 
 alloc HBA_GHC          := 0x04
+alloc HBA_IS           := 0x08          # which ports have something to say
 alloc HBA_PI           := 0x0C
 alloc HBA_CAP2         := 0x24
 alloc HBA_BOHC         := 0x28
@@ -67,6 +69,7 @@ alloc PXCMD_KEEP       := 0x03FFFFFF    # without link power management
 alloc PXCMD_ACTIVE     := 0x10000000
 
 alloc PXIS_ERRORS      := 0x78000000    # interface, host bus (2), task file
+alloc PXIE_WANTED      := 0x7800000F    # those, and that the disk has answered
 alloc PXSCTL_NO_SLEEP  := 0x300         # the link may not go to a low-power state
 alloc PXSCTL_KEEP      := 0xFFFFF0F0
 alloc PXSERR_RELINK    := 0x04010000    # the link went away and came back
@@ -97,7 +100,14 @@ alloc AP_FLUSH         := 48            # the flush command this disk knows
 alloc AP_DEAD          := 56            # set when it stopped answering for good
 alloc AP_LOST          := 64            # how often its cache may have been lost
 alloc AP_MODEL         := 72            # 40 characters + NUL
-alloc AP_SIZE          := 120
+alloc AP_IS            := 120           # what ahci_on_irq has taken from PX_IS
+alloc AP_MSI           := 128           # the row for msi_wait, or 0
+alloc AP_SIZE          := 136
+
+# For each controller, what ahci_on_irq needs: its ports, and where it is.
+alloc AC_PORTS         := 0             # 32 records or zeros
+alloc AC_REGS          := 256
+alloc AC_SIZE          := 264
 
 alloc AHCI_TRIES       := 3
 alloc AHCI_LIMIT_US    := 15_000_000    # a sleeping disk needs seconds to spin up
@@ -110,22 +120,57 @@ proc ahci_link_up(regs) {
 }
 
 # Wait for the command in slot 0. Returns 1 when it succeeded.
-proc ahci_wait_command(regs, us) {
+# What the port has reported since the command was given. ahci_on_irq must not
+# come between the two looks.
+proc ahci_said(p) {
+    alloc flags := hal_irq_save()
+    alloc said := __peek32(__peek64(p + AP_REGS) + PX_IS) | __peek64(p + AP_IS)
+    hal_irq_restore(flags)
+    return said
+}
+
+# The controller only sends another message once everything it had to say has
+# been taken from the ports, and then from HBA_IS.
+proc ahci_on_irq(ctl) {
+    alloc hba := __peek64(ctl + AC_REGS)
+    alloc which := __peek32(hba + HBA_IS)
+    alloc i := 0
+    loop i < 32 {
+        if (__lsr(which, i) & 1) != 0 {
+            alloc reg := hba + HBA_PORTS + i * HBA_PORT_STRIDE + PX_IS
+            alloc said := __peek32(reg)
+            alloc p := __peek64(ctl + AC_PORTS + i * 8)
+            if p != 0 {
+                __poke64(p + AP_IS, __peek64(p + AP_IS) | said)
+            }
+            __poke32(reg, said)
+        }
+        i += 1
+    }
+    __poke32(hba + HBA_IS, which)
+    return 0
+}
+
+proc ahci_wait_command(p, us) {
+    alloc regs := __peek64(p + AP_REGS)
+    alloc row := __peek64(p + AP_MSI)
     alloc since := __rdtsc()
     alloc deadline := deadline_us(us)
     loop 1 {
         alloc late := deadline_passed(deadline)
+        alloc seen := msi_seen(row)
         alloc running := __peek32(regs + PX_CI) & 1
-        if (__peek32(regs + PX_IS) & PXIS_ERRORS) != 0 {
+        if (ahci_said(p) & PXIS_ERRORS) != 0 {
             return 0
         }
         if running == 0 {
+            msi_done(row)
             return (__peek32(regs + PX_TFD) & (ATA_SR_ERR | ATA_SR_DF)) == 0
         }
         if late != 0 or ahci_link_up(regs) == 0 {
             return 0
         }
-        poll_relax(since)
+        msi_wait(row, seen, since)
     }
     return 0
 }
@@ -210,7 +255,7 @@ proc ahci_failed(p, cmd, lba) {
     ser_puts(" at sector ")
     ser_dec(lba)
     ser_puts(" failed (IS=0x")
-    ser_hex(__peek32(regs + PX_IS))
+    ser_hex(ahci_said(p))
     ser_puts(" TFD=0x")
     ser_hex(__peek32(regs + PX_TFD))
     ser_puts(" SERR=0x")
@@ -275,8 +320,9 @@ proc ahci_command(p, cmd, lba, count, data, nbytes, writing, limit_us) {
     __poke32(mem + 12, __lsr(at, 32))
 
     __poke32(regs + PX_IS, 0xFFFFFFFF)
+    __poke64(p + AP_IS, 0)
     __poke32(regs + PX_CI, 1)
-    alloc ok := ahci_wait_command(regs, limit_us)
+    alloc ok := ahci_wait_command(p, limit_us)
     if ok != 0 and nbytes > 0 and cmd != ATA_IDENTIFY and __peek32(mem + 4) != nbytes {
         ok := 0                                 # less was moved than asked for
     }
@@ -298,7 +344,7 @@ proc ahci_settle(p) {
         return 0
     }
     if (__peek32(regs + PX_CI) & 1) != 0 {
-        if ahci_wait_command(regs, AHCI_FLUSH_US) == 0 {
+        if ahci_wait_command(p, AHCI_FLUSH_US) == 0 {
             ahci_lost(p)                        # it may have been a flush
             ahci_failed(p, 0, 0)
         }
@@ -540,10 +586,12 @@ proc ahci_controller_init(ent) {
     __poke32(hba + HBA_GHC, __peek32(hba + HBA_GHC) | GHC_AE)
     __poke32(hba + HBA_GHC, __peek32(hba + HBA_GHC) & (GHC_IE ^ 0xFFFFFFFF))
 
-    alloc ports := kcalloc(32 * 8)
-    if ports == 0 {
+    alloc ctl := kcalloc(AC_SIZE)
+    if ctl == 0 {
         return 0
     }
+    __poke64(ctl + AC_REGS, hba)
+    alloc ports := ctl + AC_PORTS
     alloc present := __peek32(hba + HBA_PI)
     alloc i := 0
     loop i < 32 {
@@ -562,12 +610,34 @@ proc ahci_controller_init(ent) {
             if ahci_port_probe(p) != 0 {
                 found += disk_add(DISK_AHCI, p, i, __peek64(p + AP_SECTORS), p + AP_MODEL) != 0
             } else {
+                __poke64(ports + i * 8, 0)
                 ahci_port_close(p)
             }
         }
         i += 1
     }
-    kfree(ports)
+    if found == 0 {
+        kfree(ctl)
+        return 0
+    }
+
+    # Only now, because until here everything was done by looking.
+    alloc row := msi_attach(ent, 5, hba, ahci_on_irq, ctl)
+    i := 0
+    loop i < 32 and row != 0 {
+        alloc q := __peek64(ports + i * 8)
+        if q != 0 {
+            alloc regs := __peek64(q + AP_REGS)
+            __poke64(q + AP_MSI, row)
+            __poke32(regs + PX_IS, 0xFFFFFFFF)
+            __poke32(regs + PX_IE, PXIE_WANTED)
+        }
+        i += 1
+    }
+    if row != 0 {
+        __poke32(hba + HBA_IS, 0xFFFFFFFF)
+        __poke32(hba + HBA_GHC, __peek32(hba + HBA_GHC) | GHC_IE)
+    }
     return found
 }
 

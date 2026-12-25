@@ -1,0 +1,218 @@
+# tools/os/kernel/msi.omg
+#
+# Interrupts of PCI devices as messages (MSI and MSI-X; PCI Local Bus 3.0,
+# section 6.8). The device writes a number to an address that belongs to the
+# processor's local APIC, and the processor takes the interrupt with that number.
+# No line is shared with another device, and it does not depend on what the BIOS
+# or ACPI say about lines, which under UEFI is often nothing at all.
+#
+# The drivers that use this can also work without: they look at their device to
+# see whether it is done. msi_wait puts the task to sleep between two looks, if
+# the device can wake it. When its messages turn out to get lost, the driver goes
+# on by looking only.
+
+alloc PCI_REG_CAPS     := 0x34
+alloc PCI_CAP_MSI      := 0x05
+alloc PCI_CAP_MSIX     := 0x11
+alloc PCI_HAS_CAPS     := 0x00100000      # in the status, above PCI_REG_COMMAND
+
+alloc MSI_ON           := 0x00010000      # in the first word of each capability
+alloc MSI_64           := 0x00800000
+alloc MSI_COUNT        := 0x00700000      # how many messages it may use
+alloc MSIX_ON          := 0x80000000
+alloc MSIX_MASKED      := 0x40000000
+
+alloc MSI_ADDRESS      := 0xFEE00000      # of the local APIC that is asked for
+alloc MSI_FIRST        := 48              # the first vector that no line uses
+alloc MSI_MOST         := 15              # LAPIC_STRAY comes after them
+
+alloc CHAN_MSI         := 32              # and as many more as there are vectors
+
+# A row for each vector in use.
+alloc MR_HANDLER       := 0               # a proc with one argument
+alloc MR_ARG           := 8
+alloc MR_COUNT         := 16              # how many have come
+alloc MR_LATE          := 24              # a wait ended without one
+alloc MR_MISSED        := 32              # and the device was done, since one came
+alloc MR_OFF           := 40              # it cannot be relied on
+alloc MR_KIND          := 48              # MSI_PLAIN or MSI_X
+alloc MR_NEWS          := 56              # changes whenever it pays to look again
+alloc MR_SIZE          := 64
+
+alloc MSI_PLAIN        := 1
+alloc MSI_X            := 2
+
+alloc MSI_LOOK_US      := 100             # look for so long before going to sleep
+alloc MSI_NAP          := 10              # ticks, in case the message gets lost
+alloc MSI_MISSED_MOST  := 3
+
+alloc msi_rows         := 0
+alloc msi_count        := 0
+
+# Where in its configuration space a device describes this ability, or 0.
+proc pci_capability(ent, id) {
+    if (pci_ent_read32(ent, PCI_REG_COMMAND) & PCI_HAS_CAPS) == 0 {
+        return 0
+    }
+    alloc at := pci_ent_read32(ent, PCI_REG_CAPS) & 0xFC
+    alloc looks := 48
+    loop at >= 0x40 and looks > 0 {
+        alloc word := pci_ent_read32(ent, at)
+        if (word & 0xFF) == id {
+            return at
+        }
+        at := __lsr(word, 8) & 0xFC
+        looks -= 1
+    }
+    return 0
+}
+
+# Point the first message of the device at a vector. `regs` is where memory BAR
+# `bar` is mapped already. Returns which kind it is, or 0 when the device cannot
+# do it.
+proc msi_aim(ent, bar, regs, address, vector) {
+    alloc at := pci_capability(ent, PCI_CAP_MSI)
+    if at != 0 {
+        alloc word := pci_ent_read32(ent, at)
+        pci_ent_write32(ent, at + 4, address)
+        if (word & MSI_64) != 0 {
+            pci_ent_write32(ent, at + 8, 0)
+            pci_ent_write32(ent, at + 12, vector)
+        } else {
+            pci_ent_write32(ent, at + 8, vector)
+        }
+        pci_ent_write32(ent, at, (word & ~MSI_COUNT) | MSI_ON)
+        return MSI_PLAIN
+    }
+    at := pci_capability(ent, PCI_CAP_MSIX)
+    if at == 0 {
+        return 0
+    }
+    alloc place := pci_ent_read32(ent, at + 4)
+    if (place & 7) != bar {
+        regs := pci_bar(ent, place & 7)
+    }
+    alloc off := place & 0xFFFFFFF8
+    if regs == 0 or off + 16 > PCI_BAR_MOST {
+        return 0
+    }
+    alloc control := pci_ent_read32(ent, at)
+    pci_ent_write32(ent, at, control | MSIX_ON | MSIX_MASKED)
+    __poke32(regs + off, address)
+    __poke32(regs + off + 4, 0)
+    __poke32(regs + off + 8, vector)
+    __poke32(regs + off + 12, 0)
+    pci_ent_write32(ent, at, (control | MSIX_ON) & ~MSIX_MASKED)
+    return MSI_X
+}
+
+# From now on, run handler(arg) when the device interrupts. It runs with
+# interrupts off and must not sleep; the tasks in msi_wait are woken after it.
+# Returns the row for msi_wait, or 0 when the device has to be looked at instead.
+proc msi_attach(ent, bar, regs, handler, arg) {
+    if msi_count == MSI_MOST or lapic_init() == 0 {
+        return 0
+    }
+    alloc id := lapic_id()
+    if id > 255 {
+        return 0                                # the address has 8 bits for it
+    }
+    if msi_rows == 0 {
+        msi_rows := kcalloc(MSI_MOST * MR_SIZE)
+    }
+    if msi_rows == 0 {
+        return 0
+    }
+    alloc row := msi_rows + msi_count * MR_SIZE
+    __poke64(row + MR_ARG, arg)
+    __poke64(row + MR_HANDLER, handler)
+    alloc kind := msi_aim(ent, bar, regs, MSI_ADDRESS | (id << 12), MSI_FIRST + msi_count)
+    if kind == 0 {
+        return 0
+    }
+    __poke64(row + MR_KIND, kind)
+    alloc cmd := pci_ent_read32(ent, PCI_REG_COMMAND) & 0xFFFF
+    pci_ent_write32(ent, PCI_REG_COMMAND, cmd | PCI_CMD_INTX_OFF)
+    msi_count += 1
+    return row
+}
+
+# Vectors from MSI_FIRST on.
+proc msi_on_irq(vec) {
+    alloc n := vec - MSI_FIRST
+    if n < msi_count {
+        alloc row := msi_rows + n * MR_SIZE
+        __poke64(row + MR_COUNT, __peek64(row + MR_COUNT) + 1)
+        __poke64(row + MR_MISSED, 0)
+        __icall1(__peek64(row + MR_HANDLER), __peek64(row + MR_ARG))
+        msi_news(row)
+    }
+    lapic_write(LAPIC_EOI, 0)
+    return 0
+}
+
+# Whoever waits for the device should look again. For an interrupt, and for a
+# driver that finds something to do for one task while it looks for another: the
+# device may have nothing more to say then, and send no message. Interrupts are
+# off.
+proc msi_news(row) {
+    if row == 0 {
+        return 0
+    }
+    __poke64(row + MR_NEWS, __peek64(row + MR_NEWS) + 1)
+    return sched_wake(CHAN_MSI + __udiv(row - msi_rows, MR_SIZE))
+}
+
+# How to wait for a device, with a row from msi_attach, or 0:
+#
+#   alloc since := __rdtsc()
+#   loop 1 {
+#       alloc seen := msi_seen(row)
+#       if the device is done { msi_done(row)  return }
+#       msi_wait(row, seen, since)
+#   }
+#
+# Whatever comes after msi_seen ends the wait at once, so nothing gets lost
+# between the look and the sleep.
+proc msi_seen(row) {
+    if row == 0 {
+        return 0
+    }
+    return __peek64(row + MR_NEWS)
+}
+
+proc msi_wait(row, seen, since) {
+    if row == 0 or (__get_rflags() & 0x200) == 0 {
+        return poll_relax(since)
+    }
+    if __peek64(row + MR_OFF) != 0 or __rdtsc() - since < MSI_LOOK_US * tsc_per_us {
+        return poll_relax(since)
+    }
+    alloc flags := hal_irq_save()
+    alloc late := 0
+    if __peek64(row + MR_NEWS) == seen {
+        alloc before := __peek64(row + MR_COUNT)
+        sched_wait(CHAN_MSI + __udiv(row - msi_rows, MR_SIZE), MSI_NAP)
+        late := __peek64(row + MR_COUNT) == before
+    }
+    __poke64(row + MR_LATE, late)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# The device was done. If nothing had said so, its messages do not arrive.
+proc msi_done(row) {
+    if row == 0 or __peek64(row + MR_LATE) == 0 {
+        return 0
+    }
+    __poke64(row + MR_LATE, 0)
+    __poke64(row + MR_MISSED, __peek64(row + MR_MISSED) + 1)
+    if __peek64(row + MR_MISSED) == MSI_MISSED_MOST {
+        __poke64(row + MR_OFF, 1)
+        ser_puts("[OMG-OS] WARN: the messages of interrupt ")
+        ser_dec(MSI_FIRST + __udiv(row - msi_rows, MR_SIZE))
+        ser_puts(" get lost, going on without")
+        ser_nl()
+    }
+    return 0
+}

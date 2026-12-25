@@ -16,11 +16,11 @@
 #
 # As in ahci.omg, data goes through a buffer that the driver owns, one command
 # runs at a time, failed reads and writes are tried again and failed flushes are
-# not, and the driver polls, giving way to other tasks when it takes long.
+# not. The driver looks for the answer for a moment and then sleeps until the
+# controller interrupts (msi.omg).
 #
-# Not here: interrupts, more than one command at a time, disks with sectors
-# other than 512 bytes, and controllers behind Intel's RAID mode, which hides
-# them.
+# Not here: more than one command at a time, disks with sectors other than 512
+# bytes, and controllers behind Intel's RAID mode, which hides them.
 #
 # disk.omg takes the lock before it calls in here.
 
@@ -29,6 +29,7 @@
 alloc NVME_CAP         := 0x00          # 64 bits
 alloc NVME_VS          := 0x08
 alloc NVME_INTMS       := 0x0C
+alloc NVME_INTMC       := 0x10
 alloc NVME_CC          := 0x14
 alloc NVME_CSTS        := 0x1C
 alloc NVME_AQA         := 0x24
@@ -84,7 +85,8 @@ alloc NC_ADMIN         := 96
 alloc NC_IO            := 176
 alloc NC_MODEL         := 256           # 40 characters + NUL
 alloc NC_NEXT          := 304           # the next controller, or 0
-alloc NC_SIZE          := 312
+alloc NC_MSI           := 312           # the row for msi_wait, or 0
+alloc NC_SIZE          := 320
 
 alloc ND_CTRL          := 0
 alloc ND_NSID          := 8
@@ -131,10 +133,12 @@ proc nvme_put64(at, v) {
 # goes to NC_STATUS. Returns 1 when the command succeeded.
 proc nvme_answer(c, q, us) {
     alloc regs := __peek64(c + NC_REGS)
+    alloc row := __peek64(c + NC_MSI)
     alloc since := __rdtsc()
     alloc deadline := deadline_us(us)
     loop 1 {
         alloc late := deadline_passed(deadline)
+        alloc seen := msi_seen(row)
         alloc e := __peek64(q + NQ_CQ) + __peek64(q + NQ_HEAD) * 16
         alloc word := __peek32(e + 12)
         if (__lsr(word, 16) & 1) == __peek64(q + NQ_PHASE) {
@@ -151,6 +155,7 @@ proc nvme_answer(c, q, us) {
             __poke64(q + NQ_PENDING, 0)
             __poke64(c + NC_STATUS, __lsr(word, 17))
             hal_irq_restore(flags)
+            msi_done(row)
             return __lsr(word, 17) == 0
         }
         alloc state := __peek32(regs + NVME_CSTS)
@@ -158,7 +163,7 @@ proc nvme_answer(c, q, us) {
             __poke64(c + NC_STATUS, NVME_NO_ANSWER)
             return 0
         }
-        poll_relax(since)
+        msi_wait(row, seen, since)
     }
     return 0
 }
@@ -238,7 +243,14 @@ proc nvme_start(c) {
     nvme_queue_reset(admin, NVME_QUEUE, regs + NVME_DOORBELLS, stride)
     nvme_queue_reset(io, size, regs + NVME_DOORBELLS + 2 * stride, stride)
 
-    __poke32(regs + NVME_INTMS, 0xFFFFFFFF)
+    # The mask is for interrupts by line and by MSI. With MSI-X it is not to be
+    # touched.
+    alloc row := __peek64(c + NC_MSI)
+    if row == 0 {
+        __poke32(regs + NVME_INTMS, 0xFFFFFFFF)
+    } elif __peek64(row + MR_KIND) == MSI_PLAIN {
+        __poke32(regs + NVME_INTMC, 0xFFFFFFFF)
+    }
     __poke32(regs + NVME_AQA, ((NVME_QUEUE - 1) << 16) | (NVME_QUEUE - 1))
     nvme_put64(regs + NVME_ASQ, virt_to_phys(__peek64(admin + NQ_SQ)))
     nvme_put64(regs + NVME_ACQ, virt_to_phys(__peek64(admin + NQ_CQ)))
@@ -255,7 +267,7 @@ proc nvme_start(c) {
     e := nvme_new(admin, NVME_ADM_NEW_CQ, 0)
     nvme_put64(e + 24, virt_to_phys(__peek64(io + NQ_CQ)))
     __poke32(e + 40, ((size - 1) << 16) | 1)
-    __poke32(e + 44, 1)                         # in one piece, no interrupts
+    __poke32(e + 44, 1 | ((row != 0) << 1))     # in one piece, first interrupt
     if nvme_run(c, admin, NVME_LIMIT_US) == 0 {
         return 0
     }
@@ -527,6 +539,11 @@ proc nvme_learn(c) {
     return 1
 }
 
+# The answer is in memory by now, for nvme_answer to find.
+proc nvme_on_irq(c) {
+    return 0
+}
+
 proc nvme_controller_init(ent, num) {
     alloc c := kcalloc(NC_SIZE)
     if c == 0 {
@@ -554,6 +571,7 @@ proc nvme_controller_init(ent, num) {
     # In units of half a second, and never less than one.
     __poke64(c + NC_READY_US, ((__lsr(lo, 24) & 0xFF) + 1) * 500_000)
 
+    __poke64(c + NC_MSI, msi_attach(ent, 0, regs, nvme_on_irq, c))
     if nvme_alloc(c) == 0 or nvme_start(c) == 0 or nvme_learn(c) == 0 {
         nvme_warn(c, " ignored, it does not start")
         nvme_free(c)

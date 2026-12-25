@@ -15,8 +15,9 @@
 # usb.omg has the devices: finding out what they are, hubs, and unplugging.
 # usb_hid.omg has keyboards and mice.
 #
-# The controller raises no interrupts here. The timer looks at the event ring a
-# hundred times a second, which is as often as a mouse has news.
+# The controller interrupts when there is an event (msi.omg). The timer looks at
+# the ring too, a hundred times a second, which is enough for a keyboard and a
+# mouse when the interrupts do not arrive.
 #
 # Not here: the older controllers (EHCI, OHCI, UHCI), power saving, and
 # isochronous transfers.
@@ -48,6 +49,7 @@ alloc XH_STS_BAD       := 0x1004        # it met an error it cannot go on from
 
 # From HC_RT on: interrupter 0.
 alloc XH_IMAN          := 0x20
+alloc XH_IMOD          := 0x24          # the least time between two, in 250 ns
 alloc XH_ERSTSZ        := 0x28
 alloc XH_ERSTBA        := 0x30          # 64 bits
 alloc XH_ERDP          := 0x38          # 64 bits
@@ -131,7 +133,8 @@ alloc HC_NEXT          := 216
 alloc HC_FAILS         := 224           # how often it stopped working lately
 alloc HC_FAILED_AT     := 232           # and when it last did
 alloc HC_ENT           := 240           # its row in the table of PCI devices
-alloc HC_SIZE          := 248
+alloc HC_MSI           := 248           # the row for msi_wait, or 0
+alloc HC_SIZE          := 256
 
 alloc XH_RING          := 256           # entries in one page
 alloc XH_LIMIT_US      := 5_000_000
@@ -239,10 +242,24 @@ proc xhci_poll(hc) {
         taken += 1
     }
     if taken > 0 {
-        alloc next := __peek64(r + XR_TRBS) + __peek64(r + XR_AT) * 16
-        xhci_put64(__peek64(hc + HC_RT) + XH_ERDP, virt_to_phys(next) | 8)
+        xhci_heard(hc)
+        msi_news(__peek64(hc + HC_MSI))
     }
     return taken
+}
+
+# It interrupts again only when it has been told that we are here: bit 3 of
+# ERDP, also when a task has taken the events already.
+proc xhci_on_irq(hc) {
+    __poke32(__peek64(hc + HC_RT) + XH_IMAN, 3)
+    xhci_poll(hc)
+    return xhci_heard(hc)
+}
+
+proc xhci_heard(hc) {
+    alloc r := hc + HC_EVENTS
+    alloc next := __peek64(r + XR_TRBS) + __peek64(r + XR_AT) * 16
+    return xhci_put64(__peek64(hc + HC_RT) + XH_ERDP, virt_to_phys(next) | 8)
 }
 
 # The command on its way takes too long, perhaps because it waits for a device
@@ -272,14 +289,17 @@ proc xhci_command(hc, param, status, control) {
     xhci_ring_bell(hc, 0, 0)
     hal_irq_restore(flags)
 
+    alloc row := __peek64(hc + HC_MSI)
     alloc since := __rdtsc()
     alloc deadline := deadline_us(XH_LIMIT_US)
     loop 1 {
         alloc late := deadline_passed(deadline)
+        alloc seen := msi_seen(row)
         flags := hal_irq_save()
         xhci_poll(hc)
         hal_irq_restore(flags)
         if __peek64(hc + HC_PENDING) == 0 {
+            msi_done(row)
             return __peek64(hc + HC_CC)
         }
         alloc bad := (__peek32(__peek64(hc + HC_OP) + XH_STS) & (XH_STS_BAD | XH_STS_HALTED)) != 0
@@ -289,7 +309,7 @@ proc xhci_command(hc, param, status, control) {
             }
             return CC_NONE
         }
-        poll_relax(since)
+        msi_wait(row, seen, since)
     }
     return CC_NONE
 }
@@ -433,7 +453,13 @@ proc xhci_start(hc) {
     __poke32(rt + XH_ERSTSZ, 1)
     xhci_put64(rt + XH_ERDP, events)
     xhci_put64(rt + XH_ERSTBA, virt_to_phys(table))
-    __poke32(op + XH_CMD, XH_CMD_RUN)
+    if __peek64(hc + HC_MSI) != 0 {
+        __poke32(rt + XH_IMOD, 160)
+        __poke32(rt + XH_IMAN, 3)
+        __poke32(op + XH_CMD, XH_CMD_RUN | XH_CMD_INTE)
+    } else {
+        __poke32(op + XH_CMD, XH_CMD_RUN)
+    }
     if poll_reg32(op + XH_STS, XH_STS_HALTED, 0, 100_000) == 0 {
         return 0
     }
@@ -538,6 +564,7 @@ proc xhci_add(ent) {
     }
     xhci_abilities(hc)
     xhci_route_ports(ent)
+    __poke64(hc + HC_MSI, msi_attach(ent, 0, regs, xhci_on_irq, hc))
     if xhci_start(hc) == 0 {
         xhci_warn(hc, " does not start")
         return 0
