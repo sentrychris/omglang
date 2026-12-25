@@ -712,6 +712,11 @@ osb_takeover() {
     osb_keys ctrl-alt-backspace
     osb_seen "Ctrl+Alt+Backspace ends it" '^\[TERM\] uscreen (pid [0-9]*) ended, exit code 137$'
     osb_picture freed
+    osb_expect "one that has sent it to somebody goes on" "uscreen sends it" '^\[TERM\] sent = 1$'
+    osb_keys ctrl-alt-backspace
+    osb_picture unsent
+    osb_type ""
+    osb_seen "but what it has sent is worth nothing" '^\[TERM\] nothing can be drawn with it = -22$'
     osb_type "uscreen off"
     if osb_gone; then
         printf 'ok\t%s\n' "a program switches the machine off"
@@ -924,7 +929,7 @@ osb_part_screen() {
 section "OMG-OS: the screen, the keyboard and the mouse as files"
 osb_takeover > "$OSB_W/screen.res"
 osb_log="$OSB_W/screen.log"
-osb_report screen 8
+osb_report screen 10
 assert_eq "its calls give what they should, and the keys and the mouse too" "$(cat tests/fixtures/os/uscreen.expected)" \
     "$(osb_shown uscreen | sed '/^uscreen (pid/d')"
 
@@ -937,7 +942,7 @@ assert_eq "the picture is on the screen" " 0 0 0| 192 0 200| 192 1 64| 192 188 2
 assert_eq "and the desktop does not draw on it, though its clock goes on" " 192 188 232" \
     "$(osb_pixel held 1000 700)$(cmp "$OSB_W/held.ppm" "$OSB_W/later.ppm" 2>&1)"
 # The clock and the terminal change; the first rows of the desktop do not.
-for osb_p in ended crashed freed; do
+for osb_p in ended crashed freed unsent; do
     cmp -s -n 61456 "$OSB_W/desktop.ppm" "$OSB_W/$osb_p.ppm" || echo "$osb_p"
 done > "$OSB_W/gone.txt"
 assert_eq "the desktop is back when it ends, crashes or is stopped" "" "$(cat "$OSB_W/gone.txt")"
