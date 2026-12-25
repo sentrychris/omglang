@@ -1,0 +1,857 @@
+;;;omg
+
+# tools/audio/tags.omg
+#
+# What a music file says about itself: title, artists, album, cover.
+#
+#     import "source.omg" as source
+#     import "tags.omg" as tags
+#     alloc t := tags.read(source.File("song.mp3"), true)
+#     emit t.title                     # "" when the file does not say it
+#     t.picture                        # false, or the bytes of a JPEG, PNG... file
+#
+# With false instead of true covers are passed over, which is quicker. There
+# is always an answer: a file that says nothing gives empty texts and zeros.
+#
+# Read are ID3 of all versions (MP3, also inside of WAV and AIFF), APE notes at
+# the end of an MP3 file, the comments of FLAC, Vorbis and Opus files, what
+# MP4 files (.m4a) have, and the texts of WAV and AIFF. When a file has more
+# than one of them, the newer kind counts and the others fill in what it lacks.
+#
+# Nothing in a file is to be believed: every size is held against what is
+# there, and texts come out without control characters and not too long.
+
+import "ogg.omg" as ogg
+import "../lib/inflate.omg" as inflate
+import "../lib/utf8.omg" as utf8
+
+alloc MOST_TEXT := 1000                # letters of one text
+alloc MOST_BYTES := 1 << 26            # of a cover, or of notes that have to be read as a whole
+alloc MOST_PARTS := 10000              # in one place
+
+# "a, b, c" as a list; lines may break anywhere.
+proc names(text) {
+    alloc out := []
+    alloc one := to_bytes([])
+    for v in to_bytes(text + ",") {
+        if v == 44 {
+            append(out, bytes_to_string(one))
+            one := to_bytes([])
+        } elif v == 10 {
+            if length(one) > 0 { append(one, 32) }
+        } elif v != 32 or length(one) > 0 {
+            append(one, v)
+        }
+    }
+    return out
+}
+
+# The numbers that ID3 has for kinds of music.
+alloc GENRES := names("
+Blues, Classic Rock, Country, Dance, Disco, Funk, Grunge, Hip-Hop, Jazz, Metal, New Age, Oldies, Other, Pop,
+R&B, Rap, Reggae, Rock, Techno, Industrial, Alternative, Ska, Death Metal, Pranks, Soundtrack, Euro-Techno,
+Ambient, Trip-Hop, Vocal, Jazz+Funk, Fusion, Trance, Classical, Instrumental, Acid, House, Game, Sound Clip,
+Gospel, Noise, Alt. Rock, Bass, Soul, Punk, Space, Meditative, Instrumental Pop, Instrumental Rock, Ethnic,
+Gothic, Darkwave, Techno-Industrial, Electronic, Pop-Folk, Eurodance, Dream, Southern Rock, Comedy, Cult,
+Gangsta Rap, Top 40, Christian Rap, Pop/Funk, Jungle, Native American, Cabaret, New Wave, Psychedelic, Rave,
+Showtunes, Trailer, Lo-Fi, Tribal, Acid Punk, Acid Jazz, Polka, Retro, Musical, Rock & Roll, Hard Rock, Folk,
+Folk-Rock, National Folk, Swing, Fast-Fusion, Bebop, Latin, Revival, Celtic, Bluegrass, Avantgarde, Gothic
+Rock, Progressive Rock, Psychedelic Rock, Symphonic Rock, Slow Rock, Big Band, Chorus, Easy Listening,
+Acoustic, Humour, Speech, Chanson, Opera, Chamber Music, Sonata, Symphony, Booty Bass, Primus, Porn Groove,
+Satire, Slow Jam, Club, Tango, Samba, Folklore, Ballad, Power Ballad, Rhythmic Soul, Freestyle, Duet, Punk
+Rock, Drum Solo, A Cappella, Euro-House, Dance Hall, Goa, Drum & Bass, Club-House, Hardcore, Terror, Indie,
+BritPop, Afro-Punk, Polsk Punk, Beat, Christian Gangsta Rap, Heavy Metal, Black Metal, Crossover, Contemporary
+Christian, Christian Rock, Merengue, Salsa, Thrash Metal, Anime, JPop, Synthpop, Abstract, Art Rock, Baroque,
+Bhangra, Big Beat, Breakbeat, Chillout, Downtempo, Dub, EBM, Eclectic, Electro, Electroclash, Emo,
+Experimental, Garage, Global, IDM, Illbient, Industro-Goth, Jam Band, Krautrock, Leftfield, Lounge, Math Rock,
+New Romantic, Nu-Breakz, Post-Punk, Post-Rock, Psytrance, Shoegaze, Space Rock, Trop Rock, World Music,
+Neoclassical, Audiobook, Audio Theatre, Neue Deutsche Welle, Podcast, Indie Rock, G-Funk, Dubstep, Garage
+Rock, Psybient")
+
+class Tags {
+    proc init() {
+        self.title := ""
+        self.artist := ""              # several are joined by ", "
+        self.album := ""
+        self.album_artist := ""        # of the whole album, when songs have others too
+        self.genre := ""
+        self.year := 0
+        self.track := 0                # its number, and how many there are
+        self.tracks := 0
+        self.disc := 0
+        self.discs := 0
+        self.gain := false             # decibels to add, so that songs are equally loud
+        self.album_gain := false       # the same for the whole album
+        self.picture := false
+        self.rank := 0                 # how good the picture is: 3 the front, 2 any, 1 an icon
+    }
+
+    # A field that is empty yet gets this text. Longer fields may be told by
+    # their names in the comments of FLAC and Vorbis files.
+    proc set(field, text) {
+        if text == "" { return none }
+        if field == "title" and self.title == "" { self.title := text }
+        if field == "artist" and self.artist == "" { self.artist := text }
+        if field == "album" and self.album == "" { self.album := text }
+        if field == "album_artist" and self.album_artist == "" { self.album_artist := text }
+        if field == "genre" and self.genre == "" { self.genre := text }
+        if field == "year" and self.year == 0 { self.year := year(text) }
+        if field == "track" and self.track == 0 {
+            alloc n := pair(text)
+            self.track := n[0]
+            if n[1] > 0 and self.tracks == 0 { self.tracks := n[1] }
+        }
+        if field == "tracks" and self.tracks == 0 { self.tracks := pair(text)[0] }
+        if field == "disc" and self.disc == 0 {
+            alloc n := pair(text)
+            self.disc := n[0]
+            if n[1] > 0 and self.discs == 0 { self.discs := n[1] }
+        }
+        if field == "discs" and self.discs == 0 { self.discs := pair(text)[0] }
+        if field == "gain" and self.gain == false { self.gain := decibels(text) }
+        if field == "album_gain" and self.album_gain == false { self.album_gain := decibels(text) }
+        return none
+    }
+
+    # A picture of kind `which` (3 is the front of the cover, 1 and 2 are icons).
+    proc show(which, b) {
+        alloc rank := which == 3 ? 3 : which == 1 or which == 2 ? 1 : 2
+        if rank > self.rank and length(b) > 0 {
+            self.rank := rank
+            self.picture := b
+        }
+        return none
+    }
+}
+
+# --- texts -------------------------------------------------------------------------------------
+
+proc back32(b, p) { return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3] }
+proc low32(b, p) { return b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24) }
+# 28 bits in four bytes, as ID3 has them
+proc soft32(b, p) { return ((b[p] & 127) << 21) | ((b[p + 1] & 127) << 14) | ((b[p + 2] & 127) << 7) | (b[p + 3] & 127) }
+
+proc is_at(b, p, text) {
+    alloc t := to_bytes(text)
+    if p < 0 or p + length(t) > length(b) { return false }
+    for i, v in t {
+        if b[p + i] != v { return false }
+    }
+    return true
+}
+
+# What Windows has between 0x80 and 0x9F, where Latin-1 has nothing to show.
+alloc WINDOWS := [0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+    0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178]
+
+# Is this UTF-8 through and through?
+proc is_utf8(b) {
+    alloc i := 0
+    alloc n := length(b)
+    loop i < n {
+        alloc c := b[i]
+        alloc more := c < 0x80 ? 0 : c >= 0xC2 and c < 0xE0 ? 1 : c >= 0xE0 and c < 0xF0 ? 2 : c >= 0xF0 and c < 0xF5 ? 3 : -1
+        if more < 0 or i + more >= n { return false }
+        for k in 1..more + 1 {
+            if b[i + k] & 0xC0 != 0x80 { return false }
+        }
+        i += 1 + more
+    }
+    return true
+}
+
+# Unicode numbers as a text: no control characters, no space at the ends.
+proc tidy(letters) {
+    alloc out := []
+    for c in letters {
+        if c == 9 or c == 10 or c == 13 or c == 0xA0 { c := 32 }
+        if c < 32 or c >= 127 and c < 160 or c >= 0xD800 and c < 0xE000 or c > 0x10FFFF or c == 0xFEFF or c == 0xFFFE { continue }
+        if c == 32 and (length(out) == 0 or out[-1] == 32) { continue }
+        append(out, c)
+        if length(out) >= MOST_TEXT { break }
+    }
+    if length(out) > 0 and out[-1] == 32 { out := out[0:length(out) - 1] }
+    return utf8.encode(out)
+}
+
+proc cut(b, most) { return length(b) > most ? b[0:most] : b }
+
+proc from_utf8(b) {
+    b := cut(b, 4 * MOST_TEXT)
+    return tidy(utf8.decode_range(b, 0, length(b)))
+}
+
+# Bytes that should be Latin-1. Many programs wrote what they had, and that
+# was UTF-8 or what Windows uses.
+proc from_latin(b) {
+    if is_utf8(b) { return from_utf8(b) }
+    return tidy([v >= 128 and v < 160 ? WINDOWS[v - 128] : v for v in cut(b, 4 * MOST_TEXT)])
+}
+
+# UTF-16 with a mark in front that says which byte comes first, or without.
+proc from_utf16(b, back) {
+    b := cut(b, 4 * MOST_TEXT)
+    alloc p := 0
+    if length(b) >= 2 {
+        if b[0] == 0xFF and b[1] == 0xFE {
+            back := false
+            p := 2
+        } elif b[0] == 0xFE and b[1] == 0xFF {
+            back := true
+            p := 2
+        }
+    }
+    alloc out := []
+    alloc high := 0
+    loop p + 1 < length(b) {
+        alloc v := back ? (b[p] << 8) | b[p + 1] : (b[p + 1] << 8) | b[p]
+        p += 2
+        if v >= 0xDC00 and v < 0xE000 and high > 0 { v := 0x10000 + ((high - 0xD800) << 10) + v - 0xDC00 }
+        high := v >= 0xD800 and v < 0xDC00 ? v : 0
+        if high == 0 { append(out, v) }
+    }
+    return tidy(out)
+}
+
+proc digit(c) { return c >= 48 and c < 58 }
+
+# "3/12" as [3, 12]; what is not there is 0.
+proc pair(text) {
+    alloc out := [0, 0]
+    alloc side := 0
+    for c in to_bytes(text) {
+        if c == 47 and side == 0 {
+            side := 1
+        } elif digit(c) {
+            if out[side] < 100000 { out[side] := 10 * out[side] + c - 48 }
+        } elif c != 32 {
+            break
+        }
+    }
+    return out
+}
+
+# The first four digits in a row: "2004-03-01", "1 March 2004".
+proc year(text) {
+    alloc many := 0
+    alloc v := 0
+    for c in to_bytes(text + " ") {
+        if digit(c) {
+            v := many < 4 ? 10 * v + c - 48 : 0
+            many += 1
+        } else {
+            if many == 4 { return v }
+            many := 0
+            v := 0
+        }
+    }
+    return 0
+}
+
+# "-7.03 dB" as a number, or false.
+proc decibels(text) {
+    alloc sign := 1.0
+    alloc v := 0.0
+    alloc step := 0.0                  # what a digit behind the point is worth
+    alloc some := false
+    for i, c in to_bytes(text) {
+        if i == 0 and (c == 43 or c == 45) {
+            if c == 45 { sign := -1.0 }
+        } elif c == 46 and step == 0.0 or c == 44 and step == 0.0 {
+            step := 0.1
+        } elif digit(c) {
+            some := true
+            if step == 0.0 {
+                v := 10.0 * v + (c - 48)
+            } else {
+                v += step * (c - 48)
+                step := step / 10.0
+            }
+        } elif c != 32 {
+            break
+        }
+        if v > 100.0 { return false }
+    }
+    return some ? sign * v : false
+}
+
+# "(17)", "17", "(4)Eurodisco", "((as it is)": kinds of music as ID3 writes them.
+proc genre(text) {
+    alloc found := []
+    alloc b := to_bytes(text)
+    alloc p := 0
+    loop p < length(b) and b[p] == 40 {
+        if p + 1 < length(b) and b[p + 1] == 40 {
+            p += 1
+            break
+        }
+        alloc q := p + 1
+        alloc v := 0
+        loop q < length(b) and digit(b[q]) and v < 1000 {
+            v := 10 * v + b[q] - 48
+            q += 1
+        }
+        if q < length(b) and b[q] == 41 and q > p + 1 {
+            if v < length(GENRES) { append(found, GENRES[v]) }
+            p := q + 1
+        } elif is_at(b, p, "(RX)") {
+            append(found, "Remix")
+            p += 4
+        } elif is_at(b, p, "(CR)") {
+            append(found, "Cover")
+            p += 4
+        } else {
+            break
+        }
+    }
+    alloc left := from_utf8(b[p:])
+    if left != "" {
+        alloc v := 0
+        for c in to_bytes(left) { v := v >= 0 and digit(c) and v < 1000 ? 10 * v + c - 48 : -1 }
+        if v >= 0 and v < length(GENRES) { left := GENRES[v] }
+        if not (left in found) { append(found, left) }
+    }
+    return joined(found)
+}
+
+proc joined(parts) {
+    alloc out := ""
+    for one in parts {
+        if one != "" { out := out == "" ? one : out + ", " + one }
+    }
+    return out
+}
+
+# --- ID3, which MP3 files have in front --------------------------------------------------------
+
+alloc FRAMES := {
+    TIT2: "title", TPE1: "artist", TALB: "album", TPE2: "album_artist", TCON: "genre", TRCK: "track", TPOS: "disc",
+    TDRC: "year", TYER: "year", TDRL: "late", TDOR: "late", TORY: "late",
+    TT2: "title", TP1: "artist", TAL: "album", TP2: "album_artist", TCO: "genre", TRK: "track", TPA: "disc", TYE: "year", TOR: "late"
+}
+
+# A zero byte that was put behind each 0xFF goes away.
+proc solid(b) {
+    alloc out := to_bytes([])
+    alloc before := 0
+    for v in b {
+        if v != 0 or before != 255 { append(out, v) }
+        before := v
+    }
+    return out
+}
+
+# Texts in one of four ways to write them, with a zero between two.
+proc texts(way, b) {
+    alloc out := []
+    alloc wide := way == 1 or way == 2
+    alloc step := wide ? 2 : 1
+    alloc from := 0
+    alloc back := way == 2
+    if way == 1 and length(b) >= 2 and b[0] == 0xFE and b[1] == 0xFF { back := true }
+    loop from < length(b) and length(out) < 100 {
+        alloc to := from
+        loop to + step <= length(b) and not (b[to] == 0 and (not wide or b[to + 1] == 0)) { to += step }
+        alloc one := b[from:to]
+        append(out, wide ? from_utf16(one, back) : way == 3 ? from_utf8(one) : from_latin(one))
+        from := to + step
+    }
+    return out
+}
+
+# Where the text that begins at `p` ends, and what follows begins.
+proc behind(way, b, p) {
+    alloc wide := way == 1 or way == 2
+    alloc step := wide ? 2 : 1
+    loop p + step <= length(b) and not (b[p] == 0 and (not wide or b[p + 1] == 0)) { p += step }
+    return p + step
+}
+
+proc name_of(b, p, many) {
+    alloc out := to_bytes([])
+    for i in p..p + many {
+        alloc v := b[i]
+        if not (digit(v) or v >= 65 and v <= 90) { return "" }
+        append(out, v)
+    }
+    return bytes_to_string(out)
+}
+
+class Id3 {
+    # The notes that begin at `at`; `end`: where they have to end.
+    proc init(tags, src, pictures) {
+        self.tags := tags
+        self.src := src
+        self.pictures := pictures
+        self.late := ""                # another year, if there is no better one
+    }
+
+    # Gives where the notes end, or false when there are none.
+    proc read(at, end) {
+        alloc src := self.src
+        alloc h := src.bytes(at, 10)
+        if length(h) < 10 or not is_at(h, 0, "ID3") or (h[6] | h[7] | h[8] | h[9]) > 127 { return false }
+        alloc version := h[3]
+        alloc flags := h[5]
+        alloc size := soft32(h, 6)
+        alloc out := at + 10 + size + (version == 4 and flags & 0x10 != 0 ? 10 : 0)
+        alloc from := at + 10
+        alloc to := from + size
+        if to > end { to := end }
+        if version < 2 or version > 4 or version == 2 and flags & 0x40 != 0 { return out }
+        alloc place := src
+        if flags & 0x80 != 0 and version < 4 {
+            if size > MOST_BYTES { return out }
+            place := Loose(solid(src.bytes(from, to - from)))
+            from := 0
+            to := place.size
+        }
+        if flags & 0x40 != 0 {
+            alloc b := place.bytes(from, 4)
+            if length(b) < 4 { return out }
+            from += version == 4 ? soft32(b, 0) : 4 + back32(b, 0)
+        }
+        self.frames(place, from, to, version, version == 4 and flags & 0x80 != 0)
+        return out
+    }
+
+    proc frames(place, p, to, version, loose) {
+        alloc heads := version == 2 ? 6 : 10
+        for i in 0..MOST_PARTS {
+            if p + heads > to { break }
+            alloc h := place.bytes(p, heads)
+            if length(h) < heads or h[0] == 0 { break }
+            alloc name := name_of(h, 0, version == 2 ? 3 : 4)
+            if name == "" { break }
+            alloc size := version == 2 ? (h[3] << 16) | (h[4] << 8) | h[5] : back32(h, 4)
+            if version == 4 and size > 127 { size := self.size(place, p, h, to) }
+            alloc from := p + heads
+            p := from + size
+            if p > to { break }
+            alloc wanted := name in FRAMES or name == "TXXX" or name == "TXX" or name == "RVA2" or self.pictures and (name == "APIC" or name == "PIC")
+            if not wanted or size > MOST_BYTES { continue }
+            alloc b := place.bytes(from, size)
+            if version > 2 { b := self.plain(b, h[9], version, loose) }
+            if b != false and length(b) > 1 { self.frame(name, b) }
+        }
+        return none
+    }
+
+    # Version 4 writes sizes with 7 bits a byte, but some programs did not
+    # know that. What fits is where the next frame begins.
+    proc size(place, p, h, to) {
+        alloc right := soft32(h, 4)
+        alloc wrong := back32(h, 4)
+        if (h[4] | h[5] | h[6] | h[7]) > 127 { return wrong }
+        for size in [right, wrong] {
+            alloc next := p + 10 + size
+            if next == to { return size }
+            alloc b := place.bytes(next, 4)
+            if next < to and length(b) == 4 and (back32(b, 0) == 0 or name_of(b, 0, 4) != "") { return size }
+        }
+        return right
+    }
+
+    # What stands in a frame that is packed. False when it cannot be read.
+    proc plain(b, flags, version, loose) {
+        alloc p := 0
+        alloc packed := false
+        if version == 3 {
+            if flags & 0x40 != 0 { return false }           # it is secret
+            packed := flags & 0x80 != 0
+            p := (packed ? 4 : 0) + (flags & 0x20 != 0 ? 1 : 0)
+        } else {
+            if flags & 0x04 != 0 { return false }
+            packed := flags & 0x08 != 0
+            p := (flags & 0x40 != 0 ? 1 : 0) + (flags & 0x01 != 0 ? 4 : 0)
+        }
+        if p > length(b) { return false }
+        if p > 0 { b := b[p:] }
+        if version == 4 and (loose or flags & 0x02 != 0) { b := solid(b) }
+        if packed {
+            alloc r := inflate.first(b, MOST_BYTES)
+            return r == false ? false : cut(r[0], r[1])
+        }
+        return b
+    }
+
+    proc frame(name, b) {
+        alloc tags := self.tags
+        alloc way := b[0]
+        if name == "RVA2" {
+            # which one, and how much louder
+            alloc p := behind(0, b, 0)
+            if p + 4 > length(b) or b[p] != 1 { return none }
+            alloc v := (b[p + 1] << 8) | b[p + 2]
+            alloc gain := (v >= 32768 ? v - 65536 : v) / 512.0
+            alloc album := is_at(b, 0, "album")
+            if album and tags.album_gain == false { tags.album_gain := gain }
+            if not album and tags.gain == false { tags.gain := gain }
+            return none
+        }
+        if way > 3 { return none }
+        if name == "APIC" or name == "PIC" {
+            alloc p := name == "PIC" ? 4 : behind(0, b, 1)
+            if p >= length(b) or is_at(b, 1, "-->") { return none }     # it is an address
+            alloc from := behind(way, b, p + 1)
+            if from < length(b) { tags.show(b[p], b[from:]) }
+            return none
+        }
+        alloc all := texts(way, b[1:])
+        if length(all) == 0 { return none }
+        if name == "TXXX" or name == "TXX" {
+            if length(all) > 1 {
+                alloc what := lower(all[0])
+                if what == "replaygain_track_gain" { tags.set("gain", all[1]) }
+                if what == "replaygain_album_gain" { tags.set("album_gain", all[1]) }
+            }
+            return none
+        }
+        alloc field := FRAMES[name]
+        if field == "late" {
+            if self.late == "" { self.late := all[0] }
+        } elif field == "genre" {
+            tags.set("genre", joined([genre(one) for one in all]))
+        } elif field == "artist" or field == "album_artist" {
+            tags.set(field, joined(all))
+        } else {
+            tags.set(field, all[0])
+        }
+        return none
+    }
+}
+
+# Bytes that are in memory, read as a file is.
+class Loose {
+    proc init(b) {
+        self.b := b
+        self.size := length(b)
+    }
+    proc bytes(at, count) { return at < 0 or at >= self.size or count <= 0 ? to_bytes([]) : self.b[at:at + count] }
+}
+
+proc lower(text) {
+    return bytes_to_string(to_bytes([v >= 65 and v <= 90 ? v + 32 : v for v in to_bytes(text)]))
+}
+
+# All that stand after each other at the front. Gives where they end.
+proc id3(tags, src, pictures) {
+    alloc reader := Id3(tags, src, pictures)
+    alloc at := 0
+    for i in 0..MOST_PARTS {
+        alloc next := reader.read(at, src.size)
+        if next == false { break }
+        at := next
+    }
+    tags.set("year", reader.late)
+    return at
+}
+
+# --- notes at the end of an MP3 file -----------------------------------------------------------
+
+alloc APE := {title: "title", artist: "artist", album: "album", year: "year", genre: "genre", track: "track", disc: "disc",
+    replaygain_track_gain: "gain", replaygain_album_gain: "album_gain"}
+APE["album artist"] := "album_artist"
+
+proc at_the_end(tags, src, pictures) {
+    alloc end := src.size
+    alloc old := src.bytes(end - 128, 128)
+    alloc is_old := length(old) == 128 and is_at(old, 0, "TAG")
+    if is_old { end -= 128 }
+    ape(tags, src, end, pictures)
+    if is_old {
+        proc text(from, many) {
+            alloc b := old[from:from + many]
+            for i, v in b {
+                if v == 0 { return from_latin(b[0:i]) }
+            }
+            return from_latin(b)
+        }
+        tags.set("title", text(3, 30))
+        tags.set("artist", text(33, 30))
+        tags.set("album", text(63, 30))
+        tags.set("year", text(93, 4))
+        if old[125] == 0 and old[126] != 0 { tags.set("track", f"{old[126]}") }
+        if old[127] < length(GENRES) { tags.set("genre", GENRES[old[127]]) }
+    }
+    return none
+}
+
+proc ape(tags, src, end, pictures) {
+    alloc h := src.bytes(end - 32, 32)
+    if length(h) < 32 or not is_at(h, 0, "APETAGEX") { return none }
+    alloc size := low32(h, 12)
+    if size < 32 or size > end or size > MOST_BYTES { return none }
+    alloc b := src.bytes(end - size, size - 32)
+    alloc p := 0
+    for i in 0..MOST_PARTS {
+        if p + 9 > length(b) { break }
+        alloc many := low32(b, p)
+        alloc flags := low32(b, p + 4)
+        alloc from := behind(0, b, p + 8)
+        if from + many > length(b) { break }
+        alloc key := lower(from_utf8(b[p + 8:from - 1]))
+        p := from + many
+        if flags & 6 == 0 and key in APE {
+            tags.set(APE[key], joined(texts(3, b[from:p])))
+        } elif flags & 6 == 2 and pictures and (key == "cover art (front)" or key == "cover art (back)") {
+            # the name of a file stands in front of the picture
+            alloc begin := behind(0, b, from)
+            if begin < p { tags.show(key == "cover art (front)" ? 3 : 4, b[begin:p]) }
+        }
+    }
+    return none
+}
+
+# --- the comments of FLAC, Vorbis and Opus -----------------------------------------------------
+
+alloc COMMENTS := {title: "title", artist: "artist", album: "album", albumartist: "album_artist", album_artist: "album_artist",
+    genre: "genre", date: "year", year: "year", tracknumber: "track", track: "track", tracktotal: "tracks", totaltracks: "tracks",
+    discnumber: "disc", disc: "disc", disctotal: "discs", totaldiscs: "discs",
+    replaygain_track_gain: "gain", replaygain_album_gain: "album_gain"}
+COMMENTS["album artist"] := "album_artist"
+
+proc comments(tags, b, pictures) {
+    if length(b) < 8 { return none }
+    alloc p := 4 + low32(b, 0)
+    if p + 4 > length(b) { return none }
+    alloc many := low32(b, p)
+    alloc found := {}
+    p += 4
+    for i in 0..(many < MOST_PARTS ? many : MOST_PARTS) {
+        if p + 4 > length(b) { break }
+        alloc from := p + 4
+        p := from + low32(b, p)
+        if p > length(b) { break }
+        alloc to := from
+        loop to < p and b[to] != 61 and to < from + 40 { to += 1 }
+        if to >= p or b[to] != 61 { continue }
+        alloc key := lower(from_utf8(b[from:to]))
+        if key == "metadata_block_picture" or key == "coverart" {
+            if pictures {
+                alloc raw := unpack64(b, to + 1, p)
+                if key == "coverart" { tags.show(0, raw) } else { block(tags, raw) }
+            }
+        } elif key == "r128_track_gain" or key == "r128_album_gain" {
+            # steps of 1/256, and 5 decibels softer than the others count from
+            alloc v := decibels_128(from_utf8(b[to + 1:p]))
+            if v != false and key == "r128_track_gain" and tags.gain == false { tags.gain := v }
+            if v != false and key == "r128_album_gain" and tags.album_gain == false { tags.album_gain := v }
+        } elif key in COMMENTS {
+            alloc field := COMMENTS[key]
+            alloc text := from_utf8(b[to + 1:p])
+            if not (field in found) { found[field] := [] }
+            if length(found[field]) < 100 and not (text in found[field]) { append(found[field], text) }
+        }
+    }
+    for field in found {
+        alloc all := found[field]
+        tags.set(field, field == "artist" or field == "album_artist" or field == "genre" ? joined(all) : all[0])
+    }
+    return none
+}
+
+proc decibels_128(text) {
+    alloc v := 0
+    alloc b := to_bytes(text)
+    for i, c in b {
+        if i == 0 and c == 45 and length(b) > 1 { continue }
+        if not digit(c) or v > 40000 { return false }
+        v := 10 * v + c - 48
+    }
+    if length(b) == 0 { return false }
+    return (b[0] == 45 ? 0 - v : v) / 256.0 + 5.0
+}
+
+# A picture with what is known about it, as FLAC writes it.
+proc block(tags, b) {
+    if length(b) < 32 { return none }
+    alloc p := 8 + back32(b, 4)                     # behind the kind of its file
+    if p + 4 > length(b) or is_at(b, 8, "-->") { return none }
+    p += 4 + back32(b, p) + 16                      # behind a text and four numbers
+    if p + 4 > length(b) { return none }
+    alloc size := back32(b, p)
+    if p + 4 + size > length(b) { size := length(b) - p - 4 }
+    tags.show(back32(b, 0), b[p + 4:p + 4 + size])
+    return none
+}
+
+proc unpack64(b, from, to) {
+    alloc out := to_bytes([])
+    alloc held := 0
+    alloc many := 0
+    for i in from..to {
+        alloc c := b[i]
+        alloc v := c >= 65 and c <= 90 ? c - 65 : c >= 97 and c <= 122 ? c - 71 : digit(c) ? c + 4 : c == 43 ? 62 : c == 47 ? 63 : -1
+        if v < 0 {
+            if c == 61 { break }
+            continue
+        }
+        held := (held << 6) | v
+        many += 6
+        if many >= 8 {
+            many -= 8
+            append(out, held >> many)
+            held := held & ((1 << many) - 1)
+        }
+    }
+    return out
+}
+
+proc flac(tags, src, at, pictures) {
+    alloc p := at + 4
+    for i in 0..MOST_PARTS {
+        alloc h := src.bytes(p, 4)
+        if length(h) < 4 { break }
+        alloc size := (h[1] << 16) | (h[2] << 8) | h[3]
+        if h[0] & 127 == 4 { comments(tags, src.bytes(p + 4, size), pictures) }
+        if h[0] & 127 == 6 and pictures { block(tags, src.bytes(p + 4, size)) }
+        if h[0] >= 128 { break }
+        p += 4 + size
+    }
+    return none
+}
+
+# --- MP4 ---------------------------------------------------------------------------------------
+
+# The box of this kind between two places of the file: [from, to], or false.
+proc box(src, from, to, kind) {
+    alloc out := false
+    boxes(src, from, to, proc(name, a, b) {
+        if name == kind { out := [a, b] }
+        return out != false
+    })
+    return out
+}
+
+# Calls see(name, from, to) for each box until it says that this is enough.
+proc boxes(src, p, to, see) {
+    for i in 0..MOST_PARTS {
+        alloc h := src.bytes(p, 16)
+        if p + 8 > to or length(h) < 8 { break }
+        alloc size := back32(h, 0)
+        alloc heads := 8
+        if size == 1 and length(h) == 16 {
+            size := (back32(h, 8) << 32) | back32(h, 12)
+            heads := 16
+        }
+        if size == 0 { size := to - p }
+        if size < heads or p + size > to { break }
+        # letters that are not ASCII: the first is a (C) sign in many names
+        if see(bytes_to_string(to_bytes([v == 0xA9 ? 64 : v > 31 and v < 127 ? v : 63 for v in h[4:8]])), p + heads, p + size) { break }
+        p += size
+    }
+    return none
+}
+
+alloc MP4 := {aART: "album_artist"}
+MP4["@nam"] := "title"
+MP4["@ART"] := "artist"
+MP4["@alb"] := "album"
+MP4["@gen"] := "genre"
+MP4["@day"] := "year"
+
+proc mp4(tags, src, pictures) {
+    alloc place := [0, src.size]
+    for kind in ["moov", "udta", "meta"] {
+        place := box(src, place[0], place[1], kind)
+        if place == false { return none }
+    }
+    # MP4 has four bytes in front of what is in there, QuickTime does not
+    if not is_at(src.bytes(place[0], 8), 4, "hdlr") { place[0] += 4 }
+    place := box(src, place[0], place[1], "ilst")
+    if place == false { return none }
+    boxes(src, place[0], place[1], proc(name, from, to) {
+        alloc all := []
+        alloc key := ""
+        if name in MP4 or name == "trkn" or name == "disk" or name == "gnre" or name == "covr" and pictures or name == "----" {
+            boxes(src, from, to, proc(inner, a, b) {
+                if b - a > MOST_BYTES { return false }
+                if inner == "name" and b - a > 4 { key := lower(from_utf8(src.bytes(a + 4, b - a - 4))) }
+                if inner == "data" and b - a > 8 {
+                    alloc v := src.bytes(a, b - a)
+                    append(all, [back32(v, 0) & 0xFFFFFF, v[8:]])
+                }
+                return length(all) >= 100
+            })
+        }
+        if length(all) == 0 { return false }
+        alloc first := all[0][1]
+        if name == "covr" {
+            tags.show(3, first)
+        } elif name == "trkn" or name == "disk" {
+            alloc n := [0, 0]
+            for i in 0..2 {
+                if length(first) >= 4 + 2 * i { n[i] := (first[2 + 2 * i] << 8) | first[3 + 2 * i] }
+            }
+            tags.set(name == "trkn" ? "track" : "disc", f"{n[0]}/{n[1]}")
+        } elif name == "gnre" {
+            if length(first) >= 2 {
+                alloc v := (first[0] << 8) | first[1]
+                if v > 0 and v <= length(GENRES) { tags.set("genre", GENRES[v - 1]) }
+            }
+        } else {
+            alloc said := [one[0] == 2 ? from_utf16(one[1], true) : from_utf8(one[1]) for one in all]
+            if name == "----" {
+                if key == "replaygain_track_gain" { tags.set("gain", said[0]) }
+                if key == "replaygain_album_gain" { tags.set("album_gain", said[0]) }
+            } else {
+                alloc field := MP4[name]
+                tags.set(field, field == "title" or field == "album" or field == "year" ? said[0] : joined(said))
+            }
+        }
+        return false
+    })
+    return none
+}
+
+# --- WAV and AIFF ------------------------------------------------------------------------------
+
+alloc INFO := {INAM: "title", IART: "artist", IPRD: "album", ICRD: "year", IGNR: "genre", ITRK: "track", IPRT: "track", NAME: "title", AUTH: "artist"}
+
+proc parts(tags, src, p, to, back, pictures) {
+    for i in 0..MOST_PARTS {
+        alloc h := src.bytes(p, 12)
+        if p + 8 > to or length(h) < 8 { break }
+        alloc size := back ? back32(h, 4) : low32(h, 4)
+        alloc from := p + 8
+        p := from + size + (size & 1)
+        if size > to - from { size := to - from }
+        alloc name := name_of([v >= 97 and v <= 122 ? v - 32 : v for v in h[0:3]] + [h[3] == 32 ? 48 : h[3]], 0, 4)
+        if name == "ID30" {
+            alloc reader := Id3(tags, src, pictures)
+            reader.read(from, from + size)
+            tags.set("year", reader.late)
+        } elif name == "LIST" and is_at(h, 8, "INFO") {
+            parts(tags, src, from + 4, from + size, back, pictures)
+        } elif name in INFO {
+            alloc b := src.bytes(from, size < 4 * MOST_TEXT ? size : 4 * MOST_TEXT)
+            loop length(b) > 0 and b[-1] == 0 { b := b[0:length(b) - 1] }
+            tags.set(INFO[name], from_latin(b))
+        }
+    }
+    return none
+}
+
+# --- any file ----------------------------------------------------------------------------------
+
+proc read(src, pictures) {
+    alloc tags := Tags()
+    alloc at := id3(tags, src, pictures)
+    alloc b := src.bytes(at, 12)
+    if is_at(b, 0, "fLaC") {
+        flac(tags, src, at, pictures)
+    } elif is_at(b, 0, "OggS") {
+        alloc notes := ogg.notes(src)
+        if notes != false { comments(tags, notes, pictures) }
+    } elif is_at(b, 4, "ftyp") {
+        mp4(tags, src, pictures)
+    } elif is_at(b, 0, "RIFF") or is_at(b, 0, "RF64") or is_at(b, 0, "BW64") {
+        parts(tags, src, 12, src.size, false, pictures)
+    } elif is_at(b, 0, "FORM") {
+        parts(tags, src, 12, src.size, true, pictures)
+    } else {
+        at_the_end(tags, src, pictures)
+    }
+    return tags
+}
