@@ -73,6 +73,7 @@ alloc BM_START          := 0x01
 alloc BM_READ           := 0x08         # the engine writes to memory, i.e. a disk read
 alloc BM_IRQ            := 0x04
 alloc BM_ERR            := 0x02
+alloc BM_KEEP           := 0x60         # which disks can do it, as the BIOS found out
 
 # === ATA DMA Globals ========================================================
 
@@ -82,10 +83,10 @@ alloc ata_prdt          := 0             # the PRDT, one page (kernel address)
 alloc ata_prdt_phys     := 0
 alloc ata_bounce        := 0             # ATA_DMA_SECTORS sectors below 4 GiB
 alloc ata_bounce_phys   := 0
-alloc ata_dma_irq       := 0             # the interrupt handler sets this when done
-alloc ata_dma_status    := 0             # BM_STATUS as the handler read it
-alloc CHAN_ATA          := 52            # a task sleeps here for the DMA interrupt
+alloc ata_dma_over      := 0             # BM_STATUS as it was when the transfer was over, or 0
+alloc CHAN_ATA          := 52            # for the interrupt, and for whoever wants the disk next
 alloc ATA_DMA_NAP       := 2             # ticks between looks while it sleeps
+alloc ATA_DMA_LOOK_US   := 100           # look for so long before going to sleep
 
 # === Keyboard Globals =======================================================
 
@@ -662,16 +663,20 @@ proc ata_ready() {
         return 0
     }
     if (__inb(ATA_STAT) & ATA_SR_DRQ) != 0 {
-        __outb(ATA_CTRL, 0x06)
-        udelay(10)
-        __outb(ATA_CTRL, 0x02)
-        udelay(2000)
-        if ata_wait_not_bsy(ATA_FLUSH_US) == 0 {
-            return 0
-        }
-        return ata_set_block(ata_block)          # the reset may have undone it
+        return ata_reset()
     }
     return 1
+}
+
+proc ata_reset() {
+    __outb(ATA_CTRL, 0x06)
+    udelay(10)
+    __outb(ATA_CTRL, 0x02)
+    udelay(2000)
+    if ata_wait_not_bsy(ATA_FLUSH_US) == 0 {
+        return 0
+    }
+    return ata_set_block(ata_block)              # the reset may have undone it
 }
 
 proc ata_acquire() {
@@ -682,8 +687,9 @@ proc ata_acquire() {
             hal_irq_restore(flags)
             return 0
         }
+        # Whoever has it may sleep until the disk is done.
+        if (flags & 0x200) != 0 { sched_wait(CHAN_ATA, 1) } else { sched_yield() }
         hal_irq_restore(flags)
-        sched_yield()
         __pause()
     }
     return 0
@@ -692,6 +698,7 @@ proc ata_acquire() {
 proc ata_release() {
     alloc flags := hal_irq_save()
     ata_lock := 0
+    sched_wake(CHAN_ATA)
     hal_irq_restore(flags)
     return 0
 }
@@ -800,19 +807,6 @@ proc ata_init() {
 
 # === ATA Bus-Master DMA =====================================================
 
-# Copy nbytes (a multiple of 8) between two kernel buffers, eight at a time.
-proc ata_dma_copy(dst, src, nbytes) {
-    alloc d := dst
-    alloc s := src
-    alloc end := src + nbytes
-    loop s < end {
-        __poke64(d, __peek64(s))
-        d += 8
-        s += 8
-    }
-    return 0
-}
-
 # Describe the bounce buffer to the controller: a run of physical memory, cut at
 # every 64 KiB boundary since a piece may not cross one. The last piece is marked
 # (bit 31). The PRDT is one page and never crosses a boundary itself.
@@ -835,36 +829,62 @@ proc ata_dma_build_prdt(phys, len) {
     return 0
 }
 
-# IRQ 14 (primary ATA). Only a DMA transfer unmasks it, so an interrupt with the
-# bus master's interrupt bit set is ours: take the disk's status to drop the
-# line, clear the latches (keeping the capable bits), and wake the sleeper.
-proc ata_dma_on_irq() {
-    if ata_bm == 0 {
-        return 0
-    }
+# Whether the transfer is over. The first look that finds it so, by the interrupt
+# or by the task that waits, takes the disk's status, which lets go of the line, and
+# clears the bits of the controller. Interrupts are off.
+proc ata_dma_look() {
     alloc st := __inb(ata_bm + BM_STATUS)
     if (st & BM_IRQ) == 0 {
         return 0
     }
     __inb(ATA_STAT)
-    __outb(ata_bm + BM_STATUS, (st & 0x60) | BM_IRQ | BM_ERR)
-    ata_dma_status := st
-    ata_dma_irq := 1
+    __outb(ata_bm + BM_STATUS, (st & BM_KEEP) | BM_IRQ | BM_ERR)
+    ata_dma_over := st
+    return 1
+}
+
+# IRQ 14. The disk only interrupts during a transfer by DMA.
+proc ata_dma_on_irq() {
+    if ata_dma_look() == 0 {
+        return 0
+    }
     sched_wake(CHAN_ATA)
     return 1
 }
 
-# Find the PIIX IDE controller, make it a bus master, and get room for the PRDT
-# and a bounce buffer below 4 GiB. `id` is the disk's IDENTIFY answer; word 49
-# bit 8 says whether it does DMA. Any missing piece leaves ata_dma_ok 0 and the
-# driver on PIO.
+# The controller that has the disk at the usual ports. Another one may be on a card:
+# the lowest bit of the interface says that its first channel is somewhere else, and
+# the highest one that it can move data.
+proc ata_dma_find() {
+    alloc n := 0
+    loop 1 {
+        alloc ent := pci_find_class(0x01, 0x01, -1, n)
+        if ent == 0 {
+            return 0
+        }
+        if (__peek8(ent + PCI_OFF_PROGIF) & 0x81) == 0x80 {
+            return ent
+        }
+        n += 1
+    }
+    return 0
+}
+
+# Find the IDE controller, make it a bus master, and get room for the PRDT and a
+# bounce buffer below 4 GiB. `id` is the disk's IDENTIFY answer: word 49 bit 8 says
+# whether it does DMA, and the upper halves of words 63 and 88 which way of it the
+# BIOS has chosen, for the controller too. Any missing piece leaves ata_dma_ok 0 and
+# the driver on PIO.
 proc ata_dma_setup(id) {
     ata_dma_ok := 0
     ata_bm := 0
     if id == 0 or (__peek16(id + 49 * 2) & 0x100) == 0 {
         return 0
     }
-    alloc ent := pci_find_class(0x01, 0x01, -1, 0)
+    if ((__peek16(id + 63 * 2) | __peek16(id + 88 * 2)) & 0xFF00) == 0 {
+        return 0
+    }
+    alloc ent := ata_dma_find()
     if ent == 0 {
         return 0
     }
@@ -879,14 +899,15 @@ proc ata_dma_setup(id) {
     }
     ata_prdt := dma_alloc(PAGE_SIZE)
     ata_bounce := dma_alloc(ATA_DMA_SECTORS * 512)
+    ata_bm := base
     if ata_prdt == 0 or ata_bounce == 0 or irq_attach(14, ata_dma_on_irq) == 0 {
+        ata_bm := 0
         if ata_prdt != 0 { dma_free(ata_prdt, PAGE_SIZE) }
         if ata_bounce != 0 { dma_free(ata_bounce, ATA_DMA_SECTORS * 512) }
         ata_prdt := 0
         ata_bounce := 0
         return 0
     }
-    ata_bm := base
     ata_prdt_phys := virt_to_phys(ata_prdt)
     ata_bounce_phys := virt_to_phys(ata_bounce)
     ata_dma_ok := 1
@@ -895,13 +916,35 @@ proc ata_dma_setup(id) {
     return 1
 }
 
+# Until the transfer is over: what BM_STATUS was then, or 0 if it takes too long. The
+# system starts with interrupts off, and then this only looks.
+proc ata_dma_wait() {
+    alloc since := __rdtsc()
+    alloc deadline := deadline_us(ATA_LIMIT_US)
+    loop 1 {
+        alloc late := deadline_passed(deadline)
+        alloc flags := hal_irq_save()
+        if ata_dma_over == 0 { ata_dma_look() }
+        alloc over := ata_dma_over
+        if over == 0 and late == 0 and (flags & 0x200) != 0 and __rdtsc() - since > ATA_DMA_LOOK_US * tsc_per_us {
+            sched_wait(CHAN_ATA, ATA_DMA_NAP)
+        }
+        hal_irq_restore(flags)
+        if over != 0 or late != 0 {
+            return over
+        }
+        poll_relax(since)
+    }
+    return 0
+}
+
 # One command, up to ATA_DMA_SECTORS sectors, moved by the controller. Returns 1
 # on success, 0 on an error or a timeout, so ata_move can fall back to PIO. The
 # disk lock is held throughout, including while the task sleeps for the interrupt.
 proc ata_dma_chunk(lba, chunk, buf, writing) {
     alloc bytes := chunk * 512
     if writing != 0 {
-        ata_dma_copy(ata_bounce, buf, bytes)
+        __memcpy(ata_bounce, buf, bytes)
     }
     ata_dma_build_prdt(ata_bounce_phys, bytes)
     if ata_ready() == 0 {
@@ -911,7 +954,7 @@ proc ata_dma_chunk(lba, chunk, buf, writing) {
     __outb(ata_bm + BM_CMD, 0)
     __outl(ata_bm + BM_PRDT, ata_prdt_phys)
     __outb(ata_bm + BM_CMD, dir)
-    __outb(ata_bm + BM_STATUS, (__inb(ata_bm + BM_STATUS) & 0x60) | BM_IRQ | BM_ERR)
+    __outb(ata_bm + BM_STATUS, (__inb(ata_bm + BM_STATUS) & BM_KEEP) | BM_IRQ | BM_ERR)
 
     alloc flags := hal_irq_save()
     __outb(ATA_CTRL, 0x00)                                   # let the disk raise IRQ 14
@@ -922,41 +965,30 @@ proc ata_dma_chunk(lba, chunk, buf, writing) {
     __outb(ATA_LBA0, lba & 0xFF)
     __outb(ATA_LBA1, __lsr(lba, 8) & 0xFF)
     __outb(ATA_LBA2, __lsr(lba, 16) & 0xFF)
-    ata_dma_irq := 0
+    ata_dma_over := 0
     __outb(ATA_CMD, writing != 0 ? ATA_WRITE_DMA : ATA_READ_DMA)
     __outb(ata_bm + BM_CMD, dir | BM_START)                  # the controller moves the data
     hal_irq_restore(flags)
 
-    alloc deadline := deadline_us(ATA_LIMIT_US)
-    alloc timed_out := 0
-    loop 1 {
-        alloc f := hal_irq_save()
-        if ata_dma_irq != 0 {
-            hal_irq_restore(f)
-            break
-        }
-        if deadline_passed(deadline) {
-            timed_out := 1
-            hal_irq_restore(f)
-            break
-        }
-        sched_wait(CHAN_ATA, ATA_DMA_NAP)
-        hal_irq_restore(f)
-    }
-
+    alloc over := ata_dma_wait()
     __outb(ata_bm + BM_CMD, 0)                               # stop the engine
     __outb(ATA_CTRL, 0x02)                                   # PIO polls, so mask the disk's IRQ again
-    if timed_out != 0 {
+    if over == 0 {
+        # Trying that each time would take 15 seconds each time.
+        ata_dma_ok := 0
+        ser_puts("[OMG-OS] WARN: ATA: a transfer by DMA did not end, going on without")
+        ser_nl()
+        ata_reset()
         return 0
     }
-    if (ata_dma_status & BM_ERR) != 0 {
+    if (over & BM_ERR) != 0 {
         return 0
     }
     if (__inb(ATA_STAT) & (ATA_SR_ERR | ATA_SR_DF)) != 0 {
         return 0
     }
     if writing == 0 {
-        ata_dma_copy(buf, ata_bounce, bytes)
+        __memcpy(buf, ata_bounce, bytes)
     }
     return 1
 }
