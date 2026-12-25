@@ -17,7 +17,7 @@ mouse button on the background.
 | Keyboard (`keys`) | What is printed on the keys ([39 keyboards](../../desktop/README.md#keyboards)), and which programs the logo key starts together with another one |
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. Only on OMG OS |
-| People (`people`) | Another password for yourself, who uses the computer, and who may change the system. Only where the [login service](../../login/) runs |
+| People (`people`) | Another name and password for yourself, who uses the computer, and who may change the system. Only where the [login service](../../login/) runs |
 | This computer (`about`) | The system, the processor, the memory, and since when it is on |
 
 A change counts at once. It is written to `~/.config/omg/desktop.toml`,
