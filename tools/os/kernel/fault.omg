@@ -7,7 +7,7 @@
 # it faulted. Kernel data is only changed with interrupts off, so a fault with
 # them off may have left something half-written, and that stops the machine.
 #
-#   [FAULT] page fault: write to 0x0 in task demo (pid 4) at rip 0x101234
+#   [FAULT] page fault: write to 0x0 in task demo (pid 4) at rip 0x400000101234 (demo_run+0x34)
 #   [PANIC] ...the same, when the machine stops
 
 # === Globals ================================================================
@@ -17,16 +17,63 @@ alloc fault_vec        := 0       # the last one: vector, address (cr2), pid
 alloc fault_addr       := 0
 alloc fault_pid        := 0
 alloc fault_msg        := 0       # its description, a C string
+alloc fault_callers    := 0       # another one: how it got there, for the screen
 alloc panic_active     := 0
 
 alloc FAULT_MSG_MAX    := 256
 alloc FAULT_FRAMES     := 12
+alloc FAULT_SHOWN      := 6       # of the callers, on the screen
 alloc PANIC_RED        := 0x005A1020
 alloc STOP_TEXT        := 0x00FFD0D0
 
 proc fault_init() {
+    fault_callers := kcalloc(FAULT_MSG_MAX)
     fault_msg := kcalloc(FAULT_MSG_MAX)
-    return fault_msg != 0
+    return fault_msg != 0 and fault_callers != 0
+}
+
+# === Names ==================================================================
+#
+# build_os.omg puts the names of all procs behind the kernel: see with_names there.
+
+alloc NAMES_MAGIC      := 0x53454D414E474D4F     # "OMGNAMES"
+
+alloc name_offset      := 0       # how far into the proc that is, after name_at
+
+# The name of the proc that the address lies in, a C string, or 0.
+proc name_at(addr) {
+    alloc start := DIRECT_BASE + 0x100000
+    alloc end := start + bi_kernel_size
+    if addr < start or addr >= __sym("kernel_data") {
+        return 0
+    }
+    if __peek64(end - 8) != NAMES_MAGIC {
+        return 0
+    }
+    alloc table := end - __peek64(end - 16)
+    alloc n := __peek64(end - 24)
+    alloc at := addr - start
+    alloc best := -1
+    alloc best_start := -1
+    alloc i := 0
+    loop i < n {
+        alloc from := __peek32(table + i * 4)
+        if from <= at and from > best_start {
+            best := i
+            best_start := from
+        }
+        i += 1
+    }
+    if best < 0 {
+        return 0
+    }
+    alloc name := table + n * 4
+    loop best > 0 {
+        name += cstr_len(name) + 1
+        best -= 1
+    }
+    name_offset := at - best_start
+    return name
 }
 
 # === Describing a Fault =====================================================
@@ -121,6 +168,14 @@ proc fault_describe_task(frame) {
     }
     fault_cat(" at rip ")
     fault_cat_hex(__peek64(frame + IFRAME_RIP))
+    alloc name := name_at(__peek64(frame + IFRAME_RIP))
+    if name != 0 {
+        fault_cat(" (")
+        cstr_cat(fault_msg, name, FAULT_MSG_MAX)
+        fault_cat("+")
+        fault_cat_hex(name_offset)
+        fault_cat(")")
+    }
     return 0
 }
 
@@ -130,8 +185,8 @@ proc fault_reg(name, v) {
     return 0
 }
 
-# Registers and the chain of return addresses, on COM1. `omgos.map`, written
-# by build_os.omg --map, turns the addresses into proc names.
+# Registers and the chain of return addresses, on COM1. The names of the first callers are
+# left in fault_callers.
 proc fault_dump(tag, frame) {
     ser_puts(tag)
     fault_reg("  rax=", __peek64(frame + IFRAME_RAX))
@@ -153,12 +208,23 @@ proc fault_dump(tag, frame) {
     # Every proc starts with push rbp; mov rbp, rsp. Check each link before
     # following it: the stack is the likeliest thing to be damaged.
     alloc bp := __peek64(frame + IFRAME_RBP)
+    __poke8(fault_callers, 0)
     alloc n := 0
     loop n < FAULT_FRAMES {
         if vmm_ready == 0 or vmm_readable(bp) == 0 or vmm_readable(bp + 8) == 0 {
             break
         }
-        fault_reg(" ", __peek64(bp + 8))
+        fault_reg(" 0x", __peek64(bp + 8))
+        alloc name := name_at(__peek64(bp + 8))
+        if name != 0 {
+            ser_puts(" ")
+            ser_puts_cstr(name)
+            fault_reg("+0x", name_offset)
+            if n < FAULT_SHOWN {
+                cstr_cat_omg(fault_callers, n == 0 ? "Called from " : ", ", FAULT_MSG_MAX)
+                cstr_cat(fault_callers, name, FAULT_MSG_MAX)
+            }
+        }
         alloc up := __peek64(bp)
         if up <= bp {
             break
@@ -174,26 +240,30 @@ proc fault_dump(tag, frame) {
 
 # A box in the middle of the screen, drawn over whatever is there.
 proc panic_draw() {
-    return stop_box(PANIC_RED, "OMG-OS has stopped", fault_msg, "The kernel found a fault in itself and cannot go on safely.", "Restart the machine. Details are on the serial port (COM1).")
+    return stop_box(PANIC_RED, "OMG-OS has stopped", fault_msg, fault_callers, "The kernel found a fault in itself and cannot go on safely.", "Restart the machine. Details are on the serial port (COM1).")
 }
 
-# The last thing on the screen: a box with a title and three lines, of which
-# the first one is a C string.
-proc stop_box(colour, title, cstr, line2, line3) {
+# The last thing on the screen: a box with a title and four lines, of which the first two
+# are C strings. The second can be missing.
+proc stop_box(colour, title, cstr, more, line2, line3) {
     if draw_pic == 0 {
         return 0
     }
     screen_seize()
     alloc w := draw_w - 80
     alloc h := 132
+    alloc has_more := 0
+    if more != 0 { has_more := __peek8(more) != 0 }
+    if has_more { h += 18 }
     alloc x := 40
     alloc y := __lsr(draw_h - h, 1)
     alloc room := __udiv(w - 40, FONT_W)
     draw_rect(x, y, w, h, colour)
     draw_text(x + 20, y + 18, omg_cstr(title), COL_WHITE, 2, room >> 1)
     draw_text(x + 20, y + 58, cstr, STOP_TEXT, 1, room)
-    draw_text(x + 20, y + 82, omg_cstr(line2), STOP_TEXT, 1, room)
-    draw_text(x + 20, y + 100, omg_cstr(line3), STOP_TEXT, 1, room)
+    if has_more { draw_text(x + 20, y + 76, more, STOP_TEXT, 1, room) }
+    draw_text(x + 20, y + h - 50, omg_cstr(line2), STOP_TEXT, 1, room)
+    draw_text(x + 20, y + h - 32, omg_cstr(line3), STOP_TEXT, 1, room)
     draw_copy(x, y, w, h)
     return 0
 }

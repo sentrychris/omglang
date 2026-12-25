@@ -2819,6 +2819,8 @@ osb_ask "screendump $OSB_W/panic.ppm"
 osb_stop
 assert_contains "COM1 says what happened and where" \
     "[PANIC] page fault: write to 0x0 (not mapped) in task sys/console (pid 0) at rip 0x" "$(cat "$OSB_W/panic.log")"
+assert_eq "and in which proc, and who called that" "1 1" \
+    "$(grep -c '^\[PANIC\] .* (kernel_main+0x[0-9A-F]*)' "$OSB_W/panic.log") $(grep -c '^\[PANIC\]  called from 0x[0-9A-F]* _start+0x' "$OSB_W/panic.log")"
 assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")"
 }
 
