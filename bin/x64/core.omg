@@ -48,7 +48,8 @@ alloc L_SIZE := 32
 # Byte list: the same four words as a list, but the items are one byte
 #          each: whole numbers from 0 to 255, with no tag
 # Dict:    [0] count [8] length [16] capacity [24] entries [32] index
-#          [40] index mask [48] frozen [56] entries used
+#          [40] index mask [48] frozen (32 bits) [52] may be an instance
+#          (32 bits: a key "__class__" has been stored) [56] entries used
 #          entry (32 bytes): key string, hash, value payload, value tag
 #          index: 32-bit slots holding entry number + 1, 0 when empty;
 #          absent (0) while the dict is small enough to scan
@@ -62,16 +63,24 @@ alloc D_ENTRIES := 24
 alloc D_INDEX := 32
 alloc D_MASK := 40
 alloc D_FROZEN := 48
+alloc D_CLASS := 52
 alloc D_USED := 56
 alloc D_SIZE := 64
 alloc D_SCAN_MAX := 8
 # Closure: [0] count [8] code [16] name [24] parameters [32] captures
+#          (32 bits) [36] 1 if the first parameter is an object or a
+#          class that the caller does not write (32 bits)
 #          [40] one cell pointer per captured variable
+#          A method taken from an object without calling it is a closure
+#          with BOUND for its parameters and two captures: the object and
+#          the method.
 alloc C_CODE := 8
 alloc C_NAME := 16
 alloc C_NPARAMS := 24
 alloc C_NCAPS := 32
+alloc C_HIDDEN := 36
 alloc C_CAPS := 40
+alloc BOUND := -1
 # Cell:    [0] count [8] payload [16] tag
 alloc CELL_SIZE := 24
 
@@ -82,6 +91,8 @@ alloc rt_tag := 0
 alloc rt_entry_rsp := 0
 alloc rt_stack_limit := 0
 alloc rt_call_closure := 0
+alloc rt_call_self := 0        # 1: the callee takes the object it was found in
+alloc rt_call_hold := 0        # a method kept while the call to it starts
 
 # === Memory =================================================================
 #
@@ -188,11 +199,39 @@ proc rt_drop(tag, v) {
 }
 
 # The last reference to a heap object is gone.
+#
+# What it holds may go with it, and what that holds, to any depth: a
+# linked list of a million dicts. Calling itself for each would run out
+# of stack, so an object that dies while another is being taken apart
+# waits in rt_dying, a list linked through the word that held its count:
+# there, the object that was first in line before it. The low four bits of
+# each address, 0 in every address from rt_alloc, are the object's tag.
+alloc rt_dying := 0
+alloc rt_destroying := 0
+
 proc rt_destroy(tag, v) {
     if tag == T_STR {
         rt_free(v, rt_str_size(__peek64(v + S_BYTES)))
         return 0
     }
+    if rt_destroying {
+        __poke64(v, rt_dying)
+        rt_dying := v | tag
+        return 0
+    }
+    rt_destroying := 1
+    rt_take_apart(tag, v)
+    loop rt_dying != 0 {
+        alloc t := rt_dying & 15
+        alloc o := rt_dying - t
+        rt_dying := __peek64(o)
+        rt_take_apart(t, o)
+    }
+    rt_destroying := 0
+    return 0
+}
+
+proc rt_take_apart(tag, v) {
     if tag == T_LIST {
         alloc items := __peek64(v + L_ITEMS)
         alloc n := __peek64(v + L_LEN)
@@ -246,7 +285,7 @@ proc rt_destroy(tag, v) {
         return 0
     }
     if tag == T_CLOSURE {
-        alloc n := __peek64(v + C_NCAPS)
+        alloc n := __peek32(v + C_NCAPS)
         alloc i := 0
         loop i < n {
             alloc cell := __peek64(v + C_CAPS + i * 8)
@@ -419,8 +458,10 @@ proc rt_chars_init() {
 proc rt_str_char_at(s, idx) {
     alloc nbytes := __peek64(s + S_BYTES)
     if __peek64(s + S_CHARS) == nbytes {
+        # Not ASCII when the text is not UTF-8: a byte from 192 up that
+        # nothing continues is a character on its own.
         alloc c := __peek8(s + S_DATA + idx)
-        if c != 0 {
+        if c != 0 and c < 128 {
             return rt_char_str(c)
         }
         return rt_str_from(s + S_DATA + idx, 1)
@@ -817,14 +858,18 @@ alloc rt_kinds := 0
 
 # RAISE: `raise(msg)` and `panic(msg)` in the source, plus the kinds the
 # compiler raises itself.
-proc rt_raise(tag, v, kind) {
+proc rt_raise(tag, v, kind, owned) {
     alloc k := "RuntimeError"
     if kind == 1 { k := "SyntaxError" }
     if kind == 2 { k := "TypeError" }
     if kind == 3 { k := "UndefinedIdentError" }
     if kind == 4 { k := "ValueError" }
     if kind == 5 { k := "ModuleImportError" }
-    return rt_throw(k, rt_to_str(tag, v))
+    alloc text := rt_to_str(tag, v)
+    if owned and tag >= T_STR {
+        rt_drop(tag, v)
+    }
+    return rt_throw(k, text)
 }
 
 proc rt_assert(tag, v) {
@@ -1003,7 +1048,7 @@ proc rt_closure_new(code, name, nparams, ncaps) {
     __poke64(c + C_CODE, code)
     __poke64(c + C_NAME, name)
     __poke64(c + C_NPARAMS, nparams)
-    __poke64(c + C_NCAPS, ncaps)
+    __poke64(c + C_NCAPS, ncaps)          # and C_HIDDEN
     alloc i := 0
     loop i < ncaps {
         __poke64(c + C_CAPS + i * 8, 0)
@@ -1038,33 +1083,146 @@ proc rt_arity_error(name, expected, got) {
     return rt_throw("TypeError", rt_buf_finish(b))
 }
 
-# What CALL_VALUE needs to call `v` with n arguments: the code address
-# (returned) and the closure to pass along (in rt_call_closure). A
-# string is the name of a proc; that is how a module's procs are
-# reached through its alias. A dict carrying "__call__" delegates to
-# that entry (up to 16 hops).
-proc rt_call_prep(tag, v, n) {
-    if tag == T_DICT {
-        alloc k := "__call__"
-        alloc kh := rt_str_hash(k)
-        alloc hops := 0
-        alloc de := 0
-        loop tag == T_DICT {
-            if hops >= 16 {
-                return rt_type_error("__call__ chain too deep")
-            }
-            de := rt_dict_find(v, k, kh)
-            if de == 0 {
+# A closure is called with `got` arguments, and that is not how many it
+# has.
+proc rt_closure_arity_error(c, got) {
+    alloc hidden := __peek32(c + C_HIDDEN)
+    return rt_arity_error(__peek64(c + C_NAME), __peek64(c + C_NPARAMS) - hidden, got - hidden)
+}
+
+# === Classes ==========================================================================
+
+# An instance is a dict that holds its fields and, under "__class__", its
+# class. A class is a dict too; its "__methods__" has every method by
+# name, inherited ones included, and "__new__" makes an instance. A
+# method is a closure whose first parameter is the object. An instance
+# does not hold its methods: whoever does not find a name in a dict asks
+# rt_method_of. (Holding them would make every object a cycle, which
+# counting references never frees.)
+
+alloc rt_hash_class := 0
+alloc rt_hash_methods := 0
+alloc rt_hash_call := 0
+
+proc rt_class_init() {
+    rt_hash_class := rt_str_hash("__class__")
+    rt_hash_methods := rt_str_hash("__methods__")
+    rt_hash_call := rt_str_hash("__call__")
+    return 0
+}
+
+# The method `key` (a string with hash h) of the object d: a closure,
+# whose count stays with the class, or 0.
+proc rt_method_of(d, key, h) {
+    if __peek32(d + D_CLASS) == 0 {
+        return 0
+    }
+    alloc e := rt_dict_find(d, "__class__", rt_hash_class)
+    if e == 0 or __peek64(e + 24) != T_DICT {
+        return 0
+    }
+    e := rt_dict_find(__peek64(e + 16), "__methods__", rt_hash_methods)
+    if e == 0 or __peek64(e + 24) != T_DICT {
+        return 0
+    }
+    e := rt_dict_find(__peek64(e + 16), key, h)
+    if e == 0 or __peek64(e + 24) != T_CLOSURE {
+        return 0
+    }
+    return __peek64(e + 16)
+}
+
+# The method m of the object d as a value.
+proc rt_bind(d, m) {
+    alloc c := rt_closure_new(0, __peek64(m + C_NAME), BOUND, 2)
+    rt_inc(T_DICT, d)
+    __poke64(c + C_CAPS, rt_cell_new(T_DICT, d))
+    rt_inc(T_CLOSURE, m)
+    __poke64(c + C_CAPS + 8, rt_cell_new(T_CLOSURE, m))
+    rt_tag := T_CLOSURE
+    return c
+}
+
+# What a dict calls when it is called: a closure that takes the dict
+# first, or 0. An object's "__call__" method, or what makes an instance.
+proc rt_dict_callee(d) {
+    alloc m := rt_method_of(d, "__call__", rt_hash_call)
+    if m != 0 {
+        return m
+    }
+    alloc k := "__new__"
+    alloc e := rt_dict_find(d, k, rt_str_hash(k))
+    if e == 0 or __peek64(e + 24) != T_CLOSURE {
+        return 0
+    }
+    return __peek64(e + 16)
+}
+
+# Get ready to call the value in `slot` (payload, tag), which has n
+# arguments below it on the stack. Returns the code address and leaves the
+# closure to pass along in rt_call_closure.
+#
+# A string is the name of a proc; that is how a module's procs are
+# reached through its alias. A dict with the key "__call__" stands for
+# what is there (up to 16 hops). If the callee turns out to be a method,
+# the object goes into the slot, right where a first argument belongs,
+# and rt_call_self is 1: the callee takes n + 1 arguments and the slot is
+# its to clear. `owned` says whether the slot has a count of its own on
+# what it holds.
+proc rt_call_prep(slot, n, owned) {
+    alloc v := __peek64(slot)
+    alloc tag := __peek64(slot + 8)
+    alloc hops := 0
+    alloc obj := 0
+    rt_call_self := 0
+    loop tag == T_DICT {
+        if hops >= 16 {
+            return rt_type_error("__call__ chain too deep")
+        }
+        alloc e := rt_dict_find(v, "__call__", rt_hash_call)
+        if e == 0 {
+            obj := v
+            v := rt_dict_callee(obj)
+            if v == 0 {
                 return rt_type_error("cannot call non-function value")
             }
-            v := __peek64(de + 16)
-            tag := __peek64(de + 24)
-            hops := hops + 1
+            tag := T_CLOSURE
+        } else {
+            v := __peek64(e + 16)
+            tag := __peek64(e + 24)
         }
+        hops := hops + 1
     }
     if tag == T_CLOSURE {
+        if obj == 0 and __peek64(v + C_NPARAMS) == BOUND {
+            obj := __peek64(__peek64(v + C_CAPS) + 8)
+            v := __peek64(__peek64(v + C_CAPS + 8) + 8)
+        }
+        if obj != 0 {
+            if __peek64(v + C_NPARAMS) != n + 1 {
+                rt_closure_arity_error(v, n + 1)
+            }
+            # The slot gives up what it had, which may be all that keeps
+            # the object, or a method its class no longer has.
+            rt_inc(T_DICT, obj)
+            if __peek64(slot + 8) == T_CLOSURE {
+                rt_inc(T_CLOSURE, v)
+                if rt_call_hold != 0 {
+                    rt_drop(T_CLOSURE, rt_call_hold)
+                }
+                rt_call_hold := v
+            }
+            if owned {
+                rt_drop(__peek64(slot + 8), __peek64(slot))
+            }
+            __poke64(slot, obj)
+            __poke64(slot + 8, T_DICT)
+            rt_call_closure := v
+            rt_call_self := 1
+            return __peek64(v + C_CODE)
+        }
         if __peek64(v + C_NPARAMS) != n {
-            rt_arity_error(__peek64(v + C_NAME), __peek64(v + C_NPARAMS), n)
+            rt_closure_arity_error(v, n)
         }
         rt_call_closure := v
         return __peek64(v + C_CODE)
@@ -1085,6 +1243,38 @@ proc rt_call_prep(tag, v, n) {
         return __sym("code") + __peek32(row + 4)
     }
     return rt_type_error("cannot call non-function value")
+}
+
+# The same for `value.name(...)`, with the value in the slot, which has a
+# count on it. A field comes before a method.
+proc rt_method_prep(slot, name, n) {
+    alloc d := __peek64(slot)
+    if __peek64(slot + 8) != T_DICT {
+        return rt_attr_error(__peek64(slot + 8), name)
+    }
+    alloc h := rt_str_hash(name)
+    alloc e := rt_dict_find(d, name, h)
+    if e == 0 {
+        alloc m := rt_method_of(d, name, h)
+        if m == 0 {
+            rt_key_error(name)
+        }
+        if __peek64(m + C_NPARAMS) != n + 1 {
+            rt_closure_arity_error(m, n + 1)
+        }
+        # The object stays where it is and keeps its class, and that
+        # the method.
+        rt_call_closure := m
+        rt_call_self := 1
+        return __peek64(m + C_CODE)
+    }
+    alloc v := __peek64(e + 16)
+    alloc tag := __peek64(e + 24)
+    rt_inc(tag, v)
+    __poke64(slot, v)
+    __poke64(slot + 8, tag)
+    rt_drop(T_DICT, d)
+    return rt_call_prep(slot, n, 1)
 }
 
 # === Lists ============================================================================
@@ -1366,7 +1556,7 @@ proc rt_dict_new() {
     __poke64(d + D_ENTRIES, 0)
     __poke64(d + D_INDEX, 0)
     __poke64(d + D_MASK, 0)
-    __poke64(d + D_FROZEN, 0)
+    __poke64(d + D_FROZEN, 0)          # and D_CLASS
     __poke64(d + D_USED, 0)
     return d
 }
@@ -1509,6 +1699,9 @@ proc rt_dict_put(d, key, tag, v) {
     __poke64(e + 24, tag)
     __poke64(d + D_LEN, __peek64(d + D_LEN) + 1)
     __poke64(d + D_USED, n + 1)
+    if h == rt_hash_class {
+        __poke32(d + D_CLASS, 1)
+    }
     alloc index := __peek64(d + D_INDEX)
     if index != 0 {
         alloc mask := __peek64(d + D_MASK)
@@ -1563,7 +1756,7 @@ proc rt_frozen_error() {
 
 # d[key] := value for a key of any type. Arguments are borrowed.
 proc rt_dict_store(d, ktag, k, tag, v) {
-    if __peek64(d + D_FROZEN) {
+    if __peek32(d + D_FROZEN) {
         rt_frozen_error()
     }
     rt_inc(tag, v)
@@ -1586,8 +1779,13 @@ proc rt_key_error(key) {
 
 # d[key] for a string key: an owned value, tag in rt_tag.
 proc rt_dict_get(d, key) {
-    alloc e := rt_dict_find(d, key, rt_str_hash(key))
+    alloc h := rt_str_hash(key)
+    alloc e := rt_dict_find(d, key, h)
     if e == 0 {
+        alloc m := rt_method_of(d, key, h)
+        if m != 0 {
+            return rt_bind(d, m)
+        }
         rt_key_error(key)
     }
     alloc t := __peek64(e + 24)
@@ -1703,6 +1901,10 @@ proc rt_values_equal(at, a, bt, b) {
     if at == T_BYTES {
         return rt_bytes_eq(a, b)
     }
+    # Two values that contain themselves can look the same for ever.
+    if __rsp() < rt_stack_limit {
+        return rt_err_stack()
+    }
     if at == T_LIST {
         if a == b {
             return 1
@@ -1745,6 +1947,13 @@ proc rt_values_equal(at, a, bt, b) {
             i := i + 1
         }
         return 1
+    }
+    if at == T_CLOSURE and a != b and __peek64(a + C_NPARAMS) == BOUND and __peek64(b + C_NPARAMS) == BOUND {
+        # The same method of equal objects.
+        if __peek64(__peek64(a + C_CAPS + 8) + 8) != __peek64(__peek64(b + C_CAPS + 8) + 8) {
+            return 0
+        }
+        return rt_values_equal(T_DICT, __peek64(__peek64(a + C_CAPS) + 8), T_DICT, __peek64(__peek64(b + C_CAPS) + 8))
     }
     return a == b
 }
@@ -1944,31 +2153,32 @@ proc rt_mul(at, a, bt, b) {
     return r
 }
 
+# (Both operands have to be numbers before a zero counts.)
 proc rt_div(at, a, bt, b) {
+    alloc x := rt_as_float(at, a)
     alloc y := rt_as_float(bt, b)
     if (y << 1) == 0 {
         rt_zero_division()
     }
-    alloc x := rt_as_float(at, a)
     rt_tag := T_FLOAT
     return __fdiv(x, y)
 }
 
 proc rt_floor_div(at, a, bt, b) {
     if at == T_FLOAT or bt == T_FLOAT {
+        alloc x := rt_as_float(at, a)
         alloc y := rt_as_float(bt, b)
         if (y << 1) == 0 {
             rt_zero_division()
         }
-        alloc x := rt_as_float(at, a)
         rt_tag := T_FLOAT
         return rt_floor(__fdiv(x, y))
     }
+    alloc x := rt_as_int(at, a)
     alloc y := rt_as_int(bt, b)
     if y == 0 {
         rt_zero_division()
     }
-    alloc x := rt_as_int(at, a)
     if x == INT_MIN - 1 and y == -1 {
         rt_err_overflow("division")
     }
@@ -1982,19 +2192,19 @@ proc rt_floor_div(at, a, bt, b) {
 
 proc rt_mod(at, a, bt, b) {
     if at == T_FLOAT or bt == T_FLOAT {
+        alloc x := rt_as_float(at, a)
         alloc y := rt_as_float(bt, b)
         if (y << 1) == 0 {
             rt_zero_division()
         }
-        alloc x := rt_as_float(at, a)
         rt_tag := T_FLOAT
         return __fsub(x, __fmul(rt_floor(__fdiv(x, y)), y))
     }
+    alloc x := rt_as_int(at, a)
     alloc y := rt_as_int(bt, b)
     if y == 0 {
         rt_zero_division()
     }
-    alloc x := rt_as_int(at, a)
     if x == INT_MIN - 1 and y == -1 {
         rt_tag := T_INT
         return 0
@@ -2168,17 +2378,8 @@ proc rt_index(bt, base, it, idx) {
             return rt_dict_get(base, idx)
         }
         alloc key := rt_to_str(it, idx)
-        alloc e := rt_dict_find(base, key, rt_str_hash(key))
-        if e == 0 {
-            rt_key_error(key)
-        }
+        alloc v := rt_dict_get(base, key)
         rt_drop(T_STR, key)
-        alloc t := __peek64(e + 24)
-        alloc v := __peek64(e + 16)
-        if t >= T_STR {
-            __poke64(v, __peek64(v) + 1)
-        }
-        rt_tag := t
         return v
     }
     if bt == T_STR and it == T_INT {
@@ -2197,6 +2398,10 @@ proc rt_attr(bt, base, name) {
     if bt == T_DICT {
         return rt_dict_get(base, name)
     }
+    return rt_attr_error(bt, name)
+}
+
+proc rt_attr_error(bt, name) {
     alloc what := "value"
     if bt == T_STR { what := "string" }
     alloc b := rt_buf_new()
@@ -2251,7 +2456,10 @@ proc rt_slice_bound(tag, v, dflt, total) {
     if tag == T_NONE {
         return dflt
     }
-    alloc n := rt_as_int(tag, v)
+    if tag != T_INT {
+        return rt_type_error("slice bounds must be integers")
+    }
+    alloc n := v
     if n < 0 {
         n := n + total
     }
@@ -2317,6 +2525,7 @@ proc rt_start() {
     os_init()
     rt_heap_init()
     rt_chars_init()
+    rt_class_init()
     # Every global starts out unset.
     alloc n := rt_prog(0)
     alloc g := __sym("globals")
