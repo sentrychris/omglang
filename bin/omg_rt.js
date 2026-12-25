@@ -17,7 +17,7 @@
 //   lists   → JS Array
 //   dicts   → JS Map     (preserves insertion order, string keys)
 //   none    → null
-//   closure → JS function with .__omg_captured marker
+//   procs   → OmgProc
 //
 // We tag the few cases JS can't distinguish on its own (Number vs
 // BigInt is the only one that needs care; everything else falls out
@@ -35,7 +35,7 @@ function omg_is_bool(v)   { return typeof v === 'boolean'; }
 function omg_is_list(v)   { return Array.isArray(v); }
 function omg_is_dict(v)   { return v instanceof Map; }
 function omg_is_none(v)   { return v === null; }
-function omg_is_closure(v){ return typeof v === 'function' && v.__omg_captured !== undefined; }
+function omg_is_closure(v){ return v instanceof OmgProc; }
 
 // === Byte lists ============================================================
 //
@@ -261,16 +261,36 @@ const OMG_I64_MAX =  9223372036854775807n;
 
 function omg_check_i64(v, what) {
     if (v < OMG_I64_MIN || v > OMG_I64_MAX) {
-        omg_panic('ValueError', 'integer overflow in ' + what);
+        omg_overflow(what);
     }
     return v;
 }
+function omg_overflow(what) { omg_panic('ValueError', 'integer overflow in ' + what); }
 
+// A letter beyond U+FFFF takes two places in a text of JavaScript. This is
+// null for a text without any, whose places are its letters; otherwise a
+// list of its letters. A loop over a text asks once for each letter, so the
+// answer for the last two long texts is kept.
 const _OMG_SURROGATE_RE = /[\uD800-\uDFFF]/;
+const _omg_letters_of = [{ text: '', letters: null }, { text: '', letters: null }];
+
+function _omg_letters(s) {
+    if (s.length < 32) return _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+    let k = _omg_letters_of[0];
+    if (k.text === s) return k.letters;
+    k = _omg_letters_of[1];
+    if (k.text !== s) {
+        k.text = s;
+        k.letters = _OMG_SURROGATE_RE.test(s) ? Array.from(s) : null;
+    }
+    _omg_letters_of[1] = _omg_letters_of[0];
+    _omg_letters_of[0] = k;
+    return k.letters;
+}
 
 function _omg_str_cmp(a, b) {
     if (a === b) return 0;
-    if (!_OMG_SURROGATE_RE.test(a) && !_OMG_SURROGATE_RE.test(b)) {
+    if (_omg_letters(a) === null && _omg_letters(b) === null) {
         return a < b ? -1 : 1;
     }
     let i = 0, j = 0;
@@ -330,7 +350,7 @@ function omg_as_int(v) {
     if (v === null) {
         throw new OmgError('TypeError', 'cannot convert none to int');
     }
-    if (typeof v === 'function') {
+    if (v instanceof OmgProc) {
         throw new OmgError('TypeError', 'cannot convert function to int');
     }
     throw new OmgError('TypeError', 'cannot convert value to int');
@@ -376,47 +396,49 @@ function omg_truthy(v) {
     return true;
 }
 
-// === Source map + call-frame stack ========================================
-// Populated by the transpiled program's preamble; used by the
-// traceback formatter when an uncaught OmgError surfaces at the top
-// of the IIFE. Mirrors `omg_src_files` / `omg_frame_stack` in
-// omg_rt.h.
+// === Where the program is, for tracebacks ==================================
+//
+// Generated code keeps the file and the line of what runs in omg_file and
+// omg_line, up to date wherever an error can be raised. A proc starts with
+// omg_enter, which puts its name and where it was called from on the stack
+// of frames, and ends with omg_leave, which goes back to there. An error
+// leaves its frames where they are: the traceback needs them, and what
+// catches it takes them off (omg_caught). The frames are used again and
+// again; omg_depth says how many are in use.
 
 let omg_src_files = [];
-let omg_current_file_idx = 0;
-let omg_current_line = 0;
-
+let omg_file = 0;
+let omg_line = 0;
+let omg_depth = 0;
 const omg_frame_stack = [];
 
-function omg_frame_push(name, file_idx, line) {
-    omg_frame_stack.push({ name, file_idx, line });
+function omg_enter(name, file) {
+    if (omg_depth === omg_frame_stack.length) omg_frame_stack.push({ name: '', file_idx: 0, line: 0 });
+    const f = omg_frame_stack[omg_depth];
+    f.name = name;
+    f.file_idx = omg_file;
+    f.line = omg_line;
+    omg_depth++;
+    omg_file = file;
 }
-function omg_frame_pop() {
-    omg_frame_stack.pop();
+
+function omg_leave(value) {
+    const f = omg_frame_stack[--omg_depth];
+    omg_file = f.file_idx;
+    omg_line = f.line;
+    return value;
 }
-// TCALL reuses the caller's slot — rewrite its display name without
-// touching the call site, matching the Rust VM and the C runtime.
-function omg_frame_set_top_name(name) {
-    if (omg_frame_stack.length > 0) {
-        omg_frame_stack[omg_frame_stack.length - 1].name = name;
-    }
+
+// For the last argument of a call on another line than the call.
+function omg_at(value, file, line) {
+    omg_file = file;
+    omg_line = line;
+    return value;
 }
 
 function omg_lookup_file(fi) {
     if (fi < 0 || fi >= omg_src_files.length) return '<unknown>';
     return omg_src_files[fi];
-}
-
-// Strip a `__mod_N__` mangling prefix for display, falling back to
-// the input if it doesn't match the pattern.
-function omg_strip_mod_prefix(name) {
-    if (!name || !name.startsWith('__mod_')) return name;
-    let i = 6;
-    const start = i;
-    while (i < name.length && name[i] >= '0' && name[i] <= '9') i++;
-    if (i === start) return name;
-    if (name.substr(i, 2) !== '__') return name;
-    return name.substring(i + 2);
 }
 
 // Python-style traceback. Matches the layout produced by the Rust
@@ -431,27 +453,32 @@ function omg_trace_line(file, line, name) {
 
 function omg_format_traceback(fullmsg) {
     let out = 'Traceback (most recent call last):\n';
-    if (omg_frame_stack.length > 0) {
+    if (omg_depth > 0) {
         const first = omg_frame_stack[0];
         out += omg_trace_line(first.file_idx, first.line, '<top-level>');
     }
-    for (let i = 1; i < omg_frame_stack.length; i++) {
+    for (let i = 1; i < omg_depth; i++) {
         const f = omg_frame_stack[i];
         out += omg_trace_line(f.file_idx, f.line, omg_frame_stack[i - 1].name);
     }
-    const cur_fn = omg_frame_stack.length > 0
-        ? omg_frame_stack[omg_frame_stack.length - 1].name
+    const cur_fn = omg_depth > 0
+        ? omg_frame_stack[omg_depth - 1].name
         : '<top-level>';
-    out += omg_trace_line(omg_current_file_idx, omg_current_line, cur_fn);
+    out += omg_trace_line(omg_file, omg_line, cur_fn);
     out += fullmsg;
     return out;
 }
 
 // === Errors ================================================================
 
+// What the engine notes about the calls that led to an error is not used,
+// and finding it out takes most of the time that an error costs.
 class OmgError extends Error {
     constructor(kind, message) {
+        const limit = Error.stackTraceLimit;
+        Error.stackTraceLimit = 0;
         super(kind + ': ' + message);
+        Error.stackTraceLimit = limit;
         this.kind = kind;
         this.omgMessage = message;
     }
@@ -459,31 +486,60 @@ class OmgError extends Error {
 
 function omg_panic(kind, msg) { throw new OmgError(kind, msg); }
 
-// The state of a variable nothing has been stored into yet. LOAD and
-// STORE check for it and raise UndefinedIdentError, the way the VMs do
-// when a name is missing from the environment. It is not an OMG value
-// and never reaches the operand stack.
+// The error that the program sees for something thrown. Every call of a
+// proc is one in JavaScript, so calls without an end stop in the engine's
+// RangeError.
+function _omg_error_of(e) {
+    if (e instanceof RangeError) return new OmgError('RuntimeError', 'maximum recursion depth exceeded');
+    return e;
+}
+
+// At the start of a catch: the text of the error. The proc goes on with
+// `depth` frames, in `file`. What is no error of OMG goes on up.
+function omg_caught(e, depth, file) {
+    e = _omg_error_of(e);
+    if (!(e instanceof OmgError)) throw e;
+    omg_depth = depth;
+    omg_file = file;
+    return e.kind + ': ' + e.omgMessage;
+}
+
+// An error that nothing caught: a traceback, then `Kind: message`.
+function omg_uncaught(e) {
+    e = _omg_error_of(e);
+    if (!(e instanceof OmgError)) throw e;
+    const trace = omg_format_traceback(e.kind + ': ' + e.omgMessage);
+    if (typeof process !== 'undefined') {
+        process.stderr.write(trace + '\n');
+        process.exit(1);
+    }
+    e.message = trace;
+    throw e;
+}
+
+function omg_raise(message, kind) { omg_panic(kind, omg_to_string(message)); }
+
+function omg_assert(v) {
+    if (!omg_truthy(v)) omg_panic('AssertionError', 'assertion failed');
+}
+
+// The state of a variable nothing has been stored into yet. It is not an
+// OMG value: whatever reads or changes such a variable asks first, and
+// raises UndefinedIdentError, the way the VMs do when a name is missing
+// from the environment. A variable that is shared by several procs holds a
+// cell, a list with the value in it, or this.
 const OMG_UNSET = Symbol('omg_unset');
 
-// A proc entered with the wrong number of arguments. Only a call
-// through a value can get here: direct calls are checked by the compiler.
-function omg_arity_error(name, expected, got) {
-    omg_frame_pop();
-    omg_panic('TypeError', "function '" + name + "' expects " + expected + ' arguments, got ' + got);
-}
 function omg_undefined(name) { omg_panic('UndefinedIdentError', name); }
 
-// LOAD / STORE through a variable that holds a cell (a 1-element
-// array shared between a proc and the closures that captured the
-// name). The variable is OMG_UNSET until its `alloc` has run.
-function omg_cell_load(cell, name) {
-    if (cell === OMG_UNSET || cell === undefined) omg_undefined(name);
-    return cell[0];
+// It is told the line, so that nothing has to be noted for the usual case.
+function omg_known(v, name, line, file) {
+    return v === OMG_UNSET ? _omg_unknown(name, line, file) : v;
 }
-
-function omg_cell_store(cell, name, v) {
-    if (cell === OMG_UNSET || cell === undefined) omg_undefined(name);
-    cell[0] = v;
+function _omg_unknown(name, line, file) {
+    omg_line = line;
+    if (file !== undefined) omg_file = file;
+    omg_undefined(name);
 }
 
 // === to_string + emit ======================================================
@@ -535,7 +591,7 @@ function omg_to_string(v, seen) {
         return '{' + parts.join(', ') + '}';
     }
     if (v instanceof OmgBytes) return '[' + v.a.subarray(0, v.n).join(', ') + ']';
-    if (typeof v === 'function') return '<proc>';
+    if (v instanceof OmgProc) return '<proc>';
     return String(v);
 }
 
@@ -579,7 +635,21 @@ if (typeof process !== 'undefined') {
 
 // === Arithmetic ============================================================
 
+//
+// The first lines of these are for two Ints, which is nearly always what
+// they get; an engine puts so little into the code that calls it.
+
 function omg_add(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') {
+        const r = a + b;
+        if (r >= OMG_I64_MIN && r <= OMG_I64_MAX) return r;
+        omg_overflow('addition');
+    }
+    if (typeof a === 'number' && typeof b === 'number') return a + b;
+    return _omg_add_others(a, b);
+}
+
+function _omg_add_others(a, b) {
     if (typeof a === 'string' || typeof b === 'string') {
         return omg_to_string(a) + omg_to_string(b);
     }
@@ -605,6 +675,11 @@ function omg_add(a, b) {
 }
 
 function omg_sub(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') {
+        const r = a - b;
+        if (r >= OMG_I64_MIN && r <= OMG_I64_MAX) return r;
+        omg_overflow('subtraction');
+    }
     if (typeof a === 'number' || typeof b === 'number') {
         return omg_as_float(a) - omg_as_float(b);
     }
@@ -612,6 +687,11 @@ function omg_sub(a, b) {
 }
 
 function omg_mul(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') {
+        const r = a * b;
+        if (r >= OMG_I64_MIN && r <= OMG_I64_MAX) return r;
+        omg_overflow('multiplication');
+    }
     if (typeof a === 'number' || typeof b === 'number') {
         return omg_as_float(a) * omg_as_float(b);
     }
@@ -724,12 +804,16 @@ function omg_values_equal(a, b) {
         return true;
     }
     // The same method of equal objects.
-    return typeof a === 'function' && typeof b === 'function' && a.__omg_method !== undefined &&
-        a.__omg_method === b.__omg_method && omg_values_equal(a.__omg_self, b.__omg_self);
+    return a instanceof OmgProc && b instanceof OmgProc && a.method !== null &&
+        a.method === b.method && omg_values_equal(a.self, b.self);
 }
 
-function omg_eq(a, b) { return omg_values_equal(a, b); }
-function omg_ne(a, b) { return !omg_values_equal(a, b); }
+function omg_eq(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') return a === b;
+    if (typeof a === 'string' && typeof b === 'string') return a === b;
+    return omg_values_equal(a, b);
+}
+function omg_ne(a, b) { return !omg_eq(a, b); }
 
 function omg_compare(a, b) {
     const ta = typeof a, tb = typeof b;
@@ -749,10 +833,22 @@ function omg_compare(a, b) {
     omg_panic('TypeError', 'cannot order-compare these values');
 }
 
-function omg_lt(a, b) { return omg_compare(a, b) <  0; }
-function omg_le(a, b) { return omg_compare(a, b) <= 0; }
-function omg_gt(a, b) { return omg_compare(a, b) >  0; }
-function omg_ge(a, b) { return omg_compare(a, b) >= 0; }
+function omg_lt(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') return a < b;
+    return omg_compare(a, b) < 0;
+}
+function omg_le(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') return a <= b;
+    return omg_compare(a, b) <= 0;
+}
+function omg_gt(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') return a > b;
+    return omg_compare(a, b) > 0;
+}
+function omg_ge(a, b) {
+    if (typeof a === 'bigint' && typeof b === 'bigint') return a >= b;
+    return omg_compare(a, b) >= 0;
+}
 
 // === Bitwise ===============================================================
 
@@ -793,15 +889,19 @@ function _norm_idx(i, n, what) {
 }
 
 function omg_index(base, idx) {
+    if (typeof idx === 'bigint' && Array.isArray(base)) {
+        let i = Number(idx);
+        if (i < 0) i += base.length;
+        if (i >= 0 && i < base.length) return base[i];
+    }
+    return _omg_index_others(base, idx);
+}
+
+function _omg_index_others(base, idx) {
     if (typeof base === 'string') {
         if (typeof idx !== 'bigint') omg_panic('TypeError', 'string index must be int');
-        if (!_OMG_SURROGATE_RE.test(base)) {
-            const r = _norm_idx(idx, base.length, 'string');
-            return base[r];
-        }
-        const chars = Array.from(base);
-        const r = _norm_idx(idx, chars.length, 'string');
-        return chars[r];
+        const letters = _omg_letters(base) || base;
+        return letters[_norm_idx(idx, letters.length, 'string')];
     }
     if (Array.isArray(base)) {
         if (typeof idx !== 'bigint') omg_panic('TypeError', 'list index must be int');
@@ -817,10 +917,22 @@ function omg_index(base, idx) {
         return omg_dict_get(base, key);
     }
     // Same wording as the Rust VM.
-    omg_panic('TypeError', omg_to_string(base) + ' is not indexable');
+    omg_panic('TypeError', (base === null ? 'none' : omg_to_string(base)) + ' is not indexable');
 }
 
 function omg_index_set(base, idx, val) {
+    if (typeof idx === 'bigint' && Array.isArray(base)) {
+        let i = Number(idx);
+        if (i < 0) i += base.length;
+        if (i >= 0 && i < base.length) {
+            base[i] = val;
+            return;
+        }
+    }
+    _omg_index_set_others(base, idx, val);
+}
+
+function _omg_index_set_others(base, idx, val) {
     if (Array.isArray(base)) {
         if (typeof idx !== 'bigint') omg_panic('TypeError', 'list index must be int');
         const r = _norm_idx(idx, base.length, 'list');
@@ -846,12 +958,8 @@ function omg_slice(base, start_v, end_v) {
     let chars = null;
     let n;
     if (typeof base === 'string') {
-        if (_OMG_SURROGATE_RE.test(base)) {
-            chars = Array.from(base);
-            n = chars.length;
-        } else {
-            n = base.length;
-        }
+        chars = _omg_letters(base);
+        n = chars === null ? base.length : chars.length;
     } else if (Array.isArray(base)) {
         n = base.length;
     } else if (base instanceof OmgBytes) {
@@ -888,22 +996,21 @@ function omg_method_of(d, name) {
     const methods = cls.get('__methods__');
     if (!(methods instanceof Map)) return null;
     const m = methods.get(name);
-    return (typeof m === 'function') ? m : null;
+    return (m instanceof OmgProc) ? m : null;
 }
 
 // The method m of the object d as a value.
 function omg_bind(d, m) {
-    const bound = (...args) => m(d, ...args);
-    bound.__omg_name = m.__omg_name;
-    bound.__omg_self = d;
-    bound.__omg_method = m;
+    const bound = new OmgProc(m.fn, m.cells, m.name, m.count, m.hidden);
+    bound.self = d;
+    bound.method = m;
     return bound;
 }
 
 // method_self(p): the object of a method that was taken from one, or
 // none. Only for call_builtin: the VM asks.
 function omg_method_self(p) {
-    return (typeof p === 'function' && p.__omg_self) || null;
+    return p instanceof OmgProc ? p.self : null;
 }
 
 // d[key] for a string key.
@@ -939,17 +1046,7 @@ function omg_attr_set(base, name, val) {
 
 function omg_length(v) {
     if (typeof v === 'string') {
-        if (!_OMG_SURROGATE_RE.test(v)) return BigInt(v.length);
-        let count = 0;
-        for (let i = 0; i < v.length; i++) {
-            const cu = v.charCodeAt(i);
-            if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < v.length) {
-                const lo = v.charCodeAt(i + 1);
-                if (lo >= 0xDC00 && lo <= 0xDFFF) i++;
-            }
-            count++;
-        }
-        return BigInt(count);
+        return BigInt((_omg_letters(v) || v).length);
     }
     if (Array.isArray(v)) return BigInt(v.length);
     if (v instanceof Map)  return BigInt(v.size);
@@ -1212,7 +1309,7 @@ function omg_str_find(s, sub, start) {
         }
         st = start;
     }
-    if (!_OMG_SURROGATE_RE.test(s) && !_OMG_SURROGATE_RE.test(sub)) {
+    if (_omg_letters(s) === null && _omg_letters(sub) === null) {
         const n = BigInt(s.length);
         if (st < 0n) {
             st = n + st;
@@ -2048,6 +2145,9 @@ const _omg_builtins = {
     stdin_set_raw: omg_stdin_set_raw,
     time_ms: omg_time_ms,
     clock_ms: omg_clock_ms,
+    time_us: omg_time_us,
+    clock_us: omg_clock_us,
+    clock_adjust: omg_clock_adjust,
     time_set: omg_time_set,
     sleep_ms: omg_sleep_ms,
     pty_spawn: omg_pty_spawn,
@@ -2082,6 +2182,10 @@ const _omg_builtins = {
     tcp_local: omg_tcp_local,
     tcp_peer_user: omg_tcp_peer_user,
     tcp_poll: omg_tcp_poll,
+    udp_open: omg_udp_open,
+    udp_send: omg_udp_send,
+    udp_recv: omg_udp_recv,
+    dns_lookup: omg_dns_lookup,
     interrupted: omg_interrupted,
     window_open: omg_window_open,
     window_draw: omg_window_draw,
@@ -2134,6 +2238,19 @@ function omg_time_set(ms) {
 // means nothing.
 function omg_clock_ms() {
     return BigInt(Math.floor(performance.now()));
+}
+
+// time_us() and clock_us(): the same two in microseconds. The time of day
+// moves in steps of a millisecond here.
+function omg_time_us() {
+    return BigInt(Date.now()) * 1000n;
+}
+function omg_clock_us() {
+    return BigInt(Math.floor(performance.now() * 1000));
+}
+
+function omg_clock_adjust(_changes) {
+    omg_panic('RuntimeError', 'clock_adjust is not supported in the JS runtime');
 }
 
 function omg_sleep_ms(n) {
@@ -2295,6 +2412,18 @@ function omg_tcp_peer(_h) {
 function omg_tcp_local(_h) {
     omg_panic('RuntimeError', 'tcp_local is not supported in the JS runtime');
 }
+function omg_udp_open(_host, _port) {
+    omg_panic('RuntimeError', 'udp_open is not supported in the JS runtime');
+}
+function omg_udp_send(_h, _data, _host, _port) {
+    omg_panic('RuntimeError', 'udp_send is not supported in the JS runtime');
+}
+function omg_udp_recv(_h, _ms) {
+    omg_panic('RuntimeError', 'udp_recv is not supported in the JS runtime');
+}
+function omg_dns_lookup(_name) {
+    omg_panic('RuntimeError', 'dns_lookup is not supported in the JS runtime');
+}
 function omg_tcp_poll(_reads, _writes, _timeout) {
     omg_panic('RuntimeError', 'tcp_poll is not supported in the JS runtime');
 }
@@ -2342,7 +2471,6 @@ function omg_type_of(v) {
         case 'bigint': return 2n;
         case 'number': return 3n;
         case 'string': return 4n;
-        case 'function': return 7n;
     }
     if (Array.isArray(v) || v instanceof OmgBytes) return 5n;
     if (v instanceof Map) return 6n;
@@ -2355,6 +2483,7 @@ const _omg_kinds = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Dict', 'P
 function omg_expect(v, kinds, what) {
     const kind = Number(omg_type_of(v));
     if (((kinds >> kind) & 1) === 0) omg_panic('TypeError', what + ', not ' + _omg_kinds[kind]);
+    return v;
 }
 
 // random_bytes(n): n bytes nobody can guess, from the engine's own
@@ -2461,28 +2590,36 @@ function omg_call_builtin(name, args) {
 _omg_builtins.call_builtin = omg_call_builtin;
 const _omg_builtins_spare = new Set(['binary', 'bytes_to_value', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_connect', 'tcp_write', 'umask', 'value_to_bytes']);
 
-// === Closure helper =======================================================
+// === Procs and calls ======================================================
 
-function omg_closure(fn, captured, name) {
-    const wrapped = (...args) => fn(captured, ...args);
-    wrapped.__omg_captured = captured;
-    // Bare source name (no `__mod_N__` mangling) for traceback
-    // rendering when this closure is invoked via CALL_VALUE.
-    wrapped.__omg_name = name || '<closure>';
-    return wrapped;
+// A proc as a value: its function, and the cells of the variables that it
+// uses of the procs around it, or null. A function that uses such cells, or
+// itself, takes the OmgProc as its first argument. `count` is how many
+// arguments it takes besides, `hidden` of them unknown to who calls it (the
+// object of a method). A method that was taken from an object has the object
+// in `self` and what it was before in `method`.
+class OmgProc {
+    constructor(fn, cells, name, count, hidden) {
+        this.fn = fn;
+        this.cells = cells;
+        this.name = name;
+        this.count = count;
+        this.hidden = hidden;
+        this.self = null;
+        this.method = null;
+    }
 }
 
-// String-named function table. Populated by the program preamble
-// after every top-level MAKE_FUNC, so that CALL_VALUE on a string
-// (which is what import-module dispatch produces) can resolve it.
+// Every proc without cells by its full name. The procs of an imported
+// module are texts in the value of the module.
 const omg_func_table = new Map();
-function omg_lookup_fn(name) {
-    const fn = omg_func_table.get(name);
-    if (!fn) omg_panic('UndefinedIdentError', name);
-    return fn;
+
+function omg_arity_error(f, got) {
+    omg_panic('TypeError', "function '" + f.name + "' expects " + (f.count - f.hidden) + ' arguments, got ' + (got - f.hidden));
 }
 
-function omg_unwrap_callable(v) {
+// The OmgProc that a value stands for when it is called.
+function omg_callable(v) {
     let hops = 0;
     while (v instanceof Map) {
         if (hops >= 16) omg_panic('TypeError', '__call__ chain too deep');
@@ -2493,10 +2630,69 @@ function omg_unwrap_callable(v) {
         }
         // A method of the object, or what makes instances of the class.
         const m = omg_method_of(v, '__call__') || v.get('__new__');
-        if (typeof m !== 'function') omg_panic('TypeError', 'cannot call non-function value');
+        if (!(m instanceof OmgProc)) omg_panic('TypeError', 'cannot call non-function value');
         return omg_bind(v, m);
     }
-    return v;
+    if (v instanceof OmgProc) return v;
+    if (typeof v !== 'string') omg_panic('TypeError', 'cannot call non-function value');
+    const p = omg_func_table.get(v);
+    if (!p) omg_panic('UndefinedIdentError', v);
+    return p;
+}
+
+function omg_call(f, ...args) {
+    f = omg_callable(f);
+    if (f.method !== null) args.unshift(f.self);
+    if (f.count !== args.length) omg_arity_error(f, args.length);
+    return f.cells === null ? f.fn(...args) : f.fn(f.method === null ? f : f.method, ...args);
+}
+
+// The same for a given number of arguments, without a list of them.
+function omg_call0(f) {
+    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 0) return omg_call(f);
+    return f.cells === null ? f.fn() : f.fn(f);
+}
+function omg_call1(f, a) {
+    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 1) return omg_call(f, a);
+    return f.cells === null ? f.fn(a) : f.fn(f, a);
+}
+function omg_call2(f, a, b) {
+    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 2) return omg_call(f, a, b);
+    return f.cells === null ? f.fn(a, b) : f.fn(f, a, b);
+}
+function omg_call3(f, a, b, c) {
+    if (!(f instanceof OmgProc) || f.method !== null || f.count !== 3) return omg_call(f, a, b, c);
+    return f.cells === null ? f.fn(a, b, c) : f.fn(f, a, b, c);
+}
+
+// base.name(...): a method gets base as its first argument; a field's value
+// is called like any other.
+function omg_method(base, name, ...args) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_call(m, base, ...args) : omg_call(omg_attr(base, name), ...args);
+}
+function omg_method0(base, name) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_call1(m, base) : omg_call0(omg_attr(base, name));
+}
+function omg_method1(base, name, a) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_call2(m, base, a) : omg_call1(omg_attr(base, name), a);
+}
+function omg_method2(base, name, a, b) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_call3(m, base, a, b) : omg_call2(omg_attr(base, name), a, b);
+}
+function omg_method3(base, name, a, b, c) {
+    const m = omg_find_method(base, name);
+    return m !== null ? omg_call(m, base, a, b, c) : omg_call3(omg_attr(base, name), a, b, c);
+}
+
+// A dict of keys and values, one after the other.
+function omg_dict(items) {
+    const d = new Map();
+    for (let i = 0; i < items.length; i += 2) d.set(items[i], items[i + 1]);
+    return d;
 }
 
 // Default-injected globals. Programs may shadow these.

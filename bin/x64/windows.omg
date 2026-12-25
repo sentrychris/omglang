@@ -29,6 +29,8 @@ alloc ERROR_HANDLE_DISK_FULL := 39
 alloc ERROR_DISK_FULL := 112
 alloc E_NO_HOST := 11001           # WSAHOST_NOT_FOUND
 alloc E_WOULD_BLOCK := 10035       # WSAEWOULDBLOCK
+alloc WSAEAFNOSUPPORT := 10047
+alloc WSAECONNRESET := 10054
 alloc E_ADDR_IN_USE := 10048       # WSAEADDRINUSE
 alloc E_REFUSED := 10061           # WSAECONNREFUSED
 alloc FIONBIO := 2147772030        # 0x8004667E
@@ -192,6 +194,10 @@ proc os_make_code(p, size) {
 # Called first of all.
 proc os_init() {
     os_scratch := os_alloc(4096)
+
+    # Windows starts a program with an x87 that rounds everything to 53
+    # bits. sin, pow and the like count on all 64.
+    __fninit()
 
     # The stack was reserved in one piece when the process started (64
     # MiB, asked for in the header of the executable); the system says
@@ -374,6 +380,8 @@ proc os_err_text(code) {
     if code == 10024 { return "Too many open sockets." }
     if code == 10035 { return "A non-blocking socket operation could not be completed immediately." }
     if code == 10038 { return "An operation was attempted on something that is not a socket." }
+    if code == 10040 { return "A message sent on a datagram socket was larger than the internal message buffer." }
+    if code == 10047 { return "An address incompatible with the requested protocol was used." }
     if code == 10048 { return "Only one usage of each socket address is normally permitted." }
     if code == 10049 { return "The requested address is not valid in its context." }
     if code == 10051 { return "A socket operation was attempted to an unreachable network." }
@@ -1056,13 +1064,6 @@ proc os_exe_path() {
     return s
 }
 
-# Milliseconds since 1970. The system counts 100 ns steps since 1601.
-proc os_time_ms() {
-    alloc cell := os_scratch + 32
-    __wincall1(__import("kernel32.dll!GetSystemTimeAsFileTime"), cell)
-    return __udiv(__peek64(cell) - 116444736000000000, 10000)
-}
-
 # Set it: 0, or minus the error.
 proc os_time_set(ms) {
     alloc cell := os_scratch + 32
@@ -1089,6 +1090,45 @@ proc os_clock_ms() {
 }
 
 alloc os_clock_rate := 0
+
+# Microseconds since 1970. The system counts 100 ns steps since 1601. The
+# precise time came with Windows 8; on an older one it moves in steps of up
+# to 16 ms.
+proc os_time_us() {
+    alloc cell := os_scratch + 32
+    if os_precise_time == 0 {
+        alloc name := os_wide("kernel32.dll" + S_DATA)
+        alloc lib := __wincall1(__import("kernel32.dll!LoadLibraryW"), name)
+        os_tmp_free(name)
+        os_precise_time := __wincall2(__import("kernel32.dll!GetProcAddress"), lib, "GetSystemTimePreciseAsFileTime" + S_DATA)
+        if os_precise_time == 0 {
+            os_precise_time := __import("kernel32.dll!GetSystemTimeAsFileTime")
+        }
+    }
+    __wincall1(os_precise_time, cell)
+    return __udiv(__peek64(cell) - 116444736000000000, 10)
+}
+
+alloc os_precise_time := 0
+
+proc os_time_ms() {
+    return __udiv(os_time_us(), 1000)
+}
+
+proc os_clock_us() {
+    os_clock_ms()                                # leaves its count in the cell
+    alloc n := __peek64(os_scratch + 32)
+    return n // os_clock_rate * 1000000 + n % os_clock_rate * 1000000 // os_clock_rate
+}
+
+# What steers the clock is Windows' own business.
+proc os_clock_adjust(p) {
+    return 0 - ERROR_NOT_SUPPORTED
+}
+
+proc os_raw_us() {
+    return os_clock_us()
+}
 
 proc os_sleep_ms(ms) {
     loop ms > 0 {
@@ -2224,6 +2264,184 @@ proc os_tcp_name(s, own) {
     return text
 }
 
+# --- UDP ----------------------------------------------------------------------
+
+# The address of a group of machines (multicast): 224.0.0.0 to
+# 239.255.255.255, and what begins with ff.
+proc os_is_group(sa) {
+    if __peek16(sa) == 2 {
+        return (__peek8(sa + 4) & 240) == 224
+    }
+    return __peek8(sa + 8) == 255
+}
+
+proc os_set_option(s, level, name, p, n) {
+    return os_u32(__wincall5(__import("ws2_32.dll!setsockopt"), s, level, name, p, n))
+}
+
+# Bind the socket to every address of this machine and enter the group at
+# sa: see linux.omg. 0, or minus the error code.
+proc os_join_group(s, sa) {
+    alloc cell := os_tmp(32)
+    alloc six := __peek16(sa) == 23
+    __poke64(cell, 1)
+    os_set_option(s, 65535, 4, cell, 4)                       # SO_REUSEADDR
+    __poke64(cell + 24, 255)
+    alloc size := 8
+    if six {
+        os_set_option(s, 41, 27, cell, 4)                     # IPV6_V6ONLY
+        if (__peek8(sa + 9) & 15) <= 2 {
+            os_set_option(s, 41, 10, cell + 24, 4)            # IPV6_MULTICAST_HOPS
+            os_set_option(s, 41, 4, cell + 24, 4)             # IPV6_UNICAST_HOPS
+        }
+        size := 20
+        __memcpy(cell, sa + 8, 20)
+        __memset(sa + 8, 0, 20)
+        if __peek32(cell + 16) != 0 {
+            os_set_option(s, 41, 9, cell + 16, 4)             # IPV6_MULTICAST_IF
+        }
+    } else {
+        if (__peek32(sa + 4) & 16777215) == 224 {
+            os_set_option(s, 0, 10, cell + 24, 4)             # IP_MULTICAST_TTL
+            os_set_option(s, 0, 4, cell + 24, 4)              # IP_TTL
+        }
+        __poke32(cell, __peek32(sa + 4))
+        __poke32(cell + 4, 0)
+        __poke32(sa + 4, 0)
+    }
+    alloc e := 0
+    if os_u32(__wincall3(__import("ws2_32.dll!bind"), s, sa, six ? 28 : 16)) != 0 {
+        e := os_sock_error()
+    } elif os_set_option(s, six ? 41 : 0, 12, cell, size) != 0 {      # IP_ADD_MEMBERSHIP
+        e := os_sock_error()
+    }
+    os_tmp_free(cell)
+    return e
+}
+
+# A socket for single packets, at a port of this machine.
+proc os_udp_open(host, port) {
+    alloc res := os_resolve(host, port, 1)
+    if res == 0 {
+        return 0 - E_NO_HOST
+    }
+    alloc ai := os_resolved(res, 1)
+    if ai == 0 {
+        ai := res
+    }
+    alloc s := __wincall3(__import("ws2_32.dll!socket"), __peek32(ai + 4), 2, 17)
+    alloc e := 0
+    if s == -1 {
+        e := os_sock_error()
+    } else {
+        os_inherit(s, 0)
+        alloc cell := os_tmp(8)
+        __poke64(cell, 0)
+        if __peek32(ai + 4) == 23 {
+            __wincall5(__import("ws2_32.dll!setsockopt"), s, 41, 27, cell, 4)      # IPV6_V6ONLY
+        }
+        __poke64(cell, 1)
+        __wincall5(__import("ws2_32.dll!setsockopt"), s, 65535, 32, cell, 4)       # SO_BROADCAST
+        os_tmp_free(cell)
+        if os_is_group(__peek64(ai + 32)) {
+            e := os_join_group(s, __peek64(ai + 32))
+        } elif os_u32(__wincall3(__import("ws2_32.dll!bind"), s, __peek64(ai + 32), __peek64(ai + 16))) != 0 {
+            e := os_sock_error()
+        }
+        if e != 0 {
+            __wincall1(__import("ws2_32.dll!closesocket"), s)
+        }
+    }
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    return e != 0 ? e : s
+}
+
+# Send the n bytes at p as one packet: 0, or minus the error code.
+proc os_udp_send(s, host, port, p, n) {
+    alloc res := os_resolve(host, port, 0)
+    if res == 0 {
+        return 0 - E_NO_HOST
+    }
+    alloc sa := os_tmp(40)
+    __memset(sa, 0, 40)
+    __poke32(sa + 32, 28)
+    __wincall3(__import("ws2_32.dll!getsockname"), s, sa, sa + 32)
+    alloc family := __peek16(sa)
+    alloc to := 0
+    alloc ai := os_resolved(res, family == 2)
+    if ai != 0 {
+        to := __peek64(ai + 32)
+    } elif family == 23 {
+        # An IPv4 address, as a socket for IPv6 writes it: ::ffff:a.b.c.d
+        ai := __peek64(res + 32)
+        __memset(sa, 0, 28)
+        __poke16(sa, 23)
+        __poke16(sa + 2, __peek16(ai + 2))
+        __poke16(sa + 18, 65535)
+        __poke32(sa + 20, __peek32(ai + 4))
+        to := sa
+    }
+    alloc r := 0 - WSAEAFNOSUPPORT
+    if to != 0 {
+        r := 0
+        if os_u32(__wincall6(__import("ws2_32.dll!sendto"), s, p, n, 0, to, family == 2 ? 16 : 28)) == 4294967295 {
+            r := os_sock_error()
+        }
+    }
+    os_tmp_free(sa)
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    return r
+}
+
+# Take a packet of up to n bytes to p, and where it came from to `from`:
+# a socket address in 28 bytes. The size of the packet, or minus the error
+# code; the one of os_would_block when there is none.
+proc os_udp_recv(s, p, n, from) {
+    alloc one := os_tmp(16)
+    alloc r := 0 - WSAECONNRESET
+    # That one means that nobody wanted what this socket sent before.
+    loop r == 0 - WSAECONNRESET {
+        __poke64(one, s)
+        __poke64(one + 8, POLLRDNORM)
+        r := os_u32(__wincall3(__import("ws2_32.dll!WSAPoll"), one, 1, 0))
+        if r == 0 {
+            r := 0 - E_WOULD_BLOCK
+            break
+        }
+        __poke32(from + 28, 28)
+        r := os_u32(__wincall6(__import("ws2_32.dll!recvfrom"), s, p, n, 0, from, from + 28))
+        if r == 4294967295 {
+            r := os_sock_error()
+        }
+    }
+    os_tmp_free(one)
+    return r
+}
+
+# The addresses of a host as strings, in a list that the caller owns. 0
+# when there are none.
+proc os_host_addresses(host) {
+    alloc res := os_resolve(host, 0, 0)
+    if res == 0 {
+        return 0
+    }
+    alloc l := rt_list_new()
+    alloc v4 := 1
+    loop v4 >= 0 {
+        alloc ai := os_resolved(res, v4)
+        alloc from := __peek64(l + L_LEN)
+        loop ai != 0 and __peek64(l + L_LEN) < from + 8 {
+            if __peek32(ai + 4) == 2 or __peek32(ai + 4) == 23 {
+                rt_address_push(l, __peek64(ai + 32))
+            }
+            ai := os_resolved(__peek64(ai + 40), v4)
+        }
+        v4 := v4 - 1
+    }
+    __wincall1(__import("ws2_32.dll!freeaddrinfo"), res)
+    return l
+}
+
 # --- waiting for several sockets ----------------------------------------------
 #
 # An array of WSAPOLLFD: [0] socket (64 bits) [8] what to wait for
@@ -2320,6 +2538,7 @@ proc os_poll_wait(arr, n, timeout) {
         seen := __peek64(os_ctrl)
     }
     alloc nap := 1
+    os_poll_stopped := 0
     loop true {
         alloc step := left
         if os_ctrl != 0 and (step < 0 or step > 100) {
@@ -2353,6 +2572,7 @@ proc os_poll_wait(arr, n, timeout) {
             return r + others
         }
         if os_ctrl != 0 and __peek64(os_ctrl) != seen {
+            os_poll_stopped := 1
             return 0
         }
         if left >= 0 {
@@ -2364,6 +2584,13 @@ proc os_poll_wait(arr, n, timeout) {
     }
     return 0
 }
+
+# Did a request to stop, which the program counts, end this wait?
+proc os_poll_signalled(arr, n) {
+    return os_poll_stopped
+}
+
+alloc os_poll_stopped := 0
 
 # What happened to entry i: 1 when it can be read, 2 when it can be
 # written. Trouble counts as whichever was asked about.

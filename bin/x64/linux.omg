@@ -29,6 +29,7 @@ alloc SYS_SOCKET := 41
 alloc SYS_CONNECT := 42
 alloc SYS_SOCKETPAIR := 53
 alloc SYS_SENDTO := 44
+alloc SYS_RECVFROM := 45
 alloc SYS_BIND := 49
 alloc SYS_LISTEN := 50
 alloc SYS_GETSOCKNAME := 51
@@ -38,6 +39,7 @@ alloc SYS_GETSOCKOPT := 55
 alloc SYS_FORK := 57
 alloc SYS_EXECVE := 59
 alloc SYS_WAIT4 := 61
+alloc SYS_WAITID := 247
 alloc SYS_KILL := 62
 alloc SYS_FCNTL := 72
 alloc SYS_GETCWD := 79
@@ -65,6 +67,7 @@ alloc SYS_STATFS := 137
 alloc SYS_FSTATFS := 138
 alloc SYS_SETRLIMIT := 160
 alloc SYS_GETDENTS64 := 217
+alloc SYS_ADJTIMEX := 159
 alloc SYS_CLOCK_SETTIME := 227
 alloc SYS_CLOCK_GETTIME := 228
 alloc SYS_EXIT_GROUP := 231
@@ -99,6 +102,7 @@ alloc ENOSPC := 28
 alloc EPIPE := 32
 alloc ENOSYS := 38
 alloc ELOOP := 40
+alloc EAFNOSUPPORT := 97
 alloc EADDRINUSE := 98
 alloc ETIMEDOUT := 110
 alloc ECONNREFUSED := 111
@@ -332,6 +336,7 @@ proc os_err_text(code) {
     if code == 36 { return "File name too long" }
     if code == 39 { return "Directory not empty" }
     if code == 40 { return "Too many levels of symbolic links" }
+    if code == 90 { return "Message too long" }
     if code == 95 { return "Operation not supported" }
     if code == 97 { return "Address family not supported by protocol" }
     if code == 98 { return "Address already in use" }
@@ -757,11 +762,37 @@ proc os_clock_ms() {
 }
 
 proc os_clock(which) {
+    return os_clock_ns(which) // 1000000
+}
+
+# Both in microseconds.
+proc os_time_us() {
+    return os_clock_ns(0) // 1000
+}
+
+proc os_clock_us() {
+    return os_clock_ns(1) // 1000
+}
+
+# Nanoseconds of a clock of the system. 63 bits are enough up to 2262.
+proc os_clock_ns(which) {
     alloc ts := rt_alloc(16)
     os_sys2(SYS_CLOCK_GETTIME, which, ts)
-    alloc ms := __peek64(ts) * 1000 + __peek64(ts + 8) // 1000000
+    alloc ns := __peek64(ts) * 1000000000 + __peek64(ts + 8)
     rt_free(ts, 16)
-    return ms
+    return ns
+}
+
+# How the system steers its clock: the struct timex at p (see
+# bi_clock_adjust) goes there and comes back. The state of the clock, or
+# minus the error.
+proc os_clock_adjust(p) {
+    return __syscall(SYS_ADJTIMEX, p, 0, 0, 0, 0, 0)
+}
+
+# Microseconds on the clock that is not steered either.
+proc os_raw_us() {
+    return os_clock_ns(4) // 1000                           # CLOCK_MONOTONIC_RAW
 }
 
 proc os_sleep_ms(ms) {
@@ -1146,6 +1177,38 @@ proc os_peer_user(s, out) {
 alloc GROUP_JOIN := 16
 alloc os_start_front := 0
 
+# Wait until the child p has become its program, which closes the pipe rd,
+# and returns false; or until it has written there why it cannot, 8 bytes
+# to `mem`, and returns true. Ctrl-Z halts a child that has the terminal
+# but is not the program yet: then nothing would ever come. It has to go
+# on, and the signal is for the program.
+proc os_start_wait(rd, mem, p) {
+    alloc info := rt_alloc(128)
+    alloc halted := 0
+    loop true {
+        __poke32(mem, rd)
+        __poke32(mem + 4, 1)                   # POLLIN
+        alloc r := os_sys3(SYS_POLL, mem, 1, 10)
+        if r != 0 and r != 0 - EINTR {
+            break
+        }
+        __memset(info, 0, 128)
+        # P_PID, and WNOHANG | WSTOPPED | WNOWAIT
+        if __syscall(SYS_WAITID, 1, p, info, 1 | 2 | 0x1000000, 0, 0) == 0 and __peek32(info + 16) == p {
+            halted := __peek32(info + 24)
+            os_sys2(SYS_KILL, p, 18)           # SIGCONT
+        }
+    }
+    alloc failed := os_read(rd, mem, 8) == 8
+    if halted != 0 and not failed {
+        # That it went on is nobody else's business: WNOHANG | WCONTINUED
+        __syscall(SYS_WAITID, 1, p, info, 1 | 8, 0, 0)
+        os_sys2(SYS_KILL, p, halted)
+    }
+    rt_free(info, 128)
+    return failed
+}
+
 proc os_process_start(list, argv, io, dir, env, group, fds, user) {
     alloc mem := rt_alloc(16)
     alloc r := 0
@@ -1280,7 +1343,7 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
             os_sys1(SYS_EXIT_GROUP, 127)
         }
         if wr >= 0 { os_close(wr) }
-        if r > 0 and os_read(rd, mem, 8) == 8 {
+        if r > 0 and os_start_wait(rd, mem, r) {
             if os_start_front {
                 os_terminal_group(0)           # nobody has it now
             }
@@ -1946,7 +2009,7 @@ proc os_pty_resize(fd, rows, cols) {
 
 alloc ADDR_SIZE := 32
 alloc ADDR_LEN := 28                             # where the length is: 16 or 28
-alloc ADDRS_MAX := 8
+alloc ADDRS_MAX := 16                            # and at most 8 of each family
 alloc os_addrs := 0
 alloc os_addrs_n := 0
 
@@ -1954,7 +2017,13 @@ alloc os_addrs_n := 0
 # IPv6 (family 10) and then 4 with the number of the network card that a
 # local one belongs to.
 proc os_addr_add(family, p, port) {
-    if os_addrs_n == ADDRS_MAX {
+    alloc same := 0
+    alloc i := 0
+    loop i < os_addrs_n {
+        same := same + (__peek16(os_addrs + i * ADDR_SIZE) == family)
+        i := i + 1
+    }
+    if same == ADDRS_MAX // 2 {
         return 0
     }
     alloc a := os_addrs + os_addrs_n * ADDR_SIZE
@@ -2770,6 +2839,166 @@ proc os_tcp_name(s, own) {
     return text
 }
 
+# --- UDP ----------------------------------------------------------------------
+
+# The address of a group of machines (multicast): 224.0.0.0 to
+# 239.255.255.255, and what begins with ff.
+proc os_is_group(sa) {
+    if __peek16(sa) == 2 {
+        return (__peek8(sa + 4) & 240) == 224
+    }
+    return __peek8(sa + 8) == 255
+}
+
+# Bind the socket to every address of this machine and enter the group at
+# sa, at the network card that it names (ff02::fb%2) or the usual one. Other
+# programs can be at the same port. With a group that ends at the next
+# router, all packets go out with the largest number of steps, which tells
+# who gets them that they came from no further away; to other groups they go
+# with one step, as the system has it. Whatever the system refuses but the
+# last two is no error. 0, or a negative errno.
+proc os_join_group(s, sa) {
+    alloc cell := rt_alloc(32)
+    alloc six := __peek16(sa) == 10
+    __poke32(cell, 1)
+    __syscall(SYS_SETSOCKOPT, s, 1, 2, cell, 4, 0)                # SO_REUSEADDR
+    __syscall(SYS_SETSOCKOPT, s, 1, 15, cell, 4, 0)               # SO_REUSEPORT
+    if six {
+        __syscall(SYS_SETSOCKOPT, s, 41, 26, cell, 4, 0)          # IPV6_V6ONLY
+    }
+    # Only the groups of this socket, not those of the whole machine.
+    __poke32(cell, 0)
+    __syscall(SYS_SETSOCKOPT, s, six ? 41 : 0, six ? 29 : 49, cell, 4, 0)     # IP_MULTICAST_ALL
+    __poke32(cell, 255)
+    alloc size := 8
+    if six {
+        if (__peek8(sa + 9) & 15) <= 2 {
+            __syscall(SYS_SETSOCKOPT, s, 41, 18, cell, 4, 0)      # IPV6_MULTICAST_HOPS
+            __syscall(SYS_SETSOCKOPT, s, 41, 16, cell, 4, 0)      # IPV6_UNICAST_HOPS
+        }
+        # struct ipv6_mreq: the group, the number of the network card
+        size := 20
+        __memcpy(cell, sa + 8, 20)
+        __memset(sa + 8, 0, 20)
+        if __peek32(cell + 16) != 0 {
+            __syscall(SYS_SETSOCKOPT, s, 41, 17, cell + 16, 4, 0)     # IPV6_MULTICAST_IF
+        }
+    } else {
+        if (__peek32(sa + 4) & 16777215) == 224 {
+            __syscall(SYS_SETSOCKOPT, s, 0, 33, cell, 4, 0)       # IP_MULTICAST_TTL
+            __syscall(SYS_SETSOCKOPT, s, 0, 2, cell, 4, 0)        # IP_TTL
+        }
+        # struct ip_mreq: the group, the address of the network card
+        __poke32(cell, __peek32(sa + 4))
+        __poke32(cell + 4, 0)
+        __poke32(sa + 4, 0)
+    }
+    alloc r := os_sys3(SYS_BIND, s, sa, six ? 28 : 16)
+    if r >= 0 {
+        r := __syscall(SYS_SETSOCKOPT, s, six ? 41 : 0, six ? 20 : 35, cell, size, 0)     # IP_ADD_MEMBERSHIP
+    }
+    rt_free(cell, 32)
+    return r
+}
+
+# A socket for single packets, at a port of this machine.
+proc os_udp_open(host, port) {
+    os_find_host(__peek64(host + S_BYTES) == 0 ? "0.0.0.0" : host, port)
+    if os_addrs_n == 0 {
+        return 0 - E_NO_HOST
+    }
+    alloc s := os_sys3(SYS_SOCKET, __peek16(os_addrs), 2 | O_CLOEXEC, 0)      # SOCK_DGRAM
+    if s >= 0 {
+        alloc cell := rt_alloc(16)
+        if __peek16(os_addrs) == 10 {
+            __poke32(cell, 0)
+            __syscall(SYS_SETSOCKOPT, s, 41, 26, cell, 4, 0)      # IPV6_V6ONLY
+        }
+        __poke32(cell, 1)
+        __syscall(SYS_SETSOCKOPT, s, 1, 6, cell, 4, 0)            # SO_BROADCAST
+        rt_free(cell, 16)
+        alloc r := 0
+        if os_is_group(os_addrs) {
+            r := os_join_group(s, os_addrs)
+        } else {
+            r := os_sys3(SYS_BIND, s, os_addrs, __peek32(os_addrs + ADDR_LEN))
+        }
+        if r < 0 {
+            os_close(s)
+            s := r
+        }
+    }
+    return s
+}
+
+# Send the n bytes at p as one packet: 0, or a negative errno.
+proc os_udp_send(s, host, port, p, n) {
+    os_find_host(host, port)
+    if os_addrs_n == 0 {
+        return 0 - E_NO_HOST
+    }
+    alloc sa := rt_alloc(32)
+    __poke32(sa + 28, 28)
+    os_sys3(SYS_GETSOCKNAME, s, sa, sa + 28)
+    alloc family := __peek16(sa)
+    alloc to := 0
+    alloc i := 0
+    loop i < os_addrs_n and to == 0 {
+        if __peek16(os_addrs + i * ADDR_SIZE) == family {
+            to := os_addrs + i * ADDR_SIZE
+        }
+        i := i + 1
+    }
+    if to == 0 and family == 10 {
+        # An IPv4 address, as a socket for IPv6 writes it: ::ffff:a.b.c.d
+        __memset(sa, 0, 28)
+        __poke16(sa, 10)
+        __poke16(sa + 2, __peek16(os_addrs + 2))
+        __poke16(sa + 18, 65535)
+        __poke32(sa + 20, __peek32(os_addrs + 4))
+        to := sa
+    }
+    alloc r := 0 - EAFNOSUPPORT
+    if to != 0 {
+        r := 0 - EINTR
+        loop r == 0 - EINTR {
+            r := __syscall(SYS_SENDTO, s, p, n, 16384, to, family == 2 ? 16 : 28)      # MSG_NOSIGNAL
+        }
+    }
+    rt_free(sa, 32)
+    return r < 0 ? r : 0
+}
+
+# Take a packet of up to n bytes to p, and where it came from to `from`:
+# a socket address in 28 bytes. The size of the packet, or a negative
+# errno; the one of os_would_block when there is none.
+proc os_udp_recv(s, p, n, from) {
+    alloc r := 0 - EINTR
+    loop r == 0 - EINTR {
+        __poke32(from + 28, 28)
+        r := __syscall(SYS_RECVFROM, s, p, n, 64, from, from + 28)      # MSG_DONTWAIT
+    }
+    return r
+}
+
+# The addresses of a host as strings, in a list that the caller owns. 0
+# when there are none.
+proc os_host_addresses(host) {
+    if os_find_host(host, 0) {
+        os_dns_lookup(host, 10, 0)
+    }
+    if os_addrs_n == 0 {
+        return 0
+    }
+    alloc l := rt_list_new()
+    alloc i := 0
+    loop i < os_addrs_n {
+        rt_address_push(l, os_addrs + i * ADDR_SIZE)
+        i := i + 1
+    }
+    return l
+}
+
 # --- waiting for several sockets ----------------------------------------------
 #
 # An array of the system's pollfd: [0] descriptor (32 bits) [4] what
@@ -2818,6 +3047,11 @@ proc os_poll_wait(arr, n, timeout) {
         return 0
     }
     return r
+}
+
+# Did a signal that the program counts end this wait?
+proc os_poll_signalled(arr, n) {
+    return os_sigfd > 0 and __peek16(arr + n * 8 + 6) != 0
 }
 
 # What happened to entry i: 1 when it can be read, 2 when it can be
