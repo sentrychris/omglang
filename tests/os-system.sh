@@ -1,0 +1,228 @@
+#!/bin/bash
+# All of OMG OS on one disk (tools/os/build_system.omg), started in QEMU.
+#
+# tests/os-boot.sh is about the kernel, with small programs made for it. Here
+# the machine starts as it does for a person: /bin/init, the login service,
+# the window server. Ada, the first user, chooses a name and a password and
+# gets the shell of the desktop. Then she opens the launcher, starts a
+# program, writes a line in the text editor and saves it. A script inside
+# the machine (tests/os-system/inside.sh) waits for each of these, runs the
+# test of the file commands and the compiler there, lets two programs play at
+# once, and switches the machine off. What is on the disk afterwards is
+# compared, and what its sound card has played.
+#
+# Without qemu-system-x86_64 only the disk is built, unless
+# OMG_OS_REQUIRE_QEMU=1, when that is a failure.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+OSS_W="$TMPDIR_TEST/os-system"
+OSS_QEMU="${QEMU:-qemu-system-x86_64}"
+OSS_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-90}"
+mkdir -p "$OSS_W"
+
+section "OMG OS: a disk with all of the system"
+
+oss_image() {
+    "$OMG_NATIVE" tools/os/image.omg "$@"
+}
+
+cat > "$OSS_W/small.toml" <<'EOF'
+[programs]
+"bin/one" = "tools/unix/echo.omg"
+"tools/" = "tools/init/"
+[files]
+"etc/readme" = "tools/init/README.md"
+EOF
+oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSS_W/small.toml" --size 24 \
+    --add tests/unix/files.sh=extra "$OSS_W/small" 2>&1)
+assert_eq "a disk is built from a list" "0" "$?"
+assert_eq "it is as large as it should be" "$((24 * 1048576))" "$(wc -c < "$OSS_W/small.img" | tr -d ' ')"
+assert_contains "nothing is wrong with it" "0 problems" "$(oss_image check "$OSS_W/small.img" 2>&1)"
+for path in bin/one tools/init tools/service etc/readme extra; do
+    oss_image get "$OSS_W/small.img" "$path" "$OSS_W/got" > /dev/null 2>&1 || echo "$path is missing"
+done > "$OSS_W/missing"
+assert_eq "everything from the list is on it" "" "$(cat "$OSS_W/missing")"
+
+echo 'emit (' > "$OSS_W/bad.omg"
+printf '[programs]\n"bin/bad" = "%s"\n[files]\n' "nosuch.omg" > "$OSS_W/bad.toml"
+"$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$OSS_W/bad.toml" "$OSS_W/bad" > "$OSS_W/bad.out" 2>&1
+assert_eq "a program that is not there is an error" "1 no" "$? $([ -e "$OSS_W/bad.img" ] && echo yes || echo no)"
+
+if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ] || ! command -v "$OSS_QEMU" > /dev/null 2>&1; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "qemu-system-x86_64 is installed" "OMG_OS_REQUIRE_QEMU is set and $OSS_QEMU was not found"
+    else
+        echo "  (the machine is not started: that needs qemu-system-x86_64 on Linux)"
+    fi
+    exit 0
+fi
+
+section "OMG OS: the whole system in QEMU"
+trap '' PIPE
+
+"$OMG_NATIVE" --build tests/sound/pattern.omg "$OSS_W/pattern" > /dev/null
+"$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
+"$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
+oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" \
+    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
+    "$OSS_W/os" 2>&1)
+assert_eq "the disk is built" "0" "$?"
+[ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; exit 0; }
+
+mkfifo "$OSS_W/monitor"
+
+# oss_start <name> [options of QEMU...]: the machine with that disk
+oss_start() {
+    OSS_LOG="$OSS_W/$1.log"
+    shift
+    : > "$OSS_LOG"
+    "$OSS_QEMU" -m 256M -display none -vga std -drive "format=raw,file=$OSS_W/os.img" "$@" \
+        -serial "file:$OSS_LOG" -monitor stdio < "$OSS_W/monitor" > "$OSS_W/qemu.out" 2>&1 &
+    OSS_PID=$!
+    exec 9> "$OSS_W/monitor"
+}
+
+oss_quit() {
+    kill -0 "$OSS_PID" 2> /dev/null && echo quit 2> /dev/null >&9
+    exec 9>&-
+    wait "$OSS_PID" 2> /dev/null
+}
+
+# oss_until <word>: wait until the script inside says it
+oss_until() {
+    local i
+    for ((i = 0; i < OSS_TIMEOUT * 10; i++)); do
+        grep -q "test: $1" "$OSS_LOG" && return 0
+        kill -0 "$OSS_PID" 2> /dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+
+# oss_keys <key...>: press keys, by QEMU's names for them
+oss_keys() {
+    local key
+    for key in "$@"; do
+        echo "sendkey $key 20" 2> /dev/null >&9
+        sleep 0.05
+    done
+}
+
+# oss_check <word> <what>: did it get that far? If not, the rest is pointless
+oss_check() {
+    if oss_until "$1"; then
+        pass "$2"
+    else
+        fail "$2" "$(tail -n 15 "$OSS_LOG" | tr -d '\r')"
+        echo "screendump $OSS_W/screen.ppm" 2> /dev/null >&9
+        sleep 1
+        oss_quit
+        exit 0
+    fi
+}
+
+# A USB stick, as they are sold: one partition with FAT.
+oss_stick=()
+if command -v mkfs.fat > /dev/null && command -v mcopy > /dev/null && command -v sfdisk > /dev/null; then
+    truncate -s 40M "$OSS_W/stick.img"
+    echo '2048,,c' | sfdisk -q "$OSS_W/stick.img" > /dev/null
+    mkfs.fat -F 32 -s 1 -n "ADAS STICK" --offset 2048 "$OSS_W/stick.img" 39936 > /dev/null 2>&1
+    oss_stick=(-device "qemu-xhci,id=usb" -drive "if=none,id=stick,format=raw,file=$OSS_W/stick.img" -device "usb-storage,drive=stick,bus=usb.0")
+elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+    fail "dosfstools, mtools and fdisk are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is missing"
+fi
+
+# QEMU writes what the machine plays into a file.
+oss_start bios "${oss_stick[@]}" -device intel-hda -device hda-output,audiodev=snd0 \
+    -audiodev "wav,id=snd0,path=$OSS_W/heard.wav,out.frequency=48000"
+oss_check login "a new system asks who uses it"
+oss_keys a d a tab tab e n g i n e tab e n g i n e ret
+oss_check desktop "the first user gets a desktop"
+oss_keys meta_l
+oss_check launcher "a key opens the launcher"
+oss_keys s e t t ret
+oss_check settings "a few letters and Enter start a program"
+oss_check editor "the editor opens a file"
+oss_keys w r i t t e n spc shift-h e r e ret ctrl-s
+oss_check saved "what is typed there is saved"
+oss_check terminal "a terminal opens"
+oss_keys a d m i n ret
+oss_check password "admin asks for the password"
+oss_keys e n g i n e ret
+oss_check root "and starts a shell as root"
+oss_keys slash c h e c k slash s l e e p minus l o n g spc 9 9 9 ret
+oss_check sleeping "a program runs there"
+oss_keys ctrl-c i d spc shift-dot spc slash c h e c k slash r o o t ret e x i t ret
+oss_check "ada again" "Ctrl+C stops it, and not the shell"
+oss_check done "the script inside gets to its end"
+
+for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
+    kill -0 "$OSS_PID" 2> /dev/null || break
+    sleep 0.1
+done
+if kill -0 "$OSS_PID" 2> /dev/null; then
+    fail "poweroff switches the machine off" "it is still on"
+else
+    pass "poweroff switches the machine off"
+fi
+oss_quit
+
+# oss_file <path>: what is in a file on the disk
+oss_file() {
+    rm -f "$OSS_W/got"
+    oss_image get "$OSS_W/os.img" "$1" "$OSS_W/got" > /dev/null 2>&1
+    cat "$OSS_W/got" 2> /dev/null
+}
+
+assert_contains "nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"
+assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_file home/ada/note.txt)"
+assert_eq "the commands about files do what GNU's do on Linux" "" \
+    "$(oss_file check/files.out | diff tests/unix/files.expected - | head -n 20)"
+assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
+assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
+assert_eq "each program runs as who it should" \
+    "ada:edit ada:omg-desktop ada:omg-shell ada:settings root:init root:omg-login sound:soundd" \
+    "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "what somebody may not do" "$(cat tests/os-system/ada.expected)" "$(oss_file check/ada.out)"
+assert_eq "who the shell in the terminal was" "uid=0(root) gid=0(root) groups=0(root)" "$(oss_file check/root)"
+if [ ${#oss_stick[@]} -gt 0 ]; then
+    assert_eq "a USB stick is of who is logged in" "root ada" "$(oss_file check/stick | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//')"
+    assert_eq "what she copies and moves there and back is whole" "-rw------- copied moved copy back secret x ada.txt copied" \
+        "$(oss_file check/stick.out | sed 's/^\(-rw[^ ]*\) .*/\1/' | tr '\n' ' ' | sed 's/ $//')"
+    assert_eq "and she can write on it" "from Ada" "$(mcopy -n -i "$OSS_W/stick.img@@1M" ::/ada.txt - 2>&1)"
+fi
+assert_contains "the password is not in the file" "ada:\$6\$rounds=" "$(oss_file etc/shadow)"
+assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pattern 2 100 % pattern" \
+    "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"
+# The first two seconds are the kernel's own chime, and silence after it.
+{ head -c 44 "$OSS_W/heard.wav"; tail -c "+$((45 + 2 * 192000))" "$OSS_W/heard.wav"; } > "$OSS_W/played.wav"
+assert_eq "both are heard" "low yes, high yes" "$("$OSS_W/pattern" most "$OSS_W/played.wav" 48000 24000)"
+assert_contains "the kernel's messages are in a file" "RESULT PASS" "$(oss_file var/log/kernel.log)"
+assert_eq "no program of the desktop has failed" "" "$(oss_file var/log/desktop.log | grep -i 'traceback\|error\|started again')"
+
+section "OMG OS: the same disk again, from UEFI"
+
+OSS_OVMF="${OMG_OS_OVMF:-}"
+for file in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/edk2/ovmf/OVMF.fd /usr/share/edk2/x64/OVMF.fd; do
+    [ -z "$OSS_OVMF" ] && [ -f "$file" ] && OSS_OVMF="$file"
+done
+if [ -z "$OSS_OVMF" ]; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "OVMF is installed" "OMG_OS_REQUIRE_QEMU is set and there is no OVMF.fd"
+    else
+        echo "  (skipped: OVMF is not installed)"
+    fi
+    exit 0
+fi
+oss_start uefi -bios "$OSS_OVMF"
+oss_check "note: written Here" "what was saved is there after a restart"
+oss_check login "now it asks for a password"
+oss_keys e n g i n e ret
+oss_check desktop "the desktop comes up there too"
+oss_quit

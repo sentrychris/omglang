@@ -28,8 +28,12 @@ import "omgfs.omg" as fs
 # === Disk & Boot Layout Constants ==========================================
 
 alloc SECTOR_SIZE := 512
-alloc TOTAL_SECTORS := 40_960
-alloc DISK_BYTES := TOTAL_SECTORS * SECTOR_SIZE      # 20,971,520 (20 MiB)
+
+# How large the disk is: 20 MiB, or what --size says.
+alloc MIB := 1_048_576
+alloc MIN_DISK := 8                                  # MiB
+alloc MAX_DISK := 4096
+alloc disk_bytes := 20 * MIB
 
 # Stage 1 has the address of stage 2 at this byte of its sector, so an installer
 # can put the rest of them where it likes, and stage 2 looks for the kernel
@@ -46,10 +50,9 @@ alloc KERNEL_LOAD_ADDR := 0x0010_0000
 alloc KERNEL_MAX_MEM := 0x0030_0000                  # 3 MiB (stays below PMM_BITMAP_ADDR 0x400000)
 
 alloc FS_LBA_START := 2048
-alloc FS_SECTORS := 30_720                           # 15 MiB
 
-alloc ESP_LBA_START := FS_LBA_START + FS_SECTORS     # 32,768: what UEFI starts from
-alloc ESP_SECTORS := TOTAL_SECTORS - ESP_LBA_START   # 8,192 (4 MiB)
+# The files are in all that is left before this one, at the end of the disk.
+alloc ESP_SECTORS := 8_192                           # 4 MiB: what UEFI starts from
 
 alloc BOOT_INFO_ADDR := 0x6000
 alloc BOOT_MAGIC_LO := 0x474D_4F21                   # "!OMG"
@@ -59,6 +62,15 @@ alloc DEFAULT_KERNEL_PARTS := ["hal", "klog", "timing", "cpu", "pmm", "mem_sched
 
 # Programs that go on the disk, compiled from tools/os/.
 alloc PROGRAMS := [["about", "programs/about.omg"], ["fetch", "programs/fetch.omg"]]
+
+proc esp_lba() {
+    return disk_bytes // SECTOR_SIZE - ESP_SECTORS
+}
+
+# The sectors of the filesystem: from FS_LBA_START to the partition for UEFI.
+proc fs_sectors() {
+    return esp_lba() - FS_LBA_START
+}
 
 # === Byte & Path Helpers ===================================================
 
@@ -381,11 +393,11 @@ proc build_stage1() {
     sector[452] := 0x08                     # CHS end sector 8
     sector[453] := 0x20                     # CHS end cyl 32
     put_le32(sector, 454, FS_LBA_START)     # starting LBA = 2048
-    put_le32(sector, 458, FS_SECTORS)       # sector count = 30720
+    put_le32(sector, 458, fs_sectors())     # sector count
 
     # Entry #2: the EFI system partition. Its CHS fields say "see the LBA".
     put_bytes(sector, 462, [0x00, 0xFE, 0xFF, 0xFF, 0xEF, 0xFE, 0xFF, 0xFF])
-    put_le32(sector, 470, ESP_LBA_START)
+    put_le32(sector, 470, esp_lba())
     put_le32(sector, 474, ESP_SECTORS)
 
     # Standard MBR boot signature.
@@ -676,7 +688,7 @@ proc build_stage2(kernel_file_size, kernel_bss_size) {
     em_bytes(a, [0x66, 0xC7, 0x06, 0x38, 0x60])
     em_u32(a, FS_LBA_START)
     em_bytes(a, [0x66, 0xC7, 0x06, 0x40, 0x60])
-    em_u32(a, FS_SECTORS)
+    em_u32(a, fs_sectors())
     # +0x48..+0x4A: RGB field positions (ModeInfo +32, +34, +36)
     em_bytes(a, [
         0xA0, 0x20, 0x08, 0xA2, 0x48, 0x60,             # fb_red_pos
@@ -1378,7 +1390,7 @@ proc build_efi_stub(kernel_rva, kernel_size, kernel_bss) {
         kernel_bss,
         EFI_PAGE + a.labels["jump"],
         FS_LBA_START,
-        FS_SECTORS,
+        fs_sectors(),
     ] {
         em_u32(a, v)
         em_u32(a, 0)
@@ -1471,7 +1483,7 @@ proc fat_entry(img, at, name, attributes, cluster, size) {
 # Write a FAT16 file system with \EFI\BOOT\BOOTX64.EFI in it. Clusters are one
 # sector: with 8,095 of them this is FAT16, and not FAT12 or FAT32.
 proc format_esp(img, efi) {
-    alloc base := ESP_LBA_START * SECTOR_SIZE
+    alloc base := esp_lba() * SECTOR_SIZE
     put_bytes(img, base, [0xEB, 0x3C, 0x90])
     put_ascii(img, base + 3, "OMG-OS  ")
     put_le16(img, base + 11, SECTOR_SIZE)
@@ -1484,7 +1496,7 @@ proc format_esp(img, efi) {
     put_le16(img, base + 22, FAT_SECTORS)
     put_le16(img, base + 24, 63)            # sectors in a track
     put_le16(img, base + 26, 16)            # heads
-    put_le32(img, base + 28, ESP_LBA_START)
+    put_le32(img, base + 28, esp_lba())
     img[base + 36] := 0x80
     img[base + 38] := 0x29                  # the next three are there
     put_le32(img, base + 39, 0x4F4D_4721)   # serial number
@@ -1972,7 +1984,7 @@ proc starter_files() {
 
 proc fill_omgfs(img, files) {
     alloc when := 1_765_100_000                 # so that equal inputs give equal images
-    alloc v := fs.format(img, FS_LBA_START * SECTOR_SIZE, FS_SECTORS // 8, when)
+    alloc v := fs.format(img, FS_LBA_START * SECTOR_SIZE, fs_sectors() // 8, when)
     for item in files {
         alloc content := item[1]
         if type_of(content) == 4 {
@@ -2211,9 +2223,25 @@ proc usage_and_exit() {
     emit "  --entry <proc>        Override kernel entry proc name (default: auto)"
     emit "  --isr <proc>          Override ISR dispatch proc name (default: auto)"
     emit "  --add <file>[=path]   Also put this file, or directory, on the disk (may be repeated)"
+    emit "  --size <MiB>          How large the disk is (default: 16)"
+    emit "  --source <dir>        Where tools/os is (default: the directory of this program)"
     emit "  --map                 Also write <out_prefix>.map: the address of every kernel proc"
     emit "  out_prefix            Output prefix (default: omgos -> omgos.img, omgos.vhd)"
     exit(0)
+}
+
+# The number after --size, in MiB.
+proc size_from(text) {
+    alloc n := 0
+    try {
+        n := int(text)
+    } except err {
+        n := 0
+    }
+    if n < MIN_DISK or n > MAX_DISK {
+        exit_with_error(f"build_os: --size is a number of MiB from {MIN_DISK} to {MAX_DISK}, not '{text}'")
+    }
+    return n
 }
 
 proc main() {
@@ -2224,6 +2252,7 @@ proc main() {
     alloc got_prefix := false
     alloc want_map := false
     alloc extra := []
+    alloc source_dir := ""
 
     alloc i := 1
     alloc argc := length(args)
@@ -2255,6 +2284,18 @@ proc main() {
             }
             append(extra, args[i + 1])
             i += 2
+        } elif a == "--size" {
+            if i + 1 >= argc {
+                exit_with_error("build_os: --size requires a number of MiB")
+            }
+            disk_bytes := size_from(args[i + 1]) * MIB
+            i += 2
+        } elif a == "--source" {
+            if i + 1 >= argc {
+                exit_with_error("build_os: --source requires a directory")
+            }
+            source_dir := args[i + 1]
+            i += 2
         } elif a == "--map" {
             want_map := true
             i += 1
@@ -2273,7 +2314,9 @@ proc main() {
     alloc sources := []
     alloc klabel := "<omgos kernel>"
     alloc base_dir := "tools/os"
-    if module_file != "" {
+    if source_dir != "" {
+        base_dir := source_dir
+    } elif module_file != "" {
         base_dir := path_dirname(module_file)
     }
     if custom_kernel != "" {
@@ -2301,7 +2344,7 @@ proc main() {
     alloc stage1 := build_stage1()
     alloc stage2 := build_stage2(kfile_size, kbss_size)
 
-    alloc img := bytes_repeat(0, DISK_BYTES)
+    alloc img := bytes_repeat(0, disk_bytes)
     bytes_copy(stage1, 0, img, STAGE1_LBA * SECTOR_SIZE, SECTOR_SIZE)
     bytes_copy(stage2.bytes, 0, img, STAGE2_LBA * SECTOR_SIZE, length(stage2.bytes))
     if kfile_size > 0 {
@@ -2323,7 +2366,7 @@ proc main() {
             alloc efi := build_efi_file(loader, kernel)
             format_esp(img, efi)
             append(files, ["usr/lib/boot/bootx64.efi", efi])
-            uefi := f"LBA {ESP_LBA_START}..{TOTAL_SECTORS - 1} (FAT16, BOOTX64.EFI {length(efi)} B)"
+            uefi := f"LBA {esp_lba()}..{disk_bytes // SECTOR_SIZE - 1} (FAT16, BOOTX64.EFI {length(efi)} B)"
             break
         }
     }
@@ -2340,9 +2383,15 @@ proc main() {
             append(files, file)
         }
     }
-    alloc volume := fill_omgfs(img, files)
+    alloc volume := none
+    try {
+        volume := fill_omgfs(img, files)
+    } except e {
+        if str_find(f"{e}", "the volume is full") < 0 { raise(f"{e}") }
+        exit_with_error(f"build_os: the files do not fit on a disk of {disk_bytes // MIB} MiB. --size makes it larger.")
+    }
 
-    alloc vhd_footer := build_vhd_footer(DISK_BYTES, kbytes)
+    alloc vhd_footer := build_vhd_footer(disk_bytes, kbytes)
     alloc img_path := f"{out_prefix}.img"
     alloc vhd_path := f"{out_prefix}.vhd"
 
@@ -2376,9 +2425,9 @@ proc main() {
     emit f"  Kernel entry: {kernel.entry_name} | ISR: {isr_desc} @ 0x{hex(KERNEL_LOAD_ADDR)}"
     emit f"  Kernel sizes: code={kernel.code_size} B, data={kernel.data_size} B, image={kfile_size} B ({ksectors} sectors), bss={kbss_size} B"
     emit f"  Bootloader:   stage1=512 B (MBR), stage2={stage2.used}/{STAGE2_SECTORS * SECTOR_SIZE} B (pm32=+0x{hex(stage2.pm32_off)}, lm64=+0x{hex(stage2.lm64_off)})"
-    emit f"  OMGFS 2:      LBA {FS_LBA_START}..{ESP_LBA_START - 1} ({FS_SECTORS} sectors, {length(files)} files, {fs.free_blocks(volume) * 4} KiB free)"
+    emit f"  OMGFS 2:      LBA {FS_LBA_START}..{esp_lba() - 1} ({fs_sectors()} sectors, {length(files)} files, {fs.free_blocks(volume) * 4} KiB free)"
     emit f"  UEFI:         {uefi}"
-    emit f"  Outputs:      {img_path} ({DISK_BYTES} B), {vhd_path} ({DISK_BYTES + SECTOR_SIZE} B)"
+    emit f"  Outputs:      {img_path} ({disk_bytes} B), {vhd_path} ({disk_bytes + SECTOR_SIZE} B)"
     return none
 }
 

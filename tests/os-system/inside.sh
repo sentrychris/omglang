@@ -1,0 +1,106 @@
+# Runs inside the machine, started by /bin/init (check.toml), as root. What
+# it says to the kernel's log appears on COM1, where tests/os-system.sh waits
+# for it and then presses keys. /tmp/said-desktop has what the login screen
+# shows and /tmp/said-ada what the bar and the launcher do, as a screen
+# reader would read them: [open] is the window that gets the keys.
+
+said=/tmp/said-ada
+say() { echo "test: $*" > /dev/kmsg; }
+until_said() { until grep -q -e "$1" $said 2> /dev/null; do sleep 0.2; done; }
+# As Ada, who can hear and make sounds
+ada() { /check/as 1000 1000 27,29 "$@"; }
+
+[ -e /home/ada/note.txt ] && say "note: $(head -n 1 /home/ada/note.txt)"
+
+until grep -q -e 'dialog "Welcome"' -e 'textbox "Password" \[focused\]' /tmp/said-desktop 2> /dev/null; do sleep 0.2; done
+ls -ld "/media/ADAS_STICK" > /check/stick 2> /dev/null
+say login
+
+until_said 'button "Programs"'
+say desktop
+
+# The stick is hers from now on, a second later at most.
+if [ -d "/media/ADAS_STICK" ]; then
+    until ada /bin/sh -c 'echo "from Ada" > "/media/ADAS_STICK/ada.txt"' 2> /dev/null; do sleep 0.2; done
+    ls -ld "/media/ADAS_STICK" >> /check/stick
+fi
+
+until_said 'textbox "Search" \[focused\]'
+say launcher
+
+until_said 'button "Settings" \[open\]'
+say settings
+
+ada /bin/sh -c 'echo first > /home/ada/note.txt'
+ada /bin/edit /home/ada/note.txt &
+until_said 'button "note.txt.*\[open\]'
+say editor
+
+until grep -q written /home/ada/note.txt; do sleep 0.2; done
+say saved
+ps -e -o user=,comm= > /check/running
+ls -l /home /run/user /home/ada/note.txt > /check/owners
+
+# In a terminal Ada becomes root, with her password, and stops a program there.
+OMG_LOGIN=/run/login/1000 /check/as 1000 1000 27,29 /bin/term &
+until_said 'button "sh".*\[open\]'
+say terminal
+until ps -e -o comm= | grep -q -x admin; do sleep 0.2; done
+sleep 0.5
+say password
+until grep -q 'ada runs as root' /var/log/desktop.log; do sleep 0.2; done
+sleep 0.5
+say root
+until ps -e -o user=,comm= | grep -q 'root  *sleep-long'; do sleep 0.2; done
+say sleeping
+while ps -e -o comm= | grep -q -x admin; do sleep 0.2; done
+say "ada again"
+
+# directories of hers, where the disk is and not in memory
+ada mkdir /home/ada/files /home/ada/program /home/ada/carried
+cd /home/ada/files
+ada /bin/sh /check/files.sh > /check/files.out 2> /dev/null
+# To a stick and back, which is another sort of disk
+if [ -d "/media/ADAS_STICK" ]; then
+    cd /home/ada/carried
+    ada /bin/sh -c 'umask 077; mkdir -p tree/deep; echo secret > tree/private; echo x > tree/deep/x
+umask 022; cp tree/private copy; ls -l copy; cp -r tree /media/ADAS_STICK/copied && echo copied
+mv tree /media/ADAS_STICK/moved && echo moved; ls; mv /media/ADAS_STICK/moved back && echo back
+cat back/private back/deep/x; ls -A /media/ADAS_STICK' > /check/stick.out 2>&1
+fi
+cd /home/ada/program
+ada /bin/sh -c 'echo "emit \"compiled here: \" + (6 * 7)" > hello.omg
+omg --build hello.omg hello > /dev/null && ./hello' > /check/hello.out
+uname -s > /check/uname.out
+
+# What Ada may not do
+ada /bin/sh -c '
+id
+cat /etc/shadow > /dev/null || echo "not the passwords"
+echo x > /etc/passwd || echo "not who there is"
+echo x > /bin/ls || echo "no program of the system"
+ls /run/user/100 > /dev/null || echo "not what the login screen has"
+cat /dev/fb0 > /dev/null || echo "not the screen"
+kill 1 || echo "not the first program"
+service stop desktop > /dev/null || echo "no service"
+rm -f /tmp/said-desktop || echo "not the files of others in /tmp"
+' > /check/ada.out 2> /check/ada.err
+
+# Two programs at once. The bar has a loudspeaker for them.
+until_said 'button "Volume" = 100 %'
+PULSE_SERVER=unix:/run/pulse/native
+export PULSE_SERVER
+ada /check/pattern play low 48000 > /check/low.out &
+low=$!
+sleep 0.3
+ada /check/pattern play high 24000 > /check/high.out &
+high=$!
+sleep 0.3
+ada /bin/volume > /check/volumes
+wait $low $high
+say heard
+volume 50
+until_said 'button "Volume" = 50 %'
+volume 100
+say done
+poweroff
