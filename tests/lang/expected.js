@@ -10,6 +10,10 @@
 // number   numbers with separators
 // percent  0 to 100, with the sign on its side
 // dates    three days in every way that we write them; and the time
+// order    words from our own translations, as a dictionary has them
+
+const fs = require('fs');
+const path = require('path');
 
 const LANGUAGES = ['ar', 'de', 'es', 'fr', 'he', 'hi', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'ru', 'tr', 'uk', 'vi', 'zh'];
 const MORE = [1000, 1001, 1002, 1005, 1011, 1021, 1111, 10000, 12345, 1000000, 1000001, 2000000];
@@ -21,6 +25,18 @@ const locale = (code) => (code === 'ar' ? 'ar-u-nu-latn' : code);
 // Which space it is changes from one version of CLDR to the next, and the
 // signs that say in which direction a number runs are ours to put.
 const even = (s) => s.replace(/[\u202f\u00a0]/g, ' ').replace(/[\u200e\u200f\u061c]/g, '');
+
+const NUMBERED = ['page 9', 'page 10', 'page 10b', 'Page 2', 'page 100', '7', '12', '1999'];
+// Some words of a language, longer than two letters and in its own script.
+const SCRIPT = {ar: 'Arabic', he: 'Hebrew', hi: 'Devanagari', ja: 'Katakana', ko: 'Hangul', ru: 'Cyrillic', uk: 'Cyrillic'};
+function words(code) {
+    const text = fs.readFileSync(path.join(__dirname, '../../tools/lang/data', `${code}.po`), 'utf8');
+    const said = [...text.matchAll(/^msgstr(?:\[\d\])? "(.*)"$/gm)].map((m) => m[1]).join(' ');
+    const script = SCRIPT[code] || 'Latin';
+    const all = [...new Set(said.replace(/॰/g, ' ').match(new RegExp(`[\\p{Script=${script}}\\p{M}ー]{3,}`, 'gu')))];
+    const step = Math.max(1, Math.floor(all.length / 250));
+    return all.filter((_, i) => i % step === 0);
+}
 
 for (const code of LANGUAGES) {
     const rules = new Intl.PluralRules(locale(code));
@@ -39,6 +55,8 @@ for (const code of LANGUAGES) {
         console.log(`number ${code} ${n}: ${even(new Intl.NumberFormat(locale(code), {minimumFractionDigits: places}).format(Number(n)))}`);
     }
     for (const n of [0, 45, 100]) console.log(`percent ${code} ${n}: ${even(new Intl.NumberFormat(locale(code), {style: 'percent'}).format(n / 100))}`);
+    // Characters of China are in the order of their sounds there, and not with us.
+    if (code !== 'zh') console.log(`order ${code} ${[...words(code), ...NUMBERED].sort(new Intl.Collator(code, {numeric: true}).compare).join('|')}`);
     const ways = {
         full: {dateStyle: 'full'}, long: {dateStyle: 'long'}, day: {weekday: 'long', day: 'numeric', month: 'long'}, month: {year: 'numeric', month: 'long'},
         short: {year: 'numeric', month: 'numeric', day: 'numeric'}, time: {timeStyle: 'short', hourCycle: 'h23'}, time_12: {hour: 'numeric', minute: '2-digit', hourCycle: code === 'ja' ? 'h11' : 'h12'},
