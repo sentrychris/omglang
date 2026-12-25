@@ -76,7 +76,7 @@ has to pass on top of the one before. In this order:
 | K29 | M | open | **A review of its security by somebody else.** Passwords, the login service, `admin` and the checks on system calls were attacked only by those who wrote them and by another thread of this project |
 | K31 | L | taken | **The file system that lasts** (ADR 24). Before the first release, because later every change needs a conversion: names of 255 bytes instead of 63, no limit on the number of files that anybody meets, checksums. Done when a disk of today is refused with a reason, a disk made on Linux and one made on OMG OS are the same, and cutting the power at any write loses nothing older |
 | K33 | M | finished, a pull request of its own | **exFAT**, which large sticks and memory cards have. Formatting one is left |
-| K30 | M | open, after I3 | **The screen at its own size.** Both loaders ask for 1024x768, because the old desktop was drawn for that. A flat screen shows that blurred. Take the size that the screen says it has: the mode that UEFI firmware has set or its EDID, and EDID through VBE on a BIOS. Then a setting for another one (G20), a letter of twice the size for the console, and a measurement of what the window server needs for four times as many points |
+| K30 | S | open, after I3 | **The screen at its own size, also from a BIOS.** Started from UEFI, OMG OS has the size that the screen says it has, letters of twice the size on a very fine one, and a desktop as large as suits it. Started from a BIOS it still has 1024x768: there the size has to come from EDID through VBE. Tried in QEMU up to 3840x2160, never with a real screen |
 | K34 | S | open | **A lock for each disk.** One lock covers all of them, so a slow stick makes everybody wait who wants a file |
 | K35 | S | open | **Paths of 4,096 bytes.** The kernel takes 1,024 and Linux four times that. `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, and a listing of `/dev/fd`, which scripts expect |
 
@@ -109,6 +109,7 @@ server, types and clicks, and compares pictures.
 | G28 | L | taken | **The desktop in other languages**: every word it shows from a file for each language, and dates and numbers as they are written there (ADR 26) |
 | G29 | M | finished, a pull request of its own | **Backups** to a stick, only what has changed since the last one, by themselves when the stick is plugged in, with a window that brings back single files |
 | G30 | M | taken | **Commands for the network** in the terminal of the whole system: `ip`, `ss`, `host`, `nc`, `wget`, `curl`, then `ping` and `traceroute`, which need a little more from the compiler after #167. So far only the kernel's own terminal has `ping` and `net` |
+| G31 | M | open | **Windows without copying.** Each picture of a program goes through a socket and is copied twice, which allows 14 whole pictures in a second on a screen of 3840x2160 ([measured](docs/engineering/2026-12-25-fine-screens.md)). Memory that a program and the window server share (MIT-SHM in X11) needs no copy on the way. Done when a film fills such a screen at its own speed |
 
 ## Installing
 
