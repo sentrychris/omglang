@@ -631,7 +631,9 @@ value as bytes, and back; `value_to_bytes(v, [Class])` for objects)
 
 **File I/O**
 `read_file(path)` (returns string),
-`file_open(path, mode)` (returns int handle), `file_read(h)` (a string,
+`file_open(path, mode)` (returns int handle; mode `"x"` makes a file that
+must not be there yet, and a third argument such as `0o600` says who may
+do what with a new one), `file_read(h)` (a string,
 or a byte list from a binary handle),
 `file_read(h, max)` (at most `max` bytes), `file_write(h, data)`,
 `file_close(h)`,

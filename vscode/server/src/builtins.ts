@@ -614,12 +614,13 @@ export const BUILTINS: readonly BuiltinDoc[] = [
     b({
         name: 'file_open',
         category: 'Files',
-        signatures: ['file_open(path, mode)'],
+        signatures: ['file_open(path, mode)', 'file_open(path, mode, permissions)'],
         params: [
             { name: 'path', doc: 'A file path. A relative one is looked up from `current_dir`.' },
-            { name: 'mode', doc: '`"r"` read, `"w"` write (starts empty), `"a"` append. Add `b` for bytes: `"rb"`, `"wb"`, `"ab"`. `"rb+"` and `"wb+"` read and write.' }
+            { name: 'mode', doc: '`"r"` read, `"w"` write (starts empty), `"a"` append. Add `b` for bytes: `"rb"`, `"wb"`, `"ab"`. `"rb+"` and `"wb+"` read and write. `"x"`, `"xb"` and `"xb+"` make a file that must not be there yet.' },
+            { name: 'permissions', doc: 'Those of a file that this makes, such as `0o600`, less what `umask` holds back. `0o666` when left out. Windows does not keep them.' }
         ],
-        minArgs: 2, maxArgs: 2,
+        minArgs: 2, maxArgs: 3,
         summary: 'Opens a file and returns a handle for the other `file_*` builtins.',
         details: 'Text modes read and write strings. Binary modes read and write lists of bytes (ints 0 to 255). Close the handle with `file_close` when done. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for a stream of the program itself, on every system, and `/dev/fd/5` one for descriptor 5 if the program was started with it.',
         returns: 'An int handle.',
@@ -1058,11 +1059,24 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         params: [],
         minArgs: 0, maxArgs: 0,
         summary: 'The current time, in milliseconds since 1970.',
-        details: 'Subtract two readings to time something.',
+        details: 'It jumps when somebody sets the clock. To time something, use `clock_ms`.',
         returns: 'An int.',
         returnType: 'int',
-        example: 'alloc started := time_ms()\nsleep_ms(20)\nemit time_ms() - started >= 20    # → true',
-        see: ['sleep_ms']
+        example: 'alloc born := 946684800000    # 2000-01-01\nemit time_ms() > born    # → true',
+        see: ['clock_ms', 'sleep_ms']
+    }),
+    b({
+        name: 'clock_ms',
+        category: 'Time and process',
+        signatures: ['clock_ms()'],
+        params: [],
+        minArgs: 0, maxArgs: 0,
+        summary: 'Milliseconds on a clock that nobody sets and that never goes back.',
+        details: 'It counts from a moment that means nothing, so only the difference of two readings says something: how long something took, or until when to wait.',
+        returns: 'An int.',
+        returnType: 'int',
+        example: 'alloc started := clock_ms()\nsleep_ms(20)\nemit clock_ms() - started >= 20    # → true',
+        see: ['time_ms', 'sleep_ms']
     }),
     b({
         name: 'sleep_ms',

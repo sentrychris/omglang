@@ -4076,8 +4076,10 @@ static const char *omg_os_getcwd(void) {
 #endif
 }
 
-/* fopen. `mode` is one of r, w, a, rb, wb, ab, rb+, wb+. */
-static FILE *omg_os_fopen(const char *path, const char *mode) {
+/* fopen. `mode` is one of r, w, a, rb, wb, ab, rb+, wb+, and xb and xb+ for
+ * a file that must not be there yet; `allowed` the permissions of a file
+ * that this makes. */
+static FILE *omg_os_fopen(const char *path, const char *mode, int allowed) {
 #ifdef _WIN32
     /* Always binary: text mode would rewrite line endings. */
     const wchar_t *wm = L"rb";
@@ -4086,11 +4088,25 @@ static FILE *omg_os_fopen(const char *path, const char *mode) {
     else if (strchr(mode, '+')) wm = L"rb+";
     wchar_t *w = omg_os_wide(path);
     if (!w) { errno = EINVAL; return NULL; }
-    FILE *fp = _wfopen(w, wm);
+    FILE *fp = NULL;
+    if (mode[0] == 'x') {
+        /* Not every C library here knows fopen's own "x". */
+        int plus = strchr(mode, '+') != NULL;
+        int fd = _wopen(w, (plus ? _O_RDWR : _O_WRONLY) | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) fp = _wfdopen(fd, plus ? L"wb+" : L"wb");
+    } else {
+        fp = _wfopen(w, wm);
+    }
     free(w);
+    (void)allowed;
     return fp;
 #else
-    return fopen(path, mode);
+    if (mode[0] == 'r') return fopen(path, mode);
+    int how = strchr(mode, '+') ? O_RDWR : O_WRONLY;
+    how |= O_CREAT | O_CLOEXEC | (mode[0] == 'x' ? O_EXCL : mode[0] == 'a' ? O_APPEND : O_TRUNC);
+    int fd = open(path, how, (mode_t)allowed);
+    if (fd < 0) return NULL;
+    return fdopen(fd, mode[0] == 'a' ? "ab" : strchr(mode, '+') ? "wb+" : "wb");
 #endif
 }
 
@@ -4742,11 +4758,24 @@ static Value omg_builtin_print(Value v) {
  * same names.
  */
 
-/* time_ms(): milliseconds since the UNIX epoch. Suitable for elapsed
- * time / frame pacing; not a real monotonic clock — system time changes
- * are visible. */
+/* time_ms(): milliseconds since the UNIX epoch. It jumps when somebody
+ * sets the clock. */
 static Value omg_builtin_time_ms(void) {
     return omg_int(omg_os_time_ms());
+}
+
+/* clock_ms(): milliseconds on a clock that nobody sets, from a moment that
+ * means nothing. */
+static Value omg_builtin_clock_ms(void) {
+#ifdef _WIN32
+    /* omg_ticks moves in steps of about 15 ms here. */
+    LARGE_INTEGER rate, now;
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    return omg_int((int64_t)(now.QuadPart / rate.QuadPart * 1000 + now.QuadPart % rate.QuadPart * 1000 / rate.QuadPart));
+#else
+    return omg_int(omg_ticks());
+#endif
 }
 
 /* sleep_ms(n): pause this process for n ms. Negative / zero is a no-op. */
@@ -5386,9 +5415,14 @@ static OmgFileEntry *omg_file_get(int handle) {
     return &omg_file_table[idx];
 }
 
-static Value omg_builtin_file_open(Value path, Value mode) {
-    if (path.tag != OMG_STR || mode.tag != OMG_STR) {
-        omg_panic("TypeError", "file_open() expects path and mode");
+/* file_open(path, mode, permissions): the third says who may do what with
+ * the file if this makes one, less what umask holds back. */
+static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
+    if (path.tag != OMG_STR || mode.tag != OMG_STR || allowed.tag != OMG_INT) {
+        omg_panic("TypeError", "file_open() expects (path: str, mode: str, permissions: int)");
+    }
+    if (allowed.v.i < 0 || allowed.v.i > 07777) {
+        omg_panic("ValueError", "file_open: permissions are 0 to 0o7777");
     }
     const char *m = mode.v.s->data;
     if (memchr(m, '\0', mode.v.s->len) != NULL) {
@@ -5404,11 +5438,17 @@ static Value omg_builtin_file_open(Value path, Value mode) {
      *   wb+ — create/truncate for read+write. */
     else if (strcmp(m, "rb+") == 0) fm = "rb+";
     else if (strcmp(m, "wb+") == 0) fm = "wb+";
+    /* A file that must not be there yet. */
+    else if (strcmp(m, "x") == 0 || strcmp(m, "xb") == 0) fm = "xb";
+    else if (strcmp(m, "xb+") == 0) fm = "xb+";
     else omg_panic("ValueError", "invalid file mode");
     const char *full = omg_path_of(path.v.s);
     int own = omg_own_stream(full);
     if (own >= 0) fflush(stdout);
-    FILE *fp = own >= 0 ? omg_os_own_stream(own, fm[0] != 'r') : omg_os_fopen(full, fm);
+    FILE *fp = NULL;
+    if (own < 0) fp = omg_os_fopen(full, fm, (int)allowed.v.i);
+    else if (fm[0] == 'x') errno = EEXIST;
+    else fp = omg_os_own_stream(own, fm[0] != 'r');
 #ifndef _WIN32
     /* Unix opens a directory to read, and then cannot read from it. */
     struct stat st;
@@ -5430,6 +5470,10 @@ static Value omg_builtin_file_open(Value path, Value mode) {
     omg_file_table[h - 1].own = own >= 0;
     omg_file_table[h - 1].reads = fm[0] == 'r' || strchr(fm, '+') != NULL;
     return omg_int((int64_t)h);
+}
+
+static Value omg_builtin_file_open(Value path, Value mode) {
+    return omg_builtin_file_open3(path, mode, omg_int(0666));
 }
 
 /* Slurp the rest of `fp` into a freshly-malloc'd buffer; returns the
@@ -5973,7 +6017,7 @@ static Value omg_builtin_file_tell(Value h) {
 static Value omg_builtin_read_file(Value path) {
     if (path.tag != OMG_STR) omg_panic("TypeError", "read_file() expects a file path");
     const char *full = omg_path_of(path.v.s);
-    FILE *fp = omg_os_fopen(full, "r");
+    FILE *fp = omg_os_fopen(full, "r", 0);
     if (!fp) {
         omg_panicf("ModuleImportError", "failed to read '%s': %s (os error %d)",
                    full, strerror(errno), errno);
@@ -9528,6 +9572,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
         if (strcmp(n, "stdin_read_key") == 0)    return omg_builtin_stdin_read_key();
         if (strcmp(n, "time_ms") == 0)           return omg_builtin_time_ms();
+        if (strcmp(n, "clock_ms") == 0)          return omg_builtin_clock_ms();
         if (strcmp(n, "executable_path") == 0)   return omg_builtin_executable_path();
         if (strcmp(n, "fork") == 0)              return omg_builtin_fork();
         if (strcmp(n, "tcp_pair") == 0)          return omg_builtin_tcp_pair();
@@ -9596,6 +9641,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "window_open") == 0) return omg_builtin_window_open(a[0], a[1], a[2]);
         if (strcmp(n, "window_draw") == 0) return omg_builtin_window_draw(a[0], a[1], a[2]);
         if (strcmp(n, "audio_write") == 0) return omg_builtin_audio_write(a[0], a[1], a[2]);
+        if (strcmp(n, "file_open") == 0)   return omg_builtin_file_open3(a[0], a[1], a[2]);
         if (strcmp(n, "str_find") == 0)    return omg_builtin_str_find3(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_call") == 0)    return omg_builtin_ffi_call(a[0], a[1], a[2]);
         if (strcmp(n, "ffi_read") == 0)    return omg_builtin_ffi_read(a[0], a[1], a[2]);

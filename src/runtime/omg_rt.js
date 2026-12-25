@@ -1461,25 +1461,42 @@ function omg_file_rename(old_path, new_path) {
 const _omg_handles = new Map();
 let _omg_next_fd = 1;
 
-function omg_file_open(path, mode) {
+// file_open(path, mode, permissions): the third says who may do what with
+// the file if this makes one, less what umask holds back.
+function omg_file_open(path, mode, allowed) {
     _need_fs('file_open');
-    if (typeof path !== 'string' || typeof mode !== 'string') {
-        omg_panic('TypeError', 'file_open() expects path and mode');
+    if (allowed === undefined) allowed = 0o666n;
+    if (typeof path !== 'string' || typeof mode !== 'string' || typeof allowed !== 'bigint') {
+        omg_panic('TypeError', 'file_open() expects (path: str, mode: str, permissions: int)');
     }
+    if (allowed < 0n || allowed > 0o7777n) omg_panic('ValueError', 'file_open: permissions are 0 to 0o7777');
+    const perms = Number(allowed);
     const binary = mode.includes('b');
     const given = /^\/dev\/fd\/([0-9]{1,6})$/.exec(path);
     const own = given ? Number(given[1]) : ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(path);
+    if (own >= 0 && mode.startsWith('x')) omg_panic('ValueError', "cannot open '" + path + "': it is there");
     if (own >= 0 && ['r', 'rb', 'w', 'wb', 'a', 'ab', 'rb+', 'wb+'].includes(mode)) {
         return _omg_own_stream(own, path, mode, binary);
     }
     const fd = _omg_next_fd++;
-    let buf;
+    let buf, made;
     if (mode === 'r' || mode === 'rb' || mode === 'rb+') {
         try {
             buf = _omg_fs.readFileSync(path);
         } catch (_e) {
             omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
         }
+    } else if (mode === 'x' || mode === 'xb' || mode === 'xb+') {
+        // A file that must not be there yet. It stays open, because its
+        // permissions may not let this program open it again. From here
+        // on it is one that is written.
+        try {
+            made = _omg_fs.openSync(path, 'wx', perms);
+        } catch (_e) {
+            omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
+        }
+        mode = 'w' + mode.slice(1);
+        buf = Buffer.alloc(0);
     } else if (mode === 'w' || mode === 'wb' || mode === 'wb+') {
         // Eagerly create (and truncate) the file so a bad path fails
         // at file_open time, matching Rust's fopen(path, "w") which
@@ -1487,7 +1504,7 @@ function omg_file_open(path, mode) {
         // exist. Subsequent file_close will overwrite this empty
         // initial content with whatever was actually written.
         try {
-            _omg_fs.writeFileSync(path, '');
+            _omg_fs.writeFileSync(path, '', { mode: perms });
         } catch (_e) {
             omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
         }
@@ -1497,7 +1514,7 @@ function omg_file_open(path, mode) {
         // file_open time, matching Rust's fopen(path, "a"). If the
         // file already exists, this is a no-op append of zero bytes.
         try {
-            _omg_fs.writeFileSync(path, '', { flag: 'a' });
+            _omg_fs.writeFileSync(path, '', { flag: 'a', mode: perms });
         } catch (_e) {
             omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
         }
@@ -1505,7 +1522,7 @@ function omg_file_open(path, mode) {
     } else {
         omg_panic('ValueError', 'invalid file mode');
     }
-    _omg_handles.set(fd, { path, mode, binary, buf, pos: (mode === 'a' || mode === 'ab') ? buf.length : 0 });
+    _omg_handles.set(fd, { path, mode, binary, buf, made, pos: (mode === 'a' || mode === 'ab') ? buf.length : 0 });
     return BigInt(fd);
 }
 
@@ -1769,8 +1786,10 @@ function omg_file_write(handle, data) {
 function omg_file_close(handle) {
     const h = _omg_file_of(handle, 'file_close');
     if (h.mode !== 'r' && h.mode !== 'rb' && h.own === undefined) {
-        try { _omg_fs.writeFileSync(h.path, h.buf); }
-        catch (_e) { omg_panic('ValueError', 'cannot write ' + h.path + ': ' + _e.message); }
+        try {
+            _omg_fs.writeFileSync(h.made === undefined ? h.path : h.made, h.buf);
+            if (h.made !== undefined) _omg_fs.closeSync(h.made);
+        } catch (_e) { omg_panic('ValueError', 'cannot write ' + h.path + ': ' + _e.message); }
     }
     _omg_handles.delete(Number(handle));
     return null;
@@ -1949,6 +1968,7 @@ const _omg_builtins = {
     stdin_read_key: omg_stdin_read_key,
     stdin_set_raw: omg_stdin_set_raw,
     time_ms: omg_time_ms,
+    clock_ms: omg_clock_ms,
     sleep_ms: omg_sleep_ms,
     pty_spawn: omg_pty_spawn,
     pty_read: omg_pty_read,
@@ -2015,6 +2035,12 @@ const _omg_builtins = {
 
 function omg_time_ms() {
     return BigInt(Date.now());
+}
+
+// clock_ms(): milliseconds on a clock that nobody sets, from a moment that
+// means nothing.
+function omg_clock_ms() {
+    return BigInt(Math.floor(performance.now()));
 }
 
 function omg_sleep_ms(n) {
