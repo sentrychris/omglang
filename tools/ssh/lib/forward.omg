@@ -1,0 +1,271 @@
+;;;omg
+
+# tools/ssh/lib/forward.omg: other connections that go through this one
+#
+#   -L 8080:printer:80    who calls port 8080 here reaches the printer from over there
+#   -R 8080:localhost:80  who calls port 8080 there reaches this computer
+#   -D 1080               programs here choose for themselves whom to reach (SOCKS)
+
+import "../../unix/lib/cmd.omg" as cmd
+import "channels.omg" as channels
+import "client.omg" as client
+import "config.omg" as config
+import "session.omg" as session
+import "wire.omg" as wire
+
+# "[address:]port:host:port" as {bind, port, host, to}, or none. `short` is "[address:]port".
+proc read(text, short) {
+    alloc parts := []
+    alloc now := ""
+    alloc inside := false
+    for c in text {
+        if c == "[" { inside := true } elif c == "]" { inside := false } elif (c == ":" or c == "/" or c == " ") and not inside {
+            append(parts, now)
+            now := ""
+        } else { now += c }
+    }
+    append(parts, now)
+    alloc n := length(parts)
+    if n == (short ? 1 : 3) { parts := [none, *parts] }
+    if length(parts) != (short ? 2 : 4) { return none }
+    alloc port := parts[1] == "0" ? 0 : config.port(parts[1])
+    alloc to := short ? 0 : config.port(parts[3])
+    if port == none or to == none or not short and parts[2] == "" { return none }
+    return {bind: parts[0], port: port, host: short ? none : parts[2], to: to}
+}
+
+# A connection of this machine that is joined to a channel.
+class Joined extends session.Stream {
+    proc init(ch, h) {
+        super.init(ch, h, h, 65536, 0)
+        self.h := h
+        self.leaves := true
+        tcp_nonblocking(h, true)
+        self.on_done := proc() {
+            # the other half may go on
+            try { tcp_finish(h) } except e { }
+        }
+        ch.call({
+            data: proc(b, kind) { return self.take(b) },
+            end: proc() { return self.finish() },
+            gone: proc() { return self.leave() }
+        })
+    }
+    proc leave() {
+        if self.over { return none }
+        self.over := true
+        try {
+            # what has come should still get there
+            tcp_nonblocking(self.h, false)
+            for i, b in self.waits { tcp_write(self.h, b, i == 0 ? self.at : 0) }
+        } except e { }
+        tcp_close(self.h)
+        return none
+    }
+}
+
+# Waits for callers at a port of this machine.
+class Listener {
+    alloc sink := none
+    alloc over := false
+    proc init(h, called) {
+        self.source := h
+        self.called := called
+    }
+    proc reads() { return true }
+    proc writes() { return false }
+    proc read() {
+        alloc h := none
+        try { h := tcp_accept(self.source) } except e { return none }
+        return self.called(h)
+    }
+}
+
+# [address, port] of the text of tcp_peer.
+proc apart(peer) {
+    alloc at := length(peer) - 1
+    loop at >= 0 and peer[at] != ":" { at -= 1 }
+    if at < 0 { return [peer, 0] }
+    alloc host := peer[:at]
+    return [host[:1] == "[" ? host[1:length(host) - 1] : host, int(peer[at + 1:])]
+}
+
+proc direct(s, host, port, from, on) {
+    alloc [address, number] := from == none ? ["127.0.0.1", 0] : apart(from)
+    return s.channels.open("direct-tcpip", wire.Out().text(host).number(port).text(address).number(number).bytes(), on)
+}
+
+proc _listen(s, f, open_to_all, called) {
+    alloc places := f.bind == none or f.bind == "localhost" ? (open_to_all and f.bind == none ? ["::"] : ["127.0.0.1", "::1"]) : f.bind == "" or f.bind == "*" ? ["::"] : [f.bind]
+    alloc any := false
+    alloc why := ""
+    for p in places {
+        alloc h := none
+        try { h := tcp_listen(p, f.port) } except e {
+            why := cmd.why(e)
+            if p == "::" { try { h := tcp_listen("0.0.0.0", f.port) } except again { why := cmd.why(again) } }
+        }
+        if h == none { continue }
+        any := true
+        client.tell(f"waiting at {tcp_local(h)}")
+        s.add(Listener(h, called))
+    }
+    return any ? "" : why
+}
+
+# -L. The answer is "" or what went wrong.
+proc from_here(s, f, open_to_all) {
+    return _listen(s, f, open_to_all, proc(h) {
+        client.tell(f"{tcp_peer(h)} goes to {f.host}:{f.to}")
+        return _join(s, h, f.host, f.to)
+    })
+}
+
+proc _join(s, h, host, port) {
+    alloc ch := direct(s, host, port, tcp_peer(h), {refused: proc(why) {
+        client.say(f"{cmd.st.name}: {host}:{port}: {why}\n")
+        return tcp_close(h)
+    }})
+    ch.call({ready: proc() { return s.add(Joined(ch, h)) }})
+    return none
+}
+
+# -R, for all that are wanted. `done(f, why)` tells how it went for each.
+proc from_there(s, wishes, done) {
+    alloc known := {}
+    s.channels.on.opened := proc(kind, i, ch) {
+        if kind != "forwarded-tcpip" { return "nothing like that here" }
+        i.text()
+        alloc port := i.number()
+        if not has_key(known, port) { return "nobody asked for that" }
+        alloc f := known[port]
+        client.tell(f"{wire.harmless(i.words())} comes to {f.host}:{f.to}")
+        alloc h := none
+        try { h := tcp_connect(f.host, f.to, 10000) } except e {
+            client.say(f"{cmd.st.name}: {f.host}:{f.to}: {cmd.why(e)}\n")
+            return cmd.why(e)
+        }
+        s.add(Joined(ch, h))
+        return ""
+    }
+    for f in wishes { _ask_there(s, f, known, done) }
+    return none
+}
+
+proc _ask_there(s, f, known, done) {
+    alloc bind := f.bind == none ? "localhost" : f.bind == "*" ? "" : f.bind
+    s.channels.ask("tcpip-forward", wire.Out().text(bind).number(f.port).bytes(), proc(ok, i) {
+        if not ok { return done(f, "the server does not want that") }
+        alloc port := f.port == 0 ? i.number() : f.port
+        known[port] := f
+        if f.port == 0 { client.say(f"{cmd.st.name}: port {port} over there leads to {f.host}:{f.to}\n") }
+        return done(f, "")
+    })
+    return none
+}
+
+# -D: SOCKS 4, 4a and 5, only what is needed to connect and without passwords.
+proc choosing(s, f, open_to_all) {
+    return _listen(s, f, open_to_all, proc(h) { return s.add(Asking(s, h)) })
+}
+
+class Asking {
+    alloc sink := none
+    proc init(s, h) {
+        tcp_nonblocking(h, true)
+        self.s := s
+        self.source := h
+        self.over := false
+        self.b := to_bytes([])
+        self.greeted := false
+    }
+    proc reads() { return not self.over }
+    proc writes() { return false }
+    proc _stop() {
+        self.over := true
+        tcp_close(self.source)
+        return none
+    }
+    proc read() {
+        alloc b := none
+        try { b := tcp_read(self.source, 1024) } except e { return self._stop() }
+        if b == false { return none }
+        if length(b) == 0 or length(self.b) > 2048 { return self._stop() }
+        self.b := self.b + b
+        try { return self._look() } except e { return self._stop() }
+    }
+    proc _look() {
+        alloc b := self.b
+        if b[0] == 4 {
+            if length(b) < 9 { return none }
+            alloc end := _zero(b, 8)
+            if end < 0 { return none }
+            alloc host := f"{b[4]}.{b[5]}.{b[6]}.{b[7]}"
+            alloc used := end + 1
+            if b[4] == 0 and b[5] == 0 and b[6] == 0 and b[7] != 0 {
+                # the name comes behind
+                alloc last := _zero(b, end + 1)
+                if last < 0 { return none }
+                host := bytes_to_string(b[end + 1:last])
+                used := last + 1
+            }
+            if b[1] != 1 { return self._stop() }
+            return self._go(host, b[2] * 256 + b[3], used, to_bytes([0, 90, 0, 0, 0, 0, 0, 0]), to_bytes([0, 91, 0, 0, 0, 0, 0, 0]))
+        }
+        if b[0] != 5 { return self._stop() }
+        if not self.greeted {
+            if length(b) < 2 or length(b) < 2 + b[1] { return none }
+            alloc open := 0 in b[2:2 + b[1]]
+            tcp_write(self.source, to_bytes([5, open ? 0 : 255]))
+            if not open { return self._stop() }
+            self.greeted := true
+            self.b := b[2 + b[1]:]
+            return length(self.b) > 0 ? self._look() : none
+        }
+        if length(b) < 5 { return none }
+        alloc size := b[3] == 1 ? 4 : b[3] == 4 ? 16 : b[3] == 3 ? 1 + b[4] : 0
+        if size == 0 or b[1] != 1 {
+            tcp_write(self.source, to_bytes([5, size == 0 ? 8 : 7, 0, 1, 0, 0, 0, 0, 0, 0]))
+            return self._stop()
+        }
+        if length(b) < 6 + size { return none }
+        alloc a := b[4:4 + size]
+        alloc host := size == 4 ? list_join(a, ".") : bytes_to_string(a[1:])
+        if b[3] == 4 { host := list_join([_hex(a[2 * i] * 256 + a[2 * i + 1]) for i in 0..8], ":") }
+        return self._go(host, b[4 + size] * 256 + b[5 + size], 6 + size, to_bytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]), to_bytes([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]))
+    }
+    proc _go(host, port, used, yes, no) {
+        alloc h := self.source
+        alloc rest := self.b[used:]
+        alloc s := self.s
+        self.over := true
+        client.tell(f"{tcp_peer(h)} goes to {host}:{port}")
+        alloc ch := direct(s, host, port, tcp_peer(h), {refused: proc(why) {
+            try { tcp_write(h, no) } except e { }
+            return tcp_close(h)
+        }})
+        ch.call({ready: proc() {
+            try { tcp_write(h, yes) } except e { }
+            s.add(Joined(ch, h))
+            return ch.send(rest, 0)
+        }})
+        return none
+    }
+}
+
+proc _zero(b, from) {
+    loop from < length(b) {
+        if b[from] == 0 { return from }
+        from += 1
+    }
+    return -1
+}
+
+proc _hex(n) {
+    alloc t := ""
+    loop n > 0 {
+        t := "0123456789abcdef"[n & 15] + t
+        n >>= 4
+    }
+    return t == "" ? "0" : t
+}
