@@ -49,6 +49,9 @@ section "Fuzz"
 
 if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.log" 2>&1; then
     pass "the fuzzer builds"
+    fuzz_out=$("$OMG_NATIVE" tests/fuzz/mistakes.omg --texts 2>&1)
+    assert_eq "the mistakes to put in on purpose fit the toolchain" "exit 0" "${fuzz_out:+$fuzz_out
+}exit $?"
 
     FUZZ_CORPUS=(tests/conformance/*.omg std/*.omg)
     # The C compiler takes seconds for each of these programs, 20 of them
