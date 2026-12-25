@@ -17,7 +17,7 @@ alloc P_STATUS         := 24              # how it ended: the exit code times 25
 alloc P_KILL           := 32              # a signal: end it before it runs any further
 alloc P_SLOT           := 40              # its task
 alloc P_PATH           := 48              # full path of the file it was started from
-alloc P_CWD            := 56              # the directory it is in
+alloc P_CWD            := 56              # the directory it is in: see prog_put
 alloc P_BUF            := 64              # a page the kernel copies through
 alloc P_NEXT           := 72              # the list of all, proc_list
 alloc P_PARENT         := 80              # the program that waits for it, or 0
@@ -26,8 +26,7 @@ alloc P_GROUP          := 96              # PIDs of the leaders of its group and
 alloc P_SESSION        := 104
 alloc P_TTY            := 112             # its terminal: 0 none, TTY_CONSOLE, or one of pty.omg
 alloc P_PENDING        := 120             # signals, a bit each: signal n is bit n - 1
-alloc P_BLOCKED        := 128
-alloc P_IGNORED        := 136
+alloc P_BLOCKED        := 128             # 136 is free
 alloc P_FX             := 144             # a page for its x87, SSE and AVX registers while it does not run
 alloc P_FDS            := 152             # FD_MAX entries: an open file, and 1 to close it on execve
 alloc P_START          := 1176            # the tick it was started at
@@ -38,7 +37,7 @@ alloc P_CHILD_SYSTEM   := 1208
 alloc P_UMASK          := 1216            # the permissions that its new files do not get
 alloc P_LENT           := 1224            # 1: a child runs in its memory, and it waits
 alloc P_BORROWS        := 1232            # 1: runs in its parent's memory, until execve or its end
-alloc P_HOME           := 1240            # P_CWD while a call has another one: see at_call
+alloc P_HOME           := 1240            # 1 more than P_CWD should be, while a call has another one
 alloc P_NAME           := 1248            # 16 bytes: the start of its name
 alloc P_WHEN           := 1264            # the time that utimes_want found
 alloc P_UID            := 1272            # who it runs as: see users.omg
@@ -51,8 +50,7 @@ alloc P_NGROUPS        := 1320            # and other groups that it is in, 2 by
 alloc P_GROUPS         := 1328
 alloc GROUPS_MAX       := 32
 alloc P_IDS_END        := 1392
-alloc P_CAUGHT         := 1392            # the signals that it has a handler for: see handlers.omg
-alloc P_SIGNALS        := 1400            # a page: those handlers, and what is known of signals that wait
+alloc P_SIGNALS        := 1400            # what all its threads share about signals: see handlers.omg
 alloc P_AGAIN          := 1408            # 1 more than the call that a signal has cut short, or 0
 alloc P_UNTIL          := 1416            # when that call was to stop waiting, or 0
 alloc P_MASK_KEPT      := 1424            # 1: P_BLOCKED is that of this call, and P_MASK_WAS comes back
@@ -66,8 +64,28 @@ alloc P_TRAP_ERR       := 1480
 alloc P_TRAP_AT        := 1488
 alloc P_STOPPED        := 1496            # the signal that has stopped it, or 0: see jobs.omg
 alloc P_NEWS           := 1504            # that it stopped or went on, until its parent has asked
-alloc P_SENT           := 1512            # signals to it and others at once, since its last fork began
-alloc P_SIZE           := 1520
+alloc P_LEAD           := 1512            # its first thread, which is the program: see threads.omg
+alloc P_THREADS        := 1520            # of the first one: how many threads there are
+alloc P_NEXT_THREAD    := 1528            # the list of them, which begins with the first
+alloc P_CLEAR_TID      := 1536            # where to say that this thread has ended, or 0
+alloc P_ROBUST         := 1544            # its list of locks that are to be given back then, or 0
+alloc P_LEFT           := 1552            # of the first one: 1 when only the others go on
+alloc P_ENDING         := 1560            # of the first one: 1 more than how the program ends, or 0
+alloc P_GONE_USER      := 1568            # of the first one: the ticks of threads that have ended
+alloc P_GONE_SYSTEM    := 1576
+alloc P_ABOUT          := 1584            # what is known of the signals in P_PENDING
+alloc P_LENDER         := 1592            # with P_BORROWS: the thread that waits
+alloc P_FUTEX_OF       := 1600            # what it waits for in futex: see futex.omg
+alloc P_FUTEX_AT       := 1608
+alloc P_FUTEX_BITS     := 1616
+alloc P_FUTEX_NEXT     := 1624
+alloc P_HELD           := 1632            # open files that a call of a thread is using
+alloc P_DIR_KEPT       := 1664            # 1 more than the directory that this call keeps: see dir_keep
+alloc P_ACTIVE         := 1672            # of the first one: how many threads have not begun to end
+alloc P_SENT           := 1680            # signals to its program and others at once, since its last fork began
+alloc P_SIZE           := 1688
+
+alloc HELD_MAX         := 4
 
 alloc P_RUNNING        := 1
 alloc P_ENDED          := 2
@@ -339,16 +357,64 @@ proc con_read_keys(p, dst, n) {
 # === Descriptors ============================================================
 
 proc fd_entry(p, fd) {
-    return p + P_FDS + fd * FD_ENTRY
+    return __peek64(p + P_LEAD) + P_FDS + fd * FD_ENTRY
 }
 
 # The open file of a descriptor, or 0.
-proc fd_ptr(p, fd) {
+proc fd_look(p, fd) {
     fd := (fd << 32) >> 32                  # an int
     if fd < 0 or fd >= FD_MAX {
         return 0
     }
     return __peek64(fd_entry(p, fd))
+}
+
+# The same for a call that program p makes. Another thread can close it at any
+# moment. So where there are threads, the call has the file as if it were one more
+# descriptor, until it is over (files_let_go).
+proc fd_ptr(p, fd) {
+    alloc d := fd_look(p, fd)
+    if __peek64(__peek64(p + P_LEAD) + P_THREADS) == 1 {
+        return d
+    }
+    alloc flags := hal_irq_save()
+    d := fd_look(p, fd)
+    if d != 0 { call_hold(p, d) }
+    hal_irq_restore(flags)
+    return d
+}
+
+proc call_hold(p, d) {
+    alloc i := 0
+    loop i < HELD_MAX {
+        alloc held := __peek64(p + P_HELD + i * 8)
+        if held == d {
+            return 0
+        }
+        if held == 0 {
+            __poke64(p + P_HELD + i * 8, d)
+            __poke64(d + FD_REFS, __peek64(d + FD_REFS) + 1)
+            return 0
+        }
+        i += 1
+    }
+    kernel_panic("a system call uses more open files than it may")
+    return 0
+}
+
+# The call no longer uses its files.
+proc files_let_go(p) {
+    alloc i := 0
+    loop i < HELD_MAX {
+        alloc d := __peek64(p + P_HELD + i * 8)
+        if d == 0 {
+            return 0
+        }
+        __poke64(p + P_HELD + i * 8, 0)
+        file_put(d)
+        i += 1
+    }
+    return 0
 }
 
 # The lowest free descriptor from `from` on, or an error.
@@ -395,19 +461,32 @@ proc file_put(d) {
 
 # Point descriptor `fd`, which is free, at an open file.
 proc fd_set(p, fd, d, close_on_exec) {
+    alloc flags := hal_irq_save()
     file_hold(d)
     __poke64(fd_entry(p, fd), d)
     __poke64(fd_entry(p, fd) + 8, close_on_exec != 0)
+    hal_irq_restore(flags)
+    return fd
+}
+
+# The same for the lowest free one from `from` on. Returns it, or an error.
+proc fd_put(p, from, d, close_on_exec) {
+    alloc flags := hal_irq_save()
+    alloc fd := fd_unused(p, from)
+    if fd >= 0 { fd_set(p, fd, d, close_on_exec) }
+    hal_irq_restore(flags)
     return fd
 }
 
 # Take a descriptor away. The file is closed with the last one.
 proc fd_drop(p, fd) {
+    alloc flags := hal_irq_save()
     alloc d := __peek64(fd_entry(p, fd))
+    __poke64(fd_entry(p, fd), 0)
+    hal_irq_restore(flags)
     if d == 0 {
         return 0
     }
-    __poke64(fd_entry(p, fd), 0)
     return file_put(d)
 }
 
@@ -441,11 +520,10 @@ proc proc_to_root(k) {
     alloc flags := hal_irq_save()
     alloc p := proc_list
     loop p != 0 {
-        if __peek64(p + P_CWD) >> NODE_SHIFT == k { __poke64(p + P_CWD, fs_hold(FS_ROOT)) }
-        if __peek64(p + P_HOME) >> NODE_SHIFT == k { __poke64(p + P_HOME, fs_hold(FS_ROOT)) }
+        if prog_dir(p) >> NODE_SHIFT == k { prog_put(p, P_CWD, fs_hold(FS_ROOT)) }
         alloc fd := 0
         loop fd < FD_MAX {
-            alloc d := fd_ptr(p, fd)
+            alloc d := fd_look(p, fd)
             if d != 0 {
                 if __peek64(d + FD_KIND) == FD_DIR and __peek64(d + FD_FILE) >> NODE_SHIFT == k {
                     __poke64(d + FD_FILE, fs_hold(FS_ROOT))
@@ -936,8 +1014,12 @@ proc proc_new() {
     __poke64(p + P_BUF, pmm_alloc_page())
     __poke64(p + P_FX, pmm_alloc_page())
     __poke64(p + P_SIGNALS, kcalloc(SIGNALS_SIZE))
+    __poke64(p + P_ABOUT, kcalloc(ABOUTS_SIZE))
     __poke64(p + P_SLOT, -1)
-    if __peek64(p + P_PATH) == 0 or __peek64(p + P_BUF) == 0 or __peek64(p + P_FX) == 0 or __peek64(p + P_SIGNALS) == 0 {
+    __poke64(p + P_LEAD, p)
+    __poke64(p + P_THREADS, 1)
+    __poke64(p + P_ACTIVE, 1)
+    if __peek64(p + P_PATH) == 0 or __peek64(p + P_BUF) == 0 or __peek64(p + P_FX) == 0 or __peek64(p + P_SIGNALS) == 0 or __peek64(p + P_ABOUT) == 0 {
         proc_discard(p)
         return 0
     }
@@ -954,6 +1036,7 @@ proc proc_discard(p) {
     }
     as_free(__peek64(p + P_AS))
     if __peek64(p + P_FX) != 0 { pmm_free_page(__peek64(p + P_FX)) }
+    kfree(__peek64(p + P_ABOUT))
     kfree(__peek64(p + P_SIGNALS))
     kfree(__peek64(p + P_PATH))
     return kfree(p)
@@ -1123,8 +1206,10 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     __poke64(sched_slot_ptr(__peek64(c + P_SLOT)) + TASK_FS, __peek64(sched_slot_ptr(sched_self()) + TASK_FS))
     cpu_fxsave(__peek64(c + P_FX))          # the kernel has left the registers alone
     cstr_copy(__peek64(c + P_PATH), __peek64(p + P_PATH), PATH_MAX)
-    __poke64(c + P_CWD, fs_hold(__peek64(p + P_CWD)))
-    __poke64(c + P_PARENT, p)
+    fs_enter()                              # another thread may be changing it
+    __poke64(c + P_CWD, fs_hold(prog_dir(p)))
+    fs_leave()
+    __poke64(c + P_PARENT, __peek64(p + P_LEAD))
     __poke64(c + P_UMASK, __peek64(p + P_UMASK))
     user_copy(c, p)
     signals_copy(c, p)
@@ -1134,6 +1219,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
         __poke32(__peek64(p + P_BUF), __peek64(c + P_PID))
         uvm_copy(space, __peek64(p + P_BUF), upid, 4, UVM_WRITE)
     }
+    flags := hal_irq_save()
     alloc fd := 0
     loop fd < FD_MAX {
         alloc d := __peek64(fd_entry(p, fd))
@@ -1142,6 +1228,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
         }
         fd += 1
     }
+    hal_irq_restore(flags)
     if borrow == 0 {
         return proc_fork_start(p, c)
     }
@@ -1149,12 +1236,16 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     # The child runs on the memory of its parent, which has to stand still until
     # the child has another program in it or has ended.
     __poke64(c + P_BORROWS, 1)
+    __poke64(c + P_LENDER, p)
     flags := hal_irq_save()
     __poke64(p + P_LENT, 1)
     alloc pid := proc_fork_start(p, c)
     loop __peek64(p + P_LENT) != 0 and __peek64(p + P_KILL) == 0 {
         sched_wait(CHAN_CHILD, -1)
     }
+    # If this thread is about to end, the child must not tell it anything later.
+    if __peek64(p + P_LENT) != 0 and __peek64(c + P_LENDER) == p { __poke64(c + P_LENDER, 0) }
+    __poke64(p + P_LENT, 0)
     hal_irq_restore(flags)
     return pid
 }
@@ -1182,11 +1273,12 @@ proc proc_fork_start(p, c) {
 # This program has left the memory that it had from its parent.
 proc proc_give_back(p) {
     alloc flags := hal_irq_save()
-    alloc parent := __peek64(p + P_PARENT)
-    if __peek64(p + P_BORROWS) != 0 and parent != 0 {
-        __poke64(parent + P_LENT, 0)
+    alloc lender := __peek64(p + P_LENDER)
+    if lender != 0 {
+        __poke64(lender + P_LENT, 0)
         sched_wake(CHAN_CHILD)
     }
+    __poke64(p + P_LENDER, 0)
     __poke64(p + P_BORROWS, 0)
     hal_irq_restore(flags)
     return 0
@@ -1209,6 +1301,13 @@ proc proc_exec(p, frame, path, a) {
         }
     }
     of_put(f)
+    if space > 0 {
+        p := threads_end(p)
+        if p == 0 {
+            as_free(space)
+            space := 0 - EINTR                  # this thread ends on its way back
+        }
+    }
     if space <= 0 {
         kfree(full)
         return space
@@ -1219,6 +1318,8 @@ proc proc_exec(p, frame, path, a) {
     alloc s := sched_slot_ptr(sched_self())
     alloc flags := hal_irq_save()
     __poke64(p + P_AS, space)
+    __poke64(p + P_CLEAR_TID, 0)
+    __poke64(p + P_ROBUST, 0)
     __poke64(s + TASK_CR3, virt_to_phys(__peek64(space + AS_PML4)))
     __write_cr3(__peek64(s + TASK_CR3))
     __poke64(s + TASK_FS, 0)
@@ -1264,12 +1365,17 @@ proc proc_exit_code(p) {
     return status >> 8
 }
 
-# End the current program. `status` is what its parent will see: the exit code
-# times 256, or the signal that ended it. Runs on its own kernel stack; does not
-# return.
+# End the current program, with all its threads. `status` is what its parent will
+# see: the exit code times 256, or the signal that ended it. Runs on its own kernel
+# stack; does not return.
 proc proc_exit(status) {
     hal_irq_on()
-    alloc p := proc_current()
+    prog_end(proc_current(), status)
+    return thread_exit(status)
+}
+
+# The last thread of a program has ended: give back all that it had.
+proc proc_finish(p, status) {
     alloc fd := 0
     loop fd < FD_MAX {
         fd_drop(p, fd)
@@ -1302,7 +1408,7 @@ proc proc_exit(status) {
 }
 
 proc proc_exit_killed() {
-    return proc_exit(__peek64(proc_current() + P_KILL) & 127)
+    return thread_exit(__peek64(proc_current() + P_KILL) & 127)
 }
 
 # Tell whoever is concerned that a program has ended. Its object stays until its
@@ -1310,10 +1416,8 @@ proc proc_exit_killed() {
 # When init ends, all the others are ended too: nobody looks after them now, and
 # the desktop needs the screen. Called with interrupts off.
 proc proc_ended(p, status) {
-    alloc task := sched_slot_ptr(__peek64(p + P_SLOT))
-    alloc user := __peek64(task + TASK_USER)
-    __poke64(p + P_USER, user)
-    __poke64(p + P_SYSTEM, __peek64(task + TASK_TICKS) - user)
+    __poke64(p + P_USER, proc_ticks(p, 1))
+    __poke64(p + P_SYSTEM, proc_ticks(p, 0))
     __poke64(p + P_STATUS, status)
     __poke64(p + P_STATE, P_ENDED)
     alloc c := proc_list
@@ -1352,9 +1456,18 @@ proc proc_ended(p, status) {
 # end the task). What the program held cannot be trusted, so it is not freed.
 proc proc_abandon(p) {
     alloc flags := hal_irq_save()
+    alloc lead := __peek64(p + P_LEAD)
     __poke64(sched_slot_ptr(sched_self()) + TASK_FX, 0)
     __poke64(sched_slot_ptr(sched_self()) + TASK_PROC, 0)
-    proc_ended(p, SIGSEGV)
+    prog_end(p, SIGSEGV)
+    if p != lead {
+        thread_forget(p)
+        sched_wake(lead)
+    } elif __peek64(p + P_THREADS) == 1 {
+        proc_ended(p, SIGSEGV)
+    } else {
+        __poke64(p + P_LEFT, LEFT_BROKEN)       # the last of the others says that it is over
+    }
     hal_irq_restore(flags)
     return 0
 }
@@ -1366,11 +1479,12 @@ proc proc_kill(p) {
 
 proc proc_end_by(p, sig) {
     alloc flags := hal_irq_save()
-    if __peek64(p + P_STATE) == P_RUNNING {
-        if __peek64(p + P_KILL) == 0 {
-            __poke64(p + P_KILL, sig)
-        }
-        sched_wake_slot(__peek64(p + P_SLOT))
+    alloc lead := __peek64(p + P_LEAD)
+    if __peek64(lead + P_STATE) == P_RUNNING {
+        if __peek64(lead + P_ENDING) == 0 { __poke64(lead + P_ENDING, sig + 1) }
+        threads_kill(lead, sig)
+        if __peek64(lead + P_KILL) == 0 { __poke64(lead + P_KILL, sig) }
+        sched_wake_slot(__peek64(lead + P_SLOT))
     }
     hal_irq_restore(flags)
     return 0
@@ -1397,6 +1511,7 @@ proc proc_free(p) {
         }
     }
     hal_irq_restore(flags)
+    kfree(__peek64(p + P_ABOUT))
     kfree(__peek64(p + P_SIGNALS))
     kfree(__peek64(p + P_PATH))
     return kfree(p)
@@ -1420,12 +1535,13 @@ proc proc_on_return(frame) {
         if p == 0 {
             return frame
         }
-        if called_away(p) == 0 and __peek64(p + P_AGAIN) == 0 {
+        alloc lead := __peek64(p + P_LEAD)
+        if called_away(p) == 0 and __peek64(p + P_AGAIN) == 0 and __peek64(lead + P_STOPPED) == 0 {
             return frame
         }
         klock_have()                            # after a system call it may not
-        signals_on_return(p, frame)
-        more := __peek64(p + P_STOPPED) != 0 and __peek64(p + P_KILL) == 0
+        if __peek64(lead + P_STOPPED) == 0 { signals_on_return(p, frame) }
+        more := __peek64(lead + P_STOPPED) != 0 and __peek64(p + P_KILL) == 0
         if more != 0 { frame := proc_stand_still(frame) }
     }
     if __peek64(p + P_KILL) == 0 {
@@ -1448,7 +1564,7 @@ proc proc_on_fault(frame, cr2) {
     alloc vec := __peek64(frame + IFRAME_VEC)
     alloc space := __peek64(p + P_AS)
     alloc oom := 0
-    __poke64(space + AS_BUS, 0)
+    uvm_why_not(0, 0)
     if vec == VEC_PF {
         alloc err := __peek64(frame + IFRAME_ERR)
         alloc how := UVM_READ
@@ -1456,12 +1572,13 @@ proc proc_on_fault(frame, cr2) {
         if (err & 16) != 0 { how := UVM_EXEC }
         # Bit 0: the page was there, so it was the access that was wrong. A write
         # may be to a page that is shared since a fork.
-        if (err & 1) == 0 or how == UVM_WRITE {
+        # And another thread may just have been allowed what this one was not.
+        if (err & 1) == 0 or how == UVM_WRITE or __peek64(space + AS_THREADS) != 0 {
             # Clearing or copying a page takes a while, and nobody has to wait
             # for that.
             hal_irq_on()
             alloc page := as_page(space, cr2, how)
-            if page == 0 and __peek64(space + AS_OOM) != 0 {
+            if page == 0 and uvm_why(TASK_OOM) != 0 {
                 # The program tries again, and gets here once more if need be.
                 page := uvm_reclaim()
                 oom := page == 0
@@ -1479,7 +1596,7 @@ proc proc_on_fault(frame, cr2) {
             return frame
         }
         fault_describe(frame, cr2)
-        alloc bus := __peek64(space + AS_BUS)
+        alloc bus := uvm_why(TASK_BUS)
         if bus == MAP_BEHIND {
             fault_cat(", past the file's end")
         } elif bus == 0 - ENOSPC {

@@ -25,6 +25,9 @@
 #     forget that before a page gets another use (core_forget).
 #   * The kernel uses the address of such a page only as long as interrupts are off
 #     (uvm_there), because maps_walk waits for the kernel lock before it goes on.
+#
+# A program with threads keeps to the same order for all of its memory, because its
+# own threads can do these things to each other.
 
 alloc PTE_FILE         := 0x200                   # the page is the file's, not a copy
 
@@ -41,12 +44,63 @@ proc maps_enter(space) {
         return 0
     }
     fs_enter()
-    return 1
+    maps_say(space, 1)
+    return space
 }
 
-proc maps_done(held) {
-    if held != 0 { fs_leave() }
+proc maps_done(space) {
+    if space != 0 {
+        maps_say(space, -1)
+        fs_leave()
+    }
     return 0
+}
+
+# From here on faults of other threads wait. With interrupts off, because one may be
+# in the middle of something on another core.
+proc maps_say(space, more) {
+    alloc flags := hal_irq_save()
+    __poke64(space + AS_CHANGING, __peek64(space + AS_CHANGING) + more)
+    hal_irq_restore(flags)
+    return 0
+}
+
+# A second thread is about to run in this memory.
+proc maps_threads(space) {
+    if __peek64(space + AS_THREADS) != 0 {
+        return 0
+    }
+    fs_enter()
+    maps_join(space)
+    __poke64(space + AS_THREADS, 1)
+    return fs_leave()
+}
+
+# One more reason to be in the list of maps_first, and one less.
+proc maps_join(space) {
+    if __peek64(space + AS_FILES) == 0 {
+        __poke64(space + AS_NEXT, maps_first)
+        maps_first := space
+    }
+    __poke64(space + AS_FILES, __peek64(space + AS_FILES) + 1)
+    return 0
+}
+
+proc maps_part(space) {
+    alloc left := __peek64(space + AS_FILES) - 1
+    __poke64(space + AS_FILES, left)
+    if left != 0 {
+        return 0
+    }
+    alloc at := maps_first
+    if at == space {
+        maps_first := __peek64(space + AS_NEXT)
+        return 0
+    }
+    loop __peek64(at + AS_NEXT) != space {
+        at := __peek64(at + AS_NEXT)
+    }
+    return __poke64(at + AS_NEXT, __peek64(space + AS_NEXT))
 }
 
 # === Areas and Their Files ==================================================
@@ -57,29 +111,12 @@ proc map_hold(space, f, flags) {
     __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1)
     __poke64(f + OF_MAPS, __peek64(f + OF_MAPS) + 1)
     if (flags & AREA_SHARED) != 0 { __poke64(f + OF_SHARED, __peek64(f + OF_SHARED) + 1) }
-    if __peek64(space + AS_FILES) == 0 {
-        __poke64(space + AS_NEXT, maps_first)
-        maps_first := space
-    }
-    __poke64(space + AS_FILES, __peek64(space + AS_FILES) + 1)
-    return 0
+    return maps_join(space)
 }
 
 # And one less. Its pages are out of the tables already.
 proc map_drop(space, f, flags) {
-    alloc left := __peek64(space + AS_FILES) - 1
-    __poke64(space + AS_FILES, left)
-    if left == 0 {
-        alloc at := maps_first
-        if at == space {
-            maps_first := __peek64(space + AS_NEXT)
-        } else {
-            loop __peek64(at + AS_NEXT) != space {
-                at := __peek64(at + AS_NEXT)
-            }
-            __poke64(at + AS_NEXT, __peek64(space + AS_NEXT))
-        }
-    }
+    maps_part(space)
     __poke64(f + OF_MAPS, __peek64(f + OF_MAPS) - 1)
     if (flags & AREA_SHARED) != 0 {
         of_clear_tail(f)
@@ -96,6 +133,11 @@ proc maps_leave(space) {
         return 0
     }
     fs_enter()
+    if __peek64(space + AS_THREADS) != 0 {
+        as_late_free(space)
+        __poke64(space + AS_THREADS, 0)
+        maps_part(space)
+    }
     alloc i := 0
     loop i < __peek64(space + AS_NAREAS) {
         alloc a := as_area(space, i)
@@ -131,27 +173,37 @@ proc map_add(space, start, end, flags, f, off) {
 # === Pages ==================================================================
 
 # What as_page does where an area shows a file.
-proc map_page(space, a, page, how) {
+proc map_page(space, page, how) {
     if (__get_rflags() & 0x200) == 0 {
         alloc there := uvm_there(space, page, how)
-        __poke64(space + AS_OOM, there == 0)
+        uvm_why_not(there == 0, 0)
         return there
     }
     fs_enter()
-    alloc mem := map_page_now(space, a, page, how)
+    alloc mem := 0
+    alloc again := 0
+    alloc a := as_find(space, page)             # another thread may have changed it
+    if a != 0 {
+        if __peek64(a + AREA_FILE) == 0 {
+            again := 1
+        } elif area_allows(a, how) != 0 {
+            mem := map_page_now(space, a, page, how)
+        }
+    }
     fs_leave()
+    if again != 0 {
+        return as_page(space, page, how)
+    }
     return mem
 }
 
 alloc MAP_BEHIND       := 1                       # behind the end of the file
 
-proc map_failed(space, err) {
+proc map_failed(err) {
     if err == 0 - ENOMEM {
-        __poke64(space + AS_OOM, 1)
-    } else {
-        __poke64(space + AS_BUS, err)
+        return uvm_why_not(1, 0)
     }
-    return 0
+    return uvm_why_not(0, err)
 }
 
 # The page of block i of a file that programs share, or an error.
@@ -190,15 +242,15 @@ proc map_page_now(space, a, page, how) {
         }
     }
     if pmm_free_pages < UVM_KEEP_FREE {
-        return map_failed(space, 0 - ENOMEM)
+        return map_failed(0 - ENOMEM)
     }
     alloc v := __peek64(f + OF_VOL)
     alloc at := page - __peek64(a + AREA_START) + __peek64(a + AREA_OFF)
     if at >= __peek64(f + OF_LEN) {
-        return map_failed(space, MAP_BEHIND)
+        return map_failed(MAP_BEHIND)
     }
     if __peek64(v + V_DEAD) != 0 {
-        return map_failed(space, 0 - EIO)
+        return map_failed(0 - EIO)
     }
     alloc i := __lsr(at, 12)
     alloc copy := 0                             # 1: `mem` is for this program alone
@@ -223,7 +275,7 @@ proc map_page_now(space, a, page, how) {
     }
     if mem == 0 { mem := 0 - ENOMEM }
     if mem < 0 and mem > -4096 {
-        return map_failed(space, mem)
+        return map_failed(mem)
     }
 
     alloc bits := PTE_U
@@ -234,21 +286,22 @@ proc map_page_now(space, a, page, how) {
         bits := bits | PTE_FILE
         if how == UVM_WRITE { bits := bits | PTE_W }
         if pmm_share(mem) == 0 {
-            return map_failed(space, 0 - ENOMEM)
+            return map_failed(0 - ENOMEM)
         }
     }
     # Reading the file can have taken pages from this program.
     pte := as_pte(space, page)
     e := 0
     if pte != 0 { e := __peek64(pte) }
-    if vmm_map(__peek64(space + AS_PML4), page, virt_to_phys(mem), bits) == 0 {
+    if as_map(space, page, virt_to_phys(mem), bits) == 0 {
         pmm_free_page(mem)
-        return map_failed(space, 0 - ENOMEM)
+        return map_failed(0 - ENOMEM)
     }
     if (e & PTE_P) != 0 {
+        as_forget(space)
         as_drop(space, phys_to_virt(e & PTE_ADDR_MASK))
     } else {
-        __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
+        as_count(space, 1)
     }
     if copy == 0 and how != UVM_WRITE { map_near(space, a, page, i, bits) }
     return mem
@@ -294,11 +347,11 @@ proc map_near(space, a, page, i, bits) {
             if pmm_share(mem) == 0 {
                 break
             }
-            if vmm_map(__peek64(space + AS_PML4), va, virt_to_phys(mem), bits) == 0 {
+            if as_map(space, va, virt_to_phys(mem), bits) == 0 {
                 pmm_free_page(mem)
                 break
             }
-            __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
+            as_count(space, 1)
         }
         k += 1
     }
@@ -437,12 +490,14 @@ proc maps_drop_clean() {
 # and may be used that way now, or 0. Interrupts are off, and the address is only
 # good until they are on.
 proc uvm_there(space, va, how) {
+    if __peek64(space + AS_CHANGING) != 0 {
+        return 0
+    }
     alloc a := as_find(space, va)
     if a == 0 {
         return 0
     }
-    alloc flags := __peek64(a + AREA_FLAGS)
-    if (flags & AREA_NONE) != 0 or (how == UVM_WRITE and (flags & AREA_WRITE) == 0) {
+    if area_allows(a, how) == 0 {
         return 0
     }
     alloc pte := as_pte(space, va)
@@ -462,7 +517,7 @@ proc uvm_bring(space, va, how) {
     if as_page(space, va, how) != 0 {
         return 1
     }
-    if __peek64(space + AS_OOM) == 0 or uvm_reclaim() == 0 {
+    if uvm_why(TASK_OOM) == 0 or uvm_reclaim() == 0 {
         return 0
     }
     return as_page(space, va, how) != 0
@@ -603,6 +658,14 @@ proc sys_mmap(p, want, size, prot, flags, fd, off) {
     }
 
     alloc space := __peek64(p + P_AS)
+    alloc held := maps_enter(space)
+    alloc r := map_place(space, want, bytes, access, flags, f, off)
+    maps_done(held)
+    return r
+}
+
+# Find a place for it, and put it there.
+proc map_place(space, want, bytes, access, flags, f, off) {
     if (flags & (MAP_FIXED | MAP_NOREPLACE)) != 0 {
         if (want & 4095) != 0 {
             return 0 - EINVAL
@@ -625,7 +688,7 @@ proc sys_mmap(p, want, size, prot, flags, fd, off) {
         }
     }
 
-    if f == 0 and kind == MAP_PRIVATE {
+    if f == 0 and (access & AREA_SHARED) == 0 {
         if as_add(space, want, want + bytes, access) == 0 {
             return 0 - ENOMEM
         }
@@ -763,16 +826,23 @@ proc sys_msync(p, start, size, flags) {
     alloc end := start + ((size + 4095) & (-4096))
     alloc r := 0
     loop at < end {
+        alloc held := maps_enter(space)
         alloc a := map_next(space, at, end)
+        alloc f := 0
+        if a != 0 {
+            if __peek64(a + AREA_START) > at { r := 0 - ENOMEM }     # but the rest all the same
+            f := __peek64(a + AREA_FILE)
+            if (__peek64(a + AREA_FLAGS) & AREA_SHARED) == 0 or (flags & MS_SYNC) == 0 { f := 0 }
+            if f != 0 { __poke64(f + OF_REFS, __peek64(f + OF_REFS) + 1) }
+            at := __peek64(a + AREA_END)
+        }
+        maps_done(held)
         if a == 0 {
             return 0 - ENOMEM
         }
-        if __peek64(a + AREA_START) > at { r := 0 - ENOMEM }     # but the rest all the same
-        alloc f := __peek64(a + AREA_FILE)
-        alloc shared := __peek64(a + AREA_FLAGS) & AREA_SHARED
-        at := __peek64(a + AREA_END)
-        if f != 0 and shared != 0 and (flags & MS_SYNC) != 0 {
+        if f != 0 {
             alloc saved := of_settle(f)
+            of_put(f)
             if saved != 0 { return saved }
         }
     }
@@ -924,6 +994,7 @@ proc map_resize(space, old, old_size, new_size, flags, want) {
         as_unmap_now(space, want, want + new_size)
         return 0 - ENOMEM
     }
+    as_forget(space)
     as_unmap_now(space, old, end)
     as_join(space)
     return want
@@ -941,7 +1012,7 @@ proc map_move_pages(space, from, to, n) {
         }
         alloc e := __peek64(pte)
         if (e & PTE_P) != 0 {
-            if vmm_map(__peek64(space + AS_PML4), to + at, e & PTE_ADDR_MASK, e & (-1 ^ PTE_ADDR_MASK)) == 0 {
+            if as_map(space, to + at, e & PTE_ADDR_MASK, e & (-1 ^ PTE_ADDR_MASK)) == 0 {
                 return 0
             }
             __poke64(pte, 0)

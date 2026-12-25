@@ -15,7 +15,8 @@
 # === Paths ==================================================================
 
 # Copy a path into the program's kernel buffer. Returns its address, or an
-# error. It means something in directory P_CWD. The only links there are, some
+# error. It means something in directory P_CWD, which stays the same until the call
+# is over. The only links there are, some
 # in /proc, are followed.
 proc path_get(p, uva) {
     return path_get_as(p, uva, 1)
@@ -36,6 +37,7 @@ proc path_get_as(p, uva, last) {
 }
 
 proc path_copy(p, uva) {
+    dir_keep(p)
     alloc buf := __peek64(p + P_BUF)
     alloc n := copy_cstr_from_user(__peek64(p + P_AS), buf, uva, PATH_MAX)
     if n < 0 {
@@ -78,15 +80,13 @@ alloc MS_RDONLY        := 1
 
 # A new open file with the lowest free descriptor. Returns that or an error.
 proc fd_open(p, kind, flags, file) {
-    alloc fd := fd_unused(p, 0)
-    if fd < 0 {
-        return fd
-    }
     alloc d := file_new(kind, flags, file)
     if d == 0 {
         return 0 - ENOMEM
     }
-    return fd_set(p, fd, d, flags & O_CLOEXEC)
+    alloc fd := fd_put(p, 0, d, flags & O_CLOEXEC)
+    if fd < 0 { kfree(d) }
+    return fd
 }
 
 # The permissions of something new that a program asked for with `mode`.
@@ -96,7 +96,7 @@ proc new_mode(p, mode) {
 
 proc sys_umask(p, mask) {
     alloc old := __peek64(p + P_UMASK)
-    __poke64(p + P_UMASK, mask & 0x1FF)
+    prog_put(p, P_UMASK, mask & 0x1FF)
     return old
 }
 
@@ -214,11 +214,7 @@ proc sys_dup(p, fd, from, flags) {
     if from < 0 or from >= FD_MAX {
         return 0 - EINVAL
     }
-    alloc new := fd_unused(p, from)
-    if new < 0 {
-        return new
-    }
-    return fd_set(p, new, d, flags & O_CLOEXEC)
+    return fd_put(p, from, d, flags & O_CLOEXEC)
 }
 
 proc sys_dup2(p, fd, new, flags) {
@@ -231,8 +227,13 @@ proc sys_dup2(p, fd, new, flags) {
     if fd == new {
         return new
     }
-    fd_drop(p, new)
-    return fd_set(p, new, d, flags & O_CLOEXEC)
+    # It takes the place in one step, or another thread could get it for a new file.
+    alloc irq := hal_irq_save()
+    alloc was := __peek64(fd_entry(p, new))
+    fd_set(p, new, d, flags & O_CLOEXEC)
+    hal_irq_restore(irq)
+    if was != 0 { file_put(was) }
+    return new
 }
 
 proc sys_read(p, fd, ubuf, n) {
@@ -380,7 +381,7 @@ proc sys_write(p, fd, ubuf, n) {
     if kind == FD_SOCKET or kind == FD_LOCAL {
         return sock_send(p, d, ubuf, n, 0, 0, 0, 0)
     }
-    if n == 0 {
+    if n == 0 and kind != FD_DEVICE {
         return 0
     }
     alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
@@ -791,7 +792,7 @@ proc sys_symlink(p, utarget, upath) {
 }
 
 proc sys_rename(p, uold, unew) {
-    alloc cwd := __peek64(p + P_CWD)
+    alloc cwd := dir_keep(p)
     return rename_between(p, cwd, uold, cwd, unew, 1)
 }
 
@@ -1021,6 +1022,13 @@ proc sys_fsync(p, fd) {
     return of_settle(__peek64(d + FD_FILE))
 }
 
+# Interrupts are on, and the filesystem is locked.
+proc prog_go_to(p, dir) {
+    alloc old := prog_dir(p)
+    prog_put(p, P_CWD, fs_hold(dir))
+    return fs_unhold(old)
+}
+
 proc sys_chdir(p, upath) {
     alloc path := path_get(p, upath)
     if path < 0 {
@@ -1034,8 +1042,7 @@ proc sys_chdir(p, upath) {
         } elif fs_may(r, MAY_RUN) == 0 {
             r := 0 - EACCES
         } else {
-            fs_unhold(__peek64(p + P_CWD))
-            __poke64(p + P_CWD, fs_hold(r))
+            prog_go_to(p, r)
             r := 0
         }
     }
@@ -1045,7 +1052,7 @@ proc sys_chdir(p, upath) {
 
 proc sys_getcwd(p, ubuf, n) {
     alloc buf := __peek64(p + P_BUF)
-    alloc len := fs_path_of(__peek64(p + P_CWD), buf, PAGE_SIZE)
+    alloc len := fs_path_of(dir_keep(p), buf, PAGE_SIZE)
     if len < 0 or len + 1 > n {
         return 0 - ERANGE
     }
@@ -1464,7 +1471,7 @@ proc poll_ready(p, fd) {
         return pty_poll(d)
     }
     if kind == FD_SIGNAL {
-        return (__peek64(p + P_PENDING) & __peek64(d + FD_FILE)) != 0
+        return (pending_for(p) & __peek64(d + FD_FILE)) != 0
     }
     if kind == FD_EVENTS {
         return ev_has(__peek64(d + FD_FILE)) | POLL_OUT
@@ -1524,6 +1531,7 @@ proc poll_until(p, buf, n, ticks) {
         alloc seen := poll_events
         alloc i := 0
         loop i < n {
+            if __peek64(p + P_HELD) != 0 { files_let_go(p) }
             alloc e := buf + i * 8
             alloc got := 0
             if __peek32(e) < 0x80000000 {       # a negative one is left out
@@ -1612,13 +1620,13 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 32  { return sys_dup(p, a, 0, 0) }
     if nr == 33  { return sys_dup2(p, a, b, 0) }
     if nr == 35  { return sys_nanosleep(p, a, b) }
-    if nr == 39  { return __peek64(p + P_PID) }
+    if nr == 39  { return prog_pid(p) }
     if nr == 57  { return proc_fork(p, frame) }
     if nr == 58  { return proc_fork_with(p, frame, 0, 1) }      # vfork
     if nr == 59  { return sys_execve(p, frame, a, b, c) }
-    if nr == 60  { return proc_exit((a & 255) << 8) }
+    if nr == 60  { return thread_exit((a & 255) << 8) }
     if nr == 61  { return sys_wait4(p, a, b, c, r10) }
-    if nr == 62  { return sys_kill(p, a, b, SI_USER) }
+    if nr == 62  { return sys_kill(p, a, b) }
     if nr == 72  { return sys_fcntl(p, a, b, c) }
     if nr == 73  { return sys_flock(p, a, b) }
     if nr == 74 or nr == 75 { return sys_fsync(p, a) }
@@ -1697,6 +1705,9 @@ proc syscall_dispatch(frame) {
     alloc nr := __peek64(frame + IFRAME_RAX)
     __sti()                                 # not hal_irq_on: see isr_dispatch
     alloc r := syscall_run(p, nr, __peek64(frame + IFRAME_RDI), __peek64(frame + IFRAME_RSI), __peek64(frame + IFRAME_RDX), __peek64(frame + IFRAME_R10), __peek64(frame + IFRAME_R8), __peek64(frame + IFRAME_R9), frame)
+    p := proc_current()                     # execve in a thread: see threads_end
+    if __peek64(p + P_HELD) != 0 { files_let_go(p) }
+    if __peek64(p + P_DIR_KEPT) != 0 { dir_let_go(p) }
     signals_make_room(p)
     if r == 0 - ENOSYS { call_is_missing(p, nr) }
     # Most calls end without the kernel lock: what is left to do is only about this

@@ -1,0 +1,413 @@
+# tools/os/kernel/futex.omg
+#
+# What the locks of threads wait on (raw-mode x86-64).
+#
+# A lock is a word in the memory of programs. Taking one that is free, or giving
+# back one that nobody waits for, needs no system call. For the rest there is futex:
+# a thread sleeps if the word still has the value that it has just seen, and another
+# one that has changed it wakes sleepers.
+#
+# Looking at the word and going to sleep is one step for all others that make this
+# call, because interrupts are off. A thread that changes the word on another core
+# in that moment calls futex next, and finds the sleeper.
+#
+# Two threads mean the same word if it is at the same place of the same file, for
+# memory that programs share, or at the same address of the same memory.
+
+alloc FUTEX_WAIT       := 0
+alloc FUTEX_WAKE       := 1
+alloc FUTEX_REQUEUE    := 3
+alloc FUTEX_CMP_MOVE   := 4               # FUTEX_CMP_REQUEUE
+alloc FUTEX_WAKE_OP    := 5
+alloc FUTEX_WAIT_BITS  := 9
+alloc FUTEX_WAKE_BITS  := 10
+alloc FUTEX_PRIVATE    := 128             # only threads of one program use the word
+alloc FUTEX_REALTIME   := 256
+alloc FUTEX_ALL_BITS   := 0xFFFFFFFF
+
+alloc FUTEX_HAS_WAITERS := 0x80000000
+alloc FUTEX_OWNER_DIED := 0x40000000
+alloc FUTEX_OWNER      := 0x3FFFFFFF
+
+alloc futex_first      := 0               # the threads that sleep here, in the order they came
+alloc futex_of         := 0               # results of futex_key, good while interrupts are off:
+alloc futex_at         := 0               # the file or the memory, and the place in it
+
+# Which word the address `at` of a program means. 0 when that cannot be told now,
+# because another thread is changing the program's memory. Interrupts are off.
+proc futex_key(space, at) {
+    if __peek64(space + AS_CHANGING) != 0 {
+        return 0
+    }
+    futex_of := space
+    futex_at := at
+    alloc a := as_find(space, at)
+    if a != 0 {
+        if (__peek64(a + AREA_FLAGS) & AREA_SHARED) != 0 {
+            futex_of := __peek64(a + AREA_FILE)
+            futex_at := at - __peek64(a + AREA_START) + __peek64(a + AREA_OFF)
+        }
+    }
+    return 1
+}
+
+# Turn interrupts off, with the results of futex_key.
+proc futex_key_get(space, at) {
+    loop 1 {
+        hal_irq_off()
+        if futex_key(space, at) != 0 {
+            return 0
+        }
+        hal_irq_on()
+        fs_enter()                              # until the other thread is done
+        fs_leave()
+    }
+    return 0
+}
+
+# The kernel's address for the word at `at`, also with interrupts off and the results
+# of futex_key. 0, and interrupts are on, when the program has no such memory.
+proc futex_word(space, at, how) {
+    loop 1 {
+        futex_key_get(space, at)
+        alloc page := uvm_there(space, at, how)
+        if page != 0 {
+            return page + (at & 4095)
+        }
+        hal_irq_on()
+        if uvm_bring(space, at, how) == 0 {
+            return 0
+        }
+    }
+    return 0
+}
+
+proc futex_join(p) {
+    __poke64(p + P_FUTEX_NEXT, 0)
+    if futex_first == 0 {
+        futex_first := p
+        return 0
+    }
+    alloc last := futex_first
+    loop __peek64(last + P_FUTEX_NEXT) != 0 {
+        last := __peek64(last + P_FUTEX_NEXT)
+    }
+    return __poke64(last + P_FUTEX_NEXT, p)
+}
+
+# Take a thread out of the list. It no longer waits then.
+proc futex_leave(p) {
+    if futex_first == p {
+        futex_first := __peek64(p + P_FUTEX_NEXT)
+    } else {
+        alloc at := futex_first
+        loop __peek64(at + P_FUTEX_NEXT) != p {
+            at := __peek64(at + P_FUTEX_NEXT)
+        }
+        __poke64(at + P_FUTEX_NEXT, __peek64(p + P_FUTEX_NEXT))
+    }
+    __poke64(p + P_FUTEX_OF, 0)
+    return 0
+}
+
+# Sleep while the word is `value`: at most `ticks`, or for ever if that is below 0.
+proc futex_wait(p, at, value, ticks, bits) {
+    alloc word := futex_word(__peek64(p + P_AS), at, UVM_READ)
+    if word == 0 {
+        return 0 - EFAULT
+    }
+    if __peek32(word) != (value & 0xFFFFFFFF) {
+        hal_irq_on()
+        return 0 - EAGAIN
+    }
+    __poke64(p + P_FUTEX_OF, futex_of)
+    __poke64(p + P_FUTEX_AT, futex_at)
+    __poke64(p + P_FUTEX_BITS, bits)
+    futex_join(p)
+    alloc until := 0
+    if ticks >= 0 { until := wait_until(p, ticks) }
+    alloc r := 0
+    loop __peek64(p + P_FUTEX_OF) != 0 and r == 0 {
+        alloc left := -1
+        if ticks >= 0 { left := max2(until - pit_ticks, 0) }
+        if called_away(p) != 0 {
+            r := CALL_AGAIN
+            if ticks >= 0 { r := CALL_AGAIN_ONLY }
+        } elif left == 0 {
+            r := 0 - ETIMEDOUT
+        } else {
+            sched_wait(p + P_FUTEX_OF, left)
+        }
+    }
+    if __peek64(p + P_FUTEX_OF) != 0 { futex_leave(p) } else { r := 0 }
+    hal_irq_on()
+    return r
+}
+
+# Wake at most n threads that sleep at the word (of, at) and wait for one of `bits`.
+# Returns how many. Interrupts are off.
+proc futex_wake_now(of, at, n, bits) {
+    alloc woken := 0
+    alloc t := futex_first
+    loop t != 0 and woken < n {
+        alloc next := __peek64(t + P_FUTEX_NEXT)
+        if __peek64(t + P_FUTEX_AT) == at and __peek64(t + P_FUTEX_OF) == of and (__peek64(t + P_FUTEX_BITS) & bits) != 0 {
+            futex_leave(t)
+            sched_wake_slot(__peek64(t + P_SLOT))
+            woken += 1
+        }
+        t := next
+    }
+    return woken
+}
+
+proc futex_wake(p, at, n, bits) {
+    futex_key_get(__peek64(p + P_AS), at)
+    alloc woken := futex_wake_now(futex_of, futex_at, n, bits)
+    hal_irq_on()
+    return woken
+}
+
+# Wake `n` threads that sleep at `at`, and let `more` others sleep on at `at2`. With
+# `value` at or above 0 only if the word is that.
+proc futex_move(p, at, n, more, at2, value) {
+    if n < 0 or more < 0 {
+        return 0 - EINVAL
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc word := 1
+    if value >= 0 {
+        word := futex_word(space, at, UVM_READ)
+        if word == 0 {
+            return 0 - EFAULT
+        }
+        if __peek32(word) != value {
+            hal_irq_on()
+            return 0 - EAGAIN
+        }
+    } else {
+        futex_key_get(space, at)
+    }
+    alloc of := futex_of
+    alloc place := futex_at
+    futex_key(space, at2)
+    alloc count := futex_wake_now(of, place, n, FUTEX_ALL_BITS)
+    alloc t := futex_first
+    alloc moved := 0
+    loop t != 0 and moved < more and count == n {
+        if __peek64(t + P_FUTEX_AT) == place and __peek64(t + P_FUTEX_OF) == of {
+            __poke64(t + P_FUTEX_OF, futex_of)
+            __poke64(t + P_FUTEX_AT, futex_at)
+            moved += 1
+        }
+        t := __peek64(t + P_FUTEX_NEXT)
+    }
+    hal_irq_on()
+    return count + moved
+}
+
+# Change the word at `at2` in one step, wake `n` threads at `at`, and if the word was
+# what `what` asks for, `n2` at `at2`. `what` has the operation, the comparison, and
+# 12 bits for each of their numbers.
+proc futex_wake_op(p, at, n, n2, at2, what) {
+    alloc op := __lsr(what, 28) & 7
+    alloc arg := (what << 40) >> 52             # 12 bits with a sign
+    if (what & 0x80000000) != 0 { arg := 1 << (arg & 31) }
+    alloc cmp := __lsr(what, 24) & 15
+    alloc than := (what << 52) >> 52
+    if op > 4 or cmp > 5 {
+        return 0 - ENOSYS
+    }
+    alloc space := __peek64(p + P_AS)
+    alloc word := futex_word(space, at2, UVM_WRITE)
+    if word == 0 {
+        return 0 - EFAULT
+    }
+    alloc was := 0
+    loop 1 {
+        was := __peek32(word)
+        alloc new := arg
+        if op == 1 { new := was + arg }
+        if op == 2 { new := was | arg }
+        if op == 3 { new := was & (-1 ^ arg) }
+        if op == 4 { new := was ^ arg }
+        if cpu_cmpxchg32(word, was, new & 0xFFFFFFFF) == was { break }
+    }
+    alloc of := futex_of
+    alloc place := futex_at
+    futex_key(space, at)
+    alloc count := futex_wake_now(futex_of, futex_at, n, FUTEX_ALL_BITS)
+    was := to_int(was)
+    alloc yes := was == than
+    if cmp == 1 { yes := was != than }
+    if cmp == 2 { yes := was < than }
+    if cmp == 3 { yes := was <= than }
+    if cmp == 4 { yes := was > than }
+    if cmp == 5 { yes := was >= than }
+    if yes { count += futex_wake_now(of, place, n2, FUTEX_ALL_BITS) }
+    hal_irq_on()
+    return count
+}
+
+# How long to wait, in ticks: -1 for ever, or an error below that. `at_time` is for a
+# time of the clock, and not a length.
+proc futex_ticks(p, utime, at_time, real) {
+    if utime == 0 {
+        return -1
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, utime, 16) == 0 {
+        return 0 - EFAULT
+    }
+    alloc seconds := __peek64(buf)
+    alloc ns := __peek64(buf + 8)
+    if time_to_ticks(seconds, ns) < 0 {
+        return 0 - EINVAL
+    }
+    if at_time == 0 {
+        return time_from_now(seconds, ns)
+    }
+    alloc now := clock_ns()
+    if real != 0 { now += clock_base_ms * 1_000_000 }
+    alloc left := max2(min2(seconds, 9_000_000_000) * 1_000_000_000 + ns - now, 0)
+    return time_from_now(__udiv(left, 1_000_000_000), __umod(left, 1_000_000_000))
+}
+
+proc sys_futex(p, at, what, value, utime, at2, value3) {
+    alloc op := what & 127
+    alloc known := op <= 1 or op == FUTEX_REQUEUE or op == FUTEX_CMP_MOVE or op == FUTEX_WAKE_OP or op == FUTEX_WAIT_BITS or op == FUTEX_WAKE_BITS
+    if known == 0 or ((what & FUTEX_REALTIME) != 0 and op != FUTEX_WAIT_BITS and op != FUTEX_WAIT) {
+        return 0 - ENOSYS                       # locks that lend priority
+    }
+    if (at & 3) != 0 {
+        return 0 - EINVAL
+    }
+    if __ult(at, USER_END) == 0 {
+        return 0 - EFAULT
+    }
+    alloc bits := FUTEX_ALL_BITS
+    if op == FUTEX_WAIT_BITS or op == FUTEX_WAKE_BITS {
+        bits := value3 & FUTEX_ALL_BITS
+        if bits == 0 {
+            return 0 - EINVAL
+        }
+    }
+    value := to_int(value)
+    if op == FUTEX_WAIT or op == FUTEX_WAIT_BITS {
+        alloc ticks := futex_ticks(p, utime, op == FUTEX_WAIT_BITS, what & FUTEX_REALTIME)
+        if ticks < -1 {
+            return ticks
+        }
+        return futex_wait(p, at, value, ticks, bits)
+    }
+    if op == FUTEX_WAKE or op == FUTEX_WAKE_BITS {
+        return futex_wake(p, at, max2(value, 1), bits)
+    }
+    if (at2 & 3) != 0 {
+        return 0 - EINVAL
+    }
+    if __ult(at2, USER_END) == 0 {
+        return 0 - EFAULT
+    }
+    if op == FUTEX_WAKE_OP {
+        return futex_wake_op(p, at, max2(value, 1), max2(to_int(utime), 1), at2, value3 & 0xFFFFFFFF)
+    }
+    alloc expect := -1
+    if op == FUTEX_CMP_MOVE { expect := value3 & 0xFFFFFFFF }
+    return futex_move(p, at, value, to_int(utime), at2, expect)
+}
+
+# === Locks of Threads That Have Ended =======================================
+#
+# A thread can keep a list of the locks that it has, for the case that it ends
+# without giving them back. Then the kernel marks each, and the next one that takes
+# it is told. The list is in the program's memory, so nothing in it is trusted.
+
+alloc ROBUST_SIZE      := 24              # next lock, how far the word is from it, one being taken
+alloc ROBUST_MOST      := 2048
+
+proc sys_set_robust_list(p, head, size) {
+    if size != ROBUST_SIZE {
+        return 0 - EINVAL
+    }
+    __poke64(p + P_ROBUST, head)
+    return 0
+}
+
+proc sys_get_robust_list(p, pid, uhead, usize) {
+    alloc head := 0
+    alloc r := 0 - ESRCH
+    alloc flags := hal_irq_save()
+    alloc t := p
+    if to_int(pid) != 0 { t := thread_find(to_int(pid)) }
+    if t != 0 {
+        r := 0 - EPERM
+        if user_may_touch(p, t) != 0 {
+            head := __peek64(t + P_ROBUST)
+            r := 0
+        }
+    }
+    hal_irq_restore(flags)
+    if r == 0 { r := give_64(p, usize, ROBUST_SIZE) }
+    if r == 0 { r := give_64(p, uhead, head) }
+    return r
+}
+
+proc robust_give_back(p) {
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc head := __peek64(p + P_ROBUST)
+    __poke64(p + P_ROBUST, 0)
+    if copy_from_user(space, buf, head, ROBUST_SIZE) == 0 {
+        return 0
+    }
+    alloc entry := __peek64(buf) & (-2)
+    alloc off := __peek64(buf + 8)
+    alloc taking := __peek64(buf + 16) & (-2)
+    alloc count := 0
+    loop entry != head and count < ROBUST_MOST {
+        # The next one first: after this lock is given back its memory may be used
+        # for something else.
+        alloc ok := copy_from_user(space, buf, entry, 8)
+        alloc next := __peek64(buf) & (-2)
+        if entry != taking { robust_mark(p, entry + off, 0) }
+        if ok == 0 { break }
+        entry := next
+        count += 1
+    }
+    if taking != 0 { robust_mark(p, taking + off, 1) }
+    return 0
+}
+
+# With `taking` the thread was about to take the lock or give it back, and the word
+# may not say yet, or no longer, that it has it.
+proc robust_mark(p, at, taking) {
+    if (at & 3) != 0 or __ult(at, USER_END) == 0 {
+        return 0
+    }
+    loop 1 {
+        alloc word := futex_word(__peek64(p + P_AS), at, UVM_WRITE)
+        if word == 0 {
+            return 0
+        }
+        alloc was := __peek32(word)
+        alloc of := futex_of
+        alloc place := futex_at
+        if was == 0 and taking != 0 {
+            futex_wake_now(of, place, 1, FUTEX_ALL_BITS)
+            hal_irq_on()
+            return 0
+        }
+        if (was & FUTEX_OWNER) != __peek64(p + P_PID) {
+            hal_irq_on()
+            return 0
+        }
+        alloc done := cpu_cmpxchg32(word, was, (was & FUTEX_HAS_WAITERS) | FUTEX_OWNER_DIED) == was
+        if done and (was & FUTEX_HAS_WAITERS) != 0 { futex_wake_now(of, place, 1, FUTEX_ALL_BITS) }
+        hal_irq_on()
+        if done {
+            return 0
+        }
+    }
+    return 0
+}
