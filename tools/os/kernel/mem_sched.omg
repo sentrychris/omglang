@@ -45,6 +45,11 @@ alloc TASK_DOOMED         := 136           # 1: ends as soon as its core notices
 alloc TASK_WAKE_AT        := 144           # a finer wake time in TSC cycles, or 0 for tick-only
 alloc TASK_OOM            := 152           # why as_page last gave it nothing: 1 for too little memory,
 alloc TASK_BUS            := 160           # or what is the matter with a file
+alloc TASK_WAIT_ON        := 168           # 1 while linked into a wake-list bucket, else 0
+alloc TASK_WAIT_NEXT      := 176           # next slot in that bucket, or -1
+alloc TASK_WAIT_PREV      := 184           # previous slot in that bucket, or -1
+alloc TASK_WAIT_BKT       := 192           # the bucket it is linked into
+alloc WAIT_NBUCKET        := 64            # wake-list buckets, a power of two (see sched_wait_hash)
 
 # A wake time that never comes.
 alloc WAKE_NEVER          := 0x7FFFFFFFFFFFFFFF
@@ -77,6 +82,7 @@ alloc heap_alloc_count    := 0
 # === Scheduler Globals ======================================================
 
 alloc sched_table         := 0
+alloc sched_waitq         := 0             # kcalloc of WAIT_NBUCKET bucket heads (a slot, or -1)
 alloc poll_events         := 0             # counts calls of poll_wake, to miss none
 alloc sched_enabled       := 0
 alloc PID_INIT            := 1               # kept for /bin/init (see proc_spawn)
@@ -321,6 +327,17 @@ proc sched_init() {
         sched_enabled := 0
         return 0
     }
+    sched_waitq := kcalloc(WAIT_NBUCKET * 8)
+    if sched_waitq == 0 {
+        sched_table := 0
+        sched_enabled := 0
+        return 0
+    }
+    alloc bi := 0
+    loop bi < WAIT_NBUCKET {
+        __poke64(sched_waitq + bi * 8, -1)
+        bi += 1
+    }
     alloc s0 := sched_slot_ptr(0)
     __poke64(s0 + TASK_PID, 0)
     __poke64(s0 + TASK_STATE, TASK_RUNNING)
@@ -484,6 +501,7 @@ proc sched_take_slot(name_cstr) {
     }
     sched_top := max2(sched_top, idx + 1)
     alloc s := sched_slot_ptr(idx)
+    sched_unlink(idx)                       # if it died while still linked, take it out first
     __memset(s, 0, TASK_STRIDE)
     __poke64(s + TASK_STATE, TASK_NEW)
     hal_irq_restore(flags)
@@ -652,6 +670,7 @@ proc sched_on_tick(frame_ptr, force_switch) {
             alloc at := __peek64(s + TASK_WAKE_AT)
             alloc tsc_due := at != 0 and now - at >= 0
             if pit_ticks >= __peek64(s + TASK_WAKE) or tsc_due {
+                sched_unlink(i)
                 __poke64(s + TASK_STATE, TASK_READY)
                 __poke64(s + TASK_WAKE_AT, 0)
                 if tsc_due and sched_prefer < 0 {
@@ -793,8 +812,11 @@ proc sched_wait(chan, ticks) {
     __poke64(s + TASK_WAKE_AT, 0)
     __poke64(s + TASK_CHAN, chan)
     __poke64(s + TASK_STATE, TASK_SLEEPING)
+    sched_link(sched_self(), chan)
     __yield()
-    # Whoever wakes a task clears its channel.
+    # Whoever wakes a task unlinks it and clears its channel; unlink again in
+    # case the time ran out on a path that only set the state.
+    sched_unlink(sched_self())
     alloc woken := __peek64(s + TASK_CHAN) != chan
     __poke64(s + TASK_CHAN, 0)
     hal_irq_restore(flags)
@@ -815,7 +837,9 @@ proc sched_wait_until(chan, ticks, tsc) {
     __poke64(s + TASK_WAKE_AT, tsc)
     __poke64(s + TASK_CHAN, chan)
     __poke64(s + TASK_STATE, TASK_SLEEPING)
+    sched_link(sched_self(), chan)
     __yield()
+    sched_unlink(sched_self())
     alloc woken := __peek64(s + TASK_CHAN) != chan
     __poke64(s + TASK_CHAN, 0)
     __poke64(s + TASK_WAKE_AT, 0)
@@ -823,18 +847,76 @@ proc sched_wait_until(chan, ticks, tsc) {
     return woken
 }
 
+# A channel to one of WAIT_NBUCKET buckets. Channels are a mix of small constants
+# (CHAN_*), vector-based ones (CHAN_MSI + vec) and pipe/socket pointers, so the
+# high bits are folded down with a logical shift: distinct small channels keep
+# distinct buckets, and pointers that share low alignment bits still spread.
+proc sched_wait_hash(chan) {
+    alloc h := chan
+    h := h ^ __lsr(h, 12)
+    h := h ^ __lsr(h, 7)
+    h := h ^ __lsr(h, 4)
+    return h & (WAIT_NBUCKET - 1)
+}
+
+# Link a sleeping task's slot into its channel's bucket, at the head. Interrupts
+# are off and the kernel lock is held (so no waker runs in between).
+proc sched_link(idx, chan) {
+    alloc s := sched_slot_ptr(idx)
+    alloc b := sched_wait_hash(chan)
+    alloc h := __peek64(sched_waitq + b * 8)
+    __poke64(s + TASK_WAIT_NEXT, h)
+    __poke64(s + TASK_WAIT_PREV, -1)
+    __poke64(s + TASK_WAIT_BKT, b)
+    __poke64(s + TASK_WAIT_ON, 1)
+    if h >= 0 {
+        __poke64(sched_slot_ptr(h) + TASK_WAIT_PREV, idx)
+    }
+    __poke64(sched_waitq + b * 8, idx)
+    return 0
+}
+
+# Remove a slot from whatever bucket it is in. Idempotent: a slot that is not
+# linked (TASK_WAIT_ON == 0, which a fresh or memset slot already is) is left
+# alone, so every path that takes a task out of TASK_SLEEPING can call this, and
+# a reused slot is safe. Interrupts off, kernel lock held.
+proc sched_unlink(idx) {
+    alloc s := sched_slot_ptr(idx)
+    if __peek64(s + TASK_WAIT_ON) == 0 {
+        return 0
+    }
+    alloc n := __peek64(s + TASK_WAIT_NEXT)
+    alloc p := __peek64(s + TASK_WAIT_PREV)
+    if p < 0 {
+        __poke64(sched_waitq + __peek64(s + TASK_WAIT_BKT) * 8, n)
+    } else {
+        __poke64(sched_slot_ptr(p) + TASK_WAIT_NEXT, n)
+    }
+    if n >= 0 {
+        __poke64(sched_slot_ptr(n) + TASK_WAIT_PREV, p)
+    }
+    __poke64(s + TASK_WAIT_ON, 0)
+    return 0
+}
+
 # Wake every task that waits on `chan`. From an interrupt handler, one of them
-# runs as soon as the interrupt is over instead of at the next tick.
+# runs as soon as the interrupt is over instead of at the next tick. Only the
+# channel's bucket is walked, not every slot; a node found no longer sleeping
+# (a task that died while linked) is taken out on the way past.
 proc sched_wake(chan) {
     if sched_table == 0 {
         return 0
     }
     alloc flags := hal_irq_save()
-    alloc i := 0
     alloc woken := 0
-    loop i < sched_top {
+    alloc i := __peek64(sched_waitq + sched_wait_hash(chan) * 8)
+    loop i >= 0 {
         alloc s := sched_slot_ptr(i)
-        if __peek64(s + TASK_STATE) == TASK_SLEEPING and __peek64(s + TASK_CHAN) == chan {
+        alloc nxt := __peek64(s + TASK_WAIT_NEXT)
+        if __peek64(s + TASK_STATE) != TASK_SLEEPING {
+            sched_unlink(i)
+        } elif __peek64(s + TASK_CHAN) == chan {
+            sched_unlink(i)
             __poke64(s + TASK_CHAN, 0)
             __poke64(s + TASK_STATE, TASK_READY)
             if sched_in_irq != 0 {
@@ -843,7 +925,7 @@ proc sched_wake(chan) {
                 woken += 1
             }
         }
-        i += 1
+        i := nxt
     }
     core_share(woken)
     hal_irq_restore(flags)
@@ -889,6 +971,7 @@ proc sched_wake_slot(idx) {
     alloc flags := hal_irq_save()
     alloc s := sched_slot_ptr(idx)
     if __peek64(s + TASK_STATE) == TASK_SLEEPING {
+        sched_unlink(idx)
         __poke64(s + TASK_CHAN, 0)
         __poke64(s + TASK_STATE, TASK_READY)
         core_share(1)
@@ -974,6 +1057,7 @@ proc sched_kill(pid) {
                 hal_irq_restore(flags)
                 return 1
             }
+            sched_unlink(i)
             __poke64(s + TASK_STATE, TASK_DEAD)
             sched_release_locks(i)
             hal_irq_restore(flags)
