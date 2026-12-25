@@ -419,8 +419,8 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `kinds.omg`, `writes.omg`, `disk.omg`, `xhci.omg`, `usb.omg`, `usb_hid.omg`, `usb_disk.omg`, `checksum.omg`,
 `fstree.omg`, `fsfree.omg`, `fsents.omg`, `fsdisk.omg`, `files.omg`,
 `usb_net.omg`, `usb_rndis.omg`, `fs.omg`, `fs_test.omg`, `fat.omg`, `exfat.omg`, `mount.omg`, `memfs.omg`, `blockdev.omg`, `e1000.omg`,
-`igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `groups.omg`, `frag.omg`,
-`tcp.omg`, `tcp_loss.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
+`igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `sockets.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `groups.omg`, `frag.omg`,
+`tcp.omg`, `tcp_memory.omg`, `tcp_cookie.omg`, `tcp_loss.omg`, `tcp_rate.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `firewall.omg`, `vt.omg`, `draw.omg`, `console.omg`,
 `net_cmds.omg`, `uvm.omg`, `usercopy.omg`, `maps.omg`, `proc.omg`, `limits.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
 `cputime.omg`, `users.omg`, `signal.omg`,
@@ -501,11 +501,14 @@ The network is `random.omg`, `pci.omg`, `e1000.omg` and `igb.omg` (Intel),
 and go: the USB task takes them on), `card.omg` (a driver is a row of procs
 there; it finds the cards and passes calls on to the one in use), `net.omg` (the task that
 does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
+`sockets.omg` (the tables in which a socket is found by its port or by both ends),
 `icmp.omg` (ICMP, and who is told that a packet did not arrive),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours),
 `groups.omg` (multicast: who has joined what, IGMP and MLD),
 `frag.omg` (packets that arrive in pieces, of both kinds),
-`tcp.omg`, `tcp_loss.omg` (what is lost, and how fast to send), `dns.omg`,
+`tcp.omg`, `tcp_memory.omg` (buffers that grow), `tcp_cookie.omg` (calls that
+nobody has to remember), `tcp_loss.omg` (what is lost), `tcp_rate.omg` (how much
+may be on its way), `dns.omg`,
 `dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP),
 `firewall.omg` (the rules in `/etc/firewall`; `tools/lib/firewall.omg` reads
 the same file for programs, and `tests/os-net/lines.omg` holds both to the

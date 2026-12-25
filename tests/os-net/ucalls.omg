@@ -1,0 +1,438 @@
+;;;omg
+# Many calls at once, and how what is sent is cut into segments, through Linux's system
+# calls, in raw mode.
+#
+# It prints one line per question: a name and what came back. Linux is the reference:
+# the same executable runs there and on OMG-OS, and both must print the same. What Linux
+# 6.8 says is in ucalls.expected. The helpers are in tests/fixtures/os/rawlib.omg.
+
+alloc sa := 0                       # an address, and how long it is at sa + 64
+alloc req := 0                      # what an option is given
+alloc buf := 0
+alloc fds := 0                      # the sockets that call,
+alloc taken := 0                    # and those that were accepted
+
+alloc STREAM := 1
+alloc SELF := 0x7F000001
+alloc SOL_TCP := 6
+
+alloc MSG_MORE := 0x8000
+
+proc c(name, v) {
+    say("calls ")
+    return got(name, v)
+}
+
+# === The Calls ==============================================================
+
+proc socket() {
+    return __syscall(41, 2, STREAM | NONBLOCK, 0, 0, 0, 0)
+}
+
+proc swap32(v) {
+    return ((v & 255) << 24) | ((v & 0xFF00) << 8) | (__lsr(v, 8) & 0xFF00) | (__lsr(v, 24) & 255)
+}
+
+proc swap16(v) {
+    return ((v & 255) << 8) | (__lsr(v, 8) & 255)
+}
+
+proc at(ip, port) {
+    __memset(sa, 0, 64)
+    __poke16(sa, 2)
+    __poke16(sa + 2, swap16(port))
+    __poke32(sa + 4, swap32(ip))
+    return 0
+}
+
+proc bind(s, port) {
+    at(SELF, port)
+    return __syscall(49, s, sa, 16, 0, 0, 0)
+}
+
+proc listen(s, n) {
+    return __syscall(50, s, n, 0, 0, 0, 0)
+}
+
+proc connect(s, port) {
+    at(SELF, port)
+    return __syscall(42, s, sa, 16, 0, 0, 0)
+}
+
+proc accept(s) {
+    __poke32(sa + 64, 16)
+    return __syscall(288, s, sa, sa + 64, NONBLOCK, 0, 0)
+}
+
+proc set(s, level, name, v) {
+    __poke32(req, v)
+    return __syscall(54, s, level, name, req, 4, 0)
+}
+
+proc ask(s, level, name) {
+    __poke64(req, 0)
+    __poke32(req + 16, 4)
+    alloc r := __syscall(55, s, level, name, req, req + 16, 0)
+    if r < 0 { return r }
+    return (__peek32(req) << 32) >> 32
+}
+
+# The port of this end, or of the other one.
+proc port_of(s, call) {
+    __poke32(sa + 64, 16)
+    if __syscall(call, s, sa, sa + 64, 0, 0, 0) != 0 { return -1 }
+    return swap16(__peek16(sa + 2))
+}
+
+proc recv(s, n) {
+    return __syscall(45, s, buf + 0x8000, n, 0, 0, 0)
+}
+
+proc nth(list, i) {
+    return __peek64(list + i * 8)
+}
+
+# === Calls That Wait ========================================================
+
+proc listener(port, n) {
+    alloc s := socket()
+    set(s, 1, 2, 1)
+    if bind(s, port) != 0 { return -1 }
+    if listen(s, n) != 0 { return -1 }
+    return s
+}
+
+# Call `n` times without waiting for an answer, but with a break of some milliseconds.
+proc call(port, n, ms) {
+    alloc bad := 0
+    alloc i := 0
+    loop i < n {
+        alloc s := socket()
+        __poke64(fds + i * 8, s)
+        alloc r := connect(s, port)
+        if r != 0 and r != -115 { bad := bad + 1 }
+        if ms > 0 { sleep(ms) }
+        i := i + 1
+    }
+    return bad
+}
+
+# How many of them have their connection.
+proc standing(n) {
+    alloc sum := 0
+    alloc i := 0
+    loop i < n {
+        sum := sum + (poll(nth(fds, i), 4, 0) == 4)
+        i := i + 1
+    }
+    return sum
+}
+
+# Accept until nobody is there for `ms` milliseconds.
+proc accept_all(s, most, ms) {
+    alloc n := 0
+    loop n < most {
+        if poll(s, 1, ms) != 1 { return n }
+        alloc a := accept(s)
+        if a < 0 { return n }
+        __poke64(taken + n * 8, a)
+        n := n + 1
+    }
+    return n
+}
+
+proc close_all(list, n) {
+    alloc i := 0
+    loop i < n {
+        close(nth(list, i))
+        i := i + 1
+    }
+    return 0
+}
+
+proc test_waiting(port, backlog) {
+    alloc s := listener(port, backlog)
+    alloc n := backlog + 5
+    say("calls when ")
+    say_dec(backlog)
+    say(" may wait and ")
+    say_dec(n)
+    say(" call")
+    say_end()
+    c("errors", call(port, n, 20))
+    sleep(300)
+    c("connected", standing(n))
+    c("the listening one is ready for", poll(s, 5, 0))
+    alloc first := accept_all(s, n, 0)
+    c("accepted", first)
+    # The others call again, by themselves.
+    close_all(taken, first)
+    alloc more := accept_all(s, 1, 8000)
+    c("and one more later", more)
+    close_all(taken, more)
+    close_all(fds, n)
+    close(s)
+    return 0
+}
+
+proc test_order(port, n) {
+    alloc s := listener(port, 4000)
+    c("errors of 400 calls", call(port, n, 0))
+    sleep(300)
+    c("connected", standing(n))
+    c("accepted", accept_all(s, n, 1000))
+    alloc wrong := 0
+    alloc outside := 0
+    alloc i := 0
+    loop i < n {
+        alloc here := port_of(nth(fds, i), 51)
+        wrong := wrong + (here != port_of(nth(taken, i), 52))
+        outside := outside + (here < 32768 or here > 60999)
+        i := i + 1
+    }
+    c("in another order", wrong)
+    c("from a port that is not set aside", outside)
+    # Something goes through each of them.
+    i := 0
+    wrong := 0
+    loop i < n {
+        __poke32(buf, i * 77)
+        wrong := wrong + (send(nth(fds, i), 4, 0) != 4)
+        i := i + 1
+    }
+    i := 0
+    loop i < n {
+        poll(nth(taken, i), 1, 2000)
+        wrong := wrong + (recv(nth(taken, i), 100) != 4 or __peek32(buf + 0x8000) != i * 77)
+        i := i + 1
+    }
+    c("did not get what was sent", wrong)
+    close_all(fds, n)
+    i := 0
+    wrong := 0
+    loop i < n {
+        poll(nth(taken, i), 1, 2000)
+        wrong := wrong + (recv(nth(taken, i), 100) != 0)
+        i := i + 1
+    }
+    c("did not hear of the end", wrong)
+    close_all(taken, n)
+    close(s)
+    return 0
+}
+
+proc test_numbers(port) {
+    alloc s := socket()
+    set(s, 1, 2, 1)
+    c("bind", bind(s, port))
+    c("listen to -1", listen(s, -1))
+    c("listen to 100000", listen(s, 100000))
+    c("listen to 0", listen(s, 0))
+    c("errors", call(port, 1, 0))
+    # It ends before it is accepted.
+    __poke32(req, 1)
+    __poke32(req + 4, 0)
+    __syscall(54, nth(fds, 0), 1, 13, req, 8, 0)
+    poll(nth(fds, 0), 4, 1000)
+    c("close with a reset", close(nth(fds, 0)))
+    sleep(100)
+    c("the listening one is ready for", poll(s, 5, 0))
+    alloc a := accept(s)
+    fine("calls accept", a)
+    c("read", recv(a, 10))
+    c("read again", recv(a, 10))
+    close(a)
+    # And here it is the listening one.
+    call(port, 1, 0)
+    poll(nth(fds, 0), 4, 1000)
+    close(s)
+    sleep(100)
+    c("poll when it was never accepted", poll(nth(fds, 0), 5, 1000))
+    c("read", recv(nth(fds, 0), 10))
+    close(nth(fds, 0))
+    return 0
+}
+
+# Two calls from the same port.
+proc test_ports(port) {
+    alloc s := listener(port, 5)
+    alloc t := listener(port + 1, 5)
+    alloc a := socket()
+    alloc b := socket()
+    alloc d := socket()
+    set(a, 1, 2, 1)
+    set(b, 1, 2, 1)
+    set(d, 1, 2, 1)
+    c("bind", bind(a, port + 2))
+    c("bind again", bind(b, port + 2))
+    c("and once more", bind(d, port + 2))
+    c("call", connect(a, port))
+    c("call another", connect(b, port + 1))
+    c("call the same", connect(d, port))
+    poll(a, 4, 1000)
+    poll(b, 4, 1000)
+    c("connected", ask(a, 1, 4) + ask(b, 1, 4))
+    c("the other end", port_of(a, 52) + port_of(b, 52) - 2 * port)
+    c("listen where another one does", listen(d, 5))
+    alloc e := socket()
+    set(e, 1, 2, 1)
+    c("bind there", bind(e, port))
+    close(a)
+    close(b)
+    close(d)
+    close(e)
+    close(s)
+    close(t)
+    return 0
+}
+
+# === What Waits for More ====================================================
+
+proc ms_now() {
+    __syscall(228, 1, req + 256, 0, 0, 0, 0)
+    return __peek64(req + 256) * 1000 + __udiv(__peek64(req + 264), 1_000_000)
+}
+
+proc send(s, len, flags) {
+    return __syscall(44, s, buf + 4096, len, flags | 0x4000, 0, 0)
+}
+
+# Read `n` bytes, however long it takes. Returns how many there were.
+proc take(s, n) {
+    alloc sum := 0
+    loop sum < n and poll(s, 1, 2000) != 0 {
+        alloc r := recv(s, min_of(n - sum, 4096))
+        if r <= 0 { break }
+        sum += r
+    }
+    return sum
+}
+
+proc min_of(a, b) { return a < b ? a : b }
+
+# Whether 100 bytes sent like this wait. 1: nothing came within 50 ms. 2: and it came by
+# itself after that, but not before a tenth of a second was over. Again if this machine
+# stood still in between.
+proc waits(a, b, flags, itself) {
+    alloc tries := 0
+    loop tries < 20 {
+        tries += 1
+        alloc t := ms_now()
+        send(a, 100, flags)
+        alloc r := poll(b, 1, 50)
+        alloc took := ms_now() - t
+        if took < 120 and itself and r == 0 {
+            r := poll(b, 1, 2000)
+            took := ms_now() - t
+            take(b, 100)
+            return r != 0 and took >= 100 ? 2 : 0
+        }
+        if took < 120 { return r == 0 }
+        take(b, 100)
+    }
+    return -1
+}
+
+proc test_holding(port) {
+    alloc s := listener(port, 5)
+    alloc a := socket()
+    connect(a, port)
+    poll(a, 4, 1000)
+    poll(s, 1, 1000)
+    alloc b := accept(s)
+    c("without anything it waits", waits(a, b, 0, 0))
+    c("read", take(b, 100))
+    c("with more to come it waits", waits(a, b, MSG_MORE, 1))
+    c("more to come", waits(a, b, MSG_MORE, 0))
+    c("and there it is", send(a, 50, 0))
+    c("read", take(b, 150))
+    c("cork", set(a, SOL_TCP, 3, 1))
+    c("corked", ask(a, SOL_TCP, 3))
+    c("then it waits", waits(a, b, 0, 1))
+    c("and once more", waits(a, b, 0, 0))
+    c("pull it out", set(a, SOL_TCP, 3, 0))
+    c("corked", ask(a, SOL_TCP, 3))
+    c("read", take(b, 100))
+    c("cork and no delay", set(a, SOL_TCP, 3, 1) + set(a, SOL_TCP, 1, 1))
+    c("read", (waits(a, b, 0, 0) & 0) + take(b, 100))
+    c("whole ones do not wait", send(a, 200_000, 0) > 65_000)
+    c("some of it comes", take(b, 65_000))
+    c("the end pulls it out", close(a))
+    poll(b, 1, 1000)
+    loop recv(b, 4096) > 0 { poll(b, 1, 1000) }
+    c("read at the end", recv(b, 10))
+    close(b)
+    close(s)
+    return 0
+}
+
+proc test_options(port) {
+    alloc s := listener(port, 5)
+    alloc a := socket()
+    c("no delay", ask(a, SOL_TCP, 1))
+    c("set to 7", set(a, SOL_TCP, 1, 7))
+    c("no delay", ask(a, SOL_TCP, 1))
+    c("cork", ask(a, SOL_TCP, 3))
+    c("set to 7", set(a, SOL_TCP, 3, 7))
+    c("cork", ask(a, SOL_TCP, 3))
+    for_buffers(a, 7)
+    for_buffers(a, 8)
+    connect(a, port)
+    poll(a, 4, 1000)
+    poll(s, 1, 1000)
+    alloc b := accept(s)
+    set(s, 1, 7, 30_000)
+    set(s, 1, 8, 30_000)
+    c("quick", ask(b, SOL_TCP, 12))
+    c("set it", set(b, SOL_TCP, 12, 0))
+    c("quick", ask(b, SOL_TCP, 12))
+    c("set it", set(b, SOL_TCP, 12, 1))
+    c("quick", ask(b, SOL_TCP, 12))
+    close(a)
+    close(b)
+    # Those who call later get what the listening one has.
+    a := socket()
+    connect(a, port)
+    poll(a, 4, 1000)
+    poll(s, 1, 1000)
+    b := accept(s)
+    c("room to send", ask(b, 1, 7))
+    c("room to receive", ask(b, 1, 8))
+    close(a)
+    close(b)
+    close(s)
+    return 0
+}
+
+proc for_buffers(a, name) {
+    c("buffer", name)
+    c("20000", set(a, 1, name, 20_000))
+    c("is", ask(a, 1, name))
+    c("1", set(a, 1, name, 1))
+    c("is", ask(a, 1, name))
+    c("0", set(a, 1, name, 0))
+    c("is", ask(a, 1, name))
+    c("100000", set(a, 1, name, 100_000))
+    c("is", ask(a, 1, name))
+    return 0
+}
+
+proc main(start) {
+    raw_start()
+    req := mem + 0x5000
+    sa := mem + 0x6000
+    fds := mem + 0x8000
+    taken := mem + 0x10000
+    buf := mem + 0x20000
+    test_waiting(5001, 0)
+    test_waiting(5002, 1)
+    test_waiting(5003, 6)
+    test_order(5005, 400)
+    test_numbers(5006)
+    test_ports(5010)
+    test_holding(5020)
+    test_options(5021)
+    say("calls done")
+    say_end()
+    return quit(0)
+}

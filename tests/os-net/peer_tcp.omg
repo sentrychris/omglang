@@ -580,12 +580,14 @@ proc test_windows() {
     alloc edge := s
     alloc acked := s
     alloc sent := 0
-    alloc all := w.pattern(300000, 8)
+    # The buffers grow while it goes well, so that can be a good deal.
+    alloc limit := 3_000_000
+    alloc all := w.pattern(limit, 8)
     alloc idle := 0
     c.their_window := 65535
     edge := u32(s + 65535)
-    loop (idle < 10 or (diff(edge, acked) >= SEG and idle < 100)) and sent < 300000 {
-        loop sent + SEG <= diff(edge, s) and sent + SEG <= 300000 and sent - diff(acked, s) < 30000 {
+    loop (idle < 10 or (diff(edge, acked) >= SEG and idle < 100)) and sent < limit {
+        loop sent + SEG <= diff(edge, s) and sent + SEG <= limit and sent - diff(acked, s) < 30000 {
             raw(c, ACK, s + sent, c.ack, all[sent:sent + SEG])
             sent += SEG
         }
@@ -601,7 +603,7 @@ proc test_windows() {
         }
     }
     alloc room := diff(edge, s) - diff(acked, s)
-    check("closes its window when nobody reads", room < SEG and sent > 131072 and sent < 260000, f"{sent} bytes sent, {room} left")
+    check("closes its window when nobody reads", room < SEG and sent > 131072 and sent + SEG <= limit, f"{sent} bytes sent, {room} left")
     # Beyond the window.
     raw(c, ACK, s + diff(edge, s), c.ack, w.pattern(100, 1))
     alloc r := next(c, w.LONG)
@@ -701,6 +703,32 @@ proc test_flood() {
         check("and the new one works", alive(d), "it does not")
         finish(d)
     }
+
+    # It remembers no more of them. All about a call is in the first number of its answer.
+    d := make(7)
+    send_syn(d, MSS_SACK)
+    alloc r := next(d, w.LONG)
+    alloc o := {mss: 0, scale: -1, sack: false}
+    if r != none { o := take_syn(d, r) }
+    check("then does without what it cannot remember", o.mss > 536 and o.scale < 0 and not o.sack, f"{o}")
+    d.seq := u32(d.seq + 1)
+    alloc refused := 0
+    for i in 1..101 {
+        raw(d, ACK, d.seq, d.ack + i * 8, NONE)
+        r := next(d, w.LONG)
+        if r != none and r.flags & RST != 0 { refused += 1 }
+    }
+    check("takes no answer to something that it never said", refused == 100, f"refused {refused} of 100")
+    raw(d, ACK, d.seq + 8, d.ack, NONE)
+    r := next(d, w.LONG)
+    check("nor one that belongs to another call", r != none and r.flags & RST != 0, "no reset")
+    raw(d, ACK, d.seq, d.ack, NONE)
+    check("but the right one, and that connection works", alive(d), "it does not")
+    alloc data := w.pattern(20000, 3)
+    for i in 0..20 { send(d, ACK, data[i * 1000:i * 1000 + 1000]) }
+    alloc got := read(d, 20000, w.LONG)
+    check("and brings back what it gets", got == data, f"{length(got)} bytes")
+    finish(d)
     finish(c)
     return none
 }
@@ -735,6 +763,8 @@ proc test_end() {
     raw(c, ACK, c.seq, c.ack, NONE)
     raw(c, ACK, c.seq, c.ack, NONE)
     alloc r := next(c, w.LONG)
+    # When we are slow it has repeated the end more than twice.
+    loop r != none and r.flags & FIN != 0 { r := next(c, w.LONG) }
     check("and is gone after that", r != none and r.flags & RST != 0, "no reset")
     return none
 }
@@ -1046,20 +1076,23 @@ proc test_sack_lies() {
     alloc c := open(MSS_SACK)
     alloc data := echo_row(c, 8)
     alloc first := c.ack
+    # Not all of them are as long as they could be.
     alloc n := 0
-    loop n < 8 {
+    alloc one := 0
+    loop n < 8 * SEG {
         alloc r := next(c, w.LONG)
         if r == none { break }
-        if length(r.data) > 0 { n += 1 }
+        if r.seq == first { one := length(r.data) }
+        n += length(r.data)
     }
     # It says that it has all but the first, and then that it has nothing.
-    raw_options(c, ACK, c.seq, first, sack_option([[first + SEG, first + 8 * SEG]]), NONE)
+    raw_options(c, ACK, c.seq, first, sack_option([[first + one, first + 8 * SEG]]), NONE)
     alloc r := next(c, w.LONG)
-    check("repeats the only one that is missing", r != none and r.seq == first and length(r.data) == SEG, "something else")
-    c.ack := u32(first + SEG)
+    check("repeats the only one that is missing", r != none and r.seq == first and length(r.data) == one, "something else")
+    c.ack := u32(first + one)
     raw(c, ACK, c.seq, c.ack, NONE)
-    alloc got := read(c, 7 * SEG, w.LONG)
-    check("sends what the other side has thrown away", got == data[SEG:], f"{length(got)} bytes")
+    alloc got := read(c, 8 * SEG - one, w.LONG)
+    check("sends what the other side has thrown away", got == data[one:], f"{length(got)} bytes")
 
     data := echo_row(c, 8)
     for i in 0..400 {
@@ -1274,9 +1307,13 @@ proc test_path() {
     data := echo_row(c, 2)
     r := next_data(c, w.LONG)
     check("the next connection knows it from the start", r != none and length(r.data) == 1300 - hdr, "it does not")
+    # How does the first segment look when it comes again after such a lie? What came before
+    # does not count, and what comes after the first can be short.
+    loop next(c, 100) != none { }
     too_long(r.packet, 60)
     r := next_data(c, w.LONG)
-    check("but not that hardly anything fits", r != none and length(r.data) >= 536, "none, or tiny ones")
+    loop r != none and r.seq != c.ack { r := next_data(c, w.LONG) }
+    check("but not that hardly anything fits", r != none and length(r.data) >= 536, r == none ? "none" : f"{length(r.data)} bytes")
     raw(c, RST, c.seq, 0, NONE)
     return none
 }
