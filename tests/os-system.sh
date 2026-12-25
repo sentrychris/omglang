@@ -59,7 +59,7 @@ if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ] || ! command -v "$OSS_QEMU" >
     else
         echo "  (the machine is not started: that needs qemu-system-x86_64 on Linux)"
     fi
-    exit 0
+    end_suite
 fi
 
 section "OMG OS: the whole system in QEMU"
@@ -74,7 +74,7 @@ oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
-[ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; exit 0; }
+[ -e "$OSS_W/os.img" ] || { echo "$oss_said" | tail -n 20; end_suite; }
 
 mkfifo "$OSS_W/monitor"
 
@@ -124,7 +124,7 @@ oss_check() {
         echo "screendump $OSS_W/screen.ppm" 2> /dev/null >&9
         sleep 1
         oss_quit
-        exit 0
+        end_suite
     fi
 }
 
@@ -235,7 +235,7 @@ if [ -z "$OSS_OVMF" ]; then
     else
         echo "  (skipped: OVMF is not installed)"
     fi
-    exit 0
+    end_suite
 fi
 oss_start uefi -bios "$OSS_OVMF"
 oss_check "note: written Here" "what was saved is there after a restart"

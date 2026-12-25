@@ -61,7 +61,7 @@ section "The commands of OMG OS (tools/unix)"
 
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
     echo "  - skipped (Linux only)"
-    exit 0
+    end_suite
 fi
 
 mkdir -p "$UX/bin" "$UX/at/stay"

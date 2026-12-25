@@ -52,7 +52,7 @@ section "The first program (tools/init)"
 
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
     echo "  - skipped (Linux only)"
-    exit 0
+    end_suite
 fi
 
 mkdir -p "$IT"

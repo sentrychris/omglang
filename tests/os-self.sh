@@ -29,7 +29,7 @@ if ! command -v "$OSF_QEMU" > /dev/null || [ "$(uname -s)-$(uname -m)" != "Linux
     else
         echo "  (skipped: that needs qemu-system-x86_64 on Linux)"
     fi
-    exit 0
+    end_suite
 fi
 
 echo "$REPO_ROOT" > "$OSF_W/where"
@@ -55,7 +55,7 @@ osf_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list "$
     --add "$OSF_W/empty=work" --add "$OSF_W/where=check/where" --add tests/os-self/inside.sh=check/inside.sh \
     --add tests/os-self/self.toml=etc/services/self.toml "$OSF_W/os" 2>&1)
 assert_eq "a disk with the toolchain and the sources is built" "0" "$?"
-[ -e "$OSF_W/os.img" ] || { echo "$osf_said" | tail -n 20; exit 0; }
+[ -e "$OSF_W/os.img" ] || { echo "$osf_said" | tail -n 20; end_suite; }
 
 # osf_run <disk> <line>: start a machine from a disk and wait until it has said that, or
 # has switched itself off
@@ -91,7 +91,7 @@ assert_eq "the compiler is the one that Linux builds, byte for byte" "the same" 
 assert_eq "and so is the disk" "the same" "$(cmp "$OSF_W/next.img" "$OSF_W/next-here.img" 2>&1 && echo "the same")"
 assert_contains "nothing is wrong with the disk that did it" ", 0 problems" "$(osf_image check "$OSF_W/os.img" 2>&1)"
 assert_contains "nothing is wrong with the new disk" ", 0 problems" "$(osf_image check "$OSF_W/next.img" 2>&1)"
-[ -e "$OSF_W/next.img" ] || exit 0
+[ -e "$OSF_W/next.img" ] || end_suite
 osf_run next "Desktop ready"
 assert_contains "a machine starts from it, and its kernel finds nothing wrong with itself" "fail=0" \
     "$(tr -d '\r' < "$OSF_W/next.log" | grep -a "RESULT PASS")"
