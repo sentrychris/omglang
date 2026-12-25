@@ -219,7 +219,7 @@ assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pat
     "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"
 # The first two seconds are the kernel's own chime, and silence after it.
 { head -c 44 "$OSS_W/heard.wav"; tail -c "+$((45 + 2 * 192000))" "$OSS_W/heard.wav"; } > "$OSS_W/played.wav"
-assert_eq "both are heard" "low yes, high yes" "$("$OSS_W/pattern" most "$OSS_W/played.wav" 48000 24000)"
+assert_eq "both are heard" "low yes, high yes" "$("$OSS_W/pattern" most "$OSS_W/played.wav" 144000 96000)"
 assert_contains "the kernel's messages are in a file" "RESULT PASS" "$(oss_file var/log/kernel.log)"
 assert_eq "no program of the desktop has failed" "" "$(oss_file var/log/desktop.log | grep -i 'traceback\|error\|started again')"
 
