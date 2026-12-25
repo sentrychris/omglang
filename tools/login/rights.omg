@@ -1,0 +1,249 @@
+;;;omg
+
+# tools/login/rights.omg
+#
+# What only somebody who may change the system can do, for programs with
+# a window. The login service does it (ask.omg), and wants the user's
+# password first, which this asks for in a dialog. Once it was right the
+# service does everything that follows without asking, until the window
+# is closed.
+#
+#     alloc r := rights.Rights(win, none)
+#     r.ask({"do": "remove", "name": "ada"}, proc(answer) {
+#         if not answer.ok { ... answer.why ... }      # "" when the user would rather not
+#     })
+#
+# The window goes on in the meantime, and requests are done one after
+# the other.
+#
+# It can also run a program as root, which has pipes and no terminal:
+#
+#     alloc run := r.run("Install OMG OS", ["/bin/omg-install"], proc(bytes) {
+#         ...                          # what it writes, also what it says is wrong
+#     }, proc(code, why) {
+#         ...                          # its exit code; none when it did not start, and `why`
+#     })
+#     run.send(to_bytes("yes\n")); run.no_more()
+#     run.stop()                       # tell it to end, and hear no more of it
+
+import "../ui/ui.omg" as ui
+import "ask.omg" as ask
+import "frames.omg" as frames
+
+alloc LOOK := 20                     # ms between looks for an answer
+alloc TITLES := {
+    add: "Add somebody", remove: "Remove somebody", reset: "Give somebody a new password",
+    admin: "Change who may change the system", network: "Change the network"
+}
+
+class Rights {
+    # `connect` returns an ask.Link, for tests; none for the real service.
+    proc init(win, connect) {
+        self.win := win
+        self.connect := connect == none ? proc() { return ask.Link(ask.address()) } : connect
+        self.link := none
+        self.queue := []                 # [request, fn]
+        self.busy := false
+        self.title := ""
+    }
+
+    # Run a program as root. The title is that of the question for the
+    # password. What is sent before the program runs waits for it.
+    proc run(title, argv, on_bytes, on_end) {
+        alloc run := Run(self.win, on_bytes, on_end)
+        self.title := title
+        self.ask({"do": "run", "argv": argv, "dir": current_dir, "pipes": true}, proc(a) {
+            self.title := ""
+            if not a.ok { return run.over(none, a.why) }
+            # The connection is the program's now, and the next request needs another.
+            alloc link := self.link
+            self.link := none
+            return run.begin(link)
+        })
+        return run
+    }
+
+    proc ask(request, fn) {
+        append(self.queue, [request, fn])
+        if not self.busy { self.next() }
+        return none
+    }
+
+    proc next() {
+        self.busy := length(self.queue) > 0
+        if not self.busy { return none }
+        alloc [request, fn] := list_pop(self.queue, 0)
+        return self.send(request, proc(answer) {
+            if not answer.ok and has_key(answer, "locked") { return self.unlock(request, fn) }
+            return self.done(fn, answer)
+        })
+    }
+
+    proc done(fn, answer) {
+        fn(answer)
+        return self.next()
+    }
+
+    # Send it, and give the answer to `fn` when it is there.
+    proc send(request, fn) {
+        try {
+            if self.link == none { self.link := self.connect() }
+            self.link.send(request)
+        } except e { return self.broken(fn, e) }
+        alloc timer := {id: 0}
+        timer.id := self.win.every(LOOK, proc() {
+            alloc a := none
+            try { a := self.link.heard(0) } except e {
+                self.win.cancel(timer.id)
+                return self.broken(fn, e)
+            }
+            if a == none { return none }
+            self.win.cancel(timer.id)
+            return fn(a)
+        })
+        return none
+    }
+
+    proc broken(fn, e) {
+        if self.link != none { self.link.close() }
+        self.link := none
+        return fn({ok: false, why: f"{e}"})
+    }
+
+    # The user's password, and then the request again.
+    proc unlock(request, fn) {
+        return self.send({"do": "me"}, proc(me) {
+            if not me.ok { return self.done(fn, me) }
+            if not me.admin { return self.done(fn, {ok: false, why: "Only those who may change the system can do that"}) }
+            if not me.needs_password { return self.try_it("", request, fn, none, none) }
+            return self.ask_password(request, fn)
+        })
+    }
+
+    proc ask_password(request, fn) {
+        alloc what := request["do"]
+        alloc field := ui.set(ui.Field("Your password", "", proc(f) { return f.set_bad("") }), {secret: true, width: 260})
+        alloc wrong := ui.set(ui.paragraph(""), {color: "danger", kind: "small"})
+        wrong.show(false)
+        # trying: an answer is on its way; right: the password was; gone:
+        # the user has closed the dialog
+        alloc state := {layer: none, trying: false, right: false, gone: false}
+        state.layer := ui.dialog(self.win, what == "run" ? self.title : (has_key(TITLES, what) ? TITLES[what] : "Change the system"), ui.set(ui.Column([
+            ui.set(ui.paragraph("This is for everybody who uses the computer. Please say your password."), {widest: 300}),
+            ui.form([field]), wrong
+        ]), {gap: 12}), [
+            ["Cancel", none, ""],
+            ["Go on", proc() {
+                if state.trying { return false }
+                state.trying := true
+                self.try_it(field.text(), request, fn, state, proc(a) {
+                    wrong.set_text(a.why)
+                    wrong.show(true)
+                    field.set_text("")
+                    return self.win.set_focus(field)
+                })
+                return false
+            }, "primary"]
+        ], proc() {
+            state.gone := true
+            if state.right or state.trying { return none }
+            return self.done(fn, {ok: false, why: ""})
+        })
+        return none
+    }
+
+    proc try_it(password, request, fn, state, again) {
+        return self.send({"do": "unlock", "password": password}, proc(a) {
+            if state != none {
+                state.trying := false
+                if state.gone { return self.done(fn, {ok: false, why: ""}) }
+            }
+            if not a.ok { return again == none ? self.done(fn, a) : again(a) }
+            if state != none {
+                state.right := true
+                self.win.take_layer(state.layer)
+            }
+            return self.send(request, proc(b) { return self.done(fn, b) })
+        })
+    }
+
+    proc close() {
+        if self.link != none { self.link.close() }
+        self.link := none
+        return none
+    }
+}
+
+# A program that runs as root for a window.
+class Run {
+    alloc open := true                   # it may still run
+
+    proc init(win, on_bytes, on_end) {
+        self.win := win
+        self.on_bytes := on_bytes
+        self.on_end := on_end
+        self.link := none
+        self.waiting := to_bytes([])     # what the service has not taken yet
+        self.timer := none
+    }
+
+    proc begin(link) {
+        if not self.open {
+            # nobody wants it any more
+            link.close()
+            return none
+        }
+        self.link := link
+        self.come := frames.Frames(link.text)
+        # A program that takes nothing must not hold up the window.
+        tcp_nonblocking(link.h, true)
+        self.timer := self.win.every(LOOK, proc() { return self.look() })
+        return none
+    }
+
+    proc send(b) {
+        self.waiting := self.waiting + frames.frames_of("d", b)
+        return none
+    }
+    proc no_more() {
+        self.waiting := self.waiting + frames.frame("c", to_bytes([]))
+        return none
+    }
+
+    proc look() {
+        try {
+            if length(self.waiting) > 0 { self.waiting := self.waiting[tcp_write(self.link.h, self.waiting):] }
+            loop self.open {
+                alloc more := tcp_read(self.link.h, 65536)
+                if more == false { break }
+                if length(more) == 0 { return self.over(none, "The login service does not answer") }
+                self.come.add(more)
+                loop self.open {
+                    alloc f := self.come.next()
+                    if f == none { break }
+                    if f.kind == "e" { return self.over(int(bytes_to_string(f.data)), "") }
+                    alloc fn := self.on_bytes
+                    fn(f.data)
+                }
+            }
+        } except e {
+            return self.over(none, f"{e}")
+        }
+        return none
+    }
+
+    proc over(code, why) {
+        if not self.open { return none }
+        self.stop()
+        alloc fn := self.on_end
+        return fn(code, why)
+    }
+
+    proc stop() {
+        self.open := false
+        if self.timer != none { self.win.cancel(self.timer) }
+        if self.link != none { self.link.close() }
+        self.link := none
+        return none
+    }
+}

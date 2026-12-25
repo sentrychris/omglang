@@ -1,0 +1,721 @@
+;;;omg
+
+# tools/login/login.omg
+#
+# The login service of OMG OS, /bin/omg-login. It runs as root, and what
+# is on the screen does not: it starts the window server and the login
+# screen as the user "desktop", checks the password, and then starts a
+# window server and the shell of the desktop as the person who logged in.
+# When that person logs out it begins again. It also does for them what
+# only root may do, when they may ask for it (ask.omg has the list).
+# Why it is like this: docs/adr/0010-users-and-logging-in.md
+#
+#   omg-login [--display N]
+#
+# To try it on Linux, without a login of its own:
+#
+#   omg-login --root DIR --same-user --bin DIR2 --display 5
+#
+#   --root DIR     DIR/etc, DIR/run and DIR/home in place of the real ones
+#   --same-user    everything runs as the one who started this
+#   --bin DIR      where omg-desktop, omg-greeter and omg-shell are
+
+import "std/json" as json
+import "std/str" as str
+import "../desktop/settings.omg" as settings
+import "../desktop/server/keyboard.omg" as keyboard
+import "../init/control.omg" as control
+import "../lib/users.omg" as users
+import "asroot.omg" as asroot
+import "frames.omg" as frames
+import "sticks.omg" as sticks
+
+alloc TICK := 200                    # ms between looks at the programs
+alloc QUICK := 10                    # and while somebody has a terminal here
+alloc READY := 15000                 # for the window server
+alloc PATIENCE := 4000               # for a program that is told to end
+alloc CLIENTS := 32
+alloc REQUEST := 65536
+alloc BEHIND := 262144               # bytes that somebody may not have read yet
+alloc SLOWEST := 30000               # ms after many wrong passwords
+alloc GREETER := "/etc/login"        # the settings of the login screen
+
+alloc st := {
+    root: "", bin: "/bin", same: false, display: 0,
+    who: none,                        # the person whose session it is; none for the login screen
+    server: none, program: none,      # processes
+    listener: false, path: "", clients: [],
+    wrong: 0, until: 0,               # passwords in a row that did not fit, and when the next may come
+    chosen: none,                     # who has just logged in
+    seat: {},                         # DISPLAY and XAUTHORITY of the session
+    left: []                          # processes that root ran for somebody who has gone
+}
+
+proc say(text) {
+    emit text
+    return none
+}
+
+# --- programs -----------------------------------------------------------------------------
+
+# Start a program as `p`, with more groups than their own.
+proc start(p, more, command, dir, env) {
+    alloc how := {stdin: "null", dir: dir, env: env}
+    if not st.same { how.user := {uid: p.uid, gid: p.gid, groups: more} }
+    return process_start(command, how).process
+}
+
+proc own(p, paths) {
+    if st.same { return none }
+    for path in paths { file_set_owner(path, p.uid, p.gid) }
+    return none
+}
+
+# The exit code of a program that has ended, or none.
+proc ended(process) {
+    try { return process_wait(process, 0) } except e { return 1 }
+}
+
+# Tell a program to end, and make it end when it does not.
+proc finish(process) {
+    if process == none { return none }
+    for force in [false, true] {
+        try { process_stop(process, force) } except e { return none }
+        alloc until := time_ms() + PATIENCE
+        loop time_ms() < until {
+            alloc code := none
+            try { code := process_wait(process, 20) } except e { return none }
+            if code != none { return none }
+        }
+    }
+    return none
+}
+
+# What else somebody has left running, when they have logged out. Only on
+# a system of our own, never when this is being tried.
+proc sweep(uid) {
+    if st.root != "" or st.same or uid < users.FIRST { return none }
+    for force in [false, true] {
+        alloc some := false
+        for name in read_dir("/proc") {
+            if name[0] < "0" or name[0] > "9" { continue }
+            if owner_of(name) != uid { continue }
+            some := true
+            try { process_kill(int(name), force) } except e { }
+        }
+        if not some { return none }
+        if not force { sleep_ms(500) }
+    }
+    return none
+}
+
+proc owner_of(pid) {
+    alloc text := ""
+    try {
+        alloc h := file_open(f"/proc/{pid}/status", "r")
+        text := file_read(h)
+        file_close(h)
+    } except e {
+        return -1                        # it has ended in the meantime
+    }
+    for line in str.split(text, "\n") {
+        if line[:4] == "Uid:" { return int(str.trim(str.split(str.trim(line[4:]), "\t")[0])) }
+    }
+    return -1
+}
+
+# --- places ---------------------------------------------------------------------------------
+
+# A directory of root's where nobody else can put anything.
+proc place(path, mode) {
+    if not is_dir(path) { make_dir(path) }
+    chmod(path, mode)
+    return path
+}
+
+proc runtime_dir(p) {
+    alloc dir := f"{st.root}/run/user/{p.uid}"
+    place(st.root + "/run/user", 0o755)
+    place(dir, 0o700)
+    own(p, [dir])
+    return dir
+}
+
+# The home directory of somebody new, with the keyboard that they have
+# chosen on the login screen. Nobody but root can write in it until it is
+# given to them, at the end.
+proc make_home(p, layout) {
+    alloc home := st.root + p.home
+    if file_exists(home) { return none }
+    place(st.root + "/home", 0o755)
+    make_dir(home)
+    chmod(home, 0o700)
+    alloc mine := [home]
+    if layout != "" {
+        make_dir(home + "/.config/omg")
+        settings.put(home + "/.config/omg/desktop.toml", "layout", layout)
+        mine := [home + "/.config/omg/desktop.toml", home + "/.config/omg", home + "/.config", home]
+    }
+    return own(p, mine)
+}
+
+# The login screen looks as the desktop of the last one who logged in. The
+# file is theirs, so only what the settings know is taken from it, and
+# only when it is an ordinary file.
+proc remember_look(p) {
+    alloc from := st.root + p.home + "/.config/omg/desktop.toml"
+    alloc to := f"{st.root}{GREETER}/omg/desktop.toml"
+    try {
+        alloc about := file_info(from, false)
+        if about.kind != "file" or about.size > 65536 { return none }
+        alloc wish := settings.read(from)
+        for key in ["theme", "scale", "clock", "zone", "layout"] { remember(to, key, wish[key]) }
+    } except e { }
+    return none
+}
+
+proc remember(path, key, v) {
+    if settings.read(path)[key] == v { return none }
+    make_dir(f"{st.root}{GREETER}/omg")
+    settings.put(path, key, v)
+    return chmod(path, 0o644)
+}
+
+# --- a seat: a window server and what runs on it ----------------------------------------------
+
+# The window server for `p`, who may use the screen, the keyboard and the
+# mouse only through it. Returns what programs need to know, or none.
+proc open_server(p, env) {
+    alloc db := users.read(st.root)
+    alloc video := users.group(db, "video")
+    alloc secret := f"{env.XDG_RUNTIME_DIR}/omg-desktop/display-{st.display}"
+    try { file_remove(secret) } except e { }
+    # The directory of the sockets belongs to root, so that nobody can take
+    # away the socket of somebody else.
+    if not st.same { place("/tmp/.X11-unix", 0o1777) }
+    try {
+        st.server := start(p, video == none ? [] : [video.gid], [st.bin + "/omg-desktop", "--screen", "--display", f"{st.display}"], "/", env)
+    } except e {
+        say(f"the window server cannot be started: {e}")
+        return none
+    }
+    alloc until := time_ms() + READY
+    loop not file_exists(secret) {
+        alloc code := ended(st.server)
+        if code != none {
+            st.server := none
+            if interrupted() == 0 { say(f"the window server ended with exit code {code}") }
+            return none
+        }
+        if time_ms() > until or interrupted() > 0 {
+            if interrupted() == 0 { say("the window server does not come up") }
+            close_server()
+            return none
+        }
+        serve(10)
+    }
+    env.DISPLAY := f":{st.display}"
+    env.XAUTHORITY := secret
+    return env
+}
+
+proc close_server() {
+    finish(st.program)
+    finish(st.server)
+    st.program := none
+    st.server := none
+    return none
+}
+
+proc environment(p, home, runtime) {
+    return {
+        HOME: home, USER: p.name, LOGNAME: p.name, SHELL: p.shell,
+        # programs that were installed for everybody, and for this person; the
+        # system's come first, so that none of them takes the name of a command
+        PATH: f"{env_get("PATH") ?? "/bin"}:/opt/bin:{home}/.local/bin",
+        XDG_RUNTIME_DIR: runtime, OMG_LOGIN: st.path
+    }
+}
+
+# Run `command` on a window server of its own, both as `p`, until it ends
+# with 0 or somebody logs in. It is started again when it crashes, after a
+# while that gets longer. Returns false when it did not work at all.
+proc seat(p, groups, command, home, env) {
+    env := open_server(p, env)
+    if env == none { return false }
+    st.seat := {DISPLAY: env.DISPLAY, XAUTHORITY: env.XAUTHORITY}
+    alloc delay := 250
+    alloc again := 0
+    alloc since := 0
+    alloc crash := none
+    loop true {
+        if interrupted() > 0 or (st.who == none and st.chosen != none) { break }
+        alloc code := ended(st.server)
+        if code != none {
+            # Not when all of us are told to end: it may have been faster.
+            if interrupted() == 0 { say(f"the window server ended with exit code {code}") }
+            st.server := none
+            break
+        }
+        if st.program == none and time_ms() >= again {
+            # Only now: it also ends when the window server does, and that may
+            # be seen a moment later.
+            if crash != none { say(f"{command[0]} ended with exit code {crash} and is started again") }
+            crash := none
+            since := time_ms()
+            try {
+                st.program := start(p, groups, command, home, env)
+            } except e {
+                say(f"{command[0]} cannot be started: {e}")
+                again := time_ms() + delay
+                delay := delay < 8000 ? delay * 2 : 8000
+            }
+        }
+        if st.program != none {
+            code := ended(st.program)
+            if code != none {
+                st.program := none
+                if code == 0 and st.who != none { break }
+                if time_ms() - since > 10000 { delay := 250 }
+                crash := code
+                again := time_ms() + delay
+                delay := delay < 8000 ? delay * 2 : 8000
+            }
+        }
+        if not st.same { sticks.turn(st.who == none ? 0 : p.uid, st.who == none ? 0 : p.gid) }
+        serve(TICK)
+    }
+    # The login screen may say good-bye.
+    if st.who == none and st.chosen != none and st.program != none {
+        alloc until := time_ms() + 1000
+        loop time_ms() < until and ended(st.program) == none { serve(20) }
+    }
+    close_server()
+    return true
+}
+
+proc greet() {
+    alloc p := users.person(users.read(st.root), "desktop")
+    st.who := none
+    st.chosen := none
+    listen(p)
+    alloc env := environment(p, "/", runtime_dir(p))
+    env.XDG_CONFIG_HOME := st.root + GREETER
+    alloc well := seat(p, [], [st.bin + "/omg-greeter"], "/", env)
+    hang_up()
+    return well
+}
+
+proc session(p) {
+    st.who := p
+    st.chosen := none
+    alloc db := users.read(st.root)
+    alloc groups := [g for g in users.groups_of(db, p) if g != p.gid]
+    make_home(p, "")
+    remember_look(p)
+    listen(p)
+    alloc env := environment(p, st.root + p.home, runtime_dir(p))
+    if file_exists(st.root + "/run/pulse/native") { env.PULSE_SERVER := f"unix:{st.root}/run/pulse/native" }
+    say(f"{p.name} has logged in")
+    alloc well := seat(p, groups, [st.bin + "/omg-shell"], st.root + p.home, env)
+    hang_up()
+    remember_look(p)
+    sweep(p.uid)
+    if not st.same { sticks.give(0, 0) }
+    say(f"{p.name} has logged out")
+    st.who := none
+    return well
+}
+
+# --- requests -----------------------------------------------------------------------------
+
+# A socket that only `p` can open, so whoever is there is `p`.
+proc listen(p) {
+    place(st.root + "/run/login", 0o755)
+    st.path := f"{st.root}/run/login/{p.uid}"
+    try { file_remove(st.path) } except e { }
+    st.listener := tcp_listen("unix:" + st.path, 0)
+    chmod(st.path, 0o600)
+    own(p, [st.path])
+    tcp_nonblocking(st.listener, true)
+    return none
+}
+
+proc hang_up() {
+    for c in st.clients { drop(c) }
+    st.clients := []
+    if st.listener != false { tcp_close(st.listener) }
+    st.listener := false
+    try { file_remove(st.path) } except e { }
+    return none
+}
+
+proc no(why) { return {ok: false, why: why} }
+
+# Is it the password of `name`? After a wrong one the next has to wait, and
+# each time longer.
+proc allowed(name, password) {
+    alloc now := time_ms()
+    if now < st.until and st.until - now <= SLOWEST { return {ok: false, why: "Please wait a moment", wait_ms: st.until - now} }
+    if users.fits(st.root, name, password) {
+        st.wrong := 0
+        return {ok: true}
+    }
+    st.wrong += 1
+    alloc wait := st.wrong < 3 ? 500 : (st.wrong > 8 ? SLOWEST : 1000 << (st.wrong - 3))
+    if wait > SLOWEST { wait := SLOWEST }
+    st.until := time_ms() + wait
+    say(f"a wrong password for {users.person(users.read(st.root), name) == none ? "somebody who is not there" : name}")
+    return {ok: false, why: "That is not the password", wait_ms: wait}
+}
+
+proc text_in(r, key) {
+    alloc v := has_key(r, key) ? r[key] : ""
+    if type_of(v) != 4 or length(v) > 1000 { raise(f"{key} is not a text") }
+    return v
+}
+
+proc yes_in(r, key) { return has_key(r, key) and r[key] == true }
+
+proc everybody(db) {
+    return [{name: p.name, real: p.real, admin: users.is_in(db, p.name, "admin"), needs_password: users.kept(st.root, p.name) != ""} for p in users.somebody(db)]
+}
+
+proc relay(what) {
+    if st.root != "" and not file_exists(st.root + control.SOCKET) { return no("Nobody can switch this off") }
+    return control.ask(st.root, {do: what})
+}
+
+proc set_layout(name) {
+    if name != "" and not keyboard.has_layout(name) { return no(f"There is no keyboard {name}") }
+    remember(f"{st.root}{GREETER}/omg/desktop.toml", "layout", name)
+    return {ok: true}
+}
+
+# Somebody new, with everything that belongs to them.
+proc create(name, real, password, layout, groups) {
+    alloc p := users.add(st.root, name, real, password, groups)
+    make_home(p, layout)
+    say(f"{name} is new")
+    return p
+}
+
+# From the login screen.
+proc greeter_wants(r, what) {
+    alloc db := users.read(st.root)
+    if what == "people" {
+        alloc all := everybody(db)
+        return {ok: true, first: length(all) == 0, people: all}
+    }
+    if what == "layout" { return set_layout(text_in(r, "layout")) }
+    if what == "login" {
+        alloc p := users.person(db, text_in(r, "name"))
+        if p != none and p.uid < users.FIRST { p := none }
+        alloc a := allowed(p == none ? "" : p.name, text_in(r, "password"))
+        if a.ok { st.chosen := p }
+        return a
+    }
+    if what == "create" {
+        if length(users.somebody(db)) > 0 { return no("There is somebody already, who can add others in the settings") }
+        alloc layout := text_in(r, "layout")
+        alloc fault := layout == "" ? {ok: true} : set_layout(layout)
+        if not fault.ok { return fault }
+        st.chosen := create(text_in(r, "name"), text_in(r, "real"), text_in(r, "password"), layout, users.MAY_ALL)
+        return {ok: true}
+    }
+    return none
+}
+
+# From somebody who has logged in.
+proc person_wants(c, r, what) {
+    alloc db := users.read(st.root)
+    alloc name := st.who.name
+    if what == "me" {
+        for p in everybody(db) {
+            if p.name == name { return {ok: true, name: name, real: p.real, admin: p.admin, needs_password: p.needs_password} }
+        }
+        return no("You have been removed")
+    }
+    # /etc/passwd and /etc/group say as much to everybody.
+    if what == "people" {
+        return {ok: true, people: [{name: p2.name, real: p2.real, admin: users.is_in(db, p2.name, "admin")} for p2 in users.somebody(db)]}
+    }
+    if what == "check" { return allowed(name, text_in(r, "password")) }
+    if what == "password" {
+        alloc a := allowed(name, text_in(r, "old"))
+        if a.ok {
+            users.set_password(st.root, name, text_in(r, "new"))
+            say(f"{name} has a new password")
+        }
+        return a
+    }
+    if what == "unlock" {
+        if not users.is_in(db, name, "admin") { return no("You may not change the system") }
+        alloc a2 := allowed(name, text_in(r, "password"))
+        if a2.ok { c.unlocked := true }
+        return a2
+    }
+    for known in ["add", "remove", "reset", "admin", "network", "run"] {
+        if what == known {
+            if not c.unlocked { return {ok: false, why: "Your password is needed for that", locked: true} }
+            return what == "run" ? run_as_root(c, r) : admin_wants(db, r, what)
+        }
+    }
+    return none
+}
+
+# A program with all rights, on a terminal of its own that goes over the
+# connection from now on, or with pipes that do. It gets nothing else from
+# the user but the size and the name of the terminal, and the windows of
+# the session.
+proc run_as_root(c, r) {
+    alloc argv := has_key(r, "argv") ? r.argv : []
+    if type_of(argv) != 5 or length(argv) == 0 { return no("Which program?") }
+    for word in argv {
+        if type_of(word) != 4 { return no("Which program?") }
+    }
+    alloc rows := number_in(r, "rows", 24)
+    alloc columns := number_in(r, "columns", 80)
+    alloc dir := text_in(r, "dir")
+    alloc root := users.person(users.read(st.root), "root")
+    alloc env := {
+        HOME: st.root + root.home, USER: root.name, LOGNAME: root.name, SHELL: root.shell, TERM: text_in(r, "term"),
+        XDG_RUNTIME_DIR: none, OMG_LOGIN: none, **st.seat
+    }
+    say(f"{st.who.name} runs as root: {json.stringify(argv)}")
+    try {
+        alloc how := {dir: is_dir(dir) ? dir : "/", env: env}
+        c.work := yes_in(r, "pipes") ? asroot.Piped(argv, how) : asroot.Work(argv, how, rows, columns)
+    } except e {
+        # only the system's words: "... No such file or directory (os error 2)"
+        alloc words := str.split(str.split(f"{e}", " (os error")[0], ": ")
+        return {ok: false, why: f"{argv[0]}: {words[length(words) - 1]}", code: 127}
+    }
+    return {ok: true}
+}
+
+proc number_in(r, key, otherwise) {
+    alloc n := has_key(r, key) ? r[key] : otherwise
+    if type_of(n) != 2 or n < 1 or n > 9999 { raise(f"{key} is not a number that makes sense") }
+    return n
+}
+
+# What has come over a connection that is a terminal.
+proc typed(c) {
+    c.frames.add(c.text)
+    c.text := to_bytes([])
+    loop c.open {
+        alloc f := c.frames.next()
+        if f == none { break }
+        if f.kind == "d" { c.work.typed(f.data) }
+        if f.kind == "c" { c.work.no_more() }
+        if f.kind == "s" {
+            alloc words := str.split(bytes_to_string(f.data), " ")
+            c.work.size(int(words[0]), int(words[1]))
+        }
+    }
+    return none
+}
+
+# What the program has written goes to whoever asked for it. While they do
+# not read, it has to wait.
+proc show(c) {
+    if c.work.code == none and length(c.out) < BEHIND {
+        alloc ended := c.work.look(proc(b) {
+            c.out := c.out + frames.frame("d", b)
+            return none
+        })
+        if ended { c.out := c.out + frames.frame("e", to_bytes(f"{c.work.code}")) }
+    }
+    try {
+        if length(c.out) > 0 { c.out := c.out[tcp_write(c.h, c.out):] }
+    } except e {
+        c.open := false
+    }
+    if c.work.code != none and length(c.out) == 0 { c.open := false }
+    return none
+}
+
+proc admin_wants(db, r, what) {
+    if what == "network" {
+        # what is wrong in the file, the kernel says in /proc/net/status
+        alloc h := file_open(st.root + "/etc/network", "wb")
+        try { file_write(h, to_bytes(text_in(r, "text"))) } finally { file_close(h) }
+        return {ok: true}
+    }
+    if what == "add" {
+        create(text_in(r, "name"), text_in(r, "real"), text_in(r, "password"), "", yes_in(r, "admin") ? users.MAY_ALL : users.MAY_USE)
+        return {ok: true}
+    }
+    alloc p := users.person(db, text_in(r, "name"))
+    if p == none or p.uid < users.FIRST { return no("There is nobody with that name") }
+    if what == "reset" {
+        users.set_password(st.root, p.name, text_in(r, "password"))
+        say(f"{p.name} has a new password, from {st.who.name}")
+        return {ok: true}
+    }
+    alloc yes := what == "admin" and yes_in(r, "admin")
+    if not yes and users.is_in(db, p.name, "admin") and length([a for a in everybody(db) if a.admin]) < 2 {
+        return no("Somebody has to be able to change the system")
+    }
+    if what == "admin" {
+        users.set_group(st.root, p.name, "admin", yes)
+        say(f"{p.name} {yes ? "may" : "may not"} change the system")
+        return {ok: true}
+    }
+    if p.name == st.who.name { return no("You are logged in") }
+    users.remove(st.root, p.name)
+    say(f"{p.name} is removed")
+    return {ok: true}
+}
+
+proc answer(c, r) {
+    if type_of(r) != 6 or not has_key(r, "do") or type_of(r["do"]) != 4 { return no("not a request") }
+    alloc what := r["do"]
+    if what == "poweroff" or what == "reboot" { return relay(what) }
+    return (st.who == none ? greeter_wants(r, what) : person_wants(c, r, what)) ?? no(f"there is no request '{what}'")
+}
+
+proc drop(c) {
+    if c.work != none {
+        c.work.end()
+        # it is told to end, and the system wants to be asked how it did
+        if c.work.code == none { append(st.left, c.work.process) }
+    }
+    c.work := none
+    tcp_close(c.h)
+    return none
+}
+
+proc hear(c) {
+    try {
+        alloc more := tcp_read(c.h, REQUEST)
+        if length(more) == 0 {
+            c.open := false
+            return none
+        }
+        c.text := c.text + more
+        if c.work != none { return typed(c) }
+        alloc from := 0
+        for i in 0..length(c.text) {
+            if c.text[i] != 10 { continue }
+            if c.work != none { break }              # the rest is for the program
+            alloc reply := none
+            try {
+                reply := answer(c, json.parse(bytes_to_string(c.text[from:i])))
+            } except e {
+                reply := no(str.replace(f"{e}", "RuntimeError: ", "", 1))
+            }
+            from := i + 1
+            tcp_write(c.h, json.stringify(reply) + "\n")
+        }
+        c.text := c.text[from:]
+        if c.work != none { typed(c) } elif length(c.text) >= REQUEST { c.open := false }
+    } except e {
+        c.open := false                  # whoever asked has gone
+    }
+    return none
+}
+
+# Answer requests for `ms`, or until there was one.
+proc serve(ms) {
+    if length(st.left) > 0 { st.left := [p for p in st.left if ended(p) == none] }
+    for c4 in st.clients {
+        if c4.work != none and ms > QUICK { ms := QUICK }
+    }
+    alloc ready := tcp_poll([h for h in [st.listener] if h != false] + [c.h for c in st.clients if c.work == none or not c.work.full()], [], ms)[0]
+    for h in ready {
+        if h == st.listener {
+            try {
+                alloc one := tcp_accept(h)
+                if one == false { continue }
+                if length(st.clients) >= CLIENTS {
+                    tcp_close(one)
+                    continue
+                }
+                tcp_nonblocking(one, true)
+                append(st.clients, {h: one, text: to_bytes([]), open: true, unlocked: false,
+                    work: none, frames: frames.Frames(to_bytes([])), out: to_bytes([])})
+            } except e { }
+            continue
+        }
+        for c in st.clients {
+            if c.h == h { hear(c) }
+        }
+    }
+    for c2 in st.clients {
+        if c2.open and c2.work != none { show(c2) }
+        if not c2.open { drop(c2) }
+    }
+    st.clients := [c3 for c3 in st.clients if c3.open]
+    return none
+}
+
+# --- the beginning --------------------------------------------------------------------------
+
+proc usage(why) {
+    exit_with_error(f"omg-login: {why}\nusage: omg-login [--display N] [--root DIR] [--bin DIR] [--same-user]")
+}
+
+proc read_options() {
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        i += 1
+        if a == "--same-user" {
+            st.same := true
+            continue
+        }
+        if i == length(args) { usage(f"{a} needs something after it, or is not an option") }
+        alloc v := args[i]
+        i += 1
+        if a == "--root" { st.root := v == "/" ? "" : v }
+        elif a == "--bin" { st.bin := v }
+        elif a == "--display" { st.display := users.number(v) }
+        else { usage(f"{a} is not an option") }
+    }
+    if st.display < 0 or st.display > 999 { usage("a display has a number from 0 to 999") }
+    if not st.same and user_ids().uid != 0 { usage("only root can start this; to try it, use --same-user") }
+    return none
+}
+
+# When the computer has just been switched on, a single person who has no
+# password does not have to say anything.
+proc only_one() {
+    alloc all := users.somebody(users.read(st.root))
+    if length(all) == 1 and users.kept(st.root, all[0].name) == "" { return all[0] }
+    return none
+}
+
+proc main() {
+    read_options()
+    interrupted()
+    users.begin(st.root)
+    st.chosen := only_one()
+    alloc delay := 500
+    loop interrupted() == 0 {
+        alloc began := time_ms()
+        alloc well := false
+        try {
+            if st.chosen == none { well := greet() } else { well := session(st.chosen) }
+        } except e {
+            say(f"something went wrong: {e}")
+            close_server()
+            hang_up()
+            st.who := none
+            st.chosen := none
+        }
+        # When nothing works, do not try it a hundred times a second.
+        if not well and time_ms() - began < 10000 and interrupted() == 0 {
+            sleep_ms(delay)
+            delay := delay < 8000 ? delay * 2 : 8000
+        } else {
+            delay := 500
+        }
+    }
+    close_server()
+    hang_up()
+    return none
+}
+
+main()

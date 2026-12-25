@@ -1,0 +1,299 @@
+;;;omg
+
+# tools/login/screen.omg
+#
+# What is on the login screen: who there is, a field for the password, and
+# on a new system the questions for its first user. And what is on a locked
+# screen, which is a part of that. greeter.omg shows it on the window
+# server; tests use it without one.
+#
+#     alloc g := screen.Greeter(win, link, wish)
+#     alloc g := screen.Locked(win, link, wish)
+#
+# `link` is an ask.Link, `wish` the settings (../desktop/settings.omg).
+# Checking a password takes a while, so the answer is waited for with a
+# timer, and the screen goes on.
+
+import "std/str" as str
+import "../desktop/server/keyboard.omg" as keyboard
+import "../desktop/settings.omg" as settings
+import "../desktop/shell/calendar.omg" as calendar
+import "../draw/canvas.omg" as canvas
+import "../lib/clock.omg" as clock
+import "../lib/users.omg" as users
+import "../ui/core.omg" as core
+import "../ui/theme.omg" as theme
+import "../ui/ui.omg" as ui
+import "face.omg" as face
+
+alloc CARD := 360                    # how wide the middle is
+alloc FOOT := 44                     # how high the bar at the bottom is
+alloc LOOK := 20                     # ms between looks for an answer
+
+# All of the screen: one widget in the middle, and one at the bottom.
+class Whole extends core.Widget {
+    alloc role := "window"
+    proc init(name, middle, foot) {
+        super.init()
+        self.name := name
+        self.kids := [middle, foot]
+    }
+    proc wide() { return [0, theme.px(CARD)] }
+    proc tall(w) { return [0, 0] }
+    proc arrange() {
+        alloc [middle, foot] := self.kids
+        alloc low := theme.px(FOOT)
+        foot.put(self.x, self.y + self.h - low, self.w, low)
+        alloc w := core.least_of(theme.px(CARD), self.w)
+        alloc h := middle.heights(w)[1]
+        alloc room := self.h - low
+        h := core.least_of(h, room)
+        return middle.put(self.x + (self.w - w) // 2, self.y + (room - h) // 2, w, h)
+    }
+    proc paint() {
+        alloc dark := theme.now.name == "dark"
+        return canvas.gradient(self.x, self.y, self.w, self.h, 160,
+            dark ? [[0xFF1B2A41, 0.0], [0xFF10161F, 1.0]] : [[0xFF5C8FCB, 0.0], [0xFF2C5282, 1.0]])
+    }
+}
+
+class Greeter {
+    alloc people := []
+    alloc first := false             # nobody is there yet
+    alloc at := none                 # the person that is chosen
+    alloc busy := false              # an answer is on its way
+    alloc done := false              # somebody has logged in
+    alloc lost := false              # the service has gone
+    alloc given := false             # the name to log in with was typed, not made up
+    alloc title := "Log in"          # of the screen, and what the button says
+    alloc verb := "Log in"
+    alloc can_leave := true          # is there a button for switching off?
+
+    proc init(win, link, wish) {
+        self.win := win
+        self.link := link
+        self.wish := wish
+        self.names := keyboard.layout_names()
+        self.keys := ui.set(ui.Choice("Keyboard", [keyboard.title(n) for n in self.names], self.layout_at(), proc(i) { return self.set_layout(i) }), {width: 220})
+        self.time := ui.set(ui.Label(""), {kind: "strong"})
+        alloc power := ui.set(ui.Button("", none), {icon: "power", flat: true, name: "Switch off", tip: "Switch off or restart"})
+        power.fn := proc() { return power.win.menu_of(power, power.x, power.y) }
+        power.menu := proc() {
+            return [ui.item("Restart", "", proc() { return self.off("reboot") }), ui.item("Switch off", "", proc() { return self.off("poweroff") })]
+        }
+        power.show(self.can_leave)
+        self.foot := ui.set(ui.Box(ui.set(ui.Row([self.keys, ui.Space(), self.time, power]), {gap: 10})), {pad: 6, fill: "head"})
+        self.says := ui.set(ui.Label(""), {wrap: true, color: "danger", place: "center"})
+        self.caps := ui.set(ui.Label("Caps Lock is on"), {color: "warning", place: "center"})
+        self.caps.show(false)
+        self.tell_time()
+        self.begin()
+    }
+
+    # --- what is in the middle ---
+
+    proc card(name, kids) {
+        self.says.set_text("")
+        alloc box := ui.set(ui.Box(ui.set(ui.Column(kids), {gap: 12})), {pad: 22, fill: "surface", framed: true, role: "dialog", name: name})
+        return self.win.show(Whole(self.title, box, self.foot))
+    }
+
+    proc begin() {
+        alloc r := self.link.ask({"do": "people"})
+        if not r.ok { return self.trouble(r.why) }
+        self.people := r.people
+        self.first := r.first
+        self.at := none
+        if self.first { return self.ask_all() }
+        if length(self.people) == 1 { return self.ask_password(self.people[0]) }
+        return self.ask_who()
+    }
+
+    proc ask_who() {
+        self.at := none
+        self.list := ui.set(ui.List("People", [{text: face.title(p), icon: "user", note: p.name} for p in self.people], none),
+            {row: 44, icon_size: 24, height: 44 * core.least_of(length(self.people), 6) + 4})
+        self.list.on_open := proc(l) { return self.ask_password(self.people[l.at]) }
+        self.card("Log in", [
+            ui.set(ui.Label("Who are you?"), {kind: "title", place: "center"}),
+            self.list,
+            ui.set(ui.Button("Go on", proc() { return self.list.at < 0 ? none : self.ask_password(self.people[self.list.at]) }), {primary: true, align: "fill"})
+        ])
+        self.list.set_at(0)
+        return self.win.set_focus(self.list)
+    }
+
+    proc ask_password(p) {
+        self.at := p
+        self.password := ui.set(ui.Field("Password", "", none), {secret: true, hint: p.needs_password ? "Password" : "No password is needed"})
+        self.password.enable(p.needs_password)
+        self.go := ui.set(ui.Button(self.verb, proc() { return self.log_in() }), {primary: true, align: "fill"})
+        alloc kids := [face.Face(p), ui.set(ui.Label(face.title(p)), {kind: "title", place: "center"}), self.password, self.caps, self.says, self.go]
+        if length(self.people) > 1 { append(kids, ui.set(ui.Button("Somebody else", proc() { return self.ask_who() }), {flat: true, align: "center"})) }
+        self.card(self.title, kids)
+        return self.win.set_focus(p.needs_password ? self.password : self.go)
+    }
+
+    proc ask_all() {
+        self.real := ui.set(ui.Field("Your name", "", proc(f) { return self.named() }), {limit: 80, hint: "As you like to be called"})
+        self.name := ui.set(ui.Field("To log in", "", proc(f) {
+            self.given := f.text() != ""
+            f.set_bad("")
+        }), {limit: users.LONGEST, hint: "Small letters and digits"})
+        self.password := ui.set(ui.Field("Password", "", proc(f) { return self.again.set_bad("") }), {secret: true, hint: "Optional"})
+        self.again := ui.set(ui.Field("Once more", "", proc(f) { return f.set_bad("") }), {secret: true})
+        self.go := ui.set(ui.Button("Begin", proc() { return self.create() }), {primary: true, align: "fill"})
+        self.card("Welcome", [
+            ui.set(ui.Label("Welcome to OMG OS"), {kind: "title", place: "center"}),
+            ui.set(ui.paragraph("Who will use this computer? Others can be added later, in the settings."), {place: "center", color: "muted"}),
+            ui.form([self.real, self.name, self.password, self.again]),
+            self.caps,
+            self.says,
+            self.go
+        ])
+        return self.win.set_focus(self.real)
+    }
+
+    # --- what the user does ---
+
+    # A name to log in with, made of the other one, until somebody types it.
+    proc named() {
+        if not self.given {
+            self.name.set_text(users.suggest(self.real.text()))
+            self.name.set_bad("")
+        }
+        return none
+    }
+
+    proc log_in() {
+        if self.busy { return none }
+        return self.send({"do": "login", "name": self.at.name, "password": self.password.text()})
+    }
+
+    proc create() {
+        if self.busy { return none }
+        alloc fault := users.name_fault({people: [], groups: [{name: g[0]} for g in users.GROUPS]}, self.name.text())
+        self.name.set_bad(fault)
+        if self.password.text() != self.again.text() {
+            self.again.set_bad("This is another password")
+            if fault == "" { fault := "The two passwords are not the same" }
+        }
+        self.says.set_text(fault)
+        if fault != "" { return none }
+        return self.send({
+            "do": "create", "name": self.name.text(), "real": str.trim(self.real.text()), "password": self.password.text(),
+            "layout": self.keys.at < 0 ? "" : self.names[self.keys.at]
+        })
+    }
+
+    proc off(how) {
+        if self.busy { return none }
+        return self.send({"do": how})
+    }
+
+    proc layout_at() {
+        for i, n in self.names {
+            if n == self.wish.layout { return i }
+        }
+        return 0
+    }
+
+    proc set_layout(i) {
+        if self.busy { return none }
+        return self.send({"do": "layout", "layout": self.names[i]})
+    }
+
+    # --- talking to the service ---
+
+    proc send(request) {
+        self.asked := request["do"]
+        self.busy := true
+        self.go_on(false)
+        try { self.link.send(request) } except e { return self.gone(e) }
+        self.timer := self.win.every(LOOK, proc() { return self.look() })
+        return none
+    }
+
+    # Was the last request the one with the password?
+    proc enters() { return self.asked == "login" or self.asked == "check" }
+
+    proc go_on(yes) {
+        if self.enters() or self.asked == "create" { self.go.enable(yes) }
+        return none
+    }
+
+    proc look() {
+        alloc r := none
+        try { r := self.link.heard(0) } except e { return self.gone(e) }
+        if r == none { return none }
+        self.win.cancel(self.timer)
+        if not r.ok {
+            self.trouble(r.why)
+            if self.enters() {
+                self.password.set_text("")
+                self.win.set_focus(self.password)
+            }
+            # The service does not look at another one before that.
+            self.win.after(has_key(r, "wait_ms") ? r.wait_ms : 0, proc() { return self.free() })
+            return none
+        }
+        if self.enters() or self.asked == "create" { self.done := true }
+        return self.free()
+    }
+
+    proc free() {
+        self.busy := false
+        self.go_on(true)
+        # Enter is for the field again, which a button that was off gave away.
+        if self.enters() and self.password.usable() { self.win.set_focus(self.password) }
+        return none
+    }
+
+    proc trouble(why) { return self.says.set_text(why) }
+    proc gone(e) {
+        self.lost := true
+        return none
+    }
+
+    # --- the time, and Caps Lock ---
+
+    proc tell_time() {
+        alloc t := clock.local(time_ms())
+        alloc text := f"{calendar.DAYS[t.weekday]}, {t.day} {calendar.MONTHS[t.month - 1]}   {hours(t, self.wish.clock)}"
+        if text != self.time.text { self.time.set_text(text) }
+        return none
+    }
+    proc set_caps(on) {
+        if on != self.caps.shown { self.caps.show(on) }
+        return none
+    }
+}
+
+# The same for somebody who is logged in and has gone away for a while.
+class Locked extends Greeter {
+    alloc title := "Locked"
+    alloc verb := "Unlock"
+    # Whoever passes by must not end what is running.
+    alloc can_leave := false
+
+    proc begin() {
+        alloc r := self.link.ask({"do": "me"})
+        if not r.ok { return self.gone(r.why) }
+        self.people := [r]
+        return self.ask_password(r)
+    }
+    proc log_in() {
+        if self.busy { return none }
+        return self.send({"do": "check", "password": self.password.text()})
+    }
+    # It is their own desktop, so the setting is theirs as well.
+    proc set_layout(i) {
+        try { settings.put(settings.file(), "layout", self.names[i]) } except e { self.trouble(f"{e}") }
+        return none
+    }
+}
+
+proc hours(t, how) {
+    if how != "12" { return f"{clock.two(t.hour)}:{clock.two(t.minute)}" }
+    return f"{t.hour % 12 == 0 ? 12 : t.hour % 12}:{clock.two(t.minute)} {t.hour < 12 ? "AM" : "PM"}"
+}

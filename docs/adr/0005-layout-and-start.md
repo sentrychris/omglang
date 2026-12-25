@@ -78,8 +78,7 @@ is an ordinary OMG program.
 - Init must not end. It keeps no state that it cannot find out again,
   and an error in a service's file, a request or a full disk ends up in
   its log.
-- There is one person for each machine so far, and all programs run with
-  all rights. Accounts and permissions (K21) will add who a service runs
-  as.
+- A service says who it runs as; [ADR 10](0010-users-and-logging-in.md)
+  is about users.
 - Programs that people install go to `/opt`, not `/usr/local`, since an
   update replaces `/usr` as a whole. `PATH` becomes `/bin:/opt/bin`.

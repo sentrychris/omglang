@@ -44,6 +44,7 @@ BESIDE=(
     term
     files
     settings
+    login
     desktop
     desktop-shell
     drag

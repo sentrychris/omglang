@@ -16,6 +16,9 @@ replaced it.
 | [4](0004-the-desktop-is-programs.md) | The desktop is ordinary programs that speak what OMG programs already speak | accepted, not built yet |
 | [4](0004-the-desktop-is-programs.md) | The desktop is ordinary programs that speak what OMG programs already speak | accepted; the window server is built |
 | [5](0005-layout-and-start.md) | How OMG OS is laid out, and what starts what | accepted; the first program is built |
+| [7](0007-omg-runs-machine-code.md) | `omg foo.omg` runs machine code, in its own process | accepted |
+| [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
+| [10](0010-users-and-logging-in.md) | Users, passwords and logging in | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

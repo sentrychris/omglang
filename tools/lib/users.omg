@@ -1,0 +1,338 @@
+;;;omg
+
+# tools/lib/users.omg
+#
+# The people of a computer and their groups, as Linux keeps them:
+#
+#   /etc/passwd   ada:x:1000:1000:Ada Lovelace:/home/ada:/bin/sh
+#   /etc/group    audio:x:29:ada
+#   /etc/shadow   ada:$6$rounds=50000$...:20447:0:99999:7:::    only root reads it
+#
+#     db := users.read("")                     # "" or a directory in place of /
+#     users.person(db, "ada")                  # {name, uid, gid, real, home, shell}
+#     users.fits("", "ada", "secret")          # is that the password?
+#     users.add("", "ada", "Ada Lovelace", "secret", users.MAY_ALL)
+#
+# Lines that make no sense are passed over when reading and kept when
+# writing. A file is replaced in one step, so nobody reads half of one.
+# Two programs must not write at the same time: on OMG OS only the login
+# service does.
+
+import "std/str" as str
+import "crypt.omg" as crypt
+import "utf8.omg" as utf8
+
+alloc FIRST := 1000                 # people from here on, the system's own below
+alloc LAST := 59_999
+alloc LONGEST := 32                 # letters of a name
+alloc SHELL := "/bin/sh"
+
+# Those that each system has: the kernel's numbers for devices, and users
+# for services that need no rights.
+alloc GROUPS := [["root", 0], ["tty", 5], ["admin", 27], ["audio", 29], ["video", 44], ["desktop", 100]]
+alloc PEOPLE := [["root", 0, 0, "System", "/root"], ["desktop", 100, 100, "The window server", "/"], ["sound", 101, 29, "The sound server", "/"]]
+
+# Groups of somebody new: hear and make sounds, and change the system
+# after giving the password once more.
+alloc MAY_ALL := ["audio", "admin"]
+alloc MAY_USE := ["audio"]
+
+proc read_lines(path) {
+    if not file_exists(path) { return [] }
+    alloc lines := str.split(read_file(path), "\n")
+    if length(lines) > 0 and lines[length(lines) - 1] == "" { list_pop(lines) }
+    return lines
+}
+
+# In one step, and never readable for others when it is not meant to be,
+# not even for a moment.
+proc write_lines(path, lines, mode) {
+    alloc new := path + ".new"
+    if file_exists(new) { file_remove(new) }
+    alloc was := umask(0o077)
+    try {
+        alloc h := file_open(new, "wb")
+        file_write(h, to_bytes(str.join(lines, "\n") + "\n"))
+        file_close(h)
+    } except e {
+        umask(was)
+        raise(e)
+    }
+    umask(was)
+    chmod(new, mode)
+    file_rename(new, path)
+    return none
+}
+
+proc number(text) {
+    if text == "" or length(text) > 5 { return -1 }
+    for c in text {
+        if c < "0" or c > "9" { return -1 }
+    }
+    return int(text)
+}
+
+# --- reading ----------------------------------------------------------------------------
+
+# {people, groups} below `root`.
+proc read(root) {
+    alloc db := {root: root, people: [], groups: []}
+    for line in read_lines(root + "/etc/passwd") {
+        alloc p := str.split(line, ":")
+        if length(p) != 7 or p[0] == "" or number(p[2]) < 0 or number(p[3]) < 0 { continue }
+        append(db.people, {name: p[0], uid: number(p[2]), gid: number(p[3]), real: str.split(p[4], ",")[0], home: p[5], shell: p[6]})
+    }
+    for line in read_lines(root + "/etc/group") {
+        alloc g := str.split(line, ":")
+        if length(g) != 4 or g[0] == "" or number(g[2]) < 0 { continue }
+        append(db.groups, {name: g[0], gid: number(g[2]), members: [m for m in str.split(g[3], ",") if m != ""]})
+    }
+    return db
+}
+
+proc person(db, name) {
+    for p in db.people {
+        if p.name == name { return p }
+    }
+    return none
+}
+proc with_uid(db, uid) {
+    for p in db.people {
+        if p.uid == uid { return p }
+    }
+    return none
+}
+proc group(db, name) {
+    for g in db.groups {
+        if g.name == name { return g }
+    }
+    return none
+}
+proc with_gid(db, gid) {
+    for g in db.groups {
+        if g.gid == gid { return g }
+    }
+    return none
+}
+
+# Names for a listing. The number itself where there is none.
+proc name_of(db, uid) {
+    alloc p := with_uid(db, uid)
+    return p == none ? f"{uid}" : p.name
+}
+proc group_name(db, gid) {
+    alloc g := with_gid(db, gid)
+    return g == none ? f"{gid}" : g.name
+}
+
+# The people who can log in, which leaves out the system's own.
+proc somebody(db) {
+    return [p for p in db.people if p.uid >= FIRST and p.uid <= LAST]
+}
+
+# The numbers of all groups that somebody is in, their own first.
+proc groups_of(db, p) {
+    alloc out := [p.gid]
+    for g in db.groups {
+        if g.gid != p.gid and p.name in g.members { append(out, g.gid) }
+    }
+    return out
+}
+proc is_in(db, name, group_name) {
+    alloc g := group(db, group_name)
+    return g != none and name in g.members
+}
+
+# --- names ------------------------------------------------------------------------------
+
+# "" for a name that somebody new can have, or what is wrong with it.
+proc name_fault(db, name) {
+    if name == "" { return "A name is needed" }
+    if length(name) > LONGEST { return f"At most {LONGEST} letters" }
+    if name[0] < "a" or name[0] > "z" { return "It has to start with a small letter, a to z" }
+    for c in name {
+        if not ((c >= "a" and c <= "z") or (c >= "0" and c <= "9") or c == "-" or c == "_") {
+            return "Only small letters a to z, digits, - and _"
+        }
+    }
+    if person(db, name) != none or group(db, name) != none { return "There is one with that name" }
+    return ""
+}
+
+proc real_fault(real) {
+    if length(real) > 80 { return "At most 80 letters" }
+    for c in real {
+        if c == ":" or c == "," or c < " " or c == chr(127) { return "No colons and commas" }
+    }
+    return ""
+}
+
+# A name to log in with, made of the one that people use: "ada" for "Ada
+# Lovelace". "" when nothing of it can be used.
+alloc PLAIN := {
+    "ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss", "å": "a", "æ": "ae", "ø": "o", "à": "a", "á": "a", "â": "a", "ã": "a",
+    "ç": "c", "è": "e", "é": "e", "ê": "e", "ë": "e", "ì": "i", "í": "i", "î": "i", "ï": "i", "ñ": "n", "ò": "o",
+    "ó": "o", "ô": "o", "õ": "o", "ù": "u", "ú": "u", "û": "u", "ý": "y", "ÿ": "y"
+}
+proc suggest(real) {
+    alloc out := ""
+    for n in utf8.cps(str.trim(real)) {
+        if n == 32 and out != "" { break }
+        # The capital letters with an accent lie 32 below the small ones.
+        if n >= 0xC0 and n <= 0xDE and n != 0xD7 { n += 32 }
+        alloc c := str.to_lower(utf8.char(n))
+        if has_key(PLAIN, c) { c := PLAIN[c] }
+        if n > 127 and not has_key(PLAIN, utf8.char(n)) { continue }
+        if (c >= "a" and c < "{") or (c >= "0" and c <= "9" and out != "") { out += c }
+    }
+    return out[:LONGEST]
+}
+
+# --- passwords --------------------------------------------------------------------------
+
+# How the password of `name` is kept: "" for one who needs none, none for
+# somebody who cannot log in with a password.
+proc kept(root, name) {
+    for line in read_lines(root + "/etc/shadow") {
+        alloc s := str.split(line, ":")
+        if length(s) >= 2 and s[0] == name {
+            return s[1] == "" or s[1][:3] == "$6$" ? s[1] : none
+        }
+    }
+    return none
+}
+
+# Is it the password of `name`? For a name that is not there it takes as
+# long, so that the time does not tell which names there are.
+proc fits(root, name, password) {
+    alloc k := kept(root, name)
+    if k == "" { return password == "" }
+    if k == none {
+        crypt.keep(password, f"$6$rounds={crypt.ROUNDS}$nobodynobodynobo")
+        return false
+    }
+    return crypt.fits(password, k)
+}
+
+# "" is no password: whoever sits in front of the computer can log in.
+proc set_password(root, name, password) {
+    alloc new := f"{name}:{password == "" ? "" : crypt.new(password)}:{time_ms() // 86_400_000}:0:99999:7:::"
+    alloc lines := read_lines(root + "/etc/shadow")
+    alloc found := false
+    for i, line in lines {
+        if str.split(line, ":")[0] == name {
+            lines[i] := new
+            found := true
+        }
+    }
+    if not found { append(lines, new) }
+    return write_lines(root + "/etc/shadow", lines, 0o600)
+}
+
+# --- changing it ------------------------------------------------------------------------
+
+# Files with the system's own users and groups, where they are not there
+# yet. What there is stays as it is.
+proc begin(root) {
+    if not is_dir(root + "/etc") { make_dir(root + "/etc") }
+    alloc db := read(root)
+    alloc lines := read_lines(root + "/etc/passwd")
+    alloc n := length(lines)
+    for [name, uid, gid, real, home] in PEOPLE {
+        if person(db, name) == none { append(lines, f"{name}:x:{uid}:{gid}:{real}:{home}:{uid == 0 ? SHELL : "/bin/false"}") }
+    }
+    if length(lines) > n { write_lines(root + "/etc/passwd", lines, 0o644) }
+    lines := read_lines(root + "/etc/group")
+    n := length(lines)
+    for [name, gid] in GROUPS {
+        if group(db, name) == none { append(lines, f"{name}:x:{gid}:") }
+    }
+    if length(lines) > n { write_lines(root + "/etc/group", lines, 0o644) }
+    if not is_dir(root + "/root") {
+        make_dir(root + "/root")
+        chmod(root + "/root", 0o700)
+    }
+    if not file_exists(root + "/etc/shadow") { write_lines(root + "/etc/shadow", [f"{name}:*:::::::" for [name, _, _, _, _] in PEOPLE], 0o600) }
+    return none
+}
+
+# A number that nobody has had: files that somebody left behind must not
+# belong to the next one.
+proc next_uid(root, db) {
+    alloc most := FIRST - 1
+    alloc used := [p.uid for p in db.people] + [g.gid for g in db.groups]
+    if is_dir(root + "/home") {
+        for name in read_dir(root + "/home") { append(used, file_info(f"{root}/home/{name}").uid) }
+    }
+    for id in used {
+        if id > most and id <= LAST { most := id }
+    }
+    return most + 1
+}
+
+# Somebody new. The home directory is not made here: whoever calls this
+# makes it and gives it its owner. Returns the person.
+proc add(root, name, real, password, groups) {
+    begin(root)
+    alloc db := read(root)
+    alloc fault := name_fault(db, name)
+    if fault == "" { fault := real_fault(real) }
+    if fault != "" { raise(fault) }
+    alloc uid := next_uid(root, db)
+    if uid > LAST { raise("There are too many people already") }
+
+    # The password first: when the power goes off in between, there is one
+    # for somebody who does not exist, and not somebody without one.
+    set_password(root, name, password)
+    alloc lines := []
+    for line in read_lines(root + "/etc/group") {
+        alloc g := str.split(line, ":")
+        if length(g) == 4 and g[0] in groups {
+            g[3] := g[3] == "" ? name : g[3] + "," + name
+            line := str.join(g, ":")
+        }
+        append(lines, line)
+    }
+    append(lines, f"{name}:x:{uid}:")
+    write_lines(root + "/etc/group", lines, 0o644)
+    lines := read_lines(root + "/etc/passwd")
+    append(lines, f"{name}:x:{uid}:{uid}:{real}:/home/{name}:{SHELL}")
+    write_lines(root + "/etc/passwd", lines, 0o644)
+    return person(read(root), name)
+}
+
+# Put somebody in a group, or out of it.
+proc set_group(root, name, group_name, yes) {
+    alloc lines := []
+    for line in read_lines(root + "/etc/group") {
+        alloc g := str.split(line, ":")
+        if length(g) == 4 and g[0] == group_name {
+            alloc members := [m for m in str.split(g[3], ",") if m != "" and m != name]
+            if yes { append(members, name) }
+            g[3] := str.join(members, ",")
+            line := str.join(g, ":")
+        }
+        append(lines, line)
+    }
+    return write_lines(root + "/etc/group", lines, 0o644)
+}
+
+# Take somebody away. Their files stay.
+proc remove(root, name) {
+    alloc db := read(root)
+    alloc p := person(db, name)
+    if p == none or p.uid < FIRST { raise(f"{name} cannot be removed") }
+    write_lines(root + "/etc/passwd", [l for l in read_lines(root + "/etc/passwd") if str.split(l, ":")[0] != name], 0o644)
+    alloc lines := []
+    for line in read_lines(root + "/etc/group") {
+        alloc g := str.split(line, ":")
+        if g[0] == name and length(g) == 4 and number(g[2]) == p.gid { continue }
+        if length(g) == 4 and name in str.split(g[3], ",") {
+            g[3] := str.join([m for m in str.split(g[3], ",") if m != name], ",")
+            line := str.join(g, ":")
+        }
+        append(lines, line)
+    }
+    write_lines(root + "/etc/group", lines, 0o644)
+    return write_lines(root + "/etc/shadow", [l2 for l2 in read_lines(root + "/etc/shadow") if str.split(l2, ":")[0] != name], 0o600)
+}

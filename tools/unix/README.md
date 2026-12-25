@@ -25,12 +25,14 @@ mistake, never ignored.
 | `free` | `-b -k -m -g -h` | |
 | `grep` | `-E -F -i -n -v -w -x -c -l -L -o -q -s -r -h -H -b -a -m -A -B -C -e -f`, `--include`, `--exclude`, `--exclude-dir` | See [expressions](#expressions) |
 | `hostname` | `-s` | Only says it |
-| `id`, `whoami` | `-u -g -n` | |
+| `id`, `whoami` | `-u -g -G -n` | `id NAME` says it about somebody else |
 | `kill` | `-TERM -KILL -0 -s -l` | Other signals cannot be sent yet |
 | `ln` | `-s -f -n -T -v -t DIR` | Only with `-s`: OMG cannot give a file a second name of the other kind yet |
 | `ls` | `-1 -a -A -C -d -F -g -h -l -L -n -o -p -r -R -s -S -t -U`, `--color` | Columns and colours on a terminal |
 | `mkdir` | `-p -v -m MODE` | |
 | `mv` | `-f -i -n -T -v -t DIR` | To another disk it copies under a passing name, renames, then removes: nothing is lost when that ends in the middle |
+| `passwd` | | Your own password, through the [login service](../login/) |
+| `admin` | `[PROGRAM [ARGUMENT...]]` | One program as root, or a shell, after your password. Through the login service as well |
 | `poweroff`, `reboot` | | They ask [`/bin/init`](../init/) |
 | `ps` | `-e -f -l -o COLUMNS -p NUMBERS`, `aux` | Without options: what runs on this terminal |
 | `readlink`, `realpath` | `-e -f -m -n -z`; `-e -m -s -z` | |
