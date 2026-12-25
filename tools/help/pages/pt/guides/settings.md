@@ -1,0 +1,25 @@
+<!-- Translated from English page 744ff60f. -->
+
+# Configurações
+
+Cores, tamanho, teclado, relógio, som, rede e pessoas estão numa só janela, que o menu de programas chama de
+Configurações.
+
+O que você muda vale na hora, e só para você. A rede e a lista de pessoas são do computador, por isso ali o programa
+pede a sua senha.
+
+- **Tudo é pequeno demais**: a página “Aparência” aumenta tudo, até três vezes.
+- **Difícil de ver, de ouvir ou de pressionar**: a página “Acessibilidade”. Veja
+  [Ver, ouvir e manusear](access.md).
+- **O idioma errado**: a página “Idioma”. A área de trabalho muda na hora, e um programa quando é aberto de novo.
+- **Claro ou escuro**, e uma cor ou uma imagem para o fundo: também “Aparência”.
+- **Aparecem as letras erradas**: a página “Teclado” tem uma lista de 116 teclados. Veja
+  [Idiomas e teclados](languages.md).
+- **O relógio erra por horas**: escolha o seu lugar na página “Data e hora”. Quando a própria hora está errada,
+  `admin date -s "2026-12-25 18:30"` no terminal a acerta.
+- **Sem rede**: veja [Quando algo dá errado](trouble.md).
+- **A tela é bloqueada** depois de dez minutos sem uma tecla, para quem tem senha. Em “Aparência” ainda não se pode
+  mudar isso: escreva `lock = 30` no arquivo abaixo para meia hora, ou `0` para nunca.
+
+Tudo isso está no arquivo `~/.config/omg/desktop.toml`, que você também pode mudar com um editor. Um segundo depois a área
+de trabalho já o viu.

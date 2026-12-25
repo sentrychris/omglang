@@ -1,0 +1,64 @@
+<!-- Translated from English page 654df2c0. -->
+
+# Als er iets misgaat
+
+Wat u kunt proberen, en waar u kunt kijken.
+
+## Een programma antwoordt niet
+
+Na vijf seconden wordt het venster bleek, en een melding vraagt of het moet worden beëindigd. De knop ervan in de balk heeft
+‘Programma beëindigen’ in het menu van de rechtermuisknop. De [systeemmonitor](../programs/monitor.md) kan alles beëindigen wat
+van u is, en [kill](../commands/kill.md) in de terminal ook. Wat er niet in was opgeslagen is weg; de teksteditor bewaart uw
+tekst toch.
+
+## Het bureaublad antwoordt niet
+
+`Ctrl+Alt+Backspace` beëindigt het met alle programma’s erin, en brengt het aanmeldscherm.
+
+## De computer start niet na een update
+
+Start hem nog eens: na een poging die is mislukt, komt het systeem van vóór de update vanzelf terug. Houd de spatiebalk
+ingedrukt terwijl de computer start om zelf te kiezen. Start geen van beide, dan [herstelt een USB-stick de schijf](install.md).
+
+## De schijf is vol
+
+Leeg de prullenbak, en kijk met [Schijfruimte](../programs/space.md) wat er groot is. Zolang er niets meer op past, kunnen
+programma’s niet opslaan.
+
+## Geen netwerk
+
+De pagina ‘Netwerk’ van de instellingen zegt wat de computer weet. In de terminal:
+
+    cat /proc/net/status
+
+- `card none`: er is geen netwerkkaart, of een die OMG OS niet kent.
+- `link down`: kijk naar de kabel.
+- `state asking`: de router heeft nog geen adres gegeven. Staat hij aan?
+- `state taken`: een andere computer heeft het adres dat met de hand is ingetypt.
+- Een pagina gaat met haar naam niet open, maar andere wel: de server is weg, niet uw netwerk.
+- Anderen kunnen een programma hier niet bereiken: het heeft een regel nodig, zie [Het netwerk](network.md).
+
+## Geen geluid
+
+Is het gedempt? De balk heeft een teken met een luidspreker, en daarin een schuifregelaar voor elk programma. Is er geen teken, dan
+is er geen geluidskaart gevonden, of de dienst is gestopt: `service log sound` zegt waarom, en `admin service restart sound` start
+hem weer.
+
+## Verkeerde letters
+
+Kies uw toetsenbord op de pagina ‘Toetsenbord’ van de instellingen. Op toetsenborden met twee alfabetten zegt het teken in de balk
+welk aan is.
+
+## Een opdracht zegt ‘Permission denied’
+
+Het bestand is van iemand anders. `ls -l` zegt van wie. Voor de bestanden van het systeem zelf is er [admin](../commands/admin.md).
+
+## Iemand moet ernaar kijken
+
+Dit zegt het meest aan iemand die het systeem kent:
+
+    uname -a
+    dmesg > kernel.txt
+    service > services.txt
+
+Het kan als bestanden worden verstuurd. Lees ze eerst: de namen van uw bestanden en programma’s kunnen erin staan.
