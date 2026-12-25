@@ -1,0 +1,100 @@
+# OMG Edit
+
+A text editor for letters and notes, and for programs in OMG and other
+languages.
+
+```sh
+bin/omg --build tools/apps/edit/edit.omg omg-edit
+./omg-edit notes.txt program.omg:12
+```
+
+A number after a file is a line to go to. Without files it opens what
+was open the last time. It runs on Linux (X11) and on Windows. Building
+it through C gives a program that cannot open a window yet.
+
+## Nothing is lost
+
+The editor never asks whether to save when its window closes. A text
+that is not saved is kept, and is there again the next time, with a dot
+before its name. The same goes for a crash, which costs at most the last
+two seconds. Only closing one file (Ctrl+W) asks.
+
+These texts are in `~/.local/state/omg/edit` (`XDG_STATE_HOME` moves it)
+and on Windows in `%LOCALAPPDATA%\omg\edit`, in a folder that only you
+can read. `OMG_EDIT_STATE` names another folder. The files themselves
+change only when they are saved.
+
+A file has the same bytes after opening and saving, whatever is in it:
+the ends of its lines (LF or CRLF), a byte order mark, and Latin-1 where
+it is not UTF-8. The line at the bottom says which. Only a file whose
+lines end in both ways gets one of them; it says "Mixed line ends"
+before that.
+
+When another program changes a file that is open, the editor loads it
+again. If there are changes here too, it asks which to keep.
+
+## Keys
+
+| Keys | |
+| --- | --- |
+| Ctrl+N, O, S, Shift+S, W, Q | new, open, save, save as, close the file, quit |
+| Ctrl+Page Up, Page Down | the file before, the next one |
+| Ctrl+F, Ctrl+H, F3, Shift+F3 | find, replace, the next, the one before |
+| Ctrl+G | go to a line, or to "12:5", a line and a column |
+| Ctrl+Z, Ctrl+Y | undo, redo |
+| Tab, Shift+Tab | indent and unindent the lines that are selected |
+| Ctrl+/ | make them comments, or not |
+| Ctrl+D, Ctrl+Shift+K | double the line, delete it |
+| Alt+Up, Alt+Down | move it |
+| Ctrl+B | go to the other bracket |
+| F5, Ctrl+F5, Shift+F5 | run an OMG program, run it with arguments, stop it |
+| F6 | build it |
+| F7, F8 | check it, go to the next problem |
+| Ctrl+Shift+I | format it |
+| Ctrl++, Ctrl+- | larger, smaller |
+
+Everything else that text fields know works too: see
+[the toolkit](../../ui/README.md#the-keyboard).
+
+## Programs
+
+OMG, C, CSS, JavaScript, JSON, Markdown, Python, shell scripts and TOML
+have colours. The language comes from the ending of the file, or from its
+first line; View > Language changes it. Tab and Enter go by how the file
+is indented already.
+
+For OMG programs the editor calls the `omg` command: the one that the
+variable `OMG` names, or the one in its own folder, or the one that the
+system finds. Saving a program checks it, and marks the lines with a
+problem in red. A program that is run says what it has to say below the
+text, and can be given lines to read. Two clicks on `File "a.omg", line
+3`, or Enter, open that place.
+
+A pattern in the find bar is one of `std/regex`, a line at a time. In
+the text that replaces it, `\n` is a new line and `\t` a tab.
+
+## How large
+
+Files up to 32 MB can be opened. In a program of 90,000 lines a key
+takes about 10 ms. One line of a megabyte, as in some generated files,
+works too, but a key takes nearly half a second there.
+
+## Not there yet
+
+Finding in many files, completing words, several views of one text,
+printing, and text that is written from right to left.
+
+## Files
+
+| File | |
+| --- | --- |
+| `edit.omg` | the program: opens the window |
+| `editor.omg` | what is in the window and what the menus do |
+| `code.omg` | the text widget with what programs need |
+| `syntax.omg` | which letters have which colour; a new language is one entry here |
+| `search.omg` | finding |
+| `files.omg` | reading and writing files without changing their bytes |
+| `drafts.omg` | what is kept from one time to the next |
+| `output.omg`, `task.omg`, `places.omg` | what a program says, running it, the files and lines in its messages |
+
+The tests are in [`tests/edit/`](../../../tests/edit/README.md).

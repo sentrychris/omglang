@@ -193,6 +193,19 @@ of it. Use it for new programs instead of drawing buttons by hand.
   change how things look has to change `tests/ui/pictures.txt`
   ([how](../../tests/ui/README.md)).
 
+## Desktop applications: `tools/apps/`
+
+Programs for everyday work, on the toolkit. The first is the text editor
+in [`edit/`](../../tools/apps/edit/README.md); its README says what each
+file is for.
+
+- What a window shows is a class that takes the `Window` (`Editor` in
+  `editor.omg`), and the file with `main()` only starts it. That way a
+  test can use all of it without a screen.
+- The text of a user must never be lost. Anything new that closes,
+  replaces or reloads a text needs a test in `tests/edit/edit_test.omg`.
+- Suite: `tests/run.sh edit`.
+
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
 `omggb.omg` (unified CLI + 59.73 FPS GUI/audio/TCP Game Link frontend),

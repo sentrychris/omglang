@@ -1,0 +1,380 @@
+;;;omg
+
+# tools/apps/edit/syntax.omg
+#
+# The colours of a program: which letters of a line are a word of the
+# language, a string, a number, a comment.
+#
+#     alloc s := syntax.Syntax("omg")
+#     s.inks(lines, 3)           # [[from, to, colour of the theme], ...] for line 3
+#     s.changed(3, 1, 2)         # one line at 3 has become two
+#
+# A string or a comment may go on over many lines, so what a line means
+# depends on those above it. `starts` remembers in which state each line
+# begins, as far down as anybody has looked.
+
+import "../../lib/utf8.omg" as utf8
+
+# What the languages differ in. `words` are those of the language,
+# `values` stand for something ("true"), `line` begins a comment to the
+# end of the line, `block` one that has an end of its own. Strings are
+# in one of `quotes`, those in `long` can go on over lines. `makers`
+# come before a name that is new: "proc greet".
+alloc LANGUAGES := {
+    omg: {
+        words: "alloc proc return if elif else match case loop for in break continue import as emit facts try except finally class extends static is and or not",
+        values: "true false none self super args",
+        line: "#", block: ["/*", "*/"], quotes: "\"", long: "\"", makers: "proc class", inside: "f"
+    },
+    c: {
+        words: "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool class namespace template public private protected virtual new delete using #include #define #ifdef #ifndef #if #endif #else #undef #pragma",
+        values: "NULL true false nullptr this",
+        line: "//", block: ["/*", "*/"], quotes: "\"'", long: "", makers: "struct enum union class", inside: ""
+    },
+    js: {
+        words: "async await break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static switch throw try typeof var void while with yield interface type enum implements readonly",
+        values: "true false null undefined this super NaN Infinity",
+        line: "//", block: ["/*", "*/"], quotes: "\"'`", long: "`", makers: "function class interface enum type", inside: ""
+    },
+    python: {
+        words: "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case",
+        values: "True False None self",
+        line: "#", block: none, quotes: "\"'", long: "", makers: "def class", inside: "f"
+    },
+    shell: {
+        words: "if then elif else fi for in do done while until case esac function return local export readonly set unset shift exit break continue source",
+        values: "true false",
+        line: "#", block: none, quotes: "\"'", long: "\"'", makers: "function", inside: ""
+    },
+    json: {words: "", values: "true false null", line: "", block: none, quotes: "\"", long: "", makers: "", inside: ""},
+    toml: {words: "", values: "true false", line: "#", block: none, quotes: "\"'", long: "", makers: "", inside: ""},
+    css: {words: "", values: "", line: "", block: ["/*", "*/"], quotes: "\"'", long: "", makers: "", inside: ""},
+    markdown: {words: "", values: "", line: "", block: none, quotes: "", long: "", makers: "", inside: ""},
+    text: {words: "", values: "", line: "", block: none, quotes: "", long: "", makers: "", inside: ""}
+}
+
+alloc ENDINGS := {
+    omg: "omg", c: "c", h: "c", cpp: "c", hpp: "c", cc: "c", js: "js", mjs: "js", ts: "js", py: "python", sh: "shell", bash: "shell",
+    json: "json", toml: "toml", ini: "toml", css: "css", md: "markdown"
+}
+
+# The name of the language that a file is written in, from its name and
+# its first line.
+proc language_of(name, first) {
+    alloc at := -1
+    for i, c in name {
+        if c == "." { at := i }
+        if c == "/" { at := -1 }
+    }
+    if at >= 0 and has_key(ENDINGS, name[at + 1:]) { return ENDINGS[name[at + 1:]] }
+    if first[0:6] == ";;;omg" { return "omg" }
+    if first[0:2] == "#!" {
+        if str_find(first, "python") > 0 { return "python" }
+        if str_find(first, "node") > 0 { return "js" }
+        if str_find(first, "sh") > 0 { return "shell" }
+    }
+    return "text"
+}
+
+proc set_of(text) {
+    alloc out := {}
+    alloc word := ""
+    for c in text + " " {
+        if c == " " {
+            if word != "" { out[word] := true }
+            word := ""
+        } else {
+            word += c
+        }
+    }
+    return out
+}
+
+proc is_letter(c) { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 or c > 127 }
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+# The state in which a line begins.
+alloc CODE := 0
+alloc COMMENT := 1
+alloc STRING := 2                  # and more: STRING + the number of the quote in `quotes`
+
+class Syntax {
+    proc init(language) {
+        alloc l := LANGUAGES[language]
+        self.language := language
+        self.words := set_of(l.words)
+        self.values := set_of(l.values)
+        self.makers := set_of(l.makers)
+        self.line := utf8.cps(l.line)
+        self.open := l.block == none ? [] : utf8.cps(l.block[0])
+        self.shut := l.block == none ? [] : utf8.cps(l.block[1])
+        self.quotes := utf8.cps(l.quotes)
+        self.long := utf8.cps(l.long)
+        self.inside := l.inside == "" ? 0 : utf8.cps(l.inside)[0]
+        self.starts := [CODE]
+        self.known := {}               # the inks of some lines
+        self.count := 0
+    }
+
+    # `old` lines from `line` on are now `new`: what is known of those
+    # below has to be found out again.
+    proc changed(line, old, new) {
+        if length(self.starts) > line + 1 { list_truncate(self.starts, line + 1) }
+        self.known := {}
+        self.count := 0
+        return none
+    }
+
+    proc state_at(lines, line) {
+        loop length(self.starts) <= line {
+            alloc i := length(self.starts) - 1
+            append(self.starts, self.read(lines[i], self.starts[i], none))
+        }
+        return self.starts[line]
+    }
+    proc inks(lines, line) {
+        alloc key := f"{line}"
+        if has_key(self.known, key) { return self.known[key] }
+        alloc out := []
+        alloc after := self.read(lines[line], self.state_at(lines, line), out)
+        if length(self.starts) == line + 1 { append(self.starts, after) }
+        if self.count >= 300 {
+            self.known := {}
+            self.count := 0
+        }
+        self.known[key] := out
+        self.count += 1
+        return out
+    }
+
+    proc is_at(cps, i, what) {
+        alloc n := length(what)
+        if n == 0 or i + n > length(cps) { return false }
+        for k in 0..n {
+            if cps[i + k] != what[k] { return false }
+        }
+        return true
+    }
+
+    # Go through a line that begins in `state`, and put what has a colour
+    # into `out` unless that is none. Returns the state after it.
+    proc read(cps, state, out) {
+        if self.language == "text" { return CODE }
+        if self.language == "markdown" { return read_markdown(cps, state, out) }
+        alloc n := length(cps)
+        alloc i := 0
+        alloc made := false                       # the last word was one like "proc"
+        loop i < n or state != CODE and i == 0 and n > 0 {
+            if state == COMMENT {
+                alloc from := i
+                loop i < n and self.is_at(cps, i, self.shut) == false { i += 1 }
+                if i < n {
+                    i += length(self.shut)
+                    state := CODE
+                }
+                if out != none and i > from { append(out, [from, i, "code_note"]) }
+                if state == COMMENT { return COMMENT }
+                continue
+            }
+            if state >= STRING {
+                alloc end := self.string_end(cps, i, state, out, false)
+                if end < 0 { return state }
+                i := end
+                state := CODE
+                continue
+            }
+            alloc c := cps[i]
+            if c == 32 or c == 9 {
+                i += 1
+                continue
+            }
+            if self.is_at(cps, i, self.line) {
+                if out != none { append(out, [i, n, "code_note"]) }
+                return CODE
+            }
+            if self.is_at(cps, i, self.open) {
+                state := COMMENT
+                alloc from2 := i
+                i += length(self.open)
+                loop i < n and self.is_at(cps, i, self.shut) == false { i += 1 }
+                if i < n {
+                    i += length(self.shut)
+                    state := CODE
+                }
+                if out != none { append(out, [from2, i, "code_note"]) }
+                if state == COMMENT { return COMMENT }
+                continue
+            }
+            alloc q := self.quote_at(c)
+            if q >= 0 {
+                alloc end2 := self.string_end(cps, i + 1, STRING + q, out, false)
+                if end2 < 0 { return self.goes_on(c) ? STRING + q : CODE }
+                i := end2
+                continue
+            }
+            if is_digit(c) {
+                alloc from3 := i
+                loop i < n and (is_digit(cps[i]) or is_letter(cps[i]) or cps[i] == 46 and i + 1 < n and is_digit(cps[i + 1])) { i += 1 }
+                if out != none { append(out, [from3, i, "code_value"]) }
+                continue
+            }
+            if is_letter(c) or c == 35 and self.language == "c" {
+                alloc from4 := i
+                i += 1
+                loop i < n and (is_letter(cps[i]) or is_digit(cps[i])) { i += 1 }
+                # f"..." has expressions in it
+                if i == from4 + 1 and c == self.inside and self.inside != 0 and i < n and self.quote_at(cps[i]) >= 0 {
+                    alloc q2 := self.quote_at(cps[i])
+                    if out != none { append(out, [from4, i, "code_text"]) }
+                    alloc end3 := self.string_end(cps, i + 1, STRING + q2, out, true)
+                    if end3 < 0 { return self.goes_on(cps[i]) ? STRING + q2 : CODE }
+                    i := end3
+                    continue
+                }
+                if out != none {
+                    alloc word := utf8.encode(cps[from4:i])
+                    if made {
+                        append(out, [from4, i, "code_name"])
+                    } elif has_key(self.words, word) {
+                        append(out, [from4, i, "code_word"])
+                    } elif has_key(self.values, word) {
+                        append(out, [from4, i, "code_value"])
+                    }
+                    made := has_key(self.makers, word)
+                }
+                continue
+            }
+            made := false
+            i += 1
+        }
+        return state
+    }
+    proc quote_at(c) {
+        for k, q in self.quotes {
+            if q == c { return k }
+        }
+        return -1
+    }
+    proc goes_on(quote) {
+        for q in self.long {
+            if q == quote { return true }
+        }
+        return false
+    }
+    # Where a string ends that is open at i, or -1 if not on this line.
+    # With `holes`, what is in { } is code.
+    proc string_end(cps, i, state, out, holes) {
+        alloc quote := self.quotes[state - STRING]
+        alloc n := length(cps)
+        alloc from := i > 0 and cps[i - 1] == quote ? i - 1 : i
+        loop i < n {
+            alloc c := cps[i]
+            if c == 92 {
+                i += 2
+                continue
+            }
+            if c == quote {
+                if out != none { append(out, [from, i + 1, "code_text"]) }
+                return i + 1
+            }
+            if holes and c == 123 {
+                if i + 1 < n and cps[i + 1] == 123 {
+                    i += 2
+                    continue
+                }
+                if out != none { append(out, [from, i + 1, "code_text"]) }
+                alloc end := self.hole_end(cps, i + 1, quote)
+                if out != none {
+                    alloc part := []
+                    self.read(cps[i + 1:end], CODE, part)
+                    for p in part { append(out, [p[0] + i + 1, p[1] + i + 1, p[2]]) }
+                }
+                i := end
+                from := i
+                continue
+            }
+            i += 1
+        }
+        if out != none and from < n { append(out, [from, n, "code_text"]) }
+        return -1
+    }
+    # The } that ends an expression in a string.
+    proc hole_end(cps, i, quote) {
+        alloc depth := 0
+        alloc within := false
+        loop i < length(cps) {
+            alloc c := cps[i]
+            if c == 92 {
+                i += 2
+                continue
+            }
+            if c == quote { within := within == false }
+            if within == false {
+                if c == 123 { depth += 1 }
+                if c == 125 {
+                    if depth == 0 { return i }
+                    depth -= 1
+                }
+            }
+            i += 1
+        }
+        return length(cps)
+    }
+}
+
+# Markdown: headings, code, what is strong, links. State COMMENT is a
+# block of code between two lines of ```.
+proc read_markdown(cps, state, out) {
+    alloc n := length(cps)
+    if n >= 3 and cps[0] == 96 and cps[1] == 96 and cps[2] == 96 {
+        if out != none { append(out, [0, n, "code_note"]) }
+        return state == COMMENT ? CODE : COMMENT
+    }
+    if state == COMMENT {
+        if out != none and n > 0 { append(out, [0, n, "code_text"]) }
+        return COMMENT
+    }
+    if out == none or n == 0 { return CODE }
+    if cps[0] == 35 {
+        append(out, [0, n, "code_word"])
+        return CODE
+    }
+    alloc i := 0
+    if cps[0] == 62 {
+        append(out, [0, n, "code_note"])
+        return CODE
+    }
+    loop i < n {
+        alloc c := cps[i]
+        alloc end := -1
+        if c == 96 {
+            end := after(cps, i + 1, [96])
+            if end > 0 { append(out, [i, end, "code_text"]) }
+        } elif c == 42 and i + 1 < n and cps[i + 1] == 42 {
+            end := after(cps, i + 2, [42, 42])
+            if end > 0 { append(out, [i, end, "code_name"]) }
+        } elif c == 91 {
+            end := after(cps, i + 1, [93, 40])
+            if end > 0 {
+                alloc close := after(cps, end, [41])
+                if close > 0 {
+                    append(out, [i, end - 1, "code_name"])
+                    append(out, [end - 1, close, "code_note"])
+                    end := close
+                } else {
+                    end := -1
+                }
+            }
+        }
+        i := end > 0 ? end : i + 1
+    }
+    return CODE
+}
+# The place after the next `what`, or -1.
+proc after(cps, i, what) {
+    loop i + length(what) <= length(cps) {
+        if cps[i:i + length(what)] == what { return i + length(what) }
+        i += 1
+    }
+    return -1
+}

@@ -1,0 +1,9 @@
+# Desktop applications
+
+Programs with a window for everyday work, on Linux, on Windows and, in
+time, on OMG OS. All of them are built on [the toolkit](../ui/README.md),
+so they look and work alike.
+
+| | |
+| --- | --- |
+| [`edit/`](edit/README.md) | a text editor, for people and for programmers |
