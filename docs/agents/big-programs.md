@@ -577,10 +577,22 @@ into something else, and must not have changed anything by then. `file_move`,
 `proc_on_fault`, `proc_exec` and `sys_mmap` wait themselves. Tasks of the kernel get
 the error and nothing more. What a call has learned stays until the call is over
 (`ask_learns`), however little room there is, or it might never end.
-`tests/fixtures/os/ufuse.omg` tries all of it, on Linux as well; it is in the part
-`foreign` of `tests/os-boot.sh`. `tests/os/fuse.omg` makes calls at random in a Linux
-program with the same code; after a change run it with other numbers and more rounds:
-`fuse 100000 6000`.
+A change is asked for with `fuse_do` (`kernel/fuse_change.omg`), and the call must be
+over with its answer: what it does after that is done once more if anything asks again.
+What it has made or opened by then waits in its `Request` (`fuse_mine`, `fuse_opened`).
+What the program says to a change is taken into what is known in `answer_change`
+(`kernel/fuse_dev.omg`), because whoever wanted it may be gone.
+`tests/fixtures/os/ufuse.omg` tries reading, `ufwrite.omg` writing, both on Linux as
+well; they are in the part `foreign` of `tests/os-boot.sh`. `tests/os/fuse.omg` makes
+calls at random in a Linux program with the same code, against a program that lies, and
+`tests/os/changes.omg` compares each call with an ordinary filesystem and with what the
+server has. After a change run both with other numbers and more rounds:
+`fuse 100000 6000`, `changes 100000 5000`, and `changes pairs 0 1` for all pairs of calls
+that can meet.
+
+When a volume goes, programs that are in one of its directories, or have one open, get
+`FS_NOWHERE` for it (`proc_dir_gone`), where everything is an error. They must never get
+another directory instead: a program that removes files would go on there.
 
 A stick is mounted as soon as it is plugged in, so whatever is on it may have been
 made to do harm, and it can say something else each time it is read. A number from a

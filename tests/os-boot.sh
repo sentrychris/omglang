@@ -3488,13 +3488,15 @@ osb_part_foreign() {
 section "OMG-OS: disks of Linux and Windows, and filesystems as programs"
 osb_d="$OSB_W/foreign"
 mkdir -p "$osb_d"
-{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufuse.omg; } > "$osb_d/ufuse.omg"
-"$OMG_NATIVE" --build --raw "$osb_d/ufuse.omg" "$osb_d/ufuse" >/dev/null 2>&1
+for osb_p in ufuse ufwrite; do
+    { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$osb_d/$osb_p.omg"
+    "$OMG_NATIVE" --build --raw "$osb_d/$osb_p.omg" "$osb_d/$osb_p" >/dev/null 2>&1
+done
 "$OMG_NATIVE" --build --raw tools/unix/raw/mount.omg "$osb_d/mount" >/dev/null 2>&1
 "$OMG_NATIVE" --build tools/os/foreign/mount.omg "$osb_d/omg-mount" >/dev/null 2>&1
 "$OMG_NATIVE" --build tests/foreign/foreign_test.omg "$osb_d/uforeign" >/dev/null 2>&1
 osb_add=(--add "$osb_d/mount=bin/umount")
-for osb_p in ufuse mount omg-mount uforeign; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
+for osb_p in ufuse ufwrite mount omg-mount uforeign; do osb_add+=(--add "$osb_d/$osb_p=bin/$osb_p"); done
 for osb_p in ext4 inline ext2 crash clusters ntfs asleep; do
     gzip -dc "tests/foreign/disks/$osb_p.img.gz" > "$osb_d/$osb_p.img"
     # Users and groups have 16 bits here. Who does not fit in there is nobody.
@@ -3502,7 +3504,7 @@ for osb_p in ext4 inline ext2 crash clusters ntfs asleep; do
     osb_add+=(--add "$osb_d/$osb_p.txt=want/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" --size 40 "${osb_add[@]}" "$osb_d/os" 2>&1)
-assert_contains "an image with programs for that" "29 files" "$osb_build"
+assert_contains "an image with programs for that" "30 files" "$osb_build"
 
 # A stick with FAT, which the kernel mounts by itself, beside them.
 osb_fat=()
@@ -3563,6 +3565,9 @@ assert_eq "programs that hang, die or lie" "$(cat tests/fixtures/os/ufuse.alone)
 assert_eq "nonsense for answers" "the memory is there again
 remove the directory = 0
 fuse done" "$(osb_printed "ufuse mad 1 15" "fuse done")"
+assert_eq "files of a program can be changed as on Linux" "$(cat tests/fixtures/os/ufwrite.out)" "$(osb_printed "ufwrite" "write done")"
+assert_eq "and it can end, or stand still, while they are" "everybody has ended = 20
+break done" "$(osb_printed "ufwrite break" "break done" | tail -2)"
 osb_stop
 }
 

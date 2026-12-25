@@ -33,6 +33,13 @@ zeros, which a copy would take for the contents.
 whoever is killed stops waiting, after the program's end every question gives an
 error at once, and `umount -f` ends it all.
 
+**Other programs may let their files be changed.** That is for folders of other
+computers, where the server has the files and knows how to keep them whole. The
+kernel holds nothing back: every change goes to the program before the call that
+makes it returns, so an error reaches whoever caused it, and a program that dies
+takes nothing with it that somebody believes to be written. Linux can collect
+writes in its memory. We do not, and a program that wants to can do so itself.
+
 ## Why not something else
 
 - **In the kernel, as FAT is.** FAT is there because the system starts from it
@@ -55,8 +62,13 @@ error at once, and `umount -f` ends it all.
   call that needs an answer notes the question and fails, the lock is given back,
   the task waits, and the call is made again (`tools/os/kernel/fuse.omg`). So a
   call may not have changed anything when it fails, which was the rule before.
-- What a program has said once stays valid until its volume is gone. A
-  filesystem that changes, or that can be written to, needs more than this.
+- A change is asked for in the same way, but must not happen twice. So the call
+  finds the answer when it is made again, and is over with it.
+- What a program has said is valid for as long as it says. `omg-mount` says "for
+  ever", because nobody else changes what it reads.
+- Whatever changes a file has to put right what the kernel remembers of it, in any
+  order in which questions and answers can overtake each other. A test makes all
+  pairs of calls meet in every order (`tests/os/changes.omg`).
 - Every read goes through two programs more. That is slower than FAT; what was
   read once stays in the kernel's memory.
 - Somebody who wants another filesystem writes a class with six procs

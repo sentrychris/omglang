@@ -1,0 +1,846 @@
+# tools/os/kernel/fuse_change.omg
+#
+# What changes something on a filesystem that a program looks after (raw-mode x86-64): open
+# files, names, permissions, and what is written. See fuse.omg.
+#
+# All of that goes to the program at once. What it says to that is taken into what is known in
+# fuse_dev.omg, also when whoever wanted it does not wait any more.
+
+# === Open Files =============================================================
+#
+# The program is told when a file is opened and when it is closed, and gives it a number for
+# the time in between. A descriptor has that in FD_HANDLE.
+
+proc handle_new() {
+    alloc h := Handle(kcalloc(__sizeof(Handle)))
+    alloc end := kcalloc(__sizeof(Request) + 25)
+    if h == 0 or end == 0 {
+        kfree(h)
+        kfree(end)
+        return 0
+    }
+    h.end := end
+    return h
+}
+
+proc handle_free(h) {
+    if h != 0 { kfree(Handle(h).end) }
+    return kfree(h)
+}
+
+# File or directory n is open, and the program calls that `number`.
+proc handle_opens(h, v, n, number, how) {
+    h := Handle(h)
+    n := FNode(n)
+    h.vol := v
+    h.node := n
+    h.number := number
+    h.how := how
+    h.users := 1
+    h.next := n.handles
+    n.handles := h
+    return h
+}
+
+# What FLUSH, RELEASE and RELEASEDIR say.
+proc handle_body(v, number, how) {
+    alloc b := Fuse(__peek64(v + V_FUSE)).body
+    __memset(b, 0, 24)
+    __poke64(b, number)
+    __poke32(b + 8, how)
+    return b
+}
+
+# Somebody does not need it any more. Called with the lock.
+proc handle_less(h) {
+    h := Handle(h)
+    h.users := h.users - 1
+    if h.users != 0 {
+        return 0
+    }
+    alloc n := FNode(h.node)
+    alloc v := h.vol
+    alloc end := h.end
+    if n != 0 {
+        alloc at := n + FNode.handles
+        loop __peek64(at) != h { at := __peek64(at) + Handle.next }
+        __poke64(at, h.next)
+        alloc op := FUSE_RELEASE
+        if n.ent.kind == ENT_DIR {
+            op := FUSE_RELEASEDIR
+            pieces_drop(v, n.ent.idx, h)
+        }
+        alloc t := Fuse(__peek64(v + V_FUSE)).talk
+        if t != 0 {
+            h.end := 0
+            alloc a := Request(ask_add(t, end, op, n, 0, 0, handle_body(v, h.number, h.how), 24, 0))
+            a.whole := 1
+        }
+    }
+    handle_free(h)
+    if n != 0 { fnode_let_go(v, n) }
+    return 0
+}
+
+# One of file n that can read, or with O_WRONLY one that can write. Or 0.
+proc handle_for(n, how) {
+    alloc h := Handle(FNode(n).handles)
+    loop h != 0 {
+        if (h.how & O_ACCMODE) == how or (h.how & O_ACCMODE) == O_RDWR { break }
+        h := h.next
+    }
+    return h
+}
+
+# Open file d is closed, for good.
+proc handle_close(d) {
+    alloc h := Handle(__peek64(d + FD_HANDLE))
+    __poke64(d + FD_HANDLE, 0)
+    if h == 0 {
+        return 0
+    }
+    fs_enter()
+    alloc n := FNode(h.node)
+    if n != 0 and __peek64(d + FD_KIND) == FD_DISK {
+        if h.wrote != 0 { fuse_tell(h.vol, FUSE_FLUSH, n, handle_body(h.vol, h.number, 0), 24, h) }
+        # The file can still be in the memory of programs, which must be able to read it.
+        if n.spare == 0 and (h.how & O_ACCMODE) != O_WRONLY and __peek64(__peek64(d + FD_FILE) + OF_REFS) > 1 {
+            alloc other := Handle(n.handles)
+            loop other != 0 {
+                if other != h and (other.how & O_ACCMODE) != O_WRONLY { break }
+                other := other.next
+            }
+            if other == 0 {
+                n.spare := h
+                h := 0
+            }
+        }
+    }
+    if h != 0 { handle_less(h) }
+    return fs_leave()
+}
+
+# What the call that is going on has opened of file f, or 0. It belongs to whoever asks.
+proc fuse_opened(f) {
+    return handle_taken(File(f).vol, File(f).entry)
+}
+
+proc handle_taken(v, n) {
+    alloc a := Request(fuse_opening(v, n))
+    if a == 0 {
+        return 0
+    }
+    alloc h := a.made
+    a.made := 0
+    return h
+}
+
+proc fuse_opening(v, n) {
+    alloc p := proc_current()
+    alloc w := Want(0)
+    if p != 0 { w := Want(__peek64(p + P_ASKED)) }
+    loop w != 0 {
+        alloc a := Request(w.ask)
+        if a.vol == v and w.mine != 0 and a.made != 0 {
+            if a.made.node == n { return a }
+        }
+        w := w.next
+    }
+    return 0
+}
+
+# File f is opened by a program, with these flags. Returns 0 or an error.
+proc fuse_begin(f, flags) {
+    alloc v := File(f).vol
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    alloc n := FNode(ent_known(v, File(f).ent))
+    if n == 0 {
+        return 0 - EIO
+    }
+    if u.no_open != 0 or fuse_opening(v, n) != 0 {
+        return 0                                # also when it has just been made
+    }
+    __poke32(u.body, flags & OPEN_FLAGS)
+    __poke32(u.body + 4, 0)
+    return fuse_do(v, FUSE_OPEN, n, u.body, 8, 0)
+}
+
+alloc OPEN_FLAGS       := O_ACCMODE | O_APPEND | O_NONBLOCK | O_DSYNC | 0x100000    # and O_SYNC
+
+alloc fuse_mine_in     := 0               # fuse_mine: the volume
+alloc fuse_mine_new    := 0               # and whether it was made
+
+# The number of the file that the call that is going on has made, or given another length, if it
+# has begun again after that. Or an error. Called with the lock. It may open that one whatever
+# its permissions are, O_EXCL does not mean it, and it is still the right one if somebody has
+# removed its name, or given that to another.
+proc fuse_mine() {
+    alloc idx := 0 - ENOENT
+    fuse_mine_new := 0
+    alloc p := proc_current()
+    alloc w := Want(0)
+    if p != 0 { w := Want(__peek64(p + P_ASKED)) }
+    loop w != 0 {
+        alloc a := Request(w.ask)
+        if w.mine != 0 and a.child != 0 {
+            fuse_mine_in := a.vol               # which may not be in the tree of files any more
+            idx := a.child.ent.idx
+            if a.op != FUSE_SETATTR { fuse_mine_new := 1 }
+        }
+        w := w.next
+    }
+    return idx
+}
+
+# A descriptor of d is closed. If something was written, the program says now whether that has
+# worked. Returns 0 or an error.
+proc fuse_flush(d) {
+    alloc h := Handle(__peek64(d + FD_HANDLE))
+    alloc r := 0
+    fs_enter()
+    alloc n := FNode(h.node)
+    if n != 0 and h.wrote != 0 {
+        alloc u := Fuse(__peek64(h.vol + V_FUSE))
+        if u.no_flush == 0 {
+            r := fuse_do(h.vol, FUSE_FLUSH, n, handle_body(h.vol, h.number, 0), 24, h)
+        }
+        if __peek64(proc_current() + P_ASKS) == 0 { h.wrote := 0 }
+    }
+    fs_leave()
+    return r
+}
+
+# fsync: what was written through open file d, or changed in that directory, is safe after this.
+proc fuse_sync(d) {
+    fs_enter()
+    alloc op := FUSE_FSYNC
+    alloc v := 0
+    alloc n := FNode(0)
+    alloc r := 0 - EIO
+    if __peek64(d + FD_KIND) == FD_DIR {
+        op := FUSE_FSYNCDIR
+        v := fs_vol_of(__peek64(d + FD_FILE))
+        n := FNode(ent_known(v, __peek64(d + FD_FILE) & NODE_MASK))
+        if n != 0 { r := dir_begin(v, n, d) }
+    } else {
+        alloc f := File(__peek64(d + FD_FILE))
+        v := f.vol
+        n := FNode(ent_known(v, f.ent))
+        if n != 0 { r := 0 }
+    }
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    if r == 0 and u.talk == 0 { r := 0 - EIO }
+    if r == 0 and ((op == FUSE_FSYNC and u.no_fsync == 0) or (op == FUSE_FSYNCDIR and u.no_fsyncdir == 0)) {
+        alloc h := Handle(__peek64(d + FD_HANDLE))
+        __memset(u.body, 0, 16)
+        if h != 0 { __poke64(u.body, h.number) }
+        r := fuse_do(v, op, n, u.body, 16, h)
+    }
+    fs_leave()
+    return r
+}
+
+# The program is told that a program reads directory n, before anything else, and gives open
+# file d a number. Returns 0 or an error.
+proc dir_begin(v, n, d) {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    if __peek64(d + FD_HANDLE) != 0 or u.no_opendir != 0 {
+        return 0
+    }
+    __poke32(u.body, O_RDONLY | O_DIRECTORY)
+    __poke32(u.body + 4, 0)
+    alloc r := fuse_do(v, FUSE_OPENDIR, n, u.body, 8, 0)
+    if r == 0 { __poke64(d + FD_HANDLE, handle_taken(v, n)) }
+    return r
+}
+
+# === Names ==================================================================
+
+# A name for a request, at `at` in its body. Returns where the next thing can be.
+proc body_text(at, text, len) {
+    __memcpy(at, text, len)
+    __poke8(at + len, 0)
+    return at + len + 1
+}
+
+# With file n and what is in the body up to `end`.
+proc fuse_change(v, op, n, end) {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    if n == 0 {
+        return 0 - ENOENT
+    }
+    return fuse_do(v, op, n, u.body, end - u.body, 0)
+}
+
+alloc fuse_how         := 0               # flags of the open that is going on
+
+proc fuse_make(v, dir, name, len, kind, mode) {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    alloc b := u.body
+    __memset(b, 0, 16)
+    alloc r := 0
+    if kind == ENT_DIR {
+        __poke32(b, mode)
+        r := fuse_change(v, FUSE_MKDIR, ent_known(v, dir), body_text(b + 8, name, len))
+    } elif u.no_create != 0 {
+        __poke32(b, MODE_FILE | mode)
+        r := fuse_change(v, FUSE_MKNOD, ent_known(v, dir), body_text(b + 16, name, len))
+    } else {
+        alloc how := fuse_how
+        if how == 0 { how := O_RDWR | O_EXCL }
+        __poke32(b, (how & (OPEN_FLAGS | O_EXCL)) | O_CREAT)
+        __poke32(b + 4, MODE_FILE | mode)
+        r := fuse_change(v, FUSE_CREATE, ent_known(v, dir), body_text(b + 16, name, len))
+    }
+    return r == 0 ? 0 - EIO : r                 # it was made, and see fuse_mine for that
+}
+
+proc fuse_symlink(v, dir, name, len, target, n) {
+    alloc at := body_text(Fuse(__peek64(v + V_FUSE)).body, name, len)
+    return fuse_change(v, FUSE_SYMLINK, ent_known(v, dir), body_text(at, target, n))
+}
+
+# The name is the one that the call has found last.
+proc fuse_unname(v, idx, dir, place) {
+    alloc op := FUSE_UNLINK
+    if Ent(ent_known(v, idx)).kind == ENT_DIR { op := FUSE_RMDIR }
+    return fuse_change(v, op, ent_known(v, dir), body_text(Fuse(__peek64(v + V_FUSE)).body, fs_leaf, fs_leaf_len))
+}
+
+proc fuse_rename(v, idx, m) {
+    m := Renaming(m)
+    alloc b := Fuse(__peek64(v + V_FUSE)).body
+    alloc to := FNode(ent_known(v, m.new_dir))
+    if to == 0 {
+        return 0 - ENOENT
+    }
+    __poke64(b, to.number)
+    alloc op := FUSE_RENAME
+    alloc at := b + 8
+    if m.over == 0 {
+        op := FUSE_RENAME2
+        __poke64(b + 8, 1)                      # RENAME_NOREPLACE
+        at := b + 16
+    }
+    at := body_text(at, m + __sizeof(Renaming), m.old_len)
+    return fuse_change(v, op, ent_known(v, m.dir), body_text(at, m.name, m.len))
+}
+
+proc fuse_link(v, idx, dir, name, len) {
+    alloc b := Fuse(__peek64(v + V_FUSE)).body
+    __poke64(b, FNode(ent_known(v, idx)).number)
+    return fuse_change(v, FUSE_LINK, ent_known(v, dir), body_text(b + 8, name, len))
+}
+
+# === What a File Is Like ====================================================
+
+# What SETATTR changes, in the first four bytes of its body.
+alloc SET_MODE         := 1
+alloc SET_USER         := 2
+alloc SET_GROUP        := 4
+alloc SET_SIZE         := 8
+alloc SET_READ         := 16              # when it was read last
+alloc SET_WRITTEN      := 32
+alloc SET_HANDLE       := 64
+alloc SET_READ_NOW     := 128
+alloc SET_WRITTEN_NOW  := 256
+alloc SET_BODY         := 88
+
+proc set_body(v) {
+    alloc b := Fuse(__peek64(v + V_FUSE)).body
+    __memset(b, 0, SET_BODY)
+    return b
+}
+
+proc fuse_set_mode(v, idx, mode) {
+    alloc n := FNode(ent_known(v, idx))
+    alloc b := set_body(v)
+    __poke32(b, SET_MODE)
+    alloc type := MODE_FILE
+    if n.ent.kind == ENT_DIR { type := 0x4000 }
+    if (n.mode & MODE_TYPE) != 0 { type := n.mode & MODE_TYPE }
+    __poke32(b + 68, type | mode)
+    return fuse_change(v, FUSE_SETATTR, n, b + SET_BODY)
+}
+
+proc fuse_set_owner(v, idx, user, group) {
+    alloc n := FNode(ent_known(v, idx))
+    # What is to stay comes from what is known.
+    alloc r := fuse_sure(v, n)
+    if r != 0 {
+        return r
+    }
+    alloc b := set_body(v)
+    alloc was := fuse_owner(v, fuse_ent(v, idx))
+    alloc valid := 0
+    if user != owner_uid(was) { valid := SET_USER }
+    if group != owner_gid(was) { valid := valid | SET_GROUP }
+    if valid == 0 {
+        return 0                                # `was` can be a number that is too large for us
+    }
+    __poke32(b, valid)
+    __poke32(b + 76, user)
+    __poke32(b + 80, group)
+    return fuse_change(v, FUSE_SETATTR, n, b + SET_BODY)
+}
+
+# When it was read and written last. TIME_SAME leaves one of them alone, and for TIME_NOW the
+# program takes its own clock.
+proc fuse_set_times(v, idx, read, written) {
+    alloc b := set_body(v)
+    alloc valid := 0
+    if read != TIME_SAME {
+        valid := SET_READ
+        if read == TIME_NOW {
+            valid := valid | SET_READ_NOW
+            read := time_now()
+        }
+        __poke64(b + 32, time_seconds(read))
+        __poke32(b + 56, time_nanos(read))
+    }
+    if written != TIME_SAME {
+        valid := valid | SET_WRITTEN
+        if written == TIME_NOW {
+            valid := valid | SET_WRITTEN_NOW
+            written := time_now()
+        }
+        __poke64(b + 40, time_seconds(written))
+        __poke32(b + 60, time_nanos(written))
+    }
+    __poke32(b, valid)
+    return fuse_change(v, FUSE_SETATTR, ent_known(v, idx), b + SET_BODY)
+}
+
+# What the call that is going on has asked, if that was to give file n this length, or 0. The
+# file can have another one again: then somebody else has written to it since, and that stays.
+proc fuse_cutting(v, n, len) {
+    alloc p := proc_current()
+    alloc w := Want(0)
+    if p != 0 { w := Want(__peek64(p + P_ASKED)) }
+    loop w != 0 {
+        alloc a := Request(w.ask)
+        if a.vol == v and w.mine != 0 and a.op == FUSE_SETATTR and a.number == FNode(n).number {
+            alloc b := a + __sizeof(Request)
+            if (__peek32(b) & SET_SIZE) != 0 and __peek64(b + 16) == len { return a }
+        }
+        w := w.next
+    }
+    return 0
+}
+
+# What of_truncate does.
+proc fuse_truncate(f, len) {
+    alloc v := File(f).vol
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    alloc n := FNode(ent_known(v, File(f).ent))
+    if n == 0 or u.talk == 0 {
+        return 0 - EIO
+    }
+    alloc mine := Request(fuse_cutting(v, n, len))
+    if mine != 0 {
+        if mine.state == ASK_OVER { return 0 - mine.error }
+        __poke64(proc_current() + P_ASKS, 1)
+        return 0 - EIO
+    }
+    alloc before := ask_before(u.talk, n, FUSE_SETATTR, 0, FUSE_EVER)
+    if before != 0 and proc_current() != 0 {
+        return want_new(proc_current(), before, 0)
+    }
+    alloc b := set_body(v)
+    alloc valid := SET_SIZE
+    alloc h := Handle(handle_for(n, O_WRONLY))
+    if h != 0 {
+        valid := valid | SET_HANDLE
+        __poke64(b + 8, h.number)
+    }
+    __poke32(b, valid)
+    __poke64(b + 16, len)
+    if __peek64(v + V_READONLY) != 0 {
+        return 0 - EROFS
+    }
+    return fuse_do(v, FUSE_SETATTR, n, b, SET_BODY, h)
+}
+
+# === Contents ===============================================================
+#
+# What is written goes to the program piece by piece, and what is in memory of the file is
+# changed when the program has taken it. Reading and writing of the same place, and all that
+# makes the file longer or shorter, comes one after the other.
+
+# What the program is doing with file n, or will do, that `op` with the `size` bytes from place
+# `from` on has to wait for. Or 0.
+proc ask_before(t, n, op, from, size) {
+    alloc a := Request(Talk(t).first)
+    alloc number := FNode(n).number
+    loop a != 0 {
+        if a.number == number {
+            if a.op == FUSE_WRITE or (a.op == FUSE_READ and op != FUSE_READ) {
+                if a.at < from + size and from < a.at + a.size { return a }
+            }
+            if a.op == FUSE_SETATTR {
+                if (__peek32(a + __sizeof(Request)) & SET_SIZE) != 0 { return a }
+            }
+        }
+        a := a.next
+    }
+    return 0
+}
+
+# Pages for `n` bytes, as Request.pages has them, or 0. There must be no more than one page can
+# name.
+proc data_new(n) {
+    alloc list := pmm_alloc_page()
+    if list == 0 {
+        return 0
+    }
+    __memset(list, 0, PAGE_SIZE)
+    alloc i := 0
+    loop i * PAGE_SIZE < n {
+        alloc page := pmm_alloc_page()
+        if page == 0 {
+            data_free(list)
+            return 0
+        }
+        __poke64(list + i * 8, page)
+        i += 1
+    }
+    return list
+}
+
+proc data_free(list) {
+    alloc i := 0
+    loop i < PAGE_SIZE // 8 {
+        alloc page := __peek64(list + i * 8)
+        if page == 0 {
+            break
+        }
+        pmm_free_page(page)
+        i += 1
+    }
+    return pmm_free_page(list)
+}
+
+# The same with what a program has at `from`, or an error. Called without the lock.
+proc data_from(p, from, n) {
+    alloc list := data_new(n)
+    if list == 0 {
+        return 0 - ENOMEM
+    }
+    alloc at := 0
+    loop at < n {
+        alloc part := min2(PAGE_SIZE, n - at)
+        if copy_from_user(__peek64(p + P_AS), __peek64(list + (at >> 9)), from + at, part) == 0 {
+            data_free(list)
+            return 0 - EFAULT
+        }
+        at += part
+    }
+    return list
+}
+
+# Copy `n` bytes from place `at` of them.
+proc data_copy(list, at, to, n) {
+    loop n > 0 {
+        alloc off := at & (PAGE_SIZE - 1)
+        alloc part := min2(PAGE_SIZE - off, n)
+        __memcpy(to, __peek64(list + (at >> 12) * 8) + off, part)
+        at += part
+        to += part
+        n -= part
+    }
+    return 0
+}
+
+# Wait for the answers as asked_again does, for whoever has the lock.
+proc fuse_wait(p) {
+    fs_leave()
+    alloc ok := asked_again(p)
+    fs_enter()
+    return ok
+}
+
+# Program p writes `n` bytes through open file d, at `at` or for -1 where that is. Returns how
+# many, or an error.
+proc fuse_write(p, d, f, at, ubuf, n) {
+    f := File(f)
+    fs_enter()
+    alloc v := f.vol
+    alloc node := FNode(ent_known(v, f.ent))
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    if node == 0 or u.talk == 0 {
+        fs_leave()
+        return 0 - EIO
+    }
+    # Not any other handle: with that the program could write somewhere else (O_APPEND).
+    alloc h := Handle(__peek64(d + FD_HANDLE))
+    if h == 0 and u.no_open == 0 {
+        fs_leave()
+        return 0 - EBADF
+    }
+    # All of these stay, whatever other threads close.
+    f.refs := f.refs + 1
+    if h != 0 { h.users := h.users + 1 }
+    alloc r := 0
+    # One after the other, or two that add to the end would write to the same place.
+    loop node.writer != 0 and r == 0 {
+        fs_leave()
+        alloc flags := hal_irq_save()
+        if node.writer != 0 and called_away(p) == 0 { sched_wait(node, -1) }
+        if called_away(p) != 0 { r := CALL_AGAIN_ALWAYS }
+        hal_irq_restore(flags)
+        fs_enter()
+    }
+    alloc pos := at
+    if at < 0 { pos := __peek64(d + FD_POS) }
+    if r == 0 {
+        node.writer := p
+        if (__peek64(d + FD_FLAGS) & O_APPEND) != 0 {
+            r := fuse_sure(v, node)
+            loop __peek64(p + P_ASKS) != 0 {
+                r := CALL_AGAIN_ALWAYS
+                if fuse_wait(p) == 0 {
+                    break
+                }
+                r := fuse_sure(v, node)
+            }
+            asked_forget(p)
+            pos := f.len
+        }
+        if r == 0 { r := fuse_write_all(p, v, node, h, pos, ubuf, n) }
+        node.writer := 0
+        sched_wake(node)
+    }
+    if r > 0 {
+        if h != 0 { h.wrote := 1 }
+        if at < 0 and __peek64(d + FD_FILE) == f { __poke64(d + FD_POS, pos + r) }
+        notify_open(d, NEWS_MODIFY)
+    }
+    if h != 0 { handle_less(h) }
+    of_put(f)
+    fs_leave()
+    if r > 0 and (__peek64(d + FD_FLAGS) & O_DSYNC) != 0 {
+        alloc safe := fuse_sync(d)
+        loop __peek64(p + P_ASKS) != 0 {
+            # It is written already, so this must not begin again after a signal.
+            alloc w := Want(__peek64(p + P_ASKED))
+            w.mine := WANT_FIRMLY
+            if asked_again(p) == 0 {
+                break
+            }
+            safe := fuse_sync(d)
+        }
+        asked_forget(p)
+        if safe != 0 { r := safe }
+    }
+    return r
+}
+
+# With the lock, which it gives back while it waits.
+proc fuse_write_all(p, v, node, h, pos, ubuf, n) {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    n := limit_write(p, pos, n)
+    if n < 0 {
+        return n
+    }
+    if pos >= FS_MAX_FILE {
+        return 0 - EFBIG
+    }
+    n := min2(n, FS_MAX_FILE - pos)
+    alloc done := 0
+    alloc r := 1
+    loop done < n and r > 0 {
+        if u.talk == 0 {
+            r := 0 - EIO
+            break
+        }
+        # Pieces end where pages do.
+        alloc part := min2(n - done, Talk(u.talk).most - ((pos + done) & (PAGE_SIZE - 1)))
+        fs_leave()
+        alloc data := data_from(p, ubuf + done, part)
+        loop data == 0 - EFAULT and __peek64(p + P_ASKS) != 0 {
+            # The program's memory is a file of this kind, too.
+            data := CALL_AGAIN_ALWAYS
+            if asked_again(p) != 0 { data := data_from(p, ubuf + done, part) }
+        }
+        asked_forget(p)
+        fs_enter()
+        r := data
+        if data > 0 or data <= -4096 { r := fuse_write_piece(p, v, node, h, pos + done, part, data) }
+        if r > 0 {
+            done += r
+            if r < part {
+                break
+            }
+        }
+    }
+    if done > 0 {
+        return done
+    }
+    return r
+}
+
+# `data` belongs to this from now on.
+proc fuse_write_piece(p, v, node, h, at, n, data) {
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    alloc before := 1
+    loop before != 0 {
+        alloc r := 0 - EIO
+        if u.talk != 0 {
+            r := 0
+            before := ask_before(u.talk, node, FUSE_WRITE, at, n)
+            if before != 0 {
+                r := want_new(p, before, 0)
+                if r == 0 - EIO {
+                    r := 0
+                    if fuse_wait(p) == 0 { r := CALL_AGAIN_ALWAYS }
+                    asked_forget(p)
+                }
+            }
+        }
+        if r != 0 {
+            data_free(data)
+            return r
+        }
+    }
+    alloc b := u.body
+    __memset(b, 0, 40)
+    if h != 0 { __poke64(b, Handle(h).number) }
+    __poke64(b + 8, at)
+    __poke32(b + 16, n)
+    if h != 0 { __poke32(b + 32, Handle(h).how) }
+    alloc a := Request(ask_new(u.talk, FUSE_WRITE, node, at, n, b, 40, h))
+    if a == 0 {
+        data_free(data)
+        return 0 - ENOMEM
+    }
+    a.whole := 1
+    a.pages := data
+    alloc r := want_new(p, a, 1)
+    if r == 0 - ENOMEM {
+        ask_over(u.talk, a, 0)
+        return r
+    }
+    r := CALL_AGAIN_ALWAYS
+    if fuse_wait(p) != 0 {
+        r := a.got
+        if a.error != 0 { r := 0 - a.error }
+    }
+    asked_forget(p)
+    return r
+}
+
+# What is in memory of file n changes as the program says that it has.
+proc data_taken(v, n, a) {
+    n := FNode(n)
+    a := Request(a)
+    alloc end := a.at + a.got
+    if end > n.ent.size { fnode_size(n, end) }
+    alloc f := File(n.ent.file)
+    if f != 0 {
+        if f.refs == 0 {
+            of_drop_kept(f)
+            f := 0
+        }
+    }
+    alloc at := a.at
+    loop f != 0 and at < end {
+        alloc off := at & (PAGE_SIZE - 1)
+        alloc part := min2(PAGE_SIZE - off, end - at)
+        alloc rec := Rec(of_rec(f, at >> 12))
+        if rec != 0 {
+            if rec.page > REC_FLAGS {
+                if of_own(rec) != 0 {
+                    data_copy(a.pages, at - a.at, (rec.page & (-FS_BLOCK)) + off, part)
+                } else {
+                    page_forget(f, at >> 12)    # it is read again
+                }
+            }
+        }
+        at += part
+    }
+    n.ent.mtime := time_now()
+    n.ent.ctime := n.ent.mtime
+    return 0
+}
+
+# Block i of file f is not in memory any more.
+proc page_forget(f, i) {
+    if File(f).maps != 0 { maps_cut(f, i) }
+    alloc c := Chunk(chunk_at(f, i >> CHUNK_SHIFT))
+    return of_drop_page(f, c, Rec(c.recs)[i & (CHUNK_BLOCKS - 1)])
+}
+
+# Forget what is in memory of file f from block `from` on.
+proc pages_cut(f, from) {
+    f := File(f)
+    if f.maps != 0 { maps_cut(f, from) }
+    alloc c := Chunk(f.newest)
+    loop c != 0 {
+        alloc older := c.older
+        alloc first := c.index << CHUNK_SHIFT
+        if first >= from { chunk_drop(f, c) } else {
+            alloc i := from - first
+            loop i < c.cap {
+                of_drop_page(f, c, Rec(c.recs)[i])
+                i += 1
+            }
+        }
+        c := Chunk(older)
+    }
+    return 0
+}
+
+# What was read of file n is not what is in it any more. An answer that is still on its way
+# may be old, too.
+proc pages_forget(v, n) {
+    n := FNode(n)
+    alloc u := Fuse(__peek64(v + V_FUSE))
+    u.changes := u.changes + 1
+    n.dropped := u.changes
+    alloc f := File(n.ent.file)
+    if f == 0 {
+        return 0
+    }
+    if f.refs == 0 {
+        return of_drop_kept(f)
+    }
+    pages_cut(f, 0)
+    f.len := n.ent.size
+    f.end := (f.len + FS_BLOCK - 1) >> 12
+    return 0
+}
+
+# File n is this long now, and up to there it is what it was.
+proc fnode_size(n, size) {
+    n := FNode(n)
+    n.ent.size := size
+    alloc f := File(n.ent.file)
+    if f == 0 {
+        return 0
+    }
+    if f.refs == 0 {
+        return of_drop_kept(f)
+    }
+    if size < f.len {
+        pages_cut(f, (size + FS_BLOCK - 1) >> 12)
+        alloc off := size & (FS_BLOCK - 1)
+        alloc rec := Rec(0)
+        if off != 0 { rec := Rec(of_rec(f, size >> 12)) }
+        if rec != 0 {
+            if rec.page > REC_FLAGS {
+                # What is after the end is always zeros.
+                if of_own(rec) != 0 {
+                    __memset((rec.page & (-FS_BLOCK)) + off, 0, FS_BLOCK - off)
+                } else {
+                    page_forget(f, size >> 12)
+                }
+            }
+        }
+    }
+    f.len := size
+    f.end := (size + FS_BLOCK - 1) >> 12
+    return 0
+}
