@@ -181,8 +181,13 @@ requests have the rest.
 
 ### Fixed
 
+- On OMG OS with an NVMe or SATA disk, one program that works with
+  files without a pause could keep all other programs from the disk for as
+  long as it ran.
 - In the command shell Ctrl-Z is no longer lost when it comes between two
   programs of a line, and a trap for `CHLD` no longer ends the shell.
+  `wait` no longer says that a halted job which was just killed has
+  only stopped.
 - In machine code a loop inside another loop could spoil the counter of the
   outer one, which then ran for ever or counted wrong (#158).
 - `""` is no path any more. It was the current folder, so
