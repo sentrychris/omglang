@@ -73,7 +73,7 @@ same as when the user chooses.
 | `Check(text, on, fn)`, `Switch(text, on, fn)` | whether it is on |
 | `Radio(name, options, at, fn)`, `Choice(name, options, at, fn)` | the number of the one chosen, from 0 |
 | `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
-| `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `bad` (what is wrong with the text), `on_enter` |
+| `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `set_bad(s)` (what is wrong with the text, "" for nothing), `on_enter` |
 | `Number(name, low, high, at, fn)` | the number. `step` |
 | `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`; `inks` (colours for parts of a line), `marks` (colours behind them), `sign` (a line that something is wrong with), `framed: false` where it fills a window |
 | `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
