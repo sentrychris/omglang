@@ -523,3 +523,23 @@ if [ -n "$(omg_c_compiler)" ]; then
     "$OMG_NATIVE" --build "$BROKEN" "$TMPDIR_TEST/broken_text_c" --target c >/dev/null 2>&1
     assert_eq "text that is not UTF-8, in C builds" "$BROKEN_WANT" "$("$TMPDIR_TEST/broken_text_c" 2>&1 | tr -d '\r')"
 fi
+
+# A proc that calls itself last can do that as often as it likes.
+cat > "$TMPDIR_TEST/last_call.omg" <<'OMG_EOF'
+proc down(n, sum) {
+    if n == 0 { return sum }
+    return down(n - 1, sum + n)
+}
+emit down(300000, 0)
+OMG_EOF
+assert_stdout "300,000 calls at the end of a proc, on the VM" "45000150000" "$OMG_NATIVE" --vm "$TMPDIR_TEST/last_call.omg"
+"$OMG_NATIVE" --build "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call" >/dev/null 2>&1
+assert_stdout "... in a build" "45000150000" "$TMPDIR_TEST/last_call"
+if [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call_c" --target c >/dev/null 2>&1
+    assert_stdout "... in a C build" "45000150000" "$TMPDIR_TEST/last_call_c"
+fi
+if command -v node >/dev/null 2>&1; then
+    "$OMG_NATIVE" --emit-js "$TMPDIR_TEST/last_call.omg" "$TMPDIR_TEST/last_call.js" >/dev/null
+    assert_stdout "... and as JavaScript" "45000150000" node "$TMPDIR_TEST/last_call.js"
+fi

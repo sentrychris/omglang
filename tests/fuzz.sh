@@ -48,13 +48,7 @@ section "Fuzz"
 if "$OMG_NATIVE" --build tests/fuzz/fuzz.omg "$FUZZ_DIR/fuzz" >"$FUZZ_DIR/build.log" 2>&1; then
     pass "the fuzzer builds"
 
-    # syntax_ergonomics has a proc inside an f-string, and the parser
-    # numbers the lines in there from the string's own first line, which
-    # makes the printed program differ in line numbers and nothing else.
-    FUZZ_CORPUS=()
-    for f in tests/conformance/*.omg std/*.omg; do
-        [ "$f" = tests/conformance/syntax_ergonomics.omg ] || FUZZ_CORPUS+=("$f")
-    done
+    FUZZ_CORPUS=(tests/conformance/*.omg std/*.omg)
     # The C compiler takes seconds for each of these programs, 20 of them
     # at -O1, so that way gets fewer programs and no optimisation. Where
     # --build goes through C too there is nothing else to be had from it.
