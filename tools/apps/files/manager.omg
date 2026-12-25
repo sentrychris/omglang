@@ -1,0 +1,874 @@
+;;;omg
+
+# tools/apps/files/manager.omg
+#
+# The window of the file manager: places at the left, the files of a
+# folder beside them, and what can be done with them in menus and on
+# keys. A test makes one without a screen and with a bin of its own.
+
+import "std/str" as str
+import "../../ui/core.omg" as core
+import "../../ui/files.omg" as files
+import "../../ui/text.omg" as text
+import "../../ui/ui.omg" as ui
+import "ask.omg" as ask
+import "bin.omg" as bins
+import "jobs.omg" as jobs
+import "kinds.omg" as kinds
+import "listing.omg" as listing
+import "opener.omg" as opener
+import "search.omg" as searching
+import "sys.omg" as sys
+
+alloc NAME := "Files"
+alloc SLICE := 12                  # milliseconds of work before the window is looked after again
+alloc PATIENCE := 400              # what takes longer shows how far it is
+alloc LOOK := 2000                 # how often it looks whether the folder has changed
+
+# What is at the left: [[name, path or "bin:", icon], ...].
+proc places(home) {
+    alloc out := [["Home", home, "home"]]
+    for name in ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"] {
+        alloc p := sys.join(home, name)
+        if is_dir(p) { append(out, [name, p, "folder"]) }
+    }
+    append(out, ["Bin", "bin:", "trash"])
+    if sys.windows[0] {
+        for c in "CDEFGHIJKLMNOPQRSTUVWXYZ" { if is_dir(c + ":/") { append(out, [c + ":", c + ":/", "save"]) } }
+        return out
+    }
+    append(out, ["Computer", "/", "save"])
+    for p in bins.mounts() {
+        for top in ["/media", "/run/media", "/mnt", "/Volumes"] {
+            if p != top and sys.inside(p, top) { append(out, [sys.leaf(p), p, "save"]) }
+        }
+    }
+    return out
+}
+
+# The field to search in: the arrow down goes on to what was found.
+class Seek extends text.Field {
+    alloc on_down := none
+    proc key(name, held) {
+        if name == "down" and held == 0 and self.on_down != none {
+            self.on_down()
+            return true
+        }
+        return super.key(name, held)
+    }
+}
+
+class Manager {
+    alloc ended := false
+
+    # `o` has `bin` (bin.omg), `opener` (opener.omg), `home`, and `places`,
+    # a proc that gives what is at the left.
+    proc init(win, o) {
+        self.win := win
+        self.o := o
+        self.bin := o.bin
+        self.opener := o.opener
+        self.at := {what: "", path: ""}
+        self.before := []              # where one has been, and
+        self.after := []               # where one has come back from
+        self.hidden := false
+        self.inside := false           # searches look into the files too
+        self.search := none
+        self.hand := {cut: false, paths: [], names: [], text: ""}
+        self.jobs := []                # the first is at work: [{job, title, then, since}, ...]
+        self.timer := 0
+        self.asked := false            # a question of the job is open
+        self.undos := []               # [{title, did}, ...]
+        self.redos := []
+        self.stamp := -1
+        self.build()
+        self.opener.on_fail := proc(name, code) { ui.message(self.win, "It did not start", f"{name} ended at once, with the code {code}.", "error") }
+        win.on_close := proc() { self.end() }
+        win.every(LOOK, proc() { self.look_again() })
+    }
+
+    proc build() {
+        self.menu := ui.MenuBar([
+            ["File", proc() { return self.file_menu() }],
+            ["Edit", proc() { return self.edit_menu() }],
+            ["View", proc() { return self.view_menu() }],
+            ["Go", proc() { return self.go_menu() }]
+        ])
+        proc tool(icon, tip, fn) { return ui.set(ui.Button("", fn), {icon: icon, flat: true, tip: tip, focusable: false}) }
+        self.back_button := tool("back", "Back (Alt+Left)", proc() { self.go_back() })
+        self.forward_button := tool("forward", "Forward (Alt+Right)", proc() { self.go_forward() })
+        self.up_button := tool("up", "The folder above (Alt+Up)", proc() { self.go_up() })
+        self.where := ui.set(ui.Field("Folder", "", proc(f) { f.bad := "" }), {grow: 2})
+        self.where.on_enter := proc(f) { self.go_typed(f.text()) }
+        self.seek := ui.set(Seek("Search", "", proc(f) { self.seek_soon() }), {grow: 1, icon: "search", hint: "Search"})
+        self.seek.on_enter := proc(f) { self.start_search() }
+        self.seek.on_down := proc() { self.to_table() }
+        self.left := ui.List("Places", [], proc(l) { self.go_place(l.at) })
+        self.left.on_open := proc(l) { self.win.set_focus(self.table) }
+        self.table := listing.Listing("Files", proc(t) { self.tell_all() })
+        self.table.home := self.o.home
+        self.table.on_open := proc(t) { self.open_picked() }
+        self.table.on_up := proc() { self.go_up() }
+        self.table.menu := proc() { return self.context_menu() }
+        self.split := ui.set(ui.Split(self.left, self.table), {part: 0.2, grow: 1})
+        self.job_says := ui.set(ui.Label(""), {grow: 1})
+        self.job_bar := ui.set(ui.Progress("Progress", -1), {width: 220})
+        self.job_stop := ui.Button("Stop", proc() { self.stop_job() })
+        self.panel := ui.set(ui.Box(ui.set(ui.Row([self.job_says, self.job_bar, self.job_stop]), {gap: 12})), {pad: 8, fill: "hover", shown: false})
+        self.says := ui.set(ui.Label(""), {kind: "small", grow: 1})
+        self.room := ui.set(ui.Label(""), {kind: "small"})
+        self.win.show(ui.set(ui.Column([
+            self.menu,
+            ui.set(ui.Box(ui.set(ui.Row([self.back_button, self.forward_button, self.up_button, self.where, self.seek]), {gap: 4})), {pad: 6}),
+            ui.set(ui.Box(self.split), {pad: 3, grow: 1}), self.panel,
+            ui.set(ui.Box(ui.set(ui.Row([self.says, self.room]), {gap: 12})), {pad: 5, fill: "head"})
+            ]), {gap: 0}))
+        self.fill_places()
+        for key, fn in {
+            "Alt+Left": proc() { self.go_back() }, "Alt+Right": proc() { self.go_forward() }, "Alt+Up": proc() { self.go_up() },
+            "Ctrl+L": proc() { self.to_field(self.where) }, "Ctrl+F": proc() { self.to_field(self.seek) }, "Escape": proc() { self.leave_search() }
+        } { self.win.shortcut(key, fn) }
+        return none
+    }
+    # From the search to what it has found.
+    proc to_table() {
+        self.win.set_focus(self.table)
+        if self.table.at < 0 and length(self.table.order) > 0 { self.table.choose(self.table.order[0], 0) }
+        return none
+    }
+    proc to_field(f) {
+        self.win.set_focus(f)
+        f.edit.select_all()
+        f.damage()
+        return none
+    }
+
+    # --- menus --------------------------------------------------------------------
+
+    proc able(it, yes) {
+        it.enabled := yes
+        return it
+    }
+    proc file_menu() {
+        alloc some := length(self.table.items()) > 0
+        if self.at.what == "bin" {
+            return [
+                self.able(ui.item("Put back where it was", "", proc() { self.put_back() }), some),
+                self.able(ui.item("Delete for good...", "Shift+Delete", proc() { self.destroy() }), some),
+                ui.item("Empty the bin...", "", proc() { self.empty_bin() }),
+                ui.line(),
+                self.able(ui.item("Properties", "Alt+Enter", proc() { self.properties() }), some),
+                ui.line(),
+                ui.item("Close", "Ctrl+Q", proc() { self.win.quit() })
+            ]
+        }
+        alloc here := self.at.what == "folder"
+        return [
+            self.able(ui.item("Open", "", proc() { self.open_picked() }), some),
+            self.able(ui.more("Open with", proc() { return self.open_with_menu() }), some and self.one_kind() != ""),
+            ui.line(),
+            self.able(ui.item("New folder...", "Ctrl+Shift+N", proc() { self.make(false) }), here),
+            self.able(ui.item("New text file...", "", proc() { self.make(true) }), here),
+            ui.line(),
+            self.able(ui.item("Rename...", "F2", proc() { self.rename() }), length(self.table.items()) == 1),
+            self.able(ui.item("Put into the bin", "Delete", proc() { self.throw_away() }), some),
+            self.able(ui.item("Delete for good...", "Shift+Delete", proc() { self.destroy() }), some),
+            ui.line(),
+            ui.item("Properties", "Alt+Enter", proc() { self.properties() }),
+            ui.line(),
+            ui.item("Close", "Ctrl+Q", proc() { self.win.quit() })
+        ]
+    }
+    proc edit_menu() {
+        alloc some := length(self.table.items()) > 0
+        alloc n := length(self.undos)
+        alloc m := length(self.redos)
+        return [
+            self.able(ui.item(n > 0 ? "Undo: " + self.undos[n - 1].title : "Undo", "Ctrl+Z", proc() { self.undo() }), n > 0),
+            self.able(ui.item(m > 0 ? "Redo: " + self.redos[m - 1].title : "Redo", "Ctrl+Y", proc() { self.redo() }), m > 0),
+            ui.line(),
+            self.able(ui.item("Cut", "Ctrl+X", proc() { self.take(true) }), some and self.at.what != "bin"),
+            self.able(ui.item("Copy", "Ctrl+C", proc() { self.take(false) }), some),
+            self.able(ui.item("Paste", "Ctrl+V", proc() { self.paste() }), self.at.what == "folder"),
+            ui.line(),
+            ui.item("Choose all", "Ctrl+A", proc() { self.choose_all() })
+        ]
+    }
+    proc view_menu() {
+        return [
+            ui.set(ui.tick("Hidden files", self.hidden, proc(on) {
+                self.hidden := on
+                self.again()
+            }), {key: "Ctrl+H"}),
+            ui.set(ui.tick("Search in the files too", self.inside, proc(on) {
+                self.inside := on
+                if self.at.what == "found" { self.start_search() }
+            }), {key: ""}),
+            ui.line(),
+            ui.item("Look again", "F5", proc() {
+                self.fill_places()
+                self.again()
+            })
+        ]
+    }
+    proc go_menu() {
+        alloc out := [
+            self.able(ui.item("Back", "", proc() { self.go_back() }), length(self.before) > 0),
+            self.able(ui.item("Forward", "", proc() { self.go_forward() }), length(self.after) > 0),
+            ui.item("The folder above", "", proc() { self.go_up() }),
+            ui.line()
+        ]
+        for i, p in self.list_of_places { append(out, ui.item(p[0], i == 0 ? "Alt+Home" : "", self.goer(i))) }
+        return out
+    }
+    proc goer(i) { return proc() { self.go_place(i) } }
+    proc context_menu() {
+        if length(self.table.items()) > 0 {
+            alloc file := self.file_menu()
+            if self.at.what == "bin" { return file[:length(file) - 2] }
+            alloc edit := self.edit_menu()
+            return [file[0], file[1], ui.line(), edit[3], edit[4], ui.line(), file[6], file[7], ui.line(), file[10]]
+        }
+        if self.at.what == "bin" { return [self.file_menu()[2]] }
+        if self.at.what == "found" { return [] }
+        alloc some := self.file_menu()
+        return [some[3], some[4], ui.line(), self.edit_menu()[5], ui.line(), some[10]]
+    }
+
+    # --- where it is --------------------------------------------------------------
+
+    proc fill_places() {
+        self.list_of_places := self.o.places()
+        self.left.set_items([{text: p[0], icon: p[2]} for p in self.list_of_places])
+        self.mark_place()
+        return none
+    }
+    proc mark_place() {
+        alloc at := -1
+        alloc here := self.at.what == "bin" ? "bin:" : self.at.path
+        for i, p in self.list_of_places { if at < 0 and p[1] == here { at := i } }
+        self.left.set_at(at)
+        return none
+    }
+    proc go_place(i) {
+        if i < 0 { return none }
+        alloc p := self.list_of_places[i][1]
+        self.go(p == "bin:" ? {what: "bin", path: ""} : {what: "folder", path: p})
+        return none
+    }
+    proc same_place(a, b) { return a.what == b.what and a.path == b.path and a.what != "found" }
+
+    # The first place: a folder, or the one of a file. What does not begin
+    # with a root is in `here`.
+    proc start(text, here) {
+        self.at.path := here
+        self.go_typed(text)
+        if self.at.what == "" { self.go({what: "folder", path: self.o.home}) }
+        self.before := []
+        self.tell_all()
+        return none
+    }
+
+    # Go somewhere: {what, path} and for a search {text}.
+    proc go(place) {
+        if self.same_place(place, self.at) { return self.again() }
+        # a search that is over is no place to come back to once it is left for its own folder
+        append(self.before, self.remember())
+        if length(self.before) > 100 { list_pop(self.before, 0) }
+        self.after := []
+        return self.turn_to(place)
+    }
+    proc remember() {
+        return {what: self.at.what, path: self.at.path, text: self.at.what == "found" ? self.at.text : "", picked: [it.path for it in self.table.items()], top: self.table.top}
+    }
+    proc go_back() {
+        if length(self.before) == 0 { return none }
+        append(self.after, self.remember())
+        return self.turn_to(list_pop(self.before))
+    }
+    proc go_forward() {
+        if length(self.after) == 0 { return none }
+        append(self.before, self.remember())
+        return self.turn_to(list_pop(self.after))
+    }
+    proc go_up() {
+        if self.at.what == "bin" { return none }
+        if self.at.what == "found" { return self.go({what: "folder", path: self.at.path}) }
+        alloc was := self.at.path
+        if sys.is_root(was) { return none }
+        self.go({what: "folder", path: sys.parent(was)})
+        self.table.pick_paths([was])
+        return none
+    }
+    proc turn_to(place) {
+        self.search := none
+        alloc other := place.what != self.at.what
+        self.at := place
+        if other { self.table.show_as(place.what) }
+        self.table.roll_to(0)
+        self.table.fill([])
+        if place.what == "found" {
+            if self.seek.text() != place.text { self.seek.set_text(place.text) }
+            self.search := searching.Search(place.path, place.text, {hidden: self.hidden, inside: self.inside})
+            self.work_soon()
+        } elif self.seek.text() != "" {
+            self.seek.set_text("")
+        }
+        self.where.set_text(place.what == "bin" ? "" : place.path)
+        self.where.hint := place.what == "bin" ? "The bin" : ""
+        self.where.bad := ""
+        self.again()
+        if has_key(place, "picked") and length(place.picked) > 0 { self.table.pick_paths(place.picked) }
+        if has_key(place, "top") { self.table.roll_to(place.top) }
+        self.mark_place()
+        self.win.set_title(self.title() + " - " + NAME)
+        # who goes down the list of places with the arrows stays there
+        alloc f := self.win.focused
+        if f == none or f.id != self.left.id or self.win.by_key == false { self.win.set_focus(self.table) }
+        return none
+    }
+    proc title() {
+        if self.at.what == "bin" { return "Bin" }
+        if self.at.what == "found" { return f"\"{self.at.text}\" in {self.short(self.at.path)}" }
+        return self.short(self.at.path)
+    }
+    proc short(p) {
+        if p == self.o.home { return "Home" }
+        return sys.leaf(p) == "" ? p : sys.leaf(p)
+    }
+    proc go_typed(text) {
+        alloc p := sys.typed(str.trim(text), self.at.what == "bin" ? self.o.home : self.at.path, self.o.home)
+        alloc look := sys.look_through(p)
+        if look.kind == "dir" { return self.go({what: "folder", path: p}) }
+        if look.kind == "" {
+            self.where.bad := "there is no such folder"
+            self.where.damage()
+            self.tell(f"There is nothing at {p}", "danger")
+            return none
+        }
+        self.go({what: "folder", path: sys.parent(p)})
+        self.table.pick_paths([p])
+        return none
+    }
+
+    # Read again what is shown.
+    proc again() {
+        alloc t := self.table
+        if self.at.what == "found" {
+            alloc rows := []
+            for p in self.search == none ? [] : self.search.found {
+                alloc it := listing.item(p)
+                if it != none { append(rows, listing.row_of(it, sys.parent(p))) }
+            }
+            t.empty := self.search != none and self.search.over == false ? "Searching..." : "Nothing was found"
+            t.fill(rows)
+        } elif self.at.what == "bin" {
+            t.empty := "The bin is empty"
+            t.fill(listing.in_bin(self.bin))
+        } else {
+            t.empty := "There is nothing here"
+            alloc rows2 := []
+            try {
+                rows2 := listing.read(self.at.path, self.hidden)
+            } except e {
+                t.empty := is_dir(self.at.path) ? "This folder cannot be read" : "This folder is gone"
+            }
+            t.fill(rows2)
+        }
+        self.stamp := self.stamp_of()
+        self.tell_all()
+        return none
+    }
+    proc stamp_of() {
+        try {
+            if self.at.what == "folder" { return file_mtime(self.at.path) }
+            if self.at.what == "bin" { return list_join([is_dir(b[0]) ? f"{file_mtime(sys.join(b[0], "files"))}" : "" for b in self.bin.all()], " ") }
+        } except e { }
+        return -1
+    }
+    # Another program may have changed what is shown.
+    proc look_again() {
+        self.opener.listen()
+        if self.stamp_of() != self.stamp { self.again() }
+        return none
+    }
+
+    # --- searching ----------------------------------------------------------------
+
+    proc seek_soon() {
+        if self.seek_timer != 0 { self.win.cancel(self.seek_timer) }
+        self.seek_timer := self.win.after(350, proc() { self.start_search() })
+        return none
+    }
+    alloc seek_timer := 0
+    proc start_search() {
+        if self.seek_timer != 0 { self.win.cancel(self.seek_timer) }
+        self.seek_timer := 0
+        alloc text := str.trim(self.seek.text())
+        if text == "" { return self.leave_search() }
+        alloc top := self.at.what == "bin" ? self.o.home : self.at.path
+        alloc place := {what: "found", path: top, text: text}
+        alloc typing := self.seek.focused()
+        if self.at.what == "found" { self.turn_to(place) } else { self.go(place) }
+        # one goes on typing
+        if typing { self.win.set_focus(self.seek) }
+        return none
+    }
+    proc leave_search() {
+        if self.at.what != "found" { return none }
+        self.seek.set_text("")
+        alloc p := self.at.path
+        # back to the folder that was searched, not to a second copy of it
+        if length(self.before) > 0 and self.before[length(self.before) - 1].what == "folder" and self.before[length(self.before) - 1].path == p {
+            return self.turn_to(list_pop(self.before))
+        }
+        return self.turn_to({what: "folder", path: p})
+    }
+
+    # --- what is said below -------------------------------------------------------
+
+    proc tell(text, color) {
+        self.says.set_text(text)
+        self.says.color := color
+        self.says.damage()
+        return none
+    }
+    proc tell_all() {
+        alloc items := self.table.items()
+        alloc n := length(self.table.rows)
+        alloc text := self.at.what == "found" ? listing.count_text(n, "thing found", "things found") : listing.count_text(n, "thing", "things")
+        if self.search != none and self.search.full { text := f"The first {n} things found" }
+        if length(items) > 0 {
+            alloc size := 0
+            alloc files_ := 0
+            for it in items {
+                if it.size >= 0 {
+                    size += it.size
+                    files_ += 1
+                }
+            }
+            text := f"{length(items)} of {text} chosen" + (files_ > 0 ? f", {files.size_text(size)}" + (files_ < length(items) ? " without the folders" : "") : "")
+        } elif self.search != none and self.search.over == false {
+            text += f", {self.search.looked} looked at"
+        }
+        self.tell(text, "text")
+        alloc free := ""
+        if self.at.what != "bin" {
+            try { free := files.size_text(disk_space(self.at.path).free) + " free" } except e { }
+        }
+        self.room.set_text(free)
+        self.back_button.enable(length(self.before) > 0)
+        self.forward_button.enable(length(self.after) > 0)
+        self.up_button.enable(self.at.what == "found" or self.at.what == "folder" and sys.is_root(self.at.path) == false)
+        return none
+    }
+
+    # --- opening ------------------------------------------------------------------
+
+    proc paths() { return [it.path for it in self.table.items()] }
+    # The type that all chosen files have, "" if there are several.
+    proc one_kind() {
+        alloc out := ""
+        for it in self.table.items() {
+            if it.what != "file" { return "" }
+            alloc t := kinds.type_of_file(it.path)
+            if out != "" and out != t { return "" }
+            out := t
+        }
+        return out
+    }
+    proc open_picked() {
+        alloc items := self.table.items()
+        if length(items) == 0 { return none }
+        if self.at.what == "bin" { return self.properties() }
+        if length(items) == 1 and items[0].dir { return self.go({what: "folder", path: items[0].path}) }
+        alloc type := self.one_kind()
+        if type == "" {
+            alloc files_ := [it for it in items if it.what == "file"]
+            if length(files_) == 0 { return self.tell("This cannot be opened", "danger") }
+            for it in files_ { self.open_files([it], kinds.type_of_file(it.path)) }
+            return none
+        }
+        return self.open_files(items, type)
+    }
+    # Is this something that the system can run?
+    proc runs(it, type) {
+        if sys.windows[0] { return type == "application/x-ms-dos-executable" or type == "application/x-bat" }
+        return (it.mode & 73) != 0 and (type == kinds.PROGRAM or kinds.begins(it.path) == "application/x-shellscript")
+    }
+    proc open_files(items, type) {
+        if length(items) == 1 and self.runs(items[0], type) { return self.ask_to_run(items[0], type) }
+        alloc list := self.opener.programs(type)
+        if length(list) > 0 { return self.open_with(list[0], items) }
+        alloc argv := opener.by_system(items[0].path)
+        if argv != none {
+            for it in items { self.launch(opener.by_system(it.path), it.name) }
+            return none
+        }
+        return self.choose_program(items, type)
+    }
+    proc open_with(a, items) {
+        try {
+            self.opener.open_with(a, [it.path for it in items], sys.parent(items[0].path))
+            self.tell(f"{a.name} opens {length(items) == 1 ? items[0].name : f"{length(items)} files"}", "text")
+        } except e {
+            ui.message(self.win, "It did not start", f"{a.name} cannot be started: {sys.told(e)}.", "error")
+        }
+        return none
+    }
+    proc launch(argv, name) {
+        try {
+            self.opener.start(argv, sys.parent(argv[length(argv) - 1]), name)
+        } except e {
+            ui.message(self.win, "It did not start", f"{name} cannot be started: {sys.told(e)}.", "error")
+        }
+        return none
+    }
+    proc ask_to_run(it, type) {
+        alloc text := type != kinds.PROGRAM and type != "application/x-ms-dos-executable"
+        alloc buttons := [["Cancel", none, ""]]
+        if text { append(buttons, ["Open the text", proc() {
+            alloc list := self.opener.programs(type)
+            if length(list) > 0 { self.open_with(list[0], [it]) } else { self.choose_program([it], type) }
+            return true
+        }, ""]) }
+        if sys.windows[0] == false { append(buttons, ["Run in a terminal", proc() {
+            try {
+                self.launch(opener.in_terminal([it.path]), it.name)
+            } except e { ui.message(self.win, "It did not start", f"There is no terminal here.", "error") }
+            return true
+        }, ""]) }
+        append(buttons, ["Run", proc() {
+            self.launch([it.path], it.name)
+            return true
+        }, "primary"])
+        ui.dialog(self.win, f"Run \"{it.name}\"?", ui.set(ui.paragraph("This is a program. It can do all that you can do yourself, so run it only if you know where it comes from."), {widest: 420}), buttons, none)
+        return none
+    }
+    proc open_with_menu() {
+        alloc items := self.table.items()
+        alloc type := self.one_kind()
+        alloc out := [self.with_program(a, items) for a in self.opener.programs(type)]
+        if length(out) > 0 { append(out, ui.line()) }
+        append(out, ui.item("Another program...", "", proc() { self.choose_program(items, type) }))
+        return out
+    }
+    proc with_program(a, items) { return ui.item(a.name, "", proc() { self.open_with(a, items) }) }
+    proc choose_program(items, type) {
+        ask.program(self.win, length(items) == 1 ? items[0].name : f"{length(items)} files", type, self.opener.all(), proc(a, always) {
+            if always { self.opener.prefer(type, a) }
+            self.open_with(a, items)
+        })
+        return none
+    }
+
+    # --- copying, moving, deleting ------------------------------------------------
+
+    proc choose_all() {
+        for i in self.table.order { self.table.picked[i] := true }
+        self.table.said()
+        self.win.set_focus(self.table)
+        return none
+    }
+    proc take(cut) {
+        alloc paths := self.paths()
+        if length(paths) == 0 { return none }
+        alloc text := list_join(paths, "\n")
+        # in the bin a thing may be called differently from what it was
+        self.hand := {cut: cut, paths: paths, names: [it.name for it in self.table.items()], text: text}
+        self.win.copy(text)
+        self.table.set_cut(cut ? paths : [])
+        self.tell(f"{named(paths)}: paste {length(paths) == 1 ? "it" : "them"} where {length(paths) == 1 ? "it" : "they"} should {cut ? "go" : "be as well"}", "text")
+        return none
+    }
+    # What the clipboard holds: what was cut or copied here, or the paths
+    # that another program has put there.
+    proc in_hand() {
+        alloc text := self.win.paste()
+        if text == self.hand.text and text != "" { return self.hand }
+        alloc paths := []
+        for l in str.split_lines(text) {
+            l := str.trim(l)
+            if l == "" or l[0:1] == "#" or l == "copy" or l == "cut" { continue }
+            if l[0:7] == "file://" { l := bins.plain(l[7:]) }
+            if sys.root_of(string_bytes(l)) == 0 or sys.there(sys.typed(l, "/", "/")) == false { return {cut: false, paths: [], names: [], text: text} }
+            append(paths, sys.typed(l, "/", "/"))
+        }
+        return {cut: false, paths: paths, names: [sys.leaf(p) for p in paths], text: text}
+    }
+    proc paste() {
+        if self.at.what != "folder" { return none }
+        alloc h := self.in_hand()
+        if length(h.paths) == 0 { return self.tell("There are no files to paste", "text") }
+        self.bring(h.paths, h.names, self.at.path, h.cut)
+        if h.cut {
+            self.hand := {cut: false, paths: [], names: [], text: ""}
+            self.table.set_cut([])
+        }
+        return none
+    }
+    # Copy or move these paths into a folder, where they get these names.
+    proc bring(paths, names, folder, cut) {
+        alloc ops := []
+        for i, p in paths { if sys.is_root(p) == false { append(ops, {do: cut ? "move" : "copy", from: p, to: sys.join(folder, names[i])}) } }
+        if cut { ops := [op for op in ops if op.from != op.to] }
+        if length(ops) == 0 { return none }
+        return self.begin(cut ? "move" : "copy", ops, f"{cut ? "move" : "copy"} {named(paths)}")
+    }
+    proc make(file) {
+        if self.at.what != "folder" { return none }
+        alloc folder := self.at.path
+        alloc start := sys.leaf(sys.free_path(folder, file ? "New text.txt" : "New folder"))
+        ask.name(self.win, file ? "New text file" : "New folder", start, "Make", file ? sys.stem(start)[0] : start, proc(name) {
+            alloc p := sys.join(folder, name)
+            if sys.there(p) { return "There is something with this name already." }
+            self.begin("make", [{do: "make", to: p, file: file}], f"make \"{name}\"")
+            return ""
+        })
+        return none
+    }
+    proc rename() {
+        alloc items := self.table.items()
+        if length(items) != 1 or self.at.what == "bin" { return none }
+        alloc it := items[0]
+        alloc part := it.dir ? it.name : sys.stem(it.name)[0]
+        ask.name(self.win, "Rename", it.name, "Rename", part, proc(name) {
+            alloc p := sys.join(sys.parent(it.path), name)
+            if p == it.path { return "" }
+            if sys.there(p) and sys.same_but_case(it.path, p) == false { return "There is something with this name already." }
+            self.begin("move", [{do: "move", from: it.path, to: p}], f"rename \"{it.name}\"")
+            return ""
+        })
+        return none
+    }
+    proc throw_away() {
+        alloc paths := self.paths()
+        if length(paths) == 0 { return none }
+        if self.at.what == "bin" or self.bin.has(paths[0]) { return self.destroy() }
+        return self.begin("bin", [{do: "bin", from: p} for p in paths], f"put {named(paths)} into the bin")
+    }
+    proc destroy() {
+        alloc items := self.table.items()
+        if length(items) == 0 { return none }
+        alloc ops := [{do: "delete", from: it.path, note: has_key(it, "entry") ? it.entry.note : ""} for it in items]
+        return self.ask_to_delete(ops, named([sys.join("/", it.name) for it in items]))
+    }
+    proc ask_to_delete(ops, what) {
+        ui.confirm(self.win, f"Delete {what} for good?", "It cannot be brought back.", "Delete", true, proc() { self.begin("delete", ops, f"delete {what}") })
+        return none
+    }
+    proc empty_bin() {
+        alloc list := self.bin.list()
+        if length(list) == 0 { return self.tell("The bin is empty", "text") }
+        ui.confirm(self.win, "Empty the bin?", f"{things(list)} will be gone for good.", "Empty the bin", true, proc() {
+            self.begin("delete", [{do: "delete", from: e.file, note: e.note} for e in list], "empty the bin")
+        })
+        return none
+    }
+    proc put_back() {
+        alloc items := [it for it in self.table.items() if has_key(it, "entry")]
+        if length(items) == 0 { return none }
+        return self.begin("back", [{do: "back", entry: it.entry} for it in items], f"put back {named([it.entry.path for it in items])}")
+    }
+    proc undo() {
+        if length(self.undos) == 0 { return none }
+        alloc u := list_pop(self.undos)
+        return self.add_job("undo", jobs.undoing(u.did), u.title, proc(job) { if length(job.did) > 0 { append(self.redos, {title: u.title, did: job.did}) } })
+    }
+    proc redo() {
+        if length(self.redos) == 0 { return none }
+        alloc u := list_pop(self.redos)
+        return self.add_job("redo", jobs.undoing(u.did), u.title, proc(job) { if length(job.did) > 0 { append(self.undos, {title: u.title, did: job.did}) } })
+    }
+    # Do something that can be taken back.
+    proc begin(kind, ops, title) {
+        return self.add_job(kind, ops, title, proc(job) {
+            self.redos := []
+            if length(job.did) > 0 { append(self.undos, {title: title, did: job.did}) }
+            if length(self.undos) > 50 { list_pop(self.undos, 0) }
+        })
+    }
+
+    # --- the jobs -----------------------------------------------------------------
+
+    proc add_job(kind, ops, title, then) {
+        append(self.jobs, {job: jobs.Job(kind, ops, self.bin), title: title, then: then, since: self.win.now(), shown: false})
+        self.work_soon()
+        return none
+    }
+    proc work_soon() {
+        if self.timer == 0 { self.timer := self.win.after(0, proc() { self.work() }) }
+        return none
+    }
+    alloc filled := 0
+    proc work() {
+        self.timer := 0
+        if length(self.jobs) > 0 { self.work_on(self.jobs[0]) }
+        if self.search != none and self.search.over == false {
+            self.search.step(SLICE)
+            alloc now := self.win.now()
+            # to show each one at once would take longer than to find it
+            if self.search.over or now - self.filled > 250 {
+                self.again()
+                self.filled := now
+            }
+        }
+        alloc more := length(self.jobs) > 0 and self.asked == false or self.search != none and self.search.over == false
+        if more { self.work_soon() }
+        return none
+    }
+    proc work_on(j) {
+        if self.asked { return none }
+        alloc more := j.job.step(SLICE)
+        if j.job.question != none {
+            self.asked := true
+            alloc layer := ask.in_the_way(self.win, j.job, time_ms())
+            alloc closed := layer.on_close
+            layer.on_close := proc() {
+                closed()
+                self.asked := false
+                self.work_soon()
+            }
+            return none
+        }
+        if more {
+            if self.win.now() - j.since > PATIENCE { self.show_job(j) }
+            return none
+        }
+        list_pop(self.jobs, 0)
+        self.panel.show(false)
+        alloc then := j.then
+        then(j.job)
+        self.finished(j)
+        return none
+    }
+    proc show_job(j) {
+        alloc job := j.job
+        self.panel.show(true)
+        alloc says := str.to_upper(j.title[0:1]) + j.title[1:]
+        if job.kind == "undo" { says := "Take back: " + j.title }
+        if job.planning {
+            says += f": {job.files} files so far"
+        } elif job.size > 0 {
+            says += f": {files.size_text(job.size_done)} of {files.size_text(job.size)}"
+            alloc part := job.part()
+            alloc took := self.win.now() - j.since
+            if part > 0.02 and took > 3000 { says += ", " + left_text(floor(took / part) - took) }
+        }
+        if length(self.jobs) > 1 { says += f" ({length(self.jobs) - 1} more to do)" }
+        self.job_says.set_text(says)
+        self.job_bar.set_at(job.part())
+        return none
+    }
+    proc stop_job() {
+        if length(self.jobs) > 0 { self.jobs[0].job.stop() }
+        self.work_soon()
+        return none
+    }
+    # A job is over: show what has become of things.
+    proc finished(j) {
+        alloc job := j.job
+        self.again()
+        alloc here := [p for p in job.results if self.at.what == "folder" and sys.parent(p) == self.at.path]
+        if length(here) > 0 { self.table.pick_paths(here) }
+        if job.stopped { self.tell("Stopped. What was done can be taken back with Ctrl+Z.", "text") }
+        if length(job.errors) == 0 { return none }
+        # what the bin does not take can still be deleted
+        alloc refused := [e.op for e in job.errors if e.op != none and e.op.do == "bin" and job.kind == "bin" and sys.there(e.op.from)]
+        alloc buttons := [["OK", none, "primary"]]
+        if length(refused) > 0 {
+            alloc ops := [{do: "delete", from: op.from, note: ""} for op in refused]
+            buttons := [["Delete for good...", proc() {
+                self.ask_to_delete(ops, named([op.from for op in ops]))
+                return true
+            }, ""], ["Leave it", none, "primary"]]
+        }
+        ask.failures(self.win, job.kind == "bin" ? "Not everything went into the bin" : "Not everything worked", job.errors, buttons)
+        return none
+    }
+
+    # --- properties ---------------------------------------------------------------
+
+    proc properties() {
+        alloc items := self.table.items()
+        alloc one := none
+        if length(items) == 1 { one := items[0] }
+        if length(items) == 0 {
+            if self.at.what != "folder" { return none }
+            one := listing.item(self.at.path)
+            if one == none { return none }
+            items := [one]
+        }
+        alloc size := ui.Label("...")
+        alloc now := time_ms()
+        proc row(name, widget) { return [ui.set(ui.Label(name), {color: "muted"}), widget] }
+        alloc rows := []
+        if one != none {
+            append(rows, row("Name", ui.set(ui.Label(one.name == "" ? one.path : one.name), {wrap: true, widest: 340})))
+            append(rows, row("Kind", ui.Label(one.kind)))
+            append(rows, row(has_key(one, "entry") ? "Was in" : "In", ui.set(ui.Label(sys.parent(has_key(one, "entry") ? one.entry.path : one.path)), {wrap: true, widest: 340})))
+        }
+        append(rows, row("Size", size))
+        if one != none {
+            append(rows, row("Changed", ui.Label(listing.when_text(one.time, now))))
+            if sys.windows[0] == false and one.link == false {
+                append(rows, row("Rights", ui.Label(f"{sys.mode_text(one.mode)} ({rights_text(one.mode)})")))
+                if one.what == "file" {
+                    append(rows, row("", ui.Check("It is a program and may be run", (one.mode & 64) != 0, proc(on) {
+                        try {
+                            # who may read it may run it
+                            chmod(one.path, on ? one.mode | (one.mode & 292) >> 2 : one.mode & 4022)
+                            one.mode := sys.look(one.path).mode
+                            self.again()
+                        } except e { ui.message(self.win, "That did not work", sys.told(e) + ".", "error") }
+                    })))
+                }
+            }
+        }
+        alloc count := jobs.Count([it.path for it in items])
+        alloc timer := [0]
+        proc go_on() {
+            alloc more := count.step(SLICE)
+            alloc text := files.size_text(count.size)
+            if count.size >= 1000 { text += f" ({count.size} bytes)" }
+            if count.files + count.folders > 1 { text += ", " + listing.count_text(count.files, "file", "files") + ", " + listing.count_text(count.folders, "folder", "folders") }
+            size.set_text(text + (more ? "..." : ""))
+            timer[0] := more ? self.win.after(0, go_on) : 0
+        }
+        alloc layer := ui.dialog(self.win, one != none ? "Properties" : things(items), ui.set(ui.Grid(rows), {gap: 10}), [["Close", none, "primary"]], none)
+        alloc closed := layer.on_close
+        layer.on_close := proc() {
+            if timer[0] != 0 { self.win.cancel(timer[0]) }
+            closed()
+        }
+        go_on()
+        return none
+    }
+
+    # The window goes. What is being copied is left in a clean state.
+    proc end() {
+        if self.ended { return none }
+        self.ended := true
+        for j in self.jobs {
+            j.job.stop()
+            loop j.job.step(1000) { }
+        }
+        return none
+    }
+}
+
+proc things(list) { return listing.count_text(length(list), "thing", "things") }
+# The same for paths, of which one is called by its name.
+proc named(paths) { return length(paths) == 1 ? f"\"{sys.leaf(paths[0])}\"" : things(paths) }
+proc rights_text(mode) {
+    alloc others := (mode & 6) != 0 ? ((mode & 2) != 0 ? "everybody may change it" : "others may read it") : "only for the owner and the group"
+    return (mode & 63) == 0 ? "only for the owner" : others
+}
+# "about 2 minutes left"
+proc left_text(ms) {
+    alloc s := ms // 1000 + 1
+    if s < 60 { return f"about {s} {s == 1 ? "second" : "seconds"} left" }
+    alloc m := (s + 30) // 60
+    if m < 60 { return f"about {m} {m == 1 ? "minute" : "minutes"} left" }
+    return f"about {m // 60} h {m % 60} min left"
+}

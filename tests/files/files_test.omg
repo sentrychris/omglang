@@ -11,8 +11,9 @@
 #
 # FOLDER is where it may write, and nothing is written anywhere else.
 # OTHER is a folder on another disk, for moving things between two of
-# them. --random SEED JOBS at the end does only things at random, for a
-# longer hunt than each run can take; --quick does fewer of them.
+# them. --random SEED JOBS at the end does only jobs at random, --user
+# SEED STEPS only what a user does at random in the window, for a longer
+# hunt than each run can take; --quick does fewer of both.
 
 import "std/test" as test
 import "std/str" as str
@@ -24,6 +25,15 @@ import "../../tools/apps/files/jobs.omg" as jobs
 import "../../tools/apps/files/kinds.omg" as kinds
 import "../../tools/apps/files/search.omg" as searching
 import "../../tools/apps/files/opener.omg" as opener
+
+import "../../tools/apps/files/listing.omg" as listing
+import "../../tools/apps/files/manager.omg" as manager
+import "../../tools/draw/canvas.omg" as canvas
+import "../../tools/lib/clock.omg" as clock
+import "../../tools/lib/utf8.omg" as utf8
+import "../../tools/ui/core.omg" as core
+import "../../tools/ui/ui.omg" as ui
+import "std/crypto" as crypto
 
 alloc t := test.suite("files")
 alloc folder := args[1]
@@ -513,6 +523,390 @@ proc test_search() {
     sweep(p)
 }
 
+# --- the window ---------------------------------------------------------------------
+
+alloc now := [1000000]
+proc tick(m) {
+    now[0] += 100
+    m.win.tick()
+    return none
+}
+# Until nothing is being done any more.
+proc settle(m) {
+    alloc end := time_ms() + 20000
+    tick(m)
+    loop m.timer != 0 and m.asked == false and time_ms() < end { tick(m) }
+    tick(m)
+    return none
+}
+proc keys(m, list_) {
+    for k in str.split(list_, " ") {
+        alloc held := 0
+        loop length(k) > 1 and str_find(k, "+") > 0 {
+            alloc at := str_find(k, "+")
+            held += {Shift: core.SHIFT, Ctrl: core.CTRL, Alt: core.ALT}[k[0:at]]
+            k := k[at + 1:]
+        }
+        m.win.handle(["key", k, held])
+        settle(m)
+    }
+}
+proc type(m, s) {
+    for cp in utf8.cps(s) {
+        alloc c := utf8.char(cp)
+        m.win.handle(["key", c == " " ? "space" : c, 0])
+    }
+    tick(m)
+}
+proc find(k, role, name) {
+    if k.role == role and k.label() == name { return k }
+    for kid in k.kids {
+        alloc f := find(kid, role, name)
+        if f != none { return f }
+    }
+    return none
+}
+proc push(m, name) {
+    alloc b := find(m.win.top().root, "button", name)
+    if b == none { return t.fail(f"there is no button {name} in {in_dialog(m)}") }
+    b.push()
+    settle(m)
+    return none
+}
+proc in_dialog(m) { return m.win.top().kind == "dialog" ? m.win.top().root.label() : "" }
+# A manager in its window, for the folder p/home.
+proc managed(p, w, h) {
+    alloc win := ui.Window("Files", w, h)
+    win.clock := proc() { return now[0] }
+    alloc home := p + "/home"
+    if is_dir(home) == false { make_dir(home) }
+    alloc o := {
+        bin: bins.Bin(p + "/Trash"), home: home, started: [],
+        opener: opener.Opener({dirs: [p + "/apps"], list: p + "/mimeapps.list", language: "", start: none}),
+        places: proc() { return [["Home", home, "home"], ["Bin", "bin:", "trash"], ["Computer", "/", "save"]] }
+    }
+    o.bin.disks := []
+    o.opener.o.start := proc(argv, dir) {
+        append(o.started, argv)
+        return none
+    }
+    alloc m := manager.Manager(win, o)
+    m.start(home, home)
+    settle(m)
+    return m
+}
+proc names(m) { return [m.table.rows[i][0] for i in m.table.order] }
+proc chosen(m) { return [it.name for it in m.table.items()] }
+
+proc window_with(p) {
+    alloc home := p + "/home"
+    sweep(home)
+    sweep(p + "/Trash")
+    write(home + "/a.txt", "one")
+    write(home + "/b.png", "two")
+    write(home + "/docs/c.txt", "three")
+    write(home + "/docs/deep/d", "four")
+    write(home + "/.secret", "five")
+    make_dir(home + "/empty")
+    return managed(p, 760, 400)
+}
+proc choose(m, names_) {
+    m.table.pick_paths([sys.join(m.at.path, n) for n in names_])
+    m.win.set_focus(m.table)
+    return none
+}
+proc test_window() {
+    alloc p := fresh("window")
+    alloc home := p + "/home"
+    alloc all := ".secret=five a.txt=one b.png=two docs/ docs/c.txt=three docs/deep/ docs/deep/d=four empty/"
+    write(p + "/apps/words.desktop", "[Desktop Entry]\nType=Application\nName=Words\nExec=/bin/words %f\nMimeType=text/plain;\n")
+    write(p + "/apps/paint.desktop", "[Desktop Entry]\nType=Application\nName=Paint\nExec=/bin/paint %F\nMimeType=image/png;\n")
+    alloc m := window_with(p)
+    same("folders first, and nothing hidden", names(m), ["docs", "empty", "a.txt", "b.png"])
+    same("what the window says", [m.title(), m.says.text, m.left.at, m.win.focused.name], ["Home", "4 things", 0, "Files"])
+
+    # going about
+    keys(m, "down enter")
+    same("Enter goes into a folder", [names(m), m.where.text() == home + "/docs", m.left.at], [["deep", "c.txt"], true, -1])
+    keys(m, "down down backspace")
+    same("Backspace goes up, onto the folder one was in", [m.at.path == home, chosen(m)], [true, ["docs"]])
+    keys(m, "Alt+left")
+    same("back, to what was chosen there", [m.at.path == home + "/docs", chosen(m)], [true, ["c.txt"]])
+    keys(m, "Alt+right Alt+up")
+    same("forward, and above", m.at.path, p)
+    keys(m, "Alt+home")
+    same("home", [m.at.path == home, m.left.at], [true, 0])
+    m.win.set_focus(m.left)
+    keys(m, "down")
+    same("down the places with the arrows", [m.at.what, m.win.focused.name], ["bin", "Places"])
+    keys(m, "up enter")
+    same("and Enter goes to the files", [m.at.path == home, m.win.focused.name], [true, "Files"])
+    keys(m, "Ctrl+l")
+    type(m, "docs/../docs/c.txt")
+    keys(m, "enter")
+    same("a path that is typed", [m.at.path == home + "/docs", chosen(m), m.win.focused.name], [true, ["c.txt"], "Files"])
+    keys(m, "Ctrl+l")
+    type(m, "nowhere")
+    keys(m, "enter")
+    same("one that is wrong", [m.at.path == home + "/docs", m.where.bad, m.says.color], [true, "there is no such folder", "danger"])
+    keys(m, "Alt+home Ctrl+h")
+    same("hidden files", names(m), ["docs", "empty", ".secret", "a.txt", "b.png"])
+    keys(m, "Ctrl+h")
+
+    # new things and names
+    keys(m, "Ctrl+Shift+n")
+    same("a new folder is asked for", in_dialog(m), "New folder")
+    type(m, "a/b")
+    keys(m, "enter")
+    same("not with a slash", [in_dialog(m), shown(home)], ["New folder", all])
+    keys(m, "Ctrl+a")
+    type(m, "docs")
+    keys(m, "enter")
+    same("nor where something is", in_dialog(m), "New folder")
+    keys(m, "Ctrl+a")
+    type(m, "new one")
+    keys(m, "enter")
+    same("then it is made and chosen", [in_dialog(m), shown(home), chosen(m)], ["", all + " new one/", ["new one"]])
+    keys(m, "Ctrl+z")
+    same("Ctrl+Z takes it back", [shown(home), length(m.redos)], [all, 1])
+    keys(m, "Ctrl+y")
+    same("Ctrl+Y makes it again", shown(home), all + " new one/")
+    keys(m, "Ctrl+z")
+    choose(m, ["a.txt"])
+    keys(m, "F2")
+    type(m, "z")
+    keys(m, "enter")
+    same("a new name, and the ending stays", [chosen(m), read(home + "/z.txt")], [["z.txt"], "one"])
+    keys(m, "Ctrl+z")
+    same("the old name again", [shown(home), chosen(m)], [all, ["a.txt"]])
+
+    # copying and moving
+    choose(m, ["a.txt", "b.png"])
+    keys(m, "Ctrl+c")
+    keys(m, "Ctrl+v")
+    same("copies beside the originals", [shown(home), chosen(m)], [".secret=five a (2).txt=one a.txt=one b (2).png=two b.png=two docs/ docs/c.txt=three docs/deep/ docs/deep/d=four empty/", ["a (2).txt", "b (2).png"]])
+    keys(m, "Ctrl+z")
+    same("and gone again", shown(home), all)
+    m.go({what: "folder", path: home + "/docs"})
+    keys(m, "Ctrl+v Ctrl+v")
+    same("pasted again, it asks", in_dialog(m), "Replace it?")
+    m.win.top().root.middle.kids[0].kids[3].push()           # the same for all
+    push(m, "Keep both")
+    same("keep both, for all of them", names(m), ["deep", "a (2).txt", "a.txt", "b (2).png", "b.png", "c.txt"])
+    keys(m, "Ctrl+z Ctrl+z")
+    keys(m, "Alt+home")
+    choose(m, ["a.txt", "docs"])
+    keys(m, "Ctrl+x")
+    same("what is cut is paler", length(dict_keys(m.table.cut)), 2)
+    m.go({what: "folder", path: home + "/empty"})
+    keys(m, "Ctrl+v")
+    same("cut and paste moves", [shown(home), m.table.cut], [".secret=five b.png=two empty/ empty/a.txt=one empty/docs/ empty/docs/c.txt=three empty/docs/deep/ empty/docs/deep/d=four", {}])
+    keys(m, "Ctrl+v")
+    same("once", m.says.text, "There are no files to paste")
+    keys(m, "Ctrl+z")
+    same("and back", shown(home), all)
+    m.win.copy("file://" + bins.escaped(home + "/b.png") + "\r\n")
+    keys(m, "Ctrl+v")
+    same("what another program has copied", shown(home + "/empty"), "b.png=two")
+    m.win.copy("just words")
+    keys(m, "Ctrl+v")
+    same("words are no files", shown(home + "/empty"), "b.png=two")
+    keys(m, "Ctrl+z Alt+home")
+    # Escape in a question stops, and nothing is lost
+    write(home + "/empty/a.txt", "old")
+    choose(m, ["a.txt"])
+    keys(m, "Ctrl+c")
+    m.go({what: "folder", path: home + "/empty"})
+    keys(m, "Ctrl+v escape")
+    same("Escape stops", [in_dialog(m), shown(home + "/empty"), length(m.jobs)], ["", "a.txt=old", 0])
+    keys(m, "Ctrl+v")
+    push(m, "Replace")
+    same("replaced", [shown(home + "/empty"), length(m.bin.list()) > 0], ["a.txt=one", true])
+    keys(m, "Ctrl+z")
+    same("and the old one back", shown(home + "/empty"), "a.txt=old")
+    bin_and_search(m, p, home)
+    opening(m, p, home)
+    m.end()
+    sweep(p)
+}
+proc bin_and_search(m, p, home) {
+    for e in m.bin.list() { run("delete", [{do: "delete", from: e.file, note: e.note}], m.bin) }
+    file_remove(home + "/empty/a.txt")
+    alloc all := shown(home)
+    keys(m, "Alt+home")
+    choose(m, ["docs", "a.txt"])
+    keys(m, "delete")
+    same("into the bin", [shown(home), names(m), length(chosen(m))], [".secret=five b.png=two empty/", ["empty", "b.png"], 0])
+    m.go_place(1)
+    settle(m)
+    same("the bin", [m.title(), names(m), m.table.rows[0][listing.WHERE] == home, m.room.text], ["Bin", ["docs", "a.txt"], true, ""])
+    choose(m, [])
+    m.table.choose(1, 0)
+    settle(m)
+    m.put_back()
+    settle(m)
+    same("put back where it was", length(names(m)), 1)
+    keys(m, "down Shift+delete")
+    same("for good only after a question", str.starts_with(in_dialog(m), "Delete "), true)
+    keys(m, "escape")
+    same("Escape leaves it", length(names(m)), 1)
+    keys(m, "Shift+delete enter")
+    same("so does Enter, where that would be too quick", length(names(m)), 1)
+    keys(m, "Shift+delete tab enter")
+    same("and then it is gone", [m.bin.is_empty(), names(m), m.table.empty], [true, [], "The bin is empty"])
+    # out of the bin it has its own name, not the one it has in there
+    window_again(m, home)
+    m.go({what: "folder", path: home})
+    choose(m, ["b.png"])
+    keys(m, "delete")
+    window_again(m, home)
+    choose(m, ["b.png"])
+    keys(m, "delete")
+    m.go({what: "bin", path: ""})
+    settle(m)
+    keys(m, "Ctrl+a Ctrl+c")
+    m.go({what: "folder", path: home + "/empty"})
+    keys(m, "Ctrl+v")
+    push(m, "Keep both")
+    same("copies out of the bin have their own names", names(m), ["b (2).png", "b.png"])
+    keys(m, "Ctrl+z Alt+home")
+    window_again(m, home)
+
+    # what the bin does not take
+    alloc real := m.bin.home
+    m.bin.home := ""
+    choose(m, ["b.png"])
+    keys(m, "delete")
+    same("without a bin nothing is deleted unasked", [in_dialog(m), sys.there(home + "/b.png")], ["Not everything went into the bin", true])
+    push(m, "Delete for good...")
+    same("it asks once more", [in_dialog(m), sys.there(home + "/b.png")], ["Delete \"b.png\" for good?", true])
+    push(m, "Delete")
+    same("then it does", sys.there(home + "/b.png"), false)
+    m.bin.home := real
+    window_again(m, home)
+
+    # another program changes the folder
+    choose(m, ["b.png"])
+    write(home + "/x", "new")
+    now[0] += 2100
+    settle(m)
+    same("changes from outside are seen, and what is chosen stays", [names(m), chosen(m)], [["docs", "empty", "a.txt", "b.png", "x"], ["b.png"]])
+    file_remove(home + "/x")
+    now[0] += 2100
+    settle(m)
+
+    # searching
+    keys(m, "Ctrl+f")
+    type(m, "TXT")
+    now[0] += 400
+    settle(m)
+    same("found as one types", [names(m), m.win.focused.name, m.title()], [["a.txt", "c.txt"], "Search", "\"TXT\" in Home"])
+    same("and where", m.table.rows[1][listing.WHERE], home + "/docs")
+    keys(m, "down down enter")
+    same("a found file opens", m.o.started, [["/bin/words", home + "/docs/c.txt"]])
+    keys(m, "escape")
+    same("Escape goes back to the folder", [m.at.what, m.at.path == home, m.seek.text(), names(m)], ["folder", true, "", ["docs", "empty", "a.txt", "b.png"]])
+    m.inside := true
+    keys(m, "Ctrl+f")
+    type(m, "four")
+    keys(m, "enter")
+    same("found by what is in it", names(m), ["d"])
+    keys(m, "Alt+left")
+    same("back from a search", names(m), ["docs", "empty", "a.txt", "b.png"])
+    m.inside := false
+    same("nothing has changed by all that", shown(home), all)
+}
+proc window_again(m, home) {
+    write(home + "/a.txt", "one")
+    write(home + "/b.png", "two")
+    write(home + "/docs/c.txt", "three")
+    write(home + "/docs/deep/d", "four")
+    m.again()
+    settle(m)
+}
+proc opening(m, p, home) {
+    m.o.started := []
+    m.o.opener.o.start := proc(argv, dir) {
+        append(m.o.started, argv)
+        return none
+    }
+    choose(m, ["a.txt"])
+    keys(m, "enter")
+    choose(m, ["b.png", "a.txt"])
+    keys(m, "enter")
+    same("files open with their programs", m.o.started, [["/bin/words", home + "/a.txt"], ["/bin/words", home + "/a.txt"], ["/bin/paint", home + "/b.png"]])
+    same("programs that open a picture", [it.text for it in with_picture(m)], ["Paint", "", "Another program..."])
+    alloc menu := with_picture(m)
+    menu[2].fn()
+    settle(m)
+    keys(m, "down")
+    find(m.win.top().root, "checkbox", "Always use it for this kind of file (Picture (PNG))").push()
+    push(m, "Open")
+    same("another program, from now on", [m.o.started[3], [a.name for a in m.opener.programs("image/png")]], [["/bin/words", home + "/b.png"], ["Words", "Paint"]])
+    write(home + "/odd.zip", "PK")
+    m.again()
+    if opener.by_system("x") == none {
+        choose(m, ["odd.zip"])
+        keys(m, "enter")
+        same("what nothing opens is asked about", in_dialog(m), "Open \"odd.zip\" with")
+        keys(m, "escape")
+    }
+    file_remove(home + "/odd.zip")
+    # properties
+    choose(m, ["docs"])
+    keys(m, "Alt+enter")
+    same("properties of a folder", [in_dialog(m), find(m.win.top().root, "text", "9 B, 2 files, 2 folders") != none], ["Properties", true])
+    keys(m, "escape")
+    if sys.windows[0] == false {
+        write(home + "/go", "#!/bin/sh\n")
+        m.again()
+        choose(m, ["go"])
+        keys(m, "Alt+enter")
+        find(m.win.top().root, "checkbox", "It is a program and may be run").push()
+        keys(m, "escape")
+        same("a file made a program", [sys.mode_text(sys.look(home + "/go").mode), m.table.items()[0].kind], ["rwxr-xr-x", "Program"])
+        keys(m, "enter")
+        same("which is not run without a question", in_dialog(m), "Run \"go\"?")
+        push(m, "Run")
+        same("but after it", m.o.started[length(m.o.started) - 1], [home + "/go"])
+        file_remove(home + "/go")
+    }
+    m.again()
+}
+proc with_picture(m) {
+    choose(m, ["b.png"])
+    return m.open_with_menu()
+}
+
+proc pictures() {
+    alloc p := fresh("pictures")
+    alloc home := p + "/home"
+    for n in ["Documents/a", "Pictures/b", "Letter to Ada.txt", "holiday.jpg", "film.mp4", "table.csv", "run me", "Übersicht.pdf", "main.omg"] { write(home + "/" + n, str.repeat("x", 100 * length(n))) }
+    if sys.windows[0] == false { chmod(home + "/run me", 493) }
+    for look in [[1, "light"], [1, "dark"], [2, "light"]] {
+        ui.apply(look[0], look[1])
+        alloc m := managed(p, 760, 400)
+        m.table.clock := proc() { return 1766630000000 }
+        for i, r in m.table.rows { r[listing.TIME] := 1766630000000 - i * i * 3700000 }
+        m.table.pick_paths([home + "/film.mp4"])
+        m.table.choose(m.table.order[5], core.CTRL)
+        m.room.set_text("12 GB free")
+        m.where.set_text("/home/ada")
+        tick(m)
+        emit "picture " + picture_of(m.win, f"{look[1]}-{look[0]}")
+    }
+    ui.apply(1, "light")
+    sweep(p)
+}
+proc picture_of(win, name) {
+    alloc bytes := bytes_repeat(0, win.w * win.h * 4)
+    alloc before := canvas.target(win.pic)
+    canvas.to_bgrx(0, 0, win.w, win.h, bytes, 0, win.w * 4)
+    canvas.save_png(f"{folder}/{name}.png")
+    canvas.target(before)
+    return f"{name} {hex(crypto.crc32(bytes))}"
+}
+
 # --- at random ----------------------------------------------------------------------
 
 # Files and folders at random, jobs at random, stopped at random. After
@@ -606,6 +1000,158 @@ proc differs(got, want) {
     for k, v in got { if has_key(want, k) == false { return f"{k} is there: {v}" } }
     return ""
 }
+
+# --- a user who does things at random -------------------------------------------------
+
+# The real program, except that it does not leave the folder it is given:
+# this user deletes what comes along.
+class Fenced extends manager.Manager {
+    alloc fence := ""
+    alloc broken := ""
+    alloc gone := none                 # texts that were deleted for good
+    proc within(p) { return self.fence == "" or sys.inside(p, self.fence) and p != self.fence or sys.inside(p, self.bin.home) }
+    proc go(place) {
+        if place.what != "bin" and self.within(place.path) == false { return none }
+        return super.go(place)
+    }
+    proc add_job(kind, ops, title, then) {
+        for op in ops {
+            for key in ["from", "to"] {
+                if has_key(op, key) and self.within(op[key]) == false {
+                    self.broken := f"{kind} {op[key]}"
+                    return none
+                }
+            }
+            if op.do == "delete" { for x in texts_in(op.from) { self.gone[x] := true } }
+        }
+        return super.add_job(kind, ops, title, then)
+    }
+}
+proc texts_in(p) {
+    alloc look := sys.look(p)
+    if look.kind == "file" { return [str.split(read(p), " ")[1]] }
+    alloc out := []
+    if look.kind == "dir" { for k, v in tree(p, false) { if v[0:4] == "text" { append(out, str.split(v, " ")[1]) } } }
+    return out
+}
+
+proc test_user(start, steps) {
+    alloc seed := start
+    proc random(n) {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        return (seed >> 8) % n
+    }
+    proc any(xs) { return xs[random(length(xs))] }
+    alloc p := fresh(f"user")
+    alloc home := p + "/top/home"
+    alloc number := 0
+    alloc had := {}
+    proc put_file(q) {
+        number += 1
+        write(q, f"text {number} ")
+        had[f"{number}"] := true
+        return none
+    }
+    for q in ["a", "b.txt", "c.png", "d/a", "d/b.txt", "d/e/f.omg", "d/e/g", "h/a", "h/c.png", ".i", "j.sh"] { put_file(home + "/" + q) }
+    write(p + "/top/home/run", "#!/bin/sh text 0 ")
+    if sys.windows[0] == false { chmod(home + "/run", 493) }
+    write(p + "/apps/words.desktop", "[Desktop Entry]\nType=Application\nName=Words\nExec=/bin/words %f\nMimeType=text/plain;\n")
+    alloc win := ui.Window("Files", 700, 380)
+    win.clock := proc() { return now[0] }
+    alloc m := Fenced(win, {
+        bin: bins.Bin(p + "/Trash"), home: home,
+        opener: opener.Opener({dirs: [p + "/apps"], list: p + "/mimeapps.list", language: "", start: proc(argv, dir) { return none }}),
+        places: proc() { return [["Home", home, "home"], ["Bin", "bin:", "trash"], ["Top", p + "/top", "folder"]] }
+    })
+    m.bin.disks := []
+    m.gone := {}
+    m.fence := p
+    m.start(home, home)
+    m.fence := p + "/top"
+    alloc KEYS := [
+        "down", "down", "up", "enter", "enter", "tab", "Shift+tab", "escape", "backspace", "home", "end", "delete", "delete", "Shift+delete", "F2", "F5", "space", "Shift+down",
+        "Shift+down", "Ctrl+space", "Ctrl+c", "Ctrl+c", "Ctrl+x", "Ctrl+x", "Ctrl+v", "Ctrl+v", "Ctrl+v", "Ctrl+v", "Ctrl+z", "Ctrl+z", "Ctrl+z", "Ctrl+y", "Ctrl+a", "Ctrl+f", "Ctrl+l",
+        "Ctrl+h", "Ctrl+Shift+n", "Alt+left", "Alt+right", "Alt+up", "Alt+home", "Alt+enter", "Shift+F10", "F10", "left", "right"
+    ]
+    alloc wrong := ""
+    alloc at := 0
+    loop at < steps and wrong == "" {
+        at += 1
+        alloc what := random(12)
+        alloc did := ""
+        if what < 5 {
+            did := any(KEYS)
+            alloc k := did
+            alloc held := 0
+            loop length(k) > 1 and str_find(k, "+") > 0 {
+                alloc i := str_find(k, "+")
+                held += {Shift: core.SHIFT, Ctrl: core.CTRL, Alt: core.ALT}[k[0:i]]
+                k := k[i + 1:]
+            }
+            win.handle(["key", core.lower(k), held])
+        } elif what < 9 {
+            alloc x := random(win.w)
+            alloc y := random(win.h)
+            alloc button := any([1, 1, 1, 1, 3])
+            did := f"click {button} at {x} {y}"
+            win.handle(["down", x, y, button, any([0, 0, core.CTRL, core.SHIFT])])
+            if random(6) == 0 { win.handle(["move", random(win.w), random(win.h)]) }
+            win.handle(["up", x, y, button])
+            if random(3) == 0 {
+                win.handle(["down", x, y, button])
+                win.handle(["up", x, y, button])
+                did += " twice"
+            }
+        } elif what == 9 {
+            did := any(["a", "b", "new", "a.txt", "e x", "/", "*", "ü"])
+            type(m, did)
+        } elif what == 10 {
+            did := "wheel or move"
+            if random(2) == 0 { win.handle(["wheel", random(win.w), random(win.h), random(2) == 0 ? 1 : -1]) } else { win.handle(["move", random(win.w), random(win.h)]) }
+        } elif random(4) == 0 {
+            did := "a new size"
+            win.handle(["resize", 200 + random(700), 150 + random(400)])
+        } elif random(3) == 0 {
+            did := "another program"
+            alloc q := home + "/" + any(["k", "d/k", "h/k.txt"])
+            if sys.there(q) == false and is_dir(sys.parent(q)) { put_file(q) }
+        }
+        now[0] += any([10, 100, 100, 500, 2500])
+        win.tick()
+        if random(4) != 0 { settle(m) }
+        if m.broken != "" { wrong := "left its folder: " + m.broken }
+        if at % 10 != 0 { continue }
+        # not while something is on its way
+        loop m.timer != 0 and m.asked == false { tick(m) }
+        if m.asked == false {
+            alloc have := {}
+            for x in texts_in(p + "/top") { have[x] := true }
+            for x in texts_in(p + "/Trash/files") { have[x] := true }
+            for k, v in had { if has_key(have, k) == false and has_key(m.gone, k) == false { wrong := f"text {k} is lost" } }
+            for k, v in m.gone { if has_key(have, k) == false { dict_delete(had, k) } }
+            m.gone := {}
+        }
+        win.tick()
+        alloc seen := win.pic.px
+        win.pic.px := list_repeat(0, win.w * win.h)
+        win.damage_all()
+        win.draw_all()
+        if win.pic.px != seen and wrong == "" {
+            wrong := "the picture"
+            picture_of(win, "right")
+            win.pic.px := seen
+            picture_of(win, "seen")
+        }
+        if wrong != "" { wrong := f"{wrong} at step {at} of seed {start}, after {did} in {m.title()}" }
+        if length(had) < 6 { put_file(sys.free_path(p + "/top", "more")) }
+        if is_dir(home) == false { make_dir(home) }
+    }
+    same(f"a user who does {steps} things at random", wrong, "")
+    m.end()
+    sweep(p)
+}
+
+# --- jobs at random -------------------------------------------------------------------
 
 alloc NAMES := ["a", "b.x", "c", "d.x"]
 
@@ -807,17 +1353,22 @@ if other != "" {
         other := ""
     } except e { file_remove(folder + "/probe") }
 }
+clock.use("UTC")
 alloc n_args := length(args)
-if n_args > 4 and args[n_args - 3] == "--random" {
-    test_random(int(args[n_args - 2]), int(args[n_args - 1]))
+if n_args > 4 and args[n_args - 3] in ["--random", "--user"] {
+    alloc hunt := args[n_args - 3] == "--user" ? test_user : test_random
+    hunt(int(args[n_args - 2]), int(args[n_args - 1]))
     t.finish()
     exit(0)
 }
+pictures()
 test_paths()
 test_bin()
 test_jobs()
 test_kinds()
 test_opener()
 test_search()
+test_window()
 test_random(3, args[n_args - 1] == "--quick" ? 100 : 700)
+test_user(5, args[n_args - 1] == "--quick" ? 300 : 2000)
 t.finish()
