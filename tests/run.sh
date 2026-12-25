@@ -37,6 +37,7 @@ BESIDE=(
     sound
     shell
     unix
+    ssh
     tools
     http
     db

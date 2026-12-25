@@ -125,6 +125,22 @@ read by the built one and back).
   the suite has time for, see
   [`tests/shell/README.md`](../../tests/shell/README.md).
 
+## SSH: `tools/ssh/`
+
+- `lib/link.omg` is the protocol without sockets, for both sides, so tests can
+  sit in between; `lib/channels.omg` the streams in one connection;
+  `lib/session.omg` joins them to sockets, pipes and terminals in one
+  `tcp_poll`. Nothing in there may wait for one thing only.
+- `sshd.omg` listens and forks; `lib/server.omg` is one connection and runs as
+  root. Whatever it starts for somebody goes through its `start()`, which
+  gives up root's rights.
+- Names and texts of the other side are bytes that may hold anything:
+  `wire.harmless()` before they go to a terminal or a log.
+- The reference is OpenSSH, also for options, exit codes and files. What is
+  not done is refused with a message and not passed over in silence.
+- Checking a change: `tests/run.sh ssh os-ssh`. With `openssh-server`
+  installed the first one also runs both ways against it.
+
 ## Web browser: `tools/browser/`
 
 About 50,000 lines: HTTP/1.1 and HTTPS with TLS 1.3 and 1.2 written in
