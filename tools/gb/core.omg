@@ -188,6 +188,7 @@ alloc tmr_at := NEVER
 alloc ser_at := NEVER
 alloc dma_at := NEVER
 alloc wake_at := NEVER
+alloc wy_at := NEVER        # WY is compared with the line again
 alloc end_at := 0           # where cpu_run stops
 alloc frame_t := 0          # where the frame began
 
@@ -270,6 +271,7 @@ alloc obj_n := 0            # the sprites of the line, in oam_x_buf, oam_idx_buf
 alloc scan_i := 0           # the next one to look at in mode 2
 alloc win_line := -1
 alloc wx_new := false        # WX was written a dot ago
+alloc wy_new := false       # WY has just been compared
 alloc wy_triggered := false
 alloc stat_irq_line := false
 alloc frame_vblank_hit := false
@@ -705,11 +707,13 @@ proc plan_events() {
     if ser_at < t { t := ser_at }
     if dma_at < t { t := dma_at }
     if wake_at < t { t := wake_at }
+    if wy_at < t { t := wy_at }
     ev_next := t
 }
 
 proc run_events() {
     loop now >= ev_next {
+        if wy_at <= now and wy_at <= ppu_at { wy_event() }
         if ppu_at <= now { ppu_event() }
         if tmr_at <= now { timer_event() }
         if ser_at <= now { serial_event() }
@@ -725,16 +729,6 @@ proc run_events() {
 # `attn` is not 0 when the CPU has something to do before its next instruction:
 # an interrupt that is enabled and requested (bits 0 to 4), an EI that takes
 # effect (bit 8), a block of HDMA (bit 9).
-# An interrupt from outside of the machine, a button or the other end of the
-# cable, while it stands still: a CPU that sleeps looks for it at once.
-proc raise_irq_outside(bits) {
-    raise_irq(bits)
-    if halted and (attn & 0x1F) != 0 {
-        wake_at := now
-        plan_events()
-    }
-}
-
 proc set_attn() {
     alloc a := reg_ie & reg_if & 0x1F
     if ime_delay != 0 { a |= 0x100 }
@@ -745,6 +739,16 @@ proc set_attn() {
 proc raise_irq(bits) {
     reg_if |= bits
     set_attn()
+}
+
+# An interrupt from outside of the machine, a button or the other end of the
+# cable, while it stands still: a CPU that sleeps looks for it at once.
+proc raise_irq_outside(bits) {
+    raise_irq(bits)
+    if halted and (attn & 0x1F) != 0 {
+        wake_at := now
+        plan_events()
+    }
 }
 
 # === Timer ===================================================================
@@ -1411,6 +1415,39 @@ proc wy_check() {
     }
 }
 
+# The PPU compares WY with the line every 4 dots, but only the first comparison of
+# a line and those after a change of WY or LCDC can find anything new.
+proc plan_wy() {
+    if wy_triggered or (reg_lcdc & 0x80) == 0 { return none }
+    alloc r := now - line_t
+    if not is_gbc { r := ((r + 2) | 3) - 1 }
+    else if ds == 0 { r := (r | 3) + 1 }
+    else { r := ((r + 3) | 3) - 2 }
+    wy_at := line_t + r
+    plan_events()
+}
+
+proc wy_first() {
+    alloc r := 6
+    if is_gbc {
+        r := 4 + ds
+        if cur_line == 0 { r += 4 }
+    }
+    return line_t + r
+}
+
+proc wy_event() {
+    alloc t := wy_at
+    wy_at := NEVER
+    if m3_state != 0 { ppu_catch_up(t) }
+    wy_check()
+    if t < wy_first() and reg_wy == cur_line and not wy_triggered { wy_at := wy_first() }
+    if m3_state != 0 {
+        wy_new := m3_state == 2 and is_gbc and ds == 0
+        ppu_changed()
+    }
+}
+
 proc lcd_on() {
     line_t := now - 8
     m3_off := 2
@@ -1429,6 +1466,8 @@ proc lcd_on() {
     pal_lock := false
     stat_update()
     wy_check()
+    wy_at := NEVER
+    wy_new := false
     ppu_st := PPU_ON_A
     ppu_at := now + 77
     plan_events()
@@ -1451,6 +1490,7 @@ proc lcd_off() {
     vram_wlock := false
     pal_lock := false
     ppu_at := NEVER
+    wy_at := NEVER
     plan_events()
 }
 
@@ -1466,7 +1506,7 @@ proc ppu_event() {
             wy_triggered := false
         }
         if cur_line < 144 {
-            wy_check()
+            if reg_wy == cur_line and not wy_triggered { wy_at := wy_first() }
             ppu_st := PPU_LY
             ppu_at := line_t + 4
         } else {
@@ -1496,7 +1536,6 @@ proc ppu_event() {
         oam_rlock := true
         oam_wlock := true
         ly_cmp := cur_line
-        wy_check()
         stat_update()
         irq_mode := -1
         stat_update()
@@ -1555,7 +1594,7 @@ proc ppu_event() {
         ppu_at := line_t + 5
         if cur_line == 153 {
             ppu_st := PPU_153_A
-            ppu_at := line_t + 7
+            ppu_at := line_t + 7 - 2 * ds
         }
     } else if st == PPU_V_LYC {
         ly_cmp := cur_line
@@ -1587,7 +1626,7 @@ proc ppu_event() {
         ppu_at := line_t + 9
     } else if st == PPU_153_B {
         reg_ly := 0
-        if ds == 0 { ly_cmp := -1 }
+        ly_cmp := -1
         stat_update()
         ppu_st := PPU_153_C
         ppu_at := line_t + 13
@@ -1778,6 +1817,7 @@ alloc win_on := false       # the fetcher reads the window
 alloc win_new := false      # and none of its dots is out yet
 alloc win_tx := 0
 alloc win_carry := false    # WX was 166: the window goes on in the next line
+alloc bg_kept := bytes_repeat(0, 9)     # the queue and the fetcher when it began
 
 proc dots_begin() {
     m3_state := 2
@@ -1995,6 +2035,34 @@ proc obj_overlay(lo, hi) {
     }
 }
 
+# On a GBC a window that is switched off before its first tile has been read has
+# never been there: the background goes on where it was.
+proc bg_keep() {
+    bg_kept[0] := bgq_lo
+    bg_kept[1] := bgq_hi
+    bg_kept[2] := bgq_attr
+    bg_kept[3] := bgq_n
+    bg_kept[4] := fetch_st
+    bg_kept[5] := fetch_tile
+    bg_kept[6] := fetch_attr
+    bg_kept[7] := fetch_lo
+    bg_kept[8] := fetch_hi
+}
+
+proc bg_goes_on() {
+    bgq_lo := int(bg_kept[0])
+    bgq_hi := int(bg_kept[1])
+    bgq_attr := int(bg_kept[2])
+    bgq_n := int(bg_kept[3])
+    fetch_st := int(bg_kept[4])
+    fetch_tile := int(bg_kept[5])
+    fetch_attr := int(bg_kept[6])
+    fetch_lo := int(bg_kept[7])
+    fetch_hi := int(bg_kept[8])
+    win_on := false
+    win_new := false
+}
+
 proc window_begins() {
     alloc wx := reg_wx
     if wx == 0 {
@@ -2020,8 +2088,12 @@ proc dot_step() {
         return true
     }
     if obj_step == 0 {
-        if not win_on and wy_triggered and (reg_lcdc & 0x20) != 0 {
+        if win_new and is_gbc and bgq_n == 0 and (reg_lcdc & 0x20) == 0 { bg_goes_on() }
+        if wy_new {
+            wy_new := false
+        } else if not win_on and wy_triggered and (reg_lcdc & 0x20) != 0 {
             if window_begins() {
+                if is_gbc { bg_keep() }
                 win_line += 1
                 win_tx := 0
                 bgq_n := 0
@@ -2867,6 +2939,11 @@ proc io_write(addr, val) {
             if m3_state != 0 {
                 if is_gbc {
                     ppu_catch_up(now - ds)
+                    if ds != 0 {
+                        # The window is switched off a dot sooner than on.
+                        reg_lcdc := (val & 0xDF) | (val & reg_lcdc & 0x20)
+                        ppu_catch_up(now)
+                    }
                 } else {
                     ppu_catch_up(now - 2)
                     if m3_state == 2 {
@@ -2876,8 +2953,8 @@ proc io_write(addr, val) {
                 }
             }
             reg_lcdc := val
-            wy_check()
             if m3_state != 0 { ppu_changed() }
+            plan_wy()
         }
         return none
     }
@@ -2932,10 +3009,8 @@ proc io_write(addr, val) {
         return none
     }
     if addr == 0xFF4A {
-        if m3_state != 0 { ppu_catch_up(now) }
         reg_wy := val
-        wy_check()
-        if m3_state != 0 { ppu_changed() }
+        plan_wy()
         return none
     }
     if addr == 0xFF4B {
