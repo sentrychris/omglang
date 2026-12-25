@@ -1300,7 +1300,8 @@ omglang/
 │   │   ├── backend.omg      what the back ends share (scope analysis)
 │   │   ├── native-x64.omg   x86-64 back end: machine code, ELF and PE files (`omg --build`)
 │   │   ├── dwarf.omg        debug information for those (`omg --build --debug`)
-│   │   ├── sources.omg      finds out which lists hold bytes
+│   │   ├── kinds.omg        works out what each variable and list can hold
+│   │   ├── sources.omg      guesses which lists hold bytes
 │   │   ├── native-c.omg     optimizing, type-specializing C back end (`omg --build --target c`, `omg --emit-c`)
 │   │   └── native-js.omg    JS back end (`omg --emit-js`, the browser builds)
 │   ├── runtime/         what a built program carries with it

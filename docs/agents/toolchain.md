@@ -325,6 +325,50 @@ a local, a captured cell or a global: `analyze_all_functions`,
 `resolve_function`), `strip_mod_prefix`, and the `buf_*` output
 builder.
 
+### What is certain: `src/backends/kinds.omg`
+
+Machine code and C both ask it. `start(...)` goes over the whole program
+once and writes down where values go: every variable, parameter, result and
+the items of every list and dictionary is a node, and a rule says that one
+can hold what another holds, or what an operation makes of it. `follow()`
+applies the rules until nothing new comes of them. What it says then holds in
+every run, so the back ends leave out the tests that it answers.
+
+- `held(who, name)` is the set of kinds a variable can hold (`INT | NONE`),
+  `items_held` the one of its items, `left_by(i)` what instruction `i` leaves,
+  `worked_on(i)` what it works on, `given_by(name)` what a proc gives.
+  `ALL` means that nothing is known.
+- `unset`, `is_set` and `always_set` say whether a variable has a value for
+  certain where it is read. That is a question of ways through the code and
+  not of kinds, so a kind alone never lets a back end leave out the test for a
+  variable that is not set.
+- `constant(name)` is the value of a global variable that is set once, to a
+  number, a text or `true`; `direct(who, i)` the variable behind `module.name`.
+- `fixed_lists()` has the global lists and byte lists that are made once and
+  never grow or shrink. The back ends give their items a fixed place, so that
+  an index is a multiplication and nothing has to be loaded first.
+- `shorter(...)` gives the program once more, with constants in place of
+  variables and two instructions that only back ends know. `SWITCH` stands
+  for a row of tests that compare one Int variable with four numbers or more
+  (`find_switches` does not look for a shape: it follows the program once for
+  each number). `JOIN` and `SPLIT` stand for 2, 4 or 8 items of a byte list
+  that are put together into a number or made of one. Every instruction stays
+  where it was, and what nothing leads to any more becomes `NOP`.
+
+**Whoever adds a way for a value to get somewhere has to say so here.** A new
+opcode without a case in `body()` makes it give up on the program (`lost`):
+slow, but right. A new builtin counts as one that keeps what it is given and
+gives anything back; `BUILTINS` and `READERS` say it more exactly. One that
+*calls* a proc it is given needs a case next to `ffi_callback`. Everything
+that is hidden from this analysis makes wrong code, which is what
+`tests/kinds.sh` looks for: `tests/kinds/watch.omg` puts a test of what is said
+behind every instruction, and the VM runs that. The fuzzer writes programs
+for it with `--sure 1`.
+
+One thing it takes for granted: a proc of a module is called through a text
+only if that text is somewhere in the program as a whole. See
+[known-issues.md](known-issues.md).
+
 ### x86-64: `src/backends/native-x64.omg`
 
 One self-contained module. Entry point
@@ -411,6 +455,9 @@ One self-contained module. Entry point
   them on the machine stack. The runtime rarely touches R8 to R11, so a
   missing `mg_park` goes unnoticed for long: to look for one, let
   `x_call` overwrite these registers before every call.
+- **What is certain** about a variable's kind is in `mg_sure` (a number
+  whose tag is written once, at the start of the proc) and `mg_tags`; both
+  come from `kinds.omg`, and both versions of a proc may rely on them.
 - **Tests that cannot fail are left out.** `mg_ranges` and the third part
   of a `VK_REG` say between which numbers an Int lies, because it is a
   byte, or was masked, shifted or computed from such. No overflow test
@@ -480,13 +527,10 @@ source_path)` writes one self-contained C file with `omg_rt.h` pasted
 at the top. It is an optimizing, whole-program type-specializing back
 end:
 
-- **Whole-program type analysis (`analyze_program`)**: runs a
-  fixed-point dataflow pass (`infer_body_pass`) over top-level code and
-  all procs using the type lattice `TY_UNSET`, `TY_INT`, `TY_BOOL`,
-  `TY_FLOAT`, `TY_BYTES`, `TY_EMPTY_LIST`, `TY_INT_LIST`,
-  `TY_FLOAT_LIST`, `TY_LIST`, `TY_ANY`, plus definite-initialization
-  analysis (`compute_local_always_init`) and indirect call-site scanning
-  (`scan_call_values_body`).
+- **Types** come from `kinds.omg` alone: `ty_of` makes one of `TY_INT`,
+  `TY_BOOL`, `TY_FLOAT`, `TY_BYTES`, `TY_INT_LIST`, `TY_FLOAT_LIST`,
+  `TY_LIST` and `TY_ANY` of a set of kinds, `analyze_program` asks for every
+  variable, parameter and result.
 - **Direct-arity specialized functions (`omg_dN`)**: top-level procs
   without closure captures emit a specialized direct-arity C function
   `omg_dN` whose proven scalar parameters, return value, locals, and

@@ -48,12 +48,16 @@ lands in all four in one change, with a test that runs on all four.
 7. `src/types.omg`: what it takes and gives, in `BUILTINS`, for
    `omg --check`, and a right call of it in `tests/types/tables.omg`. A
    builtin that is not in the table may take and give anything.
-8. The editor: an entry in `vscode/server/src/builtins.ts` and the name
+8. `src/backends/kinds.omg`: `BUILTINS` if it always gives the same kind,
+   `READERS` if it keeps nothing of what it is given. Without either it is
+   taken to do anything, which is right but slower. One that calls a proc
+   it is given must be said there, as `ffi_callback` is.
+9. The editor: an entry in `vscode/server/src/builtins.ts` and the name
    in the builtin list of `vscode/syntaxes/omg.tmLanguage.json`. CI's
    *VS Code extension* job fails until both match `cc_builtins`.
-9. Docs: the README's builtin table, and the builtin tables in
+10. Docs: the README's builtin table, and the builtin tables in
    [language.md](language.md).
-10. A test: a line in a `tests/conformance/*.omg` program and its
+11. A test: a line in a `tests/conformance/*.omg` program and its
    `.expected` (or a new pair). Builtins that touch processes, files or
    sockets also get a check in `tests/builtins.sh`.
 
@@ -71,6 +75,8 @@ lands in all four in one change, with a test that runs on all four.
 6. `native-c.omg`: `emit_c_for_instr` and `stack_need`.
    `backend.omg`: `STACK_EFFECTS`. `native-js.omg`: `push_value` if it
    leaves a value and does nothing else, else `write_instruction`.
+   `kinds.omg`: `PLAIN` or a case in `body()`. Without one nothing is known
+   of a program that has it, and all of it gets slower.
 7. If the file format changes, bump `BC_VERSION` in all three tables.
 8. Prefer lowering a new construct to existing opcodes; it touches one
    file instead of nine.
