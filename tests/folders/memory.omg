@@ -1,0 +1,200 @@
+;;;omg
+
+# tests/folders/memory.omg: the other side of a folder (tools/folders/lib/tree.omg) that is
+# only in memory. It answers after `delay` ms, and can be told to do badly:
+#
+#     m.bad := {write: [3, fuse.ENOSPC]}      # the third `write` from now on, and all after it
+
+import "../../tools/lib/fuse.omg" as fuse
+import "std/str" as str
+
+alloc open_files := [0]
+proc open_now() { return open_files[0] }
+
+class Memory {
+    proc init(delay) {
+        self.delay := delay
+        self.top := _new("dir", 0o755)
+        self.late := []                 # [when, proc], in this order
+        self.bad := {}
+        self.asked := {}                # how often what was asked for
+    }
+
+    # --- answers that take their time ---
+
+    proc _say(then, fault, v) {
+        if self.delay == 0 { return then(fault, v) }
+        append(self.late, [clock_ms() + self.delay, proc() { return then(fault, v) }])
+        return none
+    }
+    proc wants() {
+        if length(self.late) == 0 { return [[], [], -1] }
+        alloc left := self.late[0][0] - clock_ms()
+        return [[], [], left < 0 ? 0 : left]
+    }
+    proc turn(r, w) {
+        loop length(self.late) > 0 and self.late[0][0] <= clock_ms() { list_pop(self.late, 0)[1]() }
+        return none
+    }
+    # Counts the question, and says whether it goes wrong.
+    proc _fault(what) {
+        self.asked[what] := (has_key(self.asked, what) ? self.asked[what] : 0) + 1
+        if not has_key(self.bad, what) { return 0 }
+        self.bad[what][0] -= 1
+        return self.bad[what][0] <= 0 ? self.bad[what][1] : 0
+    }
+
+    # --- the files ---
+
+    proc _find(path) {
+        alloc n := self.top
+        for p in str.split(path, "/") {
+            if p == "" { continue }
+            if n.kind != "dir" or not has_key(n.kids, p) { return none }
+            n := n.kids[p]
+        }
+        return n
+    }
+    proc _split(path) {
+        alloc at := length(path) - 1
+        loop at >= 0 and path[at] != "/" { at -= 1 }
+        return [self._find(at < 0 ? "" : path[:at]), path[at + 1:]]
+    }
+    proc _add(path, n) {
+        alloc [d, name] := self._split(path)
+        if d == none { return fuse.ENOENT }
+        if has_key(d.kids, name) { return fuse.EEXIST }
+        d.kids[name] := n
+        d.mtime := _now()
+        return 0
+    }
+
+    proc list(path, then) {
+        alloc fault := self._fault("list")
+        alloc d := self._find(path)
+        if fault == 0 and d == none { fault := fuse.ENOENT }
+        if fault == 0 and d.kind != "dir" { fault := fuse.ENOTDIR }
+        return self._say(then, fault, fault != 0 ? none : [{**about(n), name: name} for name, n in d.kids])
+    }
+    proc about(path, then) {
+        alloc fault := self._fault("about")
+        alloc n := self._find(path)
+        if fault == 0 and n == none { fault := fuse.ENOENT }
+        return self._say(then, fault, fault != 0 ? none : about(n))
+    }
+    proc open(path, how, then) {
+        alloc fault := self._fault("open")
+        if fault != 0 { return self._say(then, fault, none) }
+        alloc n := self._find(path)
+        if n == none {
+            if not how.create { return self._say(then, fuse.ENOENT, none) }
+            n := _new("file", how.mode)
+            fault := self._add(path, n)
+            if fault != 0 { return self._say(then, fault, none) }
+        } elif how.create and how.new { return self._say(then, fuse.EEXIST, none) }
+        if n.kind == "dir" { return self._say(then, fuse.EISDIR, none) }
+        if how.empty { _resize(n, 0) }
+        open_files[0] += 1
+        return self._say(then, 0, [n, about(n)])
+    }
+    proc read(n, at, count, then) {
+        alloc fault := self._fault("read")
+        return self._say(then, fault, fault != 0 ? none : at >= n.size ? bytes_repeat(0, 0) : n.b[at:at + count < n.size ? at + count : n.size])
+    }
+    proc write(n, at, b, then) {
+        alloc fault := self._fault("write")
+        if fault != 0 { return self._say(then, fault, none) }
+        if at + length(b) > n.size { _resize(n, at + length(b)) }
+        bytes_copy(b, 0, n.b, at, length(b))
+        n.mtime := _now()
+        return self._say(then, 0, none)
+    }
+    proc sync(n, then) { return self._say(then, self._fault("sync"), none) }
+    proc close(n, then) {
+        open_files[0] -= 1
+        return self._say(then, self._fault("close"), none)
+    }
+    proc set(path, h, want, then) {
+        alloc fault := self._fault("set")
+        alloc n := h ?? self._find(path)
+        if fault == 0 and n == none { fault := fuse.ENOENT }
+        if fault == 0 and has_key(want, "size") and n.kind != "file" { fault := fuse.EISDIR }
+        if fault != 0 { return self._say(then, fault, none) }
+        if has_key(want, "size") {
+            _resize(n, want.size)
+            n.mtime := _now()
+        }
+        for k in ["mode", "atime", "mtime"] { if has_key(want, k) { n[k] := want[k] } }
+        n.ctime := _now()
+        return self._say(then, 0, about(n))
+    }
+    proc make_dir(path, mode, then) { return self._make("make_dir", path, _new("dir", mode), then) }
+    proc make_link(path, target, then) {
+        alloc n := _new("link", 0o777)
+        n.target := target
+        n.size := length(string_bytes(target))
+        return self._make("make_link", path, n, then)
+    }
+    proc _make(what, path, n, then) {
+        alloc fault := self._fault(what)
+        if fault == 0 { fault := self._add(path, n) }
+        return self._say(then, fault, fault != 0 ? none : about(n))
+    }
+    proc link_of(path, then) {
+        alloc n := self._find(path)
+        return n == none ? self._say(then, fuse.ENOENT, none) : n.kind != "link" ? self._say(then, fuse.EINVAL, none) : self._say(then, 0, n.target)
+    }
+    proc remove(path, then) { return self._away(path, "remove", then) }
+    proc remove_dir(path, then) { return self._away(path, "remove_dir", then) }
+    proc _away(path, what, then) {
+        alloc fault := self._fault(what)
+        alloc [d, name] := self._split(path)
+        if fault == 0 and (d == none or not has_key(d.kids, name)) { fault := fuse.ENOENT }
+        if fault != 0 { return self._say(then, fault, none) }
+        alloc n := d.kids[name]
+        if what == "remove" and n.kind == "dir" { return self._say(then, fuse.EISDIR, none) }
+        if what == "remove_dir" and n.kind != "dir" { return self._say(then, fuse.ENOTDIR, none) }
+        if n.kind == "dir" and length(n.kids) > 0 { return self._say(then, fuse.ENOTEMPTY, none) }
+        dict_delete(d.kids, name)
+        d.mtime := _now()
+        return self._say(then, 0, none)
+    }
+    proc rename(from, to, keep, then) {
+        alloc fault := self._fault("rename")
+        alloc [d, name] := self._split(from)
+        alloc [e, other] := self._split(to)
+        if fault == 0 and (d == none or e == none or not has_key(d.kids, name)) { fault := fuse.ENOENT }
+        if fault != 0 { return self._say(then, fault, none) }
+        alloc n := d.kids[name]
+        if has_key(e.kids, other) {
+            alloc old := e.kids[other]
+            if keep { return self._say(then, fuse.EEXIST, none) }
+            if old.kind == "dir" and n.kind != "dir" { return self._say(then, fuse.EISDIR, none) }
+            if old.kind != "dir" and n.kind == "dir" { return self._say(then, fuse.ENOTDIR, none) }
+            if old.kind == "dir" and length(old.kids) > 0 { return self._say(then, fuse.ENOTEMPTY, none) }
+        }
+        dict_delete(d.kids, name)
+        e.kids[other] := n
+        d.mtime := _now()
+        e.mtime := _now()
+        return self._say(then, 0, none)
+    }
+    proc space(then) { return self._say(then, 0, {total: 1 << 30, used: 1 << 28, free: 3 << 28, files: 1000, files_free: 900}) }
+}
+
+proc _now() { return time_ms() * 1_000_000 }
+proc _new(kind, mode) {
+    alloc t := _now()
+    return {kind: kind, mode: mode, kids: {}, b: bytes_repeat(0, 0), size: 0, target: "", atime: t, mtime: t, ctime: t}
+}
+proc about(n) { return {kind: n.kind, size: n.size, mode: n.mode, atime: n.atime, mtime: n.mtime, ctime: n.ctime} }
+# `b` may be longer than the file, so that one that grows is not copied each time.
+proc _resize(n, size) {
+    if size > length(n.b) {
+        alloc b := bytes_repeat(0, size * 2)
+        bytes_copy(n.b, 0, b, 0, n.size)
+        n.b := b
+    } elif size < n.size { bytes_copy(bytes_repeat(0, n.size - size), 0, n.b, size, n.size - size) }
+    n.size := size
+    return none
+}
