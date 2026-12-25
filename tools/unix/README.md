@@ -65,6 +65,7 @@ mistake, never ignored.
 | `od` | `-A BASE -j SKIP -N COUNT -t TYPE -v -w WIDTH -S LENGTH`, `--endian`, `-a -b -c -d -f -h -i -l -o -s -x` | |
 | `passwd` | | Your own password, through the [login service](../login/) |
 | `paste` | `-s -z -d SIGNS` | |
+| `patch` | `-p COUNT -R -N -d DIR -i PATCH -b -z ENDING -E -f -t -l -s -F LINES -o FILE -r FILE`, `--dry-run`, `--no-backup-if-mismatch`, `--binary` | Reads what `diff`, `diff -u`, `diff -c` and `git diff` write, but not the scripts of `diff -e` |
 | `pgrep`, `pkill` | `-c -f -i -l -n -o -v -x -a -d TEXT -u USERS -P PARENTS -g GROUPS`; the signal for `pkill` | |
 | `poweroff`, `reboot` | | They ask [`/bin/init`](../init/) |
 | `printenv`, `pwd` | `-0`; `-L -P` | |
@@ -215,6 +216,12 @@ about mistakes, which are in our own words. Known differences:
 - `split --hex-suffixes=a` begins at `a` and goes on with `b`. GNU's goes on
   with other numbers.
 - `cksum -c` ignores a line whose name is empty.
+- `patch` reads the whole patch before it changes a file, so one that is cut
+  off or damaged changes nothing. Rejects are always written as `diff -u`
+  does. `-R` takes back a file that git has copied by removing it, and what
+  the patch names behind a link is left alone. A link that
+  lies where the old file belongs is replaced, where GNU's stops. A link that
+  git has only renamed is renamed.
 - `gzip` and `zip` pack a little differently, so the bytes of an archive are
   not the same. 16 MB of sources became 0.6 % larger than GNU's `gzip` makes
   them, and took 1.4 seconds instead of 0.6.
