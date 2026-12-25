@@ -2,9 +2,9 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 11 starter files, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from the kernel modules in `tools/os/kernel/`, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS 2** disk partition pre-loaded with 11 starter files, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
-OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE, SATA (AHCI) or NVMe disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
+OMG-OS runs **ordinary compiled OMG programs**: the ELF files that `omg --build` writes for Linux, each in ring 3 with an address space of its own (see [Programs](#programs)). One of them can be `omg` itself, which then compiles OMG programs on OMG-OS. Its [filesystem](#filesystem) has directories and files of any size, and losing power at any moment leaves it whole. Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, files kept on an IDE, SATA (AHCI) or NVMe disk, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
 ---
 
@@ -37,7 +37,7 @@ You can also package any standalone custom raw-mode OMG kernel with `--kernel`:
 bin/omg tools/os/build_os.omg --kernel path/to/my_kernel.omg [--entry kmain] [--isr isr_dispatch] custom
 ```
 
-`--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports. `--add <file>[=name]` puts another file on the disk; it may be repeated.
+`--map` also writes `<prefix>.map`, the address of every kernel proc, for reading fault reports. `--add <file>[=path]` puts another file, or a directory with all that is in it, on the disk; it may be repeated. [`tools/os/image.omg`](image.omg) does the same with an image that exists already (see [Filesystem](#filesystem)).
 
 ### 2. Boot in Oracle VirtualBox (Windows)
 
@@ -82,19 +82,22 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 
 | File | Role |
 | ---- | ---- |
-| [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), OMGFS v1 formatter (11 starter files, one of them a compiled program), and Fixed VHD writer |
+| [`tools/os/build_os.omg`](build_os.omg) | Zero-dependency OS image builder: inline 16/32/64-bit x86 machine-code assembler (Stage 1 MBR + Stage 2 VBE/Unreal/PM32/LM64 bootloader), bare-metal kernel build driver (`native-x64.omg` `generate_bare`), the starter files (one of them a compiled program), and Fixed VHD writer |
+| [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 2 from the outside: makes, reads, changes and checks the filesystem in a disk image |
+| [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check` and `older` |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 48-entry 64-bit IDT, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
 | [`tools/os/kernel/cpu.omg`](kernel/cpu.omg) | CPU control: privileged instructions raw mode has no intrinsic for (`rdmsr`, `wrmsr`, `cr0`, `cr4`, `ltr`, `fxsave`, `fxrstor`, `rdrand`), assembled into one page at boot; the kernel's GDT and TSS; the `SYSCALL` entry point |
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (15 tasks and an idle task, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`, `sched_wait` and `sched_wake` to sleep until something happens) |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
-| [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and the **OMGFS v1** persistent filesystem (read/write/delete/copy/rename) |
+| [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
 | [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses (also above 4 GiB), switching a device on, DMA memory, and interrupt lines with several handlers |
 | [`tools/os/kernel/ahci.omg`](kernel/ahci.omg) | SATA disks behind AHCI controllers: every port of every controller, DMA with 28-bit and 48-bit sector numbers, retries, and recovery when a disk stops answering |
 | [`tools/os/kernel/nvme.omg`](kernel/nvme.omg) | NVMe disks: every namespace of every controller that has 512-byte sectors, one pair of queues, retries, a restart when a controller stops answering, and the notice it wants before the power goes |
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
+| [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
@@ -136,17 +139,46 @@ Each program has page tables of its own and runs in ring 3. Memory it asks for c
 
 While a program runs in the foreground, the terminal is its screen and keyboard. Input goes to it a line at a time; `Ctrl+D` is the end of input. With `&` at the end of the command it runs in the background, with its input at its end from the start. Escape sequences in the output are left out, and characters outside ASCII are shown as `?`.
 
-The kernel answers these Linux system calls, which are the ones the OMG runtime needs for files, the console, memory, the clock and random numbers: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (private anonymous memory only), `munmap`, `nanosleep`, `getpid`, `exit`, `exit_group`, `getcwd`, `rename`, `unlink`, `readlink` (`/proc/self/exe` only), `getrlimit`, `getuid`, `getdents64`, `clock_gettime` and `getrandom`. The last needs a CPU with `RDRAND`; without one it fails, because the kernel has no other source of random numbers. Any other call fails with "function not implemented", so in a program `subprocess`, `fork`, sockets, windows, sound, pseudo-terminals and raw key input raise an error.
+The kernel answers these Linux system calls, which are the ones the OMG runtime needs for files, the console, memory, the clock and random numbers: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (private anonymous memory only), `munmap`, `nanosleep`, `getpid`, `exit`, `exit_group`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `ftruncate`, `fsync`, `fdatasync`, `readlink` (`/proc/self/exe` only), `getrlimit`, `getuid`, `getdents64`, `clock_gettime` and `getrandom`. The last needs a CPU with `RDRAND`; without one it fails, because the kernel has no other source of random numbers. Any other call fails with "function not implemented", so in a program `subprocess`, `fork`, sockets, windows, sound, pseudo-terminals and raw key input raise an error.
 
 Limits to know about:
 
-- A file holds at most 64 KiB, and so does a program. `hello` is about 17 KiB; importing `std/str` adds about 80 KiB.
-- There is one directory, `/`. What a program writes to a file reaches the disk when it closes the file.
+- What a program writes to a file is safe on the disk when the program closes the file or calls `fsync`, and at `reboot` and `shutdown`.
+- A program can have 16 files open at once, the three of the console among them, and all programs together 64.
 - 14 tasks can exist at once, two of which are the kernel's own; the terminal starts at most 8 programs.
 - Programs may not use the last 1 MiB of free memory, so that the kernel can still end them.
 - The time of day comes from the RTC, which is taken to be in UTC, in steps of 10 ms.
 
 When the CPU offers them, SMEP, SMAP and UMIP are on: the kernel cannot run or touch a program's pages by mistake, and a program cannot read where the kernel's tables are. There is no protection against side channels such as Meltdown and Spectre: the kernel stays mapped while programs run.
+
+### Filesystem
+
+OMGFS 2 keeps files and directories in blocks of 4 KiB. Names have up to 63 characters. A file may take up all of the disk that is free; one with its parts in many places costs a few blocks more. The table for files and directories has 32 entries for every 128 blocks, which is room for 959 of them on the standard image.
+
+Nothing that is in use is ever written over. A change goes to free blocks, then to the older of the two copies of the file table, and last to the header of that copy, which has a higher number than the other and a checksum of every block of the table. When the machine starts, the newest copy that is whole is the one that counts. So a power cut leaves the files as they were before the change or after it, never in between. This does not protect against a disk that damages the contents of files on its own: only the table has checksums. If the newest table turns out to be damaged although its header is whole, the older one is used, but only for reading, because blocks that it refers to may have been used again since. `image.omg older` makes it the one that counts.
+
+A program sees the disk as Linux would show it: paths with `/`, `.` and `..`, a current directory, `rename` that replaces what was there, and files that can still be read after they were removed. There are no users, links or permissions; the mode of a file is kept but not enforced.
+
+Without a disk, the volume is 1 MiB of memory and is gone at the end.
+
+Files can be moved in and out of an image while no machine is running from it:
+
+```sh
+bin/omg tools/os/image.omg ls omgos.img
+bin/omg tools/os/image.omg put omgos.img hello bin/hello
+bin/omg tools/os/image.omg get omgos.img notes.txt
+bin/omg tools/os/image.omg check omgos.img
+```
+
+Images from before OMGFS 2 cannot be read. Build a new one.
+
+To compile OMG programs on OMG-OS, put `omg` and its runtime on the disk (tested in a machine with 128 MiB of memory):
+
+```sh
+bin/omg tools/os/build_os.omg --add bin/omg=bin/omg --add bin/x64=bin/x64 omgos
+```
+
+Then `omg --build hello.omg hello` in OMG Terminal makes a program, and `./hello` runs it. `omg hello.omg` and the other commands that need only files and the console work too.
 
 ### Physical Memory Map
 
@@ -181,9 +213,7 @@ This is the layout the bootloader leaves. Addresses below 4 MiB are also their v
 | `1` – `8` | `0x000200` | 4 KiB | Stage 2 bootloader (Real Mode → VBE → Unreal → PM32 → LM64) |
 | `9` – `15` | `0x001200` | 3.5 KiB | Reserved |
 | `16` – `2047` | `0x002000` | ≤ 1,016 KiB | 64-bit OMG kernel flat binary (loaded to `0x0010_0000`, starts with `0xFC` `cld`) |
-| `2048` | `0x100000` | 512 B | **OMGFS v1** superblock (`"OMGFS01\0"`, `version=1`, `max_files=120`, `data_lba_rel=16`, `total_sectors=30720`) |
-| `2049` – `2063` | `0x100200` | 7.5 KiB | OMGFS directory table (`120 × 64 B` entries: 32 B filename, flags, relative LBA, size, mtime) |
-| `2064` – `32767` | `0x102000` | ~15 MiB | OMGFS data area: 120 fixed 64 KiB (`128`-sector) file slots at `LBA = 2048 + 16 + slot * 128` |
+| `2048` – `32767` | `0x100000` | 15 MiB | The [OMGFS 2](#filesystem) filesystem, 3,840 blocks of 4 KiB: superblock (block 0), the headers of the two copies of the file table (1 and 2), the copies (3 – 32 and 33 – 62), and the contents of files (63 on) |
 | *(VHD only)* | `0x1000000` | 512 B | Microsoft Fixed VHD footer (`"conectix"`, v1.0, disk type `2`, CHS `481/4/17`, deterministic kernel-derived UUID v4, one's-complement checksum) |
 
 ---
@@ -208,17 +238,19 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | Command | Description |
 | ------- | ----------- |
 | `help` | List all built-in shell commands and starter demos |
-| `ls` | List files stored on persistent OMGFS v1 storage with byte sizes |
+| `ls [directory]` | List the files and directories there, with the sizes of files |
+| `cd [directory]` / `pwd` | Go to a directory (`/` if there is none given), or show which one this is |
+| `mkdir <directory>` / `rmdir <directory>` | Make a directory, or remove an empty one |
 | `cat <file>` | Print the contents of a file |
-| `write <file> <text>` | Create or overwrite a file persistently |
-| `cp <src> <dst>` | Copy a file persistently on OMGFS |
-| `mv <old> <new>` | Rename a file persistently on OMGFS |
+| `write <file> <text>` | Create or overwrite a file |
+| `cp <src> <dst>` | Copy a file, also into a directory |
+| `mv <old> <new>` | Rename a file or directory, or move it into another directory |
 | `touch <file>` | Create an empty file on OMGFS if it does not already exist |
 | `rm <file>` | Delete a file from OMGFS |
-| `df` | Show OMGFS v1 slot usage and payload capacity |
+| `df` | Show how much of the disk is in use |
 | `edit [file]` | Open **OMG Edit** (optionally loading or creating `<file>`) |
 | `run <file.omg>` | Execute an OMG script from OMGFS on **OMG-VM 2.0** (CLI or live **OMG App** canvas) |
-| `<program> [arguments] [&]` | Run a compiled program from the disk ([Programs](#programs)), such as `about`; `run <program>` does the same. `Ctrl+C` stops it |
+| `<program> [arguments] [&]` | Run a compiled program from the current directory or `/bin` ([Programs](#programs)), such as `about`; `run <program>` does the same. `Ctrl+C` stops it |
 | `eval <code>` | Evaluate an inline OMG snippet directly on **OMG-VM 2.0** |
 | `ps` | Show all preemptive kernel tasks (`PID`, state, ticks, name) |
 | `kill <pid>` | Terminate a program or a background task (PID 0 `kernel/wm` is protected) |
@@ -240,15 +272,15 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 
 ### 2. OMG Edit
 
-Syntax-highlighted multi-line code and text editor (any text file up to 64 KiB, the largest there can be) highlighting OMG keywords, string literals, numeric literals, and `#` comments, with line numbers, live `Ln, Col` indicator, mouse click-to-position cursor, IntelliMouse wheel scrolling, `Ctrl+C` (copy current line) / `Ctrl+V` (paste from shared clipboard), `Arrow` / `Home` / `End` / `Tab` (4 spaces) / `Backspace` / `Delete` editing, and a live output pane at the bottom:
+Syntax-highlighted multi-line code and text editor (any text file up to 64 KiB) highlighting OMG keywords, string literals, numeric literals, and `#` comments, with line numbers, live `Ln, Col` indicator, mouse click-to-position cursor, IntelliMouse wheel scrolling, `Ctrl+C` (copy current line) / `Ctrl+V` (paste from shared clipboard), `Arrow` / `Home` / `End` / `Tab` (4 spaces) / `Backspace` / `Delete` editing, and a live output pane at the bottom:
 
-- **Save (`Ctrl+S`)** — flushes the buffer to persistent **OMGFS v1** storage (survives reboot!) and plays a confirmation chime.
+- **Save (`Ctrl+S`)** — writes the buffer to the disk and plays a confirmation chime.
 - **Run (`Ctrl+R`)** — executes the open buffer directly in **OMG-VM 2.0** (streaming `emit` output into the bottom pane or opening the live **OMG App** canvas for `gfx_*` scripts).
 - **New** — opens a fresh `untitled.omg` template.
 
 ### 3. OMG Files
 
-Visual file manager for persistent **OMGFS v1** storage showing color-coded `OMG` / `TXT` badges, filenames, and byte sizes, with mouse wheel and keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Enter`). Select any file and click **Edit** (opens in OMG Edit), **Run** (executes in OMG Terminal / OMG App), **Delete**, or **Refresh**.
+Visual file manager with color-coded `DIR` / `OMG` / `TXT` badges, filenames, and byte sizes, with mouse wheel and keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Enter`, and `Backspace` to go up a directory). Click a selected directory to go into it. Select any file and click **Open** (opens in OMG Edit), **Run** (executes in OMG Terminal / OMG App), **Delete**, or **Refresh**.
 
 ### 4. System Monitor (`SysMon`)
 
@@ -359,9 +391,9 @@ Hosted in the **OMG App** window (`64×64` up to `384×260×32bpp`):
 | `gfx_mouse_y()` | Current mouse Y coordinate relative to the canvas |
 | `gfx_mouse_btn()` | Current mouse button bitmask (bit 0 = left, bit 1 = right) |
 
-### Pre-Installed Starter Files (11 Files on OMGFS v1)
+### Pre-Installed Starter Files
 
-Every freshly built image ships with 11 files pre-populated in slots `0..10` on OMGFS:
+Every freshly built image has 11 files:
 
 1. `readme.txt` — OMG-OS 2.0 welcome guide and command quick-reference
 2. `hello.omg` — prints live uptime ticks and free physical RAM
@@ -373,25 +405,25 @@ Every freshly built image ships with 11 files pre-populated in slots `0..10` on 
 8. `mandelbrot.omg` — fixed-point (`scale = 256`) multi-color `240×180` Mandelbrot fractal renderer
 9. `bounce.omg` — interactive `320×220` neon bouncing orbs with `arr_*` physics, mouse magnet attraction (`gfx_mouse_*`), and SB16 `synth_play` chimes
 10. `sysinfo.omg` — full hardware/OS telemetry report (`cpu_mhz()`, `pci_count()`, RAM, tasks, OMGFS, uptime — also verified during boot self-test)
-11. `about` — a compiled program ([`programs/about.omg`](programs/about.omg)) that says where and when it runs (run by the boot self-test)
+11. `bin/about` — a compiled program ([`programs/about.omg`](programs/about.omg)) that says where and when it runs (run by the boot self-test)
 
 ---
 
 ## Running the Test Suite
 
-Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~2 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS v1 superblock & all 11 starter files at slots `0..10`, Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
+Run the fast OMG-OS 2.0 build and binary disk-image verification suite (~4 seconds, zero Python/Node dependencies — verifies `--check`, default & custom `--kernel` builds, exact image sizes, MBR signature & partition table, Stage 2 bootloader, kernel entry stub & `< 1,016 KiB` size budget, OMGFS 2 superblock & all 11 starter files, `image.omg` and `omgfs.omg` (compared with a model of a filesystem), Fixed VHD footer & checksum, and `run-qemu.sh` syntax + `-device sb16`):
 
 ```sh
 tests/run.sh os
 ```
 
-Boot it for real in QEMU with no window (~60 seconds; needs `qemu-system-x86_64`, and skips itself without it). CI runs this on every pull request:
+Boot it for real in QEMU with no window (~80 seconds; needs `qemu-system-x86_64`, and skips itself without it). CI runs this on every pull request:
 
 ```sh
 tests/run.sh os-boot
 ```
 
-It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, runs compiled OMG programs on a second machine (files, input, memory, three at once, and ones that reach for the kernel's memory), boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
+It drives one machine like a person would (boot, self-test, commands typed on the emulated keyboard, a file that is still there after `reboot`, `shutdown`), checks that tasks which misbehave are stopped and nothing else, that the desktop is on the screen, runs compiled OMG programs on a second machine (input, memory, three at once, and ones that reach for the kernel's memory) and on a third (files and directories, a full disk, and `omg` compiling a program that then runs), cuts machines off in the middle of writing and looks at their disks from outside, boots four differently built machines (32 MiB, 5 GiB, every CPU feature, a Q35 board with no sound card and a disk the kernel has no driver for), does the same with SATA and NVMe disks (the self-test, a file that survives a reboot, the right disk among several, a disk that reports errors), makes the kernel panic, and checks that a deliberately broken kernel is reported as a failure.
 
 ### Boot Self-Test
 
@@ -415,7 +447,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | Option | Effect |
 | ------ | ------ |
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
-| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), and starts seven tasks that break the rules to see that each is stopped |
+| `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.

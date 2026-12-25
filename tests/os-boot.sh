@@ -19,12 +19,17 @@
 #      with memory of their own: files, keyboard input, the clock, big
 #      allocations, several at once. Ones that reach for the kernel's memory
 #      are stopped, and nothing else is.
-#   5. SATA and NVMe disks: the same self-test and a file that survives a
+#   5. The filesystem: a program that works with directories, large files and a
+#      full disk; `omg` itself, which compiles a program there that then runs;
+#      and machines that are cut off in the middle of writing. After each cut
+#      tools/os/image.omg looks at the disk from outside, and finds nothing
+#      wrong with it.
+#   6. SATA and NVMe disks: the same self-test and a file that survives a
 #      reboot, the right disk among several with the others left untouched,
 #      and a disk that reports errors.
-#   6. A fault in the kernel itself stops the machine and says why, on COM1
+#   7. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#   7. The test can fail: a kernel that is broken on purpose is reported.
+#   8. The test can fail: a kernel that is broken on purpose is reported.
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -119,6 +124,18 @@ osb_stop() {
     return 0
 }
 
+# osb_gone: wait until the machine has switched itself off.
+osb_gone() {
+    local i
+    for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+        kill -0 "$OSB_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -0 "$OSB_PID" 2>/dev/null && return 1
+    exec 9>&-
+    wait "$OSB_PID"
+}
+
 osb_result() {
     grep '^\[SELFTEST\] RESULT' "$1" | tail -n 1 | tr -d '\r'
 }
@@ -148,12 +165,18 @@ assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osb_buil
 
 # The same image with the test programs on it.
 osb_add=()
-for osb_p in utest ufiles ubad; do
+for osb_p in utest ubad ufiles; do
     "$OMG_NATIVE" --build "tests/fixtures/os/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/programs" 2>&1)
-assert_contains "and with more programs on it" "14 starter files" "$osb_build"
+assert_contains "and with more programs on it" "14 files" "$osb_build"
+
+# And with the OMG toolchain, for the machine of osb_files.
+osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
+    --add tests/fixtures/os/made-here.omg "$OSB_W/files" 2>&1)
+assert_contains "and with omg on it" "OMG-OS Image Build Complete" "$osb_build"
+"$OMG_NATIVE" --build tools/os/image.omg "$OSB_W/image" >/dev/null 2>&1
 
 # === Programs ===============================================================
 #
@@ -179,7 +202,6 @@ osb_programs() {
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
     osb_wait '^\[OMG-OS\] Desktop ready'
     osb_expect "a program gets its arguments" "about one two" '^\[TERM\] Argument 2: two$'
-    osb_expect "it writes, reads, renames and removes files" "ufiles" '^\[TERM\] files ok$'
     osb_expect "it uses megabytes of memory and a deep stack" "utest memory" '^\[TERM\] memory ok$'
     osb_expect "it sleeps as long as it asks to" "utest clock" '^\[TERM\] clock ok$'
 
@@ -221,10 +243,74 @@ osb_programs() {
     osb_stop
 }
 
+# This one is about files. Its results go to files.res.
+osb_files() {
+    osb_start files "$OSB_W/files.img" "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_expect "a program works with files, directories, and a full disk" "ufiles" '^\[TERM\] files ok$'
+    osb_expect "the shell makes a directory" "mkdir work" '^\[TERM\] Created'
+    osb_type "cp made-here.omg work"
+    osb_expect "copies a file into it" "ls work" '^\[TERM\]   made-here.omg  *[0-9]* B$'
+    osb_expect "and goes there" "cd work" '^\[TERM\] omg@bare:/$ cd work$'
+    osb_expect "omg compiles a program on OMG-OS" "omg --build made-here.omg made" '^\[TERM\] built: made$'
+    osb_expect "and the program runs" "./made" '^\[TERM\] made here, fib(20) = 6765$'
+    osb_expect "omg runs one from its source too" "omg made-here.omg" '^\[TERM\] made here, fib(20) = 6765$' 2
+    osb_expect "it writes a file into many small gaps" "/bin/ufiles scatter" '^\[TERM\] scattered$'
+    osb_expect "a directory with files in it is not removed" "rmdir /work" 'The directory is not empty$'
+    osb_expect "a program keeps a file open" "/bin/ufiles hold &" '^\[TERM\] holding$'
+    osb_type "shutdown"
+    osb_gone || osb_stop
+}
+
+# Three machines in a row that write to the same disk image without a pause
+# until they are killed, and one that looks at what they left. Results go to
+# power.res.
+osb_power() {
+    local round bad=""
+    cp "$OSB_W/programs.img" "$OSB_W/power.img"
+    for round in 1 2 3; do
+        osb_start power "$OSB_W/power.img" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+        osb_wait '^\[OMG-OS\] Desktop ready'
+        osb_type "ufiles churn"
+        osb_wait '^\[TERM\] churning' || bad="$bad round $round did not start."
+        sleep "2.$((RANDOM % 10))"
+        kill -9 "$OSB_PID"
+        exec 9>&-
+        wait "$OSB_PID" 2>/dev/null
+        "$OSB_W/image" check "$OSB_W/power.img" > "$OSB_W/power.check" 2>&1 \
+            || bad="$bad after round $round: $(head -n 3 "$OSB_W/power.check")"
+    done
+    if [ -z "$bad" ]; then
+        printf 'ok\t%s\n' "three machines cut off while writing leave a sound filesystem"
+    else
+        printf 'no\t%s\n' "three machines cut off while writing leave a sound filesystem:$bad"
+    fi
+    osb_start power "$OSB_W/power.img" -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_expect "and every file in it is whole, the old one or the new one" "ufiles churned" '^\[TERM\] churned ok, '
+    osb_stop
+}
+
+# osb_report <name> <count>: pass or fail for what is in <name>.res.
+osb_report() {
+    local r what
+    while IFS=$'\t' read -r r what; do
+        if [ "$r" = ok ]; then
+            pass "$what"
+        else
+            fail "$what" "$(osb_tail "$OSB_W/$1.log")"
+        fi
+    done < "$OSB_W/$1.res"
+    assert_eq "all $2 of those checks ran" "$2" "$(grep -c . "$OSB_W/$1.res")"
+}
+
 osb_audio=(-audiodev none,id=snd0 -device sb16,audiodev=snd0)
 
 (osb_programs > "$OSB_W/programs.res") &
 osb_programs_pid=$!
+(osb_files > "$OSB_W/files.res") &
+osb_files_pid=$!
 
 cp "$OSB_W/omgos.img" "$OSB_W/main.img"
 osb_start main "$OSB_W/main.img" "${osb_audio[@]}" \
@@ -274,17 +360,11 @@ osb_wait '^\[TERM\] still here$' 2
 assert_eq "the file is still there after the reboot" "0" "$?"
 
 osb_type "shutdown"
-for ((osb_i = 0; osb_i < OSB_TIMEOUT * 10; osb_i++)); do
-    kill -0 "$OSB_PID" 2>/dev/null || break
-    sleep 0.1
-done
-if kill -0 "$OSB_PID" 2>/dev/null; then
+if osb_gone; then
+    pass "shutdown powers the machine off"
+else
     fail "shutdown powers the machine off" "$(osb_tail "$OSB_LOG")"
     osb_stop
-else
-    exec 9>&-
-    wait "$OSB_PID"
-    assert_eq "shutdown powers the machine off" "0" "$?"
 fi
 
 # A triple fault restarts the machine without a word on COM1, so the count of
@@ -341,14 +421,7 @@ assert_eq "the desktop is drawn at 1024x768" "drawn" "$(osb_screen "$OSB_W/main.
 section "OMG-OS: programs"
 wait "$osb_programs_pid"
 osb_log="$OSB_W/programs.log"
-while IFS=$'\t' read -r osb_r osb_what; do
-    if [ "$osb_r" = ok ]; then
-        pass "$osb_what"
-    else
-        fail "$osb_what" "$(osb_tail "$osb_log")"
-    fi
-done < "$OSB_W/programs.res"
-assert_eq "all 19 of those checks ran" "19" "$(grep -c . "$OSB_W/programs.res")"
+osb_report programs 18
 
 osb_time=$(sed -n 's/^\[TERM\] Time (UTC): \(.*[0-9]\)\r*$/\1/p' "$osb_log" | head -n 1)
 osb_late=$(($(date -u +%s) - $(date -u -d "$osb_time" +%s 2>/dev/null || echo 0)))
@@ -362,6 +435,33 @@ assert_eq "no line of a long output was lost or out of order" "3000 0" \
         | awk '$1 != NR - 1 { bad++ } END { print NR, bad + 0 }')"
 assert_eq "nothing got through" "" "$(grep '^\[TERM\] FAIL' "$osb_log")"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+
+# === Files ==================================================================
+section "OMG-OS: files"
+wait "$osb_files_pid"
+osb_report files 10
+mkdir -p "$OSB_W/scatter"
+(cd "$OSB_W/scatter" && ../ufiles scatter > /dev/null)
+cat > "$OSB_W/pieces.omg" <<EOS
+;;;omg
+import "$REPO_ROOT/tools/os/omgfs.omg" as fs
+alloc h := file_open(args[1], "rb")
+alloc v := fs.open(file_read(h), 2048 * 512)
+emit length(fs.extents(v, fs.find(v, args[2]))[0]) >= 10
+EOS
+assert_eq "it is in ten pieces or more" "true" "$("$OMG_NATIVE" "$OSB_W/pieces.omg" "$OSB_W/files.img" work/scatter 2>&1)"
+"$OSB_W/image" get "$OSB_W/files.img" work/scatter "$OSB_W/scatter/from-os"
+if cmp "$OSB_W/scatter/scatter" "$OSB_W/scatter/from-os"; then
+    pass "and the same as when Linux writes it"
+else
+    fail "and the same as when Linux writes it" "$("$OSB_W/image" ls "$OSB_W/files.img" work)"
+fi
+"$OSB_W/image" get "$OSB_W/files.img" work/held "$OSB_W/held"
+assert_eq "shutdown saves what is in open files" "written, and never closed" "$(cat "$OSB_W/held" 2>&1)"
+assert_contains "and leaves nothing wrong on the disk" ", 0 problems" "$("$OSB_W/image" check "$OSB_W/files.img" 2>&1)"
+"$OSB_W/image" get "$OSB_W/main.img" keep.txt "$OSB_W/keep.txt" 2>&1
+assert_eq "image.omg reads a file that was written on OMG-OS" "still here" "$(cat "$OSB_W/keep.txt" 2>&1)"
+assert_contains "and finds nothing wrong with that disk" ", 0 problems" "$("$OSB_W/image" check "$OSB_W/main.img" 2>&1)"
 
 # === Other machines =========================================================
 section "OMG-OS: boot on other machines"
@@ -388,17 +488,57 @@ osb_check() {
 }
 
 osb_img="$OSB_W/omgos.img"
+# At the same time as the first of these. The results come further down.
+(osb_power > "$OSB_W/power.res") &
+osb_pids=()
 (osb_try mem32 "32 MiB of memory" "$osb_img" -m 32M "${osb_audio[@]}") &
+osb_pids+=($!)
 (osb_try mem5g "5 GiB of memory" "$osb_img" -m 5G "${osb_audio[@]}") &
-wait
+osb_pids+=($!)
 (osb_try cpumax "a CPU with every feature QEMU has" "$osb_img" -cpu max "${osb_audio[@]}") &
+osb_pids+=($!)
 (osb_try nodisk "a Q35 board, no sound card, a disk the kernel has no driver for" - -M q35 \
     -drive "if=virtio,format=raw,file=$osb_img") &
-wait
+osb_pids+=($!)
+wait "${osb_pids[@]}"
 for osb_m in mem32 mem5g cpumax nodisk; do
     osb_check "$osb_m"
 done
-assert_contains "without a disk it says so" "OMGFS mounted (0 files, disk_ok=0)" "$(cat "$OSB_W/nodisk.log")"
+assert_contains "without a disk it says so" "KiB free, disk_ok=0)" "$(cat "$OSB_W/nodisk.log")"
+
+# Three machines that are meant to go wrong, one after the other while the SATA
+# ones run. What they said is looked at in the last two sections.
+osb_crashes() {
+    local i
+    osb_start panic "$osb_img" -snapshot -fw_cfg "name=opt/omgos/cmdline,string=fault=panic"
+    for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+        grep -q 'the machine has stopped' "$OSB_LOG" && break
+        sleep 0.1
+    done
+    osb_monitor "screendump $OSB_W/panic.ppm"
+    sleep 0.5
+    osb_stop
+
+    # The scheduler never switches tasks away on a timer tick, and ring 0
+    # ignores read-only pages. The second one forgets the SSE registers of the
+    # task it switches to.
+    sed 's/sched_quantum < 2/sched_quantum < 1000000/' \
+        tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
+    sed 's/ | CR0_WP//' \
+        tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
+    "$OSB_W/build_os" "$OSB_W/broken"
+    sed 's/^ *cpu_fxrstor(.*$//' tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
+    "$OSB_W/build_os" "$OSB_W/broken2"
+    osb_start broken "$OSB_W/broken.img" -snapshot \
+        -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
+    osb_wait '^\[SELFTEST\] RESULT'
+    osb_stop
+    osb_start broken2 "$OSB_W/broken2.img" -snapshot
+    osb_wait '^\[SELFTEST\] RESULT'
+    osb_stop
+}
+(osb_crashes > "$OSB_W/crashes.out" 2>&1) &
+osb_crash_pid=$!
 
 # Four writes a second, so that each takes longer than a driver would wait that
 # counts turns instead of looking at the clock.
@@ -479,19 +619,19 @@ cmp -s "$OSB_W/other.img" "$OSB_W/other1.img"
 assert_eq "and the other one is not written to" "0" "$?"
 
 # A disk that fails, by QEMU's blkdebug: one read and one write that go wrong
-# once (sector 2049 is the directory of OMGFS), then every write, then one flush
-# of the cache.
+# once (sector 2064 has the header of the second copy of the file table), then
+# every write, then one flush of the cache.
 cat > "$OSB_W/once.cfg" <<'EOS'
 [inject-error]
 event = "read_aio"
 errno = "5"
 once = "on"
-sector = "2049"
+sector = "2064"
 [inject-error]
 event = "write_aio"
 errno = "5"
 once = "on"
-sector = "2049"
+sector = "2064"
 EOS
 cat > "$OSB_W/bad.cfg" <<'EOS'
 [inject-error]
@@ -542,7 +682,7 @@ osb_failing() {
     wait
     osb_check "$name-once"
     assert_eq "and both are reported" "2" \
-        "$(grep -c "WARN: $called: command .* at sector 2049 failed" "$OSB_W/$name-once.log")"
+        "$(grep -c "WARN: $called: command .* at sector 2064 failed" "$OSB_W/$name-once.log")"
     assert_eq "a disk that refuses to write is not reported as saved" "0" "$(cat "$OSB_W/$name-bad.res")"
     assert_eq "nor is a write whose flush fails" "0" "$(cat "$OSB_W/$name-flush.res")"
     assert_eq "and the next one works again" "0" "$(cat "$OSB_W/$name-again.res")"
@@ -619,46 +759,23 @@ assert_eq "nothing was written to the others" "0" "$?"
 
 osb_failing nvme "NVMe 0" nvme,serial=1,drive=os
 
+# === Power cuts =============================================================
+section "OMG-OS: the power goes while a program writes"
+osb_report power 2
+
 # === A fault the kernel cannot survive ======================================
 section "OMG-OS: a kernel panic"
-
-osb_start panic "$osb_img" -snapshot -fw_cfg "name=opt/omgos/cmdline,string=fault=panic"
-for ((osb_i = 0; osb_i < OSB_TIMEOUT * 10; osb_i++)); do
-    grep -q 'the machine has stopped' "$OSB_LOG" && break
-    sleep 0.1
-done
-osb_monitor "screendump $OSB_W/panic.ppm"
-sleep 0.5
-osb_stop
+wait "$osb_crash_pid"
 assert_contains "COM1 says what happened and where" \
-    "[PANIC] page fault: write to 0x0 (not mapped) in task kernel/wm (pid 0) at rip 0x" "$(cat "$OSB_LOG")"
+    "[PANIC] page fault: write to 0x0 (not mapped) in task kernel/wm (pid 0) at rip 0x" "$(cat "$OSB_W/panic.log")"
 assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")"
 
 # === The test itself ========================================================
 section "OMG-OS: a broken kernel is caught"
-
-# The scheduler never switches tasks away on a timer tick, and ring 0 ignores
-# read-only pages. The second one forgets the SSE registers of the task it
-# switches to.
-sed 's/sched_quantum < 2/sched_quantum < 1000000/' \
-    tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
-sed 's/ | CR0_WP//' \
-    tools/os/kernel/vmm.omg > "$OSB_W/kernel/vmm.omg"
-osb_build=$("$OSB_W/build_os" "$OSB_W/broken" 2>&1)
-sed 's/^ *cpu_fxrstor(.*$//' tools/os/kernel/mem_sched.omg > "$OSB_W/kernel/mem_sched.omg"
-osb_build=$("$OSB_W/build_os" "$OSB_W/broken2" 2>&1)
-osb_start broken "$OSB_W/broken.img" -snapshot \
-    -fw_cfg "name=opt/omgos/cmdline,string=selftest=full"
-osb_wait '^\[SELFTEST\] RESULT'
-osb_stop
-assert_contains "without preemption the self-test says so" "FAIL preempt" "$(cat "$OSB_LOG")"
-assert_contains "without write protection too" "FAIL fault-write-code" "$(cat "$OSB_LOG")"
-assert_contains "and the verdict is FAIL" "RESULT FAIL" "$(osb_result "$OSB_LOG")"
-
-osb_start broken2 "$OSB_W/broken2.img" -snapshot
-osb_wait '^\[SELFTEST\] RESULT'
-osb_stop
-assert_contains "tasks that share SSE registers are noticed" "FAIL fpu-switch" "$(cat "$OSB_LOG")"
+assert_contains "without preemption the self-test says so" "FAIL preempt" "$(cat "$OSB_W/broken.log")"
+assert_contains "without write protection too" "FAIL fault-write-code" "$(cat "$OSB_W/broken.log")"
+assert_contains "and the verdict is FAIL" "RESULT FAIL" "$(osb_result "$OSB_W/broken.log")"
+assert_contains "tasks that share SSE registers are noticed" "FAIL fpu-switch" "$(cat "$OSB_W/broken2.log")"
 
 trap - PIPE
 fi
