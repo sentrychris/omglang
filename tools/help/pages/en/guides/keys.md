@@ -13,6 +13,9 @@ Nearly everything can be done without the mouse.
 - `Logo+L`: locks the screen
 - `Logo+M`: to the messages in the corner
 - `Logo+Space`: the other alphabet, on keyboards with two
+- `Logo` and `+` or `-`: makes the screen larger and smaller, `Logo+0` ends that
+- `Logo+Alt+S`: reads the screen aloud, or stops. See
+  [Seeing, hearing and hands](access.md)
 - `Print`: a picture of the screen, in the folder Pictures; `Alt+Print` of the
   window in front
 - `F1`: this help
@@ -41,6 +44,9 @@ pasting `Ctrl+Shift+V`.
 On most keyboards the marks wait for their letter: `´` and then `e` write é. With
 `Space` the mark stands alone. "English (United States, with dead keys)" in the
 [settings](../programs/settings.md) has them on an English keyboard.
+
+`Ctrl+.` opens a list of emoji and other signs, by what they are called. More on
+[Languages and keyboards](languages.md).
 
 ## Keys of your own
 
