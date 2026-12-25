@@ -1,0 +1,614 @@
+;;;omg
+
+# tools/apps/files/jobs.omg
+#
+# Copying, moving, renaming, throwing away, bringing back and deleting,
+# done in small pieces so that a window goes on answering meanwhile:
+#
+#     alloc job := jobs.Job("copy", [{do: "copy", from: "/a/x", to: "/b/x"}], the_bin)
+#     loop job.step(10) { }          # 10 ms of work; false at the end
+#
+# When something is in the way the job stops with `question` set, until
+# answer() is called. What it did is in `did`, and undoing(job.did) is
+# the list of a job that takes it back.
+#
+# The rules, which tests/files hold it to:
+#  - Nothing that was there is overwritten. What is replaced goes to the
+#    bin first, and comes back when the new thing does not get into its
+#    place.
+#  - A copy has its name only once it is whole. Until then it is called
+#    ".omg-part-..." and is removed again if anything goes wrong.
+#  - Moving to another disk is copying and deleting. Only what has been
+#    copied and has not changed since is deleted, and only when all of
+#    that thing has been copied.
+#  - What a link leads to is never followed, copied through or deleted.
+#  - "delete" is the only word that destroys something.
+
+import "std/dict" as dict
+import "sys.omg" as sys
+
+alloc CHUNK := 262144
+alloc part_number := [0]
+
+# What a job is about to do with one path. do: "copy" and "move" (from,
+# to), "bin" (from), "back" (entry of the bin), "delete" (from, and note
+# for something in the bin), "make" a folder (to).
+class Job {
+    alloc question := none
+    alloc stopped := false
+    alloc over := false
+    alloc now := ""                    # the path that is worked on
+    alloc files := 0                   # how many there are, and are done
+    alloc files_done := 0
+    alloc size := 0
+    alloc size_done := 0
+    alloc planning := false
+
+    proc init(kind, ops, bin) {
+        self.kind := kind
+        self.ops := ops
+        self.bin := bin
+        self.at := 0
+        self.stack := []               # what is left of the thing in hand; the last is next
+        self.errors := []              # {path, why, op}
+        self.did := []
+        self.results := []             # where the things are now
+        self.always := {}              # answers that were given for all
+        self.trees := {}
+        self.busy := none              # the file that is being copied
+        self.began := time_ms()
+        self.skipped := 0
+        if self.plans() { append(self.stack, {t: "plan all", i: 0}) }
+    }
+    proc plans() {
+        for op in self.ops { if op.do == "copy" or op.do == "delete" { return true } }
+        return false
+    }
+
+    # Work for so many milliseconds. False when there is nothing to do.
+    proc step(ms) {
+        alloc until := time_ms() + ms
+        loop self.over == false and self.question == none {
+            self.turn()
+            if time_ms() >= until { break }
+        }
+        return self.over == false
+    }
+    # From 0 to 1, or -1 while nobody knows.
+    proc part() {
+        if self.planning { return -1 }
+        alloc all := self.size + self.files * 4096
+        if all == 0 { return length(self.ops) == 0 ? 1 : self.at / length(self.ops) }
+        alloc done := self.size_done + self.files_done * 4096
+        return done >= all ? 1 : done / all
+    }
+
+    proc turn() {
+        if length(self.stack) > 0 {
+            alloc task := list_pop(self.stack)
+            try {
+                self.work(task)
+            } except e {
+                self.failed(task, e)
+            }
+            return none
+        }
+        if self.at >= length(self.ops) {
+            self.over := true
+            return none
+        }
+        alloc op := self.ops[self.at]
+        self.at += 1
+        self.op := op
+        self.marks := {errors: length(self.errors), skipped: self.skipped, did: length(self.did)}
+        alloc i := f"{self.at - 1}"
+        if op.do == "copy" {
+            if has_key(self.trees, i) { append(self.stack, {t: "copy", node: self.trees[i], to: op.to, top: true}) }
+        } elif op.do == "delete" {
+            if has_key(self.trees, i) { self.clear_tree(self.trees[i], true) }
+        } else {
+            append(self.stack, {t: op.do, from: dict.get(op, "from", ""), to: dict.get(op, "to", ""), top: true, op: op})
+        }
+        return none
+    }
+
+    proc failed(task, e) {
+        self.let_go()
+        alloc path := dict.get(task, "from", "")
+        if path == "" and has_key(task, "node") { path := task.node.from }
+        if path == "" { path := dict.get(task, "to", "") }
+        if path == "" { path := self.now }
+        self.error(path, sys.told(e))
+        if task.t == "clear" { task.node.kept := true }
+        # on a full disk the rest would fail as well
+        if sys.number(e) == 28 { self.stop() }
+        return none
+    }
+    proc error(path, why) {
+        append(self.errors, {path: path, why: why, op: self.at > 0 ? self.op : none})
+        return none
+    }
+
+    # Leave it at what has been done so far. Where the originals of
+    # something that is on another disk by now are being deleted, that
+    # still comes to its end: half of them would be neither here nor there.
+    proc stop() {
+        if self.over { return none }
+        self.let_go()
+        # folders that were made keep the rights they should get
+        for i in 0..length(self.stack) {
+            alloc task := self.stack[length(self.stack) - 1 - i]
+            if task.t == "folder end" { self.rights(task.to, task.mode) }
+        }
+        self.stack := [task for task in self.stack if task.t == "clear" and task.all == false]
+        self.at := length(self.ops)
+        self.question := none
+        self.stopped := true
+        self.over := length(self.stack) == 0
+        return none
+    }
+    # Close the files in hand, and take the unfinished copy away.
+    proc let_go() {
+        alloc b := self.busy
+        self.busy := none
+        if b == none { return none }
+        for h in [b.reads, b.writes] {
+            if h != none { try { file_close(h) } except e { } }
+        }
+        if b.temp != "" and sys.there(b.temp) { try { file_remove(b.temp) } except e2 { } }
+        self.size_done -= b.count
+        return none
+    }
+
+    # The answer to `question`: "replace" (for two folders: put the one
+    # into the other), "both", "skip", or "go" when it was about room.
+    # `all` answers those that come as well.
+    proc answer(how, all) {
+        alloc q := self.question
+        if q == none { return none }
+        self.question := none
+        if how == "stop" { return self.stop() }
+        if q.kind == "room" { return none }
+        if all {
+            self.always[q.kind] := how
+        }
+        q.task.how := how
+        return none
+    }
+
+    # Something may be at the place that a task wants. Returns "go" when
+    # the place is free or will be made free, "merge", "skip", or "wait"
+    # with a question asked; then the task comes again.
+    proc settle(task, from, a) {
+        alloc b := sys.look(task.to)
+        if b.kind == "" { return "go" }
+        if from == task.to {
+            task.to := sys.free_path(sys.parent(task.to), sys.leaf(task.to))
+            return "go"
+        }
+        alloc kind := a.kind == "dir" and b.kind == "dir" ? "merge" : "replace"
+        alloc how := dict.get(task, "how", "")
+        if how == "" { how := dict.get(self.always, kind, "") }
+        if how == "" {
+            self.question := {kind: kind, from: from, to: task.to, a: a, b: b, task: task, more: self.more()}
+            append(self.stack, task)
+            return "wait"
+        }
+        if how == "skip" {
+            self.skipped += 1
+            return "skip"
+        }
+        if how == "both" {
+            task.to := sys.free_path(sys.parent(task.to), sys.leaf(task.to))
+            return "go"
+        }
+        return kind == "merge" ? "merge" : "go"
+    }
+    # Is there more to come that could be in the way?
+    proc more() { return length(self.stack) > 0 or self.at < length(self.ops) }
+
+    # Let something take the place `to`; `put` puts it there. What was
+    # there goes to the bin, and comes back if that fails.
+    proc place(to, put) {
+        alloc old := none
+        if sys.there(to) { old := self.bin.put(to) }
+        try {
+            put()
+        } except e {
+            if old != none { self.bin.back(old) }
+            raise(sys.raw(e))
+        }
+        if old != none { append(self.did, {did: "binned", entry: old}) }
+        return none
+    }
+
+    proc work(task) {
+        alloc t := task.t
+        if t == "chunk" { return self.chunk(task) }
+        if t == "copy" { return self.copy(task) }
+        if t == "clear" { return self.clear(task) }
+        if t == "plan" { return self.plan(task) }
+        if t == "move" { return self.move(task) }
+        if t == "folder end" { return self.rights(task.to, task.mode) }
+        if t == "plan all" { return self.plan_all(task) }
+        if t == "room" { return self.room() }
+        if t == "bin" {
+            self.now := task.from
+            append(self.did, {did: "binned", entry: self.bin.put(task.from)})
+            return none
+        }
+        if t == "back" {
+            self.now := task.op.entry.path
+            alloc p := self.bin.back(task.op.entry)
+            append(self.did, {did: "back", path: p})
+            append(self.results, p)
+            return none
+        }
+        if t == "make" {
+            if sys.there(task.to) {
+                if dict.get(task.op, "quiet", false) { return none }
+                raise("something with this name is there")
+            }
+            make_dir(task.to)
+            if has_key(task.op, "mode") { self.rights(task.to, task.op.mode) }
+            append(self.did, {did: "made", path: task.to})
+            append(self.results, task.to)
+            return none
+        }
+        if t == "crossed" { return self.crossed(task) }
+        if t == "moved" { return self.moved(task) }
+        if t == "left" { return self.left(task) }
+        raise("no such work: " + t)
+    }
+    proc rights(path, mode) {
+        try { chmod(path, mode & 4095) } except e { }     # 0o7777
+        return none
+    }
+
+    # --- finding out what there is ------------------------------------------------
+
+    proc node(from, look) {
+        return {from: from, kind: look.kind, size: look.kind == "file" ? look.size : 0, mtime: look.mtime, mode: look.mode, kids: [], whole: true, kept: false}
+    }
+    # The trees of everything that is copied or deleted, before anything
+    # is written: so a folder that is copied into itself has an end, and
+    # there is a total to compare with.
+    proc plan_all(task) {
+        self.planning := true
+        if task.i >= length(self.ops) {
+            self.planning := false
+            if self.size > 0 { append(self.stack, {t: "room"}) }
+            return none
+        }
+        alloc i := task.i
+        alloc op := self.ops[i]
+        append(self.stack, {t: "plan all", i: i + 1})
+        if op.do != "copy" and op.do != "delete" { return none }
+        alloc look := sys.look(op.from)
+        if look.kind == "" { raise("it is gone") }
+        if op.do == "copy" and look.kind == "dir" and op.to != op.from and sys.inside(op.to, op.from) {
+            self.error(op.from, "a folder cannot be put into itself")
+            return none
+        }
+        alloc n := self.node(op.from, look)
+        self.trees[f"{i}"] := n
+        self.start_plan(n, op.do == "delete")
+        return none
+    }
+    proc start_plan(n, alone) {
+        self.files += 1
+        self.size += n.size
+        if n.kind == "dir" { append(self.stack, {t: "plan", node: n, names: none, i: 0, alone: alone}) }
+        return none
+    }
+    proc plan(task) {
+        alloc n := task.node
+        self.now := n.from
+        if task.names == none {
+            # what is mounted in a folder is not part of it
+            if task.alone and n.from in self.bin.disks {
+                n.whole := false
+                self.error(n.from, "it is another disk")
+                return none
+            }
+            try {
+                task.names := read_dir(n.from)
+            } except e {
+                n.whole := false
+                self.error(n.from, sys.told(e))
+                return none
+            }
+        }
+        alloc deeper := []
+        alloc end := task.i + 200
+        loop task.i < length(task.names) and task.i < end {
+            alloc p := sys.join(n.from, task.names[task.i])
+            task.i += 1
+            alloc look := sys.look(p)
+            if look.kind == "" { continue }
+            alloc kid := self.node(p, look)
+            append(n.kids, kid)
+            append(deeper, kid)
+        }
+        if task.i < length(task.names) { append(self.stack, task) }
+        for kid in deeper { self.start_plan(kid, task.alone) }
+        return none
+    }
+    # Is there room for all of it?
+    proc room() {
+        for op in self.ops {
+            if op.do != "copy" { continue }
+            alloc space := none
+            try { space := disk_space(sys.parent(op.to)) } except e { }
+            if space != none and space.free < self.size {
+                self.question := {kind: "room", need: self.size, free: space.free, to: sys.parent(op.to)}
+            }
+            return none
+        }
+        return none
+    }
+
+    # --- copying ------------------------------------------------------------------
+
+    proc copy(task) {
+        alloc n := task.node
+        self.now := n.from
+        if n.kind == "?" { raise("it may not be read") }
+        if n.kind == "other" { raise("it is not a file that can be copied") }
+        if n.kind == "link" { raise("it is a link, which cannot be copied yet") }
+        if dict.get(task, "temp", "") != "" { return self.finish(task) }
+        alloc way := self.settle(task, n.from, n)
+        if way == "wait" { return none }
+        if way == "skip" {
+            self.pass(n)
+            return none
+        }
+        # it was looked at a while ago
+        alloc look := sys.look(n.from)
+        if look.kind == "" { raise("it is gone") }
+        if look.kind != n.kind { raise("something else has taken its place") }
+        if n.kind == "dir" {
+            self.files_done += 1
+            if way == "merge" {
+                alloc list := length(n.kids)
+                for i in 0..list {
+                    alloc kid := n.kids[list - 1 - i]
+                    append(self.stack, {t: "copy", node: kid, to: sys.join(task.to, sys.leaf(kid.from)), top: false, fresh: false})
+                }
+                return none
+            }
+            # nobody else looks in before it has its rights
+            self.place(task.to, proc() {
+                alloc mask := umask(63)
+                try { make_dir(task.to) } finally { umask(mask) }
+            })
+            self.arrived(task, n)
+            append(self.stack, {t: "folder end", to: task.to, mode: n.mode})
+            alloc count := length(n.kids)
+            for i in 0..count {
+                alloc kid := n.kids[count - 1 - i]
+                append(self.stack, {t: "copy", node: kid, to: sys.join(task.to, sys.leaf(kid.from)), top: false, fresh: true})
+            }
+            return none
+        }
+        part_number[0] += 1
+        alloc temp := sys.join(sys.parent(task.to), f".omg-part-{time_ms()}-{part_number[0]}")
+        if sys.there(temp) { raise("its place is taken") }
+        self.busy := {reads: none, writes: none, temp: "", count: 0, size: look.size}
+        self.busy.reads := file_open(n.from, "rb")
+        # a private file is private from its first byte on
+        alloc mask := umask(63)                # 0o077
+        try {
+            self.busy.writes := file_open(temp, "wb")
+            self.busy.temp := temp
+        } finally {
+            umask(mask)
+        }
+        task.t := "chunk"
+        append(self.stack, task)
+        return none
+    }
+    # Leave this one and all in it out of the counting.
+    proc pass(n) {
+        self.files_done += 1
+        self.size_done += n.size
+        for kid in n.kids { self.pass(kid) }
+        return none
+    }
+    proc chunk(task) {
+        alloc b := self.busy
+        alloc data := file_read(b.reads, CHUNK)
+        if length(data) > 0 {
+            file_write(b.writes, data)
+            b.count += length(data)
+            self.size_done += length(data)
+            append(self.stack, task)
+            return none
+        }
+        file_close(b.reads)
+        b.reads := none
+        alloc w := b.writes
+        b.writes := none
+        file_close(w)
+        alloc n := task.node
+        if b.count < b.size and sys.look(n.from).size >= b.size { raise("it could not be read to its end") }
+        if sys.look(b.temp).size != b.count { raise("the copy is not whole") }
+        self.rights(b.temp, n.mode)
+        sys.set_time(b.temp, n.mtime)
+        task.t := "copy"
+        task.temp := b.temp
+        return self.finish(task)
+    }
+    proc finish(task) {
+        alloc b := self.busy
+        alloc n := task.node
+        # the place may have been taken meanwhile
+        alloc way := self.settle(task, n.from, n)
+        if way == "wait" { return none }
+        if way == "skip" {
+            self.let_go()
+            self.pass(n)
+            return none
+        }
+        self.place(task.to, proc() { file_rename(b.temp, task.to) })
+        self.busy := none
+        self.files_done += 1
+        self.size_done += n.size - b.count      # it may have grown since it was counted
+        self.arrived(task, n)
+        return none
+    }
+    # Something new is at its place. What is in a new folder comes and
+    # goes with it, so only the folder is noted.
+    proc arrived(task, n) {
+        if dict.get(task, "fresh", false) == false { append(self.did, {did: "made", path: task.to, from: n.from}) }
+        if task.top { append(self.results, task.to) }
+        return none
+    }
+
+    # --- moving -------------------------------------------------------------------
+
+    proc move(task) {
+        alloc from := task.from
+        self.now := from
+        if from == task.to { return none }
+        alloc look := sys.look(from)
+        if look.kind == "" { raise("it is gone") }
+        if sys.is_root(from) or from in self.bin.disks { raise("this is a whole disk") }
+        if look.kind == "dir" and sys.inside(task.to, from) { raise("a folder cannot be put into itself") }
+        if task.top and dict.get(task.op, "parents", false) and is_dir(sys.parent(task.to)) == false { make_dir(sys.parent(task.to)) }
+        alloc way := sys.same_but_case(from, task.to) ? "go" : self.settle(task, from, look)
+        if way == "wait" or way == "skip" { return none }
+        if way == "merge" {
+            append(self.stack, {t: "left", from: from, mode: look.mode})
+            alloc names := read_dir(from)
+            alloc count := length(names)
+            for i in 0..count {
+                alloc name := names[count - 1 - i]
+                append(self.stack, {t: "move", from: sys.join(from, name), to: sys.join(task.to, name), top: false})
+            }
+            return none
+        }
+        alloc far := [false]
+        self.place_moved(task, far)
+        if far[0] {
+            # another disk: a copy, and then away with it
+            alloc n := self.node(from, look)
+            alloc marks := {errors: length(self.errors), skipped: self.skipped, did: length(self.did)}
+            append(self.stack, {t: "moved", node: n, marks: marks})
+            append(self.stack, {t: "crossed", node: n, to: task.to, top: task.top})
+            self.start_plan(n, true)
+            return none
+        }
+        append(self.did, {did: "moved", from: from, to: task.to})
+        if task.top { append(self.results, task.to) }
+        return none
+    }
+    proc place_moved(task, far) {
+        # Ask the disk first, with nothing in the bin yet.
+        if sys.there(task.to) == false or sys.same_but_case(task.from, task.to) {
+            try {
+                file_rename(task.from, task.to)
+            } except e {
+                if sys.is_far(e) == false { raise(sys.raw(e)) }
+                far[0] := true
+            }
+            return none
+        }
+        try {
+            self.place(task.to, proc() { file_rename(task.from, task.to) })
+        } except e2 {
+            if sys.is_far(e2) == false { raise(sys.raw(e2)) }
+            far[0] := true
+        }
+        return none
+    }
+    # The tree is known: copy it. What to do with what is in the way has
+    # been answered already.
+    proc crossed(task) {
+        alloc copying := {t: "copy", node: task.node, to: task.to, top: task.top}
+        if sys.there(task.to) { copying.how := "replace" }
+        append(self.stack, copying)
+        return none
+    }
+    # The copy is done. The original goes only if nothing of it was left
+    # out.
+    proc moved(task) {
+        alloc n := task.node
+        if length(self.errors) > task.marks.errors or self.skipped > task.marks.skipped {
+            self.error(n.from, "not all of it could be copied, so it is still here too")
+            return none
+        }
+        # taken back it is a move, not a copy
+        for i in task.marks.did..length(self.did) {
+            alloc d := self.did[i]
+            if d.did == "made" { self.did[i] := {did: "moved", from: d.from, to: d.path} }
+        }
+        self.clear_tree(n, false)
+        return none
+    }
+    # A folder whose things have moved into another.
+    proc left(task) {
+        if length(read_dir(task.from)) > 0 { return none }
+        remove_dir(task.from)
+        append(self.did, {did: "emptied", path: task.from, mode: task.mode})
+        return none
+    }
+
+    # --- deleting -----------------------------------------------------------------
+
+    # `all`: also what has changed since it was counted, because the
+    # whole thing is to go.
+    proc clear_tree(n, all) {
+        append(self.stack, {t: "clear", node: n, all: all, i: 0, top: true})
+        return none
+    }
+    proc clear(task) {
+        alloc n := task.node
+        if n.kind == "dir" and task.i < length(n.kids) {
+            alloc kid := n.kids[task.i]
+            task.i += 1
+            append(self.stack, task)
+            append(self.stack, {t: "clear", node: kid, all: task.all, i: 0, top: false})
+            return none
+        }
+        self.now := n.from
+        if task.all { self.files_done += 1 }
+        if task.all { self.size_done += n.size }
+        # what is in it could not go, and somebody has said why
+        for kid in n.kids { if kid.kept { n.kept := true } }
+        if n.whole == false or n.kept {
+            n.kept := true
+            return none
+        }
+        alloc look := sys.look(n.from)
+        if look.kind == "" { return none }
+        if task.all == false and n.kind != "dir" and (look.kind != n.kind or look.size != n.size and n.kind == "file" or look.mtime != n.mtime) {
+            raise("it has changed since it was copied, so it is still here too")
+        }
+        if look.kind != n.kind { raise("something else has taken its place") }
+        sys.remove(n.from, n.kind == "dir", task.top == false)
+        if task.top and self.at > 0 and dict.get(self.op, "note", "") != "" {
+            try { file_remove(self.op.note) } except e { }
+        }
+        return none
+    }
+}
+
+# What takes back a list of what was done: a list for a new job. That
+# job's own `did` brings it about again.
+proc undoing(did) {
+    alloc out := []
+    for i in 0..length(did) {
+        alloc d := did[length(did) - 1 - i]
+        if d.did == "made" or d.did == "back" {
+            append(out, {do: "bin", from: d.path})
+        } elif d.did == "moved" {
+            append(out, {do: "move", from: d.to, to: d.from, parents: true})
+        } elif d.did == "binned" {
+            append(out, {do: "back", entry: d.entry})
+        } else {
+            append(out, {do: "make", to: d.path, mode: d.mode, quiet: true})
+        }
+    }
+    return out
+}
