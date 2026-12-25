@@ -520,6 +520,37 @@ else
     assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
 fi
 
+# === FAT Disks ==============================================================
+section "OMG-OS: FAT disks and partitions"
+
+# The kernel's own code for that, as a Linux program that has a file for a disk.
+{
+    cat tests/raw/lib.omg
+    sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
+    cat tools/os/kernel/fs.omg tools/os/kernel/fat.omg tools/os/kernel/mount.omg tests/os/fat.omg
+} > "$OS_W/fat.omg"
+fat_out=$("$OMG_NATIVE" --build --raw "$OS_W/fat.omg" "$OS_W/fat" 2>&1)
+if [ "$(file_magic "$OS_W/fat")" != 7f454c46 ]; then
+    fail "tests/os/fat.omg builds" "$fat_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/fat.omg builds (not run here)"
+elif ! PATH="$PATH:/usr/sbin:/sbin" command -v mkfs.fat >/dev/null || ! command -v mcopy >/dev/null; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "dosfstools and mtools are installed" "OMG_OS_REQUIRE_QEMU is set and there is no mkfs.fat or mcopy"
+    else
+        echo "  (skipped: dosfstools and mtools are not installed)"
+    fi
+else
+    fat_out=$(tests/os/fat.sh "$OS_W/fat" "$OS_W/fat-images" 2>&1)
+    assert_contains "thousands of random changes, and Linux finds the same on the disk" "ok random changes" "$fat_out"
+    assert_contains "and so when it gets full" "ok until it is full" "$fat_out"
+    assert_contains "a power cut at any moment loses nothing that was there" "ok power cuts" "$fat_out"
+    assert_contains "a damaged disk does no harm" "ok damaged disks" "$fat_out"
+    assert_contains "nor do full memory, a full table, bad addresses and the like" "ok special cases" "$fat_out"
+    assert_contains "partitions are where sfdisk puts them" "ok partitions" "$fat_out"
+    assert_contains "a volume covers the directory it is mounted on" "ok two volumes" "$fat_out"
+fi
+
 # === Custom --kernel Mode ====================================================
 section "OMG-OS: Custom --kernel mode"
 

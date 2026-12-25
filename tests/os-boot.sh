@@ -118,6 +118,7 @@ osb_type() {
             ' ') key=spc ;;
             '.') key=dot ;;
             '-') key=minus ;;
+            '_') key=shift-minus ;;
             '/') key=slash ;;
             '(') key=shift-9 ;;
             ')') key=shift-0 ;;
@@ -1170,6 +1171,136 @@ assert_eq "and nothing was written to the other one" "0" "$?"
 osb_failing stick "USB port 1" usb-storage,drive=os,bus=usb.0,port=1 -device qemu-xhci,id=usb
 }
 
+# === Disks from other systems ===============================================
+osb_part_fat() {
+section "OMG-OS: disks made on Linux"
+export PATH="$PATH:/usr/sbin:/sbin" LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1
+if ! command -v mkfs.fat >/dev/null || ! command -v mcopy >/dev/null || ! command -v sfdisk >/dev/null; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "dosfstools, mtools and fdisk are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is not there"
+    else
+        echo "  (skipped: dosfstools, mtools or fdisk is not installed)"
+    fi
+    return
+fi
+
+# A stick with one FAT32 partition, and a disk with GPT, whose second partition
+# is FAT16. Both have files from here.
+osb_d="$OSB_W/fat"
+mkdir -p "$osb_d/linux/Some Folder" "$osb_d/stick" "$osb_d/disk"
+echo "hello from Linux" > "$osb_d/linux/hello.txt"
+echo "a line from Linux" > "$osb_d/from-linux.txt"
+cp "$osb_d/linux/hello.txt" "$osb_d/linux/Some Folder/A long name for a text.txt"
+head -c 3000000 "$osb_img" > "$osb_d/linux/big.bin"
+truncate -s 64M "$osb_d/stick.img"
+truncate -s 40M "$osb_d/disk.img"
+printf 'label: dos\nstart=2048,type=c\n' | sfdisk -q "$osb_d/stick.img"
+printf 'label: gpt\nstart=2048,size=4096,type=U\nstart=6144,size=40960\nstart=47104,type=L\n' | sfdisk -q "$osb_d/disk.img"
+mkfs.fat -F 32 -s 1 -n "MY STICK" --offset 2048 "$osb_d/stick.img" 64512 >/dev/null 2>&1
+mkfs.fat -F 16 -n DATA --offset 6144 "$osb_d/disk.img" 20480 >/dev/null 2>&1
+mcopy -s -i "$osb_d/stick.img@@1M" "$osb_d/linux/"* ::/
+mcopy -i "$osb_d/disk.img@@3M" "$osb_d/from-linux.txt" ::/
+
+# A program that changes a lot, and one in raw mode that makes the system calls.
+"$OMG_NATIVE" --build tests/fixtures/os/ufat.omg "$osb_d/ufat" >/dev/null 2>&1
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/umounts.omg; } > "$osb_d/umounts.omg"
+"$OMG_NATIVE" --build --raw "$osb_d/umounts.omg" "$osb_d/umounts" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$osb_d/ufat=bin/ufat" --add "$osb_d/umounts=bin/umounts" "$osb_d/os" 2>&1)
+assert_contains "an image with programs for that" "14 files" "$osb_build"
+
+# osb_fsck <image> <MiB where it starts> <MiB>: what fsck.fat says about a
+# partition, without its version and the line that counts the files.
+osb_fsck() {
+    dd if="$1" of="$1.part" bs=1M skip="$2" count="$3" status=none
+    fsck.fat -n "$1.part" 2>&1 | grep -v '^fsck\.fat \|: .* files, .* clusters$'
+}
+
+# "slow" is the same stick, but takes only 1 MB in a second.
+osb_start fat "$osb_d/os.img" -M q35 "${osb_audio[@]}" -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -blockdev "driver=raw,node-name=stick,file.driver=file,file.filename=$osb_d/stick.img" \
+    -object throttle-group,id=group,x-bps-write=1000000 \
+    -blockdev driver=throttle,node-name=slow,throttle-group=group,file=stick \
+    -device usb-storage,id=st1,drive=stick,bus=usb.0 \
+    -drive "if=none,id=gpt,format=raw,file=$osb_d/disk.img" -device ide-hd,drive=gpt,bus=ide.1
+osb_wait '^\[TERM\] sdc1, 63 MiB, FAT32, MY_STICK is at /media/MY_STICK$'
+assert_eq "what is on a stick turns up in /media" "0" "$?"
+osb_type "lsdisk"
+osb_wait '^\[TERM\]     sdb2, 20 MiB, FAT16, DATA$'
+assert_eq "partitions of other disks are listed" "0" "$?"
+osb_type "ufat change /media/MY_STICK"
+osb_wait '^\[TERM\] change ok$'
+assert_eq "a program makes, changes and removes files there" "0" "$?"
+osb_type "ufat list /media/MY_STICK"
+osb_wait '^\[TERM\] list ok$'
+assert_eq "and reads them all" "0" "$?"
+"$osb_d/ufat" change "$osb_d/linux" > "$osb_d/change.txt"
+"$osb_d/ufat" list "$osb_d/linux" | sed 's/[^ -~]/?/g' > "$osb_d/list.txt"
+assert_eq "they are what the same program makes on Linux" "$(cat "$osb_d/list.txt")" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] .*ufat list /,/^\[TERM\] list ok$/p' | sed '1d; s/^\[TERM\] //')"
+osb_type "ufat mounts /media/MY_STICK"
+osb_wait '^\[TERM\] /dev/sdc1 /media/MY_STICK vfat rw 0 0$'
+assert_eq "/proc/mounts has it as on Linux" "0" "$?"
+osb_type "umounts"
+osb_wait '^\[TERM\] mounts done$'
+assert_eq "mount and the calls around it do as on Linux" "$(cat tests/fixtures/os/umounts.out)" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] .*\$ umounts$/,/^\[TERM\] mounts done$/p' | sed '1d; s/^\[TERM\] //')"
+
+# A program goes to the stick and comes back, and is still one.
+osb_type "cp /bin/umounts /media/MY_STICK/tool"
+osb_type "mv /media/MY_STICK/tool /tool"
+osb_wait '^\[TERM\] Renamed' && osb_type "cd /" && osb_type "./tool" && osb_wait '^\[TERM\] mounts done$' 2
+assert_eq "a program that is moved to another disk can be run there" "0" "$?"
+
+# Pulled out with nothing going on, a moment after the last change.
+osb_type "cd /media/MY_STICK"
+osb_type "mv /notes.txt notes.txt"
+osb_wait '^\[TERM\] Renamed' 2
+sleep 2
+osb_monitor "device_del st1"
+osb_wait '^\[TERM\] /media/MY_STICK was pulled out$'
+assert_eq "the stick is pulled out" "0" "$?"
+assert_eq "fsck.fat finds nothing wrong on it" "" "$(osb_fsck "$osb_d/stick.img" 1 63)"
+"$OSB_W/image" get "$osb_d/os.img" readme.txt "$osb_d/readme.txt" >/dev/null
+mcopy -s -n -i "$osb_d/stick.img@@1M" '::*' "$osb_d/stick/"
+assert_eq "a file from the other disk is there" "OMG-OS" "$(grep -o -m 1 'OMG-OS' "$osb_d/stick/notes.txt")"
+rm -f "$osb_d/stick/notes.txt"
+mv "$osb_d/linux/Straße nach Köln/smile 😀" "$osb_d/linux/Straße nach Köln/smile __"    # as mtools says it
+assert_eq "and Linux finds everything else as it should be" "" "$(diff -r "$osb_d/linux" "$osb_d/stick" 2>&1 | head -n 5)"
+
+# Linux changes something, and then it is pulled out while it is being written to.
+echo "changed on Linux" > "$osb_d/hello.txt"
+mcopy -o -i "$osb_d/stick.img@@1M" "$osb_d/hello.txt" ::/hello.txt
+osb_monitor "device_add usb-storage,id=st2,drive=slow,bus=usb.0"
+osb_wait '^\[TERM\] sdc1, .* is at /media/MY_STICK$' 2 && osb_type "cat /media/MY_STICK/hello.txt" \
+    && osb_wait '^\[TERM\] changed on Linux$'
+assert_eq "plugged in again, it has what Linux changed" "0" "$?"
+osb_type "cp /media/MY_STICK/big.bin /media/MY_STICK/copy.bin"
+osb_wait '^\[TERM\] .*copy.bin$'
+sleep 1
+osb_monitor "device_del st2"
+osb_wait '^\[TERM\] /media/MY_STICK/.*\.bin: '
+assert_eq "pulled out while a file is copied, that is an error" "0" "$?"
+osb_wait '^\[TERM\] /media/MY_STICK was pulled out' 2
+osb_wrong=$(osb_fsck "$osb_d/stick.img" 1 63 | grep -v '^ *$\|^Dirty bit is set\|^ Automatically removing dirty bit\|^Reclaimed .* unused cluster\|^Leaving filesystem unchanged\|^Free cluster summary\|^  Auto-correcting\|^There are differences between boot\|^This is mostly harmless\|^  65:01/00$\|^  Not automatically fixing this\|^FATs differ but appear to be intact\|^  Using first FAT')
+assert_eq "and at most room is lost by it" "" "$osb_wrong"
+osb_monitor "device_add usb-storage,id=st3,drive=stick,bus=usb.0"
+osb_wait '^\[TERM\] It was pulled out while in use and should be checked\.$'
+assert_eq "the next time it says so" "0" "$?"
+osb_type "cat /media/MY_STICK/hello.txt"
+osb_wait '^\[TERM\] changed on Linux$' 2
+assert_eq "and the files are there" "0" "$?"
+osb_type "mount sdb2 /data"
+osb_wait '^\[TERM\] /data: FAT16 on sdb2, ' && osb_type "write /data/last.txt before the end" \
+    && osb_wait '^\[TERM\] Saved' && osb_type "shutdown" && osb_gone
+assert_eq "the machine is switched off with a disk in use" "0" "$?"
+osb_stop
+assert_eq "fsck.fat finds nothing wrong on that either" "" "$(osb_fsck "$osb_d/disk.img" 3 20)"
+mcopy -s -n -i "$osb_d/disk.img@@3M" '::*' "$osb_d/disk/"
+assert_eq "and it has all files" "a line from Linux|twelve bytes|before the end" \
+    "$(cat "$osb_d/disk/from-linux.txt")|$(cat "$osb_d/disk/b")|$(cat "$osb_d/disk/last.txt")"
+}
+
 # === Power cuts =============================================================
 osb_part_power() {
 section "OMG-OS: the power goes while a program writes"
@@ -1376,7 +1507,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks power network uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat power network uefi sound panic broken
 
 trap - PIPE
 fi
