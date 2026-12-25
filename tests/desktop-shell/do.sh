@@ -65,6 +65,7 @@ pinned = ["echo"]' ;;
 pinned = ["echo", "paint"]' ;;
     hindi) settings <<< 'layout = "in-hi"' ;;
     khmer) settings <<< 'layout = "kh"' ;;
+    vietnamese) settings <<< 'layout = "vn"' ;;
     korean) settings <<< 'layout = "kr"' ;;
     chinese) settings <<< 'layout = "cn"' ;;
     japanese) settings <<< 'layout = "jp"' ;;
