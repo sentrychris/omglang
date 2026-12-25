@@ -5,9 +5,18 @@
 # that and hardware needs microseconds, not ticks of ten milliseconds.
 #
 # The clock is the CPU's time stamp counter, measured against the counter
-# inside the PIT, which runs whether or not anyone takes its interrupts.
+# inside the PIT, which runs whether or not anyone takes its interrupts. Newer
+# chipsets can have the PIT switched off; then the clock that keeps the time of
+# day, the RTC, has to do.
 
 alloc tsc_per_us       := 0
+alloc pit_runs         := 0       # 0: switched off, its counter stands still
+
+alloc RTC_A            := 0x0A
+alloc RTC_B            := 0x0B
+alloc RTC_C            := 0x0C
+alloc RTC_B_PERIODIC   := 0x40
+alloc RTC_HZ           := 1024
 
 # What channel 0 of the PIT has counted down to. In the mode that pit_init
 # sets it goes from the divisor to 0 in steps of two, twice for each tick.
@@ -20,8 +29,21 @@ proc pit_counter() {
     return (hi << 8) | lo
 }
 
+# It takes a microsecond or more to look at it, so it moves within a few looks.
+proc pit_counts() {
+    alloc first := pit_counter()
+    alloc looks := 1000
+    loop looks > 0 {
+        if pit_counter() != first {
+            return 1
+        }
+        looks -= 1
+    }
+    return 0
+}
+
 # TSC cycles in a microsecond, measured over about 2 ms.
-proc timing_measure() {
+proc timing_measure_pit() {
     alloc reload := __udiv(PIT_BASE_HZ, pit_hz)
     alloc want := __udiv(2 * 2 * PIT_BASE_HZ, 1000)
     alloc seen := 0
@@ -44,21 +66,66 @@ proc timing_measure() {
     return __udiv(cycles * __udiv(PIT_BASE_HZ, 1000), __udiv(seen, 2) * 1000)
 }
 
+# Wait for the RTC to say that another 1/1024 s is over. Reading that takes the
+# flag away. Returns 0 when it does not come.
+proc rtc_next_period() {
+    alloc looks := 100_000
+    loop looks > 0 {
+        if (cmos_read(RTC_C) & RTC_B_PERIODIC) != 0 {
+            return 1
+        }
+        looks -= 1
+    }
+    return 0
+}
+
+# The same measured with the RTC, over 1/64 s. Its interrupt line, IRQ 8, stays
+# masked in the PIC.
+proc timing_measure_rtc() {
+    alloc a := cmos_read(RTC_A) & 0x7F
+    alloc b := cmos_read(RTC_B)
+    cmos_write(RTC_A, 0x26)             # 32768 Hz crystal, 1024 periods a second
+    cmos_write(RTC_B, b | RTC_B_PERIODIC)
+    cmos_read(RTC_C)
+    alloc left := RTC_HZ >> 6
+    alloc running := rtc_next_period()
+    alloc t0 := __rdtsc()
+    loop left > 0 and running != 0 {
+        running := rtc_next_period()
+        left -= 1
+    }
+    alloc cycles := __rdtsc() - t0
+    cmos_write(RTC_B, b)
+    cmos_write(RTC_A, a)
+    cmos_read(RTC_C)
+    if running == 0 {
+        return 0
+    }
+    return __udiv(cycles << 6, 1_000_000)
+}
+
 # If the machine stalls between two looks at the PIT (a virtual machine that is
 # not running, say) the counter wraps unseen and the CPU looks too fast, never
-# too slow. So the smallest of three measurements is the right one.
+# too slow. So the smallest of three measurements is the right one. A period of
+# the RTC that is over unseen has the same effect.
 proc timing_init() {
+    pit_runs := pit_counts()
     alloc best := 0
     alloc i := 0
     loop i < 3 {
-        alloc m := timing_measure()
+        alloc m := 0
+        if pit_runs != 0 {
+            m := timing_measure_pit()
+        } else {
+            m := timing_measure_rtc()
+        }
         if m > 0 and (best == 0 or m < best) {
             best := m
         }
         i += 1
     }
     if best == 0 {
-        best := 4000        # no usable PIT: rather wait too long than too short
+        best := 4000        # no usable clock: rather wait too long than too short
     }
     tsc_per_us := best
     return best

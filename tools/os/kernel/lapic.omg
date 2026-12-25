@@ -1,0 +1,153 @@
+# tools/os/kernel/lapic.omg
+#
+# The 100 Hz clock for PCs whose old timer chip, the 8254, is switched off:
+# newer Intel chipsets can stop it to save power, and firmware does so when it
+# starts a system through UEFI. Every x86-64 processor has a timer of its own,
+# in its local interrupt controller (local APIC). It is only used when the 8254
+# does not count or its interrupt does not arrive.
+#
+# It raises the same vector as IRQ 0, so the scheduler sees no difference. How
+# fast it runs is not written down anywhere; it is measured against the time
+# stamp counter, which timing.omg has measured against the 8254 or the RTC.
+
+# === Registers ==============================================================
+
+alloc MSR_APIC_BASE    := 0x1B
+alloc APIC_BASE_ON     := 0x800
+alloc APIC_BASE_X2     := 0x400           # reached through MSRs, not memory
+alloc MSR_X2APIC       := 0x800
+
+alloc LAPIC_TPR        := 0x080
+alloc LAPIC_EOI        := 0x0B0
+alloc LAPIC_SVR        := 0x0F0
+alloc LAPIC_ISR32      := 0x110           # in service: vectors 32 to 63
+alloc LAPIC_LVT_TIMER  := 0x320
+alloc LAPIC_LVT_LINT0  := 0x350
+alloc LAPIC_LVT_LINT1  := 0x360
+alloc LAPIC_COUNT      := 0x380
+alloc LAPIC_CURRENT    := 0x390
+alloc LAPIC_DIVIDE     := 0x3E0
+
+alloc LVT_MASKED       := 0x10000
+alloc LVT_PERIODIC     := 0x20000
+alloc LVT_EXTINT       := 0x700
+alloc LVT_NMI          := 0x400
+
+# === Globals ================================================================
+
+alloc lapic_regs       := 0               # where they are; 0 in x2APIC mode
+alloc lapic_ticks      := 0               # 1: the clock is this timer
+
+proc lapic_read(reg) {
+    if lapic_regs == 0 {
+        return cpu_rdmsr(MSR_X2APIC + __lsr(reg, 4))
+    }
+    return __peek32(lapic_regs + reg)
+}
+
+proc lapic_write(reg, value) {
+    if lapic_regs == 0 {
+        return cpu_wrmsr(MSR_X2APIC + __lsr(reg, 4), value)
+    }
+    __poke32(lapic_regs + reg, value)
+    return 0
+}
+
+# Find the controller and switch it on, still passing on what the 8259 brings.
+proc lapic_init() {
+    if (cpu_cpuid_reg(1, 0, 3) & 0x200) == 0 {
+        return 0
+    }
+    alloc base := cpu_rdmsr(MSR_APIC_BASE)
+    if (base & APIC_BASE_ON) == 0 {
+        cpu_wrmsr(MSR_APIC_BASE, base | APIC_BASE_ON)
+        base := cpu_rdmsr(MSR_APIC_BASE)
+        if (base & APIC_BASE_ON) == 0 {
+            return 0
+        }
+    }
+    if (base & APIC_BASE_X2) == 0 {
+        lapic_regs := vmm_map_device(base & PTE_ADDR_MASK, PAGE_SIZE)
+        if lapic_regs == 0 {
+            return 0
+        }
+    }
+    lapic_write(LAPIC_SVR, 0x12F)               # on; stray interrupts to vector 47
+    lapic_write(LAPIC_LVT_LINT0, LVT_EXTINT)
+    lapic_write(LAPIC_LVT_LINT1, LVT_NMI)
+    lapic_write(LAPIC_TPR, 0)
+    return 1
+}
+
+# Make the processor's own timer the clock. Returns 0 if there is none.
+proc lapic_clock_start() {
+    if lapic_init() == 0 {
+        return 0
+    }
+    # How far does it count in a fiftieth of a second?
+    lapic_write(LAPIC_DIVIDE, 0x3)              # one step for 16 of the bus clock
+    lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)
+    alloc flags := hal_irq_save()
+    alloc t0 := __rdtsc()
+    lapic_write(LAPIC_COUNT, 0xFFFFFFFF)
+    udelay(20_000)
+    alloc counted := 0xFFFFFFFF - lapic_read(LAPIC_CURRENT)
+    alloc cycles := __rdtsc() - t0
+    alloc tick_us := __udiv(1_000_000, pit_hz)
+    alloc count := __udiv(counted * tick_us * tsc_per_us, cycles)
+    if count == 0 {
+        hal_irq_restore(flags)
+        return 0
+    }
+    __outb(PIC1_DATA, __inb(PIC1_DATA) | 0x01)  # no more from the 8254
+    lapic_ticks := 1
+    lapic_write(LAPIC_LVT_TIMER, LVT_PERIODIC | 32)
+    lapic_write(LAPIC_COUNT, count)
+    hal_irq_restore(flags)
+    return 1
+}
+
+# For vector 32: whether this timer raised it, and not a task that yields.
+proc lapic_take_tick() {
+    if (lapic_read(LAPIC_ISR32) & 1) == 0 {
+        return 0
+    }
+    lapic_write(LAPIC_EOI, 0)
+    return 1
+}
+
+# === Which Clock ============================================================
+
+# Before interrupts are on, once the kernel's page tables are in use.
+proc clock_init() {
+    if pit_runs == 0 and lapic_clock_start() == 0 {
+        kernel_panic("this machine has no timer that the kernel can use")
+    }
+    return 0
+}
+
+# Once interrupts are on: a clock that counts is no use if its interrupt gets
+# lost on the way.
+proc clock_check() {
+    alloc t0 := pit_ticks
+    alloc deadline := deadline_us(200_000)
+    loop pit_ticks == t0 and deadline_passed(deadline) == 0 {
+        __pause()
+    }
+    if pit_ticks == t0 and lapic_ticks == 0 {
+        ser_puts("[OMG-OS] WARN: the 8254 timer runs but its interrupt does not arrive")
+        ser_nl()
+        lapic_clock_start()
+    }
+    ser_puts("[OMG-OS] Clock: 100 Hz from ")
+    if lapic_ticks != 0 {
+        ser_puts("the processor's own timer")
+    } else {
+        ser_puts("the 8254")
+    }
+    ser_puts(", ")
+    ser_dec(tsc_per_us)
+    ser_puts(" TSC cycles in a microsecond")
+    ser_nl()
+    return pit_ticks != t0
+}
