@@ -1,0 +1,171 @@
+;;;omg
+
+# tools/unix/lib/names.omg: questions to name servers, for host.
+#
+# Programs that only want to connect to a machine have no need of this: dns_lookup
+# and tcp_connect ask the system. This is for looking at what a server says.
+
+import "../../lib/address.omg" as address
+import "../../names/message.omg" as message
+import "cmd.omg" as cmd
+import "proc.omg" as processes
+import "std/str" as str
+
+alloc SETTINGS := "/etc/resolv.conf"
+alloc LARGEST := 65536
+
+# Who is asked on this machine, and what is tried behind a name without a dot.
+proc settings() {
+    alloc out := {servers: [], search: []}
+    for line in cmd.fields_of(processes.text_of(SETTINGS), "\n") {
+        alloc words := processes.words(line)
+        if length(words) < 2 { continue }
+        if words[0] == "nameserver" and address.read(words[1]) != none { append(out.servers, words[1]) }
+        if words[0] == "search" or words[0] == "domain" { out.search := words[1:] }
+    }
+    if length(out.servers) == 0 { append(out.servers, "127.0.0.1") }
+    return out
+}
+
+# How it is asked: `port`, `wait` in milliseconds, `tries`, `stream` (over TCP) and
+# `recursive`: the server is to ask others.
+#
+# What a server says about a name, as message.read has it; none when it does not
+# answer. Over UDP somebody else could answer: it has to come from the server, with our
+# number and our question.
+proc ask(server, name, kind, how) {
+    alloc r := random_bytes(2)
+    alloc id := r[0] * 256 + r[1]
+    alloc question := message.write({id: id, flags: how.recursive ? message.ASK_OTHERS : 0, questions: [{name: name, kind: kind}]})
+    proc fits(m) {
+        return m != none and m.id == id and (m.flags & message.ANSWER) != 0 and length(m.questions) == 1 and
+            message.low(m.questions[0].name) == message.low(name) and m.questions[0].kind == kind
+    }
+    alloc m := none
+    if not how.stream {
+        m := by_packet(server, question, how, fits)
+        if m == none or (m.flags & message.CUT) == 0 { return m }
+        # There was no room for all of it.
+    }
+    m := by_stream(server, question, how)
+    return fits(m) ? m : none
+}
+
+proc by_packet(server, question, how, fits) {
+    alloc h := udp_open(length(address.read(server)) == 16 ? "::" : "0.0.0.0", 0)
+    udp_set(h, {errors: true})
+    alloc me := address.read(server)
+    try {
+        for _ in 0..how.tries {
+            try { udp_send(h, question, server, how.port) } except e { continue }
+            alloc until := clock_ms() + how.wait
+            loop clock_ms() < until {
+                alloc got := udp_recv(h, until - clock_ms())
+                if got == none {
+                    # Nobody is there: no need to wait for the rest of the time.
+                    if udp_error(h) != none { return none }
+                    continue
+                }
+                if address.read(got[1]) != me or got[2] != how.port { continue }
+                alloc m := message.read(got[0])
+                if fits(m) { return m }
+            }
+        }
+    } finally { tcp_close(h) }
+    return none
+}
+
+# Over TCP the length of a message comes before it.
+proc by_stream(server, question, how) {
+    alloc h := none
+    try { h := tcp_connect(server, how.port, how.wait) } except e { return none }
+    alloc until := clock_ms() + how.wait
+    alloc all := to_bytes([])
+    try {
+        alloc out := to_bytes([length(question) >> 8, length(question) & 255]) + question
+        alloc at := 0
+        loop at < length(out) { at += tcp_write(h, out, at) }
+        loop length(all) < 2 or length(all) < 2 + message.half(all, 0) {
+            alloc left := until - clock_ms()
+            if left <= 0 or length(tcp_poll([h], [], left)[0]) == 0 { return none }
+            alloc more := tcp_read(h, LARGEST)
+            if length(more) == 0 { return none }
+            all := all + more
+        }
+    } except e { return none } finally { tcp_close(h) }
+    return message.read(all[2:2 + message.half(all, 0)])
+}
+
+# --- records as text ----------------------------------------------------------------
+
+# Kinds by name, those of message.omg and some that are only shown here.
+alloc CAA := 257
+alloc KINDS := {
+    SSHFP: 44, DS: 43, DNSKEY: 48, RRSIG: 46, TLSA: 52, SVCB: 64, HTTPS: 65, NAPTR: 35, HINFO: 13, CAA: CAA,
+    DNAME: message.DNAME, NSEC: message.NSEC
+}
+
+proc kind_of(text) {
+    alloc big := str.to_upper(text)
+    if has_key(message.KINDS, big) { return message.KINDS[big] }
+    if has_key(KINDS, big) { return KINDS[big] }
+    alloc digits := big[:4] == "TYPE" ? big[4:] : big
+    if cmd.digits(digits) and length(digits) <= 5 and int(digits) < 65536 { return int(digits) }
+    return none
+}
+
+proc kind_name(kind) {
+    for names in [message.KINDS, KINDS] {
+        for name in names {
+            if names[name] == kind { return name }
+        }
+    }
+    return f"TYPE{kind}"
+}
+
+# With a dot at the end, since it goes on from the root of all names.
+proc dotted(name) { return name + "." }
+
+# What a record says.
+proc data_text(r) {
+    alloc d := r.data
+    match r.kind {
+        case message.A, message.AAAA {
+            if length(d) == (r.kind == message.A ? 4 : 16) { return address.text(d) }
+        }
+        case message.NS, message.CNAME, message.PTR, message.DNAME { return dotted(message.name_in(r)) }
+        case message.MX { return f"{message.half(d, 0)} {dotted(message.name_in(r))}" }
+        case message.SRV { return f"{message.half(d, 0)} {message.half(d, 2)} {message.half(d, 4)} {dotted(message.name_in(r))}" }
+        case message.SOA {
+            alloc whole := bytes_repeat(0, message.HEAD) + d
+            alloc [first, next] := message.name_at(whole, message.HEAD)
+            alloc [second, at] := message.name_at(whole, next)
+            return list_join([dotted(first), dotted(second)] + [f"{message.word(whole, at + i * 4)}" for i in 0..5], " ")
+        }
+        case message.TXT {
+            alloc out := []
+            alloc at := 0
+            loop at < length(d) {
+                append(out, quoted(d[at + 1:at + 1 + d[at]]))
+                at += 1 + d[at]
+            }
+            return list_join(out, " ")
+        }
+        case CAA {
+            if length(d) >= 2 and 2 + d[1] <= length(d) { return f"{d[0]} {bytes_text(d[2:2 + d[1]])} {quoted(d[2 + d[1]:])}" }
+        }
+    }
+    # As RFC 3597 writes what nobody has a form for.
+    return f"\\# {length(d)}" + (length(d) == 0 ? "" : " " + str.to_upper(list_join([hex(b + 256)[1:] for b in d], "")))
+}
+
+proc quoted(bytes) { return "\"" + bytes_text(bytes) + "\"" }
+
+# No terminal obeys what is in it.
+proc bytes_text(bytes) {
+    alloc out := []
+    for b in bytes {
+        append(out, b == 34 or b == 92 ? "\\" + chr(b) : b < 32 or b > 126 ? "\\" + f"{1000 + b}"[1:] : chr(b))
+    }
+    return list_join(out, "")
+}

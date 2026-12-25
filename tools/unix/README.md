@@ -58,6 +58,7 @@ mistake, never ignored.
 | `gzip`, `gunzip`, `zcat` | `-c -d -f -k -l -n -N -q -r -S ENDING -t -v -1`...`-9` | Only gzip; the others have commands of their own |
 | `head` | `-n LINES -c BYTES -q -v -z`, `-5` | `-n -5`: all but the last five |
 | `hex` | | A small one, made to be read: bytes and letters side by side |
+| `host` | `-t KIND -a -r -T -p PORT -R TIMES -W SECONDS -4 -6 NAME [SERVER]` | Asks name servers. See [the network](#the-network) |
 | `hostname` | `-s` | Only says it |
 | `id`, `whoami` | `-u -g -G -n` | `id NAME` says it about somebody else |
 | `iconv` | `-f SET -t SET -c -l -s -o FILE`, `//TRANSLIT`, `//IGNORE` | About 60 character sets, among them those of Windows, DOS and the Macintosh, Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR, Big5 and GB 18030 |
@@ -247,6 +248,12 @@ packet that is too large to leave this machine is shown at `here`. On Linux, `pi
 With `-u` nobody says that a port is open, because there are no connections:
 `nc -u -z` ends with 0 when nobody has refused for a second.
 
+`host` asks the servers in `/etc/resolv.conf`, or the one that you name, and
+writes what they say as BIND's `host` does. It does not check signatures, has no `-v`
+and `-l`, and writes kinds of records that are rare as bytes. Programs that look for a
+machine also know `/etc/hosts`, and names that end in `.local`; `host` finds those only
+if a server does.
+
 `ip`, `ss` and `net` read `/proc/net`. Ports have names where `/etc/services`
 is a list of them; on OMG OS a folder has that name, so ports are numbers there.
 For trying them out, `PROC_ROOT` in the environment names another folder for
@@ -347,8 +354,7 @@ lie on the disk.
 `truncate`, `link`, `mkfifo`, `nice` or `stty` yet: OMG has no calls for
 these.
 
-There is no `host` yet. An address of IPv6 in `https://[...]/` has never been
-tried with a real server.
+An address of IPv6 in `https://[...]/` has never been tried with a real server.
 
 ## Going through folders
 
@@ -370,7 +376,8 @@ runs, and these in none of 1,900.
 `tests/run.sh unix` runs the scripts in `tests/unix/` and compares what they
 print with what the GNU commands printed for the same scripts. `curl` and `wget`
 talk to [`webserver.omg`](../../tests/unix/webserver.omg) there, a server that also
-does what servers should not do and writes down what it was asked.
+does what servers should not do and writes down what it was asked, and `host` to
+[`nameserver.omg`](../../tests/unix/nameserver.omg).
 
 `tests/run.sh os-unix` runs the same scripts inside OMG OS, in QEMU and in
 its own shell. Their answers are the same there, except where the system
