@@ -1,7 +1,9 @@
 # What U-Boot does on the first card. It becomes omgos/start.scr:
 #   mkimage -A arm64 -T script -C none -d start.cmd start.scr
 echo OMG OS for the RG35XXSP
-gpio set PI11
+# Two lights: PI11 alone says that U-Boot runs, both that the kernel is being
+# read, PI12 (green) alone that the kernel has begun.
+gpio set PI12
 setenv screen a
 setenv screen_sure 0
 # Written by the program itself: which of the two kinds of screen, and
