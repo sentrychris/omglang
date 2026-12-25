@@ -283,6 +283,12 @@ oss_keys tab a d a spc shift-l tab tab 1 2 3 tab spc ctrl-s
 oss_check filled "what is typed into the form is saved"
 oss_keys ctrl-q
 oss_check closed "and closing it asks nothing"
+oss_check letters "the file manager opens another folder"
+oss_keys ctrl-a ctrl-c ctrl-v
+oss_check copied "it copies a file"
+oss_keys ctrl-z
+oss_check back "and takes it back"
+oss_keys ctrl-q
 oss_check terminal "a terminal opens"
 oss_keys a d m i n ret
 oss_check password "admin asks for the password"
@@ -370,6 +376,9 @@ assert_eq "the picture is of the whole screen, and hers" "1024x768 ada" \
     "$(oss_file check/screen.png | od -An -tu1 -j 16 -N 8 | awk '{ print $3 * 256 + $4 "x" $7 * 256 + $8 }') $(oss_file check/pictures | awk '{ print $3 }')"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
     "$(oss_file check/files.out | diff tests/unix/files.expected - | head -n 20)"
+assert_eq "nothing else is left in that folder" "to Bob (2).txt
+to Bob.txt
+to Bob.txt" "$(oss_file check/letters)"
 assert_eq "a program compiled on OMG OS runs there" "compiled here: 42" "$(oss_file check/hello.out)"
 assert_eq "and so does one that omg-pkg builds and installs" "hi 0.1.0 is installed: hi|Hello|hi 0.1.0 (home): hi|" \
     "$(oss_file check/package.out | tail -n 3 | tr '\n' '|')"
