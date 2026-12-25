@@ -2,7 +2,7 @@
 
 A **64-bit bare-metal x86-64 operating system** written **100% in OMG** — with **zero C compiler, zero NASM/GAS assembler, zero linker, and zero external bootloader**.
 
-Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from 8 modular kernel files, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 10 starter OMG scripts and docs, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
+Running a single OMG script (`tools/os/build_os.omg`) uses OMG's own native x86-64 compiler backend to emit a flat 64-bit kernel binary from 9 modular kernel files, assembles a 2-stage BIOS bootloader (16-bit Real Mode → VESA VBE 32-bit Linear Framebuffer → Unreal Mode loader → 32-bit Protected Mode → 4 GiB identity paging → 64-bit Long Mode) from raw opcodes, formats a persistent 15 MiB **OMGFS v1** disk partition pre-loaded with 10 starter OMG scripts and docs, and writes both a 16 MiB raw disk image (`omgos.img`) and a Microsoft Fixed VHD (`omgos.vhd`) ready to boot in **VirtualBox**, **QEMU**, or real x86-64 hardware.
 
 Inside the booted desktop, OMG-OS 2.0 runs a preemptive hardware-timer multitasking kernel, real CPUID & PIT/RDTSC MHz calibration, PCI Configuration Space bus enumeration, Sound Blaster 16 ISA DMA 4-voice polyphonic audio (with seamless PC speaker fallback), PS/2 keyboard & Microsoft IntelliMouse scroll-wheel drivers, ATA PIO disk persistence, the **OMG-VM 2.0** in-kernel scripting engine (36 builtins including dynamic integer arrays and a live graphical canvas), and **10 interactive graphical desktop applications** composited at crisp `1024×768×32bpp` color.
 
@@ -74,7 +74,7 @@ qemu-system-x86_64 -m 128M -drive format=raw,file=omgos.img -serial stdio -vga s
 
 ### Source Layout
 
-OMG-OS 2.0 compiles 8 bare-metal kernel modules (`hal`, `mem_sched`, `drivers`, `hw_ext`, `omg_vm`, `apps_ext`, `gui`, `main`) into a single flat 64-bit binary loaded at `0x0010_0000`:
+OMG-OS 2.0 compiles 9 bare-metal kernel modules (`hal`, `mem_sched`, `drivers`, `hw_ext`, `pci`, `omg_vm`, `apps_ext`, `gui`, `main`) into a single flat 64-bit binary loaded at `0x0010_0000`:
 
 | File | Role |
 | ---- | ---- |
@@ -83,6 +83,7 @@ OMG-OS 2.0 compiles 8 bare-metal kernel modules (`hal`, `mem_sched`, `drivers`, 
 | [`tools/os/kernel/mem_sched.omg`](kernel/mem_sched.omg) | E820 Physical Memory Manager (4 KiB page bitmap covering up to 512 MiB), 16-byte-aligned coalescing kernel heap (`kmalloc`/`kcalloc`/`kfree`, 4–16 MiB), and preemptive round-robin task scheduler (up to 16 tasks, 16 KiB stacks, IRQ 0 preemption & voluntary `__yield`) |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W + cache flush), and **OMGFS v1** persistent filesystem (read/write/delete/copy/rename) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, up to 32 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and 4-voice polyphonic wavetable synthesizer (`Sine`/`Square`/`Saw`/`Tri`) with live 128-sample oscilloscope and PC speaker fallback |
+| [`tools/os/kernel/pci.omg`](kernel/pci.omg) | What PCI drivers share: finding a device by id or class, BAR addresses, switching a device on, DMA memory, and interrupt lines with several handlers |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |

@@ -170,8 +170,8 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 ## Bare-metal 64-bit x86-64 operating system: `tools/os/`
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
-eight raw-mode OMG kernel modules (`kernel/hal.omg`, `mem_sched.omg`,
-`drivers.omg`, `hw_ext.omg`, `omg_vm.omg`, `apps_ext.omg`, `gui.omg`,
+nine raw-mode OMG kernel modules (`kernel/hal.omg`, `mem_sched.omg`,
+`drivers.omg`, `hw_ext.omg`, `pci.omg`, `omg_vm.omg`, `apps_ext.omg`, `gui.omg`,
 `main.omg`) via `native-x64.generate_bare()`, formats a persistent
 OMGFS v1 partition pre-loaded with 10 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
