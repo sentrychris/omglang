@@ -15,4 +15,4 @@ so they look and work alike.
 | [`logs/`](logs/README.md) | a log viewer, which shows new lines as they come |
 | [`monitor/`](monitor/README.md) | a system monitor: processes, processors, memory, network, disks |
 | [`space/`](space/README.md) | what takes room on a disk, and the bin |
-| [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG and GIF files |
+| [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG, GIF and WebP files |

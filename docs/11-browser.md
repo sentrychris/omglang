@@ -16,7 +16,7 @@ its own.
 Everything between the socket and the pixels is OMG: the HTTP client,
 TLS and the ciphers and certificate checks under it, the HTML and CSS
 parsers, layout, the reading of TrueType fonts and the drawing of
-their letters, the PNG, JPEG and GIF decoders, and the JavaScript
+their letters, the PNG, JPEG, GIF and WebP decoders, and the JavaScript
 engine with the document it shows to scripts. No library is linked in
 and no other program is started. `browser` is one executable of about
 10 MB, and `--target windows-x64` gives the same thing for Windows
@@ -111,7 +111,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `css.omg` | 4,730 | Style sheets: parsing, matching, the cascade, computing values. |
 | `layout.omg` | 4,280 | Where everything goes: blocks, lines, floats, tables, flexbox, grid. |
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
-| `../draw/image.omg` | 1,600 | PNG, JPEG and GIF decoders. |
+| `../draw/image.omg`, `webp.omg` | 4,010 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
 | `dom.omg` | 7,500 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
@@ -459,6 +459,9 @@ pixel.
 - **JPEG**: baseline and progressive, grey and colour, every usual
   subsampling, restart markers.
 - **GIF**: with transparency; the first frame of an animation.
+- **WebP**: lossy and lossless, with transparency; the first frame of an
+  animation. The pixels are the ones that Chromium shows. Colour
+  profiles are not looked at, here or in the other kinds.
 
 Pictures are scaled to the size the page gives them, by averaging when
 made smaller. A page is shown as soon as its text is laid out and its
@@ -798,8 +801,8 @@ suite is under [What has been run](#what-has-been-run).
   for and does not follow the page. Requests are carried out one at a
   time while the page waits. `localStorage` lasts as long as the
   browser runs.
-- **SVG and WebP pictures**, and so many logos and icons. Animated
-  GIFs stand still. No video or sound.
+- **SVG pictures**, and so many logos and icons. Animated GIFs and
+  WebPs stand still. No video or sound.
 - **HTTP/2 and HTTP/3.** Every server asked so far still speaks 1.1.
   Pictures are fetched one at a time over one connection.
 - **In TLS**: no way to find out that a certificate was revoked when its
