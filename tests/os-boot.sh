@@ -289,10 +289,11 @@ assert_contains "and with programs that start programs on it" "$((32 + osb_c)) f
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustorm=bin/ustorm" "$OSB_W/storm" 2>&1)
 assert_contains "and with random system calls on it" "18 files" "$osb_build"
 
-# With one that has files in its memory, for those of osb_maps.
+# With one that has files in its memory, for those of osb_maps. The disk has room for the
+# largest once, not twice.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/umap.omg; } > "$OSB_W/umap.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/umap.omg" "$OSB_W/umap" >/dev/null 2>&1
-osb_build=$("$OSB_W/build_os" --add "$OSB_W/umap=bin/umap" "$OSB_W/maps" 2>&1)
+osb_build=$("$OSB_W/build_os" --size 24 --add "$OSB_W/umap=bin/umap" "$OSB_W/maps" 2>&1)
 assert_contains "and with files in memory on it" "18 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
