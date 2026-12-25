@@ -113,6 +113,20 @@ requests have the rest.
   log viewer, a picture viewer, a calculator ([list](tools/apps/README.md)).
 - Files and text can be dragged from one program to another, also to and
   from programs of others on Linux.
+- **Programs of others run on OMG OS** when they need threads, shared
+  libraries, files in memory or `epoll`: bash, Python, git and Perl as Ubuntu
+  builds them. Up to 1,024 programs and threads
+  ([ADR 25](docs/adr/0025-who-runs-next.md), #172).
+- **A new file system for OMG OS**, [OMGFS 3](tools/os/OMGFS.md): names of 255
+  bytes, a checksum for every block, files with several names, and no limit
+  that a person meets ([ADR 24](docs/adr/0024-filesystem.md), #173). Disks with
+  the one before are refused and not changed.
+- [Updates that can be undone](tools/os/update/README.md): a new system is
+  tried once, and the old one comes back when it does not work. `omg-install
+  --repair` mends a disk that does not start
+  ([ADR 12](docs/adr/0012-updates-that-can-be-undone.md), #170).
+- [Encrypted disks](tools/os/crypt/README.md), as Linux has them (LUKS2)
+  ([ADR 15](docs/adr/0015-encrypted-disks.md), #170).
 - 39 keyboards with dead keys, second alphabets, and a sign in the bar
   that says which alphabet is on.
 - The desktop asks what to do with a program that does not answer, and
@@ -181,6 +195,12 @@ requests have the rest.
 
 ### Fixed
 
+- What is typed right after the key with the logo goes to the launcher, and
+  not to the window in front while the launcher opens. The key that locks the
+  screen locks it at once, so that a password typed too early reaches no
+  window.
+- The key Print saves its picture also when the disk is slow (#173).
+- A USB stick that is pulled out during a copy no longer stops OMG OS (#172).
 - On OMG OS with an NVMe or SATA disk, one program that works with
   files without a pause could keep all other programs from the disk for as
   long as it ran.
