@@ -1,0 +1,227 @@
+# tools/os/kernel/shares.omg
+#
+# What programs ask for when some of them are to get more of the processor and others
+# less (raw-mode x86-64): getpriority, setpriority, the calls sched_*, and which cores
+# they may run on. turns.omg has what comes of it. As on Linux, each thread has its own.
+
+alloc NICE_LEAST        := -20
+alloc NICE_MOST         := 19
+
+alloc POLICY_PLAIN      := 0
+alloc POLICY_BATCH      := 3              # the same here
+alloc POLICY_IDLE       := 5              # only what nobody else wants, or nearly
+
+proc policy_known(policy) {
+    return policy == POLICY_PLAIN or policy == POLICY_BATCH or policy == POLICY_IDLE
+}
+
+proc task_of(t) {
+    return sched_slot_ptr(__peek64(t + P_SLOT))
+}
+
+# Whether `t` is alive, and one that `p` may change: 0, or what the call returns.
+proc share_may(p, t) {
+    if t == 0 {
+        return 0 - ESRCH
+    }
+    if __peek64(t + P_STATE) != P_RUNNING {
+        return 0 - ESRCH
+    }
+    alloc me := __peek64(p + P_EUID)
+    if me != 0 and me != __peek64(t + P_UID) and me != __peek64(t + P_EUID) {
+        return 0 - EPERM
+    }
+    return 0
+}
+
+# The thread that a call names by its number, 0 for the caller. Interrupts are off.
+proc share_thread(p, tid) {
+    if tid == 0 {
+        return p
+    }
+    return thread_find(tid)
+}
+
+# === How Nice ===============================================================
+
+# Of one thread: how nice it is, as getpriority returns that (from 40 down to 1), or,
+# with `nice` not -100, to make it so.
+proc nice_one(p, t, nice) {
+    if nice == -100 {
+        return 20 - __peek64(task_of(t) + TASK_NICE)
+    }
+    alloc r := share_may(p, t)
+    if r < 0 {
+        return r
+    }
+    if nice < __peek64(task_of(t) + TASK_NICE) and user_is_root(p) == 0 and __ult(limit_of(p, LIMIT_NICE), 20 - nice) != 0 {
+        return 0 - EACCES
+    }
+    turn_set_nice(__peek64(t + P_SLOT), nice)
+    return 0
+}
+
+# Which ones: of a program's thread, a group of programs, or a user.
+proc sys_priority(p, which, who, nice) {
+    which := to_int(which)
+    who := to_int(who)
+    if which < 0 or which > 2 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc r := 0 - ESRCH
+    if which == 0 {
+        alloc t := share_thread(p, who)
+        if t != 0 {
+            if __peek64(t + P_STATE) == P_RUNNING { r := nice_one(p, t, nice) }
+        }
+    } else {
+        alloc by := P_GROUP
+        if which == 2 { by := P_UID }
+        if who == 0 { who := __peek64(p + by) }
+        alloc q := proc_list
+        loop q != 0 {
+            alloc t := q
+            loop t != 0 {
+                if __peek64(q + by) == who and __peek64(t + P_STATE) == P_RUNNING {
+                    alloc one := nice_one(p, t, nice)
+                    # Asked for: the least nice one. Set: what went wrong last, if anything.
+                    if nice == -100 { r := max2(r, one) } elif r == 0 - ESRCH or one < 0 { r := one }
+                }
+                t := __peek64(t + P_NEXT_THREAD)
+            }
+            q := __peek64(q + P_NEXT)
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc sys_setpriority(p, which, who, nice) {
+    return sys_priority(p, which, who, max2(min2(to_int(nice), NICE_MOST), NICE_LEAST))
+}
+
+# === Policies ===============================================================
+
+# There is nothing for programs that have to run at once, SCHED_FIFO and SCHED_RR.
+proc sys_sched(p, nr, a, b, c) {
+    a := to_int(a)
+    if nr == 146 or nr == 147 {                 # the highest and the lowest priority of a kind
+        if a == 1 or a == 2 {
+            if nr == 146 { return 99 }
+            return 1
+        }
+        if policy_known(a) {
+            return 0
+        }
+        return 0 - EINVAL
+    }
+    if a < 0 {
+        return 0 - EINVAL
+    }
+    alloc policy := -1
+    alloc flags := hal_irq_save()
+    alloc t := share_thread(p, a)
+    if t != 0 { policy := __peek64(task_of(t) + TASK_POLICY) }
+    hal_irq_restore(flags)
+    if policy < 0 {
+        return 0 - ESRCH
+    }
+    if nr == 145 {
+        return policy
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if nr == 143 {
+        __poke32(buf, 0)
+        if copy_to_user(__peek64(p + P_AS), b, buf, 4) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    if nr == 148 {                              # how long one runs before the next
+        __poke64(buf, 0)
+        __poke64(buf + 8, TURN_AHEAD_US * 2000)
+        if copy_to_user(__peek64(p + P_AS), b, buf, 16) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    if nr == 144 {
+        policy := to_int(b) & (-1 ^ 0x40000000) # SCHED_RESET_ON_FORK
+        b := c
+    }
+    if copy_from_user(__peek64(p + P_AS), buf, b, 4) == 0 {
+        return 0 - EFAULT
+    }
+    if policy == 1 or policy == 2 {
+        return 0 - EPERM
+    }
+    if policy_known(policy) == 0 or __peek32(buf) != 0 {
+        return 0 - EINVAL
+    }
+    flags := hal_irq_save()
+    t := share_thread(p, a)
+    alloc r := share_may(p, t)
+    if r == 0 {
+        __poke64(task_of(t) + TASK_POLICY, policy)
+        turn_set_nice(__peek64(t + P_SLOT), __peek64(task_of(t) + TASK_NICE))
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+# === Cores ==================================================================
+
+# A bit for each core that there is.
+proc cores_all() {
+    return (1 << core_count) - 1
+}
+
+proc sys_getaffinity(p, tid, size, umask) {
+    size := size & 0xFFFFFFFF
+    if size < 8 or (size & 7) != 0 {
+        return 0 - EINVAL
+    }
+    alloc flags := hal_irq_save()
+    alloc t := share_thread(p, to_int(tid))
+    alloc cores := 0
+    if t != 0 { cores := __peek64(task_of(t) + TASK_CORES) }
+    hal_irq_restore(flags)
+    if t == 0 {
+        return 0 - ESRCH
+    }
+    if cores == 0 { cores := cores_all() }
+    alloc buf := __peek64(p + P_BUF)
+    __poke64(buf, cores)
+    if copy_to_user(__peek64(p + P_AS), umask, buf, 8) == 0 {
+        return 0 - EFAULT
+    }
+    return 8
+}
+
+# Those in the mask that there are not do not count, but one has to be left.
+proc sys_setaffinity(p, tid, size, umask) {
+    alloc buf := __peek64(p + P_BUF)
+    __poke64(buf, 0)
+    if copy_from_user(__peek64(p + P_AS), buf, umask, min2(size & 0xFFFFFFFF, 8)) == 0 {
+        return 0 - EFAULT
+    }
+    alloc cores := __peek64(buf) & cores_all()
+    alloc flags := hal_irq_save()
+    alloc t := share_thread(p, to_int(tid))
+    alloc r := share_may(p, t)
+    if r == 0 and cores == 0 { r := 0 - EINVAL }
+    if r == 0 {
+        if cores == cores_all() { cores := 0 }
+        alloc slot := __peek64(t + P_SLOT)
+        turn_set_cores(slot, cores)
+        if t == p {
+            __yield()                           # and it goes on where it may
+        } else {
+            sched_poke(slot)
+            core_share(queue_count(QUEUE_READY))
+        }
+    }
+    hal_irq_restore(flags)
+    return r
+}

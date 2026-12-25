@@ -371,7 +371,7 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 
 `build_os.omg` emits a 16→32→64-bit BIOS+VBE bootloader, compiles the
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
-`timing.omg`, `cpu.omg`, `pmm.omg`, `heap.omg`, `mem_sched.omg`, `vmm.omg`,
+`timing.omg`, `cpu.omg`, `pmm.omg`, `heap.omg`, `mem_sched.omg`, `turns.omg`, `vmm.omg`,
 `lapic.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`, `random.omg`,
 `pci.omg`, `acpi.omg`, `cores.omg`, `msi.omg`, `hda.omg`, `ahci.omg`, `nvme.omg`,
 `virtio.omg`, `virtio_blk.omg`, `virtio_scsi.omg`, `virtio_rng.omg`,
@@ -384,7 +384,8 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `users.omg`, `signal.omg`,
 `handlers.omg`, `locks.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
-`rights.omg`, `local_msg.omg`, `syscall.omg`, `epoll.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`,
+`rights.omg`, `local_msg.omg`, `syscall.omg`, `epoll.omg`, `syssock.omg`, `sockmsg.omg`,
+`sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`, `shares.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 15 files, packs the same kernel

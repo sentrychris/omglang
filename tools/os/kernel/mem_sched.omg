@@ -5,9 +5,10 @@
 
 # === Preemptive Scheduler Constants =========================================
 
-alloc TASK_MAX            := 64            # a power of two
-alloc TASK_IDLE_SLOT      := 64            # from here on, one for each core that has nothing to do
-alloc TASK_STRIDE         := 256
+alloc TASK_MAX            := 1024
+alloc TASK_IDLE_SLOT      := 1024          # from here on, one for each core that has nothing to do
+alloc TASK_STRIDE         := 272
+alloc TASK_ALWAYS         := 64            # more than these only while there is enough memory
 alloc TASK_STACK_SIZE     := 16384
 
 alloc TASK_FREE           := 0
@@ -22,7 +23,7 @@ alloc TASK_STATE          := 8
 alloc TASK_RSP            := 16
 alloc TASK_STACK          := 24            # top of the task's kernel stack
 alloc TASK_TICKS          := 32            # ticks of the clock that it was running
-alloc TASK_WAKE           := 40
+alloc TASK_NICE           := 40            # from -20 to 19: see turns.omg
 alloc TASK_NAME           := 48            # 24-byte NUL-terminated name (+48..+71)
 alloc TASK_CHAN           := 72            # what a sleeping task waits for
 alloc TASK_CR3            := 80            # physical address of its page tables
@@ -33,17 +34,26 @@ alloc TASK_START          := 112           # the tick it was started at
 alloc TASK_FS             := 120           # what a program has in its register fs
 alloc TASK_CORE           := 128           # the core that runs it + 1, or 0
 alloc TASK_DOOMED         := 136           # 1: ends as soon as its core notices
-alloc TASK_WAKE_AT        := 144           # a finer wake time in TSC cycles, or 0 for tick-only
+alloc TASK_MUTED          := 144           # 1: what it says is no message for the log
 alloc TASK_OOM            := 152           # why as_page last gave it nothing: 1 for too little memory,
 alloc TASK_BUS            := 160           # or what is the matter with a file
 alloc TASK_WAIT_ON        := 168           # 1 while linked into a wake-list bucket, else 0
 alloc TASK_WAIT_NEXT      := 176           # next slot in that bucket, or -1
 alloc TASK_WAIT_PREV      := 184           # previous slot in that bucket, or -1
 alloc TASK_WAIT_BKT       := 192           # the bucket it is linked into
-alloc WAIT_NBUCKET        := 64            # wake-list buckets, a power of two (see sched_wait_hash)
+alloc TASK_TURN           := 200           # how far its own clock is
+alloc TASK_COST           := 208           # how fast it runs
+alloc TASK_QUEUE          := 216           # the queue it is in + 1, or 0
+alloc TASK_PLACE          := 224           # and where
+alloc TASK_CORES          := 232           # a bit for each core that it may run on, or 0 for all
+alloc TASK_CYCLES         := 240           # how long it was running, in cycles of the time stamp
+alloc TASK_POLICY         := 248           # POLICY_*: see shares.omg
+alloc WAIT_NBUCKET        := 256           # wake-list buckets, a power of two (see sched_wait_hash)
 
-# A wake time that never comes.
-alloc WAKE_NEVER          := 0x7FFFFFFFFFFFFFFF
+# Why sched_on_tick is called.
+alloc WHY_TICK            := 0             # the clock has ticked
+alloc WHY_GIVES           := 1             # the task gives way, sleeps, or has ended
+alloc WHY_NEWS            := 2             # others may be ready that were not before
 
 # What tasks wait for. 1 to 15 are the kernel's, 16 to 31 the network's and 32
 # to 47 the disk drivers'. For things that there are many of, such as pipes, it
@@ -73,7 +83,6 @@ alloc sched_switches      := 0
 alloc sched_started       := 0             # tasks ever started
 alloc sched_in_irq        := 0
 alloc sched_top           := 1             # no slot from here on was ever used, but for the idle tasks
-alloc sched_prefer        := -1            # the task an interrupt has just woken
 alloc timer_armed_until   := 0             # the TSC deadline the one-shot is set for, 0 = none
 alloc fs_owner            := 0             # slot + 1 of the task in the filesystem
 alloc fs_depth            := 0
@@ -108,7 +117,7 @@ proc sched_init() {
         return 0
     }
     sched_waitq := kcalloc(WAIT_NBUCKET * 8)
-    if sched_waitq == 0 {
+    if sched_waitq == 0 or turns_init() == 0 {
         sched_table := 0
         sched_enabled := 0
         return 0
@@ -124,8 +133,7 @@ proc sched_init() {
     __poke64(s0 + TASK_RSP, 0)
     __poke64(s0 + TASK_STACK, 0)
     __poke64(s0 + TASK_TICKS, 0)
-    __poke64(s0 + TASK_WAKE, 0)
-    __poke64(s0 + TASK_WAKE_AT, 0)
+    turn_set_nice(0, 0)
     __poke64(s0 + TASK_CR3, virt_to_phys(vmm_kernel_pml4))
     cstr_copy_omg(s0 + TASK_NAME, "kernel/wm", 24)
 
@@ -210,9 +218,13 @@ proc sched_reap() {
     loop i < sched_top {
         alloc s := sched_slot_ptr(i)
         if __peek64(s + TASK_STATE) == TASK_DEAD and __peek64(s + TASK_CORE) == 0 {
+            turn_set_cores(i, 0)
             __memset(s, 0, TASK_STRIDE)
         }
         i += 1
+    }
+    loop __peek64(sched_slot_ptr(sched_top - 1) + TASK_STATE) == TASK_FREE {
+        sched_top -= 1
     }
     hal_irq_restore(flags)
     return 0
@@ -275,14 +287,15 @@ proc sched_take_slot(name_cstr) {
         }
         i += 1
     }
-    if idx < 0 {
+    if idx < 0 or (idx >= TASK_ALWAYS and pmm_free_pages < __lsr(pmm_total_pages, 4)) {
         hal_irq_restore(flags)
         return -1
     }
     sched_top := max2(sched_top, idx + 1)
     alloc s := sched_slot_ptr(idx)
-    sched_unlink(idx)                       # if it died while still linked, take it out first
+    turn_set_cores(idx, 0)                  # if a program was given it that never ran
     __memset(s, 0, TASK_STRIDE)
+    turn_set_nice(idx, 0)
     __poke64(s + TASK_STATE, TASK_NEW)
     hal_irq_restore(flags)
     if kstack_get(idx) == 0 {
@@ -311,7 +324,8 @@ proc sched_start_as(idx, pid) {
     alloc s := sched_slot_ptr(idx)
     __poke64(s + TASK_PID, pid)
     __poke64(s + TASK_START, pit_ticks)
-    __poke64(s + TASK_STATE, TASK_READY)
+    __poke64(s + TASK_TURN, turn_now)
+    turn_ready(idx)
     sched_started += 1
     core_share(1)
     hal_irq_restore(flags)
@@ -356,66 +370,32 @@ proc sched_arm(tsc) {
     return 0
 }
 
-# Is any sleeping task's fine deadline already past?
-proc sched_any_due() {
-    alloc now := __rdtsc()
-    alloc i := 0
-    loop i < sched_top {
-        alloc s := sched_slot_ptr(i)
-        if __peek64(s + TASK_STATE) == TASK_SLEEPING {
-            alloc at := __peek64(s + TASK_WAKE_AT)
-            if at != 0 and now - at >= 0 {
-                return 1
-            }
-        }
-        i += 1
+# When something is next to happen: a task to wake up, or a timer of a program.
+proc sched_arm_next() {
+    alloc at := timer_wake_at
+    if queue_count(QUEUE_CYCLES) != 0 {
+        alloc first := queue_first_key(QUEUE_CYCLES)
+        if at == 0 or first - at < 0 { at := first }
     }
-    return 0
+    return sched_arm(at)
 }
 
-# Arm the timer again for the soonest fine deadline still waiting. Used when the
-# one-shot fired with nobody due; interrupts off, kernel lock held.
-proc sched_rearm() {
-    alloc i := 0
-    alloc soonest := timer_wake_at
-    loop i < sched_top {
-        alloc s := sched_slot_ptr(i)
-        if __peek64(s + TASK_STATE) == TASK_SLEEPING {
-            alloc at := __peek64(s + TASK_WAKE_AT)
-            if at != 0 {
-                if soonest == 0 or at - soonest < 0 {
-                    soonest := at
-                }
-            }
-        }
-        i += 1
-    }
-    return sched_arm(soonest)
-}
-
-# This core's one-shot deadline timer (VEC_DEADLINE) has fired. See to the timers
-# of programs, wake the tasks whose fine deadline has come, and run one; if none is
-# due, leave the running
-# task its turn and arm again for the next deadline. The kernel lock is held on
-# the way in; EOI goes to the local APIC. Do not take the tick path, which would
-# count this as the running task's processor time.
+# This core's one-shot timer (VEC_DEADLINE) has fired. See to the timers of programs,
+# and to the tasks whose time has come. The kernel lock is held on the way in; EOI goes
+# to the local APIC. This is no tick: the tasks would be charged for one.
 proc deadline_on_irq(frame_ptr) {
     lapic_write(LAPIC_EOI, 0)
     timer_armed_until := 0
     sched_irq_enter()
     timers_tick()
     sched_in_irq := 0
-    if sched_any_due() == 0 and sched_prefer < 0 {
-        sched_rearm()
-        return frame_ptr
-    }
-    return sched_on_tick(frame_ptr, 1)
+    return sched_on_tick(frame_ptr, WHY_NEWS)
 }
 
-# Pick the task that this core runs next. Called from the interrupt handler with
-# the frame of the current task, on every tick of the clock and for a voluntary
-# __yield(); returns the frame to resume.
-proc sched_on_tick(frame_ptr, force_switch) {
+# Decide whom this core runs next: on every tick of the clock, when a task gives way,
+# and when an interrupt has woken somebody. `frame_ptr` is where the current task
+# stopped, and the result is where to go on.
+proc sched_on_tick(frame_ptr, why) {
     if sched_enabled == 0 or sched_table == 0 {
         return frame_ptr
     }
@@ -424,9 +404,10 @@ proc sched_on_tick(frame_ptr, force_switch) {
     alloc me := core_row(core)
     alloc cur := __peek64(me + CO_TASK)
     alloc cur_slot := sched_slot_ptr(cur)
-    if force_switch == 0 {
+    alloc now := __rdtsc()
+    turn_charge(me, cur, now)
+    if why == WHY_TICK {
         account_tick(me, cur_slot, __peek64(frame_ptr + IFRAME_CS))
-        __poke64(me + CO_QUANTUM, __peek64(me + CO_QUANTUM) + 1)
     }
     if __peek64(cur_slot + TASK_DOOMED) != 0 and net_lock != cur + 1 {
         __poke64(cur_slot + TASK_STATE, TASK_DEAD)
@@ -434,97 +415,54 @@ proc sched_on_tick(frame_ptr, force_switch) {
         sched_release_locks(cur)
         sched_wake(CHAN_ENDED)
     }
+    turn_wake_due(now)
+    sched_arm_next()
 
-    # Wake any sleeping tasks whose timer has expired, and count those that wait
-    # for a core. A task may also carry a finer TSC deadline (TASK_WAKE_AT) that
-    # a one-shot was armed for; of those not yet due, remember the soonest, to
-    # arm this core's timer for it at the end.
-    alloc ready := 0
-    alloc i := 0
-    alloc now := __rdtsc()
-    alloc soonest := timer_wake_at
-    loop i < sched_top {
-        alloc s := sched_slot_ptr(i)
-        alloc st := __peek64(s + TASK_STATE)
-        if st == TASK_SLEEPING {
-            alloc at := __peek64(s + TASK_WAKE_AT)
-            alloc tsc_due := at != 0 and now - at >= 0
-            if pit_ticks >= __peek64(s + TASK_WAKE) or tsc_due {
-                sched_unlink(i)
-                __poke64(s + TASK_STATE, TASK_READY)
-                __poke64(s + TASK_WAKE_AT, 0)
-                if tsc_due and sched_prefer < 0 {
-                    sched_prefer := i
-                }
-                ready += 1
-            } elif at != 0 {
-                if soonest == 0 or at - soonest < 0 {
-                    soonest := at
-                }
-            }
-        } elif st == TASK_READY {
-            ready += 1
+    alloc far := TURN_AHEAD_US
+    if turn_news != 0 { far := TURN_NEWS_US }
+    turn_news := 0
+    alloc pick := turn_next(core)
+    alloc ready := queue_count(QUEUE_READY)
+    if __peek64(cur_slot + TASK_STATE) != TASK_RUNNING {
+        core_share(ready - (pick >= 0))
+    } elif cur >= TASK_IDLE_SLOT {
+        if pick < 0 {
+            return frame_ptr
         }
-        i += 1
-    }
-    sched_arm(soonest)
-
-    # A task that input has woken does not wait for this one's turn to end, but
-    # if another core has nothing to do, it goes on there.
-    if sched_prefer >= 0 and cur < TASK_IDLE_SLOT {
-        if core_share(ready) != 0 {
-            sched_prefer := -1
-        }
-    }
-
-    # A task runs for two ticks before it has to share. The idle task gives
-    # way at once.
-    alloc cur_state := __peek64(cur_slot + TASK_STATE)
-    if force_switch == 0 and sched_prefer < 0 and cur_state == TASK_RUNNING and __peek64(me + CO_QUANTUM) < 2 and cur < TASK_IDLE_SLOT {
-        core_share(ready)
-        return frame_ptr
-    }
-
-    __poke64(cur_slot + TASK_RSP, frame_ptr)
-    if cur_state == TASK_RUNNING {
-        __poke64(cur_slot + TASK_STATE, TASK_READY)
-        if cur < TASK_IDLE_SLOT {
-            ready += 1
-        }
-    }
-
-    # A task an interrupt has just woken goes first. Otherwise round-robin over
-    # the other slots, then this one again, then idle.
-    alloc pick := TASK_IDLE_SLOT + core
-    alloc step := 1
-    if sched_prefer >= 0 {
-        if __peek64(sched_slot_ptr(sched_prefer) + TASK_STATE) == TASK_READY {
-            pick := sched_prefer
-            step := sched_top + 1
-        }
-        sched_prefer := -1
-    }
-    alloc last := cur
-    if cur >= TASK_IDLE_SLOT {
-        last := __peek64(me + CO_LAST)
-    }
-    loop step <= sched_top {
-        alloc cand := last + step
-        if cand >= sched_top { cand -= sched_top }
-        if __peek64(sched_slot_ptr(cand) + TASK_STATE) == TASK_READY {
-            pick := cand
-            break
-        }
-        step += 1
-    }
-    if pick < TASK_IDLE_SLOT {
         core_share(ready - 1)
-        __poke64(me + CO_LAST, pick)
+        __poke64(cur_slot + TASK_STATE, TASK_READY)
+    } elif turn_may_run_on(cur, core) != 0 {
+        if pick < 0 {
+            if __peek64(cur_slot + TASK_TURN) - turn_now > 0 { turn_now := __peek64(cur_slot + TASK_TURN) }
+            core_share(ready)
+            return frame_ptr
+        }
+        # If cores that have nothing to do take all the others, this one can go on.
+        alloc taken := core_share(ready)
+        alloc ahead := __peek64(cur_slot + TASK_TURN) - __peek64(sched_slot_ptr(pick) + TASK_TURN)
+        if (taken >= ready and turn_bound == 0) or (why != WHY_GIVES and ahead <= far * tsc_per_us) {
+            return frame_ptr
+        }
+        # Who gives way does not come before the one that it gives way to.
+        if ahead < 0 { __poke64(cur_slot + TASK_TURN, __peek64(cur_slot + TASK_TURN) - ahead) }
+        queue_drop(pick)
+        turn_ready(cur)
+    } else {
+        turn_ready(cur)
+        core_share(ready + 1)
     }
 
+    if pick < 0 {
+        pick := TASK_IDLE_SLOT + core
+    } else {
+        queue_drop(pick)
+        alloc turn := __peek64(sched_slot_ptr(pick) + TASK_TURN)
+        if turn - turn_now > 0 { turn_now := turn }
+    }
+    turn_news := 0
     alloc next := sched_slot_ptr(pick)
+    __poke64(cur_slot + TASK_RSP, frame_ptr)
     __poke64(next + TASK_STATE, TASK_RUNNING)
-    __poke64(me + CO_QUANTUM, 0)
     if pick != cur {
         # The kernel itself uses no SSE or x87 registers, so they still hold
         # what the last program left there.
@@ -543,18 +481,12 @@ proc sched_on_tick(frame_ptr, force_switch) {
         tss_set_rsp0(core, kstack_top(pick))
         __poke64(cur_slot + TASK_CORE, 0)
         __poke64(next + TASK_CORE, core + 1)
-        if __peek64(me + CO_LOOKS) != 0 {
-            # The idle task was interrupted in core_look, where the core gets no
-            # interrupt when it is asked for something.
-            __poke64(me + CO_LOOKS, 0)
-            core_do_forget(me, __peek64(me + CO_ASKED))
-            __poke64(me + CO_ASKED, 0)
-        }
         __poke64(me + CO_TASK, pick)
         if __peek64(me + CO_LOOKS) != 0 {
             # The idle task was interrupted in core_look, where nobody sends this core an
-            # interrupt. Now they have to. What it was asked is done: it has found work.
+            # interrupt. Now they have to. What else it was asked is seen to here.
             __poke64(me + CO_LOOKS, 0)
+            core_do_forget(me, __peek64(me + CO_ASKED))
             __poke64(me + CO_ASKED, 0)
         }
         sched_switches += 1
@@ -584,45 +516,30 @@ proc sched_set_fs(at) {
 proc sched_wait(chan, ticks) {
     alloc flags := hal_irq_save()
     alloc s := sched_slot_ptr(sched_self())
-    if ticks < 0 {
-        __poke64(s + TASK_WAKE, WAKE_NEVER)
-    } else {
-        __poke64(s + TASK_WAKE, pit_ticks + ticks)
-    }
-    __poke64(s + TASK_WAKE_AT, 0)
     __poke64(s + TASK_CHAN, chan)
     __poke64(s + TASK_STATE, TASK_SLEEPING)
     sched_link(sched_self(), chan)
+    if ticks >= 0 { queue_put(QUEUE_TICKS, sched_self(), pit_ticks + ticks) }
     __yield()
-    # Whoever wakes a task unlinks it and clears its channel; unlink again in
-    # case the time ran out on a path that only set the state.
-    sched_unlink(sched_self())
+    # Whoever wakes a task clears its channel, but nobody does when the time is up.
     alloc woken := __peek64(s + TASK_CHAN) != chan
     __poke64(s + TASK_CHAN, 0)
     hal_irq_restore(flags)
     return woken
 }
 
-# Like sched_wait, but also wake at the fine TSC deadline `tsc`: before the next
-# tick when a core with a free LAPIC timer can be armed for it. `ticks` is the
-# tick backstop, so a task still wakes where no timer can be armed (core 0 with
-# no 8254). Returns 1 when woken by sched_wake, 0 when a deadline came.
-proc sched_wait_until(chan, ticks, tsc) {
+# Like sched_wait, but until a time in cycles of the time stamp. It wakes up then if a
+# core has a timer for that, and otherwise with the next tick of the clock.
+proc sched_wait_until(chan, tsc) {
     alloc flags := hal_irq_save()
     alloc s := sched_slot_ptr(sched_self())
-    if ticks < 1 {
-        ticks := 1
-    }
-    __poke64(s + TASK_WAKE, pit_ticks + ticks)
-    __poke64(s + TASK_WAKE_AT, tsc)
     __poke64(s + TASK_CHAN, chan)
     __poke64(s + TASK_STATE, TASK_SLEEPING)
     sched_link(sched_self(), chan)
+    queue_put(QUEUE_CYCLES, sched_self(), tsc)
     __yield()
-    sched_unlink(sched_self())
     alloc woken := __peek64(s + TASK_CHAN) != chan
     __poke64(s + TASK_CHAN, 0)
-    __poke64(s + TASK_WAKE_AT, 0)
     hal_irq_restore(flags)
     return woken
 }
@@ -705,13 +622,13 @@ proc sched_check() {
         slot += 1
     }
     hal_irq_restore(flags)
-    return ok != 0 and linked == 0
+    return ok != 0 and linked == 0 and turns_check() != 0
 }
 
 # Wake every task that waits on `chan`. From an interrupt handler, one of them
 # runs as soon as the interrupt is over instead of at the next tick. Only the
 # channel's bucket is walked, not every slot; a node found no longer sleeping
-# (a task that died while linked) is taken out on the way past.
+# (there should be none) is taken out on the way past.
 proc sched_wake(chan) {
     if sched_table == 0 {
         return 0
@@ -727,12 +644,8 @@ proc sched_wake(chan) {
         } elif __peek64(s + TASK_CHAN) == chan {
             sched_unlink(i)
             __poke64(s + TASK_CHAN, 0)
-            __poke64(s + TASK_STATE, TASK_READY)
-            if sched_in_irq != 0 {
-                sched_prefer := i           # sched_on_tick decides where it runs
-            } else {
-                woken += 1
-            }
+            turn_ready(i)
+            woken += sched_in_irq == 0      # or sched_on_tick decides where it runs
         }
         i := nxt
     }
@@ -773,7 +686,7 @@ proc sched_wake_slot(idx) {
     if __peek64(s + TASK_STATE) == TASK_SLEEPING {
         sched_unlink(idx)
         __poke64(s + TASK_CHAN, 0)
-        __poke64(s + TASK_STATE, TASK_READY)
+        turn_ready(idx)
         core_share(1)
     } else {
         sched_poke(idx)
@@ -800,10 +713,10 @@ proc sched_irq_enter() {
 
 proc sched_irq_leave(frame_ptr) {
     sched_in_irq := 0
-    if sched_prefer < 0 or sched_enabled == 0 {
+    if turn_news == 0 or sched_enabled == 0 {
         return frame_ptr
     }
-    return sched_on_tick(frame_ptr, 1)
+    return sched_on_tick(frame_ptr, WHY_NEWS)
 }
 
 proc sched_sleep(ticks) {
@@ -835,7 +748,7 @@ proc sched_kill(pid) {
     }
     alloc flags := hal_irq_save()
     alloc i := 1
-    loop i < TASK_IDLE_SLOT {
+    loop i < sched_top {
         alloc s := sched_slot_ptr(i)
         alloc st := __peek64(s + TASK_STATE)
         if st != TASK_FREE and st != TASK_DEAD and __peek64(s + TASK_PID) == pid {
@@ -858,6 +771,7 @@ proc sched_kill(pid) {
                 return 1
             }
             sched_unlink(i)
+            queue_drop(i)
             __poke64(s + TASK_STATE, TASK_DEAD)
             sched_release_locks(i)
             hal_irq_restore(flags)

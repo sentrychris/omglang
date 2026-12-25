@@ -1,0 +1,269 @@
+# tools/os/kernel/turns.omg
+#
+# Who runs next (raw-mode x86-64), and when those wake up that sleep for a time.
+#
+# Each task has a clock of its own, its turn, that runs while it runs. The task whose
+# clock is furthest behind is next, so all get the same time in the end. A task's clock
+# runs faster the nicer it is, and it gets less. Whoever has slept does not get all of
+# that time afterwards, but a little of it: a program that answers a key goes before one
+# that has been computing.
+#
+# The tasks that are ready are in a queue by their turn. Those that sleep until some
+# time are in one of two others, by the tick of the clock or by the cycle. Each is a
+# binary heap: the first is known at once, and the others are half sorted. So it
+# makes hardly a difference how many tasks there are. mem_sched.omg says when a task goes
+# into which.
+#
+# Interrupts are off in all of this.
+
+alloc QUEUE_READY       := 0              # by TASK_TURN
+alloc QUEUE_TICKS       := 1              # by the tick at which it wakes up
+alloc QUEUE_CYCLES      := 2              # by the time stamp
+alloc QUEUE_BYTES       := 16400          # (TASK_MAX + 1) * 16: a key and a slot. The first
+                                          # one is the number of those that follow.
+alloc QUEUE_SLOT        := 8
+
+alloc TURN_CREDIT_US    := 10_000         # what somebody who has slept may be behind
+alloc TURN_AHEAD_US     := 5_000          # who runs may get so far ahead of the next one
+alloc TURN_NEWS_US      := 1_000          # and when that one has just become ready
+alloc TURN_LONGEST_US   := 100_000        # more was a machine that stood still
+
+alloc turn_queues       := 0
+alloc turn_now          := 0              # where the clocks of the tasks are that run
+alloc turn_news         := 0              # an interrupt has made somebody ready
+alloc turn_bound        := 0              # tasks that may not run on every core
+
+proc turns_init() {
+    turn_queues := kcalloc(3 * QUEUE_BYTES)
+    return turn_queues != 0
+}
+
+# === The Queues =============================================================
+
+proc queue_at(queue) {
+    return turn_queues + queue * QUEUE_BYTES
+}
+
+proc queue_count(queue) {
+    return __peek64(queue_at(queue))
+}
+
+# The slot of the first one, or -1.
+proc queue_first(queue) {
+    alloc q := queue_at(queue)
+    if __peek64(q) == 0 {
+        return -1
+    }
+    return __peek64(q + 16 + QUEUE_SLOT)
+}
+
+proc queue_first_key(queue) {
+    return __peek64(queue_at(queue) + 16)
+}
+
+# Put a slot with its key at place k, and tell the task.
+proc queue_set(q, k, key, slot) {
+    __poke64(q + k * 16, key)
+    __poke64(q + k * 16 + QUEUE_SLOT, slot)
+    return __poke64(sched_slot_ptr(slot) + TASK_PLACE, k)
+}
+
+# Place k is free, and this one belongs there or further up or down.
+proc queue_settle(q, k, key, slot) {
+    loop k > 1 and __peek64(q + __lsr(k, 1) * 16) - key > 0 {
+        alloc up := q + __lsr(k, 1) * 16
+        queue_set(q, k, __peek64(up), __peek64(up + QUEUE_SLOT))
+        k := __lsr(k, 1)
+    }
+    alloc n := __peek64(q)
+    loop k * 2 <= n {
+        alloc c := k * 2
+        if c < n {
+            if __peek64(q + c * 16 + 16) - __peek64(q + c * 16) < 0 { c += 1 }
+        }
+        if __peek64(q + c * 16) - key >= 0 { break }
+        queue_set(q, k, __peek64(q + c * 16), __peek64(q + c * 16 + QUEUE_SLOT))
+        k := c
+    }
+    return queue_set(q, k, key, slot)
+}
+
+proc queue_put(queue, slot, key) {
+    alloc q := queue_at(queue)
+    alloc n := __peek64(q) + 1
+    __poke64(q, n)
+    __poke64(sched_slot_ptr(slot) + TASK_QUEUE, queue + 1)
+    return queue_settle(q, n, key, slot)
+}
+
+# Take a task out of the queue that it is in, if it is in one.
+proc queue_drop(slot) {
+    alloc s := sched_slot_ptr(slot)
+    if __peek64(s + TASK_QUEUE) == 0 {
+        return 0
+    }
+    alloc q := queue_at(__peek64(s + TASK_QUEUE) - 1)
+    alloc k := __peek64(s + TASK_PLACE)
+    __poke64(s + TASK_QUEUE, 0)
+    alloc n := __peek64(q)
+    __poke64(q, n - 1)
+    if k != n {
+        queue_settle(q, k, __peek64(q + n * 16), __peek64(q + n * 16 + QUEUE_SLOT))
+    }
+    return 0
+}
+
+# === Turns ==================================================================
+
+alloc TURN_COST         := 65536          # a task's clock runs as fast as time
+
+# The same for a task that is nicer, or less nice: from -20 to 19, and each step makes a
+# difference of a tenth of the time when two compete.
+proc turn_cost(nice) {
+    alloc cost := TURN_COST * 1024
+    loop nice > 0 {
+        cost := cost + __lsr(cost, 2)
+        nice -= 1
+    }
+    loop nice < 0 {
+        cost := __udiv(cost * 4, 5)
+        nice += 1
+    }
+    return __lsr(cost, 10)
+}
+
+# The task that a core runs has run until now.
+proc turn_charge(row, slot, now) {
+    alloc ran := now - __peek64(row + CO_SINCE)
+    __poke64(row + CO_SINCE, now)
+    if ran <= 0 or slot >= TASK_IDLE_SLOT {
+        return 0
+    }
+    alloc s := sched_slot_ptr(slot)
+    __poke64(s + TASK_CYCLES, __peek64(s + TASK_CYCLES) + ran)
+    ran := min2(ran, TURN_LONGEST_US * tsc_per_us)
+    __poke64(s + TASK_TURN, __peek64(s + TASK_TURN) + __lsr(ran * __peek64(s + TASK_COST), 16))
+    return 0
+}
+
+# A task can run from now on.
+proc turn_ready(slot) {
+    queue_drop(slot)
+    alloc s := sched_slot_ptr(slot)
+    alloc least := turn_now - TURN_CREDIT_US * tsc_per_us
+    if __peek64(s + TASK_TURN) - least < 0 { __poke64(s + TASK_TURN, least) }
+    __poke64(s + TASK_STATE, TASK_READY)
+    if sched_in_irq != 0 { turn_news := 1 }         # see sched_irq_leave
+    if __peek64(s + TASK_CORES) != 0 { turn_call(__peek64(s + TASK_CORES)) }
+    return queue_put(QUEUE_READY, slot, __peek64(s + TASK_TURN))
+}
+
+# Have these cores look, because the others cannot run it.
+proc turn_call(cores) {
+    alloc c := 0
+    loop c < core_count {
+        if (__lsr(cores, c) & 1) != 0 and c != core_self() { core_ask(c, ASK_LOOK) }
+        c += 1
+    }
+    return 0
+}
+
+# Those that sleep until now or longer ago.
+proc turn_wake_due(now) {
+    loop queue_count(QUEUE_TICKS) != 0 and queue_first_key(QUEUE_TICKS) - pit_ticks <= 0 {
+        turn_time_up(queue_first(QUEUE_TICKS))
+    }
+    loop queue_count(QUEUE_CYCLES) != 0 and queue_first_key(QUEUE_CYCLES) - now <= 0 {
+        turn_time_up(queue_first(QUEUE_CYCLES))
+    }
+    return 0
+}
+
+# It is not told apart from the others by TASK_CHAN: that is how it knows.
+proc turn_time_up(slot) {
+    turn_news := 1
+    sched_unlink(slot)
+    return turn_ready(slot)
+}
+
+proc turn_may_run_on(slot, core) {
+    alloc cores := __peek64(sched_slot_ptr(slot) + TASK_CORES)
+    return cores == 0 or (__lsr(cores, core) & 1) != 0
+}
+
+# Whose turn it is on this core, or -1 if nobody is ready.
+proc turn_next(core) {
+    if turn_bound == 0 {
+        return queue_first(QUEUE_READY)
+    }
+    alloc q := queue_at(QUEUE_READY)
+    alloc best := 0
+    alloc k := __peek64(q)
+    loop k > 0 {
+        if turn_may_run_on(__peek64(q + k * 16 + QUEUE_SLOT), core) != 0 {
+            if best == 0 or __peek64(q + k * 16) - __peek64(q + best * 16) < 0 { best := k }
+        }
+        k -= 1
+    }
+    if best == 0 {
+        return -1
+    }
+    return __peek64(q + best * 16 + QUEUE_SLOT)
+}
+
+# How nice a task is, and a new one like the one that starts it.
+proc turn_set_nice(slot, nice) {
+    alloc s := sched_slot_ptr(slot)
+    alloc cost := turn_cost(nice)
+    if __peek64(s + TASK_POLICY) == POLICY_IDLE { cost := TURN_COST * 341 }
+    __poke64(s + TASK_NICE, nice)
+    return __poke64(s + TASK_COST, cost)
+}
+
+proc turn_like(slot, other) {
+    alloc from := sched_slot_ptr(other)
+    __poke64(sched_slot_ptr(slot) + TASK_POLICY, __peek64(from + TASK_POLICY))
+    turn_set_nice(slot, __peek64(from + TASK_NICE))
+    return turn_set_cores(slot, __peek64(from + TASK_CORES))
+}
+
+# The cores that a task may run on, a bit for each, or 0 for all.
+proc turn_set_cores(slot, cores) {
+    alloc s := sched_slot_ptr(slot)
+    turn_bound += (cores != 0) - (__peek64(s + TASK_CORES) != 0)
+    return __poke64(s + TASK_CORES, cores)
+}
+
+# For the self-test: whether each queue is in order, and has those in it that belong
+# there and nobody else.
+proc turns_check() {
+    alloc flags := hal_irq_save()
+    alloc ok := 1
+    alloc queue := 0
+    loop queue < 3 {
+        alloc q := queue_at(queue)
+        alloc k := 1
+        loop k <= __peek64(q) {
+            alloc s := sched_slot_ptr(__peek64(q + k * 16 + QUEUE_SLOT))
+            if __peek64(s + TASK_QUEUE) != queue + 1 or __peek64(s + TASK_PLACE) != k { ok := 0 }
+            if k > 1 and __peek64(q + __lsr(k, 1) * 16) - __peek64(q + k * 16) > 0 { ok := 0 }
+            alloc belongs := TASK_SLEEPING
+            if queue == QUEUE_READY { belongs := TASK_READY }
+            if __peek64(s + TASK_STATE) != belongs { ok := 0 }
+            k += 1
+        }
+        queue += 1
+    }
+    alloc ready := 0
+    alloc bound := 0
+    alloc i := 0
+    loop i < TASK_IDLE_SLOT {
+        alloc s := sched_slot_ptr(i)
+        ready += __peek64(s + TASK_STATE) == TASK_READY
+        bound += __peek64(s + TASK_CORES) != 0
+        i += 1
+    }
+    if ready != queue_count(QUEUE_READY) or bound != turn_bound { ok := 0 }
+    hal_irq_restore(flags)
+    return ok
+}
