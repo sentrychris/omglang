@@ -514,10 +514,19 @@ a disk is written twice, `build_chooser` in `build_os.omg` for a BIOS and
 have to go on reading the record as it is. `/bin` and `/usr` of an installed disk
 are links into `/system/now`, which `fs_child` in `kernel/fs.omg` resolves.
 
+Encrypted disks are `tools/os/crypt/` and `tools/os/unlock/` (ADR 15, which says
+what was checked and that nobody outside reviewed it: keep that true). The kernel
+only has AES and knows keys, `kernel/crypt.omg`; the header, passwords and the
+screen are programs. AES-XTS exists twice, `tools/lib/xts.omg` for programs and
+`kernel/aes.omg`, and `tests/os.sh` compares them. The format is LUKS2, so try a
+change to `luks.omg` with `cryptsetup` (`apt-get install cryptsetup-bin`), in both
+directions. `unlock.omg` runs before there is a system: it may use only what is on
+`unlock.img` (`[asks]` in `system.toml`), which has to stay below 4 MiB.
+
 After any change under `tools/os/kernel/`, run `tests/run.sh os-boot os-net`
 (about two minutes): it boots the image in QEMU and reads the kernel's
 self-test verdict from COM1. It needs `qemu-system-x86_64`
-(`apt-get install qemu-system-x86 ovmf dosfstools mtools fdisk`) and skips itself without it. A new
+(`apt-get install qemu-system-x86 ovmf dosfstools mtools fdisk cryptsetup-bin`) and skips itself without it. A new
 kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or
 in the suite if it has to be driven from outside. Kernel options for
 tests come from the command line (`boot_opt("...")` in `hal.omg`).

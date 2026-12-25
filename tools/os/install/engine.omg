@@ -10,7 +10,8 @@
 #
 #   1  the start      32 MiB, with room for two kernels: ../update/slots.omg
 #   2  for UEFI       64 MiB, a FAT32 with /EFI/BOOT/BOOTX64.EFI
-#   3  the files      the rest, OMGFS
+#   3  the files      the rest, OMGFS, or LUKS2 with an OMGFS in it when they are
+#                     encrypted (docs/adr/0015-encrypted-disks.md)
 #
 # The files of the system are in /system/1, and an update goes to /system/2
 # (docs/adr/0012-updates-that-can-be-undone.md). /bin and /usr are links to the
@@ -24,6 +25,8 @@ import "table.omg" as table
 import "fat32.omg" as fat32
 import "look.omg" as look
 import "../omgfs.omg" as fs
+import "../crypt/luks.omg" as luks
+import "../crypt/recovery.omg" as recovery
 import "../update/release.omg" as release
 import "../update/slots.omg" as slots
 import "../../lib/zones.omg" as zones
@@ -42,6 +45,7 @@ alloc EFI_WHEN := 1_798_156_800         # what the files in the partition for UE
 alloc STAGE1_NEXT := 432                # as in build_os.omg
 alloc STAGE1_MAX := 440
 alloc BOOT_DIR := "/usr/lib/boot/"
+alloc ASKS := BOOT_DIR + "unlock.img"
 
 # --- the system to install ----------------------------------------------------------
 
@@ -209,7 +213,7 @@ proc settings(name, zone) {
 proc room_needed(system) {
     # The table of a small OMGFS takes a 64th of it.
     alloc files := (2 * total(system, fs.BLOCK) + SPARE) * 64 // 62 + MIB
-    return FILES_FIRST * SECTOR + files + MIB
+    return FILES_FIRST * SECTOR + luks.FIRST + files + MIB
 }
 
 # "" or why the system cannot be put on this disk.
@@ -219,21 +223,25 @@ proc disk_fault(disk, system) {
     return ""
 }
 
-# The files that a disk starts from, or an error when this system has none: `bios` and
-# `efi` for a slot, and `choose_bios` and `choose_efi`, which choose one of the slots.
-# Ask before anything is erased.
+# The files that a disk starts from, or an error when this system has none: `bios`, `efi`
+# and `asks` for a slot (slots.omg), and `choose_bios` and `choose_efi`, which choose one
+# of the slots. Ask before anything is erased.
 proc boot_files(system) {
     alloc f := {
         bios: whole(system, BOOT_DIR + "bios.bin"), efi: whole(system, BOOT_DIR + "bootx64.efi"),
+        asks: can_ask(system) ? whole(system, ASKS) : none,
         choose_bios: whole(system, BOOT_DIR + "choose.bin"), choose_efi: whole(system, BOOT_DIR + "choose.efi")
     }
-    alloc wrong := slots.fault(f.bios, f.efi)
+    alloc wrong := slots.fault(f)
     if wrong != "" { panic(BOOT_DIR + wrong) }
     if fs.get64(f.bios, STAGE1_NEXT) != 1 { panic(BOOT_DIR + "bios.bin is not what it should be") }
     if length(f.choose_bios) != 8 * SECTOR { panic(BOOT_DIR + "choose.bin is damaged") }
     if length(f.choose_efi) < 1024 or f.choose_efi[0] != 77 { panic(BOOT_DIR + "choose.efi is damaged") }
     return f
 }
+
+# Whether the system has what asks for a password, and can be on an encrypted disk.
+proc can_ask(system) { return length([1 for file in system.files if file.path == ASKS]) > 0 }
 
 # What the system says about itself, {name, when}.
 proc release_of(system) {
@@ -245,14 +253,17 @@ proc release_of(system) {
 
 # Put `system` on the disk. `more` are further files, a dict of paths and bytes. The
 # disk has `size`, read(at, n) and write(at, bytes), and what write has written is on
-# the medium when it returns. say(what, done, of) is called again and again. After
-# an error nothing starts from the disk, unless it was one of the first two writes
-# that failed: then what was there may still be.
-proc install(disk, system, more, when, say) {
+# the medium when it returns. `secret` is none, or {password, how, keyboard} when the
+# files are to be encrypted: the password as text, what it costs to try one
+# (luks.cost), and the keyboard it was typed on. say(what, done, of) is called again
+# and again. After an error nothing starts from the disk, unless it was one of the
+# first two writes that failed: then what was there may still be.
+proc install(disk, system, more, secret, when, say) {
     alloc fault := disk_fault(disk, system)
     if fault != "" { panic(fault) }
     alloc sectors := disk.size // SECTOR
     alloc boot := boot_files(system)
+    if secret != none and boot.asks == none { panic(NO_ASKS) }
     alloc all := total(system, 1)
 
     # First of all what is there now, both tables of it.
@@ -270,17 +281,23 @@ proc install(disk, system, more, when, say) {
     alloc start := BIOS_FIRST * SECTOR
     write(start, boot.choose_bios)
     slots.write_both(disk, start, slots.fresh(1, release_of(system).name))
-    slots.fill(disk, start, 1, boot.bios, boot.efi)
+    slots.fill(disk, start, 1, boot)
     for [at, b] in _efi_partition(boot, random_bytes(4)) { write(at, b) }
 
-    alloc v := fs.format(disk, FILES_FIRST * SECTOR, room(sectors) * SECTOR // fs.BLOCK, when)
+    alloc key := none
+    if secret != none {
+        key := luks.make(disk, FILES_FIRST * SECTOR, string_bytes(secret.password), secret.how, {keyboard: secret.keyboard})
+    }
+    alloc files := files_of(disk, key)
+    alloc v := fs.format(files.disk, files.at, (FILES_FIRST + room(sectors)) * SECTOR // fs.BLOCK - files.at // fs.BLOCK, when)
     _links(v, when)
     _copy_all(v, system, home(1), when, all, say)
     for path, content in more { fs.write(v, path, content, when) }
     fs.commit(v)
 
     # A bad disk is found now, and not some day.
-    _compare(disk, system, home(1), more, all, say)
+    if secret != none and unlock(disk, secret.password) != key { panic(bad) }
+    _compare(files, system, home(1), more, all, say)
     _compare_all(disk, written)
 
     # Now, and not before, it is a disk that something starts from.
@@ -289,6 +306,23 @@ proc install(disk, system, more, when, say) {
     _compare_all(disk, tables)
     say("Done", all, all)
     return none
+}
+
+# Where the files are, {disk, at}. With a key, none when they are not encrypted, the disk
+# is one that encrypts what is written.
+proc files_of(disk, key) {
+    alloc at := FILES_FIRST * SECTOR
+    if key == none { return {disk: disk, at: at} }
+    at += luks.read(disk, at).first
+    return {disk: luks.over(disk, at, key), at: at}
+}
+
+proc is_encrypted(disk) { return disk.size > FILES_FIRST * SECTOR + luks.FIRST and luks.is_at(disk, FILES_FIRST * SECTOR) }
+
+# The key of a disk whose files are encrypted, or none when that is not the password.
+proc unlock(disk, password) {
+    alloc found := recovery.open(luks.read(disk, FILES_FIRST * SECTOR), password)
+    return found == none ? none : found.key
 }
 
 # Where slot n has its files.
@@ -362,11 +396,14 @@ proc _stage1(boot) {
 # --- repairing ----------------------------------------------------------------------
 
 alloc OTHERS := "it is used for something else now"
+alloc NO_ASKS := "this system cannot be on an encrypted disk: it has nothing that asks for the password"
 
 # "" or why the system on this disk cannot be repaired: what is ours to keep, the
-# files of the person, has to be whole.
-proc repair_fault(disk) {
-    if disk.size < FILES_FIRST * SECTOR + MIB or disk.read(FILES_FIRST * SECTOR, 7) != string_bytes("OMGFS02") {
+# files of the person, has to be whole. Without the key of an encrypted disk, nothing is
+# said about its files.
+proc repair_fault(disk, key) {
+    alloc locked := is_encrypted(disk)
+    if not locked and (disk.size < FILES_FIRST * SECTOR + MIB or disk.read(FILES_FIRST * SECTOR, 7) != string_bytes("OMGFS02")) {
         return "there is no installed OMG OS on it"
     }
     # The files of an old system stay where they were when a disk is divided for
@@ -380,7 +417,12 @@ proc repair_fault(disk) {
         if places != [[BIOS_FIRST, slots.COUNT], [EFI_FIRST, EFI_COUNT], [FILES_FIRST]] { return OTHERS }
     }
     try {
-        alloc wrong := fs.check(fs.open(disk, FILES_FIRST * SECTOR))
+        if locked and key == none {
+            luks.read(disk, FILES_FIRST * SECTOR)
+            return ""
+        }
+        alloc files := files_of(disk, key)
+        alloc wrong := fs.check(fs.open(files.disk, files.at))
         return length(wrong) == 0 ? "" : f"its files are damaged: {wrong[0]}"
     } except e {
         return f"its files are damaged: {fs.reason(e)}"
@@ -391,14 +433,20 @@ proc repair_fault(disk) {
 # belongs to the machine and its people stays, and so does the other system: its slot
 # is the one that the record says works, which is not true any more, but it may be
 # wanted. What a disk starts from is written again where it is not as it should be.
-proc repair(disk, system, when, say) {
-    alloc fault := repair_fault(disk)
+# `key` is what unlock() returned, or none for a disk that is not encrypted.
+proc repair(disk, system, key, when, say) {
+    if key == none and is_encrypted(disk) { panic("its files are encrypted") }
+    alloc fault := repair_fault(disk, key)
     if fault != "" { panic(fault) }
     alloc sectors := disk.size // SECTOR
     alloc boot := boot_files(system)
+    if key != none and boot.asks == none { panic(NO_ASKS) }
+    # It can be opened with one of two copies, and the kernel should not have to look for it.
+    if key != none { luks.mend(luks.read(disk, FILES_FIRST * SECTOR)) }
     alloc all := total(system, 1)
     alloc start := BIOS_FIRST * SECTOR
-    alloc v := fs.open(disk, FILES_FIRST * SECTOR)
+    alloc files := files_of(disk, key)
+    alloc v := fs.open(files.disk, files.at)
     alloc name := release_of(system).name
 
     # As for an update (../update/apply.omg): until all of it is there, nothing says
@@ -421,8 +469,8 @@ proc repair(disk, system, when, say) {
     _links(v, when)
     _copy_all(v, system, home(slot), when, all, say)
     fs.commit(v)
-    _compare(disk, system, home(slot), {}, all, say)
-    slots.fill(disk, start, slot, boot.bios, boot.efi)
+    _compare(files, system, home(slot), {}, all, say)
+    slots.fill(disk, start, slot, boot)
 
     if rec == none {
         rec := slots.fresh(slot, name)
@@ -486,8 +534,8 @@ proc _compare_all(disk, written) {
 }
 
 # Read all files back.
-proc _compare(disk, system, to, more, all, say) {
-    alloc v := fs.open(disk, FILES_FIRST * SECTOR)
+proc _compare(files, system, to, more, all, say) {
+    alloc v := fs.open(files.disk, files.at)
     alloc done := 0
     for part in PARTS {
         alloc entry := fs.find(v, part)
@@ -508,7 +556,7 @@ proc _compare(disk, system, to, more, all, say) {
                 if n > fs.PIECE { n := fs.PIECE }
                 alloc want := f.next(n)
                 if length(want) == 0 { break }
-                if disk.read(FILES_FIRST * SECTOR + start * fs.BLOCK + at, length(want)) != want { panic(f"{bad} ({file.path})") }
+                if files.disk.read(files.at + start * fs.BLOCK + at, length(want)) != want { panic(f"{bad} ({file.path})") }
                 at += n
                 done += length(want)
                 say("Checking", done, all)

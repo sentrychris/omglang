@@ -73,9 +73,10 @@ sound server is the first; its socket is open to the group `audio`.
 - After a wrong password the next one has to wait: half a second twice,
   then 1, 2, 4 seconds and so on up to 30. This counts for the whole
   computer, not for each name.
-- The disk is not encrypted. Whoever can start the computer from another
-  disk reads everything. The passwords protect against people who sit
-  down at a running computer, and against programs.
+- These passwords do not encrypt anything. Whoever can start the computer
+  from another disk reads everything, unless the disk was [encrypted](0015-encrypted-disks.md).
+  The passwords protect against people who sit down at a running computer,
+  and against programs.
 - When somebody logs out, all of their programs end.
 - `admin PROGRAM` runs one program as root, after the password. The
   service starts it, on a terminal of its own, and passes on what is

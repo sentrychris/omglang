@@ -6,7 +6,7 @@ It has been tested in QEMU only, not on a real computer. Try it on one whose dis
 
 ## On OMG OS
 
-Start a computer from a stick or an image with OMG OS on it, open the terminal and type `admin omg-install`. That asks for the password of whoever is logged in, because only root may write to disks. It shows every disk with its size, its name and what is on it, and asks four things: which disk, what the computer is called, where it is, and at last to type `erase sdb` (or whatever the disk is called).
+Start a computer from a stick or an image with OMG OS on it, open the terminal and type `admin omg-install`. That asks for the password of whoever is logged in, because only root may write to disks. It shows every disk with its size, its name and what is on it, and asks five things: which disk, what the computer is called, where it is, whether the files shall be [encrypted](../crypt/README.md), and at last to type `erase sdb` (or whatever the disk is called).
 
 ```
   1  sda, 20 MB, QEMU HARDDISK
@@ -21,13 +21,13 @@ Which one is for OMG OS? Its number, or nothing to stop.
 > 2
 ```
 
-A stick that was plugged in while the system runs is in use, because its files are in `/media`. `umount` it first. The disk needs room for the system twice, because an [update](../update/README.md) goes beside it, and about 130 MB more. `--name` and `--zone` answer two of the questions in advance. Nothing answers the last one: there is no option that erases a disk without asking. The program `Install OMG OS` in the desktop asks the same in a [window](../../apps/installer/README.md). `--list` shows the disks and ends.
+A stick that was plugged in while the system runs is in use, because its files are in `/media`. `umount` it first. The disk needs room for the system twice, because an [update](../update/README.md) goes beside it, and about 150 MB more. `--name`, `--zone`, `--password` with `--keyboard`, and `--plain` answer the others in advance. Nothing answers the last one: there is no option that erases a disk without asking. The program `Install OMG OS` in the desktop asks the same in a [window](../../apps/installer/README.md). `--list` shows the disks and ends.
 
 What is copied is `/bin` and `/usr`, the directories that are the system's, and all of it belongs to root. Files that people made stay where they are, so do the example programs of the small image. `/etc/hostname`, `/etc/timezone` and `/etc/localtime` keep the answers. There is no question about people: a system that was just installed asks who uses it when it starts for the first time.
 
 ## Repairing
 
-`admin omg-install --repair`, on a computer that was started from a stick, makes a disk with OMG OS start again. It shows the disks, asks which one, and at last to type `repair sdb`. Then it puts the system of the stick on that disk, beside the one that is there, and writes again whatever is missing or damaged of the partition tables and the programs that start a disk. Everything in `/home` and `/etc` stays.
+`admin omg-install --repair`, on a computer that was started from a stick, makes a disk with OMG OS start again. It shows the disks, asks which one, and at last to type `repair sdb`. Then it puts the system of the stick on that disk, beside the one that is there, and writes again whatever is missing or damaged of the partition tables and the programs that start a disk. Everything in `/home` and `/etc` stays. For a disk with encrypted files it asks for the password first, and they stay encrypted.
 
 It refuses a disk whose files are damaged, because a repair would write to them, and one that something else has been put on since: other partitions, or another filesystem over its beginning. It cannot bring back files. The EFI partition is made anew unless it is exactly as the installer left it, so files that somebody else put there are lost.
 
@@ -40,7 +40,7 @@ bin/omg --build tools/os/install/install.omg omg-install
 ./omg-install --from omgos.img --image disk.img --size 4G
 ```
 
-The file takes up only what is in it, not all of its size. A file that is there already is only written to after `erase disk.img`, and never when it is the one that is installed from.
+With `--password FILE` the files in it are encrypted, with the first line of FILE for a password, which is typed on an American keyboard unless `--keyboard` names another one. The file takes up only what is in it, not all of its size. A file that is there already is only written to after `erase disk.img`, and never when it is the one that is installed from.
 
 ## What keeps other disks safe
 
@@ -64,6 +64,8 @@ The reasons are in [decision 9](../../../docs/adr/0009-an-installed-disk.md), an
 | 67,584 | 64 MiB | "EFI system": FAT32 with `\EFI\BOOT\BOOTX64.EFI`, which chooses too |
 | 198,656 | the rest, at most 2 TiB | OMGFS, type `eda1483a-c765-4d17-a9d8-7f614e070f28` |
 | the last 33 | | The copy of the GPT |
+
+With [encryption](../crypt/README.md) the third partition begins with 16 MiB for the passwords, and the OMGFS, encrypted, is behind them. Its type stays the same.
 
 The system is in `/system/1`, the next one will be in `/system/2`, and `/bin` and `/usr` are links to `/system/now/bin` and `/system/now/usr`: `now` is whichever was started.
 
@@ -89,4 +91,5 @@ Stage 1 has the first sector of what it loads in its bytes 432 to 439. The kerne
 - Keeping what is on a disk: it always takes all of it. Installing beside another system, into a free partition, does not work.
 - Firmware that starts a built-in disk only when it has an entry of its own: none is made. `\EFI\BOOT\BOOTX64.EFI` is what firmware looks for without one, and by the UEFI specification that is meant for disks that can be taken out. Most PCs do it for built-in ones too, and those that do not need the entry to be made in their setup program.
 - A second IDE disk: the kernel's IDE driver knows only the first one. SATA, NVMe and USB disks are all seen.
-- Secure Boot, encryption, RAID, disks with sectors that are not 512 bytes.
+- Encrypting a disk that has files on it already.
+- Secure Boot, RAID, disks with sectors that are not 512 bytes.

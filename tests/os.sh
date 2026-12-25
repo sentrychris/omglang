@@ -528,6 +528,7 @@ else
     assert_contains "the microphone stays out, a pin without a socket is left alone" "1 0 192" "$codec_out"
 fi
 
+
 # === The Clock ==============================================================
 section "OMG-OS: how fast the processor counts"
 
@@ -544,6 +545,75 @@ elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
     pass "tests/os/timing.omg builds (not run here)"
 else
     assert_eq "a measurement that is wrong does not count" "$(cat tests/os/timing.expected)" "$("$OS_W/timing" 2>&1)"
+fi
+
+# === Encrypted Disks ========================================================
+section "OMG-OS: encrypted disks (tools/os/crypt, tools/os/unlock)"
+
+out=$("$OMG_NATIVE" --build tests/crypt/crypt_test.omg "$OS_W/crypt_test" 2>&1 && "$OS_W/crypt_test" 2>&1 | tr -d '\r')
+OS_SUM=$(printf '%s\n' "$out" | sed -n 's/^PASS \[crypt\]: \([0-9]*\/[0-9]*\) checks passed$/\1/p')
+if [ -n "$OS_SUM" ]; then
+    pass "published examples of the ciphers, the format, power cuts, typing a password: $OS_SUM checks"
+else
+    fail "published examples of the ciphers, the format, power cuts, typing a password" "$(printf '%s\n' "$out" | tail -n 25)"
+fi
+for os_p in unlock/unlock crypt/disk; do
+    assert_eq "tools/os/$os_p.omg builds" "0" \
+        "$("$OMG_NATIVE" --build "tools/os/$os_p.omg" "$OS_W/$(basename "$os_p")" >/dev/null 2>&1; echo $?)"
+done
+assert_contains "omg-disk is for OMG OS only" "for a computer that runs OMG OS" "$("$OS_W/disk" 2>&1)"
+
+# Linux's own program for such disks, where it is installed. It works on a file here.
+export PATH="$PATH:/usr/sbin:/sbin"
+if command -v cryptsetup >/dev/null; then
+    os_opens() { printf '%s' "$2" | cryptsetup open --test-passphrase --key-file - "$OS_W/luks.img" >/dev/null 2>&1; assert_eq "$1" "$3" "$?"; }
+    os_fast=(--pbkdf argon2id --pbkdf-force-iterations 4 --pbkdf-memory 64 --pbkdf-parallel 1)
+    "$OS_W/crypt_test" make "$OS_W/luks.img" "of ours"
+    os_opens "cryptsetup opens what we have made" "of ours" 0
+    os_opens "but not with another password" "of others" 2
+    printf 'of theirs' > "$OS_W/luks.new"
+    printf 'of ours' | cryptsetup luksAddKey --batch-mode "${os_fast[@]}" --key-file - "$OS_W/luks.img" "$OS_W/luks.new" 2>&1
+    assert_eq "a password that cryptsetup adds opens it here" "1" "$("$OS_W/crypt_test" open "$OS_W/luks.img" "of theirs")"
+    "$OS_W/crypt_test" add "$OS_W/luks.img" "of theirs" "one more"
+    "$OS_W/crypt_test" remove "$OS_W/luks.img" 0
+    os_opens "one that we add opens it there" "one more" 0
+    os_opens "one that we remove does not" "of ours" 2
+    truncate -s 0 "$OS_W/luks.img"
+    truncate -s 20M "$OS_W/luks.img"
+    printf 'made on Linux' | cryptsetup luksFormat --batch-mode --type luks2 --key-size 512 --sector-size 512 "${os_fast[@]}" --key-file - "$OS_W/luks.img" 2>&1
+    assert_eq "what cryptsetup makes is opened here" "0" "$("$OS_W/crypt_test" open "$OS_W/luks.img" "made on Linux")"
+elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+    fail "cryptsetup is installed" "OMG_OS_REQUIRE_QEMU is set and it is not there"
+else
+    echo "  (skipped: cryptsetup is not installed)"
+fi
+
+# The kernel's own AES, as a Linux program: the way for every processor, and the one
+# with instructions for it, against tools/lib/xts.omg, which is checked above.
+{
+    cat tests/raw/lib.omg
+    sed -n '/^proc cpu_hex_digit/,/^proc cpu_ops_init/p' tools/os/kernel/cpu.omg | sed '$d'
+    sed -n '/^proc cpu_cpuid_reg/,/^}/p' tools/os/kernel/cpu.omg
+    cat tools/os/kernel/aes.omg tests/os/aes.omg
+} > "$OS_W/aes.omg"
+aes_out=$("$OMG_NATIVE" --build --raw "$OS_W/aes.omg" "$OS_W/aes" 2>&1)
+if [ "$(file_magic "$OS_W/aes")" != 7f454c46 ]; then
+    fail "tests/os/aes.omg builds" "$aes_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/aes.omg builds (not run here)"
+else
+    aes_ways=slow
+    if grep -qw aes /proc/cpuinfo; then aes_ways="slow fast"; fi
+    for aes_way in $aes_ways; do
+        for aes_first in 0 4294967301; do
+            "$OS_W/crypt_test" sample "$OS_W/aes.in" "$OS_W/aes.want" "$aes_first"
+            "$OS_W/aes" "$aes_way" seal "$aes_first" < "$OS_W/aes.in" | cmp - "$OS_W/aes.want" 2>&1
+            assert_eq "the kernel encrypts, the $aes_way way, from sector $aes_first" "0 0" "${PIPESTATUS[*]}"
+            { head -c 64 "$OS_W/aes.in"; cat "$OS_W/aes.want"; } | "$OS_W/aes" "$aes_way" open "$aes_first" > "$OS_W/aes.out"
+            tail -c +65 "$OS_W/aes.in" | cmp - "$OS_W/aes.out" 2>&1
+            assert_eq "and decrypts" "0 0" "${PIPESTATUS[*]}"
+        done
+    done
 fi
 
 # === FAT Disks ==============================================================
@@ -730,10 +800,13 @@ else
     fail "tools/os/install/install.omg builds to native executable" "$(cat "$OS_W/install.out")"
 fi
 
-"$OMG_NATIVE" --build tests/fixtures/os/install-rules.omg "$OS_W/install-rules" > "$OS_W/rules.out" 2>&1 \
-    && "$OS_W/install-rules" >> "$OS_W/rules.out" 2>&1
-assert_contains "a disk that fails at any moment, or loses what is written to it, is noticed" "install ok" \
-    "$(tr -d '\r' < "$OS_W/rules.out")"
+# Every write fails once, which takes a while, so these run side by side.
+"$OMG_NATIVE" --build tests/fixtures/os/install-rules.omg "$OS_W/install-rules" > "$OS_W/rules.out" 2>&1
+install_rules() {
+    assert_contains "$1: a disk that fails at any moment, or loses what is written to it, is noticed" \
+        "all ok" "$(cat "$OS_W/rules.out"; "$OS_W/install-rules" "$1" 2>&1 | tr -d '\r')"
+}
+side_by_side install_rules "install" "install encrypted" "repair encrypted" "repair" "repair without a start" "repair without a record"
 
 # install <args>: the installer with the system of the default image. What is
 # typed comes from stdin.

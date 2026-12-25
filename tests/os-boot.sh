@@ -129,6 +129,16 @@ osb_plug() {
     return 1
 }
 
+# osb_until_size <file> <bytes>: wait until QEMU has written all of it
+osb_until_size() {
+    local i
+    for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+        [ -e "$1" ] && [ "$(wc -c < "$1")" -eq "$2" ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 # osb_wait <pattern> [count]: wait until COM1 has shown <pattern> <count>
 # times. Gives up when the machine is gone or the kernel reports a fault.
 osb_wait() {
@@ -445,6 +455,9 @@ osb_expect() {
     osb_type "$2"
     osb_seen "$1" "$3" "${4:-1}"
 }
+
+# With & at its end a program says when it has ended. What is typed before that is lost.
+osb_updated='^\[TERM\] omg-update (pid [0-9]*) ended, exit code 0'
 
 osb_seen() {
     if osb_wait "$2" "${3:-1}"; then
@@ -1556,11 +1569,11 @@ section "OMG-OS: installing on a disk"
 # start that must stay.
 osb_d="$OSB_W/install"
 mkdir -p "$osb_d"
-truncate -s 160M "$osb_d/new.img" "$osb_d/empty.img" "$osb_d/one.img" "$osb_d/two.img"
+truncate -s 200M "$osb_d/new.img" "$osb_d/empty.img" "$osb_d/one.img" "$osb_d/two.img"
 printf 'precious one' | dd of="$osb_d/one.img" conv=notrunc 2>/dev/null
 printf 'precious two' | dd of="$osb_d/two.img" conv=notrunc 2>/dev/null
 cp "$OSB_W/other.img" "$osb_d/used.img"
-truncate -s 160M "$osb_d/bad.img"
+truncate -s 200M "$osb_d/bad.img"
 cat > "$osb_d/bad.cfg" <<'EOS'
 [inject-error]
 event = "read_aio"
@@ -1753,7 +1766,7 @@ section "OMG-OS: which of two systems is started"
 "$OMG_NATIVE" --build tools/os/install/install.omg "$OSB_W/install-tool" >/dev/null 2>&1
 "$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
 mkdir -p "$OSB_W/choose"
-"$OSB_W/install-tool" --from "$osb_img" --image "$OSB_W/choose/disk.img" --size 160M >/dev/null 2>&1
+"$OSB_W/install-tool" --from "$osb_img" --image "$OSB_W/choose/disk.img" --size 200M >/dev/null 2>&1
 assert_eq "a disk is made" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/disk.img")"
 # The same in slot 2, and no record.
 dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/disk.img" bs=1M skip=9 seek=17 count=8 conv=notrunc status=none
@@ -1797,10 +1810,27 @@ done
 }
 
 # === Updates ================================================================
+# osb_updaters <directory>: builds what such systems have, and a key.
+osb_updaters() {
+    local p f
+    OSB_U="$1"
+    mkdir -p "$OSB_U"
+    for p in install/install init/init init/service update/update crypt/disk; do
+        case "$p" in init/*) f="tools/$p" ;; *) f="tools/os/$p" ;; esac
+        "$OMG_NATIVE" --build "$f.omg" "$OSB_U/$(basename "$p")" >/dev/null 2>&1
+    done
+    mv "$OSB_U/update" "$OSB_U/omg-update"
+    "$OMG_NATIVE" --build tools/os/build_update.omg "$OSB_U/build_update" >/dev/null 2>&1
+    printf ';;;omg\nloop true { sleep_ms(1000) }\n' > "$OSB_U/ticks.omg"
+    printf ';;;omg\nexit(1)\n' > "$OSB_U/crashes.omg"
+    for p in ticks crashes; do "$OMG_NATIVE" --build "$OSB_U/$p.omg" "$OSB_U/$p" >/dev/null 2>&1; done
+    (cd "$OSB_U" && ./build_update --new-key test) >/dev/null
+}
+
 # osb_system <name> <when> <service> [build_os options...]: a small system with
 # /bin/init, omg-update and one service, and the update that brings it.
 osb_system() {
-    local name="$1" when="$2" service="$3" u="$OSB_W/update"
+    local name="$1" when="$2" service="$3" u="$OSB_U"
     shift 3
     mkdir -p "$u/$name/lib/services" "$u/$name/lib/update-keys"
     printf 'PRETTY_NAME="System %s"\nBUILD_ID=%s\n' "$name" "$when" > "$u/$name/lib/os-release"
@@ -1841,7 +1871,7 @@ osb_update_good() {
     osb_updating update-good $(osb_sata "$d")
     osb_expect "there is no way back to nothing" "omg-update --back" '^\[TERM\] omg-update: there is no other system'
     osb_expect "an older system is not installed by accident" "omg-update old.update" '^\[TERM\] omg-update: that is older than this system'
-    osb_expect "an update is installed" "omg-update new.update" '^\[TERM\] It is tried at the next start'
+    osb_expect "an update is installed" "omg-update new.update &" "$osb_updated"
     osb_type "reboot"
     osb_seen "the new system is started on trial" '^\[OMG-OS\] This is system 2, on trial for 300 seconds'
     osb_seen "and when its services run, it stays" '^\[OMG-OS\] The new system works'
@@ -1855,7 +1885,7 @@ osb_update_good() {
 osb_update_crash() {
     local d="$OSB_W/update/crash.img"
     osb_updating update-crash $(osb_sata "$d")
-    osb_expect "a system whose service crashes is installed" "omg-update --wait 60 crash.update" '^\[TERM\] It is tried at the next start'
+    osb_expect "a system whose service crashes is installed" "omg-update --wait 60 crash.update &" "$osb_updated"
     osb_type "reboot"
     osb_comes "it starts" '^\[OMG-OS\] This is system 2, on trial for 60 seconds'
     OSB_TIMEOUT=$((OSB_TIMEOUT + 60))
@@ -1870,7 +1900,7 @@ osb_update_crash() {
 osb_update_dead() {
     local d="$OSB_W/update/dead.img"
     osb_updating update-dead -bios "$osb_ovmf" -drive "if=none,id=os,format=raw,file=$d" -device nvme,serial=1,drive=os
-    osb_expect "UEFI: a system whose kernel cannot run is installed" "omg-update dead.update" '^\[TERM\] It is tried at the next start'
+    osb_expect "UEFI: a system whose kernel cannot run is installed" "omg-update dead.update &" "$osb_updated"
     osb_type "reboot"
     osb_comes "UEFI: it is tried" '^\[BOOT\] A new system is tried'
     osb_comes "UEFI: and the one before is back" '^\[OMG-OS\] This is system 1$' 2
@@ -1892,7 +1922,7 @@ osb_update_cut() {
     osb_record_is "nothing is to be tried after that" "$d" "1 0 0 0 0"
     osb_updating update-again $(osb_sata "$d")
     osb_comes "and the system starts as before" '^\[OMG-OS\] This is system 1$'
-    osb_expect "a system that panics is installed over the rest" "omg-update panic.update" '^\[TERM\] It is tried at the next start'
+    osb_expect "a system that panics is installed over the rest" "omg-update panic.update &" "$osb_updated"
     osb_type "reboot"
     osb_comes "it panics" '^\[PANIC\] a new system on trial: starting the machine again'
     osb_comes "and the one before is back" '^\[OMG-OS\] This is system 1$' 2
@@ -1931,18 +1961,8 @@ osb_update_repair() {
 osb_part_update() {
 section "OMG-OS: updates that can be undone"
 osb_d="$OSB_W/update"
-mkdir -p "$osb_d"
-for osb_p in install/install init/init init/service update/update; do
-    case "$osb_p" in init/*) osb_f="tools/$osb_p" ;; *) osb_f="tools/os/$osb_p" ;; esac
-    "$OMG_NATIVE" --build "$osb_f.omg" "$osb_d/$(basename "$osb_p")" >/dev/null 2>&1
-done
-mv "$osb_d/update" "$osb_d/omg-update"
-"$OMG_NATIVE" --build tools/os/build_update.omg "$osb_d/build_update" >/dev/null 2>&1
+osb_updaters "$osb_d"
 "$OMG_NATIVE" --build tests/fixtures/os/record.omg "$OSB_W/record" >/dev/null 2>&1
-printf ';;;omg\nloop true { sleep_ms(1000) }\n' > "$osb_d/ticks.omg"
-printf ';;;omg\nexit(1)\n' > "$osb_d/crashes.omg"
-for osb_p in ticks crashes; do "$OMG_NATIVE" --build "$osb_d/$osb_p.omg" "$osb_d/$osb_p" >/dev/null 2>&1; done
-(cd "$osb_d" && ./build_update --new-key test) >/dev/null
 
 # A kernel that stops the processor before it can say why, and one that panics later.
 for osb_p in dead panic; do
@@ -1961,7 +1981,7 @@ osb_made=$({
 } 2>&1)
 assert_eq "six systems and their updates are made" "6" "$(printf '%s\n' "$osb_made" | grep -c 'signed by test')"
 
-"$osb_d/install" --from "$osb_d/one.img" --image "$osb_d/disk.img" --size 160M >/dev/null 2>&1
+"$osb_d/install" --from "$osb_d/one.img" --image "$osb_d/disk.img" --size 200M >/dev/null 2>&1
 printf 'still here\n' > "$osb_d/kept.txt"
 "$OSB_W/image" put "$osb_d/disk.img" "$osb_d/kept.txt" kept.txt >/dev/null
 for osb_p in old new crash dead panic; do
@@ -2363,8 +2383,220 @@ osb_check hda-old
 assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "$OSB_W/hda-old.log")"
 }
 
+# === Encrypted disks ========================================================
+# osb_password <count> <password>: type it when the computer asks for the <count>th time.
+osb_password() {
+    osb_until 'unlock: asking for the password' "$1"
+    osb_type "$2"
+}
+
+# The programs that both parts need, in $osb_d.
+osb_crypt_tools() {
+    osb_d="$OSB_W/$1"
+    mkdir -p "$osb_d"
+    "$OMG_NATIVE" --build tools/os/unlock/unlock.omg "$osb_d/unlock"
+    "$OMG_NATIVE" --build tests/fixtures/os/locked.omg "$osb_d/locked"
+}
+
+# A whole system with /bin/init and services on an encrypted disk: a new password, an
+# update, and a repair.
+osb_part_cryptupdate() {
+    section "OMG-OS: updates of encrypted disks"
+    osb_crypt_tools cryptupdate > /dev/null
+    local d="$osb_d/whole.img" res="$OSB_W/crypt-update.res"
+    osb_updaters "$osb_d/up"
+    local asks=(--asks "$osb_d/unlock=bin/init" --asks tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf)
+    osb_build=$({
+        osb_system one 1800000000 ticks --add "$OSB_U/disk=bin/omg-disk" "${asks[@]}"
+        osb_system bare 1800000050 ticks
+        osb_system new 1800000100 ticks --add "$OSB_U/install=bin/omg-install" "${asks[@]}"
+        "$osb_d/locked" install "$OSB_U/one.img" "$d" "first word"
+        "$osb_d/locked" put "$d" "first word" "$OSB_U/bare.update" bare.update
+        "$osb_d/locked" put "$d" "first word" "$OSB_U/new.update" new.update
+    } 2>&1)
+    assert_eq "a whole system is put on an encrypted disk" "3" "$(printf '%s\n' "$osb_build" | grep -c 'signed by test')"
+    {
+        osb_start crypt-update - -m 256M -M q35 -cpu max -smp 4 -fw_cfg "name=opt/omgos/cmdline,string=console=serial terminal=root" $(osb_sata "$d")
+        osb_password 1 "first word"
+        osb_comes "init and its services run" 'init: update: done$'
+        osb_type "omg-disk --change"
+        osb_wait 'Which password is to be changed' && osb_type "first word"
+        osb_wait 'What is the new password' && osb_type "short"
+        osb_seen "a short password will not do" '^\[TERM\] That does not work: it needs 8'
+        osb_wait 'What is the new password' 2 && osb_type "second words"
+        osb_wait 'Once more:' && osb_type "second words"
+        osb_seen "the password is changed" '^\[TERM\] The password is changed'
+        osb_expect "an update that cannot ask for it is refused" "omg-update bare.update" '^\[TERM\] omg-update: this disk is encrypted, and the update has'
+        osb_expect "one that can is installed" "omg-update new.update &" "$osb_updated"
+        osb_type "reboot"
+        osb_comes "the new system is on trial" '^\[OMG-OS\] This is system 2, on trial for 300 seconds'
+        osb_password 2 "first word"
+        osb_comes "the old password does not count any more" 'unlock: that is not the password'
+        osb_type "second words"
+        osb_comes "the new one does, and the new system stays" '^\[OMG-OS\] The new system works'
+        osb_wait 'init: update: done$' 2
+        osb_stop
+
+        # Whatever it starts from is gone.
+        dd if=/dev/zero of="$d" bs=440 count=1 conv=notrunc status=none
+        dd if=/dev/zero of="$d" bs=1M seek=1 count=40 conv=notrunc status=none
+        dd if=/dev/zero of="$d" bs=512 seek=198656 count=8 conv=notrunc status=none
+        osb_updating crypt-repair -cpu max -drive "if=none,id=stick,format=raw,snapshot=on,file=$OSB_U/new.img" -device ide-hd,drive=stick,bus=ide.0,bootindex=0 \
+            -drive "if=none,id=os,format=raw,file=$d" -device ide-hd,drive=os,bus=ide.1
+        osb_type "omg-install --repair"
+        osb_wait '^\[TERM\] Which one is to be repaired' && osb_type "sdb"
+        osb_wait 'are encrypted. What is their password' && osb_type "second"
+        osb_seen "to repair it takes the password" '^\[TERM\] That is not the password'
+        osb_wait 'are encrypted. What is their password' 2 && osb_type "second words"
+        osb_wait '^\[TERM\] To go on, type: repair sdb' && osb_type "repair sdb"
+        osb_seen "then it is repaired" '^\[TERM\] OMG OS is repaired'
+        osb_stop
+        osb_start crypt-repaired - -m 256M -M q35 -cpu max -fw_cfg "name=opt/omgos/cmdline,string=console=serial" $(osb_sata "$d")
+        osb_password 1 "second words"
+        osb_comes "and starts" 'init: update: done$'
+        # No terminal=root this time.
+        osb_type "write typed.txt x"
+        sleep 2
+        if grep -q 'typed.txt\|Saved' "$OSB_LOG"; then printf 'no\t'; else printf 'ok\t'; fi
+        echo "while init runs, the kernel's terminal takes no commands"
+        osb_stop
+    } > "$res"
+    osb_report crypt-update 12
+    assert_contains "nothing is wrong with its files" "0 problems" "$("$osb_d/locked" check "$d" "second words" 2>&1)"
+    assert_eq "and what is in front of them is there twice again" "LUKS SKUL" \
+        "$(dd if="$d" bs=512 skip=198656 count=1 status=none | head -c 4) $(dd if="$d" bs=512 skip=198688 count=1 status=none | head -c 4)"
+}
+
+osb_part_crypt() {
+section "OMG-OS: encrypted disks"
+if ! command -v mkfs.fat >/dev/null || ! command -v mcopy >/dev/null; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "dosfstools and mtools are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is not there"
+    else
+        echo "  (skipped: dosfstools or mtools is not installed)"
+    fi
+    return
+fi
+export PATH="$PATH:/usr/sbin:/sbin"
+osb_crypt_tools crypt > /dev/null
+osb_build=$({
+    "$OMG_NATIVE" --build tests/fixtures/os/ucrypt.omg "$osb_d/ucrypt"
+    truncate -s 16M "$osb_d/fat.img"
+    mkfs.fat -F 16 -n SAFE "$osb_d/fat.img"
+    printf 'kept in a safe\n' > "$osb_d/inside.txt"
+    mcopy -i "$osb_d/fat.img" "$osb_d/inside.txt" ::
+    "$osb_d/locked" wrap "$osb_d/fat.img" "$osb_d/second.img" "other" > "$osb_d/key"
+    "$OSB_W/build_os" --size 32 --add "$osb_d/ucrypt=bin/ucrypt" --add "$osb_d/key=usr/key" --asks "$osb_d/unlock=bin/init" \
+        --asks tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf "$osb_d/from"
+    "$osb_d/locked" install "$osb_d/from.img" "$osb_d/disk.img" "Zebra 42 yy"
+} 2>&1)
+assert_contains "a system is put on an encrypted disk" "0 problems" "$("$osb_d/locked" check "$osb_d/disk.img" "Zebra 42 yy" 2>&1)$osb_build"
+if command -v cryptsetup >/dev/null; then
+    printf 'other' | cryptsetup open --test-passphrase --key-file - "$osb_d/second.img" 2>&1
+    assert_eq "cryptsetup of Linux takes the password too" "0" "$?"
+elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+    fail "cryptsetup is installed" "OMG_OS_REQUIRE_QEMU is set and it is not there"
+fi
+
+# The keyboard is a German one: y and z are in each other's place. This processor has
+# no instructions for AES.
+osb_start crypt "$osb_d/disk.img" -M q35 -m 256M -cpu qemu64 -smp 2 "${osb_full[@]}" \
+    -drive "if=none,id=second,format=raw,file=$osb_d/second.img" -device ide-hd,drive=second,bus=ide.1
+osb_wait '^\[TERM\] unlock: asking for the password of sda3'
+assert_eq "it asks for the password" "0" "$?"
+osb_type "Yebra 42"
+osb_wait '^\[TERM\] unlock: that is not the password'
+assert_eq "and not every one will do" "0" "$?"
+osb_type "Yebra 42 zz"
+osb_wait '^\[OMG-OS\] The files are on an encrypted disk' && osb_wait '^\[TERM\] unlock: crypt0 is open' \
+    && osb_wait '^\[TERM\] init (pid 1) ended, exit code 0'
+assert_eq "the right one opens the disk" "0" "$?"
+osb_type "write kept.txt behind a password"
+osb_wait '^\[TERM\] Saved'
+assert_eq "a file is saved on it" "0" "$?"
+osb_type "ucrypt"
+osb_wait '^\[TERM\] crypt done$'
+assert_eq "who may do what with encrypted disks" "$(cat tests/fixtures/os/ucrypt.out)" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] what is open:$/,/^\[TERM\] crypt done$/p' | sed 's/^\[TERM\] //')"
+osb_type "mount crypt1 /safe"
+osb_wait '^\[TERM\] /safe: ' && osb_type "cat /safe/inside.txt" && osb_wait '^\[TERM\] kept in a safe$'
+assert_eq "a filesystem in the other one is mounted" "0" "$?"
+osb_type "write /safe/new.txt also kept"
+osb_wait '^\[TERM\] Saved' 2
+osb_type "ucrypt close crypt1"
+osb_wait '^\[TERM\] close crypt1: os error 16'
+assert_eq "it cannot be closed while it is mounted" "0" "$?"
+osb_type "umount /safe"
+osb_type "ucrypt close crypt1"
+osb_wait '^\[TERM\] close crypt1: ok'
+assert_eq "but after that" "0" "$?"
+# What is in the memory of the machine now. The kernel has the key of the open disk
+# once, in the order in which it was made.
+osb_monitor "pmemsave 0 0x10000000 \"$osb_d/memory\""
+osb_until_size "$osb_d/memory" 268435456
+osb_key=$("$osb_d/locked" key "$osb_d/disk.img" "Zebra 42 yy")
+osb_hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+assert_eq "no program has left the key or the password in memory, and the closed disk's is gone" "1 0 0 0" \
+    "$("$osb_d/locked" seen "$osb_d/memory" "${osb_key:0:64}" "$(osb_hex "$osb_key")" "$(osb_hex "Zebra 42 yy")" "$(cut -c1-64 "$osb_d/key")")"
+rm -f "$osb_d/memory"
+osb_type "ucrypt open sdb 32768 0"
+osb_wait '^\[TERM\] open sdb 32768 0: ok' && osb_type "mount crypt1 /again" && osb_type "cat /again/new.txt" \
+    && osb_wait '^\[TERM\] also kept$'
+assert_eq "opened again, the new file is there" "0" "$?"
+osb_type "shutdown"
+osb_gone
+assert_contains "nothing is wrong with the files" "0 problems" "$("$osb_d/locked" check "$osb_d/disk.img" "Zebra 42 yy" 2>&1)"
+assert_eq "and the new one can be read from outside" "behind a password" "$("$osb_d/locked" cat "$osb_d/disk.img" "Zebra 42 yy" /kept.txt 2>&1)"
+! grep -aq "behind a password" "$osb_d/disk.img"
+assert_eq "but not without the password" "0" "$?"
+
+# From UEFI, with a processor that has instructions for AES, everything on USB, and
+# another password. The second disk is a stick now, and is pulled out.
+[ -n "$osb_ovmf" ] || return
+"$osb_d/locked" add "$osb_d/disk.img" "Zebra 42 yy" "words 2 and 3"
+# The first copy of what is in front of the files is gone; there is a second one.
+dd if=/dev/zero of="$osb_d/disk.img" bs=512 seek=198656 count=8 conv=notrunc status=none
+osb_start crypt-uefi - -M q35,pit=off,i8042=off -m 512M -cpu max -smp 4 -bios "$osb_ovmf" "${osb_full[@]}" \
+    -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0,port=1 \
+    -drive "if=none,id=os,format=raw,file=$osb_d/disk.img" -device nvme,serial=1,drive=os \
+    -blockdev "driver=raw,node-name=stick,file.driver=file,file.filename=$osb_d/second.img" \
+    -device usb-storage,id=st1,drive=stick,bus=usb.0,port=2 \
+    -blockdev driver=null-co,node-name=empty,size=16777216,read-zeroes=on
+osb_wait 'unlock: asking for the password of nvme0n1p3' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
+osb_type "words 2 and 3"
+osb_wait 'unlock: crypt0 is open' && osb_wait 'init (pid 1) ended, exit code 0' && osb_wait '^\[OMG-OS\] USB .*, disk$'
+assert_eq "UEFI, NVMe, a USB keyboard and another password" "0" "$?"
+osb_type "cat kept.txt"
+osb_wait '^\[TERM\] behind a password$'
+assert_eq "the file is there" "0" "$?"
+osb_type "ucrypt open sda 32768 0"
+osb_wait '^\[TERM\] open sda 32768 0: ok' && osb_type "mount crypt1 /safe" && osb_type "cat /safe/new.txt" \
+    && osb_wait '^\[TERM\] also kept$'
+assert_eq "an encrypted stick is opened" "0" "$?"
+osb_monitor "device_del st1"
+osb_wait 'disk unplugged$'
+osb_type "cat /safe/inside.txt"
+osb_type "ucrypt close crypt1"
+osb_wait '^\[TERM\] close crypt1: os error 2'
+assert_eq "when it is pulled out, what was in it is gone too" "0" "$?"
+osb_monitor "device_add usb-storage,id=st2,drive=stick,bus=usb.0,port=2"
+osb_wait '^\[OMG-OS\] USB .*, disk$' 2
+osb_type "ucrypt open sda 32768 0"
+osb_wait '^\[TERM\] open sda 32768 0: ok' 2 && osb_type "mount crypt1 /safe" && osb_type "cat /safe/new.txt" \
+    && osb_wait '^\[TERM\] also kept$' 2
+assert_eq "and it can be opened again" "0" "$?"
+osb_monitor "device_add usb-storage,id=st3,drive=empty,bus=usb.0,port=3"
+osb_wait '^\[OMG-OS\] USB .*, disk$' 3
+osb_type "umount /safe"
+osb_type "ucrypt close crypt1"
+osb_wait '^\[TERM\] close crypt1: ok' && osb_type "ucrypt disks" && osb_wait '^\[TERM\] disks: crypt0 sda sdb$'
+assert_eq "closing it gives no other disk another name" "0" "$?"
+osb_stop
+assert_contains "the system still has no problems" "0 problems" "$("$osb_d/locked" check "$osb_d/disk.img" "words 2 and 3" 2>&1)"
+}
+
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme virtio vscsi usb sticks fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi

@@ -1,22 +1,33 @@
 ;;;omg
 # Run by tests/os.sh: installs a small made-up system on disks that are only in
-# memory and that fail, and repairs it there. Whatever fails, the installer has to say
-# so. Nothing may start from a disk on which half a system was installed, and nothing
-# may be lost from one on which it was repaired.
+# memory and that fail, encrypted and not, and repairs it there. Whatever fails, the
+# installer has to say so. Nothing may start from a disk on which half a system was
+# installed, and nothing may be lost from one on which it was repaired.
+#
+#     install-rules [NAME]      with one of NAMES only that of the long ones, so that
+#                               several can run at the same time
+
+alloc NAMES := ["install", "install encrypted", "repair encrypted", "repair", "repair without a start", "repair without a record"]
+alloc only := length(args) > 1 ? args[1] : ""
 
 import "../../../tools/os/install/engine.omg" as engine
 import "../../../tools/os/install/table.omg" as table
 import "../../../tools/os/install/look.omg" as look
+import "../../../tools/os/crypt/luks.omg" as luks
 import "../../../tools/os/omgfs.omg" as fs
 import "../../../tools/os/update/slots.omg" as slots
 import "../../installer/pretend.omg" as pretend
 
 alloc more := engine.settings("attic", "Europe/Berlin")
 
+# A password that takes next to nothing to try.
+alloc PASSWORD := "a password"
+alloc SECRET := {password: PASSWORD, keyboard: "us", how: {passes: 1, memory: 64}}
+
 # "" or what the installer says.
-proc install(disk) {
+proc install(disk, secret) {
     try {
-        engine.install(disk, pretend.system, more, 1_800_000_000, proc(what, done, all) { return none })
+        engine.install(disk, pretend.system, more, secret, 1_800_000_000, proc(what, done, all) { return none })
         return ""
     } except e {
         return e
@@ -39,20 +50,31 @@ alloc good := pretend.new_disk({}, proc(k, at, n) { return "" })
 good.write(0, pretend.pattern(5000, 9))
 good.write(pretend.SIZE - 5000, pretend.pattern(5000, 9))
 good.writes := []
-alloc said := install(good)
+alloc said := install(good, none)
 want(f"a disk that works: {said}", said == "")
 alloc shown := look.at(good)
 want(f"three partitions: {shown}", shown == [
     "partition 1, 33 MB: for a BIOS",
     "partition 2, 67 MB: FAT32 (EFI), for UEFI",
-    "partition 3, 44 MB: OMG OS",
+    "partition 3, 65 MB: OMG OS",
 ])
 
 alloc start := engine.BIOS_FIRST * 512
 
+# The key of a disk whose files are encrypted, and those files.
+alloc known := none                      # the key, once it is always the same one
+proc key_of(disk) {
+    if not engine.is_encrypted(disk) { return none }
+    return known == none ? engine.unlock(disk, PASSWORD) : known
+}
+proc volume(disk) {
+    alloc files := engine.files_of(disk, key_of(disk))
+    return fs.open(files.disk, files.at)
+}
+
 # Whether all of the small system is in this slot, with what is started.
 proc has_system(disk, slot) {
-    alloc v := fs.open(disk, engine.FILES_FIRST * 512)
+    alloc v := volume(disk)
     alloc link := fs.find(v, engine.home(slot) + "/bin/link")
     if length(fs.check(v)) > 0 or link < 0 or fs.target(v, link) != "tool" { return false }
     for path, b in pretend.contents {
@@ -61,19 +83,20 @@ proc has_system(disk, slot) {
         if fs.read(v, file) != b { return false }
     }
     alloc at := start + slot * slots.SLOT * 512
-    return disk.read(at, 19 * 512) == pretend.bios[512:] and disk.read(at + slots.EFI * 512, 9000) == pretend.efi
+    return disk.read(at, 19 * 512) == pretend.bios[512:] and disk.read(at + slots.EFI * 512, 9000) == pretend.efi and disk.read(at + slots.ASKS * 512, 6000) == pretend.asks
 }
 
 # Whether everything on a disk is as it should be, with the system in this slot.
 proc whole(disk, slot) {
-    if look.at(disk) != shown or not starts(disk) { return false }
+    if look.at(disk)[:2] != shown[:2] or look.at(disk)[2] != shown[2] + (engine.is_encrypted(disk) ? ", encrypted" : "") or not starts(disk) { return false }
     if not has_system(disk, slot) or disk.read(start, 8 * 512) != pretend.choose_bios { return false }
-    alloc v := fs.open(disk, engine.FILES_FIRST * 512)
+    alloc v := volume(disk)
     for name in ["/bin", "/usr"] {
         if fs.target(v, fs.find(v, name)) != "/system/now" + name { return false }
     }
     alloc rec := slots.read(disk, start)
     if rec == none { return false }
+    if engine.is_encrypted(disk) and luks.read(disk, engine.FILES_FIRST * 512).hurt { return false }
     return rec.works == slot and rec.trying == 0 and rec.names[slot - 1] == "A small one"
 }
 want("all of it is right", whole(good, 1))
@@ -85,25 +108,37 @@ want("the first sector is written last", last[0] == 0 and length([1 for w in wri
 # then, where that was, other things. The first two writes take the old tables away.
 alloc other := {}
 for page in good.pages { other[page] := pretend.pattern(pretend.PAGE, page) }
-alloc table_from := length(writes) - 1
-for k in 1..length(writes) + 1 {
-    for how in ["error", "lost"] {
-        alloc disk := pretend.new_disk(k > 2 ? other : good.pages, proc(i, at, n) { return i == k ? how : "" })
-        alloc says := install(disk)
-        if how == "error" or k < 3 { want(f"write {k}: {how}, and that is said", says != "") }
-        # Some do no harm, because something else is written there later.
-        if how == "lost" { want(f"write {k}, {writes[k - 1]}, is lost, and that is said", says != "" or whole(disk, 1)) }
-        # Before the new tables are written nothing may start from it.
-        if says != "" and k > 2 and k < table_from { want(f"nothing starts after write {k}: {how}", not starts(disk)) }
+proc every_install(name, secret, writes) {
+    if only != "" and only != name { return none }
+    alloc table_from := length(writes) - 1
+    for k in 1..length(writes) + 1 {
+        for how in ["error", "lost"] {
+            alloc disk := pretend.new_disk(k > 2 ? other : good.pages, proc(i, at, n) { return i == k ? how : "" })
+            alloc says := install(disk, secret)
+            if how == "error" or k < 3 { want(f"write {k}: {how}, and that is said", says != "") }
+            # Some do no harm, because something else is written there later.
+            if how == "lost" { want(f"write {k}, {writes[k - 1]}, is lost, and that is said", says != "" or whole(disk, 1)) }
+            # Before the new tables are written nothing may start from it.
+            if says != "" and k > 2 and k < table_from { want(f"nothing starts after write {k}: {how}", not starts(disk)) }
+        }
     }
+    emit f"{name}: each of {length(writes)} writes failed and was lost"
 }
-emit f"install ok: each of {length(writes)} writes failed and was lost"
+every_install("install", none, writes)
+
+# The same with encrypted files.
+alloc locked := pretend.new_disk({}, proc(k, at, n) { return "" })
+said := install(locked, SECRET)
+want(f"an encrypted disk that works: {said}", said == "" and whole(locked, 1))
+want("the password is asked for", engine.unlock(locked, "another one") == none)
+want("on this keyboard", luks.notes(luks.read(locked, engine.FILES_FIRST * 512)).keyboard == "us")
+every_install("install encrypted", SECRET, locked.writes)
 
 # --- repairing ----------------------------------------------------------------------
 
 proc repair(disk) {
     try {
-        engine.repair(disk, pretend.system, 1_800_000_000, proc(what, done, all) { return none })
+        engine.repair(disk, pretend.system, key_of(disk), 1_800_000_000, proc(what, done, all) { return none })
         return ""
     } except e {
         return e
@@ -126,12 +161,13 @@ alloc lost := pretend.new_disk(sick.pages, proc(k, at, n) { return "" })
 lost.write(start, bytes_repeat(0, 65_536))
 
 proc has_letter(disk) {
-    alloc v := fs.open(disk, engine.FILES_FIRST * 512)
+    alloc v := volume(disk)
     alloc file := fs.find(v, "/home/ada/letter.txt")
     return length(fs.check(v)) == 0 and file > 0 and fs.read(v, file) == string_bytes("Dear Charles")
 }
 
 proc every_write(name, before) {
+    if only != "" and only != name { return none }
     alloc one := pretend.new_disk(before, proc(k, at, n) { return "" })
     alloc fault := repair(one)
     want(f"repairing {name}: {fault}", fault == "" and whole(one, 2) and has_letter(one))
@@ -155,7 +191,7 @@ proc every_write(name, before) {
             want(f"{which}, and repaired again", repair(later) == "" and whole(later, fixed ? 1 : 2) and has_letter(later))
         }
     }
-    emit f"repair ok: {name}, each of {count} writes failed and was lost"
+    emit f"{name}: each of {count} writes failed and was lost"
 }
 
 # A partition for UEFI that is in order is left alone.
@@ -188,6 +224,27 @@ is_somebody_elses("one without partitions, for Windows", proc(disk) {
     disk.write(0, b)
 })
 
-every_write("one that starts", used.pages)
-every_write("one with nothing to start from", sick.pages)
-every_write("one without a record", lost.pages)
+# An encrypted one: without the password nothing happens, and with it, it is as any other.
+alloc closed := pretend.new_disk(locked.pages, proc(k, at, n) { return "" })
+alloc files := engine.files_of(closed, key_of(closed))
+alloc inside := fs.open(files.disk, files.at)
+fs.check(inside)
+fs.write(inside, "/home/ada/letter.txt", string_bytes("Dear Charles"), 1_800_000_000)
+fs.commit(inside)
+closed.writes := []
+want("an encrypted disk can be repaired, as far as one can see", engine.repair_fault(closed, none) == "")
+alloc refused := ""
+try { engine.repair(closed, pretend.system, none, 1_800_000_000, proc(what, done, all) { return none }) } except e { refused := e }
+want("but not without the password", str_find(refused, "its files are encrypted") >= 0 and length(closed.writes) == 0)
+
+
+# The first copy of what is in front of the files is gone. There is a second one.
+known := key_of(closed)
+closed.write(engine.FILES_FIRST * 512, bytes_repeat(0, 4096))
+every_write("repair encrypted", closed.pages)
+want("and the password still opens it", engine.unlock(closed, PASSWORD) == known)
+every_write("repair", used.pages)
+every_write("repair without a start", sick.pages)
+every_write("repair without a record", lost.pages)
+want("there is no such part", only == "" or only in NAMES)
+emit "all ok"
