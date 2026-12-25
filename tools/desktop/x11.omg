@@ -18,6 +18,7 @@
 # x.error then.
 
 import "server/wire.omg" as w
+import "../lib/utf8.omg" as utf8
 
 alloc ROOT := 0x26
 
@@ -311,6 +312,38 @@ proc window(x, left, top, ww, h, back, mask) {
     return id
 }
 
+# Without a frame, over other windows and in no list of windows: for a
+# menu. It gets the keyboard only when it asks (_NET_ACTIVE_WINDOW).
+proc bare(x, id) {
+    return ask(x, 2, 0, words([id, 512, 1]))
+}
+
+# Move a window, and give it another size.
+proc place(x, id, left, top, ww, h) {
+    alloc b := bytes_repeat(0, 24)
+    w.put32(b, 0, id)
+    w.put16(b, 4, 15)
+    w.put32(b, 8, left & 0xFFFFFFFF)
+    w.put32(b, 12, top & 0xFFFFFFFF)
+    w.put32(b, 16, ww)
+    w.put32(b, 20, h)
+    return ask(x, 12, 0, b)
+}
+
+# The pointer over a window: a name as window_cursor() has them.
+alloc GLYPHS := {arrow: 68, hand: 60, text: 152, wait: 150, move: 52, "size-h": 108, "size-v": 116, "size-down": 14, "size-up": 12}
+
+proc pointer(x, id, name) {
+    alloc cursor := fresh(x)
+    alloc b := bytes_repeat(0, 28)
+    w.put32(b, 0, cursor)
+    w.put16(b, 12, GLYPHS[name])
+    w.put16(b, 14, GLYPHS[name] + 1)
+    ask(x, 94, 0, b)
+    ask(x, 2, 0, words([id, 16384, cursor]))
+    return ask(x, 95, 0, words([cursor]))
+}
+
 proc show(x, id) {
     return ask(x, 8, 0, words([id]))
 }
@@ -364,7 +397,7 @@ proc get_property(x, id, name) {
 
 proc get_text(x, id, name) {
     alloc b := get_property(x, id, name)
-    return b == none ? none : bytes_to_string(b)
+    return b == none ? none : utf8.clean(b)
 }
 
 proc get_numbers(x, id, name) {
@@ -428,7 +461,85 @@ proc put(x, id, data, pw, ph, left, top) {
     return none
 }
 
-# Hear of a key whatever window is in front. `key` is the number of the
+# Copy a text: window `id` has it from now on. The server asks for it with
+# an event 30, which hand_over() answers.
+proc copy(x, id) {
+    return ask(x, 22, 0, words([id, atom(x, "CLIPBOARD"), 0]))
+}
+
+proc hand_over(x, e, text) {
+    alloc asker := w.u32(e, 12)
+    alloc what := w.u32(e, 20)
+    alloc box := w.u32(e, 24)
+    alloc ok := what == atom(x, "UTF8_STRING")
+    alloc data := string_bytes(text)
+    if ok { ask(x, 18, 0, words([asker, box, what, 8, length(data)]) + padded(data)) }
+    alloc b := bytes_repeat(0, 40)
+    w.put32(b, 0, asker)
+    b[8] := w.SELECTION_DONE
+    w.put32(b, 16, asker)
+    w.put32(b, 20, w.u32(e, 16))
+    w.put32(b, 24, what)
+    w.put32(b, 28, ok ? box : 0)
+    return ask(x, 25, 0, b)
+}
+
+# The text that was copied last, "" when there is none.
+proc paste(x, id) {
+    ask(x, 24, 0, words([id, atom(x, "CLIPBOARD"), atom(x, "UTF8_STRING"), atom(x, "_OMG_PASTE"), 0]))
+    alloc end := time_ms() + 3000
+    alloc text := none
+    alloc keep := []
+    loop x.open and time_ms() < end {
+        alloc e := event(x, 100)
+        if e == none { continue }
+        if (e[0] & 127) == w.SELECTION_DONE {
+            text := w.u32(e, 20) == 0 ? none : get_text(x, id, "_OMG_PASTE")
+            break
+        }
+        append(keep, e)
+    }
+    x.events := [*keep, *x.events]
+    return text ?? ""
+}
+
+# What is on the keys: for each of the numbers from 8 to 255, six
+# symbols. Fetch it again after a MappingNotify event (34).
+proc keys(x) {
+    ask(x, 101, 0, to_bytes([8, 248, 0, 0]))
+    alloc r := answer(x)
+    return {per: r[1], symbols: r[32:]}
+}
+
+alloc KEY_NAMES := {
+    "65307": "escape", "65288": "backspace", "65289": "tab", "65056": "tab", "65293": "enter", "65421": "enter",
+    "65429": "home", "65430": "left", "65431": "up", "65432": "right", "65433": "down",
+    "65434": "pageup", "65435": "pagedown", "65436": "end", "65439": "delete",
+    "65360": "home", "65361": "left", "65362": "up", "65363": "right", "65364": "down",
+    "65365": "pageup", "65366": "pagedown", "65367": "end", "65535": "delete"
+}
+
+# The name that window_poll() has for the key of a KeyPress event: "a",
+# "A", "enter", "f5". Empty for keys without one, such as Shift.
+proc key_name(table, e) {
+    alloc state := w.u16(e, 28)
+    alloc at := (e[1] - 8) * table.per * 4
+    alloc pick := (state & 128) != 0 and table.per > 5 and w.u32(table.symbols, at + 16) != 0 ? 4 : 0
+    alloc sym := w.u32(table.symbols, at + pick * 4)
+    alloc other := w.u32(table.symbols, at + pick * 4 + 4)
+    alloc pad := other >= 0xFFAA and other <= 0xFFB9
+    if pad ? (state & 16) != 0 : (state & 1) != 0 and other != 0 { sym := other }
+    if (state & 2) != 0 and ((sym >= 97 and sym <= 122) or (sym >= 65 and sym <= 90)) { sym := sym ^ 32 }
+    if sym >= 0xFFAA and sym <= 0xFFB9 { sym := sym - 0xFF80 }     # the number pad: what is printed on it
+    if sym >= 0xFFBE and sym <= 0xFFC9 { return f"f{sym - 0xFFBD}" }
+    if has_key(KEY_NAMES, sym) { return KEY_NAMES[sym] }
+    if sym == 32 { return "space" }
+    if sym >= 0x1000000 { return chr(sym - 0x1000000) }
+    return (sym >= 32 and sym < 127) or (sym >= 160 and sym < 256) ? chr(sym) : ""
+}
+
+# Hear of a key whatever window is in front, and as long as it stays down
+# of all others too, also of their going up. `key` is the number of the
 # key plus 8, and `mods` what is held: 1 Shift, 4 Ctrl, 8 Alt, 64 the
 # key with the logo.
 proc grab_key(x, key, mods) {
