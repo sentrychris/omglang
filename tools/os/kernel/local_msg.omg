@@ -1,0 +1,479 @@
+# tools/os/kernel/local_msg.omg
+#
+# Local sockets that keep messages apart: SOCK_DGRAM, which can send to any other one,
+# and SOCK_SEQPACKET, which is connected like a stream (local.omg does that).
+#
+# A message waits at the socket that it is for, in a list with the oldest first. It
+# starts like a note (rights.omg), so that files on the way are found in both.
+
+alloc LM_LEN           := 56
+alloc LM_NAME_LEN      := 64              # who sent it: a struct sockaddr_un
+alloc LM_NAME          := 72
+alloc LM_DATA          := 184
+
+alloc LM_MAX           := 212960          # bytes in one message, as on Linux
+alloc LM_ROOM          := 262144          # that wait at one socket
+alloc LM_COST          := 512             # what each one counts besides
+alloc LM_COUNT_MAX     := 10              # and how many, if they are not from its partner
+
+alloc EPROTOTYPE       := 91
+
+proc local_is_stream(s) {
+    return __peek64(s + LS_TYPE) == SOCK_STREAM
+}
+
+proc msg_drop(m) {
+    alloc b := __peek64(m + NT_FILES)
+    kfree(m)
+    if b != 0 { files_drop(b) }
+    return 0
+}
+
+# === Partners ===============================================================
+
+# Whoever has `s` as a partner loses it. With interrupts off.
+proc msg_leave(s) {
+    alloc t := local_list
+    loop t != 0 {
+        if __peek64(t + LS_PEER) == s and t != s {
+            __poke64(t + LS_PEER, 0)
+            __poke64(t + LS_LOST, 1)
+        }
+        t := __peek64(t + LS_ALL)
+    }
+    __poke64(s + LS_PEER, 0)
+    sched_wake(CHAN_LOCAL)
+    return poll_wake()
+}
+
+# What waits at the socket is lost. The files that came with it lie in files_dead then,
+# for files_drop once interrupts are on. With interrupts off.
+proc msg_forget(s) {
+    alloc m := __peek64(s + LS_MSGS)
+    __poke64(s + LS_MSGS, 0)
+    __poke64(s + LS_COUNT, 0)
+    __poke64(s + LS_HELD, 0)
+    loop m != 0 {
+        alloc next := __peek64(m + NT_NEXT)
+        alloc b := note_strip(m)
+        if b != 0 {
+            __poke64(b + FB_NEXT, files_dead)
+            files_dead := b
+        }
+        kfree(m)
+        m := next
+    }
+    return 0
+}
+
+# The socket is being closed. What nobody has read is lost, and with SOCK_SEQPACKET the
+# partner is told.
+proc msg_close(s) {
+    alloc flags := hal_irq_save()
+    alloc peer := __peek64(s + LS_PEER)
+    if __peek64(s + LS_TYPE) == SOCK_SEQPACKET and peer != 0 {
+        __poke64(peer + LS_SHUT, 3)
+        if __peek64(s + LS_MSGS) != 0 { __poke64(peer + LS_ERROR, ECONNRESET) }
+        sched_wake(peer)
+    }
+    msg_leave(s)
+    msg_forget(s)
+    hal_irq_restore(flags)
+    if files_dead != 0 { files_drop(0) }
+    return 0
+}
+
+# Give the socket a name that nobody else has, for one that wants to be known.
+alloc msg_names        := 0
+
+proc local_name_any(s) {
+    alloc name := kcalloc(LOCAL_ADDR_MAX + 2)
+    if name == 0 {
+        return 0 - ENOMEM
+    }
+    __poke16(name, AF_LOCAL)
+    alloc flags := hal_irq_save()
+    loop __peek64(s + LS_NAME_LEN) <= 2 {
+        msg_names := (msg_names + 1) & 0xFFFFF
+        alloc i := 0
+        loop i < 5 {
+            alloc digit := (msg_names >> (16 - i * 4)) & 15
+            __poke8(name + 3 + i, digit + 48 + (digit > 9) * 39)
+            i += 1
+        }
+        if local_name_taken(name, 8, __peek64(s + LS_TYPE)) == 0 {
+            __memcpy(s + LS_NAME, name, 8)
+            __poke64(s + LS_NAME_LEN, 8)
+        }
+    }
+    hal_irq_restore(flags)
+    kfree(name)
+    return 0
+}
+
+# The socket that a message for this name, `len` bytes, goes to, or an error. With
+# interrupts off. `file` is what local_file has found.
+proc msg_find(s, name, len, file) {
+    alloc t := local_list
+    loop t != 0 {
+        if __peek64(t + LS_FILE) == file {
+            if file != 0 {
+                if __peek64(t + LS_TYPE) != __peek64(s + LS_TYPE) {
+                    return 0 - EPROTOTYPE
+                }
+                return t
+            }
+            if __peek64(t + LS_NAME_LEN) == len and __peek64(t + LS_TYPE) == __peek64(s + LS_TYPE) {
+                if __memcmp(t + LS_NAME, name, len) == 0 {
+                    return t
+                }
+            }
+        }
+        t := __peek64(t + LS_ALL)
+    }
+    return 0 - ECONNREFUSED
+}
+
+# Whether `t` takes messages from `s`: one with a partner only takes them from that.
+proc msg_takes(t, s) {
+    return __peek64(t + LS_PEER) == 0 or __peek64(t + LS_PEER) == s
+}
+
+# Choose a partner for SOCK_DGRAM, or none, with an address of no family.
+proc msg_connect(p, s, uaddr, len) {
+    alloc name := __peek64(p + P_BUF) + 256
+    if len < 2 {
+        return 0 - EINVAL
+    }
+    if copy_from_user(__peek64(p + P_AS), name, uaddr, 2) == 0 {
+        return 0 - EFAULT
+    }
+    alloc r := 0
+    alloc file := 0
+    alloc leave := __peek16(name) == 0
+    if leave == 0 {
+        len := local_addr_get(p, name, uaddr, len)
+        if len < 0 {
+            return len
+        }
+        file := local_file(p, name, len)
+        if file < 0 {
+            return file
+        }
+        if (__peek64(s + LS_PASS) & LP_CREDS) != 0 { r := local_name_any(s) }
+    }
+    alloc flags := hal_irq_save()
+    alloc other := 0
+    if leave == 0 and r == 0 {
+        other := msg_find(s, name, len, file)
+        if other < 0 {
+            r := other
+        } elif msg_takes(other, s) == 0 {
+            r := 0 - EPERM
+        }
+    }
+    if r == 0 {
+        alloc old := __peek64(s + LS_PEER)
+        __poke64(s + LS_PEER, other)
+        __poke64(s + LS_LOST, 0)
+        if old != 0 and old != other and __peek64(s + LS_MSGS) != 0 {
+            # What the old one has sent is not for the new one.
+            msg_forget(s)
+            if __peek64(old + LS_PEER) == s {
+                __poke64(old + LS_ERROR, ECONNRESET)
+                sched_wake(old)
+            }
+        }
+        sched_wake(CHAN_LOCAL)
+        poll_wake()
+    }
+    hal_irq_restore(flags)
+    if files_dead != 0 { files_drop(0) }
+    if file != 0 { of_put(file) }
+    return r
+}
+
+# === Sending ================================================================
+
+# One message, from pieces as in sockmsg.omg. `tag` says what goes with it.
+proc msg_send(p, s, until, at, n, list, uaddr, addr_len, tag) {
+    alloc name := 0
+    alloc r := 0
+    if __peek64(s + LS_TYPE) == SOCK_SEQPACKET {
+        if __peek64(s + LS_STATE) != LS_CONNECTED {
+            return 0 - ENOTCONN
+        }
+    } elif uaddr != 0 {
+        name := kcalloc(LOCAL_ADDR_MAX + 2)
+        if name == 0 {
+            return 0 - ENOMEM
+        }
+        r := local_addr_get(p, name, uaddr, addr_len)
+        if r == 2 { r := 0 - EINVAL }
+    }
+    if r >= 0 { r := msg_send_to(p, s, until, at, n, list, name, r, tag) }
+    if name != 0 { kfree(name) }
+    return r
+}
+
+proc msg_send_to(p, s, until, at, n, list, name, name_len, tag) {
+    if name == 0 {
+        alloc flags := hal_irq_save()
+        alloc r := 0
+        if __peek64(s + LS_PEER) == 0 {
+            r := 0 - ENOTCONN
+            if __peek64(s + LS_TYPE) == SOCK_SEQPACKET {
+                r := 0 - EPIPE
+            } elif __peek64(s + LS_LOST) != 0 {
+                __poke64(s + LS_LOST, 0)        # it is told once
+                r := 0 - ECONNREFUSED
+            }
+        }
+        hal_irq_restore(flags)
+        if r < 0 {
+            return r
+        }
+    }
+    if (__peek64(s + LS_PASS) & LP_CREDS) != 0 {
+        alloc r := local_name_any(s)
+        if r < 0 {
+            return r
+        }
+    }
+    alloc size := pieces_size(p, at, n, list)
+    if size < 0 {
+        return size
+    }
+    if size > LM_MAX {
+        return NET_EMSGSIZE
+    }
+    if (__peek64(s + LS_SHUT) & 2) != 0 {
+        return 0 - EPIPE
+    }
+    alloc m := kmalloc(LM_DATA + size)
+    if m == 0 {
+        return NET_ENOBUFS
+    }
+    __memset(m, 0, LM_DATA)
+    __poke64(m + LM_LEN, size)
+    __poke64(m + LM_NAME_LEN, __peek64(s + LS_NAME_LEN))
+    __memcpy(m + LM_NAME, s + LS_NAME, LOCAL_ADDR_MAX)
+    __poke64(m + NT_KNOWN, __peek64(tag + TAG_KNOWN))
+    __poke64(m + NT_PID, __peek64(tag + TAG_PID))
+    __poke64(m + NT_OWNER, __peek64(tag + TAG_OWNER))
+    alloc r := pieces_copy(p, at, n, list, m + LM_DATA, size, 0)
+    if r == 0 { r := msg_deliver(p, s, until, name, name_len, m, tag) }
+    if r < 0 {
+        kfree(m)
+        return r
+    }
+    return size
+}
+
+# Put it into the list of whoever it is for, when there is room. The files change over
+# from `tag` to the message at the same moment.
+proc msg_deliver(p, s, until, name, name_len, m, tag) {
+    loop 1 {
+        # Looked up again after each sleep: it may have been closed.
+        alloc file := 0
+        if name != 0 { file := local_file(p, name, name_len) }
+        if file < 0 {
+            return file
+        }
+        alloc r := 0
+        alloc again := 0
+        alloc flags := hal_irq_save()
+        alloc other := __peek64(s + LS_PEER)
+        if name != 0 {
+            other := msg_find(s, name, name_len, file)
+        } elif other == 0 {
+            other := 0 - ECONNREFUSED
+            if __peek64(s + LS_TYPE) == SOCK_SEQPACKET { other := 0 - EPIPE }
+        }
+        if other < 0 {
+            r := other
+        } elif msg_takes(other, s) == 0 {
+            r := 0 - EPERM
+        } elif (__peek64(other + LS_SHUT) & 1) != 0 {
+            r := 0 - EPIPE
+        } elif msg_has_room(other, s, __peek64(m + LM_LEN)) {
+            msg_put(other, m, tag)
+        } elif wait_left(until) == 0 {
+            r := 0 - EAGAIN
+        } elif called_away(p) != 0 {
+            r := wait_cut(until)
+        } else {
+            again := 1
+            sched_wait(CHAN_LOCAL, wait_left(until))
+        }
+        hal_irq_restore(flags)
+        if file != 0 { of_put(file) }
+        if again == 0 {
+            return r
+        }
+    }
+    return 0
+}
+
+proc msg_has_room(t, s, size) {
+    if t != s and __peek64(t + LS_PEER) != s and __peek64(t + LS_COUNT) > LM_COUNT_MAX {
+        return 0
+    }
+    return __peek64(t + LS_MSGS) == 0 or __peek64(t + LS_HELD) + size + LM_COST <= LM_ROOM
+}
+
+proc msg_put(t, m, tag) {
+    alloc q := __peek64(tag + TAG_NOTE)
+    if q != 0 {
+        alloc b := __peek64(q + NT_FILES)
+        __poke64(m + NT_FILES, b)
+        __poke64(tag + TAG_NOTE, 0)
+        kfree(q)
+        flying_locals += __peek64(b + FB_LOCALS)
+    }
+    alloc last := t + LS_MSGS
+    loop __peek64(last) != 0 {
+        last := __peek64(last)
+    }
+    __poke64(last, m)
+    __poke64(t + LS_COUNT, __peek64(t + LS_COUNT) + 1)
+    __poke64(t + LS_HELD, __peek64(t + LS_HELD) + __peek64(m + LM_LEN) + LM_COST)
+    sched_wake(t)
+    return poll_wake()
+}
+
+# === Receiving ==============================================================
+
+# The next message, for the caller to drop; with `peek` a copy of it. 0 when there will
+# be none any more, or an error.
+proc msg_next(p, s, until, peek) {
+    alloc flags := hal_irq_save()
+    alloc r := 0
+    loop __peek64(s + LS_MSGS) == 0 and __peek64(s + LS_ERROR) == 0 and r == 0 and (__peek64(s + LS_SHUT) & 1) == 0 {
+        if wait_left(until) == 0 {
+            r := 0 - EAGAIN
+        } elif called_away(p) != 0 {
+            r := wait_cut(until)
+        } else {
+            sched_wait(s, wait_left(until))
+        }
+    }
+    alloc m := __peek64(s + LS_MSGS)
+    if __peek64(s + LS_ERROR) != 0 {
+        r := 0 - __peek64(s + LS_ERROR)
+        __poke64(s + LS_ERROR, 0)
+    } elif m != 0 and peek {
+        alloc size := LM_DATA + __peek64(m + LM_LEN)
+        r := kmalloc(size)
+        if r == 0 {
+            r := 0 - ENOMEM
+        } else {
+            mem_copy(r, m, size)
+            if __peek64(m + NT_FILES) != 0 { __poke64(r + NT_FILES, files_copy(__peek64(m + NT_FILES))) }
+        }
+    } elif m != 0 {
+        r := m
+        __poke64(s + LS_MSGS, __peek64(m + NT_NEXT))
+        __poke64(s + LS_COUNT, __peek64(s + LS_COUNT) - 1)
+        __poke64(s + LS_HELD, __peek64(s + LS_HELD) - __peek64(m + LM_LEN) - LM_COST)
+        if __peek64(m + NT_FILES) != 0 { flying_locals -= __peek64(__peek64(m + NT_FILES) + FB_LOCALS) }
+        sched_wake(CHAN_LOCAL)
+        poll_wake()
+    }
+    hal_irq_restore(flags)
+    return r
+}
+
+proc msg_recv(p, s, at, n, list, msg_flags, until, uaddr, ulen, umsg) {
+    if __peek64(s + LS_TYPE) == SOCK_SEQPACKET and __peek64(s + LS_STATE) != LS_CONNECTED {
+        return 0 - ENOTCONN
+    }
+    alloc room := pieces_size(p, at, n, list)
+    if room < 0 {
+        return room
+    }
+    alloc m := msg_next(p, s, until, (msg_flags & MSG_PEEK) != 0)
+    if m < 0 {
+        return m
+    }
+    alloc got := __peek64(p + P_BUF) + GOT_AT
+    __memset(got, 0, GOT_SIZE)
+    alloc len := 0
+    alloc size := 0
+    alloc name_len := 0
+    alloc bad := 0
+    if m != 0 {
+        len := __peek64(m + LM_LEN)
+        size := min2(len, room)
+        name_len := __peek64(m + LM_NAME_LEN)
+        if name_len <= 2 { name_len := 0 }
+        __poke64(got + GOT_WANTS, __peek64(s + LS_PASS) & LP_CREDS)
+        __poke64(got + GOT_OWNER, NOBODY)
+        if __peek64(m + NT_KNOWN) != 0 {
+            __poke64(got + GOT_PID, __peek64(m + NT_PID))
+            __poke64(got + GOT_OWNER, __peek64(m + NT_OWNER))
+        }
+        __poke64(got + GOT_FILES, __peek64(m + NT_FILES))
+        bad := pieces_copy(p, at, n, list, m + LM_DATA, size, 1)
+    }
+    if bad == 0 and umsg != 0 {
+        bad := got_give(p, got, umsg, (msg_flags & MSG_CMSG_CLOEXEC) | (size < len) * MSG_TRUNC)
+    }
+    if bad == 0 and uaddr != 0 and ulen != 0 { bad := local_addr_put(p, uaddr, ulen, m + LM_NAME, name_len) }
+    if m != 0 { msg_drop(m) }
+    if bad < 0 {
+        return bad
+    }
+    if (msg_flags & MSG_TRUNC) != 0 {
+        return len
+    }
+    return size
+}
+
+# Read no more, write no more, or both. With SOCK_SEQPACKET the partner sees it.
+proc msg_shutdown(s, how) {
+    alloc flags := hal_irq_save()
+    __poke64(s + LS_SHUT, __peek64(s + LS_SHUT) | (how + 1))
+    alloc peer := __peek64(s + LS_PEER)
+    if __peek64(s + LS_TYPE) == SOCK_SEQPACKET and peer != 0 {
+        __poke64(peer + LS_SHUT, __peek64(peer + LS_SHUT) | ((how != 1) * 2) | (how != 0))
+        sched_wake(peer)
+    }
+    sched_wake(s)
+    sched_wake(CHAN_LOCAL)
+    poll_wake()
+    return hal_irq_restore(flags)
+}
+
+# In the bits of poll.
+proc msg_poll(s) {
+    alloc ready := 0
+    alloc flags := hal_irq_save()
+    alloc shut := __peek64(s + LS_SHUT)
+    alloc peer := __peek64(s + LS_PEER)
+    if __peek64(s + LS_MSGS) != 0 or (shut & 1) != 0 { ready := POLL_IN }
+    if __peek64(s + LS_ERROR) != 0 { ready := ready | POLL_ERROR }
+    if shut == 3 { ready := ready | POLL_HANG_UP }
+    if __peek64(s + LS_TYPE) == SOCK_SEQPACKET and __peek64(s + LS_STATE) != LS_CONNECTED { ready := ready | POLL_HANG_UP }
+    if peer == 0 {
+        ready := ready | POLL_OUT
+    } elif msg_has_room(peer, s, LM_ROOM // 4) {
+        ready := ready | POLL_OUT
+    }
+    hal_irq_restore(flags)
+    return ready
+}
+
+# How many bytes wait: in the first message, or in all when they are from a partner.
+proc msg_waiting(s) {
+    alloc n := 0
+    alloc flags := hal_irq_save()
+    alloc m := __peek64(s + LS_MSGS)
+    loop m != 0 {
+        n += __peek64(m + LM_LEN)
+        m := __peek64(m + NT_NEXT)
+        if __peek64(s + LS_TYPE) == SOCK_DGRAM { m := 0 }
+    }
+    hal_irq_restore(flags)
+    return n
+}
