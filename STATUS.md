@@ -105,8 +105,8 @@ reference: the same file runs on both and must print the same.
 | Video player (H.264, AAC, MP4) | 4 | Matches ffmpeg's checksums; 42 checks |
 | Game Boy, Color and Advance emulator | 4 | 62 checks, hardware test programs among them |
 | SQL database | 3 | 19 checks; no indexes, joins or transactions |
-| Command shell | 3 | `shell` suite: 300 scripts and 482 made up ones do the same as under `dash` | bash's additions are mistakes in it, by design |
-| Commands (`ls`, `cp`, `grep`, `ps`, `less`, `patch` ...) | 3 | `unix` suite: about 1,900 calls must print what GNU's commands (for a few, Debian's) printed for them; `os-unix` asks the same on OMG OS | [What differs](tools/unix/README.md) is listed |
+| Command shell | 3 | `shell` suite: 312 scripts and 494 made up ones do the same as under `dash`; somebody types at it, with Ctrl-Z, `fg` and `bg`, on Linux and on OMG OS | bash's additions are mistakes in it, by design |
+| Commands (`ls`, `cp`, `grep`, `ps`, `less`, `patch` ...) | 3 | `unix` suite: about 2,400 calls must print what GNU's commands (for a few, Debian's) printed for them; `os-unix` asks the same on OMG OS | [What differs](tools/unix/README.md) is listed |
 | JSON, Markdown, `nano` | 3 | `tools` suite |
 | Pulse, OMG-GPT, OMG-Craft | 3 | 119, 108 and 170 checks of their own, in the `apps` suite |
 | OMG-DOOM | 3 | 227 checks of its own in the `apps` suite, random games among them; its window and sound are not covered |

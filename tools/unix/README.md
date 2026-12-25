@@ -297,7 +297,7 @@ them.
 
 `dd conv=fsync` says that it cannot wait for the disk. There is no `sync`,
 `truncate`, `link`, `mkfifo`, `nice` or `stty` yet: OMG has no calls for
-these. `date -s` leaves the clock that runs while the machine is off alone.
+these.
 
 ## Going through folders
 
