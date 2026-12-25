@@ -682,7 +682,9 @@ and `tcp_connect(host, port, ms)` (waits no longer than `ms`),
 `tcp_pair()` (two sockets connected with each other, for `fork`),
 `tcp_read(h, max)` (a byte list; empty once the other side has closed),
 `tcp_write(h, data)` and `tcp_write(h, data, offset)` (return the bytes
-sent), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`),
+sent), `tcp_close(h)`, `tcp_peer(h)` (`"address:port"`), `tcp_local(h)`
+(the same for this end; `tcp_listen(host, 0)` lets the system choose the
+port),
 `tcp_peer_user(h)` (`{pid, uid, gid}` of the program at the other end of
 a local socket, `none` for one over a network),
 `tcp_nonblocking(h, on)` (accept and read then return `false` rather

@@ -829,11 +829,16 @@ its number as a text.
 (with `ms`, ValueError when nobody answered in that time; looking up a
 name is not counted, and a negative number is no limit),
 `tcp_read(h, max)` (byte list, empty at end), `tcp_write(h, data
-[, offset])` (bytes sent), `tcp_close(h)`, `tcp_peer(h)`,
+[, offset])` (bytes sent), `tcp_close(h)`, `tcp_peer(h)`
+(`"address:port"` of the other end), `tcp_local(h)` (of this end, also of
+a listener: with the port 0 the system chose one),
 `tcp_pair()` (two connected sockets, for `fork`; not on Windows),
 `tcp_nonblocking(h, on)`, `tcp_poll(reads, writes, ms)` →
 `[readable, writable]`. Not available in JavaScript output. Details:
 [`docs/09-http-server.md`](../09-http-server.md#the-builtins-underneath).
+A host is an IPv4 or an IPv6 address (`"::1"`, no brackets), or a name;
+all its addresses are tried, IPv4 first. `"::"` listens for both, and an
+IPv6 peer is written `"[2001:db8:0:0:0:0:0:7]:80"`, never shortened.
 The host `"unix:<path>"` is a socket that is a file on this machine (1
 to 107 bytes of path; the port is ignored; `tcp_peer` gives `"unix"`,
 and `tcp_peer_user(h)` says who is there: `{pid, uid, gid}`, or `none`

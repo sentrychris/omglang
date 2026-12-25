@@ -1482,7 +1482,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         category: 'Networking',
         signatures: ['tcp_listen(host, port)'],
         params: [
-            { name: 'host', doc: 'The address to listen on: `"127.0.0.1"` for this machine only, `"0.0.0.0"` for everyone, `"unix:<path>"` for a socket that is a file on this machine.' },
+            { name: 'host', doc: 'The address to listen on: `"127.0.0.1"` for this machine only, `"0.0.0.0"` for everyone, `"::"` for everyone over IPv6 as well, `"unix:<path>"` for a socket that is a file on this machine.' },
             { name: 'port', doc: 'The port number.' }
         ],
         minArgs: 2, maxArgs: 2,
@@ -1512,7 +1512,7 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         category: 'Networking',
         signatures: ['tcp_connect(host, port)', 'tcp_connect(host, port, ms)'],
         params: [
-            { name: 'host', doc: 'An address such as `"127.0.0.1"`.' },
+            { name: 'host', doc: 'A name, or an address such as `"127.0.0.1"` or `"::1"`. All addresses that a name has are tried.' },
             { name: 'port', doc: 'The port number.' },
             { name: 'ms', doc: 'How long to wait for an answer at most, in milliseconds. Without it that can take minutes.' }
         ],
@@ -1598,6 +1598,19 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         returnType: 'string',
         raises: ['ValueError: the handle is not an open connection.'],
         example: 'alloc conn := tcp_accept(server)\nemit "connection from " + tcp_peer(conn)',
+        runnable: false
+    }),
+    b({
+        name: 'tcp_local',
+        category: 'Networking',
+        signatures: ['tcp_local(handle)'],
+        params: [{ name: 'handle', doc: 'The handle of a connection or a listening socket.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'The address and the port of this end.',
+        returns: 'A string such as `"127.0.0.1:40123"`, `"[0:0:0:0:0:0:0:1]:40123"` or `"unix"`.',
+        returnType: 'string',
+        raises: ['ValueError: the handle is not an open socket.'],
+        example: 'alloc server := tcp_listen("127.0.0.1", 0)      # the system chooses a port\nemit "listening at " + tcp_local(server)',
         runnable: false
     }),
     b({

@@ -1071,7 +1071,7 @@ Always available, no import needed.
 | `panic(msg)` / `raise(msg)`    | raise a runtime error (catchable with `try`/`except`) |
 | `exit_with_error(msg)`         | print `msg` to stderr verbatim and exit 1 (uncatchable) |
 | **Networking**                 | (see [docs/09-http-server.md](docs/09-http-server.md)) |
-| `tcp_listen(host, port)`       | a listening TCP socket; with the host `"unix:<path>"`, one that is a file on this machine |
+| `tcp_listen(host, port)`       | a listening TCP socket at an IPv4 or IPv6 address, with the port 0 at one that is free; with the host `"unix:<path>"`, one that is a file on this machine |
 | `tcp_accept(listener)`         | the next connection to it                             |
 | `tcp_connect(host, port)`, `tcp_connect(host, port, ms)` | a connection to somewhere else; with `ms`, an error when nobody has answered by then |
 | `tcp_pair()` | two sockets that are connected with each other, for a program that forks. Not on Windows |
@@ -1079,6 +1079,7 @@ Always available, no import needed.
 | `tcp_write(h, data)` / `tcp_write(h, data, offset)` | send a string, a byte list or a list of bytes (from `offset` on); returns the number of bytes sent |
 | `tcp_close(h)`                 | close a socket                                        |
 | `tcp_peer(h)`                  | the other end's address, as `"203.0.113.9:53012"`     |
+| `tcp_local(h)`                 | the address of this end, also of a listening socket   |
 | `tcp_peer_user(h)`             | who is at the other end of a local socket: a dict with `pid`, `uid` and `gid`; `none` for one over a network |
 | `tcp_nonblocking(h, on)`       | with it on, `tcp_accept` and `tcp_read` return `false` rather than wait, and `tcp_write` sends what fits |
 | `tcp_poll(reads, writes, ms)`  | wait until one of these sockets, pipes or files can be read or written, or `ms` pass; returns `[readable, writable]` |

@@ -6919,9 +6919,19 @@ static struct addrinfo *omg_resolve_addr(const char *host, int port, int passive
     hints.ai_flags = passive ? AI_PASSIVE : 0;
     char port_str[8];
     snprintf(port_str, sizeof(port_str), "%d", port);
-    int rc = getaddrinfo(host, port_str, &hints, &res);
+    /* No name is every address of this machine for a listener, and nobody
+     * to connect to. */
+    if (!*host) host = passive ? "0.0.0.0" : NULL;
+    int rc = host ? getaddrinfo(host, port_str, &hints, &res) : EAI_NONAME;
     if (rc != 0) return NULL;
     return res;
+}
+
+/* The next address in such a list from p on, IPv4 or any other. The IPv4
+ * ones are taken first, in every back end; systems have other orders. */
+static struct addrinfo *omg_resolved(struct addrinfo *p, int v4) {
+    while (p && (p->ai_family == AF_INET) != v4) p = p->ai_next;
+    return p;
 }
 
 /* A host of the form "unix:<path>" is a socket that is a file on this
@@ -7095,7 +7105,9 @@ static Value omg_builtin_tcp_listen(Value host, Value port) {
     if (!res) {
         omg_panicf("ValueError", "tcp_listen: cannot resolve '%s'", host.v.s->data);
     }
-    omg_sock_t fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    struct addrinfo *own = omg_resolved(res, 1);
+    if (!own) own = res;
+    omg_sock_t fd = socket(own->ai_family, own->ai_socktype, own->ai_protocol);
     if (OMG_SOCK_BAD(fd)) {
         freeaddrinfo(res);
         omg_panicf("ValueError", "tcp_listen: socket: %s", omg_sock_errstr());
@@ -7107,7 +7119,13 @@ static Value omg_builtin_tcp_listen(Value host, Value port) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #endif
-    if (bind(fd, res->ai_addr, (int)res->ai_addrlen) != 0) {
+    if (own->ai_family == AF_INET6) {
+        /* "::" takes IPv4 connections as well, whatever the system does
+         * when it is not told. */
+        int only = 0;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only, sizeof(only));
+    }
+    if (bind(fd, own->ai_addr, (int)own->ai_addrlen) != 0) {
         const char *why = omg_sock_errstr();
         omg_sock_close(fd);
         freeaddrinfo(res);
@@ -7245,7 +7263,13 @@ static Value omg_builtin_tcp_connect3(Value host, Value port, Value ms) {
     int connected = 0;
     const char *why = "no address";
     int64_t end = omg_ticks() + limit;
-    for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+    int v4 = 1;
+    for (struct addrinfo *p = omg_resolved(res, 1); p != NULL || v4; p = omg_resolved(p->ai_next, v4)) {
+        if (!p) {
+            v4 = 0;
+            p = omg_resolved(res, 0);
+            if (!p) break;
+        }
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (OMG_SOCK_BAD(fd)) { why = omg_sock_errstr(); continue; }
         if ((limit < 0 ? connect(fd, p->ai_addr, (int)p->ai_addrlen)
@@ -7545,29 +7569,21 @@ static Value omg_builtin_tcp_peer_user(Value h) {
 #endif
 }
 
-/* tcp_peer(h): who is at the other end, as "address:port". An IPv6
- * address is written "[x:x:x:x:x:x:x:x]:port", every group in hex
- * without leading zeros, as the x86-64 runtime writes it. */
-static Value omg_builtin_tcp_peer(Value h) {
-    if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_peer() expects a handle");
-    OmgTcpEntry *e = omg_sock_get(h.v.i, OMG_H_CONN, "tcp_peer");
-    struct sockaddr_storage ss;
-    socklen_t len = sizeof(ss);
-    memset(&ss, 0, sizeof(ss));
-    if (getpeername(e->fd, (struct sockaddr *)&ss, &len) != 0) {
-        omg_panic("ValueError", "tcp_peer: the connection has no peer");
-    }
-    if (ss.ss_family == AF_UNIX) return omg_str_lit("unix", 4);
+/* The address of a socket, as "address:port", or NULL. An IPv6 address is
+ * written "[x:x:x:x:x:x:x:x]:port", every group in hex without leading
+ * zeros, as the x86-64 runtime writes it. */
+static char *omg_sock_name(const struct sockaddr_storage *ss) {
     char *out = (char *)malloc(64);
     if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    if (ss->ss_family == AF_UNIX) return strcpy(out, "unix");
     const unsigned char *v4 = NULL;
     int port = 0;
-    if (ss.ss_family == AF_INET) {
-        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)ss;
         v4 = (const unsigned char *)&a->sin_addr;
         port = ntohs(a->sin_port);
-    } else if (ss.ss_family == AF_INET6) {
-        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)ss;
         const unsigned char *b = (const unsigned char *)&a->sin6_addr;
         port = ntohs(a->sin6_port);
         int mapped = b[10] == 255 && b[11] == 255;
@@ -7581,14 +7597,41 @@ static Value omg_builtin_tcp_peer(Value h) {
                                (unsigned)(b[i * 2] * 256 + b[i * 2 + 1]));
             }
             snprintf(out + at, 64 - (size_t)at, "]:%d", port);
-            return omg_str_take(out, strlen(out));
+            return out;
         }
     } else {
         free(out);
-        omg_panic("ValueError", "tcp_peer: the connection has no peer");
+        return NULL;
     }
     snprintf(out, 64, "%d.%d.%d.%d:%d", v4[0], v4[1], v4[2], v4[3], port);
-    return omg_str_take(out, strlen(out));
+    return out;
+}
+
+/* tcp_peer(h): who is at the other end of a connection. */
+static Value omg_builtin_tcp_peer(Value h) {
+    if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_peer() expects a handle");
+    OmgTcpEntry *e = omg_sock_get(h.v.i, OMG_H_CONN, "tcp_peer");
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    char *name = getpeername(e->fd, (struct sockaddr *)&ss, &len) == 0 ? omg_sock_name(&ss) : NULL;
+    if (!name) omg_panic("ValueError", "tcp_peer: the connection has no peer");
+    return omg_str_take(name, strlen(name));
+}
+
+/* tcp_local(h): the address and the port of this end, also of a listener:
+ * with the port 0 the system chose one. */
+static Value omg_builtin_tcp_local(Value h) {
+    if (h.tag != OMG_INT) omg_panic("TypeError", "tcp_local() expects a handle");
+    OmgTcpEntry *e = omg_tcp_get(h.v.i);
+    if (!e) omg_panic("ValueError", "tcp_local: invalid tcp handle");
+    if (e->kind > OMG_H_LISTENER) omg_panic("ValueError", "tcp_local: handle is a pipe, not a socket");
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    char *name = getsockname(e->fd, (struct sockaddr *)&ss, &len) == 0 ? omg_sock_name(&ss) : NULL;
+    if (!name) omg_panic("ValueError", "tcp_local: the socket has no address");
+    return omg_str_take(name, strlen(name));
 }
 
 /* window_open / window_draw / window_poll / window_close: a window is
@@ -10037,6 +10080,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "tcp_accept") == 0)      return omg_builtin_tcp_accept(a[0]);
         if (strcmp(n, "tcp_close") == 0)       return omg_builtin_tcp_close(a[0]);
         if (strcmp(n, "tcp_peer") == 0)        return omg_builtin_tcp_peer(a[0]);
+        if (strcmp(n, "tcp_local") == 0)       return omg_builtin_tcp_local(a[0]);
         if (strcmp(n, "tcp_peer_user") == 0)   return omg_builtin_tcp_peer_user(a[0]);
         if (strcmp(n, "window_poll") == 0)     return omg_builtin_window_poll(a[0]);
         if (strcmp(n, "window_close") == 0)    return omg_builtin_window_close(a[0]);
