@@ -1,0 +1,108 @@
+;;;omg
+
+# tools/folders/lib/login.omg: the way to the files of a computer with SSH
+#
+# A program of its own, because looking for a computer and agreeing on keys takes a while,
+# and whoever answers the kernel has no time to wait for that. It is started by by_ssh.omg,
+# with pipes for its input and output. At first both carry lines of JSON:
+#
+#     {"ask": "Password of ada@nas: ", "hidden": true}      -> {"answer": "..."} or {"answer": null}
+#     {"say": "..."}                                        something to show
+#     {"failed": "...", "again": true}                      the end; `again`: later it may work
+#     {"begun": true}
+#
+# After that they carry SFTP, until one side ends it. A computer that says nothing for a
+# while is asked whether it is still there.
+
+import "std/json" as json
+import "../../ssh/lib/client.omg" as client
+import "../../ssh/lib/config.omg" as config
+import "../../ssh/lib/session.omg" as session
+import "../../ssh/lib/wire.omg" as wire
+import "../../unix/lib/cmd.omg" as cmd
+
+alloc CONNECT := "10"               # seconds
+alloc ASK_BUSY := 4000              # ms of silence, before we ask whether somebody is there
+alloc ASK_IDLE := 30_000            # the same while nothing is going on
+alloc GONE := 6000                  # and without an answer to that
+
+alloc st := {in_: none, out: none}
+
+proc _tell(o) {
+    alloc b := to_bytes(json.stringify(o) + "\n")
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(st.out, b, at) }
+    return none
+}
+proc _line() {
+    alloc out := []
+    loop true {
+        alloc b := tcp_read(st.in_, 1)
+        # whoever asked for this is not there any more
+        if length(b) == 0 { exit(0) }
+        if b[0] == 10 { return bytes_to_string(to_bytes(out)) }
+        append(out, b[0])
+    }
+}
+
+# `place` is {host, port, user}, as config.place gives it.
+proc run(place) {
+    st.in_ := cmd.stdin()
+    st.out := file_open("/dev/fd/1", "ab")
+    client.st.ask := proc(question, hidden) {
+        _tell({ask: question, hidden: hidden})
+        return json.parse(_line()).answer
+    }
+    client.st.say := proc(text) { return _tell({say: text}) }
+    client.st.fail := proc(text) {
+        _tell({failed: text, again: not client.st.refused})
+        exit(1)
+    }
+    alloc s := config.Settings()
+    alloc w := client.wanted(place, s, none)
+    s.put("connecttimeout", CONNECT)
+    alloc c := client.connect(w)
+    alloc over := [false]
+    alloc spoken := [0]
+    alloc stream := none
+    alloc ch := none
+    ch := c.channels.open("session", none, {
+        ready: proc() {
+            ch.ask("subsystem", wire.Out().text("sftp").bytes(), proc(ok) {
+                if not ok { client.fail(f"{w.host}: it has no service for files (sftp)") }
+                _tell({begun: true})
+                stream.source := st.in_
+                return none
+            })
+        },
+        refused: proc(why) { client.fail(f"{w.host}: {why}") },
+        data: proc(b, kind) { return kind == 0 ? stream.take(b) : ch.used(length(b)) },
+        gone: proc() { over[0] := true }
+    })
+    # Whoever reads this takes all there is, so a large piece holds up nobody.
+    stream := c.add(session.Stream(ch, none, st.out, 65536, 0))
+    stream.filter := proc(b) {
+        spoken[0] := clock_ms()
+        return b
+    }
+    stream.on_lost := proc() { exit(0) }
+    alloc asked := 0
+    loop not over[0] and not c.over {
+        alloc now := clock_ms()
+        alloc wait := 0
+        if asked > c.heard {
+            if now - asked >= GONE { exit(1) }
+            wait := asked + GONE - now
+        } else {
+            wait := (spoken[0] > c.heard ? spoken[0] + ASK_BUSY : c.heard + ASK_IDLE) - now
+            if wait <= 0 {
+                asked := now
+                c.channels.ask("keepalive@openssh.com", none, proc(ok, i) { return none })
+                wait := GONE
+            }
+        }
+        c.step(wait)
+    }
+    loop stream.writes() { stream.write() }
+    exit(0)
+}

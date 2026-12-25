@@ -1,0 +1,142 @@
+;;;omg
+
+# tools/folders/lib/root.omg: the little that only root may do
+#
+# A folder is a filesystem, and only root can put one into the tree of directories. The login
+# service starts this for whoever is logged in, with their number, and passes on lines of
+# JSON between them and this. The first is the wish:
+#
+#     {"open": "sftp://ada@nas/music"}      -> {"ready": "/net/nas-music"}, after questions as in login.omg
+#     {"close": "/net/nas-music", "force": false}       -> {"closed": "/net/nas-music"}
+#     {"list": true}                                    -> {"folders": [{"url": ..., "dir": ...}, ...]}
+#
+# or {"failed": why}. Everything that has to do with the other computer is done by a program
+# with the rights of the user (user.omg), which gets /dev/fuse as descriptor 3. What it says is
+# not believed here: the directory is one below /net, which belongs to root, and the kernel
+# lets nobody but the user into it and passes on no rights (nosuid, nodev).
+
+import "../../lib/users.omg" as users
+import "address.omg" as address
+import "lines.omg" as lines
+import "places.omg" as places
+
+proc run(uid) {
+    alloc asker := lines.mine()
+    alloc o := asker.next()
+    if o == none { return none }
+    try {
+        if has_key(o, "open") { return open(asker, uid, o) }
+        if has_key(o, "close") { return close(asker, uid, o) }
+        if has_key(o, "list") { return asker.say({folders: [{url: p.url, dir: p.dir} for p in places.all(uid)]}) }
+        raise("nobody knows what that means")
+    } except e { asker.say({failed: words(e)}) }
+    return none
+}
+
+# An error as somebody would say it.
+proc words(e) {
+    alloc t := f"{e}"
+    alloc from := str_find(t, "Error: ")
+    alloc end := str_find(t, " (os error ")
+    return t[from < 0 ? 0 : from + 7:end < 0 ? length(t) : end]
+}
+
+proc open(asker, uid, o) {
+    alloc where := address.read(o.open)
+    alloc old := places.find(uid, where.text)
+    if old != none { return asker.say({ready: old.dir, already: true}) }
+    alloc h := none
+    try { h := file_open("/dev/fuse", "rb+") } except e { raise("this system cannot show such folders: it has no /dev/fuse") }
+    alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", session: true, dir: "/", fds: {"3": h}}
+    if uid != user_ids().uid {
+        alloc db := users.read("")
+        alloc p := users.with_uid(db, uid)
+        if p == none { raise(f"there is no user {uid}") }
+        how.user := {uid: uid, gid: p.gid, groups: users.groups_of(db, p)}
+        how.env := {HOME: p.home, USER: p.name, LOGNAME: p.name}
+    }
+    alloc p := process_start([executable_path(), "--serve"], how)
+    alloc user := lines.Lines(p.stdout, p.stdin)
+    user.say({open: where.text})
+    alloc dir := none
+    loop true {
+        alloc [r, w] := tcp_poll([asker.in_, user.in_], [], -1)
+        if asker.in_ in r {
+            alloc said := asker.some()
+            if said == none { return _end(p, dir) }
+            if said != false and has_key(said, "answer") { user.say({answer: said.answer}) }
+        }
+        if user.in_ not in r { continue }
+        alloc said := user.some()
+        if said == false { continue }
+        if said == none {
+            _end(p, dir)
+            raise("the program for this folder has ended")
+        }
+        if has_key(said, "mount") and dir == none {
+            try {
+                dir := _mount(h, where, uid, how)
+            } except e {
+                _end(p, none)
+                raise(words(e))
+            }
+            user.say({mounted: dir})
+        } elif has_key(said, "ready") and dir != none {
+            asker.say({ready: dir})
+            return none
+        } elif has_key(said, "failed") {
+            _end(p, dir)
+            return asker.say({failed: f"{said.failed}"})
+        } elif has_key(said, "ask") {
+            asker.say({ask: f"{said.ask}", hidden: said.hidden != false})
+        } elif has_key(said, "say") { asker.say({say: f"{said.say}"}) }
+    }
+}
+
+proc _end(p, dir) {
+    if process_wait(p.process, 0) == none { process_kill(p.pid, true) }
+    if dir != none { _umount(dir, true) }
+    return none
+}
+
+proc _mount(h, where, uid, how) {
+    alloc was := umask(18)
+    make_dir(places.BELOW)
+    alloc used := [p.dir for p in places.all(none)]
+    alloc dir := ""
+    for n in 1..1000 {
+        dir := f"{places.BELOW}/{where.name}" + (n == 1 ? "" : f"-{n}")
+        if dir in used { continue }
+        alloc there := file_info(dir, false)
+        if there == none or there.kind == "dir" and length(read_dir(dir)) == 0 { break }
+    }
+    make_dir(dir)
+    umask(was)
+    alloc gid := has_key(how, "user") ? how.user.gid : user_ids().gid
+    alloc m := process_start(["/bin/mount", "-i", "-t", places.KIND, "-o", f"nosuid,nodev,fd=0,rootmode=40000,user_id={uid},group_id={gid}", where.text, dir],
+        {stdin: h, stdout: "null", stderr: "pipe"})
+    alloc why := tcp_read(m.stderr, 4096)
+    if process_wait(m.process, -1) != 0 { raise(f"{dir} cannot be used: {bytes_to_string(why)}") }
+    return dir
+}
+
+# "" when it is done, else why not. By force: whoever has files open there gets errors.
+proc _umount(dir, force) {
+    alloc m := process_start(["/bin/umount", *(force ? ["-l"] : []), dir], {stdin: "null", stdout: "null", stderr: "pipe"})
+    alloc why := bytes_to_string(tcp_read(m.stderr, 4096))
+    if process_wait(m.process, -1) != 0 { return why == "" ? "it does not work" : why }
+    # An empty directory would only look like a folder with nothing in it.
+    try { remove_dir(dir) } except e { }
+    return ""
+}
+
+proc close(asker, uid, o) {
+    alloc p := places.find(uid, o.close)
+    if p == none { raise(f"{o.close}: no such folder is open") }
+    alloc force := has_key(o, "force") and o.force == true
+    alloc why := _umount(p.dir, force)
+    if why != "" {
+        for q in places.all(uid) { if q.dir == p.dir { raise(f"{p.dir} is in use: a program has files open there, or has gone into it") } }
+    }
+    return asker.say({closed: p.dir})
+}
