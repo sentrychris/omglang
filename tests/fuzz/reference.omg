@@ -86,40 +86,26 @@ proc starts_with(s, prefix) {
     return length(s) >= length(prefix) and s[0:length(prefix)] == prefix
 }
 
-# See known/float-text.omg.
-proc float_text_differs(v) {
-    if v != v {
-        return true
-    }
-    alloc size := v
-    if v < 0.0 {
-        size := 0.0 - v
-    }
-    if size == 0.0 {
-        return (("" + v)[0]) == "-"
-    }
-    return size >= 1e15 or size < 0.001
-}
-
-proc text_differs(v) {
+# Why the text of `v` cannot be compared, or "". (A list that contains
+# itself has an end here too.)
+proc text_differs(v, depth) {
     alloc t := type_of(v)
-    if t == 3 {
-        if has_key(rf_known, "float-text") and float_text_differs(v) {
-            return "known: float-text"
-        }
-    } elif t == 5 {
+    if depth > 40 {
+        return ""
+    }
+    if t == 5 {
         for item in v {
-            alloc why := text_differs(item)
+            alloc why := text_differs(item, depth + 1)
             if why != "" {
                 return why
             }
         }
     } elif t == 6 {
-        if is_object(v) {
+        if is_object(v) or is_class(v) {
             return "text of an object"
         }
         for k, item in v {
-            alloc why := text_differs(item)
+            alloc why := text_differs(item, depth + 1)
             if why != "" {
                 return why
             }
@@ -131,7 +117,7 @@ proc text_differs(v) {
 }
 
 proc needs_text(v) {
-    alloc why := text_differs(v)
+    alloc why := text_differs(v, 0)
     if why != "" and rf_lenient == false {
         give_up(why)
     }
@@ -187,14 +173,64 @@ proc reraise(err) {
 
 # === Names ================================================================
 #
-# A frame is {cells, captured, comps, top}. `cells` maps the names of this
-# call to one-element lists, so that a closure can hold on to the
-# variable and not only its value. `comps` is a stack of the same, for
-# the variables of the comprehensions being worked out. At the top level
-# names are globals and hold plain values.
+# A frame is {cells, captured, own, comps, top}. `cells` maps the names of
+# this call to one-element lists, so that a closure can hold on to the
+# variable and not only its value. `own` has the names that the proc
+# declares somewhere: they never mean a global, also before they have a
+# value. `comps` is a stack like `cells`, for the variables of the
+# comprehensions being worked out. At the top level names are globals and
+# hold plain values.
 
-proc new_frame(captured) {
-    return {cells: {}, captured: captured, comps: [], top: false}
+proc new_frame(captured, own) {
+    return {cells: {}, captured: captured, own: own, comps: [], top: false}
+}
+
+proc add_target(target, names) {
+    if type_of(target) == 4 {
+        names[target] := true
+    } elif target != false {
+        for item in target[1] {
+            if item[0] == "pattern" {
+                add_target(item, names)
+            } else {
+                names[item[1]] := true
+            }
+        }
+    }
+}
+
+# Add to `names` what a statement declares, in the blocks in it as well
+# but not in the procs in it.
+proc add_declared(stmt, names) {
+    if type_of(stmt) != 5 {
+        return none
+    }
+    alloc kind := stmt[0]
+    if kind in ["decl", "destr_decl", "func", "class"] {
+        add_target(stmt[1], names)
+    } elif kind == "block" {
+        for inner in stmt[1] {
+            add_declared(inner, names)
+        }
+    } elif kind == "if" or kind == "loop" {
+        for inner in stmt[2:] {
+            add_declared(inner, names)
+        }
+    } elif kind == "for" {
+        add_target(stmt[1], names)
+        add_target(stmt[4], names)
+        add_declared(stmt[3], names)
+    } elif kind == "match" {
+        for arm in stmt[2] {
+            add_declared(arm[1], names)
+        }
+        add_declared(stmt[3], names)
+    } elif kind == "try" {
+        add_target(stmt[2], names)
+        for inner in [stmt[1], stmt[3], stmt[4]] {
+            add_declared(inner, names)
+        }
+    }
 }
 
 proc cell_of(frame, name) {
@@ -214,12 +250,22 @@ proc cell_of(frame, name) {
     return false
 }
 
+# A nested proc uses a name that the proc around it declares, but has not
+# given a value yet. What it means depends on whether the declaration is
+# above or below the nested proc in the text, and that is not known here.
+proc unset(cell) {
+    if cell == "unset" {
+        give_up("a variable from around, before it has a value")
+    }
+}
+
 proc load(frame, name) {
     alloc cell := cell_of(frame, name)
     if type_of(cell) == 5 {
         return cell[0]
     }
-    if has_key(rf_globals, name) {
+    unset(cell)
+    if has_key(rf_globals, name) and has_key(frame.own, name) == false {
         return rf_globals[name]
     }
     undefined(name)
@@ -231,7 +277,8 @@ proc store(frame, name, value) {
         cell[0] := value
         return none
     }
-    if has_key(rf_globals, name) {
+    unset(cell)
+    if has_key(rf_globals, name) and has_key(frame.own, name) == false {
         rf_globals[name] := value
         return none
     }
@@ -249,6 +296,9 @@ proc declare(frame, name, value) {
 # Every variable a closure made here can see, by reference.
 proc visible(frame) {
     alloc all := {}
+    for name in dict_keys(frame.own) {
+        all[name] := "unset"
+    }
     for name, cell in frame.captured {
         all[name] := cell
     }
@@ -269,12 +319,14 @@ proc visible(frame) {
 
 proc make_proc(name, params, body, captured) {
     alloc me := [none]
+    alloc own := {}
+    add_declared(body, own)
     proc run(argv) {
         step()
         if length(argv) != length(params) {
             type_error("wrong number of arguments")
         }
-        alloc frame := new_frame(captured)
+        alloc frame := new_frame(captured, own)
         if name != "" {
             frame.cells[name] := me
         }
@@ -301,13 +353,10 @@ proc make_proc(name, params, body, captured) {
 proc call_value(f, argv) {
     alloc hops := 0
     loop type_of(f) == 6 {
-        if is_object(f) == false and has_key(f, "__call__") == false {
+        if has_name(f, "__call__") == false {
             type_error("not callable")
         }
-        if has_key(f, "__call__") == false {
-            type_error("not callable")
-        }
-        f := f["__call__"]
+        f := lookup(f, "__call__")
         hops += 1
         if hops > 16 {
             type_error("not callable")
@@ -328,22 +377,68 @@ proc call_value(f, argv) {
 # === Classes ==============================================================
 #
 # A class and an object are dicts here as well, because a program can see
-# that (`type_of`), but how they are laid out is nobody's business:
-# printing or comparing one gives the run up.
+# that (`type_of`). An object holds its fields and, under a name that no
+# program uses, its class. What is in a class is nobody's business:
+# printing one, or an object with it, gives the run up.
+
+alloc CLASS_OF := "__rf_object__"
 
 proc is_object(v) {
-    return type_of(v) == 6 and (has_key(v, "__rf_object__") or has_key(v, "__rf_class__"))
+    return type_of(v) == 6 and has_key(v, CLASS_OF)
 }
+
+proc is_class(v) {
+    return type_of(v) == 6 and has_key(v, "__rf_class__")
+}
+
+# The methods an object has besides its fields.
+proc methods_of(v) {
+    if is_object(v) {
+        return v[CLASS_OF]["__rf_class__"].methods
+    }
+    return {}
+}
+
+# Methods taken as values: [the value, object, method]. Two of them are
+# equal when the method is the same and the objects are equal.
+alloc rf_bound := []
 
 proc bind_method(obj, method) {
     proc bound(argv) {
-        alloc all := [obj]
-        for a in argv {
-            append(all, a)
-        }
-        return method(all)
+        return method([obj] + argv)
     }
+    append(rf_bound, [bound, obj, method])
     return bound
+}
+
+# d[name]: an object's field, else its method, bound to it.
+proc lookup(d, name) {
+    if has_key(d, name) == false {
+        alloc methods := methods_of(d)
+        if has_key(methods, name) and name != "init" {
+            return bind_method(d, methods[name])
+        }
+        if is_object(d) and name == "__class__" {
+            return d[CLASS_OF]
+        }
+    }
+    return d[name]
+}
+
+proc has_name(d, name) {
+    if type_of(name) != 4 {
+        needs_text(name)
+    } elif is_object(d) {
+        return has_key(d, name) or name == "__class__" or (name != "init" and has_key(methods_of(d), name))
+    }
+    return has_key(d, name)
+}
+
+proc keys_of(d) {
+    if is_class(d) {
+        give_up("looking inside a class")
+    }
+    return [k == CLASS_OF ? "__class__" : k for k in dict_keys(d)]
 }
 
 proc make_class(frame, stmt) {
@@ -398,21 +493,25 @@ proc make_class(frame, stmt) {
         cls[m[0]] := make_proc("", m[1], m[2], captured)
         append(static_procs, m[0])
     }
-    append(field_steps, [stmt[3], captured])
+    append(field_steps, [stmt[3], captured, [m[0] for m in stmt[5]]])
     proc construct(argv) {
         step()
-        alloc obj := {"__rf_object__": cls}
-        for name, m in methods {
-            obj[name] := bind_method(obj, m)
-        }
+        alloc obj := {}
+        obj[CLASS_OF] := cls
         for s in field_steps {
-            alloc init_frame := new_frame(s[1])
+            # A method takes the place of an inherited field.
+            for name in s[2] {
+                if has_key(obj, name) {
+                    dict_delete(obj, name)
+                }
+            }
+            alloc init_frame := new_frame(s[1], {})
             init_frame.cells["self"] := [obj]
             for f in s[0] {
                 obj[f[0]] := eval(init_frame, f[1])
             }
         }
-        obj["init"](argv)
+        methods["init"]([obj] + argv)
         return obj
     }
     cls["__call__"] := construct
@@ -427,10 +526,10 @@ proc is_instance(v, cls) {
     if type_of(cls) != 6 or has_key(cls, "__rf_class__") == false {
         type_error("not a class")
     }
-    if type_of(v) != 6 or has_key(v, "__rf_object__") == false {
+    if is_object(v) == false {
         return false
     }
-    alloc c := v["__rf_object__"]
+    alloc c := v[CLASS_OF]
     loop c != false {
         if same_object(c, cls) {
             return true
@@ -465,33 +564,92 @@ proc check_size(v) {
     return v
 }
 
-proc no_objects(v) {
+# Is there an object, a class or a proc in `v`? One that is hidden deeper
+# than this is not found, but then neither is the end of a list that
+# contains itself.
+proc holds_object(v, depth) {
     alloc t := type_of(v)
-    if t == 7 {
+    if t == 7 or is_object(v) or is_class(v) {
         return true
     }
+    if depth > 40 {
+        return false
+    }
     if t == 6 {
-        if is_object(v) {
-            give_up("comparing an object")
-        }
         for k, item in v {
-            no_objects(item)
+            if holds_object(item, depth + 1) {
+                return true
+            }
         }
     } elif t == 5 {
         for item in v {
-            no_objects(item)
+            if holds_object(item, depth + 1) {
+                return true
+            }
         }
     }
+    return false
 }
 
-proc equal(a, b) {
-    no_objects(a)
-    no_objects(b)
+proc bound_as(f) {
+    for b in rf_bound {
+        if b[0] == f {
+            return b
+        }
+    }
+    return false
+}
+
+proc equal_inside(a, b, depth) {
+    if depth > 40 {
+        give_up("comparing something very deep")
+    }
+    step()
+    alloc t := type_of(a)
+    if t != type_of(b) {
+        return a == b
+    }
+    if t == 7 {
+        if a == b {
+            return true
+        }
+        alloc x := bound_as(a)
+        alloc y := bound_as(b)
+        return x != false and y != false and x[2] == y[2] and equal_inside(x[1], y[1], depth + 1)
+    }
+    if t == 5 {
+        if length(a) != length(b) {
+            return false
+        }
+        for i, item in a {
+            if equal_inside(item, b[i], depth + 1) == false {
+                return false
+            }
+        }
+        return true
+    }
+    if t == 6 {
+        if is_class(a) or is_class(b) {
+            return is_class(a) and is_class(b) and same_object(a, b)
+        }
+        if length(dict_keys(a)) != length(dict_keys(b)) {
+            return false
+        }
+        for k, item in a {
+            if has_key(b, k) == false or equal_inside(item, b[k], depth + 1) == false {
+                return false
+            }
+        }
+        return true
+    }
     return a == b
 }
 
-proc is_number(v) {
-    return type_of(v) in [1, 2, 3]
+proc equal(a, b) {
+    if holds_object(a, 0) and holds_object(b, 0) {
+        return equal_inside(a, b, 0)
+    }
+    return a == b
 }
 
 # The last digit of a power of Floats is allowed to differ
@@ -516,9 +674,6 @@ proc binary_op(op, a, b) {
     }
     if op == "sub"       { return a - b }
     if op == "mul"       { return a * b }
-    if op in ["div", "floor_div", "mod"] and is_number(a) == false and is_number(b) and b + 0 == 0 {
-        known("zero-divisor-first")
-    }
     if op == "div"       { return a / b }
     if op == "floor_div" { return a // b }
     if op == "mod"       { return a % b }
@@ -538,7 +693,10 @@ proc binary_op(op, a, b) {
 }
 
 proc index_of(base, i) {
-    if type_of(base) == 6 and type_of(i) != 4 {
+    if type_of(base) == 6 {
+        if type_of(i) == 4 {
+            return lookup(base, i)
+        }
         needs_text(i)
     }
     return base[i]
@@ -572,7 +730,7 @@ proc contains(needle, hay) {
         if type_of(needle) != 4 {
             needs_text(needle)
         }
-        return has_key(hay, "" + needle)
+        return has_name(hay, "" + needle)
     }
     if t == 4 {
         if type_of(needle) != 4 {
@@ -703,10 +861,7 @@ proc iterate(frame, node, pairs) {
     alloc keys := false
     alloc t := type_of(seq)
     if t == 6 {
-        if is_object(seq) {
-            give_up("looping over an object")
-        }
-        keys := dict_keys(seq)
+        keys := keys_of(seq)
     } elif t != 4 and t != 5 {
         type_error("cannot loop over this")
     }
@@ -719,7 +874,7 @@ proc iterate(frame, node, pairs) {
             }
             at[0] := i + 1
             if pairs {
-                return [keys[i], seq[keys[i]]]
+                return [keys[i], lookup(seq, keys[i])]
             }
             return [keys[i]]
         }
@@ -750,9 +905,12 @@ proc eval_call(frame, node) {
     if callee[0] == "id" {
         alloc name := callee[1]
         if name == "raise" or name == "panic" {
-            alloc argv := eval_args(frame, node[2][0:1])
+            alloc argv := eval_args(frame, node[2])
             if length(argv) == 0 {
                 raise("")
+            }
+            if length(argv) > 1 {
+                type_error("wrong number of arguments")
             }
             needs_text(argv[0])
             raise(argv[0])
@@ -761,36 +919,47 @@ proc eval_call(frame, node) {
             alloc argv := eval_args(frame, node[2])
             return call_builtin_checked(name, argv)
         }
-        if type_of(cell_of(frame, name)) != 5 and has_key(rf_procs, name) {
-            # A direct call: the proc itself, whatever its name holds.
-            return rf_procs[name](eval_args(frame, node[2]))
+        alloc cell := cell_of(frame, name)
+        unset(cell)
+        if type_of(cell) != 5 and has_key(frame.own, name) == false {
+            if has_key(rf_procs, name) {
+                # A direct call: the proc itself, whatever its name holds.
+                return rf_procs[name](eval_args(frame, node[2]))
+            }
+            if has_key(rf_globals, name) == false {
+                # Nothing has this name; that is found out when the call
+                # is made.
+                eval_args(frame, node[2])
+                undefined(name)
+            }
         }
-        if type_of(cell_of(frame, name)) != 5 and has_key(rf_globals, name) == false {
-            # Nothing has this name; that is found out when the call is made.
-            eval_args(frame, node[2])
-            undefined(name)
+    }
+    if callee[0] == "dot" {
+        # The arguments come before the search for the method.
+        alloc base := eval(frame, callee[1])
+        alloc argv := eval_args(frame, node[2])
+        if type_of(base) != 6 {
+            type_error("no attributes")
         }
+        return call_value(lookup(base, callee[2]), argv)
     }
     alloc f := eval(frame, callee)
     return call_value(f, eval_args(frame, node[2]))
 }
 
 proc call_builtin_checked(name, argv) {
-    if (name == "hex" or name == "binary") and length(argv) > 0 and type_of(argv[0]) != 2 {
-        known("hex-of-non-int")
+    alloc count := length(argv)
+    if name == "has_key" and count == 2 {
+        return has_name(argv[0], argv[1])
     }
-    if name == "has_key" and length(argv) == 2 and type_of(argv[1]) != 4 {
+    if name == "dict_delete" and count == 2 and type_of(argv[1]) != 4 {
         needs_text(argv[1])
     }
-    if name == "dict_delete" and length(argv) == 2 and type_of(argv[1]) != 4 {
-        needs_text(argv[1])
+    if name == "dict_keys" and count == 1 and is_object(argv[0]) {
+        return keys_of(argv[0])
     }
-    for a in argv {
-        if name == "length" or name == "dict_keys" {
-            if is_object(a) {
-                give_up("looking inside an object")
-            }
-        }
+    if count > 0 and is_class(argv[0]) {
+        give_up("looking inside a class")
     }
     return check_size(call_builtin(name, argv))
 }
@@ -982,7 +1151,7 @@ proc eval(frame, node) {
         if type_of(base) != 6 {
             type_error("no attributes")
         }
-        return base[node[2]]
+        return lookup(base, node[2])
     }
     if kind == "slice" {
         alloc base := eval(frame, node[1])
@@ -990,11 +1159,6 @@ proc eval(frame, node) {
         alloc stop := none
         if node[3] != false {
             stop := eval(frame, node[3])
-        }
-        for b in [start, stop] {
-            if type_of(b) != 0 and type_of(b) != 2 {
-                known("slice-bounds")
-            }
         }
         return stepped_slice(base, start, stop, 1)
     }
@@ -1033,8 +1197,8 @@ proc eval(frame, node) {
                 if type_of(more) != 6 {
                     type_error("only a dict can be spread in a dict")
                 }
-                if is_object(more) {
-                    give_up("looking inside an object")
+                if is_class(more) {
+                    give_up("looking inside a class")
                 }
                 for k, v in more {
                     d[k] := v
@@ -1186,7 +1350,7 @@ proc exec(frame, stmt) {
         if type_of(base) != 6 {
             type_error("no attributes")
         }
-        alloc old := base[stmt[2]]
+        alloc old := lookup(base, stmt[2])
         alloc by := eval(frame, stmt[4])
         set_attr(base, stmt[2], binary_op(stmt[3], old, by))
         return false
@@ -1274,9 +1438,6 @@ proc exec(frame, stmt) {
             done := attempt(frame, stmt[3])
         }
         if stmt[4] != false {
-            if done != false and done[0] != "error" and has_finally(stmt[4]) {
-                known("finally-in-finally")
-            }
             alloc last := attempt(frame, stmt[4])
             if last != false {
                 done := last
@@ -1296,6 +1457,11 @@ proc exec(frame, stmt) {
     }
     if kind == "func" {
         if frame.top {
+            if has_key(rf_procs, stmt[1]) == false {
+                # In a block, so not there from the start.
+                rf_globals[stmt[1]] := make_proc("", stmt[2], stmt[3], {})
+                return false
+            }
             rf_globals[stmt[1]] := rf_procs[stmt[1]]
             return false
         }
@@ -1314,25 +1480,6 @@ proc exec(frame, stmt) {
     raise("reference: unknown statement " + kind)
 }
 
-# Is there a `finally` in these statements, outside the procs in them?
-proc has_finally(node) {
-    if type_of(node) != 5 or length(node) == 0 {
-        return false
-    }
-    if node[0] in ["func", "anon_func", "class"] {
-        return false
-    }
-    if node[0] == "try" and node[4] != false {
-        return true
-    }
-    for item in node {
-        if has_finally(item) {
-            return true
-        }
-    }
-    return false
-}
-
 # === Entry point ==========================================================
 
 # Run a program, given as the list of its statements.
@@ -1348,11 +1495,12 @@ proc run_with(globals, program, step_limit) {
     rf_out := []
     rf_globals := globals
     rf_procs := {}
+    rf_bound := []
     rf_steps := 0
     rf_step_limit := step_limit
     rf_abort := ""
     rf_depth := 0
-    alloc frame := new_frame({})
+    alloc frame := new_frame({}, {})
     frame.top := true
     # A top-level proc can be called from the start. Its name holds it as
     # a value only once the statement that defines it has run.
