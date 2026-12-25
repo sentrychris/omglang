@@ -28,7 +28,10 @@ alloc P_TTY            := 112             # its terminal: 0 none, TTY_CONSOLE, o
 alloc P_PENDING        := 120             # signals, a bit each: signal n is bit n - 1
 alloc P_BLOCKED        := 128             # 136 is free
 alloc P_FX             := 144             # a page for its x87, SSE and AVX registers while it does not run
-alloc P_FDS            := 152             # FD_MAX entries: an open file, and 1 to close it on execve
+alloc P_FDS            := 152             # its descriptors, and no lower one than this is free:
+alloc P_FD_LOW         := 160             # see limits.omg
+alloc P_LIMITS         := 168             # LIMIT_COUNT pairs, a soft one and a hard one each
+alloc P_CPU_AT         := 424             # the ticks after which it has run for too long, or -1
 alloc P_START          := 1176            # the tick it was started at
 alloc P_USER           := 1184            # once it has ended: ticks in the program
 alloc P_SYSTEM         := 1192            # and in the kernel for it
@@ -89,12 +92,11 @@ alloc P_RDEV           := 1704            # stat_put: which device it is about, 
 alloc P_NAMES          := 1712            # and how many names more or less than one it has
 alloc P_SIZE           := 1720
 
-alloc HELD_MAX         := 4
+alloc CALL_FILES_MAX         := 4
 
 alloc P_RUNNING        := 1
 alloc P_ENDED          := 2
 
-alloc FD_MAX           := 64
 alloc FD_ENTRY         := 16
 
 # An open file. Descriptors point to it: several do after dup2 or fork, and then
@@ -363,17 +365,14 @@ proc con_read_keys(p, dst, n) {
 
 # === Descriptors ============================================================
 
-proc fd_entry(p, fd) {
-    return __peek64(p + P_LEAD) + P_FDS + fd * FD_ENTRY
-}
-
 # The open file of a descriptor, or 0.
 proc fd_look(p, fd) {
     fd := (fd << 32) >> 32                  # an int
-    if fd < 0 or fd >= FD_MAX {
+    alloc t := __peek64(__peek64(p + P_LEAD) + P_FDS)
+    if t == 0 or fd < 0 or fd >= __peek64(t + FT_ROOM) {
         return 0
     }
-    return __peek64(fd_entry(p, fd))
+    return __peek64(t + FT_ENTRIES + fd * FD_ENTRY)
 }
 
 # The same for a call that program p makes. Another thread can close it at any
@@ -393,7 +392,7 @@ proc fd_ptr(p, fd) {
 
 proc call_hold(p, d) {
     alloc i := 0
-    loop i < HELD_MAX {
+    loop i < CALL_FILES_MAX {
         alloc held := __peek64(p + P_HELD + i * 8)
         if held == d {
             return 0
@@ -412,7 +411,7 @@ proc call_hold(p, d) {
 # The call no longer uses its files.
 proc files_let_go(p) {
     alloc i := 0
-    loop i < HELD_MAX {
+    loop i < CALL_FILES_MAX {
         alloc d := __peek64(p + P_HELD + i * 8)
         if d == 0 {
             return 0
@@ -422,18 +421,6 @@ proc files_let_go(p) {
         i += 1
     }
     return 0
-}
-
-# The lowest free descriptor from `from` on, or an error.
-proc fd_unused(p, from) {
-    alloc fd := from
-    loop fd < FD_MAX {
-        if __peek64(fd_entry(p, fd)) == 0 {
-            return fd
-        }
-        fd += 1
-    }
-    return 0 - EMFILE
 }
 
 # A new open file, with no descriptor yet, or 0.
@@ -488,8 +475,12 @@ proc fd_put(p, from, d, close_on_exec) {
 # Take a descriptor away. The file is closed with the last one.
 proc fd_drop(p, fd) {
     alloc flags := hal_irq_save()
-    alloc d := __peek64(fd_entry(p, fd))
-    __poke64(fd_entry(p, fd), 0)
+    alloc d := fd_look(p, fd)
+    if d != 0 {
+        alloc lead := __peek64(p + P_LEAD)
+        __poke64(fd_entry(p, fd), 0)
+        __poke64(lead + P_FD_LOW, min2(__peek64(lead + P_FD_LOW), fd))
+    }
     hal_irq_restore(flags)
     if d == 0 {
         return 0
@@ -533,7 +524,7 @@ proc proc_to_root(k) {
     loop p != 0 {
         if prog_dir(p) >> NODE_SHIFT == k { prog_put(p, P_CWD, fs_hold(FS_ROOT)) }
         alloc fd := 0
-        loop fd < FD_MAX {
+        loop fd < fd_room(p) {
             alloc d := fd_look(p, fd)
             if d != 0 {
                 if __peek64(d + FD_KIND) == FD_DIR and __peek64(d + FD_FILE) >> NODE_SHIFT == k {
@@ -898,8 +889,13 @@ proc aux_put(at, kind, value) {
     return at + 16
 }
 
-proc proc_build_stack(space, a) {
-    if as_add(space, USER_STACK_TOP - USER_STACK_MAX, USER_STACK_TOP, AREA_WRITE) == 0 {
+proc proc_build_stack(space, a, p) {
+    alloc size := USER_STACK_MAX
+    if __ult(limit_of(p, LIMIT_STACK), size) != 0 {
+        size := max2((limit_of(p, LIMIT_STACK) + 4095) & (-4096), STACK_LEAST)
+    }
+    __poke64(space + AS_STACK, size)
+    if as_add(space, USER_STACK_TOP - size, USER_STACK_TOP, AREA_WRITE) == 0 {
         return 0 - ENOMEM
     }
     alloc used := __peek64(a + ARGS_USED)
@@ -994,7 +990,7 @@ proc proc_load(f, a, path, p) {
     alloc r := elf_load(space, f, a)
     if r > 0 {
         __poke64(a + ARGS_START, r)
-        r := proc_build_stack(space, a)
+        r := proc_build_stack(space, a, p)
     }
     if r <= 0 {
         as_free(space)
@@ -1026,11 +1022,14 @@ proc proc_new() {
     __poke64(p + P_FX, pmm_alloc_page())
     __poke64(p + P_SIGNALS, kcalloc(SIGNALS_SIZE))
     __poke64(p + P_ABOUT, kcalloc(ABOUTS_SIZE))
+    __poke64(p + P_FDS, fd_table_new(FD_FIRST))
     __poke64(p + P_SLOT, -1)
     __poke64(p + P_LEAD, p)
+    limits_init(p)
+    __poke64(p + P_CPU_AT, LIMIT_NONE)
     __poke64(p + P_THREADS, 1)
     __poke64(p + P_ACTIVE, 1)
-    if __peek64(p + P_PATH) == 0 or __peek64(p + P_BUF) == 0 or __peek64(p + P_FX) == 0 or __peek64(p + P_SIGNALS) == 0 or __peek64(p + P_ABOUT) == 0 {
+    if __peek64(p + P_PATH) == 0 or __peek64(p + P_BUF) == 0 or __peek64(p + P_FX) == 0 or __peek64(p + P_SIGNALS) == 0 or __peek64(p + P_ABOUT) == 0 or __peek64(p + P_FDS) == 0 {
         proc_discard(p)
         return 0
     }
@@ -1047,6 +1046,7 @@ proc proc_discard(p) {
     }
     as_free(__peek64(p + P_AS))
     if __peek64(p + P_FX) != 0 { pmm_free_page(__peek64(p + P_FX)) }
+    fd_tables_free(p)
     kfree(__peek64(p + P_ABOUT))
     kfree(__peek64(p + P_SIGNALS))
     kfree(__peek64(p + P_PATH))
@@ -1192,6 +1192,9 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     if away != 0 {
         return CALL_AGAIN_ALWAYS
     }
+    if limit_programs(p) != 0 {
+        return 0 - EAGAIN
+    }
     alloc c := proc_new()
     if c == 0 {
         return 0 - ENOMEM
@@ -1212,6 +1215,10 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
         proc_discard(c)
         return 0 - EAGAIN
     }
+    if fds_copy(c, p) == 0 {                # nothing below can fail
+        proc_discard(c)
+        return 0 - ENOMEM
+    }
     __memcpy(frame, parent_frame, IFRAME_SIZE)
     __poke64(frame + IFRAME_RAX, 0)
     __poke64(sched_slot_ptr(__peek64(c + P_SLOT)) + TASK_FS, __peek64(sched_slot_ptr(sched_self()) + TASK_FS))
@@ -1223,6 +1230,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     __poke64(c + P_PARENT, __peek64(p + P_LEAD))
     __poke64(c + P_UMASK, __peek64(p + P_UMASK))
     user_copy(c, p)
+    limits_copy(c, p)
     signals_copy(c, p)
     if upid != 0 {
         # Into the child's memory. If it is no address, that is its loss.
@@ -1230,16 +1238,6 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
         __poke32(__peek64(p + P_BUF), __peek64(c + P_PID))
         uvm_copy(space, __peek64(p + P_BUF), upid, 4, UVM_WRITE)
     }
-    flags := hal_irq_save()
-    alloc fd := 0
-    loop fd < FD_MAX {
-        alloc d := __peek64(fd_entry(p, fd))
-        if d != 0 {
-            fd_set(c, fd, d, __peek64(fd_entry(p, fd) + 8))
-        }
-        fd += 1
-    }
-    hal_irq_restore(flags)
     if borrow == 0 {
         return proc_fork_start(p, c)
     }
@@ -1347,8 +1345,9 @@ proc proc_exec(p, frame, path, a) {
     as_free(old)
     proc_give_back(p)
     kfree(full)
+    limits_apply(p)
     alloc fd := 0
-    loop fd < FD_MAX {
+    loop fd < fd_room(p) {
         if __peek64(fd_entry(p, fd) + 8) != 0 {
             fd_drop(p, fd)
         }
@@ -1389,7 +1388,7 @@ proc proc_exit(status) {
 # The last thread of a program has ended: give back all that it had.
 proc proc_finish(p, status) {
     alloc fd := 0
-    loop fd < FD_MAX {
+    loop fd < fd_room(p) {
         fd_drop(p, fd)
         fd += 1
     }
@@ -1524,6 +1523,7 @@ proc proc_free(p) {
         }
     }
     hal_irq_restore(flags)
+    fd_tables_free(p)
     kfree(__peek64(p + P_ABOUT))
     kfree(__peek64(p + P_SIGNALS))
     kfree(__peek64(p + P_PATH))
@@ -1549,6 +1549,10 @@ proc proc_on_return(frame) {
             return frame
         }
         alloc lead := __peek64(p + P_LEAD)
+        if __peek64(lead + P_CPU_AT) != LIMIT_NONE {
+            klock_have()
+            limit_cpu(p)
+        }
         if called_away(p) == 0 and __peek64(p + P_AGAIN) == 0 and __peek64(lead + P_STOPPED) == 0 {
             return frame
         }
