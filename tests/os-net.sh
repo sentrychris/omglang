@@ -149,6 +149,9 @@ assert_eq "ping, typed in the terminal, reaches the gateway" "0" "$?"
 osn_type "net"
 osn_wait "$OSN_LOG" '^\[TERM\] Address 10.0.2.15 mask'
 assert_eq "net shows the address" "0" "$?"
+osn_type "sockets"
+osn_wait "$OSN_LOG" '^\[TERM\] udp \*:68  '
+assert_eq "sockets shows the one that DHCP uses" "0" "$?"
 osn_type "host 10.0.2.2"
 osn_wait "$OSN_LOG" '^\[TERM\] 10.0.2.2 has address 10.0.2.2'
 assert_eq "host answers for an address" "0" "$?"
