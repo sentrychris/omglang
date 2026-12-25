@@ -61,6 +61,7 @@ BESIDE=(
     os
     os-boot
     os-system
+    os-unix
     os-install
     os-self
     os-net

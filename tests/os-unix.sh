@@ -1,0 +1,93 @@
+#!/bin/bash
+# The commands of OMG OS (tools/unix) on OMG OS itself, in QEMU.
+#
+# tests/unix.sh compares what they print on Linux with what GNU's print, by
+# the scripts in tests/unix/. Here the same scripts run inside the machine,
+# in its shell, and are compared with the same files: so it is also a test
+# of the shell, and of what the kernel says about files, programs, time and
+# the environment.
+#
+# Where another answer is right on OMG OS, tests/os-unix/NAME.differs has
+# it, as diff prints it: programs with the rights of their file's owner do
+# not exist there, a directory has no size and nothing counts its links, a
+# device has no number, /proc is no file system of its own, and there is no
+# /dev/full.
+#
+#   OS_UNIX="sed awk" tests/run.sh os-unix      only these scripts
+#
+# sed.sh takes over two minutes in QEMU, so it runs only when it is asked for.
+# OS_UNIX_KEEP=1 writes the differences anew: look at them before you keep
+# them.
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_native_toolchain
+
+cd "$REPO_ROOT"
+
+OSU_W="$TMPDIR_TEST/os-unix"
+OSU_QEMU="${QEMU:-qemu-system-x86_64}"
+OSU_TIMEOUT="${OMG_OS_BOOT_TIMEOUT:-240}"
+mkdir -p "$OSU_W"
+
+section "The commands of OMG OS on OMG OS"
+
+if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ] || ! command -v "$OSU_QEMU" > /dev/null 2>&1; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "qemu-system-x86_64 is installed" "OMG_OS_REQUIRE_QEMU is set and $OSU_QEMU was not found"
+    else
+        echo "  (skipped: that needs qemu-system-x86_64 on Linux)"
+    fi
+    exit 0
+fi
+
+osu_image() {
+    "$OMG_NATIVE" tools/os/image.omg "$@"
+}
+
+# osu_machine DIRECTORY SCRIPT...: a disk with these scripts, and a machine
+# that runs them and switches itself off
+osu_machine() {
+    local at="$1" name add=()
+    shift
+    mkdir -p "$at"
+    for name in "$@"; do add+=(--add "tests/unix/$name.sh=check/scripts/$name.sh"); done
+    "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-unix/system.toml --size 128 \
+        --add tests/os-unix/inside.sh=check/inside.sh --add tests/os-unix/check.toml=etc/services/check.toml \
+        "${add[@]}" "$at/os" > "$at/build" 2>&1 || return 1
+    timeout "$OSU_TIMEOUT" "$OSU_QEMU" -m 256M -display none -monitor none -no-reboot -serial "file:$at/log" \
+        -drive "format=raw,file=$at/os.img" < /dev/null > "$at/qemu" 2>&1
+}
+
+# Two machines beside each other, with about the same work.
+osu_one=(awk dates diff)
+osu_two=(find modes sort space text xargs)
+if [ -n "${OS_UNIX:-}" ]; then
+    read -ra osu_one <<< "$OS_UNIX"
+    osu_two=()
+fi
+osu_machine "$OSU_W/one" "${osu_one[@]}" &
+if [ "${#osu_two[@]}" -gt 0 ]; then osu_machine "$OSU_W/two" "${osu_two[@]}" & fi
+wait
+
+for osu_at in one two; do
+    [ -d "$OSU_W/$osu_at" ] || continue
+    if [ "$osu_at" = one ]; then osu_names=("${osu_one[@]}"); else osu_names=("${osu_two[@]}"); fi
+    assert_contains "machine $osu_at runs its scripts and switches itself off" "all services have stopped" "$(tail -n 5 "$OSU_W/$osu_at/log" 2>&1)"
+    assert_eq "no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSU_W/$osu_at/log")"
+    for osu_name in "${osu_names[@]}"; do
+        osu_said="$OSU_W/$osu_name.said"
+        osu_image get "$OSU_W/$osu_at/os.img" "check/said/$osu_name" "$osu_said" > /dev/null 2>&1 || : > "$osu_said"
+        diff -a "tests/unix/$osu_name.expected" "$osu_said" > "$OSU_W/$osu_name.differs"
+        osu_known="tests/os-unix/$osu_name.differs"
+        if [ -n "${OS_UNIX_KEEP:-}" ]; then
+            if [ -s "$OSU_W/$osu_name.differs" ]; then cp "$OSU_W/$osu_name.differs" "$osu_known"; else rm -f "$osu_known"; fi
+        fi
+        [ -e "$osu_known" ] || osu_known=/dev/null
+        if cmp -s "$osu_known" "$OSU_W/$osu_name.differs"; then
+            pass "$osu_name.sh: $(grep -a -c '^= ' "$osu_said") calls"
+        else
+            fail "$osu_name.sh" "$(diff -a "$osu_known" "$OSU_W/$osu_name.differs" | head -n 20)"
+        fi
+    done
+done
