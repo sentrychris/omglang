@@ -1,0 +1,606 @@
+;;;omg
+
+# make: make files out of others, where they are older than these
+
+import "std/str" as str
+import "../make/build.omg" as build
+import "../make/builtin.omg" as builtin
+import "../make/read.omg" as read
+import "../make/rules.omg" as rules
+import "../make/share.omg" as share
+import "../make/vars.omg" as vars
+import "lib/cmd.omg" as cmd
+import "lib/run.omg" as run
+
+cmd.st.usage := "[-f FILE] [-C DIR] [-j [N]] [-n | -q | -t] [-kisBw] [OPTION]... [NAME=VALUE]... [TARGET]..."
+cmd.st.wrong := 2
+
+alloc VERSION := "4.3"                # the version of GNU make that it works like
+
+alloc SPEC := "bBC:deE:f:hiI:j:kl:Lmno:O:pqrRsStvwW:|PTUAD:J:"
+alloc LONG := {
+    "always-make": "B", "directory": "C", "debug": "D", "environment-overrides": "e", "eval": "E", "file": "f",
+    "makefile": "f", "ignore-errors": "i", "include-dir": "I", "jobs": "j", "keep-going": "k", "load-average": "l",
+    "max-load": "l", "check-symlink-times": "L", "just-print": "n", "dry-run": "n", "recon": "n", "old-file": "o",
+    "assume-old": "o", "output-sync": "O", "print-data-base": "p", "question": "q", "no-builtin-rules": "r",
+    "no-builtin-variables": "R", "silent": "s", "quiet": "s", "no-silent": "P", "no-keep-going": "S", "stop": "S",
+    "touch": "t", "trace": "T", "version": "v", "print-directory": "w", "no-print-directory": "A", "what-if": "W",
+    "new-file": "W", "assume-new": "W", "warn-undefined-variables": "U", "jobserver-auth": "J"
+}
+alloc MAYBE := {"j": "0", "l": "0", "O": "target"}      # they may come without a value, and mean this
+alloc MAYBE_LONG := {"jobs": "0", "load-average": "0", "max-load": "0", "output-sync": "target", "debug": "basic"}
+
+# What it was called with, which stays the same when makefiles are read
+# once more.
+alloc given := {words: [], from_above: [], entered: false, restarts: 0, input: none}
+
+# === options ================================================================
+
+# Gives those their value that may come without one.
+proc complete(words) {
+    alloc out := []
+    alloc i := 0
+    loop i < length(words) {
+        alloc word := words[i]
+        i += 1
+        if word == "--" { return [*out, word, *words[i:]] }
+        if word[:2] == "--" {
+            alloc name := word[2:]
+            append(out, has_key(MAYBE_LONG, name) ? f"{word}={MAYBE_LONG[name]}" : word)
+            continue
+        }
+        if length(word) < 2 or word[0] != "-" {
+            append(out, word)
+            continue
+        }
+        alloc at := 1
+        loop at < length(word) and not (word[at] in "CEfIoW") and not has_key(MAYBE, word[at]) { at += 1 }
+        if at < length(word) and has_key(MAYBE, word[at]) {
+            alloc letter := word[at]
+            alloc rest := word[at + 1:]
+            if rest == "" {
+                if letter != "O" and i < length(words) and is_number(words[i]) {
+                    word := word + words[i]
+                    i += 1
+                } else { word := word + MAYBE[letter] }
+            } elif letter == "j" and str_find("0123456789", rest[0]) < 0 {
+                # -jk is -j -k
+                append(out, word[:at + 1] + MAYBE[letter])
+                words := [*words[:i], "-" + rest, *words[i:]]
+                continue
+            }
+        } elif at < length(word) and at == length(word) - 1 and i < length(words) {
+            append(out, word)
+            word := words[i]
+            i += 1
+        }
+        append(out, word)
+    }
+    return out
+}
+
+proc is_number(word) {
+    alloc dot := str_find(word, ".")
+    return dot < 0 ? cmd.digits(word) : cmd.digits(word[:dot] + word[dot + 1:])
+}
+
+# What MAKEFLAGS says, as words
+proc words_of_flags(text) {
+    alloc out := []
+    alloc word := ""
+    alloc inside := false
+    alloc i := 0
+    loop i < length(text) {
+        alloc c := text[i]
+        if c == "\\" and i + 1 < length(text) {
+            i += 1
+            word := word + text[i]
+            inside := true
+        } elif vars.is_blank(c) {
+            if inside { append(out, word) }
+            word := ""
+            inside := false
+        } else {
+            word := word + c
+            inside := true
+        }
+        i += 1
+    }
+    if inside { append(out, word) }
+    if length(out) > 0 and text[0] != " " and out[0][0] != "-" and str_find(out[0], "=") < 0 { out[0] := "-" + out[0] }
+    return out
+}
+
+proc number(text, letter) {
+    if not cmd.digits(text) { cmd.bad_usage(f"-{letter} needs a number, not '{text}'") }
+    return int(text)
+}
+
+# Applies options to what make knows; what is no option goes to `goals`.
+proc apply(mk, words, goals) {
+    alloc o := cmd.parse(complete(words), SPEC, LONG)
+    for [letter, value] in o.given {
+        match letter {
+            case "B" { mk.always := true }
+            case "C" { append(mk.dirs, value) }
+            case "d" {
+                mk.tracing := true
+                mk.debugging := true
+            }
+            case "D" {
+                mk.tracing := mk.tracing or value != "n"
+                append(mk.kinds, value)
+            }
+            case "e" { mk.env_first := true }
+            case "E" { append(mk.evals, value) }
+            case "f" { append(mk.files_given, value) }
+            case "h" { usage() }
+            case "i" { mk.ignoring := true }
+            case "I" { append(mk.folders, value) }
+            case "j" {
+                mk.places := number(value, "j")
+                # a number of its own is not that of the make around it
+                if goals != none {
+                    if mk.auth != none and given.restarts == 0 { cmd.to_stderr(f"{mk.me}: warning: -j{mk.places} forced in submake: resetting jobserver mode.\n") }
+                    mk.auth := none
+                }
+            }
+            case "J" { mk.auth := value }
+            case "l" {
+                if not is_number(value) { cmd.bad_usage(f"-l needs a number, not '{value}'") }
+                mk.highest_load := float(value)
+            }
+            case "L" { mk.check_links := true }
+            case "k" { mk.keep_going := true }
+            case "S" { mk.keep_going := false }
+            case "n" { mk.dry := true }
+            case "o" { mk.old[rules.trimmed(value)] := true }
+            case "W" { mk.new[rules.trimmed(value)] := true }
+            case "O" {
+                if not (value in ["none", "line", "target", "recurse"]) { cmd.bad_usage(f"-O knows none, line, target and recurse, not '{value}'") }
+                mk.sync := value
+            }
+            case "p" { mk.printing := true }
+            case "q" { mk.asking := true }
+            case "r" { mk.builtin_rules := false }
+            case "R" { mk.builtin_rules := false  mk.builtin_vars := false }
+            case "s" { mk.silent := true }
+            case "P" { mk.silent := false }
+            case "t" { mk.touching := true }
+            case "T" {
+                mk.tracing := true
+                mk.saying_why := true
+            }
+            case "U" { mk.telling := true }
+            case "v" { mk.version := true }
+            case "w" { mk.say_dir := mk.say_dir ?? true }
+            case "A" { mk.say_dir := false }
+        }
+    }
+    for word in o.rest {
+        alloc found := read.assignment(word)
+        if found != none and word[0] != "=" { append(mk.said, found) } elif goals != none and word != "" { append(goals, rules.trimmed(word)) }
+    }
+}
+
+# The options as MAKEFLAGS has them. While makefiles are read, those that are
+# about the jobs and the folders are not there yet: makefiles look for a letter
+# in it, such as the `s` of -s.
+proc flags_text(mk, reading) {
+    alloc out := ""
+    for [letter, on] in [
+        ["B", mk.always], ["d", mk.debugging], ["e", mk.env_first], ["i", mk.ignoring], ["k", mk.keep_going], ["L", mk.check_links], ["n", mk.dry], ["p", mk.printing], ["q", mk.asking],
+        ["r", not mk.builtin_rules], ["R", not mk.builtin_vars], ["s", mk.silent], ["t", mk.touching], ["w", mk.say_dir == true]
+    ] { if on { out := out + letter } }
+    if not reading {
+        for dir in mk.folders { out := out + " -I" + quoted(dir) }
+        if mk.places != 1 { out := out + (mk.places == 0 ? " -j" : f" -j{mk.places}") }
+        if mk.highest_load > 0 {
+            alloc whole := int(mk.highest_load)
+            out := out + (whole == mk.highest_load ? f" -l{whole}" : f" -l{mk.highest_load}")
+        }
+        if mk.sync != "none" { out := out + " -O" + mk.sync }
+        for kind in mk.kinds { out := out + " --debug=" + kind }
+        if mk.places > 1 and mk.auth != none { out := out + " --jobserver-auth=" + mk.auth }
+    }
+    if mk.saying_why { out := out + " --trace" }
+    if mk.say_dir == false { out := out + " --no-print-directory" }
+    if mk.telling { out := out + " --warn-undefined-variables" }
+    return out
+}
+
+proc evals_text(mk) { return list_join([" --eval=" + quoted(one) for one in mk.evals], "") }
+
+proc quoted(text) {
+    alloc out := []
+    for c in text { append(out, vars.is_blank(c) or c == "\\" ? "\\" + c : c) }
+    return list_join(out, "")
+}
+
+proc usage() {
+    cmd.line(f"usage: make {cmd.st.usage}")
+    cmd.line("Makes the targets, or the first one of the makefile, with GNUmakefile,")
+    cmd.line("makefile or Makefile. `man make` tells more.")
+    cmd.finish(0)
+}
+
+# === what make knows ========================================================
+
+proc fresh() {
+    alloc level := env_get("MAKELEVEL") ?? "0"
+    level := cmd.digits(level) ? int(level) : 0
+    alloc mk := {
+        me: level == 0 ? "make" : f"make[{level}]", level: level, at: none, base: none, around: none, reading_done: false, depth: 0,
+        vars: {}, files: {}, patterns: [], pattern_vars: [], suffixes: [*builtin.SUFFIXES], own_suffixes: false, vpaths: [], vpath: [],
+        makefiles: [], usual: none, inherited: [], prefix: "\t", second: false, one_shell: false, posix: false, export_all: false,
+        builtin_rules: true, builtin_vars: true, env_first: false, telling: false,
+        always: false, dry: false, asking: false, touching: false, keep_going: false, ignoring: false, ignored_for: {},
+        silent: false, all_silent: false, silent_for: {}, check_links: false, highest_load: 0.0, extra: [], makefiles_bad: false, no_patterns: {},
+        tracing: false, debugging: false, kinds: [], saying_why: false, printing: false, version: false, delete_bad: false, one_at_a_time: false,
+        all_secondary: false, places: 1, sync: "none", gathers: "none", say_dir: none, old: {}, new: {}, dirs: [], folders: [], files_given: [],
+        evals: [], said: [], jobs: [], round: 0, started: 0, idle: 0, now: time_ms(), skewed: false, goal: none, missing: {},
+        auth: none, server: none, guest: none, speaker: none, gathered: 0, entered: false,
+        counting: false, stopping: false, ending: false, died: none, makefiles_only: false,
+        "eval": none, shell: none, stop: none, flags_for_children: none
+    }
+    mk["eval"] := proc(text, scope) {
+        alloc at := vars.outer_place(mk)
+        alloc was := mk.around
+        mk.around := scope
+        read.text(mk, text, at == none ? none : at[0], at == none ? 1 : at[1])
+        mk.around := was
+    }
+    mk.shell := proc(text, scope, all) { return shell(mk, text, scope, all) }
+    mk.stop := proc(code) { stop(mk, code) }
+    mk.flags_for_children := proc() {
+        alloc last := vars.value(mk, "MAKEOVERRIDES", none)
+        return str.replace_all(flags_text(mk, false) + evals_text(mk) + (last == "" ? "" : " -- " + last), "$", "$$")
+    }
+    return mk
+}
+
+# The end, from wherever it is reached
+proc stop(mk, code) {
+    if not mk.ending { build.settle(mk) }
+    build.tidy(mk)
+    leave(mk)
+    if mk.skewed { cmd.to_stderr(f"{mk.me}: warning:  Clock skew detected.  Your build may be incomplete.\n") }
+    if given.entered { cmd.line(f"{mk.me}: Leaving directory '{current_dir}'") }
+    cmd.flush()
+    if mk.died != none { run.end_as({code: code, signal: mk.died}) }
+    cmd.finish(code)
+}
+
+proc says_dir(mk) { return (mk.say_dir ?? (not mk.silent and (length(mk.dirs) > 0 or mk.level > 0))) and not mk.asking }
+
+# The makes that share jobs with this one
+proc leave(mk) {
+    if mk.server != none { share.close(mk.server) }
+    if mk.guest != none { tcp_close(mk.guest.handle) }
+}
+
+# What a command writes, in one line, for $(shell ...) without `all` ends of
+# lines that come last, and for != without one of them
+proc shell(mk, text, scope, all) {
+    cmd.flush()
+    alloc first := build.shell_of(mk, scope)
+    alloc flags := vars.words(vars.value(mk, ".SHELLFLAGS", scope))
+    alloc words := build.usual_shell(first, flags) ? build.simple(text) : none
+    alloc parts := []
+    alloc code := 127
+    alloc begun := build.run_one(words, [*first, *flags, text], {stdout: "pipe", dir: current_dir})
+    if begun.p == none { cmd.to_stderr(f"{mk.me}: {begun.why}\n") } else {
+        alloc p := begun.p
+        loop true {
+            alloc piece := tcp_read(p.stdout, 65536)
+            if length(piece) == 0 { break }
+            append(parts, piece)
+        }
+        tcp_close(p.stdout)
+        code := process_wait(p.process, -1)
+    }
+    vars.set(mk, ".SHELLSTATUS", f"{code}", true, "override")
+    alloc out := bytes_to_string(cmd.join([to_bytes([]), *parts]))
+    alloc n := length(out)
+    loop n > 0 and out[n - 1] == "\n" {
+        n -= 1
+        if not all { break }
+    }
+    return str.replace_all(str.replace_all(out[:n], "\r\n", "\n"), "\n", " ")
+}
+
+proc known_variables(mk) {
+    if mk.builtin_vars { for name in dict_keys(builtin.VARIABLES) { vars.set(mk, name, builtin.VARIABLES[name], false, "default") } } else {
+        for name in ["SHELL", ".SHELLFLAGS", "MAKE", ".LIBPATTERNS"] { vars.set(mk, name, builtin.VARIABLES[name], false, "default") }
+    }
+    alloc parts := builtin.parts()
+    for name in dict_keys(parts) { vars.set(mk, name, parts[name], false, "automatic") }
+    if mk.builtin_rules { vars.set(mk, "SUFFIXES", vars.joined(builtin.SUFFIXES), true, "default") }
+    alloc me := args[0]
+    if str_find(me, "/") > 0 { me := cmd.whole_path(me) }
+    vars.set(mk, "MAKE_COMMAND", me, true, "default")
+    vars.set(mk, "MAKE_VERSION", VERSION, true, "default")
+    vars.set(mk, "MAKE_HOST", "x86_64-pc-linux-gnu", true, "default")
+    vars.set(mk, ".FEATURES", "target-specific order-only second-expansion else-if shortest-stem undefine oneshell nocomment grouped-target extra-prereqs jobserver output-sync check-symlink", true, "default")
+    vars.set(mk, ".INCLUDE_DIRS", vars.joined([*mk.folders, *[dir for dir in ["/usr/local/include", "/usr/include"] if file_info(dir, true) != none]]), true, "default")
+    vars.set(mk, "MAKELEVEL", f"{mk.level}", true, "default")
+    vars.set(mk, "MAKEFILES", "", true, "default")
+    for [name, value] in run.environment() {
+        if name == "SHELL" or name == "MAKEFLAGS" or name == "MAKELEVEL" { continue }
+        append(mk.inherited, name)
+        alloc v := vars.set(mk, name, value, false, "environment")
+        v.export := true
+    }
+    # they are in MAKEFLAGS now
+    if vars.whole(mk, "GNUMAKEFLAGS") != none { vars.set(mk, "GNUMAKEFLAGS", "", true, "environment") }
+    vars.set(mk, "CURDIR", current_dir, true, "file")
+    vars.set(mk, "MAKEFILE_LIST", "", true, "file")
+    vars.set(mk, ".DEFAULT_GOAL", "", true, "file")
+}
+
+proc say_goals(mk, goals) {
+    alloc v := vars.set(mk, "MAKECMDGOALS", vars.joined(goals), true, "command line")
+    v.export := false
+}
+
+# Returns what MAKEFLAGS is.
+proc say_flags(mk, reading) {
+    # each once, and with what all of its assignments have come to
+    if reading {
+        alloc names := {}
+        for one in mk.said { names[vars.trim(vars.expand(mk, one.name, none))] := true }
+        alloc said := ""
+        for name in dict_keys(names) {
+            if not has_key(mk.vars, name) { continue }
+            alloc v := mk.vars[name]
+            said := quoted(name + (v.simple ? ":=" : "=") + v.text) + (said == "" ? "" : " ") + said
+        }
+        vars.set(mk, "MAKEOVERRIDES", str.replace_all(said, "$", "$$"), false, "environment")
+    }
+    alloc last := reading or vars.whole(mk, "MAKEOVERRIDES").text == "" ? "" : " -- $(MAKEOVERRIDES)"
+    alloc text := flags_text(mk, reading)
+    vars.set(mk, "MAKEFLAGS", str.replace_all(text + evals_text(mk), "$", "$$") + last, false, mk.env_first ? "environment override" : "file")
+    vars.set(mk, "MFLAGS", text == "" ? "" : (text[0] == " " ? vars.trim(text) : "-" + text), true, "file")
+}
+
+# === the makefiles ==========================================================
+
+proc read_all(mk) {
+    for name in vars.words(vars.value(mk, "MAKEFILES", none)) {
+        alloc goal := vars.whole(mk, ".DEFAULT_GOAL")
+        read.file(mk, name)
+        # they do not say what is made
+        goal.text := ""
+    }
+    for text in mk.evals { read.text(mk, text, none, 1) }
+    if length(mk.files_given) == 0 {
+        for name in ["GNUmakefile", "makefile", "Makefile"] {
+            if file_info(name, true) != none {
+                append(mk.makefiles, {name: name, found: true, needed: true, at: none})
+                read.file(mk, name)
+                return true
+            }
+        }
+        # there may be a rule that makes one
+        for name in ["GNUmakefile", "makefile", "Makefile"] { append(mk.makefiles, {name: name, found: false, needed: false, at: none}) }
+        return false
+    }
+    for name in mk.files_given {
+        if name == "-" {
+            # it cannot be read twice
+            if given.input == none { given.input := bytes_to_string(cmd.all_of("-")) }
+            read.text(mk, given.input, "-", 1)
+            continue
+        }
+        alloc one := {name: name, found: true, needed: true, at: none}
+        append(mk.makefiles, one)
+        one.found := read.file(mk, name)
+    }
+    return true
+}
+
+# Makes the makefiles themselves. True when one of them is new and all has
+# to be read once more.
+proc remake(mk) {
+    alloc todo := []
+    alloc seen := {}
+    for i in 1..=length(mk.makefiles) {
+        alloc one := mk.makefiles[-i]
+        if has_key(seen, one.name) { continue }
+        seen[one.name] := true
+        alloc f := rules.known(mk, one.name)
+        # a rule that always runs would never come to an end
+        if f.double != none and list_any_bare(f) { continue }
+        if f.phony { continue }
+        f.quiet := not one.needed
+        if one.needed and not one.found { mk.missing[one.name] := one.at }
+        append(todo, one)
+    }
+    alloc before := {}
+    for one in todo { before[one.name] := build.time_of(mk, rules.file_of(mk, one.name)) }
+    alloc was := [mk.dry, mk.asking, mk.touching, mk.always]
+    mk.dry := false
+    mk.asking := false
+    mk.touching := false
+    if given.restarts > 0 { mk.always := false }
+    # after a restart they would be made for ever
+    if given.restarts == 0 { build.these_are_new(mk) }
+    mk.makefiles_only := true
+    build.goals(mk, [one.name for one in todo])
+    mk.makefiles_only := false
+    mk.dry := was[0]
+    mk.asking := was[1]
+    mk.touching := was[2]
+    mk.always := was[3]
+    alloc again := false
+    for one in todo {
+        alloc f := rules.file_of(mk, one.name)
+        if build.time_of(mk, f) != before[one.name] and f.bad == build.FINE { again := true }
+    }
+    if again { return true }
+    mk.at := none
+    for one in todo {
+        if not one.needed { continue }
+        if mk.keep_going {
+            if one.found and rules.file_of(mk, one.name).bad == build.FINE { continue }
+            build.say_error(mk, f"Failed to remake makefile '{one.name}'.")
+            mk.makefiles_bad := true
+            continue
+        }
+        # its rule has said that it went well, but there is no such file
+        if one.found { continue }
+        mk.goal := one.name
+        build.say_missing(mk)
+        vars.fatal(mk, f"Failed to remake makefile '{one.name}'")
+    }
+    if given.restarts > 0 { build.these_are_new(mk) }
+    # what was tried for a makefile may be tried again for a goal
+    for name in dict_keys(mk.files) {
+        alloc f := mk.files[name]
+        f.quiet := false
+        if f.state == 3 and f.bad != build.FINE { f.state := 0  f.bad := build.FINE }
+    }
+    return false
+}
+
+# The number of jobs is one for all makes that recipes start. With one job
+# nothing has to be gathered.
+proc connect(mk) {
+    share_jobs(mk)
+    mk.gathers := mk.places == 1 ? "none" : mk.sync
+}
+
+proc share_jobs(mk) {
+    if mk.places < 2 or mk.server != none or mk.guest != none { return none }
+    if mk.auth != none {
+        # another program's make shares them in a way of its own
+        if str.starts_with(mk.auth, share.MARK) { mk.guest := share.join(mk.auth[length(share.MARK):]) }
+        if mk.guest != none { return none }
+        cmd.to_stderr(f"{mk.me}: warning: jobserver unavailable: using -j1.  Add '+' to parent make rule.\n")
+        mk.places := 1
+        mk.auth := none
+        return none
+    }
+    mk.server := share.open(mk.places)
+    mk.auth := mk.server == none ? none : share.MARK + mk.server.path
+}
+
+proc list_any_bare(f) {
+    for one in f.double { if length(one.deps) == 0 and one.recipe != none { return true } }
+    return false
+}
+
+proc main() {
+    given.words := args[1:]
+    alloc above := (env_get("GNUMAKEFLAGS") ?? "")
+    if above != "" { append(given.from_above, above) }
+    if env_get("MAKEFLAGS") != none { append(given.from_above, str.replace_all(env_get("MAKEFLAGS"), "$$", "$")) }
+    loop true {
+        alloc mk := fresh()
+        alloc goals := []
+        for text in given.from_above { apply(mk, words_of_flags(text), none) }
+        # a make in a recipe gets only what is meant for it
+        mk.dirs := []
+        mk.files_given := []
+        apply(mk, given.words, goals)
+        if mk.version {
+            cmd.line(f"make (OMG) works like GNU Make {VERSION}")
+            cmd.finish(0)
+        }
+        if given.restarts == 0 {
+            for dir in mk.dirs {
+                alloc to := cmd.whole_path(dir)
+                alloc about := none
+                try { about := file_info(to, true) } except { }
+                if about == none { vars.fatal(mk, f"{dir}: No such file or directory") }
+                if about.kind != "dir" { vars.fatal(mk, f"{dir}: Not a directory") }
+                current_dir := to
+            }
+            # with -O each piece of output says it for itself
+            if says_dir(mk) and (mk.places == 1 or mk.sync in ["none", "recurse"]) {
+                cmd.line(f"{mk.me}: Entering directory '{current_dir}'")
+                given.entered := true
+            }
+        }
+        mk.entered := says_dir(mk)
+        if mk.say_dir == none and (length(mk.dirs) > 0 or mk.level > 0) and not mk.silent { mk.say_dir := true }
+        connect(mk)
+        known_variables(mk)
+        if given.restarts > 0 { vars.set(mk, "MAKE_RESTARTS", f"{given.restarts}", true, "environment") }
+        for found in mk.said { vars.assign(mk, mk.vars, none, found, {origin: "command line", export: none, alone: false}) }
+        say_goals(mk, goals)
+        say_flags(mk, true)
+        alloc said_flags := vars.whole(mk, "MAKEFLAGS").text
+        alloc any := read_all(mk)
+        alloc now := vars.whole(mk, "MAKEFLAGS")
+        if now.text != said_flags {
+            alloc said := mk.said
+            mk.said := []
+            mk.evals := []
+            apply(mk, words_of_flags(vars.value(mk, "MAKEFLAGS", none)), none)
+            for found in mk.said { vars.assign(mk, mk.vars, none, found, {origin: "command line", export: none, alone: false}) }
+            mk.said := said
+        }
+        say_flags(mk, false)
+        if vars.whole(mk, "VPATH") != none { mk.vpath := read.folders(vars.value(mk, "VPATH", none)) }
+        rules.finish(mk)
+        mk.reading_done := true
+        mk.at := none
+        if remake(mk) {
+            build.tidy(mk)
+            leave(mk)
+            given.restarts += 1
+            continue
+        }
+        if mk.printing { print_all(mk) }
+        if length(goals) == 0 {
+            alloc goal := vars.value(mk, ".DEFAULT_GOAL", none)
+            goals := has_key(mk.files, goal) ? [goal] : vars.names(goal)
+            if length(goals) > 1 { vars.fatal(mk, ".DEFAULT_GOAL contains more than one target") }
+            if length(goals) == 0 { vars.fatal(mk, any ? "No targets" : "No targets specified and no makefile found") }
+        }
+        connect(mk)
+        alloc status := build.goals(mk, goals)
+        stop(mk, mk.makefiles_bad ? build.BAD : status)
+    }
+}
+
+# === -p =====================================================================
+
+proc print_all(mk) {
+    cmd.line("# Variables")
+    cmd.line("")
+    for name in dict_keys(mk.vars) {
+        alloc v := mk.vars[name]
+        cmd.line(f"# {v.origin}")
+        if str_find(v.text, "\n") >= 0 { cmd.line(f"define {name}\n{v.text}\nendef") } else { cmd.line(f"{name} {v.simple ? ":=" : "="} {v.text}") }
+    }
+    cmd.line("")
+    cmd.line("# Implicit Rules")
+    for rule in mk.patterns {
+        cmd.line("")
+        cmd.line(f"{vars.joined(rule.targets)}:{rule.terminal ? ":" : ""} {vars.joined(rule.deps)}" + (length(rule.order) > 0 ? " | " + vars.joined(rule.order) : ""))
+        print_recipe(rule.recipe)
+    }
+    cmd.line("")
+    cmd.line("# Files")
+    for name in dict_keys(mk.files) {
+        alloc f := mk.files[name]
+        cmd.line("")
+        if not f.target { cmd.line("# Not a target:") }
+        for one in f.double ?? [f] {
+            alloc deps := [d.name for d in one.deps if not d.order and d.later == none]
+            alloc order := [d.name for d in one.deps if d.order and d.later == none]
+            cmd.line(vars.trim(f"{name}:{f.double == none ? "" : ":"} {vars.joined(deps)}" + (length(order) > 0 ? " | " + vars.joined(order) : "")))
+            print_recipe(one.recipe)
+        }
+    }
+    cmd.line("")
+}
+
+proc print_recipe(recipe) {
+    if recipe == none { return none }
+    for [text, _] in recipe.lines { cmd.line("\t" + text) }
+}
+
+cmd.run("make", main)

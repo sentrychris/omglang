@@ -1,0 +1,554 @@
+;;;omg
+
+# tools/make/read.omg: reading makefiles
+#
+#   read.file(mk, "Makefile")          # false when there is no such file
+#   read.text(mk, text, "Makefile", 1)
+#
+# Lines are read one after the other. What they say goes to vars.omg and to
+# rules.omg, which know nothing of how it was written.
+
+import "std/list" as list
+import "std/str" as str
+import "../unix/lib/cmd.omg" as cmd
+import "rules.omg" as rules
+import "vars.omg" as vars
+
+alloc CONDITIONS := ["ifdef", "ifndef", "ifeq", "ifneq", "else", "endif"]
+
+alloc DEEPEST := 200               # files that include one another
+
+proc file(mk, name) {
+    alloc said := none
+    try {
+        alloc h := file_open(name, "rb")
+        try { said := file_read(h) } finally { file_close(h) }
+    } except e {
+        if cmd.errno(e) == 2 or cmd.errno(e) == 20 { return false }
+        vars.fatal(mk, f"{name}: {cmd.why(e)}")
+    }
+    alloc others := vars.value(mk, "MAKEFILE_LIST", none)
+    vars.set(mk, "MAKEFILE_LIST", others == "" ? name : others + " " + name, true, "file")
+    # the mark that some editors put before UTF-8
+    if length(said) > 2 and said[0] == 239 and said[1] == 187 and said[2] == 191 { said := said[3:] }
+    if mk.depth == DEEPEST { vars.fatal(mk, f"{name}: too many makefiles that include one another") }
+    mk.depth += 1
+    text(mk, bytes_to_string(said), rules.trimmed(name), 1)
+    mk.depth -= 1
+    return true
+}
+
+# One text, with conditions of its own; `name` is none when it is in no file. `r` is where it is: the rule that recipes
+# belong to is in it too.
+proc text(mk, said, name, first) {
+    alloc lines := str.split(said, "\n")
+    if length(lines) > 0 and lines[-1] == "" { list_pop(lines) }
+    alloc was := [mk.at, mk.base]
+    alloc somewhere := name != none
+    mk.base := none
+    alloc r := {lines: lines, i: 0, name: name, first: first, conds: [], rule: none, lost: false}
+    loop r.i < length(lines) {
+        mk.at := somewhere ? [name, first + r.i] : none
+        one(mk, r, next_line(r))
+    }
+    finish_rule(mk, r)
+    mk.at := somewhere ? [name, first + r.i] : none
+    if length(r.conds) > 0 { vars.fatal(mk, "missing 'endif'") }
+    mk.at := was[0]
+    mk.base := was[1]
+}
+
+# The next line with those that a backslash at its end adds to it.
+proc next_line(r) {
+    alloc line := r.lines[r.i]
+    r.i += 1
+    if line[-1:] == "\r" { line := line[:-1] }
+    if not goes_on(line) { return line }
+    alloc parts := [line]
+    loop r.i < length(r.lines) and goes_on(parts[-1]) {
+        alloc more := r.lines[r.i]
+        append(parts, more[-1:] == "\r" ? more[:-1] : more)
+        r.i += 1
+    }
+    # nothing comes after the last line
+    if goes_on(parts[-1]) { append(parts, "") }
+    return list_join(parts, "\n")
+}
+
+proc goes_on(line) {
+    alloc n := length(line)
+    loop n > 0 and line[n - 1] == "\\" { n -= 1 }
+    return (length(line) - n) % 2 == 1
+}
+
+# A backslash at the end of a line, and the blanks around it, are one blank,
+# also when there are several such lines. For POSIX each is a blank of its
+# own, and those before it stay.
+proc in_one(mk, line) {
+    alloc at := str_find(line, "\\\n")
+    if at < 0 { return line }
+    alloc out := []
+    alloc from := 0
+    loop at >= 0 {
+        # of two backslashes one stays, and the line ends there all the same
+        alloc n := at
+        loop n > from and line[n - 1] == "\\" { n -= 1 }
+        alloc count := at + 1 - n
+        alloc end := n
+        if count > 1 { end := n + count // 2 } elif not mk.posix { loop end > from and vars.is_blank(line[end - 1]) { end -= 1 } }
+        alloc again := not mk.posix and end == from and length(out) > 0 and out[-1] == " "
+        if not again { append(out, line[from:end]) }
+        from := at + 2
+        if count % 2 == 1 {
+            loop from < length(line) and vars.is_blank(line[from]) and line[from] != "\n" { from += 1 }
+            if not again { append(out, " ") }
+        } else { append(out, "\n") }
+        at := str_find(line, "\\\n", from)
+    }
+    append(out, line[from:])
+    return list_join(out, "")
+}
+
+# Without what comes after a # that is not in $(...) and has no backslash.
+proc uncommented(line) {
+    if str_find(line, "#") < 0 { return line }
+    alloc at := vars.outside(line, "#", 0)
+    loop at >= 0 {
+        alloc n := at
+        loop n > 0 and line[n - 1] == "\\" { n -= 1 }
+        alloc count := at - n
+        if count % 2 == 0 { return line[:at - count // 2] }
+        line := line[:n + count // 2] + line[at:]
+        at := vars.outside(line, "#", n + count // 2 + 1)
+    }
+    return line
+}
+
+proc ignoring(r) {
+    for one in r.conds { if not one.on { return true } }
+    return false
+}
+
+proc finish_rule(mk, r) {
+    if r.rule != none {
+        alloc rule := r.rule
+        r.rule := none
+        alloc was := mk.at
+        mk.at := r.name == none ? none : [r.name, rule.line]
+        rules.enter(mk, rule)
+        mk.at := was
+    }
+}
+
+proc one(mk, r, line) {
+    # a line of a recipe
+    if line[:1] == mk.prefix {
+        if r.lost { return none }
+        if r.rule != none {
+            if not ignoring(r) { append(r.rule.recipe, [without_prefix(mk, line[1:]), line_of(mk)]) }
+            return none
+        }
+    }
+    alloc raw := in_one(mk, line)
+    alloc said := vars.trim_left(uncommented(raw))
+    if vars.trim(said) == "" { return none }
+    alloc word := vars.first_word(said)
+    if word in CONDITIONS or (word[:5] == "ifeq(" or word[:6] == "ifneq(") {
+        condition(mk, r, vars.trim(said))
+        return none
+    }
+    if ignoring(r) {
+        if word == "define" { skip_define(r) }
+        return none
+    }
+    alloc found := assignment(said)
+    alloc how := {origin: "file", export: none, alone: false}
+    alloc rest := said
+    loop found == none and word in ["export", "override", "private", "define", "undefine"] {
+        rest := vars.trim_left(rest[length(word):])
+        if word == "define" or word == "undefine" {
+            finish_rule(mk, r)
+            r.lost := false
+            if word == "define" { define(mk, r, rest, how) } else {
+                alloc name := vars.trim(vars.expand(mk, rest, none))
+                if name == "" { vars.fatal(mk, "empty variable name") }
+                if has_key(mk.vars, name) { if vars.strength(how.origin) >= vars.strength(mk.vars[name].origin) { mk.vars := vars.without(mk.vars, name) } }
+            }
+            return none
+        }
+        if word == "export" { how.export := true } elif word == "override" { how.origin := "override" } else { how.alone := true }
+        found := assignment(rest)
+        word := vars.first_word(rest)
+    }
+    if found != none {
+        finish_rule(mk, r)
+        r.lost := false
+        vars.assign(mk, mk.vars, none, found, how)
+        return none
+    }
+    if how.export == true or vars.first_word(said) == "unexport" {
+        finish_rule(mk, r)
+        export(mk, vars.first_word(said) != "unexport", vars.trim(said[length(vars.first_word(said)):]))
+        return none
+    }
+    if word == "vpath" {
+        finish_rule(mk, r)
+        alloc given := vars.words(vars.expand(mk, said[5:], none))
+        if length(given) == 0 { mk.vpaths := [] } elif length(given) == 1 { mk.vpaths := [one for one in mk.vpaths if one[0] != given[0]] } else {
+            append(mk.vpaths, [given[0], folders(joined_words(given[1:]))])
+        }
+        return none
+    }
+    if word in ["include", "-include", "sinclude"] {
+        finish_rule(mk, r)
+        r.lost := false
+        include(mk, vars.expand(mk, said[length(word):], none), word == "include")
+        return none
+    }
+    if line[:1] == mk.prefix { vars.fatal(mk, "recipe commences before first target") }
+    rule(mk, r, raw, line)
+}
+
+proc joined_words(some) { return list_join(some, " ") }
+
+# "src:../lib other": the folders of VPATH and vpath
+proc folders(said) {
+    alloc out := []
+    for word in vars.words(said) { for one in str.split(word, ":") { if one != "" { append(out, one) } } }
+    return out
+}
+
+# Lines of a recipe keep their backslashes; only the tab after one goes.
+proc without_prefix(mk, line) {
+    if str_find(line, "\\\n") < 0 { return line }
+    return str.replace_all(line, "\\\n" + mk.prefix, "\\\n")
+}
+
+# === conditions =============================================================
+
+proc condition(mk, r, said) {
+    alloc word := vars.first_word(said)
+    if word[:5] == "ifeq(" { word := "ifeq" } elif word[:6] == "ifneq(" { word := "ifneq" }
+    alloc rest := vars.trim(said[length(word):])
+    if word == "endif" {
+        if length(r.conds) == 0 { vars.fatal(mk, "extraneous 'endif'") }
+        if rest != "" { vars.warning(mk, "extraneous text after 'endif' directive") }
+        list_pop(r.conds)
+        return none
+    }
+    if word == "else" {
+        if length(r.conds) == 0 { vars.fatal(mk, "extraneous 'else'") }
+        alloc now := r.conds[-1]
+        if now.last { vars.fatal(mk, "only one 'else' per conditional") }
+        if rest == "" {
+            now.last := true
+            now.on := not now.done
+            now.done := true
+            return none
+        }
+        alloc next := vars.first_word(rest)
+        if not (next in CONDITIONS or next[:5] == "ifeq(" or next[:6] == "ifneq(") {
+            vars.warning(mk, "extraneous text after 'else' directive")
+            now.last := true
+            now.on := not now.done
+            now.done := true
+            return none
+        }
+        now.on := false
+        if not now.done {
+            list_pop(r.conds)
+            alloc yes := not ignoring(r) and holds(mk, rest)
+            append(r.conds, now)
+            now.on := yes
+            now.done := yes
+        }
+        return none
+    }
+    if ignoring(r) {
+        append(r.conds, {on: false, done: true, last: false})
+        return none
+    }
+    alloc yes := holds(mk, said)
+    append(r.conds, {on: yes, done: yes, last: false})
+}
+
+# "ifeq (a,b)", 'ifneq "a" "b"', "ifdef NAME"
+proc holds(mk, said) {
+    alloc word := vars.first_word(said)
+    if word[:5] == "ifeq(" { word := "ifeq" } elif word[:6] == "ifneq(" { word := "ifneq" }
+    alloc rest := vars.trim(said[length(word):])
+    if word == "ifdef" or word == "ifndef" {
+        alloc name := vars.trim(vars.expand(mk, rest, none))
+        if name == "" or length(vars.words(name)) > 1 { vars.fatal(mk, "invalid syntax in conditional") }
+        alloc v := vars.whole(mk, name)
+        return (v != none and v.text != "") == (word == "ifdef")
+    }
+    alloc a := ""
+    alloc b := ""
+    if rest[:1] == "(" {
+        alloc end := vars.closing(rest, 0)
+        alloc comma := end < 0 ? -1 : between(rest, end)
+        if comma < 0 { vars.fatal(mk, "invalid syntax in conditional") }
+        a := vars.trim(rest[1:comma])
+        b := vars.trim_left(rest[comma + 1:end])
+        if vars.trim(rest[end + 1:]) != "" { vars.warning(mk, f"extraneous text after '{word}' directive") }
+    } elif rest[:1] == "\"" or rest[:1] == "'" {
+        alloc end := str_find(rest, rest[0], 1)
+        if end < 0 { vars.fatal(mk, "invalid syntax in conditional") }
+        a := rest[1:end]
+        rest := vars.trim_left(rest[end + 1:])
+        if rest[:1] != "\"" and rest[:1] != "'" { vars.fatal(mk, "invalid syntax in conditional") }
+        end := str_find(rest, rest[0], 1)
+        if end < 0 { vars.fatal(mk, "invalid syntax in conditional") }
+        b := rest[1:end]
+        if vars.trim(rest[end + 1:]) != "" { vars.warning(mk, f"extraneous text after '{word}' directive") }
+    } else { vars.fatal(mk, "invalid syntax in conditional") }
+    return (vars.expand(mk, a, none) == vars.expand(mk, b, none)) == (word == "ifeq")
+}
+
+# The comma between the two in "(a,b)": the first that is in no brackets.
+proc between(said, end) {
+    alloc depth := 0
+    for i in 1..end {
+        if said[i] == "(" { depth += 1 } elif said[i] == ")" { depth -= 1 } elif said[i] == "," and depth == 0 { return i }
+    }
+    return -1
+}
+
+# === variables ==============================================================
+
+# {name, sign, text} when a line sets a variable, or none. The name is as it
+# is written.
+proc assignment(said) {
+    alloc n := length(said)
+    alloc i := 0
+    alloc end := -1
+    loop i < n {
+        alloc c := said[i]
+        if c == "$" {
+            if i + 1 < n and (said[i + 1] == "(" or said[i + 1] == "{") {
+                alloc to := vars.closing(said, i + 1)
+                if to < 0 or end >= 0 { return none }
+                i := to + 1
+            } else { i += 2 }
+            continue
+        }
+        alloc sign := ""
+        if c == "=" { sign := "=" } elif c == ":" {
+            for one in [":=", "::=", ":::="] { if said[i:i + length(one)] == one { sign := one } }
+            if sign == "" { return none }
+        } elif (c == "+" or c == "?" or c == "!") and said[i + 1:i + 2] == "=" { sign := c + "=" }
+        if sign != "" {
+            alloc name := said[:end < 0 ? i : end]
+            if name == "" { return none }
+            return {name: name, sign: sign, text: vars.trim_left(said[i + length(sign):])}
+        }
+        if vars.is_blank(c) { if end < 0 { end := i } } elif end >= 0 { return none }
+        i += 1
+    }
+    return none
+}
+
+proc define(mk, r, rest, how) {
+    alloc found := assignment(rest)
+    alloc name := found == none ? vars.trim(rest) : found.name
+    alloc sign := found == none ? "=" : found.sign
+    if found != none { if found.text != "" { vars.warning(mk, "extraneous text after 'define' directive") } }
+    alloc body := []
+    alloc depth := 1
+    loop true {
+        if r.i >= length(r.lines) { vars.fatal(mk, "missing 'endef', unterminated 'define'") }
+        alloc line := in_one(mk, next_line(r))
+        if line[:1] != mk.prefix {
+            alloc said := vars.trim_left(uncommented(line))
+            alloc word := vars.first_word(said)
+            if word == "define" { depth += 1 } elif word == "endef" { depth -= 1 }
+            if depth == 0 {
+                if vars.trim(said[5:]) != "" {
+                    mk.at := r.name == none ? none : [r.name, r.first + r.i - 1]
+                    vars.warning(mk, "extraneous text after 'endef' directive")
+                }
+                break
+            }
+        }
+        append(body, line)
+    }
+    vars.assign(mk, mk.vars, none, {name: name, sign: sign, text: list_join(body, "\n")}, how)
+}
+
+proc skip_define(r) {
+    alloc depth := 1
+    loop depth > 0 and r.i < length(r.lines) {
+        alloc word := vars.first_word(vars.trim_left(uncommented(next_line(r))))
+        if word == "define" { depth += 1 } elif word == "endef" { depth -= 1 }
+    }
+}
+
+proc export(mk, yes, said) {
+    if said == "" {
+        mk.export_all := yes
+        return none
+    }
+    for name in vars.words(vars.expand(mk, said, none)) {
+        alloc v := vars.whole(mk, name)
+        if v == none { v := vars.set(mk, name, "", false, "file") }
+        v.export := yes
+    }
+}
+
+# === other files ============================================================
+
+proc include(mk, said, needed) {
+    alloc at := mk.at
+    for word in vars.words(said) {
+        word := rules.trimmed(word)
+        alloc names := vars.is_pattern(word) ? vars.glob(word) : [vars.at_home(word)]
+        if length(names) == 0 { names := [word] }
+        for name in names {
+            alloc entry := {name: name, found: true, needed: needed, at: at}
+            append(mk.makefiles, entry)
+            alloc found := file(mk, name)
+            if not found and name[0] != "/" {
+                for dir in vars.words(vars.value(mk, ".INCLUDE_DIRS", none)) {
+                    found := file(mk, vars.under(dir, name))
+                    if found {
+                        entry.name := vars.under(dir, name)
+                        break
+                    }
+                }
+            }
+            entry.found := found
+            mk.at := at
+        }
+    }
+}
+
+# === rules ==================================================================
+
+# `line` is as it is written, `raw` is one line.
+proc rule(mk, r, raw, line) {
+    finish_rule(mk, r)
+    r.lost := false
+    alloc written := raw
+    raw := vars.trim_left(raw)
+    # what comes first counts: a # begins a comment, a ; the recipe
+    alloc semi := vars.outside(raw, ";", 0)
+    alloc hash := vars.outside(raw, "#", 0)
+    loop escaped(raw, hash) { hash := vars.outside(raw, "#", hash + 1) }
+    alloc inline := none
+    alloc said := raw
+    if semi >= 0 and (hash < 0 or semi < hash) {
+        inline := vars.trim_left(raw[semi + 1:])
+        said := uncommented(raw[:semi])
+    } else { said := uncommented(raw) }
+    alloc colon := vars.outside(said, ":", 0)
+    loop escaped(said, colon) { colon := vars.outside(said, ":", colon + 1) }
+    alloc left := ""
+    alloc right := ""
+    if colon < 0 {
+        # a variable may hold the whole rule
+        said := vars.expand(mk, said, none)
+        if vars.trim(said) == "" {
+            if inline != none { vars.fatal(mk, "missing rule before recipe") }
+            return none
+        }
+        colon := bare_colon(said)
+        if colon < 0 { missing(mk, written) }
+        left := said[:colon]
+        right := str.replace_all(said[colon + 1:], "$", "$$")
+    } else {
+        left := vars.expand(mk, said[:colon], none)
+        right := said[colon + 1:]
+        # the colon may already have been in the targets
+        alloc earlier := bare_colon(left)
+        if earlier > 0 {
+            right := str.replace_all(left[earlier + 1:], "$", "$$") + ":" + right
+            left := left[:earlier]
+        }
+    }
+    alloc double := right[:1] == ":"
+    if double { right := right[1:] }
+    alloc together := left[-1:] == "&"
+    if together { left := left[:-1] }
+    if together and left[-1:] == "\\" { left := left + " " }
+    alloc targets := rules.names_of(left)
+    if length(targets) == 0 {
+        r.lost := true
+        return none
+    }
+
+    # a variable for these targets alone
+    alloc how := {origin: "file", export: none, alone: false}
+    alloc rest := vars.trim_left(inline == none ? right : right + ";" + raw[semi + 1:])
+    alloc found := assignment(rest)
+    alloc word := vars.first_word(rest)
+    loop found == none and word in ["export", "override", "private"] {
+        rest := vars.trim_left(rest[length(word):])
+        if word == "export" { how.export := true } elif word == "override" { how.origin := "override" } else { how.alone := true }
+        found := assignment(rest)
+        word := vars.first_word(rest)
+    }
+    if found != none {
+        found.text := uncommented(found.text)
+        for target in targets { rules.assign(mk, target, found, how) }
+        r.lost := true
+        return none
+    }
+
+    for target in targets { rules.first_goal(mk, target) }
+    if mk.reading_done { vars.fatal(mk, "prerequisites cannot be defined in recipes") }
+    right := vars.expand(mk, right, none)
+    alloc shape := none
+    alloc again := bare_colon(right)
+    if again >= 0 {
+        shape := vars.trim(right[:again])
+        right := right[again + 1:]
+        if length(vars.words(shape)) != 1 { vars.fatal(mk, shape == "" ? "missing target pattern" : "multiple target patterns") }
+        if vars.percent(shape) == none { vars.fatal(mk, "target pattern contains no '%'") }
+        shape := rules.trimmed(shape)
+    }
+    if mk.second { right := str.replace_all(right, "\\:", ":") }
+    alloc bar := vars.outside(right, "|", 0)
+    alloc order := bar < 0 ? "" : right[bar + 1:]
+    if bar >= 0 { right := right[:bar] }
+    r.rule := {
+        targets: targets, shape: shape, double: double, together: together,
+        deps: mk.second ? [] : rules.names_of(right), order: mk.second ? [] : rules.names_of(order),
+        later: mk.second ? [right, order] : none,
+        recipe: inline == none ? [] : [[as_written(mk, line, raw, semi), line_of(mk)]], given: inline != none,
+        file: mk.at == none ? "<builtin>" : mk.at[0], line: line_of(mk)
+    }
+}
+
+proc line_of(mk) { return mk.at == none ? 0 : mk.at[1] }
+
+# Where the first : is that has no backslash, or -1
+proc bare_colon(said) {
+    alloc at := str_find(said, ":")
+    loop escaped(said, at) { at := str_find(said, ":", at + 1) }
+    return at
+}
+
+# Whether an odd number of backslashes is before this place.
+proc escaped(text, at) {
+    alloc n := at
+    loop n > 0 and text[n - 1] == "\\" { n -= 1 }
+    return at > 0 and (at - n) % 2 == 1
+}
+
+# The recipe behind the ; at `semi` in `raw`, with its lines as they are in
+# the file.
+proc as_written(mk, line, raw, semi) {
+    alloc at := str_find(line, ";")
+    alloc before := str_find(raw, ";")
+    loop before < semi {
+        at := str_find(line, ";", at + 1)
+        before := str_find(raw, ";", before + 1)
+    }
+    return without_prefix(mk, vars.trim_left(line[at + 1:]))
+}
+
+proc missing(mk, raw) {
+    if raw[:8] == "        " and mk.prefix == "\t" { vars.fatal(mk, "missing separator (did you mean TAB instead of 8 spaces?)") }
+    vars.fatal(mk, "missing separator")
+}

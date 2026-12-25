@@ -67,6 +67,7 @@ mistake, never ignored.
 | `less`, `more` | `-N -S -i -I -F -X -R`, `+LINE`, `+/TEXT` | See [on a terminal](#on-a-terminal) |
 | `ln` | `-s -f -n -T -v -t DIR` | Only with `-s`: OMG cannot give a file a second name of the other kind yet |
 | `ls` | `-1 -a -A -c -C -d -f -F -g -h -H -i -k -l -L -m -n -N -o -p -q -r -R -s -S -t -u -U -v -w COLUMNS -x -X`, `--color`, `--sort`, `--time`, `--time-style`, `--full-time`, `--group-directories-first` | Columns and colours on a terminal, where a sign that the terminal would obey is a `?` |
+| `make` | `-f FILE -C DIR -j COUNT -l LOAD -n -q -t -B -k -S -i -s -w -O KIND -o FILE -W FILE -I DIR -e -E TEXT -L -r -R -p -d -v`, `--trace`, `--no-print-directory`, `--no-silent`, `--warn-undefined-variables` | Makefiles as for GNU make 4.3. See [make](#make) |
 | `man` | `-k -f -w -P PROGRAM` | Shows the pages of [the help](../help/README.md). Pages in the format of roff, which other systems have, it cannot read |
 | `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum` | `-b -t -c -w -z`, `--tag`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | |
 | `mkdir` | `-p -v -m MODE` | |
@@ -172,6 +173,50 @@ which its elements were made, `rand()` has numbers of its own, and
 `1 == 1 == 1` is allowed. Not there: namespaces, `@load`, `/inet`, typed
 expressions (`@/x/`), `SYMTAB`, `FUNCTAB`, and the options for other
 programs' dialects.
+
+## make
+
+`make` reads makefiles as GNU make 4.3 does: pattern rules and suffix rules,
+rules with several targets (`&:`) and with two colons, `define`, `eval`,
+`call`, `foreach`, `if` and the other functions, conditions, variables of one
+target or pattern, `private`, `override`, `export`, `include`, `VPATH` and
+`vpath`, `.SECONDEXPANSION`, `.ONESHELL`, `.DELETE_ON_ERROR`, `.POSIX` and the
+other names with a dot. Makefiles that are out of date are made first and
+read again. Jobs are shared with the makes that a makefile starts.
+
+GNU make has 668 tests of its own for what this one has (4.3, as it is on
+Debian). 662 do the same (2026-12-25). Three others are about `-O` while
+makefiles are read, see below. The rest want a warning that is not needed
+here, another order of names in a line, and another number at the end when
+there is no room to write. `tests/unix/make_random.py` writes makefiles by chance and compares
+the two.
+
+Lua 5.4.9, bzip2 1.0.8, ncurses 6.6, busybox 1.38 and the smallest kernel of
+Linux 7.3 (`tinyconfig`), built by both, came out the same to the byte, with
+the same lines on the screen (2026-12-25). Most of that time is the
+compiler's: Linux took 44 seconds with either. When there is nothing left to
+do, it takes 3.1 seconds to find that out, and GNU's 1.2.
+
+What is different:
+
+- The makes that work together share their jobs through a socket. So `-j` also
+  holds for a make that was started without `$(MAKE)` or `+`, and GNU's warning
+  about that never comes. A GNU make that is started by this one, or the other
+  way around, does not share: it says so, and does one thing after the other.
+- Mistakes in a command name the line where the command stands. GNU's names
+  the first line of the rule in some of these cases.
+- An archive is a file like others: `lib(member.o)` is not taken apart.
+- Of the rules that it knows by itself, those for Pascal, Modula-2, Ratfor,
+  lint, web, RCS and SCCS are left out.
+- `-d` says as much as `--trace`, not more.
+- `-O` gathers what recipes say. What a makefile itself says while it is read,
+  with `$(info ...)` or in `$(shell ...)`, comes at once.
+- With `-n` or `-q`, a target whose commands are empty does not count as
+  made. It would not be changed either when they are run. So for a kernel of
+  Linux that is finished `-n` does not name 69 archives that GNU's does, and
+  that neither of the two would make.
+- When it cannot write what it has to say, it ends with 2. GNU's ends with 1.
+- No `load`, and no `$(guile ...)`.
 
 ## Archives
 
