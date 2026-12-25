@@ -87,7 +87,7 @@ take its place:
 | `tests/process.sh`     | Programs that a program starts: `process_start`, `process_wait` and `process_stop` with pipes, files, a directory and an environment of their own, `std/process`, `fork` beside them; sockets that are a file on this machine; `tcp_poll` with pipes and files. On the VM, built, and through C (`tests/process/*.omg`) |
 | `tests/release.sh`     | The notes that `scripts/release-notes.omg` takes out of the changelog. The files of a release are built and tried by the Release workflow instead (`docs/agents/releasing.md`) |
 | `tests/raw.sh`         | Raw mode ([docs/12-raw-mode.md](../docs/12-raw-mode.md)): programs built with `--build --raw` and run on Linux, the bytes of the privileged instructions, the 256 interrupt stubs of a kernel image, and mistakes reported with their line |
-| `tests/bench.sh`       | The benchmark programs in `benchmarks/` build, run and give the right answers. It does not judge the times |
+| `tests/bench.sh`       | The benchmark programs in `benchmarks/` build, run and give the right answers. It does not judge the times. A toolchain made slow on purpose has to be noticed when two are compared |
 | `tests/parity.sh`      | The compiler compiled vs interpreted (same bytecode for its own source); every example built vs interpreted, through C, and as JS |
 | `tests/rebuild.sh`     | The toolchain rebuilds itself, writes the same C for itself afterwards, and gives the same file, byte for byte, the second time. It replaces `bin/omg`, so it runs last and alone |
 | `tests/sanitize.sh`    | Not part of a plain `run.sh`; `tests/run.sh sanitize` runs it, and so does CI on Linux. The corpus, the examples and random programs through C with AddressSanitizer and UndefinedBehaviorSanitizer |

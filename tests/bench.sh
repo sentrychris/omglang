@@ -25,3 +25,23 @@ bench_out=$("$OMG_NATIVE" benchmarks/run.omg --omg "$OMG_NATIVE" --against "$OMG
     --runs 1 --ways vm hello-build calls 2>&1 | tr -d '\r')
 assert_contains "two toolchains side by side" "speedup" "$bench_out"
 assert_contains "the compile group writes a program" " B " "$bench_out"
+
+# A toolchain that takes a second longer over everything, and one that
+# can do nothing.
+printf '#!/bin/sh\nsleep 1\nexec "%s" "$@"\n' "$OMG_NATIVE" >"$TMPDIR_TEST/slow-omg"
+printf '#!/bin/sh\nexit 1\n' >"$TMPDIR_TEST/no-omg"
+chmod +x "$TMPDIR_TEST/slow-omg" "$TMPDIR_TEST/no-omg"
+
+# bench_compare NEW OTHER: one program on both, and what moved.
+bench_compare() {
+    "$OMG_NATIVE" benchmarks/run.omg --omg "$1" --against "$2" \
+        --runs 1 --ways vm calls --moved 10 2>&1 | tr -d '\r'
+}
+assert_contains "a slower toolchain is noticed" "slower      calls vm" \
+    "$(bench_compare "$TMPDIR_TEST/slow-omg" "$OMG_NATIVE")"
+assert_contains "a faster one too" "faster      calls vm" \
+    "$(bench_compare "$OMG_NATIVE" "$TMPDIR_TEST/slow-omg")"
+assert_contains "one that cannot run a program is not compared" "(left out: the other toolchain" \
+    "$(bench_compare "$OMG_NATIVE" "$TMPDIR_TEST/no-omg")"
+assert_contains "a wrong answer is a failure" "1 failed" \
+    "$(bench_compare "$TMPDIR_TEST/no-omg" "$OMG_NATIVE")"

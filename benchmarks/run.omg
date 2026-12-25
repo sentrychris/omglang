@@ -5,6 +5,7 @@
 #     bin/omg benchmarks/run.omg compile              one group
 #     bin/omg benchmarks/run.omg runtime dicts json   chosen programs
 #     bin/omg benchmarks/run.omg --against OTHER_OMG  two toolchains
+#     ... --against OTHER_OMG --moved 10              what differs by a tenth
 #
 # README.md beside this file says what is measured and how to read it.
 
@@ -18,6 +19,10 @@ alloc opt_runs := 5
 alloc work := ""
 alloc windows := false
 alloc failures := 0
+
+# After this many milliseconds on one benchmark no further turn starts,
+# so that something terribly slow does not take the whole afternoon.
+alloc ENOUGH := 60000
 
 proc read_json(file) {
     return json.parse(read_file(file))
@@ -69,7 +74,14 @@ proc temp_dir() {
     return "/tmp"
 }
 
-proc fail(what) {
+# Something toolchain `t` got wrong. That is a failure of the one being
+# measured; the one it is compared with may well lack what is new, or
+# have a bug that is mended by now, and then there is nothing to compare.
+proc fail(t, what) {
+    if t.tag == "base" {
+        emit f"(left out: the other toolchain cannot do {what})"
+        return none
+    }
     failures += 1
     emit f"FAILED  {what}"
     return none
@@ -79,9 +91,10 @@ proc fail(what) {
 
 # How to start program `name` one way with toolchain `omg`: builds what
 # has to be built and returns the argv, or `none` when it cannot be.
-proc prepare(omg, tag, name, way) {
+proc prepare(t, name, way) {
+    alloc omg := t.omg
     alloc source := path.join("benchmarks/runtime", name + ".omg")
-    alloc target := path.join(work, f"{tag}-{name}-{way}")
+    alloc target := path.join(work, f"{t.tag}-{name}-{way}")
     if windows and way != "js" {
         target := target + ".exe"
     }
@@ -98,7 +111,7 @@ proc prepare(omg, tag, name, way) {
         argv := [omg, "--emit-js", source, target]
     }
     if timed(argv, log, "")[1] != 0 {
-        fail(f"{name} ({way}): does not build: {read_file(log)}")
+        fail(t, f"{name} ({way}): does not build: {read_file(log)}")
         return none
     }
     if way == "js" {
@@ -109,10 +122,12 @@ proc prepare(omg, tag, name, way) {
 
 # Time every toolchain on one program, taking turns so that a machine
 # that slows down half way slows all of them down.
-proc measure_program(toolchains, name, way, size, answer) {
+proc measure_program(toolchains, name, way, job, runs) {
+    alloc size := job.size
+    alloc answer := job.answer
     alloc started := []
     for t in toolchains {
-        alloc argv := prepare(t.omg, t.tag, name, way)
+        alloc argv := prepare(t, name, way)
         if argv == none {
             return none
         }
@@ -122,7 +137,11 @@ proc measure_program(toolchains, name, way, size, answer) {
     alloc rss_file := path.join(work, "rss.txt")
     alloc times := [[] for t in toolchains]
     alloc rss := [none for t in toolchains]
-    for run in 0..opt_runs {
+    alloc begun := time_ms()
+    for run in 0..runs {
+        if run > 0 and time_ms() - begun > ENOUGH {
+            break
+        }
         for i, t in toolchains {
             alloc env := ""
             if run == 0 and (way == "x64" or way == "c") {
@@ -131,7 +150,7 @@ proc measure_program(toolchains, name, way, size, answer) {
             alloc result := timed(started[i], out, env)
             alloc said := str.trim(read_file(out))
             if result[1] != 0 or said != answer {
-                fail(f"{name} ({way}, {t.tag}): exit {result[1]}, printed '{said}', wanted '{answer}'")
+                fail(t, f"{name} ({way}): exit {result[1]}, printed '{said}', wanted '{answer}'")
                 return none
             }
             append(times[i], result[0])
@@ -163,20 +182,24 @@ proc compile_jobs() {
     ]
 }
 
-proc measure_compile(toolchains, job) {
+proc measure_compile(toolchains, job, runs) {
     alloc target := path.join(work, "compiled")
     alloc argv := [(a == "OUT" ? target : a) for a in job[1]]
     alloc out := path.join(work, "out.txt")
     alloc times := [[] for t in toolchains]
     alloc sizes := [none for t in toolchains]
-    for run in 0..opt_runs {
+    alloc begun := time_ms()
+    for run in 0..runs {
+        if run > 0 and time_ms() - begun > ENOUGH {
+            break
+        }
         for i, t in toolchains {
             if file_exists(target) {
                 file_remove(target)
             }
             alloc result := timed([t.omg, *argv], out, "")
             if result[1] != 0 {
-                fail(f"{job[0]} ({t.tag}): exit {result[1]}: {read_file(out)}")
+                fail(t, f"{job[0]}: exit {result[1]}: {read_file(out)}")
                 return none
             }
             append(times[i], result[0])
@@ -214,8 +237,7 @@ proc extra(row) {
 
 proc report(rows) {
     alloc first := rows[0]
-    alloc label := first.name + (first.way == "" ? "" : " " + first.way)
-    alloc line := str.pad_right(label, 16, " ")
+    alloc line := str.pad_right(label_of(first), 16, " ")
     for row in rows {
         line += str.pad_left(f"{row.min_ms}", 9, " ")
         line += str.pad_left(f"{row.median_ms}", 9, " ")
@@ -245,6 +267,68 @@ proc heading(group, toolchains) {
     return none
 }
 
+proc label_of(row) {
+    return row.name + (row.way == "" ? "" : " " + row.way)
+}
+
+proc smaller(a, b) {
+    return a < b ? a : b
+}
+
+# Is `a` more than `percent` above `b`?
+proc is_above(a, b, percent) {
+    return a * 100 > b * (100 + percent)
+}
+
+# "slower" or "faster" if the times of the two toolchains lie further
+# apart than `percent`, otherwise "".
+proc time_moved(rows, percent) {
+    if is_above(rows[0].min_ms, rows[1].min_ms, percent) {
+        return "slower"
+    }
+    if is_above(rows[1].min_ms, rows[0].min_ms, percent) {
+        return "faster"
+    }
+    return ""
+}
+
+proc moved_line(word, row, now, before, unit) {
+    alloc sign := now >= before ? "+" : "-"
+    alloc change := round(abs(now - before) * 100 / before)
+    return str.pad_right(word, 12, " ") + str.pad_right(label_of(row), 16, " ") + f"{now} {unit}, was {before} ({sign}{change}%)"
+}
+
+# What moved between the two toolchains by more than `percent`: lines for
+# the report. `again` measures the same thing once more. Now and then a
+# time is off by more than a tenth on a machine that others use too, so a
+# time counts only if it moved the same way both times. Past half as much
+# again there is no doubt, and sizes repeat.
+proc what_moved(rows, percent, again) {
+    alloc lines := []
+    alloc word := time_moved(rows, percent)
+    if word != "" {
+        alloc second := time_moved(rows, 50) == "" ? again() : rows
+        if second != none and time_moved(second, percent) == word {
+            alloc now := smaller(rows[0].min_ms, second[0].min_ms)
+            alloc before := smaller(rows[1].min_ms, second[1].min_ms)
+            append(lines, moved_line(word, rows[0], now, before, "ms"))
+        }
+    }
+    for kind in [["peak_kib", "KiB", "more memory", "less memory"], ["bytes", "B", "larger", "smaller"]] {
+        alloc key := kind[0]
+        if has_key(rows[0], key) and rows[0][key] != none and rows[1][key] != none {
+            alloc now := rows[0][key]
+            alloc before := rows[1][key]
+            if is_above(now, before, percent) {
+                append(lines, moved_line(kind[2], rows[0], now, before, kind[1]))
+            } elif is_above(before, now, percent) {
+                append(lines, moved_line(kind[3], rows[0], now, before, kind[1]))
+            }
+        }
+    }
+    return lines
+}
+
 proc wanted(names, group, name) {
     alloc groups := [n for n in names if n == "runtime" or n == "compile"]
     alloc chosen := [n for n in names if n != "runtime" and n != "compile"]
@@ -258,6 +342,7 @@ proc main() {
     alloc p := cli.make_parser("run.omg", "Measure the OMG toolchain and the programs it builds")
     p.option("omg", "", "str", executable_path(), "the toolchain to measure")
     p.option("against", "", "str", "", "a second toolchain to compare it with")
+    p.option("moved", "", "int", 0, "with --against: list what differs by more than this many percent")
     p.option("runs", "n", "int", 5, "how often to time each benchmark")
     p.option("ways", "", "str", "x64,c,js,vm", "how to run the programs")
     p.option("save", "", "str", "", "also write every number to this JSON file")
@@ -271,6 +356,10 @@ proc main() {
     }
     alloc o := parsed["values"]
     opt_runs := o.runs
+    alloc watch := o.moved
+    if watch > 0 and o.against == "" {
+        exit_with_error("--moved needs --against")
+    }
     windows := str.ends_with(str.to_lower(o.omg), ".exe")
     alloc toolchains := [{tag: "new", omg: o.omg}]
     if o.against != "" {
@@ -291,6 +380,7 @@ proc main() {
     }
 
     alloc all := []
+    alloc moved := []
     alloc names := parsed["args"]
     alloc shown := false
     for job in compile_jobs() {
@@ -299,10 +389,14 @@ proc main() {
                 heading("compile", toolchains)
                 shown := true
             }
-            alloc rows := measure_compile(toolchains, job)
+            alloc measure := proc(runs) { return measure_compile(toolchains, job, runs) }
+            alloc rows := measure(opt_runs)
             if rows != none {
                 report(rows)
                 all := all + rows
+                if watch > 0 {
+                    moved := moved + what_moved(rows, watch, proc() { return measure(opt_runs * 2) })
+                }
             }
         }
     }
@@ -318,10 +412,14 @@ proc main() {
             # of its own: compare a time only with others taken the same way.
             for way in ways {
                 alloc job := way == "vm" ? b.vm : (way == "js" ? b.js : b.built)
-                alloc rows := measure_program(toolchains, b.name, way, job.size, job.answer)
+                alloc measure := proc(runs) { return measure_program(toolchains, b.name, way, job, runs) }
+                alloc rows := measure(opt_runs)
                 if rows != none {
                     report(rows)
                     all := all + rows
+                    if watch > 0 {
+                        moved := moved + what_moved(rows, watch, proc() { return measure(opt_runs * 2) })
+                    }
                 }
             }
         }
@@ -330,6 +428,17 @@ proc main() {
         file_remove(path.join(work, name))
     }
     subprocess(["rmdir", work])
+    if watch > 0 {
+        emit ""
+        if length(moved) == 0 {
+            emit f"Nothing moved by more than {watch}%."
+        } else {
+            emit f"Moved by more than {watch}%:"
+            for line in moved {
+                emit line
+            }
+        }
+    }
     if o.save != "" {
         write_text(o.save, json.pretty({runs: opt_runs, results: all}, 1) + "\n")
     }
