@@ -137,7 +137,7 @@ else
     ds_check follow "frames, keyboard and pointer follow them too"
     ds_check volume "the volume, for everything and for one program"
     ds_check keyboards "the bar says which alphabet is on, and numbers are keys"
-    ds_check typing "Korean is written in the launcher, a syllable at a time"
+    ds_check typing "Korean, Chinese and Japanese are written in the launcher"
     ds_check keys "all of it without a mouse, and keys one after the other"
     ds_check crash "the shell comes back after a crash and knows the windows"
     ds_check leave "logging out asks about a window that does not close"
