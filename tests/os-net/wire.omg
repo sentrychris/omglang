@@ -1,0 +1,286 @@
+;;;omg
+# The other end of OMG-OS's network cable, for tests.
+#
+# QEMU can connect a machine's network card to a TCP socket and send every
+# Ethernet frame through it, each with its length in front (-netdev socket).
+# `listen` is that socket. What the machine then finds on its network is
+# whatever a test program chooses to answer: nothing here goes through the
+# host's own network, and frames can be lost, damaged or forged at will.
+#
+# Addresses are Ints (0xC0A80701), Ethernet addresses are byte lists, and
+# payloads are byte lists.
+
+alloc PEER_MAC := to_bytes([0x02, 0x00, 0x00, 0xAA, 0xBB, 0x01])
+alloc ALL_MAC := to_bytes([255, 255, 255, 255, 255, 255])
+
+alloc T_IP := 0x0800
+alloc T_ARP := 0x0806
+alloc P_ICMP := 1
+alloc P_TCP := 6
+alloc P_UDP := 17
+
+# === Bytes ==================================================================
+
+proc be16(v) { return to_bytes([(v >> 8) & 255, v & 255]) }
+proc be32(v) { return to_bytes([(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255]) }
+proc r16(b, i) { return (b[i] << 8) | b[i + 1] }
+proc r32(b, i) { return (r16(b, i) << 16) | r16(b, i + 2) }
+
+# The Internet checksum of a byte list.
+proc sum16(b) {
+    alloc s := 0
+    alloc i := 0
+    alloc n := length(b)
+    loop i + 1 < n {
+        s += (b[i] << 8) | b[i + 1]
+        i += 2
+    }
+    if i < n {
+        s += b[i] << 8
+    }
+    loop s > 0xFFFF {
+        s := (s & 0xFFFF) + (s >> 16)
+    }
+    return s ^ 0xFFFF
+}
+
+# `n` bytes that depend on `seed`.
+proc pattern(n, seed) {
+    alloc b := bytes_repeat(0, n)
+    for i in 0..n {
+        b[i] := (seed * 31 + i * 7) & 255
+    }
+    return b
+}
+
+proc put16(b, at, v) {
+    b[at] := (v >> 8) & 255
+    b[at + 1] := v & 255
+    return b
+}
+
+# === Building Frames ========================================================
+
+proc eth(dst, src, type, payload) {
+    return dst + src + be16(type) + payload
+}
+
+proc arp(op, smac, sip, tmac, tip) {
+    return be16(1) + be16(T_IP) + to_bytes([6, 4]) + be16(op) + smac + be32(sip) + tmac + be32(tip)
+}
+
+proc ip(src, dst, proto, data) {
+    alloc h := to_bytes([0x45, 0]) + be16(20 + length(data)) + be16(0x1234) + be16(0) + to_bytes([64, proto, 0, 0]) + be32(src) + be32(dst)
+    return put16(h, 10, sum16(h)) + data
+}
+
+# The same with options, which must be a multiple of 4 bytes.
+proc ip_options(src, dst, proto, options, data) {
+    alloc hlen := 20 + length(options)
+    alloc h := to_bytes([0x40 | (hlen // 4), 0]) + be16(hlen + length(data)) + be16(0x1234) + be16(0) + to_bytes([64, proto, 0, 0]) + be32(src) + be32(dst) + options
+    return put16(h, 10, sum16(h)) + data
+}
+
+proc icmp(type, code, id, seq, data) {
+    alloc m := to_bytes([type, code, 0, 0]) + be16(id) + be16(seq) + data
+    return put16(m, 2, sum16(m))
+}
+
+proc pseudo(src, dst, proto, len) {
+    return be32(src) + be32(dst) + be16(proto) + be16(len)
+}
+
+proc udp(src, dst, sport, dport, data) {
+    alloc u := be16(sport) + be16(dport) + be16(8 + length(data)) + be16(0) + data
+    alloc s := sum16(pseudo(src, dst, P_UDP, length(u)) + u)
+    if s == 0 {
+        s := 0xFFFF
+    }
+    return put16(u, 6, s)
+}
+
+# === Reading Frames =========================================================
+
+# What a frame says, as a dict. `bad` names the first thing wrong with it.
+proc parse(f) {
+    alloc r := {dst: f[0:6], src: f[6:12], type: r16(f, 12), bad: "", kind: "other"}
+    if r.type == T_ARP {
+        r.kind := "arp"
+        r.op := r16(f, 20)
+        r.smac := f[22:28]
+        r.sip := r32(f, 28)
+        r.tmac := f[32:38]
+        r.tip := r32(f, 38)
+        return r
+    }
+    if r.type != T_IP {
+        return r
+    }
+    alloc h := f[14:]
+    alloc total := r16(h, 2)
+    if h[0] != 0x45 or total > length(h) {
+        r.bad := "ip header"
+        return r
+    }
+    if sum16(h[0:20]) != 0 {
+        r.bad := "ip checksum"
+    }
+    r.ttl := h[8]
+    r.sip := r32(h, 12)
+    r.dip := r32(h, 16)
+    alloc d := h[20:total]
+    r.data := d
+    if h[9] == P_ICMP {
+        r.kind := "icmp"
+        r.op := d[0]
+        r.code := d[1]
+        r.id := r16(d, 4)
+        r.seq := r16(d, 6)
+        r.data := d[8:]
+        if sum16(d) != 0 { r.bad := "icmp checksum" }
+    } elif h[9] == P_UDP {
+        r.kind := "udp"
+        r.sport := r16(d, 0)
+        r.dport := r16(d, 2)
+        r.data := d[8:]
+        if r16(d, 4) != length(d) { r.bad := "udp length" }
+        if sum16(pseudo(r.sip, r.dip, P_UDP, length(d)) + d) != 0 { r.bad := "udp checksum" }
+    } elif h[9] == P_TCP {
+        r.kind := "tcp"
+        r.sport := r16(d, 0)
+        r.dport := r16(d, 2)
+        r.seq := r32(d, 4)
+        r.ack := r32(d, 8)
+        r.flags := d[13]
+        r.window := r16(d, 14)
+        alloc off := (d[12] >> 4) * 4
+        r.options := d[20:off]
+        r.data := d[off:]
+        if sum16(pseudo(r.sip, r.dip, P_TCP, length(d)) + d) != 0 { r.bad := "tcp checksum" }
+    }
+    return r
+}
+
+# === The Cable ==============================================================
+
+# Listen on a free port, say which on stdout, and wait for QEMU.
+proc listen(wait_ms) {
+    alloc l := false
+    alloc port := 0
+    alloc tries := 0
+    loop l == false {
+        port := 20000 + (time_ms() * 7 + tries * 1237) % 30000
+        try {
+            l := tcp_listen("127.0.0.1", port)
+        } except e {
+            tries += 1
+            if tries > 50 {
+                raise(e)
+            }
+        }
+    }
+    emit f"port {port}"
+    if length(tcp_poll([l], [], wait_ms)[0]) == 0 {
+        raise("QEMU did not connect")
+    }
+    alloc h := tcp_accept(l)
+    tcp_close(l)
+    return make_wire(h)
+}
+
+proc make_wire(h) {
+    alloc me := {mac: PEER_MAC, os_mac: ALL_MAC, answers_for: [], log: [], frames: 0}
+    alloc st := {buf: to_bytes([]), closed: false}
+    tcp_nonblocking(h, true)
+
+    # Send one frame. It is padded, as a real card would do.
+    proc send(f) {
+        if length(f) < 60 {
+            f := f + bytes_repeat(0, 60 - length(f))
+        }
+        alloc out := be32(length(f)) + f
+        alloc at := 0
+        loop at < length(out) {
+            alloc n := tcp_write(h, out, at)
+            if n == false or n == 0 {
+                tcp_poll([], [h], 1000)
+            } else {
+                at += n
+            }
+        }
+        return none
+    }
+
+    proc next_frame() {
+        if length(st.buf) < 4 {
+            return none
+        }
+        alloc n := r32(st.buf, 0)
+        if length(st.buf) < 4 + n {
+            return none
+        }
+        alloc f := st.buf[4:4 + n]
+        st.buf := st.buf[4 + n:]
+        return f
+    }
+
+    # The next frame, parsed, or none after `ms`. Questions for an address in
+    # me.answers_for are answered on the way and not returned.
+    proc recv(ms) {
+        alloc until := time_ms() + ms
+        loop true {
+            alloc f := next_frame()
+            if f != none {
+                me.frames += 1
+                alloc r := parse(f)
+                if r.kind == "arp" {
+                    if r.op == 1 and r.tip in me.answers_for {
+                        send(eth(r.src, me.mac, T_ARP, arp(2, me.mac, r.tip, r.smac, r.sip)))
+                        continue
+                    }
+                }
+                return r
+            }
+            alloc left := until - time_ms()
+            if left <= 0 or st.closed {
+                return none
+            }
+            if length(tcp_poll([h], [], left)[0]) > 0 {
+                alloc got := tcp_read(h, 65536)
+                if got != false {
+                    if length(got) == 0 {
+                        st.closed := true
+                    }
+                    st.buf := st.buf + got
+                }
+            }
+        }
+        return none
+    }
+
+    # The next frame that `want(frame)` accepts; others are dropped.
+    proc expect(want, ms) {
+        alloc until := time_ms() + ms
+        loop true {
+            alloc left := until - time_ms()
+            if left <= 0 {
+                return none
+            }
+            alloc r := recv(left)
+            if r != none {
+                if want(r) {
+                    return r
+                }
+            } elif st.closed {
+                return none
+            }
+        }
+        return none
+    }
+
+    proc send_ip(packet) {
+        return send(eth(me.os_mac, me.mac, T_IP, packet))
+    }
+
+    return freeze({me: me, send: send, recv: recv, expect: expect, send_ip: send_ip, closed: proc() { return st.closed }})
+}

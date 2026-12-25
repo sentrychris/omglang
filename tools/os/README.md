@@ -111,6 +111,8 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
 | [`tools/os/kernel/e1000.omg`](kernel/e1000.omg) | Intel gigabit Ethernet driver: 82540EM, 82545EM, 82544GC and 82574L, interrupt driven, 128 receive and 64 send buffers |
 | [`tools/os/kernel/net.omg`](kernel/net.omg) | The network interface: the `sys/netd` task that takes frames from the card, counters, the lock of the network code |
+| [`tools/os/kernel/ip.omg`](kernel/ip.omg) | ARP with a cache, IPv4, ICMP (answers pings, reports closed ports), UDP sockets, and packets to the machine itself. No fragments, no multicast, no IPv6 yet |
+| [`tools/os/kernel/dhcp.omg`](kernel/dhcp.omg) | DHCP client: the `sys/dhcp` task asks for an address when the link comes up, renews the lease, and gives the address up when it ends |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
 | [`tools/os/kernel/vt.omg`](kernel/vt.omg) | The screen of OMG Terminal: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
@@ -123,6 +125,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/dev.omg`](kernel/dev.omg) | The files in `/dev` |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
 | [`tools/os/programs/`](programs/) | OMG programs that `build_os.omg` compiles onto the disk |
+| [`tools/os/kernel/net_cmds.omg`](kernel/net_cmds.omg) | The terminal's network commands, each run as a task so that the desktop goes on while it waits |
 | [`tools/os/kernel/main.omg`](kernel/main.omg) | `kernel_main` initialization sequence, `isr_dispatch` (spurious-IRQ-safe PIC dispatch for IRQ 0/1/5/12), background preemptive daemons (`sys/clockd`, `sys/sysmond`), startup polyphonic chime, and automated COM1 boot self-test |
 | [`tools/os/run-vbox.ps1`](run-vbox.ps1) | VirtualBox launcher for Windows with Sound Blaster 16 audio (`--audio-controller sb16`), interactive GUI mode, and automated `-Headless` boot/screenshot/serial capture with safe VM teardown |
 | [`tools/os/run-qemu.sh`](run-qemu.sh) | QEMU x86-64 launcher (`128 MiB` RAM, raw disk image, serial stdio, standard VBE VGA, `-device sb16`) |
@@ -295,7 +298,9 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `lscpu` | Display real CPUID vendor, brand string, calibrated MHz, and CPU feature flags |
 | `lspci` | List all PCI devices (`B:D.F`, `VID:DID`, vendor, class, IRQ) |
 | `lsdisk` | List the disks: how each is connected, its model and size, and which one has the files |
-| `net` | Show the network card, its address, the link, and how much it has sent and received |
+| `net` | Show the network card, the link, the address DHCP gave, and how much was sent and received |
+| `arp` | List the neighbours whose Ethernet address is known |
+| `ping <address> [count]` | Send echo requests, one a second (default 4), and show how long each answer took |
 | `e820` | Dump the BIOS INT 15h E820 physical memory map |
 | `cpu` / `info` | Display combined CPU, uptime, RDTSC, VBE framebuffer, and mouse wheel status |
 | `uptime` | Show formatted uptime (`h m s`), PIT ticks, and preemptive context switches |
@@ -486,6 +491,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | ------ | ------ |
 | `console=serial` | Every line OMG Terminal prints also goes to COM1, as `[TERM] ...` |
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, and starts seven tasks that break the rules to see that each is stopped |
+| `net=echo` | Send every datagram that arrives on UDP port 7 back, for tests |
 | `fault=panic` | Once the desktop is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.
