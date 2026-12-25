@@ -18,6 +18,7 @@ mistake, never ignored.
 | ------- | ------- | ----- |
 | `awk` | `-F SIGN -v NAME=VALUE -f FILE -e PROGRAM`, `--sandbox` | The language of POSIX and most of what GNU's adds. See [awk](#awk) |
 | `basename`, `dirname` | `-a -s ENDING -z` | |
+| `bunzip2`, `bzcat` | `-c -f -k -q -t -v` | Only unpack. See [archives](#archives) |
 | `cat` | `-n -b -s -E -T -v -A` | |
 | `chgrp`, `chown` | `-R -h -H -L -P -v -c -f --from=OWNER --reference=FILE` | `USER`, `USER:GROUP`, `USER:`, `:GROUP`, names or numbers |
 | `chmod` | `-R -v -c -f --reference=FILE` | `644`, `u+x,go-w`, `a=rX`, `g=u` |
@@ -34,7 +35,7 @@ mistake, never ignored.
 | `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | |
 | `find` | `-H -L -P`; `-name -path -regex -lname` and the same with `i`; `-type -xtype -size -empty -perm -links -inum -samefile -user -group -uid -gid -nouser -nogroup -readable -writable -executable -mtime -mmin -newer` and the same with `a` and `c`; `-newerXY -daystart -fstype -maxdepth -mindepth -depth -xdev -prune -quit`; `-print -print0 -printf -ls -exec -execdir -ok -delete` and the ones that write to a file; `! -a -o , ( )` | Lists each folder in the order of the alphabet |
 | `free` | `-b -k -m -g -h` | |
-| `gzip`, `gunzip`, `zcat` | `-c -d -f -k -l -n -N -q -r -S ENDING -t -v -1`...`-9` | Only gzip: `.bz2`, `.xz` and `.zst` are refused, and so is the `.Z` of `compress` |
+| `gzip`, `gunzip`, `zcat` | `-c -d -f -k -l -n -N -q -r -S ENDING -t -v -1`...`-9` | Only gzip; the others have commands of their own |
 | `grep` | `-E -F -i -n -v -w -x -c -l -L -o -q -s -r -h -H -b -a -m -A -B -C -e -f`, `--include`, `--exclude`, `--exclude-dir` | See [expressions](#expressions) |
 | `head` | `-n LINES -c BYTES -q -v -z`, `-5` | `-n -5`: all but the last five |
 | `hex` | | A small one, made to be read: bytes and letters side by side |
@@ -58,13 +59,15 @@ mistake, never ignored.
 | `sort` | `-b -d -f -g -h -i -M -n -r -R -V -c -C -m -s -u -z -k FROM[,TO] -t SIGN -o FILE`, `--files0-from` | By bytes, as GNU's does with `LC_ALL=C` |
 | `stat` | `-L -f -t -c FORMAT`, `--printf=FORMAT` | When a file was made is not known |
 | `tail` | `-n LINES -c BYTES -f -F -q -v -z -s SECONDS`, `--pid`, `--retry`, `-5`, `+5` | `-f` looks every second, or as `-s` says |
-| `tar` | `-c -x -t -f FILE -z -v -C DIR -k -m -p -O -h -T FILE -X FILE`, `--exclude`, `--strip-components`, `--owner`, `--group`, `--numeric-owner`, `--mtime`, `--sort=name` and more, see `--help` | See [archives](#archives) |
+| `tar` | `-c -x -t -f FILE -z -j -J -a -v -C DIR -k -m -p -O -h -T FILE -X FILE`, `--exclude`, `--strip-components`, `--owner`, `--group`, `--numeric-owner`, `--mtime`, `--sort=name` and more, see `--help` | See [archives](#archives) |
 | `tee` | `-a -i` | |
 | `touch` | `-c -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
 | `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
 | `uname` | `-a -m -n -r -s -v` | |
 | `uniq` | `-c -d -D -u -i -z -f FIELDS -s SIGNS -w SIGNS`, `--group`, `--all-repeated` | |
+| `unxz`, `xzcat` | `-c -f -k -q -t -v` | Only unpack |
 | `unzip` | `-l -t -p -o -j -n -q -C -D -L -d DIR -x PATTERN` | See [archives](#archives) |
+| `unzstd`, `zstdcat` | `-c -f -k -q -t -v -o FILE`, `--rm` | Only unpack. As with `zstd` the packed file stays, unless `--rm` is given |
 | `uptime` | `-p -s` | |
 | `wc` | `-c -m -l -w -L`, `--total`, `--files0-from` | |
 | `which` | `-a` | |
@@ -124,7 +127,8 @@ programs' dialects.
 ## Archives
 
 `tar` reads the formats of POSIX (ustar and pax), GNU and Unix V7, and
-writes POSIX. `-z` is only needed for writing: gzip is recognised. `zip`
+writes POSIX. What an archive is packed with is recognised: gzip, bzip2,
+xz or Zstandard. Packing is only possible with gzip (`-z`), so far. `zip`
 and `unzip` know files of any size, rights, links and exact times.
 Whatever an archive says, nothing is put outside the directory that it is
 unpacked in: names with `..` are refused, and nothing is written through a
@@ -133,8 +137,15 @@ owners back, everybody else gets them as their own.
 
 What they do not do: a second name of a file (a hard link) is unpacked as a
 copy, and packed as a file of its own. Pipes, devices and files with holes
-in GNU's or pax's way are left out, and they say so. No passwords, no
-archives in several parts, and of all the ways of packing only gzip's.
+in GNU's or pax's way are left out, and they say so. A link has the time
+when it was unpacked. No passwords, no archives in several parts, and
+nothing packed with `compress`, `lzip`, 7-Zip or RAR.
+
+The sources of Linux 6.12, a `.tar.xz` of 148 MB, come out as GNU's `tar`
+unpacks them, all 86,618 files (2026-12-25). That took 24 seconds where
+GNU's took 11, and `xzcat` 30 MB of memory. Unpacking bzip2 takes three
+times as long as with its own program, and Zstandard eight times, which is
+still 150 MB in a second.
 
 ## Different from GNU's
 

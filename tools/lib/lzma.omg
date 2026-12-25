@@ -1,0 +1,467 @@
+;;;omg
+
+# tools/lib/lzma.omg
+#
+# The compression inside of .xz files. LZMA2 is a list of chunks, each with
+# at most 64 KB in and 2 MB out:
+#
+#     alloc d := lzma.Unpacker(dictionary size, take)
+#     loop d.chunk(source) { }        # until it says that this was the last
+#
+# take(bytes, from, to) gets what comes out; `bytes` is written to again
+# afterwards. Raises when it is broken.
+#
+# LZMA is "copy n bytes from d back" and single bytes as in deflate, but
+# without a code for each: every single bit is guessed from what came
+# before it, and costs less than a bit when the guess is good. `range` and
+# `code` are the state of that; the guesses are numbers from 0 to 2048 in
+# one list, for how likely a 0 is. Where each kind begins in it is below;
+# _run() has these as numbers, because that is faster.
+
+import "source.omg" as source
+import "window.omg" as window
+
+alloc MATCH := 0                       # 12 states x 16 places: is it a copy?
+alloc REP := 192                       # by state: from where one before it came?
+alloc REP0 := 204                      # ... not from the last such place?
+alloc REP1 := 216
+alloc REP2 := 228
+alloc LONG := 240                      # 12 x 16: and more than one byte?
+alloc SLOT := 432                      # 4 x 64: how many bits the distance has
+alloc NEAR := 688                      # the lower bits of small distances
+alloc ALIGN := 816                     # the last four of large ones
+alloc LENGTH := 832                    # of a copy: 2, 16 x 8, 16 x 8, 256
+alloc AGAIN := 1346                    # the same for those from a place before
+alloc LITERAL := 1860                  # up to 16 x 768
+
+class Unpacker {
+    proc init(size, take) {
+        self.w := window.Window(size, take)
+        self.probs := []
+        self.state := 0
+        self.back := [0, 0, 0, 0]
+        self.lc := -1                  # not known yet
+        self.lp := 0
+        self.pb := 0
+        self.fresh := true             # nothing to copy from yet
+    }
+
+    # The next chunk. False when there is none.
+    proc chunk(s) {
+        alloc kind := s.byte()
+        if kind == 0 {
+            self.w.flush()
+            return false
+        }
+        if kind == 1 or kind >= 0xE0 {
+            self.w.forget()
+            self.fresh := false
+        } elif self.fresh { raise(source.BROKEN) }
+        alloc p := s.want(kind < 0x80 ? 2 : 4)
+        alloc n := (s.b[p] << 8 | s.b[p + 1]) + 1
+        s.p := p + 2
+        if kind < 0x80 {
+            if kind > 2 { raise(source.BROKEN) }
+            # bytes as they are
+            self.w.room(n)
+            p := s.want(n)
+            bytes_copy(s.b, p, self.w.out, self.w.at, n)
+            self.w.at += n
+            s.p := p + n
+            return true
+        }
+        n += (kind & 31) << 16
+        alloc size := (s.b[p + 2] << 8 | s.b[p + 3]) + 1
+        s.p := p + 4
+        if kind >= 0xC0 { self.settings(s.byte()) } elif self.lc < 0 { raise(source.BROKEN) }
+        if kind >= 0xA0 { self.forget() }
+        if size < 5 { raise(source.BROKEN) }
+        self.w.room(n)
+        p := s.want(size)
+        alloc good := false
+        try { good := _run(self, s.b, p, p + size, n) } except e { }
+        if not good { raise(source.BROKEN) }
+        s.p := p + size
+        return true
+    }
+
+    # How many bits of the byte before and of the place the guesses go by.
+    proc settings(b) {
+        if b > 224 { raise(source.BROKEN) }
+        self.lc := b % 9
+        self.lp := b // 9 % 5
+        self.pb := b // 45
+        if self.lc + self.lp > 4 { raise(source.BROKEN) }
+        return none
+    }
+
+    proc forget() {
+        self.probs := list_repeat(1024, LITERAL + (0x300 << (self.lc + self.lp)))
+        self.state := 0
+        self.back := [0, 0, 0, 0]
+        return none
+    }
+}
+
+# n bytes out of src[p:end]. True when it comes out even. An index that is
+# not there is raised by whoever reads it, and means that it is broken.
+proc _run(d, src, p, end, n) {
+    alloc out := d.w.out
+    alloc op := d.w.at
+    alloc limit := op + n
+    alloc first := d.w.first
+    alloc lowest := first > 0 ? first : 0
+    alloc probs := d.probs
+    alloc state := d.state
+    alloc [r0, r1, r2, r3] := d.back
+    alloc lc := d.lc
+    alloc high := 8 - lc
+    alloc lmask := (1 << d.lp) - 1
+    alloc pmask := (1 << d.pb) - 1
+    if src[p] != 0 { return false }
+    alloc code := (src[p + 1] << 24) | (src[p + 2] << 16) | (src[p + 3] << 8) | src[p + 4]
+    alloc range := 0xFFFFFFFF
+    alloc last := op > lowest ? out[op - 1] : 0
+    p += 5
+    loop op < limit {
+        alloc place := (op - first) & pmask
+        alloc i := (state << 4) + place
+        alloc v := probs[i]
+        if range < 0x1000000 {
+            range <<= 8
+            code := (code << 8) | src[p]
+            p += 1
+        }
+        alloc bound := (range >> 11) * v
+        if code < bound {
+            # one byte
+            range := bound
+            probs[i] := v + ((2048 - v) >> 5)
+            alloc base := 1860 + 0x300 * ((((op - first) & lmask) << lc) + (last >> high))
+            alloc sym := 1
+            if state >= 7 {
+                # After a copy it is probably not the byte that would have
+                # come next there. As long as the bits agree, that one is
+                # part of the guess.
+                alloc like := out[op - r0 - 1]
+                alloc agree := 0x100
+                loop sym < 0x100 {
+                    like <<= 1
+                    alloc bit := like & agree
+                    i := base + agree + bit + sym
+                    v := probs[i]
+                    if range < 0x1000000 {
+                        range <<= 8
+                        code := (code << 8) | src[p]
+                        p += 1
+                    }
+                    bound := (range >> 11) * v
+                    if code < bound {
+                        range := bound
+                        probs[i] := v + ((2048 - v) >> 5)
+                        sym <<= 1
+                        agree := agree & ~bit
+                    } else {
+                        range -= bound
+                        code -= bound
+                        probs[i] := v - (v >> 5)
+                        sym := (sym << 1) | 1
+                        agree := bit
+                    }
+                }
+            } else {
+                loop sym < 0x100 {
+                    i := base + sym
+                    v := probs[i]
+                    if range < 0x1000000 {
+                        range <<= 8
+                        code := (code << 8) | src[p]
+                        p += 1
+                    }
+                    bound := (range >> 11) * v
+                    if code < bound {
+                        range := bound
+                        probs[i] := v + ((2048 - v) >> 5)
+                        sym <<= 1
+                    } else {
+                        range -= bound
+                        code -= bound
+                        probs[i] := v - (v >> 5)
+                        sym := (sym << 1) | 1
+                    }
+                }
+            }
+            last := sym & 255
+            out[op] := last
+            op += 1
+            state := state < 4 ? 0 : (state < 10 ? state - 3 : state - 6)
+            continue
+        }
+        range -= bound
+        code -= bound
+        probs[i] := v - (v >> 5)
+        i := 192 + state
+        v := probs[i]
+        if range < 0x1000000 {
+            range <<= 8
+            code := (code << 8) | src[p]
+            p += 1
+        }
+        bound := (range >> 11) * v
+        alloc lens := 832
+        alloc fresh := code < bound
+        if fresh {
+            # a copy from a new place
+            range := bound
+            probs[i] := v + ((2048 - v) >> 5)
+            r3 := r2
+            r2 := r1
+            r1 := r0
+            state := state < 7 ? 7 : 10
+        } else {
+            range -= bound
+            code -= bound
+            probs[i] := v - (v >> 5)
+            lens := 1346
+            i := 204 + state
+            v := probs[i]
+            if range < 0x1000000 {
+                range <<= 8
+                code := (code << 8) | src[p]
+                p += 1
+            }
+            bound := (range >> 11) * v
+            if code < bound {
+                range := bound
+                probs[i] := v + ((2048 - v) >> 5)
+                i := 240 + (state << 4) + place
+                v := probs[i]
+                if range < 0x1000000 {
+                    range <<= 8
+                    code := (code << 8) | src[p]
+                    p += 1
+                }
+                bound := (range >> 11) * v
+                if code < bound {
+                    # one byte, from the last place
+                    range := bound
+                    probs[i] := v + ((2048 - v) >> 5)
+                    if r0 >= op - lowest { return false }
+                    last := out[op - r0 - 1]
+                    out[op] := last
+                    op += 1
+                    state := state < 7 ? 9 : 11
+                    continue
+                }
+                range -= bound
+                code -= bound
+                probs[i] := v - (v >> 5)
+            } else {
+                range -= bound
+                code -= bound
+                probs[i] := v - (v >> 5)
+                i := 216 + state
+                v := probs[i]
+                if range < 0x1000000 {
+                    range <<= 8
+                    code := (code << 8) | src[p]
+                    p += 1
+                }
+                bound := (range >> 11) * v
+                alloc far := r1
+                if code < bound {
+                    range := bound
+                    probs[i] := v + ((2048 - v) >> 5)
+                } else {
+                    range -= bound
+                    code -= bound
+                    probs[i] := v - (v >> 5)
+                    i := 228 + state
+                    v := probs[i]
+                    if range < 0x1000000 {
+                        range <<= 8
+                        code := (code << 8) | src[p]
+                        p += 1
+                    }
+                    bound := (range >> 11) * v
+                    if code < bound {
+                        range := bound
+                        probs[i] := v + ((2048 - v) >> 5)
+                        far := r2
+                    } else {
+                        range -= bound
+                        code -= bound
+                        probs[i] := v - (v >> 5)
+                        far := r3
+                        r3 := r2
+                    }
+                    r2 := r1
+                }
+                r1 := r0
+                r0 := far
+            }
+            state := state < 7 ? 8 : 11
+        }
+        # how many bytes
+        alloc tree := lens + 2 + (place << 3)
+        alloc full := 8
+        alloc len := 2
+        v := probs[lens]
+        if range < 0x1000000 {
+            range <<= 8
+            code := (code << 8) | src[p]
+            p += 1
+        }
+        bound := (range >> 11) * v
+        if code < bound {
+            range := bound
+            probs[lens] := v + ((2048 - v) >> 5)
+        } else {
+            range -= bound
+            code -= bound
+            probs[lens] := v - (v >> 5)
+            v := probs[lens + 1]
+            if range < 0x1000000 {
+                range <<= 8
+                code := (code << 8) | src[p]
+                p += 1
+            }
+            bound := (range >> 11) * v
+            if code < bound {
+                range := bound
+                probs[lens + 1] := v + ((2048 - v) >> 5)
+                tree += 128
+                len := 10
+            } else {
+                range -= bound
+                code -= bound
+                probs[lens + 1] := v - (v >> 5)
+                tree := lens + 258
+                len := 18
+                full := 256
+            }
+        }
+        alloc m := 1
+        loop m < full {
+            i := tree + m
+            v := probs[i]
+            if range < 0x1000000 {
+                range <<= 8
+                code := (code << 8) | src[p]
+                p += 1
+            }
+            bound := (range >> 11) * v
+            if code < bound {
+                range := bound
+                probs[i] := v + ((2048 - v) >> 5)
+                m <<= 1
+            } else {
+                range -= bound
+                code -= bound
+                probs[i] := v - (v >> 5)
+                m := (m << 1) | 1
+            }
+        }
+        len += m - full
+        if fresh {
+            # and from how far back
+            tree := 432 + ((len < 6 ? len - 2 : 3) << 6)
+            m := 1
+            loop m < 64 {
+                i := tree + m
+                v := probs[i]
+                if range < 0x1000000 {
+                    range <<= 8
+                    code := (code << 8) | src[p]
+                    p += 1
+                }
+                bound := (range >> 11) * v
+                if code < bound {
+                    range := bound
+                    probs[i] := v + ((2048 - v) >> 5)
+                    m <<= 1
+                } else {
+                    range -= bound
+                    code -= bound
+                    probs[i] := v - (v >> 5)
+                    m := (m << 1) | 1
+                }
+            }
+            r0 := m - 64
+            if r0 >= 4 {
+                alloc bits := (r0 >> 1) - 1
+                alloc slot := r0
+                r0 := (2 | (r0 & 1)) << bits
+                alloc from := 816
+                if slot < 14 { from := 687 + r0 - slot } else {
+                    # those in the middle are as likely 0 as 1
+                    alloc plain := 0
+                    alloc k := bits - 4
+                    loop k > 0 {
+                        if range < 0x1000000 {
+                            range <<= 8
+                            code := (code << 8) | src[p]
+                            p += 1
+                        }
+                        range >>= 1
+                        plain <<= 1
+                        if code >= range {
+                            code -= range
+                            plain |= 1
+                        }
+                        k -= 1
+                    }
+                    r0 += plain << 4
+                    bits := 4
+                }
+                m := 1
+                alloc one := 1
+                loop bits > 0 {
+                    i := from + m
+                    v := probs[i]
+                    if range < 0x1000000 {
+                        range <<= 8
+                        code := (code << 8) | src[p]
+                        p += 1
+                    }
+                    bound := (range >> 11) * v
+                    if code < bound {
+                        range := bound
+                        probs[i] := v + ((2048 - v) >> 5)
+                        m <<= 1
+                    } else {
+                        range -= bound
+                        code -= bound
+                        probs[i] := v - (v >> 5)
+                        m := (m << 1) | 1
+                        r0 += one
+                    }
+                    one <<= 1
+                    bits -= 1
+                }
+            }
+        }
+        if r0 >= op - lowest or op + len > limit or p > end { return false }
+        alloc back := op - r0 - 1
+        if len <= r0 {
+            bytes_copy(out, back, out, op, len)
+            op += len
+        } else {
+            alloc stop := op + len
+            loop op < stop {
+                out[op] := out[back]
+                op += 1
+                back += 1
+            }
+        }
+        last := out[op - 1]
+    }
+    if range < 0x1000000 {
+        code := (code << 8) | src[p]
+        p += 1
+    }
+    d.w.at := op
+    d.state := state
+    d.back := [r0, r1, r2, r3]
+    return code == 0 and p == end
+}

@@ -11,7 +11,8 @@
 # it, as diff prints it: programs with the rights of their file's owner do
 # not exist there, a directory has no size and nothing counts its links, a
 # device has no number, /proc is no file system of its own, and there is no
-# /dev/full.
+# /dev/full. A name has at most 63 bytes on its disk, so one file of an
+# archive is not unpacked.
 #
 #   OS_UNIX="sed awk" tests/run.sh os-unix      only these scripts
 #
@@ -51,7 +52,10 @@ osu_machine() {
     local at="$1" name add=()
     shift
     mkdir -p "$at"
-    for name in "$@"; do add+=(--add "tests/unix/$name.sh=check/scripts/$name.sh"); done
+    for name in "$@"; do
+        add+=(--add "tests/unix/$name.sh=check/scripts/$name.sh")
+        if [ "$name" = unpack ]; then add+=(--add tests/archives/packed=check/archives/packed --add tests/archives/given=check/archives/given); fi
+    done
     "$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" --list tests/os-unix/system.toml --size 128 \
         --add tests/os-unix/inside.sh=check/inside.sh --add tests/os-unix/check.toml=etc/services/check.toml \
         "${add[@]}" "$at/os" > "$at/build" 2>&1 || return 1
@@ -60,7 +64,7 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk dates diff)
+osu_one=(awk dates diff unpack)
 osu_two=(find modes sort space text xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"

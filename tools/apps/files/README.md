@@ -108,7 +108,8 @@ nothing by how it begins. A program is never run without a question.
 ## Archives
 
 *Unpack here* in the menu of a file, or a double click on it when no program
-wants its kind, unpacks zip, tar, `.tar.gz` and `.gz`. One thing comes out
+wants its kind, unpacks zip, tar, and what is packed with gzip, bzip2, xz or
+Zstandard, such as `.tar.gz`, `.tar.xz` and `.zst`. One thing comes out
 as it is called, several come out in a folder with the name of the archive,
 so that they do not lie about among other files. *Compress...* makes an
 archive of what is chosen; its ending says which kind.

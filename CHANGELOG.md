@@ -40,7 +40,8 @@ requests have the rest.
   the time zones of the world built in.
 - Archives: the commands `gzip`, `gunzip`, `zcat`, `tar`, `zip` and `unzip`
   ([`tools/unix`](tools/unix/README.md#archives)), and the file manager
-  unpacks and makes them.
+  unpacks and makes them. `.xz`, `.bz2` and `.zst`, alone or around a tar,
+  are unpacked as well, also by `unxz`, `bunzip2` and `unzstd`.
 - The key Print saves a picture of the screen, and with Alt one of the
   window in front. The window server gives the screen to nobody but the
   shell, and to that only when the key was pressed.
