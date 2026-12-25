@@ -1,0 +1,121 @@
+;;;omg
+
+# tools/folders/lib/smb/shares.omg: which folders a computer with SMB shares
+#
+#     shares.of(link, proc(fault, list) { ... })        # [{name, note}, ...]
+#
+# `link` belongs to the share IPC$, where services answer as if they were files. This one is
+# srvsvc, [MS-SRVS]: a question of DCE/RPC (NetrShareEnum, level 1) in one message, and the
+# answer in as many as it takes. What a server hides (C$, printers) is not in the list.
+
+import "../../../lib/fuse.omg" as fuse
+import "files.omg" as files
+import "link.omg" as link
+import "wire.omg" as wire
+
+alloc TALK := 0x0011C017                # write a question into the pipe and read the answer
+alloc PIECE := 65536
+alloc MOST := 4_194_304                 # bytes of a list
+alloc MORE := 0x80000005                # there is more to read
+
+# srvsvc 3.0 and the way numbers are written (NDR), as they stand in the first message
+alloc SRVSVC := [0xC8, 0x4F, 0x32, 0x4B, 0x70, 0x16, 0xD3, 0x01, 0x12, 0x78, 0x5A, 0x47, 0xBF, 0x6E, 0xE1, 0x88]
+alloc NDR := [0x04, 0x5D, 0x88, 0x8A, 0xEB, 0x1C, 0xC9, 0x11, 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60]
+
+proc of(l, then) {
+    alloc fail := proc(fault) { return then(fault == 0 ? fuse.EIO : fault, none) }
+    return l.ask([files.open_pipe("srvsvc"), _talk(files.SAME, _hello())], proc(a) {
+        if a[0][0] != 0 { return fail(files.fault_of(a[0][0])) }
+        alloc id := files.id_of(a[0][1])
+        proc done(fault, list) {
+            l.ask([files.close_of(id)], proc(b) { return none })
+            return then(fault, list)
+        }
+        if a[1][0] != 0 { return done(files.fault_of(a[1][0]), none) }
+        # 12 says yes, and 0 at the end that it took what was offered
+        alloc yes := link.controlled(a[1][1])
+        if length(yes) < 24 or yes[2] != 12 { return done(fuse.EIO, none) }
+        return l.ask([_talk(id, _question(l.where.host))], proc(a) {
+            alloc [status, m] := a[0]
+            if status != 0 and status != MORE { return done(files.fault_of(status), none) }
+            alloc parts := [link.controlled(m)]
+            alloc size := length(parts[0])
+            proc more() {
+                alloc all := _whole(parts)
+                if all != none { return done(0, listed(all)) }
+                if size > MOST { raise("a list of folders that never ends") }
+                return l.ask([files.read_of(id, 0, PIECE)], proc(a) {
+                    alloc [status, m] := a[0]
+                    if status != 0 and status != MORE { return done(files.fault_of(status), none) }
+                    alloc b := files.data_of(m)
+                    if length(b) == 0 { return done(fuse.EIO, none) }
+                    append(parts, b)
+                    size += length(b)
+                    return more()
+                })
+            }
+            return more()
+        })
+    })
+}
+
+proc _talk(id, b) { return [link.IOCTL, link.control(TALK, id, b, PIECE), PIECE] }
+
+# The head of a message: its kind, whole, and how long it is.
+proc _message(kind, body) {
+    return wire.Out().u8(5).u8(0).u8(kind).u8(3).u32(0x10).u16(16 + length(body)).u16(0).u32(1).plain(body).bytes()
+}
+proc _hello() {
+    return _message(11, wire.Out().u16(4280).u16(4280).u32(0).u32(1).u16(0).u16(1).plain(to_bytes(SRVSVC)).u32(3).plain(to_bytes(NDR)).u32(2).bytes())
+}
+proc _question(host) {
+    alloc name := wire.utf16("\\\\" + host + "\0")
+    alloc n := length(name) // 2
+    alloc o := wire.Out().u32(0x20000).u32(n).u32(0).u32(n).plain(name).zeros(-length(name) & 3)
+    # level 1, nothing in the list yet, as much as there is, from the beginning
+    o.u32(1).u32(1).u32(0x20004).u32(0).u32(0).u32(0xFFFFFFFF).u32(0)
+    alloc b := o.bytes()
+    return _message(0, wire.Out().u32(length(b)).u16(0).u16(15).plain(b).bytes())
+}
+
+# The answer without the heads of its pieces, or none if the last one is not there yet.
+proc _whole(parts) {
+    alloc b := wire.joined(parts)
+    alloc out := []
+    alloc at := 0
+    loop at + 24 <= length(b) {
+        alloc n := wire.u16(b, at + 8)
+        if b[at] != 5 or b[at + 2] != 2 or n < 24 or wire.u16(b, at + 10) != 0 { raise("the server's answer makes no sense") }
+        if at + n > length(b) { return none }
+        append(out, b[at + 24:at + n])
+        if b[at + 3] & 2 != 0 { return length(out) == 0 ? none : wire.joined(out) }
+        at += n
+    }
+    return none
+}
+
+# NetrShareEnum's answer: numbers for all shares, and then their texts in the same order.
+proc listed(b) {
+    # level, level, a pointer to: how many, a pointer to: how many
+    if length(b) < 24 or wire.u32(b, 8) == 0 or wire.u32(b, 12) == 0 { return [] }
+    alloc n := wire.u32(b, 12)
+    if wire.u32(b, 0) != 1 or wire.u32(b, 20) != n { raise("the server's answer makes no sense") }
+    alloc heads := wire.cut(b, 24, n * 12)
+    alloc at := 24 + n * 12
+    proc text() {
+        alloc size := wire.u32(wire.cut(b, at, 12), 8)
+        alloc t := wire.text(wire.cut(b, at + 12, size * 2))
+        at += (12 + size * 2 + 3) & ~3
+        return t[length(t) - 1:] == "\0" ? t[:length(t) - 1] : t
+    }
+    alloc out := []
+    for i in 0..n {
+        alloc name := wire.u32(heads, i * 12) != 0 ? text() : ""
+        alloc note := wire.u32(heads, i * 12 + 8) != 0 ? text() : ""
+        # folders are 0; what is hidden has the highest bit
+        if wire.u32(heads, i * 12 + 4) != 0 or name == "" or name[length(name) - 1] == "$" { continue }
+        if str_find(name, "/") >= 0 or str_find(name, "\\") >= 0 or str_find(name, "\0") >= 0 { continue }
+        append(out, {name: name, note: note})
+    }
+    return out
+}
