@@ -1593,7 +1593,7 @@ proc test_mappers() {
     # SRAM dirty & persistence round-trip
     check_true("MBC3 sram_dirty after ERAM write", gb.sram_dirty())
     alloc saved_sram := gb.get_sram()
-    check_eq("MBC3 SRAM length 32768", length(saved_sram), 32768)
+    check_eq("MBC3 SRAM and its clock", length(saved_sram), 32768 + 48)
     check_hex("MBC3 SRAM bank 0 persisted byte", saved_sram[0], 0xC0)
     check_hex("MBC3 SRAM bank 1 persisted byte", saved_sram[8192], 0xC1)
     check_hex("MBC3 SRAM bank 2 persisted byte", saved_sram[16384], 0xC2)
@@ -1726,6 +1726,286 @@ proc test_mappers() {
         check_hex(f"MBC5 4-bit RAM bank {rb}", gb.read_mem(0xC010 + rb), 0xA0 + rb)
         rb += 1
     }
+    return none
+}
+
+# === 5b. Cartridges with more than memory ====================================
+#
+# The orders go straight to the chip, without a program: each bank of the ROM
+# starts with its own number.
+
+proc make_cart(cart_type, ram_code, banks) {
+    alloc rom := bytes_repeat(0xFF, banks * 16384)
+    alloc b := 0
+    loop b < banks {
+        rom[b * 16384] := b & 0xFF
+        b += 1
+    }
+    rom[0x0100] := 0x18         # jr to itself
+    rom[0x0101] := 0xFE
+    rom[0x0143] := 0
+    rom[0x0147] := cart_type
+    rom[0x0148] := 0
+    rom[0x0149] := ram_code
+    return rom
+}
+
+proc copy_logo(rom, from, to) {
+    alloc i := 0x0104
+    loop i < 0x0134 {
+        rom[from + i] := (i * 7) & 0xFF
+        rom[to + i] := (i * 7) & 0xFF
+        i += 1
+    }
+}
+
+proc run_seconds(n) {
+    alloc left := n * 4194304
+    loop left > 0 {
+        alloc part := left
+        if part > 65536 { part := 65536 }
+        left -= gb.step_cycles(part)
+    }
+}
+
+# The latched clock of an MBC3 as [seconds, minutes, hours, days low, days high].
+proc read_mbc3_clock() {
+    gb.mbc_write(0x0000, 0x0A)
+    gb.mbc_write(0x6000, 0)
+    gb.mbc_write(0x6000, 1)
+    alloc out := []
+    for r in 0x08..0x0D {
+        gb.mbc_write(0x4000, r)
+        out := out + [gb.eram_read(0xA000)]
+    }
+    return out
+}
+
+proc write_mbc3_clock(regs) {
+    gb.mbc_write(0x0000, 0x0A)
+    for r in 0..5 {
+        gb.mbc_write(0x4000, 0x08 + r)
+        gb.eram_write(0xA000, regs[r])
+    }
+}
+
+proc check_list(label, got, want) {
+    alloc same := length(got) == length(want)
+    alloc i := 0
+    loop same and i < length(want) {
+        if got[i] != want[i] { same := false }
+        i += 1
+    }
+    if not same { emit f"  got {got}, want {want}" }
+    check_true(label, same)
+}
+
+# Where the seconds since 1970 stand in the 48 bytes after the RAM.
+proc shift_time(sram, at, seconds) {
+    alloc v := 0
+    for i in 0..8 { v |= sram[at + i] << (i * 8) }
+    v -= seconds
+    for i in 0..8 { sram[at + i] := (v >> (i * 8)) & 0xFF }
+}
+
+proc huc3_order(order) {
+    gb.mbc_write(0x0000, 0x0B)
+    gb.eram_write(0xA000, order)
+}
+
+proc huc3_clock() {
+    huc3_order(0x40)
+    huc3_order(0x50)
+    alloc v := 0
+    for i in 0..7 {
+        huc3_order(0x10)
+        gb.mbc_write(0x0000, 0x0C)
+        v |= (gb.eram_read(0xA000) & 15) << (i * 4)
+    }
+    return v
+}
+
+# Sends bits to the EEPROM of an MBC7, the highest first, and returns what came out.
+proc eeprom_bits(v, n) {
+    alloc out := 0
+    loop n > 0 {
+        n -= 1
+        alloc b := ((v >> n) & 1) << 1
+        gb.eram_write(0xA080, 0x80 | b)
+        gb.eram_write(0xA080, 0xC0 | b)
+        out := (out << 1) | (gb.eram_read(0xA080) & 1)
+    }
+    return out
+}
+
+proc eeprom_order(order) {
+    gb.eram_write(0xA080, 0)
+    eeprom_bits(order, 11)
+}
+
+proc eeprom_read(i) {
+    eeprom_order(0x600 | i)
+    return eeprom_bits(0, 16)
+}
+
+proc eeprom_write(i, word) {
+    eeprom_order(0x500 | i)
+    eeprom_bits(word, 16)
+    gb.eram_write(0xA080, 0)
+}
+
+proc open_mbc7() {
+    gb.mbc_write(0x0000, 0x0A)
+    gb.mbc_write(0x4000, 0x40)
+}
+
+proc look_at_tilt() {
+    gb.eram_write(0xA000, 0x55)
+    gb.eram_write(0xA010, 0xAA)
+    alloc x := gb.eram_read(0xA020) | (gb.eram_read(0xA030) << 8)
+    alloc y := gb.eram_read(0xA040) | (gb.eram_read(0xA050) << 8)
+    return [x, y]
+}
+
+proc test_cartridges() {
+    # --- The clock of an MBC3 runs with the game and is saved with it ---
+    alloc rom := make_cart(0x10, 0x03, 4)
+    gb.init(rom)
+    write_mbc3_clock([58, 59, 23, 0xFF, 0x00])
+    run_seconds(3)
+    check_list("MBC3 clock carries into day 256", read_mbc3_clock(), [1, 0, 0, 0x00, 0x01])
+    write_mbc3_clock([58, 59, 23, 0xFF, 0x01])
+    run_seconds(3)
+    check_list("MBC3 clock sets the carry after day 511", read_mbc3_clock(), [1, 0, 0, 0x00, 0x80])
+    write_mbc3_clock([10, 0, 0, 0, 0x40])
+    run_seconds(3)
+    check_list("MBC3 clock stands still when halted", read_mbc3_clock(), [10, 0, 0, 0, 0x40])
+
+    write_mbc3_clock([5, 6, 7, 8, 0])
+    alloc saved := gb.get_sram()
+    shift_time(saved, 32768 + 40, 90061)     # 1 day, 1 hour, 1 minute, 1 second ago
+    gb.init(rom)
+    check_true("MBC3 clock is loaded", gb.load_sram(saved))
+    alloc t := read_mbc3_clock()
+    check_true("MBC3 clock went on while switched off", t[0] >= 6 and t[0] <= 9)
+    check_list("MBC3 clock: a day, an hour and a minute later", [t[1], t[2], t[3], t[4]], [7, 8, 9, 0])
+
+    shift_time(saved, 32768 + 40, 1700000000)     # a device whose clock was never set
+    gb.init(rom)
+    gb.load_sram(saved)
+    t := read_mbc3_clock()
+    check_list("MBC3 clock stays when the saved time is no real time", [t[1], t[2], t[3], t[4]], [6, 7, 8, 0])
+
+    alloc plain := bytes_repeat(0x5A, 32768)
+    gb.init(rom)
+    check_true("MBC3 a save without a clock is loaded", gb.load_sram(plain))
+    check_hex("MBC3 a save without a clock keeps its RAM", gb.get_sram()[32767], 0x5A)
+
+    # --- MBC1 with several games of 256 KB ---
+    rom := make_cart(0x03, 0x03, 64)
+    copy_logo(rom, 0, 0x40000)
+    gb.init(rom)
+    gb.mbc_write(0x4000, 2)
+    gb.mbc_write(0x2000, 0x13)
+    check_hex("MBC1M second bank", gb.read_mem(0x4000), 0x23)
+    gb.mbc_write(0x6000, 1)
+    check_hex("MBC1M first bank of the chosen game", gb.read_mem(0x0000), 0x20)
+
+    # --- MMM01 starts with the menu at the end and locks onto a game ---
+    rom := make_cart(0x01, 0x00, 64)
+    alloc menu := make_cart(0x0D, 0x03, 2)
+    copy_logo(rom, 0, 62 * 16384)
+    for i in 0x0140..0x0150 { rom[62 * 16384 + i] := menu[i] }
+    gb.init(rom)
+    check_hex("MMM01 starts in its last 32 KB", gb.read_mem(0x0000), 62)
+    check_hex("MMM01 the bank after it", gb.read_mem(0x4000), 63)
+    gb.mbc_write(0x2000, 0x20)      # the game stands at bank 32
+    gb.mbc_write(0x6000, 0x38)      # and has 32 KB
+    gb.mbc_write(0x0000, 0x40)
+    check_hex("MMM01 first bank of the game", gb.read_mem(0x0000), 32)
+    check_hex("MMM01 second bank of the game", gb.read_mem(0x4000), 33)
+    gb.mbc_write(0x2000, 0x45)
+    check_hex("MMM01 a locked game cannot leave its place", gb.read_mem(0x0000), 32)
+
+    # --- HuC1: infrared instead of RAM ---
+    gb.init(make_cart(0xFF, 0x03, 64))
+    gb.mbc_write(0x2000, 0x2A)
+    check_hex("HuC1 bank", gb.read_mem(0x4000), 0x2A)
+    gb.eram_write(0xA000, 0x77)
+    check_hex("HuC1 RAM", gb.eram_read(0xA000), 0x77)
+    gb.mbc_write(0x0000, 0x0E)
+    check_hex("HuC1 infrared sees no light", gb.eram_read(0xA000), 0xC0)
+
+    # --- HuC3: a clock of minutes and days behind a chip that takes orders ---
+    rom := make_cart(0xFE, 0x03, 64)
+    gb.init(rom)
+    huc3_order(0x40)
+    huc3_order(0x50)
+    alloc start := 1439 | (41 << 12)        # the last minute of day 41
+    for i in 0..7 { huc3_order(0x30 | ((start >> (i * 4)) & 15)) }
+    check_eq("HuC3 clock as it was set", huc3_clock(), start)
+    run_seconds(61)
+    check_eq("HuC3 clock goes on to the next day", huc3_clock(), 42 << 12)
+    saved := gb.get_sram()
+    check_eq("HuC3 RAM and its clock", length(saved), 32768 + 17)
+    shift_time(saved, 32768, 7200)
+    gb.init(rom)
+    gb.load_sram(saved)
+    alloc later := huc3_clock()
+    check_true("HuC3 clock went on while switched off", later >= 120 | (42 << 12) and later <= 121 | (42 << 12))
+
+    # --- MBC7: an EEPROM and a sensor ---
+    rom := make_cart(0x22, 0x00, 64)
+    gb.init(rom)
+    check_hex("MBC7 is closed at first", gb.eram_read(0xA080), 0xFF)
+    open_mbc7()
+    eeprom_write(5, 0x1234)
+    check_hex("MBC7 EEPROM is locked at first", eeprom_read(5), 0xFFFF)
+    eeprom_order(0x4C0)
+    eeprom_write(5, 0x1234)
+    eeprom_write(127, 0xBEEF)
+    check_hex("MBC7 EEPROM word 5", eeprom_read(5), 0x1234)
+    check_hex("MBC7 EEPROM word 127", eeprom_read(127), 0xBEEF)
+    check_true("MBC7 EEPROM is to be saved", gb.sram_dirty())
+    saved := gb.get_sram()
+    check_eq("MBC7 save", length(saved), 256)
+    eeprom_order(0x700 | 5)
+    check_hex("MBC7 EEPROM word erased", eeprom_read(5), 0xFFFF)
+    eeprom_order(0x440)
+    eeprom_bits(0xA55A, 16)
+    check_hex("MBC7 EEPROM all words written", eeprom_read(127), 0xA55A)
+    eeprom_order(0x400)
+    eeprom_write(5, 0)
+    check_hex("MBC7 EEPROM locked again", eeprom_read(5), 0xA55A)
+    gb.init(rom)
+    gb.load_sram(saved)
+    open_mbc7()
+    check_hex("MBC7 EEPROM after loading", eeprom_read(5), 0x1234)
+
+    check_list("MBC7 held flat", look_at_tilt(), [0x81D0, 0x81D0])
+    gb.set_tilt(100, -100)
+    check_list("MBC7 leaned to the right and away", look_at_tilt(), [0x8160, 0x8240])
+    gb.set_tilt(0, 0)
+
+    # --- MBC5 with a motor ---
+    gb.init(make_cart(0x1E, 0x03, 64))
+    gb.get_rumble()
+    gb.mbc_write(0x4000, 0x08)
+    run_seconds(1)
+    check_eq("Rumble on", gb.get_rumble(), 100)
+    gb.mbc_write(0x4000, 0x00)
+    run_seconds(1)
+    check_eq("Rumble off", gb.get_rumble(), 0)
+
+    # --- Camera: no lens, but the photo gets done ---
+    gb.init(make_cart(0xFC, 0x04, 64))
+    gb.mbc_write(0x0000, 0x0A)
+    gb.mbc_write(0x4000, 0x10)
+    gb.eram_write(0xA002, 0x01)
+    gb.eram_write(0xA000, 0x01)
+    check_hex("Camera is taking a photo", gb.eram_read(0xA000), 0x01)
+    run_seconds(1)
+    check_hex("Camera is done", gb.eram_read(0xA000), 0x00)
     return none
 }
 
@@ -3604,6 +3884,8 @@ proc run_subcommand(cmd) {
         test_timer()
     } elif cmd == "mappers" {
         test_mappers()
+    } elif cmd == "cartridges" {
+        test_cartridges()
     } elif cmd == "ppu_dmg" {
         test_ppu_dmg()
     } elif cmd == "ppu_gbc" {
@@ -3638,7 +3920,7 @@ if sub == "link_rom" {
 
 if sub == "all" {
     alloc subs := [
-        "cpu_alu", "cpu_cb", "cpu_ctrl", "timer", "mappers",
+        "cpu_alu", "cpu_cb", "cpu_ctrl", "timer", "mappers", "cartridges",
         "ppu_dmg", "ppu_gbc", "apu", "joypad_serial_state", "demo_game",
     ]
     alloc all_ok := true
