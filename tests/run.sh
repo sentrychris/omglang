@@ -61,6 +61,7 @@ BESIDE=(
     gba
     process
     raw
+    raw-c
     gdb
     os
     os-boot
