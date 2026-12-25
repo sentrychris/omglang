@@ -701,7 +701,7 @@ there is no file, and what needs one raises.
 | Call | Result |
 | ---- | ------ |
 | `read_file(path)` | whole text file as a string. A missing file raises ModuleImportError |
-| `file_open(path, mode)` | handle; modes `r rb w wb a ab`. Failure raises ValueError. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for the program's own stream, on every system; closing it leaves the stream open. `/dev/fd/N` does the same for a descriptor N that the program was started with |
+| `file_open(path, mode)`, `file_open(path, mode, permissions)` | handle; modes `r rb w wb a ab`, `rb+` and `wb+` to read and write, and `x xb xb+` for a file that must not be there yet (a link counts as something, wherever it leads): of several programs that try, one gets it. `permissions` (`0o600`) are those of a file that this makes, less `umask`; left out: `0o666`. Windows does not keep them. Failure raises ValueError. The paths `/dev/stdin`, `/dev/stdout` and `/dev/stderr` give another handle for the program's own stream, on every system; closing it leaves the stream open. `/dev/fd/N` does the same for a descriptor N that the program was started with |
 | `file_read(h)` / `file_read(h, max)` | rest of the file, or at most `max` bytes: a string, or a byte list in binary mode |
 | `file_write(h, data)` | a string, or in binary mode a byte list or list of bytes |
 | `file_seek(h, pos)`, `file_tell(h)`, `file_close(h)` | |
@@ -736,7 +736,8 @@ and reading a file that was opened to write, are ValueErrors too.
 | `stdin_readline()` | a line without its newline, or `false` at end of input |
 | `stdin_read()`, `stdin_read_bytes()` | all of stdin as a string or a byte list |
 | `stdin_set_raw(on)`, `stdin_read_key()` | terminal raw mode; a key as a string or `false` (does not wait) |
-| `time_ms()`, `sleep_ms(n)` | |
+| `time_ms()`, `sleep_ms(n)` | the time of day in ms since 1970, which jumps when somebody sets the clock |
+| `clock_ms()` | ms on a clock that nobody sets and that never goes back, from a moment that means nothing: for how long something takes, and until when to wait |
 | `subprocess([cmd, args...])` | runs a program, returns its exit code; cannot start: ValueError |
 | `process_start(argv, options)` | starts a program and goes on. Options (a dict, all optional): `stdin`, `stdout`, `stderr` (`"pipe"`, `"null"`, `"<path"`, `">path"`, `">>path"`, a handle, for `stderr` also `"stdout"`; left out: shared), `dir`, `env` (changes to the environment, `none` removes a name), `group` (`true`: a process group of its own, which Ctrl-C does not reach), `fds` (`{"3": handle}`: more descriptors for it, 3 to 1023, `none` closes one; not on Windows), `user` (`{uid, gid, groups}`: runs as that user, in no other groups, and the files of its streams are opened with its rights; only root may, else ValueError; not on Windows), `pty` (`true` or `[rows, columns]`: a terminal of its own, a session of its own and `TERM=xterm-256color` unless `env` names it; not together with a stream, and not on Windows). Returns `{process, pid, stdin, stdout, stderr}`, the last three a pipe's handle or `none`, and with `pty` also `pty` for the `pty_` calls |
 | `process_wait(p, ms)` | the exit code once the program has ended (128 + signal when one ended it), or `none` when the time is up; negative waits for ever. The code is given once |

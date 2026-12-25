@@ -376,7 +376,7 @@ and run `bin/omg --test [path...]` to discover and execute `*_test.omg` suites.
   bytes; direct calls (including static top-level import calls)
   cheaper than calls through a value or dynamic alias.
 - `bytes_copy` moves runs of bytes without a loop.
-- `time_ms()` around a section is the profiler you have.
+- `clock_ms()` around a section is the profiler you have.
 
 ## Programs worth reading
 
