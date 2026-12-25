@@ -89,6 +89,20 @@ read by the built one and back).
   ([`docs/10-video.md`](../10-video.md), end of the sound section).
 - Docs: [`docs/10-video.md`](../10-video.md).
 
+## Sound server: `tools/desktop/sound/`
+
+- `soundd.omg` (connections and commands), `wire.omg` (PulseAudio's
+  packets), `mixer.omg` (streams, rates, volumes), `out.omg` (where the
+  sound goes), `client.omg` and `volume.omg` (see and set volumes).
+- It answers what `os_snd_*` in `src/runtime/x64/linux.omg` sends. A new
+  command there needs an answer here.
+- No socket is ever waited for, and nothing in the loop may take longer
+  than the output's lead (40 ms).
+- Checking a change: `tests/run.sh sound`. To look at sound, play into a
+  file: `./soundd --socket /tmp/s --out x.wav &`, then
+  `PULSE_SERVER=unix:/tmp/s ./program`.
+- Docs: its [`README.md`](../../tools/desktop/sound/README.md).
+
 ## Web browser: `tools/browser/`
 
 About 50,000 lines: HTTP/1.1 and HTTPS with TLS 1.3 and 1.2 written in

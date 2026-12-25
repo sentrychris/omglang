@@ -280,6 +280,11 @@ sound goes over as the same header with the samples behind it, and for
 its own pipe to the loudspeaker is. A machine with bare ALSA and no
 sound server is not covered.
 
+There is also a sound server written in OMG, made for OMG OS and usable
+on Linux: [`tools/desktop/sound`](../tools/desktop/sound/README.md). It
+answers the same commands, so programs need no change to play through
+it.
+
 **Windows** (`src/runtime/x64/windows.omg`). Nine functions of
 `winmm.dll`, imported like the window's: `waveOutOpen`, then blocks of
 samples handed over with `waveOutWrite`, 32 of them of a thirty-second

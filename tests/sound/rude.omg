@@ -1,0 +1,387 @@
+;;;omg
+
+# Programs that behave badly, against a running sound server.
+#
+#     rude manners PATH          one after the other, what each gets
+#     rude fuzz PATH N SEED      N conversations with damage in them
+
+import "../../tools/desktop/sound/wire.omg" as w
+import "../../tools/desktop/sound/client.omg" as sound
+
+# --- a program that says what we want
+
+proc sent(h, b) {
+    alloc at := 0
+    loop at < length(b) {
+        at += tcp_write(h, b, at)
+    }
+    return none
+}
+
+proc hello(tag) {
+    alloc b := w.command(w.AUTH, tag)
+    w.put_u32(b, w.VERSION)
+    append(b, 120)
+    w.raw32(b, 256)
+    w.put_bytes(b, bytes_repeat(0, 256))
+    return w.sealed(b)
+}
+
+proc name(tag) {
+    alloc b := w.command(w.SET_CLIENT_NAME, tag)
+    w.put_props(b, {"application.name": "rude"})
+    return w.sealed(b)
+}
+
+# options: format, channels, rate, volumes; the rest is always the same.
+proc create(tag, format, channels, rate) {
+    alloc b := w.command(w.CREATE_STREAM, tag)
+    alloc at := length(b)
+    w.put_format(b, channels, rate)
+    b[at + 1] := format
+    append(b, 109)
+    append(b, channels)
+    w.put_bytes(b, bytes_repeat(0, channels))
+    w.put_u32(b, w.NONE)
+    w.put_no_text(b)
+    w.put_u32(b, w.NONE)
+    w.put_bool(b, false)
+    w.put_u32(b, 48000)
+    w.put_u32(b, 12000)
+    w.put_u32(b, 1920)
+    w.put_u32(b, 0)
+    w.put_volume(b, list_repeat(0, channels))
+    alloc i := 0
+    loop i < 9 {
+        w.put_bool(b, i == 7)
+        i += 1
+    }
+    w.put_props(b, {"media.name": "noise"})
+    return w.sealed(b)
+}
+
+proc about(number, tag, channel) {
+    alloc b := w.command(number, tag)
+    w.put_u32(b, channel)
+    if number == w.STREAM_LATENCY {
+        w.put_time(b, 1, 2)
+    } elif number == w.CORK_STREAM {
+        w.put_bool(b, tag % 2 == 1)
+    }
+    return w.sealed(b)
+}
+
+proc noise(channel, n) {
+    return w.sound_header(channel, n) + bytes_repeat(3, n)
+}
+
+# --- hearing what the server says
+
+proc read_n(h, n) {
+    alloc out := bytes_repeat(0, n)
+    alloc have := 0
+    loop have < n {
+        if length(tcp_poll([h], [], 3000)[0]) == 0 {
+            return "nothing"
+        }
+        alloc b := to_bytes([])
+        try {
+            b := tcp_read(h, n - have)
+        } except e {
+            b := to_bytes([])
+        }
+        if length(b) == 0 {
+            return "closed"
+        }
+        bytes_copy(b, 0, out, have, length(b))
+        have += length(b)
+    }
+    return out
+}
+
+# The answer to `tag`: "yes", "no 7", "closed" or "nothing". What the
+# server says of its own accord is counted in `seen`.
+proc answer(h, tag, seen) {
+    loop true {
+        alloc head := read_n(h, 20)
+        if type_of(head) == 4 {
+            return head
+        }
+        alloc body := read_n(h, w.u32_at(head, 0))
+        if type_of(body) == 4 {
+            return body
+        }
+        alloc r := w.reader(body, 0)
+        alloc number := w.get_u32(r)
+        alloc for_tag := w.get_u32(r)
+        if for_tag == tag and number == w.REPLY {
+            seen.last := r
+            return "yes"
+        }
+        if for_tag == tag and number == w.ERROR {
+            return f"no {w.get_u32(r)}"
+        }
+        alloc key := f"{number}"
+        seen[key] := has_key(seen, key) ? seen[key] + 1 : 1
+    }
+    return none
+}
+
+proc open(path) {
+    alloc h := tcp_connect("unix:" + path, 0)
+    sent(h, hello(1))
+    if answer(h, 1, {}) != "yes" {
+        raise("no welcome")
+    }
+    return h
+}
+
+proc manners(path) {
+    alloc seen := {}
+    # something else before saying who it is
+    alloc h := tcp_connect("unix:" + path, 0)
+    sent(h, name(5))
+    emit f"no hello: {answer(h, 5, seen)}, then {answer(h, 0, seen)}"
+    tcp_close(h)
+
+    # a protocol from before
+    h := tcp_connect("unix:" + path, 0)
+    alloc b := hello(1)
+    b[34] := 12
+    sent(h, b)
+    emit f"version 12: {answer(h, 1, seen)}, then {answer(h, 0, seen)}"
+    tcp_close(h)
+
+    # sound of a kind that is not known; it may ask again
+    h := open(path)
+    sent(h, create(2, 5, 2, 48000))
+    emit f"other samples: {answer(h, 2, seen)}"
+    sent(h, create(3, 3, 6, 48000))
+    emit f"six channels: {answer(h, 3, seen)}"
+    sent(h, create(4, 3, 2, 100))
+    emit f"a rate of 100: {answer(h, 4, seen)}"
+    sent(h, about(w.CORK_STREAM, 5, 0))
+    emit f"a stream that is not there: {answer(h, 5, seen)}"
+    sent(h, about(99, 6, 0))
+    emit f"an unknown command: {answer(h, 6, seen)}"
+    sent(h, create(7, 3, 2, 48000))
+    emit f"a good stream after all that: {answer(h, 7, seen)}"
+
+    # somebody takes its sound away: the stream goes, the program stays
+    w.get_u32(seen.last)
+    sent(h, about(w.KILL_INPUT, 8, w.get_u32(seen.last)))
+    emit f"sound taken away: {answer(h, 8, seen)}, told so {has_key(seen, "64")}"
+    sent(h, about(w.CORK_STREAM, 9, 0))
+    emit f"its stream then: {answer(h, 9, seen)}"
+    sent(h, create(10, 3, 2, 48000))
+    emit f"another one: {answer(h, 10, seen)}"
+
+    # a name with a zero in it, which ends a text for whoever reads it
+    b := w.command(w.NAME_STREAM, 12)
+    w.put_u32(b, 0)
+    w.put_text(b, "fine")
+    sent(h, w.sealed(b))
+    answer(h, 12, seen)
+    b := w.command(w.SET_CLIENT_NAME, 13)
+    w.put_props(b, {"application.name": "ru\0de"})
+    sent(h, w.sealed(b))
+    answer(h, 13, seen)
+    alloc c := sound.connect(path)
+    for p in sound.programs(c) {
+        if p.title == "fine" {
+            emit f"a zero in a name: {p.name}"
+        }
+    }
+    sound.close(c)
+
+    # ten megabytes that nobody asked for
+    seen := {}
+    alloc big := noise(0, 2_000_000)
+    alloc i := 0
+    loop i < 5 {
+        sent(h, big)
+        i += 1
+    }
+    sent(h, about(w.CORK_STREAM, 11, 0))
+    emit f"too much sound: {answer(h, 11, seen)}, told so {has_key(seen, "62")}"
+    tcp_close(h)
+
+    # a packet longer than any
+    h := open(path)
+    b := name(2)
+    b[0] := 255
+    sent(h, b)
+    emit f"a packet of 4 GB: {answer(h, 1, seen)}, then {answer(h, 0, seen)}"
+    tcp_close(h)
+
+    # asks and asks, and never reads the answers
+    h := open(path)
+    b := about(w.CLIENT_LIST, 9, 0)
+    list_truncate(b, 30)
+    w.sealed(b)
+    alloc gone := false
+    try {
+        i := 0
+        loop i < 100_000 {
+            sent(h, b)
+            i += 1
+        }
+    } except e {
+        gone := true
+    }
+    emit f"never reads: sent away {gone}"
+    tcp_close(h)
+
+    # more connections than there may be
+    alloc many := []
+    loop length(many) < 70 {
+        append(many, tcp_connect("unix:" + path, 0))
+    }
+    alloc welcome := 0
+    for one in many {
+        try {
+            sent(one, hello(1))
+            if answer(one, 1, seen) == "yes" {
+                welcome += 1
+            }
+        } except e {
+            gone := true
+        }
+    }
+    for one in many {
+        tcp_close(one)
+    }
+    emit f"70 at once: some let in {welcome > 40}, not all {welcome < 70}"
+
+    # more streams than there may be
+    sleep_ms(50)
+    h := open(path)
+    i := 0
+    alloc last := "yes"
+    loop last == "yes" and i < 100 {
+        sent(h, create(10 + i, 3, 1, 8000))
+        last := answer(h, 10 + i, seen)
+        i += 1
+    }
+    emit f"streams: more than 20 {i > 21}, then {last}"
+    tcp_close(h)
+    return none
+}
+
+# --- damage
+
+alloc state := 1
+
+proc random(n) {
+    state := (state * 1103515245 + 12345) & 0x7FFFFFFF
+    return (state >> 8) % n
+}
+
+# A conversation that would be fine.
+proc talk() {
+    alloc channels := 1 + random(2)
+    alloc rates := [8000, 11025, 44100, 48000, 96000]
+    alloc parts := [hello(1), name(2), create(3, 3, channels, rates[random(5)])]
+    alloc tag := 4
+    alloc n := random(12)
+    loop n > 0 {
+        alloc what := random(8)
+        if what < 3 {
+            append(parts, noise(0, random(9000)))
+        } elif what == 3 {
+            append(parts, about(w.STREAM_LATENCY, tag, 0))
+        } elif what == 4 {
+            append(parts, about(w.DRAIN_STREAM, tag, 0))
+        } elif what == 5 {
+            append(parts, about(w.CORK_STREAM, tag, 0))
+        } elif what == 6 {
+            append(parts, about([w.FLUSH_STREAM, w.TRIGGER_STREAM, w.PREBUF_STREAM, w.DELETE_STREAM][random(4)], tag, 0))
+        } else {
+            append(parts, about([w.SUBSCRIBE, w.CLIENT_INFO, w.INPUT_INFO][random(3)], tag, random(5)))
+        }
+        tag += 1
+        n -= 1
+    }
+    return parts
+}
+
+proc damage(parts) {
+    alloc out := to_bytes([])
+    alloc times := random(4)
+    loop times > 0 {
+        alloc which := random(length(parts))
+        alloc p := parts[which][:]
+        alloc how := random(5)
+        if length(p) > 0 {
+            if how < 2 {
+                p[random(length(p))] := random(256)
+            } elif how == 2 {
+                p := p[:random(length(p))]
+            } elif how == 3 {
+                alloc at := random(length(p))
+                p := p[:at] + bytes_repeat(random(256), random(40)) + p[at:]
+            } else {
+                p := p + p
+            }
+        }
+        parts[which] := p
+        times -= 1
+    }
+    for p in parts {
+        out := out + p
+    }
+    return out
+}
+
+proc fuzz(path, count) {
+    alloc all := count
+    alloc open := []
+    alloc heard := 0
+    alloc refused := 0
+    loop count > 0 {
+        alloc b := damage(talk())
+        try {
+            alloc h := tcp_connect("unix:" + path, 0)
+            tcp_nonblocking(h, true)
+            append(open, h)
+            alloc at := 0
+            loop at < length(b) {
+                alloc to := at + 1 + random(random(4) == 0 ? 50 : 20000)
+                alloc n := tcp_write(h, b[at:to > length(b) ? length(b) : to])
+                at += n
+                if n == 0 {
+                    at := length(b)              # it has had enough of us
+                }
+            }
+            # Most wait for an answer; there is one, or they are cut off.
+            if random(4) > 0 and length(tcp_poll([h], [], 50)[0]) > 0 {
+                tcp_read(h, 5000)
+                heard += 1
+            }
+        } except e {
+            refused += 1
+        }
+        # some stay for a while, half way through what they were saying
+        if length(open) > 20 or random(3) == 0 {
+            if length(open) > 0 {
+                tcp_close(list_pop(open, random(length(open))))
+            }
+        }
+        count -= 1
+    }
+    for h in open {
+        tcp_close(h)
+    }
+    emit f"most were answered: {heard > all // 2}, few cut off early: {refused < all // 10}"
+    return none
+}
+
+proc main() {
+    if args[1] == "manners" {
+        return manners(args[2])
+    }
+    state := int(args[4])
+    return fuzz(args[2], int(args[3]))
+}
+
+main()

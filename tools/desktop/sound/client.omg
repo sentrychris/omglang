@@ -1,0 +1,234 @@
+;;;omg
+
+# tools/desktop/sound/client.omg: see and set the volume of programs.
+#
+#     import "sound/client.omg" as sound
+#
+#     alloc c := sound.connect(sound.usual_path())
+#     for p in sound.programs(c) {
+#         emit f"{p.id} {p.name} {p.percent} %"
+#     }
+#     sound.set_volume(c, sound.ALL, 50)
+#
+# For a volume control on the desktop, and for `volume.omg`. It speaks to
+# soundd.omg, and to PulseAudio and PipeWire as well, because the
+# commands are theirs. What goes wrong is raised as an error.
+
+import "wire.omg" as w
+
+# In place of a program's number: the volume for all of them.
+alloc ALL := -1
+
+proc usual_path() {
+    return w.usual_path()
+}
+
+proc connect(path) {
+    alloc c := {h: tcp_connect("unix:" + path, 0), tag: 0, sink: false, changed: false}
+    alloc b := w.command(w.AUTH, next(c))
+    w.put_u32(b, w.VERSION)
+    append(b, 120)
+    w.raw32(b, 256)
+    w.put_bytes(b, bytes_repeat(0, 256))
+    ask(c, b)
+    b := w.command(w.SET_CLIENT_NAME, next(c))
+    w.put_props(b, {"application.name": "volume"})
+    ask(c, b)
+    return c
+}
+
+proc close(c) {
+    tcp_close(c.h)
+    return none
+}
+
+proc next(c) {
+    c.tag += 1
+    return c.tag
+}
+
+proc read_all(c, n) {
+    alloc out := bytes_repeat(0, n)
+    alloc have := 0
+    loop have < n {
+        if length(tcp_poll([c.h], [], 3000)[0]) == 0 {
+            raise("the sound server does not answer")
+        }
+        alloc b := tcp_read(c.h, n - have)
+        if length(b) == 0 {
+            raise("the sound server has gone")
+        }
+        bytes_copy(b, 0, out, have, length(b))
+        have += length(b)
+    }
+    return out
+}
+
+# The next command from the server, as a reader: [number, tag, reader].
+proc receive(c) {
+    alloc head := read_all(c, 20)
+    alloc size := w.u32_at(head, 0)
+    if size > 16_777_216 {
+        w.broken()
+    }
+    alloc body := read_all(c, size)
+    alloc r := w.reader(body, 0)
+    alloc number := w.get_u32(r)
+    alloc tag := w.get_u32(r)
+    if number == w.EVENT {
+        c.changed := true
+    }
+    return [number, tag, r]
+}
+
+# Send a command and wait for its answer. A reader of the answer.
+proc ask(c, b) {
+    w.sealed(b)
+    alloc at := 0
+    loop at < length(b) {
+        at += tcp_write(c.h, b, at)
+    }
+    loop true {
+        alloc got := receive(c)
+        if got[1] == c.tag and got[0] == w.REPLY {
+            return got[2]
+        }
+        if got[1] == c.tag and got[0] == w.ERROR {
+            alloc why := w.get_u32(got[2])
+            raise(why == w.E_NO_ENTITY ? "there is no such program" : f"the sound server says no ({why})")
+        }
+    }
+    return none
+}
+
+# --- what there is
+
+# A volume of the protocol in percent: the loudest channel.
+proc percent(volumes) {
+    alloc most := 0
+    for v in volumes {
+        most := v > most ? v : most
+    }
+    return (most * 100 + w.FULL // 2) // w.FULL
+}
+
+proc text_of(b) {
+    if b == false {
+        return ""
+    }
+    return bytes_to_string(b)
+}
+
+# Every sound that is being played: a list of
+# {id, name, title, percent, muted}.
+proc programs(c) {
+    alloc r := ask(c, w.command(w.INPUT_LIST, next(c)))
+    alloc out := []
+    loop r.at < length(r.b) {
+        alloc p := {id: w.get_u32(r), title: text_of(w.get_text(r))}
+        w.get_u32(r)
+        w.get_u32(r)
+        w.get_u32(r)
+        w.get_format(r)
+        w.get_places(r)
+        p.volumes := w.get_volume(r)
+        p.percent := percent(p.volumes)
+        w.get_usec(r)
+        w.get_usec(r)
+        w.get_text(r)
+        w.get_text(r)
+        p.muted := w.get_bool(r)
+        alloc props := w.get_props(r)
+        p.name := has_key(props, "application.name") ? text_of(props["application.name"]) : ""
+        append(out, p)
+    }
+    return out
+}
+
+# The volume for all: {percent, muted}.
+proc all(c) {
+    alloc b := w.command(w.SINK_INFO, next(c))
+    w.put_u32(b, w.NONE)
+    w.put_text(b, "@DEFAULT_SINK@")
+    alloc r := ask(c, b)
+    c.sink := w.get_u32(r)
+    w.get_text(r)
+    w.get_text(r)
+    w.get_format(r)
+    w.get_places(r)
+    w.get_u32(r)
+    alloc volumes := w.get_volume(r)
+    return {percent: percent(volumes), muted: w.get_bool(r), volumes: volumes}
+}
+
+# --- setting it
+
+proc program(c, id) {
+    for p in programs(c) {
+        if p.id == id {
+            return p
+        }
+    }
+    raise("there is no such program")
+}
+
+# `id` is a program's number, or ALL; `to` is for its loudest channel,
+# and the others keep their distance to that.
+proc set_volume(c, id, to) {
+    if to < 0 {
+        to := 0
+    }
+    alloc old := id == ALL ? all(c) : program(c, id)
+    alloc loudest := 0
+    for v in old.volumes {
+        loudest := v > loudest ? v : loudest
+    }
+    alloc new := (to * w.FULL + 50) // 100
+    alloc volumes := []
+    for v in old.volumes {
+        append(volumes, loudest == 0 ? new : v * new // loudest)
+    }
+    alloc b := w.command(id == ALL ? w.SINK_VOLUME : w.INPUT_VOLUME, next(c))
+    w.put_u32(b, id == ALL ? c.sink : id)
+    if id == ALL {
+        w.put_no_text(b)
+    }
+    w.put_volume(b, volumes)
+    ask(c, b)
+    return none
+}
+
+proc set_muted(c, id, on) {
+    if id == ALL {
+        all(c)                 # for the output's number
+    }
+    alloc b := w.command(id == ALL ? w.SINK_MUTE : w.INPUT_MUTE, next(c))
+    w.put_u32(b, id == ALL ? c.sink : id)
+    if id == ALL {
+        w.put_no_text(b)
+    }
+    w.put_bool(b, on)
+    ask(c, b)
+    return none
+}
+
+# --- hearing of changes
+
+# From now on, `changed` says when a program or a volume changes.
+proc watch(c) {
+    alloc b := w.command(w.SUBSCRIBE, next(c))
+    w.put_u32(b, 1 | 4)
+    ask(c, b)
+    return none
+}
+
+# Whether something changed since the last time this was asked. Waits
+# up to `ms` for it.
+proc changed(c, ms) {
+    loop not c.changed and length(tcp_poll([c.h], [], ms)[0]) > 0 {
+        receive(c)
+    }
+    alloc yes := c.changed
+    c.changed := false
+    return yes
+}
