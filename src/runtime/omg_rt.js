@@ -344,6 +344,22 @@ function omg_cell_store(cell, name, v) {
 
 // === to_string + emit ======================================================
 
+// The text of a Float: the fewest digits that read back as the same
+// number, in plain decimal from 0.0001 up to (not including) 10^17, and
+// outside of that with an exponent. JavaScript finds the same digits, but
+// draws the lines elsewhere and spells some of it differently.
+function omg_float_text(v) {
+    if (v !== v) return 'nan';
+    if (v === 0) return Object.is(v, -0) ? '-0.0' : '0.0';
+    const mag = Math.abs(v);
+    if (mag === Infinity) return v < 0 ? '-inf' : 'inf';
+    if (mag >= 1e-4 && mag < 1e17) {
+        const s = v.toString();
+        return s.includes('.') ? s : s + '.0';
+    }
+    return v.toExponential().replace(/e([+-])(\d)$/, 'e$10$2');
+}
+
 // Mirrors omg_rt.h's omg_value_to_cstr / omg_print_value. Used by
 // `emit` and by string concatenation when one side is non-string.
 function omg_to_string(v, seen) {
@@ -352,12 +368,7 @@ function omg_to_string(v, seen) {
     if (typeof v === 'string') return v;
     if (typeof v === 'bigint') return v.toString();
     if (typeof v === 'number') {
-        // Match OMG's float printing: integer-valued floats print
-        // with a trailing ".0", scientific for very small/large.
-        if (Number.isFinite(v) && Number.isInteger(v) && Math.abs(v) < 1e16) {
-            return v.toFixed(1);
-        }
-        return v.toString();
+        return omg_float_text(v);
     }
     if (Array.isArray(v)) {
         // `seen` holds the containers on the current path, so a list

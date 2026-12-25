@@ -476,10 +476,78 @@ proc rt_parse_float(s) {
 
 # --- float to decimal -----------------------------------------------------------
 
-# The first 18 significant decimal digits of a finite positive double,
-# as bytes 0-9 at `out`; out[18] says whether more non-zero digits
-# follow. Returns the power of ten of the first digit.
+# a := a + b
+proc bn_add(a, b) {
+    alloc na := __peek64(a)
+    alloc nb := __peek64(b)
+    alloc carry := 0
+    alloc i := 0
+    loop i < nb or carry != 0 {
+        alloc t := carry
+        if i < na { t := t + __peek32(a + 8 + i * 4) }
+        if i < nb { t := t + __peek32(b + 8 + i * 4) }
+        __poke32(a + 8 + i * 4, t)
+        carry := t >> 32
+        i := i + 1
+    }
+    if i > na {
+        __poke64(a, i)
+    }
+    return 0
+}
+
+alloc rt_digits_n := 0
+
+# The digits of a whole number w > 0 whose last one is worth 10**-k, as
+# bytes 0-9 at `out`, without zeros at the end. How many there are goes
+# to rt_digits_n; returns the power of ten of the first.
+proc rt_whole_digits(w, k, out) {
+    loop w % 10 == 0 {
+        w := w // 10
+        k := k - 1
+    }
+    alloc n := 0
+    alloc t := w
+    loop t != 0 {
+        t := t // 10
+        n := n + 1
+    }
+    alloc i := n - 1
+    loop i >= 0 {
+        __poke8(out + i, w % 10)
+        w := w // 10
+        i := i - 1
+    }
+    rt_digits_n := n
+    return n - 1 - k
+}
+
+# The fewest decimal digits that read back as this positive finite
+# double, and of those the nearest to it: at most 17, as bytes 0-9 at
+# `out`. How many goes to rt_digits_n; returns the power of ten of the
+# first digit.
 proc rt_float_digits(bits, out) {
+    # Most numbers that people write have 15 digits or fewer. No two of
+    # those are the same double, so if some w / 10**k with a w of up to
+    # 15 digits is this one, w is the answer. The division is exact but
+    # for its rounding, which is what reading the text would do.
+    alloc p10 := __i2f(1)
+    alloc k := 0
+    loop k <= 22 {
+        alloc t := __fmul(bits, p10)
+        if t >= __i2f(1000000000000000) {
+            break
+        }
+        alloc w := __f2i(__fadd(t, __fdiv(__i2f(1), __i2f(2))))
+        if w > 0 and __fdiv(__i2f(w), p10) == bits {
+            return rt_whole_digits(w, k, out)
+        }
+        p10 := __fmul(p10, __i2f(10))
+        k := k + 1
+    }
+    # Steele and White's way, with whole numbers of any size: the value
+    # is r / s, and what lies less than `low` / s below it or `high` / s
+    # above it reads back as the same double.
     alloc mant := bits & F_MANT
     alloc bexp := (bits >> 52) & 2047
     alloc e := -1074
@@ -487,137 +555,114 @@ proc rt_float_digits(bits, out) {
         mant := mant | (1 << 52)
         e := bexp - 1075
     }
-    # The value is mant * 2**e = r / s.
+    # Below a power of two the doubles are twice as close.
+    alloc uneven := 0
+    if mant == (1 << 52) and bexp > 1 {
+        uneven := 1
+    }
+    # Halfway between two doubles, reading takes the even one.
+    alloc even := (mant & 1) == 0
     alloc r := bn_new(mant)
     alloc s := bn_new(1)
+    alloc low := bn_new(1)
+    bn_shl(r, 1 + uneven)
+    bn_shl(s, 1 + uneven)
     if e >= 0 {
         bn_shl(r, e)
+        bn_shl(low, e)
     } else {
         bn_shl(s, 0 - e)
     }
-    # A first guess at the power of ten, from the power of two.
+    # A guess at the power of ten, from the power of two; it can be one
+    # too low, and for the smallest numbers more than that.
     alloc nb := 0
     alloc t := mant
     loop t != 0 {
         nb := nb + 1
         t := t >> 1
     }
-    alloc k := ((nb - 1 + e) * 1233) >> 12
-    if k >= 0 {
-        bn_mul_pow10(s, k)
+    alloc x := ((nb - 1 + e) * 1233) >> 12
+    if x >= 0 {
+        bn_mul_pow10(s, x)
     } else {
-        bn_mul_pow10(r, 0 - k)
+        bn_mul_pow10(r, 0 - x)
+        bn_mul_pow10(low, 0 - x)
     }
-    # Make it exact: afterwards s <= r < 10 s.
+    alloc sum := rt_alloc(BN_SIZE)
+    # Afterwards the first digit is not zero and the value, or what it may
+    # be rounded up to, is below ten.
     loop bn_cmp(r, s) < 0 {
+        __memcpy(sum, r, BN_SIZE)
+        bn_add_high(sum, low, uneven)
+        alloc c := bn_cmp(sum, s)
+        if c > 0 or (c == 0 and even) {
+            break
+        }
         bn_mul_small(r, 10)
-        k := k - 1
+        bn_mul_small(low, 10)
+        x := x - 1
     }
-    alloc s10 := bn_new(0)
-    __memcpy(s10, s, BN_SIZE)
-    bn_mul_small(s10, 10)
-    loop bn_cmp(r, s10) >= 0 {
+    loop true {
+        __memcpy(sum, r, BN_SIZE)
+        bn_add_high(sum, low, uneven)
         bn_mul_small(s, 10)
-        bn_mul_small(s10, 10)
-        k := k + 1
+        alloc c := bn_cmp(sum, s)
+        if c < 0 or (c == 0 and even == 0) {
+            break
+        }
+        x := x + 1
     }
-    bn_free(s10)
-    alloc i := 0
-    loop i < 18 {
+    # s is ten times too large now, so every step starts by catching up.
+    alloc n := 0
+    loop true {
+        bn_mul_small(r, 10)
+        bn_mul_small(low, 10)
         alloc d := 0
         loop bn_cmp(r, s) >= 0 {
             bn_sub(r, s)
             d := d + 1
         }
-        __poke8(out + i, d)
-        bn_mul_small(r, 10)
-        i := i + 1
+        alloc below := bn_cmp(r, low)
+        __memcpy(sum, r, BN_SIZE)
+        bn_add_high(sum, low, uneven)
+        alloc above := bn_cmp(sum, s)
+        alloc down := below < 0 or (below == 0 and even)
+        alloc up := above > 0 or (above == 0 and even)
+        if up and down {
+            # Both will do: the nearer one, or the even one.
+            bn_shl(r, 1)
+            alloc c := bn_cmp(r, s)
+            up := c > 0 or (c == 0 and (d & 1) == 1)
+        }
+        if up {
+            d := d + 1
+        }
+        __poke8(out + n, d)
+        n := n + 1
+        if up or down {
+            break
+        }
     }
-    __poke8(out + 18, bn_is_zero(r) == 0)
     bn_free(r)
     bn_free(s)
-    return k
+    bn_free(low)
+    bn_free(sum)
+    rt_digits_n := n
+    return x
 }
 
-# Round the digits at `digs` (see rt_float_digits) to p of them, written
-# to `out`, halves going to the even digit as printf has it. Returns how
-# much the power of ten of the first digit went up: 0 or 1.
-proc rt_round_digits(digs, p, out) {
-    __memcpy(out, digs, p)
-    alloc next := __peek8(digs + p)
-    alloc more := 0
-    alloc i := p + 1
-    loop i <= 18 {
-        if __peek8(digs + i) != 0 {
-            more := 1
-        }
-        i := i + 1
-    }
-    alloc up := next > 5
-    if next == 5 {
-        up := more != 0 or (__peek8(out + p - 1) & 1) == 1
-    }
-    if up == 0 {
-        return 0
-    }
-    i := p - 1
-    loop i >= 0 {
-        alloc d := __peek8(out + i) + 1
-        if d < 10 {
-            __poke8(out + i, d)
-            return 0
-        }
-        __poke8(out + i, 0)
-        i := i - 1
-    }
-    # All nines: 99.9 became 100.0
-    __poke8(out, 1)
-    return 1
-}
-
-# Append p digits as plain decimal: the first digit is worth 10**x,
-# -4 <= x < p. Trailing zeros after the point are left out.
-proc rt_buf_fixed(b, digs, p, x) {
-    alloc last := p
-    loop last > 1 and __peek8(digs + last - 1) == 0 {
-        last := last - 1
-    }
-    alloc i := 0
-    if x < 0 {
-        rt_buf_byte(b, 48)
-        rt_buf_byte(b, 46)
-        i := x + 1
-        loop i < 0 {
-            rt_buf_byte(b, 48)
-            i := i + 1
-        }
-        loop i < last {
-            rt_buf_byte(b, 48 + __peek8(digs + i))
-            i := i + 1
-        }
-        return 0
-    }
-    loop i <= x {
-        rt_buf_byte(b, 48 + __peek8(digs + i))
-        i := i + 1
-    }
-    if i >= last {
-        # A whole number: say so, to keep it apart from an integer.
-        rt_buf_byte(b, 46)
-        rt_buf_byte(b, 48)
-        return 0
-    }
-    rt_buf_byte(b, 46)
-    loop i < last {
-        rt_buf_byte(b, 48 + __peek8(digs + i))
-        i := i + 1
+# b := b + the upper distance, which is twice the lower one if `uneven`
+proc bn_add_high(b, low, uneven) {
+    bn_add(b, low)
+    if uneven {
+        bn_add(b, low)
     }
     return 0
 }
 
-# Append the text of a float: the fewest digits, up to 17, that read
-# back as the same number, in plain decimal; when no plain form does
-# (very large and very small numbers), 17 digits with an exponent.
+# Append the text of a float: the fewest digits that read back as the
+# same number, in plain decimal from 0.0001 up to (not including)
+# 10**17, and outside of that with an exponent.
 proc rt_buf_float(b, bits) {
     alloc mag := bits & (F_SIGN - 1)
     if mag > F_INF {
@@ -632,65 +677,58 @@ proc rt_buf_float(b, bits) {
     if mag == 0 {
         return rt_buf_str(b, "0.0")
     }
-    # Whole numbers below 2**53 need no long arithmetic.
     alloc whole := __f2i(mag)
     if whole > 0 and whole < 1000000000000000 and __i2f(whole) == mag {
         rt_buf_int(b, whole)
         return rt_buf_str(b, ".0")
     }
-    alloc digs := rt_alloc(48)
-    alloc tmp := digs + 24
+    alloc digs := rt_alloc(24)
     alloc x := rt_float_digits(mag, digs)
-    alloc p := 1
-    loop p <= 17 {
-        alloc xp := x + rt_round_digits(digs, p, tmp)
-        if xp >= -4 and xp < p {
-            alloc w := 0
-            alloc i := 0
-            loop i < p {
-                w := w * 10 + __peek8(tmp + i)
+    alloc n := rt_digits_n
+    alloc i := 0
+    alloc plain := x >= -4 and x < 17
+    alloc point := 0                   # the point comes after this digit
+    if plain {
+        point := x
+        if x < 0 {
+            rt_buf_str(b, "0.")
+            i := x + 1
+            loop i < 0 {
+                rt_buf_byte(b, 48)
                 i := i + 1
             }
-            if rt_dec_to_float(w, xp - (p - 1)) == mag {
-                rt_buf_fixed(b, tmp, p, xp)
-                rt_free(digs, 48)
-                return 0
-            }
         }
-        p := p + 1
     }
-    alloc xp := x + rt_round_digits(digs, 17, tmp)
-    if xp >= -4 and xp < 17 {
-        rt_buf_fixed(b, tmp, 17, xp)
-        rt_free(digs, 48)
+    loop i < n or (plain and i <= x) {
+        alloc d := 0
+        if i < n {
+            d := __peek8(digs + i)
+        }
+        rt_buf_byte(b, 48 + d)
+        if i == point and i + 1 < n {
+            rt_buf_byte(b, 46)
+        }
+        i := i + 1
+    }
+    rt_free(digs, 24)
+    if plain {
+        if n <= x + 1 {
+            # A whole number: say so, to keep it apart from an integer.
+            rt_buf_str(b, ".0")
+        }
         return 0
     }
-    alloc last := 17
-    loop last > 1 and __peek8(tmp + last - 1) == 0 {
-        last := last - 1
-    }
-    rt_buf_byte(b, 48 + __peek8(tmp))
-    if last > 1 {
-        rt_buf_byte(b, 46)
-        alloc i := 1
-        loop i < last {
-            rt_buf_byte(b, 48 + __peek8(tmp + i))
-            i := i + 1
-        }
-    }
     rt_buf_byte(b, 101)
-    if xp < 0 {
+    if x < 0 {
         rt_buf_byte(b, 45)
-        xp := 0 - xp
+        x := 0 - x
     } else {
         rt_buf_byte(b, 43)
     }
-    if xp < 10 {
+    if x < 10 {
         rt_buf_byte(b, 48)
     }
-    rt_buf_int(b, xp)
-    rt_free(digs, 48)
-    return 0
+    return rt_buf_int(b, x)
 }
 
 # --- floats and whole numbers ---------------------------------------------------
