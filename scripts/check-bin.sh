@@ -46,6 +46,14 @@ for f in omg_rt.h omg_rt.js x64/core.omg x64/float.omg x64/builtins.omg x64/linu
     fi
 done
 
+# The standard library is copied as it is, so the two folders must hold
+# the same files.
+if ! std_diff=$(diff -r std bin/std 2>&1); then
+    echo "bin/std differs from std:"
+    printf '%s\n' "$std_diff" | grep -E '^(diff|Only in|Binary)' | sed 's/^/  /'
+    stale=1
+fi
+
 if [ "$stale" != 0 ]; then
     echo
     echo "Rebuild and commit the result, on Linux x86-64 (that builds omg.exe"
