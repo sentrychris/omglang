@@ -42,6 +42,29 @@ nc -l -U ./here > got < answer &
 try nc -q 1 -U ./here < question; echo "= $?"
 wait $!; cat got
 
+echo "-- the end of what is said"
+{ sleep 0.6; echo late; } | nc -l $at 47016 > count &
+sleep 0.2; seq 1 1000 | try nc -N $at 47016; echo "= $?"
+wait $!; wc -l < count
+
+echo "-- packets, without a connection"
+waits() { ss -uln | grep ":$1 " > /dev/null; }
+nc -u -l -w 1 $at 47021 > got < answer &
+try waits 47021; nc -u -w 1 $at 47021 < question; echo "= $?"
+wait $!; echo "= $?"; cat got
+nc -u -l -w 1 $at 47022 > got < /dev/null &
+seq 1 5000 > file
+try waits 47022; nc -u -q 0 $at 47022 < file; echo "= $?"
+wait $!; cmp got file && echo "the same"
+nc -u -w 2 $at 47023 < question; echo "= $?"
+nc -u -z $at 47023; echo "= $?"
+nc -u -l -k $at 47024 > got < /dev/null &
+many=$!
+try waits 47024; nc -u -z $at 47024; echo "= $?"
+for word in one two; do echo $word | nc -u -q 0 $at 47024; done
+try grep -q two got; tr -d X < got
+kill $many; wait $many 2> /dev/null
+
 echo "-- mistakes"
 nc; echo "= $?"
 nc $at; echo "= $?"
