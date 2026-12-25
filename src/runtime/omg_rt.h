@@ -5225,13 +5225,24 @@ static Value omg_builtin_stdin_read_key(void) {
 #else
 /* stdin_set_raw(on): toggle cbreak / no-echo on the controlling TTY.
  * In raw mode reads return immediately (VMIN=VTIME=0) so they pair with
- * stdin_read_key(). Caller is responsible for restoring cooked mode
- * before exit, otherwise the user's shell prompt looks weird. */
+ * stdin_read_key(). Off again, and at the end of the program, it is as it
+ * was before. */
+static struct termios omg_raw_before;
+static int omg_raw_known = 0, omg_raw_on = 0;
+
+static void omg_raw_leave(void) {
+    if (omg_raw_on) tcsetattr(0, TCSANOW, &omg_raw_before);
+    omg_raw_on = 0;
+}
+
 static Value omg_builtin_stdin_set_raw(Value v) {
     if (v.tag != OMG_BOOL) omg_panic("TypeError", "stdin_set_raw() expects a bool");
     struct termios t;
     if (tcgetattr(0, &t) != 0) omg_panic("ValueError", "stdin_set_raw: tcgetattr failed");
     if (v.v.b) {
+        if (!omg_raw_known) atexit(omg_raw_leave);
+        if (!omg_raw_on) omg_raw_before = t;
+        omg_raw_known = 1;
         /* ICANON / ECHO: standard raw-mode (line buffering / echo off).
          * ISIG: keep Ctrl-C / Ctrl-Z / Ctrl-\ from generating signals
          * — TUI apps want those as plain bytes (e.g. ^Z for undo).
@@ -5243,11 +5254,14 @@ static Value omg_builtin_stdin_set_raw(Value v) {
         t.c_iflag &= ~IXON;
         t.c_cc[VMIN] = 0;
         t.c_cc[VTIME] = 0;
+    } else if (omg_raw_known) {
+        t = omg_raw_before;
     } else {
         t.c_lflag |= ICANON | ECHO | ISIG | IEXTEN;
         t.c_iflag |= IXON;
     }
     if (tcsetattr(0, TCSANOW, &t) != 0) omg_panic("ValueError", "stdin_set_raw: tcsetattr failed");
+    omg_raw_on = v.v.b;
     return omg_none();
 }
 
@@ -5559,146 +5573,6 @@ static Value omg_builtin_terminal_group1(Value group) {
 #endif
     return former;
 }
-
-/* === Pseudo-terminal primitives ========================================
- *
- * Five tiny shims around forkpty / read / write / close / TIOCSWINSZ
- * so OMG programs can embed an interactive child (a shell, less,
- * vim, etc.). The master fd is always set non-blocking — pty_read
- * polls cheaply and returns "" when no data is available, so the
- * caller can multiplex with stdin in a single loop.
- *
- * The whole pty package is mirrored in rust/src/vm/builtins.rs;
- * keep them in sync.
- */
-
-#ifdef _WIN32
-/* Windows has no forkpty. Same answers as the Rust runtime gives there:
- * spawn and write raise, read reports end-of-file, close and resize do
- * nothing. A program can probe with try / except. */
-static Value omg_builtin_pty_spawn(Value v) {
-    if (v.tag != OMG_LIST) omg_panic("TypeError", "pty_spawn() expects a list");
-    omg_panic("ValueError", "pty_spawn(): pseudo-terminals are not supported on Windows");
-    return omg_none();
-}
-
-static Value omg_builtin_pty_read(Value fd_v) {
-    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_read() expects an int fd");
-    return omg_bool(0);
-}
-
-static Value omg_builtin_pty_write(Value fd_v, Value s_v) {
-    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_write() fd must be int");
-    if (s_v.tag != OMG_STR)  omg_panic("TypeError", "pty_write() data must be string");
-    omg_panic("ValueError", "pty_write(): pseudo-terminals are not supported on Windows");
-    return omg_none();
-}
-
-static Value omg_builtin_pty_close(Value fd_v) {
-    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects an int fd");
-    return omg_none();
-}
-
-static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
-    if (fd_v.tag != OMG_INT)   omg_panic("TypeError", "pty_resize() fd must be int");
-    if (rows_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() rows must be int");
-    if (cols_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() cols must be int");
-    return omg_none();
-}
-#else
-/* In a program that is about to start in a terminal of its own. macOS
- * throws away what such a program wrote last when it ends before that was
- * read, unless it has opened its terminal by this name once: then it ends
- * when all is read, or when nobody has the other side any more. */
-static void omg_pty_keep(void) {
-#ifdef __APPLE__
-    int fd = open("/dev/tty", O_WRONLY);
-    if (fd >= 0) close(fd);
-#endif
-}
-
-static Value omg_builtin_pty_spawn(Value v) {
-    char **argv = omg_argv_of(v, "pty_spawn");
-
-    int master;
-    pid_t pid = forkpty(&master, NULL, NULL, NULL);
-    if (pid < 0) {
-        free(argv);
-        omg_panic("ValueError", "pty_spawn(): forkpty failed");
-    }
-    if (pid == 0) {
-        /* Child. Set TERM, exec, and _exit on failure so we don't
-         * unwind back into the OMG runtime. */
-        omg_pty_keep();
-        omg_sig_release(0, 1);
-        setenv("TERM", "xterm-256color", 1);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    /* Parent: master fd non-blocking so pty_read() can poll. */
-    int flags = fcntl(master, F_GETFL, 0);
-    fcntl(master, F_SETFL, flags | O_NONBLOCK);
-    fcntl(master, F_SETFD, FD_CLOEXEC);
-    free(argv);
-    return omg_int((int64_t)master);
-}
-
-/* Non-blocking read from the master fd. Three return shapes:
- *   - OMG_STR with bytes: data delivered
- *   - OMG_STR empty:      no data right now, try again later
- *   - OMG_BOOL false:     EOF / error (child closed) */
-static Value omg_builtin_pty_read(Value fd_v) {
-    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_read() expects an int fd");
-    char buf[4096];
-    ssize_t n;
-    do { n = read((int)fd_v.v.i, buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
-    if (n > 0) {
-        return omg_str_n(buf, (size_t)n);
-    }
-    if (n == 0) {
-        return omg_bool(0);
-    }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        return omg_str_n_chars("", 0, 0);
-    }
-    return omg_bool(0);
-}
-
-/* Write bytes to the master fd. Returns the number of bytes written
- * (may be short if the pty buffer is full). */
-static Value omg_builtin_pty_write(Value fd_v, Value s_v) {
-    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_write() fd must be int");
-    if (s_v.tag != OMG_STR)  omg_panic("TypeError", "pty_write() data must be string");
-    ssize_t n;
-    do { n = write((int)fd_v.v.i, s_v.v.s->data, s_v.v.s->len); } while (n < 0 && errno == EINTR);
-    if (n < 0) {
-        /* The program takes no more for now. */
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return omg_int(0);
-        omg_panicf("ValueError", "pty_write: %s (os error %d)", strerror(errno), errno);
-    }
-    return omg_int((int64_t)n);
-}
-
-static Value omg_builtin_pty_close(Value fd_v) {
-    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects an int fd");
-    close((int)fd_v.v.i);
-    return omg_none();
-}
-
-/* TIOCSWINSZ + SIGWINCH: the child re-reads dimensions and reflows. */
-static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
-    if (fd_v.tag != OMG_INT)   omg_panic("TypeError", "pty_resize() fd must be int");
-    if (rows_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() rows must be int");
-    if (cols_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() cols must be int");
-    struct winsize ws;
-    ws.ws_row = (unsigned short)rows_v.v.i;
-    ws.ws_col = (unsigned short)cols_v.v.i;
-    ws.ws_xpixel = 0;
-    ws.ws_ypixel = 0;
-    ioctl((int)fd_v.v.i, TIOCSWINSZ, &ws);
-    return omg_none();
-}
-#endif /* _WIN32 */
 
 /* subprocess(argv): run a program and wait for it. argv is a list of
  * strings; argv[0] is the program (looked up on PATH), the rest are its
@@ -6417,38 +6291,6 @@ static Value omg_builtin_file_set_mtime(Value path, Value ms_v) {
     return omg_none();
 }
 
-/* terminal_size(n): [rows, columns] of the terminal that stream n of the
- * program is (0 its input, 1 its output, 2 its errors), or none when it
- * is something else. */
-static Value omg_builtin_terminal_size(Value n) {
-    if (n.tag != OMG_INT) omg_panic("TypeError", "terminal_size() expects 0, 1 or 2");
-    if (n.v.i < 0 || n.v.i > 2) omg_panic("ValueError", "terminal_size() expects 0, 1 or 2");
-    int64_t rows, cols;
-#ifdef _WIN32
-    HANDLE h = GetStdHandle(n.v.i == 0 ? STD_INPUT_HANDLE : n.v.i == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
-    if (n.v.i == 0) {
-        /* The one for input does not know: the one on the screen is asked. */
-        DWORD mode;
-        if (!GetConsoleMode(h, &mode)) return omg_none();
-        h = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, 0, NULL);
-    }
-    CONSOLE_SCREEN_BUFFER_INFO info;
-    int ok = GetConsoleScreenBufferInfo(h, &info);
-    if (n.v.i == 0 && h != INVALID_HANDLE_VALUE) CloseHandle(h);
-    if (!ok) return omg_none();
-    rows = info.srWindow.Bottom - info.srWindow.Top + 1;
-    cols = info.srWindow.Right - info.srWindow.Left + 1;
-#else
-    struct winsize ws;
-    if (ioctl((int)n.v.i, TIOCGWINSZ, &ws) != 0) return omg_none();
-    rows = ws.ws_row;
-    cols = ws.ws_col;
-#endif
-    Value two[2] = { omg_int(rows), omg_int(cols) };
-    return omg_list_build(two, 2);
-}
-
 /* disk_space(path): how large the disk is that a path is on, how much of
  * it is in use, and how much this user can still write, in bytes; then
  * how many files it can hold and can still take (0 on Windows, which has
@@ -7002,7 +6844,8 @@ static const char *omg_sock_errstr(void) { return strerror(errno); }
 static void omg_sock_init(void) {}
 #endif
 
-enum { OMG_H_CONN, OMG_H_LISTENER, OMG_H_READ, OMG_H_WRITE, OMG_H_FILE, OMG_H_UDP };
+enum { OMG_H_CONN, OMG_H_LISTENER, OMG_H_READ, OMG_H_WRITE, OMG_H_FILE, OMG_H_UDP,
+       OMG_H_PTY /* our end of a terminal that this program made */ };
 #define OMG_IS_SOCK(kind) ((kind) <= OMG_H_LISTENER || (kind) == OMG_H_UDP)
 
 typedef struct {
@@ -7565,6 +7408,7 @@ static int64_t omg_pipe_read(const OmgTcpEntry *e, void *buf, size_t n) {
     for (;;) {
         ssize_t got = read(e->fd, buf, n);
         if (got >= 0) return (int64_t)got;
+        if (errno == EIO && e->kind == OMG_H_PTY) return 0;     /* how Linux says that all is closed */
         if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
         if (errno != EINTR) return -1;
     }
@@ -7615,6 +7459,339 @@ static void omg_pipe_close(omg_sock_t fd) {
 #else
     close(fd);
 #endif
+}
+
+/* === Pseudo-terminal primitives ========================================
+ *
+ * Five tiny shims around forkpty / read / write / close / TIOCSWINSZ
+ * so OMG programs can embed an interactive child (a shell, less,
+ * vim, etc.). The master fd is set non-blocking — pty_read
+ * polls cheaply and returns "" when no data is available, so the
+ * caller can multiplex with stdin in a single loop.
+ *
+ * The handle of a terminal is from the table of the sockets and pipes, so
+ * that tcp_poll, tcp_read, tcp_write and tcp_close know it too.
+ */
+
+#ifdef _WIN32
+/* Windows has no forkpty. Same answers as the Rust runtime gives there:
+ * spawn and write raise, read reports end-of-file, close and resize do
+ * nothing. A program can probe with try / except. */
+static Value omg_builtin_pty_spawn(Value v) {
+    if (v.tag != OMG_LIST) omg_panic("TypeError", "pty_spawn() expects a list");
+    omg_panic("ValueError", "pty_spawn(): pseudo-terminals are not supported on Windows");
+    return omg_none();
+}
+
+static Value omg_builtin_pty_read(Value fd_v) {
+    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_read() expects the handle of a terminal");
+    return omg_bool(0);
+}
+
+static Value omg_builtin_pty_write(Value fd_v, Value s_v) {
+    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_write() terminal must be int");
+    if (s_v.tag != OMG_STR)  omg_panic("TypeError", "pty_write() data must be string");
+    omg_panic("ValueError", "pty_write(): pseudo-terminals are not supported on Windows");
+    return omg_none();
+}
+
+static Value omg_builtin_pty_close(Value fd_v) {
+    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
+    return omg_none();
+}
+
+static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
+    if (fd_v.tag != OMG_INT)   omg_panic("TypeError", "pty_resize() terminal must be int");
+    if (rows_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() rows must be int");
+    if (cols_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() cols must be int");
+    return omg_none();
+}
+#else
+/* In a program that is about to start in a terminal of its own. macOS
+ * throws away what such a program wrote last when it ends before that was
+ * read, unless it has opened its terminal by this name once: then it ends
+ * when all is read, or when nobody has the other side any more. */
+static void omg_pty_keep(void) {
+#ifdef __APPLE__
+    int fd = open("/dev/tty", O_WRONLY);
+    if (fd >= 0) close(fd);
+#endif
+}
+
+/* The descriptor of a terminal that this program made, or -1, which the
+ * system takes for one that is closed. */
+static int omg_pty_of(Value h) {
+    OmgTcpEntry *e = omg_tcp_get(h.v.i);
+    return e && e->kind == OMG_H_PTY ? e->fd : -1;
+}
+
+static Value omg_builtin_pty_spawn(Value v) {
+    char **argv = omg_argv_of(v, "pty_spawn");
+
+    int master;
+    pid_t pid = forkpty(&master, NULL, NULL, NULL);
+    if (pid < 0) {
+        free(argv);
+        omg_panic("ValueError", "pty_spawn(): forkpty failed");
+    }
+    if (pid == 0) {
+        /* Child. Set TERM, exec, and _exit on failure so we don't
+         * unwind back into the OMG runtime. */
+        omg_pty_keep();
+        omg_sig_release(0, 1);
+        setenv("TERM", "xterm-256color", 1);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    /* Parent: master fd non-blocking so pty_read() can poll. */
+    int flags = fcntl(master, F_GETFL, 0);
+    fcntl(master, F_SETFL, flags | O_NONBLOCK);
+    fcntl(master, F_SETFD, FD_CLOEXEC);
+    free(argv);
+    return omg_int((int64_t)omg_tcp_alloc(master, OMG_H_PTY));
+}
+
+/* Non-blocking read from the master fd. Three return shapes:
+ *   - OMG_STR with bytes: data delivered
+ *   - OMG_STR empty:      no data right now, try again later
+ *   - OMG_BOOL false:     EOF / error (child closed) */
+static Value omg_builtin_pty_read(Value fd_v) {
+    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_read() expects the handle of a terminal");
+    char buf[4096];
+    ssize_t n;
+    do { n = read(omg_pty_of(fd_v), buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
+    if (n > 0) {
+        return omg_str_n(buf, (size_t)n);
+    }
+    if (n == 0) {
+        return omg_bool(0);
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return omg_str_n_chars("", 0, 0);
+    }
+    return omg_bool(0);
+}
+
+/* Write bytes to the master fd. Returns the number of bytes written
+ * (may be short if the pty buffer is full). */
+static Value omg_builtin_pty_write(Value fd_v, Value s_v) {
+    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_write() terminal must be int");
+    if (s_v.tag != OMG_STR)  omg_panic("TypeError", "pty_write() data must be string");
+    ssize_t n;
+    do { n = write(omg_pty_of(fd_v), s_v.v.s->data, s_v.v.s->len); } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        /* The program takes no more for now. */
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return omg_int(0);
+        omg_panicf("ValueError", "pty_write: %s (os error %d)", strerror(errno), errno);
+    }
+    return omg_int((int64_t)n);
+}
+
+static Value omg_builtin_pty_close(Value fd_v) {
+    if (fd_v.tag != OMG_INT) omg_panic("TypeError", "pty_close() expects the handle of a terminal");
+    if (omg_pty_of(fd_v) >= 0) {
+        OmgTcpEntry *e = omg_tcp_get(fd_v.v.i);
+        close(e->fd);
+        e->used = 0;
+    }
+    return omg_none();
+}
+
+/* TIOCSWINSZ + SIGWINCH: the child re-reads dimensions and reflows. */
+static void omg_pty_size(int fd, int64_t rows, int64_t cols) {
+    struct winsize ws;
+    ws.ws_row = (unsigned short)rows;
+    ws.ws_col = (unsigned short)cols;
+    ws.ws_xpixel = 0;
+    ws.ws_ypixel = 0;
+    ioctl(fd, TIOCSWINSZ, &ws);
+}
+
+static Value omg_builtin_pty_resize(Value fd_v, Value rows_v, Value cols_v) {
+    if (fd_v.tag != OMG_INT)   omg_panic("TypeError", "pty_resize() terminal must be int");
+    if (rows_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() rows must be int");
+    if (cols_v.tag != OMG_INT) omg_panic("TypeError", "pty_resize() cols must be int");
+    omg_pty_size(omg_pty_of(fd_v), rows_v.v.i, cols_v.v.i);
+    return omg_none();
+}
+#endif /* _WIN32 */
+
+/* === Terminals ============================================================ */
+
+/* The descriptor of the terminal that a program means: stream 0, 1 or 2 of
+ * the program, the handle of a terminal that it made, or the path of one.
+ * What had to be opened for that goes to *opened, or -1. */
+static int omg_terminal_of(Value v, int *opened, const char *expects) {
+    *opened = -1;
+    if (v.tag == OMG_INT) {
+        if (v.v.i >= 0 && v.v.i <= 2) return (int)v.v.i;
+        OmgTcpEntry *e = omg_tcp_get(v.v.i);
+        if (!e || OMG_IS_SOCK(e->kind)) omg_panic("ValueError", expects);
+        return (int)e->fd;
+    }
+    int at;
+    const char *full = omg_path_arg(v, &at, expects);
+    int own = omg_own_stream(full);
+    if (own >= 0) return own;
+#ifdef _WIN32
+    omg_panicf("ValueError", "cannot open '%s': (os error %d)", full, ERROR_NOT_SUPPORTED);
+#else
+    /* It does not become the terminal of this program, and nobody waits
+     * for a modem. */
+    *opened = omg_os_openat(at, full, O_RDONLY | O_NOCTTY | O_NONBLOCK, 0);
+    if (*opened < 0) {
+        omg_panicf("ValueError", "cannot open '%s': %s (os error %d)", full, strerror(errno), errno);
+    }
+#endif
+    return *opened;
+}
+
+#ifndef _WIN32
+/* Its settings: four numbers and the characters with a meaning. On Linux as
+ * the kernel has them, whatever the C library makes of them. */
+#ifdef __linux__
+#define OMG_TERMIOS_CHARS 19
+typedef struct {
+    unsigned int c_iflag, c_oflag, c_cflag, c_lflag;
+    unsigned char c_line, c_cc[OMG_TERMIOS_CHARS];
+    unsigned char room[64];
+} OmgTermios;
+#define OMG_TERMIOS_GET(fd, t) ioctl(fd, TCGETS, t)
+#define OMG_TERMIOS_SET(fd, t) ioctl(fd, TCSETSW, t)
+#else
+#define OMG_TERMIOS_CHARS NCCS
+typedef struct termios OmgTermios;
+#define OMG_TERMIOS_GET(fd, t) tcgetattr(fd, t)
+#define OMG_TERMIOS_SET(fd, t) tcsetattr(fd, TCSADRAIN, t)
+#endif
+#endif
+
+/* terminal_settings(which): how a terminal treats what is typed and written,
+ * as a dict of the numbers that the system has for it: `input`, `output`,
+ * `control` and `local` with a bit for each setting, and `chars`, the keys
+ * with a meaning. none for what is no terminal. */
+#define OMG_TERMINAL_SETTINGS "terminal_settings() expects 0, 1, 2, a terminal or the path of one"
+static Value omg_builtin_terminal_settings(Value which) {
+    int opened, fd = omg_terminal_of(which, &opened, OMG_TERMINAL_SETTINGS);
+#ifdef _WIN32
+    (void)fd;
+    omg_panicf("ValueError", "terminal_settings: (os error %d)", ERROR_NOT_SUPPORTED);
+    return omg_none();
+#else
+    OmgTermios t;
+    memset(&t, 0, sizeof(t));
+    int r = OMG_TERMIOS_GET(fd, &t);
+    if (opened >= 0) close(opened);
+    if (r != 0) return omg_none();
+    Value out;
+    out.tag = OMG_DICT;
+    out.v.d = omg_dict_alloc();
+    omg_dict_set(out.v.d, "input", omg_int((int64_t)t.c_iflag));
+    omg_dict_set(out.v.d, "output", omg_int((int64_t)t.c_oflag));
+    omg_dict_set(out.v.d, "control", omg_int((int64_t)t.c_cflag));
+    omg_dict_set(out.v.d, "local", omg_int((int64_t)t.c_lflag));
+    omg_dict_set(out.v.d, "chars", omg_bytes_from(t.c_cc, OMG_TERMIOS_CHARS));
+    return out;
+#endif
+}
+
+/* terminal_settings(which, changes): change some of them, once all that was
+ * written before is out. They stay when the program ends. */
+static Value omg_builtin_terminal_settings2(Value which, Value changes) {
+    if (changes.tag != OMG_DICT) omg_panic("TypeError", "terminal_settings() expects (which, changes: dict)");
+    static const char *const names[5] = { "input", "output", "control", "local", "chars" };
+    int changed[5] = { 0, 0, 0, 0, 0 };
+    int64_t to[4] = { 0, 0, 0, 0 };
+#ifdef _WIN32
+    enum { OMG_TERMIOS_CHARS = 19 };
+#endif
+    unsigned char chars[OMG_TERMIOS_CHARS];
+    for (int i = 0; i < changes.v.d->used; i++) {
+        const OmgDictEntry *entry = &changes.v.d->entries[i];
+        Value v = entry->val;
+        int what = 0;
+        if (!entry->key) continue;
+        while (what < 5 && strcmp(entry->key, names[what]) != 0) what++;
+        if (what == 5) omg_panic("ValueError", "terminal_settings: it changes input, output, control, local and chars");
+        changed[what] = 1;
+        if (what < 4) {
+            if (v.tag != OMG_INT) omg_panic("TypeError", "terminal_settings: input, output, control and local are ints");
+            if (v.v.i < 0 || v.v.i > 0xFFFFFFFFLL) {
+                omg_panic("ValueError", "terminal_settings: input, output, control and local have 32 bits");
+            }
+            to[what] = v.v.i;
+            continue;
+        }
+        if (v.tag != OMG_LIST && v.tag != OMG_BYTES) {
+            omg_panic("TypeError", "terminal_settings: chars is a list of bytes (0-255)");
+        }
+        if ((v.tag == OMG_BYTES ? (int64_t)v.v.y->len : (int64_t)v.v.l->len) != OMG_TERMIOS_CHARS) {
+            omg_panic("ValueError", "terminal_settings: chars has as many bytes as the system gives");
+        }
+        for (int k = 0; k < OMG_TERMIOS_CHARS; k++) {
+            Value b = v.tag == OMG_BYTES ? omg_int(v.v.y->data[k]) : v.v.l->items[k];
+            if (b.tag != OMG_INT || b.v.i < 0 || b.v.i > 255) {
+                omg_panic("TypeError", "terminal_settings: chars is a list of bytes (0-255)");
+            }
+            chars[k] = (unsigned char)b.v.i;
+        }
+    }
+    int opened, fd = omg_terminal_of(which, &opened, OMG_TERMINAL_SETTINGS);
+#ifdef _WIN32
+    (void)fd; (void)to; (void)chars; (void)changed;
+    omg_panicf("ValueError", "terminal_settings: (os error %d)", ERROR_NOT_SUPPORTED);
+#else
+    fflush(stdout);
+    OmgTermios t;
+    memset(&t, 0, sizeof(t));
+    int r = OMG_TERMIOS_GET(fd, &t);
+    if (r == 0) {
+        if (changed[0]) t.c_iflag = to[0];
+        if (changed[1]) t.c_oflag = to[1];
+        if (changed[2]) t.c_cflag = to[2];
+        if (changed[3]) t.c_lflag = to[3];
+        if (changed[4]) memcpy(t.c_cc, chars, OMG_TERMIOS_CHARS);
+        do { r = OMG_TERMIOS_SET(fd, &t); } while (r != 0 && errno == EINTR);
+    }
+    int e = errno;
+    if (opened >= 0) close(opened);
+    if (r != 0) omg_panicf("ValueError", "terminal_settings: %s (os error %d)", strerror(e), e);
+#endif
+    return omg_none();
+}
+
+/* terminal_size(which): [rows, columns] of a terminal: the one that stream
+ * 0, 1 or 2 of the program is, one that it made, or the one of that path.
+ * none when it is something else. */
+static Value omg_builtin_terminal_size(Value which) {
+    int opened, fd = omg_terminal_of(which, &opened, "terminal_size() expects 0, 1, 2, a terminal or the path of one");
+    int64_t rows, cols;
+#ifdef _WIN32
+    if (fd > 2) return omg_none();
+    HANDLE h = GetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+    if (fd == 0) {
+        /* The one for input does not know: the one on the screen is asked. */
+        DWORD mode;
+        if (!GetConsoleMode(h, &mode)) return omg_none();
+        h = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL, OPEN_EXISTING, 0, NULL);
+    }
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    int ok = GetConsoleScreenBufferInfo(h, &info);
+    if (fd == 0 && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (!ok) return omg_none();
+    rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+    cols = info.srWindow.Right - info.srWindow.Left + 1;
+#else
+    struct winsize ws;
+    int r = ioctl(fd, TIOCGWINSZ, &ws);
+    if (opened >= 0) close(opened);
+    if (r != 0) return omg_none();
+    rows = ws.ws_row;
+    cols = ws.ws_col;
+#endif
+    Value two[2] = { omg_int(rows), omg_int(cols) };
+    return omg_list_build(two, 2);
 }
 
 /* tcp_read(h, max): up to max bytes, as soon as there are any; an empty
@@ -8027,7 +8204,8 @@ static Value omg_builtin_audio_close(Value a) {
 /* tcp_poll(reads, writes, timeout_ms): wait until a handle in `reads`
  * has something to take (data, the end of the stream, or for a
  * listener a connection), or one in `writes` has room to send, or the
- * time is up. They can be sockets, pipes and open files. A negative timeout waits without limit; 0 only looks.
+ * time is up. They can be sockets, pipes, open files and terminals that
+ * the program made. A negative timeout waits without limit; 0 only looks.
  * Returns [readable, writable], the handles that are ready in the
  * order given. A socket in trouble counts as ready, so that the read
  * or write that follows finds out. Ends early when the program is
@@ -9302,7 +9480,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
         if (!omg_pty_open(&master, &slave)) {
             omg_panicf("ValueError", "process_start: cannot make a terminal: %s (os error %d)", strerror(errno), errno);
         }
-        if (rows.v.i > 0 || cols.v.i > 0) omg_builtin_pty_resize(omg_int(master), rows, cols);
+        if (rows.v.i > 0 || cols.v.i > 0) omg_pty_size(master, rows.v.i, cols.v.i);
         for (int i = 0; i < 3; i++) {
             io[i].kind = OMG_IO_HANDLE;
             io[i].fd = slave;
@@ -9360,7 +9538,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
     out.v.d = omg_dict_alloc();
     omg_dict_set(out.v.d, "process", omg_int(OMG_PROC_BASE + h + 1));
     omg_dict_set(out.v.d, "pid", omg_int(pid));
-    if (pty) omg_dict_set(out.v.d, "pty", omg_int(master));
+    if (pty) omg_dict_set(out.v.d, "pty", omg_int((int64_t)omg_tcp_alloc(master, OMG_H_PTY)));
     for (int i = 0; i < 3; i++) {
         omg_dict_set(out.v.d, names[i], io[i].ours == OMG_NO_FD ? omg_none()
                      : omg_int((int64_t)omg_tcp_alloc(io[i].ours, i == 0 ? OMG_H_WRITE : OMG_H_READ)));
@@ -10867,6 +11045,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "disk_space") == 0)      return omg_builtin_disk_space(a[0]);
         if (strcmp(n, "link_target") == 0)     return omg_builtin_link_target(a[0]);
         if (strcmp(n, "terminal_size") == 0)   return omg_builtin_terminal_size(a[0]);
+        if (strcmp(n, "terminal_settings") == 0) return omg_builtin_terminal_settings(a[0]);
         if (strcmp(n, "umask") == 0)           return omg_builtin_umask1(a[0]);
         if (strcmp(n, "time_set") == 0)        return omg_builtin_time_set(a[0]);
         if (strcmp(n, "clock_adjust") == 0)    return omg_builtin_clock_adjust(a[0]);
@@ -10932,6 +11111,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "tcp_listen") == 0)  return omg_builtin_tcp_listen(a[0], a[1]);
         if (strcmp(n, "udp_open") == 0)    return omg_builtin_udp_open(a[0], a[1]);
         if (strcmp(n, "udp_set") == 0)     return omg_builtin_udp_set(a[0], a[1]);
+        if (strcmp(n, "terminal_settings") == 0) return omg_builtin_terminal_settings2(a[0], a[1]);
         if (strcmp(n, "udp_recv") == 0)    return omg_builtin_udp_recv(a[0], a[1]);
         if (strcmp(n, "tcp_connect") == 0) return omg_builtin_tcp_connect(a[0], a[1]);
         if (strcmp(n, "value_to_bytes") == 0) return omg_builtin_value_to_bytes2(a[0], a[1]);

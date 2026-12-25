@@ -823,8 +823,10 @@ file_close(home)
 | `process_event(p, ms)`, `process_signal(pid, name)`, `signal_action(name[, how])`, `signals_seen()`, `terminal_group([group])` | [signals and job control](#signals-and-job-control) |
 | `user_ids()` | `{uid, gid, groups}` this program runs as (the effective ones); ValueError on Windows |
 | `fork()` | Unix fork; ValueError on Windows |
-| `pty_spawn(argv)`, `pty_read(fd)`, `pty_write(fd, s)`, `pty_resize(fd, rows, cols)`, `pty_close(fd)` | pseudo-terminals (Unix only, not in JS). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. With a directory, an environment or a size: `process_start` with `pty` |
-| `terminal_size(n)` | `[rows, columns]` of the terminal behind stdin (0), stdout (1) or stderr (2); `none` when it is no terminal |
+| `pty_spawn(argv)`, `pty_read(h)`, `pty_write(h, s)`, `pty_resize(h, rows, cols)`, `pty_close(h)` | pseudo-terminals (Unix only, not in JS). `pty_read` gives `""` when there is nothing new and `false` at the end; `pty_write` how much was taken, 0 when the program takes no more for now. `tcp_poll`, `tcp_read` (`[]` at the end), `tcp_write` and `tcp_close` take the handle too. With a directory, an environment or a size: `process_start` with `pty` |
+| `terminal_size(t)` | `[rows, columns]` of a terminal: the one behind stdin (0), stdout (1) or stderr (2), one from `pty`, or a path such as `"/dev/tty"`; `none` when it is no terminal |
+| `terminal_settings(t)` | its settings as the system has them (`man termios`), `{input, output, control, local, chars}`: four Ints with a bit for each setting, and the keys with a meaning as a byte list; `none` when it is no terminal. The bits differ between Linux and macOS |
+| `terminal_settings(t, changes)` | change any of them, once what was written before is out. They stay when the program ends (what `stdin_set_raw` changed does not). ValueError without a terminal; none of it on Windows or in JavaScript |
 | `exit(code)`, `exit_with_error(msg)`, `getpid()` | |
 | `env_get(name)` | value of environment variable `name` as a string, or `none` if unset (or invalid name) |
 | `executable_path()` | path of the running native executable, `false` where there is none |
@@ -905,9 +907,9 @@ messages of ping, with the port 0. The last four are for Linux and OMG OS:
 a ValueError elsewhere.
 `dns_lookup(name)` gives the addresses of a name as strings, IPv4 first,
 and raises a ValueError when it has none.
-`tcp_read`, `tcp_write` and `tcp_poll` also take the pipes of
-`process_start` and the handles of open files; `tcp_nonblocking` and
-`tcp_close` take the pipes.
+`tcp_read`, `tcp_write` and `tcp_poll` also take the pipes and the `pty`
+of `process_start` and the handles of open files; `tcp_nonblocking` and
+`tcp_close` take the pipes and the `pty`, which starts out not waiting.
 
 `window_open(title, w, h)`, `window_draw(win, pixels, width)` (one Int
 `0xRRGGBB` per pixel, plain list), `window_poll(win)` (every key and

@@ -444,8 +444,9 @@ path at the same moment, one gets it (not promised on Windows).
 
 `tcp_read`, `tcp_write` and `tcp_poll` take more than sockets: the pipes
 of a program started with
-[`process_start`](03-language-tour.md#starting-programs), and the
-handles of open files. A file is always ready.
+[`process_start`](03-language-tour.md#starting-programs), the terminal
+that it was given with `pty`, and the handles of open files. A file is
+always ready.
 
 A non-blocking client is the same loop pointed the other way;
 `tools/dev/http-bench.omg` is one in 400 lines.
