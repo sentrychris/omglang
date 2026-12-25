@@ -22,6 +22,7 @@ side_item() {
         bad) fail "three" ;;
         quits) pass "four"; exit 0 ;;
         slow) sleep 0.5; pass "five" ;;
+        hangs) pass "six"; echo "$(sh -c 'sleep 60; echo' | cat)" ;;
     esac
 }
 # In a subshell, so that the failures made on purpose stay out of the
@@ -41,6 +42,18 @@ assert_eq "what they print is shown in order" "five one two three four quits" \
     "$(sed -n 's/^  [^ ]* \([a-z]*\).*/\1/p' "$TMPDIR_TEST/side.out" | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "one at a time gives the same" "4 tests, 4 passed, 0 failed" \
     "$(OMG_TEST_JOBS=1 side_counts good good)"
+assert_eq "one that hangs is ended, and the others go on" \
+    '3 tests, 2 passed, 1 failed\n  - hangs was ended after 2 seconds' \
+    "$(OMG_TEST_LIMIT=2 OMG_TEST_JOBS=1 side_counts hangs good)"
+assert_eq "what it did is shown" "six yes" \
+    "$(sed -n 's/^  [^ ]* \(six\).*/\1/p' "$TMPDIR_TEST/side.out") $(grep -q 'sleep' "$TMPDIR_TEST/side.out" && echo yes)"
+
+section "A command that has to come to an end (within in tests/lib.sh)"
+
+assert_eq "its output, input and exit code" "got abc 7" \
+    "$(echo abc | (within 20 sh -c 'read x; echo "got $x"; exit 7'; echo $?) | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "one that takes longer is ended with what it started" "hello 124" \
+    "$( (within 1 sh -c 'echo hello; sleep 60 | cat'; echo $?) | sed -n '1p;$p' | tr '\n' ' ' | sed 's/ $//')"
 
 section "The compiler that does not compile twice (scripts/cc-cache/cc)"
 

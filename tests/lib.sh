@@ -199,6 +199,67 @@ require_native_toolchain() {
     fi
 }
 
+# `tree_of PID`: a line of `ps` for that process and each one below it.
+tree_of() {
+    ps -ef 2>/dev/null | awk -v root="$1" '
+        $2 ~ /^[0-9]+$/ { parent[$2] = $3; line[$2] = $0; pids[++n] = $2 }
+        END {
+            for (i = 1; i <= n; i++) {
+                p = pids[i]
+                for (up = 0; p != root && (p in parent) && up < 100; up++) p = parent[p]
+                if (p == root) print line[pids[i]]
+            }
+        }'
+}
+
+# `end_tree PID`: say what that process was doing, and end it with all it
+# started. Programs that are not Cygwin's have no parent in its `ps`;
+# `taskkill` finds those.
+end_tree() {
+    local tree pid win
+    tree=$(tree_of "$1")
+    echo "      still running:"
+    printf '%s\n' "$tree" | cut -c1-200 | sed 's/^/        /'
+    for pid in "$1" $(printf '%s\n' "$tree" | awk '{ print $2 }'); do
+        if [ -n "$OMG_WINDOWS" ] && win=$(cat "/proc/$pid/winpid" 2>/dev/null); then
+            taskkill //F //T //PID "$win" >/dev/null 2>&1
+        fi
+        kill -9 "$pid" 2>/dev/null
+    done
+}
+
+# `within SECONDS COMMAND...`: run a command that has to come to an end.
+# One that takes longer is ended, with what it started; the output says
+# so, and the exit code is 124. (macOS has no `timeout`.)
+within() {
+    local limit="$1" pid watch code
+    shift
+    "$@" <&0 &
+    pid=$!
+    (
+        i=0
+        while [ "$i" -lt "$limit" ]; do
+            sleep 1
+            kill -0 "$pid" 2>/dev/null || exit 0
+            i=$((i+1))
+        done
+        echo "      ended after $limit seconds"
+        end_tree "$pid"
+        exit 99
+    ) > "$TMPDIR_TEST/within.$pid" 2>/dev/null &
+    watch=$!
+    wait "$pid" 2>/dev/null
+    code=$?
+    kill "$watch" 2>/dev/null
+    wait "$watch" 2>/dev/null
+    if [ $? -eq 99 ]; then
+        cat "$TMPDIR_TEST/within.$pid"
+        code=124
+    fi
+    rm -f "$TMPDIR_TEST/within.$pid"
+    return "$code"
+}
+
 # How many things `side_by_side` does at once: one for each processor,
 # or what OMG_TEST_JOBS says.
 test_jobs() {
@@ -214,10 +275,13 @@ test_jobs() {
 # of its own; what the calls print is shown in the order of the items,
 # and their counts are added to ours. The items must not need each other
 # or write to the same files. A call that ends without reporting its
-# counts (a suite that exits, a shell that crashes) is a failed test.
+# counts (a suite that exits, a shell that crashes) is a failed test, and
+# so is one that takes longer than OMG_TEST_LIMIT seconds: it is ended,
+# and what it had printed and was doing is shown.
 SIDE_PIDS=""
 side_by_side() {
     local call="$1" jobs dir worker i item counts tests passed failed
+    local limit="${OMG_TEST_LIMIT:-1500}"
     shift
     jobs=$(test_jobs)
     dir=$(mktemp -d "$TMPDIR_TEST/side.XXXXXX")
@@ -235,6 +299,10 @@ side_by_side() {
         # A worker that was killed leaves its item unfinished for good.
         until [ -e "$dir/$i/done" ]; do
             kill -0 $SIDE_PIDS 2>/dev/null || break
+            if [ -s "$dir/$i/pid" ] && [ ! -e "$dir/$i/late" ] &&
+                [ $((SECONDS - $(cat "$dir/$i/started"))) -ge "$limit" ]; then
+                end_tree "$(cat "$dir/$i/pid")" > "$dir/$i/late"
+            fi
             sleep 0.1
         done
         cat "$dir/$i/out" 2>/dev/null
@@ -244,6 +312,8 @@ side_by_side() {
             PASS_COUNT=$((PASS_COUNT+passed))
             FAIL_COUNT=$((FAIL_COUNT+failed))
             FAILED_TESTS="$FAILED_TESTS$(cat "$dir/$i/failed")"
+        elif [ -e "$dir/$i/late" ]; then
+            fail "$(basename "$item") was ended after $limit seconds" "$(cat "$dir/$i/late")"
         else
             fail "$(basename "$item") stopped before its end"
         fi
@@ -272,7 +342,10 @@ side_by_side_worker() {
             "$call" "$item"
             printf '%s' "$FAILED_TESTS" > "$dir/$i/failed"
             echo "$TEST_COUNT $PASS_COUNT $FAIL_COUNT" > "$dir/$i/counts"
-        ) > "$dir/$i/out" 2>&1 < /dev/null
+        ) > "$dir/$i/out" 2>&1 < /dev/null &
+        echo "$SECONDS" > "$dir/$i/started"
+        echo "$!" > "$dir/$i/pid"
+        wait "$!" 2>/dev/null
         rm -rf "$dir/$i/tmp"
         : > "$dir/$i/done"
     done
