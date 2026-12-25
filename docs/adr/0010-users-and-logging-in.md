@@ -88,6 +88,11 @@ sound server is the first; its socket is open to the group `audio`.
   the desktop is open. Here a crash leaves a black screen, until the
   shell has started the locker again. Programs of the same user can still
   end the session, but nobody at the keyboard can go around the password.
+- The kernel's own terminal runs every command as root and asks nobody
+  who they are. So it takes no keys while `/bin/init` runs, also in the
+  second between two window servers. To work there the computer has to be
+  started with `init=none`, which whoever holds the computer can do, as
+  above.
 - FAT knows no owners. The service gives the sticks below `/media` to
   who is logged in, within a second, and to root when they log out. A
   stick with a filesystem that has owners is left as it is.
