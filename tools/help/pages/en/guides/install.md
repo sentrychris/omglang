@@ -11,14 +11,23 @@ never on a real computer: use one whose disk may be lost.
    terminal.
 3. Choose the disk. Those that cannot be used say why.
 4. Give the computer a name, and say where it is.
-5. The last question shows once more which disk it is, and wants the words
+5. Say whether your files are to be encrypted. Then nobody can read them who takes
+   the disk away, and the computer asks for a password each time it starts. **If
+   you forget it, the files are lost.** This cannot be changed later.
+6. The last question shows once more which disk it is, and wants the words
    `erase` and the name of the disk. Nothing is written before that.
 
 It then writes, reads everything back and compares. Take the stick out and start
 again. The new system asks who uses it.
 
-At least 110 MB more than the system itself have to be on the disk. Computers
-with a BIOS and with UEFI can start it, but not while Secure Boot is on: that is
+The disk needs room for the system twice, because an
+[update](../commands/omg-update.md) goes beside the one that is running, and about
+150 MB more. Computers with a BIOS and with UEFI can start it, but not while Secure Boot is on: that is
 switched off in the setup of the computer.
+
+## An installed system does not start any more
+
+Start from the stick, and type `admin omg-install --repair` in the terminal. It puts
+the system of the stick on the disk again. Everything in `/home` and `/etc` stays.
 
 [omg-install](../commands/omg-install.md) has what it can do in the terminal.
