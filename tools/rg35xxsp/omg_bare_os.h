@@ -174,6 +174,8 @@ static void bare_facts(const char *path) {
 static char bare_volumes[2][300];       /* where the kernel has put the cards */
 
 /* The launcher knows the cards as /mnt/mmc and /mnt/sdcard. */
+static void bare_last_time(const char *base) { (void)base; }
+
 static int bare_mount_card(void) {
     mkdir("/mnt", 0755);
     int64_t begin = bare_us(), found = 0;

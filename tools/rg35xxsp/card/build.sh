@@ -90,10 +90,14 @@ kernel() {
 }
 
 # clang and not gcc: it makes jump tables of the emulators' long chains of `if`.
+# The linker leads the calls for files through omg_bare_first.h, which measures them.
+wraps=()
+for f in fopen fclose fflush fread fwrite fsync rename; do wraps+=("-Wl,--wrap=$f"); done
+
 program() {
     "$omg" --emit-c "$here/../omgos_sp.omg" "$dir/omgos.c"
     clang --target=aarch64-linux-gnu -O3 -w -mcpu=cortex-a53 -fomit-frame-pointer -static \
-        -DOMG_SDL2_HAL='"omg_bare_hal.h"' -I"$here/.." -o "$dir/omgos" "$dir/omgos.c" -lm -lpthread -lutil
+        -DOMG_SDL2_HAL='"omg_bare_hal.h"' -I"$here/.." -o "$dir/omgos" "$dir/omgos.c" "${wraps[@]}" -lm -lpthread -lutil
     "$omg" "$here/card.omg" system "$dir/omgos" "$dir/system"
     gzip -9nf "$dir/system"
 }

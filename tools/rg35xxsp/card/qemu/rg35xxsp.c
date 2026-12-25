@@ -93,6 +93,16 @@ typedef struct { I2CSlave i2c; uint8_t regs[256], ptr, count; } Pmic;
 #define TYPE_PMIC "axp717_pmu"
 DECLARE_INSTANCE_CHECKER(Pmic, PMIC, TYPE_PMIC)
 
+/* Its line to the processor, through the controller at NMI (GIC input 103). */
+#define NMI 0x07010320u
+static void pmic_irq(void)
+{
+    Sp *s = SP(qdev_get_machine());
+    uint8_t *r = PMIC(s->pmic)->regs, on = 0;
+    for (int i = 0; i < 5; i++) on |= r[0x40 + i] & r[0x48 + i];
+    qemu_set_irq(s->spi[103], on && (rd(s, NMI + 4) & 1));
+}
+
 static int pmic_event(I2CSlave *i, enum i2c_event e) { PMIC(i)->count = 0; return 0; }
 static uint8_t pmic_recv(I2CSlave *i) { Pmic *p = PMIC(i); return p->regs[p->ptr++]; }
 static int pmic_send(I2CSlave *i, uint8_t v)
@@ -103,6 +113,7 @@ static int pmic_send(I2CSlave *i, uint8_t v)
     if (p->ptr == 0x27 && (v & 1)) qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
     if (p->ptr >= 0x48 && p->ptr <= 0x4c) p->regs[p->ptr++] &= ~v;  /* interrupts seen */
     else p->regs[p->ptr++] = v;
+    if (p->ptr > 0x40 && p->ptr <= 0x4d) pmic_irq();
     return 0;
 }
 static void pmic_init(Object *o)
@@ -339,6 +350,7 @@ static void sp_write(void *o, hwaddr off, uint64_t val, unsigned size)
     wr(s, a, v);
     if (a >= DMA + 0x100 && a < DMA + 0x500 && (a & 0x3f) == 0 && (v & ~old & 1)) dma_start(s, (a - DMA - 0x100) / 0x40);
     if (a == DMA || a == DMA + 4) dma_irq(s);
+    if (a == NMI + 4) pmic_irq();
     if (a >= PIO + 0x200 && a < PIO + 0x320 && (a & 0x1f) == 0x10) pin_irq(s, (a - PIO - 0x200) / 0x20);
     if (a == TCON_LCD + 4) qemu_set_irq(s->spi[64], v >> 31 && v >> 15 & 1);
     if (a >= DRAM_CTL + 0x200 && a < DRAM_CTL + 0x220) dram_fold(s);
@@ -370,7 +382,7 @@ static void sp_key(DeviceState *dev, QemuConsole *src, InputEvent *e)
     /* 54 degrees, and 100 while H is held down. */
     if (q == Q_KEY_CODE_H) for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, k->down ? 2107 : 2675);
     /* The power key is at the power chip, which notes both ends of a press. */
-    if (q == Q_KEY_CODE_F12) PMIC(s->pmic)->regs[0x49] |= k->down ? 0x02 : 0x01;
+    if (q == Q_KEY_CODE_F12) { PMIC(s->pmic)->regs[0x49] |= k->down ? 0x02 : 0x01; pmic_irq(); }
     for (int i = 0; i < ARRAY_SIZE(map); i++)
         if (map[i].key == q) pin_set(s, map[i].bank, map[i].pin, !k->down);
 }
