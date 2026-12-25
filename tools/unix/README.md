@@ -34,7 +34,7 @@ mistake, never ignored.
 | `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
 | `csplit` | `-k -s -z -f BEGINNING -n DIGITS -b FORMAT`, `--suppress-matched` | Cuts at `NUMBER`, `/RE/+N` or `%RE%`, and `{N}` or `{*}` times more. See [expressions](#expressions) |
 | `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |
-| `date` | `-d DATE -f FILE -r FILE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT` | Only shows the clock, and does not set it. Dates are explained [below](#dates) |
+| `date` | `-d DATE -f FILE -r FILE -s DATE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT`, `MMDDhhmm[[CC]YY][.ss]` | `-s` and the bare digits set the clock, for root. Dates are explained [below](#dates) |
 | `dd` | `if= of= bs= ibs= obs= cbs= count= skip= seek= conv= iflag= oflag= status=` | `conv=` has `lcase ucase swab sync noerror notrunc nocreat excl sparse block unblock ascii ebcdic ibm` |
 | `df` | `-a -h -H -k -B UNIT -i -l -P -T -t TYPE -x TYPE`, `--total`, `--output=FIELDS` | |
 | `diff` | `-u -c -U N -C N -e -n -y -q -s -r -N -i -w -b -B -E -Z -I RE -p -F RE -L LABEL -x PATTERN -X FILE -S FILE -W WIDTH -a -d -t -T -P`, `--strip-trailing-cr`, `--left-column`, `--suppress-common-lines` | |
@@ -62,16 +62,17 @@ mistake, never ignored.
 | `iconv` | `-f SET -t SET -c -l -s -o FILE`, `//TRANSLIT`, `//IGNORE` | About 60 character sets, among them those of Windows, DOS and the Macintosh, Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR, Big5 and GB 18030 |
 | `install` | `-c -d -D -m MODE -o OWNER -g GROUP -p -T -v -t DIR` | A file that is there is replaced, not written into, so a program that is running goes on as it was |
 | `join` | `-a FILE -v FILE -e TEXT -i -j FIELD -1 FIELD -2 FIELD -o FORMAT -t SIGN -z`, `--header`, `--check-order`, `--nocheck-order` | |
-| `kill` | `-TERM -KILL -0 -s -l` | Other signals cannot be sent yet |
-| `killall` | `-TERM -KILL -0 -I -q -v -w -u USER` | By the exact name |
+| `kill` | `-SIGNAL -s SIGNAL -l` | By name or number. `kill -- -5` is for the group 5; `-1`, which means every program, is refused |
+| `killall` | `-SIGNAL -I -q -v -w -u USER` | By the exact name |
 | `less`, `more` | `-N -S -i -I -F -X -R`, `+LINE`, `+/TEXT` | See [on a terminal](#on-a-terminal) |
 | `ln` | `-s -f -n -T -v -t DIR` | Only with `-s`: OMG cannot give a file a second name of the other kind yet |
 | `ls` | `-1 -a -A -C -d -F -g -h -l -L -n -o -p -r -R -s -S -t -U`, `--color` | Columns and colours on a terminal |
 | `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum` | `-b -t -c -w -z`, `--tag`, `--ignore-missing`, `--quiet`, `--status`, `--strict` | |
 | `mkdir` | `-p -v -m MODE` | |
-| `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | See [known gaps](#known-gaps) |
+| `mktemp` | `-d -q -u -p DIR -t`, `--suffix=TEXT` | |
 | `mv` | `-f -i -n -T -v -t DIR` | To another disk it copies under a passing name, renames, then removes: nothing is lost when that ends in the middle |
 | `nl` | `-b -h -f STYLE -d SIGNS -i STEP -l LINES -n FORM -p -s TEXT -v FIRST -w WIDTH` | |
+| `nohup` | | What the program writes to a terminal goes to `nohup.out`, which only you can read |
 | `od` | `-A BASE -j SKIP -N COUNT -t TYPE -v -w WIDTH -S LENGTH`, `--endian`, `-a -b -c -d -f -h -i -l -o -s -x` | |
 | `passwd` | | Your own password, through the [login service](../login/) |
 | `paste` | `-s -z -d SIGNS` | |
@@ -99,7 +100,7 @@ mistake, never ignored.
 | `tar` | `-c -x -t -f FILE -z -j -J -a -v -C DIR -k -m -p -O -h -T FILE -X FILE`, `--exclude`, `--strip-components`, `--owner`, `--group`, `--numeric-owner`, `--mtime`, `--sort=name` and more, see `--help` | See [archives](#archives) |
 | `tee` | `-a -i` | |
 | `time` | `-p -a -o FILE` | The shell has none of its own, so this one also measures no pipelines |
-| `timeout` | `-s TERM -s KILL -k TIME -p -f -v` | Ends all that the command has started |
+| `timeout` | `-s SIGNAL -k TIME -p -f -v` | Ends all that the command has started, and passes on the signals that it gets |
 | `top` | `-b -n TIMES -d SECONDS -o ORDER -u USER -p NUMBERS -c -i` | See [on a terminal](#on-a-terminal). `-b` writes lists |
 | `touch` | `-c -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
 | `tput` | `-T TERMINAL -S` | `bold`, `setaf 1`, `cols`, `cup 3 7` and so on, for terminals that do what xterm does, and for `dumb` |
@@ -223,7 +224,6 @@ about mistakes, which are in our own words. Known differences:
 - `find -name '??'` fits two characters; GNU's takes one of two bytes, such
   as `é`, too.
 - `xargs -I` does not complain about a long line that is not used.
-- `xargs` takes the exit statuses 129 to 159 for the end by a signal, and stops.
 - Moments are exact to milliseconds: `date +%N` ends in six zeros.
 - `chown -v` does not make up whose a file was that it cannot reach.
 - `fold` counts characters, not bytes, and never cuts one.
@@ -284,23 +284,35 @@ are faster.
 
 ## Known gaps
 
-`rm -r`, `cp -r`, `mv`, `find -delete`, `chown -R` and `chmod -R` go by names
-from the root. When root runs them in a directory where somebody else may
-write, that person can put a link in the way at the right moment and have
-something else removed or written. The last three look right before each
-change whether the directory is still the one they have read, which leaves
-only a moment. GNU's commands hold on to directories instead, for which OMG
-has no calls yet (L34 in the [backlog](../../BACKLOG.md)). For the same
-reason a tree deeper than 4,096 bytes of names is out of reach.
+`tar`, `unzip` and `patch` look before they write whether a folder on the way
+has become a link, but they go by names from where they are. When root
+unpacks something in a folder where somebody else may write, that person has
+a moment to put a link in the way. `rm -r`, `cp -r`, `mv`, `find`, `chown -R`
+and `chmod -R` hold on to the folders they are in, see below.
 
-`sed -i` and `mktemp` cannot ask the system for a file that nobody else has
-made in the same moment, so they look first whether there is one of that
-name. `mktemp -d` has no such gap.
+`env`, `time`, `timeout` and `nohup` stay while the program they have started
+runs, where GNU's `env` and `nohup` become that program. They pass on the
+signals that they get and end the way it did, but `kill -KILL` reaches only
+them.
 
-`kill`, `pkill`, `killall`, `timeout` and `top` can only send TERM and KILL,
-and look with 0. `dd conv=fsync` says that it cannot wait for the disk.
-There is no `nohup`, `sync`, `truncate` or `link` yet, and
-`date` does not set the clock: OMG has no calls for these.
+`dd conv=fsync` says that it cannot wait for the disk. There is no `sync`,
+`truncate`, `link`, `mkfifo`, `nice` or `stty` yet: OMG has no calls for
+these. `date -s` leaves the clock that runs while the machine is off alone.
+
+## Going through folders
+
+A path is looked up anew by each call, and a folder on the way may have
+become a link to somewhere else since the last one. Whoever can write in a
+folder in which root runs `rm -r` could so have something else removed. The
+commands that change what is in a tree therefore keep the folders open that
+they are in, and name everything by its name in such a folder:
+[lib/folders.omg](lib/folders.omg). That also makes them work where a path
+would be longer than the system takes.
+
+`tests/unix/swap.omg` puts links in the way as fast as it can while the
+commands work. With an exchange of both names in one call, about 300,000
+times in 6 seconds, the versions from before did harm in about half of 2,000
+runs, and these in none of 1,900.
 
 ## Tests
 
