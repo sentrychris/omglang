@@ -66,7 +66,8 @@ alloc P_TRAP_ERR       := 1480
 alloc P_TRAP_AT        := 1488
 alloc P_STOPPED        := 1496            # the signal that has stopped it, or 0: see jobs.omg
 alloc P_NEWS           := 1504            # that it stopped or went on, until its parent has asked
-alloc P_SIZE           := 1512
+alloc P_SENT           := 1512            # signals to it and others at once, since its last fork began
+alloc P_SIZE           := 1520
 
 alloc P_RUNNING        := 1
 alloc P_ENDED          := 2
@@ -945,6 +946,13 @@ proc proc_fork(p, parent_frame) {
 
 # With an address in `upid`, the child finds its PID there.
 proc proc_fork_with(p, parent_frame, upid, borrow) {
+    alloc flags := hal_irq_save()
+    __poke64(p + P_SENT, 0)
+    alloc away := called_away(p)
+    hal_irq_restore(flags)
+    if away != 0 {
+        return CALL_AGAIN_ALWAYS
+    }
     alloc c := proc_new()
     if c == 0 {
         return 0 - ENOMEM
@@ -972,9 +980,6 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     cstr_copy(__peek64(c + P_PATH), __peek64(p + P_PATH), PATH_MAX)
     __poke64(c + P_CWD, fs_hold(__peek64(p + P_CWD)))
     __poke64(c + P_PARENT, p)
-    __poke64(c + P_GROUP, __peek64(p + P_GROUP))
-    __poke64(c + P_SESSION, __peek64(p + P_SESSION))
-    __poke64(c + P_TTY, __peek64(p + P_TTY))
     __poke64(c + P_UMASK, __peek64(p + P_UMASK))
     user_copy(c, p)
     signals_copy(c, p)
@@ -993,17 +998,37 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
         fd += 1
     }
     if borrow == 0 {
-        return proc_start(c)
+        return proc_fork_start(p, c)
     }
 
     # The child runs on the memory of its parent, which has to stand still until
     # the child has another program in it or has ended.
     __poke64(c + P_BORROWS, 1)
-    alloc flags := hal_irq_save()
+    flags := hal_irq_save()
     __poke64(p + P_LENT, 1)
-    alloc pid := proc_start(c)
+    alloc pid := proc_fork_start(p, c)
     loop __peek64(p + P_LENT) != 0 and __peek64(p + P_KILL) == 0 {
         sched_wait(CHAN_CHILD, -1)
+    }
+    hal_irq_restore(flags)
+    return pid
+}
+
+# Let the copy `c` of p run. It takes time to make one, and until now nobody could
+# find it. So what other programs may have changed in p meanwhile is copied only
+# here, and a signal to all of a group, or to everybody, reaches the copy as well.
+# Otherwise it would stay behind when its group is ended.
+proc proc_fork_start(p, c) {
+    alloc flags := hal_irq_save()
+    __poke64(c + P_GROUP, __peek64(p + P_GROUP))
+    __poke64(c + P_SESSION, __peek64(p + P_SESSION))
+    __poke64(c + P_TTY, __peek64(p + P_TTY))
+    alloc pid := proc_start(c)
+    alloc sent := __peek64(p + P_SENT)
+    alloc sig := 1
+    loop sent != 0 and sig <= 64 {
+        if (sent & sig_bit(sig)) != 0 { signal_send(c, sig, SI_USER, 0, 0, 0, 0) }
+        sig += 1
     }
     hal_irq_restore(flags)
     return pid
@@ -1160,6 +1185,7 @@ proc proc_ended(p, status) {
     loop c != 0 {
         alloc next := __peek64(c + P_NEXT)
         if __peek64(p + P_PID) == PID_INIT and c != p {
+            signal_note(c, SIGKILL)
             proc_kill(c)
         }
         if __peek64(c + P_PARENT) == p {
