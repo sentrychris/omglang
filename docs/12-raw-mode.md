@@ -61,15 +61,71 @@ does that.
 - A float literal is its bits. `+` on two floats adds the bits, so use
   `__fadd` and the rest.
 - The name of a proc, used as a value, is its address.
-- `for i in a..b` works. Lists, dicts, indexing, builtins, closures,
-  `emit`, `try`, `raise` and `import` do not exist here and are refused
-  when the program is built. A program in several files is joined into
-  one before it is compiled, as `build_os.omg` does.
+- `for i in a..b` works. Lists, dicts, builtins, closures, `emit`,
+  `try`, `raise` and `import` do not exist here and are refused when the
+  program is built. `.field` and `[i]` work on an address with a
+  [layout](#layouts). A program in several files is joined into one
+  before it is compiled, as `build_os.omg` does.
 - A proc may not have 500 or more locals.
 
 Arguments are pushed left to right, the caller removes them, and the
 result comes back in RAX. Generated code does not touch RBX or R12 to
 R15.
+
+## Layouts
+
+A layout says what is where in a piece of memory, so that a program can
+write `t.state` and not `__peek32(t + TASK_STATE)`:
+
+```omg
+;;;omg
+alloc NAME_MAX := 24
+alloc Regs := __layout({rax: 8, rip: 8, flags: 4, _: 4}, 24)
+alloc Task := __layout({
+    pid: 8,
+    state: 4,
+    mask: 4,
+    name: [1, NAME_MAX],     # 24 bytes
+    regs: Regs,              # inside the task
+    waits: [Regs, 2],        # two of them, one after the other
+    next: "Task"             # the address of another one
+})
+
+proc wake(slot) {
+    alloc t := Task(slot)
+    if t.state == 2 { t.state := 1 }
+    t.regs.flags |= 512
+    t.name[0] := 87
+    return t.next.pid
+}
+```
+
+- A field is 1, 2, 4 or 8 bytes, a layout, the name of a layout as a
+  text (8 bytes, an address), or a list of one of these and a count. The
+  fields follow each other with nothing in between. `_` is room that has
+  no name, and may be there more than once.
+- The number after the dict is the size it has to have; the build fails
+  when the fields take another. Leave it out where nothing outside the
+  program depends on it. Numbers can be constants above the layout.
+- `Task(p)` is the address `p` and costs nothing. A variable or a
+  parameter that is set to one keeps the layout, in the whole proc, also
+  when it is set to a plain address later; a parameter gets one with
+  `t := Task(t)`. A global has the layout of its initialiser:
+  `alloc current := Task(0)`.
+- Loading a number widens it with zeros, as `__peek` does, and storing
+  one keeps its low bits. What is larger than 8 bytes, a layout or a
+  list, gives its address; copy it with `__memcpy`.
+- `[i]` counts elements and not bytes. On the address of a layout it
+  gives the `i`-th of several: `Task(table)[3].pid`. A number past the
+  end of a list is an error when the program is built, a variable is not
+  checked.
+- `Task.state` is where the field is, 8 here, for what needs an address:
+  `__xadd(t + Task.count, 1)`. `__sizeof(Task)` is the size, and can be
+  the value of a constant.
+
+It is the same machine code as with `__peek` and `__poke`, and checked
+when the program is built: a field that does not exist, or a plain
+address where a layout is needed, is an error with its line.
 
 ## Intrinsics
 
@@ -86,6 +142,7 @@ when the program is built.
 | `__memcpy(to, from, bytes)` | copy forwards; `__memcpy32` and `__memcpy64` count words of 4 and 8 bytes |
 | `__memset(to, byte, bytes)` | fill; `__memset32(to, word, count)` fills with 4-byte words |
 | `__memcmp(a, b, bytes)` | -1, 0 or 1, comparing unsigned bytes |
+| `__sizeof(Layout)` | the size of a [layout](#layouts) in bytes |
 | `__addr(name)` | the address of a global, a local or a parameter. A local's address is good until its proc returns |
 
 ### Atomic operations

@@ -1370,7 +1370,7 @@ alloc RW_INTRINSICS := {
     __ltr: 1, __swapgs: 0, __fxsave: 1, __fxrstor: 1,
     __insw: 3, __outsw: 3,
     __xchg: 2, __cmpxchg: 3, __xadd: 2, __mfence: 0,
-    __addr: 1
+    __addr: 1, __sizeof: 1
 }
 
 alloc RK_CONST := 0     # [kind, value]
@@ -1396,6 +1396,8 @@ alloc rw_globals := {}         # global name -> bss offset
 alloc rw_wanted := {}          # proc name -> true once queued
 alloc rw_queue := []
 alloc rw_init_label := -1
+alloc rw_layouts := {}         # layout name -> [fields, size in bytes]
+alloc rw_global_types := {}    # global name -> the type its initialiser gave it
 
 alloc rw_stack := []
 alloc rw_sp := 0
@@ -1409,7 +1411,7 @@ proc rw_fail(msg) {
     if rw_at < length(rw_lines) {
         where := " (" + rw_files[rw_lines[rw_at][0]] + ":" + rw_lines[rw_at][1] + ")"
     }
-    gen_fail("proc " + rw_fn + where + ": " + msg)
+    gen_fail((rw_fn == "" ? "the top level" : "proc " + rw_fn) + where + ": " + msg)
 }
 
 proc rw_is_const_name(name) {
@@ -1458,6 +1460,8 @@ proc rw_setup(parsed) {
     rw_globals := {}
     rw_wanted := {}
     rw_queue := []
+    rw_layouts := {}
+    rw_global_types := {}
     rw_stack := list_repeat(0, 256)
     alloc n := length(rw_code)
     rw_drop_range_checks(n)
@@ -1489,7 +1493,14 @@ proc rw_setup(parsed) {
     i := 0
     loop i < rw_main_end {
         alloc op := rw_code[i][0]
-        if op == "STORE_LOCAL" or op == "STORE" {
+        if op == "CALL" and rw_code[i][1] == "__layout" {
+            rw_at := i
+            rw_layout(i, stores)
+        } elif op == "CALL" and rw_code[i][1] == "__sizeof" and i > 0 and rw_code[i - 1][0] == "LOAD" and has_key(rw_layouts, rw_code[i - 1][1]) {
+            # Here already, so that a constant can be the size of a layout.
+            rw_code[i] := ["PUSH_INT", rw_layouts[rw_code[i - 1][1]][1]]
+            rw_code[i - 1] := ["NOP", 0]
+        } elif op == "STORE_LOCAL" or op == "STORE" {
             alloc nm := rw_code[i][1]
             alloc is_const := false
             if stores[nm] == 1 and rw_is_const_name(nm) and i > 0 {
@@ -1521,6 +1532,428 @@ proc rw_setup(parsed) {
         k := k + 1
     }
     rw_init_label := x_new_label()
+    if length(dict_keys(rw_layouts)) > 0 {
+        pp_raw := true
+        rw_fn := ""
+        rw_global_types := rw_types(0, rw_main_end, [])
+    }
+    return false
+}
+
+# --- layouts --------------------------------------------------------------
+#
+# `alloc Task := __layout({pid: 8, name: [1, 24], next: "Task"}, 40)` says
+# what is where in a piece of memory. `Task(p)` is the address p with that
+# knowledge, and a variable set to it keeps it, so that `t.pid` is the
+# word at t. None of this is left when the program runs: a pass over each
+# proc's instructions follows which values on the operand stack are such
+# addresses, and turns ATTR, INDEX and their STORE_ forms into offsets.
+#
+# A type is false for a plain word, or
+#
+#     ["int", bytes]           a number of that size
+#     ["to", layout]           8 bytes, the address of such a layout
+#     ["is", layout]           the layout itself
+#     ["row", type, count]     that many of a type, one after another
+#
+# and a value on the stack has false, ["name", layout] for the layout's
+# own name, or ["at", type] for the address of something of that type.
+
+proc rw_type_size(t) {
+    if t[0] == "int" { return t[1] }
+    if t[0] == "to" { return 8 }
+    if t[0] == "is" { return rw_layouts[t[1]][1] }
+    return rw_type_size(t[1]) * t[2]
+}
+
+proc rw_type_text(t) {
+    if t[0] == "is" { return t[1] }
+    if t[0] == "to" { return "\"" + t[1] + "\"" }
+    if t[0] == "int" { return "" + t[1] }
+    return "[" + rw_type_text(t[1]) + ", " + t[2] + "]"
+}
+
+# The type that a value in a __layout means.
+proc rw_field_type(v, what) {
+    if v[0] == "num" and (v[1] == 1 or v[1] == 2 or v[1] == 4 or v[1] == 8) {
+        return ["int", v[1]]
+    }
+    if v[0] == "text" { return ["to", v[1]] }
+    if v[0] == "layout" { return ["is", v[1]] }
+    if v[0] == "list" and length(v[1]) == 2 and v[1][1][0] == "num" and v[1][1][1] > 0 {
+        return ["row", rw_field_type(v[1][0], what), v[1][1][1]]
+    }
+    rw_fail("the field " + what + " is not 1, 2, 4 or 8 bytes, a layout, the name of one as a text, or a list of one of these and a count")
+}
+
+# Take in the layout that the CALL at instruction `at` makes, and take its
+# instructions out. They are literals, so they stand right before it.
+proc rw_layout(at, stores) {
+    alloc want := -1
+    alloc values := []         # read backwards would be simpler, but the operands decide where it starts
+    alloc i := at - 1
+    alloc need := 0
+    # Find the start: back until the dict's operands are complete.
+    if i >= 0 and (rw_code[i][0] == "PUSH_INT" or rw_code[i][0] == "LOAD") { i := i - 1 }
+    if i < 0 or rw_code[i][0] != "BUILD_DICT" {
+        rw_fail("__layout needs a dict of fields written out, and maybe a size")
+    }
+    alloc dict_at := i
+    need := 2 * rw_code[i][1]
+    loop need > 0 and i > 0 {
+        i := i - 1
+        need := need - 1
+        if rw_code[i][0] == "BUILD_LIST" { need := need + rw_code[i][1] }
+    }
+    alloc start := i
+    loop i < at {
+        alloc op := rw_code[i][0]
+        alloc arg := rw_code[i][1]
+        if op == "PUSH_INT" {
+            append(values, ["num", arg])
+        } elif op == "PUSH_STR" {
+            append(values, ["text", arg])
+        } elif op == "LOAD" and has_key(rw_layouts, arg) {
+            append(values, ["layout", arg])
+        } elif op == "LOAD" and has_key(rw_consts, arg) {
+            append(values, ["num", rw_consts[arg]])
+        } elif op == "BUILD_LIST" or op == "BUILD_DICT" {
+            alloc n := arg
+            if op == "BUILD_DICT" { n := 2 * arg }
+            alloc part := values[length(values) - n:]
+            list_truncate(values, length(values) - n)
+            append(values, ["list", part])
+        } elif op == "LOAD" {
+            rw_fail("in a __layout, " + arg + " is neither a layout nor a constant above it")
+        } else {
+            rw_fail("a __layout can only hold numbers, texts, lists, constants and layouts above it")
+        }
+        rw_code[i] := ["NOP", 0]
+        i := i + 1
+    }
+    if at + 1 >= length(rw_code) or rw_code[at + 1][0] != "STORE_LOCAL" or stores[rw_code[at + 1][1]] != 1 {
+        rw_fail("a __layout belongs in an alloc at the top level, of a name that is set only there")
+    }
+    alloc fields := {}
+    alloc offset := 0
+    alloc parts := values[0][1]
+    alloc k := 0
+    loop k < length(parts) {
+        alloc name := parts[k][1]
+        alloc t := rw_field_type(parts[k + 1], name)
+        # `_` is room between fields, as often as it takes.
+        if name != "_" {
+            if has_key(fields, name) { rw_fail("the field " + name + " is there twice") }
+            fields[name] := [offset, t]
+        }
+        offset := offset + rw_type_size(t)
+        k := k + 2
+    }
+    if length(values) == 2 and values[1][1] != offset {
+        rw_fail("the fields take " + offset + " bytes, not " + values[1][1])
+    }
+    rw_layouts[rw_code[at + 1][1]] := [fields, offset]
+    rw_code[at] := ["NOP", 0]
+    rw_code[at + 1] := ["NOP", 0]
+    return false
+}
+
+# Where the field `name` of what a value of this type is, or fail.
+proc rw_field(t, name) {
+    if t == false {
+        rw_fail("." + name + " needs an address with a layout: write Layout(address)." + name)
+    }
+    alloc in_layout := ""
+    if t[0] == "name" { in_layout := t[1] }
+    if t[0] == "at" and t[1][0] == "is" { in_layout := t[1][1] }
+    if in_layout == "" {
+        rw_fail("." + name + " of a list of " + rw_type_text(t[1]) + ": take one of them with [i] first")
+    }
+    if has_key(rw_layouts, in_layout) == false {
+        rw_fail("there is no layout " + in_layout)
+    }
+    if has_key(rw_layouts[in_layout][0], name) == false {
+        rw_fail(in_layout + " has no field " + name)
+    }
+    return rw_layouts[in_layout][0][name]
+}
+
+# The type of the elements that indexing an address goes through: those
+# of a list, or more of the same layout.
+proc rw_element(t) {
+    if t == false or t[0] != "at" {
+        rw_fail("[i] needs the address of a list in a layout, or an address with a layout")
+    }
+    if t[1][0] == "row" { return t[1][1] }
+    return t[1]
+}
+
+# What loading from an address of type `t` takes and gives: how many bits
+# to load, or 0 when it is the address that is wanted, and the type.
+proc rw_loaded(t) {
+    if t[0] == "int" { return [t[1] * 8, false] }
+    if t[0] == "to" { return [64, ["at", ["is", t[1]]]] }
+    return [0, ["at", t]]
+}
+
+proc rw_stored_bits(t, what) {
+    if t[0] == "int" { return t[1] * 8 }
+    if t[0] == "to" { return 64 }
+    rw_fail(what + " is " + rw_type_size(t) + " bytes; copy them with __memcpy")
+}
+
+# Resolve every use of a layout in the instructions [lo, hi). Returns the
+# types of the variables that have one.
+proc rw_types(lo, hi, params) {
+    alloc types := {}
+    alloc own := {}
+    for p in params { own[p] := true }
+    alloc i := lo
+    loop i < hi {
+        if rw_code[i][0] == "STORE_LOCAL" { own[rw_code[i][1]] := true }
+        i := i + 1
+    }
+    # Where control arrives by a jump, a value that was put on the stack
+    # after the jump may be another one.
+    alloc from := {}
+    i := lo
+    loop i < hi {
+        alloc op := rw_code[i][0]
+        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" {
+            alloc t := "" + rw_code[i][1]
+            if has_key(from, t) == false or i < from[t] { from[t] := i }
+        }
+        i := i + 1
+    }
+    alloc depths := pp_depths(rw_code, lo, hi, rw_funcs)
+    # A variable can be used above the line that gives it its type, so
+    # look until nothing new is found, and only then change anything.
+    loop rw_type_pass(lo, hi, depths, from, own, types, false) { }
+    rw_type_pass(lo, hi, depths, from, own, types, true)
+    return types
+}
+
+proc rw_type_pass(lo, hi, depths, from, own, types, change) {
+    alloc stack := []          # flat: type, the instruction that put it there
+    alloc found := false
+    alloc i := lo
+    loop i < hi {
+        alloc d := depths[i - lo]
+        if d < 0 {
+            i := i + 1
+            continue
+        }
+        rw_at := i
+        if length(stack) > 2 * d { list_truncate(stack, 2 * d) }
+        loop length(stack) < 2 * d {
+            append(stack, false)
+            append(stack, i)
+        }
+        if has_key(from, "" + i) {
+            alloc k := 0
+            loop k < length(stack) {
+                if stack[k + 1] > from["" + i] { stack[k] := false }
+                k := k + 2
+            }
+        }
+        alloc op := rw_code[i][0]
+        alloc arg := rw_code[i][1]
+        alloc top := false
+        alloc top_from := i
+        if d > 0 {
+            top := stack[2 * d - 2]
+            top_from := stack[2 * d - 1]
+        }
+        alloc below := false
+        if d > 1 { below := stack[2 * d - 4] }
+        alloc result := false
+        alloc takes := 0
+        alloc gives := 0
+        if op == "PUSH_INT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" {
+            gives := 1
+        } elif op == "LOAD" {
+            gives := 1
+            if has_key(own, arg) == false and has_key(rw_layouts, arg) {
+                result := ["name", arg]
+            } elif has_key(types, arg) {
+                result := types[arg]
+            } elif has_key(own, arg) == false and has_key(rw_global_types, arg) {
+                result := rw_global_types[arg]
+            }
+        } elif op == "STORE" or op == "STORE_LOCAL" {
+            takes := 1
+            if top != false and top[0] == "at" and has_key(own, arg) {
+                if has_key(types, arg) == false {
+                    types[arg] := top
+                    found := true
+                } elif rw_type_text(types[arg][1]) != rw_type_text(top[1]) {
+                    rw_fail(arg + " is the address of " + rw_type_text(types[arg][1]) + " elsewhere and of " + rw_type_text(top[1]) + " here")
+                }
+            }
+        } elif op == "CALL" or op == "TCALL" {
+            takes := pp_call_argc(arg, rw_funcs)
+            gives := 1
+            if arg == "__sizeof" {
+                if top == false or top[0] != "name" { rw_fail("__sizeof needs a layout") }
+                if change {
+                    rw_code[top_from] := ["NOP", 0]
+                    rw_code[i] := ["PUSH_INT", rw_layouts[top[1]][1]]
+                }
+                top := false
+            }
+        } elif op == "CALL_VALUE" {
+            takes := arg + 1
+            gives := 1
+            alloc called := stack[2 * (d - takes)]
+            if called == false or called[0] != "name" or arg != 1 {
+                rw_fail("only a layout, with one address, is called like this; for a proc's address there is __icall1")
+            }
+            result := ["at", ["is", called[1]]]
+            if change {
+                rw_code[stack[2 * (d - takes) + 1]] := ["NOP", 0]
+                rw_code[i] := ["NOP", 0]
+            }
+            stack[2 * (d - takes)] := false
+        } elif change == false and (op == "ATTR" and top == false or op == "INDEX" and below == false) {
+            # Perhaps the type is found further down.
+            takes := op == "ATTR" ? 1 : 2
+            gives := 1
+        } elif change == false and (op == "STORE_ATTR" or op == "STORE_INDEX") {
+            takes := op == "STORE_ATTR" ? 2 : 3
+        } elif op == "ATTR" {
+            takes := 1
+            gives := 1
+            alloc f := rw_field(top, arg)
+            if top[0] == "name" {
+                # Layout.field: where it is.
+                if change {
+                    rw_code[top_from] := ["NOP", 0]
+                    rw_code[i] := ["PUSH_INT", f[0]]
+                }
+                top := false
+            } else {
+                alloc l := rw_loaded(f[1])
+                result := l[1]
+                if change { rw_code[i] := ["ATTR", [f[0], l[0]]] }
+            }
+        } elif op == "STORE_ATTR" {
+            takes := 2
+            if below == false or below[0] == "name" { rw_field(false, arg) }
+            alloc f := rw_field(below, arg)
+            alloc bits := rw_stored_bits(f[1], arg)
+            if change { rw_code[i] := ["STORE_ATTR", [f[0], bits]] }
+        } elif op == "INDEX" {
+            takes := 2
+            gives := 1
+            alloc e := rw_element(below)
+            if below[1][0] == "row" and rw_code[i - 1][0] == "PUSH_INT" and rw_code[i - 1][1] >= below[1][2] {
+                rw_fail("there are only " + below[1][2] + " here, from 0 on")
+            }
+            alloc l := rw_loaded(e)
+            result := l[1]
+            if change { rw_code[i] := ["INDEX", [rw_type_size(e), l[0]]] }
+        } elif op == "STORE_INDEX" {
+            takes := 3
+            alloc e := rw_element(stack[2 * d - 6])
+            alloc bits := rw_stored_bits(e, "an element")
+            if change { rw_code[i] := ["STORE_INDEX", [rw_type_size(e), bits]] }
+        } elif op == "POP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "RET" {
+            takes := 1
+        } elif op == "NEG" or op == "NOT" or op == "TRUTHY" or op == "LNOT" {
+            takes := 1
+            gives := 1
+        } elif op == "JUMP" or op == "NOP" or op == "MAKE_FUNC" or op == "HALT" {
+            takes := 0
+        } elif op == "BUILTIN" or op == "BUILD_LIST" or op == "BUILD_DICT" or op == "CALL_METHOD" or op == "SLICE" or op == "SETUP_EXCEPT" or op == "EMIT" {
+            return false       # refused when it is compiled
+        } else {
+            takes := 2
+            gives := 1
+        }
+        if takes < 0 or takes > d { return false }
+        alloc k := d - takes
+        loop k < d {
+            if stack[2 * k] != false and stack[2 * k][0] == "name" and (k < d - 1 or top != false) {
+                rw_fail(stack[2 * k][1] + " is a layout, not a value")
+            }
+            k := k + 1
+        }
+        list_truncate(stack, 2 * (d - takes))
+        if gives == 1 {
+            append(stack, result)
+            append(stack, i)
+        }
+        i := i + 1
+    }
+    return found
+}
+
+# The address in the top entry with an offset, and what is there when
+# `bits` is not 0.
+proc rw_get_field(offset, bits) {
+    if offset != 0 {
+        rw_push([RK_CONST, offset])
+        rw_add_sub(true)
+    }
+    if bits != 0 { rw_peek(bits) }
+    return false
+}
+
+# An index in the top entry times the size of an element.
+proc rw_scale(size) {
+    alloc shift := 0
+    loop 1 << shift < size { shift := shift + 1 }
+    alloc e := rw_stack[rw_sp - 1]
+    if e[0] == RK_CONST and rw_small(e[1]) and rw_small(e[1] * size) {
+        rw_stack[rw_sp - 1] := [RK_CONST, e[1] * size]
+    } elif size > 1 and 1 << shift == size {
+        x_shift_i(4, rw_reg(rw_sp - 1), shift)
+    } elif size > 1 {
+        alloc r := rw_reg(rw_sp - 1)
+        x_imul_rri(r, r, size)
+    }
+    return false
+}
+
+proc rw_get_element(size, bits) {
+    rw_scale(size)
+    rw_add_sub(true)
+    if bits != 0 { rw_peek(bits) }
+    return false
+}
+
+# The entry below the top one, an address, becomes that address and an
+# offset, for the store that takes both.
+proc rw_set_field(offset, bits) {
+    alloc a := rw_stack[rw_sp - 2]
+    if a[0] == RK_SPILL {
+        rw_reg(rw_sp - 1)      # what is on the machine stack comes off from the top
+        rw_reg_d(rw_sp - 2)
+    } elif a[0] != RK_ADDR {
+        rw_reg_d(rw_sp - 2)
+    }
+    a := rw_stack[rw_sp - 2]
+    rw_stack[rw_sp - 2] := [a[0], a[1], a[2] + offset]
+    rw_poke(bits)
+    rw_sp := rw_sp - 1         # the 0 that a __poke gives
+    return false
+}
+
+proc rw_set_element(size, bits) {
+    alloc v := rw_stack[rw_sp - 1]
+    if v[0] != RK_CONST { rw_reg(rw_sp - 1) }
+    # The address and the index become one entry below the value.
+    v := rw_stack[rw_sp - 1]
+    alloc held := rw_tmp
+    if v[0] == RK_REG { rw_tmp := rw_tmp + [v[1]] }
+    rw_sp := rw_sp - 1
+    rw_scale(size)
+    rw_add_sub(true)
+    rw_reg_d(rw_sp - 1)
+    rw_tmp := held
+    rw_push(v)
+    rw_poke(bits)
+    rw_sp := rw_sp - 1
     return false
 }
 
@@ -2721,6 +3154,7 @@ proc rw_check_balance(depths, lo, hi) {
 proc rw_body(name, params, lo, hi, label) {
     rw_fn := name
     pp_raw := true
+    if name != "" and length(dict_keys(rw_layouts)) > 0 { rw_types(lo, hi, params) }
     pp_run(rw_code, lo, hi)
     alloc depths := pp_depths(rw_code, lo, hi, rw_funcs)
     rw_check_balance(depths, lo, hi)
@@ -2915,6 +3349,14 @@ proc rw_body(name, params, lo, hi, label) {
                 x_leave()
                 x_ret()
             }
+        } elif op == "ATTR" and type_of(arg) == 5 {
+            rw_get_field(arg[0], arg[1])
+        } elif op == "STORE_ATTR" and type_of(arg) == 5 {
+            rw_set_field(arg[0], arg[1])
+        } elif op == "INDEX" and type_of(arg) == 5 {
+            rw_get_element(arg[0], arg[1])
+        } elif op == "STORE_INDEX" and type_of(arg) == 5 {
+            rw_set_element(arg[0], arg[1])
         } elif op == "POP" {
             if rw_stack[rw_sp - 1][0] == RK_SPILL {
                 x_alu_ri(ALU_ADD, RSP, 8)
@@ -2932,6 +3374,7 @@ proc rw_body(name, params, lo, hi, label) {
         } else {
             alloc what := op
             if op == "BUILTIN" { what := "the builtin " + instr[1][0] }
+            if op == "BUILD_DICT" { what := "a dict (outside a __layout at the top level)" }
             rw_fail(what + " is not available in raw mode")
         }
         i := i + 1
