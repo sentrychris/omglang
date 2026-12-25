@@ -136,7 +136,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
 | `examples/` | Small programs, `games/` (terminal games) |
 | `tools/os/` | OMG OS: kernel and drivers in raw mode, builder, installer |
-| `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/` | Its desktop: window server, shell, sound server; the toolkit; the drawing library; the applications |
+| `tools/desktop/`, `tools/ui/`, `tools/draw/`, `tools/apps/`, `tools/speech/` | Its desktop: window server, shell, sound server, screen reader; the toolkit; the drawing library; the applications; the voice |
 | `tools/init/`, `tools/login/`, `tools/shell/`, `tools/unix/` | Its first program, users and passwords, the command shell, commands |
 | `tools/` | Other large programs in OMG: HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
 | `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |

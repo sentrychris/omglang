@@ -203,7 +203,13 @@ of it. Use it for new programs instead of drawing buttons by hand.
   `choose()` does, as when the user chooses.
 - Sizes in fields are for a scale of 1. What is drawn goes through
   `theme.px()`, colours come from `theme.color`, and never from a
-  number in a widget.
+  number in a widget. With high contrast (`theme.now.strong`) a shade is
+  not enough: it needs a line around it.
+- Whatever can be used with the mouse can be used with the keys, and has
+  a `name`, a `role` and `states()` that say all that eyes would see. A
+  screen reader reads them to people
+  ([how](../../tools/ui/README.md#for-who-does-not-see-it)), so an empty
+  name is a fault like a missing picture.
 - Suite: `tests/run.sh ui`. It opens no window: it hands `Window.handle`
   the events and reads `Window.outline()`. A change that is meant to
   change how things look has to change `tests/ui/pictures.txt`
@@ -281,7 +287,27 @@ bin/omg --build tools/desktop/shell/shell.omg omg-shell
   windows are the toolkit's; `shell/host.omg` puts them on the screen.
 - A program for the launcher needs a `.desktop` file; those that come
   with OMG OS go to `tools/desktop/usr/share/applications`.
-- Suites: `tests/run.sh desktop desktop-shell`.
+- What programs tell the screen reader (`_OMG_ACCESS`, `_OMG_WHOLE`) and
+  the magnifier (`_OMG_FOCUS`) is secret: `server/reader.omg` decides who
+  may read it. A new property of that kind is added to its list.
+- What the reader says is decided in one place, `reader/words.omg`, and
+  every line of it is tested: `tests/run.sh reader`
+  ([how](../../tests/reader/README.md)).
+- Suites: `tests/run.sh desktop desktop-shell reader`.
+
+## The voice: `tools/speech/`
+
+What the screen reader speaks with
+([its README](../../tools/speech/README.md)).
+
+- `english_data.omg` is written by `make_english.omg`; a word that is
+  said wrongly goes into `OURS` in `english.omg`.
+- Text is read as people say it in `text.omg`; every rule there has a
+  line in `tests/speech/texts.txt`.
+- A change to `phones.omg`, `tune.omg` or `synth.omg` passes the suite as
+  long as there is sound. Whether it can be understood is measured by
+  hand, before and after: `tests/speech/hear.py`.
+- Suite: `tests/run.sh speech`.
 
 ## The first program of OMG OS: `tools/init/`
 

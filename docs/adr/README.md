@@ -17,6 +17,7 @@ replaced it.
 | [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 | [9](0009-an-installed-disk.md) | An installed disk has a GPT, two ways to start, and one OMGFS | accepted; built |
 | [10](0010-users-and-logging-in.md) | Users, passwords and logging in | accepted; built |
+| [19](0019-reading-the-screen-aloud.md) | Programs tell a screen reader what the user is at, and the voice is our own | accepted; built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.

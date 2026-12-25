@@ -231,6 +231,16 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "... and so is one with text, in our own fonts" \
         "91c32c7c68b9226ff628ffa2326242c842679bb2268f8ea0d0911ad00a8cabf4" "$(br sum "$BR_W/text.png")"
 
+    # Text that runs from right to left, or both ways.
+    assert_eq "letters stand where Chromium puts them, in text of both directions" \
+        "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser)"
+    assert_eq "... and so they do three times as large" \
+        "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser 3)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/ways.html --page-only --size 420x700 \
+        --screenshot "$BR_W/ways.png" >/dev/null 2>&1
+    assert_eq "Hebrew, Arabic and Thai are painted to the same pixels everywhere" \
+        "54580f32e86177b13e6d575593fd9fbba7c3ee88f692d93c58be8be9aba28453" "$(br sum "$BR_W/ways.png")"
+
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
         "$(head -c 4 "$BR_W/dom.png" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
@@ -329,6 +339,24 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)" "$(br_page tests/browser/pages/js/dom.html)"
     assert_eq "events, forms, timers, styles and sizes as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
+    # without a mouse: Tab, Enter, Space and arrows, and :focus in styles
+    br_keys="$(tr '\n\r' '  ' < tests/browser/pages/js/keys.txt)"
+    assert_eq "Tab goes where it goes in Chromium, and keys do the same there" \
+        "$(tr -d '\r' < tests/browser/want/js-keys.txt)" \
+        "$(br_page --page-only --size 1000x600 --keys "$br_keys" tests/browser/pages/js/keys.html)"
+    assert_eq "text that is found: the keyboard goes on from there" "focus a2
+focus a4" "$(br_page --keys "Control+f B O L D Escape" tests/browser/pages/js/keys.html | grep '^focus')
+$(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/pages/js/keys.html | grep '^focus')"
+    assert_eq "scripts and autofocus: who gets the keyboard is who gets it in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-focus.txt)" \
+        "$(for br_part in "" "#main" "#plain"; do br_page --page-only --size 1000x600 "$BR_AT/page/focus.html$br_part"; done)"
+    # pages twice as large in a window twice as large
+    assert_eq "scripts measure the same on a page that is enlarged" \
+        "$(tr -d '\r' < tests/browser/want/js-dom.txt)
+$(tr -d '\r' < tests/browser/want/js-events.txt)" \
+        "$(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/dom.html)
+$(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.html)"
+
     # the test server hands the page out, so that its scripts may ask
     # the same server for more
     assert_eq "fetch, XMLHttpRequest, cookies and added scripts as in Chromium" \
