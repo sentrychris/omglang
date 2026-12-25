@@ -19,17 +19,20 @@
 #      with memory of their own: files, keyboard input, the clock, big
 #      allocations, several at once. Ones that reach for the kernel's memory
 #      are stopped, and nothing else is.
-#   5. The filesystem: a program that works with directories, large files and a
+#   5. The terminal: a program that reads single keys and draws on the whole
+#      screen, the editor of tools/nano.omg, a game, and what is left of the
+#      terminal after a program that never put it back.
+#   6. The filesystem: a program that works with directories, large files and a
 #      full disk; `omg` itself, which compiles a program there that then runs;
 #      and machines that are cut off in the middle of writing. After each cut
 #      tools/os/image.omg looks at the disk from outside, and finds nothing
 #      wrong with it.
-#   6. SATA and NVMe disks: the same self-test and a file that survives a
+#   7. SATA and NVMe disks: the same self-test and a file that survives a
 #      reboot, the right disk among several with the others left untouched,
 #      and a disk that reports errors.
-#   7. A fault in the kernel itself stops the machine and says why, on COM1
+#   8. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#   8. The test can fail: a kernel that is broken on purpose is reported.
+#   9. The test can fail: a kernel that is broken on purpose is reported.
 #
 # Everything is read from COM1. The kernel prints one line per self-test
 # check and a verdict, `[SELFTEST] RESULT PASS ok=11 fail=0 skip=0`, and with
@@ -172,6 +175,16 @@ done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/programs" 2>&1)
 assert_contains "and with more programs on it" "14 files" "$osb_build"
 
+# With programs that use the whole terminal, for the machine of osb_terminal.
+osb_add=()
+for osb_p in tests/fixtures/os/uterm.omg tools/nano.omg examples/games/tetris.omg; do
+    osb_name=$(basename "$osb_p" .omg)
+    "$OMG_NATIVE" --build "$osb_p" "$OSB_W/$osb_name" >/dev/null 2>&1
+    osb_add+=(--add "$OSB_W/$osb_name")
+done
+osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/terminal" 2>&1)
+assert_contains "and with full-screen programs on it" "14 files" "$osb_build"
+
 # And with the OMG toolchain, for the machine of osb_files.
 osb_build=$("$OSB_W/build_os" --add bin/omg=bin/omg --add bin/x64=bin/x64 --add "$OSB_W/ufiles=bin/ufiles" \
     --add tests/fixtures/os/made-here.omg "$OSB_W/files" 2>&1)
@@ -243,6 +256,71 @@ osb_programs() {
     osb_stop
 }
 
+# osb_keys <key>...: press keys by QEMU's names for them.
+osb_keys() {
+    local key
+    for key in "$@"; do
+        osb_monitor "sendkey $key 20"
+        sleep 0.05
+    done
+}
+
+# osb_look <what> <pattern>: wait until a line of the terminal's screen is
+# <pattern>. F12 prints the screen on COM1, so only dumps from now on count.
+osb_look() {
+    local from i
+    from=$(wc -l < "$OSB_LOG")
+    for ((i = 0; i < OSB_TIMEOUT * 2; i++)); do
+        osb_monitor "sendkey f12 20"
+        sleep 0.5
+        if tail -n "+$((from + 1))" "$OSB_LOG" | tr -d '\r' | grep -q -- "^\[SCREEN\] $2"; then
+            printf 'ok\t%s\n' "$1"
+            return 0
+        fi
+    done
+    printf 'no\t%s\n' "$1"
+    return 1
+}
+
+# This one is about the terminal. Its results go to terminal.res.
+osb_terminal() {
+    osb_start terminal "$OSB_W/terminal.img" -snapshot "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_type "uterm"
+    osb_look "a program draws on the whole terminal, and learns its size" 'size 28;80R$'
+    osb_keys a shift-a up ctrl-c f5 delete backspace tab esc ret
+    osb_look "it reads single keys, the special ones as xterm sends them" \
+        '97 65 27 91 65 3 27 91 49 53 126 27 91 51 126 127 9 27 10$'
+    osb_keys q
+    osb_seen "it ends by itself, on q" '^\[TERM\] it read 97 65 '
+    osb_look "and what was on the screen before is back" 'omg@bare:/$ uterm$'
+
+    osb_expect "a program ends without putting the terminal back" "uterm leave" '^\[TERM\] omg@bare:/$ uterm leave$'
+    osb_expect "the next command is typed as always" "eval emit 6*7" '^\[TERM\] 42$'
+    osb_expect "a program hangs while it reads single keys" "uterm hang" '^\[TERM\] hanging$'
+    osb_keys ctrl-c ctrl-shift-c
+    osb_seen "Ctrl+Shift+C ends it" '^\[TERM\] uterm (pid [0-9]*) ended, exit code 137$'
+
+    osb_type "nano new.txt"
+    osb_look "the nano editor starts" ' OMG edit .*new.txt'
+    osb_keys h e l l o ret w o r l d up end x
+    osb_look "it shows what is typed" 'hellox$'
+    osb_keys ctrl-o
+    osb_look "saves the file" '.*Wrote 2 lines'
+    osb_keys ctrl-x
+    osb_type "cat new.txt"
+    osb_seen "and ends" '^\[TERM\] hellox$'
+
+    osb_type "tetris"
+    osb_look "a game starts" ' score: 0 '
+    osb_keys left spc
+    osb_look "and is played with the keyboard" ' score: [1-9]'
+    osb_keys q
+    osb_expect "and ends" "eval emit 6*8" '^\[TERM\] 48$'
+    osb_stop
+}
+
 # This one is about files. Its results go to files.res.
 osb_files() {
     osb_start files "$OSB_W/files.img" "${osb_audio[@]}" \
@@ -311,6 +389,8 @@ osb_audio=(-audiodev none,id=snd0 -device sb16,audiodev=snd0)
 osb_programs_pid=$!
 (osb_files > "$OSB_W/files.res") &
 osb_files_pid=$!
+(osb_terminal > "$OSB_W/terminal.res") &
+osb_terminal_pid=$!
 
 cp "$OSB_W/omgos.img" "$OSB_W/main.img"
 osb_start main "$OSB_W/main.img" "${osb_audio[@]}" \
@@ -435,6 +515,12 @@ assert_eq "no line of a long output was lost or out of order" "3000 0" \
         | awk '$1 != NR - 1 { bad++ } END { print NR, bad + 0 }')"
 assert_eq "nothing got through" "" "$(grep '^\[TERM\] FAIL' "$osb_log")"
 assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$osb_log")"
+
+# === The terminal ===========================================================
+section "OMG-OS: the terminal"
+wait "$osb_terminal_pid"
+osb_report terminal 15
+assert_eq "no fault there" "" "$(grep '^\[FAULT\]\|^\[PANIC\]' "$OSB_W/terminal.log")"
 
 # === Files ==================================================================
 section "OMG-OS: files"
@@ -765,7 +851,7 @@ osb_report power 2
 
 # === A fault the kernel cannot survive ======================================
 section "OMG-OS: a kernel panic"
-wait "$osb_crash_pid"
+wait "$osb_crash_pid" 2>/dev/null
 assert_contains "COM1 says what happened and where" \
     "[PANIC] page fault: write to 0x0 (not mapped) in task kernel/wm (pid 0) at rip 0x" "$(cat "$OSB_W/panic.log")"
 assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")"

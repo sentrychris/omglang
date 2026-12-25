@@ -99,6 +99,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/disk.omg`](kernel/disk.omg) | The list of disks, whichever driver runs them, finding the one that has the files, and `disk_read` / `disk_write` for the file system |
 | [`tools/os/kernel/fs.omg`](kernel/fs.omg) | The **OMGFS 2** filesystem: mounting and committing, paths and directories, open files with their pages in memory |
 | [`tools/os/kernel/omg_vm.omg`](kernel/omg_vm.omg) | Self-contained in-kernel **OMG-VM 2.0** interpreter (lexer, brace/proc pre-scanner, precedence-climbing evaluator over fixed pre-allocated arenas: 256 KiB string pool, 64 dynamic `i64` arrays / 32,768 slots, `384×260×32bpp` shared graphics canvas, 36 OS/math/audio/gfx builtins, and runaway step guards) |
+| [`tools/os/kernel/vt.omg`](kernel/vt.omg) | The screen of OMG Terminal: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
 | [`tools/os/kernel/apps_ext.omg`](kernel/apps_ext.omg) | Shared clipped 2D/3D rasterization primitives (Bresenham line, midpoint circle, scanline-filled triangle) plus 4 extended apps: **OMG Synth**, **OMG Calc**, **OMG 3D**, and the **OMG App** live graphical canvas host |
 | [`tools/os/kernel/gui.omg`](kernel/gui.omg) | Hardware-accelerated (`__memset32`/`__memcpy64`) scissor-clipped dirty-rectangle desktop compositor (`1024×768×32bpp`, adaptive to `800×600`/`640×480`), `14×18` direct-VRAM cursor fast path, 4 switchable wallpaper themes, resizable/maximizable window manager, taskbar, Start Menu, right-click desktop menu, shared clipboard, and the 6 core apps (`Terminal`, `OMG Edit`, `Files`, `SysMon`, `Paint`, `Snake`) |
 | [`tools/os/kernel/uvm.omg`](kernel/uvm.omg) | Address spaces of programs: which ranges a program may use, memory given to it on first use, and copying to and from it with every address checked |
@@ -137,9 +138,19 @@ bin/omg tools/os/build_os.omg --add hello omgos
 
 Each program has page tables of its own and runs in ring 3. Memory it asks for costs nothing until it is touched; its stack can grow to 64 MiB. A program that touches anything outside its memory is stopped with exit code 139, and one stopped with `Ctrl+C` or `kill` ends with 137. When it ends, for whatever reason, its files are closed and all of its memory is given back.
 
-While a program runs in the foreground, the terminal is its screen and keyboard. Input goes to it a line at a time; `Ctrl+D` is the end of input. With `&` at the end of the command it runs in the background, with its input at its end from the start. Escape sequences in the output are left out, and characters outside ASCII are shown as `?`.
+While a program runs in the foreground, the terminal is its screen and keyboard. Input goes to it a line at a time; `Ctrl+D` is the end of input. With `&` at the end of the command it runs in the background, with its input at its end from the start.
 
-The kernel answers these Linux system calls, which are the ones the OMG runtime needs for files, the console, memory, the clock and random numbers: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (private anonymous memory only), `munmap`, `nanosleep`, `getpid`, `exit`, `exit_group`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `ftruncate`, `fsync`, `fdatasync`, `readlink` (`/proc/self/exe` only), `getrlimit`, `getuid`, `getdents64`, `clock_gettime` and `getrandom`. The last needs a CPU with `RDRAND`; without one it fails, because the kernel has no other source of random numbers. Any other call fails with "function not implemented", so in a program `subprocess`, `fork`, sockets, windows, sound, pseudo-terminals and raw key input raise an error.
+A program can also have single keys and the whole screen, as an editor or a game needs. `stdin_set_raw(true)` works as on Linux (the terminal settings are read and set with `ioctl`), and special keys arrive as the sequences xterm sends. The terminal understands xterm's usual escape sequences (`TERM` is `xterm-256color`): moving the cursor, erasing, inserting and deleting, a scroll region, 16, 256 and 24-bit colours, inverse, hiding the cursor, the alternate screen, and asking where the cursor is. It has 80 columns and 28 lines unless its window is resized. Not supported: bold, italic and underlined letters (bold makes the 8 basic colours bright), mouse reports, and characters of double width. The font has ASCII; line drawing, block and circle characters are drawn, accented Latin letters are shown without the accent, and the rest as `?`. `tools/nano.omg` and the games in `examples/games/` run unchanged:
+
+```sh
+bin/omg --build tools/nano.omg nano
+bin/omg --build examples/games/tetris.omg tetris
+bin/omg tools/os/build_os.omg --add nano --add tetris omgos
+```
+
+`Ctrl+Shift+C` ends the program in the foreground even when it reads single keys and does not react to `Ctrl+C`.
+
+The kernel answers these Linux system calls, which are the ones the OMG runtime needs for files, the console, memory, the clock and random numbers: `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (private anonymous memory only), `munmap`, `nanosleep`, `getpid`, `exit`, `exit_group`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `rename`, `unlink`, `chmod`, `ftruncate`, `fsync`, `fdatasync`, `readlink` (`/proc/self/exe` only), `getrlimit`, `getuid`, `getdents64`, `ioctl` (terminal settings and window size), `fcntl` (the flags of an open file), `poll` (the console and files), `clock_gettime` and `getrandom`. The last needs a CPU with `RDRAND`; without one it fails, because the kernel has no other source of random numbers. Any other call fails with "function not implemented", so in a program `subprocess`, `fork`, sockets, windows, sound and pseudo-terminals raise an error.
 
 Limits to know about:
 
@@ -250,7 +261,7 @@ Interactive bare-metal shell (`omg@bare:/$ `) with 16-command history (`Up`/`Dow
 | `df` | Show how much of the disk is in use |
 | `edit [file]` | Open **OMG Edit** (optionally loading or creating `<file>`) |
 | `run <file.omg>` | Execute an OMG script from OMGFS on **OMG-VM 2.0** (CLI or live **OMG App** canvas) |
-| `<program> [arguments] [&]` | Run a compiled program from the current directory or `/bin` ([Programs](#programs)), such as `about`; `run <program>` does the same. `Ctrl+C` stops it |
+| `<program> [arguments] [&]` | Run a compiled program from the current directory or `/bin` ([Programs](#programs)), such as `about`; `run <program>` does the same. `Ctrl+C` stops it, and `Ctrl+Shift+C` one that takes over the keyboard |
 | `eval <code>` | Evaluate an inline OMG snippet directly on **OMG-VM 2.0** |
 | `ps` | Show all preemptive kernel tasks (`PID`, state, ticks, name) |
 | `kill <pid>` | Terminate a program or a background task (PID 0 `kernel/wm` is protected) |

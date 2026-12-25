@@ -206,7 +206,7 @@ ADVANCE + `omggb` GBA CLI/auto-detect). Docs: `tools/gb/README.md`.
 raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `timing.omg`, `cpu.omg`,
 `mem_sched.omg`, `vmm.omg`, `fault.omg`, `drivers.omg`, `hw_ext.omg`,
 `pci.omg`, `ahci.omg`, `nvme.omg`, `disk.omg`, `fs.omg`,
-`omg_vm.omg`, `apps_ext.omg`, `gui.omg`, `uvm.omg`, `proc.omg`, `syscall.omg`, `main.omg`) via
+`omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`, `uvm.omg`, `proc.omg`, `syscall.omg`, `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 11 starter files, and writes bootable
 `.img` (QEMU / real hardware) and Microsoft Fixed `.vhd` (VirtualBox /
@@ -241,6 +241,12 @@ Linux system calls that `src/runtime/x64/linux.omg` makes, so a new system
 call there needs one here too, or the builtin that uses it fails on OMG-OS.
 `build_os.omg --add <file>` puts a program on the disk image, and
 `tools/os/programs/` holds the ones every image has.
+
+The terminal is `kernel/vt.omg` (the screen and the escape sequences, with no
+drawing in it) and the part of `gui.omg` that draws it. With `console=serial`
+every finished line goes to COM1 as `[TERM] ...`, and F12 prints the whole
+screen as `[SCREEN] ...`, which is how `osb_look` in `tests/os-boot.sh` sees
+what a full-screen program has drawn.
 
 The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
 there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same
