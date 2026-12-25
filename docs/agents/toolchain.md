@@ -208,7 +208,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   `src/runtime/omg_rt.h`, and `src/runtime/omg_rt.js`), unwrapping up to
   16 hops and raising `TypeError` on plain dicts or cycles.
 - A class is a dict: `__methods__` (its own methods and the inherited
-  ones, by name, without the constructor), `__init__`,
+  ones, by name, without the constructor), `__fields__` (the names of
+  the fields an instance starts with), `__init__`,
   `__init_fields__(self)`, `__new__(cls, ...)`, `__name__`,
   `__parent__`, `__id__`, and its static members. Calling a class calls
   its `__new__` with the class itself. An instance is a dict with

@@ -448,6 +448,11 @@ Rules and semantics:
   expr`) are evaluated fresh on each construction, in inheritance order
   (parent defaults before child defaults, and later defaults may read
   earlier `self.*` fields), before `init` runs.
+- **A field and a method with one name**: in one class it is a syntax
+  error. Between a class and one that extends it, the lower one decides:
+  a `proc hook` takes the place of an inherited `alloc hook := none`,
+  and the other way around. What `init` or anybody else assigns to
+  `self.hook` later is a field, and hides a method.
 - **Constructors & inherited `init`**: instantiate by calling the class
   like a function (`Dog("Rex", "Corgi")`). If a class omits `proc init`,
   it inherits its nearest parent's `init` (or a zero-argument default
