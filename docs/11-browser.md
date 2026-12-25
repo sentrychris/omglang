@@ -219,9 +219,10 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 4,750 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `browser.omg` | 4,870 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
 | `reach.omg` | 300 | A page without a mouse: the order of Tab, and where a text stands. |
 | `aloud.omg` | 310 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is. |
+| `compose.omg` | 80 | Chinese, Japanese and Korean from the keyboard, by the [input methods](../tools/typing/README.md) of the desktop. |
 | `url.omg` | 650 | Addresses: taking them apart, one way to write each host, resolving a relative one, percent escapes. |
 | `net.omg`, `io.omg` | 1,170 | The HTTP/1.1 client; `file:` and `data:` addresses. |
 | `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
@@ -578,6 +579,15 @@ A large article of 30,000 Hebrew words is laid out in half a second.
 
 What does not have room for itself there sticks out at the right, not at
 the left, because the window cannot scroll to the left of the page.
+
+**Text from an input method.** While the keyboard writes Chinese, Japanese
+or Korean, the keys go to it before the page hears of them, in every field
+but those for a password, in the bar for the address and in the one that
+looks for text. What is not finished stands underlined where it will be,
+but is not in the field yet. When it is, scripts are told in the order of
+Chromium: `compositionstart`, `compositionupdate`, `input` with the text and
+`isComposing`, `compositionend`. They hear nothing before that, neither of
+the text while it changes nor of the keys.
 
 Boxes point at their children and never back at their parent. OMG
 frees a value when the last reference to it goes, and two values that
