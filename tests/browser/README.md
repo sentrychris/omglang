@@ -37,7 +37,7 @@ Where the expected answers come from:
 | `js/char-zero.js` | strings with the character of code 0 in them | Node, as the others. Not run where `omg --build` goes through C (macOS): a string of the C runtime ends at its first NUL, see `docs/06-runtime.md` |
 | `js/differences.js` | what the engine does differently from Node, on purpose or not yet (no holes in arrays, no BigInt, strings counted in characters and not in UTF-16 units, ...) | by hand; its answers are the engine's own, so that a change in any of them is noticed |
 | `pages/js/dom.html`, `events.html`, `want/js-*.txt` | pages whose scripts read and change the tree, send events, fill in forms, set timers, ask for styles and sizes, and print what they find with `console.log` | Chromium (through Playwright) opened the same file; the lines are its console |
-| `pages/js/random.html`, `want/js-random.txt` | that `crypto.getRandomValues()` fills every kind of typed array of whole numbers, only the part it is given, and refuses the rest | Chromium, as for `dom.html` |
+| `pages/js/over.html`, `want/js-over.txt` | which element is on top at 4,600 places: `z-index`, boxes that cut off, turned ones, `clip-path`, `pointer-events` | Chromium, as for `dom.html` |
 | `pages/js/noscript.html`, `want/js-noscript.txt` | what scripts find in `<noscript>` | Chromium, as for `dom.html` |
 | `pages/js/drawing.html`, `want/js-drawing.txt` | what scripts can ask of an `<svg>` and what is in it: boxes, lengths, classes | Chromium, as for `dom.html` |
 | `trees.txt` | 130 pieces of HTML with drawings and formulas in them, closed in the wrong places, and under each the tree it becomes | made up at random, and read by Chromium's `DOMParser` |

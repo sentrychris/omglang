@@ -32,6 +32,8 @@
 #   [20, x, y, w, h, radii, filters]            what is there already goes through filters
 #   [21, x, y, w, h, orders, letters, kept]     what the first orders draw shows where the second ones do
 #   [22, x, y, w, h, map, colour]               a shape that has been worked out already (see path.omg)
+#   [24, x, y, w, h, outline, even-odd?, colour]   a shape with this outline (see path.omg), in page coordinates
+#   [25, 0, 0, 0, 0, orders]                    what stays put when the page scrolls (position: fixed): orders that count from the corner of the window
 #   [23, x, y, w, h, gradient, across, down, ox, oy, tw, th]   a gradient again and again
 #
 # Order matters, and follows CSS: within one layer first the
@@ -54,17 +56,16 @@ import "../draw/shadows.omg" as shadows
 import "../draw/filters.omg" as filters
 import "backdrop.omg" as backdrop
 import "controls.omg" as controls
+import "clips.omg" as clips
 
 alloc main := []               # the orders for the page
-alloc pinned := []             # and for what stays put when it scrolls (position: fixed)
 alloc cmds := main             # the list being written
-alloc hits := []               # [x0, y0, x1, y1, node]: where the mouse does something
-alloc pinned_hits := []
+alloc hits := []               # [x0, y0, x1, y1, node, does it stay put]: where the mouse does something
+alloc noting := false          # whether that list is to say where everything is, see `spots`
 alloc cur_hits := hits
 alloc on_main := true
 alloc deferred := []
 alloc alpha := 1.0             # how solid the inline element is that is being drawn
-alloc nclip := 0
 alloc doc_w := 0
 alloc doc_h := 0
 alloc canvas := 0xFFFFFFFF
@@ -122,7 +123,7 @@ proc within(radii, x, y, w, h, command) {
 }
 
 proc extent(x, y) {
-    if on_main and nclip == 0 {
+    if on_main and cut == false {
         if x > doc_w {
             doc_w := x
         }
@@ -736,7 +737,7 @@ proc text_piece(fr, ax, ay) {
     }
     extent(x + w, y + f.desc)
     if b.link != false {
-        touch(x, y - f.asc, x + w, y + f.desc, b.link)
+        touch(x, y - f.asc, x + w, y + f.desc, b.link, st)
     }
     return true
 }
@@ -844,13 +845,15 @@ proc marker(box, ax, ay) {
 
 # --- the walk ---------------------------------------------------------------------------------
 
+proc cuts_off(overflow) { return overflow == "hidden" or overflow == "clip" }
+
 # What a box needs besides plain drawing: 1 it cuts off what sticks
 # out of it, 2 it is see-through as a whole, 4 it is placed by position.
 proc flags_of(box) {
     alloc st := box.st
     alloc f := 0
     if box.root == false and box.kind != lay.K_INLINE {
-        if css.get(st, "overflow-x") == "hidden" or css.get(st, "overflow-y") == "hidden" {
+        if cuts_off(css.get(st, "overflow-x")) or cuts_off(css.get(st, "overflow-y")) or has_key(st, "contain") and css.any_of(st.contain, ["paint", "content", "strict"]) {
             if box.node == false or box.node.tag != "body" {
                 f := 1
             }
@@ -861,7 +864,7 @@ proc flags_of(box) {
         f |= 6
     }
     alloc pos := box.pos
-    if pos != "static" and pos != "sticky" and box.kind != lay.K_INLINE {
+    if pos != "static" and box.kind != lay.K_INLINE {
         f |= 4
     }
     box.pf := f
@@ -872,11 +875,12 @@ proc flags_of(box) {
 proc stands_apart(box) { return has_key(box.st, "-apart") and box.kind != lay.K_INLINE and not is_stencil(box) }
 
 # The boxes that cut off what is drawn now, the innermost first, as
-# [how many they are, x0, y0, x1, y1, radii, the next one]; and those for
+# [how many they are, x0, y0, x1, y1, radii, the next one, outline, even-odd?]; and those for
 # what is placed by position, which only a box that is placed itself (or
 # holds one that is) can cut off.
 alloc cut := false
 alloc cut_placed := false
+alloc FAR := 10000000
 
 proc deep(chain) {
     return chain == false ? 0 : chain[0]
@@ -887,19 +891,20 @@ proc cut_by(box, ax, ay, chain) {
     if radii != false {
         radii := round.inner(radii, [box.bt, box.br, box.bb, box.bl])
     }
-    return [deep(chain) + 1, ax + box.bl, ay + box.bt, ax + box.w - box.br, ay + box.h - box.bb, radii, chain]
+    # `overflow: clip` may cut off on two sides only
+    alloc across := css.get(box.st, "overflow-y") == "clip" and css.get(box.st, "overflow-x") == "visible" ? FAR : 0
+    alloc down := css.get(box.st, "overflow-x") == "clip" and css.get(box.st, "overflow-y") == "visible" ? FAR : 0
+    return [deep(chain) + 1, ax + box.bl - across, ay + box.bt - down, ax + box.w - box.br + across, ay + box.h - box.bb + down, across + down > 0 ? false : radii, chain, false, false]
 }
 
 proc push_clip(box, ax, ay) {
     cut := cut_by(box, ax, ay, cut)
     append(cmds, [4, cut[1], cut[2], cut[3], cut[4], cut[5]])
-    nclip += 1
     return length(cmds)
 }
 
 proc pop_clip(mark) {
     cut := cut[6]
-    nclip -= 1
     if length(cmds) == mark {
         # nothing was drawn inside: take the order back
         cmds[mark - 1] := [0]
@@ -910,7 +915,10 @@ proc pop_clip(mark) {
 }
 
 # Something at this place can be clicked, as far as it shows.
-proc touch(x0, y0, x1, y1, what) {
+proc touch(x0, y0, x1, y1, what, st) {
+    if noting or css.get(st, "pointer-events") == "none" {
+        return false
+    }
     alloc c := cut
     loop c != false {
         x0 := max(x0, c[1])
@@ -920,16 +928,13 @@ proc touch(x0, y0, x1, y1, what) {
         c := c[6]
     }
     if x1 > x0 and y1 > y0 {
-        append(cur_hits, [x0, y0, x1, y1, what])
+        append(cur_hits, [x0, y0, x1, y1, what, not on_main])
     }
     return true
 }
 
 proc defer(k, x, y) {
-    alloc z := css.get(k.st, "z-index")
-    if z == "auto" {
-        z := 0
-    }
+    alloc z := has_level(k) ? css.get(k.st, "z-index") : 0
     alloc rx := 0
     alloc ry := 0
     if has_key(k, "rx") {
@@ -949,8 +954,34 @@ proc defer(k, x, y) {
             k.turned := m
         }
     }
-    append(deferred, [k, x + rx, y + ry, z, k.pos == "fixed" ? false : k.pos == "absolute" ? cut_placed : cut])
+    alloc entry := [k, x + rx, y + ry, z, k.pos == "fixed" ? false : k.pos == "absolute" ? cut_placed : cut, false, false]
+    append(deferred, entry)
+    if not is_pile(k) {
+        # what is in it and placed by position itself goes behind it into the
+        # same pile, so it is written down now
+        alloc keep := [cmds, cur_hits, cut, cut_placed]
+        cmds := []
+        cur_hits := []
+        cut := entry[4]
+        cut_placed := cut
+        whole(k, x + rx, y + ry)
+        entry[5] := cmds
+        entry[6] := cur_hits
+        cmds := keep[0]
+        cur_hits := keep[1]
+        cut := keep[2]
+        cut_placed := keep[3]
+    }
     return true
+}
+
+# Does a box have a z-index that counts?
+proc has_level(box) { return css.get(box.st, "z-index") != "auto" and (box.pos != "static" and box.pos != "moved" or has_key(box.st, "-item")) }
+
+# Is the z-index of what is in this box of no matter outside of it?
+proc is_pile(box) {
+    alloc st := box.st
+    return box.moves != false or has_key(st, "-context") or has_key(st, "-fade") or stands_apart(box) or box.pos == "fixed" or box.pos == "sticky" or has_level(box)
 }
 
 # With border-collapse: the lines that the cells of a table share.
@@ -962,8 +993,12 @@ proc strokes(box, ax, ay) {
     return true
 }
 
+# Items of a flex box or a grid are drawn one by one, as words are.
+proc has_items(box) { return box.kind == lay.K_FLEX or box.kind == lay.K_GRID }
+
 # Backgrounds of the blocks inside a box, top down.
 proc pass_blocks(box, ax, ay) {
+    alloc items := has_items(box)
     for k in box.kids {
         alloc kind := k.kind
         if kind == 3 or kind == 4 {
@@ -972,7 +1007,7 @@ proc pass_blocks(box, ax, ay) {
         if kind == 2 {
             if length(k.kids) > 0 {
                 alloc keep := cut_placed
-                if k.pos != "static" {
+                if lay.holds_placed(k) {
                     cut_placed := cut
                 }
                 pass_blocks(k, ax, ay)
@@ -990,7 +1025,7 @@ proc pass_blocks(box, ax, ay) {
             defer(k, ax + k.x, ay + k.y)
             continue
         }
-        if k.fl != "none" or k.inl {
+        if k.fl != "none" or k.inl or items {
             continue
         }
         alloc kx := ax + k.x
@@ -1001,13 +1036,20 @@ proc pass_blocks(box, ax, ay) {
         }
         decor(k, k.st, kx, ky, k.w, k.h, 15)
         extent(kx + k.w, ky + k.h)
+        if noting {
+            if k.node == false and not has_key(k, "host") {
+                # lines between blocks belong to what is around them
+                k.host := box.node != false ? box.node : box.host
+            }
+            note(k, kx, ky, kx + k.w, ky + k.h)
+        }
         if k.link != false and kind == 1 {
-            touch(kx, ky, kx + k.w, ky + k.h, k.link)
+            touch(kx, ky, kx + k.w, ky + k.h, k.link, k.st)
         }
         if length(k.kids) > 0 {
             alloc mark := (f & 1) != 0 ? push_clip(k, kx, ky) : 0
             alloc keep2 := cut_placed
-            if k.pos != "static" {
+            if lay.holds_placed(k) {
                 cut_placed := cut
             }
             pass_blocks(k, kx, ky)
@@ -1025,6 +1067,9 @@ proc pass_blocks(box, ax, ay) {
 
 # Floats inside a box.
 proc pass_floats(box, ax, ay) {
+    if has_items(box) {
+        return true
+    }
     for k in box.kids {
         alloc kind := k.kind
         if kind == 3 or kind == 4 {
@@ -1091,7 +1136,11 @@ proc lines_of(box, ax, ay) {
                     bullet(fr[8].bullet, ax + fr[1], ay + fr[2], fr[4], ink ? BLACK : tint(css.color(st, "-webkit-text-fill-color")))
                 }
             } elif t == 1 {
-                text_piece(fr, ax, ay)
+                if noting {
+                    note(fr[8], ax + fr[1], ay + fr[2] - fr[4].asc, ax + fr[1] + fr[3], ay + fr[2] + fr[4].desc)
+                } else {
+                    text_piece(fr, ax, ay)
+                }
             } elif t == 2 {
                 alloc b := fr[5]
                 if fr[2] > fr[1] {
@@ -1108,8 +1157,11 @@ proc lines_of(box, ax, ay) {
                     decor(b, b.st, ax + fr[1], ay + fr[3], fr[2] - fr[1], fr[4] - fr[3], sides)
                     strip := false
                     alpha := 1.0
+                    if noting {
+                        note(b, ax + fr[1], ay + fr[3], ax + fr[2], ay + fr[4])
+                    }
                     if b.link != false {
-                        touch(ax + fr[1], ay + fr[3], ax + fr[2], ay + fr[4], b.link)
+                        touch(ax + fr[1], ay + fr[3], ax + fr[2], ay + fr[4], b.link, b.st)
                     }
                 }
             } else {
@@ -1131,6 +1183,7 @@ proc lines_of(box, ax, ay) {
 
 # Text and the other inline things inside a box.
 proc pass_inline(box, ax, ay) {
+    alloc items := has_items(box)
     if box.ifc {
         if has_key(box, "lines") {
             lines_of(box, ax, ay)
@@ -1145,10 +1198,14 @@ proc pass_inline(box, ax, ay) {
     }
     for k in box.kids {
         alloc kind := k.kind
-        if kind == 3 or kind == 4 or kind == 2 or kind == 5 {
+        if kind == 3 or kind == 4 or kind == 2 or kind == 5 and not items {
             continue
         }
         alloc f := k.pf
+        if items and (f & 4) == 0 {
+            whole(k, ax + k.x, ay + k.y)
+            continue
+        }
         if (f & 6) != 0 or k.fl != "none" or k.inl {
             continue
         }
@@ -1163,6 +1220,11 @@ proc pass_inline(box, ax, ay) {
     return true
 }
 
+# Where the boxes with a negative z-index go: behind so many orders and
+# places to click. whole() says so when it is asked to.
+alloc lowest := [0, 0]
+alloc asking := false
+
 # A box and all inside it, as one thing: a float, an inline-block,
 # a picture.
 proc whole(box, ax, ay) {
@@ -1174,9 +1236,17 @@ proc whole(box, ax, ay) {
     }
     alloc st := box.st
     alloc keep_placed := cut_placed
+    alloc first := asking
+    asking := false
     if box.kind != lay.K_INLINE {
         decor(box, st, ax, ay, box.w, box.h, 15)
         extent(ax + box.w, ay + box.h)
+        if noting {
+            note(box, ax, ay, ax + box.w, ay + box.h)
+        }
+    }
+    if first {
+        lowest := [length(cmds), length(cur_hits)]
     }
     if box.kind == 5 {
         if ink {
@@ -1210,21 +1280,21 @@ proc whole(box, ax, ay) {
             }
         }
         if box.link != false {
-            touch(ax, ay, ax + box.w, ay + box.h, box.link)
+            touch(ax, ay, ax + box.w, ay + box.h, box.link, st)
         }
         if tag == "input" or tag == "select" or tag == "textarea" {
-            touch(ax, ay, ax + box.w, ay + box.h, node)
+            touch(ax, ay, ax + box.w, ay + box.h, node, st)
         }
         return true
     }
     if box.link != false and box.kind != lay.K_INLINE {
-        touch(ax, ay, ax + box.w, ay + box.h, box.link)
+        touch(ax, ay, ax + box.w, ay + box.h, box.link, st)
     }
     alloc mark := 0
     if (f & 1) != 0 {
         mark := push_clip(box, ax, ay)
     }
-    if box.pos != "static" {
+    if lay.holds_placed(box) {
         cut_placed := cut
     }
     pass_blocks(box, ax, ay)
@@ -1256,14 +1326,12 @@ proc turned_layer(box, ax, ay) {
     }
     alloc keep_cmds := cmds
     alloc keep_hits := cur_hits
-    alloc keep_clip := nclip
     alloc keep_cut := cut
     alloc keep_placed := cut_placed
     alloc wide := doc_w
     alloc tall := doc_h
     cmds := []
     cur_hits := []
-    nclip := 0
     cut := false
     cut_placed := false
     faded_layer(box, ax, ay)
@@ -1271,7 +1339,6 @@ proc turned_layer(box, ax, ay) {
     alloc touched := cur_hits
     cmds := keep_cmds
     cur_hits := keep_hits
-    nclip := keep_clip
     cut := keep_cut
     cut_placed := keep_placed
     doc_w := wide
@@ -1284,14 +1351,88 @@ proc turned_layer(box, ax, ay) {
     }
     alloc now := moves.around(m, ax, ay, ax + box.w, ay + box.h)
     extent(now[2], now[3])
+    if noting {
+        append(cur_hits, [now[0], now[1], now[2], now[3], touched, path.back(m), cut, not on_main])
+        # what is in it may stick out of it
+        for h in touched {
+            alloc at := moves.around(m, h[0], h[1], h[2], h[3])
+            alloc last := cur_hits[length(cur_hits) - 1]
+            for i in 0..4 {
+                last[i] := i < 2 ? min(last[i], at[i]) : max(last[i], at[i])
+            }
+        }
+        return true
+    }
     for h in touched {
         alloc at := moves.around(m, h[0], h[1], h[2], h[3])
-        touch(at[0], at[1], at[2], at[3], h[4])
+        touch(at[0], at[1], at[2], at[3], h[4], box.st)
     }
     return true
 }
 
+# Does a mask leave alone what lies outside of the box?
+proc masked_beyond(st) {
+    alloc by := css.get(st, "mask-clip")
+    for one in type_of(by) == 5 and by[0] == 30 ? by[1] : [by] {
+        if one == "no-clip" {
+            return true
+        }
+    }
+    return false
+}
+
+# What clip-path, clip or a mask leaves of a box, see placed() in clips.omg, or false
+# when neither cuts anything off.
+proc left_of(box, ax, ay) {
+    alloc st := box.st
+    alloc shape := css.get(st, "clip-path")
+    alloc old := box.pos == "absolute" or box.pos == "fixed" ? css.get(st, "clip") : "auto"
+    alloc at := type_of(shape) == 5 ? clips.placed(shape, box, ax, ay, lay.lenpx, corners(st, box.w, box.h)) : false
+    if at == false and css.get(st, "mask-image") != "none" and not masked_beyond(st) {
+        at := [ax, ay, ax + box.w, ay + box.h, false, false, false]
+    }
+    if type_of(old) == 5 {
+        alloc by := clips.placed(old, box, ax, ay, lay.lenpx, false)
+        if at == false {
+            return by
+        }
+        if at[4] == false {
+            for i in 0..4 {
+                at[i] := i < 2 ? max(at[i], by[i]) : min(at[i], by[i])
+            }
+        }
+    }
+    return at
+}
+
 proc faded_layer(box, ax, ay) {
+    if not stands_apart(box) {
+        return see_through_layer(box, ax, ay, false)
+    }
+    alloc at := left_of(box, ax, ay)
+    if at == false {
+        return see_through_layer(box, ax, ay, false)
+    }
+    alloc keep := [cmds, cur_hits, cut, cut_placed]
+    alloc nothing := floor(at[2] + 0.5) <= floor(at[0] + 0.5) or floor(at[3] + 0.5) <= floor(at[1] + 0.5)
+    if nothing {
+        # the page is as large as if it were seen
+        cmds := []
+        cur_hits := []
+    }
+    cut := [deep(cut) + 1, at[0], at[1], at[2], at[3], at[4], cut, at[5], at[6]]
+    cut_placed := cut
+    append(cmds, [4, at[0], at[1], at[2], at[3], at[4]])
+    see_through_layer(box, ax, ay, at[5] == false ? false : [24, at[0], at[1], at[2] - at[0], at[3] - at[1], at[5], at[6], 0xFF000000])
+    append(cmds, [5])
+    cmds := keep[0]
+    cur_hits := keep[1]
+    cut := keep[2]
+    cut_placed := keep[3]
+    return true
+}
+
+proc see_through_layer(box, ax, ay, shape) {
     alloc st := box.st
     alloc apart := stands_apart(box)
     if box.kind == lay.K_INLINE or not has_key(st, "-fade") and not apart {
@@ -1323,7 +1464,11 @@ proc faded_layer(box, ax, ay) {
             filtered(inner, [])
         }
     }
-    end_group(mark, solid, apart ? masks_of(box, ax, ay) : [])
+    alloc masks := apart ? masks_of(box, ax, ay) : []
+    if shape != false {
+        append(masks, [[shape], length(masks) == 0 ? "add" : "intersect", false, [[1, shape[1] - 2, shape[2] - 2, shape[3] + 4, shape[4] + 4, 0xFF000000]]])
+    }
+    end_group(mark, solid, masks)
     fade := before
     return true
 }
@@ -1387,7 +1532,10 @@ proc room_of(list, mark) {
             continue
         }
         alloc at := [c[1], c[2], 0, 0]
-        if t == 2 {
+        if t == 25 {
+            # wherever the page is scrolled to
+            at := [0 - FAR, 0 - FAR, FAR, FAR]
+        } elif t == 2 {
             alloc px := c[3].px
             at := [c[1] - px, c[2] - px * 1.5, c[1] + font.measure(c[3], c[4], c[5], c[6]) + c[8] * (c[6] - c[5]) + px, c[2] + px]
         } else {
@@ -1440,27 +1588,47 @@ proc layer_of(box, ax, ay) {
     alloc mine := []
     alloc saved := deferred
     deferred := mine
+    asking := true
     whole(box, ax, ay)
+    alloc at := lowest
     deferred := saved
     alloc n := length(mine)
     if n == 0 {
         return true
     }
-    # by z-index, keeping the order of the page among equals
+    # by z-index, and among equals as they stand in the page
     alloc i := 1
     loop i < n {
         alloc e := mine[i]
         alloc j := i - 1
-        loop j >= 0 and mine[j][3] > e[3] {
+        loop j >= 0 and (mine[j][3] > e[3] or mine[j][3] == e[3] and mine[j][0].no > e[0].no) {
             mine[j + 1] := mine[j]
             j -= 1
         }
         mine[j + 1] := e
         i += 1
     }
+    alloc below := length([1 for e in mine if e[3] < 0])
+    if below > 0 {
+        alloc above := [cmds[at[0]:], cur_hits[at[1]:]]
+        list_truncate(cmds, at[0])
+        list_truncate(cur_hits, at[1])
+        piled(mine[:below])
+        for c in above[0] {
+            append(cmds, c)
+        }
+        for h in above[1] {
+            append(cur_hits, h)
+        }
+    }
+    return piled(mine[below:])
+}
+
+# Draw boxes that are placed by position, one over the other.
+proc piled(list) {
     alloc keep_cut := cut
     alloc keep_placed := cut_placed
-    for e2 in mine {
+    for e2 in list {
         alloc k := e2[0]
         # what cuts it off, of the boxes that this one is not inside of already
         alloc over := []
@@ -1473,41 +1641,53 @@ proc layer_of(box, ax, ay) {
         cut_placed := cut
         if k.pos == "fixed" and on_main {
             alloc save_cmds := cmds
-            alloc save_hits := cur_hits
-            alloc save_clip := nclip
-            cmds := pinned
-            cur_hits := pinned_hits
+            cmds := []
             on_main := false
-            nclip := 0
             cut := false
             cut_placed := false
-            alloc around := fade
-            alloc mark := start_group()
-            fade := 1.0
             layer(k, e2[1], e2[2])
-            fade := around
-            if fade < 1 {
-                end_group(mark, fade, [])
-            }
+            append(save_cmds, [25, 0, 0, 0, 0, cmds])
             cmds := save_cmds
-            cur_hits := save_hits
             on_main := true
-            nclip := save_clip
         } else {
-            nclip += length(over)
             loop length(over) > 0 {
                 alloc o := list_pop(over)
                 append(cmds, [4, o[1], o[2], o[3], o[4], o[5]])
             }
-            layer(k, e2[1], e2[2])
+            if e2[5] == false {
+                layer(k, e2[1], e2[2])
+            } else {
+                for c in e2[5] {
+                    append(cmds, c)
+                }
+                for h in e2[6] {
+                    append(cur_hits, h)
+                }
+            }
             for _ in 0..deep(e2[4]) - deep(keep_cut) {
                 append(cmds, [5])
-                nclip -= 1
             }
         }
     }
     cut := keep_cut
     cut_placed := keep_placed
+    return true
+}
+
+proc begin_walk() {
+    main := []
+    hits := []
+    cmds := main
+    cur_hits := hits
+    on_main := true
+    deferred := []
+    alpha := 1.0
+    fade := 1.0
+    strip := false
+    cut := false
+    cut_placed := false
+    ink := false
+    drawn_line := false
     return true
 }
 
@@ -1517,26 +1697,12 @@ proc render(root) {
     first += places == false ? 0 : length(places)
     places := false
     asked := 0
-    main := []
-    pinned := []
-    hits := []
-    pinned_hits := []
-    cmds := main
-    cur_hits := hits
-    on_main := true
-    deferred := []
-    alpha := 1.0
-    fade := 1.0
-    strip := false
-    nclip := 0
-    cut := false
-    cut_placed := false
+    spots := false
+    begin_walk()
     doc_w := root.w
     doc_h := root.h
     # the colour behind everything is the root's, or else the body's
     alloc bg := css.color(root.st, "background-color")
-    ink := false
-    drawn_line := false
     if ((bg >> 24) & 0xFF) == 0 and css.get(root.st, "background-image") == "none" {
         for k in root.kids {
             if k.kind != 3 and k.kind != 4 and k.node != false and k.node.tag == "body" {
@@ -1786,6 +1952,12 @@ proc run(list, dx, dy, vx, vy, vw, vh) {
             blend(list_pop(groups))
             continue
         }
+        if t == 25 {
+            alloc now := stack[depth]
+            run(c[5], corner[0], corner[1], now[0], now[1], now[2] - now[0], now[3] - now[1])
+            gfx.clip(now[0], now[1], now[2], now[3])
+            continue
+        }
         if t == 4 {
             alloc cur := stack[depth]
             alloc n0 := floor(c[1] + 0.5) + dx
@@ -1921,11 +2093,29 @@ proc run(list, dx, dy, vx, vy, vw, vh) {
             }
         } elif t == 22 {
             gfx.over(c[5], x0, y0, c[6])
+        } elif t == 24 {
+            show_outline(c, x0, y0, x1, y1, dx, dy)
         } elif t == 21 {
             show_lettered(c, x0, y0, x1 - x0, y1 - y0)
         }
     }
     gfx.clip(vx, vy, vx + vw, vy + vh)
+    return true
+}
+
+# The order for a shape: only as much of it is worked out as shows.
+proc show_outline(c, x0, y0, x1, y1, dx, dy) {
+    alloc clip := gfx.get_clip()
+    x0 := max(clip[0], x0 - 1)
+    y0 := max(clip[1], y0 - 1)
+    x1 := min(clip[2], x1 + 1)
+    y1 := min(clip[3], y1 + 1)
+    if x1 > x0 and y1 > y0 {
+        alloc map := path.cover(c[5], moves.shift(dx - x0, dy - y0), x1 - x0, y1 - y0, c[6])
+        if map != false {
+            gfx.over(map, x0, y0, c[7])
+        }
+    }
     return true
 }
 
@@ -2293,12 +2483,14 @@ proc show(p, x0, y0, x1, y1) { return gfx.image(p[2], p[0], p[1], x0, y0, x1 - x
 
 # Draw the page into the part of the picture at (vx, vy), vw x vh,
 # scrolled by (sx, sy).
+alloc corner := [0, 0]         # where the page's part of the window begins
+
 proc draw(vx, vy, vw, vh, sx, sy) {
     glass := false
     gfx.clip(vx, vy, vx + vw, vy + vh)
     gfx.fill(vx, vy, vw, vh, canvas)
+    corner := [vx, vy]
     run(main, vx - sx, vy - sy, vx, vy, vw, vh)
-    run(pinned, vx, vy, vx, vy, vw, vh)
     gfx.unclip()
     return true
 }
@@ -2308,23 +2500,14 @@ proc draw(vx, vy, vw, vh, sx, sy) {
 alloc hit_rect := [0, 0, 0, 0]
 
 proc hit(x, y, sx, sy) {
-    alloc i := length(pinned_hits) - 1
+    alloc i := length(hits) - 1
     loop i >= 0 {
-        alloc h := pinned_hits[i]
-        if x >= h[0] and x < h[2] and y >= h[1] and y < h[3] {
-            hit_rect := [h[0] + sx, h[1] + sy, h[2] + sx, h[3] + sy]
+        alloc h := hits[i]
+        alloc px := h[5] ? x : x + sx
+        alloc py := h[5] ? y : y + sy
+        if px >= h[0] and px < h[2] and py >= h[1] and py < h[3] {
+            hit_rect := h[5] ? [h[0] + sx, h[1] + sy, h[2] + sx, h[3] + sy] : [h[0], h[1], h[2], h[3]]
             return h[4]
-        }
-        i -= 1
-    }
-    x += sx
-    y += sy
-    i := length(hits) - 1
-    loop i >= 0 {
-        alloc h2 := hits[i]
-        if x >= h2[0] and x < h2[2] and y >= h2[1] and y < h2[3] {
-            hit_rect := [h2[0], h2[1], h2[2], h2[3]]
-            return h2[4]
         }
         i -= 1
     }
@@ -2662,70 +2845,74 @@ proc rect_of(root, node) {
     return [r[0], r[1], r[2] - r[0], r[3] - r[1], p[0], p[1], p[2] - p[0], p[3] - p[1], found_inside]
 }
 
-proc at_point(box, x, y, ax, ay) {
-    alloc kids := box.kids
-    alloc i := length(kids) - 1
-    loop i >= 0 {
-        alloc k := kids[i]
-        i := i - 1
-        alloc kind := k.kind
-        if kind == 3 or kind == 4 {
-            continue
-        }
-        if kind == 2 {
-            alloc r2 := at_point(k, x, y, ax, ay)
-            if r2 != false {
-                return r2
-            }
-            continue
-        }
-        alloc kx := ax + k.x + (has_key(k, "rx") ? k.rx : 0)
-        alloc ky := ay + k.y + (has_key(k, "rx") ? k.ry : 0)
-        alloc px := x
-        alloc py := y
-        alloc m := matrix_at(k, kx, ky)
-        if m != false {
-            # the same place before the box was turned
-            m := path.back(m)
-            if m == false {
-                continue
-            }
-            px := m[0] * x + m[2] * y + m[4]
-            py := m[1] * x + m[3] * y + m[5]
-        }
-        alloc r := at_point(k, px, py, kx, ky)
-        if r != false {
-            return r
-        }
-        if px >= kx and px < kx + k.w and py >= ky and py < ky + k.h and k.node != false {
-            return has_key(k.node, "host") ? k.node.host : k.node
-        }
+# Every box and text of the page, the ones at the back first, for node_at():
+# [x0, y0, x1, y1, box, radii, what cuts it off, does it stay put]. Those of
+# what is turned are a list of their own in place of the box, and in place of
+# the radii is the matrix that leads into it. Made when first asked for.
+alloc spots := false
+
+proc note(box, x0, y0, x1, y1) {
+    alloc st := box.st
+    if css.get(st, "visibility") == "visible" and css.get(st, "pointer-events") != "none" and (box.node != false or has_key(box, "host")) {
+        append(cur_hits, [x0, y0, x1, y1, box, box.kind == lay.K_TEXT ? false : corners(st, x1 - x0, y1 - y0), cut, not on_main])
     }
-    if has_key(box, "lines") {
-        alloc best := false
-        for line in box.lines {
-            for fr in line[3] {
-                if fr[0] == 2 {
-                    if x >= ax + fr[1] and x < ax + fr[2] and y >= ay + fr[3] and y < ay + fr[4] and fr[5].node != false {
-                        best := fr[5].node
-                    }
-                } elif fr[0] == 1 {
-                    alloc f := fr[4]
-                    if x >= ax + fr[1] and x < ax + fr[1] + fr[3] and y >= ay + fr[2] - f.asc and y < ay + fr[2] + f.desc and fr[8].node != false {
-                        return fr[8].node
-                    }
-                }
-            }
+    return true
+}
+
+proc spot_at(list, x, y, wx, wy) {
+    alloc i := length(list)
+    loop i > 0 {
+        i -= 1
+        alloc s := list[i]
+        alloc px := s[7] ? wx : x
+        alloc py := s[7] ? wy : y
+        if px < s[0] or py < s[1] or px >= s[2] or py >= s[3] or not shows_at(s[6], px, py) {
+            continue
         }
-        return best
+        if type_of(s[4]) == 5 {
+            alloc m := s[5]
+            alloc r := spot_at(s[4], m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5], 0, 0)
+            if r != false {
+                return r
+            }
+        } elif s[5] == false or clips.holds([s[0], s[1], s[2], s[3], s[5], false, false], px, py) {
+            alloc box := s[4]
+            return has_key(box, "host") ? box.host : has_key(box.node, "host") ? box.node.host : box.node
+        }
     }
     return false
 }
 
+proc shows_at(chain, x, y) {
+    loop chain != false {
+        if not clips.holds([chain[1], chain[2], chain[3], chain[4], chain[5], chain[7], chain[8]], x, y) {
+            return false
+        }
+        chain := chain[6]
+    }
+    return true
+}
+
 # The deepest node at a point of the page: an element, or the text
-# under the point; false outside everything.
-proc node_at(root, x, y) {
-    alloc r := at_point(root, x, y, 0, 0)
+# under the point; false outside everything. The page is scrolled by sx, sy.
+proc node_at(root, x, y, sx, sy) {
+    if spots == false {
+        # the same walk as for drawing
+        alloc keep := [main, cmds, hits, cur_hits, doc_w, doc_h]
+        spots := []
+        begin_walk()
+        noting := true
+        layer(root, 0, 0)
+        noting := false
+        spots := hits
+        main := keep[0]
+        cmds := keep[1]
+        hits := keep[2]
+        cur_hits := keep[3]
+        doc_w := keep[4]
+        doc_h := keep[5]
+    }
+    alloc r := spot_at(spots, x, y, x - sx, y - sy)
     if r == false and x >= 0 and y >= 0 and x < root.w and y < root.h {
         return root.node
     }
