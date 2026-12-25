@@ -531,16 +531,49 @@ static const char *omg_strip_mod_prefix_cstr(const char *name) {
     return p + 2;
 }
 
-/* Print a Python-style traceback to stderr. Identical layout to the
+/* What is said about an error is collected and then is one write: programs
+ * that share a log would take the lines of each other apart. */
+static struct { char *p; size_t len, cap; } omg_err;
+
+static void omg_err_put(const char *p, size_t n) {
+    if (omg_err.cap - omg_err.len < n) {
+        size_t cap = omg_err.cap * 2 + n + 256;
+        char *more = (char *)realloc(omg_err.p, cap);
+        if (!more) { fprintf(stderr, "out of memory\n"); exit(1); }
+        omg_err.p = more;
+        omg_err.cap = cap;
+    }
+    memcpy(omg_err.p + omg_err.len, p, n);
+    omg_err.len += n;
+}
+
+static void omg_err_text(const char *s) { omg_err_put(s, strlen(s)); }
+
+/* The last of it, and out with everything. */
+static void omg_err_line(const char *p, size_t n) {
+    omg_err_put(p, n);
+    omg_err_put("\n", 1);
+    fwrite(omg_err.p, 1, omg_err.len, stderr);
+    fflush(stderr);
+    omg_err.len = 0;
+}
+
+/* A Python-style traceback for stderr. Identical layout to the
  * Rust runtime's `format_traceback` (rust/src/vm.rs) so AOT, native
  * interp, and Rust all share the same error UX. */
 static void omg_trace_line(uint32_t file, unsigned line, const char *name) {
     /* Line 0 is in a proc that the compiler wrote, as for `x is C`. */
     if (line == 0) return;
-    fprintf(stderr, "  File \"%s\", line %u, in %s\n", omg_lookup_file(file), line, name);
+    char number[32];
+    snprintf(number, sizeof(number), "\", line %u, in ", line);
+    omg_err_text("  File \"");
+    omg_err_text(omg_lookup_file(file));
+    omg_err_text(number);
+    omg_err_text(name);
+    omg_err_text("\n");
 }
 static void omg_emit_traceback(const char *fullmsg) {
-    fprintf(stderr, "Traceback (most recent call last):\n");
+    omg_err_text("Traceback (most recent call last):\n");
     /* Top-level entry: where main called the outermost frame from. */
     if (omg_frame_top > 0) {
         const OmgFrame *first = &omg_frame_stack[0];
@@ -558,7 +591,7 @@ static void omg_emit_traceback(const char *fullmsg) {
         ? omg_frame_stack[omg_frame_top - 1].name
         : "<top-level>";
     omg_trace_line(omg_current_file_idx, omg_current_line, cur_fn);
-    fprintf(stderr, "%s\n", fullmsg);
+    omg_err_line(fullmsg, strlen(fullmsg));
 }
 
 /* === Exception handling ===================================================
@@ -644,8 +677,7 @@ OMG_NORETURN static void omg_throw(OmgStr *full) {
     if (omg_src_files != NULL) {
         omg_emit_traceback(full->data);
     } else {
-        if (full->len > 0) fwrite(full->data, 1, full->len, stderr);
-        fputc('\n', stderr);
+        omg_err_line(full->data, full->len);
     }
     exit(1);
 }
@@ -4017,9 +4049,7 @@ static Value omg_builtin_raise(Value v) {
 static Value omg_builtin_exit_with_error(Value v) {
     if (v.tag != OMG_STR) omg_panic("TypeError", "exit_with_error() expects a string");
     fflush(stdout);
-    if (v.v.s->len > 0) fwrite(v.v.s->data, 1, v.v.s->len, stderr);
-    fputc('\n', stderr);
-    fflush(stderr);
+    omg_err_line(v.v.s->data, v.v.s->len);
     exit(1);
     return omg_none(); /* unreachable */
 }
@@ -9576,8 +9606,7 @@ static void omg_ffi_cb_invoke(
                 omg_ffi_cb_has_err = 1;
             }
         } else if (omg_pending_error.tag == OMG_STR && omg_pending_error.v.s) {
-            fwrite(omg_pending_error.v.s->data, 1, omg_pending_error.v.s->len, stderr);
-            fputc('\n', stderr);
+            omg_err_line(omg_pending_error.v.s->data, omg_pending_error.v.s->len);
         }
         return;
     }

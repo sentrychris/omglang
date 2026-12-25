@@ -428,6 +428,26 @@ if [ -n "$(omg_c_compiler)" ]; then
         "$(printf '%s\n' $err_ways)"$'\n'"$err_end" "$("$TMPDIR_TEST/error_memory_c" 2000 2>&1)"
 fi
 
+# === Programs that share a log =============================================
+# What is said about an error was several writes, and the lines of two
+# programs that ended at the same moment came apart.
+section "Regression: the errors of several programs in one log"
+printf ';;;omg\nproc f(l) { return l[5] }\nf([1])\n' > "$TMPDIR_TEST/log.omg"
+log_together() {
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/log.omg" "$TMPDIR_TEST/log_$1" --target "$1" >/dev/null 2>&1
+    # A pipe, because `>>` lets programs of Windows write over each other.
+    (
+        for _ in 1 2 3 4; do
+            (for _ in {1..40}; do "$TMPDIR_TEST/log_$1"; done) &
+        done
+        wait
+    ) 2>&1 >/dev/null | cat > "$TMPDIR_TEST/log.txt"
+    assert_eq "160 errors in 640 whole lines ($1)" "640 4" \
+        "$(wc -l < "$TMPDIR_TEST/log.txt" | tr -d ' ') $(sort -u "$TMPDIR_TEST/log.txt" | wc -l | tr -d ' ')"
+}
+if [ "$(omg_default_target)" != c ]; then log_together "$(omg_default_target)"; fi
+if [ -n "$(omg_c_compiler)" ]; then log_together c; fi
+
 # === Every operator with every kind of value ==============================
 # About 50,000 lines. Nothing says what they should be, only that each way
 # of running the program prints the same ones.
