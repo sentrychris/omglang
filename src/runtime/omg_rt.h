@@ -9024,7 +9024,7 @@ static void omg_user_option(OmgUser *u, OmgDict *d) {
 
 /* The options that are not about a stream. */
 /* `group`: 1 for a process group of its own, 2 for a session of its own
- * with the terminal that its streams are. */
+ * with the terminal that its streams are, 3 for one without a terminal. */
 typedef struct { const char *dir; OmgDict *env; int group; OmgGiven *fds; int nfds; OmgUser user;
                  int64_t join; int front; uint64_t ignore; } OmgStartOptions;
 
@@ -9084,8 +9084,8 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         err->what = "cannot become the user"; err->name = "of that number"; err->code = ERROR_NOT_SUPPORTED;
         return 0;
     }
-    if (opt->join || opt->ignore) {
-        err->what = "cannot start in the group of another program, or with signals to ignore:"; err->name = "Windows";
+    if (opt->join || opt->group == 3 || opt->ignore) {
+        err->what = "cannot start in a session or the group of another program, or with signals to ignore:"; err->name = "Windows";
         err->code = ERROR_NOT_SUPPORTED;
         return 0;
     }
@@ -9289,7 +9289,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
                 goto tell;
             }
         }
-        if (opt->group == 2) setsid();
+        if (opt->group >= 2) setsid();
         else if (opt->group) {
             /* Ctrl-C goes to our group. */
             if (setpgid(0, (pid_t)opt->join) != 0) {
@@ -9418,7 +9418,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
     memset(io, 0, sizeof(io));
     for (int i = 0; i < 3; i++) io[i].child = io[i].ours = OMG_NO_FD;
     OmgStartOptions opt = { NULL, NULL, 0, NULL, 0, { 0, 0, 0, 0, NULL }, 0, 0, 0 };
-    int pty = 0, master = -1, slave = -1;
+    int pty = 0, session = 0, master = -1, slave = -1;
     Value rows = omg_int(0), cols = omg_int(0), own_env = omg_none();
     OmgDict *o = options.v.d;
     for (int k = 0; k < o->used; k++) {
@@ -9446,6 +9446,9 @@ static Value omg_builtin_process_start(Value v, Value options) {
         } else if (strcmp(e->key, "foreground") == 0) {
             if (e->val.tag != OMG_BOOL && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: foreground is a bool or none");
             opt.front = e->val.tag == OMG_BOOL && omg_truthy(e->val);
+        } else if (strcmp(e->key, "session") == 0) {
+            if (e->val.tag != OMG_BOOL && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: session is a bool or none");
+            session = e->val.tag == OMG_BOOL && omg_truthy(e->val);
         } else if (strcmp(e->key, "ignore") == 0) {
             if (e->val.tag != OMG_LIST && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: ignore is a list of signals or none");
             opt.ignore = e->val.tag == OMG_LIST ? omg_signal_set(e->val.v.l) : 0;
@@ -9469,6 +9472,10 @@ static Value omg_builtin_process_start(Value v, Value options) {
         } else {
             omg_panicf("ValueError", "process_start: there is no option %s", e->key);
         }
+    }
+    if (session) {
+        if (opt.front || opt.join) omg_panic("ValueError", "process_start: with session there is no foreground and no other group");
+        opt.group = 3;
     }
     if (pty) {
         if (io[0].kind != OMG_IO_SHARE || io[1].kind != OMG_IO_SHARE || io[2].kind != OMG_IO_SHARE) {
