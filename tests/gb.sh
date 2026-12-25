@@ -1,9 +1,10 @@
 #!/bin/bash
 # Game Boy (DMG) and Game Boy Color (GBC) emulator test suite (tools/gb/).
 #
-# 1. Builds tests/gb/verify.omg once and runs all 10 hardware subsystem suites
+# 1. Builds tests/gb/verify.omg once and runs all 11 hardware subsystem suites
 #    (SM83 ALU + 4096-case DAA, CB prefix, control flow / EI / HALT / HALT bug /
-#    IRQ priority, Timer, MBC0/1/2/3+RTC/5, DMG PPU, GBC PPU + double speed +
+#    IRQ priority, Timer, MBC0/1/2/3+RTC/5, saved clocks and rarer
+#    cartridges, DMG PPU, GBC PPU + double speed +
 #    GDMA/HDMA, 4-channel APU, Joypad / Serial / Save States, STAR BOY + PNG),
 #    plus VM vs AOT parity on cpu_alu.
 # 2. Builds tools/gb/omggb.omg and tests CLI modes (--info, --demo, --dump-demo,
@@ -49,6 +50,7 @@ run_gb_subsystem cpu_cb              "SM83 CPU CB-prefix rotates, shifts & bit o
 run_gb_subsystem cpu_ctrl            "SM83 CPU branches, EI delay, HALT wakeup, HALT bug & IRQ priority"
 run_gb_subsystem timer               "Timer DIV reset, all 4 TAC rates, TIMA->TMA reload & IRQ"
 run_gb_subsystem mappers             "Cartridge mappers MBC0, MBC1, MBC2, MBC3+RTC+SRAM & MBC5"
+run_gb_subsystem cartridges          "Saved clocks, MBC1 collections, MMM01, MBC7, HuC1, HuC3, rumble & camera"
 run_gb_subsystem ppu_dmg             "DMG PPU BG, scroll, STAT split, Window, DMA, sprites & 5 palettes"
 run_gb_subsystem ppu_gbc             "GBC PPU double speed, WRAM/VRAM banks, palettes, attrs & GDMA/HDMA"
 run_gb_subsystem apu                 "APU CH1..CH4, sweep, Wave RAM, LFSR, stereo panning, length & CRC"
