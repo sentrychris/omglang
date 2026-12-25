@@ -772,7 +772,7 @@ proc bi_bytes_copy(st, s, ft, from, dt, d, tt, to, ct, count) {
         return 0
     }
     if count > 0 {
-        __memcpy(dp, sp, count)
+        rt_copy(dp, sp, count)
     }
     return 0
 }
@@ -2049,6 +2049,7 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc fds := 0
     alloc user := 0
     alloc front := 0
+    alloc session := 0
     alloc ignore := 0
     alloc pty := 0
     alloc rows := 0
@@ -2105,6 +2106,11 @@ proc bi_process_start(lt, l, ot, opts) {
                 return rt_type_error("process_start: foreground is a bool or none")
             }
             front := t == T_BOOL and v != 0
+        } elif rt_str_eq(key, "session") {
+            if t != T_BOOL and t != T_NONE {
+                return rt_type_error("process_start: session is a bool or none")
+            }
+            session := t == T_BOOL and v != 0
         } elif rt_str_eq(key, "ignore") {
             if t != T_LIST and t != T_NONE {
                 return rt_type_error("process_start: ignore is a list of signals or none")
@@ -2155,6 +2161,12 @@ proc bi_process_start(lt, l, ot, opts) {
     }
     if h == PROCS_MAX {
         return rt_value_error("process_start: too many processes that nobody waited for")
+    }
+    if session {
+        if front or group > GROUP_JOIN {
+            return rt_value_error("process_start: with session there is no foreground and no other group")
+        }
+        group := 3
     }
     alloc master := -1
     alloc slave := -1
@@ -2229,7 +2241,7 @@ proc bi_process_start(lt, l, ot, opts) {
             what := "process_start: cannot join the process group"
             name := rt_start_keep(rt_int_to_str(group - GROUP_JOIN))
         } elif rt_start_stage == 8 {
-            what := "process_start: another program's group, and signals to ignore"
+            what := "process_start: a session, another program's group, or signals to ignore"
             name := 0
         } elif rt_start_stage > 0 {
             alloc rec := io + (rt_start_stage - 1) * IO_SIZE
@@ -2248,7 +2260,7 @@ proc bi_process_start(lt, l, ot, opts) {
     rt_dict_put(d, "process", T_INT, PROC_BASE + h + 1)
     rt_dict_put(d, "pid", T_INT, rt_start_pid)
     if pty {
-        rt_dict_put(d, "pty", T_INT, master)
+        rt_dict_put(d, "pty", T_INT, rt_sock_new(master, H_PTY + H_NOWAIT))
     }
     i := 0
     loop i < 3 {
@@ -3045,17 +3057,197 @@ proc bi_file_set_mtime(t, path, mt, ms) {
     return 0
 }
 
-# terminal_size(n): [rows, columns] of the terminal that stream n of the
-# program is (0 its input, 1 its output, 2 its errors), or none when it
-# is something else.
-proc bi_terminal_size(t, n) {
-    if t != T_INT {
-        return rt_type_error("terminal_size() expects 0, 1 or 2")
+# The descriptor of the terminal that a program means: stream 0, 1 or 2 of
+# the program, the handle of a terminal that it made, or the path of one.
+# What had to be opened for that is in rt_terminal_open, to be closed with
+# rt_terminal_done.
+alloc rt_terminal_open := -1
+
+proc rt_terminal(t, v, what) {
+    rt_terminal_open := -1
+    if t == T_INT {
+        if v >= 0 and v <= 2 {
+            return v
+        }
+        alloc e := rt_sock_find(v)
+        if e == 0 or rt_is_sock(__peek64(e + 8)) {
+            return rt_throw("ValueError", rt_str_concat(what, " expects 0, 1, 2, a terminal or the path of one"))
+        }
+        return __peek64(e) - 1
     }
-    if n < 0 or n > 2 {
-        return rt_value_error("terminal_size() expects 0, 1 or 2")
+    alloc full := rt_path(t, v)
+    if full == 0 {
+        return rt_throw("TypeError", rt_str_concat(what, " expects 0, 1, 2, a terminal or the path of one"))
     }
-    alloc size := os_terminal_size(n)
+    alloc own := rt_own_stream(full)
+    if own >= 0 {
+        rt_drop(T_STR, full)
+        return own
+    }
+    alloc fd := os_terminal_open(rt_at, full)
+    if fd < 0 {
+        return rt_path_error("ValueError", "cannot open", full, 0 - fd)
+    }
+    rt_drop(T_STR, full)
+    rt_terminal_open := fd
+    return fd
+}
+
+proc rt_terminal_done() {
+    if rt_terminal_open >= 0 {
+        os_close(rt_terminal_open)
+        rt_terminal_open := -1
+    }
+    return 0
+}
+
+# Room for three times the settings of a terminal, empty.
+alloc rt_termios_mem := 0
+
+proc rt_termios_room() {
+    if rt_termios_mem == 0 {
+        rt_termios_mem := rt_alloc(TERMIOS_ROOM * 3)
+    }
+    __memset(rt_termios_mem, 0, TERMIOS_ROOM * 3)
+    return rt_termios_mem
+}
+
+# terminal_settings(which): how a terminal treats what is typed and written,
+# as a dict of the numbers that the system has for it: `input`, `output`,
+# `control` and `local` with a bit for each setting, and `chars`, the keys
+# with a meaning. none for what is no terminal.
+proc bi_terminal_settings_1(t, v) {
+    alloc now := rt_termios_room()
+    alloc fd := rt_terminal(t, v, "terminal_settings()")
+    alloc r := os_terminal_get(fd, now)
+    rt_terminal_done()
+    if r < 0 {
+        if r == -1 {
+            rt_tag := T_NONE
+            return 0
+        }
+        return rt_os_error("terminal_settings", 0, 0 - r)
+    }
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "input", T_INT, __peek32(now))
+    rt_dict_put(d, "output", T_INT, __peek32(now + 4))
+    rt_dict_put(d, "control", T_INT, __peek32(now + 8))
+    rt_dict_put(d, "local", T_INT, __peek32(now + 12))
+    rt_dict_put(d, "chars", T_BYTES, rt_bytes_from(now + TERMIOS_CHARS, TERMIOS_MANY))
+    rt_tag := T_DICT
+    return d
+}
+
+# terminal_settings(which, changes): change some of them, once all that was
+# written before is out. They stay when the program ends.
+proc bi_terminal_settings_2(t, v, ct, changes) {
+    if ct != T_DICT {
+        return rt_type_error("terminal_settings() expects (which, changes: dict)")
+    }
+    # What they are now, what they are changed to, and which are.
+    alloc now := rt_termios_room()
+    alloc to := now + TERMIOS_ROOM
+    alloc e := __peek64(changes + D_ENTRIES)
+    alloc end := e + __peek64(changes + D_USED) * 32
+    alloc wrong := 0
+    alloc kind := "TypeError"
+    loop e < end and wrong == 0 {
+        alloc key := __peek64(e)
+        alloc x := __peek64(e + 16)
+        alloc xt := __peek64(e + 24)
+        e := e + 32
+        alloc at := -1
+        if key == 0 {
+            continue
+        } elif rt_str_eq(key, "input") {
+            at := 0
+        } elif rt_str_eq(key, "output") {
+            at := 4
+        } elif rt_str_eq(key, "control") {
+            at := 8
+        } elif rt_str_eq(key, "local") {
+            at := 12
+        } elif rt_str_eq(key, "chars") {
+            at := TERMIOS_CHARS
+        } else {
+            kind := "ValueError"
+            wrong := "terminal_settings: it changes input, output, control, local and chars"
+            continue
+        }
+        if at < TERMIOS_CHARS {
+            if xt != T_INT {
+                wrong := "terminal_settings: input, output, control and local are ints"
+            } elif x < 0 or x > 4294967295 {
+                kind := "ValueError"
+                wrong := "terminal_settings: input, output, control and local have 32 bits"
+            } else {
+                __poke32(to + at, x)
+                __poke32(to + TERMIOS_ROOM + at, 1)
+            }
+            continue
+        }
+        if xt != T_LIST and xt != T_BYTES {
+            wrong := "terminal_settings: chars is a list of bytes (0-255)"
+            continue
+        }
+        if __peek64(x + L_LEN) != TERMIOS_MANY {
+            kind := "ValueError"
+            wrong := "terminal_settings: chars has as many bytes as the system gives"
+            continue
+        }
+        alloc items := __peek64(x + L_ITEMS)
+        if xt == T_BYTES {
+            __memcpy(to + at, items, TERMIOS_MANY)
+        } else {
+            alloc i := 0
+            loop i < TERMIOS_MANY {
+                alloc b := __peek64(items + i * 16)
+                if __peek64(items + i * 16 + 8) != T_INT or b < 0 or b > 255 {
+                    wrong := "terminal_settings: chars is a list of bytes (0-255)"
+                }
+                __poke8(to + at + i, b)
+                i := i + 1
+            }
+        }
+        __poke8(to + TERMIOS_ROOM + at, 1)
+    }
+    if wrong != 0 {
+        return rt_throw(kind, wrong)
+    }
+    alloc fd := rt_terminal(t, v, "terminal_settings()")
+    rt_out_flush()
+    alloc r := os_terminal_get(fd, now)
+    if r == 0 {
+        alloc at := 0
+        loop at < 16 {
+            if __peek32(to + TERMIOS_ROOM + at) != 0 {
+                __poke32(now + at, __peek32(to + at))
+            }
+            at := at + 4
+        }
+        if __peek8(to + TERMIOS_ROOM + TERMIOS_CHARS) != 0 {
+            __memcpy(now + TERMIOS_CHARS, to + TERMIOS_CHARS, TERMIOS_MANY)
+        }
+        r := os_terminal_set(fd, now)
+    }
+    rt_terminal_done()
+    if r == -1 {
+        return rt_value_error("terminal_settings: that is no terminal")
+    }
+    if r < 0 {
+        return rt_os_error("terminal_settings", 0, 0 - r)
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
+# terminal_size(which): [rows, columns] of a terminal: the one that stream
+# 0, 1 or 2 of the program is, one that it made, or the one of that path.
+# none when it is something else.
+proc bi_terminal_size(t, v) {
+    alloc fd := rt_terminal(t, v, "terminal_size()")
+    alloc size := os_terminal_size(fd)
+    rt_terminal_done()
     if size < 0 {
         rt_tag := T_NONE
         return 0
@@ -3602,6 +3794,20 @@ proc bi_stdin_read_key() {
 }
 
 # --- pseudo-terminals ------------------------------------------------------------------
+#
+# The handle of one is from the same table as those of sockets and pipes, so
+# that tcp_poll, tcp_read, tcp_write and tcp_close know it too. Nothing ever
+# waits on it, unless tcp_nonblocking says so.
+
+# The descriptor of a terminal that this program made, or -1, which the
+# system calls below take for one that is closed.
+proc rt_pty(h) {
+    alloc e := rt_sock_find(h)
+    if e == 0 or (__peek64(e + 8) & 15) != H_PTY {
+        return -1
+    }
+    return __peek64(e) - 1
+}
 
 proc bi_pty_spawn(t, v) {
     alloc argv := rt_argv(t, v, "pty_spawn()")
@@ -3611,21 +3817,24 @@ proc bi_pty_spawn(t, v) {
         return rt_os_error("pty_spawn()", 0, 0 - fd)
     }
     rt_tag := T_INT
-    return fd
+    return rt_sock_new(fd, H_PTY + H_NOWAIT)
 }
 
-# pty_read(fd): what the program has written since last time ("" when
+# pty_read(h): what the program has written since last time ("" when
 # nothing), or false once it has gone.
-proc bi_pty_read(t, fd) {
+proc bi_pty_read(t, h) {
     if t != T_INT {
-        return rt_type_error("pty_read() expects an int fd")
+        return rt_type_error("pty_read() expects the handle of a terminal")
     }
     alloc buf := rt_alloc(4096)
-    alloc n := os_pty_read(fd, buf, 4096)
-    if n < 0 {
+    alloc n := os_pty_read(rt_pty(h), buf, 4096)
+    if n <= 0 and os_would_block(n) == 0 {
         rt_free(buf, 4096)
         rt_tag := T_BOOL
         return 0
+    }
+    if n < 0 {
+        n := 0
     }
     alloc s := rt_str_from(buf, n)
     rt_free(buf, 4096)
@@ -3633,13 +3842,13 @@ proc bi_pty_read(t, fd) {
     return s
 }
 
-# pty_write(fd, text): type into the terminal. Returns how many bytes it
+# pty_write(h, text): type into the terminal. Returns how many bytes it
 # took, 0 when there is no room before the program has read some.
-proc bi_pty_write(t, fd, st, s) {
+proc bi_pty_write(t, h, st, s) {
     if t != T_INT or st != T_STR {
-        return rt_type_error("pty_write() expects (int fd, string)")
+        return rt_type_error("pty_write() expects (terminal: int, text: str)")
     }
-    alloc r := os_pty_write(fd, s + S_DATA, __peek64(s + S_BYTES))
+    alloc r := os_pty_write(rt_pty(h), s + S_DATA, __peek64(s + S_BYTES))
     if os_would_block(r) {
         r := 0                             # the program takes no more for now
     }
@@ -3650,20 +3859,23 @@ proc bi_pty_write(t, fd, st, s) {
     return r
 }
 
-proc bi_pty_close(t, fd) {
+proc bi_pty_close(t, h) {
     if t != T_INT {
-        return rt_type_error("pty_close() expects an int fd")
+        return rt_type_error("pty_close() expects the handle of a terminal")
     }
-    os_pty_close(fd)
+    if rt_pty(h) >= 0 {
+        os_pty_close(rt_pty(h))
+        __poke64(rt_sock_find(h), 0)
+    }
     rt_tag := T_NONE
     return 0
 }
 
-proc bi_pty_resize(t, fd, rt, rows, ct, cols) {
+proc bi_pty_resize(t, h, rt, rows, ct, cols) {
     if t != T_INT or rt != T_INT or ct != T_INT {
-        return rt_type_error("pty_resize() expects (int fd, int rows, int cols)")
+        return rt_type_error("pty_resize() expects (terminal: int, rows: int, columns: int)")
     }
-    os_pty_resize(fd, rows, cols)
+    os_pty_resize(rt_pty(h), rows, cols)
     rt_tag := T_NONE
     return 0
 }
@@ -3692,8 +3904,12 @@ alloc H_READ := 2              # a pipe that this program reads
 alloc H_WRITE := 3             # a pipe that this program writes
 alloc H_FILE := 4
 alloc H_UDP := 5               # a socket for single packets
+alloc H_PTY := 6               # our end of a terminal that this program made
 alloc H_NOWAIT := 16           # added by tcp_nonblocking
 alloc H_LOCAL := 32            # added to a socket that is a file on this machine
+alloc H_HOPS := 64             # added by udp_set: udp_recv tells the hops as well,
+alloc H_ERRORS := 128          # and errors of what was sent are kept for udp_error
+alloc H_FINISHED := 256        # added by tcp_finish
 
 proc rt_is_sock(kind) {
     kind := kind & 15
@@ -3917,13 +4133,16 @@ proc bi_tcp_pair() {
 # and os_tcp_write do it for a socket.
 proc rt_stream_read(fd, kind, p, n) {
     if (kind & 15) == H_CONN {
-        if kind == H_CONN + H_LOCAL {
+        if (kind & (H_LOCAL | H_NOWAIT)) == H_LOCAL {
             return os_unix_read(fd, p, n)
         }
         return os_tcp_read(fd, p, n)
     }
     if kind == H_FILE {
         return os_read(fd, p, n)
+    }
+    if (kind & 15) == H_PTY {
+        return os_pty_read(fd, p, n)
     }
     return os_pipe_read(fd, p, n, kind & H_NOWAIT)
 }
@@ -4051,6 +4270,24 @@ proc bi_tcp_close(t, h) {
     return 0
 }
 
+# tcp_finish(h): nothing more will be written. The other side reads the end,
+# and what it still has to say can be read here.
+proc bi_tcp_finish(t, h) {
+    if t != T_INT {
+        return rt_type_error("tcp_finish() expects a handle")
+    }
+    alloc e := rt_sock_entry(h, 0, "tcp_finish")
+    if (__peek64(e + 8) & H_FINISHED) == 0 {
+        alloc r := os_tcp_finish(__peek64(e) - 1)
+        if r < 0 {
+            return rt_os_error("tcp_finish", 0, 0 - r)
+        }
+        __poke64(e + 8, __peek64(e + 8) | H_FINISHED)
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
 # tcp_nonblocking(h, on): choose whether calls on this socket or pipe
 # wait.
 proc bi_tcp_nonblocking(t, h, ot, on) {
@@ -4064,7 +4301,7 @@ proc bi_tcp_nonblocking(t, h, ot, on) {
     on := rt_truthy(ot, on)
     alloc kind := __peek64(e + 8) & 15
     alloc r := 0
-    __poke64(e + 8, (__peek64(e + 8) & (15 | H_LOCAL)) + on * H_NOWAIT)
+    __poke64(e + 8, (__peek64(e + 8) & (H_NOWAIT ^ -1)) + on * H_NOWAIT)
     if rt_is_sock(kind) == 0 {
         r := os_pipe_nonblocking(__peek64(e) - 1, on, kind == H_READ)
     } else {
@@ -4245,13 +4482,22 @@ proc rt_address_push(l, sa) {
 
 # udp_open(host, port): a handle that sends and takes packets at a port of
 # this machine, with the port 0 at one that the system chooses. tcp_local,
-# tcp_poll and tcp_close know it too.
+# tcp_poll and tcp_close know it too. With "icmp:" before the address it is
+# for the messages of ping, which have no port.
 proc bi_udp_open(ht, host, pt, port) {
     if ht != T_STR or pt != T_INT {
         return rt_type_error("udp_open() expects (host: str, port: int)")
     }
     rt_port_check(port, "udp_open")
-    alloc s := os_udp_open(host, port)
+    alloc s := 0
+    alloc n := __peek64(host + S_BYTES)
+    if n >= 5 and __memcmp(host + S_DATA, "icmp:" + S_DATA, 5) == 0 {
+        alloc address := rt_str_from(host + S_DATA + 5, n - 5)
+        s := os_udp_open(address, port, 1)
+        rt_drop(T_STR, address)
+    } else {
+        s := os_udp_open(host, port, 0)
+    }
     if s < 0 {
         return rt_os_error("udp_open: cannot bind", host, 0 - s)
     }
@@ -4320,26 +4566,123 @@ proc bi_udp_send(t, h, dt, data, ht, host, pt, port) {
 }
 
 alloc UDP_MAX := 65536         # no packet is larger
-alloc rt_udp_mem := 0          # room for one, and for where it came from
+alloc UDP_ROOM := 66048        # one, where it came from, and what the system tells
+alloc rt_udp_mem := 0          # room for that
+
+# udp_set(h, changes): how packets are sent and what is told about them.
+# hops: after so many routers a packet is thrown away; whole: no router may
+# take it apart; errors: what became of packets is kept for udp_error;
+# tell_hops: udp_recv says how many hops a packet had left.
+proc bi_udp_set(t, h, ct, changes) {
+    if t != T_INT or ct != T_DICT {
+        return rt_type_error("udp_set() expects (handle: int, changes: dict)")
+    }
+    alloc fd := rt_udp_socket(h, "udp_set")
+    alloc changed := 0
+    alloc turn := 0                  # first they are looked at, then set
+    loop turn < 2 {
+        alloc e := __peek64(changes + D_ENTRIES)
+        alloc end := e + __peek64(changes + D_USED) * 32
+        loop e < end {
+            alloc key := __peek64(e)
+            alloc v := __peek64(e + 16)
+            alloc what := -1
+            if key == 0 {
+                e := e + 32
+                continue
+            } elif rt_str_eq(key, "hops") {
+                what := 0
+            } elif rt_str_eq(key, "whole") {
+                what := 1
+            } elif rt_str_eq(key, "errors") {
+                what := 2
+            } elif rt_str_eq(key, "tell_hops") {
+                what := 3
+            } else {
+                return rt_value_error("udp_set: it changes hops, whole, errors and tell_hops")
+            }
+            if __peek64(e + 24) != (what == 0 ? T_INT : T_BOOL) {
+                return rt_type_error("udp_set: hops is an int, and the others are true or false")
+            }
+            if what == 0 and (v < 1 or v > 255) {
+                return rt_value_error("udp_set: hops is a number from 1 to 255")
+            }
+            if turn == 1 {
+                alloc r := os_udp_set(fd, what, v)
+                if r < 0 {
+                    return rt_os_error("udp_set: cannot change", key, 0 - r)
+                }
+                alloc entry := rt_sock_find(h)
+                alloc bit := what == 2 ? H_ERRORS : what == 3 ? H_HOPS : 0
+                __poke64(entry + 8, (__peek64(entry + 8) & (bit ^ -1)) + v * bit)
+            }
+            e := e + 32
+        }
+        turn := turn + 1
+    }
+    rt_tag := T_NONE
+    return 0
+}
+
+# udp_error(h): what became of a packet that was sent, once `errors` is set
+# with udp_set: the next one as a dict, or none.
+proc bi_udp_error(t, h) {
+    if t != T_INT {
+        return rt_type_error("udp_error() expects a handle")
+    }
+    alloc fd := rt_udp_socket(h, "udp_error")
+    if rt_udp_mem == 0 {
+        rt_udp_mem := rt_alloc(UDP_ROOM)
+    }
+    alloc to := rt_udp_mem + UDP_MAX
+    alloc n := os_udp_error(fd, rt_udp_mem, UDP_MAX, to)
+    if n < 0 {
+        if os_would_block(n) {
+            rt_tag := T_NONE
+            return 0
+        }
+        return rt_os_error("udp_error", 0, 0 - n)
+    }
+    # struct sock_extended_err, and behind it the address of who said it
+    alloc told := os_udp_told
+    alloc d := rt_dict_new()
+    rt_dict_put(d, "error", T_INT, __peek32(told))
+    rt_dict_put(d, "kind", T_INT, __peek8(told + 5))
+    rt_dict_put(d, "code", T_INT, __peek8(told + 6))
+    rt_dict_put(d, "info", T_INT, __peek32(told + 8))
+    rt_dict_put(d, "from", T_STR, __peek8(told + 4) == 1 or __peek16(told + 16) == 0 ? rt_str_from(told, 0) : rt_address_text(told + 16))
+    rt_dict_put(d, "host", T_STR, __peek16(to) == 0 ? rt_str_from(told, 0) : rt_address_text(to))
+    rt_dict_put(d, "port", T_INT, __peek8(to + 2) * 256 + __peek8(to + 3))
+    rt_dict_put(d, "data", T_BYTES, rt_bytes_from(rt_udp_mem, n))
+    rt_tag := T_DICT
+    return d
+}
 
 # udp_recv(h, ms): the next packet as [bytes, host, port]; none when none
 # has come after ms milliseconds, or a signal that the program counts has.
-# A negative time waits without limit.
+# A negative time waits without limit. Once udp_set has asked for them the
+# hops that the packet had left come fourth, and an error that udp_error has
+# to tell ends the wait.
 proc bi_udp_recv(t, h, mt, ms) {
     if t != T_INT or mt != T_INT {
         return rt_type_error("udp_recv() expects (handle: int, timeout_ms: int)")
     }
     alloc fd := rt_udp_socket(h, "udp_recv")
+    alloc kind := __peek64(rt_sock_find(h) + 8)
     rt_out_flush()
     if rt_udp_mem == 0 {
-        rt_udp_mem := rt_alloc(UDP_MAX + 32)
+        rt_udp_mem := rt_alloc(UDP_ROOM)
     }
     alloc end := ms > 0 ? os_clock_ms() + ms : 0
     if end < 0 {
         ms := -1                                 # longer than there is time
     }
-    alloc n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX)
+    alloc woken := false
+    alloc n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX, kind & H_HOPS)
     loop n < 0 {
+        if (kind & H_ERRORS) != 0 and (woken or os_would_block(n) == 0) {
+            break
+        }
         if os_would_block(n) == 0 {
             return rt_os_error("udp_recv", 0, 0 - n)
         }
@@ -4351,7 +4694,8 @@ proc bi_udp_recv(t, h, mt, ms) {
         alloc arr := rt_alloc(size)
         os_poll_set(arr, 0, fd, 1, 1)
         alloc r := os_poll_wait(arr, 1, left)
-        alloc signalled := r >= 0 and os_poll_got(arr, 0) == 0 and os_poll_signalled(arr, 1)
+        woken := r > 0 and os_poll_got(arr, 0) != 0
+        alloc signalled := r >= 0 and not woken and os_poll_signalled(arr, 1)
         rt_free(arr, size)
         if r < 0 {
             return rt_os_error("udp_recv", 0, 0 - r)
@@ -4359,17 +4703,20 @@ proc bi_udp_recv(t, h, mt, ms) {
         if signalled {
             break
         }
-        n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX)
+        n := os_udp_recv(fd, rt_udp_mem, UDP_MAX, rt_udp_mem + UDP_MAX, kind & H_HOPS)
     }
     if n < 0 {
         rt_tag := T_NONE
         return 0
     }
     alloc from := rt_udp_mem + UDP_MAX
-    alloc l := rt_list_alloc(3)
+    alloc l := rt_list_alloc((kind & H_HOPS) != 0 ? 4 : 3)
     rt_list_push(l, T_BYTES, rt_bytes_from(rt_udp_mem, n))
     rt_list_push(l, T_STR, rt_address_text(from))
     rt_list_push(l, T_INT, __peek8(from + 2) * 256 + __peek8(from + 3))
+    if (kind & H_HOPS) != 0 {
+        rt_list_push(l, T_INT, __peek32(os_udp_told))
+    }
     rt_tag := T_LIST
     return l
 }
@@ -4392,7 +4739,8 @@ proc bi_dns_lookup(t, name) {
 # tcp_poll(reads, writes, timeout_ms): wait until one of the handles in
 # `reads` has something to take (data, the end of the stream, or for a
 # listener a connection), or one in `writes` has room to send, or the
-# time is up. They can be sockets, pipes and open files. A negative timeout waits without limit; 0 only looks.
+# time is up. They can be sockets, pipes, open files and terminals that
+# the program made. A negative timeout waits without limit; 0 only looks.
 # Returns [readable, writable]: the handles that are ready, in the
 # order they were given. A socket in trouble is reported as ready, so
 # that the read or write that follows finds out. Returns early, with
@@ -5625,13 +5973,15 @@ proc rt_ffi_cb_resolve(tag, v, argc, out_pair) {
     }
     __poke64(out_pair + 16, obj)
     if tag == T_CLOSURE {
-        alloc exp := __peek64(v + C_NPARAMS) - (obj != 0)
-        if exp != argc {
-            __poke64(out_pair, exp)
-            __poke64(out_pair + 8, __peek64(v + C_NAME))
-            return 4
+        alloc code := __peek64(v + C_CODE)
+        if __peek64(v + C_NPARAMS) != argc + (obj != 0) {
+            code := rt_closure_version(v, argc + (obj != 0))
+            if code == 0 {
+                __poke64(out_pair, v)
+                return 4
+            }
         }
-        __poke64(out_pair, __peek64(v + C_CODE))
+        __poke64(out_pair, code)
         __poke64(out_pair + 8, v)
         return 0
     }
@@ -5644,13 +5994,13 @@ proc rt_ffi_cb_resolve(tag, v, argc, out_pair) {
             return 3
         }
         alloc row := __peek64(e + 16)
-        alloc exp := __peek32(row + 8)
-        if exp != argc {
-            __poke64(out_pair, exp)
+        alloc code := rt_row_version(row, argc)
+        if code == 0 {
+            __poke64(out_pair, row)
             __poke64(out_pair + 8, v)
-            return 4
+            return 5
         }
-        __poke64(out_pair, rt_code_at + __peek32(row + 4))
+        __poke64(out_pair, code)
         __poke64(out_pair + 8, 0)
         return 0
     }
@@ -5675,12 +6025,14 @@ proc bi_ffi_callback(st, sig, ft, fn) {
     alloc argc := parsed & 15
     alloc rc := rt_ffi_cb_resolve(ft, fn, argc, scratch + 48)
     if rc != 0 {
-        alloc exp := __peek64(scratch + 48)
-        alloc nm := __peek64(scratch + 56)
+        alloc what := __peek64(scratch + 48)
+        alloc name := __peek64(scratch + 56)
+        alloc obj := __peek64(scratch + 64)
         rt_free(scratch, 72)
         if rc == 2 { return rt_type_error("ffi_callback: __call__ chain too deep") }
         if rc == 3 { return rt_type_error("ffi_callback: function is not defined") }
-        if rc == 4 { return rt_arity_error(nm, exp, argc) }
+        if rc == 4 { return rt_closure_arity_error(what, argc + (obj != 0)) }
+        if rc == 5 { return rt_row_arity_error(what, name, argc) }
         return rt_type_error("ffi_callback() expects a callable function")
     }
     if rt_ffi_cb_table == 0 {
@@ -5785,7 +6137,7 @@ proc rt_ffi_cb_dispatch(slot, gp_ptr, fp_ptr, ret_out_ptr, is_sysv) {
             rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: __call__ chain too deep"))
         } elif rc == 3 {
             rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: function is not defined"))
-        } elif rc == 4 {
+        } elif rc == 4 or rc == 5 {
             rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: callback arity mismatch"))
         } else {
             rt_ffi_cb_record_err(rt_ffi_cb_make_err("TypeError", "ffi_callback: callback target is not callable"))
@@ -6086,6 +6438,8 @@ proc rt_bi_init() {
     rt_bi_add("make_link", bi_make_link, 2)
     rt_bi_add("file_set_mtime", bi_file_set_mtime, 2)
     rt_bi_add("terminal_size", bi_terminal_size, 1)
+    rt_bi_add("terminal_settings", bi_terminal_settings_1, 1)
+    rt_bi_add("terminal_settings", bi_terminal_settings_2, 2)
     rt_bi_add("file_set_owner", bi_file_set_owner, 3)
     rt_bi_add("user_ids", bi_user_ids, 0)
     rt_bi_add("tcp_peer_user", bi_tcp_peer_user, 1)
@@ -6129,6 +6483,9 @@ proc rt_bi_init() {
     rt_bi_add("udp_open", bi_udp_open, 2)
     rt_bi_add("udp_send", bi_udp_send, 4)
     rt_bi_add("udp_recv", bi_udp_recv, 2)
+    rt_bi_add("udp_set", bi_udp_set, 2)
+    rt_bi_add("udp_error", bi_udp_error, 1)
+    rt_bi_add("tcp_finish", bi_tcp_finish, 1)
     rt_bi_add("dns_lookup", bi_dns_lookup, 1)
     rt_bi_add("tcp_poll", bi_tcp_poll, 3)
     rt_bi_add("interrupted", bi_interrupted, 0)

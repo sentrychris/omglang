@@ -879,10 +879,24 @@ proc rt_utf8_count(p, n) {
     return count
 }
 
+# Copy n bytes, forwards. Processors copy single bytes as fast as larger pieces if there
+# are many, but an emulator takes one after the other: there eight at a time are far
+# faster. The last eight are read first, as the two places may overlap.
+proc rt_copy(to, from, n) {
+    if n < 512 {
+        __memcpy(to, from, n)
+        return 0
+    }
+    alloc last := __peek64(from + n - 8)
+    __memcpy64(to, from, __lsr(n, 3))
+    __poke64(to + n - 8, last)
+    return 0
+}
+
 # A new string holding a copy of n bytes at p.
 proc rt_str_from(p, n) {
     alloc s := rt_str_alloc(n)
-    __memcpy(s + S_DATA, p, n)
+    rt_copy(s + S_DATA, p, n)
     __poke64(s + S_CHARS, rt_utf8_count(p, n))
     return s
 }
@@ -1132,7 +1146,7 @@ proc rt_str_sub(s, start, end) {
     alloc a := rt_str_offset(s, start)
     alloc b := rt_str_offset(s, end)
     alloc r := rt_str_alloc(b - a)
-    __memcpy(r + S_DATA, s + S_DATA + a, b - a)
+    rt_copy(r + S_DATA, s + S_DATA + a, b - a)
     __poke64(r + S_CHARS, end - start)
     return r
 }
@@ -1901,22 +1915,74 @@ proc rt_fn_dict_init() {
     return 0
 }
 
-proc rt_arity_error(name, expected, got) {
+# A module hands out its procs under the names the compiler gave them, such
+# as __mod_1__f: where the name begins that its writer gave.
+proc rt_name_start(name) {
+    alloc at := name + S_DATA
+    alloc end := at + __peek64(name + S_BYTES)
+    if end - at < 9 or __memcmp(at, "__mod_" + S_DATA, 6) != 0 { return 0 }
+    at := at + 6
+    loop at < end and __peek8(at) >= 48 and __peek8(at) <= 57 { at := at + 1 }
+    if end - at < 3 or __peek8(at) != 95 or __peek8(at + 1) != 95 { return 0 }
+    return at + 2 - name - S_DATA
+}
+
+proc rt_arity_error(name, least, most, got) {
     alloc b := rt_buf_new()
     rt_buf_str(b, "function '")
-    rt_buf_str(b, name)
+    alloc skip := rt_name_start(name)
+    rt_buf_add(b, name + S_DATA + skip, __peek64(name + S_BYTES) - skip)
     rt_buf_str(b, "' expects ")
-    rt_buf_int(b, expected)
+    if least < most {
+        rt_buf_int(b, least)
+        rt_buf_str(b, " to ")
+    }
+    rt_buf_int(b, most)
     rt_buf_str(b, " arguments, got ")
     rt_buf_int(b, got)
     return rt_throw("TypeError", rt_buf_finish(b))
 }
 
-# A closure is called with `got` arguments, and that is not how many it
-# has.
-proc rt_closure_arity_error(c, got) {
-    alloc hidden := __peek32(c + C_HIDDEN)
-    return rt_arity_error(__peek64(c + C_NAME), __peek64(c + C_NPARAMS) - hidden, got - hidden)
+# The code of the version of a proc that takes n arguments, or 0. The rows
+# of its versions with fewer arguments stand behind its own in the program's
+# name table, the one that takes most of them first.
+proc rt_row_version(row, n) {
+    alloc missing := __peek32(row + 8) - n
+    if missing < 0 or missing > __peek32(row + 12) {
+        return 0
+    }
+    return rt_code_at + __peek32(row + missing * 16 + 4)
+}
+
+# The row of a closure's proc, for one that has such versions, or 0.
+proc rt_closure_row(c) {
+    alloc number := __peek32(c + C_HIDDEN) >> 1
+    return number == 0 ? 0 : rt_prog_table(5) + (number - 1) * 16
+}
+
+# The same for a closure, when n is not how many arguments it has.
+proc rt_closure_version(c, n) {
+    alloc row := rt_closure_row(c)
+    return row == 0 ? 0 : rt_row_version(row, n)
+}
+
+proc rt_closure_arity_error(c, n) {
+    alloc hidden := __peek32(c + C_HIDDEN) & 1
+    alloc most := __peek64(c + C_NPARAMS)
+    alloc row := rt_closure_row(c)
+    alloc least := row == 0 ? most : most - __peek32(row + 12)
+    return rt_arity_error(__peek64(c + C_NAME), least - hidden, most - hidden, n - hidden)
+}
+
+proc rt_row_arity_error(row, name, n) {
+    alloc most := __peek32(row + 8)
+    return rt_arity_error(name, most - __peek32(row + 12), most, n)
+}
+
+# Where to go with n arguments, or an error.
+proc rt_closure_code(c, n) {
+    alloc code := rt_closure_version(c, n)
+    return code != 0 ? code : rt_closure_arity_error(c, n)
 }
 
 # === Classes ==========================================================================
@@ -2049,8 +2115,9 @@ proc rt_call_prep(slot, n, owned) {
             v := __peek64(__peek64(v + C_CAPS + 8) + 8)
         }
         if obj != 0 {
+            alloc code := __peek64(v + C_CODE)
             if __peek64(v + C_NPARAMS) != n + 1 {
-                rt_closure_arity_error(v, n + 1)
+                code := rt_closure_code(v, n + 1)
             }
             # The slot gives up what it had, which may be all that keeps
             # the object, or a method its class no longer has.
@@ -2069,12 +2136,12 @@ proc rt_call_prep(slot, n, owned) {
             __poke64(slot + 8, T_DICT)
             rt_call_closure := v
             rt_call_self := 1
-            return __peek64(v + C_CODE)
-        }
-        if __peek64(v + C_NPARAMS) != n {
-            rt_closure_arity_error(v, n)
+            return code
         }
         rt_call_closure := v
+        if __peek64(v + C_NPARAMS) != n {
+            return rt_closure_code(v, n)
+        }
         return __peek64(v + C_CODE)
     }
     if tag == T_STR {
@@ -2086,11 +2153,12 @@ proc rt_call_prep(slot, n, owned) {
             rt_err_undefined(v)
         }
         alloc row := __peek64(e + 16)
-        if __peek32(row + 8) != n {
-            rt_arity_error(v, __peek32(row + 8), n)
+        alloc code := rt_row_version(row, n)
+        if code == 0 {
+            rt_row_arity_error(row, v, n)
         }
         rt_call_closure := 0
-        return rt_code_at + __peek32(row + 4)
+        return code
     }
     return rt_type_error("cannot call non-function value")
 }
@@ -2109,13 +2177,13 @@ proc rt_method_prep(slot, name, n, site) {
         if m == 0 {
             rt_key_error(name)
         }
-        if __peek64(m + C_NPARAMS) != n + 1 {
-            rt_closure_arity_error(m, n + 1)
-        }
         # The object stays where it is and keeps its class, and that
         # the method.
         rt_call_closure := m
         rt_call_self := 1
+        if __peek64(m + C_NPARAMS) != n + 1 {
+            return rt_closure_code(m, n + 1)
+        }
         return __peek64(m + C_CODE)
     }
     alloc v := __peek64(e + 16)
@@ -2261,7 +2329,7 @@ proc rt_list_reserve(l, n, size) {
     }
     alloc items := rt_alloc(ncap * size)
     if cap > 0 {
-        __memcpy(items, __peek64(l + L_ITEMS), __peek64(l + L_LEN) * size)
+        rt_copy(items, __peek64(l + L_ITEMS), __peek64(l + L_LEN) * size)
         rt_free(__peek64(l + L_ITEMS), cap * size)
     }
     __poke64(l + L_ITEMS, items)
@@ -2294,7 +2362,7 @@ proc rt_bytes_extend(a, b) {
     alloc n := __peek64(b + L_LEN)
     rt_list_reserve(a, n, 1)
     if n > 0 {
-        __memcpy(__peek64(a + L_ITEMS) + __peek64(a + L_LEN), __peek64(b + L_ITEMS), n)
+        rt_copy(__peek64(a + L_ITEMS) + __peek64(a + L_LEN), __peek64(b + L_ITEMS), n)
     }
     __poke64(a + L_LEN, __peek64(a + L_LEN) + n)
     return 0
@@ -2323,7 +2391,7 @@ proc rt_bytes_alloc(cap) {
 proc rt_bytes_from(p, n) {
     alloc b := rt_bytes_alloc(n)
     if n > 0 {
-        __memcpy(__peek64(b + L_ITEMS), p, n)
+        rt_copy(__peek64(b + L_ITEMS), p, n)
     }
     __poke64(b + L_LEN, n)
     return b
@@ -2360,7 +2428,7 @@ proc rt_bytes_push(b, v) {
         if ncap < 16 { ncap := 16 }
         alloc ni := rt_alloc(ncap)
         if cap > 0 {
-            __memcpy(ni, __peek64(b + L_ITEMS), n)
+            rt_copy(ni, __peek64(b + L_ITEMS), n)
             rt_free(__peek64(b + L_ITEMS), cap)
         }
         __poke64(b + L_ITEMS, ni)
@@ -2381,10 +2449,10 @@ proc rt_bytes_concat(a, b) {
     alloc nb := __peek64(b + L_LEN)
     alloc r := rt_bytes_alloc(na + nb)
     if na > 0 {
-        __memcpy(__peek64(r + L_ITEMS), __peek64(a + L_ITEMS), na)
+        rt_copy(__peek64(r + L_ITEMS), __peek64(a + L_ITEMS), na)
     }
     if nb > 0 {
-        __memcpy(__peek64(r + L_ITEMS) + na, __peek64(b + L_ITEMS), nb)
+        rt_copy(__peek64(r + L_ITEMS) + na, __peek64(b + L_ITEMS), nb)
     }
     __poke64(r + L_LEN, na + nb)
     return r

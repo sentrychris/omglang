@@ -30,6 +30,8 @@ alloc SYS_CONNECT := 42
 alloc SYS_SOCKETPAIR := 53
 alloc SYS_SENDTO := 44
 alloc SYS_RECVFROM := 45
+alloc SYS_RECVMSG := 47
+alloc SYS_SHUTDOWN := 48
 alloc SYS_BIND := 49
 alloc SYS_LISTEN := 50
 alloc SYS_GETSOCKNAME := 51
@@ -90,6 +92,7 @@ alloc SYS_FCHMODAT2 := 452
 
 alloc ENOENT := 2
 alloc EINTR := 4
+alloc EIO := 5
 alloc EBADF := 9
 alloc EAGAIN := 11
 alloc EACCES := 13
@@ -526,7 +529,37 @@ proc os_set_mtime(at, path, ms) {
     return r
 }
 
-# The rows of the terminal that stream n is, times 2 to the 32, and its
+# --- terminals ---------------------------------------------------------------
+#
+# The settings are the kernel's struct termios: four numbers of 32 bits, a
+# byte that nobody uses, and the characters with a meaning.
+
+alloc TERMIOS_ROOM := 64
+alloc TERMIOS_CHARS := 17
+alloc TERMIOS_MANY := 19
+alloc TCSETSW := 21507
+
+# Open the terminal of that path to ask it or change it. It does not
+# become the one of this program, and nobody waits for a modem.
+proc os_terminal_open(at, path) {
+    return os_openat(at, path + S_DATA, O_NOCTTY | O_NONBLOCK, 0)
+}
+
+# The settings of a terminal at t. 0, or -1 when it is none.
+proc os_terminal_get(fd, t) {
+    return os_sys3(SYS_IOCTL, fd, TCGETS, t) < 0 ? -1 : 0
+}
+
+# Change them, when all that was written is out.
+proc os_terminal_set(fd, t) {
+    alloc r := 0 - EINTR
+    loop r == 0 - EINTR {
+        r := os_sys3(SYS_IOCTL, fd, TCSETSW, t)
+    }
+    return r
+}
+
+# The rows of the terminal behind descriptor n, times 2 to the 32, and its
 # columns; -1 when it is no terminal.
 proc os_terminal_size(n) {
     alloc ws := rt_alloc(16)
@@ -1027,6 +1060,13 @@ proc os_fork() {
     }
     if pid == 0 {
         os_kids_n := 0
+        if os_sigfd > 0 {
+            # That one is the parent's: what is changed here would be changed
+            # for both.
+            os_close(os_sigfd - 1)
+            os_sigfd := 0
+            os_sig_watch(os_sig_mask)
+        }
     }
     return pid
 }
@@ -1168,7 +1208,7 @@ proc os_peer_user(s, out) {
 # builtins.omg) and the descriptors in `fds` (rt_fds_option, or 0), in
 # the directory `dir` and with the environment `env` (0: ours). `group`:
 # 1 for a process group of its own, 2 for a session of its own with the
-# terminal that its streams are. `user` is who the program runs as, like
+# terminal that its streams are, 3 for one without a terminal. `user` is who the program runs as, like
 # os_user_ids has it, or 0; the files of its streams are then opened with
 # the rights of that user. A `group` above GROUP_JOIN is that much more
 # than the number of one that exists, for the program to join. With
@@ -1289,7 +1329,7 @@ proc os_process_start(list, argv, io, dir, env, group, fds, user) {
                 e := os_become(user)
                 stage := 6
             }
-            if group == 2 {
+            if group == 2 or group == 3 {
                 os_sys1(SYS_SETSID, 0)
             } elif group and e >= 0 {
                 # Ctrl-C goes to our group
@@ -1804,6 +1844,8 @@ proc os_set_raw(on) {
     if on {
         if os_termios == 0 {
             os_termios := rt_alloc(64)
+        }
+        if os_raw_on == 0 {
             __memcpy(os_termios, t, 64)
         }
         __poke32(t + 12, __peek32(t + 12) & ~32779)     # ICANON | ECHO | ISIG | IEXTEN
@@ -1966,17 +2008,11 @@ proc os_pty_spawn(list, argv) {
     return master
 }
 
-# What the program wrote: the byte count, 0 when there is nothing new,
-# -1 once it has gone.
+# What the program wrote: the byte count, 0 once it has gone (Linux calls
+# that an error), or a negative errno: EAGAIN when there is nothing new.
 proc os_pty_read(fd, buf, n) {
-    alloc r := os_sys3(SYS_READ, fd, buf, n)
-    if r > 0 {
-        return r
-    }
-    if r == 0 - EAGAIN {
-        return 0
-    }
-    return -1
+    alloc r := os_read(fd, buf, n)
+    return r == 0 - EIO ? 0 : r
 }
 
 proc os_pty_write(fd, p, n) {
@@ -2807,6 +2843,11 @@ proc os_tcp_close(s) {
     return os_close(s)
 }
 
+# Nothing more will be written.
+proc os_tcp_finish(s) {
+    return os_sys2(SYS_SHUTDOWN, s, 1)                      # SHUT_WR
+}
+
 proc os_tcp_nonblocking(s, on) {
     alloc fl := os_sys3(SYS_FCNTL, s, 3, 0)                 # F_GETFL
     if fl < 0 {
@@ -2901,13 +2942,16 @@ proc os_join_group(s, sa) {
     return r
 }
 
-# A socket for single packets, at a port of this machine.
-proc os_udp_open(host, port) {
+# A socket for single packets, at a port of this machine, or with `icmp`
+# one for the messages of ping.
+proc os_udp_open(host, port, icmp) {
     os_find_host(__peek64(host + S_BYTES) == 0 ? "0.0.0.0" : host, port)
     if os_addrs_n == 0 {
         return 0 - E_NO_HOST
     }
-    alloc s := os_sys3(SYS_SOCKET, __peek16(os_addrs), 2 | O_CLOEXEC, 0)      # SOCK_DGRAM
+    # IPPROTO_ICMP, IPPROTO_ICMPV6
+    alloc protocol := not icmp ? 0 : __peek16(os_addrs) == 10 ? 58 : 1
+    alloc s := os_sys3(SYS_SOCKET, __peek16(os_addrs), 2 | O_CLOEXEC, protocol)      # SOCK_DGRAM
     if s >= 0 {
         alloc cell := rt_alloc(16)
         if __peek16(os_addrs) == 10 {
@@ -2918,7 +2962,7 @@ proc os_udp_open(host, port) {
         __syscall(SYS_SETSOCKOPT, s, 1, 6, cell, 4, 0)            # SO_BROADCAST
         rt_free(cell, 16)
         alloc r := 0
-        if os_is_group(os_addrs) {
+        if protocol == 0 and os_is_group(os_addrs) {
             r := os_join_group(s, os_addrs)
         } else {
             r := os_sys3(SYS_BIND, s, os_addrs, __peek32(os_addrs + ADDR_LEN))
@@ -2969,10 +3013,89 @@ proc os_udp_send(s, host, port, p, n) {
     return r < 0 ? r : 0
 }
 
+# What udp_set changes: 0 the hops that packets may make, 1 whether they stay
+# whole, 2 whether errors are kept, 3 whether packets that come tell their
+# hops. A socket for IPv6 has the option of IPv4 as well, for what it sends
+# there. 0, or a negative errno.
+proc os_udp_set(s, what, v) {
+    alloc sa := rt_alloc(40)
+    __poke32(sa + 28, 28)
+    os_sys3(SYS_GETSOCKNAME, s, sa, sa + 28)
+    alloc four := 2                              # IP_TTL, IPV6_UNICAST_HOPS
+    alloc six := 16
+    if what == 1 {
+        four := 10                               # IP_MTU_DISCOVER, IPV6_MTU_DISCOVER
+        six := 23
+        v := v * 2                               # IP_PMTUDISC_DO, or _DONT
+    } elif what == 2 {
+        four := 11                               # IP_RECVERR, IPV6_RECVERR
+        six := 25
+    } elif what == 3 {
+        four := 12                               # IP_RECVTTL, IPV6_RECVHOPLIMIT
+        six := 51
+    }
+    __poke32(sa + 32, v)
+    alloc r := __syscall(SYS_SETSOCKOPT, s, 0, four, sa + 32, 4, 0)
+    if __peek16(sa) == 10 {
+        r := __syscall(SYS_SETSOCKOPT, s, 41, six, sa + 32, 4, 0)
+    }
+    rt_free(sa, 40)
+    return r
+}
+
+alloc os_udp_told := 0         # where os_udp_take has put what the system tells
+
+# Take a packet or, with MSG_ERRQUEUE in `flags`, an error as os_udp_recv
+# does, and what the system tells about it: the control message of kind
+# `four` for IPv4 or `six` for IPv6. For that there are 480 bytes behind
+# `from`.
+proc os_udp_take(s, p, n, from, flags, four, six) {
+    alloc m := from + 32                         # struct msghdr
+    alloc told := from + 112
+    alloc r := 0 - EINTR
+    loop r == 0 - EINTR {
+        __memset(from, 0, 480)
+        __poke64(m, from)
+        __poke32(m + 8, 28)
+        __poke64(m + 16, from + 96)              # struct iovec
+        __poke64(m + 24, 1)
+        __poke64(m + 32, told)
+        __poke64(m + 40, 304)
+        __poke64(from + 96, p)
+        __poke64(from + 104, n)
+        r := os_sys3(SYS_RECVMSG, s, m, flags)
+    }
+    os_udp_told := from + 416                    # zeros, if it tells nothing
+    if r >= 0 {
+        alloc end := told + __peek64(m + 40)
+        # struct cmsghdr: size, level, kind, and the data
+        loop told + 16 <= end and __peek64(told) >= 16 {
+            alloc level := __peek32(told + 8)
+            alloc kind := __peek32(told + 12)
+            if (level == 0 and kind == four) or (level == 41 and kind == six) {
+                os_udp_told := told + 16
+                break
+            }
+            told := told + ((__peek64(told) + 7) & -8)
+        }
+    }
+    return r
+}
+
+# An error that the system has kept: what was sent goes to p, where it was
+# going to `to`, and struct sock_extended_err is at os_udp_told.
+proc os_udp_error(s, p, n, to) {
+    return os_udp_take(s, p, n, to, 8192 | 64, 11, 25)      # MSG_ERRQUEUE | MSG_DONTWAIT
+}
+
 # Take a packet of up to n bytes to p, and where it came from to `from`:
 # a socket address in 28 bytes. The size of the packet, or a negative
-# errno; the one of os_would_block when there is none.
-proc os_udp_recv(s, p, n, from) {
+# errno; the one of os_would_block when there is none. With `tell` its
+# hops are at os_udp_told.
+proc os_udp_recv(s, p, n, from, tell) {
+    if tell {
+        return os_udp_take(s, p, n, from, 64, 2, 52)        # IP_TTL, IPV6_HOPLIMIT
+    }
     alloc r := 0 - EINTR
     loop r == 0 - EINTR {
         __poke32(from + 28, 28)
