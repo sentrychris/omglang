@@ -1,0 +1,1142 @@
+;;;omg
+
+# tests/ui/ui_test.omg
+#
+# Tests of the toolkit, tools/ui. No window is opened: the tests hand
+# the toolkit the events that a window would, with a clock of their own,
+# and look at what it says (Window.outline()) and draws (Window.pic).
+# Run from the root of the repository:
+#
+#     omg --build tests/ui/ui_test.omg ui_test
+#     OMG_FONTS=tools/draw/fonts ./ui_test [FOLDER [--pictures [NAME]]]
+#
+# The pictures of the gallery are saved in FOLDER. With --pictures it
+# draws those, or the one with that name, and tests nothing else. With
+# --random SEED STEPS it only does things at random, for a longer hunt
+# than each run can take.
+
+import "std/test" as test
+import "std/str" as str
+import "std/crypto" as crypto
+import "../../tools/draw/canvas.omg" as canvas
+import "../../tools/lib/utf8.omg" as utf8
+import "../../tools/ui/ui.omg" as ui
+import "../../tools/ui/core.omg" as core
+import "../../tools/ui/theme.omg" as theme
+import "../../tools/ui/icons.omg" as icons
+import "../../tools/ui/edit.omg" as edit
+import "../../tools/ui/lists.omg" as lists
+import "../../tools/ui/screen.omg" as screen
+import "../../tools/ui/gallery/pages.omg" as pages
+
+alloc t := test.suite("ui")
+alloc now := [0]                   # the clock
+alloc logged := []
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+proc holds(what, yes) { return t.check(yes, what) }
+
+proc note(what) { append(logged, what) }
+proc take() {
+    alloc s := list_join(logged, "|")
+    list_truncate(logged, 0)
+    return s
+}
+
+# --- a user -------------------------------------------------------------------------
+
+proc open(w, h, root) {
+    alloc win := ui.Window("Test", w, h)
+    list_truncate(logged, 0)
+    win.clock := proc() { return now[0] }
+    win.show(root)
+    win.tick()
+    return win
+}
+proc wait(win, ms) {
+    alloc end := now[0] + ms
+    loop now[0] < end {
+        now[0] := core.least_of(now[0] + 50, end)
+        win.tick()
+    }
+}
+
+# Keys as people write them, "Ctrl+Shift+Z Tab a".
+proc press(win, keys) {
+    for k in str.split(keys, " ") {
+        alloc held := 0
+        loop true {
+            if str.starts_with(k, "Ctrl+") {
+                held += 2
+                k := k[5:]
+            } elif str.starts_with(k, "Alt+") {
+                held += 4
+                k := k[4:]
+            } elif str.starts_with(k, "Shift+") {
+                held += 1
+                k := k[6:]
+            } else {
+                break
+            }
+        }
+        if length(k) > 1 { k := core.lower(k) }
+        win.handle(["key", k, held])
+        win.tick()
+    }
+}
+proc type(win, s) {
+    for cp in utf8.cps(s) {
+        alloc c := utf8.char(cp)
+        win.handle(["key", c == " " ? "space" : (c == "\n" ? "enter" : c), c >= "A" and c <= "Z" ? 1 : 0])
+    }
+    win.tick()
+}
+
+# The thing with this name (and role, if not ""), as describe() has it.
+proc find(d, role, name) {
+    alloc best := none
+    for k in d.kids {
+        alloc r := find(k, role, name)
+        if r != none { best := r }                # the last one lies on top
+    }
+    if best != none { return best }
+    return d.name == name and (role == "" or d.role == role) ? d : none
+}
+proc middle(win, role, name) {
+    alloc d := find(win.describe(), role, name)
+    if d == none { raise(f"there is no {role} \"{name}\" in\n{win.outline()}") }
+    return [d.rect[0] + d.rect[2] // 2, d.rect[1] + d.rect[3] // 2]
+}
+proc down(win, x, y) {
+    win.handle(["move", x, y])
+    win.handle(["down", x, y, 1])
+}
+proc click_at(win, x, y, button, held) {
+    win.handle(["move", x, y])
+    win.handle(["down", x, y, button, held])
+    win.handle(["up", x, y, button, held])
+    win.tick()
+}
+proc click(win, role, name) {
+    now[0] := now[0] + 1000                    # or it would be a double click
+    alloc p := middle(win, role, name)
+    return click_at(win, p[0], p[1], 1, 0)
+}
+proc state(win, role, name) {
+    alloc d := find(win.describe(), role, name)
+    return d == none ? "missing" : list_join(d.states, " ")
+}
+proc value(win, role, name) {
+    alloc d := find(win.describe(), role, name)
+    return d == none ? "missing" : d.value
+}
+proc has(win, role, name) { return find(win.describe(), role, name) != none }
+proc focused(win) { return win.focused == none ? "" : win.focused.label() }
+
+# --- how things look ----------------------------------------------------------------
+
+proc light(c) {
+    alloc out := []
+    for s in [16, 8, 0] {
+        alloc v := ((c >> s) & 0xFF) / 255.0
+        append(out, v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4))
+    }
+    return 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+}
+proc contrast(a, b) {
+    alloc x := light(a)
+    alloc y := light(b)
+    return x > y ? (x + 0.05) / (y + 0.05) : (y + 0.05) / (x + 0.05)
+}
+
+# What the Web Content Accessibility Guidelines ask of level AA: 4.5
+# between a text and what is behind it, 3 for the edge of a control.
+proc test_contrast() {
+    alloc texts := [
+        ["text", ["window", "surface", "raised", "raised_hover", "raised_down", "head", "pick", "pick_idle", "hover"]],
+        ["muted", ["window", "surface", "head", "hover"]], ["accent", ["window", "surface"]],
+        ["on_accent", ["accent", "accent_hover", "accent_down"]], ["danger", ["window", "surface"]],
+        ["on_danger", ["danger", "danger_hover", "danger_down"]], ["warning", ["window", "surface"]],
+        ["good", ["window", "surface"]], ["on_tip", ["tip"]]
+    ]
+    for name, colors in {light: theme.LIGHT, dark: theme.DARK} {
+        same(f"{name}: a colour for the same things", list_join(dict_keys(colors), " "), list_join(dict_keys(theme.LIGHT), " "))
+        for pair in texts {
+            for back in pair[1] {
+                alloc c := contrast(colors[pair[0]], colors[back])
+                holds(f"{name}: {pair[0]} on {back}, {c}", c >= 4.5)
+            }
+        }
+        for back2 in ["window", "surface"] {
+            for line in ["edge", "accent", "focus", "danger"] {
+                alloc c2 := contrast(colors[line], colors[back2])
+                holds(f"{name}: {line} beside {back2}, {c2}", c2 >= 3)
+            }
+        }
+    }
+}
+
+proc test_icons() {
+    for name in icons.ICONS {
+        for size in [12, 16, 24] {
+            alloc m := icons.icon(name, size)
+            holds(f"icon {name} at {size} stays on its square", m[0] > 0 and m[2] >= 0 and m[3] >= 0 and m[2] + m[0] <= size + 1 and m[3] + m[1] <= size + 1)
+        }
+    }
+}
+
+# --- layout -------------------------------------------------------------------------
+
+# A block of a size, to see where it is put.
+class Block extends core.Widget {
+    proc init(least, best) {
+        super.init()
+        self.least := least
+        self.best := best
+    }
+    proc wide() { return [self.least, self.best] }
+    proc tall(w) { return [self.least, self.best] }
+}
+proc place(k) { return [k.x, k.y, k.w, k.h] }
+
+proc test_layout() {
+    ui.apply(1, "light")
+    same("room is divided by shares", core.divide([[10, 20], [10, 20], [0, 0]], [1, 3, 0], 60), [25, 35, 0])
+    same("... to the last pixel", core.divide([[0, 0], [0, 0], [0, 0]], [1, 1, 1], 100), [33, 34, 33])
+    same("what is missing comes off what can be spared", core.divide([[10, 50], [50, 50], [10, 30]], [0, 0, 0], 100), [30, 50, 20])
+    same("... and nothing gets less than its least", core.divide([[10, 50], [50, 50]], [1, 0], 20), [10, 50])
+    alloc a := Block(10, 40)
+    alloc b := ui.set(Block(10, 20), {grow: 1})
+    alloc c := ui.set(Block(10, 30), {fills: [false, false]})
+    alloc win := open(200, 100, ui.Row([a, b, c]))
+    same("a row: the first", place(a), [0, 0, 40, 100])
+    same("... the one that grows", place(b), [48, 0, 114, 100])
+    same("... one that stays small, in the middle", place(c), [170, 35, 30, 30])
+    c.show(false)
+    win.tick()
+    same("one that is hidden leaves no gap", place(b), [48, 0, 152, 100])
+    alloc d := ui.set(Block(10, 30), {align: "end"})
+    alloc e := ui.set(Block(10, 30), {align: "center"})
+    open(100, 200, ui.set(ui.Column([d, e, ui.Space()]), {pad: 5, gap: 10}))
+    same("a column: at the end", place(d), [65, 5, 30, 30])
+    same("... in the middle", place(e), [35, 45, 30, 30])
+    alloc g := [Block(10, 40), Block(10, 20), Block(10, 60), Block(10, 20)]
+    open(200, 200, ui.set(ui.Grid([[g[0], g[1]], [g[2], g[3]]]), {columns: [0, 1]}))
+    same("a grid lines up its columns", [g[1].x, g[3].x, g[1].w], [72, 72, 128])
+    alloc f := [Block(10, 40), Block(10, 30), Block(10, 50)]
+    alloc flow := ui.Flow(f)
+    open(90, 200, ui.Column([flow]))
+    holds("a flow goes on below", place(f[1]) == [48, 0, 30, 30] and place(f[2]) == [0, 48, 50, 50] and flow.h == 98)
+    alloc text := ui.paragraph("one two three four five six seven eight nine ten")
+    alloc long := ui.Label("a text that is far too long for its place")
+    win := open(120, 200, ui.Column([text, long]))
+    holds("a text that wraps gets higher", text.h > 40 and text.w == 120)
+    same("... and one that does not stays a line", long.h, theme.font("body").line)
+    long.set_text("")
+    ui.apply(2, "light")
+    win := open(100, 50, ui.set(ui.Row([Block(10, 40), b]), {gap: 8, pad: 1}))
+    same("at a scale of 2 a window has twice the pixels", [win.w, win.h, b.x], [200, 100, 58])
+    ui.apply(1, "light")
+}
+
+proc lines(s, width) {
+    alloc cps := utf8.cps(s)
+    alloc f := theme.font("body")
+    return list_join([str.trim(utf8.encode_range(cps, l[0], l[1])) for l in core.wrap(f, cps, 0, length(cps), width)], "|")
+}
+proc test_wrap() {
+    same("lines end after spaces", lines("the quick brown fox", 70), "the quick|brown fox")
+    same("... and after hyphens", lines("well-meaning words", 60), "well-|meaning|words")
+    same("... and at newlines", lines("a\n\nb", 100), "a||b")
+    alloc long := lines("incomprehensibilities", 50)
+    holds("a word longer than the line is broken: " + long, str.contains(long, "|") and str.replace_all(long, "|", "") == "incomprehensibilities")
+    same("no text is one empty line", lines("", 50), "")
+}
+
+# --- buttons and their like ---------------------------------------------------------
+
+proc test_buttons() {
+    alloc b := ui.Button("Go", proc() { note("go") })
+    alloc off := ui.set(ui.Button("Off", proc() { note("off") }), {enabled: false})
+    alloc c := ui.Check("Tick", false, proc(on) { note(f"tick {on}") })
+    alloc s := ui.Switch("Light", true, proc(on) { note(f"light {on}") })
+    alloc r := ui.Radio("Size", ["S", "M", "L"], 0, proc(at) { note(f"size {at}") })
+    alloc v := ui.Slider("Volume", 0, 10, 5, proc(n) { note(f"volume {n}") })
+    alloc win := open(300, 300, ui.Column([b, off, c, s, r, v, ui.Space()]))
+    same("the first one has the keyboard", focused(win), "Go")
+    click(win, "button", "Go")
+    same("a click pushes", take(), "go")
+    alloc p := middle(win, "button", "Go")
+    down(win, p[0], p[1])
+    holds("it goes down with the mouse", b.down)
+    win.handle(["move", 290, 290])
+    win.handle(["up", 290, 290, 1])
+    same("let go beside it, nothing happens", take() + f"{b.down}", "false")
+    press(win, "Enter Space")
+    same("Enter and Space push", take(), "go|go")
+    click(win, "button", "Off")
+    same("one that is off does nothing", take(), "")
+    click(win, "checkbox", "Tick")
+    press(win, "Space")
+    same("a check box goes on and off", take(), "tick true|tick false")
+    same("... and says so", state(win, "checkbox", "Tick"), "unchecked focused")
+    c.set_on(none)
+    same("... or that it is neither", state(win, "checkbox", "Tick"), "mixed focused")
+    press(win, "Tab Space")
+    same("Tab goes to the switch", take(), "light false")
+    press(win, "Tab Down Down Down Up End Home")
+    same("arrows choose one of several, and go round", take(), "size 1|size 2|size 0|size 2|size 0")
+    click(win, "radio", "M")
+    same("... and so does a click", take() + value(win, "radiogroup", "Size"), "size 1M")
+    press(win, "Tab Right Left PageDown End Right Home")
+    same("a slider goes with the keys", take(), "volume 6|volume 5|volume 4|volume 10|volume 0")
+    down(win, v.x + v.w - 9, v.y + 10)
+    win.handle(["move", v.x + v.w // 2, 0])
+    win.handle(["up", v.x + v.w // 2, 0, 1])
+    same("... and with the mouse", take(), "volume 10|volume 5")
+    press(win, "Tab")
+    same("Tab goes round to the first", focused(win), "Go")
+    press(win, "Shift+Tab Shift+Tab")
+    same("... and Shift with it back", focused(win), "Size")
+    alloc quit := ui.set(ui.Button("Fine", proc() { note("fine") }), {primary: true})
+    win := open(200, 100, ui.Column([ui.Field("Name", "", none), quit]))
+    press(win, "Enter")
+    same("Enter in a field pushes the main button", take(), "fine")
+    quit.enable(false)
+    press(win, "Enter")
+    same("... unless it is off", take(), "")
+}
+
+proc test_tabs() {
+    alloc a := ui.Button("A", none)
+    alloc b := ui.Button("B", none)
+    alloc win := open(300, 200, ui.Tabs([["One", a], ["Two", b]]))
+    holds("one page is shown", has(win, "button", "A") and not has(win, "button", "B"))
+    click(win, "tab", "Two")
+    holds("a click turns to the other", has(win, "button", "B") and not has(win, "button", "A"))
+    press(win, "Right Tab")
+    same("the arrow goes round, and Tab into the page", focused(win), "A")
+    press(win, "Ctrl+PageDown")
+    same("Ctrl and Page Down turn from inside; what had the keyboard is gone", focused(win) + state(win, "tab", "Two"), "selected")
+}
+
+proc test_split() {
+    alloc s := ui.Split(Block(50, 100), Block(50, 100))
+    alloc win := open(209, 100, s)
+    same("a border in the middle", [s.kids[0].w, s.kids[2].x, s.kids[2].w], [100, 109, 100])
+    down(win, 104, 50)
+    same("the pointer says that it moves", win.shape, "size-h")
+    win.handle(["move", 144, 50])
+    win.tick()
+    same("... and it does", [s.kids[0].w, s.kids[2].w], [140, 60])
+    win.handle(["move", 5, 50])
+    win.handle(["up", 5, 50, 1])
+    win.tick()
+    same("... but leaves each its least", [s.kids[0].w, s.kids[2].w], [50, 150])
+    win.handle(["key", "tab", 0])
+    press(win, "Right")
+    same("... and it goes with the arrows", s.kids[0].w, 66)
+}
+
+# --- text ---------------------------------------------------------------------------
+
+proc test_edit() {
+    # against a plain string, with changes at random places
+    alloc seed := 12345
+    alloc e := edit.Edit("hello\nworld")
+    alloc plain := "hello\nworld"
+    alloc states := [plain]
+    alloc bits := ["a", "xy", "\n", "", "q\nr\n", "\u00e9t\u00e9", " "]
+    alloc ok := true
+    for i in 0..600 {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        alloc a := (seed >> 8) % (length(plain) + 1)
+        alloc b := core.least_of(a + (seed >> 4) % 5, length(plain))
+        alloc piece := bits[(seed >> 12) % length(bits)]
+        if a == b and piece == "" { continue }
+        e.replace(e.end_of([0, 0], utf8.cps(plain[0:a])), e.end_of([0, 0], utf8.cps(plain[0:b])), utf8.cps(piece), "")
+        plain := plain[0:a] + piece + plain[b:]
+        append(states, plain)
+        ok := ok and e.text() == plain
+    }
+    holds("600 changes give the text they should", ok)
+    alloc n := length(states)
+    for k in 1..n {
+        e.undo()
+        ok := ok and e.text() == states[n - 1 - k]
+    }
+    holds("undo goes back through all of them", ok and e.can_undo() == false)
+    for k2 in 1..n {
+        e.redo()
+        ok := ok and e.text() == states[k2]
+    }
+    holds("... and redo forward again", ok and e.can_redo() == false)
+    e.set_text("The quick, brown fox")
+    alloc stops := []
+    loop e.caret != e.last() {
+        e.go(e.word_right(e.caret), false)
+        append(stops, e.caret[1])
+    }
+    loop e.caret != [0, 0] {
+        e.go(e.word_left(e.caret), false)
+        append(stops, e.caret[1])
+    }
+    same("the ends of words, and their starts", stops, [3, 9, 10, 16, 20, 17, 11, 9, 4, 0])
+    same("find goes round", e.find(utf8.cps("THE"), [0, 5], 1, false), [0, 0])
+    same("... and back", e.find(utf8.cps("o"), [0, 18], -1, true), [0, 13])
+    same("... and minds the case when told to", e.find(utf8.cps("THE"), [0, 0], 1, true), none)
+    e.set_text("e\u0301a")
+    e.go([0, 0], false)
+    e.go(e.right_of(e.caret), false)
+    same("the caret does not stop inside a letter with an accent of its own", e.caret, [0, 2])
+}
+
+proc test_field() {
+    alloc f := ui.Field("Name", "", proc(k) { note(k.text()) })
+    alloc win := open(300, 100, ui.Column([f, ui.Button("B", none)]))
+    type(win, "Ada L")
+    same("typing tells about each change", take(), "A|Ad|Ada|Ada |Ada L")
+    press(win, "Backspace Left Left Delete")
+    same("Backspace and Delete", f.text(), "Ad ")
+    press(win, "Ctrl+Z Ctrl+Z")
+    same("undo", f.text(), "Ada L")
+    press(win, "Ctrl+Z")
+    same("what was typed in one go is undone in one", f.text(), "")
+    press(win, "Ctrl+Y")
+    same("redo", f.text(), "Ada L")
+    press(win, "Ctrl+A Ctrl+C")
+    same("copy", win.paste(), "Ada L")
+    type(win, "x")
+    same("typing goes over the selection", f.text(), "x")
+    press(win, "Ctrl+V Shift+Home Ctrl+X")
+    same("paste, select to the start and cut", f.text() + win.paste(), "xAda L")
+    win.copy("two\r\nlines\tand a tab")
+    press(win, "Ctrl+V")
+    same("a field stays one line", f.text(), "two lines and a tab")
+    press(win, "Ctrl+Left Ctrl+Backspace")
+    same("Ctrl goes by words", f.text(), "two lines and tab")
+    # the mouse
+    f.set_text("alpha beta gamma")
+    now[0] := now[0] + 1000
+    alloc x := f.caret_spot()[0]
+    alloc wide := core.text_width(utf8.cps("alpha be"), "body")
+    click_at(win, x + wide, f.y + 14, 1, 0)
+    same("a click puts the caret there", f.edit.caret, [0, 8])
+    click_at(win, x + wide, f.y + 14, 1, 0)
+    same("two select the word", f.edit.selected(), "beta")
+    click_at(win, x + wide, f.y + 14, 1, 0)
+    same("three select all of it", f.edit.selected(), "alpha beta gamma")
+    now[0] := now[0] + 1000
+    down(win, x, f.y + 14)
+    win.handle(["move", x + wide, 90])
+    win.handle(["up", x + wide, 90, 1])
+    same("dragging selects", f.edit.selected(), "alpha be")
+    now[0] := now[0] + 1000
+    click_at(win, x + 1, f.y + 14, 1, 0)
+    click_at(win, x + wide, f.y + 14, 1, core.SHIFT)
+    same("... and so does Shift with a click", f.edit.selected(), "alpha be")
+    # it scrolls to the caret
+    f.set_text("a text that is a good deal longer than the field it is in, so that it has to scroll")
+    press(win, "End")
+    alloc spot := f.caret_spot()
+    holds("the caret stays in sight", spot[0] > f.x and spot[0] < f.x + f.w and f.left > 0)
+    press(win, "Home")
+    same("... at both ends", f.left, 0)
+    # kinds of fields
+    ui.set(f, {limit: 5})
+    f.set_text("abc")
+    press(win, "End")
+    type(win, "defgh")
+    same("no more than the limit", f.text(), "abcde")
+    ui.set(f, {limit: 0, readonly: true})
+    type(win, "x")
+    press(win, "Backspace Ctrl+V Ctrl+Z")
+    same("readonly cannot be changed", f.text(), "abcde")
+    ui.set(f, {readonly: false, secret: true})
+    win.copy("before")
+    press(win, "Ctrl+A Ctrl+C Ctrl+X")
+    same("a password is not copied", win.paste() + f.text(), "beforeabcde")
+    holds("... nor told to a screen reader", not str.contains(win.outline(), "abcde"))
+    take()
+    press(win, "Tab Shift+Tab")
+    same("coming back with Tab selects all", f.edit.has_selection(), true)
+}
+
+proc test_area() {
+    alloc a := ui.Area("Notes", "one two three four five\nsix", none)
+    alloc win := open(130, 120, ui.set(ui.Column([ui.set(a, {grow: 1})]), {pad: 4}))
+    holds("long lines go on below", a.row_count() > 2)
+    alloc row := core.text_width(utf8.cps("one two three "), "body")
+    press(win, "Ctrl+End Up Up")
+    same("Up goes by what is seen", a.edit.caret[0], 0)
+    press(win, "Home")
+    alloc c := a.edit.caret[1]
+    holds("Home goes to the start of the row, not of the line", c == 0 or c > 3)
+    press(win, "Ctrl+Home Down End Down")
+    same("Down keeps to its column", a.edit.caret[0] <= 1, true)
+    press(win, "Ctrl+End Enter")
+    type(win, "seven\neight\nnine\nten")
+    same("Enter makes lines", length(a.edit.lines), 6)
+    holds("the last can be seen, and there is a bar", a.top > 0 and a.bar.shown)
+    alloc top := a.top
+    win.handle(["wheel", 30, 30, 1])
+    holds("the wheel scrolls", a.top < top)
+    press(win, "Ctrl+Z")
+    holds("typing scrolls back to the caret", a.caret_spot()[1] < a.y + a.h)
+    press(win, "Ctrl+A Delete")
+    holds("with nothing left the bar goes", a.text() == "" and a.bar.shown == false)
+    alloc p := ui.set(ui.Area("Program", "if a {\n\tb", none), {wrap: false, tabs: true, kind: "code", numbers: true})
+    win := open(200, 120, p)
+    press(win, "Ctrl+End Enter")
+    type(win, "c")
+    same("a new line starts like the one before", p.text(), "if a {\n\tb\n\tc")
+    press(win, "Tab")
+    same("Tab types a tab where it should", p.text(), "if a {\n\tb\n\tc\t")
+    type(win, "a long comment that does not fit into the window")
+    holds("without wrap it goes sideways", p.left > 0 and p.bar_x.shown and p.row_count() == 3)
+    # many lines
+    alloc big := list_join([f"line {i}" for i in 0..20000], "\n")
+    p.set_text(big)
+    alloc t0 := time_ms()
+    press(win, "Ctrl+End")
+    for i in 0..20 { type(win, "x") }
+    alloc took := time_ms() - t0
+    same("the end of 20,000 lines", p.edit.caret, [19999, 30])
+    holds(f"typing there is quick, {took} ms for 20 keys", took < 2000)
+}
+
+proc test_number() {
+    alloc n := ui.Number("Copies", 1, 20, 3, proc(v) { note(f"{v}") })
+    alloc win := open(200, 100, ui.Column([n, ui.Button("B", none)]))
+    press(win, "Up Up Down")
+    same("arrows change a number", take(), "4|5|4")
+    press(win, "Ctrl+A")
+    type(win, "17")
+    same("typed", take(), "1|17")
+    press(win, "Up Up Up Up")
+    same("not past its end", take(), "18|19|20")
+    press(win, "Ctrl+A")
+    type(win, "many")
+    holds("nonsense is marked", n.bad != "" and str.contains(state(win, "spinbutton", "Copies"), "invalid"))
+    press(win, "Tab")
+    same("... and gone when one leaves", n.text(), "20")
+    alloc x := n.x + n.w - 5
+    down(win, x, n.y + 20)
+    wait(win, 600)
+    win.handle(["up", x, n.y + 20, 1])
+    holds("held down, the arrow goes on", n.at < 18)
+}
+
+# --- lists --------------------------------------------------------------------------
+
+proc test_list() {
+    alloc l := ui.List("Fruit", ["Apple", "Banana", "Blueberry", "Cherry", "Date"], proc(k) { note(f"{k.at}") })
+    l.on_open := proc(k) { note(f"open {k.at}") }
+    alloc win := open(200, 100, l)
+    press(win, "Down Down Up End Home Enter")
+    same("arrows, End, Home and Enter", take(), "0|1|0|4|0|open 0")
+    type(win, "bl")
+    same("letters go to a row", l.at, 2)
+    wait(win, 1000)
+    type(win, "b")
+    same("... and the same one to the next", l.at, 1)
+    take()
+    now[0] := now[0] + 1000
+    alloc p := middle(win, "option", "Cherry")
+    click_at(win, p[0], p[1], 1, 0)
+    click_at(win, p[0], p[1], 1, 0)
+    same("a click chooses and two open", take(), "3|open 3")
+    l.set_items(["One"])
+    same("fewer rows: the choice stays inside", l.at, 0)
+    l := ui.set(ui.List("Many", [f"{i}" for i in 0..1000], none), {many: true})
+    win := open(200, 200, l)
+    press(win, "Down Shift+Down Shift+Down")
+    same("Shift chooses several", l.picks(), [0, 1, 2])
+    press(win, "Ctrl+Down Ctrl+Down Space")
+    same("Ctrl moves and Space adds", l.picks(), [0, 1, 2, 4])
+    press(win, "Ctrl+A")
+    same("Ctrl and A choose all", length(l.picks()), 1000)
+    press(win, "PageDown")
+    holds("Page Down goes on by what is seen", length(l.picks()) == 1 and l.at > 8 and l.at < 14)
+    press(win, "End")
+    holds("the last row can be seen", has(win, "option", "999") and not has(win, "option", "5"))
+    click_at(win, l.x + 20, l.y + 5, 1, core.CTRL)
+    same("Ctrl and a click add one", length(l.picks()), 2)
+    down(win, l.bar.x + 5, l.bar.y + l.bar.thumb()[0] + 3)
+    win.handle(["move", l.bar.x + 5, 0])
+    win.handle(["up", l.bar.x + 5, 0, 1])
+    same("the bar goes back to the top", l.top, 0)
+}
+
+proc test_table() {
+    alloc rows := [["pear", 3], ["Apple", 20], ["fig", 100], ["apple", 1]]
+    alloc tab := ui.Table("Fruit", [ui.column("Name", 100), ui.set(ui.column("Count", 60), {align: "end"})], rows, proc(k) { note(f"{k.at}") })
+    alloc win := open(300, 200, tab)
+    click(win, "columnheader", "Count")
+    same("a click on a head sorts by it, as numbers", tab.order, [3, 0, 1, 2])
+    click(win, "columnheader", "Count")
+    same("... the second the other way round", tab.order, [2, 1, 0, 3])
+    same("... and it says so", state(win, "columnheader", "Count"), "sorted down marked")
+    click(win, "columnheader", "Name")
+    same("words sort without regard to case, and equal ones stay in order", tab.order, [1, 3, 2, 0])
+    click(win, "row", "pear")
+    same("a row is known by its number, not its place", take(), "0")
+    press(win, "Up")
+    same("... but keys go by place", take(), "2")
+    down(win, tab.head.x + 100, tab.head.y + 10)
+    win.handle(["move", tab.head.x + 150, tab.head.y + 10])
+    win.handle(["up", tab.head.x + 150, tab.head.y + 10, 1])
+    win.tick()
+    same("an edge can be dragged", tab.columns[0].width, 150)
+    press(win, "Shift+Tab Tab Right Space")
+    same("the heads can be reached with the keyboard", tab.sort_by, 1)
+    press(win, "Shift+Left")
+    same("... and made narrower", tab.columns[1].width, 52)
+    alloc seed := 7
+    alloc many := []
+    for i in 0..5000 {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        append(many, (seed >> 8) % 300)
+    }
+    alloc order := lists.sorted([i for i in 0..5000], proc(a, b) { return many[a] < many[b] })
+    alloc ok := true
+    for i2 in 1..5000 {
+        alloc a := order[i2 - 1]
+        alloc b := order[i2]
+        ok := ok and (many[a] < many[b] or many[a] == many[b] and a < b)
+    }
+    holds("5,000 rows are sorted, equal ones in order", ok)
+}
+
+proc test_scroll() {
+    alloc buttons := [ui.Button(f"B{i}", none) for i in 0..20]
+    alloc s := ui.Scroll(ui.Column(buttons))
+    alloc win := open(200, 150, s)
+    holds("a bar for what does not fit", s.bar.shown and s.kids[0].h > 150)
+    press(win, "Shift+Tab")
+    alloc last := buttons[19]
+    holds("what gets the keyboard is scrolled into sight", last.y > 0 and last.y + last.h <= 150)
+    win.handle(["wheel", 50, 50, 1])
+    holds("the wheel scrolls", last.y + last.h > 150)
+    click_at(win, 20, 149, 1, 0)
+    holds("a click finds what is there now", focused(win) != "B19" and focused(win) != "B5")
+}
+
+# --- menus --------------------------------------------------------------------------
+
+proc a_bar() {
+    return ui.MenuBar([
+        ["File", [
+            ui.item("Open", "Ctrl+O", proc() { note("open") }),
+            ui.set(ui.item("Save", "Ctrl+S", proc() { note("save") }), {enabled: false}),
+            ui.line(),
+            ui.more("Recent", [ui.item("a.txt", "", proc() { note("a.txt") }), ui.item("b.txt", "F7", proc() { note("b.txt") })])
+        ]],
+        ["Edit", proc() { return [ui.tick("Wrap", true, proc(on) { note(f"wrap {on}") })] }]
+    ])
+}
+
+proc test_menus() {
+    alloc f := ui.Field("Name", "", none)
+    alloc win := open(400, 300, ui.Column([a_bar(), f, ui.Space()]))
+    click(win, "menuitem", "File")
+    holds("a click opens a menu", has(win, "menu", "File") and has(win, "menuitem", "Open"))
+    click(win, "menuitem", "Open")
+    same("an item is picked", take() + f"{has(win, "menu", "File")}", "openfalse")
+    same("... and the keyboard goes back to where it was", focused(win), "Name")
+    press(win, "Alt+f Down Down Enter")
+    holds("the keys: Alt with a letter, Down, Enter on a menu in a menu", has(win, "menu", "Recent"))
+    press(win, "Down Enter")
+    same("... and its item", take(), "b.txt")
+    press(win, "F10 Right")
+    holds("F10 opens the first, Right goes to the next", has(win, "menu", "Edit") and not has(win, "menu", "File"))
+    press(win, "Enter")
+    same("an item that is on goes off", take(), "wrap false")
+    press(win, "Ctrl+o Ctrl+s F7")
+    same("keys work with the menu closed, and not for what is off", take(), "open|b.txt")
+    click(win, "menuitem", "File")
+    alloc p := middle(win, "menuitem", "Recent")
+    win.handle(["move", p[0], p[1]])
+    holds("a menu in a menu waits", not has(win, "menu", "Recent"))
+    wait(win, 300)
+    holds("... and opens under the pointer", has(win, "menu", "Recent"))
+    win.handle(["move", 390, 290])
+    click_at(win, 390, 290, 1, 0)
+    same("a click beside them closes all", length(win.layers), 1)
+    click(win, "menuitem", "File")
+    p := middle(win, "menuitem", "Edit")
+    win.handle(["move", p[0], p[1]])
+    holds("the pointer on the bar opens the next", has(win, "menu", "Edit"))
+    press(win, "Escape")
+    same("Escape closes", length(win.layers), 1)
+    # press, move into the menu and let go
+    p := middle(win, "menuitem", "File")
+    down(win, p[0], p[1])
+    win.tick()
+    now[0] := now[0] + 400
+    p := middle(win, "menuitem", "Open")
+    win.handle(["move", p[0], p[1]])
+    win.handle(["up", p[0], p[1], 1])
+    same("one pull from the bar to the item", take(), "open")
+    # the right button
+    p := middle(win, "textbox", "Name")
+    f.set_text("copy me")
+    click_at(win, p[0], p[1], 3, 0)
+    click(win, "menuitem", "Select all")
+    press(win, "Shift+F10")
+    click(win, "menuitem", "Copy")
+    same("a field has a menu of its own", win.paste(), "copy me")
+}
+
+# A dialog in a window that is too small for it.
+proc test_small_dialogs() {
+    alloc long := list_join(["This goes on for longer than there is room." for i in 0..20], " ")
+    for scale in [1, 2] {
+        for size in [[320, 120], [240, 160], [500, 200]] {
+            ui.apply(scale, "light")
+            alloc win := open(size[0], size[1], ui.Button("Ask", none))
+            ui.message(win, "Hello", long, "info")
+            win.tick()
+            alloc where := f" ({size[0]} x {size[1]}, scale {scale})"
+            alloc b := find(win.describe(), "button", "OK").rect
+            alloc box := find(win.describe(), "dialog", "Hello").rect
+            holds("the button is in sight" + where, b[1] >= box[1] and b[1] + b[3] <= box[1] + box[3] and box[1] >= 0 and box[1] + box[3] <= win.h and b[3] >= theme.px(24))
+            alloc words := find(win.describe(), "text", long).rect
+            press(win, "PageDown")
+            alloc after := find(win.describe(), "text", long).rect
+            holds("... and Page Down scrolls the text" + where, after[1] < words[1])
+            press(win, "PageUp PageUp Enter")
+            same("... Enter answers" + where, length(win.layers), 1)
+        }
+    }
+    ui.apply(1, "light")
+    # a form: the field with the keyboard comes into sight
+    alloc win2 := open(320, 200, ui.Button("Ask", none))
+    alloc fields := [ui.Field(f"Line {i}", "", none) for i in 1..=8]
+    ui.dialog(win2, "Address", ui.form(fields), [["OK", none, "primary"]], none)
+    win2.tick()
+    alloc mid := win2.top().root.middle
+    for i, f in fields {
+        win2.tick()
+        if focused(win2) != f.name or f.y < mid.y or f.y + f.h > mid.y + mid.h { holds(f"line {i + 1} can be seen when Tab gets there", false) }
+        press(win2, "Tab")
+    }
+    same("Tab went through all of them to the button", focused(win2), "OK")
+}
+
+# A screen that remembers what it was asked for: a window with its
+# corner at 100, 50 of a screen of 800 x 600.
+class Fake extends screen.Native {
+    proc init(x, y, w, h) {
+        self.place := [x, y, w, h]
+        self.events := []
+        self.popups := []
+        self.shown := none
+        self.gone := false
+    }
+    proc open(title, w, h) { return none }
+    proc draw(pic, parts) {
+        self.shown := pic
+        return none
+    }
+    proc poll() { return length(self.events) == 0 ? false : list_pop(self.events, 0) }
+    proc cursor(name) { return none }
+    proc room() { return [-100, -50, 700, 550] }
+    proc popup(x, y, w, h) {
+        alloc p := Fake(x, y, w, h)
+        append(self.popups, p)
+        return p
+    }
+    proc close() {
+        self.gone := true
+        return none
+    }
+}
+
+# Menus that are windows of their own, for the bar of a desktop.
+proc test_apart() {
+    proc items() {
+        return [ui.item("Open", "", proc() { note("open") }), ui.more("Again", [ui.item("One", "", proc() { note("one") }), ui.item("Two", "", proc() { note("two") })]), ui.item("Quit", "", none)]
+    }
+    # the same bar in a window with room for the menu, to compare with
+    alloc big := open(600, 400, ui.Column([ui.MenuBar([["File", items()]]), ui.Space()]))
+    press(big, "F10")
+    alloc a := middle(big, "menuitem", "File")
+
+    alloc win := ui.Window("Bar", 600, 30)
+    win.clock := proc() { return now[0] }
+    alloc h := Fake(0, 0, 600, 30)
+    win.host := h
+    win.show(ui.set(ui.MenuBar([["File", items()]]), {tip: "The bar"}))
+    win.start()
+    win.turn()
+    same("it is shown", [h.shown.w, h.shown.h], [600, 30])
+    append(h.events, ["key", "f10", 0])
+    win.turn()
+    same("the menu is a window below the bar", length(h.popups) == 1 and h.popups[0].place[1] >= 28, true)
+    alloc m := h.popups[0]
+    same("... with the size and the look it has inside a window", inner_of(m.shown, [0, 0]), inner_of(big.pic, big.top().rect[0:2]))
+    # the pointer in the menu's own window
+    alloc spot := middle(win, "menuitem", "Again")
+    append(m.events, ["move", spot[0] - m.place[0], spot[1] - m.place[1]])
+    win.turn()
+    now[0] := now[0] + 500
+    win.turn()
+    same("a menu in it is one more", length(h.popups), 2)
+    alloc s := h.popups[1]
+    holds("... beside the first", s.place[0] >= m.place[0] + m.place[2] - theme.px(8) and s.place[1] >= m.place[1])
+    spot := middle(win, "menuitem", "Two")
+    for what in ["move", "down", "up"] { append(s.events, [what, spot[0] - s.place[0], spot[1] - s.place[1], 1]) }
+    win.turn()
+    same("a click in it is what it should be", take(), "two")
+    same("... and both are closed", [m.gone, s.gone, length(win.layers)], [true, true, 1])
+    append(h.events, ["key", "f10", 0])
+    win.turn()
+    append(h.events, ["away"])
+    win.turn()
+    same("a click elsewhere on the screen closes it", [length(h.popups), h.popups[2].gone, length(win.layers)], [3, true, 1])
+    append(h.events, ["move", 300, 10])
+    win.turn()
+    now[0] := now[0] + 700
+    win.turn()
+    same("a tip has a window too", [length(h.popups), h.popups[3].place[1] + 30 > 30, h.popups[3].gone], [4, true, false])
+    append(h.events, ["key", "f10", 0])
+    win.turn()
+    win.quit()
+    same("nothing is left when it closes", [p.gone for p in h.popups], [true, true, true, true, true])
+    same("... nor is it", h.gone, true)
+}
+# The inside of a menu as a list of colours, without its edge and corners.
+proc inner_of(pic, at) {
+    alloc out := []
+    for y in 8..60 {
+        for x in 8..60 { append(out, pic.px[(at[1] + y) * pic.w + at[0] + x] & 0xFFFFFF) }
+    }
+    return out
+}
+
+# set_...() is for the program, which knows what it does; choose() is as
+# if the user had done it.
+proc test_telling() {
+    alloc c := ui.Check("Tick", false, proc(on) { note(f"tick {on}") })
+    alloc r := ui.Radio("Size", ["S", "M", "L"], 0, proc(at) { note(f"size {at}") })
+    alloc p := ui.Choice("Paper", ["A3", "A4", "A5"], 0, proc(at) { note(f"paper {at}") })
+    alloc s := ui.Slider("Volume", 0, 10, 5, proc(n) { note(f"volume {n}") })
+    alloc n := ui.Number("Copies", 1, 9, 5, proc(k) { note(f"copies {k}") })
+    alloc f := ui.Field("Name", "", proc(k) { note(f"name {k.text()}") })
+    alloc l := ui.set(ui.List("Rows", ["a", "b", "c"], proc(k) { note(f"row {k.at}") }), {many: true})
+    alloc win := open(300, 500, ui.Column([c, r, p, s, n, f, l]))
+    take()
+    c.set_on(true)
+    for each in [r, p, s, n, l] { each.set_at(2) }
+    f.set_text("Ada")
+    win.tick()
+    same("what the program sets, it is not told", take(), "")
+    same("... but it is shown", [c.on, r.at, p.value(), s.at, n.text(), f.value(), l.at, l.picks()], [true, 2, "A5", 2, "2", "Ada", 2, [2]])
+    for each2 in [r, p, s, n] { each2.choose(1) }
+    l.choose(1, 0)
+    same("choose() tells", take(), "size 1|paper 1|volume 1|copies 1|row 1")
+    for each3 in [r, p, l] { each3.set_at(-1) }
+    same("... and none of them can be chosen", [r.at, p.at, p.value(), l.at, l.picks()], [-1, -1, "", -1, []])
+    s.set_at(99)
+    n.set_at(-5)
+    same("numbers stay between their ends", [s.at, n.at, n.text()], [10, 1, "1"])
+}
+
+proc test_choice() {
+    alloc c := ui.Choice("Paper", ["A3", "A4", "Letter"], 0, proc(at) { note(f"{at}") })
+    alloc win := open(300, 200, ui.Column([c, ui.Space()]))
+    press(win, "Down Down Down Up l")
+    same("arrows and letters without opening it", take(), "1|2|1|2")
+    click(win, "combobox", "Paper")
+    same("open, it marks the one there is", state(win, "menuitemcheckbox", "Letter"), "checked marked")
+    press(win, "Home Enter")
+    same("... and takes another", take() + value(win, "combobox", "Paper"), "0A3")
+    alloc many := ui.Choice("Year", [f"{1900 + i}" for i in 0..130], 125, none)
+    win := open(300, 200, ui.Column([ui.Space(), many]))
+    press(win, "Space")
+    alloc r := win.top().rect
+    holds("a long one stays in the window", r[1] >= 0 and r[1] + r[3] <= 200)
+    alloc d := find(win.describe(), "menuitemcheckbox", "2025")
+    holds("... and shows the one there is", d.rect[1] >= r[1] and d.rect[1] + d.rect[3] <= r[1] + r[3])
+}
+
+proc test_dialogs() {
+    alloc win := none
+    alloc b := ui.Button("Ask", proc() {
+        ui.confirm(win, "Delete?", "It is gone then.", "Delete", true, proc() { note("deleted") })
+    })
+    win := open(400, 300, ui.Column([a_bar(), b, ui.Space()]))
+    click(win, "button", "Ask")
+    holds("a dialog has a name and is in the way", state(win, "dialog", "Delete?") == "modal")
+    alloc p := middle(win, "menuitem", "File")
+    click_at(win, p[0], p[1], 1, 0)
+    press(win, "Ctrl+o")
+    same("what is behind it can do nothing", take() + f"{length(win.layers)}", "2")
+    press(win, "Tab Tab Tab")
+    holds("Tab stays inside", focused(win) == "Delete" or focused(win) == "Cancel")
+    press(win, "Escape")
+    same("Escape is no", take() + focused(win), "Ask")
+    press(win, "Space Enter")
+    same("... Enter on the first button, Cancel, is no as well", take(), "")
+    press(win, "Space")
+    click(win, "button", "Delete")
+    same("yes", take() + f"{length(win.layers)}", "deleted1")
+    ui.prompt(win, "Rename", "New name", "a.txt", "Rename", proc(s) { note(s) })
+    type(win, "b.txt")
+    press(win, "Enter")
+    same("a line of text, typed over the old one", take(), "b.txt")
+    # one that stays open until it is content, and opens another
+    alloc tries := [0]
+    ui.dialog(win, "Number", ui.Label("Try"), [["Try", proc() {
+        tries[0] := tries[0] + 1
+        if tries[0] == 1 { return false }
+        ui.message(win, "Done", "It worked.", "info")
+        }, "primary"]], proc() { note("cancelled") })
+    press(win, "Enter")
+    holds("false keeps it open", has(win, "dialog", "Number"))
+    press(win, "Enter")
+    holds("the next one takes its place", has(win, "dialog", "Done") and not has(win, "dialog", "Number"))
+    press(win, "Enter")
+    same("... and then all is as before", f"{length(win.layers)}{focused(win)}{take()}", "1Ask")
+    ui.dialog(win, "Number", ui.Label("Try"), [["Try", none, "primary"]], proc() { note("cancelled") })
+    press(win, "Escape")
+    same("closed without an answer, it says so", take(), "cancelled")
+}
+
+proc test_window() {
+    alloc b := ui.set(ui.Button("Save", none), {tip: "To the disk"})
+    alloc win := open(200, 100, ui.Column([b, ui.Space()]))
+    win.handle(["move", 20, 10])
+    same("no tip at once", win.hint, none)
+    wait(win, 700)
+    same("a tip after a while", utf8.encode(win.hint.cps), "To the disk")
+    press(win, "a")
+    same("... gone with the next key", win.hint, none)
+    alloc n := win.drawn
+    wait(win, 1000)
+    same("nothing is drawn while nothing happens", win.drawn, n)
+    win.handle(["resize", 300, 150])
+    win.tick()
+    same("another size", [win.pic.w, win.pic.h, win.root().w], [300, 150, 300])
+    alloc ticks := [0]
+    alloc id := win.every(100, proc() { ticks[0] := ticks[0] + 1 })
+    wait(win, 1000)
+    win.cancel(id)
+    wait(win, 500)
+    same("every() goes on until it is cancelled", ticks[0], 10)
+    alloc ids := []
+    append(ids, win.after(50, proc() { win.cancel(ids[1]) }))
+    append(ids, win.after(50, proc() { note("not cancelled") }))
+    wait(win, 100)
+    same("one can cancel another that is due at the same time", take(), "")
+    win.shortcut("Ctrl+Shift+R", proc() { note("reload") })
+    press(win, "Ctrl+Shift+R")
+    same("a key of the window", take(), "reload")
+    win.on_close := proc() { note("closed") }
+    win.handle(["close"])
+    same("closing it", take(), "closed")
+}
+
+# --- the gallery --------------------------------------------------------------------
+
+proc names_missing(d, out) {
+    if d.role != "group" and d.role != "none" and d.role != "separator" and d.role != "scrollbar" and d.role != "tablist" and d.role != "menubar" and d.role != "cell" and d.name == "" { append(out, d.role) }
+    for k in d.kids { names_missing(k, out) }
+    return out
+}
+
+proc gallery() {
+    alloc win := ui.Window("OMG toolkit", 760, 560)
+    win.clock := proc() { return now[0] }
+    win.show(pages.content(win, proc(what) { note(what) }))
+    win.tick()
+    return win
+}
+
+# The gallery with a page, a menu or a dialog open; every one of these
+# is a picture that is compared.
+alloc SCENES := [
+    ["controls", "Tab Tab Tab"], ["text", "Alt+2 Tab Tab Tab Tab Tab Tab Tab Tab Shift+Down"], ["lists", "Alt+3 Tab Tab Tab Down Down Down Shift+Down"],
+    ["pictures", "Alt+4 Tab Tab"], ["menu", "F10 Down Down Right"], ["dialog", "Alt+5 Tab Tab Tab Tab Tab Space Tab"]
+]
+
+# A small one, which the VM draws in a few seconds.
+proc small(folder) {
+    ui.apply(1, "light")
+    now[0] := 0
+    alloc win := ui.Window("Small", 240, 100)
+    win.clock := proc() { return now[0] }
+    win.show(ui.set(ui.Column([
+        ui.Field("Name", "Ada", none),
+        ui.set(ui.Row([ui.set(ui.Button("Save", none), {primary: true}), ui.Check("Tick", true, none)]), {gap: 16})
+        ]), {pad: 12, gap: 12}))
+    press(win, "Shift+Left Tab")
+    return picture_of(win, folder, "small")
+}
+
+# "name checksum" of what a window shows.
+proc picture_of(win, folder, name) {
+    alloc bytes := bytes_repeat(0, win.w * win.h * 4)
+    alloc before := canvas.target(win.pic)
+    canvas.to_bgrx(0, 0, win.w, win.h, bytes, 0, win.w * 4)
+    if folder != "" { canvas.save_png(f"{folder}/{name}.png") }
+    canvas.target(before)
+    return f"{name} {hex(crypto.crc32(bytes))}"
+}
+
+alloc LOOKS := [[1, "light"], [2, "light"], [1, "dark"]]
+
+proc pictures(folder, only) {
+    alloc out := []
+    if only == "" or only == "small" { append(out, small(folder)) }
+    for look in LOOKS {
+        for s in SCENES {
+            alloc name := f"{s[0]}-{look[1]}-{look[0]}"
+            if only != "" and name != only { continue }
+            now[0] := 0
+            ui.apply(look[0], look[1])
+            alloc win := gallery()
+            press(win, s[1])
+            append(out, picture_of(win, folder, name))
+        }
+    }
+    ui.apply(1, "light")
+    return out
+}
+
+proc test_gallery() {
+    alloc win := gallery()
+    for page in ["Controls", "Text", "Lists", "Pictures", "Dialogs"] {
+        click(win, "tab", page)
+        same(f"{page}: everything has a name", names_missing(win.describe(), []), [])
+        # once round with Tab: each stop once, and back where it began
+        alloc stops := length(win.stops())
+        alloc seen := {}
+        for i in 0..stops {
+            press(win, "Ctrl+Tab")
+            win.step_focus(1)
+            seen[win.focus_id] := true
+        }
+        same(f"{page}: Tab reaches all that can be used", length(dict_keys(seen)), stops)
+    }
+    take()
+    click(win, "tab", "Pictures")
+    click(win, "button", "Notes")
+    press(win, "Tab Tab Tab Tab Up")
+    same("a program is started, a picture chosen", take() + value(win, "listbox", "Hours"), "start Notes|shows NoonNoon")
+    holds("... and shown", has(win, "img", "Noon"))
+    press(win, "Alt+v Enter")
+    same("the theme can be changed while it runs", take(), "scale 1.0, dark")
+    press(win, "Alt+v Down Right End Enter")
+    same("... and the scale", take(), "scale 3, dark")
+    same("... which keeps the window as large as it is", [win.w, win.h], [760, 560])
+    ui.apply(1, "light")
+}
+
+# A user who does anything at all. What is on the screen, drawn piece by
+# piece as things changed, must be what one gets by drawing all of it.
+proc test_monkey(steps, start) {
+    alloc seed := start
+    alloc win := gallery()
+    alloc keys := ["tab", "tab", "tab", "space", "enter", "escape", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "backspace", "delete", "a", "Z", "7", "f10"]
+    alloc x := 0
+    alloc y := 0
+    alloc wrong := ""
+    alloc checked := 0
+    for i in 0..steps {
+        seed := (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        alloc r := seed >> 8
+        alloc what := r % 20
+        r := r // 20
+        alloc ev := none
+        if what < 7 {
+            x := r % win.w
+            y := (r // 1000) % win.h
+            ev := ["move", x, y]
+        } elif what < 10 {
+            ev := ["down", x, y, r % 7 == 0 ? 3 : 1, r % 5 == 0 ? r % 3 : 0]
+        } elif what < 13 {
+            ev := ["up", x, y, win.held_button == 0 ? 1 : win.held_button]
+        } elif what < 14 {
+            ev := ["wheel", x, y, r % 2 == 0 ? 1 : -1]
+        } elif what == 14 and r % 30 == 0 {
+            ev := ["resize", 300 + r % 700, 200 + r % 500]
+        } else {
+            alloc held := r % 4 == 0 ? (r // 4) % 4 : 0
+            alloc k := keys[(r // 16) % length(keys)]
+            if r % 40 == 0 {
+                held := 4
+                k := f"{1 + (r // 40) % 5}"
+            }
+            ev := ["key", k, held]
+        }
+        now[0] := now[0] + 40 + r % 300              # long enough for what moves by itself
+        win.handle(ev)
+        win.tick()
+        if i % 10 == 9 and wrong == "" {
+            alloc seen := win.pic.px
+            win.pic.px := list_repeat(0, win.w * win.h)
+            win.damage_all()
+            win.draw_all()
+            checked += 1
+            if win.pic.px != seen {
+                # what differs, and both pictures to look at
+                alloc n := 0
+                alloc box := [win.w, win.h, 0, 0]
+                for k2, p in seen {
+                    if p != win.pic.px[k2] {
+                        n += 1
+                        alloc px := k2 % win.w
+                        alloc py := k2 // win.w
+                        box := [core.least_of(box[0], px), core.least_of(box[1], py), core.most_of(box[2], px), core.most_of(box[3], py)]
+                    }
+                }
+                wrong := f"step {i} {ev}, seed {start}: {n} pixels inside {box}\n{win.outline()}"
+                if length(args) > 1 {
+                    canvas.target(win.pic)
+                    canvas.save_png(args[1] + "/monkey-right.png")
+                    canvas.target({px: seen, w: win.w, h: win.h, clip: [0, 0, win.w, win.h]})
+                    canvas.save_png(args[1] + "/monkey-seen.png")
+                }
+            }
+        }
+        if length(win.layers) == 0 { break }
+    }
+    same(f"{steps} random events: what was drawn in pieces is right ({checked} times)", wrong, "")
+    list_truncate(logged, 0)
+}
+
+ui.apply(1, "light")
+if length(args) > 3 and args[2] == "--random" {
+    test_monkey(int(args[4]), int(args[3]))
+    t.finish()
+    exit(0)
+}
+for line in pictures(length(args) > 1 ? args[1] : "", length(args) > 3 ? args[3] : "") { emit f"picture {line}" }
+if length(args) < 3 or args[2] != "--pictures" {
+    test_contrast()
+    test_icons()
+    test_layout()
+    test_wrap()
+    test_buttons()
+    test_tabs()
+    test_split()
+    test_edit()
+    test_field()
+    test_area()
+    test_number()
+    test_list()
+    test_table()
+    test_scroll()
+    test_menus()
+    test_apart()
+    test_telling()
+    test_choice()
+    test_dialogs()
+    test_small_dialogs()
+    test_window()
+    test_gallery()
+    test_monkey(3000, 20251225)
+    t.finish()
+}

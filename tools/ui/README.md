@@ -1,0 +1,217 @@
+# The toolkit
+
+Buttons, text fields, lists, tables, menus and dialogs for programs that
+open a window. It is written in OMG, draws with
+[`tools/draw`](../draw/README.md), and needs nothing else: no C, no
+system library. A window looks the same on every system, in a light and
+a dark theme and at any scale, and all of it can be used from the
+keyboard.
+
+To see everything it has:
+
+```sh
+bin/omg --build tools/ui/gallery/gallery.omg gallery && ./gallery
+OMG_SCALE=2 OMG_THEME=dark ./gallery
+```
+
+## A first window
+
+```omg
+;;;omg
+import "tools/ui/ui.omg" as ui
+
+ui.use_wishes()
+alloc win := ui.Window("Greeter", 320, 120)
+alloc name := ui.Field("Name", "", none)
+proc greet() {
+    ui.message(win, "Hello", f"Hello, {name.text()}!", "info")
+}
+win.show(ui.set(ui.Column([
+    ui.labelled(name),
+    ui.set(ui.Button("Greet", greet), {primary: true})
+]), {pad: 16, gap: 12}))
+win.run()
+```
+
+`ui.omg` is the one file to import. A window holds one widget, which
+holds others. `ui.set(widget, {...})` changes any of the fields below
+and returns the widget, so that it can be made and set in one go.
+`win.run()` returns when the window is closed or `win.quit()` is called.
+`ui.run([one, two])` runs several windows until the last one is closed;
+one that is appended to that list later joins them.
+
+What the user does calls the proc that the widget was given, its `fn`,
+which may be none. What the program changes itself with `set_at()`,
+`set_on()` or `set_text()` does not call it. `choose()` does: it is the
+same as when the user chooses.
+
+## What there is
+
+| To hold others | |
+| --- | --- |
+| `Column(kids)`, `Row(kids)` | below or next to one another |
+| `Flow(kids)` | next to one another, and on below where the room ends, as words do |
+| `Grid([[a, b], [c, d]])` | rows and columns that line up; `columns: [0, 1]` says which take the room that is left |
+| `Box(kid)` | room around one widget, with a background if `fill` names a colour |
+| `Space()` | nothing: it takes what room is left and pushes the rest to the far side |
+| `Scroll(kid)` | a part of a window that scrolls |
+| `Tabs([["General", widget], ...])` | pages, one at a time; `turn_to(at)`, `on_change` |
+| `Split(a, b)` | two widgets with a border that can be moved |
+| `Section(title, kid)` | a title over what belongs to it |
+| `form([widgets])`, `labelled(widget)` | widgets with their names beside them, or above |
+
+| To read | |
+| --- | --- |
+| `Label(text)`, `paragraph(text)` | one line, or as many as it takes; `kind` is `"body"`, `"strong"`, `"small"`, `"title"`, `"heading"` or `"code"`; `set_text(s)` |
+| `Line()` | between things |
+| `Picture(image, name)` | what `tools/draw/image.omg` reads |
+| `Progress(name, at)` | `at` is 0 to 1, or -1 when nobody knows; `set_at(n)` |
+
+| To use | `fn` is given |
+| --- | --- |
+| `Button(text, fn)` | nothing. `primary` (Enter pushes it), `danger`, `flat`, `icon`, `icon_size`, `upright` (the icon stands above the text) |
+| `Check(text, on, fn)`, `Switch(text, on, fn)` | whether it is on |
+| `Radio(name, options, at, fn)`, `Choice(name, options, at, fn)` | the number of the one chosen, from 0 |
+| `Slider(name, low, high, at, fn)` | the value. `step`, `shows` (value to text) |
+| `Field(name, text, fn)` | the field; `text()`, `set_text(s)`. `hint`, `icon`, `limit`, `secret`, `readonly`, `bad` (what is wrong with the text), `on_enter` |
+| `Number(name, low, high, at, fn)` | the number. `step` |
+| `Area(name, text, fn)` | the area, for many lines. `wrap`, `numbers`, `tabs`, `kind`, `inks` (colours for parts of a line) |
+| `List(name, items, fn)` | the list; `at` is the row chosen, `many` allows several (`picks()`), `on_open` is for two clicks or Enter |
+| `Table(name, columns, rows, fn)` | the same, with heads that sort; see `column()` |
+| `MenuBar([["File", items], ...])` | nothing |
+
+Items of a menu are `item(text, key, fn)`, `tick(text, on, fn)`,
+`more(text, items)` and `line()`. The keys written in a bar, such as
+`"Ctrl+S"`, work whether its menu is open or not. Where a menu depends
+on what is going on, give a proc that returns the items. Every widget
+can have a `menu` for the right mouse button: items as well, or a proc.
+
+Dialogs return at once, and what comes after the answer goes into the
+proc: `message(win, title, text, kind)`,
+`confirm(win, title, text, yes, danger, fn)`,
+`prompt(win, title, name, start, yes, fn)`, and
+`dialog(win, title, widget, buttons, on_cancel)` for anything else.
+
+An `icon` is the name of one of those in [`icons.omg`](icons.omg), which
+take the colour of the text, or a picture: `ui.icon_of(image)`, with
+what `tools/draw/image.omg` reads from a PNG, JPEG or GIF file.
+
+Every widget has `grow` (its share of the room that is left), `width`,
+`height`, `align`, `tip` (a hint that pops up), `show(yes)` and
+`enable(yes)`. Sizes are for a scale of 1; `ui.px(n)` makes them pixels.
+The comment at the top of each file says more, and so does the one above
+each class.
+
+## The window
+
+- `win.after(ms, fn)` and `win.every(ms, fn)` call a proc later;
+  `win.cancel(id)` takes it back. A program does its work there or
+  between its own calls of `win.turn()`, which is what `run()` repeats.
+- `win.shortcut("Ctrl+F", fn)` for keys that are in no menu.
+- `win.restyle(scale, theme)` changes the scale and the theme of the
+  whole program at once. `ui.use_wishes()` takes them from `OMG_SCALE` and
+  `OMG_THEME` before the window is made.
+- `win.copy(text)` and `win.paste()` are the clipboard.
+- `win.set_focus(widget)` gives the keyboard to a widget.
+
+## The keyboard
+
+| Keys | |
+| --- | --- |
+| Tab, Shift+Tab | to the next widget, or the one before |
+| Space, Enter | push the button; Enter elsewhere pushes the `primary` one |
+| arrows, Home, End, Page Up, Page Down | choose in a list, a table, tabs, a slider, a menu |
+| letters | in a list or a menu, to the next row that starts with them |
+| F10, or Alt with the first letter of a menu | to the menu bar |
+| Shift+F10 | the menu of the right mouse button |
+| Ctrl+Page Up, Ctrl+Page Down | turn the pages of `Tabs` |
+| Escape | closes the menu or the dialog |
+| Ctrl+C, X, V, A, Z, Y | in text, as everywhere |
+
+## A widget of your own
+
+Extend `ui.Widget`. This one shows a level from 0 to 1:
+
+```omg
+class Level extends ui.Widget {
+    alloc role := "meter"
+    proc init(name, at) {
+        super.init()
+        self.name := name
+        self.at := at
+    }
+    proc wide() { return [ui.px(40), ui.px(120)] }     # the least, and what it likes best
+    proc tall(w) { return [ui.px(8), ui.px(8)] }
+    proc value() { return f"{floor(self.at * 100)}%" }
+    proc paint() {
+        canvas.fill(self.x, self.y, self.w, self.h, ui.color.line)
+        canvas.fill(self.x, self.y, floor(self.w * self.at), self.h, ui.color.accent)
+    }
+    proc set_at(at) {
+        self.at := at
+        self.damage()                                  # draw it again; changed() if its size differs too
+    }
+}
+```
+
+`paint()` draws only inside the widget's own rectangle, and everything
+that it depends on has to end in `damage()`: a window draws again only
+what was damaged. [`core.omg`](core.omg) lists the other procs, for the
+mouse and the keys. Compare widgets by `id`, never with `==`, which
+would compare all that is in them. A class can hold the names `x`, `y`,
+`w` and `h` only for its place, which `put()` sets.
+
+`role`, `name`, `value()` and `states()` are what a screen reader would
+say, with the roles of [ARIA](https://www.w3.org/TR/wai-aria/).
+`win.outline()` gives them as text for the whole window. Nothing passes
+them on to a screen reader yet; the tests read them.
+
+## Testing a program
+
+No screen is needed. Give the window the events that `window_poll()`
+would return, and look at what it says. With the first program above:
+
+```omg
+proc key(what) {
+    win.handle(["key", what, 0])               # 1 for Shift, 2 for Ctrl, 4 for Alt
+}
+win.handle(["down", 40, 50, 1])                # the left button at 40, 50
+win.handle(["up", 40, 50, 1])
+for k in ["A", "d", "a", "enter"] { key(k) }
+win.tick()
+emit win.outline()
+canvas.target(win.pic)
+canvas.save_png("window.png")
+```
+
+Set `win.clock` to a proc that returns milliseconds, so that a test
+decides what time it is, and `OMG_FONTS=tools/draw/fonts`, so that the
+pixels are the same everywhere.
+
+## Files
+
+| File | What is in it |
+| ---- | ------------- |
+| [`ui.omg`](ui.omg) | the names above |
+| [`theme.omg`](theme.omg) | colours, sizes, fonts |
+| [`core.omg`](core.omg) | what every widget has, and layout |
+| [`window.omg`](window.omg) | drawing, events, focus, timers, layers |
+| [`controls.omg`](controls.omg), [`icons.omg`](icons.omg) | labels, buttons, sliders, tabs; icons drawn from lines |
+| [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
+| [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
+| [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
+| [`gallery/`](gallery/gallery.omg) | everything in one window |
+
+## Limits
+
+- Menus and dialogs are drawn inside their window and cannot be larger
+  than it is.
+- There is no dialog for choosing a file yet, and no tree.
+- Text runs from left to right only, and there is no input method for
+  Chinese, Japanese or Korean.
+- The user cannot be asked "Save first?" when they close the window: it
+  is gone when the program hears of it (`win.on_close`).
+- Clicks with Shift or Ctrl, which choose several rows, rely on the keys
+  that the window has seen go down.
+
+Tests: `tests/run.sh ui` ([`tests/ui/`](../../tests/ui/README.md)).
