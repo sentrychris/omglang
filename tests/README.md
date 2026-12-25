@@ -145,6 +145,7 @@ take its place:
 | `tests/parity.sh`      | The compiler compiled vs interpreted (same bytecode for its own source); every example built vs interpreted, through C, and as JS |
 | `tests/rebuild.sh`     | The toolchain rebuilds itself, writes the same C for itself afterwards, and gives the same file, byte for byte, the second time. It replaces `bin/omg`, so it runs last and alone |
 | `tests/types.sh`       | Types that are written, and `omg --check`: a program with 52 mistakes that must be reported in the words beside them, the programs of this repository about which it must say nothing, and its tables of what operators and builtins take against what they do take |
+| `tests/kinds.sh`       | What the back ends take for certain about the kinds of values (`src/backends/kinds.omg`), checked behind every instruction while the conformance programs run on the VM |
 | `tests/sanitize.sh`    | Not part of a plain `run.sh`; `tests/run.sh sanitize` runs it, and so does CI on Linux. The corpus, the examples and random programs through C with AddressSanitizer and UndefinedBehaviorSanitizer |
 | `tests/standalone.sh`  | Not part of `run.sh`. The toolchain with nothing else installed: self-rebuild, byte-identical second rebuild, the corpus interpreted and built, executables for the other system. CI runs it in a bare container and on a Windows machine with compilers taken off `PATH` |
 | `tests/smoke.sh`       | Not part of `run.sh` or CI. The frozen Rust runtime's own self-check, for use after building it by hand (see `rust/README.md`) |
