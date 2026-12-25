@@ -1,7 +1,7 @@
 # tools/os/kernel/syssock.omg
 #
 # The system calls for the network: sockets, as Linux has them, for TCP and UDP
-# over IPv4. A socket is an entry in the program's table of open files, whose
+# over IPv4 and IPv6. A socket is an entry in the program's table of open files, whose
 # FD_FILE is a socket of ip.omg or tcp.omg.
 #
 # Those are asked without waiting, always. The waiting is done here, where it
@@ -13,6 +13,15 @@ alloc SOCK_STREAM       := 1
 alloc SOCK_DGRAM        := 2
 alloc SOCK_SHUT_READ    := 16              # added to the type: reads find the end
 alloc SOCK_CALLS        := 32              # and here: a connect came back before there was an answer
+
+alloc AF_LOCAL          := 1
+alloc AF_INET           := 2
+alloc AF_INET6          := 10
+
+# At the end of the program's buffer: an address, and the port in the 8 bytes
+# behind it.
+alloc SOCK_ADDR         := 4064
+alloc SOCK_PORT         := 4080
 
 alloc MSG_DONTWAIT      := 64
 alloc MSG_NOSIGNAL      := 16384           # an error instead of SIGPIPE
@@ -26,6 +35,7 @@ alloc EOPNOTSUPP        := 95
 alloc EAFNOSUPPORT      := 97
 alloc EADDRNOTAVAIL     := 99
 alloc ENOTCONN          := 107
+alloc ENETUNREACH       := 101
 
 # === Helpers ================================================================
 
@@ -49,6 +59,11 @@ proc sock_is_stream(d) {
     return (__peek64(d + FD_POS) & 15) == SOCK_STREAM
 }
 
+# Whether the program made it for IPv6. It can do both, unless told not to.
+proc sock_is_six(d) {
+    return (__peek64(__peek64(d + FD_FILE) + SK_SPEAKS) & SPEAKS_6) != 0
+}
+
 proc sock_waits(d, msg_flags) {
     return (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0 and (msg_flags & MSG_DONTWAIT) == 0
 }
@@ -64,24 +79,60 @@ proc sock_sleep(p, seen, ticks) {
     return 0
 }
 
-# Read a struct sockaddr_in into the program's buffer: port at 2, address at 4.
-# Returns 0 or an error.
-proc sock_addr_get(p, uaddr, len) {
+# Read a struct sockaddr_in or sockaddr_in6 to SOCK_ADDR and SOCK_PORT. With `any`
+# an IPv6 socket takes the first kind too. Returns 0 or an error.
+proc sock_addr_get(p, d, uaddr, len, any) {
     alloc buf := __peek64(p + P_BUF)
-    if len < 16 or len > 128 {
+    alloc addr := buf + SOCK_ADDR
+    if len < 2 or len > 128 {
         return 0 - EINVAL
     }
-    if copy_from_user(__peek64(p + P_AS), buf, uaddr, 16) == 0 {
+    __memset(buf, 0, 32)
+    if copy_from_user(__peek64(p + P_AS), buf, uaddr, min2(len, 28)) == 0 {
         return 0 - EFAULT
     }
-    if __peek16(buf) != 2 {
+    alloc family := __peek16(buf)
+    __poke64(buf + SOCK_PORT, get_be16(buf + 2))
+    if sock_is_six(d) and (family != AF_INET or any == 0) {
+        if len < 24 {
+            return 0 - EINVAL
+        }
+        if family != AF_INET6 {
+            return 0 - EAFNOSUPPORT
+        }
+        addr_copy(addr, buf + 8)
+        if ip6_is_link_local(addr) and __peek32(buf + 24) != NET_IFACE {
+            return 0 - EINVAL               # every network has these addresses
+        }
+        return 0
+    }
+    if len < 16 {
+        return 0 - EINVAL
+    }
+    if family != AF_INET {
         return 0 - EAFNOSUPPORT
+    }
+    if get_be32(buf + 4) == 0 {
+        addr_copy(addr, addr_any)
+    } else {
+        addr_set_v4(addr, get_be32(buf + 4))
+    }
+    return 0
+}
+
+# Whoever calls nobody's address means this machine itself.
+proc sock_addr_self(d, addr) {
+    if addr_is_none(addr) {
+        if sock_is_six(d) and addr_is_v4(addr) == 0 {
+            return addr_copy(addr, ip6_self)
+        }
+        return addr_copy(addr, addr_self)
     }
     return 0
 }
 
 # Give the program an address, if it wants one, cut to the room it has.
-proc sock_addr_put(p, uaddr, ulen, ip, port) {
+proc sock_addr_put(p, d, uaddr, ulen, addr, port) {
     if uaddr == 0 {
         return 0
     }
@@ -95,11 +146,19 @@ proc sock_addr_put(p, uaddr, ulen, ip, port) {
         return 0 - EINVAL
     }
     __memset(buf, 0, 32)
-    __poke16(buf, 2)
     put_be16(buf + 2, port)
-    put_be32(buf + 4, ip)
-    __poke32(buf + 16, 16)
-    if copy_to_user(space, uaddr, buf, min2(room, 16)) == 0 or copy_to_user(space, ulen, buf + 16, 4) == 0 {
+    alloc size := 16
+    if sock_is_six(d) {
+        size := 28
+        __poke16(buf, AF_INET6)
+        addr_copy(buf + 8, addr)
+        if ip6_is_link_local(addr) { __poke32(buf + 24, NET_IFACE) }
+    } else {
+        __poke16(buf, AF_INET)
+        put_be32(buf + 4, addr_v4(addr))
+    }
+    __poke32(buf + 32, size)
+    if copy_to_user(space, uaddr, buf, min2(room, size)) == 0 or copy_to_user(space, ulen, buf + 32, 4) == 0 {
         return 0 - EFAULT
     }
     return 0
@@ -114,7 +173,7 @@ proc sock_flags(type) {
 
 proc sys_socket(p, domain, type, proto) {
     alloc kind := type & 15
-    if domain == 1 {
+    if domain == AF_LOCAL {
         if kind != SOCK_STREAM {
             return 0 - ESOCKTNOSUPPORT
         }
@@ -128,7 +187,10 @@ proc sys_socket(p, domain, type, proto) {
         }
         return fd
     }
-    if domain != 2 {
+    alloc speaks := SPEAKS_4
+    if domain == AF_INET6 {
+        speaks := SPEAKS_BOTH
+    } elif domain != AF_INET {
         return 0 - EAFNOSUPPORT
     }
     if kind != SOCK_STREAM and kind != SOCK_DGRAM {
@@ -144,9 +206,9 @@ proc sys_socket(p, domain, type, proto) {
     }
     alloc sk := 0
     if kind == SOCK_STREAM {
-        sk := stream_open()
+        sk := stream_open(speaks)
     } else {
-        sk := udp_open(0)
+        sk := udp_new(speaks)
     }
     if sk < 0 {
         fd_drop(p, fd)
@@ -180,23 +242,29 @@ proc sys_bind(p, fd, uaddr, len) {
     if sock_is_local(d) {
         return local_bind(p, __peek64(d + FD_FILE), uaddr, len)
     }
-    alloc r := sock_addr_get(p, uaddr, len)
+    alloc r := sock_addr_get(p, d, uaddr, len, 0)
     if r < 0 {
         return r
     }
-    alloc buf := __peek64(p + P_BUF)
-    alloc ip := get_be32(buf + 4)
-    if ip != 0 and net_is_ours(ip) == 0 {
+    alloc sk := __peek64(d + FD_FILE)
+    alloc addr := __peek64(p + P_BUF) + SOCK_ADDR
+    if sk_hears(__peek64(sk + SK_SPEAKS), addr) == 0 {
+        return 0 - EINVAL                   # an IPv4 address, but only for IPv6
+    }
+    if addr_is_none(addr) == 0 and addr_is_ours(addr) == 0 {
+        if sock_is_stream(d) and __peek8(addr) == 0xFF {
+            return 0 - EINVAL
+        }
         return 0 - EADDRNOTAVAIL
     }
-    alloc port := get_be16(buf + 2)
+    alloc port := __peek64(addr + 16)
     if port != 0 and port < 1024 and user_is_root(p) == 0 {
         return 0 - EACCES                   # whoever calls these expects the system
     }
     if sock_is_stream(d) {
-        return stream_bind(__peek64(d + FD_FILE), ip, get_be16(buf + 2))
+        return stream_bind(sk, addr, port)
     }
-    return udp_bind(__peek64(d + FD_FILE), ip, get_be16(buf + 2))
+    return udp_bind(sk, addr, port)
 }
 
 proc sys_listen(p, fd, backlog) {
@@ -212,7 +280,7 @@ proc sys_listen(p, fd, backlog) {
     }
     alloc sk := __peek64(d + FD_FILE)
     if tk(sk, SK_LPORT) == 0 {
-        stream_bind(sk, 0, 0)
+        stream_bind(sk, addr_any, 0)
     }
     return stream_listen(sk, backlog)
 }
@@ -229,11 +297,7 @@ proc sys_getsockname(p, fd, uaddr, ulen) {
     if sock_is_local(d) {
         return local_addr_put(p, uaddr, ulen, sk + LS_NAME, __peek64(sk + LS_NAME_LEN))
     }
-    alloc ip := __peek64(sk + UK_LIP)
-    if sock_is_stream(d) {
-        ip := tk(sk, TK_LIP)
-    }
-    return sock_addr_put(p, uaddr, ulen, ip, tk(sk, SK_LPORT))
+    return sock_addr_put(p, d, uaddr, ulen, sk + SK_LADDR, tk(sk, SK_LPORT))
 }
 
 proc sys_getpeername(p, fd, uaddr, ulen) {
@@ -257,12 +321,10 @@ proc sys_getpeername(p, fd, uaddr, ulen) {
         if tk(sk, TK_STATE) < TS_ESTABLISHED {
             return 0 - ENOTCONN
         }
-        return sock_addr_put(p, uaddr, ulen, tk(sk, TK_RIP), tk(sk, TK_RPORT))
-    }
-    if __peek64(sk + UK_RIP) == 0 {
+    } elif addr_is_none(sk + SK_RADDR) {
         return 0 - ENOTCONN
     }
-    return sock_addr_put(p, uaddr, ulen, __peek64(sk + UK_RIP), __peek64(sk + UK_RPORT))
+    return sock_addr_put(p, d, uaddr, ulen, sk + SK_RADDR, tk(sk, SK_RPORT))
 }
 
 # === Calling and Being Called ===============================================
@@ -275,16 +337,22 @@ proc sys_connect(p, fd, uaddr, len) {
     if sock_is_local(d) {
         return local_connect(p, __peek64(d + FD_FILE), sock_waits(d, 0), uaddr, len)
     }
-    alloc r := sock_addr_get(p, uaddr, len)
+    alloc r := sock_addr_get(p, d, uaddr, len, sock_is_stream(d) == 0)
     if r < 0 {
         return r
     }
-    alloc buf := __peek64(p + P_BUF)
-    alloc ip := get_be32(buf + 4)
-    alloc port := get_be16(buf + 2)
+    alloc addr := __peek64(p + P_BUF) + SOCK_ADDR
+    alloc port := __peek64(addr + 16)
     alloc sk := __peek64(d + FD_FILE)
+    sock_addr_self(d, addr)
+    if sk_hears(__peek64(sk + SK_SPEAKS), addr) == 0 {
+        if __peek16(__peek64(p + P_BUF)) == AF_INET {
+            return 0 - EAFNOSUPPORT
+        }
+        return 0 - ENETUNREACH
+    }
     if sock_is_stream(d) == 0 {
-        return udp_connect(sk, ip, port)
+        return udp_connect(sk, addr, port)
     }
     # As on Linux, the connect after one that came back too early gets the answer.
     alloc again := __peek64(d + FD_POS) & SOCK_CALLS
@@ -292,7 +360,7 @@ proc sys_connect(p, fd, uaddr, len) {
     if again != 0 and tk(sk, TK_STATE) == TS_CLOSED {
         return tcp_call_failed(sk)
     }
-    r := stream_connect(sk, ip, port, 0)
+    r := stream_connect(sk, addr, port, 0)
     if r == NET_EISCONN and again != 0 {
         return 0
     }
@@ -360,7 +428,7 @@ proc sys_accept(p, fd, uaddr, ulen, flags) {
         return sk
     }
     sock_into(fd_ptr(p, new), sk, SOCK_STREAM)
-    alloc r := sock_addr_put(p, uaddr, ulen, tk(sk, TK_RIP), tk(sk, TK_RPORT))
+    alloc r := sock_addr_put(p, d, uaddr, ulen, sk + SK_RADDR, tk(sk, SK_RPORT))
     if r < 0 {
         fd_drop(p, new)
         return r
@@ -455,17 +523,21 @@ proc sock_send(p, d, ubuf, n, msg_flags, uaddr, addr_len) {
     }
     alloc sk := __peek64(d + FD_FILE)
     alloc buf := __peek64(p + P_BUF)
-    alloc ip := __peek64(sk + UK_RIP)
-    alloc port := __peek64(sk + UK_RPORT)
+    alloc addr := sk + SK_RADDR
+    alloc port := __peek64(sk + SK_RPORT)
     if uaddr != 0 {
-        alloc r := sock_addr_get(p, uaddr, addr_len)
+        alloc r := sock_addr_get(p, d, uaddr, addr_len, 1)
         if r < 0 {
             return r
         }
-        ip := get_be32(buf + 4)
-        port := get_be16(buf + 2)
+        addr := buf + SOCK_ADDR
+        port := __peek64(addr + 16)
+        sock_addr_self(d, addr)
+        if sk_hears(__peek64(sk + SK_SPEAKS), addr) == 0 {
+            return 0 - ENETUNREACH
+        }
     }
-    if ip == 0 {
+    if addr_is_none(addr) {
         return 0 - EDESTADDRREQ
     }
     if n > UDP_MAX {
@@ -474,7 +546,7 @@ proc sock_send(p, d, ubuf, n, msg_flags, uaddr, addr_len) {
     if copy_from_user(__peek64(p + P_AS), buf, ubuf, n) == 0 {
         return 0 - EFAULT
     }
-    return udp_send(sk, ip, port, buf, n)
+    return udp_send(sk, addr, port, buf, n)
 }
 
 proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
@@ -493,7 +565,7 @@ proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
         return got
     }
     alloc buf := __peek64(p + P_BUF)
-    alloc from := buf + PAGE_SIZE - 16
+    alloc from := buf + SOCK_ADDR
     alloc stream := sock_is_stream(d)
     if stream and (__peek64(d + FD_POS) & SOCK_SHUT_READ) != 0 {
         return 0
@@ -505,7 +577,7 @@ proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
         if stream {
             r := stream_recv(sk, buf, min2(n - done, PAGE_SIZE), 0)
         } else {
-            r := udp_recv(sk, buf, PAGE_SIZE - 16, from, 0)
+            r := udp_recv(sk, buf, SOCK_ADDR, from, 0)
         }
         if r == NET_EAGAIN {
             if sock_waits(d, msg_flags) == 0 {
@@ -526,7 +598,7 @@ proc sock_recv(p, d, ubuf, n, msg_flags, uaddr, ulen) {
         }
         done += part
         if stream == 0 {
-            r := sock_addr_put(p, uaddr, ulen, __peek64(from), __peek64(from + 8))
+            r := sock_addr_put(p, d, uaddr, ulen, from, __peek64(from + 16))
             if r < 0 {
                 return r
             }
@@ -558,6 +630,9 @@ proc sys_recvfrom(p, fd, ubuf, n, msg_flags, uaddr, ulen) {
 
 # === Options ================================================================
 
+alloc IPPROTO_IPV6      := 41
+alloc IPV6_V6ONLY       := 26
+
 proc sys_setsockopt(p, fd, level, name, uval, len) {
     alloc d := sock_get(p, fd)
     if d < 0 {
@@ -576,6 +651,20 @@ proc sys_setsockopt(p, fd, level, name, uval, len) {
     }
     if level == IP_TCP and name == 1 and sock_is_stream(d) {
         return stream_nodelay(__peek64(d + FD_FILE), __peek32(buf) != 0)
+    }
+    if level == IPPROTO_IPV6 and name == IPV6_V6ONLY and sock_is_local(d) == 0 {
+        alloc sk := __peek64(d + FD_FILE)
+        if sock_is_six(d) == 0 {
+            return 0 - ENOPROTOOPT
+        }
+        if tk(sk, SK_LPORT) != 0 {
+            return 0 - EINVAL
+        }
+        tk_set(sk, SK_SPEAKS, SPEAKS_BOTH)
+        if __peek32(buf) != 0 {
+            tk_set(sk, SK_SPEAKS, SPEAKS_6)
+        }
+        return 0
     }
     return 0 - ENOPROTOOPT
 }
@@ -606,6 +695,10 @@ proc sys_getsockopt(p, fd, level, name, uval, ulen) {
         } else {
             v := 0 - udp_take_error(__peek64(d + FD_FILE))
         }
+    } elif level == IPPROTO_IPV6 and sock_is_six(d) == 0 {
+        return 0 - EOPNOTSUPP
+    } elif level == IPPROTO_IPV6 and name == IPV6_V6ONLY {
+        v := __peek64(__peek64(d + FD_FILE) + SK_SPEAKS) == SPEAKS_6
     } else {
         return 0 - ENOPROTOOPT
     }

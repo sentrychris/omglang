@@ -15,9 +15,11 @@ alloc ALL_MAC := to_bytes([255, 255, 255, 255, 255, 255])
 
 alloc T_IP := 0x0800
 alloc T_ARP := 0x0806
+alloc T_IP6 := 0x86DD
 alloc P_ICMP := 1
 alloc P_TCP := 6
 alloc P_UDP := 17
+alloc P_ICMP6 := 58
 
 # === Bytes ==================================================================
 
@@ -59,6 +61,8 @@ proc put16(b, at, v) {
     return b
 }
 
+alloc ANY6 := bytes_repeat(0, 16)
+
 # === Building Frames ========================================================
 
 proc eth(dst, src, type, payload) {
@@ -69,7 +73,11 @@ proc arp(op, smac, sip, tmac, tip) {
     return be16(1) + be16(T_IP) + to_bytes([6, 4]) + be16(op) + smac + be32(sip) + tmac + be32(tip)
 }
 
+# A packet. IPv6 addresses are 16 bytes, see a6, and IPv4 addresses are numbers.
 proc ip(src, dst, proto, data) {
+    if type_of(src) == 5 {
+        return ip6(src, dst, proto, 64, data)
+    }
     alloc h := to_bytes([0x45, 0]) + be16(20 + length(data)) + be16(0x1234) + be16(0) + to_bytes([64, proto, 0, 0]) + be32(src) + be32(dst)
     return put16(h, 10, sum16(h)) + data
 }
@@ -81,12 +89,64 @@ proc ip_options(src, dst, proto, options, data) {
     return put16(h, 10, sum16(h)) + data
 }
 
+proc ip6(src, dst, next, hops, data) {
+    return be32(0x60000000) + be16(length(data)) + to_bytes([next, hops]) + src + dst + data
+}
+
+# An IPv6 address from its text.
+proc a6(text) {
+    alloc sides := [to_bytes([]), to_bytes([])]
+    alloc side := 0
+    alloc v := 0
+    alloc digits := 0
+    for c in string_bytes(text + ":") {
+        if c == 58 {
+            if digits > 0 {
+                sides[side] := sides[side] + be16(v)
+            } elif side == 0 {
+                side := 1                       # two colons in a row
+            }
+            v := 0
+            digits := 0
+        } else {
+            if c >= 97 { c -= 39 }
+            v := v * 16 + c - 48
+            digits += 1
+        }
+    }
+    return sides[0] + bytes_repeat(0, 16 - length(sides[0]) - length(sides[1])) + sides[1]
+}
+
+# The address that a machine makes itself out of the number of its card.
+proc own6(mac) {
+    return a6("fe80::")[0:8] + to_bytes([mac[0] ^ 2, mac[1], mac[2], 0xFF, 0xFE, mac[3], mac[4], mac[5]])
+}
+
+# Where questions about an address go to, and the Ethernet address of a group.
+proc group6(a) { return a6("ff02::1:ff00:0")[0:13] + a[13:] }
+proc group_mac(a) { return to_bytes([0x33, 0x33]) + a[12:] }
+
+# A message of ICMPv6: `body` is all that follows the checksum.
+proc icmp6(src, dst, type, code, body) {
+    alloc m := to_bytes([type, code, 0, 0]) + body
+    return put16(m, 2, sum16(pseudo(src, dst, P_ICMP6, length(m)) + m))
+}
+
+# "I have this address", as a packet. Flags: 0x40 you asked, 0x20 it is new, 0x80 I
+# am a router.
+proc neighbour(src, dst, flags, target, mac) {
+    return ip6(src, dst, P_ICMP6, 255, icmp6(src, dst, 136, 0, to_bytes([flags, 0, 0, 0]) + target + to_bytes([2, 1]) + mac))
+}
+
 proc icmp(type, code, id, seq, data) {
     alloc m := to_bytes([type, code, 0, 0]) + be16(id) + be16(seq) + data
     return put16(m, 2, sum16(m))
 }
 
 proc pseudo(src, dst, proto, len) {
+    if type_of(src) == 5 {
+        return src + dst + be32(len) + be32(proto)
+    }
     return be32(src) + be32(dst) + be16(proto) + be16(len)
 }
 
@@ -211,6 +271,9 @@ proc parse(f) {
         r.tip := r32(f, 38)
         return r
     }
+    if r.type == T_IP6 {
+        return parse6(r, f[14:])
+    }
     if r.type != T_IP {
         return r
     }
@@ -226,6 +289,7 @@ proc parse(f) {
     r.ttl := h[8]
     r.sip := r32(h, 12)
     r.dip := r32(h, 16)
+    r.packet := h[0:total]
     alloc d := h[20:total]
     r.data := d
     if h[9] == P_ICMP {
@@ -236,14 +300,58 @@ proc parse(f) {
         r.seq := r16(d, 6)
         r.data := d[8:]
         if sum16(d) != 0 { r.bad := "icmp checksum" }
-    } elif h[9] == P_UDP {
+        return r
+    }
+    return parse_ports(r, h[9], d)
+}
+
+# The same for IPv6. `options` is the header with options, if there is one, and
+# `packet` all of it.
+proc parse6(r, h) {
+    r.sip := none
+    if length(h) < 40 {
+        r.bad := "ip header"
+        return r
+    }
+    alloc total := 40 + r16(h, 4)
+    if h[0] >> 4 != 6 or total > length(h) {
+        r.bad := "ip header"
+        return r
+    }
+    r.ttl := h[7]
+    r.sip := h[8:24]
+    r.dip := h[24:40]
+    r.options := none
+    r.packet := h[0:total]
+    alloc next := h[6]
+    alloc d := h[40:total]
+    if next == 0 {
+        next := d[0]
+        alloc n := 8 + d[1] * 8
+        r.options := d[0:n]
+        d := d[n:]
+    }
+    if next == P_ICMP6 {
+        r.kind := "icmp6"
+        r.op := d[0]
+        r.code := d[1]
+        r.data := d[4:]
+        if sum16(pseudo(r.sip, r.dip, P_ICMP6, length(d)) + d) != 0 { r.bad := "icmp checksum" }
+        return r
+    }
+    return parse_ports(r, next, d)
+}
+
+proc parse_ports(r, proto, d) {
+    r.data := d
+    if proto == P_UDP {
         r.kind := "udp"
         r.sport := r16(d, 0)
         r.dport := r16(d, 2)
         r.data := d[8:]
         if r16(d, 4) != length(d) { r.bad := "udp length" }
         if sum16(pseudo(r.sip, r.dip, P_UDP, length(d)) + d) != 0 { r.bad := "udp checksum" }
-    } elif h[9] == P_TCP {
+    } elif proto == P_TCP {
         r.kind := "tcp"
         r.sport := r16(d, 0)
         r.dport := r16(d, 2)
@@ -287,7 +395,7 @@ proc listen(wait_ms) {
 }
 
 proc make_wire(h) {
-    alloc me := {mac: PEER_MAC, os_mac: ALL_MAC, answers_for: [], log: [], frames: 0}
+    alloc me := {mac: PEER_MAC, os_mac: ALL_MAC, answers_for: [], log: [], frames: 0, six: false, routers: []}
     alloc st := {buf: to_bytes([]), closed: false}
     tcp_nonblocking(h, true)
 
@@ -323,7 +431,8 @@ proc make_wire(h) {
     }
 
     # The next frame, parsed, or none after `ms`. Questions for an address in
-    # me.answers_for are answered on the way and not returned.
+    # me.answers_for are answered on the way and not returned, and what is IPv6 is
+    # only when me.six says so.
     proc recv(ms) {
         alloc until := time_ms() + ms
         loop true {
@@ -331,6 +440,18 @@ proc make_wire(h) {
             if f != none {
                 me.frames += 1
                 alloc r := parse(f)
+                if r.type == T_IP6 {
+                    if not me.six {
+                        continue
+                    }
+                    if r.kind == "icmp6" and r.op == 135 and r.data[4:20] in me.answers_for and r.sip != ANY6 {
+                        alloc a := r.data[4:20]
+                        alloc flags := 0x60
+                        if a in me.routers { flags := 0xE0 }
+                        send(eth(r.src, me.mac, T_IP6, neighbour(a, r.sip, flags, a, me.mac)))
+                        continue
+                    }
+                }
                 if r.kind == "arp" {
                     if r.op == 1 and r.tip in me.answers_for {
                         send(eth(r.src, me.mac, T_ARP, arp(2, me.mac, r.tip, r.smac, r.sip)))
@@ -377,6 +498,9 @@ proc make_wire(h) {
     }
 
     proc send_ip(packet) {
+        if length(packet) > 0 and packet[0] >> 4 == 6 {
+            return send(eth(me.os_mac, me.mac, T_IP6, packet))
+        }
         return send(eth(me.os_mac, me.mac, T_IP, packet))
     }
 
