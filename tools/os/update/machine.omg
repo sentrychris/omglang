@@ -1,0 +1,211 @@
+;;;omg
+
+# tools/os/update/machine.omg
+#
+# This computer, for omg-update: which of its two systems is running, where the disk has
+# them, and which keys it trusts. What cannot be done is an error; update.omg and
+# talk.omg say so in their own ways.
+
+import "apply.omg" as apply
+import "keys.omg" as keys
+import "pack.omg" as pack
+import "release.omg" as release
+import "slots.omg" as slots
+import "../install/targets.omg" as targets
+import "../../lib/clock.omg" as clock
+import "std/json" as json
+
+alloc KEY_DIRS := ["/usr/lib/update-keys", "/etc/update-keys"]
+alloc SAID := "/run/omg-update.json"    # for programs that may not read the disk
+alloc TOLD := "/var/lib/omg-update/told"
+
+# The text of an error, without its kind.
+proc why(e) {
+    alloc at := str_find(e, ": ")
+    return at < 0 ? e : e[at + 2:]
+}
+
+proc text_of(file) {
+    alloc h := file_open(file, "r")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+# --- this computer ---------------------------------------------------------------------
+
+proc words_of(text) {
+    alloc out := []
+    alloc word := ""
+    for c in text + " " {
+        if c != " " and c != "\n" {
+            word += c
+        } elif word != "" {
+            append(out, word)
+            word := ""
+        }
+    }
+    return out
+}
+
+# What the boot loader said: {slot, trial}. Slot 0 is a system without a second one.
+proc started() {
+    alloc said := []
+    try { said := words_of(text_of("/proc/cmdline")) } except e { }
+    return {slot: "slot=1" in said ? 1 : "slot=2" in said ? 2 : 0, trial: "trial" in said}
+}
+
+# Where the files are, "/dev/crypt0" when they are encrypted.
+proc files_device() {
+    alloc words := words_of(text_of("/proc/mounts"))
+    for i, w in words {
+        if w == "/" and i > 0 { return words[i - 1] }
+    }
+    return ""
+}
+
+# The first partition of the disk that has the files. They are in the third.
+proc start_partition(device) {
+    alloc name := targets.under(device)
+    alloc last := length(name) - 1
+    if name[:5] == "/dev/" and name[last] == "3" { return name[:last] + "1" }
+    panic("this system is not on a disk that has a partition to start from")
+}
+
+# This computer for apply.omg.
+proc here(slot) {
+    if not targets.on_omg_os() or slot == 0 { panic("this is not an installed OMG OS: it has no room for a second system") }
+    if user_ids().uid != 0 { panic("only root can do this. Try: admin omg-update") }
+    alloc device := files_device()
+    alloc file := start_partition(device)
+    alloc back := file_open(file, "rb")
+    alloc out := file_open(file, "wb")
+    return {
+        start: {
+            read: proc(at, n) {
+                file_seek(back, at)
+                alloc b := file_read(back, n)
+                if length(b) != n { panic(f"{file} cannot be read") }
+                return b
+            },
+            write: proc(at, b) {
+                file_seek(out, at)
+                file_write(out, b)
+            },
+        },
+        running: slot,
+        encrypted: device[:10] == "/dev/crypt",
+        root: "",
+        to_disk: proc() {
+            write_text("/proc/sysrq-trigger", "s")
+            write_text("/proc/sys/vm/drop_caches", "3")
+        },
+    }
+}
+
+proc write_text(file, text) {
+    alloc h := file_open(file, "w")
+    try { file_write(h, text) } finally { file_close(h) }
+    return none
+}
+
+# Two at the same time would write into the same files. Whoever listens here is the
+# only one, until it ends.
+proc only_one() {
+    alloc at := "unix:/run/omg-update"
+    try {
+        tcp_close(tcp_connect(at, 0))
+    } except e {
+        try { file_remove("/run/omg-update") } except e2 { }
+        return tcp_listen(at, 0)
+    }
+    panic("another omg-update is at work")
+}
+
+# --- keys --------------------------------------------------------------------------------
+
+# The keys that updates may be signed with.
+proc trusted(more) {
+    alloc out := []
+    for dir in KEY_DIRS {
+        if not is_dir(dir) { continue }
+        for name in read_dir(dir) {
+            if name[length(name) - 4:] != ".pub" { continue }
+            try { append(out, keys.read_public(text_of(dir + "/" + name))) } except e { emit f"{dir}/{name}: {why(e)}" }
+        }
+    }
+    if more != "" {
+        try { append(out, keys.read_public(text_of(more))) } except e { panic(f"{more}: {why(e)}") }
+    }
+    return out
+}
+
+proc date(when) {
+    alloc f := clock.date_of(when // 86400)
+    return f"{f[0]}-{clock.two(f[1])}-{clock.two(f[2])}"
+}
+
+# The update in `file`, signed by somebody who may do that. `more` is one more key that
+# is trusted, or "". Whoever goes on running calls its close(): nobody can take out the
+# stick that it is on before that.
+proc open_update(file, more) {
+    alloc h := none
+    alloc u := none
+    try {
+        h := file_open(file, "rb")
+        u := pack.open(h)
+    } except e {
+        if h != none { file_close(h) }
+        panic(f"{file}: {why(e)}")
+    }
+    u.close := proc() { return file_close(h) }
+    try {
+        alloc who := [k for k in trusted(more) if k.name == u.key]
+        if length(who) == 0 { panic(f"{file} is signed with the key '{u.key}', which this system does not know") }
+        if length([1 for k in who if u.signed_by(k)]) == 0 { panic(f"{file} is not what was signed with the key '{u.key}'") }
+    } except e2 {
+        u.close()
+        panic(why(e2))
+    }
+    return u
+}
+
+# When the running system was made, in seconds, or 0.
+proc made() {
+    try { return release.of(text_of(release.FILE)).when } except e { return 0 }
+}
+
+# What tell() has written, or none. `front` is in front of the path, for tests.
+proc told(front) {
+    try { return json.parse(text_of(front + SAID)) } except e { return none }
+}
+
+# What there is to say about the running system and about the other one, "" for nothing.
+# `d` is as in the file of tell().
+proc states(d) {
+    alloc other := apply.other(d.running)
+    alloc mine := d.works == d.running ? "" : d.trying == d.running ? "on trial" : "this once"
+    if d.failed == other { return [mine, "was tried and did not prove itself"] }
+    if d.works == other { return [mine, "starts by itself"] }
+    return [mine, d.trying == other ? "is tried at the next start" : ""]
+}
+
+# What everybody may know about the systems on this disk, for the desktop. `news` is
+# "works" or "failed" from the start at which that turned out until the next one.
+proc tell(slot, proved) {
+    alloc rec := apply.record(here(slot))
+    alloc failed := slots.given_up(rec, slot)
+    alloc news := proved ? "works" : ""
+    if failed != 0 and not proved {
+        # Which record had it, when that was said last.
+        alloc told := ""
+        try { told := text_of(TOLD) } except e { }
+        if told != f"{rec.serial}\n" {
+            news := "failed"
+            make_dir(TOLD[:length(TOLD) - 5])
+            write_text(TOLD, f"{rec.serial}\n")
+        }
+    }
+    write_text(SAID + ".new", json.stringify({running: slot, works: rec.works, trying: rec.trying, failed: failed, news: news, names: rec.names}) + "\n")
+    chmod(SAID + ".new", 0o644)
+    file_rename(SAID + ".new", SAID)
+    return none
+}

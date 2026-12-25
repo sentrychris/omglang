@@ -17,7 +17,7 @@ When the computer starts, a screen asks for the password. A computer without a s
 | Esc | Begins again |
 | F12 | Switches the computer off |
 
-`admin omg-disk` says which passwords there are, and changes them:
+"Encrypted disk" in the [settings](../../apps/settings/README.md) shows the passwords and changes them. So does `admin omg-disk`:
 
 | Command | What it does |
 | ------- | ------------ |
@@ -26,6 +26,8 @@ When the computer starts, a screen asks for the password. A computer without a s
 | `omg-disk --recovery` | One that is drawn at random, 32 letters, to be written down. Capitals, spaces and hyphens do not matter when it is typed |
 | `omg-disk --remove NUMBER` | One of them does not open the disk any more. The last one stays |
 | `omg-disk --keyboard NAME` | The keyboard that they are typed on when the computer starts, as in `de` |
+
+In the settings a new password can have the name of whom it is for. That is written in front of the files, where everybody who has the disk can read it.
 
 **If all of them are forgotten, the files are lost.** There is no other way in, for us neither.
 
@@ -65,6 +67,7 @@ What is written in front of the files is there twice. With either copy the compu
 | `passwords.omg` | What a password has to be like, and what one try costs |
 | `recovery.omg` | Recovery keys |
 | `disk.omg` | `omg-disk` |
+| `talk.omg` | `omg-disk --talk`, for the settings: requests and answers as lines of JSON |
 | [`../unlock/`](../unlock/) | What asks when the computer starts: `unlock.omg`, `typing.omg` (keys become characters), `view.omg` (the screen). It is `/bin/init` of `unlock.img`, a filesystem of its own that the kernel takes into memory |
 | [`../kernel/crypt.omg`](../kernel/crypt.omg) | `/dev/crypt`, the disks that it gives, and where `unlock.img` comes from |
 | [`../kernel/aes.omg`](../kernel/aes.omg) | AES-256-XTS in the kernel |

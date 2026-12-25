@@ -18,6 +18,8 @@ mouse button on the background.
 | Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
 | Network (`network`) | How the computer is connected, and its address: given out by the network, or set by hand. Only on OMG OS |
 | People (`people`) | Another name and password for yourself, who uses the computer, and who may change the system. Only where the [login service](../../login/) runs |
+| Encrypted disk (`disk`) | The [passwords](../../os/crypt/README.md) that open the disk when the computer starts: another one, one more, a recovery key. Only where the files are encrypted |
+| Updates (`updates`) | Which [two systems](../../os/update/README.md) are on the disk; install an update from a file, go back to the other one, restart. Only on OMG OS |
 | This computer (`about`) | The system, the processor, the memory, and since when it is on |
 
 A change counts at once. It is written to `~/.config/omg/desktop.toml`,
@@ -34,6 +36,17 @@ the same rules first. Then the page shows what the kernel says:
 that it is checking whether another computer has the address, that one
 has, or that all is well ([both files](../../os/README.md)).
 
+The same goes for the last two pages before "This computer". `omg-update`
+and `omg-disk` do the work as root, with `--talk`, and check everything
+again; the window only asks. What is in an update and who has signed it
+is shown before anybody is asked for a password. The password for the disk
+is another one than that of the user, and each change needs one that opens
+the disk now. While an update is being installed the window asks before it
+closes; stopping then does no harm.
+
+`settings updates FILE` begins with that file. The file manager does
+this for files whose names end in `.update`.
+
 | File | |
 | ---- | - |
 | [`settings.omg`](settings.omg) | Opens the window |
@@ -42,13 +55,15 @@ has, or that all is well ([both files](../../os/README.md)).
 | [`../../desktop/sound/controls.omg`](../../desktop/sound/controls.omg) | The volumes, the same as in the bar |
 | [`network.omg`](network.omg) | Reads and writes the network's files, and knows which addresses can be right |
 | [`people.omg`](people.omg) | The page about people |
+| [`disk.omg`](disk.omg) | The page about the passwords of the disk |
+| [`updates.omg`](updates.omg) | The page about updates |
 | [`computer.omg`](computer.omg) | What `/proc` and `/etc` say about the computer |
 
 ## Limits
 
 - The date and the time themselves cannot be set.
-- There is no page for users yet. It comes with the part of the system
-  that it is about.
+- Updates come from a file. Nothing looks for new ones, and there are no
+  official ones yet.
 - Programs that are open keep their theme and scale until they are
   started again.
 - Time zones come from the system's own list where it has one, and from
