@@ -54,8 +54,10 @@ if [ "${1:-}" = "--system" ]; then
         done > tests/unix/when.expected
         exit 0
     fi
+    mkdir -p "$UX/ours"
+    bin/omg --build tests/unix/webserver.omg "$UX/ours/webserver" > /dev/null
     for name in "$@"; do
-        ux_run "$name" "${UNIX_SYSTEM:+$UNIX_SYSTEM:}/usr/bin:/bin" > "tests/unix/$name.expected"
+        ux_run "$name" "$UX/ours:${UNIX_SYSTEM:+$UNIX_SYSTEM:}/usr/bin:/bin" > "tests/unix/$name.expected"
     done
     exit 0
 fi
@@ -80,7 +82,8 @@ ux_build() {
 }
 export -f ux_build
 export OMG_NATIVE UX
-ux_wrong=$(printf '%s\n' tools/unix/*.omg | xargs -P 4 -I{} bash -c 'ux_build {}')
+# the last one is the server that curl and wget talk to
+ux_wrong=$(printf '%s\n' tools/unix/*.omg tests/unix/webserver.omg | xargs -P 4 -I{} bash -c 'ux_build {}')
 # some commands start others through a shell
 ux_wrong="$ux_wrong$("$OMG_NATIVE" --build tools/shell/shell.omg "$UX/bin/sh" 2>&1 >/dev/null)"
 assert_eq "all of them compile, and omg --check finds nothing wrong" "" "$ux_wrong"
