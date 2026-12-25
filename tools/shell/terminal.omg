@@ -9,6 +9,7 @@ import "pattern.omg" as pattern
 import "streams.omg" as streams
 import "expand.omg" as expand
 import "builtins.omg" as builtins
+import "signals.omg" as signals
 import "complete.omg" as complete
 import "line.omg" as line
 import "run.omg" as run
@@ -178,13 +179,14 @@ proc prompt(sh, name) {
     return f"{failed}\x1b[36m{dir}\x1b[0m $ "
 }
 
-# Tell about background jobs that have ended since the last time.
+# Tell about background jobs that have ended or stopped since the last time.
 proc tell_jobs(sh) {
     run.look_at_jobs(sh)
     alloc out := []
     for job in sh.jobs {
-        if run.job_status(job) != none {
+        if run.job_status(job) != none or run.halted(job) != none and not job.told {
             append(out, run.job_line(sh, job))
+            job.told := true
         }
     }
     if length(out) > 0 {
@@ -213,12 +215,23 @@ proc raw(on) {
 proc session(sh) {
     sh.at_terminal := true
     sh.opts.i := true
-    sh.watch := true
-    sh.signals := interrupted()
+    sh.has_terminal := terminal_group() != none
+    sh.opts.m := sh.opts.m or sh.has_terminal
+    for name in ["INT", "HUP", "TERM", "QUIT", "TSTP", "TTIN", "TTOU"] { builtins.treat(sh, name) }
     sh.history := load_history(sh)
     alloc ed := line.editor(sh.history, proc(text, place) {
         return complete.offers(sh, run.TABLE, text, place)
-        }, proc(text) { streams.write(sh.fds[2], text) })
+        }, proc(text) { streams.write(sh.fds[2], text) }, proc() {
+            # A signal came while nobody typed.
+            alloc ran := sh.traps_run
+            signals.arrived()
+            for name in signals.since(sh.signals) { if has_key(sh.traps, name) { streams.write(sh.fds[2], "\n") } }
+            raw(false)
+            run.check_signals(sh)
+            raw(true)
+            if sh.jump == "interrupt" { sh.jump := "" }
+            return sh.jump != "" ? "end" : (sh.traps_run != ran ? "draw" : "")
+    })
     alloc typed := []
     # One parser for all: pasted text can hold several commands.
     alloc p := none
@@ -228,12 +241,7 @@ proc session(sh) {
         alloc text := none
         try {
             text := line.read(ed, prompt(sh, length(p.src) == 0 ? "PS1" : "PS2"))
-        } finally {
-            # From here on Ctrl-C is for what was typed, also when it is not
-            # running yet.
-            sh.signals := interrupted()
-            raw(false)
-        }
+        } finally { raw(false) }
         if text == none {
             return none
         }
@@ -258,7 +266,6 @@ proc session(sh) {
         }
         if line.INTERRUPT in wrong {
             sh.status := 130
-            sh.signals := interrupted()
             typed := []
             p := none
             continue
@@ -272,19 +279,22 @@ proc session(sh) {
             continue
         }
         if node == none {
+            if sh.jump == "" and run.keeps_from_leaving(sh) {
+                p := none
+                continue
+            }
             break
         }
         syntax.forget(p)
         run.run(sh, node)
-        if sh.jump == "interrupt" or (sh.status == 130 and interrupted() != sh.signals) {
-            streams.write(sh.fds[2], "\n")
-            p := none
-        }
-        sh.signals := interrupted()
+        run.check_signals(sh)
+        if sh.jump == "interrupt" or sh.jump == "stopped" { p := none }
+        sh.warned := sh.warned > 0 ? sh.warned - 1 : 0
         if sh.jump != "exit" {
             sh.jump := ""
             sh.guard := 0
             sh.loops := 0
         }
     }
+    run.hang_up(sh, "HUP" in signals.came)
 }

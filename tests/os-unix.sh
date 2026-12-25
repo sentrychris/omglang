@@ -53,6 +53,11 @@ osu_machine() {
     shift
     mkdir -p "$at"
     for name in "$@"; do
+        if [ "$name" = typing ]; then
+            "$OMG_NATIVE" --build tests/shell/typing.omg "$at/typing" > "$at/build" 2>&1 || return 1
+            add+=(--add "$at/typing=check/typing")
+            continue
+        fi
         add+=(--add "tests/unix/$name.sh=check/scripts/$name.sh")
         if [ "$name" = unpack ]; then add+=(--add tests/archives/packed=check/archives/packed --add tests/archives/given=check/archives/given); fi
     done
@@ -64,7 +69,7 @@ osu_machine() {
 }
 
 # Two machines beside each other, with about the same work.
-osu_one=(awk calc dates diff edit lines names patch sums unpack)
+osu_one=(awk calc dates diff edit lines names patch sums typing unpack)
 osu_two=(bytes extras find modes pages raw sort space system text xargs)
 if [ -n "${OS_UNIX:-}" ]; then
     read -ra osu_one <<< "$OS_UNIX"
@@ -82,6 +87,10 @@ for osu_at in one two; do
     for osu_name in "${osu_names[@]}"; do
         osu_said="$OSU_W/$osu_name.said"
         osu_image get "$OSU_W/$osu_at/os.img" "check/said/$osu_name" "$osu_said" > /dev/null 2>&1 || : > "$osu_said"
+        if [ "$osu_name" = typing ]; then
+            assert_contains "typing at the shell ($(tail -n 1 "$osu_said"))" " passed, 0 failed" "$(cat "$osu_said")"
+            continue
+        fi
         diff -a "tests/unix/$osu_name.expected" "$osu_said" > "$OSU_W/$osu_name.differs"
         osu_known="tests/os-unix/$osu_name.differs"
         if [ -n "${OS_UNIX_KEEP:-}" ]; then

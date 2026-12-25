@@ -93,7 +93,7 @@ assert_eq "a script cannot trap what it was started to ignore" $'after\ngot' \
 mkdir -p "$WORK/type/bin" "$WORK/type/home" "$WORK/type/work/beta"
 ln -s "$WORK/bin/shell" "$WORK/type/bin/shell"
 touch "$WORK/type/work/a file" "$WORK/type/work/alpha" "$WORK/type/work/beta/inner"
-if typed=$("$WORK/typing" "$WORK/type" 2>&1); then
+if typed=$(PATH="$WORK/type/bin:$PATH" "$WORK/typing" "$WORK/type" 2>&1); then
     pass "typing at it, history and completion ($typed)"
 else
     fail "typing at it, history and completion" "$typed"

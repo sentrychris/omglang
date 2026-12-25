@@ -34,7 +34,8 @@ here.
 | Ctrl-W, Ctrl-U, Ctrl-K | Cut a word, to the start, to the end |
 | Ctrl-Y | Put it back |
 | Ctrl-L | Clear the screen |
-| Ctrl-C | Drop the line, or stop the running program |
+| Ctrl-C | Drop the line, or end the running program |
+| Ctrl-Z | Halt the running program: `fg` and `bg` let it go on |
 | Ctrl-D | On an empty line: leave |
 
 A line may be longer than the screen, and pasted text is not run before
@@ -49,8 +50,15 @@ goes on in the next line.
   `$variables` and `$(commands)` in them.
 - **At the start** the shell reads the file that `$ENV` names, or
   `~/.shellrc`. Aliases go there.
-- **Jobs**: `command &` runs in the background. `jobs` lists them, `fg`
-  waits for one in the foreground, `kill %1` ends one.
+- **Jobs**: `command &` runs in the background, and Ctrl-Z halts what runs
+  in front, a pipe and `( … )` as a whole. What followed it in the line is
+  dropped. `jobs` lists them, `bg` lets one go on behind, `fg` in front,
+  `kill %1` ends one. `%%` is the one that was halted last or started
+  last, `%-` the one before, `%name` the one that begins so. A job behind
+  that reads the terminal is halted until it is in front. `set +m` turns all
+  of this off: then Ctrl-Z does nothing.
+- **Leaving** while jobs stand still is refused once, and ends them the
+  second time.
 
 ## What it can do
 
@@ -61,8 +69,8 @@ goes on in the next line.
 - `$x` and the whole family of `${x:-word}`, `${x#pattern}`, `${#x}`;
   `$(command)`, `` `command` ``, `$((sums))` with 64 bits and all
   operators of C; `*`, `?`, `[a-z]`, `[[:alpha:]]`; `~`.
-- `set -e`, `-u`, `-x`, `-f`, `-n`, `-v`, `-a`, `-C`; `trap` for `EXIT`,
-  `INT` and `TERM`.
+- `set -e`, `-u`, `-x`, `-f`, `-n`, `-v`, `-a`, `-C`, `-m`; `trap` for
+  `EXIT` and every signal that can be caught.
 - Built in: `.` `:` `[` `alias` `bg` `break` `cd` `command` `continue`
   `echo` `eval` `exec` `exit` `export` `false` `fg` `getopts` `hash`
   `history` `jobs` `kill` `local` `printf` `pwd` `read` `readonly`
@@ -80,15 +88,10 @@ goes on in the next line.
   or 2 is closed (`>&-`) gets `/dev/null` instead.
 - **A folder cannot be opened** (`exec 9<dir`, which some scripts do for
   `flock 9`): `file_open` of the language refuses it.
-- **No Ctrl-Z**: a job cannot be halted and continued, only started in
-  the background.
-- `trap` takes every signal, but only the commands for `EXIT`, `INT` and
-  `TERM` are ever run; a `HUP` ends the shell without them. The shell
-  cannot tell `INT` from `TERM`: when both have a trap, the one for `INT`
-  is run. As in any shell, a script cannot trap what it was started to
-  ignore, like `INT` after `sh script &` in a script (seen in `/proc`,
-  where there is one). `trap '' INT` protects the shell only: a program
-  that it starts can still be stopped with Ctrl-C.
+- `( … )` in a script is no process of its own, so a signal with a trap
+  that comes while it runs waits until it has ended. A loop typed at the
+  terminal ends when Ctrl-Z halts a program in it; only that program is
+  left as a job.
 - `exec program` does not replace the shell. It waits for the program and
   ends with its status.
 - No `ulimit`, `times`, `fc`, and no `!!`.
@@ -118,6 +121,7 @@ owner can read; above 100,000 bytes in a file with a random name in
 | `builtins.omg` | `echo`, `test`, `read`, `printf` and the others that need nothing from `run.omg` |
 | `numbers.omg` | Exact `%f`, `%e` and `%g` for `printf` |
 | `streams.omg` | The table of descriptors |
+| `signals.omg` | Signals: their names, those that came, sending them |
 | `state.omg` | Everything the shell knows, and how it is copied and packed |
 | `terminal.omg` | A session at a terminal: prompts, history, messages about jobs |
 | `line.omg` | Editing a line |
