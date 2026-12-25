@@ -14,7 +14,8 @@ unchanged, and much of what a system needs exists as OMG programs in
 player. So the shortest way to a useful OS is to make those programs run
 well on it, not to write smaller copies of them inside the kernel. What
 is left between here and a system that somebody can use every day is real
-hardware, updates, a review of its security, and a first release.
+hardware, a review of its security, a file system that stays as it is,
+and a first release.
 
 ## Milestones
 
@@ -60,8 +61,9 @@ runs the commands of `tools/unix/` in the shell of OMG OS.*
 - **Done when** closing, crashing or replacing any application leaves
   the rest of the desktop running, on OMG OS.
 
-*Items: K11, then G18 to G20. Done: the window server, the drawing library,
-the toolkit, the shell, sound, the applications and commands (G1 to G17, G21).*
+*Reached, except for the last of the old desktop (K11). Done: the window
+server, the drawing library, the toolkit, the shell, sound, the
+applications and commands (G1 to G17, G21). It goes on with G18 to G26.*
 
 ### 5. On the network
 
@@ -69,7 +71,7 @@ the toolkit, the shell, sound, the applications and commands (G1 to G17, G21).*
 - **Done when** the web browser of `tools/browser/` opens an HTTPS page
   on OMG OS, and another machine opens a page that OMG OS serves.
 
-*Items: K24, K27, T10 to T13. Done: K9, T8. The second half is reached: a
+*Items: K24, K27, K32, T10 to T15. Done: K9, T8. The second half is reached: a
 test reads pages that OMG OS serves. The first was not tried.*
 
 ### 6. Real machines
@@ -77,15 +79,19 @@ test reads pages that OMG OS serves. The first was not tried.*
 - UEFI, SATA and NVMe disks, USB input, every core, all the memory.
 - **Done when** someone has booted it on hardware and written down which.
 
-*Items: K27, T9. Done: K4, K6, K8, K10, K13, K15, K22, K23, K25, all of it
+*Items: K27, K33, T9. Done: K4, K6, K8, K10, K13, K15, K22, K23, K25, all of it
 seen in QEMU only. T9 needs a person with a machine.*
 
 ### 7. Something people can install
 
 - An installer, users, settings, packages, updates that can be undone.
+- Encrypted disks, and a file system whose format stays as it is.
 - Versioned releases of the language and the OS from one tag.
+- **Done when** somebody who does not know the project has installed it
+  from a published file, kept data on it, and updated it.
 
-*Items: I3, I4, I6, K29, L16, T6. Done: I1, I2, I5, K20, K21.*
+*Items: K31 (before anything is released), I3, I4, I6 to I9, K29, L16, T6.
+Done: I1, I2, I5, K20, K21.*
 
 ## The language, alongside
 
@@ -102,6 +108,9 @@ These serve every milestone and wait for none.
 
 ## Not planned
 
+- Holding back small writes to files in the x86-64 runtime. Measured: a
+  million of them take 0.4 seconds, and what is held back is lost when a
+  program is killed.
 - A machine-code back end for ARM or macOS. The C route covers them.
 - New features in `rust/`. It is the seed for rebuilding from source
   alone.

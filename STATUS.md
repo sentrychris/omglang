@@ -4,7 +4,8 @@ Where OMG and OMG OS stand, subsystem by subsystem, and what the rating
 rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
-changed since then rest on the suites they name.
+changed since then rest on the suites they name; the last of them came
+with the desktop on 2026-12-25 (#156).
 
 | Level | Name | Means |
 | ----: | ---- | ----- |
@@ -116,7 +117,7 @@ reference: the same file runs on both and must print the same.
 | Thing | Level | Evidence |
 | ----- | ----: | -------- |
 | Tests | 4 | 51 suites, about 2,000 checks, about ten minutes on four processors, half of it for OMG OS in QEMU |
-| Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #138. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
+| Continuous integration | 3 | Linux, Windows, macOS and bare systems, all green on #156. Machines for macOS are scarce, so changes that cannot affect it skip it until they are on main |
 | Bootstrap | 4 | `bin/omg` rebuilds itself to the same bytes; the frozen Rust seed was not tried in this audit |
 | Benchmarks | 3 | [`benchmarks/`](benchmarks/README.md); a workflow compares a changed toolchain with the one on `main` |
 | Fuzzing, sanitizers | 3 | [`tests/fuzz`](tests/fuzz/README.md) with a fixed seed in every run, random ones by hand; a CI job for the sanitizers. It found 11 bugs, all fixed |
