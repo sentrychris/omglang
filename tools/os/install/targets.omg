@@ -49,8 +49,8 @@ proc errno(e) {
 
 # --- disks --------------------------------------------------------------------------
 
-# The disks of this computer: {name, size, model, removable, use}. What `use` says is
-# why a disk cannot be chosen, or "".
+# The disks of this computer: {name, size, sector, model, removable, use}. What `use` says
+# is why a disk cannot be chosen, or "".
 proc disks() {
     alloc out := []
     if not on_omg_os() { return out }
@@ -60,11 +60,11 @@ proc disks() {
     }
     # An open encrypted partition is on one of the others.
     for name in [n for n in read_dir("/sys/block") if n[:5] != "crypt"] {
-        alloc d := {name: name, size: int(line_of(f"/sys/block/{name}/size")) * 512,
+        alloc d := {name: name, size: int(line_of(f"/sys/block/{name}/size")) * 512, sector: sector_of(name),
             model: line_of(f"/sys/block/{name}/device/model"),
             removable: line_of(f"/sys/block/{name}/removable") == "1", use: ""}
         for [from, at] in mounts {
-            if _is_on(from, name) {
+            if is_on(from, name) {
                 if at == "/" {
                     d.use := "this system is running from it"
                 } elif d.use == "" {
@@ -75,6 +75,15 @@ proc disks() {
         append(out, d)
     }
     return out
+}
+
+# How many bytes a sector has on the disk with this name, or the one that the partition with
+# this name is on.
+proc sector_of(name) {
+    for disk in read_dir("/sys/block") {
+        if is_on("/dev/" + name, disk) { return int(line_of(f"/sys/block/{disk}/queue/logical_block_size")) }
+    }
+    return 512
 }
 
 # What a device is on: /dev/sda3 for /dev/crypt0, when that is the open form of it, and
@@ -91,12 +100,17 @@ proc under(device) {
 # The words of each line of a file.
 proc _words(file) { return [[w for w in _split(l, " ") if w != ""] for l in _lines(text_of(file))] }
 
-# Whether /dev/sda1 or /dev/nvme0n1p2 is on the disk `name`.
-proc _is_on(device, name) {
+# Whether /dev/sda1 or /dev/nvme0n1p2 is on the disk `name`. A name that ends with a digit
+# has a p before the number of a partition: nvme0n10 is another disk than nvme0n1.
+proc is_on(device, name) {
     alloc whole := "/dev/" + name
     if device[:length(whole)] != whole { return false }
     alloc rest := device[length(whole):]
-    if length(rest) > 0 and rest[0] == "p" { rest := rest[1:] }
+    if rest == "" { return true }
+    if str_find("0123456789", name[length(name) - 1]) >= 0 {
+        if rest[0] != "p" or length(rest) == 1 { return false }
+        rest := rest[1:]
+    }
     for c in rest {
         if str_find("0123456789", c) < 0 { return false }
     }
@@ -129,7 +143,7 @@ proc disk(name) {
     if length(found) == 0 { panic(f"there is no disk {name}") }
     if found[0].use != "" { panic(f"{name} cannot be used: {found[0].use}") }
     try {
-        return _open("/dev/" + name, name, found[0].size)
+        return _open("/dev/" + name, name, found[0].size, found[0].sector)
     } except e {
         if errno(e) == 16 { panic(f"{name} cannot be used: something on it is in use") }
         panic(f"{name} cannot be used: {e}")
@@ -146,7 +160,7 @@ proc encrypted_partition() {
     }
     if device[:10] != "/dev/crypt" { return none }
     for words in _words("/proc/crypt") {
-        if words[0] == device[5:] { return _open("/dev/" + words[1], words[1], (int(words[2]) + int(words[3])) * 512) }
+        if words[0] == device[5:] { return _open("/dev/" + words[1], words[1], (int(words[2]) + int(words[3])) * 512, sector_of(words[1])) }
     }
     return none
 }
@@ -154,7 +168,7 @@ proc encrypted_partition() {
 # Something in /dev to write to, for ../sticks, which has looked what it is.
 proc device(name, size) {
     if not on_omg_os() { panic("this is for a computer that runs OMG OS") }
-    return _open("/dev/" + name, name, size)
+    return _open("/dev/" + name, name, size, sector_of(name))
 }
 
 # --- images -------------------------------------------------------------------------
@@ -186,14 +200,14 @@ proc _no_device(file) {
     panic(f"{file} is not an ordinary file. This program only writes to image files here, never to a device")
 }
 
-# What is on an image, or on a disk that is not open yet.
-proc content(file, size) { return with_disk(file, size, look.at) }
+# What is on an image, or on a disk that is not open yet, with sectors of so many bytes.
+proc content(file, size, sector) { return with_disk(file, size, sector, look.at) }
 
 # What work(disk) returns, for a disk or an image that is only open for that long.
-proc with_disk(file, size, work) {
+proc with_disk(file, size, sector, work) {
     alloc h := file_open(file, "rb")
     try {
-        return work({size: size, read: reader(h, size)})
+        return work({size: size, sector: sector, read: reader(h, size)})
     } finally {
         file_close(h)
     }
@@ -210,7 +224,7 @@ proc source(file) {
 # Make the image, with `size` bytes, or empty the one that is there.
 proc make_image(file, size) {
     alloc i := image(file)
-    alloc opened := _open(file, i.name, size)
+    alloc opened := _open(file, i.name, size, 512)
     # Nothing is written yet. What is open now has to be an ordinary file as well.
     if not image(file).exists { _no_device(file) }
     return opened
@@ -226,12 +240,13 @@ proc reader(h, size) {
     }
 }
 
-proc _open(file, name, size) {
+proc _open(file, name, size, sector) {
     # One handle for both: a second one can have an older state in its buffer.
     alloc h := file_open(file, "wb+")
     return {
         name: name,
         size: size,
+        sector: sector,
         read: reader(h, size),
         write: proc(at, b) {
             file_seek(h, at)

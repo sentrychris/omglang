@@ -674,6 +674,8 @@ if command -v cryptsetup >/dev/null; then
     truncate -s 20M "$OS_W/luks.img"
     printf 'made on Linux' | cryptsetup luksFormat --batch-mode --type luks2 --key-size 512 --sector-size 512 "${os_fast[@]}" --key-file - "$OS_W/luks.img" 2>&1
     assert_eq "what cryptsetup makes is opened here" "0" "$("$OS_W/crypt_test" open "$OS_W/luks.img" "made on Linux")"
+    printf 'made on Linux' | cryptsetup luksFormat --batch-mode --type luks2 --key-size 512 --sector-size 4096 "${os_fast[@]}" --key-file - "$OS_W/luks.img" 2>&1
+    assert_eq "with sectors of 4096 bytes as well" "0" "$("$OS_W/crypt_test" open "$OS_W/luks.img" "made on Linux")"
 elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "cryptsetup is installed" "OMG_OS_REQUIRE_QEMU is set and it is not there"
 else
@@ -697,11 +699,14 @@ else
     aes_ways=slow
     if grep -qw aes /proc/cpuinfo; then aes_ways="slow fast"; fi
     for aes_way in $aes_ways; do
-        for aes_first in 0 4294967301; do
-            "$OS_W/crypt_test" sample "$OS_W/aes.in" "$OS_W/aes.want" "$aes_first"
-            "$OS_W/aes" "$aes_way" seal "$aes_first" < "$OS_W/aes.in" | cmp - "$OS_W/aes.want" 2>&1
+        for aes_first in "0" "4294967301" "0 large" "4294967304 large"; do
+            # shellcheck disable=SC2086
+            "$OS_W/crypt_test" sample "$OS_W/aes.in" "$OS_W/aes.want" $aes_first
+            # shellcheck disable=SC2086
+            "$OS_W/aes" "$aes_way" seal $aes_first < "$OS_W/aes.in" | cmp - "$OS_W/aes.want" 2>&1
             assert_eq "the kernel encrypts, the $aes_way way, from sector $aes_first" "0 0" "${PIPESTATUS[*]}"
-            { head -c 64 "$OS_W/aes.in"; cat "$OS_W/aes.want"; } | "$OS_W/aes" "$aes_way" open "$aes_first" > "$OS_W/aes.out"
+            # shellcheck disable=SC2086
+            { head -c 64 "$OS_W/aes.in"; cat "$OS_W/aes.want"; } | "$OS_W/aes" "$aes_way" open $aes_first > "$OS_W/aes.out"
             tail -c +65 "$OS_W/aes.in" | cmp - "$OS_W/aes.out" 2>&1
             assert_eq "and decrypts" "0 0" "${PIPESTATUS[*]}"
         done
@@ -985,6 +990,18 @@ install_rules() {
         "all ok" "$(cat "$OS_W/rules.out"; "$OS_W/install-rules" "$1" 2>&1 | tr -d '\r')"
 }
 side_by_side install_rules "install" "install encrypted" "repair encrypted" "repair" "repair without a start" "repair without a record"
+
+# A disk with sectors of 4096 bytes, and what Linux says about that.
+assert_contains "a disk with large sectors, too" "all ok" "$("$OS_W/install-rules" "large sectors" "$OS_W/large.img" 2>&1 | tr -d '\r')"
+if [ "$(uname -s)" = Linux ] && command -v fdisk >/dev/null && command -v fsck.fat >/dev/null; then
+    assert_eq "fdisk finds the same three partitions" "256 8192 BIOS 8448 66560 EFI 75008 32256 unknown " \
+        "$(fdisk -b 4096 -l -o Start,Sectors,Type "$OS_W/large.img" 2>&1 | sed '1,/^ *Start/d' | awk '{ print $1, $2, $3 }' | tr '\n' ' ')"
+    assert_eq "and nothing wrong with the tables" "" "$(fdisk -b 4096 -l "$OS_W/large.img" 2>&1 | grep -i 'corrupt\|mismatch\|wrong')"
+    dd if="$OS_W/large.img" of="$OS_W/large.efi" bs=4096 skip=8448 count=66560 status=none
+    os_out=$(fsck.fat -n "$OS_W/large.efi" 2>&1)
+    assert_eq "fsck.fat has nothing to say about the one for UEFI" "0" "$?"
+    assert_contains "which has a file in directories" "4 files" "$os_out"
+fi
 
 # install <args>: the installer with the system of the default image. What is
 # typed comes from stdin.

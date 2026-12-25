@@ -92,4 +92,4 @@ Stage 1 has the first sector of what it loads in its bytes 432 to 439. The kerne
 - Firmware that starts a built-in disk only when it has an entry of its own: none is made. `\EFI\BOOT\BOOTX64.EFI` is what firmware looks for without one, and by the UEFI specification that is meant for disks that can be taken out. Most PCs do it for built-in ones too, and those that do not need the entry to be made in their setup program.
 - A second IDE disk: the kernel's IDE driver knows only the first one. SATA, NVMe and USB disks are all seen.
 - Encrypting a disk that has files on it already.
-- Secure Boot, RAID, disks with sectors that are not 512 bytes.
+- Secure Boot, RAID, SATA disks with sectors of 4096 bytes.

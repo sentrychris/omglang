@@ -39,7 +39,7 @@ Without a password that is one of two:
 | Clusters | 512 bytes to 32 KiB, by Microsoft's table | 4, 32 or 128 KiB, as Windows takes them |
 | Its name | Capitals | As it was typed |
 
-The smallest stick has 40 MB. With a password it is LUKS2 (type `83`) as on an [encrypted disk](../crypt/README.md), with either of them inside, and the smallest has 56 MB. On Linux the desktop asks for its password, or `cryptsetup open /dev/sdb1 name` does.
+The smallest stick has 40 MB. With a password it is LUKS2 (type `83`) as on an [encrypted disk](../crypt/README.md), with either of them inside, and the smallest has 56 MB. On sticks and disks with sectors of 4096 bytes the smallest cluster has as many, and the smallest stick 264 MB, or 280 MB with a password. On Linux the desktop asks for its password, or `cryptsetup open /dev/sdb1 name` does.
 
 **Erasing does not remove the old files**, only what says where they are. Somebody with the right tools can find them, unless the stick was encrypted before.
 

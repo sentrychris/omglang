@@ -4,12 +4,12 @@
 #
 # Makes FAT32 file systems: one with a few files in it, for the partition that UEFI
 # starts a computer from, and an empty one for a stick. A disk is anything with
-# write(at, bytes).
+# write(at, bytes), and `sector` if its sectors do not have 512 bytes.
 
 import "../omgfs.omg" as fs
+import "table.omg" as table
 
 alloc NUMBER := 67                      # where the four bytes are
-alloc SECTOR := 512
 alloc FATS := 2
 alloc LEAST := 65_525                   # clusters: with fewer it would be a FAT16
 alloc END := 0x0FFF_FFFF
@@ -19,16 +19,21 @@ proc _put16(b, at, v) {
     b[at + 1] := v >> 8
 }
 
-# Make one at sector `first` of the disk, `count` sectors long, with `files`, a dict
+# Make one that is 512 * `count` bytes long from 512 * `first` on, with `files`, a dict
 # of paths in capitals ("/EFI/BOOT/BOOTX64.EFI") and their bytes. Clusters are one
 # sector: the files are few and the partition is small. `when` is in seconds since
 # 1970, and `number` the four bytes that tell volumes apart.
 proc make(disk, first, count, label, files, when, number) {
-    # Each sector of a FAT has the numbers of 128 clusters. The first cluster comes
-    # at a multiple of 4 KiB, which is what the memory of many disks is made of.
-    alloc each := (count + 127) // 128
+    # From here on everything is in sectors of this disk.
+    alloc sector := table.sector_of(disk)
+    first := first * 512 // sector
+    count := count * 512 // sector
+    # The first cluster comes at a multiple of 4 KiB, which is what the memory of many
+    # disks is made of.
+    alloc numbers := sector // 4                    # that fit in a sector of a FAT
+    alloc each := (count + numbers - 1) // numbers
     alloc reserved := 32
-    loop (first + reserved + FATS * each) % 8 != 0 { reserved += 1 }
+    loop (first + reserved + FATS * each) * sector % 4096 != 0 { reserved += 1 }
     alloc data := reserved + FATS * each
     alloc clusters := count - data
     if clusters < LEAST { panic("the partition for UEFI is too small") }
@@ -50,7 +55,7 @@ proc make(disk, first, count, label, files, when, number) {
             }
             up := dir
         }
-        alloc c := _take(out, (length(content) + SECTOR - 1) // SECTOR)
+        alloc c := _take(out, (length(content) + sector - 1) // sector)
         append(dirs[up].entries, _entry(parts[length(parts) - 1], 32, c, length(content), stamp))
         append(out.clusters, [c, content])
     }
@@ -58,28 +63,28 @@ proc make(disk, first, count, label, files, when, number) {
     if used - 2 > clusters { panic("the partition for UEFI is too small") }
 
     # The beginning is written last: without it there is no file system.
-    alloc fat := bytes_repeat(0, each * SECTOR)
+    alloc fat := bytes_repeat(0, each * sector)
     for i, v in out.fat { fs.put32(fat, i * 4, v) }
-    for k in 0..FATS { disk.write((first + reserved + k * each) * SECTOR, fat) }
+    for k in 0..FATS { disk.write((first + reserved + k * each) * sector, fat) }
     for [c, content] in out.clusters { _put(disk, first + data + c - 2, content) }
     for path, dir in dirs {
-        if length(dir.entries) > SECTOR // 32 { panic("too many files in a directory") }
-        alloc b := bytes_repeat(0, SECTOR)
+        if length(dir.entries) > sector // 32 { panic("too many files in a directory") }
+        alloc b := bytes_repeat(0, sector)
         for i, e in dir.entries { fs.put_bytes(b, i * 32, e) }
         _put(disk, first + data + dir.cluster - 2, b)
     }
 
-    disk.write(first * SECTOR, _start({first: first, count: count, reserved: reserved, each: each, per: 1, label: label,
+    disk.write(first * sector, _start({first: first, count: count, reserved: reserved, each: each, per: 1, sector: sector, label: label,
         number: number, free: clusters - (used - 2), next: used}))
     return none
 }
 
 # The sectors in front of the FATs.
 proc _start(v) {
-    alloc boot := bytes_repeat(0, SECTOR)
+    alloc boot := bytes_repeat(0, 512)
     fs.put_bytes(boot, 0, [0xEB, 0x58, 0x90])
     fs.put_bytes(boot, 3, string_bytes("OMG-OS  "))
-    _put16(boot, 11, SECTOR)
+    _put16(boot, 11, v.sector)
     boot[13] := v.per                   # sectors in a cluster
     _put16(boot, 14, v.reserved)
     boot[16] := FATS
@@ -99,25 +104,25 @@ proc _start(v) {
     fs.put_bytes(boot, 82, string_bytes("FAT32   "))
     fs.put_bytes(boot, 90, [0xF4, 0xEB, 0xFD])                  # hlt, and again
     _put16(boot, 510, 0xAA55)
-    alloc info := bytes_repeat(0, SECTOR)
+    alloc info := bytes_repeat(0, 512)
     fs.put32(info, 0, 0x4161_5252)
     fs.put32(info, 484, 0x6141_7272)
     fs.put32(info, 488, v.free)
     fs.put32(info, 492, v.next)
     fs.put32(info, 508, 0xAA55_0000)
-    alloc start := bytes_repeat(0, v.reserved * SECTOR)
+    alloc start := bytes_repeat(0, v.reserved * v.sector)
     for at in [0, 6] {
-        bytes_copy(boot, 0, start, at * SECTOR, SECTOR)
-        bytes_copy(info, 0, start, (at + 1) * SECTOR, SECTOR)
-        fs.put32(start, (at + 2) * SECTOR + 508, 0xAA55_0000)
+        bytes_copy(boot, 0, start, at * v.sector, 512)
+        bytes_copy(info, 0, start, (at + 1) * v.sector, 512)
+        fs.put32(start, (at + 2) * v.sector + 508, 0xAA55_0000)
     }
     return start
 }
 
 # --- an empty one ------------------------------------------------------------------
 
-# How many sectors a cluster gets in a file system with `count` sectors: what Windows
-# takes for that size.
+# How many times 512 bytes a cluster gets in a file system with `count` times as many: what
+# Windows takes for that size.
 proc cluster(count) {
     for [most, per] in [[532_480, 1], [16_777_216, 8], [33_554_432, 16], [67_108_864, 32]] {
         if count <= most { return per }
@@ -125,34 +130,44 @@ proc cluster(count) {
     return 64
 }
 
+# How many bytes a disk with such sectors can have for that. With 512 this is what a
+# partition table can say, and what is behind it is left alone. With 4096 there would be
+# more clusters than numbers for them.
+proc most(sector) { return sector == 512 ? 1 << 62 : 0x0FFF_FFF5 * 64 * 512 }
+
 # Make one without files. The disk is told what is new there only at the end.
 # step(done, of) hears how far it is, in bytes.
 proc empty(disk, first, count, label, when, number, step) {
-    alloc per := cluster(count)
-    alloc each := (count // per + 2 + 127) // 128
+    alloc sector := table.sector_of(disk)
+    alloc per := cluster(count) * 512 // sector
+    if per == 0 { per := 1 }
+    first := first * 512 // sector
+    count := count * 512 // sector
+    alloc numbers := sector // 4                    # that fit in a sector of a FAT
+    alloc each := (count // per + 2 + numbers - 1) // numbers
     # The first cluster begins where all clusters could begin, for the memory in a stick.
-    alloc aligned := per < 8 ? 8 : per
+    alloc aligned := per * sector < 4096 ? 4096 // sector : per
     alloc reserved := 32
     loop (first + reserved + FATS * each) % aligned != 0 { reserved += 1 }
     alloc data := reserved + FATS * each
     alloc clusters := (count - data) // per
     if clusters < LEAST { panic("it is too small") }
 
-    disk.write(first * SECTOR, bytes_repeat(0, reserved * SECTOR))
+    disk.write(first * sector, bytes_repeat(0, reserved * sector))
     alloc piece := bytes_repeat(0, 1_048_576)
-    alloc at := reserved * SECTOR
-    alloc end := (data + per) * SECTOR              # with the root directory
+    alloc at := reserved * sector
+    alloc end := (data + per) * sector              # with the root directory
     loop at < end {
         alloc n := end - at < length(piece) ? end - at : length(piece)
-        disk.write(first * SECTOR + at, n == length(piece) ? piece : piece[:n])
+        disk.write(first * sector + at, n == length(piece) ? piece : piece[:n])
         at += n
         step(at, end)
     }
-    alloc fat := bytes_repeat(0, SECTOR)
+    alloc fat := bytes_repeat(0, sector)
     for i, v in [0x0FFF_FFF8, END, END] { fs.put32(fat, i * 4, v) }
-    for k in 0..FATS { disk.write((first + reserved + k * each) * SECTOR, fat) }
+    for k in 0..FATS { disk.write((first + reserved + k * each) * sector, fat) }
     _put(disk, first + data, _entry(label, 8, 0, 0, _stamp(when)))
-    disk.write(first * SECTOR, _start({first: first, count: count, reserved: reserved, each: each, per: per, label: label,
+    disk.write(first * sector, _start({first: first, count: count, reserved: reserved, each: each, per: per, sector: sector, label: label,
         number: number, free: clusters - 1, next: 3}))
     return none
 }
@@ -168,11 +183,13 @@ proc label_fault(label) {
     return label[0] == " " or label[length(label) - 1] == " " ? "it cannot begin or end with a space" : ""
 }
 
-proc _put(disk, sector, content) {
+# At this sector of the disk, with zeros up to the end of the last one.
+proc _put(disk, place, content) {
+    alloc sector := table.sector_of(disk)
     alloc n := length(content)
-    alloc whole := bytes_repeat(0, (n + SECTOR - 1) // SECTOR * SECTOR)
+    alloc whole := bytes_repeat(0, (n + sector - 1) // sector * sector)
     bytes_copy(content, 0, whole, 0, n)
-    disk.write(sector * SECTOR, whole)
+    disk.write(place * sector, whole)
 }
 
 # n clusters in a row: the first of them.

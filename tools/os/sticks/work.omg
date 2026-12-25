@@ -7,7 +7,7 @@
 # comes from `o`, so that it can be tried without one:
 #
 #   disks()                 as in ../install/targets.omg
-#   look(name, size)        a disk or partition to read from: {size, read, close}
+#   look(name, size)        a disk or partition to read from: {size, sector, read, close}
 #   change(name, size)      the same to write to, too. It fails while something is in use
 #   mounts()                [device, directory] of all that is mounted
 #   opened()                the open encrypted partitions: {name, on, count}, as in
@@ -22,6 +22,7 @@
 
 import "../install/table.omg" as table
 import "../install/look.omg" as look
+import "../install/targets.omg" as targets
 import "../install/fat32.omg" as fat32
 import "../crypt/luks.omg" as luks
 import "../crypt/recovery.omg" as recovery
@@ -33,7 +34,7 @@ import "std/str" as str
 
 alloc SECTOR := 512
 alloc FIRST := 2048                      # where the partition begins, as everywhere today
-alloc MOST := 0xFFFF_F800                # sectors that a table of this kind can speak of
+alloc MOST := 0xFFFF_F800                # sectors of the disk that a table of this kind can speak of
 alloc PATIENCE := 10_000                 # ms until the files of a stick are there
 
 alloc EXFAT := 0x07
@@ -42,14 +43,14 @@ alloc OTHER := 0x83                      # Windows leaves these alone, and offer
 
 # --- what there is ------------------------------------------------------------------
 
-# The sticks: {name, model, size, use, parts}. `use` is why this one is not to be touched,
+# The sticks: {name, model, size, sector, use, parts}. `use` is why this one is not to be touched,
 # or "". Each of the parts is {name, first, size, what, locked, open, at}: what is in it, for
 # people; whether it waits for a password, or somebody has said it; and where its files are, or "".
 proc sticks(o) {
     alloc out := []
     for d in o.disks() {
         if not d.removable { continue }
-        append(out, {name: d.name, model: d.model, size: d.size, use: is_ours(o, d.name) ? "OMG OS is running from it" : "", parts: parts(o, d)})
+        append(out, {name: d.name, model: d.model, size: d.size, sector: table.sector_of(d), use: is_ours(o, d.name) ? "OMG OS is running from it" : "", parts: parts(o, d)})
     }
     return out
 }
@@ -69,7 +70,7 @@ proc stick_at(o, path) {
 
 # Whether the running system is on this disk.
 proc is_ours(o, name) {
-    for [device, at] in o.mounts() { if at == "/" and is_on(below(o, device), name) { return true } }
+    for [device, at] in o.mounts() { if at == "/" and targets.is_on(below(o, device), name) { return true } }
     return false
 }
 
@@ -77,12 +78,6 @@ proc is_ours(o, name) {
 proc below(o, device) {
     for c in o.opened() { if device == "/dev/" + c.name { return "/dev/" + c.on } }
     return device
-}
-
-proc is_on(device, name) {
-    if not str.starts_with(device, "/dev/" + name) { return false }
-    for c in device[length("/dev/" + name):] { if str_find("0123456789", c) < 0 { return false } }
-    return true
 }
 
 proc parts(o, d) {
@@ -236,11 +231,11 @@ proc eject(o, name) { return let_go(o, stick(o, name).name, false) }
 
 proc let_go(o, name, force) {
     for [device, at] in o.mounts() {
-        if not is_on(below(o, device), name) { continue }
+        if not targets.is_on(below(o, device), name) { continue }
         alloc why := o.unmount(at, force)
         if why != "" { panic(f"{at}: {why}") }
     }
-    for c in o.opened() { if is_on("/dev/" + c.on, name) { o.crypt("close " + c.name) } }
+    for c in o.opened() { if targets.is_on("/dev/" + c.on, name) { o.crypt("close " + c.name) } }
     return none
 }
 
@@ -249,7 +244,7 @@ proc let_go(o, name, force) {
 proc close_all(o) {
     alloc left := []
     for s in sticks(o) {
-        if s.use != "" or length([c for c in o.opened() if is_on("/dev/" + c.on, s.name)]) == 0 { continue }
+        if s.use != "" or length([c for c in o.opened() if targets.is_on("/dev/" + c.on, s.name)]) == 0 { continue }
         try { let_go(o, s.name, true) } except e { append(left, f"{s.name}: {reason(e)}") }
     }
     return left
@@ -272,13 +267,16 @@ alloc LARGE := 34_359_738_368             # 32 GiB
 proc usual(size) { return size > LARGE ? "exfat" : "fat32" }
 
 # What a new stick needs at least: FAT32 cannot be smaller, and nobody has smaller sticks.
-proc room(encrypted) { return (encrypted ? 56 : 40) * 1_048_576 }
+# With large sectors it has larger clusters, and as many of them.
+proc least(encrypted, sector) { return ((sector == 512 ? 40 : 264) + (encrypted ? 16 : 0)) * 1_048_576 }
+
+alloc TOO_SMALL := "The stick is too small for that"
 
 # "" or why this cannot be done.
 proc fault(size, label, password) {
     alloc why := fat32.label_fault(label)
     if why != "" { return f"The name: {why}" }
-    if size < room(password != none) { return "The stick is too small for that" }
+    if size < least(password != none, 512) { return TOO_SMALL }
     if password != none {
         why := passwords.length_fault(password)
         if why != "" { return f"The password: {why}" }
@@ -294,10 +292,13 @@ proc format(o, held, name, kind, label, password, say) {
     alloc s := stick(o, name)
     alloc why := fault(s.size, label, password)
     if why != "" { panic(why) }
+    if s.size < least(password != none, s.sector) { panic(TOO_SMALL) }
     if not (kind in KINDS) { panic(f"There is nothing called {kind}") }
+    if kind == "fat32" and s.size > fat32.most(s.sector) { panic("FAT32 cannot be as large as this stick, exFAT can") }
     eject(o, name)
     alloc count := (s.size // SECTOR - FIRST) // FIRST * FIRST
-    if count > MOST - FIRST { count := MOST - FIRST }
+    alloc most := MOST * (s.sector // SECTOR) - FIRST
+    if count > most { count := most }
     alloc key := none
     alloc disk := o.change(name, s.size)
     try {
@@ -312,11 +313,11 @@ proc format(o, held, name, kind, label, password, say) {
         } else {
             key := luks.make(disk, FIRST * SECTOR, string_bytes(password), o.cost(), {})
         }
-        disk.write(0, begin(count, key != none ? OTHER : (kind == "exfat" ? EXFAT : FAT)))
+        disk.write(0, begin(s.sector // SECTOR, count, key != none ? OTHER : (kind == "exfat" ? EXFAT : FAT)))
     } finally { disk.close() }
     if key == none { return files_of(o, name + "1") }
 
-    alloc inside := unlock(o, name + "1", luks.FIRST, key)
+    alloc inside := unlock(o, name + "1", luks.FIRST, key, s.sector)
     alloc room := count - luks.FIRST // SECTOR
     try {
         disk := o.change(inside, room * SECTOR)
@@ -338,14 +339,14 @@ proc empty(o, disk, first, count, kind, label, say) {
 }
 
 # The first sector: a table with one partition, and a program that asks a BIOS for the
-# next disk.
-proc begin(count, type) {
+# next disk. A sector has `each` times 512 bytes.
+proc begin(each, count, type) {
     alloc b := bytes_repeat(0, SECTOR)
     fs.put_bytes(b, 0, [0xCD, 0x18, 0xF4, 0xEB, 0xFD])
     fs.put_bytes(b, 440, random_bytes(4))
     fs.put_bytes(b, 446, [0, 0xFE, 0xFF, 0xFF, type, 0xFE, 0xFF, 0xFF])
-    fs.put32(b, 454, FIRST)
-    fs.put32(b, 458, count)
+    fs.put32(b, 454, FIRST // each)
+    fs.put32(b, 458, count // each)
     fs.put_bytes(b, 510, [0x55, 0xAA])
     return b
 }
