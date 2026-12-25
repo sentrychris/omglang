@@ -1,12 +1,11 @@
 # tools/os/kernel/local.omg
 #
-# Sockets between programs on this machine (raw-mode x86-64): AF_UNIX, streams
-# only. A program gives one a name with bind, which is a path, and others
-# connect to that name.
+# Sockets between programs on this machine (raw-mode x86-64): AF_UNIX. A program
+# gives one a name with bind, which is a path, and others connect to that name.
 #
-# Two sockets that are connected have a pipe in each direction (pipe.omg), and
+# Two streams that are connected have a pipe in each direction (pipe.omg), and
 # those do nearly all the work: waiting, the end when the other side has gone,
-# and SIGPIPE.
+# and SIGPIPE. Those that keep messages apart are in local_msg.omg.
 #
 # A socket stays for as long as the program that makes a call has it open. Any
 # other one can be closed at any moment, and is gone then: whoever looks at one
@@ -34,7 +33,14 @@ alloc LS_PASS          := 240             # LP_*
 alloc LS_FOUND         := 248             # for flying_collect in rights.omg: in how many notes it is,
 alloc LS_OF            := 256             # its open file
 alloc LS_REACHED       := 264             # and whether somebody can get at it
-alloc LS_SIZE          := 272
+alloc LS_TYPE          := 272             # SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET
+alloc LS_MSGS          := 280             # messages that wait to be read, for the latter two:
+alloc LS_COUNT         := 288             # how many
+alloc LS_HELD          := 296             # and how much they take
+alloc LS_SHUT          := 304             # 1: reads no more, 2: writes no more, 3: both
+alloc LS_ERROR         := 312             # what the next call is told, once
+alloc LS_LOST          := 320             # 1: its partner has gone
+alloc LS_SIZE          := 328
 
 alloc LP_CREDS         := 1               # SO_PASSCRED: it wants to know who sends
 alloc LP_WAITS         := 2               # nobody has accepted it yet
@@ -50,12 +56,13 @@ alloc EALREADY         := 114
 
 alloc local_list       := 0
 
-proc local_new() {
+proc local_new(type) {
     alloc s := kcalloc(LS_SIZE)
     if s != 0 {
         __poke16(s + LS_NAME, 1)                # AF_UNIX, and no name
         __poke64(s + LS_NAME_LEN, 2)
         __poke64(s + LS_MODE, 0x1FF)
+        __poke64(s + LS_TYPE, type)
         alloc flags := hal_irq_save()
         __poke64(s + LS_ALL, local_list)
         local_list := s
@@ -67,6 +74,9 @@ proc local_new() {
 # A pipe in each direction for a new socket, which has the near ends. Returns 0
 # if there is not enough memory.
 proc local_pipes(s) {
+    if local_is_stream(s) == 0 {
+        return 1                                # it needs none
+    }
     alloc rx := pipe_new()
     alloc tx := pipe_new()
     if rx == 0 or tx == 0 {
@@ -109,14 +119,20 @@ proc local_close(s) {
     hal_irq_restore(flags)
     loop c != 0 {
         alloc next := __peek64(c + LS_NEXT)
-        __poke64(__peek64(c + LS_TX) + PIPE_ERROR, ECONNRESET)
+        if local_is_stream(c) {
+            __poke64(__peek64(c + LS_TX) + PIPE_ERROR, ECONNRESET)
+        } elif __peek64(c + LS_PEER) != 0 {
+            __poke64(__peek64(c + LS_PEER) + LS_ERROR, ECONNRESET)
+        }
         local_close(c)
         c := next
     }
     if was == LS_LISTENS {
         sched_wake(CHAN_LOCAL)
     }
-    if was == LS_CONNECTED {
+    if local_is_stream(s) == 0 {
+        msg_close(s)
+    } elif was == LS_CONNECTED {
         flags := hal_irq_save()
         __poke64(__peek64(s + LS_RX) + PIPE_READERS, 0)
         alloc peer := __peek64(s + LS_PEER)
@@ -206,15 +222,18 @@ proc local_file(p, at, len) {
     return fs_socket_find(__peek64(p + P_CWD), at + 2)
 }
 
-# Who listens at that name, or 0. With interrupts off.
-proc local_listener(at, len, file) {
+# Who listens at that name, or 0, or an error. With interrupts off.
+proc local_listener(at, len, file, type) {
     alloc s := local_list
     loop s != 0 {
+        if file != 0 and __peek64(s + LS_FILE) == file and __peek64(s + LS_TYPE) != type {
+            return 0 - EPROTOTYPE
+        }
         if __peek64(s + LS_STATE) == LS_LISTENS and __peek64(s + LS_FILE) == file {
             if file != 0 {
                 return s
             }
-            if __peek64(s + LS_NAME_LEN) == len {
+            if __peek64(s + LS_NAME_LEN) == len and __peek64(s + LS_TYPE) == type {
                 if __memcmp(s + LS_NAME, at, len) == 0 {
                     return s
                 }
@@ -225,12 +244,13 @@ proc local_listener(at, len, file) {
     return 0
 }
 
-# Whether a socket has this name, which is not on the disk. With interrupts off.
-proc local_name_taken(at, len) {
+# Whether a socket of the type has this name, which is not on the disk. With interrupts
+# off.
+proc local_name_taken(at, len, type) {
     alloc s := local_list
     loop s != 0 {
         # The accepted ones have the name of the one that listened.
-        if __peek64(s + LS_NAME_LEN) == len and __peek64(s + LS_FILE) == 0 and __peek64(s + LS_STATE) != LS_CONNECTED {
+        if __peek64(s + LS_NAME_LEN) == len and __peek64(s + LS_FILE) == 0 and __peek64(s + LS_TYPE) == type and __peek64(s + LS_STATE) != LS_CONNECTED {
             if __memcmp(s + LS_NAME, at, len) == 0 {
                 return 1
             }
@@ -248,8 +268,11 @@ proc local_bind(p, s, uaddr, len) {
     if len < 0 {
         return len
     }
-    if __peek64(s + LS_NAME_LEN) > 2 or len <= 2 {
-        return 0 - EINVAL                       # it has one, or this is none
+    if __peek64(s + LS_NAME_LEN) > 2 {
+        return 0 - EINVAL                       # it has one
+    }
+    if len == 2 {
+        return local_name_any(s)
     }
     alloc file := 0
     if __peek8(buf + 2) != 0 {
@@ -262,7 +285,7 @@ proc local_bind(p, s, uaddr, len) {
     alloc flags := hal_irq_save()
     if __peek64(s + LS_NAME_LEN) > 2 {
         r := 0 - EINVAL                         # another program was faster
-    } elif file == 0 and local_name_taken(buf, len) != 0 {
+    } elif file == 0 and local_name_taken(buf, len, __peek64(s + LS_TYPE)) != 0 {
         r := 0 - EADDRINUSE
     } else {
         __poke64(s + LS_FILE, file)
@@ -279,6 +302,9 @@ proc local_bind(p, s, uaddr, len) {
 # === Connecting =============================================================
 
 proc local_listen(p, s, backlog) {
+    if __peek64(s + LS_TYPE) == SOCK_DGRAM {
+        return 0 - EOPNOTSUPP
+    }
     backlog := (backlog << 32) >> 32
     if backlog < 0 or backlog > 128 { backlog := 128 }
     alloc r := 0 - EINVAL
@@ -298,6 +324,9 @@ proc local_listen(p, s, backlog) {
 
 # The connection is there at once. The other side finds it when it accepts.
 proc local_connect(p, s, until, uaddr, len) {
+    if __peek64(s + LS_TYPE) == SOCK_DGRAM {
+        return msg_connect(p, s, uaddr, len)
+    }
     alloc at := kcalloc(LOCAL_ADDR_MAX + 2)
     if at == 0 {
         return 0 - ENOMEM
@@ -320,12 +349,12 @@ proc local_connect_to(p, s, until, at, len) {
     if state == LS_CONNECTED { return 0 - EISCONN }
     if state == LS_CONNECTS { return 0 - EALREADY }
     # This one will be accepted.
-    alloc other := local_new()
+    alloc other := local_new(__peek64(s + LS_TYPE))
     alloc r := 0 - ENOMEM
     if other != 0 {
         if local_pipes(other) != 0 {
             r := local_call(p, s, other, until, at, len)
-            if r < 0 {
+            if r < 0 and local_is_stream(s) {
                 pipe_drop(__peek64(other + LS_RX))
                 pipe_drop(__peek64(other + LS_TX))
             }
@@ -348,8 +377,10 @@ proc local_call(p, s, other, until, at, len) {
         alloc r := 0 - ECONNREFUSED
         alloc again := 0
         alloc flags := hal_irq_save()
-        alloc l := local_listener(at, len, file)
-        if l != 0 {
+        alloc l := local_listener(at, len, file, __peek64(s + LS_TYPE))
+        if l < 0 {
+            r := l
+        } elif l != 0 {
             r := 0 - EAGAIN
             if __peek64(l + LS_WAITING) <= __peek64(l + LS_BACKLOG) {
                 r := 0
@@ -392,6 +423,9 @@ proc local_call(p, s, other, until, at, len) {
 # The descriptor of the next connection.
 proc local_accept(p, d, until, uaddr, ulen, new_flags) {
     alloc s := __peek64(d + FD_FILE)
+    if __peek64(s + LS_TYPE) == SOCK_DGRAM {
+        return 0 - EOPNOTSUPP
+    }
     if __peek64(s + LS_STATE) != LS_LISTENS {
         return 0 - EINVAL
     }
@@ -437,15 +471,31 @@ proc local_accept(p, d, until, uaddr, ulen, new_flags) {
     return fd
 }
 
+# What kind of local socket a program gets, or an error.
+proc local_type(type, proto) {
+    type := type & 15
+    if proto != 0 and proto != AF_LOCAL {
+        return 0 - EPROTONOSUPPORT
+    }
+    if type == SOCK_RAW {
+        return SOCK_DGRAM
+    }
+    if type == SOCK_STREAM or type == SOCK_DGRAM or type == SOCK_SEQPACKET {
+        return type
+    }
+    return 0 - ESOCKTNOSUPPORT
+}
+
 proc sys_socketpair(p, domain, type, proto, ufds) {
     if domain != 1 {
         return 0 - EOPNOTSUPP
     }
-    if (type & 15) != SOCK_STREAM {
-        return 0 - ESOCKTNOSUPPORT
+    alloc kind := local_type(type, proto)
+    if kind < 0 {
+        return kind
     }
-    alloc a := local_new()
-    alloc b := local_new()
+    alloc a := local_new(kind)
+    alloc b := local_new(kind)
     alloc r := 0 - ENOMEM
     alloc one := -1
     if a != 0 and b != 0 {
@@ -510,6 +560,9 @@ proc local_recv(p, s, until, ubuf, n, skip, got) {
 # 0: read no more; 1: write no more; 2: both. The pipes stay until the socket is
 # closed.
 proc local_shutdown(s, how) {
+    if local_is_stream(s) == 0 {
+        return msg_shutdown(s, how)
+    }
     if __peek64(s + LS_STATE) != LS_CONNECTED {
         return 0 - ENOTCONN
     }
@@ -523,6 +576,9 @@ proc local_shutdown(s, how) {
 # In the bits of poll.
 proc local_poll(s) {
     alloc state := __peek64(s + LS_STATE)
+    if state != LS_LISTENS and local_is_stream(s) == 0 {
+        return msg_poll(s)
+    }
     if state == LS_LISTENS {
         return (__peek64(s + LS_QUEUE) != 0) * POLL_IN
     }
