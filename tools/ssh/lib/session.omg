@@ -1,0 +1,216 @@
+;;;omg
+
+# tools/ssh/lib/session.omg: a connection to a server, and everything that goes on at the
+# same time
+#
+#     alloc s := session.Session(in, out, link)
+#     s.wait()                    # the next message that is not about a channel
+#     s.add(end)                  # something that takes part, see Stream
+#     s.step(ms)                  # let whatever can happen do so, wait up to ms
+#
+# Nothing here waits for one thing only: a program that writes much and reads
+# little does not hold up the rest.
+
+import "../../unix/lib/cmd.omg" as cmd
+import "channels.omg" as channels
+import "wire.omg" as wire
+
+alloc PIECE := 65536
+alloc MUCH := 1024 * 1024           # what may wait for the other side before we read no more
+
+class Session {
+    # `in_` and `out_` may be the same socket.
+    proc init(in_, out_, link) {
+        self.in_ := in_
+        self.out_ := out_
+        self.link := link
+        self.channels := channels.Channels(link, {})
+        self.inbox := []
+        self.early := false         # nobody is in yet: all goes to the inbox
+        self.ends := []
+        self.left := []             # was taken from the link and is not sent
+        self.at := 0
+        self.over := false          # the other side has closed the connection
+        self.heard := clock_ms()
+        if in_ == out_ { tcp_nonblocking(in_, true) }
+    }
+
+    proc add(end) {
+        append(self.ends, end)
+        return end
+    }
+
+    proc _busy() { return length(self.left) > 0 or length(self.link.out) > 0 }
+
+    proc _flush() {
+        loop self._busy() {
+            if self.at == length(self.left) {
+                self.left := wire.joined(self.link.out)
+                self.link.out := []
+                self.at := 0
+            }
+            # a pipe takes this much without making us wait
+            alloc n := 0
+            if self.in_ == self.out_ {
+                n := tcp_write(self.out_, self.left, self.at)
+            } else {
+                n := tcp_write(self.out_, self.left[self.at:self.at + 4096])
+            }
+            self.at += n
+            if self.at < length(self.left) { return none }
+            self.left := []
+            self.at := 0
+            if self.in_ != self.out_ { return none }
+        }
+        return none
+    }
+
+    proc waiting() {
+        alloc n := length(self.left) - self.at
+        for p in self.link.out { n += length(p) }
+        return n
+    }
+
+    # Lets everything go on that can, and waits up to `ms` for something to do,
+    # with a negative number for as long as it takes.
+    proc step(ms) {
+        if self._busy() { self._flush() }
+        alloc reads := self.over ? [] : [self.in_]
+        alloc writes := self._busy() ? [self.out_] : []
+        alloc crowded := self.waiting() > MUCH
+        for e in self.ends {
+            if not crowded and e.reads() { append(reads, e.source) }
+            if e.writes() { append(writes, e.sink) }
+        }
+        if length(reads) + length(writes) == 0 and ms < 0 { return none }
+        alloc [r, w] := tcp_poll(reads, writes, ms)
+        if not self.over and self.in_ in r { self._read() }
+        for e in self.ends[:] {
+            if e.source != none and e.source in r and e.reads() { e.read() }
+            if e.sink != none and e.sink in w and e.writes() { e.write() }
+        }
+        self.ends := [e for e in self.ends if not e.over]
+        if self._busy() { self._flush() }
+        return none
+    }
+
+    proc _read() {
+        alloc b := tcp_read(self.in_, PIECE)
+        if b == false { return none }
+        if length(b) == 0 {
+            self.over := true
+            self.channels.lost()
+            return none
+        }
+        self.heard := clock_ms()
+        self.link.feed(b)
+        loop true {
+            alloc m := self.link.next()
+            if m == none { return none }
+            if self.early or not self.channels.take(m) { append(self.inbox, m) }
+        }
+    }
+
+    # The next message that is about something else than channels, or none when
+    # the connection has ended.
+    proc wait() {
+        loop length(self.inbox) == 0 {
+            if self.over { return none }
+            self.step(-1)
+        }
+        return list_pop(self.inbox, 0)
+    }
+
+    proc close() {
+        # what was said last should still arrive
+        alloc until := clock_ms() + 1000
+        try {
+            loop self._busy() and not self.over and clock_ms() < until {
+                tcp_poll([], [self.out_], 100)
+                self._flush()
+            }
+        } except e { }
+        try { tcp_close(self.in_) } except e { }
+        if self.in_ != self.out_ { try { tcp_close(self.out_) } except e { } }
+        self.over := true
+        return none
+    }
+}
+
+# Joins a channel to handles of this machine: what comes from `source` goes over
+# the channel, its data goes to `sink`. Either may be none. `piece` is how much
+# `sink` takes at once when it is ready, without making us wait.
+class Stream {
+    proc init(ch, source, sink, piece, kind) {
+        self.ch := ch
+        self.source := source
+        self.sink := sink
+        self.piece := piece
+        self.kind := kind           # what of the channel goes to the sink: 0 data, 1 errors
+        self.says := 0              # what the source is for the other side: 0 data, 1 errors
+        self.waits := []
+        self.at := 0
+        self.last := false          # no more will come over the channel
+        self.over := false
+        self.filter := none         # looks at what is read here before it is sent
+        self.on_end := none         # called when the source is at its end, instead of saying so
+        self.on_done := none        # called when all has been written after the last
+        self.on_lost := none        # called when nobody reads what the sink gets
+        self.done := false          # all has been written after the last
+        self.leaves := false        # with both directions at their end, close the channel
+    }
+    proc reads() { return self.source != none and not self.ch.full() and not self.ch.last }
+    proc writes() { return self.sink != none and length(self.waits) > 0 }
+    proc read() {
+        alloc b := none
+        try { b := tcp_read(self.source, PIECE) } except e { b := to_bytes([]) }
+        if b == false { return none }
+        if length(b) == 0 {
+            self.source := none
+            if self.on_end != none { return self.on_end() }
+            return self.leaves and self.done ? self.ch.leave() : self.ch.finish()
+        }
+        if self.filter != none { b := self.filter(b) }
+        return self.ch.send(b, self.says)
+    }
+    proc take(b) {
+        if self.sink == none { return self.ch.used(length(b)) }
+        append(self.waits, b)
+        return none
+    }
+    # Nothing more comes for the sink.
+    proc finish() {
+        self.last := true
+        if length(self.waits) == 0 { self._done() }
+        return none
+    }
+    proc _done() {
+        self.done := true
+        if self.on_done != none { self.on_done() }
+        if self.leaves and self.source == none { self.ch.leave() }
+        return none
+    }
+    proc write() {
+        alloc b := self.waits[0]
+        alloc n := 0
+        try {
+            n := self.piece >= length(b) and self.at == 0 ? tcp_write(self.sink, b) : tcp_write(self.sink, b[self.at:self.at + self.piece])
+        } except e {
+            # Nobody reads it any more.
+            self.sink := none
+            for w in self.waits { self.ch.used(length(w) - self.at)  self.at := 0 }
+            self.waits := []
+            if self.on_lost != none { self.on_lost() }
+            if self.last { self._done() }
+            return none
+        }
+        self.at += n
+        self.ch.used(n)
+        if self.at == length(b) {
+            list_pop(self.waits, 0)
+            self.at := 0
+            if self.last and length(self.waits) == 0 { self._done() }
+        }
+        return none
+    }
+}
