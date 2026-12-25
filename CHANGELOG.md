@@ -23,6 +23,21 @@ requests have the rest.
   the scheduler on purpose to show that it can fail (#137).
 - The tests of OMG-Craft, OMG-GPT and Pulse run in CI, and OMG-DOOM has
   some (#139).
+- [`tools/desktop/`](tools/desktop/README.md): a window server written in
+  OMG. It shows the windows of OMG programs side by side, unchanged, with
+  frames, four keyboard layouts and a clipboard, in a window on Linux or
+  driven by a script with no screen. The first part of a desktop made of
+  programs ([ADR 4](docs/adr/0004-the-desktop-is-programs.md)).
+- [`tools/draw/`](tools/draw/README.md): one drawing library for every
+  program with a window, with kerning, smooth shapes, shadows, pointers,
+  and fonts that come with OMG (#147).
+- OMG OS protects its memory, and a fault ends one task instead of the
+  machine (#142).
+- OMG OS finds SATA disks, and so has files on QEMU's `q35` board (#141).
+- The browser's cryptography is checked against 5,117 questions of
+  Project Wycheproof (#146).
+- Raw mode has what a kernel needs, and
+  [a guide for programs of your own](docs/12-raw-mode.md) (#145).
 - `scripts/check-bin.sh`, and so CI, fails when `bin/std` is not a copy
   of `std/`.
 
@@ -43,6 +58,13 @@ requests have the rest.
   that the others refuse (#138).
 - OMG-DOOM: a door no longer closes on an enemy, and the light of a
   keycard goes when the card is taken (#139).
+- Large dicts are fast in C builds, which compared each key with all the
+  others (#145).
+- The browser refuses certificate chains that `openssl` refuses too: an
+  authority that may not sign, limits to certain names, signatures in
+  forms that the standards do not allow (#146).
+- OMG OS refuses to save a file that does not fit, instead of saving a
+  part of it (#142).
 - OMG OS no longer gives up on a disk that takes a second to write out
   its cache, which lost the file being saved.
 - The website builds again. It had failed since 2026-12-08, when a page

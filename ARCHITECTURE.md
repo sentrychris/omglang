@@ -59,9 +59,16 @@ One program in kernel mode, in one address space.
  boot                     two stages from the BIOS, written as bytes by build_os.omg
 ```
 
-Three things follow from that shape. A program built with `omg` cannot
-run on it. A fault anywhere stops the machine. An application that is
-slow holds up the whole desktop.
+Two things follow from that shape. A program built with `omg` cannot run
+on it, and an application that is slow holds up the whole desktop. A
+fault ends only the task that made it: address 0 is not mapped, and no
+page is both writable and executable. That protects from mistakes and
+not from hostile code, since all of it runs in kernel mode.
+
+All of the memory is mapped once more in the lower half of the address
+space, from entry 128 of the topmost page table on, because raw mode
+compares signed numbers. Drivers wait on numbered channels: 16 to 31 are
+the network's, 32 to 47 the disks'.
 
 ## OMG OS as it is going to be
 

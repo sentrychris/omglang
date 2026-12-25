@@ -14,6 +14,7 @@ replaced it.
 | [7](0007-omg-runs-machine-code.md) | `omg foo.omg` runs machine code, in its own process | accepted |
 | [8](0008-layouts-in-raw-mode.md) | Raw mode names what is where in memory | accepted |
 | [4](0004-the-desktop-is-programs.md) | The desktop is ordinary programs that speak what OMG programs already speak | accepted, not built yet |
+| [4](0004-the-desktop-is-programs.md) | The desktop is ordinary programs that speak what OMG programs already speak | accepted; the window server is built |
 
 To add one, copy the headings of a page here: *Context*, *Decision*,
 *Why not something else*, *Consequences*. Keep it to a page.
