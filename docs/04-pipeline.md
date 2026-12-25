@@ -314,8 +314,11 @@ processor little ([10-video.md](10-video.md#how-fast-it-is)).
 
 Three things follow for anyone writing OMG that has to be quick:
 
-- Put a hot loop in a proc. Code at the top level of a file gets only
-  the careful version, because any proc may assign a global.
+- A loop at the top level of a file is as quick as one in a proc if it
+  computes with variables that no proc reads or assigns. A global that a
+  proc works with as well is looked up and tested each time, because the
+  proc may assign it. Outside of its loops the top level is there once,
+  in the careful version: it runs only once.
 - A variable that holds an Int everywhere in a loop is cheap. One that
   is sometimes a Float, or a list of Floats, runs the loop in the
   careful version: correct, and no slower than before, but no faster.
