@@ -39,9 +39,11 @@
 #  10. HD Audio: QEMU records what the machine plays, and tests/os/tones.omg says
 #      which notes are in the recording.
 #  11. A program that the kernel starts as the first one, /bin/init.
-#  12. A fault in the kernel itself stops the machine and says why, on COM1
+#  12. Machines with other processors and firmware find their ACPI tables or do
+#      without, restart, and go off when somebody presses the power button.
+#  13. A fault in the kernel itself stops the machine and says why, on COM1
 #      and on the screen.
-#  13. The test can fail: a kernel that is broken on purpose is reported.
+#  14. The test can fail: a kernel that is broken on purpose is reported.
 #
 # These parts run side by side (OMG_TEST_JOBS), and some of them start several
 # machines at once.
@@ -139,6 +141,16 @@ osb_stop() {
     exec 9>&-
     wait "$OSB_PID" 2>/dev/null
     return 0
+}
+
+# osb_off <label>: the machine has to switch itself off.
+osb_off() {
+    if osb_gone; then
+        pass "$1"
+    else
+        fail "$1" "$(osb_tail "$OSB_LOG")"
+        osb_stop
+    fi
 }
 
 # osb_gone: wait until the machine has switched itself off.
@@ -752,12 +764,7 @@ osb_wait '^\[TERM\] still here$' 2
 assert_eq "the file is still there after the reboot" "0" "$?"
 
 osb_type "shutdown"
-if osb_gone; then
-    pass "shutdown powers the machine off"
-else
-    fail "shutdown powers the machine off" "$(osb_tail "$OSB_LOG")"
-    osb_stop
-fi
+osb_off "shutdown powers the machine off"
 
 # A triple fault restarts the machine without a word on COM1, so the count of
 # boots is what shows one.
@@ -1338,6 +1345,46 @@ osb_power > "$OSB_W/power.res"
 osb_report power 2
 }
 
+# === Power ==================================================================
+# osb_acpi <name> [qemu options...]: a machine for one of these checks.
+osb_acpi() {
+    local name="$1"
+    shift
+    osb_start "$name" "$osb_img" -snapshot "$@" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+}
+
+osb_part_acpi() {
+section "OMG-OS: what the ACPI tables say, and the power button"
+
+osb_acpi acpi_pc -M pc -smp 3
+assert_contains "finds three processors on a PC board" "(0 bad), 3 processors, 1 I/O APICs, off=1" "$(cat "$OSB_LOG")"
+osb_monitor "system_powerdown"
+osb_off "the power button switches it off"
+
+osb_acpi acpi_q35 -M q35 -smp 2
+assert_contains "finds two processors on a Q35 board" "(0 bad), 2 processors, 1 I/O APICs, off=1 restart=1" "$(cat "$OSB_LOG")"
+osb_type "acpi"
+osb_wait '^\[TERM\] The power button shuts the system down'
+assert_contains "acpi lists the tables" "[TERM] APIC  at 0x" "$(cat "$OSB_LOG")"
+osb_type "reboot"
+osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "restarts through the reset register" "0" "$?"
+osb_type "shutdown"
+osb_off "and shutdown switches it off"
+
+osb_acpi acpi_none -M pc,acpi=off
+assert_contains "does without the tables" "ACPI: no tables" "$(cat "$OSB_LOG")"
+osb_type "reboot"
+osb_wait '^\[OMG-OS\] Desktop ready' 2
+assert_eq "restarts without them" "0" "$?"
+osb_type "shutdown"
+osb_wait '^\[OMG-OS\] This machine did not switch itself off'
+assert_eq "and says when it cannot switch itself off" "0" "$?"
+osb_stop
+}
+
 # === Network cards ==========================================================
 osb_part_network() {
 section "OMG-OS: every network card it has a driver for"
@@ -1555,7 +1602,7 @@ assert_contains "and HD Audio is the one that plays" "HD Audio (codec=" "$(cat "
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat power network uefi sound panic broken
+side_by_side osb_part main programs spawn screen first terminal files machines sata nvme usb sticks fat power acpi network uefi sound panic broken
 
 trap - PIPE
 fi

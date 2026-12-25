@@ -1,0 +1,773 @@
+# tools/os/kernel/acpi.omg
+#
+# What the firmware says about the machine, in the ACPI tables: how to switch
+# it off and restart it, the power button, its processors and its interrupt
+# controllers.
+#
+# The tables are the firmware's and may be wrong, so nothing in them is
+# followed before it has been checked: a table has to lie where the kernel can
+# read it, have a sensible length, and add up to its checksum.
+#
+# Part of the tables is a program (AML) that a full ACPI system would run. The
+# kernel does not. It only looks for the one thing in it that switching off
+# needs, the package \_S5, by the pattern of its bytes.
+
+alloc ACPI_RSDP_SIG     := 0x2052545020445352        # "RSD PTR "
+alloc ACPI_HDR          := 36                        # what every table starts with
+alloc ACPI_LEN_MAX      := 0x400000
+alloc ACPI_LOW_TABLES   := 0x0009F000                # mapped below 1 MiB (vmm_init)
+alloc ACPI_LOW_END      := 0x00100000
+
+# Signatures, as __peek32 reads them.
+alloc SIG_FACP          := 0x50434146                # the "fixed" table, FADT
+alloc SIG_APIC          := 0x43495041                # interrupt controllers, MADT
+alloc SIG_DSDT          := 0x54445344
+alloc SIG_SSDT          := 0x54445353
+
+alloc PM1_SCI_EN        := 0x0001                    # in the control register
+alloc PM1_SLP_TYP       := 0x1C00
+alloc PM1_SLP_EN        := 0x2000
+alloc PM1_PWRBTN        := 0x0100                    # in status and enable
+alloc FADT_PWR_BUTTON   := 0x00000010                # the button is not a fixed one
+alloc FADT_RESET        := 0x00000400
+alloc FADT_REDUCED      := 0x00100000                # has none of these registers
+
+alloc ACPI_CPU_MAX      := 64
+alloc ACPI_IOAPIC_MAX   := 8
+
+# === What Was Found =========================================================
+
+alloc acpi_root         := 0               # XSDT or RSDT, 0: no ACPI
+alloc acpi_root_step    := 4               # bytes for each address in it
+alloc acpi_fadt         := 0
+alloc acpi_bad          := 0               # tables that failed a check
+alloc acpi_s5a          := -1              # what "off" is called, -1: unknown
+alloc acpi_s5b          := -1
+
+alloc acpi_cpu_count    := 0               # processors that can be used
+alloc acpi_cpus         := 0               # their local APIC ids
+alloc acpi_lapic        := 0               # physical address
+alloc acpi_ioapic_count := 0
+alloc acpi_ioapics      := 0               # id, physical address, first interrupt
+alloc acpi_irqs         := 0               # for the 16 old lines: interrupt, flags
+
+alloc acpi_button_on    := 0               # 1: the power button tells the kernel
+alloc acpi_button       := 0               # 1: somebody pressed it
+
+# === Finding and Checking ===================================================
+
+# Where the kernel can read `len` bytes of physical memory, or 0.
+proc acpi_at(phys, len) {
+    if phys < 0 or len <= 0 or phys + len > 0x100000000 {
+        return 0
+    }
+    if phys >= 0x400000 {
+        return phys_to_virt(phys)
+    }
+    if phys >= ACPI_LOW_TABLES and phys + len <= ACPI_LOW_END {
+        return phys
+    }
+    return 0
+}
+
+proc acpi_sums_to_0(p, len) {
+    alloc sum := 0
+    alloc end := p + len
+    loop p < end {
+        sum += __peek8(p)
+        p += 1
+    }
+    return (sum & 0xFF) == 0
+}
+
+# A table, checked, or 0. A `sig` of 0 takes any.
+proc acpi_check(phys, sig) {
+    alloc t := acpi_at(phys, ACPI_HDR)
+    if phys == 0 {
+        return 0
+    }
+    if t != 0 {
+        alloc len := __peek32(t + 4)
+        if len >= ACPI_HDR and len <= ACPI_LEN_MAX and acpi_at(phys, len) != 0 {
+            if (sig == 0 or __peek32(t) == sig) and acpi_sums_to_0(t, len) {
+                return t
+            }
+        }
+    }
+    acpi_bad += 1
+    return 0
+}
+
+proc acpi_table_count() {
+    if acpi_root == 0 {
+        return 0
+    }
+    return __udiv(__peek32(acpi_root + 4) - ACPI_HDR, acpi_root_step)
+}
+
+# The i-th address in the root table.
+proc acpi_table_phys(i) {
+    alloc at := acpi_root + ACPI_HDR + i * acpi_root_step
+    if acpi_root_step == 8 {
+        return __peek32(at) | (__peek32(at + 4) << 32)
+    }
+    return __peek32(at)
+}
+
+# The nth table (from 0) with this signature, checked, or 0.
+proc acpi_find(sig, nth) {
+    alloc i := 0
+    loop i < acpi_table_count() {
+        alloc phys := acpi_table_phys(i)
+        alloc t := acpi_at(phys, ACPI_HDR)
+        if t != 0 {
+            if __peek32(t) == sig {
+                if nth == 0 {
+                    return acpi_check(phys, sig)
+                }
+                nth -= 1
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+proc acpi_rsdp_good(p) {
+    return __peek64(p) == ACPI_RSDP_SIG and acpi_sums_to_0(p, 20) != 0
+}
+
+# The physical address of the first structure, which leads to all the others,
+# or 0. A UEFI loader hands it over; a BIOS has it on a multiple of 16 in its
+# data area below 640 KiB or in its ROM.
+proc acpi_find_rsdp() {
+    alloc given := __peek64(BOOT_INFO + 0x50)
+    if given != 0 {
+        alloc g := acpi_at(given, 20)
+        if g != 0 {
+            if acpi_rsdp_good(g) != 0 {
+                return given
+            }
+        }
+        acpi_bad += 1
+    }
+    alloc p := ACPI_LOW_TABLES
+    loop p < ACPI_LOW_END {
+        if p == 0x000A0000 {
+            p := 0x000E0000                 # the screen's memory lies between
+        }
+        if __peek64(p) == ACPI_RSDP_SIG {
+            if acpi_rsdp_good(p) != 0 {
+                return p
+            }
+        }
+        p += 16
+    }
+    return 0
+}
+
+# === Switching Off: \_S5 ====================================================
+
+# A number in AML at p, or -1.
+proc aml_number(p, end) {
+    if p >= end {
+        return -1
+    }
+    alloc op := __peek8(p)
+    if op == 0 or op == 1 {                 # ZeroOp, OneOp
+        return op
+    }
+    if op == 0x0A and p + 2 <= end {        # BytePrefix
+        return __peek8(p + 1)
+    }
+    if op == 0x0B and p + 3 <= end {        # WordPrefix
+        return __peek16(p + 1)
+    }
+    return -1
+}
+
+proc aml_number_size(op) {
+    if op == 0x0A {
+        return 2
+    }
+    if op == 0x0B {
+        return 3
+    }
+    return 1
+}
+
+# Look for Name(_S5, Package() {a, b, ...}) in a table with AML. The two
+# numbers go into the control registers to switch the machine off.
+proc acpi_read_s5(t) {
+    alloc p := t + ACPI_HDR + 1
+    alloc end := t + __peek32(t + 4)
+    loop p + 8 <= end {
+        # "_S5_" after NameOp, perhaps with a "\" in between.
+        if __peek32(p) == 0x5F35535F and (__peek8(p - 1) == 0x08 or (__peek8(p - 1) == 0x5C and __peek8(p - 2) == 0x08)) and __peek8(p + 4) == 0x12 {
+            # PackageOp, its length in 1 to 4 bytes, how many elements.
+            alloc q := p + 5 + 1 + __lsr(__peek8(p + 5), 6)
+            if q < end {
+                alloc n := __peek8(q)
+                alloc a := aml_number(q + 1, end)
+                if n > 0 and a >= 0 {
+                    alloc b := 0
+                    if n > 1 {
+                        b := aml_number(q + 1 + aml_number_size(__peek8(q + 1)), end)
+                    }
+                    if b >= 0 {
+                        acpi_s5a := a & 7
+                        acpi_s5b := b & 7
+                        return 1
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+    return 0
+}
+
+# === Processors and Interrupt Controllers ===================================
+
+proc acpi_add_cpu(id, flags) {
+    # Neither switched on nor able to be: only a place where one could be.
+    if (flags & 3) == 0 or acpi_cpu_count >= ACPI_CPU_MAX {
+        return 0
+    }
+    __poke64(acpi_cpus + acpi_cpu_count * 8, id)
+    acpi_cpu_count += 1
+    return 1
+}
+
+proc acpi_read_madt(t) {
+    alloc end := t + __peek32(t + 4)
+    if t + 44 > end {
+        return 0
+    }
+    acpi_lapic := __peek32(t + 36)
+    alloc p := t + 44
+    loop p + 2 <= end {
+        alloc type := __peek8(p)
+        alloc n := __peek8(p + 1)
+        if n < 2 or p + n > end {
+            acpi_bad += 1                   # what follows makes no sense
+            return 0
+        }
+        if type == 0 and n >= 8 {
+            acpi_add_cpu(__peek8(p + 3), __peek32(p + 4))
+        } elif type == 9 and n >= 16 {
+            acpi_add_cpu(__peek32(p + 4), __peek32(p + 8))
+        } elif type == 1 and n >= 12 and acpi_ioapic_count < ACPI_IOAPIC_MAX {
+            alloc e := acpi_ioapics + acpi_ioapic_count * 24
+            __poke64(e, __peek8(p + 2))
+            __poke64(e + 8, __peek32(p + 4))
+            __poke64(e + 16, __peek32(p + 8))
+            acpi_ioapic_count += 1
+        } elif type == 2 and n >= 10 and __peek8(p + 3) < 16 {
+            # One of the old lines is another interrupt here.
+            alloc o := acpi_irqs + __peek8(p + 3) * 16
+            __poke64(o, __peek32(p + 4))
+            __poke64(o + 8, __peek16(p + 8))
+        } elif type == 5 and n >= 12 {
+            acpi_lapic := __peek32(p + 4) | (__peek32(p + 8) << 32)
+        }
+        p += n
+    }
+    return 1
+}
+
+# === Reading It All =========================================================
+
+# Read the tables that start at this address and note what the kernel needs.
+# Returns 1 when there was a root table to follow.
+proc acpi_read(rsdp_phys) {
+    acpi_root := 0
+    acpi_fadt := 0
+    acpi_bad := 0
+    acpi_s5a := -1
+    acpi_s5b := -1
+    acpi_cpu_count := 0
+    acpi_ioapic_count := 0
+    acpi_lapic := 0
+    if acpi_cpus == 0 {
+        acpi_cpus := kcalloc(ACPI_CPU_MAX * 8 + ACPI_IOAPIC_MAX * 24 + 16 * 16)
+        if acpi_cpus == 0 {
+            return 0
+        }
+        acpi_ioapics := acpi_cpus + ACPI_CPU_MAX * 8
+        acpi_irqs := acpi_ioapics + ACPI_IOAPIC_MAX * 24
+    }
+    alloc i := 0
+    loop i < 16 {
+        __poke64(acpi_irqs + i * 16, i)
+        __poke64(acpi_irqs + i * 16 + 8, 0)
+        i += 1
+    }
+
+    alloc rsdp := acpi_at(rsdp_phys, 20)
+    if rsdp_phys == 0 or rsdp == 0 {
+        return 0
+    }
+    if acpi_rsdp_good(rsdp) == 0 {
+        acpi_bad += 1
+        return 0
+    }
+    if __peek8(rsdp + 15) >= 2 {
+        # Since ACPI 2.0 there is a root table with room for longer addresses.
+        if acpi_at(rsdp_phys, 36) != 0 and acpi_sums_to_0(rsdp, 36) != 0 {
+            acpi_root := acpi_check(__peek32(rsdp + 24) | (__peek32(rsdp + 28) << 32), 0x54445358)
+            acpi_root_step := 8
+        } else {
+            acpi_bad += 1
+        }
+    }
+    if acpi_root == 0 {
+        acpi_root := acpi_check(__peek32(rsdp + 16), 0x54445352)
+        acpi_root_step := 4
+    }
+    if acpi_root == 0 {
+        return 0
+    }
+
+    alloc madt := acpi_find(SIG_APIC, 0)
+    if madt != 0 {
+        acpi_read_madt(madt)
+    }
+    acpi_fadt := acpi_find(SIG_FACP, 0)
+    if acpi_fadt != 0 {
+        if __peek32(acpi_fadt + 4) < 116 {
+            acpi_bad += 1
+            acpi_fadt := 0
+        }
+    }
+    if acpi_fadt != 0 {
+        # The table with the AML hangs on the FADT, others with more of it on
+        # the root table.
+        alloc phys := acpi_field64(140)
+        if phys == 0 {
+            phys := __peek32(acpi_fadt + 40)
+        }
+        alloc aml := acpi_check(phys, SIG_DSDT)
+        if aml != 0 {
+            acpi_read_s5(aml)
+        }
+        i := 0
+        loop i < 32 and acpi_s5a < 0 {
+            aml := acpi_find(SIG_SSDT, i)
+            if aml != 0 {
+                acpi_read_s5(aml)
+            }
+            i += 1
+        }
+    }
+    return 1
+}
+
+# === Registers ==============================================================
+
+# Eight bytes of the FADT, or 0 when it is an old one that ends before them.
+proc acpi_field64(at) {
+    if at + 8 > __peek32(acpi_fadt + 4) {
+        return 0
+    }
+    return __peek32(acpi_fadt + at) | (__peek32(acpi_fadt + at + 4) << 32)
+}
+
+# The I/O port of a register block: `old` is the place of its 32-bit address
+# in the FADT, `new` that of the later form, which can also be in memory. 0
+# when there is none, or none in I/O space.
+proc acpi_port(old, new) {
+    if acpi_fadt == 0 {
+        return 0
+    }
+    if (__peek32(acpi_fadt + 112) & FADT_REDUCED) != 0 {
+        return 0
+    }
+    alloc port := __peek32(acpi_fadt + old)
+    if port == 0 and acpi_field64(new + 4) != 0 {
+        if __peek8(acpi_fadt + new) == 1 {
+            port := acpi_field64(new + 4)
+        }
+    }
+    if port < 0 or port > 0xFFFF {
+        return 0
+    }
+    return port
+}
+
+proc acpi_control_a() { return acpi_port(64, 172) }
+proc acpi_control_b() { return acpi_port(68, 184) }
+proc acpi_event_a() { return acpi_port(56, 148) }
+proc acpi_event_b() { return acpi_port(60, 160) }
+
+# Have the firmware hand the power registers over to the kernel. Returns 1
+# when they are.
+proc acpi_enable() {
+    alloc control := acpi_control_a()
+    if control == 0 {
+        return 0
+    }
+    if (__inw(control) & PM1_SCI_EN) != 0 {
+        return 1
+    }
+    alloc command := __peek32(acpi_fadt + 48)
+    alloc value := __peek8(acpi_fadt + 52)
+    if command == 0 or command > 0xFFFF or value == 0 {
+        return 0
+    }
+    __outb(command, value)
+    alloc looks := 3_000_000                # each about a microsecond
+    loop looks > 0 {
+        if (__inw(control) & PM1_SCI_EN) != 0 {
+            return 1
+        }
+        looks -= 1
+    }
+    return 0
+}
+
+# No interrupts from the general purpose events: only AML knows what they mean.
+proc acpi_quiet(port, len) {
+    alloc i := __lsr(len, 1)
+    loop port != 0 and i < len {
+        __outb(port + i, 0)
+        i += 1
+    }
+    return 0
+}
+
+# === The Power Button =======================================================
+
+proc acpi_take_button(event) {
+    if event == 0 {
+        return 0
+    }
+    if (__inw(event) & PM1_PWRBTN) == 0 {
+        return 0
+    }
+    __outw(event, PM1_PWRBTN)               # writing a one clears it
+    acpi_button := 1
+    return 1
+}
+
+proc acpi_on_irq() {
+    alloc seen := acpi_take_button(acpi_event_a()) + acpi_take_button(acpi_event_b())
+    if seen == 0 {
+        return 0
+    }
+    sched_wake(CHAN_DESKTOP)
+    return 1
+}
+
+# Be told about the power button instead of having the machine go off at once.
+proc acpi_button_init() {
+    if acpi_fadt == 0 {
+        return 0
+    }
+    alloc event := acpi_event_a()
+    alloc half := __lsr(__peek8(acpi_fadt + 88), 1)
+    if event == 0 or half < 2 or (__peek32(acpi_fadt + 112) & FADT_PWR_BUTTON) != 0 or acpi_enable() == 0 {
+        return 0
+    }
+    acpi_quiet(acpi_port(80, 220), __peek8(acpi_fadt + 92))
+    acpi_quiet(acpi_port(84, 232), __peek8(acpi_fadt + 93))
+    alloc event_b := acpi_event_b()
+    __outw(event, 0xFFFF)                   # forget what was before
+    if event_b != 0 {
+        __outw(event_b, 0xFFFF)
+    }
+    if irq_attach(__peek16(acpi_fadt + 46), acpi_on_irq) == 0 {
+        return 0
+    }
+    __outw(event + half, PM1_PWRBTN)
+    if event_b != 0 {
+        __outw(event_b + half, PM1_PWRBTN)
+    }
+    acpi_button_on := 1
+    return 1
+}
+
+# === Off and Restart ========================================================
+
+proc acpi_sleep(control, type) {
+    if control == 0 {
+        return 0
+    }
+    alloc v := (__inw(control) & ((PM1_SLP_TYP | PM1_SLP_EN) ^ 0xFFFF)) | (type << 10)
+    __outw(control, v)
+    __outw(control, v | PM1_SLP_EN)
+    return 0
+}
+
+# Switch the machine off. Returns when that did not work.
+proc acpi_power_off() {
+    if acpi_s5a < 0 or acpi_enable() == 0 {
+        return 0
+    }
+    acpi_sleep(acpi_control_a(), acpi_s5a)
+    acpi_sleep(acpi_control_b(), acpi_s5b)
+    alloc looks := 2_000_000
+    loop looks > 0 {
+        __io_wait()
+        looks -= 1
+    }
+    return 0
+}
+
+proc acpi_can_reset() {
+    if acpi_fadt == 0 {
+        return 0
+    }
+    if __peek32(acpi_fadt + 4) < 129 or (__peek32(acpi_fadt + 112) & FADT_RESET) == 0 {
+        return 0
+    }
+    alloc space := __peek8(acpi_fadt + 116)
+    alloc at := acpi_field64(120)
+    return (space == 1 and at > 0 and at <= 0xFFFF) or (space == 0 and at >= 0x400000 and acpi_at(at, 1) != 0)
+}
+
+# Restart the machine. Returns when that did not work.
+proc acpi_reset() {
+    if acpi_can_reset() == 0 {
+        return 0
+    }
+    alloc value := __peek8(acpi_fadt + 128)
+    alloc at := acpi_field64(120)
+    if __peek8(acpi_fadt + 116) == 1 {
+        __outb(at, value)
+    } else {
+        __poke8(acpi_at(at, 1), value)
+    }
+    alloc looks := 200_000
+    loop looks > 0 {
+        __io_wait()
+        looks -= 1
+    }
+    return 0
+}
+
+# === Start ==================================================================
+
+# After vmm_init and with a heap.
+proc acpi_init() {
+    if acpi_read(acpi_find_rsdp()) == 0 {
+        ser_puts("[OMG-OS] ACPI: no tables")
+        ser_nl()
+        return 0
+    }
+    ser_puts("[OMG-OS] ACPI: ")
+    ser_dec(acpi_table_count())
+    ser_puts(" tables (")
+    ser_dec(acpi_bad)
+    ser_puts(" bad), ")
+    ser_dec(acpi_cpu_count)
+    ser_puts(" processors, ")
+    ser_dec(acpi_ioapic_count)
+    ser_puts(" I/O APICs, off=")
+    ser_dec(acpi_s5a >= 0 and acpi_control_a() != 0)
+    ser_puts(" restart=")
+    ser_dec(acpi_can_reset())
+    ser_nl()
+    return 1
+}
+
+# === Terminal Command =======================================================
+
+proc acpi_show_num(b, label, v) {
+    cstr_cat_omg(b, label, 128)
+    fmt_dec(b + cstr_len(b), v)
+    return 0
+}
+
+proc term_cmd_acpi() {
+    alloc b := gui_fmt_buf
+    if acpi_root == 0 {
+        term_print_omg("The firmware has no ACPI tables.", COL_MUTED)
+        return 0
+    }
+    alloc i := 0
+    loop i < acpi_table_count() {
+        alloc phys := acpi_table_phys(i)
+        alloc t := acpi_at(phys, ACPI_HDR)
+        if t != 0 {
+            alloc bad := acpi_bad
+            alloc whole := acpi_check(phys, 0)
+            acpi_bad := bad
+            __poke32(b, __peek32(t))
+            alloc k := 0
+            loop k < 4 {
+                if __peek8(b + k) < 32 or __peek8(b + k) > 126 {
+                    __poke8(b + k, 63)
+                }
+                k += 1
+            }
+            __poke8(b + 4, 0)
+            cstr_cat_omg(b, "  at 0x", 128)
+            fmt_hex(b + cstr_len(b), phys, 8)
+            acpi_show_num(b, "  ", __peek32(t + 4))
+            cstr_cat_omg(b, " bytes", 128)
+            if whole == 0 {
+                cstr_cat_omg(b, "  damaged, not used", 128)
+            }
+            term_print_cstr(b, COL_TEXT)
+        }
+        i += 1
+    }
+    __poke8(b, 0)
+    acpi_show_num(b, "Processors: ", acpi_cpu_count)
+    cstr_cat_omg(b, ", 1 in use. Local APIC at 0x", 128)
+    fmt_hex(b + cstr_len(b), acpi_lapic, 8)
+    term_print_cstr(b, COL_ACCENT_CYAN)
+    i := 0
+    loop i < acpi_ioapic_count {
+        alloc e := acpi_ioapics + i * 24
+        __poke8(b, 0)
+        acpi_show_num(b, "I/O APIC ", __peek64(e))
+        cstr_cat_omg(b, " at 0x", 128)
+        fmt_hex(b + cstr_len(b), __peek64(e + 8), 8)
+        acpi_show_num(b, ", from interrupt ", __peek64(e + 16))
+        term_print_cstr(b, COL_ACCENT_CYAN)
+        i += 1
+    }
+    if acpi_s5a >= 0 and acpi_control_a() != 0 {
+        term_print_omg("The machine can switch itself off.", COL_ACCENT_GREEN)
+    } else {
+        term_print_omg("How to switch the machine off is not known.", COL_ACCENT_AMBER)
+    }
+    if acpi_button_on != 0 {
+        term_print_omg("The power button shuts the system down.", COL_ACCENT_GREEN)
+    }
+    return 0
+}
+
+# === Self-Test ==============================================================
+#
+# Reads tables made up here, then the same ones with one thing broken in each
+# round. None of that may be followed, and all of it has to come to an end.
+
+# Fill in signature, length and checksum.
+proc acpi_test_seal(t, sig, len) {
+    __poke32(t, sig)
+    __poke32(t + 4, len)
+    __poke8(t + 9, 0)
+    alloc sum := 0
+    alloc i := 0
+    loop i < len {
+        sum += __peek8(t + i)
+        i += 1
+    }
+    __poke8(t + 9, (0 - sum) & 0xFF)
+    return 0
+}
+
+proc acpi_test_make(m) {
+    __memset(m, 0, 1024)
+    alloc xsdt := m + 64
+    alloc madt := m + 128
+    alloc fadt := m + 256
+    alloc dsdt := m + 512
+    # Two processors and a place for a third, an I/O APIC, and line 0 as
+    # interrupt 2.
+    __poke32(madt + 36, 0xFEE00000)
+    __poke64(madt + 44, 0x0000000100000800)
+    __poke64(madt + 52, 0x0000000000010800)
+    __poke16(madt + 60, 0x0C01)
+    __poke32(madt + 64, 0xFEC00000)
+    __poke16(madt + 72, 0x0A02)
+    __poke32(madt + 76, 2)
+    __poke16(madt + 82, 0x1009)
+    __poke32(madt + 86, 700)
+    __poke32(madt + 90, 1)
+    acpi_test_seal(madt, SIG_APIC, 98)
+    # Something else, then Name(\_S5, Package(4) {5, 6, 0, 0}).
+    __poke32(dsdt + 36, 0x5F35535F)
+    __poke16(dsdt + 40, 0x5C08)
+    __poke32(dsdt + 42, 0x5F35535F)
+    __poke32(dsdt + 46, 0x0A040812)
+    __poke32(dsdt + 50, 0x00060A05)
+    __poke8(dsdt + 54, 0)
+    acpi_test_seal(dsdt, SIG_DSDT, 55)
+    __poke32(fadt + 64, 0x604)
+    __poke64(fadt + 140, virt_to_phys(dsdt))
+    acpi_test_seal(fadt, SIG_FACP, 244)
+    __poke64(xsdt + 36, virt_to_phys(madt))
+    __poke64(xsdt + 44, virt_to_phys(fadt))
+    acpi_test_seal(xsdt, 0x54445358, 52)
+    __poke64(m, ACPI_RSDP_SIG)
+    __poke8(m + 15, 2)
+    __poke32(m + 20, 36)
+    __poke64(m + 24, virt_to_phys(xsdt))
+    return acpi_test_seal_rsdp(m)
+}
+
+proc acpi_test_seal_rsdp(m) {
+    __poke8(m + 8, 0)
+    __poke8(m + 32, 0)
+    alloc sum := 0
+    alloc i := 0
+    loop i < 36 {
+        if i == 20 {
+            __poke8(m + 8, (0 - sum) & 0xFF)
+            sum := 0                        # these 20 bytes are 0 together now
+        }
+        sum += __peek8(m + i)
+        i += 1
+    }
+    __poke8(m + 32, (0 - sum) & 0xFF)
+    return 0
+}
+
+proc acpi_test_round(m, n) {
+    acpi_test_make(m)
+    if n == 1 { __poke8(m + 12, 1) }                            # RSDP: sum
+    if n == 2 { __poke8(m + 64 + 20, 1) }                       # XSDT: sum
+    if n == 3 { __poke32(m + 64 + 4, 0x7FFFFFFF) }              # XSDT: length
+    if n == 4 { __poke64(m + 24, 0x00000FFFFFFFFFF0)            # XSDT: nowhere
+        acpi_test_seal_rsdp(m) }
+    if n == 5 { __poke8(m + 256 + 200, 1) }                     # FADT: sum
+    if n == 6 { __poke8(m + 512 + 20, 1) }                      # DSDT: sum
+    if n == 7 { acpi_test_seal(m + 512, SIG_DSDT, 51) }         # \_S5 cut off
+    if n == 8 { __poke8(m + 128 + 53, 0)                        # MADT: an entry of
+        acpi_test_seal(m + 128, SIG_APIC, 98) }                 #   no length
+    if n == 9 { __poke8(m + 128 + 53, 200)                      #   or of too much
+        acpi_test_seal(m + 128, SIG_APIC, 98) }
+    alloc root := acpi_read(virt_to_phys(m))
+    alloc cpus := acpi_cpu_count
+    if n == 0 {
+        return root == 1 and acpi_bad == 0 and cpus == 2 and __peek64(acpi_cpus) == 0 and __peek64(acpi_cpus + 8) == 700 and acpi_ioapic_count == 1 and __peek64(acpi_ioapics + 8) == 0xFEC00000 and __peek64(acpi_irqs) == 2 and __peek64(acpi_irqs + 16) == 1 and acpi_s5a == 5 and acpi_s5b == 6 and acpi_control_a() == 0x604 and acpi_can_reset() == 0
+    }
+    if n <= 4 {
+        return root == 0 and acpi_bad > 0 and cpus == 0 and acpi_s5a == -1
+    }
+    if n == 5 {
+        return root == 1 and acpi_bad > 0 and acpi_fadt == 0 and acpi_s5a == -1 and cpus == 2
+    }
+    if n <= 7 {
+        return root == 1 and acpi_s5a == -1 and cpus == 2 and (n == 7 or acpi_bad > 0)
+    }
+    return root == 1 and acpi_bad > 0 and cpus == 1 and acpi_s5a == 5
+}
+
+proc acpi_selftest() {
+    alloc m := kcalloc(1024)
+    if m == 0 {
+        return 0
+    }
+    # The power button's handler must not see the tables of the test.
+    alloc flags := hal_irq_save()
+    alloc ok := 1
+    alloc n := 0
+    loop n < 10 {
+        if acpi_test_round(m, n) == 0 {
+            ser_puts("[SELFTEST] acpi: round ")
+            ser_dec(n)
+            ser_nl()
+            ok := 0
+        }
+        n += 1
+    }
+    acpi_read(acpi_find_rsdp())
+    hal_irq_restore(flags)
+    kfree(m)
+    return ok
+}
