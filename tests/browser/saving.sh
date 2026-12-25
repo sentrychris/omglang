@@ -145,6 +145,14 @@ the last, and nothing below it
 a slider goes to the mouse
 and stays with it until the button is let go
 in the steps that the page wants" "$(br_at_window controls start)"
+    assert_eq "... also with groups, several choices, Ctrl, Shift and the wheel" "the name of a group cannot be chosen
+nor can an option that is off
+the wheel moves the lines and not the page
+Ctrl adds a line or takes one away
+Shift takes all from the line that was chosen last
+a mouse that is let go elsewhere has not clicked
+a list begins with what is chosen in sight
+what stays where it is does so behind glass" "$(br_at_window choosing start)"
     printf '#!/bin/sh\nexec "%s/browser" "$@"\n' "$BR_W" > "$BR_W/direct"
     chmod +x "$BR_W/direct"
     assert_eq "files are saved while the page goes on" "a page may save one file, and goes on where it was

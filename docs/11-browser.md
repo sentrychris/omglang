@@ -20,7 +20,7 @@ their letters, the PNG, JPEG, GIF and WebP decoders, the drawing of SVG,
 and the JavaScript engine with the document it shows to scripts. No library is linked in
 and no other program is started. `browser` is one executable of about
 10 MB, and `--target windows-x64` gives the same thing for Windows
-from Linux. The source is some 51,000 lines in 39 files, 19,000 of
+from Linux. The source is some 51,000 lines in 40 files, 19,000 of
 them the JavaScript engine.
 
 - [Using it](#using-it)
@@ -231,7 +231,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `layout.omg` | 4,340 | Where everything goes: blocks, lines, floats, what is placed by position. |
 | `flex.omg`, `grid.omg`, `tables.omg` | 3,190 | Flex boxes, grids and tables. |
 | `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
-| `controls.omg` | 320 | How buttons, fields, menus, sliders and bars look, and how large they are. |
+| `controls.omg` | 360 | How buttons, fields, menus, sliders and bars look, and how large they are. |
+| `menus.omg` | 200 | Which lines a menu has, and which of them are chosen. |
 | `counters.omg` | 920 | Numbers of lists and other counters, how they are written, quotation marks. |
 | `clips.omg` | 400 | Outlines that boxes are cut along. |
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
@@ -611,7 +612,11 @@ element looks only at the rules filed under its own.
   the flow puts it.
 - **Buttons, fields, menus, boxes to tick, sliders and bars**
   (`controls.omg`) have the sizes and looks they have in Chromium until
-  the page says something else about them.
+  the page says something else about them. A menu that shows several
+  lines scrolls with the wheel and with a mouse that is dragged past its
+  end; with `multiple` a drag, Ctrl and Shift choose more than one.
+  Which are chosen is kept on the options (`menus.omg`), so that it
+  stays right when a script puts others in between.
 
 What a box is asked for most is its width when nobody says one: how
 wide it is with every line as long as it can be, and with as many

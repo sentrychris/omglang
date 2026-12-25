@@ -214,7 +214,7 @@ assert_eq "the same rules win as in Chromium" "92 style sheets, 0 wrong" \
 if [ "$(br fonts)" = "found" ]; then
     assert_eq "lists, counters and quotation marks are written as in Chromium" "290 pages, 0 wrong" \
         "$(br written tests/browser/written.txt)"
-    assert_eq "pages without a doctype follow the older rules as in Chromium" "385 pages, 0 wrong" \
+    assert_eq "pages without a doctype follow the older rules as in Chromium" "390 pages, 0 wrong" \
         "$(br whole tests/browser/whole.txt)"
 fi
 assert_eq "a gzip file unpacks to what was packed" \
@@ -446,6 +446,10 @@ if [ "$(br fonts)" = "found" ]; then
         "$("$BR_W/browser" --verbose --dump "$BR_W/asked.html" 2>&1 | awk '/^console.log: none/ { n++ } /layout/ { l++ } END { print n " answers, " l " layouts" }')"
     assert_eq "what stands in <noscript> is text while scripts run, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-noscript.txt)" "$(br_page tests/browser/pages/js/noscript.html)"
+    assert_eq "which options of a menu are chosen, and what scripts do to them, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-menus.txt)" "$(br_page tests/browser/pages/js/menus.html)"
+    assert_eq "pieces of HTML go into templates and tables, and sliders have odd limits, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-pieces.txt)" "$(br_page tests/browser/pages/js/pieces.html)"
     assert_eq "what lies on top, and what the mouse meets, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-over.txt)" "$(br_page tests/browser/pages/js/over.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
