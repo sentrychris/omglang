@@ -253,7 +253,7 @@ assert_contains "and with more programs on it" "13 files" "$osb_build"
 sed '/^    alloc handles := /a\    fake_edid(handles, outputs)' tools/os/efi/loader.omg > "$OSB_W/efi/loader.omg"
 cat tests/fixtures/os/fake-edid.omg >> "$OSB_W/efi/loader.omg"
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/screen-size" "$OSB_W/edid" 2>&1)
-assert_contains "and with a firmware that knows the screen" "9 files" "$osb_build"
+assert_contains "and with a firmware that knows the screen" "11 files" "$osb_build"
 cp tools/os/efi/loader.omg "$OSB_W/efi/loader.omg"
 
 # With programs that use the whole terminal, for the machine of osb_terminal.
@@ -2582,6 +2582,9 @@ else
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
         osb_wait '^\[OMG-OS\] Console ready' && osb_type "screen-size" && osb_wait '^\[TERM\] screen '
         osb_stop) &
+    # (QEMU says no more than 50 pictures in a second in the plain way.)
+    (osb_try uefi-fine "a screen with 3840 x 2160" "$osb_img" -bios "$osb_ovmf" -vga none \
+        -device VGA,vgamem_mb=64,xres=3840,yres=2160,refresh_rate=50000) &
     # What a PC made today looks like when it is started from a stick: no old
     # timer chip, no old keyboard controller, everything on USB, and a wide screen.
     cp "$osb_img" "$OSB_W/uefi.img"
@@ -2612,6 +2615,9 @@ else
     wait
     osb_check uefi-old
     osb_check uefi-nvme
+    osb_check uefi-fine
+    assert_contains "and its letters are twice as large" "Console ready (3840x2160, 239 by 71 characters)" \
+        "$(cat "$OSB_W/uefi-fine.log")"
     assert_contains "a screen that does not say its size gets that of the firmware" \
         "[BOOT] Screen 1280x800x32" "$(cat "$OSB_W/uefi-nvme.log")"
     assert_contains "one that does say it gets that, and programs know how large it is" \
