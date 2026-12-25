@@ -3,7 +3,8 @@
 `tests/archives.sh` builds and runs `archives_test.omg`, which tests
 `tools/lib/archives.omg` and what is under it: `tar.omg`, `zip.omg`,
 `gz.omg`, and `place.omg`, which puts on the disk what comes out. It runs
-natively, through C, and a part of it on the VM.
+natively, through C, and a part of it on the VM. So does `packed_test.omg`,
+for what unpacks xz, bzip2 and Zstandard.
 
 - **Archives of other programs**, in `given/`: GNU tar in four formats,
   Info-ZIP, and Python's `zipfile` for what is rare, such as names in the
@@ -20,12 +21,16 @@ natively, through C, and a part of it on the VM.
   1,500 times one bit is wrong. Then there is a complaint or the right
   result, nothing outside is touched, and no error comes that the libraries
   do not raise themselves.
+- **Packed files of other programs**, in `packed/`: what `xz`, `bzip2` and
+  `zstd` make in many ways, with every filter, check and level that changes
+  how it is unpacked. [`make-packed.sh`](make-packed.sh) made them; what is
+  in them is made again by the test. They are damaged like the archives.
 - **Memory**: 64 MB there and back take less than 24 MB.
 
 For a longer hunt, with a seed and a number of trees, and 20,000 wrong bits:
 
 ```sh
-bin/omg --build tests/archives/archives_test.omg archives_test
+bin/omg --build tests/archives/archives_test.omg archives_test    # or packed_test
 mkdir -p /tmp/archives && ./archives_test /tmp/archives --random 5 200
 ```
 

@@ -1,0 +1,371 @@
+;;;omg
+
+# tools/lib/xz.omg
+#
+# .xz files, unpacked a piece at a time:
+#
+#     xz.unpack(first bytes, h, proc(b, from, to) { ... })
+#
+# As https://tukaani.org/xz/xz-file-format.txt has it: streams one after
+# the other, each a list of blocks and an index at its end. A block can go
+# through filters before it is packed, which make programs of a processor
+# smaller. Every part has a sum, and all of them are looked at.
+
+import "lzma.omg" as lzma
+import "source.omg" as source
+import "sum32.omg" as sum32
+import "sum64.omg" as sum64
+import "sha256.omg" as sha256
+
+alloc BEGIN := to_bytes([0xFD, 55, 122, 88, 90, 0])
+alloc LARGEST := 1610612736            # the largest dictionary: 1.5 GB is what the format allows below 4 GB
+alloc CHECKS := {"0": 0, "1": 4, "4": 8, "10": 32}
+
+proc is_xz(b) { return length(b) >= 6 and b[:6] == BEGIN }
+
+proc _broken() { raise(source.BROKEN) }
+
+proc _word(b, at) { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24) }
+
+# A number of any length: seven bits in each byte. From `at` in `b`:
+# [number, where it ends].
+proc _number(b, at) {
+    alloc v := 0
+    for i in 0..9 {
+        if at + i >= length(b) { _broken() }
+        alloc c := b[at + i]
+        v |= (c & 127) << (7 * i)
+        if c < 128 {
+            if c == 0 and i > 0 { _broken() }
+            return [v, at + i + 1]
+        }
+    }
+    return _broken()
+}
+
+# --- what a block went through before it was packed ----------------------------------------
+
+# Each byte was written as the difference to the one `far` before it.
+class Delta {
+    proc init(far, take) {
+        self.far := far
+        self.last := bytes_repeat(0, 256)
+        self.at := 0
+        self.take := take
+    }
+    proc add(b, from, to) {
+        alloc out := b[from:to]
+        alloc last := self.last
+        alloc far := self.far
+        alloc at := self.at
+        for i in 0..length(out) {
+            alloc v := (out[i] + last[(at - far) & 255]) & 255
+            out[i] := v
+            last[at & 255] := v
+            at += 1
+        }
+        self.at := at & 255
+        alloc take := self.take
+        return take(out, 0, length(out))
+    }
+    proc end() { }
+}
+
+# Addresses in jumps and calls were written as where they lead to, and not
+# as how far that is, so that the same one is the same everywhere.
+class Jumps {
+    proc init(change, begin, take) {
+        self.change := change          # change(self, bytes): how many are ready
+        self.pos := begin
+        self.rest := to_bytes([])
+        self.take := take
+        self.mask := 0                 # for x86
+    }
+    proc add(b, from, to) {
+        alloc all := self.rest + b[from:to]
+        alloc change := self.change
+        alloc n := change(self, all)
+        self.pos := (self.pos + n) & 0xFFFFFFFF
+        self.rest := all[n:]
+        alloc take := self.take
+        return take(all, 0, n)
+    }
+    proc end() {
+        alloc take := self.take
+        return take(self.rest, 0, length(self.rest))
+    }
+}
+
+alloc FITS := [true, true, true, false, true, false, false, false]
+alloc FROM := [0, 1, 2, 2, 3, 3, 3, 3]
+
+# E8 and E9 can be calls and jumps, or anything else; what stands before
+# them says how likely it is.
+proc _x86(s, b) {
+    alloc n := length(b) - 4
+    if n <= 0 { return 0 }
+    alloc mask := s.mask
+    alloc last := -1
+    alloc i := 0
+    loop i < n {
+        if (b[i] & 0xFE) != 0xE8 {
+            i += 1
+            continue
+        }
+        alloc far := i - last
+        last := i
+        if far > 3 { mask := 0 } else {
+            mask := (mask << (far - 1)) & 7
+            if mask != 0 {
+                alloc c := b[i + 4 - FROM[mask]]
+                if not FITS[mask] or c == 0 or c == 255 {
+                    mask := (mask << 1) | 1
+                    i += 1
+                    continue
+                }
+            }
+        }
+        if b[i + 4] == 0 or b[i + 4] == 255 {
+            alloc v := _word(b, i + 1)
+            alloc to := 0
+            loop true {
+                to := (v - (s.pos + i + 5)) & 0xFFFFFFFF
+                if mask == 0 { break }
+                alloc j := FROM[mask] * 8
+                alloc c2 := (to >> (24 - j)) & 255
+                if c2 != 0 and c2 != 255 { break }
+                v := to ^ ((1 << (32 - j)) - 1)
+            }
+            to := to & 0x01FFFFFF
+            if (to & 0x01000000) != 0 { to |= 0xFF000000 }
+            for k in 0..4 { b[i + 1 + k] := (to >> (8 * k)) & 255 }
+            i += 4
+        } else { mask := (mask << 1) | 1 }
+        i += 1
+    }
+    alloc gone := i - last
+    s.mask := gone > 3 ? 0 : mask << (gone - 1)
+    return i
+}
+
+proc _powerpc(s, b) {
+    alloc i := 0
+    loop i + 4 <= length(b) {
+        if (b[i] & 0xFC) == 0x48 and (b[i + 3] & 3) == 1 {
+            alloc v := ((b[i] & 3) << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | (b[i + 3] & 0xFC)
+            v := (v - s.pos - i) & 0x03FFFFFC
+            b[i] := 0x48 | (v >> 24)
+            b[i + 1] := (v >> 16) & 255
+            b[i + 2] := (v >> 8) & 255
+            b[i + 3] := (v & 255) | 1
+        }
+        i += 4
+    }
+    return i
+}
+
+proc _arm(s, b) {
+    alloc i := 0
+    loop i + 4 <= length(b) {
+        if b[i + 3] == 0xEB {
+            alloc v := (((b[i] | (b[i + 1] << 8) | (b[i + 2] << 16)) << 2) - s.pos - i - 8) >> 2
+            b[i] := v & 255
+            b[i + 1] := (v >> 8) & 255
+            b[i + 2] := (v >> 16) & 255
+        }
+        i += 4
+    }
+    return i
+}
+
+proc _thumb(s, b) {
+    alloc i := 0
+    loop i + 4 <= length(b) {
+        if (b[i + 1] & 0xF8) == 0xF0 and (b[i + 3] & 0xF8) == 0xF8 {
+            alloc v := ((b[i + 1] & 7) << 19) | (b[i] << 11) | ((b[i + 3] & 7) << 8) | b[i + 2]
+            v := ((v << 1) - s.pos - i - 4) >> 1
+            b[i + 1] := 0xF0 | ((v >> 19) & 7)
+            b[i] := (v >> 11) & 255
+            b[i + 3] := 0xF8 | ((v >> 8) & 7)
+            b[i + 2] := v & 255
+            i += 2
+        }
+        i += 2
+    }
+    return i
+}
+
+proc _sparc(s, b) {
+    alloc i := 0
+    loop i + 4 <= length(b) {
+        if b[i] == 0x40 and (b[i + 1] & 0xC0) == 0 or b[i] == 0x7F and (b[i + 1] & 0xC0) == 0xC0 {
+            alloc v := (b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]
+            v := (((v << 2) - s.pos - i) & 0xFFFFFFFF) >> 2
+            v := ((0x40000000 - (v & 0x400000)) | 0x40000000 | (v & 0x3FFFFF)) & 0xFFFFFFFF
+            for k in 0..4 { b[i + k] := (v >> (24 - 8 * k)) & 255 }
+        }
+        i += 4
+    }
+    return i
+}
+
+proc _arm64(s, b) {
+    alloc i := 0
+    loop i + 4 <= length(b) {
+        alloc v := _word(b, i)
+        alloc new := v
+        if (v >> 26) == 0x25 {
+            new := 0x94000000 | ((v - ((s.pos + i) >> 2)) & 0x03FFFFFF)
+        } elif (v & 0x9F000000) == 0x90000000 {
+            alloc page := ((v >> 29) & 3) | ((v >> 3) & 0x1FFFFC)
+            if ((page + 0x020000) & 0x1C0000) == 0 {
+                page := (page - ((s.pos + i) >> 12)) & 0xFFFFFFFF
+                new := (v & 0x9000001F) | ((page & 3) << 29) | ((page & 0x03FFFC) << 3)
+                if (page & 0x020000) != 0 { new |= 0xE00000 }
+            }
+        }
+        if new != v {
+            for k in 0..4 { b[i + k] := (new >> (8 * k)) & 255 }
+        }
+        i += 4
+    }
+    return i
+}
+
+alloc CHANGES := {"4": _x86, "5": _powerpc, "7": _arm, "8": _thumb, "9": _sparc, "10": _arm64}
+alloc STEPS := {"4": 1, "5": 4, "7": 4, "8": 2, "9": 4, "10": 4}
+
+# --- a file ----------------------------------------------------------------------------------
+
+# Unpack what begins with the bytes `b` and goes on in the open file `h`:
+# take(bytes, from, to) gets it. Raises when something is wrong. `limit` is
+# the largest dictionary that may be used, in bytes.
+proc unpack(b, h, take) {
+    alloc s := source.Source(b, h)
+    loop true {
+        _stream(s, take)
+        # zeros between two of them, in fours
+        alloc none_ := 0
+        loop s.need(1) and s.b[s.p] == 0 {
+            s.p += 1
+            none_ += 1
+        }
+        if none_ % 4 != 0 { _broken() }
+        if not s.need(1) { return none }
+        if not s.need(6) or not is_xz(s.b[s.p:s.p + 6]) { _broken() }
+    }
+}
+
+proc _sum_of(b) { return sum32.add(0, b, 0, length(b)) }
+
+proc _stream(s, take) {
+    alloc head := s.take(12)
+    if head[6] != 0 or head[7] > 15 { raise("packed in a way that is not known here") }
+    if _sum_of(head[6:8]) != _word(head, 8) { _broken() }
+    alloc check := head[7]
+    if not has_key(CHECKS, f"{check}") { raise("packed in a way that is not known here") }
+    alloc sizes := []
+    loop true {
+        alloc n := s.byte()
+        if n == 0 { break }
+        append(sizes, _block(s, (n + 1) * 4, check, take))
+    }
+    # the index: how large each block was, there and here
+    alloc st := {sum: sum32.add(0, to_bytes([0]), 0, 1), n: 1}
+    alloc number := proc() {
+        alloc some := to_bytes([])
+        loop length(some) == 0 or some[-1] > 127 {
+            if length(some) == 9 { _broken() }
+            append(some, s.byte())
+        }
+        st.sum := sum32.add(st.sum, some, 0, length(some))
+        st.n += length(some)
+        return _number(some, 0)[0]
+    }
+    if number() != length(sizes) { _broken() }
+    for [packed, size] in sizes {
+        if number() != packed or number() != size { _broken() }
+    }
+    alloc fill := s.take((4 - st.n % 4) % 4)
+    for c in fill { if c != 0 { _broken() } }
+    if sum32.add(st.sum, fill, 0, length(fill)) != _word(s.take(4), 0) { _broken() }
+    alloc size := st.n + length(fill) + 4
+    alloc tail := s.take(12)
+    if tail[10:] != to_bytes([89, 90]) or tail[8:10] != head[6:8] or _sum_of(tail[4:10]) != _word(tail, 0) { _broken() }
+    if (_word(tail, 4) + 1) * 4 != size { _broken() }
+    return none
+}
+
+# One block, whose head has n bytes of which the first is read already.
+# Returns [bytes without what fills it up, bytes that came out].
+proc _block(s, n, check, take) {
+    s.p -= 1
+    alloc head := s.take(n)
+    if _sum_of(head[:n - 4]) != _word(head, n - 4) { _broken() }
+    alloc flags := head[1]
+    if (flags & 0x3C) != 0 { raise("packed in a way that is not known here") }
+    alloc at := 2
+    alloc packed := -1
+    alloc size := -1
+    if (flags & 0x40) != 0 {
+        [packed, at] := _number(head, at)
+        if packed == 0 { _broken() }
+    }
+    if (flags & 0x80) != 0 { [size, at] := _number(head, at) }
+    alloc filters := []
+    for i in 0..(flags & 3) + 1 {
+        alloc id := 0
+        alloc more := 0
+        [id, at] := _number(head, at)
+        [more, at] := _number(head, at)
+        if more > n - 4 - at { _broken() }
+        append(filters, [id, head[at:at + more]])
+        at += more
+    }
+    loop at < n - 4 {
+        if head[at] != 0 { raise("packed in a way that is not known here") }
+        at += 1
+    }
+    # what comes out at the end, and its sum
+    alloc st := {size: 0, sum: 0}
+    alloc sha := check == 10 ? sha256.Sum() : none
+    alloc next := proc(b, from, to) {
+        st.size += to - from
+        if check == 4 { st.sum := sum64.add(st.sum, b, from, to) } elif check == 1 { st.sum := sum32.add(st.sum, b, from, to) } elif sha != none { sha.add(b, from, to) }
+        return take(b, from, to)
+    }
+    alloc stages := []
+    for [id, more] in filters[:-1] {
+        alloc stage := none
+        if id == 3 {
+            if length(more) != 1 { _broken() }
+            stage := Delta(more[0] + 1, next)
+        } elif has_key(CHANGES, f"{id}") {
+            if length(more) != 0 and length(more) != 4 { _broken() }
+            alloc begin := length(more) == 4 ? _word(more, 0) : 0
+            if begin % STEPS[f"{id}"] != 0 { _broken() }
+            stage := Jumps(CHANGES[f"{id}"], begin, next)
+        } else { raise("packed in a way that is not known here") }
+        append(stages, stage)
+        next := proc(b, from, to) { return stage.add(b, from, to) }
+    }
+    alloc [id, more] := filters[-1]
+    if id != 0x21 or length(more) != 1 or more[0] > 40 { raise("packed in a way that is not known here") }
+    alloc dict := more[0] == 40 ? 0xFFFFFFFF : (2 | (more[0] & 1)) << (more[0] // 2 + 11)
+    if dict > LARGEST { raise("unpacking it would take too much memory") }
+    alloc d := lzma.Unpacker(dict, next)
+    alloc begin := s.far()
+    loop d.chunk(s) { }
+    alloc i := length(stages) - 1
+    loop i >= 0 {
+        stages[i].end()
+        i -= 1
+    }
+    alloc used := s.far() - begin
+    if packed >= 0 and packed != used or size >= 0 and size != st.size { _broken() }
+    for c in s.take((4 - used % 4) % 4) { if c != 0 { _broken() } }
+    alloc want := s.take(CHECKS[f"{check}"])
+    alloc have := sha != none ? sha.end() : to_bytes([(st.sum >> (8 * k)) & 255 for k in 0..length(want)])
+    if want != have { _broken() }
+    return [n + used + length(want), st.size]
+}

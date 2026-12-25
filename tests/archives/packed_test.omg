@@ -1,0 +1,291 @@
+;;;omg
+
+# tests/archives/packed_test.omg
+#
+# Tests of what unpacks xz, bzip2 and Zstandard in tools/lib: packed.omg,
+# xz.omg, bz2.omg, zstd.omg and what they use. Run from the root of the
+# repository:
+#
+#     omg --build tests/archives/packed_test.omg packed_test
+#     ./packed_test FOLDER [--quick or --few] [--random SEED FLIPS]
+#
+# FOLDER is where it may write. The files in packed/ were made by the
+# programs xz, bzip2 and zstd (make-packed.sh) from what data() gives here:
+#
+#     ./packed_test FOLDER --make
+
+import "std/test" as test
+import "std/str" as str
+import "../../tools/lib/packed.omg" as packed
+import "../../tools/lib/sha256.omg" as sha256
+import "../../tools/lib/sum64.omg" as sum64
+import "../../tools/lib/xxh64.omg" as xxh64
+
+alloc t := test.suite("packed")
+alloc top := args[1]
+alloc few := "--few" in args           # for the VM, a hundred times slower
+alloc quick := few or "--quick" in args
+alloc PACKED := "tests/archives/packed/"
+
+proc same(what, got, want) { return t.eq(got, want, what) }
+
+alloc seed := [7]
+proc random(n) {
+    seed[0] := (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed[0] >> 8) % n
+}
+
+proc bytes_of(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+proc write(path, b) {
+    alloc h := file_open(path, "wb")
+    try { file_write(h, b) } finally { file_close(h) }
+    return path
+}
+
+# --- what is in the files -------------------------------------------------------------
+
+proc words(n) {
+    alloc list := [bytes_to_string(to_bytes([97 + random(26) for i in 0..2 + random(9)])) for k in 0..300]
+    alloc out := []
+    alloc size := 0
+    loop size < n {
+        alloc r := random(300)
+        alloc w := list[r * random(300) // 300]
+        append(out, w)
+        append(out, random(12) == 0 ? ",\n" : " ")
+        size += length(w) + 1
+    }
+    return string_bytes(list_join(out, ""))[:n]
+}
+proc noise(n) { return to_bytes([random(256) for i in 0..n]) }
+proc runs(n) {
+    alloc out := bytes_repeat(0, n)
+    alloc at := 0
+    loop at < n {
+        alloc v := random(256)
+        alloc some := 1 << random(14)
+        for i in at..(at + some < n ? at + some : n) { out[i] := v }
+        at += some
+    }
+    return out
+}
+# The same bytes again, with much between them.
+proc far(n) {
+    alloc some := noise(3000)
+    return some + bytes_repeat(0, n) + some + bytes_repeat(65, 300) + some[1000:]
+}
+# What the programs of some processor could look like: words of four bytes,
+# many of them jumps, which the filters of xz change.
+proc code(n, tops, large) {
+    alloc out := bytes_repeat(0, n)
+    for i in 0..n // 4 {
+        alloc top_ := random(3) == 0 ? tops[random(length(tops))] : random(8) * 16
+        alloc b := [random(256), random(20), random(3), top_]
+        for k in 0..4 { out[i * 4 + k] := large ? b[3 - k] : b[k] }
+    }
+    return out
+}
+# x86 has jumps of five bytes that begin anywhere.
+proc x86(n) {
+    alloc out := []
+    loop length(out) < n {
+        if random(3) > 0 { for i in 0..random(6) { append(out, random(64)) } } else {
+            append(out, random(2) == 0 ? 0xE8 : 0xE9)
+            alloc v := random(100000)
+            for i in 0..3 { append(out, (v >> (8 * i)) & 255) }
+            append(out, random(4) == 0 ? 255 : 0)
+        }
+    }
+    return to_bytes(out[:n])
+}
+proc sound(n) {
+    alloc out := bytes_repeat(0, n)
+    alloc v := 0
+    for i in 0..n // 2 {
+        v += random(41) - 20
+        out[i * 2] := v & 255
+        out[i * 2 + 1] := (v >> 8) & 255
+    }
+    return out
+}
+
+alloc DATA := {
+    empty: proc() { return to_bytes([]) }, one: proc() { return to_bytes([120]) }, small: proc() { return words(700) },
+    words: proc() { return words(40000) }, noise: proc() { return noise(5000) }, runs: proc() { return runs(1000000) }, far: proc() { return far(3000000) },
+    x86: proc() { return x86(9000) }, arm: proc() { return code(6000, [0xEB], false) }, thumb: proc() { return code(6000, [0xF0, 0xF8, 0xF2, 0xFA], false) },
+    arm64: proc() { return code(6000, [0x94, 0x90, 0xB0, 0x97], false) }, ppc: proc() { return code(6000, [0x48], true) },
+    sparc: proc() { return code(6000, [0x40, 0x7F], true) }, sound: proc() { return sound(12000) }
+}
+proc data(name) {
+    seed[0] := 7 + length(name) * 1000 + string_bytes(name)[0]
+    alloc f := DATA[name]
+    return f()
+}
+
+# --- unpacking ------------------------------------------------------------------------
+
+# How it ended, and what came out: "" when all is well, "more" when
+# something follows, or what the complaint is.
+proc unpack(path, first) {
+    alloc h := file_open(path, "rb")
+    alloc parts := []
+    alloc said := ""
+    try {
+        alloc b := file_read(h, first)
+        alloc kind := packed.kind(b)
+        if kind == none { said := "unknown" } elif packed.unpack(kind, b, h, proc(x, from, to) { append(parts, x[from:to]) }) { said := "more" }
+    } except e {
+        alloc text := f"{e}"
+        said := str.starts_with(text, "RuntimeError: ") ? text[14:] : "MISTAKE " + text
+    } finally { file_close(h) }
+    alloc size := 0
+    for p in parts { size += length(p) }
+    alloc out := bytes_repeat(0, size)
+    alloc at := 0
+    for p in parts {
+        bytes_copy(p, 0, out, at, length(p))
+        at += length(p)
+    }
+    return [said, out]
+}
+
+proc test_given() {
+    alloc names := []
+    for file in read_dir(PACKED) {
+        # NAME[-NAME...].HOW.KIND
+        alloc want := to_bytes([])
+        for name in str.split(str.split(file, ".")[0], "-") { want := want + data(name) }
+        if few and length(want) > 100000 { continue }
+        append(names, file)
+        for first in [65536, 8] {
+            alloc [said, got] := unpack(PACKED + file, first)
+            same(f"{file}: it is as it was, {first} bytes at first", [said, length(got), got == want], ["", length(want), true])
+        }
+    }
+    same("there are files to test", length(names) > 20, true)
+    return none
+}
+
+# What stands behind a file.
+proc test_behind() {
+    alloc want := data("small")
+    for [file, said] in [["small.usual.bz2", "more"], ["small.usual.xz", "compressed data is corrupt"], ["small.usual.zst", "compressed data is corrupt"]] {
+        alloc b := bytes_of(PACKED + file)
+        alloc [how, got] := unpack(write(top + "/x", b + string_bytes("something else")), 65536)
+        same(f"{file} with something behind it", [how, got == want], [said, true])
+        [how, got] := unpack(write(top + "/x", b + b + b), 65536)
+        same(f"{file} three times", [how, got == want + want + want], ["", true])
+    }
+    alloc b := bytes_of(PACKED + "small.usual.xz")
+    for [n, said] in [[4, ""], [512, ""], [3, "compressed data is corrupt"], [513, "compressed data is corrupt"]] {
+        same(f"xz: {n} zeros behind it", unpack(write(top + "/x", b + bytes_repeat(0, n)), 65536)[0], said)
+    }
+    # frames that are for others
+    b := bytes_of(PACKED + "small.usual.zst")
+    alloc note := to_bytes([0x53, 0x2A, 0x4D, 0x18, 5, 0, 0, 0, 1, 2, 3, 4, 5])
+    same("zstd: a frame for others", unpack(write(top + "/x", b + note + b), 65536), ["", want + want])
+    same("zstd: a frame for others that is cut", unpack(write(top + "/x", b + note[:10]), 65536)[0], "unexpected end of file")
+    return none
+}
+
+# Small files that say they are large.
+proc test_bombs() {
+    # a window of 2 GB
+    same("zstd: a window that is too large", unpack(write(top + "/x", to_bytes([0x28, 0xB5, 0x2F, 0xFD, 0, 21 << 3, 1, 0, 0])), 65536)[0], "unpacking it would take too much memory")
+    same("zstd: a size that is too large", unpack(write(top + "/x", to_bytes([0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0x80, 1, 0, 0])), 65536)[0], "unpacking it would take too much memory")
+    same("zstd: a dictionary", unpack(write(top + "/x", to_bytes([0x28, 0xB5, 0x2F, 0xFD, 0x21, 9, 0, 1, 0, 0])), 65536)[0], "it needs a dictionary, which is not known here")
+    return none
+}
+
+# --- damage ---------------------------------------------------------------------------
+
+# Files with a sum: cut anywhere there is a complaint, and with a wrong bit
+# there is one, or what comes out is right.
+proc test_damage(every, flips) {
+    for file in ["small.usual.bz2", "small.usual.xz", "small.sha256.xz", "small.usual.zst", "small.best.zst", "x86.usual.xz", "words.usual.zst", "words.usual.bz2", "words.usual.xz"] {
+        alloc name := str.split(file, ".")[0]
+        if few and name != "small" { continue }
+        alloc b := bytes_of(PACKED + file)
+        alloc want := data(name)
+        alloc wrong := []
+        alloc tried := 0
+        alloc n := 1
+        loop n < length(b) {
+            alloc said := unpack(write(top + "/x", b[:n]), 65536)[0]
+            tried += 1
+            if said != "unexpected end of file" and not (n < 6 and said == "unknown") { append(wrong, f"cut at {n}: {said}") }
+            n += name == "small" ? every : every * 97
+        }
+        for i in 0..flips {
+            alloc at := random(length(b))
+            alloc bit := 1 << random(8)
+            alloc x := b[:]
+            x[at] := x[at] ^ bit
+            alloc [said, got] := unpack(write(top + "/x", x), 65536)
+            tried += 1
+            if str.starts_with(said, "MISTAKE") or said == "" and got != want { append(wrong, f"{at} ^ {bit}: {said}") }
+            if said == "more" and got != want { append(wrong, f"{at} ^ {bit}: something is behind it, and what is before it is wrong") }
+        }
+        same(f"{file}: {tried} times damaged", wrong[:5], [])
+    }
+    return none
+}
+
+# --- sums -----------------------------------------------------------------------------
+
+proc digits(b) {
+    alloc out := ""
+    for c in b { out += "0123456789abcdef"[c >> 4] + "0123456789abcdef"[c & 15] }
+    return out
+}
+proc sha(b, some) {
+    alloc s := sha256.Sum()
+    alloc at := 0
+    loop at < length(b) {
+        alloc to := at + some < length(b) ? at + some : length(b)
+        s.add(b, at, to)
+        at := to
+    }
+    return digits(s.end())
+}
+proc test_sums() {
+    same("SHA-256 of nothing", sha(to_bytes([]), 1), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    same("SHA-256 of abc", sha(string_bytes("abc"), 1), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    alloc two := string_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    for some in [1, 7, 63, 64, 100] { same(f"SHA-256 of two blocks, {some} at once", sha(two, some), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") }
+    alloc want := none
+    alloc b := data("small")
+    for some in [700, 1, 31, 32, 33, 64] {
+        alloc s := xxh64.Sum()
+        alloc at := 0
+        loop at < length(b) {
+            alloc to := at + some < length(b) ? at + some : length(b)
+            s.add(b, at, to)
+            at := to
+        }
+        alloc got := s.end()
+        want := want ?? got
+        same(f"XXH64, {some} at once", got, want)
+    }
+    same("XXH64 of nothing, its lower half", xxh64.Sum().end(), 0x51D8E999)
+    return none
+}
+
+if "--make" in args {
+    for name in dict_keys(DATA) { write(top + "/" + name, data(name)) }
+    exit(0)
+}
+if "--random" in args {
+    seed[0] := int(args[length(args) - 2])
+    test_damage(1, int(args[length(args) - 1]))
+} else {
+    test_sums()
+    test_given()
+    test_behind()
+    test_bombs()
+    test_damage(few ? 97 : quick ? 5 : 1, few ? 10 : quick ? 300 : 3000)
+}
+t.finish()

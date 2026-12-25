@@ -1,0 +1,355 @@
+;;;omg
+
+# tools/lib/bz2.omg
+#
+# .bz2 files, unpacked a piece at a time:
+#
+#     bz2.unpack(first bytes, h, proc(b, from, to) { ... })
+#
+# A file is a list of blocks of up to 900,000 bytes. Each was sorted so
+# that bytes which stand before the same text come together (Burrows and
+# Wheeler), then written as how long ago each byte was seen, then with
+# Huffman codes that change every 50 symbols. Bits come from the top of
+# each byte, and blocks begin anywhere in one.
+
+import "source.omg" as source
+
+proc is_bz2(b) {
+    return length(b) >= 4 and b[0] == 66 and b[1] == 90 and b[2] == 104 and b[3] >= 49 and b[3] <= 57
+}
+
+# The sum of a block: CRC-32 with the bits the other way round than in gzip.
+proc _table() {
+    alloc out := list_repeat(0, 256)
+    for i in 0..256 {
+        alloc c := i << 24
+        for bit in 0..8 { c := ((c << 1) ^ ((c & 0x80000000) == 0 ? 0 : 0x04C11DB7)) & 0xFFFFFFFF }
+        out[i] := c
+    }
+    return out
+}
+alloc SUMS := _table()
+
+# More than any block takes that some bzip2 has made: 900,000 symbols of at
+# most 20 bits, and the codes for them.
+alloc AHEAD := 2300000
+
+# The bits of a file. What a block needs is read before it is unpacked, so
+# that the bits in it can be counted in local names.
+class Bits {
+    proc init(s) {
+        self.s := s
+        self.at := 0                   # bits from the start of s.b
+    }
+    # n bits, at most 32
+    proc take(n) {
+        alloc s := self.s
+        alloc p := self.at >> 3
+        if p + 8 > length(s.b) {
+            s.p := p
+            s.need(8)
+            self.at := (self.at & 7) + s.p * 8
+            p := s.p
+        }
+        alloc v := 0
+        for i in 0..5 { v := (v << 8) | (p + i < length(s.b) ? s.b[p + i] : 0) }
+        v := (v >> (40 - (self.at & 7) - n)) & ((1 << n) - 1)
+        self.at += n
+        if self.at > length(s.b) * 8 { raise(source.END) }
+        return v
+    }
+    # So much of it in memory as a block can have.
+    proc fill() {
+        alloc s := self.s
+        s.p := self.at >> 3
+        s.need(AHEAD)
+        self.at := (self.at & 7) + s.p * 8
+        return none
+    }
+}
+
+# Unpack what begins with the bytes `b` and goes on in the open file `h`:
+# take(bytes, from, to) gets it. There can be several, one after the other.
+# True when something follows that does not belong to it. Raises when
+# something is wrong.
+proc unpack(b, h, take) {
+    alloc s := source.Source(b, h)
+    alloc bits := Bits(s)
+    alloc first := true
+    loop true {
+        s.p := bits.at >> 3
+        if not s.need(4) or not is_bz2(s.b[s.p:s.p + 4]) {
+            if first { raise(s.need(4) ? "this is no bzip2 file" : source.END) }
+            return s.need(1)
+        }
+        first := false
+        alloc size := (s.b[s.p + 3] - 48) * 100000
+        bits.at := (s.p + 4) * 8
+        alloc all := 0
+        loop true {
+            alloc a := bits.take(24)
+            alloc c := bits.take(24)
+            alloc sum := bits.take(32)
+            if a == 0x177245 and c == 0x385090 {
+                if sum != all { raise(source.BROKEN) }
+                bits.at := (bits.at + 7) & -8
+                break
+            }
+            if a != 0x314159 or c != 0x265359 { raise(source.BROKEN) }
+            bits.fill()
+            alloc was := none
+            try { was := _block(bits, size, take) } except e {
+                # it ends where there should be more
+                raise(s.over and f"{e}"[:10] == "IndexError" ? source.END : source.again(e))
+            }
+            if was != sum { raise(source.BROKEN) }
+            all := (((all << 1) | (all >> 31)) & 0xFFFFFFFF) ^ sum
+        }
+    }
+}
+
+# A code from the number of bits of each of its n symbols: [fast, limits,
+# bases, order]. What fits into ten bits is looked up in `fast`, symbol << 5
+# | length, or 0. For the others: a code of k bits is below limits[k], and
+# bases[k] leads from it to its place in `order`.
+proc _code(lengths, from, n) {
+    alloc count := list_repeat(0, 22)
+    for i in 0..n { count[lengths[from + i]] += 1 }
+    alloc order := list_repeat(0, n)
+    alloc next := list_repeat(0, 22)
+    alloc at := 0
+    for k in 1..21 {
+        next[k] := at
+        at += count[k]
+    }
+    for i in 0..n {
+        alloc k := lengths[from + i]
+        order[next[k]] := i
+        next[k] += 1
+    }
+    alloc limits := list_repeat(0, 22)
+    alloc bases := list_repeat(0, 22)
+    alloc fast := list_repeat(0, 1024)
+    alloc code := 0
+    at := 0
+    for k in 1..21 {
+        bases[k] := at - code
+        if k <= 10 {
+            for i in 0..count[k] {
+                alloc begin := (code + i) << (10 - k)
+                if begin + (1 << (10 - k)) > 1024 { raise(source.BROKEN) }
+                alloc e := (order[at + i] << 5) | k
+                for j in begin..begin + (1 << (10 - k)) { fast[j] := e }
+            }
+        }
+        code += count[k]
+        at += count[k]
+        if code > 1 << k { raise(source.BROKEN) }
+        limits[k] := code
+        code <<= 1
+    }
+    return [fast, limits, bases, order]
+}
+
+# One block of at most `size` bytes, sorted; its sum.
+proc _block(bits, size, take) {
+    if bits.take(1) != 0 { raise("made by a very old bzip2, which is not known here") }
+    alloc begin := bits.take(24)
+    # which bytes there are at all
+    alloc used := []
+    alloc groups := bits.take(16)
+    for i in 0..16 {
+        if ((groups >> (15 - i)) & 1) == 1 {
+            alloc some := bits.take(16)
+            for k in 0..16 { if ((some >> (15 - k)) & 1) == 1 { append(used, i * 16 + k) } }
+        }
+    }
+    if length(used) == 0 { raise(source.BROKEN) }
+    alloc symbols := length(used) + 2
+    alloc n := bits.take(3)
+    if n < 2 or n > 6 { raise(source.BROKEN) }
+    alloc choices := bits.take(15)
+    if choices == 0 { raise(source.BROKEN) }
+    alloc recent := [i for i in 0..n]
+    alloc chosen := list_repeat(0, choices)
+    for i in 0..choices {
+        alloc j := 0
+        loop bits.take(1) == 1 {
+            j += 1
+            if j >= n { raise(source.BROKEN) }
+        }
+        alloc c := recent[j]
+        loop j > 0 {
+            recent[j] := recent[j - 1]
+            j -= 1
+        }
+        recent[0] := c
+        chosen[i] := c
+    }
+    alloc codes := []
+    alloc lengths := list_repeat(0, symbols)
+    for t in 0..n {
+        alloc len := bits.take(5)
+        for i in 0..symbols {
+            loop true {
+                if len < 1 or len > 20 { raise(source.BROKEN) }
+                if bits.take(1) == 0 { break }
+                len += bits.take(1) == 0 ? 1 : -1
+            }
+            lengths[i] := len
+        }
+        append(codes, _code(lengths, 0, symbols))
+    }
+    alloc tt := list_repeat(0, size)
+    alloc have := _symbols(bits, codes, chosen, used, tt, size)
+    if begin >= have { raise(source.BROKEN) }
+    return _unsort(tt, have, begin, take)
+}
+
+# Read the symbols of a block into the lower eight bits of `tt`; how many.
+proc _symbols(bits, codes, chosen, used, tt, size) {
+    alloc b := bits.s.b
+    alloc p := bits.at >> 3
+    alloc bb := b[p] & (255 >> (bits.at & 7))    # bits that were read and not used, and how many
+    alloc bn := 8 - (bits.at & 7)
+    p += 1
+    alloc last := length(used) + 1               # the symbol for the end
+    alloc recent := to_bytes(used)               # the one seen last at the front
+    alloc n := 0
+    alloc run := 0
+    alloc one := 1
+    alloc group := 0
+    alloc left := 0
+    alloc fast := []
+    alloc limits := []
+    alloc bases := []
+    alloc order := []
+    loop true {
+        if left == 0 {
+            if group >= length(chosen) { raise(source.BROKEN) }
+            alloc c := codes[chosen[group]]
+            fast := c[0]
+            limits := c[1]
+            bases := c[2]
+            order := c[3]
+            group += 1
+            left := 50
+        }
+        left -= 1
+        loop bn < 20 {
+            bb := ((bb << 8) | b[p]) & 0xFFFFFFFF
+            bn += 8
+            p += 1
+        }
+        alloc e := fast[(bb >> (bn - 10)) & 1023]
+        alloc sym := e >> 5
+        if e != 0 { bn -= e & 31 } else {
+            alloc k := 11
+            loop k < 21 and ((bb >> (bn - k)) & ((1 << k) - 1)) >= limits[k] { k += 1 }
+            if k == 21 { raise(source.BROKEN) }
+            sym := order[((bb >> (bn - k)) & ((1 << k) - 1)) + bases[k]]
+            bn -= k
+        }
+        if sym < 2 {
+            # so many times the same byte again, as a number whose digits are 1 and 2
+            run += one << sym
+            one <<= 1
+            if run > size { raise(source.BROKEN) }
+            continue
+        }
+        if run > 0 {
+            if n + run > size { raise(source.BROKEN) }
+            alloc same := recent[0]
+            alloc stop := n + run
+            loop n < stop {
+                tt[n] := same
+                n += 1
+            }
+            run := 0
+            one := 1
+        }
+        if sym == last { break }
+        if n >= size { raise(source.BROKEN) }
+        alloc i := sym - 1
+        alloc v := recent[i]
+        if i > 8 { bytes_copy(recent, 0, recent, 1, i) } else {
+            loop i > 0 {
+                recent[i] := recent[i - 1]
+                i -= 1
+            }
+        }
+        recent[0] := v
+        tt[n] := v
+        n += 1
+    }
+    bits.at := p * 8 - bn
+    return n
+}
+
+# Put the bytes back into their order, undo the first step (four equal
+# bytes are followed by how many more there are), and give them away. The
+# sum of all of them.
+proc _unsort(tt, n, begin, take) {
+    alloc at := list_repeat(0, 256)
+    alloc i := 0
+    loop i < n {
+        at[tt[i] & 255] += 1
+        i += 1
+    }
+    alloc total := 0
+    for c in 0..256 {
+        alloc some := at[c]
+        at[c] := total
+        total += some
+    }
+    i := 0
+    loop i < n {
+        alloc c2 := tt[i] & 255
+        tt[at[c2]] |= i << 8
+        at[c2] += 1
+        i += 1
+    }
+    alloc out := bytes_repeat(0, 65536)
+    alloc op := 0
+    alloc sums := SUMS
+    alloc sum := 0xFFFFFFFF
+    alloc same := 0
+    alloc before := -1
+    alloc pos := tt[begin] >> 8
+    i := 0
+    loop i < n {
+        alloc v := tt[pos]
+        alloc c3 := v & 255
+        pos := v >> 8
+        i += 1
+        if same == 4 {
+            same := 0
+            before := -1
+            loop c3 > 0 {
+                alloc x := out[op - 1]
+                if op == 65536 {
+                    take(out, 0, op)
+                    op := 0
+                }
+                out[op] := x
+                op += 1
+                sum := ((sum << 8) & 0xFFFFFFFF) ^ sums[(sum >> 24) ^ x]
+                c3 -= 1
+            }
+            continue
+        }
+        if op == 65536 {
+            take(out, 0, op)
+            op := 0
+        }
+        if c3 == before { same += 1 } else {
+            same := 1
+            before := c3
+        }
+        out[op] := c3
+        op += 1
+        sum := ((sum << 8) & 0xFFFFFFFF) ^ sums[(sum >> 24) ^ c3]
+    }
+    if op > 0 { take(out, 0, op) }
+    return sum ^ 0xFFFFFFFF
+}

@@ -26,6 +26,9 @@ chmod 600 in/dir/b.bin
 find in -exec touch -h -d '2025-12-25 02:33:20.25 UTC' {} +
 t() { TZ=UTC tar --sort=name --owner=ada:1000 --group=users:100 "$@"; }
 t --format=gnu -czf "$to/gnu.tar.gz" in
+t --format=gnu -cJf "$to/gnu.tar.xz" in
+t --format=gnu -cjf "$to/gnu.tar.bz2" in
+t --format=gnu --zstd -cf "$to/gnu.tar.zst" in
 t --format=posix --pax-option=delete=atime,delete=ctime -czf "$to/pax.tar.gz" in
 t --format=ustar --exclude='nnn*' -cf - in | gzip -9n > "$to/ustar.tar.gz"
 t --format=v7 --exclude='nnn*' -cf - in | gzip -9n > "$to/v7.tar.gz"
@@ -44,7 +47,8 @@ t -cf - pipe in/a.txt | gzip -9n > "$to/pipe.tar.gz"
 (cd in && TZ=UTC zip -qryX "$to/infozip.zip" . -x '*nnn*')
 # two gzip files one after the other are one
 (printf 'one ' | gzip -9n; printf 'two\n' | gzip -9n) > "$to/two.txt.gz"
-printf 'BZh91AY&SY' > "$to/other.tar.bz2"
+(printf 'one ' | xz; printf 'two\n' | xz) > "$to/two.txt.xz"
+printf '\037\235\220' > "$to/other.tar.Z"
 python3 - "$to" <<'P'
 import sys, zipfile, io
 to = sys.argv[1]

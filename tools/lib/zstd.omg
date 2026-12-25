@@ -1,0 +1,586 @@
+;;;omg
+
+# tools/lib/zstd.omg
+#
+# .zst files (Zstandard, RFC 8878), unpacked a piece at a time:
+#
+#     zstd.unpack(first bytes, h, proc(b, from, to) { ... })
+#
+# A file is a list of frames, a frame a list of blocks of up to 128 KB. A
+# block has its single bytes ("literals", under a Huffman code) first, and
+# then the "sequences": take so many of these, and copy so many bytes from
+# so far back. The three numbers of a sequence are written with FSE, which
+# is as good as arithmetic coding and reads a table: the state is a place
+# in it, which says the symbol, and how many bits to read for the next
+# state. All of these bits are read from the end of the block backwards.
+
+import "source.omg" as source
+import "window.omg" as window
+import "xxh64.omg" as xxh64
+
+alloc UNKNOWN := "packed in a way that is not known here"
+alloc LARGEST := 134217728             # the window that zstd itself takes without being asked to
+alloc BLOCK := 131072
+
+# Numbers of literals and lengths of copies: [smallest, more bits] by code.
+alloc LITERALS := [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536
+]
+alloc LITERALS_MORE := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+alloc COPIES := [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59,
+    67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539
+]
+alloc COPIES_MORE := [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13,
+    14, 15, 16
+]
+# How often each code comes when a block does not say: -1 is less than once.
+alloc USUAL_LITERALS := [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+alloc USUAL_FAR := [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+alloc USUAL_COPIES := [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1,
+    -1, -1, -1, -1
+]
+
+proc is_zstd(b) { return length(b) >= 4 and b[0] == 0x28 and b[1] == 0xB5 and b[2] == 0x2F and b[3] == 0xFD }
+# A frame that is for others, and is passed over.
+proc _is_note(b) { return length(b) >= 4 and (b[0] & 0xF0) == 0x50 and b[1] == 0x2A and b[2] == 0x4D and b[3] == 0x18 }
+
+proc _broken() { raise(source.BROKEN) }
+
+proc _number(b, at, n) {
+    alloc v := 0
+    for i in 0..n { v |= b[at + i] << (8 * i) }
+    return v
+}
+
+# The place of the highest bit that is set: 0 for 1.
+proc _top(v) {
+    alloc n := 0
+    loop v > 1 {
+        v >>= 1
+        n += 1
+    }
+    return n
+}
+
+# --- FSE ---------------------------------------------------------------------------------------
+
+# How often each symbol comes, from b[p:end]: [counts, log of the size of
+# the table, where it ends].
+proc _counts(b, p, end, most_log, most) {
+    alloc at := p * 8
+    alloc bits := proc(n) {
+        alloc v := 0
+        for i in 0..4 { v |= ((at >> 3) + i < end ? b[(at >> 3) + i] : 0) << (8 * i) }
+        v := (v >> (at & 7)) & ((1 << n) - 1)
+        at += n
+        return v
+    }
+    alloc log := bits(4) + 5
+    if log > most_log { _broken() }
+    alloc left := 1 << log
+    alloc out := []
+    loop left > 0 {
+        if length(out) > most { _broken() }
+        alloc n := _top(left + 1) + 1
+        alloc v := bits(n)
+        alloc low := (1 << (n - 1)) - 1
+        alloc short := (1 << n) - 2 - left
+        if (v & low) < short {
+            at -= 1
+            v := v & low
+        } elif v > low { v -= short }
+        v -= 1
+        left -= v < 0 ? 1 : v
+        append(out, v)
+        if v == 0 {
+            loop true {
+                alloc more := bits(2)
+                for i in 0..more { append(out, 0) }
+                if more < 3 { break }
+            }
+        }
+        if at > end * 8 { _broken() }
+    }
+    if left < 0 or length(out) > most + 1 { _broken() }
+    return [out, log, (at + 7) >> 3]
+}
+
+# The table for that. An entry is where the next state begins << 16 |
+# symbol << 8 | how many bits to add to that.
+proc _table(counts, log) {
+    alloc size := 1 << log
+    alloc symbols := list_repeat(0, size)
+    alloc next := list_repeat(0, length(counts))
+    alloc high := size
+    for s, n in counts {
+        if n == -1 {
+            high -= 1
+            symbols[high] := s
+            next[s] := 1
+        } else { next[s] := n }
+    }
+    alloc step := (size >> 1) + (size >> 3) + 3
+    alloc pos := 0
+    for s, n in counts {
+        for i in 0..n {
+            symbols[pos] := s
+            pos := (pos + step) & (size - 1)
+            loop pos >= high { pos := (pos + step) & (size - 1) }
+        }
+    }
+    if pos != 0 { _broken() }
+    alloc out := list_repeat(0, size)
+    for i in 0..size {
+        alloc s := symbols[i]
+        alloc n := next[s]
+        next[s] += 1
+        alloc bits := log - _top(n)
+        out[i] := (((n << bits) - size) << 16) | (s << 8) | bits
+    }
+    return [out, log]
+}
+
+alloc usual := {literals: _table(USUAL_LITERALS, 6), far: _table(USUAL_FAR, 5), copies: _table(USUAL_COPIES, 6)}
+
+# The bits of b[from:to], read from the end. The last byte has a 1 above
+# the first of them.
+class Back {
+    proc init(b, from, to) {
+        if to <= from or b[to - 1] == 0 { _broken() }
+        self.b := b
+        self.left := (to - from) * 8 - 8 + _top(b[to - 1])     # this many bits are not read
+        self.from := from
+    }
+    # Below the first one there are zeros, and `left` is below 0.
+    proc take(n) {
+        self.left -= n
+        alloc v := 0
+        alloc at := self.left
+        for i in 0..n {
+            alloc p := at + n - 1 - i
+            v := (v << 1) | (p < 0 ? 0 : (self.b[self.from + (p >> 3)] >> (p & 7)) & 1)
+        }
+        return v
+    }
+}
+
+# --- Huffman -----------------------------------------------------------------------------------
+
+# The code from its description at b[p:end]: [table, bits, where it ends].
+# An entry is symbol << 4 | length.
+proc _code(b, p, end) {
+    if p >= end { _broken() }
+    alloc n := b[p]
+    p += 1
+    alloc weights := []
+    if n >= 128 {
+        # half a byte for each
+        n -= 127
+        if p + (n + 1) // 2 > end { _broken() }
+        for i in 0..n { append(weights, (i & 1) == 0 ? b[p + (i >> 1)] >> 4 : b[p + (i >> 1)] & 15) }
+        p += (n + 1) // 2
+    } else {
+        if n == 0 or p + n > end { _broken() }
+        alloc [counts, log, at] := _counts(b, p, p + n, 6, 255)
+        alloc table := _table(counts, log)[0]
+        alloc bits := Back(b, at, p + n)
+        alloc one := bits.take(log)
+        alloc two := bits.take(log)
+        if bits.left < 0 { _broken() }
+        # two of them in turn, until the bits are used up
+        loop true {
+            if length(weights) > 254 { _broken() }
+            alloc e := table[one]
+            append(weights, (e >> 8) & 255)
+            one := (e >> 16) + bits.take(e & 255)
+            if bits.left < 0 {
+                append(weights, (table[two] >> 8) & 255)
+                break
+            }
+            alloc keep := one
+            one := two
+            two := keep
+        }
+        p += n
+    }
+    alloc sum := 0
+    for v in weights {
+        if v > 12 { _broken() }
+        if v > 0 { sum += 1 << (v - 1) }
+    }
+    if sum == 0 { _broken() }
+    alloc log := _top(sum) + 1
+    alloc rest := (1 << log) - sum
+    if log > 11 or rest != 1 << _top(rest) { _broken() }
+    append(weights, _top(rest) + 1)
+    if length(weights) > 256 { _broken() }
+    alloc out := list_repeat(0, 1 << log)
+    alloc at := 0
+    for w in 1..log + 1 {
+        for s, v in weights {
+            if v == w {
+                alloc e := (s << 4) | (log + 1 - w)
+                for i in at..at + (1 << (w - 1)) { out[i] := e }
+                at += 1 << (w - 1)
+            }
+        }
+    }
+    return [out, log, p]
+}
+
+# One stream of `n` symbols from b[from:to] into out, from `op` on.
+proc _symbols(code, b, from, to, out, op, n) {
+    alloc table := code[0]
+    alloc log := code[1]
+    if to <= from or b[to - 1] == 0 { _broken() }
+    alloc p := to - 1
+    alloc bn := _top(b[p])
+    alloc bb := b[p] & ((1 << bn) - 1)
+    alloc mask := (1 << log) - 1
+    alloc end := op + n
+    alloc quick := end - 3
+    loop op < quick {
+        loop bn < 44 {
+            p -= 1
+            bb := (bb << 8) | (p < from ? 0 : b[p])
+            bn += 8
+        }
+        alloc e := table[(bb >> (bn - log)) & mask]
+        bn -= e & 15
+        out[op] := e >> 4
+        e := table[(bb >> (bn - log)) & mask]
+        bn -= e & 15
+        out[op + 1] := e >> 4
+        e := table[(bb >> (bn - log)) & mask]
+        bn -= e & 15
+        out[op + 2] := e >> 4
+        e := table[(bb >> (bn - log)) & mask]
+        bn -= e & 15
+        out[op + 3] := e >> 4
+        op += 4
+    }
+    loop op < end {
+        loop bn < 11 {
+            p -= 1
+            bb := (bb << 8) | (p < from ? 0 : b[p])
+            bn += 8
+        }
+        alloc e := table[(bb >> (bn - log)) & mask]
+        bn -= e & 15
+        out[op] := e >> 4
+        op += 1
+    }
+    # all of it, and nothing more
+    if (p - from) * 8 + bn != 0 { _broken() }
+    return none
+}
+
+# --- a frame -----------------------------------------------------------------------------------
+
+class Frame {
+    proc init(size, take) {
+        self.w := window.Window(size, take)
+        self.code := none              # the Huffman code used last
+        self.tables := {literals: none, far: none, copies: none}
+        self.back := [1, 4, 8]         # the last places that were copied from
+        self.text := bytes_repeat(0, BLOCK)
+    }
+
+    # The literals of a block at b[p:end] into self.text: [how many, where they end].
+    proc literals(b, p, end) {
+        alloc kind := b[p] & 3
+        alloc form := (b[p] >> 2) & 3
+        if kind < 2 {
+            alloc long := form == 1 ? 2 : (form == 3 ? 3 : 1)
+            if p + long > end { _broken() }
+            alloc n := _number(b, p, long) >> (long == 1 ? 3 : 4)
+            p += long
+            if n > BLOCK or p + (kind == 0 ? n : 1) > end { _broken() }
+            if kind == 0 {
+                bytes_copy(b, p, self.text, 0, n)
+                return [n, p + n]
+            }
+            alloc v := b[p]
+            for i in 0..n { self.text[i] := v }
+            return [n, p + 1]
+        }
+        alloc long := form < 2 ? 3 : form + 2
+        if p + long > end { _broken() }
+        alloc head := _number(b, p, long) >> 4
+        alloc wide := form < 2 ? 10 : (form == 2 ? 14 : 18)
+        alloc n := head & ((1 << wide) - 1)
+        alloc packed := head >> wide
+        p += long
+        alloc stop := p + packed
+        if n > BLOCK or stop > end { _broken() }
+        if kind == 2 {
+            self.code := _code(b, p, stop)
+            p := self.code[2]
+        }
+        if self.code == none { _broken() }
+        if form == 0 {
+            _symbols(self.code, b, p, stop, self.text, 0, n)
+            return [n, stop]
+        }
+        if p + 6 > stop { _broken() }
+        alloc each := (n + 3) >> 2
+        if each * 3 > n { _broken() }
+        alloc from := p + 6
+        for i in 0..4 {
+            alloc to := i == 3 ? stop : from + _number(b, p + 2 * i, 2)
+            if to > stop { _broken() }
+            _symbols(self.code, b, from, to, self.text, i * each, i == 3 ? n - 3 * each : each)
+            from := to
+        }
+        return [n, stop]
+    }
+
+    # The table for one of the three numbers; where its description ends.
+    proc table(name, how, b, p, end, most_log, most) {
+        if how == 0 { self.tables[name] := usual[name] } elif how == 1 {
+            if p >= end or b[p] > most { _broken() }
+            self.tables[name] := [[b[p] << 8], 0]
+            return p + 1
+        } elif how == 2 {
+            alloc [counts, log, at] := _counts(b, p, end, most_log, most)
+            self.tables[name] := _table(counts, log)
+            return at
+        } elif self.tables[name] == none { _broken() }
+        return p
+    }
+
+    proc block(b, p, end, most) {
+        if p >= end { _broken() }
+        alloc have := 0
+        [have, p] := self.literals(b, p, end)
+        if p >= end { _broken() }
+        alloc n := b[p]
+        p += 1
+        if n == 255 {
+            n := _number(b, p, 2) + 0x7F00
+            p += 2
+        } elif n > 127 {
+            n := ((n - 128) << 8) + b[p]
+            p += 1
+        }
+        self.w.room(BLOCK)
+        if n == 0 {
+            if p != end or have > most { _broken() }
+            bytes_copy(self.text, 0, self.w.out, self.w.at, have)
+            self.w.at += have
+            return none
+        }
+        if p >= end { _broken() }
+        alloc how := b[p]
+        if (how & 3) != 0 { _broken() }
+        p := self.table("literals", how >> 6, b, p + 1, end, 9, 35)
+        p := self.table("far", (how >> 4) & 3, b, p, end, 8, 31)
+        p := self.table("copies", (how >> 2) & 3, b, p, end, 9, 52)
+        if not _sequences(self, n, b, p, end, have, most) { _broken() }
+        return none
+    }
+}
+
+# n sequences from b[from:to]. False when they are broken.
+proc _sequences(f, n, b, from, to, have, most) {
+    if to <= from or b[to - 1] == 0 { return false }
+    alloc [lt, llog] := f.tables.literals
+    alloc [ft, flog] := f.tables.far
+    alloc [ct, clog] := f.tables.copies
+    alloc lbase := LITERALS
+    alloc lmore := LITERALS_MORE
+    alloc cbase := COPIES
+    alloc cmore := COPIES_MORE
+    alloc text := f.text
+    alloc tp := 0
+    alloc out := f.w.out
+    alloc op := f.w.at
+    alloc limit := op + most
+    alloc reach := f.w.reach() - op                 # and as much more as is written
+    alloc [r0, r1, r2] := f.back
+    alloc p := to - 1
+    alloc bn := _top(b[p])
+    alloc bb := b[p] & ((1 << bn) - 1)
+    loop bn < 32 {
+        p -= 1
+        bb := (bb << 8) | (p < from ? 0 : b[p])
+        bn += 8
+    }
+    bn -= llog
+    alloc ls := (bb >> bn) & ((1 << llog) - 1)
+    bn -= flog
+    alloc fs := (bb >> bn) & ((1 << flog) - 1)
+    bn -= clog
+    alloc cs := (bb >> bn) & ((1 << clog) - 1)
+    loop n > 0 {
+        n -= 1
+        alloc le := lt[ls]
+        alloc fe := ft[fs]
+        alloc ce := ct[cs]
+        # how far back
+        alloc k := (fe >> 8) & 255
+        loop bn < 32 {
+            p -= 1
+            bb := (bb << 8) | (p < from ? 0 : b[p])
+            bn += 8
+        }
+        bn -= k
+        alloc far := (1 << k) + ((bb >> bn) & ((1 << k) - 1))
+        loop bn < 32 {
+            p -= 1
+            bb := (bb << 8) | (p < from ? 0 : b[p])
+            bn += 8
+        }
+        alloc c := (ce >> 8) & 255
+        k := cmore[c]
+        bn -= k
+        alloc copy := cbase[c] + ((bb >> bn) & ((1 << k) - 1))
+        c := (le >> 8) & 255
+        k := lmore[c]
+        bn -= k
+        alloc some := lbase[c] + ((bb >> bn) & ((1 << k) - 1))
+        if far > 3 {
+            far -= 3
+            r2 := r1
+            r1 := r0
+            r0 := far
+        } else {
+            # one of the last three places, or the last but one byte
+            if some > 0 { far -= 1 }
+            if far == 0 { far := r0 } else {
+                if far == 1 { far := r1 } else {
+                    far := far == 2 ? r2 : r0 - 1
+                    r2 := r1
+                }
+                r1 := r0
+                r0 := far
+            }
+        }
+        if n > 0 {
+            loop bn < 32 {
+                p -= 1
+                bb := (bb << 8) | (p < from ? 0 : b[p])
+                bn += 8
+            }
+            k := le & 255
+            bn -= k
+            ls := (le >> 16) + ((bb >> bn) & ((1 << k) - 1))
+            k := ce & 255
+            bn -= k
+            cs := (ce >> 16) + ((bb >> bn) & ((1 << k) - 1))
+            k := fe & 255
+            bn -= k
+            fs := (fe >> 16) + ((bb >> bn) & ((1 << k) - 1))
+        }
+        if tp + some > have or op + some + copy > limit { return false }
+        if some > 16 {
+            bytes_copy(text, tp, out, op, some)
+            tp += some
+            op += some
+        } else {
+            alloc stop := op + some
+            loop op < stop {
+                out[op] := text[tp]
+                op += 1
+                tp += 1
+            }
+        }
+        if far < 1 or far > reach + op { return false }
+        alloc back := op - far
+        if copy <= far and copy > 12 {
+            bytes_copy(out, back, out, op, copy)
+            op += copy
+        } else {
+            alloc stop := op + copy
+            loop op < stop {
+                out[op] := out[back]
+                op += 1
+                back += 1
+            }
+        }
+    }
+    if (p - from) * 8 + bn != 0 { return false }
+    # and the literals that are left
+    alloc rest := have - tp
+    if op + rest > limit { return false }
+    bytes_copy(text, tp, out, op, rest)
+    f.w.at := op + rest
+    f.back := [r0, r1, r2]
+    return true
+}
+
+# Unpack what begins with the bytes `b` and goes on in the open file `h`:
+# take(bytes, from, to) gets it. Raises when something is wrong.
+proc unpack(b, h, take) {
+    alloc s := source.Source(b, h)
+    loop true {
+        s.want(4)
+        alloc head := s.take(4)
+        if _is_note(head) {
+            alloc n := _number(s.take(4), 0, 4)
+            loop n > 0 {
+                alloc some := n < 65536 ? n : 65536
+                s.take(some)
+                n -= some
+            }
+        } elif is_zstd(head) { _frame(s, take) } else { _broken() }
+        if not s.need(1) { return none }
+    }
+}
+
+proc _frame(s, take) {
+    alloc flags := s.byte()
+    if (flags & 8) != 0 { raise(UNKNOWN) }
+    alloc single := (flags & 32) != 0
+    alloc size := 0
+    if not single {
+        alloc v := s.byte()
+        size := 1 << (10 + (v >> 3))
+        size += (size >> 3) * (v & 7)
+    }
+    alloc id := flags & 3
+    if id > 0 and _number(s.take(id == 3 ? 4 : id), 0, id == 3 ? 4 : id) != 0 { raise("it needs a dictionary, which is not known here") }
+    alloc wide := [single ? 1 : 0, 2, 4, 8][flags >> 6]
+    alloc all := wide > 0 ? _number(s.take(wide), 0, wide) + (wide == 2 ? 256 : 0) : -1
+    if single { size := all }
+    if size < 0 or size > LARGEST { raise("unpacking it would take too much memory") }
+    alloc most := size < BLOCK ? size : BLOCK
+    alloc sum := (flags & 4) != 0 ? xxh64.Sum() : none
+    alloc st := {size: 0}
+    alloc f := Frame(size, proc(b, from, to) {
+        st.size += to - from
+        if sum != none { sum.add(b, from, to) }
+        return take(b, from, to)
+    })
+    loop true {
+        alloc v := _number(s.take(3), 0, 3)
+        alloc kind := (v >> 1) & 3
+        alloc n := v >> 3
+        if kind == 3 or n > most { _broken() }
+        if kind == 2 {
+            alloc p := s.want(n)
+            try { f.block(s.b, p, p + n, most) } except e { raise(source.again(e)) }
+            s.p := p + n
+        } else {
+            f.w.room(n)
+            if kind == 0 {
+                alloc p := s.want(n)
+                bytes_copy(s.b, p, f.w.out, f.w.at, n)
+                s.p := p + n
+            } else {
+                alloc one := s.byte()
+                alloc out := f.w.out
+                for i in f.w.at..f.w.at + n { out[i] := one }
+            }
+            f.w.at += n
+        }
+        if (v & 1) == 1 { break }
+    }
+    f.w.flush()
+    if all >= 0 and all != st.size { _broken() }
+    if sum != none and _number(s.take(4), 0, 4) != sum.end() { _broken() }
+    return none
+}
