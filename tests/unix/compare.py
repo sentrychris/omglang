@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""Makes up calls of the commands in tools/unix and compares them with GNU's.
+
+    tests/unix/compare.py OURS COMMAND [SEED [COUNT [SHOW]]]
+
+OURS is the directory with our programs, built for instance with
+
+    for f in tools/unix/*.omg; do bin/omg --build $f OURS/$(basename $f .omg); done
+
+COMMAND is one of those below ("words" are dates in words, for date -d). Both
+get the same files and the same arguments, and have to print the same, leave
+the same files behind and end with the same exit status. What goes to stderr
+is not compared. The first SHOW differences are shown whole.
+
+A difference is not always a mistake of ours: README.md in tools/unix lists
+those that are meant. The same SEED makes up the same calls again.
+"""
+
+import os
+import random
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+rnd = random.Random()
+pick = rnd.choice
+NOW = int(time.time())
+ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC", "HOME": "/tmp"}
+ZONES = ["UTC", "Europe/Berlin", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe", "America/St_Johns"]
+
+
+class Call:
+    """One call: its arguments, the files it finds (None is a directory), its input and its environment."""
+
+    def __init__(self, args, files=None, stdin=b"", env=None, tree=None):
+        self.args = args
+        self.files = files or {}
+        self.stdin = stdin
+        self.env = env or {}
+        self.tree = tree  # a function that makes more in the directory
+        self.sort = False  # the order of the lines is up to the system
+
+
+def chance(p):
+    return rnd.random() < p
+
+
+def word(letters, most):
+    return "".join(pick(letters) for _ in range(rnd.randint(0, most)))
+
+
+def text(lines=12, letters="ab  \tAB01-.é", width=8, end="\n"):
+    """Some lines, of which the last may be open."""
+    made = [word(letters, width) for _ in range(rnd.randint(0, lines))]
+    return (end.join(made) + (end if made and chance(0.85) else "")).encode()
+
+
+def files(count=3, **how):
+    return {f"f{i}": text(**how) for i in range(count)}
+
+
+def some(letters, p=0.25):
+    """Each of these options with the probability p."""
+    return ["-" + c for c in letters if chance(p)]
+
+
+def raw(most):
+    return bytes(rnd.randrange(256) for _ in range(rnd.randint(0, most)))
+
+
+# === lines and columns ========================================================
+
+
+def head(signs=("", "-")):
+    zeros = chance(0.1)
+    kind = rnd.random()
+    if kind < 0.1:
+        return Call([f"-{rnd.randint(0, 9)}{pick(['', 'c'])}", *rnd.sample(["f0", "-"], rnd.randint(0, 1))], files(lines=30), text(30))
+    args = []
+    if kind < 0.6:
+        args = ["-n", pick(signs) + str(rnd.randint(0, 30))]
+    elif kind < 0.9:
+        args = ["-c", pick(signs) + str(rnd.randint(0, 100))]
+    args += some("qv", 0.2) + (["-z"] if zeros else [])
+    args += rnd.sample(["f0", "f1", "f2", "-", "nofile"], rnd.randint(0, 3))
+    return Call(args, files(lines=30, end="\0" if zeros else "\n"), text(30))
+
+
+def tail():
+    return head(("", "-", "+"))
+
+
+def uniq():
+    kind = rnd.random()
+    if kind < 0.2:
+        args = [pick(["--group", "--group=prepend", "--group=append", "--group=both", "--group=separate"])]
+    elif kind < 0.4:
+        args = [pick(["-D", "--all-repeated=prepend", "--all-repeated=separate", "--all-repeated=none"])]
+    else:
+        args = some("cdu", 0.3)
+    args += some("i", 0.3)
+    for option in "fsw":
+        if chance(0.2):
+            args += ["-" + option, str(rnd.randint(0, 4))]
+    args += pick([[], ["-"], ["f0"], ["f0", "out"]])
+    return Call(args, files(1, letters=pick(["ab", "aA b", "ab 1é"]), width=pick([1, 3, 6]), lines=20), text(20, "ab ", 2))
+
+
+def wc():
+    made = files(3, letters="ab \t\r\f\v\x01é\u00a0\u2003\u3000漢\u200b", width=20)
+    if chance(0.3):
+        made["f0"] = raw(200)
+    args = some("clmwL", 0.3)
+    if chance(0.2):
+        args += ["--total=" + pick(["auto", "always", "only", "never"])]
+    return Call(args + rnd.sample(["f0", "f1", "f2", "-", "nofile", "."], rnd.randint(0, 4)), made, text(30))
+
+
+def sort():
+    def key():
+        def order():
+            return "".join(rnd.sample("bdfginrhMV", pick([0, 0, 1, 1, 2])))
+
+        out = str(rnd.randint(1, 3)) + (f".{rnd.randint(1, 3)}" if chance(0.3) else "") + order()
+        if chance(0.6):
+            out += f",{rnd.randint(1, 3)}" + (f".{rnd.randint(0, 3)}" if chance(0.3) else "") + order()
+        return ["-k", out]
+
+    zeros = chance(0.05)
+    letters = pick(["ab \t", "aAbB_-. ", "0123 -.", "01.5KMG -", "ab1 2,", "é~.a1-0", "ab:c"])
+    how = {"letters": letters, "width": pick([3, 8, 12]), "lines": 20, "end": "\0" if zeros else "\n"}
+    made = files(3, **how)
+    odd = [
+        ["jan", "FEB", " mar x", "Dec", "foo", "", "may 3", "MAYBE"],
+        ["1e3", "-1E2", "nan", "inf", "-inf", "0x10", "1e-3", ".5", "5.", "abc", "", "+7", "--1", "-nan", "1e", "0x"],
+        ["a-1.10", "a-1.9", "a-1.9.tar.gz", ".a", ".", "..", "", "a1b", "a01b", "a1~", "a1", "a", "a0", "b.txt", "b.txt~", "b_1", "B1"],
+    ]
+    if chance(0.3):
+        some_of = pick(odd)
+        made["f0"] = "\n".join(pick(some_of) for _ in range(12)).encode() + b"\n"
+    args = some("bdfghinrMV", 0.08) + some("usmcC", 0.08) + (["-z"] if zeros else [])
+    for _ in range(pick([0, 0, 1, 1, 2, 3])):
+        args += key()
+    if chance(0.25):
+        args += ["-t", pick([":", " ", "a", ",", "-"])]
+    if "-c" in args or "-C" in args:
+        args += [pick(["f0", "f1"])]
+    else:
+        args += rnd.sample(["f0", "f1", "f2", "-"], rnd.randint(0, 3))
+    if chance(0.05):
+        args += ["-o", "f0"]
+    return Call(args, made, text(**how))
+
+
+def cut():
+    zeros = chance(0.05)
+    kind = pick("bcfff")
+    ranges = []
+    for _ in range(rnd.randint(1, 3)):
+        low = rnd.randint(1, 7)
+        high = rnd.randint(low, 9)
+        ranges.append(pick([f"{low}", f"{low}-", f"-{high}", f"{low}-{high}"]))
+    args = ["-" + kind, pick([",", " "]).join(ranges)]
+    if kind == "f":
+        args += ["-d", pick([":", "a", " ", ","])] if chance(0.8) else []
+        args += some("s", 0.3)
+    args += ["--complement"] if chance(0.2) else []
+    args += ["--output-delimiter=" + pick(["+", "::", "ab", ""])] if chance(0.2) else []
+    args += ["-z"] if zeros else []
+    args += pick([[], ["f0"], ["f0", "f1"], ["-", "f1"], ["nofile", "f1"]])
+    # -c counts characters here, and bytes in GNU's
+    letters = pick(["ab:", "a\t b,", "a:"] + (["é:a"] if kind != "c" else []))
+    return Call(args, files(2, letters=letters, width=14, lines=6, end="\0" if zeros else "\n"), text(5, "a:\t ", 9))
+
+
+def tr():
+    parts = ["a", "b", "ab", "a-c", "A-C", "0-9", "\\n", "\\t", "\\\\", "\\061", "[:lower:]", "[:upper:]", "[:digit:]"]
+    parts += ["[:space:]", "[:alnum:]", "[:punct:]", "[=a=]", "x", "-", "[b*3]", "[c*]", "[a*010]", "!-/", "[", "]", "[:"]
+
+    def letters():
+        return "".join(pick(parts) for _ in range(rnd.randint(1, 3)))
+
+    kind = rnd.random()
+    if kind < 0.2:
+        cases = ["[:lower:]", "[:upper:]", "a-z", "A-Z"]
+        args = [pick(cases), pick(cases)]
+    elif kind < 0.6:
+        args = some("cs") + some("t", 0.15) + [letters(), letters()]
+    elif kind < 0.7:
+        args = some("c", 0.4) + ["-ds", letters(), letters()]
+    else:
+        args = some("c", 0.3) + [pick(["-d", "-s"]), letters()]
+    return Call(args, {}, text(8, "abcABC019 \t!-/[]:*=\\xyz", 14))
+
+
+# === two files ================================================================
+
+
+def cmp():
+    one = pick([text(30), raw(60)])
+    two = bytearray(one)
+    for _ in range(pick([0, 0, 1, 1, 2, 9])):
+        if two:
+            two[rnd.randrange(len(two))] = rnd.randrange(256)
+    if chance(0.3):
+        two = two[: rnd.randint(0, len(two))]
+    args = some("bls", 0.3)
+    args += ["-n", str(rnd.randint(0, 70))] if chance(0.2) else []
+    args += ["-i", pick(["%d", "%d:2", "%d:0"]) % rnd.randint(0, 9)] if chance(0.2) else []
+    args += pick([["f0", "f1"], ["f0", "f1"], ["f0"], ["f0", "-"], ["-", "f1"], ["f0", "nofile"], ["f0", "f1", "3", "2"]])
+    return Call(args, {"f0": one, "f1": bytes(two)}, bytes(two))
+
+
+def diff():
+    letters = pick(["ab", "abc", "a b\t", "aA b"])
+    width = pick([1, 1, 2, 3, 12])
+    old = [word(letters, width) for _ in range(rnd.randint(0, pick([5, 30, 30, 150])))]
+    new = list(old)
+    for _ in range(rnd.randint(0, 8)):
+        kind = rnd.random()
+        at = rnd.randint(0, len(new))
+        if kind < 0.35:
+            new[at:at] = [word(letters, width) for _ in range(rnd.randint(1, 3))]
+        elif kind < 0.7:
+            del new[at : at + rnd.randint(1, 3)]
+        elif new:
+            at = min(at, len(new) - 1)
+            new[at] = pick([word(letters, width), new[at] + " ", " " + new[at], new[at].upper(), new[at] + "\r"])
+    args = pick([[], [], ["-u"], ["-U0"], ["-U1"], ["-c"], ["-C1"], ["-e"], ["-n"], ["-y"], ["-y", "-W", str(pick([20, 40, 41, 79]))]])
+    args = args + some("bwiBEZ", 0.08) + some("d", 0.1) + some("sqT", 0.04)
+    args += ["-I", pick(["^a", "b$", "^$"])] if chance(0.08) else []
+    args += ["--strip-trailing-cr"] if chance(0.05) else []
+
+    def whole(lines):
+        return ("\n".join(lines) + ("\n" if lines and chance(0.93) else "")).encode()
+
+    made = {"f0": whole(old), "f1": whole(new)}
+    return Call([*args, "--label", "x", "--label", "y", "f0", pick(["f1", "f1", "f1", "-"])], made, made["f1"])
+
+
+# === sed and awk ==============================================================
+
+
+def regex(extended):
+    def atom():
+        plain = ["a", "b", "x", " ", ".", "é", "[ab]", "[^a]", "[a-c]", "[[:space:]]", "\\w", "\\s", "1", "\\."]
+        kind = rnd.random()
+        if kind < 0.12:
+            inner = regex(extended)
+            return f"({inner})" if extended else f"\\({inner}\\)"
+        return pick(plain)
+
+    out = ""
+    for _ in range(pick([0, 1, 1, 2, 2, 3])):
+        many = ["*", "+", "?", "{2}", "{1,2}"] if extended else ["*", "\\+", "\\?", "\\{2\\}", "\\{1,2\\}"]
+        out += atom() + (pick(many) if chance(0.25) else "")
+    out = ("^" if chance(0.12) else "") + out + ("$" if chance(0.12) else "")
+    if chance(0.07):
+        out += ("|" if extended else "\\|") + atom()
+    return out
+
+
+def sed():
+    extended = chance(0.4)
+    labels = pick([[], [], [], ["a"], ["a", "end"]])
+
+    def pattern():
+        return regex(extended).replace("/", "\\/")
+
+    def address(second=False):
+        kind = rnd.random()
+        if second and kind < 0.2:
+            return pick("+~") + str(rnd.randint(0, 4))
+        if kind < 0.5:
+            return str(rnd.randint(1, 9))
+        if kind < 0.6:
+            return "$"
+        if kind < 0.7 and not second:
+            return f"{rnd.randint(0, 4)}~{rnd.randint(0, 4)}"
+        return "/" + (pattern() or "a") + "/" + pick(["", "", "", "I", "M"])
+
+    def command(depth):
+        """A command and what has to stand behind it."""
+        begin = ""
+        if chance(0.55):
+            begin = address() + (pick([",", " , "]) + address(True) if chance(0.35) else "")
+        begin += pick(["!", "! "]) if chance(0.12) else ""
+        kind = rnd.random()
+        if kind < 0.4:
+            found = pattern()
+            parts = ["X", "&", "[&]", "\\n", "\\t", "", "-", "\\L", "\\U", "\\u", "\\l", "\\E", "é", "\\&", "\\x41"]
+            parts += ["\\1"] * 4 if "(" in found.replace("\\\\", "") else []
+            made = "".join(pick(parts) for _ in range(rnd.randint(0, 4)))
+            how = pick(["", "", "g", "g", "p", "2", "2g", "3", "I", "gI", "w out", "M", "Mg", "gp"])
+            return f"{begin}s/{found}/{made}/{how}", "\n" if "w" in how else pick([";", "\n"])
+        if kind < 0.7:
+            return begin + pick("pddnNNDDPgGhHx=lzF"), pick([";", "\n", " ;"])
+        if kind < 0.76:
+            return begin + pick("aic") + pick(["foo", " foo", "\\\nfoo", "\\\n  foo\\\nbar", "\\  foo", "  a\\tb"]), "\n"
+        if kind < 0.8:
+            return f"{begin}y/{''.join(rnd.sample('abxé1 A', 3))}/{''.join(pick('xyzQ é') for _ in 'abc')}/", ";"
+        if kind < 0.84:
+            return (begin if "," not in begin else "2") + pick(["q", "Q", "q5", "Q3"]), ";"
+        if kind < 0.88:
+            return begin + pick(["r f1", "r nofile", "R f1", "w out", "W out2", "w /dev/stdout"]), "\n"
+        if kind < 0.93 and depth < 2:
+            return begin + "{" + "".join(c + end for c, end in (command(depth + 1) for _ in range(rnd.randint(0, 3)))) + "}", ";"
+        return begin + (pick("btT") + pick(labels + [""]) if labels else "l 5"), "\n"
+
+    script = [c + end for c, end in (command(0) for _ in range(rnd.randint(1, 5)))]
+    # labels stand behind what jumps to them, so that no loop is endless
+    script += [f":{label}\n" for label in labels]
+    zeros = chance(0.05)
+    args = some("n", 0.3) + (["-E"] if extended else []) + some("s", 0.1) + (["-z"] if zeros else [])
+    args += [pick(["-i", "-i.bak", "-ibak_*"])] if chance(0.15) else []
+    made = files(2, letters=pick(["ab ", "abx1 é", "aAbB .", "a\tb/"]), width=10, lines=8, end="\0" if zeros else "\n")
+    return Call([*args, "-e", "".join(script), *pick([["f0"], ["f0", "f1"], ["f0", "f1"]])], made)
+
+
+def awk():
+    def number():
+        return pick(["0", "1", "2", "3", "7", "10", "1.5", "-1", "0.1", "1e3", "100000", "3.0"])
+
+    def string():
+        return pick(['""', '"a"', '"b"', '"ab"', '"10"', '"9"', '"1e1"', '"abc"', '" 3 "', '"A"', '"3x"', '"é"'])
+
+    def place():
+        return pick(["x", "y", "$1", "$2", "$NF", "$0", "arr[1]", 'arr["a"]', "arr[$1]", "NF"])
+
+    def value(depth):
+        kind = rnd.random()
+        if depth <= 0 or kind < 0.3:
+            return pick([number, string, place, lambda: pick(["NR", "NF", "FNR", "$1", "$2", "$3", "length()"])])()
+        a, b = value(depth - 1), value(depth - 1)
+        if kind < 0.5:
+            return f"({a} {pick(['+', '-', '*', '%', '^', ''])} {b})"
+        if kind < 0.65:
+            return f"({a} {pick(['<', '<=', '==', '!=', '>', '&&', '||', '~'])} {b})"
+        if kind < 0.7:
+            return f"({a} ? {b} : {value(depth - 1)})"
+        if kind < 0.75:
+            return f"({a} ~ /{regex(True)}/)"
+        return pick(
+            [
+                f"substr({a}, {number()}, {number()})",
+                f"index({a}, {b})",
+                f"length({a})",
+                f"toupper({a})",
+                f"int({a})",
+                f"split({a}, arr, /{regex(True)}/)",
+                f"match({a}, /{regex(True)}/)",
+                f"gsub(/{regex(True)}/, {string()}, x)",
+                f'sprintf("%{pick(["", "-", "0", "+"])}{pick(["", "5"])}{pick(["", ".2"])}{pick("dsgexo")}", {a})',
+                f"f({a}, {b})",
+            ]
+        )
+
+    def action(depth):
+        kind = rnd.random()
+        if depth <= 0 or kind < 0.4:
+            return pick(
+                [
+                    f"print {value(1)}, {value(1)}",
+                    "print",
+                    f"{place()} {pick(['=', '=', '+=', '*='])} {value(2)}",
+                    f"arr[{value(1)}] = {value(1)}",
+                    f"delete arr[{value(1)}]",
+                    f"sub(/{regex(True)}/, {string()})",
+                    f'printf "%s|%5s|%d\\n", {value(1)}, {value(1)}, {value(1)}',
+                    "x++",
+                ]
+            )
+        if kind < 0.6:
+            return f"if ({value(1)}) {{ {action(depth - 1)} }} else {{ {action(depth - 1)} }}"
+        if kind < 0.7:
+            return f"for (i = 0; i < {pick('234')}; i++) {{ {action(depth - 1)} }}"
+        if kind < 0.8:
+            return 'PROCINFO["sorted_in"] = "@ind_str_asc"; for (k in arr) print k, arr[k]'
+        if kind < 0.87:
+            return pick(["next", "exit 3", "getline", "NF = 2", "$0 = x", 'OFS = "-"', 'FS = "a"', 'print "o" > "out"'])
+        return f"{action(depth - 1)}; {action(depth - 1)}"
+
+    rules = []
+    for _ in range(rnd.randint(1, 3)):
+        when = pick(["BEGIN", "END", "", "", "NR == 2", "NR==1,NR==3", f"/{regex(True)}/", value(1)])
+        does = action(2)
+        rules.append(f"{when} {{ {does.replace('next', 'exit') if when in ('BEGIN', 'END') else does} }}")
+    rules.append("function f(a, b) { " + pick(["return a b", "return a + b", "if (a > b) return a; return b"]) + " }")
+    args = [pick(["-F,", "-Fa", "-F[ab]", "-F|", "-F\\t"])] if chance(0.25) else []
+    args += ["-v", pick(["x=5", "OFS=:", "RS=", "RS=a", "x=3x"])] if chance(0.1) else []
+    made = files(2, letters=pick(["ab  ", "ab 1", "0123. ", "ab,1 \t", "a ,"]), width=12, lines=6)
+    return Call([*args, "\n".join(rules), *pick([["f0"], ["f0", "f1"], ["f0", "x=3", "f1"], ["-"]])], made, text(6, "ab 12"))
+
+
+# === dates ====================================================================
+
+
+def date():
+    form = ""
+    for _ in range(rnd.randint(1, 4)):
+        flag = pick(["", "", "", "", "-", "_", "0", "^", "#"])
+        form += "%" + flag + pick(["", "", "", "3", "5", "12"]) + pick("aAbBcCdeFgGhHIjklmMnNpPqrRsStTuUVwWxXyYzZ")
+    form += pick(["%:z", "%::z", "%:::z", "%Q", "%", "%Ey", "%%x", "%8z"]) if chance(0.3) else ""
+    moment = f"@{rnd.randint(-3 * 10**9, 8 * 10**9)}.{rnd.randint(0, 999):03d}"
+    return Call(["-d", moment, "+" + form], env={"TZ": pick(ZONES)})
+
+
+def words():
+    def n(low, high):
+        return rnd.randint(low, high)
+
+    months = ["jan", "February", "Mar", "apr", "May", "june", "JUL", "Aug.", "sept", "Oct", "november", "Dec"]
+    units = ["year", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "min", "minutes", "sec", "fortnight"]
+
+    def day():
+        year = pick([str(n(1971, 2100)), f"{n(0, 99):02}"])
+        return pick(
+            [
+                f"{n(1971, 2100)}-{n(1, 12):02}-{n(1, 29):02}",
+                f"{n(1, 12)}/{n(1, 28)}/{year}",
+                f"{n(1971, 2100)}/{n(1, 12)}/{n(1, 28)}",
+                f"{n(1, 30)} {pick(months)} {year}",
+                f"{pick(months)} {n(1, 30)}",
+                f"{pick(months)} {n(1, 30)}, {year}",
+                f"{n(1, 30)}-{pick(months)}-{year}",
+                f"{n(1971, 2100)}{n(1, 12):02}{n(1, 28):02}",
+                f"{n(1971, 2100)}-{n(1, 12):02}-{n(1, 28):02}T{n(0, 23):02}:{n(0, 59):02}",
+            ]
+        )
+
+    def item():
+        kind = rnd.random()
+        if kind < 0.3:
+            return day()
+        if kind < 0.5:
+            clock = f"{n(0, 23):02}:{n(0, 59):02}"
+            half = f"{n(1, 12)}:{n(0, 59):02} {pick(['am', 'PM', 'a.m.'])}"
+            return pick([clock, f"{clock}:{n(0, 59):02}", half, f"{n(1, 12)}pm", f"{clock}:07.25", clock.replace(":", "")])
+        if kind < 0.6:
+            return pick(["UTC", "Z", "EST", "CET", "+0100", "-05:00", "UTC+2", "GMT-3", "JST", "EST DST", "-0330"])
+        if kind < 0.72:
+            return pick(["", "", "next ", "last ", "this ", "third "]) + pick(["mon", "Tuesday", "wed", "thurs", "Fri", "SUNDAY"])
+        if kind < 0.95:
+            return (
+                pick([f"{n(0, 40)} ", f"+{n(0, 40)} ", f"-{n(0, 40)} ", "next ", "last ", "fifth ", ""])
+                + pick(units)
+                + pick(["", "", " ago"])
+            )
+        return pick(["tomorrow", "yesterday", "today", "now", "(x)", "foo", "2001", "12"])
+
+    phrase = " ".join(item() for _ in range(pick([1, 1, 2, 2, 2, 3])))
+    if chance(0.05):
+        phrase = f'TZ="{pick(ZONES)}" {phrase}'
+    return Call(["-d", phrase, "+%F %T %z"], env={"TZ": pick(ZONES[:4])})
+
+
+# === files ====================================================================
+
+NAMES = ["a", "b", "c.c", "x.o", "A", "a b", "é", ".h", "ab", "it's", "B.c"]
+
+
+def forest(links=True, pipes=True):
+    """What makes a tree called t, the same one every time, and the names in it."""
+    plan = []
+
+    def grow(at, depth):
+        for name in rnd.sample(NAMES, rnd.randint(0 if depth else 2, 6)):
+            path = f"{at}/{name}"
+            kind = rnd.random()
+            age = pick([0, 30, 59, 61, 3600, 86399, 86401, 2 * 86400 + 5, 30 * 86400])
+            if kind < 0.35 and depth < 3:
+                plan.append((path, "dir", pick([0o755, 0o700, 0o1777, 0o2755]), age))
+                grow(path, depth + 1)
+            elif kind < 0.5 and links:
+                plan.append((path, "link", pick(["a", "../a", "nope", ".", "..", "../b/c.c", "x.o", name]), age))
+            elif kind < 0.54 and pipes:
+                plan.append((path, "pipe", 0o644, age))
+            else:
+                mode = pick([0o644, 0o755, 0o600, 0o4755, 0o400, 0o664, 0o1644, 0o000])
+                plan.append((path, pick([0, 0, 1, 3, 511, 512, 513, 1024, 5000, 20000]), mode, age))
+
+    grow("t", 0)
+
+    def make(at):
+        os.mkdir(f"{at}/t")
+        for path, kind, how, _ in plan:
+            path = f"{at}/{path}"
+            if kind == "dir":
+                os.mkdir(path)
+            elif kind == "link":
+                os.symlink(how, path)
+            elif kind == "pipe":
+                os.mkfifo(path)
+            else:
+                with open(path, "wb") as f:
+                    f.write(b"x" * kind)
+        # from below, or a folder would get a new time from what is made in it
+        for path, kind, how, age in reversed([("t", "dir", 0o755, 7000), *plan]):
+            if kind not in ("link", "dir"):
+                os.chmod(f"{at}/{path}", how)
+            os.utime(f"{at}/{path}", (NOW - age, NOW - age), follow_symlinks=False)
+            if kind == "dir":
+                os.chmod(f"{at}/{path}", how)
+
+    return make, [path for path, *_ in plan] or ["t"]
+
+
+def find():
+    def name():
+        return pick(["*", "a*", "*.c", "?", "[ab]*", "*b", ".*", "[!a]*", "a?b", "A", "*.[co]", "\\*", "é"])
+
+    def count(most):
+        return pick(["", "+", "-"]) + str(rnd.randint(0, most))
+
+    def test(depth):
+        kind = rnd.random()
+        if kind < 0.1:
+            return ["!", *test(depth + 1)]
+        if kind < 0.2 and depth < 2:
+            return ["(", *tests(depth + 1), ")"]
+        return pick(
+            [
+                [pick(["-name", "-iname"]), name()],
+                [pick(["-path", "-ipath"]), pick(["*/a/*", "./a*", "*b", "*/[ab]*", "t/*"])],
+                ["-type", pick(["f", "d", "l", "p", "f,d", "l,f"])],
+                ["-xtype", pick("fdlp")],
+                ["-size", count(5) + pick(["", "c", "k", "w", "b"])],
+                ["-empty"],
+                ["-perm", pick(["644", "-644", "/222", "u+x", "-u+x", "/u+s", "-g+w,o+r", "a=r", "0", "-0", "/0", "1777"])],
+                [pick(["-mtime", "-mmin"]), pick(["", "+", "-"]) + str(pick([0, 1, 2, 3, 29, 1440, 30]))],
+                ["-links", count(3)],
+                [pick(["-regex", "-iregex"]), pick([".*a", ".*/[ab]", ".*\\(a\\|b\\)", ".*/a+", ".*\\.c", "t/.*b"])],
+                ["-lname", name()],
+                ["-prune"],
+                [pick(["-true", "-false"])],
+            ]
+        )
+
+    def tests(depth):
+        out = test(depth)
+        for _ in range(rnd.randint(0, 2)):
+            out += pick([[], [], ["-a"], ["-o"], ["-o"]]) + test(depth)
+        return out
+
+    args = pick([[], [], [], ["-L"], ["-H"], ["-P"]]) + pick([["t"], ["t"], ["t"], ["t/"], ["./t"], ["t", "nofile"]])
+    args += ["-maxdepth", str(rnd.randint(0, 3))] if chance(0.2) else []
+    args += ["-mindepth", str(rnd.randint(0, 3))] if chance(0.2) else []
+    args += ["-depth"] if chance(0.1) else []
+    args += tests(0)
+    if chance(0.4):
+        args += pick([[], [], ["-o"]]) + pick(
+            [
+                ["-print"],
+                ["-printf", pick(["%p %s\\n", "%f|%h|%P|%H\\n", "%d %y %Y %l\\n", "%m %M %n\\n", "%Tc %TH:%TM\\n", "%-10f|%10s\\n"])],
+                ["-exec", "echo", "X", "{}", "y{}z", ";"],
+                ["-exec", "printf", "%s\\n", "{}", "+"],
+                ["-execdir", "echo", "{}", ";"],
+                ["-exec", "false", "{}", pick(";+")],
+                ["-fprint", "out"],
+                ["-delete"],
+            ]
+        )
+    call = Call(args)
+    call.tree = forest()[0]
+    call.sort = True
+    return call
+
+
+def du():
+    # which of two names of a file is counted, and links that lead around,
+    # are up to the order in a folder: there are none here
+    make, names = forest(links=False)
+    args = []
+    for _ in range(rnd.randint(0, 4)):
+        args += pick([["-a"], ["-b"], ["-c"], ["-h"], ["--si"], ["-k"], ["-m"], ["-l"], ["-S"], ["-L"], ["-x"], ["-BM"], ["-B", "10"]])
+        args += pick([[], ["--inodes"], ["-d", str(rnd.randint(0, 3))], ["-t", pick(["5000", "-5000", "10K"])], ["--time=ctime"][:0]])
+        args += pick([[], [], ["--exclude=" + pick(["a", "*/a", "t/a", ".*", "é", "[ab]*"])], ["--time", "--time-style=+%s"]])
+    args += pick([[], ["t"], ["t"], [pick(names)], [pick(names), "t"], ["t", pick(names)], ["nofile", "t"], ["t/", "t/."]])
+    call = Call(args)
+    call.tree = make
+    call.sort = True
+    return call
+
+
+def stat_():
+    make, names = forest()
+    form = ""
+    for _ in range(rnd.randint(1, 4)):
+        flags = pick(["", "", "", "-", "0", "#", "-0", "+"]) + pick(["", "", "5", "12"]) + pick(["", "", "", ".2", ".5"])
+        form += pick(["", " ", "|", "x"]) + "%" + flags + pick(list("aAbBdDfFghinNosrRtTuUGm") + ["Hd", "Ld", "%"])
+        form += pick(["\\n", "\\t", "\\x41", "\\101", "\\\\"]) if chance(0.2) else ""
+    args = [pick(["-c", "--printf="])]
+    args = ["-c", form] if args == ["-c"] else ["--printf=" + form]
+    args += (["-L"] if chance(0.2) else []) + rnd.sample([*names, "/dev/null", "nofile", "/etc/passwd", "/"], min(3, len(names)))
+    # numbers of files are new every time
+    call = Call([a.replace("i", "h") if a == form else a.replace("%i", "%h") for a in args])
+    call.tree = make
+    return call
+
+
+def df():
+    fields = ["source", "fstype", "itotal", "ipcent", "size", "pcent", "file", "target"]
+    args = []
+    for _ in range(rnd.randint(0, 3)):
+        args += pick([["-a"], ["-h"], ["-H"], ["-k"], ["-l"], ["-P"], ["-T"], ["-BM"], ["-BMB"], ["-B1000"], ["--total"]])
+        args += pick([[], ["-t", pick(["ext4", "tmpfs", "proc"])], ["-x", pick(["ext4", "tmpfs"])]])
+    if chance(0.3):
+        args += ["--output=" + ",".join(rnd.sample(fields, rnd.randint(1, 5)))]
+    return Call(args + rnd.sample(["/", "/dev", "/dev/null", "/proc", "/etc/passwd", "/tmp", "nofile", ""], rnd.randint(0, 3)))
+
+
+def chmod():
+    make, names = forest()
+
+    def change():
+        out = "".join(pick("ugoa") for _ in range(pick([0, 0, 1, 1, 2])))
+        for _ in range(pick([1, 1, 1, 2])):
+            out += pick("+-=") + pick(["".join(pick("rwxXst") for _ in range(rnd.randint(0, 3))), pick("ugo"), "%o" % rnd.randrange(512)])
+        return out
+
+    mode = "%0*o" % (pick([1, 3, 4, 5]), rnd.randrange(0o10000)) if chance(0.3) else ",".join(change() for _ in range(pick([1, 1, 2, 3])))
+    args = some("R", 0.4) + pick([[], ["-v"], ["-c"], ["-f"], ["-vf"]]) + [mode]
+    call = Call(args + rnd.sample([*names, "t", "nofile"], rnd.randint(1, min(3, len(names)))))
+    call.tree = make
+    call.sort = True
+    return call
+
+
+def chown(owners=("0", "root", "root:root", "daemon:", "1:1", ":bin", ":", "", "lp:7", "70000", "+5:+7", "foo", "1:", "daemon.bin")):
+    make, names = forest()
+    args = []
+    for _ in range(rnd.randint(0, 3)):
+        args += pick([["-R"], ["-R"], ["-v"], ["-c"], ["-f"], ["-h"], ["-H"], ["-L"], ["-P"], ["--dereference"]])
+    call = Call([*args, pick(owners), *rnd.sample([*names, "t", "nofile"], rnd.randint(1, min(3, len(names))))])
+    call.tree = make
+    call.sort = True
+    return call
+
+
+def chgrp():
+    return chown(("0", "bin", "root", "", "7", "foo", "1:2", "70001"))
+
+
+# === commands that start others ===============================================
+
+
+def env():
+    args = []
+    for _ in range(rnd.randint(0, 3)):
+        args += pick([["-i"], ["-"], ["-u", "A"], ["-uB"], ["--unset=HOME"], ["-0"], ["-u", "NO"], ["-C", "/tmp"], ["--chdir=/nowhere"]])
+    if chance(0.3):
+        parts = ["a", "b ", '"', "'", "\\n", "\\_", "\\c", "${A}", "${NO}", "$A", " ", "X=1 ", "#", "printf ", "%s\\n ", '\\"', "-i "]
+        args += ["-S", "".join(pick(parts) for _ in range(rnd.randint(1, 9)))]
+    args += [pick(["A=2", "C=3", "B=", "C=x=y", "PATH=/nowhere"]) for _ in range(rnd.randint(0, 2))]
+    args += pick([[], [], ["printf", "[%s]", "a", "b c"], ["sh", "-c", 'echo "$A-$B-$C"; exit 3'], ["nosuchcommand"], ["/etc/passwd"]])
+    call = Call(args, env={"A": "1", "B": "b c"})
+    call.sort = True
+    return call
+
+
+def xargs():
+    given = ""
+    for _ in range(rnd.randint(0, 8)):
+        given += pick(["a", "bb", "c d", '"q r"', "'s  t'", "\\ x", "\\\\", "é", "END", "{}", "-n", '""', "0", "a\\\nb"])
+        given += pick([" ", "\n", "\n", "\t", "  ", " \n", "\n\n", "\n ", ""])
+    given += pick(['"open', "'", '"a\nb"', "\\"]) if chance(0.05) else ""
+    args = pick([[], [], ["-n", str(rnd.randint(1, 4))], ["-L", str(rnd.randint(1, 3))], ["-I{}"], ["-i"], ["-n2", "-L1"]])
+    args = args + pick(
+        [[], [], [], ["-0"], ["-d", pick([",", "\\n", "a", "\\x20"])], ["-r"], ["-s", str(rnd.randint(10, 40))], ["-x"], ["-t"]]
+    )
+    command = pick(
+        [
+            [],
+            ["echo"],
+            ["printf", "<%s>\\n", "{}", "X{}Y"],
+            ["sh", "-c", 'echo "$# $*"', "sh"],
+            ["sh", "-c", "exit 1"],
+            ["sh", "-c", "exit 255"],
+            ["sh", "-c", "kill -9 $$"],
+            ["nosuch"],
+            ["/etc/passwd"],
+        ]
+    )
+    return Call(args + command, stdin=(given.replace("\n", "\0") if chance(0.2) else given).encode())
+
+
+# === comparing ================================================================
+
+COMMANDS = {
+    f.__name__.rstrip("_"): f
+    for f in [
+        *(head, tail, uniq, wc, sort, cut, tr, cmp, diff, sed, awk, date, words, find, du, df),
+        *(stat_, chmod, chown, chgrp, env, xargs),
+    ]
+}
+PROGRAMS = {"words": "date", "awk": "awk"}
+SYSTEM = {"awk": "gawk"}
+
+
+def run(program, call):
+    """Exit status, output and what is in the directory afterwards; and stderr."""
+    at = tempfile.mkdtemp(prefix="compare")
+    try:
+        for name, content in call.files.items():
+            with open(f"{at}/{name}", "wb") as f:
+                f.write(content)
+        if call.tree:
+            call.tree(at)
+        try:
+            done = subprocess.run([program, *call.args], input=call.stdin, capture_output=True, cwd=at, env={**ENV, **call.env}, timeout=5)
+        except subprocess.TimeoutExpired:
+            return ("it does not end", b"", {}), b""
+        left = {}
+        for folder, dirs, names in os.walk(at):
+            for name in dirs + names:
+                path = f"{folder}/{name}"
+                about = os.lstat(path)
+                content = b""
+                if stat.S_ISREG(about.st_mode) and not call.tree:
+                    with open(path, "rb") as f:
+                        content = f.read()
+                left[path[len(at) + 1 :]] = (oct(about.st_mode), about.st_uid, about.st_gid, content)
+        out = done.stdout
+        if call.sort:
+            out = b"\n".join(sorted(out.split(b"\n")))
+        return (done.returncode, out, left), done.stderr
+    finally:
+        subprocess.run(["chmod", "-R", "u+rwx", at], stderr=subprocess.DEVNULL)
+        shutil.rmtree(at)
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[2] not in COMMANDS:
+        sys.exit(f"{__doc__}\ncommands: {' '.join(COMMANDS)}")
+    ours, command = sys.argv[1:3]
+    seed, count, show = [int(a) for a in sys.argv[3:6]] + [1, 300, 3][len(sys.argv) - 3 :]
+    rnd.seed(seed)
+    name = PROGRAMS.get(command, command)
+    different = 0
+    for i in range(count):
+        call = COMMANDS[command]()
+        both = [f"/usr/bin/{SYSTEM.get(name, name)}", os.path.abspath(f"{ours}/{name}")]
+        # what depends on the time gets a second chance
+        for _ in range(2):
+            (one, said), (two, says) = (run(program, call) for program in both)
+            if one == two:
+                break
+        else:
+            different += 1
+            if different <= show:
+                print(f"--- {i}: {name} {call.args}")
+                print(f"  files {call.files}\n  input {call.stdin}\n  environment {call.env}")
+                print(f"  GNU  {one[0]} {one[1]}\n       {said}\n  ours {two[0]} {two[1]}\n       {says}")
+                for path in sorted({*one[2], *two[2]}):
+                    if one[2].get(path) != two[2].get(path):
+                        print(f"  {path}: {one[2].get(path)} and {two[2].get(path)}")
+    print(f"{command}, seed {seed}: {count} calls, {different} differ")
+
+
+if __name__ == "__main__":
+    main()

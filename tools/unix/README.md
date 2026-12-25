@@ -16,14 +16,27 @@ mistake, never ignored.
 
 | Command | Options | Notes |
 | ------- | ------- | ----- |
+| `awk` | `-F SIGN -v NAME=VALUE -f FILE -e PROGRAM`, `--sandbox` | The language of POSIX and most of what GNU's adds. See [awk](#awk) |
 | `basename`, `dirname` | `-a -s ENDING -z` | |
 | `cat` | `-n -b -s -E -T -v -A` | |
+| `chgrp`, `chown` | `-R -h -H -L -P -v -c -f --from=OWNER --reference=FILE` | `USER`, `USER:GROUP`, `USER:`, `:GROUP`, names or numbers |
+| `chmod` | `-R -v -c -f --reference=FILE` | `644`, `u+x,go-w`, `a=rX`, `g=u` |
 | `clear` | | |
+| `cmp` | `-b -l -s -n BYTES -i SKIP[:SKIP2]` | |
 | `cp` | `-r -a -p -P -f -i -n -L -T -v -t DIR` | `-p` keeps permissions, the time and, for root, the owner. It never writes through a link that came with the same copy, or into its own beginning |
+| `cut` | `-b -c -f LIST -d SIGN -s -z`, `--complement`, `--output-delimiter` | `-c` counts characters; GNU's counts bytes |
+| `date` | `-d DATE -f FILE -r FILE -u -R -I[HOW]`, `--rfc-3339`, `+FORMAT` | Only shows the clock, and does not set it. Dates are explained [below](#dates) |
+| `df` | `-a -h -H -k -B UNIT -i -l -P -T -t TYPE -x TYPE`, `--total`, `--output=FIELDS` | |
+| `diff` | `-u -c -U N -C N -e -n -y -q -s -r -N -i -w -b -B -E -Z -I RE -p -F RE -L LABEL -x PATTERN -X FILE -S FILE -W WIDTH -a -d -t -T -P`, `--strip-trailing-cr`, `--left-column`, `--suppress-common-lines` | |
 | `dmesg` | `-t -r -w` | The kernel's messages, from `/dev/kmsg` |
+| `du` | `-a -b -c -h -k -m -s -B UNIT -d LEVELS -D -L -l -S -t SIZE -x -X FILE -0`, `--si`, `--inodes`, `--time`, `--time-style`, `--exclude`, `--files0-from` | |
 | `echo`, `true`, `false` | `-n` | The shell has its own; these are for programs that start others |
+| `env` | `-i -u NAME -C DIR -S TEXT -0 -v` | |
+| `find` | `-H -L -P`; `-name -path -regex -lname` and the same with `i`; `-type -xtype -size -empty -perm -links -inum -samefile -user -group -uid -gid -nouser -nogroup -readable -writable -executable -mtime -mmin -newer` and the same with `a` and `c`; `-newerXY -daystart -fstype -maxdepth -mindepth -depth -xdev -prune -quit`; `-print -print0 -printf -ls -exec -execdir -ok -delete` and the ones that write to a file; `! -a -o , ( )` | Lists each folder in the order of the alphabet |
 | `free` | `-b -k -m -g -h` | |
 | `grep` | `-E -F -i -n -v -w -x -c -l -L -o -q -s -r -h -H -b -a -m -A -B -C -e -f`, `--include`, `--exclude`, `--exclude-dir` | See [expressions](#expressions) |
+| `head` | `-n LINES -c BYTES -q -v -z`, `-5` | `-n -5`: all but the last five |
+| `hex` | | A small one, made to be read: bytes and letters side by side |
 | `hostname` | `-s` | Only says it |
 | `id`, `whoami` | `-u -g -G -n` | `id NAME` says it about somebody else |
 | `kill` | `-TERM -KILL -0 -s -l` | Other signals cannot be sent yet |
@@ -38,14 +51,22 @@ mistake, never ignored.
 | `readlink`, `realpath` | `-e -f -m -n -z`; `-e -m -s -z` | |
 | `rm` | `-r -f -i -d -v` | Refuses `/`, and the directory you are in or one above it, also through links |
 | `rmdir` | `-p -v`, `--ignore-fail-on-non-empty` | |
+| `sed` | `-n -E -s -u -z -i[ENDING] -e SCRIPT -f FILE -l N`, `--posix`, `--follow-symlinks`, `--sandbox` | All commands of POSIX and GNU's but `e`, which runs programs, and `v` |
 | `seq` | `-w -s TEXT` | |
 | `sleep` | | `0.5`, `2m`, `1h`, several add up |
-| `touch` | `-c -d DATE -t STAMP -r FILE` | Dates as in [`lib/when.omg`](lib/when.omg): `2001-02-03 04:05:06`, with a zone or without, `@SECONDS`, `yesterday` |
+| `sort` | `-b -d -f -g -h -i -M -n -r -R -V -c -C -m -s -u -z -k FROM[,TO] -t SIGN -o FILE`, `--files0-from` | By bytes, as GNU's does with `LC_ALL=C` |
+| `stat` | `-L -f -t -c FORMAT`, `--printf=FORMAT` | When a file was made is not known |
+| `tail` | `-n LINES -c BYTES -f -F -q -v -z -s SECONDS`, `--pid`, `--retry`, `-5`, `+5` | `-f` looks every second, or as `-s` says |
+| `tee` | `-a -i` | |
+| `touch` | `-c -d DATE -t STAMP -r FILE` | Dates are explained [below](#dates) |
+| `tr` | `-c -d -s -t` | By bytes, as GNU's: `é` is two |
 | `uname` | `-a -m -n -r -s -v` | |
+| `uniq` | `-c -d -D -u -i -z -f FIELDS -s SIGNS -w SIGNS`, `--group`, `--all-repeated` | |
 | `uptime` | `-p -s` | |
+| `wc` | `-c -m -l -w -L`, `--total`, `--files0-from` | |
 | `which` | `-a` | |
+| `xargs` | `-0 -a FILE -d SIGN -E END -I NAME -L LINES -n COUNT -o -P COUNT -p -r -s SIZE -t -x` | |
 | `yes` | | |
-| `head`, `hex`, `sort`, `tail`, `uniq`, `wc` | | Still the small ones, made to be read |
 
 Exit codes are the usual ones: 0, 1 when something went wrong with a file,
 and for `grep` 1 when nothing was found and 2 when something went wrong.
@@ -63,6 +84,58 @@ Text is UTF-8: `.` is a character, not a byte, and `-i` knows Latin, Greek
 and Cyrillic letters. Where a word begins and ends (`\b`, `-w`) is decided
 by the first byte of a character, which is right for letters but for a few
 signs (`×`, `÷`) not.
+
+## Dates
+
+`date -d`, `touch -d` and `find -newermt` understand what GNU's date does, in
+English and in any order: `2001-02-03 04:05`, `3 Feb 2001 4pm`, `2/3/2001`,
+`next friday 10:00`, `2 weeks ago`, `tomorrow`, `last month`, `10:00 UTC`,
+`2001-02-03T04:05:06+01:00`, `TZ="Asia/Tokyo" 9:00`, `@SECONDS`.
+[`lib/when.omg`](lib/when.omg) has all of it, with one trap that is GNU's
+too: a signed number right after a time is a clock, so write
+`10:00 tomorrow` and not `10:00 +1 day`.
+
+## awk
+
+`awk` takes the programs of POSIX awk and, of what GNU's adds:
+
+- expressions with `{2,3}`, `\<`, `\y`, `\s`, `\w`; `RS` as an expression and
+  `RT`; `IGNORECASE`, `FPAT`, `FIELDWIDTHS`, `BEGINFILE`, `ENDFILE`,
+  `nextfile`, `switch`, `**`, `@include`, functions called by name (`@f()`)
+- `gensub`, `match` with an array, `split` with separators, `patsplit`,
+  `asort`, `asorti`, `strtonum`, `strftime`, `mktime`, `systime`, `and`, `or`,
+  `xor`, `compl`, `lshift`, `rshift`, `typeof`, `isarray`, `length` of an
+  array, arrays in arrays, `delete` of a whole array, `fflush`, `close` with
+  the end of a pipe
+- `print | "command"`, `"command" | getline`, `print |& "command"`,
+  `/dev/stdout`, `/dev/stderr`
+- `PROCINFO["sorted_in"]`
+
+Different from GNU's: `for (k in a)` goes through an array in the order in
+which its elements were made, `rand()` has numbers of its own, and
+`1 == 1 == 1` is allowed. Not there: namespaces, `@load`, `/inet`, typed
+expressions (`@/x/`), `SYMTAB`, `FUNCTAB`, and the options for other
+programs' dialects.
+
+## Different from GNU's
+
+What a command prints is meant to be the same to the byte, but for messages
+about mistakes, which are in our own words. Known differences:
+
+- Lists of files (`ls`, `find`, `du`, `diff -r`) are in the order of the
+  alphabet where GNU's have the order of the disk.
+- Names do not follow the language that is set: letters are UTF-8, and all is
+  sorted by bytes.
+- `wc` counts a character that Unicode has not assigned as a letter; for
+  GNU's it is no part of a word and takes no room.
+- `date -d "11 Dec 2 hours"` is about two hours; for GNU's the 2 is a year.
+- `env NAME=VALUE` with an empty name hands nothing on to the command.
+- `find -name '??'` fits two characters; GNU's takes one of two bytes, such
+  as `é`, too.
+- `xargs -I` does not complain about a long line that is not used.
+- `xargs` takes the exit statuses 129 to 159 for the end by a signal, and stops.
+- Moments are exact to milliseconds: `date +%N` ends in six zeros.
+- `chown -v` does not make up whose a file was that it cannot reach.
 
 ## Writing another one
 
@@ -91,13 +164,36 @@ are faster.
 
 ## Known gaps
 
-`rm -r`, `cp -r` and `mv` go by names from the root. When root runs them in
-a directory where somebody else may write, that person can put a link in
-the way at the right moment and have something else removed or written.
-GNU's commands hold on to directories instead, for which OMG has no calls
-yet (L34 in the [backlog](../../BACKLOG.md)).
+`rm -r`, `cp -r`, `mv`, `find -delete`, `chown -R` and `chmod -R` go by names
+from the root. When root runs them in a directory where somebody else may
+write, that person can put a link in the way at the right moment and have
+something else removed or written. The last three look right before each
+change whether the directory is still the one they have read, which leaves
+only a moment. GNU's commands hold on to directories instead, for which OMG
+has no calls yet (L34 in the [backlog](../../BACKLOG.md)). For the same
+reason a tree deeper than 4,096 bytes of names is out of reach.
+
+`sed -i` cannot ask the system for a file that nobody else has made in the
+same moment, so it looks first whether there is one of that name.
 
 ## Tests
 
 `tests/run.sh unix` runs the scripts in `tests/unix/` and compares what they
 print with what the GNU commands printed for the same scripts.
+
+`tests/run.sh os-unix` runs the same scripts inside OMG OS, in QEMU and in
+its own shell. Their answers are the same there, except where the system
+is another one: programs with the rights of their file's owner do not
+exist (`chmod u+s` is refused), a directory has no size, nothing counts
+links, devices have no numbers, and `df /proc` has nothing to say. Scripts
+therefore keep to what every `sh` knows.
+
+[`tests/unix/compare.py`](../../tests/unix/compare.py) looks for what the
+scripts do not have: it makes up calls, and shows where a GNU command of this
+machine and ours answer differently. Use it after every change to one that it
+knows:
+
+```sh
+mkdir -p /tmp/ours && bin/omg --build tools/unix/sort.omg /tmp/ours/sort
+tests/unix/compare.py /tmp/ours sort 1 500
+```
