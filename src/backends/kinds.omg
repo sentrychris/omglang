@@ -1,0 +1,1052 @@
+;;;omg
+# What the variables of a program can hold, for certain.
+#
+# Every variable, parameter and result of a proc is a node, with the set of
+# kinds that it can have. A store, a call and a `return` say that one node
+# can have whatever another one has; an addition says something about its
+# result that depends on what is added. start() goes over the program once to
+# write these rules down and then follows each kind that is found to all the
+# places it leads to, until nothing is new. It gives up on a variable where it
+# cannot see all that happens to it: one that a nested proc shares, a
+# parameter of a proc that is called by its value.
+#
+# On the way it sees which variables of a proc are set on every path that
+# leads to a place where they are read.
+#
+# What is said here is true, not probable (sources.omg guesses): the machine
+# code leaves out its tests because of it.
+
+import "backend.omg" as be
+
+# A set of kinds has a bit for each: 1 shifted by the tag that values of the
+# kind have in the runtime (T_INT and the others in runtime/x64/core.omg).
+alloc INT := 1
+alloc FLOAT := 2
+alloc BOOL := 4
+alloc NONE := 8
+alloc TEXT := 256
+alloc LIST := 512
+alloc DICT := 1024
+alloc CLOSURE := 2048
+alloc BYTES := 8192
+alloc ALL := 1 + 2 + 4 + 8 + 256 + 512 + 1024 + 2048 + 8192
+
+# What instructions take from the operand stack, and the kinds of what they
+# leave there whatever that was; 0 when they leave nothing.
+alloc PLAIN := freeze({
+    PUSH_INT: [0, 1], PUSH_FLOAT_BITS: [0, 2], PUSH_BOOL: [0, 4], PUSH_NONE: [0, 8],
+    EQ: [2, 4], NE: [2, 4], LT: [2, 4], LE: [2, 4], GT: [2, 4], GE: [2, 4], AND: [2, 4], OR: [2, 4],
+    TRUTHY: [1, 4], LNOT: [1, 4],
+    BAND: [2, 1], BOR: [2, 1], BXOR: [2, 1], SHL: [2, 1], SHR: [2, 1], NOT: [1, 1], DIV: [2, 2],
+    POP: [1, 0], EMIT: [1, 0], ASSERT: [1, 0],
+    NOP: [0, 0], POP_BLOCK: [0, 0]
+})
+
+alloc PUSHES := freeze({PUSH_INT: 1, PUSH_FLOAT_BITS: 1, PUSH_BOOL: 1, PUSH_NONE: 1, PUSH_STR: 1})
+
+# What builtins give when they give anything. All others can give anything.
+alloc BUILTINS := freeze({
+    length: 1, ascii: 1, type_of: 1, int: 1, floor: 1, ceil: 1, round: 1, float_bits: 1, time_ms: 1, clock_ms: 1,
+    getpid: 1, str_find: 1, float: 2, bits_to_float: 2, sqrt: 2, log: 2, sin: 2, cos: 2, tan: 2, abs: 3, pow: 3,
+    has_key: 4, file_exists: 4, is_dir: 4, append: 8, list_truncate: 8, bytes_copy: 8,
+    chr: 256, hex: 256, binary: 256, bytes_to_string: 256, list_join: 256
+})
+# These read what they are given and keep nothing of it.
+alloc READERS := freeze({
+    dict_keys: 1, dict_delete: 1, read_dir: 1, read_file: 1, file_open: 1, file_read: 1, file_write: 1, file_size: 1,
+    env_get: 1, clock_us: 1, time_us: 1, print: 1, value_to_bytes: 1, bytes_to_value: 1, process_start: 1,
+    subprocess: 1, tcp_write: 1, tcp_poll: 1, udp_send: 1, pty_write: 1, window_draw: 1, audio_write: 1
+})
+
+# The rules, four numbers each: what it does, two operands, the node that gets
+# the result. An operand is a node, or a set of kinds with a minus sign.
+alloc COPY := 0
+alloc NUMBER := 1              # a - b and the like
+alloc SUM := 2
+alloc ITEM := 3                # a[...]
+alloc PIECE := 4               # a[...:...]
+alloc ONLY := 5                # those of a that b has as well
+alloc LEAK := 6                # a goes where nobody follows it
+alloc ITEMS := 7               # the items of a are among those of the result, a list of its own
+alloc LETTER := 8              # an ITEM whose items have a rule of their own
+alloc DONE := 9                # an ITEMS that has one
+alloc rules := []
+
+# What is in a list or dict is a node too, one for all its items: a variable
+# has one if it can hold such a thing. Where a list goes from one node to
+# another both have the same items from then on, so their nodes become one:
+# same[] leads from a node to the one that speaks for it.
+alloc CONTAINERS := LIST | DICT | BYTES
+alloc kinds := []              # node -> what it can hold
+alloc same := []
+alloc items := []              # node -> the node of its items, or -1
+alloc resized := []            # the operands whose list gets or loses items
+alloc growing := {}            # the nodes of those, once all is known
+alloc uses := []               # node -> the rules it is an operand of, or false
+alloc news := []               # nodes that have got more since their rules were applied
+alloc waits := []              # node -> is it in `news`?
+alloc again := []              # lists of rules to apply again
+alloc ANYTHING := 1            # the items of what is out of sight: anything, with anything inside
+
+alloc code := []
+alloc funcs := {}
+alloc info := {}
+alloc joins := {}              # instruction -> anything, when a jump leads to it
+alloc globals := {}            # name -> node
+alloc stored_at := {}          # name of a global -> the instruction that stores it, or -1 if that is more than one or in a proc
+alloc locals := {}             # proc -> {variable -> node, or -ALL}
+alloc params := {}             # proc -> the nodes of its parameters, in order
+alloc results := {}            # proc -> node
+alloc by_value := {}           # procs that are a value somewhere
+alloc by_name := {}            # procs whose name is a text of the program
+alloc arities := {}            # with how many arguments values are called
+alloc callees := []            # what they are, and how many arguments: two numbers for each
+alloc modules := {}            # the name of an import -> {name in it -> the instruction that has its value}
+alloc in_modules := {}         # the instructions that say what is in them
+alloc calls := {}              # proc, "" for the top level -> [instruction, the proc it calls, "" for a value]
+alloc by_others := []          # the procs that are called through a value or a text
+alloc first_run := {}          # proc -> the instruction of the top level that is the first that can lead to it
+alloc left := []               # instruction -> the operand that is on top after it
+alloc on := []                 # instruction -> the operand that it works on: what it takes an item of, or its first argument
+alloc reads := []              # what fields are read from, and the node of what that gives: two numbers for each
+alloc unset := {}              # proc -> {variable -> true} that may be read before they are set
+alloc waiting := {}            # label -> the operands that are on the stack there
+alloc touched := {}            # name of a global -> the procs that read or store it
+alloc first_use := {}          # name of a global -> the first instruction of the top level that needs it to be set
+alloc sure_from := {}          # name of a global -> the first store on the top level that no way leads around
+alloc lost := false            # did the program do something that is not understood here?
+
+proc node(can_be) {
+    alloc n := length(kinds)
+    append(kinds, can_be)
+    append(same, n)
+    append(items, can_be & CONTAINERS != 0 ? ANYTHING : -1)
+    append(uses, false)
+    append(waits, false)
+    return n
+}
+
+proc root(n) {
+    loop same[n] != n {
+        same[n] := same[same[n]]
+        n := same[n]
+    }
+    return n
+}
+
+proc has_news(n) {
+    if waits[n] == false {
+        waits[n] := true
+        append(news, n)
+    }
+}
+
+# Node `to` (a root) can hold these kinds too.
+proc add(to, more) {
+    if kinds[to] | more != kinds[to] {
+        kinds[to] := kinds[to] | more
+        has_news(to)
+    }
+}
+
+# From here on two nodes are one.
+proc join(a, b) {
+    a := root(a)
+    b := root(b)
+    if a == b { return false }
+    if uses[a] == false or (uses[b] != false and length(uses[a]) < length(uses[b])) {
+        alloc other := a
+        a := b
+        b := other
+    }
+    same[b] := a
+    if uses[b] != false {
+        if kinds[a] & ~kinds[b] != 0 { append(again, uses[b]) }
+        for at in uses[b] { append(uses[a], at) }
+        uses[b] := false
+    }
+    if waits[b] { has_news(a) }
+    add(a, kinds[b])
+    alloc of_a := items[a]
+    alloc of_b := items[b]
+    if of_a < 0 { items[a] := of_b } elif of_b >= 0 { join(of_a, of_b) }
+}
+
+proc set_of(operand) {
+    return operand < 0 ? 0 - operand : kinds[root(operand)]
+}
+
+# The node of the items of an operand.
+proc items_of(operand) {
+    if operand < 0 { return ANYTHING }
+    operand := root(operand)
+    if items[operand] < 0 { items[operand] := node(0) }
+    return items[operand]
+}
+
+# The kinds that rule `what` makes of these two sets.
+proc made(what, a, b) {
+    if what == COPY { return a }
+    if what == ONLY { return a & b }
+    if what == ITEM or what == LETTER { return (a & BYTES != 0 ? INT : 0) | (a & TEXT) }
+    if what == PIECE { return a & (TEXT | LIST | BYTES) }
+    if what >= LEAK { return 0 }
+    # A Bool counts as an Int here, and so does a text with a number in it.
+    alloc whole := what == SUM ? INT | BOOL : INT | BOOL | TEXT
+    alloc out := (a & whole != 0 and b & whole != 0) ? INT : 0
+    whole := whole | FLOAT
+    if (a | b) & FLOAT != 0 and a & whole != 0 and b & whole != 0 { out := out | FLOAT }
+    if what == SUM and a != 0 and b != 0 {
+        if (a | b) & TEXT != 0 { out := out | TEXT }
+        if a & (LIST | BYTES) != 0 and b & (LIST | BYTES) != 0 {
+            out := out | (a & b & BYTES)
+            if (a | b) & LIST != 0 { out := out | LIST }
+        }
+    }
+    return out
+}
+
+# Do what a rule says, with what is known now. `at` is where it is in
+# `rules`, or -1 for one that needs to be applied only once.
+proc apply(what, a, b, to, at) {
+    alloc of_a := set_of(a)
+    if what == ITEM {
+        if of_a & (LIST | DICT) != 0 {
+            if at >= 0 { rules[at] := LETTER }
+            rule(COPY, items_of(a), -1, to)
+        }
+    } elif what == LEAK {
+        if of_a & CONTAINERS != 0 { join(items_of(a), ANYTHING) }
+        return false
+    } elif what == ITEMS {
+        if of_a & CONTAINERS != 0 {
+            if at >= 0 { rules[at] := DONE }
+            rule(COPY, items_of(a), -1, items_of(to))
+        }
+        return false
+    } elif what == DONE {
+        return false
+    }
+    alloc more := made(what, of_a, set_of(b))
+    add(root(to), more)
+    if what <= COPY or what == ONLY {
+        if more & CONTAINERS != 0 { join(items_of(a), items_of(to)) }
+    }
+}
+
+# Node `to` can hold what this makes of a and b.
+proc rule(what, a, b, to) {
+    alloc at := -1
+    if a >= 0 or b >= 0 {
+        at := length(rules)
+        append(rules, what)
+        append(rules, a)
+        append(rules, b)
+        append(rules, to)
+        if a >= 0 { note_use(root(a), at) }
+        if b >= 0 and b != a { note_use(root(b), at) }
+    }
+    apply(what, a, b, to, at)
+}
+
+proc note_use(n, at) {
+    if uses[n] == false { uses[n] := [at] } else { append(uses[n], at) }
+}
+
+# `from` can get to `to`, or out of sight if that is no node.
+proc flow(from, to) {
+    if to < 0 { leak(from) } elif from != to { rule(COPY, from, -1, to) }
+}
+
+proc leak(from) {
+    if from >= 0 { rule(LEAK, from, -1, 0) }
+}
+
+# The operand for the result of a rule. Node 0 holds nothing, ever: it is what
+# an operation gives that always fails.
+proc result(what, a, b) {
+    if a < 0 and b < 0 {
+        alloc out := what == ITEM and -a & (LIST | DICT) != 0 ? ALL : made(what, -a, -b)
+        if out == 0 { return 0 }
+        if what == ITEM or out & CONTAINERS == 0 { return 0 - out }
+    }
+    alloc to := node(0)
+    rule(what, a, b, to)
+    # A piece of a list and the sum of two are lists of their own.
+    if what == SUM or what == PIECE {
+        if a >= 0 or -a & CONTAINERS != 0 { rule(ITEMS, a, -1, to) }
+        if what == SUM and (b >= 0 or -b & CONTAINERS != 0) { rule(ITEMS, b, -1, to) }
+    }
+    return to
+}
+
+# A new list or dict with nothing in it.
+proc container(kind) {
+    alloc n := node(0)
+    kinds[n] := kind
+    items[n] := node(0)
+    return n
+}
+
+# Apply the rules until they say nothing new.
+proc follow() {
+    loop length(news) + length(again) > 0 {
+        alloc all := false
+        if length(again) > 0 {
+            all := list_pop(again)
+        } else {
+            alloc from := list_pop(news)
+            waits[from] := false
+            all := uses[from]
+        }
+        if all != false {
+            for k in 0..length(all) {
+                alloc at := all[k]
+                apply(rules[at], rules[at + 1], rules[at + 2], rules[at + 3], at)
+            }
+        }
+    }
+}
+
+# === One proc =============================================================
+
+# The variables of a proc have a bit each for whether they are set. An Int has
+# room for this many; those after them count as not set.
+alloc MOST_BITS := 62
+
+# Which of these variables of a proc, 62 at most, may be read before they are
+# set? The same as body() finds out for the first 62, for the rest of them.
+proc find_unset(lo, hi, names, open) {
+    alloc bits := {}
+    for name in names { bits[name] := 1 << length(bits) }
+    alloc at_label := {}
+    alloc have := 0
+    alloc here := true
+    for i in lo..hi {
+        if has_key(joins, i) {
+            if has_key(at_label, i) {
+                have := here ? have & at_label[i] : at_label[i]
+                here := true
+            }
+            if here { at_label[i] := have }
+        }
+        if here == false { continue }
+        alloc op := code[i][0]
+        alloc arg := code[i][1]
+        if op == "LOAD" or op == "STORE" {
+            if has_key(bits, arg) and have & bits[arg] == 0 { open[arg] := true }
+        } elif op == "MAKE_FUNC" {
+            alloc bare := be.strip_mod_prefix(arg)
+            if bare != false { arg := bare }
+        }
+        if (op == "STORE_LOCAL" or op == "MAKE_FUNC") and has_key(bits, arg) { have := have | bits[arg] }
+        if op == "JUMP" or op == "JUMP_IF_FALSE" or op == "SETUP_EXCEPT" {
+            if arg > i {
+                at_label[arg] := has_key(at_label, arg) ? at_label[arg] & have : have
+            } elif has_key(at_label, arg) == false or at_label[arg] & ~have != 0 {
+                # As in body(): a loop that begins with less than it seemed.
+                for name in names { open[name] := true }
+                return false
+            }
+        }
+        if op == "JUMP" or op == "TCALL" or op == "RET" or op == "RAISE" or op == "HALT" { here := false }
+    }
+}
+
+alloc labels := {}             # instruction -> [the operands there, the bits that are set]
+alloc skipped := {}            # labels that nothing had led to when they were passed
+alloc back := false            # did a loop turn out to begin with less set than it seemed?
+alloc at_top := true           # is this the top level?
+
+# Control goes from instruction `at` to t, with these operands on the stack
+# and these bits set.
+proc jump(at, t, stack, have) {
+    if has_key(labels, t) {
+        alloc label := labels[t]
+        if length(label[0]) != length(stack) {
+            lost := true
+            return false
+        }
+        for k, to in label[0] { flow(stack[k], to) }
+        if t > at {
+            label[1] := label[1] & have
+        } else {
+            if label[1] & ~have != 0 { back := true }
+            # What a loop stores has more than one value after the other.
+            if at_top {
+                for name, i in stored_at {
+                    if i >= t { stored_at[name] := -1 }
+                }
+            }
+        }
+    } elif t > at {
+        alloc nodes := []
+        for from in stack {
+            alloc to := node(0)
+            flow(from, to)
+            append(nodes, to)
+        }
+        labels[t] := [nodes, have]
+        if length(nodes) > 0 { waiting[t] := nodes }
+    } elif has_key(skipped, t) {
+        lost := true
+    }
+}
+
+# Instruction i of the proc `who` works with a global variable that has to be
+# set by then.
+proc needs(who, name, i) {
+    if who != "" {
+        if has_key(touched, name) == false { touched[name] := {} }
+        touched[name][who] := true
+    } elif has_key(first_use, name) == false {
+        first_use[name] := i
+    }
+}
+
+proc body(who, lo, hi) {
+    alloc mine := {}
+    alloc bits := {}
+    alloc have := 0            # the bits of the variables that are set here
+    alloc open := {}           # variables that may be read before they are set
+    alloc my_result := 0
+    alloc my_calls := []
+    calls[who] := my_calls
+    if who != "" {
+        mine := locals[who]
+        my_result := results[who]
+        alloc others := []
+        for name, at in mine {
+            if at >= 0 {
+                if length(bits) < MOST_BITS { bits[name] := 1 << length(bits) } else { append(others, name) }
+            }
+            if length(others) == MOST_BITS {
+                find_unset(lo, hi, others, open)
+                others := []
+            }
+        }
+        if length(others) > 0 { find_unset(lo, hi, others, open) }
+        for name in info[who]["params"] {
+            if has_key(bits, name) { have := have | bits[name] }
+        }
+        # A nested proc that calls itself has its own value from the start.
+        alloc self_name := info[who]["self_name"]
+        if self_name != false and has_key(bits, self_name) {
+            have := have | bits[self_name]
+            add(root(mine[self_name]), CLOSURE)
+        }
+    }
+    alloc stack := []
+    alloc here := true         # is there a way to this instruction?
+    labels := {}
+    skipped := {}
+    back := false
+    at_top := who == ""
+    for i in lo..hi {
+        if has_key(joins, i) {
+            if here { jump(i - 1, i, stack, have) }
+            if has_key(labels, i) {
+                stack := labels[i][0][:]
+                have := labels[i][1]
+                here := true
+            } else {
+                skipped[i] := true
+            }
+        }
+        if here == false { continue }
+        alloc op := code[i][0]
+        alloc arg := code[i][1]
+        alloc n := length(stack)
+        if has_key(PLAIN, op) {
+            alloc effect := PLAIN[op]
+            if effect[0] > 0 { list_truncate(stack, n - effect[0]) }
+            if effect[1] != 0 { append(stack, 0 - effect[1]) }
+        } elif op == "LOAD" {
+            if has_key(mine, arg) {
+                append(stack, mine[arg])
+                if has_key(bits, arg) and have & bits[arg] == 0 { open[arg] := true }
+            } else {
+                append(stack, global_node(arg))
+                needs(who, arg, i)
+                if has_key(in_modules, i) == false and (has_key(modules, arg) == false or in_module(mine, i + 1) == none) { escapes(arg) }
+            }
+        } elif op == "ATTR" {
+            alloc from := in_module(mine, i)
+            if from != none and code[from][0] == "LOAD" { escapes(code[from][1]) }
+            if from != none and code[from][0] == "PUSH_STR" { by_name[code[from][1]] := true }
+            if from != none {
+                stack[n - 1] := code[from][0] == "LOAD" ? global_node(code[from][1]) : -TEXT
+            } else {
+                on[i] := stack[n - 1]
+                alloc to := result(ITEM, stack[n - 1], -1)
+                reads_field(stack[n - 1], to)
+                stack[n - 1] := to
+            }
+        } elif op == "PUSH_STR" {
+            append(stack, -TEXT)
+            if has_key(funcs, arg) and has_key(in_modules, i) == false { by_name[arg] := true }
+        } elif op == "STORE" or op == "STORE_LOCAL" {
+            alloc from := list_pop(stack)
+            if has_key(mine, arg) {
+                flow(from, mine[arg])
+                if has_key(bits, arg) {
+                    if op == "STORE" and have & bits[arg] == 0 { open[arg] := true }
+                    have := have | bits[arg]
+                }
+            } else {
+                flow(from, global_node(arg))
+                if op == "STORE" or who != "" { needs(who, arg, i) }
+                stored_at[arg] := has_key(stored_at, arg) or who != "" or arg in be.INJECTED_GLOBALS ? -1 : i
+            }
+        } elif op == "JUMP_IF_FALSE" {
+            list_pop(stack)
+            jump(i, arg, stack, have)
+        } elif op == "JUMP" {
+            jump(i, arg, stack, have)
+            here := false
+        } elif op == "INDEX" {
+            list_pop(stack)
+            on[i] := stack[n - 2]
+            alloc to := result(ITEM, stack[n - 2], -1)
+            reads_field(stack[n - 2], to)
+            stack[n - 2] := to
+        } elif op == "STORE_INDEX" {
+            on[i] := stack[n - 3]
+            flow(stack[n - 1], items_of(stack[n - 3]))
+            list_truncate(stack, n - 3)
+        } elif op == "STORE_ATTR" {
+            on[i] := stack[n - 2]
+            flow(stack[n - 1], items_of(stack[n - 2]))
+            list_truncate(stack, n - 2)
+        } elif op == "SUB" or op == "MUL" or op == "FLOOR_DIV" or op == "MOD" {
+            alloc b := list_pop(stack)
+            stack[n - 2] := result(NUMBER, stack[n - 2], b)
+        } elif op == "ADD" {
+            alloc b := list_pop(stack)
+            stack[n - 2] := result(SUM, stack[n - 2], b)
+        } elif op == "NEG" {
+            stack[n - 1] := result(NUMBER, stack[n - 1], stack[n - 1])
+        } elif op == "SLICE" {
+            list_truncate(stack, n - 2)
+            stack[n - 3] := result(PIECE, stack[n - 3], -1)
+        } elif op == "CALL" or op == "TCALL" {
+            if has_key(funcs, arg) == false {
+                here := false
+                continue
+            }
+            append(my_calls, [i, arg])
+            alloc to := params[arg]
+            alloc first := n - length(to)
+            for k, param in to { flow(stack[first + k], param) }
+            list_truncate(stack, first)
+            if op == "CALL" {
+                append(stack, results[arg])
+            } else {
+                flow(results[arg], my_result)
+                here := false
+            }
+        } elif op == "RET" {
+            flow(stack[n - 1], my_result)
+            here := false
+        } elif op == "BUILTIN" {
+            if arg[1] > 0 { on[i] := stack[n - arg[1]] }
+            if arg[0] == "ffi_callback" or (arg[0] == "call_builtin" and calls_back(i)) {
+                append(my_calls, [i, ""])
+                for k in 0..=6 { called(-ALL, k) }
+            }
+            alloc to := builtin(arg[0], arg[1], stack)
+            list_truncate(stack, n - arg[1])
+            append(stack, to)
+        } elif op == "BUILD_LIST" {
+            alloc to := container(LIST)
+            for k in n - arg..n { flow(stack[k], items[to]) }
+            list_truncate(stack, n - arg)
+            append(stack, to)
+        } elif op == "BUILD_DICT" {
+            alloc to := container(DICT)
+            if has_key(in_modules, i) == false {
+                for k in 0..arg { flow(stack[n - 1 - 2 * k], items[to]) }
+            }
+            list_truncate(stack, n - 2 * arg)
+            append(stack, to)
+        } elif op == "CALL_VALUE" or op == "CALL_METHOD" {
+            append(my_calls, [i, ""])
+            alloc many := op == "CALL_VALUE" ? arg : arg[1]
+            called(op == "CALL_VALUE" ? stack[n - many - 1] : -ALL, many)
+            for k in n - many - 1..n { leak(stack[k]) }
+            list_truncate(stack, n - many - 1)
+            append(stack, -ALL)
+        } elif op == "EXPECT" {
+            on[i] := stack[n - 1]
+            stack[n - 1] := result(ONLY, stack[n - 1], 0 - expected(arg[1]))
+        } elif op == "MAKE_FUNC" {
+            alloc name := arg
+            if who != "" {
+                by_value[arg] := true
+                alloc bare := be.strip_mod_prefix(arg)
+                if bare != false { name := bare }
+            }
+            flow(-CLOSURE, has_key(mine, name) ? mine[name] : global_node(name))
+            if has_key(bits, name) { have := have | bits[name] }
+        } elif op == "SETUP_EXCEPT" {
+            jump(i, arg, stack + [-ALL], have)
+        } elif op == "RAISE" {
+            leak(stack[n - 1])
+            here := false
+        } elif op == "HALT" {
+            here := false
+        } else {
+            lost := true
+            return false
+        }
+        n := length(stack)
+        if n > 0 { left[i] := stack[n - 1] }
+    }
+    # A loop that can be entered in its middle: nothing is said of the proc.
+    if back {
+        for name, there in bits { open[name] := true }
+    }
+    if who != "" { unset[who] := open }
+}
+
+# Can instruction i, a call_builtin(), lead to procs being called? Not when
+# the program says which builtin it is, and that it is not the one that does.
+proc calls_back(i) {
+    alloc k := i - 1
+    if code[k][0] != "BUILD_LIST" { return true }
+    for j in 0..code[k][1] {
+        k := k - 1
+        if has_key(PUSHES, code[k][0]) == false and code[k][0] != "LOAD" { return true }
+    }
+    for j in k..=i {
+        if has_key(joins, j) { return true }
+    }
+    return code[k - 1][0] != "PUSH_STR" or code[k - 1][1] == "ffi_callback" or code[k - 1][1] == "call_builtin"
+}
+
+# The operand for what a builtin gives; its arguments are the last `many` of
+# the stack.
+proc builtin(name, many, stack) {
+    alloc first := length(stack) - many
+    if many > 0 and (name == "append" or name == "list_pop" or name == "list_truncate") { append(resized, stack[first]) }
+    if name == "append" and many == 2 {
+        flow(stack[first + 1], items_of(stack[first]))
+    } elif name == "list_pop" and many > 0 {
+        return result(ITEM, stack[first], -1)
+    } elif name == "list_repeat" and many > 0 {
+        alloc to := container(LIST)
+        flow(stack[first], items[to])
+        return to
+    } elif name == "bytes_repeat" or name == "to_bytes" or name == "string_bytes" or name == "random_bytes" {
+        alloc to := container(BYTES)
+        flow(-INT, items[to])
+        return to
+    } elif name == "dict_keys" or name == "read_dir" {
+        alloc to := container(LIST)
+        flow(-TEXT, items[to])
+        return to
+    } elif name == "freeze" and many == 1 {
+        return stack[first]
+    }
+    if has_key(BUILTINS, name) { return 0 - BUILTINS[name] }
+    if has_key(READERS, name) == false {
+        for k in first..first + many { leak(stack[k]) }
+    }
+    return -ALL
+}
+
+# A dict that is an object gives its methods as if they were fields. It has
+# its class in it, which has the dict of the methods.
+proc reads_field(from, to) {
+    if from >= 0 {
+        append(reads, from)
+        append(reads, to)
+    }
+}
+
+proc find_methods() {
+    for k in 0..length(reads) // 2 {
+        alloc from := reads[2 * k]
+        if set_of(from) & DICT != 0 {
+            alloc within := items_of(from)
+            if set_of(within) & DICT != 0 {
+                alloc methods := items_of(within)
+                if set_of(methods) & DICT != 0 and set_of(items_of(methods)) & CLOSURE != 0 {
+                    add(root(reads[2 * k + 1]), CLOSURE)
+                    join(within, ANYTHING)
+                }
+            }
+        }
+    }
+}
+
+# A value is called with this many arguments; `callee` says what it can be.
+proc called(callee, many) {
+    arities[many] := true
+    append(callees, callee)
+    append(callees, many)
+}
+
+# The value of a global variable goes somewhere. If that is an import, so do
+# the names of its procs, which are texts that can be called.
+proc escapes(name) {
+    if has_key(funcs, name) { by_value[name] := true }
+    if has_key(modules, name) {
+        alloc all := modules[name]
+        dict_delete(modules, name)
+        leak(global_node(name))
+        for field, at in all {
+            if code[at][0] == "PUSH_STR" {
+                by_name[code[at][1]] := true
+            } else {
+                escapes(code[at][1])
+                leak(global_node(code[at][1]))
+            }
+        }
+    }
+}
+
+# When instruction i reads a name of an import, the instruction that had the
+# value of it, and otherwise none.
+proc in_module(mine, i) {
+    if code[i][0] != "ATTR" or code[i - 1][0] != "LOAD" or has_key(joins, i) { return none }
+    alloc name := code[i - 1][1]
+    if has_key(mine, name) or has_key(modules, name) == false or has_key(modules[name], code[i][1]) == false { return none }
+    return modules[name][code[i][1]]
+}
+
+# Find the imports among the first `main_end` instructions: what a module has
+# is put into a dict, which is frozen and gets the name of the import. One
+# that is stored more than once is no import.
+proc find_modules(main_end) {
+    for i in 0..main_end {
+        if code[i][0] != "BUILTIN" or code[i][1][0] != "freeze" or code[i - 1][0] != "BUILD_DICT" { continue }
+        alloc to := code[i + 1]
+        alloc first := i - 1 - 2 * code[i - 1][1]
+        if (to[0] != "STORE" and to[0] != "STORE_LOCAL") or first < 0 { continue }
+        alloc all := {}
+        alloc k := first
+        loop k < i - 1 {
+            if code[k][0] != "PUSH_STR" or (code[k + 1][0] != "LOAD" and code[k + 1][0] != "PUSH_STR") or has_key(joins, k) or has_key(joins, k + 1) { break }
+            all[code[k][1]] := k + 1
+            k := k + 2
+        }
+        if k == i - 1 and has_key(joins, k) == false and has_key(joins, i) == false and has_key(joins, i + 1) == false {
+            modules[to[1]] := all
+            in_modules[i - 1] := true
+        }
+    }
+    alloc stored := {}
+    for i, instr in code {
+        if (instr[0] == "STORE" or instr[0] == "STORE_LOCAL") and has_key(modules, instr[1]) {
+            if has_key(stored, instr[1]) { dict_delete(modules, instr[1]) } else { stored[instr[1]] := true }
+        }
+    }
+    for name, all in modules {
+        for field, at in all { in_modules[at] := true }
+    }
+}
+
+# The kinds that `x: T` lets through, from the letters in types.omg.
+proc expected(letters) {
+    return (letters & 1 != 0 ? NONE : 0) | (letters & 2 != 0 ? BOOL : 0) | (letters & 4 != 0 ? INT : 0) |
+        (letters & 8 != 0 ? FLOAT : 0) | (letters & 16 != 0 ? TEXT : 0) | (letters & 32 != 0 ? LIST | BYTES : 0) |
+        (letters & 64 != 0 ? DICT : 0) | (letters & 128 != 0 ? CLOSURE : 0)
+}
+
+proc global_node(name) {
+    if has_key(globals, name) == false {
+        globals[name] := node(name in be.INJECTED_GLOBALS ? ALL : has_key(funcs, name) ? CLOSURE : 0)
+    }
+    return globals[name]
+}
+
+# === The whole program ====================================================
+
+# Take in a program, as sources.start does; `jumps` has every instruction
+# that a jump leads to as a key.
+proc start(program, procs, about, main_end, jumps) {
+    code := program
+    funcs := procs
+    info := about
+    joins := jumps
+    rules := []
+    kinds := []
+    same := []
+    items := []
+    resized := []
+    growing := {}
+    stored_at := {}
+    reads := []
+    calls := {}
+    by_others := []
+    first_run := {}
+    left := list_repeat(0, length(code))
+    on := list_repeat(0, length(code))
+    uses := []
+    news := []
+    again := []
+    waits := []
+    globals := {}
+    locals := {}
+    params := {}
+    results := {}
+    by_value := {}
+    by_name := {}
+    arities := {}
+    callees := []
+    modules := {}
+    in_modules := {}
+    unset := {}
+    waiting := {}
+    touched := {}
+    first_use := {}
+    sure_from := {}
+    lost := false
+    node(0)
+    node(ALL)
+    for name in dict_keys(funcs) {
+        alloc one := info[name]
+        alloc mine := {}
+        for v in one["params"] { mine[v] := has_key(one["boxed_set"], v) ? -ALL : node(0) }
+        for v in dict_keys(one["locals"]) {
+            if has_key(mine, v) == false { mine[v] := has_key(one["boxed_set"], v) ? -ALL : node(0) }
+        }
+        for v in one["captured_list"] { mine[v] := -ALL }
+        if one["self_name"] != false and has_key(mine, one["self_name"]) == false { mine[one["self_name"]] := -ALL }
+        locals[name] := mine
+        params[name] := [mine[v] for v in one["params"]]
+        results[name] := node(0)
+    }
+    alloc cover := be.covered(code, 0, main_end)
+    for i in 0..main_end {
+        if code[i][0] == "STORE_LOCAL" and cover[i] == 0 and has_key(sure_from, code[i][1]) == false { sure_from[code[i][1]] := i }
+    }
+    find_modules(main_end)
+    body("", 0, main_end)
+    for name in dict_keys(funcs) {
+        if lost { break }
+        body(name, info[name]["body_start"], info[name]["body_end"])
+    }
+    if lost { return false }
+    follow()
+    # Which procs can be called through a value or by their name in a text
+    # depends on what is known so far, and changes it.
+    alloc open := dict_keys(funcs)
+    loop true {
+        find_methods()
+        alloc texts := {}
+        for k in 0..length(callees) // 2 {
+            if set_of(callees[2 * k]) & TEXT != 0 { texts[callees[2 * k + 1]] := true }
+        }
+        alloc rest := []
+        for name in open {
+            alloc full := be.full_version(name)
+            if full == false { full := name }
+            alloc many := length(params[name])
+            # A text can be put together while the program runs, but nobody
+            # writes the names that procs of modules have in there.
+            if (has_key(texts, many) and (has_key(by_name, full) or be.strip_mod_prefix(name) == false)) or
+                (has_key(by_value, full) and has_key(arities, many)) {
+                append(by_others, name)
+                for p in params[name] { flow(-ALL, p) }
+                leak(results[name])
+            } else {
+                append(rest, name)
+                # A method is called with one argument less, and gets its object.
+                if has_key(by_value, full) and many > 0 and has_key(arities, many - 1) {
+                    append(by_others, name)
+                    for k, p in params[name] { flow(k == 0 ? -DICT : -ALL, p) }
+                    leak(results[name])
+                }
+            }
+        }
+        if length(news) + length(again) == 0 { break }
+        open := rest
+        follow()
+    }
+    for call in calls[""] { can_run(call) }
+}
+
+# A call at the top level: note what is reached by it and by none before it.
+proc can_run(call) {
+    alloc work := [call[1]]
+    loop length(work) > 0 {
+        alloc name := list_pop(work)
+        if has_key(first_run, name) { continue }
+        first_run[name] := call[0]
+        if name == "" {
+            for other in by_others { append(work, other) }
+        } else {
+            for more in calls[name] { append(work, more[1]) }
+        }
+    }
+}
+
+# === Answers ==============================================================
+#
+# Each is a set of kinds: ALL where nothing is known, also for what is never
+# there while the program runs.
+
+proc answer(operand) {
+    alloc can_be := lost ? ALL : set_of(operand)
+    return can_be == 0 ? ALL : can_be
+}
+
+proc variable(who, name) {
+    if who != "" and has_key(locals[who], name) { return locals[who][name] }
+    return has_key(globals, name) ? globals[name] : -ALL
+}
+
+# What the variable `name` can hold in the proc `who`, "" for the top level.
+proc held(who, name) {
+    return answer(variable(who, name))
+}
+
+# What the items of that are, if it is a list or a dict.
+proc items_held(who, name) {
+    alloc at := variable(who, name)
+    return lost ? ALL : answer(items_of(at))
+}
+
+# What calling the proc `name` gives.
+proc given_by(name) {
+    return answer(results[name])
+}
+
+# What is on top of the operand stack after instruction i, which has just
+# made it.
+proc left_by(i) {
+    return answer(left[i])
+}
+
+# What the items of that are, if it is a list or a dict.
+proc items_left_by(i) {
+    return lost ? ALL : answer(items_of(left[i]))
+}
+
+# What instruction i takes an item or a field of or puts one into, the first
+# argument of a builtin, or what EXPECT looks at.
+proc worked_on(i) {
+    return answer(on[i])
+}
+
+# What the items of that are, if it is a list or a dict.
+proc items_there(i) {
+    return lost ? ALL : answer(items_of(on[i]))
+}
+
+# Does what instruction i, an EXPECT, looks at always have a kind it lets
+# through?
+proc passes(i) {
+    return worked_on(i) & ~expected(code[i][1][1]) == 0
+}
+
+# The instruction that gives the global variable `name` its only value, or -1.
+proc only_store(name) {
+    return lost or has_key(stored_at, name) == false ? -1 : stored_at[name]
+}
+
+# The instruction that pushes that value if the program says what it is: a
+# number, a text, true, false or none. Otherwise none.
+proc constant(name) {
+    alloc at := only_store(name)
+    if at < 1 or has_key(joins, at) or has_key(PUSHES, code[at - 1][0]) == false { return none }
+    return code[at - 1]
+}
+
+# Instruction i of the proc `who`, "" for the top level, reads a global variable
+# or a name of an import. Is there one that does the same alone, with the
+# variable that the module has under that name?
+proc direct(who, i) {
+    if lost { return none }
+    alloc from := in_module(who == "" ? {} : locals[who], i)
+    if from == none or (code[from][0] == "LOAD" and only_store(code[from][1]) < 0) { return none }
+    return code[from]
+}
+
+# Is the variable `name` a global one in the proc `who`?
+proc is_global(who, name) {
+    return who == "" or has_key(locals[who], name) == false
+}
+
+# Does a list that `from` holds stay as long as it is? It goes on from there
+# to other nodes, and to those that have the items of a list it is put into.
+proc keeps_length(from) {
+    if length(growing) == 0 {
+        growing[root(ANYTHING)] := true
+        for operand in resized {
+            if operand >= 0 { growing[root(operand)] := true }
+        }
+    }
+    alloc work := [root(from)]
+    alloc seen := {}
+    seen[work[0]] := true
+    loop length(work) > 0 {
+        alloc n := list_pop(work)
+        if has_key(growing, n) { return false }
+        if uses[n] == false { continue }
+        for at in uses[n] {
+            alloc what := rules[at]
+            if rules[at + 1] < 0 or root(rules[at + 1]) != n { continue }
+            if what == LEAK { return false }
+            if what != COPY and what != ONLY { continue }
+            alloc to := root(rules[at + 3])
+            if has_key(seen, to) == false {
+                seen[to] := true
+                append(work, to)
+            }
+        }
+    }
+    return true
+}
+
+# How many items the list or byte list in the global variable `name` has from
+# the start to the end, or -1.
+proc fixed_length(name) {
+    alloc at := only_store(name)
+    if at < 1 or has_key(joins, at) { return -1 }
+    alloc can_be := held("", name)
+    if (can_be != LIST and can_be != BYTES) or keeps_length(globals[name]) == false { return -1 }
+    alloc made_by := code[at - 1]
+    if made_by[0] == "BUILD_LIST" { return made_by[1] }
+    if made_by[0] != "BUILTIN" or has_key(joins, at - 1) { return -1 }
+    alloc many := code[at - 2]
+    if made_by[1][0] == "to_bytes" { return many[0] == "BUILD_LIST" ? many[1] : -1 }
+    if made_by[1][0] != "list_repeat" and made_by[1][0] != "bytes_repeat" { return -1 }
+    if many[0] == "LOAD" { many := constant(many[1]) }
+    return many != none and many[0] == "PUSH_INT" and many[1] > 0 ? many[1] : -1
+}
+
+# Can the proc `name` run before instruction i of the top level?
+proc runs_before(name, i) {
+    return lost or (has_key(first_run, name) and first_run[name] < i)
+}
+
+# Is the global variable `name` set wherever the program reads it?
+proc always_there(name) {
+    if lost or has_key(sure_from, name) == false or has_key(funcs, name) or name in be.INJECTED_GLOBALS { return false }
+    alloc at := sure_from[name]
+    if has_key(first_use, name) and first_use[name] < at { return false }
+    if has_key(touched, name) {
+        for who in dict_keys(touched[name]) {
+            if runs_before(who, at) { return false }
+        }
+    }
+    return true
+}
+
+# What operand k of those that are on the stack at the label i can be, and
+# what the items of that are.
+proc held_at(i, k) {
+    return has_key(waiting, i) ? answer(waiting[i][k]) : ALL
+}
+
+proc items_held_at(i, k) {
+    return lost or has_key(waiting, i) == false ? ALL : answer(items_of(waiting[i][k]))
+}
+
+# Is the variable set wherever the proc reads it?
+proc always_set(who, name) {
+    return lost == false and has_key(unset[who], name) == false
+}
