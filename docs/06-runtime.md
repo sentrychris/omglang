@@ -79,9 +79,9 @@ proc rt_list_push(l, tag, v) {
 }
 ```
 
-The full rules are at the top of part 3 of
-[`native-x64.omg`](../src/backends/native-x64.omg). These files cannot
-be run by the VM or built by the other back ends.
+The full rules, every reserved name, and how to build a program of
+your own this way are in [12-raw-mode.md](12-raw-mode.md). These files
+cannot be run by the VM or built by the other back ends.
 
 ## Values
 

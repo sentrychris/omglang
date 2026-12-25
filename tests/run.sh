@@ -36,6 +36,7 @@ BESIDE=(
     browser
     gb
     gba
+    raw
     os
     os-boot
     web

@@ -133,8 +133,7 @@ Suites, run as `tests/run.sh NAME...`. A full run takes about four
 minutes on four processors: suites run beside each other, except the last
 four, which run after the rest because the first two use every
 processor themselves, `bench` measures, and `rebuild` replaces
-`bin/omg`. Put a new suite
-in one of the two lists in `tests/run.sh`.
+`bin/omg`. Put a new suite in one of the two lists in `tests/run.sh`.
 
 | Suite | Checks |
 | ----- | ------ |
@@ -149,6 +148,7 @@ in one of the two lists in `tests/run.sh`.
 | `video` | H.264/AAC decoders against ffmpeg checksums; window and sound when Xvfb / PulseAudio exist |
 | `browser` | the web browser's parts, offline; the JavaScript engine against Node's output |
 | `apps` | OMG-DOOM, OMG-Craft, OMG-GPT and Pulse: each one's own `_test.omg`, built |
+| `raw` | raw mode: programs with no runtime, privileged instruction bytes, interrupt stubs |
 | `web` | the browser bundles, loaded as the site loads them (needs node) |
 | `scripts` | the rule for when a pull request can skip macOS; the runner's way of running tests side by side |
 | `docs` | links, headings and template tags in the Markdown pages |

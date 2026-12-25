@@ -302,7 +302,9 @@ lists, dicts, indexing, builtins, closures,
 `emit` or `try`. A builtin receives each argument as two words (tag,
 payload), returns the payload and sets the global `rt_tag`. A raw proc
 may not have 500 or more locals. Only procs the program reaches are
-linked.
+linked. All the rules and intrinsics: [`docs/12-raw-mode.md`](../12-raw-mode.md).
+`omg --build --raw` builds a program of your own in it (`generate_raw`);
+`generate_bare` makes a kernel image.
 
 ### C: `src/backends/native-c.omg` + `src/runtime/omg_rt.h`
 
