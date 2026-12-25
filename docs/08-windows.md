@@ -110,7 +110,8 @@ places where Windows shows through.
 | Text | Strings are UTF-8. Paths, command lines and arguments are converted to and from UTF-16 where they meet Windows, so non-ASCII file names and arguments work. |
 | Console | Output is UTF-8 and ANSI escape sequences are switched on, so colours and cursor movement work in the classic console as well as in Windows Terminal. The console's previous code page is put back when the program ends. |
 | `subprocess(argv)` | The program is looked up on `PATH`, with `.exe` added if needed. Arguments are quoted the way Windows programs expect to parse them. A batch file needs `["cmd", "/c", "script.bat"]`. |
-| `process_start`, `process_stop` | As `subprocess()`. Windows has no way to ask a program to end that every program hears, so `process_stop` ends it at once; the exit code is 143, or 137 with `force`, as on Linux. With `group: true` the program gets a console process group of its own, which Ctrl-C does not reach and Ctrl-Break does. |
+| `process_start`, `process_stop` | As `subprocess()`. Windows has no way to ask a program to end that every program hears, so `process_stop` ends it at once; the exit code is 143, or 137 with `force`, as on Linux. With `group: true` the program gets a console process group of its own, which Ctrl-C does not reach and Ctrl-Break does. There are no descriptors above 2 to hand on, so a handle in `fds` raises ValueError. |
+| `umask` | Always 0: Windows has nothing like it. |
 | `file_info`, `chmod` | The only permission Windows keeps is the one to write, so `mode` is `0o666`, `0o444` for a file that is read-only, and `0o777` for a directory. A directory mounted at a path counts as a link. |
 | `/dev/stdin`, `/dev/stdout`, `/dev/stderr` | `file_open` knows these three names. No other path below `/dev` means anything here. |
 | `"unix:<path>"` sockets | Work on Windows 10 (version 1803) and later. The programs at both ends have to be on the same machine. |

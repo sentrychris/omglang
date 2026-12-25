@@ -1301,7 +1301,8 @@ function omg_file_open(path, mode) {
         omg_panic('TypeError', 'file_open() expects path and mode');
     }
     const binary = mode.includes('b');
-    const own = ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(path);
+    const given = /^\/dev\/fd\/([0-9]{1,6})$/.exec(path);
+    const own = given ? Number(given[1]) : ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(path);
     if (own >= 0 && ['r', 'rb', 'w', 'wb', 'a', 'ab', 'rb+', 'wb+'].includes(mode)) {
         return _omg_own_stream(own, path, mode, binary);
     }
@@ -1342,16 +1343,22 @@ function omg_file_open(path, mode) {
     return BigInt(fd);
 }
 
+function _omg_is_open(fd) {
+    try { _omg_fs.fstatSync(fd); return true; } catch (_e) { return false; }
+}
+
 // A stream of the program itself, under the name it has on every
-// system. What is read of it is read at once, as with every file here;
+// system; from 3 on one that whoever started the program gave it. What
+// is read of it is read at once, as with every file here;
 // what is written goes out at once, after what `emit` wrote.
 function _omg_own_stream(own, path, mode, binary) {
-    if ((own === 0) !== mode.startsWith('r')) {
-        omg_panic('ValueError', "cannot open '" + path + "': it goes the other way");
+    if (own < 3 ? (own === 0) !== mode.startsWith('r') : !_omg_is_open(own)) {
+        omg_panic('ValueError', "cannot open '" + path + "': " +
+            (own < 3 ? 'it goes the other way' : 'Bad file descriptor (os error 9)'));
     }
     const h = { path, mode, binary, buf: Buffer.alloc(0), pos: 0, own };
-    if (own === 0) {
-        try { h.buf = _omg_fs.readFileSync(0); } catch (_e) { /* closed: nothing to read */ }
+    if (mode.startsWith('r')) {
+        try { h.buf = _omg_fs.readFileSync(own); } catch (_e) { /* closed: nothing to read */ }
     }
     const fd = _omg_next_fd++;
     _omg_handles.set(fd, h);
@@ -1414,6 +1421,20 @@ function omg_file_info(path, follow) {
     return out;
 }
 
+// umask(): the permissions that a new file does not get, and
+// umask(mask), which sets them and returns the ones before.
+function omg_umask(mask) {
+    if (mask !== undefined) {
+        if (typeof mask !== 'bigint') omg_panic('TypeError', 'umask() expects an integer');
+        if (mask < 0n || mask > 0o777n) omg_panic('ValueError', 'umask: the mask is a number from 0 to 0o777');
+    }
+    if (typeof process === 'undefined' || !process.umask) return 0n;
+    if (mask !== undefined) return BigInt(process.umask(Number(mask)));
+    const now = process.umask(0);
+    process.umask(now);
+    return BigInt(now);
+}
+
 function omg_file_write(handle, data) {
     const h = _omg_handles.get(Number(omg_as_int(handle)));
     if (!h) omg_panic('ValueError', 'invalid file handle');
@@ -1435,7 +1456,8 @@ function omg_file_write(handle, data) {
         chunk = Buffer.from(data, 'utf8');
     }
     if (h.own) {
-        (h.own === 1 ? process.stdout : process.stderr).write(chunk);
+        if (h.own > 2) _omg_fs.writeSync(h.own, chunk);
+        else (h.own === 1 ? process.stdout : process.stderr).write(chunk);
     } else if (h.pos < h.buf.length) {
         // Overwrite in place, growing if needed.
         const need = h.pos + chunk.length;
@@ -1607,6 +1629,7 @@ const _omg_builtins = {
     file_size: omg_file_size,
     file_mtime: omg_file_mtime,
     file_info: omg_file_info,
+    umask: omg_umask,
     file_write: omg_file_write,
     file_close: omg_file_close,
     file_seek: omg_file_seek,
@@ -1919,7 +1942,7 @@ function omg_call_builtin(name, args) {
     return fn(...args);
 }
 _omg_builtins.call_builtin = omg_call_builtin;
-const _omg_builtins_spare = new Set(['binary', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_write']);
+const _omg_builtins_spare = new Set(['binary', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_write', 'umask']);
 
 // === Closure helper =======================================================
 

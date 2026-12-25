@@ -1216,7 +1216,8 @@ alloc IO_FD := 6               # another handle of this program
 alloc IO_STDOUT := 7           # for errors: where the output goes
 
 # What os_process_start was doing when it failed: 0 starting the
-# program, 1 to 3 opening that stream, 4 entering the directory.
+# program, 1 to 3 opening that stream, 4 entering the directory, 5
+# handing on the descriptors of `fds`.
 alloc rt_start_stage := 0
 alloc rt_start_pid := 0
 
@@ -1284,6 +1285,59 @@ proc rt_io_option(rec, i, name, t, v) {
     return 0
 }
 
+# The option `fds` of process_start, a dict of numbers above 2 and the
+# handles that the child gets under them: [0] how many, [8] the highest
+# number, and from FDS_HEAD on 16 bytes for each, the number and the
+# descriptor, -1 for one that the child is not to have.
+alloc FDS_HEAD := 16
+
+proc rt_fds_size(d) {
+    return FDS_HEAD + __peek64(d + D_USED) * 16
+}
+
+proc rt_fds_option(d) {
+    alloc fds := rt_alloc(rt_fds_size(d))
+    __poke64(fds, 0)
+    __poke64(fds + 8, 2)
+    alloc e := __peek64(d + D_ENTRIES)
+    alloc end := e + __peek64(d + D_USED) * 32
+    loop e < end {
+        alloc key := __peek64(e)
+        if key != 0 {
+            alloc n := __peek64(key + S_BYTES)
+            alloc number := 0
+            alloc i := 0
+            loop i < n and i < 5 {
+                alloc c := __peek8(key + S_DATA + i)
+                if c < 48 or c > 57 {
+                    number := 0 - 100000
+                }
+                number := number * 10 + c - 48
+                i := i + 1
+            }
+            if number < 3 or number > 1023 {
+                return rt_throw2("ValueError", "process_start: the names in fds are numbers from 3 to 1023, not ", T_STR, key)
+            }
+            alloc fd := -1
+            alloc t := __peek64(e + 24)
+            if t == T_INT {
+                fd := rt_stream(__peek64(e + 16), -1, "process_start")
+            } elif t != T_NONE {
+                return rt_type_error("process_start: the values of fds are handles or none")
+            }
+            alloc rec := fds + FDS_HEAD + __peek64(fds) * 16
+            __poke64(rec, number)
+            __poke64(rec + 8, fd)
+            __poke64(fds, __peek64(fds) + 1)
+            if number > __peek64(fds + 8) {
+                __poke64(fds + 8, number)
+            }
+        }
+        e := e + 32
+    }
+    return fds
+}
+
 proc rt_env_check(env) {
     alloc e := __peek64(env + D_ENTRIES)
     alloc end := e + __peek64(env + D_USED) * 32
@@ -1324,6 +1378,8 @@ proc bi_process_start(lt, l, ot, opts) {
     alloc dir := 0
     alloc env := 0
     alloc group := 0
+    alloc fds := 0
+    alloc fds_size := 0
     alloc i := 0
     loop i < 3 {
         __poke64(io + i * IO_SIZE, IO_SHARE)
@@ -1365,6 +1421,14 @@ proc bi_process_start(lt, l, ot, opts) {
                 return rt_type_error("process_start: group is a bool or none")
             }
             group := t == T_BOOL and v != 0
+        } elif rt_str_eq(key, "fds") {
+            if t != T_DICT and t != T_NONE {
+                return rt_type_error("process_start: fds is a dict or none")
+            }
+            if t == T_DICT {
+                fds := rt_fds_option(v)
+                fds_size := rt_fds_size(v)
+            }
         } else {
             return rt_throw2("ValueError", "process_start: there is no option ", T_STR, key)
         }
@@ -1383,13 +1447,16 @@ proc bi_process_start(lt, l, ot, opts) {
     }
     rt_out_flush()
     rt_start_stage := 0
-    alloc p := os_process_start(l, argv, io, dir, env, group)
+    alloc p := os_process_start(l, argv, io, dir, env, group, fds)
     if p < 0 {
         alloc what := "process_start: cannot start"
         alloc name := __peek64(__peek64(l + L_ITEMS))
         if rt_start_stage == 4 {
             what := "process_start: cannot enter"
             name := dir
+        } elif rt_start_stage == 5 {
+            what := "process_start: cannot hand on what is in fds"
+            name := 0
         } elif rt_start_stage > 0 {
             alloc rec := io + (rt_start_stage - 1) * IO_SIZE
             what := "process_start: cannot open"
@@ -1428,6 +1495,9 @@ proc bi_process_start(lt, l, ot, opts) {
     }
     if dir != 0 {
         rt_drop(T_STR, dir)
+    }
+    if fds != 0 {
+        rt_free(fds, fds_size)
     }
     rt_free(io, IO_SIZE * 3)
     rt_free(argv, 8 * (__peek64(l + L_LEN) + 1))
@@ -1596,15 +1666,31 @@ proc bi_file_open(pt, path, mt, mode) {
     return h + 1
 }
 
-# Which of the program's own streams a path means, 0 to 2, or -1. These
-# three names are the same on every system. The system is not asked for
-# them: Windows has no such files, and Linux would open the file behind
-# the stream once more, from its start, and could not open a socket.
+# Which of the program's own streams a path means, or -1. The first
+# three names are the same on every system; "/dev/fd/" and a number is
+# the descriptor that whoever started this program gave it under that
+# number. The system is not asked for these names: Windows has no such
+# files, and Linux would open the file behind the stream once more, from
+# its start, and could not open a socket.
 proc rt_own_stream(path) {
     if rt_str_eq(path, "/dev/stdin") { return 0 }
     if rt_str_eq(path, "/dev/stdout") { return 1 }
     if rt_str_eq(path, "/dev/stderr") { return 2 }
-    return -1
+    alloc n := __peek64(path + S_BYTES)
+    if n < 9 or n > 14 or __memcmp(path + S_DATA, "/dev/fd/" + S_DATA, 8) != 0 {
+        return -1
+    }
+    alloc number := 0
+    alloc i := 8
+    loop i < n {
+        alloc c := __peek8(path + S_DATA + i)
+        if c < 48 or c > 57 {
+            return -1
+        }
+        number := number * 10 + c - 48
+        i := i + 1
+    }
+    return number
 }
 
 # Everything from descriptor fd up to the end, in a new byte buffer.
@@ -1741,6 +1827,26 @@ proc bi_file_info_2(t, path, ft, follow) {
         return rt_type_error("file_info() expects (path: str, follow: bool)")
     }
     return rt_file_info(t, path, follow)
+}
+
+# umask(): the permissions that a new file does not get, and
+# umask(mask), which sets them and returns the ones before.
+proc bi_umask() {
+    rt_tag := T_INT
+    alloc mask := os_umask(0)
+    os_umask(mask)
+    return mask
+}
+
+proc bi_umask_1(t, mask) {
+    if t != T_INT {
+        return rt_type_error("umask() expects an integer")
+    }
+    if mask < 0 or mask > 511 {
+        return rt_value_error("umask: the mask is a number from 0 to 0o777")
+    }
+    rt_tag := T_INT
+    return os_umask(mask)
 }
 
 proc bi_file_write(t, h, dt, data) {
@@ -4280,6 +4386,8 @@ proc rt_bi_init() {
     rt_bi_add("file_mtime", bi_file_mtime, 1)
     rt_bi_add("file_info", bi_file_info_1, 1)
     rt_bi_add("file_info", bi_file_info_2, 2)
+    rt_bi_add("umask", bi_umask, 0)
+    rt_bi_add("umask", bi_umask_1, 1)
     rt_bi_add("file_write", bi_file_write, 2)
     rt_bi_add("file_close", bi_file_close, 1)
     rt_bi_add("file_seek", bi_file_seek, 2)

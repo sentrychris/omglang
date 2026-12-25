@@ -3746,13 +3746,13 @@ static int omg_os_info(const char *path, int follow, OmgFileInfo *out) {
 }
 
 /* Another handle for a stream of the program itself: 0 input, 1 output,
- * 2 errors. NULL with errno when it cannot be had, or when it does not go
+ * 2 errors, and from 3 on what whoever started it gave it. NULL with errno when it cannot be had, or when it does not go
  * the way that `write` says. */
 static FILE *omg_os_own_stream(int which, int write) {
 #ifdef _WIN32
     static const DWORD std[3] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
     HANDLE us = GetCurrentProcess(), h = NULL;
-    if (!DuplicateHandle(us, GetStdHandle(std[which]), us, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    if (which > 2 || !DuplicateHandle(us, GetStdHandle(std[which]), us, &h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         errno = EBADF;
         return NULL;
     }
@@ -3769,6 +3769,22 @@ static FILE *omg_os_own_stream(int which, int write) {
     /* No buffer: the stream has other readers and writers. */
     if (fp) setvbuf(fp, NULL, _IONBF, 0);
     return fp;
+}
+
+/* Which of the program's own streams a path means, or -1. The first
+ * three names are the same on every system, "/dev/fd/" and a number is
+ * the descriptor that whoever started this program gave it. The system
+ * is not asked for these names: Windows has no such files, and Linux
+ * would open the file behind the stream once more, from its start. */
+static int omg_own_stream(const char *path) {
+    static const char *const names[3] = { "/dev/stdin", "/dev/stdout", "/dev/stderr" };
+    for (int i = 0; i < 3; i++) {
+        if (strcmp(path, names[i]) == 0) return i;
+    }
+    if (strncmp(path, "/dev/fd/", 8) != 0) return -1;
+    size_t n = strlen(path + 8);
+    if (n < 1 || n > 6 || strspn(path + 8, "0123456789") != n) return -1;
+    return atoi(path + 8);
 }
 
 /* Create one directory. 0 on success or if it is already there. */
@@ -4603,11 +4619,7 @@ static Value omg_builtin_file_open(Value path, Value mode) {
     else if (strcmp(m, "wb+") == 0) fm = "wb+";
     else omg_panic("ValueError", "invalid file mode");
     const char *full = omg_resolve_path(path.v.s->data);
-    /* These three names are the same on every system. The system is not
-     * asked for them: Windows has no such files, and Linux would open
-     * the file behind the stream once more, from its start. */
-    int own = strcmp(full, "/dev/stdin") == 0 ? 0 : strcmp(full, "/dev/stdout") == 0 ? 1 :
-              strcmp(full, "/dev/stderr") == 0 ? 2 : -1;
+    int own = omg_own_stream(full);
     if (own >= 0) fflush(stdout);
     FILE *fp = own >= 0 ? omg_os_own_stream(own, fm[0] != 'r') : omg_os_fopen(full, fm);
     if (!fp) {
@@ -4746,6 +4758,25 @@ static Value omg_builtin_file_info2(Value path, Value follow) {
 
 static Value omg_builtin_file_info(Value path) {
     return omg_builtin_file_info2(path, omg_bool(0));
+}
+
+/* umask(): the permissions that a new file does not get, and
+ * umask(mask), which sets them and returns the ones before. Windows has
+ * no such thing: always 0. */
+static Value omg_builtin_umask1(Value mask) {
+    if (mask.tag != OMG_INT) omg_panic("TypeError", "umask() expects an integer");
+    if (mask.v.i < 0 || mask.v.i > 0777) omg_panic("ValueError", "umask: the mask is a number from 0 to 0o777");
+#ifdef _WIN32
+    return omg_int(0);
+#else
+    return omg_int((int64_t)umask((mode_t)mask.v.i));
+#endif
+}
+
+static Value omg_builtin_umask(void) {
+    Value mask = omg_builtin_umask1(omg_int(0));
+    omg_builtin_umask1(mask);
+    return mask;
 }
 
 static Value omg_builtin_file_write(Value h, Value data) {
@@ -6165,6 +6196,34 @@ static void omg_io_option(OmgIo *io, int i, const char *name, Value v) {
     io->path = omg_resolve_path(t);
 }
 
+/* The option `fds` of process_start: the numbers above 2 and the
+ * descriptors that the child gets under them, -1 for one that it is not
+ * to have. */
+typedef struct { int number, fd; } OmgGiven;
+
+static OmgGiven *omg_fds_option(Value v, int *count) {
+    OmgDict *d = v.v.d;
+    OmgGiven *out = (OmgGiven *)malloc(((size_t)d->used + 1) * sizeof(OmgGiven));
+    if (!out) { fprintf(stderr, "out of memory\n"); exit(1); }
+    int n = 0;
+    for (int i = 0; i < d->used; i++) {
+        OmgDictEntry *e = &d->entries[i];
+        if (!e->key) continue;
+        int number = e->klen > 0 && e->klen < 5 && strspn(e->key, "0123456789") == e->klen ? atoi(e->key) : 0;
+        if (number < 3 || number > 1023) {
+            omg_panicf("ValueError", "process_start: the names in fds are numbers from 3 to 1023, not %s", e->key);
+        }
+        if (e->val.tag != OMG_INT && e->val.tag != OMG_NONE) {
+            omg_panic("TypeError", "process_start: the values of fds are handles or none");
+        }
+        out[n].number = number;
+        out[n].fd = e->val.tag == OMG_INT ? (int)omg_stream_get(e->val.v.i, -1, "process_start").fd : -1;
+        n++;
+    }
+    *count = n;
+    return out;
+}
+
 static void omg_env_check(OmgDict *env) {
     for (int i = 0; i < env->used; i++) {
         OmgDictEntry *e = &env->entries[i];
@@ -6184,7 +6243,7 @@ static void omg_env_check(OmgDict *env) {
 typedef struct { const char *what; const char *name; long code; } OmgStartError;
 
 /* The options that are not about a stream. */
-typedef struct { const char *dir; OmgDict *env; int group; } OmgStartOptions;
+typedef struct { const char *dir; OmgDict *env; int group; OmgGiven *fds; int nfds; } OmgStartOptions;
 
 #ifdef _WIN32
 static HANDLE omg_dup_for_child(HANDLE h) {
@@ -6238,6 +6297,12 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
+    /* Windows starts a program with three streams and no more. */
+    for (int i = 0; i < opt->nfds; i++) {
+        if (opt->fds[i].fd < 0) continue;
+        err->what = "cannot hand on what is in fds"; err->name = NULL; err->code = ERROR_NOT_SUPPORTED;
+        return 0;
+    }
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     int ok = 1;
@@ -6302,10 +6367,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
 #else
 /* A descriptor that is not one of the first three, which a child gets
  * replaced, and that closes by itself when a program starts. */
-static int omg_above_std(int fd) {
+static int omg_above(int fd, int top) {
     if (fd < 0) return fd;
-    if (fd < 3) {
-        int up = fcntl(fd, F_DUPFD, 3), e = errno;
+    if (fd <= top) {
+        int up = fcntl(fd, F_DUPFD, top + 1), e = errno;
         close(fd);
         errno = e;
         fd = up;
@@ -6335,9 +6400,23 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
             case OMG_IO_HANDLE: fd = dup(io[i].fd); break;
             default: continue;
         }
-        io[i].child = omg_above_std(fd);
+        io[i].child = omg_above(fd, 2);
         if (io[i].child < 0) {
             err->what = "cannot open"; err->name = io[i].path; err->code = errno;
+            return 0;
+        }
+    }
+    /* What goes to a number above 2 is moved above all of those numbers
+     * first: one handle's own number may be another one's. */
+    int top = 2, nfds = opt->nfds;
+    OmgGiven *fds = opt->fds;
+    for (int i = 0; i < nfds; i++) if (fds[i].number > top) top = fds[i].number;
+    for (int i = 0; i < nfds; i++) {
+        if (fds[i].fd < 0) continue;
+        fds[i].fd = fcntl(fds[i].fd, F_DUPFD_CLOEXEC, top + 1);
+        if (fds[i].fd < 0) {
+            err->what = "cannot hand on what is in fds"; err->name = NULL; err->code = errno;
+            for (int k = 0; k < i; k++) if (fds[k].fd >= 0) close(fds[k].fd);
             return 0;
         }
     }
@@ -6349,7 +6428,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     /* The child reports what goes wrong through a pipe that closes by
      * itself when the program starts. */
     if (pipe(ends) != 0) { err->code = errno; free(argv); return 0; }
-    int rd = omg_above_std(ends[0]), wr = omg_above_std(ends[1]);
+    int rd = omg_above(ends[0], 2), wr = omg_above(ends[1], top);
     pid_t child = fork();
     if (child == 0) {
         int report[2] = {0, 0};
@@ -6357,6 +6436,10 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
         for (int i = 0; i < 3; i++) {
             if (io[i].kind == OMG_IO_STDOUT) dup2(1, i);
             else if (io[i].kind != OMG_IO_SHARE) dup2(io[i].child, i);
+        }
+        for (int i = 0; i < nfds; i++) {
+            if (fds[i].fd < 0) close(fds[i].number);
+            else dup2(fds[i].fd, fds[i].number);
         }
         for (int i = 0; env && i < env->used; i++) {
             OmgDictEntry *e = &env->entries[i];
@@ -6378,6 +6461,7 @@ static int omg_process_launch(OmgList *l, OmgIo *io, const OmgStartOptions *opt,
     int e = errno;
     close(wr);
     free(argv);
+    for (int i = 0; i < nfds; i++) if (fds[i].fd >= 0) close(fds[i].fd);
     int report[2] = {0, 0};
     if (child < 0) {
         report[0] = e;
@@ -6417,7 +6501,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
     OmgIo io[3];
     memset(io, 0, sizeof(io));
     for (int i = 0; i < 3; i++) io[i].child = io[i].ours = OMG_NO_FD;
-    OmgStartOptions opt = { NULL, NULL, 0 };
+    OmgStartOptions opt = { NULL, NULL, 0, NULL, 0 };
     OmgDict *o = options.v.d;
     for (int k = 0; k < o->used; k++) {
         OmgDictEntry *e = &o->entries[k];
@@ -6435,6 +6519,9 @@ static Value omg_builtin_process_start(Value v, Value options) {
         } else if (strcmp(e->key, "group") == 0) {
             if (e->val.tag != OMG_BOOL && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: group is a bool or none");
             opt.group = e->val.tag == OMG_BOOL && omg_truthy(e->val);
+        } else if (strcmp(e->key, "fds") == 0) {
+            if (e->val.tag != OMG_DICT && e->val.tag != OMG_NONE) omg_panic("TypeError", "process_start: fds is a dict or none");
+            if (e->val.tag == OMG_DICT) opt.fds = omg_fds_option(e->val, &opt.nfds);
         } else {
             omg_panicf("ValueError", "process_start: there is no option %s", e->key);
         }
@@ -6448,6 +6535,7 @@ static Value omg_builtin_process_start(Value v, Value options) {
     int64_t pid = 0;
     OmgStartError err = { "", "", 0 };
     int ok = omg_process_launch(l, io, &opt, &p, &pid, &err);
+    free(opt.fds);
     for (int i = 0; i < 3; i++) {
         if (io[i].child != OMG_NO_FD) omg_pipe_close(io[i].child);
         if (!ok && io[i].ours != OMG_NO_FD) omg_pipe_close(io[i].ours);
@@ -7882,11 +7970,13 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "file_size") == 0)       return omg_builtin_file_size(a[0]);
         if (strcmp(n, "file_mtime") == 0)      return omg_builtin_file_mtime(a[0]);
         if (strcmp(n, "file_info") == 0)       return omg_builtin_file_info(a[0]);
+        if (strcmp(n, "umask") == 0)           return omg_builtin_umask1(a[0]);
         if (strcmp(n, "file_remove") == 0)     return omg_builtin_file_remove(a[0]);
         if (strcmp(n, "env_get") == 0)         return omg_builtin_env_get(a[0]);
     }
     if (argc == 0) {
         if (strcmp(n, "getpid") == 0)            return omg_builtin_getpid();
+        if (strcmp(n, "umask") == 0)             return omg_builtin_umask();
         if (strcmp(n, "stdin_readline") == 0)    return omg_builtin_stdin_readline();
         if (strcmp(n, "stdin_read") == 0)        return omg_builtin_stdin_read();
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();

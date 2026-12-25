@@ -646,6 +646,32 @@ ValueError
 [false, true, true]" yes "$TMPDIR_TEST/links"
 fi
 
+# The mask of the permissions that new files get. Windows has none.
+if [ -z "$OMG_WINDOWS" ]; then
+    cat > "$TMPDIR_TEST/umask.omg" <<'EOF'
+;;;omg
+alloc path := args[1] + "/masked"
+alloc before := umask(0o027)
+emit [umask(), umask()]
+file_close(file_open(path, "w"))
+emit file_info(path).mode
+emit umask(before)
+emit umask() == before
+file_remove(path)
+for bad in [proc() { umask("a") }, proc() { umask(-1) }, proc() { umask(0o1000) }] {
+    try { bad() } except e { emit e[0:10] }
+}
+EOF
+    assert_every_path "umask sets the permissions of new files" "$TMPDIR_TEST/umask.omg" \
+        "[23, 23]
+416
+23
+true
+TypeError:
+ValueError
+ValueError" yes "$TMPDIR_TEST"
+fi
+
 # The order in which output and errors come out is kept as well.
 cat > "$TMPDIR_TEST/own_streams.omg" <<'EOF'
 ;;;omg

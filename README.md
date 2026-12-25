@@ -1042,6 +1042,7 @@ Always available, no import needed.
 | `remove_dir(path)`             | delete an empty directory; returns `none` (`std/files` has `remove_tree`) |
 | `file_remove(path)`            | delete a file or a link (not a directory); returns `none` (missing/invalid path raises `ValueError`) |
 | `file_rename(old, new)`        | rename or move a file or directory (overwriting an existing destination file); returns `none` |
+| `umask()`, `umask(mask)`       | the permission bits that new files do not get; with an argument, sets them and returns the ones before |
 | `chmod(path, mode)`            | set a file's permission bits (`0o755`, or `493`, is `rwxr-xr-x`); on Windows it only checks the file exists |
 | **Standard input**             |                                                       |
 | `stdin_readline()`             | read one line from stdin, or `false` on EOF           |
@@ -1084,7 +1085,7 @@ Always available, no import needed.
 | `random_bytes(n)`              | `n` bytes nobody can guess, from the system, as a byte list |
 | **Process control**            |                                                       |
 | `subprocess([cmd, args...])`   | run a child process; returns its exit code (a program that cannot be started raises `ValueError`) |
-| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`) and process group (`group`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
+| `process_start(argv, options)` | start a program and go on, with its own streams (`stdin: "pipe"`, `stdout: ">log.txt"`, ...), directory (`dir`), environment (`env`), process group (`group`) and more descriptors (`fds`); see [Starting programs](docs/03-language-tour.md#starting-programs) |
 | `process_wait(p, ms)`          | its exit code once it has ended, or `none` when `ms` have passed first |
 | `process_stop(p, force)`       | ask it to end, or with `true` end it                  |
 | `exit(code)`                   | exit the current process with the given status       |
