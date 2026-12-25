@@ -118,6 +118,142 @@ function omg_to_bytes(x) {
     return new OmgBytes(a, x.length);
 }
 
+// === Values as bytes =======================================================
+//
+// value_to_bytes and bytes_to_value. The format is described in
+// src/runtime/x64/builtins.omg; it is the same on every back end.
+
+const _OMG_PK_DEPTH = 1000;
+
+function _omg_pk_known(v) {
+    if (v === undefined) return [];
+    if (!Array.isArray(v) || !v.every(omg_is_dict)) {
+        omg_panic('TypeError', 'the second argument is a list of classes');
+    }
+    return v;
+}
+
+function omg_value_to_bytes(value, classes) {
+    const known = _omg_pk_known(classes);
+    let a = new Uint8Array(64), n = 0;
+    const text = new TextEncoder();
+    function room(k) {
+        if (n + k <= a.length) return;
+        const na = new Uint8Array(Math.max(a.length * 2, n + k));
+        na.set(a);
+        a = na;
+    }
+    function byte(c) { room(1); a[n++] = c; }
+    function num(u) {                       // a Number, or a BigInt when it may be large
+        if (typeof u === 'bigint') {
+            for (; u > 0xffffffffn; u >>= 7n) byte(Number(u & 127n) | 128);
+            u = Number(u);
+        }
+        for (; u > 127; u = Math.floor(u / 128)) byte((u % 128) | 128);
+        byte(u);
+    }
+    function bytes(b, k) { num(k); room(k); a.set(b.subarray(0, k), n); n += k; }
+    function str(s) { const b = text.encode(s); bytes(b, b.length); }
+    function put(v, depth) {
+        if (v === null || v === undefined) return byte(0);
+        if (typeof v === 'boolean') return byte(v ? 2 : 1);
+        if (typeof v === 'bigint') { byte(3); return num(v < 0n ? (-1n - v) * 2n + 1n : v * 2n); }
+        if (typeof v === 'number') {
+            byte(4);
+            room(8);
+            new DataView(a.buffer).setFloat64(n, v, true);
+            n += 8;
+            return;
+        }
+        if (typeof v === 'string') { byte(5); return str(v); }
+        if (v instanceof OmgBytes) { byte(7); return bytes(v.a, v.n); }
+        const place = known.indexOf(v);
+        if (place >= 0) { byte(10); return num(place); }
+        if (!Array.isArray(v) && !omg_is_dict(v)) {
+            omg_panic('TypeError', 'value_to_bytes: a proc cannot be bytes, nor a class or an object of one that is not among the second argument');
+        }
+        if (depth === _OMG_PK_DEPTH) {
+            omg_panic('ValueError', 'value_to_bytes: more than 1000 lists and dicts in each other, or one that contains itself');
+        }
+        if (Array.isArray(v)) {
+            byte(6);
+            num(v.length);
+            for (const x of v) put(x, depth + 1);
+            return;
+        }
+        byte(v.__omg_frozen ? 9 : 8);
+        num(v.size);
+        for (const [k, x] of v) { str(k); put(x, depth + 1); }
+    }
+    put(value, 0);
+    return new OmgBytes(a, n);
+}
+
+function omg_bytes_to_value(v, classes) {
+    const known = _omg_pk_known(classes);
+    if (!Array.isArray(v) && !(v instanceof OmgBytes)) omg_panic('TypeError', 'bytes_to_value() expects a byte list');
+    const b = v instanceof OmgBytes ? v : omg_to_bytes(v);
+    const a = b.a, end = b.n, text = new TextDecoder('utf-8', { ignoreBOM: true });
+    let at = 0;
+    function broken() { omg_panic('ValueError', 'bytes_to_value: these are not the bytes of a value'); }
+    function num() {                        // a Number, or a BigInt when it is large
+        let u = 0;
+        for (let i = 0; i < 7 && at < end; i++) {
+            const c = a[at++];
+            u += (c & 127) * 2 ** (7 * i);
+            if (c < 128) return u;
+        }
+        u = BigInt(u);
+        for (let shift = 49n; shift < 64n && at < end; shift += 7n) {
+            const c = a[at++];
+            if (shift === 63n && c > 1) break;
+            u |= BigInt(c & 127) << shift;
+            if (c < 128) return u;
+        }
+        return broken();
+    }
+    function len() {
+        const n = num();
+        if (n > end - at) broken();
+        return Number(n);
+    }
+    function str() { const n = len(); at += n; return text.decode(a.subarray(at - n, at)); }
+    function get(depth) {
+        const what = at < end ? a[at++] : 255;
+        if (what === 3) {
+            const u = num();
+            if (typeof u === 'number') return BigInt(u % 2 ? -1 - (u - 1) / 2 : u / 2);
+            return u & 1n ? -1n - (u >> 1n) : u >> 1n;
+        }
+        if (what === 5) return str();
+        if (what === 0) return null;
+        if (what === 1 || what === 2) return what === 2;
+        if (what === 4 && end - at >= 8) {
+            at += 8;
+            return new DataView(a.buffer, a.byteOffset).getFloat64(at - 8, true);
+        }
+        if (what === 7) { const n = len(); at += n; return new OmgBytes(a.slice(at - n, at), n); }
+        if (what === 10) {
+            const i = Number(num());
+            if (i < known.length) return known[i];
+        }
+        if ((what !== 6 && what !== 8 && what !== 9) || depth === _OMG_PK_DEPTH) broken();
+        let n = len();
+        if (what === 6) {
+            const l = [];
+            while (n-- > 0) l.push(get(depth + 1));
+            return l;
+        }
+        const d = new Map();
+        while (n-- > 0) { const k = str(); d.set(k, get(depth + 1)); }
+        if (what === 9) d.__omg_frozen = true;
+        return d;
+    }
+    const out = get(0);
+    if (at !== end) broken();
+    return out;
+}
+
 // === Coercion (mirror of omg_as_int / omg_as_double in omg_rt.h) ==========
 
 const OMG_I64_MIN = -9223372036854775808n;
@@ -286,26 +422,27 @@ function omg_strip_mod_prefix(name) {
 // Python-style traceback. Matches the layout produced by the Rust
 // runtime / AOT path / OMG VM byte-for-byte — a uniform error UX
 // across every implementation.
+//
+// Line 0 is in a proc that the compiler wrote, as for `x is C`.
+function omg_trace_line(file, line, name) {
+    if (Number(line) === 0) return '';
+    return '  File "' + omg_lookup_file(file) + '", line ' + line + ', in ' + name + '\n';
+}
+
 function omg_format_traceback(fullmsg) {
     let out = 'Traceback (most recent call last):\n';
     if (omg_frame_stack.length > 0) {
         const first = omg_frame_stack[0];
-        out += '  File "' + omg_lookup_file(first.file_idx)
-            +  '", line ' + first.line
-            +  ', in <top-level>\n';
+        out += omg_trace_line(first.file_idx, first.line, '<top-level>');
     }
     for (let i = 1; i < omg_frame_stack.length; i++) {
         const f = omg_frame_stack[i];
-        out += '  File "' + omg_lookup_file(f.file_idx)
-            +  '", line ' + f.line
-            +  ', in ' + omg_frame_stack[i - 1].name + '\n';
+        out += omg_trace_line(f.file_idx, f.line, omg_frame_stack[i - 1].name);
     }
     const cur_fn = omg_frame_stack.length > 0
         ? omg_frame_stack[omg_frame_stack.length - 1].name
         : '<top-level>';
-    out += '  File "' + omg_lookup_file(omg_current_file_idx)
-        +  '", line ' + omg_current_line
-        +  ', in ' + cur_fn + '\n';
+    out += omg_trace_line(omg_current_file_idx, omg_current_line, cur_fn);
     out += fullmsg;
     return out;
 }
@@ -1203,10 +1340,73 @@ function _need_fs(name) {
     }
 }
 
+// (A page has no `process`.)
+const _omg_on_windows = typeof process !== 'undefined' && process.platform === 'win32';
+const _omg_separator = _omg_on_windows ? '\\' : '/';
+
+// What a program gives for a path: a text, or [folder, name] for a name in a
+// folder that is open. `at` is the path for the calls of the system, and
+// `held` whether it is such a name, of which a link is not followed.
+function _omg_path_arg(path, expects) {
+    if (typeof path === 'string') return { at: path, held: false };
+    if (!Array.isArray(path) || path.length !== 2 || typeof path[0] !== 'bigint' || typeof path[1] !== 'string') {
+        omg_panic('TypeError', expects);
+    }
+    const h = _omg_handles.get(Number(path[0])), name = path[1];
+    if (!h || h.folder === undefined) omg_panic('ValueError', '[folder, name]: the first is no open folder');
+    if (_omg_names_nothing(name) || name === '..' || name.includes('/') || name.includes(_omg_separator)) {
+        omg_panic('ValueError', '[folder, name]: the second is not the name of something in a folder');
+    }
+    return { at: h.folder + _omg_separator + name, held: true };
+}
+
+// What is at a path of that sort, by lstat or stat.
+function _omg_look(p, options) {
+    return p.held ? _omg_fs.lstatSync(p.at, options) : _omg_fs.statSync(p.at, options);
+}
+
+// For calls that would follow a link: an error if there is one.
+function _omg_no_link(p) {
+    if (p.held && _omg_fs.lstatSync(p.at).isSymbolicLink()) throw new Error('it is a link');
+    return p.at;
+}
+
+// open_dir(path): a handle for [folder, name], closed with file_close. Node
+// has no calls that start from an open folder. On Linux /proc has a name for
+// every open one, which leads to it wherever it is moved. Elsewhere this
+// keeps the path, and does not notice when the folder is moved.
+function omg_open_dir(path) {
+    _need_fs('open_dir');
+    const p = _omg_path_arg(path, 'open_dir() expects a path');
+    const h = { path: p.at, folder: '', made: undefined };
+    try {
+        if (!_omg_look(p).isDirectory()) throw new Error('not a directory');
+        const c = _omg_fs.constants;
+        if (process.platform === 'linux' && _omg_fs.existsSync('/proc/self/fd')) {
+            const O_PATH = 0o10000000;
+            h.made = _omg_fs.openSync(p.at, O_PATH | c.O_DIRECTORY | (p.held ? c.O_NOFOLLOW : 0));
+            h.folder = '/proc/self/fd/' + h.made;
+        } else {
+            h.folder = _omg_fs.realpathSync(p.at);
+        }
+    } catch (e) { omg_panic('ValueError', "cannot open the folder '" + p.at + "': " + ((e && e.message) || 'error')); }
+    const fd = _omg_next_fd++;
+    _omg_handles.set(fd, h);
+    return BigInt(fd);
+}
+
+// An empty path names nothing, and neither does one with a zero byte.
+function _omg_names_nothing(path) {
+    return path === '' || path.includes('\0');
+}
+
 function omg_read_file(path) {
     _need_fs('read_file');
+    const p = _omg_path_arg(path, 'read_file() expects a file path');
+    path = p.at;
     try {
-        return _omg_fs.readFileSync(path, 'utf8');
+        if (_omg_on_windows) _omg_no_link(p);       // it has no O_NOFOLLOW
+        return _omg_fs.readFileSync(path, { encoding: 'utf8', flag: p.held ? _omg_fs.constants.O_NOFOLLOW | 0 : 'r' });
     } catch (e) {
         // A missing or unreadable file raises, as it does on the Rust VM
         // and in the C runtime; this used to return `false`.
@@ -1217,65 +1417,78 @@ function omg_read_file(path) {
 
 function omg_file_exists(path) {
     _need_fs('file_exists');
-    return _omg_fs.existsSync(path);
+    const p = _omg_path_arg(path, 'file_exists() expects a path');
+    try { _omg_look(p); return true; } catch (_e) { return false; }
 }
 
 function omg_is_dir(path) {
     _need_fs('is_dir');
-    try { return _omg_fs.statSync(path).isDirectory(); } catch (_e) { return false; }
+    const p = _omg_path_arg(path, 'is_dir() expects a path');
+    try { return _omg_look(p).isDirectory(); } catch (_e) { return false; }
 }
 
 function omg_read_dir(path) {
     _need_fs('read_dir');
+    const p = _omg_path_arg(path, 'read_dir() expects a directory path');
     try {
-        return _omg_fs.readdirSync(path).sort().filter(n => n !== '.' && n !== '..');
-    } catch (_e) {
-        return [];
+        return _omg_fs.readdirSync(_omg_no_link(p)).sort().filter(n => n !== '.' && n !== '..');
+    } catch (e) {
+        omg_panic('ValueError', "cannot read the directory '" + p.at + "': " + ((e && e.message) || 'error'));
     }
 }
 
 function omg_make_dir(path) {
     _need_fs('make_dir');
-    try { _omg_fs.mkdirSync(path, { recursive: true }); return true; }
-    catch (_e) { return false; }
+    const p = _omg_path_arg(path, 'make_dir() expects a path');
+    if (p.held) {
+        try { _omg_fs.mkdirSync(p.at); }
+        catch (_e) { /* the same */ }
+        if (!omg_is_dir(path)) omg_panic('ValueError', "cannot make the directory '" + path[1] + "'");
+        return true;
+    }
+    if (_omg_names_nothing(path)) omg_panic('ValueError', 'make_dir(): invalid path');
+    // Not with { recursive: true }: that never ends where nothing can be
+    // made, such as in /proc.
+    for (let at = 1; at <= path.length; at++) {
+        if (at < path.length && path[at] !== '/' && path[at] !== _omg_separator) continue;
+        try { _omg_fs.mkdirSync(path.slice(0, at)); }
+        catch (_e) { /* it may be there already, which is seen at the end */ }
+    }
+    if (!omg_is_dir(path)) omg_panic('ValueError', "cannot make the directory '" + path + "'");
+    return true;
 }
 
 // chmod(path, mode): set a file's permission bits.
 function omg_chmod(path, mode) {
     _need_fs('chmod');
-    if (typeof path !== 'string' || typeof mode !== 'bigint') {
-        omg_panic('TypeError', 'chmod() expects (path, int)');
-    }
-    try { _omg_fs.chmodSync(path, Number(mode)); }
-    catch (e) { omg_panic('ValueError', "cannot chmod '" + path + "': " + e.message); }
+    if (typeof mode !== 'bigint') omg_panic('TypeError', 'chmod() expects (path, int)');
+    const p = _omg_path_arg(path, 'chmod() expects (path, int)');
+    try { _omg_fs.chmodSync(_omg_no_link(p), Number(mode)); }
+    catch (e) { omg_panic('ValueError', "cannot chmod '" + p.at + "': " + e.message); }
     return true;
 }
 
 // file_remove(path) takes away a file or a link, whatever that leads to,
 // and remove_dir(path) a directory with nothing in it.
 function omg_file_remove(path) {
-    return _omg_remove(path, 'file_remove', arguments.length, (fs) => fs.unlinkSync(path));
+    return _omg_remove(path, 'file_remove', arguments.length, (fs, p) => fs.unlinkSync(p.at));
 }
 
 function omg_remove_dir(path) {
-    return _omg_remove(path, 'remove_dir', arguments.length, (fs) => fs.rmdirSync(path));
+    return _omg_remove(path, 'remove_dir', arguments.length, (fs, p) => fs.rmdirSync(_omg_no_link(p)));
 }
 
 function _omg_remove(path, what, argc, remove) {
     if (argc !== 1) {
         omg_panic('TypeError', what + '() expects 1 argument');
     }
-    if (typeof path !== 'string') {
-        omg_panic('TypeError', what + '() expects a path');
-    }
-    if (path.length === 0 || path.includes('\0')) {
-        omg_panic('ValueError', what + '(): invalid path');
-    }
+    const p = _omg_path_arg(path, what + '() expects a path'), at = p.at;
+    if (_omg_names_nothing(at)) omg_panic('ValueError', what + '(): invalid path');
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.unlinkSync !== 'function') {
         omg_panic('ValueError', what + '() requires file I/O (node-only)');
     }
-    try { remove(_omg_fs); }
-    catch (e) { omg_panic('ValueError', "cannot remove '" + path + "': " + ((e && e.message) || 'error')); }
+    try { remove(_omg_fs, p); }
+    catch (e) { omg_panic('ValueError', "cannot remove '" + at + "': " + ((e && e.message) || 'error')); }
     return null;
 }
 
@@ -1283,11 +1496,9 @@ function omg_file_rename(old_path, new_path) {
     if (arguments.length !== 2) {
         omg_panic('TypeError', 'file_rename() expects 2 arguments');
     }
-    if (typeof old_path !== 'string' || typeof new_path !== 'string') {
-        omg_panic('TypeError', 'file_rename() expects (old_path, new_path)');
-    }
-    if (old_path.length === 0 || new_path.length === 0 ||
-        old_path.includes('\0') || new_path.includes('\0')) {
+    old_path = _omg_path_arg(old_path, 'file_rename() expects (old_path, new_path)').at;
+    new_path = _omg_path_arg(new_path, 'file_rename() expects (old_path, new_path)').at;
+    if (_omg_names_nothing(old_path) || _omg_names_nothing(new_path)) {
         omg_panic('ValueError', 'file_rename(): invalid path');
     }
     if (typeof _omg_fs === 'undefined' || !_omg_fs || typeof _omg_fs.renameSync !== 'function') {
@@ -1304,25 +1515,60 @@ function omg_file_rename(old_path, new_path) {
 const _omg_handles = new Map();
 let _omg_next_fd = 1;
 
-function omg_file_open(path, mode) {
+// file_open(path, mode, permissions): the third says who may do what with
+// the file if this makes one, less what umask holds back.
+function omg_file_open(path, mode, allowed) {
     _need_fs('file_open');
-    if (typeof path !== 'string' || typeof mode !== 'string') {
-        omg_panic('TypeError', 'file_open() expects path and mode');
+    if (allowed === undefined) allowed = 0o666n;
+    if (typeof mode !== 'string' || typeof allowed !== 'bigint') {
+        omg_panic('TypeError', 'file_open() expects (path: str, mode: str, permissions: int)');
     }
+    const p = _omg_path_arg(path, 'file_open() expects (path: str, mode: str, permissions: int)');
+    path = p.at;
+    if (allowed < 0n || allowed > 0o7777n) omg_panic('ValueError', 'file_open: permissions are 0 to 0o7777');
+    const perms = Number(allowed);
     const binary = mode.includes('b');
     const given = /^\/dev\/fd\/([0-9]{1,6})$/.exec(path);
     const own = given ? Number(given[1]) : ['/dev/stdin', '/dev/stdout', '/dev/stderr'].indexOf(path);
+    if (own >= 0 && mode.startsWith('x')) omg_panic('ValueError', "cannot open '" + path + "': it is there");
     if (own >= 0 && ['r', 'rb', 'w', 'wb', 'a', 'ab', 'rb+', 'wb+'].includes(mode)) {
         return _omg_own_stream(own, path, mode, binary);
     }
     const fd = _omg_next_fd++;
-    let buf;
-    if (mode === 'r' || mode === 'rb' || mode === 'rb+') {
+    let buf, made;
+    if (p.held && ['r', 'rb', 'w', 'wb', 'a', 'ab', 'rb+', 'wb+'].includes(mode)) {
+        // It stays open, because the folder can be closed before the file.
+        const c = _omg_fs.constants;
+        const how = mode === 'r' || mode === 'rb' ? c.O_RDONLY : mode === 'rb+' ? c.O_RDWR
+            : c.O_RDWR | c.O_CREAT | (mode.startsWith('w') ? c.O_TRUNC : 0);
+        try {
+            if (_omg_on_windows) {
+                try { _omg_no_link(p); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+            }
+            made = _omg_fs.openSync(path, how | (c.O_NOFOLLOW | 0), perms);
+            buf = _omg_fs.readFileSync(made);
+        } catch (_e) {
+            omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
+        }
+    } else if (mode === 'r' || mode === 'rb' || mode === 'rb+') {
         try {
             buf = _omg_fs.readFileSync(path);
         } catch (_e) {
             omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
         }
+    } else if (mode === 'x' || mode === 'xb' || mode === 'xb+') {
+        // A file that must not be there yet. It stays open, because its
+        // permissions may not let this program open it again. From here
+        // on it is one that is written.
+        try {
+            // Windows would make the file that a link leads to.
+            if (_omg_on_windows && _omg_fs.lstatSync(path, { throwIfNoEntry: false })) throw new Error('it is there');
+            made = _omg_fs.openSync(path, 'wx', perms);
+        } catch (_e) {
+            omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
+        }
+        mode = 'w' + mode.slice(1);
+        buf = Buffer.alloc(0);
     } else if (mode === 'w' || mode === 'wb' || mode === 'wb+') {
         // Eagerly create (and truncate) the file so a bad path fails
         // at file_open time, matching Rust's fopen(path, "w") which
@@ -1330,7 +1576,7 @@ function omg_file_open(path, mode) {
         // exist. Subsequent file_close will overwrite this empty
         // initial content with whatever was actually written.
         try {
-            _omg_fs.writeFileSync(path, '');
+            _omg_fs.writeFileSync(path, '', { mode: perms });
         } catch (_e) {
             omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
         }
@@ -1340,7 +1586,7 @@ function omg_file_open(path, mode) {
         // file_open time, matching Rust's fopen(path, "a"). If the
         // file already exists, this is a no-op append of zero bytes.
         try {
-            _omg_fs.writeFileSync(path, '', { flag: 'a' });
+            _omg_fs.writeFileSync(path, '', { flag: 'a', mode: perms });
         } catch (_e) {
             omg_panic('ValueError', "cannot open '" + path + "': " + _e.message);
         }
@@ -1348,7 +1594,7 @@ function omg_file_open(path, mode) {
     } else {
         omg_panic('ValueError', 'invalid file mode');
     }
-    _omg_handles.set(fd, { path, mode, binary, buf, pos: (mode === 'a' || mode === 'ab') ? buf.length : 0 });
+    _omg_handles.set(fd, { path, mode, binary, buf, made, pos: (mode === 'a' || mode === 'ab') ? buf.length : 0 });
     return BigInt(fd);
 }
 
@@ -1374,11 +1620,18 @@ function _omg_own_stream(own, path, mode, binary) {
     return BigInt(fd);
 }
 
+// The open file of a handle.
+function _omg_file_of(handle, name) {
+    if (typeof handle !== 'bigint') omg_panic('TypeError', name + '() expects a file handle');
+    const h = _omg_handles.get(Number(handle));
+    if (!h || (h.folder !== undefined && name !== 'file_close')) omg_panic('ValueError', 'invalid file handle');
+    return h;
+}
+
 // file_read(handle) reads everything that remains; file_read(handle,
 // max) at most max bytes, fewer only when the file ends first.
 function omg_file_read(handle, max) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
+    const h = _omg_file_of(handle, 'file_read');
     if (!h.mode.startsWith('r') && !h.mode.endsWith('+')) omg_panic('ValueError', 'file_read: the file was not opened to read');
     let end = h.buf.length;
     if (max !== undefined) {
@@ -1396,9 +1649,9 @@ function omg_file_read(handle, max) {
 // write in milliseconds since 1970.
 function _omg_stat(path, what) {
     _need_fs(what);
-    if (typeof path !== 'string') omg_panic('TypeError', what + '() expects a path');
-    try { return _omg_fs.statSync(path); }
-    catch (e) { omg_panic('ValueError', "cannot stat '" + path + "': " + ((e && e.code) || 'error')); }
+    const p = _omg_path_arg(path, what + '() expects a path');
+    try { return _omg_look(p); }
+    catch (e) { omg_panic('ValueError', "cannot stat '" + p.at + "': " + ((e && e.code) || 'error')); }
 }
 
 function omg_file_size(path) {
@@ -1414,9 +1667,9 @@ function omg_file_mtime(path) {
 function omg_file_info(path, follow) {
     _need_fs('file_info');
     if (follow === undefined) follow = false;
-    if (typeof path !== 'string' || typeof follow !== 'boolean') {
-        omg_panic('TypeError', 'file_info() expects (path: str, follow: bool)');
-    }
+    if (typeof follow !== 'boolean') omg_panic('TypeError', 'file_info() expects (path: str, follow: bool)');
+    path = _omg_path_arg(path, 'file_info() expects (path: str, follow: bool)').at;
+    if (_omg_names_nothing(path)) return null;
     let st;
     const exact = { bigint: true };
     try { st = follow ? _omg_fs.statSync(path, exact) : _omg_fs.lstatSync(path, exact); }
@@ -1447,7 +1700,7 @@ function omg_file_info(path, follow) {
 // link_target(path): where a symbolic link leads, as it is written there.
 function omg_link_target(path) {
     _need_fs('link_target');
-    if (typeof path !== 'string') omg_panic('TypeError', 'link_target() expects a path string');
+    path = _omg_path_arg(path, 'link_target() expects a path string').at;
     try { return _omg_fs.readlinkSync(path); }
     catch (e) { omg_panic('ValueError', "cannot read the link '" + path + "': " + ((e && e.code) || 'error')); }
 }
@@ -1456,9 +1709,9 @@ function omg_link_target(path) {
 // `target`, which need not exist and is taken from the link's place.
 function omg_make_link(target, path) {
     _need_fs('make_link');
-    if (typeof target !== 'string' || typeof path !== 'string') {
-        omg_panic('TypeError', 'make_link() expects (target: str, path: str)');
-    }
+    if (typeof target !== 'string') omg_panic('TypeError', 'make_link() expects (target: str, path: str)');
+    path = _omg_path_arg(path, 'make_link() expects (target: str, path: str)').at;
+    if (_omg_names_nothing(target)) omg_panic('ValueError', 'make_link: a link has to lead somewhere');
     try { _omg_fs.symlinkSync(target, path); }
     catch (e) { omg_panic('ValueError', "cannot make the link '" + path + "': " + ((e && e.code) || 'error')); }
     return null;
@@ -1468,15 +1721,14 @@ function omg_make_link(target, path) {
 // 1970, as file_mtime gives it.
 function omg_file_set_mtime(path, ms) {
     _need_fs('file_set_mtime');
-    if (typeof path !== 'string' || typeof ms !== 'bigint') {
-        omg_panic('TypeError', 'file_set_mtime() expects (path: str, ms: int)');
-    }
+    if (typeof ms !== 'bigint') omg_panic('TypeError', 'file_set_mtime() expects (path: str, ms: int)');
+    const p = _omg_path_arg(path, 'file_set_mtime() expects (path: str, ms: int)');
     // From 1601, where Windows begins to count, to the end of 9999.
     if (ms < -11644473600000n || ms > 253402300799999n) {
         omg_panic('ValueError', 'file_set_mtime: that is no time for a file');
     }
-    try { _omg_fs.utimesSync(path, _omg_fs.statSync(path).atime, new Date(Number(ms))); }
-    catch (e) { omg_panic('ValueError', "cannot set the time of '" + path + "': " + ((e && e.code) || 'error')); }
+    try { (p.held ? _omg_fs.lutimesSync : _omg_fs.utimesSync)(p.at, _omg_look(p).atime, new Date(Number(ms))); }
+    catch (e) { omg_panic('ValueError', "cannot set the time of '" + p.at + "': " + ((e && e.code) || 'error')); }
     return null;
 }
 
@@ -1501,11 +1753,11 @@ function omg_terminal_size(n) {
 // many files it can hold and can still take, and the size of its blocks.
 function omg_disk_space(path) {
     _need_fs('disk_space');
-    if (typeof path !== 'string') omg_panic('TypeError', 'disk_space() expects a path string');
+    const p = _omg_path_arg(path, 'disk_space() expects a path string');
     if (!_omg_fs.statfsSync) omg_panic('RuntimeError', 'disk_space needs Node 18.15 or later');
     let at;
-    try { at = _omg_fs.statfsSync(path, { bigint: true }); }
-    catch (e) { omg_panic('ValueError', "cannot tell the space at '" + path + "': " + ((e && e.code) || 'error')); }
+    try { at = _omg_fs.statfsSync(_omg_no_link(p), { bigint: true }); }
+    catch (e) { omg_panic('ValueError', "cannot tell the space at '" + p.at + "': " + ((e && e.message) || 'error')); }
     const unit = at.frsize || at.bsize;
     const out = new Map();
     out.set('total', at.blocks * unit);
@@ -1535,13 +1787,14 @@ function omg_user_ids() {
 // points to.
 function omg_file_set_owner(path, uid, gid) {
     _need_fs('file_set_owner');
-    if (typeof path !== 'string' || typeof uid !== 'bigint' || typeof gid !== 'bigint') {
+    if (typeof uid !== 'bigint' || typeof gid !== 'bigint') {
         omg_panic('TypeError', 'file_set_owner() expects (path: str, uid: int, gid: int)');
     }
+    path = _omg_path_arg(path, 'file_set_owner() expects (path: str, uid: int, gid: int)').at;
     if (uid < -1n || gid < -1n || uid >= 0xFFFFFFFFn || gid >= 0xFFFFFFFFn) {
         omg_panic('ValueError', 'file_set_owner: there is no such user or group');
     }
-    if (process.platform === 'win32') omg_panic('ValueError', 'file_set_owner: not on Windows');
+    if (_omg_on_windows) omg_panic('ValueError', 'file_set_owner: not on Windows');
     try { _omg_fs.lchownSync(path, Number(uid), Number(gid)); }
     catch (e) { omg_panic('ValueError', "cannot set the owner of '" + path + "': " + ((e && e.code) || 'error')); }
     return null;
@@ -1562,8 +1815,7 @@ function omg_umask(mask) {
 }
 
 function omg_file_write(handle, data) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
+    const h = _omg_file_of(handle, 'file_write');
     if (h.mode === 'r' || h.mode === 'rb') omg_panic('ValueError', 'file_write: the file was not opened to write');
     let chunk;
     if (h.binary) {
@@ -1601,30 +1853,37 @@ function omg_file_write(handle, data) {
     return BigInt(chunk.length);
 }
 
+// Put `buf` into an open file, in place of what is there.
+function _omg_rewrite(fd, buf) {
+    if (_omg_fs.fstatSync(fd).isFile()) _omg_fs.ftruncateSync(fd, 0);
+    let at = 0;
+    while (at < buf.length) at += _omg_fs.writeSync(fd, buf, at, buf.length - at, at);
+}
+
 function omg_file_close(handle) {
-    const fd = Number(omg_as_int(handle));
-    const h = _omg_handles.get(fd);
-    if (!h) omg_panic('ValueError', 'invalid file handle');
-    if (h.mode !== 'r' && h.mode !== 'rb' && h.own === undefined) {
-        try { _omg_fs.writeFileSync(h.path, h.buf); }
-        catch (_e) { omg_panic('ValueError', 'cannot write ' + h.path + ': ' + _e.message); }
+    const h = _omg_file_of(handle, 'file_close');
+    if (h.folder === undefined && h.mode !== 'r' && h.mode !== 'rb' && h.own === undefined) {
+        try {
+            if (h.made === undefined) _omg_fs.writeFileSync(h.path, h.buf);
+            else _omg_rewrite(h.made, h.buf);
+        } catch (_e) { omg_panic('ValueError', 'cannot write ' + h.path + ': ' + _e.message); }
     }
-    _omg_handles.delete(fd);
+    if (h.made !== undefined) _omg_fs.closeSync(h.made);
+    _omg_handles.delete(Number(handle));
     return null;
 }
 
 function omg_file_seek(handle, offset) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
-    const off = Number(omg_as_int(offset));
+    const h = _omg_file_of(handle, 'file_seek');
+    if (typeof offset !== 'bigint') omg_panic('TypeError', 'file_seek() expects (handle: int, offset: int)');
+    const off = Number(offset);
     if (off < 0) omg_panic('ValueError', 'file_seek() expects a non-negative offset');
     h.pos = off;
     return BigInt(off);
 }
 
 function omg_file_tell(handle) {
-    const h = _omg_handles.get(Number(omg_as_int(handle)));
-    if (!h) omg_panic('ValueError', 'invalid file handle');
+    const h = _omg_file_of(handle, 'file_tell');
     return BigInt(h.pos);
 }
 
@@ -1671,7 +1930,13 @@ function omg_subprocess(argv) {
         omg_panic('TypeError', 'subprocess() requires node');
     }
     const { spawnSync } = require('child_process');
-    if (!Array.isArray(argv)) omg_panic('TypeError', 'subprocess() expects a list');
+    if (!Array.isArray(argv) || argv.some(a => typeof a !== 'string')) {
+        omg_panic('TypeError', 'subprocess() expects a list of strings');
+    }
+    if (argv.length === 0) omg_panic('ValueError', 'subprocess() needs at least the command');
+    if (argv.some(a => a.includes('\0'))) {
+        omg_panic('ValueError', 'subprocess(): a zero byte cannot be passed on');
+    }
     const cmd = argv[0];
     const args = argv.slice(1);
     const r = spawnSync(cmd, args, { stdio: 'inherit' });
@@ -1773,6 +2038,7 @@ const _omg_builtins = {
     read_dir: omg_read_dir,
     make_dir: omg_make_dir,
     remove_dir: omg_remove_dir,
+    open_dir: omg_open_dir,
     file_remove: omg_file_remove,
     file_rename: omg_file_rename,
     stdin_readline: omg_stdin_readline,
@@ -1781,28 +2047,39 @@ const _omg_builtins = {
     stdin_read_key: omg_stdin_read_key,
     stdin_set_raw: omg_stdin_set_raw,
     time_ms: omg_time_ms,
+    clock_ms: omg_clock_ms,
+    time_set: omg_time_set,
     sleep_ms: omg_sleep_ms,
     pty_spawn: omg_pty_spawn,
     pty_read: omg_pty_read,
     pty_write: omg_pty_write,
     pty_close: omg_pty_close,
     pty_resize: omg_pty_resize,
+    value_to_bytes: omg_value_to_bytes,
+    bytes_to_value: omg_bytes_to_value,
     subprocess: omg_subprocess,
     process_start: omg_process_start,
     process_wait: omg_process_wait,
     process_stop: omg_process_stop,
     process_kill: omg_process_kill,
+    process_event: omg_process_event,
+    process_signal: omg_process_signal,
+    signal_action: omg_signal_action,
+    signals_seen: omg_signals_seen,
+    terminal_group: omg_terminal_group,
     getpid: omg_getpid,
     executable_path: omg_executable_path,
     env_get: omg_env_get,
     tcp_listen: omg_tcp_listen,
     tcp_accept: omg_tcp_accept,
     tcp_connect: omg_tcp_connect,
+    tcp_pair: omg_tcp_pair,
     tcp_read: omg_tcp_read,
     tcp_write: omg_tcp_write,
     tcp_close: omg_tcp_close,
     tcp_nonblocking: omg_tcp_nonblocking,
     tcp_peer: omg_tcp_peer,
+    tcp_local: omg_tcp_local,
     tcp_peer_user: omg_tcp_peer_user,
     tcp_poll: omg_tcp_poll,
     interrupted: omg_interrupted,
@@ -1844,6 +2121,19 @@ const _omg_builtins = {
 
 function omg_time_ms() {
     return BigInt(Date.now());
+}
+
+// time_set(ms): JavaScript has no way to set the clock.
+function omg_time_set(ms) {
+    if (typeof ms !== 'bigint') omg_panic('TypeError', 'time_set() expects milliseconds since 1970');
+    if (ms < 0n || ms > 253402300799999n) omg_panic('ValueError', 'time_set: the time is from 1970 to the end of 9999');
+    omg_panic('RuntimeError', 'time_set is not supported in the JS runtime');
+}
+
+// clock_ms(): milliseconds on a clock that nobody sets, from a moment that
+// means nothing.
+function omg_clock_ms() {
+    return BigInt(Math.floor(performance.now()));
 }
 
 function omg_sleep_ms(n) {
@@ -1898,25 +2188,88 @@ function omg_process_wait(_p, _timeout) {
 function omg_process_stop(_p, _force) {
     omg_panic('RuntimeError', 'process_stop is not supported in the JS runtime');
 }
+function omg_process_event(p, timeout) {
+    if (typeof p !== 'bigint' || typeof timeout !== 'bigint') {
+        omg_panic('TypeError', 'process_event() expects (process: int, timeout_ms: int)');
+    }
+    omg_panic('RuntimeError', 'process_event is not supported in the JS runtime');
+}
+
+// The signal of that name, without SIG in front, or of that number as a
+// text; the number 0 is none.
+function _omg_signal_number(name, what) {
+    const known = require('os').constants.signals;
+    if (Object.prototype.hasOwnProperty.call(known, 'SIG' + name)) return known['SIG' + name];
+    if (/^([0-9]|[1-5][0-9]|6[0-4])$/.test(name)) return Number(name);
+    omg_panic('ValueError', what + ': there is no signal ' + name);
+}
+
+function _omg_send_signal(pid, sig, what) {
+    if (pid === 0n || pid === -1n) omg_panic('ValueError', what + ': 0 and -1 are no processes');
+    if (pid > 0x7fffffffn || pid < -0x7fffffffn) return false;
+    try { process.kill(Number(pid), sig); }
+    catch (e) {
+        if (e && e.code === 'ESRCH') return false;
+        omg_panic('ValueError', what + ': ' + ((e && e.code) || 'error'));
+    }
+    return true;
+}
+
 // process_kill(pid, force): ask any process to end, or with a true
 // `force` end it. Returns whether there was one.
 function omg_process_kill(pid, force) {
     if (typeof pid !== 'bigint') omg_panic('TypeError', 'process_kill() expects (pid: int, force: bool)');
-    if (pid === 0n || pid === -1n) omg_panic('ValueError', 'process_kill: 0 and -1 are no processes');
     if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_kill is not supported here');
-    if (pid > 0x7fffffffn || pid < -0x7fffffffn) return false;
-    try { process.kill(Number(pid), omg_truthy(force) ? 'SIGKILL' : 'SIGTERM'); }
-    catch (e) {
-        if (e && e.code === 'ESRCH') return false;
-        omg_panic('ValueError', 'process_kill: ' + ((e && e.code) || 'error'));
+    return _omg_send_signal(pid, omg_truthy(force) ? 9 : 15, 'process_kill');
+}
+
+// process_signal(pid, name): send any signal to any process.
+function omg_process_signal(pid, name) {
+    if (typeof pid !== 'bigint' || typeof name !== 'string') {
+        omg_panic('TypeError', 'process_signal() expects (pid: int, signal: str)');
     }
-    return true;
+    if (typeof process === 'undefined' || !process.kill) omg_panic('RuntimeError', 'process_signal is not supported here');
+    return _omg_send_signal(pid, _omg_signal_number(name, 'process_signal'), 'process_signal');
+}
+
+// Node hands signals to a program between its turns, and an OMG program is
+// one straight run: nothing here can have one ignored or counted.
+function omg_signal_action(name, how) {
+    if (typeof name !== 'string' || (how !== undefined && typeof how !== 'string')) {
+        omg_panic('TypeError', 'signal_action() expects (signal: str, how: str)');
+    }
+    if (typeof process !== 'undefined' && process.kill) {
+        const sig = _omg_signal_number(name, 'signal_action');
+        if (sig === 0 || sig > 31) omg_panic('ValueError', 'signal_action: only signals with a name can be treated');
+    }
+    if (how !== undefined && !['default', 'ignore', 'count'].includes(how)) {
+        omg_panic('ValueError', 'signal_action: how is "default", "ignore" or "count"');
+    }
+    if (how !== undefined && how !== 'default') {
+        omg_panic('RuntimeError', 'signal_action can change nothing in the JS runtime');
+    }
+    return 'default';
+}
+
+function omg_signals_seen() {
+    return [];
+}
+
+// terminal_group(): none, as for a program without a terminal.
+function omg_terminal_group(group) {
+    if (group === undefined) return null;
+    if (typeof group !== 'bigint') omg_panic('TypeError', 'terminal_group() expects a process group');
+    if (group < 0n || group > 0x7fffffffn) omg_panic('ValueError', 'terminal_group: there is no such process group');
+    return null;
 }
 function omg_tcp_listen(_host, _port) {
     omg_panic('RuntimeError', 'tcp_listen is not supported in the JS runtime');
 }
 function omg_tcp_accept(_h) {
     omg_panic('RuntimeError', 'tcp_accept is not supported in the JS runtime');
+}
+function omg_tcp_pair() {
+    omg_panic('RuntimeError', 'tcp_pair is not supported in the JS runtime');
 }
 function omg_tcp_connect(_host, _port, _ms) {
     omg_panic('RuntimeError', 'tcp_connect is not supported in the JS runtime');
@@ -1938,6 +2291,9 @@ function omg_tcp_peer_user(_h) {
 }
 function omg_tcp_peer(_h) {
     omg_panic('RuntimeError', 'tcp_peer is not supported in the JS runtime');
+}
+function omg_tcp_local(_h) {
+    omg_panic('RuntimeError', 'tcp_local is not supported in the JS runtime');
 }
 function omg_tcp_poll(_reads, _writes, _timeout) {
     omg_panic('RuntimeError', 'tcp_poll is not supported in the JS runtime');
@@ -1991,6 +2347,14 @@ function omg_type_of(v) {
     if (Array.isArray(v) || v instanceof OmgBytes) return 5n;
     if (v instanceof Map) return 6n;
     return 7n;
+}
+
+// A type that is written in the program: v has to be of one of the kinds,
+// which are bits with the numbers of type_of.
+const _omg_kinds = ['None', 'Bool', 'Int', 'Float', 'String', 'List', 'Dict', 'Proc'];
+function omg_expect(v, kinds, what) {
+    const kind = Number(omg_type_of(v));
+    if (((kinds >> kind) & 1) === 0) omg_panic('TypeError', what + ', not ' + _omg_kinds[kind]);
 }
 
 // random_bytes(n): n bytes nobody can guess, from the engine's own
@@ -2095,7 +2459,7 @@ function omg_call_builtin(name, args) {
     return fn(...args);
 }
 _omg_builtins.call_builtin = omg_call_builtin;
-const _omg_builtins_spare = new Set(['binary', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_connect', 'tcp_write', 'umask']);
+const _omg_builtins_spare = new Set(['binary', 'bytes_to_value', 'file_info', 'file_read', 'list_pop', 'str_find', 'tcp_connect', 'tcp_write', 'umask', 'value_to_bytes']);
 
 // === Closure helper =======================================================
 
