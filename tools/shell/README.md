@@ -124,7 +124,7 @@ owner can read; above 100,000 bytes in a file with a random name in
 ## How it is tested
 
 `tests/run.sh shell`. Every test script also runs in `dash`, and both
-must print the same and end with the same status: 295 scripts written by
+must print the same and end with the same status: 296 scripts written by
 hand, 25 pipelines of the programs in [`../unix/`](../unix/), and 500
 made up from a seed. Then a program types at it on a terminal and looks
 at the screen. See [`tests/shell/README.md`](../../tests/shell/README.md).
