@@ -561,7 +561,9 @@ proc arp_tick() {
                     ip_tx_unreachable += 1
                     alloc held := __peek64(e + ARP_HELD)
                     if held != 0 {
-                        ip4_failed(held + ETH_HDR, NET_EHOSTUNREACH)
+                        fail_4(ICMP_UNREACHABLE, 1, net_ip_addr, __peek64(e + ARP_HELD_LEN) - ETH_HDR - IP_HDR)
+                        net_in_hops := IP_HOPS
+                        ip4_failed(held + ETH_HDR)
                     }
                     net_event()
                 }
@@ -858,7 +860,7 @@ proc ip_input(h, len) {
         return 0                            # the rest is never for everybody
     }
     if proto == IP_ICMP {
-        return icmp_input(src, dst, p, plen)
+        return icmp_input(h, p, plen)
     }
     if proto == IP_TCP {
         return tcp_input(ip_src, ip_dst, p, plen)
@@ -886,81 +888,6 @@ proc eth_input(frame, len) {
     }
     if type == ETH_IP6 {
         return ip6_frame(frame + ETH_HDR, len - ETH_HDR)
-    }
-    return 0
-}
-
-# === ICMP ===================================================================
-
-alloc ICMP_ECHO_REPLY   := 0
-alloc ICMP_UNREACHABLE  := 3
-alloc ICMP_ECHO         := 8
-alloc ICMP_TIME         := 11
-
-# The ping that is under way. One at a time: ping_lock is the task's PID + 1.
-alloc ping_lock         := 0
-alloc ping_id           := 0
-alloc ping_seq          := 0
-alloc ping_result       := 0               # 0 waiting, 1 answered, else an error
-alloc icmp_budget       := 0
-alloc icmp_budget_tick  := 0
-alloc ping_when         := 0               # time stamp counter at the answer
-
-proc icmp_input(src, dst, p, len) {
-    if len < 8 or net_sum_end(net_sum(0, p, len)) != 0 {
-        ip_rx_bad += 1
-        return 0
-    }
-    alloc type := __peek8(p)
-    if type == ICMP_ECHO {
-        __memcpy(net_tx + IP_PAYLOAD, p, len)
-        alloc r := net_tx + IP_PAYLOAD
-        __poke8(r, ICMP_ECHO_REPLY)
-        __poke16(r + 2, 0)
-        __poke16(r + 2, net_sum_end(net_sum(0, r, len)))
-        return ip4_send(IP_ICMP, dst, src, len)
-    }
-    if type == ICMP_ECHO_REPLY {
-        return ping_answered(p, 1)
-    }
-    if type == ICMP_UNREACHABLE or type == ICMP_TIME {
-        # The packet it is about follows: its IP header and 8 bytes more.
-        alloc h := p + 8
-        if len < 8 + IP_HDR + 8 or __peek8(h) != 0x45 {
-            return 0
-        }
-        if type == ICMP_UNREACHABLE and __peek8(p + 1) == 3 {
-            return ip4_failed(h, NET_ECONNREFUSED)
-        }
-        if type == ICMP_UNREACHABLE and __peek8(p + 1) == 4 {
-            addr_set_v4(ip_src, get_be32(h + 12))
-            addr_set_v4(ip_dst, get_be32(h + 16))
-            return ip_too_big(__peek8(h + 9), ip_src, ip_dst, h + IP_HDR, max2(get_be16(p + 6), 576) - IP_HDR)
-        }
-        return ip4_failed(h, NET_EHOSTUNREACH)
-    }
-    return 0
-}
-
-# Our packet h, of which at least the header and 8 bytes more are there, did not
-# arrive.
-proc ip4_failed(h, err) {
-    addr_set_v4(ip_src, get_be32(h + 12))
-    addr_set_v4(ip_dst, get_be32(h + 16))
-    return ip_failed(__peek8(h + 9), ip_src, ip_dst, h + (__peek8(h) & 15) * 4, err)
-}
-
-# The same for both kinds of IP. The first 8 bytes of what was in it are at p. An
-# `err` of NET_ECONNREFUSED says that nobody is at that port.
-proc ip_failed(proto, src, dst, p, err) {
-    if proto == IP_TCP {
-        return tcp_unreachable(src, dst, p, NET_EHOSTUNREACH)
-    }
-    if proto == IP_UDP and err == NET_ECONNREFUSED {
-        return udp_refused(src, dst, p)
-    }
-    if (proto == IP_ICMP and __peek8(p) == ICMP_ECHO) or (proto == IP6_ICMP and __peek8(p) == ICMP6_ECHO) {
-        return ping_answered(p, NET_EHOSTUNREACH)
     }
     return 0
 }
@@ -1041,113 +968,6 @@ proc ip_too_big(proto, src, dst, p, room) {
     return 0
 }
 
-# What came back for the echo request, or an answer to it, at p.
-proc ping_answered(p, result) {
-    if ping_result == 0 and get_be16(p + 4) == ping_id and get_be16(p + 6) == ping_seq {
-        ping_when := __rdtsc()
-        ping_result := result
-        net_event()
-    }
-    return 0
-}
-
-# Whether another ICMP error may be sent: at most 10 in a tenth of a second, or a
-# stranger could make us talk.
-proc icmp_may_complain() {
-    if pit_ticks >= icmp_budget_tick {
-        icmp_budget := 10
-        icmp_budget_tick := pit_ticks + 10
-    }
-    if icmp_budget == 0 {
-        return 0
-    }
-    icmp_budget -= 1
-    return 1
-}
-
-# Tell the sender of packet `h` that nothing takes it: code 2 for the protocol,
-# 3 for the port. The packet's header and 8 bytes of its data go back with it.
-proc icmp_send_unreachable(h, dst, code) {
-    if icmp_may_complain() == 0 {
-        return 0
-    }
-    alloc hlen := (__peek8(h) & 15) * 4
-    alloc n := get_be16(h + 2)
-    if n > hlen + 8 {
-        n := hlen + 8
-    }
-    alloc r := net_tx + IP_PAYLOAD
-    __memset(r, 0, 8)
-    __poke8(r, ICMP_UNREACHABLE)
-    __poke8(r + 1, code)
-    __memcpy(r + 8, h, n)
-    __poke16(r + 2, net_sum_end(net_sum(0, r, 8 + n)))
-    return ip4_send(IP_ICMP, get_be32(h + 16), dst, 8 + n)
-}
-
-# Send one echo request with 56 bytes of data and wait for the answer, for at
-# most `ticks`. Returns the round trip in microseconds, or an error. Takes the
-# lock itself.
-proc ping(dst, seq, ticks) {
-    alloc flags := hal_irq_save()
-    if ping_lock != 0 {
-        hal_irq_restore(flags)
-        return NET_EAGAIN
-    }
-    ping_lock := net_my_pid() + 1
-    hal_irq_restore(flags)
-
-    net_acquire()
-    ping_id := rng_next() & 0xFFFF
-    ping_seq := seq & 0xFFFF
-    ping_result := 0
-    alloc r := net_tx + IP_PAYLOAD
-    alloc src := net_source_for(dst)
-    alloc proto := IP_ICMP
-    alloc sum := 0
-    __poke8(r, ICMP_ECHO)
-    if addr_is_v4(dst) == 0 {
-        proto := IP6_ICMP
-        sum := net_sum_pseudo(src, dst, proto, 64)
-        __poke8(r, ICMP6_ECHO)
-    }
-    __poke8(r + 1, 0)
-    __poke16(r + 2, 0)
-    put_be16(r + 4, ping_id)
-    put_be16(r + 6, ping_seq)
-    alloc i := 8
-    loop i < 64 {
-        __poke8(r + i, i)
-        i += 1
-    }
-    __poke16(r + 2, net_sum_end(net_sum(sum, r, 64)))
-    alloc t0 := __rdtsc()
-    alloc sent := ip_send(proto, src, dst, 64)
-    net_release()
-
-    alloc result := sent
-    if sent == 1 {
-        alloc until := pit_ticks + ticks
-        flags := hal_irq_save()
-        loop ping_result == 0 and pit_ticks < until {
-            sched_wait(CHAN_NET_EVENT, until - pit_ticks)
-        }
-        hal_irq_restore(flags)
-        result := ping_result
-        if result == 0 {
-            result := NET_ETIMEDOUT
-        }
-        if result == 1 {
-            result := 0
-            if cpu_mhz > 0 {
-                result := __udiv(ping_when - t0, cpu_mhz)
-            }
-        }
-    }
-    ping_lock := 0
-    return result
-}
-
 # === Sockets ================================================================
 
 alloc SK_MAX            := 128
@@ -1173,7 +993,14 @@ alloc SK_LINGER         := 992             # seconds that closing waits for the 
 alloc SK_HOPS           := 1000            # 1 more than how many routers a packet may pass, 0: the usual
 alloc SK_TOS            := 1008            # the byte in the IP header that says how urgent it is
 
-alloc SK_UDP            := 1
+alloc SK_PROTO          := 1056            # for SK_PING and SK_RAW: IP_ICMP or IP6_ICMP
+alloc SK_FILTER         := 1064            # 32 bytes: a bit for each type of ICMP message not to get
+alloc SK_WHY            := 1096            # why packets did not arrive: icmp.omg
+alloc SK_WHY_COUNT      := 1104
+
+alloc SK_UDP            := 1               # SK_TCP is in tcp.omg
+alloc SK_PING           := 3               # and these two in icmp.omg
+alloc SK_RAW            := 4
 
 alloc UK_ERROR          := 96              # its partner cannot be reached, told once
 
@@ -1193,6 +1020,10 @@ alloc SKO_SAY_TOS       := 64              # and SK_TOS
 alloc SKO_SAY_TO6       := 128             # the same for IPv6
 alloc SKO_SAY_HOPS6     := 256
 alloc SKO_SAY_TOS6      := 512
+alloc SKO_SAY_WHY       := 1024            # and why a packet did not arrive
+alloc SKO_SAY_WHY6      := 2048
+alloc SKO_SAY_TO6_OLD   := 4096            # two of them once had other numbers
+alloc SKO_SAY_HOPS6_OLD := 8192
 
 # What one datagram can be sent with, instead of what its socket has.
 alloc ONCE_FROM         := 0
@@ -1206,7 +1037,9 @@ alloc DG_TO             := 40              # to which of our addresses
 alloc DG_IFACE          := 56              # 1: from this machine itself, or NET_IFACE
 alloc DG_HOPS           := 64              # how many routers it could still have passed
 alloc DG_TOS            := 72
-alloc DG_HDR            := 80
+alloc DG_WHY            := 80              # only in SK_WHY: a struct sock_extended_err,
+alloc DG_BY             := 96              # and who said so
+alloc DG_HDR            := 112
 alloc UDP_QUEUE_MAX     := 65536           # bytes that may wait in one socket
 
 alloc sk_table          := 0               # SK_MAX pointers
@@ -1295,13 +1128,18 @@ proc sk_reap() {
 
 # Free a socket and everything that waits in it.
 proc sk_destroy(sk) {
-    alloc d := __peek64(sk + SK_RX_HEAD)
+    dg_free_all(__peek64(sk + SK_RX_HEAD))
+    dg_free_all(__peek64(sk + SK_WHY))
+    return sk_free(sk)
+}
+
+proc dg_free_all(d) {
     loop d != 0 {
         alloc next := __peek64(d)
         kfree(d)
         d := next
     }
-    return sk_free(sk)
+    return 0
 }
 
 proc sk_free(sk) {
@@ -1384,7 +1222,7 @@ proc udp_new(speaks) {
 # Under the lock: see that it has a port.
 proc udp_name(sk) {
     if __peek64(sk + SK_LPORT) == 0 {
-        __poke64(sk + SK_LPORT, sk_free_port(SK_UDP))
+        __poke64(sk + SK_LPORT, sk_free_port(__peek64(sk + SK_KIND)))
     }
     return 0
 }
@@ -1423,7 +1261,7 @@ proc udp_bind(sk, addr, port) {
     if __peek64(sk + SK_LPORT) != 0 {
         r := NET_EINVAL
     } elif port != 0 {
-        if sk_count(SK_UDP, port, sk_hears(__peek64(sk + SK_SPEAKS), addr)) != 0 {
+        if __peek64(sk + SK_KIND) == SK_UDP and sk_count(SK_UDP, port, sk_hears(__peek64(sk + SK_SPEAKS), addr)) != 0 {
             r := NET_EADDRINUSE
         } else {
             __poke64(sk + SK_LPORT, port)
@@ -1465,19 +1303,6 @@ proc udp_take_error(sk) {
     return err
 }
 
-# A packet of ours with the UDP header u found nobody at its port. A socket that is
-# tied to that partner is told.
-proc udp_refused(src, dst, u) {
-    alloc sk := udp_find(dst, get_be16(u + 2), src, get_be16(u))
-    if sk != 0 {
-        if addr_is_none(sk + SK_RADDR) == 0 {
-            __poke64(sk + UK_ERROR, NET_ECONNREFUSED)
-            net_event()
-        }
-    }
-    return 0
-}
-
 # The socket that wants a packet with these addresses, or 0.
 proc udp_find(src, sport, dst, dport) {
     alloc i := 0
@@ -1511,6 +1336,37 @@ proc udp_may(sk, addr) {
     return net_is_broadcast(addr_v4(addr)) == 0
 }
 
+# What a datagram is sent with: from which address, and two fields of its header.
+alloc dg_src            := 0
+alloc dg_hops           := 0
+alloc dg_tos            := 0
+
+# Under the lock: before a datagram of `size` bytes behind the IP header is put together.
+# Sets those three. Returns 0 or an error.
+proc dg_begin(sk, once, addr, size) {
+    if size > ip_room(addr) {
+        return NET_EMSGSIZE
+    }
+    if __peek64(sk + SK_KIND) != SK_RAW { udp_name(sk) }
+    alloc err := udp_take_error(sk)
+    if err != 0 {
+        return err
+    }
+    dg_src := sk + SK_LADDR
+    dg_hops := __peek64(sk + SK_HOPS)
+    dg_tos := __peek64(sk + SK_TOS)
+    if once != 0 {
+        dg_src := once + ONCE_FROM
+        dg_hops := __peek64(once + ONCE_HOPS)
+        dg_tos := __peek64(once + ONCE_TOS)
+    }
+    if addr_is_none(dg_src) {
+        dg_src := net_source_for(addr)
+        return 0
+    }
+    return ip_cannot(dg_src, addr)
+}
+
 # Send one datagram. Returns its length, or an error.
 proc udp_send(sk, addr, port, data, len) {
     return udp_send_with(sk, 0, addr, port, data, len)
@@ -1528,33 +1384,12 @@ proc udp_send_with(sk, once, addr, port, data, len) {
         return NET_EACCES
     }
     net_acquire()
-    if UDP_HDR + len > ip_room(addr) {
+    alloc r := dg_begin(sk, once, addr, UDP_HDR + len)
+    if r < 0 {
         net_release()
-        return NET_EMSGSIZE
+        return r
     }
-    udp_name(sk)
-    alloc err := udp_take_error(sk)
-    if err != 0 {
-        net_release()
-        return err
-    }
-    alloc src := sk + SK_LADDR
-    alloc hops := __peek64(sk + SK_HOPS)
-    alloc tos := __peek64(sk + SK_TOS)
-    if once != 0 {
-        src := once + ONCE_FROM
-        hops := __peek64(once + ONCE_HOPS)
-        tos := __peek64(once + ONCE_TOS)
-    }
-    if addr_is_none(src) {
-        src := net_source_for(addr)
-    } else {
-        err := ip_cannot(src, addr)
-        if err != 0 {
-            net_release()
-            return err
-        }
-    }
+    alloc src := dg_src
     alloc u := net_tx + IP_PAYLOAD
     put_be16(u, __peek64(sk + SK_LPORT))
     put_be16(u + 2, port)
@@ -1568,7 +1403,7 @@ proc udp_send_with(sk, once, addr, port, data, len) {
         }
         __poke16(u + 6, sum)
     }
-    alloc r := ip_send_with(hops, tos, IP_UDP, src, addr, UDP_HDR + len)
+    r := ip_send_with(dg_hops, dg_tos, IP_UDP, src, addr, UDP_HDR + len)
     net_release()
     if r == 1 {
         return len
@@ -1662,6 +1497,7 @@ proc dg_put(sk, src, port, dst, p, n) {
     if lo_now != 0 { __poke64(d + DG_IFACE, 1) }
     __poke64(d + DG_HOPS, net_in_hops)
     __poke64(d + DG_TOS, net_in_tos)
+    __poke64(d + DG_WHY, 0)
     mem_copy(d + DG_HDR, p, n)
     alloc tail := __peek64(sk + SK_RX_TAIL)
     if tail != 0 {
@@ -1706,7 +1542,7 @@ proc udp_input(src, dst, u, len) {
 
 proc ip_init() {
     net_tx := kcalloc(IP_PAYLOAD + LO_ROOM)
-    alloc addrs := kcalloc(16 * 5)
+    alloc addrs := kcalloc(16 * 6)
     arp_frame := kcalloc(64)
     arp_table := kcalloc(ARP_MAX * ARP_STRIDE)
     sk_table := kcalloc(SK_MAX * 8)
@@ -1719,6 +1555,7 @@ proc ip_init() {
     ip_src := addrs + 32
     ip_dst := addrs + 48
     net_ip_addr := addr_set_v4(addrs + 64, 0)
+    fail_by := addrs + 80
     way_table := kcalloc(WAY_MAX * WAY_SIZE)
     if way_table == 0 {
         return 0
