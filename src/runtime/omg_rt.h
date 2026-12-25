@@ -1864,6 +1864,7 @@ static int omg_list_eq(OmgList *a, OmgList *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
     if (a->len != b->len) return 0;
+    OMG_STACK_CHECK();  /* two lists that contain themselves */
     for (int i = 0; i < a->len; i++) {
         if (!omg_values_equal(a->items[i], b->items[i])) return 0;
     }
@@ -2116,45 +2117,65 @@ OMG_NOINLINE static void omg_inc_slow(Value v) {
 /* Decrement rc for refcounted heap values; on zero, recursively
  * release nested references and free the storage. No-op for
  * unrefcounted tags (float/unset). */
+/* Objects whose last reference went while others were being freed deep
+ * down. Freeing a list frees what it holds, and so on: a linked list of a
+ * million dicts would take a million calls inside each other. After a
+ * hundred the object waits here for the outermost call. */
+#define OMG_FREE_DEPTH 100
+static Value *omg_dying = NULL;
+static size_t omg_dying_len = 0, omg_dying_cap = 0;
+static int omg_free_depth = 0;
+
+static void omg_free_later(Value v) {
+    if (omg_dying_len == omg_dying_cap) {
+        omg_dying_cap = omg_dying_cap ? omg_dying_cap * 2 : 256;
+        omg_dying = (Value *)realloc(omg_dying, omg_dying_cap * sizeof(Value));
+        if (!omg_dying) { fprintf(stderr, "out of memory\n"); exit(1); }
+    }
+    omg_dying[omg_dying_len++] = v;
+}
+
+/* Free a list, dict or closure and drop what it holds. */
+static void omg_free_object(Value v) {
+    if (omg_free_depth >= OMG_FREE_DEPTH) { omg_free_later(v); return; }
+    omg_free_depth++;
+    if (v.tag == OMG_LIST) {
+        OmgList *l = v.v.l;
+        for (int i = 0; i < l->len; i++) omg_dec(l->items[i]);
+        free(l->items);
+        free(l);
+    } else if (v.tag == OMG_DICT) {
+        OmgDict *d = v.v.d;
+        for (int i = 0; i < d->used; i++) {
+            if (!d->entries[i].key) continue;
+            free(d->entries[i].key);
+            omg_dec(d->entries[i].val);
+        }
+        free(d->entries);
+        free(d->index);
+        free(d);
+    } else {
+        OmgClosure *c = v.v.c;
+        for (int i = 0; i < c->cap_count; i++) omg_dec(c->captured[i]);
+        free(c->captured);
+        free(c);
+    }
+    /* The outermost call takes the ones that wait, still counting as
+     * one level, so that what they free does not come here too. */
+    while (omg_free_depth == 1 && omg_dying_len > 0) omg_free_object(omg_dying[--omg_dying_len]);
+    omg_free_depth--;
+}
+
 OMG_NOINLINE static void omg_dec_slow(Value v) {
     switch (v.tag) {
-        case OMG_LIST: {
-            OmgList *l = v.v.l;
-            if (--l->rc == 0) {
-                for (int i = 0; i < l->len; i++) omg_dec(l->items[i]);
-                free(l->items);
-                free(l);
-            }
-            break;
-        }
-        case OMG_DICT: {
-            OmgDict *d = v.v.d;
-            if (--d->rc == 0) {
-                for (int i = 0; i < d->used; i++) {
-                    if (!d->entries[i].key) continue;
-                    free(d->entries[i].key);
-                    omg_dec(d->entries[i].val);
-                }
-                free(d->entries);
-                free(d->index);
-                free(d);
-            }
-            break;
-        }
+        case OMG_LIST:    if (--v.v.l->rc == 0) omg_free_object(v); break;
+        case OMG_DICT:    if (--v.v.d->rc == 0) omg_free_object(v); break;
+        case OMG_CLOSURE: if (--v.v.c->rc == 0) omg_free_object(v); break;
         case OMG_BYTES: {
             OmgBytes *b = v.v.y;
             if (--b->rc == 0) {
                 free(b->data);
                 free(b);
-            }
-            break;
-        }
-        case OMG_CLOSURE: {
-            OmgClosure *c = v.v.c;
-            if (--c->rc == 0) {
-                for (int i = 0; i < c->cap_count; i++) omg_dec(c->captured[i]);
-                free(c->captured);
-                free(c);
             }
             break;
         }
@@ -2405,6 +2426,7 @@ static int omg_dict_eq(OmgDict *a, OmgDict *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
     if (a->len != b->len) return 0;
+    OMG_STACK_CHECK();
     for (int i = 0; i < a->used; i++) {
         OmgDictEntry *e = &a->entries[i];
         if (!e->key) continue;

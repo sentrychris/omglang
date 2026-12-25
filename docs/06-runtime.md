@@ -147,8 +147,9 @@ more is mapped and unmapped on its own.
 Memory is reclaimed by reference counting, strings included. A value
 in a variable or on the operand stack owns one count; moving a value
 moves the count, copying takes a new one, and the count reaching zero
-frees the object and releases what it holds (`rt_destroy`). Literals
-are static and marked immortal. As in any reference-counted system, a
+frees the object and releases what it holds (`rt_destroy`), one object
+after another and not inside each other, so that how deeply a value is
+nested does not matter. Literals are static and marked immortal. As in any reference-counted system, a
 cycle (a list that contains itself) is never freed.
 
 ## Errors and tracebacks

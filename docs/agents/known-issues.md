@@ -11,14 +11,15 @@ add a conformance case.
 | Behaviour | VM | x86-64 | C | JavaScript |
 | --------- | -- | ------ | - | ---------- |
 | `module_file` | path | path | path | `""` (use `args[0]`) |
-| Recursion depth | memory only | about a million small frames | about 15,000 (under 2,000 on macOS) | engine's limit |
+| Recursion depth | 1,048,576 calls | one to two million small frames | about 800,000 small frames on Linux (fewer on macOS, whose stack is 8 MB) | engine's limit (about 4,000) |
 | Last digits of a Float `%`, as in `1.1 % 0.1` | 0.0; as C where `omg` is built through C (macOS) | 0.0 | 0.0, but 2.7755575615628914e-17 where the C compiler makes one instruction of `a - q * b`: on ARM, and with clang on x86-64 too when it knows both numbers | 0.0 |
 | Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | no |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
 | Native C FFI (`ffi_*`) | matches host `omg` build (full on Windows & C builds; memory ops & callbacks on static Linux ELF) | Windows: full (all 10 builtins incl. callbacks); static Linux ELF: `ffi_alloc`/`ffi_free`/`ffi_read`/`ffi_write`/`ffi_callback`/`ffi_callback_free` work natively (`ffi_open`/`ffi_sym` raise ValueError → use `--target c`) | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX) | no (ValueError) |
 
-Deep recursion fails cleanly everywhere with a catchable RuntimeError.
+Deep recursion fails cleanly everywhere with a catchable RuntimeError,
+and so does comparing two values that contain themselves.
 The text after the error kind differs between back ends; tests compare
 kinds only. 64-bit Int overflow, strict arithmetic and ordering,
 embedded NUL bytes in strings, and full Unicode `chr`/`ascii` now
