@@ -23,6 +23,7 @@ VM, the back ends and the runtimes are put together.
 | ...read music files: MP3, FLAC, Ogg, Opus, M4A     | [tools/audio](../tools/audio/README.md) |
 | ...browse the web, or see how a browser works      | [11-browser.md](11-browser.md) |
 | ...write code with nothing under it, or a kernel   | [12-raw-mode.md](12-raw-mode.md) |
+| ...use other people's modules, or install programs | [13-packages.md](13-packages.md) |
 | ...work here as a coding agent                     | [../AGENTS.md](../AGENTS.md) and [agents/](agents/) |
 
 ## TL;DR

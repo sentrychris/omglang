@@ -81,6 +81,7 @@ BESIDE=(
     gb
     gba
     process
+    pkg
     raw
     macos
     handheld-saves
