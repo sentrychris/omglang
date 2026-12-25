@@ -10,7 +10,8 @@ alloc PIPE_READERS     := 24              # 1 while somebody can read from it, a
 alloc PIPE_WRITERS     := 32
 alloc PIPE_ENDS        := 40              # how many ends are open: with none it goes
 alloc PIPE_ERROR       := 48              # what a reader is told once, before the end
-alloc PIPE_SIZE        := 56
+alloc PIPE_NOTES       := 56              # what goes with these bytes, see rights.omg
+alloc PIPE_SIZE        := 64
 
 alloc PIPE_MAX         := 65536           # a power of two, as on Linux
 alloc PIPE_PAGES       := 16
@@ -104,12 +105,12 @@ proc pipe_used(pipe) {
 # What is there, at most n bytes; 0 when nothing is and nobody can write any more.
 # `until` says how long it may wait (wait_left).
 proc pipe_read(p, pipe, until, ubuf, n) {
-    return pipe_take(p, pipe, until, ubuf, n, -1)
+    return pipe_take(p, pipe, until, ubuf, n, -1, 0)
 }
 
 # The same. A `skip` that is not -1 leaves the bytes where they are, and starts that
-# many further on.
-proc pipe_take(p, pipe, until, ubuf, n, skip) {
+# many further on. `got` is for local sockets: see GOT_* in rights.omg.
+proc pipe_take(p, pipe, until, ubuf, n, skip, got) {
     alloc flags := hal_irq_save()
     loop pipe_used(pipe) <= max2(skip, 0) and __peek64(pipe + PIPE_WRITERS) != 0 {
         alloc left := wait_left(until)
@@ -123,10 +124,17 @@ proc pipe_take(p, pipe, until, ubuf, n, skip) {
         }
         sched_wait(pipe, left)
     }
+    alloc from := __peek64(pipe + PIPE_TAIL) + max2(skip, 0)
+    alloc noted := __peek64(pipe + PIPE_NOTES) != 0
+    if got != 0 {
+        n := min2(n, __peek64(pipe + PIPE_HEAD) - from)
+        if noted or __peek64(got + GOT_WANTS) != 0 { n := note_limit(pipe, from, n, got) }
+    }
     if skip >= 0 {
-        alloc got := pipe_look(p, pipe, ubuf, min2(n, pipe_used(pipe) - skip), skip)
+        alloc seen := pipe_look(p, pipe, ubuf, min2(n, pipe_used(pipe) - skip), skip)
+        if noted and seen > 0 { note_take(pipe, from, seen, got, 1) }
         hal_irq_restore(flags)
-        return got
+        return seen
     }
     if pipe_used(pipe) == 0 and __peek64(pipe + PIPE_ERROR) != 0 {
         alloc err := __peek64(pipe + PIPE_ERROR)
@@ -148,6 +156,7 @@ proc pipe_take(p, pipe, until, ubuf, n, skip) {
         }
     }
     if done > 0 {
+        if noted { note_take(pipe, from, done, got, 0) }
         sched_wake(pipe)
         poll_wake()
     }
@@ -175,6 +184,13 @@ proc pipe_look(p, pipe, ubuf, n, skip) {
 # All n bytes, waiting for room, but not longer than `until` says. Without a reader the
 # writer gets SIGPIPE, unless `noisy` is 0.
 proc pipe_write(p, pipe, until, ubuf, n, noisy) {
+    return pipe_put(p, pipe, until, __peek64(p + P_AS), ubuf, n, noisy, 0)
+}
+
+# The same from memory of address space `space`, or of the kernel if that is 0. `tag` is
+# for local sockets: see TAG_* in rights.omg.
+proc pipe_put(p, pipe, until, space, src, n, noisy, tag) {
+    if tag != 0 { __poke64(tag + TAG_OPEN, 0) }
     alloc done := 0
     alloc err := 0
     alloc flags := hal_irq_save()
@@ -192,15 +208,23 @@ proc pipe_write(p, pipe, until, ubuf, n, noisy) {
             } elif called_away(p) != 0 {
                 err := 0 - wait_cut(until)
             } else {
+                if tag != 0 { __poke64(tag + TAG_OPEN, 0) }
                 sched_wait(pipe, left)
             }
         } else {
             alloc head := __peek64(pipe + PIPE_HEAD)
             alloc at := head & (PIPE_MAX - 1)
             alloc part := min2(min2(n - done, room), min2(PIPE_MAX - at, PAGE_SIZE))
-            if copy_from_user(__peek64(p + P_AS), __peek64(pipe + PIPE_RING) + at, ubuf + done, part) == 0 {
+            alloc ok := 1
+            if space == 0 {
+                mem_copy(__peek64(pipe + PIPE_RING) + at, src + done, part)
+            } else {
+                ok := copy_from_user(space, __peek64(pipe + PIPE_RING) + at, src + done, part)
+            }
+            if ok == 0 {
                 err := EFAULT
             } else {
+                if tag != 0 { note_put(pipe, head, part, tag) }
                 __poke64(pipe + PIPE_HEAD, head + part)
                 done += part
                 sched_wake(pipe)

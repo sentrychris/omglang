@@ -378,7 +378,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
 `handlers.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `listing.omg`, `local.omg`,
-`syscall.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `linux.omg`,
+`rights.omg`, `syscall.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 15 files, packs the same kernel
@@ -461,8 +461,8 @@ OMG-OS, whose answers must be the same. `usys 6` does that with IPv6. A Linux in
 a container often has none, so what Linux 6.8 answers is in
 `usys6.expected`; to make it anew, run the program on a Linux with IPv6 and
 `ulimit -n 64`. `umsg.omg` does the same for messages and options, `uicmp.omg`
-for `ping`, `traceroute` and lost packets; what Linux 6.8 says to them is in the
-`.expected` files.
+for `ping`, `traceroute` and lost packets, `urights.omg` for open files that go through
+local sockets; what Linux 6.8 says to them is in the `.expected` files.
 
 The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
 there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same
