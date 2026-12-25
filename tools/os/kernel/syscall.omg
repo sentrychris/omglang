@@ -679,6 +679,12 @@ proc sys_fchmod(p, fd, mode) {
 }
 
 proc sys_rename(p, uold, unew) {
+    alloc cwd := __peek64(p + P_CWD)
+    return rename_between(p, cwd, uold, cwd, unew, 1)
+}
+
+# With 0 in `over` there must be nothing by the new name.
+proc rename_between(p, old_dir, uold, new_dir, unew, over) {
     alloc old := path_get(p, uold)
     if old < 0 {
         return old
@@ -691,8 +697,7 @@ proc sys_rename(p, uold, unew) {
     cstr_copy(saved, old, PATH_MAX)
     alloc r := path_get(p, unew)
     if r >= 0 {
-        alloc cwd := __peek64(p + P_CWD)
-        r := fs_rename_to(cwd, saved, cwd, r, 1)
+        r := fs_rename_to(old_dir, saved, new_dir, r, over)
     }
     kfree(saved)
     return r
@@ -975,10 +980,12 @@ proc sys_getrlimit(p, what, ubuf) {
 
 proc sys_clock_gettime(p, which, uts) {
     alloc ms := 0
-    if which == 0 {
+    if which == 0 or which == 5 {
         ms := clock_unix_ms()
-    } elif which == 1 {
+    } elif which == 1 or which == 4 or which == 7 {
         ms := pit_ticks * 10                    # since boot
+    } elif which == 2 or which == 3 {
+        ms := (proc_ticks(p, 1) + proc_ticks(p, 0)) * 10    # that it has run
     } else {
         return 0 - EINVAL
     }
@@ -1016,6 +1023,10 @@ proc sys_nanosleep(p, uts) {
         sched_yield()
         return 0
     }
+    return sleep_ticks(p, ticks)
+}
+
+proc sleep_ticks(p, ticks) {
     alloc until := pit_ticks + ticks
     loop pit_ticks < until and __peek64(p + P_KILL) == 0 {
         sched_wait(CHAN_NONE, until - pit_ticks)
@@ -1196,6 +1207,16 @@ proc poll_ready(p, fd) {
 # Whatever can make a descriptor ready calls poll_wake. That wakes every task
 # that waits here, and each looks at its own descriptors again.
 proc sys_poll(p, ufds, n, ms) {
+    ms := (ms << 32) >> 32                      # an int
+    if ms < 0 {
+        return sys_poll_for(p, ufds, n, -1)
+    }
+    # One tick more, because the current one is partly over.
+    return sys_poll_for(p, ufds, n, __udiv(ms + 9, 10) + (ms > 0))
+}
+
+# The same with a time in ticks: -1 for ever.
+proc sys_poll_for(p, ufds, n, ticks) {
     if n < 0 or n > POLL_MAX {
         return 0 - EINVAL
     }
@@ -1206,9 +1227,19 @@ proc sys_poll(p, ufds, n, ms) {
             return 0 - EFAULT
         }
     }
-    ms := (ms << 32) >> 32                      # an int
-    # One tick more, because the current one is partly over.
-    alloc until := pit_ticks + __udiv(max2(ms, 0) + 9, 10) + (ms > 0)
+    alloc ready := poll_until(p, buf, n, ticks)
+    if n > 0 {
+        if copy_to_user(space, ufds, buf, n * 8) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return ready
+}
+
+# Wait until one of the `n` entries at `buf`, 8 bytes each, has something.
+# Returns how many have.
+proc poll_until(p, buf, n, ticks) {
+    alloc until := pit_ticks + ticks
     alloc ready := 0
     loop __peek64(p + P_KILL) == 0 {
         alloc seen := poll_events
@@ -1224,10 +1255,10 @@ proc sys_poll(p, ufds, n, ms) {
             i += 1
         }
         alloc left := until - pit_ticks
-        if ready > 0 or (ms >= 0 and left <= 0) {
+        if ready > 0 or (ticks >= 0 and left <= 0) {
             break
         }
-        if ms < 0 {
+        if ticks < 0 {
             left := -1
         }
         alloc flags := hal_irq_save()
@@ -1235,11 +1266,6 @@ proc sys_poll(p, ufds, n, ms) {
             sched_wait(CHAN_POLL, left)
         }
         hal_irq_restore(flags)
-    }
-    if n > 0 {
-        if copy_to_user(space, ufds, buf, n * 8) == 0 {
-            return 0 - EFAULT
-        }
     }
     return ready
 }
@@ -1301,7 +1327,8 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 33  { return sys_dup2(p, a, b, 0) }
     if nr == 35  { return sys_nanosleep(p, a) }
     if nr == 39  { return __peek64(p + P_PID) }
-    if nr == 57 or nr == 58 { return proc_fork(p, frame) }      # vfork does not need to wait
+    if nr == 57  { return proc_fork(p, frame) }
+    if nr == 58  { return proc_fork_with(p, frame, 0, 1) }      # vfork
     if nr == 59  { return sys_execve(p, frame, a, b, c) }
     if nr == 60  { return proc_exit((a & 255) << 8) }
     if nr == 61  { return sys_wait4(p, a, b, c, r10) }
@@ -1346,7 +1373,7 @@ proc syscall_run(p, nr, a, b, c, r10, r8, r9, frame) {
     if nr == 293 { return sys_pipe(p, a, b) }
     if nr == 318 { return sys_getrandom(p, a, b, c) }
     if nr == 160 { return 0 - EPERM }           # setrlimit
-    return syscall_net(p, nr, a, b, c, r10, r8, r9)
+    return syscall_linux(p, nr, a, b, c, r10, r8, r9, frame)
 }
 
 proc syscall_dispatch(frame) {

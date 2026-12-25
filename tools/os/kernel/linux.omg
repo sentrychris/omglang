@@ -1,0 +1,718 @@
+# tools/os/kernel/linux.omg
+#
+# System calls that the programs of `omg --build` do not make, and others do
+# (raw-mode x86-64): what a program needs that a C compiler built for Linux,
+# linked with -static. As in syscall.omg, a call does here what it does on Linux
+# or answers ENOSYS.
+#
+# What such a program cannot have: handlers for signals, threads, shared
+# libraries, memory that is mapped from a file, and memory that can be written
+# and run at the same time.
+
+alloc AT_FDCWD         := -100          # in place of a directory: the current one
+alloc AT_NOFOLLOW      := 0x100         # a link itself, not what it leads to
+alloc AT_REMOVEDIR     := 0x200
+alloc AT_EMPTY_PATH    := 0x1000        # an empty path is the open file itself
+
+alloc UTIMES_SAME      := 0x7FFFFFFFFFFFFFFF    # leave the time as it is
+
+alloc CLONE_VM         := 0x100
+alloc CLONE_VFORK      := 0x4000
+alloc CLONE_CLEARTID   := 0x200000
+alloc CLONE_SETTID     := 0x1000000
+
+proc to_int(x) {
+    return (x << 32) >> 32
+}
+
+# === Memory =================================================================
+
+# brk: where the memory behind the program itself ends. Gives the end there is
+# when it cannot be changed.
+proc sys_brk(p, want) {
+    alloc space := __peek64(p + P_AS)
+    alloc start := __peek64(space + AS_BRK_START)
+    alloc now := __peek64(space + AS_BRK)
+    if want < start or want >= USER_MMAP_BASE {
+        return now
+    }
+    alloc old_end := (now + 4095) & (-4096)
+    alloc new_end := (want + 4095) & (-4096)
+    if new_end > old_end {
+        if as_is_free(space, old_end, new_end) == 0 or as_add(space, old_end, new_end, AREA_WRITE) == 0 {
+            return now
+        }
+    } elif new_end < old_end {
+        if as_unmap(space, new_end, old_end) == 0 {
+            return now
+        }
+    }
+    __poke64(space + AS_BRK, want)
+    return want
+}
+
+# The register fs, which C programs find their thread's variables with.
+proc sys_arch_prctl(p, what, at) {
+    alloc s := sched_slot_ptr(sched_cur)
+    if what == 0x1002 {                         # ARCH_SET_FS
+        if at < 0 or at >= USER_END {
+            return 0 - EPERM
+        }
+        alloc flags := hal_irq_save()
+        __poke64(s + TASK_FS, at)
+        sched_set_fs(at)
+        hal_irq_restore(flags)
+        return 0
+    }
+    if what == 0x1003 {                         # ARCH_GET_FS
+        return give_64(p, at, __peek64(s + TASK_FS))
+    }
+    return 0 - EINVAL
+}
+
+proc give_64(p, uat, value) {
+    alloc buf := __peek64(p + P_BUF)
+    __poke64(buf, value)
+    if copy_to_user(__peek64(p + P_AS), uat, buf, 8) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# === Programs ===============================================================
+
+# Only what fork, vfork and posix_spawn ask for. A child that would share its
+# parent's memory until it starts another program gets a copy instead. The one
+# difference: a parent does not learn why a program could not be started, only
+# that its child ended with 127.
+proc sys_clone(p, frame, how, stack, uchild) {
+    alloc known := 255 | CLONE_VM | CLONE_VFORK | CLONE_CLEARTID | CLONE_SETTID
+    if (how & 255) != SIGCHLD or (how & (-1 ^ known)) != 0 {
+        return 0 - EINVAL
+    }
+    # In the same memory and at the same time would be a thread.
+    if (how & (CLONE_VM | CLONE_VFORK)) != 0 and (how & (CLONE_VM | CLONE_VFORK)) != (CLONE_VM | CLONE_VFORK) {
+        return 0 - EINVAL
+    }
+    alloc was := __peek64(frame + IFRAME_RSP)
+    if stack != 0 { __poke64(frame + IFRAME_RSP, stack) }
+    if (how & CLONE_SETTID) == 0 { uchild := 0 }
+    alloc r := proc_fork_with(p, frame, uchild, how & CLONE_VM)
+    __poke64(frame + IFRAME_RSP, was)
+    return r
+}
+
+proc sys_prctl(p, what, at) {
+    alloc name := sched_slot_ptr(sched_cur) + TASK_NAME
+    alloc buf := __peek64(p + P_BUF)
+    if what == 15 {                             # PR_SET_NAME: 15 bytes of it
+        alloc n := copy_cstr_from_user(__peek64(p + P_AS), buf, at, 16)
+        if n < 0 and n != -2 {
+            return 0 - EFAULT
+        }
+        __poke8(buf + 15, 0)
+        cstr_copy(name, buf, 24)
+        return 0
+    }
+    if what == 16 {                             # PR_GET_NAME
+        __memset(buf, 0, 24)
+        cstr_copy(buf, name, 16)
+        if copy_to_user(__peek64(p + P_AS), at, buf, 16) == 0 {
+            return 0 - EFAULT
+        }
+        return 0
+    }
+    return 0 - EINVAL
+}
+
+# struct utsname: six fields of 65 bytes.
+proc sys_uname(p, uat) {
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, 390)
+    cstr_copy(buf, omg_cstr(HOST_SYSTEM), 65)
+    cstr_copy(buf + 65, omg_cstr(HOST_NAME), 65)
+    cstr_copy(buf + 130, omg_cstr(HOST_RELEASE), 65)
+    cstr_copy(buf + 195, omg_cstr("OMG-OS 2.0"), 65)
+    cstr_copy(buf + 260, omg_cstr("x86_64"), 65)
+    cstr_copy(buf + 325, omg_cstr("(none)"), 65)
+    if copy_to_user(__peek64(p + P_AS), uat, buf, 390) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# === Time ===================================================================
+
+proc proc_ticks(p, user) {
+    alloc s := sched_slot_ptr(__peek64(p + P_SLOT))
+    if user != 0 {
+        return __peek64(s + TASK_USER)
+    }
+    return __peek64(s + TASK_TICKS) - __peek64(s + TASK_USER)
+}
+
+proc timeval_put(at, ticks) {
+    __poke64(at, ticks // 100)
+    return __poke64(at + 8, (ticks % 100) * 10_000)
+}
+
+# struct rusage: the processor time. Everything else in it is 0, as Linux leaves
+# most of it.
+proc rusage_put(p, uat, user, system) {
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, 144)
+    timeval_put(buf, user)
+    timeval_put(buf + 16, system)
+    if copy_to_user(__peek64(p + P_AS), uat, buf, 144) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+proc sys_getrusage(p, who, uat) {
+    who := to_int(who)
+    if who == 0 or who == 1 {                   # itself, or its only thread
+        return rusage_put(p, uat, proc_ticks(p, 1), proc_ticks(p, 0))
+    }
+    if who == -1 {                              # the children it has waited for
+        return rusage_put(p, uat, __peek64(p + P_CHILD_USER), __peek64(p + P_CHILD_SYSTEM))
+    }
+    return 0 - EINVAL
+}
+
+proc sys_times(p, uat) {
+    if uat != 0 {
+        alloc buf := __peek64(p + P_BUF)
+        __poke64(buf, proc_ticks(p, 1))
+        __poke64(buf + 8, proc_ticks(p, 0))
+        __poke64(buf + 16, __peek64(p + P_CHILD_USER))
+        __poke64(buf + 24, __peek64(p + P_CHILD_SYSTEM))
+        if copy_to_user(__peek64(p + P_AS), uat, buf, 32) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return pit_ticks
+}
+
+proc sys_gettimeofday(p, uat, uzone) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc ms := clock_unix_ms()
+    __poke64(buf, ms // 1000)
+    __poke64(buf + 8, (ms % 1000) * 1000)
+    __poke64(buf + 16, 0)                       # the time zone: always UTC
+    if uat != 0 {
+        if copy_to_user(__peek64(p + P_AS), uat, buf, 16) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    if uzone != 0 {
+        if copy_to_user(__peek64(p + P_AS), uzone, buf + 16, 8) == 0 {
+            return 0 - EFAULT
+        }
+    }
+    return 0
+}
+
+proc sys_time(p, uat) {
+    alloc now := clock_unix()
+    if uat != 0 {
+        if give_64(p, uat, now) != 0 {
+            return 0 - EFAULT
+        }
+    }
+    return now
+}
+
+proc sys_clock_getres(p, which, uat) {
+    if which < 0 or which > 7 {
+        return 0 - EINVAL
+    }
+    if uat == 0 {
+        return 0
+    }
+    alloc buf := __peek64(p + P_BUF)
+    __poke64(buf, 0)
+    __poke64(buf + 8, 10_000_000)
+    if copy_to_user(__peek64(p + P_AS), uat, buf, 16) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# Sleep for a time, or until one with TIMER_ABSTIME.
+proc sys_clock_nanosleep(p, which, how, uts) {
+    if which != 0 and which != 1 {
+        return 0 - EINVAL
+    }
+    if (how & 1) == 0 {
+        return sys_nanosleep(p, uts)
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, uts, 16) == 0 {
+        return 0 - EFAULT
+    }
+    if time_to_ticks(__peek64(buf), __peek64(buf + 8)) < 0 {
+        return 0 - EINVAL
+    }
+    alloc now := pit_ticks * 10
+    if which == 0 { now := clock_unix_ms() }
+    alloc until := min2(__peek64(buf), 1 << 40) * 1000 + (__peek64(buf + 8) + 999_999) // 1_000_000
+    if until <= now {
+        return 0
+    }
+    return sleep_ticks(p, (until - now + 9) // 10 + 1)
+}
+
+# struct sysinfo: 112 bytes.
+proc sys_sysinfo(p, uat) {
+    alloc buf := __peek64(p + P_BUF)
+    __memset(buf, 0, 112)
+    __poke64(buf, pit_ticks // 100)
+    __poke64(buf + 8, load_1 * 65536 // LOAD_ONE)
+    __poke64(buf + 16, load_5 * 65536 // LOAD_ONE)
+    __poke64(buf + 24, load_15 * 65536 // LOAD_ONE)
+    __poke64(buf + 32, pmm_total_pages * PAGE_SIZE)
+    __poke64(buf + 40, pmm_free_pages * PAGE_SIZE)
+    alloc n := 0
+    alloc pid := pid_after(0)
+    loop pid != 0 {
+        n += 1
+        pid := pid_after(pid)
+    }
+    __poke16(buf + 80, n)
+    __poke32(buf + 104, 1)                      # the unit: bytes
+    if copy_to_user(__peek64(p + P_AS), uat, buf, 112) == 0 {
+        return 0 - EFAULT
+    }
+    return 0
+}
+
+# === Files ==================================================================
+
+# The directory that a path means something in, for a call that names one with an
+# open descriptor. For an absolute path that does not matter.
+proc at_dir(p, fd, upath) {
+    alloc cwd := __peek64(p + P_CWD)
+    fd := to_int(fd)
+    if fd == AT_FDCWD {
+        return cwd
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, upath, 1) == 0 {
+        return 0 - EFAULT
+    }
+    if __peek8(buf) == 47 {
+        return cwd
+    }
+    if __peek8(buf) == 0 {
+        return 0 - ENOENT
+    }
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_DIR {
+        return 0 - ENOTDIR
+    }
+    return __peek64(d + FD_FILE)
+}
+
+# Make the call `nr` with a path in that directory. A program does one call at a
+# time, so its current directory can be another one meanwhile. The open
+# descriptor holds the directory.
+proc at_call(p, fd, nr, upath, b, c) {
+    alloc dir := at_dir(p, fd, upath)
+    if dir < 0 {
+        return dir
+    }
+    __poke64(p + P_HOME, __peek64(p + P_CWD))
+    __poke64(p + P_CWD, dir)
+    alloc r := 0 - ENOSYS
+    if nr == 2  { r := sys_open(p, upath, b, c) }
+    if nr == 4  { r := sys_stat(p, upath, b, c) }
+    if nr == 21 { r := sys_access(p, upath, b) }
+    if nr == 83 { r := sys_mkdir(p, upath, b) }
+    if nr == 84 { r := sys_rmdir(p, upath) }
+    if nr == 87 { r := sys_unlink(p, upath) }
+    if nr == 89 { r := sys_readlink(p, upath, b, c) }
+    if nr == 90 { r := sys_chmod(p, upath, b) }
+    if nr == 132 { r := sys_utimes(p, upath, b) }
+    __poke64(p + P_CWD, __peek64(p + P_HOME))
+    return r
+}
+
+proc user_path_is_empty(p, upath) {
+    alloc buf := __peek64(p + P_BUF)
+    return copy_from_user(__peek64(p + P_AS), buf, upath, 1) != 0 and __peek8(buf) == 0
+}
+
+proc sys_fstatat(p, fd, upath, ustat, how) {
+    if (how & (-1 ^ (AT_NOFOLLOW | AT_EMPTY_PATH | 0x800))) != 0 {
+        return 0 - EINVAL
+    }
+    if (how & AT_EMPTY_PATH) != 0 and to_int(fd) != AT_FDCWD and user_path_is_empty(p, upath) {
+        return sys_fstat(p, to_int(fd), ustat)
+    }
+    return at_call(p, fd, 4, upath, ustat, (how & AT_NOFOLLOW) == 0)
+}
+
+proc sys_unlinkat(p, fd, upath, how) {
+    if (how & (-1 ^ AT_REMOVEDIR)) != 0 {
+        return 0 - EINVAL
+    }
+    if how != 0 {
+        return at_call(p, fd, 84, upath, 0, 0)
+    }
+    return at_call(p, fd, 87, upath, 0, 0)
+}
+
+proc sys_renameat(p, old_fd, uold, new_fd, unew, how) {
+    if (how & (-2)) != 0 {
+        return 0 - EINVAL
+    }
+    alloc old_dir := at_dir(p, old_fd, uold)
+    if old_dir < 0 {
+        return old_dir
+    }
+    alloc new_dir := at_dir(p, new_fd, unew)
+    if new_dir < 0 {
+        return new_dir
+    }
+    return rename_between(p, old_dir, uold, new_dir, unew, how == 0)
+}
+
+proc sys_fchdir(p, fd) {
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    if __peek64(d + FD_KIND) != FD_DIR {
+        return 0 - ENOTDIR
+    }
+    alloc old := __peek64(p + P_CWD)
+    __poke64(p + P_CWD, fs_hold(__peek64(d + FD_FILE)))
+    fs_unhold(old)
+    return 0
+}
+
+# Whether there is such a file, and with 1 in `how` whether it can be run. There
+# is one user, who may read and write everything.
+proc sys_access(p, upath, how) {
+    if (how & (-8)) != 0 {
+        return 0 - EINVAL
+    }
+    alloc path := path_get(p, upath)
+    if path < 0 {
+        return path
+    }
+    if list_find(path) != 0 {
+        return 0
+    }
+    alloc mode := dev_find(path)
+    if mode > 0 { mode := dev_mode(mode) }
+    if mode == 0 {
+        mode := 0 - ENOENT
+        if cstr_starts_omg(path, "/proc/") == 0 {
+            fs_enter()
+            mode := fs_find(__peek64(p + P_CWD), path)
+            if mode >= 0 {
+                if fs_is_dir(mode) {
+                    mode := S_IFDIR
+                } else {
+                    mode := fs_mode(mode)
+                }
+            }
+            fs_leave()
+        }
+        if mode == 0 - ENOENT { mode := text_mode(path) }
+    }
+    if mode < 0 {
+        return mode
+    }
+    if (how & 1) != 0 and (mode & 0x49) == 0 {
+        return 0 - EACCES
+    }
+    return 0
+}
+
+# When a file was changed last. Of the two times in `utimes` only the second is
+# kept anywhere. Without them it is now.
+proc utimes_want(p, utimes) {
+    if utimes == 0 {
+        return clock_unix()
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, utimes, 32) == 0 {
+        return 0 - EFAULT
+    }
+    alloc nsec := __peek64(buf + 24)
+    if nsec == 0x3FFFFFFF {                     # UTIME_NOW
+        return clock_unix()
+    }
+    if nsec == 0x3FFFFFFE {                     # UTIME_OMIT
+        return UTIMES_SAME
+    }
+    if nsec < 0 or nsec >= 1_000_000_000 or __peek64(buf + 16) < 0 {
+        return 0 - EINVAL
+    }
+    return __peek64(buf + 16)
+}
+
+proc sys_utimes(p, upath, utimes) {
+    alloc when := utimes_want(p, utimes)
+    if when < 0 {
+        return when
+    }
+    alloc path := path_get(p, upath)
+    if path < 0 {
+        return path
+    }
+    if list_find(path) != 0 or dev_find(path) > 0 {
+        return 0 - EPERM
+    }
+    fs_enter()
+    alloc r := fs_find(__peek64(p + P_CWD), path)
+    if r >= 0 and when != UTIMES_SAME { r := fs_set_mtime(r, when) }
+    fs_leave()
+    return min2(r, 0)
+}
+
+proc sys_utimensat(p, fd, upath, utimes, how) {
+    if upath != 0 {
+        return at_call(p, fd, 132, upath, utimes, 0)
+    }
+    alloc d := fd_ptr(p, fd)
+    if d == 0 {
+        return 0 - EBADF
+    }
+    alloc when := utimes_want(p, utimes)
+    if when < 0 or when == UTIMES_SAME {
+        return min2(when, 0)
+    }
+    alloc kind := __peek64(d + FD_KIND)
+    alloc file := __peek64(d + FD_FILE)
+    if kind != FD_DISK and kind != FD_DIR {
+        return 0 - EPERM
+    }
+    fs_enter()
+    alloc r := 0
+    if kind == FD_DIR {
+        r := fs_set_mtime(file, when)
+    } elif __peek64(file + OF_ENT) >= 0 {
+        r := fs_set_mtime(fs_node(__peek64(file + OF_VOL), __peek64(file + OF_ENT)), when)
+    }
+    fs_leave()
+    return r
+}
+
+# readv and writev: `n` pieces of memory one after the other, 16 bytes each in
+# `uvec`: where, and how long.
+proc sys_vector(p, fd, uvec, n, writes) {
+    if n < 0 or n > 1024 {
+        return 0 - EINVAL
+    }
+    if fd_ptr(p, fd) == 0 {
+        return 0 - EBADF
+    }
+    alloc buf := __peek64(p + P_BUF)
+    alloc total := 0
+    alloc i := 0
+    loop i < n {
+        if copy_from_user(__peek64(p + P_AS), buf, uvec + i * 16, 16) == 0 {
+            return total_or(total, 0 - EFAULT)
+        }
+        alloc at := __peek64(buf)
+        alloc len := __peek64(buf + 8)
+        i += 1
+        if len < 0 {
+            return total_or(total, 0 - EINVAL)
+        }
+        if len == 0 {
+            continue
+        }
+        alloc r := 0
+        if writes != 0 {
+            r := sys_write(p, fd, at, len)
+        } else {
+            r := sys_read(p, fd, at, len)
+        }
+        if r < 0 {
+            return total_or(total, r)
+        }
+        total += r
+        if r < len {
+            break
+        }
+    }
+    return total
+}
+
+proc total_or(total, err) {
+    if total > 0 {
+        return total
+    }
+    return err
+}
+
+# select and pselect6, by way of poll. The sets have a bit for each descriptor.
+proc sys_select(p, n, uread, uwrite, uother, ticks) {
+    if n < 0 or n > 1024 {
+        return 0 - EINVAL
+    }
+    n := min2(n, FD_MAX)
+    alloc space := __peek64(p + P_AS)
+    alloc buf := __peek64(p + P_BUF)
+    alloc sets := buf + FD_MAX * 8            # three words, the way they came
+    __memset(sets, 0, 24)
+    alloc bytes := ((n + 63) // 64) * 8
+    alloc i := 0
+    loop i < 3 {
+        alloc from := uread
+        if i == 1 { from := uwrite }
+        if i == 2 { from := uother }
+        if from != 0 and bytes > 0 {
+            if copy_from_user(space, sets + i * 8, from, bytes) == 0 {
+                return 0 - EFAULT
+            }
+        }
+        i += 1
+    }
+    alloc want_read := __peek64(sets)
+    alloc want_write := __peek64(sets + 8)
+    alloc want_other := __peek64(sets + 16)
+    alloc count := 0
+    alloc fd := 0
+    loop fd < n {
+        alloc events := (__lsr(want_read, fd) & 1) * POLL_IN | (__lsr(want_write, fd) & 1) * POLL_OUT
+        if events != 0 or (__lsr(want_other, fd) & 1) != 0 {
+            if fd_ptr(p, fd) == 0 {
+                return 0 - EBADF
+            }
+            __poke32(buf + count * 8, fd)
+            __poke32(buf + count * 8 + 4, events)
+            count += 1
+        }
+        fd += 1
+    }
+    poll_until(p, buf, count, ticks)
+    alloc can_read := 0
+    alloc can_write := 0
+    alloc bits := 0
+    i := 0
+    loop i < count {
+        fd := __peek32(buf + i * 8)
+        alloc got := __peek16(buf + i * 8 + 6)
+        if (got & (POLL_IN | POLL_ERROR | POLL_HANG_UP)) != 0 and (__lsr(want_read, fd) & 1) != 0 {
+            can_read := can_read | (1 << fd)
+            bits += 1
+        }
+        if (got & (POLL_OUT | POLL_ERROR)) != 0 and (__lsr(want_write, fd) & 1) != 0 {
+            can_write := can_write | (1 << fd)
+            bits += 1
+        }
+        i += 1
+    }
+    __poke64(sets, can_read)
+    __poke64(sets + 8, can_write)
+    __poke64(sets + 16, 0)
+    i := 0
+    loop i < 3 {
+        alloc to := uread
+        if i == 1 { to := uwrite }
+        if i == 2 { to := uother }
+        if to != 0 and bytes > 0 {
+            if copy_to_user(space, to, sets + i * 8, bytes) == 0 {
+                return 0 - EFAULT
+            }
+        }
+        i += 1
+    }
+    return bits
+}
+
+# A time that one may leave out, in ticks: -1 for ever. `unit` is how many
+# nanoseconds its second number counts in.
+proc wait_ticks(p, utime, unit) {
+    if utime == 0 {
+        return -1
+    }
+    alloc buf := __peek64(p + P_BUF)
+    if copy_from_user(__peek64(p + P_AS), buf, utime, 16) == 0 {
+        return 0 - EFAULT
+    }
+    if __peek64(buf + 8) < 0 or __peek64(buf + 8) > 1_000_000_000 {
+        return 0 - EINVAL
+    }
+    return time_to_ticks(__peek64(buf), __peek64(buf + 8) * unit)
+}
+
+proc sys_select_for(p, n, uread, uwrite, uother, utime, unit) {
+    alloc ticks := wait_ticks(p, utime, unit)
+    if ticks < -1 {
+        return ticks
+    }
+    return sys_select(p, to_int(n), uread, uwrite, uother, ticks)
+}
+
+# === Dispatch ===============================================================
+
+proc syscall_linux(p, nr, a, b, c, r10, r8, r9, frame) {
+    if nr == 12  { return sys_brk(p, a) }
+    if nr == 19  { return sys_vector(p, a, b, to_int(c), 0) }
+    if nr == 20  { return sys_vector(p, a, b, to_int(c), 1) }
+    if nr == 21  { return sys_access(p, a, b) }
+    if nr == 23  { return sys_select_for(p, a, b, c, r10, r8, 1000) }
+    if nr == 24  {
+        sched_yield()
+        return 0
+    }
+    if nr == 56  { return sys_clone(p, frame, a, b, r10) }
+    if nr == 63  { return sys_uname(p, a) }
+    if nr == 81  { return sys_fchdir(p, a) }
+    if nr == 85  { return sys_open(p, a, O_CREAT | O_WRONLY | O_TRUNC, b) }
+    if nr == 86 or nr == 88 or nr == 265 or nr == 266 {
+        return 0 - EPERM                        # OMGFS has neither kind of link
+    }
+    if nr == 96  { return sys_gettimeofday(p, a, b) }
+    if nr == 98  { return sys_getrusage(p, a, b) }
+    if nr == 99  { return sys_sysinfo(p, a) }
+    if nr == 100 { return sys_times(p, a) }
+    if nr == 104 or nr == 107 or nr == 108 { return 0 }     # getgid, geteuid, getegid
+    if nr == 157 { return sys_prctl(p, a, b) }
+    if nr == 158 { return sys_arch_prctl(p, a, b) }
+    if nr == 186 or nr == 218 { return __peek64(p + P_PID) }    # gettid, set_tid_address
+    if nr == 200 { return sys_kill(p, max2(to_int(a), 1), b) }  # tkill
+    if nr == 201 { return sys_time(p, a) }
+    if nr == 229 { return sys_clock_getres(p, a, b) }
+    if nr == 230 { return sys_clock_nanosleep(p, a, b, c) }
+    if nr == 234 { return sys_kill(p, max2(to_int(a), 1), c) }  # tgkill
+    if nr == 257 { return at_call(p, a, 2, b, c, r10) }
+    if nr == 258 { return at_call(p, a, 83, b, c, 0) }
+    if nr == 262 { return sys_fstatat(p, a, b, c, r10) }
+    if nr == 263 { return sys_unlinkat(p, a, b, c) }
+    if nr == 264 { return sys_renameat(p, a, b, c, r10, 0) }
+    if nr == 267 { return at_call(p, a, 89, b, c, r10) }
+    if nr == 268 { return at_call(p, a, 90, b, c, 0) }
+    if nr == 269 or nr == 439 { return at_call(p, a, 21, b, c, 0) }
+    if nr == 270 { return sys_select_for(p, a, b, c, r10, r8, 1) }
+    if nr == 271 {
+        alloc ticks := wait_ticks(p, c, 1)
+        if ticks < -1 {
+            return ticks
+        }
+        return sys_poll_for(p, a, b, ticks)
+    }
+    if nr == 273 { return 0 }                   # set_robust_list: for threads that die
+    if nr == 280 { return sys_utimensat(p, a, b, c, r10) }
+    if nr == 302 {                              # prlimit64
+        if a != 0 and a != __peek64(p + P_PID) {
+            return 0 - ESRCH
+        }
+        if c != 0 {
+            return 0 - EPERM
+        }
+        return sys_getrlimit(p, b, r10)
+    }
+    if nr == 316 { return sys_renameat(p, a, b, c, r10, r8) }
+    return syscall_net(p, nr, a, b, c, r10, r8, r9)
+}

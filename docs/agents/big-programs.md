@@ -211,7 +211,8 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`, `timing.omg`,
 `net_test.omg`, `dhcp.omg`, `netcfg.omg`, `omg_vm.omg`, `vt.omg`, `apps_ext.omg`, `gui.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `signal.omg`, `pipe.omg`, `pty.omg`,
 `dev.omg`, `events.omg`, `screen.omg`, `text.omg`, `procfs.omg`,
-`listing.omg`, `local.omg`, `syscall.omg`, `syssock.omg`, `main.omg`) via
+`listing.omg`, `local.omg`, `syscall.omg`, `syssock.omg`, `linux.omg`,
+`main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 12 starter files, packs the same kernel
 with the UEFI loader (`efi/loader.omg`, raw mode too) into a `BOOTX64.EFI`

@@ -36,7 +36,10 @@ alloc P_SYSTEM         := 1192            # and in the kernel for it
 alloc P_CHILD_USER     := 1200            # the same of all it has waited for
 alloc P_CHILD_SYSTEM   := 1208
 alloc P_UMASK          := 1216            # the permissions that its new files do not get
-alloc P_SIZE           := 1224
+alloc P_LENT           := 1224            # 1: a child runs in its memory, and it waits
+alloc P_BORROWS        := 1232            # 1: runs in its parent's memory, until execve or its end
+alloc P_HOME           := 1240            # P_CWD while a call has another one: see at_call
+alloc P_SIZE           := 1248
 
 alloc P_RUNNING        := 1
 alloc P_ENDED          := 2
@@ -381,6 +384,7 @@ proc proc_to_root(k) {
     alloc p := proc_list
     loop p != 0 {
         if __peek64(p + P_CWD) >> NODE_SHIFT == k { __poke64(p + P_CWD, fs_hold(FS_ROOT)) }
+        if __peek64(p + P_HOME) >> NODE_SHIFT == k { __poke64(p + P_HOME, fs_hold(FS_ROOT)) }
         alloc fd := 0
         loop fd < FD_MAX {
             alloc d := fd_ptr(p, fd)
@@ -413,17 +417,17 @@ alloc ELF_HEAD         := 4096            # the headers have to be in the first 
 # Map the segments of the ELF file f, an open file object. Returns the entry
 # address, or a negative error number. Every number in the file is checked: a
 # damaged or hostile file must not reach past its own bytes or its own memory.
-proc elf_load(space, f) {
+proc elf_load(space, f, a) {
     alloc b := pmm_alloc_page()
     if b == 0 {
         return 0 - ENOMEM
     }
-    alloc r := elf_load_from(space, f, b, __peek64(f + OF_LEN))
+    alloc r := elf_load_from(space, f, b, __peek64(f + OF_LEN), a)
     pmm_free_page(b)
     return r
 }
 
-proc elf_load_from(space, f, b, n) {
+proc elf_load_from(space, f, b, n, args) {
     alloc head := of_read(f, 0, b, ELF_HEAD)
     if head < 0 {
         return head
@@ -444,6 +448,9 @@ proc elf_load_from(space, f, b, n) {
     if phoff < 64 or phoff > head - phnum * 56 {
         return 0 - ENOEXEC
     }
+    alloc end := USER_MIN
+    __poke64(args + ARGS_HEADERS, 0)
+    __poke64(args + ARGS_NHEADERS, phnum)
     alloc i := 0
     loop i < phnum {
         alloc ph := b + phoff + i * 56
@@ -489,7 +496,13 @@ proc elf_load_from(space, f, b, n) {
         if got != filesz {
             return 0 - ENOMEM
         }
+        end := max2(end, (va + memsz + 4095) & (-4096))
+        if off <= phoff and phoff + phnum * 56 <= off + filesz {
+            __poke64(args + ARGS_HEADERS, va + phoff - off)
+        }
     }
+    __poke64(space + AS_BRK_START, end)
+    __poke64(space + AS_BRK, end)
     alloc a := as_find(space, entry)
     if a == 0 {
         return 0 - ENOEXEC
@@ -509,7 +522,9 @@ alloc ARGS_ENV         := 24              # strings after them
 alloc ARGS_CAP         := 32
 alloc ARGS_ENTRY       := 40              # from proc_load: where it starts, and its stack pointer
 alloc ARGS_SP          := 48
-alloc ARGS_SIZE        := 56
+alloc ARGS_HEADERS     := 56              # where its program headers are, or 0, and how many
+alloc ARGS_NHEADERS    := 64
+alloc ARGS_SIZE        := 72
 
 alloc ARGS_MAX         := 131072          # bytes
 alloc ARGS_MAX_COUNT   := 4096
@@ -606,6 +621,14 @@ proc args_add_from_user(a, space, uvec) {
 # Build the stack a program starts with: the argument count, pointers to the
 # arguments, a null, pointers to the environment, a null, and one auxiliary
 # entry, the page size. Returns the stack pointer, or a negative error number.
+alloc AUX_MAX          := 14
+
+proc aux_put(at, kind, value) {
+    __poke64(at, kind)
+    __poke64(at + 8, value)
+    return at + 16
+}
+
 proc proc_build_stack(space, a) {
     if as_add(space, USER_STACK_TOP - USER_STACK_MAX, USER_STACK_TOP, AREA_WRITE) == 0 {
         return 0 - ENOMEM
@@ -613,8 +636,9 @@ proc proc_build_stack(space, a) {
     alloc used := __peek64(a + ARGS_USED)
     alloc argc := __peek64(a + ARGS_COUNT)
     alloc envc := __peek64(a + ARGS_ENV)
-    alloc text := USER_STACK_TOP - 16 - ((used + 15) & (-16))
-    alloc words := 1 + argc + 1 + envc + 1 + 4
+    alloc noise := USER_STACK_TOP - 32          # 16 random bytes
+    alloc text := noise - ((used + 15) & (-16))
+    alloc words := 1 + argc + 1 + envc + 1 + AUX_MAX * 2
     alloc vec := kcalloc(words * 8)
     if vec == 0 {
         return 0 - ENOMEM
@@ -632,11 +656,33 @@ proc proc_build_stack(space, a) {
         k += 1
     }
     at := vec + (1 + argc + 1 + envc + 1) * 8
-    __poke64(at, 6)                         # AT_PAGESZ
-    __poke64(at + 8, PAGE_SIZE)
+    # What a C library wants to know. The list ends with zeros.
+    at := aux_put(at, 6, PAGE_SIZE)
+    if __peek64(a + ARGS_HEADERS) != 0 {
+        at := aux_put(at, 3, __peek64(a + ARGS_HEADERS))
+        at := aux_put(at, 4, 56)            # the size of one
+        at := aux_put(at, 5, __peek64(a + ARGS_NHEADERS))
+    }
+    at := aux_put(at, 9, __peek64(a + ARGS_ENTRY))
+    at := aux_put(at, 11, 0)                # user and group, real and effective
+    at := aux_put(at, 12, 0)
+    at := aux_put(at, 13, 0)
+    at := aux_put(at, 14, 0)
+    at := aux_put(at, 17, 100)              # ticks in a second
+    at := aux_put(at, 23, 0)                # it has no rights that its user lacks
+    at := aux_put(at, 25, noise)
     alloc sp := (text - words * 8) & (-16)
     alloc ok := uvm_copy(space, from, text, used, UVM_WRITE)
-    if ok != 0 {
+    # For the check of the stack in C programs. They start before the kernel is
+    # sure that its numbers cannot be guessed, so these are not for secrets.
+    alloc random := kmalloc(16)
+    if ok != 0 and random != 0 {
+        rng_bytes(random, 16)
+        ok := uvm_copy(space, random, noise, 16, UVM_WRITE)
+        __memset(random, 0, 16)
+    }
+    kfree(random)
+    if ok != 0 and random != 0 {
         ok := uvm_copy(space, vec, sp, words * 8, UVM_WRITE)
     }
     kfree(vec)
@@ -662,7 +708,7 @@ proc proc_load(f, a) {
     if space == 0 {
         return 0 - ENOMEM
     }
-    alloc r := elf_load(space, f)
+    alloc r := elf_load(space, f, a)
     if r > 0 {
         __poke64(a + ARGS_ENTRY, r)
         r := proc_build_stack(space, a)
@@ -853,14 +899,24 @@ proc proc_spawn(dir, path, line, where) {
 # fork: a second program that goes on from the same place, with the registers in
 # `parent_frame`, and finds that the call returned 0.
 proc proc_fork(p, parent_frame) {
+    return proc_fork_with(p, parent_frame, 0, 0)
+}
+
+# With an address in `upid`, the child finds its PID there.
+proc proc_fork_with(p, parent_frame, upid, borrow) {
     alloc c := proc_new()
     if c == 0 {
         return 0 - ENOMEM
     }
-    alloc space := as_fork(__peek64(p + P_AS))
-    if space == 0 {
-        proc_discard(c)
-        return 0 - ENOMEM
+    alloc space := 0
+    if borrow != 0 {
+        space := as_hold(__peek64(p + P_AS))
+    } else {
+        space := as_fork(__peek64(p + P_AS))
+        if space == 0 {
+            proc_discard(c)
+            return 0 - ENOMEM
+        }
     }
     __poke64(c + P_AS, space)
     alloc frame := proc_take_task(c, sched_slot_ptr(sched_cur) + TASK_NAME)
@@ -870,6 +926,7 @@ proc proc_fork(p, parent_frame) {
     }
     __memcpy(frame, parent_frame, IFRAME_SIZE)
     __poke64(frame + IFRAME_RAX, 0)
+    __poke64(sched_slot_ptr(__peek64(c + P_SLOT)) + TASK_FS, __peek64(sched_slot_ptr(sched_cur) + TASK_FS))
     cpu_fxsave(__peek64(c + P_FX))          # the kernel has left the registers alone
     cstr_copy(__peek64(c + P_PATH), __peek64(p + P_PATH), PATH_MAX)
     __poke64(c + P_CWD, fs_hold(__peek64(p + P_CWD)))
@@ -880,6 +937,12 @@ proc proc_fork(p, parent_frame) {
     __poke64(c + P_UMASK, __peek64(p + P_UMASK))
     __poke64(c + P_BLOCKED, __peek64(p + P_BLOCKED))
     __poke64(c + P_IGNORED, __peek64(p + P_IGNORED))
+    if upid != 0 {
+        # Into the child's memory. If it is no address, that is its loss.
+        __poke64(c + P_PID, sched_new_pid())
+        __poke32(__peek64(p + P_BUF), __peek64(c + P_PID))
+        uvm_copy(space, __peek64(p + P_BUF), upid, 4, UVM_WRITE)
+    }
     alloc fd := 0
     loop fd < FD_MAX {
         alloc d := __peek64(fd_entry(p, fd))
@@ -888,7 +951,34 @@ proc proc_fork(p, parent_frame) {
         }
         fd += 1
     }
-    return proc_start(c)
+    if borrow == 0 {
+        return proc_start(c)
+    }
+
+    # The child runs on the memory of its parent, which has to stand still until
+    # the child has another program in it or has ended.
+    __poke64(c + P_BORROWS, 1)
+    alloc flags := hal_irq_save()
+    __poke64(p + P_LENT, 1)
+    alloc pid := proc_start(c)
+    loop __peek64(p + P_LENT) != 0 and __peek64(p + P_KILL) == 0 {
+        sched_wait(CHAN_CHILD, -1)
+    }
+    hal_irq_restore(flags)
+    return pid
+}
+
+# This program has left the memory that it had from its parent.
+proc proc_give_back(p) {
+    alloc flags := hal_irq_save()
+    alloc parent := __peek64(p + P_PARENT)
+    if __peek64(p + P_BORROWS) != 0 and parent != 0 {
+        __poke64(parent + P_LENT, 0)
+        sched_wake(CHAN_CHILD)
+    }
+    __poke64(p + P_BORROWS, 0)
+    hal_irq_restore(flags)
+    return 0
 }
 
 # execve: the current program becomes the one in the file `path`. `a` is what it
@@ -930,6 +1020,8 @@ proc proc_exec(p, frame, path, a) {
     __poke64(p + P_AS, space)
     __poke64(s + TASK_CR3, virt_to_phys(__peek64(space + AS_PML4)))
     __write_cr3(__peek64(s + TASK_CR3))
+    __poke64(s + TASK_FS, 0)
+    sched_set_fs(0)
     __memset(__peek64(p + P_FX), 0, 512)
     fpu_area_init(__peek64(p + P_FX))
     cpu_fxrstor(__peek64(p + P_FX))
@@ -937,6 +1029,7 @@ proc proc_exec(p, frame, path, a) {
     cstr_copy(s + TASK_NAME, path_leaf(full), 24)
     hal_irq_restore(flags)
     as_free(old)
+    proc_give_back(p)
     kfree(full)
     alloc fd := 0
     loop fd < FD_MAX {
@@ -992,6 +1085,7 @@ proc proc_exit(status) {
     alloc space := __peek64(p + P_AS)
     __poke64(p + P_AS, 0)                   # first: others may be looking, see procfs.omg
     as_free(space)
+    proc_give_back(p)
     pmm_free_page(__peek64(p + P_BUF))
 
     __cli()
