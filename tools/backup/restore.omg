@@ -1,0 +1,332 @@
+;;;omg
+
+# tools/backup/restore.omg
+#
+# Gives files back from a store (store.omg), says which versions of one there are, and checks
+# whether everything can still be read.
+#
+# A file is written under a passing name and gets its own when it is whole, so there is never
+# half of one, whatever happens. What is there already and is different stays, unless the
+# user says otherwise. What the lists say about paths is not believed: nothing is written
+# through a link, nor outside of the place where it belongs.
+
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "std/path" as path
+import "std/str" as str
+import "save.omg" as save
+import "store.omg" as store
+
+alloc PASSING := ".omg-backup-"
+
+# --- what is in a version -------------------------------------------------------------
+
+# The folder of a version that a path is in, and the path in there: [folder, path], or none.
+proc place_of(v, wanted) {
+    for f in v.folders {
+        alloc root := save.text_of(f, "path")
+        if wanted == root { return [f, ""] }
+        alloc start := root == "/" ? "/" : root + "/"
+        if str.starts_with(wanted, start) { return [f, wanted[length(start):]] }
+    }
+    return none
+}
+
+# next() for the entries of a folder at `rel` and below. As they are in order, that ends as soon
+# as they are past it. A piece of the list that is damaged is told to `lost`.
+proc entries(s, folder, rel, lost) {
+    alloc next := s.list_reader(folder["list"], lost)
+    alloc st := {over: false}
+    return proc() {
+        loop not st.over {
+            alloc e := next()
+            if e == none { break }
+            alloc p := save.text_of(e, "path")
+            if rel == "" or p == rel or str.starts_with(p, rel + "/") { return e }
+            if save.before(string_bytes(rel + "/"), string_bytes(p)) { break }
+        }
+        st.over := true
+        return none
+    }
+}
+
+# What the versions have at this path, the oldest first: {nr, made, entry}. `new` says whether it
+# is different from the one before.
+proc history(s, wanted) {
+    alloc out := []
+    alloc last := none
+    for v in s.versions() {
+        if "fault" in v { continue }
+        alloc place := place_of(v, wanted)
+        if place == none { continue }
+        alloc e := none
+        try { e := entries(s, place[0], place[1], proc(name) { return none })() } except e2 { }
+        if e != none and save.text_of(e, "path") != place[1] { e := none }
+        if e == none {
+            last := none
+            continue
+        }
+        alloc parts := "lists" in e ? e["lists"] : ("parts" in e ? e["parts"] : none)
+        append(out, {nr: v.nr, made: v.made, entry: e, new: last == none or parts != last.parts or e["kind"] != last.kind})
+        last := {parts: parts, kind: e["kind"]}
+    }
+    return out
+}
+
+# --- giving back ----------------------------------------------------------------------
+
+# Give back what is at the paths `wanted` in version `v`; [] is everything. `o` has
+#   to           a directory that gets each of them under its own name, or if two have the same
+#                under their whole paths. Or none: where they were
+#   replace      whether what is there and different is replaced
+#   say(files, bytes, path)      hears how far it is; may be none
+# Returns {files, bytes, same, kept, failed, lost}: what was written, how many files were there
+# already, the paths that were different and are as they were, what did not work as [path, why],
+# whether a part of the lists is damaged, so that there may have been more, and how many could
+# not get the rights they had (`plain`).
+proc restore(s, v, wanted, o) {
+    alloc run := {s: s, o: o, files: 0, bytes: 0, same: 0, kept: [], failed: [], lost: 0, dirs: {}, made: [], told: 0, root: false, plain: 0}
+    try { run.root := user_ids().uid == 0 } except e { }
+    if length(wanted) == 0 { wanted := [save.text_of(f, "path") for f in v.folders] }
+    alloc places := []
+    alloc names := {}
+    alloc all := []
+    for w in wanted {
+        if w in all { continue }
+        append(all, w)
+        names[last_name(w)] := true
+    }
+    for w in all {
+        alloc place := place_of(v, w)
+        if place == none { panic(f"{w} is not in this version") }
+        # Two may have the same name. Then each goes where its whole path says.
+        alloc to := o.to == none ? w : f"{o.to}/{length(names) < length(all) and w != "/" ? w[1:] : last_name(w)}"
+        make_dir(path.dirname(to))
+        append(places, [*place, to])
+    }
+    alloc old := umask(63)                      # nobody else reads a file before it has its rights
+    try {
+        for [folder, rel, to] in places { item(run, folder, rel, to) }
+        # A directory that nobody may write to is that only at the end, and what was written
+        # into one has changed its time.
+        alloc i := length(run.made) - 1
+        loop i >= 0 {
+            alloc [at, e] := run.made[i]
+            try { rights(run, at, e) } except e2 { append(run.failed, [at, save.plain(e2)]) }
+            i -= 1
+        }
+    } finally {
+        umask(old)
+        s.close()
+    }
+    return {files: run.files, bytes: run.bytes, same: run.same, kept: run.kept, failed: run.failed, lost: run.lost > 0, plain: run.plain}
+}
+
+proc last_name(p) { return p == "/" ? "root" : path.basename(p) }
+
+proc item(run, folder, rel, to) {
+    alloc next := entries(run.s, folder, rel, proc(name) { run.lost += 1 })
+    alloc found := false
+    loop true {
+        alloc e := next()
+        if e == none { break }
+        found := true
+        alloc p := save.text_of(e, "path")
+        alloc rest := rel == "" ? p : p[length(rel) + 1:]
+        alloc at := rest == "" ? to : f"{to}/{rest}"
+        if not is_path(rest) {
+            append(run.failed, [at, "that is no path, so the backup is damaged or somebody has changed it"])
+            continue
+        }
+        try { give(run, to, rest, at, e) } except e2 {
+            alloc why := save.plain(e2)
+            alloc free := none
+            try { free := disk_space(path.dirname(at)).free } except e3 { }
+            if free != none and free < 2 * store.PIECE { panic(f"the disk with {to} is full. What is there already is whole: start this again when there is more room") }
+            append(run.failed, [at, why])
+        }
+    }
+    if not found and run.lost == 0 { panic(f"{to} is not in this version") }
+    return none
+}
+
+# Only names, and none that leads somewhere else.
+proc is_path(p) {
+    if p == "" { return true }
+    for name in str.split(p, "/") { if name == "" or name == "." or name == ".." or str_find(name, chr(0)) >= 0 { return false } }
+    return true
+}
+
+proc passing_name(at) { return f"{path.dirname(at)}/{PASSING}{bytes.to_hex(random_bytes(8))}" }
+
+proc give(run, base, rest, at, e) {
+    alloc kind := e["kind"]
+    if kind == "missing" {
+        append(run.failed, [at, "it could not be saved then: " + e["why"]])
+        return none
+    }
+    # Every directory on the way is one, and not a link to one.
+    if rest != "" {
+        alloc parts := str.split(rest, "/")
+        alloc dir := base
+        ready(run, dir, true)
+        for name in parts[:length(parts) - 1] {
+            dir := f"{dir}/{name}"
+            ready(run, dir, false)
+        }
+    }
+    alloc there := file_info(at)
+    if kind == "dir" {
+        if there == none { make_dir(at) }
+        ready(run, at, rest == "")
+        # One that was there has the rights that the user wants now, unless all of this is new.
+        if there == none or run.o.to != none { append(run.made, [at, e]) }
+        # Already here, if it can still be written to then: this may be cut off.
+        if there == none and e["mode"] & 0o300 == 0o300 { rights(run, at, e) }
+        return none
+    }
+    if there != none and there.kind == "dir" { panic("there is a folder with this name") }
+    if there != none and same(run, there, at, e) {
+        run.same += 1
+        return none
+    }
+    if there != none and not run.o.replace {
+        append(run.kept, at)
+        return none
+    }
+    if kind == "link" {
+        # What is there goes only when the link is made: a disk with FAT can have none.
+        alloc passing := passing_name(at)
+        make_link(save.text_of(e, "to"), passing)
+        try { file_rename(passing, at) } except e2 {
+            try { file_remove(passing) } except e3 { }
+            panic(store.reason(e2))
+        }
+        run.files += 1
+        return none
+    }
+    if kind != "file" { panic("it is of a kind that is not known here") }
+    write(run, at, e)
+    run.files += 1
+    run.bytes += e["size"]
+    if run.o.say != none and time_ms() - run.told >= 200 {
+        run.told := time_ms()
+        run.o.say(run.files, run.bytes, at)
+    }
+    return none
+}
+
+# Make sure that this is a directory. The one that everything goes into may be a link to one.
+proc ready(run, dir, first) {
+    if dir in run.dirs { return none }
+    alloc there := file_info(dir, first)
+    if there == none {
+        make_dir(dir)
+    } elif there.kind != "dir" {
+        panic(f"{dir} is {there.kind == "link" ? "a link" : "no folder"}")
+    } else {
+        # Left over from a time when the power went.
+        for name in read_dir(dir) { if str.starts_with(name, PASSING) and length(name) == length(PASSING) + 16 { file_remove(f"{dir}/{name}") } }
+    }
+    run.dirs[dir] := true
+    return none
+}
+
+# Whether what is there is what would be written.
+proc same(run, there, at, e) {
+    if there.kind != e["kind"] { return false }
+    if there.kind == "link" { return link_target(at) == save.text_of(e, "to") }
+    if there.kind != "file" or there.size != e["size"] { return false }
+    alloc h := none
+    try { h := file_open(at, "rb") } except e2 { return false }
+    try {
+        for name in run.s.parts_of(e) { if crypto.sha256_hex(save.piece(h, store.PIECE)) != name { return false } }
+    } finally { file_close(h) }
+    return true
+}
+
+proc write(run, at, e) {
+    alloc parts := run.s.parts_of(e)
+    alloc passing := passing_name(at)
+    alloc h := file_open(passing, "wb")
+    alloc open := true
+    try {
+        alloc size := 0
+        for name in parts {
+            alloc b := run.s.get(name)
+            run.s.o.write(h, b)
+            size += length(b)
+        }
+        if size != e["size"] { panic("a piece of it is missing in the backup") }
+        file_close(h)
+        open := false
+        rights(run, passing, e)
+        file_rename(passing, at)
+    } except e2 {
+        if open { try { file_close(h) } except e3 { } }
+        try { file_remove(passing) } except e3 { }
+        panic(store.reason(e2))
+    }
+    return none
+}
+
+# Its owner, who may read it, and its time. Only root can give files away, and a program that
+# runs as its owner must not become one that runs as somebody else.
+proc rights(run, at, e) {
+    alloc mode := e["mode"]
+    alloc now := file_info(at)
+    if [now.uid, now.gid] != e["owner"] {
+        alloc given := false
+        if run.root { try {
+            file_set_owner(at, e["owner"][0], e["owner"][1])
+            given := true
+        } except e2 { } }
+        if not given { mode := mode & 0o777 }
+    }
+    # A disk with FAT has no such things.
+    try { chmod(at, mode) } except e2 { run.plain += 1 }
+    try { file_set_mtime(at, e["time"]) } except e2 { }
+    return none
+}
+
+# --- checking -------------------------------------------------------------------------
+
+# Read everything. Returns {pieces, bad, versions}: for each version {nr, made, files, fault,
+# damaged}, with why it cannot be read at all, or the paths of files that are damaged in it.
+# What is damaged is written down, so that the next backup saves it again if it is still there.
+# say(done, of) hears how far it is, in pieces.
+proc check(s, say) {
+    alloc state := {}                           # by name of the piece: whether it is whole
+    alloc whole := proc(name) {
+        if not (name in state) {
+            state[name] := true
+            try { s.get(name) } except e { state[name] := false }
+            if say != none { say(length(state), length(s.index)) }
+        }
+        return state[name]
+    }
+    alloc out := []
+    for v in s.versions() {
+        alloc r := {nr: v.nr, made: "made" in v ? v.made : none, files: 0, fault: "fault" in v ? v.fault : "", damaged: []}
+        append(out, r)
+        if r.fault != "" { continue }
+        for f in v.folders {
+            for name in f["list"] { whole(name) }
+            alloc next := s.list_reader(f["list"], proc(name) { r.fault := "a part of its list of files is damaged" })
+            loop true {
+                alloc e := next()
+                if e == none { break }
+                if e["kind"] != "file" { continue }
+                r.files += 1
+                alloc fine := length([1 for name in "lists" in e ? e["lists"] : [] if not whole(name)]) == 0
+                if fine { fine := length([1 for name in s.parts_of(e) if not whole(name)]) == 0 }
+                if not fine { append(r.damaged, f"{save.text_of(f, "path")}/{save.text_of(e, "path")}") }
+            }
+        }
+    }
+    # Also what no version needs: the next one may, and would not write it again.
+    for name in [*dict_keys(s.index), *dict_keys(s.doubtful)] { whole(name) }
+    s.close()
+    s.keep_bad()
+    return {pieces: length(state), bad: length([1 for name, yes in state if not yes]), versions: out}
+}

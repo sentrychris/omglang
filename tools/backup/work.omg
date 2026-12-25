@@ -1,0 +1,227 @@
+;;;omg
+
+# tools/backup/work.omg
+#
+# What omg-backup does for the command (backup.omg) and for the window (talk.omg): one
+# version from the beginning to the end, and what there is on the disks that are plugged in.
+
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "../apps/files/bin.omg" as bin
+import "../unix/lib/cmd.omg" as cmd
+import "keep.omg" as keep
+import "save.omg" as save
+import "store.omg" as store
+import "words.omg" as words
+
+alloc PLACE := "Backups"                 # the directory on a stick that has them
+
+# Who this is, and which computer.
+proc who() {
+    alloc by := env_get("USER") ?? (env_get("USERNAME") ?? "")
+    try { by := cmd.name_of("/etc/passwd", user_ids().uid) } except e { }
+    alloc on := ""
+    if file_exists("/etc/hostname") {
+        try { on := bytes_to_string(cmd.lines_of(cmd.all_of("/etc/hostname"))[0]) } except e { }
+    }
+    return {by: by, on: on == "" ? "this computer" : on}
+}
+
+# Make a version in `dir`, and the backup too if there is none. `o` has
+#   folders, without     what is saved and what is left out. Without folders as the last time,
+#                        and the first time the home of the user
+#   thin                 whether old versions are forgotten after that
+#   warn(text)           hears that there may be too little room
+#   say(done, of, path)  hears how far it is, in bytes. May be none, as warn may
+#   store                what the store needs: store.usual()
+# Returns what save.save() does. An error says what is wrong in a sentence for the user.
+proc save_to(dir, o) {
+    alloc me := who()
+    alloc name := f"the files of {me.by} on {me.on}"
+    alloc about := {name: name, text: words.about(name), script: words.RECOVER, now: time_ms()}
+    alloc s := store.is_backup(dir) ? store.open(dir, o.store) : store.create(dir, about, o.store)
+    alloc last := save.last_time(s)
+    alloc folders := o.folders
+    alloc without := o.without
+    if length(folders) == 0 and last != none {
+        folders := last.folders
+        without := [*last.without, *[p for p in without if not (p in last.without)]]
+    }
+    if length(folders) == 0 {
+        if (env_get("HOME") ?? "") == "" { panic("which folder?") }
+        folders := [env_get("HOME")]
+    }
+    alloc how := {by: me.by, on: me.on, without: without, now: proc() { return time_ms() }, say: none}
+    alloc all := save.measure(s, folders, how)
+    alloc free := disk_space(dir).free
+    if all.read > free and o.warn != none { o.warn(f"there may be too little room: up to {size(all.read)} are new, and {size(free)} are free") }
+    if o.say != none { how.say := proc(files, bytes, path) { return o.say(bytes, all.bytes, path) } }
+    alloc r := none
+    try {
+        # It was damaged.
+        if store.about(dir) == none { s.write_about(about) }
+        r := save.save(s, folders, how)
+    } except e {
+        if not store.is_backup(dir) { panic("the disk with the backup is gone. The versions that are on it are as they were") }
+        # What was not finished is gone by now, so there may be some room again.
+        if str_find(str.to_lower(store.reason(e)), "no space left") >= 0 or disk_space(dir).free < 2 * store.PIECE {
+            make_room(s)
+            alloc there := length(s.versions()) > 0 ? "The versions that are there are as they were. To make room, remove some of them" : "This needs a larger one, or fewer folders"
+            panic(f"the disk is full. {there}")
+        }
+        panic(f"{store.reason(e)}. The versions that are there are as they were")
+    }
+    # What was found damaged in older versions.
+    try { s.keep_bad() } except e { }
+    # It is there, whatever happens now. While somebody reads the old ones stay until the next time.
+    if o.thin { try { forget(s, keep.old_ones(s.versions(), time_ms()), none) } except e { if o.warn != none { o.warn(f"old versions could not be forgotten: {store.reason(e)}") } } }
+    return r
+}
+
+# Returns how much room that made, or none when somebody gets files out of the backup just now,
+# and nothing was removed.
+proc forget(s, numbers, say) {
+    alloc room := 0
+    if length(numbers) == 0 { return room }
+    alloc done := keep.removing(s.dir, proc() {
+        # First, as nothing may go when this does not work: only what is damaged itself. Two
+        # of those could never go one after the other.
+        alloc needed := none
+        try { needed := s.needed(numbers) } except e {
+            for nr in numbers { if s.needs(s.version(nr), {}) == "" { panic(store.reason(e)) } }
+        }
+        for nr in numbers { s.forget_version(nr) }
+        s.settle()
+        if needed != none { room := s.clean(needed, say) }
+        s.keep_bad()
+    })
+    return done ? room : none
+}
+
+# After a version that did not fit: its pieces go, and those of others that were cut off.
+proc make_room(s) {
+    try { s.undo() } except e { }
+    try { keep.removing(s.dir, proc() { return s.clean(s.needed([]), none) }) } except e { }
+    return none
+}
+
+# Run `fn`, which reads files from the backup in `dir`, with its store.
+proc reading(dir, fn) {
+    return keep.reading(dir, proc() {
+        alloc s := store.open(dir, store.usual())
+        alloc r := fn(s)
+        # If something was damaged, the next version saves it again. While somebody else saves this
+        # is not written down, and found again another time.
+        if length(s.news) > 0 { try { keep.alone(dir, proc() { return s.keep_bad() }) } except e { } }
+        s.close()
+        return r
+    })
+}
+alloc IS_READ := "somebody is getting files out of this backup just now. Try it again after that"
+
+proc size(n) {
+    if n < 1000 { return n == 1 ? "1 byte" : f"{n} bytes" }
+    alloc unit := 1000
+    for name in ["kB", "MB", "GB", "TB"] {
+        if n < unit * 1000 or name == "TB" { return n < unit * 10 ? f"{n // unit}.{n % unit * 10 // unit} {name}" : f"{n // unit} {name}" }
+        unit *= 1000
+    }
+}
+
+# --- disks ----------------------------------------------------------------------------
+
+# Where disks that can be pulled out have their files: what is mounted in one of these.
+alloc TOPS := ["/media", "/run/media", "/mnt", "/Volumes"]
+proc disks() {
+    alloc out := []
+    for p in bin.mounts(true) { for top in TOPS { if str.starts_with(p, top + "/") and not (p in out) { append(out, p) } } }
+    return out
+}
+
+# Where the backup of this user belongs on such a disk. FAT cannot have all names.
+proc place_on(disk) {
+    alloc me := who()
+    alloc name := list_join([str_find("\\/:*?\"<>|", c) >= 0 or ascii(c) < 32 ? "-" : c for c in f"{me.by} on {me.on}"], "")
+    return f"{disk}/{PLACE}/{name}"
+}
+
+# The backups on a disk: those in PLACE, and any in a directory at its top.
+proc backups(disk) {
+    alloc out := []
+    for top in [f"{disk}/{PLACE}", disk] {
+        alloc names := []
+        try { names := is_dir(top) ? read_dir(top) : [] } except e { }
+        for name in names { if store.is_backup(f"{top}/{name}") { append(out, f"{top}/{name}") } }
+    }
+    return out
+}
+
+# Everything that the window shows: for each disk {at, free, size, place, backups}, and for
+# each backup {dir, name, mine, auto, versions}, the newest version last.
+proc look(all) {
+    alloc me := who()
+    alloc auto := by_itself()
+    alloc out := []
+    for disk in all {
+        try {
+            alloc room := disk_space(disk)
+            alloc d := {"at": disk, "free": room.free, "size": room.total, "place": place_on(disk), "backups": []}
+            for dir in backups(disk) {
+                alloc s := store.Store(dir, store.usual())
+                alloc versions := s.versions()
+                alloc last := none
+                for v in versions { if not ("fault" in v) { last := v } }
+                append(d["backups"], {
+                    "dir": dir, "name": name_of(dir), "auto": length([1 for a in auto if is_it(a) and a.dir == dir]) > 0,
+                    "mine": last == none ? dir == d["place"] : last.by == me.by and last.on == me.on,
+                    "versions": [short(v) for v in versions]
+                })
+            }
+            append(out, d)
+        } except e { }                       # it was pulled out just now
+    }
+    return out
+}
+proc short(v) {
+    if "fault" in v { return {"nr": v.nr, "fault": v.fault} }
+    alloc files := 0
+    alloc bytes := 0
+    for f in v.folders {
+        files += f["files"]
+        bytes += f["bytes"]
+    }
+    return {"nr": v.nr, "made": v.made, "files": files, "bytes": bytes, "left_out": v.left_out, "folders": [save.text_of(f, "path") for f in v.folders]}
+}
+proc name_of(dir) {
+    alloc a := store.about(dir)
+    return a != none and "name" in a and type_of(a["name"]) == 4 ? a["name"] : path.basename(dir)
+}
+
+# --- backups that are made without asking -----------------------------------------------
+
+# Whenever one of these is plugged in, the desktop makes a new version
+# (tools/desktop/shell/backups.omg). Each is {dir, id}: where it is, and which one. A stranger's
+# stick can have the same name and the same directories, but it does not get the files.
+proc list_file() {
+    alloc home := env_get("XDG_CONFIG_HOME") ?? ""
+    if home == "" { home := f"{env_get("HOME") ?? ""}/.config" }
+    return f"{home}/omg-backup.json"
+}
+proc by_itself() {
+    try { return [{dir: a["dir"], id: a["id"]} for a in json.parse(read_file(list_file()))["auto"] if type_of(a["dir"]) == 4 and type_of(a["id"]) == 4 and a["id"] != ""] } except e { return [] }
+}
+# Whether it is plugged in.
+proc is_it(a) { return store.id_of(a.dir) == a.id }
+
+proc set_by_itself(dir, on) {
+    alloc id := store.id_of(dir)
+    if id == "" and on { panic("backup.json in it is damaged. Make a new version first") }
+    alloc all := [{"dir": a.dir, "id": a.id} for a in by_itself() if a.dir != dir or a.id != id]
+    if on { append(all, {"dir": dir, "id": id}) }
+    alloc file := list_file()
+    make_dir(path.dirname(file))
+    alloc h := file_open(file + ".new", "wb")
+    try { file_write(h, string_bytes(json.stringify({"auto": all}) + "\n")) } finally { file_close(h) }
+    return file_rename(file + ".new", file)
+}

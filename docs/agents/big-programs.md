@@ -27,6 +27,7 @@ General rules for all of them:
 | Path | What |
 | ---- | ---- |
 | `tools/unix/` | the commands of OMG OS, from `ls` to `awk`: see its [README](../../tools/unix/README.md). Suite: `tests/run.sh unix` |
+| `tools/backup/` | `omg-backup`, older versions of files on a stick: see its [README](../../tools/backup/README.md). What is on a stick must stay readable for ever, by `recover.py` too. Suites: `tests/run.sh backup os-backup` |
 | `tools/json.omg`, `base64.omg`, `tmpl.omg`, `md2html.omg` | format tools |
 | `tools/nano.omg` | a terminal editor (raw-mode keyboard, a sidebar) |
 | `tools/dev/omg-fmt.omg`, `omg-bundle.omg`, `omg-deps.omg` | formatter, import inliner, import tree |

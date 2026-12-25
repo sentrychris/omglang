@@ -62,6 +62,7 @@ BESIDE=(
     archives
     installer
     sticks
+    backup
     gb
     gba
     process
@@ -76,6 +77,7 @@ BESIDE=(
     os-unix
     os-install
     os-sticks
+    os-backup
     os-self
     os-net
     web
