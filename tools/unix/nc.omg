@@ -1,0 +1,184 @@
+;;;omg
+
+# nc: carries bytes between a connection and standard input and output. To see what
+# a server says, to send a file to another machine, to try whether a port is open.
+
+import "../lib/address.omg" as address
+import "lib/cmd.omg" as cmd
+import "lib/nets.omg" as nets
+import "std/str" as str
+
+cmd.st.usage := "[-v] [-z] [-C] [-d] [-n] [-w SECONDS] [-q SECONDS] HOST PORT[-PORT]...\n       nc -l [-k] [-4|-6] [ADDRESS] PORT\n       nc [-l] -U SOCKET"
+
+alloc PIECE := 65536
+alloc o := {}
+
+proc main() {
+    alloc given := cmd.options("lkvzCdnw:q:p:U46htu", {help: "h"})
+    for key in dict_keys(given) { o[key] := given[key] }
+    if o.h > 0 { cmd.help() }
+    if o.u > 0 { cmd.fail("only TCP so far, no UDP") }
+    o.wait := o.w == none ? -1 : cmd.number(o.w, "a time in seconds") * 1000
+    o.last := o.q == none ? -1 : o.q == "-1" ? -1 : cmd.number(o.q, "a time in seconds") * 1000
+    alloc rest := o.rest
+    if o.p != none {
+        if o.l == 0 { cmd.fail("which port this end has cannot be chosen, only with -l") }
+        append(rest, o.p)
+    }
+    if o.k > 0 and o.l == 0 { cmd.bad_usage("-k goes with -l") }
+    if o.U > 0 {
+        if length(rest) != 1 or o.z > 0 { cmd.bad_usage("-U needs the name of a socket") }
+        cmd.st.code := o.l > 0 ? 0 : 1
+        return o.l > 0 ? listen("unix:" + rest[0], 0) : talk_to("unix:" + rest[0], 0)
+    }
+    if o.l > 0 {
+        if length(rest) < 1 or length(rest) > 2 or o.z > 0 { cmd.bad_usage("which port?") }
+        alloc host := length(rest) == 2 ? rest[0] : o["4"] > 0 ? "0.0.0.0" : "::"
+        return listen(host, port(rest[length(rest) - 1]))
+    }
+    if length(rest) < 2 { cmd.bad_usage(length(rest) == 0 ? "to which host?" : "to which port?") }
+    alloc b := address.read(rest[0])
+    if o["4"] > 0 and (b == none or length(b) == 16) or o["6"] > 0 and (b == none or length(b) == 4) {
+        cmd.fail(f"-{o["4"] > 0 ? 4 : 6} needs such an address, names are looked up for both kinds")
+    }
+    # The answer is whether any of them could be reached.
+    cmd.st.code := 1
+    for text in rest[1:] {
+        alloc dash := str_find(text, "-")
+        alloc ends := dash > 0 and cmd.digits(text[:dash]) ? [port(text[:dash]), port(text[dash + 1:])] : [port(text), port(text)]
+        for p in (ends[0] < ends[1] ? ends[0]..=ends[1] : ends[1]..=ends[0]) { talk_to(rest[0], p) }
+    }
+    return none
+}
+
+proc port(text) {
+    if cmd.digits(text) {
+        if length(text) > 5 or int(text) > 65535 or int(text) < 1 { cmd.fail(f"there is no port {text}, they go from 1 to 65535") }
+        return int(text)
+    }
+    alloc services := nets.services()
+    for key in dict_keys(services) {
+        if key[0] == "t" and services[key] == text { return int(key[1:]) }
+    }
+    cmd.fail(f"no port has the name {text}")
+}
+
+proc tell(text) {
+    if o.v > 0 { cmd.to_stderr(text + "\n") }
+    return none
+}
+
+proc named(host, p) {
+    if str.starts_with(host, "unix:") { return host[5:] }
+    alloc services := o.n > 0 ? {} : nets.services()
+    return f"{host} port {p}" + (has_key(services, f"t{p}") ? f" ({services[f"t{p}"]})" : "")
+}
+
+proc talk_to(host, p) {
+    alloc h := none
+    try {
+        h := tcp_connect(host, p, o.wait)
+    } except e {
+        if o.z == 0 or o.v > 0 { cmd.to_stderr(f"nc: {named(host, p)}: {cmd.why(e)}\n") }
+        return none
+    }
+    cmd.st.code := 0
+    tell(f"Connected to {named(host, p)}.")
+    if o.z == 0 { carry(h) }
+    tcp_close(h)
+    return none
+}
+
+proc listen(host, p) {
+    alloc l := none
+    try {
+        l := tcp_listen(host, p)
+    } except e {
+        # IPv6 can be switched off.
+        if host != "::" or o["6"] > 0 { cmd.fail(f"{named(host, p)}: {cmd.why(e)}") }
+        try { l := tcp_listen("0.0.0.0", p) } except again { cmd.fail(f"{named("0.0.0.0", p)}: {cmd.why(again)}") }
+    }
+    tell(f"Waiting at {p == 0 ? host[5:] : tcp_local(l)}.")
+    loop true {
+        alloc h := tcp_accept(l)
+        # Nobody else gets in, unless we are to wait for more.
+        if o.k == 0 { tcp_close(l) }
+        tell(f"{p == 0 ? "Somebody" : tcp_peer(h)} is connected.")
+        carry(h)
+        tcp_close(h)
+        if o.k == 0 { return none }
+    }
+}
+
+# Bytes with \r\n where there was \n.
+proc with_cr(b) {
+    alloc out := []
+    alloc from := 0
+    for i, c in b {
+        if c == 10 and (i == 0 or b[i - 1] != 13) {
+            append(out, b[from:i])
+            append(out, to_bytes([13, 10]))
+            from := i + 1
+        }
+    }
+    append(out, b[from:])
+    return cmd.join(out)
+}
+
+# Both ways at once: the other side may stop to read until we have read what it says.
+proc carry(h) {
+    tcp_nonblocking(h, true)
+    alloc in_ := o.d > 0 ? none : cmd.stdin()
+    alloc left := to_bytes([])          # was read, and has not been sent yet
+    alloc at := 0
+    alloc hears := true
+    alloc until := none                 # when to stop after the end of standard input
+    alloc quiet := clock_ms()
+    loop true {
+        alloc reads := hears ? [h] : []
+        if in_ != none and at == length(left) { append(reads, in_) }
+        alloc writes := at < length(left) ? [h] : []
+        if length(reads) + length(writes) == 0 { break }
+        alloc stop := o.wait >= 0 ? quiet + o.wait : none
+        if until != none and at == length(left) and (stop == none or until < stop) { stop := until }
+        alloc ready := tcp_poll(reads, writes, stop == none ? -1 : stop > clock_ms() ? stop - clock_ms() : 0)
+        if length(ready[0]) + length(ready[1]) == 0 {
+            if stop != none and clock_ms() >= stop { break }
+            continue
+        }
+        quiet := clock_ms()
+        if h in ready[0] {
+            alloc b := false
+            try { b := tcp_read(h, PIECE) } except e { break }
+            if b != false {
+                if length(b) == 0 {
+                    hears := false
+                    # Somebody who called has nothing more to say.
+                    if o.l > 0 and at == length(left) { break }
+                } else {
+                    cmd.put(b)
+                    cmd.flush()
+                }
+            }
+        }
+        if in_ != none and in_ in ready[0] {
+            left := cmd.piece(in_)
+            at := 0
+            if length(left) == 0 {
+                cmd.close(in_)
+                in_ := none
+                until := o.last < 0 ? none : clock_ms() + o.last
+            } elif o.C > 0 {
+                left := with_cr(left)
+            }
+        }
+        if at < length(left) {
+            try { at += tcp_write(h, left, at) } except e { break }
+        }
+    }
+    tcp_nonblocking(h, false)
+    if in_ != none { cmd.close(in_) }
+    return none
+}
+
+cmd.run("nc", main)
