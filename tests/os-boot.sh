@@ -502,6 +502,13 @@ osb_programs() {
     osb_expect "what is typed while a program runs that does not read it is the next command" "eval emit 5*5" '^\[TERM\] 25$'
     osb_seen "and it has a prompt of its own" '^\[TERM\] omg@bare:/$ eval emit 5\*5$'
 
+    local word
+    for word in help ls cd pwd clear ps mem lscpu lspci lsusb acpi lsdisk mount e820 uptime cpu info audio date theme; do
+        osb_type "$word"
+    done
+    osb_expect "each command of the shell answers" "eval emit 6*9" '^\[TERM\] 54$'
+    osb_expect "df knows the memory that programs share" "df" '^\[TERM\] /dev/shm: in memory, [0-9]* MiB of [0-9]* MiB free$'
+
     osb_type "utest echo"
     osb_wait '^\[TERM\] omg@bare:/$ utest echo$'
     osb_type "first line"
@@ -996,7 +1003,7 @@ osb_part_programs() {
 section "OMG-OS: programs"
 osb_programs > "$OSB_W/programs.res"
 osb_log="$OSB_W/programs.log"
-osb_report programs 20
+osb_report programs 22
 
 osb_time=$(sed -n 's/^\[TERM\] Time (UTC): \(.*[0-9]\)\r*$/\1/p' "$osb_log" | head -n 1)
 osb_late=$(($(date -u +%s) - $(date -u -d "$osb_time" +%s 2>/dev/null || echo 0)))
