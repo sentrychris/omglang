@@ -1147,19 +1147,31 @@ proc pp_call_argc(name, funcs) {
     return -1
 }
 
+# An instruction from which another is reached with a different depth
+# than before, or -1. Only a miscounted intrinsic call can do that.
+alloc pp_uneven := -1
+
 proc pp_depths(code, lo, hi, funcs) {
     alloc depth := list_repeat(-1, hi - lo)
+    pp_uneven := -1
     alloc work := [lo, 0]
     loop length(work) > 0 {
         alloc n := length(work)
         alloc d := work[n - 1]
         alloc i := work[n - 2]
         work := work[0:n - 2]
+        alloc from := i
+        alloc stop := false
         loop i < hi and depth[i - lo] < 0 {
+            if d < 0 {
+                # More taken than there was: rw_check_balance reports it.
+                depth[i - lo] := -2
+                break
+            }
             depth[i - lo] := d
+            from := i
             alloc instr := code[i]
             alloc op := instr[0]
-            alloc stop := false
             if op == "PUSH_INT" or op == "PUSH_STR" or op == "PUSH_BOOL" or op == "PUSH_NONE" or op == "PUSH_FLOAT_BITS" or op == "LOAD" {
                 d := d + 1
             } elif op == "STORE" or op == "STORE_LOCAL" or op == "POP" or op == "EMIT" or op == "ASSERT" or op == "INDEX" {
@@ -1204,6 +1216,9 @@ proc pp_depths(code, lo, hi, funcs) {
                 break
             }
             i := i + 1
+        }
+        if stop == false and i < hi and depth[i - lo] >= 0 and depth[i - lo] != d {
+            pp_uneven := from
         }
     }
     return depth
@@ -1296,6 +1311,9 @@ proc symbols() {
 #   * lists, dicts, indexing, builtins, closures, emit, try and raise
 #     do not exist and are refused at build time.
 #
+# docs/12-raw-mode.md describes it all for the people who write it; a
+# new intrinsic goes into the table there as well.
+#
 # Calling convention: arguments are pushed left to right, the caller
 # removes them, the result comes back in RAX. RBX and R12-R15 are not
 # touched by generated code, except that __wincall borrows R12.
@@ -1330,7 +1348,13 @@ alloc RW_INTRINSICS := {
     __rdtsc: 0, __lidt: 1, __lgdt: 1,
     __read_cr2: 0, __read_cr3: 0, __write_cr3: 1, __invlpg: 1,
     __get_rflags: 0, __io_wait: 0,
-    __cpuid: 3, __memcpy32: 3, __memcpy64: 3, __memset32: 3
+    __cpuid: 3, __memcpy32: 3, __memcpy64: 3, __memset32: 3,
+    __rdmsr: 1, __wrmsr: 2,
+    __read_cr0: 0, __write_cr0: 1, __read_cr4: 0, __write_cr4: 1,
+    __ltr: 1, __swapgs: 0, __fxsave: 1, __fxrstor: 1,
+    __insw: 3, __outsw: 3,
+    __xchg: 2, __cmpxchg: 3, __xadd: 2, __mfence: 0,
+    __addr: 1
 }
 
 alloc RK_CONST := 0     # [kind, value]
@@ -1368,7 +1392,7 @@ proc rw_fail(msg) {
     if rw_at < length(rw_lines) {
         where := " (" + rw_files[rw_lines[rw_at][0]] + ":" + rw_lines[rw_at][1] + ")"
     }
-    gen_fail("runtime proc " + rw_fn + where + ": " + msg)
+    gen_fail("proc " + rw_fn + where + ": " + msg)
 }
 
 proc rw_is_const_name(name) {
@@ -1381,6 +1405,26 @@ proc rw_is_const_name(name) {
         i := i + 1
     }
     return true
+}
+
+# `for i in a..b` starts by checking that both bounds are Ints. Every
+# value is one here, so the check always succeeds: take it out, and with
+# it the only way to reach the code that raises.
+proc rw_drop_range_checks(n) {
+    alloc i := 0
+    loop i + 4 < n {
+        if rw_code[i][0] == "LOAD" and rw_code[i + 1][0] == "BUILTIN" and rw_code[i + 1][1][0] == "type_of" {
+            if rw_code[i + 2][0] == "PUSH_INT" and rw_code[i + 2][1] == 2 and rw_code[i + 3][0] == "EQ" and rw_code[i + 4][0] == "JUMP_IF_FALSE" {
+                alloc k := i
+                loop k < i + 5 {
+                    rw_code[k] := ["NOP", 0]
+                    k := k + 1
+                }
+            }
+        }
+        i := i + 1
+    }
+    return false
 }
 
 # Take in the runtime unit: find its constants and globals, give every
@@ -1398,6 +1442,7 @@ proc rw_setup(parsed) {
     rw_queue := []
     rw_stack := list_repeat(0, 256)
     alloc n := length(rw_code)
+    rw_drop_range_checks(n)
     rw_main_end := n
     alloc i := 0
     loop i < n {
@@ -1669,23 +1714,26 @@ proc rw_add_sub(is_add) {
     alloc op := ALU_SUB
     if is_add { op := ALU_ADD }
     if r[0] == RK_CONST {
-        alloc d := r[1]
-        if is_add == false { d := 0 - d }
-        if x_fits32(le[2] + d) {
-            le[2] := le[2] + d
-        } else {
-            x_lea(lr, lr, le[2])
+        # Fold it into the displacement if both that and the constant's
+        # negation (of -2 ** 31, say) still fit in 32 bits.
+        alloc d := le[2] + r[1]
+        if is_add == false { d := le[2] - r[1] }
+        if x_fits32(d) {
             le[2] := d
+        } else {
+            x_alu_ri(op, lr, r[1])
         }
     } elif r[0] == RK_MEM {
         x_alu_rm(op, lr, r[1], r[2])
     } else {
-        x_alu_rr(op, lr, r[1])
-        if is_add {
-            le[2] := le[2] + r[2]
+        alloc d := le[2] + r[2]
+        if is_add == false { d := le[2] - r[2] }
+        if x_fits32(d) {
+            le[2] := d
         } else {
-            le[2] := le[2] - r[2]
+            x_lea(r[1], r[1], r[2])
         }
+        x_alu_rr(op, lr, r[1])
     }
     rw_sp := rw_sp - 1
     return false
@@ -2472,6 +2520,107 @@ proc rw_intrinsic(name) {
         x_bytes2(243, 171)              # 0xF3 0xAB: rep stosd
         return rw_push([RK_CONST, 0])
     }
+    if name == "__rdmsr" {
+        rw_take_fixed([RCX])
+        x_bytes2(15, 50)                # 0x0F 0x32: rdmsr
+        x_shl_i(RDX, 32)
+        x_alu_rr(ALU_OR, RAX, RDX)
+        return rw_push([RK_REG, RAX, 0])
+    }
+    if name == "__wrmsr" {
+        rw_take_fixed([RCX, RAX])
+        x_mov_rr(RDX, RAX)
+        x_shr_i(RDX, 32)
+        x_bytes2(15, 48)                # 0x0F 0x30: wrmsr
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__read_cr0" {
+        rw_flush()
+        x_bytes3(15, 32, 192)           # 0x0F 0x20 0xC0: mov rax, cr0
+        return rw_push([RK_REG, RAX, 0])
+    }
+    if name == "__write_cr0" {
+        rw_take_fixed([RAX])
+        x_bytes3(15, 34, 192)           # 0x0F 0x22 0xC0: mov cr0, rax
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__read_cr4" {
+        rw_flush()
+        x_bytes3(15, 32, 224)           # 0x0F 0x20 0xE0: mov rax, cr4
+        return rw_push([RK_REG, RAX, 0])
+    }
+    if name == "__write_cr4" {
+        rw_take_fixed([RAX])
+        x_bytes3(15, 34, 224)           # 0x0F 0x22 0xE0: mov cr4, rax
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__ltr" {
+        rw_take_fixed([RAX])
+        x_bytes3(15, 0, 216)            # 0x0F 0x00 0xD8: ltr ax
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__swapgs" {
+        rw_flush()
+        x_bytes3(15, 1, 248)            # 0x0F 0x01 0xF8: swapgs
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__fxsave" {
+        # The 512 bytes at the address, which must be a multiple of 16.
+        rw_take_fixed([RAX])
+        x_byte(72)
+        x_bytes3(15, 174, 0)            # 0x48 0x0F 0xAE 0x00: fxsave64 [rax]
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__fxrstor" {
+        rw_take_fixed([RAX])
+        x_byte(72)
+        x_bytes3(15, 174, 8)            # 0x48 0x0F 0xAE 0x08: fxrstor64 [rax]
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__insw" {
+        rw_take_fixed([RDX, RDI, RCX])
+        x_bytes3(243, 102, 109)         # 0xF3 0x66 0x6D: rep insw
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__outsw" {
+        rw_take_fixed([RDX, RSI, RCX])
+        x_bytes3(243, 102, 111)         # 0xF3 0x66 0x6F: rep outsw
+        return rw_push([RK_CONST, 0])
+    }
+    if name == "__addr" {
+        # The address of a variable: it is still waiting to be read.
+        alloc e := rw_stack[rw_sp - 1]
+        if e[0] != RK_MEM or (e[1] != RBP and e[1] != BSS) {
+            rw_fail("__addr needs the name of a variable")
+        }
+        rw_stack[rw_sp - 1] := [RK_ADDR, e[1], e[2]]
+        return false
+    }
+    # Atomic operations on the 64-bit word at an address. Each is a full
+    # barrier and gives the word as it was before.
+    if name == "__xchg" {
+        rw_take_fixed([RCX, RAX])
+        x_bytes3(72, 135, 1)            # 0x48 0x87 0x01: xchg [rcx], rax
+        return rw_push([RK_REG, RAX, 0])
+    }
+    if name == "__cmpxchg" {
+        # (address, expected, new): stores `new` if the word is `expected`.
+        rw_take_fixed([RCX, RAX, RDX])
+        x_bytes2(240, 72)
+        x_bytes3(15, 177, 17)           # 0xF0 0x48 0x0F 0xB1 0x11: lock cmpxchg [rcx], rdx
+        return rw_push([RK_REG, RAX, 0])
+    }
+    if name == "__xadd" {
+        rw_take_fixed([RCX, RAX])
+        x_bytes2(240, 72)
+        x_bytes3(15, 193, 1)            # 0xF0 0x48 0x0F 0xC1 0x01: lock xadd [rcx], rax
+        return rw_push([RK_REG, RAX, 0])
+    }
+    if name == "__mfence" {
+        rw_flush()
+        x_bytes3(15, 174, 240)          # 0x0F 0xAE 0xF0: mfence
+        return rw_push([RK_CONST, 0])
+    }
     rw_fail("intrinsic " + name + " is not implemented")
 }
 
@@ -2521,12 +2670,41 @@ proc rw_store(name) {
     return false
 }
 
+# A CALL does not say how many arguments it was written with. For a proc
+# the front end has counted them; for an intrinsic nobody has, and one
+# too few takes a value that is not there, one too many leaves a value
+# behind. The last statement that started with an empty stack is the one
+# to blame.
+proc rw_check_balance(depths, lo, hi) {
+    alloc start := lo
+    alloc i := lo
+    loop i < hi {
+        alloc d := depths[i - lo]
+        alloc op := rw_code[i][0]
+        if d == 0 {
+            start := i
+        }
+        alloc wrong := d == -2 or i == pp_uneven or (d >= 0 and op == "RET" and d != 1)
+        if d >= 0 and op == "TCALL" {
+            alloc argc := pp_call_argc(rw_code[i][1], rw_funcs)
+            wrong := argc >= 0 and d != argc
+        }
+        if wrong {
+            rw_at := start
+            rw_fail("an intrinsic is called with the wrong number of arguments")
+        }
+        i := i + 1
+    }
+    return false
+}
+
 # Compile instructions [lo, hi) as one proc with the given parameters.
 proc rw_body(name, params, lo, hi, label) {
     rw_fn := name
     pp_raw := true
     pp_run(rw_code, lo, hi)
     alloc depths := pp_depths(rw_code, lo, hi, rw_funcs)
+    rw_check_balance(depths, lo, hi)
     alloc targets := pp_targets(rw_code, lo, hi)
     alloc jl := {}                 # instruction index -> label
     for t in dict_keys(targets) {
@@ -2634,7 +2812,7 @@ proc rw_body(name, params, lo, hi, label) {
             rw_divide(true, true)
         } elif op == "NEG" {
             alloc e := rw_stack[rw_sp - 1]
-            if e[0] == RK_CONST {
+            if e[0] == RK_CONST and e[1] >= -9223372036854775807 {
                 rw_stack[rw_sp - 1] := [RK_CONST, 0 - e[1]]
             } else {
                 x_neg(rw_reg(rw_sp - 1))
@@ -2733,7 +2911,9 @@ proc rw_body(name, params, lo, hi, label) {
             x_leave()
             x_ret()
         } else {
-            rw_fail(op + " is not available in the runtime")
+            alloc what := op
+            if op == "BUILTIN" { what := "the builtin " + instr[1][0] }
+            rw_fail(what + " is not available in raw mode")
         }
         i := i + 1
     }
@@ -6989,6 +7169,51 @@ proc generate(program, runtime, os, source_path) {
     gen_fail("unknown target " + os)
 }
 
+# A Linux executable from a program written in raw mode: no runtime, no
+# start-up beyond the globals' initialisers, nothing in the file but
+# what the program reaches. `main` is called with the address the
+# process's stack started at (the argument count is there, then the
+# argument pointers) if it takes a parameter, and its result is the exit
+# code. Everything else goes through __syscall.
+proc generate_raw(parsed) {
+    x_reset()
+    gen_strs := {}
+    gen_f64s := {}
+    gen_syms := {}
+    gen_symtab := []
+    gen_trig := -1
+    gen_ffi_cb_tramp := -1
+    gen_os := "linux"
+    pe_imports := []
+    pe_import_ix := {}
+    rw_setup(parsed)
+    if has_key(rw_funcs, "main") == false or length(rw_funcs["main"][0]) > 1 {
+        gen_fail("a raw-mode program needs a proc main() or main(stack)")
+    }
+    alloc entry := x_new_label()
+    x_bind(entry)
+    append(gen_symtab, x_here())
+    append(gen_symtab, "_start")
+    x_mov_ri(RBP, 0)
+    x_call(rw_init_label)
+    if length(rw_funcs["main"][0]) == 1 {
+        x_mov_rr(RAX, RSP)
+        x_push(RAX)
+    }
+    x_call(rw_need("main"))
+    x_mov_rr(RDI, RAX)
+    x_mov_ri(RAX, 231)                  # exit_group
+    x_syscall()
+    gen_syms["code"] := ["label", entry]
+    gen_syms["data"] := [DATA, 0]
+    gen_syms["bss"] := [BSS, 0]
+    rw_emit_init()
+    rw_emit_pending()
+    return elf_image(entry)
+}
+
+alloc ISR_VECTORS := 256
+
 # Flat 64-bit bare-metal x86-64 kernel image generator.
 # `kernel_parsed` is [code, funcs, src_files, src_lines] from bytecode.parse.
 # `load_addr` is the physical/virtual address where byte 0 of the returned image
@@ -7027,28 +7252,26 @@ proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
     alloc isr_tbl_off := -1
     alloc isr_labels := []
     if isr_dispatch_name != "" {
-        # Reserve 48 qwords (384 bytes) in x_data for ISR stub addresses.
+        # 256 stub addresses, filled in after linking.
         x_data_align(8)
         isr_tbl_off := length(x_data)
-        alloc v := 0
-        loop v < 48 {
-            x_data_u64(0)
-            v := v + 1
-        }
+        x_data_bytes(bytes_repeat(0, 8 * ISR_VECTORS))
         gen_syms["isr_table"] := [DATA, isr_tbl_off]
 
-        # Emit 48 hardware ISR stubs (vectors 0..47) and isr_common.
+        # One stub for each interrupt vector, and what they share.
         alloc isr_common := x_new_label()
-        v := 0
-        loop v < 48 {
+        gen_syms["isr_common"] := ["label", isr_common]
+        alloc v := 0
+        loop v < ISR_VECTORS {
             alloc lbl := x_new_label()
             append(isr_labels, lbl)
             x_bind(lbl)
-            alloc has_err := (v == 8) or (v >= 10 and v <= 14) or (v == 17) or (v == 21)
+            # The exceptions for which the processor pushes an error code.
+            alloc has_err := v == 8 or (v >= 10 and v <= 14) or v == 17 or v == 21 or v == 29 or v == 30
             if has_err == false {
-                x_bytes2(106, 0)        # 0x6A 0x00: push 0 (dummy error code)
+                x_push_i(0)             # an error code for the others
             }
-            x_bytes2(106, v)            # 0x6A v: push vector number
+            x_push_i(v)
             x_jmp(isr_common)
             v := v + 1
         }
@@ -7114,7 +7337,7 @@ proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
     if isr_dispatch_name != "" {
         isr_table_addr := data_addr + isr_tbl_off
         alloc v := 0
-        loop v < 48 {
+        loop v < ISR_VECTORS {
             alloc addr := code_addr + x_label_pos(isr_labels[v])
             alloc off := isr_tbl_off + v * 8
             alloc b := 0

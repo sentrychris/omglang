@@ -66,6 +66,7 @@ bin/omg                             # REPL
 bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
 bin/omg --build foo.omg foo --target c   # through cc
+bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md)
 bin/omg --emit-c foo.omg foo.c      # C source
 bin/omg --emit-js foo.omg foo.js    # JavaScript (node foo.js)
 bin/omg --compile foo.omg foo.omgb  # bytecode only
@@ -130,7 +131,7 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
 | `tests/` | Bash suites, the conformance corpus, fixtures. See `tests/README.md` |
 | `examples/` | Small programs, `games/` (terminal games) |
 | `tools/` | Large programs in OMG: unix tools, HTTP server, SQL database, video player, web browser with its own JavaScript engine and TLS, the `nano` editor |
-| `docs/` | The human manual, numbered `01` to `11`; `docs/adr/` decisions, `docs/engineering/` dated notes |
+| `docs/` | The human manual, numbered `01` to `12`; `docs/adr/` decisions, `docs/engineering/` dated notes |
 | `benchmarks/` | Two runners, 13 programs and a set of micro-benchmarks, and results worth keeping |
 | `ROADMAP.md`, `BACKLOG.md`, `STATUS.md`, `ARCHITECTURE.md`, `CHANGELOG.md` | The [engineering records](docs/adr/0001-engineering-records.md) |
 | `rust/` | Frozen Rust runtime. Do not touch |
