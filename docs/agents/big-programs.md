@@ -210,7 +210,11 @@ file is for.
   before changing it, and compare with tmux (`tests/term/tmux.py`).
 - What a program writes into a terminal must never come back as if the
   user had typed it: answers hold numbers, not text it has chosen.
-- Suites: `tests/run.sh edit term`.
+- The settings (`settings/`) write one file,
+  `~/.config/omg/desktop.toml`; `tools/desktop/settings.omg` reads and
+  changes it for all programs. A new setting goes there first, with a
+  check of its value.
+- Suites: `tests/run.sh edit term settings`.
 
 ## Desktop: `tools/desktop/`
 

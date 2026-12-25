@@ -68,7 +68,7 @@ if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
 else
     mkdir -p "$DT"
     # Its secrets go there, and the letters are the same everywhere.
-    export XDG_RUNTIME_DIR="$DT" OMG_FONTS="$REPO_ROOT/tools/draw/fonts"
+    export XDG_RUNTIME_DIR="$DT" XDG_CONFIG_HOME=/nowhere OMG_FONTS="$REPO_ROOT/tools/draw/fonts"
 
     assert_eq "omg --check finds nothing wrong" "" \
         "$("$OMG_NATIVE" --check tools/desktop/server/server.omg 2>&1; "$OMG_NATIVE" --check tests/desktop/protocol.omg 2>&1)"

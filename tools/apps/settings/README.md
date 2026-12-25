@@ -1,0 +1,47 @@
+# Settings
+
+A window for the settings of [the desktop](../../desktop/README.md): how
+it looks, the keyboard, date and time, and what computer this is.
+
+```sh
+bin/omg --build tools/apps/settings/settings.omg settings
+./settings                    # or: ./settings keys
+```
+
+On the desktop it opens from the launcher, or from the menu of the right
+mouse button on the background.
+
+| Page | |
+| ---- | - |
+| Look (`look`) | Light or dark, the size of everything from 100 % to 300 %, a colour or a picture for the background |
+| Keyboard (`keys`) | What is printed on the keys, and which programs the logo key starts together with another one |
+| Date and time (`time`) | 24 or 12 hours, and the time zone, by the name of a place |
+| This computer (`about`) | The system, the processor, the memory, and since when it is on |
+
+A change counts at once. It is written to `~/.config/omg/desktop.toml`,
+where the window server and the shell see it within a second. The rest
+of that file stays as it is, with its comments, and when somebody changes
+it by hand, this window shows that too. If the file is written in a way
+that the program does not know, it says so and leaves it alone.
+
+| File | |
+| ---- | - |
+| [`settings.omg`](settings.omg) | Opens the window |
+| [`window.omg`](window.omg) | The pages, and what a change does |
+| [`colors.omg`](colors.omg) | Squares of colour to choose from |
+| [`computer.omg`](computer.omg) | What `/proc` and `/etc` say about the computer |
+
+## Limits
+
+- The date and the time themselves cannot be set.
+- There are no pages for sound, the network and users yet. They come with
+  the parts of the system that they are about.
+- Programs that are open keep their theme and scale until they are
+  started again.
+- Time zones come from the system's own list where it has one, and from
+  a table in [`tools/lib/zones.omg`](../../lib/zones.omg) where not. The
+  table knows how clocks go from now on, not how they went in the past.
+- Linux and OMG OS only, like the desktop.
+
+Tests: `tests/run.sh settings`, and `desktop-shell` for what the desktop
+does with the file.

@@ -10,6 +10,7 @@ What comes next: lane G of the [backlog](../../BACKLOG.md).
 | ---- | ---------- |
 | [`server/`](server/) | The window server |
 | [`shell/`](shell/) | Bar, launcher, background and messages |
+| [`settings.omg`](settings.omg) | What the user wants: read by the server and the shell, written by [`tools/apps/settings`](../apps/settings/README.md) |
 | [`usr/`](usr/) | The desktop's part of `/usr` on OMG OS: its programs for the launcher, and the service that starts it |
 | [`x11.omg`](x11.omg) | For programs that `window_open` is too little for: a connection to the window server, and the calls to use it |
 | [`notify.omg`](notify.omg), [`notify-send.omg`](notify-send.omg) | Messages to the user, from a program or a script |
@@ -41,7 +42,7 @@ desktop.
 | `--screen` | Use the whole screen of the machine: `/dev/fb0`, and the mouse and keyboard in `/dev/input` |
 | | With neither, the picture stays in memory, which is for tests |
 | `--size WxH` | How large the screen is, 1024x768 unless said otherwise. With `--screen` the machine decides |
-| `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` or `fr` |
+| `--layout NAME` | What is printed on the keys: `us`, `gb`, `de` or `fr`. One in the [settings](#settings) goes before |
 | `--display N` | The number of the display; the first free one from 20 on |
 | `--script FILE` | Take mouse and keyboard from a file. [`script.omg`](server/script.omg) lists the steps |
 | `--run COMMAND ...` | Start this program too. Must come last |
@@ -141,6 +142,7 @@ out, both end.
   brings it to the front, or minimises it when it is there already; the
   right button opens a menu. What does not fit is in a list at the end.
   A click on the time opens a calendar.
+- **The background** has a menu too, for the programs and the settings.
 - **The launcher** lists the installed programs. Type a part of a name,
   or of what the program is for, and press Enter. The right button pins
   a program to the bar. The button below is for leaving: log out, and on
@@ -161,8 +163,10 @@ out, both end.
 
 ### Settings
 
-`~/.config/omg/desktop.toml`. A change is seen within a second. All keys
-and what they are when they are left out:
+There is [a window](../apps/settings/README.md) for them. They are in
+`~/.config/omg/desktop.toml`, and a change there is seen within a second,
+by the window server too. All keys and what they are when they are left
+out:
 
 ```toml
 wallpaper = "#3B6EA5"            # a colour, or a picture (PNG, JPEG, GIF)
@@ -170,6 +174,8 @@ theme     = "light"              # or "dark"
 scale     = 1.0                  # 1.0 to 3.0; for the shell and new windows
 pinned    = []                   # in the bar, by the names of their files: ["browser"]
 clock     = "24"                 # or "12"
+zone      = ""                   # what the computer says; or a place: "Europe/Berlin"
+layout    = ""                   # as the server was started; or "us", "gb", "de", "fr"
 
 [keys]                           # none; what the logo key does with others
 t = "terminal"                   # start this program
@@ -232,7 +238,6 @@ lists and menus.
 | `shell/apps.omg` | Which programs are installed |
 | `shell/pictures.omg` | Their pictures |
 | `shell/bar.omg`, `calendar.omg`, `launcher.omg`, `background.omg`, `messages.omg` | What there is to see |
-| `shell/settings.omg` | Reads the settings, and changes one key without touching the rest of the file |
 
 - The shell can crash without harm: the server starts it again, and it
   finds the windows in the server's lists.
@@ -262,8 +267,8 @@ Tests: `tests/run.sh desktop-shell`.
 - As on X11, every program that is let in can see the titles of all
   windows, read the clipboard, and ask for a window to be closed.
 - One screen, at one size that is set at the start, 96 dots to an inch.
-- Title bars and the pointer do not follow the scale and the theme of
-  the user yet; the shell and programs that use the toolkit do.
+- Programs that are open keep their theme and scale until they are
+  started again.
 - Which program a window belongs to is known from its title, or because
   the program was just started: the runtime does not tell the server a
   name yet (L26 in the backlog). A guess can be wrong.
