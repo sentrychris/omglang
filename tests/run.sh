@@ -88,6 +88,7 @@ BESIDE=(
     os-self
     os-net
     os-processors
+    names
     web
     scripts
     docs
