@@ -1,0 +1,136 @@
+;;;omg
+
+# tools/desktop/server/selections.omg
+#
+# What one program has for others, except for the clipboard, which the
+# server keeps itself (clipboard.omg): things that are dragged from one
+# window to another (XdndSelection) and what is selected (PRIMARY). In
+# X11 the one that wants it asks, the one that has it writes it into a
+# property of the other's window and says so, and the server only hands
+# the messages through.
+#
+# Nobody may write into the windows of others here, so the server keeps
+# a list of who was asked for what. That is the leave to do so, once.
+# Whoever asked gets an answer in any case: when the other program takes
+# too long or ends, it is told that there is nothing.
+
+import "wire.omg" as w
+import "peers.omg" as peers
+import "windows.omg" as windows
+
+alloc PATIENCE := 3000               # how long a program may take, in ms
+alloc OWNERS_MAX := 64               # so many kinds of selections at once
+alloc ASKED_MAX := 256               # and so many questions without an answer
+alloc DATA_MAX := 33554432           # bytes in one answer
+alloc PIECES_MAX := 400              # and in so many requests
+
+alloc st := {
+    owners: {},                      # by the number of the selection's name: {id, peer}
+    asked: []                        # [{to, win, selection, target, property, time, since}]
+}
+
+proc set_owner(p, selection, id) {
+    alloc was := has_key(st.owners, selection) ? st.owners[selection] : none
+    if was != none and was.id != id and windows.find(was.id) != false {
+        alloc b := w.event(was.peer.seq, w.SELECTION_CLEAR, 0)
+        w.put32(b, 4, windows.now())
+        w.put32(b, 8, was.id)
+        w.put32(b, 12, selection)
+        peers.send(was.peer, b)
+    }
+    if id == 0 {
+        dict_delete(st.owners, selection)
+        return true
+    }
+    if was == none and length(dict_keys(st.owners)) >= OWNERS_MAX { return false }
+    st.owners[selection] := {id: id, peer: p}
+    return true
+}
+
+# The window that has it, 0 for none.
+proc owner(selection) {
+    if not has_key(st.owners, selection) { return 0 }
+    alloc o := st.owners[selection]
+    if windows.find(o.id) == false {
+        dict_delete(st.owners, selection)
+        return 0
+    }
+    return o.id
+}
+
+# Program p wants it, as a property of its window `id`.
+proc wanted(p, id, selection, target, property, time) {
+    # programs from long ago do not say where they want it
+    alloc q := {
+        asker: p, win: windows.find(id), selection: selection, target: target, property: property == 0 ? target : property,
+        time: time, since: time_ms(), to: none, size: 0, pieces: 0
+    }
+    alloc has := owner(selection)
+    if has == 0 or length(st.asked) >= ASKED_MAX { return answer(q, 0) }
+    q.to := st.owners[selection].peer
+    append(st.asked, q)
+    alloc b := w.event(q.to.seq, w.SELECTION_REQUEST, 0)
+    w.put32(b, 4, time)
+    w.put32(b, 8, has)
+    w.put32(b, 12, id)
+    w.put32(b, 16, selection)
+    w.put32(b, 20, target)
+    w.put32(b, 24, property)
+    peers.send(q.to, b)
+    return none
+}
+
+proc answer(q, property) {
+    alloc b := w.event(q.asker.seq, w.SELECTION_DONE, 0)
+    w.put32(b, 4, q.time)
+    w.put32(b, 8, q.win.id)
+    w.put32(b, 12, q.selection)
+    w.put32(b, 16, q.target)
+    w.put32(b, 20, property)
+    peers.send(q.asker, b)
+    return none
+}
+
+# Has program p been asked to write this property of window `id`? The
+# question, or none.
+proc question(p, id, property) {
+    for q in st.asked {
+        if q.to.fd == p.fd and q.win.id == id and q.property == property { return q }
+    }
+    return none
+}
+
+# Program p says to window `id` that it is done: event `e`. False if
+# nobody has asked.
+proc answered(p, id, e) {
+    for i, q in st.asked {
+        if q.to.fd == p.fd and q.win.id == id and q.selection == w.u32(e, 12) and q.target == w.u32(e, 16) {
+            list_pop(st.asked, i)
+            answer(q, w.u32(e, 20) == 0 ? 0 : q.property)
+            return true
+        }
+    }
+    return false
+}
+
+# Questions that this is true for have no answer.
+proc give_up(fn) {
+    alloc keep := []
+    for q in st.asked {
+        if windows.find(q.win.id) == false or q.asker.open == false { continue }
+        if fn(q) { answer(q, 0) } else { append(keep, q) }
+    }
+    st.asked := keep
+    return none
+}
+proc tick() {
+    if length(st.asked) == 0 { return none }
+    alloc now := time_ms()
+    return give_up(proc(q) { return now - q.since > PATIENCE })
+}
+proc forget(p) {
+    for name in dict_keys(st.owners) {
+        if st.owners[name].peer.fd == p.fd { dict_delete(st.owners, name) }
+    }
+    return give_up(proc(q) { return q.to.fd == p.fd })
+}

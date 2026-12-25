@@ -14,11 +14,13 @@ import "screen.omg" as screen
 import "windows.omg" as windows
 import "keyboard.omg" as keyboard
 import "clipboard.omg" as clipboard
+import "selections.omg" as selections
 
 alloc COLORMAP := 0x20
 alloc VISUAL := 0x21
 alloc PROPERTY_MAX := 1048576        # bytes in one property
 alloc PROPERTIES_MAX := 200          # for one window
+alloc CLIPBOARD := w.atom("CLIPBOARD", true)
 
 alloc st := {secret: false, grabs: []}
 alloc cursors := {}                  # shapes by number, as programs made them
@@ -299,6 +301,27 @@ proc geometry(p, b, at) {
     return none
 }
 
+# Where a place in one window is in another, and which window lies there.
+# The frame of a window is not part of it, nor is it a window of its own:
+# there is none on it.
+proc translate(p, b, at) {
+    alloc from := windows.find(w.u32(b, at + 4))
+    alloc to := windows.find(w.u32(b, at + 8))
+    if from == false { return fail(p, w.BAD_WINDOW, w.u32(b, at + 4), 40) }
+    if to == false { return fail(p, w.BAD_WINDOW, w.u32(b, at + 8), 40) }
+    alloc x := w.s16(b, at + 12) + (from.peer == false ? 0 : from.x)
+    alloc y := w.s16(b, at + 14) + (from.peer == false ? 0 : from.y)
+    alloc r := w.reply(p.seq, 1, 0)
+    if to.id == windows.ROOT {
+        alloc [win, part] := windows.at(x, y)
+        w.put32(r, 8, part == "in" ? win.id : 0)
+    }
+    w.put16(r, 12, (x - (to.peer == false ? 0 : to.x)) & 65535)
+    w.put16(r, 14, (y - (to.peer == false ? 0 : to.y)) & 65535)
+    peers.send(p, r)
+    return none
+}
+
 proc query_tree(p, b, at) {
     alloc id := w.u32(b, at + 4)
     alloc win := windows.find(id)
@@ -333,11 +356,18 @@ proc change_property(p, b, at, size) {
     alloc n := w.u32(b, at + 20) * (format // 8)
     if n > size - 24 { return fail(p, w.BAD_LENGTH, 0, 18) }
     alloc data := b[at + 24:at + 24 + n]
-    if clipboard.handed(p, id, name, data) {
+    if clipboard.handed(p, id, name, data, mode == 2) {
         return none
     }
-    alloc win := own(p, id, 18)
+    # The window of another program is written to only when that has asked.
+    alloc q := selections.question(p, id, name)
+    alloc win := q == none ? own(p, id, 18) : windows.find(id)
     if win == false { return none }
+    if q != none {
+        q.size += n
+        q.pieces += 1
+        if q.size > selections.DATA_MAX or q.pieces > selections.PIECES_MAX { return fail(p, w.BAD_ALLOC, 0, 18) }
+    }
     if mode == 1 or mode == 2 {
         if has_key(win.props, name) {
             alloc old := win.props[name]
@@ -347,12 +377,22 @@ proc change_property(p, b, at, size) {
     } elif mode != 0 {
         return fail(p, w.BAD_VALUE, mode, 18)
     }
-    if length(data) > PROPERTY_MAX or (not has_key(win.props, name) and length(dict_keys(win.props)) >= PROPERTIES_MAX) {
+    if length(data) > PROPERTY_MAX and (q == none or has_large(win, name)) or (not has_key(win.props, name) and length(dict_keys(win.props)) >= PROPERTIES_MAX) {
         return fail(p, w.BAD_ALLOC, 0, 18)
     }
     windows.set_property(win, name, kind, format, data)
-    took_property(win, name, format, data)
+    # what somebody else has written says nothing about the window
+    if q == none { took_property(win, name, format, data) }
     return none
+}
+
+# Has a window something large besides this property? One at a time is
+# enough for what others hand over, and keeps the memory small.
+proc has_large(win, name) {
+    for other, v in win.props {
+        if int(other) != name and length(v[2]) > PROPERTY_MAX { return true }
+    }
+    return false
 }
 
 # Some properties say what the server is to do with the window.
@@ -481,6 +521,10 @@ proc send_event(p, b, at) {
     }
     alloc win := windows.find(id)
     if win == false { return fail(p, w.BAD_WINDOW, id, 25) }
+    if code == w.SELECTION_DONE {
+        # only as an answer, and that goes to the one who has asked
+        return selections.answered(p, id, e) ? none : fail(p, w.BAD_ACCESS, id, 25)
+    }
     # keys and clicks only come from the user
     if code >= w.KEY_PRESS and code <= w.MOTION { return fail(p, w.BAD_ACCESS, id, 25) }
     if win.peer.open {
@@ -534,7 +578,7 @@ proc map_window(win) {
 alloc LEAST := {
     "1": 32, "2": 12, "4": 8, "8": 8, "10": 8, "12": 12, "14": 8, "15": 8, "16": 8,
     "17": 8, "18": 24, "19": 12, "20": 24, "21": 8, "22": 16, "23": 8, "24": 24,
-    "25": 44, "33": 16, "34": 12, "42": 12, "45": 12, "46": 8, "55": 16, "56": 12,
+    "25": 44, "33": 16, "34": 12, "40": 16, "42": 12, "45": 12, "46": 8, "55": 16, "56": 12,
     "60": 8, "72": 24, "84": 16, "94": 32, "95": 8, "98": 8, "101": 8
 }
 alloc least := list_repeat(4, 256)
@@ -600,16 +644,25 @@ proc handle(p, b, at, size) {
     if op == 22 {                                          # SetSelectionOwner
         alloc id := w.u32(b, at + 4)
         if id != 0 and own(p, id, op) == false { return none }
-        return clipboard.set_owner(p, w.u32(b, at + 8), id)
+        alloc what := w.u32(b, at + 8)
+        if w.atom_name(what) == none { return fail(p, w.BAD_ATOM, what, op) }
+        if what == CLIPBOARD { return clipboard.set_owner(p, what, id) }
+        # giving up what somebody else has does nothing
+        alloc has := id == 0 ? windows.find(selections.owner(what)) : false
+        if id == 0 and (has == false or has.peer.fd != p.fd) { return none }
+        return selections.set_owner(p, what, id) ? none : fail(p, w.BAD_ALLOC, 0, op)
     }
     if op == 23 {                                          # GetSelectionOwner
         alloc r := w.reply(p.seq, 0, 0)
-        w.put32(r, 8, clipboard.owner(w.u32(b, at + 4)))
+        alloc what := w.u32(b, at + 4)
+        w.put32(r, 8, what == CLIPBOARD ? clipboard.owner() : selections.owner(what))
         return peers.send(p, r)
     }
     if op == 24 {                                          # ConvertSelection
-        if own(p, w.u32(b, at + 4), op) == false { return none }
-        return clipboard.wanted(p, w.u32(b, at + 4), w.u32(b, at + 8), w.u32(b, at + 12), w.u32(b, at + 16), w.u32(b, at + 20))
+        alloc id := w.u32(b, at + 4)
+        if own(p, id, op) == false { return none }
+        alloc ask := w.u32(b, at + 8) == CLIPBOARD ? clipboard.wanted : selections.wanted
+        return ask(p, id, w.u32(b, at + 8), w.u32(b, at + 12), w.u32(b, at + 16), w.u32(b, at + 20))
     }
     if op == 25 { return send_event(p, b, at) }
     if op == 33 {                                          # GrabKey
@@ -665,6 +718,7 @@ proc handle(p, b, at, size) {
         if first < keyboard.FIRST or first + n > 256 { return fail(p, w.BAD_VALUE, first, op) }
         return peers.send(p, keyboard.mapping(p.seq, first, n))
     }
+    if op == 40 { return translate(p, b, at) }
     if op == 42 {                                          # SetInputFocus
         alloc win := own(p, w.u32(b, at + 4), op)
         if win != false and windows.can_focus(win) and windows.front() != false and windows.front().peer.fd == p.fd {

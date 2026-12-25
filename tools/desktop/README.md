@@ -80,6 +80,7 @@ loop around `tcp_poll`.
 | `input.omg` | Who hears of a key or a click; dragging; shortcuts |
 | `keyboard.omg` | Keyboard layouts |
 | `clipboard.omg` | Copy and paste |
+| `selections.omg` | Other things that go from one program to another, such as what is dragged |
 | `output.omg` | Where the picture goes and the input comes from |
 | `devices.omg` | A bare screen, mouse and keyboard, as files with Linux's formats |
 | `script.omg` | The user made of text |
@@ -274,7 +275,6 @@ Tests: `tests/run.sh desktop-shell`.
   name yet (L26 in the backlog). A guess can be wrong.
 - A program with `Terminal=true` needs a terminal, and there is none yet
   (G6).
-- Files cannot be dragged from one program to another.
 - Four keyboard layouts, and no dead keys: `´` followed by `e` is two
   characters.
 
