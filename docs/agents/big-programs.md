@@ -374,7 +374,7 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `net_cmds.omg`, `uvm.omg`, `proc.omg`, `users.omg`, `signal.omg`,
 `handlers.omg`, `jobs.omg`, `pipe.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
-`rights.omg`, `local_msg.omg`, `syscall.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `netif.omg`, `linux.omg`,
+`rights.omg`, `local_msg.omg`, `syscall.omg`, `syssock.omg`, `sockmsg.omg`, `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 2 partition pre-loaded with 15 files, packs the same kernel
@@ -459,7 +459,8 @@ a container often has none, so what Linux 6.8 answers is in
 `ulimit -n 64`. `umsg.omg` does the same for messages and options, `uicmp.omg`
 for `ping`, `traceroute` and lost packets, `urights.omg` for open files that go through
 local sockets, `upackets.omg` for the kinds of those that keep messages apart, `unet.omg` for
-questions about the cards and the tables in `/proc/net`; what Linux 6.8 says to them is in the `.expected` files.
+questions about the cards and the tables in `/proc/net`, and `uroute.omg` for the
+questions of `ip` and `getifaddrs`; what Linux 6.8 says to them is in the `.expected` files.
 
 The filesystem, OMGFS 2, is described at the top of `kernel/fs.omg`, and is
 there twice: that file is the kernel's side, `tools/os/omgfs.omg` the same
