@@ -7,9 +7,13 @@ What you change counts at once, and only for you. The network and the list of
 people belong to the computer, so the program asks for your password there.
 
 - **Everything is too small**: the page "Look" makes it larger, up to three times.
-  Programs that are open have the new size when they are started again.
+- **Hard to see, to hear or to press**: the page "Accessibility". See
+  [Seeing, hearing and hands](access.md).
+- **The wrong language**: the page "Language". The desktop changes at once, a program
+  when it is started the next time.
 - **Light or dark**, and a colour or a picture for the background: also "Look".
-- **The wrong letters** appear: the page "Keyboard" has a list of 39 keyboards.
+- **The wrong letters** appear: the page "Keyboard" has a list of 116 keyboards.
+  See [Languages and keyboards](languages.md).
 - **The clock is wrong by hours**: choose your place on the page "Date and time".
   When the time itself is wrong, `admin date -s "2026-12-25 18:30"` in the terminal
   sets it.

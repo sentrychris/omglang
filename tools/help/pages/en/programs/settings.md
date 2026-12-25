@@ -1,9 +1,12 @@
 # Settings
 
-A window for how the desktop looks, the keyboard, the clock, the sound, the network
-and the people.
+A window for how the desktop looks, its language, the keyboard, the clock, the sound, the
+network and the people.
 
 - **Look**: light or dark, the size of everything, the background
+- **Accessibility**: strong colours, a magnifier, a voice that reads the screen, help with
+  keys and the mouse
+- **Language**: that of the desktop, 18 of them
 - **Keyboard**: what is printed on your keys, and programs that the logo key starts
 - **Date and time**: 24 or 12 hours, and your place
 - **Sound**: how loud, for everything and for each program that plays
