@@ -1,0 +1,318 @@
+;;;omg
+# What the kernel copies from and to a program: pages without rights, pages that two
+# programs share until one writes, files in memory, and addresses that are none. Raw mode;
+# tests/os-boot.sh runs it on Linux and on OMG OS, which have to print the same.
+
+alloc PAGE := 4096
+alloc shared := 0                       # seen by children too
+alloc zeros := 0                        # /dev/zero
+
+proc fresh(pages) { return __syscall(9, 0, pages * PAGE, 3, 34, -1, 0) }
+proc free(at, pages) { return __syscall(11, at, pages * PAGE, 0, 0, 0, 0) }
+proc rights(at, pages, what) { return __syscall(10, at, pages * PAGE, what, 0, 0, 0) }
+proc back_to(fd, place) { return __syscall(8, fd, place, 0, 0, 0, 0) }
+
+proc fill(at, n, first) {
+    alloc i := 0
+    loop i < n {
+        __poke8(at + i, (first + i * 7) & 255)
+        i := i + 1
+    }
+    return at
+}
+
+proc filled(at, n, first) {
+    alloc i := 0
+    loop i < n {
+        if __peek8(at + i) != (first + i * 7) & 255 { return 0 }
+        i := i + 1
+    }
+    return 1
+}
+
+# Through a pipe and back: every place in a word and every length up to 40, across the end
+# of a page.
+proc test_places() {
+    pipe(0)
+    alloc a := fresh(2)
+    alloc b := fresh(2)
+    alloc wrong := 0
+    alloc from := 0
+    loop from < 9 {
+        alloc to := 0
+        loop to < 9 {
+            alloc n := 1
+            loop n <= 40 {
+                __memset(b, 0xEE, 2 * PAGE)
+                alloc source := fill(a + PAGE - 20 + from, n, n)
+                alloc goal := b + PAGE - 17 + to
+                if write(wr, source, n) != n or read(rd, goal, n) != n { wrong := wrong + 1 }
+                if filled(goal, n, n) == 0 or __peek8(goal - 1) != 0xEE or __peek8(goal + n) != 0xEE { wrong := wrong + 1 }
+                n := n + 1
+            }
+            to := to + 1
+        }
+        from := from + 1
+    }
+    got("wrong ones of 3,240", wrong)
+    free(a, 2)
+    free(b, 2)
+    close(rd)
+    return close(wr)
+}
+
+proc test_rights() {
+    pipe(0)
+    alloc a := fresh(3)
+    fill(a, 3 * PAGE, 1)
+    got("nothing is allowed", rights(a + PAGE, 1, 0))
+    got("the page before it", write(wr, a, 100))
+    got("to be read by the kernel", write(wr, a + PAGE, 100))
+    got("to be written by it", read(zeros, a + PAGE, 100))
+    got("a name there", open(a + PAGE + 8, 0))
+    got("the time there", __syscall(228, 1, a + PAGE + 64, 0, 0, 0, 0))
+    got("the page after it", read(zeros, a + 2 * PAGE, 100))
+    got("reading is allowed", rights(a + PAGE, 1, 1))
+    got("it is as it was", filled(a + PAGE, PAGE, 1 + PAGE * 7))
+    got("to be read by the kernel", write(wr, a + PAGE, 100))
+    got("to be written by it", read(zeros, a + PAGE, 100))
+    got("the time there", __syscall(228, 1, a + PAGE + 64, 0, 0, 0, 0))
+    got("all is allowed", rights(a + PAGE, 1, 3))
+    got("it is as it was", filled(a + PAGE, PAGE, 1 + PAGE * 7))
+    got("to be written by it", read(zeros, a + PAGE + 1, 100))
+    got("only that", __peek8(a + PAGE) == 1 and __peek8(a + PAGE + 1) == 0 and __peek8(a + PAGE + 100) == 0 and __peek8(a + PAGE + 101) != 0)
+    got("a child", child_rights(a))
+    # A page that nobody has used yet, and one that is given back.
+    alloc b := fresh(2)
+    got("not used yet, read", write(wr, b, 100))
+    got("not used yet, written", read(zeros, b + PAGE, PAGE))
+    free(b, 2)
+    got("given back, read", write(wr, b, 1))
+    got("given back, written", read(zeros, b, 1))
+    free(a, 3)
+    close(rd)
+    return close(wr)
+}
+
+# What it may not touch its child may not either.
+proc child_rights(a) {
+    rights(a + PAGE, 1, 0)
+    alloc pid := new_child()
+    if pid == 0 {
+        got("there, to be read", write(wr, a + PAGE, 10))
+        got("there, to be written", read(zeros, a + PAGE, 10))
+        got("there, allowed again", rights(a + PAGE, 1, 3))
+        got("there, to be written", read(zeros, a + PAGE, 10))
+        quit(0)
+    }
+    ended("its end", pid)
+    rights(a + PAGE, 1, 3)
+    return __peek8(a + PAGE) == 1 and __peek8(a + PAGE + 101) != 0
+}
+
+proc test_shared() {
+    alloc a := fresh(4)
+    fill(a, 4 * PAGE, 9)
+    alloc pid := new_child()
+    if pid == 0 {
+        got("read over all of it", read(zeros, a, 4 * PAGE))
+        got("the child has zeros", __peek64(a) | __peek64(a + 3 * PAGE + 4088))
+        quit(0)
+    }
+    ended("the child", pid)
+    got("its parent has what was there", filled(a, 4 * PAGE, 9))
+    pid := new_child()
+    if pid == 0 {
+        sleep(50)
+        got("the child has what was there", filled(a, 4 * PAGE, 9))
+        quit(0)
+    }
+    got("the parent reads over it", read(zeros, a + 5, PAGE))
+    ended("the child", pid)
+    got("around it nothing changed", filled(a, 5, 9) and filled(a + 5 + PAGE, 100, 9 + (5 + PAGE) * 7))
+    # Memory that both see.
+    pid := new_child()
+    if pid == 0 {
+        fill(a, 64, 77)
+        pipe(0)
+        write(wr, a, 64)
+        got("into shared memory", read(rd, shared + 100, 64))
+        quit(0)
+    }
+    ended("the child", pid)
+    got("the parent sees it", filled(shared + 100, 64, 77))
+    return free(a, 4)
+}
+
+proc test_files() {
+    alloc name := text("ucopy.tmp")
+    alloc fd := open(name, 578)
+    alloc a := fresh(4)
+    fill(a, 3 * PAGE, 3)
+    got("a file", write(fd, a, 2 * PAGE + 100))
+    alloc both := __syscall(9, 0, 4 * PAGE, 3, 1, fd, 0)
+    alloc own := __syscall(9, 0, 4 * PAGE, 3, 2, fd, 0)
+    pipe(0)
+    got("from its memory, untouched", write(wr, both + PAGE, 64))
+    got("back", read(rd, a, 64))
+    got("right", filled(a, 64, 3 + PAGE * 7))
+    got("from its last page", write(wr, both + 2 * PAGE + 50, 200))
+    got("back", read(rd, a, 200))
+    got("right, and zeros behind it", filled(a, 50, 3 + (2 * PAGE + 50) * 7) and __peek64(a + 50) == 0)
+    got("behind its end, read", write(wr, both + 3 * PAGE, 10))
+    got("behind its end, written", read(zeros, both + 3 * PAGE, 10))
+    got("into a copy of its own", read(zeros, own, 100))
+    back_to(fd, 0)
+    got("the file", read(fd, a, 200))
+    got("is as it was", filled(a, 200, 3))
+    got("into the file's memory", read(zeros, both, 100))
+    back_to(fd, 0)
+    got("the file", read(fd, a, 200))
+    got("has changed", __peek64(a) == 0 and __peek8(a + 100) == (3 + 700) & 255)
+    # From the memory of a file into the same file.
+    back_to(fd, PAGE)
+    got("the file into itself", write(fd, both, PAGE))
+    got("right", __peek64(both + PAGE) == 0 and __peek8(both + PAGE + 100) == (3 + 700) & 255)
+    close(rd)
+    close(wr)
+    close(fd)
+    free(both, 4)
+    free(own, 4)
+    free(a, 4)
+    return __syscall(87, name, 0, 0, 0, 0, 0)
+}
+
+proc bad(name, at) {
+    say(name)
+    say(": ")
+    say_dec(write(wr, at, 8))
+    say(" ")
+    say_dec(read(zeros, at, 8))
+    say(" ")
+    say_dec(__syscall(228, 1, at, 0, 0, 0, 0))
+    say(" ")
+    say_dec(open(at, 0))
+    return say_end()
+}
+
+proc test_addresses() {
+    pipe(0)
+    bad("none", 0)
+    bad("one", 1)
+    bad("the first page", 4088)
+    bad("less than nothing", -1)
+    bad("8 less", -8)
+    bad("where programs end", 0x7FFFFFFFFFFF)
+    bad("no address at all", 0x800000000000)
+    bad("nor that", 0x0123456789ABCDEF)
+    bad("where kernels are", 0x800001 << 40)
+    bad("and that", 0 - 0x7F000000)
+    alloc a := fresh(2)
+    free(a + PAGE, 1)
+    bad("across the end", a + PAGE - 4)
+    got("nothing from nowhere", write(wr, 0, 0))
+    got("nothing to nowhere", read(zeros, 0, 0))
+    got("more than there is", write(wr, a, -1))
+    got("all but nothing", write(wr, a, 0x7FFFFFFFFFFFFFFF))
+    free(a, 1)
+    close(rd)
+    return close(wr)
+}
+
+# Much at once, into memory that is not there yet.
+proc test_much() {
+    alloc n := 2048
+    alloc a := fresh(n)
+    got("much", read(zeros, a, n * PAGE))
+    alloc i := 0
+    alloc sum := 0
+    loop i < n {
+        sum := sum | __peek64(a + i * PAGE + (i & 511) * 8)
+        i := i + 1
+    }
+    got("nothing but zeros", sum)
+    return free(a, n)
+}
+
+proc put_code(at, digits) {
+    alloc p := text(digits)
+    alloc half := 0
+    alloc v := 0
+    loop __peek8(p) != 0 {
+        alloc c := __peek8(p) - 48
+        if c >= 0 {
+            if c > 9 { c := c - 39 }
+            v := (v << 4 | c) & 255
+            half := half ^ 1
+            if half == 0 {
+                __poke8(at, v)
+                at := at + 1
+            }
+        }
+        p := p + 1
+    }
+    return at
+}
+
+# A thread takes memory away and brings it back while the other one has the kernel copy
+# from and to it. What it says is one of two things, and nothing else breaks.
+proc other() {
+    loop __peek32(shared) == 0 {
+        __syscall(9, __peek64(shared + 8), PAGE, 3, 50, -1, 0)
+        rights(__peek64(shared + 8), 1, 0)
+        rights(__peek64(shared + 8), 1, 1)
+        free(__peek64(shared + 8), 1)
+    }
+    return quit(0)
+}
+
+proc test_beside() {
+    alloc a := fresh(3)
+    __memset(shared, 0, 64)
+    __poke64(shared + 8, a + PAGE)
+    pipe(NONBLOCK)
+    # The five arguments of clone from the stack. Who begins there finds on its own stack
+    # the address of a proc.
+    alloc code := fresh(1)
+    put_code(code, "488b7c2428 488b742420 488b542418 4c8b542410 4c8b442408 b838000000 0f05 4885c0 7401 c3 58 ffd0")
+    rights(code, 1, 5)
+    alloc stack := fresh(4)
+    __poke64(stack + 4 * PAGE - 64, other)
+    # A thread; its number is in the word until it has ended.
+    alloc pid := __icall5(code, 0x350F00, stack + 4 * PAGE - 64, shared + 16, shared + 16, 0)
+    got("a thread", pid > 0)
+    alloc odd := 0
+    alloc i := 0
+    loop i < 3000 {
+        alloc r := read(zeros, a + PAGE + (i & 63) * 8, 64)
+        if r != 64 and r != -14 { odd := odd + 1 }
+        r := write(wr, a + PAGE + (i & 63) * 8, 64)
+        if r != 64 and r != -14 and r != -11 { odd := odd + 1 }
+        if r == 64 { read(rd, a, 64) }
+        i := i + 1
+    }
+    __poke32(shared, 1)
+    got("anything else", odd)
+    loop __peek32(shared + 16) != 0 { sleep(1) }
+    free(stack, 4)
+    free(code, 1)
+    close(rd)
+    close(wr)
+    return free(a, 3)
+}
+
+proc main(start) {
+    raw_start()
+    shared := __syscall(9, 0, PAGE, 3, 33, -1, 0)
+    zeros := open(text("/dev/zero"), 0)
+    test_places()
+    test_rights()
+    test_shared()
+    test_files()
+    test_addresses()
+    test_much()
+    test_beside()
+    say("copy done")
+    say_end()
+    return quit(0)
+}

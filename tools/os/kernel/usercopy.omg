@@ -1,0 +1,80 @@
+# tools/os/kernel/usercopy.omg
+#
+# Copying between the kernel and the program that has called it (raw-mode x86-64).
+#
+# The kernel runs with the tables of that program, so the program's memory is there for it
+# as well, at the program's own addresses. It copies straight from and to them, and the
+# processor finds the pages. Where a page is not there yet, or must not be written to yet,
+# the copy leads to a page fault, which is dealt with like one of the program's own. If the
+# program has no such memory, the copy ends and says so.
+#
+# This takes no lock, and no search through the program's areas. A page that is taken away
+# from a program has no other use before every core has forgotten its address (core_forget).
+#
+# Programs whose tables are not in use now, such as one that is just being made, have
+# uvm_copy walk through their tables: uvm.omg.
+
+alloc OP_USERCOPY      := 2880            # in CPU_OPS, behind OP_SUM
+alloc USERCOPY_EIGHTS  := 28              # there: the instruction that copies eight bytes at a time,
+alloc USERCOPY_ONES    := 33              # the one for the rest,
+alloc USERCOPY_FAILED  := 41              # and where it goes on when that is not possible
+
+# For __icall3 with to, from and how many bytes. Returns 0, or 1 when it had to stop.
+# STAC and CLAC say that ring 0 means to touch a program's memory. Processors without SMAP
+# do not know them.
+proc usercopy_init() {
+    alloc smap := 0
+    if cpu_cpuid_reg(0, 0, 0) >= 7 { smap := cpu_cpuid_reg(7, 0, 1) & 0x100000 }
+    # mov rdi,[rsp+24]; mov rsi,[rsp+16]; mov rdx,[rsp+8]; mov rcx,rdx; shr rcx,3; and edx,7
+    alloc p := cpu_asm(OP_USERCOPY, "488b7c2418 488b742410 488b542408 4889d1 48c1e903 83e207")
+    p := usercopy_guard(p, smap, "0f01cb")
+    # rep movsq; mov ecx,edx; rep movsb
+    p := cpu_asm(p - CPU_OPS, "f348a5 89d1 f3a4")
+    # clac; xor eax,eax; ret
+    p := cpu_asm(usercopy_guard(p, smap, "0f01ca") - CPU_OPS, "31c0 c3")
+    # clac; mov eax,1; ret
+    return cpu_asm(usercopy_guard(p, smap, "0f01ca") - CPU_OPS, "b801000000 c3")
+}
+
+# With no SMAP three bytes that do nothing.
+proc usercopy_guard(p, smap, code) {
+    if smap == 0 { return cpu_asm(p - CPU_OPS, "0f1f00") }
+    return cpu_asm(p - CPU_OPS, code)
+}
+
+# Whether the kernel can copy from and to `space` this way now.
+proc usercopy_can(space) {
+    return __read_cr3() == virt_to_phys(__peek64(space + AS_PML4)) and __peek64(space + AS_HIDDEN) == 0
+}
+
+# The caller has checked the addresses with as_bytes_ok. The mask changes nothing in those
+# that passed. It is for processors that go on before they know how a check ends: they must
+# not read the kernel's memory then either.
+proc usercopy(kptr, uva, n, how) {
+    uva := uva & (USER_END - 1)
+    if how == UVM_READ {
+        return __icall3(CPU_OPS + OP_USERCOPY, kptr, uva, n) == 0
+    }
+    return __icall3(CPU_OPS + OP_USERCOPY, uva, kptr, n) == 0
+}
+
+# Whether a page fault in ring 0 comes from there.
+proc usercopy_was(frame, cr2) {
+    alloc at := __peek64(frame + IFRAME_RIP) - (CPU_OPS + OP_USERCOPY)
+    return (at == USERCOPY_EIGHTS or at == USERCOPY_ONES) and cr2 >= 0 and cr2 < USER_END
+}
+
+# Bring the page, and let the copy go on or end. Interrupts are as they were for the caller of
+# uvm_copy: when they are off, no file can be read.
+proc usercopy_fault(frame, cr2) {
+    alloc p := proc_current()
+    alloc how := UVM_READ
+    if (__peek64(frame + IFRAME_ERR) & 2) != 0 { how := UVM_WRITE }
+    alloc can_wait := (__peek64(frame + IFRAME_RFLAGS) & 0x200) != 0
+    alloc ok := 0
+    if can_wait { hal_irq_on() }
+    if p != 0 { ok := uvm_bring(__peek64(p + P_AS), cr2, how) }
+    if can_wait { hal_irq_off() }
+    if ok == 0 { __poke64(frame + IFRAME_RIP, CPU_OPS + OP_USERCOPY + USERCOPY_FAILED) }
+    return frame
+}
