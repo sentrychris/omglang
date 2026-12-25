@@ -3709,6 +3709,7 @@ alloc mg_facts := {}           # fast: slot displacement -> what is known of the
 alloc mg_homes := {}           # fast: slot displacement -> its register in the loop being compiled
 alloc mg_fhomes := {}          # fast: the same for when it holds a Float: 16 + the xmm register
 alloc mg_home_at := {}         # fast: instruction -> [mg_homes, mg_fhomes] from there on
+alloc mg_from_bytes := {}      # fast: INDEX and STORE_INDEX of what is probably a byte list
 alloc mg_want_float := {}      # fast: arithmetic whose operands are probably Floats
 alloc mg_loop_uses := {}       # loop head -> how much the loop computes with each slot
 alloc mg_loop_first := {}      # loop head -> the slots worth having in registers there
@@ -4422,7 +4423,8 @@ proc mg_has_float(lo, hi) {
 alloc GK_ANY := 0
 alloc GK_INT := 1
 alloc GK_FLOAT := 2
-alloc GK_OTHER := 3
+alloc GK_OTHER := 3             # this and all above are no numbers
+alloc GK_BYTES := 4
 
 alloc mg_kinds := []           # instruction - lo -> the GK_ of the value it leaves
 alloc mg_makers := []          # instruction - lo -> who made its operands: [below, top]
@@ -4436,12 +4438,16 @@ alloc MG_GK_TAKES := {
     STORE: 1, STORE_LOCAL: 1, POP: 1, EMIT: 1, ASSERT: 1, STORE_ATTR: 1, STORE_INDEX: 1,
     JUMP_IF_FALSE: 1, JUMP_IF_TRUE: 1, JUMP: 1, NOP: 1, POP_BLOCK: 1, MAKE_FUNC: 1
 }
+alloc MG_GK_BYTES := {bytes_repeat: 1, to_bytes: 1, string_bytes: 1, random_bytes: 1, stdin_read_bytes: 1}
 alloc MG_GK_ROOTS := {sqrt: 1, log: 1, sin: 1, cos: 1, tan: 1}
 
 # The kind of `a op b` when the operands are of the kinds a and b.
 proc mg_gk_arith(op, a, b) {
-    if a == GK_OTHER or b == GK_OTHER {
-        return op == "ADD" ? GK_OTHER : GK_ANY
+    if a >= GK_OTHER or b >= GK_OTHER {
+        if op != "ADD" {
+            return GK_ANY
+        }
+        return a == b ? a : GK_OTHER
     }
     if a == GK_FLOAT or b == GK_FLOAT {
         return GK_FLOAT
@@ -4476,6 +4482,10 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
         alloc op := mg_code[i][0]
         alloc top := d > 0 ? stack[d - 1] : -1
         mg_makers[i - lo] := [d > 1 ? stack[d - 2] : -1, top]
+        if op == "SLICE" or op == "STORE_INDEX" {
+            # what is sliced, and what is stored into
+            mg_makers[i - lo] := [d > 2 ? stack[d - 3] : -1, top]
+        }
         if op == "LOAD" {
             alloc slot := mg_plain_slot(mg_code[i][1])
             if slot != false {
@@ -4491,6 +4501,8 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
         } elif op == "BUILTIN" and has_key(MG_BUILTIN_TY, mg_code[i][1][0]) {
             alloc ty := MG_BUILTIN_TY[mg_code[i][1][0]]
             mg_kinds[i - lo] := ty == TY_FLOAT ? GK_FLOAT : (ty == TY_INT ? GK_INT : GK_OTHER)
+        } elif op == "BUILTIN" and has_key(MG_GK_BYTES, mg_code[i][1][0]) {
+            mg_kinds[i - lo] := GK_BYTES
         }
         alloc after := i + 1 < hi ? depths[i + 1 - lo] : -1
         if after < 0 {
@@ -4525,10 +4537,15 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
             } elif mg_makers[i - lo] != false {
                 alloc m := mg_makers[i - lo]
                 alloc b := m[1] >= 0 ? mg_kinds[m[1] - lo] : GK_ANY
+                alloc a := m[0] >= 0 ? mg_kinds[m[0] - lo] : GK_ANY
                 if op == "NEG" {
-                    kind := b == GK_OTHER ? GK_ANY : b
+                    kind := b >= GK_OTHER ? GK_ANY : b
+                } elif op == "SLICE" and a == GK_BYTES {
+                    kind := GK_BYTES
+                } elif op == "INDEX" and a == GK_BYTES {
+                    kind := GK_INT
                 } elif op == "ADD" or op == "SUB" or op == "MUL" or op == "MOD" or op == "FLOOR_DIV" {
-                    kind := mg_gk_arith(op, m[0] >= 0 ? mg_kinds[m[0] - lo] : GK_ANY, b)
+                    kind := mg_gk_arith(op, a, b)
                 }
             }
             if kind != mg_kinds[i - lo] {
@@ -4544,7 +4561,7 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
                 continue
             }
             # `total := 0` and then `total := total + 0.5` is a Float.
-            if old == GK_INT and kind == GK_OTHER or old == GK_FLOAT {
+            if old == GK_FLOAT or old >= GK_OTHER or (old == GK_INT and kind >= GK_OTHER) {
                 kind := GK_OTHER
             }
             vars[s[1]] := kind
@@ -4600,7 +4617,7 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
             } elif op == "BUILTIN" and has_key(MG_GK_ROOTS, mg_code[i][1][0]) {
                 ask := GK_FLOAT
                 both := false
-            } elif has_key(loads, i) and own != GK_OTHER and own != GK_ANY and has_key(vars, loads[i]) == false {
+            } elif has_key(loads, i) and own < GK_OTHER and own != GK_ANY and has_key(vars, loads[i]) == false {
                 if has_key(vwant, loads[i]) == false {
                     vwant[loads[i]] := own
                     more := true
@@ -4625,6 +4642,12 @@ proc mg_guess_kinds(lo, hi, targets, depths) {
         alloc kind := mg_kinds[i - lo]
         if kind == GK_ANY {
             kind := want[i - lo]
+        }
+        if op == "INDEX" or op == "STORE_INDEX" {
+            alloc m := mg_makers[i - lo]
+            if m != false and m[0] >= 0 and mg_kinds[m[0] - lo] == GK_BYTES {
+                mg_from_bytes[i] := true
+            }
         }
         if op == "INDEX" and kind == GK_INT {
             mg_spec_index[i] := true
@@ -4653,6 +4676,7 @@ proc mg_find_loops(lo, hi, targets, cover, depths) {
     mg_loop_calls := {}
     mg_loop_in := {}
     mg_want_float := {}
+    mg_from_bytes := {}
     mg_float_ranges := []
     alloc i := lo
     loop i < hi {
@@ -5981,6 +6005,18 @@ proc mg_index() {
     } else {
         slow := x_new_label()
     }
+    if mg_fast and has_key(mg_from_bytes, mg_at) and (spec or xmm >= 0) {
+        # Made by a builtin that makes byte lists: that comes first then.
+        mg_index_bytes(["", 0, 0, l, r, offs, spec, rint, slow, -1, xmm, meets])
+        mg_forget(2)
+        x_bind(back)
+        if xmm >= 0 {
+            mg_push([VK_XMM, xmm])
+        } else {
+            mg_push_acc(TY_INT)
+        }
+        return false
+    }
     # Not a list: a byte list is read after the body (mg_index_bytes).
     alloc other := x_new_label()
     mg_tag_cmp(l, offs[1], TAG_LIST)
@@ -6158,7 +6194,9 @@ proc mg_index_bytes(d) {
     if offs[0] > 0 {
         x_lea(RSP, RSP, 16 * offs[0])
     }
-    x_jmp(d[9])
+    if d[9] >= 0 {
+        x_jmp(d[9])
+    }
     return false
 }
 
@@ -6532,6 +6570,13 @@ proc mg_store_index() {
     alloc other := x_new_label()
     alloc xint := mg_ty(x) == TY_INT
     alloc vtag := mg_const_tag(v)
+    if has_key(mg_from_bytes, mg_at) {
+        mg_store_bytes(["", 0, 0, b, x, v, [nstk, boff, xoff, voff], xint, vtag, slow, -1])
+        mg_forget(3)
+        x_bind(back)
+        append(mg_deferred, ["helper", slow, mg_at, "rt_store_index", [b, x, v], [], -1, 0, back, -1])
+        return false
+    }
     mg_tag_cmp(b, boff, TAG_LIST)
     x_jcc(CC_NE, other)
     if xint == false {
@@ -6586,16 +6631,20 @@ proc mg_store_bytes(d) {
         mg_int_check(v, o[3], slow)
     }
     mg_load(RCX, mg_loc(b, o[1]))
-    mg_load(RSI, mg_loc(x, o[2]))
-    x_alu_rm(ALU_CMP, RSI, RCX, 8)
+    alloc at := mg_reg_of(x)
+    if at < 0 or x[0] == VK_ACC {
+        mg_load(RSI, mg_loc(x, o[2]))
+        at := RSI
+    }
+    x_alu_rm(ALU_CMP, at, RCX, 8)
     x_jcc(CC_AE, slow)
     x_load(RDI, RCX, 24)
     if vk == VK_ACC {
         x_alu_ri(ALU_CMP, RAX, 255)
         x_jcc(CC_A, slow)
-        x_store8_x(RDI, RSI, RAX)
+        x_store8_x(RDI, at, RAX)
     } else {
-        x_alu_rr(ALU_ADD, RDI, RSI)
+        x_alu_rr(ALU_ADD, RDI, at)
         mg_load(RSI, mg_loc(v, o[3]))
         if vk != VK_INT {
             x_alu_ri(ALU_CMP, RSI, 255)
@@ -6607,7 +6656,9 @@ proc mg_store_bytes(d) {
     if o[0] > 0 {
         x_lea(RSP, RSP, 16 * o[0])
     }
-    x_jmp(d[10])
+    if d[10] >= 0 {
+        x_jmp(d[10])
+    }
     return false
 }
 
