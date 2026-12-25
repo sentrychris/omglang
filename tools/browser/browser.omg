@@ -45,6 +45,7 @@
 
 import "util.omg" as u
 import "../lib/utf8.omg" as utf8
+import "../lib/clock.omg" as local
 import "../draw/font.omg" as font
 import "../draw/canvas.omg" as gfx
 import "html.omg" as html
@@ -57,6 +58,7 @@ import "net.omg" as net
 import "site.omg" as site
 import "csp.omg" as csp
 import "cookies.omg" as cookies
+import "profile.omg" as profile
 import "tls.omg" as tls
 import "../draw/image.omg" as image
 import "dom.omg" as dom
@@ -129,6 +131,12 @@ alloc addr := []
 alloc addr_caret := 0
 alloc addr_focus := false
 alloc addr_all := false
+alloc found := []              # pages the user has been to that fit: [address, title]
+alloc found_at := -1           # the one that was chosen with the arrow keys
+
+alloc private := false         # nothing is remembered, see profile.omg
+alloc touched := false         # has the user done something since note_visit() wrote one down?
+alloc noted := none            # what that was, see there
 
 # the form control being typed in, and an open drop-down list
 alloc focus := false
@@ -224,6 +232,13 @@ proc draw_bar() {
     # the address
     alloc fx := 108
     alloc fw := W - fx - 10
+    if private {
+        alloc word := "Private"
+        alloc room := ceil(font.measure(ui, utf8.cps(word), 0, length(word))) + 20
+        gfx.round_rect(W - 10 - room, 7, room, BAR - 15, 6, 0, 0xFF50525E)
+        ui_text(word, W - room, 7 + (BAR - 15 - ui.asc - ui.desc) // 2 + ui.asc, 0xFFFFFFFF)
+        fw -= room + 8
+    }
     alloc fy := 7
     alloc fh := BAR - 15
     gfx.round_rect(fx, fy, fw, fh, 6, 0, 0xFFFFFFFF)
@@ -329,6 +344,57 @@ proc draw_popup() {
     return true
 }
 
+# Below the address field: where the user has been before.
+proc found_row() { return ui.asc + ui.desc + 10 }
+
+proc draw_found() {
+    if addr_focus == false or length(found) == 0 {
+        return false
+    }
+    alloc x := 108
+    alloc w := W - x - 10
+    alloc row := found_row()
+    gfx.unclip()
+    gfx.fill(x, BAR - 6, w, length(found) * row + 2, 0xFFFFFFFF)
+    gfx.frame(x, BAR - 6, w, length(found) * row + 2, 1, 0xFF888888)
+    alloc y := BAR - 5
+    alloc i := 0
+    for each in found {
+        alloc here := i == found_at or (mx >= x and mx < x + w and my >= y and my < y + row)
+        if here {
+            gfx.fill(x + 1, y, w - 2, row, 0xFFDCEBFB)
+        }
+        gfx.clip(x + 1, y, x + w - 8, y + row)
+        alloc cps := utf8.cps(each[0])
+        ui_text(each[0], x + 10, y + 5 + ui.asc, 0xFF202020)
+        ui_text(each[1], x + 26 + ceil(font.measure(ui, cps, 0, length(cps))), y + 5 + ui.asc, 0xFF80828C)
+        gfx.unclip()
+        y += row
+        i += 1
+    }
+    return true
+}
+
+# Look again for pages that fit what is in the address field.
+proc find_visits() {
+    found := profile.fitting(utf8.encode(addr), 7)
+    found_at := -1
+}
+
+proc enter_addr() {
+    addr_focus := true
+    addr_all := true
+    addr_caret := length(addr)
+    found := []
+    found_at := -1
+}
+
+proc leave_addr() {
+    addr_focus := false
+    found := []
+    found_at := -1
+}
+
 proc redraw() {
     dirty := false
     last_draw := time_ms()
@@ -343,6 +409,7 @@ proc redraw() {
         draw_status()
     }
     draw_popup()
+    draw_found()
     if win != false {
         window_draw(win, gfx.pixels(), W)
     }
@@ -870,6 +937,72 @@ proc error_page(address, why) {
     return f"<!DOCTYPE html><title>Problem loading page</title><style>body{{font-family:sans-serif;max-width:560px;margin:90px auto;color:#222;line-height:1.5}}h1{{font-size:24px}}p.a{{color:#666;word-break:break-all}}</style><h1>This page could not be loaded</h1><p>{net.html_escape(why)}.</p><p class=a>{net.html_escape(address)}</p>"
 }
 
+# Once a second: what is new goes to the disk, and what other running
+# browsers have written comes from there.
+proc remember(now) {
+    if profile.tick(now) {
+        dom.forget_storage()
+        found := []
+        noted := none
+    }
+}
+
+# --- the browser's own pages -----------------------------------------------------------------
+
+# What they show was written by others in part. They need no scripts, and
+# nothing from anywhere.
+alloc OWN_PAGE := "default-src 'none'; style-src 'unsafe-inline'"
+
+proc own_page(head, body) {
+    return f"<!DOCTYPE html><title>{head}</title><style>body{{font-family:sans-serif;max-width:820px;margin:40px auto;padding:0 16px;color:#222;line-height:1.5}}h1{{font-size:26px}}h2{{font-size:15px;color:#666;margin:26px 0 6px}}p.v{{margin:0;padding:3px 0}}span.t{{color:#888}}a{{text-decoration:none}}span.a{{color:#888;word-break:break-all}}a.x{{color:#999}}</style><h1>{head}</h1>{body}"
+}
+
+alloc MONTHS := ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+proc history_page() {
+    if private {
+        return own_page("History", "<p>This is a private window: nothing of what you do in it is remembered.</p>")
+    }
+    if profile.keeps() == false {
+        return own_page("History", f"<p>Nothing is remembered: {net.html_escape(profile.trouble() == "" ? "there is no place for it" : profile.trouble())}.</p>")
+    }
+    alloc parts := []
+    alloc day := ""
+    for each in profile.latest(400) {
+        alloc t := local.local(each[0])
+        alloc now := f"{t.day} {MONTHS[t.month - 1]} {t.year}"
+        if now != day {
+            append(parts, f"<h2>{now}</h2>")
+            day := now
+        }
+        alloc where := net.html_escape(each[1])
+        alloc name := net.html_escape(each[2] == "" ? each[1] : each[2])
+        alloc short := length(each[1]) > 100 ? net.html_escape(each[1][:100]) + " ..." : where
+        alloc minute := t.minute < 10 ? f"0{t.minute}" : f"{t.minute}"
+        append(parts, f"<p class=v><span class=t>{t.hour}:{minute}</span> <a href=\"{where}\">{name}</a> <span class=a>{short}</span> <a class=x href=\"about:forget-page?{net.html_escape(url.escape(each[1], true))}\" title=\"Forget this page\">forget</a>")
+    }
+    if length(parts) == 0 {
+        append(parts, "<p>Nowhere yet.</p>")
+    }
+    return own_page("History", f"<p><a href=about:forget>Forget everything ...</a></p>{list_join(parts, "")}")
+}
+
+# Asks once more: a click on a link is quickly done.
+proc forget_page() {
+    return own_page("Forget everything", "<p>The browser forgets where you have been, all cookies, and what sites have stored. You will be logged out everywhere.</p><p><a href=about:forget-everything>Forget everything</a></p><p><a href=about:history>Leave it as it is</a></p>")
+}
+
+proc forget(address) {
+    if address == "about:forget-everything" {
+        dom.forget_storage()
+        if profile.forget_all() == false {
+            set_status(f"Not all of it could be removed yet. {profile.trouble()}")
+        }
+    } elif u.starts_with(address, "about:forget-page?") {
+        profile.forget_visit(bytes_to_string(url.unescape_bytes(address[length("about:forget-page?"):])))
+    }
+}
+
 proc charset_of(ctype) {
     alloc low := u.lower(ctype)
     alloc i := u.find(low, "charset=")
@@ -903,6 +1036,7 @@ proc load(address, w, how, scroll_to) {
     alloc charset := "utf-8"
     alloc final := address
     alloc refreshes := 0
+    alloc failed := false
     alloc policy := site.USUAL
     loop true {
         alloc from := ""
@@ -911,6 +1045,12 @@ proc load(address, w, how, scroll_to) {
         if p != false and p.scheme == "about" {
             if p.path == "blank" {
                 bytes := string_bytes("<!DOCTYPE html><title></title>")
+            } elif p.path == "history" {
+                bytes := string_bytes(history_page())
+                says := OWN_PAGE
+            } elif p.path == "forget" {
+                bytes := string_bytes(forget_page())
+                says := OWN_PAGE
             } else {
                 bytes := string_bytes(HOME)
             }
@@ -924,6 +1064,7 @@ proc load(address, w, how, scroll_to) {
                     return false
                 }
                 bytes := string_bytes(error_page(final, r.error))
+                failed := true
             } else {
                 final := r.url
                 from := r.referrer
@@ -1005,7 +1146,7 @@ proc load(address, w, how, scroll_to) {
         past[at][2] := once_more(w)
     }
     set_addr(final)
-    addr_focus := false
+    leave_addr()
     if may_script() and not halt and dom.wants_engine(doc) {
         js_boot(final)
     }
@@ -1037,6 +1178,13 @@ proc load(address, w, how, scroll_to) {
     }
     js_sx := sx
     js_sy := sy
+    touched := touched or w.page == false
+    if failed {
+        noted := none
+    } else {
+        note_visit(how != 0, true)
+        profile.save()               # not only with the next second: a login may be in it
+    }
     busy := false
     set_status("")
     dirty := true
@@ -1064,7 +1212,12 @@ proc goto_fragment(address) {
 proc refused(address, w) {
     alloc p := url.parse(address)
     alloc why := p == false ? "this is not an address the browser understands" : site.refusal("page", w.page, p, false)
-    if w.page == false or why == "" or p != false and p.scheme == "about" {
+    if p != false and p.scheme == "about" {
+        # the browser's own pages are for the user, not for others to lead to
+        # (net.ask counts what one of them asks for as the user's)
+        why := p.path == "blank" ? "" : "this is a page of the browser itself"
+    }
+    if w.page == false or why == "" {
         return false
     }
     set_status(f"Not opened: {why}")
@@ -1076,6 +1229,10 @@ proc refused(address, w) {
 proc go(address, w, how, scroll_to) {
     if address == "" or refused(address, w) {
         return false
+    }
+    if u.starts_with(address, "about:forget-") {
+        forget(address)              # refused() lets only the user do it
+        address := "about:history"
     }
     if busy or in_script > 0 {
         # what is under way lets go first: a download, or the script
@@ -1427,11 +1584,13 @@ proc key(name, held) {
         return true
     }
     if ctrl and (name == "l" or name == "L") {
-        addr_focus := true
-        addr_all := true
-        addr_caret := length(addr)
+        enter_addr()
         set_focus(false)
         dirty := true
+        return true
+    }
+    if ctrl and (name == "h" or name == "H") {
+        go("about:history", net.ask("page", ""), 0, 0)
         return true
     }
     if name == "f5" or (ctrl and (name == "r" or name == "R")) {
@@ -1452,8 +1611,11 @@ proc key(name, held) {
         } elif busy {
             halt := true
             io.stop()
+        } elif addr_focus and length(found) > 0 {
+            found := []
+            found_at := -1
         } elif addr_focus {
-            addr_focus := false
+            leave_addr()
             set_addr(page_url)
         } else {
             set_focus(false)
@@ -1464,7 +1626,7 @@ proc key(name, held) {
     if addr_focus {
         if name == "enter" {
             alloc typed := utf8.encode(addr)
-            addr_focus := false
+            leave_addr()
             go(url.from_typed(typed), net.ask("page", ""), 0, 0)
             return true
         }
@@ -1479,6 +1641,12 @@ proc key(name, held) {
             }
             return true
         }
+        if (name == "down" or name == "up") and length(found) > 0 {
+            found_at := (found_at + (name == "down" ? 1 : length(found) - 1 + (found_at < 0 ? 1 : 0))) % length(found)
+            set_addr(found[found_at][0])
+            dirty := true
+            return true
+        }
         alloc base := addr
         alloc caret := addr_caret
         if addr_all and name != "left" and name != "right" and name != "home" and name != "end" {
@@ -1490,6 +1658,7 @@ proc key(name, held) {
             addr := r[0]
             addr_caret := r[1]
             addr_all := false
+            find_visits()
             dirty := true
         }
         return true
@@ -1801,16 +1970,22 @@ proc mouse_down(x, y, button) {
         dirty := true
         return true
     }
+    if addr_focus and length(found) > 0 and x >= 108 and x < W - 10 and y >= BAR - 5 and y < BAR - 5 + length(found) * found_row() {
+        alloc chosen := found[(y - BAR + 5) // found_row()][0]
+        leave_addr()
+        go(chosen, net.ask("page", ""), 0, 0)
+        return true
+    }
     if y < BAR {
         set_focus(false)
         if x < 36 {
-            addr_focus := false
+            leave_addr()
             go_back()
         } elif x < 66 {
-            addr_focus := false
+            leave_addr()
             go_forward()
         } elif x < 104 {
-            addr_focus := false
+            leave_addr()
             if busy {
                 halt := true
                 io.stop()
@@ -1819,9 +1994,7 @@ proc mouse_down(x, y, button) {
             }
         } else {
             if addr_focus == false {
-                addr_focus := true
-                addr_all := true
-                addr_caret := length(addr)
+                enter_addr()
             } else {
                 # put the caret where the click was
                 addr_all := false
@@ -1843,7 +2016,7 @@ proc mouse_down(x, y, button) {
         return true
     }
     if addr_focus {
-        addr_focus := false
+        leave_addr()
         set_addr(page_url)
         dirty := true
     }
@@ -2021,6 +2194,7 @@ proc resized(w, h) {
 
 proc handle(ev) {
     alloc kind := ev[0]
+    touched := touched or kind == "down" or kind == "key"
     if kind == "move" {
         moved(ev[1], ev[2])
     } elif kind == "wheel" {
@@ -2076,6 +2250,7 @@ proc tick() {
     }
     js_settle()
     alloc now := time_ms()
+    remember(now)
     if busy or addr_focus or focus != false {
         # the caret blinks, the "working" line moves
         if now - last_draw > 120 {
@@ -2465,6 +2640,38 @@ proc js_navigate(where, replace) {
 
 # The page moved to another part of itself, or (with pushState) says
 # it is somewhere else now.
+# The page on show has another address: another one was `loaded`, or its
+# script says so. A script can have any number of them. So for each thing that
+# the user does at most two are remembered: where that led, and where the page
+# went by itself later, the last of those. What comes at once after the first
+# one takes its place.
+proc note_visit(again, loaded) {
+    alloc now := time_ms()
+    alloc known := none
+    if touched {
+        known := profile.visited(page_url, title, again)
+        noted := {address: page_url, at: now, by_itself: false}
+    } elif noted != none and noted.known != none and (noted.by_itself or now - noted.at < 10000) {
+        known := profile.moved(noted.address, page_url, title, noted.known)
+        if known == "gone" {
+            if loaded == false {
+                noted := none
+                return false
+            }
+            known := profile.visited(page_url, title, again)
+        }
+        noted.address := page_url
+    } elif loaded {
+        known := profile.visited(page_url, title, again)
+        noted := {address: page_url, at: now, by_itself: true}
+    } else {
+        return false
+    }
+    noted.known := known
+    touched := false
+    return true
+}
+
 proc js_moved_to(target, replace) {
     if at < 0 {
         return false
@@ -2475,6 +2682,7 @@ proc js_moved_to(target, replace) {
         same_page(target)
     }
     now_at(target)
+    note_visit(replace, false)
     dirty := true
     return true
 }
@@ -2538,6 +2746,9 @@ proc js_scroll(x, y) {
 
 proc js_set_title(text) {
     js_title()
+    if busy == false and noted != none and noted.address == page_url {
+        profile.titled(page_url, title)
+    }
     return true
 }
 
@@ -2625,11 +2836,14 @@ proc js_picture(node) {
     return [0, 0]
 }
 
+# A place for the localStorage of an origin, see profile.omg.
+proc js_storage(origin, make) { return profile.storage(origin, make) }
+
 proc js_host() {
     return {fetch: js_fetch, referrer: js_referrer, navigate: js_navigate, fragment: js_fragment, push_state: js_moved_to,
             history: js_history, history_length: js_history_length, reflow: js_reflow, restyle: js_restyle_host, rect: js_rect,
             view: js_view, scroll: js_scroll, title: js_set_title, cookie_get: js_cookie_get,
-            cookie_set: js_cookie_set, log: js_log, alert: js_alert, focus: js_focus,
+            cookie_set: js_cookie_set, storage: js_storage, log: js_log, alert: js_alert, focus: js_focus,
             activate: js_activate, submit: js_submit, hit: js_hit, picture: js_picture, held: js_held}
 }
 
@@ -2642,6 +2856,7 @@ proc main() {
     alloc page_only := false
     alloc dump := false
     alloc patience := 3000
+    alloc folder := ""
     alloc i := 1
     loop i < length(args) {
         alloc a := args[i]
@@ -2667,6 +2882,11 @@ proc main() {
             scripting := false
         } elif a == "--console" {
             console_out := true
+        } elif a == "--private" {
+            private := true
+        } elif a == "--profile" and i + 1 < length(args) {
+            folder := args[i + 1]
+            i += 1
         } elif a == "--dump" {
             dump := true
         } elif a == "--wait" and i + 1 < length(args) {
@@ -2709,6 +2929,13 @@ proc main() {
         emit "browser: no usable font found on this system"
         return 1
     }
+    # a picture of a page is the same whoever asks for it, unless they say more
+    if private == false {
+        profile.begin(folder != "" ? folder : (shot != "" or dump ? "" : profile.usual()))
+        if profile.trouble() != "" {
+            emit f"browser: nothing will be remembered: {profile.trouble()}"
+        }
+    }
     JS_HOST := js_host()
     css.set_may_count(proc(text, node) { return csp.may_run("attribute", text, node) })
     if shot != "" or dump {
@@ -2725,6 +2952,7 @@ proc main() {
         loop js_on or pending != false {
             js_pump()
             js_idle()
+            remember(time_ms())
             if js_on == false {
                 continue
             }
@@ -2757,6 +2985,7 @@ proc main() {
             gfx.save_png(shot)
         }
         net.close_all()
+        profile.end()
         return 0
     }
     gfx.resize(W, H)
@@ -2775,6 +3004,9 @@ proc main() {
         window_close(win)
     }
     net.close_all()
+    if profile.end() == false {
+        emit f"browser: not everything will be remembered: {profile.trouble()}"
+    }
     return 0
 }
 

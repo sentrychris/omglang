@@ -32,6 +32,7 @@ Where the expected answers come from:
 | `rules.txt` | 191 rules: who owns a name, what a server hears about the page that sent the browser, what a page may ask for, which names in certificates stand for many | the first are the tests of the [Public Suffix List](https://publicsuffix.org) (`test_psl.txt`, in the public domain); the referrers are what Chromium sent; the rest by hand from the standards |
 | `sources.txt` | 198 questions: may a page have a picture from an address, when its `Content-Security-Policy` names these sources | made up at random (and a few from the disk), and answered by Chromium |
 | `cookies.txt` | 151 series of visits, forms and scripts that set cookies in odd ways, and what was sent and kept | made up at random, and answered by Chromium through Playwright, which had two servers on this machine for all the names. Left out were a few where the two differ: `Expires=1 Jan 2037 1:1:1x` is a date by the standard and none in Chromium, and `Max-Age=+5` the other way round |
+| `https.txt` | 49 questions: may this server still be asked without HTTPS, after what others have said | by hand from RFC 6797, and the odd headers that browsers have met |
 | `js/*.js`, `js/want/*.txt` | scripts for the JavaScript engine alone (`tools/browser/js/run.omg`), each printing lines | `TZ=UTC node script.js` with Node 22: the engine must print the same, byte for byte |
 | `js/char-zero.js` | strings with the character of code 0 in them | Node, as the others. Not run where `omg --build` goes through C (macOS): a string of the C runtime ends at its first NUL, see `docs/06-runtime.md` |
 | `js/differences.js` | what the engine does differently from Node, on purpose or not yet (no holes in arrays, no BigInt, strings counted in characters and not in UTF-16 units, ...) | by hand; its answers are the engine's own, so that a change in any of them is noticed |
@@ -42,6 +43,7 @@ Where the expected answers come from:
 | `pages/js/back.js`, `end.html`, `want/js-back.txt` | going back and loading again between two sites | Chromium, but for one cookie, see `back.js` |
 | `pages/js/csp.html`, `csp-end.js`, `want/js-csp.txt` | a page with a `Content-Security-Policy`, which tries what that rules out | Chromium, as for `sites.html` |
 | `pages/js/sites.html`, `sites-end.js`, `want/js-sites.txt` | a page of `www.example.com` that asks its own site and two others for everything in every way (`fetch`, `XMLHttpRequest`, scripts, style sheets, a form, `pushState`), and what the servers heard | Chromium, with `--host-resolver-rules` that lead every name to `server.omg`, which plays all the sites. The browser goes through the same server as its proxy |
+| `memory.sh`, `memory.script`, `pages/js/forget.html` | what is still known in the next run, in another browser at the same time, after one was stopped by force; a page that wants the user to lose it; a user who looks at the history in a window (`omg-desktop --script`) | by hand: what was put in has to come out, and the files are searched for what was forgotten |
 
 The private keys of the certificates were thrown away: nothing here
 can sign anything. The handshake tests make a fresh key each run.

@@ -200,6 +200,8 @@ assert_eq "from where a page may have pictures whose rules name some sources, as
     "$(br sources tests/browser/sources.txt)"
 assert_eq "151 made-up series of visits leave the cookies that they leave in Chromium" "151 stories, 0 wrong" \
     "$(br cookies tests/browser/cookies.txt)"
+assert_eq "which servers are only asked over HTTPS (RFC 6797)" "49 questions, 0 wrong" \
+    "$(br https tests/browser/https.txt)"
 assert_eq "the HTML parser builds the expected tree" \
     "$(tr -d '\r' < tests/browser/want/dom.txt)" "$(br dom tests/browser/pages/dom.html)"
 assert_eq "a gzip file unpacks to what was packed" \
@@ -388,6 +390,9 @@ $(br_page --collect-always tests/browser/pages/js/events.html)
 $(br_page --collect-always "$BR_AT/page/net.html")"
     assert_eq "with --no-js the scripts of a page do not run" "" \
         "$("$BR_W/browser" --no-js --console --dump tests/browser/pages/js/dom.html 2>&1 | tr -d '\r' | sed '/^<html>/,$d')"
+
+    section "Browser: what it remembers"
+    source tests/browser/memory.sh
 else
     echo "  (no TrueType font found on this machine: pages with scripts not tested)"
 fi
@@ -469,6 +474,30 @@ if [ -z "$OMG_WINDOWS" ] && command -v openssl >/dev/null 2>&1; then
     br_tls "a server with only TLS 1.1 is refused" \
         "failed: the secure connection to 127.0.0.1 failed: the server refused: no TLS version in common" rsa \
         -tls1_1 -cipher DEFAULT@SECLEVEL=0
+
+    # A server says that it is only to be asked over HTTPS, also in the next
+    # run. The server of the other tests stands in between, as a proxy: names
+    # on this machine are left out of this.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$BR_W/bank.key" -out "$BR_W/bank.pem" -days 2 -subj "/CN=bank.test" \
+        -addext "subjectAltName=DNS:bank.test,DNS:www.bank.test" >/dev/null 2>&1
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nStrict-Transport-Security: max-age=1000\r\nConnection: close\r\n\r\nsafe' > "$BR_W/account"
+    (cd "$BR_W" && exec openssl s_server -accept $BR_TLS_PORT -cert bank.pem -key bank.key -HTTP -quiet >/dev/null 2>&1) &
+    br_pid=$!
+    "$BR_W/server" $BR_PORT "$BR_W" $BR_TLS_PORT &
+    br_proxy=$!
+    sleep 0.5
+    br_bank() {
+        "$BR_W/browser" --dump --wait 200 --proxy 127.0.0.1:$BR_PORT --ca-file "$BR_W/bank.pem" --profile "$BR_W/bank" "$1/account" 2>&1 |
+            sed -E 's/<[^>]*>//g; s/.*GET.*/in the open/'
+    }
+    assert_eq "a server that wants to be asked over HTTPS only is, in the next run too" "in the open
+safe
+safe
+in the open" "$(br_bank http://bank.test; br_bank https://bank.test; br_bank http://bank.test; br_bank http://www.bank.test)"
+    kill $br_pid $br_proxy 2>/dev/null
+    wait $br_pid $br_proxy 2>/dev/null
+    BR_TLS_PORT=$((BR_TLS_PORT + 1))
 
     # the same server, but its certificate is not on the list
     openssl s_server -accept $BR_TLS_PORT -cert "$BR_W/ec.pem" -key "$BR_W/ec.key" -www -quiet >/dev/null 2>&1 &
