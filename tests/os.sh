@@ -633,7 +633,9 @@ if cmp -s "$OS_W/large.bin" "$OS_W/large.back"; then
 else
     fail "a file goes in and comes out the same" "$(ls -l "$OS_W/large.back" 2>&1)"
 fi
-assert_eq "ls shows what is in a directory" "large.bin  300000" "$(image ls "$OS_W/files.img" /some/where)"
+# Git Bash would make a path of Windows out of this one.
+assert_eq "ls shows what is in a directory" "large.bin  300000" \
+    "$(MSYS2_ARG_CONV_EXCL=/some image ls "$OS_W/files.img" /some/where)"
 assert_contains "and what is at the top" "short.txt  6" "$(image ls "$OS_W/files.img")"
 image put "$OS_W/files.img" "$OS_W/short.txt" some/where/large.bin
 assert_eq "putting a file replaces the one before" "large.bin  6" "$(image ls "$OS_W/files.img" some/where)"
