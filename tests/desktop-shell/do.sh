@@ -19,6 +19,7 @@ case $2 in
         printf '[Desktop Entry]\nType=Application\nName=Busy\nExec=%s/hang Work 208040 %s/wake\n' "$BIN" "$DIR" > "$DIR/data/applications/hang.desktop"
         settings <<< 'pinned = ["hang"]' ;;
     wake) : > "$DIR/wake" ;;
+    memory) awk -v what="$3" '/^VmRSS/ { print what, $2 }' "/proc/$(cat "$DIR/pid")/status" >> "$DIR/memory" ;;
     # bytes in all and free, files in all and free
     disk) echo "$3 $4 $5 $6" > "$DIR/trouble/disks.new" && mv "$DIR/trouble/disks.new" "$DIR/trouble/disks" ;;
     # battery STATUS PERCENT WATTS, one of 50 watt hours; or battery none

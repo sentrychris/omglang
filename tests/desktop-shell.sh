@@ -19,6 +19,7 @@
 #   silent    a program that does not answer: waiting, and ending it
 #   trouble   a disk that fills up and a battery that runs down
 #   print     pictures of the screen and of a window with the key Print
+#   memory    windows, messages and the calendar 40 times: it gives all back
 #
 # Linux only, like the server.
 
@@ -53,7 +54,11 @@ ds_run() {
     printf '#!/bin/sh\necho $$ > "%s/pid"\nexec "%s/bin/omg-shell" --outline "%s/said"\n' "$at" "$DS" "$at" > "$at/session"
     chmod +x "$at/session"
     [ -e "$DS/half.png" ] && cp "$DS/half.png" "$at/"
-    sed -e "s|DIR|$at|g" -e "s|BIN|$DS/bin|g" "tests/desktop-shell/$1.script" > "$at/script"
+    if [ "$1" = memory ]; then
+        bash tests/desktop-shell/memory.sh
+    else
+        cat "tests/desktop-shell/$1.script"
+    fi | sed -e "s|DIR|$at|g" -e "s|BIN|$DS/bin|g" > "$at/script"
     local sound=""
     if [ "$1" = volume ]; then
         "$DS/bin/soundd" --socket "$at/pulse" --out none > /dev/null 2>&1 &
@@ -115,7 +120,7 @@ else
     sed "s|$DS|DIR|g" "$DS/parts.all" > "$DS/parts.out"
     ds_check parts "programs, settings and zones of time"
 
-    for name in launcher bar messages settings follow volume keyboards crash leave silent trouble print; do ds_run $name & done
+    for name in launcher bar messages settings follow volume keyboards crash leave silent trouble print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -131,5 +136,8 @@ else
     ds_check silent "a program that does not answer can be ended"
     ds_check trouble "a disk that is nearly full, and a battery that is nearly empty"
     ds_check print "the key Print saves pictures of the screen and of a window"
+    # 40 windows were 160 KB, before what is made for each was given back
+    assert_eq "windows, messages and the calendar leave no memory behind" "window message calendar " \
+        "$(awk 'NR > 1 { printf "%s ", $2 - last < 100 ? $1 : $1 " +" $2 - last " KB" } { last = $2 }' "$DS/memory/memory")"
     assert_eq "nothing is left behind" "" "$(find "$DS"/*/run -type s -o -name 'display-*')"
 fi
