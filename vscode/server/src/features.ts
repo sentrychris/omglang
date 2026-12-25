@@ -14,7 +14,7 @@ import { HEADER_DOC, OPERATOR_DOCS, keywordDoc } from './language';
 import { Token, isKeyword, offsetAt, positionAt, tokenize } from './lexer';
 import {
     builtinMarkdown, globalMarkdown, intLiteralMarkdown, keywordMarkdown, operatorMarkdown,
-    paramDocOf, rawOpMarkdown, resolvedMarkdown, signatureOf, symbolMarkdown
+    paramDocOf, paramLabel, rawOpMarkdown, resolvedMarkdown, signatureOf, symbolMarkdown
 } from './render';
 import { Workspace, uriToPath } from './workspace';
 
@@ -797,7 +797,7 @@ export function signatureHelp(ws: Workspace, file: FileAnalysis, pos: Position):
         const initInfo = ws.infer.classInit(v.info, 0);
         const sym = initInfo.method;
         if (!sym && initInfo.unknownParent) return null;
-        const params = (sym?.params ?? []).map((p) => p.name);
+        const params = (sym?.params ?? []).map(paramLabel);
         const doc = sym?.doc ? stripParamLines(sym.doc) : v.info.sym.doc;
         return {
             signatures: [makeSignature(v.info.sym.name, params, doc, (p) => (sym ? paramDocOf(sym, p) : undefined))],
@@ -812,7 +812,7 @@ export function signatureHelp(ws: Workspace, file: FileAnalysis, pos: Position):
         sym = ws.infer.instanceMethod(v.info, '__call__', 0);
     }
     if (!sym) return null;
-    const params = (sym.params ?? []).map((p) => p.name);
+    const params = (sym.params ?? []).map(paramLabel);
     const label = names[names.length - 1] === sym.name ? sym.name : names[names.length - 1];
     const doc = sym.doc ? stripParamLines(sym.doc) : undefined;
     return {
@@ -835,7 +835,7 @@ function makeSignature(
         if (i > 0) label += ', ';
         const start = label.length;
         label += p;
-        const d = paramDocFor(p);
+        const d = paramDocFor(p.split(':')[0]);
         infos.push({ label: [start, label.length], documentation: d ? md(d) : undefined });
     });
     label += ')';

@@ -190,6 +190,22 @@ test('declarations', () => {
     has('emit MAX_SIZE', 'MAX_SIZE', 'variable.other.constant');
 });
 
+test('types', () => {
+    const src = 'proc take(xs: [Int]?, by: {zoo.Dog | None}, last): Dog? { return none }';
+    has(src, 'xs', 'variable.parameter');
+    has(src, 'Int', 'support.type');
+    has(src, 'Dog', 'entity.name.type');
+    has(src, 'None', 'support.type');
+    has(src, 'last', 'variable.parameter');
+    has(src, 'Dog', 'entity.name.type', 2);
+    has(src, 'return', 'keyword.control');
+    has('alloc n: Int := 3', 'n', 'variable.other.readwrite');
+    has('alloc n: Int := 3', 'Int', 'support.type');
+    has('alloc MOST: Int | Float := 3', 'Float', 'support.type');
+    has('alloc f := proc(a: String): {Int} { return {a: 1} }', 'Int', 'support.type');
+    hasNot('emit ok ? f(x) : Int', 'Int', 'support.type');
+});
+
 test('calls, builtins and members', () => {
     has('emit length(xs)', 'length', 'support.function.builtin');
     has('emit tcp_nonblocking(h, true)', 'tcp_nonblocking', 'support.function.builtin');

@@ -1261,3 +1261,62 @@ emit [rex.describe(), fido.speak(), Animal.count, Dog.kingdom(), is_a, is_not_s,
     assert.deepEqual(problems(';;;omg\nclass A {}\nclass A {}\n'), ['3 duplicate-alloc 1']);
     assert.deepEqual(problems(';;;omg\nimport "./models.omg" as models\nalloc b := models.Box()\nemit b\n'), ['3 arity 2']);
 });
+
+test('types: read, resolved, shown and used', () => {
+    const src = `;;;omg
+class Dog {
+    alloc name := "Rex"
+
+    proc bark(times: Int): String {
+        return self.name + times
+    }
+}
+
+# Finds one.
+# @param dogs all of them
+proc find(dogs: [Dog], name: String?): Dog? {
+    for d in dogs {
+        if d.name == name {
+            return d
+        }
+    }
+    return none
+}
+
+alloc pack: [Dog] := [Dog()]
+alloc best: Dog? := find(pack, "Rex")
+emit best.name
+`;
+    const { file, uri } = cursor(src);
+    assert.deepEqual(diagnose(ws, file, DEFAULT_DIAGNOSTICS).filter((d) => d.severity !== 4), []);
+    const pos = (needle: string, delta = 0) => positionAt(file.lex.lineStarts, src.indexOf(needle) + delta);
+    const text = (needle: string, delta = 0) => (hover(ws, file, pos(needle, delta))?.contents as { value: string } | undefined)?.value ?? '';
+    assert.match(text('find(pack'), /proc find\(dogs: \[Dog\], name: String\?\): Dog\?/);
+    assert.match(text('best.name'), /alloc best: Dog\? := /);
+    // The class in a type is the class: five uses and its declaration.
+    assert.equal(references(ws, file, pos('Dog {'), true).length, 6);
+    assert.ok(rename(ws, file, pos('[Dog], name', 1), 'Hound'));
+
+    const head = src + 'alloc other := pack[0]\n';
+    for (const [code, found] of [['best.|', 'bark'], ['other.|', 'bark'], ['alloc found := find(pack, none)\nfound.|', 'bark'],
+        ['proc walk(d: Dog?) { d.| }', 'bark'], ['for each in pack { each.| }', 'bark']]) {
+        assert.ok(labels(head + code + '\n').includes(found), code);
+    }
+    const sig = cursor(src + 'find(|)\n');
+    const help = signatureHelp(ws, sig.file, sig.pos)!;
+    assert.equal(help.signatures[0].label, 'find(dogs: [Dog], name: String?)');
+    ws.close(uri);
+});
+
+test('types: what is wrong is said as the compiler says it', () => {
+    const first = (code: string) => {
+        const { file } = cursor(';;;omg\n' + code + '\n');
+        return diagnose(ws, file, DEFAULT_DIAGNOSTICS)[0]?.message ?? '';
+    };
+    assert.match(first('alloc x: int := 1'), /There is no type 'int'. It is called 'Int'/);
+    assert.match(first('alloc x: none := 1'), /There is no type 'none'. It is called 'None'/);
+    assert.match(first('proc f(x: ) { }'), /Expected a type/);
+    assert.match(first('class A { alloc x: Int := 1 }'), /fields of a class cannot have types/);
+    assert.match(first('proc f(x := 1) { }'), /Expected '\)' but got ':='/);
+    assert.match(first('alloc x: Hat := none'), /'Hat' is not defined/);
+});

@@ -31,7 +31,7 @@ export const KEYWORD_DOCS: readonly KeywordDoc[] = [
         syntax: 'proc name(a, b) { ... }\nproc(a, b) { ... }',
         summary: 'Defines a function.',
         details:
-            'Parameters are plain names: no types, no defaults, and a call must pass exactly as many arguments. A proc that ends without `return` gives back `none`.\n\n' +
+            'Parameters have no defaults, and a call must pass exactly as many arguments. A type may stand behind a name and behind the `)`: `proc add(a: Int, b: Int): Int`. It is tested when the program runs. A proc that ends without `return` gives back `none`.\n\n' +
             'Procs are values: pass them around by name, or write an anonymous `proc(a, b) { ... }` expression. A proc written inside another proc is a closure and shares the variables the outer proc had declared *above* it.',
         example: 'proc make_counter() {\n    alloc n := 0\n    proc tick() {\n        n := n + 1\n        return n\n    }\n    return tick\n}\n\nalloc next := make_counter()\nemit next()                   # → 1\nemit next()                   # → 2'
     },
@@ -447,4 +447,16 @@ export const FOREIGN_WORDS: Record<string, string> = {
     undefined: 'OMG has no `undefined`. Use `none` or `false`.',
     True: 'Booleans are lowercase: `true`.',
     False: 'Booleans are lowercase: `false`.'
+};
+
+/** What people write in a type who know the kind by another name. */
+export const TYPE_OTHER_NAMES: Record<string, string> = {
+    none: 'None', nil: 'None', null: 'None', void: 'None',
+    bool: 'Bool', boolean: 'Bool', Boolean: 'Bool',
+    int: 'Int', integer: 'Int', Integer: 'Int',
+    float: 'Float', double: 'Float', Double: 'Float',
+    str: 'String', string: 'String', Str: 'String', Text: 'String',
+    list: 'List', array: 'List', Array: 'List',
+    dict: 'Dict', map: 'Dict', Map: 'Dict',
+    func: 'Proc', Function: 'Proc', any: 'Any'
 };
