@@ -28,3 +28,24 @@ until grep -q '"OMG OS is installed"' /tmp/said-installer; do
     sleep 0.5
 done
 say "installer: installed"
+
+# Then the same for the free space of the third disk, if there is one.
+[ -e /dev/sdc ] || exit 0
+bar_said() { until grep -q -e "$1" /tmp/said-ada; do sleep 0.2; done; }
+while grep -q 'button "Install OMG OS"' /tmp/said-ada; do sleep 0.2; done
+rm -f /tmp/said-installer
+say "installer: closed"
+bar_said 'textbox "Search" \[focused\]'
+say "launcher again"
+until_said 'textbox "Your password" \[focused\]'
+say "installer again: the password"
+until_said 'sdc, 765 MB'
+say "installer again: the disks"
+until_said 'textbox "Name of the computer".*\[focused\]'
+say "installer again: the computer"
+until_said 'checkbox "Encrypt the files".*\[focused\]'
+say "installer again: encryption"
+until_said 'type: add to sdc'
+say "installer again: the last question"
+until_said '"OMG OS is installed"'
+say "installer again: installed"

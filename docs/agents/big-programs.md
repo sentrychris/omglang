@@ -585,6 +585,16 @@ device that exists. On OMG OS it writes to `/dev/sdb` and the like, which are
 is in use. Stage 1 and 2 in `build_os.omg` serve the image and an installed
 disk alike, so a change to either wants `tests/run.sh os-boot` with all parts.
 
+Beside another system (ADR 29) the installer may write to the free space it was
+given and to the two copies of the partition table, and to nothing else.
+`beside-rules.omg` compares every byte of the others after each write that fails;
+a change to `engine.omg` or `table.omg` has to pass it. The place where OMG OS
+begins is `disk.place`: use `start_first`, `efi_first` and `files_first`, not the
+numbers of a whole disk, and never assume that the files are on partition 3.
+`tools/os/firmware/` is the list of systems in the firmware, which the kernel reads
+and writes through `kernel/efi.omg`. Never run either against the firmware of the
+computer that you work on: on any system but OMG OS both refuse.
+
 Updates are `tools/os/update/` (ADR 12). What chooses between the two systems of
 a disk is written twice, `build_chooser` in `build_os.omg` for a BIOS and
 `efi/chooser.omg` for UEFI: change both, and the table in `osb_part_choose` of

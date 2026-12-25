@@ -21,9 +21,45 @@ Which one is for OMG OS? Its number, or nothing to stop.
 > 2
 ```
 
+On a disk that has something else on it there is one more question: whether OMG OS shall use its free space, or erase it. See [beside another system](#beside-another-system).
+
 A stick that was plugged in while the system runs is in use, because its files are in `/media`. `umount` it first. The disk needs room for the system twice, because an [update](../update/README.md) goes beside it, and about 150 MB more. `--name`, `--zone`, `--password` with `--keyboard`, and `--plain` answer the others in advance. Nothing answers the last one: there is no option that erases a disk without asking. The program `Install OMG OS` in the desktop asks the same in a [window](../../apps/installer/README.md). `--list` shows the disks and ends.
 
 What is copied is `/bin` and `/usr`, the directories that are the system's, and all of it belongs to root. Files that people made stay where they are, so do the example programs of the small image. `/etc/hostname`, `/etc/timezone` and `/etc/localtime` keep the answers. There is no question about people: a system that was just installed asks who uses it when it starts for the first time.
+
+## Beside another system
+
+OMG OS can live on the same disk as Windows or Linux, in space that no partition uses. **Nobody has done this on a real computer yet.** It was tried in QEMU, with a disk that is divided as Windows does it and with a real Linux that starts through GRUB.
+
+Before that:
+
+1. **Copy the files of the other system somewhere else.** A mistake in a partition table makes a whole disk unreadable, and this is new.
+2. **Make space.** The installer makes no partition smaller. Windows does that itself: *Disk Management*, right click on `C:`, *Shrink Volume*, and leave what becomes free *unallocated*. 1 GB is enough to look around, 20 GB for real use.
+3. **If Windows encrypts its disk (BitLocker), have the recovery key at hand** (it is at [aka.ms/myrecoverykey](https://aka.ms/myrecoverykey) for a Microsoft account), and suspend BitLocker while you change things. It may ask for that key when Secure Boot has been switched off.
+4. **Switch Secure Boot off** in the setup of the firmware, because OMG OS is not signed.
+5. **Switch Windows off completely**: hold Shift while you click *Shut down*. Otherwise it only sleeps ("Fast Startup") and still has its files open.
+
+Then start from the stick, *from UEFI*, choose the disk, choose its free space, and type `add to sdb`. The words for erasing are others.
+
+```
+  1  use the 315 MB of free space on sdb, and keep everything else that is on it
+  2  erase all of sdb
+Which of the two? 1 or 2, or nothing to stop.
+```
+
+From then on the computer shows for five seconds what there is, and then starts OMG OS. A number starts another system, Enter starts OMG OS at once, and any other key stops the clock. [`omg-start`](../firmware/README.md) changes the seconds and the order, and can start another system once.
+
+It gets the largest piece of free space, and in it three partitions of its own. It writes nothing else on the disk but the table of partitions: not to the other partitions, not to the one that Windows starts from, and not to the start code of a BIOS. The table is changed last, first the copy that does not count and then the one that does, one sector at a time. `tests/fixtures/os/beside-rules.omg` lets every single write fail, and loses it, and compares every byte of the others.
+
+It refuses a disk that
+
+- is divided for a BIOS (MBR), or has such a table beside its GPT, or was found by a computer that did not start from UEFI,
+- has a damaged table, or partitions that lie on each other,
+- is a dynamic disk of Windows, which has a table of its own that would not know of ours,
+- has an OMG OS already, or too little space in one piece,
+- can be pulled out. Of such a disk a computer starts what it finds first, and that is the other system.
+
+To get rid of OMG OS again, delete its three partitions with the tools of the other system. Windows shows them in *Disk Management* as partitions without a file system, and does not give them letters. The entry in the firmware does no harm; an OMG OS on a stick can remove it with `omg-start --remove`, and most firmwares can in their setup.
 
 ## Repairing
 
@@ -40,7 +76,7 @@ bin/omg --build tools/os/install/install.omg omg-install
 ./omg-install --from omgos.img --image disk.img --size 4G
 ```
 
-With `--password FILE` the files in it are encrypted, with the first line of FILE for a password, which is typed on an American keyboard unless `--keyboard` names another one. The file takes up only what is in it, not all of its size. A file that is there already is only written to after `erase disk.img`, and never when it is the one that is installed from.
+With `--beside` it goes into the free space of an image that is there and keeps the rest. With `--password FILE` the files in it are encrypted, with the first line of FILE for a password, which is typed on an American keyboard unless `--keyboard` names another one. The file takes up only what is in it, not all of its size. A file that is there already is only written to after `erase disk.img`, and never when it is the one that is installed from.
 
 ## What keeps other disks safe
 
@@ -65,6 +101,8 @@ The reasons are in [decision 9](../../../docs/adr/0009-an-installed-disk.md), an
 | 198,656 | the rest, at most 55 TiB | OMGFS, type `eda1483a-c765-4d17-a9d8-7f614e070f28` |
 | the last 33 | | The copy of the GPT |
 
+Beside another system the same three, one behind the other, begin where the free space does, and there is no stage 1. The first two have types of their own, so that no other system takes them for its own: `278e90ba-7f4f-42d8-9aa4-86831559fb35` and `132c7def-4a2c-4991-a219-620d69838f79`. Why is in [decision 29](../../../docs/adr/0029-beside-another-system.md).
+
 With [encryption](../crypt/README.md) the third partition begins with 16 MiB for the passwords, and the OMGFS, encrypted, is behind them. Its type stays the same.
 
 The system is in `/system/1`, the next one will be in `/system/2`, and `/bin` and `/usr` are links to `/system/now/bin` and `/system/now/usr`: `now` is whichever was started.
@@ -83,13 +121,14 @@ Stage 1 has the first sector of what it loads in its bytes 432 to 439. The kerne
 | `look.omg` | What is on a disk |
 | `table.omg` | Partition tables: reads MBR and GPT, makes GPT |
 | `fat32.omg` | Makes the FAT32 partition |
+| `enter.omg` | Afterwards: tells the firmware what to start, with [`../firmware/menu.omg`](../firmware/README.md) |
 
 `tests/run.sh os` tests the Linux side, and `tests/run.sh os-boot` installs onto an empty disk in QEMU and starts from that disk alone.
 
 ## Left out
 
-- Keeping what is on a disk: it always takes all of it. Installing beside another system, into a free partition, does not work.
-- Firmware that starts a built-in disk only when it has an entry of its own: none is made. `\EFI\BOOT\BOOTX64.EFI` is what firmware looks for without one, and by the UEFI specification that is meant for disks that can be taken out. Most PCs do it for built-in ones too, and those that do not need the entry to be made in their setup program.
+- Making a partition of another system smaller, or using one that is there.
+- Beside another system on a disk that is divided for a BIOS.
 - A second IDE disk: the kernel's IDE driver knows only the first one. SATA, NVMe and USB disks are all seen.
 - Encrypting a disk that has files on it already.
 - Secure Boot, RAID, SATA disks with sectors of 4096 bytes.

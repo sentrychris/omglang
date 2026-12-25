@@ -5,6 +5,7 @@
 # is its first user. She opens the launcher, starts the installer, says her password,
 # chooses the empty disk, gives the new computer a name and a place, and types that the
 # disk may be erased. Then a machine with that disk alone starts, and asks who uses it.
+# Before that she does it once more, for the free space of a disk with another system.
 #
 # What is refused, and what happens when something goes wrong, is tested in os.sh,
 # os-boot.sh and installer.sh. Needs qemu-system-x86_64, or is skipped, unless
@@ -46,9 +47,29 @@ assert_eq "the disk with the system is built" "0" "$?"
 truncate -s 700M "$OSI_W/new.img"
 mkfifo "$OSI_W/monitor"
 
-# osi_start <name> <disk...>: a machine with these disks
+# A disk with a stand-in for another system, before and behind its free space. OMG OS
+# goes there only on a computer that has started from UEFI.
+osi_ovmf="${OMG_OS_OVMF:-}"
+for osi_f in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd \
+    /usr/share/edk2/ovmf/OVMF.fd /usr/share/edk2/x64/OVMF.fd; do
+    [ -z "$osi_ovmf" ] && [ -f "$osi_f" ] && osi_ovmf="$osi_f"
+done
+if [ -n "$osi_ovmf" ] && command -v sfdisk > /dev/null; then
+    truncate -s 730M "$OSI_W/shared.img"
+    printf '%s\n' 'label: gpt' 'start=2048,size=16384,type=U' 'start=1474560,size=16384,type=L' |
+        sfdisk -q "$OSI_W/shared.img"
+    for osi_at in 2048 1474560; do
+        head -c $((16384 * 512)) /dev/urandom | dd of="$OSI_W/shared.img" bs=512 seek=$osi_at conv=notrunc status=none
+    done
+    cp --sparse=always "$OSI_W/shared.img" "$OSI_W/before.img"
+else
+    echo "  (nothing is installed beside another system: that needs OVMF.fd and sfdisk)"
+    osi_ovmf=""
+fi
+
+# osi_start <name> <disk...>: a machine with these disks, with UEFI if OSI_BIOS says so
 osi_start() {
-    local disk disks=()
+    local disk disks=(${OSI_BIOS:+-bios "$OSI_BIOS"})
     OSI_LOG="$OSI_W/$1.log"
     shift
     for disk in "$@"; do disks+=(-drive "format=raw,file=$OSI_W/$disk"); done
@@ -96,7 +117,7 @@ osi_check() {
     end_suite
 }
 
-osi_start install os.img new.img
+OSI_BIOS="$osi_ovmf" osi_start install os.img new.img ${osi_ovmf:+shared.img}
 osi_check login "a machine starts with an empty disk beside its own"
 osi_keys a d a tab tab e n g i n e tab e n g i n e ret
 osi_check desktop "Ada is its first user"
@@ -115,6 +136,24 @@ osi_check "installer: the last question" "wants no password for the disk"
 osi_keys e r a s e spc s d b tab tab spc
 # 200 MB are read and written, which takes 25 seconds, or minutes beside other machines.
 osi_check "installer: installed" "and says that the disk may be erased"
+if [ -n "$osi_ovmf" ]; then
+    osi_keys alt-f4
+    osi_check "installer: closed" "she closes it"
+    osi_keys meta_l
+    osi_check "launcher again" "opens the launcher again"
+    osi_keys i n s t a l l ret
+    osi_check "installer again: the password" "and the installer"
+    osi_keys e n g i n e ret
+    osi_check "installer again: the disks" "which shows a disk with another system"
+    osi_keys down down down ret
+    osi_check "installer again: the computer" "she chooses that, and leaves it at keeping what is there"
+    osi_keys ret
+    osi_check "installer again: encryption" "takes the name that it suggests"
+    osi_keys tab tab spc
+    osi_check "installer again: the last question" "and is asked other words"
+    osi_keys a d d spc t o spc s d c tab tab spc
+    osi_check "installer again: installed" "so OMG OS is installed in the free space"
+fi
 osi_quit
 
 assert_contains "nothing is wrong with the new disk" "0 problems" "$("$OSI_W/image" check "$OSI_W/new.img" 2>&1)"
@@ -122,6 +161,16 @@ assert_eq "nothing of Ada's is on it, nor a password" "bin -> /system/now/bin et
     "$({ "$OSI_W/image" ls "$OSI_W/new.img"; "$OSI_W/image" ls "$OSI_W/new.img" /etc; } | sed 's/  .*//' | tr '\n' ' ' | sed 's/ $//')"
 "$OSI_W/image" get "$OSI_W/new.img" etc/hostname "$OSI_W/hostname" > /dev/null 2>&1
 assert_eq "the new computer has its name" "attic" "$(cat "$OSI_W/hostname" 2> /dev/null)"
+
+if [ -n "$osi_ovmf" ]; then
+    assert_contains "nothing is wrong with the one in the free space" "0 problems" "$("$OSI_W/image" check "$OSI_W/shared.img" 2>&1)"
+    for osi_at in 2048 1474560; do
+        assert_eq "the other system's partition at $osi_at is as it was" "same" \
+            "$(cmp -n $((16384 * 512)) -i $((osi_at * 512)) "$OSI_W/shared.img" "$OSI_W/before.img" 2>&1 && echo same)"
+    done
+    assert_eq "and stays in the table" "$(sfdisk -d "$OSI_W/before.img" | grep '^/' | sed 's/.*: *//')" \
+        "$(sfdisk -d "$OSI_W/shared.img" | grep '^/' | sed 's/.*: *//' | head -n 2)"
+fi
 
 for file in "${OSI_TELL[@]}"; do
     "$OSI_W/image" put "$OSI_W/new.img" "${file%=*}" "${file#*=}" > /dev/null

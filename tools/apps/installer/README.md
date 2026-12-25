@@ -8,15 +8,17 @@ What is written where, and what keeps other disks safe, is told in
 another way to answer its questions:
 
 1. **The disk.** All of them are shown, with what is on them, and with
-   the reason when one cannot be chosen.
+   the reason when one cannot be chosen. On one with another system, OMG OS
+   can use the free space and [keep the rest](../../os/install/README.md#beside-another-system);
+   that is chosen to begin with, and erasing all of it is the other choice.
 2. **The computer**: its name, and where it is.
 3. **Encryption**: whether the files shall be [encrypted](../../os/crypt/README.md),
    and then the password, twice, and the keyboard that it is typed on when
    the computer starts. It begins with the one of whoever is logged in, and
    a password that it cannot write is refused.
-4. **The last question.** The disk once more, what will be lost, and the
-   words `erase sdb` to type. Only then the button works, and Enter does
-   not push it.
+4. **The last question.** The disk once more, what will be lost or what
+   stays, and the words `erase sdb` or `add to sdb` to type. Only then the button works, and Enter does
+   not push the one that erases.
 5. It writes, and reads everything back.
 
 A disk that has OMG OS already can be **repaired** instead, when it does
