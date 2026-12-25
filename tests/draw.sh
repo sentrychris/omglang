@@ -29,6 +29,8 @@ dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --woff > "$DR_W/woff-vm.t
 dr_woff_vm=$!
 dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --cff tests/draw/cff/ > "$DR_W/cff-vm.txt" &
 dr_cff_vm=$!
+dr "$OMG_NATIVE" --vm tests/draw/draw_test.omg "$DR_W" --slide tests/draw/slide/ > "$DR_W/slide-vm.txt" &
+dr_slide_vm=$!
 "$OMG_NATIVE" --build tests/draw/draw_test.omg "$DR_W/draw_test" >/dev/null 2>&1
 if is_executable "$DR_W/draw_test"; then
     pass "the tests build"
@@ -57,6 +59,8 @@ wait $dr_woff_vm
 assert_eq "web fonts are the same on the VM" "[8, []]" "$(cat "$DR_W/woff-vm.txt")"
 wait $dr_cff_vm
 assert_eq "outlines in the CFF format are the same on the VM" "[60, []]" "$(cat "$DR_W/cff-vm.txt")"
+wait $dr_slide_vm
+assert_eq "fonts with a sliding weight are the same on the VM" "[445, []]" "$(cat "$DR_W/slide-vm.txt")"
 if command -v node >/dev/null 2>&1; then
     "$OMG_NATIVE" --emit-js tests/draw/draw_test.omg "$DR_W/draw_test.js" >/dev/null 2>&1
     assert_eq "... and as JavaScript" "$DR_PICTURE" "$(dr node "$DR_W/draw_test.js" "$DR_W" --picture)"
@@ -66,6 +70,8 @@ if command -v node >/dev/null 2>&1; then
         "$(dr node "$DR_W/draw_test.js" "$DR_W" --woff)"
     assert_eq "outlines in the CFF format are the same as JavaScript" "[60, []]" \
         "$(dr node "$DR_W/draw_test.js" "$DR_W" --cff tests/draw/cff/)"
+    assert_eq "fonts with a sliding weight are the same as JavaScript" "[445, []]" \
+        "$(dr node "$DR_W/draw_test.js" "$DR_W" --slide tests/draw/slide/)"
 fi
 # The same without being told where the fonts are.
 assert_eq "a program started in the repository finds the fonts" "$DR_PICTURE" \

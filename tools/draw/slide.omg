@@ -1,0 +1,459 @@
+;;;omg
+# Fonts with a sliding weight.
+#
+# Such a font holds one outline for each letter, and lists of how far each
+# point of it moves on the way to other looks: to the heaviest weight, to the
+# narrowest width. Whatever lies between is worked out: half as heavy is half
+# as far. The directions a font can change in are its axes: "wght" is the
+# weight, "wdth" the width, "opsz" the size it is meant for, "slnt" how much
+# it leans, and a font may have more of its own.
+#
+# font.omg asks here. A place among the looks is a list of numbers from -1 to
+# 1, one for each axis, where 0 is the outline as it is in the file.
+#
+# https://learn.microsoft.com/en-us/typography/opentype/spec/ describes the
+# tables fvar (the axes), avar (a way there that is not straight), gvar (how
+# points move), HVAR (how widths change), MVAR (how lines change) and GDEF
+# (how kerning changes).
+
+alloc MOST_AXES := 64
+alloc MOST_LOOKED_AT := 100_000     # so many entries of a table, before a font is taken for a trap
+
+proc _too_much() { raise("ValueError: this table is too large") }
+
+proc _u16(b, p) { return (b[p] << 8) | b[p + 1] }
+proc _s16(b, p) { return (((b[p] << 8) | b[p + 1]) ^ 0x8000) - 0x8000 }
+proc _u32(b, p) { return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3] }
+proc _s32(b, p) { return (_u32(b, p) ^ 0x80000000) - 0x80000000 }
+
+# --- where among the looks ---------------------------------------------------------------
+
+# The axes of a font: [name, least, usual, most] for each. `p` is where the
+# table fvar begins.
+proc axes(b, p) {
+    alloc out := []
+    alloc many := _u16(b, p + 8)
+    if many > MOST_AXES { return out }
+    for i in 0..many {
+        alloc at := p + _u16(b, p + 4) + i * _u16(b, p + 10)
+        alloc usual := _s32(b, at + 8) / 65536
+        alloc least := _s32(b, at + 4) / 65536
+        alloc most := _s32(b, at + 12) / 65536
+        append(out, [bytes_to_string(b[at:at + 4]), least < usual ? least : usual, usual, most > usual ? most : usual])
+    }
+    return out
+}
+
+# The place that belongs to {name: value}. Axes that are not named keep their
+# usual value. `avar` is where that table begins, 0 when there is none.
+proc place(b, axes, avar, values) {
+    alloc out := []
+    alloc p := avar + 8
+    if avar != 0 and _u16(b, avar + 6) != length(axes) { avar := 0 }
+    for [name, least, usual, most] in axes {
+        alloc v := has_key(values, name) ? values[name] : usual
+        v := v < least ? least : v > most ? most : v
+        v := v < usual ? (v - usual) / (usual - least) : v > usual ? (v - usual) / (most - usual) : 0
+        if avar != 0 {
+            # pairs: what was -1 to 1 before, and what it is to be
+            alloc many := _u16(b, p)
+            alloc before := none
+            for i in 0..many {
+                alloc from := _s16(b, p + 2 + i * 4) / 16384
+                alloc to := _s16(b, p + 4 + i * 4) / 16384
+                if from >= v {
+                    if from == v or before == none { v := from == v ? to : v } else {
+                        v := before[1] + (v - before[0]) * (to - before[1]) / (from - before[0])
+                    }
+                    break
+                }
+                before := [from, to]
+            }
+            p += 2 + many * 4
+        }
+        append(out, floor(v * 16384 + 0.5) / 16384)
+    }
+    return out
+}
+
+# How much of a change counts at a place. It counts in full at its peak, and
+# less and less on the way to where it starts and ends. All of this for each
+# axis: `peak`, `start` and `end` say where these numbers are in b. Where
+# `start` is 0, a change begins at the usual look.
+proc _share(b, place, peak, start, end) {
+    alloc out := 1
+    for i, v in place {
+        alloc top := _s16(b, peak + i * 2) / 16384
+        if top == 0 or v == top { continue }
+        if start == 0 {
+            if v == 0 or (v < 0) != (top < 0) or abs(v) > abs(top) { return 0 }
+            out *= v / top
+            continue
+        }
+        alloc from := _s16(b, start + i * 2) / 16384
+        alloc to := _s16(b, end + i * 2) / 16384
+        if from > top or top > to or from < 0 and to > 0 { continue }
+        if v <= from or v >= to { return 0 }
+        out *= v < top ? (v - from) / (top - from) : (to - v) / (to - top)
+    }
+    return out
+}
+
+# --- how points move --------------------------------------------------------------------------
+
+# What is needed to move the points of a font at a place. t says where the
+# tables of the font begin.
+proc read(b, t, place) {
+    alloc out := {b: b, place: place, gvar: 0, looks: 0, places: 0, long: false, many: 0, first: 0, widths: false, width_of: 0, lines: {}, others: {tables: []}}
+    alloc p := has_key(t, "gvar") ? t["gvar"] : 0
+    if p != 0 and _u16(b, p + 4) == length(place) {
+        out.gvar := p
+        out.looks := p + _u32(b, p + 8)
+        out.many := _u16(b, p + 12)
+        out.long := (_u16(b, p + 14) & 1) != 0
+        out.first := p + _u32(b, p + 16)
+    }
+    if has_key(t, "HVAR") {
+        p := t["HVAR"]
+        out.widths := _store(b, p + _u32(b, p + 4), place)
+        alloc map := _u32(b, p + 8)
+        out.width_of := map == 0 ? 0 : p + map
+    }
+    if has_key(t, "MVAR") {
+        p := t["MVAR"]
+        if _u16(b, p + 10) != 0 {
+            alloc lines := _store(b, p + _u16(b, p + 10), place)
+            for i in 0.._u16(b, p + 8) {
+                alloc r := p + 12 + i * _u16(b, p + 6)
+                alloc name := bytes_to_string(b[r:r + 4])
+                # how far up and down a line goes, and what is left between two
+                if name in ["hasc", "hdsc", "hlgp"] and not has_key(out.lines, name) { out.lines[name] := change(lines, _u16(b, r + 4), _u16(b, r + 6)) }
+            }
+        }
+    }
+    if has_key(t, "GDEF") and _u32(b, t["GDEF"]) >= 0x00010003 {
+        p := _u32(b, t["GDEF"] + 14)
+        if p != 0 { out.others := _store(b, t["GDEF"] + p, place) }
+    }
+    return out
+}
+
+# In some places another outline is taken for a letter: a dollar sign whose
+# line does not go through the S where the weight leaves no room for it. What
+# comes back is a list of lookups, each a list of where its tables are, that
+# say which outline is taken for which. A damaged table swaps nothing.
+proc swaps(b, t, place) {
+    try { return _swaps(b, t, place) } except e { return [] }
+}
+proc _swaps(b, t, place) {
+    alloc left := MOST_LOOKED_AT
+    if not has_key(t, "GSUB") { return [] }
+    alloc gsub := t["GSUB"]
+    if _u32(b, gsub) < 0x00010001 or _u32(b, gsub + 10) == 0 { return [] }
+    alloc p := gsub + _u32(b, gsub + 10)     # a list of places and what counts there
+    alloc features := gsub + _u16(b, gsub + 6)
+    alloc lookups := gsub + _u16(b, gsub + 8)
+    for i in 0.._u32(b, p + 4) {
+        alloc set := p + _u32(b, p + 8 + i * 8)
+        alloc here := true
+        alloc many := set == p ? 0 : _u16(b, set)    # without a set it is everywhere
+        left -= many + 1
+        if left < 0 { _too_much() }
+        for k in 0..many {
+            alloc at := set + _u32(b, set + 2 + k * 4)
+            alloc v := place[_u16(b, at + 2)] * 16384
+            if _u16(b, at) != 1 or v < _s16(b, at + 4) or v > _s16(b, at + 6) {
+                here := false
+                break
+            }
+        }
+        if not here { continue }
+        alloc out := []
+        alloc numbers := {}
+        alloc what := p + _u32(b, p + 12 + i * 8)
+        for k in 0.._u16(b, what + 4) {
+            alloc tag := features + 2 + _u16(b, what + 6 + k * 6) * 6
+            tag := bytes_to_string(b[tag:tag + 4])
+            if tag != "rvrn" and tag != "rclt" { continue }
+            alloc at := what + _u32(b, what + 8 + k * 6)
+            left -= _u16(b, at + 2) + 1
+            if left < 0 { _too_much() }
+            for j in 0.._u16(b, at + 2) { numbers[f"{_u16(b, at + 4 + j * 2)}"] := true }
+        }
+        # in the order of the font
+        if length(numbers) == 0 { return out }
+        for n in 0.._u16(b, lookups) {
+            if not has_key(numbers, f"{n}") { continue }
+            alloc at := lookups + _u16(b, lookups + 2 + n * 2)
+            alloc tables := []
+            left -= _u16(b, at + 4)
+            if left < 0 { _too_much() }
+            for k in 0.._u16(b, at + 4) {
+                alloc kind := _u16(b, at)
+                alloc table := at + _u16(b, at + 6 + k * 2)
+                if kind == 7 {
+                    kind := _u16(b, table + 2)
+                    table += _u32(b, table + 4)
+                }
+                if kind == 1 { append(tables, table) }
+            }
+            if length(tables) > 0 { append(out, tables) }
+        }
+        return out
+    }
+    return []
+}
+
+# A list of numbers of points, none when it is all of them, and where it ends.
+proc _numbers(b, p) {
+    alloc many := b[p]
+    p += 1
+    if many == 0 { return [none, p] }
+    if many >= 128 {
+        many := (many & 127) << 8 | b[p]
+        p += 1
+    }
+    alloc out := []
+    alloc v := 0
+    loop length(out) < many {
+        alloc run := b[p]
+        p += 1
+        for i in 0..(run & 127) + 1 {
+            if run >= 128 {
+                v += _u16(b, p)
+                p += 2
+            } else {
+                v += b[p]
+                p += 1
+            }
+            append(out, v)
+        }
+    }
+    return [out, p]
+}
+
+# So many distances, and where they end.
+proc _distances(b, p, many) {
+    alloc out := []
+    loop length(out) < many {
+        alloc run := b[p]
+        alloc n := (run & 63) + 1
+        p += 1
+        if run >= 192 {
+            for i in 0..n { append(out, _s32(b, p + i * 4)) }
+            p += n * 4
+        } elif run >= 128 {
+            for i in 0..n { append(out, 0) }
+        } elif run >= 64 {
+            for i in 0..n { append(out, _s16(b, p + i * 2)) }
+            p += n * 2
+        } else {
+            for i in 0..n { append(out, (b[p + i] ^ 128) - 128) }
+            p += n
+        }
+    }
+    return [out, p]
+}
+
+# Where only some points are told how far to move, those between them on the
+# same curve follow. `at` are the places of the points before any moves, and
+# `moves` the distances of those that `told` marks.
+proc _follow(at, moves, told, ends) {
+    alloc from := 0
+    for end in ends {
+        alloc first := from
+        loop first <= end and told[first] == 0 { first += 1 }
+        if first <= end {
+            alloc a := first
+            loop true {
+                # from one that is told to the next, round the curve
+                alloc z := a
+                loop true {
+                    z := z == end ? from : z + 1
+                    if told[z] != 0 { break }
+                }
+                alloc [low, high, dl, dh] := at[a] <= at[z] ? [at[a], at[z], moves[a], moves[z]] : [at[z], at[a], moves[z], moves[a]]
+                alloc i := a == end ? from : a + 1
+                loop i != z {
+                    alloc v := at[i]
+                    if low == high { moves[i] := dl == dh ? dl : 0 } elif v <= low { moves[i] := dl } elif v >= high { moves[i] := dh } else {
+                        moves[i] := dl + (v - low) * (dh - dl) / (high - low)
+                    }
+                    i := i == end ? from : i + 1
+                }
+                a := z
+                if a == first { break }
+            }
+        }
+        from := end + 1
+    }
+    return none
+}
+
+# Moves the points xs, ys of glyph g. `ends` are the last points of its
+# curves, or none when the points are the places of its parts, which do not
+# follow each other. What comes back is how far the left edge of the glyph and
+# its right edge move. `spend` is told how much work it is.
+proc move(s, g, xs, ys, ends, spend) {
+    alloc b := s.b
+    if s.gvar == 0 or g >= s.many { return [0, 0] }
+    alloc places := s.gvar + 20
+    alloc p := s.first + (s.long ? _u32(b, places + g * 4) : _u16(b, places + g * 2) * 2)
+    alloc end := s.first + (s.long ? _u32(b, places + g * 4 + 4) : _u16(b, places + g * 2 + 2) * 2)
+    if end <= p { return [0, 0] }
+    alloc axes := length(s.place)
+    # four more points say where the edges of the letter are
+    alloc n := length(xs) + 4
+    alloc mx := list_repeat(0, n)
+    alloc my := list_repeat(0, n)
+    alloc many := _u16(b, p)
+    alloc data := p + _u16(b, p + 2)
+    alloc all := none                   # the points that changes are about if they do not say it
+    if (many & 0x8000) != 0 { [all, data] := _numbers(b, data) }
+    p += 4
+    for each in 0..many & 0x0FFF {
+        alloc size := _u16(b, p)
+        alloc kind := _u16(b, p + 2)
+        p += 4
+        alloc peak := s.looks + (kind & 0x0FFF) * axes * 2
+        if (kind & 0x8000) != 0 {
+            peak := p
+            p += axes * 2
+        }
+        alloc start := 0
+        if (kind & 0x4000) != 0 {
+            start := p
+            p += axes * 4
+        }
+        alloc share := _share(b, s.place, peak, start, start + axes * 2)
+        alloc q := data
+        data += size
+        spend(1)
+        if share == 0 { continue }
+        alloc which := all
+        if (kind & 0x2000) != 0 { [which, q] := _numbers(b, q) }
+        alloc told := which == none ? n : length(which)
+        spend(which == none ? n : n + told)
+        alloc dx := none
+        alloc dy := none
+        [dx, q] := _distances(b, q, told)
+        [dy, q] := _distances(b, q, told)
+        if which != none {
+            alloc marks := bytes_repeat(0, n)
+            alloc fx := list_repeat(0, n)
+            alloc fy := list_repeat(0, n)
+            for i, k in which {
+                if k < n {
+                    marks[k] := 1
+                    fx[k] := dx[i]
+                    fy[k] := dy[i]
+                }
+            }
+            if ends != none {
+                _follow(xs, fx, marks, ends)
+                _follow(ys, fy, marks, ends)
+            }
+            dx := fx
+            dy := fy
+        }
+        for i in 0..n {
+            mx[i] += dx[i] * share
+            my[i] += dy[i] * share
+        }
+    }
+    for i in 0..n - 4 {
+        xs[i] += mx[i]
+        ys[i] += my[i]
+    }
+    return [mx[n - 4], mx[n - 3]]
+}
+
+# --- other numbers of a font -------------------------------------------------------------------
+#
+# Widths and the like are kept in a store: tables of rows, where a row says
+# how much one number changes in each of some regions among the looks.
+
+# {b, tables: where each begins, shares: how much each region counts}
+proc _store(b, p, place) {
+    alloc out := {b: b, tables: [], shares: []}
+    alloc regions := p + _u32(b, p + 2)
+    alloc axes := _u16(b, regions)
+    if axes != length(place) { return out }
+    alloc numbers := b[regions + 4:regions + 4 + _u16(b, regions + 2) * axes * 6]
+    # start, peak and end of an axis stand together here, and _share() has
+    # all peaks, all starts and all ends
+    for r in 0.._u16(b, regions + 2) {
+        alloc one := bytes_repeat(0, axes * 6)
+        for i in 0..axes {
+            for k in 0..3 {
+                alloc at := (r * axes + i) * 6 + k * 2
+                alloc to := ([1, 0, 2][k] * axes + i) * 2
+                one[to] := numbers[at]
+                one[to + 1] := numbers[at + 1]
+            }
+        }
+        append(out.shares, _share(one, place, 0, axes * 2, axes * 4))
+    }
+    for i in 0.._u16(b, p + 6) { append(out.tables, p + _u32(b, p + 8 + i * 4)) }
+    return out
+}
+
+# How much each region counts that the rows of a table are about, for each of
+# the tables: for outlines that keep the changes themselves (CFF2).
+proc shares(b, p, place) {
+    alloc out := []
+    alloc store := _store(b, p, place)
+    alloc left := MOST_LOOKED_AT
+    for at in store.tables {
+        alloc one := []
+        left -= _u16(b, at + 4)
+        if left < 0 { _too_much() }
+        for i in 0.._u16(b, at + 4) { append(one, store.shares[_u16(b, at + 6 + i * 2)]) }
+        append(out, one)
+    }
+    return out
+}
+
+# How much the number in row `row` of table `table` changes.
+proc change(store, table, row) {
+    if table >= length(store.tables) { return 0 }
+    alloc b := store.b
+    alloc p := store.tables[table]
+    if row >= _u16(b, p) { return 0 }
+    alloc kind := _u16(b, p + 2)
+    alloc wide := kind & 0x7FFF          # so many are kept in more bytes than the others
+    alloc many := _u16(b, p + 4)
+    alloc size := kind >= 0x8000 ? 2 : 1
+    alloc at := p + 6 + many * 2 + row * (many + wide) * size
+    alloc out := 0
+    for i in 0..many {
+        alloc v := 0
+        if i < wide {
+            v := size == 1 ? _s16(b, at) : _s32(b, at)
+            at += size * 2
+        } else {
+            v := size == 1 ? (b[at] ^ 128) - 128 : _s16(b, at)
+            at += size
+        }
+        out += v * store.shares[_u16(b, p + 6 + i * 2)]
+    }
+    return out
+}
+
+# How much wider glyph g is, or none when the font does not say so in a table
+# of its own and move() has to be asked.
+proc wider(s, g) {
+    if s.widths == false { return none }
+    if s.width_of == 0 { return change(s.widths, 0, g) }
+    alloc b := s.b
+    alloc p := s.width_of
+    alloc how := b[p + 1]
+    alloc many := b[p] == 0 ? _u16(b, p + 2) : _u32(b, p + 2)
+    if many == 0 { return change(s.widths, 0, g) }
+    alloc size := ((how >> 4) & 3) + 1
+    alloc at := p + (b[p] == 0 ? 4 : 6) + (g < many ? g : many - 1) * size
+    alloc v := 0
+    for i in 0..size { v := v << 8 | b[at + i] }
+    alloc bits := (how & 15) + 1
+    return change(s.widths, v >> bits, v & ((1 << bits) - 1))
+}
