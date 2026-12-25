@@ -56,9 +56,8 @@ say sleeping
 while ps -e -o comm= | grep -q -x admin; do sleep 0.2; done
 say "ada again"
 
-# A program that hangs, and a disk that is nearly full: she is told of both.
-rest=$(df -B1 --output=avail / | tail -n 1)
-ada /bin/sh -c "head -c $((rest - 16000000)) /dev/zero > /home/ada/large"
+# A program that hangs, and then a disk that is nearly full: she is told of
+# both. One after the other, because the logo key and M go to the last one.
 ada /check/hang Busy 208040 /home/ada/never &
 until_said 'button "Busy".*\[open\]'
 say hang
@@ -70,6 +69,8 @@ until_said 'button "End program" \[focused\]'
 say end
 while ps -e -o comm= | grep -q -x hang; do sleep 0.2; done
 say ended
+rest=$(df -B1 --output=avail / | tail -n 1)
+ada /bin/sh -c "head -c $((rest - 16000000)) /dev/zero > /home/ada/large"
 until_said 'alert "The disk is nearly full"'
 grep -A 2 'alert "The disk' $said > /check/disk
 rm /home/ada/large
@@ -108,13 +109,17 @@ rm -f /tmp/said-desktop || echo "not the files of others in /tmp"
 until_said 'button "Volume" = 100 %'
 PULSE_SERVER=unix:/run/pulse/native
 export PULSE_SERVER
-ada /check/pattern play low 48000 > /check/low.out &
+ada /check/pattern play low 144000 > /check/low.out &
 low=$!
 sleep 0.3
-ada /check/pattern play high 24000 > /check/high.out &
+ada /check/pattern play high 96000 > /check/high.out &
 high=$!
-sleep 0.3
-ada /bin/volume > /check/volumes
+# as soon as it knows both: how long they take to start depends on the machine
+tries=0
+until ada /bin/volume > /check/volumes; [ "$(grep -c pattern /check/volumes)" = 2 ] || [ $tries = 40 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+done
 wait $low $high
 say heard
 while grep -q 'alert "The disk' $said; do sleep 0.2; done
