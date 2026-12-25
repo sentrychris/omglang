@@ -16,6 +16,8 @@ export OMG_HELP=$PWD/tools/help/pages
   and underlines them in the page.
 - **Back and forward** lead to the place in the page where one was.
 - An example is copied as a whole with the right button of the mouse.
+- It speaks the language of the desktop, and shows English pages where there are no
+  others. Arabic and Hebrew pages run from right to left.
 - In a terminal without a desktop it writes the page there.
 
 Its keys are in [its own page](../../help/pages/en/programs/help.md).

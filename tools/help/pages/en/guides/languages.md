@@ -12,7 +12,8 @@ order of names follow it. In Arabic and Hebrew the windows begin on the right.
 The desktop changes at once, and a program when it is started the next time. In the
 terminal `OMG_LANGUAGE=de files` starts one program in German.
 
-The commands of the terminal, and their pages here, speak English.
+The commands of the terminal speak English, and so do the pages about them. Other pages of
+this help are in your language as far as somebody has translated them.
 
 ## The keyboard
 
@@ -35,7 +36,7 @@ in the language of your keyboard: "cat", "not equal", "euro".
 
 - `Up`, `Down`: another one
 - `Enter`, `1` to `9`: writes it
-- `Right`: the colours of skin that an emoji comes in, where a › stands
+- `Left`, `Right`: the colours of skin that an emoji comes in, where a › stands
 - `Escape`: closes the list
 
 `u+20ac` finds the character with this number, which is €.
@@ -43,4 +44,4 @@ in the language of your keyboard: "cat", "not equal", "euro".
 ## Text from right to left
 
 Arabic and Hebrew are written from right to left everywhere, also in the middle of an
-English text. A line of theirs begins on the right, and `Left` goes on in it.
+English text. A line of theirs begins on the right, and the arrow to the left goes on in it.
