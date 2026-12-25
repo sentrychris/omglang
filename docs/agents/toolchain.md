@@ -485,12 +485,22 @@ end:
 
 ### JavaScript: `src/backends/native-js.omg` + `src/runtime/omg_rt.js`
 
-Same shape: `generate(...)`, `emit_js_for_instr`, `emit_builtin`. Runs
+`generate(...)` writes each body in three steps. `flow_of` finds the depth
+of the operand stack and where jumps come from; `write_body` turns the
+instructions into expressions and statements and the jumps into `if`,
+`while` and `try` (a tree); `print_nodes` writes that out. Between two
+statements nothing is left on the operand stack but literals and the
+variables `_0`, `_1`, ... of its places, which is also where values are
+when ways meet. `omg_line` is only set before something that can raise:
+an expression knows the line it needs (`X_FIRST`) and the one it leaves
+(`X_LAST`). A proc as a value is an `OmgProc` of the runtime with its
+cells; a proc called by its name is a plain call of its function. Runs
 under node and in browsers. Checked 64-bit BigInt arithmetic, strict
 ordering / exact BigInt-Number / NaN comparisons, and Unicode
 code-point string operations and `chr`/`ascii` match the other three
 back ends. No sockets, ptys, windows, sound, or C FFI (all 10 `ffi_*`
-builtins raise a catchable `ValueError`); no tail calls. The web
+builtins raise a catchable `ValueError`); no tail calls but those of a
+proc to itself. The web
 bundles (`scripts/build-web.sh`: `src/browser/omg-web.omg` is compiler
 + VM, `omg-explorer.omg` adds the C and JS back ends) are the
 toolchain itself compiled through this back end, so it must keep

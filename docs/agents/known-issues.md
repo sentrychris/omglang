@@ -16,8 +16,8 @@ and so behaves like the x86-64 column. Two things differ:
 | Behaviour | VM | x86-64 | C | JavaScript |
 | --------- | -- | ------ | - | ---------- |
 | `module_file` | path | path | path | `""` (use `args[0]`) |
-| Recursion depth | 1,048,576 calls | one to two million small frames | about 800,000 small frames | engine's limit (about 4,000) |
-| Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | no |
+| Recursion depth | 1,048,576 calls | one to two million small frames | about 800,000 small frames | engine's limit (about 7,000 in Node) |
+| Tail calls (`return f(...)`) | top-level and static-import procs outside `try` | yes | top-level and static-import procs outside `try` | only a proc that calls itself |
 | Sockets, pty | yes | yes | yes | no (raise) |
 | Window, sound | yes (when `omg` is x64-built) | yes | no (ValueError) | no (raise) |
 | Native C FFI (`ffi_*`) | full on Windows and where omg was built through C; on Linux `ffi_open` and `ffi_sym` raise ValueError | full; on Linux with the C library of the system | full (all 10 builtins on Windows, Linux, macOS; `-ldl` on POSIX) | no (ValueError) |

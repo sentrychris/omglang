@@ -19,11 +19,11 @@
 #
 # What's different from native-c.omg:
 #   - JS has GC, so no refcount calls (omg_inc/omg_dec disappear).
-#   - JS has real closures, so cap[] arrays disappear too — we just
-#     pass the captured environment as the first arg to each function
-#     and access its fields by name.
 #   - BigInt represents OMG ints (i64 precision past 2^53).
 #   - Lists are JS arrays, dicts are JS Maps, none is null.
+#   - There is no goto. Jumps become `if`, `while` and `try` again
+#     (see "Jumps" below), and what the instructions do on the operand
+#     stack becomes ordinary expressions (see "Expressions").
 #
 # The scope analysis and the output buffer are shared with the C back
 # end and live in backend.omg.
@@ -72,704 +72,1364 @@ proc js_fn_name(idx) {
     return "omg_p" + idx
 }
 
-proc label_for(i) {
-    alloc s := "L"
-    alloc n := i
-    alloc digits := ""
-    if n == 0 {
-        digits := "0000"
-    } else {
-        loop n > 0 {
-            alloc d := n % 10
-            digits := chr(d + ascii("0")) + digits
-            n := n // 10
-        }
-        loop length(digits) < 4 {
-            digits := "0" + digits
+# How many arguments the builtins take; `name` is omg_name in omg_rt.js.
+alloc JS_BUILTINS := freeze({
+    length: [1], chr: [1], ascii: [1], freeze: [1], dict_keys: [1],
+    has_key: [2], dict_delete: [2], list_repeat: [2], bytes_repeat: [2],
+    to_bytes: [1], value_to_bytes: [1, 2], bytes_to_value: [1, 2],
+    bytes_copy: [5], append: [2], list_pop: [1, 2], list_truncate: [2],
+    str_find: [2, 3], list_join: [2], chmod: [2], int: [1], float: [1],
+    floor: [1], ceil: [1], round: [1], abs: [1], sqrt: [1], log: [1],
+    sin: [1], cos: [1], tan: [1], pow: [2], hex: [1], binary: [1, 2],
+    string_bytes: [1], bytes_to_string: [1], float_bits: [1],
+    bits_to_float: [1], exit_with_error: [1], exit: [1], print: [1],
+    call_builtin: [2], read_file: [1], file_open: [2, 3], file_read: [1, 2],
+    file_size: [1], file_mtime: [1], umask: [0, 1], user_ids: [0],
+    file_set_owner: [3], tcp_peer_user: [1], file_info: [1, 2],
+    disk_space: [1], link_target: [1], make_link: [2], file_set_mtime: [2],
+    terminal_size: [1], file_write: [2], file_close: [1], file_seek: [2],
+    file_tell: [1], file_exists: [1], is_dir: [1], read_dir: [1],
+    make_dir: [1], remove_dir: [1], open_dir: [1], file_remove: [1],
+    file_rename: [2], stdin_readline: [0], stdin_read: [0],
+    stdin_read_bytes: [0], stdin_read_key: [0], subprocess: [1],
+    process_start: [2], process_wait: [2], process_stop: [2],
+    process_kill: [2], process_event: [2], process_signal: [2],
+    signal_action: [1, 2], signals_seen: [0], terminal_group: [0, 1],
+    getpid: [0], executable_path: [0], env_get: [1], time_ms: [0],
+    clock_ms: [0], time_us: [0], clock_us: [0], clock_adjust: [1],
+    time_set: [1], sleep_ms: [1], stdin_set_raw: [1], pty_spawn: [1],
+    pty_read: [1], pty_close: [1], pty_write: [2], pty_resize: [3],
+    tcp_listen: [2], tcp_accept: [1], tcp_connect: [2, 3], tcp_pair: [0],
+    tcp_read: [2], tcp_write: [2, 3], tcp_close: [1], tcp_nonblocking: [2],
+    tcp_peer: [1], tcp_local: [1], tcp_poll: [3], udp_open: [2],
+    udp_send: [4], udp_recv: [2], dns_lookup: [1], interrupted: [0],
+    window_open: [3], window_draw: [3], window_poll: [1], window_close: [1],
+    window_title: [2], window_cursor: [2], clipboard_get: [1],
+    clipboard_set: [2], random_bytes: [1], type_of: [1], audio_open: [2],
+    audio_write: [3], audio_played: [1], audio_pause: [2], audio_close: [1],
+    ffi_open: [1], ffi_sym: [2], ffi_call: [3], ffi_close: [1],
+    ffi_alloc: [1], ffi_free: [1], ffi_read: [3], ffi_write: [4],
+    ffi_callback: [2], ffi_callback_free: [1], fork: [0]
+})
+
+# The function of the runtime for a builtin.
+proc builtin_js(name, argc) {
+    if (name == "panic" or name == "raise") and argc == 1 {
+        return "omg_panic_user"
+    }
+    if has_key(JS_BUILTINS, name) {
+        for n in JS_BUILTINS[name] {
+            if n == argc { return "omg_" + name }
         }
     }
-    return s + digits
-}
-
-# === Per-instruction emit ================================================
-
-# Each generated function maintains its own `_s` (stack) JS array.
-# Most ops are "pop two, push result" so we lean on inline templates.
-
-proc emit_binop(js_op) {
-    return "    { const _b = _s.pop(); const _a = _s.pop(); _s.push(" + js_op + "(_a, _b)); }\n"
-}
-
-proc emit_unop(js_op) {
-    return "    { const _a = _s.pop(); _s.push(" + js_op + "(_a)); }\n"
-}
-
-proc emit_builtin1(js_func) {
-    return "    { const _a = _s.pop(); _s.push(" + js_func + "(_a)); }\n"
-}
-proc emit_builtin2(js_func) {
-    return "    { const _b = _s.pop(); const _a = _s.pop(); _s.push(" + js_func + "(_a, _b)); }\n"
-}
-proc emit_builtin3(js_func) {
-    return "    { const _c = _s.pop(); const _b = _s.pop(); const _a = _s.pop(); _s.push(" + js_func + "(_a, _b, _c)); }\n"
-}
-proc emit_builtin4(js_func) {
-    return "    { const _d = _s.pop(); const _c = _s.pop(); const _b = _s.pop(); const _a = _s.pop(); _s.push(" + js_func + "(_a, _b, _c, _d)); }\n"
-}
-proc emit_builtin5(js_func) {
-    return "    { const _e = _s.pop(); const _d = _s.pop(); const _c = _s.pop(); const _b = _s.pop(); const _a = _s.pop(); _s.push(" + js_func + "(_a, _b, _c, _d, _e)); }\n"
-}
-proc emit_builtin0(js_func) {
-    return "    _s.push(" + js_func + "());\n"
-}
-
-# Handle BUILTIN with a small dispatch table — enough to cover most
-# corpus programs. Anything missing falls back to omg_call_builtin
-# which has a runtime dispatch.
-proc emit_builtin(name, argc) {
-    if name == "length"        and argc == 1 { return emit_builtin1("omg_length") }
-    if name == "chr"           and argc == 1 { return emit_builtin1("omg_chr") }
-    if name == "ascii"         and argc == 1 { return emit_builtin1("omg_ascii") }
-    if name == "freeze"        and argc == 1 { return emit_builtin1("omg_freeze") }
-    if name == "dict_keys"     and argc == 1 { return emit_builtin1("omg_dict_keys") }
-    if name == "has_key"       and argc == 2 { return emit_builtin2("omg_has_key") }
-    if name == "dict_delete"   and argc == 2 { return emit_builtin2("omg_dict_delete") }
-    if name == "list_repeat"   and argc == 2 { return emit_builtin2("omg_list_repeat") }
-    if name == "bytes_repeat"  and argc == 2 { return emit_builtin2("omg_bytes_repeat") }
-    if name == "to_bytes"      and argc == 1 { return emit_builtin1("omg_to_bytes") }
-    if name == "value_to_bytes" and argc == 1 { return emit_builtin1("omg_value_to_bytes") }
-    if name == "value_to_bytes" and argc == 2 { return emit_builtin2("omg_value_to_bytes") }
-    if name == "bytes_to_value" and argc == 1 { return emit_builtin1("omg_bytes_to_value") }
-    if name == "bytes_to_value" and argc == 2 { return emit_builtin2("omg_bytes_to_value") }
-    if name == "bytes_copy"    and argc == 5 { return emit_builtin5("omg_bytes_copy") }
-    if name == "append"        and argc == 2 { return emit_builtin2("omg_append") }
-    if name == "list_pop"      and argc == 1 { return emit_builtin1("omg_list_pop") }
-    if name == "list_pop"      and argc == 2 { return emit_builtin2("omg_list_pop") }
-    if name == "list_truncate" and argc == 2 { return emit_builtin2("omg_list_truncate") }
-    if name == "str_find"      and argc == 2 { return emit_builtin2("omg_str_find") }
-    if name == "str_find"      and argc == 3 { return emit_builtin3("omg_str_find") }
-    if name == "list_join"     and argc == 2 { return emit_builtin2("omg_list_join") }
-    if name == "chmod"         and argc == 2 { return emit_builtin2("omg_chmod") }
-    if name == "int"           and argc == 1 { return emit_builtin1("omg_int") }
-    if name == "float"         and argc == 1 { return emit_builtin1("omg_float") }
-    if name == "floor"         and argc == 1 { return emit_builtin1("omg_floor") }
-    if name == "ceil"          and argc == 1 { return emit_builtin1("omg_ceil") }
-    if name == "round"         and argc == 1 { return emit_builtin1("omg_round") }
-    if name == "abs"           and argc == 1 { return emit_builtin1("omg_abs") }
-    if name == "sqrt"          and argc == 1 { return emit_builtin1("omg_sqrt") }
-    if name == "log"           and argc == 1 { return emit_builtin1("omg_log") }
-    if name == "sin"           and argc == 1 { return emit_builtin1("omg_sin") }
-    if name == "cos"           and argc == 1 { return emit_builtin1("omg_cos") }
-    if name == "tan"           and argc == 1 { return emit_builtin1("omg_tan") }
-    if name == "pow"           and argc == 2 { return emit_builtin2("omg_pow") }
-    if name == "hex"           and argc == 1 { return emit_builtin1("omg_hex") }
-    if name == "binary"        and argc == 1 { return "    { const _a = _s.pop(); _s.push(omg_binary(_a)); }\n" }
-    if name == "binary"        and argc == 2 { return emit_builtin2("omg_binary") }
-    if name == "string_bytes"  and argc == 1 { return emit_builtin1("omg_string_bytes") }
-    if name == "bytes_to_string" and argc == 1 { return emit_builtin1("omg_bytes_to_string") }
-    if name == "float_bits"    and argc == 1 { return emit_builtin1("omg_float_bits") }
-    if name == "bits_to_float" and argc == 1 { return emit_builtin1("omg_bits_to_float") }
-    if name == "panic"         and argc == 1 { return emit_builtin1("omg_panic_user") }
-    if name == "raise"         and argc == 1 { return emit_builtin1("omg_panic_user") }
-    if name == "exit_with_error" and argc == 1 { return emit_builtin1("omg_exit_with_error") }
-    if name == "exit"          and argc == 1 { return emit_builtin1("omg_exit") }
-    if name == "print"         and argc == 1 { return emit_builtin1("omg_print") }
-    if name == "call_builtin"  and argc == 2 { return emit_builtin2("omg_call_builtin") }
-
-    # File I/O. Most are direct passthroughs to omg_rt.js helpers.
-    if name == "read_file"     and argc == 1 { return emit_builtin1("omg_read_file") }
-    if name == "file_open"     and argc == 2 { return emit_builtin2("omg_file_open") }
-    if name == "file_open"     and argc == 3 { return emit_builtin3("omg_file_open") }
-    if name == "file_read"     and argc == 1 { return emit_builtin1("omg_file_read") }
-    if name == "file_read"     and argc == 2 { return emit_builtin2("omg_file_read") }
-    if name == "file_size"     and argc == 1 { return emit_builtin1("omg_file_size") }
-    if name == "file_mtime"    and argc == 1 { return emit_builtin1("omg_file_mtime") }
-    if name == "umask"         and argc == 0 { return emit_builtin0("omg_umask") }
-    if name == "user_ids"      and argc == 0 { return emit_builtin0("omg_user_ids") }
-    if name == "file_set_owner" and argc == 3 { return emit_builtin3("omg_file_set_owner") }
-    if name == "tcp_peer_user" and argc == 1 { return emit_builtin1("omg_tcp_peer_user") }
-    if name == "umask"         and argc == 1 { return emit_builtin1("omg_umask") }
-    if name == "file_info"     and argc == 1 { return emit_builtin1("omg_file_info") }
-    if name == "file_info"     and argc == 2 { return emit_builtin2("omg_file_info") }
-    if name == "disk_space"    and argc == 1 { return emit_builtin1("omg_disk_space") }
-    if name == "link_target"   and argc == 1 { return emit_builtin1("omg_link_target") }
-    if name == "make_link"     and argc == 2 { return emit_builtin2("omg_make_link") }
-    if name == "file_set_mtime" and argc == 2 { return emit_builtin2("omg_file_set_mtime") }
-    if name == "terminal_size" and argc == 1 { return emit_builtin1("omg_terminal_size") }
-    if name == "file_write"    and argc == 2 { return emit_builtin2("omg_file_write") }
-    if name == "file_close"    and argc == 1 { return emit_builtin1("omg_file_close") }
-    if name == "file_seek"     and argc == 2 { return emit_builtin2("omg_file_seek") }
-    if name == "file_tell"     and argc == 1 { return emit_builtin1("omg_file_tell") }
-    if name == "file_exists"   and argc == 1 { return emit_builtin1("omg_file_exists") }
-    if name == "is_dir"        and argc == 1 { return emit_builtin1("omg_is_dir") }
-    if name == "read_dir"      and argc == 1 { return emit_builtin1("omg_read_dir") }
-    if name == "make_dir"      and argc == 1 { return emit_builtin1("omg_make_dir") }
-    if name == "remove_dir"    and argc == 1 { return emit_builtin1("omg_remove_dir") }
-    if name == "open_dir"      and argc == 1 { return emit_builtin1("omg_open_dir") }
-    if name == "file_remove"   and argc == 1 { return emit_builtin1("omg_file_remove") }
-    if name == "file_rename"   and argc == 2 { return emit_builtin2("omg_file_rename") }
-
-    # Stdin / process control.
-    if name == "stdin_readline"   and argc == 0 { return emit_builtin0("omg_stdin_readline") }
-    if name == "stdin_read"       and argc == 0 { return emit_builtin0("omg_stdin_read") }
-    if name == "stdin_read_bytes" and argc == 0 { return emit_builtin0("omg_stdin_read_bytes") }
-    if name == "stdin_read_key"   and argc == 0 { return emit_builtin0("omg_stdin_read_key") }
-    if name == "subprocess"       and argc == 1 { return emit_builtin1("omg_subprocess") }
-    if name == "process_start"    and argc == 2 { return emit_builtin2("omg_process_start") }
-    if name == "process_wait"     and argc == 2 { return emit_builtin2("omg_process_wait") }
-    if name == "process_stop"     and argc == 2 { return emit_builtin2("omg_process_stop") }
-    if name == "process_kill"     and argc == 2 { return emit_builtin2("omg_process_kill") }
-    if name == "process_event"    and argc == 2 { return emit_builtin2("omg_process_event") }
-    if name == "process_signal"   and argc == 2 { return emit_builtin2("omg_process_signal") }
-    if name == "signal_action"    and argc == 1 { return emit_builtin1("omg_signal_action") }
-    if name == "signal_action"    and argc == 2 { return emit_builtin2("omg_signal_action") }
-    if name == "signals_seen"     and argc == 0 { return emit_builtin0("omg_signals_seen") }
-    if name == "terminal_group"   and argc == 0 { return emit_builtin0("omg_terminal_group") }
-    if name == "terminal_group"   and argc == 1 { return emit_builtin1("omg_terminal_group") }
-    if name == "getpid"           and argc == 0 { return emit_builtin0("omg_getpid") }
-    if name == "executable_path"  and argc == 0 { return emit_builtin0("omg_executable_path") }
-    if name == "env_get"          and argc == 1 { return emit_builtin1("omg_env_get") }
-
-    # Real-time terminal I/O. JS-side stubs panic for stdin_set_raw /
-    # stdin_read_key in the browser; sleep_ms is a busy-wait there.
-    if name == "time_ms"          and argc == 0 { return emit_builtin0("omg_time_ms") }
-    if name == "clock_ms"         and argc == 0 { return emit_builtin0("omg_clock_ms") }
-    if name == "time_us"          and argc == 0 { return emit_builtin0("omg_time_us") }
-    if name == "clock_us"         and argc == 0 { return emit_builtin0("omg_clock_us") }
-    if name == "clock_adjust"     and argc == 1 { return emit_builtin1("omg_clock_adjust") }
-    if name == "time_set"         and argc == 1 { return emit_builtin1("omg_time_set") }
-    if name == "sleep_ms"         and argc == 1 { return emit_builtin1("omg_sleep_ms") }
-    if name == "stdin_set_raw"    and argc == 1 { return emit_builtin1("omg_stdin_set_raw") }
-
-    # Pty primitives. JS-side runtime stubs panic — terminals only
-    # make sense under native or Node-with-extras. Routed through the
-    # transpiler anyway so the JS path compiles uniformly.
-    if name == "pty_spawn"        and argc == 1 { return emit_builtin1("omg_pty_spawn") }
-    if name == "pty_read"         and argc == 1 { return emit_builtin1("omg_pty_read") }
-    if name == "pty_close"        and argc == 1 { return emit_builtin1("omg_pty_close") }
-    if name == "pty_write"        and argc == 2 { return emit_builtin2("omg_pty_write") }
-    if name == "pty_resize"       and argc == 3 { return emit_builtin3("omg_pty_resize") }
-
-    # Sockets. The JS-side stubs panic (see omg_rt.js); routed through
-    # so that a program which mentions them still translates.
-    if name == "tcp_listen"       and argc == 2 { return emit_builtin2("omg_tcp_listen") }
-    if name == "tcp_accept"       and argc == 1 { return emit_builtin1("omg_tcp_accept") }
-    if name == "tcp_connect"      and argc == 2 { return emit_builtin2("omg_tcp_connect") }
-    if name == "tcp_pair"         and argc == 0 { return emit_builtin0("omg_tcp_pair") }
-    if name == "tcp_connect"      and argc == 3 { return emit_builtin3("omg_tcp_connect") }
-    if name == "tcp_read"         and argc == 2 { return emit_builtin2("omg_tcp_read") }
-    if name == "tcp_write"        and argc == 2 { return emit_builtin2("omg_tcp_write") }
-    if name == "tcp_write"        and argc == 3 { return emit_builtin3("omg_tcp_write") }
-    if name == "tcp_close"        and argc == 1 { return emit_builtin1("omg_tcp_close") }
-    if name == "tcp_nonblocking"  and argc == 2 { return emit_builtin2("omg_tcp_nonblocking") }
-    if name == "tcp_peer"         and argc == 1 { return emit_builtin1("omg_tcp_peer") }
-    if name == "tcp_local"        and argc == 1 { return emit_builtin1("omg_tcp_local") }
-    if name == "tcp_poll"         and argc == 3 { return emit_builtin3("omg_tcp_poll") }
-    if name == "udp_open"         and argc == 2 { return emit_builtin2("omg_udp_open") }
-    if name == "udp_send"         and argc == 4 { return emit_builtin4("omg_udp_send") }
-    if name == "udp_recv"         and argc == 2 { return emit_builtin2("omg_udp_recv") }
-    if name == "dns_lookup"       and argc == 1 { return emit_builtin1("omg_dns_lookup") }
-    if name == "interrupted"      and argc == 0 { return emit_builtin0("omg_interrupted") }
-    if name == "window_open"      and argc == 3 { return emit_builtin3("omg_window_open") }
-    if name == "window_draw"      and argc == 3 { return emit_builtin3("omg_window_draw") }
-    if name == "window_poll"      and argc == 1 { return emit_builtin1("omg_window_poll") }
-    if name == "window_close"     and argc == 1 { return emit_builtin1("omg_window_close") }
-    if name == "window_title"     and argc == 2 { return emit_builtin2("omg_window_title") }
-    if name == "window_cursor"    and argc == 2 { return emit_builtin2("omg_window_cursor") }
-    if name == "clipboard_get"    and argc == 1 { return emit_builtin1("omg_clipboard_get") }
-    if name == "clipboard_set"    and argc == 2 { return emit_builtin2("omg_clipboard_set") }
-    if name == "random_bytes"     and argc == 1 { return emit_builtin1("omg_random_bytes") }
-    if name == "type_of"          and argc == 1 { return emit_builtin1("omg_type_of") }
-    if name == "audio_open"       and argc == 2 { return emit_builtin2("omg_audio_open") }
-    if name == "audio_write"      and argc == 3 { return emit_builtin3("omg_audio_write") }
-    if name == "audio_played"     and argc == 1 { return emit_builtin1("omg_audio_played") }
-    if name == "audio_pause"      and argc == 2 { return emit_builtin2("omg_audio_pause") }
-    if name == "audio_close"      and argc == 1 { return emit_builtin1("omg_audio_close") }
-    if name == "ffi_open"         and argc == 1 { return emit_builtin1("omg_ffi_open") }
-    if name == "ffi_sym"          and argc == 2 { return emit_builtin2("omg_ffi_sym") }
-    if name == "ffi_call"         and argc == 3 { return emit_builtin3("omg_ffi_call") }
-    if name == "ffi_close"        and argc == 1 { return emit_builtin1("omg_ffi_close") }
-    if name == "ffi_alloc"        and argc == 1 { return emit_builtin1("omg_ffi_alloc") }
-    if name == "ffi_free"         and argc == 1 { return emit_builtin1("omg_ffi_free") }
-    if name == "ffi_read"         and argc == 3 { return emit_builtin3("omg_ffi_read") }
-    if name == "ffi_write"        and argc == 4 { return emit_builtin4("omg_ffi_write") }
-    if name == "ffi_callback"     and argc == 2 { return emit_builtin2("omg_ffi_callback") }
-    if name == "ffi_callback_free" and argc == 1 { return emit_builtin1("omg_ffi_callback_free") }
-    if name == "fork"             and argc == 0 { return emit_builtin0("omg_fork") }
-
     panic("native-js: builtin '" + name + "' (argc=" + argc + ") not implemented yet")
 }
 
-# Float-bits → JS Number literal. The bytecode carries the IEEE-754
-# i64 bit pattern; emit a JS expression that recovers the double via
-# the runtime's omg_bits_to_float helper. (We could compute the value
-# at transpile-time but using the helper keeps the transpiler simple
-# and avoids float-printing edge cases.)
-proc emit_push_float_bits(bits) {
-    return "    _s.push(omg_bits_to_float(" + bits + "n));\n"
+# Operators that are a function of the runtime with two arguments, and
+# whether their result is always true or false.
+alloc JS_BINARY := freeze({
+    ADD: ["omg_add", false], SUB: ["omg_sub", false], MUL: ["omg_mul", false],
+    DIV: ["omg_div", false], FLOOR_DIV: ["omg_floor_div", false],
+    MOD: ["omg_mod", false], INDEX: ["omg_index", false],
+    EQ: ["omg_eq", true], NE: ["omg_ne", true], LT: ["omg_lt", true],
+    LE: ["omg_le", true], GT: ["omg_gt", true], GE: ["omg_ge", true],
+    BAND: ["omg_band", false], BOR: ["omg_bor", false], BXOR: ["omg_bxor", false],
+    SHL: ["omg_shl", false], SHR: ["omg_shr", false]
+})
+
+alloc JS_ERROR_KINDS := ["RuntimeError", "SyntaxError", "TypeError", "UndefinedIdentError", "ValueError", "ModuleImportError"]
+
+# The bytecode carries the bits of a Float. A Float is written with the
+# fewest digits that read back as the same number, and JavaScript reads
+# them the same way.
+proc float_js(bits) {
+    alloc text := "" + bits_to_float(bits)
+    if text == "inf" { return "Infinity" }
+    if text == "-inf" { return "-Infinity" }
+    if text == "nan" { return "NaN" }
+    return text
 }
 
-# A CALL or TCALL whose target is not in the function table. The
-# compiler emits these for a call to a name it has never seen; the VMs
-# raise UndefinedIdentError when (and only if) the call is reached, so
-# the generated program does the same instead of failing to build.
-proc emit_undefined_call(fname) {
-    return "    omg_undefined(\"" + js_escape(be.display_name(fname)) + "\");\n"
+# === Jumps ================================================================
+#
+# JavaScript has no goto. A loop around one big `switch` can stand in for
+# it, and did, but an engine cannot do much with that: code like it ran up
+# to a hundred times slower than the loops it stood for. So the jumps are
+# turned back into what they came from:
+#
+#   * from the first jump back to an instruction on, to the last one, is
+#     a `while (true)`;
+#   * a jump forward leaves a block that ends where it goes to, with
+#     `break`. The block starts at the earliest jump to there, or further
+#     up when that is in the middle of another block or loop, which has to
+#     lie inside as a whole;
+#   * a block that starts with a conditional jump out of it is an `if`,
+#     and a jump at its end over what follows makes that the `else`;
+#   * SETUP_EXCEPT to its handler is a `try`.
+#
+# This works for all code in which no jump goes into the middle of a loop
+# from outside, which is all that the compiler writes.
+
+# What there is to know about a body before any of it is written. All
+# lists are by the instruction, counted from the start of the body.
+proc flow_of(code, lo, hi, funcs) {
+    alloc n := hi - lo
+    # how many values are on the operand stack before the instruction, or
+    # -1 if it never runs
+    alloc depth := list_repeat(-1, n + 1)
+    # how many handlers of this body are active
+    alloc level := list_repeat(0, n + 1)
+    alloc sources := list_repeat(0, n + 1)     # forward jumps to it
+    alloc earliest := list_repeat(-1, n + 1)   # the first of them
+    alloc loop_end := list_repeat(-1, n + 1)   # after the last jump back to it
+    alloc tries := []                          # [SETUP_EXCEPT, handler]
+    alloc targets := []
+    depth[0] := 0
+    alloc i := 0
+    loop i < n {
+        alloc d := depth[i]
+        if d >= 0 {
+            alloc instr := code[lo + i]
+            alloc op := instr[0]
+            alloc effect := be.stack_effect(instr, funcs)
+            if effect == false or d < effect[0] {
+                panic("native-js: cannot follow the operand stack at instruction " + (lo + i))
+            }
+            alloc next := d - effect[0] + effect[1]
+            alloc lev := level[i]
+            if op == "JUMP" or op == "JUMP_IF_FALSE" {
+                alloc t := instr[1] - lo
+                if t < 0 or t >= n {
+                    panic("native-js: a jump out of a proc at instruction " + (lo + i))
+                }
+                if t > i {
+                    if depth[t] == -1 {
+                        depth[t] := next
+                        level[t] := lev
+                    }
+                    if sources[t] == 0 {
+                        earliest[t] := i
+                        append(targets, t)
+                    }
+                    sources[t] := sources[t] + 1
+                } else {
+                    loop_end[t] := i + 1
+                }
+                if depth[t] != next {
+                    panic("native-js: jumps with different operand stacks to instruction " + (lo + t))
+                }
+            } elif op == "SETUP_EXCEPT" {
+                alloc h := instr[1] - lo
+                depth[h] := next + 1
+                level[h] := lev
+                append(tries, [i, h])
+                lev := lev + 1
+            } elif op == "POP_BLOCK" {
+                lev := lev - 1
+            }
+            if effect[2] and i + 1 < n and depth[i + 1] == -1 {
+                depth[i + 1] := next
+                level[i + 1] := lev
+            }
+        }
+        i := i + 1
+    }
+
+    # Loops and try blocks lie inside each other or apart. A loop whose
+    # last jump back is in the middle of something ends where that ends.
+    alloc regions := []
+    alloc k := 0
+    i := 0
+    loop i < n {
+        if loop_end[i] >= 0 { append(regions, [i, loop_end[i], true]) }
+        loop k < length(tries) and tries[k][0] <= i {
+            append(regions, [tries[k][0], tries[k][1], false])
+            k := k + 1
+        }
+        i := i + 1
+    }
+    alloc open := []
+    for r in regions {
+        loop length(open) > 0 and open[length(open) - 1][1] <= r[0] { list_pop(open) }
+        for o in open {
+            if o[1] < r[1] {
+                if o[2] == false { panic("native-js: a loop that begins in a try block and ends after it") }
+                o[1] := r[1]
+                loop_end[o[0]] := r[1]
+            }
+        }
+        append(open, r)
+    }
+
+    # The blocks that jumps forward leave, by where they start: a list of
+    # where they end, the shortest first. `outer` has the outermost loops,
+    # try blocks and blocks so far, in order.
+    alloc blocks := list_repeat(false, n + 1)
+    alloc ends := list_repeat(false, n + 1)
+    for r in regions {
+        if ends[r[1]] == false or r[0] < ends[r[1]] { ends[r[1]] := r[0] }
+    }
+    alloc outer := []
+    alloc t := 0
+    loop t <= n {
+        if ends[t] != false {
+            take_in(outer, ends[t], t)
+        }
+        if sources[t] > 0 {
+            alloc start := take_in(outer, earliest[t], t)
+            if blocks[start] == false { blocks[start] := [] }
+            append(blocks[start], t)
+        }
+        t := t + 1
+    }
+    return {
+        depth: depth, level: level, sources: sources, loop_end: loop_end,
+        blocks: blocks,
+        flagged: raises_after_pop(code, lo, funcs, tries, level, depth)
+    }
 }
 
-# JS that calls the value in `_cf` with `_argv` and leaves the result in
-# `_rv`.
-proc call_js_value() {
-    return "if (_cf instanceof Map) _cf = omg_unwrap_callable(_cf); let _name; let _fn; let _isstr = false; if (typeof _cf === 'string') { _fn = omg_lookup_fn(_cf); _name = omg_strip_mod_prefix(_cf); _isstr = true; } else if (typeof _cf === 'function') { _fn = _cf; _name = _cf.__omg_name || '<closure>'; } else { omg_panic('TypeError', 'cannot call non-function value'); } omg_frame_push(_name, omg_current_file_idx, omg_current_line); _rv = _isstr ? _fn(null, ..._argv) : _fn(..._argv); omg_frame_pop();"
+# Adds [start, end) to the regions in `outer`; what it would cut through is
+# taken in as a whole. Returns where it starts then.
+proc take_in(outer, start, end) {
+    loop length(outer) > 0 and outer[length(outer) - 1][1] > start {
+        alloc r := list_pop(outer)
+        if r[0] < start { start := r[0] }
+    }
+    append(outer, [start, end])
+    return start
 }
 
-# Emit JS for a single bytecode instruction. `ctx` carries:
-#   ctx.func_index   — name → numeric index
-#   ctx.func_info    — analysis dicts (currently unused; reserved)
-proc emit_js_for_instr(instr, ctx) {
-    alloc op := instr[0]
-    alloc arg := instr[1]
-
-    # Pushes
-    if op == "PUSH_INT"  { return "    _s.push(" + arg + "n);\n" }
-    if op == "PUSH_STR"  { return "    _s.push(\"" + js_escape(arg) + "\");\n" }
-    if op == "PUSH_BOOL" {
-        if arg { return "    _s.push(true);\n" }
-        return "    _s.push(false);\n"
-    }
-    if op == "PUSH_NONE" { return "    _s.push(null);\n" }
-    if op == "PUSH_FLOAT_BITS" { return emit_push_float_bits(arg) }
-
-    # Variables. Every name a proc uses is a JS variable `v_x`
-    # (function-local, or module-level for a global). Two storage modes:
-    #   1. Boxed: the variable holds a *cell*, a 1-element array, and
-    #      the value is `v_x[0]`. That is the case for names captured
-    #      from an enclosing proc (the cell arrives through
-    #      `_captured`) and for locals that a nested proc captures.
-    #      By-reference capture works because both frames hold the
-    #      same array.
-    #   2. Unboxed: plain `v_x = ...`.
-    # A variable nothing has been stored into yet holds OMG_UNSET; LOAD
-    # and STORE of such a name raise UndefinedIdentError, which is what
-    # the VMs do when a name is in neither the environment nor the
-    # globals. Params are always set, so they skip the check.
-    alloc name_lit := ""
-    if op == "LOAD" or op == "STORE" {
-        name_lit := "\"" + js_escape(be.display_name(arg)) + "\""
-    }
-    if op == "LOAD" {
-        if be.name_is_boxed(arg, ctx) {
-            return "    _s.push(omg_cell_load(" + js_var(arg) + ", " + name_lit + "));\n"
-        }
-        if be.name_is_param(arg, ctx) {
-            return "    _s.push(" + js_var(arg) + ");\n"
-        }
-        return "    if (" + js_var(arg) + " === OMG_UNSET) omg_undefined(" + name_lit + "); _s.push(" + js_var(arg) + ");\n"
-    }
-    if op == "STORE" {
-        if be.name_is_boxed(arg, ctx) {
-            return "    omg_cell_store(" + js_var(arg) + ", " + name_lit + ", _s.pop());\n"
-        }
-        if be.name_is_param(arg, ctx) {
-            return "    " + js_var(arg) + " = _s.pop();\n"
-        }
-        return "    if (" + js_var(arg) + " === OMG_UNSET) omg_undefined(" + name_lit + "); " + js_var(arg) + " = _s.pop();\n"
-    }
-    if op == "STORE_LOCAL" {
-        # `alloc` always installs a fresh storage slot. For boxed
-        # names, that's a fresh single-element array (so any
-        # previously-captured cell with this name is shadowed —
-        # matching Rust/OMG-VM semantics).
-        if be.name_is_boxed(arg, ctx) {
-            return "    " + js_var(arg) + " = [_s.pop()];\n"
-        }
-        return "    " + js_var(arg) + " = _s.pop();\n"
-    }
-
-    # Arithmetic
-    if op == "ADD"        { return emit_binop("omg_add") }
-    if op == "SUB"        { return emit_binop("omg_sub") }
-    if op == "MUL"        { return emit_binop("omg_mul") }
-    if op == "DIV"        { return emit_binop("omg_div") }
-    if op == "FLOOR_DIV"  { return emit_binop("omg_floor_div") }
-    if op == "MOD"        { return emit_binop("omg_mod") }
-    if op == "NEG"        { return emit_unop("omg_neg") }
-
-    # Comparisons
-    if op == "EQ" { return emit_binop("omg_eq") }
-    if op == "NE" { return emit_binop("omg_ne") }
-    if op == "LT" { return emit_binop("omg_lt") }
-    if op == "LE" { return emit_binop("omg_le") }
-    if op == "GT" { return emit_binop("omg_gt") }
-    if op == "GE" { return emit_binop("omg_ge") }
-
-    # Bitwise
-    if op == "BAND" { return emit_binop("omg_band") }
-    if op == "BOR"  { return emit_binop("omg_bor") }
-    if op == "BXOR" { return emit_binop("omg_bxor") }
-    if op == "SHL"  { return emit_binop("omg_shl") }
-    if op == "SHR"  { return emit_binop("omg_shr") }
-    # OMG OP_NOT is the bitwise `~` (matches Rust's handle_not in
-    # rust/src/vm/ops_arith.rs). Logical-not on booleans goes
-    # through comparison ops at the AST level, not a dedicated op.
-    if op == "NOT"  { return emit_unop("omg_bnot") }
-    # AND/OR are eager; the OMG compiler emits explicit branch ops for
-    # short-circuit semantics, so the bytecode-level versions just
-    # combine two pre-evaluated operands.
-    if op == "AND" { return "    { const _b = _s.pop(); const _a = _s.pop(); _s.push(omg_truthy(_a) && omg_truthy(_b)); }\n" }
-    if op == "OR"  { return "    { const _b = _s.pop(); const _a = _s.pop(); _s.push(omg_truthy(_a) || omg_truthy(_b)); }\n" }
-
-    # Indexing / slicing
-    if op == "INDEX" { return emit_binop("omg_index") }
-    if op == "SLICE" {
-        return "    { const _e = _s.pop(); const _b = _s.pop(); const _a = _s.pop(); _s.push(omg_slice(_a, _b, _e)); }\n"
-    }
-    if op == "STORE_INDEX" {
-        # Stack: [..., base, idx, val] (pre-computed by compiler).
-        return "    { const _v = _s.pop(); const _i = _s.pop(); const _b = _s.pop(); omg_index_set(_b, _i, _v); }\n"
-    }
-    if op == "ATTR" { return "    { const _b = _s.pop(); _s.push(omg_attr(_b, \"" + js_escape(arg) + "\")); }\n" }
-    if op == "STORE_ATTR" { return "    { const _v = _s.pop(); const _b = _s.pop(); omg_attr_set(_b, \"" + js_escape(arg) + "\", _v); }\n" }
-
-    # Container building
-    if op == "BUILD_LIST" {
-        return "    { const _arr = _s.splice(_s.length - " + arg + ", " + arg + "); _s.push(_arr); }\n"
-    }
-    if op == "BUILD_DICT" {
-        # arg = number of (key, value) pairs. Pop 2*arg items.
-        return "    { const _n = " + arg + "; const _items = _s.splice(_s.length - 2 * _n, 2 * _n); const _d = new Map(); for (let _i = 0; _i < _n; _i++) { _d.set(_items[2*_i], _items[2*_i + 1]); } _s.push(_d); }\n"
-    }
-
-    # Control flow
-    if op == "POP"   { return "    _s.pop();\n" }
-    if op == "EMIT"  { return "    omg_emit(_s.pop());\n" }
-    if op == "JUMP"  { return "    _ip = " + arg + "; continue;\n" }
-    if op == "JUMP_IF_FALSE" {
-        return "    { const _c = _s.pop(); if (!omg_truthy(_c)) { _ip = " + arg + "; continue; } }\n"
-    }
-
-    # Function calls. Top-level procs are addressed by name (mangled
-    # → numeric idx); the `_captured` arg is null because top-level
-    # procs have no enclosing scope. Closures (built by MAKE_FUNC)
-    # carry their own bound `_captured` and are dispatched via
-    # CALL_VALUE.
-    if op == "CALL" {
-        alloc fname := arg
-        if has_key(ctx["funcs"], fname) == false {
-            return emit_undefined_call(fname)
-        }
-        alloc fidx := ctx["func_index"][fname]
-        alloc nparams := length(ctx["funcs"][fname][0])
-        alloc display := be.display_name(fname)
-        # Push the frame capturing the caller's current_file_idx /
-        # current_line so any panic inside the call has a complete
-        # traceback. omg_frame_pop runs only when the call returns
-        # cleanly — if it throws, we leave the frame on the stack so
-        # the traceback formatter sees it. SETUP_EXCEPT records the
-        # frame depth at try-entry and the handler restores it; an
-        # uncaught error keeps the frames for the top-level catch.
-        return "    { const _argv = _s.splice(_s.length - " + nparams + ", " + nparams + "); omg_frame_push(\"" + js_escape(display) + "\", omg_current_file_idx, omg_current_line); const _rv = " + js_fn_name(fidx) + "(null, ..._argv); omg_frame_pop(); _s.push(_rv); }\n"
-    }
-    if op == "TCALL" {
-        alloc fname := arg
-        if has_key(ctx["funcs"], fname) == false {
-            return emit_undefined_call(fname)
-        }
-        alloc fidx := ctx["func_index"][fname]
-        alloc nparams := length(ctx["funcs"][fname][0])
-        alloc display := be.display_name(fname)
-        # No push: the caller's slot is reused. Just rewrite its
-        # display name so the traceback identifies the tail-callee.
-        return "    { const _argv = _s.splice(_s.length - " + nparams + ", " + nparams + "); omg_frame_set_top_name(\"" + js_escape(display) + "\"); return " + js_fn_name(fidx) + "(null, ..._argv); }\n"
-    }
-    if op == "CALL_VALUE" {
-        alloc nparams := arg
-        # Stack: [..., callee, arg0, ..., argN-1]. Callees can be:
-        #   - a JS function from MAKE_FUNC (already wrapped to bind
-        #     its own _captured); call as `_cf(..._argv)`.
-        #   - a string naming a top-level proc (import-module dispatch
-        #     packs function names as string values in the frozen dict);
-        #     resolve via omg_func_table and prepend a null _captured
-        #     so the function gets its arg list correctly.
-        # Either way the frame display name comes from the callee
-        # itself: __omg_name on the closure, or the stripped mangled
-        # string for the function-name case.
-        return "    { const _argv = _s.splice(_s.length - " + nparams + ", " + nparams + "); let _rv; let _cf = _s.pop(); " + call_js_value() + " _s.push(_rv); }\n"
-    }
-    if op == "CALL_METHOD" {
-        # Stack: [..., base, arg0, ..., argN-1]. A method gets base as its
-        # first argument; a field's value is called like any other.
-        alloc nparams := arg[1]
-        alloc mname := js_escape(arg[0])
-        return "    { const _argv = _s.splice(_s.length - " + nparams + ", " + nparams + "); const _b = _s.pop(); const _m = omg_find_method(_b, \"" + mname + "\"); let _rv; if (_m !== null) { omg_frame_push(_m.__omg_name, omg_current_file_idx, omg_current_line); _rv = _m(_b, ..._argv); omg_frame_pop(); } else { let _cf = omg_attr(_b, \"" + mname + "\"); " + call_js_value() + " } _s.push(_rv); }\n"
-    }
-    if op == "RET" {
-        return "    return _s.pop();\n"
-    }
-
-    if op == "BUILTIN" {
-        return emit_builtin(arg[0], arg[1])
-    }
-    if op == "MAKE_FUNC" {
-        # Build a closure: snapshot the names the inner function
-        # captures by storing the OUTER's *cell* (its 1-element array)
-        # into the closure's _cap Map. The inner reads/writes through
-        # `_cap.get(name)[0]`, so mutation flows back to the outer.
-        alloc fname := arg
-        alloc fidx := ctx["func_index"][fname]
-        alloc inner_info := ctx["func_info"][fname]
-        alloc inner_captured := inner_info["captured_list"]
-        alloc nc := length(inner_captured)
-
-        alloc out := "    {\n"
-        out := out + "        const _cap = new Map();\n"
-        alloc i := 0
-        loop i < nc {
-            # Every captured name is a variable of this frame holding a
-            # cell (or OMG_UNSET when its `alloc` has not run yet, in
-            # which case the inner proc raises if it ever uses it).
-            alloc cn := inner_captured[i]
-            out := out + "        _cap.set(\"" + js_escape(cn) + "\", " + js_var(cn) + ");\n"
+# Whether anything between a SETUP_EXCEPT and its handler can raise when
+# the handler is not active any more: what a `finally` does on the way out
+# of a try block. The `catch` has to let such an error through.
+proc raises_after_pop(code, lo, funcs, tries, level, depth) {
+    for t in tries {
+        alloc i := t[0] + 1
+        loop i < t[1] {
+            if depth[i] >= 0 and level[i] <= level[t[0]] {
+                alloc op := code[lo + i][0]
+                if op != "POP_BLOCK" and op != "JUMP" and op != "RET" and op != "LOAD" and op != "PUSH_NONE" {
+                    return true
+                }
+            }
             i := i + 1
         }
-        # The wrapper takes only the user-facing args and forwards
-        # them with _cap as the captured dict. We use the runtime
-        # omg_closure helper so the wrapper also carries an
-        # `__omg_name` for traceback rendering.
-        alloc bare := be.strip_mod_prefix(fname)
-        alloc display := be.display_name(fname)
-        alloc closure_expr := "omg_closure(" + js_fn_name(fidx) + ", _cap, \"" + js_escape(display) + "\")"
-        # Inside a proc, a nested proc's MAKE_FUNC carries its
-        # function-table key (`__mod_N__<bare>`) but the body refers to
-        # it by the bare name, so that is the variable to bind. When a
-        # proc nested in this one captures that name (a sibling proc
-        # calling this one), the variable holds a cell, and like
-        # STORE_LOCAL each definition gets a fresh one.
-        alloc target := fname
-        if ctx["current_func"] != "" and bare != false {
-            target := bare
-        }
-        if be.name_is_boxed(target, ctx) {
-            out := out + "        " + js_var(target) + " = [" + closure_expr + "];\n"
-        } else {
-            out := out + "        " + js_var(target) + " = " + closure_expr + ";\n"
-        }
+    }
+    return false
+}
 
-        out := out + "    }\n"
-        return out
+# === Expressions ==========================================================
+#
+# While a body is written, `stack` has what the instructions so far left
+# on the operand stack, as JavaScript that has not been written yet. An
+# instruction that takes values and gives one makes one expression of
+# them, whose parts run in the order in which they were put there. Before
+# anything that is a statement, what is still on the stack is written to
+# variables of its own (_0 is the lowest place), so that nothing changes
+# places. The same happens where ways meet: there every value is in the
+# variable of its place.
+#
+# An expression is a list of
+alloc X_TEXT := 0     # the JavaScript
+alloc X_FIRST := 1    # the position (see below) that has to be set before it, or 0
+alloc X_LAST := 2     # the one that is set after it: 0 the same as before, -1 unknown
+alloc X_KIND := 3     # one of these:
+alloc X_DEEP := 4     # how many levels of expressions are in it
+alloc K_CONST := 0    #   a literal, or a variable of the stack
+alloc K_VAR := 1      #   a variable, which something else could change
+alloc K_VALUE := 2    #   anything else
+alloc K_BOOL := 3     #   the same, and it is true or false
+
+# Deeper than this and an engine could run out of stack reading it.
+alloc X_MOST := 40
+
+# A position is a file and a line in one number, which is never 0. Tracebacks
+# read it from `omg_file` and `omg_line`, so these have to be right wherever
+# something can raise an error, and only there.
+alloc FILE_STEP := 16777216
+
+proc constant(text) { return [text, 0, 0, K_CONST, 0] }
+
+proc set_position(b, at) {
+    alloc line := (at - 1) % FILE_STEP
+    if b.one_file { return "omg_line = " + line }
+    return "omg_file = " + (at - 1) // FILE_STEP + ", omg_line = " + line
+}
+
+# The expressions `parts` as arguments, one after the other, for something
+# that raises errors at position `at` (0 if it does not): [text, first,
+# last, deep].
+proc arguments(b, parts, at) {
+    alloc first := 0
+    alloc last := 0
+    alloc deep := 0
+    alloc texts := []
+    for x in parts {
+        alloc text := x[X_TEXT]
+        if x[X_FIRST] != 0 {
+            if last == 0 {
+                first := x[X_FIRST]
+            } elif last != x[X_FIRST] {
+                text := "(" + set_position(b, x[X_FIRST]) + ", " + text + ")"
+            }
+            last := x[X_LAST]
+        }
+        if x[X_DEEP] > deep { deep := x[X_DEEP] }
+        append(texts, text)
+    }
+    if at != 0 {
+        if last == 0 {
+            first := at
+        } elif last != at {
+            alloc k := length(texts) - 1
+            texts[k] := "omg_at(" + texts[k] + ", " + (at - 1) // FILE_STEP + ", " + (at - 1) % FILE_STEP + ")"
+        }
+        last := at
+    }
+    return [length(texts) == 1 ? texts[0] : list_join(texts, ", "), first, last, deep]
+}
+
+# Takes the `n` topmost expressions from the stack.
+proc take(stack, n) {
+    alloc from := length(stack) - n
+    alloc out := stack[from:]
+    list_truncate(stack, from)
+    return out
+}
+
+# A function of the runtime, or a proc, with the `n` topmost expressions.
+proc call_of(b, stack, name, n, at, kind) {
+    alloc a := arguments(b, take(stack, n), at)
+    append(stack, [name + "(" + a[0] + ")", a[1], a[2], kind, a[3] + 1])
+}
+
+# `x` where only true and false will do.
+proc truth(x) {
+    if x[X_KIND] == K_BOOL or x[X_TEXT] == "true" or x[X_TEXT] == "false" { return x[X_TEXT] }
+    return "omg_truthy(" + x[X_TEXT] + ")"
+}
+
+# Without the parentheses around the whole.
+proc bare(text) {
+    if text[0] == "(" { return text[1:length(text) - 1] }
+    return text
+}
+
+# Inside of a proc the name of a proc that is defined there is without what
+# the compiler puts in front of it.
+proc bound_name(b, fname) {
+    if b.ctx["current_func"] != "" {
+        alloc bare_name := be.strip_mod_prefix(fname)
+        if bare_name != false { return bare_name }
+    }
+    return fname
+}
+
+# Notes that `name` has a value from here on, see `forget`.
+proc now_set(b, name) {
+    if has_key(b.is_set, name) == false {
+        b.is_set[name] := true
+        append(b.trail, name)
+    }
+}
+
+# Of what was noted, only the first `n` still hold: where ways meet, what is
+# known is what was known before they parted.
+proc forget(b, n) {
+    loop length(b.trail) > n { dict_delete(b.is_set, list_pop(b.trail)) }
+    for s in b.scopes {
+        if s.kept > n { s.kept := n }
+    }
+}
+
+# The value of a variable. If nothing may have been stored in it yet, that
+# is asked first: OMG_UNSET raises an UndefinedIdentError, as in the VM.
+proc push_variable(b, stack, name, at) {
+    alloc js := js_var(name)
+    alloc cell := be.name_is_boxed(name, b.ctx) ? "[0]" : ""
+    if has_key(b.is_set, name) {
+        append(stack, [js + cell, 0, 0, K_VAR, 0])
+        return none
+    }
+    b.unset[name] := true
+    alloc place := at == 0 ? "0" : "" + (at - 1) % FILE_STEP
+    if b.one_file == false and at != 0 { place := place + ", " + (at - 1) // FILE_STEP }
+    append(stack, ["omg_known(" + js + ", \"" + js_escape(be.display_name(name)) + "\", " + place + ")" + cell, 0, 0, K_VALUE, 1])
+    now_set(b, name)
+}
+
+# a == b, or != for `no`. With a text, true, false or none this needs no
+# call: nothing but the same one is equal to them.
+proc push_equal(b, stack, no) {
+    alloc n := length(stack)
+    alloc x := stack[n - 2][X_TEXT]
+    alloc y := stack[n - 1][X_TEXT]
+    if is_simple(x) or is_simple(y) {
+        alloc is_bool := stack[n - 2][X_KIND] == K_BOOL
+        alloc a := arguments(b, take(stack, 2), 0)
+        alloc text := "(" + x + (no ? " !== " : " === ") + y + ")"
+        if is_bool and y == "false" { text := no ? x : "!" + x }
+        append(stack, [text, a[1], a[2], K_BOOL, a[3] + 1])
+        return none
+    }
+    call_of(b, stack, no ? "omg_ne" : "omg_eq", 2, 0, K_BOOL)
+}
+
+proc is_simple(text) {
+    return text[0] == "\"" or text == "null" or text == "true" or text == "false"
+}
+
+# If the instruction leaves one value and does nothing else, puts it on the
+# stack, as an expression of what was there, and returns true.
+proc push_value(b, stack, i) {
+    alloc instr := b.code[b.lo + i]
+    alloc op := instr[0]
+    alloc arg := instr[1]
+    if op == "LOAD" {
+        push_variable(b, stack, arg, position(b, i))
+        return true
+    }
+    if op == "PUSH_INT" {
+        append(stack, constant(arg + "n"))
+        return true
+    }
+    if op == "PUSH_STR" {
+        append(stack, constant("\"" + js_escape(arg) + "\""))
+        return true
+    }
+    if op == "PUSH_BOOL" {
+        append(stack, constant(arg ? "true" : "false"))
+        return true
+    }
+    if op == "PUSH_NONE" {
+        append(stack, constant("null"))
+        return true
+    }
+    if op == "PUSH_FLOAT_BITS" {
+        append(stack, constant(float_js(arg)))
+        return true
+    }
+    if op == "EQ" or op == "NE" {
+        push_equal(b, stack, op == "NE")
+        return true
+    }
+    if has_key(JS_BINARY, op) {
+        call_of(b, stack, JS_BINARY[op][0], 2, position(b, i), JS_BINARY[op][1] ? K_BOOL : K_VALUE)
+        return true
+    }
+    if op == "NEG" {
+        call_of(b, stack, "omg_neg", 1, position(b, i), K_VALUE)
+        return true
+    }
+    # NOT is the bitwise `~`; `not` is a comparison with false.
+    if op == "NOT" {
+        call_of(b, stack, "omg_bnot", 1, position(b, i), K_VALUE)
+        return true
+    }
+    # The compiler jumps around the right side of `and` and `or`. All that
+    # these two do is to make true or false of it: the other value is always
+    # the literal that changes nothing.
+    if op == "AND" or op == "OR" {
+        if list_pop(stack)[X_TEXT] != (op == "AND" ? "true" : "false") {
+            panic("native-js: " + op + " of two values at instruction " + (b.lo + i))
+        }
+        alloc x := list_pop(stack)
+        append(stack, [truth(x), x[X_FIRST], x[X_LAST], K_BOOL, x[X_DEEP] + 1])
+        return true
+    }
+    if op == "SLICE" {
+        call_of(b, stack, "omg_slice", 3, position(b, i), K_VALUE)
+        return true
+    }
+    if op == "ATTR" {
+        append(stack, constant("\"" + js_escape(arg) + "\""))
+        call_of(b, stack, "omg_attr", 2, position(b, i), K_VALUE)
+        return true
+    }
+    if op == "BUILD_LIST" {
+        alloc a := arguments(b, take(stack, arg), 0)
+        append(stack, ["[" + a[0] + "]", a[1], a[2], K_VALUE, a[3] + 1])
+        return true
+    }
+    if op == "BUILD_DICT" {
+        alloc a := arguments(b, take(stack, 2 * arg), 0)
+        alloc text := arg == 0 ? "new Map()" : "omg_dict([" + a[0] + "])"
+        append(stack, [text, a[1], a[2], K_VALUE, a[3] + 1])
+        return true
+    }
+    if op == "BUILTIN" {
+        call_of(b, stack, builtin_js(arg[0], arg[1]), arg[1], position(b, i), arg[0] == "has_key" ? K_BOOL : K_VALUE)
+        return true
+    }
+    if op == "EXPECT" {
+        append(stack, constant("" + arg[1]))
+        append(stack, constant("\"" + js_escape(arg[0]) + "\""))
+        call_of(b, stack, "omg_expect", 3, position(b, i), K_VALUE)
+        return true
+    }
+    if op == "CALL" and has_key(b.ctx["funcs"], arg) {
+        call_of(b, stack, js_fn_name(b.ctx["func_index"][arg]), length(b.ctx["funcs"][arg][0]), position(b, i), K_VALUE)
+        return true
+    }
+    if op == "CALL_VALUE" {
+        if arg <= 3 {
+            call_of(b, stack, "omg_call" + arg, arg + 1, position(b, i), K_VALUE)
+            return true
+        }
+        alloc a := arguments(b, take(stack, arg + 1), position(b, i))
+        append(stack, ["omg_call(" + a[0] + ")", a[1], a[2], K_VALUE, a[3] + 1])
+        return true
+    }
+    if op == "CALL_METHOD" {
+        alloc parts := take(stack, arg[1])
+        append(stack, constant("\"" + js_escape(arg[0]) + "\""))
+        for p in parts { append(stack, p) }
+        call_of(b, stack, arg[1] <= 3 ? "omg_method" + arg[1] : "omg_method", arg[1] + 2, position(b, i), K_VALUE)
+        return true
+    }
+    return false
+}
+
+# The expression that a conditional jump at `i` and its two ways come to,
+# if each of them only leaves one value on the stack: [expression, where to
+# go on], or false. That is how `a ? b : c`, `and` and `or` are compiled.
+proc choice(b, i, test) {
+    alloc second := b.code[b.lo + i][1] - b.lo
+    if second <= i + 1 or b.flow.sources[second] != 1 { return false }
+    alloc jump := b.code[b.lo + second - 1]
+    if jump[0] != "JUMP" or jump[1] - b.lo <= second { return false }
+    alloc goal := jump[1] - b.lo
+    alloc known := length(b.trail)
+    alloc yes := one_value(b, i + 1, goal)
+    forget(b, known)
+    if yes == false or yes[1] != second - 1 { return false }
+    alloc no := one_value(b, second, goal)
+    forget(b, known)
+    if no == false { return false }
+    alloc x := yes[0]
+    alloc y := no[0]
+    if x[X_DEEP] > X_MOST or y[X_DEEP] > X_MOST or test[X_DEEP] > X_MOST { return false }
+
+    # The position before each of the two is the one after the test.
+    alloc first := test[X_FIRST]
+    alloc last := test[X_LAST]
+    if first == 0 and (x[X_FIRST] != 0 or y[X_FIRST] != 0) {
+        first := x[X_FIRST] != 0 ? x[X_FIRST] : y[X_FIRST]
+        last := first
+    }
+    alloc ways := []
+    alloc after := -2
+    for way in [x, y] {
+        alloc text := way[X_TEXT]
+        alloc end := last
+        if way[X_FIRST] != 0 {
+            if way[X_FIRST] != last {
+                text := "(" + set_position(b, way[X_FIRST]) + ", " + text + ")"
+            }
+            end := way[X_LAST]
+        }
+        after := after == -2 or after == end ? end : -1
+        append(ways, text)
+    }
+    alloc deep := x[X_DEEP] > y[X_DEEP] ? x[X_DEEP] : y[X_DEEP]
+    if test[X_DEEP] > deep { deep := test[X_DEEP] }
+    alloc is_bool := is_truth(x) and is_truth(y)
+    alloc text := ""
+    if ways[1] == "false" and is_bool {
+        text := truth(test) + " && " + ways[0]
+    } elif ways[0] == "true" and is_bool {
+        text := truth(test) + " || " + ways[1]
+    } else {
+        text := truth(test) + " ? " + ways[0] + " : " + ways[1]
+    }
+    return [["(" + text + ")", first, after, is_bool ? K_BOOL : K_VALUE, deep + 1], no[1]]
+}
+
+proc is_truth(x) {
+    return x[X_KIND] == K_BOOL or x[X_TEXT] == "true" or x[X_TEXT] == "false"
+}
+
+# What the instructions from `i` on leave on the stack before they get to
+# `goal`, if that is one value and they do nothing else: [expression, where
+# they stop], or false.
+proc one_value(b, i, goal) {
+    alloc stack := []
+    loop i < goal {
+        alloc instr := b.code[b.lo + i]
+        alloc op := instr[0]
+        if op == "JUMP" {
+            if instr[1] - b.lo != goal { return false }
+            break
+        }
+        if b.flow.loop_end[i] >= 0 or length(stack) < be.stack_effect(instr, b.ctx["funcs"])[0] { return false }
+        if op == "JUMP_IF_FALSE" {
+            alloc x := choice(b, i, list_pop(stack))
+            if x == false { return false }
+            append(stack, x[0])
+            i := x[1]
+        } else {
+            if push_value(b, stack, i) == false { return false }
+            i := i + 1
+        }
+        if stack[length(stack) - 1][X_DEEP] > X_MOST { return false }
+    }
+    if length(stack) != 1 { return false }
+    return [stack[0], i]
+}
+
+# === Statements ===========================================================
+#
+# A body is written as a tree first, because only at the end of a block it
+# is known whether anything jumps out of it. Nodes are dicts with a `kind`:
+#
+#   line    text
+#   unless  test, at, text: if (!test) text
+#   block   body
+#   if      test, at, body, other: `other` is the else part or false
+#   loop    body
+#   try     body, caught, other: `caught` are the first lines of the catch
+#
+# `at` is a position to set before the test, or "". All but the first two
+# have a `label`, 0 until something needs it.
+
+proc position(b, i) {
+    alloc lines := b.ctx["src_lines"]
+    if b.lo + i >= length(lines) { return 0 }
+    alloc l := lines[b.lo + i]
+    return l[0] * FILE_STEP + l[1] + 1
+}
+
+proc put(b, node) { append(b.nodes, node) }
+
+proc put_line(b, text) { append(b.nodes, {kind: "line", text: text}) }
+
+# The position that an expression needs, as a statement in front of what it
+# is in, or "" if it is set already. From here on, the one after it is set.
+proc settle(b, first, last) {
+    alloc text := ""
+    if first != 0 {
+        if b.at != first { text := set_position(b, first) }
+        b.at := last == -1 ? 0 : last
+    }
+    return text
+}
+
+proc put_settled(b, first, last, text) {
+    alloc at := settle(b, first, last)
+    if at != "" {
+        put_line(b, statements(at))
+    }
+    put_line(b, text)
+}
+
+proc slot(b, k) {
+    if k >= b.slots { b.slots := k + 1 }
+    return "_" + k
+}
+
+# Writes what is on the stack to the variables of its places; without `all`
+# literals may stay.
+proc spill(b, all) {
+    alloc k := 0
+    for x in b.stack {
+        alloc text := "_" + k
+        if x[X_TEXT] != text and (all or x[X_KIND] != K_CONST) {
+            slot(b, k)
+            put_settled(b, x[X_FIRST], x[X_LAST], text + " = " + bare(x[X_TEXT]) + ";")
+            b.stack[k] := constant(text)
+        }
+        k := k + 1
+    }
+}
+
+# The stack where ways have met.
+proc stack_of_slots(b, n) {
+    b.stack := []
+    alloc k := 0
+    loop k < n {
+        append(b.stack, constant(slot(b, k)))
+        k := k + 1
+    }
+}
+
+# A statement that is a call with the `n` topmost expressions.
+proc put_call(b, name, n, at) {
+    alloc parts := take(b.stack, n)
+    spill(b, false)
+    alloc a := arguments(b, parts, at)
+    put_settled(b, a[1], a[2], name + "(" + a[0] + ");")
+}
+
+# --- Scopes: the blocks, loops and so on that the next instruction is in ---
+#
+#   node, kind  of the tree ("else" and "catch" have the node of their if or try)
+#   start, end  the instructions in it
+#   exit        where one gets by leaving it
+#   outer       the list of nodes it is in
+#   base        how much was known when it started, and
+#   kept        how much of that and of what came to be known since holds at
+#               its exit: -1 while nothing leaves it
+#   met         for the second part of an if or a try, the names that the
+#               first part knew at the exit and did not at its start, or
+#               false when it does not get there. Only what both know holds
+#   at          the position that is set at its exit, -1 while nothing leaves
+#   test_at     for an if: the position after the test
+
+proc open_scope(b, node, kind, start, end, goal, body) {
+    if length(b.scopes) > 0 and end > b.scopes[length(b.scopes) - 1].end {
+        panic("native-js: a jump into the middle of a loop at instruction " + (b.lo + start))
+    }
+    append(b.scopes, {
+        node: node, kind: kind, start: start, end: end, exit: goal,
+        outer: b.nodes, base: length(b.trail), kept: -1, met: false, at: -1, test_at: 0
+    })
+    b.nodes := body
+}
+
+# Notes that control goes from here to the exit of the scope.
+proc leaves(b, s) {
+    alloc n := length(b.trail)
+    if s.kept == -1 or n < s.kept { s.kept := n }
+    s.at := s.at == -1 or s.at == b.at ? b.at : 0
+}
+
+# The statement for a jump from instruction `i` to `t`; "" if control goes
+# there by itself. After a conditional jump, control also goes on to the
+# next instruction, so at the end of a loop that jump has to be written.
+proc jump_text(b, i, t, always) {
+    alloc k := length(b.scopes) - 1
+    alloc p := i + 1
+    # The ends of the scopes that end here, from the inside out.
+    alloc j := k
+    loop j >= 0 and b.scopes[j].end == p {
+        alloc s := b.scopes[j]
+        if s.kind == "loop" {
+            if always and s.start == t {
+                b.reached := false
+                return ""
+            }
+            break
+        }
+        p := s.exit
+        if p == t { return "" }
+        j := j - 1
+    }
+    alloc inner_loop := true
+    loop k >= 0 {
+        alloc s := b.scopes[k]
+        if s.kind == "loop" and s.start == t {
+            if inner_loop { return "continue;" }
+            return "continue " + label_of(b, s.node) + ";"
+        }
+        if s.exit == t {
+            leaves(b, s)
+            if s.kind == "loop" and inner_loop { return "break;" }
+            return "break " + label_of(b, s.node) + ";"
+        }
+        if s.kind == "loop" { inner_loop := false }
+        k := k - 1
+    }
+    panic("native-js: cannot place the jump at instruction " + (b.lo + i))
+}
+
+proc label_of(b, node) {
+    if node.label == 0 {
+        b.labels := b.labels + 1
+        node.label := b.labels
+    }
+    return "L" + node.label
+}
+
+# Ends the innermost scope; the next instruction is `i`.
+proc close_scope(b, i) {
+    alloc s := list_pop(b.scopes)
+    if s.kind == "loop" {
+        # What gets to the end without a jump back goes on after the loop.
+        if b.reached {
+            leaves(b, s)
+            put_line(b, "break;")
+        }
+        end_scope(b, s)
+        return none
+    }
+    if b.reached {
+        if s.exit == -1 { panic("native-js: a try block runs into its handler at instruction " + (b.lo + i)) }
+        leaves(b, s)
+    }
+    if s.kind == "if" and s.exit == i {
+        # The test was false.
+        s.kept := s.base
+        s.at := s.at == -1 or s.at == s.test_at ? s.test_at : 0
+    }
+    if (s.kind == "if" or s.kind == "try") and s.exit != i {
+        # Its second part.
+        b.nodes := s.outer
+        alloc met := s.kept == -1 ? false : b.trail[s.base:s.kept]
+        forget(b, s.base)
+        alloc at := s.at
+        s.node.other := s.kind == "if" or s.exit != -1 ? [] : false
+        if s.node.other != false {
+            open_scope(b, s.node, s.kind == "if" ? "else" : "catch", i, s.exit, s.exit, s.node.other)
+            alloc second := b.scopes[length(b.scopes) - 1]
+            second.met := met
+            second.at := at
+        }
+        b.at := s.kind == "if" ? s.test_at : 0
+        b.reached := true
+        return none
+    }
+    end_scope(b, s)
+}
+
+proc end_scope(b, s) {
+    b.nodes := s.outer
+    b.reached := s.kept != -1 or s.met != false
+    if b.reached { b.at := s.at }
+    if s.met == false {
+        forget(b, s.kept == -1 ? s.base : s.kept)
+        return none
+    }
+    alloc both := s.kept == -1 ? s.met : [name for name in b.trail[s.base:s.kept] if name in s.met]
+    forget(b, s.base)
+    for name in both { now_set(b, name) }
+}
+
+# Opens the blocks and the loop that start at `i`. If the instruction is one
+# that starts an if or a try to `t`, the two innermost blocks may be parts
+# of that: returns [whether the block to t is, where its second part ends or
+# -1].
+proc open_scopes(b, i, t) {
+    alloc ends := b.flow.blocks[i]
+    alloc n := ends == false ? 0 : length(ends)
+    alloc loop_end := b.flow.loop_end[i]
+    alloc is_try := b.code[b.lo + i][0] == "SETUP_EXCEPT"
+    alloc splits := false
+    alloc second_end := -1
+    alloc k := 0      # so many of the shortest blocks are not opened here
+    if t != -1 {
+        if is_try {
+            splits := true
+        } elif n > 0 and ends[0] == t and (loop_end == -1 or t < loop_end) {
+            splits := true
+            k := 1
+        }
+        # A jump at the end over what follows.
+        alloc last := b.code[b.lo + t - 1]
+        if splits and last[0] == "JUMP" and b.flow.depth[t - 1] >= 0 and last[1] - b.lo > t and (is_try or b.flow.sources[t] == 1) {
+            alloc e := last[1] - b.lo
+            if n > k and ends[k] == e and (loop_end == -1 or e < loop_end) {
+                second_end := e
+                k := k + 1
+            } elif n == k and loop_end == -1 and length(b.scopes) > 0 {
+                alloc top := b.scopes[length(b.scopes) - 1]
+                if top.kind != "loop" and top.end == e { second_end := e }
+            }
+        }
+    }
+    loop n > k {
+        n := n - 1
+        if loop_end != -1 and ends[n] < loop_end {
+            open_loop(b, i, loop_end)
+            loop_end := -1
+        }
+        open_block(b, i, ends[n])
+    }
+    if loop_end != -1 { open_loop(b, i, loop_end) }
+    return [splits, second_end]
+}
+
+proc open_block(b, start, end) {
+    alloc node := {kind: "block", label: 0, body: []}
+    put(b, node)
+    open_scope(b, node, "block", start, end, end, node.body)
+}
+
+proc open_loop(b, start, end) {
+    alloc node := {kind: "loop", label: 0, body: []}
+    put(b, node)
+    open_scope(b, node, "loop", start, end, end, node.body)
+    b.at := 0
+}
+
+# Writes the instructions of a body: the nodes of the tree.
+proc write_body(b) {
+    alloc top := b.nodes
+    alloc n := b.hi - b.lo
+    alloc i := 0
+    loop true {
+        alloc scopes := length(b.scopes)
+        if scopes > 0 and b.scopes[scopes - 1].end == i {
+            if b.reached { spill(b, true) }
+            loop scopes > 0 and b.scopes[scopes - 1].end == i {
+                close_scope(b, i)
+                scopes := length(b.scopes)
+            }
+            if i < n and b.flow.depth[i] >= 0 { stack_of_slots(b, b.flow.depth[i]) }
+        }
+        if i >= n { break }
+        if b.flow.depth[i] < 0 {
+            i := i + 1
+        } else {
+            if b.reached == false { panic("native-js: nothing leads to instruction " + (b.lo + i)) }
+            i := write_instruction(b, i)
+        }
+    }
+    return top
+}
+
+# Writes one instruction, or an expression with a jump in it. Returns where
+# to go on.
+proc write_instruction(b, i) {
+    alloc instr := b.code[b.lo + i]
+    alloc op := instr[0]
+    alloc arg := instr[1]
+    if b.flow.loop_end[i] >= 0 { spill(b, true) }
+
+    if op == "JUMP_IF_FALSE" {
+        alloc t := arg - b.lo
+        if b.flow.loop_end[i] < 0 {
+            alloc x := choice(b, i, b.stack[length(b.stack) - 1])
+            if x != false {
+                # Blocks that start here and end after it.
+                alloc ends := b.flow.blocks[i]
+                alloc k := ends == false ? 0 : length(ends)
+                loop k > 0 and ends[k - 1] > x[1] {
+                    k := k - 1
+                    open_block(b, i, ends[k])
+                }
+                list_pop(b.stack)
+                append(b.stack, x[0])
+                if x[0][X_DEEP] > X_MOST { spill(b, true) }
+                return x[1]
+            }
+        }
+        alloc test := list_pop(b.stack)
+        spill(b, true)
+        alloc shape := open_scopes(b, i, t > i ? t : -1)
+        alloc at := settle(b, test[X_FIRST], test[X_LAST])
+        if shape[0] == false {
+            alloc jump := jump_text(b, i, t, false)
+            if jump != "" {
+                put(b, {kind: "unless", test: truth(test), at: at, text: jump})
+            } else {
+                # Both ways lead to the same place.
+                if at != "" { put_line(b, statements(at)) }
+                if test[X_KIND] == K_VALUE or test[X_KIND] == K_BOOL { put_line(b, bare(test[X_TEXT]) + ";") }
+            }
+            return i + 1
+        }
+        alloc node := {kind: "if", label: 0, test: truth(test), at: at, body: [], other: false}
+        put(b, node)
+        open_scope(b, node, "if", i, t, shape[1] != -1 ? shape[1] : t, node.body)
+        b.scopes[length(b.scopes) - 1].test_at := b.at
+        return i + 1
     }
 
-    # try/except: SETUP_EXCEPT marks a handler; POP_BLOCK clears it;
-    # RAISE jumps to the most recent handler. We emit JS try/catch
-    # blocks at function-start by pre-walking the body to find every
-    # SETUP_EXCEPT target, then nesting try/catch around the appropriate
-    # instruction range. For Day-1 v1 we emit a simpler approximation:
-    # every function wraps in one try/catch that respects active
-    # SETUP_EXCEPT frames via a runtime stack.
     if op == "SETUP_EXCEPT" {
-        # Pair the handler PC with the current frame depth so the
-        # catch path can restore frames on entry. Without this, an
-        # uncaught panic later in the program would include frames
-        # pushed inside (and unwound from) this try body.
-        return "    _eh.push([" + arg + ", omg_frame_stack.length]);\n"
+        alloc h := arg - b.lo
+        spill(b, true)
+        alloc shape := open_scopes(b, i, h)
+        alloc lev := b.flow.level[i]
+        alloc caught := []
+        if b.flow.flagged {
+            append(caught, "if (_level <= " + lev + ") throw _e;")
+            append(caught, "_level = " + lev + ";")
+            put_line(b, "_level = " + (lev + 1) + ";")
+        }
+        b.catches := true
+        append(caught, slot(b, b.flow.depth[h] - 1) + " = omg_caught(_e, _depth, " + b.file + ");")
+        alloc node := {kind: "try", label: 0, body: [], caught: caught, other: false}
+        put(b, node)
+        open_scope(b, node, "try", i, h, shape[1], node.body)
+        return i + 1
+    }
+
+    open_scopes(b, i, -1)
+    if push_value(b, b.stack, i) {
+        if b.stack[length(b.stack) - 1][X_DEEP] > X_MOST { spill(b, true) }
+        return i + 1
+    }
+    alloc at := position(b, i)
+
+    if op == "JUMP" {
+        spill(b, true)
+        alloc text := jump_text(b, i, arg - b.lo, true)
+        if text != "" {
+            put_line(b, text)
+            b.reached := false
+        }
+        return i + 1
+    }
+    if op == "STORE" or op == "STORE_LOCAL" {
+        alloc x := list_pop(b.stack)
+        spill(b, false)
+        alloc js := js_var(arg)
+        alloc boxed := be.name_is_boxed(arg, b.ctx)
+        if op == "STORE_LOCAL" {
+            # `alloc` always makes a new cell: a proc that captured the
+            # one before keeps that.
+            put_settled(b, x[X_FIRST], x[X_LAST], js + " = " + (boxed ? "[" + x[X_TEXT] + "]" : bare(x[X_TEXT])) + ";")
+            now_set(b, arg)
+            return i + 1
+        }
+        if has_key(b.is_set, arg) == false {
+            if x[X_KIND] != K_CONST {
+                alloc k := slot(b, length(b.stack))
+                put_settled(b, x[X_FIRST], x[X_LAST], k + " = " + bare(x[X_TEXT]) + ";")
+                x := constant(k)
+            }
+            b.unset[arg] := true
+            put_settled(b, at, at, "if (" + js + " === OMG_UNSET) omg_undefined(\"" + js_escape(be.display_name(arg)) + "\");")
+            now_set(b, arg)
+        }
+        put_settled(b, x[X_FIRST], x[X_LAST], js + (boxed ? "[0]" : "") + " = " + bare(x[X_TEXT]) + ";")
+        return i + 1
+    }
+    if op == "STORE_INDEX" {
+        put_call(b, "omg_index_set", 3, at)
+        return i + 1
+    }
+    if op == "STORE_ATTR" {
+        alloc value := list_pop(b.stack)
+        append(b.stack, constant("\"" + js_escape(arg) + "\""))
+        append(b.stack, value)
+        put_call(b, "omg_attr_set", 3, at)
+        return i + 1
+    }
+    if op == "POP" {
+        alloc x := list_pop(b.stack)
+        spill(b, false)
+        if x[X_KIND] == K_VALUE or x[X_KIND] == K_BOOL {
+            put_settled(b, x[X_FIRST], x[X_LAST], bare(x[X_TEXT]) + ";")
+        }
+        return i + 1
+    }
+    if op == "EMIT" {
+        put_call(b, "omg_emit", 1, 0)
+        return i + 1
+    }
+    if op == "ASSERT" {
+        put_call(b, "omg_assert", 1, at)
+        return i + 1
+    }
+    if op == "MAKE_FUNC" {
+        return write_make_func(b, i, arg)
     }
     if op == "POP_BLOCK" {
-        return "    _eh.pop();\n"
+        if b.flow.flagged {
+            # What is on the stack still belongs to the try block.
+            spill(b, false)
+            put_line(b, "_level = " + (b.flow.level[i] - 1) + ";")
+        }
+        return i + 1
+    }
+    b.reached := false
+    if op == "RET" {
+        alloc x := list_pop(b.stack)
+        spill(b, false)
+        put_settled(b, x[X_FIRST], x[X_LAST], "return omg_leave(" + x[X_TEXT] + ");")
+        return i + 1
+    }
+    if op == "TCALL" and has_key(b.ctx["funcs"], arg) {
+        write_tail_call(b, i, arg)
+        return i + 1
+    }
+    if op == "CALL" or op == "TCALL" {
+        # A name that is in no scope: the compiler leaves it to the call,
+        # which raises if it is ever reached.
+        spill(b, false)
+        put_settled(b, at, at, "omg_undefined(\"" + js_escape(be.display_name(arg)) + "\");")
+        return i + 1
     }
     if op == "RAISE" {
-        alloc kind_name := "RuntimeError"
-        if arg == 1 {
-            kind_name := "SyntaxError"
-        } elif arg == 2 {
-            kind_name := "TypeError"
-        } elif arg == 3 {
-            kind_name := "UndefinedIdentError"
-        } elif arg == 4 {
-            kind_name := "ValueError"
-        } elif arg == 5 {
-            kind_name := "ModuleImportError"
-        }
-        return "    omg_panic('" + kind_name + "', omg_to_string(_s.pop()));\n"
+        append(b.stack, constant("\"" + JS_ERROR_KINDS[arg] + "\""))
+        put_call(b, "omg_raise", 2, at)
+        return i + 1
     }
-
-    if op == "EXPECT" {
-        return "    omg_expect(_s[_s.length - 1], " + arg[1] + ", \"" + js_escape(arg[0]) + "\");\n"
+    if op == "HALT" {
+        put_line(b, "return;")
+        return i + 1
     }
-
-    if op == "ASSERT" {
-        return "    { const _c = _s.pop(); if (!omg_truthy(_c)) omg_panic('AssertionError', 'assertion failed'); }\n"
-    }
-
-    if op == "HALT" { return "    return;\n" }
-
     panic("native-js: opcode '" + op + "' not implemented yet")
 }
 
-# === Code emission =======================================================
-
-# Emit `from..to` of `code` (the function body, or top-level program)
-# as a flat IP-dispatching loop. We use a giant `switch (_ip)` with
-# fall-through-by-default — the simplest way to handle JUMP/JIF
-# without a real goto.
-#
-# The runtime keeps the current source position in two variables,
-# `omg_current_file_idx` and `omg_current_line`, for tracebacks. Before
-# an instruction we write whichever of the two differs from what the
-# instruction before it left there, so the output grows by one write
-# per source line and not per opcode. At a jump target (a loop head,
-# the start of an `except` block) and after a call, what is there is
-# unknown, so both are written again: control arrives from elsewhere,
-# or the callee has left its own last position behind. See emit_body
-# in native-c.omg, which does the same.
-proc emit_body(code, body_start, body_end, ctx) {
-    alloc src_lines := ctx["src_lines"]
-    alloc targets := be.collect_jump_targets(code, body_start, body_end)
-    alloc out := be.buf_new()
-    be.buf_add(out, "    let _ip = " + body_start + ";\n")
-    be.buf_add(out, "    let _eh = [];\n")
-    # _eh entries are [handler_pc, saved_frame_depth] so the catch
-    # handler can also restore the frame stack on entry.
-    # Each iteration runs one instruction inside a try/catch so that
-    # OmgErrors can be redirected to the most recent SETUP_EXCEPT
-    # handler (matching the OMG VM's block-stack semantics: pop one
-    # handler, jump to it, push the formatted error message).
-    be.buf_add(out, "    while (true) {\n")
-    be.buf_add(out, "        try {\n")
-    be.buf_add(out, "            switch (_ip) {\n")
-    alloc last_file := -1
-    alloc last_line := -1
-    alloc i := body_start
-    loop i < body_end {
-        be.buf_add(out, "            case " + i + ": {\n")
-        if has_key(targets, i) {
-            last_file := -1
-            last_line := -1
-        }
-        if i < length(src_lines) {
-            alloc file := src_lines[i][0]
-            alloc line := src_lines[i][1]
-            if file != last_file {
-                be.buf_add(out, "                omg_current_file_idx = " + file + ";\n")
-                last_file := file
-            }
-            if line != last_line {
-                be.buf_add(out, "                omg_current_line = " + line + ";\n")
-                last_line := line
+# A call that ends the proc gives up the frame of the proc before it, when
+# all arguments are there: `omg_leave` takes the frame off and returns what
+# it is given. A proc that calls itself goes back to its start instead,
+# however often.
+proc write_tail_call(b, i, fname) {
+    alloc params := b.ctx["funcs"][fname][0]
+    alloc n := length(params)
+    alloc parts := take(b.stack, n)
+    spill(b, false)
+    if fname == b.ctx["current_func"] {
+        b.again := true
+        if n == 1 {
+            put_settled(b, parts[0][X_FIRST], parts[0][X_LAST], js_var(params[0]) + " = " + bare(parts[0][X_TEXT]) + ";")
+        } else {
+            b.stack := parts
+            spill(b, false)
+            alloc k := 0
+            loop k < n {
+                put_line(b, js_var(params[k]) + " = " + b.stack[k][X_TEXT] + ";")
+                k := k + 1
             }
         }
-        be.buf_add(out, emit_js_for_instr(code[i], ctx))
-        if be.clobbers_position(code[i]) {
-            last_file := -1
-            last_line := -1
-        }
-        be.buf_add(out, "            }\n")
-        be.buf_add(out, "            // fall through to " + (i + 1) + "\n")
-        i := i + 1
+        put_line(b, "continue again;")
+        return none
     }
-    be.buf_add(out, "            default: return;\n")
-    be.buf_add(out, "            }\n")
-    be.buf_add(out, "            _ip += 1;\n")
-    be.buf_add(out, "        } catch (_e) {\n")
-    # Every OMG call is a JS call, so runaway OMG recursion ends in the
-    # engine's RangeError. Turn it into the same catchable RuntimeError
-    # the C backend raises.
-    be.buf_add(out, "            if (_e instanceof RangeError) { _e = new OmgError('RuntimeError', 'maximum recursion depth exceeded'); }\n")
-    be.buf_add(out, "            if (_e instanceof OmgError && _eh.length > 0) {\n")
-    be.buf_add(out, "                const _entry = _eh.pop();\n")
-    be.buf_add(out, "                _ip = _entry[0];\n")
-    be.buf_add(out, "                while (omg_frame_stack.length > _entry[1]) { omg_frame_pop(); }\n")
-    be.buf_add(out, "                _s.length = 0;\n")
-    be.buf_add(out, "                _s.push(_e.kind + ': ' + _e.omgMessage);\n")
-    be.buf_add(out, "            } else { throw _e; }\n")
-    be.buf_add(out, "        }\n")
-    be.buf_add(out, "    }\n")
-    return be.buf_join(out)
+    if n == 0 {
+        put_line(b, "omg_leave(null);")
+        put_line(b, "return " + js_fn_name(b.ctx["func_index"][fname]) + "();")
+        return none
+    }
+    alloc a := arguments(b, parts, 0)
+    alloc last := parts[n - 1][X_TEXT]
+    alloc before := a[0][0:length(a[0]) - length(last)]
+    if last == "" or a[0][length(before):] != last {
+        # The last one has its position in front of it.
+        spill_parts(b, parts)
+        a := arguments(b, b.stack, 0)
+        last := b.stack[n - 1][X_TEXT]
+        before := a[0][0:length(a[0]) - length(last)]
+    }
+    put_settled(b, a[1], a[2], "return " + js_fn_name(b.ctx["func_index"][fname]) + "(" + before + "omg_leave(" + last + "));")
 }
 
-proc emit_function(name, code, funcs, func_index, func_info, globals, src_lines, fn_file_idx) {
-    alloc info := func_info[name]
-    alloc params := info["params"]
-    alloc body_start := info["body_start"]
-    alloc body_end := info["body_end"]
-    alloc fidx := func_index[name]
+proc spill_parts(b, parts) {
+    b.stack := parts
+    spill(b, false)
+}
 
-    # Captured-from-outer names and the locals a nested proc captures
-    # are both held as cells (see the Variables note in
-    # emit_js_for_instr).
-    alloc captured_set := info["captured_set"]
-    alloc cl := info["captured_list"]
-    alloc boxed_set := info["boxed_set"]
+# Defines a proc: a value with the cells of the variables it uses of the
+# procs around it. Each of those is a variable of this proc that holds a
+# cell, or OMG_UNSET if its `alloc` has not run yet; then the inner proc
+# raises if it ever uses it.
+proc write_make_func(b, i, fname) {
+    alloc info := b.ctx["func_info"][fname]
+    alloc cells := "null"
+    if takes_itself(info) {
+        alloc names := []
+        for name in info["captured_list"] {
+            if has_key(b.is_set, name) == false { b.unset[name] := true }
+            append(names, js_var(name))
+        }
+        cells := "[" + list_join(names, ", ") + "]"
+    }
+    alloc count := length(info["params"])
+    alloc made := "new OmgProc(" + js_fn_name(b.ctx["func_index"][fname]) + ", " + cells + ", \"" + js_escape(be.display_name(fname)) + "\", " + count + ", " + be.hidden_params(fname) + ")"
+    alloc name := bound_name(b, fname)
+    alloc js := js_var(name)
+    alloc boxed := be.name_is_boxed(name, b.ctx)
+    alloc next := b.lo + i + 1
+    now_set(b, name)
+    if boxed == false and next < b.hi and b.code[next][0] == "LOAD" and b.code[next][1] == name and b.flow.sources[i + 1] == 0 and b.flow.loop_end[i + 1] == -1 {
+        # An anonymous proc: its value is wanted right here.
+        append(b.stack, ["(" + js + " = " + made + ")", 0, 0, K_VALUE, 1])
+        return i + 2
+    }
+    spill(b, false)
+    put_line(b, js + " = " + (boxed ? "[" + made + "]" : made) + ";")
+    return i + 1
+}
 
-    alloc out := "function " + js_fn_name(fidx) + "("
-    out := out + "_captured"
-    alloc i := 0
-    loop i < length(params) {
-        out := out + ", " + js_var(params[i])
+# Whether the function of a proc gets the proc itself as its first argument:
+# for the variables it captured, or its own name.
+proc takes_itself(info) {
+    return length(info["captured_list"]) > 0 or info["self_name"] != false
+}
+
+# === Text =================================================================
+
+proc pad_of(pads, n) {
+    loop length(pads) <= n { append(pads, pads[length(pads) - 1] + "    ") }
+    return pads[n]
+}
+
+proc print_nodes(out, pads, n, nodes, skip) {
+    alloc pad := pad_of(pads, n)
+    for node in nodes {
+        if skip {
+            skip := false
+            continue
+        }
+        alloc kind := node.kind
+        if kind == "line" {
+            be.buf_add(out, pad + node.text + "\n")
+        } elif kind == "unless" {
+            if node.at != "" { be.buf_add(out, pad + statements(node.at) + "\n") }
+            be.buf_add(out, pad + "if (!" + node.test + ") " + node.text + "\n")
+        } elif kind == "if" {
+            print_if(out, pads, n, node)
+        } elif kind == "block" and node.label == 0 {
+            print_nodes(out, pads, n, node.body, false)
+        } else {
+            alloc label := node.label == 0 ? "" : "L" + node.label + ": "
+            if kind == "block" {
+                be.buf_add(out, pad + label + "{\n")
+                print_nodes(out, pads, n + 1, node.body, false)
+            } elif kind == "loop" {
+                # A test at the start that leaves the loop is its condition.
+                alloc test := "true"
+                alloc body := node.body
+                alloc has_test := length(body) > 0 and body[0].kind == "unless" and body[0].text == "break;"
+                if has_test { test := with_position(body[0]) }
+                be.buf_add(out, pad + label + "while (" + test + ") {\n")
+                print_nodes(out, pads, n + 1, body, has_test)
+            } else {
+                be.buf_add(out, pad + label + "try {\n")
+                print_nodes(out, pads, n + 1, node.body, false)
+                be.buf_add(out, pad + "} catch (_e) {\n")
+                for text in node.caught { be.buf_add(out, pad_of(pads, n + 1) + text + "\n") }
+                if node.other != false { print_nodes(out, pads, n + 1, node.other, false) }
+            }
+            be.buf_add(out, pad + "}\n")
+        }
+    }
+}
+
+# `omg_file = 1, omg_line = 2` as statements.
+proc statements(at) {
+    alloc k := str_find(at, ", ")
+    if k < 0 { return at + ";" }
+    return at[0:k] + "; " + at[k + 2:] + ";"
+}
+
+proc with_position(node) {
+    if node.at == "" { return bare(node.test) }
+    return node.at + ", " + bare(node.test)
+}
+
+# An if with its else parts, which are often an if themselves.
+proc print_if(out, pads, n, node) {
+    alloc pad := pad_of(pads, n)
+    if node.at != "" { be.buf_add(out, pad + statements(node.at) + "\n") }
+    alloc label := node.label == 0 ? "" : "L" + node.label + ": "
+    if length(node.body) == 0 and node.other != false {
+        be.buf_add(out, pad + label + "if (!" + node.test + ") {\n")
+        print_nodes(out, pads, n + 1, node.other, false)
+        node.other := false
+    } else {
+        be.buf_add(out, pad + label + "if (" + bare(node.test) + ") {\n")
+        print_nodes(out, pads, n + 1, node.body, false)
+    }
+    loop node.other != false {
+        alloc other := node.other
+        loop length(other) == 1 and other[0].kind == "block" and other[0].label == 0 { other := other[0].body }
+        if length(other) == 0 { break }
+        if length(other) == 1 and other[0].kind == "if" and other[0].label == 0 {
+            node := other[0]
+            be.buf_add(out, pad + "} else if (" + with_position(node) + ") {\n")
+            print_nodes(out, pads, n + 1, node.body, false)
+        } else {
+            be.buf_add(out, pad + "} else {\n")
+            print_nodes(out, pads, n + 1, other, false)
+            break
+        }
+    }
+    be.buf_add(out, pad + "}\n")
+}
+
+# === Code emission ========================================================
+
+# The body of a proc or of the program itself, code[lo:hi], as a tree with
+# what has to be declared for it.
+proc body_of(lo, hi, ctx, is_set, file) {
+    alloc one_file := true
+    alloc i := lo
+    loop i < hi and i < length(ctx["src_lines"]) {
+        if ctx["src_lines"][i][0] != file {
+            one_file := false
+            break
+        }
         i := i + 1
     }
-    out := out + ") {\n"
-    # `arguments` counts `_captured` too.
-    alloc hidden := be.hidden_params(name)
-    out := out + "    if (arguments.length !== " + (length(params) + 1) + ") omg_arity_error(\"" + js_escape(be.display_name(name)) + "\", " + (length(params) - hidden) + ", arguments.length - " + (1 + hidden) + ");\n"
+    alloc b := {
+        code: ctx["code"], lo: lo, hi: hi, ctx: ctx,
+        flow: flow_of(ctx["code"], lo, hi, ctx["funcs"]),
+        file: file, one_file: one_file,
+        stack: [], nodes: [], scopes: [],
+        is_set: {}, trail: [], unset: {},
+        reached: true, at: 0,
+        slots: 0, labels: 0, again: false, catches: false
+    }
+    for name in is_set { now_set(b, name) }
+    b.tree := write_body(b)
+    return b
+}
 
-    # Box any param that's captured-by-inner. Calling code passes the
-    # raw value; we wrap in a fresh array on entry so subsequent
-    # writes update through the box. Each call therefore gets its own
-    # box — captures of params see *that* call's slot.
-    alloc pi := 0
-    loop pi < length(params) {
-        alloc pn := params[pi]
-        if has_key(boxed_set, pn) {
-            out := out + "    " + js_var(pn) + " = [" + js_var(pn) + "];\n"
+# The lines before the body: its variables.
+proc declare(out, pad, b, locals) {
+    if length(locals) > 0 {
+        be.buf_add(out, pad + "let " + list_join(locals, ", ") + ";\n")
+    }
+    if b.slots > 0 {
+        alloc names := []
+        alloc k := 0
+        loop k < b.slots {
+            append(names, "_" + k)
+            k := k + 1
         }
-        pi := pi + 1
+        be.buf_add(out, pad + "let " + list_join(names, ", ") + ";\n")
     }
+    if b.flow.flagged { be.buf_add(out, pad + "let _level = 0;\n") }
+}
 
-    # Captured names: this frame's variable starts out as the cell the
-    # closure was given. A later `alloc` of the same name rebinds it.
-    alloc ci := 0
-    loop ci < length(cl) {
-        out := out + "    let " + js_var(cl[ci]) + " = _captured.get(\"" + js_escape(cl[ci]) + "\");\n"
-        ci := ci + 1
+proc emit_function(out, name, ctx) {
+    alloc info := ctx["func_info"][name]
+    alloc params := info["params"]
+    alloc file := ctx["funcs"][name][2]
+    ctx["current_func"] := name
+    ctx["current_captured_set"] := info["captured_set"]
+    ctx["current_boxed_set"] := info["boxed_set"]
+
+    # What has a value from the start. The proc's own name does, when it is
+    # used in it: it is the proc that runs.
+    alloc is_set := be.INJECTED_GLOBALS + params
+    alloc self_name := info["self_name"]
+    if self_name != false { append(is_set, self_name) }
+    alloc b := body_of(info["body_start"], info["body_end"], ctx, is_set, file)
+
+    alloc args := []
+    if takes_itself(info) { append(args, "_f") }
+    for p in params { append(args, js_var(p)) }
+    be.buf_add(out, "function " + js_fn_name(ctx["func_index"][name]) + "(" + list_join(args, ", ") + ") {\n")
+    be.buf_add(out, "    omg_enter(\"" + js_escape(be.display_name(name)) + "\", " + file + ");\n")
+    if b.catches { be.buf_add(out, "    const _depth = omg_depth;\n") }
+    alloc pads := [""]
+    alloc n := 1
+    if b.again {
+        be.buf_add(out, "    again: while (true) {\n")
+        n := 2
     }
+    alloc pad := pad_of(pads, n)
 
-    # Locals (the analysis already left out params and captured names)
-    # start out OMG_UNSET. The one exception is the proc's own name,
-    # when its body refers to it: that is bound to the running closure
-    # right here, so a nested proc can call itself.
-    alloc lkeys := dict_keys(info["locals"])
-    alloc lk := 0
-    loop lk < length(lkeys) {
-        alloc ln := lkeys[lk]
-        if ln == info["self_name"] {
-            alloc self_expr := "omg_closure(" + js_fn_name(fidx) + ", _captured, \"" + js_escape(ln) + "\")"
-            if has_key(boxed_set, ln) {
-                self_expr := "[" + self_expr + "]"
-            }
-            out := out + "    let " + js_var(ln) + " = " + self_expr + ";\n"
+    # A parameter that a proc in this one uses moves to a cell.
+    for p in params {
+        if has_key(info["boxed_set"], p) { be.buf_add(out, pad + js_var(p) + " = [" + js_var(p) + "];\n") }
+    }
+    # A captured variable starts as the cell the proc was made with; an
+    # `alloc` of the same name gives it another one.
+    alloc k := 0
+    for c in info["captured_list"] {
+        be.buf_add(out, pad + "let " + js_var(c) + " = _f.cells[" + k + "];\n")
+        k := k + 1
+    }
+    alloc locals := []
+    for l in dict_keys(info["locals"]) {
+        if l == self_name {
+            append(locals, js_var(l) + " = " + (has_key(info["boxed_set"], l) ? "[_f]" : "_f"))
+        } elif has_key(b.unset, l) {
+            append(locals, js_var(l) + " = OMG_UNSET")
         } else {
-            out := out + "    let " + js_var(ln) + " = OMG_UNSET;\n"
+            append(locals, js_var(l))
         }
-        lk := lk + 1
     }
-
-    out := out + "    const _s = [];\n"
-    # Establish the per-function source file at entry. Mid-function we
-    # only update omg_current_line (per emit_body).
-    out := out + "    omg_current_file_idx = " + fn_file_idx + ";\n"
-    alloc ctx := {
-        funcs: funcs,
-        func_index: func_index,
-        func_info: func_info,
-        globals: globals,
-        current_func: name,
-        current_captured_set: captured_set,
-        current_boxed_set: boxed_set,
-        src_lines: src_lines
-    }
-    out := out + emit_body(code, body_start, body_end, ctx)
-    out := out + "}\n\n"
-    return out
+    declare(out, pad, b, locals)
+    print_nodes(out, pads, n, b.tree, false)
+    if b.again { be.buf_add(out, "    }\n") }
+    be.buf_add(out, "}\n\n")
 }
 
 proc generate(code, funcs, src_files, src_lines, runtime_js, source_path) {
@@ -783,91 +1443,63 @@ proc generate(code, funcs, src_files, src_lines, runtime_js, source_path) {
     be.buf_add(out, runtime_js)
     be.buf_add(out, "\n// === Program ==============================================================\n\n")
 
-    # Install the source-file table so omg_format_traceback resolves
-    # file indices to paths. Mirrors the omg_program_src_files wiring
-    # in native-c.omg.
+    # The names of the files, for tracebacks.
     be.buf_add(out, "omg_src_files = [\n")
-    alloc sfi := 0
-    alloc sfn := length(src_files)
-    loop sfi < sfn {
-        be.buf_add(out, "    \"" + js_escape(src_files[sfi]) + "\",\n")
-        sfi := sfi + 1
+    for name in src_files {
+        be.buf_add(out, "    \"" + js_escape(name) + "\",\n")
     }
-    be.buf_add(out, "];\n")
-    be.buf_add(out, "omg_current_file_idx = 0;\n\n")
+    be.buf_add(out, "];\n\n")
 
     # Top-level globals. The analysis may have promoted additional
     # names to globals while bucketing each function's references, so
-    # re-read after analyze_all_functions.
-    alloc gkeys := dict_keys(globals)
-    alloc gk := 0
-    loop gk < length(gkeys) {
-        alloc nm := gkeys[gk]
-        if nm != "args" and nm != "module_file" and nm != "current_dir" {
-            be.buf_add(out, "let " + js_var(nm) + " = OMG_UNSET;\n")
+    # this comes after analyze_all_functions.
+    alloc some := false
+    for name in dict_keys(globals) {
+        if name != "args" and name != "module_file" and name != "current_dir" {
+            be.buf_add(out, "let " + js_var(name) + " = OMG_UNSET;\n")
+            some := true
         }
-        gk := gk + 1
     }
-    if gk > 0 { be.buf_add(out, "\n") }
+    if some { be.buf_add(out, "\n") }
 
-    # Function definitions.
-    alloc all_func_names := dict_keys(funcs)
-    alloc fi := 0
-    loop fi < length(all_func_names) {
-        alloc fname := all_func_names[fi]
-        alloc fn_file_idx := funcs[fname][2]
-        be.buf_add(out, emit_function(fname, code, funcs, func_index, func_info, globals, src_lines, fn_file_idx))
-        fi := fi + 1
-    }
-
-    # Register every function in omg_func_table so CALL_VALUE on a
-    # string-typed callee (the way imported-module dicts dispatch)
-    # can resolve it. Mirror of the omg_func_table in native-c.omg.
-    fi := 0
-    loop fi < length(all_func_names) {
-        alloc fn := all_func_names[fi]
-        be.buf_add(out, "omg_func_table.set(\"" + js_escape(fn) + "\", " + js_fn_name(func_index[fn]) + ");\n")
-        fi := fi + 1
-    }
-    if length(all_func_names) > 0 { be.buf_add(out, "\n") }
-
-    # Top-level: emit_body wrapped in an IIFE. The top level has no
-    # enclosing scope, so its captured_set is empty.
-    alloc top_end := length(code)
-    alloc i := 0
-    loop i < length(code) {
-        if code[i][0] == "HALT" {
-            top_end := i + 1
-            break
-        }
-        i := i + 1
-    }
-    alloc top_ctx := {
+    alloc ctx := {
+        code: code,
         funcs: funcs,
         func_index: func_index,
         func_info: func_info,
-        globals: globals,
+        src_lines: src_lines,
         current_func: "",
         current_captured_set: {},
-        current_boxed_set: {},
-        src_lines: src_lines
+        current_boxed_set: {}
     }
-    # The IIFE is wrapped in a try/catch so an uncaught OmgError
-    # surfaces like the Rust runtime: a Python-style traceback followed
-    # by the "Kind: message" line, then exit 1 (not a JS stack trace).
-    be.buf_add(out, "try {\n")
-    be.buf_add(out, "(function _omg_main() {\n")
-    be.buf_add(out, "    const _s = [];\n")
-    be.buf_add(out, emit_body(code, 0, top_end, top_ctx))
-    be.buf_add(out, "})();\n")
-    be.buf_add(out, "} catch (_e) {\n")
-    be.buf_add(out, "    if (_e instanceof OmgError) {\n")
-    be.buf_add(out, "        const _full = _e.kind + ': ' + _e.omgMessage;\n")
-    be.buf_add(out, "        const _trace = omg_format_traceback(_full);\n")
-    be.buf_add(out, "        if (typeof process !== 'undefined') { process.stderr.write(_trace + '\\n'); process.exit(1); }\n")
-    be.buf_add(out, "        else { _e.message = _trace; throw _e; }\n")
-    be.buf_add(out, "    } else { throw _e; }\n")
-    be.buf_add(out, "}\n")
+    alloc names := dict_keys(funcs)
+    for name in names { emit_function(out, name, ctx) }
+
+    # A call through a name that is a text: this is how the procs of an
+    # imported module are called through the module.
+    for name in names {
+        if takes_itself(func_info[name]) == false {
+            be.buf_add(out, "omg_func_table.set(\"" + js_escape(name) + "\", new OmgProc(" + js_fn_name(func_index[name]) + ", null, \"" + js_escape(be.display_name(name)) + "\", " + length(funcs[name][0]) + ", " + be.hidden_params(name) + "));\n")
+        }
+    }
+    if length(names) > 0 { be.buf_add(out, "\n") }
+
+    # The program itself, up to HALT.
+    alloc top_end := 0
+    loop top_end < length(code) and code[top_end][0] != "HALT" { top_end := top_end + 1 }
+    if top_end < length(code) { top_end := top_end + 1 }
+    ctx["current_func"] := ""
+    ctx["current_captured_set"] := {}
+    ctx["current_boxed_set"] := {}
+    alloc b := body_of(0, top_end, ctx, be.INJECTED_GLOBALS, 0)
+    be.buf_add(out, "function omg_main() {\n")
+    if b.catches { be.buf_add(out, "    const _depth = omg_depth;\n") }
+    declare(out, "    ", b, [])
+    print_nodes(out, [""], 1, b.tree, false)
+    be.buf_add(out, "}\n\n")
+    # An error that nothing catches ends the program with a traceback and
+    # the line `Kind: message`, and not with a stack trace of JavaScript.
+    be.buf_add(out, "try {\n    omg_main();\n} catch (_e) {\n    omg_uncaught(_e);\n}\n")
 
     return be.buf_join(out)
 }

@@ -18,9 +18,9 @@ a missed one fails the tests.
 | ------------------------ | ------------------ |
 | Syntax (lexer, parser, code generation) | `compiler.omg` only |
 | Opcode numbers, format version | the tables in `compiler.omg`, `vm.omg` and `bytecode.omg` |
-| What an opcode does      | `vm.omg` (`step_inner`), `native-x64.omg` (`mg_body`, and `pp_depths` for its effect on the stack), `native-c.omg` (`emit_c_for_instr`), `native-js.omg` (`emit_js_for_instr`) |
+| What an opcode does      | `vm.omg` (`step_inner`), `native-x64.omg` (`mg_body`, and `pp_depths` for its effect on the stack), `native-c.omg` (`emit_c_for_instr`), `native-js.omg` (`push_value` or `write_instruction`, and `STACK_EFFECTS` in `backend.omg`) |
 | A builtin's name         | the `cc_builtins` list in `compiler.omg` |
-| A builtin's behaviour    | `runtime/x64/builtins.omg` (a `bi_` proc and a line in `rt_bi_init`); `omg_rt.h` (the function, `omg_call_builtin`) with `emit_builtin` in `native-c.omg`; `omg_rt.js` with `emit_builtin` in `native-js.omg` |
+| A builtin's behaviour    | `runtime/x64/builtins.omg` (a `bi_` proc and a line in `rt_bi_init`); `omg_rt.h` (the function, `omg_call_builtin`) with `emit_builtin` in `native-c.omg`; `omg_rt.js` with `JS_BUILTINS` in `native-js.omg` |
 | What the editor says about a builtin | `vscode/server/src/builtins.ts` (its hover text and argument counts) and the builtin name list in `vscode/syntaxes/omg.tmLanguage.json`; `npm test` in `vscode/` fails until both match `cc_builtins` |
 
 Two things are *not* duplicated and need changing in one place only:
@@ -159,8 +159,10 @@ if name == "square" and argc == 1 { return emit_builtin1("omg_builtin_square") }
 
 The same two things, or the builtin will be missing in the playground
 and from `omg --emit-js`: a function in
-[src/runtime/omg_rt.js](../src/runtime/omg_rt.js) and a case in
-`emit_builtin` in [src/backends/native-js.omg](../src/backends/native-js.omg).
+[src/runtime/omg_rt.js](../src/runtime/omg_rt.js), named `omg_` and the name
+of the builtin, and a line in the table `JS_BUILTINS` in
+[src/backends/native-js.omg](../src/backends/native-js.omg) that says how
+many arguments it takes.
 
 ### Step E — Rebuild and verify
 
@@ -301,8 +303,24 @@ dict written out with 300 entries has 600 values there at once). An
 opcode it does not know counts as "takes two, leaves one", so give
 `DUP` its own line there too.
 
-And the same opcode in [native-js.omg](../src/backends/native-js.omg)'s
-`emit_js_for_instr`, where there is no reference counting to do.
+The JS back end has its stack effects in a table, `STACK_EFFECTS` in
+[backend.omg](../src/backends/backend.omg): `DUP: [1, 2, true]`, for how
+many it takes, how many it leaves and whether control goes on. In
+[native-js.omg](../src/backends/native-js.omg) the stack holds expressions
+that have not been written yet, so what an opcode does is said in terms of
+those. `DUP` uses a value twice and has to have it in a variable first; it
+goes into `write_instruction`:
+
+```omg
+if op == "DUP" {
+    spill(b, true)
+    append(b.stack, b.stack[length(b.stack) - 1])
+    return i + 1
+}
+```
+
+An opcode that takes values and leaves one belongs into `push_value`, which
+can put it into the middle of an expression.
 
 ### Step G — Rebuild and verify
 

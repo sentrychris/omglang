@@ -266,8 +266,9 @@ Three cases are ordinary calls instead, and do use a stack frame each:
   `except` written around it.
 - A call through a value: a nested proc (including one calling itself), a
   parameter, or anything held in a variable.
-- Any tail call in a program transpiled to JavaScript, which has no
-  tail-call elimination.
+- A tail call to another proc in a program transpiled to JavaScript, which
+  has no tail-call elimination. A proc that calls itself becomes a loop
+  there, as deep as you like.
 
 How deep ordinary recursion can go depends on how the program is run.
 The interpreter (`omg --vm foo.omg`) keeps its call stack on the heap
