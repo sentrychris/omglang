@@ -741,39 +741,83 @@ static inline int omg_truthy(Value v) {
     return 0;
 }
 
-/* Format a double the OMG VM way: shortest round-trippable
- * representation, with a guaranteed `.0` suffix for whole-valued
- * floats so they don't visually collapse into ints, and lowercase
- * `nan`/`inf`/`-inf` for special cases.
- *
- * C's printf doesn't ship a shortest-round-trip primitive, so we
- * walk precision from 1 to 17 digits, preferring a decimal form. If
- * `%.<p>g` produces scientific notation (which it does for round
- * numbers like 1000 at low precisions, exponent ≥ p), we skip that
- * precision and try the next; the first decimal form that round-trips
- * wins. If no decimal form ever round-trips (very large or tiny
- * values where decimal would be unwieldy), fall back to `%.17g`'s
- * scientific notation. */
+/* The fewest decimal digits that read back as f (positive and finite),
+ * and of those the nearest to it, as text at `digits`: at most 17.
+ * Returns the power of ten of the first digit. */
+static int omg_float_digits(double f, char *digits) {
+    static const double pow10[] = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    };
+    /* Most numbers that people write have 15 digits or fewer. No two of
+     * those are the same double, so if some w / 10^k with a w of up to 15
+     * digits is this one, w is the answer. */
+    for (int k = 0; k <= 22 && f * pow10[k] < 1e15; k++) {
+        int64_t w = (int64_t)(f * pow10[k] + 0.5);
+        if (w > 0 && (double)w / pow10[k] == f) {
+            while (w % 10 == 0) { w /= 10; k--; }
+            return snprintf(digits, 24, "%lld", (long long)w) - 1 - k;
+        }
+    }
+    /* From 1e-7 to 1e15 that has tried everything up to 15 digits. */
+    int p = (f >= 1e-7 && f < 1e15) ? 16 : 1;
+    char text[40];
+    for (;; p++) {
+        snprintf(text, sizeof(text), "%.*e", p - 1, f);
+        if (p >= 17) break;
+        double back = strtod(text, NULL);
+        if (back == f) break;
+        if (back < f) {
+            /* Below a power of two the doubles are twice as close as above
+             * it. There the nearest p digits can be too far down when the
+             * next ones up are near enough. */
+            int i = p == 1 ? 0 : p;
+            while (i >= 0 && (text[i] == '9' || text[i] == '.')) i--;
+            if (i < 0) continue;
+            char up[40];
+            memcpy(up, text, sizeof(up));
+            up[i]++;
+            for (int j = i + 1; j <= p && j != 1 && p > 1; j++) up[j] = '0';
+            if (strtod(up, NULL) == f) {
+                memcpy(text, up, sizeof(text));
+                break;
+            }
+        }
+    }
+    int n = 0;
+    const char *t = text;
+    for (; *t != 'e'; t++) {
+        if (*t >= '0' && *t <= '9') digits[n++] = *t;
+    }
+    while (n > 1 && digits[n - 1] == '0') n--;
+    digits[n] = '\0';
+    return atoi(t + 1);
+}
+
+/* The text of a Float: the fewest digits that read back as the same
+ * number, in plain decimal from 0.0001 up to (not including) 10^17, and
+ * outside of that with an exponent. A whole number ends in ".0", to keep
+ * it apart from an Int. */
 static const char *omg_float_format(double f, char *buf, size_t bufsize) {
     if (isnan(f)) { snprintf(buf, bufsize, "nan"); return buf; }
-    if (isinf(f)) { snprintf(buf, bufsize, "%s", f > 0 ? "inf" : "-inf"); return buf; }
-    int settled = 0;
-    for (int p = 1; p <= 17; p++) {
-        snprintf(buf, bufsize, "%.*g", p, f);
-        if (strchr(buf, 'e') || strchr(buf, 'E')) continue;  /* prefer decimal */
-        double r;
-        if (sscanf(buf, "%lf", &r) == 1 && r == f) { settled = 1; break; }
+    const char *sign = signbit(f) ? "-" : "";
+    f = fabs(f);
+    if (isinf(f)) { snprintf(buf, bufsize, "%sinf", sign); return buf; }
+    if (f < 1e15 && f == (double)(int64_t)f) {
+        snprintf(buf, bufsize, "%s%lld.0", sign, (long long)f);
+        return buf;
     }
-    if (!settled) {
-        snprintf(buf, bufsize, "%.17g", f);
-    }
-    if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
-        size_t len = strlen(buf);
-        if (len + 2 < bufsize) {
-            buf[len] = '.';
-            buf[len + 1] = '0';
-            buf[len + 2] = '\0';
-        }
+    char d[24];
+    int x = omg_float_digits(f, d);
+    int n = (int)strlen(d);
+    if (x < -4 || x >= 17) {
+        snprintf(buf, bufsize, "%s%c%s%se%c%02d", sign, d[0], n > 1 ? "." : "", d + 1, x < 0 ? '-' : '+', abs(x));
+    } else if (x < 0) {
+        snprintf(buf, bufsize, "%s0.%.*s%s", sign, -x - 1, "000", d);
+    } else if (n <= x + 1) {
+        snprintf(buf, bufsize, "%s%s%.*s.0", sign, d, x + 1 - n, "0000000000000000");
+    } else {
+        snprintf(buf, bufsize, "%s%.*s.%s", sign, x + 1, d, d + x + 1);
     }
     return buf;
 }
