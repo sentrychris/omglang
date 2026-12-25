@@ -55,7 +55,6 @@ alloc AES256_CCM := 3
 alloc AES256_GCM := 4
 alloc HMAC := 0
 alloc CMAC := 1
-alloc GMAC := 2
 
 class Link {
     proc init(h, where, on) {
@@ -118,7 +117,7 @@ class Link {
             if length(self.parts[0]) < 4 { self.parts := [wire.joined(self.parts)] }
             alloc p := self.parts[0]
             alloc n := p[1] << 16 | p[2] << 8 | p[3]
-            if p[0] != 0 or n > LARGEST { raise("this is no SMB") }
+            if p[0] != 0 or n > LARGEST { raise("there is a server, but not one with shared folders (SMB)") }
             if self.have < 4 + n { return none }
             alloc all := wire.joined(self.parts)
             self.parts := [all[4 + n:]]
@@ -158,7 +157,7 @@ class Link {
         if length(m) < 64 { raise("a message is shorter than it says") }
         alloc hidden := m[0] == 0xFD
         if hidden { m := self._shown(m) }
-        if length(m) < 64 or m[0] != 0xFE or m[1] != 83 or m[2] != 77 or m[3] != 66 { raise(m[0] == 0xFF ? "the server only knows the old SMB 1, which is not safe" : "this is no SMB") }
+        if length(m) < 64 or m[0] != 0xFE or m[1] != 83 or m[2] != 77 or m[3] != 66 { raise(m[0] == 0xFF ? "the server only knows the old SMB 1, which is not safe" : "there is a server, but not one with shared folders (SMB)") }
         # Several may come together. Each has its own answer to give, and it may end all this.
         alloc from := 0
         loop not self.over {
@@ -184,7 +183,7 @@ class Link {
         alloc then := self.waits[id]
         if self.sign_key != none and not hidden and not then[1] {
             if self.hides { raise("an answer came that others could read") }
-            self._check(m, flags, id)
+            self._check(m, flags)
         }
         dict_delete(self.waits, f"{id}")
         self.count -= 1
@@ -236,7 +235,7 @@ class Link {
             o.u32(related ? 0xFFFFFFFF : q[0] == TREE ? 0 : self.tree)
             if related { o.u32(0xFFFFFFFF).u32(0xFFFFFFFF) } else { o.u64(self.session) }
             alloc m := o.zeros(16).plain(body).zeros(filled - size).bytes()
-            if self.sign_key != none and not self.hides and not plain { self._sign(m, id) }
+            if self.sign_key != none and not self.hides and not plain { self._sign(m) }
             append(parts, m)
             self.waits[id] := [proc(status, answer) {
                 answers[i] := [status, answer]
@@ -256,19 +255,18 @@ class Link {
 
     # --- signing and hiding ---
 
-    proc _sum(m, id, server) {
-        if self.signs == GMAC { return aead.seal(self.sign_key, wire.Out().u64(id).u32(server ? 1 : 0).bytes(), m, to_bytes([])) }
+    proc _sum(m) {
         return self.signs == CMAC ? self.sign_key.sum(m) : sha.hmac("sha256", self.sign_key, m)[:16]
     }
-    proc _sign(m, id) {
+    proc _sign(m) {
         m[16] := m[16] | SIGNED
-        bytes_copy(self._sum(m, id, false), 0, m, 48, 16)
+        bytes_copy(self._sum(m), 0, m, 48, 16)
         return none
     }
-    proc _check(m, flags, id) {
+    proc _check(m, flags) {
         alloc said := m[48:64]
         bytes_copy(bytes_repeat(0, 16), 0, m, 48, 16)
-        if flags & SIGNED == 0 or not sums.same(self._sum(m, id, true), said) { raise("an answer was changed on its way") }
+        if flags & SIGNED == 0 or not sums.same(self._sum(m), said) { raise("an answer was changed on its way") }
         return none
     }
 
@@ -308,7 +306,7 @@ class Link {
             o.zeros(from - 64 - 36 - 2 * length(versions))
             alloc name := wire.utf16(self.where.host)
             alloc ciphers := self.where.ciphers ?? [AES128_GCM, AES256_GCM, AES128_CCM, AES256_CCM]
-            alloc signs := self.where.signs ?? [GMAC, CMAC, HMAC]
+            alloc signs := self.where.signs ?? [CMAC, HMAC]
             proc list(n) {
                 alloc l := wire.Out().u16(length(n))
                 for x in n { l.u16(x) }
@@ -359,7 +357,7 @@ class Link {
             if kind == 8 and n >= 4 { self.signs := wire.u16(b, 2) }
             at := (at + 8 + n + 7) & ~7
         }
-        if not sum or self.cipher > AES256_GCM or self.signs > GMAC { raise("the server has chosen something that nobody offered") }
+        if not sum or self.cipher > AES256_GCM or self.signs > CMAC { raise("the server has chosen something that nobody offered") }
         return none
     }
 
@@ -405,10 +403,10 @@ class Link {
         proc made(label, old, context, size) { return sums.derive(key, to_bytes((newest ? label : old) + "\0"), newest ? self.before : to_bytes(context + "\0"), size) }
         if self.version >= 0x300 {
             alloc k := made("SMBSigningKey", "SMB2AESCMAC", "SmbSign", 16)
-            self.sign_key := self.signs == GMAC ? aead.new("aes", k) : self.signs == CMAC ? sums.Cmac(k) : k
+            self.sign_key := self.signs == CMAC ? sums.Cmac(k) : k
         } else { self.sign_key := key }
         # This one is always signed, and it is the server's proof that it knows the password.
-        self._check(m, wire.u32(m, 16), wire.u64(m, 24))
+        self._check(m, wire.u32(m, 16))
         if self.cipher != 0 {
             alloc [c2s, s2c] := [made("SMBC2SCipherKey", "SMB2AESCCM", "ServerIn ", size), made("SMBS2CCipherKey", "SMB2AESCCM", "ServerOut", size)]
             alloc ccm := self.cipher == AES128_CCM or self.cipher == AES256_CCM
