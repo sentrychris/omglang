@@ -1446,16 +1446,18 @@ proc rt_exit(code) {
 
 alloc rt_try_base := 0         # stack of (handler address, rsp, rbp)
 alloc rt_try_top := 0
-alloc TRY_MAX := 256
+alloc rt_try_max := 0
 
 proc rt_try_push(handler, sp, bp) {
-    if rt_try_base == 0 {
-        rt_try_base := rt_alloc(TRY_MAX * 24)
-    }
-    if rt_try_top >= TRY_MAX {
-        rt_out_flush()
-        rt_err_text("VmInvariant: try-block stack overflow\n")
-        os_exit(1)
+    if rt_try_top == rt_try_max {
+        alloc more := rt_try_max * 2 + 32
+        alloc base := rt_alloc(more * 24)
+        if rt_try_max > 0 {
+            __memcpy(base, rt_try_base, rt_try_max * 24)
+            rt_free(rt_try_base, rt_try_max * 24)
+        }
+        rt_try_base := base
+        rt_try_max := more
     }
     alloc e := rt_try_base + rt_try_top * 24
     __poke64(e, handler)
@@ -1487,7 +1489,7 @@ proc rt_throw(kind, msg) {
         alloc sp := __peek64(e + 8)
         alloc target_bp := __peek64(e + 16)
         alloc handler := __peek64(e)
-        rt_unwind_frames(__rbp(), target_bp)
+        rt_unwind_frames(__rbp(), target_bp, sp)
         __unwind(sp, target_bp, handler, T_STR, full)
     }
     rt_out_flush()
@@ -1701,56 +1703,130 @@ proc rt_traceback(bp) {
     return 0
 }
 
-# Drop the owned parameter and local slots of every managed frame between
-# `bp` and `target_bp` (stopping before `target_bp`, whose locals remain
-# live in its `except` block).
-proc rt_unwind_frames(bp, target_bp) {
-    alloc code_base := rt_code_at
+# Give back what the machine stack holds between `bp` and the `try` that
+# takes the error: the parameters and variables of the procs that end now
+# (the frame at `target_bp` stays, with its own), and what expressions were
+# working with, which in the last frame is what lies under `sp`.
+proc rt_unwind_frames(bp, target_bp, sp) {
     alloc code_end := __peek32(rt_prog_at + 96)
-    alloc fntab := rt_prog_table(7)
-    alloc fncount := rt_prog(6)
     alloc cur_bp := bp
-    alloc slot := 0
-    alloc tag := 0
     loop cur_bp != 0 {
         alloc caller_bp := __peek64(cur_bp)
-        if caller_bp == 0 or caller_bp == target_bp or __ult(cur_bp, caller_bp) == 0 {
+        if caller_bp == 0 or __ult(cur_bp, caller_bp) == 0 {
             break
         }
         if target_bp != 0 and __ult(target_bp, caller_bp) {
             break
         }
-        alloc off := (__peek64(cur_bp + 8) - 1) - code_base
-        if __ult(off, code_end) {
-            alloc fi := rt_table_find(fntab, fncount, 20, off)
-            if fi >= 0 {
-                alloc row := fntab + fi * 20
-                alloc np := __peek32(row + 8)
-                alloc nslots := __peek32(row + 12)
-                alloc lbase := __peek32(row + 16)
-                alloc k := 0
-                loop k < np {
-                    slot := caller_bp + 16 + k * 16
-                    tag := __peek64(slot + 8)
-                    if tag >= T_STR {
-                        rt_drop(tag, __peek64(slot))
-                    }
-                    k := k + 1
-                }
-                k := 0
-                loop k < nslots {
-                    slot := caller_bp - lbase - (k + 1) * 16
-                    tag := __peek64(slot + 8)
-                    if tag >= T_STR {
-                        rt_drop(tag, __peek64(slot))
-                    }
-                    k := k + 1
-                }
+        alloc ret := __peek64(cur_bp + 8) - rt_code_at
+        alloc place := __ult(ret - 1, code_end) ? rt_unwind_place(ret) : 0
+        alloc row := place == 0 ? 0 : __peek64(place + 8)
+        if row != 0 {
+            alloc nslots := __peek32(row + 12)
+            alloc slots := caller_bp - __peek32(row + 16) - nslots * 16
+            if __peek64(place + 16) != 0 {
+                rt_unwind_held(__peek64(place + 16), slots, sp)
             }
+            if caller_bp != target_bp {
+                rt_unwind_slots(caller_bp + 16, __peek32(row + 8))
+                rt_unwind_slots(slots, nslots)
+            }
+        }
+        if caller_bp == target_bp {
+            break
         }
         cur_bp := caller_bp
     }
     return 0
+}
+
+# What there is to know about the call that comes back to the code offset
+# `ret`: [0] that, [8] the row of its proc in the table of procs, or 0, [16] the
+# bits that say which entries of the stack hold a count, or 0. Errors come
+# from the same few places again and again, so what was found last stays,
+# in one of 64 entries by the offset.
+alloc rt_calls := 0
+
+proc rt_unwind_place(ret) {
+    if rt_calls == 0 {
+        rt_calls := rt_alloc(64 * 24)
+        __memset(rt_calls, 0, 64 * 24)
+    }
+    alloc place := rt_calls + ((ret ^ (ret >> 6)) & 63) * 24
+    if __peek64(place) != ret {
+        __poke64(place, ret)
+        alloc fi := rt_table_find(rt_prog_table(7), rt_prog(6), 20, ret - 1)
+        __poke64(place + 8, fi < 0 ? 0 : rt_prog_table(7) + fi * 20)
+        __poke64(place + 16, rt_held_find(ret))
+    }
+    return place
+}
+
+proc rt_unwind_slots(slot, n) {
+    loop n > 0 {
+        if __peek64(slot + 8) >= T_STR {
+            rt_drop(__peek64(slot + 8), __peek64(slot))
+        }
+        slot := slot + 16
+        n := n - 1
+    }
+    return 0
+}
+
+# Where the bits for the call that comes back to `ret` are, or 0 when it
+# holds nothing. How the table is made: mg_note_held in native-x64.omg.
+proc rt_held_find(ret) {
+    alloc rows := rt_prog_table(14)
+    alloc at := rt_table_find(rows, rt_prog(13), 8, ret)
+    if at < 0 {
+        return 0
+    }
+    alloc here := __peek32(rows + at * 8)
+    alloc p := rt_prog_table(15) + __peek32(rows + at * 8 + 4) + 1
+    loop here < ret {
+        # on over the bits of this one
+        loop __peek8(p) >= 128 {
+            p := p + 1
+        }
+        p := p + 1
+        alloc far := 0
+        alloc shift := 0
+        loop __peek8(p) >= 128 {
+            far := far | ((__peek8(p) & 127) << shift)
+            shift := shift + 7
+            p := p + 1
+        }
+        far := far | (__peek8(p) << shift)
+        p := p + 1
+        if far == 0 {
+            # the first of the next row
+            return 0
+        }
+        here := here + far
+    }
+    return here == ret ? p : 0
+}
+
+# Drop the entries of the machine stack that the bits at `p` name. They
+# start under `top`, and those from `sp` on stay.
+proc rt_unwind_held(p, top, sp) {
+    loop 1 {
+        alloc b := __peek8(p)
+        alloc slot := top - 16
+        alloc bits := b & 127
+        loop bits != 0 {
+            if bits & 1 != 0 and __ult(slot, sp) {
+                rt_unwind_slots(slot, 1)
+            }
+            bits := bits >> 1
+            slot := slot - 16
+        }
+        if b < 128 {
+            return 0
+        }
+        top := top - 7 * 16
+        p := p + 1
+    }
 }
 
 # === Cells and closures ===============================================================
@@ -2625,11 +2701,15 @@ proc rt_dict_store(d, ktag, k, tag, v) {
 }
 
 proc rt_key_error(key) {
+    return rt_throw("KeyError", rt_key_missing(key))
+}
+
+proc rt_key_missing(key) {
     alloc b := rt_buf_new()
     rt_buf_str(b, "\"Key '")
     rt_buf_str(b, key)
     rt_buf_str(b, "' not found\"")
-    return rt_throw("KeyError", rt_buf_finish(b))
+    return rt_buf_finish(b)
 }
 
 # d[key] for a string key: an owned value, tag in rt_tag.
@@ -3272,8 +3352,21 @@ proc rt_index(bt, base, it, idx) {
             return rt_dict_get(base, idx)
         }
         alloc key := rt_key_text(it, idx)
-        alloc v := rt_dict_get(base, key)
+        alloc h := rt_str_hash(key)
+        alloc e := rt_dict_find(base, key, h)
+        if e == 0 {
+            alloc m := rt_method_of(base, key, h)
+            alloc text := m == 0 ? rt_key_missing(key) : 0
+            rt_key_done(key)
+            return m == 0 ? rt_throw("KeyError", text) : rt_bind(base, m)
+        }
         rt_key_done(key)
+        alloc t := __peek64(e + 24)
+        alloc v := __peek64(e + 16)
+        if t >= T_STR {
+            __poke64(v, __peek64(v) + 1)
+        }
+        rt_tag := t
         return v
     }
     if bt == T_STR and it == T_INT {
@@ -3548,7 +3641,7 @@ proc rt_start() {
     }
     # args, module_file and current_dir. A program that `omg` runs finds
     # its arguments among its constants, any other asks the system.
-    alloc own := rt_prog_more(13)
+    alloc own := rt_prog_more(16)
     alloc argc := own
     if own == 0 {
         argc := os_argc()
@@ -3559,7 +3652,7 @@ proc rt_start() {
     loop i < argc {
         alloc arg := 0
         if own {
-            arg := rt_data_at + __peek32(rt_prog_table(14) + i * 4)
+            arg := rt_data_at + __peek32(rt_prog_table(17) + i * 4)
         } else {
             arg := os_arg(i)
         }

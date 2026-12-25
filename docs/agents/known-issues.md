@@ -88,9 +88,11 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 ## Memory
 
-- In C builds a caught error leaves more behind than in x86-64 builds:
-  also the parameters and variables of the procs between the `raise` and
-  the `except`. A server that catches an error for every request grows.
+- In C builds a caught error leaves memory behind: what the failing
+  expression was working with, and the parameters and variables of the procs
+  between the `raise` and the `except`, 60 to 500 bytes in the usual case. A
+  server that catches an error for every request grows. x86-64 builds and
+  the VM in them leave nothing.
 
 ## Not implemented
 

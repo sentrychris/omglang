@@ -168,13 +168,16 @@ what it costs. The C runtime does the same in `omg_collect`.
 An error is a string, `"Kind: message"`. `try` pushes a handler
 (address, stack pointer, frame pointer) onto a small stack. Before
 jumping to the handler, `rt_throw` calls `rt_unwind_frames(__rbp(),
-target_bp)`, which walks the chain of saved frame pointers up to the
-catching frame, looks up each unwound managed frame's parameter and
-local slot layout (`np`, `nslots`, `locals_base`) in the executable's
-function table, and calls `rt_drop` on every owned parameter and local
-slot. Only transient operand-stack values and raw-runtime intermediates
-may still leak on an unwind. Raising then resets the stack and frame
-pointers and jumps to the handler; with no handler left, the runtime
+target_bp, sp)`, which walks the chain of saved frame pointers up to the
+catching frame. For each managed frame it looks up the layout of the
+parameters and local slots (`np`, `nslots`, `locals_base`) in the
+executable's function table and calls `rt_drop` on every one that is
+owned. A second table says what the frame's expression was working with:
+for every call that can raise, by its return address, which entries of the
+machine stack hold a count (`mg_note_held` in the back end,
+`rt_unwind_held` in the runtime). It is read only when an error is caught
+and costs about 1% of the size of a program. Raising then resets the stack
+and frame pointers and jumps to the handler; with no handler left, the runtime
 prints a traceback and exits with 1.
 
 Nothing is recorded while the program runs to make tracebacks
@@ -645,12 +648,13 @@ C and JavaScript output always agree on what a name refers to.
 
 ### Caveats
 
-- **C stack frames leak through longjmp.** Unlike the x86-64 runtime
-  (which walks unwound managed frames in `rt_unwind_frames`), if a panic
-  happens deep inside several C function calls, the locals in those
-  unwound C frames don't get `omg_dec`'d. In practice this is rare (most
-  `try`/`except` is shallow) and the leak is proportional to the panic
-  frequency, not program duration.
+- **C stack frames leak through longjmp.** The x86-64 runtime walks the
+  unwound managed frames (`rt_unwind_frames`) and gives back all they
+  hold. Here the variables of a proc and what its expression is working
+  with are the C compiler's, in registers as often as not, and when a
+  panic passes through they do not get `omg_dec`'d. That is some 60 to 500
+  bytes for each error that is caught, more when there are many procs in
+  between.
 - **Operand stack is restored** to `saved_sp`. Anything on top is discarded
   without dec — it leaks. Same trade-off.
 

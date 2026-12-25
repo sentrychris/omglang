@@ -406,9 +406,15 @@ One self-contained module. Entry point
 - Tracebacks and unwinding: nothing is recorded at run time; the
   frame-pointer chain is walked and return addresses looked up in
   tables in the image. `mg_fntab` also records each managed frame's
-  parameter and local slot layout (`np`, `nslots`, `locals_base`) so
-  `rt_unwind_frames` in `core.omg` drops owned parameters and locals
-  of unwound managed frames on `try`/`except`.
+  parameter and local slot layout (`np`, `nslots`, `locals_base`), and
+  `mg_held` for each call that can raise which entries of the machine
+  stack hold a count, so that `rt_unwind_frames` in `core.omg` drops all
+  that the unwound managed frames hold. New code in `mg_*` that calls a
+  runtime proc which can raise says so with `mg_note_held` (`mg_helper`
+  does it). A runtime proc borrows its arguments: when it raises they
+  still belong to the caller, and what it made itself it has to drop first
+  (`rt_path_error` for a path). `tests/regression/error_memory.omg` notices
+  both mistakes.
 
 ### The x64 runtime: `src/runtime/x64/`
 

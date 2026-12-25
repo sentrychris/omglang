@@ -406,6 +406,28 @@ if [ -n "$(omg_c_compiler)" ]; then
     strings_freed "strings are freed in C builds" "runtime error" "$TMPDIR_TEST/string_memory_c"
 fi
 
+# === Memory of what an error interrupts ===================================
+# The values that an expression was working with, in every proc between the
+# error and the `try`. Nobody else's may go with them, so the ways without
+# the figures run on every back end; through C these values still stay.
+section "Regression: what an error interrupts is freed"
+ERR="$REPO_ROOT/tests/regression/error_memory.omg"
+err_ways="text index list dict argument twelve overflow unknown type no_proc no_method method"
+err_ways+=" constructor key deep again file rename loop_"
+err_end="the others are as they were"
+if [ "$(omg_default_target)" != c ]; then
+    "$OMG_NATIVE" --build "$ERR" "$TMPDIR_TEST/error_memory" >/dev/null 2>&1
+    assert_eq "an error leaves nothing in x86-64 builds" \
+        "$(printf '%s: freed\n' $err_ways)"$'\n'"$err_end" "$("$TMPDIR_TEST/error_memory" 2>&1)"
+fi
+assert_eq "nor takes what others hold, on the VM" \
+    "$(printf '%s\n' $err_ways)"$'\n'"$err_end" "$("$OMG_NATIVE" --vm "$ERR" 2000 2>&1)"
+if [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build "$ERR" "$TMPDIR_TEST/error_memory_c" --target c >/dev/null 2>&1
+    assert_eq "nor in C builds" \
+        "$(printf '%s\n' $err_ways)"$'\n'"$err_end" "$("$TMPDIR_TEST/error_memory_c" 2000 2>&1)"
+fi
+
 # === Every operator with every kind of value ==============================
 # About 50,000 lines. Nothing says what they should be, only that each way
 # of running the program prints the same ones.

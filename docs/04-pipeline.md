@@ -211,9 +211,9 @@ Anything bigger (string concatenation, dictionaries, builtins such as
 always a call into the runtime. Checked 64-bit integer overflow (`jo slow`),
 NUL-safe UTF-8 strings, and full Unicode `chr`/`ascii` are enforced
 consistently across all four execution paths. On `try`/`except`,
-`rt_unwind_frames` walks the frame-pointer chain and releases owned
-parameter and local slots of unwound managed frames before transferring
-control to the handler ([06-runtime.md](06-runtime.md#errors-and-tracebacks)).
+`rt_unwind_frames` walks the frame-pointer chain and releases what the
+unwound managed frames hold, variables and half-done expressions, before
+it transfers control to the handler ([06-runtime.md](06-runtime.md#errors-and-tracebacks)).
 
 **Each proc is compiled twice.** Those checks cost more than the work
 they guard: `acc := acc + xs[i]` in a loop asks, every time round,
