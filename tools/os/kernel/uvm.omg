@@ -43,7 +43,8 @@ alloc AS_USERS         := 80                      # programs that run in it: two
 alloc AS_ENV_LEN       := 88                      # the environment, right behind the arguments
 alloc AS_USER          := 96                      # the user it was started as
 alloc AS_OOM           := 104                     # 1: as_page found no memory left
-alloc AS_SIZE          := 112
+alloc AS_SECRET        := 112                     # as_secret
+alloc AS_SIZE          := 120
 
 alloc AREA_START       := 0
 alloc AREA_END         := 8
@@ -112,17 +113,37 @@ proc as_hold(space) {
     return space
 }
 
+# This program has to do with keys or whole disks: what was in its memory is not left
+# there when it gives it back.
+proc as_secret(space) {
+    __poke64(space + AS_SECRET, 1)
+    return 0
+}
+
+# The only place where a page of a program is given back. One that others have too, since
+# a fork or because it is the kernel's, stays as it is.
+proc as_drop(space, page) {
+    if __peek64(space + AS_SECRET) == 0 {
+        return pmm_free_page(page)
+    }
+    alloc flags := hal_irq_save()
+    if pmm_is_shared(page) == 0 { __memset(page, 0, PAGE_SIZE) }
+    pmm_free_page(page)
+    hal_irq_restore(flags)
+    return 0
+}
+
 # Free a table and everything below it. Level 0 entries are pages.
-proc as_free_table(table, level, first) {
+proc as_free_table(space, table, level, first) {
     alloc i := first
     loop i < 512 {
         alloc e := __peek64(table + i * 8)
         if (e & PTE_P) != 0 {
             alloc below := phys_to_virt(e & PTE_ADDR_MASK)
             if level > 0 {
-                as_free_table(below, level - 1, 0)
+                as_free_table(space, below, level - 1, 0)
             } else {
-                pmm_free_page(below)
+                as_drop(space, below)
             }
         }
         i += 1
@@ -147,14 +168,14 @@ proc as_free(space) {
     alloc pml4 := __peek64(space + AS_PML4)
     alloc pdpt := phys_to_virt(__peek64(pml4) & PTE_ADDR_MASK)
     # Entries 0 and 1 of the first directory are the kernel's.
-    as_free_table(phys_to_virt(__peek64(pdpt) & PTE_ADDR_MASK), 1, 2)
+    as_free_table(space, phys_to_virt(__peek64(pdpt) & PTE_ADDR_MASK), 1, 2)
     __poke64(pdpt, 0)
-    as_free_table(pdpt, 2, 0)
+    as_free_table(space, pdpt, 2, 0)
     alloc i := 1
     loop i < PML4_DIRECT {
         alloc e := __peek64(pml4 + i * 8)
         if (e & PTE_P) != 0 {
-            as_free_table(phys_to_virt(e & PTE_ADDR_MASK), 2, 0)
+            as_free_table(space, phys_to_virt(e & PTE_ADDR_MASK), 2, 0)
         }
         i += 1
     }
@@ -406,7 +427,7 @@ proc as_own_page(space, page, pte, e) {
         }
         __memcpy(copy, mem, PAGE_SIZE)
         e := (e & (-1 ^ PTE_ADDR_MASK)) | virt_to_phys(copy)
-        pmm_free_page(mem)
+        as_drop(space, mem)                 # the others may have ended by now
         mem := copy
     }
     __poke64(pte, e | PTE_W)
@@ -439,6 +460,7 @@ proc as_fork(space) {
     __poke64(made + AS_USER, __peek64(space + AS_USER))
     __poke64(made + AS_BRK_START, __peek64(space + AS_BRK_START))
     __poke64(made + AS_BRK, __peek64(space + AS_BRK))
+    __poke64(made + AS_SECRET, __peek64(space + AS_SECRET))
     alloc ok := 1
     alloc i := 0
     loop i < n and ok != 0 {
@@ -639,7 +661,7 @@ proc as_unmap(space, start, end) {
             if (old & PTE_P) != 0 {
                 __poke64(pte, 0)
                 __invlpg(va)
-                pmm_free_page(phys_to_virt(old & PTE_ADDR_MASK))
+                as_drop(space, phys_to_virt(old & PTE_ADDR_MASK))
                 __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) - 1)
             }
             va += PAGE_SIZE

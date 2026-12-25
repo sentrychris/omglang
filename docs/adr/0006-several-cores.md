@@ -32,9 +32,11 @@ The kernel's own work is short, except for moving data.
    core that runs the program. So no core can hold an outdated translation,
    and cores never wait for each other to forget one. This ends when programs
    get threads.
-6. **Three places have interrupts off and not the lock**, and say so: the way
-   into and out of a system call, a core that starts, and the interrupts that
-   nothing can hold back (NMI, double fault, machine check).
+6. **Four places have interrupts off and not the lock**, and say so: the way
+   into and out of a system call, a core that starts, the interrupts that
+   nothing can hold back (NMI, double fault, machine check), and short work
+   with registers that no other task may touch in between (`hal_stay`: 2 KiB
+   at a time for an encrypted disk).
    The way out needs no lock because whoever sends a signal to a program that
    runs also interrupts its core.
 

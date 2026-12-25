@@ -1,0 +1,482 @@
+# tools/os/kernel/crypt.omg
+#
+# Encrypted partitions (raw-mode x86-64). Each one that is open is a disk of its own,
+# /dev/crypt0 and so on, which encrypts what is written to it and decrypts what is
+# read, and has its sectors on another disk. Everything else about disks works with
+# it as with any other: a filesystem can be mounted from it, programs can read it.
+#
+# The kernel only knows keys. Where they come from, which is a password and what is
+# written in front of the files (LUKS2), is the business of a program: it reads that
+# from the partition and tells the kernel the key through /dev/crypt, which only root
+# can open. Each write to that is one of these lines:
+#
+#   open sda3 32768 0 KEY    what is in sda3 from sector 32768 on, 0 sectors long: all of
+#                            it. KEY has 128 hexadecimal digits, for AES-256-XTS
+#   root crypt0              the files of the system are on that disk
+#   close crypt0             forget the key
+#
+# and /proc/crypt says which are open, and what the system waits for.
+#
+# When the system itself is on an encrypted partition, the kernel finds no files. Then it
+# takes those of a small filesystem that the boot loader's partition has beside the kernel,
+# into memory. Its /bin/init asks for the password (../unlock), says "root" and ends, and
+# after that the real /bin/init is started.
+
+alloc CR_DISK          := 0
+alloc CR_BORN          := 8               # DK_BORN of that disk
+alloc CR_LBA           := 16
+alloc CR_KEY           := 24              # XTS_KEY_SIZE bytes, 0 when it is closed
+alloc CR_ROOM          := 32              # what is written is encrypted in here
+alloc CR_ROW           := 40              # its row in the table of disks
+alloc CR_USERS         := 48              # how many tasks are reading or writing
+alloc CR_NEXT          := 56
+alloc CR_SIZE          := 64
+alloc CRYPT_CHUNK      := 128             # sectors in that room
+
+alloc CRYPT_LINE       := 256             # the longest line that is understood
+alloc CRYPT_KEY_BYTES  := 64
+
+# The filesystem that asks: in the slot of the running system (../update/slots.omg).
+alloc SLOT_SECTORS     := 16384
+alloc SLOT_ASKS        := 8192            # its second half
+alloc ASKS_BLOCKS      := 1024            # at most, 4 MiB
+
+alloc crypt_all        := 0               # a list of them
+alloc crypt_wanted     := 0               # the disk with the encrypted files of this system
+alloc crypt_rooted     := 0               # the files have changed since the first program began
+
+# === Reading and Writing ====================================================
+
+# The disk that this one is on, or 0 when that has been pulled out.
+proc crypt_under(d) {
+    alloc flags := hal_irq_save()
+    alloc under := 0
+    alloc c := __peek64(d + DK_UNIT)
+    if c != 0 and __peek64(d + DK_KIND) == DISK_CRYPT {
+        under := __peek64(c + CR_DISK)
+        if disk_present(under) == 0 or __peek64(under + DK_BORN) != __peek64(c + CR_BORN) { under := 0 }
+    }
+    hal_irq_restore(flags)
+    return under
+}
+
+# The same for somebody who is going to use it: until crypt_give nobody takes the key away.
+proc crypt_take(d) {
+    alloc flags := hal_irq_save()
+    alloc under := crypt_under(d)
+    if under != 0 { __xadd(__peek64(d + DK_UNIT) + CR_USERS, 1) }
+    hal_irq_restore(flags)
+    return under
+}
+
+proc crypt_give(d, c) {
+    __xadd(c + CR_USERS, -1)
+    if disk_present(d) == 0 { crypt_sweep() }
+    return 0
+}
+
+proc crypt_rw(d, writing, lba, count, buf) {
+    alloc under := crypt_take(d)
+    if under == 0 {
+        return 0
+    }
+    alloc c := __peek64(d + DK_UNIT)
+    alloc at := __peek64(c + CR_LBA) + lba
+    alloc ok := 1
+    if writing == 0 {
+        ok := disk_io(under, 0, at, count, buf)
+        if ok != 0 { ok := xts_run(__peek64(c + CR_KEY), buf, buf, count, lba, 1) }
+        crypt_give(d, c)
+        return ok
+    }
+    # What is written stays as it is where it came from. The lock keeps the room for one.
+    fs_enter()
+    loop count > 0 and ok != 0 {
+        alloc n := min2(count, CRYPT_CHUNK)
+        ok := xts_run(__peek64(c + CR_KEY), buf, __peek64(c + CR_ROOM), n, lba, 0)
+        if ok != 0 { ok := disk_io(under, 1, at, n, __peek64(c + CR_ROOM)) }
+        buf += n * 512
+        lba += n
+        at += n
+        count -= n
+    }
+    fs_leave()
+    crypt_give(d, c)
+    return ok
+}
+
+# Where on that disk its sectors begin, or -1.
+proc crypt_first(d) {
+    alloc flags := hal_irq_save()
+    alloc lba := -1
+    if crypt_under(d) != 0 { lba := __peek64(__peek64(d + DK_UNIT) + CR_LBA) }
+    hal_irq_restore(flags)
+    return lba
+}
+
+# Whether one of these sectors belongs to an open one.
+proc crypt_overlaps(d, lba, sectors) {
+    alloc i := 0
+    loop i < disk_count {
+        alloc other := disk_ptr(i)
+        if crypt_under(other) == d {
+            alloc first := crypt_first(other)
+            if first >= 0 and lba < first + __peek64(other + DK_SECTORS) and first < lba + sectors { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# === Opening and Closing ====================================================
+
+proc crypt_free(c) {
+    __memset(__peek64(c + CR_KEY), 0, XTS_KEY_SIZE)
+    kfree(__peek64(c + CR_KEY))
+    pmm_free_range(__peek64(c + CR_ROOM), CRYPT_CHUNK >> 3)
+    return kfree(c)
+}
+
+# The one that is open on this disk, or was until it was pulled out, or 0. With `there`
+# only when nobody has closed it and it still has its row.
+proc crypt_on(under, there) {
+    alloc flags := hal_irq_save()
+    alloc c := crypt_all
+    loop c != 0 {
+        if __peek64(c + CR_DISK) == under and (there == 0 or disk_present(__peek64(c + CR_ROW)) != 0) { break }
+        c := __peek64(c + CR_NEXT)
+    }
+    hal_irq_restore(flags)
+    return c
+}
+
+# Forget the keys of those that are closed or gone, as soon as nobody is in the middle
+# of something, and all about them once no volume knows them any more.
+proc crypt_sweep() {
+    loop 1 {
+        alloc done := 0
+        alloc flags := hal_irq_save()
+        alloc link := __addr(crypt_all)
+        loop __peek64(link) != 0 and done == 0 {
+            alloc c := __peek64(link)
+            alloc d := __peek64(c + CR_ROW)
+            if disk_present(d) == 0 and __peek64(c + CR_USERS) == 0 {
+                __memset(__peek64(c + CR_KEY), 0, XTS_KEY_SIZE)
+                if mount_uses(d) == 0 and d != disk_fs { done := c }
+            }
+            if done != 0 {
+                __poke64(link, __peek64(c + CR_NEXT))
+                __poke64(d + DK_UNIT, 0)
+            }
+            link := c + CR_NEXT
+        }
+        hal_irq_restore(flags)
+        if done == 0 {
+            return 0
+        }
+        crypt_free(done)
+    }
+    return 0
+}
+
+# The disk `under` is gone, and with it what is on it.
+proc crypt_lost(under) {
+    alloc c := crypt_on(under, 1)
+    loop c != 0 {
+        disk_remove(__peek64(c + CR_ROW))
+        c := crypt_on(under, 1)
+    }
+    return crypt_sweep()
+}
+
+# Just before the machine stops, when all other cores stand still: the memory may keep
+# its contents for a while.
+proc crypt_wipe() {
+    alloc c := crypt_all
+    loop c != 0 {
+        __memset(__peek64(c + CR_KEY), 0, XTS_KEY_SIZE)
+        c := __peek64(c + CR_NEXT)
+    }
+    return 0
+}
+
+# Returns the new disk, or an error.
+proc crypt_open(name, first, sectors, key) {
+    alloc r := kcalloc(PA_SIZE)
+    alloc c := kcalloc(CR_SIZE)
+    alloc k := kcalloc(XTS_KEY_SIZE)
+    alloc room := pmm_alloc_pages(CRYPT_CHUNK >> 3)
+    alloc err := 0 - ENOENT
+    if r == 0 or c == 0 or k == 0 or room == 0 {
+        err := 0 - ENOMEM
+    } elif part_find(name, r) != 0 {
+        alloc under := __peek64(r + PA_DISK)
+        alloc most := __peek64(r + PA_SECTORS) - first
+        if sectors == 0 { sectors := most }
+        if first < 0 or sectors <= 0 or sectors > most {
+            err := 0 - EINVAL
+        } elif __peek64(under + DK_KIND) == DISK_CRYPT {
+            err := 0 - EINVAL
+        } elif mount_overlaps(under, __peek64(r + PA_LBA) + first, sectors) != 0 or crypt_overlaps(under, __peek64(r + PA_LBA) + first, sectors) != 0 {
+            err := 0 - EBUSY
+        } elif xts_key(k, key) == 0 {
+            err := 0 - ENOMEM
+        } else {
+            __poke64(c + CR_DISK, under)
+            __poke64(c + CR_BORN, __peek64(under + DK_BORN))
+            __poke64(c + CR_LBA, __peek64(r + PA_LBA) + first)
+            __poke64(c + CR_KEY, k)
+            __poke64(c + CR_ROOM, room)
+            alloc number := 0
+            alloc other := crypt_all
+            loop other != 0 {
+                if __peek64(__peek64(other + CR_ROW) + DK_PORT) == number {
+                    number += 1
+                    other := crypt_all
+                } else {
+                    other := __peek64(other + CR_NEXT)
+                }
+            }
+            err := disk_add(DISK_CRYPT, c, number, sectors, omg_cstr("encrypted"))
+            if err != 0 {
+                __poke64(err + DK_NEW, 0)
+                __poke64(err + DK_LOOK, 0)
+                __poke64(c + CR_ROW, err)
+                alloc flags := hal_irq_save()
+                __poke64(c + CR_NEXT, crypt_all)
+                crypt_all := c
+                hal_irq_restore(flags)
+            } else {
+                err := 0 - ENOMEM
+            }
+        }
+    }
+    kfree(r)
+    if err < 0 {
+        if k != 0 { __memset(k, 0, XTS_KEY_SIZE) }
+        kfree(c)
+        kfree(k)
+        if room != 0 { pmm_free_range(room, CRYPT_CHUNK >> 3) }
+    }
+    return err
+}
+
+proc crypt_close(name) {
+    alloc d := block_disk(name, 0)
+    if d == 0 {
+        return 0 - ENOENT
+    }
+    if __peek64(d + DK_KIND) != DISK_CRYPT {
+        return 0 - EINVAL
+    }
+    if mount_overlaps(d, 0, disk_room(d)) != 0 or d == disk_fs or __peek64(__peek64(d + DK_UNIT) + CR_USERS) != 0 {
+        return 0 - EBUSY
+    }
+    return disk_remove(d)
+}
+
+# Go on with the files that are on this disk.
+proc crypt_root(name) {
+    alloc d := block_disk(name, 0)
+    if d == 0 {
+        return 0 - ENOENT
+    }
+    if fs_on_disk != 0 {
+        return 0 - EBUSY
+    }
+    # First see whether there are any, because after that there is no way back.
+    alloc v := fs_mount_disk(d, 0, disk_room(d))
+    if v == 0 {
+        return 0 - EINVAL
+    }
+    fs_close_volume(v)
+    __poke64(d + DK_FILES, 0)
+    __poke64(d + DK_FILES_LEN, disk_room(d))
+    disk_fs := d
+    crypt_wanted := 0
+    crypt_rooted := 1
+    fs_remount()
+    ser_puts("[OMG-OS] The files are on an encrypted disk (")
+    ser_dec(fs_count(ENT_FILE))
+    ser_puts(" files)\n")
+    return 0
+}
+
+# === /dev/crypt =============================================================
+
+# The next word of a line: where it begins. It ends with a NUL after this, and
+# crypt_rest is what comes behind it.
+alloc crypt_rest       := 0
+
+proc crypt_word(at) {
+    loop __peek8(at) == 32 { at += 1 }
+    alloc end := at
+    loop __peek8(end) != 32 and __peek8(end) != 0 { end += 1 }
+    crypt_rest := end
+    if __peek8(end) != 0 {
+        __poke8(end, 0)
+        crypt_rest := end + 1
+    }
+    return at
+}
+
+# A number, or -1.
+proc crypt_number(at) {
+    alloc n := 0
+    if __peek8(at) == 0 {
+        return -1
+    }
+    loop __peek8(at) != 0 {
+        alloc c := __peek8(at) - 48
+        if c < 0 or c > 9 or n > (1 << 50) { return -1 }
+        n := n * 10 + c
+        at += 1
+    }
+    return n
+}
+
+# The bytes that hexadecimal digits spell, exactly n of them.
+proc crypt_hex(at, out, n) {
+    loop n > 0 {
+        alloc hi := cpu_hex_digit(__peek8(at))
+        if hi < 0 { return 0 }
+        alloc lo := cpu_hex_digit(__peek8(at + 1))
+        if lo < 0 { return 0 }
+        __poke8(out, hi * 16 + lo)
+        out += 1
+        at += 2
+        n -= 1
+    }
+    return __peek8(at) == 0
+}
+
+proc crypt_write(p, ubuf, n) {
+    if n > CRYPT_LINE {
+        return 0 - EINVAL
+    }
+    as_secret(__peek64(p + P_AS))
+    alloc line := kcalloc(CRYPT_LINE + CRYPT_KEY_BYTES + 8)
+    if line == 0 {
+        return 0 - ENOMEM
+    }
+    alloc key := line + CRYPT_LINE + 8
+    alloc err := 0 - EINVAL
+    if copy_from_user(__peek64(p + P_AS), line, ubuf, n) == 0 {
+        err := 0 - EFAULT
+    } else {
+        if n > 0 and __peek8(line + n - 1) == 10 { __poke8(line + n - 1, 0) }
+        fs_enter()
+        alloc what := crypt_word(line)
+        alloc name := crypt_word(crypt_rest)
+        if cstr_eq_omg(what, "open") != 0 {
+            alloc first := crypt_number(crypt_word(crypt_rest))
+            alloc sectors := crypt_number(crypt_word(crypt_rest))
+            if first >= 0 and sectors >= 0 and crypt_hex(crypt_word(crypt_rest), key, CRYPT_KEY_BYTES) != 0 {
+                err := crypt_open(name, first, sectors, key)
+            }
+        } elif cstr_eq_omg(what, "root") != 0 {
+            err := crypt_root(name)
+        } elif cstr_eq_omg(what, "close") != 0 {
+            err := crypt_close(name)
+        }
+        fs_leave()
+    }
+    __memset(line, 0, CRYPT_LINE + CRYPT_KEY_BYTES + 8)
+    kfree(line)
+    if err < 0 { return err }
+    return n
+}
+
+# /proc/crypt: "crypt0 sda3 32768 1048576", the name of the disk, what it is on, from
+# which sector there, and how many. While the files of the system wait for their key,
+# "wanted sda3 0 1081344" says where they are.
+proc crypt_text(t) {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc name := kcalloc(40)
+    if rows == 0 or name == 0 {
+        kfree(rows)
+        kfree(name)
+        return 0 - ENOMEM
+    }
+    alloc locked := 0
+    if crypt_wanted != 0 { locked := part_scan(crypt_wanted, rows) }
+    loop locked > 0 {
+        locked -= 1
+        alloc w := rows + locked * PA_SIZE
+        if __peek64(w + PA_ROLE) == ROLE_OMGOS and __peek64(w + PA_HAS) == PART_LUKS {
+            text_say(t, "wanted ")
+            part_name(w, name)
+            text_cstr(t, name)
+            text_say(t, " 0 ")
+            text_dec(t, __peek64(w + PA_SECTORS))
+            text_char(t, 10)
+            break
+        }
+    }
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        alloc under := crypt_under(d)
+        alloc lba := crypt_first(d)
+        i += 1
+        if under == 0 or lba < 0 {
+            continue
+        }
+        disk_name(d, name)
+        text_cstr(t, name)
+        text_char(t, 32)
+        alloc from := 0
+        disk_name(under, name)
+        alloc n := part_scan(under, rows)
+        loop n > 0 {
+            n -= 1
+            alloc r := rows + n * PA_SIZE
+            if lba >= __peek64(r + PA_LBA) and lba < __peek64(r + PA_LBA) + __peek64(r + PA_SECTORS) {
+                part_name(r, name)
+                from := __peek64(r + PA_LBA)
+            }
+        }
+        text_cstr(t, name)
+        text_char(t, 32)
+        text_dec(t, lba - from)
+        text_char(t, 32)
+        text_dec(t, __peek64(d + DK_SECTORS))
+        text_char(t, 10)
+    }
+    kfree(rows)
+    kfree(name)
+    return 0
+}
+
+# === The Files That Ask =====================================================
+
+# The volume with the program that asks for the password, in memory, or 0.
+proc crypt_asks() {
+    alloc rows := kcalloc(PART_MAX * PA_SIZE)
+    alloc sb := pmm_alloc_page()
+    alloc v := 0
+    if crypt_wanted != 0 and bi_slot != 0 and rows != 0 and sb != 0 {
+        alloc at := 0
+        alloc n := part_scan(crypt_wanted, rows)
+        loop n > 0 {
+            n -= 1
+            if __peek64(rows + n * PA_SIZE + PA_ROLE) == ROLE_BIOS { at := __peek64(rows + n * PA_SIZE + PA_LBA) }
+        }
+        at += bi_slot * SLOT_SECTORS + SLOT_ASKS
+        alloc blocks := 0
+        if disk_io(crypt_wanted, 0, at, FS_BLOCK_SECTORS, sb) != 0 {
+            if __peek64(sb + SB_MAGIC) == FS_SB_MAGIC { blocks := __peek32(sb + SB_BLOCKS) }
+        }
+        if blocks > 0 and blocks <= ASKS_BLOCKS {
+            alloc ram := pmm_alloc_pages(blocks)
+            if ram != 0 {
+                if disk_io(crypt_wanted, 0, at, blocks * FS_BLOCK_SECTORS, ram) != 0 { v := fs_mount(ram, blocks) }
+                if v == 0 { pmm_free_range(ram, blocks) }
+            }
+        }
+    }
+    kfree(rows)
+    if sb != 0 { pmm_free_page(sb) }
+    if v == 0 { ser_puts("[OMG-OS] The files are encrypted, and there is no program that asks for the password\n") }
+    return v
+}

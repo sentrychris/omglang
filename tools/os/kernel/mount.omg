@@ -28,6 +28,7 @@ alloc PART_MAX         := 64              # of one disk
 alloc PART_OTHER       := 0
 alloc PART_OMGFS       := 1
 alloc PART_FAT         := 2
+alloc PART_LUKS        := 3               # encrypted: crypt.omg
 
 alloc ROLE_EFI         := 1               # what UEFI starts from
 alloc ROLE_BIOS        := 2               # and a BIOS: stage 2 and the kernel
@@ -41,6 +42,9 @@ alloc GPT_BIOS_HI      := 0x4946456465654E74
 alloc GPT_OMGOS_LO     := 0x4D17C765EDA1483A             # eda1483a-c765-4d17-a9d8-7f614e070f28
 alloc GPT_OMGOS_HI     := 0x280F074E617FD8A9
 alloc GPT_ARRAY_MAX    := 128             # sectors
+alloc LUKS_MAGIC       := 0x0200BEBA534B554C             # "LUKS", 0xBA, 0xBE, version 2
+alloc LUKS_MAGIC_2     := 0x0200BEBA4C554B53             # "SKUL" in the second copy
+alloc LUKS_COPY        := 32                             # the sector where our installer puts that
 
 # Fill `rows` with the partitions of disk d, in the order of its table. Returns
 # how many there are, or -1 when the disk cannot be read.
@@ -55,8 +59,8 @@ proc part_scan(d, rows) {
         return -1
     }
     alloc gpt := 0
-    if fat_probe(b, disk_room(d)) != 0 and part_has_table(b) == 0 {
-        # No table at all: sticks can be like that.
+    if (fat_probe(b, disk_room(d)) != 0 and part_has_table(b) == 0) or __peek64(b + SB_MAGIC) == FS_SB_MAGIC or __peek64(b) == LUKS_MAGIC {
+        # No table at all: sticks can be like that, and what is in encrypted partitions is.
         n := part_add(rows, n, d, 0, 0, disk_room(d), 0)
     } elif __peek16(b + 510) == 0xAA55 {
         alloc i := 0
@@ -248,13 +252,21 @@ proc part_look(r, b) {
         }
     } elif __peek64(b + SB_MAGIC) == FS_SB_MAGIC {
         __poke64(r + PA_HAS, PART_OMGFS)
+    } elif __peek64(b) == LUKS_MAGIC {
+        __poke64(r + PA_HAS, PART_LUKS)
+    } elif __peek64(r + PA_ROLE) == ROLE_OMGOS and __peek64(r + PA_SECTORS) > LUKS_COPY {
+        # The first copy of that is damaged, and there is a second one.
+        if disk_io(__peek64(r + PA_DISK), 0, __peek64(r + PA_LBA) + LUKS_COPY, 1, b) != 0 {
+            if __peek64(b) == LUKS_MAGIC_2 { __poke64(r + PA_HAS, PART_LUKS) }
+        }
     }
     return 0
 }
 
 # === Names of Disks =========================================================
 
-# Like on Linux: sda, sdb and so on, nvme0n1 for NVMe, and vda, vdb for virtio.
+# Like on Linux: sda, sdb and so on, nvme0n1 for NVMe, and vda, vdb for virtio. Open
+# encrypted partitions have names of our own, crypt0 and so on.
 proc disk_name(d, buf) {
     if __peek64(d + DK_KIND) == DISK_NVME {
         cstr_copy_omg(buf, "nvme", 32)
@@ -263,15 +275,13 @@ proc disk_name(d, buf) {
         fmt_dec(buf + cstr_len(buf), __peek64(__peek64(d + DK_UNIT) + ND_NSID))
         return 0
     }
-    alloc virtual := __peek64(d + DK_KIND) == DISK_VIRTIO
-    alloc n := 0
-    alloc i := 0
-    loop disk_ptr(i) != d and i < disk_count {
-        alloc kind := __peek64(disk_ptr(i) + DK_KIND)
-        if kind != DISK_NVME and (kind == DISK_VIRTIO) == virtual { n += 1 }
-        i += 1
+    alloc n := __peek64(d + DK_LETTER) - 1
+    if n < 0 {
+        cstr_copy_omg(buf, "crypt", 32)
+        fmt_dec(buf + cstr_len(buf), __peek64(d + DK_PORT))
+        return 0
     }
-    if virtual { cstr_copy_omg(buf, "vd", 32) } else { cstr_copy_omg(buf, "sd", 32) }
+    if __peek64(d + DK_KIND) == DISK_VIRTIO { cstr_copy_omg(buf, "vd", 32) } else { cstr_copy_omg(buf, "sd", 32) }
     if n >= 26 {
         cstr_append_char(buf, 97, 32)
         n -= 26
@@ -338,6 +348,7 @@ proc part_describe(r, buf, max) {
         cstr_cat_omg(buf, " MiB", max)
     }
     if __peek64(r + PA_HAS) == PART_OMGFS { cstr_cat_omg(buf, ", OMGFS", max) }
+    if __peek64(r + PA_HAS) == PART_LUKS { cstr_cat_omg(buf, ", encrypted", max) }
     if __peek64(r + PA_HAS) == PART_FAT {
         cstr_cat_omg(buf, ", FAT", max)
         fmt_dec(buf + cstr_len(buf), __peek64(r + PA_BITS))
@@ -684,12 +695,14 @@ proc mount_new_disks(say) {
             if __peek64(r + PA_HAS) == PART_OTHER or role == ROLE_EFI or role == ROLE_BIOS {
                 continue
             }
-            alloc node := mount_part(r, mount_media(), 0)
+            # Of an encrypted one there is nothing to mount before somebody opens it.
+            alloc node := -1
+            if __peek64(r + PA_HAS) != PART_LUKS { node := mount_part(r, mount_media(), 0) }
             part_describe(r, line, 192)
-            if node < 0 {
+            if __peek64(r + PA_HAS) != PART_LUKS and node < 0 {
                 cstr_cat_omg(line, ": ", 192)
                 cstr_cat_omg(line, fs_error_text(node), 192)
-            } else {
+            } elif node >= 0 {
                 cstr_cat_omg(line, " is at ", 192)
                 fs_path_of(node, line + cstr_len(line), 192 - cstr_len(line))
             }
@@ -736,7 +749,7 @@ proc mount_tidy(say) {
         i += 1
     }
     kfree(line)
-    return 0
+    return crypt_sweep()
 }
 
 # Whether there are changes that are not on the disk.
