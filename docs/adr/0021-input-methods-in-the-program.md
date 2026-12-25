@@ -39,6 +39,11 @@ Japanese. Korean needs none.
 **What a user chooses is remembered in a file of that user**, one for each
 language, which all of their programs share. The settings delete it.
 
+**Emoji and signs are looked for by name with a method too**, on Ctrl+. in
+every field, whatever the keyboard. So they work in the terminal and on web
+pages at once, and need no window of their own. The names are those of
+Unicode's CLDR, 3.9 MB for 122 languages, of which a program unpacks two.
+
 ## Why not something else
 
 - *A server for all programs*: it hears every key, so it has to be trusted

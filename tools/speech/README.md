@@ -3,7 +3,9 @@
 Reads English aloud. It is what the
 [screen reader](../desktop/reader/README.md) speaks with, and a command,
 `omg-say`. It is written in OMG from the text to the sound wave, records
-nothing of anybody, and needs no files beside the program.
+nothing of anybody, and needs no files beside the program, but for the
+names of emoji and rare signs ([`signs.words`](../typing/README.md#how-it-works)):
+without that file it says "picture", or nothing.
 
 ```sh
 bin/omg --build tools/speech/say.omg omg-say

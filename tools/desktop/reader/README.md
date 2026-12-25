@@ -11,7 +11,8 @@ It follows the keyboard: whatever gets it is said with its name, what it
 is, what it is set to and where in a list it stands ("Look, 1 of 8").
 Then it says what changes: letters and words as they are typed, the line
 to which the cursor went, what is selected, a box that opens, what a
-program reports. It never reads out a password.
+program reports. An emoji is said by its name, and an arrow key goes over
+all of it at once. It never reads out a password.
 
 | Keys | |
 | ---- | - |
