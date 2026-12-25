@@ -1,0 +1,290 @@
+;;;omg
+
+# tools/os/foreign/mount.omg
+#
+# omg-mount: the files on a disk of Windows or Linux, for reading. See README.md.
+#
+# Whoever made the disk may mean harm, so what is on it is looked at by a program without any
+# rights: root's part starts this one again as nobody, with only the disk, open for reading,
+# and /dev/fuse. That part says what it has found, and answers the kernel once root has mounted
+# the disk. Without root there are no rights to lose, and it is all one program.
+
+import "std/json" as json
+import "std/str" as str
+import "disk.omg" as disk
+import "ext4.omg" as ext4
+import "ntfs.omg" as ntfs
+import "serve.omg" as serve
+
+alloc USAGE := "Usage: omg-mount DISK DIR          show the files on a disk in a directory
+       omg-mount --look DISK       say what is on it
+       omg-mount --list DISK [DIR]
+       omg-mount --get DISK PATH FILE
+
+For disks of Windows (NTFS) and Linux (ext4, ext3, ext2), which are only read. DISK is
+a partition like /dev/sda3, or a file with one in it. \"umount DIR\" ends it.
+
+  --owner UID:GID  everything belongs to this user, who may read all of it
+  --stay           do not go on in the background"
+
+alloc NOBODY := {uid: 65534, gid: 65534, groups: []}
+
+proc open_disk(d, path) {
+    if ntfs.is_at(d) or ntfs.is_bitlocker(d) { return ntfs.open(d) }
+    if ext4.is_at(d) { return ext4.open(d) }
+    panic(f"on {path} is nothing that omg-mount can read")
+    return none
+}
+
+# The number of what is at a path, without following links.
+proc find(fs, path) {
+    alloc nr := fs.root
+    for part in str.split(path, "/") {
+        if part == "" or part == "." { continue }
+        nr := fs.look(nr, part)
+        if nr == none { panic(f"there is no {path}") }
+    }
+    return nr
+}
+
+# --- looking, without mounting ----------------------------------------------------------
+
+proc about(fs) { return json.stringify({kind: fs.kind, label: fs.label, size: fs.size, free: fs.free, notes: fs.notes}) }
+
+# Names are what somebody else has chosen. A terminal must not obey them, and one name has to
+# stay one line.
+proc shown(name) {
+    alloc out := ""
+    for c in name {
+        alloc b := string_bytes(c)
+        alloc odd := b[0] < 32 or b[0] == 92 or b[0] == 127 or length(b) == 1 and b[0] > 127 or b[0] == 0xC2 and b[1] < 0xA0
+        if not odd {
+            out += c
+            continue
+        }
+        for v in b { out += v == 92 ? "\\\\" : f"\\{v >> 6}{(v >> 3) & 7}{v & 7}" }
+    }
+    return out
+}
+
+proc list(fs, path) {
+    for [name, child, kind] in fs.list(find(fs, path)) {
+        alloc what := shown(name)
+        try {
+            alloc i := fs.info(child)
+            emit f"{str.pad_left(f"{i.size}", 14, " ")}  {what}{i.kind == "dir" ? "/" : ""}{i.kind == "link" ? " -> " + shown(bytes_to_string(fs.target(child))) : ""}"
+        } except e { emit f"             ?  {what}: {disk.reason(e)}" }
+    }
+    return none
+}
+
+# Gives a file to `take`, piece after piece. The first one may be empty, and comes when there
+# was no error.
+proc copy(fs, path, take) {
+    alloc nr := find(fs, path)
+    alloc i := fs.info(nr)
+    if i.kind != "file" { panic(f"{path} is no file") }
+    alloc at := 0
+    loop true {
+        alloc b := fs.read(nr, at, 1_048_576)
+        take(b)
+        at += length(b)
+        if at >= i.size { return none }
+        if length(b) == 0 { disk.damaged("the file ends too early") }
+    }
+}
+
+# Writes into a file. One that is there already stays as it is until there is something to put
+# into it.
+class Writer {
+    proc init(file) {
+        self.file := file
+        self.h := none
+        self.at := 0
+    }
+    proc take(b) {
+        if self.h == none { self.h := file_open(self.file, "wb") }
+        file_write(self.h, b)
+        self.at += length(b)
+        return none
+    }
+    proc failed(why) {
+        if self.h != none { file_close(self.h) }
+        panic(self.at == 0 ? why : f"{why}. {self.file} has only the first {self.at} bytes")
+        return none
+    }
+}
+
+# What the part without rights does, or all of it when there are none.
+proc look(what, fs, rest, take) {
+    if what == "--look" { emit about(fs) } elif what == "--list" { list(fs, length(rest) > 0 ? rest[0] : "/") } else { copy(fs, rest[0], take) }
+    return none
+}
+
+proc look_alone(what, path, rest) {
+    alloc w := what == "--get" ? Writer(rest[1]) : none
+    try {
+        look(what, open_disk(disk.open_file(path), path), rest, proc(b) { return w.take(b) })
+    } except e {
+        if w == none { panic(disk.reason(e)) }
+        w.failed(disk.reason(e))
+    }
+    return w == none or w.h == none ? none : file_close(w.h)
+}
+
+proc look_as_root(what, path, rest) {
+    alloc copies := what == "--get"
+    alloc how := {stdin: "null", stderr: "pipe", dir: "/", user: NOBODY, fds: {"3": file_open(path, "rb")}}
+    if copies { how.stdout := "pipe" }
+    alloc p := process_start([myself(), "--read", path, f"{disk.size_of(path)}", what, *rest], how)
+    alloc w := copies ? Writer(rest[1]) : none
+    if copies {
+        # The first byte says that there is a file, even if it is empty.
+        alloc first := tcp_read(p.stdout, 1)
+        loop length(first) > 0 {
+            alloc b := tcp_read(p.stdout, 65536)
+            if length(b) == 0 {
+                if w.h == none { w.take(b) }
+                break
+            }
+            w.take(b)
+        }
+    }
+    alloc why := _line(p.stderr)
+    if process_wait(p.process, -1) != 0 {
+        if why == "" { why := "the part that reads the disk has ended" }
+        if copies { w.failed(why) }
+        panic(why)
+    }
+    return copies ? file_close(w.h) : none
+}
+
+# --- mounting ---------------------------------------------------------------------------
+
+# This program, also when others may not go where it is.
+proc myself() { return file_exists("/proc/self/exe") ? "/proc/self/exe" : args[0] }
+
+# Root's part. The disk is opened here, but not a byte of it is read.
+proc mount_at(o, path, dir) {
+    if dir[:1] != "/" { panic("the directory needs its whole path, from / on") }
+    if not is_dir(dir) { panic(f"there is no directory {dir}") }
+    alloc size := disk.size_of(path)
+    alloc image := file_open(path, "rb")
+    alloc h := file_open("/dev/fuse", "rb+")
+    alloc uid := o.owner == none ? "" : f"{o.owner[0]}:{o.owner[1]}"
+    alloc how := {stdin: "pipe", stdout: "pipe", stderr: "null", group: true, dir: "/", fds: {"3": image, "4": h}}
+    if user_ids().uid == 0 { how.user := NOBODY }
+    alloc p := process_start([myself(), "--serve", path, f"{size}", dir, uid], how)
+    alloc line := _line(p.stdout)
+    if line == "" { panic("the part that reads the disk has ended") }
+    alloc said := json.parse(line)
+    if "fault" in said { panic(said.fault) }
+    alloc owner := o.owner ?? [0, 0]
+    alloc m := process_start(["/bin/mount", "-i", "-t", "fuse.omg", "-o",
+        f"ro,nosuid,nodev,fd=0,rootmode=40000,user_id={owner[0]},group_id={owner[1]},default_permissions,allow_other", path, dir],
+        {stdin: h, stdout: "null", stderr: "pipe"})
+    alloc why := _line(m.stderr)
+    if process_wait(m.process, -1) != 0 { panic(f"{dir} cannot be used for that: {why}") }
+    tcp_write(p.stdin, "go\n")
+    # Until it has answered the kernel for the first time.
+    if _line(p.stdout) != "ready" {
+        process_wait(process_start(["/bin/umount", "-l", dir], {stderr: "null"}).process, -1)
+        panic("the part that reads the disk has ended")
+    }
+    for n in said.notes { emit n }
+    if o.stay {
+        loop true {
+            alloc line := _line(p.stdout)
+            if line == "" { return none }
+            emit line
+        }
+    }
+    return none
+}
+
+# A line from a pipe, or "" at its end.
+proc _line(pipe) {
+    alloc out := to_bytes([])
+    loop true {
+        alloc b := tcp_read(pipe, 1)
+        if length(b) == 0 or b[0] == 10 { return bytes_to_string(out) }
+        out := out + b
+    }
+}
+
+# --- the part without rights ------------------------------------------------------------
+
+# It has the disk as descriptor 3 and /dev/fuse as 4.
+proc answer_for(path, size, dir, owner) {
+    alloc fs := none
+    try { fs := open_disk(disk.open_handle(file_open("/dev/fd/3", "rb"), size), path) } except e {
+        emit json.stringify({fault: disk.reason(e)})
+        return none
+    }
+    emit about(fs)
+    if stdin_readline() != "go" { return none }
+    # What goes wrong later nobody may be there to hear.
+    alloc say := proc(line) { try { emit line } except e { } }
+    alloc s := serve.Server(fs, {owner: owner, at: dir, say: say})
+    return s.run(file_open("/dev/fd/4", "rb"), file_open("/dev/fd/4", "wb"), proc() { return say("ready") })
+}
+
+proc look_for(path, size, what, rest) {
+    try {
+        alloc fs := open_disk(disk.open_handle(file_open("/dev/fd/3", "rb"), size), path)
+        alloc o := {out: none}
+        look(what, fs, rest, proc(b) {
+            if o.out == none {
+                o.out := file_open("/dev/stdout", "wb")
+                file_write(o.out, string_bytes("+"))
+            }
+            return file_write(o.out, b)
+        })
+    } except e {
+        file_write(file_open("/dev/stderr", "w"), disk.reason(e) + "\n")
+        exit(1)
+    }
+    return none
+}
+
+# --- the command ------------------------------------------------------------------------
+
+proc _owner(text) {
+    alloc parts := str.split(text, ":")
+    try { return [int(parts[0]), int(parts[1])] } except e { panic(f"{text} is no user and group like 1000:1000") }
+}
+
+proc main(words) {
+    if length(words) == 5 and words[0] == "--serve" {
+        return answer_for(words[1], int(words[2]), words[3], words[4] == "" ? none : _owner(words[4]))
+    }
+    if length(words) > 3 and words[0] == "--read" { return look_for(words[1], int(words[2]), words[3], words[4:]) }
+    alloc o := {what: "", rest: [], owner: none, stay: false}
+    alloc i := 0
+    loop i < length(words) {
+        alloc w := words[i]
+        i += 1
+        if w in ["--look", "--list", "--get"] {
+            o.what := w
+        } elif w == "--stay" {
+            o.stay := true
+        } elif w == "--owner" and i < length(words) {
+            o.owner := _owner(words[i])
+            i += 1
+        } elif w[:1] == "-" {
+            panic(w == "--help" or w == "-h" ? USAGE : f"what does {w} mean? See omg-mount --help")
+        } else { append(o.rest, w) }
+    }
+    alloc [n, rest] := [length(o.rest), o.rest]
+    if o.what == "" and n == 2 { return mount_at(o, rest[0], rest[1]) }
+    if not (o.what == "--look" and n == 1 or o.what == "--list" and n in [1, 2] or o.what == "--get" and n == 3) { panic(USAGE) }
+    alloc is_root := false
+    try { is_root := user_ids().uid == 0 } except e { }         # Windows has no numbers for them
+    return is_root ? look_as_root(o.what, rest[0], rest[1:]) : look_alone(o.what, rest[0], rest[1:])
+}
+
+try { main(args[1:]) } except e {
+    alloc why := disk.reason(e)
+    emit why == USAGE ? why : f"omg-mount: {why}"
+    exit(1)
+}

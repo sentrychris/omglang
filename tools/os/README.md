@@ -168,6 +168,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/omgfs.omg`](omgfs.omg) | OMGFS 3 from the outside: makes, reads, changes and checks the filesystem in a disk image |
 | [`tools/os/image.omg`](image.omg) | The command for that: `ls`, `get`, `put`, `rm`, `check`, `mend` and `older` |
 | [`tools/os/firmware/`](firmware/) | `omg-start`: which system the firmware of the computer starts: see its [README](firmware/README.md) |
+| [`tools/os/foreign/`](foreign/) | `omg-mount`, which reads the disks of Windows (NTFS) and Linux (ext4): see its [README](foreign/README.md). It runs on Linux; the kernel of OMG OS cannot use it yet |
 | [`tools/os/install/`](install/) | The installer `omg-install`, for a disk of the computer or an image file: see its [README](install/README.md) |
 | [`tools/os/sticks/`](sticks/) | `omg-sticks`, which opens, ejects and erases USB sticks: see its [README](sticks/README.md) |
 | [`tools/os/update/`](update/) | `omg-update`, update files and the keys that sign them, and the record of which system starts: see its [README](update/README.md) |
