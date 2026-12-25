@@ -2043,6 +2043,7 @@ const _omg_builtins = {
     stdin_set_raw: omg_stdin_set_raw,
     time_ms: omg_time_ms,
     clock_ms: omg_clock_ms,
+    time_set: omg_time_set,
     sleep_ms: omg_sleep_ms,
     pty_spawn: omg_pty_spawn,
     pty_read: omg_pty_read,
@@ -2115,6 +2116,13 @@ const _omg_builtins = {
 
 function omg_time_ms() {
     return BigInt(Date.now());
+}
+
+// time_set(ms): JavaScript has no way to set the clock.
+function omg_time_set(ms) {
+    if (typeof ms !== 'bigint') omg_panic('TypeError', 'time_set() expects milliseconds since 1970');
+    if (ms < 0n || ms > 253402300799999n) omg_panic('ValueError', 'time_set: the time is from 1970 to the end of 9999');
+    omg_panic('RuntimeError', 'time_set is not supported in the JS runtime');
 }
 
 // clock_ms(): milliseconds on a clock that nobody sets, from a moment that

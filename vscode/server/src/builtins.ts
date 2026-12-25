@@ -1081,6 +1081,21 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['clock_ms', 'sleep_ms']
     }),
     b({
+        name: 'time_set',
+        category: 'Time and process',
+        signatures: ['time_set(ms)'],
+        params: [{ name: 'ms', doc: 'The time, in milliseconds since 1970, as `time_ms` gives it: up to the end of the year 9999.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'Sets the clock of the machine.',
+        details: 'Every program sees the new time. The system lets only an administrator do that. `clock_ms` goes on as if nothing had happened.',
+        returns: 'Nothing.',
+        returnType: 'none',
+        raises: ['ValueError: the time is out of range, or this user may not set the clock.'],
+        example: '# five minutes on\ntry {\n    time_set(time_ms() + 5 * 60 * 1000)\n} except err {\n    emit err\n}',
+        runnable: false,
+        see: ['time_ms', 'clock_ms']
+    }),
+    b({
         name: 'clock_ms',
         category: 'Time and process',
         signatures: ['clock_ms()'],

@@ -1062,7 +1062,9 @@ Always available, no import needed.
 | `stdin_read()`                 | slurp all of stdin to EOF as a string (empty on no input) |
 | `stdin_read_bytes()`           | slurp all of stdin to EOF as a byte list              |
 | **Real-time terminal I/O**     |                                                       |
-| `time_ms()`                    | current time in ms (epoch-based; suitable for elapsed-time) |
+| `time_ms()`                    | the time of day, in ms since 1970                     |
+| `time_set(ms)`                 | sets the clock of the machine; only its administrator may |
+| `clock_ms()`                   | ms on a clock that nobody sets, for how long something takes |
 | `sleep_ms(n)`                  | pause the process for `n` milliseconds                |
 | `stdin_set_raw(on)`            | toggle cbreak / no-echo mode (Unix terminals and the Windows console) |
 | `stdin_read_key()`             | non-blocking one-byte read; returns char or `false`   |
