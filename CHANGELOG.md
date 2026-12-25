@@ -34,7 +34,8 @@ requests have the rest.
   launcher that finds installed programs, a background, messages from
   programs, a light and a dark theme, settings in one file.
 - [A window for the settings](tools/apps/settings/README.md) of the
-  desktop, and window frames that follow theme and scale.
+  desktop and of OMG OS's network, and window frames that follow theme
+  and scale.
 - `tools/lib/clock.omg`: the date and the time where the user is, with
   the time zones of the world built in.
 - [`tools/ui/`](tools/ui/README.md): a toolkit for programs with a
