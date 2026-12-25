@@ -1339,17 +1339,20 @@ osb_stop
 assert_eq "no command failed but the one of disk-restart, in each boot" "2 0" \
     "$(grep -c 'WARN: NVMe 0: command 0x2 at sector 0 was not answered' "$OSB_LOG") $(grep 'WARN: NVMe' "$OSB_LOG" | grep -vc 'at sector 0 was not answered')"
 
-# Three controllers: an empty disk, ours on one that takes 8 KiB at a time, and
-# one with a disk of 4096-byte sectors, which we cannot use, and an empty one.
+# Three controllers: an empty disk, ours on one that takes 8 KiB at a time, and one with
+# an empty disk of 4096-byte sectors, one with bytes for checksums, which we cannot use,
+# and another empty one.
 cp "$OSB_W/zero.img" "$OSB_W/empty3.img"
 cp "$OSB_W/zero.img" "$OSB_W/empty4.img"
 cp "$OSB_W/zero.img" "$OSB_W/empty5.img"
+cp "$OSB_W/zero.img" "$OSB_W/empty9.img"
 (osb_try nvme-many "ours on the second of three controllers" - "${osb_full[@]}" \
     -drive "if=none,id=e3,format=raw,snapshot=off,file=$OSB_W/empty3.img" -device nvme,serial=1,drive=e3 \
     -drive "if=none,id=os,format=raw,file=$osb_img" -device nvme,serial=2,drive=os,mdts=1,bootindex=0 \
     -device nvme,serial=3,id=third \
     -drive "if=none,id=e4,format=raw,snapshot=off,file=$OSB_W/empty4.img" \
     -device nvme-ns,bus=third,nsid=3,drive=e4,logical_block_size=4096,physical_block_size=4096 \
+    -drive "if=none,id=e6,format=raw,snapshot=off,file=$OSB_W/empty9.img" -device nvme-ns,bus=third,nsid=5,drive=e6,ms=8 \
     -drive "if=none,id=e5,format=raw,snapshot=off,file=$OSB_W/empty5.img" -device nvme-ns,bus=third,nsid=7,drive=e5) &
 # With this much memory the BIOS puts the registers of an NVMe controller above
 # 4 GiB, and cannot start from it itself. So start from a SATA disk, one without
@@ -1367,9 +1370,10 @@ osb_check nvme-many
 osb_seen="$(grep '\] Disk [0-9]\|WARN: NVMe' "$OSB_W/nvme-many.log" | tr -d '\r')"
 assert_contains "and it is the one that is used" "NVMe 1, QEMU NVMe Ctrl, 20 MiB, has the files" "$osb_seen"
 assert_contains "every disk of a controller is found" "NVMe 2 namespace 7, QEMU NVMe Ctrl, 16 MiB" "$osb_seen"
-assert_contains "one with 4096-byte sectors is refused" "NVMe 2: disk ignored, its sectors are not 512 bytes" "$osb_seen"
+assert_contains "also one with 4096-byte sectors" "NVMe 2 namespace 3, QEMU NVMe Ctrl, 16 MiB" "$osb_seen"
+assert_contains "one with sectors of another kind is refused" "NVMe 2: disk ignored, its sectors are neither 512 nor 4096 bytes" "$osb_seen"
 cmp -s "$OSB_W/zero.img" "$OSB_W/empty3.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty4.img" \
-    && cmp -s "$OSB_W/zero.img" "$OSB_W/empty5.img"
+    && cmp -s "$OSB_W/zero.img" "$OSB_W/empty5.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty9.img"
 assert_eq "nothing was written to the others" "0" "$?"
 
 osb_failing nvme "NVMe 0" nvme,serial=1,drive=os
@@ -1404,7 +1408,7 @@ assert_eq "no command failed but the one of disk-restart, in each boot" "2 0" \
     "$(grep -c 'WARN: Virtio 0: command 0x0 at sector 0 was not answered' "$OSB_LOG") $(grep 'WARN: Virtio' "$OSB_LOG" | grep -vc 'at sector 0 was not answered')"
 
 # An empty disk that speaks the dialect of the standard only, ours, which speaks only the
-# older one, and one with 4096-byte sectors, which we cannot use.
+# older one, and one with 4096-byte sectors.
 cp "$OSB_W/zero.img" "$OSB_W/empty6.img"
 cp "$OSB_W/zero.img" "$OSB_W/empty7.img"
 (osb_try virtio-many "ours is the second of three, and an old one" - -smp 2 "${osb_full[@]}" \
@@ -1418,7 +1422,7 @@ wait
 osb_check virtio-many
 osb_seen="$(grep '\] Disk [0-9]\|WARN: Virtio' "$OSB_W/virtio-many.log" | tr -d '\r')"
 assert_contains "and it is the one that is used" "Disk 1: Virtio 1, 20 MiB, has the files" "$osb_seen"
-assert_contains "one with 4096-byte sectors is refused" "Virtio 2: disk ignored, its sectors are not 512 bytes" "$osb_seen"
+assert_contains "one with 4096-byte sectors is found too" "Disk 2: Virtio 2, 16 MiB" "$osb_seen"
 osb_check virtio-quiet
 cmp -s "$OSB_W/zero.img" "$OSB_W/empty6.img" && cmp -s "$OSB_W/zero.img" "$OSB_W/empty7.img"
 assert_eq "nothing was written to the others" "0" "$?"
@@ -1989,8 +1993,9 @@ assert_eq "and then no computer starts from half of it" "0 0" \
 }
 
 # === Two systems on a disk ==================================================
-# osb_choose <bios or uefi> <name> [word...]: a disk with a system in both of its
-# slots, changed by the words, is started until something says which of them runs.
+# osb_choose <bios, uefi or large> <name> [word...]: a disk with a system in both of its
+# slots, changed by the words, is started until something says which of them runs. With
+# `large` it starts from UEFI and has sectors of 4096 bytes.
 # Leaves "<name>: <system and seconds on trial>, <the record after that>".
 #
 #   0=5,1,2,0,0,40    the first copy of the record: its number, the slot that works,
@@ -2005,7 +2010,7 @@ osb_choose() {
     shift 2
     d="$OSB_W/choose/$how-$name"
     mkdir -p "$d"
-    cp --sparse=always "$OSB_W/choose/disk.img" "$d/disk.img"
+    cp --sparse=always "$OSB_W/choose/$([ "$how" = large ] && echo large || echo disk).img" "$d/disk.img"
     for word in "$@"; do
         case "$word" in
             [01]=*) "$OSB_W/record" new "$d/record" $(printf '%s' "${word#*=}" | tr , ' ')
@@ -2028,7 +2033,12 @@ osb_choose() {
     else
         set -- "$@" -drive "if=none,id=os,format=raw,file=$d/disk.img"
     fi
-    osb_start "choose-$how-$name" - "$@" -device ide-hd,drive=os,bus=ide.0
+    if [ "$how" = large ]; then
+        set -- "$@" -device nvme,serial=1,drive=os,logical_block_size=4096,physical_block_size=4096
+    else
+        set -- "$@" -device ide-hd,drive=os,bus=ide.0
+    fi
+    osb_start "choose-$how-$name" - "$@"
     if [ "$word" = menu ]; then
         for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
             grep -q '^Press 1 or 2' "$OSB_LOG" && break
@@ -2072,6 +2082,13 @@ assert_eq "a disk is made" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/di
 dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/disk.img" bs=1M skip=9 seek=17 count=8 conv=notrunc status=none
 osb_sector "$OSB_W/choose" /dev/zero 16
 osb_sector "$OSB_W/choose" /dev/zero 32
+if [ -n "$osb_ovmf" ]; then
+    # That is always at the same place, so what changes one changes the other.
+    "$OMG_NATIVE" --build tests/fixtures/os/locked.omg "$OSB_W/locked" >/dev/null 2>&1
+    "$OSB_W/locked" install "$osb_img" "$OSB_W/choose/large.img" "" 4096
+    assert_eq "and one with sectors of 4096 bytes" "1 0 0 0 0" "$("$OSB_W/record" show "$OSB_W/choose/large.img")"
+    dd if="$OSB_W/choose/disk.img" of="$OSB_W/choose/large.img" bs=1M skip=17 seek=17 count=8 conv=notrunc status=none
+fi
 
 # The chooser for a BIOS and the one for UEFI have to come to the same conclusions.
 cat > "$OSB_W/choose/table" <<'EOS'
@@ -2089,7 +2106,10 @@ nothing; none, 1 0 0 0 0; 0=5,1,0,0,0,0 empty1 empty2
 noread; 1, *; 0=5,1,2,0,0,40 noread
 menu; 2, 1 2 0 0 40; 0=5,1,2,0,0,40 menu
 EOS
-for osb_how in bios ${osb_ovmf:+uefi}; do
+cp "$OSB_W/choose/table" "$OSB_W/choose/all"
+for osb_how in bios ${osb_ovmf:+uefi large}; do
+    # Only what reads or writes something else is tried with large sectors.
+    [ "$osb_how" != large ] || grep '^\(second\|hurt\|trial\|gone\|nowrite\|noread\|menu\);' "$OSB_W/choose/all" > "$OSB_W/choose/table"
     for osb_half in 0 1; do
         awk -v half="$osb_half" 'NR % 2 == half' "$OSB_W/choose/table" > "$OSB_W/choose/$osb_half"
         while IFS=';' read -r osb_name _ osb_words <&3; do
@@ -2303,6 +2323,178 @@ osb_report update-repair $((5 + (${#osb_ovmf} > 0)))
 }
 
 # === A disk with a GPT ======================================================
+
+# === Disks with Large Sectors ===============================================
+#
+# An NVMe disk and a stick with sectors of 4096 bytes. QEMU refuses to read or write
+# anything but whole ones, as such disks do.
+
+osb_part_large() {
+section "OMG-OS: disks with sectors of 4096 bytes"
+export PATH="$PATH:/usr/sbin:/sbin" LC_ALL=C.UTF-8 MTOOLS_SKIP_CHECK=1
+if ! command -v mkfs.fat >/dev/null || ! command -v mcopy >/dev/null || ! command -v fdisk >/dev/null || ! exfat_tools; then
+    if [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
+        fail "dosfstools, mtools, fdisk, exfatprogs and sleuthkit are installed" "OMG_OS_REQUIRE_QEMU is set and one of them is not there"
+    else
+        echo "  (skipped: dosfstools, mtools, fdisk, exfatprogs or sleuthkit is not installed)"
+    fi
+    return
+fi
+osb_crypt_tools large > /dev/null
+mkdir -p "$osb_d/linux" "$osb_d/stick" "$osb_d/disk"
+"$OMG_NATIVE" --build tests/fixtures/os/ufat.omg "$osb_d/ufat" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/ularge.omg "$osb_d/ularge" >/dev/null 2>&1
+"$OMG_NATIVE" --build tests/fixtures/os/ucrypt.omg "$osb_d/ucrypt" >/dev/null 2>&1
+"$OMG_NATIVE" --build tools/os/install/install.omg "$osb_d/omg-install" >/dev/null 2>&1
+# An encrypted disk with sectors of 512 bytes, 4096 of them encrypted together, as Linux
+# makes many.
+truncate -s 40M "$osb_d/fat.img"
+mkfs.fat -F 32 -s 1 -n SAFE "$osb_d/fat.img" >/dev/null 2>&1
+echo "hello from Linux" > "$osb_d/linux/hello.txt"
+mcopy -i "$osb_d/fat.img" "$osb_d/linux/hello.txt" ::/
+"$osb_d/locked" wrap "$osb_d/fat.img" "$osb_d/safe.img" "other" 4096 > "$osb_d/key"
+osb_build=$("$OSB_W/build_os" --size 32 --add "$osb_d/ufat=bin/ufat" --add "$osb_d/ularge=bin/ularge" --add "$osb_d/ucrypt=bin/ucrypt" \
+    --add "$osb_d/key=usr/key" --add "$osb_d/omg-install=bin/omg-install" --asks "$osb_d/unlock=bin/init" \
+    --asks tools/draw/fonts/Inter-Regular.ttf=usr/share/fonts/Inter-Regular.ttf "$osb_d/os" 2>&1)
+assert_contains "an image with programs for that" "16 files" "$osb_build"
+
+# The stick has one FAT32 partition. The disk has a GPT with exFAT and a partition with
+# nothing in particular.
+truncate -s 280M "$osb_d/stick.part"
+truncate -s 282M "$osb_d/stick.img"
+printf 'o\nn\np\n1\n256\n+71679\nt\nc\nw\n' | fdisk -b 4096 "$osb_d/stick.img" >/dev/null
+mkfs.fat -F 32 -S 4096 -s 1 -n LARGE "$osb_d/stick.part" >/dev/null 2>&1
+mcopy -i "$osb_d/stick.part" "$osb_d/linux/hello.txt" ::/
+dd if="$osb_d/stick.part" of="$osb_d/stick.img" bs=1M seek=1 conv=notrunc,sparse status=none
+truncate -s 64M "$osb_d/disk.img"
+printf 'g\nn\n1\n256\n+10239\nn\n2\n\n\nw\n' | fdisk -b 4096 "$osb_d/disk.img" >/dev/null
+"$OMG_NATIVE" tests/fixtures/os/exfat-disk.omg "$osb_d/disk.part" 40 4096
+dd if="$osb_d/disk.part" of="$osb_d/disk.img" bs=1M seek=1 conv=notrunc status=none
+head -c 1048576 "$osb_img" > "$osb_d/bytes"
+dd if="$osb_d/bytes" of="$osb_d/disk.img" bs=1M seek=41 conv=notrunc status=none
+
+# And one that is empty, for the installer.
+truncate -s 460M "$osb_d/new.img"
+# Half a sector more, which nobody can read.
+printf '%2048s' '' >> "$osb_d/new.img"
+osb_start large "$osb_d/os.img" -M q35 "${osb_audio[@]}" -device qemu-xhci,id=usb \
+    -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
+    -blockdev "driver=raw,node-name=stick,file.driver=file,file.filename=$osb_d/stick.img" \
+    -device usb-bot,id=st1,bus=usb.0 \
+    -device scsi-hd,bus=st1.0,drive=stick,logical_block_size=4096,physical_block_size=4096 \
+    -drive "if=none,id=large,format=raw,file=$osb_d/disk.img" \
+    -device nvme,serial=1,drive=large,logical_block_size=4096,physical_block_size=4096 \
+    -drive "if=none,id=new,format=raw,file=$osb_d/new.img" \
+    -device virtio-blk-pci,drive=new,logical_block_size=4096,physical_block_size=4096 \
+    -drive "if=none,id=safe,format=raw,file=$osb_d/safe.img" -device ide-hd,drive=safe,bus=ide.1
+osb_wait '^\[TERM\] sdc1, 280 MiB, FAT32, LARGE is at /media/LARGE$'
+assert_eq "such a stick turns up in /media" "0" "$?"
+osb_type "mount nvme0n1p1 /data"
+osb_wait '^\[TERM\] /data: exFAT on nvme0n1p1, '
+assert_eq "an NVMe disk with a GPT and exFAT is mounted" "0" "$?"
+osb_type "cp /media/LARGE/hello.txt /data/hello.txt"
+osb_type "ufat change /media/LARGE"
+osb_wait '^\[TERM\] change ok$'
+assert_eq "files are made, changed and removed there" "0" "$?"
+osb_type "ufat list /media/LARGE"
+osb_wait '^\[TERM\] list ok$'
+assert_eq "and read" "0" "$?"
+osb_type "ufat change /data"
+osb_wait '^\[TERM\] change ok$' 2
+assert_eq "the same is done there" "0" "$?"
+osb_type "ufat list /data"
+osb_wait '^\[TERM\] list ok$' 2
+assert_eq "and read as well" "0" "$?"
+osb_type "ularge /dev/nvme0n1p2"
+osb_wait '^\[TERM\] large done$'
+assert_eq "a program sees how large the sectors are, and can write to parts of them" \
+    "in between: true nvme0n1: 4096 sda: 512 sdb: 512 sdc: 4096 vda: 4096" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n '/\$ ularge /,/large done$/p' | sed '1d; $d; s/^\[TERM\] //; s/ *$//' | LC_ALL=C sort | xargs)"
+# On the encrypted one FAT writes 512 bytes, and 4096 are encrypted together.
+osb_type "ucrypt open sdb 32768 0 4096"
+osb_wait '^\[TERM\] open sdb 32768 0 4096: ok' && osb_type "mount crypt0 /safe" && osb_wait '^\[TERM\] /safe: FAT32 '
+assert_eq "a partition encrypted in pieces of 4096 bytes is mounted" "0" "$?"
+osb_type "ufat change /safe"
+osb_wait '^\[TERM\] change ok$' 3
+assert_eq "files are made, changed and removed there too" "0" "$?"
+osb_type "umount /safe"
+osb_type "ucrypt close crypt0"
+osb_wait '^\[TERM\] close crypt0: ok'
+assert_eq "and it is closed" "0" "$?"
+osb_type "omg-install --name attic --zone berlin --plain"
+osb_wait '^\[TERM\] Which one is for OMG OS'
+osb_type "vda"
+osb_wait '^\[TERM\] OMG OS will be installed on vda, ' && osb_wait '^\[TERM\] To go on, type: erase vda'
+osb_type "erase vda"
+osb_wait '^\[TERM\] OMG OS is installed'
+assert_eq "OMG OS is installed on an empty disk with such sectors" "0" "$?"
+osb_type "shutdown" && osb_gone
+assert_eq "the machine is switched off" "0" "$?"
+osb_stop
+
+"$osb_d/ufat" change "$osb_d/linux" > /dev/null
+"$osb_d/ufat" list "$osb_d/linux" | sed 's/[^ -~]/?/g' > "$osb_d/list.txt"
+assert_eq "both have what the same program makes on Linux" "$(cat "$osb_d/list.txt" "$osb_d/list.txt")" \
+    "$(tr -d '\r' < "$OSB_LOG" | sed -n '/^\[TERM\] .*ufat list /,/^\[TERM\] list ok$/p' | grep -v '\$ ufat list ' | sed 's/^\[TERM\] //')"
+dd if="$osb_d/stick.img" of="$osb_d/stick.part" bs=1M skip=1 count=280 status=none
+dd if="$osb_d/disk.img" of="$osb_d/disk.part" bs=1M skip=1 count=40 status=none
+osb_out=$(fsck.fat -n "$osb_d/stick.part" 2>&1)
+assert_eq "fsck.fat finds nothing wrong on the stick" "0" "$?"
+osb_out=$(fsck.exfat -n "$osb_d/disk.part" 2>&1)
+assert_eq "nor fsck.exfat on the disk" "0" "$?"
+assert_eq "nor does the map of its clusters have anything wrong" "" "$(exfat_look_at_map "$osb_d/disk.part")"
+exfat_take_out "$osb_d/disk.part" "$osb_d/disk"
+assert_eq "another reader finds what Linux makes" "" "$(diff -r "$osb_d/linux" "$osb_d/disk" 2>&1 | head -n 5)"
+mcopy -s -n -i "$osb_d/stick.part" '::*' "$osb_d/stick/"
+mv "$osb_d/linux/Straße nach Köln/smile 😀" "$osb_d/linux/Straße nach Köln/smile __"
+assert_eq "on both" "" "$(diff -r "$osb_d/linux" "$osb_d/stick" 2>&1 | head -n 5)"
+for osb_w in "5000 1000" "511 2" "12288 4096" "20000 100000"; do
+    # shellcheck disable=SC2086
+    set -- $osb_w
+    head -c "$2" /dev/zero | tr '\0' "\\$(printf '%o' $(($1 % 251)))" | dd of="$osb_d/bytes" bs=64K seek="$1" oflag=seek_bytes conv=notrunc status=none
+done
+assert_eq "what is beside the bytes of the program stays" "" \
+    "$(dd if="$osb_d/disk.img" bs=1M skip=41 count=1 status=none | cmp - "$osb_d/bytes" 2>&1)"
+"$osb_d/locked" unwrap "$osb_d/safe.img" "$osb_d/fat.img" "other"
+osb_out=$(fsck.fat -n "$osb_d/fat.img" 2>&1)
+assert_eq "fsck.fat finds nothing wrong in the encrypted one" "0" "$?"
+rm -rf "${osb_d:?}/stick"
+mkdir "$osb_d/stick"
+mcopy -s -n -i "$osb_d/fat.img" '::*' "$osb_d/stick/"
+assert_eq "and the same files are there" "" "$(diff -r "$osb_d/linux" "$osb_d/stick" 2>&1 | head -n 5)"
+
+# OMG OS on such a disk. No BIOS can read it.
+[ -n "$osb_ovmf" ] || return
+osb_large() {
+    local name="$1" file="$2"
+    shift 2
+    osb_start "$name" - -M q35,pit=off,i8042=off -cpu max -bios "$osb_ovmf" "${osb_audio[@]}" \
+        -fw_cfg "name=opt/omgos/cmdline,string=console=serial" -device qemu-xhci -device usb-kbd \
+        -drive "if=none,id=os,format=raw,file=$file" -device "$@,drive=os,logical_block_size=4096,physical_block_size=4096"
+}
+osb_large large-installed "$osb_d/new.img" nvme,serial=1
+osb_wait '^\[OMG-OS\] Desktop ready' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
+osb_type "cat /etc/hostname"
+osb_wait '^\[TERM\] attic$'
+assert_eq "the installed one starts from UEFI" "0" "$?"
+osb_stop
+assert_contains "nothing is wrong with its files" "0 problems" "$("$osb_d/locked" check "$osb_d/new.img" "" 2>&1)"
+
+"$osb_d/locked" install "$osb_d/os.img" "$osb_d/new.img" "Zebra 42" 4096
+# This controller takes 100 times 512 bytes at once, which is no whole number of sectors.
+osb_large large-crypt "$osb_d/new.img" virtio-scsi-pci,max_sectors=100 -device scsi-hd
+osb_wait 'unlock: asking for the password of sda3' && osb_wait '^\[OMG-OS\] USB .* keyboard$'
+osb_type "Yebra 42"
+osb_wait 'unlock: crypt0 is open' && osb_wait 'init (pid 1) ended, exit code 0'
+assert_eq "so does one with encrypted files, after the password" "0" "$?"
+osb_type "write kept.txt behind a password"
+osb_wait '^\[TERM\] Saved'
+assert_eq "a file is saved on it" "0" "$?"
+osb_type "shutdown" && osb_gone
+osb_stop
+assert_contains "nothing is wrong with the files" "0 problems" "$("$osb_d/locked" check "$osb_d/new.img" "Zebra 42" 2>&1)"
+assert_eq "and the new one can be read from outside" "behind a password" "$("$osb_d/locked" cat "$osb_d/new.img" "Zebra 42" /kept.txt 2>&1)"
+}
 
 osb_part_gpt() {
 section "OMG-OS: a disk with a GPT"
@@ -3092,7 +3284,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large gpt install choose update crypt cryptupdate power acpi network cores uefi sound panic broken
 
 trap - PIPE
 fi

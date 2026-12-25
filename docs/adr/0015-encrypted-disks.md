@@ -18,7 +18,8 @@ We are not cryptographers. The fewer decisions are ours, the better.
 that `cryptsetup` picks by itself: AES-256 in the mode XTS for the sectors,
 Argon2id for the passwords. Its first 16 MiB are the header, and behind it
 is the same OMGFS as on any other disk. `cryptsetup` opens our disks, and
-we open what it makes with these ciphers and sectors of 512 bytes.
+we open what it makes with these ciphers. As many bytes are encrypted
+together as a sector of the disk has, 512 or 4096.
 
 **A disk is encrypted when it is installed, or never.** The installer asks,
 and the answer without an answer is no: a forgotten password loses
