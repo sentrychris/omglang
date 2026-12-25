@@ -623,7 +623,8 @@ section "OMG-OS: FAT disks and partitions"
 {
     cat tests/raw/lib.omg
     sed -n '/^# === String & Number Utilities/,/^# === Kernel Command Line/p' tools/os/kernel/hal.omg
-    cat tools/os/kernel/fs.omg tools/os/kernel/fat.omg tools/os/kernel/mount.omg tests/os/fat.omg
+    cat tools/os/kernel/fs.omg tools/os/kernel/fat.omg tools/os/kernel/memfs.omg \
+        tools/os/kernel/mount.omg tests/os/fat.omg
 } > "$OS_W/fat.omg"
 fat_out=$("$OMG_NATIVE" --build --raw "$OS_W/fat.omg" "$OS_W/fat" 2>&1)
 if [ "$(file_magic "$OS_W/fat")" != 7f454c46 ]; then
@@ -743,7 +744,7 @@ assert_contains "nor is a file by a link" "is there already" "$(image link "$OS_
 image name "$OS_W/files.img" short.txt some/second.txt
 image rm "$OS_W/files.img" short.txt
 assert_contains "a file has two names, and stays when the first one goes" "second.txt  6" "$(image ls "$OS_W/files.img" some)"
-assert_contains "check counts it once" "16 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
+assert_contains "check counts it once" "19 files, 6 directories, 1 links, " "$(image check "$OS_W/files.img")"
 image rm "$OS_W/files.img" some/second.txt
 image rm "$OS_W/files.img" some/where/link
 image rm "$OS_W/files.img" some/where/large.bin

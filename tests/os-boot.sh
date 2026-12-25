@@ -281,19 +281,19 @@ elif [ -n "${OMG_OS_REQUIRE_QEMU:-}" ]; then
     fail "a C program builds" "${CC:-cc} -static does not work here"
 fi
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/spawn" 2>&1)
-assert_contains "and with programs that start programs on it" "$((31 + osb_c)) files" "$osb_build"
+assert_contains "and with programs that start programs on it" "$((32 + osb_c)) files" "$osb_build"
 
 # With one that makes random system calls, for the machine of osb_storm.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustorm.omg; } > "$OSB_W/ustorm.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/ustorm.omg" "$OSB_W/ustorm" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustorm=bin/ustorm" "$OSB_W/storm" 2>&1)
-assert_contains "and with random system calls on it" "17 files" "$osb_build"
+assert_contains "and with random system calls on it" "18 files" "$osb_build"
 
 # With one that has files in its memory, for those of osb_maps.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/umap.omg; } > "$OSB_W/umap.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/umap.omg" "$OSB_W/umap" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/umap=bin/umap" "$OSB_W/maps" 2>&1)
-assert_contains "and with files in memory on it" "17 files" "$osb_build"
+assert_contains "and with files in memory on it" "18 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
@@ -303,7 +303,7 @@ for osb_p in uthreads uepoll ufine urest unames ulimits; do
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "22 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "23 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
