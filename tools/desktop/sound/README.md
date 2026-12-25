@@ -106,8 +106,6 @@ With nothing playing it wakes up once a second.
   was tried with files and pipes and never with a real device. It goes
   by the computer's clock; a card whose clock is faster will run dry for
   a moment now and then until the device can be asked how far it is.
-- **Names.** The runtime tells every server that the program is called
-  "OMG", so the list shows numbers and that.
 - **Volumes are forgotten** when a program ends and when the server does.
 - Too much at once is cut off at 16 bits, without a limiter.
 
