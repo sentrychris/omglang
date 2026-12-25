@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Escribir chino, japonés, coreano y más
 
@@ -60,4 +60,4 @@ para cada vocal, y un segundo teclado que no necesita ningún método.
 
 Las palabras que ha elegido aparecen primero la próxima vez. Se guardan en un archivo que
 solo usted puede leer, y nunca salen del equipo. «Olvidar las palabras que elegí» en la
-página «Teclado» las quita.
+página «Teclado» las quita. Una ventana privada del navegador no escribe nada en él.

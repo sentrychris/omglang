@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Chinesisch, Japanisch, Koreanisch und anderes schreiben
 
@@ -62,4 +62,4 @@ Taste für jeden Vokal, und eine zweite Tastatur, die keine Methode braucht.
 
 Wörter, die Sie gewählt haben, stehen beim nächsten Mal vorn. Sie liegen in einer Datei, die
 nur Sie lesen können, und verlassen den Computer nie. „Gewählte Wörter vergessen“ auf der
-Seite „Tastatur“ entfernt sie.
+Seite „Tastatur“ entfernt sie. Ein privates Fenster des Browsers schreibt nichts hinein.

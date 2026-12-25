@@ -1,4 +1,4 @@
-<!-- Translated from English page cfe792f9. -->
+<!-- Translated from English page 35c74f95. -->
 
 # Escrever em chinês, japonês, coreano e mais
 
@@ -59,4 +59,4 @@ cada vogal, e um segundo teclado que não precisa de método.
 
 As palavras que você escolheu vêm primeiro na próxima vez. Elas ficam em um arquivo que só
 você pode ler, e nunca saem do computador. “Esquecer as palavras que escolhi” na página
-“Teclado” as remove.
+“Teclado” as remove. Uma janela privada do navegador não escreve nada nele.
