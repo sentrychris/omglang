@@ -17,10 +17,12 @@
 #     w.begin(entry, true)  w.data(bytes) ...  w.done()
 #     w.end()
 #
-# writes one, through a name that only gets the right one when it is whole.
+# writes one, through a name that only gets the right one when it is whole. An entry that
+# is in memory as a whole can be written with w.whole(entry, bytes, places).
 # The format is APPNOTE.TXT of PKWARE, with what Info-ZIP adds for rights,
 # links and times; files of more than 4 GB both ways.
 
+import "std/bytes" as bytes
 import "std/str" as str
 import "std/list" as list
 import "inflate.omg" as inflate
@@ -68,6 +70,7 @@ class Zip {
         self.size := file_size(path)
         self.entries := []
         self.about := ""
+        self.start := 0                # where the list begins
     }
 
     proc at(pos, n) {
@@ -111,6 +114,7 @@ class Zip {
         # unpacks it. Then all places are off by its length.
         alloc off := end - long - start
         if off < 0 { wrong("the archive is damaged: its list") }
+        self.start := start + off
         alloc table := self.at(start + off, long)
         alloc p := 0
         for k in 0..count {
@@ -121,6 +125,28 @@ class Zip {
             p := next
         }
         return self.apart()
+    }
+
+    # For an archive with a list that is damaged or missing: what is found from the beginning
+    # on. An entry that does not say how long it is ends that, and so does damage.
+    proc walk() {
+        alloc at := 0
+        loop at + 30 <= self.size {
+            alloc b := self.at(at, 30)
+            if _four(b, 0) != 0x04034B50 { break }
+            alloc flags := _two(b, 6)
+            alloc packed := _four(b, 18)
+            alloc next := at + 30 + _two(b, 26) + _two(b, 28) + packed
+            if (flags & 8) != 0 or packed == 0xFFFFFFFF or next > self.size { break }
+            append(self.entries, {
+                name: _name(self.at(at + 30, _two(b, 26)), (flags & 0x800) != 0), kind: "file", size: _four(b, 22), packed: packed,
+                method: _two(b, 8), sum: _four(b, 14), secret: (flags & 1) != 0, place: at,
+                mode: none, uid: -1, gid: -1, user: "", group: "", mtime: _time(_two(b, 12), _two(b, 10)), to: "", local: true
+            })
+            at := next
+        }
+        self.start := at
+        return none
     }
 
     proc entry(b, p, off) {
@@ -235,11 +261,16 @@ class Zip {
     }
 }
 
-proc open(path) {
+proc open(path) { return _opened(path, proc(z) { return z.list() }) }
+
+# One that open() refuses, with what is left of it: see walk().
+proc open_damaged(path) { return _opened(path, proc(z) { return z.walk() }) }
+
+proc _opened(path, look) {
     alloc z := Zip(path)
     alloc good := false
     try {
-        z.list()
+        look(z)
         good := true
     } finally { if not good { z.close() } }
     return z
@@ -296,6 +327,17 @@ class Writer {
     # With `pack` the bytes are made smaller. A link gives where it leads as
     # its data, a directory gives none.
     proc begin(e, pack) {
+        self.next(e, pack)
+        self.head()
+        self.packer := none
+        # The beginning of what is to be packed waits here. When that is all,
+        # and it does not get smaller, it goes as it is.
+        self.held := self.e.method == 8 ? to_bytes([]) : none
+        return none
+    }
+
+    # The entry that comes next, with nothing written yet.
+    proc next(e, pack) {
         alloc name := string_bytes(e.kind == "dir" and not str.ends_with(e.name, "/") ? e.name + "/" : e.name)
         alloc sec := e.mtime // 1000
         alloc plain := true
@@ -308,22 +350,35 @@ class Writer {
             packed: 0, place: self.at, big: big, dir: e.kind == "dir", mode: ({dir: 4, link: 10, file: 8}[e.kind] << 12) | (e.mode & 4095),
             time: sec >= 0 and sec < 0x80000000 ? to_bytes([0x55, 0x54, 5, 0, 1]) + _le(sec, 4) : to_bytes([])
         }
-        self.head()
-        self.packer := none
-        # The beginning of what is to be packed waits here. When that is all,
-        # and it does not get smaller, it goes as it is.
-        self.held := self.e.method == 8 ? to_bytes([]) : none
         return none
     }
 
-    proc head() {
+    # A file with all of its bytes. It is written in one go and nothing is changed
+    # afterwards, which is kinder to a USB stick. `places` as in deflate.omg, 0 to leave
+    # them as they are. Returns the same as done().
+    proc whole(entry, b, places) {
+        self.next(entry, false)
+        alloc e := self.e
+        alloc small := places > 0 and length(b) > 0 ? deflate.raw_with(b, places) : b
+        if length(small) < length(b) { e.method := 8 } else { small := b }
+        e.size := length(b)
+        e.packed := length(small)
+        e.sum := sum32.add(0, b, 0, length(b))
+        self.put(self.header() + small)
+        append(self.list, e)
+        self.e := none
+        return e
+    }
+
+    proc head() { return self.put(self.header()) }
+    proc header() {
         alloc e := self.e
         alloc extra := e.big ? to_bytes([1, 0, 16, 0]) + _le(e.size, 8) + _le(e.packed, 8) + e.time : e.time
-        return self.put(_join([
+        return _join([
             _le(0x04034B50, 4), _le(e.big ? 45 : 20, 2), _le(e.flags, 2), _le(e.method, 2), _le(e.dos[1], 2), _le(e.dos[0], 2),
             _le(e.sum, 4), _le(e.big ? 0xFFFFFFFF : e.packed, 4), _le(e.big ? 0xFFFFFFFF : e.size, 4),
             _le(length(e.name), 2), _le(length(extra), 2), e.name, extra
-        ]))
+        ])
     }
 
     proc out(b) {
@@ -394,19 +449,16 @@ class Writer {
     }
 
     proc end() {
+        self.finish("")
+        file_rename(self.passing, self.path)
+        return none
+    }
+
+    # Everything but its name: the list, with a comment for whoever opens the archive.
+    proc finish(about) {
         alloc start := self.at
-        for e in self.list {
-            alloc big := to_bytes([])
-            if e.size >= 0xFFFFFFFF { big := big + _le(e.size, 8) }
-            if e.packed >= 0xFFFFFFFF { big := big + _le(e.packed, 8) }
-            if e.place >= 0xFFFFFFFF { big := big + _le(e.place, 8) }
-            alloc extra := length(big) > 0 ? to_bytes([1, 0]) + _le(length(big), 2) + big + e.time : e.time
-            self.put(_join([
-                _le(0x02014B50, 4), to_bytes([length(big) > 0 ? 45 : 30, 3]), _le(e.big or length(big) > 0 ? 45 : 20, 2), _le(e.flags, 2),
-                _le(e.method, 2), _le(e.dos[1], 2), _le(e.dos[0], 2), _le(e.sum, 4), _le(_most(e.packed), 4), _le(_most(e.size), 4),
-                _le(length(e.name), 2), _le(length(extra), 2), bytes_repeat(0, 6), _le((e.mode << 16) | (e.dir ? 16 : 0), 4),
-                _le(_most(e.place), 4), e.name, extra
-            ]))
+        for i in 0..(length(self.list) + 999) // 1000 {
+            self.put(bytes.concat([self.listed(e) for e in self.list[i * 1000:(i + 1) * 1000]]))
         }
         alloc long := self.at - start
         alloc count := length(self.list)
@@ -418,12 +470,26 @@ class Writer {
             ]))
         }
         alloc few := count >= 0xFFFF ? 0xFFFF : count
-        self.put(_join([_le(0x06054B50, 4), _le(0, 4), _le(few, 2), _le(few, 2), _le(_most(long), 4), _le(_most(start), 4), _le(0, 2)]))
+        self.put(_join([_le(0x06054B50, 4), _le(0, 4), _le(few, 2), _le(few, 2), _le(_most(long), 4), _le(_most(start), 4), _le(length(string_bytes(about)), 2), string_bytes(about)]))
         alloc h := self.h
         self.h := none
         file_close(h)
-        file_rename(self.passing, self.path)
         return none
+    }
+
+    # What the list says about an entry.
+    proc listed(e) {
+        alloc big := to_bytes([])
+        if e.size >= 0xFFFFFFFF { big := big + _le(e.size, 8) }
+        if e.packed >= 0xFFFFFFFF { big := big + _le(e.packed, 8) }
+        if e.place >= 0xFFFFFFFF { big := big + _le(e.place, 8) }
+        alloc extra := length(big) > 0 ? to_bytes([1, 0]) + _le(length(big), 2) + big + e.time : e.time
+        return _join([
+            _le(0x02014B50, 4), to_bytes([length(big) > 0 ? 45 : 30, 3]), _le(e.big or length(big) > 0 ? 45 : 20, 2), _le(e.flags, 2),
+            _le(e.method, 2), _le(e.dos[1], 2), _le(e.dos[0], 2), _le(e.sum, 4), _le(_most(e.packed), 4), _le(_most(e.size), 4),
+            _le(length(e.name), 2), _le(length(extra), 2), bytes_repeat(0, 6), _le((e.mode << 16) | (e.dir ? 16 : 0), 4),
+            _le(_most(e.place), 4), e.name, extra
+        ])
     }
 
     # Leave nothing behind.
