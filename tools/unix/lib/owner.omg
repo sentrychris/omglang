@@ -1,0 +1,251 @@
+;;;omg
+
+# tools/unix/lib/owner.omg: what chown and chgrp have in common
+
+import "cmd.omg" as cmd
+import "quote.omg" as quote
+import "who.omg" as who
+
+alloc LONG := {"recursive": "R", "changes": "c", "silent": "f", "quiet": "f", "verbose": "v", "no-dereference": "h",
+    "dereference": "d", "reference": "=", "from": "F", "preserve-root": "p", "no-preserve-root": "n"}
+
+# `new` is whom the files are to belong to, `from` whose they have to be, both
+# as `read` says it. `say` is 1 for changes and 2 for everything. `word` is
+# what the messages call it, ownership or group.
+alloc st := {new: none, from: none, all: false, links: false, follow: "P", quiet: false, say: 0, word: "ownership", above: {}}
+
+# "user", "user:group", "user:", ":group" as {user, group, name, title}: the
+# numbers, or -1 for what stays, and their names as they were given.
+proc read(text) {
+    alloc at := str_find(text, ":")
+    alloc user := at < 0 ? text : text[:at]
+    alloc group := at < 0 ? "" : text[at + 1:]
+    alloc out := {user: -1, group: -1, name: "", title: ""}
+    if user != "" { out.user := id_of("/etc/passwd", user) }
+    if user != "" and out.user < 0 and at < 0 and str_find(user, ".") > 0 {
+        # as it was written long ago
+        alloc dot := str_find(user, ".")
+        if id_of("/etc/passwd", user[:dot]) >= 0 {
+            cmd.warn(f"'.' should be ':' in '{text}'")
+            return read(user[:dot] + ":" + user[dot + 1:])
+        }
+    }
+    if user != "" and out.user < 0 { cmd.fail(f"there is no user '{text}'") }
+    out.name := bare(user)
+    if group != "" {
+        out.group := id_of("/etc/group", group)
+        if out.group < 0 { cmd.fail(f"there is no group '{text}'") }
+        out.title := bare(group)
+    } elif at >= 0 and user != "" {
+        # the group that the user has when they log in
+        out.group := login_group(user)
+        if out.group < 0 { cmd.fail(f"'{text}': there is no user of that name") }
+        out.title := cmd.name_of("/etc/group", out.group)
+    }
+    return out
+}
+
+proc read_group(text) {
+    alloc out := {user: -1, group: -1, name: "", title: bare(text)}
+    if text == "" { return out }
+    out.group := id_of("/etc/group", text)
+    if out.group < 0 { cmd.fail(f"there is no group '{text}'") }
+    return out
+}
+
+proc bare(name) { return name[:1] == "+" ? name[1:] : name }
+
+# +5 is a number even where a user is called 5.
+proc id_of(file, name) {
+    alloc id := -1
+    if name[:1] == "+" {
+        if cmd.digits(name[1:]) and length(name) < 12 { id := int(name[1:]) }
+    } else {
+        id := who.id_of(file, name)
+    }
+    # the highest number means that nothing changes
+    return id < 0xffffffff ? id : -1
+}
+
+proc login_group(name) {
+    alloc all := cmd.all_of("/etc/passwd")
+    if all != none {
+        for l in cmd.lines_of(all) {
+            alloc parts := cmd.fields_of(bytes_to_string(l), ":")
+            if length(parts) > 3 and parts[0] == name and cmd.digits(parts[3]) { return int(parts[3]) }
+        }
+    }
+    return -1
+}
+
+# "user:group", or the one of them that is to change.
+proc shown(user, group) {
+    if st.word == "group" { return group }
+    if st.new.group < 0 { return user }
+    return st.new.user < 0 and user == "" ? f":{group}" : f"{user}:{group}"
+}
+
+proc shown_new() { return shown(st.new.name, st.new.title) }
+
+proc shown_old(about) {
+    alloc user := cmd.name_of("/etc/passwd", about.uid)
+    alloc group := cmd.name_of("/etc/group", about.gid)
+    return shown(user, group)
+}
+
+proc wrong(path, text) {
+    if st.quiet { cmd.st.code := 1 } else { cmd.complain(f"{path}: {text}") }
+}
+
+proc nothing_asked() { return st.new.user < 0 and st.new.group < 0 }
+
+# What was not done, with -v.
+proc failed(path, about) {
+    if st.say < 2 { return none }
+    if nothing_asked() {
+        cmd.line(f"failed to change ownership of {quote.always(path)}")
+    } elif about == none {
+        cmd.line(f"failed to change {st.word} of {quote.always(path)} to {shown_new()}")
+    } else {
+        cmd.line(f"failed to change {st.word} of {quote.always(path)} from {shown_old(about)} to {shown_new()}")
+    }
+}
+
+proc looked_up(path, follow) {
+    alloc about := none
+    alloc reason := "No such file or directory"
+    try { if path != "" { about := file_info(path, follow) } } except e { reason := cmd.why(e) }
+    if about == none {
+        wrong(path, reason)
+        failed(path, none)
+    }
+    return about
+}
+
+# Whether --from lets a file through.
+proc meant(about) {
+    return st.from == none or ((st.from.user < 0 or st.from.user == about.uid) and (st.from.group < 0 or st.from.group == about.gid))
+}
+
+# `named` is whether it stood on the command line, `inside` what is known of
+# the folder it was found in.
+proc change(path, named, inside) {
+    alloc about := looked_up(path, false)
+    if about == none { return none }
+    if about.kind == "link" {
+        alloc through := st.follow == "L" or (named and st.follow == "H")
+        # the file behind a link is changed, unless it is about the link
+        if through or not st.links {
+            alloc there := st.links ? cmd.info(path, true) : looked_up(path, true)
+            if there == none and not st.links { return none }
+            if there != none and there.kind == "dir" and st.all and through {
+                below(path, there)
+            }
+            if not st.links { about := there }
+        }
+    } elif about.kind == "dir" and st.all {
+        below(path, about)
+    }
+    if not meant(about) {
+        kept(path, about)
+        return none
+    }
+    # a link that is followed is changed where it leads
+    alloc place := path
+    if not st.links and about.kind != "link" { place := behind(path) }
+    if inside != none and cmd.moved(cmd.above(path), inside) {
+        wrong(path, "the folder it is in was replaced")
+        failed(path, about)
+        return none
+    }
+    try { file_set_owner(place, st.new.user, st.new.group) } except e {
+        wrong(path, cmd.why(e))
+        failed(path, about)
+        return none
+    }
+    alloc same := (st.new.user < 0 or st.new.user == about.uid) and (st.new.group < 0 or st.new.group == about.gid)
+    if same {
+        kept(path, about)
+    } elif st.say > 0 {
+        cmd.line(f"changed {st.word} of {quote.always(path)} from {shown_old(about)} to {shown_new()}")
+    }
+}
+
+# Where a path leads when its last part is a link.
+proc behind(path) {
+    alloc steps := 0
+    loop steps < 40 {
+        alloc about := file_info(path, false)
+        if about == none or about.kind != "link" { return path }
+        alloc target := link_target(path)
+        path := target[:1] == "/" ? target : cmd.under(cmd.above(path), target)
+        steps += 1
+    }
+    return path
+}
+
+proc kept(path, about) {
+    if st.say < 2 { return none }
+    if nothing_asked() {
+        cmd.line(f"ownership of {quote.always(path)} retained")
+    } else {
+        cmd.line(f"{st.word} of {quote.always(path)} retained as {shown_old(about)}")
+    }
+}
+
+# All that is in a folder, before the folder itself.
+proc below(path, about) {
+    alloc place := f"{about.dev} {about.inode}"
+    # through links a folder can be in itself
+    if has_key(st.above, place) { return none }
+    st.above[place] := true
+    alloc names := []
+    try { names := read_dir(path) } except e { wrong(path, cmd.why(e)) }
+    for name in names { change(cmd.under(path, name), false, about) }
+    dict_delete(st.above, place)
+}
+
+# The whole program: `reads` turns its first word into whom files belong to.
+proc work(word, reads) {
+    st.word := word
+    alloc o := cmd.parse(args[1:], "RcfvhHLP|d=:F:pn", LONG)
+    alloc rest := o.rest
+    alloc deref := none
+    for [letter, value] in o.given {
+        match letter {
+            case "c" { st.say := 1 }
+            case "v" { st.say := 2 }
+            case "h", "d" { deref := letter }
+            case "H", "L", "P" { st.follow := letter }
+        }
+    }
+    st.all := o.R > 0
+    st.quiet := o.f > 0
+    if not st.all { st.follow := "P" }
+    if st.all and st.follow == "P" {
+        if deref == "d" { cmd.bad_usage("-R with --dereference needs -H or -L") }
+        deref := "h"
+    }
+    st.links := deref == "h"
+    if o["="] != none {
+        alloc about := file_info(o["="], true)
+        if about == none { cmd.fail(f"{o["="]}: No such file or directory") }
+        st.new := {user: word == "group" ? -1 : about.uid, group: about.gid,
+            name: cmd.name_of("/etc/passwd", about.uid), title: cmd.name_of("/etc/group", about.gid)}
+    } else {
+        if length(rest) == 0 { cmd.bad_usage(f"there is no {word == "group" ? "group" : "owner"}") }
+    }
+    if length(rest) < (o["="] == none ? 2 : 1) { cmd.bad_usage("there is no file") }
+    if o["="] == none {
+        st.new := reads(rest[0])
+        rest := rest[1:]
+    }
+    if o.F != none { st.from := read(o.F) }
+    for path in rest {
+        if st.all and o.p > 0 and cmd.whole_path(path) == "/" {
+            cmd.complain("--preserve-root: / and all below it stay as they are")
+            continue
+        }
+        change(path, true, none)
+    }
+}
