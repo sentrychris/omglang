@@ -32,8 +32,8 @@ and waiting for its pull request. Finished items move to
 | L | L25, L26, L27 | L8, L10 |
 | K | K5, K14, K16, K17 and most of K18, finished, a pull request each; K19 | K20 |
 | D | K6, K10 and K15, finished; K9 (four more parts); K22; K23 | K7 |
-| G | G5; G6; G10; G8, G12 and the first part of G11 finished | G7 |
-| T | | T11 |
+| G | G6; G10; G5, G8, G12 and the first part of G11 finished | G7 |
+| T | T12 | T11 |
 
 ## Language
 
@@ -95,8 +95,8 @@ server, types and clicks, and compares pictures.
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
-| G5 | M | taken | **A command shell.** Pipes, redirection, background jobs, history, completion, scripts. Done when pipelines of the programs in `tools/unix/` print the same as under `sh`, on Linux and, with K16, on OMG OS |
-| G6 | M | next | **Terminal.** A terminal emulator on `pty_spawn` with colours, scrolling back, selection and resizing. Done when `tools/nano.omg` works in it |
+| G5 | M | finished on Linux, after L25 | **A command shell.** Pipes, redirection, background jobs, history, completion, scripts. Done when pipelines of the programs in `tools/unix/` print the same as under `sh`, on Linux and, with K16, on OMG OS |
+| G6 | M | taken | **Terminal.** A terminal emulator on `pty_spawn` with colours, scrolling back, selection and resizing. Done when `tools/nano.omg` works in it |
 | G7 | M | open | **Files.** Folders, copy, move, delete to a bin, search, and opening a file with the right program |
 | G8 | M | finished, next to merge | **System monitor and log viewer.** Reads `/proc`, so it works on Linux today and on OMG OS with K19 |
 | G10 | S | taken | **Picture viewer and calculator** |
@@ -120,5 +120,5 @@ server, types and clicks, and compares pictures.
 | T6 | S | needs a decision by a person | **The first release.** The workflow is there ([how to](docs/agents/releasing.md)): a tag `v0.2.0` builds, tries and publishes everything. A tag is public and cannot be taken back quietly, so it waits until most of the work on the OS is on `main` |
 | T10 | S | open | **More certificate chains for the browser**: those of C2SP's x509-limbo, which are made to be hard. Needs a way to get them into the repository |
 | T11 | S | open | **The curve P-521** in `tools/browser`. One authority on the built-in list signs with it, so the sites below it cannot be opened |
-| T12 | M | open | **Certificates that were taken back.** The browser does not notice. Decide first what a browser with no service behind it can honestly do |
+| T12 | M | taken | **Certificates that were taken back.** The browser does not notice. First the answers that a server sends along (OCSP stapling, and certificates that demand it), then the lists of the authorities (CRLs). Done when a certificate that was taken back is refused in a test against `openssl s_server`, by a stapled answer and by a list, and a list that cannot be reached does not stop a page |
 | T9 | S | open | **Say which hardware works.** A page of machines, filled in only by people who tried them. Needs someone with a machine |
