@@ -1,0 +1,344 @@
+;;;omg
+
+# tools/ui/xdnd.omg
+#
+# Dragging things from one program to another, with the messages that
+# programs on X11 have agreed on ("Drag-and-Drop Protocol for the X
+# Window System", version 5), so that it works with those of others too.
+#
+# Whoever drags tells the window under the pointer that something comes
+# (Enter), where it is (Position) and that it was let go (Drop) or has
+# gone on (Leave). That window answers each place with what it would do
+# (Status), and says when it is done (Finished). What is dragged is
+# fetched like something that was copied.
+#
+# Outgoing is what leaves a window of ours, Incoming what comes to one.
+# xwindow.omg gives both what the server says.
+
+import "std/str" as str
+import "std/url" as url
+import "../desktop/x11.omg" as x11
+import "../desktop/server/wire.omg" as w
+import "../lib/utf8.omg" as utf8
+import "drag.omg" as dragging
+
+alloc VERSION := 5
+alloc SELECTION := "XdndSelection"
+alloc BOX := "_OMG_DROP"
+alloc FILES := "text/uri-list"
+# A window with this property shows beside the pointer what will happen.
+alloc NOTE := "_OMG_DROP_NOTE"
+alloc CTRL := 2
+
+# --- files as others write them -----------------------------------------------------
+
+proc as_uris(paths) {
+    alloc out := ""
+    for p in paths {
+        alloc parts := [url.encode_component(part) for part in str.split(p, "/")]
+        out += "file://" + (p[0:1] == "/" ? "" : "/") + list_join(parts, "/") + "\r\n"
+    }
+    return out
+}
+# The paths in such a list. What is not a file here stays out.
+proc from_uris(text) {
+    alloc out := []
+    for line in str.split_lines(text) {
+        line := str.trim(line)
+        if line[0:5] != "file:" { continue }
+        alloc p := line[5:]
+        if p[0:2] == "//" {
+            # the name of a computer may stand here: this one, or it is of no use
+            p := p[2:]
+            alloc at := str_find(p, "/")
+            if at < 0 { continue }
+            if at > 0 and p[0:at] != "localhost" and p[0:at] != name_of_this() { continue }
+            p := p[at:]
+        }
+        try { append(out, url.decode_component(p)) } except e { }
+    }
+    return out
+}
+proc name_of_this() {
+    try {
+        alloc h := file_open("/proc/sys/kernel/hostname", "r")
+        alloc name := str.trim(file_read(h))
+        file_close(h)
+        return name
+    } except e { return "" }
+}
+
+# What a load has for other programs: `paths`, or `words`, a text.
+proc kinds_of(load) {
+    alloc out := {}
+    if has_key(load, "paths") and length(load.paths) > 0 {
+        out[FILES] := string_bytes(as_uris(load.paths))
+        # for those that only know texts, such as a terminal
+        for k, v in x11.as_text(list_join(load.paths, "\n")) { out[k] := v }
+    } elif has_key(load, "words") {
+        for k, v in x11.as_text(load.words) { out[k] := v }
+    }
+    return out
+}
+# And the other way round, a load as drag.omg has them: its kind is
+# "paths" or "words". None if there is nothing in it.
+proc load_of(name, data) {
+    alloc text := utf8.clean(data)
+    if name == FILES {
+        alloc paths := from_uris(text)
+        if length(paths) > 0 {
+            alloc last := paths[0]
+            loop length(last) > 1 and last[length(last) - 1:] == "/" { last := last[0:length(last) - 1] }
+            alloc parts := str.split(last, "/")
+            return {kind: "paths", data: paths, text: length(paths) == 1 ? parts[length(parts) - 1] : f"{length(paths)} things", icon: length(paths) == 1 and is_dir(paths[0]) ? "folder" : "file", paths: paths}
+        }
+        # addresses of pages, from a browser
+        text := list_join([line for line in str.split_lines(text) if line[0:1] != "#"], "\n")
+    }
+    if str.trim(text) == "" { return none }
+    return dragging.words(text, 0)
+}
+
+# --- out ----------------------------------------------------------------------------
+
+class Outgoing {
+    # `id` is the window it comes from, `time` that of the click.
+    proc init(x, id, load, time) {
+        self.x := x
+        self.id := id
+        self.kinds := kinds_of(load)
+        self.time := time
+        self.target := 0               # the window under the pointer that takes things
+        self.version := 0
+        self.waiting := false          # for its answer
+        self.next := none              # where the pointer has gone meanwhile
+        self.effect := ""              # what it would do: "copy", "move" or "" for nothing
+        self.noted := false            # it says so itself
+        self.known := {}               # windows that were asked before: id -> version, 0 for "takes nothing"
+        self.state := "dragged"        # then "let go", "dropped" and "over"
+        self.since := 0
+        x11.own(x, id, SELECTION, time)
+        x11.set_numbers(x, id, "XdndTypeList", "ATOM", [x11.atom(x, name) for name in dict_keys(self.kinds)])
+        # a text is always a copy: a move would mean that it is gone here
+        self.moves := has_key(load, "paths")
+        alloc actions := [x11.atom(x, "XdndActionCopy")]
+        if self.moves { append(actions, x11.atom(x, "XdndActionMove")) }
+        x11.set_numbers(x, id, "XdndActionList", "ATOM", actions)
+    }
+
+    # The window at this place of the screen that takes things, 0 for none.
+    proc under(left, top) {
+        alloc at := self.x.root
+        for depth in 0..12 {
+            alloc r := x11.translate(self.x, self.x.root, at, left, top)
+            if r == none or r[2] == 0 { return 0 }
+            at := r[2]
+            if at == self.id or self.takes(at) > 0 { return at }
+        }
+        return 0
+    }
+    proc takes(id) {
+        if not has_key(self.known, id) {
+            alloc v := x11.get_numbers(self.x, id, "XdndAware")
+            self.known[id] := length(v) > 0 and v[0] >= 3 ? (v[0] < VERSION ? v[0] : VERSION) : 0
+        }
+        return self.known[id]
+    }
+
+    # The pointer is at this place of the screen. False while that is in
+    # the window that it came from.
+    proc move(left, top, held) {
+        alloc id := self.under(left, top)
+        if id == self.id { id := 0  self.home := true } else { self.home := false }
+        alloc fresh := id != self.target
+        if fresh {
+            self.leave()
+            self.target := id
+            if id != 0 {
+                self.version := self.known[id]
+                self.noted := x11.get_property(self.x, id, NOTE) != none
+                alloc names := [x11.atom(self.x, name) for name in dict_keys(self.kinds)]
+                alloc three := [i < length(names) ? names[i] : 0 for i in 0..3]
+                x11.tell(self.x, id, "XdndEnter", [self.id, self.version << 24 | (length(names) > 3 ? 1 : 0), *three])
+            }
+        }
+        if id != 0 {
+            alloc place := [left, top, (held & CTRL) != 0 or self.moves == false ? "XdndActionCopy" : "XdndActionMove"]
+            if place != self.last or fresh {
+                self.last := place
+                self.next := place
+                if self.waiting == false { self.tell_place() }
+            }
+        }
+        return self.home == false
+    }
+    alloc home := true
+    alloc last := none
+    proc tell_place() {
+        alloc n := self.next
+        self.next := none
+        self.waiting := true
+        return x11.tell(self.x, self.target, "XdndPosition", [self.id, 0, n[0] << 16 | n[1] & 65535, self.time, x11.atom(self.x, n[2])])
+    }
+    proc leave() {
+        if self.target != 0 { x11.tell(self.x, self.target, "XdndLeave", [self.id]) }
+        self.target := 0
+        self.waiting := false
+        self.next := none
+        self.effect := ""
+        return none
+    }
+
+    # Let go. The answer for the last place may be on its way still.
+    proc drop() {
+        self.since := time_ms()
+        if self.target == 0 { return self.end() }
+        self.state := "let go"
+        if self.waiting == false { self.hand() }
+        return none
+    }
+    proc hand() {
+        if self.effect == "" { return self.end() }
+        self.state := "dropped"
+        return x11.tell(self.x, self.target, "XdndDrop", [self.id, 0, self.time])
+    }
+    proc end() {
+        if self.state != "dropped" { self.leave() }
+        self.state := "over"
+        return none
+    }
+    # What it has can be fetched until something else is dragged; but
+    # nobody is waited for after 10 seconds.
+    proc tick() {
+        if (self.state == "let go" or self.state == "dropped") and time_ms() - self.since > 10000 { self.end() }
+        return none
+    }
+
+    proc heard(what, e) {
+        if w.u32(e, 12) != self.target or self.target == 0 { return none }
+        if what == "XdndStatus" {
+            self.waiting := false
+            alloc how := (w.u32(e, 16) & 1) != 0 ? w.u32(e, 28) : 0
+            self.effect := how == 0 ? "" : (self.moves and how == x11.atom(self.x, "XdndActionMove") ? "move" : "copy")
+            if self.next != none { return self.tell_place() }
+            if self.state == "let go" { self.hand() }
+        } elif what == "XdndFinished" {
+            self.state := "over"
+        }
+        return none
+    }
+}
+
+# --- in -----------------------------------------------------------------------------
+
+class Incoming {
+    # `id` is our window; say(event) gets what the toolkit is to know, and
+    # ours(id) says whether a window belongs to this program.
+    proc init(x, id, say, ours) {
+        self.ours := ours
+        self.x := x
+        self.id := id
+        self.say := say
+        self.clear()
+        x11.set_numbers(x, id, "XdndAware", "ATOM", [VERSION])
+        x11.set_numbers(x, id, NOTE, "CARDINAL", [1])
+    }
+    proc clear() {
+        self.source := 0
+        self.kind := ""                # the name of what we ask for
+        self.load := none
+        self.asked := false
+        self.place := none             # where it is: [left, top, action] on the screen
+        self.owed := false             # does it wait for an answer?
+        self.effect := ""
+        self.dropped := false
+        self.time := 0
+        return none
+    }
+    # Its window has gone, or it has gone on.
+    proc lose() {
+        if self.source == 0 { return none }
+        alloc told := self.load != none
+        self.clear()
+        if told { self.say(["carry-off"]) }
+        return none
+    }
+
+    proc heard(what, e) {
+        alloc x := self.x
+        alloc from := w.u32(e, 12)
+        if what == "XdndEnter" {
+            self.lose()
+            alloc list := [w.u32(e, 20), w.u32(e, 24), w.u32(e, 28)]
+            if (e[16] & 1) != 0 { list := x11.get_numbers(x, from, "XdndTypeList") }
+            self.source := from
+            self.version := e[19]
+            for name in [FILES, "UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING"] {
+                if self.kind == "" and x11.atom(x, name) in list { self.kind := name }
+            }
+            # so that we hear of it when the program ends in the middle
+            if self.ours(from) == false { x11.watch(x, from, x11.STRUCTURE) }
+            return none
+        }
+        if from != self.source or from == 0 { return none }
+        if what == "XdndPosition" {
+            alloc at := w.u32(e, 20)
+            self.place := [at >> 16, at & 65535, w.u32(e, 28)]
+            self.time := w.u32(e, 24)
+            self.owed := true
+            if self.kind == "" { return self.answer("") }
+            if self.asked == false {
+                self.asked := true
+                x11.convert(x, self.id, SELECTION, x11.atom(x, self.kind), BOX, self.time)
+            }
+            if self.load != none { return self.tell() }
+        } elif what == "XdndLeave" {
+            return self.lose()
+        } elif what == "XdndDrop" {
+            self.dropped := true
+            if self.load != none { return self.say(["carry-drop"]) }
+            if self.asked == false { return self.finish("") }
+        }
+        return none
+    }
+    # Event 31: it is here, or cannot be had.
+    proc arrived(e) {
+        alloc data := x11.fetch(self.x, self.id, e)
+        if self.source == 0 { return none }
+        self.load := data == none ? none : load_of(self.kind, data)
+        if self.load == none {
+            self.kind := ""
+            return self.dropped ? self.finish("") : self.answer("")
+        }
+        self.tell()
+        if self.dropped { self.say(["carry-drop"]) }
+        return none
+    }
+    # Where it is, for the toolkit. A program that does not say "move"
+    # wants to keep what it has.
+    proc tell() {
+        alloc x := self.x
+        alloc at := x11.translate(x, x.root, self.id, self.place[0], self.place[1])
+        if at == none { return none }
+        self.say(["carry", at[0], at[1], self.place[2] == x11.atom(x, "XdndActionMove") ? 0 : CTRL, self.load])
+        return none
+    }
+
+    # What letting go would do: "copy", "move" or "". Said once for each
+    # place, and again when it changes.
+    proc answer(effect) {
+        if self.source == 0 or self.owed == false and effect == self.effect { return none }
+        self.owed := false
+        self.effect := effect
+        return x11.tell(self.x, self.source, "XdndStatus", [self.id, (effect == "" ? 0 : 1) | 2, 0, 0, self.action(effect)])
+    }
+    proc action(effect) {
+        return effect == "" ? 0 : x11.atom(self.x, effect == "move" ? "XdndActionMove" : "XdndActionCopy")
+    }
+    # It was let go, and this has been done with it.
+    proc finish(effect) {
+        if self.source != 0 { x11.tell(self.x, self.source, "XdndFinished", [self.id, effect == "" ? 0 : 1, self.action(effect)]) }
+        self.clear()
+        return none
+    }
+}

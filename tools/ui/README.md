@@ -121,6 +121,16 @@ each class.
   `OMG_THEME` before the window is made.
 - `win.copy(text)` and `win.paste()` are the clipboard.
 - `win.set_focus(widget)` gives the keyboard to a widget.
+- `win.may_close := proc() { ... }` is asked when the user closes the
+  window. It can say false, ask them something in a dialog, and close it
+  later with `win.shut_by_user()`. `win.on_close` is called when it is
+  gone.
+
+On an X server (every Linux desktop, and that of OMG OS) a window speaks
+to the server itself, in [`xwindow.omg`](xwindow.omg); elsewhere, and with
+`OMG_WINDOW=runtime`, it is a window of the runtime, that of
+`window_open()`. Those of the runtime cannot be asked before they close,
+and nothing can be dragged from them to other programs.
 
 ## The keyboard
 
@@ -198,7 +208,8 @@ pixels are the same everywhere.
 
 ## Dragging
 
-A widget lets things be dragged away from it with `loads`, and takes
+Text that is selected can be dragged in every field, and to other fields.
+For other things, a widget lets things be dragged away from it with `loads`, and takes
 what is dropped on it with `takes`:
 
 ```omg
@@ -216,7 +227,31 @@ The answer of `offer` is what the user reads beside the pointer, and an
 empty one says that this is not the place. Rows that are chosen are
 dragged together, a list scrolls when something is held near its edge,
 `wait` is called when it is held at one place for a second (a folder can
-open then), and Escape stops it. [`drag.omg`](drag.omg) says the rest.
+open then), and Escape stops it. When the widget under the pointer has no
+use for a load, the one around it is asked.
+
+Things go from one program to another in the same way, ours or not (the
+protocol, XDND, is the one that others use too). A load goes out if it
+has `paths`, a list of files, or `words`, a text. One that comes in has
+the kind `"paths"` or `"words"`, with the same in `data`:
+
+```omg
+from.loads := proc(list, row) {
+    return {kind: "paths", data: list.picks(), paths: list.picks(), text: "2 files", icon: "file"}
+}
+to.takes := {
+    offer: proc(list, load, row, held) {
+        if load.kind != "paths" { return "" }
+        return (held & 2) != 0 ? ["Copy here", "copy"] : ["Move here", "move"]
+    },
+    take: proc(list, load, row, held) { fetch(load.data, (held & 2) != 0) },
+    wait: none
+}
+```
+
+`offer` can say whether it copies or moves, as here with Ctrl. Whoever
+takes files moves them itself; the program that they came from only looks
+again. [`drag.omg`](drag.omg) says the rest.
 
 ## Files
 
@@ -229,10 +264,10 @@ open then), and Escape stops it. [`drag.omg`](drag.omg) says the rest.
 | [`controls.omg`](controls.omg), [`icons.omg`](icons.omg) | labels, buttons, sliders, tabs; icons drawn from lines |
 | [`edit.omg`](edit.omg), [`text.omg`](text.omg) | text and its undo; the widgets that show it |
 | [`scroll.omg`](scroll.omg), [`lists.omg`](lists.omg) | scrolling; lists and tables |
-| [`drag.omg`](drag.omg) | what is dragged from one widget to another |
+| [`drag.omg`](drag.omg), [`xdnd.omg`](xdnd.omg) | what is dragged from one widget to another, and from one program to another |
 | [`menus.omg`](menus.omg), [`dialogs.omg`](dialogs.omg) | menus, choices, dialogs |
 | [`files.omg`](files.omg) | a table that shows a folder; asking for a file |
-| [`screen.omg`](screen.omg) | where a window is shown |
+| [`screen.omg`](screen.omg), [`xwindow.omg`](xwindow.omg) | where a window is shown: in one of the runtime, or on an X server |
 | [`gallery/`](gallery/gallery.omg) | everything in one window |
 
 ## Limits
@@ -244,13 +279,10 @@ open then), and Escape stops it. [`drag.omg`](drag.omg) says the rest.
   UTC after a day, because OMG does not know the time zone.
 - Text runs from left to right only, and there is no input method for
   Chinese, Japanese or Korean.
-- The user cannot be asked "Save first?" when they close the window: it
-  is gone when the program hears of it (`win.on_close`).
-- Clicks with Shift or Ctrl, which choose several rows, and dragging with
-  Ctrl need a window that says which keys are held. The events of
-  `window_poll()` for the mouse do not say it yet, so in those windows
-  several rows are chosen with the keys: Shift and the arrows, or Ctrl
-  with the arrows and Space.
-- Things are dragged inside one window, not from one program to another.
+- On Windows, and with `OMG_WINDOW=runtime`, the user cannot be asked
+  "Save first?" when they close the window, and things are dragged only
+  inside one window.
+- Files and texts are all that goes from one program to another by
+  dragging, and only files that are on this computer.
 
 Tests: `tests/run.sh ui` ([`tests/ui/`](../../tests/ui/README.md)).
