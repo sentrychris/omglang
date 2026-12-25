@@ -276,6 +276,8 @@ proc sys_read(p, fd, ubuf, n) {
     if kind == FD_PTY        { return pty_slave_read(p, d, ubuf, n) }
     if kind == FD_PTY_MASTER { return pty_master_read(p, d, ubuf, n) }
     if kind == FD_EVENTS     { return ev_read(p, d, ubuf, n) }
+    if kind == FD_COUNT      { return count_read(p, d, ubuf, n) }
+    if kind == FD_TIMER      { return timerfd_read(p, d, ubuf, n) }
     if fd_has_place(kind) == 0 {
         return 0 - EINVAL
     }
@@ -381,7 +383,7 @@ proc sys_write(p, fd, ubuf, n) {
     if kind == FD_SOCKET or kind == FD_LOCAL {
         return sock_send(p, d, ubuf, n, 0, 0, 0, 0)
     }
-    if n == 0 and kind != FD_DEVICE {
+    if n == 0 and kind != FD_DEVICE and kind != FD_COUNT {
         return 0
     }
     alloc waits := (__peek64(d + FD_FLAGS) & O_NONBLOCK) == 0
@@ -390,6 +392,7 @@ proc sys_write(p, fd, ubuf, n) {
     if kind == FD_PTY        { return pty_slave_write(p, d, ubuf, n) }
     if kind == FD_PTY_MASTER { return pty_master_write(p, d, ubuf, n) }
     if kind == FD_SOUND      { return dsp_write(p, d, ubuf, n) }
+    if kind == FD_COUNT      { return count_write(p, d, ubuf, n) }
     if fd_has_place(kind) == 0 {
         return 0 - EINVAL
     }
@@ -402,8 +405,10 @@ proc sys_lseek(p, fd, off, whence) {
         return 0 - EBADF
     }
     alloc kind := __peek64(d + FD_KIND)
-    if kind == FD_DEVICE {
-        if __peek64(d + FD_FILE) == DEV_KMSG { return klog_seek(d, off, whence) }
+    if kind == FD_DEVICE and __peek64(d + FD_FILE) == DEV_KMSG {
+        return klog_seek(d, off, whence)
+    }
+    if kind == FD_DEVICE or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER {
         return 0                                # every place is the same
     }
     if fd_has_place(kind) == 0 and kind != FD_DIR and kind != FD_LIST {
@@ -561,7 +566,7 @@ proc sys_fstat(p, fd, ustat) {
         }
         if kind == FD_PIPE_READ or kind == FD_PIPE_WRITE { mode := S_IFIFO }
         if kind == FD_SOCKET or kind == FD_LOCAL { mode := S_IFSOCK }
-        if kind == FD_SIGNAL { mode := 0x180 }
+        if kind == FD_SIGNAL or kind == FD_EPOLL or kind == FD_COUNT or kind == FD_TIMER { mode := 0x180 }
         alloc number := 0
         if kind == FD_SOCKET { number := __peek64(__peek64(d + FD_FILE) + SK_NUMBER) }
         if kind == FD_LOCAL { number := __peek64(__peek64(d + FD_FILE) + LS_NUMBER) }
@@ -1450,6 +1455,7 @@ alloc POLL_OUT         := 4
 alloc POLL_ERROR       := 8
 alloc POLL_HANG_UP     := 16
 alloc POLL_BAD         := 32
+alloc POLL_READ_OVER   := 0x2000          # nothing more will come in
 
 # What a descriptor is ready for, in the bits of poll.
 proc poll_ready(p, fd) {
@@ -1457,6 +1463,17 @@ proc poll_ready(p, fd) {
     if d == 0 {
         return POLL_BAD
     }
+    return poll_names(file_ready(p, d))
+}
+
+# The first two have second names, for data without a priority.
+proc poll_names(ready) {
+    if (ready & POLL_IN) != 0 { ready := ready | 0x40 }
+    if (ready & POLL_OUT) != 0 { ready := ready | 0x100 }
+    return ready
+}
+
+proc file_ready(p, d) {
     alloc kind := __peek64(d + FD_KIND)
     if kind == FD_SOCKET {
         return sock_ready(d)
@@ -1479,6 +1496,15 @@ proc poll_ready(p, fd) {
     if kind == FD_SOUND {
         return dsp_poll()
     }
+    if kind == FD_EPOLL {
+        return epoll_ready(p, __peek64(d + FD_FILE))
+    }
+    if kind == FD_COUNT {
+        return count_ready(__peek64(d + FD_FILE))
+    }
+    if kind == FD_TIMER {
+        return timerfd_ready(__peek64(d + FD_FILE))
+    }
     if kind == FD_DEVICE and __peek64(d + FD_FILE) == DEV_KMSG and __peek64(d + FD_POS) >= klog_next {
         return POLL_OUT
     }
@@ -1494,11 +1520,7 @@ proc poll_ready(p, fd) {
 # Whatever can make a descriptor ready calls poll_wake. That wakes every task
 # that waits here, and each looks at its own descriptors again.
 proc sys_poll(p, ufds, n, ms) {
-    ms := (ms << 32) >> 32                      # an int
-    if ms < 0 {
-        return sys_poll_for(p, ufds, n, -1)
-    }
-    return sys_poll_for(p, ufds, n, time_from_now(__udiv(ms, 1000), __umod(ms, 1000) * 1_000_000))
+    return sys_poll_for(p, ufds, n, poll_ticks(ms))
 }
 
 # The same with a time in ticks: -1 for ever.

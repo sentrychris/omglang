@@ -234,6 +234,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/proc.omg`](kernel/proc.omg) | Programs: the ELF loader, starting (`fork` and `execve` too), ending and killing them, their descriptors, and the console between them and OMG Terminal |
 | [`tools/os/kernel/threads.omg`](kernel/threads.omg) | Threads: what they share and what each has for itself, starting one, ending one or all, and `execve` in the middle of it |
 | [`tools/os/kernel/futex.omg`](kernel/futex.omg) | What the locks of threads wait on: `futex`, and locks whose thread has ended |
+| [`tools/os/kernel/timers.omg`](kernel/timers.omg) | Timers that a program can wait for like for a file (`timerfd`), and those that send it a signal (`timer_create`) |
 | [`tools/os/kernel/users.omg`](kernel/users.omg) | Users and groups: who a program runs as, what the permissions of a file allow it, and the system calls about both |
 | [`tools/os/kernel/signal.omg`](kernel/signal.omg) | Signals: sending them, holding them back, and what each does |
 | [`tools/os/kernel/handlers.omg`](kernel/handlers.omg) | Handlers for signals: the way into one and back, a stack of its own for it, faults that become signals, and alarms |
@@ -252,6 +253,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/rights.omg`](kernel/rights.omg) | Open files that programs hand to each other through these, and who has sent something |
 | [`tools/os/kernel/local_msg.omg`](kernel/local_msg.omg) | Those of these sockets that keep messages apart |
 | [`tools/os/kernel/syscall.omg`](kernel/syscall.omg) | The system calls, with Linux's numbers and structures |
+| [`tools/os/kernel/epoll.omg`](kernel/epoll.omg) | Waiting for many open files at once (`epoll`), and a number to wait for (`eventfd`) |
 | [`tools/os/kernel/syssock.omg`](kernel/syssock.omg) | The system calls for sockets: TCP, UDP and ICMP over IPv4 and IPv6 |
 | [`tools/os/kernel/sockmsg.omg`](kernel/sockmsg.omg) | What goes through them: messages in one or several pieces, and control messages |
 | [`tools/os/kernel/sockopt.omg`](kernel/sockopt.omg) | Their options |
