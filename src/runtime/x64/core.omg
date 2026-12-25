@@ -879,17 +879,39 @@ proc rt_utf8_count(p, n) {
     return count
 }
 
-# Copy n bytes, forwards. Processors copy single bytes as fast as larger pieces if there
-# are many, but an emulator takes one after the other: there eight at a time are far
-# faster. The last eight are read first, as the two places may overlap.
+# Copy n bytes, forwards. Few are copied in words, the last of which may go
+# over some bytes a second time: it is read first, as the two places may
+# overlap. Processors take a while to start copying bytes on their own, and
+# are as fast as with larger pieces then; but an emulator takes one after the
+# other, and is far faster with eight at a time.
 proc rt_copy(to, from, n) {
-    if n < 512 {
-        __memcpy(to, from, n)
+    if n >= 8 {
+        alloc last := __peek64(from + n - 8)
+        if n < 80 {
+            alloc end := from + n - 8
+            loop from < end {
+                __poke64(to, __peek64(from))
+                from := from + 8
+                to := to + 8
+            }
+            __poke64(to + end - from, last)
+        } elif n < 512 {
+            __memcpy(to, from, n)
+        } else {
+            __memcpy64(to, from, __lsr(n, 3))
+            __poke64(to + n - 8, last)
+        }
         return 0
     }
-    alloc last := __peek64(from + n - 8)
-    __memcpy64(to, from, __lsr(n, 3))
-    __poke64(to + n - 8, last)
+    if n >= 4 {
+        alloc last := __peek32(from + n - 4)
+        __poke32(to, __peek32(from))
+        __poke32(to + n - 4, last)
+    } elif n > 0 {
+        alloc last := __peek8(from + n - 1)
+        if n == 3 { __poke16(to, __peek16(from)) } else { __poke8(to, __peek8(from)) }
+        __poke8(to + n - 1, last)
+    }
     return 0
 }
 
@@ -1010,8 +1032,8 @@ proc rt_str_concat(a, b) {
     alloc na := __peek64(a + S_BYTES)
     alloc nb := __peek64(b + S_BYTES)
     alloc s := rt_str_alloc(na + nb)
-    __memcpy(s + S_DATA, a + S_DATA, na)
-    __memcpy(s + S_DATA + na, b + S_DATA, nb)
+    rt_copy(s + S_DATA, a + S_DATA, na)
+    rt_copy(s + S_DATA + na, b + S_DATA, nb)
     if (__peek8(b + S_DATA) & 192) == 128 {
         # b starts in the middle of a character, perhaps the last of a.
         __poke64(s + S_CHARS, rt_utf8_count(s + S_DATA, na + nb))
@@ -1021,27 +1043,35 @@ proc rt_str_concat(a, b) {
     return s
 }
 
-# Write the string b at the end of the string a, whose only holder wants
-# the two together. Returns whether there was room: the memory of a
-# string is a little larger than its text.
-proc rt_str_extend(a, b) {
+# A new string of the na bytes at p and the nb bytes at q, `chars` characters.
+proc rt_str_of_two(p, na, q, nb, chars) {
+    alloc s := rt_str_alloc(na + nb)
+    rt_copy(s + S_DATA, p, na)
+    rt_copy(s + S_DATA + na, q, nb)
+    __poke64(s + S_CHARS, chars)
+    return s
+}
+
+# Write the n bytes at p, `chars` characters, at the end of the string a, whose
+# only holder wants the two together. Returns whether there was room: the
+# memory of a string is a little larger than its text.
+proc rt_str_extend(a, p, n, chars) {
     alloc na := __peek64(a + S_BYTES)
-    alloc nb := __peek64(b + S_BYTES)
     alloc old := rt_str_size(na)
-    alloc new := rt_str_size(na + nb)
-    if rt_block_size(old) != rt_block_size(new) or old < BIG_BLOCK and new >= BIG_BLOCK {
-        return 0
+    alloc new := rt_str_size(na + n)
+    # Every block is a multiple of 16 bytes long, and no longer up to 1024.
+    if new > ((old + 15) & -16) or new == BIG_BLOCK {
+        if old <= 1024 or rt_block_size(old) != rt_block_size(new) or old < BIG_BLOCK and new >= BIG_BLOCK {
+            return 0
+        }
     }
-    if (__peek8(b + S_DATA) & 192) == 128 {
-        return 0                           # see rt_str_concat
-    }
-    alloc last := (na + nb) & -8
+    alloc last := (na + n) & -8
     if last > (na & -8) {
         __poke64(a + S_DATA + last, 0)
     }
-    alloc chars := __peek64(a + S_CHARS) + __peek64(b + S_CHARS)
-    __memcpy(a + S_DATA + na, b + S_DATA, nb)
-    __poke64(a + S_BYTES, na + nb)
+    chars := chars + __peek64(a + S_CHARS)
+    rt_copy(a + S_DATA + na, p, n)
+    __poke64(a + S_BYTES, na + n)
     __poke64(a + S_CHARS, chars)
     __poke64(a + S_HASH, 0)
     return 1
@@ -1116,24 +1146,35 @@ proc rt_str_offset(s, idx) {
     return off
 }
 
+alloc RT_PAIRS := "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 alloc rt_digits_end := 0       # where the last digit goes in the room for them
 
 # Write the digits of n, and a minus, to the room for them, where nothing
 # but zeros follows. Returns where they start.
+# Two digits at a time: a division takes longer than all the rest.
 proc rt_digits(n) {
+    alloc pairs := RT_PAIRS + S_DATA
     alloc p := rt_digits_end
-    alloc u := n
-    if n < 0 {
-        u := 0 - n
-    }
-    loop true {
-        alloc q := __udiv(u, 10)
-        p := p - 1
-        __poke8(p, 48 + u - q * 10)
-        if q == 0 {
-            break
-        }
+    alloc u := n < 0 ? 0 - n : n
+    loop u < 0 or u > 43698 {
+        alloc q := __udiv(u, 100)
+        p := p - 2
+        __poke16(p, __peek16(pairs + (u - q * 100) * 2))
         u := q
+    }
+    loop u > 99 {
+        # u / 100, right for all numbers up to 43698
+        alloc q := (u * 5243) >> 19
+        p := p - 2
+        __poke16(p, __peek16(pairs + (u - q * 100) * 2))
+        u := q
+    }
+    if u > 9 {
+        p := p - 2
+        __poke16(p, __peek16(pairs + u * 2))
+    } else {
+        p := p - 1
+        __poke8(p, 48 + u)
     }
     if n < 0 {
         p := p - 1
@@ -1226,7 +1267,7 @@ proc rt_buf_reserve(b, extra) {
 
 proc rt_buf_add(b, p, n) {
     rt_buf_reserve(b, n)
-    __memcpy(__peek64(b) + __peek64(b + 8), p, n)
+    rt_copy(__peek64(b) + __peek64(b + 8), p, n)
     __poke64(b + 8, __peek64(b + 8) + n)
     return 0
 }
@@ -3181,12 +3222,20 @@ proc rt_add_onto(at, a, bt, b, slot, held) {
                 rt_list_extend(a, b)
             } elif at == T_BYTES {
                 rt_bytes_extend(a, b)
-            } elif bt == T_STR {
-                done := rt_str_extend(a, b)
+            } elif bt == T_INT {
+                alloc from := rt_digits(b)
+                alloc n := rt_digits_end - from
+                done := rt_str_extend(a, from, n, n)
             } else {
-                alloc text := rt_to_str(bt, b)
-                done := rt_str_extend(a, text)
-                rt_drop(T_STR, text)
+                alloc text := b
+                if bt != T_STR { text := rt_to_str(bt, b) }
+                # Not when it starts in the middle of a character, perhaps the
+                # last one of a (rt_str_concat).
+                done := (__peek8(text + S_DATA) & 192) != 128
+                if done {
+                    done := rt_str_extend(a, text + S_DATA, __peek64(text + S_BYTES), __peek64(text + S_CHARS))
+                }
+                if bt != T_STR { rt_drop(T_STR, text) }
             }
             if done {
                 __poke64(a, held + 1)
@@ -3203,6 +3252,16 @@ proc rt_add(at, a, bt, b) {
         rt_tag := T_STR
         if at == T_STR and bt == T_STR {
             return rt_str_concat(a, b)
+        }
+        if at == T_STR and bt == T_INT {
+            alloc from := rt_digits(b)
+            alloc n := rt_digits_end - from
+            return rt_str_of_two(a + S_DATA, __peek64(a + S_BYTES), from, n, __peek64(a + S_CHARS) + n)
+        }
+        if at == T_INT and (__peek8(b + S_DATA) & 192) != 128 {
+            alloc from := rt_digits(a)
+            alloc n := rt_digits_end - from
+            return rt_str_of_two(from, n, b + S_DATA, __peek64(b + S_BYTES), __peek64(b + S_CHARS) + n)
         }
         alloc sa := rt_to_str(at, a)
         alloc sb := rt_to_str(bt, b)
