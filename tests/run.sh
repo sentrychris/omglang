@@ -119,6 +119,8 @@ fi
 for suite in ${ALONE[@]+"${ALONE[@]}"}; do
     run_suite "$suite"
 done
+# Those of suites that ran side by side are gone, and copied if need be.
+[ "$FAIL_COUNT" = 0 ] || keep_logs "$TMPDIR_TEST" alone
 
 END=$(date +%s)
 echo
