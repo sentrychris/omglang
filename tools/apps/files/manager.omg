@@ -16,6 +16,7 @@ import "about.omg" as about
 import "archive.omg" as archive
 import "ask.omg" as ask
 import "bin.omg" as bins
+import "far.omg" as far
 import "jobs.omg" as jobs
 import "kinds.omg" as kinds
 import "listing.omg" as listing
@@ -47,7 +48,7 @@ proc places(home) {
     }
     append(out, [say.of("Computer"), "/", "save"])
     for p in bins.mounts(false) {
-        for top in ["/media", "/run/media", "/mnt", "/Volumes"] {
+        for top in ["/media", "/run/media", "/mnt", "/net", "/Volumes"] {
             if p != top and sys.inside(p, top) { append(out, [sys.leaf(p), p, "save"]) }
         }
     }
@@ -70,8 +71,9 @@ class Manager {
     alloc ended := false
 
     # `o` has `bin` (bin.omg), `opener` (opener.omg), `home`, and `places`,
-    # a proc that gives what is at the left, and `helper`, how to start this
-    # program once more (tools/lib/own.omg).
+    # a proc that gives what is at the left, `helper`, how to start this
+    # program once more (tools/lib/own.omg), and `network`, a proc that opens
+    # the window for folders of other computers, or none.
     proc init(win, o) {
         self.win := win
         self.o := o
@@ -91,6 +93,10 @@ class Manager {
         self.redos := []
         self.stamp := []
         self.fresh := false
+        self.far := far.Far(win, o.helper)
+        self.late := {picked: [], top: 0}      # for a folder of another computer, when it is there
+        self.distant := false                   # is this folder on another computer?
+        self.room_text := ""
         self.build()
         self.opener.on_fail := proc(name, code) { ui.message(self.win, "It did not start", say.fill("{1} ended at once, with the code {2}.", [name, code]), "error") }
         win.on_close := proc() { self.end() }
@@ -238,6 +244,7 @@ class Manager {
             ui.line()
         ]
         for i, p in self.list_of_places { append(out, ui.item(p[0], i == 0 ? "Alt+Home" : "", self.goer(i))) }
+        if self.o.network != none { out := [*out, ui.line(), ui.item("Network folders...", "", self.o.network)] }
         return out
     }
     proc goer(i) { return proc() { self.go_place(i) } }
@@ -282,7 +289,11 @@ class Manager {
     proc start(text, here) {
         self.at.path := here
         self.go_typed(text)
-        if self.at.what == "" { self.go({what: "folder", path: self.o.home}) }
+        if self.at.what == "" {
+            alloc far := self.far.path
+            self.go({what: "folder", path: self.o.home})
+            if far != "" { self.go_typed(far) }
+        }
         self.before := []
         self.tell_all()
         return none
@@ -315,7 +326,7 @@ class Manager {
         alloc was := self.at
         if to == "" { return none }
         self.go({what: "folder", path: to})
-        if was.what == "folder" { self.table.pick_paths([was.path]) }
+        if was.what == "folder" { self.pick([was.path]) }
         return none
     }
     # The folder that go_up() goes to, "" for none.
@@ -327,6 +338,9 @@ class Manager {
         self.search := none
         alloc other := place.what != self.at.what
         self.at := place
+        # whoever has gone somewhere else does not want to be taken away from there
+        if self.far.busy() and self.far.path != place.path { self.far.stop() }
+        self.distant := place.what == "folder" and self.far.has(place.path)
         if other { self.table.show_as(place.what) }
         self.table.roll_to(0)
         self.table.fill([])
@@ -340,8 +354,9 @@ class Manager {
         self.where.set_text(place.what == "bin" ? "" : place.path)
         self.where.hint := place.what == "bin" ? say.of("The bin") : ""
         self.where.set_bad("")
+        self.late := {picked: [], top: has_key(place, "top") ? place.top : 0}
         self.again()
-        if has_key(place, "picked") and length(place.picked) > 0 { self.table.pick_paths(place.picked) }
+        if has_key(place, "picked") and length(place.picked) > 0 { self.pick(place.picked) }
         if has_key(place, "top") { self.table.roll_to(place.top) }
         self.mark_place()
         self.win.set_title(self.title() + " - " + say.of(NAME))
@@ -364,6 +379,7 @@ class Manager {
     }
     proc go_typed(text) {
         alloc p := sys.typed(str.trim(text), self.at.what == "bin" ? self.o.home : self.at.path, self.o.home)
+        if not self.far.ready(p, proc() { return self.go_typed(p) }) { return self.tell("Waiting for an answer…", "text") }
         alloc look := sys.look_through(p)
         if look.kind == "dir" { return self.go({what: "folder", path: p}) }
         if look.kind == "" {
@@ -373,13 +389,25 @@ class Manager {
             return none
         }
         self.go({what: "folder", path: sys.parent(p)})
-        self.table.pick_paths([p])
+        self.pick([p])
+        return none
+    }
+
+    # Choose these, now or when they are there.
+    proc pick(paths) {
+        if self.far.busy() { self.late.picked := paths }
+        self.table.pick_paths(paths)
         return none
     }
 
     # Read again what is shown.
     proc again() {
         alloc t := self.table
+        if self.at.what == "folder" and not self.far.ready(self.at.path, proc() { return self.arrived() }) {
+            t.empty := say.of("Waiting for an answer…")
+            t.damage()
+            return none
+        }
         # before the reading: what changes meanwhile is then seen later
         alloc began := time_ms()
         self.stamp := self.stamp_of()
@@ -400,12 +428,23 @@ class Manager {
             try {
                 rows2 := listing.read(self.at.path, self.hidden)
             } except e {
-                t.empty := is_dir(self.at.path) ? "This folder cannot be read" : "This folder is gone"
+                t.empty := self.distant and not str.contains(f"{e}", "(os error 2)") ? say.fill("{1} does not answer", [self.short(self.at.path)]) :
+                    is_dir(self.at.path) ? "This folder cannot be read" : "This folder is gone"
             }
             t.fill(rows2)
         }
+        if self.distant { self.room_text := self.room_here() }
         self.fresh := began - self.stamp[0] < 2100 and time_ms() - began < 500
         self.tell_all()
+        return none
+    }
+    # The other computer has answered.
+    proc arrived() {
+        self.again()
+        if self.far.busy() { return none }
+        if length(self.late.picked) > 0 { self.table.pick_paths(self.late.picked) }
+        if self.late.top > 0 { self.table.roll_to(self.late.top) }
+        self.late := {picked: [], top: 0}
         return none
     }
     # When what is shown has changed last: a list of times, the latest first.
@@ -422,6 +461,17 @@ class Manager {
     # Another program may have changed what is shown.
     proc look_again() {
         self.opener.listen()
+        if self.distant {
+            if not self.far.busy() and self.far.ask(self.at.path, 0, proc() {
+                self.tell_all()
+                return self.look_again()
+            }) { return self.compare() }
+            if self.far.is_long() { self.tell(say.fill("{1} does not answer", [self.short(self.at.path)]), "danger") }
+            return none
+        }
+        return self.compare()
+    }
+    proc compare() {
         # The clock of a disk can be coarse, 2 seconds on a USB stick: a
         # change right after the reading may have left the same time.
         if self.fresh or self.stamp_of() != self.stamp { self.again() }
@@ -488,15 +538,16 @@ class Manager {
         self.tell(text, "text")
         # how many are chosen is said in the table
         if length(items) > 0 or self.search != none and self.search.over == false { self.says.news := "" }
-        alloc free := ""
-        if self.at.what != "bin" {
-            try { free := say.fill("{1} free", [files.size_text(disk_space(self.at.path).free)]) } except e { }
-        }
-        self.room.set_text(free)
+        # the one of another computer is asked only when the folder is read
+        self.room.set_text(self.at.what == "bin" ? "" : self.distant ? self.room_text : self.room_here())
         self.back_button.enable(length(self.before) > 0)
         self.forward_button.enable(length(self.after) > 0)
         self.up_button.enable(self.above() != "")
         return none
+    }
+
+    proc room_here() {
+        try { return say.fill("{1} free", [files.size_text(disk_space(self.at.path).free)]) } except e { return "" }
     }
 
     # --- opening ------------------------------------------------------------------
@@ -979,6 +1030,7 @@ class Manager {
     proc end() {
         if self.ended { return none }
         self.ended := true
+        self.far.stop()
         for j in self.jobs {
             j.job.stop()
             loop j.job.step(1000) { }

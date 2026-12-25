@@ -90,6 +90,18 @@ With `*` or `?` in it, a word is the pattern of a whole name: `*.txt`.
 "Search in the files too", in the View menu, finds texts by what is in
 them.
 
+## Folders of other computers
+
+Those that are open below `/net` ([`tools/folders`](../../folders/README.md)) stand at the left,
+and "Network folders..." in the menu Go opens the window that opens and closes them. They work
+like any other folder, with one difference: the computer behind them may be slow or gone. So
+what is in one is found out by a second process (`far.omg`), and the window never waits for it.
+After five seconds without an answer it says so, and goes on trying.
+
+This holds for looking at them. Copying, throwing away and searching there still happen in the
+window, and stop it for as long as the other computer takes, at most 20 seconds at a time.
+A file that is thrown away goes to a bin in that folder, as on every other disk.
+
 ## What opens a file
 
 1. The program that somebody has chosen for this kind of file: "Open
@@ -134,6 +146,7 @@ another disk, all of it stays where it was, beside the copy.
 | `about.omg` | the properties: whose a file is, and who may do what with it |
 | `manager.omg` | the window: places, menus, going about, what is done on which key |
 | `listing.omg` | the table of files |
+| `far.omg` | what is in a folder of another computer, by a second process |
 | `ask.omg` | the questions: a name, something in the way, which program |
 | `jobs.omg` | copying, moving, throwing away and deleting, in small pieces, and taking them back |
 | `archive.omg` | unpacking and compressing, by a second process |
