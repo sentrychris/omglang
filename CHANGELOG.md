@@ -69,7 +69,8 @@ requests have the rest.
   sticks when they are plugged in (#149).
 - Drivers for NVMe, USB, HD Audio and Intel's e1000 network cards, UEFI
   start, ACPI, all of the memory; TCP/IP with sockets for programs (#149).
-- **OMG OS starts into the desktop made of programs.** One command,
+- **OMG OS starts into the desktop made of programs** (#156, as everything
+  about the desktop below). One command,
   [`build_system.omg`](tools/os/README.md#all-of-the-system), puts the
   kernel, the desktop, all applications, the commands and the compiler on
   one disk, and a test uses that system as a person would.
@@ -131,6 +132,9 @@ requests have the rest.
 
 ### Fixed
 
+- The boot checks of OMG OS hold on computers that stand still for moments,
+  which failed one run in a few. They found a processor core that stopped
+  taking interrupts, and a sleep without an end that ended at once (#159).
 - Of several servers that started at the same moment on one socket file, a
   later one could take it from an earlier one (#154).
 - An import that was first met inside a proc crashed the program or left
