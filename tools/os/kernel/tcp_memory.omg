@@ -1,0 +1,263 @@
+# tools/os/kernel/tcp_memory.omg
+#
+# The two buffers of a connection (raw-mode x86-64): what the program has sent and the
+# other side has not acknowledged, and what has come in and the program has not read.
+#
+# A buffer is a ring whose length is a power of two. There is one only while there is
+# something in it, and for a second after that. It begins small and grows with what is
+# in it. So ten thousand connections where little happens take little memory, and one
+# that brings a large file from far away can have megabytes on their way.
+#
+# How much there may be depends on how much gets through in the time that an answer
+# takes. For sending that is what may be on its way at once, times two (TK_CWND). For
+# receiving nobody tells us: we look at how much the program reads in a round trip, and
+# let the other side send twice that in the next one.
+#
+# Behind the data in the buffer for sending is the list of segments (tcp_loss.omg).
+
+alloc TCP_BUF_LEAST     := 4096            # and then four times as much, and so on, up to
+alloc TCP_BUF_MOST      := 4194304
+alloc TCP_TX_FIRST      := 65536           # how much may be in one to begin with
+alloc TCP_RX_FIRST      := 131072
+alloc TCP_LOCAL_MOST    := 1048576         # between programs on this machine more is no use
+alloc TCP_ROUNDING      := 128             # 1 << TCP_RX_SCALE
+alloc TCP_MEMORY_SHARE  := 4               # part of the memory that all of them may take
+
+alloc tcp_memory        := 0               # what they have now
+alloc tcp_memory_most   := 0
+
+# === Rings ==================================================================
+
+proc ring_put(buf, size, at, src, len) {
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    mem_copy(buf + at, src, first)
+    if len > first {
+        mem_copy(buf, src + first, len - first)
+    }
+    return 0
+}
+
+proc ring_get(buf, size, at, dst, len) {
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    mem_copy(dst, buf + at, first)
+    if len > first {
+        mem_copy(dst + first, buf, len - first)
+    }
+    return 0
+}
+
+# The same for memory of a program, if `space` is not 0. They return how many bytes they
+# could move: not all when some of its pages are not there (uvm_copy_there).
+proc ring_fill(buf, size, at, space, src, len) {
+    if space == 0 {
+        ring_put(buf, size, at, src, len)
+        return len
+    }
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    alloc n := uvm_copy_there(space, buf + at, src, first, UVM_READ)
+    if n == first and len > first {
+        n += uvm_copy_there(space, buf, src + first, len - first, UVM_READ)
+    }
+    return n
+}
+
+proc ring_empty(buf, size, at, space, dst, len) {
+    if space == 0 {
+        ring_get(buf, size, at, dst, len)
+        return len
+    }
+    at := at & (size - 1)
+    alloc first := min2(len, size - at)
+    alloc n := uvm_copy_there(space, buf + at, dst, first, UVM_WRITE)
+    if n == first and len > first {
+        n += uvm_copy_there(space, buf, dst + first, len - first, UVM_WRITE)
+    }
+    return n
+}
+
+# === How Long =================================================================
+
+# A new ring for `len` bytes and the `extra` behind it, or 0.
+proc tcp_ring_new(len, extra) {
+    if tcp_memory + len + extra > tcp_memory_most {
+        return 0
+    }
+    alloc buf := kmalloc(len + extra)
+    if buf != 0 { tcp_memory += len + extra }
+    return buf
+}
+
+# How long a ring has to be that holds this much, when it has `size` now.
+proc tcp_ring_size(size, upto) {
+    size := max2(size, TCP_BUF_LEAST)
+    loop size < upto { size := size << 2 }
+    return size
+}
+
+# Copy the ring `old` into a longer one, so that everything is at the same place in the
+# stream. `at` is where it begins.
+proc tcp_ring_move(new, new_size, old, size, at) {
+    alloc from := at & (size - 1)
+    ring_put(new, new_size, at, old + from, size - from)
+    return ring_put(new, new_size, at + size - from, old, from)
+}
+
+# See that the buffer for receiving has room for `upto` bytes. Returns 0 when it cannot.
+proc tcp_rx_need(sk, upto) {
+    alloc size := tk(sk, TK_RX_SIZE)
+    if upto <= size {
+        return 1
+    }
+    alloc new_size := tcp_ring_size(size, upto)
+    alloc new := 0
+    if new_size <= TCP_BUF_MOST { new := tcp_ring_new(new_size, 0) }
+    if new == 0 {
+        # There is no use in telling the other side that it may send more.
+        tk_set(sk, TK_RX_MOST, max2(size, TCP_BUF_LEAST))
+        return 0
+    }
+    if size != 0 {
+        tcp_ring_move(new, new_size, tk(sk, TK_RX_BUF), size, tk(sk, TK_RX_START))
+        kfree(tk(sk, TK_RX_BUF))
+        tcp_memory -= size
+    }
+    tk_set(sk, TK_RX_BUF, new)
+    return tk_set(sk, TK_RX_SIZE, new_size) == 0
+}
+
+# The same for the one for sending, with its list of segments.
+proc tcp_tx_need(sk, upto) {
+    alloc size := tk(sk, TK_TX_SIZE)
+    if upto <= size {
+        return 1
+    }
+    alloc new_size := tcp_ring_size(size, upto)
+    alloc new := 0
+    if new_size <= TCP_BUF_MOST { new := tcp_ring_new(new_size, seg_bytes(new_size)) }
+    if new == 0 {
+        return 0
+    }
+    if size != 0 {
+        tcp_ring_move(new, new_size, tk(sk, TK_TX_BUF), size, tk(sk, TK_TX_START))
+        alloc i := 0
+        loop i < tk(sk, TK_SEG_COUNT) {
+            __memcpy64(new + new_size + i * SEG_SIZE, seg_at(sk, i), SEG_SIZE >> 3)
+            i += 1
+        }
+        tk_set(sk, TK_SEG_HEAD, 0)
+        kfree(tk(sk, TK_TX_BUF))
+        tcp_memory -= size + seg_bytes(size)
+    }
+    tk_set(sk, TK_TX_BUF, new)
+    return tk_set(sk, TK_TX_SIZE, new_size) == 0
+}
+
+proc tcp_rx_drop(sk) {
+    kfree(tk(sk, TK_RX_BUF))
+    tcp_memory -= tk(sk, TK_RX_SIZE)
+    tk_set(sk, TK_RX_BUF, 0)
+    return tk_set(sk, TK_RX_SIZE, 0)
+}
+
+proc tcp_tx_drop(sk) {
+    tcp_tx_empty(sk)
+    if tk(sk, TK_TX_SIZE) != 0 { tcp_memory -= tk(sk, TK_TX_SIZE) + seg_bytes(tk(sk, TK_TX_SIZE)) }
+    kfree(tk(sk, TK_TX_BUF))
+    tk_set(sk, TK_TX_BUF, 0)
+    tk_set(sk, TK_TX_LEN, 0)
+    return tk_set(sk, TK_TX_SIZE, 0)
+}
+
+# Nothing is on its way any more, and nothing waits to be sent.
+proc tcp_tx_done(sk) {
+    tcp_tx_empty(sk)
+    return tcp_calm(sk)
+}
+
+proc tcp_tx_empty(sk) {
+    seg_forget_all(sk)
+    tk_set(sk, TK_LOSS_AT, 0)
+    return tk_set(sk, TK_PROBE_AT, 0)
+}
+
+# One of them is empty. More will most likely follow soon, so look again a little later.
+proc tcp_calm(sk) {
+    if tcp_memory > tcp_memory_most // 2 {
+        return tcp_on_calm(sk)
+    }
+    if tk(sk, TK_CALM_AT) != 0 {
+        return tk_set(sk, TK_CALM_AT, pit_ticks + pit_hz)
+    }
+    return tcp_at(sk, TK_CALM_AT, pit_ticks + pit_hz)
+}
+
+proc tcp_on_calm(sk) {
+    tk_set(sk, TK_CALM_AT, 0)
+    if tk(sk, TK_RX_LEN) == 0 and tk(sk, TK_GAPS) == 0 and tk(sk, TK_RX_SIZE) != 0 { tcp_rx_drop(sk) }
+    if tk(sk, TK_TX_LEN) == 0 and tk(sk, TK_TX_SIZE) != 0 { tcp_tx_drop(sk) }
+    return 0
+}
+
+# === How Much =================================================================
+
+# The most that a connection can ever have in one buffer.
+proc tcp_buf_most(sk) {
+    if addr_is_ours(sk + SK_RADDR) {
+        return TCP_LOCAL_MOST
+    }
+    return min2(TCP_BUF_MOST, tcp_memory_most // 8)
+}
+
+# How much may wait in the buffer for sending.
+proc tcp_tx_most(sk) {
+    alloc most := tk(sk, TK_TX_MOST)
+    if (tk(sk, TK_FIXED) & 1) == 0 and 2 * tk(sk, TK_CWND) > most and tcp_memory < tcp_memory_most // 2 {
+        most := max2(most, min2(2 * tk(sk, TK_CWND), tcp_buf_most(sk)))
+        tk_set(sk, TK_TX_MOST, most)
+    }
+    return most
+}
+
+# The program has read `n` bytes. If that is more in one round trip than ever before, the
+# window may be what holds the other side up.
+proc tcp_was_read(sk, n) {
+    alloc bytes := tk(sk, TK_READ_BYTES) + n
+    tk_set(sk, TK_READ_BYTES, bytes)
+    alloc round := __lsr(tk(sk, TK_SRTT), 3)
+    if round == 0 { round := 100_000 }
+    alloc now := tcp_us()
+    if now - tk(sk, TK_READ_SINCE) < round {
+        return 0
+    }
+    alloc best := tk(sk, TK_READ_BEST)
+    if bytes > best and now - tk(sk, TK_READ_SINCE) < 4 * round and (tk(sk, TK_FIXED) & 2) == 0 {
+        alloc want := 2 * bytes + 16 * tk(sk, TK_MSS)
+        if best > 0 { want += __udiv(want * 2 * min2(bytes - best, best), best) }
+        if want > tk(sk, TK_RX_MOST) and tcp_memory < tcp_memory_most // 2 {
+            tk_set(sk, TK_RX_MOST, max2(tk(sk, TK_RX_MOST), min2(want, tcp_buf_most(sk))))
+        }
+        tk_set(sk, TK_READ_BEST, bytes)
+    }
+    tk_set(sk, TK_READ_BYTES, 0)
+    tk_set(sk, TK_READ_SINCE, now)
+    return 0
+}
+
+# SO_SNDBUF and SO_RCVBUF: as on Linux the program gets twice what it asks for, within
+# limits, and then it stays that way.
+proc stream_buffer(sk, receiving, n) {
+    net_acquire()
+    n := min2(max2(n, 0), UDP_QUEUE_MAX) * 2
+    if receiving {
+        tk_set(sk, TK_RX_MOST, max2(n, 2304))
+        tk_set(sk, TK_FIXED, tk(sk, TK_FIXED) | 2)
+    } else {
+        tk_set(sk, TK_TX_MOST, max2(n, 4608))
+        tk_set(sk, TK_FIXED, tk(sk, TK_FIXED) | 1)
+        net_event_at(sk)
+    }
+    return net_release()
+}
