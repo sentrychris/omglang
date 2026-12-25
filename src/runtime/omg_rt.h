@@ -4505,17 +4505,29 @@ static Value omg_builtin_executable_path(void) {
 #endif
 }
 
+/* The next byte of stdin, or EOF. On macOS a program that was stopped while
+ * it waited for the terminal finds its read broken off when it goes on:
+ * that is no end of the input. */
+static int omg_stdin_byte(void) {
+    for (;;) {
+        errno = 0;
+        int c = fgetc(stdin);
+        if (c != EOF || !ferror(stdin) || errno != EINTR) return c;
+        clearerr(stdin);
+    }
+}
+
 /* stdin_readline(): read one line from stdin (no trailing newline).
  * Returns `false` on EOF (same convention as read_file). Used by the
  * OMG-native REPL. */
 static Value omg_builtin_stdin_readline(void) {
-    /* Grow buffer dynamically. fgetc loop is simple and portable. */
+    /* Grow buffer dynamically. One byte at a time is simple and portable. */
     size_t cap = 256, len = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     int c;
     int saw_anything = 0;
-    while ((c = fgetc(stdin)) != EOF) {
+    while ((c = omg_stdin_byte()) != EOF) {
         saw_anything = 1;
         if (c == '\n') break;
         if (len + 1 >= cap) {
@@ -4776,7 +4788,7 @@ static Value omg_builtin_stdin_read(void) {
     char *buf = (char *)malloc(cap);
     if (!buf) { fprintf(stderr, "out of memory\n"); exit(1); }
     int c;
-    while ((c = fgetc(stdin)) != EOF) {
+    while ((c = omg_stdin_byte()) != EOF) {
         if (len + 1 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
@@ -4797,7 +4809,7 @@ static Value omg_builtin_stdin_read_bytes(void) {
     v.tag = OMG_BYTES;
     v.v.y = omg_bytes_alloc(0);
     int c;
-    while ((c = fgetc(stdin)) != EOF) {
+    while ((c = omg_stdin_byte()) != EOF) {
         omg_bytes_push(v.v.y, (unsigned char)c);
     }
     return v;
@@ -6640,6 +6652,14 @@ static Value omg_builtin_chmod(Value path, Value mode) {
         omg_panicf("ValueError", "cannot chmod '%s': no such file", full);
     }
 #else
+#ifndef __linux__
+    /* A name in a folder that is a link: Linux refuses, macOS changes the
+     * mode of the link itself, which nothing ever looks at. */
+    struct stat st;
+    if (at != OMG_HERE && fstatat(at, full, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) {
+        omg_panicf("ValueError", "cannot chmod '%s': it is a link", full);
+    }
+#endif
     if (fchmodat(at, full, (mode_t)mode.v.i, OMG_NO_FOLLOW(at)) != 0) {
         omg_panicf("ValueError", "cannot chmod '%s': %s (os error %d)",
                    full, strerror(errno), errno);
