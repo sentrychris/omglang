@@ -126,8 +126,11 @@ else
     echo 32 > "$DT/sys/class/graphics/fb0/bits_per_pixel"
     echo 1664 > "$DT/sys/class/graphics/fb0/stride"
     : > "$DT/dev/fb0"
-    mkfifo "$DT/dev/input/event0" "$DT/dev/input/event1"
-    exec 7<> "$DT/dev/input/event0" 8<> "$DT/dev/input/event1"
+    # The keyboard, the mouse, and a touchpad: what that says is no place on the screen.
+    mkfifo "$DT/dev/input/event0" "$DT/dev/input/event1" "$DT/dev/input/event2"
+    mkdir -p "$DT/sys/class/input/event2/device"
+    echo 5 > "$DT/sys/class/input/event2/device/properties"
+    exec 7<> "$DT/dev/input/event0" 8<> "$DT/dev/input/event1" 6<> "$DT/dev/input/event2"
     source tests/desktop/evdev.sh
     rm -f "$DT/one"
     : > "$DT/screen.out"
@@ -146,11 +149,21 @@ else
         evdev 2 8 -1; evdev 0 0 0                                     # the wheel
     } >&8
     {
+        evdev 3 0 30000; evdev 3 1 30000; evdev 0 0 0
+    } >&6
+    sleep 0.3
+    {
+        # a tablet's pointer, at 120, 100 on the screen, and a click there
+        evdev 1 272 1; evdev 3 0 9855; evdev 3 1 10959; evdev 0 0 0
+        evdev 1 272 0; evdev 0 0 0
+    } >&8
+    sleep 0.3
+    {
         evdev 1 42 1; evdev 1 30 1; evdev 1 30 2; evdev 1 30 0; evdev 1 42 0   # Shift and a, which repeats
         evdev 1 35 1; evdev 1 35 0                                             # h
     } >&7
     wait "$dt_pid"
-    exec 7>&- 8>&-
+    exec 7>&- 8>&- 6>&-
     assert_eq "a screen of its own: what the server says" \
         "$(printf '%s\n' ready "one: 200x100 at 100,85 front")" "$(cat "$DT/screen.out")"
     assert_eq "mouse and keyboard come from the devices" \
