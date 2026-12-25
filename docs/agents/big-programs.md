@@ -257,6 +257,9 @@ bin/omg --build tools/desktop/shell/shell.omg omg-shell
 - Everything that arrives from a program is untrusted: check lengths and
   who owns a window before using them. The random requests in the suite
   find what was forgotten; `protocol SEED ROUNDS` runs more of them.
+- What the keys write is tested without a server, for every keyboard:
+  `tests/desktop/keys.omg`. `server/layouts.omg` and `marks.omg` are
+  written by `server/make_layouts.omg`; change that and run it again.
 - The shell is tested by what a screen reader would say about it:
   `omg-shell --outline FILE`, and `until file FILE TEXT` in a script. Its
   windows are the toolkit's; `shell/host.omg` puts them on the screen.

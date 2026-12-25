@@ -14,6 +14,8 @@
 #   screen    the server with a screen, a mouse and a keyboard of its own
 #             (--screen), which here are a file and two pipes with the
 #             formats of Linux.
+#   keyboards dead keys, Caps Lock and a second alphabet, as a program is
+#             told of them. All keyboards, without a server, are in keys.omg.
 #   nested    the server in a window of another one, which is how
 #             `--window` works on any desktop.
 #
@@ -81,6 +83,14 @@ else
         "$(cat tests/desktop/user.expected)" "$(cat "$DT/user.out")"
     assert_eq "what the first program was told" "$(cat tests/desktop/one.expected)" "$(dt_told "$DT/one")"
     assert_eq "what the second program was told" "$(cat tests/desktop/two.expected)" "$(dt_told "$DT/two")"
+
+    dt_build keys tests/desktop/keys.omg
+    assert_eq "every character of every keyboard, and what dead keys make" \
+        "$(cat tests/desktop/keys.expected)" "$("$DT/keys" 2>&1)"
+    dt_run keyboards "$DT/server"
+    assert_eq "keyboards: what the server says" "" "$(cat "$DT/keyboards.out")"
+    assert_eq "keyboards: what the program was told" "$(cat tests/desktop/typed.expected)" "$(dt_told "$DT/ktwo")"
+    assert_eq "keyboards: and the one behind it" "$(printf '%s\n' "[key, e, 0]" "[keyup, e, 0]" "[close]")" "$(dt_told "$DT/kone")"
 
     printf '#!/bin/sh\nexec "%s" > "%s" 2>&1\n' "$DT/protocol" "$DT/protocol.said" > "$DT/protocol.sh"
     chmod +x "$DT/protocol.sh"
