@@ -624,7 +624,7 @@ osb_picture() {
 # to first.res.
 osb_first() {
     osb_start first "$OSB_W/first.img" -snapshot "${osb_audio[@]}"
-    osb_seen "the kernel starts /bin/init" '^\[OMG-OS\] Started /bin/init$'
+    osb_seen "the kernel starts /bin/init" '^\[OMG-OS\] Starting /bin/init$'
     osb_seen "and says when it has ended" '^\[OMG-OS\] /bin/init has ended, exit code 7$'
     osb_stop
     osb_start first-term "$OSB_W/first.img" -snapshot "${osb_audio[@]}" \
@@ -918,10 +918,10 @@ osb_first > "$OSB_W/first.res"
 osb_log="$OSB_W/first.log"
 osb_report first 6
 assert_eq "it is process 1, and only exit ends it" "$(cat tests/fixtures/os/uinit.expected)" \
-    "$(tr -d '\r' < "$osb_log" | sed -n '/^\[OMG-OS\] Started/,/^\[OMG-OS\] .bin.init has ended/{/^\[/!p}')"
+    "$(tr -d '\r' < "$osb_log" | sed -n '/^\[OMG-OS\] Starting/,/^\[OMG-OS\] .bin.init has ended/{/^\[/!p}')"
 osb_log="$OSB_W/first-term.log"
 assert_eq "no program is left after it" "" "$(osb_shown ps | grep init | grep -v DEAD)"
-assert_eq "with init=none it was not started" "" "$(grep 'Started\|init (pid' "$OSB_W/first-none.log")"
+assert_eq "with init=none it was not started" "" "$(grep 'Starting\|init (pid' "$OSB_W/first-none.log")"
 assert_eq "no fault was the kernel's" "" \
     "$(grep -h '^\[FAULT\]\|^\[PANIC\]' "$OSB_W/first.log" "$osb_log" "$OSB_W/first-none.log")"
 }
