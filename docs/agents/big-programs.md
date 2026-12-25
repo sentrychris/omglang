@@ -572,6 +572,21 @@ Printing ([`tools/print/`](../../tools/print/README.md)):
   are in English.
 - Suites: `tests/run.sh print`, `reader` (its script `print`), `edit`, `pictures`.
 
+Folders of other computers ([`tools/folders/`](../../tools/folders/README.md),
+[ADR 31](../adr/0031-folders-of-other-computers.md)):
+
+- Who answers the kernel never waits for anything but `tcp_poll` in `serve.omg`. A new
+  question to the other computer gets a proc for its answer (`then`), also for the error.
+- Each `then` is called once. `fuse.omg` stops the program when one is called twice or a number is unknown.
+- What the other computer sends is not to be trusted: lengths are looked at before they are
+  used (`smb/wire.omg`). `damaged.omg` feeds it thousands of damaged answers.
+- Root's part (`root.omg`) must not look into anything that comes from there.
+- What the programs say is English and simple, and `window/texts.omg` turns it into the user's
+  language. A new sentence gets a line there.
+- `tests/folders/calls.omg` makes, moves and removes files at random where it stands. Never
+  start it outside an empty directory.
+- Suites: `tests/run.sh folders`, `files`, `reader` (its script `network`).
+
 The system monitor ([`monitor/`](../../tools/apps/monitor/README.md)) and
 the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
 
