@@ -1,0 +1,1158 @@
+;;;omg
+
+# tools/apps/term/screen.omg
+#
+# What a terminal shows: cells with letters and colours, changed by the
+# bytes that a program writes. It speaks the language of xterm, as far as
+# programs use it. Nothing here draws, starts a program or knows the
+# time: view.omg shows it, and a test can feed it anything.
+#
+#     alloc s := screen.Screen(24, 80)
+#     s.feed(string_bytes("\x1b[31mred"))
+#     s.rows[0].cells              # [114, 101, 100, 32, ...]
+#     s.answer := proc(text) { ... }   # what the program wants to be told
+#
+# A row is {cells, looks, wrapped}. A cell is a character; WIDE_TAIL
+# behind one that takes two cells; or below zero the number of a list in
+# `joined`, for a letter with marks on it. A look is one Int: the colour
+# of the letter, the one behind it, and what else there is to it.
+
+import "../../lib/utf8.omg" as utf8
+import "width.omg" as width
+
+alloc WIDE_TAIL := 0
+# A colour is 0 for the terminal's own, 1 to 256 for one of the palette,
+# or RGB + 0xRRGGBB.
+alloc RGB := 1 << 24
+alloc COLOR := (1 << 25) - 1
+alloc BEHIND := 25                 # how far the colour behind the letter is shifted
+alloc BOLD := 1 << 50
+alloc DIM := 1 << 51
+alloc ITALIC := 1 << 52
+alloc UNDER := 1 << 53
+alloc INVERSE := 1 << 54
+alloc HIDDEN := 1 << 55
+alloc STRIKE := 1 << 56
+
+alloc MOST_BACK := 10000           # rows that are kept after they have left at the top
+
+# How the bytes are being read.
+alloc GROUND := 0
+alloc ESCAPE := 1                  # after ESC
+alloc BETWEEN := 2                 # after ESC and one of " to /
+alloc CSI := 3                     # after ESC [
+alloc STRING := 4                  # after ESC ], ESC P and the like
+alloc STRING_END := 5              # and ESC inside of that
+
+# The line drawing characters, for ` to ~.
+alloc LINES := [
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0xB0, 0xB1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA,
+    0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265, 0x3C0, 0x2260, 0xA3, 0xB7
+]
+
+proc new_row(w, look) { return {cells: list_repeat(32, w), looks: list_repeat(look, w), wrapped: false} }
+
+class Screen {
+    alloc back := []               # rows that have left at the top, the oldest first
+    alloc gone := 0                # how many of those were forgotten since
+    alloc other := none            # the rows and the caret of the main screen while the second one is shown
+    alloc x := 0
+    alloc y := 0
+    alloc late := false            # a letter was written into the last column: the next one goes below
+    alloc look := 0
+    alloc top := 0                 # the rows that scroll
+    alloc bottom := 0
+    alloc kept := none             # what ESC 7 has saved
+    alloc sets := [false, false]   # is G0, is G1 the one for line drawing?
+    alloc set := 0
+    alloc joined := []             # letters with their marks
+    alloc title := ""
+    alloc bells := 0
+    alloc answer := none           # proc(text): for the program to read
+    alloc touched := []            # which rows look different since somebody has set them to false
+    alloc all_touched := true      # or all of them do
+    alloc last := 32               # the last letter, to be repeated
+
+    # what programs switch on and off
+    alloc wraps := true
+    alloc inserts := false
+    alloc in_region := false       # rows are counted from `top`
+    alloc newline := false         # a line feed goes to the first column as well
+    alloc caret_shown := true
+    alloc caret_shape := 0         # 0 to 2 a block, 3 and 4 a line below, 5 and 6 one before
+    alloc app_keys := false        # arrows are ESC O A
+    alloc app_pad := false
+    alloc reversed := false
+    alloc mouse := 0               # 0, or 9, 1000, 1002, 1003: which movements the program wants to know
+    alloc mouse_sgr := false
+    alloc tells_focus := false
+    alloc brackets_paste := false
+    alloc holds := false           # nothing is to be drawn until the program has finished a picture
+
+    # reading
+    alloc state := 0
+    alloc need := 0                # bytes that a character still lacks
+    alloc code := 0
+    alloc least := 0
+    alloc params := []             # what stands between ESC [ and the letter, as bytes
+    alloc kind := 0                # the byte that began a string, or that came between
+    alloc text := []               # the string
+
+    proc init(h, w) {
+        self.h := h
+        self.w := w
+        self.reset()
+    }
+    proc reset() {
+        self.rows := [new_row(self.w, 0) for i in 0..self.h]
+        self.other := none
+        self.x := 0
+        self.y := 0
+        self.late := false
+        self.look := 0
+        self.top := 0
+        self.bottom := self.h - 1
+        self.kept := none
+        self.sets := [false, false]
+        self.set := 0
+        self.wraps := true
+        self.inserts := false
+        self.in_region := false
+        self.newline := false
+        self.caret_shown := true
+        self.caret_shape := 0
+        self.app_keys := false
+        self.app_pad := false
+        self.reversed := false
+        self.mouse := 0
+        self.mouse_sgr := false
+        self.tells_focus := false
+        self.brackets_paste := false
+        self.holds := false
+        self.stops := self.new_stops(self.w)
+        self.touch_all()
+        return none
+    }
+    proc new_stops(w) { return [i % 8 == 0 for i in 0..w] }
+    proc touch_all() {
+        self.touched := list_repeat(true, self.h)
+        self.all_touched := true
+        return none
+    }
+    proc say(text) {
+        if self.answer != none { self.answer(text) }
+        return none
+    }
+
+    # --- reading ---
+
+    proc feed(b) {
+        alloc n := length(b)
+        alloc i := 0
+        loop i < n {
+            alloc c := b[i]
+            if self.state == GROUND {
+                if self.need > 0 {
+                    if c >= 0x80 and c < 0xC0 {
+                        self.code := (self.code << 6) | (c & 63)
+                        self.need -= 1
+                        if self.need == 0 {
+                            alloc cp := self.code
+                            self.put(cp < self.least or cp > 0x10FFFF or cp >= 0xD800 and cp < 0xE000 ? 0xFFFD : cp)
+                        }
+                        i += 1
+                        continue
+                    }
+                    self.need := 0
+                    self.put(0xFFFD)
+                }
+                if c >= 32 and c < 127 {
+                    alloc j := i + 1
+                    loop j < n and b[j] >= 32 and b[j] < 127 { j += 1 }
+                    self.put_plain(b, i, j)
+                    i := j
+                    continue
+                }
+                i += 1
+                if c < 32 {
+                    self.control(c)
+                } elif c >= 0xF0 and c < 0xF5 {
+                    self.begin(c & 7, 3, 0x10000)
+                } elif c >= 0xE0 and c < 0xF0 {
+                    self.begin(c & 15, 2, 0x800)
+                } elif c >= 0xC2 and c < 0xE0 {
+                    self.begin(c & 31, 1, 0x80)
+                } elif c != 127 {
+                    self.put(0xFFFD)
+                }
+                continue
+            }
+            i += 1
+            self.step(c)
+        }
+        return none
+    }
+    proc begin(code, need, least) {
+        self.code := code
+        self.need := need
+        self.least := least
+        return none
+    }
+
+    # A byte inside of a sequence.
+    proc step(c) {
+        alloc s := self.state
+        if s == STRING {
+            if c == 7 {
+                self.end_string()
+            } elif c == 27 {
+                self.state := STRING_END
+            } elif c == 24 or c == 26 {
+                self.state := GROUND
+            } elif length(self.text) < 4096 {
+                append(self.text, c)
+            }
+            return none
+        }
+        if s == STRING_END {
+            if c == 92 { return self.end_string() }
+            # it was cut short by another sequence
+            self.state := ESCAPE
+            s := ESCAPE
+        }
+        if c == 27 {
+            self.state := ESCAPE
+            return none
+        }
+        if c == 24 or c == 26 {
+            self.state := GROUND
+            return none
+        }
+        if c < 32 { return self.control(c) }
+        if c == 127 { return none }
+        if s == ESCAPE {
+            self.state := GROUND
+            if c == 91 {
+                self.params := []
+                self.state := CSI
+            } elif c == 93 or c == 80 or c == 88 or c == 94 or c == 95 {
+                self.kind := c
+                self.text := []
+                self.state := STRING
+            } elif c < 48 {
+                self.kind := c
+                self.state := BETWEEN
+            } else {
+                self.escape(c)
+            }
+        } elif s == BETWEEN {
+            if c < 48 { return none }
+            self.state := GROUND
+            if self.kind == 40 { self.sets[0] := c == 48 }
+            if self.kind == 41 { self.sets[1] := c == 48 }
+            if self.kind == 35 and c == 56 { self.fill_with_e() }
+        } elif c < 64 {
+            if length(self.params) < 256 { append(self.params, c) }
+        } else {
+            self.state := GROUND
+            self.command(c)
+        }
+        return none
+    }
+
+    proc control(c) {
+        if c == 13 {
+            self.x := 0
+            self.late := false
+        } elif c == 10 or c == 11 or c == 12 {
+            self.line_feed()
+            if self.newline { self.x := 0 }
+        } elif c == 8 {
+            if self.x > 0 { self.x -= 1 }
+            self.late := false
+        } elif c == 9 {
+            self.tab(1)
+        } elif c == 7 {
+            self.bells += 1
+        } elif c == 27 {
+            self.state := ESCAPE
+        } elif c == 14 {
+            self.set := 1
+        } elif c == 15 {
+            self.set := 0
+        }
+        return none
+    }
+    proc tab(n) {
+        self.late := false
+        loop n > 0 and self.x < self.w - 1 {
+            self.x += 1
+            if self.stops[self.x] { n -= 1 }
+        }
+        loop n < 0 and self.x > 0 {
+            self.x -= 1
+            if self.stops[self.x] { n += 1 }
+        }
+        return none
+    }
+
+    # --- letters ---
+
+    # Letters from 32 to 126, a whole run of them.
+    proc put_plain(b, i, j) {
+        if self.sets[self.set] or self.inserts {
+            loop i < j {
+                alloc c := b[i]
+                self.put(self.sets[self.set] and c >= 96 ? LINES[c - 96] : c)
+                i += 1
+            }
+            return none
+        }
+        self.last := b[j - 1]
+        alloc look := self.look
+        loop i < j {
+            if self.late {
+                if self.wraps { self.wrap() }
+                self.late := false
+            }
+            alloc row := self.rows[self.y]
+            alloc cells := row.cells
+            alloc looks := row.looks
+            alloc x := self.x
+            alloc room := self.w - x
+            alloc n := j - i < room ? j - i : room
+            if cells[x] == WIDE_TAIL and x > 0 { cells[x - 1] := 32 }
+            for k in 0..n {
+                cells[x + k] := b[i + k]
+                looks[x + k] := look
+            }
+            x += n
+            if x < self.w and cells[x] == WIDE_TAIL { cells[x] := 32 }
+            self.touched[self.y] := true
+            i += n
+            if x == self.w {
+                x -= 1
+                self.late := true
+                # without wrapping, only the last letter of the rest stays
+                if self.wraps == false and i < j { i := j - 1 }
+            }
+            self.x := x
+        }
+        return none
+    }
+    proc put(c) {
+        alloc n := width.of(c)
+        alloc row := self.rows[self.y]
+        if n == 0 { return self.join(c) }
+        if self.late {
+            if self.wraps {
+                self.wrap()
+                row := self.rows[self.y]
+            }
+            self.late := false
+        }
+        if n == 2 and self.x == self.w - 1 {
+            if self.wraps == false or self.w < 2 { return none }
+            self.clear_cells(self.y, self.x, self.w)
+            self.wrap()
+            row := self.rows[self.y]
+        }
+        if self.inserts { self.open_cells(n) }
+        alloc x := self.x
+        if row.cells[x] == WIDE_TAIL and x > 0 { row.cells[x - 1] := 32 }
+        row.cells[x] := c
+        row.looks[x] := self.look
+        if n == 2 {
+            row.cells[x + 1] := WIDE_TAIL
+            row.looks[x + 1] := self.look
+        }
+        x += n
+        if x < self.w and row.cells[x] == WIDE_TAIL { row.cells[x] := 32 }
+        if x >= self.w {
+            x := self.w - 1
+            self.late := true
+        }
+        self.x := x
+        self.last := c
+        self.touched[self.y] := true
+        return none
+    }
+    # On to the next row, which belongs to this one.
+    proc wrap() {
+        self.rows[self.y].wrapped := true
+        self.x := 0
+        return self.line_feed()
+    }
+    # A mark goes onto the letter before it.
+    proc join(c) {
+        alloc cells := self.rows[self.y].cells
+        alloc x := self.late ? self.x : self.x - 1
+        if x > 0 and cells[x] == WIDE_TAIL { x -= 1 }
+        if x < 0 { return none }
+        alloc was := cells[x]
+        alloc list := was < 0 ? self.joined[0 - was - 1] : [was]
+        if length(list) >= 8 { return none }
+        # the same letter with the same mark again and again takes one entry
+        alloc new := [*list, c]
+        alloc n := length(self.joined)
+        alloc at := -1
+        for k in (n > 32 ? n - 32 : 0)..n {
+            if self.joined[k] == new { at := k }
+        }
+        if at < 0 {
+            if n >= 1000000 { return none }
+            append(self.joined, new)
+            at := n
+        }
+        cells[x] := 0 - at - 1
+        self.touched[self.y] := true
+        return none
+    }
+
+    # --- rows ---
+
+    proc line_feed() {
+        self.late := false
+        if self.y == self.bottom {
+            self.scroll_up(self.top, 1)
+        } elif self.y < self.h - 1 {
+            self.y += 1
+        }
+        return none
+    }
+    # What is erased has the colour behind the letters that is set now.
+    proc blank() { return self.look & (COLOR << BEHIND) }
+    # n rows leave at `from`, and as many empty ones come in at the bottom.
+    proc scroll_up(from, n) {
+        alloc most := self.bottom - from + 1
+        if n > most { n := most }
+        alloc keeps := from == 0 and self.top == 0 and self.other == none
+        if keeps and self.bottom == self.h - 1 {
+            # most of what a terminal does all day: the first row is used
+            # again as the last one
+            alloc look := self.blank()
+            for k in 0..n {
+                alloc r := list_pop(self.rows, 0)
+                alloc m := r.wrapped ? self.w : used(r)
+                self.keep_row({cells: r.cells[0:m], looks: r.looks[0:m], wrapped: r.wrapped})
+                if look != 0 {
+                    r := new_row(self.w, look)
+                } else {
+                    alloc cells := r.cells
+                    alloc looks := r.looks
+                    for x in 0..m {
+                        cells[x] := 32
+                        looks[x] := 0
+                    }
+                    r.wrapped := false
+                }
+                append(self.rows, r)
+            }
+            self.all_touched := true
+            return none
+        }
+        for i in 0..n {
+            alloc row := list_pop(self.rows, from)
+            if keeps {
+                trim(row)
+                self.keep_row(row)
+            }
+        }
+        self.insert_rows(self.bottom - n + 1, n)
+        for y in from..self.bottom + 1 { self.touched[y] := true }
+        return none
+    }
+    proc scroll_down(from, n) {
+        alloc most := self.bottom - from + 1
+        if n > most { n := most }
+        for i in 0..n { list_pop(self.rows, self.bottom - i) }
+        self.insert_rows(from, n)
+        for y in from..self.bottom + 1 { self.touched[y] := true }
+        return none
+    }
+    proc insert_rows(at, n) {
+        alloc new := [new_row(self.w, self.blank()) for i in 0..n]
+        if at == length(self.rows) {
+            for r in new { append(self.rows, r) }
+        } else {
+            self.rows := [*self.rows[0:at], *new, *self.rows[at:]]
+        }
+        return none
+    }
+    proc keep_row(row) {
+        append(self.back, row)
+        if length(self.back) > MOST_BACK + 2000 {
+            self.gone += 2000
+            self.back := self.back[2000:]
+        }
+        return none
+    }
+    proc clear_cells(y, from, to) {
+        alloc row := self.rows[y]
+        alloc look := self.blank()
+        if to > self.w { to := self.w }
+        if from < to {
+            if from > 0 and row.cells[from] == WIDE_TAIL { row.cells[from - 1] := 32 }
+            if to < self.w and row.cells[to] == WIDE_TAIL { row.cells[to] := 32 }
+        }
+        for x in from..to {
+            row.cells[x] := 32
+            row.looks[x] := look
+        }
+        if to == self.w { row.wrapped := false }
+        self.touched[y] := true
+        return none
+    }
+    # n empty cells at the caret; what stood there moves to the right.
+    proc open_cells(n) {
+        alloc row := self.rows[self.y]
+        alloc x := self.x
+        if n > self.w - x { n := self.w - x }
+        if row.cells[x] == WIDE_TAIL and x > 0 {
+            row.cells[x - 1] := 32
+            row.cells[x] := 32
+        }
+        row.cells := [*row.cells[0:x], *list_repeat(32, n), *row.cells[x:self.w - n]]
+        row.looks := [*row.looks[0:x], *list_repeat(self.blank(), n), *row.looks[x:self.w - n]]
+        self.mend(row)
+        self.touched[self.y] := true
+        return none
+    }
+    proc close_cells(n) {
+        alloc row := self.rows[self.y]
+        alloc x := self.x
+        if n > self.w - x { n := self.w - x }
+        if row.cells[x] == WIDE_TAIL and x > 0 { row.cells[x - 1] := 32 }
+        if x + n < self.w and row.cells[x + n] == WIDE_TAIL { row.cells[x + n] := 32 }
+        row.cells := [*row.cells[0:x], *row.cells[x + n:], *list_repeat(32, n)]
+        row.looks := [*row.looks[0:x], *row.looks[x + n:], *list_repeat(self.blank(), n)]
+        self.touched[self.y] := true
+        return none
+    }
+    # A wide letter whose second half fell off at the right edge.
+    proc mend(row) {
+        alloc c := row.cells[self.w - 1]
+        if c != WIDE_TAIL and self.wide_at(c) { row.cells[self.w - 1] := 32 }
+        return none
+    }
+    proc wide_at(c) { return width.of(c < 0 ? self.joined[0 - c - 1][0] : c) == 2 }
+    proc fill_with_e() {
+        for y in 0..self.h { self.rows[y] := {cells: list_repeat(69, self.w), looks: list_repeat(0, self.w), wrapped: false} }
+        self.top := 0
+        self.bottom := self.h - 1
+        self.go(0, 0)
+        self.touch_all()
+        return none
+    }
+
+    # --- commands ---
+
+    proc go(y, x) {
+        self.y := y < 0 ? 0 : (y >= self.h ? self.h - 1 : y)
+        self.x := x < 0 ? 0 : (x >= self.w ? self.w - 1 : x)
+        self.late := false
+        return none
+    }
+    # The same with rows counted from the region, where that is wanted.
+    proc go_in(y, x) {
+        if self.in_region {
+            y += self.top
+            if y > self.bottom { y := self.bottom }
+        }
+        return self.go(y, x)
+    }
+    proc save() {
+        self.kept := {x: self.x, y: self.y, look: self.look, sets: self.sets[:], set: self.set, in_region: self.in_region, late: self.late}
+        return none
+    }
+    proc restore() {
+        alloc k := self.kept
+        if k == none {
+            self.look := 0
+            self.sets := [false, false]
+            self.set := 0
+            self.in_region := false
+            return self.go(0, 0)
+        }
+        self.go(k.y, k.x)
+        self.look := k.look
+        self.sets := k.sets[:]
+        self.set := k.set
+        self.in_region := k.in_region
+        self.late := k.late and self.x == self.w - 1
+        return none
+    }
+
+    proc escape(c) {
+        if c == 55 { return self.save() }                       # 7
+        if c == 56 { return self.restore() }                    # 8
+        if c == 68 { return self.line_feed() }                  # D
+        if c == 69 {                                            # E
+            self.x := 0
+            return self.line_feed()
+        }
+        if c == 72 {                                            # H
+            self.stops[self.x] := true
+            return none
+        }
+        if c == 77 {                                            # M
+            self.late := false
+            if self.y == self.top { return self.scroll_down(self.top, 1) }
+            if self.y > 0 { self.y -= 1 }
+            return none
+        }
+        if c == 90 { return self.say("\x1b[?62;22c") }          # Z
+        if c == 99 { return self.reset() }                      # c
+        if c == 61 { self.app_pad := true }                     # =
+        if c == 62 { self.app_pad := false }                    # >
+        return none
+    }
+
+    # ESC [ ... c
+    proc command(c) {
+        alloc p := self.params
+        alloc n := length(p)
+        alloc mark := n > 0 and p[0] >= 60 ? p[0] : 0           # < = > ?
+        alloc end := n
+        loop end > 0 and p[end - 1] < 48 { end -= 1 }
+        alloc between := end < n ? p[end] : 0
+        alloc v := numbers(p, mark != 0 ? 1 : 0, end)
+        if between != 0 {
+            if between == 32 and c == 113 { self.caret_shape := first(v, 0) }                  # SP q
+            if between == 33 and c == 112 { self.soft_reset() }                                 # ! p
+            if between == 36 and c == 112 { self.tell_mode(mark, first(v, 0)) }                 # $ p
+            return none
+        }
+        if mark == 63 {
+            if c == 104 or c == 108 {
+                for m in v { self.set_mode(m[0], c == 104) }
+            } elif c == 110 and first(v, 0) == 6 {
+                self.say(f"\x1b[?{self.told_y()};{self.x + 1}R")
+            } elif c == 74 or c == 75 {
+                self.erase(c, first(v, 0))
+            }
+            return none
+        }
+        if mark == 62 {
+            if c == 99 { self.say("\x1b[>41;380;0c") }
+            return none
+        }
+        if mark != 0 { return none }
+        alloc one := first(v, 1)
+        if one == 0 { one := 1 }
+        if c == 109 { return self.set_look(v) }                                                 # m
+        if c == 72 or c == 102 { return self.go_in(one - 1, second(v, 1) - 1) }                 # H f
+        if c == 65 {                                                                            # A
+            alloc least := self.y >= self.top ? self.top : 0
+            return self.go(self.y - one < least ? least : self.y - one, self.x)
+        }
+        if c == 66 or c == 101 {                                                                # B e
+            alloc most := self.y <= self.bottom ? self.bottom : self.h - 1
+            return self.go(self.y + one > most ? most : self.y + one, self.x)
+        }
+        if c == 67 or c == 97 { return self.go(self.y, self.x + one) }                          # C a
+        if c == 68 { return self.go(self.y, self.x - one) }                                     # D
+        if c == 69 { return self.go(self.y + one > self.bottom and self.y <= self.bottom ? self.bottom : self.y + one, 0) }      # E
+        if c == 70 { return self.go(self.y - one < self.top and self.y >= self.top ? self.top : self.y - one, 0) }              # F
+        if c == 71 or c == 96 { return self.go(self.y, one - 1) }                               # G `
+        if c == 100 { return self.go_in(one - 1, self.x) }                                      # d
+        if c == 74 or c == 75 { return self.erase(c, first(v, 0)) }                             # J K
+        if c == 76 or c == 77 {                                                                 # L M
+            if self.y < self.top or self.y > self.bottom { return none }
+            self.x := 0
+            self.late := false
+            if c == 76 { return self.scroll_down(self.y, one) }
+            alloc back := self.other
+            if self.y == 0 and back == none { self.other := false }          # deleted is not scrolled away
+            self.scroll_up(self.y, one)
+            self.other := back
+            return none
+        }
+        if c == 83 { return self.scroll_up(self.top, one) }                                     # S
+        if c == 84 { return length(v) > 1 ? none : self.scroll_down(self.top, one) }            # T
+        if c == 64 {                                                                            # @
+            self.late := false
+            return self.open_cells(one)
+        }
+        if c == 80 {                                                                            # P
+            self.late := false
+            return self.close_cells(one)
+        }
+        if c == 88 {                                                                            # X
+            self.late := false
+            return self.clear_cells(self.y, self.x, self.x + one)
+        }
+        if c == 73 { return self.tab(one) }                                                     # I
+        if c == 90 { return self.tab(0 - one) }                                                 # Z
+        if c == 98 {                                                                            # b
+            for i in 0..(one < 10000 ? one : 10000) { self.put(self.last) }
+            return none
+        }
+        if c == 114 {                                                                           # r
+            alloc top := one - 1
+            alloc bottom := second(v, self.h) - 1
+            if bottom >= self.h or bottom < 0 { bottom := self.h - 1 }
+            if top < bottom {
+                self.top := top
+                self.bottom := bottom
+                self.go_in(0, 0)
+            }
+            return none
+        }
+        if c == 103 {                                                                           # g
+            alloc what := first(v, 0)
+            if what == 0 { self.stops[self.x] := false }
+            if what == 3 { self.stops := list_repeat(false, self.w) }
+            return none
+        }
+        if c == 104 or c == 108 {                                                               # h l
+            for m2 in v {
+                if m2[0] == 4 { self.inserts := c == 104 }
+                if m2[0] == 20 { self.newline := c == 104 }
+            }
+            return none
+        }
+        if c == 110 {                                                                           # n
+            if first(v, 0) == 5 { self.say("\x1b[0n") }
+            if first(v, 0) == 6 { self.say(f"\x1b[{self.told_y()};{self.x + 1}R") }
+            return none
+        }
+        if c == 99 and first(v, 0) == 0 { return self.say("\x1b[?62;22c") }                     # c
+        if c == 115 { return self.save() }                                                      # s
+        if c == 117 { return self.restore() }                                                   # u
+        if c == 116 and first(v, 0) == 18 { return self.say(f"\x1b[8;{self.h};{self.w}t") }     # t
+        return none
+    }
+    proc told_y() { return self.y + 1 - (self.in_region ? self.top : 0) }
+
+    proc erase(c, what) {
+        alloc x0 := what == 0 ? self.x : 0
+        alloc x1 := what == 1 ? self.x + 1 : self.w
+        self.late := false
+        if c == 75 { return what > 2 ? none : self.clear_cells(self.y, x0, x1) }
+        if what == 3 {
+            self.gone += length(self.back)
+            self.back := []
+            self.touch_all()
+            return none
+        }
+        if what > 3 { return none }
+        if what == 0 or what == 1 { self.clear_cells(self.y, x0, x1) }
+        for y in 0..self.h {
+            if what == 2 or what == 0 and y > self.y or what == 1 and y < self.y { self.clear_cells(y, 0, self.w) }
+        }
+        return none
+    }
+    proc soft_reset() {
+        self.inserts := false
+        self.in_region := false
+        self.wraps := true
+        self.caret_shown := true
+        self.app_keys := false
+        self.app_pad := false
+        self.top := 0
+        self.bottom := self.h - 1
+        self.look := 0
+        self.sets := [false, false]
+        self.set := 0
+        self.kept := none
+        return none
+    }
+
+    proc set_mode(m, on) {
+        if m == 1 {
+            self.app_keys := on
+        } elif m == 5 {
+            if self.reversed != on { self.touch_all() }
+            self.reversed := on
+        } elif m == 6 {
+            self.in_region := on
+            self.go_in(0, 0)
+        } elif m == 7 {
+            self.wraps := on
+        } elif m == 25 {
+            self.caret_shown := on
+        } elif m == 9 or m == 1000 or m == 1002 or m == 1003 {
+            self.mouse := on ? m : 0
+        } elif m == 1006 {
+            self.mouse_sgr := on
+        } elif m == 1004 {
+            self.tells_focus := on
+        } elif m == 2004 {
+            self.brackets_paste := on
+        } elif m == 2026 {
+            self.holds := on
+        } elif m == 47 or m == 1047 {
+            self.turn(on)
+        } elif m == 1048 {
+            if on { self.save() } else { self.restore() }
+        } elif m == 1049 {
+            if on {
+                self.save()
+                self.turn(true)
+                for y in 0..self.h { self.clear_cells(y, 0, self.w) }
+            } else {
+                self.turn(false)
+                self.restore()
+            }
+        }
+        return none
+    }
+    # To the second screen, which has nothing above it, and back.
+    proc turn(on) {
+        if on == (self.other != none) { return none }
+        if on {
+            self.other := {rows: self.rows, kept: self.kept}
+            self.rows := [new_row(self.w, 0) for i in 0..self.h]
+            self.kept := none
+        } else {
+            self.rows := self.other.rows
+            self.kept := self.other.kept
+            self.other := none
+        }
+        self.touch_all()
+        return none
+    }
+    proc tell_mode(mark, m) {
+        alloc on := none
+        if mark == 63 {
+            if m == 1 { on := self.app_keys }
+            if m == 5 { on := self.reversed }
+            if m == 6 { on := self.in_region }
+            if m == 7 { on := self.wraps }
+            if m == 25 { on := self.caret_shown }
+            if m == 9 or m == 1000 or m == 1002 or m == 1003 { on := self.mouse == m }
+            if m == 1004 { on := self.tells_focus }
+            if m == 1006 { on := self.mouse_sgr }
+            if m == 47 or m == 1047 or m == 1049 { on := self.other != none }
+            if m == 2004 { on := self.brackets_paste }
+            if m == 2026 { on := self.holds }
+        } else {
+            if m == 4 { on := self.inserts }
+            if m == 20 { on := self.newline }
+        }
+        return self.say(f"\x1b[{mark == 63 ? "?" : ""}{m};{on == none ? 0 : (on ? 1 : 2)}$y")
+    }
+
+    # ESC [ ... m
+    proc set_look(v) {
+        alloc look := self.look
+        alloc i := 0
+        alloc n := length(v)
+        if n == 0 { look := 0 }
+        loop i < n {
+            alloc m := v[i][0]
+            alloc sub := v[i]
+            i += 1
+            if m <= 0 {
+                look := 0
+            } elif m == 1 {
+                look := look | BOLD
+            } elif m == 2 {
+                look := look | DIM
+            } elif m == 3 {
+                look := look | ITALIC
+            } elif m == 4 {
+                look := length(sub) > 1 and sub[1] == 0 ? look & ~UNDER : look | UNDER
+            } elif m == 7 {
+                look := look | INVERSE
+            } elif m == 8 {
+                look := look | HIDDEN
+            } elif m == 9 {
+                look := look | STRIKE
+            } elif m == 21 {
+                look := look | UNDER
+            } elif m == 22 {
+                look := look & ~(BOLD | DIM)
+            } elif m == 23 {
+                look := look & ~ITALIC
+            } elif m == 24 {
+                look := look & ~UNDER
+            } elif m == 27 {
+                look := look & ~INVERSE
+            } elif m == 28 {
+                look := look & ~HIDDEN
+            } elif m == 29 {
+                look := look & ~STRIKE
+            } elif m >= 30 and m <= 37 {
+                look := look & ~COLOR | m - 29
+            } elif m >= 40 and m <= 47 {
+                look := look & ~(COLOR << BEHIND) | (m - 39) << BEHIND
+            } elif m >= 90 and m <= 97 {
+                look := look & ~COLOR | m - 81
+            } elif m >= 100 and m <= 107 {
+                look := look & ~(COLOR << BEHIND) | (m - 91) << BEHIND
+            } elif m == 39 {
+                look := look & ~COLOR
+            } elif m == 49 {
+                look := look & ~(COLOR << BEHIND)
+            } elif m == 38 or m == 48 or m == 58 {
+                # 38;5;n and 38;2;r;g;b, or with colons 38:5:n and 38:2::r:g:b
+                alloc color := -1
+                if length(sub) > 1 {
+                    alloc k := length(sub)
+                    if sub[1] == 5 and k > 2 { color := palette(sub[2]) }
+                    if sub[1] == 2 and k > 4 { color := rgb(sub[k > 5 ? 3 : 2], sub[k > 5 ? 4 : 3], sub[k > 5 ? 5 : 4]) }
+                } elif i < n and v[i][0] == 5 {
+                    if i + 1 < n { color := palette(v[i + 1][0]) }
+                    i += 2
+                } elif i < n and v[i][0] == 2 {
+                    if i + 3 < n { color := rgb(v[i + 1][0], v[i + 2][0], v[i + 3][0]) }
+                    i += 4
+                }
+                if color >= 0 and m == 38 { look := look & ~COLOR | color }
+                if color >= 0 and m == 48 { look := look & ~(COLOR << BEHIND) | color << BEHIND }
+            }
+        }
+        self.look := look
+        return none
+    }
+
+    # A string has ended: ESC ] number ; text
+    proc end_string() {
+        self.state := GROUND
+        if self.kind != 93 { return none }
+        alloc n := 0
+        alloc i := 0
+        alloc t := self.text
+        loop i < length(t) and t[i] >= 48 and t[i] <= 57 and i < 6 {
+            n := n * 10 + t[i] - 48
+            i += 1
+        }
+        if i == 0 or i < length(t) and t[i] != 59 { return none }
+        alloc rest := i < length(t) ? t[i + 1:] : []
+        if n == 0 or n == 2 {
+            alloc clean := [c for c in utf8.decode_range(to_bytes(rest), 0, length(rest)) if c >= 32 and (c < 127 or c >= 160)]
+            self.title := utf8.encode(clean[0:length(clean) < 200 ? length(clean) : 200])
+        } elif (n == 10 or n == 11) and rest == [63] {
+            self.say_color(n)
+        }
+        return none
+    }
+    # The colours of the terminal, for programs that ask whether it is dark.
+    alloc own_colors := [0, 0xFFFFFF]
+    proc say_color(n) {
+        alloc c := self.own_colors[n - 10]
+        proc part(v) {
+            alloc h := hex(v)
+            h := length(h) < 2 ? "0" + h : h
+            return h + h
+        }
+        return self.say(f"\x1b]{n};rgb:{part((c >> 16) & 255)}/{part((c >> 8) & 255)}/{part(c & 255)}\x1b\\")
+    }
+
+    # --- another size ---
+
+    # Lines that were broken because they were too long are put together
+    # and broken again at the new width.
+    proc resize(h, w) {
+        h := h < 1 ? 1 : h
+        w := w < 2 ? 2 : w
+        if h == self.h and w == self.w { return none }
+        if self.other != none {
+            # the program draws the second screen anew; the first one waits
+            alloc rows := [cut(r, w) for r in self.rows]
+            alloc drop := self.y >= h ? self.y - h + 1 : 0
+            rows := rows[drop:]
+            loop length(rows) > h { list_pop(rows) }
+            loop length(rows) < h { append(rows, new_row(w, 0)) }
+            alloc y := self.y - drop
+            alloc x := self.x
+            alloc kept := self.other.kept
+            alloc spot := kept == none ? [0, 0] : [kept.y, kept.x]
+            alloc r2 := self.flow(self.other.rows, spot, h, w)
+            if kept != none {
+                kept.y := r2[1]
+                kept.x := r2[2]
+            }
+            self.other.rows := r2[0]
+            self.rows := rows
+            self.h := h
+            self.w := w
+            self.go(y, x)
+        } else {
+            alloc r := self.flow(self.rows, [self.y, self.x], h, w)
+            self.rows := r[0]
+            self.h := h
+            self.w := w
+            self.go(r[1], r[2])
+        }
+        self.top := 0
+        self.bottom := h - 1
+        self.stops := self.new_stops(w)
+        self.touch_all()
+        return none
+    }
+    # Returns [rows, y, x of `spot`]; what does not fit goes to `back`.
+    proc flow(rows, spot, h, w) {
+        alloc all := [*self.back, *rows]
+        alloc at := length(self.back) + spot[0]
+        # empty rows below the caret are only the rest of the window
+        loop length(all) > at + 1 and is_empty(all[length(all) - 1]) { list_pop(all) }
+        alloc out := []
+        alloc y := 0
+        alloc x := 0
+        alloc i := 0
+        loop i < length(all) {
+            # one line, of as many rows as it takes
+            alloc cells := []
+            alloc looks := []
+            alloc place := -1
+            loop true {
+                alloc r := all[i]
+                if i == at { place := length(cells) + spot[1] }
+                alloc whole := r.wrapped and i + 1 < length(all)
+                alloc n := whole ? length(r.cells) : used(r)
+                if i == at and n < spot[1] { n := spot[1] < length(r.cells) ? spot[1] : length(r.cells) }
+                for k in 0..n {
+                    append(cells, r.cells[k])
+                    append(looks, r.looks[k])
+                }
+                i += 1
+                if whole == false { break }
+            }
+            alloc from := 0
+            alloc size := length(cells)
+            loop true {
+                alloc to := from + w < size ? from + w : size
+                if to < size and cells[to] == WIDE_TAIL { to -= 1 }
+                if place >= from and (place < to or to == size) {
+                    y := length(out)
+                    x := place - from
+                }
+                alloc row := new_row(w, 0)
+                for k2 in from..to {
+                    row.cells[k2 - from] := cells[k2]
+                    row.looks[k2 - from] := looks[k2]
+                }
+                row.wrapped := to < size
+                append(out, row)
+                from := to
+                if from >= size { break }
+            }
+        }
+        # the caret behind a full row is on the next one
+        if x >= w {
+            x := w - 1
+        }
+        alloc n2 := length(out)
+        alloc first := n2 > h ? n2 - h : 0
+        if y < first { first := y }
+        self.gone += length(self.back) > first ? length(self.back) - first : 0
+        self.back := out[0:first]
+        for r3 in self.back { trim(r3) }
+        alloc rest := out[first:n2 < first + h ? n2 : first + h]
+        loop length(rest) < h { append(rest, new_row(w, 0)) }
+        return [rest, y - first, x]
+    }
+
+    # --- to look at ---
+
+    # Rows are counted from the oldest one that was ever kept, so that a
+    # number stays right while more comes in below.
+    proc first_row() { return self.gone }
+    proc end_row() { return self.gone + length(self.back) + self.h }
+    proc row(n) {
+        n -= self.gone
+        alloc b := length(self.back)
+        if n < 0 or n >= b + self.h { return none }
+        return n < b ? self.back[n] : self.rows[n - b]
+    }
+    proc letters_of(c) { return c < 0 ? self.joined[0 - c - 1] : [c] }
+
+    # The text from one place [row, column] up to another; rows that belong
+    # together are one line.
+    proc text_in(a, b) {
+        alloc out := []
+        for n in a[0]..b[0] + 1 {
+            alloc r := self.row(n)
+            if r == none { continue }
+            alloc size := length(r.cells)
+            alloc from := n == a[0] ? a[1] : 0
+            alloc to := n == b[0] and b[1] < size ? b[1] : size
+            alloc blanks := 0
+            for k in from..to {
+                alloc c := r.cells[k]
+                if c == WIDE_TAIL { continue }
+                if c == 32 {
+                    blanks += 1
+                    continue
+                }
+                for i in 0..blanks { append(out, 32) }
+                blanks := 0
+                for x in self.letters_of(c) { append(out, x) }
+            }
+            if r.wrapped or n == b[0] and b[1] < size {
+                for i2 in 0..blanks { append(out, 32) }
+            }
+            if n < b[0] and r.wrapped == false { append(out, 10) }
+        }
+        return utf8.encode(out)
+    }
+    proc text_of(n) { return self.text_in([n, 0], [n, 1 << 30]) }
+}
+
+# --- small things -------------------------------------------------------------------
+
+# How many cells of a row are more than nothing.
+proc used(row) {
+    alloc cells := row.cells
+    alloc looks := row.looks
+    alloc n := length(cells) - 1
+    loop n >= 0 and cells[n] == 32 { n -= 1 }
+    # blanks with a colour behind them count
+    for k in n + 1..length(cells) {
+        if looks[k] != 0 { n := k }
+    }
+    return n + 1
+}
+proc is_empty(row) { return used(row) == 0 }
+proc trim(row) {
+    if row.wrapped { return none }
+    alloc n := used(row)
+    if n < length(row.cells) {
+        row.cells := row.cells[0:n]
+        row.looks := row.looks[0:n]
+    }
+    return none
+}
+proc cut(row, w) {
+    alloc n := length(row.cells)
+    if n >= w {
+        alloc r := {cells: row.cells[0:w], looks: row.looks[0:w], wrapped: false}
+        if n > w and row.cells[w] == WIDE_TAIL { r.cells[w - 1] := 32 }
+        return r
+    }
+    return {cells: [*row.cells, *list_repeat(32, w - n)], looks: [*row.looks, *list_repeat(0, w - n)], wrapped: false}
+}
+
+# "1;38:5:9;" as [[1], [38, 5, 9], [-1]]: -1 stands for a number that is
+# not there.
+proc numbers(p, from, to) {
+    alloc out := []
+    if from >= to { return out }
+    alloc now := [-1]
+    for i in from..to {
+        alloc c := p[i]
+        alloc k := length(now) - 1
+        if c >= 48 and c <= 57 {
+            alloc v := (now[k] < 0 ? 0 : now[k]) * 10 + c - 48
+            now[k] := v > 99999 ? 99999 : v
+        } elif c == 58 {
+            append(now, -1)
+        } elif c == 59 {
+            append(out, now)
+            now := [-1]
+        }
+    }
+    append(out, now)
+    return out
+}
+proc first(v, otherwise) { return length(v) > 0 and v[0][0] >= 0 ? v[0][0] : otherwise }
+proc second(v, otherwise) { return length(v) > 1 and v[1][0] > 0 ? v[1][0] : otherwise }
+
+proc palette(n) { return n >= 0 and n < 256 ? n + 1 : -1 }
+proc rgb(r, g, b) {
+    if r > 255 or g > 255 or b > 255 { return -1 }
+    return RGB | (r < 0 ? 0 : r) << 16 | (g < 0 ? 0 : g) << 8 | (b < 0 ? 0 : b)
+}
