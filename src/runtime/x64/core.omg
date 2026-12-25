@@ -110,8 +110,9 @@ alloc rt_globals_at := __sym("globals")
 # so no block carries a header. Up to 1024 bytes the classes are the
 # multiples of 16; above that, powers of two. Small classes are carved
 # from large chunks; a block of 256 KiB or more is mapped and unmapped
-# on its own. A chunk starts with the address of the chunk before it and
-# its own size.
+# on its own, a little larger than asked for, so that a text that grows
+# at its end seldom has to move. A chunk starts with the address of the
+# chunk before it and its own size.
 
 alloc rt_bins := 0             # one free-list head per class
 alloc rt_heap_ptr := 0
@@ -132,6 +133,21 @@ proc rt_log2_up(size) {
         k := k + 1
     }
     return k
+}
+
+# How many bytes a block really has that was asked for with `size`.
+proc rt_block_size(size) {
+    if size <= 1024 {
+        return (size + 15) & -16
+    }
+    if size < BIG_BLOCK {
+        return 1 << rt_log2_up(size)
+    }
+    alloc step := 8192                     # at most a sixteenth of the size
+    loop step << 5 < size {
+        step := step << 1
+    }
+    return (size + step - 1) & (0 - step)
 }
 
 proc rt_carve(size) {
@@ -165,7 +181,7 @@ proc rt_alloc(size) {
         return rt_carve(c << 4)
     }
     if size >= BIG_BLOCK {
-        return os_alloc((size + 4095) & -4096)
+        return os_alloc(rt_block_size(size))
     }
     alloc k := rt_log2_up(size)
     alloc bin := rt_bins + (64 + k) * 8
@@ -185,7 +201,7 @@ proc rt_free(p, size) {
         return 0
     }
     if size >= BIG_BLOCK {
-        os_free(p, (size + 4095) & -4096)
+        os_free(p, rt_block_size(size))
         return 0
     }
     alloc bin := rt_bins + (64 + rt_log2_up(size)) * 8
@@ -466,6 +482,32 @@ proc rt_str_concat(a, b) {
         __poke64(s + S_CHARS, __peek64(a + S_CHARS) + __peek64(b + S_CHARS))
     }
     return s
+}
+
+# Write the string b at the end of the string a, whose only holder wants
+# the two together. Returns whether there was room: the memory of a
+# string is a little larger than its text.
+proc rt_str_extend(a, b) {
+    alloc na := __peek64(a + S_BYTES)
+    alloc nb := __peek64(b + S_BYTES)
+    alloc old := rt_str_size(na)
+    alloc new := rt_str_size(na + nb)
+    if rt_block_size(old) != rt_block_size(new) or old < BIG_BLOCK and new >= BIG_BLOCK {
+        return 0
+    }
+    if (__peek8(b + S_DATA) & 192) == 128 {
+        return 0                           # see rt_str_concat
+    }
+    alloc last := (na + nb) & -8
+    if last > (na & -8) {
+        __poke64(a + S_DATA + last, 0)
+    }
+    alloc chars := __peek64(a + S_CHARS) + __peek64(b + S_CHARS)
+    __memcpy(a + S_DATA + na, b + S_DATA, nb)
+    __poke64(a + S_BYTES, na + nb)
+    __poke64(a + S_CHARS, chars)
+    __poke64(a + S_HASH, 0)
+    return 1
 }
 
 # The place that was looked up last in a string with characters of
@@ -1497,6 +1539,59 @@ proc rt_list_concat(a, b) {
     return r
 }
 
+# Make room for n more items at the end of a list or, with items of one
+# byte, of a byte list.
+proc rt_list_reserve(l, n, size) {
+    alloc cap := __peek64(l + L_CAP)
+    alloc need := __peek64(l + L_LEN) + n
+    if need <= cap {
+        return 0
+    }
+    alloc ncap := cap * 2
+    if ncap < need {
+        ncap := need
+    }
+    alloc items := rt_alloc(ncap * size)
+    if cap > 0 {
+        __memcpy(items, __peek64(l + L_ITEMS), __peek64(l + L_LEN) * size)
+        rt_free(__peek64(l + L_ITEMS), cap * size)
+    }
+    __poke64(l + L_ITEMS, items)
+    __poke64(l + L_CAP, ncap)
+    return 0
+}
+
+# Put the items of the list b, which may be a itself, at the end of a.
+proc rt_list_extend(a, b) {
+    alloc n := __peek64(b + L_LEN)
+    rt_list_reserve(a, n, 16)
+    alloc src := __peek64(b + L_ITEMS)
+    alloc dst := __peek64(a + L_ITEMS) + __peek64(a + L_LEN) * 16
+    alloc i := 0
+    loop i < n {
+        alloc v := __peek64(src + i * 16)
+        alloc t := __peek64(src + i * 16 + 8)
+        if t >= T_STR {
+            __poke64(v, __peek64(v) + 1)
+        }
+        __poke64(dst + i * 16, v)
+        __poke64(dst + i * 16 + 8, t)
+        i := i + 1
+    }
+    __poke64(a + L_LEN, __peek64(a + L_LEN) + n)
+    return 0
+}
+
+proc rt_bytes_extend(a, b) {
+    alloc n := __peek64(b + L_LEN)
+    rt_list_reserve(a, n, 1)
+    if n > 0 {
+        __memcpy(__peek64(a + L_ITEMS) + __peek64(a + L_LEN), __peek64(b + L_ITEMS), n)
+    }
+    __poke64(a + L_LEN, __peek64(a + L_LEN) + n)
+    return 0
+}
+
 # === Byte lists =======================================================================
 #
 # A list that can hold nothing but whole numbers from 0 to 255, and
@@ -2187,6 +2282,42 @@ proc rt_zero_division() {
 }
 
 # The slow path of `+`: everything but two integers that do not overflow.
+# a + b where the sum may take a's place. `held` is how many of the
+# counts of a are the caller's to give up: 1 when a is a value that only
+# this sum uses, otherwise 0. `slot` is the variable that the sum goes
+# to next, or 0; what it holds until then is given up as well. When
+# nobody else holds a, b is written at its end, and going round a loop
+# with `x := x + [y]` or `s := s + t` does not copy all of it each time.
+proc rt_add_onto(at, a, bt, b, slot, held) {
+    if at == T_STR or at == T_LIST and bt == T_LIST or at == T_BYTES and bt == T_BYTES {
+        if slot != 0 {
+            if __peek64(slot) == a and __peek64(slot + 8) == at {
+                held := held + 1
+            }
+        }
+        if __peek64(a) == held {
+            alloc done := 1
+            if at == T_LIST {
+                rt_list_extend(a, b)
+            } elif at == T_BYTES {
+                rt_bytes_extend(a, b)
+            } elif bt == T_STR {
+                done := rt_str_extend(a, b)
+            } else {
+                alloc text := rt_to_str(bt, b)
+                done := rt_str_extend(a, text)
+                rt_drop(T_STR, text)
+            }
+            if done {
+                __poke64(a, held + 1)
+                rt_tag := at
+                return a
+            }
+        }
+    }
+    return rt_add(at, a, bt, b)
+}
+
 proc rt_add(at, a, bt, b) {
     if at == T_STR or bt == T_STR {
         rt_tag := T_STR

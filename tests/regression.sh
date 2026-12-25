@@ -449,6 +449,29 @@ OMG_EOF
     assert_eq "native-js: and the error comes after them" "RuntimeError: the end" "$(tail -n 1 "$TMPDIR_TEST/long_output.err")"
 fi
 
+# x := x + [y] and s := s + t write at the end of a value that nobody
+# else holds. Copying it each time takes these loops over 20 seconds.
+cat > "$TMPDIR_TEST/grow.omg" <<'OMG_EOF'
+proc grow(n) {
+    alloc x := []
+    alloc s := ""
+    for i in 0..n {
+        x := x + [i]
+        s := s + "0123456789"
+    }
+    return length(x) + length(s)
+}
+alloc t := time_ms()
+emit grow(120000)
+emit time_ms() - t < 5000
+OMG_EOF
+"$OMG_NATIVE" --build "$TMPDIR_TEST/grow.omg" "$TMPDIR_TEST/grow" >/dev/null 2>&1
+assert_eq "a list and a text grow in place, in builds" "1320000 true" "$("$TMPDIR_TEST/grow" 2>&1 | tr -d '\r' | tr '\n' ' ' | sed 's/ $//')"
+if [ -n "$(omg_c_compiler)" ]; then
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/grow.omg" "$TMPDIR_TEST/grow_c" --target c >/dev/null 2>&1
+    assert_eq "a list and a text grow in place, in C builds" "1320000 true" "$("$TMPDIR_TEST/grow_c" 2>&1 | tr -d '\r' | tr '\n' ' ' | sed 's/ $//')"
+fi
+
 BROKEN="$REPO_ROOT/tests/regression/broken_text.omg"
 BROKEN_WANT=$(tr -d '\r' < "$REPO_ROOT/tests/regression/broken_text.expected")
 assert_eq "text that is not UTF-8, on the VM" "$BROKEN_WANT" "$("$OMG_NATIVE" --vm "$BROKEN" 2>&1 | tr -d '\r')"
