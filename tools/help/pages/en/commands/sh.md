@@ -54,8 +54,13 @@ last command ended.
 It knows the language of POSIX, not what bash adds. These are built in: `.`
 `:` `[` `alias` `bg` `break` `cd` `command` `continue` `echo` `eval` `exec` `exit`
 `export` `false` `fc` `fg` `getopts` `hash` `history` `jobs` `kill` `local` `printf`
-`pwd` `read` `readonly` `return` `set` `shift` `test` `trap` `true` `type`
-`umask` `unalias` `unset` `wait`.
+`pwd` `read` `readonly` `return` `set` `shift` `test`
+`times` `trap` `true` `type` `ulimit` `umask` `unalias` `unset` `wait`.
+
+`exec PROGRAM` puts a program in the place of the shell, and `exec > FILE` sends all
+that follows into a file. `ulimit -a` lists how much a program may have, such as
+open files (`-n`) or seconds of the processor (`-t`), and `ulimit -n 100` changes
+it for the shell and what it starts.
 
 `set -e` ends a script when something goes wrong, `set -x` shows every command,
 and `trap 'COMMANDS' EXIT` does something at the end. `~/.shellrc` is read at
