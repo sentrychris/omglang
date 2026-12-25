@@ -844,7 +844,9 @@ with `document.readyState` at "interactive", modules and those with
 `defer`, and last those with `async`. After them `DOMContentLoaded`
 is sent, and `load` when also the scripts, style sheets and pictures
 have come that scripts have added (or after 30 seconds). An
-inline handler (`onclick="..."`) is compiled when it is first needed.
+inline handler (`onclick="..."`) is compiled when it is first needed;
+the names in it are those of the element first, then of its form, then
+of the document.
 
 `loader.omg` fetches modules (`<script type="module">` and what those
 import) and keeps the import maps, which say what a name like "vue" stands
@@ -1058,7 +1060,7 @@ JavaScript engine. Nothing in it needs the network or a screen.
   Servers that offer only TLS 1.1, only RSA key exchange, or a
   certificate nobody vouches for must be refused. Skipped where
   `openssl` is not installed.
-- **The JavaScript engine**: fourteen scripts in `tests/browser/js/`,
+- **The JavaScript engine**: fifteen scripts in `tests/browser/js/`,
   run by `js/run.omg`. What each
   must print is what Node prints for the same file, byte for byte.
   One of them, `differences.js`, is the other way round: it holds

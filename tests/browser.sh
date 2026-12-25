@@ -486,6 +486,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/modules.html)"
     assert_eq "22 webs of modules that need each other, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-webs.txt)" "$(br_page tests/browser/pages/js/webs.html)"
+    assert_eq "handlers in attributes and properties, their turn among listeners, signals, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page "$BR_AT/page/arrive.html")"
     # elements and listeners that scripts hold in every way there is,
@@ -499,10 +501,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-dom.txt)
 $(tr -d '\r' < tests/browser/want/js-events.txt)
 $(tr -d '\r' < tests/browser/want/js-webs.txt)
+$(tr -d '\r' < tests/browser/want/js-handlers.txt)
 $(tr -d '\r' < tests/browser/want/js-net.txt)" \
         "$(br_page --collect-always tests/browser/pages/js/dom.html)
 $(br_page --collect-always tests/browser/pages/js/events.html)
 $(br_page --collect-always tests/browser/pages/js/webs.html)
+$(br_page --collect-always tests/browser/pages/js/handlers.html)
 $(br_page --collect-always "$BR_AT/page/net.html")"
     assert_eq "with --no-js the scripts of a page do not run" "" \
         "$("$BR_W/browser" --no-js --console --dump tests/browser/pages/js/dom.html 2>&1 | tr -d '\r' | sed '/^<html>/,$d')"
