@@ -56,7 +56,7 @@ printf '2    eth0            ff0200000000000000000000000000fb     2 00000004 0\n
 echo "-- ip"
 for what in address link route neighbour maddress; do echo "\$ ip $what"; ip $what; done
 for what in "a" "-6 r" "-4 a show eth0" "a s dev lo" "-br a" "-br l" "-o a" "-s l show eth0" "-f inet6 n" "ro" "-4 maddr"; do echo "\$ ip $what"; ip $what; done
-for to in 1.1.1.1 10.0.2.99 10.0.2.15 2001:db8::1 fe80::9 ::1; do echo "\$ ip route get $to"; ip route get $to; done
+for to in 1.1.1.1 10.0.2.99 10.0.2.15 2001:db8::1 fe80::9 ::1; do echo "\$ ip route get $to"; ip route get $to | sed 's/uid [0-9]*/uid N/'; done
 for bad in "addr add 1.2.3.4/24 dev eth0" "foo" "a show eth9" "route get nowhere" "route get"; do echo "\$ ip $bad"; ip $bad; done
 
 echo "-- net"
