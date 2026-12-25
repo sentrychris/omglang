@@ -160,7 +160,12 @@ oss_keys slash c h e c k slash s l e e p minus l o n g spc 9 9 9 ret
 oss_check sleeping "a program runs there"
 oss_keys ctrl-c i d spc shift-dot spc slash c h e c k slash r o o t ret e x i t ret
 oss_check "ada again" "Ctrl+C stops it, and not the shell"
-oss_check done "the script inside gets to its end"
+oss_check "end it" "all of that is done"
+oss_keys ctrl-alt-backspace
+for ((oss_i = 0; oss_i < 4; oss_i++)); do
+    oss_keys ret w r i t e spc slash t y p e d spc x ret
+done
+oss_check done "Ctrl+Alt+Backspace leads to the login screen"
 
 for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
     kill -0 "$OSS_PID" 2> /dev/null || break
@@ -181,6 +186,7 @@ oss_file() {
 }
 
 assert_contains "nothing is wrong with the disk" "0 problems" "$(oss_image check "$OSS_W/os.img" 2>&1)"
+assert_contains "and what is typed on the way there is no command" "No such file" "$(oss_file check/typed)"
 assert_eq "the file from the editor" "$(printf 'written Here\nfirst')" "$(oss_file home/ada/note.txt)"
 assert_eq "the commands about files do what GNU's do on Linux" "" \
     "$(oss_file check/files.out | diff tests/unix/files.expected - | head -n 20)"

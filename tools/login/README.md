@@ -58,8 +58,9 @@ on only the windows of that program are shown and hear of the user. That
 program is `omg-greeter --lock`, started by the shell. When it crashes,
 the screen stays locked and black, and the shell starts it again; when
 the shell crashes too, the service starts the shell and that finds the
-screen locked. When the window server itself ends, the session ends with
-it, and what comes next is the login screen.
+screen locked. When the window server itself ends, which Ctrl+Alt+Backspace
+does at any time, the session ends with it, and what comes next is the
+login screen. What is typed until then goes nowhere.
 
 ## In the session
 
