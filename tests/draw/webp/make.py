@@ -3,7 +3,7 @@
 tools/draw/webp.omg with libwebp.
 
     python3 tests/draw/webp/make.py FOLDER SEED HOW_MANY [SIZE]
-    draw_test FOLDER --webp FOLDER/list.txt
+    draw_test FOLDER --pictures FOLDER/list.txt
 
 An encoder uses a small part of what the format allows. These pictures
 use the rest of it as well: settings, codes and symbols are chosen at

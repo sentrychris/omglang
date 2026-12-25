@@ -111,7 +111,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `css.omg` | 4,730 | Style sheets: parsing, matching, the cascade, computing values. |
 | `layout.omg` | 4,280 | Where everything goes: blocks, lines, floats, tables, flexbox, grid. |
 | `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
-| `../draw/image.omg`, `webp.omg` | 4,010 | PNG, JPEG, GIF and WebP decoders. |
+| `../draw/image.omg`, `jpeg.omg`, `webp.omg` | 4,270 | PNG, JPEG, GIF and WebP decoders. |
 | `paint.omg`, `../draw/canvas.omg` | 2,360 | From boxes to a list of things to draw, and drawing them. |
 | `dom.omg` | 7,500 | The page as scripts know it: `document`, elements, events, timers, requests. |
 | `js/` | 19,100 | The JavaScript engine, twelve files. See [JavaScript](#javascript). |
@@ -457,13 +457,17 @@ the browser does not ask it yet.
 pixel.
 
 - **PNG**: every colour type and bit depth, palettes, transparency,
-  interlacing.
-- **JPEG**: baseline and progressive, grey and colour, every usual
-  subsampling, restart markers.
+  interlacing. The first frame of an animation.
+- **JPEG**: baseline and progressive, grey, colour and four inks, every
+  subsampling, restart markers, the usual tables when a file leaves them
+  out. The pixels are those of libjpeg, to the last bit.
 - **GIF**: with transparency; the first frame of an animation.
 - **WebP**: lossy and lossless, with transparency; the first frame of an
   animation. The pixels are the ones that Chromium shows. Colour
   profiles are not looked at, here or in the other kinds.
+
+A file that ends early shows the rows that it has, and is clear below
+them.
 
 Pictures are scaled to the size the page gives them, by averaging when
 made smaller. A page is shown as soon as its text is laid out and its
@@ -717,10 +721,9 @@ JavaScript engine. Nothing in it needs the network or a screen.
 - **Addresses, HTML, unpacking**: files of cases with the wanted
   answers beside them in `tests/browser/want/`.
 - **Pictures**: nine files covering the kinds of PNG, GIF and JPEG,
-  each decoded and its pixels compared by checksum. The PNG and GIF
-  checksums are those of what Pillow decodes; the JPEG ones are this
-  decoder's own, kept after its pixels were seen to be within 2 of
-  Pillow's, since JPEG decoders may round differently.
+  each decoded and its pixels compared by checksum with what Pillow
+  decodes. `tests/draw/` has many more, which use every way that the
+  formats allow.
 - **Layout**: a page laid out 800 and 400 pixels wide, the place and
   size of every box compared with a list.
 - **The whole thing**: a page drawn with `--screenshot` and the

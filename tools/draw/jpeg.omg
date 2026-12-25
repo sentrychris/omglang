@@ -1,0 +1,937 @@
+;;;omg
+
+# tools/draw/jpeg.omg
+#
+# JPEG pictures: decode() takes the bytes of a file and returns [width,
+# height, data] as image.omg describes it, or false. Programs ask
+# image.decode().
+#
+# A JPEG holds the picture as blocks of 8 x 8 numbers, which say how much
+# of each of 64 wave patterns a block has. They are divided by the steps
+# of a table, rounded, and written in a Huffman code. Colour is usually
+# stored as brightness and two differences, those at half the size. The
+# plain ("baseline") and the "progressive" kind are read, which sends
+# every block several times in growing detail; not the rare ones that are
+# lossless, arithmetic-coded or have 12 bits.
+#
+# The pixels are those of libjpeg, on which browsers agree, to the last
+# bit: the same whole numbers are rounded at the same places here.
+
+alloc ZIGZAG := [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
+    28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
+    54, 47, 55, 62, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63]
+
+# The codes that the standard gives as an example. Films made of JPEGs, as
+# webcams send them, use these and leave them out.
+alloc USUAL := [
+    "00010501010101010100000000000000 000102030405060708090a0b",
+    "00030101010101010101010000000000 000102030405060708090a0b",
+    "0002010303020403050504040000017d 01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a16
+        1718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a83848586878889
+        8a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9ea
+        f1f2f3f4f5f6f7f8f9fa",
+    "00020102040403040705040400010277 000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434
+        e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a828384858687
+        88898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9
+        eaf2f3f4f5f6f7f8f9fa"
+]
+
+# --- reading the bits --------------------------------------------------------------------------
+#
+# The lowest jn bits of jw come next. The code ends where a mark stands
+# (0xFF and a number that is not 0) or the file does; from there on zeros
+# come, of which jz are waiting. So more was read than there was when
+# fewer than jz bits are left.
+
+alloc jd := []
+alloc jp := 0                  # the next byte
+alloc je := 0
+alloc jw := 0
+alloc jn := 0
+alloc jz := 0
+alloc jm := 0                  # the mark that was met, 0 for none
+alloc jcut := false            # the file ended, and no mark was there
+
+alloc run := 0                 # so many blocks after this one hold nothing more in this pass
+
+# At least 41 bits, please.
+proc more() {
+    jw &= (1 << jn) - 1
+    loop jn <= 40 {
+        alloc c := 0
+        if jm != 0 {
+            jz += 8
+        } else {
+            if jp < je {
+                c := jd[jp]
+                jp += 1
+            } else {
+                jcut := true
+                jm := 0xD9
+                jz += 8
+            }
+            if c == 0xFF {
+                loop c == 0xFF and jp < je {
+                    c := jd[jp]
+                    jp += 1
+                }
+                if c == 0 {
+                    c := 0xFF
+                } else {
+                    if c == 0xFF {
+                        jcut := true
+                        c := 0xD9
+                    }
+                    jm := c
+                    jz += 8
+                    c := 0
+                }
+            }
+        }
+        jw := (jw << 8) | c
+        jn += 8
+    }
+    return none
+}
+
+# Go to the next mark.
+proc next_mark() {
+    loop true {
+        loop jp < je and jd[jp] != 0xFF { jp += 1 }
+        loop jp < je and jd[jp] == 0xFF { jp += 1 }
+        if jp >= je {
+            jcut := true
+            jm := 0xD9
+            return none
+        }
+        jp += 1
+        if jd[jp - 1] != 0 {
+            jm := jd[jp - 1]
+            return none
+        }
+    }
+}
+
+# The code starts afresh at the marks 0xD0 to 0xD7, which take turns, so
+# that a damaged file goes wrong only up to the next one. This looks for
+# number n. False when it is lost: the marks are further already.
+proc again(n) {
+    jw := 0
+    jn := 0
+    jz := 0
+    if jm == 0 { next_mark() }
+    loop jm != 0xD0 + n {
+        alloc ahead := (jm - 0xD0 - n) & 7
+        if jm >= 0xC0 {
+            if jm < 0xD0 or jm > 0xD7 or ahead == 1 or ahead == 2 { return false }
+            if ahead < 6 { break }
+        }
+        next_mark()
+    }
+    jm := 0
+    return true
+}
+
+# What is needed to read a code, from how many symbols have 1 to 16 bits
+# and those symbols, or false when there are more than fit. The first 512
+# numbers answer codes of up to 9 bits at once: length * 256 + symbol.
+# Behind them stand, for each length, the last code, and where its first
+# symbol is, less the first code; and then the symbols.
+proc table(counts, symbols) {
+    alloc out := list_repeat(0, 548)
+    alloc code := 0
+    alloc k := 0
+    for size in 1..17 {
+        alloc many := counts[size - 1]
+        if many > 0 {
+            if code + many > 1 << size { return false }
+            out[530 + size] := 548 + k - code
+            for i in 0..many {
+                if size <= 9 {
+                    alloc from := code << (9 - size)
+                    for j in from..from + (1 << (9 - size)) { out[j] := (size << 8) | symbols[k] }
+                }
+                code += 1
+                k += 1
+            }
+        }
+        out[512 + size] := many > 0 ? code - 1 : -1
+        code <<= 1
+    }
+    for s in symbols { append(out, s) }
+    return out
+}
+
+proc usual(i) {
+    alloc digits := [c - (c >= 97 ? 87 : 48) for c in string_bytes(USUAL[i]) if c > 32]
+    alloc all := [digits[k * 2] * 16 + digits[k * 2 + 1] for k in 0..length(digits) // 2]
+    return table(all[0:16], all[16:])
+}
+
+proc symbol(t) {
+    if jn < 17 { more() }
+    alloc e := t[(jw >> (jn - 9)) & 511]
+    if e != 0 {
+        jn -= e >> 8
+        return e & 255
+    }
+    for size in 10..17 {
+        alloc code := (jw >> (jn - size)) & ((1 << size) - 1)
+        if code <= t[512 + size] {
+            jn -= size
+            return t[t[530 + size] + code]
+        }
+    }
+    jn -= 17
+    return 0
+}
+
+proc bits(n) {
+    if jn < n { more() }
+    jn -= n
+    return (jw >> jn) & ((1 << n) - 1)
+}
+
+# A number of n bits, 1 to 15, whose first bit says that it is above 0.
+proc signed(n) {
+    alloc v := bits(n)
+    return v < 1 << (n - 1) ? v + 1 - (1 << n) : v
+}
+
+# --- the numbers of a block ----------------------------------------------------------------------
+
+# A block of a plain picture, times its steps, into b. The first number is
+# the difference to the block before; `dc` says what that one had. False
+# when there is no other number.
+proc plain(b, dc, dct, act, q) {
+    alloc n := symbol(dct) & 15
+    if n > 0 { dc[0] := ((dc[0] + signed(n) + 32768) & 65535) - 32768 }
+    b[0] := dc[0] * q[0]
+    alloc k := 1
+    alloc any := false
+    loop k < 64 {
+        if jn < 32 { more() }
+        alloc s := act[(jw >> (jn - 9)) & 511]
+        if s != 0 {
+            jn -= s >> 8
+            s &= 255
+        } else {
+            s := symbol(act)
+        }
+        n := s & 15
+        if n != 0 {
+            k += s >> 4
+            jn -= n
+            alloc v := (jw >> jn) & ((1 << n) - 1)
+            if v < 1 << (n - 1) { v += 1 - (1 << n) }
+            alloc z := ZIGZAG[k]
+            b[z] := v * q[z]
+            any := true
+            k += 1
+        } elif s == 0xF0 {
+            k += 16
+        } else {
+            break
+        }
+    }
+    return any
+}
+
+# The first pass over the numbers `from` to `to` of a progressive block,
+# which leaves out the `low` last bits of each.
+proc first_pass(co, at, act, from, to, low) {
+    alloc k := from
+    loop k <= to {
+        alloc s := symbol(act)
+        alloc zeros := s >> 4
+        alloc n := s & 15
+        if n != 0 {
+            k += zeros
+            co[at + ZIGZAG[k]] := signed(n) << low
+            k += 1
+        } elif zeros == 15 {
+            k += 16
+        } else {
+            run := (1 << zeros) - 1
+            if zeros > 0 { run += bits(zeros) }
+            break
+        }
+    }
+    return none
+}
+
+# One more bit for numbers that are there already.
+proc one_bit(co, z, bit) {
+    if bits(1) == 1 and (co[z] & bit) == 0 { co[z] += co[z] > 0 ? bit : 0 - bit }
+    return none
+}
+
+# A later pass: one more bit for the numbers that are there, and between
+# them the new ones, which are all 1 or -1 at this place.
+proc next_pass(co, at, act, from, to, bit) {
+    alloc k := from
+    if run == 0 {
+        loop k <= to {
+            alloc s := symbol(act)
+            alloc zeros := s >> 4
+            alloc new := 0
+            if (s & 15) != 0 {
+                new := bits(1) == 1 ? bit : 0 - bit
+            } elif zeros < 15 {
+                run := 1 << zeros
+                if zeros > 0 { run += bits(zeros) }
+                break
+            }
+            loop k <= to {
+                alloc z := at + ZIGZAG[k]
+                k += 1
+                if co[z] != 0 {
+                    one_bit(co, z, bit)
+                } elif zeros == 0 {
+                    co[z] := new
+                    break
+                } else {
+                    zeros -= 1
+                }
+            }
+        }
+    }
+    if run > 0 {
+        loop k <= to {
+            if co[at + ZIGZAG[k]] != 0 { one_bit(co, at + ZIGZAG[k], bit) }
+            k += 1
+        }
+        run -= 1
+    }
+    return none
+}
+
+# --- from numbers to pixels ------------------------------------------------------------------------
+
+alloc half_way := list_repeat(0, 64)
+alloc flat_rows := make_rows()
+
+# Eight pixels of each value.
+proc make_rows() {
+    alloc out := bytes_repeat(0, 2048)
+    for i in 0..2048 { out[i] := i >> 3 }
+    return out
+}
+
+# A block of one colour.
+proc flat(dc, plane, o, stride) {
+    alloc v := ((dc * 4 + 16) >> 5) + 128
+    v := v < 0 ? 0 : v > 255 ? 2040 : v * 8
+    for y in 0..8 { bytes_copy(flat_rows, v, plane, o + y * stride, 8) }
+    return none
+}
+
+# From the 64 numbers of b to 64 pixels in plane[o...], in rows `stride`
+# apart; b is all zeros after it. First each column, with two more bits
+# than a number has, then each row. The factors are the cosines, times 8192.
+proc waves(b, plane, o, stride) {
+    alloc w := half_way
+    alloc i := 0
+    loop i < 8 {
+        alloc s0 := b[i]
+        alloc s1 := b[i + 8]
+        alloc s2 := b[i + 16]
+        alloc s3 := b[i + 24]
+        alloc s4 := b[i + 32]
+        alloc s5 := b[i + 40]
+        alloc s6 := b[i + 48]
+        alloc s7 := b[i + 56]
+        if (s1 | s2 | s3 | s4 | s5 | s6 | s7) == 0 {
+            s0 <<= 2
+            w[i] := s0
+            w[i + 8] := s0
+            w[i + 16] := s0
+            w[i + 24] := s0
+            w[i + 32] := s0
+            w[i + 40] := s0
+            w[i + 48] := s0
+            w[i + 56] := s0
+        } else {
+            b[i + 8] := 0
+            b[i + 16] := 0
+            b[i + 24] := 0
+            b[i + 32] := 0
+            b[i + 40] := 0
+            b[i + 48] := 0
+            b[i + 56] := 0
+            alloc z := (s2 + s6) * 4433
+            alloc t2 := z - s6 * 15137
+            alloc t3 := z + s2 * 6270
+            alloc t0 := ((s0 + s4) << 13) + 1024       # with a half, for rounding
+            alloc t1 := ((s0 - s4) << 13) + 1024
+            alloc e0 := t0 + t3
+            alloc e3 := t0 - t3
+            alloc e1 := t1 + t2
+            alloc e2 := t1 - t2
+            z := (s7 + s3 + s5 + s1) * 9633
+            alloc z3 := z - (s7 + s3) * 16069
+            alloc z4 := z - (s5 + s1) * 3196
+            alloc z1 := (s7 + s1) * 7373
+            alloc z2 := (s5 + s3) * 20995
+            t0 := s7 * 2446 - z1 + z3
+            t1 := s5 * 16819 - z2 + z4
+            t2 := s3 * 25172 - z2 + z3
+            t3 := s1 * 12299 - z1 + z4
+            w[i] := (e0 + t3) >> 11
+            w[i + 56] := (e0 - t3) >> 11
+            w[i + 8] := (e1 + t2) >> 11
+            w[i + 48] := (e1 - t2) >> 11
+            w[i + 16] := (e2 + t1) >> 11
+            w[i + 40] := (e2 - t1) >> 11
+            w[i + 24] := (e3 + t0) >> 11
+            w[i + 32] := (e3 - t0) >> 11
+        }
+        b[i] := 0
+        i += 1
+    }
+    i := 0
+    loop i < 64 {
+        alloc s0 := w[i]
+        alloc s1 := w[i + 1]
+        alloc s2 := w[i + 2]
+        alloc s3 := w[i + 3]
+        alloc s4 := w[i + 4]
+        alloc s5 := w[i + 5]
+        alloc s6 := w[i + 6]
+        alloc s7 := w[i + 7]
+        alloc z := (s2 + s6) * 4433
+        alloc t2 := z - s6 * 15137
+        alloc t3 := z + s2 * 6270
+        alloc t0 := ((s0 + s4) << 13) + 33685504       # 128 for the middle, and a half
+        alloc t1 := ((s0 - s4) << 13) + 33685504
+        alloc e0 := t0 + t3
+        alloc e3 := t0 - t3
+        alloc e1 := t1 + t2
+        alloc e2 := t1 - t2
+        z := (s7 + s3 + s5 + s1) * 9633
+        alloc z3 := z - (s7 + s3) * 16069
+        alloc z4 := z - (s5 + s1) * 3196
+        alloc z1 := (s7 + s1) * 7373
+        alloc z2 := (s5 + s3) * 20995
+        t0 := s7 * 2446 - z1 + z3
+        t1 := s5 * 16819 - z2 + z4
+        t2 := s3 * 25172 - z2 + z3
+        t3 := s1 * 12299 - z1 + z4
+        alloc v := (e0 + t3) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o] := v
+        v := (e0 - t3) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o + 7] := v
+        v := (e1 + t2) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o + 1] := v
+        v := (e1 - t2) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o + 6] := v
+        v := (e2 + t1) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o + 2] := v
+        v := (e2 - t1) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o + 5] := v
+        v := (e3 + t0) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o + 3] := v
+        v := (e3 - t0) >> 18
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        plane[o + 4] := v
+        o += stride
+        i += 8
+    }
+    return none
+}
+
+# --- a pass ----------------------------------------------------------------------------------------
+#
+# A pass has some of the colours, one unit after another. A unit is a block
+# when it is one colour alone, and otherwise as many of each as cover the
+# same part of the picture.
+
+# The blocks of a unit: their colour, how far they are to the right and
+# down in it, and how many of them a unit is wide and high.
+proc blocks_of(some) {
+    if length(some) == 1 { return [[some[0], 0, 0, 1, 1]] }
+    alloc out := []
+    for c in some {
+        for y in 0..c.v {
+            for x in 0..c.h { append(out, [c, x, y, c.h, c.v]) }
+        }
+    }
+    return out
+}
+
+# The first number of a block is the difference to the one before.
+proc next_dc(dc, dct) {
+    alloc n := symbol(dct) & 15
+    if n > 0 { dc[0] := ((dc[0] + signed(n) + 32768) & 65535) - 32768 }
+    return dc[0]
+}
+
+# Reads a pass of a plain picture straight into pixels. Returns how many
+# rows of units it has: all of them, unless the file ends too early.
+proc plain_pass(some, nx, ny, restart) {
+    alloc b := list_repeat(0, 64)
+    alloc all := blocks_of(some)
+    alloc units := nx * ny
+    alloc until := restart > 0 ? restart : units
+    alloc turn := 0
+    alloc lost := false
+    alloc unit := 0
+    loop unit < units {
+        if unit == until {
+            until += restart
+            if again(turn) { lost := false }
+            turn := (turn + 1) & 7
+            for c in some { c.dc[0] := 0 }
+        }
+        alloc ux := unit % nx
+        alloc uy := unit // nx
+        for [c, x, y, h, v] in all {
+            alloc wide := c.wide
+            alloc o := ((uy * v + y) * wide + ux * h + x) * 8
+            if plain(b, c.dc, c.dct, c.act, c.steps) {
+                waves(b, c.plane, o, wide)
+            } else {
+                flat(b[0], c.plane, o, wide)
+            }
+        }
+        unit += 1
+        if jn < jz {
+            if jcut { return uy }
+            lost := true
+        }
+        if lost { unit := until < units ? until : units }
+    }
+    return ny
+}
+
+# Reads a pass of a progressive picture into the lists `co`: the numbers
+# `from` to `to` of each block, without the `low` last bits. When `high` is
+# not 0, passes before this one had all but the last `high` bits.
+proc part_pass(some, nx, ny, restart, from, to, high, low) {
+    alloc all := blocks_of(some)
+    alloc units := nx * ny
+    alloc until := restart > 0 ? restart : units
+    alloc turn := 0
+    alloc lost := false
+    alloc unit := 0
+    alloc c := some[0]
+    alloc co := c.co
+    alloc act := c.act
+    run := 0
+    loop unit < units {
+        if unit == until {
+            until += restart
+            if again(turn) { lost := false }
+            turn := (turn + 1) & 7
+            run := 0
+            for each in some { each.dc[0] := 0 }
+        }
+        if lost {
+            unit := until < units ? until : units
+            continue
+        }
+        alloc ux := unit % nx
+        alloc uy := unit // nx
+        if from > 0 {
+            alloc at := (uy * c.across + ux) * 64
+            if high > 0 {
+                next_pass(co, at, act, from, to, 1 << low)
+            } elif run == 0 {
+                first_pass(co, at, act, from, to, low)
+            } else {
+                # nothing for all of these
+                alloc more_units := run - 1
+                if more_units > until - unit - 1 { more_units := until - unit - 1 }
+                if more_units > units - unit - 1 { more_units := units - unit - 1 }
+                run -= more_units + 1
+                unit += more_units
+            }
+        } else {
+            for [each, x, y, h, v] in all {
+                alloc at := ((uy * v + y) * each.across + ux * h + x) * 64
+                if high == 0 {
+                    each.co[at] := next_dc(each.dc, each.dct) << low
+                } elif bits(1) == 1 {
+                    each.co[at] |= 1 << low
+                }
+            }
+        }
+        unit += 1
+        if jn < jz { lost := true }
+    }
+    return none
+}
+
+# The pixels of a progressive picture, after its last pass.
+proc from_parts(c) {
+    alloc b := list_repeat(0, 64)
+    alloc co := c.co
+    alloc q := c.steps
+    for y in 0..c.down {
+        for x in 0..c.wide >> 3 {
+            alloc at := (y * c.across + x) * 64
+            alloc o := (y * c.wide + x) * 8
+            alloc any := false
+            alloc i := 1
+            loop i < 64 {
+                alloc v := co[at + i]
+                if v != 0 {
+                    b[i] := (((v + 32768) & 65535) - 32768) * q[i]
+                    any := true
+                }
+                i += 1
+            }
+            alloc dc := (((co[at] + 32768) & 65535) - 32768) * q[0]
+            if any {
+                b[0] := dc
+                waves(b, c.plane, o, c.wide)
+            } else {
+                flat(dc, c.plane, o, c.wide)
+            }
+        }
+    }
+    return none
+}
+
+# --- colours --------------------------------------------------------------------------------------
+
+# Row y of a colour, as wide as the picture, into `to`. Where a colour is
+# stored at half the size, three quarters of a pixel come from the nearest
+# one that is stored and one quarter from the next.
+proc widen(c, y, w, to) {
+    alloc src := c.plane
+    alloc n := c.n
+    alloc near := y * c.wide
+    alloc far := near
+    alloc i := 0
+    if c.how >= 2 {
+        # half as high
+        alloc j := y >> 1
+        alloc k := (y & 1) == 0 ? j - 1 : j + 1
+        if k < 0 { k := 0 } elif k >= c.rows { k := c.rows - 1 }
+        near := j * c.wide
+        far := k * c.wide
+    }
+    if c.how == 0 {
+        near := y * c.v // c.most_v * c.wide
+        loop i < w {
+            to[i] := src[near + i * c.h // c.most_h]
+            i += 1
+        }
+    } elif c.how == 1 {
+        alloc now := src[near]
+        alloc next := src[near + 1]
+        to[0] := now
+        to[1] := (now * 3 + next + 2) >> 2
+        i := 1
+        loop i < n - 1 {
+            alloc before := now
+            now := next
+            next := src[near + i + 1]
+            to[i * 2] := (now * 3 + before + 1) >> 2
+            to[i * 2 + 1] := (now * 3 + next + 2) >> 2
+            i += 1
+        }
+        to[i * 2] := (next * 3 + now + 1) >> 2
+        to[i * 2 + 1] := next
+    } elif c.how == 2 {
+        alloc round := (y & 1) + 1
+        loop i < n {
+            to[i] := (src[near + i] * 3 + src[far + i] + round) >> 2
+            i += 1
+        }
+    } else {
+        alloc now := src[near] * 3 + src[far]
+        alloc next := src[near + 1] * 3 + src[far + 1]
+        to[0] := (now * 4 + 8) >> 4
+        to[1] := (now * 3 + next + 7) >> 4
+        i := 1
+        loop i < n - 1 {
+            alloc before := now
+            now := next
+            next := src[near + i + 1] * 3 + src[far + i + 1]
+            to[i * 2] := (now * 3 + before + 8) >> 4
+            to[i * 2 + 1] := (now * 3 + next + 7) >> 4
+            i += 1
+        }
+        to[i * 2] := (next * 3 + now + 8) >> 4
+        to[i * 2 + 1] := (next * 4 + 7) >> 4
+    }
+    return none
+}
+
+# A row of brightness and two differences, to red, green and blue.
+proc colours(w, a, i, b, j, c, k, out, o) {
+    alloc end := i + w
+    loop i < end {
+        alloc y := a[i]
+        alloc cb := b[j] - 128
+        alloc cr := c[k] - 128
+        alloc v := y + ((cr * 91881 + 32768) >> 16)
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        out[o] := v
+        v := y + ((32768 - cb * 22554 - cr * 46802) >> 16)
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        out[o + 1] := v
+        v := y + ((cb * 116130 + 32768) >> 16)
+        if v < 0 { v := 0 } elif v > 255 { v := 255 }
+        out[o + 2] := v
+        i += 1
+        j += 1
+        k += 1
+        o += 4
+    }
+    return none
+}
+
+# The planes put together. `kind` is 1 for grey, 3 for red, green and blue,
+# 4 for inks: cyan, magenta, yellow and black, which every program writes
+# upside down, 255 for no ink. `differences` says that the first three are
+# brightness and two differences instead.
+proc together(all, w, h, kind, differences) {
+    alloc out := bytes_repeat(255, w * h * 4)
+    alloc wide := [c.how < 0 ? false : bytes_repeat(0, w + 2) for c in all]
+    alloc from := list_repeat(0, 4)
+    alloc rows := [c.how < 0 ? c.plane : wide[i] for i, c in all]
+    for y in 0..h {
+        for i, c in all {
+            if c.how < 0 { from[i] := y * c.wide } else { widen(c, y, w, wide[i]) }
+        }
+        alloc o := y * w * 4
+        alloc r0 := rows[0]
+        alloc a := from[0]
+        if kind == 1 {
+            for x in 0..w {
+                alloc v := r0[a + x]
+                out[o] := v
+                out[o + 1] := v
+                out[o + 2] := v
+                o += 4
+            }
+            continue
+        }
+        if differences {
+            colours(w, r0, a, rows[1], from[1], rows[2], from[2], out, o)
+        } else {
+            for i in 0..3 {
+                alloc r := rows[i]
+                alloc p := from[i]
+                for x in 0..w { out[o + x * 4 + i] := r[p + x] }
+            }
+        }
+        if kind == 4 {
+            alloc r3 := rows[3]
+            alloc p := from[3]
+            # With differences the inks are the opposite of what they give.
+            alloc turn := differences ? 255 : 0
+            for x in 0..w {
+                alloc k := r3[p + x]
+                for i in o..o + 3 { out[i] := (out[i] ^ turn) * k // 255 }
+                o += 4
+            }
+        }
+    }
+    return out
+}
+
+# --- the file ---------------------------------------------------------------------------------------
+
+proc broken() { raise("ValueError: a damaged picture") }
+
+# Reads the file up to its end, or to what makes no sense. `f` collects what
+# there is to know, `most` is how many pixels a picture may have.
+proc read(f, most) {
+    alloc b := jd
+    alloc steps := list_repeat(false, 4)
+    alloc dcts := list_repeat(false, 4)
+    alloc acts := list_repeat(false, 4)
+    alloc restart := 0
+    alloc work := 0
+    loop true {
+        if jm == 0 { next_mark() }
+        alloc m := jm
+        jm := 0
+        if m == 0xD9 or jcut { return none }
+        if m == 0x01 or (m >= 0xD0 and m <= 0xD8) { continue }
+        alloc p := jp + 2
+        alloc end := jp + ((b[jp] << 8) | b[jp + 1])
+        if end < p or end > je { broken() }
+        jp := end
+        if m == 0xDB {
+            loop p < end {
+                alloc two := b[p] >> 4
+                alloc which := b[p] & 15
+                p += 1
+                if which > 3 or two > 1 or p + 64 * (two + 1) > end { broken() }
+                alloc t := list_repeat(0, 64)
+                for i in 0..64 {
+                    t[ZIGZAG[i]] := two == 0 ? b[p + i] : (b[p + i * 2] << 8) | b[p + i * 2 + 1]
+                }
+                p += 64 * (two + 1)
+                steps[which] := t
+            }
+        } elif m == 0xC4 {
+            loop p + 17 <= end {
+                alloc which := b[p] & 15
+                alloc counts := [b[p + i] for i in 1..17]
+                alloc many := sum_of(counts)
+                if which > 3 or b[p] > 31 or p + 17 + many > end { broken() }
+                alloc t := table(counts, [b[p + 17 + i] for i in 0..many])
+                if t == false { broken() }
+                if b[p] < 16 { dcts[which] := t } else { acts[which] := t }
+                p += 17 + many
+            }
+        } elif m == 0xDD {
+            restart := (b[p] << 8) | b[p + 1]
+        } elif m == 0xE0 {
+            if end - p >= 5 and bytes_to_string(b[p:p + 4]) == "JFIF" { f.jfif := true }
+        } elif m == 0xEE {
+            if end - p >= 12 and bytes_to_string(b[p:p + 5]) == "Adobe" { f.adobe := b[p + 11] }
+        } elif m >= 0xC0 and m <= 0xCF and m != 0xC8 and m != 0xCC {
+            if m > 0xC2 { broken() }
+            f.parts := m == 0xC2
+            size_of(f, p, end, most)
+        } elif m == 0xDA {
+            alloc some := []
+            alloc many := b[p]
+            for i in 0..many {
+                for c in f.all {
+                    if c.id == b[p + 1 + i * 2] and c not in some {
+                        alloc t := b[p + 2 + i * 2]
+                        c.dct := dcts[t >> 4]
+                        c.act := acts[t & 15]
+                        if c.dct == false { c.dct := usual((t >> 4) & 1) }
+                        if c.act == false { c.act := usual(2 + (t & 1)) }
+                        # The table as it is now counts, also when another one
+                        # of the same number follows before the next pass.
+                        if c.steps == false { c.steps := steps[c.which] }
+                        if c.steps == false { broken() }
+                        c.dc[0] := 0
+                        append(some, c)
+                        break
+                    }
+                }
+            }
+            if many == 0 or length(some) != many { broken() }
+            p += 1 + many * 2
+            alloc nx := f.across
+            alloc ny := f.down
+            if many == 1 {
+                nx := (some[0].n + 7) >> 3
+                ny := (some[0].rows + 7) >> 3
+            }
+            jw := 0
+            jn := 0
+            jz := 0
+            if f.parts {
+                alloc low := b[p + 2] & 15
+                if b[p + 1] > 63 or b[p] > b[p + 1] or low > 13 or (b[p] > 0 and many > 1) { broken() }
+                # No real picture comes in so many passes. The later ones look at each number.
+                work += nx * ny * (b[p + 2] > 15 ? 1 + (b[p + 1] - b[p]) // 8 : 1)
+                if work > 1000000 + f.w * f.h * 2 { return none }
+                f.shown := f.h
+                part_pass(some, nx, ny, restart, b[p], b[p + 1], b[p + 2] >> 4, low)
+            } else {
+                alloc rows := plain_pass(some, nx, ny, restart)
+                f.shown := many == length(f.all) and rows < ny ? rows * 8 * f.most_v : f.h
+            }
+        }
+    }
+}
+
+# The size of the picture and what its colours are, at b[p].
+proc size_of(f, p, end, most) {
+    alloc b := jd
+    alloc many := b[p + 5]
+    f.h := (b[p + 1] << 8) | b[p + 2]
+    f.w := (b[p + 3] << 8) | b[p + 4]
+    if length(f.all) > 0 or b[p] != 8 or p + 6 + many * 3 > end { broken() }
+    if f.w == 0 or f.h == 0 or f.w * f.h > most or (many != 1 and many != 3 and many != 4) { broken() }
+    for i in 0..many {
+        p += 3
+        alloc c := {id: b[p + 3], h: b[p + 4] >> 4, v: b[p + 4] & 15, which: b[p + 5], steps: false, dc: [0]}
+        if c.h < 1 or c.h > 4 or c.v < 1 or c.v > 4 or c.which > 3 { broken() }
+        append(f.all, c)
+        if c.h > f.most_h { f.most_h := c.h }
+        if c.v > f.most_v { f.most_v := c.v }
+    }
+    # units in a row, and rows of them
+    f.across := (f.w + 8 * f.most_h - 1) // (8 * f.most_h)
+    f.down := (f.h + 8 * f.most_v - 1) // (8 * f.most_v)
+    for c in f.all {
+        c.n := (f.w * c.h + f.most_h - 1) // f.most_h           # pixels in a row, and rows
+        c.rows := (f.h * c.v + f.most_v - 1) // f.most_v
+        c.across := f.across * c.h                              # blocks, with those that only fill a unit
+        c.down := f.down * c.v
+        c.wide := c.across * 8
+        c.most_h := f.most_h
+        c.most_v := f.most_v
+        # How widen() makes its rows as wide as the picture: -1 for not at
+        # all, 1 when they are half as wide, 2 half as high, 3 both, 0 for
+        # the rest.
+        alloc half_high := c.v * 2 == f.most_v
+        c.how := 0
+        if c.h == f.most_h {
+            c.how := c.v == f.most_v ? -1 : half_high ? 2 : 0
+        } elif c.h * 2 == f.most_h and c.n > 2 {
+            c.how := c.v == f.most_v ? 1 : half_high ? 3 : 0
+        }
+        c.plane := bytes_repeat(128, c.wide * c.down * 8)
+        if f.parts { c.co := list_repeat(0, c.across * c.down * 64) }
+    }
+    return none
+}
+
+# `most` is how many pixels a picture may have.
+proc decode(b, most) {
+    jd := b
+    je := length(b)
+    jp := 2
+    jm := 0
+    jcut := false
+    alloc f := {
+        w: 0, h: 0, across: 0, down: 0, most_h: 1, most_v: 1,
+        all: [],                    # the colours
+        parts: false,               # is it a progressive one?
+        shown: 0,                   # how many rows of pixels the file has
+        jfif: false, adobe: -1      # marks that say what the colours are
+    }
+    # What came before a damaged place can be shown.
+    try { read(f, most) } except e { }
+    jd := []
+    if f.shown == 0 { return false }
+    alloc all := f.all
+    if f.parts {
+        for c in all {
+            if c.steps == false { return false }
+            from_parts(c)
+            c.co := none
+        }
+    }
+    alloc kind := length(all)
+    alloc differences := false
+    if kind == 3 {
+        differences := f.jfif or (f.adobe >= 0 ? f.adobe != 0 : [c.id for c in all] != [82, 71, 66])
+    } elif kind == 4 {
+        differences := f.adobe > 0
+    }
+    if f.shown >= f.h { return [f.w, f.h, together(all, f.w, f.h, kind, differences)] }
+    # What the file does not have any more is clear.
+    for c in all { c.rows := (f.shown * c.v + f.most_v - 1) // f.most_v }
+    alloc out := bytes_repeat(0, f.w * f.h * 4)
+    bytes_copy(together(all, f.w, f.shown, kind, differences), 0, out, 0, f.w * f.shown * 4)
+    return [f.w, f.h, out]
+}
+
+proc sum_of(list) {
+    alloc out := 0
+    for v in list { out += v }
+    return out
+}
