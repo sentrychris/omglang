@@ -66,11 +66,15 @@ section "OMG OS: the whole system in QEMU"
 trap '' PIPE
 
 "$OMG_NATIVE" --build tests/sound/pattern.omg "$OSS_W/pattern" > /dev/null
+"$OMG_NATIVE" --build tests/music/pattern.omg "$OSS_W/parts" > /dev/null
+mkdir "$OSS_W/songs" "$OSS_W/silence"
+"$OSS_W/parts" "$OSS_W/songs" 20000 500 39500 > /dev/null
+"$OSS_W/parts" "$OSS_W/silence" -60 -60 -60 > /dev/null
 "$OMG_NATIVE" --build tools/unix/sleep.omg "$OSS_W/sleep" > /dev/null
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" \
-    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
@@ -172,6 +176,17 @@ oss_keys tab
 oss_check end "Tab goes to its buttons"
 oss_keys ret
 oss_check ended "and the program can be ended"
+oss_check playing "songs are played"
+oss_keys audionext
+oss_check "next song" "a key goes to the next one"
+oss_keys audioplay
+oss_check held "a key holds it"
+oss_keys audioprev
+oss_check "song before" "a key goes to the one before"
+oss_keys audioplay
+oss_check "plays again" "and it goes on"
+oss_keys audiostop
+oss_check stopped "until a key stops it"
 oss_check "end it" "all of that is done"
 oss_keys ctrl-alt-backspace
 for ((oss_i = 0; oss_i < 4; oss_i++)); do
@@ -230,7 +245,8 @@ assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pat
     "$(oss_file check/volumes | tr -s ' \t\n' ' ' | sed 's/ $//')"
 # The first two seconds are the kernel's own chime, and silence after it.
 { head -c 44 "$OSS_W/heard.wav"; tail -c "+$((45 + 2 * 192000))" "$OSS_W/heard.wav"; } > "$OSS_W/played.wav"
-assert_eq "both are heard" "low yes, high yes" "$("$OSS_W/pattern" most "$OSS_W/played.wav" 144000 96000)"
+# The low one was played once by itself and once more by the music player.
+assert_eq "both are heard, and then three songs" "low yes, high yes" "$("$OSS_W/pattern" most "$OSS_W/played.wav" 204000 96000)"
 assert_contains "the kernel's messages are in a file" "RESULT PASS" "$(oss_file var/log/kernel.log)"
 assert_eq "no program of the desktop has failed" "" "$(oss_file var/log/desktop.log | grep -i 'traceback\|error\|started again')"
 
