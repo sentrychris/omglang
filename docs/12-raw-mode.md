@@ -44,6 +44,24 @@ A kernel is built by calling `generate_bare` in
 a flat image for a load address. [`build_os.omg`](../tools/os/build_os.omg)
 does that.
 
+With `--debug` as well the executable has debug information, and gdb
+shows lines, variables and the calls ([07](07-debugging.md#looking-at-a-machine-code-executable)).
+A variable with a [layout](#layouts) is a C pointer to a struct there:
+`print *task` shows its fields, `print task->next->pid` follows them.
+
+For a kernel, call `debug_wanted(true, current_dir)` before
+`generate_bare`. The result then has `elf` beside `bytes`: a file with
+the same code and what a debugger wants to know about it. The image
+itself does not change. With QEMU:
+
+```sh
+qemu-system-x86_64 -drive format=raw,file=omgos.img -S -gdb tcp:127.0.0.1:1234
+gdb -ex 'target remote 127.0.0.1:1234' -ex 'hbreak kernel_main' kernel.elf
+```
+
+`bt` in the [dispatcher](#interrupts-in-a-kernel-image) goes on through
+the interrupt to the code that was interrupted.
+
 ## The rules
 
 - Every value is one 64-bit word: an integer, an address, or the bits of

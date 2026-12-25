@@ -41,6 +41,7 @@ BESIDE=(
     gba
     process
     raw
+    gdb
     os
     os-boot
     os-net
