@@ -24,6 +24,9 @@ Where the expected answers come from:
 | `pages/boxes.html`, `want/boxes.txt` | boxes without text, and where each must be | by hand: every line of `boxes.txt` was worked out from the CSS rules before it was kept |
 | `pages/paint.html` | borders, a gradient, round corners, a see-through disc, pictures | its checksum is the same from the Linux and the Windows build |
 | `pages/text.html` | text in the browser's twelve usual faces, drawn with `OMG_FONTS=tools/draw/fonts` | its checksum is the one that the browser gave before its fonts moved to `tools/draw/`, on a Linux with the same Liberation fonts |
+| `ways.txt`, `want/ways.txt` | 136 small pages in which text runs from left to right, from right to left, or both, and where each letter and each piece of an element must be | the first 21 by hand, the others by a program that puts words, elements and styles together at random; the answers are Chromium's (`node tests/browser/ways.js`, which needs Playwright) |
+| `Blocky-Regular.ttf` | the font of those pages: every letter is a box half as wide as the font is large, so that no two programs differ in how wide a word is | a few lines of Python with fontTools |
+| `pages/ways.html` | Hebrew, Arabic and Thai in paragraphs, lists, a table and a form, drawn with `OMG_FONTS=tools/draw/fonts` | the checksum was kept after the picture had been compared with Chromium's by eye |
 | `urls.txt`, `want/urls.txt` | addresses to take apart and links to resolve | by hand |
 | `js/*.js`, `js/want/*.txt` | scripts for the JavaScript engine alone (`tools/browser/js/run.omg`), each printing lines | `TZ=UTC node script.js` with Node 22: the engine must print the same, byte for byte |
 | `js/char-zero.js` | strings with the character of code 0 in them | Node, as the others. Not run where `omg --build` goes through C (macOS): a string of the C runtime ends at its first NUL, see `docs/06-runtime.md` |

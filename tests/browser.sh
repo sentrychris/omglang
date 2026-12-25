@@ -231,6 +231,14 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "... and so is one with text, in our own fonts" \
         "91c32c7c68b9226ff628ffa2326242c842679bb2268f8ea0d0911ad00a8cabf4" "$(br sum "$BR_W/text.png")"
 
+    # Text that runs from right to left, or both ways.
+    assert_eq "letters stand where Chromium puts them, in text of both directions" \
+        "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser)"
+    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/ways.html --page-only --size 420x700 \
+        --screenshot "$BR_W/ways.png" >/dev/null 2>&1
+    assert_eq "Hebrew, Arabic and Thai are painted to the same pixels everywhere" \
+        "54580f32e86177b13e6d575593fd9fbba7c3ee88f692d93c58be8be9aba28453" "$(br sum "$BR_W/ways.png")"
+
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
         "$(head -c 4 "$BR_W/dom.png" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
