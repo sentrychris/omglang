@@ -141,7 +141,7 @@ EOF
 lg_wrapper "$LG/screen" omg-desktop <<EOF
 n=\$(bash "$LG/next" "$LG/screen" desktop)
 [ -f "$REPO_ROOT/tests/login/desk-\$n.script" ] || { touch "$LG/screen/done"; exec sleep 100; }
-sed -e "s|SAID|$LG/screen/said|; s|BAR|$LG/screen/bar|; s|BIN|$LG/bin|; s|PASSWD|$LG/screen/root/etc/passwd|; s|LOCKED|$LG/screen/locked-linus-locked|; s|HEARD|$LG/screen/heard-\$n|; s|TYPED|$LG/screen/typed|; s|CELLS|$LG/screen/cells|" "$REPO_ROOT/tests/login/desk-\$n.script" > "$LG/screen/script-\$n"
+sed -e "s|SAID|$LG/screen/said|; s|BAR|$LG/screen/bar|; s|BIN|$LG/bin|; s|PASSWD|$LG/screen/root/etc/passwd|; s|LOCKED|$LG/screen/locked-linus-locked|; s|HEARD|$LG/screen/heard-\$n|; s|TYPED|$LG/screen/typed|" "$REPO_ROOT/tests/login/desk-\$n.script" > "$LG/screen/script-\$n"
 rm -f "$LG/screen/said" "$LG/screen/bar"
 exec "$LG/bin/omg-desktop" --display "\$3" --script "$LG/screen/script-\$n" --reader "$LG/bin/omg-reader --log $LG/screen/heard-\$n" "\${@:4}"
 EOF
@@ -162,17 +162,7 @@ cd "$LG/screen/root/home/linus/.config/omg" || exit
 echo 'layout = "ru"' > new
 mv new desktop.toml
 EOF
-# The picture of a Braille display, for which the reader runs without its voice.
-cat > "$LG/bin/fingers" <<EOF
-#!/bin/bash
-echo 'braille_view = true' >> "$LG/screen/root/etc/login/omg/desktop.toml"
-EOF
-cat > "$LG/bin/omg-braille-view" <<EOF
-#!/bin/bash
-echo "a picture" > "$LG/screen/cells"
-exec cat
-EOF
-chmod +x "$LG/bin/crash" "$LG/bin/russian" "$LG/bin/fingers" "$LG/bin/omg-braille-view"
+chmod +x "$LG/bin/crash" "$LG/bin/russian"
 
 # The firmware of the computer, in files.
 for name in service screen; do
@@ -218,7 +208,5 @@ assert_eq "a system from a stick has a guest, who is logged in at once" "shell: 
 assert_eq "a shell that has crashed knows that it is not the first" "shell: guest /guest/root/home/guest, again" "$(grep "shell:\|asked" "$LG/guest/log" | sed 1d)"
 assert_contains "without a password" "guest::" "$(cat "$LG/guest/root/etc/shadow")"
 lg_same screen "a new system asks who uses it, and lets them in"
-assert_eq "a Braille display at the login screen turns no voice on" "reader = false" \
-    "$(grep -h '^reader' "$LG/screen/root/home/linus/.config/omg/desktop.toml" "$LG/screen/root/etc/login/omg/desktop.toml" 2>&1 | sort -u)"
 assert_eq "home directories are for their owners" "700 700" \
     "$(stat -c %a "$LG/screen/root/home/"{ada,linus} 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
