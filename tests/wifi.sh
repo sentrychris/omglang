@@ -43,7 +43,7 @@ section "Wi-Fi: the service and the command"
 mkdir -p "$WF_W/root/run"
 wf_do() {
     echo "\$ omg-wifi $*"
-    (cd "$WF_W" && exec timeout 60 ./omg-wifi "$@" --root "$WF_W/root" 2>&1)
+    (cd "$WF_W" && within 60 ./omg-wifi "$@" --root "$WF_W/root" 2>&1)
 }
 # wf_until <text>: until the command says that.
 wf_until() {
