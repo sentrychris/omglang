@@ -29,7 +29,7 @@ and waiting for its pull request. Finished items move to
 
 | Lane | Now | Then |
 | ---- | --- | ---- |
-| L | #167 | L22, L37 |
+| L | L35, L41 | L22, L37 |
 | K | K34, K35, K40 to K42 | K29 |
 | D | K37 to K39 | K27 |
 | G | G32, G33, G35, G36 | G31 |
@@ -41,35 +41,32 @@ has to pass on top of the one before. In this order:
 
 | | Items | What |
 | - | ----- | ---- |
-| 1 | L23, L32, L35, L39, L40 | Faster programs, and the calls that commands miss (#167) |
-| 2 | T19, T20, T26 | Pictures and fonts as web pages have them; films (#171) |
-| 3 | I7, I8, I10, G29, K33 to K36, K41, K42 | USB sticks, backups, exFAT, large sectors, OMG OS beside another system, and what the kernel gained since |
-| 4 | G30, K38 | Commands for the network, and groups of machines |
-| 5 | K37, K39, G32 | The time from the network, names without a server, SSH |
-| 6 | G18, G19, G24, G28 | Writing from right to left, a screen reader, Chinese, Japanese and Korean, the desktop in 17 other languages (#162) |
-| 7 | G26, G27 | Help on the machine itself, `make` |
-| 8 | G33 | Printing |
-| 9 | T15, T17, T18 | The browser: what it remembers, and how pages look |
-| 10 | L16, I4 | Packages, and installing programs |
-| 11 | G34, G35, G36 | PDF documents, folders of other computers, music |
+| 1 | T19, T20, T26 | Pictures and fonts as web pages have them; films (#171) |
+| 2 | I7, I8, I10, G29, K33 to K36, K41, K42 | USB sticks, backups, exFAT, large sectors, OMG OS beside another system, and what the kernel gained since |
+| 3 | G30, K38 | Commands for the network, and groups of machines |
+| 4 | K37, K39, G32 | The time from the network, names without a server, SSH |
+| 5 | G18, G19, G24, G28 | Writing from right to left, a screen reader, Chinese, Japanese and Korean, the desktop in 17 other languages (#162) |
+| 6 | G26, G27 | Help on the machine itself, `make` |
+| 7 | G33 | Printing |
+| 8 | T15, T17, T18 | The browser: what it remembers, and how pages look |
+| 9 | L16, I4 | Packages, and installing programs |
+| 10 | G34, G35, G36 | PDF documents, folders of other computers, music |
 
 ## Language
 
 | Item | Size | State | What, and when it is done |
 | ---- | ---- | ----- | ------------------------- |
 | L16 | L | finished, a pull request of its own | **Packages.** A manifest, versions, a lock file, sources that are fetched, and `omg-pkg`. The language finds the packages of a project already |
-| L22 | S | open | **Memory after a caught error, in C builds.** Machine code gives everything back since #158. Through C the variables of the procs that were left stay in memory: 60 to 1,100 bytes for each error. The way that seems best is `__attribute__((cleanup))` with `-fexceptions` and `_Unwind_ForcedUnwind`; a trial works with gcc and clang, not with MinGW, and makes `omg` take a quarter longer to compile |
-| L23 | S | open | **sin, cos and tan of large numbers** lose digits on x86-64: seven are right at 10^12 |
+| L22 | S | open, put off | **Memory after a caught error, in C builds.** Machine code gives everything back. Through C the variables of the procs that were left stay in memory: 111 to 1,081 bytes for each error. A trial with `__attribute__((cleanup))`, `-fexceptions` and `_Unwind_ForcedUnwind` works with gcc and clang, not with MinGW. It costs 5 µs for an error instead of 0.16, and clang takes 160 s for `omg` instead of 130 |
 | L24 | S | mostly finished | **`omg` through C takes `gcc -O1` 311 seconds**, because of a few very large functions. Matters to every system that has no binary of its own. CI keeps what clang made of each file, and large tables are data now (the browser at `-O3`: 351 seconds instead of 568); gcc was not measured again |
-| L29 | M | open | **What the faster loops left over.** Sorting with a proc that compares became 12% slower with the faster loops, cause unknown; comparing texts is 17% of the time that `omg` takes to build itself; loops outside of a proc have no fast version |
+| L29 | S | open | **Comparing texts** is 17% of the time that `omg` takes to build itself. The rest of this item is done: sorting with a proc that compares is 8% faster than before, and loops outside of a proc have a fast version (#167) |
 | L31 | S | open | **Dead keys in windows of the runtime.** On other X servers `´` and `e` make `e` in a program that uses `window_open`, such as the browser. Windows of the toolkit have them, and so does everything on the desktop of OMG |
-| L32 | S | open | **Small things that programs ran into**: a stack overflow in a C build says "line 0" |
 | L33 | M | open | **Debug information for Windows**, and lines for the runtime's own procs |
-| L35 | M | open | **Programs without what they do not use.** A program with the toolkit is 6 to 7 MB, because every proc of every module it imports is in it. Leave out those that nothing can call, and say how procs that are only reached through a value or a name are kept |
+| L35 | M | begun | **Programs without what they do not use.** What can never run of a proc is left out now: the calculator went from 6.26 to 5.91 MB (#167). Leaving out whole procs that nothing can call would save 13 to 17% of a program with the toolkit, measured; most of it is reached through values |
 | L37 | M | open | **Types in the toolchain itself.** `src/` and `std/` say what their procs take and give, once the checked-in `omg` knows types. Then in `tools/lib` and `tools/ui`, which most programs import |
 | L38 | S | open | **Workers on Windows**, where a program cannot be copied: a new one that is given its work. And a profiler that sees into shared libraries |
-| L39 | M | open | **Calls that commands and the shell still miss**: to become another program (`exec`; `env`, `nohup` and `admin` have to stay beside what they start), to wait until the disk has everything (`sync`, `fsync`), to cut a file to a length, a second name for a file, `nice`, the settings of a terminal, a pipe with a name, limits, when a file was read (`touch -a`) and the times of a link. Also a path of 4,094 or 4,095 bytes, which Linux takes and `omg` refuses |
-| L40 | S | open | **Ctrl-Z in the moment when a program begins.** `process_start` with `foreground` waits for ever when the new process is halted before it is the program: the shell stands still. The repair is written and tried on Linux (the parent looks, lets the child go on, and halts the program once it runs); it needs its test and macOS |
+| L41 | L | taken | **Machine code for 64-bit ARM**, for the handheld and for computers that have no `omg` of their own |
+| L42 | M | open | **Whole numbers in JavaScript as plain numbers** up to 2^53, not as BigInt. A rough trial ran the interpreter 1.7 times faster still |
 
 ## OMG OS
 

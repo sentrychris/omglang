@@ -5,7 +5,7 @@ rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
 changed since then rest on the suites they name; the last of them came
-with the new file system on 2026-12-25 (#173).
+with the faster compiler on 2026-12-26 (#167).
 
 | Level | Name | Means |
 | ----: | ---- | ----- |
@@ -42,9 +42,9 @@ else can repeat: a suite in CI, a benchmark, a boot log.
 | Diagnostics | 3 | A syntax error shows the line, a marker under the place and often a hint, up to ten at once; `syntax` suite | Errors that are found when a program runs have a line and no column |
 | Errors and tracebacks | 4 | `try` / `except` / `finally` and tracebacks agree on every back end | |
 | Bytecode VM | 4 | Runs the whole corpus and the REPL; `omg --vm` | Slow on loops, which matters little since `omg foo.omg` runs machine code |
-| x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI; 47,000 random procedures gave the same as on the VM. Faster than the C route on `nbody` and `matmul`, 1.2 to 1.9 times slower on `mandelbrot`, `gcd` and `sieve` | Loops outside of a proc have no fast version (L29) |
-| C back end and runtime | 3 | Corpus passes under AddressSanitizer and UndefinedBehaviorSanitizer in CI; strings, lists and dicts are given back | A caught error leaves 60 to 1,100 bytes behind (L22); `omg` itself took gcc five minutes at `-O1` (L24) |
-| JavaScript back end and runtime | 3 | Corpus passes under node; runs the web playground | No sockets, windows or sound |
+| x86-64 back end and runtime | 4 | Corpus, self-rebuild, second rebuild byte-identical; Linux and Windows in CI; 47,000 random procedures gave the same as on the VM. Faster than the C route on `nbody` and `matmul`, 1.2 to 1.9 times slower on `mandelbrot`, `gcd` and `sieve` | Only x86-64 (L41) |
+| C back end and runtime | 3 | Corpus passes under AddressSanitizer and UndefinedBehaviorSanitizer in CI; strings, lists and dicts are given back | A caught error leaves 111 to 1,081 bytes behind (L22); `omg` itself took gcc five minutes at `-O1` (L24) |
+| JavaScript back end and runtime | 3 | Corpus passes under node; 3,866 random programs did the same as on the other back ends; runs the web playground, where `fib(25)` takes 1.1 s instead of 17 since #167 | No sockets, windows or sound; whole numbers are BigInt, which is slow (L42) |
 | Memory management | 4 | Reference counting, and a search for values that hold each other ([ADR 18](docs/adr/0018-values-that-hold-each-other.md)); an error that is caught leaves nothing behind in machine code. The `cycles` suite runs the language's tests with a search at every 7th chance | The program stands still during a search: 28 ms with 100,000 values in use |
 | Concurrency | 2 | One event loop over `tcp_poll`; `std/workers` shares a list of work out to copies of the program ([ADR 16](docs/adr/0016-workers-are-copies.md)): four of them take 81 ms for what takes one 272 | One after the other on Windows (L38) and in JavaScript; no threads, by design |
 | Foreign function interface | 3 | All ten builtins, callbacks included, on Linux, Windows and in C builds; tried with SQLite and SDL2 | Not in the interpreter and the REPL |

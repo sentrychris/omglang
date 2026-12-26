@@ -63,6 +63,10 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   the inner name of a module's proc (`__mod_1__f`) only where the program has
   that text as a whole. One that puts it together from pieces and calls it
   may get a wrong result, or an error because the proc was left out.
+  imports work inside and nothing to use in a program. Machine code and C
+  expect the inner name of a module's proc (`__mod_1__f`) only where the
+  program has that text as a whole; one that puts it together from pieces
+  and calls it may get a wrong result.
 
 ## Windows
 
