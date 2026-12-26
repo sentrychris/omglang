@@ -720,10 +720,10 @@ section "OMG-OS: programs that use USB devices themselves"
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
     grep -h '^alloc \(E[A-Z]*\|FD_\(FLAGS\|POS\|FILE\)\|O_ACCMODE\|O_RDONLY\|POLL_\(OUT\|ERROR\|HANG_UP\)\) *:=' \
         tools/os/kernel/fs.omg tools/os/kernel/icmp.omg tools/os/kernel/proc.omg tools/os/kernel/syscall.omg
-    sed -n '/^proc \(ring_[a-z]*\|trb_put\)(/,/^}/p' tools/os/kernel/xhci.omg
-    sed -n '/^proc usb_\(sleep\|endpoint_command\|endpoint_clear\|control\|control_now\|descriptor\|context\|input_[a-z]*\|exponent\|open\|address_again\)(/,/^}/p' \
+    sed -nE '/^proc (ring_[a-z]*|trb_put)\(/,/^}/p' tools/os/kernel/xhci.omg
+    sed -nE '/^proc usb_(sleep|endpoint_command|endpoint_clear|control|control_now|descriptor|context|input_[a-z]*|exponent|open|address_again)\(/,/^}/p' \
         tools/os/kernel/usb.omg
-    sed -n '/^proc cstr_eq\(_omg\)\?(/,/^}/p' tools/os/kernel/hal.omg
+    sed -nE '/^proc cstr_eq(_omg)?\(/,/^}/p' tools/os/kernel/hal.omg
     cat tools/os/kernel/usb_files.omg tools/os/kernel/usb_calls.omg tests/os/usb_around.omg tests/os/usb_files.omg
 } > "$OS_W/usb_files.omg"
 uf_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_files.omg" "$OS_W/usb_files" 2>&1)
@@ -744,7 +744,7 @@ section "OMG-OS: filters of sockets"
 {
     echo ';;;omg'
     sed '/^# === Filters of Sockets/,$d' tools/os/kernel/bpf.omg
-    sed -n '/^proc get_be\(16\|32\)(/,/^}/p' tools/os/kernel/ip.omg
+    sed -nE '/^proc get_be(16|32)\(/,/^}/p' tools/os/kernel/ip.omg
     sed -n '/^proc to_int(/,/^}/p' tools/os/kernel/linux.omg
     cat tests/os/bpf.omg
 } > "$OS_W/bpf.omg"

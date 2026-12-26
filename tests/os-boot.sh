@@ -1692,8 +1692,14 @@ pid=$!
 # Only the last one stays, and it can take a while until it is its turn.
 osb_says "honest: plugged in" "$OSB_W/liar.txt"
 assert_eq "one after the other is plugged in" "0" "$?"
-osb_type "cat /media/sdb/hello.txt"
-osb_wait '^\[TERM\] hello from a stick$' || { osb_type "cat /media/sdb/hello.txt"; osb_wait '^\[TERM\] hello from a stick$'; }
+# Plugged in is not mounted yet: until then nobody finds the file.
+local tries
+for ((tries = 0; tries < OSB_TIMEOUT / 4; tries++)); do
+    osb_type "cat /media/sdb/hello.txt"
+    sleep 4
+    grep -q '^\[TERM\] hello from a stick$' "$OSB_LOG" && break
+done
+osb_wait '^\[TERM\] hello from a stick$'
 assert_eq "after them, one that does not lie can be read" "0" "$?"
 kill "$pid" 2>/dev/null
 wait "$pid" 2>/dev/null
