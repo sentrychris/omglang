@@ -1,0 +1,323 @@
+;;;omg
+
+# tools/pdf/document.omg
+#
+# A PDF document as a reader sees it: pages, what is on them, and what leads
+# from one to another (ISO 32000, 7.7 and 12).
+#
+#     alloc d := document.open(bytes)
+#     if d.locked { d.unlock("secret") }
+#     d.count                             # how many pages
+#     alloc p := d.pages[0]               # {box, turn, ...}: see Page
+#     alloc s := d.draw(p, 1.5)           # a Sheet, 1.5 pixels for each point
+
+import "embed.omg" as embed
+import "file.omg" as file_of
+import "functions.omg" as functions
+import "looks.omg" as looks
+import "notes.omg" as notes
+import "objects.omg" as objects
+import "page.omg" as painter
+import "sheet.omg" as sheets
+import "text.omg" as texts
+
+alloc MOST := 200_000                  # pages
+
+class Page {
+    proc init(d, ref) {
+        self.d := d
+        self.ref := ref                # the number of its object, or -1
+        self.box := [0.0, 0.0, 612.0, 792.0]     # what is shown of it,
+        self.sheet := self.box                   # and the paper that it is meant for
+        self.turn := 0                 # degrees, clockwise
+        self.resources := {}
+        self.number := 0               # from 0
+    }
+    # How wide and how high it is as it is shown, in points (1/72 inch).
+    proc size() {
+        alloc w := self.box[2] - self.box[0]
+        alloc h := self.box[3] - self.box[1]
+        return self.turn % 180 == 0 ? [w, h] : [h, w]
+    }
+    # From the numbers on the page to pixels, `scale` of them for each point.
+    proc matrix(scale, turn) {
+        alloc [x0, y0, x1, y1] := self.box
+        alloc s := scale + 0.0
+        match (self.turn + turn) % 360 {
+            case 90 { return [0.0, s, s, 0.0, 0.0 - y0 * s, 0.0 - x0 * s] }
+            case 180 { return [0.0 - s, 0.0, 0.0, s, x1 * s, 0.0 - y0 * s] }
+            case 270 { return [0.0, 0.0 - s, 0.0 - s, 0.0, y1 * s, x1 * s] }
+        }
+        return [s, 0.0, 0.0, 0.0 - s, 0.0 - x0 * s, y1 * s]
+    }
+}
+
+proc open(b) {
+    alloc d := Document(file_of.open(b))
+    if not d.locked { d.begin() }
+    return d
+}
+
+class Document {
+    proc init(file) {
+        self.file := file
+        self.locked := file.locked
+        self.pages := []
+        self.count := 0
+        self.store := none
+        self.for_paper := false        # of the notes on it only those that are to be printed
+    }
+    proc unlock(password) {
+        if not self.file.unlock(password) { return false }
+        self.locked := false
+        self.begin()
+        return true
+    }
+    proc begin() {
+        alloc file := self.file
+        self.store := painter.Store(file)
+        self.texts := []
+        self.named := none             # places with a name, see about.omg
+        self.root := file.at(file.trailer, "Root")
+        self.numbers := {}             # which page an object is
+        alloc top := type_of(self.root) == 6 and has_key(self.root, "Pages") ? self.root.Pages : none
+        self.steps := 0
+        self.gather(top, {}, bytes_repeat(0, length(file.kind)), 0)
+        if length(self.pages) == 0 { self.search() }
+        self.count := length(self.pages)
+        for i, p in self.pages {
+            p.number := i
+            if p.ref >= 0 and not has_key(self.numbers, p.ref) { self.numbers[p.ref] := i }
+        }
+        return none
+    }
+
+    # The tree of pages. What a branch says holds for all below it.
+    proc gather(v, given, seen, depth) {
+        if depth > 100 or length(self.pages) >= MOST { return none }
+        alloc file := self.file
+        alloc num := type_of(v) == 6 and v is objects.Ref ? v.num : -1
+        if num >= 0 and num < length(seen) and seen[num] == 1 { return none }
+        alloc d := none
+        try { d := file.get(v) } except e { }
+        if type_of(d) != 6 or d is objects.Stream or d is objects.Text { return none }
+        alloc now := {**given}
+        for k in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+            if has_key(d, k) { now[k] := d[k] }
+        }
+        alloc kids := file.at(d, "Kids")
+        if type_of(kids) == 5 and file.at(d, "Type") != "Page" {
+            # A page may be there twice, but no branch may hold itself.
+            if self.steps > MOST { return none }
+            self.steps += 1
+            if num >= 0 and num < length(seen) { seen[num] := 1 }
+            for k in kids { self.gather(k, now, seen, depth + 1) }
+            if num >= 0 and num < length(seen) { seen[num] := 0 }
+        } elif file.at(d, "Type") == "Page" or has_key(d, "Contents") or has_key(d, "MediaBox") or not has_key(d, "Type") { self.add(d, now, num) }
+        return none
+    }
+    # In a file without its tree every object may be a page.
+    proc search() {
+        alloc file := self.file
+        for num in 0..length(file.kind) {
+            alloc d := none
+            try { d := file.object(num) } except e { }
+            if type_of(d) == 6 and d is not objects.Stream and d is not objects.Text and d is not objects.Ref and file.at(d, "Type") == "Page" { self.add(d, d, num) }
+        }
+        return none
+    }
+    proc add(d, now, num) {
+        alloc p := Page(d, num)
+        alloc file := self.file
+        alloc media := self.rect(file.at(now, "MediaBox"))
+        alloc crop := self.rect(file.at(now, "CropBox"))
+        if media != none { p.box := media }
+        p.sheet := p.box
+        if crop != none {
+            alloc b := [functions.clamp(crop[0], p.box[0], p.box[2]), functions.clamp(crop[1], p.box[1], p.box[3]), functions.clamp(crop[2], p.box[0], p.box[2]), functions.clamp(crop[3], p.box[1], p.box[3])]
+            if b[2] - b[0] > 0 and b[3] - b[1] > 0 { p.box := b }
+        }
+        alloc turn := file.at(now, "Rotate")
+        if type_of(turn) in [2, 3] and int(turn) % 90 == 0 { p.turn := (int(turn) % 360 + 360) % 360 }
+        p.resources := now
+        append(self.pages, p)
+        return none
+    }
+    # Four numbers with the smaller ones first, or none when there is no room in it.
+    proc rect(v) {
+        alloc r := functions.numbers(self.file, v)
+        if r == none or length(r) < 4 { return none }
+        alloc x0 := r[0] < r[2] ? r[0] : r[2]
+        alloc x1 := r[0] < r[2] ? r[2] : r[0]
+        alloc y0 := r[1] < r[3] ? r[1] : r[3]
+        alloc y1 := r[1] < r[3] ? r[3] : r[1]
+        if x1 - x0 <= 0 or y1 - y0 <= 0 or abs(x0) > 1.0e7 or abs(x1) > 1.0e7 or abs(y0) > 1.0e7 or abs(y1) > 1.0e7 { return none }
+        return [x0 + 0.0, y0 + 0.0, x1 + 0.0, y1 + 0.0]
+    }
+
+    # --- what is on a page ---
+
+    proc content(p) {
+        alloc c := self.file.at(p.d, "Contents")
+        if c is objects.Stream { return self.file.data(c) }
+        alloc list := []
+        alloc size := 0
+        if type_of(c) == 5 {
+            for x in c {
+                try {
+                    x := self.file.get(x)
+                    if x is objects.Stream {
+                        append(list, self.file.data(x))
+                        size += length(list[length(list) - 1]) + 1
+                    }
+                } except e { }
+            }
+        }
+        alloc out := bytes_repeat(10, size)
+        alloc at := 0
+        for b in list {
+            bytes_copy(b, 0, out, at, length(b))
+            at += length(b) + 1
+        }
+        return out
+    }
+    proc size(p, scale) {
+        alloc [w, h] := p.size()
+        return [functions.clamp(ceil(w * scale - 0.01), 1, 100_000), functions.clamp(ceil(h * scale - 0.01), 1, 100_000)]
+    }
+
+    # The page as pixels, `scale` for each point (1/72 inch). `part`: only
+    # these, [x0, y0, x1, y1]; `turn`: turned further by so many degrees.
+    proc draw(p, scale) { return self.draw_part(p, scale, 0, none) }
+    proc draw_part(p, scale, turn, part) {
+        if part == none {
+            alloc [w, h] := self.size(p, scale)
+            part := turn % 180 == 0 ? [0, 0, w, h] : [0, 0, h, w]
+        }
+        return self.drawn(p, p.matrix(scale, turn), part)
+    }
+    proc drawn(p, m, part) {
+        # Colours that mix with what lies below them do not mix with the paper.
+        alloc mixed := self.store.blends(p.resources)
+        alloc s := sheets.Sheet(part, not mixed)
+        self.follow(p, s, m, part, false)
+        if not mixed { return s }
+        alloc out := sheets.Sheet(part, true)
+        out.paint(sheets.full(part), s, 255, "Normal", {box: part, covers: []})
+        return out
+    }
+    proc follow(p, sheet, m, part, collect) {
+        self.store.fresh()
+        alloc t := painter.Painter(self.store, sheet, m, part)
+        t.collect := collect
+        alloc res := self.file.at(p.resources, "Resources")
+        if type_of(res) != 6 { res := {} }
+        t.run(self.content(p), res)
+        alloc more := self.draw_notes(p, sheet, m, part, collect)
+        for l in more { append(t.letters, l) }
+        return t
+    }
+
+    # What is written on the page, see text.omg. Kept for the last few pages.
+    proc text(p) {
+        for [q, t] in self.texts {
+            if q == p.number { return t }
+        }
+        alloc [w, h] := self.size(p, 1.0)
+        alloc t := texts.PageText(self.follow(p, none, p.matrix(1.0, 0), [0, 0, w, h], true).letters)
+        append(self.texts, [p.number, t])
+        if length(self.texts) > 8 { self.texts := self.texts[1:] }
+        return t
+    }
+    # What is written on these pages has changed.
+    proc forget_text(pages) {
+        self.texts := [x for x in self.texts if not has_key(pages, x[0])]
+        return none
+    }
+    # A page as wide and as high as wanted: `x` and `y` pixels for each point.
+    proc draw_wide(p, x, y, part) {
+        alloc m := p.matrix(1.0, 0)
+        return self.drawn(p, [m[0] * x, m[1] * y, m[2] * x, m[3] * y, m[4] * x, m[5] * y], part)
+    }
+    # Only what is in this box, in points from the top left.
+    proc text_in(p, box) {
+        alloc [w, h] := self.size(p, 1.0)
+        alloc raw := []
+        for l in self.follow(p, none, p.matrix(1.0, 0), [0, 0, w, h], true).letters {
+            alloc x := l[1] + l[3] / 2 + (l[7] ? 0 : l[5] * 0.3)
+            alloc y := l[2] + l[4] / 2 + (l[7] ? 0 : l[6] * 0.3)
+            if x >= box[0] and x < box[2] and y >= box[1] and y < box[3] { append(raw, l) }
+        }
+        return texts.PageText(raw)
+    }
+
+    # Notes, fields of forms and what else lies on the page: as its author has
+    # drawn them. Returns their letters if `collect` is true.
+    proc draw_notes(p, sheet, m, part, collect) {
+        alloc file := self.file
+        alloc list := file.at(p.d, "Annots")
+        alloc out := []                # letters
+        if type_of(list) != 5 { return out }
+        alloc again := file.at(file.at(self.root, "AcroForm"), "NeedAppearances") == true
+        for a in list {
+            try {
+                a := file.get(a)
+                if type_of(a) != 6 { continue }
+                alloc flags := file.at(a, "F")
+                if type_of(flags) != 2 { flags := 0 }
+                # 2 is hidden; 4 is for paper, 32 for paper only
+                if (flags & 2) != 0 or (self.for_paper ? (flags & 4) == 0 : (flags & 32) != 0) { continue }
+                if file.at(a, "Subtype") == "Popup" { continue }
+                if has_key(a, "OC") and not self.store.layers.shown(a.OC) { continue }
+                alloc look := file.at(file.at(a, "AP"), "N")
+                if type_of(look) == 6 and look is not objects.Stream {
+                    alloc state := file.at(a, "AS")
+                    look := type_of(state) == 4 ? file.at(look, state) : none
+                }
+                alloc r := self.rect(file.at(a, "Rect"))
+                if r == none {
+                    # Notes of text are marks of one size, some without a place of their own.
+                    alloc at := functions.numbers(file, file.at(a, "Rect"))
+                    if file.at(a, "Subtype") != "Text" or at == none or length(at) < 4 { continue }
+                    r := [at[0], at[1], at[0] + 18, at[1] + 18]
+                }
+                if file.at(a, "Subtype") == "Widget" and (look is not objects.Stream or again and looks.is_text(file, a)) {
+                    alloc e := embed.Embedder(proc(v) { return v })
+                    look := looks.of(file, a, r, e, looks.is_on(file, a))
+                    e.finish()
+                }
+                if look is not objects.Stream {
+                    alloc t := painter.Painter(self.store, sheet, m, part)
+                    t.collect := collect
+                    notes.draw(t, file, a, r)
+                    for l in t.letters { append(out, l) }
+                    continue
+                }
+                alloc bb := self.rect(file.at(look, "BBox"))
+                if bb == none { continue }
+                alloc own := functions.numbers(file, file.at(look, "Matrix"))
+                if own == none or length(own) < 6 { own := [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+                # The box, turned by its matrix, is stretched to the place of the note.
+                alloc xs := []
+                alloc ys := []
+                for [x, y] in [[bb[0], bb[1]], [bb[2], bb[1]], [bb[0], bb[3]], [bb[2], bb[3]]] {
+                    append(xs, x * own[0] + y * own[2] + own[4])
+                    append(ys, x * own[1] + y * own[3] + own[5])
+                }
+                alloc [x0, x1] := functions.ends(xs)
+                alloc [y0, y1] := functions.ends(ys)
+                if x1 <= x0 or y1 <= y0 { continue }
+                alloc sx := (r[2] - r[0]) / (x1 - x0)
+                alloc sy := (r[3] - r[1]) / (y1 - y0)
+                alloc t := painter.Painter(self.store, sheet, m, part)
+                t.collect := collect
+                t.form(look, {}, painter.times(own, [sx, 0.0, 0.0, sy, r[0] - x0 * sx, r[1] - y0 * sy]))
+                for l in t.letters { append(out, l) }
+            } except e {
+                if painter.is_stop(e) { raise(painter.STOP) }
+                self.store.trouble("note", e)
+            }
+        }
+        return out
+    }
+}

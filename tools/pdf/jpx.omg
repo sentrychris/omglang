@@ -1,0 +1,1333 @@
+;;;omg
+
+# tools/pdf/jpx.omg
+#
+# JPEG 2000 pictures (ITU-T T.800), as scanners and archives use them: split into
+# coarse and fine parts by wavelets, of which each is coded bit by bit.
+#
+#     alloc p := jpx.read(b, 0)
+#
+# gives {w, h, n, data, bits, alpha, space}: `n` numbers of `bits` bits for each
+# pixel, one byte each; `alpha` how solid each pixel is, from 0 to 255, or none;
+# `space` what the file says the numbers are: "gray", "rgb", "cmyk" or "".
+# With read(b, 2) the picture has a quarter of its width and height, which takes
+# only a small part of the time.
+
+import "arithmetic.omg" as arithmetic
+
+alloc MOST := 1 << 28                  # pixels
+
+proc _u16(b, p) { return (b[p] << 8) | b[p + 1] }
+proc _u32(b, p) { return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3] }
+proc _up(a, b) { return (a + b - 1) // b }
+
+# --- the box around it --------------------------------------------------------------------------
+
+proc read(b, less) {
+    alloc n := length(b)
+    alloc space := ""
+    alloc palette := none
+    alloc map := none
+    alloc roles := []
+    alloc at := -1
+    if n > 2 and b[0] == 0xFF and b[1] == 0x4F { at := 0 } else {
+        alloc p := 0
+        alloc end := n
+        loop p + 8 <= end {
+            alloc size := _u32(b, p)
+            alloc kind := chr(b[p + 4]) + chr(b[p + 5]) + chr(b[p + 6]) + chr(b[p + 7])
+            alloc body := p + 8
+            if size == 1 {
+                if p + 16 > end { break }
+                size := _u32(b, p + 12)
+                body := p + 16
+            }
+            alloc next := size == 0 ? end : p + size
+            if next > n or next <= p { next := n }
+            match kind {
+                case "jp2h" { next := body }        # a box of boxes
+                case "colr" {
+                    if space == "" and body + 7 <= n and b[body] == 1 {
+                        match _u32(b, body + 3) {
+                            case 16 { space := "rgb" }
+                            case 17 { space := "gray" }
+                            case 18 { space := "ycc" }
+                            case 12 { space := "cmyk" }
+                        }
+                    }
+                }
+                case "pclr" { palette := _palette(b, body) }
+                case "cmap" { map := [[_u16(b, i * 4 + body), b[body + i * 4 + 2], b[body + i * 4 + 3]] for i in 0..(next - body) // 4] }
+                case "cdef" { roles := [[_u16(b, body + 2 + i * 6), _u16(b, body + 4 + i * 6), _u16(b, body + 6 + i * 6)] for i in 0.._u16(b, body)] }
+                case "jp2c" {
+                    at := body
+                    break
+                }
+            }
+            p := next
+        }
+        if at < 0 {
+            # Without a box that says so: where the picture begins.
+            for i in 0..n - 4 {
+                if b[i] == 0xFF and b[i + 1] == 0x4F and b[i + 2] == 0xFF and b[i + 3] == 0x51 {
+                    at := i
+                    break
+                }
+            }
+        }
+    }
+    if at < 0 { raise("not a picture in JPEG 2000") }
+    alloc c := Codestream(b, at, less)
+    c.follow()
+    alloc planes := c.planes()             # [[bytes, bits], ...], all of the same size
+    alloc w := c.w
+    alloc h := c.h
+    if palette != none {
+        alloc list := map ?? [[0, 1, i] for i in 0..length(palette)]
+        alloc out := []
+        for m in list {
+            if m[0] >= length(planes) { continue }
+            if m[1] == 0 { append(out, planes[m[0]]) } elif m[2] < length(palette) {
+                alloc table := palette[m[2]]
+                alloc from := planes[m[0]][0]
+                alloc to := bytes_repeat(0, w * h)
+                for i, v in from { to[i] := v < 256 ? table[v] : 0 }
+                append(out, [to, 8])
+            }
+        }
+        planes := out
+    }
+    # Which plane is what.
+    alloc alpha := none
+    alloc order := []
+    for i in 0..length(planes) {
+        alloc role := 0
+        alloc place := i + 1
+        for r in roles {
+            if r[0] == i {
+                role := r[1]
+                place := r[2]
+            }
+        }
+        if role == 0 { append(order, [place > 0 and place < 65535 ? place : i + 1, i]) } elif alpha == none and role in [1, 2] { alpha := _eight(planes[i]) }
+    }
+    alloc color := [planes[x[1]] for x in _sorted(order)]
+    alloc count := length(color)
+    if length(roles) == 0 and (count == 2 or count == 4 and space in ["rgb", "ycc"]) {
+        alpha := _eight(color[count - 1])
+        color := color[:count - 1]
+        count -= 1
+    }
+    alloc bits := 0
+    for p in color {
+        if p[1] > bits { bits := p[1] }
+    }
+    alloc data := none
+    if count == 1 { data := color[0][0] } else {
+        data := bytes_repeat(0, w * h * count)
+        for k, p in color {
+            alloc from := p[0]
+            alloc o := k
+            for v in from {
+                data[o] := v
+                o += count
+            }
+        }
+    }
+    if space == "ycc" and count == 3 {
+        _from_ycc(data)
+        space := "rgb"
+    }
+    return {w: w, h: h, n: count, data: data, bits: bits, alpha: alpha, space: space}
+}
+
+proc _sorted(list) {
+    alloc out := []
+    for x in list {
+        alloc i := length(out)
+        append(out, x)
+        loop i > 0 and out[i - 1][0] > x[0] {
+            out[i] := out[i - 1]
+            i -= 1
+        }
+        out[i] := x
+    }
+    return out
+}
+proc _eight(p) {
+    if p[1] >= 8 { return p[0] }
+    alloc most := (1 << p[1]) - 1
+    return to_bytes([v * 255 // most for v in p[0]])
+}
+proc _from_ycc(d) {
+    alloc i := 0
+    loop i + 2 < length(d) {
+        alloc y := d[i]
+        alloc cb := d[i + 1] - 128
+        alloc cr := d[i + 2] - 128
+        alloc r := y + ((cr * 91881 + 32768) >> 16)
+        alloc g := y - ((cb * 22554 + cr * 46802 + 32768) >> 16)
+        alloc b := y + ((cb * 116130 + 32768) >> 16)
+        d[i] := r < 0 ? 0 : r > 255 ? 255 : r
+        d[i + 1] := g < 0 ? 0 : g > 255 ? 255 : g
+        d[i + 2] := b < 0 ? 0 : b > 255 ? 255 : b
+        i += 3
+    }
+    return none
+}
+proc _palette(b, p) {
+    alloc many := _u16(b, p)
+    alloc n := b[p + 2]
+    alloc bits := [(b[p + 3 + i] & 127) + 1 for i in 0..n]
+    alloc out := [bytes_repeat(0, 256) for i in 0..n]
+    alloc at := p + 3 + n
+    for e in 0..many {
+        for i in 0..n {
+            alloc v := 0
+            for k in 0..(bits[i] + 7) >> 3 {
+                v := (v << 8) | b[at]
+                at += 1
+            }
+            if e < 256 { out[i][e] := bits[i] > 8 ? v >> (bits[i] - 8) : v * 255 // ((1 << bits[i]) - 1) }
+        }
+    }
+    return out
+}
+
+# --- how the parts of a packet are told (B.10) ------------------------------------------------------
+
+# Bits, with one left out after a byte of ones.
+class _Head {
+    proc init(b, p, end) {
+        self.b := b
+        self.p := p
+        self.end := end
+        self.left := 0
+        self.now := 0
+    }
+    proc bit() {
+        if self.left == 0 {
+            if self.p >= self.end { raise("the picture ends too early") }
+            alloc before := self.now
+            self.now := self.b[self.p]
+            self.p += 1
+            self.left := before == 0xFF ? 7 : 8
+        }
+        self.left -= 1
+        return (self.now >> self.left) & 1
+    }
+    proc bits(n) {
+        alloc v := 0
+        for i in 0..n { v := (v << 1) | self.bit() }
+        return v
+    }
+    # To the first byte behind it.
+    proc over() {
+        if self.now == 0xFF and self.p < self.end { self.p += 1 }
+        self.left := 0
+        self.now := 0
+        return self.p
+    }
+}
+
+# Numbers for a field of blocks, each told as far as it is asked for: those of
+# four neighbours have their smallest one in common, and so on upwards.
+class _Tree {
+    proc init(w, h) {
+        self.levels := []
+        loop true {
+            append(self.levels, [w, list_repeat(0, w * h), bytes_repeat(0, w * h)])
+            if w <= 1 and h <= 1 { break }
+            w := (w + 1) >> 1
+            h := (h + 1) >> 1
+        }
+    }
+    # Is the number at (x, y) less than `limit`? Then what it is, else -1.
+    proc under(head, x, y, limit) {
+        alloc low := 0
+        alloc k := length(self.levels) - 1
+        loop k >= 0 {
+            alloc [w, values, done] := self.levels[k]
+            alloc i := (y >> k) * w + (x >> k)
+            if values[i] < low { values[i] := low }
+            loop done[i] == 0 and values[i] < limit {
+                if head.bit() == 1 { done[i] := 1 } else { values[i] += 1 }
+            }
+            low := values[i]
+            if done[i] == 0 { return -1 }
+            k -= 1
+        }
+        return low < limit ? low : -1
+    }
+}
+
+class _Block {
+    proc init(x0, y0, x1, y1) {
+        self.x0 := x0
+        self.y0 := y0
+        self.x1 := x1
+        self.y1 := y1
+        self.seen := false
+        self.planes := 0               # of bits
+        self.long := 3
+        self.passes := 0
+        self.runs := []                # [passes, how many it may have, [[from, to], ...]]
+    }
+}
+
+# --- the picture ------------------------------------------------------------------------------------------
+
+class Codestream {
+    proc init(b, at, less) {
+        self.b := b
+        self.p := at
+        self.less := less
+        self.usual := {cod: none, parts: {}, q: none, qparts: {}, order: [], shift: {}}
+        self.tiles := {}
+        self.comps := []
+        self.out := []
+        self.w := 0
+        self.h := 0
+    }
+
+    # Reads marker after marker (Annex A).
+    proc follow() {
+        alloc b := self.b
+        alloc n := length(b)
+        alloc p := self.p + 2
+        loop p + 4 <= n {
+            if b[p] != 0xFF { break }
+            alloc m := b[p + 1]
+            if m == 0xD9 { break }
+            alloc size := _u16(b, p + 2)
+            alloc end := p + 2 + size
+            if m == 0x90 {
+                alloc number := _u16(b, p + 4)
+                alloc long := _u32(b, p + 6)
+                alloc stop := long == 0 ? n : p + long
+                if stop > n { stop := n }
+                if not has_key(self.tiles, number) {
+                    self.tiles[number] := {
+                        cod: self.usual.cod, parts: {**self.usual.parts}, q: self.usual.q, qparts: {**self.usual.qparts},
+                        order: self.usual.order, own: false, shift: {**self.usual.shift}, data: []
+                    }
+                }
+                alloc t := self.tiles[number]
+                p := end
+                loop p + 4 <= stop and not (b[p] == 0xFF and b[p + 1] == 0x93) {
+                    self.mark(b[p + 1], p + 4, p + 2 + _u16(b, p + 2), t)
+                    p := p + 2 + _u16(b, p + 2)
+                }
+                append(t.data, [p + 2, stop])
+                p := stop
+                continue
+            }
+            self.mark(m, p + 4, end, self.usual)
+            p := end
+        }
+        if length(self.comps) == 0 { raise("a picture without a size") }
+        for number, t in self.tiles { self.tile(int(number), t) }
+        return none
+    }
+
+    proc mark(m, p, end, t) {
+        alloc b := self.b
+        match m {
+            case 0x51 { self.size(p) }
+            case 0x52 {
+                alloc style := b[p]
+                t.cod := {
+                    sop: (style & 2) != 0, eph: (style & 4) != 0, order: b[p + 1], layers: _u16(b, p + 2), mix: b[p + 4],
+                    part: self.coding(p + 5, (style & 1) != 0)
+                }
+                if has_key(t, "own") { t.parts := {} }
+            }
+            case 0x53 {
+                alloc wide := length(self.comps) < 257 ? 1 : 2
+                alloc c := wide == 1 ? b[p] : _u16(b, p)
+                t.parts[c] := self.coding(p + wide + 1, (b[p + wide] & 1) != 0)
+            }
+            case 0x5C {
+                t.q := self.steps(p, end)
+                if has_key(t, "own") { t.qparts := {} }
+            }
+            case 0x5D {
+                alloc wide := length(self.comps) < 257 ? 1 : 2
+                t.qparts[wide == 1 ? b[p] : _u16(b, p)] := self.steps(p + wide, end)
+            }
+            case 0x5E {
+                alloc wide := length(self.comps) < 257 ? 1 : 2
+                t.shift[wide == 1 ? b[p] : _u16(b, p)] := b[p + wide + 1]
+            }
+            case 0x5F {
+                alloc wide := length(self.comps) < 257 ? 1 : 2
+                alloc list := []
+                loop p + 5 + wide * 2 <= end {
+                    alloc c0 := wide == 1 ? b[p + 1] : _u16(b, p + 1)
+                    alloc q := p + 1 + wide
+                    alloc c1 := wide == 1 ? b[q + 3] : _u16(b, q + 3)
+                    append(list, {r0: b[p], c0: c0, layers: _u16(b, q), r1: b[q + 2], c1: c1 == 0 ? 256 : c1, order: b[q + 3 + wide]})
+                    p := q + 4 + wide
+                }
+                if has_key(t, "own") and not t.own {
+                    t.own := true
+                    t.order := []
+                }
+                t.order := t.order + list
+            }
+            case 0x60, 0x61 { raise("heads of packets in one place are not supported") }
+        }
+        return none
+    }
+
+    proc size(p) {
+        alloc b := self.b
+        self.x1 := _u32(b, p + 2)
+        self.y1 := _u32(b, p + 6)
+        self.x0 := _u32(b, p + 10)
+        self.y0 := _u32(b, p + 14)
+        self.tw := _u32(b, p + 18)
+        self.th := _u32(b, p + 22)
+        self.tx := _u32(b, p + 26)
+        self.ty := _u32(b, p + 30)
+        alloc n := _u16(b, p + 34)
+        if self.x1 <= self.x0 or self.y1 <= self.y0 or self.tw == 0 or self.th == 0 or n == 0 or (self.x1 - self.x0) * (self.y1 - self.y0) > MOST {
+            raise("a picture of an impossible size")
+        }
+        self.w := self.fewer(self.x1) - self.fewer(self.x0)
+        self.h := self.fewer(self.y1) - self.fewer(self.y0)
+        for i in 0..n {
+            alloc q := p + 36 + i * 3
+            alloc c := {bits: (b[q] & 127) + 1, signed: b[q] > 127, dx: b[q + 1], dy: b[q + 2], x0: 0, y0: 0, w: 0, h: 0, data: none}
+            if c.dx == 0 or c.dy == 0 { raise("a picture of an impossible size") }
+            c.x0 := self.fewer(_up(self.x0, c.dx))
+            c.y0 := self.fewer(_up(self.y0, c.dy))
+            c.w := self.fewer(_up(self.x1, c.dx)) - c.x0
+            c.h := self.fewer(_up(self.y1, c.dy)) - c.y0
+            c.data := bytes_repeat(0, c.w * c.h)
+            append(self.comps, c)
+        }
+        return none
+    }
+    proc fewer(x) { return (x + (1 << self.less) - 1) >> self.less }
+
+    proc coding(p, own) {
+        alloc b := self.b
+        alloc c := {levels: b[p], cw: (b[p + 1] & 15) + 2, ch: (b[p + 2] & 15) + 2, style: b[p + 3], exact: b[p + 4] == 1, precincts: []}
+        if c.levels > 32 { raise("too many levels") }
+        for r in 0..=c.levels { append(c.precincts, own ? [b[p + 5 + r] & 15, b[p + 5 + r] >> 4] : [15, 15]) }
+        return c
+    }
+    proc steps(p, end) {
+        alloc b := self.b
+        alloc style := b[p] & 31
+        alloc list := []
+        p += 1
+        loop p < end {
+            if style == 0 {
+                append(list, [b[p] >> 3, 0])
+                p += 1
+            } else {
+                if p + 1 >= end { break }
+                alloc v := _u16(b, p)
+                append(list, [v >> 11, v & 2047])
+                p += 2
+            }
+        }
+        return {style: style, guard: b[p - (style == 0 ? length(list) : length(list) * 2) - 1] >> 5, list: list}
+    }
+
+    # --- one tile ---
+
+    proc tile(number, t) {
+        alloc across := _up(self.x1 - self.tx, self.tw)
+        alloc px := number % across
+        alloc py := number // across
+        alloc x0 := self.tx + px * self.tw
+        alloc y0 := self.ty + py * self.th
+        alloc x1 := x0 + self.tw
+        alloc y1 := y0 + self.th
+        if x0 < self.x0 { x0 := self.x0 }
+        if y0 < self.y0 { y0 := self.y0 }
+        if x1 > self.x1 { x1 := self.x1 }
+        if y1 > self.y1 { y1 := self.y1 }
+        if x0 >= x1 or y0 >= y1 or t.cod == none or t.q == none { return none }
+        alloc parts := []
+        for i, c in self.comps {
+            alloc cod := has_key(t.parts, i) ? t.parts[i] : t.cod.part
+            alloc q := has_key(t.qparts, i) ? t.qparts[i] : t.q
+            append(parts, self.component(c, cod, q, _up(x0, c.dx), _up(y0, c.dy), _up(x1, c.dx), _up(y1, c.dy)))
+        }
+        # All its bytes in one piece.
+        alloc size := 0
+        for [from, to] in t.data { size += to > from ? to - from : 0 }
+        alloc b := bytes_repeat(0, size)
+        alloc at := 0
+        for [from, to] in t.data {
+            if to > from {
+                bytes_copy(self.b, from, b, at, to - from)
+                at += to - from
+            }
+        }
+        try { Packets(self, t, parts, b, [x0, y0, x1, y1]).all() } except e { }     # what came before is kept
+        alloc list := [self.values(parts[i], b, has_key(t.shift, i) ? t.shift[i] : 0) for i in 0..length(parts)]
+        self.finish(parts, list, t.cod.mix)
+        return none
+    }
+
+    # A part of a colour in one tile, in its levels (B.5 to B.7).
+    proc component(c, cod, q, x0, y0, x1, y1) {
+        alloc n := cod.levels
+        alloc levels := []
+        for r in 0..=n {
+            alloc d := n - r
+            alloc big := (1 << d) - 1
+            alloc l := {
+                x0: (x0 + big) >> d, y0: (y0 + big) >> d, x1: (x1 + big) >> d, y1: (y1 + big) >> d, bands: [], precincts: [],
+                pw: cod.precincts[r][0], ph: cod.precincts[r][1], across: 0, down: 0
+            }
+            l.across := l.x1 > l.x0 ? _up(l.x1, 1 << l.pw) - (l.x0 >> l.pw) : 0
+            l.down := l.y1 > l.y0 ? _up(l.y1, 1 << l.ph) - (l.y0 >> l.ph) : 0
+            # 0 the coarse rest, 1 fine across, 2 fine down, 3 both
+            for kind in r == 0 ? [0] : [1, 2, 3] {
+                alloc nb := r == 0 ? n : n - r + 1
+                alloc ox := (kind & 1) != 0 ? 1 << (nb - 1) : 0
+                alloc oy := (kind & 2) != 0 ? 1 << (nb - 1) : 0
+                alloc half := (1 << nb) - 1
+                alloc i := r == 0 ? 0 : (r - 1) * 3 + kind
+                alloc e := [0, 0]
+                if q.style == 1 {
+                    alloc first := q.list[0]
+                    e := [first[0] - (r == 0 ? 0 : r - 1), first[1]]
+                } elif i < length(q.list) { e := q.list[i] }
+                append(l.bands, {
+                    kind: kind, x0: (x0 - ox + half) >> nb, y0: (y0 - oy + half) >> nb, x1: (x1 - ox + half) >> nb, y1: (y1 - oy + half) >> nb,
+                    most: q.guard + e[0] - 1, power: e[0], more: e[1], blocks: []
+                })
+            }
+            # Blocks belong to precincts.
+            alloc bw := r == 0 ? l.pw : l.pw - 1
+            alloc bh := r == 0 ? l.ph : l.ph - 1
+            alloc cw := cod.cw < bw ? cod.cw : bw
+            alloc ch := cod.ch < bh ? cod.ch : bh
+            if l.across * l.down > 1 << 22 { raise("too many precincts") }
+            for py in 0..l.down {
+                for px in 0..l.across {
+                    alloc pieces := []
+                    for band in l.bands {
+                        alloc bx0 := ((l.x0 >> l.pw) + px) << bw
+                        alloc by0 := ((l.y0 >> l.ph) + py) << bh
+                        alloc bx1 := bx0 + (1 << bw)
+                        alloc by1 := by0 + (1 << bh)
+                        if bx0 < band.x0 { bx0 := band.x0 }
+                        if by0 < band.y0 { by0 := band.y0 }
+                        if bx1 > band.x1 { bx1 := band.x1 }
+                        if by1 > band.y1 { by1 := band.y1 }
+                        alloc piece := {w: 0, h: 0, blocks: [], there: none, planes: none, most: band.most}
+                        if bx0 < bx1 and by0 < by1 {
+                            alloc i0 := bx0 >> cw
+                            alloc i1 := _up(bx1, 1 << cw)
+                            alloc j0 := by0 >> ch
+                            alloc j1 := _up(by1, 1 << ch)
+                            piece.w := i1 - i0
+                            piece.h := j1 - j0
+                            for j in j0..j1 {
+                                for i in i0..i1 {
+                                    alloc ax := i << cw
+                                    alloc ay := j << ch
+                                    alloc k := _Block(ax > bx0 ? ax : bx0, ay > by0 ? ay : by0, ax + (1 << cw) < bx1 ? ax + (1 << cw) : bx1, ay + (1 << ch) < by1 ? ay + (1 << ch) : by1)
+                                    append(piece.blocks, k)
+                                    append(band.blocks, k)
+                                }
+                            }
+                            piece.there := _Tree(piece.w, piece.h)
+                            piece.planes := _Tree(piece.w, piece.h)
+                        }
+                        append(pieces, piece)
+                    }
+                    append(l.precincts, {pieces: pieces, layer: 0})
+                }
+            }
+            append(levels, l)
+        }
+        return {c: c, cod: cod, levels: levels, x0: x0, y0: y0, x1: x1, y1: y1}
+    }
+
+    # The numbers of a component: blocks, then level upon level.
+    proc values(part, b, shift) {
+        alloc n := part.cod.levels
+        alloc last := n - self.less
+        alloc exact := part.cod.exact
+        alloc first := part.levels[0]
+        alloc low := list_repeat(0, (first.x1 - first.x0) * (first.y1 - first.y0))
+        self.fill(low, first.x1 - first.x0, first.bands[0], part, b, shift, 0, 0, 1)
+        if last < 0 {
+            # Smaller than the file has it.
+            alloc l := first
+            loop last < 0 {
+                alloc w := l.x1 - l.x0
+                alloc nx0 := (l.x0 + 1) >> 1
+                alloc ny0 := (l.y0 + 1) >> 1
+                alloc nx1 := (l.x1 + 1) >> 1
+                alloc ny1 := (l.y1 + 1) >> 1
+                alloc out := []
+                for y in ny0..ny1 {
+                    for x in nx0..nx1 { append(out, low[(y * 2 - l.y0) * w + x * 2 - l.x0]) }
+                }
+                low := out
+                l := {x0: nx0, y0: ny0, x1: nx1, y1: ny1}
+                last += 1
+            }
+            return {data: low, x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1}
+        }
+        alloc l := first
+        for r in 1..=last {
+            alloc next := part.levels[r]
+            alloc w := next.x1 - next.x0
+            alloc h := next.y1 - next.y0
+            alloc to := list_repeat(0, w * h)
+            # Coarse ones at even places, fine ones between them.
+            alloc lw := l.x1 - l.x0
+            alloc ox := next.x0 & 1
+            alloc oy := next.y0 & 1
+            for y in 0..l.y1 - l.y0 {
+                alloc i := y * lw
+                alloc end := i + lw
+                alloc o := (y * 2 + oy) * w + ox
+                loop i < end {
+                    to[o] := low[i]
+                    i += 1
+                    o += 2
+                }
+            }
+            for band in next.bands { self.fill(to, w, band, part, b, shift, (band.kind & 1) != 0 ? 1 - ox : ox, (band.kind & 2) != 0 ? 1 - oy : oy, 2) }
+            if exact { _back_exact(to, w, h, ox, oy) } else { _back(to, w, h, ox, oy) }
+            low := to
+            l := next
+        }
+        return {data: low, x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1}
+    }
+
+    # The blocks of a band, each number at its place.
+    proc fill(to, w, band, part, b, shift, ox, oy, step) {
+        alloc exact := part.cod.exact
+        # What one means: a power of two and a little more, here times 2^FINE.
+        alloc gain := band.kind == 0 ? 0 : band.kind == 3 ? 2 : 1
+        alloc scale := 0
+        if not exact {
+            alloc power := part.c.bits + gain - band.power + FINE
+            scale := power >= 0 ? (2048 + band.more) << power : (2048 + band.more) >> (0 - power)
+        }
+        for k in band.blocks {
+            if k.passes == 0 { continue }
+            alloc t := _decode(k, b, band.kind, part.cod.style, shift)
+            alloc bw := k.x1 - k.x0
+            alloc mag := t[0]
+            alloc flags := t[1]
+            for y in 0..k.y1 - k.y0 {
+                alloc i := y * bw
+                alloc f := (y + 1) * (bw + 2) + 1
+                alloc o := ((k.y0 - band.y0 + y) * step + oy) * w + (k.x0 - band.x0) * step + ox
+                alloc end := i + bw
+                loop i < end {
+                    alloc v := mag[i]
+                    if v != 0 {
+                        if shift > 0 and v >= 1 << (shift + 1) { v := v >> shift }
+                        # One bit more than there is, for the half of what is not known.
+                        v := exact ? v >> 1 : (v * scale + 2048) >> 12
+                        to[o] := (flags[f] & SIGN) != 0 ? 0 - v : v
+                    }
+                    i += 1
+                    f += 1
+                    o += step
+                }
+            }
+        }
+        return none
+    }
+
+    # From numbers to the bytes of the whole picture (Annex G).
+    proc finish(parts, list, mix) {
+        if mix == 1 and length(list) >= 3 and length(list[0].data) == length(list[1].data) and length(list[0].data) == length(list[2].data) {
+            alloc a := list[0].data
+            alloc b := list[1].data
+            alloc c := list[2].data
+            if parts[0].cod.exact {
+                for i in 0..length(a) {
+                    alloc y := a[i]
+                    alloc u := b[i]
+                    alloc v := c[i]
+                    alloc g := y - ((u + v) >> 2)
+                    a[i] := v + g
+                    b[i] := g
+                    c[i] := u + g
+                }
+            } else {
+                for i in 0..length(a) {
+                    alloc y := a[i]
+                    alloc u := b[i]
+                    alloc v := c[i]
+                    a[i] := y + ((v * 91881) >> 16)
+                    b[i] := y - ((u * 22554 + v * 46802) >> 16)
+                    c[i] := y + ((u * 116130) >> 16)
+                }
+            }
+        }
+        for i, l in list {
+            alloc c := parts[i].c
+            alloc fine := parts[i].cod.exact ? 0 : FINE
+            alloc plus := c.signed ? 0 : 1 << (c.bits - 1)
+            alloc most := (1 << c.bits) - 1
+            alloc down := c.bits > 8 ? c.bits - 8 : 0
+            alloc half := fine > 0 ? 1 << (fine - 1) : 0
+            if c.signed { plus := 1 << (c.bits - 1) }
+            alloc w := l.x1 - l.x0
+            alloc src := l.data
+            alloc out := c.data
+            for y in l.y0..l.y1 {
+                if y < c.y0 or y >= c.y0 + c.h { continue }
+                alloc s := (y - l.y0) * w
+                alloc end := s + w
+                alloc o := (y - c.y0) * c.w + l.x0 - c.x0
+                loop s < end {
+                    alloc v := ((src[s] + half) >> fine) + plus
+                    out[o] := (v < 0 ? 0 : v > most ? most : v) >> down
+                    s += 1
+                    o += 1
+                }
+            }
+        }
+        return none
+    }
+
+    # All components as large as the picture.
+    proc planes() {
+        alloc out := []
+        for c in self.comps {
+            alloc bits := c.bits > 8 ? 8 : c.bits
+            if c.w == self.w and c.h == self.h {
+                append(out, [c.data, bits])
+                continue
+            }
+            alloc d := bytes_repeat(0, self.w * self.h)
+            if c.w > 0 and c.h > 0 {
+                for y in 0..self.h {
+                    alloc sy := y * c.h // self.h
+                    for x in 0..self.w { d[y * self.w + x] := c.data[sy * c.w + x * c.w // self.w] }
+                }
+            }
+            append(out, [d, bits])
+        }
+        return out
+    }
+}
+
+# --- packets (B.9 to B.12) ---------------------------------------------------------------------------------
+
+class Packets {
+    proc init(image, t, parts, b, box) {
+        self.image := image
+        self.t := t
+        self.parts := parts
+        self.b := b
+        self.box := box
+        self.p := 0
+        self.end := length(b)
+    }
+    proc all() {
+        alloc t := self.t
+        alloc most := 0
+        for x in self.parts {
+            if x.cod.levels > most { most := x.cod.levels }
+        }
+        if length(t.order) == 0 {
+            return self.ordered({r0: 0, c0: 0, layers: t.cod.layers, r1: most + 1, c1: length(self.parts), order: t.cod.order})
+        }
+        for o in t.order {
+            o := {**o}
+            if o.layers > t.cod.layers { o.layers := t.cod.layers }
+            if o.r1 > most + 1 { o.r1 := most + 1 }
+            if o.c1 > length(self.parts) { o.c1 := length(self.parts) }
+            self.ordered(o)
+        }
+        return none
+    }
+    proc ordered(o) {
+        match o.order {
+            case 0 {
+                for l in 0..o.layers {
+                    for r in o.r0..o.r1 {
+                        for c in o.c0..o.c1 { self.level(l, r, c) }
+                    }
+                }
+            }
+            case 1 {
+                for r in o.r0..o.r1 {
+                    for l in 0..o.layers {
+                        for c in o.c0..o.c1 { self.level(l, r, c) }
+                    }
+                }
+            }
+            case 2 {
+                for r in o.r0..o.r1 { self.places(o, r, r + 1, o.c0, o.c1, false) }
+            }
+            case 3 { self.places(o, o.r0, o.r1, o.c0, o.c1, true) }
+            case 4 {
+                for c in o.c0..o.c1 { self.places(o, o.r0, o.r1, c, c + 1, true) }
+            }
+            else { raise("an unknown order") }
+        }
+        return none
+    }
+    proc level(l, r, c) {
+        alloc part := self.parts[c]
+        if r > part.cod.levels { return none }
+        for k in part.levels[r].precincts { self.packet(part, k, l) }
+        return none
+    }
+    # Place by place, and in each what `r` and `c` allow; `inner`: components
+    # before levels.
+    proc places(o, r0, r1, c0, c1, inner) {
+        alloc [x0, y0, x1, y1] := self.box
+        alloc sx := 1 << 40
+        alloc sy := 1 << 40
+        for c in c0..c1 {
+            alloc part := self.parts[c]
+            for r in r0..r1 {
+                if r > part.cod.levels { break }
+                alloc l := part.levels[r]
+                alloc d := part.cod.levels - r
+                alloc wx := part.c.dx << (l.pw + d)
+                alloc wy := part.c.dy << (l.ph + d)
+                if wx < sx { sx := wx }
+                if wy < sy { sy := wy }
+            }
+        }
+        alloc y := y0
+        loop y < y1 {
+            alloc x := x0
+            loop x < x1 {
+                for c in c0..c1 {
+                    alloc part := self.parts[c]
+                    for r in r0..r1 {
+                        if r > part.cod.levels { break }
+                        alloc l := part.levels[r]
+                        if l.across == 0 or l.down == 0 { continue }
+                        alloc d := part.cod.levels - r
+                        alloc wx := part.c.dx << (l.pw + d)
+                        alloc wy := part.c.dy << (l.ph + d)
+                        if not (y % wy == 0 or y == y0 and ((l.y0 << d) % (1 << (l.ph + d))) != 0) { continue }
+                        if not (x % wx == 0 or x == x0 and ((l.x0 << d) % (1 << (l.pw + d))) != 0) { continue }
+                        alloc i := (_up(_up(x, part.c.dx), 1 << d) >> l.pw) - (l.x0 >> l.pw)
+                        alloc j := (_up(_up(y, part.c.dy), 1 << d) >> l.ph) - (l.y0 >> l.ph)
+                        if i < 0 or i >= l.across or j < 0 or j >= l.down { continue }
+                        for n in 0..o.layers { self.packet(part, l.precincts[j * l.across + i], n) }
+                    }
+                }
+                x += sx - x % sx
+            }
+            y += sy - y % sy
+        }
+        return none
+    }
+
+    proc packet(part, k, layer) {
+        if k.layer != layer { return none }        # had already
+        k.layer := layer + 1
+        alloc b := self.b
+        if self.t.cod.sop and self.p + 6 <= self.end and b[self.p] == 0xFF and b[self.p + 1] == 0x91 { self.p += 6 }
+        if self.p >= self.end { raise("the picture ends too early") }
+        alloc head := _Head(b, self.p, self.end)
+        alloc style := part.cod.style
+        alloc taken := []
+        if head.bit() == 1 {
+            for piece in k.pieces {
+                for i, block in piece.blocks {
+                    alloc x := i % piece.w
+                    alloc y := i // piece.w
+                    if not block.seen {
+                        if piece.there.under(head, x, y, layer + 1) < 0 { continue }
+                        alloc z := 1
+                        loop piece.planes.under(head, x, y, z) < 0 {
+                            z += 1
+                            if z > 80 { raise("damaged") }
+                        }
+                        block.planes := piece.most - (z - 1)
+                        block.seen := true
+                    } elif head.bit() == 0 { continue }
+                    alloc n := 1
+                    if head.bit() == 1 {
+                        n := 2
+                        if head.bit() == 1 {
+                            alloc v := head.bits(2)
+                            n := 3 + v
+                            if v == 3 {
+                                v := head.bits(5)
+                                n := 6 + v
+                                if v == 31 { n := 37 + head.bits(7) }
+                            }
+                        }
+                    }
+                    loop head.bit() == 1 { block.long += 1 }
+                    loop n > 0 {
+                        alloc runs := block.runs
+                        alloc c := length(runs)
+                        if c == 0 or runs[c - 1][0] == runs[c - 1][1] {
+                            alloc most := 1000
+                            if (style & 4) != 0 { most := 1 } elif (style & 1) != 0 { most := c == 0 ? 10 : runs[c - 1][1] == 2 ? 1 : 2 }
+                            append(runs, [0, most, []])
+                            c += 1
+                        }
+                        alloc run := runs[c - 1]
+                        alloc m := run[1] - run[0] < n ? run[1] - run[0] : n
+                        alloc more := 0
+                        loop m >> (more + 1) > 0 { more += 1 }
+                        append(taken, [run, head.bits(block.long + more)])
+                        run[0] += m
+                        block.passes += m
+                        n -= m
+                    }
+                }
+            }
+        }
+        alloc p := head.over()
+        if self.t.cod.eph and p + 2 <= self.end and b[p] == 0xFF and b[p + 1] == 0x92 { p += 2 }
+        for [run, size] in taken {
+            alloc to := p + size
+            if to > self.end { to := self.end }
+            if to > p { append(run[2], [p, to]) }
+            p += size
+        }
+        self.p := p
+        return none
+    }
+}
+
+# --- blocks, bit by bit (Annex D) ----------------------------------------------------------------------------
+
+# What is known around a number: which neighbours are not zero, and their signs.
+alloc LEFT := 1
+alloc RIGHT := 2
+alloc UP := 4
+alloc DOWN := 8
+alloc LEFT_NEG := 256
+alloc RIGHT_NEG := 512
+alloc UP_NEG := 1024
+alloc DOWN_NEG := 2048
+alloc THERE := 4096                    # it is not zero itself
+alloc DONE := 8192                     # had its turn in this plane
+alloc AGAIN := 16384                   # was made finer before
+alloc SIGN := 32768
+
+# The context for "is it not zero", by the eight neighbours and the kind of band.
+proc _zeros() {
+    alloc out := []
+    for kind in 0..4 {
+        for f in 0..256 {
+            alloc h := (f & 1) + ((f >> 1) & 1)
+            alloc v := ((f >> 2) & 1) + ((f >> 3) & 1)
+            alloc d := ((f >> 4) & 1) + ((f >> 5) & 1) + ((f >> 6) & 1) + (f >> 7)
+            alloc c := 0
+            if kind == 3 {
+                alloc hv := h + v
+                if d >= 3 { c := 8 } elif d == 2 { c := hv >= 1 ? 7 : 6 } elif d == 1 { c := hv >= 2 ? 5 : 3 + hv } else { c := hv >= 2 ? 2 : hv }
+            } else {
+                if kind == 1 {
+                    alloc s := h
+                    h := v
+                    v := s
+                }
+                if h == 2 { c := 8 } elif h == 1 { c := v >= 1 ? 7 : d >= 1 ? 6 : 5 } elif v > 0 { c := 2 + v } else { c := d >= 2 ? 2 : d }
+            }
+            append(out, c)
+        }
+    }
+    return to_bytes(out)
+}
+# The one for its sign, and whether the answer is turned round (128).
+proc _signs() {
+    alloc out := []
+    for neg in 0..16 {
+        for f in 0..16 {
+            proc side(a, b) {
+                alloc s := 0
+                if (f & a) != 0 { s += (neg & a) != 0 ? -1 : 1 }
+                if (f & b) != 0 { s += (neg & b) != 0 ? -1 : 1 }
+                return s > 0 ? 1 : s < 0 ? -1 : 0
+            }
+            alloc h := side(1, 2)
+            alloc v := side(4, 8)
+            alloc turn := h < 0 or h == 0 and v < 0
+            if turn {
+                h := 0 - h
+                v := 0 - v
+            }
+            append(out, (h == 1 ? 12 + v : 9 + v) | (turn ? 128 : 0))
+        }
+    }
+    return to_bytes(out)
+}
+alloc ZEROS := _zeros()
+alloc SIGNS := _signs()
+
+# Bits that are written as they are.
+class _Raw {
+    proc init(b, from, to) { self.head := _Head(b, from, to) }
+    proc bit(cx, i) {
+        alloc h := self.head
+        return h.left == 0 and h.p >= h.end ? 1 : h.bit()
+    }
+}
+
+proc _fresh() {
+    alloc cx := bytes_repeat(0, 19)
+    cx[0] := 4 * 2
+    cx[17] := 3 * 2
+    cx[18] := 46 * 2
+    return cx
+}
+
+# [how large each number is, times two, what is known about each]
+proc _decode(k, b, kind, style, shift) {
+    alloc w := k.x1 - k.x0
+    alloc h := k.y1 - k.y0
+    alloc s := w + 2
+    alloc mag := list_repeat(0, w * h)
+    alloc flags := list_repeat(0, s * (h + 2))
+    alloc cx := _fresh()
+    alloc plane := k.planes + shift
+    alloc pass := 2
+    alloc number := 0
+    alloc strict := (style & 8) != 0
+    if plane > 60 { return [mag, flags] }
+    for run in k.runs {
+        # Its bytes, from several packets.
+        alloc data := none
+        alloc from := 0
+        alloc to := 0
+        if length(run[2]) == 1 {
+            data := b
+            from := run[2][0][0]
+            to := run[2][0][1]
+        } else {
+            for r in run[2] { to += r[1] - r[0] }
+            data := bytes_repeat(0, to)
+            alloc at := 0
+            for r in run[2] {
+                bytes_copy(b, r[0], data, at, r[1] - r[0])
+                at += r[1] - r[0]
+            }
+        }
+        alloc raw := (style & 1) != 0 and number >= 10 and pass != 2
+        alloc d := raw ? _Raw(data, from, to) : arithmetic.Decoder(data, from, to)
+        for i in 0..run[0] {
+            if plane < 1 { return [mag, flags] }
+            alloc one := 1 << plane
+            match pass {
+                case 0 { _spread(d, cx, mag, flags, w, h, kind * 256, one | (one >> 1), strict, raw) }
+                case 1 { _finer(d, cx, mag, flags, w, h, one >> 1, strict) }
+                case 2 {
+                    _rest(d, cx, mag, flags, w, h, kind * 256, one | (one >> 1), strict)
+                    if (style & 32) != 0 {
+                        for j in 0..4 { d.bit(cx, 18) }
+                    }
+                }
+            }
+            if (style & 2) != 0 { cx := _fresh() }
+            pass += 1
+            if pass == 3 {
+                pass := 0
+                plane -= 1
+            }
+            number += 1
+        }
+    }
+    return [mag, flags]
+}
+
+# It is not zero: its neighbours have to know.
+proc _tell(flags, f, s, neg, up) {
+    if neg {
+        flags[f] := flags[f] | THERE | SIGN
+        flags[f - 1] := flags[f - 1] | RIGHT | RIGHT_NEG
+        flags[f + 1] := flags[f + 1] | LEFT | LEFT_NEG
+        flags[f + s] := flags[f + s] | UP | UP_NEG
+        if up { flags[f - s] := flags[f - s] | DOWN | DOWN_NEG }
+    } else {
+        flags[f] := flags[f] | THERE
+        flags[f - 1] := flags[f - 1] | RIGHT
+        flags[f + 1] := flags[f + 1] | LEFT
+        flags[f + s] := flags[f + s] | UP
+        if up { flags[f - s] := flags[f - s] | DOWN }
+    }
+    if up {
+        flags[f - s - 1] := flags[f - s - 1] | 128
+        flags[f - s + 1] := flags[f - s + 1] | 64
+    }
+    flags[f + s - 1] := flags[f + s - 1] | 32
+    flags[f + s + 1] := flags[f + s + 1] | 16
+    return none
+}
+
+# Those that are still zero and have neighbours that are not.
+proc _spread(d, cx, mag, flags, w, h, zeros, value, strict, raw) {
+    alloc s := w + 2
+    alloc y0 := 0
+    loop y0 < h {
+        alloc y1 := y0 + 4 < h ? y0 + 4 : h
+        alloc x := 0
+        loop x < w {
+            alloc f := (y0 + 1) * s + x + 1
+            alloc y := y0
+            loop y < y1 {
+                alloc v := flags[f]
+                if (v & 255) != 0 and (v & THERE) == 0 {
+                    if raw {
+                        if d.bit(cx, 0) == 1 {
+                            mag[y * w + x] := value
+                            _tell(flags, f, s, d.bit(cx, 0) == 1, not strict or y > y0)
+                        }
+                    } elif d.bit(cx, ZEROS[zeros + (v & 255)]) == 1 {
+                        alloc g := SIGNS[((v >> 4) & 240) | (v & 15)]
+                        mag[y * w + x] := value
+                        _tell(flags, f, s, d.bit(cx, g & 127) != g >> 7, not strict or y > y0)
+                    }
+                    flags[f] := flags[f] | DONE
+                }
+                f += s
+                y += 1
+            }
+            x += 1
+        }
+        y0 += 4
+    }
+    return none
+}
+
+# One more bit for those that are not zero.
+proc _finer(d, cx, mag, flags, w, h, half, strict) {
+    alloc s := w + 2
+    alloc y0 := 0
+    loop y0 < h {
+        alloc y1 := y0 + 4 < h ? y0 + 4 : h
+        alloc x := 0
+        loop x < w {
+            alloc f := (y0 + 1) * s + x + 1
+            alloc y := y0
+            loop y < y1 {
+                alloc v := flags[f]
+                if (v & (THERE | DONE)) == THERE {
+                    alloc i := y * w + x
+                    mag[i] += d.bit(cx, (v & AGAIN) != 0 ? 16 : (v & 255) != 0 ? 15 : 14) == 1 ? half : 0 - half
+                    flags[f] := v | AGAIN
+                }
+                f += s
+                y += 1
+            }
+            x += 1
+        }
+        y0 += 4
+    }
+    return none
+}
+
+# All others; four zeros in a row take only one bit.
+proc _rest(d, cx, mag, flags, w, h, zeros, value, strict) {
+    alloc s := w + 2
+    alloc y0 := 0
+    loop y0 < h {
+        alloc y1 := y0 + 4 < h ? y0 + 4 : h
+        alloc x := 0
+        loop x < w {
+            alloc f := (y0 + 1) * s + x + 1
+            alloc y := y0
+            alloc sure := false
+            if y1 - y0 == 4 and ((flags[f] | flags[f + s] | flags[f + 2 * s] | flags[f + 3 * s]) & 12543) == 0 {
+                if d.bit(cx, 17) == 0 {
+                    x += 1
+                    continue
+                }
+                alloc n := d.bit(cx, 18) << 1
+                n := n | d.bit(cx, 18)
+                y += n
+                f += n * s
+                sure := true
+            }
+            loop y < y1 {
+                alloc v := flags[f]
+                if (v & (THERE | DONE)) == 0 {
+                    if sure or d.bit(cx, ZEROS[zeros + (v & 255)]) == 1 {
+                        alloc g := SIGNS[((v >> 4) & 240) | (v & 15)]
+                        mag[y * w + x] := value
+                        _tell(flags, f, s, d.bit(cx, g & 127) != g >> 7, not strict or y > y0)
+                    }
+                    sure := false
+                } else { flags[f] := v & ~DONE }
+                f += s
+                y += 1
+            }
+            x += 1
+        }
+        y0 += 4
+    }
+    # Marks of columns that were passed over are never set, those of others are gone.
+    return none
+}
+
+# --- wavelets (Annex F) -------------------------------------------------------------------------------------------
+
+alloc FINE := 8                        # bits behind the point
+
+# Numbers that are not whole, times 65536.
+alloc ALPHA := -103949                 # -1.586134342
+alloc BETA := -3472                    # -0.052980118
+alloc GAMMA := 57862                   # 0.882911075
+alloc DELTA := 29066                   # 0.443506852
+alloc K := 80621                       # 1.230174105
+alloc K1 := 53274                      # 1 / K
+
+# One step along rows: to each second number, from `first`, is added what its
+# neighbours on both sides give. At the ends one neighbour counts twice.
+proc _across(d, w, h, first, times) {
+    if w == 1 { return none }
+    alloc y := 0
+    loop y < h {
+        alloc at := y * w
+        alloc end := at + w
+        alloc i := at + first
+        if first == 0 {
+            d[i] -= (times * 2 * d[i + 1] + 32768) >> 16
+            i += 2
+        }
+        loop i + 1 < end {
+            d[i] -= (times * (d[i - 1] + d[i + 1]) + 32768) >> 16
+            i += 2
+        }
+        if i < end { d[i] -= (times * 2 * d[i - 1] + 32768) >> 16 }
+        y += 1
+    }
+    return none
+}
+# The same along columns, whole rows at a time.
+proc _down(d, w, h, first, times) {
+    if h == 1 { return none }
+    alloc y := first
+    loop y < h {
+        alloc i := y * w
+        alloc end := i + w
+        alloc a := y > 0 ? i - w : i + w
+        alloc b := y + 1 < h ? i + w : i - w
+        loop i < end {
+            d[i] -= (times * (d[a] + d[b]) + 32768) >> 16
+            i += 1
+            a += 1
+            b += 1
+        }
+        y += 2
+    }
+    return none
+}
+
+proc _back(d, w, h, ox, oy) {
+    # `ox`, `oy`: is the first number a fine one?
+    if w == 0 or h == 0 { return none }
+    alloc y := 0
+    if w > 1 {
+        loop y < h {
+            alloc i := y * w
+            alloc end := i + w
+            alloc even := ox == 0
+            loop i < end {
+                d[i] := (d[i] * (even ? K : K1) + 32768) >> 16
+                even := not even
+                i += 1
+            }
+            y += 1
+        }
+        _across(d, w, h, ox, DELTA)
+        _across(d, w, h, 1 - ox, GAMMA)
+        _across(d, w, h, ox, BETA)
+        _across(d, w, h, 1 - ox, ALPHA)
+    } elif ox == 1 {
+        for i in 0..h { d[i] := d[i] >> 1 }
+    }
+    if h > 1 {
+        y := 0
+        loop y < h {
+            alloc i := y * w
+            alloc end := i + w
+            alloc by := (y + oy) & 1 == 0 ? K : K1
+            loop i < end {
+                d[i] := (d[i] * by + 32768) >> 16
+                i += 1
+            }
+            y += 1
+        }
+        _down(d, w, h, oy, DELTA)
+        _down(d, w, h, 1 - oy, GAMMA)
+        _down(d, w, h, oy, BETA)
+        _down(d, w, h, 1 - oy, ALPHA)
+    } elif oy == 1 {
+        for i in 0..w { d[i] := d[i] >> 1 }
+    }
+    return none
+}
+
+# The one that gives back exactly what was there.
+proc _back_exact(d, w, h, ox, oy) {
+    if w == 0 or h == 0 { return none }
+    if w > 1 {
+        alloc y := 0
+        loop y < h {
+            alloc at := y * w
+            alloc end := at + w
+            alloc i := at + ox
+            loop i < end {
+                alloc a := i > at ? d[i - 1] : d[i + 1]
+                alloc b := i + 1 < end ? d[i + 1] : d[i - 1]
+                d[i] -= (a + b + 2) >> 2
+                i += 2
+            }
+            i := at + 1 - ox
+            loop i < end {
+                alloc a := i > at ? d[i - 1] : d[i + 1]
+                alloc b := i + 1 < end ? d[i + 1] : d[i - 1]
+                d[i] += (a + b) >> 1
+                i += 2
+            }
+            y += 1
+        }
+    } elif ox == 1 {
+        for i in 0..h { d[i] := d[i] >> 1 }
+    }
+    if h > 1 {
+        for turn in 0..2 {
+            alloc y := turn == 0 ? oy : 1 - oy
+            loop y < h {
+                alloc i := y * w
+                alloc end := i + w
+                alloc a := y > 0 ? i - w : i + w
+                alloc b := y + 1 < h ? i + w : i - w
+                if turn == 0 {
+                    loop i < end {
+                        d[i] -= (d[a] + d[b] + 2) >> 2
+                        i += 1
+                        a += 1
+                        b += 1
+                    }
+                } else {
+                    loop i < end {
+                        d[i] += (d[a] + d[b]) >> 1
+                        i += 1
+                        a += 1
+                        b += 1
+                    }
+                }
+                y += 2
+            }
+        }
+    } elif oy == 1 {
+        for i in 0..w { d[i] := d[i] >> 1 }
+    }
+    return none
+}

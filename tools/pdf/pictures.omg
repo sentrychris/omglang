@@ -1,0 +1,628 @@
+;;;omg
+
+# tools/pdf/pictures.omg
+#
+# The pictures of a document (ISO 32000, 8.9): from the many ways in which
+# they are packed to bytes, and from there to the pixels of a page.
+#
+#     alloc p := pictures.load(file, stream, resources)
+#     alloc s := pictures.placed(p, m, box, smooth)   # m: the unit square to pixels
+#     sheet.paint(s.cover, s, 255, "Normal", clip)
+
+import "../draw/image.omg" as image
+import "../draw/jpeg.omg" as jpeg
+import "colors.omg" as colors
+import "fax.omg" as fax
+import "functions.omg" as functions
+import "jbig2.omg" as jbig2
+import "jpx.omg" as jpx
+import "objects.omg" as objects
+import "raster.omg" as raster
+
+alloc MOST := 1 << 28                  # pixels
+
+# `data` has `n` bytes for each pixel: 1 for grey (or, in a stencil, for how much
+# is painted), 3 for red, green and blue. `veil` is another Picture that says
+# how solid it is, or none.
+class Picture {
+    proc init(w, h, n, data) {
+        self.w := w
+        self.h := h
+        self.n := n
+        self.data := data
+        self.veil := none
+        self.stencil := false
+        self.smooth := false
+        self.less := 0
+    }
+}
+
+proc _int(file, d, key, short) {
+    alloc v := file.either(d, key, short)
+    return type_of(v) == 2 ? v : type_of(v) == 3 ? int(v) : none
+}
+
+# `want`: how many pixels across and down it will have on the page, or none.
+# Where that saves much time a picture may come smaller than it is, but never
+# smaller than that; `less` says then how often it was halved.
+proc load(file, st, resources, want) { return _load(file, st, resources, want, 0) }
+
+proc _load(file, st, resources, want, depth) {
+    alloc d := st.d
+    alloc w := _int(file, d, "Width", "W") ?? 0
+    alloc h := _int(file, d, "Height", "H") ?? 0
+    alloc u := file.unpacked(st)
+    alloc stencil := file.either(d, "ImageMask", "IM") == true
+    alloc bits := stencil ? 1 : _int(file, d, "BitsPerComponent", "BPC") ?? 8
+    alloc space := none
+    alloc said := file.either(d, "ColorSpace", "CS")
+    if not stencil and said != none {
+        try { space := colors.of(file, said, resources) } except e { space := none }
+    }
+    alloc b := u.b
+    alloc n := 1
+    alloc less := 0
+    alloc decode := functions.numbers(file, file.either(d, "Decode", "D"))
+    match u.left {
+        case "DCTDecode", "DCT" {
+            alloc j := jpeg.raw(b, image.MAX_PIXELS)
+            if j == false { raise("a picture that cannot be read") }
+            w := j.w
+            h := j.h
+            n := j.n
+            bits := 8
+            b := j.data
+            alloc turn := functions.clamp(file.at(u.parms, "ColorTransform") ?? -1, -1, 1)
+            if j.adobe >= 0 { turn := j.adobe > 0 ? 1 : 0 } elif turn < 0 { turn := n == 3 ? 1 : 0 }
+            if turn == 1 and n >= 3 { _untwist(b, n) }
+            if space == none or space.n != n and space.kind != "indexed" { space := n == 1 ? colors.GRAY : n == 3 ? colors.RGB : colors.CMYK }
+            # Programs of Adobe write the four inks upside down; the file says so itself then.
+        }
+        case "JPXDecode" {
+            loop want != none and less < 5 and w >> (less + 1) >= want[0] and h >> (less + 1) >= want[1] { less += 1 }
+            alloc j := jpx.read(b, less)
+            w := j.w
+            h := j.h
+            n := j.n
+            bits := 8
+            b := j.data
+            if space == none or space.n != n { space := n == 1 ? colors.GRAY : n == 4 ? colors.CMYK : n >= 3 ? colors.RGB : colors.GRAY }
+            if j.bits < 8 and space.kind != "indexed" {
+                alloc most := (1 << j.bits) - 1
+                for i, v in b { b[i] := v * 255 // most }
+            }
+            if n > space.n {
+                alloc few := bytes_repeat(0, w * h * space.n)
+                for i in 0..w * h {
+                    for k in 0..space.n { few[i * space.n + k] := b[i * n + k] }
+                }
+                b := few
+                n := space.n
+            }
+            if j.alpha != none and file.at(d, "SMaskInData") in [1, 2] {
+                alloc p := _colored(b, w, h, n, 8, space, decode)
+                p.veil := Picture(w, h, 1, j.alpha)
+                p.less := less
+                return p
+            }
+        }
+        case "CCITTFaxDecode", "CCF" {
+            alloc r := fax.read(b, u.parms, w, h)
+            b := r
+            bits := 1
+        }
+        case "JBIG2Decode" {
+            alloc globals := file.at(u.parms, "JBIG2Globals")
+            b := jbig2.read(b, globals is objects.Stream ? file.data(globals) : none, w, h)
+            bits := 1
+        }
+    }
+    if w < 1 or h < 1 or w * h > MOST { raise("a picture of no size, or of far too large a one") }
+    if stencil {
+        alloc p := Picture(w, h, 1, _spread(b, w, h, 1, 1, decode != none and length(decode) > 0 and decode[0] == 1 ? [0, 255] : [255, 0]))
+        p.stencil := true
+        p.smooth := file.either(d, "Interpolate", "I") == true
+        return p
+    }
+    if space == none { space := n == 3 ? colors.RGB : n == 4 ? colors.CMYK : colors.GRAY }
+    alloc p := _colored(b, w, h, space.n, bits, space, decode)
+    p.less := less
+    p.smooth := file.either(d, "Interpolate", "I") == true
+    if depth > 0 { return p }
+    alloc soft := file.at(d, "SMask")
+    alloc mask := file.at(d, "Mask")
+    if soft is objects.Stream {
+        try {
+            alloc v := _load(file, soft, resources, want, 1)
+            if v.n == 1 { p.veil := v }
+            if v.less > p.less { p.less := v.less }
+        } except e { }
+    } elif mask is objects.Stream {
+        try {
+            alloc v := _load(file, mask, resources, want, 1)
+            if v.n == 1 { p.veil := v }
+            if v.less > p.less { p.less := v.less }
+        } except e { }
+    } elif type_of(mask) == 5 {
+        alloc range := functions.numbers(file, mask)
+        if range != none and length(range) >= space.n * 2 { p.veil := _keyed(b, w, h, space.n, bits, range) }
+    }
+    return p
+}
+
+# From brightness and two colours to red, green and blue, in place.
+proc _untwist(b, n) {
+    alloc i := 0
+    alloc end := length(b) - n
+    loop i <= end {
+        alloc y := b[i]
+        alloc cb := b[i + 1] - 128
+        alloc cr := b[i + 2] - 128
+        alloc r := y + ((cr * 91881 + 32768) >> 16)
+        alloc g := y - ((cb * 22554 + cr * 46802 + 32768) >> 16)
+        alloc l := y + ((cb * 116130 + 32768) >> 16)
+        r := r < 0 ? 0 : r > 255 ? 255 : r
+        g := g < 0 ? 0 : g > 255 ? 255 : g
+        l := l < 0 ? 0 : l > 255 ? 255 : l
+        # With black as the fourth these are inks, not light.
+        b[i] := n == 4 ? 255 - r : r
+        b[i + 1] := n == 4 ? 255 - g : g
+        b[i + 2] := n == 4 ? 255 - l : l
+        i += n
+    }
+    return none
+}
+
+# Numbers of `bits` bits, rows that begin with a whole byte, as one byte each
+# out of `table`.
+proc _spread(b, w, h, n, bits, table) {
+    alloc each := w * n
+    alloc stride := (each * bits + 7) >> 3
+    alloc out := bytes_repeat(table[0], each * h)
+    alloc size := length(b)
+    alloc mask := (1 << bits) - 1
+    for y in 0..h {
+        alloc p := y * stride
+        if p >= size { break }
+        alloc o := y * each
+        alloc end := o + each
+        if bits == 8 {
+            if end - o > size - p { end := o + size - p }
+            loop o < end {
+                out[o] := table[b[p]]
+                o += 1
+                p += 1
+            }
+        } elif bits == 16 {
+            loop o < end and p < size {
+                out[o] := table[b[p]]
+                o += 1
+                p += 2
+            }
+        } else {
+            alloc shift := 8 - bits
+            loop o < end and p < size {
+                out[o] := table[(b[p] >> shift) & mask]
+                o += 1
+                shift -= bits
+                if shift < 0 {
+                    shift := 8 - bits
+                    p += 1
+                }
+            }
+        }
+    }
+    return out
+}
+
+proc _byte(x) { return x <= 0 ? 0 : x >= 255 ? 255 : floor(x + 0.5) }
+
+proc _colored(b, w, h, n, bits, space, decode) {
+    if not bits in [1, 2, 4, 8, 16] { raise("a picture with an impossible number of bits") }
+    alloc usual := space.ranges(bits)
+    if decode == none or length(decode) < n * 2 { decode := usual }
+    alloc steps := bits == 16 ? 256 : 1 << bits
+    # What each stored number means, for each part of a colour.
+    alloc values := []
+    for k in 0..n {
+        alloc from := decode[k * 2]
+        alloc to := decode[k * 2 + 1]
+        append(values, [from + i * (to - from) / (steps - 1.0) for i in 0..steps])
+    }
+    if n == 1 {
+        alloc list := [space.rgb([v]) for v in values[0]]
+        alloc grey := true
+        for c in list {
+            if (c >> 16) != (c & 255) or ((c >> 8) & 255) != (c & 255) { grey := false }
+        }
+        if grey { return Picture(w, h, 1, _spread(b, w, h, 1, bits, to_bytes([c & 255 for c in list]))) }
+        alloc numbers := _spread(b, w, h, 1, bits, to_bytes([i for i in 0..steps]))
+        alloc out := bytes_repeat(0, w * h * 3)
+        alloc o := 0
+        for v in numbers {
+            alloc c := list[v]
+            out[o] := c >> 16
+            out[o + 1] := (c >> 8) & 255
+            out[o + 2] := c & 255
+            o += 3
+        }
+        return Picture(w, h, 3, out)
+    }
+    if space.kind == "rgb" {
+        alloc plain := true
+        for k in 0..6 {
+            if decode[k] != k % 2 { plain := false }
+        }
+        if plain and bits == 8 and length(b) == w * h * 3 { return Picture(w, h, 3, b) }
+        if plain { return Picture(w, h, 3, _spread(b, w, h, 3, bits, to_bytes([_byte(i * 255 / (steps - 1.0)) for i in 0..steps]))) }
+    }
+    alloc numbers := bits == 8 and length(b) >= w * h * n ? b : _spread(b, w, h, n, bits, to_bytes([i for i in 0..steps]))
+    alloc out := bytes_repeat(0, w * h * 3)
+    # Neighbours are often alike, and many colours come again.
+    alloc seen := list_repeat(-1, 4096)
+    alloc colors_ := list_repeat(0, 4096)
+    alloc i := 0
+    alloc o := 0
+    alloc total := w * h
+    alloc last := -1
+    alloc c := 0
+    loop total > 0 {
+        alloc key := 0
+        alloc k := 0
+        loop k < n {
+            key := (key << 8) ^ numbers[i + k] ^ (key >> 40)
+            k += 1
+        }
+        if key != last or n > 6 {
+            alloc slot := (key ^ (key >> 11) ^ (key >> 23)) & 4095
+            if seen[slot] == key and n <= 6 { c := colors_[slot] } else {
+                c := space.rgb([values[j][numbers[i + j]] for j in 0..n])
+                seen[slot] := key
+                colors_[slot] := c
+            }
+            last := key
+        }
+        out[o] := c >> 16
+        out[o + 1] := (c >> 8) & 255
+        out[o + 2] := c & 255
+        i += n
+        o += 3
+        total -= 1
+    }
+    return Picture(w, h, 3, out)
+}
+
+# Pixels whose numbers are all in a range are not there.
+proc _keyed(b, w, h, n, bits, range) {
+    alloc numbers := _spread(b, w, h, n, bits, to_bytes([i for i in 0..(bits == 16 ? 256 : 1 << bits)]))
+    if bits == 16 { range := [int(x) >> 8 for x in range] }
+    alloc out := bytes_repeat(255, w * h)
+    alloc i := 0
+    for o in 0..w * h {
+        alloc inside := true
+        alloc k := 0
+        loop k < n {
+            alloc v := numbers[i + k]
+            if v < range[k * 2] or v > range[k * 2 + 1] { inside := false }
+            k += 1
+        }
+        if inside { out[o] := 0 }
+        i += n
+    }
+    return Picture(w, h, 1, out)
+}
+
+# --- to another size ---------------------------------------------------------------------------
+
+# The picture `w` x `h` pixels large, of which only columns x0 to x1 and rows
+# y0 to y1 are wanted. Every new pixel is the average of what it covers.
+# `fx`, `fy`: from right to left, from bottom to top.
+proc sized(p, w, h, x0, y0, x1, y1, fx, fy) {
+    alloc n := p.n
+    alloc sw := p.w
+    alloc sh := p.h
+    alloc src := p.data
+    alloc ow := x1 - x0
+    alloc oh := y1 - y0
+    alloc out := bytes_repeat(0, ow * oh * n)
+    # For each column where it begins and ends in the picture, in 1/256 of a pixel.
+    alloc from := []
+    alloc to := []
+    for x in x0..x1 {
+        alloc k := fx ? w - 1 - x : x
+        alloc a := k * sw * 256 // w
+        alloc b := (k + 1) * sw * 256 // w
+        append(from, a)
+        append(to, b > a ? b : a + 1)
+    }
+    alloc sums := list_repeat(0, ow * n)
+    alloc line := list_repeat(0, ow * n)
+    alloc known := -1                      # which row of the picture is in `line`
+    alloc room := (to[0] - from[0])
+    alloc y := y0
+    loop y < y1 {
+        alloc k := fy ? h - 1 - y : y
+        alloc a := k * sh * 256 // h
+        alloc b := (k + 1) * sh * 256 // h
+        if b <= a { b := a + 1 }
+        alloc r := a >> 8
+        alloc last := (b - 1) >> 8
+        alloc total := b - a
+        if r == last {
+            # one row, or a part of one
+            if known != r {
+                _row(src, r * sw * n, n, from, to, line, ow)
+                known := r
+            }
+            alloc o := (y - y0) * ow * n
+            alloc i := 0
+            loop i < ow * n {
+                out[o + i] := (line[i] + 128) >> 8
+                i += 1
+            }
+        } else {
+            alloc i := 0
+            loop i < ow * n {
+                sums[i] := 0
+                i += 1
+            }
+            loop r <= last {
+                alloc part := 256
+                if r == a >> 8 { part -= a & 255 }
+                if r == last { part -= ((r + 1) << 8) - b }
+                if known != r {
+                    _row(src, r * sw * n, n, from, to, line, ow)
+                    known := r
+                }
+                i := 0
+                loop i < ow * n {
+                    sums[i] += line[i] * part
+                    i += 1
+                }
+                r += 1
+            }
+            alloc o := (y - y0) * ow * n
+            alloc half := total * 128
+            alloc whole := total * 256
+            i := 0
+            loop i < ow * n {
+                out[o + i] := (sums[i] + half) // whole
+                i += 1
+            }
+        }
+        y += 1
+    }
+    return Picture(ow, oh, n, out)
+}
+
+# One row, each new pixel the average of what it covers, times 256.
+proc _row(src, at, n, from, to, line, ow) {
+    alloc x := 0
+    loop x < ow {
+        alloc a := from[x]
+        alloc b := to[x]
+        alloc i := a >> 8
+        alloc last := (b - 1) >> 8
+        alloc c := 0
+        loop c < n {
+            alloc p := at + i * n + c
+            if i == last { line[x * n + c] := src[p] << 8 } else {
+                alloc s := src[p] * (256 - (a & 255))
+                alloc k := i + 1
+                p += n
+                loop k < last {
+                    s += src[p] << 8
+                    p += n
+                    k += 1
+                }
+                s += src[p] * (b - (last << 8))
+                line[x * n + c] := (s << 8) // (b - a)
+            }
+            c += 1
+        }
+        x += 1
+    }
+    return none
+}
+
+# --- onto the page ---------------------------------------------------------------------------
+
+# Something to paint with: see Sheet.paint(). `cover` is where it is.
+class Placed {
+    proc init(cover, color, veil) {
+        self.cover := cover
+        self.color := color            # pictures as large as the cover
+        self.veil := veil
+    }
+    proc row(y, x0, x1, cs, sa) {
+        alloc at := (y - self.cover[1]) * self.cover[5] + x0 - self.cover[0]
+        alloc d := self.color.data
+        alloc n := x1 - x0
+        alloc i := 0
+        if self.color.n == 1 {
+            loop i < n {
+                cs[i] := d[at + i] * 0x010101
+                i += 1
+            }
+        } else {
+            alloc p := at * 3
+            loop i < n {
+                cs[i] := (d[p] << 16) | (d[p + 1] << 8) | d[p + 2]
+                p += 3
+                i += 1
+            }
+        }
+        i := 0
+        if self.veil == none {
+            loop i < n {
+                sa[i] := 255
+                i += 1
+            }
+        } else {
+            alloc v := self.veil.data
+            loop i < n {
+                sa[i] := v[at + i]
+                i += 1
+            }
+        }
+        return none
+    }
+}
+
+# The same for a picture that is turned or leans.
+class Turned {
+    proc init(cover, p, back, smooth) {
+        self.cover := cover
+        self.p := p
+        self.back := back
+        self.smooth := smooth
+    }
+    proc row(y, x0, x1, cs, sa) {
+        _sample(self.p, self.back, y, x0, x1, cs, self.smooth, true)
+        if self.p.veil == none {
+            for i in 0..x1 - x0 { sa[i] := 255 }
+        } else { _sample(self.p.veil, self.back, y, x0, x1, sa, self.smooth, false) }
+        return none
+    }
+}
+
+# What lies under the middle of each pixel of a row. `back` leads from pixels
+# to the unit square. As a colour, or as one number.
+proc _sample(p, back, y, x0, x1, out, smooth, color) {
+    alloc w := p.w
+    alloc h := p.h
+    alloc d := p.data
+    alloc n := p.n
+    alloc u := (back[0] * (x0 + 0.5) + back[2] * (y + 0.5) + back[4]) * w
+    alloc v := (1.0 - (back[1] * (x0 + 0.5) + back[3] * (y + 0.5) + back[5])) * h
+    alloc du := back[0] * w
+    alloc dv := 0.0 - back[1] * h
+    if smooth {
+        u -= 0.5
+        v -= 0.5
+    }
+    alloc parts := n == 3 ? 3 : 1
+    alloc i := 0
+    alloc count := x1 - x0
+    loop i < count {
+        alloc a := floor(u)
+        alloc b := floor(v)
+        alloc c := 0
+        if smooth {
+            alloc fx := floor((u - a) * 256)
+            alloc fy := floor((v - b) * 256)
+            alloc a1 := a + 1
+            alloc b1 := b + 1
+            if a < 0 { a := 0 } elif a >= w { a := w - 1 }
+            if b < 0 { b := 0 } elif b >= h { b := h - 1 }
+            if a1 < 0 { a1 := 0 } elif a1 >= w { a1 := w - 1 }
+            if b1 < 0 { b1 := 0 } elif b1 >= h { b1 := h - 1 }
+            alloc k := 0
+            loop k < parts {
+                alloc top := d[(b * w + a) * n + k] * (256 - fx) + d[(b * w + a1) * n + k] * fx
+                alloc low := d[(b1 * w + a) * n + k] * (256 - fx) + d[(b1 * w + a1) * n + k] * fx
+                c := (c << 8) | ((top * (256 - fy) + low * fy + 32768) >> 16)
+                k += 1
+            }
+        } else {
+            if a < 0 { a := 0 } elif a >= w { a := w - 1 }
+            if b < 0 { b := 0 } elif b >= h { b := h - 1 }
+            alloc at := (b * w + a) * n
+            c := n == 3 ? (d[at] << 16) | (d[at + 1] << 8) | d[at + 2] : d[at]
+        }
+        out[i] := color and parts == 1 ? c * 0x010101 : c
+        u += du
+        v += dv
+        i += 1
+    }
+    return none
+}
+
+# A picture where matrix `m` puts the unit square, as far as it is in `box`.
+# For a stencil `cover` alone says it all. none when nothing is to be seen.
+proc placed(p, m, box) {
+    alloc [a, b, c, d, e, f] := m
+    alloc flat := abs(b) < 0.01 and abs(c) < 0.01
+    alloc quarter := abs(a) < 0.01 and abs(d) < 0.01
+    alloc xs := [e, e + a, e + c, e + a + c]
+    alloc ys := [f, f + b, f + d, f + b + d]
+    alloc x0 := xs[0]
+    alloc x1 := xs[0]
+    alloc y0 := ys[0]
+    alloc y1 := ys[0]
+    for i in 1..4 {
+        if xs[i] < x0 { x0 := xs[i] }
+        if xs[i] > x1 { x1 := xs[i] }
+        if ys[i] < y0 { y0 := ys[i] }
+        if ys[i] > y1 { y1 := ys[i] }
+    }
+    if x1 < box[0] or x0 > box[2] or y1 < box[1] or y0 > box[3] or x1 - x0 > 1.0e7 or y1 - y0 > 1.0e7 { return none }
+    if flat {
+        alloc larger := x1 - x0 > p.w * 1.5 or y1 - y0 > p.h * 1.5
+        if not (p.smooth and larger) { return _straight(p, x0, y0, x1, y1, box, a < 0, d > 0) }
+    }
+    # Made smaller first, so that no pixel is passed over, and then turned.
+    alloc across := sqrt(a * a + b * b)
+    alloc down := sqrt(c * c + d * d)
+    alloc q := _reduced(p, across, down)
+    alloc det := a * d - b * c
+    if abs(det) < 1.0e-9 { return none }
+    alloc back := [d / det, 0.0 - b / det, 0.0 - c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det]
+    alloc smooth := p.smooth or across < p.w * 1.5 and down < p.h * 1.5
+    alloc shape := [[xs[0], ys[0], xs[1], ys[1], xs[3], ys[3], xs[2], ys[2]]]
+    if quarter { shape := [[floor(x0 + 0.01), floor(y0 + 0.01), ceil(x1 - 0.01), floor(y0 + 0.01), ceil(x1 - 0.01), ceil(y1 - 0.01), floor(x0 + 0.01), ceil(y1 - 0.01)]] }
+    alloc cover := raster.cover([[x + 0.0 for x in shape[0]]], false, box)
+    if cover == none { return none }
+    if p.stencil {
+        alloc line := list_repeat(0, cover[2] - cover[0])
+        for y in cover[1]..cover[3] {
+            _sample(q, back, y, cover[0], cover[2], line, smooth, false)
+            alloc at := (y - cover[1]) * cover[5]
+            for i, v in line { cover[4][at + i] := (cover[4][at + i] * v + 127) // 255 }
+        }
+        return Placed(cover, none, none)
+    }
+    return Turned(cover, q, back, smooth)
+}
+
+proc _reduced(p, across, down) {
+    alloc w := p.w
+    alloc h := p.h
+    if across < w * 0.75 { w := across < 1 ? 1 : ceil(across) }
+    if down < h * 0.75 { h := down < 1 ? 1 : ceil(down) }
+    alloc q := p
+    if w != p.w or h != p.h {
+        q := sized(p, w, h, 0, 0, w, h, false, false)
+        q.stencil := p.stencil
+        q.veil := p.veil
+    }
+    if p.veil != none {
+        alloc v := _reduced(p.veil, across, down)
+        if v != p.veil {
+            if q == p { q := {**p} }
+            q.veil := v
+        }
+    }
+    return q
+}
+
+proc _straight(p, x0, y0, x1, y1, box, fx, fy) {
+    # To whole pixels: pictures that are cut into strips have no gaps then.
+    alloc ax := floor(x0 + 0.01)
+    alloc ay := floor(y0 + 0.01)
+    alloc bx := ceil(x1 - 0.01)
+    alloc by := ceil(y1 - 0.01)
+    if bx <= ax { bx := ax + 1 }
+    if by <= ay { by := ay + 1 }
+    alloc w := bx - ax
+    alloc h := by - ay
+    alloc cx0 := ax > box[0] ? ax : box[0]
+    alloc cy0 := ay > box[1] ? ay : box[1]
+    alloc cx1 := bx < box[2] ? bx : box[2]
+    alloc cy1 := by < box[3] ? by : box[3]
+    if cx0 >= cx1 or cy0 >= cy1 { return none }
+    alloc color := sized(p, w, h, cx0 - ax, cy0 - ay, cx1 - ax, cy1 - ay, fx, fy)
+    if p.stencil { return Placed([cx0, cy0, cx1, cy1, color.data, cx1 - cx0], none, none) }
+    alloc veil := p.veil == none ? none : sized(p.veil, w, h, cx0 - ax, cy0 - ay, cx1 - ax, cy1 - ay, fx, fy)
+    return Placed([cx0, cy0, cx1, cy1, bytes_repeat(255, (cx1 - cx0) * (cy1 - cy0)), cx1 - cx0], color, veil)
+}

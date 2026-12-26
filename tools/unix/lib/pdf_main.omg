@@ -1,0 +1,509 @@
+;;;omg
+
+# tools/unix/lib/pdf_main.omg: pdftotext, pdfinfo and pdftoppm
+#
+# The three have the names, options and forms of output of the programs of
+# Xpdf and Poppler, because scripts and other programs call them so. The work
+# itself is done by tools/pdf.
+#
+# All three are in one: the program does what the name says by which it was
+# started, so that a system can keep one file with three names.
+
+import "std/list" as list
+import "std/path" as path
+import "std/str" as str
+import "../../draw/png.omg" as png
+import "../../lib/clock.omg" as clock
+import "../../pdf/about.omg" as about
+import "../../pdf/document.omg" as document
+import "../../pdf/objects.omg" as objects
+import "../../pdf/words.omg" as words
+import "cmd.omg" as cmd
+import "moment.omg" as moment
+
+# The options, those with ":" take a value.
+alloc OPTIONS := {
+    pdftotext: "f: l: r: x: y: W: H: layout raw nopgbrk eol: enc: cropbox opw: upw: q",
+    pdfinfo: "f: l: box meta custom isodates rawdates dests url enc: opw: upw:",
+    pdftoppm: "f: l: o e singlefile r: scale-to: scale-to-x: scale-to-y: x: y: W: H: sz: cropbox mono gray png sep: forcenum opw: upw: q"
+}
+alloc USAGE := {
+    pdftotext: "[-f PAGE] [-l PAGE] [-layout] [-r DPI -x X -y Y -W WIDTH -H HEIGHT] [-cropbox] [-nopgbrk] [-eol unix|dos|mac] [-upw PASSWORD] [-q] FILE [TEXT]",
+    pdfinfo: "[-f PAGE] [-l PAGE] [-box] [-isodates | -rawdates] [-custom | -meta | -dests | -url] [-upw PASSWORD] FILE",
+    pdftoppm: "[-f PAGE] [-l PAGE] [-o | -e] [-singlefile] [-r DPI | -scale-to PIXELS] [-x X -y Y -W WIDTH -H HEIGHT] [-cropbox] [-png] [-gray | -mono] [-upw PASSWORD] [-q] FILE [NAME]"
+}
+# What a program ends with: the document cannot be read, the output cannot be written, another fault.
+alloc UNREAD := 1
+alloc UNWRITTEN := 2
+alloc OTHER := 99
+
+proc main(own) {
+    alloc name := path.basename(args[0])
+    if name[-4:] == ".omg" or name[-4:] == ".exe" { name := name[:-4] }
+    if not has_key(OPTIONS, name) { name := own }
+    cmd.st.usage := USAGE[name]
+    cmd.st.wrong := OTHER
+    cmd.run(name, proc () {
+        match name {
+            case "pdftotext" { to_text(options(name)) }
+            case "pdfinfo" { tell(options(name)) }
+            case "pdftoppm" { to_pictures(options(name)) }
+        }
+    })
+}
+
+# --- options ---
+
+# Whole words behind one minus sign, as X programs have them.
+proc options(name) {
+    alloc takes := {}
+    alloc o := {rest: []}
+    for word in str.split(OPTIONS[name], " ") {
+        alloc value := word[-1:] == ":"
+        if value { word := word[:-1] }
+        takes[word] := value
+        o[word] := value ? none : false
+    }
+    alloc i := 1
+    alloc open := true
+    loop i < length(args) {
+        alloc word := args[i]
+        i += 1
+        if not open or word == "-" or word[:1] != "-" {
+            append(o.rest, word)
+            continue
+        }
+        if word == "--" {
+            open := false
+            continue
+        }
+        if word in ["-h", "-help", "--help", "-?"] { cmd.help() }
+        word := word[1:]
+        if not has_key(takes, word) { cmd.bad_usage(f"unknown option -{word}") }
+        if not takes[word] {
+            o[word] := true
+            continue
+        }
+        if i == length(args) { cmd.bad_usage(f"-{word} needs a value") }
+        o[word] := args[i]
+        i += 1
+    }
+    if length(o.rest) == 0 { cmd.bad_usage("which document?") }
+    if length(o.rest) > (name == "pdfinfo" ? 1 : 2) { cmd.bad_usage("one document at a time") }
+    if has_key(o, "enc") and o.enc != none and o.enc != "UTF-8" { cmd.bad_usage(f"-enc {o.enc}: only UTF-8 is written, and iconv makes others of it") }
+    return o
+}
+proc whole(o, name, other) {
+    if o[name] == none { return other }
+    alloc text := o[name]
+    alloc minus := text[:1] == "-"
+    alloc n := cmd.number(minus ? text[1:] : text, "-" + name)
+    return minus ? -n : n
+}
+proc measure(o, name, other) {
+    if o[name] == none { return other }
+    alloc v := 0.0
+    try { v := float(o[name]) } except e { cmd.fail(f"-{name}: '{o[name]}' is not a number") }
+    if not (v > 0) or v > 100000 { cmd.fail(f"-{name}: '{o[name]}' is out of range") }
+    return v
+}
+
+# --- the document ---
+
+proc open(o) {
+    alloc file := o.rest[0]
+    alloc b := none
+    try {
+        b := file == "-" ? cmd.all_of("-") : read_whole(file)
+    } except e { cmd.fail_with(UNREAD, f"{file}: {cmd.why(e)}") }
+    alloc d := none
+    try { d := document.open(b) } except e { cmd.fail_with(UNREAD, f"{file}: {cmd.why(e)}") }
+    alloc given := false
+    for password in [o.opw, o.upw] {
+        if d.locked and password != none {
+            given := true
+            try { d.unlock(password) } except e { cmd.fail_with(UNREAD, f"{file}: {cmd.why(e)}") }
+        }
+    }
+    if d.locked { cmd.fail_with(UNREAD, given ? f"{file}: this is not the password" : f"{file}: needs a password: -upw PASSWORD") }
+    if d.count == 0 { cmd.fail_with(UNREAD, f"{file}: there is no page in it") }
+    return d
+}
+proc read_whole(file) {
+    alloc h := file_open(file, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+# The first and the last page that are wanted, from 0, the last one not in it.
+proc wanted(o, d) {
+    alloc from := whole(o, "f", 1)
+    alloc to := whole(o, "l", d.count)
+    if from < 1 { from := 1 }
+    if to < 1 or to > d.count { to := d.count }
+    if from > to { cmd.fail(f"there is no page {from}: the document has {d.count}") }
+    return [from - 1, to]
+}
+
+proc says(o, d) {
+    if o.q { return none }
+    alloc said := {}
+    for t in d.store.troubles {
+        if has_key(said, t) { continue }
+        said[t] := true
+        cmd.warn(f"something was left out: {t}")
+    }
+}
+
+# Where the output goes: a file, or what comes behind this program.
+proc output(name) {
+    if name == none or name == "-" { return none }
+    try { return file_open(name, "wb") } except e { cmd.fail_with(UNWRITTEN, f"{name}: {cmd.why(e)}") }
+}
+proc put(h, name, b) {
+    if h == none {
+        cmd.put(b)
+        return none
+    }
+    try { cmd.write_all(h, b) } except e { cmd.fail_with(UNWRITTEN, f"{name}: {cmd.why(e)}") }
+}
+
+# --- pdftotext ---
+
+proc to_text(o) {
+    alloc d := open(o)
+    alloc [from, to] := wanted(o, d)
+    alloc name := length(o.rest) > 1 ? o.rest[1] : none
+    if name == none and o.rest[0] != "-" {
+        name := o.rest[0]
+        name := (str.to_lower(name[-4:]) == ".pdf" ? name[:-4] : name) + ".txt"
+    }
+    if not (o.eol ?? "unix") in ["unix", "dos", "mac"] { cmd.bad_usage(f"-eol {o.eol}: unix, dos or mac") }
+    alloc end := {unix: "\n", dos: "\r\n", mac: "\r"}[o.eol ?? "unix"]
+    alloc by := 72 / measure(o, "r", 72.0)
+    alloc x := whole(o, "x", 0) * by
+    alloc y := whole(o, "y", 0) * by
+    alloc w := whole(o, "W", 0) * by
+    alloc h := whole(o, "H", 0) * by
+    alloc out := output(name)
+    for p in d.pages[from:to] {
+        if not o.cropbox { p.box := p.sheet }
+        alloc [wide, high] := p.size()
+        # What stands beside the page is not on it.
+        alloc box := x > 0 or y > 0 or w > 0 or h > 0 ? [x, y, w > 0 ? x + w : wide, h > 0 ? y + h : high] : [0, 0, wide, high]
+        alloc t := d.text_in(p, box)
+        alloc text := o.layout ? t.laid_out() : t.whole()
+        if text != "" { text := text + "\n" }
+        if end != "\n" { text := str.replace_all(text, "\n", end) }
+        put(out, name, string_bytes(text))
+        if not o.nopgbrk { put(out, name, to_bytes([12])) }
+    }
+    if out != none { file_close(out) }
+    says(o, d)
+}
+
+# --- pdfinfo ---
+
+# A number with at most six digits that count.
+proc short(v) {
+    alloc digits := 5
+    alloc size := abs(v)
+    loop size >= 10 {
+        digits -= 1
+        size := size / 10
+    }
+    return fixed(v, digits < 0 ? 0 : digits, true)
+}
+# `places` behind the point, `less`: without zeros at the end.
+proc fixed(v, places, less) {
+    alloc by := 1
+    for i in 0..places { by *= 10 }
+    alloc n := round(abs(v) * by)
+    alloc rest := f"{n % by}"
+    rest := str.repeat("0", places - length(rest)) + rest
+    if less { loop rest[-1:] == "0" { rest := rest[:-1] } }
+    if places == 0 { rest := "" }
+    return f"{v < 0 and n > 0 ? "-" : ""}{n // by}{rest == "" ? "" : "."}{rest}"
+}
+proc yes(v) { return v ? "yes" : "no" }
+proc fact(name, text) { cmd.line(cmd.pad_right(name + ":", 17) + text) }
+
+proc day(o, v) {
+    if v is not objects.Text { return none }
+    alloc text := words.of(v)
+    if o.rawdates { return text }
+    alloc t := about.moment(text)
+    if t == none { return text }
+    alloc sec := clock.days_of(t[0], t[1], t[2]) * 86400 + t[3] * 3600 + t[4] * 60 + t[5]
+    alloc ahead := t[6] ?? 0
+    if o.isodates {
+        alloc zone := "Z"
+        if ahead != 0 {
+            alloc [h, m] := [abs(ahead) // 60, abs(ahead) % 60]
+            zone := (ahead < 0 ? "-" : "+") + clock.two(h) + (m > 0 ? ":" + clock.two(m) : "")
+        }
+        return moment.text("%Y-%m-%dT%H:%M:%S", sec * 1000, clock.fields(sec, 0, "UTC")) + zone
+    }
+    alloc ms := (sec - ahead * 60) * 1000
+    return moment.text("%a %b %e %H:%M:%S %Y %Z", ms, clock.local(ms))
+}
+
+# How a page is called that is so large: A4, letter.
+alloc SIZES := {letter: [215.9, 279.4], A0: [841, 1189], A1: [594, 841], A2: [420, 594], A3: [297, 420], A4: [210, 297], A5: [148, 210], A6: [105, 148]}
+proc paper(w, h) {
+    alloc small := (w < h ? w : h) * 25.4 / 72
+    alloc large := (w < h ? h : w) * 25.4 / 72
+    for name, size in SIZES {
+        if abs(small - size[0]) < 0.7 and abs(large - size[1]) < 0.7 { return f" ({name})" }
+    }
+    return ""
+}
+
+proc is_dict(v) { return type_of(v) == 6 and v is not objects.Text and v is not objects.Ref }
+
+# The first object of a document that is made to be shown while it is still
+# being loaded says so, and how long the document was when it was made.
+proc is_linear(file) {
+    alloc first := -1
+    for num in 0..length(file.kind) {
+        if file.kind[num] == 1 and (first < 0 or file.where[num] < file.where[first]) { first := num }
+    }
+    if first < 0 or file.where[first] > 1024 { return false }
+    try {
+        alloc d := file.object(first)
+        return is_dict(d) and has_key(d, "Linearized") and file.at(d, "L") == file.size
+    } except e { return false }
+}
+proc version(d) {
+    alloc best := [0, 0]
+    alloc more := d.file.at(d.root, "Version")
+    for text in [d.file.version, type_of(more) == 4 ? more : ""] {
+        alloc parts := str.split(text, ".")
+        if length(parts) != 2 or not cmd.digits(parts[0]) or not cmd.digits(parts[1]) { continue }
+        alloc v := [int(parts[0]), int(parts[1])]
+        if v[0] > best[0] or v[0] == best[0] and v[1] > best[1] { best := v }
+    }
+    return f"{best[0]}.{best[1]}"
+}
+
+# "XYZ   10  700 null": the place on its page where a name leads.
+alloc COUNT := {XYZ: 3, Fit: 0, FitH: 1, FitV: 1, FitR: 4, FitB: 0, FitBH: 1, FitBV: 1}
+proc way(to) {
+    alloc out := [to.way]
+    for i in 0..(has_key(COUNT, to.way) ? COUNT[to.way] : 0) {
+        alloc v := i < length(to.at) ? to.at[i] : none
+        # As large as before is said by a zero.
+        if v == none or i == 2 and to.way == "XYZ" and v == 0 { append(out, "null") } else { append(out, cmd.pad_left(fixed(v, i == 2 and to.way == "XYZ" ? 2 : 0, false), 4)) }
+    }
+    return list_join(out, " ")
+}
+
+proc tell(o) {
+    alloc d := open(o)
+    alloc file := d.file
+    if o.meta {
+        alloc st := file.at(d.root, "Metadata")
+        if st is objects.Stream {
+            cmd.put(file.data(st))
+            cmd.line("")
+        }
+        return none
+    }
+    if o.url or o.dests {
+        alloc [from, to] := wanted(o, d)
+        if o.url {
+            cmd.line("Page  Type          URL")
+            for p in d.pages[from:to] {
+                for l in about.links(d, p) {
+                    if has_key(l.to, "web") { cmd.line(f"{cmd.pad_left(f"{p.number + 1}", 4)}  Annotation    {l.to.web}") }
+                }
+            }
+            return none
+        }
+        cmd.line("Page  Destination                 Name")
+        alloc all := about.places(d)
+        for i in from..to {
+            for name in list.sort(dict_keys(all)) {
+                alloc to := all[name]
+                if to.page == i { cmd.line(f"{cmd.pad_left(f"{i + 1}", 4)} {cmd.pad_right("[ " + way(to), 26)}] \"{name}\"") }
+            }
+        }
+        return none
+    }
+    alloc info := file.at(file.trailer, "Info")
+    if not is_dict(info) { info := {} }
+    alloc usual := ["Title", "Subject", "Keywords", "Author", "Creator", "Producer", "CreationDate", "ModDate"]
+    alloc own := [k for k in info if k not in usual and k != "Trapped" and k != "Type"]
+    if o.custom {
+        for k in list.sort(dict_keys(info)) {
+            alloc v := file.at(info, k)
+            if v is objects.Text { fact(k, k[-4:] == "Date" ? day(o, v) : words.of(v)) }
+        }
+        return none
+    }
+    for k in usual {
+        alloc v := file.at(info, k)
+        if v is objects.Text { fact(k, k[-4:] == "Date" ? day(o, v) : words.of(v)) }
+    }
+    alloc marks := file.at(d.root, "MarkInfo")
+    if not is_dict(marks) { marks := {} }
+    alloc form := file.at(d.root, "AcroForm")
+    fact("Custom Metadata", yes(length(own) > 0))
+    fact("Metadata Stream", yes(file.at(d.root, "Metadata") is objects.Stream))
+    fact("Tagged", yes(file.at(marks, "Marked") == true))
+    fact("UserProperties", yes(file.at(marks, "UserProperties") == true))
+    fact("Suspects", yes(file.at(marks, "Suspects") == true))
+    fact("Form", not is_dict(form) ? "none" : has_key(form, "XFA") ? "XFA" : "AcroForm")
+    fact("JavaScript", yes(about.scripts(d)))
+    fact("Pages", f"{d.count}")
+    if file.lock == none or file.lock.is_apart() { fact("Encrypted", "no") } else {
+        alloc may := file.lock.allows()
+        alloc how := {rc4: "RC4", aes: "AES", aes3: "AES-256"}
+        alloc way := file.lock.how.stream == "none" ? file.lock.how.text : file.lock.how.stream
+        fact("Encrypted", f"yes (print:{yes(may.print)} copy:{yes(may.copy)} change:{yes(may.change)} addNotes:{yes(may.note)} algorithm:{has_key(how, way) ? how[way] : "none"})")
+    }
+    alloc many := o.f != none or o.l != none
+    alloc [from, to] := many ? wanted(o, d) : [0, 1]
+    for p in d.pages[from:to] {
+        alloc before := many ? f"Page {cmd.pad_left(f"{p.number + 1}", 4)} " : "Page "
+        alloc w := p.box[2] - p.box[0]
+        alloc h := p.box[3] - p.box[1]
+        fact(before + "size", f"{short(w)} x {short(h)} pts{paper(w, h)}")
+        fact(before + "rot", f"{p.turn}")
+    }
+    if o.box {
+        for p in d.pages[from:to] {
+            alloc before := many ? f"Page {cmd.pad_left(f"{p.number + 1}", 4)} " : ""
+            alloc known := {MediaBox: p.sheet, CropBox: p.box}
+            for name in ["MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox"] {
+                alloc r := has_key(known, name) ? known[name] : d.rect(file.at(p.d, name)) ?? p.box
+                cmd.line(cmd.pad_right(f"{before}{name}:", many ? 21 : 17) + list_join([cmd.pad_left(fixed(v, 2, false), 8) for v in r], " "))
+            }
+        }
+    }
+    fact("File size", f"{file.size} bytes")
+    fact("Optimized", yes(is_linear(file)))
+    fact("PDF version", version(d))
+}
+
+# --- pdftoppm ---
+
+proc to_pictures(o) {
+    alloc d := open(o)
+    alloc [from, to] := wanted(o, d)
+    alloc root := length(o.rest) > 1 ? o.rest[1] : none
+    if o.singlefile { to := from + 1 }
+    if o.mono and (o.gray or o.png) { cmd.bad_usage("-mono stands alone") }
+    alloc sep := o.sep ?? "-"
+    alloc digits := length(f"{d.count}")
+    alloc ending := o.png ? "png" : o.mono ? "pbm" : o.gray ? "pgm" : "ppm"
+    for p in d.pages[from:to] {
+        alloc n := p.number + 1
+        if o.o and n % 2 == 0 or o.e and n % 2 == 1 { continue }
+        if not o.cropbox { p.box := p.sheet }
+        alloc s := picture(o, d, p)
+        alloc b := o.png ? as_png(s, o.gray) : o.mono ? as_dots(s) : as_plain(s, o.gray)
+        alloc name := none
+        if root != none { name := o.singlefile ? f"{root}.{ending}" : f"{root}{sep}{zeros(n, digits)}.{ending}" }
+        alloc h := output(name)
+        put(h, name, b)
+        if h != none { file_close(h) }
+    }
+    says(o, d)
+}
+
+proc zeros(n, digits) { return str.repeat("0", digits - length(f"{n}")) + f"{n}" }
+
+proc picture(o, d, p) {
+    alloc [w, h] := p.size()
+    alloc sx := measure(o, "r", 150.0) / 72
+    alloc sy := sx
+    alloc most := whole(o, "scale-to", 0)
+    if most > 0 {
+        sx := most / (w > h ? w : h)
+        sy := sx
+    } else {
+        alloc to_x := whole(o, "scale-to-x", 0)
+        alloc to_y := whole(o, "scale-to-y", 0)
+        if to_x > 0 { sx := to_x / w }
+        if to_y > 0 { sy := to_y / h }
+        # -1 for one of the two: as the other one wants it.
+        if to_x > 0 and to_y < 0 { sy := sx }
+        if to_y > 0 and to_x < 0 { sx := sy }
+    }
+    # A part of a pixel counts as one, but not what is only the error of the sum.
+    alloc wide := ceil(w * sx - 0.000001)
+    alloc high := ceil(h * sy - 0.000001)
+    if wide < 1 { wide := 1 }
+    if high < 1 { high := 1 }
+    alloc x := whole(o, "x", 0)
+    alloc y := whole(o, "y", 0)
+    alloc size := whole(o, "sz", 0)
+    alloc cut_w := size > 0 ? size : whole(o, "W", 0)
+    alloc cut_h := size > 0 ? size : whole(o, "H", 0)
+    alloc part := [x, y, cut_w > 0 and x + cut_w < wide ? x + cut_w : wide, cut_h > 0 and y + cut_h < high ? y + cut_h : high]
+    if x < 0 or y < 0 or part[2] <= x or part[3] <= y { cmd.fail(f"page {p.number + 1} has only {wide} x {high} pixels") }
+    if (part[2] - x) * (part[3] - y) > 400_000_000 { cmd.fail(f"page {p.number + 1} would have {part[2] - x} x {part[3] - y} pixels, which is too many") }
+    return d.draw_wide(p, sx, sy, part)
+}
+
+proc gray(v) { return ((v >> 16) * 299 + ((v >> 8) & 255) * 587 + (v & 255) * 114 + 500) // 1000 }
+
+proc as_plain(s, grays) {
+    alloc head := string_bytes(f"P{grays ? 5 : 6}\n{s.w} {s.h}\n255\n")
+    alloc at := length(head)
+    alloc out := bytes_repeat(0, at + s.w * s.h * (grays ? 1 : 3))
+    bytes_copy(head, 0, out, 0, at)
+    if grays {
+        for v in s.px {
+            out[at] := v & 255 == v >> 16 and v & 255 == (v >> 8) & 255 ? v & 255 : gray(v)
+            at += 1
+        }
+        return out
+    }
+    for v in s.px {
+        out[at] := v >> 16
+        out[at + 1] := (v >> 8) & 255
+        out[at + 2] := v & 255
+        at += 3
+    }
+    return out
+}
+proc as_png(s, grays) {
+    alloc out := bytes_repeat(255, s.w * s.h * 4)
+    alloc at := 0
+    for v in s.px {
+        if grays { v := gray(v) * 0x10101 }
+        out[at] := v >> 16
+        out[at + 1] := (v >> 8) & 255
+        out[at + 2] := v & 255
+        at += 4
+    }
+    return png.encode([s.w, s.h, out])
+}
+# Black and white: what each dot has too much or too little goes on to its
+# neighbours (Floyd and Steinberg), so that grey is made of dots.
+proc as_dots(s) {
+    alloc head := string_bytes(f"P4\n{s.w} {s.h}\n")
+    alloc row := (s.w + 7) // 8
+    alloc out := bytes_repeat(0, length(head) + row * s.h)
+    bytes_copy(head, 0, out, 0, length(head))
+    alloc rest := list_repeat(0, s.w + 2)
+    for y in 0..s.h {
+        alloc next := list_repeat(0, s.w + 2)
+        alloc over := 0
+        alloc from := length(head) + y * row
+        alloc line := y * s.w
+        for x in 0..s.w {
+            alloc v := gray(s.px[line + x]) * 16 + over + rest[x + 1]
+            alloc dark := v < 2040
+            if dark { out[from + x // 8] := out[from + x // 8] | (128 >> (x % 8)) }
+            alloc e := (dark ? v : v - 4080) // 16
+            over := e * 7
+            next[x] += e * 3
+            next[x + 1] += e * 5
+            next[x + 2] += e
+        }
+        rest := next
+    }
+    return out
+}
