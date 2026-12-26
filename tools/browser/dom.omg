@@ -45,6 +45,8 @@ import "attrs.omg" as attrs
 import "children.omg" as children
 import "watch.omg" as watch
 import "walk.omg" as walk
+import "rects.omg" as rects
+import "frames.omg" as frames
 import "rows.omg" as rows
 import "checks.omg" as checks
 import "forms.omg" as forms
@@ -108,7 +110,9 @@ alloc C_PARAMS := 43
 alloc C_LIST := 44
 alloc C_WATCHER := 45
 alloc C_WALKER := 46
-alloc NCLASS := 15
+alloc C_SIGHT := 47            # an IntersectionObserver or ResizeObserver
+alloc C_PLAIN := 48            # a DOMRect, an entry for such an observer: holds only numbers and other objects
+alloc NCLASS := 17
 
 alloc NODES := []        # number -> node
 alloc PARENT := []       # number -> its parent's number, or -1
@@ -347,6 +351,12 @@ proc guarded(call_it) {
     } except e {
         promise.report(caught(e))
     }
+}
+
+# A turn of its own, with what promises have to do after it.
+proc guarded_turn(call_it) {
+    guarded(call_it)
+    promise.run_microtasks()
 }
 
 proc n_hear(this, args) {
@@ -3140,6 +3150,108 @@ proc view() {
     return [1024, 768, 0, 0, 1024, 768]
 }
 
+# -- the same for those who watch elements (frames.omg), as boxes [x0, y0, x1, y1]
+
+# Something that is another thing when the page may look different than
+# before; false when it has changed and is not laid out yet.
+proc state_of_page() {
+    return DIRTY or SHEETS or RESTYLE_ALL or length(RESTYLE) > 0 or not has_key(HOST, "state") ? false : HOST["state"]()
+}
+
+proc whole_box(node) {
+    alloc r := whole_rect(node)
+    return r == false ? false : [r[0], r[1], r[0] + r[2], r[1] + r[3]]
+}
+
+# Has an element no width, or no height, before anything turns it?
+proc is_flat(node) {
+    alloc at := place_of(node)
+    return not has_key(node, "ns") and (at[2] <= 0 or at[3] <= 0)
+}
+
+# How large an element is: [padding at its left, at its top, width and height
+# of what is inside, width and height with padding and border].
+proc sizes_of(node) {
+    if has_key(node, "ns") {
+        alloc line := drawing_line(node)
+        if line != false and line[0] != node {
+            alloc b := is_connected(node) ? drawing_place(node)[0][0] : false
+            return b == false ? [0, 0, 0, 0, 0, 0] : [0, 0, b[2] - b[0], b[3] - b[1], b[2] - b[0], b[3] - b[1]]
+        }
+    }
+    alloc r := rect_of(node)
+    if length(r) < 9 or r[8] == false or is_in_line(node) {
+        return [0, 0, 0, 0, 0, 0]
+    }
+    alloc box := r[8][5]
+    return [box.pl, box.pt, r[8][2], r[8][3], box.w, box.h]
+}
+
+proc on_page(m, box) { return m == false ? box : moves.around(m, box[0], box[1], box[2], box[3]) }
+
+# The box in which what is inside of `node` counts as in view, after
+# `widen` has made it larger.
+proc frame_of(node, widen) {
+    alloc r := type_of(node) == 6 ? rect_of(node) : []
+    if length(r) < 9 {
+        return false
+    }
+    if r[8] == false {
+        return widen([r[0], r[1], r[0] + r[2], r[1] + r[3]])
+    }
+    alloc [x, y, w, h, m, box] := r[8]
+    # (without its border if it cuts off what is in it)
+    alloc own := css.get(box.st, "overflow-x") != "visible" or css.get(box.st, "overflow-y") != "visible"
+    x -= box.pl + (own ? 0 : box.bl)
+    y -= box.pt + (own ? 0 : box.bt)
+    w := box.w - (own ? box.bl + box.br : 0)
+    h := box.h - (own ? box.bt + box.bb : 0)
+    return on_page(m, widen([x, y, x + w, y + h]))
+}
+
+# What an element cuts off what is in it: a box, or false when it lets
+# everything show. `widen` is for those that scroll.
+proc cut_of(node, widen) {
+    alloc r := node.tag == "html" ? [] : rect_of(node)
+    if length(r) < 9 or r[8] == false {
+        return false
+    }
+    alloc [x, y, w, h, m, box] := r[8]
+    alloc st := box.st
+    alloc across := css.get(st, "overflow-x") != "visible"
+    alloc down := css.get(st, "overflow-y") != "visible"
+    if not across and not down {
+        return false
+    }
+    alloc cut := [x - box.pl, y - box.pt, x + w + box.pr, y + h + box.pb]
+    if css.scrolls(st) {
+        cut := widen(cut)
+    }
+    if not across {
+        cut := [-1e7, cut[1], 1e7, cut[3]]
+    }
+    if not down {
+        cut := [cut[0], -1e7, cut[2], 1e7]
+    }
+    return on_page(m, cut)
+}
+
+# The elements that hold one: whose moving moves it too.
+proc holders_of(node) {
+    alloc line := []
+    alloc at := node
+    loop at != false and at.t == 1 {
+        append(line, at)
+        at := parent_of(at)
+    }
+    return [up for up in rolls.holders(line) if up != false]
+}
+
+# Sizes that change whenever somebody hears of them.
+proc tell_of_loop(said) {
+    fire(0, "error", false, true, {message: said, filename: ADDRESS, lineno: 0.0, colno: 0.0, error: 0}, "ErrorEvent")
+}
+
 # (half a pixel counts as a whole one)
 proc nearest(x) { return floor(x + 0.5) }
 
@@ -4380,31 +4492,26 @@ proc n_get_element_by_id(this, args) {
     return wrap(find_id(node, id))
 }
 
-proc new_rect(x, y, w, h) {
-    alloc o := new_object()
-    put(o, "x", x * 1.0)
-    put(o, "y", y * 1.0)
-    put(o, "width", w * 1.0)
-    put(o, "height", h * 1.0)
-    put(o, "top", y * 1.0)
-    put(o, "left", x * 1.0)
-    put(o, "right", (x + w) * 1.0)
-    put(o, "bottom", (y + h) * 1.0)
-    return o
-}
+proc new_rect(x, y, w, h) { return rects.open(x, y, w, h) }
 
-proc n_get_bounding_client_rect(this, args) {
-    alloc node := node_of(this, "getBoundingClientRect")
+# Where an element is on the page, [x, y, width, height]; false when it is nowhere.
+proc whole_rect(node) {
     alloc r := rect_of(node)
     if has_key(node, "ns") {
         alloc line := drawing_line(node)
         if line != false and line[0] != node {
             alloc at := drawing_place(node)
-            r := [0, 0, 0, 0]
-            if at[0][0] != false and at[1] != false {
-                r := pictures.turned(at[0][0], pictures.times(at[1], at[0][1]))
-            }
+            return at[0][0] == false or at[1] == false ? false : pictures.turned(at[0][0], pictures.times(at[1], at[0][1]))
         }
+    }
+    return length(r) < 8 ? false : r[:4]
+}
+
+proc n_get_bounding_client_rect(this, args) {
+    alloc node := node_of(this, "getBoundingClientRect")
+    alloc r := whole_rect(node)
+    if r == false {
+        return new_rect(0, 0, 0, 0)
     }
     alloc v := view()
     return new_rect(r[0] - v[2], r[1] - v[3], r[2], r[3])
@@ -7101,19 +7208,6 @@ proc n_performance_now(this, args) {
     return now_ms()
 }
 
-proc n_raf_run(this, args) {
-    alloc fn := native_data()
-    return call(fn, U, [now_ms()])
-}
-
-proc n_request_animation_frame(this, args) {
-    alloc fn := arg(args, 0)
-    if is_callable(fn) == false {
-        throw_type("Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'.")
-    }
-    return float(promise.add_timer(new_native_with(n_raf_run, "", 0, fn), 16, -1, []))
-}
-
 proc n_time_remaining(this, args) {
     return 50.0
 }
@@ -7249,7 +7343,8 @@ proc n_option_ctor(this, args) {
 }
 
 proc n_illegal_ctor(this, args) {
-    throw_type("Illegal constructor")
+    alloc name := native_data()
+    throw_type(type_of(new_target()) == 0 or type_of(name) != 4 ? "Illegal constructor" : "Failed to construct '" + name + "': Illegal constructor")
 }
 
 proc n_event_target_ctor(this, args) {
@@ -7333,60 +7428,13 @@ proc n_css_escape(this, args) {
     return out
 }
 
-# -- observers: nothing is watched. An IntersectionObserver is told
-# once that what it observes is in view, which is what pages that
-# load pictures late wait for; a ResizeObserver is told the size once.
+# -- a PerformanceObserver is never told anything
 
-proc n_observer_ctor(this, args) {
-    alloc kind := native_data()
+proc n_performance_observer(this, args) {
     if type_of(new_target()) == 0 {
-        throw_type("Failed to construct '" + kind + "': Please use the 'new' operator.")
+        throw_type("Failed to construct 'PerformanceObserver': Please use the 'new' operator.")
     }
-    alloc o := new_obj(0, P[kind])
-    define_hidden(o, "@@callback", arg(args, 0))
-    define_hidden(o, "@@kind", kind)
-    return o
-}
-
-proc n_observe(this, args) {
-    if type_of(this) != 2 or this == 0 or has_own(this, "@@kind") == false {
-        return U
-    }
-    alloc kind := get(this, "@@kind")
-    if (kind == "IntersectionObserver" or kind == "ResizeObserver") and is_node(arg(args, 0)) {
-        append(TASKS, [5, this, args[0], kind])
-    }
-    return U
-}
-
-proc run_observer(task) {
-    alloc ob := task[1]
-    alloc el := task[2]
-    alloc node := NODES[H[el][3]]
-    alloc r := rect_of(node)
-    alloc v := view()
-    alloc entry := new_object()
-    put(entry, "target", el)
-    if task[3] == "IntersectionObserver" {
-        put(entry, "isIntersecting", true)
-        put(entry, "intersectionRatio", 1.0)
-        put(entry, "boundingClientRect", new_rect(r[0] - v[2], r[1] - v[3], r[2], r[3]))
-        put(entry, "intersectionRect", new_rect(r[0] - v[2], r[1] - v[3], r[2], r[3]))
-        put(entry, "rootBounds", new_rect(0, 0, v[0], v[1]))
-        put(entry, "time", now_ms())
-    } else {
-        put(entry, "contentRect", new_rect(0, 0, r[2], r[3]))
-        alloc size := new_object()
-        put(size, "inlineSize", r[2] * 1.0)
-        put(size, "blockSize", r[3] * 1.0)
-        put(entry, "contentBoxSize", new_array([size]))
-        put(entry, "borderBoxSize", new_array([size]))
-    }
-    alloc cb := get(ob, "@@callback")
-    if is_callable(cb) {
-        call(cb, ob, [new_array([entry]), ob])
-    }
-    return true
+    return new_obj(0, P["PerformanceObserver"])
 }
 
 proc n_abort(this, args) {
@@ -8638,7 +8686,7 @@ proc run_task(task) {
         } elif kind == 4 {
             fire(0, "hashchange", false, false, {oldURL: task[1], newURL: task[2]}, "HashChangeEvent")
         } elif kind == 5 {
-            run_observer(task)
+            frames.hear(H[task[1]][3])
         } elif kind == 9 {
             run_import(task)
         } elif kind == 10 {
@@ -8726,6 +8774,10 @@ proc pump() {
     if promise.run_microtasks() > 0 {
         did := true
     }
+    if frames.wait() == 0 {
+        frames.run()
+        did := true
+    }
     say_errors()
     return did
 }
@@ -8743,14 +8795,12 @@ proc wait_ms() {
         return 0
     }
     alloc due := promise.next_due()
+    alloc picture := frames.wait()
     if due < 0 {
-        return -1
+        return picture
     }
-    alloc w := due - time_ms()
-    if w < 0 {
-        return 0
-    }
-    return w
+    alloc w := u.max(due - time_ms(), 0)
+    return picture < 0 ? w : u.min(w, picture)
 }
 
 # [did the tree change?, did a style sheet?] since the last call.
@@ -8874,6 +8924,11 @@ proc gc_tree(node) {
             c.gc_mark(w[0].h)
         }
     }
+    if has_key(node, "seen_by") {
+        for x in node.seen_by {
+            c.gc_mark(x.h)
+        }
+    }
     if node.t != 3 {
         for k in node.kids {
             gc_tree(k)
@@ -8904,6 +8959,13 @@ proc host_trace(h, o) {
     }
     if cls == C_WATCHER {
         c.gc_walk(watch.gc_held(x))
+        return true
+    }
+    if cls == C_SIGHT {
+        c.gc_walk(frames.gc_held(x))
+        if x.sees and x.root >= 0 {
+            gc_node(x.root)
+        }
         return true
     }
     if cls == C_WALKER {
@@ -8943,7 +9005,7 @@ proc gc_roots() {
             }
         }
     }
-    alloc out := [P, LOCATION, HIST, watch.gc_roots()]
+    alloc out := [P, LOCATION, HIST, watch.gc_roots(), frames.gc_roots()]
     alloc i := TASK_AT
     loop i < length(TASKS) {
         alloc task := TASKS[i]
@@ -9012,6 +9074,7 @@ proc gc_done() {
         if TRACED[id] == 0 and type_of(NODES[id]) == 6 {
             note_names(NODES[id], false)
             watch.forget(NODES[id])
+            frames.forget(NODES[id])
             NODES[id] := false
             LIS[id] := false
             WRAP[id] := 0
@@ -9245,7 +9308,7 @@ proc iface_with(name, parent, fn, nargs, data) {
 }
 
 proc iface(name, parent) {
-    return iface_with(name, parent, n_illegal_ctor, 0, 0)
+    return iface_with(name, parent, n_illegal_ctor, 0, name)
 }
 
 # A number that belongs to a class: loops over the object find it, and it
@@ -9951,13 +10014,45 @@ proc setup() {
     for name, bit in walk.KINDS {
         constant("NodeFilter", name, float(bit))
     }
-    for ob in ["IntersectionObserver", "ResizeObserver", "PerformanceObserver"] {
-        alloc obp := iface_with(ob, object_proto, n_observer_ctor, 1, ob)
-        def(obp, "observe", n_observe, 1)
-        def(obp, "unobserve", n_nothing, 1)
-        def(obp, "disconnect", n_nothing, 0)
-        def(obp, "takeRecords", n_empty_array, 0)
+    rects.begin({proto: proto_named, number: C_PLAIN})
+    iface_with("DOMRectReadOnly", object_proto, rects.maker("DOMRectReadOnly"), 0, 0)
+    for name, side in rects.SIDES {
+        X["def_getter"](P["DOMRectReadOnly"], name, rects.getter(side))
     }
+    def(P["DOMRectReadOnly"], "toJSON", rects.n_to_json, 0)
+    iface_with("DOMRect", P["DOMRectReadOnly"], rects.maker("DOMRect"), 0, 0)
+    for i, name in ["x", "y", "width", "height"] {
+        X["def_getter"](P["DOMRect"], name, rects.getter(rects.SIDES[name]))
+        X["def_setter"](P["DOMRect"], name, rects.setter(i))
+    }
+    for name in ["DOMRectReadOnly", "DOMRect"] {
+        def(get(P[name], "constructor"), "fromRect", rects.copier(name), 0)
+    }
+    frames.begin({proto: proto_named, number: C_SIGHT, plain: C_PLAIN, node: node_at, node_of: node_or_false, parent: parent_of, wrap: wrap,
+                  now: now_ms, state: state_of_page, view: view, whole: whole_box, is_flat: is_flat, frame: frame_of, cuts: cut_of, holders: holders_of, scrolls: proc(node) { return css.scrolls(node.style) }, sizes: sizes_of,
+                  error: dom_error, tell: tell_of_loop, guard: guarded_turn, later: proc(x) { append(TASKS, [5, x.h]) }})
+    alloc rop := iface_with("ResizeObserver", object_proto, frames.n_sizes, 1, 0)
+    def(rop, "disconnect", frames.n_disconnect_size, 0)
+    def(rop, "observe", frames.n_observe_size, 1)
+    def(rop, "unobserve", frames.n_unobserve_size, 1)
+    alloc iop := iface_with("IntersectionObserver", object_proto, frames.n_sights, 1, 0)
+    for name, read in frames.WISHES {
+        X["def_getter"](iop, name, frames.wish(read))
+    }
+    def(iop, "disconnect", frames.n_disconnect_sight, 0)
+    def(iop, "observe", frames.n_observe_sight, 1)
+    def(iop, "takeRecords", frames.n_take_records, 0)
+    def(iop, "unobserve", frames.n_unobserve_sight, 1)
+    for kind, fields in frames.ENTRIES {
+        iface(kind, object_proto)
+        for name, read in fields {
+            X["def_getter"](P[kind], name, frames.field(kind, read))
+        }
+    }
+    alloc pop := iface_with("PerformanceObserver", object_proto, n_performance_observer, 1, 0)
+    def(pop, "observe", n_nothing, 0)
+    def(pop, "disconnect", n_nothing, 0)
+    def(pop, "takeRecords", n_empty_array, 0)
     define_hidden(g, "WebKitMutationObserver", get(P["MutationObserver"], "constructor"))
     alloc dpp := iface_with("DOMParser", object_proto, n_dom_parser, 0, 0)
     def(dpp, "parseFromString", n_parse_from_string, 2)
@@ -9991,9 +10086,10 @@ proc setup() {
     }
     alloc win_fns := {alert: n_alert, confirm: n_confirm, prompt: n_prompt,
                       getComputedStyle: n_get_computed_style, matchMedia: n_match_media,
-                      requestAnimationFrame: n_request_animation_frame,
-                      webkitRequestAnimationFrame: n_request_animation_frame,
-                      cancelAnimationFrame: n_cancel_timer, requestIdleCallback: n_request_idle_callback,
+                      requestAnimationFrame: frames.n_request,
+                      webkitRequestAnimationFrame: frames.n_request,
+                      webkitCancelAnimationFrame: frames.n_cancel,
+                      cancelAnimationFrame: frames.n_cancel, requestIdleCallback: n_request_idle_callback,
                       cancelIdleCallback: n_cancel_timer, scrollTo: n_scroll_to, scroll: n_scroll_to,
                       scrollBy: n_scroll_by, postMessage: n_post_message,
                       structuredClone: n_structured_clone, reportError: n_report_error,

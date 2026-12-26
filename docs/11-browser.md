@@ -257,6 +257,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `attrs.omg` | 560 | Attributes for scripts: reading and changing them, those with a namespace, attribute nodes. |
 | `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
+| `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
+| `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
 | `forms.omg` | 380 | What a form sends: which fields count, their values, and how all of it is written for the server. |
@@ -930,6 +932,17 @@ element. The errors have the words that Chromium gives them, since
 programs show them to people. An observer hears of its records when the
 running script has ended, as a promise does, and while the page is still
 being read, after each piece of it.
+
+Sixty times a second at most, and only when somebody asks for it, the
+page has a turn for the next picture (`frames.omg`): the functions given
+to `requestAnimationFrame()` run, then each `ResizeObserver` hears which
+of its elements have another size, then each `IntersectionObserver` which
+of its elements have come into view or left it. For that the page is laid
+out, so the observers look again only when it has changed or something has
+scrolled, and on a page whose layout takes long they rest four times as
+long as that took. What is in view is what the window shows of an element
+after the boxes around it have cut it off (`overflow`); `clip-path` is not
+taken into account, and `isVisible` is always false.
 
 Scripts run when the whole document has been parsed: first those that
 stand where they are to run, in the order the document has them, then,
