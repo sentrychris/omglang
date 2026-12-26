@@ -192,6 +192,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `init` | the first program of OMG OS (`tools/init`) with a directory of its own: order, crashes, the `service` command, logs, nonsense requests (Linux only) |
 | `power` | batteries, mains, lids, buttons and sleep (`tools/power`): the machine language in a computer's tables, a made-up notebook, damaged tables |
 | `crash` | reports of crashes (`tools/crash`): what the kernel has left is kept once, old reports go; programs that a signal has ended: why, and who had called whom |
+| `wifi` | wireless networks (`tools/wifi`): ciphers, joining and staying in networks among access points that are programs, the service and its command |
 | `files` | the file manager: random jobs that must lose nothing, the bin, undo, search, opening files, a random user, its window |
 | `monitor` | the system monitor and the log viewer: a made-up `/proc`, logs that change, a random user, their windows |
 | `pictures` | the picture viewer: scaling, damaged files, its helper process, a random user, its window |
