@@ -81,6 +81,7 @@ BESIDE=(
     os-backup
     os-self
     os-net
+    os-processors
     web
     scripts
     docs
