@@ -179,9 +179,12 @@ atq | sort; echo; at -l -q z; at -l 1 3; atq -q zz; echo "code $?"
 at -c 1 | grep -v "^[A-Z_]*=" | sed "s|$D|DIR|"; at -c 1 | grep WORD
 atrm 4 99; echo "code $?"; atq | sort
 at -r; at -d x; echo "code $?"
-echo true | at 25:00; echo "code $?"
-echo true | at -t 200001010000; echo "code $?"
-echo true | at -t 20350311; echo true | at; echo true | at -q 1 now; echo true | at -m now 2>&1 | sed 's/at .*:.*/at NOW/'
+# not from a pipe: at does not read what it refuses, and echo could complain
+echo true > job
+at 25:00 < job; echo "code $?"
+at -t 200001010000 < job; echo "code $?"
+at -t 20350311 < job; at < job; at -q 1 now < job; at -m now < job 2>&1 | sed 's/at .*:.*/at NOW/'
+rm job
 news 1
 at_time "2035-03-11 00:09:59"; quiet; atq | wc -l
 at_time "2035-03-11 00:10:00"; news 1

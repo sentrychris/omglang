@@ -474,8 +474,9 @@ assert_eq "regular expressions that would never end are given up" "Error RangeEr
 # what Chromium prints for the same page. The boxes these pages ask
 # the size of hold no text. `br_page ADDRESS`: what the page printed,
 # without what the browser itself says about a file it could not get.
+# --wait is only the most that a page has, for slow machines.
 br_page() {
-    "$BR_W/browser" --console --dump --wait 3000 "$@" 2>&1 | tr -d '\r' |
+    "$BR_W/browser" --console --dump --wait 30000 "$@" 2>&1 | tr -d '\r' |
         sed '/^<!DOCTYPE/,$d;/^<html>/,$d' |
         grep -v '^Could not \(load the \|fetch\)\|^The rules of this page do not\|^Failed to load module\|^Ignored an import map\|^An import map has\|^A script has no'
 }
@@ -805,7 +806,7 @@ load" "$(br_page --downloads "$BR_W/broken-off" --proxy 127.0.0.1:$BR_PORT http:
     assert_eq "handlers in attributes and properties, their turn among listeners, signals, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-handlers.txt)" "$(br_page tests/browser/pages/js/handlers.html)"
     assert_eq "what a page hears of its style sheets, as in Chromium" \
-        "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page --wait 20000 "$BR_AT/page/arrive.html")"
+        "$(tr -d '\r' < tests/browser/want/js-arrive.txt)" "$(br_page "$BR_AT/page/arrive.html")"
     assert_eq "a page that is read while its scripts run, document.write(), as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-read.txt)" "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/read.html)"
     # elements and listeners that scripts hold in every way there is,
