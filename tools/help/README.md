@@ -71,4 +71,4 @@ then `de`, then `en`, page by page.
 
 - Pages in the format of roff (`man` on Linux) are not read.
 - Searching reads all pages that do not have the word in their title or
-  first sentence. With 146 pages nobody notices.
+  first sentence. With 166 pages nobody notices.

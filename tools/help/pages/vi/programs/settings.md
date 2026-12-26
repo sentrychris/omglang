@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Cài đặt
 
@@ -14,6 +14,10 @@ dùng.
 - **Âm thanh**: độ lớn, cho mọi thứ và cho từng chương trình phát tiếng
 - **Mạng**: máy tính được nối mạng ra sao; địa chỉ đến từ bộ định tuyến, hoặc bạn tự gõ
 - **Người dùng**: tên và mật khẩu của bạn, và ai khác dùng máy tính
+- **Đĩa đã mã hóa**: các mật khẩu mở đĩa khi máy tính khởi động, và một khóa khôi phục. Chỉ có
+  khi các tệp được mã hóa
+- **Cập nhật**: phiên bản mới của hệ thống từ một tệp, hoặc quay về phiên bản trước. Xem [Cập
+  nhật](updates.md)
 - **Máy tính này**: hệ thống, bộ xử lý, bộ nhớ
 
 Thay đổi có hiệu lực ngay. Với mạng và người dùng khác, bạn sẽ được hỏi mật khẩu.

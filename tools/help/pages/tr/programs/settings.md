@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Ayarlar
 
@@ -13,6 +13,10 @@ Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir 
 - **Ses**: her şeyin ve ses çıkaran her programın yüksekliği
 - **Ağ**: bilgisayarın nasıl bağlı olduğu; adres yönlendiriciden gelir ya da siz yazarsınız
 - **Kişiler**: adınız ve parolanız, bilgisayarı başka kimin kullandığı
+- **Şifreli disk**: bilgisayar başlarken diski açan parolalar ve bir kurtarma anahtarı.
+  Yalnızca dosyaların şifreli olduğu yerde
+- **Güncellemeler**: bir dosyadan sistemin yeni bir sürümü ya da öncekine dönüş. Bkz.
+  [Güncellemeler](updates.md)
 - **Bu bilgisayar**: sistem, işlemci, bellek
 
 Bir değişiklik hemen geçerli olur. Ağ ve başka kişiler için parolanız sorulur.
