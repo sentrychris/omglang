@@ -192,6 +192,7 @@ else
     # One that was killed leaves its socket there, and the next one of the
     # same number has to get past it.
     for again in 1 2; do
+        : > "$DT/again.out"            # what the first one said is not to be taken for the second one's
         "$DT/server" --display 187 > "$DT/again.out" 2>&1 &
         dt_pid=$!
         tries=0
