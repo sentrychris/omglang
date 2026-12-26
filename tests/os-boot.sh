@@ -2501,7 +2501,7 @@ osb_beside_windows() {
     osb_type "1"
     osb_wait '^\[TERM\] To go on, type: add to sdb' 2
     osb_type "add to sdb"
-    osb_seen "it is installed" '^\[TERM\] It asks each time what is to be started: OMG OS, or Windows'
+    osb_seen "it is installed" '^\[TERM\] It asks each time what is to be started: OMG OS, Windows'
     osb_expect "and is the first in the menu of the firmware" "omg-start" '^\[TERM\]   [0-9A-F]*  OMG OS: sdb, partition 7; shows the others for 5 seconds'
     osb_seen "before the other one, which has kept its place" '^\[TERM\]   [0-9A-F]*  Windows: sdb, partition 1$'
     osb_type "shutdown"
@@ -3877,7 +3877,7 @@ assert_contains "the disk with the program for Braille displays builds" "12 file
 osb_start braille "$OSB_W/braille-os.img" -snapshot -M q35 -smp 4 -device qemu-xhci,id=usb \
     -fw_cfg "name=opt/omgos/cmdline,string=console=serial" \
     -chardev "socket,id=dots,path=$OSB_W/dots.sock,server=on,wait=off" -device usb-redir,chardev=dots,bus=usb.0
-osb_wait '^\[OMG-OS\] Desktop ready'
+osb_wait '^\[OMG-OS\] Console ready'
 osb_type "on_os 3 /bin/omg-usb-talk"
 osb_wait '^\[TERM\] on_os: ready'
 local n=0 kind pid
