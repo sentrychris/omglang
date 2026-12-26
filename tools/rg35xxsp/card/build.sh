@@ -4,8 +4,8 @@
 #   tools/rg35xxsp/card/build.sh DIR            everything, into DIR (about 15 minutes, 5 GB)
 #   tools/rg35xxsp/card/build.sh DIR program    only what is written in OMG, and the image again
 #
-# DIR/first-card.zip is for Windows: the image, and the script that writes it.
-# CARD_BYTES says how large the card is; the one that this was made for is 64 GB.
+# DIR/omg-os-rg35xxsp.zip is the image for any card from 8 GB on. The programs that
+# write such images take it as it is.
 #
 # Debian and Ubuntu: gcc-aarch64-linux-gnu clang make bison flex bc swig
 # python3-dev python3-setuptools libssl-dev libgnutls28-dev mtools zip patch
@@ -18,7 +18,6 @@ mkdir -p "$1"
 dir=$(cd "$1" && pwd)
 what=${2:-all}
 omg=${OMG:-$root/bin/omg}
-bytes=${CARD_BYTES:-62534975488}
 cross=aarch64-linux-gnu-
 jobs=$(nproc)
 export MTOOLS_SKIP_CHECK=1
@@ -106,14 +105,11 @@ program() {
 }
 
 image() {
-    local img=$dir/whole-card.img start=32768 dt=$dir/linux-7.3.5/arch/arm64/boot/dts/allwinner
+    local img=$dir/whole-card.img dt=$dir/linux-7.3.5/arch/arm64/boot/dts/allwinner
     local d="$img@@16M" files="$here/files"
-    rm -f "$img"
-    "$omg" "$here/card.omg" table "$img" $start $((bytes / 512 - start))
-    truncate -s "$bytes" "$img"
+    OMG="$omg" "$here/empty.sh" "$img"
     dd if="$dir/u-boot-2026.01/u-boot-sunxi-with-spl.bin" of="$img" bs=1024 seek=8 conv=notrunc status=none
     "$dir/u-boot-2026.01/tools/mkimage" -A arm64 -T script -C none -d "$here/start.cmd" "$dir/start.scr" > /dev/null
-    mformat -i "$d" -F -H $start -c "${CLUSTER:-64}" -v OMGOS ::
     mmd -i "$d" ::omgos ::omgos/logs ::Roms ::Roms/GB ::Roms/GBC ::Roms/GBA ::save ::bios
     echo 'This file tells OMG OS that this is its card.' > "$dir/card.txt"
     mcopy -i "$d" "$dir/card.txt" "$dir/start.scr" ::omgos/
@@ -124,24 +120,18 @@ image() {
     mcopy -i "$d" "$files/licenses.txt" ::omgos/
     mcopy -i "$d" "$files/READ ME.txt" ::
 
-    # Only the beginning of the card holds something.
-    local out="$dir/OMG OS card" sum
-    if ! cmp -s -i 134217728 -n $((bytes - 134217728)) "$img" /dev/zero; then
-        echo "build.sh: $img holds something beyond its first 128 MiB" >&2
+    # Only the beginning of the partition holds something.
+    local most=$((256 * 1048576)) out="$dir/omg-os-rg35xxsp.img"
+    if ! cmp -s -i $most -n $(($(stat -c %s "$img") - most)) "$img" /dev/zero; then
+        echo "build.sh: $img holds something beyond its first 256 MiB" >&2
         exit 1
     fi
-    rm -rf "$out"; mkdir "$out"
-    head -c 134217728 "$img" > "$dir/head.img"
-    head -c "$(($("$omg" "$here/card.omg" end "$dir/head.img") * 1048576))" "$dir/head.img" > "$out/card.img"
-    rm "$dir/head.img"
-    sum=$(sha256sum "$out/card.img")
-    sed -e "s/^\\\$wantHash = '.*'/\$wantHash = '${sum%% *}'/" -e "s/^\\(\\\$wantSize = \\[int64\\]\\).*/\\1$bytes/" \
-        -e 's/\r*$/\r/' "$here/windows/write-card.ps1" > "$out/write-card.ps1"
-    sed 's/\r*$/\r/' "$here/windows/Write card.cmd" > "$out/Write card.cmd"
-    rm -f "$dir/first-card.zip"
-    (cd "$dir" && zip -9qr first-card.zip "OMG OS card")
-    echo "card.img: $(($(stat -c %s "$out/card.img") / 1048576)) MiB, sha256 ${sum%% *}"
-    echo "$dir/first-card.zip"
+    head -c $most "$img" > "$dir/head.img"
+    head -c "$(($("$omg" "$here/card.omg" end "$dir/head.img") * 1048576))" "$dir/head.img" > "$out"
+    rm -f "$dir/head.img" "${out%.img}.zip"
+    (cd "$dir" && zip -9q "${out%.img}.zip" "${out##*/}")
+    echo "$out: $(($(stat -c %s "$out") / 1048576)) MiB, sha256 $(sha256sum < "$out" | cut -d' ' -f1)"
+    echo "${out%.img}.zip"
 }
 
 case $what in
