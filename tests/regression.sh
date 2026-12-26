@@ -148,7 +148,7 @@ expected="first
 second
 third
 Traceback (most recent call last):
-  File \"$TMPDIR_TEST/buffer_order.omg\", line 5, in <top-level>
+  File \"buffer_order.omg\", line 5, in <top-level>
 RuntimeError: boom"
 assert_eq "AOT stdout flushes before stderr" "$expected" "$actual"
 
@@ -362,6 +362,31 @@ assert_eq "no header: the error is reported on line 5 (interpreted)" "1" "$actua
 "$OMG_NATIVE" --build "$TMPDIR_TEST/no_header_lines.omg" "$TMPDIR_TEST/no_header_lines" >/dev/null 2>&1
 actual=$("$TMPDIR_TEST/no_header_lines" 2>&1 | grep -c 'no_header_lines.omg", line 5,')
 assert_eq "no header: the error is reported on line 5 (built)" "1" "$actual"
+
+# === An import that is not reached ========================================
+section "Regression: a module whose first import is not reached"
+UNREACHED="$REPO_ROOT/tests/regression/unreached_import.omg"
+EXPECTED=$'2\n5\n[half, quarter]'
+assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
+assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
+
+section "Regression: an import with the name of a variable in the module"
+ALIKE="$REPO_ROOT/tests/regression/import_named_alike.omg"
+assert_eq "both are there (run)" "[45, 100, 45]" "$("$OMG_NATIVE" "$ALIKE" 2>&1)"
+assert_eq "both are there (VM)" "[45, 100, 45]" "$("$OMG_NATIVE" --vm "$ALIKE" 2>&1)"
+"$OMG_NATIVE" --emit-c "$ALIKE" "$TMPDIR_TEST/alike.c" >/dev/null 2>&1
+assert_eq "what nobody calls is left out" "add_up" "$(grep -o 'add_up\|nobody_calls_this' "$TMPDIR_TEST/alike.c" | sort -u)"
+
+# === Objects that are not like the ones before ============================
+# What a place in the program notes about an object holds only for those that
+# are like it. The conformance programs object_shapes and class_changes have each
+# case once; here are 100,000 changes at random, beside a model.
+section "Regression: objects and classes changed at random"
+OBJECTS="$REPO_ROOT/tests/regression/random_objects.omg"
+assert_eq "100,000 steps are as the model says" "[47919, 1014, 60]" "$("$OMG_NATIVE" "$OBJECTS" 5 100000 2>&1)"
+assert_eq "10,000 on the VM" "[4791, 121, 60]" "$("$OMG_NATIVE" --vm "$OBJECTS" 6 10000 2>&1)"
+assert_eq "12,000 classes" $'216209970\n[[101, 200, 300], [102, 200, 300], [103, 200, 300], [104, 200, 300], [105, 200, 300]]\n[8, 9, 10, 11, 12]' \
+    "$("$OMG_NATIVE" "$REPO_ROOT/tests/regression/many_classes.omg" 2>&1)"
 
 # === Memory of objects ====================================================
 # Every object with a method used to hold closures that held the object,

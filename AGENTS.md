@@ -69,7 +69,7 @@ bin/omg --build foo.omg foo         # native executable (ELF here)
 bin/omg --build foo.omg foo.exe --target windows-x64
 bin/omg --build foo.omg foo --target linux-arm64
 bin/omg --build foo.omg foo --target c   # through cc
-bin/omg --build --debug foo.omg foo # with debug information, for gdb and perf (Linux)
+bin/omg --build --debug foo.omg foo # with debug information, for gdb (Linux, Windows) and perf
 bin/omg --build --raw foo.omg foo   # a raw-mode program (docs/12-raw-mode.md)
 bin/omg --emit-c foo.omg foo.c      # C source
 bin/omg --emit-js foo.omg foo.js    # JavaScript (node foo.js)
@@ -77,7 +77,7 @@ bin/omg --compile foo.omg foo.omgb  # bytecode only
 bin/omg --disasm foo.omg            # bytecode listing
 
 scripts/build.sh                    # rebuild bin/ after changing src/ (about 6 s)
-scripts/check-bin.sh                # is bin/ current for src/?
+scripts/check-bin.sh                # is bin/ what src/ gives, byte for byte? (6 s)
 tests/run.sh                        # every suite (about 10 minutes)
 tests/run.sh conformance syntax     # chosen suites
 tests/standalone.sh                 # the toolchain with no compilers installed
@@ -104,10 +104,9 @@ On Windows use `bin\omg.exe`; `bin/omg` is the Linux file.
    only then use it inside `src/`.
 4. **`bin/` is generated and committed.** After any change under
    `src/`, run `scripts/build.sh` and commit `bin/` in a commit of its
-   own. CI fails if the stamps in `bin/SOURCES*.sha256` do not match
-   `src/`. Never commit a `bin/` that cannot rebuild the `src/` beside
-   it. A rebuild that changed no source still rewrites `bin/omg.exe`
-   (built files embed absolute paths); `git checkout bin/` drops that.
+   own. CI builds it again and compares the bytes
+   ([ADR 39](docs/adr/0039-binaries-anybody-can-check.md)). Never commit
+   a `bin/` that cannot rebuild the `src/` beside it.
 5. **Tests compare error kinds, never wording.** The text after
    `ValueError:` differs between back ends on purpose.
 6. **Leave the VS Code extension (`vscode/`) alone** unless the task is

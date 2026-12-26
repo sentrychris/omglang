@@ -169,10 +169,12 @@ from each count what other lists, dicts, closures and cells hold; what
 is left over is held by the program, and everything that cannot be reached
 from there is freed. So that it can visit them all, these four live in
 pages of their own (`rt_node_alloc`). It runs when enough of those four
-were asked for, or when the program's larger blocks have grown by 8 MiB and
-at least doubled, and only where the program is about to make a list, a dict or a
-cell. [ADR 18](adr/0018-values-that-hold-each-other.md) says what was weighed and
-what it costs. The C runtime does the same in `omg_collect`.
+were asked for, or when the program's memory has grown much, and only where the
+program is about to make a list, a dict or a cell. A page whose values have been
+there for a while is old, and most searches pass over the old pages: they take 1
+to 3 ms, however much the program holds. [ADR 18](adr/0018-values-that-hold-each-other.md)
+says what was weighed and what it costs. The C runtime does the same in
+`omg_collect`, always for all values.
 
 ## Errors and tracebacks
 

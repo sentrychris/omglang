@@ -132,7 +132,7 @@ State lives in `cc_*` globals; `compile_reset` clears them.
     destructuring, bare `return`, `match`/`case`), Wave 6 syntax (`??`,
     `|>`, `**`, dict comprehensions, list/dict spread `*`/`**`, 3-arg
     slice steps via `cc_emit_slice_step_helper`, `try`/`except`/`finally`
-    with exact-ErrorKind re-raise via `cc_emit_reraise_helper`,
+    with a re-raise of the same error (`cc_emit_reraise`),
     destructuring `for`), and first-class OOP (`class`, `extends`,
     `super`, implicit `self`, `static`, `is`/`is not` via
     `cc_compile_class`, `cc_emit_class_helpers`, `cc_emit_is_helper`)
@@ -224,7 +224,8 @@ Strings are `u32 len + UTF-8` inline; there is no constant pool.
 | 57 | EXPECT | str what, u32 kinds | | 56 | CALL_METHOD | str name, u32 argc |
 
 47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
-2 type, 3 undefined identifier, 4 value, 5 module import.
+2 type, 3 undefined identifier, 4 value, 5 module import, 6 an error that
+comes again after `finally` (the text has its kind in front).
 
 Layout and conventions (see them with `bin/omg --disasm f.omg`):
 
@@ -260,7 +261,8 @@ Layout and conventions (see them with `bin/omg --disasm f.omg`):
   inline `proc(...) { ... }` expressions compile to `MAKE_FUNC` with a
   generated `__anon_N` name followed by `LOAD`.
 - `import`: the module's code is inlined, then PUSH_STR/LOAD pairs,
-  BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias.
+  BUILD_DICT, BUILTIN freeze, STORE_LOCAL alias. When the module was inlined in a
+  block, which may not have run, MAKE_FUNC of its procs stands in front.
 - `CALL_VALUE` supports callable dicts carrying `"__call__"` across all
   four runtimes (`src/vm.omg`, `rt_call_prep` in `src/runtime/x64/core.omg`,
   `src/runtime/omg_rt.h`, and `src/runtime/omg_rt.js`), unwrapping up to
@@ -330,7 +332,7 @@ builder.
 Before a back end sees a program, `only_needed(parsed)` leaves out the procs
 that nothing can reach. The compiler makes a frozen dict of each import, with
 the names of all procs in it, so first the imports have to go: where a program
-reads `module.name`, the variable or the text behind it is put in place, and
+reads `module.name`, the variable or the proc behind it is put in place, and
 an import that is not used as a dict in any other way is not made. That needs
 two things to be certain. The variable is stored into once, and the import has
 been made when its name is read: `reached` has the instruction of the top level
@@ -338,9 +340,10 @@ from which on each proc can run. A `CALL_METHOD` of an import becomes a
 `CALL_VALUE` or a `CALL`; `use_of` finds the one that belongs to a `LOAD`, past
 the arguments in between.
 
-All procs of the program's own file stay, because a text put together while it
-runs may name one. The VM runs programs as they are. A new instruction needs
-its line in `STACK_EFFECTS`; without it more stays than has to.
+In JavaScript all procs of the program's own file stay, because what is around it
+can call them: `omg_func_table.get("name").fn(...)`. The VM runs programs as they
+are. A new instruction needs its line in `STACK_EFFECTS`; without it more stays
+than has to.
 
 ### What is certain: `src/backends/kinds.omg`
 
@@ -372,6 +375,12 @@ every run, so the back ends leave out the tests that it answers.
   each of them). `JOIN` and `SPLIT` stand for 2, 4 or 8 items of a byte list
   that are put together into a number or made of one. Every instruction stays
   where it was, and what nothing leads to any more becomes `NOP`.
+
+- Behind the test of `x: Int` at the start of a proc x is an Int, whatever the
+  callers give. Where they can give something else, `start` makes two variables
+  of the parameter, in the program itself: `x`, which only the test looks at,
+  and `__sure_x`, which everything after it works with. That is done for
+  numbers and Bools; a parameter that another proc captures stays one.
 
 **Whoever adds a way for a value to get somewhere has to say so here.** A new
 opcode without a case in `body()` makes it give up on the program (`lost`):
@@ -406,13 +415,15 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
 - **Debug information** (`omg --build --debug`): `debug_wanted(true, dir)`
   before `generate*` sets `x_debug`. Then `x_enter`/`x_leave` note where
   a frame is there and where not (`x_frames`), `gen_debug` notes each
-  proc with its variables, and `elf_with_sections` adds the sections;
+  proc with its variables, and `elf_with_sections` adds the sections, for
+  Windows `pe_image` itself;
   [`dwarf.omg`](../../src/backends/dwarf.omg) writes what is in them and
   knows nothing of the rest. The code does not change, and neither does
   a build without it. A stub that makes a frame has to do it with
   `x_enter` and `x_leave` or `x_pop_frame`, or gdb loses its way there:
   `tests/gdb/stacks.py` checks that at 3000 instructions in a row, and
-  for ARM through qemu-aarch64 and gdb-multiarch. There the stack is x20
+  for ARM through qemu-aarch64 and gdb-multiarch, for Windows in Wine with
+  gdb-mingw-w64. On ARM the stack is x20
   and the way back begins in x30: `arm_state()`.
   gdb's picture of a value is in `value_types()`: a change to the
   objects' layout (`core.omg`) has to go there and into
@@ -422,7 +433,8 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   `T_STR 8, T_LIST 9, T_DICT 10, T_CLOSURE 11, T_CELL 12, T_BYTES 13`.
   Heap objects are reference counted. Lists, dicts, closures and cells
   are "nodes" with pages of their own, so that `rt_collect` can find the
-  ones that only hold each other.
+  ones that only hold each other. Most searches pass over old pages
+  (`PAGE_AGE`): what a node in an old page holds counts as held from outside.
 - A virtual operand stack keeps most values out of memory; Int
   arithmetic and comparisons are in line with a deferred call to the
   runtime as fallback; `return f(...)` replaces the frame.
@@ -502,11 +514,20 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   `a["b"]` and `a.b()` each have a word of their own (`mg_site`) with the
   number of the entry the name was in last time. The next time that entry
   is looked at first, and the name is compared by its address.
+- **Objects have shapes** ([ADR 36](../adr/0036-objects-have-shapes.md)): a
+  number in the dict (`D_CLASS`) for its class and its keys in their order.
+  `a.b()` compares it with the one that its place has noted and calls the
+  method that it noted with it; only otherwise `rt_method_prep` looks. Runtime
+  code that changes the keys of a dict has to change the shape or end it
+  (`SHAPE_NONE`), and what changes the methods of a class calls
+  `rt_methods_changed`.
 - **Division by a constant** is a multiplication and a shift
   (`mg_div_const`, and `rw_div_magic` in raw mode).
 - `BUILTIN name` calls the runtime proc `bi_<name>` (or
   `bi_<name>_<argc>`), found by name: nothing per builtin lives here.
-- Output is position independent with no relocations; 64 MiB stack.
+- Output is position independent with no relocations, and the system puts it
+  somewhere else each time ([ADR 40](../adr/0040-programs-anywhere-in-memory.md)):
+  only distances may get into code and data, never an address. 64 MiB stack.
   Linux: raw syscalls, no libc, a static ELF file. A program with
   `ffi_open` or `ffi_sym` in its bytecode (`uses_libraries`) becomes a
   dynamic one instead (`elf_dynamic`): the dynamic linker writes the
@@ -694,6 +715,13 @@ known to be one stays a bare Number in expressions and variables (`X_RAW`,
 are put together or taken apart, and a row of tests that is a `switch`, come
 from `kinds.shorter`, as for the C back end.
 
+Of `(x << 25 | x >> 7) & 0xffffffff` nobody sees more than 32 bits, so
+JavaScript's own operators do for all of it. `b.low` in `native-js.omg` has for
+the text of an expression another one with only its low bits, and
+`note_low_bits` puts that in its place when a mask of up to 32 bits comes. For
+`+`, `-` and `*` these are functions of the runtime (`omg_low_mul` and others),
+which still raise the error for what 64 bits are too few for.
+
 Unicode code-point string operations and `chr`/`ascii` match the other
 three back ends. No sockets, ptys, windows, sound, or C FFI (all 10 `ffi_*`
 builtins raise a catchable `ValueError`); no tail calls but those of a
@@ -711,6 +739,10 @@ working. The product site rewrites five `let` header lines of
 - `scripts/build.sh` builds twice (the old `bin/omg` builds stage 1,
   stage 1 builds the result), and `tests/standalone.sh` checks that a
   further rebuild is byte-identical.
+- `omg` writes the same `bin/omg` and `bin/omg.exe` in every folder and on
+  every system (`tests/rebuild.sh`), because the table of source files has
+  names from the program's own folder (`names_for_others` in
+  `compiler.omg`) wherever the output is kept.
 
 ## Debugging a wrong answer
 

@@ -128,12 +128,15 @@ alloc rt_big_bytes := 0
 alloc rt_big_limit := 8388608
 alloc rt_heap_bytes := 0
 alloc rt_heap_limit := 67108864
-alloc rt_cycles_due := 0       # 1: look at the next place where it may be done
+alloc rt_cycles_due := 0       # 1: look at the next place where it may be done,
+                               # 2: at all nodes, not only at the young ones,
+                               # 3: at all if the young ones have not brought
+                               #    enough of the larger blocks
 
 proc rt_big_asked(size) {
     rt_big_bytes := rt_big_bytes + size
     if rt_big_bytes > rt_big_limit {
-        rt_cycles_due := 1
+        rt_cycles_due := 3
     }
     return 0
 }
@@ -169,7 +172,8 @@ proc rt_block_size(size) {
 
 proc rt_carve(size) {
     if rt_heap_ptr + size > rt_heap_end {
-        # Never too small: a chunk holds four of the largest blocks.
+        # Never too small: the first chunk has 1 MiB, and what is asked for at
+        # once is a block of 256 KiB at most or NODE_PAGES pages.
         alloc want := rt_chunk_size
         alloc chunk := os_alloc(want)
         __poke64(chunk, rt_chunks)
@@ -177,6 +181,9 @@ proc rt_carve(size) {
         rt_chunks := chunk
         rt_heap_bytes := rt_heap_bytes + want
         if rt_heap_bytes > rt_heap_limit {
+            rt_cycles_due := 2
+        } elif rt_cycles_due == 0 and want > HEAP_FIRST >> 4 {
+            # A few new nodes may hold all this. To look is cheap.
             rt_cycles_due := 1
         }
         rt_heap_ptr := chunk + 16
@@ -333,8 +340,11 @@ proc rt_take_apart(tag, v) {
         alloc i := 0
         loop i < n {
             alloc e := entries + i * 32
-            if __peek64(e) != 0 {
-                rt_drop(T_STR, __peek64(e))
+            alloc key := __peek64(e)
+            if key != 0 {
+                alloc left := __peek64(key) - 1
+                __poke64(key, left)
+                if left == 0 { rt_destroy(T_STR, key) }
             }
             alloc t := __peek64(e + 24)
             if t >= T_STR {
@@ -383,11 +393,11 @@ proc rt_take_apart(tag, v) {
 # What can hold others is a "node": lists, dicts, closures and cells. Nodes
 # live in pages of their own, one kind and size to a page, so that all of
 # them can be visited without a word more in any of them. A page starts
-# with [0] the page before it [8] tag [16] bytes per node [24] its end, and
-# the nodes come after that. A node that is free has -1 at [16], where
-# none in use has it, and the next free one at [0].
+# with [0] the next page [8] tag [12] its age [16] bytes per node [24] its
+# end, and the nodes come after that. A node that is free has -1 at [16],
+# where none in use has it, and the next free one at [0].
 #
-# rt_collect goes over all nodes three times:
+# rt_collect goes over the nodes three times:
 #
 #   1. From the count of each node it takes away what other nodes hold.
 #      What is left is held from outside: by variables, by the stack, by
@@ -398,8 +408,30 @@ proc rt_take_apart(tag, v) {
 #   3. What has no mark is held only by others that have none. All of it is
 #      freed. What it held of the marked ones was not given back, so their
 #      counts are right.
+#
+# Most values are soon gone or stay long. A page that two searches one after
+# the other leave nearly full is old from then on, and most searches pass over
+# the old pages: they take as long as there is that is new, and not as long as
+# there is. What old nodes hold of the young ones is then held from outside, as
+# if by a variable. All pages are searched when the old ones are twice as many
+# as after the last time (rt_old_due), or when memory has grown.
+# To see from its address whether a node is old, a page starts at a multiple of
+# its size. Those with closures of more than 1024 bytes are larger; they are
+# never old.
+#
+# When searches find little, the next ones are left out: one after the first, up
+# to seven after the third. The young pages become old then without a search
+# (rt_pages_age). So a program that only builds something up is not searched
+# much for it.
 alloc NODE_PAGE := 16384
+alloc NODE_PAGES := 8          # so many at a time, and more in a large program
 alloc PAGE_TAG := 8
+alloc PAGE_AGE := 12
+alloc AGE_NEW := 0
+alloc AGE_FULL := 1            # a search has left it nearly full
+alloc AGE_OLD := 2
+alloc AGE_EMPTY := 3           # only in rt_pages_emptied, and the next too
+alloc AGE_TAKEN := 4
 alloc PAGE_STEP := 16
 alloc PAGE_END := 24
 alloc PAGE_NODES := 32
@@ -410,6 +442,7 @@ alloc BIN_CELL := 1040
 alloc BIN_SPARE := 1088        # by tag: free bytes that the last search left
 alloc BIN_CLOSURES := 2048     # by size class, as for rt_alloc
 alloc NODE_FIRST := 2097152    # search after this much was asked for
+alloc OLD_FIRST := 4194304     # and all of them when so much is old
 alloc BIG_FIRST := 8388608     # or when its larger blocks have grown by this much,
 alloc HEAP_FIRST := 67108864   # or all others
 alloc MARKED := 1152921504606846976    # 2 ** 60
@@ -417,12 +450,21 @@ alloc LEAF := 576460752303423488       # 2 ** 59: holds no node
 alloc TOO_SMALL := 288230376151711744  # 2 ** 58: only set in a count below 0
 alloc FOREVER := 2305843009213693952   # static nodes have counts above this
 
-alloc rt_pages := 0            # the newest page
+alloc rt_pages := 0            # the newest page. The young ones come first, then
+alloc rt_old_pages := 0        # the old ones: this is the first of them
+alloc rt_old_bytes := 0        # how many bytes they have,
+alloc rt_old_limit := OLD_FIRST        # and when to search them too
+alloc rt_old_most := 0         # with so many it is not put off any more
+alloc rt_whole := 1            # does this search go over all?
+alloc rt_whole_ms := 0         # when the last one was that did,
+alloc rt_whole_poor := 0       # and 1 if it found little
+alloc rt_page_ptr := 0         # memory for pages, and its end
+alloc rt_page_end := 0
+alloc rt_empty_pages := 0      # those in which a search left no node
 alloc rt_node_spent := 0       # bytes of nodes asked for since the last search,
 alloc rt_node_limit := NODE_FIRST      # and when to do the next
-alloc rt_node_kept := 0        # bytes of nodes that the last search left
-alloc rt_search_ms := 0        # when that was,
-alloc rt_search_poor := 0      # and 1 if it found little
+alloc rt_search_poor := 0      # how many of the last searches found little, up to 3,
+alloc rt_search_skip := 0      # and how many of the next to leave out for that
 alloc rt_miscounted := 0
 
 proc rt_closure_bin(ncaps) {
@@ -452,13 +494,26 @@ proc rt_node_free(bin, v) {
 
 # A new page of free nodes; returns the first.
 proc rt_node_page(bin, step, tag) {
+    if rt_node_spent > rt_node_limit and rt_search_skip > 0 {
+        rt_search_skip := rt_search_skip - 1
+        rt_pages_age()
+    }
     alloc size := NODE_PAGE
     if step > 1024 {
         size := (PAGE_NODES + 4 * step + NODE_PAGE - 1) & (0 - NODE_PAGE)
     }
     alloc page := 0
-    if size == NODE_PAGE {
-        page := rt_carve(size)
+    if size == NODE_PAGE and rt_empty_pages != 0 {
+        page := rt_empty_pages
+        rt_empty_pages := __peek64(page)
+    } elif size == NODE_PAGE {
+        if rt_page_ptr == rt_page_end {
+            alloc pages := rt_heap_bytes < NODE_PAGE << 10 ? NODE_PAGES : NODE_PAGES << 3
+            rt_page_ptr := (rt_carve((pages + 1) * NODE_PAGE) + NODE_PAGE - 1) & (0 - NODE_PAGE)
+            rt_page_end := rt_page_ptr + pages * NODE_PAGE
+        }
+        page := rt_page_ptr
+        rt_page_ptr := rt_page_ptr + size
     } else {
         page := os_alloc(size)
         rt_big_asked(size)
@@ -478,26 +533,58 @@ proc rt_node_page(bin, step, tag) {
     alloc spare := rt_bins + BIN_SPARE + tag * 8
     rt_node_spent := rt_node_spent + size + __peek64(spare)
     __poke64(spare, 0)
-    if rt_node_spent > rt_node_limit {
-        if rt_search_poor and rt_search_early() {
-            rt_node_limit := rt_node_limit + (rt_node_limit >> 2)
-        } else {
-            rt_cycles_due := 1
-        }
+    if rt_node_spent > rt_node_limit and rt_cycles_due == 0 and rt_search_skip == 0 {
+        rt_cycles_due := 1
     }
     return __peek64(bin)
 }
 
-# Would a search now cost a program more than a tenth of its time? It needs
-# 60 to 100 ns for a node, which is about 64 bytes; so it waits 1 us for
-# each of them.
-proc rt_search_early() {
-    alloc passed := os_clock_ms() - rt_search_ms
-    return passed >= 0 and passed < (rt_node_kept + rt_node_spent) >> 16
+# The young pages are old from now on, without a search.
+proc rt_pages_age() {
+    alloc page := rt_pages
+    loop page != rt_old_pages {
+        if __peek64(page + PAGE_STEP) > 1024 {
+            # Never old: such a page would have to stay in front.
+            return 0
+        }
+        page := __peek64(page)
+    }
+    page := rt_pages
+    loop page != rt_old_pages {
+        __poke32(page + PAGE_AGE, AGE_OLD)
+        rt_old_bytes := rt_old_bytes + NODE_PAGE
+        page := __peek64(page)
+    }
+    rt_old_pages := rt_pages
+    rt_node_spent := 0
+    rt_node_limit := NODE_FIRST
+    if rt_old_bytes > rt_old_limit { rt_old_due() }
+    return 0
 }
 
-# Add `by` to the counts of the nodes that v holds. Returns whether there
-# are any.
+# There is more in old pages than there should be without a search of all. When
+# the last of these found little, there must also have been ten times as much time
+# as it takes, so that a program that only grows does not spend much on them. A
+# node needs 60 to 100 ns and is about 64 bytes: that is 1 us for each of them.
+# But 8 times as much as the last one left is never without a search.
+proc rt_old_due() {
+    alloc passed := os_clock_ms() - rt_whole_ms
+    if rt_whole_poor and passed >= 0 and passed < rt_old_bytes >> 16 and rt_old_bytes < rt_old_most {
+        rt_old_limit := rt_old_bytes + (rt_old_bytes >> 2)
+    } else {
+        rt_cycles_due := 2
+    }
+    return 0
+}
+
+# Is a node in an old page? `tag` is what it is.
+proc rt_is_old(tag, v) {
+    if tag == T_CLOSURE and __peek32(v + C_NCAPS) > (1024 - C_CAPS) >> 3 { return 0 }
+    return __peek32((v & (0 - NODE_PAGE)) + PAGE_AGE) == AGE_OLD
+}
+
+# Add `by` to the counts of the nodes that v holds, but for the old ones that are
+# passed over. Returns whether there are any.
 proc rt_node_recount(tag, v, by) {
     alloc any := 0
     alloc at := 0
@@ -519,7 +606,7 @@ proc rt_node_recount(tag, v, by) {
         end := at + __peek32(v + C_NCAPS) * 8
         loop at < end {
             alloc cell := __peek64(at)
-            if cell != 0 {
+            if cell != 0 and (rt_whole or rt_is_old(T_CELL, cell) == 0) {
                 any := 1
                 alloc n := __peek64(cell) + by
                 __poke64(cell, n)
@@ -536,7 +623,7 @@ proc rt_node_recount(tag, v, by) {
         if t >= T_LIST and t <= T_CELL {
             alloc o := __peek64(at)
             alloc n := __peek64(o)
-            if n < FOREVER {
+            if n < FOREVER and (rt_whole or rt_is_old(t, o) == 0) {
                 any := 1
                 n := n + by
                 __poke64(o, n)
@@ -572,7 +659,7 @@ proc rt_node_follow(tag, v, top) {
         end := at + __peek32(v + C_NCAPS) * 8
         loop at < end {
             alloc cell := __peek64(at)
-            if cell != 0 {
+            if cell != 0 and (rt_whole or rt_is_old(T_CELL, cell) == 0) {
                 alloc n := __peek64(cell) + 1
                 if n < MARKED {
                     if (n & LEAF) == 0 {
@@ -592,7 +679,7 @@ proc rt_node_follow(tag, v, top) {
         if t >= T_LIST and t <= T_CELL {
             alloc o := __peek64(at)
             alloc n := __peek64(o)
-            if n < FOREVER {
+            if n < FOREVER and (rt_whole or rt_is_old(t, o) == 0) {
                 n := n + 1
                 if n < MARKED {
                     if (n & LEAF) == 0 {
@@ -609,24 +696,31 @@ proc rt_node_follow(tag, v, top) {
     return top
 }
 
-# Free a node that only others like it hold, and what it holds that is no
-# node.
-proc rt_node_sweep(tag, v) {
+# A node that is freed held this. Of the nodes only the old ones that the search
+# has passed over still have their count for it.
+proc rt_node_let_go(tag, v) {
+    if tag >= T_LIST and tag <= T_CELL and (rt_whole or rt_is_old(tag, v) == 0) {
+        return 0
+    }
+    return rt_drop(tag, v)
+}
+
+# Free what a node holds that only others like it hold. Returns where its memory
+# belongs.
+proc rt_node_empty(tag, v) {
     if tag == T_LIST {
         alloc items := __peek64(v + L_ITEMS)
         alloc end := items + __peek64(v + L_LEN) * 16
         alloc at := items
         loop at < end {
             alloc t := __peek64(at + 8)
-            if t == T_STR or t == T_BYTES {
-                rt_drop(t, __peek64(at))
-            }
+            if t >= T_STR { rt_node_let_go(t, __peek64(at)) }
             at := at + 16
         }
         if __peek64(v + L_CAP) > 0 {
             rt_free(items, __peek64(v + L_CAP) * 16)
         }
-        return rt_node_free(rt_bins + BIN_LIST, v)
+        return rt_bins + BIN_LIST
     }
     if tag == T_DICT {
         alloc entries := __peek64(v + D_ENTRIES)
@@ -637,9 +731,7 @@ proc rt_node_sweep(tag, v) {
                 rt_drop(T_STR, __peek64(at))
             }
             alloc t := __peek64(at + 24)
-            if t == T_STR or t == T_BYTES {
-                rt_drop(t, __peek64(at + 16))
-            }
+            if t >= T_STR { rt_node_let_go(t, __peek64(at + 16)) }
             at := at + 32
         }
         if __peek64(v + D_CAP) > 0 {
@@ -648,25 +740,31 @@ proc rt_node_sweep(tag, v) {
         if __peek64(v + D_INDEX) != 0 {
             rt_free(__peek64(v + D_INDEX), (__peek64(v + D_MASK) + 1) * 4)
         }
-        return rt_node_free(rt_bins + BIN_DICT, v)
+        return rt_bins + BIN_DICT
     }
     if tag == T_CELL {
-        alloc t := __peek64(v + 16)
-        if t == T_STR or t == T_BYTES {
-            rt_drop(t, __peek64(v + 8))
-        }
-        return rt_node_free(rt_bins + BIN_CELL, v)
+        rt_node_let_go(__peek64(v + 16), __peek64(v + 8))
+        return rt_bins + BIN_CELL
     }
-    return rt_node_free(rt_closure_bin(__peek32(v + C_NCAPS)), v)
+    if rt_whole == 0 {
+        alloc at := v + C_CAPS
+        alloc end := at + __peek32(v + C_NCAPS) * 8
+        loop at < end {
+            if __peek64(at) != 0 { rt_node_let_go(T_CELL, __peek64(at)) }
+            at := at + 8
+        }
+    }
+    return rt_closure_bin(__peek32(v + C_NCAPS))
 }
 
-# Take away the counts for everything that a node holds, and mark leaves.
+# Take away the counts for everything that the nodes hold, and mark leaves.
 # Returns how many nodes are no leaves.
 proc rt_uncount_all() {
     alloc holders := 0
     alloc page := rt_pages
-    loop page != 0 {
-        alloc tag := __peek64(page + PAGE_TAG)
+    alloc stop := rt_whole ? 0 : rt_old_pages
+    loop page != stop {
+        alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
         alloc v := page + PAGE_NODES
@@ -688,8 +786,9 @@ proc rt_uncount_all() {
 # Undo that.
 proc rt_count_all() {
     alloc page := rt_pages
-    loop page != 0 {
-        alloc tag := __peek64(page + PAGE_TAG)
+    alloc stop := rt_whole ? 0 : rt_old_pages
+    loop page != stop {
+        alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
         alloc v := page + PAGE_NODES
@@ -706,7 +805,77 @@ proc rt_count_all() {
     return 0
 }
 
+# Pages without a node can become pages of any kind. Those of their nodes that
+# were free before this search have to come out of the bins; how many these are is
+# at PAGE_END.
+proc rt_pages_emptied(first) {
+    alloc page := first
+    loop page != 0 {
+        __poke32(page + PAGE_AGE, __peek64(page + PAGE_END) == 0 ? AGE_NEW : AGE_EMPTY)
+        page := __peek64(page)
+    }
+    loop first != 0 {
+        page := first
+        first := __peek64(page)
+        if __peek32(page + PAGE_AGE) == AGE_EMPTY {
+            rt_bin_without_emptied(page)
+        }
+        __poke64(page, rt_empty_pages)
+        rt_empty_pages := page
+    }
+    return 0
+}
+
+# Take the nodes of `page`, and of the emptied pages after it that are like it,
+# out of their bin. A page is only made when its bin is empty, so all that come
+# before these nodes were freed later than the first of the pages was made.
+proc rt_bin_without_emptied(page) {
+    alloc tag := __peek32(page + PAGE_TAG)
+    alloc step := __peek64(page + PAGE_STEP)
+    alloc bin := rt_bins + BIN_CLOSURES + (step >> 4) * 8
+    if tag == T_LIST {
+        bin := rt_bins + BIN_LIST
+    } elif tag == T_DICT {
+        bin := rt_bins + BIN_DICT
+    } elif tag == T_CELL {
+        bin := rt_bins + BIN_CELL
+    }
+    alloc nodes := 0
+    loop page != 0 {
+        if __peek32(page + PAGE_AGE) == AGE_EMPTY and __peek32(page + PAGE_TAG) == tag and __peek64(page + PAGE_STEP) == step {
+            __poke32(page + PAGE_AGE, AGE_TAKEN)
+            nodes := nodes + __peek64(page + PAGE_END)
+        }
+        page := __peek64(page)
+    }
+    alloc v := __peek64(bin)
+    loop nodes > 0 and v != 0 {
+        if __peek32((v & (0 - NODE_PAGE)) + PAGE_AGE) == AGE_TAKEN {
+            __poke64(bin, __peek64(v))
+            nodes := nodes - 1
+        } else {
+            bin := v
+        }
+        v := __peek64(v)
+    }
+    return 0
+}
+
+# Does this search leave a page nearly full, when so many bytes are free?
+proc rt_page_is_full(page, spare) {
+    return spare < NODE_PAGE >> 3
+}
+
+# May a page without a node go to rt_empty_pages? tests/memory/checked.omg says
+# no when it still looks after what is free there.
+proc rt_page_may_go() {
+    return 1
+}
+
 proc rt_collect() {
+    rt_whole := rt_cycles_due == 2 or rt_old_pages == 0
+    alloc grown := rt_cycles_due == 3
+    alloc usual := rt_cycles_due == 1
     rt_cycles_due := 0
     alloc big := rt_big_bytes
     alloc holders := rt_uncount_all()
@@ -715,6 +884,7 @@ proc rt_collect() {
         # be told from the counts: put them back, and never look again.
         rt_count_all()
         rt_node_limit := FOREVER
+        rt_old_limit := FOREVER
         rt_big_limit := FOREVER
         rt_heap_limit := FOREVER
         return 0
@@ -725,8 +895,9 @@ proc rt_collect() {
         bottom := os_alloc(room)
     }
     alloc page := rt_pages
-    loop page != 0 {
-        alloc tag := __peek64(page + PAGE_TAG)
+    alloc stop := rt_whole ? 0 : rt_old_pages
+    loop page != stop {
+        alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
         alloc v := page + PAGE_NODES
@@ -754,57 +925,148 @@ proc rt_collect() {
     }
     alloc kept := 0
     alloc freed := 0
+    alloc young_bytes := 0
     alloc k := T_LIST
     loop k <= T_CELL {
         __poke64(rt_bins + BIN_SPARE + k * 8, 0)
         k := k + 1
     }
+    if rt_whole == 0 {
+        # An old node that goes with one of the young takes others with it. They
+        # have to be as they are otherwise.
+        page := rt_pages
+        loop page != stop {
+            alloc step := __peek64(page + PAGE_STEP)
+            alloc end := __peek64(page + PAGE_END)
+            alloc v := page + PAGE_NODES
+            loop v < end {
+                alloc n := __peek64(v)
+                if n >= MARKED and __peek64(v + NODE_FREE) != -1 { __poke64(v, n & (LEAF - 1)) }
+                v := v + step
+            }
+            page := __peek64(page)
+        }
+    }
+    # The pages that stay young, the last of them, and those that are old. What a
+    # page is told now is only said in it when all is done.
+    alloc young := 0
+    alloc last := 0
+    alloc old := stop
+    alloc empty := 0
+    alloc old_bytes := rt_whole ? 0 : rt_old_bytes
     page := rt_pages
-    loop page != 0 {
-        alloc tag := __peek64(page + PAGE_TAG)
+    loop page != stop {
+        alloc tag := __peek32(page + PAGE_TAG)
         alloc step := __peek64(page + PAGE_STEP)
         alloc end := __peek64(page + PAGE_END)
+        alloc next := __peek64(page)
         alloc v := page + PAGE_NODES
         alloc spare := 0
+        alloc used := 0
         loop v < end {
             if __peek64(v + NODE_FREE) == -1 {
                 spare := spare + step
-            } else {
-                alloc n := __peek64(v)
-                if n >= MARKED {
-                    __poke64(v, n & (LEAF - 1))
-                    kept := kept + step
+            } elif __peek64(v) & (LEAF - 1) != 0 {
+                used := used + step
+            }
+            v := v + step
+        }
+        kept := kept + used
+        freed := freed + (end - page - PAGE_NODES - spare - used)
+        v := page + PAGE_NODES
+        if used == 0 and step <= 1024 and rt_page_may_go() {
+            loop v < end {
+                if __peek64(v + NODE_FREE) != -1 { rt_node_empty(tag, v) }
+                v := v + step
+            }
+            __poke64(page + PAGE_END, spare // step)
+            __poke64(page, empty)
+            empty := page
+            page := next
+            continue
+        }
+        spare := end - page - PAGE_NODES - used
+        loop v < end {
+            if __peek64(v + NODE_FREE) != -1 {
+                alloc n := __peek64(v) & (LEAF - 1)
+                if n != 0 {
+                    __poke64(v, n)
                 } else {
-                    rt_node_sweep(tag, v)
-                    freed := freed + step
-                    spare := spare + step
+                    alloc bin := rt_node_empty(tag, v)
+                    rt_node_free(bin, v)
                 }
             }
             v := v + step
         }
         alloc cell := rt_bins + BIN_SPARE + tag * 8
         __poke64(cell, __peek64(cell) + spare)
+        alloc age := step <= 1024 and rt_page_is_full(page, spare) ? __peek32(page + PAGE_AGE) + 1 : AGE_NEW
+        if age >= AGE_OLD {
+            __poke64(page, old)
+            old := page
+            old_bytes := old_bytes + NODE_PAGE
+        } else {
+            if last == 0 { last := page }
+            __poke64(page, young)
+            __poke32(page + PAGE_AGE, age)
+            young := page
+            young_bytes := young_bytes + end - page
+        }
+        page := next
+    }
+    page := old
+    loop page != stop {
+        __poke32(page + PAGE_AGE, AGE_OLD)
         page := __peek64(page)
     }
-    # The next search comes when as much again was asked for as is there
-    # now. When this one found little, there must also have been time enough
-    # for it (rt_search_early): then all the searches in vain cost no more
-    # than a tenth of the time, however fast the program makes nodes.
-    rt_search_poor := freed * 8 <= kept
-    if rt_search_poor {
-        rt_search_ms := os_clock_ms()
+    rt_pages := old
+    if last != 0 {
+        __poke64(last, old)
+        rt_pages := young
     }
-    rt_node_kept := kept
+    rt_old_pages := old
+    rt_old_bytes := old_bytes
+    if empty != 0 {
+        rt_pages_emptied(empty)
+    }
+    # The next search comes when as much again was asked for as is young now.
+    alloc poor := freed * 8 <= kept
+    if poor == 0 and usual {
+        rt_search_poor := 0
+        rt_search_skip := 0
+    } elif usual {
+        if rt_search_poor < 3 { rt_search_poor := rt_search_poor + 1 }
+        rt_search_skip := (1 << rt_search_poor) - 1
+    }
     rt_node_spent := 0
-    rt_node_limit := kept
+    rt_node_limit := young_bytes
     if rt_node_limit < NODE_FIRST {
         rt_node_limit := NODE_FIRST
+    }
+    if rt_whole {
+        rt_whole_ms := os_clock_ms()
+        rt_whole_poor := poor
+        rt_old_most := (old_bytes < OLD_FIRST ? OLD_FIRST : old_bytes) * 8
+        rt_old_limit := old_bytes * 2
+        if rt_old_limit < OLD_FIRST {
+            rt_old_limit := OLD_FIRST
+        }
+    } elif old_bytes > rt_old_limit {
+        rt_old_due()
+    }
+    if rt_whole == 0 {
+        # Have the larger blocks grown because of values that are gone now? Then
+        # there is no need to look at the old ones.
+        if grown and rt_big_bytes > rt_big_limit - (BIG_FIRST >> 1) {
+            rt_cycles_due := 2
+        }
+        return 0
     }
     # But a few nodes can hold much memory, as the buttons of a window hold
     # its picture. So whether there was time or not there is also one when
     # there is twice as much memory as now.
     rt_big_limit := rt_big_bytes + rt_grow_by(rt_big_bytes, (big - rt_big_bytes) * 8 <= big, BIG_FIRST)
-    rt_heap_limit := rt_heap_bytes + rt_grow_by(rt_heap_bytes, rt_search_poor, HEAP_FIRST)
+    rt_heap_limit := rt_heap_bytes + rt_grow_by(rt_heap_bytes, poor, HEAP_FIRST)
     return 0
 }
 
@@ -867,10 +1129,18 @@ proc rt_utf8_len(p, n) {
 }
 
 # How many characters the n bytes at p hold.
+alloc HIGH_BITS := -9187201950435737472     # the highest bit of each of eight bytes
+
 proc rt_utf8_count(p, n) {
     alloc count := 0
     alloc i := 0
     loop i < n {
+        # Eight at a time as long as they are ASCII.
+        loop i + 8 <= n and __peek64(p + i) & HIGH_BITS == 0 {
+            i := i + 8
+            count := count + 8
+        }
+        if i == n { return count }
         if __peek8(p + i) < 128 {
             i := i + 1
         } else {
@@ -1229,8 +1499,12 @@ proc rt_str_char_at(s, idx) {
 
 # Characters [start, end) of s, bounds already clamped. Owned.
 proc rt_str_sub(s, start, end) {
-    alloc a := rt_str_offset(s, start)
-    alloc b := rt_str_offset(s, end)
+    alloc a := start
+    alloc b := end
+    if __peek64(s + S_CHARS) != __peek64(s + S_BYTES) {
+        a := rt_str_offset(s, start)
+        b := rt_str_offset(s, end)
+    }
     alloc r := rt_str_alloc(b - a)
     rt_copy(r + S_DATA, s + S_DATA + a, b - a)
     __poke64(r + S_CHARS, end - start)
@@ -1561,7 +1835,11 @@ proc rt_throw(kind, msg) {
     rt_buf_str(b, ": ")
     rt_buf_str(b, msg)
     rt_drop(T_STR, msg)
-    alloc full := rt_buf_finish(b)
+    return rt_throw_whole(rt_buf_finish(b))
+}
+
+# The same with a text that has its kind in front.
+proc rt_throw_whole(full) {
     rt_print_depth := 0
     if rt_try_top > 0 {
         rt_try_top := rt_try_top - 1
@@ -1669,6 +1947,8 @@ proc rt_raise(tag, v, kind, owned) {
     if owned and tag >= T_STR {
         rt_drop(tag, v)
     }
+    # One that comes again after `finally`.
+    if kind == 6 { return rt_throw_whole(text) }
     return rt_throw(k, text)
 }
 
@@ -1950,38 +2230,10 @@ proc rt_closure_new(code, name, nparams, ncaps) {
     return c
 }
 
-alloc rt_fn_dict := 0          # proc name -> row of the program's name table
-
-proc rt_fn_dict_init() {
-    rt_fn_dict := rt_dict_new()
-    alloc table := rt_prog_table(5)
-    alloc n := rt_prog(4)
-    alloc i := 0
-    loop i < n {
-        alloc row := table + i * 16
-        rt_dict_put(rt_fn_dict, rt_data_at + __peek32(row), T_INT, row)
-        i := i + 1
-    }
-    return 0
-}
-
-# A module hands out its procs under the names the compiler gave them, such
-# as __mod_1__f: where the name begins that its writer gave.
-proc rt_name_start(name) {
-    alloc at := name + S_DATA
-    alloc end := at + __peek64(name + S_BYTES)
-    if end - at < 9 or __memcmp(at, "__mod_" + S_DATA, 6) != 0 { return 0 }
-    at := at + 6
-    loop at < end and __peek8(at) >= 48 and __peek8(at) <= 57 { at := at + 1 }
-    if end - at < 3 or __peek8(at) != 95 or __peek8(at + 1) != 95 { return 0 }
-    return at + 2 - name - S_DATA
-}
-
 proc rt_arity_error(name, least, most, got) {
     alloc b := rt_buf_new()
     rt_buf_str(b, "function '")
-    alloc skip := rt_name_start(name)
-    rt_buf_add(b, name + S_DATA + skip, __peek64(name + S_BYTES) - skip)
+    rt_buf_str(b, name)
     rt_buf_str(b, "' expects ")
     if least < most {
         rt_buf_int(b, least)
@@ -2024,11 +2276,6 @@ proc rt_closure_arity_error(c, n) {
     return rt_arity_error(__peek64(c + C_NAME), least - hidden, most - hidden, n - hidden)
 }
 
-proc rt_row_arity_error(row, name, n) {
-    alloc most := __peek32(row + 8)
-    return rt_arity_error(name, most - __peek32(row + 12), most, n)
-}
-
 # Where to go with n arguments, or an error.
 proc rt_closure_code(c, n) {
     alloc code := rt_closure_version(c, n)
@@ -2045,6 +2292,7 @@ proc rt_closure_code(c, n) {
 # rt_method_of. (Holding them would make every object a cycle, which
 # counting references never frees.)
 
+alloc UNDERSCORES := 24415     # what the names of all of that begin with
 alloc rt_hash_class := 0
 alloc rt_hash_methods := 0
 alloc rt_hash_call := 0
@@ -2077,25 +2325,169 @@ proc rt_method_of(d, key, h) {
     return __peek64(e + 16)
 }
 
-# The same for a place in the program that calls that method: the three
-# words at `site` remember where each of the three was found.
-proc rt_method_at(d, key, h, site) {
-    if __peek32(d + D_CLASS) == 0 {
-        return 0
+# An object that is made as all others of its class are has a shape: a number that
+# stands for its class and for the keys that it has, in the order in which it got
+# them. Two objects with the same shape have the same methods and the same fields,
+# each at the same place among its entries. So a place in the program that calls a
+# method or sets a new field notes the shape that it has seen and what it did, and
+# does that again when the next one has the same.
+#
+# D_CLASS of a dict says: 0, it has no "__class__"; 1, it has one, but no shape,
+# because a key was taken away or is not one of the program's own texts; more, its
+# shape. In a dict that is the class of others it is HAS_SHAPES, how much room they
+# need (the power of two, less 2) and the shape that they begin with.
+#
+# A shape is never used for something else later. So what is noted for a class that
+# is gone does no harm, and only a class whose methods are changed (rt_methods_changed)
+# makes the places forget. For that, a dict of methods from which something was
+# noted has WATCHED in D_FROZEN.
+alloc SHAPE_NONE := 1
+alloc HAS_SHAPES := 2147483648
+alloc SHAPE_ROOM := 28
+alloc SHAPE_MOST := 268435455
+alloc FROZEN := 1
+alloc WATCHED := 2
+alloc FOR_CALL := 4            # only in what is noted
+
+alloc rt_shape_last := SHAPE_NONE      # the newest
+alloc rt_shape_steps := 0              # which key makes which shape of which: 16 bytes
+alloc rt_shape_mask := 0               # each, [0] shape [4] the next one [8] key
+alloc rt_shape_used := 0
+alloc SHAPE_STEPS := 65536             # no more of them are kept
+
+# The shape that the objects of this class begin with.
+proc rt_shape_of_class(c) {
+    alloc shape := __peek32(c + D_CLASS)
+    if shape >= HAS_SHAPES { return shape & SHAPE_MOST }
+    if shape != 0 or rt_shape_last == SHAPE_MOST { return SHAPE_NONE }
+    rt_shape_last := rt_shape_last + 1
+    __poke32(c + D_CLASS, HAS_SHAPES + rt_shape_last)
+    return rt_shape_last
+}
+
+# And with this key as well?
+proc rt_shape_with(shape, key) {
+    if __peek64(key) < FOREVER { return SHAPE_NONE }
+    if rt_shape_used * 2 >= rt_shape_mask { rt_shape_grow() }
+    alloc at := rt_shape_place(shape, key)
+    if __peek32(at) == 0 {
+        if rt_shape_last == SHAPE_MOST { return SHAPE_NONE }
+        rt_shape_last := rt_shape_last + 1
+        rt_shape_used := rt_shape_used + 1
+        __poke32(at, shape)
+        __poke32(at + 4, rt_shape_last)
+        __poke64(at + 8, key)
     }
-    alloc e := rt_key_at(d, "__class__", rt_hash_class, site)
-    if e == 0 or __peek64(e + 24) != T_DICT {
-        return 0
+    return __peek32(at + 4)
+}
+
+proc rt_shape_place(shape, key) {
+    alloc i := (((key >> 3) ^ (shape << 20)) * 2177342782468422677 >> 32) & rt_shape_mask
+    loop true {
+        alloc at := rt_shape_steps + i * 16
+        alloc s := __peek32(at)
+        if s == 0 or s == shape and __peek64(at + 8) == key { return at }
+        i := (i + 1) & rt_shape_mask
     }
-    e := rt_key_at(__peek64(e + 16), "__methods__", rt_hash_methods, site + 8)
-    if e == 0 or __peek64(e + 24) != T_DICT {
-        return 0
+    return 0
+}
+
+# Twice the room. When that is too much they are all forgotten: what is made from
+# then on has new shapes.
+proc rt_shape_grow() {
+    alloc old := rt_shape_steps
+    alloc n := old == 0 ? 0 : rt_shape_mask + 1
+    alloc size := n == 0 ? 64 : n * 2
+    alloc again := size <= SHAPE_STEPS
+    if again == 0 { size := 64 }
+    rt_shape_steps := rt_alloc(size * 16)
+    __memset(rt_shape_steps, 0, size * 16)
+    rt_shape_mask := size - 1
+    rt_shape_used := 0
+    alloc i := 0
+    loop i < n {
+        alloc from := old + i * 16
+        if again and __peek32(from) != 0 {
+            __memcpy(rt_shape_place(__peek32(from), __peek64(from + 8)), from, 16)
+            rt_shape_used := rt_shape_used + 1
+        }
+        i := i + 1
     }
-    e := rt_key_at(__peek64(e + 16), key, h, site + 16)
-    if e == 0 or __peek64(e + 24) != T_CLOSURE {
-        return 0
+    if n > 0 { rt_free(old, n * 16) }
+    return 0
+}
+
+# What the places that call methods have noted: at the place itself [0] D_FROZEN and
+# D_CLASS of the object [8] the closure [16] its code for so many arguments [24] the
+# next such place. And for those that see several kinds of objects a table for
+# all of them: [0] the same [8] name [16] closure [24] code [32] how many arguments.
+# There a field with that name is noted as well: with 0 for the closure, and where
+# its entry is for the code.
+alloc rt_method_sites := 0
+alloc rt_method_ways := 0
+alloc METHOD_WAYS := 512
+
+proc rt_method_way(marks, name, n) {
+    if rt_method_ways == 0 {
+        rt_method_ways := rt_alloc(METHOD_WAYS * 40)
+        rt_methods_changed()
     }
-    return __peek64(e + 16)
+    return rt_method_ways + ((((name >> 3) ^ (marks >> 12) ^ (n << 50)) * 2177342782468422677 >> 40) & (METHOD_WAYS - 1)) * 40
+}
+
+# Note there that the object or the class d has the method m for this name, and
+# where it has it from.
+proc rt_method_keep(way, marks, name, n, m, code, d) {
+    if __peek32(d + D_CLASS) < HAS_SHAPES {
+        d := __peek64(rt_dict_find(__peek64(__peek64(d + D_ENTRIES) + 16), "__methods__", rt_hash_methods) + 16)
+        __poke32(d + D_FROZEN, __peek32(d + D_FROZEN) | WATCHED)
+    }
+    __poke64(way, marks)
+    __poke64(way + 8, name)
+    __poke64(way + 16, m)
+    __poke64(way + 24, code)
+    __poke64(way + 32, n)
+    return 0
+}
+
+proc rt_method_note(site, marks, m, code) {
+    if __peek64(site + 24) == 0 {
+        __poke64(site + 24, rt_method_sites == 0 ? 1 : rt_method_sites)
+        rt_method_sites := site
+    }
+    __poke64(site, marks)
+    __poke64(site + 8, m)
+    __poke64(site + 16, code)
+    return 0
+}
+
+# The methods of a class are not what they were.
+proc rt_methods_changed() {
+    alloc site := rt_method_sites
+    loop site > 1 {
+        __poke64(site, 0)
+        site := __peek64(site + 24)
+    }
+    if rt_method_ways != 0 { __memset(rt_method_ways, 0, METHOD_WAYS * 40) }
+    return 0
+}
+
+# The dict d gets another value for a key that begins with two underscores and has
+# this hash, or loses it.
+proc rt_key_changed(d, h) {
+    alloc shape := __peek32(d + D_CLASS)
+    if h == rt_hash_class and shape < HAS_SHAPES { __poke32(d + D_CLASS, SHAPE_NONE) }
+    if shape >= HAS_SHAPES and (h == rt_hash_methods or h == rt_hash_call or h == rt_str_hash("__new__")) {
+        rt_methods_changed()
+    }
+    return 0
+}
+
+# A dict with something in D_FROZEN is about to change.
+proc rt_dict_guard(d) {
+    if __peek32(d + D_FROZEN) & FROZEN { rt_frozen_error() }
+    __poke32(d + D_FROZEN, 0)
+    return rt_methods_changed()
 }
 
 # The method m of the object d as a value.
@@ -2128,9 +2520,7 @@ proc rt_dict_callee(d) {
 # arguments below it on the stack. Returns the code address and leaves the
 # closure to pass along in rt_call_closure.
 #
-# A string is the name of a proc; that is how a module's procs are
-# reached through its alias. A dict with the key "__call__" stands for
-# what is there (up to 16 hops). If the callee turns out to be a method,
+# A dict with the key "__call__" stands for what is there (up to 16 hops). If the callee turns out to be a method,
 # the object goes into the slot, right where a first argument belongs,
 # and rt_call_self is 1: the callee takes n + 1 arguments and the slot is
 # its to clear. `owned` says whether the slot has a count of its own on
@@ -2140,6 +2530,19 @@ proc rt_call_prep(slot, n, owned) {
     alloc tag := __peek64(slot + 8)
     alloc hops := 0
     alloc obj := 0
+    alloc way := 0
+    alloc marks := 0
+    if tag == T_DICT and __peek32(v + D_CLASS) > SHAPE_NONE {
+        # An object, or a class: without the room its objects need.
+        marks := (__peek32(v + D_CLASS) & (HAS_SHAPES | SHAPE_MOST)) << 32 | FOR_CALL
+        way := rt_method_way(marks, "__call__", n)
+        if __peek64(way) == marks and __peek64(way + 8) == "__call__" and __peek64(way + 32) == n {
+            if owned == 0 { __poke64(v, __peek64(v) + 1) }
+            rt_call_closure := __peek64(way + 16)
+            rt_call_self := 1
+            return __peek64(way + 24)
+        }
+    }
     rt_call_self := 0
     loop tag == T_DICT {
         if hops >= 16 {
@@ -2169,6 +2572,13 @@ proc rt_call_prep(slot, n, owned) {
             if __peek64(v + C_NPARAMS) != n + 1 {
                 code := rt_closure_code(v, n + 1)
             }
+            if way != 0 and __peek64(slot) == obj {
+                # A class makes an object, or an object has a method for this. A
+                # field of the object would be nothing that others have as well.
+                if __peek32(obj + D_CLASS) >= HAS_SHAPES or rt_method_of(obj, "__call__", rt_hash_call) == v {
+                    rt_method_keep(way, marks, "__call__", n, v, code, obj)
+                }
+            }
             # The slot gives up what it had, which may be all that keeps
             # the object, or a method its class no longer has.
             rt_inc(T_DICT, obj)
@@ -2194,22 +2604,6 @@ proc rt_call_prep(slot, n, owned) {
         }
         return __peek64(v + C_CODE)
     }
-    if tag == T_STR {
-        if rt_fn_dict == 0 {
-            rt_fn_dict_init()
-        }
-        alloc e := rt_dict_find(rt_fn_dict, v, rt_str_hash(v))
-        if e == 0 {
-            rt_err_undefined(v)
-        }
-        alloc row := __peek64(e + 16)
-        alloc code := rt_row_version(row, n)
-        if code == 0 {
-            rt_row_arity_error(row, v, n)
-        }
-        rt_call_closure := 0
-        return code
-    }
     return rt_type_error("cannot call non-function value")
 }
 
@@ -2220,10 +2614,26 @@ proc rt_method_prep(slot, name, n, site) {
     if __peek64(slot + 8) != T_DICT {
         return rt_attr_error(__peek64(slot + 8), name)
     }
+    alloc marks := __peek64(d + D_FROZEN)
+    alloc shape := marks >> 32
+    alloc way := 0
+    if shape > SHAPE_NONE and shape < HAS_SHAPES {
+        way := rt_method_way(marks, name, n)
+        if __peek64(way) == marks and __peek64(way + 8) == name and __peek64(way + 32) == n {
+            alloc known := __peek64(way + 24)
+            rt_call_closure := __peek64(way + 16)
+            if rt_call_closure == 0 {
+                return rt_field_prep(slot, d, __peek64(d + D_ENTRIES) + known, n)
+            }
+            rt_call_self := 1
+            rt_method_note(site, marks, rt_call_closure, known)
+            return known
+        }
+    }
     alloc h := rt_str_hash(name)
     alloc e := rt_dict_find(d, name, h)
     if e == 0 {
-        alloc m := rt_method_at(d, name, h, site)
+        alloc m := rt_method_of(d, name, h)
         if m == 0 {
             rt_key_error(name)
         }
@@ -2231,11 +2641,26 @@ proc rt_method_prep(slot, name, n, site) {
         # the method.
         rt_call_closure := m
         rt_call_self := 1
-        if __peek64(m + C_NPARAMS) != n + 1 {
-            return rt_closure_code(m, n + 1)
+        alloc code := __peek64(m + C_NPARAMS) == n + 1 ? __peek64(m + C_CODE) : rt_closure_code(m, n + 1)
+        if way != 0 {
+            rt_method_keep(way, marks, name, n, m, code, d)
+            rt_method_note(site, marks, m, code)
         }
-        return __peek64(m + C_CODE)
+        return code
     }
+    if way != 0 {
+        # A field, in the same place in all that have this shape.
+        __poke64(way, marks)
+        __poke64(way + 8, name)
+        __poke64(way + 16, 0)
+        __poke64(way + 24, e - __peek64(d + D_ENTRIES))
+        __poke64(way + 32, n)
+    }
+    return rt_field_prep(slot, d, e, n)
+}
+
+# What the entry e of d holds is called, and takes the place of d in the slot.
+proc rt_field_prep(slot, d, e, n) {
     alloc v := __peek64(e + 16)
     alloc tag := __peek64(e + 24)
     rt_inc(tag, v)
@@ -2805,6 +3230,7 @@ proc rt_dict_put(d, key, tag, v) {
     alloc h := rt_str_hash(key)
     alloc e := rt_dict_find(d, key, h)
     if e != 0 {
+        if __peek16(key + S_DATA) == UNDERSCORES { rt_key_changed(d, h) }
         return rt_entry_put(e, tag, v)
     }
     return rt_dict_add(d, key, h, tag, v)
@@ -2822,9 +3248,24 @@ proc rt_entry_put(e, tag, v) {
 
 # A new entry. Nothing in d may have this key, whose hash is h.
 proc rt_dict_add(d, key, h, tag, v) {
+    alloc shape := __peek32(d + D_CLASS)
+    if shape > SHAPE_NONE and shape < HAS_SHAPES {
+        shape := rt_shape_with(shape, key)
+    }
+    if h == rt_hash_call and shape >= HAS_SHAPES { rt_methods_changed() }
+    if h == rt_hash_class and rt_str_eq(key, "__class__") {
+        shape := SHAPE_NONE
+        if tag == T_DICT and __peek64(d + D_USED) == 0 { shape := rt_shape_of_class(v) }
+        if shape != SHAPE_NONE and __peek64(d + D_CAP) == 0 {
+            # As much room as the others needed.
+            rt_dict_resize(d, 4 << (__peek32(v + D_CLASS) >> SHAPE_ROOM & 7))
+        }
+    }
     if __peek64(d + D_USED) == __peek64(d + D_CAP) {
         rt_dict_refit(d)
+        if shape > SHAPE_NONE and shape < HAS_SHAPES { rt_shape_room(d) }
     }
+    __poke32(d + D_CLASS, shape)
     alloc n := __peek64(d + D_USED)
     alloc e := __peek64(d + D_ENTRIES) + n * 32
     __poke64(key, __peek64(key) + 1)
@@ -2834,13 +3275,21 @@ proc rt_dict_add(d, key, h, tag, v) {
     __poke64(e + 24, tag)
     __poke64(d + D_LEN, __peek64(d + D_LEN) + 1)
     __poke64(d + D_USED, n + 1)
-    if h == rt_hash_class {
-        __poke32(d + D_CLASS, 1)
-    }
     alloc index := __peek64(d + D_INDEX)
     if index != 0 {
         rt_index_put(index, __peek64(d + D_MASK), h, n + 1)
     }
+    return 0
+}
+
+# Note in the class of the object d how much room it has: up to 512 entries.
+proc rt_shape_room(d) {
+    alloc cap := __peek64(d + D_CAP)
+    alloc c := __peek64(__peek64(d + D_ENTRIES) + 16)
+    if __peek32(c + D_CLASS) < HAS_SHAPES { return 0 }
+    alloc room := 0
+    loop room < 7 and 4 << room < cap { room := room + 1 }
+    __poke32(c + D_CLASS, __peek32(c + D_CLASS) & (HAS_SHAPES | SHAPE_MOST) | (room << SHAPE_ROOM))
     return 0
 }
 
@@ -2850,6 +3299,12 @@ proc rt_dict_delete(d, key, h) {
     alloc e := rt_dict_find(d, key, h)
     if e == 0 {
         return 0
+    }
+    if __peek64(d + D_FROZEN) != 0 {
+        alloc shape := __peek32(d + D_CLASS)
+        if __peek32(d + D_FROZEN) & WATCHED { rt_dict_guard(d) }
+        if shape > SHAPE_NONE and shape < HAS_SHAPES { __poke32(d + D_CLASS, SHAPE_NONE) }
+        rt_key_changed(d, h)
     }
     alloc ekey := __peek64(e)
     alloc eval := __peek64(e + 16)
@@ -2887,7 +3342,7 @@ proc rt_frozen_error() {
 # d[key] := value for a key of any type. Arguments are borrowed.
 proc rt_dict_store(d, ktag, k, tag, v) {
     if __peek32(d + D_FROZEN) {
-        rt_frozen_error()
+        rt_dict_guard(d)
     }
     rt_inc(tag, v)
     if ktag == T_STR {
@@ -2951,6 +3406,11 @@ proc rt_dict_build(p, npairs) {
     if rt_cycles_due {
         rt_collect()
     }
+    if npairs == 1 and __peek64(p + 8) == T_DICT and __peek32(__peek64(p) + D_CLASS) >= HAS_SHAPES {
+        if __peek64(p + 24) == T_STR and rt_str_eq(__peek64(p + 16), "__class__") {
+            return rt_object_new(__peek64(p + 16), __peek64(p))
+        }
+    }
     alloc d := rt_dict_new()
     alloc i := 0
     loop i < npairs {
@@ -2964,6 +3424,34 @@ proc rt_dict_build(p, npairs) {
         rt_dict_put(d, key, __peek64(vp + 8), __peek64(vp))
         rt_drop(T_STR, key)
         i := i + 1
+    }
+    return d
+}
+
+# {"__class__": c}, for a class that had an object before. Takes over both counts.
+proc rt_object_new(key, c) {
+    alloc shapes := __peek32(c + D_CLASS)
+    alloc cap := 4 << (shapes >> SHAPE_ROOM & 7)
+    alloc e := rt_alloc(cap * 32)
+    __poke64(e, key)
+    __poke64(e + 8, rt_hash_class)
+    __poke64(e + 16, c)
+    __poke64(e + 24, T_DICT)
+    alloc d := rt_node_alloc(rt_bins + BIN_DICT, D_SIZE, T_DICT)
+    __poke64(d, 1)
+    __poke64(d + D_LEN, 1)
+    __poke64(d + D_CAP, cap)
+    __poke64(d + D_ENTRIES, e)
+    __poke64(d + D_INDEX, 0)
+    __poke64(d + D_MASK, 0)
+    __poke64(d + D_FROZEN, (shapes & SHAPE_MOST) << 32)
+    __poke64(d + D_USED, 1)
+    if cap > D_SCAN_MAX {
+        alloc index := rt_alloc(cap * 8)
+        __memset(index, 0, cap * 8)
+        __poke32(index + (rt_hash_class & (cap * 2 - 1)) * 4, 1)
+        __poke64(d + D_INDEX, index)
+        __poke64(d + D_MASK, cap * 2 - 1)
     }
     return d
 }
@@ -3562,6 +4050,22 @@ proc rt_norm_index(idx, len) {
 
 # base[idx]: an owned value, tag in rt_tag.
 proc rt_index(bt, base, it, idx) {
+    # A letter of a text of ASCII, which programs that read texts ask for all
+    # the time.
+    if bt == T_STR and it == T_INT and idx >= 0 {
+        alloc len := __peek64(base + S_CHARS)
+        if idx < len and len == __peek64(base + S_BYTES) {
+            alloc c := __peek8(base + S_DATA + idx)
+            if c < 128 {
+                rt_tag := T_STR
+                return rt_char_str(c)
+            }
+        }
+    }
+    return rt_index_any(bt, base, it, idx)
+}
+
+proc rt_index_any(bt, base, it, idx) {
     if bt == T_LIST and it == T_INT {
         alloc real := rt_norm_index(idx, __peek64(base + L_LEN))
         alloc item := __peek64(base + L_ITEMS) + real * 16
@@ -3769,11 +4273,43 @@ proc rt_field_set(bt, base, vt, v, name, site) {
     return 0
 }
 
+# The first word at `site` is as above. The second has the shape of the last object
+# that did not have this field yet, and its shape with it.
 proc rt_store_attr_at(bt, base, vt, v, name, site) {
+    alloc shape := 0
+    if bt == T_DICT {
+        shape := __peek32(base + D_CLASS)
+        if shape != 0 and __peek32(site + 8) == shape and __peek32(base + D_FROZEN) == 0 {
+            alloc n := __peek64(base + D_USED)
+            if n < __peek64(base + D_CAP) {
+                alloc e := __peek64(base + D_ENTRIES) + n * 32
+                alloc h := __peek64(name + S_HASH)
+                __poke64(name, __peek64(name) + 1)
+                __poke64(e, name)
+                __poke64(e + 8, h)
+                rt_inc(vt, v)
+                __poke64(e + 16, v)
+                __poke64(e + 24, vt)
+                __poke64(base + D_LEN, n + 1)
+                __poke64(base + D_USED, n + 1)
+                __poke32(base + D_CLASS, __peek32(site + 12))
+                if __peek64(base + D_INDEX) != 0 {
+                    rt_index_put(__peek64(base + D_INDEX), __peek64(base + D_MASK), h, n + 1)
+                }
+                return 0
+            }
+        }
+    }
     if rt_field_set(bt, base, vt, v, name, site) {
         return 0
     }
-    return rt_store_attr(bt, base, vt, v, name)
+    rt_store_attr(bt, base, vt, v, name)
+    alloc now := __peek32(base + D_CLASS)
+    if shape > SHAPE_NONE and shape < now and now < HAS_SHAPES {
+        __poke32(site + 8, shape)
+        __poke32(site + 12, now)
+    }
+    return 0
 }
 
 proc rt_store_index_at(bt, base, vt, v, name, site) {

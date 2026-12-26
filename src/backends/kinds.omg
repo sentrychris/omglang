@@ -97,16 +97,16 @@ alloc joins := {}              # instruction -> anything, when a jump leads to i
 alloc globals := {}            # name -> node
 alloc stored_at := {}          # name of a global -> the instruction that stores it, or -1 if that is more than one or in a proc
 alloc locals := {}             # proc -> {variable -> node, or -ALL}
+alloc walked := {}             # proc -> {variable -> its nodes}, of what `for` goes over, see WALKED
 alloc params := {}             # proc -> the nodes of its parameters, in order
 alloc results := {}            # proc -> node
+alloc tested := {}             # the LOAD at the start of a proc for the test of `x: Int` -> the node of what the callers give
 alloc by_value := {}           # procs that are a value somewhere
-alloc by_name := {}            # procs whose name is a text of the program
 alloc arities := {}            # with how many arguments values are called
-alloc callees := []            # what they are, and how many arguments: two numbers for each
 alloc modules := {}            # the name of an import -> {name in it -> the instruction that has its value}
 alloc in_modules := {}         # the instructions that say what is in them
 alloc calls := {}              # proc, "" for the top level -> [instruction, the proc it calls, "" for a value]
-alloc by_others := []          # the procs that are called through a value or a text
+alloc by_others := []          # the procs that are called through a value
 alloc first_run := {}          # proc -> the instruction of the top level that is the first that can lead to it
 alloc left := []               # instruction -> the operand that is on top after it
 alloc on := []                 # instruction -> the operand that it works on: what it takes an item of, or its first argument
@@ -428,8 +428,17 @@ proc needs(who, name, i) {
     }
 }
 
+# What `for` goes over is in a variable that the compiler makes, one for all
+# loops of a proc that are equally deep in others. Nothing but its own loop reads
+# it, so each loop has a node of its own for it here. Otherwise the items
+# of all these lists would count as those of one.
+alloc WALKED := freeze({__for_seq_: 1, __for_raw_: 1})
+
 proc body(who, lo, hi) {
     alloc mine := {}
+    alloc mine_walked := {}
+    alloc walks := {}          # such a variable -> its node in the loop that the walk is in
+    walked[who] := mine_walked
     alloc bits := {}
     alloc have := 0            # the bits of the variables that are set here
     alloc open := {}           # variables that may be read before they are set
@@ -488,19 +497,19 @@ proc body(who, lo, hi) {
             if effect[1] != 0 { append(stack, 0 - effect[1]) }
         } elif op == "LOAD" {
             if has_key(mine, arg) {
-                append(stack, mine[arg])
+                append(stack, has_key(walks, arg) ? walks[arg] : has_key(tested, i) ? tested[i] : mine[arg])
                 if has_key(bits, arg) and have & bits[arg] == 0 { open[arg] := true }
             } else {
-                append(stack, global_node(arg))
+                alloc from := global_node(arg)
+                append(stack, has_key(walks, arg) ? walks[arg] : from)
                 needs(who, arg, i)
                 if has_key(in_modules, i) == false and (has_key(modules, arg) == false or in_module(mine, i + 1) == none) { escapes(arg) }
             }
         } elif op == "ATTR" {
             alloc from := in_module(mine, i)
-            if from != none and code[from][0] == "LOAD" { escapes(code[from][1]) }
-            if from != none and code[from][0] == "PUSH_STR" { by_name[code[from][1]] := true }
             if from != none {
-                stack[n - 1] := code[from][0] == "LOAD" ? global_node(code[from][1]) : -TEXT
+                escapes(code[from][1])
+                stack[n - 1] := global_node(code[from][1])
             } else {
                 on[i] := stack[n - 1]
                 alloc to := result(ITEM, stack[n - 1], -1)
@@ -509,17 +518,21 @@ proc body(who, lo, hi) {
             }
         } elif op == "PUSH_STR" {
             append(stack, -TEXT)
-            if has_key(funcs, arg) and has_key(in_modules, i) == false { by_name[arg] := true }
         } elif op == "STORE" or op == "STORE_LOCAL" {
             alloc from := list_pop(stack)
+            alloc to := has_key(mine, arg) ? mine[arg] : global_node(arg)
+            if op == "STORE_LOCAL" and has_key(WALKED, arg[:10]) and to >= 0 {
+                walks[arg] := node(0)
+                if has_key(mine_walked, arg) == false { mine_walked[arg] := [] }
+                append(mine_walked[arg], walks[arg])
+            }
+            flow(from, has_key(walks, arg) ? walks[arg] : to)
             if has_key(mine, arg) {
-                flow(from, mine[arg])
                 if has_key(bits, arg) {
                     if op == "STORE" and have & bits[arg] == 0 { open[arg] := true }
                     have := have | bits[arg]
                 }
             } else {
-                flow(from, global_node(arg))
                 if op == "STORE" or who != "" { needs(who, arg, i) }
                 stored_at[arg] := has_key(stored_at, arg) or who != "" or arg in be.INJECTED_GLOBALS ? -1 : i
             }
@@ -577,7 +590,7 @@ proc body(who, lo, hi) {
             if arg[1] > 0 { on[i] := stack[n - arg[1]] }
             if arg[0] == "ffi_callback" or (arg[0] == "call_builtin" and calls_back(i)) {
                 append(my_calls, [i, ""])
-                for k in 0..=6 { called(-ALL, k) }
+                for k in 0..=6 { called(k) }
             }
             alloc to := builtin(arg[0], arg[1], stack)
             list_truncate(stack, n - arg[1])
@@ -597,7 +610,7 @@ proc body(who, lo, hi) {
         } elif op == "CALL_VALUE" or op == "CALL_METHOD" {
             append(my_calls, [i, ""])
             alloc many := op == "CALL_VALUE" ? arg : arg[1]
-            called(op == "CALL_VALUE" ? stack[n - many - 1] : -ALL, many)
+            called(many)
             for k in n - many - 1..n { leak(stack[k]) }
             list_truncate(stack, n - many - 1)
             append(stack, -ALL)
@@ -712,14 +725,10 @@ proc find_methods() {
 }
 
 # A value is called with this many arguments; `callee` says what it can be.
-proc called(callee, many) {
-    arities[many] := true
-    append(callees, callee)
-    append(callees, many)
-}
+proc called(many) { arities[many] := true }
 
-# The value of a global variable goes somewhere. If that is an import, so do
-# the names of its procs, which are texts that can be called.
+# The value of a global variable goes somewhere. If that is an import, so does
+# all that is in it.
 proc escapes(name) {
     if has_key(funcs, name) { by_value[name] := true }
     if has_key(modules, name) {
@@ -727,12 +736,8 @@ proc escapes(name) {
         dict_delete(modules, name)
         leak(global_node(name))
         for field, at in all {
-            if code[at][0] == "PUSH_STR" {
-                by_name[code[at][1]] := true
-            } else {
-                escapes(code[at][1])
-                leak(global_node(code[at][1]))
-            }
+            escapes(code[at][1])
+            leak(global_node(code[at][1]))
         }
     }
 }
@@ -758,7 +763,7 @@ proc find_modules(main_end) {
         alloc all := {}
         alloc k := first
         loop k < i - 1 {
-            if code[k][0] != "PUSH_STR" or (code[k + 1][0] != "LOAD" and code[k + 1][0] != "PUSH_STR") or has_key(joins, k) or has_key(joins, k + 1) { break }
+            if code[k][0] != "PUSH_STR" or code[k + 1][0] != "LOAD" or has_key(joins, k) or has_key(joins, k + 1) { break }
             all[code[k][1]] := k + 1
             k := k + 2
         }
@@ -781,6 +786,58 @@ proc see_stores(mine, lo, hi, stored) {
         alloc name := code[i][1]
         if (code[i][0] == "STORE" or code[i][0] == "STORE_LOCAL") and has_key(modules, name) and has_key(mine, name) == false {
             if has_key(stored, name) { dict_delete(modules, name) } else { stored[name] := true }
+        }
+    }
+}
+
+# A proc begins with the tests of its parameters that have a type. Whatever its
+# callers give, behind the test of `x: Int` there is an Int in x, so x has two
+# nodes: one for what is given, which only the test looks at, and one for
+# everything after it. So it is for numbers, true, false and none; a text or a
+# list can be a String or a List, and more is known of it when they are one.
+alloc PLAIN_KINDS := INT | FLOAT | BOOL | NONE
+alloc SURE := "__sure_"        # what the names of the second of two such variables begin with
+
+proc find_tested(who) {
+    alloc at := info[who]["body_start"]
+    alloc end := info[who]["body_end"]
+    alloc mine := locals[who]
+    loop at + 2 < end and code[at][0] == "LOAD" and code[at + 1][0] == "EXPECT" and code[at + 2][0] == "POP" {
+        alloc name := code[at][1]
+        alloc good := expected(code[at + 1][1][1])
+        if good & ~PLAIN_KINDS == 0 and name in info[who]["params"] and mine[name] > 0 {
+            alloc given := mine[name]
+            tested[at] := given
+            mine[name] := node(0)
+            rule(ONLY, given, 0 - good, mine[name])
+        }
+        at += 3
+    }
+}
+
+# Where a caller can give something else, that and what is there behind the test
+# are two variables for the back ends as well: x stays as it was given, and
+# `__sure_x` is what the proc works with. The program is changed in its place.
+proc part_tested() {
+    for who, about in info {
+        alloc at := about["body_start"]
+        alloc names := {}
+        loop at + 2 < about["body_end"] and code[at][0] == "LOAD" and code[at + 1][0] == "EXPECT" and code[at + 2][0] == "POP" {
+            alloc name := code[at][1]
+            alloc sure := SURE + name
+            if has_key(tested, at) and passes(at + 1) == false and has_key(locals[who], sure) == false {
+                names[name] := sure
+                locals[who][sure] := locals[who][name]
+                locals[who][name] := tested[at]
+                about["locals"][sure] := true
+                code[at + 2] := ["STORE_LOCAL", sure]
+            }
+            at += 3
+        }
+        if length(names) == 0 { continue }
+        for i in at..about["body_end"] {
+            alloc [op, name] := code[i]
+            if (op == "LOAD" or op == "STORE" or op == "STORE_LOCAL") and has_key(names, name) { code[i] := [op, names[name]] }
         }
     }
 }
@@ -828,12 +885,12 @@ proc start(program, procs, about, main_end, jumps) {
     waits := []
     globals := {}
     locals := {}
+    walked := {}
     params := {}
     results := {}
+    tested := {}
     by_value := {}
-    by_name := {}
     arities := {}
-    callees := []
     modules := {}
     in_modules := {}
     unset := {}
@@ -857,6 +914,7 @@ proc start(program, procs, about, main_end, jumps) {
         locals[name] := mine
         params[name] := [mine[v] for v in one["params"]]
         results[name] := node(0)
+        find_tested(name)
     }
     alloc cover := be.covered(code, 0, main_end)
     for i in 0..main_end {
@@ -871,24 +929,17 @@ proc start(program, procs, about, main_end, jumps) {
     if lost { return false }
     find_set_there(main_end)
     follow()
-    # Which procs can be called through a value or by their name in a text
-    # depends on what is known so far, and changes it.
+    # Which procs can be called through a value depends on what is known so
+    # far, and changes it.
     alloc open := dict_keys(funcs)
     loop true {
         find_methods()
-        alloc texts := {}
-        for k in 0..length(callees) // 2 {
-            if set_of(callees[2 * k]) & TEXT != 0 { texts[callees[2 * k + 1]] := true }
-        }
         alloc rest := []
         for name in open {
             alloc full := be.full_version(name)
             if full == false { full := name }
             alloc many := length(params[name])
-            # A text can be put together while the program runs, but nobody
-            # writes the names that procs of modules have in there.
-            if (has_key(texts, many) and (has_key(by_name, full) or be.strip_mod_prefix(name) == false)) or
-                (has_key(by_value, full) and has_key(arities, many)) {
+            if has_key(by_value, full) and has_key(arities, many) {
                 append(by_others, name)
                 for p in params[name] { flow(-ALL, p) }
                 leak(results[name])
@@ -907,6 +958,7 @@ proc start(program, procs, about, main_end, jumps) {
         follow()
     }
     for call in calls[""] { can_run(call) }
+    part_tested()
 }
 
 # A call at the top level: note what is reached by it and by none before it.
@@ -941,13 +993,19 @@ proc variable(who, name) {
 
 # What the variable `name` can hold in the proc `who`, "" for the top level.
 proc held(who, name) {
-    return answer(variable(who, name))
+    if lost or has_key(walked[who], name) == false { return answer(variable(who, name)) }
+    alloc all := 0
+    for one in walked[who][name] { all := all | answer(one) }
+    return all
 }
 
 # What the items of that are, if it is a list or a dict.
 proc items_held(who, name) {
-    alloc at := variable(who, name)
-    return lost ? ALL : answer(items_of(at))
+    if lost { return ALL }
+    if has_key(walked[who], name) == false { return answer(items_of(variable(who, name))) }
+    alloc all := 0
+    for one in walked[who][name] { all := all | answer(items_of(one)) }
+    return all
 }
 
 # What calling the proc `name` gives.

@@ -526,24 +526,6 @@ static inline const char *omg_lookup_file(uint32_t fi) {
     return omg_src_files[fi];
 }
 
-/* If `name` is a `__mod_N__bare` mangled identifier, return a pointer
- * one past the trailing `__`. Otherwise return the input unchanged.
- * Used by CALL_VALUE's string-callee path so traceback frames show
- * `in foo` rather than `in __mod_3__foo`. The returned pointer aliases
- * `name`; the caller must not free it. */
-static const char *omg_strip_mod_prefix_cstr(const char *name) {
-    if (!name) return name;
-    if (strncmp(name, "__mod_", 6) != 0) return name;
-    const char *p = name + 6;
-    /* Skip digits. */
-    const char *start = p;
-    while (*p >= '0' && *p <= '9') p++;
-    if (p == start) return name;
-    /* Need the closing `__`. */
-    if (p[0] != '_' || p[1] != '_') return name;
-    return p + 2;
-}
-
 /* What is said about an error is collected and then is one write: programs
  * that share a log would take the lines of each other apart. */
 static struct { char *p; size_t len, cap; } omg_err;
@@ -807,7 +789,8 @@ OMG_NORETURN static void omg_raise(int kind, Value msg) {
     char buf[64];
     size_t mlen = 0;
     const char *m = omg_value_to_bytes(msg, buf, sizeof(buf), &mlen);
-    OmgStr *full = omg_format_error_n(omg_kind_prefix(kind), m, mlen);
+    /* 6: an error that comes again after `finally`, with its kind in front. */
+    OmgStr *full = kind == 6 ? omg_str_n(m, mlen).v.s : omg_format_error_n(omg_kind_prefix(kind), m, mlen);
     omg_bytes_done(msg, m);
     omg_dec(msg);
     omg_throw(full);
@@ -1407,6 +1390,7 @@ static inline Value omg_sub(Value a, Value b) {
         }
         return omg_int(r);
     }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f - b.v.f);
     return omg_sub_slow(a, b);
 }
 
@@ -1426,6 +1410,7 @@ static inline Value omg_mul(Value a, Value b) {
         }
         return omg_int(r);
     }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f * b.v.f);
     return omg_mul_slow(a, b);
 }
 
@@ -1616,6 +1601,11 @@ OMG_NOINLINE static int omg_compare_slow(Value a, Value b) {
 static inline int omg_compare(Value a, Value b) {
     if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) {
         return (a.v.i > b.v.i) - (a.v.i < b.v.i);
+    }
+    if (a.tag == OMG_STR && b.tag == OMG_STR) {
+        /* Most differ at once; an empty one begins with its zero. */
+        int d = (unsigned char)a.v.s->data[0] - (unsigned char)b.v.s->data[0];
+        if (d != 0) return d < 0 ? -1 : 1;
     }
     return omg_compare_slow(a, b);
 }
@@ -3978,6 +3968,7 @@ static inline Value omg_add(Value a, Value b) {
         }
         return omg_int(r);
     }
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f + b.v.f);
     return omg_add_slow(a, b);
 }
 
@@ -4083,6 +4074,7 @@ OMG_NOINLINE static Value omg_add_onto_slow(Value a, Value b, const Value *slot)
 
 static inline Value omg_add_onto(Value a, Value b, const Value *slot) {
     if (__builtin_expect(a.tag == OMG_INT && b.tag == OMG_INT, 1)) return omg_add(a, b);
+    if (a.tag == OMG_FLOAT && b.tag == OMG_FLOAT) return omg_float(a.v.f + b.v.f);
     return omg_add_onto_slow(a, b, slot);
 }
 
@@ -6076,6 +6068,7 @@ typedef struct {
     int valid;
     int own;    /* a stream of the program itself */
     int reads;  /* opened to read; not every system tells otherwise */
+    int only_reads;
 } OmgFileEntry;
 
 #define OMG_MAX_FILES 256
@@ -6230,6 +6223,7 @@ static Value omg_builtin_file_open3(Value path, Value mode, Value allowed) {
     int h = omg_file_alloc(fp, binary);
     omg_file_table[h - 1].own = own >= 0;
     omg_file_table[h - 1].reads = fm[0] == 'r' || strchr(fm, '+') != NULL;
+    omg_file_table[h - 1].only_reads = fm[0] == 'r' && strchr(fm, '+') == NULL;
     return omg_int((int64_t)h);
 }
 
@@ -6838,10 +6832,11 @@ static Value omg_builtin_file_close(Value h) {
         return omg_none();
     }
     /* What was written last goes out only now. */
+    int only_reads = e->only_reads;
     int why = fclose(e->fp) != 0 ? errno : 0;
     e->fp = NULL;
     e->valid = 0;
-    if (why && omg_is_full(why)) {
+    if (why && !only_reads && why != EINTR && why != EBADF) {
         omg_panicf("ValueError", "file_close: %s (os error %d)", strerror(why), why);
     }
     return omg_none();
@@ -10652,8 +10647,6 @@ typedef float   (*OmgFfiSysVF32Fn)(int64_t, int64_t, int64_t, int64_t, int64_t, 
 static int omg_ffi_call_depth = 0;
 static int omg_ffi_cb_has_err = 0;
 static Value omg_ffi_cb_err = OMG_UNSET_INIT;
-static OmgFn (*omg_ffi_lookup_fn)(const char *, size_t) = NULL;
-static int (*omg_ffi_lookup_fn_arity)(const char *, size_t) = NULL;
 
 OMG_NORETURN static void omg_ffi_rethrow_full(Value full) {
     if (full.tag == OMG_STR && full.v.s) {
@@ -10955,15 +10948,6 @@ static OMG_NOINLINE void omg_ffi_cb_exec_inner(
         omg_cap = callee.v.c->captured;
         omg_capn = callee.v.c->cap_count;
         if (callee.v.c->name) omg_call_name = callee.v.c->name;
-    } else if (callee.tag == OMG_STR) {
-        if (omg_ffi_lookup_fn) {
-            omg_fn = omg_ffi_lookup_fn(omg_str_data(callee), omg_str_len(callee));
-        }
-        if (!omg_fn) {
-            omg_dec(callee);
-            omg_panic("TypeError", "ffi_callback: function is not defined");
-        }
-        omg_call_name = omg_strip_mod_prefix_cstr(omg_str_data(callee));
     } else {
         omg_dec(callee);
         omg_panic("TypeError", "cannot call non-function value");
@@ -11526,23 +11510,6 @@ static Value omg_builtin_ffi_callback(Value sig, Value fn) {
         int exp = unwrapped.v.c->nparams, least = exp - unwrapped.v.c->optional;
         const char *cname = unwrapped.v.c->name ? unwrapped.v.c->name : "<closure>";
         omg_dec(unwrapped);
-        if (exp >= 0 && (n_sig < least || n_sig > exp)) {
-            omg_arity_error(cname, least, exp, n_sig);
-        }
-    } else if (unwrapped.tag == OMG_STR) {
-        OmgFn lfn = omg_ffi_lookup_fn ? omg_ffi_lookup_fn(omg_str_data(unwrapped), omg_str_len(unwrapped)) : NULL;
-        int exp = omg_ffi_lookup_fn_arity ? omg_ffi_lookup_fn_arity(omg_str_data(unwrapped), omg_str_len(unwrapped)) : -1;
-        const char *cname = omg_str_data(unwrapped);
-        /* Its versions with fewer arguments are called name$1, name$2 ... */
-        int least = exp;
-        for (char shorter[300]; least > 0 && omg_str_len(unwrapped) < 280; least--) {
-            snprintf(shorter, sizeof(shorter), "%s$%d", cname, least - 1);
-            if (!omg_ffi_lookup_fn(shorter, strlen(shorter))) break;
-        }
-        omg_dec(unwrapped);
-        if (!lfn) {
-            omg_panic("TypeError", "ffi_callback: function is not defined");
-        }
         if (exp >= 0 && (n_sig < least || n_sig > exp)) {
             omg_arity_error(cname, least, exp, n_sig);
         }

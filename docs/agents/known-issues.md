@@ -48,25 +48,12 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 - In JavaScript on Windows a file time before 1970 reads as one after
   2106: Node keeps the seconds in 32 bits there.
 - File reads and writes are not buffered.
-- When an error is caught, the parameters and variables of the procs it
-  left are freed. What an expression was still working with is not: the
-  first list of `[1, 2] + f()` stays when `f` raises.
 - Values that hold each other are freed by a search now and then, and the
-  program stands still for it: about 60 ns for each list, dict, closure and
-  captured variable in use ([ADR 18](../adr/0018-values-that-hold-each-other.md)).
-- A built executable contains the absolute paths of its sources (for
-  tracebacks), so builds are byte-identical only within one checkout.
-  CI checks `bin/` by source-hash stamp for that reason.
+  program stands still for it: 1 to 3 ms, and when what it holds has doubled
+  about 60 ns for each list, dict, closure and captured variable in use.
+  Through C it is always that much
+  ([ADR 18](../adr/0018-values-that-hold-each-other.md)).
 - A raw-mode runtime proc may not have 500 or more locals.
-- A text with the name of a proc can be called like the proc, which is how
-  imports work inside and nothing to use in a program. What is built expects
-  the inner name of a module's proc (`__mod_1__f`) only where the program has
-  that text as a whole. One that puts it together from pieces and calls it
-  may get a wrong result, or an error because the proc was left out.
-  imports work inside and nothing to use in a program. Machine code and C
-  expect the inner name of a module's proc (`__mod_1__f`) only where the
-  program has that text as a whole; one that puts it together from pieces
-  and calls it may get a wrong result.
 
 ## Windows
 
@@ -81,7 +68,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
 
 - Windows and sound are not there: `window_open` and `audio_open` raise
   ValueError.
-- `omg --build --debug` and raw programs are for Linux.
+- `omg --build --debug` is for Linux and Windows, raw programs for Linux.
 - On a Mac with an Intel processor `omg` goes through C.
 - What browsers download has to be let through by hand
   ([macOS](../01-quickstart.md#macos)).
@@ -96,8 +83,7 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   export/arity errors without running).
 - `subprocess` of a program that cannot be started raises ValueError
   everywhere.
-- Module exports are value snapshots, and procs are exported as
-  strings that name them.
+- Module exports are value snapshots.
 
 ## Memory
 

@@ -1234,6 +1234,35 @@ EOF
         full_out_check "JavaScript" "nothing nothing nothing nothing " node "$TMPDIR_TEST/full_out.js"
     fi
 fi
+# A folder of another computer or device may take a file as a whole, and say only
+# at the end that it did not. close_fails runs a program where close() does that.
+if [ "$(uname -s)" = Linux ] && command -v cc >/dev/null 2>&1 &&
+    cc -o "$TMPDIR_TEST/close_fails" tests/fixtures/files/close_fails.c 2>/dev/null &&
+    "$TMPDIR_TEST/close_fails" /bin/true 2>/dev/null; then
+    cat > "$TMPDIR_TEST/lost_at_close.omg" <<'EOF'
+;;;omg
+proc closed(path, mode) {
+    alloc h := file_open(path, mode)
+    if mode != "r" { file_write(h, "text") }
+    alloc said := "closed"
+    try { file_close(h) } except e { said := e[0:str_find(e, ":")] }
+    try { file_close(h) } except e { return said + ", and gone" }
+    return said + ", and still there"
+}
+emit closed(args[1], "w")
+emit closed(args[1], "a")
+EOF
+    "$OMG_NATIVE" --build "$TMPDIR_TEST/lost_at_close.omg" "$TMPDIR_TEST/lost_at_close" >/dev/null 2>&1
+    assert_eq "a file that is refused when it is closed is an error" "ValueError, and gone
+ValueError, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close" "$TMPDIR_TEST/lost.txt" 2>&1)"
+    if [ "$(omg_default_target)" != "c" ]; then
+        "$OMG_NATIVE" --build "$TMPDIR_TEST/lost_at_close.omg" "$TMPDIR_TEST/lost_at_close_c" --target c >/dev/null 2>&1
+        assert_eq "... through C" "ValueError, and gone
+ValueError, and gone" "$("$TMPDIR_TEST/close_fails" "$TMPDIR_TEST/lost_at_close_c" "$TMPDIR_TEST/lost.txt" 2>&1)"
+    fi
+else
+    echo "  (files that are refused when they are closed skipped: it takes Linux and a C compiler)"
+fi
 # Nobody there to read, or no output at all: that is no error.
 printf ';;;omg\nemit "hello"\nprint("hello")\n' > "$TMPDIR_TEST/no_out.omg"
 "$OMG_NATIVE" --build "$TMPDIR_TEST/no_out.omg" "$TMPDIR_TEST/no_out" >/dev/null 2>&1

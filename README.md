@@ -12,7 +12,7 @@ OMG has the usual stuff every language has — variables, math, strings,
 lists, dictionaries, conditionals, loops, functions, first-class classes
 and inheritance, pipes (`|>`), comprehensions, `try`/`except`/`finally`,
 files, native C FFI (zero-`libffi` dynamic library calls, re-entrant C
-callbacks, heap buffers, and C structs), and a 19-module pure-OMG
+callbacks, heap buffers, and C structs), and a 20-module pure-OMG
 standard library — plus a
 self-hosted compiler with a bytecode peephole optimizer and native
 x86-64 (with inline SSE2 floats), C, and JavaScript back ends. It exists
@@ -945,7 +945,7 @@ facts x == 3            # AssertionError: assertion failed
 
 ## Standard library (`std/`)
 
-OMG ships a 19-module, zero-dependency standard library written in pure
+OMG ships a 20-module, zero-dependency standard library written in pure
 OMG under [`std/`](std/). Import any module directly with
 `import "std/<name>" as <alias>` (the `.omg` suffix is optional):
 
@@ -1239,7 +1239,7 @@ test discovery, static checking, and source emission:
 | `omg --test [path...]` | Discover and run `*_test.omg` suites with timing and pass/fail summary |
 | `omg --check <file.omg>` | Static-check undefined names and static-module exports/arities (no run) |
 | `omg --build <in.omg> [<out>] [--target <t>]` | Build a standalone executable (`linux-x64`, `windows-x64`, or `c`) |
-| `omg --build --debug <in.omg> [<out>]` | The same with lines, variables and calls for gdb and perf (Linux; [more](docs/07-debugging.md#looking-at-a-machine-code-executable)) |
+| `omg --build --debug <in.omg> [<out>]` | The same with lines, variables and calls for gdb (Linux, Windows) and perf ([more](docs/07-debugging.md#looking-at-a-machine-code-executable)) |
 | `omg --compile <in.omg> <out.omgb>` | Compile to portable `.omgb` bytecode |
 | `omg --build --raw <in.omg> [<out>] [--target c]` | Build a program in [raw mode](docs/12-raw-mode.md), with no runtime in it, for Linux: x86-64, or through C the processor of this computer |
 | `omg --emit-c [--raw] <in> <out.c>` | Emit standalone C source |
@@ -1331,7 +1331,7 @@ omglang/
 │   └── browser/         entry points of the two web bundles
 │       ├── omg-web.omg      the playground: compiler + VM
 │       └── omg-explorer.omg the compiler explorer: + the C and JS back ends
-├── std/             19-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
+├── std/             20-module pure-OMG standard library (`str`, `list`, `dict`, `math`,
 │                    `path`, `test`, `json`, `bytes`, `crypto`, `csv`, `regex`,
 │                    `cli`, `heap`, `set`, `url`, `toml`, `ffi`, `files`, `process`)
 ├── bin/             the built toolchain, checked in: omg (Linux), omg.exe (Windows),
@@ -1490,7 +1490,9 @@ cmp bin/omg2 bin/omg3                    # the same file, byte for byte
 
 That fixed point is checked on every push, on Linux and on Windows, on
 machines with no compiler installed. It works across systems too: the
-Windows `omg.exe` that is checked in was written by the Linux `omg`.
+Windows `omg.exe` that is checked in was written by the Linux `omg`, and
+Windows, macOS and ARM write the same two files. `scripts/check-bin.sh`
+compares what is in `bin/` with its source on your computer.
 
 ---
 

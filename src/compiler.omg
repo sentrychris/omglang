@@ -93,6 +93,7 @@ alloc EK_TYPE           := 2
 alloc EK_UNDEF_IDENT    := 3
 alloc EK_VALUE          := 4
 alloc EK_MODULE_IMPORT  := 5
+alloc EK_AGAIN          := 6      # the text has its kind in front already
 
 # Bytecode version: same packed layout as the Rust runtime
 # (MAJOR<<16) | (MINOR<<8) | PATCH = 0.2.0. Bumped from 0.1.1 when
@@ -2710,6 +2711,8 @@ alloc cc_lines := []
 # All source files ever loaded by this compile, in the order they
 # were first seen. Entry-point is always index 0.
 alloc cc_src_files := []
+# Folders outside of the program's own in which `import "std/..."` found a module.
+alloc cc_std_folders := []
 alloc cc_src_file_idx_map := {}
 # Path index of the file currently being compiled. Swapped when
 # entering / leaving an imported module body so traceback frames
@@ -2747,7 +2750,6 @@ alloc cc_comp_renames := []
 alloc cc_finally_stack := []
 alloc cc_skip_top_dup_check := false
 alloc cc_need_slice_step_helper := false
-alloc cc_need_reraise_helper := false
 alloc cc_need_class_helpers := false
 alloc cc_need_is_helper := false
 alloc cc_method_ctx := [false, false, false]
@@ -5899,15 +5901,19 @@ proc compile_expr(node) {
     panic("unknown expression kind: " + kind)
 }
 
+alloc cc_open_blocks := 0      # blocks around what is being compiled
+
 proc compile_block_node(block) {
     if block[0] == "block" {
         alloc stmts := block[1]
         alloc i := 0
         alloc n := length(stmts)
+        cc_open_blocks := cc_open_blocks + 1
         loop i < n {
             compile_stmt(stmts[i])
             i := i + 1
         }
+        cc_open_blocks := cc_open_blocks - 1
         return false
     }
     compile_stmt(block)
@@ -6083,6 +6089,58 @@ proc path_absolute_normalised(path, cwd) {
         return path_normalize(cwd + path)
     }
     return path_normalize(cwd + "/" + path)
+}
+
+# `path` as it is from the folder `from`: "/a/b/c.omg" from "/a/d" is
+# "../b/c.omg". Both are whole and normalised. It stays as it is where the
+# two have nothing in common but the root or the drive.
+proc path_from(path, from) {
+    alloc there := path_parts(path)
+    alloc here := path_parts(from)
+    alloc same := 0
+    alloc shared := path_is_sep(from) or (length(from) == 3 and path_has_drive(from))
+    loop same < length(here) and same < length(there) - 1 and here[same] == there[same] {
+        if length(here[same]) > 0 and path_has_drive(here[same]) == false { shared := true }
+        same := same + 1
+    }
+    if shared == false { return path }
+    alloc out := ""
+    for i in same..length(here) { out := out + "../" }
+    for i in same..length(there) { out := out + (i > same ? "/" : "") + there[i] }
+    return out
+}
+
+# "/a/b" -> ["", "a", "b"], "/" -> [""].
+proc path_parts(p) {
+    alloc parts := []
+    alloc start := 0
+    for i in 0..length(p) {
+        if path_is_sep(p[i]) {
+            append(parts, p[start:i])
+            start := i + 1
+        }
+    }
+    if start < length(p) { append(parts, p[start:]) }
+    return parts
+}
+
+# What tracebacks call the files of a program that is made for later, and
+# maybe for other people: by the way from the folder of its own file, and
+# `std/str.omg` for a module of the standard library. So the program does not
+# tell in which folder it was made, and is the same whatever folder that was.
+# `files` are the source files that compile_file_parts gives.
+proc names_for_others(files) {
+    if length(files) == 0 or path_is_absolute(files[0]) == false { return files }
+    alloc folder := path_dirname(files[0])
+    alloc out := []
+    for file in files {
+        alloc name := path_is_absolute(file) ? path_from(file, folder) : file
+        for std in cc_std_folders {
+            if length(file) > length(std) and file[:length(std)] == std { name := "std/" + file[length(std):] }
+        }
+        append(out, name)
+    }
+    return out
 }
 
 # Every name the top-level statements of `ast` declare (as a dict {name: true}).
@@ -6997,25 +7055,18 @@ proc cc_resolve_import_path(raw_path, from_file) {
         return rel_cand
     }
     alloc ep := executable_path()
-    if ep != false {
-        alloc exe_cand := path_join(path_dirname(ep), norm_path)
-        if file_exists(exe_cand) {
-            return exe_cand
-        }
-    }
-    if length(current_dir) > 0 {
-        alloc cwd_cand := path_join(current_dir, norm_path)
-        if file_exists(cwd_cand) {
-            return cwd_cand
-        }
-    }
+    alloc folders := ep != false ? [path_dirname(ep)] : []
+    if length(current_dir) > 0 { append(folders, current_dir) }
     if ep != false {
         alloc parent_dir := path_dirname(path_dirname(ep))
-        if length(parent_dir) > 0 {
-            alloc parent_cand := path_join(parent_dir, norm_path)
-            if file_exists(parent_cand) {
-                return parent_cand
-            }
+        if length(parent_dir) > 0 { append(folders, parent_dir) }
+    }
+    for folder in folders {
+        alloc found := path_join(folder, norm_path)
+        if file_exists(found) {
+            alloc std := path_join(folder, "std") + "/"
+            if (std in cc_std_folders) == false { append(cc_std_folders, std) }
+            return found
         }
     }
     return rel_cand
@@ -7065,7 +7116,8 @@ proc compile_import(path, alias, line) {
     # No re-inlining: the procs of a module that is loaded are already in
     # the function table and its `alloc`s already executed.
     alloc cached := cc_find_loaded(resolved)
-    if cached == false {
+    alloc first := cached == false
+    if first {
         cc_load_module(path, resolved)
         cached := cc_find_loaded(resolved)
     }
@@ -7083,18 +7135,17 @@ proc compile_import(path, alias, line) {
     # import site so each alias gets its own frozen-dict binding.
     alloc i := 0
     alloc ne := length(exports)
+    if cached[4] and first == false {
+        # The code of the module stands in a block that may not have run. Its
+        # procs are here all the same.
+        for ex in exports {
+            if ex[1] == "func" { cc_emit(["MAKE_FUNC", prefix + ex[0]]) }
+        }
+    }
     loop i < ne {
         alloc ex := exports[i]
         cc_emit(["PUSH_STR", ex[0]])
-        if ex[1] == "func" {
-            cc_emit(["PUSH_STR", prefix + ex[0]])
-        } else {
-            if cc_is_reserved(ex[0]) {
-                cc_emit(["LOAD", ex[0]])
-            } else {
-                cc_emit(["LOAD", prefix + ex[0]])
-            }
-        }
+        cc_emit(["LOAD", cc_is_reserved(ex[0]) and ex[1] != "func" ? ex[0] : prefix + ex[0]])
         i := i + 1
     }
     cc_emit(["BUILD_DICT", ne])
@@ -7150,7 +7201,7 @@ proc cc_load_module(path, resolved) {
     alloc all_exports := ed[1]
     # Insert into the cache *before* recursing so a cycle sees the
     # partially-built entry rather than re-inlining.
-    cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports]
+    cc_loaded_modules[resolved] := [prefix, exports, func_exports, all_exports, cc_open_blocks > 0]
     append(cc_loading, resolved)
     # Compile the imported module's top-level statements inline at
     # this import site, with all globals prefixed. The file_idx swap
@@ -7447,119 +7498,11 @@ proc cc_compile_finally_copy(fin_body, compiled_flag, above) {
     cc_skip_top_dup_check := saved_skip
 }
 
-proc cc_emit_reraise_kind(err_var, prefix, ek) {
-    cc_emit(["LOAD", cc_resolve_load(err_var)])
-    cc_emit(["PUSH_STR", prefix])
-    cc_emit(["BUILTIN", ["str_find", 2]])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("EQ")
-    alloc jf := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["LOAD", cc_resolve_load(err_var)])
-    cc_emit(["PUSH_INT", length(prefix)])
-    cc_emit_simple("PUSH_NONE")
-    cc_emit_simple("SLICE")
-    cc_emit(["RAISE", ek])
-    cc_patch(jf, length(cc_code))
-}
-
+# Raise the error again whose text is in this variable, as `except` gave it.
 proc cc_emit_reraise(err_var, line) {
     cc_current_line := line
-    cc_need_reraise_helper := true
     cc_emit(["LOAD", cc_resolve_load(err_var)])
-    cc_emit(["CALL", "__omg_reraise"])
-    cc_emit(["RAISE", EK_GENERIC])
-}
-
-proc cc_emit_reraise_helper() {
-    alloc saved_code := cc_code
-    alloc saved_lines := cc_lines
-    alloc saved_scopes := cc_local_scopes
-    alloc saved_fidx := cc_current_file_idx
-    alloc saved_line := cc_current_line
-    alloc saved_prefix := cc_current_prefix
-    cc_code := []
-    cc_lines := []
-    cc_local_scopes := [{}, {e: true}]
-    cc_current_file_idx := 0
-    cc_current_line := 0
-    cc_current_prefix := ""
-
-    cc_emit_reraise_kind("e", "TypeError: ", EK_TYPE)
-    cc_emit_reraise_kind("e", "ValueError: ", EK_VALUE)
-    cc_emit_reraise_kind("e", "SyntaxError: ", EK_SYNTAX)
-    cc_emit_reraise_kind("e", "UndefinedIdentError: ", EK_UNDEF_IDENT)
-    cc_emit_reraise_kind("e", "ModuleImportError: ", EK_MODULE_IMPORT)
-    cc_emit_reraise_kind("e", "RuntimeError: ", EK_GENERIC)
-    cc_emit(["LOAD", "e"])
-    cc_emit(["PUSH_STR", "IndexError: "])
-    cc_emit(["BUILTIN", ["str_find", 2]])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("EQ")
-    alloc jf_idx := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["BUILD_LIST", 0])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("INDEX")
-    cc_emit(["RAISE", EK_GENERIC])
-    cc_patch(jf_idx, length(cc_code))
-    cc_emit(["LOAD", "e"])
-    cc_emit(["PUSH_STR", "KeyError: "])
-    cc_emit(["BUILTIN", ["str_find", 2]])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("EQ")
-    alloc jf_key := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["BUILD_DICT", 0])
-    cc_emit(["PUSH_STR", ""])
-    cc_emit_simple("INDEX")
-    cc_emit(["RAISE", EK_GENERIC])
-    cc_patch(jf_key, length(cc_code))
-    cc_emit(["LOAD", "e"])
-    cc_emit(["PUSH_STR", "ZeroDivisionError: "])
-    cc_emit(["BUILTIN", ["str_find", 2]])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("EQ")
-    alloc jf_zdiv := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["PUSH_INT", 1])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("FLOOR_DIV")
-    cc_emit(["RAISE", EK_GENERIC])
-    cc_patch(jf_zdiv, length(cc_code))
-    cc_emit(["LOAD", "e"])
-    cc_emit(["PUSH_STR", "AssertionError: "])
-    cc_emit(["BUILTIN", ["str_find", 2]])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("EQ")
-    alloc jf_asrt := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["PUSH_BOOL", false])
-    cc_emit_simple("ASSERT")
-    cc_emit(["PUSH_STR", ""])
-    cc_emit(["RAISE", EK_GENERIC])
-    cc_patch(jf_asrt, length(cc_code))
-    cc_emit(["LOAD", "e"])
-    cc_emit(["PUSH_STR", "FrozenWriteError: "])
-    cc_emit(["BUILTIN", ["str_find", 2]])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("EQ")
-    alloc jf_frz := cc_placeholder("JUMP_IF_FALSE")
-    cc_emit(["BUILD_DICT", 0])
-    cc_emit(["BUILTIN", ["freeze", 1]])
-    cc_emit(["PUSH_STR", "x"])
-    cc_emit(["PUSH_INT", 0])
-    cc_emit_simple("STORE_INDEX")
-    cc_emit(["PUSH_STR", ""])
-    cc_emit(["RAISE", EK_GENERIC])
-    cc_patch(jf_frz, length(cc_code))
-    cc_emit(["LOAD", "e"])
-    cc_emit(["RAISE", EK_GENERIC])
-
-    alloc hcode := cc_code
-    alloc hlines := cc_lines
-    cc_code := saved_code
-    cc_lines := saved_lines
-    cc_local_scopes := saved_scopes
-    cc_current_file_idx := saved_fidx
-    cc_current_line := saved_line
-    cc_current_prefix := saved_prefix
-    append(cc_pending_funcs, ["__omg_reraise", ["e"], hcode, hlines, 0])
+    cc_emit(["RAISE", EK_AGAIN])
 }
 
 # === OOP runtime helpers & class lowering ===================================
@@ -7827,9 +7770,15 @@ proc cc_emit_class_helpers() {
     cc_emit(["STORE_LOCAL", "inst"])
     cc_emit(["LOAD", "cls"])
     cc_emit(["ATTR", "__init_fields__"])
+    cc_emit_simple("PUSH_NONE")
+    cc_emit_simple("NE")
+    alloc no_fields := cc_placeholder("JUMP_IF_FALSE")
+    cc_emit(["LOAD", "cls"])
+    cc_emit(["ATTR", "__init_fields__"])
     cc_emit(["LOAD", "inst"])
     cc_emit(["CALL_VALUE", 1])
     cc_emit_simple("POP")
+    cc_patch(no_fields, length(cc_code))
     cc_emit(["LOAD", "inst"])
     cc_emit_simple("RET")
     append(cc_pending_funcs, ["__omg_instantiate", ["cls"], cc_code, cc_lines, 0])
@@ -8106,14 +8055,13 @@ proc cc_compile_class(stmt) {
         cc_emit(["STORE_ATTR", "__init__"])
     }
 
-    # 7. Compile __init_fields__(self).
+    # 7. Compile __init_fields__(self), or have none in its place when no
+    #    instance starts with a field. A class that adds nothing has its parent's.
     alloc init_f_stmts := []
+    alloc fields_above := ["dot", ["id", parent_var, line], "__init_fields__", line]
     if parent_var != false {
-        append(init_f_stmts, [
-            "expr_stmt",
-            ["call", ["dot", ["id", parent_var, line], "__init_fields__", line], [["self", line]], line],
-            line
-        ])
+        alloc start_them := ["expr_stmt", ["call", fields_above, [["self", line]], line], line]
+        append(init_f_stmts, ["if", ["bin", "ne", fields_above, ["none", line], line], ["block", [start_them], line], false, line])
     }
     if hides_var != false {
         alloc hide := ["sys_call", "__omg_hide", [["self", line], ["list", method_names, line]], line]
@@ -8129,7 +8077,13 @@ proc cc_compile_class(stmt) {
     cc_method_ctx := [true, false, false]
     cc_current_line := line
     cc_emit(["LOAD", cc_resolve_load(cls_name)])
-    cc_compile_named_closure(cls_procs + "_f$" + cls_name + "$fields", ["self"], ["block", init_f_stmts, line], line, false, "")
+    if length(inst_fields) > 0 or hides_var != false {
+        cc_compile_named_closure(cls_procs + "_f$" + cls_name + "$fields", ["self"], ["block", init_f_stmts, line], line, false, "")
+    } elif parent_var != false {
+        compile_expr(fields_above)
+    } else {
+        cc_emit_simple("PUSH_NONE")
+    }
     cc_current_line := line
     cc_emit(["STORE_ATTR", "__init_fields__"])
 
@@ -9448,7 +9402,6 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_finally_stack := []
     cc_skip_top_dup_check := false
     cc_need_slice_step_helper := false
-    cc_need_reraise_helper := false
     cc_need_class_helpers := false
     cc_need_is_helper := false
     cc_need_expect_helper := false
@@ -9463,6 +9416,7 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_current_file_idx := 0
     cc_current_line := 0
     cc_loaded_modules := {}
+    cc_open_blocks := 0
     cc_loading := []
     cc_proc_arity := {}
     cc_proc_defaults := {}
@@ -9510,9 +9464,6 @@ proc compile_program_node_seeded(ast, file, known_globals) {
     cc_emit_simple("HALT")
     if cc_need_slice_step_helper {
         cc_emit_slice_step_helper()
-    }
-    if cc_need_reraise_helper {
-        cc_emit_reraise_helper()
     }
     if cc_need_expect_helper {
         cc_emit_text_helper(CC_EXPECT_HELPER)
@@ -9795,7 +9746,7 @@ proc write_bytecode(code, funcs, src_files, src_lines) {
 # of bytes. Nothing is written to disk.
 proc compile_file(in_path) {
     alloc compiled := compile_file_parts(in_path)
-    return write_bytecode(compiled[0], compiled[1], compiled[2], compiled[3])
+    return write_bytecode(compiled[0], compiled[1], names_for_others(compiled[2]), compiled[3])
 }
 
 # The same as [code, funcs, source files, lines], which is what
@@ -9806,10 +9757,8 @@ proc compile_file_parts(in_path) {
     if src == false {
         panic("ModuleImportError: cannot read '" + in_path + "'")
     }
-    # Absolute-normalise the entry path so the resulting .omgb's
-    # source-file table stays consistent regardless of which CWD the
-    # compiler was invoked from. Mirrors `absolute_normalised` in
-    # src/omg.omg + rust/src/main.rs.
+    # The table of source files has whole paths: see names_for_others for
+    # what becomes of them in a program that is made for later.
     return compile_parts(src, cc_absolute_normalised(in_path))
 }
 
@@ -9912,7 +9861,6 @@ proc compile_reset() {
     cc_finally_stack := []
     cc_skip_top_dup_check := false
     cc_need_slice_step_helper := false
-    cc_need_reraise_helper := false
     cc_need_class_helpers := false
     cc_need_is_helper := false
     cc_need_expect_helper := false
@@ -9922,6 +9870,7 @@ proc compile_reset() {
     cc_current_prefix := ""
     cc_current_file := ""
     cc_loaded_modules := {}
+    cc_open_blocks := 0
     cc_loading := []
     cc_try_depth := 0
     cc_loop_try_depth := []

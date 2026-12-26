@@ -202,6 +202,56 @@ proc compile_guarded(step, file, text) {
     return step()
 }
 
+# === Files that the command line names ====================================
+#
+# When one cannot be read or written, that is one line of what the system
+# says about it, not an error in omg with a traceback.
+
+proc or_say(what, path, step) {
+    try {
+        return step()
+    } except err {
+        # The last part of "ValueError: cannot open '/a': Is a directory (os error 21)"
+        # and of "ValueError: file_write: No space left on device".
+        alloc text := "" + err
+        alloc i := length(text) - 1
+        loop i > 0 and text[i - 1:i + 1] != ": " { i := i - 1 }
+        if i > 0 { text := text[i + 1:] }
+        alloc cut := str_find(text, " (os error ")
+        exit_with_error(f"omg: cannot {what} '{path}': {cut > 0 ? text[:cut] : text}")
+    }
+}
+
+proc source_text(file) {
+    proc step() { return read_file(file) }
+    return or_say("read", file, step)
+}
+
+proc file_bytes(file) {
+    proc step() {
+        alloc h := file_open(file, "rb")
+        try { return file_read(h) } finally { file_close(h) }
+    }
+    return or_say("read", file, step)
+}
+
+# What `parse`, of bytecode.omg or the VM, makes of the .omgb at `file`.
+proc bytecode_in(file, parse) {
+    alloc bytes := file_bytes(file)
+    try { return parse(bytes) } except err {
+        exit_with_error(f"omg: '{file}' is damaged, or no bytecode that this omg knows")
+    }
+}
+
+# `mode` is "w" for a text, "wb" for bytes.
+proc write_out(path, mode, what) {
+    proc step() {
+        alloc h := file_open(path, mode)
+        try { file_write(h, what) } finally { file_close(h) }
+    }
+    or_say("write", path, step)
+}
+
 # === Run a program (fresh state) =========================================
 
 proc seed_vm_globals(hosted_args, hosted_module_file) {
@@ -342,31 +392,23 @@ proc run_source_text(src, file_label, forward_args) {
 # Compile <file.omg> in-process and run it. forward_args becomes the
 # hosted program's args[1..], with file as args[0].
 proc run_omg_source(file, forward_args) {
-    alloc src := read_file(file)
-    if src == false {
-        exit_with_error("ModuleImportError: cannot read '" + file + "'")
-    }
+    alloc src := source_text(file)
     alloc abs_file := absolute_normalised(file)
     run_source_text(src, abs_file, forward_args)
 }
 
 # Run a precompiled .omgb directly.
 proc run_omgb(file, forward_args) {
-    alloc fh := file_open(file, "rb")
-    alloc bytes := file_read(fh)
-    file_close(fh)
     if use_vm == false {
-        run_as_machine_code(needed.only_needed(bc.parse_bytecode(bytes)), [file] + forward_args)
+        run_as_machine_code(needed.only_needed(bytecode_in(file, bc.parse_bytecode)), [file] + forward_args)
     }
-    alloc parsed := vm.parse_bytecode(bytes)
+    alloc parsed := bytecode_in(file, vm.parse_bytecode)
     vm.vm_reset()
     vm.vm_extend_code(parsed[0])
     install_funcs_dict(parsed[1])
     vm.vm_set_src_map(parsed[2], parsed[3])
-    # The .omgb's source-file table already holds absolute-normalised
-    # paths (the compile step did the work). Pass the .omgb path as
-    # the program's `args[0]` / `module_file` raw — those are about
-    # the running binary, not the original source.
+    # `args[0]` and `module_file` are the .omgb: they are about what runs,
+    # not about its source.
     seed_vm_globals([file] + forward_args, file)
     vm.vm_set_pc(0)
     vm.run()
@@ -376,10 +418,14 @@ proc run_omgb(file, forward_args) {
 # === --compile (compile only, no run) ====================================
 
 proc compile_only(in_path, out_path) {
-    proc step() {
-        return cc.do_compile(absolute_normalised(in_path), out_path)
+    if ends_with(in_path, ".omg") == false {
+        exit_with_error("--compile: expected .omg, got '" + in_path + "'")
     }
-    compile_guarded(step, in_path, none)
+    source_text(in_path)
+    proc step() {
+        return cc.compile_file(absolute_normalised(in_path))
+    }
+    write_out(out_path, "wb", compile_guarded(step, in_path, none))
 }
 
 # === --check (compile + static name/arity check, no run) =================
@@ -388,6 +434,7 @@ proc check_only(in_path) {
     if ends_with(in_path, ".omg") == false {
         exit_with_error("--check: expected .omg, got '" + in_path + "'")
     }
+    source_text(in_path)
     proc step() {
         alloc diags := cc.check_file(absolute_normalised(in_path))
         # Types only make sense when every name does.
@@ -415,31 +462,30 @@ proc check_only(in_path) {
 # and hand it to a back end together with that back end's runtime.
 
 # Parsed bytecode for `in_path`: [code, funcs, src_files, src_lines].
-# OMG source is compiled here, in memory; a `.omgb` is read as is.
-proc bytecode_for(flag, in_path) {
+# OMG source is compiled here, in memory; a `.omgb` is read as is. The files
+# have the names that other people should see, or whole paths, by which a
+# debugger finds them (`debug`).
+proc bytecode_for(flag, in_path, debug := false) {
     if ends_with(in_path, ".omgb") {
-        if file_exists(in_path) == false {
-            exit_with_error("ModuleImportError: cannot read '" + in_path + "'")
-        }
-        alloc fh := file_open(in_path, "rb")
-        alloc bytes := file_read(fh)
-        file_close(fh)
-        return bc.parse_bytecode(bytes)
+        return bytecode_in(in_path, bc.parse_bytecode)
     }
     if ends_with(in_path, ".omg") == false {
         exit_with_error(flag + ": expected .omg or .omgb, got '" + in_path + "'")
     }
+    alloc text := source_text(in_path)
     proc step() {
-        return cc.compile_file_parts(absolute_normalised(in_path))
+        return cc.compile_parts(text, absolute_normalised(in_path))
     }
-    return bc.from_compiler(compile_guarded(step, in_path, none))
+    alloc parsed := bc.from_compiler(compile_guarded(step, in_path, none))
+    if debug == false { parsed[2] := cc.names_for_others(parsed[2]) }
+    return parsed
 }
 
 # The same for a program that is not in raw mode.
-proc ordinary_bytecode_for(flag, in_path) {
-    alloc parsed := bytecode_for(flag, in_path)
+proc ordinary_bytecode_for(flag, in_path, debug := false) {
+    alloc parsed := bytecode_for(flag, in_path, debug)
     no_raw_mode(parsed, in_path)
-    return needed.only_needed(parsed)
+    return needed.only_needed(parsed, flag == "--emit-js")
 }
 
 # A program in raw mode begins with its `main`, which nothing calls: as an
@@ -472,12 +518,6 @@ proc read_runtime(name) {
     return text
 }
 
-proc write_text(path, text) {
-    alloc out_h := file_open(path, "w")
-    file_write(out_h, text)
-    file_close(out_h)
-}
-
 # For a file in /tmp: a new one that nobody else can read. Others can guess
 # its name and leave a link in its place.
 proc write_own(path, text) {
@@ -487,12 +527,27 @@ proc write_own(path, text) {
     file_close(out_h)
 }
 
-# Write UTF-8 text verbatim in binary mode so line endings stay `\n` even
-# on platforms whose C stdio text mode translates `\n` to `\r\n`.
-proc write_utf8(path, text) {
-    alloc out_h := file_open(path, "wb")
-    file_write(out_h, string_bytes(text))
-    file_close(out_h)
+# Give the file at `path`, which holds `was`, the text `text`, with line
+# endings as they are in the text. It is somebody's source: when the disk is
+# full, `was` is put back.
+proc rewrite(path, text, was) {
+    proc put(what) {
+        alloc h := file_open(path, "wb")
+        try { file_write(h, string_bytes(what)) } finally { file_close(h) }
+    }
+    proc step() {
+        try { put(text) } except err {
+            try { put(was) } except again { }
+            raise(err)
+        }
+    }
+    or_say("write", path, step)
+}
+
+# "a/b.omg" -> "b.omg".
+proc last_part(path) {
+    alloc parts := cc.path_parts(path)
+    return parts[length(parts) - 1]
 }
 
 proc c_source(in_path) {
@@ -500,7 +555,7 @@ proc c_source(in_path) {
     alloc runtime_header := read_runtime("omg_rt.h")
     # parsed[2] and parsed[3] are the source map: they are what gives
     # a native binary the same traceback the interpreter prints.
-    return ncc.generate(parsed[0], parsed[1], parsed[2], parsed[3], runtime_header, in_path)
+    return ncc.generate(parsed[0], parsed[1], parsed[2], parsed[3], runtime_header, last_part(in_path))
 }
 
 # The same for a program in raw mode.
@@ -527,7 +582,7 @@ proc raw_or_exit(step, make) {
 proc emit_js(in_path, out_path) {
     alloc parsed := ordinary_bytecode_for("--emit-js", in_path)
     alloc runtime_js := read_runtime("omg_rt.js")
-    write_text(out_path, njs.generate(parsed[0], parsed[1], parsed[2], parsed[3], runtime_js, in_path))
+    write_out(out_path, "w", njs.generate(parsed[0], parsed[1], parsed[2], parsed[3], runtime_js, last_part(in_path)))
 }
 
 # True when the toolchain is running on Windows. The working directory
@@ -604,11 +659,11 @@ proc machine_runtime(target) {
 
 # --build for MACHINES: bytecode straight to machine code and from there to an
 # ELF or PE file, all in this process.
-proc build_native(in_path, out_path, target) {
+proc build_native(in_path, out_path, target, debug) {
     if target == "windows-x64" and ends_with(out_path, ".exe") == false and ends_with(out_path, ".EXE") == false {
         out_path := out_path + ".exe"
     }
-    alloc parsed := ordinary_bytecode_for("--build", in_path)
+    alloc parsed := ordinary_bytecode_for("--build", in_path, debug)
     alloc runtime := machine_runtime(target)
     if has_key(LINKERS, target) and nx.uses_libraries(parsed) {
         nx.set_linker(dynamic_linker(target) ?? LINKERS[target][0])
@@ -617,9 +672,7 @@ proc build_native(in_path, out_path, target) {
     # macOS remembers what it knows of the signature of a file when that is
     # written once more, and then stops the program. A new file has none of it.
     if target == "macos-arm64" and file_exists(out_path) { file_remove(out_path) }
-    alloc out_h := file_open(out_path, "wb")
-    file_write(out_h, image)
-    file_close(out_h)
+    write_out(out_path, "wb", image)
     # rwxr-xr-x, for both systems: Wine and WSL want it on an .exe as
     # well. Nothing to do when the file is written on Windows.
     try { chmod(out_path, 493) } except err { }
@@ -629,13 +682,11 @@ proc build_native(in_path, out_path, target) {
 # --build --raw: a program written in raw mode, the language of the
 # runtime of machine code and of the OMG OS kernel, as a Linux executable with
 # nothing else in it.
-proc build_raw(in_path, out_path, target) {
-    alloc parsed := bytecode_for("--build", in_path)
+proc build_raw(in_path, out_path, target, debug) {
+    alloc parsed := bytecode_for("--build", in_path, debug)
     proc image() { return nx.generate_raw(parsed, target) }
     alloc made := raw_or_exit("--build --raw", image)
-    alloc out_h := file_open(out_path, "wb")
-    file_write(out_h, made)
-    file_close(out_h)
+    write_out(out_path, "wb", made)
     try { chmod(out_path, 493) } except err { }
     emit "built: " + out_path
 }
@@ -671,18 +722,18 @@ proc on_arm64() {
     }
 }
 
-proc no_debug_but_for_linux(debug, target) {
-    if debug and target != "linux-x64" and target != "linux-arm64" {
-        exit_with_error("omg --build --debug: only linux-x64 and linux-arm64 are supported, not " + target)
+proc is_debug_there(debug, target) {
+    if debug and (target in ["linux-x64", "linux-arm64", "windows-x64"]) == false {
+        exit_with_error("omg --build --debug: only linux-x64, linux-arm64 and windows-x64 are supported, not " + target)
     }
 }
 
 # The targets that are machine code made here.
 alloc MACHINES := ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64"]
 
-proc build_aot(in_path, out_path, target) {
+proc build_aot(in_path, out_path, target, debug) {
     if target in MACHINES {
-        return build_native(in_path, out_path, target)
+        return build_native(in_path, out_path, target, debug)
     }
     if target != "c" {
         exit_with_error("omg --build: unknown target '" + target + "' (linux-x64, linux-arm64, macos-arm64, windows-x64 or c)")
@@ -913,10 +964,7 @@ proc disasm(file) {
         code := parsed[0]
         funcs := parsed[1]
     } elif ends_with(file, ".omg") {
-        alloc src := read_file(file)
-        if src == false {
-            exit_with_error("ModuleImportError: cannot read '" + file + "'")
-        }
+        alloc src := source_text(file)
         # compile_source returns [code, funcs_list, src_files, src_lines]
         # where funcs_list is [[name, params, addr, src_file_idx], ...].
         # Reshape to a dict so the rest of disasm can iterate uniformly.
@@ -1487,7 +1535,7 @@ proc fmt_files(argv) {
                 emit "needs formatting: " + p
                 needs_fmt := needs_fmt + 1
             } else {
-                write_utf8(p, formatted)
+                rewrite(p, formatted, orig)
                 emit "formatted: " + p
             }
         }
@@ -1691,7 +1739,7 @@ proc usage() {
     emit "                                      through a C compiler with c"
     emit "                                      (default here: " + default_target() + ")"
     emit "      [--debug | -g]                  with lines, variables and calls for"
-    emit "                                      gdb and perf (Linux)"
+    emit "                                      gdb (Linux, Windows) and perf"
     emit "      [--raw]                         a raw-mode program for Linux, with no"
     emit "                                      runtime in it; with --target c for the"
     emit "                                      processor of this computer"
@@ -1812,17 +1860,17 @@ if cmd == "-h" or cmd == "--help" {
             exit_with_error("omg --build --raw: only linux-x64, linux-arm64 and c are supported")
         } else {
             if target == "" { target := own_platform() == "linux-arm64" ? "linux-arm64" : "linux-x64" }
-            no_debug_but_for_linux(debug, target)
+            is_debug_there(debug, target)
             nx.debug_wanted(debug, current_dir)
-            build_raw(in_path, out_path, target)
+            build_raw(in_path, out_path, target, debug)
         }
     } else {
         if target == "" {
             target := default_target()
         }
-        no_debug_but_for_linux(debug, target)
+        is_debug_there(debug, target)
         nx.debug_wanted(debug, current_dir)
-        build_aot(in_path, out_path, target)
+        build_aot(in_path, out_path, target, debug)
     }
 } elif cmd == "--emit-c" {
     alloc as_raw := length(args) > 2 and args[2] == "--raw"
@@ -1830,7 +1878,7 @@ if cmd == "-h" or cmd == "--help" {
     if length(args) < 4 {
         exit_with_error("usage: omg --emit-c [--raw] <in.omg | in.omgb> <out.c>")
     }
-    write_text(args[3], as_raw ? raw_c_source("--emit-c", args[2]) : c_source(args[2]))
+    write_out(args[3], "w", as_raw ? raw_c_source("--emit-c", args[2]) : c_source(args[2]))
 } elif cmd == "--emit-js" {
     if length(args) < 4 {
         exit_with_error("usage: omg --emit-js <in.omg | in.omgb> <out.js>")

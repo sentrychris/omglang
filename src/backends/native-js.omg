@@ -140,7 +140,7 @@ alloc JS_BINARY := freeze({
     SHL: ["omg_shl", false], SHR: ["omg_shr", false]
 })
 
-alloc JS_ERROR_KINDS := ["RuntimeError", "SyntaxError", "TypeError", "UndefinedIdentError", "ValueError", "ModuleImportError"]
+alloc JS_ERROR_KINDS := ["RuntimeError", "SyntaxError", "TypeError", "UndefinedIdentError", "ValueError", "ModuleImportError", ""]
 
 # An Int, see omg_int_of in omg_rt.js.
 proc int_js(value) {
@@ -661,6 +661,98 @@ proc push_equal(b, stack, no) {
     call_of(b, stack, no ? "omg_ne" : "omg_eq", 2, 0, K_BOOL)
 }
 
+# --- The low 32 bits ---
+#
+# The operators of JavaScript work on 32 bits, and an Int has 64. But of
+# `(x << 25 | x >> 7) & 0xffffffff` nobody sees more than 32, so that is
+# computed with JavaScript's own operators all the way. That is what hashes,
+# random numbers and pictures are made of, and through functions of the runtime
+# the numbers on the way are often too large for a Number as well.
+#
+# `b.low` has for the text of an expression [another one that gives its low 32
+# bits, as JavaScript's operators do: from -(2^31) to 2^31 - 1; whether that one
+# looks for a value that is no Int; whether something in it does more than to
+# read a variable]. It is made of the same parts in the same order. An error for
+# what is no Int is raised where the part is read, though, and not where it is
+# used, so nothing that does something may come between.
+alloc IN_32_BITS := freeze({BAND: "&", BOR: "|", BXOR: "^", SHL: "shl", SHR: "shr", ADD: "add", SUB: "sub", MUL: "mul", MOD: ""})
+
+# The number that an expression is, if it is written as such, or -1.
+proc small_constant(x) {
+    alloc text := x[X_TEXT]
+    if x[X_KIND] != K_CONST or is_raw(x) or length(text) > 10 { return -1 }
+    for c in text {
+        if c < "0" or c > "9" { return -1 }
+    }
+    return int(text)
+}
+
+proc low_bits(b, x) {
+    alloc text := x[X_TEXT]
+    if has_key(b.low, text) { return b.low[text] }
+    alloc c := small_constant(x)
+    if c >= 0 and c < 0x80000000 { return [text, false, false] }
+    return ["omg_low(" + text + ")", can_be(x) != kinds.INT, x[X_KIND] != K_CONST and x[X_KIND] != K_VAR]
+}
+
+# The topmost expression is `op` of `x` and `y`. Notes how its low bits are had
+# for less, and if they are all that there is, puts that in its place.
+proc note_low_bits(b, stack, op, x, y) {
+    alloc top := stack[length(stack) - 1]
+    alloc text := JS_BINARY[op][0] + "(" + x[X_TEXT] + ", " + y[X_TEXT] + ")"
+    if top[X_TEXT] != text { return none }
+    alloc c := small_constant(y)
+    alloc mask := op == "BAND" ? c : -1
+    alloc value := x
+    if op == "BAND" and mask < 0 {
+        mask := small_constant(x)
+        value := y
+    }
+    if op == "MOD" {
+        # Of an Int, `%` with a power of two is the same as `&`.
+        if can_be(x) != kinds.INT or c < 1 or c & (c - 1) != 0 { return none }
+        mask := c - 1
+    }
+    if mask >= 0 and mask <= 0xffffffff {
+        alloc low := low_bits(b, value)
+        alloc new := mask == 0xffffffff ? low[0] : "(" + low[0] + " & " + (mask < 0x80000000 ? mask : mask - 0x100000000) + ")"
+        alloc out := mask < 0x80000000 ? new : "(" + new + " >>> 0)"
+        stack[length(stack) - 1] := with_text(top, out)
+        keep_low(b, out, new, low[1], low[2])
+        return none
+    }
+    alloc p := low_bits(b, x)
+    alloc q := low_bits(b, y)
+    if p[1] and q[2] {
+        dict_delete(b.low, text)
+        return none
+    }
+    if op == "BAND" or op == "BOR" or op == "BXOR" {
+        keep_low(b, text, "(" + p[0] + " " + IN_32_BITS[op] + " " + q[0] + ")", p[1] or q[1], p[2] or q[2])
+    } elif op == "SHL" and c >= 0 and c < 32 {
+        keep_low(b, text, "(" + p[0] + " << " + c + ")", p[1], p[2])
+    } elif op == "SHR" and c >= 0 and c < 64 {
+        keep_low(b, text, "omg_low_shr(" + x[X_TEXT] + ", " + c + ")", p[1], p[2])
+    } elif op != "MOD" {
+        # These raise an error for some numbers too: where 64 bits are too few,
+        # and for a shift by 64 or more.
+        alloc name := "omg_low_" + IN_32_BITS[op]
+        alloc parts := x[X_TEXT]
+        if op == "ADD" and p[0][:length(LOW_PRODUCT)] == LOW_PRODUCT and q[2] == false {
+            name := "omg_low_mul_add"
+            parts := p[0][length(LOW_PRODUCT):-1]
+        }
+        keep_low(b, text, name + "(" + parts + ", " + y[X_TEXT] + ")", true, p[2] or q[2])
+    }
+}
+
+alloc LOW_PRODUCT := "omg_low_mul("
+
+# The same text can be there twice, and more be known of its parts once.
+proc keep_low(b, text, low, checks, does) {
+    b.low[text] := [low, checks or (has_key(b.low, text) and b.low[text][1]), does]
+}
+
 proc is_simple(text) {
     return text[0] == "\"" or text == "null" or text == "true" or text == "false"
 }
@@ -708,7 +800,11 @@ proc make_value(b, stack, i) {
         return true
     }
     if has_key(JS_BINARY, op) {
+        alloc n := length(stack)
+        alloc x := stack[n - 2]
+        alloc y := stack[n - 1]
         call_of(b, stack, JS_BINARY[op][0], 2, position(b, i), JS_BINARY[op][1] ? K_BOOL : K_VALUE)
+        if has_key(IN_32_BITS, op) { note_low_bits(b, stack, op, x, y) }
         return true
     }
     if op == "NEG" {
@@ -717,7 +813,12 @@ proc make_value(b, stack, i) {
     }
     # NOT is the bitwise `~`; `not` is a comparison with false.
     if op == "NOT" {
+        alloc x := stack[length(stack) - 1]
         call_of(b, stack, "omg_bnot", 1, position(b, i), K_VALUE)
+        if stack[length(stack) - 1][X_TEXT] == "omg_bnot(" + x[X_TEXT] + ")" {
+            alloc low := low_bits(b, x)
+            keep_low(b, stack[length(stack) - 1][X_TEXT], "(~" + low[0] + ")", low[1], low[2])
+        }
         return true
     }
     # The compiler jumps around the right side of `and` and `or`. All that
@@ -1616,7 +1717,7 @@ proc body_of(lo, hi, ctx, is_set, file) {
         flow: flow_of(ctx["code"], lo, hi, ctx["funcs"]),
         file: file, one_file: one_file,
         stack: [], nodes: [], scopes: [],
-        is_set: {}, trail: [], unset: {},
+        is_set: {}, trail: [], unset: {}, low: {},
         reached: true, in_switch: false, at: 0,
         slots: 0, labels: 0, again: false, catches: false
     }
@@ -1760,10 +1861,9 @@ proc generate(code, funcs, src_files, src_lines, runtime_js, source_path) {
         }
     }
 
-    # A call through a name that is a text: this is how the procs of an
-    # imported module are called through the module.
+    # For JavaScript around the program, see omg_rt.js.
     for name in names {
-        if takes_itself(func_info[name]) == false {
+        if takes_itself(func_info[name]) == false and be.strip_mod_prefix(name) == false {
             be.buf_add(out, "omg_func_table.set(\"" + js_escape(name) + "\", new OmgProc(" + js_fn_name(func_index[name]) + ", null, \"" + js_escape(be.display_name(name)) + "\", " + length(funcs[name][0]) + ", " + be.hidden_params(name) + "));\n")
         }
     }

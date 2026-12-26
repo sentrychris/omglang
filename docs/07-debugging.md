@@ -89,8 +89,8 @@ disasm is usually the first place to look.
 ### Looking at a machine-code executable
 
 `omg --build --debug` (or `-g`) puts debug information into an
-executable for Linux, on x86-64 or ARM: the names of the procs, which code
-belongs to which line, where the variables are, and how to find the way
+executable for Linux, on x86-64 or ARM, and for Windows: the names of the
+procs, which code belongs to which line, where the variables are, and how to find the way
 back from any instruction. The code is the same as without, and nothing of
 it is loaded when the program runs; the file is larger by about half
 for a small program.
@@ -138,7 +138,13 @@ a C program. A method is `break 'Dog.speak'`. The rest of what to know:
 - On another computer, or for ARM in the emulator:
   `qemu-aarch64 -g 1234 ./foo` waits for `gdb-multiarch ./foo` with
   `target remote :1234`, and then it is `continue` in place of `run`.
-- For Windows there is no debug information yet, and `--target c` has
+- On Windows it is the same with a gdb that has Python in it, which the
+  toolchains of MinGW-w64 bring along (WinLibs, MSYS2). Visual Studio and
+  WinDbg do not read this kind of debug information. It has been tried with
+  gdb for Windows on programs in Wine, not on Windows itself.
+- `step` at `a + b` goes to the next line and not into the runtime, whose
+  procs have names and no lines.
+- For macOS there is no debug information yet, and `--target c` has
   its own way: [below](#inspecting-generated-c).
 
 `strace` is the quick one. An executable built by `omg` makes its
@@ -195,6 +201,12 @@ final `File ... in <fn>` line is the call site where the error fired;
 the lines above it are the chain that led there. Names show the
 **bare** source name — `__mod_N__` module-mangling is stripped for
 display.
+
+A program that was built, a `.omgb` and generated C and JavaScript name
+their files from the folder of the program's own: `main.omg`,
+`../lib/shapes.omg`, `std/json.omg`. So they do not tell others where they
+were made, and are the same bytes whoever builds them. `omg --build --debug`
+keeps whole paths, by which gdb finds the files.
 
 A few quirks:
 - **Tail calls** (`return foo(...)`) reuse the caller's frame slot, so
@@ -369,10 +381,6 @@ Run under valgrind:
 omg --build foo.omg foo --target c
 valgrind --error-exitcode=1 ./foo
 ```
-
-If `CALL_VALUE` segfaults, it's usually because a string callee didn't
-resolve to a function pointer. See `omg_lookup_fn` in the generated C.
-A NULL means the OMG name isn't in the table.
 
 ## Performance
 

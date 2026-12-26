@@ -215,6 +215,8 @@ proc rt_ends_whole(p, n, at, end) {
     return at == end
 }
 
+alloc ONES := 72340172838076673              # 1 in each of eight bytes
+
 proc rt_str_find(s, sub, start) {
     rt_tag := T_INT
     alloc n := __peek64(s + S_CHARS)
@@ -255,18 +257,34 @@ proc rt_str_find(s, sub, start) {
         }
         return -1
     }
+    alloc eight := first * ONES
+    alloc two := sub_bytes == 1 ? 0 : __peek16(sub_data)
     loop pos <= limit {
-        if __peek8(s_data + pos) == first {
-            if sub_bytes == 1 or __memcmp(s_data + pos, sub_data, sub_bytes) == 0 {
-                if n == s_bytes {
-                    return pos
-                }
-                if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
-                    # What is there will probably be looked at next.
-                    start := start + rt_utf8_count(s_data + start_byte, pos - start_byte)
-                    rt_place_set(s, start, pos)
-                    return start
-                }
+        if pos + 8 <= s_bytes {
+            # Eight at a time. A byte that is the first one makes a zero in
+            # `other`, and taking 1 from a zero sets its highest bit; the lowest
+            # of these bits is right, and the ones below it are counted.
+            alloc other := __peek64(s_data + pos) ^ eight
+            alloc found := (other - ONES) & (other ^ -1) & HIGH_BITS
+            if found == 0 {
+                pos := pos + 8
+                continue
+            }
+            pos := pos + __lsr((((found & (0 - found)) - 1) & ONES) * ONES, 56) - 1
+            if pos > limit { return -1 }
+        } elif __peek8(s_data + pos) != first {
+            pos := pos + 1
+            continue
+        }
+        if sub_bytes == 1 or (__peek16(s_data + pos) == two and __memcmp(s_data + pos, sub_data, sub_bytes) == 0) {
+            if n == s_bytes {
+                return pos
+            }
+            if rt_ends_whole(s_data, s_bytes, pos, pos + sub_bytes) {
+                # What is there will probably be looked at next.
+                start := start + rt_utf8_count(s_data + start_byte, pos - start_byte)
+                rt_place_set(s, start, pos)
+                return start
             }
         }
         pos := pos + 1
@@ -605,7 +623,7 @@ proc bi_freeze(t, v) {
         return rt_type_error("freeze() expects a dict (type mismatch)")
     }
     rt_tag := T_DICT
-    if __peek32(v + D_FROZEN) {
+    if __peek32(v + D_FROZEN) & FROZEN {
         __poke64(v, __peek64(v) + 1)
         return v
     }
@@ -666,7 +684,7 @@ proc bi_dict_delete(dt, d, kt, k) {
     if dt != T_DICT {
         return rt_type_error("dict_delete() expects a dict")
     }
-    if __peek32(d + D_FROZEN) != 0 {
+    if __peek32(d + D_FROZEN) & FROZEN {
         return rt_frozen_error()
     }
     rt_tag := T_BOOL
@@ -958,7 +976,7 @@ proc rt_pk_put(b, tag, v, known, depth) {
         }
         return PK_OK
     }
-    rt_buf_byte(b, 8 + (__peek32(v + D_FROZEN) != 0))
+    rt_buf_byte(b, 8 + (__peek32(v + D_FROZEN) & FROZEN))
     rt_pk_num(b, __peek64(v + D_LEN))
     alloc e := __peek64(v + D_ENTRIES)
     alloc last := e + __peek64(v + D_USED) * 32
@@ -1381,7 +1399,7 @@ proc bi_platform() {
 # How far apart two places may be for one instruction to name the other,
 # with something to spare.
 alloc NATIVE_REACH := 2013265920
-alloc NATIVE_STEP := 268435456     # places to try are so far apart
+alloc NATIVE_STEP := 16777216      # places to try are so far apart
 alloc NATIVE_PAGE := 4096
 
 # [address of the code, address of rt_tag, procs, globals], or none in a
@@ -1424,20 +1442,32 @@ proc bi_native_place(t, size) {
     if t != T_INT or size <= 0 or size > 1073741824 or (size & 4095) != 0 {
         return rt_value_error("native_place(): bad size")
     }
-    alloc here := __addr(rt_tag)
-    alloc at := (here & 0 - NATIVE_STEP) + NATIVE_STEP
-    loop at + size - __sym("code") < NATIVE_REACH {
-        alloc p := os_place(at, size)
+    # Above the runtime first, where the system leaves room for the stack
+    # and nobody else asks for any. What the program has asked for itself is
+    # mostly below.
+    alloc far := NATIVE_STEP
+    loop far < NATIVE_REACH {
+        alloc p := rt_native_try(far, size)
+        if p == 0 { p := rt_native_try(0 - far - (size + NATIVE_STEP - 1 & 0 - NATIVE_STEP), size) }
         if p != 0 {
-            if p - __sym("code") < NATIVE_REACH - size and here - p < NATIVE_REACH {
-                rt_tag := T_INT
-                return p
-            }
-            os_free(p, size)
+            rt_tag := T_INT
+            return p
         }
-        at := at + NATIVE_STEP
+        far := far + NATIVE_STEP
     }
     return rt_value_error("native_place(): no memory within reach")
+}
+
+# `size` bytes that begin `far` from the runtime's data, or 0.
+proc rt_native_try(far, size) {
+    alloc here := __addr(rt_tag)
+    alloc at := (here & 0 - NATIVE_STEP) + far
+    if at <= 0 or at + size - __sym("code") >= NATIVE_REACH or here - at >= NATIVE_REACH { return 0 }
+    alloc p := os_place(at, size)
+    if p == 0 { return 0 }
+    if p + size - __sym("code") < NATIVE_REACH and here - p < NATIVE_REACH { return p }
+    os_free(p, size)
+    return 0
 }
 
 # A block that was mapped on its own.
@@ -3771,7 +3801,7 @@ proc bi_file_close(t, h) {
     }
     alloc r := os_close(__peek64(e) - 1)
     __poke64(e, 0)
-    if r < 0 and os_is_full(0 - r) {       # some disks say it only now
+    if r < 0 and os_close_lost(0 - r) {    # some disks say it only now
         return rt_os_error("file_close", 0, 0 - r)
     }
     rt_tag := T_NONE
@@ -5216,6 +5246,18 @@ alloc WIN_SYS_H := 88
 alloc WIN_SYS_1 := 96          # two more for the system layer
 alloc WIN_SYS_2 := 104
 alloc WIN_SYS_KEEP := 112      # and one that outlives the window
+alloc WIN_KEYS := 120          # so does this: what is known of its keys, or 0
+
+# What is known of the keys of a window: for each key, by the number that the
+# system has for it, the code it went down as while it is down; the code of a key
+# that is told next, and what was held with it; whether all keys are being let
+# go; and whether one went down since the window lost the keyboard.
+alloc KEYS_MAX := 512
+alloc KEYS_NEXT := 4096
+alloc KEYS_NEXT_HELD := 4104
+alloc KEYS_LOST := 4112
+alloc KEYS_HERE := 4120
+alloc KEYS_SIZE := 4128
 
 alloc rt_wins := 0
 alloc rt_win_cell := 0         # four words for os_win_event to fill
@@ -5286,6 +5328,7 @@ proc bi_window_open(tt, title, wt, w, ht, h) {
     rt_out_flush()
     alloc win := rt_wins + i * WIN_SIZE
     __memset(win, 0, WIN_SYS_KEEP)
+    if __peek64(win + WIN_KEYS) != 0 { __memset(__peek64(win + WIN_KEYS), 0, KEYS_SIZE) }
     alloc err := os_win_open(win, title, w, h)
     if err != 0 {
         return rt_throw("ValueError", rt_str_concat("window_open: ", err))
@@ -5441,6 +5484,65 @@ proc rt_win_key_name(code) {
     return "unknown"
 }
 
+# The next event as os_win_event tells it, but each key that goes down comes up
+# once, and is called the same then: the "a" that went down is no "A" when it
+# comes up because Shift is down by now, and when the window loses the
+# keyboard its keys come up at once, as nobody will say when they do. A key that
+# went down elsewhere does not come up here.
+proc rt_win_event(win, out) {
+    loop true {
+        alloc keys := __peek64(win + WIN_KEYS)
+        if keys != 0 and __peek64(keys + KEYS_NEXT) != 0 {
+            __poke64(out, __peek64(keys + KEYS_NEXT))
+            __poke64(out + 8, __peek64(keys + KEYS_NEXT_HELD))
+            __poke64(keys + KEYS_NEXT, 0)
+            return 1
+        }
+        if keys != 0 and __peek64(keys + KEYS_LOST) != 0 {
+            alloc i := 0
+            loop i < KEYS_MAX and __peek64(keys + i * 8) == 0 { i := i + 1 }
+            if i < KEYS_MAX {
+                __poke64(out, __peek64(keys + i * 8))
+                __poke64(out + 8, 0)
+                __poke64(keys + i * 8, 0)
+                return 9
+            }
+            __poke64(keys + KEYS_LOST, 0)
+        }
+        __poke64(out + 16, 0)
+        alloc kind := os_win_event(win, out)
+        if kind == 10 {
+            if keys != 0 { __poke64(keys + KEYS_LOST, 1) }
+            continue
+        }
+        alloc id := __peek64(out + 16)
+        if (kind != 1 and kind != 9) or id <= 0 or id >= KEYS_MAX { return kind }
+        if keys == 0 {
+            keys := rt_alloc(KEYS_SIZE)
+            __memset(keys, 0, KEYS_SIZE)
+            __poke64(win + WIN_KEYS, keys)
+        }
+        alloc code := __peek64(out)
+        alloc was := __peek64(keys + id * 8)
+        if kind == 1 {
+            __poke64(keys + id * 8, code)
+            __poke64(keys + KEYS_HERE, 1)
+            if was == 0 or was == code { return 1 }
+            # It repeats, and is called something else by now.
+            __poke64(keys + KEYS_NEXT, code)
+            __poke64(keys + KEYS_NEXT_HELD, __peek64(out + 8))
+            __poke64(out, was)
+            return 9
+        }
+        if was != 0 {
+            __poke64(keys + id * 8, 0)
+            __poke64(out, was)
+            return 9
+        }
+    }
+    return 0
+}
+
 # window_poll(win): what has happened to the window since the last
 # call, one event at a time, without waiting. false when nothing has;
 # otherwise a list: ["key", name, held], ["keyup", name, held],
@@ -5451,7 +5553,7 @@ proc rt_win_key_name(code) {
 proc bi_window_poll(t, h) {
     alloc win := rt_win_get(t, h, "window_poll()")
     loop true {
-        alloc kind := os_win_event(win, rt_win_cell)
+        alloc kind := rt_win_event(win, rt_win_cell)
         if kind == 0 {
             rt_tag := T_BOOL
             return 0
@@ -6382,25 +6484,6 @@ proc rt_ffi_cb_resolve(tag, v, argc, out_pair) {
         __poke64(out_pair + 8, v)
         return 0
     }
-    if tag == T_STR {
-        if rt_fn_dict == 0 {
-            rt_fn_dict_init()
-        }
-        alloc e := rt_dict_find(rt_fn_dict, v, rt_str_hash(v))
-        if e == 0 {
-            return 3
-        }
-        alloc row := __peek64(e + 16)
-        alloc code := rt_row_version(row, argc)
-        if code == 0 {
-            __poke64(out_pair, row)
-            __poke64(out_pair + 8, v)
-            return 5
-        }
-        __poke64(out_pair, code)
-        __poke64(out_pair + 8, 0)
-        return 0
-    }
     return 1
 }
 
@@ -6423,13 +6506,10 @@ proc bi_ffi_callback(st, sig, ft, fn) {
     alloc rc := rt_ffi_cb_resolve(ft, fn, argc, scratch + 48)
     if rc != 0 {
         alloc what := __peek64(scratch + 48)
-        alloc name := __peek64(scratch + 56)
         alloc obj := __peek64(scratch + 64)
         rt_free(scratch, 72)
         if rc == 2 { return rt_type_error("ffi_callback: __call__ chain too deep") }
-        if rc == 3 { return rt_type_error("ffi_callback: function is not defined") }
         if rc == 4 { return rt_closure_arity_error(what, argc + (obj != 0)) }
-        if rc == 5 { return rt_row_arity_error(what, name, argc) }
         return rt_type_error("ffi_callback() expects a callable function")
     }
     if rt_ffi_cb_table == 0 {

@@ -112,7 +112,8 @@ aarch64-linux-gnu-gcc -O2 -w -ffreestanding -fno-builtin -fno-strict-aliasing \
   These are errors when the C is written. `__fxsave`, `__fxrstor`,
   `__fninit` and `__cpuid` are there on x86-64.
 - `--debug` is only for machine code. The C has `#line`, so give your C
-  compiler `-g` and gdb shows the lines of the OMG program.
+  compiler `-g` and gdb shows the lines of the OMG program, once it is told
+  the folder of that: `directory FOLDER`.
 
 These are there only through C, for what has no intrinsic. The text is a
 string literal in the program:

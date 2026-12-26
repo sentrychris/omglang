@@ -76,7 +76,7 @@ main()
 ## Standard library and helpers
 
 OMG has no methods on built-in strings or lists (`list_join` and
-`str_find` are built in), so reach for the **19-module pure-OMG
+`str_find` are built in), so reach for the **20-module pure-OMG
 standard library** first (`import "std/<name>" as <alias>`, `.omg`
 optional):
 
@@ -370,13 +370,18 @@ and run `bin/omg --test [path...]` to discover and execute `*_test.omg` suites.
   and any `omg` built through C) is hundreds of times slower on number
   loops: build there. The x86-64 back end compiles each proc twice and
   runs a fast version that assumes Ints, falling back when a guess is
-  wrong; code inside procs benefits, top-level code does not. Put hot
-  loops in procs.
+  wrong. Put hot loops in procs: at the top level only those get a fast
+  version whose variables no proc works with.
+- A type behind a parameter (`proc row(at: Int, many: Int)`) makes it certain
+  what it holds, also when the proc is called through a value. Without it that
+  is known only if every call in the program says so. Bytes that are put
+  together into a number, `b[at] | b[at + 1] << 8 | ...`, are read in one step
+  only where `at` is certainly an Int and `b` a byte list.
 - Ints are cheaper than Floats; byte lists cheaper than lists for
   bytes; direct calls (including static top-level import calls)
   cheaper than calls through a value or dynamic alias.
 - `bytes_copy` moves runs of bytes without a loop.
-- `clock_ms()` around a section is the profiler you have.
+- `omg --profile prog.omg` says which procs and lines take the time.
 
 ## Programs worth reading
 

@@ -736,14 +736,14 @@ proc x_movsd_xx(xmm, base, index, scale_bits, disp) {
 }
 
 # dst := the byte at [base + index], zero-extended, and the store form.
-proc x_load8_x(dst, base, index) {
-    if x_arm { return arm.indexed(arm.LOAD8, 0, arm.REGS[dst], base, index, 0, 0) }
+proc x_load8_x(dst, base, index, disp) {
+    if x_arm { return arm.indexed(arm.LOAD8, 0, arm.REGS[dst], base, index, 0, disp) }
     x_rex_sib(dst, base, index)
     x_bytes2(15, 182)
-    x_sib(dst, base, index, 0, 0)
+    x_sib(dst, base, index, 0, disp)
 }
 
-# The same for 16 and 32 bits at [base + index + disp].
+# The same for 16 and 32 bits.
 proc x_load16_x(dst, base, index, disp) {
     if x_arm { return arm.indexed(arm.LOAD16, 1, arm.REGS[dst], base, index, 0, disp) }
     x_rex_sib(dst, base, index)
@@ -2702,6 +2702,16 @@ proc rw_add_sub(is_add) {
     return false
 }
 
+# How often 2 is in n, a power of two.
+proc rw_power_of(n) {
+    alloc p := 0
+    loop n > 1 {
+        n := n >> 1
+        p := p + 1
+    }
+    return p
+}
+
 # AND / OR / XOR / MUL: commutative, operand forms reg <- reg | mem | imm.
 proc rw_logic(opname) {
     alloc l := rw_stack[rw_sp - 2]
@@ -2718,6 +2728,10 @@ proc rw_logic(opname) {
         rw_stack[rw_sp - 1] := l
         l := rw_stack[rw_sp - 2]
         r := rw_stack[rw_sp - 1]
+    }
+    if r[0] == RK_CONST and opname == "MUL" and r[1] > 0 and r[1] & (r[1] - 1) == 0 {
+        rw_stack[rw_sp - 1] := [RK_CONST, rw_power_of(r[1])]
+        return rw_shift(4)
     }
     if r[0] == RK_CONST and opname == "MUL" and l[0] == RK_VAR and l[2] == 0 and x_fits32(r[1]) {
         rw_sp := rw_sp - 2
@@ -3088,10 +3102,9 @@ proc rw_peek(size) {
         disp := re[2]
         r := base
     }
-    if size == 8 { x_load8(r, base, disp) }
-    if size == 16 { x_load16(r, base, disp) }
-    if size == 32 { x_load32(r, base, disp) }
-    if size == 64 { x_load(r, base, disp) }
+    alloc at := length(x_code)
+    rw_load_sized(size, r, base, disp)
+    rw_loaded := x_arm or base < 0 ? none : [at, length(x_code), r, size, base, disp]
     rw_stack[rw_sp - 1] := [RK_REG, r, 0]
 }
 
@@ -3940,7 +3953,7 @@ proc rw_store(name) {
         if e[0] == RK_VAR and e[1] == home and e[2] != 0 {
             x_alu_ri(ALU_ADD, home, e[2])
         } else {
-            rw_load_into(home, e)
+            rw_move_into(home, e)
         }
         rw_sp := rw_sp - 1
         return false
@@ -4036,6 +4049,51 @@ proc rw_return() {
     }
     x_leave()
     x_ret()
+}
+
+# What the code of a proc ends with so far, when that can still be taken back:
+# after a jump the labels that come before any code, one of which can be where it
+# goes, and after a load the register that may be another one. x86-64 only.
+alloc rw_jump := none          # [where it begins, how long x_label_fix was, its label, labels behind it]
+alloc rw_loaded := none        # [where it begins, its end, register, size, base, disp]
+
+proc rw_jump_to(label) {
+    alloc at := length(x_code)
+    alloc fixes := length(x_label_fix)
+    x_jmp(label)
+    rw_jump := x_arm or (x_debug and gen_raw) ? none : [at, fixes, label, []]
+}
+
+proc rw_bind(label) {
+    if rw_jump != none and length(x_code) == rw_jump[0] + 5 {
+        if rw_jump[2] == label {
+            list_truncate(x_code, rw_jump[0])
+            list_truncate(x_label_fix, rw_jump[1])
+            for other in rw_jump[3] { x_bind(other) }
+            rw_jump := none
+        } else {
+            append(rw_jump[3], label)
+        }
+    }
+    x_bind(label)
+}
+
+proc rw_load_sized(size, r, base, disp) {
+    if size == 8 { x_load8(r, base, disp) }
+    if size == 16 { x_load16(r, base, disp) }
+    if size == 32 { x_load32(r, base, disp) }
+    if size == 64 { x_load(r, base, disp) }
+}
+
+# r := the entry e, which nobody needs any more.
+proc rw_move_into(r, e) {
+    if rw_loaded != none and e[0] == RK_REG and e[2] == 0 and rw_loaded[2] == e[1] and rw_loaded[1] == length(x_code) {
+        list_truncate(x_code, rw_loaded[0])
+        rw_load_sized(rw_loaded[3], r, rw_loaded[4], rw_loaded[5])
+        rw_loaded := none
+    } else {
+        rw_load_into(r, e)
+    }
 }
 
 # Compile instructions [lo, hi) as one proc with the given parameters.
@@ -4138,7 +4196,8 @@ proc rw_body(name, params, lo, hi, label) {
         if x_debug { rw_note_line(i) }
         if has_key(jl, i) {
             rw_flush()
-            x_bind(jl[i])
+            rw_bind(jl[i])
+            rw_loaded := none
             # Whoever jumps here has everything on the machine stack.
             rw_sp := 0
             loop rw_sp < d {
@@ -4240,7 +4299,7 @@ proc rw_body(name, params, lo, hi, label) {
             mg_choose(be.sorted_by_first(ways), jl[arg[0]])
         } elif op == "JUMP" {
             rw_flush()
-            x_jmp(jl[arg])
+            rw_jump_to(jl[arg])
         } elif op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" {
             alloc e := rw_stack[rw_sp - 1]
             if e[0] == RK_CONST or e[0] == RK_STR or e[0] == RK_ADDR or e[0] == RK_LABEL {
@@ -4249,7 +4308,7 @@ proc rw_body(name, params, lo, hi, label) {
                 rw_sp := rw_sp - 1
                 rw_flush()
                 if (op == "JUMP_IF_TRUE") == t {
-                    x_jmp(jl[arg])
+                    rw_jump_to(jl[arg])
                 }
             } else {
                 rw_test_top()
@@ -4295,7 +4354,7 @@ proc rw_body(name, params, lo, hi, label) {
             }
             rw_sp := rw_sp - 1
         } elif op == "RET" {
-            rw_load_into(RAX, rw_stack[rw_sp - 1])
+            rw_move_into(RAX, rw_stack[rw_sp - 1])
             rw_sp := rw_sp - 1
             rw_return()
         } elif op == "HALT" {
@@ -4468,7 +4527,7 @@ alloc mg_gsafe := {}           # global name -> index of the top level's store t
 alloc mg_own := []             # variables of the top level that no proc works with: they are in its frame
 alloc mg_first_call := 0
 alloc mg_fn_labels := {}
-alloc mg_rows := {}            # proc name -> its row in the table of names
+alloc mg_rows := {}            # name of a proc that can be called with fewer arguments -> its row in the table of those
 alloc mg_linetab := []         # flat: code offset, file index, line
 alloc mg_fntab := []           # flat: label, display name, np, nslots, locals_base
 alloc mg_held := []             # what the machine stack holds where something can raise (mg_note_held)
@@ -7487,6 +7546,48 @@ proc mg_item(l, loff, r, roff, size, slow, loose) {
     return [RDI, 0, RSI]
 }
 
+# INDEX of what is certainly a text. While it is ASCII the letter is the byte
+# at that place, and its text is there already.
+proc mg_index_text(l, r) {
+    mg_park(2)
+    alloc offs := mg_pair_offs(l, r)
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    if mg_ty(r) != TY_INT { mg_int_check(r, offs[2], slow) }
+    mg_load(RCX, mg_loc(l, offs[1]))
+    x_load(RDI, RCX, 8)
+    if r[0] == VK_INT and r[1] < 1048576 {
+        x_alu_ri(ALU_CMP, RDI, r[1])
+        x_jcc(CC_BE, slow)
+        x_alu_rm(ALU_CMP, RDI, RCX, 16)
+        x_jcc(CC_NE, slow)
+        x_load8(RSI, RCX, 32 + r[1])
+    } else {
+        alloc at := r[0] == VK_ACC ? RAX : mg_reg_of(r)
+        if at < 0 {
+            mg_load(RSI, mg_loc(r, offs[2]))
+            at := RSI
+        }
+        x_alu_rr(ALU_CMP, at, RDI)
+        x_jcc(CC_AE, mg_bounds(r, slow))
+        x_alu_rm(ALU_CMP, RDI, RCX, 16)
+        x_jcc(CC_NE, slow)
+        x_load8_x(RSI, RCX, at, 32)
+    }
+    x_alu_ri(ALU_CMP, RSI, 127)
+    x_jcc(CC_A, slow)
+    x_load(RDI, BSS, rw_global("rt_chars"))
+    x_load_x(RAX, RDI, RSI, 3, 0)
+    x_mov_ri(RDX, TAG_STR)
+    mg_drop_seq(l, offs[1], TAG_STR)
+    if offs[0] > 0 { x_lea(RSP, RSP, 16 * offs[0]) }
+    mg_forget(2)
+    x_bind(back)
+    mg_defer(mg_vn, ["helper", slow, mg_at, "rt_index", [l, mg_pin(r)], [], TY_ANY, 0, back, -1])
+    mg_push_acc(TY_ANY)
+    return false
+}
+
 # INDEX: base[idx]
 proc mg_index() {
     alloc key := mg_vs[mg_vn - 1]
@@ -7504,6 +7605,7 @@ proc mg_index() {
     if (lk != VK_VAR and lk != VK_STK and lk != VK_ACC) or mg_ty(l) != TY_ANY or mg_index_ok(r) == false {
         return mg_generic("rt_index", 2, [], TY_ANY)
     }
+    if kinds.worked_on(mg_at) == kinds.TEXT { return mg_index_text(l, r) }
     alloc rint := mg_ty(r) == TY_INT
     # In the fast version, an element that goes into arithmetic with
     # Floats is loaded as one.
@@ -7686,7 +7788,7 @@ proc mg_index_bytes(d) {
         mg_int_check(r, offs[2], slow)
     }
     alloc item := mg_item(l, offs[1], r, offs[2], 1, slow, d[9] < 0)
-    if item[2] >= 0 { x_load8_x(RAX, item[0], item[2]) } else { x_load8(RAX, item[0], item[1]) }
+    if item[2] >= 0 { x_load8_x(RAX, item[0], item[2], 0) } else { x_load8(RAX, item[0], item[1]) }
     if d[10] >= 0 {
         x_xorpd(d[10], d[10])
         x_cvtsi2sd(d[10], RAX)
@@ -7748,9 +7850,8 @@ proc mg_div_const(op, d) {
     return false
 }
 
-# FLOOR_DIV and MOD. The careful version asks the runtime. The fast
-# one divides two Ints in line and leaves a zero divisor, and the one
-# quotient that does not fit, to the careful version.
+# FLOOR_DIV and MOD of two Ints. All else, a zero divisor and the one quotient
+# that does not fit are for the careful version, which asks the runtime then.
 proc mg_divmod(op) {
     mg_free_acc(2)
     mg_land()
@@ -7758,7 +7859,7 @@ proc mg_divmod(op) {
     alloc r := mg_vs[mg_vn - 1]
     alloc lt := mg_ty(l)
     alloc rt := mg_ty(r)
-    alloc can := mg_fast and mg_intish(lt) and mg_intish(rt)
+    alloc can := mg_intish(lt) and mg_intish(rt)
     for e in [l, r] {
         if e[0] == VK_FLOAT or e[0] == VK_NONE or e[0] == VK_STR or e[0] == VK_BOOL {
             can := false
@@ -7773,11 +7874,19 @@ proc mg_divmod(op) {
     if can == false {
         return mg_generic(MG_HELPERS[op], 2, [], TY_NOHEAP)
     }
+    alloc sure := lt == TY_INT and rt == TY_INT
+    alloc slow := -1
+    if mg_fast == false {
+        mg_park(2)
+        if sure == false or r[0] != VK_INT { slow := x_new_label() }
+    }
     alloc offs := mg_pair_offs(l, r)
-    if lt != TY_INT or rt != TY_INT {
-        mg_int_check2(l, offs[1], r, offs[2], mg_deopt())
-        mg_learn(l)
-        mg_learn(r)
+    if sure == false {
+        mg_int_check2(l, offs[1], r, offs[2], mg_fast ? mg_deopt() : slow)
+        if mg_fast {
+            mg_learn(l)
+            mg_learn(r)
+        }
     }
     # A power of two: a shift or a mask, which round the way // and % do.
     alloc sh := -1
@@ -7806,11 +7915,11 @@ proc mg_divmod(op) {
     } else {
         mg_load(RCX, mg_loc(r, offs[2]))
         if r[0] != VK_INT {
-            alloc slow := mg_deopt()
+            alloc no := mg_fast ? mg_deopt() : slow
             x_test_rr(RCX, RCX)
-            x_jcc(CC_E, slow)
+            x_jcc(CC_E, no)
             x_alu_ri(ALU_CMP, RCX, -1)
-            x_jcc(CC_E, slow)
+            x_jcc(CC_E, no)
         }
         if l[0] != VK_ACC {
             mg_load(RAX, mg_loc(l, offs[1]))
@@ -7857,6 +7966,15 @@ proc mg_divmod(op) {
         x_lea(RSP, RSP, 16 * offs[0])
     }
     mg_forget(2)
+    if slow >= 0 {
+        alloc ty := sure ? TY_INT : TY_NOHEAP
+        alloc back := x_new_label()
+        if sure == false { x_mov_ri(RDX, TAG_INT) }
+        x_bind(back)
+        mg_defer(mg_vn, ["helper", slow, mg_at, MG_HELPERS[op], [l, mg_pin(r)], [], ty, 0, back, -1])
+        mg_push_acc(ty)
+        return false
+    }
     mg_push_int(op == "MOD" and r[0] == VK_INT and r[1] > 0 ? [0, r[1] - 1] : none)
     return false
 }
@@ -7954,10 +8072,14 @@ proc mg_get_field(name, helper) {
 # the value nor what it replaces is a heap object, so that no count
 # changes.
 proc mg_set_field(name, helper) {
+    if length(name) > 2 and name[:2] == "__" {
+        # What is noted for calls of methods hangs on some of these.
+        return mg_generic("rt_store_attr", 2, [[1, name]], -1)
+    }
     mg_free_acc(2)
     alloc b := mg_vs[mg_vn - 2]
     alloc v := mg_vs[mg_vn - 1]
-    alloc site := mg_site(8)
+    alloc site := mg_site(16)
     alloc extras := [[1, name], [2, BSS, site]]
     if mg_dict_cand(b) == false or v[0] == VK_STR {
         return mg_generic(helper, 2, extras, -1)
@@ -8572,10 +8694,57 @@ proc mg_compare_text(op, jop, target, e, off, text, nstk) {
     # says it when it falls through.
     for p in out { x_patch_short(p) }
     if x_arm { arm.compared() }
+    return mg_compared_one(cc, jop, target, e, off, nstk)
+}
+
+# Is the entry `e` before or after the text of one letter, a digit or the like,
+# with this code? Programs that read texts ask that of each character. A text ends
+# with a zero, so an empty one is before. `ops` are both, for the runtime: if `e`
+# is no text it says so.
+proc mg_compare_letter(cc, jop, target, e, off, letter, nstk, helper, ops) {
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    mg_tag_cmp(e, off, TAG_STR)
+    x_jcc(CC_NE, slow)
+    if e[0] == VK_ACC {
+        x_mov_rr(RCX, RAX)
+    } elif e[0] == VK_VAR {
+        x_load(RCX, e[1], e[2])
+    } else {
+        x_load(RCX, RSP, off)
+    }
+    x_load8(RSI, RCX, 32)
+    x_alu_ri(ALU_CMP, RSI, letter)
+    if cc == CC_LE or cc == CC_G {
+        # It begins with it: then it is the same, or longer.
+        alloc other := x_jcc_short(CC_NE)
+        x_alu_mi(ALU_CMP, RCX, 16, 1)
+        x_patch_short(other)
+        if x_arm { arm.compared() }
+    }
+    if mg_needs_drop(e) == false {
+        return mg_finish_compare(cc, jop, target, nstk, slow, back, helper, ops)
+    }
+    alloc tail := jop == "" ? 0 : jop == "JUMP_IF_FALSE" ? 1 : 2
+    alloc at := mg_vn
+    mg_compared_one(cc, jop, target, e, off, nstk)
+    x_bind(back)
+    mg_defer(at - 2, ["helper", slow, mg_at, helper, ops, [], TY_BOOL, tail, back, target])
+    return false
+}
+
+# Is the entry `e` none? That is in its tag.
+proc mg_compare_none(op, jop, target, e, off, nstk) {
+    mg_tag_cmp(e, off, TAG_NONE)
+    return mg_compared_one(mg_cc_for(op), jop, target, e, off, nstk)
+}
+
+# Finish such a comparison of `e` with something that the program has written there.
+proc mg_compared_one(cc, jop, target, e, off, nstk) {
     if mg_needs_drop(e) == false {
         return mg_finish_compare(cc, jop, target, nstk, -1, -1, "", [])
     }
-    # The text was only made to be looked at.
+    # The value was only made to be looked at.
     if e[0] == VK_ACC {
         x_setcc(cc, RCX)
         x_push(RCX)
@@ -8682,6 +8851,23 @@ proc mg_compare(op, jop, target) {
         alloc e := l[0] == VK_STR ? r : l
         if mg_ty(e) == TY_ANY and (e[0] == VK_VAR or e[0] == VK_STK or e[0] == VK_ACC) and length(string_bytes(text)) <= MG_TEXT_MAX {
             return mg_compare_text(op, jop, target, e, l[0] == VK_STR ? offs[2] : offs[1], text, nstk)
+        }
+    }
+
+    if is_eq == false and l[0] != r[0] and (l[0] == VK_STR or r[0] == VK_STR) {
+        alloc letter := string_bytes(l[0] == VK_STR ? l[1] : r[1])
+        alloc e := l[0] == VK_STR ? r : l
+        if length(letter) == 1 and letter[0] > 0 and mg_ty(e) == TY_ANY and (e[0] == VK_VAR or e[0] == VK_STK or e[0] == VK_ACC) {
+            alloc turned := l[0] == VK_STR ? mg_cc_swap(cc) : cc
+            return mg_compare_letter(turned, jop, target, e, l[0] == VK_STR ? offs[2] : offs[1], letter[0], nstk, helper, [l, r])
+        }
+    }
+
+    if is_eq and l[0] != r[0] and (l[0] == VK_NONE or r[0] == VK_NONE) {
+        alloc e := l[0] == VK_NONE ? r : l
+        alloc held := e[0] == VK_STK or e[0] == VK_ACC
+        if mg_ty(e) == TY_ANY and (held or e[0] == VK_VAR) or mg_ty(e) == TY_NOHEAP and held {
+            return mg_compare_none(op, jop, target, e, l[0] == VK_NONE ? offs[2] : offs[1], nstk)
         }
     }
 
@@ -9729,30 +9915,27 @@ proc mg_call_value(n) {
 
 # value.name(...), where the value is under its n arguments. A method
 # takes the value as its first argument and clears it away with the rest.
+# An object with the shape that was here before has the same method.
 proc mg_call_method(name, n) {
     mg_flush_args(n + 1)
-    x_lea(RAX, RSP, 16 * n)
-    x_push(RAX)
-    x_lea(RAX, DATA, gen_str(name))
-    x_push(RAX)
-    x_push_i(n)
-    # Where the class, its methods and this one were found last.
-    x_lea(RAX, BSS, mg_site(24))
-    x_push(RAX)
-    x_call(rw_need("rt_method_prep"))
-    mg_note_held(mg_owned(mg_vn))
-    x_alu_ri(ALU_ADD, RSP, 32)
-    x_load(R10, BSS, rw_global("rt_call_closure"))
-    x_load(RCX, BSS, rw_global("rt_call_self"))
-    x_test_rr(RCX, RCX)
-    alloc field := x_new_label()
+    alloc site := mg_site(32)
+    alloc slow := x_new_label()
     alloc back := x_new_label()
-    x_jcc(CC_E, field)
+    x_alu_mi(ALU_CMP, RSP, 16 * n + 8, TAG_DICT)
+    x_jcc(CC_NE, slow)
+    x_load(RCX, RSP, 16 * n)
+    x_load(RAX, RCX, 48)
+    x_test_rr(RAX, RAX)
+    x_jcc(CC_E, slow)
+    x_alu_rm(ALU_CMP, RAX, BSS, site)
+    x_jcc(CC_NE, slow)
+    x_load(R10, BSS, site + 8)
+    x_load(RAX, BSS, site + 16)
     x_call_r(RAX)
     mg_note_held(mg_owned(mg_vn - n - 1))
     mg_lose_regs()
     x_bind(back)
-    mg_defer(mg_vn - n, ["callm", field, mg_at, back])
+    mg_defer(mg_vn - n - 1, ["callm", slow, mg_at, name, n, site, back, mg_owned(mg_vn - n), mg_owned(mg_vn)])
     mg_forget(n + 1)
     mg_push_acc(TY_ANY)
     return false
@@ -9791,6 +9974,7 @@ proc mg_builtin(name, argc) {
     if name == "float" and argc == 1 and (mg_ty(mg_vs[mg_vn - 1]) == TY_INT or mg_ty(mg_vs[mg_vn - 1]) == TY_FLOAT) {
         return mg_float_builtin()
     }
+    if name == "append" and argc == 2 and mg_append() { return false }
     alloc rty := TY_ANY
     if has_key(MG_BUILTIN_TY, name) {
         rty := MG_BUILTIN_TY[name]
@@ -9876,9 +10060,11 @@ proc mg_int_builtin() {
     return false
 }
 
-# length(xs) of a variable that holds a list or a byte list is one load, which is
-# what the condition of most loops is made of. Anything else asks the
-# runtime and comes back.
+alloc LONG := kinds.TEXT | kinds.LIST | kinds.DICT | kinds.BYTES   # what has a length
+
+# length(xs) of a variable is one load, which is what the condition of most
+# loops is made of: texts, lists, dicts and byte lists have it in the same
+# place. Anything that is none of them asks the runtime, which raises.
 proc mg_length() {
     alloc e := mg_vs[mg_vn - 1]
     alloc fixed := mg_fixed_at(e)
@@ -9888,20 +10074,107 @@ proc mg_length() {
         return false
     }
     mg_free_acc(1)
-    alloc slow := x_new_label()
+    alloc can_be := kinds.worked_on(mg_at)
+    alloc slow := -1
     alloc back := x_new_label()
-    mg_tag_cmp(e, 0, TAG_LIST)
-    alloc p := x_jcc_short(CC_E)
-    mg_tag_cmp(e, 0, TAG_BYTES)
-    x_jcc(CC_NE, slow)
-    x_patch_short(p)
+    if can_be & ~LONG != 0 {
+        slow := x_new_label()
+        alloc last := -1
+        alloc found := []
+        for tag in [TAG_LIST, TAG_BYTES, TAG_STR, TAG_DICT] {
+            if can_be & (1 << tag) != 0 {
+                if last >= 0 { append(found, x_jcc_short(CC_E)) }
+                mg_tag_cmp(e, 0, tag)
+                last := tag
+            }
+        }
+        if last < 0 { x_jmp(slow) } else { x_jcc(CC_NE, slow) }
+        for p in found { x_patch_short(p) }
+    }
     mg_load(RCX, mg_loc(e, 0))
     x_load(RAX, RCX, 8)
     mg_forget(1)
-    x_bind(back)
-    mg_defer(mg_vn, ["helper", slow, mg_at, "bi_length", [e], [], TY_INT, 0, back, -1])
+    if slow >= 0 {
+        x_bind(back)
+        mg_defer(mg_vn, ["helper", slow, mg_at, "bi_length", [e], [], TY_INT, 0, back, -1])
+    }
     mg_push_acc(TY_INT)
     return false
+}
+
+# append(xs, value). While the list has room this is a store and one more item;
+# growing it is the runtime's work, as is anything that is no list. A byte list
+# is served here too when it is known to be one.
+proc mg_append() {
+    alloc b := mg_vs[mg_vn - 2]
+    alloc v := mg_vs[mg_vn - 1]
+    alloc bytes := mg_seq_here(b) == TAG_BYTES
+    alloc vtag := mg_const_tag(v)
+    alloc range := bytes ? mg_range(v) : none
+    if bytes and ((vtag >= 0 and vtag != TAG_INT) or (v[0] == VK_INT and (v[1] < 0 or v[1] > 255))) {
+        return false                 # the runtime says what is wrong
+    }
+    if (b[0] != VK_VAR and b[0] != VK_STK and b[0] != VK_ACC) or mg_ty(b) != TY_ANY { return false }
+    mg_free_acc(2)
+    mg_park(2)
+    b := mg_vs[mg_vn - 2]
+    v := mg_vs[mg_vn - 1]
+    alloc offs := mg_pair_offs(b, v)
+    alloc slow := x_new_label()
+    alloc back := x_new_label()
+    alloc tag := bytes ? TAG_BYTES : TAG_LIST
+    if mg_seq_here(b) != tag {
+        mg_tag_cmp(b, offs[1], tag)
+        x_jcc(CC_NE, slow)
+    }
+    if bytes {
+        alloc reg := v[0] == VK_ACC ? RAX : v[0] == VK_INT ? -1 : mg_reg_of(v)
+        if vtag < 0 { mg_int_check(v, offs[2], slow) }
+        if reg < 0 and v[0] != VK_INT {
+            mg_load(RDI, mg_loc(v, offs[2]))
+            reg := RDI
+        }
+        if v[0] != VK_INT and (range == none or range[0] < 0 or range[1] > 255) {
+            x_alu_ri(ALU_CMP, reg, 255)
+            x_jcc(CC_A, slow)
+        }
+        mg_load(RCX, mg_loc(b, offs[1]))
+        x_load(RSI, RCX, 8)
+        x_alu_rm(ALU_CMP, RSI, RCX, 16)
+        x_jcc(CC_GE, slow)           # one that is shared has room for -1
+        x_alu_rm(ALU_ADD, RSI, RCX, 24)
+        if v[0] == VK_INT { x_store8_i(RSI, 0, v[1]) } else { x_store8(RSI, 0, reg) }
+    } else {
+        mg_load(RCX, mg_loc(b, offs[1]))
+        x_load(RSI, RCX, 8)
+        x_alu_rm(ALU_CMP, RSI, RCX, 16)
+        x_jcc(CC_E, slow)
+        x_alu_rr(ALU_ADD, RSI, RSI)
+        x_load(RDI, RCX, 24)
+        x_lea_x(RSI, RDI, RSI, 3, 0)
+        if mg_plain(v) or mg_needs_drop(v) {
+            # No count, or one that goes into the list with it.
+            mg_put_value(v, offs[2], RSI, 0, RDI, false)
+        } else {
+            mg_load(RAX, mg_loc(v, offs[2]))
+            x_store(RSI, 0, RAX)
+            if v[0] == VK_STR {
+                x_store_i(RSI, 8, TAG_STR)
+            } else {
+                if v[0] == VK_VAR { x_load(RDX, v[1], v[2] + 8) } else { x_load(RDX, RSP, offs[2] + 8) }
+                x_store(RSI, 8, RDX)
+                mg_inc_if_heap(RAX, RDX)
+            }
+        }
+    }
+    x_inc_m(RCX, 8)
+    mg_drop_seq(b, offs[1], tag)
+    if offs[0] > 0 { x_lea(RSP, RSP, 16 * offs[0]) }
+    mg_forget(2)
+    x_bind(back)
+    mg_defer(mg_vn, ["helper", slow, mg_at, "bi_append", [b, mg_pin(v)], [], -1, 0, back, -1])
+    mg_push([VK_NONE])
+    return true
 }
 
 # Bind a proc to its variable: inside another proc that is the plain
@@ -10113,12 +10386,30 @@ proc mg_emit_deferred() {
             x_push(RAX)
             x_jmp(d[4])
         } elif kind == "callm" {
-            # What the field held is still there once its arguments are not.
+            x_lea(RAX, RSP, 16 * d[4])
+            x_push(RAX)
+            x_lea(RAX, DATA, gen_str(d[3]))
+            x_push(RAX)
+            x_push_i(d[4])
+            x_lea(RAX, BSS, d[5])
+            x_push(RAX)
+            x_call(rw_need("rt_method_prep"))
+            mg_note_held(d[8])
+            x_alu_ri(ALU_ADD, RSP, 32)
+            x_load(R10, BSS, rw_global("rt_call_closure"))
+            x_load(RCX, BSS, rw_global("rt_call_self"))
+            x_test_rr(RCX, RCX)
+            alloc field := x_jcc_short(CC_E)
             x_call_r(RAX)
             mg_note_held(mg_under[0])
+            x_jmp(d[6])
+            x_patch_short(field)
+            # What the field held is still there once its arguments are not.
+            x_call_r(RAX)
+            mg_note_held(d[7])
             mg_release(RSP, 0)
             x_alu_ri(ALU_ADD, RSP, 16)
-            x_jmp(d[3])
+            x_jmp(d[6])
         } elif kind == "bindex" {
             mg_index_bytes(d)
         } elif kind == "bstore" {
@@ -10571,7 +10862,8 @@ alloc MG_MAKES := {ADD: 1, SUB: 1, MUL: 1, MOD: 1, FLOOR_DIV: 1, NEG: 1, INDEX: 
 proc mg_debug(display, lo) {
     alloc vars := []
     for name, v in mg_vars {
-        alloc shown := gen_shown(name)
+        # What a parameter holds behind its test, see part_tested in kinds.omg.
+        alloc shown := name[:length(kinds.SURE)] == kinds.SURE ? name[length(kinds.SURE):] : has_key(mg_vars, kinds.SURE + name) ? "" : gen_shown(name)
         if shown != "" {
             append(vars, [shown, v[1], v[0] == MV_BOXED, v[1] > 0, false])
         }
@@ -10868,8 +11160,10 @@ proc img_pad(out, size) {
 # the headers and the code, one read+write segment holding the data and
 # the zero-filled area after it. No sections, no symbols, no interpreter;
 # the first two come with debug information, and the last with shared
-# libraries.
-alloc ELF_BASE := 4194304          # 0x400000
+# libraries. Nothing in it is an address, neither in the code nor in the data,
+# so it says that it can be loaded anywhere (ET_DYN) and counts from 0. The
+# system takes another place each time (ADR 40).
+alloc ELF_BASE := 0
 
 # --- Shared libraries ---
 #
@@ -10959,9 +11253,11 @@ proc elf_dynamic(at, slots) {
     return [out, table_at]
 }
 
-proc elf_header(entry, segments) {
+# `kind` is 3 (ET_DYN) for a program that can be loaded anywhere, 2 (ET_EXEC)
+# for what has its place, a kernel.
+proc elf_header(entry, segments, kind) {
     alloc out := to_bytes([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    img_u16(out, 2)                 # e_type: executable
+    img_u16(out, kind)
     img_u16(out, x_arm ? 183 : 62)  # e_machine
     img_u32(out, 1)
     img_u64(out, entry)
@@ -11008,7 +11304,7 @@ proc elf_image(entry_label) {
     }
     alloc data_len := length(x_data)
     x_link(code_addr, data_addr, data_addr + data_len)
-    alloc out := elf_header(code_addr + x_label_pos(entry_label), elf_libraries ? 5 : 3)
+    alloc out := elf_header(code_addr + x_label_pos(entry_label), elf_libraries ? 5 : 3, 3)
     if elf_libraries {
         # PT_INTERP and PT_DYNAMIC.
         elf_segment(out, 3, data_off + tables_at, data_addr + tables_at, length(string_bytes(elf_linker)) + 1, 1)
@@ -11115,34 +11411,20 @@ proc debug_globals(bss_addr) {
     return out
 }
 
-# Add the sections to an executable that is complete otherwise, `out`,
-# with the code and the data at these offsets and addresses.
-proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
+# The sections by name, of a program whose code and zero-filled area are at
+# these addresses.
+proc debug_sections(code_addr, bss_addr) {
     alloc code_len := length(x_code)
-    alloc data_len := length(x_data)
-    alloc bss_addr := data_addr + data_len
     # Every proc with a name, also of the runtime, and where it ends.
     alloc known := {}
     for q in gen_procs { known["" + q[1]] := q }
     alloc procs := []
-    alloc names := to_bytes([0])
-    alloc table := bytes_repeat(0, 24)
-    alloc i := 0
-    loop i < length(gen_symtab) {
-        alloc at := gen_symtab[i]
-        alloc end := i + 2 < length(gen_symtab) ? gen_symtab[i + 2] : code_len
-        alloc q := has_key(known, "" + at) ? known["" + at] : [gen_symtab[i + 1], at, [], -1, 0]
-        append(procs, [q[0], at, end, q[3], q[4], q[2]])
-        img_u32(table, length(names))
-        append(table, 2)                # a proc of this file
-        append(table, 0)
-        img_u16(table, 1)
-        img_u64(table, code_addr + at)
-        img_u64(table, end - at)
-        dwarf.text(names, gen_symtab[i + 1])
-        i := i + 2
+    for i in 0..length(gen_symtab) // 2 {
+        alloc at := gen_symtab[2 * i]
+        alloc q := has_key(known, "" + at) ? known["" + at] : [gen_symtab[2 * i + 1], at, [], -1, 0]
+        append(procs, [q[0], at, debug_proc_end(2 * i), q[3], q[4], q[2]])
     }
-    alloc debug := dwarf.sections({
+    return dwarf.sections({
         name: debug_source,
         dir: debug_dir,
         arm: x_arm,
@@ -11157,6 +11439,32 @@ proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
         raw: gen_raw,
         layouts: rw_layouts
     })
+}
+
+# Where the code ends of the proc that is at `i` in gen_symtab.
+proc debug_proc_end(i) {
+    return i + 2 < length(gen_symtab) ? gen_symtab[i + 2] : length(x_code)
+}
+
+# Add the sections to an executable that is complete otherwise, `out`,
+# with the code and the data at these offsets and addresses.
+proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
+    alloc code_len := length(x_code)
+    alloc data_len := length(x_data)
+    alloc bss_addr := data_addr + data_len
+    alloc names := to_bytes([0])
+    alloc table := bytes_repeat(0, 24)
+    alloc i := 0
+    loop i < length(gen_symtab) {
+        img_u32(table, length(names))
+        append(table, 2)                # a proc of this file
+        append(table, 0)
+        img_u16(table, 1)
+        img_u64(table, code_addr + gen_symtab[i])
+        img_u64(table, debug_proc_end(i) - gen_symtab[i])
+        dwarf.text(names, gen_symtab[i + 1])
+        i := i + 2
+    }
     # name, type, flags, address, offset, size, link, info, alignment, entries
     alloc heads := [
         ["", 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -11164,7 +11472,7 @@ proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
         [".data", 1, 3, data_addr, data_off, data_len, 0, 0, 8, 0],
         [".bss", 8, 3, bss_addr, data_off + data_len, x_bss_size, 0, 0, 8, 0]
     ]
-    for name, section in debug {
+    for name, section in debug_sections(code_addr, bss_addr) {
         append(heads, [name, 1, 0, 0, length(out), length(section), 0, 0, 1, 0])
         out := out + section
     }
@@ -11204,10 +11512,12 @@ proc elf_with_sections(out, code_off, code_addr, data_off, data_addr) {
 
 # A PE32+ executable for Windows: the headers, `.text` with the code,
 # and `.data` with the data, the import tables and the zero-filled area
-# after them. It is loaded at a fixed address, so it carries no
-# relocations.
+# after them. It can be loaded anywhere, as nothing in it is an address. The
+# loader believes that only of a file with a table of what to change, so
+# there is one in `.reloc`, with an entry that means nothing.
 alloc PE_BASE := 5368709120        # 0x140000000
-alloc PE_HEADERS := 512            # every header, padded to the file alignment
+alloc PE_HEADERS := 512            # every header, padded to the file alignment;
+alloc PE_HEADERS_DEBUG := 1024     # with debug information there are more
 alloc PE_TEXT_RVA := 4096
 
 alloc pe_imports := []             # "dll!Name", in the order first asked for
@@ -11383,7 +11693,19 @@ proc pe_image(entry_label) {
     x_link(code_addr, data_addr, data_addr + data_len)
     alloc code_raw := pe_align(code_len, 512)
     alloc data_raw := pe_align(data_len, 512)
-    alloc image_size := data_rva + pe_align(data_len + x_bss_size, 4096)
+    alloc reloc_rva := data_rva + pe_align(data_len + x_bss_size, 4096)
+    alloc image_size := reloc_rva + 4096
+    alloc headers := x_debug ? PE_HEADERS_DEBUG : PE_HEADERS
+    # What only a debugger reads goes behind all else: [name, bytes, address].
+    alloc more := []
+    if x_debug {
+        for name, section in debug_sections(code_addr, data_addr + data_len) {
+            append(more, [name, section, image_size])
+            image_size := image_size + pe_align(length(section), 4096)
+        }
+    }
+    alloc symbols_at := headers + code_raw + data_raw + 512
+    for m in more { symbols_at := symbols_at + pe_align(length(m[1]), 512) }
 
     # The DOS header: only its first two bytes and its last word count.
     alloc out := [77, 90]
@@ -11392,12 +11714,12 @@ proc pe_image(entry_label) {
     # "PE", then the file header.
     img_u32(out, 17744)
     img_u16(out, 34404)             # machine: x86-64
-    img_u16(out, 2)                 # sections
+    img_u16(out, 3 + length(more))  # sections
     img_u32(out, 0)                 # no time stamp: the same input gives the same file
-    img_u32(out, 0)
-    img_u32(out, 0)
+    img_u32(out, x_debug ? symbols_at : 0)
+    img_u32(out, x_debug ? length(gen_symtab) // 2 : 0)
     img_u16(out, 240)               # size of the optional header
-    img_u16(out, 35)                # executable, no relocations, large addresses
+    img_u16(out, 34)                # executable, large addresses
     # The optional header (PE32+).
     img_u16(out, 523)
     append(out, 0)
@@ -11418,10 +11740,12 @@ proc pe_image(entry_label) {
     img_u16(out, 0)
     img_u32(out, 0)
     img_u32(out, image_size)
-    img_u32(out, PE_HEADERS)
+    img_u32(out, headers)
     img_u32(out, 0)                 # checksum
     img_u16(out, 3)                 # a console program
-    img_u16(out, 33024)             # data is not executable; terminal-server aware
+    # Loaded anywhere, also above 4 GB; data is not executable;
+    # terminal-server aware.
+    img_u16(out, 33120)
     img_u64(out, 67108864)          # stack: 64 MiB reserved,
     img_u64(out, 65536)             #        64 KiB committed at once
     img_u64(out, 1048576)
@@ -11433,24 +11757,66 @@ proc pe_image(entry_label) {
         if dir == 1 {
             img_u32(out, imports[0])
             img_u32(out, imports[1])
+        } elif dir == 5 {
+            img_u32(out, reloc_rva)
+            img_u32(out, 12)
         } else {
             img_u32(out, 0)
             img_u32(out, 0)
         }
         dir := dir + 1
     }
-    pe_section(out, ".text", code_len, PE_TEXT_RVA, code_raw, PE_HEADERS, 1610612768)
-    pe_section(out, ".data", data_len + x_bss_size, data_rva, data_raw, PE_HEADERS + code_raw, 3221225536)
-    img_pad(out, PE_HEADERS)
+    pe_section(out, ".text", code_len, PE_TEXT_RVA, code_raw, headers, 1610612768)
+    pe_section(out, ".data", data_len + x_bss_size, data_rva, data_raw, headers + code_raw, 3221225536)
+    # A name that is longer than 8 letters is "/" and its place in the texts
+    # behind the symbols, which begin with their own length.
+    alloc names := to_bytes([0, 0, 0, 0])
+    alloc at := headers + code_raw + data_raw
+    pe_section(out, ".reloc", 12, reloc_rva, 512, at, 1107296320)
+    at := at + 512
+    for m in more {
+        alloc [name, section, rva] := m
+        alloc size := pe_align(length(section), 512)
+        pe_section(out, "/" + length(names), length(section), rva, size, at, 1107296320)
+        dwarf.text(names, name)
+        at := at + size
+    }
+    img_pad(out, headers)
     for b in x_code {
         append(out, b)
     }
-    img_pad(out, PE_HEADERS + code_raw)
+    img_pad(out, headers + code_raw)
     for b in x_data {
         append(out, b)
     }
-    img_pad(out, PE_HEADERS + code_raw + data_raw)
+    img_pad(out, headers + code_raw + data_raw)
+    # For the page of the data: 12 bytes with this head, two entries for nothing.
+    img_u32(out, data_rva)
+    img_u32(out, 12)
+    img_pad(out, headers + code_raw + data_raw + 512)
+    for m in more {
+        for b in m[1] { append(out, b) }
+        img_pad(out, pe_align(length(out), 512))
+    }
+    if x_debug { pe_symbols(out, names) }
     return out
+}
+
+# The names of all procs, for debuggers and profilers, and the texts they and
+# the sections need.
+proc pe_symbols(out, names) {
+    for i in 0..length(gen_symtab) // 2 {
+        img_u32(out, 0)
+        img_u32(out, length(names))
+        img_u32(out, gen_symtab[2 * i])
+        img_u16(out, 1)                 # in .text
+        img_u16(out, 32)                # a function
+        append(out, 3)                  # of this file
+        append(out, 0)
+        dwarf.text(names, gen_symtab[2 * i + 1])
+    }
+    for k in 0..4 { names[k] := (length(names) >> (8 * k)) & 255 }
+    for b in names { append(out, b) }
 }
 
 # === 6. generate() ================================================================
@@ -11966,14 +12332,14 @@ proc mg_setup(parsed) {
     for nm in dict_keys(mg_funcs) {
         mg_fn_labels[nm] := x_new_label()
     }
-    # Behind each proc come its versions that take fewer arguments.
+    # The procs that can be called with fewer arguments, and behind each its
+    # versions that take those.
     mg_rows := {}
     for nm in dict_keys(mg_funcs) {
-        alloc full := be.full_version(nm)
-        if full == false or has_key(mg_funcs, full) == false {
-            mg_rows[nm] := length(mg_rows)
-            for version in be.shorter_versions(nm, mg_funcs) { mg_rows[version[1]] := length(mg_rows) }
-        }
+        alloc versions := be.shorter_versions(nm, mg_funcs)
+        if length(versions) == 0 { continue }
+        mg_rows[nm] := length(mg_rows)
+        for version in versions { mg_rows[version[1]] := length(mg_rows) }
     }
     alloc n := length(mg_code)
     alloc main_end := n
@@ -12435,7 +12801,7 @@ proc generate_bare(kernel_parsed, load_addr, entry_name, isr_dispatch_name) {
     alloc elf := none
     if x_debug {
         # The same, as a file that tells a debugger about the image.
-        alloc file := elf_header(load_addr, 0)
+        alloc file := elf_header(load_addr, 0, 2)
         img_pad(file, 4096)
         elf := elf_with_sections(file + out, 4096, code_addr, 4096 + data_off, data_addr)
     }

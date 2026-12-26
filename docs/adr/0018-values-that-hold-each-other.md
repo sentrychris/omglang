@@ -55,6 +55,47 @@ longest wait was 4 ms, with 100,000 it was 28 ms. A program that keeps a
 million and drops pairs as fast as it can waits half a second once, when
 it has used 1 GiB. Through C it is much the same.
 
+## Added on 2026-12-26: most searches look at young values only
+
+With machine code. The wait above grew with everything that a program holds,
+although the values that turn out to be garbage are nearly always new
+ones. So the pages that nodes live in have an age now.
+
+- A page is **old** when two searches in a row have left it nearly full. What is
+  in it is then likely to stay. All other pages are young. The age belongs to the
+  page and not to the value, so a node needs no more memory and stays where it is.
+- A **search of the young** visits the young pages only. It needs no note of who
+  in an old page points to a young one, which other languages keep up at every
+  write to memory: the counts say it. A count that is not explained by young
+  nodes is held from elsewhere, by a variable or by an old node, and stays.
+- What is garbage in an old page, or held by such garbage, waits for a **search
+  of everything**. That comes when there is twice as much in old pages as the
+  last one left there (and 4 MiB at least), or when the program's memory has grown
+  to a limit set by the last one. When the last one found little, the first of
+  these is put off until ten times as much time has passed as a search takes, but
+  never beyond 8 times as much as it left.
+- Pages that a search has emptied go back to the ones for blocks of any kind.
+
+Linux, machine code, the middle of several runs:
+
+| | before | now |
+| --- | --- | --- |
+| 1,000,000 values kept, pairs dropped as fast as possible: longest wait | 540 to 776 ms | 2 to 4 ms |
+| the same: whole time | 2,400 to 3,200 ms | 1,300 to 1,400 ms |
+| the same: most memory | 978 MB | 301 MB |
+| 100,000 values kept, the same: longest wait | 28 to 50 ms | 1 to 3 ms |
+| 2,000,000 dicts and 4,000,000 lists, all kept: whole time | 605 ms | 605 ms |
+| values kept for a while, then dropped in rings of 40: whole time | 0.55 s | 0.70 s |
+
+The last line is the price. A value that lives just long enough to grow old is
+found later, by a search of everything. The first version of this raised the
+limit after a good search of the young, and that program's memory then grew
+without end, so reaching the limit always means a search of everything.
+
+`tests/cycles.sh` mixes both kinds of search and calls every page old at once, and
+`tests/regression/webs_of_values.omg` changes webs of values at random and
+counts what is left. Through C each search still visits all values.
+
 ## Why not something else
 
 - **Weak references** (as in Swift) leave it to the person who writes the
