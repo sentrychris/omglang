@@ -13,7 +13,7 @@ bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
 - **Your games** are shown side by side: those you played last with the picture
   where you left them, then those in the folder `Games` of your own or another
   that you choose, and two that come with the program. Files end with `.gb`,
-  `.gbc`, `.sgb`, `.cgb`, `.gba` or `.agb`, or are ZIP files with one of these
+  `.gbc`, `.sgb`, `.cgb`, `.gba`, `.agb` or `.mb`, or are ZIP files with one of these
   inside. The [file manager](../files/README.md) opens them with two clicks, and
   they can be dropped on the window.
 - **It goes on where you stopped**, unless you say otherwise in the menu "Play" or
