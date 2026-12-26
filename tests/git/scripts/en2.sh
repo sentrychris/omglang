@@ -1,0 +1,1 @@
+git init -q -b main q; cd q; printf 'h\351llo\n' > ../m; echo q > q; git add q; git -c i18n.commitEncoding=ISO-8859-1 commit -qF ../m; git blame --encoding=none -p q; git blame --encoding=none q; git -c i18n.logOutputEncoding=none log
