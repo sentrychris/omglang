@@ -132,7 +132,7 @@ State lives in `cc_*` globals; `compile_reset` clears them.
     destructuring, bare `return`, `match`/`case`), Wave 6 syntax (`??`,
     `|>`, `**`, dict comprehensions, list/dict spread `*`/`**`, 3-arg
     slice steps via `cc_emit_slice_step_helper`, `try`/`except`/`finally`
-    with exact-ErrorKind re-raise via `cc_emit_reraise_helper`,
+    with a re-raise of the same error (`cc_emit_reraise`),
     destructuring `for`), and first-class OOP (`class`, `extends`,
     `super`, implicit `self`, `static`, `is`/`is not` via
     `cc_compile_class`, `cc_emit_class_helpers`, `cc_emit_is_helper`)
@@ -224,7 +224,8 @@ Strings are `u32 len + UTF-8` inline; there is no constant pool.
 | 57 | EXPECT | str what, u32 kinds | | 56 | CALL_METHOD | str name, u32 argc |
 
 47 to 51 are unused. RAISE kinds: 0 generic (RuntimeError), 1 syntax,
-2 type, 3 undefined identifier, 4 value, 5 module import.
+2 type, 3 undefined identifier, 4 value, 5 module import, 6 an error that
+comes again after `finally` (the text has its kind in front).
 
 Layout and conventions (see them with `bin/omg --disasm f.omg`):
 
@@ -422,7 +423,8 @@ bytes, for the target `linux-x64`, `linux-arm64` or `windows-x64`.
   `T_STR 8, T_LIST 9, T_DICT 10, T_CLOSURE 11, T_CELL 12, T_BYTES 13`.
   Heap objects are reference counted. Lists, dicts, closures and cells
   are "nodes" with pages of their own, so that `rt_collect` can find the
-  ones that only hold each other.
+  ones that only hold each other. Most searches pass over old pages
+  (`PAGE_AGE`): what a node in an old page holds counts as held from outside.
 - A virtual operand stack keeps most values out of memory; Int
   arithmetic and comparisons are in line with a deferred call to the
   runtime as fallback; `return f(...)` replaces the frame.

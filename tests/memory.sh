@@ -87,6 +87,11 @@ export MEM_W MEM_EXE
 mem_bad="$(ls tests/conformance/*.omg | xargs -P "${OMG_TEST_JOBS:-$(nproc 2>/dev/null || echo 4)}" -I{} bash -c 'mem_one {}')"
 assert_eq "$(ls tests/conformance/*.expected | wc -l | tr -d ' ') programs of the language's tests, built" "" "$mem_bad"
 
+mkdir -p "$MEM_W/one"
+"$MEM_W/right/$MEM_EXE" --build tests/regression/webs_of_values.omg "$MEM_W/one/webs" >/dev/null 2>&1
+assert_eq "and values that hold each other, changed at random" "[208510, 759, 3414]" \
+    "$("$MEM_W/one/webs" 4 500000 2>&1 | tr -d '\r')"
+
 section "The compiler looks after its memory"
 mkdir -p "$MEM_W/omg"
 cp -r "$MEM_W/right/x64" "$MEM_W/right/std" "$MEM_W/omg/"

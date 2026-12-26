@@ -12,11 +12,12 @@ require_native_toolchain
 cd "$REPO_ROOT"
 
 CYC="tests/regression/cycle_memory.omg"
+CYC_WEBS="tests/regression/webs_of_values.omg"
 CYC_W="$TMPDIR_TEST/cycles"
 mkdir -p "$CYC_W"
 
 section "Values that hold each other are freed"
-cyc_shapes="tree button counter even_odd lists local_class ring window thrown"
+cyc_shapes="tree button counter even_odd lists local_class ring window thrown waited"
 cyc_freed="$(printf '%s: freed\n' $cyc_shapes)"$'\n[]'
 cyc_run() {
     local label="$1"
@@ -30,6 +31,32 @@ if [ -n "$(omg_c_compiler)" ] && [ "$(omg_default_target)" != c ]; then
     "$OMG_NATIVE" --build "$CYC" "$CYC_W/through_c" --target c >/dev/null 2>&1
     cyc_run "through C" "$CYC_W/through_c"
 fi
+
+cyc_webs="[416624, 1240, 5691]"
+"$OMG_NATIVE" --build "$CYC_WEBS" "$CYC_W/webs" >/dev/null 2>&1
+assert_eq "webs of 400,000 values that change at random stay whole" "$cyc_webs" \
+    "$("$CYC_W/webs" 3 1000000 2>&1 | tr -d '\r')"
+
+# Closures so large that their pages are larger than others.
+cyc_large() {
+    local k
+    echo "proc make(i) {"
+    for k in $(seq 1 600); do echo "    alloc v$k := i + $k"; done
+    echo "    alloc me := none"
+    echo "    proc sum() { alloc all := me == none ? 1 : 0"
+    for k in $(seq 1 600); do echo "        all := all + v$k"; done
+    echo "        return all }"
+    echo "    me := sum"
+    echo "    return sum"
+    echo "}"
+    echo "alloc some := list_repeat(none, 7)"
+    echo "for i in 0..400 {"
+    echo "    some[i % 7] := [make(i), i]"
+    echo "    for one in some { if one != none { facts one[0]() == 600 * one[1] + 180300 } }"
+    echo "}"
+    echo "emit length(some)"
+}
+cyc_large > "$CYC_W/large.omg"
 
 section "Nothing else is, with a search at every seventh chance"
 
@@ -47,6 +74,8 @@ cyc_agrees() {
     done
     assert_eq "$label: $n of the language's tests" "" "$bad"
     assert_eq "$label: each shape" "$(printf '%s\n' $cyc_shapes)"$'\n[]' "$("$@" "$CYC" 30 2>&1 | tr -d '\r')"
+    assert_eq "$label: large closures" 7 "$("$@" "$CYC_W/large.omg" 2>&1 | tr -d '\r')"
+    assert_eq "$label: webs that change at random" "[8314, 215, 1537]" "$("$@" "$CYC_WEBS" 1 20000 2>&1 | tr -d '\r')"
 }
 
 if [ "$(omg_default_target)" != c ]; then
@@ -56,11 +85,21 @@ if [ "$(omg_default_target)" != c ]; then
     cp -r "${OMG_NATIVE%/*}/x64" "${OMG_NATIVE%/*}/std" "$CYC_W/often/bin/"
     cyc_core="$CYC_W/often/bin/x64/core.omg"
     awk '
-        /^    if rt_cycles_due \{$/ { print "    rt_chances := rt_chances + 1"; print "    if rt_chances % 7 == 0 {"; n++; next }
+        /^    if rt_cycles_due \{$/ {
+            print "    rt_chances := rt_chances + 1"
+            print "    if rt_chances % 7 == 0 {"
+            print "        rt_cycles_due := 1 + rt_chances // 7 % 3"
+            n++; next
+        }
+        # Every other page is old after its first search, however much of it is
+        # in use, and pages become old without a search as well.
+        /^    return spare < NODE_PAGE >> 3$/ { print "    return (page >> 14) & 1"; n++; next }
+        /^alloc AGE_OLD := 2$/ { print "alloc AGE_OLD := 1"; n++; next }
+        /^alloc NODE_FIRST := / { print "alloc NODE_FIRST := 40000"; n++; next }
         /^    if rt_miscounted \{$/ { print; print "        os_die(\"a count is too small\\n\")"; next }
         /^alloc rt_miscounted := 0$/ { print "alloc rt_chances := 0" }
         { print }
-        END { exit n < 5 }
+        END { exit n < 8 }
     ' "${OMG_NATIVE%/*}/x64/core.omg" > "$cyc_core"
     assert_eq "the runtime has the places that this looks for" 0 $?
     cyc_omg="$CYC_W/often/bin/$(basename "$OMG_NATIVE")"
