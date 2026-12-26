@@ -1,0 +1,144 @@
+# tools/os/kernel/pmtimer.omg
+#
+# The timer of ACPI (raw-mode x86-64): a counter in the chipset of nearly every PC that has
+# ACPI, 3,579,545 steps a second. Nobody can set it or stop it.
+#
+# At the start timing.omg has to watch the 8254 count, or the clock that keeps the time of
+# day where the 8254 is switched off. When a virtual machine does not run for a moment, it
+# misses some of that, and the processor seems to be several times as fast as it is: then
+# everything takes several times as long. Two looks at this counter say how much time is
+# between them, whatever happened there, as long as that is less than the 4.6 seconds after
+# which its 24 bits begin again.
+#
+# And it is far more exact. Where the processor's own timer ticks (lapic.omg), nothing else
+# knows how long a tick is, so after some seconds this one says it to a few millionths.
+
+alloc pm_port          := 0               # where to read it, or 0: there is none to go by
+
+proc pm_read() { return __inl(pm_port) & PM_MASK }
+
+# === Looking at It ==========================================================
+
+alloc PM_HZ            := 3_579_545
+alloc PM_MASK          := 0xFF_FFFF       # it may have 32 bits, but nobody has to
+alloc PM_CLOSE         := 4096            # steps, one millisecond
+alloc PM_TRIES         := 4               # for one look
+alloc PM_LOOKS         := 4000            # for one measurement
+alloc PM_LEAST         := 7159            # steps, two milliseconds
+
+alloc pm_count         := 0               # what it said,
+alloc pm_tsc           := 0               # the TSC at that moment,
+alloc pm_took          := 0               # and in how many cycles it was read
+
+# The quickest of some tries: something may come in between. Some old chips can be read just
+# while they count, and say something else altogether, so there is a second look each time.
+proc pm_look() {
+    alloc best := -1
+    alloc tries := 0
+    loop tries < PM_TRIES {
+        alloc before := tsc_now()
+        alloc count := pm_read()
+        alloc took := tsc_now() - before
+        if ((pm_read() - count) & PM_MASK) < PM_CLOSE and (best < 0 or took < best) {
+            best := took
+            pm_count := count
+            pm_tsc := before + __lsr(took, 1)
+        }
+        tries += 1
+    }
+    pm_took := best
+    return best >= 0
+}
+
+# TSC cycles in a microsecond, or 0. Over two milliseconds, or more where a look takes long.
+proc pm_measure() {
+    if pm_port == 0 or pm_look() == 0 { return 0 }
+    alloc from := pm_count
+    alloc since := pm_tsc
+    alloc took := pm_took
+    alloc looks := 0
+    loop looks < PM_LOOKS {
+        if pm_look() != 0 {
+            alloc steps := (pm_count - from) & PM_MASK
+            alloc cycles := pm_tsc - since
+            if steps >= PM_LEAST and (took + pm_took) * 200 < cycles {
+                return __udiv(cycles * PM_HZ + steps * 500_000, steps * 1_000_000)
+            }
+        }
+        looks += 1
+    }
+    return 0
+}
+
+# === From Now on It Counts ==================================================
+
+# Once the tables of ACPI are read, before interrupts are on. 1: tsc_per_us comes from it.
+#
+# There have been boards on which it counts at another rate. So the clock that was watched
+# before has to say the same at least once. Only the clock of the day may say more each time:
+# what it misses makes the processor look faster, and it misses something at once.
+proc pm_init(port) {
+    pm_port := port
+    alloc one := pm_measure()
+    alloc two := pm_measure()
+    if timing_near(one, two) == 0 {
+        one := pm_measure()                     # one of them was more than four seconds
+        if timing_near(one, two) == 0 { two := pm_measure() }
+    }
+    alloc right := min2(one, two)
+    alloc same := timing_near(one, two)
+    if same != 0 and timing_near(right, tsc_per_us) == 0 {
+        same := 0
+        alloc looks := 0
+        loop looks < TIMING_MOST and same == 0 {
+            alloc m := timing_watched()
+            if timing_near(m, right) or (pit_runs == 0 and m > right) { same := 1 }
+            looks += 1
+        }
+    }
+    if same == 0 {
+        pm_port := 0
+        return 0
+    }
+    tsc_per_us := right
+    return 1
+}
+
+# === How Long a Tick Is =====================================================
+
+alloc PM_SECONDS       := 16              # that it is watched for
+alloc PM_WRONG         := 50              # one tick in so many: that is no small mistake
+
+alloc pm_known         := 0               # that is done
+alloc pm_from_tsc      := 0               # where that began, or 0
+alloc pm_last          := 0               # at the last look
+alloc pm_last_tsc      := 0
+alloc pm_steps         := 0               # since the beginning
+
+# Twice a second, with a tick. lapic_per_tick comes from a short moment at the start, and
+# from whole cycles in a microsecond: it can be wrong by some ten thousandths, half a minute
+# in a day.
+proc pm_follow() {
+    if pm_port == 0 or pm_known != 0 or lapic_ticks == 0 or pm_look() == 0 { return 0 }
+    if pm_from_tsc == 0 or __ult(pm_tsc - pm_last_tsc, 4_000_000 * tsc_per_us) == 0 {
+        pm_from_tsc := pm_tsc
+        pm_steps := 0
+    } else {
+        pm_steps += (pm_count - pm_last) & PM_MASK
+    }
+    pm_last := pm_count
+    pm_last_tsc := pm_tsc
+    if pm_steps < PM_SECONDS * PM_HZ or line_old == 0 or pit_ticks - line_old < LINE_TICKS * LINE_KEEPS {
+        return 0
+    }
+    # Cycles in a tick as line_period has them, but by this timer.
+    alloc right := __lsr(__udiv(__udiv(pm_tsc - pm_from_tsc << 16, pm_steps) * PM_HZ, pit_hz), 8)
+    alloc count := __udiv(lapic_per_tick * right + __lsr(line_period, 1), line_period)
+    alloc off := count - lapic_per_tick
+    if (off < 0 ? 0 - off : off) * PM_WRONG < lapic_per_tick and off != 0 {
+        lapic_new_tick(count)
+        line_forget()
+    }
+    pm_known := 1
+    return 1
+}
