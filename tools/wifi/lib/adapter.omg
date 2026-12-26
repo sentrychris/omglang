@@ -1,0 +1,155 @@
+;;;omg
+
+# tools/wifi/lib/adapter.omg
+#
+# One adapter on USB, from the device to the network card: the program that talks to the
+# device (tools/usb), the driver of its chip, the station on top of it, and the program that
+# is the network card (raw/tap.omg). `on` has
+#
+#     on.ready(adapter)        adapter.station can look for networks
+#     on.gone(why, how)        it is over, or never began. `how` is "firmware" (the file `why`
+#                              is missing), "unplugged", or "broken"
+#     on.up(), on.down(why, how)      from the station
+
+import "std/bytes" as bytes
+import "../../usb/lib/devices.omg" as devices
+import "../../usb/lib/link.omg" as link
+import "mt7601.omg" as mt7601
+import "station.omg" as station
+
+alloc CHIPS := [
+    {name: "MediaTek MT7601U", devices: mt7601.DEVICES, firmware: mt7601.FIRMWARE, radio: mt7601.Radio},
+]
+
+# The first adapter that is there and that we know, {device, chip}, or none.
+proc find(all) {
+    for d in all {
+        for c in CHIPS {
+            if [d.vendor, d.product] in c.devices { return {device: d, chip: c} }
+        }
+    }
+    return none
+}
+
+# What the device calls itself, and the chip that is in it.
+proc name_of(found) {
+    alloc name := devices.called(found.device)
+    return name == "" ? found.chip.name : f"{name} ({found.chip.name})"
+}
+
+class Adapter {
+    # `use` has {talk, tap: how these programs are called, card: the name of the network card,
+    # firmware: the directory with those files}.
+    proc init(found, use, on) {
+        self.use := use
+        self.on := on
+        self.over := false
+        self.tap := none
+        self.station := none
+        self.radio := none
+        self.part := to_bytes([])       # of a frame of the computer, whose rest is still on its way
+        self.link := none
+        alloc file := use.firmware + "/" + found.chip.firmware
+        alloc code := none
+        try { code := _bytes_of(file) } except e { }
+        if code == none { return self._gone(file, "firmware") }
+        alloc make := found.chip.radio
+        self.link := link.Link(use.talk, found.device.path, {
+            begun: proc(said) {
+                self.radio := make(self.link, code, self)
+                return self.radio.start()
+            },
+            lost: proc(why) { return self._gone(link.why(why), why == link.GONE ? "unplugged" : "broken") },
+        })
+    }
+
+    # --- from the driver ---
+
+    proc ready() {
+        try {
+            self.tap := process_start(self.use.tap + [self.use.card, bytes.to_hex(self.radio.address)], {stdin: "pipe", stdout: "pipe"})
+            # It says one byte when the card is there.
+            if length(tcp_read(self.tap.stdout, 1)) == 0 { return self._gone("there is no network card for it", "broken") }
+        } except e { return self._gone(f"{e}", "broken") }
+        self.station := station.Station(self.radio, self)
+        return self.on.ready(self)
+    }
+    proc broken(why) { return self._gone(why, "broken") }
+
+    # --- from the station ---
+
+    proc ethernet(e) { return self._tell(bytes.u16_le(length(e)) + e) }
+    proc up() { return self.on.up() }
+    proc down(why, how) { return self.on.down(why, how) }
+
+    # Whether somebody is at the other end.
+    proc carrier(yes) { return self._tell(to_bytes([0, 0, yes ? 1 : 0])) }
+    proc _tell(b) {
+        if self.tap == none { return none }
+        try { tcp_write(self.tap.stdin, b) } except e { return self._gone("its network card is gone", "broken") }
+        return none
+    }
+
+    # --- the loop ---
+
+    proc wants() {
+        if self.link == none or self.over { return [[], [], -1] }
+        alloc [r, w, ms] := self.link.wants()
+        if self.radio != none { ms := _sooner(ms, self.radio.wait()) }
+        if self.station != none {
+            ms := _sooner(ms, self.station.wait())
+            # Frames wait in the computer as long as they cannot go out.
+            if self.tap != none and not self.radio.full() and not self.station.is_away() { r := r + [self.tap.stdout] }
+        }
+        return [r, w, ms]
+    }
+    proc turn(r, w) {
+        if self.link == none or self.over { return none }
+        self.link.turn(r, w)
+        if not self.over and self.radio != none { self.radio.tick() }
+        if not self.over and self.station != none { self.station.tick() }
+        if not self.over and self.tap != none and self.tap.stdout in r { self._from_computer() }
+        return none
+    }
+    proc _from_computer() {
+        alloc more := tcp_read(self.tap.stdout, 16384)
+        if length(more) == 0 { return self._gone("its network card is gone", "broken") }
+        alloc b := length(self.part) == 0 ? more : self.part + more
+        alloc at := 0
+        loop at + 2 <= length(b) {
+            alloc n := bytes.read_u16_le(b, at)
+            if at + 2 + n > length(b) { break }
+            self.station.send(b[at + 2:at + 2 + n])
+            at += 2 + n
+        }
+        self.part := b[at:]
+        return none
+    }
+
+    # --- the end ---
+
+    proc _gone(why, how) {
+        if self.over { return none }
+        self.close()
+        return self.on.gone(why, how)
+    }
+    proc close() {
+        if self.over { return none }
+        self.over := true
+        if self.link != none { self.link.end() }
+        if self.tap != none {
+            # The card goes away with it.
+            tcp_close(self.tap.stdin)
+            tcp_close(self.tap.stdout)
+            process_wait(self.tap.process, 1000)
+        }
+        return none
+    }
+}
+
+proc _sooner(a, b) { return a < 0 ? b : (b < 0 or a < b ? a : b) }
+
+proc _bytes_of(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
