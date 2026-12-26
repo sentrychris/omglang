@@ -1,0 +1,179 @@
+;;;omg
+
+# tools/wifi/wifi.omg
+#
+# omg-wifi: the service that keeps the computer in a wireless network (service.omg), and the
+# command to talk to it.
+
+import "std/bytes" as bytes
+import "std/str" as str
+import "../unix/lib/cmd.omg" as cmd
+import "../unix/lib/secret.omg" as secret
+import "../usb/lib/devices.omg" as devices
+import "client.omg" as client
+import "lib/adapter.omg" as adapter
+import "service.omg" as service
+
+alloc HELP := "omg-wifi                  how it is, and which networks are here
+omg-wifi join NAME        into this network. The password is asked for, unless it is known
+         --hidden         it does not say its name, and is not in the list
+omg-wifi leave            out of the network, and into none until you want that
+omg-wifi known            the networks that this computer joins by itself
+omg-wifi forget NAME      not this one any more, and forget its password
+omg-wifi off              the radio stays off until somebody says: omg-wifi on
+
+As a service:
+omg-wifi --service
+         --firmware DIR   where the files for the chips are (/usr/lib/firmware)
+         --root DIR       use the files below DIR, for trying out"
+
+proc fail(text) { return cmd.fail(text) }
+
+proc connect(root) {
+    try { return client.Client(root) } except e { fail("the service for this does not run. To start it: admin service start wifi") }
+}
+
+# --- in words -----------------------------------------------------------------------------
+
+alloc KINDS := {"open": "no password", "wpa2": "WPA2", "wpa3": "WPA3", "wpa2/wpa3": "WPA2 and WPA3", "old": "WEP or WPA", "company": "802.1X"}
+
+proc sentence(n) {
+    if n.state == "absent" {
+        if n.adapter == "" { return "There is no adapter for Wi-Fi that OMG OS knows." }
+        if has_key(n, "firmware") { return f"{n.adapter} needs a file of its maker, which is not here: {n.firmware}" }
+        return f"{n.adapter} does not work: {n.why}."
+    }
+    alloc why := n.why == "" ? "" : f" Last: {n.why}."
+    if n.state == "starting" { return "The adapter is being switched on." }
+    if n.state == "off" { return "The radio is off. To switch it on: omg-wifi on" }
+    if n.state == "joining" { return f"Joining {n.name}." }
+    if n.state == "in" { return f"Connected with {n.name}: channel {n.channel}, {n.strength} dBm, {KINDS[n.kind]}.{why}" }
+    if n.state == "looking" { return "Looking for a network." + why }
+    if n.state == "left" { return "Not connected, because somebody has left the network." }
+    return "None of the networks that this computer knows is here." + why
+}
+
+proc show(root) {
+    alloc c := connect(root)
+    loop c.now == none { if not c.read() { fail("the service has ended") } }
+    emit sentence(c.now)
+    if c.now.state in ["absent", "off", "starting", "rests"] { return none }
+    alloc r := c.wait({"do": "look"})
+    if not has_key(r, "networks") { return none }
+    if length(r.networks) == 0 {
+        emit "No network is in reach."
+        return none
+    }
+    alloc wide := 7
+    for n in r.networks { if length(n.name) > wide { wide := length(n.name) } }
+    emit ""
+    emit f"  {str.pad_right("network", wide, " ")}  strength  protection"
+    for n in r.networks {
+        alloc note := n.now ? "" : (n.fault != "" ? f" ({n.fault})" : (n.known ? " (known)" : ""))
+        emit f"{n.now ? "*" : " "} {str.pad_right(n.name, wide, " ")}  {str.pad_left(f"{n.strength}", 4, " ")} dBm  {KINDS[n.kind]}{note}"
+    }
+    return none
+}
+
+# The network that somebody means: by its name, or by the name as it is shown.
+proc find(c, name) {
+    alloc id := bytes.to_hex(string_bytes(name))
+    alloc r := c.wait({"do": "look"})
+    if not has_key(r, "networks") { fail(r.why) }
+    for n in r.networks { if n.id == id { return n } }
+    for n in r.networks { if n.name == name { return n } }
+    return none
+}
+
+proc join(root, name, hidden) {
+    alloc c := connect(root)
+    alloc n := find(c, name)
+    if n == none and not hidden { fail(f"there is no network called {name} here. One that hides its name: omg-wifi join {name} --hidden") }
+    alloc q := {"do": "join", "id": n == none ? bytes.to_hex(string_bytes(name)) : n.id, "hidden": hidden}
+    if n != none and n.fault != "" { fail(f"{name}: {n.fault}") }
+    alloc known := n != none and n.known
+    if n == none { for k in c.wait({"do": "known"}).known { if k.id == q.id { known := true } } }
+    if not known and (n == none or n.kind != "open") {
+        q["password"] := password(name)
+        if q["password"] == "" and n == none { q["password"] := none }
+    }
+    loop true {
+        alloc r := c.wait(q)
+        if r.ok {
+            emit f"Connected with {name}."
+            return none
+        }
+        # The one that was known does not work any more.
+        if r.how != "password" or not known { fail(r.why) }
+        emit f"{r.why}."
+        known := false
+        q["password"] := password(name)
+    }
+}
+proc password(name) {
+    if cmd.is_terminal(0) { return secret.ask(f"Password of {name}: ") }
+    alloc line := stdin_readline()
+    return line == false ? "" : line
+}
+
+proc main() {
+    alloc o := {root: "", firmware: "/usr/lib/firmware", service: false, hidden: false}
+    alloc words := []
+    alloc i := 1
+    loop i < length(args) {
+        alloc a := args[i]
+        if a in ["--root", "--firmware"] {
+            i += 1
+            if i >= length(args) { fail(f"{a} needs something after it") }
+            o[a[2:]] := args[i]
+        } elif a in ["--service", "--hidden"] { o[a[2:]] := true } elif a in ["-h", "--help", "help"] {
+            emit HELP
+            return none
+        } elif a[:1] == "-" { fail(f"there is no option {a}") } else { append(words, a) }
+        i += 1
+    }
+    if o.service { return serve(o) }
+    if length(words) == 0 { return show(o.root) }
+    alloc what := words[0]
+    if what == "join" and length(words) == 2 { return join(o.root, words[1], o.hidden) }
+    if what in ["leave", "on", "off"] and length(words) == 1 { return simply(connect(o.root), {"do": what}) }
+    if what == "known" and length(words) == 1 {
+        alloc r := connect(o.root).wait({"do": "known"})
+        if not has_key(r, "known") { fail(r.why) }
+        for n in r.known { emit f"{n.name}{n.protected ? "" : " (no password)"}" }
+        return none
+    }
+    if what == "forget" and length(words) == 2 {
+        alloc c := connect(o.root)
+        alloc r := c.wait({"do": "known"})
+        if not has_key(r, "known") { fail(r.why) }
+        alloc id := bytes.to_hex(string_bytes(words[1]))
+        for n in r.known { if n.id == id or n.name == words[1] { return simply(c, {"do": "forget", "id": n.id}) } }
+        fail(f"this computer does not know a network called {words[1]}")
+    }
+    fail(f"see omg-wifi --help")
+}
+
+proc simply(c, question) {
+    alloc r := c.wait(question)
+    if not r.ok { fail(r.why) }
+    return none
+}
+
+# --- the service --------------------------------------------------------------------------
+
+proc serve(o) {
+    if o.root == "" and user_ids().uid != 0 { fail("the service runs as root") }
+    alloc use := {talk: ["/bin/omg-usb-talk"], tap: ["/bin/omg-tap"], card: "wlan0", firmware: o.firmware}
+    alloc s := service.Service({
+        socket: o.root + client.SOCKET, file: o.root + "/var/lib/wifi/networks.json", power: "/run/power",
+        mark: devices.mark, find: proc() { return adapter.find(devices.all()) }, name: adapter.name_of,
+        open: proc(found, on) { return adapter.Adapter(found, use, on) },
+        # The login service has a socket for who sits at the computer, and for nobody else.
+        may: proc(user) { return user != none and (user.uid == 0 or file_exists(f"{o.root}/run/login/{user.uid}")) },
+    })
+    loop true { s.turn(-1) }
+}
+
+# When the service crashes, its log shall say where.
+if "--service" in args { main() } else { cmd.run("omg-wifi", main) }
