@@ -20,6 +20,8 @@ On an Anbernic RG35XXSP (one Cortex-A53 at 1416 MHz, the cores through C with
 | a large commercial Game Boy Color game | 2.6 to 3.1 ms | 4.3 ms |
 
 The averages are those of stretches of 600 pictures at normal speed.
+Commit e49c7e8 was played for some minutes in other places of the same two
+games: 5.6 to 7.0 ms and 2.8 to 3.1 ms, and no picture came late.
 
 ## Test ROMs: Game Boy and Game Boy Color
 
@@ -135,7 +137,7 @@ emulators and comparing every answer.
 | MBC1 and MMM01 with several games | work, no differences found |
 | MBC7 (tilt) | works; follows the memory chip's data sheet where SameBoy does not |
 | HuC1, HuC3 with clock | work; infrared sees nothing |
-| Game Boy Camera | registers, pictures and memory work; it films a pattern, there is no lens |
+| Game Boy Camera | registers and memory work; there is no lens, photos come out white |
 | MBC6, TAMA5, chips of pirated cartridges | **missing** |
 | GBA: SRAM, flash 64 and 128 KB, EEPROM 512 bytes and 8 KB | work, no differences found |
 | GBA: clock, light, gyro, tilt, rumble | work; the clock differs from mGBA in the PM flag of the 12-hour mode |
