@@ -1,0 +1,333 @@
+;;;omg
+
+# tools/apps/gameboy/screen.omg
+#
+# The picture of the console as a widget, and what holds it.
+#
+#     alloc s := screen.Screen("The game")
+#     s.show_picture(machine.fb(), 160, 144)      # 0xRRGGBB for each pixel
+#
+# A picture is as large as there is room for. Where one pixel of the console
+# does not become a whole number of pixels, only the edges between two of them
+# are mixed, so it stays sharp and all of them look equally large. `whole` takes
+# whole numbers only, with more black around it.
+#
+# Sixty times a second is often: only the rows that have changed are made
+# again, and they go to the window at once (Window.show_pixels).
+
+import "../../draw/canvas.omg" as canvas
+import "../../ui/core.omg" as core
+import "../../ui/theme.omg" as theme
+
+alloc AROUND := 0xFF000000             # the colour beside the picture
+
+# The compiler is certain what these hold, and is much faster with them.
+alloc OUT := bytes_repeat(0, 0)        # the picture as it is shown, four bytes for each pixel, blue first
+alloc UP := bytes_repeat(0, 0)         # one row of the console, as wide as it is shown
+alloc DOWN := bytes_repeat(0, 0)       # the row below it
+alloc LAST := [0]                      # what the console showed last
+alloc COLS := [0]                      # for each column that is shown: a column of the console * 512 + how much of the next one
+
+class Screen extends core.Widget {
+    alloc role := "img"
+    alloc grow := 1
+    alloc focusable := true
+    alloc holds := true
+    alloc whole := false
+    alloc above := 0                   # rows at the upper and at the lower end that something else lies over
+    alloc below := 0
+    alloc on_key := none               # proc(name, held, code, down) -> was it for the game?
+    alloc on_move := none
+    alloc on_double := none
+    alloc hidden := false              # the pointer
+
+    proc init(name) {
+        super.init()
+        self.name := name
+        self.from := [0, 0]            # the size of the console's picture
+        self.box := [0, 0, 0, 0]       # where it is shown, in the widget
+        self.rows := []                # like COLS
+        self.first := []               # for each row of the console the first one that shows some of it
+    }
+
+    proc wide() { return [theme.px(160), theme.px(640)] }
+    proc tall(w) { return [theme.px(144), theme.px(576)] }
+
+    proc put(x, y, w, h) {
+        alloc other := w != self.w or h != self.h
+        super.put(x, y, w, h)
+        if other { self.fit() }
+        return none
+    }
+
+    # Work out where the picture goes.
+    proc fit() {
+        alloc [sw, sh] := self.from
+        if sw == 0 or self.w <= 0 or self.h <= 0 {
+            self.box := [0, 0, 0, 0]
+            return none
+        }
+        alloc w := self.w
+        alloc h := w * sh // sw
+        if h > self.h {
+            h := self.h
+            w := h * sw // sh
+        }
+        alloc n := w // sw
+        # so near to a whole number that it looks better as one
+        if n >= 1 and (self.whole or w - n * sw < sw // 20) {
+            w := n * sw
+            h := n * sh
+        }
+        if w < 1 { w := 1 }
+        if h < 1 { h := 1 }
+        self.box := [(self.w - w) // 2, (self.h - h) // 2, w, h]
+        COLS := places(sw, w)
+        self.rows := places(sh, h)
+        self.first := list_repeat(h, sh + 1)
+        for y in 0..h {
+            alloc i := h - 1 - y
+            alloc v := self.rows[i]
+            self.first[v >> 9] := i
+            if (v & 511) != 0 { self.first[(v >> 9) + 1] := i }
+        }
+        if length(OUT) != w * h * 4 { OUT := bytes_repeat(255, w * h * 4) }
+        UP := bytes_repeat(255, w * 4)
+        DOWN := bytes_repeat(255, w * 4)
+        self.make(0, sh)
+        return none
+    }
+
+    # What the console shows now. The list may be used again after this.
+    proc show_picture(fb, w, h) {
+        if w != self.from[0] or h != self.from[1] {
+            self.from := [w, h]
+            LAST := list_repeat(0, w * h)
+            keep(fb, 0, w * h)
+            self.fit()
+            return self.damage()
+        }
+        # the first and the last row that is another one
+        alloc a := 0
+        alloc n := w * h
+        loop a < n and LAST[a] == fb[a] { a += 1 }
+        if a == n { return none }
+        alloc b := n - 1
+        loop LAST[b] == fb[b] { b -= 1 }
+        a := a // w
+        b := b // w + 1
+        keep(fb, a * w, b * w)
+        if self.win == none or self.box[2] == 0 { return none }
+        alloc [from, to] := self.make(a, b)
+        alloc [bx, by, bw, bh] := self.box
+        # what something else lies over is only drawn with that
+        alloc y0 := core.most_of(from, self.above - by)
+        alloc y1 := core.least_of(to, self.h - self.below - by)
+        if y1 > y0 {
+            alloc part := y0 == 0 and y1 == bh ? OUT : OUT[y0 * bw * 4:y1 * bw * 4]
+            self.win.show_pixels(part, bw, y1 - y0, self.x + bx, self.y + by + y0)
+        }
+        return none
+    }
+
+    # Make the rows again that show the rows a to b of the console: which ones.
+    proc make(a, b) {
+        alloc [sw, sh] := self.from
+        alloc w := self.box[2]
+        alloc h := self.box[3]
+        alloc rows := self.rows
+        alloc y := self.first[a]
+        alloc from := y
+        alloc in_up := -1
+        alloc in_down := -1
+        alloc wide := w * 4
+        loop y < h and rows[y] >> 9 < b {
+            alloc row := rows[y] >> 9
+            alloc mix := rows[y] & 511
+            if row != in_up {
+                if row == in_down { [UP, DOWN] := [DOWN, UP] } else { stretch(row * sw, w, true) }
+                in_up := row
+                in_down := -1
+            }
+            if mix == 0 {
+                bytes_copy(UP, 0, OUT, y * wide, wide)
+            } else {
+                if in_down != row + 1 {
+                    stretch((row + 1) * sw, w, false)
+                    in_down := row + 1
+                }
+                blend(y * wide, w, mix)
+            }
+            y += 1
+        }
+        return [from, y]
+    }
+
+    proc paint() {
+        alloc [x, y, w, h] := self.box
+        if w == 0 or self.from[0] == 0 { return canvas.fill(self.x, self.y, self.w, self.h, AROUND) }
+        canvas.fill(self.x, self.y, self.w, y, AROUND)
+        canvas.fill(self.x, self.y + y + h, self.w, self.h - y - h, AROUND)
+        canvas.fill(self.x, self.y + y, x, h, AROUND)
+        canvas.fill(self.x + x + w, self.y + y, self.w - x - w, h, AROUND)
+        return copy(w, h, self.x + x, self.y + y)
+    }
+
+    # --- the user ---
+
+    proc key_down(name, held, code) { return self.on_key != none and self.on_key(name, held, code, true) }
+    proc key_up(name, code) { return self.on_key == none ? none : self.on_key(name, 0, code, false) }
+    proc press(x, y, button, clicks, held) {
+        if button == 1 and clicks == 2 and self.on_double != none { self.on_double() }
+        return button == 1
+    }
+    proc moved(x, y) {
+        if self.on_move != none { self.on_move(y) }
+        return none
+    }
+    proc pointer(x, y) { return self.hidden ? "none" : "arrow" }
+    # The picture says by itself that it has the keyboard.
+    proc ringed() { return false }
+}
+
+# For each of `to` pixels: which of the `from` ones it shows, * 512, and how
+# much of the next one there is in it, in parts of 256. Only where the edge
+# between two falls inside a pixel is that not 0.
+proc places(from, to) {
+    alloc out := []
+    for x in 0..to {
+        # its left and its right edge, in parts of 1 / to
+        alloc a := x * from
+        alloc b := a + from
+        alloc at := a // to
+        alloc edge := (at + 1) * to
+        alloc mix := 0
+        if from > to {
+            # smaller than it is: the two that are nearest to its middle
+            alloc middle := (a + b) * 128 // to - 128
+            if middle < 0 { middle := 0 }
+            at := middle >> 8
+            mix := middle & 255
+        } elif b > edge { mix := (b - edge) * 256 // from }
+        if at >= from - 1 {
+            at := from - 1
+            mix := 0
+        }
+        append(out, at << 9 | mix)
+    }
+    return out
+}
+
+proc keep(fb, from, to) {
+    alloc i := from
+    loop i < to {
+        LAST[i] := fb[i]
+        i += 1
+    }
+    return none
+}
+
+# The row of the console that begins at `at`, as wide as it is shown.
+proc stretch(at, w, up) {
+    # into a list whose kind the compiler knows
+    if not up { [UP, DOWN] := [DOWN, UP] }
+    alloc o := 0
+    alloc x := 0
+    loop x < w {
+        alloc c := COLS[x]
+        alloc v := LAST[at + (c >> 9)]
+        alloc mix := c & 511
+        if mix != 0 {
+            alloc u := LAST[at + (c >> 9) + 1]
+            v := ((v & 0xFF00FF) * (256 - mix) + (u & 0xFF00FF) * mix >> 8) & 0xFF00FF | ((v & 0xFF00) * (256 - mix) + (u & 0xFF00) * mix >> 8) & 0xFF00
+        }
+        UP[o] := v & 255
+        UP[o + 1] := v >> 8 & 255
+        UP[o + 2] := v >> 16 & 255
+        UP[o + 3] := 255
+        o += 4
+        x += 1
+    }
+    if not up { [UP, DOWN] := [DOWN, UP] }
+    return none
+}
+proc blend(o, w, mix) {
+    alloc i := 0
+    alloc end := w * 4
+    alloc less := 256 - mix
+    loop i < end {
+        alloc v := UP[i] | UP[i + 1] << 8 | UP[i + 2] << 16 | UP[i + 3] << 24
+        alloc u := DOWN[i] | DOWN[i + 1] << 8 | DOWN[i + 2] << 16 | DOWN[i + 3] << 24
+        v := ((v & 0xFF00FF) * less + (u & 0xFF00FF) * mix >> 8) & 0xFF00FF | ((v & 0xFF00) * less + (u & 0xFF00) * mix >> 8) & 0xFF00
+        OUT[o] := v & 255
+        OUT[o + 1] := v >> 8 & 255
+        OUT[o + 2] := v >> 16 & 255
+        OUT[o + 3] := 255
+        i += 4
+        o += 4
+    }
+    return none
+}
+
+# The picture into what is drawn into, inside of its clip.
+proc copy(w, h, x, y) {
+    alloc clip := canvas.get_clip()
+    alloc px := canvas.pixels()
+    alloc cw := canvas.width()
+    alloc x0 := core.most_of(x, clip[0])
+    alloc x1 := core.least_of(x + w, clip[2])
+    alloc y0 := core.most_of(y, clip[1])
+    alloc y1 := core.least_of(y + h, clip[3])
+    for row in y0..y1 {
+        alloc i := ((row - y) * w + x0 - x) * 4
+        alloc o := row * cw + x0
+        alloc end := o + x1 - x0
+        loop o < end {
+            px[o] := OUT[i] | OUT[i + 1] << 8 | OUT[i + 2] << 16 | OUT[i + 3] << 24
+            i += 4
+            o += 1
+        }
+    }
+    return none
+}
+
+# The menus above, the game or the list of games in the middle, and a line that
+# says things below. When the game fills the screen, the menus and the line lie
+# over it, and are only there while somebody needs them.
+class Stage extends core.Widget {
+    alloc grow := 1
+    alloc full := false
+
+    proc init(bar, game, list, line) {
+        super.init()
+        self.bar := bar
+        self.game := game
+        self.list := list
+        self.line := line
+        self.kids := [list, game, bar, line]
+    }
+    proc wide() {
+        alloc a := self.game.widths()
+        alloc b := self.bar.widths()
+        return [core.most_of(a[0], b[0]), core.most_of(a[1], b[1])]
+    }
+    proc tall(w) {
+        alloc a := self.game.heights(w)
+        alloc b := self.bar.heights(w)[1] + self.line.heights(w)[1]
+        return [a[0] + b, a[1] + b]
+    }
+    proc arrange() {
+        alloc top := self.bar.shown ? self.bar.heights(self.w)[1] : 0
+        alloc low := self.line.shown ? self.line.heights(self.w)[1] : 0
+        if self.bar.shown { self.bar.put(self.x, self.y, self.w, top) }
+        if self.line.shown { self.line.put(self.x, self.y + self.h - low, self.w, low) }
+        alloc over := self.full and self.game.shown
+        self.game.above := over ? top : 0
+        self.game.below := over ? low : 0
+        alloc y := over ? self.y : self.y + top
+        alloc h := core.most_of(1, over ? self.h : self.h - top - low)
+        if self.game.shown { self.game.put(self.x, y, self.w, h) }
+        if self.list.shown { self.list.put(self.x, y, self.w, h) }
+        return none
+    }
+}
