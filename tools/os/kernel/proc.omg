@@ -652,6 +652,7 @@ proc elf_linker(f, b) {
 
 # Open a file to run it.
 proc prog_open(dir, path) {
+    if path_made_up(path) and (dev_find(path) > 0 or text_mode(path) >= 0) { return 0 - EACCES }
     fs_enter()
     alloc r := fs_find(dir, path)
     if r >= 0 {
@@ -820,7 +821,8 @@ alloc ARGS_LINKER      := 72              # where its dynamic linker is, or 0
 alloc ARGS_START       := 80              # where it really starts: there, or at ARGS_ENTRY
 alloc ARGS_FILE        := 88              # the path of the program, and whose user it runs as
 alloc ARGS_OWNER       := 96
-alloc ARGS_SIZE        := 104
+alloc ARGS_SCRIPT      := 104             # the path of the script that this program is to run, or 0
+alloc ARGS_SIZE        := 112
 
 alloc ARGS_MAX         := 131072          # bytes
 alloc ARGS_MAX_COUNT   := 4096
@@ -912,6 +914,121 @@ proc args_add_from_user(a, space, uvec) {
         __poke64(a + ARGS_USED, used + n + 1)
     }
     return 0
+}
+
+# === Scripts ================================================================
+
+# A file that begins with "#!" names the program that is to run it, and maybe one argument
+# for that: "#!/usr/bin/env python3". As on Linux, only the first 255 bytes count.
+alloc SCRIPT_LINE      := 255
+alloc SCRIPT_DEEP      := 5               # the program can be a script, too
+
+proc is_blank(c) {
+    return c == 32 or c == 9
+}
+
+# `path` is no program. If it is a script, `a` becomes what its program is started with:
+# the name of that, the argument in the script, the path, and what there was but for the
+# first. `out` (PATH_MAX bytes) is the path of the program then. Returns 0, or an error.
+proc script_args(p, path, a, out) {
+    alloc f := prog_open(__peek64(p + P_CWD), path)
+    if f < 0 {
+        return f
+    }
+    alloc line := kcalloc(SCRIPT_LINE + 1)
+    alloc n := 0 - ENOMEM
+    if line != 0 { n := of_move(f, 0, 0, line, SCRIPT_LINE, OF_READ, 0) }
+    of_put(f)
+    alloc r := n
+    if n >= 0 { r := script_put(path, a, out, line, n) }
+    kfree(line)
+    if r == 0 { r := link_follow(p, out, 1) }
+    return r
+}
+
+proc script_put(path, a, out, line, n) {
+    if n < 2 or __peek8(line) != 35 or __peek8(line + 1) != 33 {
+        return 0 - ENOEXEC
+    }
+    alloc end := 2
+    loop end < n and __peek8(line + end) != 10 { end += 1 }
+    alloc has_end := end < n
+    alloc name := 2
+    loop name < end and is_blank(__peek8(line + name)) { name += 1 }
+    alloc over := name
+    loop over < end and is_blank(__peek8(line + over)) == 0 and __peek8(line + over) != 0 { over += 1 }
+    if has_end == 0 and over == name and n < SCRIPT_LINE {
+        return 0 - EACCES
+    }
+    if over == name or (has_end == 0 and over == SCRIPT_LINE) {
+        return 0 - ENOEXEC                      # nothing, or who knows how it goes on
+    }
+    alloc word := over
+    loop word < end and is_blank(__peek8(line + word)) { word += 1 }
+    loop has_end and end > word and is_blank(__peek8(line + end - 1)) { end -= 1 }
+    __poke8(line + over, 0)
+    __poke8(line + end, 0)
+    cstr_copy(out, line + name, PATH_MAX)
+
+    alloc cap := __peek64(a + ARGS_CAP)
+    alloc old := __peek64(a + ARGS_TEXT)
+    alloc text := kmalloc(cap)
+    if text == 0 {
+        return 0 - ENOMEM
+    }
+    alloc rest := cstr_len(old) + 1             # the first argument goes away
+    alloc left := __peek64(a + ARGS_USED) - rest
+    alloc count := __peek64(a + ARGS_COUNT) + 1
+    alloc arg := cstr_len(line + word)
+    alloc used := (over - name + 1) + (arg > 0 ? arg + 1 : 0) + cstr_len(path) + 1
+    if used + left > cap {
+        kfree(text)
+        return 0 - E2BIG
+    }
+    alloc at := cstr_copy(text, line + name, cap) + 1
+    if arg > 0 {
+        at += cstr_copy(text + at, line + word, cap - at) + 1
+        count += 1
+    }
+    at += cstr_copy(text + at, path, cap - at) + 1
+    __memcpy(text + at, old + rest, left)
+    kfree(old)
+    __poke64(a + ARGS_TEXT, text)
+    __poke64(a + ARGS_USED, at + left)
+    __poke64(a + ARGS_COUNT, count)
+    return 0
+}
+
+# execve for programs and scripts.
+proc proc_exec_any(p, frame, path, a) {
+    alloc r := proc_exec(p, frame, path, a)
+    if r != 0 - ENOEXEC {
+        return r
+    }
+    # What there is of paths takes turns in these two.
+    alloc paths := kmalloc(PATH_MAX * 3)
+    if paths == 0 {
+        return 0 - ENOMEM
+    }
+    alloc first := paths + PATH_MAX * 2
+    cstr_copy(first, path, PATH_MAX)
+    alloc now := first
+    alloc deep := 0
+    loop r == 0 - ENOEXEC {
+        alloc next := (deep & 1) == 0 ? paths : paths + PATH_MAX
+        r := script_args(p, now, a, next)
+        if r < 0 { break }
+        deep += 1
+        if deep > SCRIPT_DEEP {
+            r := 0 - ELOOP
+            break
+        }
+        now := next
+        __poke64(a + ARGS_SCRIPT, first)
+        r := proc_exec(p, frame, now, a)
+    }
+    kfree(paths)
+    return r
 }
 
 # Build the stack a program starts with: the argument count, pointers to the
@@ -1366,7 +1483,8 @@ proc proc_exec(p, frame, path, a) {
         space := fs_full_path(__peek64(p + P_CWD), path, full, PATH_MAX)
         if space > 0 {
             kept := path_keep(full)
-            space := kept != 0 ? proc_load(f, a, full, p) : 0 - ENOMEM
+            alloc script := __peek64(a + ARGS_SCRIPT)
+            space := kept != 0 ? proc_load(f, a, script != 0 ? script : full, p) : 0 - ENOMEM
         }
         kfree(full)
     }
@@ -1399,6 +1517,7 @@ proc proc_exec(p, frame, path, a) {
     cpu_fxrstor(__peek64(p + P_FX))
     alloc old_path := __peek64(p + P_PATH)
     __poke64(p + P_PATH, kept)
+    if __peek64(a + ARGS_SCRIPT) != 0 { path := __peek64(a + ARGS_SCRIPT) }    # it is called as the script
     cstr_copy(s + TASK_NAME, path_leaf(path), 24)
     cstr_copy(p + P_NAME, path_leaf(path), 16)
     user_exec(p)
