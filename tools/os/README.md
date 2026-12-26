@@ -288,6 +288,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/procfd.omg`](kernel/procfd.omg) | The open files and the memory of a program in `/proc/N/fd` and `/proc/N/maps`, and `/dev/fd`, `/dev/stdin` and so on |
 | [`tools/os/kernel/nettab.omg`](kernel/nettab.omg) | Those of them that tell about the network: open sockets, routes, neighbours, addresses |
 | [`tools/os/kernel/counters.omg`](kernel/counters.omg) | And about what has happened there how often, for `netstat -s`, `nstat` and `ss -s` |
+| [`tools/os/kernel/sysctl.omg`](kernel/sysctl.omg) | The settings of the network that root can change in `/proc/sys/net` |
 | [`tools/os/kernel/listing.omg`](kernel/listing.omg) | The directories of all these files |
 | [`tools/os/kernel/local.omg`](kernel/local.omg) | Sockets between programs on the same machine |
 | [`tools/os/kernel/rights.omg`](kernel/rights.omg) | Open files that programs hand to each other through these, and who has sent something |
@@ -373,6 +374,15 @@ dns 2001:db8::53
 ```
 
 With an IPv6 address in the file the kernel makes up none, but keeps the one for this network. `ipv6 off` switches all of it off. A program that asks for a name gets an IPv6 address first when there is one and the machine has a way out for it.
+
+How the network behaves is in the files of `/proc/sys/net`, which have the names, the values and the limits that they have on Linux: how large the buffers of a socket may be, which ports are given away, how often and how long TCP tries again, which port is the first that everybody may listen on, whether anybody gets an answer to `ping`. Everybody can read them, and root can change them, with the `sysctl` of Linux or by hand; a change counts from then on and until the machine is switched off:
+
+```
+echo 1024 > /proc/sys/net/core/somaxconn
+echo "40000 49999" > /proc/sys/net/ipv4/ip_local_port_range
+```
+
+There are only the files that do something here. A few say what cannot be changed, and take only the value that they have: this kernel sends no packets on from one network to another (`ip_forward`), has no TCP time stamps, and does not answer a `ping` to everybody.
 
 Programs can read `/proc/net/status`, which has a word and its value on each line:
 
@@ -600,7 +610,7 @@ User 0 is root, who may do everything. The kernel starts `/bin/init` and all pro
 
 What makes up root's power are 41 single rights, the capabilities of Linux, and a program can give up those that it does not need. A server that listens on port 80 and does nothing else as root keeps `CAP_NET_BIND_SERVICE`; whoever breaks into it then has no more than that. Each thread has the five sets of Linux (effective, permitted, inheritable, bounding, ambient), with its rules for `capset`, `setuid`, `PR_SET_KEEPCAPS`, the "securebits" and starting other programs, and `/proc/PID/status` shows them. `setpriv` and `capsh` work. A program that an ordinary user starts has only the ambient ones, because files have no capabilities here. Not every right has something to do here: there are no kernel modules to load, for one.
 
-Only root can mount disks, write to `/proc/sysrq-trigger`, `/proc/sys/vm/drop_caches`, `/proc/sys/vm/overcommit_memory`, `/proc/sys/kernel/yama/ptrace_scope` and `/dev/kmsg`, and listen on ports below 1024. The screen, the keyboard and the mouse are for root and group 44, a new pseudo terminal for the user who made it. The kernel does not know the names of users and groups; programs look them up in `/etc/passwd` and `/etc/group`. There are no limits on how much memory, disk or processor time a user may take, and no access control lists.
+Only root can mount disks, write to `/proc/sysrq-trigger`, `/proc/sys/vm/drop_caches`, `/proc/sys/vm/overcommit_memory`, `/proc/sys/kernel/yama/ptrace_scope`, the settings in `/proc/sys/net` and `/dev/kmsg`, and listen on ports below 1024. The screen, the keyboard and the mouse are for root and group 44, a new pseudo terminal for the user who made it. The kernel does not know the names of users and groups; programs look them up in `/etc/passwd` and `/etc/group`. There are no limits on how much memory, disk or processor time a user may take, and no access control lists.
 
 The time of the last change of a file is kept with nanoseconds, from the year 1697 to 2242. The time of the last access is not kept.
 
