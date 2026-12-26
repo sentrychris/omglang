@@ -1,0 +1,290 @@
+;;;omg
+
+# tools/wifi/lib/security.omg
+#
+# Who may join a network and with which keys: what an access point says about that (the element
+# RSN), and the handshake in which it and we agree on keys once we have joined (IEEE 802.11,
+# 12.7.6). Both know a main key: from the password with WPA2, from sae.omg with WPA3. Each says
+# a random number, and the keys for this one time come out of all of it, so that nothing that
+# somebody has recorded helps later (except with WPA2, for whoever learns the password).
+#
+# What is too old to protect anybody is not here: WEP and the first WPA. A network whose frames
+# for everybody still use the cipher of the first WPA (TKIP) can be joined, because many boxes
+# at home are set to "WPA/WPA2", and those frames are opened by tkip.omg.
+
+import "../../browser/sha.omg" as sha
+import "../../lib/pbkdf2.omg" as pbkdf2
+import "../../lib/aes.omg" as aes
+import "std/bytes" as bytes
+import "std/crypto" as crypto
+import "ccmp.omg" as ccmp
+import "frames.omg" as frames
+import "sae.omg" as sae
+
+alloc OURS := to_bytes([0x00, 0x0F, 0xAC])     # who has given the numbers below
+
+alloc TKIP := 2
+alloc CCMP := 4
+alloc PROOFS := 6                       # AES-CMAC, for management frames
+
+alloc PSK := 2                          # WPA2
+alloc PSK_NEW := 6                      # the same with SHA-256
+alloc SAE := 8                          # WPA3
+
+# In the abilities.
+alloc MUST_PROTECT := 0x40              # management frames
+alloc CAN_PROTECT := 0x80
+
+# --- what the network wants ---------------------------------------------------------
+
+proc _suite(b, at) { return b[at:at + 3] == OURS ? b[at + 3] : -1 }
+
+# {all, pair, how, able, proofs}: the ciphers for everybody and for two, the ways to join, the
+# abilities, and the cipher for proofs. What is left out at the end has its usual value.
+proc read(b) {
+    if b == none or length(b) < 2 or bytes.read_u16_le(b, 0) != 1 { return none }
+    alloc out := {all: CCMP, pair: [CCMP], how: [1], able: 0, proofs: PROOFS}
+    if length(b) < 6 { return out }
+    out.all := _suite(b, 2)
+    alloc at := 6
+    for name in ["pair", "how"] {
+        if at + 2 > length(b) { return out }
+        alloc n := bytes.read_u16_le(b, at)
+        if n == 0 or at + 2 + 4 * n > length(b) { return none }
+        out[name] := [_suite(b, at + 2 + 4 * i) for i in 0..n]
+        at += 2 + 4 * n
+    }
+    if at + 2 > length(b) { return out }
+    out.able := bytes.read_u16_le(b, at)
+    at += 2
+    if at + 2 > length(b) { return out }
+    at += 2 + 16 * bytes.read_u16_le(b, at)
+    if at + 4 <= length(b) { out.proofs := _suite(b, at) }
+    return out
+}
+
+# What kind of network it is, in one word: "open", "wpa2", "wpa3", "wpa2/wpa3", "company" (each
+# person has a name and a password of their own, which this cannot do), or "old" (what protects it is broken).
+proc kind(net) {
+    alloc r := read(net.rsn)
+    if r == none { return net.private ? "old" : "open" }
+    if not (CCMP in r.pair) or not (r.all == CCMP or r.all == TKIP) { return "old" }
+    alloc two := PSK in r.how or PSK_NEW in r.how
+    alloc three := SAE in r.how
+    if two or three { return two and three ? "wpa2/wpa3" : (two ? "wpa2" : "wpa3") }
+    return "company"
+}
+
+# The way we take, the newest that both know, or none. `text`: the password is there as text,
+# and not only as the key that WPA2 makes of it.
+proc choose(net, text) {
+    alloc r := read(net.rsn)
+    alloc k := kind(net)
+    if r == none or k == "old" or k == "company" { return none }
+    alloc able := r.able & CAN_PROTECT != 0
+    alloc how := SAE in r.how and able and text ? SAE : (PSK_NEW in r.how and able ? PSK_NEW : (PSK in r.how and r.able & MUST_PROTECT == 0 ? PSK : 0))
+    if how == 0 and PSK_NEW in r.how { how := PSK_NEW }
+    if how == 0 { return none }
+    alloc protect := able and r.proofs == PROOFS
+    if r.able & MUST_PROTECT != 0 and not protect { return none }
+    if how == SAE and not protect { return none }
+    return {how: how, all: r.all, protect: protect}
+}
+
+# And the element that says so.
+proc element(way) {
+    alloc able := way.protect ? (CAN_PROTECT | (way.how == SAE ? MUST_PROTECT : 0)) : 0
+    alloc b := bytes.u16_le(1) + OURS + to_bytes([way.all, 1, 0]) + OURS + to_bytes([CCMP, 1, 0]) + OURS + to_bytes([way.how]) + bytes.u16_le(able)
+    if way.protect { b := b + to_bytes([0, 0]) + OURS + to_bytes([PROOFS]) }
+    return frames.element(frames.E_RSN, b)
+}
+
+# --- keys ---------------------------------------------------------------------------
+
+# The main key of WPA2. It takes a moment, on purpose, and is the same each time.
+proc main_key(password, name) { return pbkdf2.derive("sha1", password, name, 4096, 32) }
+
+proc _lower(a, b) {
+    for i in 0..length(a) { if a[i] != b[i] { return a[i] < b[i] ? a + b : b + a } }
+    return a + b
+}
+
+proc _pair_keys(how, main, about) {
+    alloc label := "Pairwise key expansion"
+    if how != PSK { return sae.kdf(main, label, about, 48) }
+    alloc out := to_bytes([])
+    for i in 0..3 { out := out + sha1_with(main, string_bytes(label) + to_bytes([0]) + about + to_bytes([i])) }
+    return out[:48]
+}
+
+proc sha1_with(key, b) {
+    alloc [inner, outer] := [bytes_repeat(0x36, 64), bytes_repeat(0x5C, 64)]
+    if length(key) > 64 { key := sha.sha1(key) }
+    for i, v in key {
+        inner[i] := v ^ 0x36
+        outer[i] := v ^ 0x5C
+    }
+    return sha.sha1(outer + sha.sha1(inner + b))
+}
+
+# --- the handshake ------------------------------------------------------------------
+#
+# Its messages are Ethernet frames of a kind of their own. Behind 4 bytes (version, kind 3, length) comes
+#
+#   0  2, for the kind of keys       1  about (2)        3  length of the key (2)
+#   5  number, which only goes up (8)                   13  a random number (32)
+#   45  (16)                         61  where frames for everybody are (8)
+#   77  a proof of the whole (16)    93  how much follows (2), locked if `about` says so
+#
+# In this protocol, numbers have their highest byte first.
+
+alloc KIND := to_bytes([0x88, 0x8E])
+alloc PAIR := 0x0008
+alloc INSTALL := 0x0040
+alloc ACK := 0x0080
+alloc PROOF := 0x0100
+alloc SECURE := 0x0200
+alloc LOCKED := 0x1000
+
+class Handshake {
+    # `main` is the main key, `way` from choose(), `said` the elements about security that we
+    # have sent, and `heard` those of the access point's beacon: [RSN, RSNX]. `on` has
+    #   say(b)                             send this to the access point, locked if there is a key
+    #   give_pair(key)                     the key for the two of us, 16 bytes
+    #   give_all(which, key, number)       one for everybody: the last frame had this number
+    #   give_proofs(which, key, number)    and one for proofs of management frames
+    proc init(main, way, us, them, said, heard, on) {
+        self.main := main
+        self.way := way
+        self.us := us
+        self.them := them
+        self.said := said
+        self.heard := heard
+        self.on := on
+        self.ours := random_bytes(32)
+        self.theirs := none
+        self.keys := none               # those of the handshake that is going on
+        self.last := -1                 # the number of the last message with a good proof
+        self.has := none                # the pair key that is in use
+        self.done := false
+        self.wrong := 0                 # how often it has asked again: then our password is wrong
+        # Which ones for everybody are in use. None is put in twice: its numbers would begin
+        # again, and then old frames would count as new ones (CVE-2017-13080).
+        self.kept := {}
+    }
+
+    # A message from the access point. Returns none, or why this cannot go on.
+    proc message(b) {
+        if length(b) < 4 + 95 or b[1] != 3 { return none }
+        alloc n := bytes.read_u16_be(b, 2)
+        if n < 95 or length(b) < 4 + n { return none }
+        b := b[:4 + n]
+        if b[4] != 2 { return none }
+        alloc about := bytes.read_u16_be(b, 5)
+        alloc number := bytes.read_u64_be(b, 9)
+        alloc more := bytes.read_u16_be(b, 4 + 93)
+        if 4 + 95 + more > length(b) or about & ACK == 0 { return none }
+        if about & PROOF == 0 {
+            if about & PAIR != 0 and not self.done { return self._first(b, number) }
+            return none
+        }
+        if self.keys == none or number <= self.last { return none }
+        if not self._proven(b) { return none }
+        self.last := number
+        alloc data := b[4 + 95:4 + 95 + more]
+        if about & LOCKED != 0 { data := ccmp.unwrap(data, self.keys[16:32]) } elif more > 0 { data := none }
+        if data == none { return "the keys of the access point cannot be read" }
+        return about & PAIR != 0 ? self._third(b, about, number, data) : self._group(number, data)
+    }
+
+    # 1: its random number. We answer with ours, and from here on both know the keys.
+    proc _first(b, number) {
+        self.wrong += 1
+        if self.wrong > 3 { return "the password is wrong" }
+        self.theirs := b[17:49]
+        self.keys := _pair_keys(self.way.how, self.main, _lower(self.us, self.them) + _lower(self.ours, self.theirs))
+        self._answer(PAIR, number, self.ours, self.said)
+        return none
+    }
+
+    # 3: it knows the main key as well, and here are the keys for everybody. What it says about
+    # itself has to be the same as in its beacons, or somebody has tried to have us take a
+    # weaker way.
+    proc _third(b, about, number, data) {
+        if about & INSTALL == 0 or b[17:49] != self.theirs { return none }
+        alloc all := frames.elements(data, 0)
+        if frames.find(all, frames.E_RSN) != self.heard[0] or frames.find(all, frames.E_RSNX) != self.heard[1] { return "the access point is not the one that it said it was" }
+        alloc given := _given(all)
+        if given.all == none or (self.way.protect and given.proofs == none) { return "the access point keeps a key back" }
+        self._answer(PAIR | SECURE, number, bytes_repeat(0, 32), to_bytes([]))
+        if self.has != self.keys[32:48] {
+            self.has := self.keys[32:48]
+            self.on.give_pair(self.has)
+        }
+        self._take(given, b[4 + 61:4 + 69])
+        self.done := true
+        self.wrong := 0
+        return none
+    }
+
+    # Later: new keys for everybody.
+    proc _group(number, data) {
+        if not self.done { return none }
+        self._answer(SECURE, number, bytes_repeat(0, 32), to_bytes([]))
+        self._take(_given(frames.elements(data, 0)), bytes_repeat(0, 8))
+        return none
+    }
+
+    proc _take(given, number) {
+        if given.all != none { self._keep("all", given.all[0], given.all[1], bytes.read_u64_le(number, 0) & 0xFFFFFFFFFFFF) }
+        if given.proofs != none and self.way.protect { self._keep("proofs", given.proofs[0], given.proofs[2], given.proofs[1]) }
+        return none
+    }
+    proc _keep(what, which, key, number) {
+        alloc name := f"{what} {which}"
+        if has_key(self.kept, name) and self.kept[name] == key { return none }
+        self.kept[name] := key
+        return what == "all" ? self.on.give_all(which, key, number) : self.on.give_proofs(which, key, number)
+    }
+
+    proc _proven(b) {
+        alloc proof := b[4 + 77:4 + 93]
+        for i in 0..16 { b[4 + 77 + i] := 0 }
+        return crypto.constant_time_eq(self._proof(b), proof)
+    }
+    proc _proof(b) {
+        alloc k := self.keys[:16]
+        if self.way.how == PSK { return sha1_with(k, b)[:16] }
+        return ccmp.cmac(aes.key(k, 0, 16).there, b)
+    }
+
+    proc _answer(about, number, random, data) {
+        alloc version := self.way.how == PSK ? 2 : (self.way.how == PSK_NEW ? 3 : 0)
+        alloc b := bytes_repeat(0, 4 + 95)
+        b[0] := 1
+        b[1] := 3
+        bytes.write_u16_be(b, 2, 95 + length(data))
+        b[4] := 2
+        bytes.write_u16_be(b, 5, about | version | PROOF)
+        bytes.write_u64_be(b, 9, number)
+        bytes_copy(random, 0, b, 17, 32)
+        bytes.write_u16_be(b, 4 + 93, length(data))
+        b := b + data
+        bytes_copy(self._proof(b), 0, b, 4 + 77, 16)
+        return self.on.say(b)
+    }
+}
+
+# The keys for everybody in the third message and later: [which, key], and [which, number, key].
+proc _given(all) {
+    alloc out := {all: none, proofs: none}
+    for e in all {
+        if e[0] != frames.E_VENDOR or length(e[1]) < 4 or e[1][:3] != OURS { continue }
+        alloc b := e[1][4:]
+        if e[1][3] == 1 and (length(b) == 2 + 16 or length(b) == 2 + 32) { out.all := [b[0] & 3, b[2:]] }
+        if e[1][3] == 9 and length(b) == 8 + 16 {
+            out.proofs := [bytes.read_u16_le(b, 0), bytes.read_u32_le(b, 2) | (bytes.read_u16_le(b, 6) << 32), b[8:]]
+        }
+    }
+    return out
+}
