@@ -1,0 +1,328 @@
+;;;omg
+
+# tools/wifi/service.omg
+#
+# The service omg-wifi: waits for an adapter, keeps the computer in a network with it
+# (lib/keeper.omg), and does what programs ask for on the socket /run/wifi, a line of JSON for
+# each thing. Whoever connects hears how it is, at once and at each change:
+#
+#   {"adapter": "Ralink 802.11 n WLAN (MediaTek MT7601U)", "on": true, "state": "in",
+#    "id": "486f6d65", "name": "Home", "strength": -51, "channel": 6, "kind": "wpa2", "why": ""}
+#
+# `adapter` is "" when there is none. `state` is
+#   "absent"    no adapter, or none that works: `why`, and `firmware` when only that file is missing
+#   "starting"  there is one, and it is being switched on
+#   "off"       the radio is off because somebody wanted that
+#   "looking", "joining", "in"
+#   "none"      no network that we know is here
+#   "left"      somebody has left the network, and wants none
+#   "rests"     the computer sleeps
+# `strength` is in dBm, and `why` what went wrong last. `id` is the name of the network as bytes
+# in hexadecimal, and `name` the same for people.
+#
+# What can be asked, and the answer:
+#
+#   {"do": "look"}                   {"networks": [{id, name, strength, kind, known, now, fault}, ...],
+#                                    "done": false}: what is known now, and again with "done": true
+#   {"do": "join", "id": "...", "password": "...", "hidden": false}
+#                                    {"ok": true}, or {"ok": false, "how": "password", "why": "..."}.
+#                                    Without `password` a known network is joined with the one
+#                                    that is known. `hidden` is for one that is not in the list
+#   {"do": "leave"}                  {"ok": true}
+#   {"do": "known"}                  {"known": [{id, name, protected}, ...]}, the last one first
+#   {"do": "forget", "id": "..."}    {"ok": true}
+#   {"do": "on"}, {"do": "off"}      {"ok": true}
+#
+# Everybody may listen. Asking is for root and for who sits at the computer, as they could also
+# plug in a cable. Passwords never come out of here.
+
+import "std/dict" as dict
+import "std/json" as json
+import "std/list" as list
+import "std/str" as str
+import "lib/jobs.omg" as jobs
+import "lib/keeper.omg" as keeper
+import "lib/known.omg" as known
+
+alloc LOOKS := 2000                     # ms between two looks for an adapter,
+alloc BROKEN := 5000                    # and until one that did not work is tried again,
+alloc BROKEN_MOST := 300000             # which gets longer up to this
+alloc POWER := 60000                    # between two tries to hear when the computer sleeps
+alloc MOST := 32                        # programs that listen
+alloc LONGEST := 4096                   # bytes in what one of them says
+
+# `world` is the computer:
+#   socket, file                   where we listen, and where the networks are
+#   mark()                         a text that is another one when something was plugged in or out
+#   find()                         an adapter, or none
+#   name(found)                    what it is called
+#   open(found, on)                begin with it: lib/adapter.omg
+#   may(user)                      whether this one may ask, {uid, ...} or none
+#   power                          the socket that says when the computer sleeps, or ""
+class Service {
+    proc init(world) {
+        self.world := world
+        self.known := known.Known(world.file)
+        self.jobs := jobs.Jobs()
+        self.adapter := none
+        self.keeper := none
+        self.name := ""
+        self.trouble := {why: "", firmware: ""}
+        self.mark := ""
+        self.pause := BROKEN
+        self.rests := false
+        self.said := ""
+        self.listeners := []
+        self.power := none
+        self.power_part := ""
+        if self.known.trouble != "" { emit self.known.trouble }
+        if file_exists(world.socket) { file_remove(world.socket) }
+        self.door := tcp_listen("unix:" + world.socket, 0)
+        chmod(world.socket, 0o666)
+        self._hear_power()
+        self._look()
+    }
+
+    # --- the adapter ----------------------------------------------------------------
+
+    proc _look() {
+        self.jobs.at(LOOKS, proc() { return self._look() })
+        if self.adapter != none { return none }
+        alloc mark := self.world.mark()
+        if mark == self.mark { return none }
+        self.mark := mark
+        self.pause := BROKEN
+        return self._begin()
+    }
+    proc _begin() {
+        if self.adapter != none { return none }
+        alloc found := self.world.find()
+        if found == none {
+            if self.name != "" or self.trouble.why != "" {
+                self.name := ""
+                self.trouble := {why: "", firmware: ""}
+            }
+            return self.changed()
+        }
+        self.name := self.world.name(found)
+        emit f"{self.name}: found"
+        self.trouble := {why: "", firmware: ""}
+        # It can end before we have it.
+        alloc a := self.world.open(found, self)
+        if self.trouble.why == "" { self.adapter := a }
+        return self.changed()
+    }
+    proc ready(a) {
+        emit f"{self.name}: ready"
+        self.keeper := keeper.Keeper(a.station, self.known, self)
+        if self.rests { return self.keeper.rest() }
+        self.keeper.start()
+        return self.changed()
+    }
+    proc gone(why, how) {
+        emit f"{self.name}: {how == "firmware" ? why + " is missing" : why}"
+        alloc k := self.keeper
+        self.adapter := none
+        self.keeper := none
+        if k != none { k.lost() }
+        self.trouble := how == "firmware" ? {why: "a file of its maker is missing", firmware: why} : {why: why, firmware: ""}
+        if how == "unplugged" {
+            self.name := ""
+            self.trouble := {why: "", firmware: ""}
+            # Another one may be there already.
+            self.mark := ""
+        } elif how == "broken" {
+            self.jobs.at(self.pause, proc() { return self._begin() })
+            self.pause := self.pause * 2 > BROKEN_MOST ? BROKEN_MOST : self.pause * 2
+        } else {
+            self._wait_for(why)
+        }
+        return self.changed()
+    }
+    # Somebody may put it there.
+    proc _wait_for(file) {
+        return self.jobs.at(LOOKS * 2, proc() {
+            if self.adapter != none or self.trouble.firmware != file { return none }
+            return file_exists(file) ? self._begin() : self._wait_for(file)
+        })
+    }
+    # From the station, by way of the adapter.
+    proc up() {
+        self.pause := BROKEN
+        return self.keeper.up()
+    }
+    proc down(why, how) { return self.keeper.down(why, how) }
+
+    # --- from the keeper ---
+
+    proc carrier(yes) { return self.adapter == none ? none : self.adapter.carrier(yes) }
+    proc changed() {
+        alloc n := self.now()
+        alloc line := json.stringify(n) + "\n"
+        if line == self.said { return none }
+        alloc before := self.said == "" ? {state: "", name: ""} : json.parse(self.said)
+        self.said := line
+        if n.state != before.state or n.name != before.name {
+            if n.state in ["in", "joining", "off", "left", "none"] and before.state != "looking" or n.state in ["in", "joining"] {
+                emit f"{n.state}{n.name == "" ? "" : " " + json.stringify(n.name)}{n.state == "in" ? f", channel {n.channel}, {n.strength} dBm" : ""}{n.why == "" ? "" : ": " + n.why}"
+            }
+        }
+        for l in self.listeners { self._say(l, line) }
+        return none
+    }
+    proc now() {
+        alloc n := {adapter: self.name, on: self.known.on}
+        if self.keeper != none { return {**n, **self.keeper.now()} }
+        n.state := self.name == "" or self.trouble.why != "" ? "absent" : "starting"
+        n.why := self.trouble.why
+        if self.trouble.firmware != "" { n.firmware := self.trouble.firmware }
+        return {**n, id: "", name: "", strength: 0, channel: 0, kind: ""}
+    }
+
+    # --- the computer sleeps --------------------------------------------------------
+
+    proc _hear_power() {
+        if self.world.power == "" or self.power != none { return none }
+        try {
+            self.power := tcp_connect("unix:" + self.world.power, 0)
+            self.power_part := ""
+            tcp_write(self.power, "{\"wait\": true}\n")
+        } except e {
+            self.power := none
+            self.jobs.at(POWER, proc() { return self._hear_power() })
+        }
+        return none
+    }
+    proc _power() {
+        alloc b := to_bytes([])
+        try { b := tcp_read(self.power, 4096) } except e { }
+        if length(b) == 0 {
+            tcp_close(self.power)
+            self.power := none
+            self.jobs.at(POWER, proc() { return self._hear_power() })
+            return none
+        }
+        alloc all := str.split(self.power_part + bytes_to_string(b), "\n")
+        self.power_part := all[length(all) - 1]
+        for line in all[:length(all) - 1] {
+            alloc m := {}
+            try { m := json.parse(line) } except e { }
+            if dict.get(m, "sleep", "") == "soon" {
+                self.rests := true
+                if self.keeper != none { self.keeper.rest() }
+                # The access point is told that we go. That takes a moment.
+                self.jobs.at(150, proc() {
+                    if self.power != none { try { tcp_write(self.power, "{\"ready\": true}\n") } except e { } }
+                    return none
+                })
+            } elif has_key(m, "awake") {
+                self.rests := false
+                if self.keeper != none { self.keeper.awake() }
+            }
+        }
+        return none
+    }
+
+    # --- programs that ask ----------------------------------------------------------
+
+    proc _welcome() {
+        alloc h := none
+        try { h := tcp_accept(self.door) } except e { return none }
+        if length(self.listeners) >= MOST {
+            tcp_close(h)
+            return none
+        }
+        tcp_nonblocking(h, true)
+        alloc l := {h: h, part: "", may: self.world.may(tcp_peer_user(h)), waits: false}
+        append(self.listeners, l)
+        return self._say(l, json.stringify(self.now()) + "\n")
+    }
+    # Who does not read is let go.
+    proc _say(l, line) {
+        alloc went := 0
+        try { went := tcp_write(l.h, line) } except e { }
+        if went != length(string_bytes(line)) { self._hang_up(l) }
+        return none
+    }
+    proc _answer(l, m) { return l in self.listeners ? self._say(l, json.stringify(m) + "\n") : none }
+    proc _hang_up(l) {
+        if not (l in self.listeners) { return none }
+        self.listeners := [x for x in self.listeners if x.h != l.h]
+        tcp_close(l.h)
+        return none
+    }
+    proc _listen(l) {
+        alloc b := to_bytes([])
+        try { b := tcp_read(l.h, LONGEST) } except e { }
+        if length(b) == 0 { return self._hang_up(l) }
+        alloc all := str.split(l.part + bytes_to_string(b), "\n")
+        l.part := all[length(all) - 1]
+        if length(l.part) > LONGEST { return self._hang_up(l) }
+        for line in all[:length(all) - 1] {
+            alloc m := none
+            try {
+                m := json.parse(line)
+                m := {
+                    what: dict.get(m, "do", ""), id: f"{dict.get(m, "id", "")}", hidden: dict.get(m, "hidden", false) == true,
+                    password: dict.get(m, "password", none) == none ? none : f"{m.password}",
+                }
+            } except e { return self._hang_up(l) }
+            self._do(l, m)
+        }
+        return none
+    }
+    proc _do(l, m) {
+        if m.what == "" { return none }
+        if not l.may { return self._answer(l, {ok: false, how: "refused", why: "only somebody who sits at the computer may do that"}) }
+        alloc k := self.keeper
+        if m.what == "look" {
+            if k == none { return self._answer(l, {networks: [], done: true}) }
+            self._answer(l, {networks: k.list(), done: false})
+            return k.look(proc() { return self._answer(l, {networks: k.list(), done: true}) })
+        }
+        if m.what == "join" {
+            if k == none { return self._answer(l, {ok: false, how: "absent", why: "there is no adapter for Wi-Fi that works"}) }
+            return k.join(m.id, m.password, m.hidden, proc(r) { return self._answer(l, r) })
+        }
+        if m.what == "known" {
+            alloc all := list.sort_by(self.known.networks, proc(a, b) { return b.used - a.used })
+            return self._answer(l, {known: [{id: n.id, name: n.name, protected: n.protected} for n in all]})
+        }
+        if m.what == "leave" {
+            if k != none { k.leave() }
+        } elif m.what == "forget" {
+            if k != none { k.forget(m.id) } else { self.known.forget(m.id) }
+        } elif m.what == "on" or m.what == "off" {
+            if k != none { k.switch(m.what == "on") } else { self.known.switch(m.what == "on") }
+            self.changed()
+        } else { return self._answer(l, {ok: false, how: "refused", why: "nobody knows how to do that"}) }
+        return self._answer(l, self.known.trouble == "" ? {ok: true} : {ok: false, how: "refused", why: self.known.trouble})
+    }
+
+    # --- the loop -------------------------------------------------------------------
+
+    # Wait for whatever comes next, but not longer than so many ms (-1: for ever).
+    proc turn(most) {
+        alloc r := [self.door, *[l.h for l in self.listeners]]
+        alloc w := []
+        alloc ms := _sooner(most, self.jobs.wait())
+        if self.power != none { append(r, self.power) }
+        if self.adapter != none {
+            alloc [ar, aw, ams] := self.adapter.wants()
+            r := r + ar
+            w := aw
+            ms := _sooner(ms, ams)
+        }
+        if self.keeper != none { ms := _sooner(ms, self.keeper.wait()) }
+        alloc [a, b] := tcp_poll(r, w, ms)
+        if self.adapter != none { self.adapter.turn(a, b) }
+        if self.keeper != none { self.keeper.tick() }
+        self.jobs.tick()
+        if self.power != none and self.power in a { self._power() }
+        for l in self.listeners { if l.h in a { self._listen(l) } }
+        if self.door in a { self._welcome() }
+        return none
+    }
+}
+
+proc _sooner(a, b) { return a < 0 ? b : (b < 0 or a < b ? a : b) }
