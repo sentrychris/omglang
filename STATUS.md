@@ -5,7 +5,7 @@ rests on. Last full audit: 2026-12-24, at commit `ab3afbc`, on Linux
 x86-64 and QEMU 8.2 without KVM. How each figure was obtained is in
 [the audit journal](docs/engineering/2026-12-24-audit.md). Rows that
 changed since then rest on the suites they name. This is the state of
-0.2.0, the first version that was published, on 2026-12-26.
+0.2.0, the first version, of 2026-12-26.
 
 | Level | Name | Means |
 | ----: | ---- | ----- |

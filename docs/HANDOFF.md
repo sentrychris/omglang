@@ -8,10 +8,11 @@ with a part of its own. They stopped at a stable state, not at the end of
 the work: everything they finished is on `main`, and the few things that
 are not have a [list of their own](#what-is-not-on-main).
 
-**Written 2026-12-26, on the day of version 0.2.0**, the first one that was
-[published](https://github.com/sentrychris/omglang/releases/tag/v0.2.0).
-Nothing is half merged and no pull request waits. Work starts at the top of
-the [backlog](../BACKLOG.md), in any lane.
+**Written 2026-12-26, on the day of version 0.2.0**, the first one: commit
+`73c28535347f`, on which every check was green ([is it published?](#test-merge-release)).
+What was mended after it stands in [CHANGELOG.md](../CHANGELOG.md) under
+"Unreleased". Nothing is half merged. Work starts at the top of the
+[backlog](../BACKLOG.md), in any lane.
 
 ## Start here
 
@@ -82,7 +83,20 @@ that comes out in QEMU.
   merge before it was left out.
 - [docs/agents/releasing.md](agents/releasing.md) has the steps for a
   release. Pushing a tag `vX.Y.Z` publishes, so it is for the maintainer to
-  say when. 0.2.0 was made in this way.
+  say when.
+- **0.2.0** is decided, tested and tried with a dry run. Only the maintainer could
+  push its tag. If it is not among the
+  [releases](https://github.com/sentrychris/omglang/releases) yet, these three lines
+  in a clone publish it in about 20 minutes, however far `main` has gone on:
+
+  ```sh
+  git fetch origin
+  git tag -a v0.2.0 -m "OMG 0.2.0" 73c28535347f1db42c6864d985355601644b4a17
+  git push origin v0.2.0
+  ```
+
+  The step that publishes runs for the first time then. Look afterwards whether all
+  nine files of [its table](agents/releasing.md#what-is-in-one) are there and `SHA256SUMS` fits.
 - Updates of OMG OS are signed, and nobody has a key for that yet: decide who
   makes and keeps it (I9 in the backlog) before the first update is given
   out. From 0.2.0 on, every change to the format of the disks or of packages
