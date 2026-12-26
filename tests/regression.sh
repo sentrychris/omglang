@@ -370,6 +370,17 @@ EXPECTED=$'2\n5\n[half, quarter]'
 assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
 assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
 
+# === Objects that are not like the ones before ============================
+# What a place in the program notes about an object holds only for those that
+# are like it. The conformance programs object_shapes and class_changes have each
+# case once; here are 100,000 changes at random, beside a model.
+section "Regression: objects and classes changed at random"
+OBJECTS="$REPO_ROOT/tests/regression/random_objects.omg"
+assert_eq "100,000 steps are as the model says" "[47919, 1014, 60]" "$("$OMG_NATIVE" "$OBJECTS" 5 100000 2>&1)"
+assert_eq "10,000 on the VM" "[4791, 121, 60]" "$("$OMG_NATIVE" --vm "$OBJECTS" 6 10000 2>&1)"
+assert_eq "12,000 classes" $'216209970\n[[101, 200, 300], [102, 200, 300], [103, 200, 300], [104, 200, 300], [105, 200, 300]]\n[8, 9, 10, 11, 12]' \
+    "$("$OMG_NATIVE" "$REPO_ROOT/tests/regression/many_classes.omg" 2>&1)"
+
 # === Memory of objects ====================================================
 # Every object with a method used to hold closures that held the object,
 # so its count never reached 0 and a program that made objects grew by
