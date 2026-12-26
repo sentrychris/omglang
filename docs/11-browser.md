@@ -65,11 +65,18 @@ them the JavaScript engine.
 | `--profile DIR` | Remember things in this folder instead of the [usual one](#what-it-remembers). With `--screenshot` and `--dump` nothing is remembered without this. |
 | `--downloads DIR` | Save files in this folder instead of the [usual one](#files-from-the-web). With `--screenshot` and `--dump` no file is saved without this. |
 | `--verbose` | Say on the terminal how long each step took. |
+| `--zoom N` | Pages N times as large. |
+| `--keys "Tab Shift+Tab x"` | For testing, with `--screenshot` or `--dump`: press these keys when the page is there, by the names that scripts have for them. |
 | `--collect-always` | For testing: free the objects scripts no longer reach at every chance, not when enough have gathered. |
 
 | Key | What it does |
 | --- | ------------ |
 | Ctrl+L | Put the cursor in the address bar. Enter goes there. Bookmarks and pages you have been to that fit what you type are listed below it; Down and Up choose one, and so does a click. |
+| Tab, Shift+Tab | To the next link, button or field, and back. It gets a ring and is scrolled into sight; behind the last one comes the address bar. A page that says which field is to begin with (`autofocus`, or `focus()` in a script) is heard. |
+| Enter, Space | Follow the link, press the button, tick the box, open the list. Arrows go through a list or a group of radio buttons, a letter to the next choice that begins with it. |
+| Ctrl+F | Find text on the page. Enter goes to the next place, Shift+Enter to the one before; after Escape, Tab goes on from what was found. |
+| Ctrl+. | In a field: emoji and other signs, [by what they are called](../tools/typing/README.md#using-them). |
+| Ctrl++, Ctrl+-, Ctrl+0 | Pages larger, smaller, as they were. Ctrl and the wheel do it too. |
 | Ctrl+N, Ctrl+Shift+N | [Another window](#windows), or a private one. |
 | Ctrl+D | Make a bookmark for the page, or remove it. The star beside the address does the same. |
 | Ctrl+B | The [bookmarks](#bookmarks). |
@@ -81,9 +88,19 @@ them the JavaScript engine.
 | F5, Ctrl+R | Load the page again. |
 | Escape | Stop (also a [script that does not end](#scripts-that-do-not-end)), or leave the field being typed in. |
 | Arrows, Space, PageUp, PageDown, Home, End | Scroll the page, or the [box that scrolls](#layout) around what was clicked last. The mouse wheel does that with what is below the pointer, with Shift from side to side, and the scroll bars do too. |
-| Ctrl+V | Paste, in the address bar or a text field. |
-| Ctrl+A, Ctrl+C | Select and copy the address. |
+| Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | [Select](#selecting-and-copying) everything, copy, cut, paste: on the page, in a field, in the address bar. |
+| Ctrl+Shift+H | The headings of the page in a list. Enter goes to one. |
+| F7 | A caret in the page, or none again. With it the arrows go through the text. |
 | Ctrl+Q | Leave. |
+
+The window has the colours and the size of the desktop's theme, also
+while it changes (elsewhere `OMG_THEME` and `OMG_SCALE` say which). With
+a dark theme a page is asked for its dark side, if it has one
+(`prefers-color-scheme`). With one of high contrast a page has to do with
+the colours of the theme: one ground, one colour for text and one for
+links, lines around everything that had some or that only its ground made
+a button, and a plain ground under text that stands on a picture
+(`forced-colors: active` and `prefers-contrast: more` are true then).
 
 A click on a link follows it, and the status line at the bottom shows
 where a link leads while the pointer is over it. With the middle button, or
@@ -101,6 +118,38 @@ such field says what, until the next key or click.
 When something goes wrong (no such host, a certificate that cannot be
 trusted, a page that never answers) the browser shows a page saying
 what happened, in words, and stays usable.
+
+## Selecting and copying
+
+Pull the mouse over the text with the button held, and Ctrl+C copies what
+is selected. Two clicks take a word, three a paragraph, and pulling on
+after them goes by words or paragraphs. With Shift a click or the arrow
+keys move the end of the selection, with Ctrl too by whole words. When the
+mouse leaves the window above or below, the page rolls on.
+
+What is copied is text, with new lines where the page shows them, an empty
+line after a paragraph and a tab between the cells of a table. A page can
+say that something is not to be selected (`user-select: none`: numbers of
+lines, the text of a button), and it is left out.
+
+F7 puts a caret into the page, for selecting without a mouse:
+
+| Key | With the caret |
+| --- | -------------- |
+| Arrows, Home, End, PageUp, PageDown | Through the text; with Ctrl by words, or to the beginning and the end of the page. |
+| The same with Shift | Select. |
+| Enter | Follow the link in which the caret stands. |
+| H, Shift+H | To the next heading, and the one before. |
+| 1 to 6 | To the next heading of this level. |
+| F7 | No caret any more. |
+
+In a field the same keys and clicks work, and Ctrl+Z and Ctrl+Y take back
+what was done and do it again. A password can be selected and written
+over, but not copied.
+
+For who hears the page with the [screen
+reader](../tools/desktop/reader/README.md), going to a heading of the list
+puts the caret there, and the arrows read on line by line.
 
 ## Windows
 
@@ -232,23 +281,29 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 
 | File | Lines | What it is |
 | ---- | ----- | ---------- |
-| `browser.omg` | 5,040 | The window: the bar, history, scrolling, the mouse and keys, forms; what scripts ask of the window. |
+| `browser.omg` | 7,270 | The window: the bar, history, scrolling, the mouse and keys, forms, finding text; what scripts ask of the window. |
+| `reach.omg` | 320 | A page without a mouse: the order of Tab, and where a text stands. |
+| `chosen.omg` | 1,030 | The text of a page as one can select it: which letter is under the mouse, where the words and lines are, what is copied. |
+| `ranges.omg` | 970 | The same for scripts: `Selection` and `Range`. |
+| `typed.omg` | 270 | What a key does in a field. |
+| `aloud.omg` | 440 | A page in words, for the [screen reader](../tools/desktop/reader/README.md): what each thing is called and what it is; the list of headings. |
+| `compose.omg` | 95 | Chinese, Japanese and Korean from the keyboard, and emoji by their names, by the [input methods](../tools/typing/README.md) of the desktop. |
 | `url.omg` | 660 | Addresses: taking them apart, resolving a relative one, changing a part, percent escapes. |
 | `hosts.omg` | 570 | The names and numbers of servers, each written in one way: letters of all alphabets, IPv4, IPv6. |
 | `letters.omg`, `letter_tables.omg` | 340 | What is known about the letters of all alphabets: normal forms, marks, which way they run; the tables, from Unicode 17 (generated by `mkletters.omg`). |
-| `classes.omg`, `class_tables.omg` | 510 | Which kind of character something is (`\p{...}`), capital and small letters; the tables, from Unicode 17 (generated by `mkletters.omg`). |
+| `classes.omg`, `class_tables.omg` | 580 | Which kind of character something is (`\p{...}`), capital and small letters; the tables, from Unicode 17 (generated by `mkletters.omg`). |
 | `breaks.omg`, `break_tables.omg` | 430 | Where a line may end (UAX #14 of Unicode, and what `line-break` and `word-break` change in it); the tables, from Unicode 17 (generated by `mkletters.omg`). |
 | `tongues.omg` | 380 | Capital and small letters of single languages, names of languages, `text-transform`. |
 | `mimes.omg` | 200 | Types such as `text/html; charset=utf-8`; `data:` addresses. |
-| `net.omg`, `io.omg` | 1,140 | The HTTP/1.1 client; `file:` addresses. |
-| `site.omg` | 380 | What a page may do outside of itself, and what it says about where it is. |
-| `csp.omg` | 420 | The rules that a page brings itself, and checksums. |
+| `net.omg`, `io.omg` | 1,260 | The HTTP/1.1 client; `file:` addresses. |
+| `site.omg` | 410 | What a page may do outside of itself, and what it says about where it is. |
+| `csp.omg` | 440 | The rules that a page brings itself, and checksums. |
 | `cookies.omg` | 480 | Cookies: which are taken, and which go to whom. |
 | `logins.omg` | 260 | Names and passwords that a server asks for itself (Basic, Digest). `md5.omg` is for old ones of these servers, and for nothing else. |
 | `https.omg` | 180 | Which servers are only asked over HTTPS. |
 | `profile.omg`, `../lib/keep.omg` | 1,540 | What is still known in the next run; the files for that. |
 | `windows.omg` | 80 | Opening another window, which is another program. |
-| `saving.omg` | 560 | Files that go to the disk: which, under what name, and writing them. |
+| `saving.omg` | 610 | Files that go to the disk: which, under what name, and writing them. |
 | `names.omg`, `suffixes.omg` | 1,820 | Who owns the name of a server; the list for that (generated by `mksuffixes.omg`). |
 | `tls.omg` | 940 | TLS 1.3 and 1.2, the client's side. |
 | `sha.omg` | 400 | SHA-256, SHA-384, SHA-512, HMAC, HKDF; SHA-1 for names and for scripts. |
@@ -259,39 +314,39 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `x509.omg` | 1210 | Certificates: reading them and deciding whether a chain can be trusted. |
 | `revoked.omg` | 680 | Whether an authority has taken a certificate back: stapled answers (OCSP) and lists (CRLs). |
 | `roots.omg` | 250 | The certificate authorities trusted to begin with (generated by `mkroots.omg`). |
-| `../lib/inflate.omg` | 400 | Unpacking gzip and zlib. |
-| `html.omg`, `entities.omg` | 600 | The calls for documents, from a tree back to text, named characters. |
+| `../lib/inflate.omg` | 560 | Unpacking gzip and zlib. |
+| `html.omg`, `entities.omg` | 640 | The calls for documents, from a tree back to text, named characters. |
 | `charsets.omg`, `charset_tables.omg` | 1,330 | The encodings from before UTF-8: which one something is in, reading, writing; the tables (generated by `tests/browser/mkcharsets.js`). |
 | `tree.omg` | 2,740 | The parser: from the text of a page to a tree of elements. |
-| `css.omg` | 7,160 | Style sheets: parsing, matching, the cascade, computing values. |
+| `css.omg` | 7,480 | Style sheets: parsing, matching, the cascade, computing values. |
 | `tokens.omg` | 450 | A text of CSS cut into its pieces exactly as the standard says, and written again. |
 | `grammar.omg`, `amounts.omg`, `maths.omg`, `hues.omg`, `fills.omg` | 2,670 | Which values each property may have, and how they are written: words, lengths, sums, colours, pictures and gradients. |
-| `shorts.omg`, `blocks.omg` | 1,390 | Short properties (`margin`, `font`, `grid`) taken apart and put together; the declarations in a pair of braces. |
-| `selectors.omg` | 420 | Selectors as texts: is one right, how is it written. |
+| `shorts.omg`, `blocks.omg` | 1,450 | Short properties (`margin`, `font`, `grid`) taken apart and put together; the declarations in a pair of braces. |
+| `selectors.omg` | 440 | Selectors as texts: is one right, how is it written. |
 | `rules.omg` | 500 | A style sheet as a list of rules, and their texts. |
 | `styles.omg`, `sheets.omg` | 1,020 | What scripts can do with these: `element.style`, `document.styleSheets`, rules, `new CSSStyleSheet()`. |
 | `queries.omg` | 400 | Media queries: reading them, whether they hold, how they are written. |
 | `sums.omg` | 610 | `calc()` and the other functions that count, and the units. |
 | `computed.omg` | 630 | What scripts are told about the style of an element. |
 | `moves.omg` | 290 | What `transform` and its relatives do to a box. |
-| `layout.omg` | 4,590 | Where everything goes: blocks, lines, floats, what is placed by position. |
+| `layout.omg` | 5,560 | Where everything goes: blocks, lines, floats, what is placed by position; from the left or from the right. |
 | `flex.omg`, `grid.omg`, `tables.omg` | 3,190 | Flex boxes, grids and tables. |
 | `align.omg`, `tracks.omg` | 620 | How room is shared out; columns, rows and lines of a grid. |
-| `rolls.omg` | 470 | Boxes that scroll: how much there is in them, how far each is moved, what sticks. |
+| `rolls.omg` | 510 | Boxes that scroll: how much there is in them, how far each is moved, what sticks. |
 | `controls.omg` | 360 | How buttons, fields, menus, sliders and bars look, and how large they are. |
 | `menus.omg` | 200 | Which lines a menu has, and which of them are chosen. |
 | `counters.omg` | 920 | Numbers of lists and other counters, how they are written, quotation marks. |
 | `clips.omg` | 400 | Outlines that boxes are cut along. |
 | `webfonts.omg`, `descriptors.omg` | 790 | The fonts that a page brings along: what `@font-face` says of them, and which of them, or of the system's, has each letter of a text. |
 | `fontset.omg` | 510 | The same fonts for scripts: `FontFace`, `document.fonts`. |
-| `../draw/font.omg`, `shape.omg` | 1,930 | TrueType files: finding them, reading them, turning outlines into pixels. |
-| `../draw/image.omg`, `jpeg.omg`, `webp.omg` | 4,270 | PNG, JPEG, GIF and WebP decoders. |
-| `paint.omg`, `../draw/canvas.omg` | 4,070 | From boxes to a list of things to draw, and drawing them. |
+| `../draw/font.omg` and five more | 5,130 | TrueType files: finding them, reading them, turning outlines into pixels; letters that join, and the order of mixed text. |
+| `../draw/image.omg`, `jpeg.omg`, `webp.omg`, `vp8.omg` | 4,530 | PNG, JPEG, GIF and WebP decoders. |
+| `paint.omg`, `../draw/canvas.omg` | 4,960 | From boxes to a list of things to draw, and drawing them. |
 | `sources.omg` | 190 | Which of several files an `<img>` shows: `srcset`, `sizes`, `<picture>`. |
 | `backdrop.omg` | 320 | What is behind the text of a box: its layers of pictures and gradients, its shadows. |
-| `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 750 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
+| `../draw/gradients.omg`, `shadows.omg`, `filters.omg` | 780 | Colours that run into one another, shadows of boxes, blurring and changing the colours of what is drawn. |
 | `dom.omg` | 9,530 | The page as scripts know it: `document`, elements, events, timers, requests. |
-| `faces.omg` | 370 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
+| `faces.omg` | 390 | Which interface each element has, which properties stand on it, and those that are an attribute under another name. |
 | `lists.omg` | 140 | Lists of nodes, most of which follow what happens to the page. |
 | `customs.omg` | 780 | Elements that scripts define (`customElements`): the registry, making them, what they are told and when. |
 | `internals.omg` | 270 | What only the class of such an element sees (`attachInternals`): its value and faults as a field of a form, its states for style sheets. |
@@ -306,15 +361,15 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
 | `posts.omg` | 410 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`. |
-| `happen.omg` | 580 | The kinds of events, what each of them carries, and how a script makes one. |
+| `happen.omg` | 600 | The kinds of events, what each of them carries, and how a script makes one. |
 | `subtle.omg` | 990 | `crypto.subtle`: the keys of scripts and what they may be used for. |
 | `around.omg` | 690 | What a window has around its document: `navigator`, `screen`, `performance`, `matchMedia()` and more. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
-| `forms.omg` | 480 | What a form sends: which fields count, their values, and how all of it is written for the server. |
+| `forms.omg` | 510 | What a form sends: which fields count, their values, and how all of it is written for the server. |
 | `states.omg` | 160 | Which elements the mouse is over, which has the keyboard, which fields are right: what `:hover` and the like ask. |
-| `mouse.omg` | 230 | What scripts hear of the mouse: pointer events and mouse events, clicks in a row, who has caught it. |
+| `mouse.omg` | 250 | What scripts hear of the mouse: pointer events and mouse events, clicks in a row, who has caught it. |
 | `picker.omg` | 300 | The panel in which the user chooses files. |
 | `asking.omg` | 250 | The one in which they type a name and a password. |
 | `blobs.omg` | 330 | `Blob`, `File` and `FileReader` for scripts. |
@@ -324,8 +379,8 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `fetches.omg` | 680 | `fetch()`, `Request`, `Response` and their bodies. |
 | `xhr.omg` | 500 | `XMLHttpRequest`. |
 | `loader.omg` | 360 | Modules: fetching them, and the names a page gives them. |
-| `js/` | 23,100 | The JavaScript engine, fifteen files. See [JavaScript](#javascript). |
-| `util.omg`, `../lib/utf8.omg` | 420 | Helpers for strings and bytes. |
+| `js/` | 24,600 | The JavaScript engine, eighteen files. See [JavaScript](#javascript). |
+| `util.omg`, `../lib/utf8.omg` | 440 | Helpers for strings and bytes. |
 
 A page goes through them in this order:
 
@@ -686,13 +741,18 @@ comes out a little different from other browsers.
 | | |
 | - | - |
 | Boxes | `display` (block, inline, inline-block, list-item, none, flex, inline-flex, grid, the table values, contents), `position` (static, relative, absolute, fixed, sticky), `float`, `clear`, `width`, `height`, their `min-` and `max-`, `box-sizing`, `margin`, `padding`, `border` and its parts, `inset` and `top` to `left`, `z-index`, `overflow`, `overscroll-behavior`, `scrollbar-width`, `visibility`, `aspect-ratio`, `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`, `rect()`, `xywh()`), `clip`, `pointer-events` |
-| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `white-space`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
+| Text | `font` and its parts (`font-variant` changes nothing), `font-stretch`, `font-synthesis`, `font-optical-sizing`, `font-variation-settings`, `line-height`, `color`, `text-align`, `text-indent`, `text-decoration`, `text-transform`, `letter-spacing`, `direction`, `unicode-bidi`, `white-space`, `word-break`, `line-break`, `overflow-wrap`, `hyphens` (`auto` is as `manual`), `text-overflow`, `-webkit-line-clamp`, `vertical-align` |
 | Paint | `background` and `mask` with any number of layers and all their parts (pictures; `linear-`, `radial-` and `conic-gradient()`, repeating ones too, mixed `in` any space; `background-clip: text`; `mask-composite`), `border-radius` (each corner, also as an ellipse), `outline`, `box-shadow`, `text-shadow`, `filter` and `backdrop-filter` (every function but `url()`), `opacity`, `object-fit`, `object-position`, `image-rendering` |
 | Moves | `transform` (every function; what turns a box out of the page is seen from straight ahead, without perspective), `translate`, `rotate`, `scale`, `transform-origin`, `backface-visibility` |
 | Drawings | what SVG adds: `fill`, `stroke` and its parts, `clip-path: url()`, `mask`, `filter: url()`, `marker` and the others, from attributes and from style sheets |
 | Lists and tables | `list-style` (every style with a name, texts, pictures), `counter-reset`, `counter-set`, `counter-increment`, `quotes`, `border-collapse`, `border-spacing`, `caption-side`, `table-layout` |
 | Flexbox | `flex` and its parts, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `align-content`, `order`, `gap` |
 | Grid | `grid` and `grid-template` with all their parts (`repeat()`, `fr`, `minmax()`, `fit-content()`, names of lines, areas), `grid-auto-columns`, `-rows` and `-flow`, `grid-column`, `grid-row`, `grid-area`, `gap`, the alignments of flex boxes and `justify-items`, `justify-self`, `place-items` and the like |
+
+The logical names (`margin-inline-start`, `padding-inline`,
+`float: inline-end` and so on) mean left or right by the `direction` of
+the element, and the `dir` attribute, `<bdi>` and `<bdo>` set that as the
+HTML standard says, `dir="auto"` from the first letter.
 
 A declaration that is not understood is dropped, as the standard says,
 so an earlier one that is understood stays in force. `grammar.omg` has for
@@ -807,6 +867,29 @@ of a hundred. What is known to differ:
   padding;
 - `subgrid` and `justify-items: baseline` are not understood.
 
+**From right to left.** Hebrew, Arabic and the like are kept in the order
+in which they are read. Lines are filled in that order, and then the
+pieces of each are put where Unicode's rules for mixed text want them
+(`bidi.omg`), with the edges of inline elements at their own ends. In an
+element with `direction: rtl` lines begin at the right, and so do
+blocks that are narrower than their room, the bullets of lists, the
+columns of tables and grids, the rows of flexboxes, and the text of
+form fields. Arabic letters join (`shaping.omg`). A block in which
+nothing runs to the left takes no part in this and costs nothing more.
+A large article of 30,000 Hebrew words is laid out in half a second.
+
+What does not have room for itself there sticks out at the right, not at
+the left, because the window cannot scroll to the left of the page.
+
+**Text from an input method.** While the keyboard writes Chinese, Japanese,
+Korean, Vietnamese or Amharic, the keys go to it before the page hears of them, in every field
+but those for a password, in the bar for the address and in the one that
+looks for text. What is not finished stands underlined where it will be,
+but is not in the field yet. When it is, scripts are told in the order of
+Chromium: `compositionstart`, `compositionupdate`, `input` with the text and
+`isComposing`, `compositionend`. They hear nothing before that, neither of
+the text while it changes nor of the keys.
+
 Boxes point at their children and never back at their parent. OMG
 frees a value when the last reference to it goes, and two values that
 point at each other would never go. Where a box has to name one around it,
@@ -862,14 +945,15 @@ and quadratic curves. To draw it, the outline is scaled, the curves
 are cut into short lines, and for every pixel the part of it inside
 the outline is worked out exactly, which gives smooth edges without
 drawing large and shrinking. Each letter at each size is drawn once
-and kept. A character the chosen font lacks is looked for in the
-others. On a system without fonts the browser takes those that come with
+and kept, and so are the words of scripts whose letters join or carry
+marks. A character the chosen font lacks is looked for in the
+others. Emoji are drawn in colours, with the font of OMG. On a system without fonts the browser takes those that come with
 OMG, and with `OMG_FONTS=FOLDER` in the environment it takes them from
 that folder only.
 
 There is no hinting, and the browser does not use the kerning that
-`font.omg` can read. Fonts whose outlines are in the CFF format (most
-`.otf` files) are drawn too, with `cff.omg`.
+`font.omg` can read for writing from left to right. Fonts whose outlines
+are in the CFF format (most `.otf` files) are drawn too, with `cff.omg`.
 
 ### Fonts that a page brings along
 
@@ -906,7 +990,7 @@ is obeyed. A page is loaded, for its scripts, when its fonts are there.
 Different from Chromium: a font that stands in the page itself (`data:`) or is known
 from before is there at once, not a moment later; a face keeps its
 `FontFace` when some other rule of its sheet changes; what a script changes
-of a face in use can be seen at once. There are no ligatures, so fonts that write
+of a face in use can be seen at once. There are no ligatures of Latin letters, so fonts that write
 a picture for a word (such as Material Icons) show the word; no colours in fonts;
 no `font-size-adjust`, `font-feature-settings` and `font-palette`.
 
@@ -1299,6 +1383,14 @@ anything wrong (`invalid`), do the scripts agree (`submit`), what does it
 send (`formdata`), and where to. `forms.omg` knows the fields without the
 help of `dom.omg`, since forms work on pages without scripts too.
 
+What the user has selected is there as `getSelection()`, with ranges
+(`document.createRange()`) that stay where they were while the document
+changes, and in a field as `selectionStart` and `selectionEnd`; scripts can
+select, and hear of it (`selectstart`, `selectionchange`, `select`). Of
+what is typed and pasted they hear before (`beforeinput`, `copy`, `cut`,
+`paste`), and can do something else instead. There is no
+`contenteditable`.
+
 The browser does one thing at a time. A request a script makes with
 `fetch` or `XMLHttpRequest` is carried out when the script has
 returned, and the page stands still while it is; timers run between
@@ -1656,9 +1748,9 @@ suite is under [What has been run](#what-has-been-run).
   nothing, scripts cannot scroll a text area or the lines of a menu, and
   how far a box was scrolled is forgotten when you leave a page.
 - **In HTML**: no frames or iframes.
-- **In the window**: no tabs, no menu for the right button, no selecting
-  text on the page and no search in it; text is laid out left to right
-  only. Pages and pictures are not cached on disk.
+- **In the window**: no tabs, no menu for the right button. What is
+  copied is text without its look, and what is selected cannot be pulled
+  elsewhere with the mouse. Pages and pictures are not cached on disk.
 - **On Windows**, the build is tested without a window (files, HTTP,
   and the screenshot checksum, under Wine). The window itself uses the
   same builtins as the video player, but the browser has not been
