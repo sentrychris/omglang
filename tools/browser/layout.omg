@@ -40,6 +40,7 @@ import "../draw/font.omg" as font
 import "css.omg" as css
 import "flat.omg" as flat
 import "tongues.omg" as tongues
+import "breaks.omg" as breaks
 import "menus.omg" as menus
 import "pictures.omg" as pictures
 import "moves.omg" as moves
@@ -188,8 +189,12 @@ proc text_box(cps, st, link, node) {
     if length(cps) > 0 {
         PREVIOUS := cps
     }
-    return {kind: 3, d: "text", node: node, st: st, link: link, kids: EMPTY, raw: cps,
-            inl: true, fl: "none", pos: "static", na: 0}
+    alloc box := {kind: 3, d: "text", node: node, st: st, link: link, kids: EMPTY, raw: cps,
+                 inl: true, fl: "none", pos: "static", na: 0}
+    if LANGUAGE == "zh" or LANGUAGE == "ja" {
+        box.tongue := LANGUAGE
+    }
+    return box
 }
 
 # --- from elements to boxes ------------------------------------------------------------
@@ -565,7 +570,7 @@ proc build_kids(parent, node, link) {
         if tag == "br" or tag == "wbr" {
             PREVIOUS := tag == "br" ? EMPTY : PREVIOUS
             append(parent.kids, {kind: 4, d: "br", node: k, st: st, link: link, kids: EMPTY,
-                                 inl: true, fl: "none", pos: "static", na: 0, wbr: tag == "wbr", past: css.get(kst, "clear")})
+                                 inl: true, fl: "none", pos: "static", na: 0, raw: EMPTY, wbr: tag == "wbr", past: css.get(kst, "clear")})
             continue
         }
         alloc box := element_box(k, kst, d, klink)
@@ -601,7 +606,7 @@ proc is_real(k) {
         return ws == "pre" or ws == "pre-wrap"
     }
     if kind == K_BR {
-        return k.wbr == false
+        return true
     }
     if out_of_flow(k) {
         return false
@@ -2067,7 +2072,7 @@ proc clinging(items, end, full) {
             if full or depth == 0 {
                 out := [k + 1, w]
             }
-        } elif t != I_ABS and (t != I_SPACE or it[4] or it[5]) {
+        } elif t != I_ABS and t != I_WBR and (t != I_SPACE or it[4] and depth > 0 or it[5]) {
             break
         }
     }
@@ -3161,13 +3166,17 @@ proc layout(root, w, h) {
 # The inline content of a block is first flattened into a list of
 # items, in reading order:
 #
-#   [1, box, from, to, width, nowrap, anywhere]   a word: box.cps[from:to]
+#   [1, box, from, to, width, nowrap, anywhere]   a word: box.cps[from:to];
+#                    anywhere: 1 it may be cut if need be, 2 a box may be as narrow too
 #   [2, box, width, 0, nowrap, kept, from, to]    a space (kept: one that
 #                                                 does not vanish at a line's ends)
 #   [3, box]   an inline element starts       [4, box]   it ends
-#   [5, box, nowrap]   something laid out on its own (inline-block, picture)
+#   [4, box, true]   the same, and a line may end there if need be
+#   [5, box, nowrap]   something laid out on its own (inline-block, picture):
+#                      a line may end on both sides of it, whatever stands there
 #   [6, box]   a forced line end              [7, box]   a float
 #   [8, box]   a positioned box               [9]        a line may end here
+#   [9, box, from, width]   the same, and a hyphen is drawn there if it does
 #
 # Runs of white space are folded to one space here, across element
 # boundaries too, unless the style keeps them (pre). A line may end
@@ -3184,16 +3193,20 @@ alloc I_ABS := 8
 alloc I_WBR := 9
 
 alloc g_space := true          # the last thing put out was a space that folds
+alloc g_tied := false          # ... and no line ends at it
+alloc g_depth := 0             # in how many elements we are,
+alloc g_level := 0             # in how many that are around the last thing in the line as well,
+alloc g_held := false          # does the innermost of those keep lines whole?
+alloc g_own := false           # and the one that thing is in?
+alloc g_atom := false          # the last item, if it is a [5]
 alloc next_tid := 1            # text boxes are numbered, to tell them apart cheaply
 
-# Does a line end freely on either side of this character? (Chinese,
-# Japanese and Korean writing has no spaces.)
-proc is_cjk(c) {
-    if c < 0x2E80 {
-        return false
-    }
-    return (c >= 0x2E80 and c <= 0x9FFF) or (c >= 0xAC00 and c <= 0xD7A3) or (c >= 0xF900 and c <= 0xFAFF) or (c >= 0xFF00 and c <= 0xFFEF and (c < 0xFF10 or c > 0xFF5A)) or (c >= 0x20000 and c <= 0x3134F)
-}
+# The words that are found in which a line might end, as places among the items.
+alloc to_cut := []
+
+# Is this a letter that no line ends beside, whatever stands there next to it? Only
+# the most usual ones, to be quick.
+proc is_letter(c) { return c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c >= 0xC0 and c < 0x250 and c != 0xD7 and c != 0xF7 }
 
 proc text_items(k, out) {
     alloc st := k.st
@@ -3205,12 +3218,17 @@ proc text_items(k, out) {
     alloc ls := css.get(st, "letter-spacing")
     alloc ow := css.get(st, "overflow-wrap")
     alloc wb := css.get(st, "word-break")
-    alloc anywhere := nb == false and (ow != "normal" or wb == "break-all" or wb == "break-word")
+    alloc anywhere := nb ? 0 : ow == "anywhere" or wb == "break-word" ? 2 : ow == "break-word" ? 1 : 0
+    alloc every := nb == false and (wb == "break-all" or css.get(st, "line-break") == "anywhere")
     alloc cps := []
     alloc n := length(raw)
     alloc i := 0
     alloc col := 0
     alloc sp := font.advance(f, 32) + ls
+    alloc soft := false            # is there a place for a hyphen?
+    if has_key(k, "tied") {
+        dict_delete(k, "tied")
+    }
     loop i < n {
         alloc c := raw[i]
         if c == 32 or c == 10 or c == 9 or c == 13 or c == 12 {
@@ -3229,9 +3247,18 @@ proc text_items(k, out) {
                     append(out, [I_BR, k])
                     g_space := true
                 } elif g_space == false {
+                    alloc had := length(out)
+                    if nb and length(cps) == 0 and had > 1 and out[had - 1][0] == I_CLOSE and out[had - 2][0] == I_TEXT and not out[had - 2][5] {
+                        append(out, [I_WBR])    # (the text that ends before it lets the line end there)
+                    }
                     append(cps, 32)
                     append(out, [I_SPACE, k, sp, 0, nb, false, length(cps) - 1, length(cps)])
                     g_space := true
+                    g_tied := nb
+                } elif g_tied and not nb {
+                    # one goes away, but the line may end at it as it could not at the other
+                    append(out, [I_WBR])
+                    g_tied := false
                 }
             } else {
                 i := i + 1
@@ -3259,6 +3286,7 @@ proc text_items(k, out) {
         }
         alloc start := length(cps)
         alloc w := 0
+        alloc odd := every
         loop i < n {
             c := raw[i]
             if c == 32 or c == 10 or c == 9 or c == 13 or c == 12 {
@@ -3267,52 +3295,82 @@ proc text_items(k, out) {
             i := i + 1
             col := col + 1
             if c == 8203 or c == 173 {
-                # a place the word may be split, with nothing to draw
+                # a place the word may be split, with nothing to draw but a hyphen
                 if length(cps) > start {
+                    if odd {
+                        append(to_cut, length(out))
+                    }
                     append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
                     start := length(cps)
                     w := 0
+                    odd := every
+                } else {
+                    append(out, [I_TEXT, k, start, start, 0, nb, anywhere])
                 }
-                if nb == false {
+                if nb == false and c == 8203 {
                     append(out, [I_WBR])
+                } elif nb == false and css.get(st, "hyphens") != "none" {
+                    append(out, [I_WBR, k, -1, font.advance(f, 45) + ls])
+                    soft := true
+                    odd := odd or i < n and not is_letter(raw[i])
                 }
                 continue
             }
             if c == 160 {
+                if not has_key(k, "tied") {
+                    k.tied := {}
+                }
+                k.tied[length(cps)] := true
+                odd := odd or length(cps) > start and cps[length(cps) - 1] == 124
                 c := 32
-            }
-            alloc cjk := c >= 11904 and is_cjk(c)
-            if cjk and length(cps) > start and nb == false {
-                append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
-                append(out, [I_WBR])
-                start := length(cps)
-                w := 0
+            } elif c > 160 {
+                # (letters among letters are no place to end a line at)
+                odd := odd or not is_letter(c) or i == n or raw[i] > 32 and not is_letter(raw[i])
+                odd := odd or not (length(cps) > start ? is_letter(cps[length(cps) - 1]) : length(out) == 0 or ends_word(out[length(out) - 1]))
+            } elif c == 45 or c == 63 {
+                odd := odd or i == n or raw[i] > 32         # (a line may end behind it, if the word does not)
+            } elif c == 40 or c == 91 or c == 123 or c == 60 {
+                odd := odd or length(cps) > start or length(out) > 0 and not ends_word(out[length(out) - 1])
             }
             append(cps, c)
             w := w + font.advance(f, c) + ls
-            if nb == false and i < n {
-                alloc nx := raw[i]
-                alloc split := cjk
-                if c == 45 and length(cps) - start > 1 and ((nx >= 97 and nx <= 122) or (nx >= 65 and nx <= 90) or nx > 191) {
-                    split := true
-                }
-                if split and (nx == 32 or nx == 10 or nx == 9 or nx == 13) == false {
-                    append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
-                    append(out, [I_WBR])
-                    start := length(cps)
-                    w := 0
-                }
-            }
         }
         if length(cps) > start {
+            if odd {
+                append(to_cut, length(out))
+            }
             append(out, [I_TEXT, k, start, length(cps), w, nb, anywhere])
         }
         g_space := false
+    }
+    if soft {
+        # the hyphen stands behind the text, for the lines that need it
+        append(cps, 45)
+        for it in out {
+            if it[0] == I_WBR and length(it) > 1 and it[2] < 0 {
+                it[2] := length(cps) - 1
+            }
+        }
     }
     k.cps := cps
     k.tid := next_tid
     next_tid := next_tid + 1
     return true
+}
+
+# Something comes in an element that keeps lines whole (`nb`) or not. May the line not
+# end before it? What is around both, it and the thing before, says so, but it may
+# always if it may in the element of the thing before.
+proc held_to(nb) {
+    alloc out := g_held and g_own
+    if g_atom != false {
+        g_atom[3] := out
+        g_atom := false
+    }
+    g_level := g_depth
+    g_held := nb
+    g_own := nb
+    return out
 }
 
 proc gen_items(box, out) {
@@ -3321,9 +3379,16 @@ proc gen_items(box, out) {
     for k in box.kids {
         alloc kind := k.kind
         if kind == K_TEXT {
+            held_to(nb)
             text_items(k, out)
         } elif kind == K_BR {
             if k.wbr {
+                # (as if there were a space without width, also where lines are not cut)
+                held_to(nb)
+                k.cps := EMPTY
+                k.tid := next_tid
+                next_tid += 1
+                append(out, [I_TEXT, k, 0, 0, 0, nb, 0])
                 append(out, [I_WBR])
             } else {
                 append(out, [I_BR, k])
@@ -3338,10 +3403,30 @@ proc gen_items(box, out) {
             k.bare := is_bare(k)
             k.tid := next_tid
             next_tid += 1
+            g_depth += 1
             gen_items(k, out)
-            append(out, [I_CLOSE, k])
+            g_depth -= 1
+            if g_level > g_depth {
+                g_level := g_depth
+                g_held := nb
+            }
+            alloc last := out[length(out) - 1]
+            alloc end := [I_CLOSE, k]
+            if last[0] == I_TEXT and last[5] and not nb and css.get(box.st, "overflow-wrap") != "normal" {
+                # the text may not be cut, but what is around it may
+                append(end, true)
+            }
+            if last[0] == I_WBR and length(last) == 1 {
+                # what ends here ends on the line before
+                out[length(out) - 1] := end
+                append(out, last)
+            } else {
+                append(out, end)
+            }
         } else {
-            append(out, [I_ATOM, k, nb])
+            alloc atom := [I_ATOM, k, held_to(nb), nb]
+            append(out, atom)
+            g_atom := atom
             g_space := false
         }
     }
@@ -3417,13 +3502,245 @@ proc gather_in(fr, frags) {
     return true
 }
 
+# A word is what stands between two spaces, whichever elements it is in. Where a line
+# may end inside of it, the items are cut: a [9] is put there.
+proc cut_words(items, box) {
+    alloc cuts := {}               # by the place of an item: before which of its characters
+    alloc behind := {}             # and may a line end behind it? "outside": if what is around allows it
+    alloc marks := []              # [from, to] of the words in which there is any of that
+    alloc n := length(items)
+    alloc done := 0
+    for mid in to_cut {
+        if mid < done {
+            continue
+        }
+        alloc from := mid
+        loop from > done and not ends_word(items[from - 1]) {
+            from -= 1
+        }
+        done := mid + 1
+        loop done < n and not ends_word(items[done]) {
+            done += 1
+        }
+        alloc run := [i for i in from..done if items[i][0] == I_TEXT or items[i][0] == I_WBR]
+        if cut_word(items, run, cuts, behind) {
+            append(marks, [from, done])
+        }
+    }
+    if length(marks) == 0 {
+        return items
+    }
+    alloc out := []
+    alloc k := 0
+    alloc around := [box]          # the elements that are open before items[seen]
+    alloc seen := 0
+    for [from, to] in marks {
+        loop k < from {
+            append(out, items[k])
+            k += 1
+        }
+        alloc due := ""            # may the line end behind what has just been put there?
+        loop k < to {
+            alloc it := items[k]
+            if due != "" and it[0] != I_CLOSE {
+                if due == "outside" {
+                    loop seen < k {
+                        if items[seen][0] == I_OPEN {
+                            append(around, items[seen][1])
+                        } elif items[seen][0] == I_CLOSE {
+                            list_pop(around)
+                        }
+                        seen += 1
+                    }
+                }
+                if due == "always" or not (css.get(around[length(around) - 1].st, "white-space") in ["nowrap", "pre"]) {
+                    append(out, [I_WBR])
+                }
+                due := ""
+            }
+            if has_key(cuts, k) {
+                if cuts[k] != false {      # (else a hyphen that is not allowed there)
+                    alloc from2 := it[2]
+                    alloc own := it[1].cps
+                    alloc f := font_of(it[1].st)
+                    alloc ls := css.get(it[1].st, "letter-spacing")
+                    for cut in cuts[k] + [it[3]] {
+                        alloc w := (cut == from2 + 1 ? font.advance(f, own[from2]) : font.measure(f, own, from2, cut)) + ls * (cut - from2)
+                        append(out, [I_TEXT, it[1], from2, cut, w, it[5], it[6]])
+                        if cut < it[3] {
+                            append(out, [I_WBR])
+                        }
+                        from2 := cut
+                    }
+                }
+            } else {
+                append(out, it)
+            }
+            due := has_key(behind, k) ? behind[k] : due
+            k += 1
+        }
+    }
+    loop k < n {
+        append(out, items[k])
+        k += 1
+    }
+    return out
+}
+
+# A line may end at each of these, whatever is beside it.
+proc ends_word(it) {
+    alloc t := it[0]
+    return t == I_SPACE or t == I_BR or t == I_ATOM or t == I_WBR and length(it) == 1
+}
+
+proc widest_letter(k, from, to) {
+    alloc out := 0
+    for c in from..to {
+        out := max(out, width_of(k, c, c + 1))
+    }
+    return out
+}
+
+# How many letters of a text there is room for: the place of the first that has to go to
+# the next line. `one`: one has to stay in any case.
+proc fitting(k, from, to, room, one) {
+    alloc f := font_of(k.st)
+    alloc ls := css.get(k.st, "letter-spacing")
+    alloc x := 0
+    alloc at := from
+    for c in from..to {
+        if c > from and not breaks.one_letter(k.cps, from, c) {
+            at := c
+        }
+        x := x + font.advance(f, k.cps[c]) + ls
+        if x > room and (at > from or not one) {
+            return at
+        }
+    }
+    return to
+}
+
+# How wide a part of a text is.
+proc width_of(k, from, to) {
+    return font.measure(font_of(k.st), k.cps, from, to) + css.get(k.st, "letter-spacing") * (to - from)
+}
+
+# Puts into `cuts` and `behind` what cut_words() has to know of one word, the texts
+# items[i] for each i in `run`. Is there anything?
+proc cut_word(items, run, cuts, behind) {
+    if length(run) == 1 {
+        alloc only := items[run[0]]
+        if only[0] == I_WBR or only[5] {
+            return false
+        }
+        if not has_key(only[1], "tied") and says_breaks(only[1]) == "" {
+            alloc places := breaks.plain(only[1].cps, only[2], only[3])
+            if places != false {
+                if length(places) > 0 {
+                    cuts[run[0]] := places
+                }
+                return length(places) > 0
+            }
+        }
+    }
+    alloc any := false
+    # its characters, and which of them each item has
+    alloc cps := []
+    alloc starts := []
+    alloc simple := true
+    for i in run {
+        alloc it := items[i]
+        append(starts, length(cps))
+        if it[0] == I_WBR {
+            append(cps, 173)
+            simple := false
+            continue
+        }
+        alloc own := it[1].cps
+        alloc tied := has_key(it[1], "tied") ? it[1].tied : false
+        for k in it[2]..it[3] {
+            alloc c := own[k]
+            append(cps, c == 32 and tied != false and has_key(tied, k) ? 160 : c)
+            simple := simple and is_letter(c)
+        }
+    }
+    append(starts, length(cps))
+    alloc answers := {}            # by the style of the text
+    for k, i in run {
+        alloc it := items[i]
+        alloc here := []
+        alloc how := says_breaks(it[1])
+        if it[0] == I_TEXT and it[5] and k + 1 < length(run) {
+            # (no line ends in it, and behind it what comes next has its say)
+            how := says_breaks(items[run[k + 1]][1])
+        }
+        if not has_key(answers, how) {
+            answers[how] := simple and how == "" ? false : breaks.in_word(cps, 0, length(cps), how)
+        }
+        alloc may := answers[how]
+        if may == false {
+            continue
+        }
+        alloc next := starts[k + 1]
+        if it[0] == I_WBR {
+            if next < length(cps) and not may[next] {
+                cuts[i] := false
+                any := true
+            }
+            continue
+        }
+        if not it[5] {
+            for c in starts[k] + 1..next {
+                if may[c] {
+                    append(here, it[2] + c - starts[k])
+                }
+            }
+        }
+        if length(here) > 0 {
+            cuts[i] := here
+            any := true
+        }
+        alloc hidden := k + 1 < length(run) and items[run[k + 1]][1].tid == it[1].tid and run[k + 1] == i + 1    # a place for a hyphen that `hyphens` forbids
+        if next < length(cps) and may[next] and not hidden {
+            behind[i] := it[5] ? "outside" : "always"
+            any := true
+        }
+    }
+    return any
+}
+
+# What the style of a text says about where lines end, for breaks.in_word().
+proc says_breaks(k) {
+    alloc st := k.st
+    alloc lb := css.get(st, "line-break")
+    alloc wb := css.get(st, "word-break")
+    if lb == "anywhere" {
+        return lb
+    }
+    if lb == "auto" and wb != "break-all" and wb != "keep-all" and not has_key(k, "tongue") {
+        return ""
+    }
+    alloc eastern := has_key(k, "tongue") and lb != "strict" and (k.tongue == "zh" or lb != "auto")
+    return (lb == "strict" or lb == "loose" ? lb : "") + (wb == "break-all" or wb == "keep-all" ? " " + wb : "") + (eastern ? " eastern" : "")
+}
+
 proc items_of(box) {
     if has_key(box, "items") {
         return box.items
     }
     alloc out := []
     g_space := true
+    g_tied := false
+    g_depth := 0
+    g_level := 0
+    g_held := false
+    g_own := false
+    g_atom := false
+    to_cut := []
     gen_items(box, out)
+    if length(to_cut) > 0 {
+        out := cut_words(out, box)
+    }
     # spaces with nothing after them do not count, not even as a place to break
     alloc bare := true
     alloc kept := length(out)
@@ -3441,6 +3758,16 @@ proc items_of(box) {
     }
     box.items := kept == length(out) ? out : [it for it in out if it[0] != 0]
     return box.items
+}
+
+# Does a text end in a character that a picture behind it may not be parted from? A line
+# that is too narrow is cut there all the same.
+proc clings(it) {
+    if it[3] == it[2] or css.get(it[1].st, "line-break") == "anywhere" {
+        return false
+    }
+    alloc c := it[1].cps[it[3] - 1]
+    return c == 32 or not is_letter(c) and not breaks.places([c, 0xFFFC], 0, 2, [])[1]
 }
 
 # [narrowest, widest] the inline content of a block can be: the
@@ -3462,6 +3789,8 @@ proc inline_widths(box, deep) {
     alloc last := "none"           # and the side of the float before
     alloc sticky := old_rules and box.d == "table-cell" and css.get(box.st, "width")[0] == 3
     alloc over := false            # has the line come to its end? What closes there is on it yet
+    alloc word := false            # the text that has just been
+    alloc apart := false           # was it one that no line ends in, with others around it?
     for it in items {
         alloc t := it[0]
         if over and t != I_CLOSE {
@@ -3479,10 +3808,10 @@ proc inline_widths(box, deep) {
             may := false
             over := false
         }
-        alloc stays := t == I_ATOM and (it[2] or sticky and it[1].kind == K_REPL and it[1].node != false and it[1].node.tag == "img")
+        alloc glued := t == I_ATOM and sticky and it[1].kind == K_REPL and it[1].node != false and it[1].node.tag == "img"
         alloc shows := t == I_TEXT or t == I_ATOM or t == I_SPACE and it[4]
         if shows {
-            if may or t == I_TEXT and it[6] or t == I_ATOM and not stays and filled {
+            if may or t == I_ATOM and filled and not (it[2] or glued or word != false and clings(word)) {
                 mn := max(mn, run - hang)
                 run := 0
                 hang := 0
@@ -3492,20 +3821,34 @@ proc inline_widths(box, deep) {
             run += loose
             loose := 0
         }
+        word := t == I_TEXT ? it : t == I_OPEN or t == I_CLOSE ? word : false
+        apart := t == I_CLOSE and length(it) > 2 or (t == I_OPEN or t == I_CLOSE or t == I_TEXT) and apart
         if t == I_TEXT {
             cur := cur + it[4]
-            trail := 0
-            if not it[6] {
+            trail := it[1].kind == K_TEXT ? 0 : trail
+            if it[6] != 2 {
                 run := run + it[4]
+                hang := it[1].kind == K_TEXT ? 0 : hang
+                filled := true
+            } elif it[2] < it[3] {
+                # its first letter stays with what is before it, if that is not to be cut
+                if apart {
+                    mn := max(mn, run - hang)
+                    run := 0
+                    apart := false
+                }
+                mn := max(max(mn, run + width_of(it[1], it[2], it[2] + 1)), widest_letter(it[1], it[2], it[3]))
+                run := 0
                 hang := 0
                 filled := true
+                may := true
             }
         } elif t == I_SPACE {
             cur := cur + it[2]
-            trail := it[5] ? 0 : it[2]
+            trail := it[5] ? 0 : trail + it[2]
             if it[4] {
-                run := run + it[2]
-                hang := trail
+                run += filled or it[5] ? it[2] : 0
+                hang := filled ? trail : 0
             } else {
                 run += loose
                 loose := 0
@@ -3534,7 +3877,7 @@ proc inline_widths(box, deep) {
             trail := 0
             hang := 0
             filled := true
-            may := not stays
+            may := not (it[3] or glued)
         } elif t == I_BR {
             run += loose
             loose := 0
@@ -3806,6 +4149,10 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
             alloc bk_sp := 0           # with how many spaces,
             alloc bk_full := false     # and is there no room for the space there?
             alloc far := false         # the same of a place that is too far to the right
+            alloc hard := -1           # behind the last text that may be cut anywhere if need be
+            alloc burst := -1          # the item that is too wide for the line and stands there all the same,
+                                       # -2 for a text
+            alloc hang := 0            # spaces at the end that are kept and may stand out
             alloc spaces := 0
             alloc xe := x
             alloc j := i
@@ -3831,9 +4178,9 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     alloc from := it[2]
                     if j == i and part >= 0 {
                         from := part
-                        w := font.measure(font_of(it[1].st), it[1].cps, from, it[3])
+                        w := width_of(it[1], from, it[3])
                     }
-                    if x + w + max(0, closing(items, j)) > avail + 0.01 {
+                    if (w > 0 or it[1].kind == K_TEXT) and x + w + max(0, closing(items, j)) > avail + 0.01 {
                         if bk < 0 and far != false {
                             bk := far[0]
                             bk_x := far[1]
@@ -3845,7 +4192,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                             cut_sp := bk_sp
                             break
                         }
-                        if tight and not (started and it[6]) {
+                        if tight and not (started and it[6] > 0) {
                             alloc ny := fc_next(fc, oy + y)
                             if ny != false {
                                 y := ny - oy
@@ -3854,37 +4201,47 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                                 break
                             }
                         }
-                        if it[6] {
-                            alloc tf := font_of(it[1].st)
-                            alloc tcps := it[1].cps
-                            alloc k := from
-                            alloc acc := 0
-                            loop k < it[3] {
-                                alloc a := font.advance(tf, tcps[k])
-                                if x + acc + a > avail and (k > from or started) {
-                                    break
+                        if it[6] > 0 {
+                            alloc k := fitting(it[1], from, it[3], avail - x, hard < 0)
+                            if k == it[3] {
+                                # (it fits, but the edge behind it does not: that takes the last letter along)
+                                k -= 1
+                                loop k > from and breaks.one_letter(it[1].cps, from, k) {
+                                    k -= 1
                                 }
-                                acc := acc + a
-                                k := k + 1
                             }
                             if k > from and k < it[3] {
                                 end := j + 1
                                 split_at := k
                                 break
                             }
-                            if k == from and started {
-                                end := j
-                                break
+                        }
+                        if hard >= 0 {
+                            end := hard
+                            loop end < n and (items[end][0] == I_CLOSE or items[end][0] == I_OPEN and end + 1 < n and items[end + 1][0] == I_CLOSE) {
+                                end += items[end][0] == I_OPEN ? 2 : 1
                             }
+                            break
                         }
                     }
+                    hard := it[6] > 0 ? j + 1 : hard
                     x := x + w
                     xe := x
+                    burst := w > 0 and x > avail + 0.01 ? -2 : burst
+                    hang := 0
                     started := true
                     depth := 0
                 } elif t == I_SPACE {
                     if it[5] or started {
                         if it[4] == false and (started or j > i) {
+                            if depth > 0 and started and x > avail + 0.01 and x > spot[1] + 0.01 and (spot[1] <= avail + 0.01 or bk == spot[0]) and j + 1 < n and items[j + 1][0] == I_TEXT and items[j + 1][1].tid == it[1].tid {
+                                # no room for the edge of the element whose text begins with this
+                                # space: the line ends before that, at the element if need be
+                                end := bk < 0 ? spot[0] : bk
+                                cut_x := bk < 0 ? spot[1] : bk_x
+                                cut_sp := bk < 0 ? spot[2] : bk_sp
+                                break
+                            }
                             depth := 0
                             alloc alone := not it[5] and j > i and j + 1 < n and items[j + 1][0] == I_CLOSE and items[j - 1][0] == I_OPEN
                             if alone and x + it[2] <= avail + 0.01 and x + it[2] + closing(items, j) > avail + 0.01 {
@@ -3900,16 +4257,23 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                         if it[5] {
                             started := true
                             xe := x
+                            hang += it[2]
+                            free := not it[4]
                         } else {
                             spaces := spaces + 1
                         }
                     }
                 } elif t == I_WBR {
                     if started {
-                        bk := j
-                        bk_x := xe
-                        bk_sp := spaces
-                        bk_full := false
+                        alloc hyphen := length(it) > 1 ? it[3] : 0
+                        if hyphen > 0 and xe + hyphen > avail + 0.01 or x > xe and x > avail + 0.01 {
+                            far := far == false ? [j, xe + hyphen, spaces] : far
+                        } else {
+                            bk := j
+                            bk_x := xe + hyphen
+                            bk_sp := spaces
+                            bk_full := x > avail + 0.01
+                        }
                     }
                 } elif t == I_OPEN {
                     alloc ob := it[1]
@@ -3921,6 +4285,9 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     xe := has_edge(ob.st, "left") ? x : xe
                 } elif t == I_CLOSE {
                     alloc cb := it[1]
+                    if length(it) > 2 {
+                        hard := j + 1
+                    }
                     x := x + cb.pr + cb.br + cb.mr
                     depth := max(0, depth - 1)
                     if has_edge(cb.st, "right") {
@@ -3967,12 +4334,20 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     }
                     x := x + aw
                     xe := x
+                    burst := x > avail + 0.01 ? j : burst
+                    hang := 0
                     started := true
-                    free := it[2] == false
+                    free := it[3] == false
                 } elif t == I_BR {
-                    if bk > i and xe > avail + 0.01 {
-                        br_next := true
-                        break
+                    if bk > i and xe - hang > avail + 0.01 and burst != -2 {
+                        alloc from := burst + 1
+                        loop burst >= 0 and (items[from][0] == I_CLOSE or items[from][0] == I_SPACE and not items[from][5]) {
+                            from += 1
+                        }
+                        if burst < 0 or from < j {
+                            br_next := true
+                            break
+                        }
                     }
                     end := j + 1
                     # what ends here ends on this line
@@ -4133,7 +4508,7 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                     cut := true
                 }
                 if cut {
-                    w2 := font.measure(tm[0], tb.cps, from2, to2)
+                    w2 := width_of(tb, from2, to2)
                 }
                 if last != false and last_to == from2 and last_box == tb.tid {
                     last[3] := last[3] + w2
@@ -4154,8 +4529,12 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
                 }
                 last_to := to2
                 px := px + w2
-                pend := px
-                tail := 0
+                if tb.kind == K_TEXT {
+                    pend := px
+                    tail := 0
+                } else {
+                    append(after, [last, 1])    # (a wbr: a space before it goes all the same)
+                }
                 begun := true
                 real := true
             } elif t2 == I_SPACE {
@@ -4357,6 +4736,18 @@ proc lay_inline(box, cw, inner, cx, cy, ox, oy, fc) {
             }
             before := before or t2 == I_TEXT or t2 == I_ATOM or t2 == I_BR or t2 == I_CLOSE or t2 == I_SPACE and begun or t2 == I_OPEN and has_edge(it2[1].st, "left")
             k2 := k2 + 1
+        }
+        if end < n and split_at < 0 and forced == false and items[end][0] == I_WBR and length(items[end]) > 1 and real {
+            # a word goes on in the next line
+            alloc [_, hb, at, wide] := items[end]
+            alloc hs := nopen > 0 ? sh[nopen - 1] : 0
+            alloc hyphen := [1, px, hs, wide, metrics(hb.st)[0], hb.cps, at, at + 1, hb, css.get(hb.st, "letter-spacing")]
+            append(frags, hyphen)
+            if nopen > 0 and aside[nopen - 1] != false {
+                append(moved, [hyphen, aside[nopen - 1]])
+            }
+            px += wide
+            pend := px
         }
         # a space the line ended on does not show, and what comes after it,
         # which can only be edges, moves up
