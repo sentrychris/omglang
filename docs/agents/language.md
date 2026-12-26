@@ -715,6 +715,7 @@ name of one of its procs.
 | `list_join(parts, sep)` | joins a plain list of strings with separator `sep` in linear time (NUL-safe; rejects byte lists or non-string items with TypeError) |
 | `list_repeat(v, n)` | new list of `n` copies of `v` |
 | `bytes_repeat(v, n)` | new byte list of `n` copies of `v` (0..255) |
+| `bytes_shared(n)` | byte list of `n` zeros in memory that this program and the copies that `fork()` makes of it afterwards have together: what one writes there, the others see. Its length cannot change (`append`, `list_pop` and `list_truncate` are a ValueError); slices, `+` and `b[:]` give ordinary byte lists. Where there is no `fork` (Windows, JavaScript) it is a byte list like others, with that one rule. **There is no lock, and nothing says in which order others see what was written.** So tell them, over a `tcp_pair()` or a pipe: what was written before the message is there once it has been read |
 | `to_bytes(x)` | new byte list from a list of 0..255, a string's UTF-8, or a byte list. `to_bytes([])` is an empty one |
 | `value_to_bytes(v)`, `value_to_bytes(v, classes)` | any value as a byte list, the same on all back ends: for a socket, a file, another program. Lists and dicts are copied. A proc, or an object of a class that is not in the list `classes`, is a TypeError; more than 1,000 lists and dicts in each other, or a cycle, a ValueError |
 | `bytes_to_value(b)`, `bytes_to_value(b, classes)` | the value again; `classes` as it was given before, in the same order. Anything else than such bytes is a ValueError, never harm |

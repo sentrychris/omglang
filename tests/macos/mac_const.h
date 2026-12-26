@@ -129,6 +129,7 @@
 #define M_MAP_ANONYMOUS 4096
 #define M_MAP_FIXED 16
 #define M_MAP_PRIVATE 2
+#define M_MAP_SHARED 1
 #define M_MSG_DONTWAIT 128
 #define M_MSG_PEEK 2
 #define M_NOFLSH 2147483648LL

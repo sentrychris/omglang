@@ -457,6 +457,23 @@ export const BUILTINS: readonly BuiltinDoc[] = [
         see: ['to_bytes', 'bytes_copy', 'list_repeat', 'append']
     }),
     b({
+        name: 'bytes_shared',
+        category: 'Strings and collections',
+        signatures: ['bytes_shared(count)'],
+        params: [{ name: 'count', doc: 'How many bytes. Zero or more.' }],
+        minArgs: 1, maxArgs: 1,
+        summary: 'A new byte list of `count` zeros in memory that this program and the copies that `fork()` makes of it afterwards have together.',
+        details: 'What one of them writes there, the others see. Nothing says when: tell them over a `tcp_pair()` or a pipe, and what was written before the message is there once it has been read. Its length cannot change. Slices and `+` give ordinary byte lists. On Windows and in JavaScript, where a program cannot be copied, only this program sees it.',
+        returns: 'A byte list.',
+        returnType: 'list',
+        raises: [
+            'ValueError: `count` is negative. Later: `append`, `list_pop` and `list_truncate` would change its length.',
+            'TypeError: `count` is not an int.'
+        ],
+        example: 'alloc b := bytes_shared(4)\nb[1] := 255\nemit b                        # → [0, 255, 0, 0]',
+        see: ['bytes_repeat', 'fork', 'tcp_pair']
+    }),
+    b({
         name: 'to_bytes',
         category: 'Strings and collections',
         signatures: ['to_bytes(x)'],

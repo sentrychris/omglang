@@ -58,7 +58,7 @@ function omg_int_of(b) {
 // storing is stricter.
 
 class OmgBytes {
-    constructor(a, n) { this.a = a; this.n = n; }
+    constructor(a, n) { this.a = a; this.n = n; this.fixed = false; }
 }
 
 function omg_bytes_from(u8) { return new OmgBytes(Uint8Array.from(u8), u8.length); }
@@ -70,7 +70,13 @@ function omg_byte_check(v) {
         'a byte list holds whole numbers from 0 to 255, not ' + omg_to_string(v));
 }
 
+// The length of what bytes_shared() gives cannot change.
+function omg_bytes_fixed(b) {
+    if (b.fixed) omg_panic('ValueError', 'the length of shared bytes cannot change');
+}
+
 function omg_bytes_push(b, c) {
+    omg_bytes_fixed(b);
     if (b.n === b.a.length) {
         const na = new Uint8Array(b.n < 16 ? 16 : b.n * 2);
         na.set(b.a);
@@ -92,6 +98,16 @@ function omg_bytes_repeat(item, count) {
     const a = new Uint8Array(n);
     if (c !== 0) a.fill(c);
     return new OmgBytes(a, n);
+}
+
+// `count` zeros that copies of the program have together. No program can copy
+// itself in JavaScript, so there is only one that sees them.
+function omg_bytes_shared(count) {
+    if (!omg_is_int(count)) omg_panic('TypeError', 'bytes_shared() expects an int');
+    if (count < 0) omg_panic('ValueError', 'bytes_shared() count must be non-negative, got ' + count);
+    const b = omg_bytes_repeat(0, count);
+    b.fixed = true;
+    return b;
 }
 
 function omg_bytes_copy(src, from, dst, to, count) {
@@ -1381,6 +1397,7 @@ function omg_list_pop(xs, idx) {
     if (arguments.length === 1) {
         if (len === 0) omg_panic('IndexError', 'pop from empty list');
         if (isBytes) {
+            omg_bytes_fixed(xs);
             xs.n--;
             return xs.a[xs.n];
         }
@@ -1391,6 +1408,7 @@ function omg_list_pop(xs, idx) {
     }
     const i = _norm_idx(idx, len, 'list');
     if (isBytes) {
+        omg_bytes_fixed(xs);
         const val = xs.a[i];
         if (i < xs.n - 1) xs.a.copyWithin(i, i + 1, xs.n);
         xs.n--;
@@ -1416,8 +1434,12 @@ function omg_list_truncate(xs, n) {
     }
     const len = isBytes ? xs.n : xs.length;
     if (n < len) {
-        if (isBytes) xs.n = Number(n);
-        else xs.length = Number(n);
+        if (isBytes) {
+            omg_bytes_fixed(xs);
+            xs.n = Number(n);
+        } else {
+            xs.length = Number(n);
+        }
     }
     return null;
 }
@@ -2320,6 +2342,7 @@ const _omg_builtins = {
     dict_delete: omg_dict_delete,
     list_repeat: omg_list_repeat,
     bytes_repeat: omg_bytes_repeat,
+    bytes_shared: omg_bytes_shared,
     to_bytes: omg_to_bytes,
     bytes_copy: omg_bytes_copy,
     append: omg_append,
