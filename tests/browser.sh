@@ -476,6 +476,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-valid.txt)" "$(br_page tests/browser/pages/js/valid.html)"
     assert_eq "what forms hold, their buttons, labels and files, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-forms.txt)" "$(br_page tests/browser/pages/js/forms.html)"
+    assert_eq "what selectors say of 80 forms (:valid, :disabled, :checked ...), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-states.txt)" "$(br_page tests/browser/pages/js/states.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
     # the test server hands the page out, so that its scripts may ask
