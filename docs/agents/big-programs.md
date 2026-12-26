@@ -611,9 +611,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/rg35xxsp/build_and_ins
 The same program also runs without Anbernic's system, as the only program
 of a card that starts the handheld by itself: `omg_bare_hal.h` and
 `omg_bare_first.h` in the place of SDL2, and `card/build.sh` for the whole
-image. `card/qemu/` is a model of the handheld for QEMU; nothing of this has
-run on a real one yet. `raw-c.omg` translates raw mode to C, so that the
-kernel of OMG OS can get there (`tests/run.sh raw-c`).
+image. It runs on a real handheld (what was tried and what was not is in the
+README). `card/qemu/` is a model of the handheld for QEMU: it knows only what
+somebody wrote into it, so a change of a driver or of the start is not tested
+before it ran on the real one. `raw-c.omg` translates raw mode to C, so that
+the kernel of OMG OS can get there (`tests/run.sh raw-c`).
 
 Docs: `tools/rg35xxsp/README.md`.
 
