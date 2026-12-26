@@ -674,7 +674,7 @@ For a USB device that the kernel has no driver for, a program can be the driver.
 - Each device is a file, `/dev/bus/usb/001/002` for the second one at the first controller, and what can be done with it are Linux's `ioctl` calls (`usbdevfs`): requests, transfers that the program waits for or not, and choosing interfaces, settings and configurations. One program has an interface for itself.
 - `/sys/bus/usb/devices` says which devices there are and what each says about itself, with the names that Linux has for the files. Ubuntu's `lsusb`, also with `-t` and `-v`, shows it. Computers have several controllers, and hubs behind them, so a device is called `1-6.2` after the ports on the way to it.
 - When a device is plugged in or pulled out, all who listen are told (`NETLINK_KOBJECT_UEVENT`, `add` and `remove`). A program that has it open gets back what was still under way, with `ESHUTDOWN`, and after that `ENODEV`.
-- Printers, cameras and phones belong to root and the group `plugdev` (46), who can use them. All others are only for root: a program could read passwords from a keyboard, or change a key that one logs in with.
+- Printers, cameras, phones and Braille displays belong to root and the group `plugdev` (46), who can use them. All others are only for root: a program could read passwords from a keyboard, or change a key that one logs in with.
 
 It differs from Linux in this:
 
