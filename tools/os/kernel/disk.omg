@@ -19,9 +19,10 @@ alloc DISK_USB         := 4
 alloc DISK_VIRTIO      := 5
 alloc DISK_VSCSI       := 6             # a disk at a virtio SCSI controller
 alloc DISK_CRYPT       := 7
+alloc DISK_MEMORY      := 8             # all of it is in memory: guest.omg
 
 alloc DISK_MAX         := 32
-alloc DISK_STRIDE      := 184
+alloc DISK_STRIDE      := 192
 alloc DK_KIND          := 0             # 0 when it has been unplugged
 alloc DK_UNIT          := 8             # what the driver knows the disk by, or 0
 alloc DK_PORT          := 16            # or the controller, for NVMe
@@ -38,12 +39,13 @@ alloc DK_LETTER        := 136           # 1 for sda, 2 for sdb; 0 for those with
 
 alloc DK_BIG           := 144           # its own sectors have 512 << this bytes: 0 or 3
 alloc DK_LOCK          := 152           # a TaskLock: whoever has it gives the disk commands
+alloc DK_GUEST         := 160           # GUEST_*, once guest_is_stick has looked at it
 
 # What follows belongs to the row, whichever disk has it.
-alloc DK_STAYS         := 160
-alloc DK_OWN_LOCK      := 160           # DK_LOCK, unless it shares its controller with another disk
-alloc DK_WHOLE         := 168           # a page for one large sector, for whoever has the lock
-alloc DK_QUEUE         := 176           # what is to be written to it, or 0: writes.omg
+alloc DK_STAYS         := 168
+alloc DK_OWN_LOCK      := 168           # DK_LOCK, unless it shares its controller with another disk
+alloc DK_WHOLE         := 176           # a page for one large sector, for whoever has the lock
+alloc DK_QUEUE         := 184           # what is to be written to it, or 0: writes.omg
 
 alloc DISK_SHUTDOWN_US := 30_000_000
 
@@ -134,7 +136,7 @@ proc disk_add_big(kind, unit, port, sectors, big, model_cstr) {
     }
     alloc d := disk_table + idx * DISK_STRIDE
     alloc letter := 0
-    if kind != DISK_NVME and kind != DISK_CRYPT { letter := disk_free_letter(kind) }
+    if kind != DISK_NVME and kind != DISK_CRYPT and kind != DISK_MEMORY { letter := disk_free_letter(kind) }
     alloc lock := disk_lock_for(kind, unit, d)
     __memset(d, 0, DK_STAYS)
     wq_other_disk(__peek64(d + DK_QUEUE))
@@ -244,6 +246,9 @@ proc disk_place_omg(d) {
     if kind == DISK_CRYPT {
         return "encrypted "
     }
+    if kind == DISK_MEMORY {
+        return "in memory "
+    }
     if kind == 0 {
         return "unplugged, was at port "
     }
@@ -335,6 +340,12 @@ proc disk_io(d, writing, lba, count, buf) {
     if count > limit or lba > limit - count {
         return 0
     }
+    if writing != 0 and guest_on != 0 {
+        if kind == DISK_USB { guest_is_stick(d) }
+        if guest_may_write(d, lba, count) == 0 {
+            return 0
+        }
+    }
     if kind == DISK_CRYPT {
         return crypt_rw(d, writing, lba, count, buf)
     }
@@ -357,6 +368,9 @@ proc disk_io(d, writing, lba, count, buf) {
 proc disk_drive(d, writing, lba, count, buf) {
     alloc kind := __peek64(d + DK_KIND)         # it may have gone meanwhile
     alloc ok := 0
+    if writing != 0 and guest_may_write(d, lba, count) == 0 {
+        return 0
+    }
     if kind == DISK_AHCI {
         ok := ahci_rw(__peek64(d + DK_UNIT), writing, lba, count, buf)
     } elif kind == DISK_NVME {
@@ -373,6 +387,8 @@ proc disk_drive(d, writing, lba, count, buf) {
         }
     } elif kind == DISK_CRYPT {
         ok := crypt_whole(d, writing, lba, count, buf)
+    } elif kind == DISK_MEMORY {
+        ok := mdisk_rw(writing, lba, count, buf)
     }
     return ok
 }
@@ -453,7 +469,7 @@ proc disk_mark_on(d) {
     if kind == DISK_CRYPT {
         return disk_mark_on(crypt_under(d))
     }
-    if kind == DISK_USB or kind == 0 {
+    if kind == DISK_USB or kind == DISK_MEMORY or kind == 0 {
         return __peek64(d + DK_LOST)
     }
     return ata_lost
@@ -485,6 +501,8 @@ proc disk_flush_on(d, mark) {
         ok := vb_flush(__peek64(d + DK_UNIT))
     } elif kind == DISK_ATA {
         ok := ata_flush()
+    } elif kind == DISK_MEMORY {
+        ok := 1
     }
     if disk_mark_on(d) != mark {
         ok := 0
@@ -641,6 +659,11 @@ proc disk_choose(buf) {
     alloc i := 0
     loop i < disk_count {
         alloc d := disk_ptr(i)
+        # A guest has its files in memory, whatever is on the disks of the computer.
+        if guest_on != 0 and __peek64(d + DK_KIND) != DISK_MEMORY {
+            i += 1
+            continue
+        }
         alloc plain := disk_has_files(d, buf)
         if plain != 0 or __peek64(d + DK_LOCKED) != 0 {
             if best == 0 and plain != 0 {
@@ -722,14 +745,17 @@ proc disk_init() {
         __poke64(disk_table + i * DISK_STRIDE + DK_LOCK, lock)
         i += 1
     }
-    if ata_init() != 0 {
-        disk_add(DISK_ATA, 0, 0, ata_sectors, ata_name)
+    mdisk_init()
+    if boot_opt("disks=off") == 0 {
+        if ata_init() != 0 {
+            disk_add(DISK_ATA, 0, 0, ata_sectors, ata_name)
+        }
+        ahci_init()
+        nvme_init()
+        vb_init()
     }
-    ahci_init()
-    nvme_init()
-    vb_init()
     alloc same := disk_choose(buf)
-    if same == 0 {
+    if same == 0 and guest_on == 0 {
         same := disk_search_usb(buf)
     }
     if disk_fs != 0 and same != 1 {
