@@ -41,6 +41,8 @@ bin/omg --build tools/apps/gameboy/gameboy.omg omg-gameboy
 - **Colours**: a game without colours can be shown grey, green as on the first
   Game Boy, in the colours it has for a Super Game Boy, or in those that a Game Boy
   Color gives it (menu "View").
+- **Frames**: some old games draw one around the picture for a Super Game Boy. When
+  the game that runs has sent one, the menu "View" can show it.
 - **What flickers**: many games show shadows or shields in every other picture only,
   because the slow screens of the consoles made them half transparent. They are
   mixed here too ("What flickers" in the menu "View"); the rest stays sharp. All
@@ -86,7 +88,7 @@ the way of the picture to the window server.
 
 - No game pads yet: only the keyboard. No link cable: that has
   [`omggb`](../../gb/README.md), the same emulators for a terminal.
-- No border and no sound of the Super Game Boy.
+- No sound effects of the Super Game Boy.
 - An IPS file does not say which game it is for, and neither does a saved state from
   a file: one of another game stops this one, and Ctrl+Z brings it back.
 - What the emulators themselves cannot do is in
