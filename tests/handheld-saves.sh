@@ -1,0 +1,42 @@
+#!/bin/bash
+# How the RG35XXSP saves games (tools/rg35xxsp/omg_bare_saves.h), with a folder
+# as the card. What the card holds after each single write is not tried here:
+# that takes the emulated handheld (tools/rg35xxsp/card/qemu).
+
+set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+cd "$REPO_ROOT"
+
+HS_W="$TMPDIR_TEST/handheld-saves"
+mkdir -p "$HS_W/card/save/omgos"
+
+section "Saves on the handheld"
+
+if [ "$(uname -s)" != Linux ] || ! command -v cc >/dev/null 2>&1; then
+    echo "  (skipped: it takes Linux and a C compiler)"
+    end_suite
+fi
+if ! hs_out=$(cc -O2 -Wall -Wextra -Werror -DBARE_CARD="\"$HS_W/card\"" -Itools/rg35xxsp \
+    -Wl,--wrap=openat,--wrap=renameat,--wrap=fstatat -o "$HS_W/saves" tests/fixtures/handheld/saves.c -lpthread 2>&1); then
+    fail "it builds" "$hs_out"
+    end_suite
+fi
+pass "it builds"
+
+hs_out=$(timeout 120 "$HS_W/saves" 2>&1)
+hs_code=$?
+hs_lines=0
+while IFS= read -r line; do
+    case "$line" in
+        "ok "*) pass "${line#ok }"; hs_lines=$((hs_lines + 1)) ;;
+        *) fail "$line" "" ;;
+    esac
+done <<< "$hs_out"
+if [ "$hs_code" -eq 0 ] && [ "$hs_lines" -eq 16 ]; then
+    pass "all of it ran"
+else
+    fail "all of it ran" "code $hs_code after $hs_lines checks"
+fi
+
+end_suite

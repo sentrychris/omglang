@@ -61,10 +61,12 @@ register `0x07000114`. U-Boot then sets 1.1 V for both, as its device tree says;
 ### Saves
 
 A handheld is switched off at any moment, and on the FAT of a card a rename is
-several writes. So the program writes `X.sav.new`, and `omg_bare_first.h` makes of
-its `file_rename` something else: mark the new file as whole, write it over
-`X.sav`, remove it. A start finishes what was cut off. `X.sav.bak` is the save
-from before the game was started. A thread waits for the card, not the game.
+several writes. `omg_bare_saves.h` stands between the program and the card: what
+the program writes as `X.sav.new` is only in memory, and when it renames that to
+`X.sav`, a thread writes it to the card with a mark that says it is whole, then
+over `X.sav`, and removes it. A start finishes what was cut off. The game never
+waits for the card. `X.sav.bak` is the save from before the game was started.
+`tests/run.sh handheld-saves` tries all this with a folder as the card.
 
 Build it on Linux (packages: see the beginning of the script):
 
