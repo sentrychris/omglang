@@ -3,6 +3,7 @@
  *
  * Screen: DRM with buffers in plain memory. Sound: the ALSA kernel interface.
  */
+#include <linux/blkpg.h>
 #include <sys/klog.h>
 #include <sys/sysmacros.h>
 #include <drm/drm.h>
@@ -484,13 +485,44 @@ static void bare_facts(const char *path) {
     fclose(f);
 }
 
+#include "omg_bare_grow.h"
+
+static int bare_mount_vfat(const char *dev) { return mount(dev, BARE_CARD, "vfat", MS_NOATIME, "utf8,flush,errors=continue") == 0; }
+
+/* `disk` is a card whose first partition has our files and is not mounted now. */
+static void bare_grow_card(const char *disk) {
+    uint64_t bytes = 0;
+    struct bare_size size;
+    int fd = open(disk, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    int64_t from = bare_us();
+    int how = ioctl(fd, BLKGETSIZE64, &bytes) == 0 ? bare_grow(fd, bytes, &size) : 0;
+    if (how < 0) snprintf(bare_early, sizeof bare_early, "the card has room for %u MiB and could have %u, but does not take that: %s", size.was / 2048, size.is / 2048, strerror(errno));
+    if (how > 0) {
+        struct blkpg_partition part = { .start = (long long)size.start * 512, .length = (long long)size.is * 512, .pno = 1 };
+        struct blkpg_ioctl_arg to = { .op = BLKPG_RESIZE_PARTITION, .datalen = sizeof part, .data = &part };
+        int said = ioctl(fd, BLKPG, &to);
+        snprintf(bare_early, sizeof bare_early, "the card has room for %u MiB now, it was %u, that took %d ms%s%s", size.is / 2048, size.was / 2048, (int)((bare_us() - from) / 1000),
+                 said < 0 ? ", but the kernel keeps the old partition: " : "", said < 0 ? strerror(errno) : "");
+    }
+    close(fd);
+}
+
 static int bare_try_mount(void) {
-    static const char *const names[] = { "mmcblk0p1", "mmcblk1p1", "mmcblk2p1", "vda1", "vdb1", NULL };
-    for (int i = 0; names[i]; i++) {
-        char dev[32];
-        snprintf(dev, sizeof dev, "/dev/%s", names[i]);
-        if (access(dev, F_OK) != 0 || mount(dev, BARE_CARD, "vfat", MS_NOATIME, "utf8,flush,errors=continue") != 0) continue;
-        if (access(BARE_CARD "/omgos/card.txt", F_OK) == 0) { bare_say("card %s", dev); return 1; }
+    static const char *const names[][2] = { { "/dev/mmcblk0p1", "/dev/mmcblk0" }, { "/dev/mmcblk1p1", "/dev/mmcblk1" },
+        { "/dev/mmcblk2p1", "/dev/mmcblk2" }, { "/dev/vda1", "/dev/vda" }, { "/dev/vdb1", "/dev/vdb" } };
+    static int looked;
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        const char *dev = names[i][0];
+        if (access(dev, F_OK) != 0 || !bare_mount_vfat(dev)) continue;
+        int mine = access(BARE_CARD "/omgos/card.txt", F_OK) == 0;
+        if (mine && !looked && umount(BARE_CARD) == 0) {
+            looked = 1;
+            bare_grow_card(names[i][1]);
+            mine = bare_mount_vfat(dev);
+            if (!mine) bare_say("card %s: %s", dev, strerror(errno));
+        }
+        if (mine) { bare_say("card %s", dev); return 1; }
         umount(BARE_CARD);
     }
     return 0;

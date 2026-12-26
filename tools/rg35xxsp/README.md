@@ -86,11 +86,20 @@ tools/rg35xxsp/card/build.sh /tmp/card            # from the sources of everythi
 tools/rg35xxsp/card/build.sh /tmp/card program    # only our program, and the image again
 ```
 
-`first-card.zip` in that directory is for Windows. `write-card.ps1` in it
-writes only to **one certain card**: size, name and partition are written in the
-script, and it stops when anything is different, when there are games on the
-card or when there are two such cards. For another card, look at it with
-`Get-Disk` and `Get-Partition`, change these three lines and set `CARD_BYTES`.
+`omg-os-rg35xxsp.zip` in that directory is the image for every card from 8 GB on. An
+image writer such as [balenaEtcher](https://etcher.balena.io) or
+[Raspberry Pi Imager](https://www.raspberrypi.com/software) ("Use custom") takes it as
+it is. **Writing it erases the whole card that you choose there, with all games and saves
+on it.** On Linux and macOS `dd` with the unpacked image does the same. Nobody has started
+a real handheld from this image yet, only from a card that was made for its size.
+
+The image's partition is 6 GB, and a computer shows no more before the first start in the
+handheld. That start makes room for the whole card, up to 512 GB
+(`omg_bare_grow.h`): the tables of the image already have the size for that, so it writes
+four sectors and moves nothing. The last of them is what makes the card larger, so it can
+be switched off at any moment. `tests/run.sh handheld-card` tries that with files as cards
+of 8 GB to 3 TB. The emulated handheld did it with cards of 8, 64 and 512 GB, where it took
+up to 14 seconds.
 
 ### OMG OS's own kernel on this processor
 
@@ -101,13 +110,12 @@ kernel. The kernel's own part for this processor is not in the repository yet.
 
 | File in `card/` | What it is |
 | --------------- | ---------- |
-| `build.sh`, `card.omg` | make the image; the second one makes the partition table and the kernel's first files |
+| `build.sh`, `empty.sh`, `card.omg` | make the image; `empty.sh` the partition without files, `card.omg` the partition table and the kernel's first files |
 | `linux-7.3.5.defconfig`, `u-boot-2026.01.defconfig` | the settings |
 | `omg-rg35xxsp-{a,b}.dts` | the handheld for the kernel, one for each screen |
 | `linux-sun6i-dma-race.patch` | repairs a crash of the kernel when sound stops |
 | `u-boot-both-memories.patch` | one loader for LPDDR4 and LPDDR3 |
 | `files/` | what a person finds on the card |
-| `windows/` | writing the card |
 | `qemu/` | `-M rg35xxsp` for QEMU 10.2.0: the parts of the H700 that all of this uses |
 
 ---

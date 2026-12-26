@@ -67,6 +67,7 @@ BESIDE=(
     raw
     macos
     handheld-saves
+    handheld-card
     gdb
     os
     os-boot

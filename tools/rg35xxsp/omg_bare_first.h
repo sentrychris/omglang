@@ -298,6 +298,7 @@ __attribute__((constructor)) static void omg_first_program(int argc, char **argv
         snprintf(path, sizeof path, "%s-program.txt", base);
         int log = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
         if (log >= 0) { bare_say("log %s", path); dup2(log, 1); dup2(log, 2); close(log); }
+        if (bare_early[0]) bare_say("%s", bare_early);
         strcpy(bare_log, path);
         snprintf(path, sizeof path, "%s-kernel.txt", base);
         bare_kernel_log(path);
