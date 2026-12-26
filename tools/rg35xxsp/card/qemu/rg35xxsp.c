@@ -5,7 +5,8 @@
  * put together from the drivers of Linux, U-Boot and Trusted Firmware: it
  * shows that these parts fit together, not that the real chip is happy.
  *
- * -M rg35xxsp[,chips=lpddr3|lpddr4][,wrong=hang][,sound=FILE]
+ * -M rg35xxsp[,chips=lpddr3|lpddr4][,speed=0x5c00][,wrong=hang][,sound=FILE]
+ * (speed: what the fuses say of the processor; 0x6c00 is a fast one, 0x5c00 a slow one)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -78,7 +79,7 @@ typedef struct {
     FILE *sound;
     char *sound_file;
     uint32_t level[9];                  /* what the outside does to the pins */
-    char *memory, *wrong;
+    char *memory, *wrong, *speed;
 } Sp;
 
 #define TYPE_SP MACHINE_TYPE_NAME("rg35xxsp")
@@ -103,6 +104,9 @@ static void pmic_irq(void)
     qemu_set_irq(s->spi[103], on && (rd(s, NMI + 4) & 1));
 }
 
+static void memory_volts(void);
+static bool dram_kind(Sp *s);
+
 static int pmic_event(I2CSlave *i, enum i2c_event e) { PMIC(i)->count = 0; return 0; }
 static uint8_t pmic_recv(I2CSlave *i) { Pmic *p = PMIC(i); return p->regs[p->ptr++]; }
 static int pmic_send(I2CSlave *i, uint8_t v)
@@ -114,6 +118,7 @@ static int pmic_send(I2CSlave *i, uint8_t v)
     if (p->ptr >= 0x48 && p->ptr <= 0x4c) p->regs[p->ptr++] &= ~v;  /* interrupts seen */
     else p->regs[p->ptr++] = v;
     if (p->ptr > 0x40 && p->ptr <= 0x4d) pmic_irq();
+    if (p->ptr == 0x86) memory_volts();
     return 0;
 }
 static void pmic_init(Object *o)
@@ -138,6 +143,13 @@ static bool dram_right(Sp *s)
     int volt = PMIC(s->pmic)->regs[0x85] & 0x7f;
     return (m & 0x3f) == (four ? 0x20 : 0x08) && volt == (four ? 60 : 70)
         && ((m >> 24) & 3) == 1 && !(m & (1 << 12));
+}
+
+/* The voltage changes while the memory is in use. */
+static void memory_volts(void)
+{
+    Sp *s = SP(qdev_get_machine());
+    if (dram_kind(s)) qemu_log_mask(LOG_GUEST_ERROR, "memory voltage now %s\n", dram_right(s) ? "right" : "WRONG");
 }
 
 static bool dram_kind(Sp *s)
@@ -403,6 +415,7 @@ static void sp_reset(void *o)
     for (int b = 0; b < 9; b++)                 /* pins sleep until told otherwise */
         for (int i = 0; i < 4; i++) wr(s, PIO + b * 0x24 + i * 4, 0x77777777);
     for (int i = 0; i < 4; i++) wr(s, 0x050704c0 + 4 * i, 2675);     /* 54 degrees */
+    wr(s, 0x03006200, s->speed ? strtoul(s->speed, NULL, 0) : 0x6c00);
     PMIC(s->pmic)->ptr = 0;
     for (int i = 0; i < 4; i++) cpu_reset(CPU(s->cpu[i]));
     if (!s->card || blk_pread(s->card, 8 * KiB, 512, head, 0) < 0) { error_report("no card"); return; }
@@ -524,6 +537,8 @@ static void sp_init(MachineState *m)
 static char *get_memory(Object *o, Error **e) { return g_strdup(SP(o)->memory); }
 static void set_memory(Object *o, const char *v, Error **e) { SP(o)->memory = g_strdup(v); }
 static char *get_wrong(Object *o, Error **e) { return g_strdup(SP(o)->wrong); }
+static char *get_speed(Object *o, Error **e) { return g_strdup(SP(o)->speed); }
+static void set_speed(Object *o, const char *v, Error **e) { SP(o)->speed = g_strdup(v); }
 static void set_wrong(Object *o, const char *v, Error **e) { SP(o)->wrong = g_strdup(v); }
 
 static char *get_sound(Object *o, Error **e) { return g_strdup(SP(o)->sound_file); }
@@ -542,6 +557,7 @@ static void sp_class(ObjectClass *c, const void *d)
     mc->no_cdrom = mc->no_floppy = mc->no_parallel = 1;
     object_class_property_add_str(c, "chips", get_memory, set_memory);
     object_class_property_add_str(c, "sound", get_sound, set_sound);
+    object_class_property_add_str(c, "speed", get_speed, set_speed);
     object_class_property_add_str(c, "wrong", get_wrong, set_wrong);
 }
 

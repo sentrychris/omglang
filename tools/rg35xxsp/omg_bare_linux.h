@@ -526,6 +526,50 @@ static void bare_begin(void) {
     mount("pstore", "/sys/fs/pstore", "pstore", 0, "");
 }
 
+/* After a crash: does the memory keep what is written to it? All processor
+ * cores write and read 256 MiB, each its own part, for about three seconds. */
+#define BARE_TEST_CORES 4
+#define BARE_TEST_WORDS ((size_t)8 << 20)       /* of 8 bytes, for each */
+static uint64_t *bare_test_at;
+static uint64_t bare_test_wrong[BARE_TEST_CORES], bare_test_bits[BARE_TEST_CORES];
+static int bare_test_turns[BARE_TEST_CORES];
+
+static void *bare_test_part(void *arg) {
+    int me = (int)(intptr_t)arg;
+    uint64_t *p = bare_test_at + (size_t)me * BARE_TEST_WORDS;
+    int64_t begin = bare_us();
+    for (uint64_t turn = 0; bare_us() - begin < 3000000; turn++) {
+        uint64_t step = 0x9E3779B97F4A7C15ull, flip = turn & 1 ? ~0ull : 0;
+        for (size_t i = 0; i < BARE_TEST_WORDS; i++) p[i] = ((i + turn) * step) ^ flip;
+        for (size_t i = 0; i < BARE_TEST_WORDS; i++) {
+            uint64_t differ = p[i] ^ (((i + turn) * step) ^ flip);
+            if (differ) { bare_test_wrong[me]++; bare_test_bits[me] |= differ; }
+        }
+        bare_test_turns[me]++;
+    }
+    return NULL;
+}
+
+static void bare_test_memory(void) {
+    size_t bytes = BARE_TEST_CORES * BARE_TEST_WORDS * 8;
+    bare_test_at = (uint64_t *)mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (bare_test_at == MAP_FAILED) return;
+    pthread_t t[BARE_TEST_CORES];
+    int n = 0;
+    while (n < BARE_TEST_CORES && pthread_create(&t[n], NULL, bare_test_part, (void *)(intptr_t)n) == 0) n++;
+    uint64_t wrong = 0, bits = 0;
+    int turns = 0;
+    for (int i = 0; i < n; i++) {
+        pthread_join(t[i], NULL);
+        wrong += bare_test_wrong[i];
+        bits |= bare_test_bits[i];
+        turns += bare_test_turns[i];
+    }
+    munmap(bare_test_at, bytes);
+    bare_say("memory test: %d times 64 MiB, %llu words were wrong, in the bits %016llx", turns,
+             (unsigned long long)wrong, (unsigned long long)bits);
+}
+
 /* What there is to know about how the last time ended: the kernel's last
  * words, which stay in memory over a restart (start.cmd keeps a place for
  * them), and why the power chip was switched on and off. The bits of its
@@ -533,16 +577,21 @@ static void bare_begin(void) {
  * held for long, bit 1 a program, bit 3 too little power, bit 7 too hot. */
 static void bare_last_time(const char *base) {
     char line[128], path[160];
-    unsigned at, value, on = 0, off = 0;
+    unsigned at, value, on = 0, off = 0, volts = 0;
     FILE *f = fopen("/sys/kernel/debug/regmap/0-0034/registers", "re");
     if (f) {
         while (fgets(line, sizeof line, f))
             if (sscanf(line, "%x: %x", &at, &value) == 2) {
                 if (at == 0x20) on = value;
-                if (at == 0x21) { off = value; break; }
+                if (at == 0x21) off = value;
+                if (at == 0x85) { volts = value & 0x7f; break; }
             }
         fclose(f);
         bare_say("power chip: switched on by %02x, the last time off by %02x", on, off);
+        char kind[16] = "?";
+        bare_read_cmdline();
+        bare_option("omg.memory", kind, sizeof kind);
+        bare_say("memory: %s at %u mV", kind, volts <= 70 ? 500 + volts * 10 : 1220 + (volts - 71) * 20);
     }
     DIR *d = opendir("/sys/fs/pstore");
     if (!d) return;
@@ -562,6 +611,8 @@ static void bare_last_time(const char *base) {
     fsync(fileno(out));
     fclose(out);
     bare_say("THE KERNEL STOPPED THE LAST TIME, its last words are in %s", path);
+    sync();
+    bare_test_memory();
 }
 
 static void bare_end(int again) {
