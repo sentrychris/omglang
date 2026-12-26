@@ -123,6 +123,17 @@ each class.
 - `win.set_focus(widget)` gives the keyboard to a widget.
 - `win.to_front()` brings the window before those of other programs, for
   when the user has asked for it somewhere else. Only on an X server.
+- `win.set_full(true)` fills the screen with the window, and `win.is_full()`
+  says whether it does: the desktop has ways of its own to change that, so ask
+  in `win.on_resize`. It gives false where it cannot be done (only an X server
+  can). A widget whose `pointer(x, y)` is `"none"` hides the pointer there.
+- `win.host.awake()`, called now and then, tells the desktop that somebody watches
+  although they touch nothing.
+- `win.show_pixels(b, w, h, x, y)` is for films: a widget that has its pixels
+  ready (blue, green, red and one more byte for each) shows them at once, without
+  the picture that the window keeps of itself. When something lies over them, a menu
+  or a message, the widget is painted instead, so its `paint()` has to draw the
+  same. [`stage.omg`](../apps/films/stage.omg) is an example.
 - `win.may_close := proc() { ... }` is asked when the user closes the
   window. It can say false, ask them something in a dialog, and close it
   later with `win.shut_by_user()`. `win.on_close` is called when it is
