@@ -23,10 +23,20 @@ unpack are there too.
 ## Sticks
 
 A USB stick is there a moment after it was plugged in: Files shows it at the
-left, and its files are in `/media`. Before you pull it out, wait until everything is
-copied and a few seconds more: then all of it is on the stick.
+left, and its files are in `/media`. Before you pull it out, click
+on its name there with the right button and choose "Eject": a message says when everything is
+written.
 
-Sticks and memory cards of up to 32 GB mostly have FAT32, which is read and written.
+Sticks and memory cards have FAT32 or exFAT, which are read and written. Files of Windows
+(NTFS) and Linux (ext4, btrfs) can only be read. If a stick is encrypted, the desktop asks for its
+password.
+
+[USB sticks](../programs/sticks.md) erases a stick and encrypts it.
+
+## Backups
+
+A disk can break, and a computer can be stolen. [Backups](../programs/backup.md) keeps older versions of
+your files on a stick, also by itself whenever the stick is plugged in, and gets single files back.
 
 ## Hidden files
 

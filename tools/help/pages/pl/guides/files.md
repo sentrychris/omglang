@@ -1,4 +1,4 @@
-<!-- Translated from English page ca6f91c3. -->
+<!-- Translated from English page 204f2ce8. -->
 
 # Pliki i foldery
 
@@ -19,10 +19,21 @@ nowe teksty, obrazy ekranu i to, co rozpakujesz.
 
 ## Pendrive’y
 
-Pendrive pojawia się chwilę po włożeniu: Pliki pokazują go po lewej, a jego pliki są w `/media`. Zanim go wyjmiesz, poczekaj,
-aż wszystko się skopiuje, i jeszcze kilka sekund: wtedy wszystko jest na pendrivie.
+Pendrive pojawia się chwilę po włożeniu: Pliki pokazują go po lewej, a jego pliki są w
+`/media`. Zanim go wyjmiesz, kliknij tam jego nazwę prawym przyciskiem i wybierz „Wysuń”:
+komunikat powie, kiedy wszystko jest zapisane.
 
-Pendrive’y i karty pamięci do 32 GB mają zwykle FAT32, który system czyta i zapisuje.
+Pendrive’y i karty pamięci mają FAT32 lub exFAT, które system czyta i zapisuje. Pliki z Windows
+(NTFS) i Linuksa (ext4, btrfs) można tylko czytać. Jeśli pendrive jest zaszyfrowany, pulpit
+pyta o jego hasło.
+
+[Pendrive’y](../programs/sticks.md) to program, który wymazuje pendrive i go szyfruje.
+
+## Kopie zapasowe
+
+Dysk może się zepsuć, a komputer mogą ukraść. [Kopie zapasowe](../programs/backup.md) to
+program, który przechowuje starsze wersje twoich plików na pendrivie, także sam po każdym jego
+włożeniu, i odzyskuje pojedyncze pliki.
 
 ## Pliki ukryte
 

@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Instellingen
 
@@ -14,6 +14,10 @@ geluid, het netwerk en de mensen.
 - **Geluid**: hoe hard, voor alles en voor elk programma dat iets afspeelt
 - **Netwerk**: hoe de computer verbonden is; het adres komt van de router, of u typt het
 - **Mensen**: uw naam en wachtwoord, en wie de computer nog meer gebruikt
+- **Versleutelde schijf**: de wachtwoorden die de schijf openen als de computer start, en een
+  herstelsleutel. Alleen als de bestanden versleuteld zijn
+- **Updates**: een nieuwe versie van het systeem uit een bestand, of terug naar de vorige. Zie
+  [Updates](updates.md)
 - **Deze computer**: het systeem, de processor, het geheugen
 
 Een verandering geldt meteen. Voor het netwerk en andere mensen wordt om uw wachtwoord

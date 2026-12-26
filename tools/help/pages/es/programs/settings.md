@@ -1,4 +1,4 @@
-<!-- Translated from English page 8f18c236. -->
+<!-- Translated from English page 785e1e64. -->
 
 # Configuración
 
@@ -15,6 +15,10 @@ red y las personas.
 - **Sonido**: a qué volumen, para todo y para cada programa que suena
 - **Red**: cómo está conectado el equipo; la dirección viene del router, o la escribe usted
 - **Personas**: su nombre y contraseña, y quién más usa el equipo
+- **Disco cifrado**: las contraseñas que abren el disco cuando arranca el equipo, y una clave
+  de recuperación. Solo donde los archivos están cifrados
+- **Actualizaciones**: una versión nueva del sistema desde un archivo, o vuelta a la anterior.
+  Vea [Actualizaciones](updates.md)
 - **Este equipo**: el sistema, el procesador, la memoria
 
 Un cambio vale enseguida. Para la red y las otras personas le pide su contraseña.
