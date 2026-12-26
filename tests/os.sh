@@ -1049,6 +1049,7 @@ else
     assert_contains "changes are made once, and all is as on an ordinary filesystem" \
         "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
     fuse_out=$("$OS_W/changes" pairs 0 23 2>&1)
+    assert_eq "the pairs of calls finish successfully" "0" "$?"
     assert_contains "also when two calls are made at the same time, in every order" \
         "all is as it should be" "$(tail -n 3 <<< "$fuse_out")"
 fi
