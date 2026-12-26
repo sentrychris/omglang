@@ -19,7 +19,7 @@ look() {
     echo "On the screen:"
     tail -c 1500 $said
     # What the window that this is about has said (also in tests/sticks and tests/installer)
-    for more in /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents; do
+    for more in /tmp/said-ada-locked /tmp/said-sticks /tmp/said-files /tmp/said-installer /tmp/said-documents; do
         [ -e $more ] && echo "$more:" && tail -c 1500 $more
     done
     tail -n 5 /var/log/desktop.log
@@ -81,6 +81,14 @@ if [ -n "$again" ]; then
     omg-power sleep >> /check/wifi 2>&1
     until_said 'button "Wi-Fi" = Home'
     say "joined again"
+    # The bar continues to update behind the lock. Wait for the password
+    # field itself, then show that keys reach the desktop after unlocking.
+    until grep -q 'textbox "Password" \[focused\]' /tmp/said-ada-locked 2> /dev/null; do sleep 0.2; done
+    say "password after sleep"
+    while ps -e -o comm= | grep -q -x omg-greeter; do sleep 0.2; done
+    say "greeter ended"
+    until_said 'textbox "Search" = set'
+    say "launcher after sleep"
     exit
 fi
 echo '* * * * * echo a minute >> ~/minutes' | ada crontab -

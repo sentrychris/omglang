@@ -502,6 +502,12 @@ for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do
 done
 oss_keys shift
 oss_check "joined again" "when the computer has rested, it joins it again"
+oss_check "password after sleep" "the screen is locked when the computer wakes"
+oss_keys e n g i n e ret
+oss_check "greeter ended" "Ada's password closes the lock screen"
+oss_keys meta_l s e t
+oss_check "launcher after sleep" "she can use her desktop again"
+oss_keys esc
 for ((oss_i = 0; oss_i < OSS_TIMEOUT * 10; oss_i++)); do [ "$(grep -c '^[0-9a-f]* is in$' "$OSS_W/point")" -ge 2 ] && break; sleep 0.1; done
 assert_eq "the access point has seen both, and that it left" "is in, leaves, is in" \
     "$(sed -n 's/^[0-9a-f]* \(is in\|leaves\)$/\1/p' "$OSS_W/point" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
