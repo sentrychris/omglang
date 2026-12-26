@@ -162,6 +162,8 @@ alloc clock_last       := 0               # what clock_raw_ns has said last
 # it was only that ticks which were late came all at once. Ticks that do not come at all
 # make the CPU look faster, so in that direction it has to be more than twice as much. On a
 # machine that stands still again and again even that is no proof: the counter decides.
+alloc clock_ticks      := 0               # that have come, whatever pit_ticks makes of them
+alloc clock_came_at    := 0               # the TSC when the last one did
 alloc clock_from_tick  := 0
 alloc clock_from_tsc   := 0
 alloc clock_measured   := 0
@@ -176,11 +178,11 @@ proc clock_proof(m) {
 }
 
 proc clock_measure() {
-    alloc ticks := pit_ticks - clock_from_tick
+    alloc ticks := clock_ticks - clock_from_tick
     alloc m := 0
-    if clock_from_tsc != 0 { m := __udiv(clock_tick_at - clock_from_tsc, ticks * 10_000) }
-    clock_from_tick := pit_ticks
-    clock_from_tsc := clock_tick_at
+    if clock_from_tsc != 0 { m := __udiv(clock_came_at - clock_from_tsc, ticks * 10_000) }
+    clock_from_tick := clock_ticks
+    clock_from_tsc := clock_came_at
     alloc wrong := m * 4 < tsc_per_us * 3 or m > tsc_per_us * 2
     if m > 0 and wrong and m * 10 > clock_measured * 9 and m * 10 < clock_measured * 11 {
         alloc right := clock_proof(m)
@@ -188,36 +190,103 @@ proc clock_measure() {
             pace_changes(tsc_per_us, right)
             tsc_per_us := right
             cpu_mhz := right
+            clock_sure := 0
+            clock_right := 0
         }
     }
     clock_measured := m
     return 0
 }
 
+# === Ticks That Did Not Come ================================================
+#
+# A virtual machine does not run all the time. Of the ticks that were due meanwhile one
+# comes, or all of them later, one right after the other: that depends on what it runs in.
+# Where the TSC always counts equally fast, and enough ticks have confirmed how fast, it
+# says how many were due, and the clock has them at once. Those that come after all are not
+# counted a second time.
+#
+# After more than a second, somebody has stopped the machine, or closed the lid of the
+# computer that it runs on. Programs could do nothing in that time, so it is for these
+# clocks as if the computer had been at rest.
+
+alloc CLOCK_MOST       := 100             # ticks that are made up for at once
+alloc CLOCK_ENOUGH     := 20              # for clock_right
+alloc CLOCK_LATER      := 500             # ticks until nobody expects the others any more
+
+alloc clock_steady     := 0               # the TSC counts equally fast all the time
+alloc clock_right      := 0               # how many more ticks came when it said so than not
+alloc clock_sure       := 0               # and we know how fast
+alloc clock_ahead      := 0               # ticks that are counted and may still come
+alloc clock_ahead_at   := 0               # where the TSC was at a tick of the clock then,
+alloc clock_ahead_tick := 0               # and which one that was
+alloc clock_ahead_till := 0
+
+proc clock_tick(now) {
+    clock_ticks += 1
+    clock_came_at := now
+    alloc period := 10_000 * tsc_per_us
+    alloc gap := now - clock_tick_at
+    if clock_sure == 0 or gap < 0 {
+        pit_ticks += 1
+        clock_tick_at := now
+        clock_right := gap * 8 > period * 7 and gap * 8 < period * 9 ? clock_right + 1 : max2(clock_right - 1, 0)
+        clock_sure := clock_steady != 0 and clock_right >= CLOCK_ENOUGH
+    } elif clock_ahead > 0 and now - clock_ahead_at + __lsr(period, 2) < (pit_ticks + 1 - clock_ahead_tick) * period {
+        # That one is counted.
+        clock_ahead -= 1
+        clock_ahead_till := now + CLOCK_LATER * period
+    } elif gap < 2 * period {
+        pit_ticks += 1
+        clock_tick_at := now
+        if clock_ahead > 0 and now - clock_ahead_till > 0 { clock_ahead := 0 }
+    } else {
+        alloc due := __udiv(gap, period)
+        if due <= CLOCK_MOST {
+            pit_ticks += due
+            clock_tick_at += due * period
+        } else {
+            clock_stood(gap - period)
+            clock_came_at := now
+            pit_ticks += 1
+            clock_tick_at := now
+        }
+        clock_ahead += due - 1
+        clock_ahead_at := clock_tick_at
+        clock_ahead_tick := pit_ticks
+        clock_ahead_till := now + CLOCK_LATER * period
+    }
+    if clock_ticks - clock_from_tick >= 50 { clock_measure() }
+    return 0
+}
+
 # === Reading It =============================================================
 
-proc clock_on_tick() {
-    clock_tick_at := __rdtsc()
-    if pit_ticks - clock_from_tick >= 50 { clock_measure() }
-    return 0
+# Newer processors say that their TSC counts equally fast. For a virtual machine it is that
+# of the computer below, and nobody runs one on a computer so old that it does not.
+proc clock_look() {
+    if (cpu_cpuid_reg(1, 0, 2) & 0x8000_0000) != 0 { clock_steady := 1 }
+    if __ult(cpu_cpuid_reg(0x8000_0000, 0, 0), 0x8000_0007) == 0 and (cpu_cpuid_reg(0x8000_0007, 0, 3) & 0x100) != 0 { clock_steady := 1 }
+    return clock_steady
 }
 
 # Nanoseconds since the start, as the machine counts them. The clock that everything
 # goes by is clock_ns in walltime.omg: this one, a little faster or slower when somebody
 # has found out that the machine counts wrong.
 #
-# The ticks count, and the TSC says how far it is to
-# the next one. If that is late, time nearly stands still until it comes, one
-# nanosecond for each look: it must never go back, and a program that waits for a
-# moment must not see it too early. But two looks never give the same.
+# The ticks count, and the TSC says how far it is to the next one. If that is late, time
+# goes on where the clock would make up for it, and nearly stands still where not, one
+# nanosecond for each look: it must never go back, and a program that waits for a moment
+# must not see it too early. But two looks never give the same.
 proc clock_raw_ns() {
     alloc flags := hal_irq_save()
     alloc past := 0
     if clock_tick_at != 0 { past := __rdtsc() - clock_tick_at }
     if past < 0 { past := 0 }
     alloc us := __udiv(past, tsc_per_us)
-    alloc ns := 9_999_999
-    if us < 10_000 { ns := us * 1000 + __udiv((past - us * tsc_per_us) * 1000, tsc_per_us) }
+    alloc most := clock_sure != 0 ? CLOCK_MOST * 10_000 : 10_000
+    alloc ns := most * 1000 - 1
+    if us < most { ns := us * 1000 + __udiv((past - us * tsc_per_us) * 1000, tsc_per_us) }
     ns += pit_ticks * 10_000_000
     if ns <= clock_last { ns := clock_last + 1 }
     clock_last := ns
@@ -264,7 +333,14 @@ proc clock_stop() {
 proc clock_goes_on() {
     alloc lost := max2(__rdtsc() - clock_stands, 0)
     clock_stands := 0
+    return clock_stood(lost)
+}
+
+# So many cycles have gone by that were no time.
+proc clock_stood(lost) {
+    clock_ahead := 0
     clock_tick_at += lost
+    clock_came_at += lost
     if clock_from_tsc != 0 { clock_from_tsc += lost }
     turns_later(lost)
     timers_later(lost)
