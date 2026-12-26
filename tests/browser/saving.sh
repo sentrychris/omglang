@@ -168,6 +168,14 @@ a picture says where it was pressed
 everything as it was
 files are chosen from the folders of the user
 ... with keys or the mouse, and only the kinds that the page wants" "$(br_at_window sending start)"
+    assert_eq "the mouse over a page: :hover, :active, :focus, and what scripts hear of it, as in Chromium" "a menu opens under the mouse and closes when it leaves
+a button that is pressed
+a field that has the keyboard, and what is beside it
+... and is right once something stands in it
+a page that does not want what the mouse does otherwise
+AAAA00
+a slider that keeps the mouse
+a button that is off, and the other buttons of the mouse" "$(br_at_window pointing start)"
     assert_eq "boxes that scroll go with the wheel, keys and their bars, as the page hears" "the box inside first, then the one around it, then the page
 a box that keeps it to itself
 a page may keep the wheel for itself
