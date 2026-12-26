@@ -3523,6 +3523,22 @@ alloc obj_line := list_repeat(0, 20480)
 alloc obj_line_n := list_repeat(0, 160)
 alloc obj_line_half := list_repeat(0, 160) # whether a half-transparent one is among them
 alloc obj_windows := 0                     # how many sprites make the sprite window
+# A console has 1210 cycles for the sprites of a line, or 954 when the game wants the
+# rest for itself. A plain sprite takes one for each dot of its width, a turned one two
+# and 10 more. Those at the end of OAM get nothing when it is used up. Sprites beside the
+# screen may cost a console something as well; here they do not, as in mGBA, because a
+# sprite that is missing does more harm than one that a console leaves out.
+alloc obj_cost := list_repeat(0, 128)
+alloc obj_scarce := false                  # whether it can be used up at all
+alloc obj_spent := list_repeat(0, 160)
+alloc obj_end := list_repeat(128, 320)     # the first sprite without time on each line: of 1210, of 954
+# A console goes through the sprites of a line from the first in OAM to the last and keeps
+# one dot for each place. A sprite whose priority is nearer puts its colour there, and
+# where it is empty it still leaves its priority to the colour it finds. So a man behind
+# a wall shows in front of it where the empty edge of a nearer sprite passes. Only lines
+# where a nearer sprite comes later in OAM and touches the other need this way of drawing.
+alloc obj_crossed := false                 # whether there is any such pair
+alloc obj_dots := list_repeat(0, 256)      # place in the palette, priority << 16 (4: empty), half << 20
 
 # The sprites of a line are put together while the line before it is shown, so
 # this comes one line early: what is written to OAM later shows a line later.
@@ -3543,6 +3559,9 @@ proc obj_collect(first) {
     oam_changed := false
     obj_first := first
     obj_windows := 0
+    obj_crossed := false
+    alloc cost := 0
+    alloc farthest := 0
     alloc i := first
     loop i < 160 {
         obj_line_n[i] := 0
@@ -3554,6 +3573,7 @@ proc obj_collect(first) {
         alloc o := i << 3
         alloc a0 := oam[o] | (oam[o + 1] << 8)
         alloc level := 4
+        obj_cost[i] := 0
         # Bits 8 and 9: 2 is "off". Mode 3 and shape 3 do not exist.
         if (a0 & 0x300) != 0x200 and (a0 & 0xC00) != 0xC00 and (a0 & 0xC000) != 0xC000 {
             alloc a1 := oam[o + 2] | (oam[o + 3] << 8)
@@ -3568,17 +3588,24 @@ proc obj_collect(first) {
             obj_h[i] := h
             if (a0 & 0x300) == 0x300 { w := w << 1 }
             alloc x := a1 & 511
+            if x < 240 or x + w >= 512 {
+                obj_cost[i] := (a0 & 0x100) != 0 ? 10 + w * 2 : w
+                cost += obj_cost[i]
+            }
             if x < 240 or x + w > 512 {
                 level := (a2 >> 10) & 3
                 if (a0 & 0xC00) == 0x800 {
                     level := 5
                     obj_windows += 1
-                }
+                } elif level < farthest { obj_crossed := true }
+                else { farthest := level }
             }
         }
         obj_level[i] := level
         i += 1
     }
+    obj_scarce := cost >= 954
+    if obj_scarce { obj_spend(first) }
     # Behind each other by priority, and the last one first.
     alloc n3 := 0
     alloc n2 := 0
@@ -3625,13 +3652,116 @@ proc obj_collect(first) {
     }
 }
 
+proc obj_spend(first) {
+    alloc i := first
+    loop i < 160 {
+        obj_spent[i] := 0
+        obj_end[i] := 128
+        obj_end[160 + i] := 128
+        i += 1
+    }
+    i := 0
+    loop i < 128 {
+        alloc cost := obj_cost[i]
+        alloc n := 0
+        if cost > 0 { n := obj_h[i] }
+        if (obj_a0[i] & 0x300) == 0x300 { n := n << 1 }
+        alloc y := obj_a0[i] & 255
+        loop n > 0 {
+            if y >= first and y < 160 {
+                alloc spent := obj_spent[y]
+                if spent >= 954 {
+                    if obj_end[160 + y] == 128 { obj_end[160 + y] := i }
+                    if spent >= 1210 and obj_end[y] == 128 { obj_end[y] := i }
+                }
+                obj_spent[y] := spent + cost
+            }
+            y := (y + 1) & 255
+            n -= 1
+        }
+        i += 1
+    }
+}
+# The first sprite that line y has no time for.
+proc obj_last(y) {
+    if not obj_scarce { return 128 }
+    return obj_end[(reg_dispcnt & 0x20) != 0 ? 160 + y : y]
+}
+
+# Whether two of the `n` sprites on line y change each other's priority.
+proc obj_mixed(y, n) {
+    alloc row := y << 7
+    alloc first := 128                             # of those farther away
+    alloc k := 0
+    loop k < n {
+        alloc i := obj_line[row + k]
+        alloc level := obj_level[i]
+        alloc start := k
+        loop k < n and obj_level[obj_line[row + k]] == level {
+            i := obj_line[row + k]
+            if i > first {
+                alloc x := obj_a1[i] & 511
+                alloc w := obj_w[i]
+                if (obj_a0[i] & 0x300) == 0x300 { w := w << 1 }
+                alloc j := 0
+                loop j < start {
+                    alloc other := obj_line[row + j]
+                    if other < i {
+                        alloc ow := obj_w[other]
+                        if (obj_a0[other] & 0x300) == 0x300 { ow := ow << 1 }
+                        alloc ox := obj_a1[other] & 511
+                        if ((x - ox) & 511) < ow or ((ox - x) & 511) < w { return true }
+                    }
+                    j += 1
+                }
+            }
+            k += 1
+        }
+        # The last of a priority is the first of them in OAM.
+        i := obj_line[row + k - 1]
+        if i < first { first := i }
+    }
+    return false
+}
+
+# Line y of all sprites up to `end`, in the order of a console.
+proc obj_mix(y, end) {
+    alloc x := 0
+    loop x < 240 {
+        obj_dots[x] := 0x40000
+        x += 1
+    }
+    alloc i := 0
+    loop i < end {
+        if obj_level[i] < 4 {
+            alloc h := obj_h[i]
+            if (obj_a0[i] & 0x300) == 0x300 { h := h << 1 }
+            if ((y - (obj_a0[i] & 255)) & 255) < h { draw_obj_turned(i, y, 0, 240, false, true) }
+        }
+        i += 1
+    }
+}
+
+# What obj_mix found of one priority, between two columns.
+proc show_dots(level, from, to, pairs) {
+    alloc x := from
+    loop x < to {
+        alloc v := obj_dots[x & 255]
+        if ((v >> 16) & 7) == level {
+            if pairs { line[x & 255] := (line[x & 255] << 32) | pal_raw[v & 511] | 0x100000 | ((v & 0x100000) << 2) }
+            else { line[x & 255] := pal_colour(v & 511) }
+        }
+        x += 1
+    }
+}
+
 # One sprite on one line, between two columns. `pairs` says how `line` is kept.
 proc draw_obj(i, y, from, to, pairs) {
     alloc a0 := obj_a0[i]
     alloc a1 := obj_a1[i]
     alloc a2 := obj_a2[i]
     if (a0 & 0x1100) != 0 {
-        draw_obj_turned(i, y, from, to, pairs)
+        draw_obj_turned(i, y, from, to, pairs, false)
         return none
     }
     if (reg_dispcnt & 7) >= 3 and (a2 & 0x3FF) < 512 { return none }
@@ -3734,8 +3864,8 @@ proc draw_obj(i, y, from, to, pairs) {
 }
 
 # A sprite that is turned, or has a mosaic, or makes the sprite window (then the
-# columns are 0 and 240 and obj_win takes it): pixel by pixel.
-proc draw_obj_turned(i, y, from, to, pairs) {
+# columns are 0 and 240 and obj_win takes it), or any sprite for obj_mix: pixel by pixel.
+proc draw_obj_turned(i, y, from, to, pairs, dots) {
     alloc a0 := obj_a0[i]
     alloc a1 := obj_a1[i]
     alloc a2 := obj_a2[i]
@@ -3787,6 +3917,7 @@ proc draw_obj_turned(i, y, from, to, pairs) {
     alloc wide := (a0 >> 13) & 1
     alloc flat := (reg_dispcnt & 0x40) != 0
     alloc tag := 0x100000 | ((a0 & 0x400) << 12)
+    alloc rank := (obj_level[i] << 16) | ((a0 & 0x400) << 10)
     alloc pal := 256 | ((a2 >> 8) & 0xF0)
     if wide == 1 { pal := 256 }
     if not flat and wide == 1 { tile &= 0x3FE }
@@ -3815,7 +3946,13 @@ proc draw_obj_turned(i, y, from, to, pairs) {
                 v := vram[0x10000 + (((number << 5) + ((ty & 7) << 2) + ((tx & 7) >> 1)) & 0x7FFF)]
                 v := (v >> ((tx & 1) << 2)) & 15
             }
-            if v != 0 {
+            if dots {
+                alloc old := obj_dots[x & 255]
+                if (rank & 0x70000) < (old & 0x70000) {
+                    if v != 0 { obj_dots[x & 255] := rank | pal | v }
+                    elif (old & 0x40000) == 0 { obj_dots[x & 255] := rank | (old & 511) }
+                }
+            } elif v != 0 {
                 if window { obj_win[x] := 1 }
                 elif pairs {
                     alloc old := line[x & 255]
@@ -3880,13 +4017,14 @@ proc cut_windows(y) {
             x += 1
         }
         alloc i := 0
+        alloc end := obj_last(y)
         alloc found := false
-        loop i < 128 {
+        loop i < end {
             if obj_level[i] == 5 {
                 alloc h := obj_h[i]
                 if (obj_a0[i] & 0x300) == 0x300 { h := h << 1 }
                 if ((y - (obj_a0[i] & 255)) & 255) < h {
-                    draw_obj_turned(i, y, 0, 240, false)
+                    draw_obj_turned(i, y, 0, 240, false, false)
                     found := true
                 }
             }
@@ -4363,6 +4501,9 @@ proc ppu_render_scanline(y) {
     alloc mode := reg_dispcnt & 7
     alloc sprites := 0
     if (reg_dispcnt & 0x1000) != 0 { sprites := obj_line_n[y] }
+    alloc end := obj_last(y)
+    alloc mixed := sprites > 1 and obj_crossed and obj_mixed(y, sprites)
+    if mixed { obj_mix(y, end) }
 
     # Whether a colour effect can show on this line.
     alloc pairs := false
@@ -4414,9 +4555,21 @@ proc ppu_render_scanline(y) {
             }
             bg -= 1
         }
+        if mixed {
+            alloc s := 0
+            loop s < seg_n {
+                if (seg_mask[s] & 16) != 0 { show_dots(level, seg_from[s], seg_from[s + 1], pairs) }
+                s += 1
+            }
+            k := sprites
+        }
         loop k < sprites {
             alloc i := obj_line[(y << 7) + k]
             if obj_level[i] != level { break }
+            if i >= end {
+                k += 1
+                continue
+            }
             alloc s := 0
             loop s < seg_n {
                 if (seg_mask[s] & 16) != 0 {

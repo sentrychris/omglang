@@ -251,15 +251,30 @@ being a Game Boy with other colours.
 ## Random screens for the GBA
 
 5,000 random screens (every background mode, sprites plain, turned and
-doubled, windows, mosaic, blending, odd values) were drawn by our core, by
-mGBA, and dot by dot by a plain program written from the description of the
-hardware. Ours is the same as the plain one in all 5,000, and mGBA in 3,959;
-one step of a colour in 31 is let pass, because ours rounds when it blends and
-mGBA cuts off. Every difference we looked into was mGBA's: with a mosaic it
-lets a colour run on into an empty tile, and it moves tiles that the edge of a
-window cuts. Maps and tiles that reach from the backgrounds' memory into the
-sprites' were left out. One fault was found and mended: a sprite of 256 colours
-that starts at the last tile stopped the emulator.
+doubled, crowds of sprites, windows, mosaic, blending, odd values) were drawn by
+our core, by mGBA, and dot by dot by a plain program written from the description
+of the hardware. Ours is the same as the plain one in all 5,000, and mGBA in
+3,083; one step of a colour in 31 is let pass, because ours rounds when it blends
+and mGBA cuts off. The differences we looked into were mGBA's: with a mosaic it
+lets a colour run on into an empty tile, and it moves tiles that the edge of the
+screen or of a window cuts. About one we do not know: a half-transparent sprite
+with nothing to mix with, while the picture is made darker or brighter and
+sprites are not chosen for that. mGBA changes it all the same; ours does not.
+Maps and tiles that reach from the backgrounds' memory into the sprites' were left
+out. A sprite of 256 colours that starts at the last tile stopped the emulator;
+that was found here and mended.
+
+Two rules for sprites were found by comparing, and both are now as in mGBA, in
+1,000 of 1,000 crowded screens without backgrounds:
+
+- A line has 1,210 cycles for sprites, or 954 when the game keeps the rest for
+  itself. A plain sprite takes one for each dot of its width, a turned one two and
+  10 more. Those at the end of the table are left out when the time is used up.
+  Sprites beside the screen cost nothing here; one description says that they
+  cost a console something too.
+- A sprite whose priority is nearer leaves this priority, where it is empty, to
+  the sprite under it. One of 209 free games shows it (Forever Witch Fighter: 8 dots
+  that now are as in mGBA).
 
 Those are still pictures. In 2,000 more, DMA changes registers after every line:
 scrolling, turning, windows, blending, mosaic, palettes, BGCNT or DISPCNT. Ours
@@ -277,8 +292,6 @@ A register that changes in the middle of a line counts for the whole line.
 
 ## Not there
 
-- The GBA's limit of sprites on a line: all are drawn, where a console runs
-  out of time.
 - The link cable of the GBA, and four players on the Game Boy. The port of the GBA
   is there, with nothing plugged in.
 - The frame that a Super Game Boy draws around the picture, and over its edges
