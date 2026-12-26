@@ -386,7 +386,7 @@ assert_eq "it says what it is" "OMG-OS" "$(oss_file check/uname.out)"
 oss_reads=
 [ ${#oss_dots[@]} = 0 ] || oss_reads="ada:omg-reader "
 assert_eq "each program runs as who it should" \
-    "ada:edit ada:omg-desktop ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
+    "ada:edit ada:omg-desktop ${oss_reads}ada:omg-shell ${oss_reads:+ada:omg-usb-talk }ada:settings names:namesd printers:omg-usb-news printers:omg-usb-printer root:crond root:init root:namesd root:omg-login root:omg-power root:omg-wifi root:timed sound:soundd" \
     "$(oss_file check/running | grep -v 'sys/\| ps$\| sh$\| as$\| sleep$' | sed 's/  */:/' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
 assert_eq "the service for names runs, and all programs ask it" "Others on the network find this computer as bare.local.
 Name servers: 10.0.2.3
