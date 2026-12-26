@@ -1,0 +1,518 @@
+# tools/os/kernel/arm/lcd.omg
+#
+# The handheld's screen: 640 by 480 pixels behind the chip's display engine
+# (DE33) and its timing controller (TCON), and a panel that is told by hand how
+# to work. Two kinds of panel were sold. What each has to be told is in a file,
+# /usr/share/omg/screen-a or screen-b, in the form that Linux's driver has.
+#
+# /dev/fb0 is the screen. A program that writes a whole picture at once writes
+# it where nobody looks yet, and it is shown when the screen has finished the
+# one before: no picture is ever half old, half new. The next write waits until
+# there is room again, so whoever writes pictures runs as fast as the screen.
+#
+# Until a program has the screen, it shows what the kernel says.
+
+alloc LCD_W            := 640
+alloc LCD_H            := 480
+alloc LCD_BYTES        := 1_228_800       # LCD_W * LCD_H * 4
+alloc LCD_IRQ          := 96
+
+alloc lcd_top          := 0               # which part gets which signal
+alloc tcon_at          := 0
+alloc de_at            := 0
+alloc de_mix           := 0               # puts the planes on top of each other
+alloc de_plane         := 0               # the one plane that we use
+alloc pwm_at           := 0
+
+alloc lcd_on           := 0
+alloc lcd_kind         := 0               # its file, as Linux has it
+alloc lcd_kind_bytes   := 0
+alloc lcd_id           := -1              # what it says that it is
+
+# Three pictures: one is shown, one may still be read by the screen although
+# another has been asked for, one can be written.
+alloc lcd_pic          := 0
+alloc lcd_shown        := 0
+alloc lcd_before       := 0
+alloc lcd_next         := -1              # to be shown when the screen begins again
+alloc lcd_frames       := 0               # how often the screen has said that it begins again
+alloc lcd_missed       := 0               # and had no new picture, while a program shows some
+
+alloc CHAN_LCD         := 60
+
+proc lcd_at(i) { return lcd_pic + i * LCD_BYTES }
+
+# What a device reads has to leave the processor's caches.
+proc cache_clean(at, n) {
+    alloc p := at & (-64)
+    alloc end := at + n
+    loop p < end {
+        __asm1("dc cvac, %0", p)
+        p += 64
+    }
+    __asm0("dsb sy")
+    return 0
+}
+
+# === The Panel ==============================================================
+#
+# Nine bits for each byte over three lines: first whether it is data, then the
+# byte. The line for data goes both ways.
+
+alloc SPI_SELECT       := 8
+alloc SPI_CLOCK        := 9
+alloc SPI_DATA         := 10
+alloc PANEL_RESET      := 14
+alloc PANEL_POWER      := 15
+
+proc spi_bit(bit) {
+    pin_put(PIN_I, SPI_DATA, bit)
+    udelay(1)
+    pin_put(PIN_I, SPI_CLOCK, 1)
+    udelay(1)
+    pin_put(PIN_I, SPI_CLOCK, 0)
+    return 0
+}
+
+proc spi_byte(data, byte) {
+    spi_bit(data)
+    alloc i := 7
+    loop i >= 0 {
+        spi_bit((byte >> i) & 1)
+        i -= 1
+    }
+    return 0
+}
+
+# `n` bytes at `p`: a command and what belongs to it.
+proc panel_tell(p, n) {
+    alloc i := 0
+    loop i < n {
+        pin_put(PIN_I, SPI_SELECT, 0)
+        udelay(1)
+        spi_byte(i > 0, __peek8(p + i))
+        udelay(1)
+        pin_put(PIN_I, SPI_SELECT, 1)
+        udelay(1)
+        i += 1
+    }
+    return 0
+}
+
+proc panel_order(command) {
+    alloc byte := command
+    return panel_tell(__addr(byte), 1)
+}
+
+# Three bytes that say what kind it is, after one bit that means nothing.
+proc panel_ask_id() {
+    pin_put(PIN_I, SPI_SELECT, 0)
+    udelay(1)
+    spi_byte(0, 0x04)
+    pin_use(PIN_I, SPI_DATA, PIN_IN)
+    alloc v := 0
+    alloc i := 0
+    loop i < 25 {
+        udelay(1)
+        pin_put(PIN_I, SPI_CLOCK, 1)
+        v := (v << 1) | (__lsr(pins_get(PIN_I), SPI_DATA) & 1)
+        udelay(1)
+        pin_put(PIN_I, SPI_CLOCK, 0)
+        i += 1
+    }
+    pin_put(PIN_I, SPI_SELECT, 1)
+    pin_use(PIN_I, SPI_DATA, PIN_OUT)
+    return v & 0xFFFFFF
+}
+
+proc be16(p) { return (__peek8(p) << 8) | __peek8(p + 1) }
+
+proc lcd_rest(ms) { return sched_sleep((ms + 9) // 10 + 1) }
+
+# The parts of the file: 16 bytes of name, 48 that say how long things take,
+# 32 for each way to run it, and then what it is told.
+alloc PF_RESET         := 32
+alloc PF_INIT          := 34
+alloc PF_SLEEP         := 36
+alloc PF_LIGHT         := 38
+alloc PF_TIMINGS       := 63
+alloc PF_TIMING        := 64
+
+proc panel_start() {
+    pin_out(PIN_I, SPI_SELECT, 1)
+    pin_out(PIN_I, SPI_CLOCK, 0)
+    pin_out(PIN_I, SPI_DATA, 0)
+    pin_out(PIN_I, PANEL_RESET, 0)
+    lcd_rest(be16(lcd_kind + PF_RESET))
+    pin_put(PIN_I, PANEL_RESET, 1)
+    lcd_rest(be16(lcd_kind + PF_INIT))
+    lcd_id := panel_ask_id()
+
+    alloc p := lcd_kind + PF_TIMING + 32 * __peek8(lcd_kind + PF_TIMINGS)
+    alloc end := lcd_kind + lcd_kind_bytes
+    loop p < end {
+        alloc n := __peek8(p)
+        p += 1
+        if (n & 0x7F) == 0 {
+            lcd_rest(n != 0 ? 100 : 10)
+        } else {
+            panel_tell(p, n)
+            p += n
+        }
+    }
+    panel_order(0x11)                                   # wake up
+    lcd_rest(be16(lcd_kind + PF_SLEEP))
+    panel_order(0x29)                                   # show
+    return lcd_rest(be16(lcd_kind + PF_LIGHT))
+}
+
+# === The Chip ===============================================================
+
+proc lcd_map() {
+    lcd_top := vmm_map_device(0x06510000, 0x1000)
+    tcon_at := vmm_map_device(0x06511000, 0x1000)
+    de_at := vmm_map_device(0x01008000, 0x1000)
+    de_mix := vmm_map_device(0x01281000, 0x1000)
+    de_plane := vmm_map_device(0x011C1000, 0x4000)
+    pwm_at := vmm_map_device(0x0300A000, 0x1000)
+    lcd_pic := dma_alloc(3 * LCD_BYTES)
+    return lcd_top != 0 and tcon_at != 0 and de_at != 0 and de_mix != 0 and de_plane != 0 and pwm_at != 0 and lcd_pic != 0
+}
+
+proc lcd_engine() {
+    alloc size := ((LCD_H - 1) << 16) | (LCD_W - 1)
+    # SRAM C belongs to it, not to the processor (Linux: sunxi_sram.c, U-Boot: sunxi_de2.c).
+    # Until then nothing that is written to it arrives, and the screen is blue.
+    reg_change(sys_at + 4, 1 << 24, 0)
+    ccu_pll(0x060, 0x1800)                              # 600 MHz
+    __poke32(ccu_at + 0x600, 0x80000000)
+    ccu_open(0x60C, 0)
+
+    __poke32(de_at + 0x24, 0x00100014)                  # which planes and scalers belong together
+    __poke32(de_at + 0x28, 0x00000980)
+    __poke32(de_at + 0x2C, 0x00000A21)
+    __poke32(de_at + 0x08, 1)
+    __poke32(de_at + 0x04, 1)
+    __poke32(de_at + 0x0C, 0)
+    __poke32(de_at + 0x00, 1)
+    __poke32(de_at + 0x100, 1)
+    __poke32(de_at + 0x10C, 1)
+    __poke32(de_at + 0x108, size)
+
+    __poke32(de_mix + 0x88, 0xFF000000)
+    __poke32(de_mix + 0x04, 0xFF000000)
+    __poke32(de_mix + 0x8C, size)
+    __poke32(de_mix + 0x0C, 0)
+    __poke32(de_mix + 0x08, size)
+    __poke32(de_mix + 0x80, 1)
+    __poke32(de_mix + 0x00, 0x101)
+
+    __poke32(de_plane + 0x00, 0xFF000401)               # four bytes for each pixel: blue, green, red, nothing
+    __poke32(de_plane + 0x04, size)
+    __poke32(de_plane + 0x08, 0)
+    __poke32(de_plane + 0x0C, LCD_W * 4)
+    __poke32(de_plane + 0x10, arm_bus(lcd_at(0)))
+    __poke32(de_plane + 0x88, size)
+    __poke32(de_plane + 0x3000, 0)                      # no scaling
+    return 0
+}
+
+# Does it keep what it is told?
+proc lcd_deaf() {
+    return de_at != 0 and (__peek32(de_at + 0x24) != 0x00100014 or (__peek32(de_at + 0x100) & 1) == 0)
+}
+
+proc lcd_tell(at, phys, n) {
+    alloc i := 0
+    loop i < n {
+        # Four bytes at a time: these buses refuse eight.
+        if (__peek32(at + i) | __peek32(at + i + 4) | __peek32(at + i + 8) | __peek32(at + i + 12)) != 0 {
+            alloc flags := ser_turn()
+            ser_puts("[SCREEN] ")
+            ser_hex(phys + i)
+            alloc k := 0
+            loop k < 16 {
+                ser_puts(k == 0 ? ": " : " ")
+                ser_hex(__peek32(at + i + k))
+                k += 4
+            }
+            ser_nl()
+            hal_irq_restore(flags)
+        }
+        i += 16
+    }
+    return 0
+}
+
+# How the hardware is set up, for whoever reads the log of a handheld whose screen
+# does not show what it should. omg_bare_linux.h writes the same from Linux.
+proc lcd_tell_all() {
+    lcd_tell(sys_at, 0x03000000, 0x30)
+    lcd_tell(ccu_at + 0x600, 0x03001600, 0x10)
+    lcd_tell(ccu_at + 0xB50, 0x03001B50, 0x30)
+    lcd_tell(de_at, 0x01008000, 0x30)
+    lcd_tell(de_at + 0x100, 0x01008100, 0x10)
+    lcd_tell(de_mix, 0x01281000, 0x100)
+    lcd_tell(de_plane, 0x011C1000, 0x100)
+    lcd_tell(lcd_top, 0x06510000, 0x30)
+    return lcd_tell(tcon_at, 0x06511000, 0x100)
+}
+
+proc lcd_timing() {
+    alloc t := lcd_kind + PF_TIMING
+    alloc wide := be16(t) + be16(t + 2) + be16(t + 4) + be16(t + 6)
+    alloc high := be16(t + 8) + be16(t + 10) + be16(t + 12) + be16(t + 14)
+    # Games for a Game Boy show 59.7275 pictures a second, so the screen does, too:
+    # with 24 MHz the nearest number of lines.
+    high := __udiv(24_000_000 + wide * 29, __udiv(wide * 597275, 10000))
+    alloc back := be16(t + 12) + be16(t + 14)
+
+    ccu_open(0xB5C, 0)
+    __poke32(lcd_top + 0x20, 0)
+    ccu_open(0xB7C, 0)
+    reg_change(ccu_at + 0xBAC, 0, 0x10000)
+    ccu_pll(0x040, 0x0B00)                              # 288 MHz, a quarter of it is used
+    __poke32(ccu_at + 0xB60, 0x80000000)
+    __poke32(tcon_at + 0x00, 0)
+    __poke32(tcon_at + 0x04, 0)
+    __poke32(tcon_at + 0x08, 0)
+    __poke32(tcon_at + 0x8C, -1)
+    __poke32(tcon_at + 0xF4, -1)
+
+    alloc pin := 0
+    loop pin < 28 {
+        pin_use(PIN_D, pin, 2)
+        pin += 1
+    }
+    __poke32(tcon_at + 0x44, 3)                         # 72 MHz by 3
+    __poke32(tcon_at + 0x48, ((LCD_W - 1) << 16) | (LCD_H - 1))
+    __poke32(tcon_at + 0x10, 0)
+    __poke32(tcon_at + 0x40, min2(high - LCD_H, 30) << 4)
+    __poke32(tcon_at + 0x4C, ((wide - 1) << 16) | (be16(t + 4) + be16(t + 6) - 1))
+    __poke32(tcon_at + 0x50, ((high * 2) << 16) | (back - 1))
+    __poke32(tcon_at + 0x54, ((be16(t + 4) - 1) << 16) | (be16(t + 12) - 1))
+    alloc flags := be32(t + 20)
+    # When a line and a picture begin the wires go up, not down, with these.
+    __poke32(tcon_at + 0x88, 0x04000000 | ((flags & 1) << 24) | ((__lsr(flags, 2) & 1) << 25))
+    __poke32(tcon_at + 0x8C, 0)
+    reg_change(lcd_top + 0x1C, 0x33, 0x20)
+    __poke32(tcon_at + 0x00, 0x80000000)
+    reg_change(tcon_at + 0x40, 0, 0x80000000)
+    reg_change(tcon_at + 0x44, 0, 0x80000000)
+    return high
+}
+
+# 0 to 100: how bright. The eye sees the lower steps better.
+proc lcd_light(percent) {
+    if pwm_at == 0 { return 0 }
+    alloc on := percent <= 0 ? 0 : __udiv(percent * percent * 960, 10000) + 8
+    if on > 960 { on := 960 }
+    __poke32(pwm_at + 0x20, 0x10)
+    __poke32(pwm_at + 0x60, 0x100)
+    __poke32(pwm_at + 0x64, (959 << 16) | on)
+    __poke32(pwm_at + 0x40, on != 0)
+    return 0
+}
+
+proc lcd_off() {
+    if lcd_on == 0 { return 0 }
+    lcd_light(0)
+    __memset(lcd_pic, 0, 3 * LCD_BYTES)
+    cache_clean(lcd_pic, 3 * LCD_BYTES)
+    return panel_order(0x28)
+}
+
+# The screen begins again. It may still read the picture that it had until it
+# has done so.
+proc lcd_on_irq(irq) {
+    __poke32(tcon_at + 4, 0x80000000)
+    if irq != 0 { lcd_frames += 1 }
+    lcd_before := lcd_shown
+    if lcd_next >= 0 {
+        __poke32(de_plane + 0x10, arm_bus(lcd_at(lcd_next)))
+        lcd_shown := lcd_next
+        lcd_next := -1
+    } elif screen_held != 0 {
+        lcd_missed += 1
+    }
+    return sched_wake(CHAN_LCD)
+}
+
+# A task of its own: most of this is waiting for the panel.
+proc daemon_lcd() {
+    alloc high := lcd_timing()
+    panel_start()
+    gic_enable(LCD_IRQ, lcd_on_irq)
+    __poke32(tcon_at + 4, 0x80000000)
+    pin_use(PIN_D, 28, 2)
+    ccu_open(0x7AC, 0)
+    lcd_light(75)
+    ser_puts("[OMG-OS] Screen: 640 by 480, ")
+    ser_dec(high)
+    ser_puts(" lines, says it is 0x")
+    ser_hex(lcd_id)
+    ser_nl()
+    alloc blink := 0
+    alloc told := pit_ticks + 200
+    loop 1 {
+        if told != 0 and pit_ticks > told {
+            told := 0
+            lcd_tell_all()
+        }
+        if screen_held == 0 {
+            say_draw()
+            blink := blink == 1 ? 0 : 1
+            lights(1, blink)
+        } elif blink >= 0 {
+            blink := -1
+            lights(1, 0)
+        }
+        sched_wait(CHAN_CONSOLE, 20)
+    }
+    return 0
+}
+
+proc lcd_init() {
+    if board != BOARD_H700 { return 0 }
+    lcd_kind := kmalloc(4096)
+    alloc path := omg_cstr(boot_opt("screen=b") != 0 ? "/usr/share/omg/screen-b" : "/usr/share/omg/screen-a")
+    lcd_kind_bytes := fs_read(FS_ROOT, path, lcd_kind, 4096)
+    if lcd_kind_bytes < PF_TIMING + 32 or cstr_starts_omg(lcd_kind, "PANEL-FIRMWARE") == 0 {
+        ser_puts("[OMG-OS] There is no file for the screen\n")
+        return 0
+    }
+    if lcd_map() == 0 { return 0 }
+    __memset(lcd_pic, 0, 3 * LCD_BYTES)
+    cache_clean(lcd_pic, 3 * LCD_BYTES)
+    bi_fb_addr := virt_to_phys(lcd_pic)
+    bi_fb_w := LCD_W
+    bi_fb_h := LCD_H
+    bi_fb_pitch := LCD_W * 4
+    bi_fb_bpp := 32
+    bi_blue_pos := 0
+    bi_green_pos := 8
+    bi_red_pos := 16
+    lcd_engine()
+    pin_out(PIN_I, PANEL_POWER, 1)
+    lcd_on := 1
+    return sched_spawn("sys/screen", daemon_lcd)
+}
+
+# === Pictures From Programs =================================================
+
+# The one that nobody reads. With interrupts off.
+proc lcd_free() {
+    alloc i := 0
+    loop i < 3 {
+        if i != lcd_shown and i != lcd_before and i != lcd_next { return i }
+        i += 1
+    }
+    return -1
+}
+
+# A whole picture at once. Everything else is written straight to what is shown.
+proc screen_move(p, pos, ubuf, n, how) {
+    if lcd_on == 0 or pos != 0 or n < LCD_BYTES or how != UVM_READ {
+        bi_fb_addr := virt_to_phys(lcd_at(lcd_shown))
+        alloc r := shared__screen_move(p, pos, ubuf, n, how)
+        if r > 0 and how == UVM_READ { cache_clean(lcd_at(lcd_shown) + pos, r) }
+        return r
+    }
+    alloc to := lcd_wait_free(p)
+    if to < 0 { return 0 - EINTR }
+    if uvm_copy(__peek64(p + P_AS), lcd_at(to), ubuf, LCD_BYTES, UVM_READ) == 0 { return 0 - EFAULT }
+    cache_clean(lcd_at(to), LCD_BYTES)
+    lcd_next := to
+    return LCD_BYTES
+}
+
+proc lcd_wait_free(p) {
+    loop 1 {
+        alloc save := hal_irq_save()
+        alloc i := lcd_next < 0 ? lcd_free() : -1
+        if i >= 0 {
+            hal_irq_restore(save)
+            return i
+        }
+        # A screen that does not say when it begins again must not stop the program.
+        alloc woken := sched_wait(CHAN_LCD, 10)
+        hal_irq_restore(save)
+        if called_away(p) != 0 { return -1 }
+        if woken == 0 {
+            lcd_before := lcd_shown
+            if lcd_next >= 0 { lcd_on_irq(0) }
+        }
+    }
+    return -1
+}
+
+# === What the Kernel Says ===================================================
+
+alloc SAY_W            := 80
+alloc SAY_H            := 40              # lines of 12 pixels
+alloc say_x            := 0
+alloc say_y            := 0
+alloc say_new          := 0
+
+# From the first line on, before there is any memory to be had (start.S).
+proc say_put(ch) {
+    alloc grid := __sym("say_grid")
+    if ch == 10 {
+        say_x := 0
+        say_y += 1
+    } elif ch >= 32 and ch < 127 {
+        if say_x == SAY_W {
+            say_x := 0
+            say_y += 1
+        }
+    } else {
+        return 0
+    }
+    if say_y == SAY_H {
+        __memcpy(grid, grid + SAY_W, SAY_W * (SAY_H - 1))
+        __memset(grid + SAY_W * (SAY_H - 1), 32, SAY_W)
+        say_y := SAY_H - 1
+    }
+    if ch != 10 {
+        __poke8(grid + say_y * SAY_W + say_x, ch)
+        say_x += 1
+    }
+    say_new := 1
+    return 0
+}
+
+proc say_draw() {
+    if say_new == 0 or lcd_on == 0 { return 0 }
+    say_new := 0
+    if draw_font == 0 { draw_font_init() }
+    if draw_font == 0 { return 0 }
+    alloc grid := __sym("say_grid")
+    alloc to := lcd_at(lcd_shown)
+    alloc y := 0
+    loop y < SAY_H * FONT_H {
+        alloc line := grid + __udiv(y, FONT_H) * SAY_W
+        alloc x := 0
+        loop x < SAY_W {
+            alloc ch := __peek8(line + x)
+            alloc bits := ch > 32 and ch < 127 ? __peek8(draw_font + (ch - 32) * FONT_H + __umod(y, FONT_H)) : 0
+            alloc i := 0
+            loop i < 8 {
+                __poke32(to, (bits & (0x80 >> i)) != 0 ? 0xFFD0D8E0 : 0xFF101418)
+                to += 4
+                i += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return cache_clean(lcd_at(lcd_shown), LCD_BYTES)
+}
+
+# The kernel has stopped: what it said last is what somebody can take a picture of.
+proc panic_draw() {
+    if board != BOARD_H700 { return 0 }
+    say_new := 1
+    say_draw()
+    lights(0, 1)
+    return lcd_light(75)
+}

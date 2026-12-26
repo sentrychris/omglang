@@ -1,0 +1,463 @@
+# tools/os/kernel/arm/sdmmc.omg
+#
+# Memory cards: the two slots of the handheld, each with a controller of its own
+# (Allwinner's SMHC), which moves the sectors between memory and card by itself.
+#
+# Four wires at 50 MHz, which every card since SDHC can do: at most 25 MB a second.
+# The faster ways need 1.8 V, for which the handheld is not wired.
+#
+# A card is a disk of the kind DISK_ATA with UNIT_CARD + its slot. It can be pulled
+# out: sd_look sees that by a pin, and disk_lose tells the rest.
+
+alloc SD_SLOTS         := 2
+alloc SD_HOST_SIZE     := 128
+alloc SD_AT            := 0               # the controller
+alloc SD_CLOCK         := 8               # its place in the clocks: 0x830 or 0x838
+alloc SD_PLAN          := 16              # a page that says where the data goes
+alloc SD_ROOM          := 24              # for data at an address that a controller cannot use
+alloc SD_NEWS          := 32              # what has happened since the command
+alloc SD_MOVED         := 40              # and to the data
+alloc SD_LARGE         := 48              # the card counts in sectors, not in bytes
+alloc SD_RCA           := 56              # its name on the wire
+alloc SD_DISK          := 64
+alloc SD_SECTORS       := 72
+alloc SD_MODEL         := 80              # 24 characters
+
+alloc SD_CHUNK         := 256             # sectors for one command
+alloc SD_PART          := 32768           # bytes in one line of the plan
+
+alloc CHAN_CARD        := 61              # and 62
+
+alloc MC_CTL           := 0x00
+alloc MC_CLOCK         := 0x04
+alloc MC_LIMIT         := 0x08
+alloc MC_WIDTH         := 0x0C
+alloc MC_BLOCK         := 0x10
+alloc MC_BYTES         := 0x14
+alloc MC_COMMAND       := 0x18
+alloc MC_ARG           := 0x1C
+alloc MC_ANSWER        := 0x20
+alloc MC_MASK          := 0x30
+alloc MC_NEWS          := 0x38
+alloc MC_STATE         := 0x3C
+alloc MC_LEVEL         := 0x40
+alloc MC_FUNCTION      := 0x44
+alloc MC_DEBUG         := 0x50
+alloc MC_TIMING        := 0x5C
+alloc MC_DMA           := 0x80
+alloc MC_DMA_PLAN      := 0x84
+alloc MC_DMA_NEWS      := 0x88
+alloc MC_DMA_MASK      := 0x8C
+alloc MC_DELAY         := 0x144
+
+alloc SC_ANSWER        := 0x40            # flags of a command
+alloc SC_LONG          := 0x80
+alloc SC_CHECK         := 0x100
+alloc SC_DATA          := 0x200
+alloc SC_WRITE         := 0x400
+alloc SC_STOP          := 0x1000          # tell the card to stop after the last sector
+alloc SC_WAIT          := 0x2000
+alloc SC_FIRST         := 0x8000
+alloc SC_CLOCK         := 0x200000
+alloc SC_GO            := 0x80000000
+alloc SC_R1            := 0x140
+
+alloc SN_DONE          := 0x0004
+alloc SN_MOVED         := 0x0008
+alloc SN_STOPPED       := 0x4000
+alloc SN_WRONG         := 0xBBC2          # no answer, wrong sums, too late
+
+alloc sd_hosts         := 0
+
+proc sd_host(slot) { return sd_hosts + slot * SD_HOST_SIZE }
+
+# What a device writes must not be in the caches, neither before nor after.
+proc cache_forget(at, n) {
+    alloc p := at & (-64)
+    alloc end := at + n
+    loop p < end {
+        __asm1("dc civac, %0", p)
+        p += 64
+    }
+    __asm0("dsb sy")
+    return 0
+}
+
+proc sd_on_irq(irq) {
+    alloc slot := irq == 67 ? 0 : 1
+    alloc h := sd_host(slot)
+    alloc at := __peek64(h + SD_AT)
+    alloc news := __peek32(at + MC_NEWS)
+    alloc moved := __peek32(at + MC_DMA_NEWS)
+    __poke32(at + MC_NEWS, news)
+    __poke32(at + MC_DMA_NEWS, moved)
+    __poke64(h + SD_NEWS, __peek64(h + SD_NEWS) | news)
+    __poke64(h + SD_MOVED, __peek64(h + SD_MOVED) | moved)
+    return sched_wake(CHAN_CARD + slot)
+}
+
+# Waits until all of `want` (and `moved` of the data) has happened: 1. Or 0 when something
+# went wrong, or nothing happens.
+proc sd_wait(slot, want, moved, us) {
+    alloc h := sd_host(slot)
+    alloc limit := deadline_us(us)
+    loop 1 {
+        alloc late := deadline_passed(limit)
+        alloc save := hal_irq_save()
+        alloc news := __peek64(h + SD_NEWS)
+        alloc ready := (news & want) == want and (__peek64(h + SD_MOVED) & moved) == moved
+        alloc wrong := (news & SN_WRONG) != 0
+        if ready == 0 and wrong == 0 and late == 0 { sched_wait(CHAN_CARD + slot, 10) }
+        hal_irq_restore(save)
+        if wrong or (late and ready == 0) { return 0 }
+        if ready { return 1 }
+    }
+    return 0
+}
+
+proc sd_command(slot, number, arg, flags) {
+    alloc h := sd_host(slot)
+    alloc at := __peek64(h + SD_AT)
+    alloc want := SN_DONE
+    __poke64(h + SD_NEWS, 0)
+    __poke64(h + SD_MOVED, 0)
+    if (flags & SC_DATA) != 0 { want := (flags & SC_STOP) != 0 ? SN_STOPPED | SN_MOVED : SN_MOVED }
+    __poke32(at + MC_NEWS, -1)
+    __poke32(at + MC_MASK, want | SN_WRONG)
+    __poke32(at + MC_ARG, arg)
+    __poke32(at + MC_COMMAND, SC_GO | flags | number)
+    alloc ok := sd_wait(slot, want, (flags & SC_DATA) != 0 and (flags & SC_WRITE) == 0 ? 2 : 0, 2_000_000)
+    __poke32(at + MC_MASK, 0)
+    return ok
+}
+
+proc sd_answer(slot, i) {
+    return __peek32(__peek64(sd_host(slot) + SD_AT) + MC_ANSWER + i * 4)
+}
+
+# After a write the card is busy for as long as it likes, but 5 seconds are too long.
+proc sd_idle(slot) {
+    alloc at := __peek64(sd_host(slot) + SD_AT)
+    alloc limit := deadline_us(5_000_000)
+    alloc since := __rdtsc()
+    loop (__peek32(at + MC_STATE) & 0x200) != 0 {
+        if deadline_passed(limit) { return 0 }
+        if __rdtsc() - since > 200 * tsc_per_us { sched_wait_us(200) } else { __pause() }
+    }
+    return 1
+}
+
+proc sched_wait_us(us) {
+    alloc save := hal_irq_save()
+    wait_till(CHAN_NONE, clock_ns() + us * 1000)
+    hal_irq_restore(save)
+    return 0
+}
+
+# === The Clock ==============================================================
+
+proc sd_clock_on(slot, on) {
+    alloc at := __peek64(sd_host(slot) + SD_AT)
+    __poke32(at + MC_CLOCK, 0x80000000 | (on << 16))
+    __poke32(at + MC_COMMAND, SC_GO | SC_CLOCK | SC_WAIT)
+    alloc ok := poll_reg32(at + MC_COMMAND, SC_GO, 0, 750_000)
+    __poke32(at + MC_NEWS, -1)
+    __poke32(at + MC_CLOCK, on << 16)
+    return ok
+}
+
+# `source`: how the controller's own clock is made; the card gets half of it.
+proc sd_clock(slot, source) {
+    alloc h := sd_host(slot)
+    alloc at := __peek64(h + SD_AT)
+    if sd_clock_on(slot, 0) == 0 { return 0 }
+    __poke32(ccu_at + __peek64(h + SD_CLOCK), source & 0x7FFFFFFF)
+    __poke32(ccu_at + __peek64(h + SD_CLOCK), source)
+    udelay(10)
+    reg_change(at + MC_TIMING, 0, 0x80000000)
+    __poke32(at + MC_DELAY, 0x80)
+    return sd_clock_on(slot, 1)
+}
+
+proc sd_reset(slot) {
+    alloc h := sd_host(slot)
+    alloc at := __peek64(h + SD_AT)
+    __poke32(at + MC_CTL, 7)
+    if poll_reg32(at + MC_CTL, 7, 0, 250_000) == 0 { return 0 }
+    __poke32(at + MC_LEVEL, 0x20070008)
+    __poke32(at + MC_LIMIT, -1)
+    __poke32(at + MC_MASK, 0)
+    __poke32(at + MC_NEWS, -1)
+    __poke32(at + MC_DEBUG, 0xDEB)
+    __poke32(at + MC_FUNCTION, 0xCEAA0000)
+    __poke32(at + MC_DMA_PLAN, __lsr(arm_bus(__peek64(h + SD_PLAN)), 2))
+    __poke32(at + MC_CTL, 0x10)
+    return 1
+}
+
+# === Data ===================================================================
+
+# One command that moves `bytes` at `buf`, in blocks of `block`.
+proc sd_move(slot, number, arg, block, bytes, buf, flags) {
+    alloc h := sd_host(slot)
+    alloc at := __peek64(h + SD_AT)
+    alloc plan := __peek64(h + SD_PLAN)
+    alloc done := 0
+    alloc e := plan
+    loop done < bytes {
+        alloc n := min2(bytes - done, SD_PART)
+        alloc last := done + n == bytes
+        __poke32(e, 0x80000010 | (done == 0 ? 8 : 0) | (last ? 0x24 : 2))
+        __poke32(e + 4, n)
+        __poke32(e + 8, __lsr(arm_bus(buf + done), 2))
+        __poke32(e + 12, last ? 0 : __lsr(arm_bus(e + 16), 2))
+        e += 16
+        done += n
+    }
+    cache_clean(plan, e - plan)
+    if (flags & SC_WRITE) != 0 { cache_clean(buf, bytes) } else { cache_forget(buf, bytes) }
+
+    __poke32(at + MC_BLOCK, block)
+    __poke32(at + MC_BYTES, bytes)
+    reg_change(at + MC_CTL, 0, 0x20)
+    reg_change(at + MC_CTL, 0, 0x04)
+    __poke32(at + MC_DMA, 1)
+    __poke32(at + MC_DMA_NEWS, 0x337)
+    __poke32(at + MC_DMA_MASK, (flags & SC_WRITE) != 0 ? 0 : 2)
+    __poke32(at + MC_DMA, 0x82)
+    alloc ok := sd_command(slot, number, arg, flags | SC_R1 | SC_DATA | SC_WAIT)
+
+    __poke32(at + MC_DMA_MASK, 0)
+    __poke32(at + MC_DMA_NEWS, 0x337)
+    __poke32(at + MC_DMA, 0)
+    reg_change(at + MC_CTL, 0, 0x04)
+    reg_change(at + MC_CTL, 0x20, 0)
+    reg_change(at + MC_CTL, 0, 0x02)
+    __poke32(at + MC_NEWS, 0xFFFF)
+    if (flags & SC_WRITE) == 0 { cache_forget(buf, bytes) } elif ok { ok := sd_idle(slot) }
+    return ok
+}
+
+# Sectors. A card that has gone wrong gets two more chances, the last one after a new start.
+proc sd_rw(slot, writing, lba, count, buf) {
+    alloc h := sd_host(slot)
+    alloc room := __peek64(h + SD_ROOM)
+    loop count > 0 {
+        alloc n := min2(count, SD_CHUNK)
+        alloc to := (buf & 63) != 0 ? room : buf
+        if writing != 0 and to == room { mem_copy(room, buf, n * 512) }
+        alloc flags := (writing != 0 ? SC_WRITE : 0) | (n > 1 ? SC_STOP : 0)
+        alloc number := (writing != 0 ? 24 : 17) + (n > 1)
+        alloc arg := __peek64(h + SD_LARGE) != 0 ? lba : lba * 512
+        alloc tries := 0
+        loop sd_move(slot, number, arg, 512, n * 512, to, flags) == 0 {
+            tries += 1
+            ser_puts("[CARD] slot ")
+            ser_dec(slot + 1)
+            ser_puts(writing != 0 ? ": writing" : ": reading")
+            ser_puts(" sector ")
+            ser_dec(lba)
+            ser_puts(" failed, 0x")
+            ser_hex(__peek64(h + SD_NEWS))
+            ser_nl()
+            if tries == 3 or sd_there(slot) == 0 { return 0 }
+            sd_command(slot, 12, 0, SC_R1)
+            sd_idle(slot)
+            if tries == 2 and sd_start(slot) == 0 { return 0 }
+        }
+        if writing == 0 and to == room { mem_copy(buf, room, n * 512) }
+        lba += n
+        buf += n * 512
+        count -= n
+    }
+    return 1
+}
+
+# === A New Card =============================================================
+
+proc sd_there(slot) {
+    if slot == 0 { return (__lsr(pins_get(PIN_F), 6) & 1) == 0 }
+    return (__lsr(pins_get(PIN_E), 22) & 1) == 0
+}
+
+# A command that belongs to memory cards only.
+proc sd_own_command(slot, number, arg, flags) {
+    if sd_command(slot, 55, __peek64(sd_host(slot) + SD_RCA) << 16, SC_R1) == 0 { return 0 }
+    return sd_command(slot, number, arg, flags)
+}
+
+# Bits of the long answer, counted from its last one.
+proc sd_long(slot, first, n) {
+    alloc v := 0
+    alloc i := n - 1
+    loop i >= 0 {
+        alloc bit := first + i
+        v := (v << 1) | (__lsr(sd_answer(slot, __lsr(bit, 5)), bit & 31) & 1)
+        i -= 1
+    }
+    return v
+}
+
+proc sd_start(slot) {
+    alloc h := sd_host(slot)
+    alloc at := __peek64(h + SD_AT)
+    __poke64(h + SD_RCA, 0)
+    if sd_reset(slot) == 0 { return 0 }
+    __poke32(at + MC_WIDTH, 0)
+    if sd_clock(slot, 0x8000020E) == 0 { return 0 }         # 400,000 a second
+    sched_sleep(1)
+    sd_command(slot, 0, 0, SC_FIRST)
+    udelay(1000)
+    alloc newer := sd_command(slot, 8, 0x1AA, SC_R1) != 0 and (sd_answer(slot, 0) & 0xFF) == 0xAA
+    alloc limit := deadline_us(1_500_000)
+    loop 1 {
+        if sd_own_command(slot, 41, newer ? 0x40300000 : 0x00300000, SC_ANSWER) == 0 { return 0 }
+        if (sd_answer(slot, 0) & 0x80000000) != 0 { break }
+        if deadline_passed(limit) { return 0 }
+        sched_sleep(1)
+    }
+    __poke64(h + SD_LARGE, (sd_answer(slot, 0) & 0x40000000) != 0)
+    if sd_command(slot, 2, 0, SC_R1 | SC_LONG) == 0 { return 0 }
+    alloc i := 0
+    loop i < 5 {
+        alloc ch := sd_long(slot, 96 - i * 8, 8)
+        __poke8(h + SD_MODEL + i, ch > 32 and ch < 127 ? ch : 95)
+        i += 1
+    }
+    __poke8(h + SD_MODEL + 5, 0)
+    if sd_command(slot, 3, 0, SC_R1) == 0 { return 0 }
+    alloc rca := __lsr(sd_answer(slot, 0), 16)
+    if sd_command(slot, 9, rca << 16, SC_R1 | SC_LONG) == 0 { return 0 }
+    if sd_long(slot, 126, 2) == 0 {
+        __poke64(h + SD_SECTORS, ((sd_long(slot, 62, 12) + 1) << (sd_long(slot, 47, 3) + 2)) << (sd_long(slot, 80, 4) - 9))
+    } else {
+        __poke64(h + SD_SECTORS, (sd_long(slot, 48, 22) + 1) * 1024)
+    }
+    if sd_command(slot, 7, rca << 16, SC_R1) == 0 { return 0 }
+    __poke64(h + SD_RCA, rca)
+    if sd_own_command(slot, 6, 2, SC_R1) == 0 { return 0 }
+    __poke32(at + MC_WIDTH, 1)
+    if __peek64(h + SD_LARGE) == 0 and sd_command(slot, 16, 512, SC_R1) == 0 { return 0 }
+
+    # 25 MHz at first; ask whether it can do 50, and then switch it to that.
+    if sd_clock(slot, 0x81000017) == 0 { return 0 }
+    alloc room := __peek64(h + SD_ROOM)
+    if sd_move(slot, 6, 0x80FFFFF1, 64, 64, room, 0) != 0 and (__peek8(room + 16) & 15) == 1 {
+        udelay(20)
+        if sd_clock(slot, 0x8100000B) == 0 { return 0 }
+    }
+    return 1
+}
+
+proc sd_slot_init(slot) {
+    alloc h := sd_host(slot)
+    alloc at := vmm_map_device(slot == 0 ? 0x04020000 : 0x04022000, 0x1000)
+    __poke64(h + SD_AT, at)
+    __poke64(h + SD_CLOCK, slot == 0 ? 0x830 : 0x838)
+    __poke64(h + SD_PLAN, dma_alloc(PAGE_SIZE))
+    __poke64(h + SD_ROOM, dma_alloc(SD_CHUNK * 512))
+    if at == 0 or __peek64(h + SD_PLAN) == 0 or __peek64(h + SD_ROOM) == 0 { return 0 }
+    alloc pin := 0
+    if slot == 0 {
+        loop pin < 6 {
+            pin_use(PIN_F, pin, 2)
+            pin_pull_up(PIN_F, pin)
+            pin_drive(PIN_F, pin, 2)
+            pin += 1
+        }
+        ccu_open(0x84C, 0)
+        gic_enable(67, sd_on_irq)
+        return 1
+    }
+    loop pin < 17 {
+        if ((0x1EF63 >> pin) & 1) != 0 {                    # C0, 1, 5, 6, 8 to 11, 13 to 16
+            pin_use(PIN_C, pin, 3)
+            pin_pull_up(PIN_C, pin)
+            pin_drive(PIN_C, pin, 2)
+        }
+        pin += 1
+    }
+    ccu_open(0x84C, 2)
+    gic_enable(69, sd_on_irq)
+    return 1
+}
+
+proc sd_come(slot) {
+    alloc h := sd_host(slot)
+    if slot == 1 {
+        pin_out(PIN_E, 4, 1)                                # its power
+        sched_sleep(3)
+    }
+    alloc tries := 0
+    loop sd_start(slot) == 0 {
+        tries += 1
+        if tries == 3 or sd_there(slot) == 0 {
+            ser_puts("[CARD] slot ")
+            ser_dec(slot + 1)
+            ser_puts(": the card does not answer as it should\n")
+            return 0
+        }
+        sched_sleep(10)
+    }
+    alloc d := disk_add(DISK_ATA, UNIT_CARD + slot, 0, __peek64(h + SD_SECTORS), h + SD_MODEL)
+    __poke64(h + SD_DISK, d)
+    ser_puts("[CARD] slot ")
+    ser_dec(slot + 1)
+    ser_puts(": ")
+    ser_dec(__lsr(__peek64(h + SD_SECTORS), 11))
+    ser_puts(" MiB\n")
+    if d != 0 {
+        disk_news := 1
+        sched_wake(CHAN_CONSOLE)
+    }
+    return d
+}
+
+# Its place in the list of disks is free again when nobody is waiting for it.
+proc sd_left(slot) {
+    alloc i := 0
+    loop i < disk_count {
+        alloc d := disk_ptr(i)
+        if __peek64(d + DK_KIND) == 0 and __peek64(d + DK_UNIT) == UNIT_CARD + slot and disk_in_use(d) == 0 { disk_forget(d) }
+        i += 1
+    }
+    return 0
+}
+
+proc daemon_cards() {
+    alloc tried := 0
+    loop 1 {
+        alloc slot := 0
+        loop slot < SD_SLOTS {
+            alloc h := sd_host(slot)
+            alloc there := sd_there(slot)
+            alloc bit := 1 << slot
+            if there == 0 and __peek64(h + SD_DISK) != 0 {
+                disk_remove(__peek64(h + SD_DISK))
+                __poke64(h + SD_DISK, 0)
+            }
+            if there == 0 {
+                tried := tried & (-1 ^ bit)
+                sd_left(slot)
+            }
+            if there != 0 and (tried & bit) == 0 {
+                tried := tried | bit
+                if __peek64(h + SD_PLAN) != 0 or sd_slot_init(slot) != 0 { sd_come(slot) }
+            }
+            slot += 1
+        }
+        sched_sleep(50)
+    }
+    return 0
+}
+
+proc cards_init() {
+    if board != BOARD_H700 { return 0 }
+    sd_hosts := kcalloc(SD_SLOTS * SD_HOST_SIZE)
+    if sd_hosts == 0 { return 0 }
+    pin_use(PIN_F, 6, PIN_IN)
+    pin_pull_up(PIN_F, 6)
+    pin_use(PIN_E, 22, PIN_IN)
+    pin_pull_up(PIN_E, 22)
+    return sched_spawn("sys/cards", daemon_cards)
+}
