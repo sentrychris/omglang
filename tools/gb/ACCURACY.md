@@ -164,6 +164,16 @@ byte of each block first. **OMG versions before this one wrote the 8 bytes of
 an EEPROM block the other way round**; such a `.sav` has to be started anew
 or turned round. Flash and SRAM saves are not affected.
 
+Small games of our own, one for each of 19 kinds of save memory (Game Boy with
+MBC1, MBC2, MBC3 without and with its clock, MBC5, MBC7, HuC1 and the camera; GBA
+with SRAM, both sizes of flash and of EEPROM, the clock), save when a button is
+pressed. In the emulated handheld ([`tools/rg35xxsp`](../rg35xxsp/README.md)) each
+was saved, switched off, started again, and saved once more: what they found was
+right every time, in both of its systems. The writes to its card were
+recorded, and the card was looked at as it would be if the power had gone after any single one
+of them: in all 5,818 cases every game had a whole save, never one older than the last
+that was finished. No save made inside of a commercial game was looked at.
+
 A clock that shows a year before 2020 (Game Boy) or 2000 (GBA) is taken for
 one that was never set, and the game's clock then runs on from the saved time.
 
@@ -226,6 +236,17 @@ After 300, 600 and 900 pictures the colours are SameBoy's in the 29 that had
 sent any, but for the edges of two games where the frame covers the picture.
 16 had sent none; those are shown in the palette the player has chosen, with
 the same shades. One stops on a grey Game Boy in both emulators.
+
+## Old games in the colours of a Game Boy Color
+
+`set_gbc_colours` finds the palettes for a game as the console's start program does.
+For the 94 titles in its tables, each once with the old and once with the new mark of the
+maker, for 350 others, and for the 12 choices with buttons, all twelve colours are those that
+SameBoy's start program leaves behind; the tables come from there. In 100 free
+games that got such a title, the colours in 291 of 300 pictures were the same as in
+SameBoy, and 223 were the same dot by dot. The others we looked into run
+otherwise on a Game Boy Color, whose processor they notice; ours goes on
+being a Game Boy with other colours.
 
 ## Random screens for the GBA
 
