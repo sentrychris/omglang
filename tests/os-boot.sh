@@ -345,6 +345,11 @@ assert_contains "and with a program for hardware on it" "11 files" "$osb_build"
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/omg-power=bin/omg-power" --add "$OSB_W/onboard=bin/init" "$OSB_W/notebook" 2>&1)
 assert_contains "and with the service for batteries and lids" "12 files" "$osb_build"
 
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustill.omg; } > "$OSB_W/ustill.omg"
+"$OMG_NATIVE" --build --raw "$OSB_W/ustill.omg" "$OSB_W/ustill" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustill=bin/init" "$OSB_W/still" 2>&1)
+assert_contains "and with one that has the computer rest" "11 files" "$osb_build"
+
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
 "$OMG_NATIVE" --build --raw "$OSB_W/uinit.omg" "$OSB_W/uinit" >/dev/null 2>&1
@@ -3008,6 +3013,46 @@ assert_eq "its lid, its cable and its battery are known, and it is switched off 
 osb_stop
 }
 
+# === The computer at rest ===================================================
+# osb_still <name> [qemu options...]: all other programs stand still, and the processor has
+# nothing to do. In <name>.used is how long QEMU has run in six of its twelve seconds, in hundredths.
+osb_still() {
+    local name="$1" before
+    shift
+    osb_start "$name" "$OSB_W/still.img" -snapshot -fw_cfg "name=opt/omgos/cmdline,string=console=serial" "$@"
+    osb_wait '^\[TERM\] press key$' && osb_monitor "sendkey a"
+    osb_wait '^\[TERM\] press button$' && osb_monitor "mouse_button 1" && sleep 0.2 && osb_monitor "mouse_button 0"
+    if osb_wait '^\[TERM\] resting$'; then
+        sleep 1
+        before=$(awk '{ print $14 + $15 }' "/proc/$OSB_PID/stat")
+        sleep 6
+        awk -v before="$before" '{ print $14 + $15 - before }' "/proc/$OSB_PID/stat" > "$OSB_W/$name.used"
+    fi
+    osb_wait '^\[TERM\] still done$'
+    osb_stop
+}
+
+osb_part_rest() {
+section "OMG-OS: the computer at rest"
+
+local osb_names="still_pc still_usb" osb_title osb_used
+(osb_still still_pc -M pc -smp 3) &
+osb_pids=($!)
+(osb_still still_usb -M q35,pit=off -device qemu-xhci -device usb-kbd -device usb-mouse) &
+osb_pids+=($!)
+wait "${osb_pids[@]}"
+for osb_m in $osb_names; do
+    osb_title="three processors and an old keyboard"
+    [ "$osb_m" = still_usb ] && osb_title="no 8254 and a keyboard on USB"
+    osb_used=$(cat "$OSB_W/$osb_m.used" 2>/dev/null)
+    assert_eq "programs, clocks and the screen stand still, and go on: $osb_title" \
+        "$(cat tests/fixtures/os/ustill.expected)" \
+        "$(tr -d '\r' < "$OSB_W/$osb_m.log" | sed -n 's/^\[TERM\] //p' | sed -n '/^still begins$/,/^still done$/p' | grep -v '^$')"
+    # While a program waits and the timer ticks, it is ten times as much.
+    assert_eq "  the processor has next to nothing to do" "yes" "$([ "${osb_used:-999}" -lt 25 ] && echo yes || echo "$osb_used hundredths of 6 s")"
+done
+}
+
 # === Network cards ==========================================================
 osb_part_network() {
 section "OMG-OS: every network card it has a driver for"
@@ -3779,7 +3824,7 @@ osb_stop
 }
 
 osb_part() { "osb_part_$1"; }
-side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi network cores uefi sound usbsound panic broken
+side_by_side osb_part main programs spawn storm maps threads calls clock screen first terminal files machines sata nvme virtio vscsi usb sticks liar fat large foreign gpt install choose update beside crypt cryptupdate power acpi rest network cores uefi sound usbsound panic broken
 
 trap - PIPE
 fi
