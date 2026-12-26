@@ -163,6 +163,7 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 | `repl` | the REPL |
 | `syntax` | bad programs give a SyntaxError, exit 1, no output file; what is shown of the source |
 | `regression` | specific old bugs |
+| `cycles`, `memory` | the runtime of machine code: values that hold each other are freed, nothing is used after it was freed, nothing is left at the end |
 | `tools` | the programs in `tools/`, interpreted and built |
 | `http` | the HTTP server library against real requests |
 | `db` | omgdb results and its file format |
@@ -199,6 +200,10 @@ and `rebuild` replaces `bin/omg`. Put a new suite in one of the two lists in `te
 the examples and random programs through C with AddressSanitizer and
 UndefinedBehaviorSanitizer: run it after a change to `omg_rt.h` or
 `native-c.omg`. CI does, on Linux.
+
+After a change to `src/runtime/x64/` or to what machine code keeps and drops,
+let random programs run with the runtime that looks after its memory as well:
+[`tests/fuzz/README.md`](../../tests/fuzz/README.md#with-a-runtime-that-looks-after-its-memory).
 
 If the `fuzz` suite says that something in `tests/fuzz/known/` is fixed,
 delete the file it names, in the change that fixed it. A change to what

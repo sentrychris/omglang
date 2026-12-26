@@ -66,6 +66,19 @@ that all back ends can turn into code and that the formatter keeps as it
 is. A traceback, an internal error or 20 seconds of silence is a failure.
 Nothing damaged is ever run: it might delete files.
 
+### With a runtime that looks after its memory
+
+What is used after it was freed often still gives the right answer. The runtime
+in `tests/memory/checked.omg` ends the program there with "memory: ...". A copy
+of the toolchain with it, for the fuzzer to use:
+
+```sh
+mkdir /tmp/checked
+cp -r bin/omg bin/x64 bin/std /tmp/checked/
+bash tests/memory/apply.sh /tmp/checked/x64
+/tmp/fuzz programs --omg /tmp/checked/omg --seed $RANDOM$RANDOM --count 1000000 --seconds 600 --ways built
+```
+
 ## When it finds something
 
 It prints the seed and what differed, and leaves the program in `--dir`
