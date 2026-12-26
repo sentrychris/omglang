@@ -105,6 +105,29 @@ ls -l /home/ada/Pictures | sed 1d > /check/pictures
 cp /home/ada/Pictures/*.png /check/screen.png
 say pictured
 
+# The file manager opens a document, which a second process reads.
+ada /bin/sh -c 'mkdir /home/ada/Papers; cp /check/paper.pdf /home/ada/Papers'
+ada /bin/files /home/ada/Papers &
+until_said 'button "Papers.*\[open\]'
+say files
+until_said 'button "Whales and their songs - Documents".*\[open\]'
+ps -e -o user=,comm= | grep documents > /check/reading
+say document
+while ps -e -o comm= | grep -q -x documents; do sleep 0.2; done
+say read
+while ps -e -o comm= | grep -q -x files; do sleep 0.2; done
+
+# She fills in a form and saves it, as the same file.
+ada /bin/sh -c 'cp /check/form.pdf /home/ada/form.pdf; chmod 640 /home/ada/form.pdf'
+ada /bin/documents /home/ada/form.pdf &
+until_said 'button "form.pdf - Documents".*\[open\]'
+say form
+until [ "$(wc -c < /home/ada/form.pdf)" -gt "$(wc -c < /check/form.pdf)" ]; do sleep 0.2; done
+ls -l /home/ada | grep form > /check/form
+say filled
+while ps -e -o comm= | grep -q -x documents; do sleep 0.2; done
+say closed
+
 # In a terminal Ada becomes root, with her password, and stops a program there.
 OMG_LOGIN=/run/login/1000 /check/as 1000 1000 27,29 /bin/term &
 until_said 'button "/".*\[open\]'
@@ -248,7 +271,7 @@ until_music "playing 1/3 Silence - Part 1"
 say "plays again"
 until_music "paused 1/3 Silence - Part 1"
 say stopped
-while grep -q 'alert "The disk' $said; do sleep 0.2; done
+while grep -q 'alert "The disk' $said; do sleep 0.2; done      # it goes when an eighth of the disk is free
 volume 50
 until_said 'button "Volume" = 50%'
 volume 100
