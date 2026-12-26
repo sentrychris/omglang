@@ -548,7 +548,9 @@ static Value omg_builtin_audio_pause(Value a, Value on) {
 
 static Value omg_builtin_audio_close(Value a) {
     bare_check_snd(a, "audio_close()");
-    bare_say("sound frames written %lld, times it ran dry %lld", (long long)bare_snd.written, (long long)bare_snd.breaks);
+    /* The short sounds of the lists end each time by running dry; what counts
+     * is how often it happens in a game (bare_say_cost). */
+    bare_say("sound frames written %lld, times it ran dry %lld, lists and menus included", (long long)bare_snd.written, (long long)bare_snd.breaks);
     close(bare_snd.fd);
     bare_snd.fd = -1;
     bare_snd.open = 0;
