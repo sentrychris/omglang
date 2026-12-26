@@ -29,7 +29,6 @@ with a number for each text, and makes no sound.
 | `trouble` | a program that does not answer, a full disk and [what is on it](../../tools/apps/space/README.md), a battery |
 | `kept` | what the keys change where the settings cannot be written, as at the login screen |
 | `spy` | `spy.omg`, a program that tries to find out what other programs tell the reader (`spied.expected`: nothing), and then says nonsense about itself |
-| `speaking` | `speaking.omg`, no script: the voice itself, while the sound server ends and another one starts |
 | `braille`, `braille-web`, `braille-term` | a text, a page and a terminal with nothing but the keys of a [Braille display](../braille/README.md); what must be on it is written as text (`shown Name \| Ada[ ]`), and `tests/braille/user.omg` makes the cells of that |
 
 When a change is meant to change what is said, run it with
