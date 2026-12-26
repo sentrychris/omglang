@@ -280,6 +280,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/firewall.omg`](kernel/firewall.omg) | Who may call this machine and whom it may call: the rules in `/etc/firewall`, and answers to datagrams, which need no rule |
 | [`tools/os/kernel/vt.omg`](kernel/vt.omg) | What is on the console: lines of characters with colours, scrollback, a second screen for full-screen programs, and xterm's escape sequences |
 | [`tools/os/kernel/draw.omg`](kernel/draw.omg) | Rectangles and the letters of an 8 by 12 font, drawn into memory and copied to the screen from there |
+| [`tools/os/kernel/bootlines.omg`](kernel/bootlines.omg) | What the kernel says while it starts, on the screen, for a photograph |
 | [`tools/os/kernel/console.omg`](kernel/console.omg) | [The console](#the-console): what is on the screen until a program takes it, and the commands one can type there |
 | [`tools/os/kernel/uvm.omg`](kernel/uvm.omg) | Address spaces of programs: which ranges a program may use, memory given to it on first use, pages that two programs share after a `fork` until one writes to them, and copying to and from it with every address checked |
 | [`tools/os/kernel/usercopy.omg`](kernel/usercopy.omg) | Copying between the kernel and the program that has called it, straight at the program's addresses and without a lock |
@@ -948,6 +949,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `fault=panic` | Once the console is up, the kernel faults on purpose and panics |
 | `fault=lock` | And here one core takes the kernel lock and never gives it back |
 | `fault=handover` | For tests: the kernel first switches on what a firmware could have left on ([`handover.omg`](kernel/handover.omg)) |
+| `lines=screen`, `lines=none` | What the kernel says while it starts is on the screen until a program takes it, or a key is pressed. That is so by itself for a system [from a stick](stick/README.md) |
 | `trial=100` | It also does that when there is no desktop after 100 seconds (240 without this) |
 | `selftest=none` | No self-test at the start |
 
