@@ -51,12 +51,20 @@ if [ -n "$OMG_WINDOWS" ]; then
     [ -f "$OMG_NATIVE.exe" ] && OMG_NATIVE="$OMG_NATIVE.exe"
 fi
 
-# What `omg --build` writes when no --target is given: linux-x64 or
-# windows-x64 where omg writes machine code itself, c where it goes
-# through a C compiler (macOS, and any omg that was itself built
+# What `omg --build` writes when no --target is given: linux-x64,
+# linux-arm64 or windows-x64 where omg writes machine code itself, c where
+# it goes through a C compiler (macOS, and any omg that was itself built
 # through C). Its help text says which.
 omg_default_target() {
     "$OMG_NATIVE" --help 2>/dev/null | sed -n 's/.*(default here: \(.*\)).*/\1/p' | tr -d '\r'
+}
+
+# Does omg write machine code for this Linux?
+omg_linux() {
+    case "$(omg_default_target)" in
+        linux-*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # The C compiler `omg --build --target c` would find, or nothing.
@@ -194,7 +202,7 @@ with_display() {
             "$1"
             return
             ;;
-        linux-x64) ;;
+        linux-*) ;;
         *)
             echo "  (window checks skipped: this omg builds through C, which has no window)"
             return

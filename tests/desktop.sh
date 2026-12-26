@@ -66,7 +66,7 @@ dt_bytes() {
 
 section "Desktop: the window server (tools/desktop/server)"
 
-if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+if ! omg_linux; then
     echo "  (skipped: the window server runs on Linux only)"
 else
     mkdir -p "$DT"

@@ -21,9 +21,14 @@ command -v node >/dev/null 2>&1 && FFI_HAS_NODE=1
 # how does `omg` run one that does?
 FFI_LIBRARIES=1
 FFI_RUN=--vm
-if [ "$FFI_DEFAULT_TARGET" = "linux-x64" ]; then
+if omg_linux; then
     FFI_RUN=""
-    [ -e /lib64/ld-linux-x86-64.so.2 ] || [ -e /lib/ld-musl-x86_64.so.1 ] || FFI_LIBRARIES=""
+    FFI_LIBRARIES=""
+    case "$FFI_DEFAULT_TARGET" in
+        *-x64) ffi_linkers="/lib64/ld-linux-x86-64.so.2 /lib/ld-musl-x86_64.so.1" ;;
+        *) ffi_linkers="/lib/ld-linux-aarch64.so.1 /lib/ld-musl-aarch64.so.1" ;;
+    esac
+    for f in $ffi_linkers; do [ -e "$f" ] && FFI_LIBRARIES=1; done
 fi
 
 ffi_norm() {
@@ -642,7 +647,7 @@ ValueError
 ValueError
 ValueError"
 
-if [ "$FFI_DEFAULT_TARGET" = "linux-x64" ]; then
+if omg_linux; then
     section "FFI: the C library on Linux, without a C compiler"
     cat > "$TMPDIR_TEST/ffi_linux.omg" <<'EOF'
 ;;;omg

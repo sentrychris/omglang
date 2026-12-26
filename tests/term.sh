@@ -47,7 +47,7 @@ assert_eq "all looks, two backgrounds, two scales: the pictures are right" \
 # The program itself, in a window: what runs in it is told that it has a
 # terminal, and the window goes when the user has seen the end.
 term_window() {
-    [ "$(omg_default_target)" = linux-x64 ] || return
+    omg_linux || return
     "$OMG_NATIVE" --build tools/apps/term/term.omg "$TERM_W/omg-term" >/dev/null 2>&1
     OMG_FONTS=tools/draw/fonts SHELL="$TERM_W/shell" "$TERM_W/omg-term" > "$TERM_W/window.txt" 2>&1 &
     local pid=$! n
