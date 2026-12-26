@@ -188,6 +188,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/turns.omg`](kernel/turns.omg) | Who runs next: each task has a clock of its own that runs while it does, faster the nicer it is, and the one furthest behind is next. Also who wakes up when |
 | [`tools/os/kernel/vmm.omg`](kernel/vmm.omg) | Virtual memory: the kernel's page tables (nothing is both writable and executable, page 0 is absent), mapping and unmapping 4 KiB pages, kernel stacks with guard pages |
 | [`tools/os/kernel/lapic.omg`](kernel/lapic.omg) | The 100 Hz clock from the processor's own timer (local APIC), for PCs whose 8254 timer is switched off |
+| [`tools/os/kernel/apart.omg`](kernel/apart.omg) | Programs without the kernel in their page tables, for processors with Meltdown: the way in and out that changes the tables |
 | [`tools/os/kernel/fault.omg`](kernel/fault.omg) | CPU exceptions: ends the task that faulted, or stops the machine with a panic report on COM1 and on the screen |
 | [`tools/os/kernel/drivers.omg`](kernel/drivers.omg) | PS/2 Keyboard (IRQ 1, Scancode Set 1 + `E0` extended keys + Shift/Ctrl/Alt/CapsLock), PS/2 Mouse (IRQ 12, 3-byte & 4-byte Microsoft IntelliMouse scroll-wheel packet decoder), ATA PIO Primary Master (LBA28 R/W, as many sectors at a time as the disk offers, cache flush) |
 | [`tools/os/kernel/hw_ext.omg`](kernel/hw_ext.omg) | Extended bare-metal hardware drivers: real **CPUID** vendor/brand/feature detection & PIT/RDTSC calibrated MHz, **PCI Configuration Space** bus enumerator (`0xCF8`/`0xCFC`, all 256 buses, up to 128 devices), **Sound Blaster 16** ISA DMA Channel 1 driver (base `0x220`, IRQ 5, 11,025 Hz 8-bit auto-init PCM), and the notes of the kernel itself, four at once |
@@ -447,6 +448,14 @@ When a task faults, the kernel ends that task, gives back the locks that it held
 
 The console, the filesystems, the network and the drivers all run in ring 0 and share the kernel's memory. Between them this protects against bugs, not against hostile code. Programs are kept apart from the kernel and from each other by the CPU.
 
+### Processors That Give Memory Away
+
+Many processors look at memory that a program may not read before they notice that it may not, or guess what comes next, and a program can find out afterwards what they saw. What the kernel does depends on the processor:
+
+- **Meltdown** (Intel's before about 2019): a program runs with page tables in which nothing of the kernel is, except for the page that leads into it, the tables that the processor itself looks at, and the top page of a few stacks. The first instructions of each system call and interrupt change to the kernel's tables, the last ones change back. Where the processor can keep what it knows of both (PCID), it does. In the kernel's tables the memory of programs cannot be run. AMD's processors and newer ones of Intel do without.
+
+Emulators show that everything still works with it, but not that nothing gets out, and it has not been tried on real processors yet.
+
 ### Programs
 
 A program is a static x86-64 ELF file, such as `omg --build` writes on Linux. Build one, put it on the disk image, and type its name on the console:
@@ -673,7 +682,7 @@ This is the layout the bootloader leaves. The kernel sees all of it at `DIRECT_B
 | `0x0002_8000` – `0x0002_8219` | 538 B | 64-bit GDT (`0x28000`), with a TSS descriptor for each processor core, its GDTR (`0x28200`) and the IDTR (`0x28210`); the bootloader's own GDTR is at `0x28030` |
 | `0x0002_9000` – `0x0002_9FFF` | 4 KiB | 256-entry 64-bit IDT |
 | `0x0002_A000` – `0x0002_AFFF` | 4 KiB | Hand-assembled privileged instructions (`cpu.omg`) |
-| `0x0002_B000` – `0x0002_BFFF` | 4 KiB | A TSS for each processor core, and the kernel lock (`0x2BA00`) |
+| `0x0002_B000` – `0x0002_BFFF` | 4 KiB | A TSS for each processor core, the kernel lock (`0x2BA00`), and from `0x2BC00` on what the way in needs to know when programs have their own page tables (`apart.omg`) |
 | `0x0002_C000` – `0x0002_FFFF` | 16 KiB | The kernel's log (`klog.omg`) |
 | `0x0006_0000` – `0x0009_EFFF` | 252 KiB | Stack of the console's task, which `kernel_main` becomes (starts at `0x9F000`, or at `0x9D000` when started by UEFI, since many firmwares keep the pages above that, and grows down; the page below it is absent) |
 | `0x0010_0000` – `0x003F_FFFF` | ≤ 3 MiB | Flat 64-bit OMG kernel binary (`_start` → `kernel_main`), `.data`, and zeroed `.bss` (total image + `.bss` bounded below `0x0040_0000`) |
@@ -803,6 +812,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `init=none` | `/bin/init` is not started, if there is one |
 | `terminal=root` | For tests: the console takes commands also while `/bin/init` runs. All of them are root's |
 | `cpus=2` | Use no more than two processor cores |
+| `pti=on`, `pti=off` | Programs have page tables without the kernel, or not, whatever the processor is ([above](#processors-that-give-memory-away)) |
 | `fault=panic` | Once the console is up, the kernel faults on purpose and panics |
 
 There is no way to set them on real hardware or in VirtualBox yet.
