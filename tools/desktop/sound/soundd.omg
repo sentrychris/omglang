@@ -19,6 +19,7 @@
 #   wire.omg      the packets
 #   mixer.omg     the sound
 #   out.omg       where it goes
+#   cards.omg     which sound card that is, and how loud
 #   volume.omg    a command to see and set volumes
 #
 # More in README.md.
@@ -26,6 +27,7 @@
 import "wire.omg" as w
 import "mixer.omg" as x
 import "out.omg" as out
+import "cards.omg" as cards
 
 # What programs may take. All of them belong to one person, who can
 # open the socket; the limits are for programs that have gone wrong.
@@ -38,20 +40,22 @@ alloc MOST_UNREAD := 262_144   # bytes of answers that a program has not read
 alloc MOST_NAME := 200         # bytes of a name that are kept
 alloc MOST_DRAINS := 16
 
-alloc SINK := "omg"            # what this output is called in the protocol
+alloc SINK := "omg"            # what an output that is no card is called in the protocol
 alloc QUIET_AFTER := 200       # milliseconds of silence, and the output rests
 
 # What events are about, and what happened (SUBSCRIBE, EVENT).
 alloc ABOUT_SINK := 0
 alloc ABOUT_INPUT := 2
 alloc ABOUT_CLIENT := 5
+alloc ABOUT_SERVER := 7
 alloc IS_NEW := 0
 alloc CHANGED := 16
 alloc GONE := 32
 
 alloc S := {
     clients: [], mixer: false, out: false, heard: 0, busy_at: 0,
-    next_client: 1, next_input: 1, streams: 0, talk: true
+    next_client: 1, next_input: 1, streams: 0, talk: true,
+    on_cards: false, lead: 0, looked: 0
 }
 
 proc say(line) {
@@ -119,6 +123,74 @@ proc event(about, what, id) {
     return none
 }
 
+# --- cards
+#
+# With --out /dev/dsp the server plays on one of the computer's sound cards. They come and
+# go, and programs do not notice.
+
+# What everything is multiplied with is what the card that plays has.
+proc apply() {
+    S.mixer.volume := cards.st.now.volume
+    S.mixer.muted := cards.st.now.muted
+    return none
+}
+
+# Go on with another card, or with none. What the old one has not played yet is lost: 60
+# milliseconds.
+proc play_on(c, now) {
+    alloc written := S.out == false ? 0 : S.out.written
+    alloc o := false
+    if c != none {
+        try {
+            o := out.open_card(cards.device(c), cards.status(c), S.lead, written)
+        } except e {
+            # Another program has it, for example.
+            say(f"soundd: cannot play on {c.title}: {e}")
+            cards.lost(c, now)
+            return false
+        }
+    } else {
+        o := out.open_card("", "", S.lead, written)
+    }
+    if S.out != false {
+        try { out.close(S.out) } except e { }
+    }
+    S.out := o
+    S.heard := written
+    cards.play_on(c == none ? cards.NOBODY : c)
+    apply()
+    say(c == none ? "soundd: there is no sound card" : f"soundd: playing on {c.title}")
+    event(ABOUT_SERVER, CHANGED, w.NONE)
+    for client in S.clients {
+        for channel, s in client.streams { event(ABOUT_INPUT, CHANGED, s.id) }
+    }
+    return true
+}
+
+# Are they still the same, and does the right one play?
+proc follow_cards(now) {
+    if not S.on_cards { return none }
+    S.looked := now
+    alloc news := cards.look(now)
+    for c in news[0] { event(ABOUT_SINK, IS_NEW, c.id) }
+    for c2 in news[1] { event(ABOUT_SINK, GONE, c2.id) }
+    loop true {
+        alloc c := cards.best(now)
+        alloc have := cards.st.now
+        if S.out != false and not have.lost and (c == none ? cards.NOBODY.id : c.id) == have.id { break }
+        if play_on(c, now) { break }
+    }
+    alloc trouble := cards.keep(now, false)
+    if trouble != none { say(f"soundd: {trouble}") }
+    return none
+}
+
+# The card does not take what it is given, most likely because it was pulled out.
+proc lost_card(now) {
+    cards.lost(cards.st.now, now)
+    return follow_cards(now)
+}
+
 # --- streams
 
 proc ask_more(c, s) {
@@ -160,12 +232,31 @@ proc drop_stream(c, s) {
     return event(ABOUT_INPUT, GONE, s.id)
 }
 
+# How many moments have been heard.
+proc heard(now) {
+    if not S.on_cards { return out.heard(S.out, now) }
+    try { return out.heard(S.out, now) } except e { lost_card(now) }
+    return S.out.written
+}
+
+# Hand over what was mixed. When the card is gone, the next one gets it.
+proc write_block(now) {
+    alloc m := S.mixer
+    alloc bytes := out.wants_bytes(S.out) ? x.packed(m) : false
+    if not S.on_cards { return out.write(S.out, m.block, m.sum, bytes) }
+    try { return out.write(S.out, m.block, m.sum, bytes) } except e { lost_card(now) }
+    S.out.written += m.block
+    return none
+}
+
 # Make as much sound as the output should have by now.
 proc make_sound() {
     alloc m := S.mixer
     alloc o := S.out
     alloc now := time_ms()
-    S.heard := out.heard(o, now)
+    if S.on_cards and (now - S.looked >= 1000 or now < S.looked) { follow_cards(now) }
+    S.heard := heard(now)
+    o := S.out
     if x.busy(m) {
         S.busy_at := now
     }
@@ -174,7 +265,8 @@ proc make_sound() {
     }
     loop o.written - S.heard < o.lead and now - S.busy_at < QUIET_AFTER {
         x.mix(m)
-        out.write(o, m.block, m.sum, out.wants_bytes(o) ? x.packed(m) : false)
+        write_block(now)
+        o := S.out
     }
     for c in S.clients {
         for channel, s in c.streams {
@@ -325,8 +417,8 @@ proc create_stream(c, tag, r) {
     w.put_u32(b, step)
     w.put_format(b, channels, rate)
     w.put_places(b, channels)
-    w.put_u32(b, 0)
-    w.put_text(b, SINK)
+    w.put_u32(b, cards.st.now.id)
+    w.put_text(b, cards.st.now.name)
     w.put_bool(b, false)       # the output is not asleep
     w.put_usec(b, S.out.lead * 1_000_000 // S.out.rate)
     send(c, b)
@@ -335,7 +427,7 @@ proc create_stream(c, tag, r) {
 
 proc latency(c, tag, s, time) {
     alloc now := time_ms()
-    S.heard := out.heard(S.out, now)
+    S.heard := heard(now)
     alloc ahead := s.last - S.heard
     alloc usec := 0
     if ahead > 0 {
@@ -359,16 +451,15 @@ proc latency(c, tag, s, time) {
     return send(c, b)
 }
 
-proc about_sink(b) {
-    alloc m := S.mixer
-    w.put_u32(b, 0)
-    w.put_text(b, SINK)
-    w.put_text(b, "OMG sound server")
-    w.put_format(b, 2, m.rate)
+proc about_sink(b, c) {
+    w.put_u32(b, c.id)
+    w.put_text(b, c.name)
+    w.put_text(b, c.title)
+    w.put_format(b, 2, S.mixer.rate)
     w.put_places(b, 2)
     w.put_u32(b, w.NONE)
-    w.put_volume(b, m.volume)
-    w.put_bool(b, m.muted)
+    w.put_volume(b, c.volume)
+    w.put_bool(b, c.muted)
     w.put_u32(b, w.NONE)
     w.put_no_text(b)
     w.put_usec(b, S.out.lead * 1_000_000 // S.out.rate)
@@ -391,7 +482,7 @@ proc about_input(b, s, c) {
     w.put_text(b, s.title)
     w.put_u32(b, w.NONE)
     w.put_u32(b, s.client)
-    w.put_u32(b, 0)
+    w.put_u32(b, cards.st.now.id)
     w.put_format(b, s.channels, s.rate)
     w.put_places(b, s.channels)
     w.put_volume(b, own(s.volume, s.channels))
@@ -415,13 +506,13 @@ proc find_input(id) {
     return false
 }
 
-# Whether a command that names an output by number or name means ours.
-proc is_our_sink(id, name) {
+# The output that a command names by number or name, or none.
+proc sink_of(id, name) {
     if name != false {
         alloc text := bytes_to_string(name)
-        return text == SINK or text == "@DEFAULT_SINK@"
+        return text == "@DEFAULT_SINK@" or text == cards.st.now.name ? cards.st.now : cards.named(text)
     }
-    return id == 0 or id == w.NONE
+    return id == w.NONE or id == cards.st.now.id ? cards.st.now : cards.numbered(id)
 }
 
 # Commands about one of the program's own streams.
@@ -506,30 +597,48 @@ proc control_command(c, number, tag, r) {
         alloc volume := number == w.SINK_VOLUME ? w.get_volume(r) : false
         alloc on := number == w.SINK_MUTE ? w.get_bool(r) : false
         whole(r)
-        if not is_our_sink(id, name) {
+        alloc sink := sink_of(id, name)
+        if sink == none or (sink.number < 0 and number != w.SINK_INFO) {
             return refuse(c, tag, w.E_NO_ENTITY)
         }
         if number == w.SINK_INFO {
-            about_sink(b)
+            about_sink(b, sink)
         } else {
             if number == w.SINK_VOLUME {
                 volume := both(volume)
                 if volume == false {
                     return refuse(c, tag, w.E_INVALID)
                 }
-                S.mixer.volume := volume
+                sink.volume := volume
             } else {
-                S.mixer.muted := on
+                sink.muted := on
             }
-            event(ABOUT_SINK, CHANGED, 0)
+            cards.changed()
+            apply()
+            event(ABOUT_SINK, CHANGED, sink.id)
         }
     } elif number == w.LOOKUP_SINK {
         alloc name := w.get_text(r)
         whole(r)
-        if not is_our_sink(w.NONE, name) {
+        alloc sink := name == false ? cards.st.now : sink_of(w.NONE, name)
+        if sink == none {
             return refuse(c, tag, w.E_NO_ENTITY)
         }
-        w.put_u32(b, 0)
+        w.put_u32(b, sink.id)
+    } elif number == w.DEFAULT_SINK {
+        # A person has chosen it. It comes first from now on.
+        alloc name := w.get_text(r)
+        whole(r)
+        alloc sink := name == false ? none : sink_of(w.NONE, name)
+        if sink == none or sink.number < 0 {
+            return refuse(c, tag, w.E_NO_ENTITY)
+        }
+        cards.prefer(sink)
+        sink.tried := 0
+        follow_cards(time_ms())
+        if cards.st.now.id != sink.id {
+            return refuse(c, tag, w.E_NOT_SUPPORTED)
+        }
     } elif number == w.CLIENT_INFO {
         alloc id := w.get_u32(r)
         whole(r)
@@ -549,7 +658,9 @@ proc control_command(c, number, tag, r) {
     } elif number in [w.SINK_LIST, w.CLIENT_LIST, w.INPUT_LIST, w.SERVER_INFO, w.SOURCE_LIST] {
         whole(r)
         if number == w.SINK_LIST {
-            about_sink(b)
+            for sink in cards.present() {
+                about_sink(b, sink)
+            }
         } elif number == w.CLIENT_LIST {
             for other in S.clients {
                 about_client(b, other)
@@ -566,7 +677,7 @@ proc control_command(c, number, tag, r) {
             w.put_text(b, "")
             w.put_text(b, "")
             w.put_format(b, 2, S.mixer.rate)
-            w.put_text(b, SINK)
+            w.put_text(b, cards.st.now.name)
             w.put_text(b, "")
             w.put_u32(b, 0)
         }
@@ -820,12 +931,13 @@ proc usage() {
     emit "                   $XDG_RUNTIME_DIR/pulse/native)"
     emit "  --out WHERE      none        nowhere (the default)"
     emit "                   play        the sound server or device of this system"
-    emit "                   /dev/dsp    the sound card of OMG OS"
+    emit "                   /dev/dsp    the sound cards of OMG OS, one at a time"
     emit "                   FILE.wav    a sound file"
     emit "                   FILE        bare samples, for a device or a pipe"
     emit "  --rate N         moments a second (default 48000)"
     emit "  --lead MS        how much sound the output holds"
     emit "  --volume N       the volume for all, in percent (default 100)"
+    emit "  --state FILE     remember the volume of each sound card here"
     emit "  --quiet          say nothing"
     return exit(0)
 }
@@ -863,6 +975,7 @@ proc main() {
     alloc rate := 48_000
     alloc lead := 0
     alloc volume := 100
+    alloc state := ""
     alloc shared := false
     alloc i := 1
     loop i < length(args) {
@@ -874,7 +987,7 @@ proc main() {
             shared := true
         } elif a == "--help" or a == "-h" {
             usage()
-        } elif not (a in ["--socket", "--out", "--rate", "--lead", "--volume"]) {
+        } elif not (a in ["--socket", "--out", "--rate", "--lead", "--volume", "--state"]) {
             exit_with_error(f"soundd: what is {a}? See soundd --help")
         } elif v == "" {
             exit_with_error(f"soundd: {a} needs a value")
@@ -884,6 +997,8 @@ proc main() {
                 path := v
             } elif a == "--out" {
                 where := v
+            } elif a == "--state" {
+                state := v
             } elif a == "--rate" {
                 rate := number(a, v, 8000, 192_000)
             } elif a == "--lead" {
@@ -897,23 +1012,35 @@ proc main() {
     if path == false {
         exit_with_error("soundd: where should programs find me? Say --socket PATH")
     }
-    if where == out.CARD and not file_exists(where) {
-        emit "soundd: this machine has no sound card that programs can use"
-        exit(0)                # so that nobody tries again and again
+    S.on_cards := where == out.CARD or where[:6] == "cards:"
+    if S.on_cards {
+        if rate != out.CARD_RATE { exit_with_error(f"soundd: the sound cards play {out.CARD_RATE} moments a second and nothing else") }
+        # "cards:DIR" is for tests: cards that are files below DIR
+        cards.st.root := where == out.CARD ? "" : where[6:]
     }
+    alloc loud := volume * x.FULL // 100
+    S.lead := lead
     S.mixer := x.mixer(rate)
-    S.mixer.volume := [volume * x.FULL // 100, volume * x.FULL // 100]
-    S.mixer.now_left := x.gain(S.mixer.volume[0])
-    S.mixer.now_right := S.mixer.now_left
     if where == "/dev/stdout" {
         S.talk := false
     }
     try {
         # before listening, or `play` could find this very server
-        S.out := out.open(where, rate, lead)
+        cards.st.start := [loud, loud]
+        if S.on_cards {
+            alloc trouble := state == "" ? none : cards.remember(state)
+            if trouble != none { say(f"soundd: {trouble}") }
+            follow_cards(time_ms())
+        } else {
+            S.out := out.open(where, rate, lead)
+            cards.only(SINK, "OMG sound server")
+        }
+        apply()
     } except e {
         exit_with_error(f"soundd: cannot play to {where}: {e}")
     }
+    S.mixer.now_left := S.mixer.muted ? 0 : x.gain(S.mixer.volume[0])
+    S.mixer.now_right := S.mixer.muted ? 0 : x.gain(S.mixer.volume[1])
     alloc listener := false
     try {
         make_folder(path)
@@ -934,6 +1061,8 @@ proc main() {
     for c in S.clients[:] {
         drop_client(c)
     }
+    alloc unkept := cards.keep(time_ms(), true)
+    if unkept != none { say(f"soundd: {unkept}") }
     tcp_close(listener)
     try {
         out.close(S.out)

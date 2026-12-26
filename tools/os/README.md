@@ -524,7 +524,7 @@ With HD Audio or a sound card on USB a program plays sound by writing samples to
 - One program has it at a time; a second one gets `EBUSY`. The [sound server](../desktop/sound/README.md), which `/bin/init` starts, has it on a whole system, and plays what all the others send.
 - 170 milliseconds fit into it. Then a write waits, or fails with `EAGAIN` if the file was opened with `O_NONBLOCK`; `poll` says when there is room again. `SNDCTL_DSP_GETODELAY` tells how much has not been heard yet, and so does `delay` in `/proc/asound/card0/pcm0p/sub0/status`, for programs that cannot use `ioctl`.
 - Closing it does not wait, and what is left is still played. There is no recording and no `/dev/mixer`. The Sound Blaster 16 plays only the kernel's own notes, so without one of the others the file does not exist.
-- Each card has a file: the first is `/dev/dsp`, the next `/dev/dsp1`, up to four. `/proc/asound/cards` lists them. A card keeps its number while it is there; one that is plugged in gets the lowest that is free. When one is pulled out while a program plays on it, `write` fails with `ENODEV`, and the program has to open another. More about [cards on USB](#headsets-and-loudspeakers-on-usb).
+- Each card has a file: the first is `/dev/dsp`, the next `/dev/dsp1`, up to four. `/proc/asound/cards` lists them. A card keeps its number while it is there; one that is plugged in gets the lowest that is free. When one is pulled out while a program plays on it, `write` fails with `ENODEV`, and the program has to open another. The sound server does that for all the others. More about [cards on USB](#headsets-and-loudspeakers-on-usb).
 
 `/dev/watchdog` restarts the machine when nobody has written to it for a minute, as on Linux. It runs from the moment that a program opens it, only one can, and it stops when the last thing written before the file is closed is a `V`. For a system [on trial](update/README.md) it runs from the start.
 
@@ -562,7 +562,7 @@ The kernel answers these Linux system calls:
 
 #### Headsets and Loudspeakers on USB
 
-A headset, a loudspeaker or an adapter with a socket for headphones can be plugged in and pulled out while the system runs. It has to be on an xHCI controller, directly or behind a hub, and to follow USB Audio 1.0, as nearly all headsets do, or 2.0. `lsusb` says `sound` when it is used, and `not used` when it is not.
+A headset, a loudspeaker or an adapter with a socket for headphones can be plugged in and pulled out while the system runs. It has to be on an xHCI controller, directly or behind a hub, and to follow USB Audio 1.0, as nearly all headsets do, or 2.0. `lsusb` says `sound` when it is used, and `not used` when it is not. On a whole system the sound [goes there by itself](../desktop/sound/README.md#several-sound-cards), and back when it is pulled out.
 
 The driver takes the setting of a device that is nearest to 48,000 frames a second of 16-bit stereo. When a device has other rates only, or more bits or channels, it makes what the device wants. If the device's clock is not the computer's, the device says how much it wants and gets that.
 
