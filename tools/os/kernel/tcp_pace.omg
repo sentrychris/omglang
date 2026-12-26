@@ -1,0 +1,131 @@
+# tools/os/kernel/tcp_pace.omg
+#
+# Not faster than so much in a second. The program can say how much that is
+# (SO_MAX_PACING_RATE), and so does BBR (tcp_bbr.omg): segments that leave the way the
+# slowest line takes them do not fill a queue anywhere.
+#
+# To wake up for each segment would be too much work. What goes in a thousandth of a
+# second leaves together, but at least two segments, and then the connection waits until
+# that much time is over. The task for the network sleeps no longer than that. If it wakes
+# up late, a little more goes at once, so that the rate stays right.
+#
+# As on Linux the first ten segments do not wait.
+
+alloc PACE_FREE         := 10
+alloc PACE_ONCE_MOST    := 65536
+alloc PACE_LATE_MOST    := 10_000          # microseconds that it makes up for at the most
+
+alloc pace_chain        := 0               # those that wait for less than a tick,
+alloc pace_at           := 0               # the first of them until then, in microseconds, 0: none
+alloc pace_doing        := 0               # and those that are being looked at
+
+# How many bytes it may send in a second, 0: as fast as it goes.
+proc pace_rate(sk) {
+    alloc said := tk(sk, SK_SAID + SD_PACE) ^ -1
+    alloc rate := 0
+    if tk(sk, TK_BBR) != 0 { rate := bbr_rate(sk) }
+    if said <= 0 {
+        return rate
+    }
+    return rate == 0 ? said : min2(rate, said)
+}
+
+# How much of it leaves together.
+proc pace_once(sk, rate) {
+    return max2(min2(__udiv(rate, 1000), PACE_ONCE_MOST), 2 * tk(sk, TK_MSS))
+}
+
+# Whether nothing may go out now. Then the connection is looked at again when it may.
+proc tcp_too_fast(sk) {
+    if tk(sk, TI_DATA_OUT) < PACE_FREE {
+        return 0
+    }
+    alloc rate := pace_rate(sk)
+    if rate == 0 {
+        return 0
+    }
+    alloc now := tcp_us()
+    alloc next := tk(sk, TK_PACE_NEXT)
+    if next > now {
+        if tk(sk, TK_PACE_LEFT) > 0 {
+            return 0
+        }
+        tk_set(sk, TK_PACE_HELD, 1)
+        pace_wait(sk, next, now)
+        return 1
+    }
+    alloc late := 0
+    if tk(sk, TK_PACE_HELD) != 0 {
+        late := min2(now - next, PACE_LATE_MOST)
+        tk_set(sk, TK_PACE_HELD, 0)
+    }
+    tk_set(sk, TK_PACE_NEXT, now - late)
+    return tk_set(sk, TK_PACE_LEFT, pace_once(sk, rate) + __udiv(late * rate, 1_000_000))
+}
+
+# `n` bytes have gone out.
+proc tcp_pace(sk, n) {
+    if tk(sk, TI_DATA_OUT) < PACE_FREE {
+        return 0
+    }
+    alloc rate := pace_rate(sk)
+    if rate == 0 {
+        return 0
+    }
+    alloc from := tk(sk, TK_PACE_NEXT)
+    if from == 0 { from := tcp_us() }
+    tk_set(sk, TK_PACE_NEXT, from + __udiv(n * 1_000_000, rate))
+    return tk_set(sk, TK_PACE_LEFT, tk(sk, TK_PACE_LEFT) - n)
+}
+
+# Look at it again at this time. For what is more than a tick away the clock will do.
+proc pace_wait(sk, until, now) {
+    alloc tick := __udiv(1_000_000, pit_hz)
+    if until - now > tick {
+        tk_set(sk, TK_STALLED, 1)
+        return tcp_look_at(sk, pit_ticks + __udiv(until - now, tick))
+    }
+    if __peek64(sk + SK_PACED + 8) == 0 { chain_put(__addr(pace_chain), sk, SK_PACED) }
+    if pace_at == 0 or until < pace_at {
+        alloc flags := hal_irq_save()
+        pace_at := until
+        sched_wake(CHAN_NET)
+        hal_irq_restore(flags)
+    }
+    return 0
+}
+
+# The task for the network: let those go on whose time has come.
+proc pace_run() {
+    if pace_at == 0 or tcp_us() < pace_at {
+        return 0
+    }
+    pace_at := 0
+    pace_doing := pace_chain
+    pace_chain := 0
+    if pace_doing != 0 { __poke64(pace_doing + SK_PACED + 8, __addr(pace_doing)) }
+    loop pace_doing != 0 {
+        alloc sk := pace_doing
+        chain_out(sk, SK_PACED)
+        alloc now := tcp_us()
+        alloc next := tk(sk, TK_PACE_NEXT)
+        if next > now { pace_wait(sk, next, now) } else { pace_go(sk) }
+    }
+    return 0
+}
+
+# If it has nothing to send after all, it has not lost any time.
+proc pace_go(sk) {
+    tcp_output(sk)
+    if tk(sk, TK_PACE_NEXT) <= tcp_us() { tk_set(sk, TK_PACE_HELD, 0) }
+    return 0
+}
+
+# Wait for something to do for the network, but not beyond the next of these times. With
+# interrupts off.
+proc pace_sleep(ticks) {
+    if pace_at == 0 {
+        return sched_wait(CHAN_NET, ticks)
+    }
+    return pace_at > tcp_us() ? sched_wait_until(CHAN_NET, pace_at * tsc_per_us) : 0
+}

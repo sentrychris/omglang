@@ -1,0 +1,137 @@
+# tools/os/kernel/tcp_speed.omg
+#
+# How fast what TCP sends arrives (draft-ietf-ccwg-bbr, section 4.1). BBR goes by that, and
+# TCP_INFO tells it to programs, whichever way finds the speed.
+#
+# With each segment we note how much had arrived until then. When it arrives itself, what
+# has come since then, divided by the time that this took, is the speed. The time is the
+# longer of two: between the acknowledgements, and between when the same data went out.
+# Several acknowledgements that come together would look too fast otherwise.
+#
+# When the program had nothing more to send, that says nothing about the line. What goes
+# out from then on is marked, until all of it has arrived.
+
+# In the ring of tcp_loss.omg:
+alloc SG_LIMITED        := 28              # 4 bytes. 1: the program had too little
+alloc SG_DELIVERED      := 32              # TK_DELIVERED,
+alloc SG_DELIVERED_AT   := 40              # TK_DELIVERED_AT,
+alloc SG_FIRST_SENT     := 48              # and TK_FIRST_SENT when it was sent
+alloc SG_LOST           := 56              # the lower 4 bytes of TK_LOST,
+alloc SG_PIPE           := 60              # and what was on its way then, itself included
+
+# Found out from one acknowledgement, from the segment in it that was sent last.
+alloc ta_taken          := 0               # 1: there is one
+alloc ta_before         := 0               # its SG_* above
+alloc ta_before_at      := 0
+alloc ta_sent_after     := 0               # the time from FIRST_SENT until it went out
+alloc ta_limited        := 0
+alloc ta_pipe           := 0
+alloc ta_lost_then      := 0
+alloc ta_lost_before    := 0               # TK_LOST before this acknowledgement
+alloc ta_arrived        := 0               # so many bytes since it was sent, until now
+alloc ta_rate           := 0               # and in a second, 0: that cannot be told
+
+proc speed_begin(sk) {
+    ta_now := tcp_us()
+    ta_delivered := 0
+    ta_rtt := 0
+    ta_taken := 0
+    ta_arrived := 0
+    ta_rate := 0
+    ta_lost_before := tk(sk, TK_LOST)
+    return speed_watch(sk)
+}
+
+# === Sending ================================================================
+
+# Nothing is on its way: from now on it counts.
+proc speed_from(sk, now) {
+    tk_set(sk, TK_FIRST_SENT, now)
+    return tk_set(sk, TK_DELIVERED_AT, now)
+}
+
+# This segment has just gone out.
+proc speed_note(sk, e) {
+    __poke32(e + SG_LIMITED, tk(sk, TK_LIMITED_TO) != 0)
+    __poke64(e + SG_DELIVERED, tk(sk, TK_DELIVERED))
+    __poke64(e + SG_DELIVERED_AT, tk(sk, TK_DELIVERED_AT))
+    __poke64(e + SG_FIRST_SENT, tk(sk, TK_FIRST_SENT))
+    return tk(sk, TK_BBR) == 0 ? 0 : speed_note_pipe(sk, e)
+}
+
+# Only BBR asks for these.
+proc speed_note_pipe(sk, e) {
+    __poke32(e + SG_LOST, tk(sk, TK_LOST))
+    return __poke32(e + SG_PIPE, tcp_pipe(sk))
+}
+
+# Before something changes: does all that there is fit into what may be on its way? Then
+# it is the program that is slow.
+proc speed_watch(sk) {
+    if tcp_unsent(sk) >= tk(sk, TK_MSS) or tk(sk, TK_SEG_LOST) != 0 {
+        return 0
+    }
+    alloc pipe := tcp_pipe(sk)
+    return pipe >= tk(sk, TK_CWND) ? 0 : speed_limited(sk, pipe)
+}
+
+proc speed_limited(sk, pipe) {
+    return tk_set(sk, TK_LIMITED_TO, max2(tk(sk, TK_DELIVERED) + pipe, 1))
+}
+
+# Nobody waits any more for what was on its way.
+proc speed_all_lost(sk) {
+    alloc pipe := tcp_pipe(sk)
+    if pipe <= 0 {
+        return 0
+    }
+    if tk(sk, TK_BBR) != 0 { bbr_note_loss(sk) }
+    return tk_set(sk, TK_LOST, tk(sk, TK_LOST) + pipe)
+}
+
+# === Arriving ===============================================================
+
+proc speed_arrived(sk, bytes) {
+    tk_set(sk, TK_DELIVERED, tk(sk, TK_DELIVERED) + bytes)
+    return tk_set(sk, TK_DELIVERED_AT, ta_now)
+}
+
+# This segment has arrived.
+proc speed_take(sk, e) {
+    speed_arrived(sk, seg_len(e))
+    alloc time := __peek64(e + SG_TIME)
+    if ta_taken != 0 and time < tk(sk, TK_FIRST_SENT) {
+        return 0
+    }
+    ta_taken := 1
+    ta_before := __peek64(e + SG_DELIVERED)
+    ta_before_at := __peek64(e + SG_DELIVERED_AT)
+    ta_sent_after := time - __peek64(e + SG_FIRST_SENT)
+    ta_limited := __peek32(e + SG_LIMITED)
+    ta_pipe := __peek32(e + SG_PIPE)
+    ta_lost_then := __peek32(e + SG_LOST)
+    return tk_set(sk, TK_FIRST_SENT, time)
+}
+
+# The acknowledgement has been looked at.
+proc speed_find(sk) {
+    if tk(sk, TK_LIMITED_TO) != 0 and tk(sk, TK_DELIVERED) > tk(sk, TK_LIMITED_TO) {
+        tk_set(sk, TK_LIMITED_TO, 0)
+    }
+    if ta_taken == 0 {
+        return 0
+    }
+    ta_arrived := tk(sk, TK_DELIVERED) - ta_before
+    # In less than a round trip nothing can have arrived that was sent in it. That happens
+    # when something is sent again and the first of the two arrives after all.
+    alloc time := max2(ta_sent_after, ta_now - ta_before_at)
+    if time <= 0 or time < tk(sk, TK_MIN_RTT) {
+        return 0
+    }
+    ta_rate := __udiv(ta_arrived * 1_000_000, time)
+    if ta_limited == 0 or ta_rate >= tk(sk, TI_RATE) {
+        tk_set(sk, TI_RATE, ta_rate)
+        tk_set(sk, TI_RATE_LIMITED, ta_limited)
+    }
+    return 0
+}

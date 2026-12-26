@@ -527,7 +527,9 @@ does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
 `frag.omg` (packets that arrive in pieces, of both kinds),
 `tcp.omg`, `tcp_memory.omg` (buffers that grow), `tcp_cookie.omg` (calls that
 nobody has to remember), `tcp_loss.omg` (what is lost), `tcp_rate.omg` (how much
-may be on its way), `tcp_stamps.omg` (time stamps), `dns.omg`,
+may be on its way: CUBIC, NewReno), `tcp_bbr.omg` (BBR, the other way to find that out),
+`tcp_speed.omg` (how fast data arrives), `tcp_pace.omg` (how fast it goes out),
+`tcp_stamps.omg` (time stamps), `dns.omg`,
 `dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP),
 `firewall.omg` (the rules in `/etc/firewall`; `tools/lib/firewall.omg` reads
 the same file for programs, and `tests/os-net/lines.omg` holds both to the
@@ -550,7 +552,7 @@ local sockets, `upackets.omg` for the kinds of those that keep messages apart, `
 questions about the cards and the tables in `/proc/net`, `uroute.omg` for the
 questions of `ip` and `getifaddrs`, `ulong.omg` for datagrams that are longer than a packet, `ucounts.omg` for the counters
 in `/proc/net/snmp`, `usettings.omg` for the settings in `/proc/sys/net`,
-`uraw.omg` for raw sockets, `ustamps.omg` for time stamps in TCP, `uports.omg` for who may have which port, `uframes.omg` for those that see whole frames
+`uraw.omg` for raw sockets, `ustamps.omg` for time stamps in TCP, `uports.omg` for who may have which port, `uways.omg` for how TCP finds its speed (cubic, reno, bbr), `uframes.omg` for those that see whole frames
 (`AF_PACKET`) and `ucard.omg` for what ethtool and `/sys/class/net` say; what Linux 6.8
 says to them is in the `.expected` files. `uhear.omg` and `peer_hear.omg` look whether a
 card shows a program what is for other machines.

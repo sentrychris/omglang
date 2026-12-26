@@ -1,0 +1,746 @@
+# tools/os/kernel/tcp_bbr.omg
+#
+# BBR, another way for TCP to find its speed (draft-ietf-ccwg-bbr-05, "BBR version 3"). A
+# program chooses it with TCP_CONGESTION "bbr", and all of them get it with
+# /proc/sys/net/ipv4/tcp_congestion_control.
+#
+# CUBIC (tcp_rate.omg) sends more and more until something gets lost. That fills every
+# queue on the way, and where packets also get lost for other reasons, as over radio, it
+# never gets fast. BBR finds out two numbers instead: how fast data arrives at best
+# (tcp_speed.omg), and how short a round trip can be. One times the other is what has to be
+# on its way so that the line is busy and no queue fills up. It sends as fast as the line
+# takes it (tcp_pace.omg), with up to twice that much on its way.
+#
+# Both numbers can change, and while it goes by one of them it cannot see the other. So it
+# goes through these states:
+#
+#   START     twice as fast after each round trip, until that is no use any more
+#   DRAIN     half as fast, until the queue that this has filled is empty again
+#   DOWN      a little slower than the line, so that others get room
+#   CRUISE    as fast as the line, most of the time
+#   REFILL    the same for one round trip, but without what losses have taught in between
+#   UP        a quarter faster, to see whether the line takes more by now
+#   STILL     every five seconds, unless there was silence anyway: little on its way for a
+#             fifth of a second, to see how short a round trip is
+#
+# After UP it goes on with DOWN. Until the next REFILL it takes 2 to 3 seconds, or less if a
+# connection with one segment more for each round trip would have found it out sooner.
+#
+# A loss alone changes little. More than two of a hundred in a round trip while it tries to
+# go faster mean that this was too much: FLIGHT_LONG keeps how much was on its way. At
+# other times a round trip with losses takes the speed down to what arrived in it, but at
+# most to seven tenths, until the next REFILL (BW_SHORT and FLIGHT_SHORT).
+#
+# There is no ECN in our TCP, so that is not here either.
+
+alloc Bbr := __layout({
+    state: 8,
+    gain: 8,                                # how fast, in hundredths of BW,
+    room: 8,                                # and how much on its way, of BW times RTT
+    rate: 8,                                # bytes in a second that this makes
+    seen: 8,                                # 1: RATE does not come from a guess for RTT
+
+    bw: 8,                                  # how fast the line is, by all that we know
+    bw_now: 8,                              # the best since the last UP was over,
+    bw_before: 8,                           # and between that and the UP before
+    bw_short: 8,
+    bw_last: 8,                             # the best in this round trip
+
+    rtt: 8, rtt_at: 8,                      # the shortest in ten seconds, and when that was
+    still: 8, still_at: 8,                  # and in five
+    still_old: 8,                           # 1: that was longer ago
+    still_until: 8,                         # STILL is over then, 0: too much is on its way yet
+    still_round: 8,                         # 1: and it has had a whole round trip
+
+    flight_long: 8,                         # no more than this may be on its way,
+    flight_short: 8,                        # nor than that
+    flight_last: 8,                         # the most that arrived within this round trip
+
+    round: 8,                               # how many round trips there were
+    round_to: 8,                            # this one ends when what is sent from now on arrives:
+                                            # TK_DELIVERED then
+    round_new: 8,                           # 1: with this acknowledgement one has ended
+
+    loss: 8,                                # 1: something was lost in this round trip,
+    loss_to: 8, loss_new: 8,                # which is counted from the first loss on
+    loss_times: 8,                          # with how many acknowledgements
+
+    full: 8,                                # 1: the line has been full once,
+    full_now: 8,                            # and is since we last began to go faster
+    full_bw: 8,                             # as fast it was
+    full_count: 8,                          # so many round trips ago
+
+    news: 8,                                # NEWS_*: from when is what arrives now?
+    probing: 8,                             # 1: from REFILL or UP, and it was not too much yet
+    cycle_at: 8,                            # when DOWN began,
+    cycle_us: 8,                            # and how long until REFILL
+    cycle_rounds: 8,                        # or how many round trips ago
+    up_rounds: 8,                           # for how many round trips FLIGHT_LONG has grown,
+    up_bytes: 8,                            # how much of the next step has arrived,
+    up_step: 8, up_per: 8,                  # so much more for so much that arrives
+    drain_round: 8,                         # when DRAIN began
+
+    extra: 8, extra_before: 8,              # how much more arrived at once than BW explains,
+    extra_round: 8,                         # in five round trips since then and those before
+    extra_since: 8, extra_bytes: 8,         # when we began to count, and how much came
+
+    good_cwnd: 8,                           # CWND before a loss, or before STILL
+    idle: 8,                                # 1: it goes on after a silence
+
+    kept: 8,                                # 1: this is what was before what is being repaired
+    old_state: 8, old_full: 8, old_lost: 8,
+    old_bw: 8, old_short: 8, old_long: 8,
+
+    held: 8, held_before: 8                 # 1: CWND was all used in this round trip, or the last
+})
+
+alloc BBR_NONE          := 1 << 50         # no limit
+
+alloc BBR_START         := 0
+alloc BBR_DRAIN         := 1
+alloc BBR_DOWN          := 2
+alloc BBR_CRUISE        := 3
+alloc BBR_REFILL        := 4
+alloc BBR_UP            := 5
+alloc BBR_STILL         := 6
+
+alloc NEWS_NONE         := 0               # nothing in particular
+alloc NEWS_REFILL       := 1
+alloc NEWS_UP_SOON      := 2               # we go faster, but this was sent before that
+alloc NEWS_UP           := 3
+alloc NEWS_UP_OVER      := 4               # we do not any more, but this is from then
+
+alloc BBR_GAIN_START    := 277             # 4 times ln(2) makes twice as much each round trip
+alloc BBR_GAIN_DRAIN    := 50
+alloc BBR_GAIN_DOWN     := 90
+alloc BBR_GAIN_UP       := 125
+alloc BBR_ROOM          := 200
+alloc BBR_ROOM_UP       := 225
+alloc BBR_ROOM_STILL    := 50
+
+alloc BBR_LOSS          := 50              # one of so many may be lost
+alloc BBR_LOSS_TIMES    := 6
+alloc BBR_RTT_US        := 10_000_000
+alloc BBR_STILL_EVERY   := 5_000_000
+alloc BBR_STILL_US      := 200_000
+alloc BBR_CYCLE_US      := 2_000_000       # and up to half as much again, by chance
+alloc BBR_CYCLE_ROUNDS  := 63
+alloc BBR_EXTRA_ROUNDS  := 5
+
+# === Begin and End ==========================================================
+
+# From now on this connection goes by it. Without memory it takes the usual way.
+proc bbr_start(sk) {
+    alloc at := tk(sk, TK_BBR)
+    if at == 0 {
+        at := kmalloc(__sizeof(Bbr))
+        if at == 0 { return tk_set(sk, TK_WAY, WAY_CUBIC) }
+        tk_set(sk, TK_BBR, at)
+    }
+    __memset(at, 0, __sizeof(Bbr))
+    alloc b := Bbr(at)
+    alloc now := tcp_us()
+    tk_set(sk, TK_SSTHRESH, RATE_NO_LOSS)
+    alloc rtt := tk(sk, TK_MIN_RTT)
+    if rtt == 0 { rtt := __lsr(tk(sk, TK_SRTT), 3) }
+    b.rtt := rtt != 0 ? rtt : BBR_NONE
+    b.rtt_at := now
+    b.still := b.rtt
+    b.still_at := now
+    b.extra_since := now
+    b.flight_long := BBR_NONE
+    b.round_to := tk(sk, TK_DELIVERED)
+    b.loss_to := tk(sk, TK_DELIVERED)
+    # What is on its way already went out without a word about that.
+    alloc i := 0
+    loop i < tk(sk, TK_SEG_COUNT) {
+        speed_note_pipe(sk, seg_at(sk, i))
+        i += 1
+    }
+    bbr_forget_losses(at)
+    bbr_first_rate(sk, at)
+    return bbr_to_start(at)
+}
+
+proc bbr_forget(sk) {
+    if tk(sk, TK_BBR) == 0 {
+        return 0
+    }
+    kfree(tk(sk, TK_BBR))
+    return tk_set(sk, TK_BBR, 0)
+}
+
+proc bbr_rate(sk) {
+    alloc b := Bbr(tk(sk, TK_BBR))
+    return b.rate
+}
+
+# Nothing has arrived yet that would say how fast the line is.
+proc bbr_first_rate(sk, at) {
+    alloc b := Bbr(at)
+    alloc rtt := __lsr(tk(sk, TK_SRTT), 3)
+    b.seen := rtt != 0
+    if rtt == 0 { rtt := 1000 }
+    b.rate := __udiv(__udiv(RATE_FIRST * tk(sk, TK_MSS) * 1_000_000, rtt) * BBR_GAIN_START, 100)
+    return 0
+}
+
+# === The States =============================================================
+
+proc bbr_be(at, state, gain, room) {
+    alloc b := Bbr(at)
+    b.state := state
+    b.gain := gain
+    b.room := room
+    return 0
+}
+
+proc bbr_cycles(state) {
+    return state >= BBR_DOWN and state <= BBR_UP
+}
+
+# A new round trip begins now.
+proc bbr_round(sk, at) {
+    alloc b := Bbr(at)
+    b.round_to := tk(sk, TK_DELIVERED)
+    return 0
+}
+
+proc bbr_to_start(at) {
+    return bbr_be(at, BBR_START, BBR_GAIN_START, BBR_ROOM)
+}
+
+proc bbr_to_down(sk, at) {
+    alloc b := Bbr(at)
+    b.loss := 0
+    b.bw_last := 0
+    b.flight_last := 0
+    b.up_step := 0
+    # Chance keeps several connections from doing it all at the same time.
+    alloc chance := rng_next()
+    b.cycle_rounds := chance & 1
+    b.cycle_us := BBR_CYCLE_US + __umod(__lsr(chance, 1), 1_000_000)
+    b.cycle_at := tcp_us()
+    b.news := NEWS_UP_OVER
+    bbr_round(sk, at)
+    return bbr_be(at, BBR_DOWN, BBR_GAIN_DOWN, BBR_ROOM)
+}
+
+proc bbr_to_refill(sk, at) {
+    alloc b := Bbr(at)
+    bbr_forget_losses(at)
+    b.up_rounds := 0
+    b.up_bytes := 0
+    b.news := NEWS_REFILL
+    bbr_round(sk, at)
+    return bbr_be(at, BBR_REFILL, 100, BBR_ROOM)
+}
+
+proc bbr_to_up(sk, at) {
+    alloc b := Bbr(at)
+    b.news := NEWS_UP_SOON
+    bbr_round(sk, at)
+    bbr_look_anew(at, ta_rate)
+    bbr_be(at, BBR_UP, BBR_GAIN_UP, BBR_ROOM_UP)
+    return bbr_steeper(sk, at)
+}
+
+# === How Much ===============================================================
+
+# What is on its way when the line is busy and no queue fills up, times `gain` hundredths.
+proc bbr_flight(sk, at, gain) {
+    alloc b := Bbr(at)
+    if b.rtt == BBR_NONE {
+        return RATE_FIRST * tk(sk, TK_MSS)
+    }
+    return __udiv(__udiv(b.bw * b.rtt, 1_000_000) * gain, 100)
+}
+
+# But at least so much that everybody on the way can put segments together and send one
+# acknowledgement for two.
+proc bbr_least(sk, at, bytes) {
+    alloc b := Bbr(at)
+    alloc mss := tk(sk, TK_MSS)
+    bytes := max2(max2(bytes, 3 * pace_once(sk, pace_rate(sk))), 4 * mss)
+    return b.state == BBR_UP ? bytes + 2 * mss : bytes
+}
+
+# FLIGHT_LONG, with some room for others.
+proc bbr_modest(sk, at) {
+    alloc b := Bbr(at)
+    alloc long := b.flight_long
+    alloc mss := tk(sk, TK_MSS)
+    if long == BBR_NONE {
+        return BBR_NONE
+    }
+    return max2(long - max2(__udiv(long * 15, 100), mss), 4 * mss)
+}
+
+proc bbr_still_cwnd(sk, at) {
+    return max2(bbr_flight(sk, at, BBR_ROOM_STILL), 4 * tk(sk, TK_MSS))
+}
+
+proc bbr_set_cwnd(sk, at) {
+    alloc b := Bbr(at)
+    alloc mss := tk(sk, TK_MSS)
+    alloc cwnd := tk(sk, TK_CWND)
+    alloc most := bbr_least(sk, at, bbr_flight(sk, at, b.room) + max2(b.extra, b.extra_before))
+    if b.full != 0 {
+        cwnd := min2(cwnd + ta_delivered, most)
+    } elif cwnd < most or tk(sk, TK_DELIVERED) < RATE_FIRST * mss {
+        cwnd += ta_delivered
+    }
+    cwnd := max2(cwnd, 4 * mss)
+    if b.state == BBR_STILL { cwnd := min2(cwnd, bbr_still_cwnd(sk, at)) }
+    alloc cap := BBR_NONE
+    if b.state == BBR_CRUISE or b.state == BBR_STILL {
+        cap := bbr_modest(sk, at)
+    } elif bbr_cycles(b.state) {
+        cap := b.flight_long
+    }
+    cap := max2(min2(cap, b.flight_short), 4 * mss)
+    return tk_set(sk, TK_CWND, min2(min2(cwnd, cap), 1 << 30))
+}
+
+# One of a hundred less than the line takes, so that a queue gets empty some time. Until
+# the line has been full once it only goes up.
+proc bbr_set_rate(sk, at, gain) {
+    alloc b := Bbr(at)
+    if b.seen == 0 and tk(sk, TK_SRTT) != 0 { bbr_first_rate(sk, at) }
+    if b.bw == 0 {
+        return 0
+    }
+    alloc rate := max2(__udiv(b.bw * gain * 99, 10_000), 1)
+    if b.full != 0 or rate > b.rate { b.rate := rate }
+    return 0
+}
+
+# === An Acknowledgement =====================================================
+
+# What it says has been found out: ta_*, here and in tcp_loss.omg.
+proc bbr_on_ack(sk) {
+    alloc at := tk(sk, TK_BBR)
+    alloc b := Bbr(at)
+    if ta_taken != 0 {
+        bbr_learn(sk, at)
+        bbr_learn_extra(sk, at)
+        bbr_watch_full(at)
+        bbr_watch_start(sk, at)
+        if b.state == BBR_DRAIN {
+            if tcp_pipe(sk) <= bbr_least(sk, at, bbr_flight(sk, at, 100)) or b.round > b.drain_round + 3 {
+                bbr_to_down(sk, at)
+            }
+        }
+        if b.full != 0 { bbr_cycle(sk, at) }
+        bbr_watch_rtt(sk, at)
+        if b.loss_new != 0 {
+            b.bw_last := ta_rate
+            b.flight_last := ta_arrived
+        }
+    }
+    b.bw := min2(max2(b.bw_now, b.bw_before), b.bw_short)
+    bbr_set_rate(sk, at, b.gain)
+    return bbr_set_cwnd(sk, at)
+}
+
+# The speed of the line, and what a loss changes in it.
+proc bbr_learn(sk, at) {
+    alloc b := Bbr(at)
+    alloc delivered := tk(sk, TK_DELIVERED)
+    b.loss_new := ta_before >= b.loss_to
+    if b.loss_new != 0 { b.loss_to := delivered }
+    b.bw_last := max2(b.bw_last, ta_rate)
+    b.flight_last := max2(b.flight_last, ta_arrived)
+
+    b.round_new := ta_before >= b.round_to
+    if b.round_new != 0 {
+        b.round_to := delivered
+        b.round := b.round + 1
+        b.cycle_rounds := b.cycle_rounds + 1
+        b.held_before := b.held
+        b.held := 0
+    }
+    if ta_limited == 0 or ta_rate >= max2(b.bw_now, b.bw_before) { b.bw_now := max2(b.bw_now, ta_rate) }
+
+    if b.loss_new == 0 {
+        return 0
+    }
+    if b.loss != 0 and b.state != BBR_START and b.state != BBR_REFILL and b.state != BBR_UP {
+        if b.bw_short == BBR_NONE { b.bw_short := max2(b.bw_now, b.bw_before) }
+        if b.flight_short == BBR_NONE { b.flight_short := tk(sk, TK_CWND) }
+        b.bw_short := max2(b.bw_last, __udiv(b.bw_short * 7, 10))
+        b.flight_short := max2(b.flight_last, __udiv(b.flight_short * 7, 10))
+    }
+    b.loss := 0
+    return 0
+}
+
+proc bbr_forget_losses(at) {
+    alloc b := Bbr(at)
+    b.bw_short := BBR_NONE
+    b.flight_short := BBR_NONE
+    return 0
+}
+
+# Some lines, radio above all, hold back what arrives and then bring it all at once. Until
+# then more has to be on its way, or we would have to stop.
+proc bbr_learn_extra(sk, at) {
+    alloc b := Bbr(at)
+    alloc due := __udiv(b.bw * min2(ta_now - b.extra_since, 1_000_000), 1_000_000)
+    if b.extra_bytes <= due {
+        b.extra_bytes := 0
+        b.extra_since := ta_now
+        due := 0
+    }
+    b.extra_bytes := b.extra_bytes + ta_delivered
+    if b.round - b.extra_round >= (b.full != 0 ? BBR_EXTRA_ROUNDS : 1) {
+        b.extra_round := b.round
+        b.extra_before := b.full != 0 ? b.extra : 0
+        b.extra := 0
+    }
+    b.extra := max2(b.extra, min2(b.extra_bytes - due, tk(sk, TK_CWND)))
+    return 0
+}
+
+# === Is the Line Full? ======================================================
+
+proc bbr_look_anew(at, bw) {
+    alloc b := Bbr(at)
+    b.full_bw := bw
+    b.full_count := 0
+    b.full_now := 0
+    return 0
+}
+
+# It is after three round trips that were not a quarter faster than before.
+proc bbr_watch_full(at) {
+    alloc b := Bbr(at)
+    if b.full_now != 0 or ta_limited != 0 or ta_rate == 0 {
+        return 0
+    }
+    if ta_rate * 4 >= b.full_bw * 5 {
+        return bbr_look_anew(at, ta_rate)
+    }
+    if b.round_new == 0 {
+        return 0
+    }
+    b.full_count := b.full_count + 1
+    if b.full_count >= 3 {
+        b.full_now := 1
+        b.full := 1
+    }
+    return 0
+}
+
+# Or when a lot gets lost in a whole round trip, and not only at one time in it.
+proc bbr_watch_start(sk, at) {
+    alloc b := Bbr(at)
+    if b.full == 0 {
+        if tk(sk, TK_LOST) != ta_lost_before { b.loss_times := b.loss_times + 1 }
+        if b.loss_new != 0 {
+            alloc times := tk(sk, TK_SACK_OK) != 0 ? BBR_LOSS_TIMES : 1
+            if tk(sk, TK_MODE) == TM_FAST and b.loss_times >= times and bbr_lost_much(sk, bbr_lost_since(sk, ta_lost_then), ta_pipe) {
+                b.full := 1
+                b.flight_long := max2(bbr_least(sk, at, bbr_flight(sk, at, 100)), b.flight_last)
+            }
+            b.loss_times := 0
+        }
+    }
+    if b.state == BBR_START and b.full != 0 {
+        b.drain_round := b.round
+        bbr_be(at, BBR_DRAIN, BBR_GAIN_DRAIN, BBR_ROOM)
+    }
+    return 0
+}
+
+# === Slower and Faster ======================================================
+
+proc bbr_cycle(sk, at) {
+    alloc b := Bbr(at)
+    bbr_learn_long(sk, at)
+    alloc state := b.state
+    if state == BBR_DOWN or state == BBR_CRUISE {
+        if bbr_is_time(sk, at) {
+            return bbr_to_refill(sk, at)
+        }
+        alloc pipe := tcp_pipe(sk)
+        if state == BBR_DOWN and pipe <= bbr_modest(sk, at) and pipe <= bbr_least(sk, at, bbr_flight(sk, at, 100)) {
+            return bbr_be(at, BBR_CRUISE, 100, BBR_ROOM)
+        }
+    } elif state == BBR_REFILL {
+        if b.round_new != 0 {
+            b.probing := 1
+            return bbr_to_up(sk, at)
+        }
+    } elif state == BBR_UP {
+        if (b.held != 0 or b.held_before != 0) and tk(sk, TK_CWND) >= b.flight_long {
+            bbr_look_anew(at, ta_rate)      # nothing can be learnt about the line like that
+        } elif b.full_now != 0 {
+            return bbr_to_down(sk, at)
+        }
+    }
+    return 0
+}
+
+# Whether to try again if the line takes more: some seconds later, or when a connection that
+# gets one segment more each round trip would be back at where it was.
+proc bbr_is_time(sk, at) {
+    alloc b := Bbr(at)
+    if ta_now > b.cycle_at + b.cycle_us {
+        return 1
+    }
+    alloc rounds := __udiv(min2(bbr_flight(sk, at, 100), tk(sk, TK_CWND)), tk(sk, TK_MSS))
+    return b.cycle_rounds >= min2(rounds, BBR_CYCLE_ROUNDS)
+}
+
+# What arrives says how much may be on its way.
+proc bbr_learn_long(sk, at) {
+    alloc b := Bbr(at)
+    if b.round_new != 0 {
+        if b.news == NEWS_UP_SOON {
+            b.news := NEWS_UP
+        } elif b.news == NEWS_UP_OVER {
+            # All from UP has arrived, so this is the best time to forget older speeds.
+            b.news := NEWS_NONE
+            b.probing := 0
+            if bbr_cycles(b.state) and ta_limited == 0 and b.bw_now != 0 {
+                b.bw_before := b.bw_now
+                b.bw_now := 0
+            }
+        }
+    }
+    if bbr_lost_much(sk, bbr_lost_since(sk, ta_lost_then), ta_pipe) {
+        return b.probing != 0 ? bbr_too_much(sk, at, ta_pipe, ta_limited) : 0
+    }
+    if b.flight_long == BBR_NONE {
+        return 0
+    }
+    b.flight_long := max2(b.flight_long, ta_pipe)
+    if b.state != BBR_UP or (b.held == 0 and b.held_before == 0) or tk(sk, TK_CWND) < b.flight_long {
+        return 0
+    }
+    b.up_bytes := b.up_bytes + ta_delivered * b.up_step
+    alloc more := __udiv(b.up_bytes, b.up_per)
+    b.up_bytes := b.up_bytes - more * b.up_per
+    b.flight_long := b.flight_long + more
+    return b.round_new != 0 ? bbr_steeper(sk, at) : 0
+}
+
+# One segment more in the first round trip, two in the next, then four, and so on.
+proc bbr_steeper(sk, at) {
+    alloc b := Bbr(at)
+    b.up_step := tk(sk, TK_MSS) << b.up_rounds
+    b.up_rounds := min2(b.up_rounds + 1, 20)
+    b.up_per := max2(tk(sk, TK_CWND), 1)
+    return 0
+}
+
+# CWND does not allow more, although there is something to send.
+proc bbr_is_full(sk) {
+    alloc b := Bbr(tk(sk, TK_BBR))
+    b.held := 1
+    return 0
+}
+
+# === Losses =================================================================
+
+# How much has been lost since TK_LOST was `then`, of which only 4 bytes are kept.
+proc bbr_lost_since(sk, then) {
+    return max2(seq_diff(tk(sk, TK_LOST), then), 0)
+}
+
+proc bbr_lost_much(sk, lost, pipe) {
+    return tk(sk, TK_SACK_OK) != 0 ? lost * BBR_LOSS > pipe : lost > 0
+}
+
+# Something was lost.
+proc bbr_note_loss(sk) {
+    alloc at := tk(sk, TK_BBR)
+    alloc b := Bbr(at)
+    if b.loss == 0 { b.loss_to := tk(sk, TK_DELIVERED) }
+    b.loss := 1
+    if b.kept == 0 { bbr_keep(sk, at) }
+    return 0
+}
+
+# The last segment of a row was lost, and has been sent again (tcp_probe_answer).
+proc bbr_probe_lost(sk) {
+    alloc b := Bbr(tk(sk, TK_BBR))
+    bbr_note_loss(sk)
+    b.kept := 0
+    return 0
+}
+
+# This segment. If it is from when we tried to go faster, and with it too many are, then so
+# much was too much as was on its way until the one too many.
+proc bbr_lost(sk, e) {
+    alloc at := tk(sk, TK_BBR)
+    alloc b := Bbr(at)
+    if b.probing == 0 {
+        return 0
+    }
+    alloc pipe := __peek32(e + SG_PIPE)
+    alloc lost := bbr_lost_since(sk, __peek32(e + SG_LOST))
+    if bbr_lost_much(sk, lost, pipe) == 0 {
+        return 0
+    }
+    alloc len := seg_len(e)
+    alloc before := max2(pipe - len, 0)
+    alloc part := __udiv(max2(before - (lost - len) * BBR_LOSS, 0), BBR_LOSS - 1)
+    return bbr_too_much(sk, at, before + min2(part, len), __peek32(e + SG_LIMITED))
+}
+
+proc bbr_too_much(sk, at, pipe, limited) {
+    alloc b := Bbr(at)
+    b.probing := 0                          # what was sent at the same time says the same
+    if limited == 0 {
+        b.flight_long := max2(pipe, __udiv(min2(bbr_flight(sk, at, 100), tk(sk, TK_CWND)) * 7, 10))
+    }
+    return b.state == BBR_UP ? bbr_to_down(sk, at) : 0
+}
+
+# A loss is going to be repaired (tcp_slow_down).
+proc bbr_repair(sk) {
+    bbr_keep_cwnd(sk, tk(sk, TK_BBR))
+    return bbr_note_loss(sk)
+}
+
+# And that is done.
+proc bbr_repaired(sk) {
+    alloc b := Bbr(tk(sk, TK_BBR))
+    b.kept := 0
+    return tk_set(sk, TK_CWND, max2(tk(sk, TK_CWND), b.good_cwnd))
+}
+
+proc bbr_keep_cwnd(sk, at) {
+    alloc b := Bbr(at)
+    alloc cwnd := tk(sk, TK_CWND)
+    b.good_cwnd := tk(sk, TK_MODE) == TM_OPEN and b.state != BBR_STILL ? cwnd : max2(b.good_cwnd, cwnd)
+    return 0
+}
+
+proc bbr_keep(sk, at) {
+    alloc b := Bbr(at)
+    b.kept := 1
+    b.old_lost := tk(sk, TK_LOST)
+    b.old_state := b.state
+    b.old_full := b.full
+    b.old_bw := b.bw_short
+    b.old_short := b.flight_short
+    b.old_long := b.flight_long
+    return 0
+}
+
+# Nothing was lost after all (tcp_undo).
+proc bbr_undo(sk) {
+    alloc at := tk(sk, TK_BBR)
+    alloc b := Bbr(at)
+    if b.kept == 0 {
+        return bbr_repaired(sk)
+    }
+    bbr_repaired(sk)
+    tk_set(sk, TK_LOST, b.old_lost)
+    b.loss := 0
+    bbr_look_anew(at, 0)
+    b.bw_short := max2(b.bw_short, b.old_bw)
+    b.flight_short := max2(b.flight_short, b.old_short)
+    b.flight_long := max2(b.flight_long, b.old_long)
+    if b.state != BBR_STILL and b.state != b.old_state {
+        if b.old_state == BBR_START {
+            b.full := b.old_full
+            return bbr_to_start(at)
+        }
+        if b.old_state == BBR_UP {
+            return bbr_to_up(sk, at)
+        }
+    }
+    return 0
+}
+
+# === The Round Trip =========================================================
+
+proc bbr_watch_rtt(sk, at) {
+    alloc b := Bbr(at)
+    b.still_old := ta_now > b.still_at + BBR_STILL_EVERY
+    if ta_rtt != 0 and (ta_rtt < b.still or b.still_old != 0) {
+        b.still := ta_rtt
+        b.still_at := ta_now
+    }
+    if b.still < b.rtt or ta_now > b.rtt_at + BBR_RTT_US {
+        b.rtt := b.still
+        b.rtt_at := b.still_at
+    }
+    if b.state != BBR_STILL and b.still_old != 0 and b.idle == 0 {
+        bbr_keep_cwnd(sk, at)
+        bbr_be(at, BBR_STILL, 100, BBR_ROOM_STILL)
+        b.still_until := 0
+        b.news := NEWS_UP_OVER
+        bbr_round(sk, at)
+    }
+    if b.state == BBR_STILL {
+        speed_limited(sk, tcp_pipe(sk))     # it says nothing about how fast the line is
+        if b.still_until == 0 {
+            if tcp_pipe(sk) <= bbr_still_cwnd(sk, at) {
+                b.still_until := ta_now + BBR_STILL_US
+                b.still_round := 0
+                bbr_round(sk, at)
+            }
+        } else {
+            if b.round_new != 0 { b.still_round := 1 }
+            if b.still_round != 0 { bbr_end_still(sk, at) }
+        }
+    }
+    b.idle := 0
+    return 0
+}
+
+proc bbr_end_still(sk, at) {
+    alloc b := Bbr(at)
+    alloc now := tcp_us()
+    if b.still_until == 0 or now <= b.still_until {
+        return 0
+    }
+    b.still_at := now
+    bbr_repaired(sk)
+    bbr_forget_losses(at)
+    if b.full == 0 {
+        return bbr_to_start(at)
+    }
+    bbr_to_down(sk, at)
+    return bbr_be(at, BBR_CRUISE, 100, BBR_ROOM)
+}
+
+# Something is about to go out, and nothing is on its way. BBR knows how fast the line is,
+# so it goes on at that speed.
+proc bbr_after_silence(sk) {
+    alloc at := tk(sk, TK_BBR)
+    alloc b := Bbr(at)
+    if tk(sk, TK_LIMITED_TO) == 0 {
+        return 0
+    }
+    b.idle := 1
+    b.extra_since := tcp_us()
+    b.extra_bytes := 0
+    if bbr_cycles(b.state) {
+        return bbr_set_rate(sk, at, 100)
+    }
+    return b.state == BBR_STILL ? bbr_end_still(sk, at) : 0
+}
+
+# === Telling Programs =======================================================
+
+# TCP_CC_INFO, and with the same numbers ss -i: how fast the line is, how short a round
+# trip, and the two gains in 256ths. Returns how long that is.
+alloc BBR_INFO_SIZE     := 20
+
+proc bbr_info(sk, at) {
+    if tk(sk, TK_BBR) == 0 {
+        return 0
+    }
+    alloc b := Bbr(tk(sk, TK_BBR))
+    __poke64(at, b.bw)
+    __poke32(at + 8, min2(b.rtt, 0xFFFFFFFF))
+    __poke32(at + 12, __udiv(b.gain << 8, 100))
+    __poke32(at + 16, __udiv(b.room << 8, 100))
+    return BBR_INFO_SIZE
+}
