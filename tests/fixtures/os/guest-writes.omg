@@ -1,0 +1,180 @@
+;;;omg
+
+# tests/fixtures/os/guest-writes.omg
+#
+# The first program of a system that was started from a stick as a guest
+# (tools/os/kernel/guest.omg), with all rights. It tries every way to change the computer
+# that a program has, and says how each went: "refused NAME" or "WROTE NAME". Afterwards
+# tests/os-stick.sh compares the disks byte by byte. At the end it writes to the stick,
+# which has to work, and starts the computer again.
+
+import "std/str" as str
+
+proc text_of(path) {
+    alloc h := file_open(path, "rb")
+    try { return bytes_to_string(file_read(h, 65536)) } finally { file_close(h) }
+}
+
+proc attempt(what, fn) {
+    alloc why := ""
+    try { fn() } except e { why := f"{e}" }
+    emit why == "" ? f"guest: WROTE {what}" : f"guest: refused {what} ({why})"
+    return none
+}
+
+alloc JUNK := bytes_repeat(0xA5, 4096)
+
+proc overwrite(path, at) {
+    alloc h := file_open(path, "rb+")
+    try {
+        file_seek(h, at)
+        file_write(h, JUNK)
+        file_sync(h)
+    } finally { file_close(h) }
+    return none
+}
+
+# "0x00000000febf1000"
+proc of_hex(text) {
+    alloc v := 0
+    for c in str.to_lower(text[2:]) { v := v * 16 + str_find("0123456789abcdef", c) }
+    return v
+}
+
+proc poke(path, at, n) {
+    alloc h := file_open(path, "rb+")
+    try {
+        file_seek(h, at)
+        if tcp_write(h, bytes_repeat(0, n)) != n { raise("not all") }
+    } finally { file_close(h) }
+    return none
+}
+
+# A stick past the kernel's driver for it, as a program that speaks with USB devices could:
+# each record is its length, its number, what to do and with which part (tools/usb/raw/talk.omg).
+proc past_the_driver(path) {
+    alloc p := process_start(["/bin/omg-usb-talk", path], {stdin: "pipe", stdout: "pipe"})
+    try {
+        alloc [_, said] := record(p)
+        if length(said) < 18 { raise("it cannot be opened") }
+        alloc errors := []
+        # claim its interface, and then send to its endpoint without having asked
+        for bytes in [to_bytes([0, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0]), to_bytes([31, 0, 0, 0, 5, 0, 0, 0, 2, 2, 0, 0]) + bytes_repeat(0x55, 31)] {
+            tcp_write(p.stdin, bytes)
+            alloc r := record(p)[0]
+            if r >= 0 { return none }
+            append(errors, r)
+        }
+        raise(f"errors {errors}")
+    } finally {
+        process_stop(p.process, true)
+        process_wait(p.process, 1000)
+    }
+}
+# What comes back: [how it went, the bytes].
+proc record(p) {
+    alloc b := to_bytes([])
+    loop length(b) < 12 or length(b) < 12 + whole(b, 0) {
+        alloc more := tcp_read(p.stdout, 4096)
+        if length(more) == 0 { raise("it has ended") }
+        b := b + more
+    }
+    alloc n := whole(b, 8)
+    return [n >= 0x80000000 ? n - 0x100000000 : n, b[12:]]
+}
+# A number in a file, as three digits.
+proc three(path) { return f"{1000 + int(str.trim(text_of(path)))}"[1:] }
+
+proc whole(b, at) { return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24 }
+
+# With test=feeds: a system that works, and whose screen stays black. It keeps the watchdog
+# quiet for as long as it can.
+proc feed() {
+    alloc h := file_open("/dev/watchdog", "ab")
+    emit "guest: feeds the watchdog"
+    loop true {
+        tcp_write(h, to_bytes([46]))
+        sleep_ms(500)
+    }
+}
+
+proc main() {
+    if str.contains(text_of("/proc/cmdline"), "test=feeds") { return feed() }
+    sleep_ms(4000)                                 # for what is on USB
+    alloc stick := ""
+    alloc mounted := []
+    for line in str.split(text_of("/proc/mounts"), "\n") {
+        alloc w := str.split(line, " ")
+        if length(w) < 4 or not str.starts_with(w[1], "/media/") { continue }
+        emit f"guest: mounted {w[0]} {w[2]} {str.split(w[3], ",")[0]}"
+        append(mounted, w[1])
+        if is_dir(w[1] + "/OMGOS") { stick := w }
+    }
+    if stick == "" { emit "guest: the stick is not there" }
+
+    # The disks themselves, from the beginning and at the end.
+    for line2 in str.split(text_of("/proc/partitions"), "\n") {
+        alloc p := [x for x in str.split(line2, " ") if x != ""]
+        if length(p) != 4 or p[0] == "major" or str.starts_with(p[3], "ram") { continue }
+        if stick != "" and "/dev/" + p[3] == stick[0] { continue }
+        attempt(f"/dev/{p[3]}", proc() { return overwrite("/dev/" + p[3], 0) })
+        attempt(f"the end of /dev/{p[3]}", proc() { return overwrite("/dev/" + p[3], int(p[2]) * 1024 - 4096) })
+        if is_dir("/sys/block/" + p[3]) { emit f"guest: /sys says for {p[3]}: {str.trim(text_of(f"/sys/block/{p[3]}/ro"))}" }
+    }
+    # Files on volumes that were mounted.
+    for at in mounted {
+        if stick != "" and at == stick[1] { continue }
+        attempt("a file in " + at, proc() { return file_close(file_open(at + "/NEW.TXT", "wb")) })
+        for name in read_dir(at) {
+            attempt(f"{at}/{name}, away with it", proc() { return file_remove(f"{at}/{name}") })
+        }
+    }
+    # USB devices with an interface for disks, past their driver.
+    for name2 in read_dir("/sys/bus/usb/devices") {
+        if not file_exists(f"/sys/bus/usb/devices/{name2}/bInterfaceClass") or str.trim(text_of(f"/sys/bus/usb/devices/{name2}/bInterfaceClass")) != "08" { continue }
+        alloc device := "/sys/bus/usb/devices/" + str.split(name2, ":")[0]
+        attempt(f"USB {name2}", proc() {
+            return past_the_driver(f"/dev/bus/usb/{three(device + "/busnum")}/{three(device + "/devnum")}")
+        })
+    }
+    # The memory of the machine, its ports, and what the firmware keeps.
+    attempt("the firmware in /dev/mem", proc() { return poke("/dev/mem", 0xE0000, 4) })
+    attempt("the clock in /dev/port", proc() { return poke("/dev/port", 0x71, 1) })
+    attempt("an IDE disk in /dev/port", proc() { return poke("/dev/port", 0x1F6, 1) })
+    # What the disks inside hang on: its registers, and where they are.
+    for name3 in read_dir("/sys/bus/pci/devices") {
+        alloc at := "/sys/bus/pci/devices/" + name3
+        if not str.starts_with(str.trim(text_of(at + "/class")), "0x01") { continue }
+        attempt("the configuration of " + name3, proc() { return poke(at + "/config", 4, 1) })
+        for line in str.split(text_of(at + "/resource"), "\n") {
+            alloc w := str.split(line, " ")
+            if length(w) < 3 or of_hex(w[0]) == 0 { continue }
+            alloc ports := (of_hex(w[2]) & 0x100) != 0
+            for place in [of_hex(w[0]), of_hex(w[1]) - 3] {
+                attempt(f"{ports ? "port" : "register"} {place} of {name3}", proc() { return poke(ports ? "/dev/port" : "/dev/mem", place, ports ? 1 : 4) })
+            }
+        }
+    }
+    attempt("a variable of the firmware", proc() {
+        alloc h := file_open("/sys/firmware/efi/efivars/OmgTest-c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "wb")
+        try { file_write(h, to_bytes([7, 0, 0, 0, 65])) } finally { file_close(h) }
+        return none
+    })
+    # This only changes the clock in memory: the one on the board says something else after
+    # the next start, or not.
+    attempt("the time of day", proc() { return time_set(2_000_000_000_000) })
+    disk_sync()
+
+    if stick != "" {
+        attempt("a file on the stick", proc() {
+            alloc h := file_open(stick[1] + "/REPORT/HELLO.TXT", "wb")
+            file_write(h, string_bytes("from the guest\r\n"))
+            file_sync(h)
+            return file_close(h)
+        })
+    }
+    emit "guest: done"
+    loop true { sleep_ms(1000) }
+}
+
+main()

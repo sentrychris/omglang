@@ -1,0 +1,338 @@
+;;;omg
+# What makes a stick to try OMG OS with, and the report that it writes (tools/os/stick),
+# without a machine:
+#
+#     stick_test DIR
+#
+# The packer is asked for all kinds of disks, and what it made is damaged in many places.
+# The service omg-report runs with a /proc, a /sys and a stick made of ordinary files, on a
+# computer that says things about its owner, one that says nothing, and one that says
+# nonsense. The stick is taken out and put in again.
+
+import "std/bytes" as bytes
+import "std/files" as files
+import "std/json" as json
+import "std/str" as str
+import "../../tools/os/stick/found.omg" as found
+import "../../tools/os/stick/pack.omg" as pack
+
+alloc OMG := env_get("OMG_NATIVE") == none ? "bin/omg" : env_get("OMG_NATIVE")
+alloc DIR := args[1]
+alloc st := {good: 0, bad: 0, seed: 20_261_226}
+
+proc check(what, good) {
+    if good { st.good += 1 } else {
+        st.bad += 1
+        emit "wrong: " + what
+    }
+    return good
+}
+proc same(what, is_, should) { return check(f"{what}: {json.stringify(is_)}, not {json.stringify(should)}", is_ == should) }
+proc has(what, text, part) { return check(f"{what}: no '{part}' in: {text[:3000]}", str.contains(text, part)) }
+proc has_not(what, text, part) { return check(f"{what}: '{part}' in: {text[:3000]}", not str.contains(text, part)) }
+
+proc random(n) {
+    st.seed := (st.seed * 1_103_515_245 + 12_345) & 0x7FFFFFFF
+    return (st.seed >> 8) % n
+}
+
+proc make_dirs(path) {
+    alloc at := ""
+    for part in str.split(path, "/") {
+        at += part
+        if at != "" and not is_dir(at) { make_dir(at) }
+        at += "/"
+    }
+    return none
+}
+
+proc write(path, content) {
+    make_dirs(str.join(str.split(path, "/")[:-1], "/"))
+    alloc h := file_open(path, "wb")
+    file_write(h, type_of(content) == type_of("") ? string_bytes(content) : content)
+    file_close(h)
+    return path
+}
+proc read(path) {
+    alloc h := file_open(path, "rb")
+    alloc b := file_read(h)
+    file_close(h)
+    return b
+}
+proc text(path) { return file_exists(path) ? bytes_to_string(read(path)) : "" }
+
+# --- packing -----------------------------------------------------------------------------------
+
+proc noise(n) {
+    alloc b := bytes_repeat(0, n)
+    for i in 0..n { b[i] := random(256) }
+    return b
+}
+
+proc test_blocks() {
+    alloc rough := noise(5000)
+    alloc cases := [
+        ["one byte", to_bytes([7])], ["twelve", bytes_repeat(9, 12)], ["thirteen", bytes_repeat(9, 13)],
+        ["the same byte", bytes_repeat(1, 70_000)], ["noise", rough],
+        ["noise twice", rough + rough], ["further back than can be said", rough + bytes_repeat(3, 65_600) + rough],
+        ["just as far", rough[:100] + noise(65_435) + rough[:100]]
+    ]
+    for n in [15, 16, 18, 19, 20, 269, 270, 271, 272, 273, 274, 275, 524, 525, 526] {
+        append(cases, [f"a run of {n}", noise(n) + bytes_repeat(5, n) + noise(n)])
+    }
+    for i in 0..60 {
+        # Pieces of what was there before, of all lengths and from everywhere.
+        alloc b := noise(1 + random(40))
+        loop length(b) < 3000 {
+            alloc from := random(length(b))
+            b := b + (random(3) == 0 ? noise(random(300)) : b[from:from + random(length(b) - from) + 1])
+        }
+        append(cases, [f"at random, {i}", b])
+    }
+    for [name, b] in cases {
+        alloc small := pack.block(b, 0, length(b))
+        if small == none { continue }
+        check(f"{name}: {length(small)} of {length(b)}", length(small) < length(b))
+        check(f"{name} comes back", pack.unblock(small, length(b)) == b)
+        # From the middle of something larger, which must not get in.
+        alloc inside := pack.block(b + b + b, length(b), 2 * length(b))
+        check(f"{name}, from inside of more", inside == small)
+    }
+    check("noise gets no smaller", pack.block(rough, 0, 5000) == none)
+    return none
+}
+
+proc test_disk() {
+    alloc p := pack.PIECE
+    alloc disk := bytes.concat([bytes_repeat(0, p), noise(200_000), bytes_repeat(65, p - 200_000), bytes_repeat(0, p), string_bytes("the end of it")])
+    alloc file := write(DIR + "/disk.img", disk)
+    alloc packed := DIR + "/system.bin"
+    alloc total := pack.pack(file, packed)
+    same("how large it is", file_size(packed), total)
+    check(f"it is smaller: {total}", total < 300_000)
+    alloc back := pack.unpacked(packed)
+    check("the disk comes back", back == disk)
+    # A bit anywhere in the pieces or in what is said about them is noticed.
+    alloc b := read(packed)
+    alloc missed := 0
+    for i in 0..60 {
+        alloc at := i < 20 ? 64 + 16 + random(12) : pack.HEAD + random(length(b) - pack.HEAD)
+        b[at] := b[at] ^ (1 << random(8))
+        write(DIR + "/damaged.bin", b)
+        try {
+            pack.unpacked(DIR + "/damaged.bin")
+            missed += 1
+        } except e { }
+        b := read(packed)
+    }
+    same("damage that was not noticed", missed, 0)
+    write(DIR + "/damaged.bin", b[:length(b) - 1])
+    try {
+        pack.unpacked(DIR + "/damaged.bin")
+        check("a file without its end is refused", false)
+    } except e2 { check("a file without its end is refused", true) }
+    return none
+}
+
+# --- a computer made of files ---------------------------------------------------------------------
+
+alloc SECRETS := ["4C4C4544-SERIAL", "SN12345", "de:ad:be", "Family photos", "BAT-SERIAL", "ada"]
+
+proc computer(root) {
+    alloc w := proc(path, content) { return write(f"{root}/{path}", content) }
+    w("proc/cmdline", "guest=007 cpus=1\n")
+    w("proc/uptime", "83.25 100.00\n")
+    w("proc/loadavg", "0.10 0.20 0.30 1/50 99\n")
+    w("proc/cpuinfo", "processor\t: 0\nmodel name\t: Made up 3000\ncpu family\t: 6\nmodel\t\t: 154\nstepping\t: 3\ncpu MHz\t\t: 2100.000\nflags\t\t: fpu sse2 avx\n\nprocessor\t: 1\nmodel name\t: Made up 3000\n")
+    w("sys/devices/system/cpu/possible", "0-7\n")
+    w("sys/devices/system/cpu/vulnerabilities/meltdown", "Mitigation: PTI\n")
+    w("proc/meminfo", "MemTotal:       16252928 kB\nMemFree:        1 kB\nMemAvailable:   15728640 kB\n")
+    w("sys/class/graphics/fb0/virtual_size", "1920,1200\n")
+    w("sys/class/graphics/fb0/bits_per_pixel", "32\n")
+    w("sys/class/graphics/fb0/stride", "7680\n")
+    w("sys/bus/pci/devices/0000:00:1f.3/uevent", "PCI_CLASS=40380\nPCI_ID=8086:51C8\nPCI_SUBSYS_ID=1028:0B14\n")
+    w("sys/bus/pci/devices/0000:00:1f.3/irq", "255\n")
+    w("sys/bus/usb/devices/1-4/idVendor", "046d\n")
+    w("sys/bus/usb/devices/1-4/idProduct", "c52b\n")
+    w("sys/bus/usb/devices/1-4/speed", "12\n")
+    w("sys/bus/usb/devices/1-4/manufacturer", "Logitech\n")
+    w("sys/bus/usb/devices/1-4/product", "USB Receiver\n")
+    w("sys/bus/usb/devices/1-4/serial", "SN12345\n")
+    w("sys/bus/usb/devices/1-4:1.0/bInterfaceClass", "03\n")
+    w("sys/bus/usb/devices/1-4:1.0/bInterfaceSubClass", "01\n")
+    w("sys/bus/usb/devices/1-4:1.0/bInterfaceProtocol", "01\n")
+    w("sys/bus/usb/devices/1-4:1.0/uevent", "DRIVER=usbhid\n")
+    w("sys/block/nvme0n1/size", "1000215216\n")
+    w("sys/block/nvme0n1/ro", "1\n")
+    w("sys/block/nvme0n1/removable", "0\n")
+    w("sys/block/nvme0n1/device/model", "A fast disk\n")
+    w("sys/block/nvme0n1/device/serial", "SN12345\n")
+    w("sys/block/nvme0n1/queue/logical_block_size", "512\n")
+    w("proc/partitions", "major minor  #blocks  name\n\n 259        0  500107608 nvme0n1\n 259        1     102400 nvme0n1p1\n")
+    w("sys/class/net/lo/operstate", "unknown\n")
+    w("sys/class/net/eth0/operstate", "down\n")
+    w("sys/class/net/eth0/carrier", "0\n")
+    w("sys/class/net/eth0/address", "52:54:00:de:ad:be\n")
+    w("sys/class/net/eth0/statistics/rx_errors", "3\n")
+    w("sys/class/net/eth0/statistics/tx_errors", "0\n")
+    w("sys/class/power_supply/BAT0/uevent", "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_CAPACITY=81\nPOWER_SUPPLY_SERIAL_NUMBER=BAT-SERIAL\n")
+    w("sys/power/state", "mem\n")
+    w("sys/class/dmi/id/product_uuid", "4C4C4544-SERIAL\n")
+    w("proc/asound/cards", " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0x1 irq 5\n")
+    w("proc/mounts", "omgfs / omgfs rw 0 0\n/dev/nvme0n1p1 /media/Family\\040photos vfat ro 0 0\n/dev/sda1 /media/The\\040stick vfat rw,nosuid 0 0\n")
+    w("home/ada/.profile", "")
+    w("dev/kmsg", "")
+    w("dev/watchdog", "")
+    make_dir(root + "/run")
+    return root
+}
+
+proc test_found() {
+    alloc said := found.all(computer(DIR + "/pc"), "007")
+    for part in [
+        "try 007", "Made up 3000", "family 6, model 154, stepping 3", "2 processors run, of 0-7", "meltdown: Mitigation: PTI", "15.5 GiB, of which 15 GiB are free",
+        "1920 x 1200, 32 bits", "0000:00:1f.3  8086:51c8  1028:0b14  class 040380", "sound (HD Audio)", "1-4  046d:c52b  12 Mbit/s  Logitech USB Receiver",
+        "keyboard, mouse or alike, driver usbhid", "nvme0n1  A fast disk, 476.9 GiB, sectors of 512, never written to", "nvme0n1p1  100 MiB",
+        "eth0  down, cable no", "rx_errors 3", "52:54:00", "HDA Intel PCH", "CAPACITY=81", "/dev/nvme0n1p1  vfat  ro"
+    ] { has("what was found", said, part) }
+    for secret in SECRETS { has_not("what was found", said, secret) }
+    has_not("what was found", said, "tx_errors")
+
+    alloc nothing := found.all(DIR + "/not-there", "001")
+    has("a computer that says nothing", nothing, "no card that we have a driver for")
+    has_not("a computer that says nothing", nothing, "could not be read")
+    # Nonsense in every file: no matter what comes out, but something has to.
+    alloc odd := computer(DIR + "/odd")
+    for path in files.walk(odd) {
+        if not is_dir(path) { write(path, noise(random(60))) }
+    }
+    has("a computer that says nonsense", found.all(odd, "001"), "PCI: place")
+    found.things(odd)
+    found.life(odd)
+    check("paths in /proc/mounts", found.plain("/media/a\\040b\\134c") == "/media/a b\\c")
+    for [line, number] in [["guest=012 x", "012"], ["a guest=1", ""], ["", ""], ["noguest=012", ""], ["x guest=999\n", "999"]] { same(line, found.number(line), number) }
+    return none
+}
+
+proc test_answers() {
+    alloc said := found.answers({pages: [{title: "Sound", answer: "It works", seen: "2 cards", note: "but quiet\nand late"}, {title: "Screen"}]})
+    for part in ["Sound: It works", "    2 cards", "    but quiet\n    and late", "Screen: no answer"] { has("answers", said, part) }
+    for odd in [none, [], 5, "x", {}, {pages: none}, {pages: {}}, {pages: [none, 5, [], {}, {title: 7, answer: [], seen: none, note: {}}]}] { check("odd answers", length(found.answers(odd)) > 0) }
+    check("long answers end", length(found.answers({pages: [{title: "x", answer: str.repeat("y", 100_000)}]})) < 5000)
+    return none
+}
+
+# --- the service --------------------------------------------------------------------------------------
+
+proc wait_for(what, there) {
+    alloc end := clock_ms() + 20_000
+    loop clock_ms() < end {
+        if there() { return check(what, true) }
+        sleep_ms(20)
+    }
+    return check(what + ": it did not come", false)
+}
+
+proc test_service() {
+    alloc root := computer(DIR + "/live")
+    alloc stick := root + "/media/The stick"
+    alloc dir := stick + "/REPORT/007"
+    # /dev/kmsg is a file here, which has an end: what comes later is seen as well.
+    write(root + "/dev/kmsg", "6,0,1234567,-;[BOOT] hello\n SUBSYSTEM=x\n6,1,83000999,-;second\n")
+    write(root + "/var/log/login.log", "one\ntwo\n")
+    write(root + "/var/log/kernel.log", "not twice\n")
+    alloc report := DIR + "/omg-report"
+    if not same("it can be built", subprocess([OMG, "--build", "tools/os/stick/report.omg", report]), 0) { return none }
+    alloc p := process_start([report, "--root", root, "--every", "40"], {}).process
+    try { live(root, dir, stick, p) } finally {
+        try { process_stop(p, true) } except e { }             # it has ended, as it should
+    }
+
+    # A stick that takes nothing is left alone for a while, and what somebody has answered
+    # goes to the kernel's log, which stays in memory.
+    files.remove_tree(dir)
+    make_dirs(dir + "/2-LOG.TXT")
+    file_remove(root + "/home/ada/.first-try.json")
+    write(root + "/home/ada/.first-try.json", "{\"pages\": [{\"title\": \"Sound\", \"answer\": \"It does not work\"}]}")
+    p := process_start([report, "--root", root, "--every", "20"], {}).process
+    try {
+        wait_for("a stick that takes nothing is noticed", proc() { return str.contains(text(root + "/run/report/state"), "\"lost\":2") })
+        sleep_ms(1500)
+        check("and not tried all the time", not str.contains(text(root + "/run/report/state"), "\"lost\":4"))
+        process_stop(p, false)
+        same("it ends without a stick too", process_wait(p, 10_000), 0)
+        has("answers go to the kernel then", text(root + "/dev/kmsg"), "report: Sound: It does not work")
+    } finally {
+        try { process_stop(p, true) } except e { }
+    }
+
+    # A system that was not started from a stick has no report.
+    write(root + "/proc/cmdline", "root=/dev/sda1\n")
+    same("without a stick it ends", subprocess([report, "--root", root]), 0)
+    return none
+}
+
+proc live(root, dir, stick, p) {
+    wait_for("it runs", proc() { return is_dir(root + "/run/report") })
+    check("nothing is written while the directory is not there", not is_dir(root + "/media"))
+    make_dirs(dir)
+    wait_for("the log is written", proc() { return str.contains(text(dir + "/2-LOG.TXT"), "second") })
+    same("times and line ends", text(dir + "/2-LOG.TXT"), "[    1.234] [BOOT] hello\r\n[   83.000] second\r\n")
+    wait_for("what services said", proc() { return text(dir + "/LOGS/LOGIN.TXT") == "one\r\ntwo\r\n" })
+    check("the kernel's log is not there twice", not file_exists(dir + "/LOGS/KERNEL.TXT"))
+    check("it does not say yet that it works", not file_exists(dir + "/3-WORKS.TXT"))
+    alloc h := file_open(root + "/dev/kmsg", "ab")
+    file_write(h, string_bytes("6,2,84000000,-;third\n"))
+    file_close(h)
+    wait_for("more of the log", proc() { return str.contains(text(dir + "/2-LOG.TXT"), "[   84.000] third") })
+
+    write(root + "/run/login/up", "")
+    wait_for("the desktop is there", proc() { return str.contains(text(dir + "/3-WORKS.TXT"), "1:23 after the start") })
+    wait_for("and the kernel is told", proc() { return str.contains(text(root + "/dev/watchdog"), "V") })
+    wait_for("the window is told", proc() { return str.contains(text(root + "/run/report/state"), "\"007\"") })
+
+    write(root + "/home/ada/.first-try.json", "{\"pages\": [")
+    sleep_ms(300)
+    check("half of an answer is not taken", not file_exists(dir + "/5-ANSWERS.TXT"))
+    write(root + "/home/ada/.first-try.json", "{\"pages\": [{\"title\": \"Sound\", \"answer\": \"It works\"}]}")
+    wait_for("answers", proc() { return str.contains(text(dir + "/5-ANSWERS.TXT"), "Sound: It works\r\n") })
+    # A person must not get a file of others onto the stick.
+    write(root + "/secret.json", "{\"pages\": [{\"title\": \"Secret\", \"answer\": \"yes\"}]}")
+    file_remove(root + "/home/ada/.first-try.json")
+    make_link("../../secret.json", root + "/home/ada/.first-try.json")
+    sleep_ms(400)
+    has_not("a link instead of the answers", text(dir + "/5-ANSWERS.TXT"), "Secret")
+
+    write(root + "/sys/bus/usb/devices/1-5/product", "A camera\n")
+    wait_for("something is plugged in", proc() { return str.contains(text(dir + "/6-LIFE.TXT"), "new: USB 1-5 A camera") })
+    write(root + "/sys/class/net/eth0/operstate", "up\n")
+    wait_for("a cable", proc() { return str.contains(text(dir + "/6-LIFE.TXT"), "network eth0: down, now up") })
+    wait_for("what was found is written again", proc() { return str.contains(text(dir + "/4-FOUND.TXT"), "A camera") })
+
+    # The stick is taken out, and put in again.
+    file_rename(stick, root + "/pocket")
+    wait_for("it is missed", proc() { return str.contains(text(root + "/run/report/state"), "\"stick\":false") or str.contains(text(root + "/run/report/state"), "\"stick\": false") })
+    write(root + "/var/log/login.log", "one\ntwo\nthree\n")
+    sleep_ms(200)
+    file_rename(root + "/pocket", stick)
+    wait_for("it is found again", proc() { return str.contains(text(dir + "/6-LIFE.TXT"), "the stick is there again") })
+    has("what came in between", text(dir + "/6-LIFE.TXT"), "nothing can be written to the stick")
+    wait_for("what services said meanwhile", proc() { return str.contains(text(dir + "/LOGS/LOGIN.TXT"), "three") })
+    check("it still runs", process_wait(p, 0) == none)
+    process_stop(p, false)
+    same("it ends when it is told to", process_wait(p, 10_000), 0)
+    has("and says so", text(dir + "/6-LIFE.TXT"), "told to end")
+    alloc whole := ""
+    for name in ["2-LOG.TXT", "4-FOUND.TXT", "6-LIFE.TXT"] { whole += text(f"{dir}/{name}") }
+    for secret in SECRETS { has_not("the report", whole, secret) }
+    alloc left := [n for n in read_dir(dir) if str.ends_with(n, ".NEW")]
+    same("nothing half is left", left, [])
+    return none
+}
+
+test_blocks()
+test_disk()
+test_found()
+test_answers()
+test_service()
+emit f"{st.bad == 0 ? "PASS" : "FAIL"} [stick]: {st.good} checks{st.bad == 0 ? "" : f", {st.bad} wrong"}"
