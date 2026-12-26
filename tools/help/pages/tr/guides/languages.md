@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Diller ve klavyeler
 
@@ -6,9 +6,10 @@ Kendi dilinizde masaüstü ve gereksindiğiniz harfler.
 
 ## Masaüstünün dili
 
-[Ayarların](../programs/settings.md) “Dil” sayfasında 18 dil vardır: İngilizce, Arapça, Çince, Felemenkçe, Fransızca, Almanca,
-İbranice, Hintçe, İtalyanca, Japonca, Korece, Lehçe, Portekizce, Rusça, İspanyolca, Türkçe, Ukraynaca ve Vietnamca. Tarihler,
-sayılar ve adların sırası ona uyar. Arapça ve İbranicede pencereler sağdan başlar.
+[Ayarların](../programs/settings.md) “Dil” sayfasında 19 dil vardır: İngilizce, Arapça, Çince (basitleştirilmiş ve
+geleneksel), Felemenkçe, Fransızca, Almanca, İbranice, Hintçe, İtalyanca, Japonca, Korece, Lehçe, Portekizce, Rusça,
+İspanyolca, Türkçe, Ukraynaca ve Vietnamca. Tarihler, sayılar ve adların sırası ona uyar. Arapça ve İbranicede pencereler
+sağdan başlar.
 
 Masaüstü hemen değişir, bir program yeniden başlatıldığında. Terminalde `OMG_LANGUAGE=de files` tek bir programı Almanca başlatır.
 
@@ -17,7 +18,7 @@ dilinizdedir.
 
 ## Klavye
 
-“Klavye” sayfasında tuşlarınızda ne basılı olduğunu seçin ve alttaki alanda deneyin. Arnavutluk’tan Vietnam’a 116 klavye vardır.
+“Klavye” sayfasında tuşlarınızda ne basılı olduğunu seçin ve alttaki alanda deneyin. Arnavutluk’tan Vietnam’a 118 klavye vardır.
 
 - **İkinci bir alfabe**: Yunanca, Rusça, Arapça, Hintçe ve başkaları için klavyelerde Latin harfleri de vardır ve onlarla başlarlar.
   `Logo+Space` ikisi arasında geçiş yapar; çubukta hangisinin açık olduğunu gösteren işarete tıklamak da. Kilitli ekranda bir parola da

@@ -1,4 +1,4 @@
-<!-- Translated from English page bdc83863. -->
+<!-- Translated from English page 3f740e69. -->
 
 # Instellingen
 
@@ -8,7 +8,7 @@ geluid, het netwerk en de mensen.
 - **Uiterlijk**: licht of donker, de grootte van alles, de achtergrond
 - **Toegankelijkheid**: sterke kleuren, een vergrootglas, een stem die het scherm voorleest,
   hulp bij toetsen en muis
-- **Taal**: die van het bureaublad, 18 in totaal
+- **Taal**: die van het bureaublad, 19 in totaal
 - **Toetsenbord**: wat er op uw toetsen staat, en programma’s die de logotoets start
 - **Datum en tijd**: 24 of 12 uur, en uw plaats
 - **Geluid**: hoe hard, voor alles en voor elk programma dat iets afspeelt

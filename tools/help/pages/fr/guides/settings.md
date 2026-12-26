@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Paramètres
 
@@ -14,7 +14,7 @@ personnes appartiennent à l’ordinateur : le programme y demande donc votre mo
 - **La mauvaise langue** : la page « Langue ». Le bureau change tout de suite, un programme
   quand il est relancé.
 - **Clair ou sombre**, et une couleur ou une image pour le fond : « Apparence » aussi.
-- **Les mauvaises lettres** s’affichent : la page « Clavier » a une liste de 116 claviers. Voir
+- **Les mauvaises lettres** s’affichent : la page « Clavier » a une liste de 118 claviers. Voir
   [Langues et claviers](languages.md).
 - **L’horloge se trompe de quelques heures** : choisissez votre lieu à la page « Date et heure ».
   Quand c’est l’heure même qui est fausse, `admin date -s "2026-12-25 18:30"` la règle dans le

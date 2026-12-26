@@ -4,10 +4,11 @@ The desktop in your language, and the letters that you need.
 
 ## The language of the desktop
 
-The page "Language" of the [settings](../programs/settings.md) has 18: English, Arabic,
-Chinese, Dutch, French, German, Hebrew, Hindi, Italian, Japanese, Korean, Polish,
-Portuguese, Russian, Spanish, Turkish, Ukrainian and Vietnamese. Dates, numbers and the
-order of names follow it. In Arabic and Hebrew the windows begin on the right.
+The page "Language" of the [settings](../programs/settings.md) has 19: English, Arabic,
+Chinese (simplified and traditional), Dutch, French, German, Hebrew, Hindi, Italian,
+Japanese, Korean, Polish, Portuguese, Russian, Spanish, Turkish, Ukrainian and Vietnamese.
+Dates, numbers and the order of names follow it. In Arabic and Hebrew the windows begin on
+the right.
 
 The desktop changes at once, and a program when it is started the next time. In the
 terminal `OMG_LANGUAGE=de files` starts one program in German.
@@ -18,7 +19,7 @@ this help are in your language as far as somebody has translated them.
 ## The keyboard
 
 Choose on the page "Keyboard" what is printed on your keys, and try it in the field
-below. There are 116, from Albania to Vietnam.
+below. There are 118, from Albania to Vietnam.
 
 - **A second alphabet**: keyboards for Greek, Russian, Arabic, Hindi and others have the
   Latin letters too, and start with them. `Logo+Space` changes between the two, and so
