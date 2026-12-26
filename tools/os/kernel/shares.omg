@@ -8,11 +8,13 @@ alloc NICE_LEAST        := -20
 alloc NICE_MOST         := 19
 
 alloc POLICY_PLAIN      := 0
+alloc POLICY_FIFO       := 1              # these two have to run at once: urgent.omg
+alloc POLICY_RR         := 2
 alloc POLICY_BATCH      := 3              # the same here
 alloc POLICY_IDLE       := 5              # only what nobody else wants, or nearly
 
 proc policy_known(policy) {
-    return policy == POLICY_PLAIN or policy == POLICY_BATCH or policy == POLICY_IDLE
+    return (policy >= POLICY_PLAIN and policy <= POLICY_BATCH) or policy == POLICY_IDLE
 }
 
 proc task_of(t) {
@@ -103,71 +105,185 @@ proc sys_setpriority(p, which, who, nice) {
 
 # === Policies ===============================================================
 
-# There is nothing for programs that have to run at once, SCHED_FIFO and SCHED_RR.
+alloc POLICY_FRESH      := 0x40000000     # SCHED_RESET_ON_FORK, beside the policy
+alloc POLICY_KEEP       := -1             # the one that it has
+
+alloc SchedAttr := __layout({               # struct sched_attr of Linux, the first form
+    size: 4, policy: 4, flags: 8, nice: 4, urgent: 4, runtime: 8, deadline: 8, period: 8
+})
+
+alloc ATTR_LARGEST      := 56             # and the one after that, with two more numbers
+alloc ATTR_FRESH        := 1
+alloc ATTR_KEEP_POLICY  := 8
+alloc ATTR_KEEP_ALL     := 16
+alloc ATTR_FLAGS        := 0x7F
+
+proc policy_is_urgent(policy) {
+    return policy == POLICY_FIFO or policy == POLICY_RR
+}
+
+# Change what a thread is: from now on `policy`, so urgent, and with `nice` not -100 so
+# nice. `fresh` is whether that is only for itself, or -1 to leave that.
+proc sched_change(p, tid, policy, urgent, nice, fresh) {
+    alloc flags := hal_irq_save()
+    alloc r := sched_change_now(p, share_thread(p, tid), policy, urgent, nice, fresh)
+    hal_irq_restore(flags)
+    return r
+}
+
+proc sched_change_now(p, t, policy, urgent, nice, fresh) {
+    if t == 0 {
+        return 0 - ESRCH
+    }
+    alloc s := task_of(t)
+    alloc was := __peek64(s + TASK_POLICY)
+    if policy == POLICY_KEEP { policy := was }
+    if policy_known(policy) == 0 or policy_is_urgent(policy) != (urgent != 0) or __ult(URGENT_MOST, urgent) != 0 {
+        return 0 - EINVAL
+    }
+    alloc r := share_may(p, t)
+    if r != 0 {
+        return r
+    }
+    if user_can(p, CAP_SYS_NICE) == 0 {
+        alloc most := limit_of(t, LIMIT_RTPRIO)
+        if policy_is_urgent(policy) {
+            if policy != was and most == 0 { return 0 - EPERM }
+            if urgent > __peek64(s + TASK_OWN) and __ult(most, urgent) != 0 { return 0 - EPERM }
+        } else {
+            alloc nicest := __ult(limit_of(t, LIMIT_NICE), 40) != 0 ? 20 - limit_of(t, LIMIT_NICE) : NICE_LEAST
+            if nice != -100 and nice < __peek64(s + TASK_NICE) and nice < nicest { return 0 - EPERM }
+            if was == POLICY_IDLE and policy != POLICY_IDLE and __peek64(s + TASK_NICE) < nicest { return 0 - EPERM }
+        }
+        if __peek64(s + TASK_FRESH) != 0 and fresh == 0 { return 0 - EPERM }
+    }
+    if fresh >= 0 { __poke64(s + TASK_FRESH, fresh) }
+    if nice != -100 { __poke64(s + TASK_NICE, nice) }
+    if policy == was and urgent == __peek64(s + TASK_OWN) {
+        turn_set_nice(__peek64(t + P_SLOT), __peek64(s + TASK_NICE))
+        return 0                                # it keeps its place among its equals
+    }
+    urgent_set(__peek64(t + P_SLOT), policy, urgent)
+    return 0
+}
+
 proc sys_sched(p, nr, a, b, c) {
     a := to_int(a)
     if nr == 146 or nr == 147 {                 # the highest and the lowest priority of a kind
-        if a == 1 or a == 2 {
-            if nr == 146 { return 99 }
-            return 1
+        if policy_is_urgent(a) {
+            return nr == 146 ? URGENT_MOST : 1
         }
-        if policy_known(a) {
-            return 0
-        }
-        return 0 - EINVAL
+        return policy_known(a) ? 0 : 0 - EINVAL
     }
     if a < 0 {
         return 0 - EINVAL
     }
+    alloc buf := __peek64(p + P_BUF)
+    if nr == 142 or nr == 144 {
+        if (nr == 144 ? c : b) == 0 { return 0 - EINVAL }
+        if nr == 144 and to_int(b) < 0 { return 0 - EINVAL }
+        if copy_from_user(__peek64(p + P_AS), buf, nr == 144 ? c : b, 4) == 0 {
+            return 0 - EFAULT
+        }
+        alloc urgent := to_int(__peek32(buf))
+        if nr == 142 { return sched_change(p, a, POLICY_KEEP, urgent, -100, -1) }
+        return sched_change(p, a, to_int(b) & (-1 ^ POLICY_FRESH), urgent, -100, (b & POLICY_FRESH) != 0)
+    }
+    if nr == 143 and b == 0 { return 0 - EINVAL }
     alloc policy := -1
+    alloc urgent := 0
+    alloc fresh := 0
     alloc flags := hal_irq_save()
     alloc t := share_thread(p, a)
-    if t != 0 { policy := __peek64(task_of(t) + TASK_POLICY) }
+    if t != 0 {
+        policy := __peek64(task_of(t) + TASK_POLICY)
+        urgent := __peek64(task_of(t) + TASK_OWN)
+        fresh := __peek64(task_of(t) + TASK_FRESH)
+    }
     hal_irq_restore(flags)
     if policy < 0 {
         return 0 - ESRCH
     }
     if nr == 145 {
-        return policy
+        return policy | fresh * POLICY_FRESH
     }
-    alloc buf := __peek64(p + P_BUF)
+    alloc size := 4
     if nr == 143 {
-        __poke32(buf, 0)
-        if copy_to_user(__peek64(p + P_AS), b, buf, 4) == 0 {
-            return 0 - EFAULT
-        }
-        return 0
-    }
-    if nr == 148 {                              # how long one runs before the next
+        __poke32(buf, urgent)
+    } else {                                    # 148: how long one runs before the next
+        size := 16
         __poke64(buf, 0)
-        __poke64(buf + 8, TURN_AHEAD_US * 2000)
-        if copy_to_user(__peek64(p + P_AS), b, buf, 16) == 0 {
-            return 0 - EFAULT
-        }
-        return 0
+        __poke64(buf + 8, TURN_AHEAD_US * 1000)
+        if policy == POLICY_RR { __poke64(buf + 8, URGENT_TURN_US * 1000) }
+        if policy == POLICY_FIFO { __poke64(buf + 8, 0) }
     }
-    if nr == 144 {
-        policy := to_int(b) & (-1 ^ 0x40000000) # SCHED_RESET_ON_FORK
-        b := c
-    }
-    if copy_from_user(__peek64(p + P_AS), buf, b, 4) == 0 {
+    if copy_to_user(__peek64(p + P_AS), b, buf, size) == 0 {
         return 0 - EFAULT
     }
-    if policy == 1 or policy == 2 {
-        return 0 - EPERM
+    return 0
+}
+
+# The newer calls, with all of it in one struct that can grow.
+proc sys_sched_setattr(p, tid, uattr, how) {
+    tid := to_int(tid)
+    if uattr == 0 or tid < 0 or (how & 0xFFFFFFFF) != 0 { return 0 - EINVAL }
+    alloc space := __peek64(p + P_AS)
+    alloc attr := SchedAttr(__peek64(p + P_BUF))
+    if copy_from_user(space, attr, uattr, 4) == 0 { return 0 - EFAULT }
+    alloc size := attr.size == 0 ? __sizeof(SchedAttr) : attr.size
+    alloc r := 0
+    if size < __sizeof(SchedAttr) or size > PAGE_SIZE {
+        r := 0 - E2BIG
+    } else {
+        if copy_from_user(space, attr, uattr, size) == 0 { return 0 - EFAULT }
+        alloc i := ATTR_LARGEST                 # what this kernel does not know has to be 0
+        loop i < size {
+            if __peek8(attr + i) != 0 { r := 0 - E2BIG }
+            i += 1
+        }
     }
-    if policy_known(policy) == 0 or __peek32(buf) != 0 {
-        return 0 - EINVAL
+    if r != 0 {
+        attr.size := ATTR_LARGEST
+        return copy_to_user(space, uattr, attr, 4) == 0 ? 0 - EFAULT : r
     }
-    flags := hal_irq_save()
-    t := share_thread(p, a)
-    alloc r := share_may(p, t)
-    if r == 0 {
-        __poke64(task_of(t) + TASK_POLICY, policy)
-        turn_set_nice(__peek64(t + P_SLOT), __peek64(task_of(t) + TASK_NICE))
+    alloc policy := to_int(attr.policy)
+    alloc flags := attr.flags
+    if policy < 0 or (flags & (-1 ^ ATTR_FLAGS)) != 0 { return 0 - EINVAL }
+    alloc nice := max2(min2(to_int(attr.nice), NICE_MOST), NICE_LEAST)
+    alloc urgent := attr.urgent
+    if (flags & ATTR_KEEP_POLICY) != 0 { policy := POLICY_KEEP }
+    if (flags & ATTR_KEEP_ALL) != 0 {
+        alloc irq := hal_irq_save()
+        alloc t := share_thread(p, tid)
+        if t != 0 {
+            urgent := __peek64(task_of(t) + TASK_OWN)
+            nice := __peek64(task_of(t) + TASK_NICE)
+        }
+        hal_irq_restore(irq)
+    }
+    if policy_is_urgent(policy) or (policy == POLICY_KEEP and urgent != 0) { nice := -100 }
+    return sched_change(p, tid, policy, urgent, nice, flags & ATTR_FRESH)
+}
+
+proc sys_sched_getattr(p, tid, uattr, size, how) {
+    tid := to_int(tid)
+    size := size & 0xFFFFFFFF
+    if uattr == 0 or tid < 0 or size > PAGE_SIZE or size < __sizeof(SchedAttr) or (how & 0xFFFFFFFF) != 0 { return 0 - EINVAL }
+    alloc attr := SchedAttr(__peek64(p + P_BUF))
+    __memset(attr, 0, ATTR_LARGEST)
+    alloc flags := hal_irq_save()
+    alloc t := share_thread(p, tid)
+    if t != 0 {
+        alloc s := task_of(t)
+        attr.size := min2(size, ATTR_LARGEST)
+        attr.policy := __peek64(s + TASK_POLICY)
+        attr.flags := __peek64(s + TASK_FRESH) != 0 ? ATTR_FRESH : 0
+        attr.urgent := __peek64(s + TASK_OWN)
+        if attr.urgent == 0 { attr.nice := __peek64(s + TASK_NICE) }
     }
     hal_irq_restore(flags)
-    return r
+    if t == 0 { return 0 - ESRCH }
+    return copy_to_user(__peek64(p + P_AS), uattr, attr, min2(size, ATTR_LARGEST)) == 0 ? 0 - EFAULT : 0
 }
 
 # === Cores ==================================================================
@@ -219,7 +335,8 @@ proc sys_setaffinity(p, tid, size, umask) {
             __yield()                           # and it goes on where it may
         } else {
             sched_poke(slot)
-            core_share(queue_count(QUEUE_READY))
+            core_share(turns_ready())
+            urgent_spread()
         }
     }
     hal_irq_restore(flags)
