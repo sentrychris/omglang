@@ -54,7 +54,7 @@ what the guides do not say.
 - Cantonese and Cangjie, a font with the Japanese shapes of the signs.
 - Installing packages for everybody on OMG OS, and sources over https have
   not been tried.
-- `:hover` in the browser. Programs without our toolkit say only their title.
+- Programs without our toolkit say only their title.
 
 ## What nobody has tried
 

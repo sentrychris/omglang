@@ -33,6 +33,7 @@ import "../lib/brotli.omg" as brotli
 import "io.omg" as io
 import "tls.omg" as tls
 import "revoked.omg" as revoked
+import "../lang/say.omg" as say
 
 alloc AGENT := "Mozilla/5.0 (X11; Linux x86_64) OMGBrowser/0.1"
 alloc pool := {}               # "https://host:port" -> connections waiting to be used again
@@ -42,9 +43,48 @@ alloc MOST_BODY := 0x1000_0000 # the longest body that is read
 alloc MOST_LINES := 2000       # of the headers of one answer
 alloc MOVED := [301, 302, 303, 307, 308]
 
+# The languages to ask sites for: that of this program, then English. Only
+# the language, so that a site learns no more than it needs.
+proc languages() {
+    match say.now.code {
+        case "en" { return ["en"] }
+        case "pt" { return ["pt-BR", "pt", "en"] }
+        case "zh" { return ["zh-CN", "zh", "en"] }
+        case "zh-Hant" { return ["zh-TW", "zh", "en"] }
+        else { return [say.now.code, "en"] }
+    }
+}
+proc wanted() {
+    alloc out := []
+    for i, l in languages() { append(out, i == 0 ? l : f"{l};q=0.{9 - i}") }
+    return list_join(out, ",")
+}
+
 proc set_proxy(host, port) {
     proxy := [host, port]
     return true
+}
+proc no_proxy() {
+    proxy := false
+    return true
+}
+
+alloc files := {name: AGENT, most: MOST_BODY, as_sent: false, over: false}
+
+# For a program that fetches files and shows no pages. What a server sends is given
+# back as it is, also when the server calls it packed, as many do with files that end
+# in .gz; and an answer of more than `most` bytes is a failure. `name` is what the
+# server is told that asks.
+proc fetch_files(name, most) {
+    files.name := name
+    files.most := most
+    files.as_sent := true
+    return none
+}
+# An answer of so many bytes is not read. `files.over` is why the last one was not.
+proc is_too_large(n) {
+    files.over := n > files.most
+    return files.over
 }
 
 # --- a connection -----------------------------------------------------------------------
@@ -177,7 +217,7 @@ proc read_rest(c) {
             add_piece(all, c.buf[c.pos:])
             c.pos := length(c.buf)
         }
-        if all.n > MOST_BODY or conn_fill(c) == false {
+        if is_too_large(all.n) or conn_fill(c) == false {
             break
         }
     }
@@ -305,7 +345,7 @@ proc open_once(p, lists, ms) {
     alloc port := p.port ?? url.default_port(p.scheme)
     alloc host := p.host
     if u.starts_with(host, "[") {
-        return {err: "this browser does not speak IPv6 yet"}
+        return {err: say.of("this browser does not speak IPv6 yet")}
     }
     alloc h := false
     alloc via := false
@@ -318,9 +358,9 @@ proc open_once(p, lists, ms) {
         }
     } except e {
         if not via and proxy != false {
-            return {err: "could not reach the proxy"}
+            return {err: say.of("could not reach the proxy")}
         }
-        return {err: f"could not connect to {host}"}
+        return {err: say.fill("could not connect to {1}", [host])}
     }
     alloc c := {h: h, tls: false, buf: to_bytes([]), pos: 0, proxied: false, err: "", deadline: 0, left: 0, slow: false}
     if proxy != false {
@@ -334,9 +374,9 @@ proc open_once(p, lists, ms) {
         if line == false or not u.contains(line, " 200") {
             io.close(h)
             if line == false {
-                return {err: "the proxy did not answer"}
+                return {err: say.of("the proxy did not answer")}
             }
-            return {err: f"the proxy refused: {line}"}
+            return {err: say.fill("the proxy refused: {1}", [line])}
         }
         loop true {
             line := read_line(c)
@@ -349,7 +389,7 @@ proc open_once(p, lists, ms) {
         alloc t := tls.connect(h, host)
         if t == false {
             io.close(h)
-            return {err: f"the secure connection to {host} failed: {tls.error()}"}
+            return {err: say.fill("the secure connection to {1} failed: {2}", [host, tls.error()])}
         }
         c.tls := t
         alloc start := time_ms()
@@ -361,7 +401,7 @@ proc open_once(p, lists, ms) {
         }
         if bad != "" {
             conn_close(c)
-            return {err: f"the secure connection to {host} failed: {bad}"}
+            return {err: say.fill("the secure connection to {1} failed: {2}", [host, bad])}
         }
         c.slow := time_ms() - start > 1000
     }
@@ -396,7 +436,7 @@ proc fetch_list(address, ms, most) {
         c.deadline := deadline
         c.left := most
         alloc r := false
-        if conn_write(c, string_bytes(f"GET {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n")) {
+        if conn_write(c, string_bytes(f"GET {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {files.name}\r\nAccept: */*\r\nConnection: close\r\n\r\n")) {
             r := read_answer(c, "GET", false)
         }
         conn_close(c)
@@ -451,8 +491,9 @@ proc host_of(p) { return url.host_and_port(p) }
 # boxes there break it.
 proc exchange(c, p, method, body, more, save) {
     alloc accept := "*/*"
-    alloc language := "en"
-    alloc head := [f"{method} {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {AGENT}\r\nAccept-Encoding: {cookies.safe_way(p) ? "gzip, deflate, br" : "gzip, deflate"}\r\nConnection: keep-alive\r\n"]
+    alloc language := wanted()
+    alloc packed := files.as_sent ? "identity" : cookies.safe_way(p) ? "gzip, deflate, br" : "gzip, deflate"
+    alloc head := [f"{method} {target_of(c, p)} HTTP/1.1\r\nHost: {host_of(p)}\r\nUser-Agent: {files.name}\r\nAccept-Encoding: {packed}\r\nConnection: keep-alive\r\n"]
     for [name, value] in more {
         if u.lower(name) == "accept" {
             accept := value
@@ -497,9 +538,13 @@ proc talk(p, method, body, more, save) {
             }
             tries := 2
         }
+        files.over := false
         alloc r := exchange(c, p, method, body, more, save)
         if r == false {
             conn_close(c)
+            if files.over {
+                return {err: say.fill("the answer is larger than {1} bytes", [files.most])}
+            }
             if io.is_stopped() {
                 return {err: "stopped"}
             }
@@ -524,7 +569,7 @@ proc talk(p, method, body, more, save) {
         r.err := ""
         return r
     }
-    return {err: "the connection was lost"}
+    return {err: say.of("the connection was lost")}
 }
 
 # Headers of which the last one counts, when a server sends several. What
@@ -613,7 +658,7 @@ proc read_answer(c, method, save) {
                     return false
                 }
                 size := size * 16 + hv
-                if all.n + size > MOST_BODY or (c.deadline != 0 and size > c.left + length(c.buf)) {
+                if is_too_large(all.n + size) or (c.deadline != 0 and size > c.left + length(c.buf)) {
                     return false
                 }
             }
@@ -636,7 +681,7 @@ proc read_answer(c, method, save) {
         data := all.b[:all.n]
     } elif has_key(headers, "content-length") {
         alloc len := u.to_int(headers["content-length"], -1)
-        if len < 0 or len > MOST_BODY or (c.deadline != 0 and len > c.left + length(c.buf)) {
+        if len < 0 or is_too_large(len) or (c.deadline != 0 and len > c.left + length(c.buf)) {
             return false
         }
         data := read_n(c, len)
@@ -645,6 +690,9 @@ proc read_answer(c, method, save) {
         }
     } else {
         data := read_rest(c)
+        if files.as_sent and files.over {
+            return false
+        }
         keep := false
     }
     return {status: status, reason: reason, headers: headers, cookies: cookies, body: data, keep: keep}
@@ -681,7 +729,7 @@ proc fetch_file(address, p) {
         try {
             names := read_dir(path)
         } except e2 {
-            return failure(address, "this folder cannot be read")
+            return failure(address, say.of("this folder cannot be read"))
         }
         alloc base := address
         if not u.ends_with(url.without_frag(base), "/") {
@@ -709,7 +757,7 @@ proc fetch_file(address, p) {
     }
     alloc bytes := u.read_bytes(path)
     if bytes == false {
-        return failure(address, f"there is no file {path}")
+        return failure(address, say.fill("there is no file {1}", [path]))
     }
     alloc kind := "application/octet-stream"
     alloc dot := length(path) - 1
@@ -729,7 +777,7 @@ proc fetch_file(address, p) {
 proc fetch_data(address, p) {
     alloc said := mimes.data_of(p)
     if said == false {
-        return failure(address, "a data: address with nothing in it")
+        return failure(address, say.of("there is nothing in this data: address"))
     }
     return {status: 200, reason: "OK", error: "", headers: {"content-type": said.type}, body: said.bytes, url: address, type: "basic", referrer: ""}
 }
@@ -784,6 +832,7 @@ proc set_ask_user(ask) { ask_user := ask }
 alloc MOST_TURNS := 6                # how often a server may ask for logins that are known
 
 # Why something is not fetched that the page's own rules rule out.
+# say: "the rules of the page itself do not allow it"
 alloc NOT_ALLOWED := "the rules of the page itself do not allow it"
 alloc NOT_WHOLE := "it is not what the page expects (integrity)"
 
@@ -875,7 +924,7 @@ proc fetch(address, w) {
         hops += 1
         alloc p := url.parse(address)
         if p == false {
-            return failure(address, "this is not an address the browser understands")
+            return failure(address, say.of("this is not an address the browser understands"))
         }
         alloc given := logins.in_address(p)
         if given != false {
@@ -1025,7 +1074,7 @@ proc fetch(address, w) {
             alloc next := url.resolve(address, r.headers["location"])
             alloc to := url.parse(next)
             if next == "" or to == false {
-                return failure(address, "the site sent the browser to an address that makes no sense")
+                return failure(address, say.of("the site sent the browser to an address that makes no sense"))
             }
             if secured(w, to) {
                 next := url.to_string(to)
@@ -1078,7 +1127,7 @@ proc fetch(address, w) {
             type: asking ? "cors" : "basic", referrer: from
         }
     }
-    return failure(address, "the site keeps sending the browser somewhere else")
+    return failure(address, say.of("the site keeps sending the browser somewhere else"))
 }
 
 # The most that a Brotli file may hold.
@@ -1088,7 +1137,7 @@ alloc LARGEST := 1 << 30
 # is not to be had.
 proc unpacked(r) {
     alloc enc := has_key(r.headers, "content-encoding") ? u.lower(u.trim(r.headers["content-encoding"])) : ""
-    if length(r.body) == 0 or enc == "" or enc == "identity" {
+    if length(r.body) == 0 or enc == "" or enc == "identity" or files.as_sent {
         return r.body
     }
     alloc plain := false
@@ -1099,9 +1148,9 @@ proc unpacked(r) {
     } elif enc == "br" {
         plain := brotli.unpack(r.body, LARGEST)
     } else {
-        return f"the site packed the page in a way the browser does not know ({enc})"
+        return say.fill("the site packed the page in a way the browser does not know ({1})", [enc])
     }
-    return plain == false ? "the page arrived damaged" : plain
+    return plain == false ? say.of("the page arrived damaged") : plain
 }
 
 # Close every connection kept for later.
