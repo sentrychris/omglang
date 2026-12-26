@@ -12,7 +12,7 @@
 # Memory holds a ring of a third of a second. The timer tick keeps the next 60 ms
 # of it filled, so the card needs no interrupt, and an interrupt that never comes
 # cannot stop the sound. What goes in is the sum of the kernel's own notes
-# (synth_mix, hw_ext.omg) and of what a program plays (hda_pcm_*). When there has
+# (synth_mix, hw_ext.omg) and of what a program plays (pcm.omg). When there has
 # been nothing to play for two seconds, the card is stopped.
 #
 # Left out: sound over HDMI and DisplayPort, digital outputs, recording, more than
@@ -141,16 +141,7 @@ alloc hda_still         := 0                # ticks without progress
 alloc hda_restarts      := 0
 alloc hda_played        := 0                # bytes since it was started
 alloc hda_late          := 0                # times that the card ran out of samples
-
-# What a program plays: a ring of its own, that the tick empties.
-alloc HDA_PCM_RING      := 32_768           # 170 ms
-alloc CHAN_HDA          := 50               # there is room in it again
-
-alloc hda_pcm_ring      := 0
-alloc hda_pcm_open      := 0
-alloc hda_pcm_head      := 0                # next byte to play
-alloc hda_pcm_have      := 0
-alloc hda_pcm_mark      := 0                # bytes from hda_pos to the last of its samples
+alloc hda_card          := 0                # its record (pcm.omg)
 
 # === Talking to a Codec =====================================================
 
@@ -560,44 +551,8 @@ proc hda_run() {
 proc hda_make(count) {
     alloc to := hda_ring + hda_fill
     alloc bytes := count * HDA_FRAME
-    alloc sound := synth_mix(count)
-    alloc s := 0
-    if sound == 0 {
-        __memset(to, 0, bytes)
-    } else {
-        loop s < count {
-            alloc m := __peek64(synth_mix_buf + s * 8) & 0xFFFF
-            __poke32(to + s * HDA_FRAME, (m << 16) | m)
-            s += 1
-        }
-    }
-
-    alloc n := hda_pcm_have
-    if n > bytes {
-        n := bytes
-    }
-    if n > 0 {
-        alloc i := 0
-        loop i < n {
-            alloc v := hda_signed16(hda_pcm_ring + hda_pcm_head)
-            if sound != 0 {
-                v += hda_signed16(to + i)
-                if v > 32767 {
-                    v := 32767
-                } elif v < -32768 {
-                    v := -32768
-                }
-            }
-            __poke16(to + i, v & 0xFFFF)
-            hda_pcm_head := (hda_pcm_head + 2) & (HDA_PCM_RING - 1)
-            i += 2
-        }
-        hda_pcm_have -= n
-        hda_pcm_mark := hda_queued + n
-        sound := 1
-        sched_wake(CHAN_HDA)
-        poll_wake_at(CHAN_HDA)
-    }
+    alloc sound := pcm_notes(to, count)
+    if pcm_take(hda_card, to, bytes, sound, hda_queued) > 0 { sound := 1 }
 
     hda_fill := (hda_fill + bytes) & (HDA_RING - 1)
     hda_queued += bytes
@@ -608,22 +563,13 @@ proc hda_make(count) {
     return 0
 }
 
-proc hda_signed16(p) {
-    alloc v := __peek16(p)
-    if v >= 32768 {
-        return v - 65536
-    }
-    return v
-}
-
 proc hda_top_up() {
     loop hda_queued < HDA_AHEAD {
         alloc bytes := HDA_AHEAD - hda_queued
-        if hda_pcm_open != 0 {
+        if __peek64(hda_card + SC_STARTED) != 0 {
             # What the program writes next must follow on what it wrote before,
             # so silence goes in between only when there is no more time.
-            alloc want := HDA_LEAST - hda_queued
-            if want < hda_pcm_have { want := hda_pcm_have }
+            alloc want := max2(HDA_LEAST - hda_queued, __peek64(hda_card + SC_HAVE))
             if want <= 0 { return 0 }
             if bytes > want { bytes := want }
         }
@@ -639,16 +585,12 @@ proc hda_top_up() {
     return 0
 }
 
-# The card is gone or does not play. The PC speaker takes over, and a program
-# that waits for room learns it from hda_pcm_put.
+# The card is gone or does not play. One on USB takes over, or the PC speaker.
 proc hda_lost() {
     hda_silence()
-    snd_card := SND_NONE
+    snd_card := ua_first != 0 ? SND_USB : SND_NONE
     hda_running := 0
-    hda_pcm_have := 0
-    hda_pcm_mark := 0
-    sched_wake(CHAN_HDA)
-    poll_wake_at(CHAN_HDA)
+    snd_gone(hda_card)
     ser_puts("[OMG-OS] HD Audio: the card stopped playing, no more sound")
     ser_nl()
     return 0
@@ -660,7 +602,7 @@ proc hda_tick() {
         return 0
     }
     if hda_running == 0 {
-        if synth_busy() != 0 or hda_pcm_have > 0 {
+        if synth_busy() != 0 or __peek64(hda_card + SC_HAVE) > 0 {
             hda_run()
         }
         return 0
@@ -702,21 +644,14 @@ proc hda_tick() {
     }
     hda_pos := now
     hda_queued -= played
-    if hda_pcm_mark > 0 {
-        hda_pcm_mark -= played
-        if hda_pcm_mark <= 0 {
-            hda_pcm_mark := 0
-            sched_wake(CHAN_HDA)
-            poll_wake_at(CHAN_HDA)
-        }
-    }
+    pcm_heard(hda_card, played)
     if hda_queued < 0 {
         # Too late. Go on a little ahead of the card, which reads in advance.
         hda_late += 1
         hda_queued := HDA_MARGIN
         hda_fill := (now + HDA_MARGIN) & (HDA_RING - 1)
     }
-    if hda_quiet >= HDA_IDLE and synth_busy() == 0 and hda_pcm_have == 0 {
+    if hda_quiet >= HDA_IDLE and synth_busy() == 0 and __peek64(hda_card + SC_HAVE) == 0 {
         hda_halt()
         return 0
     }
@@ -743,85 +678,6 @@ proc hda_shutdown() {
     snd_card := SND_NONE
     hal_irq_restore(flags)
     return 0
-}
-
-# === What a Program Plays ===================================================
-#
-# 16-bit little-endian stereo, 48,000 frames a second. One program at a time; the
-# sound server mixes for the others. A program that plays writes until there is no
-# room, sleeps on CHAN_HDA, and goes on. The channel also wakes when the last
-# sample has been played.
-
-# Returns 0 when there is no such card.
-proc hda_pcm_start() {
-    if snd_card != SND_HDA {
-        return 0
-    }
-    if hda_pcm_ring == 0 {
-        hda_pcm_ring := dma_alloc(HDA_PCM_RING)
-        if hda_pcm_ring == 0 {
-            return 0
-        }
-    }
-    hda_pcm_stop()
-    hda_pcm_open := 1
-    return 1
-}
-
-# Forget what has not been played yet. Wait until hda_pcm_waiting() is 0 to hear
-# the end first.
-proc hda_pcm_stop() {
-    alloc flags := hal_irq_save()
-    hda_pcm_open := 0
-    hda_pcm_head := 0
-    hda_pcm_have := 0
-    hda_pcm_mark := 0
-    hal_irq_restore(flags)
-    return 0
-}
-
-# How many bytes hda_pcm_put takes now.
-proc hda_pcm_room() {
-    if hda_pcm_open == 0 {
-        return 0
-    }
-    return HDA_PCM_RING - hda_pcm_have
-}
-
-# Queue up to `bytes` bytes, whole frames. Returns how many it took, or -1 when
-# the card is gone.
-proc hda_pcm_put(from, bytes) {
-    if hda_pcm_open == 0 or snd_card != SND_HDA {
-        return -1
-    }
-    alloc n := hda_pcm_room()
-    if n > bytes {
-        n := bytes
-    }
-    n := n & (0 - HDA_FRAME)
-    alloc flags := hal_irq_save()
-    alloc at := (hda_pcm_head + hda_pcm_have) & (HDA_PCM_RING - 1)
-    hal_irq_restore(flags)
-    # The tick takes from the other end, so it can go on during the copy.
-    if at + n > HDA_PCM_RING {
-        alloc part := HDA_PCM_RING - at
-        __memcpy(hda_pcm_ring + at, from, part)
-        __memcpy(hda_pcm_ring, from + part, n - part)
-    } else {
-        __memcpy(hda_pcm_ring + at, from, n)
-    }
-    flags := hal_irq_save()
-    hda_pcm_have += n
-    hal_irq_restore(flags)
-    return n
-}
-
-# How many bytes a program has written that cannot be heard yet.
-proc hda_pcm_waiting() {
-    alloc flags := hal_irq_save()
-    alloc n := hda_pcm_have + hda_pcm_mark
-    hal_irq_restore(flags)
-    return n
 }
 
 # === Finding the Card =======================================================
@@ -908,6 +764,8 @@ proc hda_init() {
             return 0
         }
         if hda_controller_init(ent) > 0 {
+            hda_card := snd_add(SND_HDA, "HDA", omg_cstr("HD Audio"))
+            if hda_card == 0 { return 0 }
             snd_card := SND_HDA
             synth_rate := 48_000
             return 1
@@ -956,7 +814,7 @@ proc selftest_hda(loud) {
         step := synth_step(440, 48_000)
     }
     alloc buf := kcalloc(PAGE_SIZE)
-    if buf == 0 or hda_pcm_start() == 0 {
+    if buf == 0 or snd_card != SND_HDA or pcm_start(hda_card) == 0 {
         kfree(buf)
         return 0
     }
@@ -981,24 +839,25 @@ proc selftest_hda(loud) {
         left -= n
         alloc sent := 0
         loop sent < n * HDA_FRAME and ok != 0 {
-            alloc took := hda_pcm_put(buf + sent, n * HDA_FRAME - sent)
+            alloc took := snd_card == SND_HDA ? pcm_put(hda_card, buf + sent, n * HDA_FRAME - sent) : -1
             if took < 0 or pit_ticks > until {
                 ok := 0
             } elif took == 0 {
-                sched_wait(CHAN_HDA, 10)
+                sched_wait(CHAN_SOUND, 10)
             }
             sent += took
         }
     }
-    loop hda_pcm_waiting() > 0 and pit_ticks < until {
-        sched_wait(CHAN_HDA, 10)
+    loop snd_card == SND_HDA and pcm_waiting(hda_card) > 0 and pit_ticks < until {
+        sched_wait(CHAN_SOUND, 10)
     }
-    # It was all played, and not faster than it should. A card that was given up
-    # has nothing waiting either.
-    if hda_pcm_waiting() > 0 or snd_card != SND_HDA or (pit_ticks - begun) * 2 < ticks {
+    # It was all played, and not faster than it should.
+    if snd_card != SND_HDA {
         ok := 0
+    } else {
+        if pcm_waiting(hda_card) > 0 or (pit_ticks - begun) * 2 < ticks { ok := 0 }
+        pcm_stop(hda_card)
     }
-    hda_pcm_stop()
     kfree(buf)
     return ok
 }
