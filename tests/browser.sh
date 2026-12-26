@@ -478,6 +478,18 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-sheets.txt)" "$(br_page tests/browser/pages/js/sheets.html)"
     assert_eq "300 style sheets made up at random do to a page what they do in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-cuts.txt)" "$(br_page tests/browser/pages/js/cuts.html)"
+    assert_eq "elements that scripts define, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-customs.txt)" "$(br_page tests/browser/pages/js/customs.html)"
+    assert_eq "... whose constructors do what they may not" \
+        "$(tr -d '\r' < tests/browser/want/js-customs-made.txt)" "$(br_page tests/browser/pages/js/customs-made.html)"
+    assert_eq "... what they are told when the page changes" \
+        "$(tr -d '\r' < tests/browser/want/js-customs-hear.txt)" "$(br_page tests/browser/pages/js/customs-hear.html)"
+    assert_eq "... when the parser meets them" \
+        "$(tr -d '\r' < tests/browser/want/js-customs-parsed.txt)" "$(br_page tests/browser/pages/js/customs-parsed.html)"
+    assert_eq "... and on 12 pages made up at random that change while they change" \
+        "$(tr -d '\r' < tests/browser/want/js-customs-wild.txt)" "$(br_page tests/browser/pages/js/customs-wild.html)"
+    assert_eq "the words of an attribute as a list (classList), as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-tokens.txt)" "$(br_page tests/browser/pages/js/tokens.html)"
     assert_eq "floats in a line, margins that are auto, sizes of letters as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-places.txt)" "$(br_page tests/browser/pages/js/places.html)"
     assert_eq "where boxes go on 829 small pages, as in Chromium" \
