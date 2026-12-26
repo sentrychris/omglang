@@ -228,7 +228,7 @@ proc signals_want_child(p) {
 # What the status of a program that has ended is in a struct siginfo: CLD_EXITED and
 # the exit code, or CLD_KILLED and the signal.
 proc child_code(status) {
-    return 1 + ((status & 127) != 0)
+    return 1 + ((status & 127) != 0) + ((status & STATUS_DUMPED) != 0)
 }
 
 proc child_status(status) {
@@ -478,8 +478,11 @@ proc sys_sigaltstack(p, unew, uold, sp) {
 # struct siginfo, 128 bytes at `at`, for the signal that waits.
 proc siginfo_put(p, sig, at) {
     alloc about := signal_about(p, sig)
-    alloc code := to_int(__peek32(about + ABOUT_CODE))
-    alloc value := __peek64(about + ABOUT_VALUE)
+    return siginfo_of(at, sig, to_int(__peek32(about + ABOUT_CODE)), __peek32(about + ABOUT_PID), __peek32(about + ABOUT_UID), __peek32(about + ABOUT_STATUS), __peek64(about + ABOUT_VALUE))
+}
+
+# The same for one of which this is known.
+proc siginfo_of(at, sig, code, pid, uid, status, value) {
     __memset(at, 0, SIGINFO_SIZE)
     __poke32(at, sig)
     __poke32(at + 8, code)
@@ -488,16 +491,16 @@ proc siginfo_put(p, sig, at) {
         return 0
     }
     if sig == SIGSYS and code == SYS_SECCOMP {
-        __poke32(at + 4, __peek32(about + ABOUT_STATUS))
+        __poke32(at + 4, status)
         __poke64(at + 16, value)                # behind the call
-        __poke32(at + 24, __peek32(about + ABOUT_PID))
-        __poke32(at + 28, __peek32(about + ABOUT_UID))
+        __poke32(at + 24, pid)
+        __poke32(at + 28, uid)
         return 0
     }
-    __poke32(at + 16, __peek32(about + ABOUT_PID))
-    __poke32(at + 20, __peek32(about + ABOUT_UID))
+    __poke32(at + 16, pid)
+    __poke32(at + 20, uid)
     if code > 0 and sig == SIGCHLD {
-        __poke32(at + 24, __peek32(about + ABOUT_STATUS))
+        __poke32(at + 24, status)
         __poke64(at + 32, value & 0xFFFFFFFF)
         __poke64(at + 40, __lsr(value, 32))
     } elif code != SI_KERNEL {
@@ -831,7 +834,7 @@ proc sys_sigreturn(p, frame) {
     fpu_area_clear(state)
     if fx != 0 { ok := fpu_from_user(space, state, fx) }
     if ok == 0 or __peek64(regs + 16 * 8) < 0 or __peek64(regs + 16 * 8) >= USER_END {
-        proc_end_by(p, SIGSEGV)
+        signal_ends(__peek64(p + P_LEAD), p, SIGSEGV, SI_KERNEL, 0, 0, 0, 0)
         return 0
     }
     alloc i := 0
@@ -900,25 +903,33 @@ proc signals_on_return(p, frame) {
             return trace_signal(p, frame, sig)
         } elif (caught_by(p) & sig_bit(sig)) == 0 {
             # It was held back until now, and has the usual effect or none.
+            alloc about := signal_about(p, sig)
+            alloc code := to_int(__peek32(about + ABOUT_CODE))
+            alloc pid := __peek32(about + ABOUT_PID)
+            alloc uid := __peek32(about + ABOUT_UID)
+            alloc value := __peek64(about + ABOUT_VALUE)
             signal_taken(p, sig)
             if (SIG_STOPS & sig_bit(sig)) != 0 and sig_is_ignored(p, sig) == 0 {
                 if proc_stop(p, sig) != 0 {
                     return 0
                 }
             } else {
-                proc_signal(p, sig)
+                signal_put(__peek64(p + P_LEAD), p, 1, sig, code, pid, uid, 0, value)
             }
         } else {
             alloc r := handler_enter(p, frame, sig, 0)
-            if r == 0 { proc_end_by(p, SIGSEGV) }
+            if r == 0 { signal_ends(__peek64(p + P_LEAD), p, SIGSEGV, SI_KERNEL, 0, 0, 0, 0) }
             if r < 0 { more := 0 }
         }
     }
     mask_put_back(p)                            # if a call has another one, it is over
     if __peek64(p + P_AGAIN) != 0 {
-        # No handler ran, so the program does not see that anything was the matter.
-        __poke64(frame + IFRAME_RAX, __peek64(p + P_AGAIN) - 1)
-        __poke64(frame + IFRAME_RIP, __peek64(frame + IFRAME_RIP) - 2)
+        # No handler ran, so the program does not see that anything was the matter. Of one that
+        # ends here a core file shows that the call was cut short.
+        if __peek64(p + P_KILL) == 0 {
+            __poke64(frame + IFRAME_RAX, __peek64(p + P_AGAIN) - 1)
+            __poke64(frame + IFRAME_RIP, __peek64(frame + IFRAME_RIP) - 2)
+        }
         __poke64(p + P_AGAIN, 0)
     }
     return 0

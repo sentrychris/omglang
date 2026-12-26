@@ -113,7 +113,9 @@ alloc P_SHORT          := 1888            # how often this call has met a shorta
 alloc P_STARVED        := 1896            # and 1 when it still has to say why it ends
 alloc P_FILTER         := 1904            # which system calls it has given up: seccomp.omg
 alloc P_UNDO           := 1912            # what semaphores get back when it ends: semaphores.omg
-alloc P_SIZE           := 1920
+alloc P_DUMP           := 1920            # of the first one: what it leaves behind, or 0: coredump.omg
+alloc P_DUMPS          := 1928            # and which kinds of memory would be in that
+alloc P_SIZE           := 1936
 
 alloc CALL_FILES_MAX         := 4
 
@@ -760,6 +762,7 @@ proc elf_load_from(space, f, b, args, linker) {
     } else {
         __poke64(args + ARGS_LINKER, base)
     }
+    alloc image := image_new(space, f, phnum)
     alloc i := 0
     loop i < phnum {
         alloc ph := b + phoff + i * 56
@@ -785,7 +788,7 @@ proc elf_load_from(space, f, b, args, linker) {
         if va < lowest or va >= limit or memsz > limit - va {
             return 0 - ENOEXEC
         }
-        alloc access := 0
+        alloc access := AREA_LOADED
         if (pflags & 2) != 0 { access := access | AREA_WRITE }
         if (pflags & 1) != 0 { access := access | AREA_EXEC }
         if as_add(space, va & (-4096), (va + memsz + 4095) & (-4096), access) == 0 {
@@ -800,6 +803,7 @@ proc elf_load_from(space, f, b, args, linker) {
         if got != filesz {
             return 0 - ENOMEM
         }
+        image_add(image, va & (-4096), (va + filesz + 4095) & (-4096), off - (va & 4095), (pflags & 2) != 0)
         end := max2(end, (va + memsz + 4095) & (-4096))
         if linker == 0 and off <= phoff and phoff + phnum * 56 <= off + filesz {
             __poke64(args + ARGS_HEADERS, va + phoff - off)
@@ -1237,6 +1241,7 @@ proc proc_new(path) {
     __poke64(p + P_CPU_AT, LIMIT_NONE)
     __poke64(p + P_THREADS, 1)
     __poke64(p + P_ACTIVE, 1)
+    __poke64(p + P_DUMPS, DUMPS_USUAL)
     if __peek64(p + P_PATH) == 0 or __peek64(p + P_BUF) == 0 or __peek64(p + P_FX) == 0 or __peek64(p + P_SIGNALS) == 0 or __peek64(p + P_ABOUT) == 0 or __peek64(p + P_FDS) == 0 {
         proc_discard(p)
         return 0
@@ -1452,6 +1457,7 @@ proc proc_fork_with(p, parent_frame, upid, borrow) {
     user_copy(c, p)
     limits_copy(c, p)
     spare_copy(c, p)
+    __poke64(c + P_DUMPS, __peek64(__peek64(p + P_LEAD) + P_DUMPS))
     signals_copy(c, p)
     if upid != 0 {
         # Into the child's memory. If it is no address, that is its loss.
@@ -1650,6 +1656,7 @@ proc proc_finish(p, status) {
     asked_forget(p)                         # letting go of all that may ask, too: fuse.omg
     proc_give_back(p)
     pmm_free_page(__peek64(p + P_BUF))
+    dump_free(p)
 
     hal_irq_off()
     __poke64(s + TASK_PROC, 0)
@@ -1838,6 +1845,7 @@ proc proc_on_return(frame) {
         return frame
     }
     if __peek64(p + P_TRACE) != 0 { trace_keep_frame(p, frame) }
+    if __peek64(__peek64(p + P_LEAD) + P_DUMP) != 0 { dump_keep(p, frame) }
     __poke64(frame + IFRAME_RIP, proc_exit_killed)
     __poke64(frame + IFRAME_CS, SEL_KCODE)
     __poke64(frame + IFRAME_SS, SEL_KDATA)
@@ -1855,6 +1863,7 @@ proc proc_on_fault(frame, cr2) {
     alloc vec := __peek64(frame + IFRAME_VEC)
     alloc space := __peek64(p + P_AS)
     alloc oom := 0
+    alloc sig := SIGKILL
     uvm_why_not(0, 0)
     if vec == VEC_PF {
         alloc err := __peek64(frame + IFRAME_ERR)
@@ -1912,6 +1921,9 @@ proc proc_on_fault(frame, cr2) {
         } elif bus != 0 {
             fault_cat(", the disk has failed")
         }
+        sig := fault_signal_of(p, vec)
+        alloc at := vec == VEC_PF ? cr2 : __peek64(frame + IFRAME_RIP)
+        dump_now(p, frame, sig, fault_code(p, frame, vec, at), 0, 0, 0, at)
     }
     alloc text := __peek64(p + P_BUF)
     cstr_copy_omg(text, "Stopped: ", PAGE_SIZE)
@@ -1924,5 +1936,5 @@ proc proc_on_fault(frame, cr2) {
     # Interrupts have been off until here, because fault_msg is everyone's.
     hal_irq_on()
     con_write(p, text, cstr_len(text))
-    return proc_exit(oom != 0 ? SIGKILL : fault_signal_of(p, vec))
+    return proc_exit(sig)
 }
