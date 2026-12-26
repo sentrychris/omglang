@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Idiomas y teclados
 
@@ -47,3 +47,8 @@ en el idioma de su teclado: «gato», «no igual», «euro».
 
 El árabe y el hebreo se escriben de derecha a izquierda en todas partes, también en medio de un texto en
 español. Una línea suya empieza a la derecha, y la flecha hacia la izquierda avanza en ella.
+
+## Encontrar nombres chinos y coreanos
+
+Con el escritorio en chino, `wenjian` encuentra 文件, y también `wj`, las primeras letras: en el
+lanzador, en las listas y al buscar archivos. En coreano `ㅍㅇ` encuentra 파일.

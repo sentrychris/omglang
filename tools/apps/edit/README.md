@@ -26,10 +26,22 @@ can read. `OMG_EDIT_STATE` names another folder. The files themselves
 change only when they are saved.
 
 A file has the same bytes after opening and saving, whatever is in it:
-the ends of its lines (LF or CRLF), a byte order mark, and Latin-1 where
-it is not UTF-8. The line at the bottom says which. Only a file whose
-lines end in both ways gets one of them; it says "Mixed line ends"
+the ends of its lines (LF or CRLF), a byte order mark, and its character
+set where it is not UTF-8. The line at the bottom says which. Only a file
+whose lines end in both ways gets one of them; it says "Mixed line ends"
 before that.
+
+A file does not say in which character set it is. One of 26 old ones is
+guessed from its letters and from the language of the user, by
+[`charset_guess.omg`](../../lib/charset_guess.omg). In texts of 41 languages
+it was right for each of 89 whole ones, for 98.7 % of single paragraphs,
+and for 93 % of single lines from a program's window, some of which have
+only one letter that ASCII lacks. (The texts and paragraphs were from the
+Declaration of Human Rights, which the frequencies of the letters come
+from too; the lines were not.) File > Characters
+shows how a line of the file looks in the others, reads it again in one of
+them, or takes one for saving. A letter that the set lacks makes the file
+UTF-8, and the editor says so.
 
 When another program changes a file that is open, the editor loads it
 again. If there are changes here too, it asks which to keep.
@@ -103,6 +115,7 @@ printing.
 | `syntax.omg` | which letters have which colour; a new language is one entry here |
 | `search.omg` | finding |
 | `files.omg` | reading and writing files without changing their bytes |
+| `characters.omg` | the dialog for the character set |
 | `drafts.omg` | what is kept from one time to the next |
 | `output.omg`, `task.omg`, `places.omg` | what a program says, running it, the files and lines in its messages |
 

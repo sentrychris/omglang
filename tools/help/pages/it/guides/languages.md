@@ -1,4 +1,4 @@
-<!-- Translated from English page 78ca654a. -->
+<!-- Translated from English page 259e975d. -->
 
 # Lingue e tastiere
 
@@ -44,3 +44,8 @@ Vietnam.
 
 Arabo ed ebraico si scrivono ovunque da destra a sinistra, anche in mezzo a un testo italiano. Una loro riga comincia a destra,
 e la freccia verso sinistra vi avanza.
+
+## Trovare nomi cinesi e coreani
+
+Con il desktop in cinese, `wenjian` trova 文件, e anche `wj`, le prime lettere: nel menu dei programmi,
+negli elenchi e nella ricerca dei file. In coreano `ㅍㅇ` trova 파일.

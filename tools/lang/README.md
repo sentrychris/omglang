@@ -79,9 +79,16 @@ import "../../lang/order.omg" as order
 
 order.plain("Éditeur")                            # "editeur": what to look in, and for
 order.starts(name, typed)
+order.fits(name, order.plain(typed))              # 3: so it begins, 2: a word in it does, 1: somewhere in it, 0: no
 order.sorted_by(files, proc(f) { return f.name }) # "Page 9" before "Page 10"
 order.key(a) < order.key(b)
 ```
+
+The order is that of Unicode's collation: signs, numbers, then letters. In
+Chinese it is that of the sounds, from `data/zh.sounds`, which
+`make_sounds.omg` makes from Unihan. `starts` and `fits` find Chinese names by
+their pinyin or its first letters, when the program speaks Chinese, and Korean
+ones by the letters on the keys (`ㅍㅇ` for 파일).
 
 `collect.omg` finds a text where it stands as it is, as the argument of one
 of those procs or of the toolkit. For a text that is looked up later, a

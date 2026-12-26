@@ -1,4 +1,4 @@
-<!-- Translated from English page 2e9cc0fd. -->
+<!-- Translated from English page 42d7c2e2. -->
 
 # Texteditor
 
@@ -31,3 +31,10 @@ auch nach einem Absturz. Die Datei selbst ändert sich erst, wenn Sie mit `Ctrl+
 
 Wonach Sie suchen, ist ein Muster: `.` ist ein beliebiger Buchstabe, `[0-9]+` eine Zahl und
 `\.` ein Punkt.
+
+## Dateien von älteren Computern
+
+Ein älteres Programm schreibt vielleicht einen anderen Zeichensatz als UTF-8, etwa
+Windows-1251. Der Editor findet heraus, welchen, zeigt ihn unten an und speichert die Datei
+wieder so. Sind die Buchstaben falsch, wählen Sie „Zeichensatz“ im Menü „Datei“, und dort
+den, mit dem sie stimmen.

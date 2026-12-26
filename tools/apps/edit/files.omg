@@ -4,14 +4,17 @@
 #
 # Reading and writing the files of the editor, so that a file which is
 # opened and saved again has the same bytes, whatever is in it: how its
-# lines end, whether it is UTF-8, and the mark that some programs put
-# at the start.
+# lines end, which character set it is in, and the mark that some programs
+# put at the start.
 #
 #     alloc f := files.load("letter.txt")     # {cps, coding, eol, mixed, mark, time}
 #     files.store("letter.txt", f.cps, f)
+#     files.load_as("letter.txt", "KOI8-R")   # when the guess was wrong
 
 import "std/path" as path
 import "../../lang/say.omg" as say
+import "../../lib/charset.omg" as charset
+import "../../lib/charset_guess.omg" as guess
 import "../../lib/utf8.omg" as utf8
 import "../../ui/edit.omg" as edit
 
@@ -26,30 +29,119 @@ proc read_bytes(p) {
     }
 }
 
+# --- character sets -------------------------------------------------------------------
+
+# "WINDOWS-1251" as people write it.
+proc shown(name) {
+    if name[:7] == "WINDOWS" { return "Windows" + name[7:] }
+    return name == "SHIFT_JIS" ? "Shift_JIS" : (name == "BIG5" ? "Big5" : name)
+}
+proc set_of(coding) {
+    alloc set := charset.open(coding)
+    # the few bytes that mean nothing in the sets of Windows have to come back too
+    if set != none and set.kind == "one" { set.web := true }
+    return set
+}
+
+# The bytes as Unicode numbers, or none when writing them again would give others.
+proc read_as(b, coding) {
+    if coding == "UTF-8" {
+        alloc plain := utf8.decode_range(b, 0, length(b))
+        return string_bytes(utf8.encode(plain)) == b ? plain : none
+    }
+    alloc cps := []
+    if charset.decode(set_of(coding), b, 0, length(b), cps) < length(b) { return none }
+    return written_as(cps, coding) == b ? cps : none
+}
+# The bytes for a text, or none when the set lacks one of its characters.
+proc written_as(cps, coding) {
+    if coding == "UTF-8" { return string_bytes(utf8.encode(cps)) }
+    alloc set := set_of(coding)
+    alloc out := []
+    if charset.encode(set, cps, 0, out) < length(cps) { return none }
+    charset.finish(set, out)
+    return to_bytes(out)
+}
+# The first character of a text that a set lacks, or none.
+proc missing(cps, coding) {
+    if coding == "UTF-8" { return none }
+    alloc at := charset.encode(set_of(coding), cps, 0, [])
+    return at < length(cps) ? utf8.char(cps[at]) : none
+}
+
+# What a file is in: [the set, the bytes of its mark, its text].
+proc understood(b) {
+    alloc mark := guess.marked(b)
+    if mark[1] > 0 {
+        alloc marked := read_as(b[mark[1]:], mark[0])
+        if marked != none { return [mark[0], mark[1], marked] }
+    }
+    alloc wide := guess.in_twos(b)
+    if wide != "" {
+        alloc cps := read_as(b, wide)
+        if cps != none { return [wide, 0, cps] }
+    }
+    for i in 0..(length(b) < 8000 ? length(b) : 8000) {
+        if b[i] == 0 { raise(say.of("this is not a text")) }
+    }
+    for name in guess.in_escapes(b) ? ["ISO-2022-JP", "UTF-8"] : ["UTF-8"] {
+        alloc text := read_as(b, name)
+        if text != none { return [name, 0, text] }
+    }
+    for other in guess.sets(b, guess.language_of(say.locale()), guess.FILE) {
+        alloc more := read_as(b, other)
+        if more != none { return [shown(other), 0, more] }
+    }
+    return ["Latin-1", 0, [c for c in b]]          # which has something for every byte
+}
+
+# --- reading --------------------------------------------------------------------------
+
 # Read a file. Raises a ValueError with the reason if that cannot be.
 #
 #     cps       its text as Unicode numbers, lines ending in 10
-#     coding    "UTF-8", or "Latin-1" for a file that is not
+#     coding    "UTF-8", or the character set that it is in
 #     eol       how its lines end: "\n" or "\r\n"
 #     mixed     do they end in both ways? Then store() makes them all like `eol`
 #     mark      does it start with a byte order mark?
 #     time      when it was last written
 proc load(p) {
+    alloc time := looked_at(p)
+    return told(understood(read_bytes(p)), time)
+}
+# The same for one whose character set somebody knows.
+proc load_as(p, coding) {
+    alloc time := looked_at(p)
+    alloc b := read_bytes(p)
+    alloc mark := guess.marked(b)
+    if mark[0] != coding { mark := ["", 0] }
+    alloc cps := read_as(b[mark[1]:], coding)
+    if cps == none { raise(say.fill("it has bytes that mean nothing in {1}", [coding])) }
+    return told([coding, mark[1], cps], time)
+}
+proc looked_at(p) {
     if is_dir(p) { raise(say.of("this is a folder")) }
     if file_size(p) > MOST { raise(say.fill("it has {1} MB, and {2} is the most that can be edited here", [file_size(p) // 1048576, MOST // 1048576])) }
-    alloc time := file_mtime(p)
-    alloc b := read_bytes(p)
-    alloc n := length(b)
-    for i in 0..(n < 8000 ? n : 8000) {
-        if b[i] == 0 { raise(say.of("this is not a text")) }
+    return file_mtime(p)
+}
+proc told(it, time) {
+    alloc r := unix_lines(it[2])
+    return {cps: r[0], coding: it[0], eol: r[1], mixed: r[2], mark: it[1] > 0, time: time}
+}
+# The first line that would look different in another set, read in this one, or "".
+proc sample(p, coding) {
+    alloc h := file_open(p, "rb")
+    alloc b := none
+    try { b := file_read(h, 65536) } finally { file_close(h) }
+    if length(b) % 2 == 1 { b := b[:length(b) - 1] }
+    alloc cps := []
+    if coding[:6] == "UTF-16" { cps := charset.to_points(set_of(coding), b) } else { cps := charset.to_points(set_of(coding), guess.telling(b)) }
+    alloc line := []
+    for c in cps {
+        if c == 10 or length(line) >= 200 { break }
+        if c >= 32 and c != 0xFEFF { append(line, c) }
     }
-    alloc mark := n >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF
-    if mark { b := b[3:] }
-    alloc cps := utf8.decode_range(b, 0, length(b))
-    alloc coding := string_bytes(utf8.encode(cps)) == b ? "UTF-8" : "Latin-1"
-    if coding == "Latin-1" { cps := [c for c in b] }
-    alloc r := unix_lines(cps)
-    return {cps: r[0], coding: coding, eol: r[1], mixed: r[2], mark: mark, time: time}
+    return utf8.encode(line)
 }
 
 # The text with 10 at the end of each line, and how they ended before.
@@ -74,17 +166,9 @@ proc unix_lines(cps) {
 }
 
 # The bytes of a text in the way that `how` says, which is what load()
-# gave. What Latin-1 cannot say makes it a UTF-8 file.
+# gave. What its character set cannot say makes it a UTF-8 file, and how.lost
+# is that character.
 proc bytes_of(cps, how) {
-    alloc out := []
-    if how.coding == "Latin-1" {
-        for c in cps {
-            if c > 255 {
-                how.coding := "UTF-8"
-                break
-            }
-        }
-    }
     if how.eol == "\r\n" {
         alloc more := []
         for c2 in cps {
@@ -93,9 +177,15 @@ proc bytes_of(cps, how) {
         }
         cps := more
     }
-    if how.coding == "Latin-1" { return to_bytes(cps) }
-    alloc b := string_bytes(utf8.encode(cps))
-    return how.mark ? to_bytes([0xEF, 0xBB, 0xBF, *b]) : b
+    how.lost := none
+    alloc b := written_as(cps, how.coding)
+    if b == none {
+        how.lost := missing(cps, how.coding)
+        how.coding := "UTF-8"
+        b := written_as(cps, "UTF-8")
+    }
+    if not how.mark or how.coding[:3] != "UTF" { return b }
+    return to_bytes([*written_as([0xFEFF], how.coding), *b])
 }
 
 # Write a file, and note its new time in `how`. Raises a ValueError.
