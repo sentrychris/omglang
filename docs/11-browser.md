@@ -258,6 +258,7 @@ programs and lives in [`tools/draw/`](../tools/draw/README.md).
 | `watch.omg` | 330 | `MutationObserver`: who hears of which change. |
 | `walk.omg` | 370 | `TreeWalker` and `NodeIterator`. |
 | `frames.omg` | 630 | What happens once for each picture that is drawn: `requestAnimationFrame()`, `ResizeObserver`, `IntersectionObserver`. |
+| `posts.omg` | 410 | Values that a page sends, and copies of them: `structuredClone()`, `MessageChannel`, `BroadcastChannel`, `postMessage()`. |
 | `rects.omg` | 110 | `DOMRect`: where something is, as scripts are told. |
 | `rows.omg` | 250 | Tables for scripts: rows, cells, `insertRow()` and the like. |
 | `checks.omg` | 650 | What is wrong with a field: `required`, `pattern`, `min`, dates, addresses. |
@@ -943,6 +944,13 @@ scrolled, and on a page whose layout takes long they rest four times as
 long as that took. What is in view is what the window shows of an element
 after the boxes around it have cut it off (`overflow`); `clip-path` is not
 taken into account, and `isVisible` is always false.
+
+What a page sends (`posts.omg`) is copied at that moment, with
+everything in it, so nobody sees later changes: this is what
+`structuredClone()` does too. A port of a `MessageChannel` holds what came
+until it is started, and can be sent through another port itself, as the
+bytes of an `ArrayBuffer` can; whoever sent them then has none. All of it
+stays within one page: a `BroadcastChannel` does not reach other windows.
 
 Scripts run when the whole document has been parsed: first those that
 stand where they are to run, in the order the document has them, then,
