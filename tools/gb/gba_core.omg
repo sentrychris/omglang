@@ -1641,6 +1641,88 @@ proc timer_write_ctrl(t, val) {
     reschedule()
 }
 
+# === The Port for a Cable ====================================================
+#
+# There is nothing at the other end. The registers then show what mGBA's suite
+# found in a console ("SIO register R/W tests"). A transfer that this side clocks
+# takes as long as there ("SIO timing tests") and brings in ones, because the line
+# is high. `io` holds what was written, and in 0x12C, which nobody can read, whether
+# there has been a transfer for several players.
+
+alloc sio_at := INF_CYC                  # when the transfer ends
+# For several players at 9600, 38400, 57600 and 115200 bits in a second: the 18 bits
+# of one player and about 520 cycles more.
+alloc SIO_MULTI_CYCLES := [31981, 8383, 5755, 3145]
+
+alloc SIO_BYTE := 0
+alloc SIO_WORD := 1
+alloc SIO_MULTI := 2
+alloc SIO_UART := 3
+alloc SIO_OTHER := 4                     # the pins by hand, or a GameCube
+
+proc sio_mode() {
+    if (io[0x135] & 0x80) != 0 { return SIO_OTHER }
+    return (io[0x129] >> 4) & 3
+}
+
+proc sio_read(a) {
+    alloc v := io[a] | (io[a + 1] << 8)
+    alloc mode := sio_mode()
+    if a < 0x128 {
+        if mode == SIO_MULTI and io[0x12C] != 0 { return 0xFFFF }
+        if mode == SIO_WORD and a < 0x124 { return v }
+        return 0
+    }
+    if a == 0x128 {
+        v &= 0x7F8F
+        if mode == SIO_MULTI { return v | 0x0C }
+        if mode == SIO_UART { return v | 0x20 }
+        return v | 0x04
+    }
+    if a == 0x12A {
+        if mode == SIO_UART { return 0 }
+        return v
+    }
+    if a == 0x134 {
+        if (v & 0xC000) == 0xC000 { return v & 0xC1FC }
+        if (v & 0x8000) != 0 { return v & 0x81FF }
+        if mode == SIO_BYTE or mode == SIO_WORD { return (v & 0x01F0) | 0x05 }
+        return (v & 0x01F0) | 0x0F
+    }
+    if a == 0x140 { return v & 0x40 }
+    if a >= 0x150 and a < 0x158 { return 0 }
+    return v
+}
+
+# After a write to SIOCNT or RCNT.
+proc sio_start() {
+    alloc mode := sio_mode()
+    alloc cycles := 0
+    if (io[0x128] & 0x80) != 0 {
+        if mode == SIO_MULTI {
+            cycles := SIO_MULTI_CYCLES[io[0x128] & 3]
+        } else if (mode == SIO_BYTE or mode == SIO_WORD) and (io[0x128] & 1) != 0 {
+            cycles := 8
+            if mode == SIO_WORD { cycles := 32 }
+            if (io[0x128] & 2) != 0 { cycles := (cycles << 3) + 5 } else { cycles := (cycles << 6) + 5 }
+        }
+    }
+    if cycles == 0 { sio_at := INF_CYC }
+    else if sio_at == INF_CYC { sio_at := cpu_cyc + cycles }
+    reschedule()
+}
+
+proc sio_end() {
+    alloc at := sio_at
+    alloc mode := sio_mode()
+    sio_at := INF_CYC
+    io[0x128] := io[0x128] & 0x7F
+    if mode == SIO_BYTE { io[0x12A] := 0xFF }
+    if mode == SIO_MULTI { io[0x12C] := 1 }
+    if mode == SIO_WORD { for i in 0x120..0x124 { io[i] := 0xFF } }
+    if (io[0x129] & 0x40) != 0 { irq_raise(0x0080, at) }
+}
+
 # === DMA0..DMA3 Controller ===================================================
 
 # Copies `n` bytes at once where nothing but memory is involved, and says
@@ -2660,7 +2742,7 @@ proc io_read16(off) {
         if a == 0x132 { return reg_keycnt }
         if a == 0x300 { return reg_postflg }
         if a == 0x206 or a == 0x20A or a == 0x302 or a == 0x136 or a == 0x142 or a == 0x15A { return 0 }
-        if (a >= 0x120 and a < 0x12C) or (a >= 0x134 and a < 0x15C) { return io[a] | (io[a + 1] << 8) }
+        if (a >= 0x120 and a < 0x12C) or (a >= 0x134 and a < 0x15C) { return sio_read(a) }
         return io_nothing(a)
     }
     if a <= 0x09E { return apu_read16(a) }
@@ -2824,25 +2906,8 @@ proc io_write16(off, val) {
         return none
     }
 
-    if a == 0x128 {
-        # SIOCNT with nobody at the other end of the cable.
-        if (io[0x135] & 0x80) != 0 { return none }
-        alloc link := v & 0x3000
-        if link <= 0x1000 {
-            # Normal mode: the incoming line is high. A transfer that this side
-            # clocks ends at once, one that the other side clocks never does.
-            v |= 0x0004
-            if (v & 0x0081) == 0x0081 {
-                v &= 0xFF7F
-                if (v & 0x4000) != 0 {
-                    irq_raise(0x0080, cpu_cyc)
-                }
-            }
-        } elif link == 0x2000 {
-            v := (v & 0xFF83) | 0x000C
-        }
-        io[0x128] := v & 0xFF
-        io[0x129] := (v >> 8) & 0xFF
+    if a == 0x128 or a == 0x134 {
+        sio_start()
         return none
     }
     if a == 0x132 {
@@ -5058,6 +5123,7 @@ proc exec_swi(swi_num, cur_pc, is_thumb) {
             loop a <= 0x15A { io[a] := 0 a += 1 }
             io[0x134] := 0x00
             io[0x135] := 0x80
+            sio_at := INF_CYC
         }
         if (fl & 0x40) != 0 {
             apu_write8(0x84, 0)
@@ -8512,6 +8578,7 @@ proc reschedule() {
     if tmr_next_ovf[3] < m { m := tmr_next_ovf[3] }
     if irq_at < m { m := irq_at }
     if dma_at < m { m := dma_at }
+    if sio_at < m { m := sio_at }
     next_event_cyc := m
 }
 
@@ -8526,6 +8593,7 @@ proc process_events() {
         if cpu_cyc >= tmr_next_ovf[1] { timer_sync(1) }
         if cpu_cyc >= tmr_next_ovf[2] { timer_sync(2) }
         if cpu_cyc >= tmr_next_ovf[3] { timer_sync(3) }
+        if cpu_cyc >= sio_at { sio_end() }
         if cpu_cyc >= irq_at {
             irq_at := INF_CYC
             irq_check_pending := true
@@ -8695,6 +8763,7 @@ proc reset() {
     dma_at := INF_CYC
     dma_waits := 0
     dma_end_pc := -1
+    sio_at := INF_CYC
 
     if use_real_bios {
         cpu_mode := 0x13
@@ -9582,7 +9651,9 @@ proc load_state(state_bytes) {
     obj_turn_to := 128
     obj_ready := false
     rebuild_palettes()
-    reschedule()
+    # A transfer of the port begins anew.
+    sio_at := INF_CYC
+    sio_start()
     return true
 }
 
