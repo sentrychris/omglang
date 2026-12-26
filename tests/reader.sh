@@ -198,7 +198,7 @@ else
     reader=false rd_run foreign "$RD/bin/browser" "$REPO_ROOT/tests/reader/foreign.html" &
     reader=false rd_run braille "$RD/bin/edit" "$RD/braille/letter" &
     reader=false language=de rd_run braille-web "$RD/bin/browser" "$REPO_ROOT/tests/reader/page.html" &
-    rd_run braille-term "$RD/bin/term" &
+    reader=false rd_run braille-term "$RD/bin/term" &
     reader=false rd_run braille-view "$RD/bin/edit" "$RD/braille-view/letter" &
     wait
     rd_check toolkit "every control says what it is, and what happens to it"
