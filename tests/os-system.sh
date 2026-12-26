@@ -74,7 +74,7 @@ mkdir "$OSS_W/songs" "$OSS_W/silence"
 "$OMG_NATIVE" --build tests/os-system/as.omg "$OSS_W/as" > /dev/null
 "$OMG_NATIVE" --build tests/desktop/hang.omg "$OSS_W/hang" > /dev/null
 oss_said=$("$OMG_NATIVE" tools/os/build_system.omg --omg "$OMG_NATIVE" \
-    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
+    --add "$OSS_W/pattern=check/pattern" --add "$OSS_W/songs=check/songs" --add "$OSS_W/silence=check/silence" --add tests/films/film.mkv=check/film.mkv --add "$OSS_W/sleep=check/sleep-long" --add "$OSS_W/as=check/as" --add "$OSS_W/hang=check/hang" --add tests/os-system/inside.sh=check/inside.sh --add tests/unix/files.sh=check/files.sh \
     --add tests/os-system/check.toml=etc/services/check.toml --add tests/os-system/desktop.toml=etc/services/desktop.toml \
     "$OSS_W/os" 2>&1)
 assert_eq "the disk is built" "0" "$?"
@@ -131,6 +131,20 @@ oss_check() {
         oss_quit
         end_suite
     fi
+}
+
+# oss_pixel <x> <y> <colour>: wait until the screen has this colour there
+oss_pixel() {
+    local i got=""
+    for ((i = 0; i < OSS_TIMEOUT * 2; i++)); do
+        echo "screendump $OSS_W/pixels.ppm" 2> /dev/null >&9
+        sleep 0.5
+        got=$(od -An -tx1 -j "$((16 + ($2 * 1024 + $1) * 3))" -N 3 "$OSS_W/pixels.ppm" 2> /dev/null | tr -d ' ')
+        [ "$got" = "$3" ] && return 0
+        kill -0 "$OSS_PID" 2> /dev/null || return 1
+    done
+    echo "$got"
+    return 1
 }
 
 # A USB stick, as they are sold: one partition with FAT.
@@ -191,6 +205,14 @@ oss_keys audioplay
 oss_check "plays again" "and it goes on"
 oss_keys audiostop
 oss_check stopped "until a key stops it"
+oss_check film "a film is played"
+# the last of its pictures has one colour all over
+assert_eq "until its last picture" "" "$(oss_pixel 512 330 c8c8c8)"
+sleep 1
+oss_keys f
+assert_eq "on all of the screen" "" "$(oss_pixel 5 600 c8c8c8)"
+oss_keys q
+oss_check "film closed" "and closed"
 oss_check "end it" "all of that is done"
 oss_keys ctrl-alt-backspace
 for ((oss_i = 0; oss_i < 4; oss_i++)); do
@@ -252,6 +274,7 @@ assert_eq "the sound server knows two programs that play" "all 100 % 1 100 % pat
 # The low one was played once by itself and once more by the music player.
 assert_eq "both are heard, and then three songs" "low yes, high yes" "$("$OSS_W/pattern" most "$OSS_W/played.wav" 204000 96000)"
 assert_contains "the kernel's messages are in a file" "RESULT PASS" "$(oss_file var/log/kernel.log)"
+assert_eq "the film player had nothing to complain about" "" "$(oss_file check/film.out)"
 assert_eq "no program of the desktop has failed" "" "$(oss_file var/log/desktop.log | grep -i 'traceback\|error\|started again')"
 
 section "OMG OS: the same disk again, from UEFI"

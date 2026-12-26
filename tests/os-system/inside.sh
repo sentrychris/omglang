@@ -187,6 +187,14 @@ volume 50
 until_said 'button "Volume" = 50 %'
 volume 100
 
+# A film, first in its window and then on all of the screen
+ada /bin/sh -c 'HOME=/home/ada XDG_RUNTIME_DIR=/run/user/1000 exec /bin/films /check/film.mkv' > /check/film.out 2>&1 &
+film=$!
+until_said 'button "A small film - Films".*\[open\]'
+say film
+wait $film
+say "film closed"
+
 # Who ends the window server gets the login screen, and until it is there the
 # keyboard belongs to nobody: what is typed must not become a command of root's.
 rm -f /tmp/said-desktop
