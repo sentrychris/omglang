@@ -1,0 +1,176 @@
+;;;omg
+# tests/power/pretend.omg: the hardware of a notebook that does not exist, for
+# tools/power/machine.omg: a controller behind its two ports, two PCI devices, the events of
+# the kernel, and a clock that only goes on when somebody waits or asks a port.
+
+alloc pc := {}
+
+proc slurp(path) {
+    alloc h := file_open(path, "rb")
+    try { return file_read(h) } finally { file_close(h) }
+}
+
+proc new(tables) {
+    alloc fresh := {
+        tables: [slurp(t) for t in tables],
+        us: 0,                            # the time
+        ram: bytes_repeat(0, 256),
+        banks: [bytes_repeat(0, 256), bytes_repeat(0, 256)],    # what is behind the byte 0x20
+        command: 0, given: [], out: [], busy: 0, asks: [], last: 0,
+        slow: 3,                          # so many looks until it has taken a byte
+        lose: 0, count: 0,                # every so many commands are lost
+        dead: false,
+        pci: {"0000:00:1c.2": bytes_repeat(0, 256), "0000:05:00.1": bytes_repeat(0, 256)},
+        enabled: {}, masked: {}, waiting: [], lines: [],
+        locked: 0,                        # so often the firmware still has the lock
+        held: false, unlocked: 0,         # what the controller was asked without the lock
+        ports: [],                        # those of others that were touched
+        quiet: false                      # says nothing by itself
+    }
+    for k, v in fresh { pc[k] := v }
+    pc.pci["0000:00:1c.2"][0x0E] := 0x81
+    pc.pci["0000:00:1c.2"][0x19] := 5
+    bytes_copy(to_bytes([0x86, 0x80, 0x34, 0x12]), 0, pc.pci["0000:05:00.1"], 0, 4)
+    return {
+        tables: proc() { return pc.tables },
+        port_read: port_read, port_write: port_write,
+        mem_read: proc(at, size) { return 0 }, mem_write: proc(at, size, v) { return none },
+        pci_read: pci_read, pci_write: pci_write, tell: tell, say: proc(text) { emit "says: " + text },
+        now: proc() { return pc.us // 1000 }, sleep: proc(ms) { pc.us += ms * 1000 }
+    }
+}
+
+# --- the controller -------------------------------------------------------------------------
+
+proc place(at) { return at >= 0x22 and at < 0x60 ? pc.banks[pc.ram[0x20] & 1] : pc.ram }
+
+proc port_read(port, size) {
+    pc.us += 10
+    if port == 0x66 {
+        if pc.dead { return 0xFF }
+        if pc.busy > 0 {
+            pc.busy -= 1
+            if pc.busy == 0 { work() }
+            return 2 | (pc.asks != [] ? 0x20 : 0)
+        }
+        return (pc.out != [] ? 1 : 0) | (pc.asks != [] ? 0x20 : 0)
+    }
+    if port == 0x62 {
+        if not pc.held { pc.unlocked += 1 }
+        if pc.out == [] { return pc.last }
+        pc.last := pc.out[0]
+        pc.out := pc.out[1:]
+        return pc.last
+    }
+    append(pc.ports, port)
+    return (1 << (size * 8)) - 1
+}
+
+proc port_write(port, size, v) {
+    pc.us += 10
+    if port != 0x62 and port != 0x66 {
+        append(pc.ports, port)
+        return none
+    }
+    if not pc.held { pc.unlocked += 1 }
+    if port == 0x66 {
+        pc.command := v
+        pc.given := []
+        pc.out := []
+    } else { append(pc.given, v) }
+    pc.busy := pc.slow
+    return none
+}
+
+# It has taken a byte and does what it can with it.
+proc work() {
+    alloc n := length(pc.given)
+    if pc.command == 0x80 and n == 1 or pc.command == 0x81 and n == 2 or pc.command == 0x84 and n == 0 {
+        pc.count += 1
+        if pc.lose > 0 and pc.count % pc.lose == 0 {
+            pc.command := 0
+            return none
+        }
+        if pc.command == 0x80 { append(pc.out, place(pc.given[0])[pc.given[0]]) }
+        if pc.command == 0x81 {
+            alloc at := place(pc.given[0])
+            at[pc.given[0]] := pc.given[1]
+        }
+        if pc.command == 0x84 {
+            append(pc.out, pc.asks == [] ? 0 : pc.asks[0])
+            pc.asks := pc.asks[1:]
+        }
+        pc.command := 0
+    }
+    return none
+}
+
+proc word(bank, at, v) {
+    alloc b := pc.banks[bank]
+    b[at] := v & 0xFF
+    b[at + 1] := v >> 8
+    return none
+}
+
+proc text(bank, at, s) {
+    alloc b := pc.banks[bank]
+    for i in 0..8 { b[at + i] := i < length(s) ? ascii(s[i]) : 0 }
+    return none
+}
+
+# --- PCI ------------------------------------------------------------------------------------
+
+proc pci_read(at, reg, size) {
+    if not has_key(pc.pci, at) { return (1 << (size * 8)) - 1 }
+    alloc v := 0
+    for i in 0..size { v := v | (pc.pci[at][reg + i] << (i * 8)) }
+    return v
+}
+
+proc pci_write(at, reg, size, v) {
+    if not has_key(pc.pci, at) { return none }
+    alloc b := pc.pci[at]
+    for i in 0..size { b[reg + i] := (v >> (i * 8)) & 0xFF }
+    if not pc.quiet { emit f"PCI {at}: {size} bytes at {reg}" }
+    return none
+}
+
+# --- the kernel -----------------------------------------------------------------------------
+
+proc tell(line) {
+    if line == "lock" {
+        if pc.held { emit "BUG: the lock was taken twice" }
+        if pc.locked > 0 {
+            pc.locked -= 1
+            return false
+        }
+        pc.held := true
+        return true
+    }
+    if line == "unlock" {
+        if not pc.held { emit "BUG: nobody has the lock" }
+        pc.held := false
+        return true
+    }
+    append(pc.lines, line)
+    if line[:6] == "level " or line[:5] == "edge " { pc.enabled[line[line[0] == "l" ? 6 : 5:]] := true }
+    if line[:5] == "done " { pc.masked[line[5:]] := false }
+    return true
+}
+
+# Something is wired to this event.
+proc event(n) {
+    alloc k := f"{n}"
+    if not has_key(pc.enabled, k) {
+        if not pc.quiet { emit f"nobody wants event {k}" }
+        return none
+    }
+    append(pc.waiting, f"event {k}")
+    return none
+}
+
+# The controller has something to say.
+proc happens(q) {
+    append(pc.asks, q)
+    return event(0x16)
+}
