@@ -12,6 +12,7 @@ each program with a window, and one for each command.
 | [`markdown.omg`](markdown.omg) | reads a page |
 | [`shelf.omg`](shelf.omg) | lists, finds and searches pages |
 | [`terminal.omg`](terminal.omg) | a page as lines for a terminal |
+| [`readable.omg`](readable.omg) | what the window and `man` do to a page before it is shown: names of keys, the note of an old translation |
 | [`reader.omg`](reader.omg) | a page as a widget of [the toolkit](../ui/README.md) |
 | [`translated.omg`](translated.omg) | is a translation as new as the English page? |
 | [`translate.omg`](translate.omg) | for translators: what is missing, and what is old |
