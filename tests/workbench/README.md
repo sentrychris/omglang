@@ -22,6 +22,7 @@ films. Never check those in: many are under the GPL.
 | `commands/` | Calls made at random for `awk`, `sed`, `find`, `diff` and others, beside GNU's. The lasting one is `tests/unix/compare.py` |
 | `emulators/` | Random programs, screens and notes for the Game Boy cores beside SameBoy and mGBA. Has a list of its own: `README.txt` |
 | `stability/` | A desktop that runs for hours, and its memory |
+| `for-main/` | One small repair of a test that came too late for `main`: `git am tests/workbench/for-main/browser-escape-after-the-page.patch` there. Without it the browser's test "what can go wrong while files come" fails now and then on a very busy computer with "wait Leads: this did not happen" |
 
 The network has a workbench of its own, on the branch
 `claude/net-workbench-17982891247877` in `tests/workbench/network/`.
