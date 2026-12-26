@@ -24,6 +24,7 @@
 #   leave     out of the desktop, with a window that does not close
 #   silent    a program that does not answer: waiting, and ending it
 #   trouble   a disk that fills up, a battery that runs down, and no memory left
+#   phones    a camera and phones on USB
 #   print     pictures of the screen and of a window with the key Print
 #   memory    windows, messages and the calendar 40 times: it gives all back
 #
@@ -89,6 +90,7 @@ ds_run() {
         "$DS/bin/air" "$at/trouble" > "$at/air" 2>&1 &
         air=$!
     fi
+    [ "$1" != phones ] || bash "$DS/bin/do.sh" "$at" phone 1-2 3 Canon "Canon EOS 80D"
     OMG_TROUBLE="$at/trouble" PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere XDG_CONFIG_DIRS="$at/etc" USER=ada TZ=UTC \
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
@@ -137,6 +139,8 @@ else
     # one program under three names, since a window says whose it is
     cp "$DS/bin/echo" "$DS/bin/paint"
     cp "$DS/bin/echo" "$DS/bin/other"
+    # The shell only looks whether it is there.
+    : > "$DS/bin/omg-folder"
 
     mkdir -p "$DS/usr/lib/services"
     XDG_DATA_HOME="$REPO_ROOT/tools/desktop/usr/share" "$DS/bin/parts" "$DS" > "$DS/parts.all" 2>&1
@@ -147,7 +151,7 @@ else
     assert_eq "every program has an entry and a picture" "all of them" \
         "$("$OMG_NATIVE" tests/desktop-shell/entries.omg "$DS/icons" 2>&1)"
 
-    for name in launcher bar messages settings follow volume wireless songs keyboards typing language keys crash leave silent trouble print memory; do ds_run $name & done
+    for name in launcher bar messages settings follow volume wireless songs keyboards typing language keys crash leave silent trouble phones print memory; do ds_run $name & done
     wait
     ds_check launcher "the launcher finds programs and starts them"
     ds_check bar "the bar shows windows, and its menus and the logo key work"
@@ -167,6 +171,7 @@ else
     ds_check leave "logging out asks about a window that does not close"
     ds_check silent "a program that does not answer can be ended"
     ds_check trouble "a disk that is nearly full, a battery that is nearly empty, and no memory left"
+    ds_check phones "a phone that is plugged in is offered to be looked into"
     ds_check print "the key Print saves pictures of the screen and of a window"
     # 40 windows were 160 KB, before what is made for each was given back
     assert_eq "windows, messages and the calendar leave no memory behind" "window message calendar " \

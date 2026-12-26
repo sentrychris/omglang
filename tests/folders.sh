@@ -72,6 +72,7 @@ fi
 for part in folder stand_in; do
     assert_contains "$part.omg of tests/usb builds" "built" "$("$OMG_NATIVE" --build "tests/usb/$part.omg" "$W/bin/usb-$part" 2>&1)"
 done
+assert_contains "the file manager's test builds" "built" "$("$OMG_NATIVE" --build tests/files/files_test.omg "$W/bin/files_test" 2>&1)"
 for part in ssh/sshd ssh/sftp-server ssh/ssh-keygen unix/mv; do
     assert_contains "$part builds" "built" "$("$OMG_NATIVE" --build "tools/$part.omg" "$W/bin/${part#*/}" 2>&1)"
 done

@@ -40,6 +40,21 @@ case $2 in
         [ "$3" = none ] || (cd BAT0 && echo Battery > type && echo "$3" > status && echo "$4" > capacity &&
             echo 50000000 > energy_full && echo $(($4 * 500000)) > energy_now && echo $(($5 * 1000000)) > power_now)
         mv "$DIR/trouble/power.new" "$DIR/trouble/power" ;;
+    # a phone, or a camera, is plugged in: phone PORT NUMBER MAKER MODEL [NAME OF ITS INTERFACE]
+    phone)
+        at="$DIR/trouble/new"
+        mkdir -p "$at/$3/$3:1.0" "$DIR/trouble/usb"
+        # a device, a configuration, and an interface of class 6, 1, 1 with an endpoint each way
+        printf '\22\1\0\2\0\0\0\100\321\30\341\116\0\1\1\2\3\1\11\2\40\0\1\1\0\300\62\11\4\0\0\2\6\1\1\4\7\5\201\2\0\2\0\7\5\1\2\0\2\0' > "$at/$3/descriptors"
+        for each in busnum:1 bConfigurationValue:1 speed:480 "devnum:$4" "manufacturer:$5" "product:$6"; do echo "${each#*:}" > "$at/$3/${each%%:*}"; done
+        echo "$7" > "$at/$3/$3:1.0/interface"
+        mv "$at/$3" "$DIR/trouble/usb"
+        ln -s "$3/$3:1.0" "$DIR/trouble/usb/$3:1.0" ;;
+    unplug) rm -r "$DIR/trouble/usb/$3:1.0" "$DIR/trouble/usb/$3" ;;
+    files)
+        printf '#!/bin/sh\necho "$1" > "%s/shows"\nexec "%s/other" Files 300 200 886644 "%s/shown"\n' "$DIR" "$BIN" "$DIR" > "$DIR/files"
+        chmod +x "$DIR/files"
+        printf '[Desktop Entry]\nType=Application\nName=Files\nExec=%s/files %%f\n' "$DIR" > "$DIR/data/applications/files.desktop" ;;
     space)
         printf '[Desktop Entry]\nType=Application\nName=Disk space\nExec=%s/other "Disk space" 300 200 886644 %s/space\n' "$BIN" "$DIR" > "$DIR/data/applications/space.desktop" ;;
     dark)

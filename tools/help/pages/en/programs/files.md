@@ -3,7 +3,7 @@
 Shows folders, copies and moves files, and has the bin.
 
 Two clicks open something. The places at the left are your home folder, the disk,
-sticks and the bin. What several files have in common can be done with all of
+sticks, cameras and phones, and the bin. What several files have in common can be done with all of
 them: hold `Ctrl` or `Shift` while you click.
 
 - **Dragging** moves something, and copies it to another disk; the words beside
@@ -12,6 +12,8 @@ them: hold `Ctrl` or `Shift` while you click.
 - **Nothing is lost**: what is replaced or thrown away goes to the bin, and
   `Ctrl+Z` takes back the last fifty things. Only "Delete for good" and "Empty the
   bin" cannot be taken back, and both ask first.
+- **Cameras and phones** are at the left while they are plugged in. A click shows their
+  files. Unlock a phone first, and choose there that the cable is for transferring files.
 - **Archives** are unpacked with two clicks. "Compress" makes one.
 
 ## Keys
