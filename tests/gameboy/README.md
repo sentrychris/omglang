@@ -29,7 +29,12 @@ the program itself. The emulators have tests of their own: `tests/run.sh gb gba`
 
   Where omg builds through C, the suite builds without optimisation and passes
   `--quick`, which makes this shorter.
+- **Two players**, with another player made for the test: the time of both, a game for
+  another console, one that waits, goes away or talks nonsense, the save of the second one,
+  and what cannot be done meanwhile.
 - **The program on the desktop's window server** (Linux on x86-64), by a script
   (`play.script`): keys, the whole screen, a state, the list, and a game that is opened
   from the file manager. Then the save beside the game is read, and what the
-  [sound server](../../tools/desktop/sound/README.md) has heard.
+  [sound server](../../tools/desktop/sound/README.md) has heard. `two.script` opens the
+  window for a second player, and a game made for two shows in each window which
+  buttons are down in the other.

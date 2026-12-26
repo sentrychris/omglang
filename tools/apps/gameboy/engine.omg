@@ -18,11 +18,15 @@
 # The clock of the computer says when a picture is due, and the sound pulls
 # that a little to one side, since no two clocks are the same: there is always
 # about the same amount of sound under way.
+#
+# With join() the console gets a cable to that of another player, whose engine is in
+# another program. Then both go on only as fast as the slower one.
 
 import "../../lib/sum32.omg" as sum32
 import "../../draw/png.omg" as png
 import "../files/sys.omg" as sys
 import "cartridge.omg" as cartridge
+import "../../gb/cable.omg" as cable
 import "../../gb/cheats.omg" as cheats
 import "../../gb/history.omg" as history
 import "keep.omg" as keeping
@@ -43,6 +47,9 @@ alloc FAR := 200                       # ... and at most
 alloc MOST_CHEATS := 4_000_000         # bytes of a file with codes
 alloc MARK := "OMG BOY "              # at the end of a state in a file: the game it is of
 alloc STUCK := 2_000_000               # us after which a loudspeaker that does not move is given up
+alloc TOGETHER := 8_000                # us that a step may wait for the other player
+alloc GONE_QUIET := 1_000_000          # ... after which the user is told that it waits
+alloc BUTTONS := machine.BUTTONS_ADVANCE     # as they are sent, by their numbers
 
 # What sound goes to. Tests have one of their own.
 class Speaker {
@@ -99,6 +106,14 @@ class Engine {
         self.unread := false           # the one of the game cannot be read, and must not be written over
         self.strange := false          # a state went on that may be of another game
         self.lasted := 0               # us that it was played and nobody has written down
+        # another player
+        self.line := none              # to the other engine: a cable.Line
+        self.first := none             # this is the second player: what the first one's keep is
+        self.part := none              # a picture that is not complete yet: whether it is seen
+        self.went := 0                 # when a picture was complete last
+        self.behind := 0               # how many were not seen
+        self.waits := false            # for the other player
+        self.differs := false          # who has been told to have a game for another console
     }
 
     proc complain(text) {
@@ -116,6 +131,7 @@ class Engine {
         self.close()
         self.machine.insert(c.rom, c.kind)
         self.game := c
+        if self.first != none and c.save != "" { c.save := cartridge.beside(c.save, ".sa2") }
         self.id := id_of(c.rom)
         self.held := false
         self.fast := false
@@ -137,6 +153,8 @@ class Engine {
         self.fresh := true
         if c.trouble != "" { self.complain(c.trouble) }
         c.rom := none                  # the console has it now
+        self.differs := false
+        if self.line != none { self.machine.plug(self.machine.cable, c.name) }
         return went
     }
     # Write down everything, and take the game out.
@@ -145,7 +163,9 @@ class Engine {
         self.leave()
         self.silence()
         self.game := none
+        self.part := none
         self.machine.on := false
+        if self.line != none { self.machine.cable.remove() }
         self.past.clear()
         self.before := none
         self.cheats := []
@@ -192,6 +212,7 @@ class Engine {
         if self.game == none { return none }
         self.flush()
         self.before := self.machine.freeze()
+        self.part := none
         self.machine.reset()
         self.hold_down()
         self.go_on()
@@ -256,12 +277,14 @@ class Engine {
 
     # Do what is due. How many ms from now it wants to be called again.
     proc step() {
+        if self.line != none { self.hear(0) }
         if self.game == none { return 1000 }
         alloc now := self.clock()
         if self.held {
             self.look_at_battery(now)
             return self.wrote == 0 ? 1000 : 100
         }
+        if self.joined() or self.part != none { return self.step_together(now) }
         if self.backing { return self.step_back(now) }
         alloc times := self.fast ? self.quick : self.speed
         if times != 1 { return self.step_fast(now, times) }
@@ -282,19 +305,109 @@ class Engine {
 
     # While it is held: the next picture, and no more.
     proc advance() {
-        if self.game == none or not self.held { return none }
+        if self.game == none or not self.held or self.joined() { return none }
         self.one(true, false)
         return none
     }
     # One picture of the game.
     proc one(seen, heard) {
         self.machine.run(seen, heard)
+        return self.done(seen, heard)
+    }
+    proc done(seen, heard) {
         self.pictures += 1
         self.lasted += FRAME
         self.due += FRAME
         if heard { self.due += self.play() }
         if seen { self.fresh := true }
-        if self.pictures % STEP == 0 { self.past.add(self.machine.freeze()) }
+        if self.pictures % STEP == 0 and not self.joined() { self.past.add(self.machine.freeze()) }
+        return none
+    }
+
+    # --- another player ---
+
+    # The cable goes in: `line` leads to another engine, `me` is 0 for one of them and 1 for
+    # the other.
+    proc join(line, me) {
+        self.leave_other()
+        self.line := line
+        alloc c := cable.Cable(me, line.put)
+        c.on_word := proc(b) { return self.word(b) }
+        self.machine.plug(c, self.game == none ? "" : self.game.name)
+        self.past.clear()
+        self.before := none
+        self.differs := false
+        return none
+    }
+    proc leave_other() {
+        if self.line == none { return none }
+        self.machine.plug(none, "")
+        self.line.close()
+        self.line := none
+        self.waits := false
+        return none
+    }
+    # Both have a game, and the consoles are connected. Nobody can go back in time then, since
+    # the other one would not.
+    proc joined() { return self.machine.joined() }
+    # Take what the other one has sent, and wait so many ms for it if there is nothing.
+    proc hear(ms) {
+        alloc trouble := ""
+        try { self.machine.cable.take(self.line.get(ms)) } except e { trouble := "The other player's game does not fit to this one." }
+        if trouble == "" and not self.line.open { trouble := "The other player is gone." }
+        if trouble != "" {
+            self.leave_other()
+            return self.complain(trouble)
+        }
+        if self.machine.cable.unlike() and not self.differs {
+            self.differs := true
+            self.complain("The other player has a game for another console.")
+        }
+        return none
+    }
+    # The picture is made in parts. The other one has to go on meanwhile, and it waits for an
+    # answer from this one also between two pictures.
+    proc step_together(now) {
+        alloc m := self.machine
+        if self.part == none {
+            if now < self.due - 500 {
+                m.cable.serve()
+                alloc ms := (self.due - now) // 1000
+                return ms > 2 ? 2 : ms
+            }
+            if now - self.due > LATE { self.due := now }
+            # when there is no time for all of them, three of four are not seen
+            alloc seen := now - self.due < FRAME or self.behind >= 3
+            self.behind := seen ? 0 : self.behind + 1
+            self.part := seen
+            self.went := now
+            m.begin(seen, true)
+        }
+        loop not m.go() {
+            alloc at := self.clock()
+            if at - now > TOGETHER {
+                self.waits := at - self.went > GONE_QUIET
+                return self.waits ? 30 : 0
+            }
+            if self.line != none { self.hear(2) }
+        }
+        m.finish(self.part)
+        self.waits := false
+        alloc seen := self.part
+        self.part := none
+        self.done(seen, true)
+        self.look_at_battery(now)
+        alloc left := self.due - self.clock()
+        return left <= 0 ? 0 : left > 2000 ? 2 : left // 1000
+    }
+    # A button of the other player, who shares this keyboard.
+    proc press_other(name, down) {
+        if self.line == none { return none }
+        for i, b in BUTTONS { if b == name { self.machine.cable.word(to_bytes([i, down ? 1 : 0])) } }
+        return none
+    }
+    proc word(b) {
+        if length(b) == 2 and b[0] < length(BUTTONS) { self.press(BUTTONS[b[0]], b[1] == 1) }
         return none
     }
 
@@ -331,6 +444,7 @@ class Engine {
 
     # So many seconds back at once. False when there is nothing to go back to.
     proc back_by(seconds) {
+        if self.joined() { return false }
         alloc n := seconds * 1_000_000 // (FRAME * STEP)
         alloc b := none
         loop n > 0 and self.past.count() > 0 {
@@ -466,12 +580,15 @@ class Engine {
         alloc p := self.game.save
         if p == "" or self.keep.time(self.id, "battery.sav") > (file_exists(p) ? file_mtime(p) : 0) { self.own_save := true }
         alloc from := self.battery_file()
+        alloc new := from == "" or not file_exists(from)
+        # the second player begins with a copy of what the first one has
+        if new and self.first != none { from := self.of_first() }
         if from == "" or not file_exists(from) { return none }
         try {
             alloc b := keeping.bytes_of(from)
             if length(b) > 0 {
                 self.machine.put_battery(b)
-                self.saved := b
+                if new { self.wrote := self.clock() } else { self.saved := b }
             }
         } except e {
             self.complain(f"{sys.leaf(from)}: {cartridge.plain(e)}")
@@ -482,6 +599,12 @@ class Engine {
         }
         self.machine.wrote()
         return none
+    }
+    proc of_first() {
+        alloc own := self.first.place(self.id, "battery.sav")
+        if self.game.save == "" { return own }
+        alloc p := cartridge.beside(self.game.save, ".sav")
+        return self.first.time(self.id, "battery.sav") > (file_exists(p) ? file_mtime(p) : 0) ? own : p
     }
     # A game writes its save a byte at a time. It goes to the disk when the game
     # has stopped to write, and in between for one that never does.
@@ -550,7 +673,7 @@ class Engine {
     proc load(number) { return self.put(self.keep.load(self.id, f"{number}.state")) }
     # Go on from this state. False if it is none of this game.
     proc put(b) {
-        if self.game == none or b == none { return false }
+        if self.game == none or b == none or self.joined() { return false }
         alloc now := self.machine.freeze()
         if not self.thaw(b) {
             self.thaw(now)
