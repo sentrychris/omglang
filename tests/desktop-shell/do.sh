@@ -76,6 +76,7 @@ pinned = ["echo", "paint"]' ;;
     vietnamese) settings <<< 'layout = "vn"' ;;
     korean) settings <<< 'layout = "kr"' ;;
     chinese) settings <<< 'layout = "cn"' ;;
+    zhuyin) settings <<< 'layout = "tw"' ;;
     japanese) settings <<< 'layout = "jp"' ;;
     russian)
         settings <<< 'layout = "ru"
