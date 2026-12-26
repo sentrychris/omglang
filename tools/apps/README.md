@@ -19,3 +19,4 @@ so they look and work alike.
 | [`backup/`](backup/README.md) | Backups on a USB stick: making them, by themselves too, and getting files back from any version |
 | [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG, GIF and WebP files |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |
+| [`gameboy/`](gameboy/README.md) | plays games for the Game Boy, Game Boy Color and Game Boy Advance |

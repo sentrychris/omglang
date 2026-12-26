@@ -57,6 +57,7 @@ BESIDE=(
     monitor
     pictures
     music
+    gameboy
     space
     calculator
     archives
