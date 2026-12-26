@@ -15,7 +15,7 @@ sdc  2 GB, Flash
 | Command | What it does |
 | ------- | ------------ |
 | `omg-sticks` | Says which sticks there are and what is on them |
-| `omg-sticks open sdc1` | Asks for the password and opens it. Its files are in `/media` then. Files of Linux (ext4) or Windows (NTFS) in it can only be read: [`omg-mount`](../foreign/README.md) shows them |
+| `omg-sticks open sdc1` | Asks for the password and opens it. Its files are in `/media` then. Files of Linux (ext4, btrfs) or Windows (NTFS) in it can only be read: [`omg-mount`](../foreign/README.md) shows them. So can a stick that Windows has encrypted (BitLocker To Go), which has a recovery key as well, or Linux in another way than we do |
 | `omg-sticks password sdc1` | Asks for the password that it has and for another one, which it has from then on. It does not matter whether it is open |
 | `omg-sticks password sdc1 --only` | No other password opens it any more than the one that is typed. There can be others when the stick was pulled out while its password was changed, or from Linux; `password` says so |
 | `omg-sticks eject sdb` | Writes everything and unmounts all of the stick. Not while a program uses its files |

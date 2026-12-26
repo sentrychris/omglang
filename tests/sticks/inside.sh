@@ -29,12 +29,29 @@ until_said 'button "LOCKED - Files".*\[pressed\]' ada     # it would close the l
 say "its files"
 until_said 'dialog "Open a disk of this computer"' files
 say "a question about the disk"
+until_said 'dialog "This disk is encrypted"' files
+say "a question of Windows"
 until grep -q '^/dev/vda /media/' /proc/mounts; do sleep 0.2; done
 where=$(sed -n 's/^\/dev\/vda \([^ ]*\) .*/\1/p' /proc/mounts | sed 's/\\040/ /g')
 /check/as 1001 1001 100 /bin/cat "$where/a/hello.txt" > /dev/null 2>&1 && others="others" || others="nobody else"
 until_said "button \"$(basename "$where") - Files\".*\[pressed\]" ada
 until_said 'Windows is only asleep' files
 [ "$(/check/as 1000 1000 27,29 /bin/cat "$where/a/hello.txt")" = hello ] && say "files of the disk, for Ada and $others"
+until_said 'An encrypted USB stick' ada
+say "another message"
+until_said 'What is the password of sde?' sticks
+until_said 'button "USB sticks".*\[pressed\]' ada
+say "another question"
+until grep -q '^/dev/sde /media/' /proc/mounts; do sleep 0.2; done
+where=$(sed -n 's/^\/dev\/sde \([^ ]*\) .*/\1/p' /proc/mounts | sed 's/\\040/ /g')
+/check/as 1001 1001 100 /bin/cat "$where/a/hello.txt" > /dev/null 2>&1 && others="others" || others="nobody else"
+until_said "button \"$(basename "$where") - Files\".*\[pressed\]" ada
+# The next window for sticks has not said anything yet.
+while ps -e -o comm= | grep -q -x sticks; do sleep 0.2; done
+rm -f /tmp/said-sticks
+[ "$(/check/as 1000 1000 27,29 /bin/cat "$where/a/hello.txt")" = hello ] && say "files of the other one, for Ada and $others"
+until_said 'textbox "Search" \[focused\]' ada
+say "the launcher"
 until_said 'LOCKED: no backup yet.*\[selected\]' backup
 until_said 'button "Backups".*\[pressed\]' ada
 say "the window for backups"
