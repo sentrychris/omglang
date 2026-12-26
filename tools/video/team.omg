@@ -1,0 +1,310 @@
+;;;omg
+
+# tools/video/team.omg
+#
+# Decodes a film in H.264 on several processors.
+#
+#     import "team.omg" as team
+#     alloc t := team.Team(config, many)       # if team.can()
+#     alloc pic := t.give(packet)               # as h264.decode, but the picture is still to come
+#     alloc wrong := t.finish(pic)              # wait for it; "" or what is wrong with it
+#     t.release(pic)
+#     t.again(config)                           # forget everything, all pictures too, as before a jump
+#     t.close()
+#
+# Pictures only come faster when others are given before the first is waited for:
+# t.deep is how many. t.gone is true when one of the copies has ended, which it
+# should not. Then nothing comes any more; close it and do without. When the
+# pictures of a film get another size, give() fails and h264.outgrown() is true.
+#
+# It starts `many` copies of the program (fork). Picture 1 is decoded by the
+# first, picture 2 by the second, and so on; all of them get every packet and
+# keep the same books (h264.omg says more). Pictures lie in memory that all
+# see (bytes_shared). A copy tells the others each row that is finished, over
+# a socket for each two of them, and waits for the rows that it needs. Such a
+# message is also what makes sure that the others see what was written before it.
+
+import "h264.omg" as h264
+
+alloc HELD := 18                       # pictures that the caller may hold at once
+alloc AHEAD := 2                       # pictures that each copy may be behind
+
+# Can programs be copied here?
+proc can() { return env_get("SystemRoot") == none }
+
+# Numbers that go over the sockets, four bytes each.
+proc words(values) {
+    alloc b := bytes_repeat(0, 4 * length(values))
+    for i, v in values { for k in 0..4 { b[4 * i + k] := v >> 8 * k & 255 } }
+    return b
+}
+proc word(b, p) { return b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24 }
+
+proc send(h, b) {
+    alloc at := 0
+    loop at < length(b) { at += tcp_write(h, b, at) }
+    return none
+}
+
+# What one copy hears from one of the others: [picture, rows] again and again.
+class Ear {
+    proc init(handle) {
+        self.handle := handle
+        self.no := -1                  # the picture it is at
+        self.rows := 0                 # and how much of it is there
+        self.rest := to_bytes([])
+    }
+    # Read what is there.
+    proc hear() {
+        alloc b := tcp_read(self.handle, 4096)
+        if length(b) == 0 { raise("the others are gone") }
+        if length(self.rest) > 0 { b := self.rest + b }
+        alloc p := length(b) // 8 * 8
+        if p > 0 {
+            self.no := word(b, p - 8)
+            self.rows := word(b, p - 4)
+        }
+        self.rest := b[p:]
+        return none
+    }
+}
+
+# --- a copy -------------------------------------------------------------------
+
+class Copy {
+    proc init(me, orders, others, flag) {
+        self.me := me
+        self.orders := orders          # the socket of the one who leads
+        self.others := others          # an Ear for each copy, false for itself
+        self.all := [e.handle for e in others if e != false]
+        self.flag := flag              # shared: how often everything began anew
+        self.turn := 0                 # what it was at the last order to begin anew
+        self.no := -1                  # its own last picture, and how far that is
+        self.rows := 0
+        self.buffer := to_bytes([])
+    }
+
+    proc rows_of(no) {
+        alloc who := no % length(self.others)
+        alloc e := self.others[who]
+        alloc at := e == false ? self.no : e.no
+        return at == no ? (e == false ? self.rows : e.rows) : at > no ? h264.ALL_ROWS : 0
+    }
+    # Everybody is heard while it waits, so nobody waits for room to tell something.
+    proc wait(no, rows) {
+        loop true {
+            alloc n := self.rows_of(no)
+            if n >= rows { return n }
+            self.listen(-1)
+        }
+    }
+    proc listen(ms) { return self.hear(tcp_poll(self.all, [], ms)[0]) }
+    # True if one of the others said something.
+    proc hear(there) {
+        alloc any := false
+        for h in there {
+            for e in self.others {
+                if e != false and e.handle == h {
+                    e.hear()
+                    any := true
+                }
+            }
+        }
+        return any
+    }
+    proc tell(no, rows) {
+        self.no := no
+        self.rows := rows
+        alloc b := words([no, rows])
+        for h in self.all { send(h, b) }
+        if rows == h264.ALL_ROWS { return none }
+        self.listen(0)
+        if self.flag[0] != self.turn { raise("not wanted any more") }
+        return none
+    }
+
+    # Exactly so many bytes of the orders. The others are heard meanwhile too.
+    proc read(n) {
+        alloc from := [self.orders, *self.all]
+        loop length(self.buffer) < n {
+            alloc there := tcp_poll(from, [], -1)[0]
+            if self.hear(there) { continue }
+            alloc b := tcp_read(self.orders, 1 << 20)
+            if length(b) == 0 { exit(0) }
+            self.buffer := length(self.buffer) == 0 ? b : self.buffer + b
+        }
+        alloc out := self.buffer[0:n]
+        self.buffer := self.buffer[n:]
+        return out
+    }
+
+    # An order is what to do, how many bytes follow, and those.
+    proc work() {
+        alloc pictures := {}
+        loop true {
+            alloc head := self.read(8)
+            alloc what := word(head, 0)
+            alloc data := self.read(word(head, 4))
+            if what == 1 {
+                alloc before := self.no
+                try {
+                    alloc pic := h264.decode(data)
+                    if pic != false { pictures[f"{pic.no}"] := pic }
+                } except e {
+                    h264.went_wrong(f"{e}")
+                    h264.abandon()
+                }
+                if self.no != before {
+                    alloc why := string_bytes(h264.fault())
+                    send(self.orders, words([self.no, length(why)]) + why)
+                }
+            } elif what == 2 {
+                alloc no := f"{word(data, 0)}"
+                h264.release(pictures[no])
+                dict_delete(pictures, no)
+            } elif what == 3 {
+                self.turn := (self.turn + 1) & 255
+                pictures := {}         # nobody will give them back
+                h264.fault()
+                h264.reset()
+                h264.set_config(data)
+            }
+        }
+    }
+}
+
+# --- the one who leads ----------------------------------------------------------
+
+class Team {
+    alloc gone := false
+
+    proc init(config, many) {
+        self.many := many
+        self.deep := many * AHEAD      # how many pictures should be on their way
+        self.flag := bytes_shared(1)
+        self.config := config
+        self.copies := []              # a socket for each
+        self.rests := []               # what has come of a message
+        self.done := []                # the last picture of each
+        self.wrong := {}               # what was wrong with some
+        self.last := -1                # the picture that was given out last
+        h264.reset()
+        h264.set_config(config)
+        h264.room(h264.references() + HELD + 2 * many)
+        alloc between := [[false for b in 0..many] for a in 0..many]
+        for a in 0..many {
+            for b in a + 1..many {
+                alloc [x, y] := tcp_pair()
+                between[a][b] := x
+                between[b][a] := y
+            }
+        }
+        alloc theirs := []
+        for a in 0..many {
+            alloc [x, y] := tcp_pair()
+            append(self.copies, x)
+            append(theirs, y)
+            append(self.rests, to_bytes([]))
+            append(self.done, -1)
+        }
+        self.processes := []
+        for me in 0..many {
+            alloc process := fork()
+            if process > 0 { append(self.processes, process) } else {
+                try {
+                    for a in 0..many {
+                        tcp_close(self.copies[a])
+                        if a != me { tcp_close(theirs[a]) }
+                        for b in 0..many { if a != me and between[a][b] != false { tcp_close(between[a][b]) } }
+                    }
+                    alloc c := Copy(me, theirs[me], [h == false ? false : Ear(h) for h in between[me]], self.flag)
+                    h264.share(me, many, c.wait, c.tell)
+                    h264.set_config(config)
+                    c.work()
+                } except e { }
+                exit(0)
+            }
+        }
+        for a in 0..many {
+            tcp_close(theirs[a])
+            for b in 0..many { if between[a][b] != false { tcp_close(between[a][b]) } }
+        }
+        h264.share(-1, many, false, false)
+        h264.reset()
+        h264.set_config(config)
+    }
+
+    proc order(what, data) {
+        alloc head := words([what, length(data)])
+        try {
+            for h in self.copies {
+                send(h, head)
+                send(h, data)
+            }
+        } except e { self.gone := true }
+        return none
+    }
+
+    proc give(data) {
+        # not too far ahead: each has to read all of it
+        self.wait(self.last - self.deep)
+        self.order(1, data)
+        alloc pic := h264.decode(data)
+        if pic != false { self.last := pic.no }
+        return pic
+    }
+
+    # Wait until this picture and those before it are done.
+    proc wait(no) {
+        if no < 0 { return none }
+        for k in 0..self.many {
+            # the last one of copy k that is not after `no`
+            alloc last := no - (no - k) % self.many
+            loop self.done[k] < last and not self.gone { self.hear(k) }
+        }
+        return none
+    }
+    proc hear(k) {
+        alloc b := to_bytes([])
+        try { b := tcp_read(self.copies[k], 4096) } except e { }
+        if length(b) == 0 { self.gone := true }
+        b := self.rests[k] + b
+        alloc p := 0
+        loop length(b) >= p + 8 and length(b) >= p + 8 + word(b, p + 4) {
+            alloc size := word(b, p + 4)
+            self.done[k] := word(b, p)
+            if size > 0 { self.wrong[f"{word(b, p)}"] := bytes_to_string(b[p + 8:p + 8 + size]) }
+            p += 8 + size
+        }
+        self.rests[k] := b[p:]
+        return none
+    }
+
+    proc finish(pic) {
+        self.wait(pic.no)
+        alloc no := f"{pic.no}"
+        return has_key(self.wrong, no) ? self.wrong[no] : ""
+    }
+
+    proc release(pic) {
+        h264.release(pic)
+        return self.order(2, words([pic.no]))
+    }
+
+    proc again(config) {
+        self.flag[0] := (self.flag[0] + 1) & 255
+        self.wrong := {}
+        self.order(3, config)
+        h264.reset()
+        return h264.set_config(config)
+    }
+
+    # They stop at the next row, and end by themselves.
+    proc close() {
+        self.flag[0] := (self.flag[0] + 1) & 255
+        for h in self.copies { tcp_close(h) }
+        self.copies := []
+        self.gone := true
+        return h264.alone()
+    }
+}
