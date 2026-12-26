@@ -177,6 +177,7 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/trial.omg`](kernel/trial.omg) | A new system that has to prove itself, and `/dev/watchdog` |
 | [`tools/os/kernel/hal.omg`](kernel/hal.omg) | Hardware Abstraction Layer: `BootInfo` & E820 parsing, COM1 serial (`0x3F8`) logging, 8259A dual PIC remapping, 256-entry 64-bit IDT, turning interrupts off and on together with the kernel lock, 100 Hz PIT timer, CMOS RTC, non-blocking PC speaker (`beep_start`), formatting utilities, and reboot/shutdown |
 | [`tools/os/kernel/klog.omg`](kernel/klog.omg) | The kernel's log: what goes to COM1, kept in memory for `/dev/kmsg` |
+| [`tools/os/kernel/laststop.omg`](kernel/laststop.omg) | How the machine stopped the last time: the log of the kernel before this one |
 | [`tools/os/kernel/timing.omg`](kernel/timing.omg) | Microsecond waits and time limits from the time stamp counter, usable before interrupts are on |
 | [`tools/os/kernel/walltime.omg`](kernel/walltime.omg) | The steady clock and the time of day, how one is steered and the other set, and the clock chip |
 | [`tools/os/kernel/adjtime.omg`](kernel/adjtime.omg) | `clock_settime`, `settimeofday`, `adjtimex` and `clock_adjtime`: how fast the clock goes, leap seconds |
@@ -510,6 +511,10 @@ No page of the kernel is both writable and executable (on CPUs with NX; the kern
 
 When a task faults, the kernel ends that task, gives back the locks that it held, prints a `[FAULT]` report on COM1 and a line on the console, and goes on. It stops the machine (`[PANIC]`, and a red box on the screen) when the fault is in the task of the console or happened with interrupts off, because kernel data may then be half-changed. A report names the proc in which it happened and those that called it, on COM1 as well as in the box: `build_os.omg` puts the names of all procs behind the kernel.
 
+A computer that has stopped with a panic stays like that, so that somebody can read it. With a number in `/proc/sys/kernel/panic` it starts again by itself after so many seconds, as on Linux. A core that waits 20 seconds for the kernel lock takes that for a mistake as well: it has the core that holds the lock report where it is, and the machine stops. `/proc/sys/kernel/watchdog_thresh` changes how long that is, and 0 there switches it off.
+
+What the kernel has said is still there after a restart, unless the computer was without power in between: it also writes its log to a fixed place in memory (16 KiB below 32 MiB, on machines with 64 MiB or more), and the next kernel looks there. If the last one stopped with a panic, its log is in `/sys/fs/pstore/dmesg-ramoops-0`. If it came to no proper end, because it hung and somebody pressed the button or `/dev/watchdog` did, it is in `/sys/fs/pstore/console-ramoops-0`. These are the places and names that Linux has. Only root can read the file and remove it, and its time says when that was. It is kept in memory only: it is gone when it is removed or the computer starts once more. Whether a computer's firmware leaves that memory alone while it starts, only a try can tell; so far it was seen in QEMU, with SeaBIOS and with OVMF.
+
 The console, the filesystems, the network and the drivers all run in ring 0 and share the kernel's memory. Between them this protects against bugs, not against hostile code. Programs are kept apart from the kernel and from each other by the CPU.
 
 ### Processors That Give Memory Away
@@ -590,7 +595,7 @@ What a program reads from a file stays in memory after the file is closed, so th
 
 A program gets memory when it first uses it, so all of them together can ask for more than there is. When memory is used up, files give theirs back first. If that is not enough, the kernel ends the program that has the most, and says so on its screen and in the log (`dmesg`): "all of it is used, so program 22 (name) has to end, which has 112156 KiB". The others wait until its memory is back and go on. `/proc/N/oom_score_adj` changes the choice, as on Linux: from 1000, one of the first to go, to -1000, never. Everybody can make their own programs go earlier, but only root later, and children start with the same number. `init` is never chosen. A program that asks for more in one piece than the machine has is refused at once. `/proc/sys/vm/overcommit_memory` switches that off with a 1.
 
-A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, so `find /` leaves them out.
+A letter written to `/proc/sysrq-trigger` does something to the machine: `s` writes everything to the disk, `o` does that and switches the machine off, `b` does that and starts it again, and `c` makes the kernel panic, to try what happens then. The kernel's files show up in listings of their own directories, but `/dev`, `/proc` and `/sys` are not in the listing of `/`, so `find /` leaves them out.
 
 `/dev/fd` is a link to `/proc/self/fd`, and `/dev/stdin`, `/dev/stdout` and `/dev/stderr` lead to the first three files in there. Opening such a link opens the file again, from its beginning, also a pipe (one of its ends, not both) and a file that is deleted, but not a socket.
 
@@ -695,7 +700,7 @@ User 0 is root, who may do everything. The kernel starts `/bin/init` and all pro
 
 What makes up root's power are 41 single rights, the capabilities of Linux, and a program can give up those that it does not need. A server that listens on port 80 and does nothing else as root keeps `CAP_NET_BIND_SERVICE`; whoever breaks into it then has no more than that. Each thread has the five sets of Linux (effective, permitted, inheritable, bounding, ambient), with its rules for `capset`, `setuid`, `PR_SET_KEEPCAPS`, the "securebits" and starting other programs, and `/proc/PID/status` shows them. `setpriv` and `capsh` work. A program that an ordinary user starts has only the ambient ones, because files have no capabilities here. Not every right has something to do here: there are no kernel modules to load, for one.
 
-Only root can mount disks, write to `/proc/sysrq-trigger`, `/proc/sys/vm/drop_caches`, `/proc/sys/vm/overcommit_memory`, `/proc/sys/kernel/yama/ptrace_scope`, the settings in `/proc/sys/net` and `/dev/kmsg`, and listen on ports below 1024. The screen, the keyboard and the mouse are for root and group 44, a new pseudo terminal for the user who made it. The kernel does not know the names of users and groups; programs look them up in `/etc/passwd` and `/etc/group`. There are no limits on how much memory, disk or processor time a user may take, and no access control lists.
+Only root can mount disks, write to `/proc/sysrq-trigger`, `/proc/sys/vm/drop_caches`, `/proc/sys/vm/overcommit_memory`, `/proc/sys/kernel/panic`, `/proc/sys/kernel/watchdog_thresh`, `/proc/sys/kernel/yama/ptrace_scope`, the settings in `/proc/sys/net` and `/dev/kmsg`, and listen on ports below 1024. The screen, the keyboard and the mouse are for root and group 44, a new pseudo terminal for the user who made it. The kernel does not know the names of users and groups; programs look them up in `/etc/passwd` and `/etc/group`. There are no limits on how much memory, disk or processor time a user may take, and no access control lists.
 
 The time of the last change of a file is kept with nanoseconds, from the year 1697 to 2242. The time of the last access is not kept.
 
@@ -923,7 +928,10 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | `terminal=root` | For tests: the console takes commands also while `/bin/init` runs. All of them are root's |
 | `cpus=2` | Use no more than two processor cores |
 | `pti=on`, `pti=off` | Programs have page tables without the kernel, or not, whatever the processor is ([above](#processors-that-give-memory-away)) |
+| `panic=30` | What `/proc/sys/kernel/panic` says at the start: after a panic the machine starts again, here after 30 seconds |
+| `watchdog_thresh=20` | The same for `/proc/sys/kernel/watchdog_thresh` |
 | `fault=panic` | Once the console is up, the kernel faults on purpose and panics |
+| `fault=lock` | And here one core takes the kernel lock and never gives it back |
 
 There is no way to set them on real hardware or in VirtualBox yet.
 

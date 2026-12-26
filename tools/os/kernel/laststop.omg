@@ -1,0 +1,233 @@
+# tools/os/kernel/laststop.omg
+#
+# How the machine stopped the last time (raw-mode x86-64).
+#
+# When a machine starts again without having been switched off, its memory still has what
+# was in it. So the kernel's log (klog.omg) is written to a second place as well, with a
+# word on how things stand. The next kernel looks there first, and if the one before
+# did not end as it should, programs find what it wrote where Linux has it (pstore, which
+# systemd-pstore and others read), until somebody removes it:
+#
+#   /sys/fs/pstore/dmesg-ramoops-0      it stopped with a panic
+#   /sys/fs/pstore/console-ramoops-0    it came to no end: it hung, and somebody pressed the
+#                                       button, or the watchdog did
+#
+# The time of the file is when that was, to ten seconds. After a power cut there is nothing.
+#
+# The place is always the same, as a new kernel could not know it otherwise. No boot loader
+# writes there, and pmm_init gives it to nobody. What the firmware does with it while it
+# starts nobody can say; so there is a sum, and each record has to make sense.
+#
+# A processor that is reset forgets what it has not written to memory yet. That is why each
+# line of its cache is written out here at once.
+
+alloc LAST_PHYS        := 0x01FF0000        # below 32 MiB
+alloc LAST_PAGES       := 4                 # LastLog, and a ring as that of klog.omg
+alloc LAST_LEAST       := 16384             # pages that a machine has to have: 64 MiB
+
+alloc LastLog := __layout({
+    magic: 8,
+    state: 8,                               # LAST_*
+    head: 8, tail: 8, first: 8,             # what klog_head, klog_tail and klog_first say
+    when: 8,                                # time_now, a moment ago
+    sum: 8,
+    spare: 8                                # 64 bytes: one line of the cache
+})
+
+alloc LAST_MAGIC       := 0x474F4C5453414C4F    # "OLASTLOG"
+alloc LAST_RUNS        := 1
+alloc LAST_ENDED       := 2                 # it has been switched off, or started again, as it should
+alloc LAST_FAILED      := 3                 # a new system on trial did not prove itself
+alloc LAST_PANIC       := 4
+
+alloc LAST_BEAT        := 1000              # ticks
+
+alloc OP_FLUSH         := 3760              # in CPU_OPS: write a line of the cache out
+
+alloc last_log         := 0                 # where it is, or 0
+alloc last_on          := 0                 # it can be written
+alloc last_old         := 0                 # a copy of what the last kernel left, or 0
+alloc last_beat_at     := 0
+
+# In pmm_init: take the place if it is free. Returns how many pages that are.
+proc last_claim() {
+    alloc pg := __lsr(LAST_PHYS, 12)
+    if pmm_max_page < LAST_LEAST { return 0 }
+    alloc i := 0
+    loop i < LAST_PAGES {
+        if pmm_is_free(pg + i) == 0 { return 0 }
+        i += 1
+    }
+    pmm_mark(pg, pg + LAST_PAGES, 1)
+    last_log := phys_to_virt(LAST_PHYS)
+    return LAST_PAGES
+}
+
+proc last_sum(log) {
+    alloc l := LastLog(log)
+    return l.magic ^ l.state * 3 ^ l.head * 5 ^ l.tail * 7 ^ l.first * 11 ^ l.when * 13
+}
+
+# Where byte `off` of all that was ever written is in the ring at `log`.
+proc last_at(log, off) {
+    return log + __sizeof(LastLog) + __umod(off, KLOG_RING)
+}
+
+# === Writing ================================================================
+
+proc last_note() {
+    alloc l := LastLog(last_log)
+    l.sum := last_sum(last_log)
+    return __icall1(CPU_OPS + OP_FLUSH, last_log)
+}
+
+# How things stand. It can only get worse. Interrupts are off, or nobody else runs any more.
+proc last_say(state) {
+    if last_on == 0 { return 0 }
+    alloc l := LastLog(last_log)
+    if state > l.state { l.state := state }
+    l.when := time_now()
+    return last_note()
+}
+
+# klog.omg has written its ring from `from` up to klog_head, and before that taken away what
+# was in the way. First that is made known: the machine can stop at any moment.
+proc last_add(from) {
+    if last_on == 0 { return 0 }
+    alloc l := LastLog(last_log)
+    l.tail := klog_tail
+    l.first := klog_first
+    last_note()
+    loop from < klog_head {
+        alloc at := last_at(last_log, from)
+        __poke64(at, __peek64(klog_at(from)))
+        from += 8
+        if (at & 63) == 56 or from == klog_head { __icall1(CPU_OPS + OP_FLUSH, at) }
+    }
+    l.head := klog_head
+    return last_say(LAST_RUNS)
+}
+
+# With every tick of the clock, so that the time says when a machine began to hang.
+proc last_tick() {
+    if pit_ticks - last_beat_at < LAST_BEAT { return 0 }
+    last_beat_at := pit_ticks
+    return last_say(LAST_RUNS)
+}
+
+# === The One Before =========================================================
+
+proc last_asm() {
+    return cpu_asm(OP_FLUSH, "488b442408 0fae38 c3")        # mov rax,[rsp+8]; clflush [rax]; ret
+}
+
+# Look at what the last kernel has left, and begin anew.
+proc last_init() {
+    if last_log == 0 { return 0 }
+    alloc l := LastLog(last_log)
+    if l.magic == LAST_MAGIC and l.sum == last_sum(last_log) and l.state != LAST_ENDED {
+        alloc copy := kmalloc(LAST_PAGES * PAGE_SIZE)
+        if copy != 0 {
+            __memcpy(copy, last_log, LAST_PAGES * PAGE_SIZE)
+            if last_makes_sense(copy) { last_old := copy } else { kfree(copy) }
+        }
+    }
+    l.magic := LAST_MAGIC
+    l.state := LAST_RUNS
+    last_on := 1
+    last_add(klog_tail)
+    if last_old != 0 {
+        ser_puts(last_was(LAST_PANIC) ? "[OMG-OS] The kernel stopped with a fault the last time: " : "[OMG-OS] The last time the machine came to no end: ")
+        ser_puts("/sys/fs/pstore/")
+        ser_puts(last_name())
+        ser_nl()
+    }
+    return 0
+}
+
+proc last_makes_sense(log) {
+    alloc l := LastLog(log)
+    alloc off := l.tail
+    if off < 0 or (off & 7) != 0 or l.head < off or l.head - off > KLOG_RING { return 0 }
+    loop off < l.head {
+        alloc r := last_at(log, off)
+        alloc size := __peek32(r + KLOG_SIZE)
+        # The first 16 bytes of a record can be on both sides of the ring's end.
+        alloc len := __peek16(last_at(log, off + KLOG_LEN))
+        if size < KLOG_TEXT or (size & 7) != 0 or size > l.head - off or len > size - KLOG_TEXT { return 0 }
+        off += size
+    }
+    return l.head > l.tail
+}
+
+proc last_was(state) {
+    return last_old != 0 and __peek64(last_old + LastLog.state) == state
+}
+
+proc last_name() {
+    return last_was(LAST_PANIC) ? "dmesg-ramoops-0" : "console-ramoops-0"
+}
+
+# Whether this is the path of the file that there is now.
+proc last_path(path) {
+    return last_old != 0 and cstr_starts_omg(path, "/sys/fs/pstore/") != 0 and cstr_eq_omg(path + 15, last_name()) != 0
+}
+
+proc last_when() {
+    return __peek64(last_old + LastLog.when)
+}
+
+# What the file says, as dmesg shows it: <6>[    1.204000] [NET] address 10.0.2.15 by DHCP
+proc last_text(t, name) {
+    alloc reader := __peek64(t + T_READER)
+    if last_old == 0 { return 0 - ENOENT }
+    if cstr_eq_omg(name, last_name()) == 0 { return 0 - ENOENT }
+    if reader != 0 and user_is_root(reader) == 0 { return 0 - EACCES }
+    # Somebody can remove it while this one reads.
+    alloc log := kmalloc(LAST_PAGES * PAGE_SIZE)
+    if log == 0 { return 0 - ENOMEM }
+    alloc flags := hal_irq_save()
+    alloc there := last_old
+    if there != 0 { __memcpy(log, there, LAST_PAGES * PAGE_SIZE) }
+    hal_irq_restore(flags)
+    if there != 0 {
+        if __peek64(log + LastLog.state) == LAST_PANIC { text_say(t, "Panic#1 Part1\n") }
+        alloc off := __peek64(log + LastLog.tail)
+        loop off < __peek64(log + LastLog.head) {
+            last_line(t, log, off)
+            off += __peek32(last_at(log, off) + KLOG_SIZE)
+        }
+    }
+    kfree(log)
+    return there != 0 ? 0 : 0 - ENOENT
+}
+
+proc last_line(t, log, off) {
+    alloc us := __peek64(last_at(log, off + KLOG_TIME))
+    text_char(t, 60)
+    text_dec(t, __peek16(last_at(log, off + KLOG_LEVEL)))
+    text_say(t, ">[")
+    text_dec_wide(t, us // 1_000_000, 5, 32)
+    text_char(t, 46)
+    text_dec_wide(t, us % 1_000_000, 6, 48)
+    text_say(t, "] ")
+    alloc n := __peek16(last_at(log, off + KLOG_LEN))
+    alloc i := 0
+    loop i < n {
+        text_char(t, __peek8(last_at(log, off + KLOG_TEXT + i)))
+        i += 1
+    }
+    return text_char(t, 10)
+}
+
+# The file is removed: whoever wanted to know has read it.
+proc last_forget(p) {
+    if user_is_root(p) == 0 { return 0 - EPERM }
+    alloc flags := hal_irq_save()
+    alloc old := last_old
+    last_old := 0
+    hal_irq_restore(flags)
+    if old == 0 { return 0 - ENOENT }
+    kfree(old)
+    return 0
+}

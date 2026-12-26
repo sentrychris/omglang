@@ -3155,6 +3155,72 @@ assert_contains "COM1 says what happened and where" \
 assert_eq "and in which proc, and who called that" "1 1" \
     "$(grep -c '^\[PANIC\] .* (kernel_main+0x[0-9A-F]*)' "$OSB_W/panic.log") $(grep -c '^\[PANIC\]  called from 0x[0-9A-F]* _start+0x' "$OSB_W/panic.log")"
 assert_eq "and so does the screen" "panic box" "$(osb_screen "$OSB_W/panic.ppm")"
+
+# What it leaves for the next kernel, which comes up by itself when it is told to: see
+# tools/os/kernel/laststop.omg.
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ustops.omg; } > "$OSB_W/ustops.omg"
+"$OMG_NATIVE" --build --raw "$OSB_W/ustops.omg" "$OSB_W/ustops" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustops=bin/ustops" "$OSB_W/stops" 2>&1)
+assert_contains "a disk with a program that looks for that builds" "11 files" "$osb_build"
+
+# osb_again <pattern> <how often>: as osb_wait, but a panic is what is wanted here.
+osb_again() {
+    local i
+    for ((i = 0; i < OSB_TIMEOUT * 10; i++)); do
+        [ "$(grep -c -- "$1" "$OSB_LOG")" -ge "$2" ] && return 0
+        kill -0 "$OSB_PID" 2>/dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+# osb_stops <name> [qemu options...]: a panic, a reset by hand, and a start as it should be
+osb_stops() {
+    local name="$1"
+    shift
+    osb_start "$name" "$OSB_W/stops.img" -snapshot "$@" -fw_cfg "name=opt/omgos/cmdline,string=console=serial panic=2"
+    osb_again '^\[OMG-OS\] Console ready' 1
+    osb_type "ustops"
+    osb_again '^\[TERM\] stops done' 1
+    osb_type "ustops crash"
+    osb_again '^\[OMG-OS\] Console ready' 2
+    osb_type "ustops"
+    osb_again '^\[TERM\] stops done' 2
+    osb_type "ustops wait"
+    osb_again '^\[TERM\] stops waits' 1
+    osb_ask "system_reset"
+    osb_again '^\[OMG-OS\] Console ready' 3
+    osb_type "ustops"
+    osb_again '^\[TERM\] stops done' 3
+    osb_type "reboot"
+    osb_again '^\[OMG-OS\] Console ready' 4
+    osb_type "ustops"
+    osb_again '^\[TERM\] stops done' 4
+    osb_stop
+}
+# osb_locked <name> <processors>: one of them takes the kernel lock and keeps it.
+osb_locked() {
+    osb_start "$1" "$osb_img" -snapshot -smp "$2" -fw_cfg "name=opt/omgos/cmdline,string=fault=lock watchdog_thresh=2"
+    osb_again 'the machine has stopped' 1
+    osb_stop
+}
+(osb_stops stops_bios -smp 2) &
+if [ -n "$osb_ovmf" ]; then (osb_stops stops_uefi -M q35 -m 256M -bios "$osb_ovmf") & fi
+(osb_locked locked_two 2) &
+(osb_locked locked_four 4) &
+wait
+local osb_m
+for osb_m in bios ${osb_ovmf:+uefi}; do
+    assert_eq "what the last kernel wrote, after a panic and a reset: $osb_m" "$(cat tests/fixtures/os/ustops.expected)" \
+        "$(tr -d '\r' < "$OSB_W/stops_$osb_m.log" | sed -n 's/^\[TERM\] //p' | sed -n '/\$ ustops$/,/^stops done/p' | grep -v '\$ ustops$')"
+    assert_eq "and the kernel says so at its start: $osb_m" "The kernel stopped with a fault the last time: /sys/fs/pstore/dmesg-ramoops-0
+The last time the machine came to no end: /sys/fs/pstore/console-ramoops-0" \
+        "$(tr -d '\r' < "$OSB_W/stops_$osb_m.log" | sed -n 's/^\[OMG-OS\] \(The .*last time.*\)/\1/p')"
+done
+for osb_m in two four; do
+    assert_contains "a core that keeps the kernel lock says so, with $osb_m" \
+        "[PANIC] this core has had the kernel lock for too long in task sys/console (pid 0) at rip 0x" "$(cat "$OSB_W/locked_$osb_m.log")"
+    assert_eq "and where: $osb_m" "1" "$(grep -c '^\[PANIC\] this core .* (kernel_main+0x[0-9A-F]*)' "$OSB_W/locked_$osb_m.log")"
+done
 }
 
 # === Several cores ==========================================================
