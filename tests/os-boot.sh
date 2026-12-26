@@ -328,13 +328,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uipc uatonce upinned uowntime udumps; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uvdso uipc uatonce upinned uowntime udumps; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "35 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "36 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufirmware.omg; } > "$OSB_W/ufirmware.omg"
@@ -2815,6 +2815,7 @@ osb_last() {
         ucpu) echo "cpu done" ;;
         ulocks) echo "locks done" ;;
         uclock) echo "clock done" ;;
+        uvdso*) echo "uvdso ended" ;;
         userve) echo "serve done" ;;
         uasync) echo "async done" ;;
         ucopy) echo "copy done" ;;
@@ -2957,6 +2958,8 @@ osb_part_clock() {
 section "OMG-OS: the clock is set and steered"
 (osb_same clock_one uclock 1) &
 (osb_same clock_two uclock 1 -M q35 -smp 2) &
+(osb_same clock_look "uvdso all" 1 -cpu max -smp 2) &
+(osb_same clock_race "uvdso set 5000" 2 -smp 4) &
 (
     osb_start clock_chip "$OSB_W/same.img" -snapshot -rtc base=2020-02-29T23:59:59 -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
     osb_wait '^\[OMG-OS\] Console ready'
@@ -2974,6 +2977,16 @@ wait
 cp tests/fixtures/os/uclock.expected "$OSB_W/uclock.linux"
 osb_as_linux uclock clock_one:1 clock_two:1
 assert_eq "the clock chip has the new time after a restart" "" "$(cat "$OSB_W/clock_chip.res")"
+osb_log="$OSB_W/clock_look.log"
+assert_eq "programs look at the clock without a system call, as on Linux" "$(cat tests/fixtures/os/uvdso.expected)" "$(osb_shown "uvdso all")"
+osb_log="$OSB_W/clock_race.log"
+assert_eq "it never goes back, on any core, whoever sets and steers it" "somebody saw the clock go back = 0
+enough looks = 1
+uvdso ended
+somebody saw the clock go back = 0
+enough looks = 1
+uvdso ended" "$(osb_shown "uvdso set 5000")"
+assert_eq "no fault was the kernel's: looking at the clock" "" "$(grep -h '^\[PANIC\]\|^\[FAULT\]' "$OSB_W/clock_look.log" "$OSB_W/clock_race.log")"
 }
 
 # === Power Cuts =============================================================
