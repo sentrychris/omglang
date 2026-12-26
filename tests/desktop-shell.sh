@@ -55,6 +55,15 @@ ds_run() {
     ds_app echo Echo "Says what it hears" "$DS/bin/echo Echo 300 200 66AA88 $at/echo" ""
     ds_app paint Paint "Draws pictures" "$DS/bin/paint Paint 200 150 CC8800 $at/paint" "talk;"
     ds_app bad "Bad end" "Ends with an error" "/bin/sh -c \"exit 3\"" ""
+    if [ "$1" = crash ]; then
+        # What starts with every login, once, also when the shell starts twice: one of ours,
+        # one for another desktop, and one of the system that the person does not want.
+        mkdir -p "$at/home/.config/autostart" "$at/etc/autostart"
+        for name in ours others; do printf '[Desktop Entry]\nType=Application\nName=%s\nExec=/bin/sh -c "echo %s >> %s/began"\n' "$name" "$name" "$at" > "$at/etc/autostart/$name.desktop"; done
+        echo "OnlyShowIn=GNOME;" >> "$at/etc/autostart/others.desktop"
+        sed 's/ours/unwanted/g' "$at/etc/autostart/ours.desktop" > "$at/etc/autostart/unwanted.desktop"
+        printf '[Desktop Entry]\nHidden=true\n' > "$at/home/.config/autostart/unwanted.desktop"
+    fi
     printf '#!/bin/sh\necho $$ > "%s/pid"\nexec "%s/bin/omg-shell" --outline "%s/said"\n' "$at" "$DS" "$at" > "$at/session"
     chmod +x "$at/session"
     [ -e "$DS/half.png" ] && cp "$DS/half.png" "$at/"
@@ -78,7 +87,7 @@ ds_run() {
         "$DS/bin/air" "$at/trouble" > "$at/air" 2>&1 &
         air=$!
     fi
-    OMG_TROUBLE="$at/trouble" PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere USER=ada TZ=UTC \
+    OMG_TROUBLE="$at/trouble" PULSE_SERVER="unix:$at/pulse" HOME="$at/home" XDG_RUNTIME_DIR="$at/run" XDG_DATA_HOME="$at/data" XDG_DATA_DIRS=/nowhere XDG_CONFIG_DIRS="$at/etc" USER=ada TZ=UTC \
         "$DS/bin/omg-desktop" --script "$at/script" --session "$at/session" >> "$at/log" 2>&1
     echo "ended with $?" >> "$at/log"
     [ -z "$sound$air" ] || kill $sound $air 2> /dev/null
