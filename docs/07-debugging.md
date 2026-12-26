@@ -370,10 +370,6 @@ omg --build foo.omg foo --target c
 valgrind --error-exitcode=1 ./foo
 ```
 
-If `CALL_VALUE` segfaults, it's usually because a string callee didn't
-resolve to a function pointer. See `omg_lookup_fn` in the generated C.
-A NULL means the OMG name isn't in the table.
-
 ## Performance
 
 ### Measuring
