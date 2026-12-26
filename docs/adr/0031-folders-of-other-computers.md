@@ -1,8 +1,7 @@
 # 31. Folders of other computers are ordinary directories, and a program of the user answers for them
 
-2026-12-25. Accepted. Built, and tested on Linux against OpenSSH and Samba.
-On OMG OS it waits for writing through FUSE. Never tried with Windows, a NAS
-or a Mac.
+2026-12-25. Accepted. Built, and tested on Linux and on OMG OS in QEMU against
+OpenSSH and Samba. Never tried with Windows, a NAS or a Mac.
 
 ## Context
 
