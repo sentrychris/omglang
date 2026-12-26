@@ -88,7 +88,9 @@ read by the built one and back).
   MOV, also in pieces) and `mkv.omg` (Matroska, WebM). `words.omg` reads
   subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
   pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
-  4:2:0 progressive, bit-exact with ffmpeg), `team.omg` (the same on several
+  4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
+  the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `decoder.omg` (all
+  of them used in one way), `team.omg` (the same on several
   processors: copies of the program that share the pictures; whatever changes the
   books of `h264.omg` has to do so in all of them alike, also for pictures that they do
   not decode), `aac.omg` (AAC-LC), `play.omg` (a simple player in one file),
