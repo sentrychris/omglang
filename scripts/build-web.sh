@@ -60,11 +60,11 @@ else
     exit 1
 fi
 
-# The compiler records each source file's absolute path for tracebacks,
+# The Rust runtime records each source file's absolute path for tracebacks,
 # which would bake this machine's checkout location into the published
-# bundles (and make them differ on every machine). Rewrite those paths
-# relative to the repository root. `pwd -W` is the Windows-style path
-# under Git Bash, which is the form the compiler sees there.
+# bundles (and make them differ on every machine; `omg` itself does not).
+# Rewrite those paths relative to the repository root. `pwd -W` is the
+# Windows-style path under Git Bash, which is the form the compiler sees there.
 REPO_ROOT=$(pwd -W 2>/dev/null || pwd)
 #
 # The first line of the output names the bytecode file it came from, which

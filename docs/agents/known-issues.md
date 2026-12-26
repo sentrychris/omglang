@@ -56,9 +56,6 @@ match across all four back ends (`tests/conformance/parity_wave1.omg`).
   about 60 ns for each list, dict, closure and captured variable in use.
   Through C it is always that much
   ([ADR 18](../adr/0018-values-that-hold-each-other.md)).
-- A built executable contains the absolute paths of its sources (for
-  tracebacks), so builds are byte-identical only within one checkout.
-  CI checks `bin/` by source-hash stamp for that reason.
 - A raw-mode runtime proc may not have 500 or more locals.
 
 ## Windows

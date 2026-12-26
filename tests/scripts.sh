@@ -155,3 +155,68 @@ CC
         "$(tr '\n' ' ' < "$CCC_ASKED.when" | sed 's/ $//')"
     assert_eq "nothing is left locked" "" "$(ls "$CCC/kept" | grep lock)"
 fi
+
+section "bin/ is what the source gives (scripts/check-bin.sh)"
+
+# In a repository of its own with the source and the binaries of this one.
+# Linux on x86-64 only: the binaries in git are for that and Windows, and
+# elsewhere tests/rebuild.sh compares what is written there with them.
+if [ "$(omg_default_target)" != linux-x64 ] || [ -n "${OMG_NATIVE_WRAPPED:-}" ]; then
+    echo "  (only where omg writes machine code for Linux on x86-64)"
+else
+    CB="$TMPDIR_TEST/check-bin"
+    mkdir -p "$CB"
+    cp -r "$REPO_ROOT/src" "$REPO_ROOT/std" "$REPO_ROOT/scripts" "$CB/"
+    cp -r "$(dirname "$OMG_NATIVE")" "$CB/bin"
+    cb_git() { git -C "$CB" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+    cb_commit() { cb_git add -A && cb_git commit -qm "$1"; }
+    cb_check() {
+        "$CB/scripts/check-bin.sh" "$@" > "$CB.out" 2>&1
+        local rc=$?
+        sed -n 's/^[^:]*: \(bin.*\)/\1/p' "$CB.out"
+        echo "exit $rc"
+    }
+    good="bin/omg is what the source gives, byte for byte
+bin/omg.exe is what the source gives, byte for byte
+exit 0"
+    "$CB/scripts/build.sh" >/dev/null 2>&1
+    cb_git init -q
+    cb_commit "from the source"
+    assert_eq "what build.sh writes is" "$good" "$(cb_check)"
+
+    # A binary with one letter changed.
+    cp "$CB/bin/omg.exe" "$CB/kept.exe"
+    LC_ALL=C sed 's/REPL state/REPL stale/; s/Compile to bytecode/Compile to bitecode/' "$CB/kept.exe" > "$CB/bin/omg.exe"
+    assert_eq "one changed letter is found" "bin/omg is what the source gives, byte for byte
+bin/omg.exe is not what the source gives
+exit 1" "$(cb_check)"
+    mv "$CB/kept.exe" "$CB/bin/omg.exe"
+
+    # One that is not from the source, and writes itself whenever it is
+    # asked to build omg. Only going on from an older binary finds it.
+    cp "$CB/src/omg.omg" "$CB/kept.omg"
+    awk '{ print } /^proc build_native\(/ {
+        print "    if ends_with(in_path, \"src/omg.omg\") and target == \"linux-x64\" {"
+        print "        write_out(out_path, \"wb\", file_bytes(own_exe()))"
+        print "        chmod(out_path, 493)"
+        print "        return none"
+        print "    }"
+    }' "$CB/kept.omg" > "$CB/src/omg.omg"
+    "$CB/bin/omg" --build "$CB/src/omg.omg" "$CB/bin/other" --target linux-x64 >/dev/null
+    mv "$CB/bin/other" "$CB/bin/omg"
+    mv "$CB/kept.omg" "$CB/src/omg.omg"
+    cb_commit "a binary from somewhere else"
+    assert_eq "one that writes itself passes for good" "$good" "$(cb_check)"
+    assert_eq "... but not when an older one builds it" "bin/omg is not what the source gives
+bin/omg.exe is what the source gives, byte for byte
+exit 1" "$(cb_check --since HEAD~1)"
+
+    # A change to the source, with its binaries.
+    cb_git reset -q --hard HEAD~1
+    sed -i 's/REPL state/state of the REPL/; s/Compile to bytecode/Write bytecode/' "$CB/src/omg.omg"
+    assert_eq "a stamp that is old" "bin/omg is stale: it was not built from the current src." \
+        "$("$CB/scripts/check-bin.sh" --stamps | grep '^bin/omg is')"
+    "$CB/scripts/build.sh" >/dev/null 2>&1
+    cb_commit "another text"
+    assert_eq "a change with its binaries is fine" "$good" "$(cb_check --since HEAD~1)"
+fi

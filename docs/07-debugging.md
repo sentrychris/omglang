@@ -196,6 +196,12 @@ the lines above it are the chain that led there. Names show the
 **bare** source name — `__mod_N__` module-mangling is stripped for
 display.
 
+A program that was built, a `.omgb` and generated C and JavaScript name
+their files from the folder of the program's own: `main.omg`,
+`../lib/shapes.omg`, `std/json.omg`. So they do not tell others where they
+were made, and are the same bytes whoever builds them. `omg --build --debug`
+keeps whole paths, by which gdb finds the files.
+
 A few quirks:
 - **Tail calls** (`return foo(...)`) reuse the caller's frame slot, so
   TCO chains collapse to a single frame with the innermost callee's

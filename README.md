@@ -1490,7 +1490,9 @@ cmp bin/omg2 bin/omg3                    # the same file, byte for byte
 
 That fixed point is checked on every push, on Linux and on Windows, on
 machines with no compiler installed. It works across systems too: the
-Windows `omg.exe` that is checked in was written by the Linux `omg`.
+Windows `omg.exe` that is checked in was written by the Linux `omg`, and
+Windows, macOS and ARM write the same two files. `scripts/check-bin.sh`
+compares what is in `bin/` with its source on your computer.
 
 ---
 
