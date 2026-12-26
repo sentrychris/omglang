@@ -79,6 +79,7 @@ if [ -n "$again" ]; then
     say folder
     # this ends when the computer is awake again
     omg-power sleep >> /check/wifi 2>&1
+    say "sleep exit $?"
     until_said 'button "Wi-Fi" = Home'
     say "joined again"
     # The bar continues to update behind the lock. Wait for the password

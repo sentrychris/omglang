@@ -62,7 +62,7 @@ runs the commands of `tools/unix/` in the shell of OMG OS.*
 *Reached. The old desktop is out of the kernel (K11). Done: the window
 server, the drawing library, the toolkit, the shell, sound, the
 applications and commands, 18 languages, a screen reader, printing,
-documents and films (G1 to G40). It goes on with G31 and G45 to G54.*
+documents and films (G1 to G40). It goes on with G31 and G46 to G54.*
 
 ### 5. On the network
 
