@@ -198,7 +198,13 @@ osb_stop() {
     kill -0 "$OSB_PID" 2>/dev/null && osb_monitor quit
     exec 9>&-
     wait "$OSB_PID" 2>/dev/null
+    osb_bugs
     return 0
+}
+
+# The kernel says when it has used its own memory wrongly, and goes on. Nothing else may show it.
+osb_bugs() {
+    ! grep -aq "BUG:" "$OSB_LOG" || fail "the kernel uses its memory as it should" "$(grep -a -A 1 "BUG:" "$OSB_LOG" | head -n 8)"
 }
 
 # osb_off <label>: the machine has to switch itself off.
@@ -220,6 +226,7 @@ osb_gone() {
     done
     kill -0 "$OSB_PID" 2>/dev/null && return 1
     exec 9>&-
+    osb_bugs
     wait "$OSB_PID"
 }
 
