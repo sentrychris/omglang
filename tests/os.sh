@@ -669,7 +669,7 @@ fi
     cat tests/raw/lib.omg
     grep -h '^alloc \(UD_\|USB_\(FULL\|LOW\|HIGH\|ANSWER\|IS_SOUND\)\|XR_\|TRB_\|CC_\|HC_\)' \
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
-    sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p' tools/os/kernel/xhci.omg
+    sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p; /^proc ring_step/,/^}/p' tools/os/kernel/xhci.omg
     cat tools/os/kernel/pcm.omg tools/os/kernel/usb_sound.omg tests/os/usb_around.omg tests/os/usb_sound.omg
 } > "$OS_W/usb_sound.omg"
 sound_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_sound.omg" "$OS_W/usb_sound" 2>&1)
@@ -692,7 +692,8 @@ section "OMG-OS: finding keys, buttons and axes in reports"
     cat tests/raw/lib.omg
     grep -h '^alloc \(UD_\|USB_\(ANSWER\|IS_\)\|XR_\|TRB_\|CC_\|HC_\|CHAN_USB\|XH_SLOT\|UR_CLEAR\|PLACE_MAX\)' \
         tools/os/kernel/usb.omg tools/os/kernel/xhci.omg tools/os/kernel/events.omg
-    sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p' tools/os/kernel/xhci.omg
+    sed -n '/^proc ring_reset/,/^}/p; /^proc trb_put/,/^}/p; /^proc ring_step/,/^}/p' tools/os/kernel/xhci.omg
+    echo 'alloc usb_wanted := 0'
     sed '/^# === Self-Test/,$d' tools/os/kernel/usb_hid.omg
     cat tests/os/usb_around.omg tests/os/usb_hid.omg
 } > "$OS_W/usb_hid.omg"
@@ -708,6 +709,33 @@ else
     assert_contains "and nothing goes wrong when that is damaged" " keys, 0 faults" "$hid_out"
 fi
 
+# === USB Devices for Programs ===============================================
+section "OMG-OS: programs that use USB devices themselves"
+
+# With a controller that is imitated, and rings so short that they often begin again.
+{
+    cat tests/raw/lib.omg
+    printf 'alloc %s\n' 'XH_RING := 48' 'usb_task_slot := 0' 'usb_wanted := 0'
+    grep -h '^alloc \(UD_\|USB_\(FULL\|LOW\|HIGH\|LIMIT_US\|ANSWER\)\|XR_\|TRB_\|CC_\|HC_\|UR_\|CHAN_USB\)' \
+        tools/os/kernel/usb.omg tools/os/kernel/xhci.omg
+    grep -h '^alloc \(E[A-Z]*\|FD_\(FLAGS\|POS\|FILE\)\|O_ACCMODE\|O_RDONLY\|POLL_\(OUT\|ERROR\|HANG_UP\)\) *:=' \
+        tools/os/kernel/fs.omg tools/os/kernel/icmp.omg tools/os/kernel/proc.omg tools/os/kernel/syscall.omg
+    sed -n '/^proc \(ring_[a-z]*\|trb_put\)(/,/^}/p' tools/os/kernel/xhci.omg
+    sed -n '/^proc usb_\(sleep\|endpoint_command\|endpoint_clear\|control\|control_now\|descriptor\|context\|input_[a-z]*\|exponent\|open\|address_again\)(/,/^}/p' \
+        tools/os/kernel/usb.omg
+    sed -n '/^proc cstr_eq\(_omg\)\?(/,/^}/p' tools/os/kernel/hal.omg
+    cat tools/os/kernel/usb_files.omg tools/os/kernel/usb_calls.omg tests/os/usb_around.omg tests/os/usb_files.omg
+} > "$OS_W/usb_files.omg"
+uf_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/usb_files.omg" "$OS_W/usb_files" 2>&1)
+if [ "$(file_magic "$OS_W/usb_files")" != 7f454c46 ]; then
+    fail "tests/os/usb_files.omg builds" "$uf_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/usb_files.omg builds (not run here)"
+else
+    uf_out=$("$OS_W/usb_files" 3000 1 2>&1)
+    assert_contains "transfers at any moment, with errors, and the device is pulled out" $'rounds 3000\n' "$uf_out"
+    assert_contains "nothing is lost, comes twice, or is waited for in vain" "faults 0" "$uf_out"
+fi
 
 # === Filters ================================================================
 section "OMG-OS: filters of sockets"

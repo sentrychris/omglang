@@ -514,6 +514,15 @@ Sound is `pcm.omg` (the cards, each with a ring of samples), `hda.omg` and
 `tests/fixtures/os/usb_card.omg`, which imitates devices for QEMU, and
 `tests/os/usb_sound.omg`, which runs the driver on Linux with damaged ones.
 
+USB devices that a program drives itself (`/dev/bus/usb`) are `usb_files.omg`
+(the transfers), `usb_calls.omg` (Linux's `ioctl` calls) and `usb_tree.omg`
+(`/sys/bus/usb` and news). A program and the USB task work on the same lines of
+transfers, and a device can go at any time, so after a change run
+`tests/os/usb_files.omg` (`tests/os.sh` has the command that builds it) with some
+100,000 rounds: it has a controller that is imitated down to the records in
+its rings. `tests/fixtures/os/uusb.omg` runs on Linux as well, with the device
+that `usb_thing.omg` imitates.
+
 The network is `random.omg`, `pci.omg`, `e1000.omg` and `igb.omg` (Intel),
 `realtek.omg`, `virtio.omg` (what all virtio devices share),
 `virtio_net.omg`, `usb_net.omg` and `usb_rndis.omg` (adapters on USB, which come
