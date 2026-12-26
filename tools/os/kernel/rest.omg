@@ -1,0 +1,328 @@
+# tools/os/kernel/rest.omg
+#
+# The computer at rest (raw-mode x86-64): what Linux calls suspend to idle. All programs
+# stand still, the screen is black, and the processor waits for an interrupt. Nothing is
+# switched off that would have to be set up again, so it goes on within a moment.
+#
+# When that begins and ends is up to the program that has /dev/acpi open (tools/power): it
+# knows about the lid and the battery, and is the only one that goes on running. These are
+# its commands, beside those in acpidev.omg:
+#
+#   rest              write everything to the disks and have all others stand still. EBUSY:
+#                     one of them did not, and they all go on
+#   go on             the end of that. It also comes when the program ends
+#   wake 60           a line "time" after so many seconds, 0: no more
+#
+# and what it can read meanwhile:
+#
+#   key               somebody has pressed a key, or a button of the mouse. Nobody else
+#                     hears of that: it was to wake the computer up
+#   time              the seconds are over
+#   sleep             at any time: somebody has written to /sys/power/state, and waits until
+#                     the program has said "go on", with or without "rest" before it
+#
+# While nobody has anything to do, the clocks that count from the start stand still
+# (clock_stop in timing.omg), and the timer that ticks a hundred times a second is off. So
+# nothing that a program or the kernel waits for runs out, however long it takes. What
+# devices have to say, and the seconds of "wake", make them go on for a moment. They also
+# go on for as long as the program that has asked for the rest waits with an end: what the
+# tables of a notebook do can take a while. For longer times it has "wake".
+
+alloc CHAN_REST        := 56              # everything goes on
+
+alloc rest_by          := 0               # the program that has the others stand still, or 0
+alloc rest_quiet       := 0               # the tick from which on the clocks may stand still
+alloc rest_state       := 0               # REST_CLOCKS, REST_TICKS
+alloc rest_alarm       := 0               # the TSC when "time" is due, or 0
+
+alloc REST_CLOCKS      := 1               # the clocks stand still
+alloc REST_TICKS       := 2               # the timer is off
+
+alloc REST_FIRST       := 100             # ticks before they do so for the first time,
+alloc REST_AGAIN       := 50              # and after a device has said something: what that
+                                          # sets off may need to wait for a moment
+alloc REST_PATIENCE    := 500             # ticks until the last program has to stand still
+alloc REST_NOT_YET     := 1 << 60         # for rest_quiet, while the kernel itself is at it
+
+# What the program has not read yet.
+alloc rest_key         := 0
+alloc rest_time        := 0
+alloc rest_asked       := 0
+
+alloc rest_ends        := 0               # how often it has said "go on"
+alloc rest_was         := 0               # whether the computer was at rest the last time
+
+# === The Programs ===========================================================
+#
+# They stand still like those that have been stopped (jobs.omg), on their way back to
+# ring 3: proc_on_return sees rest_by. Whoever waits in a system call goes on doing that,
+# and stands still when that is over. So nobody has a lock of the kernel then.
+
+# A program that still runs, other than the one that has asked, or 0.
+proc rest_runs() {
+    alloc flags := hal_irq_save()
+    alloc found := 0
+    alloc i := 1
+    loop i < sched_top and found == 0 {
+        alloc s := sched_slot_ptr(i)
+        alloc p := __peek64(s + TASK_PROC)
+        alloc state := __peek64(s + TASK_STATE)
+        if p != 0 and (state == TASK_READY or state == TASK_RUNNING) {
+            if __peek64(p + P_LEAD) != rest_by { found := p }
+        }
+        i += 1
+    }
+    hal_irq_restore(flags)
+    return found
+}
+
+proc rest_begin(p) {
+    if rest_by != 0 { return 0 - EALREADY }
+    # Programs may still be needed for this, those that are filesystems.
+    fs_sync_all()
+    alloc flags := hal_irq_save()
+    rest_by := __peek64(p + P_LEAD)
+    rest_key := 0
+    alloc core := 0
+    loop core < core_count {
+        if core != core_self() { core_ask(core, ASK_LOOK) }
+        core += 1
+    }
+    rest_quiet := pit_ticks + REST_PATIENCE
+    alloc runs := rest_runs()
+    loop runs != 0 and pit_ticks < rest_quiet {
+        sched_wait(CHAN_NONE, 1)
+        runs := rest_runs()
+    }
+    if runs != 0 {
+        rest_by := 0
+        sched_wake(CHAN_REST)
+        ser_puts("[OMG-OS] No rest: program ")
+        ser_dec(__peek64(runs + P_PID))
+        ser_puts(" does not stand still")
+        ser_nl()
+    } else {
+        rest_quiet := REST_NOT_YET              # what follows takes as long as it takes
+    }
+    hal_irq_restore(flags)
+    if runs != 0 { return 0 - EBUSY }
+    # And what they have written since. If the battery runs out, all of it is there.
+    fs_sync_all()
+    rest_dark()
+    rest_quiet := pit_ticks + REST_FIRST
+    return 0
+}
+
+proc rest_end() {
+    alloc was := rest_by != 0
+    if was {
+        rest_quiet := REST_NOT_YET
+        rest_light()
+    }
+    alloc flags := hal_irq_save()
+    rest_by := 0
+    rest_alarm := 0
+    rest_time := 0
+    rest_asked := 0
+    rest_was := was
+    rest_ends += 1
+    sched_wake(CHAN_REST)
+    sched_wake(CHAN_CONSOLE)
+    hal_irq_restore(flags)
+    return was ? 0 : 0 - EINVAL
+}
+
+# In how many seconds the program wants to hear of it.
+proc rest_wake(seconds) {
+    if rest_by == 0 { return 0 - EINVAL }
+    rest_time := 0
+    rest_alarm := seconds == 0 ? 0 : __rdtsc() + seconds * 1_000_000 * tsc_per_us
+    return 0
+}
+
+# Something is pressed that was not: that is for the program, and for nobody else. What
+# comes up again, the others hear: they may know that it was down before.
+proc rest_pressed() {
+    if rest_key == 0 {
+        rest_key := 1
+        acpi_tell()
+    }
+    return 0
+}
+
+# === /sys/power/state =======================================================
+
+proc rest_path(path) {
+    return cstr_eq_omg(path, "/sys/power/state") != 0 and acpi_fadt != 0
+}
+
+proc rest_text(t, path) {
+    return text_say(t, rest_path(path) ? "freeze mem\n" : "[s2idle]\n")
+}
+
+proc rest_put(p, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    if n > 31 { return 0 - EINVAL }
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, n) == 0 { return 0 - EFAULT }
+    __poke8(buf + n, 0)
+    if n > 0 and __peek8(buf + n - 1) == 10 { __poke8(buf + n - 1, 0) }
+    if cstr_eq_omg(buf, "mem") == 0 and cstr_eq_omg(buf, "freeze") == 0 { return 0 - EINVAL }
+    alloc flags := hal_irq_save()
+    alloc before := rest_ends
+    alloc r := acpi_open == 0 ? 0 - ENODEV : 0
+    if r == 0 {
+        rest_asked := 1
+        acpi_tell()
+    }
+    loop r == 0 and rest_ends == before {
+        if called_away(p) != 0 { r := 0 - EINTR } else { sched_wait(CHAN_REST, -1) }
+    }
+    if r == 0 and rest_was == 0 { r := 0 - EBUSY }
+    hal_irq_restore(flags)
+    return r < 0 ? r : n
+}
+
+# === The Screen =============================================================
+
+alloc rest_rows        := 0               # the picture that was there: a pointer for each row
+
+proc rest_dark() {
+    loop screen_drawing != 0 {
+        sched_wait(CHAN_NONE, 1)
+    }
+    # Without the memory for it, the picture stays where it is.
+    if bi_fb_addr == 0 or pmm_free_pages * PAGE_SIZE < 4 * screen_size() { return 0 }
+    alloc rows := kcalloc(bi_fb_h * 8)
+    if rows == 0 { return 0 }
+    alloc y := 0
+    loop y < bi_fb_h {
+        alloc row := kmalloc(screen_row())
+        if row == 0 { return rest_free(rows) }
+        __poke64(rows + y * 8, row)
+        __memcpy(row, phys_to_virt(bi_fb_addr) + y * bi_fb_pitch, screen_row())
+        y += 1
+    }
+    rest_rows := rows
+    y := 0
+    loop y < bi_fb_h {
+        __memset(phys_to_virt(bi_fb_addr) + y * bi_fb_pitch, 0, screen_row())
+        y += 1
+    }
+    return 1
+}
+
+proc rest_light() {
+    if rest_rows == 0 { return 0 }
+    alloc y := 0
+    loop y < bi_fb_h {
+        __memcpy(phys_to_virt(bi_fb_addr) + y * bi_fb_pitch, __peek64(rest_rows + y * 8), screen_row())
+        y += 1
+    }
+    rest_free(rest_rows)
+    rest_rows := 0
+    return 1
+}
+
+proc rest_free(rows) {
+    alloc y := 0
+    loop y < bi_fb_h {
+        kfree(__peek64(rows + y * 8))
+        y += 1
+    }
+    kfree(rows)
+    return 0
+}
+
+# === The Clocks =============================================================
+
+# What the first core does when it has nothing to do while programs stand still.
+proc rest_idle() {
+    alloc flags := hal_irq_save()
+    if rest_state != 0 {
+        # What has just come was late.
+    } elif rest_alarm != 0 and __rdtsc() - rest_alarm >= 0 {
+        rest_alarm := 0
+        rest_time := 1
+        acpi_tell()
+    } elif pit_ticks >= rest_quiet and rest_may_stop() != 0 {
+        clock_stop()
+        if lapic_ticks == 0 { __outb(PIC1_DATA, __inb(PIC1_DATA) | 0x01) }
+        if rest_alarm != 0 {
+            lapic_arm_oneshot(__udiv(rest_alarm - __rdtsc(), tsc_per_us) + 1)
+        } else {
+            lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)
+        }
+        rest_state := REST_CLOCKS | REST_TICKS
+    }
+    hal_irq_restore(flags)
+    # An interrupt that has come before this one instruction has made everything go on, and
+    # the next tick ends it.
+    __hlt()
+    return 0
+}
+
+# Whether the program that has asked for the rest waits for some time to be over.
+proc rest_waits() {
+    alloc i := 1
+    loop i < sched_top {
+        alloc s := sched_slot_ptr(i)
+        alloc p := __peek64(s + TASK_PROC)
+        alloc queue := __peek64(s + TASK_QUEUE) - 1
+        if p != 0 and (queue == QUEUE_TICKS or queue == QUEUE_CYCLES) {
+            if __peek64(p + P_LEAD) == rest_by { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+# Nobody has anything to do, and whatever could change that says so with an interrupt.
+proc rest_may_stop() {
+    if rest_by == 0 or lapic_per_tick == 0 or queue_count(QUEUE_READY) != 0 or usb_says_all() == 0 { return 0 }
+    if rest_waits() != 0 { return 0 }
+    alloc core := 1
+    loop core < core_count {
+        if __peek64(core_row(core) + CO_TASK) < TASK_IDLE_SLOT { return 0 }
+        core += 1
+    }
+    return 1
+}
+
+# The first thing in every interrupt while any of them stands still. The timer that ticks
+# is the first core's: that one has to look after it. 1: that was all.
+#
+# Two interrupts can arrive late, when nobody has anything to do any more: a question from
+# another core, and a core's timer for a task that sleeps. If the question were new, the
+# core that knows it would have been here before it asked. And the time that a task sleeps
+# is not over while the clocks stand still. When they go on, the next tick looks after it.
+proc rest_interrupted(vec) {
+    if (rest_state & REST_CLOCKS) != 0 and (vec == VEC_CORE or (vec == VEC_DEADLINE and core_self() != 0)) {
+        if vec == VEC_CORE {
+            alloc me := core_here()
+            alloc asked := __peek64(me + CO_ASKED)
+            __poke64(me + CO_ASKED, 0)
+            core_do_forget(me, asked)
+        }
+        lapic_write(LAPIC_EOI, 0)
+        return 1
+    }
+    if core_self() == 0 {
+        if lapic_ticks != 0 {
+            lapic_write(LAPIC_DIVIDE, 0x3)
+            lapic_write(LAPIC_LVT_TIMER, LVT_PERIODIC | 32)
+            lapic_write(LAPIC_COUNT, lapic_per_tick)
+        } else {
+            lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)
+            __outb(PIC1_DATA, __inb(PIC1_DATA) & 0xFE)
+        }
+        rest_state := rest_state & (-1 ^ REST_TICKS)
+    } else {
+        core_ask(0, ASK_LOOK)
+    }
+    if (rest_state & REST_CLOCKS) != 0 {
+        rest_state := rest_state & (-1 ^ REST_CLOCKS)
+        clock_goes_on()
+        if vec != VEC_DEADLINE { rest_quiet := pit_ticks + REST_AGAIN }
+    }
+    return 0
+}
