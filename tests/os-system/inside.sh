@@ -50,7 +50,7 @@ say login
 until_said 'button "Programs"'
 say desktop
 if [ -n "$again" ]; then
-    until_said 'button "Volume" = 90 %'
+    until_said 'button "Volume" = 90%'
     say softer
     # How full the battery is: a byte of the second serial port (tests/power/qemu.asl).
     printf '\120' | dd of=/dev/port bs=1 seek=767 conv=notrunc 2> /dev/null

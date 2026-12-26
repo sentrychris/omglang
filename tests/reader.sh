@@ -31,6 +31,9 @@
 #             everything is done with the keys of the display
 #   braille-view   the picture of a display on the screen
 #
+# The voice itself is tried once (speaking.omg): the sound server ends while
+# it speaks, and there is another one later.
+#
 # With READER_KEEP=1 what was heard becomes what is expected: look at the
 # difference before it is committed.
 #
@@ -103,6 +106,33 @@ rd_run() {
         -e 's/[0-9.]+ [kM]B/ROOM/g' -e '/ROOM/s/[0-9]+%/PART/' > "$RD/$1.out"
 }
 
+# rd_soundd, rd_until <line> <file>, rd_speaking: for the voice
+rd_soundd() { "$RD/bin/soundd" --socket "$RD/voice.sock" --out none > "$RD/soundd.out" 2>&1 & }
+rd_until() {
+    local i
+    for ((i = 0; i < 600; i++)); do
+        grep -q -- "$1" "$2" 2> /dev/null && return
+        sleep 0.05
+    done
+}
+rd_speaking() {
+    local server speaking
+    rd_soundd
+    server=$!
+    rd_until listening "$RD/soundd.out"
+    PULSE_SERVER="unix:$RD/voice.sock" "$RD/bin/speaking" > "$RD/speaking.out" 2>&1 &
+    speaking=$!
+    rd_until "it speaks" "$RD/speaking.out"
+    kill $server
+    wait $server
+    rd_until "gone" "$RD/speaking.out"
+    rd_soundd
+    server=$!
+    wait $speaking
+    kill $server
+    wait $server
+}
+
 # rd_check <script> <what it is about>
 rd_check() {
     [ -z "${READER_KEEP:-}" ] || cp "$RD/$1.out" "tests/reader/$1.expected"
@@ -139,6 +169,8 @@ else
         rd_build songs tests/reader/songs.omg &
         rd_build stand_in tests/braille/stand_in.omg &
         rd_build user tests/braille/user.omg &
+        rd_build soundd tools/desktop/sound/soundd.omg &
+        rd_build speaking tests/reader/speaking.omg &
         wait)"
     cp tests/desktop-shell/do.sh "$RD/bin/"
 
@@ -158,6 +190,7 @@ else
         for (i = 0; i < 14000; i++) print "<p>Line " i " has some words in it that nobody needs to hear at all, not even once." (i == 9000 ? " <a href=\"#\">Here</a> it ends." : "")
     }' > "$RD/long.html"
     rd_run long "$RD/bin/browser" "$RD/long.html" &
+    rd_speaking &
     reader=false rd_run kept "$RD/bin/gallery" &
     rd_run spy "$RD/bin/gallery" &
     rd_run trouble "$RD/bin/omg-shell" &
@@ -184,6 +217,8 @@ else
     rd_check kept "what the keys have changed stays, also where it cannot be written down"
     rd_check tongues "the reader speaks the language of the desktop, also when that changes"
     rd_check foreign "a page in another language, and words of a third one in it"
+    assert_eq "the voice goes on when there is a sound server again" \
+        $'it speaks\nthe sound is gone\nit speaks again\nall is said\nand the sound is let go' "$(cat "$RD/speaking.out" 2>&1)"
     rd_check trouble "a program that hangs, a full disk, what is on it, a battery"
     rd_check braille "a text, read and written on a Braille display"
     assert_eq "... and what was written is in the file" "all is well. Or 12? little " "$(sed -n 3p "$RD/braille/letter")"
