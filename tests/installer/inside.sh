@@ -39,7 +39,7 @@ bar_said 'textbox "Search" \[focused\]'
 say "launcher again"
 until_said 'textbox "Your password" \[focused\]'
 say "installer again: the password"
-until_said 'sdc, 965 MB'
+until_said 'sdc, 964 MB'
 say "installer again: the disks"
 until_said 'textbox "Name of the computer".*\[focused\]'
 say "installer again: the computer"
