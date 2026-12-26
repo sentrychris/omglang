@@ -7,20 +7,14 @@ of the OMG desktop. It needs nothing but OMG: no C, no system library.
 | File | What it is |
 | ---- | ---------- |
 | [`canvas.omg`](canvas.omg) | A picture to draw into: rectangles, text, other pictures, gradients, a clip. Saves PNG files |
-| [`font.omg`](font.omg) | Fonts: finding them, how wide a text is, letters as pictures, lines of text of any direction |
-| [`truetype.omg`](truetype.omg) | Reads TrueType and OpenType files |
+| [`font.omg`](font.omg) | TrueType and OpenType fonts: finding and reading them, how wide a text is, letters as pictures |
 | [`cff.omg`](cff.omg) | The outlines of most `.otf` files, and of many icon fonts |
 | [`slide.omg`](slide.omg) | Fonts with a sliding weight: how points and widths change between light and heavy |
 | [`woff.omg`](woff.omg) | The fonts that web pages bring along, WOFF and WOFF2 |
-| [`shaping.omg`](shaping.omg) | Which outlines a font takes for a word, and where they go: letters that join, marks on letters |
-| [`syllables.omg`](syllables.omg), [`order.omg`](order.omg) | For scripts such as those of India: where the syllables of a text are, and the order in which their letters are drawn |
-| [`bidi.omg`](bidi.omg) | The order of a line in which some parts run from right to left |
-| [`unicode.omg`](unicode.omg) | What Unicode says about characters. Its tables, `unicode_data.omg` and `syllables_data.omg`, are made by [`make_unicode.omg`](make_unicode.omg) |
-| [`words.omg`](words.omg) | Where words begin in Thai, Lao, Khmer and Burmese. Its list, `fonts/words.data`, is made by [`make_words.omg`](make_words.omg) |
 | [`shape.omg`](shape.omg) | From curves to pixels with smooth edges, and blurring for shadows |
 | [`symbols.omg`](symbols.omg) | Pointers and the marks of a window's buttons, sharp at every scale |
 | [`image.omg`](image.omg) | Reads PNG, JPEG, GIF and WebP files, animated GIFs too (`Film`), turns photographs as the camera was held (`upright`), and scales pictures |
-| [`jpeg.omg`](jpeg.omg), [`webp.omg`](webp.omg), [`vp8.omg`](vp8.omg) | What it reads JPEG and WebP files with. `jpeg.eighth` gives a large picture at an eighth of its size, without needing the memory for all of it; `vp8.omg` is also half of the [decoder for films](../../docs/10-video.md#decoding-vp8) in VP8 |
+| [`jpeg.omg`](jpeg.omg), [`webp.omg`](webp.omg) | What it reads JPEG and WebP files with |
 | [`png.omg`](png.omg) | Packs a picture into a small PNG file |
 | [`fonts/`](fonts/README.md) | The fonts that come with OMG |
 
@@ -78,62 +72,16 @@ A text is a list of Unicode numbers; `utf8.cps("...")` in
   it: `["wght", 100, 400, 900]` is the weight from 100 to 900, usually 400.
   Values outside of that are moved to the nearest. For any other font `at`
   gives the face back, so nobody has to ask first.
-- `font.measure`, and `font.fit` (a text cut short with an ellipsis).
+- `font.measure`, `font.places` (where each letter starts: for a caret
+  or a selection), `font.fit` (a text cut short with an ellipsis).
   `f.asc`, `f.desc` and `f.line` are the pixels above the baseline,
   below it, and from one line to the next.
 
-### Every language
-
-`canvas.write`, `canvas.text`, `font.measure` and `font.fit` take text of
-any script. Arabic and Hebrew run from right to left and numbers in them
-from left to right, letters of Arabic join, and marks go to their place
-on a letter. In the scripts of India, Khmer, Burmese and about seventy
-others a vowel may stand before the consonant that it is spoken after, and
-consonants melt together. So where a character stands depends on the rest of the line,
-and a program with a caret, a selection or a mouse asks for the line:
-
-```omg
-alloc l := font.line(f, list, 0, length(list), font.AUTO)
-canvas.line(l, x, y, color)       # color: a number, or a proc that gives that of character i
-font.caret(l, i)                  # where a caret before character i stands
-font.index_at(l, px)              # the place in the text next to px
-font.spans(l, a, b)               # the characters a to b: pieces [left, right]
-```
-
-Where the whole window runs from right to left, `canvas.mirror(true)` counts
-x from the right edge for everything that is drawn. The toolkit
-[does that by itself](../ui/README.md#from-right-to-left).
-
-`font.AUTO` takes the direction from the first letter. For a text that is
-broken into several lines, `font.paragraph` looks at all of it and
-`font.part_line` gives one of its lines; `font.wrap` says where they end.
-`unicode.breaks` says where a caret may stop: a letter with its marks is one character for a reader.
-
-Thai, Lao, Khmer and Burmese are written without spaces between words.
-`words.omg` cuts them, with a list of 179,000 words, and `font.wrap`, the
-browser and the text fields use it: a line ends between two words, and a
-double click takes one. On the Universal Declaration of Human Rights it
-finds 99 % of the places that Chromium's lists find in Thai and 95 % in
-Burmese; in Lao and Khmer it keeps more compounds in one piece.
-
-Emoji are pictures in colours, and one step for a caret, however many
-characters they are: a family, a flag, a hand with a colour of skin.
-`canvas.over` and `font.glyph` have to do with them too: a sixth item in
-a coverage map is its colours. Signs that are older than emoji, such as
-U+263A, are letters unless U+FE0F follows (`unicode.as_picture`).
-
-Text without such letters takes the short way, and is as fast as it
-would be without all this.
-
-What is compared with what: [tests/draw/README.md](../../tests/draw/README.md).
-
-### Where the fonts are
-
 A program looks for the fonts in the folder that `OMG_FONTS` names, in
-`fonts` beside itself, in `tools/draw/fonts` of the repository around it, in
-`/usr/share/fonts/omg` and `/usr/local/share/fonts/omg`, and only then
-around the place where it was built and the folder it was started from,
-which could be anybody's. Where it finds none it takes the system's. With `OMG_FONTS` set, `pick()` takes fonts
+`fonts` beside itself or in the folder it was started from, in
+`tools/draw/fonts` of the repository around either, and in
+`/usr/share/fonts/omg` and `/usr/local/share/fonts/omg`. Where it finds
+none it takes the system's. With `OMG_FONTS` set, `pick()` takes fonts
 from there only.
 
 ## Pictures as bytes
@@ -146,21 +94,9 @@ over bytes: a pointer, a shadow.
 
 ## Limits
 
-- No hinting.
-- Han characters have the shapes of China in every language, and there is
-  no writing from top to bottom.
-- Ligatures of Latin ("fi") are not used, and Arabic needs a font with
-  OpenType's tables, which all have had since about 2005.
-- Javanese and a few others have no spaces between words, and nothing here
-  knows their words: a line ends where a syllable begins. For Thai, Lao,
-  Khmer and Burmese there is a list of words, but none of names, and none
-  that says which of two ways to read a text is the likelier.
-- Nobody who reads the scripts of India and South East Asia every day has
-  looked at them here yet. They are the same as HarfBuzz draws them.
-- Colours in fonts are read from the tables COLR (version 0) and CPAL.
-  Fonts whose emoji are photographs or SVG (CBDT, sbix, SVG) or have
-  gradients (COLR version 1) cannot be used. The emoji of Unicode 18 are
-  not in our font.
+- No hinting, no ligatures, no text from right to left, no marks placed
+  by the font's rules.
+- Colour letters (emoji) are drawn in one colour, if a font has them.
 - `shape.cover` makes maps of up to 4,000 x 4,000 pixels, and nothing
   for larger ones.
 
@@ -168,9 +104,6 @@ over bytes: a pointer, a shadow.
 
 Built, on one core of a shared cloud machine (December 2026): about
 30,000 lines of 54 letters a second into a canvas, and 5 to 7 ms to copy
-1000 x 800 pixels to bytes. A line of Arabic as long takes half a
-millisecond the first time, one of Hindi 1 and one of Burmese 2, and as
-little as a Latin one after that, because the last 300 lines of each font
-are kept.
+1000 x 800 pixels to bytes.
 
 Tests: `tests/run.sh draw` ([`tests/draw/`](../../tests/draw/README.md)).

@@ -260,23 +260,6 @@ if [ "$(br fonts)" = "found" ]; then
     assert_eq "... and so is one with text, in our own fonts" \
         "91c32c7c68b9226ff628ffa2326242c842679bb2268f8ea0d0911ad00a8cabf4" "$(br sum "$BR_W/text.png")"
 
-    assert_eq "selected text stays where it is, in colours of high contrast" \
-        "letters, 0 points of them gone, 0 where there were none" "$(OMG_FONTS=tools/draw/fonts br marked tests/browser/pages/marked.html 500)"
-
-    # Text that runs from right to left, or both ways.
-    assert_eq "letters stand where Chromium puts them, in text of both directions" \
-        "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser)"
-    assert_eq "... and so they do three times as large" \
-        "$(tr -d '\r' < tests/browser/want/ways.txt)" "$(br ways tests/browser/ways.txt tests/browser 3)"
-    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/ways.html --page-only --size 420x700 \
-        --screenshot "$BR_W/ways.png" >/dev/null 2>&1
-    assert_eq "Hebrew, Arabic and Thai are painted to the same pixels everywhere" \
-        "54580f32e86177b13e6d575593fd9fbba7c3ee88f692d93c58be8be9aba28453" "$(br sum "$BR_W/ways.png")"
-    OMG_FONTS=tools/draw/fonts "$BR_W/browser" tests/browser/pages/scripts.html --page-only --size 480x640 \
-        --screenshot "$BR_W/scripts.png" >/dev/null 2>&1
-    assert_eq "... and so are Hindi, Khmer, Burmese and others" \
-        "c49cb06579a3eec671f7f02eaa3c7fc2832ebf8d778c383081f72a84d8b74a01" "$(br sum "$BR_W/scripts.png")"
-
     "$BR_W/browser" tests/browser/pages/dom.html --screenshot "$BR_W/dom.png" >/dev/null 2>&1
     assert_eq "a page with text is drawn (the window as a PNG file)" "89504e47" \
         "$(head -c 4 "$BR_W/dom.png" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
@@ -379,71 +362,6 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-events.txt)" "$(br_page tests/browser/pages/js/events.html)"
     assert_eq "which scripts run, and when, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-turns.txt)" "$(br_page tests/browser/pages/js/turns.html)"
-    # without a mouse: Tab, Enter, Space and arrows, and :focus in styles
-    br_keys="$(tr '\n\r' '  ' < tests/browser/pages/js/keys.txt)"
-    assert_eq "Tab goes where it goes in Chromium, and keys do the same there" \
-        "$(tr -d '\r' < tests/browser/want/js-keys.txt)" \
-        "$(br_page --page-only --size 1000x600 --keys "$br_keys" tests/browser/pages/js/keys.html)"
-    assert_eq "text that is found: the keyboard goes on from there" "focus a2
-focus a4" "$(br_page --keys "Control+f B O L D Escape" tests/browser/pages/js/keys.html | grep '^focus')
-$(br_page --keys "Control+f m a i n Space p a r t Escape Tab" tests/browser/pages/js/keys.html | grep '^focus')"
-    assert_eq "scripts and autofocus: who gets the keyboard is who gets it in Chromium" \
-        "$(tr -d '\r' < tests/browser/want/js-focus.txt)" \
-        "$(for br_part in "" "#main" "#plain"; do br_page --page-only --size 1000x600 "$BR_AT/page/focus.html$br_part"; done)"
-    assert_eq "a line is as high as the fonts of all its letters want, as in Chromium" \
-        "$(tr -d '\r' < tests/browser/want/js-heights.txt)" \
-        "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 700x700 tests/browser/pages/js/heights.html)"
-    br_chosen() {
-        OMG_FONTS=tools/draw/fonts br_page --page-only --size "$1" --keys "$(tr '\n\r' '  ' < "tests/browser/pages/js/$2.txt")" "tests/browser/pages/js/$2.html"
-    }
-    assert_eq "what the mouse and the keys select, in a page and in its fields, and what is copied, cut and pasted" \
-        "$(tr -d '\r' < tests/browser/want/js-choose.txt)" "$(br_chosen 1000x600 choose)"
-    # In two halves: a command line of Windows has room for 32,767 characters.
-    br_edges() {
-        local br_part
-        for br_part in 1,318p 319,636p; do
-            OMG_FONTS=tools/draw/fonts br_page --page-only --size 1000x600 \
-                --keys "$(sed -n "$br_part" tests/browser/pages/js/edges.txt | tr '\n\r' '  ') Home" tests/browser/pages/js/edges.html
-        done | tr '\n' ' ' | tr -s ' '
-    }
-    assert_eq "the mouse selects as in Chromium in lines that go both ways" \
-        "$(tr '\n\r' '  ' < tests/browser/want/js-edges.txt | tr -s ' ')" "$(br_edges)"
-    # here Chromium has the empty line behind the paragraph too
-    assert_eq "three clicks take a paragraph, four put the caret there again" 'click 3 Select me:0 Select me:58 forward "Select me, please: don'"'"'t stop at 3,141.59 here (or there)."
-click 4 Select me:24 Select me:24 none ""' \
-        "$(OMG_FONTS=tools/draw/fonts br_page --page-only --size 1000x600 --keys "$(for br_part in 1 2 3 4; do echo "down:300,23 up:300,23"; done | tr '\n' ' ')" tests/browser/pages/js/choose.html | tail -n +3)"
-    br_ranges() {
-        for br_part in select ranges; do
-            OMG_FONTS=tools/draw/fonts br_page --page-only --size 600x700 "$@" "tests/browser/pages/js/$br_part.html"
-        done
-    }
-    assert_eq "scripts select, and ranges stay where they were in a document that changes, as in Chromium" \
-        "$(cat tests/browser/want/js-select.txt tests/browser/want/js-ranges.txt | tr -d '\r')" "$(br_ranges)"
-    assert_eq "... and when memory is collected at every chance" \
-        "$(cat tests/browser/want/js-select.txt tests/browser/want/js-ranges.txt | tr -d '\r')" "$(br_ranges --collect-always)"
-    # Chinese, Japanese and Korean (tools/typing): in fields, never in one for
-    # a password, and in the bar that looks for text. The list is open when
-    # the picture is taken.
-    br_writes() {
-        echo "-- $1"
-        XDG_DATA_HOME="$BR_W/${3:-words}" br_page ${4:-} --write-with "$1" --keys "$2" --size 700x500 --screenshot "$BR_W/compose.png" tests/browser/pages/js/compose.html
-    }
-    assert_eq "what a page hears of text from an input method" \
-        "$(tr -d '\r' < tests/browser/want/js-compose.txt)" \
-        "$(br_writes jp-us "Tab Home Right Right n e k o Space Enter , Tab a"
-           br_writes cn "Tab Tab Tab Home n i h a o Space w o Escape x i"
-           br_writes kr "Control+f g k s r n r d j Escape Tab"
-           br_writes de "Tab End Control+. k a t z e Down Enter x")"
-    br_writes de "Tab End Control+. k a t z e Down Enter x" private-words --private >/dev/null
-    assert_eq "... and what is chosen is remembered, but not from a private window" "signs.txt | " \
-        "$(cd "$BR_W/words/omg/typing" && echo *) | $(find "$BR_W/private-words" -type f 2>/dev/null)"
-    # pages twice as large in a window twice as large
-    assert_eq "scripts measure the same on a page that is enlarged" \
-        "$(tr -d '\r' < tests/browser/want/js-dom.txt)
-$(tr -d '\r' < tests/browser/want/js-events.txt)" \
-        "$(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/dom.html)
-$(br_page --page-only --size 2176x1436 --zoom 2 tests/browser/pages/js/events.html)"
-
     # the test server hands the page out, so that its scripts may ask
     # the same server for more
     assert_eq "fetch, XMLHttpRequest, cookies and added scripts as in Chromium" \

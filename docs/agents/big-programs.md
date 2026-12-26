@@ -40,11 +40,9 @@ General rules for all of them:
 | `tools/lib/lzo.omg` | unpacks LZO1X, which btrfs has |
 | `tools/lib/aes.omg`, `xts.omg`, `cbc.omg`, `argon2.omg`, `pbkdf2.omg`, `sha256.omg` | what encrypted disks need. For files and passwords of our own use `std/crypto` and `tools/lib/crypt.omg` |
 | `tools/lib/charset.omg` | about 60 character sets to Unicode and back, a piece at a time. `charset_tables.omg` is made by `make_charsets.omg` |
-| `tools/lib/charset_guess.omg` | which old character set a text without a mark is in, for the editor and the names in zip files. `charset_letters.omg` is made by `make_letters.omg` |
 | `tools/lib/kinds.omg` | what a file is by its bytes: words for people, and a mime type |
 | `tools/lib/own.omg` | how a program starts itself once more, for a second process that does the long or risky part |
 | `tools/lib/keep.omg` | names and values on the disk that survive a crash and that several running programs share; only the owner can read them |
-| `tools/lib/shared.omg` | where the files are that come with programs, such as fonts: what belongs to the system comes before folders that can be anybody's |
 | `tools/test-all.omg` | runs the small tools once, cross-platform on Linux and Windows (cleans up its scratch dir) |
 
 Suite: `tests/run.sh tools`. More in `tools/README.md`.
@@ -87,28 +85,15 @@ read by the built one and back).
 
 ## Video and sound: `tools/video/`
 
-- `film.omg` opens any film and hands out packets; behind it `mp4.omg` (MP4 and
-  MOV, also in pieces) and `mkv.omg` (Matroska, WebM). `words.omg` reads
-  subtitles, `tools/audio/packets.omg` the sound of a track, `colour.omg` makes
-  pixels of a picture. `h264.omg` (H.264 Baseline, Main and High decoder, 8-bit
-  4:2:0 progressive, bit-exact with ffmpeg), `vp8.omg` (VP8, bit-exact with libvpx;
-  the half of it that WebP pictures need too is `tools/draw/vp8.omg`), `vp9.omg` (VP9 with
-  8 bits, bit-exact with libvpx, in five files `vp9*.omg`), `decoder.omg` (all
-  of them used in one way), `team.omg` (the same on several
-  processors: copies of the program that share the pictures; whatever changes the
-  books of `h264.omg` has to do so in all of them alike, also for pictures that they do
-  not decode), `aac.omg` (AAC-LC), `play.omg` (a simple player in one file),
-  `mp4info.omg` and `aacinfo.omg` (checksums per picture or per block of sound).
-- Uses byte lists heavily; `bytes_copy` for motion compensation. The loops over
-  samples take eight at a time, and they are fast only if the compiler joins the
-  eight loads and stores: it does if it is certain that the list is a byte list and
-  the place an Int, all of it on one line, no offset negative. What comes out of a
-  dict is never certain, so planes and tables are lists of the module that begin as
-  `bytes_repeat(0, 0)`, or parameters.
+- `mp4.omg` (MP4 index and samples; no fragmented MP4), `h264.omg`
+  (H.264 Baseline, Main and High decoder, 8-bit 4:2:0 progressive,
+  bit-exact with ffmpeg), `aac.omg` (AAC-LC), `play.omg` (the player:
+  window, sound, keys), `mp4info.omg` and `aacinfo.omg` (checksums per
+  picture or per block of sound).
+- Uses byte lists heavily; `bytes_copy` for motion compensation.
 - Checking a change: decoding is exact, so `mp4info.omg --frames`
   must match ffmpeg's frame CRCs. Fixtures and their checksums are in
-  `tests/video/`, whose README says how to make random clips and how to see
-  whether they would notice a mistake; `tests/run.sh video` runs them, plus the window and
+  `tests/video/`; `tests/run.sh video` runs them, plus the window and
   sound when Xvfb and PulseAudio exist.
 - A window without a screen: `Xvfb :99 -screen 0 1024x768x24 &`, then
   `DISPLAY=:99 ./play clip.mp4`. Sound without speakers: a PulseAudio
@@ -132,8 +117,7 @@ read by the built one and back).
 
 - `soundd.omg` (connections and commands), `wire.omg` (PulseAudio's
   packets), `mixer.omg` (streams, rates, volumes), `out.omg` (where the
-  sound goes), `cards.omg` (which card is played on, and what is kept of
-  each), `client.omg` and `volume.omg` (see and set volumes, choose a card).
+  sound goes), `client.omg` and `volume.omg` (see and set volumes).
 - It answers what `os_snd_*` in `src/runtime/x64/linux.omg` sends. A new
   command there needs an answer here.
 - No socket is ever waited for, and nothing in the loop may take longer
@@ -156,22 +140,6 @@ read by the built one and back).
   says where POSIX leaves the answer open. For more random scripts than
   the suite has time for, see
   [`tests/shell/README.md`](../../tests/shell/README.md).
-
-## SSH: `tools/ssh/`
-
-- `lib/link.omg` is the protocol without sockets, for both sides, so tests can
-  sit in between; `lib/channels.omg` the streams in one connection;
-  `lib/session.omg` joins them to sockets, pipes and terminals in one
-  `tcp_poll`. Nothing in there may wait for one thing only.
-- `sshd.omg` listens and forks; `lib/server.omg` is one connection and runs as
-  root. Whatever it starts for somebody goes through its `start()`, which
-  gives up root's rights.
-- Names and texts of the other side are bytes that may hold anything:
-  `wire.harmless()` before they go to a terminal or a log.
-- The reference is OpenSSH, also for options, exit codes and files. What is
-  not done is refused with a message and not passed over in silence.
-- Checking a change: `tests/run.sh ssh os-ssh`. With `openssh-server`
-  installed the first one also runs both ways against it.
 
 ## Web browser: `tools/browser/`
 
@@ -226,41 +194,13 @@ Things to know before changing it:
 - Docs, including the full list of what is and is not supported:
   [`docs/11-browser.md`](../11-browser.md).
 
-## Packages: `tools/pkg/`
-
-`omg-pkg`: packages for projects, and programs to install. The guide is
-[`docs/13-packages.md`](../13-packages.md), the reasons are in
-[decision record 11](../adr/0011-packages.md).
-
-| File | What it does |
-| ---- | ------------ |
-| `pkg.omg` | the command line; nothing else prints |
-| `home.omg` | which `omg` and which sources a person has; what the command line and the window share |
-| `names.omg`, `version.omg`, `manifest.omg` | what may be called how, versions, reading and changing `omg.toml` |
-| `archive.omg` | packing, and reading archives that nobody vouches for |
-| `signify.omg`, `../lib/ed25519.omg` | keys and signed files as OpenBSD's `signify` has them |
-| `source.omg`, `publish.omg` | using a source, and running one |
-| `resolve.omg`, `project.omg` | which versions; `omg.lock` and `packages/` |
-| `programs.omg` | installing, upgrading, taking away |
-
-- What comes from outside goes through `names.path_fault` before it is a
-  path, and through `names.printable` before it is on a terminal.
-- Nothing that somebody made is overwritten. What `omg-pkg` put there it
-  knows by its hash (`packages/NAME/.omg-package`,
-  `share/omg-pkg/NAME.toml`).
-- An archive is the same bytes for the same files, forever: published
-  hashes depend on it. A change in `archive.pack` or in
-  `tools/lib/deflate.omg` gives other hashes to what is packed from then
-  on, so `publish` of an unchanged version would be refused.
-- Suite: `tests/run.sh pkg`.
-
 ## Drawing library: `tools/draw/`
 
 Fonts, shapes and pictures for every program with a window: `canvas.omg`
 (what is drawn into), `font.omg`, `shape.omg` (curves to pixels),
 `symbols.omg` (pointers, window buttons), `image.omg` (PNG and GIF; JPEG
-and WebP have files of their own), and `fonts/` with Inter, Liberation,
-Noto for other scripts and signs, and Twemoji. Start with
+and WebP have files of their own), and `fonts/` with Inter and
+Liberation. Start with
 [its README](../../tools/draw/README.md).
 
 - **The browser must go on painting the same pixels.** It uses
@@ -290,13 +230,7 @@ of it. Use it for new programs instead of drawing buttons by hand.
   `choose()` does, as when the user chooses.
 - Sizes in fields are for a scale of 1. What is drawn goes through
   `theme.px()`, colours come from `theme.color`, and never from a
-  number in a widget. With high contrast (`theme.now.strong`) a shade is
-  not enough: it needs a line around it.
-- Whatever can be used with the mouse can be used with the keys, and has
-  a `name`, a `role` and `states()` that say all that eyes would see. A
-  screen reader reads them to people
-  ([how](../../tools/ui/README.md#for-who-does-not-see-it)), so an empty
-  name is a fault like a missing picture.
+  number in a widget.
 - Suite: `tests/run.sh ui`. It opens no window: it hands `Window.handle`
   the events and reads `Window.outline()`. A change that is meant to
   change how things look has to change `tests/ui/pictures.txt`
@@ -374,150 +308,7 @@ bin/omg --build tools/desktop/shell/shell.omg omg-shell
   windows are the toolkit's; `shell/host.omg` puts them on the screen.
 - A program for the launcher needs a `.desktop` file; those that come
   with OMG OS go to `tools/desktop/usr/share/applications`.
-- What programs tell the screen reader (`_OMG_ACCESS`, `_OMG_WHOLE`) and
-  the magnifier (`_OMG_FOCUS`) is secret: `server/reader.omg` decides who
-  may read it. A new property of that kind is added to its list. The
-  reader alone may type for the user (`_OMG_TYPE`).
-- What the reader says is decided in one place, `reader/words.omg`, and
-  every line of it is tested: `tests/run.sh reader`
-  ([how](../../tests/reader/README.md)).
-- Suites: `tests/run.sh desktop desktop-shell reader`.
-
-## The voice: `tools/speech/`
-
-What the screen reader speaks with
-([its README](../../tools/speech/README.md)).
-
-- `english_data.omg` is written by `make_english.omg`; a word that is
-  said wrongly goes into `OURS` in `english.omg`.
-- Text is read as people say it in `text.omg`; every rule there has a
-  line in `tests/speech/texts.txt`.
-- A change to `phones.omg`, `tune.omg` or `synth.omg` passes the suite as
-  long as there is sound. Whether it can be understood is measured by
-  hand, before and after: `tests/speech/hear.py`.
-- Suite: `tests/run.sh speech`.
-
-## Braille: `tools/braille/`
-
-Texts in Braille and back, and displays on USB
-([its README](../../tools/braille/README.md),
-[ADR 35](../adr/0035-braille-displays.md)). The screen reader uses it:
-`reader/fingers.omg` decides what a display shows, `reader/keys.omg` what
-its keys mean.
-
-- `codes/` has a file for each language. The rules are facts; the tables
-  of liblouis are under the LGPL and may be compared with, not copied.
-- `typing.omg` has no tables of its own: a reading of cells counts when
-  `braille.omg` writes it with the same cells. A mistake in what comes
-  back is mostly one of the order in which readings are tried.
-- Devices are imitated by `tests/braille/things.omg`. A new kind of
-  display goes in there as well, with everything that it does oddly.
-- What a user does with a display is a script of the suite `reader`, with
-  the steps of `tests/braille/user.omg`.
-- Suites: `tests/run.sh braille reader`.
-
-## Input methods: `tools/typing/`
-
-Chinese, Japanese, Korean, Vietnamese, Amharic and Tamil99 from the keyboard
-([its README](../../tools/typing/README.md),
-[ADR 21](../adr/0021-input-methods-in-the-program.md)).
-
-- A method knows nothing of windows; `tools/ui/typing.omg` shows what it
-  has, and `tools/browser/compose.omg` stands in for a window in the
-  browser. The window server only says which method is on.
-- Emoji and signs by their names (Ctrl+.) are a method as well,
-  `signs.omg`. The voice says what `names.omg` calls them.
-- `data/*.words` are written by `make_pinyin.omg`, `make_kana.omg` and
-  `make_signs.omg` from files that are not here; the top of each says where to get them. Every
-  source has a line in `data/LICENSES.txt`. Nothing under a share-alike
-  licence goes in.
-- A change to how a text is chosen passes the suite as long as the lists
-  hold. Whether it is better is measured by hand:
-  `tests/typing/measure.omg`.
-- Never let a test touch the words of whoever runs it: set
-  `XDG_DATA_HOME`.
-- Suites: `tests/run.sh typing ui`, and `desktop-shell`, `browser` and
-  `reader` for the scripts and the page.
-
-## Other languages: `tools/lang/`
-
-The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
-[ADR 26](../adr/0026-the-desktop-in-other-languages.md)).
-
-- A new text for people needs nothing where it goes straight into a label,
-  a button, a menu or a title of the toolkit. Put together, it goes through
-  `say.fill` or `say.many`, never an f-string.
-- After any change of a text run `omg tools/lang/collect.omg`, and translate
-  what is new in the 18 files `tools/lang/data/*.po`. The suite `lang` fails
-  until you do. Texts that were changed are new ones; the old ones stay in
-  the file, marked with `#~`.
-- Text that is not looked up where it stands needs a comment `# say these`;
-  `collect.omg --rest` lists what may have been forgotten.
-- Compare with an English text only before it is looked up: a program that
-  checks `label.text == "None"` is wrong in German.
-- Tests set `OMG_LANGUAGE=en` (`tests/lib.sh` does), or they depend on who
-  runs them.
-- A widget counts x in the direction of reading, and says when it does not:
-  [the toolkit](../../tools/ui/README.md#from-right-to-left).
-- Suites: `tests/run.sh lang ui`, and `desktop-shell` for the shell.
-
-## Tasks at set times: `tools/cron/`
-
-- `crond.omg` is the service, `table.omg` reads a crontab and says when a line
-  comes next, `moment.omg` reads the times of `at`. The commands are in
-  `tools/unix/` and talk to it over a socket.
-- `tests/run.sh cron` gives the service a clock that stands still until the
-  script moves it. Whatever has to do with time is tested that way, not by
-  waiting.
-- It runs as root, so it opens no file of a user: `tools/lib/theirs.omg`.
-- Docs: its [`README.md`](../../tools/cron/README.md).
-
-## The editor vi: `tools/vi/`
-
-- One record in `state.omg` is what all parts share. The text changes only through
-  `set`, `add` and `cut` of `text.omg`, or `u` and the marks go wrong.
-- When a key or a command does something else than people expect, look at what vim
-  does, add the line to `tests/vi/cases.txt` or `commands.txt`, and then repair it.
-  `tools/vi/README.md` lists what is different on purpose.
-- `tests/unix/terminal.omg` is a person at a terminal: use it for every program
-  that takes the whole screen.
-- Suite: `tests/run.sh vi`.
-
-## git: `tools/git/`
-
-- The git of the machine is the judge: `tests/git.sh --system NAME` plays a script
-  with it and with ours. Before repairing something, write such a script; one line is
-  one bash, and only the folder stays from line to line.
-- Read `NAME.differs` before you commit it. It is for words of our own and for
-  places where git 2.43 is wrong, not for what is not done yet.
-- Never copy from git's source or its tests: they are under the GPL. Its formats
-  and protocols are described in its documentation.
-- An option that is not known has to be refused. Taking it in silence was the mistake
-  found most often.
-- Building it takes `omg` ten seconds. `omg --check tools/unix/git.omg` is quick.
-- Suite: `tests/run.sh git`.
-
-## Tasks at set times: `tools/cron/`
-
-- `crond.omg` is the service, `table.omg` reads a crontab and says when a line
-  comes next, `moment.omg` reads the times of `at`. The commands are in
-  `tools/unix/` and talk to it over a socket.
-- `tests/run.sh cron` gives the service a clock that stands still until the
-  script moves it. Whatever has to do with time is tested that way, not by
-  waiting.
-- It runs as root, so it opens no file of a user: `tools/lib/theirs.omg`.
-- Docs: its [`README.md`](../../tools/cron/README.md).
-
-## The editor vi: `tools/vi/`
-
-- One record in `state.omg` is what all parts share. The text changes only through
-  `set`, `add` and `cut` of `text.omg`, or `u` and the marks go wrong.
-- When a key or a command does something else than people expect, look at what vim
-  does, add the line to `tests/vi/cases.txt` or `commands.txt`, and then repair it.
-  `tools/vi/README.md` lists what is different on purpose.
-- `tests/unix/terminal.omg` is a person at a terminal: use it for every program
-  that takes the whole screen.
-- Suite: `tests/run.sh vi`.
+- Suites: `tests/run.sh desktop desktop-shell`.
 
 ## The first program of OMG OS: `tools/init/`
 
@@ -533,60 +324,6 @@ Process 1 and the `service` command
 - Something that has to run in the background on OMG OS gets a file in
   `/usr/lib/services`, not a line of code in the kernel.
 
-Names on the network ([`tools/names/`](../../tools/names/README.md)):
-
-- `service.omg` and what is below it never touch a clock or a socket. They
-  ask `world`, which is `real.omg` in the program and a made-up network in
-  the tests (`tests/names/world.omg`), where a minute is over at once. A new
-  idea goes there first.
-- What comes from the network is read by the process without rights.
-  `front.omg`, which is root, must not look into a message.
-- An answer from the network counts only from this network, and never leads
-  to an address of this computer itself (`address.omg`, `is_near`, `is_self`).
-- The kernel sees that the service runs by the socket at 127.0.0.53:53
-  (`dns_own` in `dns.omg`). Nothing has to be told to it.
-- Suite: `tests/run.sh names`; between two machines with OMG OS `os-net`.
-
-The time from the network ([`tools/timed/`](../../tools/timed/README.md)):
-
-- `service.omg` and what is below it never touch a clock or a socket. They
-  ask `world`, which is `real.omg` in the program and a made-up network and
-  computer in the tests (`tests/timed/world.omg`), where a day takes
-  milliseconds. A new idea goes there first.
-- Everything is measured against `raw`, the counter that nobody sets or
-  steers, never against the clock that it is changing.
-- A machine in a test must not ask servers in the world. Give its disk an
-  `/etc/time.toml` with a server of the test, or give it no network.
-- Suite: `tests/run.sh timed`; on OMG OS itself `os-net` and `os-system`.
-Printing ([`tools/print/`](../../tools/print/README.md)):
-
-- What a printer sends is not to be trusted: values are read with `ipp.first` and
-  `ipp.some`, which look at the type, and never by `[0]`. `parts.omg` feeds it
-  thousands of damaged answers.
-- Only the sender writes `job.json` once a job is there. Others leave a file
-  (`cancel`) and knock at its door.
-- A window never asks a printer itself: `task.omg` does it in a second process,
-  because one that is switched off takes seconds to say nothing.
-- A new reason why something does not go on is a constant in a list with
-  `# say these`, so that the windows can say it in every language. The commands
-  are in English.
-- Suites: `tests/run.sh print`, `reader` (its script `print`), `edit`, `pictures`.
-
-Folders of other computers ([`tools/folders/`](../../tools/folders/README.md),
-[ADR 31](../adr/0031-folders-of-other-computers.md)):
-
-- Who answers the kernel never waits for anything but `tcp_poll` in `serve.omg`. A new
-  question to the other computer gets a proc for its answer (`then`), also for the error.
-- Each `then` is called once. `fuse.omg` stops the program when one is called twice or a number is unknown.
-- What the other computer sends is not to be trusted: lengths are looked at before they are
-  used (`smb/wire.omg`). `damaged.omg` feeds it thousands of damaged answers.
-- Root's part (`root.omg`) must not look into anything that comes from there.
-- What the programs say is English and simple, and `window/texts.omg` turns it into the user's
-  language. A new sentence gets a line there.
-- `tests/folders/calls.omg` makes, moves and removes files at random where it stands. Never
-  start it outside an empty directory.
-- Suites: `tests/run.sh folders`, `files`, `reader` (its script `network`).
-
 The system monitor ([`monitor/`](../../tools/apps/monitor/README.md)) and
 the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
 
@@ -596,18 +333,6 @@ the log viewer ([`logs/`](../../tools/apps/logs/README.md)):
 - The README of the monitor lists every file of `/proc` that it reads.
   OMG OS has to offer the same ones: add to that list when you read more.
 - Suite: `tests/run.sh monitor`.
-
-The help ([`help/`](../../tools/apps/help/README.md)) and its pages
-([`tools/help/`](../../tools/help/README.md)):
-
-- **A command that gets a new option, and a program that gets a new
-  key, gets it in its page as well.** The suite compares the options in
-  the pages with the source, both ways round: an option that a page
-  names must exist, and a program of the system must have a page.
-- `F1` opens the page `programs/NAME`, by the name of the program. Only
-  windows that are shown with `run()` have it: login screens call
-  `start()`, and must not start programs.
-- Suite: `tests/run.sh help`.
 
 The picture viewer ([`pictures/`](../../tools/apps/pictures/README.md)) and
 the calculator ([`calculator/`](../../tools/apps/calculator/README.md)):
@@ -640,106 +365,10 @@ The music player ([`music/`](../../tools/apps/music/README.md)):
   into `music.desktop`.
 - Suites: `tests/run.sh music audio`.
 
-The film player ([`films/`](../../tools/apps/films/README.md)):
-
-- `engine.omg` keeps pictures, sound and subtitles together and has no window. The
-  sound is the clock, so it is written without gaps. A packet is unpacked once and
-  never again: what comes out depends on those before it.
-- The pictures come from a process of its own (`decode.omg`), through a pipe that
-  holds 64 KB: once a picture has begun to come it is waited for.
-- Its tests have films that say by themselves which picture and which sample belongs
-  to a moment, and a clock of their own (`decode.clock`): run `films_test FOLDER
-  --engine SEED STEPS` and `--random SEED STEPS` after a change.
-- A new picture goes to the window with `win.show_pixels`. Whatever lies over it has
-  to be known: a layer of the toolkit is, a widget is not (`screen.under`).
-- Suites: `tests/run.sh films video`.
-
-The program for Game Boy games ([`gameboy/`](../../tools/apps/gameboy/README.md)):
-
-- It has nothing of the emulators in it: what a console does belongs into `tools/gb/`,
-  and `machine.omg` is the only file that calls them. Both keep their game in their
-  module, so there is one console in a process.
-- `engine.omg` decides when a picture comes and when a save goes to the disk. It asks
-  `self.clock()` and a `Speaker`, which the tests replace.
-- A game's save must be the old one or the new one at every moment: write files only
-  with `keep.write_whole`.
-- Suite: `tests/run.sh gameboy`.
-
 The installer ([`installer/`](../../tools/apps/installer/README.md)) is
 only the window. `omg-install --talk` does the work as root and must
 never trust it: whatever has to be checked before a disk is erased is
 checked in `tools/os/install/talk.omg` or below. Suite: `installer`.
-
-## A try from a stick
-
-`tools/os/stick/` makes a USB stick that starts OMG OS on somebody's computer without
-writing to it (ADR 38, and its README). Things to know before you change the kernel:
-
-- `guest_on` says that the system is such a guest. A new way to write to a disk has to ask
-  `guest_may_write`, one that reaches registers `guest_may_poke`.
-- The kernel's log goes into a report that people give away: no serial numbers, no names of
-  volumes, no whole addresses of cards when `guest_on` is set.
-- Suites: `os-stick`, `tryout`.
-
-## Batteries and lids: `tools/power/`
-
-`omg-power`, a service that runs the AML of a computer's ACPI tables
-([its README](../../tools/power/README.md)). Suite: `tests/run.sh power`.
-
-- ACPICA, the interpreter of Linux, decides what is right, also where it
-  differs from the specification: firmware is tried with that one and
-  Windows only. `iasl` and `acpiexec` (package acpica-tools) are the
-  reference for `tests/power/language.asl`, a Linux in QEMU with
-  `-acpitable` for `batteries.asl`.
-- Tables are not to be trusted. Whatever goes wrong in one is an error
-  whose name begins with `AE_`, sizes have a limit (`MOST`), loops an end.
-  `tests/power/hurt.omg` damages tables at random: run it with more
-  rounds after a change to the interpreter.
-- A method can tell something about the device that is being asked just
-  now. So what devices say is kept, and looked at when nothing runs any
-  more (`follow` in `machine.omg`), or it goes round in circles.
-
-## Reports of crashes: `tools/crash/`
-
-`omg-crash`, a service that makes a report of what the last kernel has left
-in `/sys/fs/pstore`, and the command that shows them ([its
-README](../../tools/crash/README.md)). Suite: `tests/run.sh crash`; that the
-kernel leaves something is in the part `panic` of `os-boot`.
-
-## Cameras and phones on USB: `tools/usb/`
-
-- `raw/talk.omg` (`omg-usb-talk`, raw mode) is between a device in
-  `/dev/bus/usb` and two pipes. `lib/link.omg` has the other end of them,
-  `lib/devices.omg` which devices there are, `lib/ptp.omg` the language of
-  cameras (PTP) and phones (MTP), `lib/media.omg` their files by path.
-- Nothing in `lib/` waits: `wants()` says for what, `turn(r, w)` goes on.
-- After an error in the middle of something, nobody knows what the device has
-  done. So whatever was in memory about the folders in question is marked
-  doubtful and asked for again. Whoever adds a request has to do the same.
-- Checking a change: `tests/run.sh usb` (devices that do not exist, in all the
-  ways in which real ones are odd, and random programs), and the part `phones`
-  of `tests/os-boot.sh`. Docs: its [`README.md`](../../tools/usb/README.md),
-  [`tests/usb/README.md`](../../tests/usb/README.md).
-
-## Wireless networks: `tools/wifi/`
-
-`omg-wifi`, a service that drives an adapter on USB, joins networks and gives
-the kernel a network card ([its README](../../tools/wifi/README.md),
-[ADR 0037](../adr/0037-wifi-as-a-program.md)). Suite: `tests/run.sh wifi`.
-
-- Whatever comes through the air was sent by a stranger. Lengths are checked
-  before anything is read, and what does not fit is dropped without a word.
-- Nothing in `lib/` waits or asks for the time except through `lib/jobs.omg`:
-  the tests have a clock of their own (`tests/wifi/world.omg`).
-- "The password is wrong" may only be said when the access point has
-  acknowledged our proof twice and did not go on. Frames get lost, and a
-  network with a wrong password is left alone for up to ten minutes.
-- A key is put in once, or its numbers begin again and give the frames away.
-- Nobody has tried it with a real adapter. `tests/fixtures/os/usb_wifi.omg`
-  imitates one so well that Linux's driver works with it. When a driver does
-  what a real chip would not survive, it writes a line with `complaint:`.
-- `client.omg` is for all programs that want to know or do something, also
-  the desktop (`tools/desktop/wireless.omg`, for the bar and the settings).
 
 ## Game Boy, Game Boy Color & Game Boy Advance emulator: `tools/gb/`
 
@@ -757,13 +386,8 @@ IRQ/IntrWait stubs & LZ77/Huff/RL/Affine/MidiKey2Freq SWIs + optional
 Direct Sound DMA FIFO + PSG APU, SRAM/Flash64/Flash128/EEPROM, clock and
 sensors, `"OGAS"` save states), `asm.omg` & `gba_asm.omg` (two-pass SM83 and
 ARM/THUMB assemblers), `demo.omg` & `gba_demo.omg` (bundled playable
-games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA),
-`png.omg` (standalone PNG encoder) and `roms.omg` (games in ZIP files; only the
-handheld's program uses it so far).
-`png.omg` (standalone PNG encoder), `patch.omg` (IPS, UPS and BPS changes to a
-game), `cheats.omg` (codes that change a game while it runs), `blend.omg` (mixes what
-flickers) and `history.omg` (the last minutes of a game as saved states, to go back in).
-The last two know nothing of the consoles and are for every program that plays games.
+games **"STAR BOY"** for GBC and **"HYPER STAR ADVANCE"** for GBA), and
+`png.omg` (standalone PNG encoder).
 
 ```sh
 bin/omg --build tools/gb/omggb.omg omggb
@@ -805,7 +429,7 @@ every stack, a faulting task is ended), 8259A PIC + 256-vector IDT + 100 Hz PIT 
 multitasking on up to 16 processor cores (one kernel lock that goes with the
 interrupt flag, see `docs/adr/0006-several-cores.md`: use `hal_irq_save`,
 `hal_irq_restore`, `hal_irq_off` and `hal_irq_on`, never `__cli` and `__sti`), E820 PMM + coalescing heap, real CPUID + PIT/RDTSC MHz
-calibration, PCI bus scanner, HD Audio, USB and Sound Blaster 16 sound with a
+calibration, PCI bus scanner, HD Audio and Sound Blaster 16 sound with a
 4-voice synthesizer (+ PC speaker fallback), PS/2 and USB (xHCI) keyboards
 and mice, CMOS RTC, ATA PIO, AHCI (SATA), NVMe and USB disks + OMGFS,
 and a console on the screen. The desktop and its applications are programs.
@@ -859,19 +483,6 @@ news for readers or for writers. A call that waits for something other than a di
 and returns what it has done so far or `CALL_AGAIN` (`signal.omg`), or a
 signal would not get through to the program.
 
-Time is `timing.omg` (`clock_raw_ns`, a straight line over the time stamp
-counter that is compared with the ticks), `pmtimer.omg` (how fast that counter
-goes, by the timer of ACPI), `walltime.omg` (`clock_ns`, `wall_ns`), `adjtime.omg`
-(steering it) and `vdso.omg` (the page from which programs read it without a
-system call). A clock may never go back, on no core and neither between a page and a
-call, so whoever changes how one goes calls `vdso_close()` first: it says up to
-where programs can have read. `pit_ticks` can go up by 100 at once, or not at all
-for a while, so it is compared with `>=`, and `clock_tick_of(ns)` says which
-tick a moment of `clock_ns` is. After a change run `tests/os/timing.omg` (`tests/os.sh`
-has the command) and the parts `clock` and `rest` of `os-boot`.
-`tests/fixtures/os/uvdso.omg` also runs on Linux, but `uvdso all` and `uvdso set`
-only in a virtual machine: they set the clock.
-
 The console is `kernel/vt.omg` (the screen and the escape sequences, with no
 drawing in it), `console.omg`, which has the commands and draws the characters
 that have changed, and `draw.omg` for the letters. It is all the kernel shows:
@@ -880,30 +491,12 @@ every finished line goes to COM1 as `[TERM] ...`, and F12 prints the whole
 screen as `[SCREEN] ...`, which is how `osb_look` in `tests/os-boot.sh` sees
 what a full-screen program has drawn.
 
-Sound is `pcm.omg` (the cards, each with a ring of samples), `hda.omg` and
-`usb_sound.omg` (the drivers, both fed by the timer tick), `sound.omg`
-(`/dev/dsp`) and `synth.omg` (the kernel's own notes). USB sound is tested with
-`tests/fixtures/os/usb_card.omg`, which imitates devices for QEMU, and
-`tests/os/usb_sound.omg`, which runs the driver on Linux with damaged ones.
-
-USB devices that a program drives itself (`/dev/bus/usb`) are `usb_files.omg`
-(the transfers), `usb_calls.omg` (Linux's `ioctl` calls) and `usb_tree.omg`
-(`/sys/bus/usb` and news). A program and the USB task work on the same lines of
-transfers, and a device can go at any time, so after a change run
-`tests/os/usb_files.omg` (`tests/os.sh` has the command that builds it) with some
-100,000 rounds: it has a controller that is imitated down to the records in
-its rings. `tests/fixtures/os/uusb.omg` runs on Linux as well, with the device
-that `usb_thing.omg` imitates.
-
 The network is `random.omg`, `pci.omg`, `e1000.omg` and `igb.omg` (Intel),
 `realtek.omg`, `virtio.omg` (what all virtio devices share),
 `virtio_net.omg`, `usb_net.omg` and `usb_rndis.omg` (adapters on USB, which come
 and go: the USB task takes them on), `card.omg` (a driver is a row of procs
 there; it finds the cards and passes calls on to the one in use), `net.omg` (the task that
-does all the work on packets, and the lock), `ifaces.omg` (the cards that there are:
-the machine itself, the real one, and those that programs have made), `routes.omg`,
-`routes6.omg` and `rules.omg` (addresses, and which way a packet goes),
-`ip.omg` (ARP, IPv4, UDP),
+does all the work on packets, and the lock), `ip.omg` (ARP, IPv4, UDP),
 `sockets.omg` (the tables in which a socket is found by its port or by both ends),
 `icmp.omg` (ICMP, and who is told that a packet did not arrive),
 `ip6.omg`, `nd.omg` (IPv6: own addresses, routers, neighbours),
@@ -911,23 +504,15 @@ the machine itself, the real one, and those that programs have made), `routes.om
 `frag.omg` (packets that arrive in pieces, of both kinds),
 `tcp.omg`, `tcp_memory.omg` (buffers that grow), `tcp_cookie.omg` (calls that
 nobody has to remember), `tcp_loss.omg` (what is lost), `tcp_rate.omg` (how much
-may be on its way: CUBIC, NewReno), `tcp_bbr.omg` (BBR, the other way to find that out),
-`tcp_speed.omg` (how fast data arrives), `tcp_pace.omg` (how fast it goes out),
-`tcp_stamps.omg` (time stamps), `dns.omg`,
+may be on its way), `dns.omg`,
 `dhcp.omg` and `netcfg.omg` (the address, from `/etc/network` or DHCP),
 `firewall.omg` (the rules in `/etc/firewall`; `tools/lib/firewall.omg` reads
 the same file for programs, and `tests/os-net/lines.omg` holds both to the
 same meaning of a line);
-`netlink.omg` and `netif.omg` answer programs that ask about all of this, `netset.omg`
-changes it for them and `news.omg` tells them; `tun.omg` is `/dev/net/tun`, with which
-a program is a network card itself (`net_hands_off`: the kernel leaves `eth0` to one);
 `syssock.omg`, `sockmsg.omg` and `sockopt.omg` give it to programs. An address is 16 bytes in memory, passed as
 a pointer, and an IPv4 address starts with `::ffff:` (`addr_v4`,
 `addr_set_v4`); only ARP, DHCP and the settings have IPv4 addresses as numbers.
-All of it runs under `net_lock`, and nothing sleeps while it holds that. When the computer sleeps, `net_rest` turns the card
-off and `net_wake` on again (`net.omg`). `pit_ticks` and `cycles_awake` leave that time out,
-and so does TCP; what others have granted for a time goes by `net_life`, which counts it.
-TLS stays in programs:
+All of it runs under `net_lock`, and nothing sleeps while it holds that. TLS stays in programs:
 `tools/os/programs/fetch.omg` uses `tools/browser/net.omg`. In
 `tests/run.sh os-net` an OMG program is the other end of the network cable
 (`peer_frag linux` can be that for a real Linux too, to see whether its checks are right),
@@ -940,16 +525,7 @@ a container often has none, so what Linux 6.8 answers is in
 for `ping`, `traceroute` and lost packets, `urights.omg` for open files that go through
 local sockets, `upackets.omg` for the kinds of those that keep messages apart, `unet.omg` for
 questions about the cards and the tables in `/proc/net`, `uroute.omg` for the
-questions of `ip` and `getifaddrs`, `ulong.omg` for datagrams that are longer than a packet, `ucounts.omg` for the counters
-in `/proc/net/snmp`, `usettings.omg` for the settings in `/proc/sys/net`,
-`uraw.omg` for raw sockets, `ustamps.omg` for time stamps in TCP, `uports.omg` for who may have which port, `uways.omg` for how TCP finds its speed (cubic, reno, bbr), `uframes.omg` for those that see whole frames
-(`AF_PACKET`)
-`ucard.omg` for what ethtool and `/sys/class/net` say, `utun.omg` for `/dev/net/tun`,
-`uoutside.omg` for a program that is the computer's connection (there Linux has nothing to say),
-`uchange.omg` for changing cards, addresses, routes, rules and neighbours and for hearing
-of it, and `uscope.omg` for addresses that every line has (`fe80::`); what Linux 6.8
-says to them is in the `.expected` files. `uhear.omg` and `peer_hear.omg` look whether a
-card shows a program what is for other machines.
+questions of `ip` and `getifaddrs`, and `ulong.omg` for datagrams that are longer than a packet; what Linux 6.8 says to them is in the `.expected` files.
 
 The filesystem, OMGFS 3, is described in `tools/os/OMGFS.md`, and is there three
 times: in the kernel (`kernel/fstree.omg`, `fsfree.omg`, `fsents.omg`,
@@ -1067,13 +643,6 @@ kernel feature gets a check in `kernel_boot_selftest` (`main.omg`), or
 in the suite if it has to be driven from outside. Kernel options for
 tests come from the command line (`boot_opt("...")` in `hal.omg`).
 Docs: `tools/os/README.md`.
-
-The shared files are also the kernel for 64-bit ARM (`kernel/arm`), so run
-`tests/run.sh os-arm` too (80 s). Without a compiler for ARM and
-`qemu-system-aarch64` it still joins the files and finds a proc that is gone,
-has other parameters, or has a name that `kernel/arm` uses for something else.
-What only one processor can do belongs into a proc of its own, which
-`kernel/arm` can replace: name it in `replaced.txt`.
 
 ## Anbernic RG35XXSP handheld OS & emulator: `tools/rg35xxsp/`
 
