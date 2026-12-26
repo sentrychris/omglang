@@ -508,6 +508,17 @@ The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
 - It runs as root, so it opens no file of a user: `tools/lib/theirs.omg`.
 - Docs: its [`README.md`](../../tools/cron/README.md).
 
+## The editor vi: `tools/vi/`
+
+- One record in `state.omg` is what all parts share. The text changes only through
+  `set`, `add` and `cut` of `text.omg`, or `u` and the marks go wrong.
+- When a key or a command does something else than people expect, look at what vim
+  does, add the line to `tests/vi/cases.txt` or `commands.txt`, and then repair it.
+  `tools/vi/README.md` lists what is different on purpose.
+- `tests/unix/terminal.omg` is a person at a terminal: use it for every program
+  that takes the whole screen.
+- Suite: `tests/run.sh vi`.
+
 ## The first program of OMG OS: `tools/init/`
 
 Process 1 and the `service` command

@@ -1,0 +1,1003 @@
+;;;omg
+
+# tools/vi/expr.omg: expressions to look for, as vi and Vim write them
+#
+#   alloc re := expr.compile(bytes, {ic: false, scs: false, magic: true, last: bytes})
+#   expr.find(re, lines, n, from)
+#
+# find looks in line n from the place `from` on, and answers with the first
+# match as [line, place, line of its end, place of its end, groups], or none.
+# `lines` has line(n) and count(), since a match can go on over the end of a
+# line. The groups are pairs of places like the match itself, or none for a
+# group that is no part of it. What cannot be read raises a text that says
+# why.
+#
+# Unlike tools/unix/lib/pattern.omg, which finds the longest match as POSIX
+# has it, here the first way that leads to a match wins, as in Vim: \| takes
+# the first that fits, and \{-} takes as little as it can. Ways are tried one
+# after the other, and a place in the expression that led nowhere from a
+# place in the text is not tried there again. So the time grows with the
+# length of both, and not without bounds. Only an expression with \1 to \9
+# has to try everything.
+
+import "chars.omg" as chars
+
+# What a step of an expression does.
+alloc CHAR := 0
+alloc SET := 1
+alloc ANY := 2          # any character, but not the end of the line
+alloc NEWLINE := 3
+alloc SAVE := 4         # remembers the place under a number
+alloc SPLIT := 5        # goes on at x, and later at y
+alloc JUMP := 6
+alloc MANY := 7         # a single character as often as possible: x the step, y [least, most]
+alloc FEW := 8          # as seldom as possible
+alloc AT := 9           # is true at certain places
+alloc AGAIN := 10       # the text of a group once more
+alloc LOOK := 11        # x an expression that has to match here, or must not
+alloc DONE := 12
+alloc EMPTY := 13       # a loop whose last turn took nothing ends
+
+proc wrong(text) { raise(text) }
+
+# === reading =================================================================
+
+# A sign is a pair: true and its letter when it means something, false and
+# the character when it stands for itself. After "\_" the letter has 1000 more,
+# after "\%" 2000, after "\@" 3000.
+proc peek(p) {
+    if p.ahead != none { return p.ahead }
+    alloc b := p.b
+    alloc i := p.at
+    if i >= length(b) { return none }
+    alloc c := chars.code(b, i)
+    alloc n := chars.size(b, i)
+    if c != 92 {
+        alloc means := false
+        if p.level == 3 {
+            means := c < 128 and c > 32 and chars.kind(b, i) == chars.SIGN and not (c in [33, 34, 35, 39, 44, 45, 47, 58, 59, 96])
+            if c == 37 or c == 64 { return two(p, c, i + 1) }
+        } elif c == 94 or c == 36 {
+            means := true
+        } elif p.level == 2 {
+            means := c == 46 or c == 42 or c == 91 or c == 126
+        }
+        # In the middle ^ and $ are only signs.
+        if means and c == 94 and p.level < 3 and not p.fresh { means := false }
+        if means and c == 36 and p.level < 3 and not ends(p, i + 1) { means := false }
+        if means and p.level == 0 and c == 94 and i > 0 and not p.fresh { means := false }
+        return known(p, means, c, i + n)
+    }
+    if i + 1 >= length(b) { return known(p, false, 92, i + 1) }
+    c := b[i + 1]
+    if c == 118 or c == 109 or c == 77 or c == 86 {
+        # \v \m \M \V: how much is meant to mean something from here on
+        p.level := c == 118 ? 3 : c == 109 ? 2 : c == 77 ? 1 : 0
+        p.at += 2
+        return peek(p)
+    }
+    if c == 99 or c == 67 {
+        p.ic := c == 99
+        p.said := true
+        p.at += 2
+        return peek(p)
+    }
+    if c == 95 or ((c == 37 or c == 64) and p.level < 3) { return two(p, c, i + 2) }
+    if p.level == 3 and not (c >= 97 and c <= 122) and not (c >= 65 and c <= 90) and not (c >= 48 and c <= 57) {
+        return known(p, false, chars.code(b, i + 1), i + 1 + chars.size(b, i + 1))
+    }
+    if c == 94 or c == 36 or c == 92 or c == 47 { return known(p, false, c, i + 2) }
+    if p.level == 2 and (c == 46 or c == 42 or c == 91 or c == 126) { return known(p, false, c, i + 2) }
+    if c == 42 or c == 46 or c == 91 or c == 126 { return known(p, true, c, i + 2) }
+    if c == 101 or c == 116 or c == 114 or c == 98 { return known(p, false, c == 101 ? 27 : c == 116 ? 9 : c == 114 ? 13 : 8, i + 2) }
+    if c >= 128 { return known(p, false, chars.code(b, i + 1), i + 1 + chars.size(b, i + 1)) }
+    alloc plain := not (c in [40, 41, 124, 38, 43, 61, 63, 123, 60, 62, 110, 122]) and not (c >= 49 and c <= 57) and not chr(c) in CLASSES
+    return known(p, not plain, c, i + 2)
+}
+
+proc known(p, means, c, next) {
+    p.ahead := [means, c]
+    p.next := next
+    return p.ahead
+}
+
+proc two(p, c, i) {
+    if i >= length(p.b) { return known(p, false, c, i) }
+    alloc d := p.b[i]
+    if c == 95 { return known(p, true, 1000 + d, i + 1) }
+    return known(p, true, (c == 37 ? 2000 : 3000) + d, i + 1)
+}
+
+# Does the expression, or this way of it, end at i?
+proc ends(p, i) {
+    alloc b := p.b
+    if i >= length(b) { return true }
+    if b[i] != 92 or i + 1 >= length(b) { return false }
+    alloc c := b[i + 1]
+    return c == 124 or c == 38 or c == 41 or c == 110 or (c in [99, 67] and ends(p, i + 2))
+}
+
+proc take(p) {
+    alloc one := peek(p)
+    p.at := p.next
+    p.ahead := none
+    p.fresh := false
+    return one
+}
+
+proc comes(p, c) {
+    alloc one := peek(p)
+    return one != none and one[0] and one[1] == c
+}
+
+# The letters of "\s" and the like: ranges, and whether all others are meant.
+alloc CLASSES := {
+    s: [[[32, 32], [9, 9]], false], S: [[[32, 32], [9, 9]], true],
+    d: [[[48, 57]], false], D: [[[48, 57]], true],
+    x: [[[48, 57], [65, 70], [97, 102]], false], X: [[[48, 57], [65, 70], [97, 102]], true],
+    o: [[[48, 55]], false], O: [[[48, 55]], true],
+    w: [[[48, 57], [65, 90], [95, 95], [97, 122]], false], W: [[[48, 57], [65, 90], [95, 95], [97, 122]], true],
+    h: [[[65, 90], [95, 95], [97, 122]], false], H: [[[65, 90], [95, 95], [97, 122]], true],
+    a: [[[65, 90], [97, 122]], false], A: [[[65, 90], [97, 122]], true],
+    l: [[[97, 122]], false], L: [[[97, 122]], true],
+    u: [[[65, 90]], false], U: [[[65, 90]], true],
+    i: [[[48, 57], [65, 90], [95, 95], [97, 122], [0xB5, 0xB5], [0xC0, 0xFF]], false], I: [[[65, 90], [95, 95], [97, 122], [0xB5, 0xB5], [0xC0, 0xFF]], false],
+    k: [[[-1, -1]], false], K: [[[-2, -2]], false],
+    f: [[[35, 37], [43, 57], [61, 61], [65, 90], [95, 95], [97, 122], [126, 126], [0xA0, 0x10FFFF]], false],
+    F: [[[35, 37], [43, 47], [61, 61], [65, 90], [95, 95], [97, 122], [126, 126], [0xA0, 0x10FFFF]], false],
+    p: [[[32, 126], [0xA1, 0x10FFFF]], false], P: [[[32, 47], [58, 126], [0xA1, 0x10FFFF]], false]
+}
+
+alloc NAMED := {
+    alpha: [[65, 90], [97, 122]], digit: [[48, 57]], alnum: [[48, 57], [65, 90], [97, 122]], lower: [[97, 122], [0xDF, 0xF6], [0xF8, 0xFF]],
+    upper: [[65, 90], [0xC0, 0xD6], [0xD8, 0xDE]], space: [[9, 13], [32, 32]], blank: [[9, 9], [32, 32]], punct: [[33, 47], [58, 64], [91, 96], [123, 126]],
+    print: [[32, 126], [0xA1, 0x10FFFF]], graph: [[33, 126]], cntrl: [[0, 31], [127, 127]], xdigit: [[48, 57], [65, 70], [97, 102]],
+    tab: [[9, 9]], escape: [[27, 27]], backspace: [[8, 8]], "return": [[13, 13]]
+}
+
+# Ways with \| between them.
+proc read_ways(p, depth) {
+    if depth > 200 { wrong("too many brackets in each other") }
+    p.fresh := true
+    alloc ways := [read_both(p, depth)]
+    loop comes(p, 124) {
+        take(p)
+        p.fresh := true
+        append(ways, read_both(p, depth))
+    }
+    return length(ways) == 1 ? ways[0] : ["ways", ways]
+}
+
+# With \& all have to match at the place, and the last one counts.
+proc read_both(p, depth) {
+    alloc before := []
+    alloc one := read_row(p, depth)
+    loop comes(p, 38) {
+        take(p)
+        p.fresh := true
+        append(before, ["look", one, "ahead", true])
+        one := read_row(p, depth)
+    }
+    return length(before) == 0 ? one : ["row", [*before, one]]
+}
+
+proc read_row(p, depth) {
+    alloc parts := []
+    alloc first := true
+    loop true {
+        alloc sign := peek(p)
+        if sign == none or (sign[0] and (sign[1] == 124 or sign[1] == 38 or sign[1] == 41)) { break }
+        append(parts, read_part(p, depth, first))
+        first := length(parts) == 1 and parts[0][0] == "at" and parts[0][1] == "begin"
+    }
+    return ["row", parts]
+}
+
+proc read_part(p, depth, first) {
+    # A * with nothing before it is only a star.
+    if first and comes(p, 42) {
+        take(p)
+        return read_times(p, ["char", 42])
+    }
+    alloc begins := comes(p, 94)
+    alloc one := read_one(p, depth)
+    return begins and comes(p, 42) ? one : read_times(p, one)
+}
+
+# How often: * \+ \= \? \{n,m} and the kinds of \@.
+proc read_times(p, what) {
+    loop true {
+        alloc sign := peek(p)
+        if sign == none or not sign[0] { return what }
+        alloc c := sign[1]
+        if c == 42 {
+            take(p)
+            what := many(what, 0, -1, false)
+        } elif c == 43 {
+            take(p)
+            what := many(what, 1, -1, false)
+        } elif c == 61 or c == 63 {
+            take(p)
+            what := many(what, 0, 1, false)
+        } elif c == 123 {
+            take(p)
+            alloc [least, most, few] := read_limits(p)
+            what := many(what, least, most, few)
+        } elif c >= 3000 {
+            # \@> \@= \@! \@<= \@<! with a number for how far back
+            alloc number := 0
+            loop c >= 3048 and c <= 3057 {
+                number := number * 10 + c - 3048
+                p.at := p.next
+                p.ahead := none
+                if p.at >= length(p.b) { wrong("something is missing after \\@") }
+                c := 3000 + p.b[p.at]
+                p.next := p.at + 1
+            }
+            take_raw(p)
+            if c == 3062 {
+                what := ["look", what, "alone", true]
+            } elif c == 3061 {
+                what := ["look", what, "ahead", true]
+            } elif c == 3033 {
+                what := ["look", what, "ahead", false]
+            } elif c == 3060 and p.at < length(p.b) and p.b[p.at] in [61, 33] {
+                what := ["look", what, "behind", p.b[p.at] == 61]
+                p.at += 1
+            } else {
+                wrong("something is wrong after \\@")
+            }
+        } else {
+            return what
+        }
+    }
+}
+
+proc take_raw(p) {
+    p.at := p.next
+    p.ahead := none
+    p.fresh := false
+}
+
+proc many(what, least, most, few) {
+    if what[0] == "many" and what[2] == 0 and what[3] == -1 and least == 0 and most == -1 { return what }
+    if what[0] == "at" { return least == 0 ? ["row", []] : what }
+    return ["many", what, least, most, few]
+}
+
+# {n,m} after the bracket: least, most (-1: any) and whether few are wanted.
+proc read_limits(p) {
+    alloc b := p.b
+    alloc i := p.at
+    alloc few := i < length(b) and b[i] == 45
+    if few { i += 1 }
+    alloc numbers := [none, none]
+    alloc k := 0
+    loop i < length(b) and (b[i] == 44 or (b[i] >= 48 and b[i] <= 57)) {
+        if b[i] == 44 {
+            if k == 1 { break }
+            k := 1
+        } else {
+            numbers[k] := (numbers[k] ?? 0) * 10 + b[i] - 48
+            if numbers[k] > 100000 { wrong("a number in \\{} is too large") }
+        }
+        i += 1
+    }
+    if i < length(b) and b[i] == 92 { i += 1 }
+    if i >= length(b) or b[i] != 125 { wrong("\\{ without }") }
+    p.at := i + 1
+    p.ahead := none
+    alloc least := numbers[0] ?? 0
+    alloc most := k == 0 ? (numbers[0] ?? -1) : (numbers[1] ?? -1)
+    if most >= 0 and least > most { return [most, least, few] }
+    return [least, most, few]
+}
+
+proc read_one(p, depth) {
+    alloc [means, c] := take(p)
+    if not means { return ["char", c] }
+    if c >= 48 and c <= 57 {
+        p.again := true
+        if c - 48 > p.groups { wrong(f"there is no group \\{c - 48}") }
+        return ["again", c - 48]
+    }
+    match c {
+        case 94 { return ["at", "begin"] }
+        case 36 { return ["at", "end"] }
+        case 46 { return ["any"] }
+        case 60 { return ["at", "word"] }
+        case 62 { return ["at", "word end"] }
+        case 110 {
+            p.fresh := true
+            return ["newline"]
+        }
+        case 126 {
+            alloc parts := []
+            alloc i := 0
+            loop i < length(p.last) {
+                append(parts, ["char", chars.code(p.last, i)])
+                i += chars.size(p.last, i)
+            }
+            return ["row", parts]
+        }
+        case 91 { return read_set(p, false) }
+        case 40 {
+            p.groups += 1
+            if p.groups > 9 { wrong("more than nine groups") }
+            alloc n := p.groups
+            alloc inside := read_ways(p, depth + 1)
+            if not comes(p, 41) { wrong("\\( without \\)") }
+            take(p)
+            return ["group", n, inside]
+        }
+        case 122 {
+            # \zs and \ze
+            alloc d := p.at < length(p.b) ? p.b[p.at] : 0
+            p.at += 1
+            if d != 115 and d != 101 { wrong("after \\z there is s or e") }
+            return ["mark", d == 115 ? 20 : 21]
+        }
+    }
+    if c >= 2000 and c < 3000 { return read_special(p, c - 2000, depth) }
+    if c >= 1000 and c < 2000 {
+        c -= 1000
+        if c == 94 { return ["at", "begin"] }
+        if c == 36 { return ["at", "end"] }
+                if c == 46 { return ["ways", [["any"], ["newline"]]] }
+        if c == 91 { return read_set(p, true) }
+        if not chr(c) in CLASSES { wrong(f"\\_{chr(c)} is not known") }
+        alloc letters := CLASSES[chr(c)]
+        return ["ways", [["set", letters[0], letters[1], false], ["newline"]]]
+    }
+    if c < 128 and chr(c) in CLASSES {
+        alloc letters := CLASSES[chr(c)]
+        return ["set", letters[0], letters[1], false]
+    }
+    if c == 42 or c == 43 or c == 61 or c == 63 or c == 123 or c >= 3000 { wrong(f"nothing before {c >= 3000 ? "\\@" : chr(c)}") }
+    if c == 41 { wrong("\\) without \\(") }
+    if c < 128 and p.level == 3 { wrong(f"{chr(c)} means nothing here") }
+    return ["char", c]
+}
+
+# After "\%".
+proc read_special(p, c, depth) {
+    match c {
+        case 40 {
+            alloc inside := read_ways(p, depth + 1)
+            if not comes(p, 41) { wrong("\\%( without \\)") }
+            take(p)
+            return ["row", [inside]]
+        }
+        case 94 { return ["at", "first line"] }
+        case 36 { return ["at", "last line"] }
+        case 35 { return ["at", "cursor"] }
+        case 86 { return ["at", "visual"] }
+        case 67 { return ["row", []] }
+        case 91 {
+            # \%[abc]: as many of them as there are
+            alloc parts := []
+            loop true {
+                if p.at >= length(p.b) { wrong("\\%[ without ]") }
+                if p.b[p.at] == 93 { break }
+                append(parts, read_one(p, depth + 1))
+            }
+            p.at += 1
+            if length(parts) == 0 { wrong("\\%[] is empty") }
+            alloc out := ["row", []]
+            for k in 1..=length(parts) { out := ["many", ["row", [parts[length(parts) - k], out]], 0, 1, false] }
+            return out
+        }
+    }
+    if c in [100, 111, 120, 117, 85] {
+        alloc [n, next] := read_number(p.b, p.at, c)
+        if next == p.at { wrong(f"a number is missing after \\%{chr(c)}") }
+        p.at := next
+        return ["char", n]
+    }
+    if (c >= 48 and c <= 57) or c == 60 or c == 62 {
+        # \%23l and \%<23c
+        alloc i := p.at
+        alloc sort := c == 60 ? -1 : c == 62 ? 1 : 0
+        alloc n := sort == 0 ? c - 48 : 0
+        loop i < length(p.b) and p.b[i] >= 48 and p.b[i] <= 57 {
+            n := n * 10 + p.b[i] - 48
+            i += 1
+        }
+        if i < length(p.b) and p.b[i] in [108, 99, 118] {
+            p.at := i + 1
+            return ["at", p.b[i] == 108 ? "line" : p.b[i] == 99 ? "place" : "cell", n, sort]
+        }
+    }
+    wrong(f"\\%{c < 128 ? chr(c) : ""} is not known")
+}
+
+# A number after \%d (or d in a set), \%o, \%x, \%u or \%U: [it, what follows].
+proc read_number(b, i, sort) {
+    alloc base := sort == 100 ? 10 : sort == 111 ? 8 : 16
+    alloc most := sort == 100 ? 10 : sort == 111 ? 4 : sort == 120 ? 2 : sort == 117 ? 4 : 8
+    alloc n := 0
+    alloc k := 0
+    loop k < most and i < length(b) {
+        alloc c := b[i]
+        alloc d := c >= 48 and c <= 57 ? c - 48 : c >= 97 and c <= 102 ? c - 87 : c >= 65 and c <= 70 ? c - 55 : 99
+        if d >= base { break }
+        n := n * base + d
+        i += 1
+        k += 1
+    }
+    return [n, i]
+}
+
+# After "[". Without a "]" further on it is only a bracket.
+proc read_set(p, lines) {
+    alloc b := p.b
+    alloc i := p.at
+    if not is_closed(b, i) {
+        if lines { wrong("\\_[ without ]") }
+        return ["char", 91]
+    }
+    alloc not_these := i < length(b) and b[i] == 94
+    if not_these { i += 1 }
+    alloc ranges := []
+    alloc first := true
+    alloc newline := lines
+    loop true {
+        if i >= length(b) { wrong("[ without ]") }
+        if b[i] == 93 and not first { break }
+        first := false
+        if b[i] == 91 and i + 1 < length(b) and b[i + 1] in [58, 61, 46] {
+            alloc sort := b[i + 1]
+            alloc k := i + 2
+            loop k + 1 < length(b) and not (b[k] == sort and b[k + 1] == 93) { k += 1 }
+            if k + 1 < length(b) {
+                alloc name := bytes_to_string(b[i + 2:k])
+                if sort == 58 and has_key(NAMED, name) {
+                    ranges := [*ranges, *NAMED[name]]
+                    i := k + 2
+                    continue
+                }
+                if sort != 58 and i + 2 < k and k == i + 2 + chars.size(b, i + 2) {
+                    append(ranges, [chars.code(b, i + 2), chars.code(b, i + 2)])
+                    i := k + 2
+                    continue
+                }
+            }
+        }
+        alloc [lo, next, ends_line] := set_char(b, i)
+        i := next
+        if ends_line {
+            newline := true
+            continue
+        }
+        alloc hi := lo
+        if i + 1 < length(b) and b[i] == 45 and b[i + 1] != 93 and not (b[i + 1] == 91 and i + 2 < length(b) and b[i + 2] in [58, 61, 46]) {
+            [hi, i, ends_line] := set_char(b, i + 1)
+            if hi < lo { wrong("a range in [] goes backwards") }
+        }
+        append(ranges, [lo, hi])
+    }
+    p.at := i + 1
+    p.ahead := none
+    alloc set := ["set", ranges, not_these, true]
+    return newline ? ["ways", [set, ["newline"]]] : set
+}
+
+# Is there a "]" for the "[" before i?
+proc is_closed(b, i) {
+    if i < length(b) and b[i] == 94 { i += 1 }
+    if i < length(b) and b[i] == 93 { i += 1 }
+    loop i < length(b) and b[i] != 93 {
+        if b[i] == 92 { i += 1 } elif b[i] == 91 and i + 1 < length(b) and b[i + 1] in [58, 61, 46] {
+            alloc k := i + 2
+            loop k < length(b) and b[k] >= 97 and b[k] <= 122 { k += 1 }
+            if k + 1 < length(b) and b[k] == b[i + 1] and b[k + 1] == 93 { i := k + 1 }
+        }
+        i += 1
+    }
+    return i < length(b)
+}
+
+# A character of a set: [its number, what follows, is it \n].
+proc set_char(b, i) {
+    if b[i] != 92 or i + 1 >= length(b) { return [chars.code(b, i), i + chars.size(b, i), false] }
+    alloc c := b[i + 1]
+    if c in [92, 93, 94, 45] { return [c, i + 2, false] }
+    if c == 110 { return [10, i + 2, true] }
+    if c == 101 { return [27, i + 2, false] }
+    if c == 116 { return [9, i + 2, false] }
+    if c == 114 { return [13, i + 2, false] }
+    if c == 98 { return [8, i + 2, false] }
+    if c in [100, 111, 120, 117, 85] {
+        alloc [n, next] := read_number(b, i + 2, c)
+        if next > i + 2 { return [n, next, false] }
+    }
+    return [92, i + 1, false]
+}
+
+# === the steps ===============================================================
+
+proc step(re, op, x, y) {
+    append(re.op, op)
+    append(re.x, x)
+    append(re.y, y)
+    if length(re.op) > 200000 { wrong("the expression is too large") }
+    return length(re.op) - 1
+}
+
+proc is_single(node) { return node[0] in ["char", "set", "any"] }
+
+proc write(re, node) {
+    match node[0] {
+        case "row" {
+            for part in node[1] { write(re, part) }
+        }
+        case "ways" {
+            alloc ways := node[1]
+            alloc ends := []
+            for k in 0..length(ways) - 1 {
+                alloc split := step(re, SPLIT, length(re.op) + 1, 0)
+                write(re, ways[k])
+                append(ends, step(re, JUMP, 0, 0))
+                re.y[split] := length(re.op)
+            }
+            write(re, ways[length(ways) - 1])
+            for one in ends { re.x[one] := length(re.op) }
+        }
+        case "char" {
+            alloc c := node[1]
+            alloc other := re.ic ? other_of(c) : c
+            if other == c { step(re, CHAR, c, 0) } else { step(re, SET, [[c, c], [other, other]], [false, false]) }
+        }
+        case "set" { step(re, SET, node[1], [node[2], node[3] and re.ic]) }
+        case "any" { step(re, ANY, 0, 0) }
+        case "newline" { step(re, NEWLINE, 0, 0) }
+        case "at" { step(re, AT, node[1], node[2:]) }
+        case "again" { step(re, AGAIN, node[1], 0) }
+        case "mark" { step(re, SAVE, node[1], 0) }
+        case "group" {
+            step(re, SAVE, node[1] * 2, 0)
+            write(re, node[2])
+            step(re, SAVE, node[1] * 2 + 1, 0)
+        }
+        case "look" {
+            alloc inside := fresh(re.ic, re.loops)
+            write(inside, node[1])
+            step(inside, DONE, 0, 0)
+            step(re, LOOK, inside, [node[2], node[3]])
+        }
+        case "many" { write_many(re, node[1], node[2], node[3], node[4]) }
+    }
+}
+
+proc other_of(c) {
+    alloc other := chars.lower(c)
+    return other != c ? other : chars.upper(c)
+}
+
+proc write_many(re, what, least, most, few) {
+    if is_single(what) {
+        step(re, few ? FEW : MANY, 0, [least, most])
+        write(re, what)
+        return none
+    }
+    for k in 0..least { write(re, what) }
+    if most == -1 {
+        alloc split := step(re, SPLIT, 0, 0)
+        re.loops[0] += 1
+        alloc number := 21 + re.loops[0]
+        step(re, EMPTY, 0, number)
+        write(re, what)
+        step(re, EMPTY, 1, number)
+        step(re, JUMP, split, 0)
+        re.x[split] := few ? length(re.op) : split + 1
+        re.y[split] := few ? split + 1 : length(re.op)
+    } else {
+        alloc splits := []
+        for k in least..most {
+            append(splits, step(re, SPLIT, 0, 0))
+            write(re, what)
+        }
+        for one in splits {
+            re.x[one] := few ? length(re.op) : one + 1
+            re.y[one] := few ? one + 1 : length(re.op)
+        }
+    }
+}
+
+# `loops` holds how many loops there are, those of the expressions inside included.
+proc fresh(ic, loops) { return {op: [], x: [], y: [], ic: ic, loops: loops, again: false, first: -1, begins: false} }
+
+proc compile(b, how) {
+    alloc p := {b: b, at: 0, next: 0, ahead: none, level: how.magic ? 2 : 1, fresh: true, ic: how.ic, said: false, groups: 0, again: false, last: how.last}
+    alloc tree := read_ways(p, 0)
+    if peek(p) != none { wrong("\\) without \\(") }
+    # With smartcase a capital letter that was typed says that they matter.
+    if how.ic and how.scs and not p.said and has_capital(b) { p.ic := false }
+    alloc re := fresh(p.ic, [0])
+    write(re, tree)
+    step(re, DONE, 0, 0)
+    re.again := p.again
+    alloc k := 0
+    loop re.op[k] == SAVE { k += 1 }
+    if re.op[k] == CHAR { re.first := re.x[k] < 0x80 ? re.x[k] : chars.bytes_of(re.x[k])[0] }
+    if re.op[k] == CHAR and re.x[k] >= 0x80 and re.x[k] < 0x100 { re.first := -1 }
+    re.begins := re.op[k] == AT and re.x[k] == "begin" and tree[0] != "ways"
+    return re
+}
+
+proc has_capital(b) {
+    alloc i := 0
+    loop i < length(b) {
+        if b[i] == 92 {
+            i += 2
+            if i - 1 < length(b) and b[i - 1] == 95 { i += 1 }
+            continue
+        }
+        alloc c := chars.code(b, i)
+        if chars.lower(c) != c { return true }
+        i += chars.size(b, i)
+    }
+    return false
+}
+
+# === looking =================================================================
+
+# What is known where something is looked for: the text of the line, and those
+# after it as soon as an expression goes that far, with their newlines.
+alloc s := {b: to_bytes([]), lines: none, n: 0, last: 0, starts: [0], cursor: [0, 0], visual: none, tab: 8, steps: 0}
+
+# Another line comes behind the end. Behind the last there is an empty one,
+# since a \n matches at its end as well, and then no more.
+proc more_text() {
+    alloc count := s.lines.count
+    if s.last > count() { return false }
+    s.last += 1
+    alloc line := s.lines.line
+    alloc more := s.last > count() ? to_bytes([]) : line(s.last)
+    s.b := s.b + to_bytes([10]) + more
+    append(s.starts, length(s.b) - length(more))
+    return true
+}
+
+# The line and the place in it that index i of the text is.
+proc spot(i) {
+    alloc k := length(s.starts) - 1
+    loop s.starts[k] > i { k -= 1 }
+    return [s.n + k, i - s.starts[k]]
+}
+
+proc in_set(ranges, how, c) {
+    alloc hit := has(ranges, c)
+    if not hit and how[1] {
+        hit := has(ranges, chars.lower(c)) or has(ranges, chars.upper(c))
+    }
+    return hit != how[0]
+}
+
+proc has(ranges, c) {
+    for one in ranges {
+        if c >= one[0] and c <= one[1] { return true }
+        if one[0] < 0 {
+            alloc kind := chars.kind(chars.bytes_of(c), 0)
+            if kind >= chars.WORD and (one[0] == -1 or c < 48 or c > 57) { return true }
+        }
+    }
+    return false
+}
+
+# Where the character at i ends when the step k of re takes it, or -1.
+proc single(re, k, i) {
+    alloc b := s.b
+    if i >= length(b) or b[i] == 10 { return -1 }
+    alloc c := b[i]
+    alloc op := re.op[k]
+    if op == ANY { return c < 0x80 and (i + 1 >= length(b) or b[i + 1] < 0x80) ? i + 1 : chars.after(b, i) }
+    if op == CHAR {
+        if c < 0x80 { return c == re.x[k] ? i + 1 : -1 }
+        return chars.code(b, i) == re.x[k] ? i + chars.size(b, i) : -1
+    }
+    alloc n := 1
+    if c >= 0x80 {
+        n := chars.size(b, i)
+        c := chars.code(b, i)
+    }
+    return in_set(re.x[k], re.y[k], c) ? i + n : -1
+}
+
+proc is_at(what, more, i) {
+    alloc b := s.b
+    match what {
+        case "begin" { return i == 0 or b[i - 1] == 10 }
+        case "end" { return i >= length(b) or b[i] == 10 }
+        case "word" { return i < length(b) and b[i] != 10 and is_word(b, i) and not (i > 0 and b[i - 1] != 10 and chars.kind(b, chars.before(b, i)) == chars.kind(b, i)) }
+        case "word end" { return i > 0 and b[i - 1] != 10 and is_word(b, chars.before(b, i)) and not (i < length(b) and b[i] != 10 and chars.kind(b, i) == chars.kind(b, chars.before(b, i))) }
+        case "first line" { return i == 0 and s.n == 1 }
+        case "last line" {
+            alloc count := s.lines.count
+            return i >= length(b) and s.last >= count()
+        }
+        case "cursor" { return spot(i) == s.cursor }
+        case "visual" {
+            if s.visual == none { return false }
+            alloc inside := s.visual
+            alloc [line, at] := spot(i)
+            return inside(line, at)
+        }
+    }
+    alloc [line, at] := spot(i)
+    alloc value := what == "line" ? line : what == "place" ? at + 1 : chars.cell_at(b, i, s.tab) + 1
+    alloc [n, sort] := more
+    return sort == 0 ? value == n : sort < 0 ? value < n : value > n
+}
+
+proc is_word(b, i) { return chars.kind(b, i) >= chars.WORD }
+
+# Tries re at place i of the text. `saved` gets the places that are
+# remembered, `seen` knows which steps led nowhere from where. Returns the
+# end, or -1. With `goal` 0 or more it has to end there.
+proc run(re, i, saved, seen, goal) {
+    alloc op := re.op
+    alloc x := re.x
+    alloc y := re.y
+    alloc steps := length(op)
+    # Ways that are left to try, three numbers each: the step, the place, and
+    # -2, or for a repeated character how far it may still go back or on. A
+    # step of -1 - n puts the remembered place n back.
+    alloc ways := []
+    alloc k := 0
+    loop true {
+        alloc ok := true
+        match op[k] {
+            case CHAR {
+                alloc b := s.b
+                alloc c := x[k]
+                if c < 0x80 {
+                    if i < length(b) and b[i] == c and c != 10 { i += 1 } else { ok := false }
+                } else {
+                    i := single(re, k, i)
+                    ok := i >= 0
+                }
+                k += 1
+            }
+            case SET {
+                i := single(re, k, i)
+                ok := i >= 0
+                k += 1
+            }
+            case ANY {
+                i := single(re, k, i)
+                ok := i >= 0
+                k += 1
+            }
+            case NEWLINE {
+                if i >= length(s.b) and not more_text() { ok := false } else {
+                    ok := s.b[i] == 10
+                    i += 1
+                    k += 1
+                }
+            }
+            case SAVE {
+                append(ways, -1 - x[k])
+                append(ways, saved[x[k]])
+                append(ways, 0)
+                saved[x[k]] := i
+                k += 1
+            }
+            case JUMP { k := x[k] }
+            case SPLIT {
+                if not re.again and been(seen, steps, k, i) { ok := false } else {
+                    append(ways, y[k])
+                    append(ways, i)
+                    append(ways, -2)
+                    k := x[k]
+                }
+            }
+            case EMPTY {
+                # Where the turn began that is being done.
+                alloc number := y[k]
+                if x[k] == 0 {
+                    append(ways, -1 - number)
+                    append(ways, saved[number])
+                    append(ways, 0)
+                    saved[number] := i
+                    k += 1
+                } else {
+                    k += saved[number] == i ? 2 : 1
+                }
+            }
+            case MANY {
+                if not re.again and been(seen, steps, k, i) { ok := false } else {
+                    alloc [least, most] := y[k]
+                    alloc n := 0
+                    alloc floor := i
+                    loop n != most {
+                        alloc next := single(re, k + 1, i)
+                        if next < 0 { break }
+                        i := next
+                        n += 1
+                        if n <= least { floor := i }
+                    }
+                    ok := n >= least
+                    if ok and i > floor {
+                        append(ways, k)
+                        append(ways, i)
+                        append(ways, floor)
+                    }
+                    k += 2
+                }
+            }
+            case FEW {
+                if not re.again and been(seen, steps, k, i) { ok := false } else {
+                    alloc [least, most] := y[k]
+                    alloc n := 0
+                    loop ok and n < least {
+                        i := single(re, k + 1, i)
+                        ok := i >= 0
+                        n += 1
+                    }
+                    if ok and n != most {
+                        append(ways, k)
+                        append(ways, i)
+                        append(ways, most < 0 ? -1 : most - n)
+                    }
+                    k += 2
+                }
+            }
+            case AT {
+                ok := is_at(x[k], y[k], i)
+                k += 1
+            }
+            case AGAIN {
+                alloc n := x[k] * 2
+                if saved[n] >= 0 and saved[n + 1] >= saved[n] {
+                    alloc end := same_text(saved[n], saved[n + 1], i, re.ic)
+                    ok := end >= 0
+                    i := end
+                }
+                k += 1
+            }
+            case LOOK {
+                alloc end := look(x[k], y[k], i, saved)
+                ok := end >= 0
+                i := end
+                k += 1
+            }
+            case DONE {
+                ok := goal < 0 or i == goal
+                if ok { return i }
+            }
+        }
+        if ok { continue }
+        # Back to the last place where there was another way.
+        loop true {
+            if length(ways) == 0 { return -1 }
+            alloc more := list_pop(ways)
+            i := list_pop(ways)
+            k := list_pop(ways)
+            if k < 0 {
+                saved[-1 - k] := i
+                continue
+            }
+            if more == -2 { break }
+            if op[k] == MANY {
+                i -= 1
+                loop i > more and (s.b[i] & 0xC0) == 0x80 { i -= 1 }
+                if op[k + 1] == ANY and i > more and s.b[i] >= 0xCC { i := chars.head(s.b, i) }
+                if i > more {
+                    append(ways, k)
+                    append(ways, i)
+                    append(ways, more)
+                }
+                k += 2
+            } else {
+                i := single(re, k + 1, i)
+                if i < 0 { continue }
+                if more != 1 {
+                    append(ways, k)
+                    append(ways, i)
+                    append(ways, more < 0 ? -1 : more - 1)
+                }
+                k += 2
+            }
+            break
+        }
+        s.steps += 1
+        if re.again and s.steps > 20000000 { wrong("the expression takes too long") }
+    }
+}
+
+# Was step k tried at place i before? Then it led nowhere.
+proc been(seen, steps, k, i) {
+    alloc place := i * steps + k
+    alloc bit := 1 << (place & 7)
+    place := place >> 3
+    loop length(seen) <= place { append(seen, 0) }
+    if (seen[place] & bit) != 0 { return true }
+    seen[place] := seen[place] | bit
+    return false
+}
+
+proc same_text(from, to, i, ic) {
+    alloc b := s.b
+    loop from < to {
+        if i >= length(b) { return -1 }
+        if b[from] != b[i] {
+            if not ic or chars.lower(chars.code(b, from)) != chars.lower(chars.code(b, i)) { return -1 }
+        }
+        from += chars.size(b, from)
+        i += chars.size(b, i)
+    }
+    return i
+}
+
+# What \@= and its relatives ask: the place to go on from, or -1.
+proc look(re, how, i, saved) {
+    alloc [sort, wanted] := how
+    alloc end := -1
+    if sort == "behind" {
+        alloc from := i
+        loop end < 0 {
+            alloc trial := saved[:]
+            end := run(re, from, trial, bytes_repeat(0, 0), i)
+            if end >= 0 { copy(trial, saved) }
+            if from == 0 or s.b[from - 1] == 10 { break }
+            from -= 1
+            loop from > 0 and (s.b[from] & 0xC0) == 0x80 { from -= 1 }
+        }
+    } else {
+        alloc trial := saved[:]
+        end := run(re, i, trial, bytes_repeat(0, 0), -1)
+        if end >= 0 and wanted { copy(trial, saved) }
+        if sort == "alone" { return end }
+    }
+    return (end >= 0) == wanted ? i : -1
+}
+
+proc copy(from, to) {
+    for k in 0..length(from) { to[k] := from[k] }
+}
+
+# The first match in line n that begins at the place `from` or behind it.
+proc find(re, lines, n, from) {
+    alloc line := lines.line
+    alloc b := line(n)
+    alloc first := re.first
+    if first >= 0 {
+        alloc k := from
+        loop k < length(b) and b[k] != first { k += 1 }
+        if k >= length(b) { return none }
+        from := k
+    }
+    s.b := b
+    s.lines := lines
+    s.n := n
+    s.last := n
+    s.starts := [0]
+    s.steps := 0
+    alloc end_of_line := length(b)
+    alloc seen := bytes_repeat(0, 0)
+    alloc empty := list_repeat(-1, 22 + re.loops[0])
+    alloc i := from
+    loop i <= end_of_line {
+        if first >= 0 {
+            loop i < end_of_line and s.b[i] != first { i += 1 }
+            if i == end_of_line { return none }
+        }
+        alloc saved := empty[:]
+        alloc end := run(re, i, saved, seen, -1)
+        if end >= 0 {
+            alloc start := i
+            if saved[20] >= 0 { start := saved[20] }
+            if saved[21] >= 0 { end := saved[21] }
+            if end < start { end := start }
+            alloc groups := [none]
+            for g in 1..10 {
+                append(groups, saved[g * 2] >= 0 and saved[g * 2 + 1] >= 0 ? [*spot(saved[g * 2]), *spot(saved[g * 2 + 1])] : none)
+            }
+            return [*spot(start), *spot(end), groups]
+        }
+        if re.begins or i >= end_of_line { return none }
+        i := i + 1 < end_of_line and s.b[i] < 0x80 and s.b[i + 1] < 0x80 ? i + 1 : chars.after(b, i)
+    }
+    return none
+}

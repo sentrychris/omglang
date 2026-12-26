@@ -1,0 +1,702 @@
+;;;omg
+
+# tools/vi/changes.omg: what operators do with a piece of the text
+#
+# The piece is an area:
+#
+#   {kind: "part", from: [line, place], to: [line, place]}     without the last place
+#   {kind: "lines", from: [line, place], to: [line, place]}
+#   {kind: "block", from:, to:, left: cell, right: cell}       right is -1 for up to the ends of the lines
+#
+# with `visual` if it was selected, `many` if what is deleted goes to "1 in
+# any case, and `forced` if the kind was asked for with v, V or Ctrl-V.
+
+import "state.omg" as state
+import "text.omg" as text
+import "chars.omg" as chars
+import "registers.omg" as registers
+import "../unix/lib/pattern.omg" as pattern
+
+alloc ed := state.ed
+alloc set := state.set
+alloc stop := state.stop
+
+proc spaces(n) { return bytes_repeat(32, n > 0 ? n : 0) }
+
+proc mark_change(from, to) {
+    text.t.marks["["] := from
+    text.t.marks["]"] := to
+}
+
+# === blocks ==================================================================
+
+# What a line has between two cells: [its bytes from, to, the first cell of
+# the character there, the cell behind the last]. Characters that lie only
+# partly in it belong to it.
+proc between(b, left, right) {
+    alloc [from, first] := chars.at_cell(b, left, set.tabstop)
+    if from >= length(b) { return [from, from, first, first] }
+    if right < 0 { return [from, length(b), first, chars.cell_at(b, length(b), set.tabstop)] }
+    alloc [last, cell] := chars.at_cell(b, right, set.tabstop)
+    if last >= length(b) { return [from, last, first, cell] }
+    return [from, chars.after(b, last), first, cell + chars.cells(b, last, cell, set.tabstop)]
+}
+
+# The text of a block in one line, as it is copied: what lies only partly in
+# it counts as spaces.
+proc block_text(b, left, right) {
+    alloc [from, to, first, behind] := between(b, left, right)
+    if from == to { return right >= 0 and first < left ? spaces(right - left + 1) : to_bytes([]) }
+    alloc before := 0
+    alloc after := 0
+    if first < left {
+        alloc next := chars.after(b, from)
+        alloc cell := first + chars.cells(b, from, first, set.tabstop)
+        if right >= 0 and cell > right + 1 { return spaces(right - left + 1) }
+        before := cell - left
+        from := next
+    }
+    if right >= 0 and behind > right + 1 and to > from {
+        alloc last := chars.before(b, to)
+        after := right + 1 - chars.cell_at(b, last, set.tabstop)
+        to := last
+    }
+    return spaces(before) + b[from:to] + spaces(after)
+}
+
+# The line without what is in the block. Parts of tabs stay as spaces.
+proc without_block(b, left, right) {
+    alloc [from, to, first, behind] := between(b, left, right)
+    if from == to { return b }
+    alloc rest := (first < left ? left - first : 0) + (right >= 0 and behind > right + 1 ? behind - right - 1 : 0)
+    return b[:from] + spaces(rest) + b[to:]
+}
+
+# === what an area holds ======================================================
+
+proc content(area) {
+    alloc [a, i] := area.from
+    alloc [b, k] := area.to
+    if area.kind == "lines" { return ["lines", text.lines(a, b), 0] }
+    if area.kind == "block" {
+        alloc width := 1
+        alloc out := []
+        for n in a..=b {
+            alloc line := text.line(n)
+            append(out, block_text(line, area.left, area.right))
+            alloc cells := area.right < 0 ? chars.cell_at(line, length(line), set.tabstop) - area.left : 0
+            if cells > width { width := cells }
+        }
+        return ["block", out, area.right >= 0 ? area.right - area.left + 1 : width]
+    }
+    if a == b { return ["part", [i < k ? text.line(a)[i:k] : to_bytes([])], 0] }
+    # From the start of a line to the start of another are whole lines.
+    if i == 0 and k == 0 and not area.visual and area.open { return ["lines", text.lines(a, b - 1), 0] }
+    alloc out := [text.line(a)[i:]]
+    if b > a + 1 { out := [*out, *text.lines(a + 1, b - 1)] }
+    append(out, text.line(b)[:k])
+    return ["part", out, 0]
+}
+
+proc copy(area, register) {
+    alloc what := content(area)
+    registers.put(register, what)
+    # As in vim, a copy ends before the place to which the move went.
+    alloc to := area.kind == "part" and has_key(area, "open") and area.open ? area.to : last_place(area)
+    mark_change([area.from[0], area.kind == "lines" ? 0 : area.from[1]], to)
+    tell(area.to[0] - area.from[0] + 1, "copied")
+}
+
+proc last_place(area) {
+    alloc [n, at] := area.to
+    if area.kind == "lines" { return last_of(n) }
+    if area.kind == "part" and at > 0 { return [n, chars.before(text.line(n), at)] }
+    return [n, at]
+}
+
+proc last_of(n) { return [n, chars.last(text.line(n))] }
+
+# Says how many lines something was done with, if they are more than a few.
+proc tell(n, what) {
+    if n > set.report { state.say(f"{n} lines {what}") }
+}
+
+# === deleting ================================================================
+
+# Is there nothing but blanks before this place, and after that one?
+proc only_blanks(a, i, b, k) {
+    alloc first := text.line(a)
+    alloc last := text.line(b)
+    return chars.first_sign(first) >= i and k + chars.first_sign(last[k:]) >= length(last)
+}
+
+# Takes the area away. For the operator c the last line of whole lines stays,
+# empty or with its indentation.
+proc delete(area, register, for_change) {
+    alloc [a, i] := area.from
+    alloc [b, k] := area.to
+    if text.t.empty { return none }
+    # A block without anything in it, in one line.
+    if area.kind == "block" and not for_change and a == b and length(content(area)[1][0]) == 0 { return none }
+    if area.kind == "part" {
+        if a == b and i >= k {
+            if for_change and has_key(area, "blank") { registers.deleted(register, ["part", [to_bytes([])], 0], area.many) }
+            return none
+        }
+        # As in vi, whole lines go when nothing but blanks would stay.
+        if not for_change and not area.visual and not area.forced and b > a and only_blanks(a, i, b, k) { area := {**area, kind: "lines"} }
+    }
+    if register != "" and not registers.may_be_written(register) { stop("") }
+    registers.deleted(register, content(area), area.many)
+    if not set.startofline { state.find_want() }
+    ed.line := a
+    ed.at := i
+    if area.kind == "lines" {
+        alloc many := b - a + 1
+        if for_change {
+            # As in vim the cursor is a line further on when this is undone.
+            if b > a { text.cursor.line := a + 1 }
+            alloc first := text.line(a)
+            alloc keep := set.autoindent ? chars.first_sign(first) : 0
+            text.replace(a, b, [first[:keep]])
+            ed.at := keep
+        } else {
+            text.cut(a, b)
+            if ed.line > text.count() { ed.line := text.count() }
+            state.to_start_of(ed.line)
+            tell(many, "deleted")
+        }
+        mark_change([a > text.count() ? text.count() : a, 0], [a > text.count() ? text.count() : a, 0])
+        return none
+    }
+    if area.kind == "block" {
+        alloc new := []
+        for n in a..=b { append(new, without_block(text.line(n), area.left, area.right)) }
+        text.replace(a, b, new)
+        alloc [at, _] := chars.at_cell(text.line(a), area.left, set.tabstop)
+        ed.at := at
+        mark_change([a, at], [b, at])
+        return none
+    }
+    if a == b {
+        alloc line := text.line(a)
+        text.set(a, line[:i] + line[k:])
+    } else {
+        text.replace(a, b, [text.line(a)[:i] + text.line(b)[k:]])
+        tell(b - a, "deleted")
+    }
+    mark_change([a, i], [a, i])
+}
+
+# === letters =================================================================
+
+# Changes each character of an area through each(c).
+proc each_char(area, each) {
+    alloc [a, i] := area.from
+    alloc [b, k] := area.to
+    alloc new := []
+    for n in a..=b {
+        alloc line := text.line(n)
+        alloc from := area.kind == "part" and n == a ? i : 0
+        alloc to := area.kind == "part" and n == b ? k : length(line)
+        if area.kind == "block" { [from, to] := between(line, area.left, area.right)[:2] }
+        append(new, mapped(line, from, to, each))
+    }
+    text.replace(a, b, new)
+    if area.kind == "block" {
+        alloc [at, _] := chars.at_cell(text.line(a), area.left, set.tabstop)
+        i := at
+    }
+    ed.line := a
+    ed.at := i
+    mark_change([a, area.kind == "lines" ? 0 : area.from[1]], last_place(area))
+    tell(b - a + 1, "changed")
+}
+
+# A block becomes `c` in all of its cells; Return divides its lines there.
+proc fill_block(area, c) {
+    alloc [a, b] := [area.from[0], area.to[0]]
+    alloc new := []
+    for n in a..=b {
+        alloc line := text.line(n)
+        alloc [from, to, first, behind] := between(line, area.left, area.right)
+        if from == to {
+            append(new, line)
+            continue
+        }
+        if c == 13 {
+            new := [*new, line[:from] + spaces(area.left - first), line[to:]]
+            continue
+        }
+        alloc last := area.right >= 0 and area.right + 1 < behind ? area.right + 1 : behind
+        alloc wide := chars.cells_of(c, area.left, set.tabstop)
+        alloc cells := last - area.left
+        alloc fill := to_bytes([])
+        for k in 0..cells // wide { fill := fill + chars.bytes_of(c) }
+        append(new, line[:from] + spaces(area.left - first) + fill + spaces(cells % wide + behind - last) + line[to:])
+    }
+    text.replace(a, b, new)
+    ed.line := a
+    alloc [at, _] := chars.at_cell(text.line(a), area.left, set.tabstop)
+    ed.at := at
+    mark_change(area.from, last_place(area))
+}
+
+proc mapped(line, from, to, each) {
+    alloc out := line[:from]
+    alloc at := from
+    loop at < to {
+        alloc size := chars.size(line, at)
+        alloc c := chars.code(line, at)
+        alloc other := c
+        if size > 1 or c < 0x80 { other := each(c) }
+        if other == c { out := out + line[at:at + size] } else { out := out + chars.bytes_of(other) }
+        at += size
+    }
+    return out + line[to:]
+}
+
+proc swap_case(c) { return chars.other_case(c) }
+
+proc rot13(c) {
+    if c >= 97 and c <= 122 { return (c - 97 + 13) % 26 + 97 }
+    if c >= 65 and c <= 90 { return (c - 65 + 13) % 26 + 65 }
+    return c
+}
+
+# === indentation =============================================================
+
+# How many cells the blanks at the front of a line take.
+proc indent_of(b) { return chars.cell_at(b, chars.first_sign(b), set.tabstop) }
+
+# Blanks that are `cells` wide.
+proc blanks(cells) {
+    if set.expandtab { return spaces(cells) }
+    return bytes_repeat(9, cells // set.tabstop) + spaces(cells % set.tabstop)
+}
+
+proc indented(b, cells) { return blanks(cells < 0 ? 0 : cells) + b[chars.first_sign(b):] }
+
+# The indentation of a line `amount` steps on; negative ones go back.
+proc shifted(cells, amount, round) {
+    alloc by := state.indent_by()
+    if not round { return cells + amount * by < 0 ? 0 : cells + amount * by }
+    alloc steps := cells // by
+    if cells % by != 0 and amount < 0 { amount += 1 }
+    return steps + amount < 0 ? 0 : (steps + amount) * by
+}
+
+proc shift(area, amount) {
+    alloc [a, i] := area.from
+    alloc b := area.to[0]
+    if not set.startofline { state.find_want() }
+    if area.kind == "block" {
+        alloc [at, _] := chars.at_cell(text.line(a), area.left, set.tabstop)
+        i := at
+    }
+    alloc new := []
+    for n in a..=b {
+        alloc line := text.line(n)
+        if length(line) > 0 {
+            line := area.kind == "block" ? block_shifted(line, area.left, amount) : indented(line, shifted(indent_of(line), amount, set.shiftround))
+        }
+        append(new, line)
+    }
+    text.replace(a, b, new)
+    ed.line := a
+    if area.kind == "block" { ed.at := i } else { state.to_start_of(a) }
+    mark_change([a, i], last_of(b))
+    tell(b - a + 1, amount > 0 ? "indented" : "moved back")
+}
+
+proc block_shifted(line, left, amount) {
+    alloc [at, cell] := chars.at_cell(line, left, set.tabstop)
+    if at >= length(line) and (cell < left or amount < 0) { return line }
+    alloc by := state.indent_by()
+    alloc end := at
+    alloc wide := cell
+    loop end < length(line) and chars.is_blank(line[end]) {
+        wide += chars.cells(line, end, wide, set.tabstop)
+        end += 1
+    }
+    if cell < left and at < length(line) and not chars.is_blank(line[at]) {
+        at := chars.after(line, at)
+        cell := chars.cell_at(line, at, set.tabstop)
+        end := at
+        wide := cell
+        loop end < length(line) and chars.is_blank(line[end]) {
+            wide += chars.cells(line, end, wide, set.tabstop)
+            end += 1
+        }
+    }
+    if amount > 0 {
+        # The blanks before the block move along, so that tabs can be used.
+        loop at > 0 and chars.is_blank(line[at - 1]) { at -= 1 }
+        cell := chars.cell_at(line, at, set.tabstop)
+    }
+    alloc goal := wide + amount * by
+    if amount < 0 {
+        alloc least := cell < left ? left : cell
+        if goal < least { goal := least }
+        if wide < goal { return line }
+    }
+    # The blanks from the cell on, with tabs where they fit.
+    alloc fill := to_bytes([])
+    alloc c := cell
+    if not set.expandtab and amount > 0 {
+        loop c - c % set.tabstop + set.tabstop <= goal {
+            append(fill, 9)
+            c := c - c % set.tabstop + set.tabstop
+        }
+    }
+    return line[:at] + fill + spaces(goal - c) + line[end:]
+}
+
+# === joining =================================================================
+
+# Lines a to b become one. With `spaced` their indentation becomes a space.
+proc join(a, b, spaced) {
+    alloc out := text.line(a)
+    alloc at := 0
+    # The line that came last, of which only a space at the end counts.
+    alloc piece := out
+    for n in a + 1..=b {
+        alloc next := text.line(n)
+        alloc gap := 0
+        if spaced {
+            next := next[chars.first_sign(next):]
+            if length(next) > 0 and next[0] != 41 and length(out) > 0 {
+                alloc last := length(piece) > 0 ? piece[length(piece) - 1] : 0
+                # A space that is there already will do.
+                alloc before := last
+                if last == 32 { before := length(piece) > 1 ? piece[length(piece) - 2] : 0 } elif last != 9 { gap := 1 }
+                if set.joinspaces and before in [46, 33, 63] { gap += 1 }
+            }
+        }
+        at := length(out)
+        out := out + spaces(gap) + next
+        piece := next
+    }
+    text.replace(a, b, [out])
+    ed.line := a
+    ed.at := at
+    mark_change([a, at], last_of(a))
+    tell(b - a + 1, "joined")
+}
+
+# === putting in ==============================================================
+
+# Puts a register into the text, `count` times: behind the cursor or before
+# it. `how` can have: behind (the cursor goes behind the new text), lines
+# (even if it is no whole lines), split (whole lines in the middle of a line).
+proc put(what, ahead, count, how) {
+    if what == none { stop("There is nothing in this register") }
+    alloc [kind, lines, width] := what
+    if has_key(how, "lines") and kind != "lines" { kind := "lines" }
+    if kind == "block" { return put_block(lines, width, ahead, count, how) }
+    alloc n := ed.line
+    if kind == "lines" {
+        alloc new := lines
+        for k in 1..count { new := [*new, *lines] }
+        alloc after := ahead ? n : n - 1
+        if has_key(how, "split") {
+            alloc line := state.line()
+            alloc at := ahead ? chars.after(line, ed.at) : ed.at
+            text.replace(n, n, [line[:at], *new, line[at:]])
+            after := n
+        } else {
+            text.add(after, new)
+        }
+        alloc end := after + length(new)
+        mark_change([after + 1, 0], last_of(end))
+        if has_key(how, "behind") {
+            ed.line := end + 1 > text.count() ? text.count() : end + 1
+            ed.at := 0
+        } elif has_key(how, "last") {
+            ed.line := end
+            state.to_first()
+        } else {
+            ed.line := after + 1
+            state.to_first()
+        }
+        tell(length(new), "more")
+        return none
+    }
+    alloc line := state.line()
+    alloc at := ahead and length(line) > 0 ? chars.after(line, ed.at) : ed.at
+    if length(lines) == 1 {
+        alloc new := repeated(lines[0], count)
+        text.set(n, line[:at] + new + line[at:])
+        alloc end := at + length(new)
+        mark_change([n, at], [n, end > at ? chars.before(line[:at] + new, end) : at])
+        ed.at := has_key(how, "behind") or end == at ? end : chars.before(text.line(n), end)
+        if end == at and ahead and at > 0 { ed.at := chars.before(line, at) }
+        return none
+    }
+    alloc new := [line[:at] + lines[0], *lines[1:]]
+    for k in 1..count {
+        alloc end := length(new) - 1
+        new[end] := new[end] + lines[0]
+        new := [*new, *lines[1:]]
+    }
+    alloc last := length(new) - 1
+    alloc end := length(new[last])
+    new[last] := new[last] + line[at:]
+    text.replace(n, n, new)
+    mark_change([n, at], [n + last, end > 0 ? chars.before(new[last], end) : 0])
+    if has_key(how, "behind") {
+        ed.line := n + last
+        ed.at := end
+    } else {
+        ed.at := at
+    }
+    tell(last, "more")
+}
+
+proc repeated(b, count) {
+    alloc out := b
+    for k in 1..count { out := out + b }
+    return out
+}
+
+# Puts a piece of a line into all lines from this one to `last`, in the same
+# cell. Lines that end before it stay as they are.
+proc put_in_each(what, last, ahead, count) {
+    alloc line := state.line()
+    alloc at := ahead ? chars.after(line, ed.at) : ed.at
+    alloc cell := chars.cell_at(line, at, set.tabstop)
+    alloc new := to_bytes([])
+    for k in 0..count { new := new + what[1][0] }
+    alloc a := ed.line
+    put(what, ahead, count, {})
+    for n in a + 1..=last {
+        alloc b := text.line(n)
+        alloc [i, first] := chars.at_cell(b, cell, set.tabstop)
+        if i < length(b) or first == cell { text.set(n, b[:i] + new + b[i:]) }
+    }
+}
+
+proc put_block(lines, width, ahead, count, how) {
+    alloc n := ed.line
+    alloc line := state.line()
+    alloc cell := chars.cell_at(line, ed.at, set.tabstop)
+    if ahead and ed.at < length(line) { cell += chars.cells(line, ed.at, cell, set.tabstop) }
+    alloc last := n + length(lines) - 1
+    alloc old := text.lines(n, last > text.count() ? text.count() : last)
+    alloc new := []
+    alloc place := [n, 0]
+    alloc end := [last, 0]
+    for k in 0..length(lines) {
+        alloc b := k < length(old) ? old[k] : to_bytes([])
+        alloc [at, first] := chars.at_cell(b, cell, set.tabstop)
+        alloc before := 0
+        alloc after := 0
+        alloc rest := at
+        if at >= length(b) {
+            before := cell - first
+        } elif first < cell {
+            # In the middle of a tab, which makes room as spaces, or of a
+            # wide character, which stays whole and comes behind.
+            before := cell - first
+            if b[at] == 9 {
+                after := first + chars.cells(b, at, first, set.tabstop) - cell
+                rest := at + 1
+            }
+        }
+        alloc one := lines[k]
+        alloc fill := width - chars.cell_at(one, length(one), set.tabstop)
+        alloc middle := to_bytes([])
+        for turn in 0..count {
+            middle := middle + one
+            if turn < count - 1 or rest < length(b) or after > 0 { middle := middle + spaces(fill) }
+        }
+        if k == 0 { place := [n, at + before] }
+        end := [n + k, at + before + length(middle) - (length(middle) > 0 ? 1 : 0)]
+        append(new, b[:at] + spaces(before) + middle + spaces(after) + b[rest:])
+    }
+    if length(old) == length(new) {
+        text.replace(n, last, new)
+    } else {
+        text.replace(n, n + length(old) - 1, new)
+    }
+    mark_change(place, end)
+    if has_key(how, "behind") {
+        ed.line := last
+        ed.at := end[1] + 1
+    } else {
+        ed.line := n
+        ed.at := place[1]
+    }
+}
+
+# === numbers =================================================================
+
+# Adds to the number at the cursor or behind it in the line. Returns false
+# when there is none.
+proc add(n, at, by, visual) {
+    alloc b := text.line(n)
+    alloc kinds := set.nrformats
+    alloc hex_too := str_find(kinds, "hex") >= 0
+    alloc bin_too := str_find(kinds, "bin") >= 0
+    alloc octal_too := str_find(kinds, "octal") >= 0
+    alloc end := length(b)
+    alloc i := at
+    alloc from := -1
+    if not visual {
+        # Back to the start of a number that the cursor is in.
+        if hex_too {
+            loop i > 0 and i < end and is_hex(b[i]) { i -= 1 }
+            if i < end and (b[i] == 120 or b[i] == 88) and i > 0 and b[i - 1] == 48 and i + 1 < end and is_hex(b[i + 1]) {
+                from := i - 1
+            } else {
+                i := at
+            }
+        }
+        if from < 0 and bin_too {
+            loop i > 0 and i < end and (b[i] == 48 or b[i] == 49) { i -= 1 }
+            if i < end and (b[i] == 98 or b[i] == 66) and i > 0 and b[i - 1] == 48 and i + 1 < end and (b[i + 1] == 48 or b[i + 1] == 49) { from := i - 1 } else { i := at }
+        }
+        if from < 0 { loop i > 0 and i < end and is_digit(b[i]) and is_digit(b[i - 1]) { i -= 1 } }
+    }
+    if from < 0 {
+        loop i < end and not is_digit(b[i]) { i += 1 }
+        from := i
+    }
+    if from >= end { return false }
+    # What is it?
+    alloc base := 10
+    alloc digits := from
+    if b[from] == 48 and from + 2 < end + 0 {
+        alloc c := b[from + 1]
+        if hex_too and (c == 120 or c == 88) and is_hex(b[from + 2]) { base := 16 }
+        if bin_too and (c == 98 or c == 66) and (b[from + 2] == 48 or b[from + 2] == 49) { base := 2 }
+        if base != 10 { digits := from + 2 }
+    }
+    if base == 10 and octal_too and b[from] == 48 and from + 1 < end and is_digit(b[from + 1]) {
+        base := 8
+        alloc k := from
+        loop k < end and is_digit(b[k]) {
+            if b[k] > 55 { base := 10 }
+            k += 1
+        }
+    }
+    alloc stop_at := digits
+    loop stop_at < end and digit(b[stop_at]) < base { stop_at += 1 }
+    alloc negative := base == 10 and from > 0 and b[from - 1] == 45 and not (visual and from == at)
+    alloc value := 0
+    for k in digits..stop_at { value := value * base + digit(b[k]) }
+    if length(b[digits:stop_at]) > 18 { return false }
+    if negative { value := -value }
+    value += by
+    alloc size := stop_at - digits
+    alloc new := ""
+    if base == 10 {
+        new := f"{value < 0 ? -value : value}"
+        # Zeros in front stay.
+        if size > 1 and b[digits] == 48 { loop length(new) < size { new := "0" + new } }
+        if value < 0 { new := "-" + new }
+        if negative { from -= 1 }
+    } else {
+        if value < 0 { value := value & 0x7FFFFFFFFFFFFFFF }
+        alloc large := false
+        for k in digits..stop_at {
+            if b[k] >= 65 and b[k] <= 70 { large := true }
+            if b[k] >= 97 { large := false }
+        }
+        new := in_base(value, base)
+        if large { new := bytes_to_string(to_bytes([chars.upper(c) for c in string_bytes(new)])) }
+        loop length(new) < size { new := "0" + new }
+        if base == 8 and new[0] != "0" { new := "0" + new }
+        new := bytes_to_string(b[from:digits]) + new
+    }
+    alloc bytes := to_bytes(new)
+    text.set(n, b[:from] + bytes + b[stop_at:])
+    ed.line := n
+    ed.at := from + length(bytes) - 1
+    mark_change([n, from], [n, ed.at])
+    return true
+}
+
+proc is_digit(c) { return c >= 48 and c <= 57 }
+
+proc is_hex(c) { return digit(c) < 16 }
+
+proc digit(c) { return is_digit(c) ? c - 48 : c >= 97 and c <= 122 ? c - 87 : c >= 65 and c <= 90 ? c - 55 : 99 }
+
+proc in_base(n, base) {
+    if n == 0 { return "0" }
+    alloc out := ""
+    loop n > 0 {
+        out := "0123456789abcdef"[n % base] + out
+        n := n // base
+    }
+    return out
+}
+
+# === filling lines ===========================================================
+
+# gq: the lines a to b as paragraphs whose lines are no longer than the text
+# width. A paragraph keeps the indentation of its first line.
+proc fill(a, b) {
+    alloc width := set.textwidth > 0 ? set.textwidth : (ed.columns - 1 < 79 ? ed.columns - 1 : 79)
+    alloc out := []
+    alloc words := []
+    alloc indents := [to_bytes([]), to_bytes([])]
+    alloc rows := 0
+    for n in a..=b + 1 {
+        alloc line := n <= b ? text.line(n) : to_bytes([])
+        alloc first := chars.first_sign(line)
+        if first >= length(line) {
+            if length(words) > 0 { out := [*out, *filled(words, indents, width)] }
+            words := []
+            rows := 0
+            if n <= b { append(out, to_bytes([])) }
+            continue
+        }
+        if rows < 2 { indents[rows] := line[:first] }
+        if rows == 0 { indents[1] := set.autoindent ? line[:first] : to_bytes([]) }
+        rows += 1
+        words := [*words, *words_of(line)]
+    }
+    if out != text.lines(a, b) { text.replace(a, b, out) }
+    ed.line := a + length(out) - 1
+    state.to_first()
+    mark_change([a, 0], last_of(a + length(out) - 1))
+}
+
+proc words_of(line) {
+    alloc out := []
+    alloc i := chars.first_sign(line)
+    loop i < length(line) {
+        alloc from := i
+        loop i < length(line) and not chars.is_blank(line[i]) { i += 1 }
+        append(out, line[from:i])
+        loop i < length(line) and chars.is_blank(line[i]) { i += 1 }
+    }
+    return out
+}
+
+proc filled(words, indents, width) {
+    alloc out := []
+    alloc row := indents[0]
+    alloc cells := chars.cell_at(row, length(row), set.tabstop)
+    alloc fresh := true
+    for word in words {
+        alloc wide := chars.cell_at(word, length(word), set.tabstop)
+        if not fresh and cells + 1 + wide > width {
+            append(out, row)
+            row := indents[1]
+            cells := chars.cell_at(row, length(row), set.tabstop)
+            fresh := true
+        }
+        if not fresh {
+            row := row + to_bytes([32])
+            cells += 1
+        }
+        row := row + word
+        cells += wide
+        fresh := false
+    }
+    append(out, row)
+    return out
+}

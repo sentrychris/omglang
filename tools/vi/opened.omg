@@ -1,0 +1,174 @@
+;;;omg
+
+# tools/vi/opened.omg: the file that is open, the one before it, and those of
+# the command line
+
+import "state.omg" as state
+import "text.omg" as text
+import "files.omg" as files
+import "keys.omg" as keys
+
+alloc ed := state.ed
+alloc set := state.set
+alloc stop := state.stop
+
+alloc o := {
+    at: {},                         # path: where the cursor was when it was left
+    guard: none,                    # called before a file is written over
+    kept: none                      # called with (path) after it was written, and with none when the text is left
+}
+
+# What is said about a file: its name, how large it is, and what is special.
+proc described(file, lines, bytes, more) {
+    return f"\"{file}\" {lines} {lines == 1 ? "line" : "lines"}, {bytes} {bytes == 1 ? "byte" : "bytes"}{more == "" ? "" : ", " + more}"
+}
+
+# --- opening -----------------------------------------------------------------
+
+# Does the text have changes that are not in the file?
+proc is_changed() { return text.is_changed() }
+
+# Nothing may be lost when another file is opened, or vi ends.
+proc must_be_saved(force) {
+    if force or not text.is_changed() { return none }
+    if set.autowrite and ed.path != "" and not set.readonly {
+        save("", false, 1, text.count(), true, false)
+        return none
+    }
+    stop("The text has changes that are not saved: :w saves them, and with ! they are given up")
+}
+
+# Shows a file in place of the text, "" for a new one without a name.
+proc open(file, force) {
+    must_be_saved(force)
+    alloc got := file == "" ? none : files.load(file)
+    alloc kept := o.kept
+    if kept != none { kept(none) }
+    if ed.path != "" { o.at[ed.path] := state.place() }
+    if file != ed.path {
+        if ed.path != "" { ed.other := ed.path }
+        ed.path := file
+    }
+    take(got)
+    alloc there := has_key(o.at, file) ? o.at[file] : [1, 0]
+    if there[0] > text.count() { there := [text.count(), 0] }
+    state.go(there[0], there[1])
+    state.keep_inside()
+    if there == [1, 0] { state.to_first() }
+}
+
+# What was read becomes the text.
+proc take(got) {
+    text.begin(got == none ? [] : got.lines)
+    ed.mode := "normal"
+    ed.last_area := none
+    ed.top := 1
+    files.f.about := got == none ? none : got.about
+    set.endofline := got == none or got.ends
+    set.fileformat := got != none and got.dos ? "dos" : "unix"
+    set.readonly := got != none and not may_write(ed.path)
+    if ed.path == "" {
+        state.say("")
+    } elif got == none {
+        state.say(f"\"{ed.path}\" is a new file")
+    } else {
+        alloc more := [*(set.readonly ? ["read only"] : []), *(got.dos ? ["lines end as on Windows"] : []), *(got.ends ? [] : ["the last line has no end"])]
+        state.say(described(ed.path, length(got.lines), got.bytes, list_join(more, ", ")))
+    }
+}
+
+# Is it a file that this user may write to? Trying that changes nothing.
+proc may_write(file) {
+    alloc info := files.about(file)
+    if info == none or info.kind != "file" { return true }
+    if (info.mode & 0o222) == 0 { return false }
+    try { file_close(file_open(files.there(file), "ab")) } except e { return false }
+    return true
+}
+
+# --- saving ------------------------------------------------------------------
+
+# :w. `file` is "" for the one that is open. With `after` it is added to what
+# is there.
+proc save(file, force, a, b, whole, after) {
+    alloc own := file == "" or file == ed.path
+    if file == "" {
+        if ed.path == "" { stop("The text has no name yet: :w NAME gives it one") }
+        file := ed.path
+    }
+    alloc now := files.about(file)
+    if now != none and now.kind == "dir" { stop(f"{file} is a folder") }
+    if not force and not set.writeany and not after {
+        if own {
+            if not whole { stop("This would write only a part of the text over the file; :w! does it") }
+            if set.readonly { stop("The file is only for reading; :w! tries it all the same") }
+            alloc was := files.f.about
+            if now != none and was == none { stop("There is such a file now, which was not there before; :w! writes over it") }
+            if now != none and (now.mtime != was.mtime or now.size != was.size) { stop("Somebody else has changed the file since it was read; :w! writes over it") }
+        } elif now != none and now.kind == "file" {
+            stop("There is such a file already; :w! writes over it")
+        }
+    }
+    if after and now == none and not force { stop(f"There is no file {file}; :w! >> makes it") }
+    alloc opened := false
+    if own and force and now != none and now.kind == "file" and (now.mode & 0o200) == 0 {
+        # Its owner may allow it for the moment.
+        try {
+            chmod(files.there(file), now.mode | 0o200)
+            opened := true
+        } except e { }
+    }
+    # While the file is written over, neither the old nor the new one is there.
+    if o.guard != none and own and whole and now != none and now.size > 0 {
+        alloc guard := o.guard
+        guard()
+    }
+    alloc bytes := 0
+    try { bytes := files.store(file, a, b, after ? "ab" : "wb") } finally {
+        if opened { try { chmod(files.there(file), now.mode) } except e { } }
+    }
+    if ed.path == "" and whole and not after {
+        ed.path := file
+        own := true
+    }
+    if own {
+        files.f.about := files.about(file)
+        if whole and not after {
+            text.is_saved()
+            if set.fixendofline { set.endofline := true }
+            alloc kept := o.kept
+            if kept != none { kept(file) }
+        }
+    } elif whole and ed.other == "" {
+        ed.other := file
+    }
+    alloc lines := a == 1 and b == 1 and text.t.empty ? 0 : b - a + 1
+    state.say(described(file, lines, bytes, after ? "added" : now == none ? "a new file" : "written"))
+}
+
+# --- the files of the command line -------------------------------------------
+
+proc go_to(n, force) {
+    if length(ed.args) == 0 { stop("No files were named") }
+    if n < 0 { stop("This is the first file") }
+    if n >= length(ed.args) { stop("This is the last file") }
+    open(ed.args[n], force)
+    ed.arg := n
+    if length(ed.args) > 1 { state.say(f"({n + 1} of {length(ed.args)}) {ed.message}") }
+}
+
+proc other(force) {
+    if ed.other == "" { stop("There was no other file") }
+    open(ed.other, force)
+}
+
+# What Ctrl-G says.
+proc about() {
+    alloc parts := [ed.path == "" ? "no name" : f"\"{ed.path}\""]
+    if text.is_changed() { append(parts, "changed") }
+    if set.readonly { append(parts, "read only") }
+    alloc count := text.count()
+    if text.t.empty { append(parts, "empty") } else { append(parts, f"line {ed.line} of {count}, {ed.line * 100 // count}%") }
+    if length(ed.args) > 1 { append(parts, f"file {ed.arg + 1} of {length(ed.args)}") }
+    return list_join(parts, ", ")
+}
