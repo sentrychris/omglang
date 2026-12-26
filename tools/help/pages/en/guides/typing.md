@@ -21,7 +21,15 @@ Type the sounds in pinyin: `nihao`. The likeliest text is on top of a list.
 - `Enter`: leaves the letters as they are
 - `Escape`: forgets them
 
-The first letters are often enough: `nh`. The characters are the simplified ones.
+The first letters are often enough: `nh`. "Chinese (Pinyin)" gives simplified characters,
+"Chinese (Pinyin, traditional)" those of Taiwan and Hong Kong.
+
+For "Chinese (Zhuyin)" the signs are where the keyboards of Taiwan have them. The key of
+the tone ends a syllable: `Space`, `6`, `3`, `4` or `7`.
+
+- `Down`: other words for this place
+- `Left`, `Right`: to another place in the text
+- `Enter`: writes the text
 
 ## Japanese
 

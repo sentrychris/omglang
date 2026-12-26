@@ -421,14 +421,14 @@ Chinese, Japanese, Korean, Vietnamese, Amharic and Tamil99 from the keyboard
 
 ## Other languages: `tools/lang/`
 
-The desktop speaks 18 languages ([its README](../../tools/lang/README.md),
+The desktop speaks 19 languages ([its README](../../tools/lang/README.md),
 [ADR 26](../adr/0026-the-desktop-in-other-languages.md)).
 
 - A new text for people needs nothing where it goes straight into a label,
   a button, a menu or a title of the toolkit. Put together, it goes through
   `say.fill` or `say.many`, never an f-string.
 - After any change of a text run `omg tools/lang/collect.omg`, and translate
-  what is new in the 17 files `tools/lang/data/*.po`. The suite `lang` fails
+  what is new in the 18 files `tools/lang/data/*.po`. The suite `lang` fails
   until you do. Texts that were changed are new ones; the old ones stay in
   the file, marked with `#~`.
 - Text that is not looked up where it stands needs a comment `# say these`;

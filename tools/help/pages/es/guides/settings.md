@@ -1,4 +1,4 @@
-<!-- Translated from English page 744ff60f. -->
+<!-- Translated from English page aa11021e. -->
 
 # Configuración
 
@@ -14,7 +14,7 @@ que ahí el programa le pide su contraseña.
 - **El idioma equivocado**: la página «Idioma». El escritorio cambia al momento, y un programa cuando
   se vuelve a abrir.
 - **Claro u oscuro**, y un color o una imagen para el fondo: también en «Aspecto».
-- **Salen letras equivocadas**: la página «Teclado» tiene una lista de 116 teclados. Vea
+- **Salen letras equivocadas**: la página «Teclado» tiene una lista de 118 teclados. Vea
   [Idiomas y teclados](languages.md).
 - **El reloj va mal por horas**: elija su lugar en la página «Fecha y hora». Si es la hora misma la
   que está mal, `admin date -s "2026-12-25 18:30"` en el terminal la ajusta.

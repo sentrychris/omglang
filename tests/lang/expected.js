@@ -15,7 +15,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const LANGUAGES = ['ar', 'de', 'es', 'fr', 'he', 'hi', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'ru', 'tr', 'uk', 'vi', 'zh'];
+const LANGUAGES = ['ar', 'de', 'es', 'fr', 'he', 'hi', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'ru', 'tr', 'uk', 'vi', 'zh', 'zh-Hant'];
 const MORE = [1000, 1001, 1002, 1005, 1011, 1021, 1111, 10000, 12345, 1000000, 1000001, 2000000];
 const NUMBERS = ['0', '7', '999', '1000', '9999', '12345', '123456', '1234567', '-1234567', '0.5', '1234.25'];
 const DAYS = [Date.UTC(2026, 11, 25, 15, 4, 5), Date.UTC(2024, 1, 29, 0, 0, 0), Date.UTC(1999, 7, 1, 9, 30, 59)];
@@ -30,12 +30,12 @@ const NUMBERED = ['page 9', 'page 10', 'page 10b', 'Page 2', 'page 100', '7', '1
     '_a', '-a', '[a]', '(1)', '~a', '#1', '$5', '€5', '1_a', '1-a', '1 a', '1.a', '1a', 'a…b', 'ab', 'a b', '“a”', '«a»', '…'];
 // Some words of a language, longer than two letters and in its own script;
 // in Chinese what stands between two marks.
-const SCRIPT = {ar: 'Arabic', he: 'Hebrew', hi: 'Devanagari', ja: 'Katakana', ko: 'Hangul', ru: 'Cyrillic', uk: 'Cyrillic', zh: 'Han'};
+const SCRIPT = {ar: 'Arabic', he: 'Hebrew', hi: 'Devanagari', ja: 'Katakana', ko: 'Hangul', ru: 'Cyrillic', uk: 'Cyrillic', zh: 'Han', 'zh-Hant': 'Han'};
 function words(code) {
     const text = fs.readFileSync(path.join(__dirname, '../../tools/lang/data', `${code}.po`), 'utf8');
     const said = [...text.matchAll(/^msgstr(?:\[\d\])? "(.*)"$/gm)].map((m) => m[1]).join(' ');
     const script = SCRIPT[code] || 'Latin';
-    const all = [...new Set(said.replace(/॰/g, ' ').match(new RegExp(`[\\p{Script=${script}}\\p{M}ー]{${code === 'zh' ? 2 : 3},}`, 'gu')))];
+    const all = [...new Set(said.replace(/॰/g, ' ').match(new RegExp(`[\\p{Script=${script}}\\p{M}ー]{${SCRIPT[code] === 'Han' ? 2 : 3},}`, 'gu')))];
     const step = Math.max(1, Math.floor(all.length / 250));
     return all.filter((_, i) => i % step === 0);
 }

@@ -1,4 +1,4 @@
-<!-- Translated from English page 35c74f95. -->
+<!-- Translated from English page 18d5f27d. -->
 
 # Gõ tiếng Trung, tiếng Nhật, tiếng Hàn và các tiếng khác
 
@@ -22,7 +22,15 @@ Gõ âm theo pinyin: `nihao`. Văn bản có khả năng nhất đứng đầu d
 - `Enter`: giữ nguyên các chữ cái
 - `Escape`: bỏ chúng đi
 
-Thường chỉ cần chữ cái đầu: `nh`. Chữ viết ra là chữ giản thể.
+Thường chỉ cần chữ cái đầu: `nh`. “Tiếng Trung (bính âm)” cho chữ giản thể, “Tiếng Trung
+(bính âm, phồn thể)” cho chữ của Đài Loan và Hồng Kông.
+
+Với “Tiếng Trung (chú âm)”, các ký hiệu nằm đúng chỗ như trên bàn phím của Đài Loan. Phím
+thanh điệu kết thúc một âm tiết: `Space`, `6`, `3`, `4` hoặc `7`.
+
+- `Down`: từ khác cho chỗ này
+- `Left`, `Right`: đến chỗ khác trong văn bản
+- `Enter`: viết ra văn bản
 
 ## Tiếng Nhật
 

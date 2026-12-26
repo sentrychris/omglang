@@ -1,4 +1,4 @@
-<!-- Translated from English page bdc83863. -->
+<!-- Translated from English page 3f740e69. -->
 
 # Ayarlar
 
@@ -7,7 +7,7 @@ Masaüstünün görünümü, dili, klavye, saat, ses, ağ ve kişiler için bir 
 - **Görünüm**: açık ya da koyu, her şeyin boyutu, arka plan
 - **Erişilebilirlik**: güçlü renkler, büyüteç, ekranı okuyan bir ses, tuşlar ve fare için
   yardım
-- **Dil**: masaüstünün dili, 18 tane var
+- **Dil**: masaüstünün dili, 19 tane var
 - **Klavye**: tuşlarınızın üzerinde ne yazdığı ve logolu tuşun başlattığı programlar
 - **Tarih ve saat**: 24 ya da 12 saat ve bulunduğunuz yer
 - **Ses**: her şeyin ve ses çıkaran her programın yüksekliği

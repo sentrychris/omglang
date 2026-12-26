@@ -1,4 +1,4 @@
-<!-- Translated from English page 259e975d. -->
+<!-- Translated from English page 367526b4. -->
 
 # Idiomas y teclados
 
@@ -6,10 +6,10 @@ El escritorio en su idioma, y las letras que necesita.
 
 ## El idioma del escritorio
 
-La página «Idioma» de la [configuración](../programs/settings.md) tiene 18: inglés, árabe, chino,
-neerlandés, francés, alemán, hebreo, hindi, italiano, japonés, coreano, polaco, portugués, ruso, español,
-turco, ucraniano y vietnamita. Las fechas, los números y el orden de los nombres lo siguen. En árabe y en
-hebreo las ventanas empiezan por la derecha.
+La página «Idioma» de la [configuración](../programs/settings.md) tiene 19: inglés, árabe, chino
+(simplificado y tradicional), neerlandés, francés, alemán, hebreo, hindi, italiano, japonés, coreano,
+polaco, portugués, ruso, español, turco, ucraniano y vietnamita. Las fechas, los números y el orden de
+los nombres lo siguen. En árabe y en hebreo las ventanas empiezan por la derecha.
 
 El escritorio cambia al momento, y un programa cuando se vuelve a abrir. En el terminal,
 `OMG_LANGUAGE=de files` abre un solo programa en alemán.
@@ -19,7 +19,7 @@ están en su idioma en la medida en que alguien las ha traducido.
 
 ## El teclado
 
-Elija en la página «Teclado» lo que está impreso en sus teclas, y pruébelo en el campo de debajo. Hay 116,
+Elija en la página «Teclado» lo que está impreso en sus teclas, y pruébelo en el campo de debajo. Hay 118,
 de Albania a Vietnam.
 
 - **Un segundo alfabeto**: los teclados de griego, ruso, árabe, hindi y otros tienen también las letras
