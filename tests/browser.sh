@@ -478,6 +478,12 @@ if [ "$(br fonts)" = "found" ]; then
         "$(tr -d '\r' < tests/browser/want/js-grown.txt)" "$(br_page tests/browser/pages/js/grown.html)"
     assert_eq "what somebody hears who watches a page that is being read, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-heard.txt)" "$(br_page tests/browser/pages/js/heard.html)"
+    assert_eq "what the observers of sizes and views can be given and say, and when, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-sights.txt)" \
+        "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/sights.html)"
+    assert_eq "what they see of six pages that change and scroll at random, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-views.txt)" \
+        "$(br_page --wait 9000 --page-only --size 1280x720 tests/browser/pages/js/views.html)"
     assert_eq "the rows and cells of tables, as in Chromium" \
         "$(tr -d '\r' < tests/browser/want/js-tables.txt)" "$(br_page tests/browser/pages/js/tables.html)"
     assert_eq "what is wrong with 700 fields of forms, as in Chromium" \
