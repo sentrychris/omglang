@@ -120,6 +120,11 @@ make three different things. For smaller ones there are two ways to turn a block
 a quick one and that of the standard, and films seldom need the second.
 So `web_test vp9` also turns 5,000 random blocks in both ways.
 
+`certain.omg` asks the compiler what it knows of the busiest loops of all three decoders
+in the program that decodes for the player. `vp9.Stream()` instead of `alloc make :=
+vp9.Stream` and `make()` changes no picture, but it hides the whole module from the
+compiler, and VP9 took 30 ms for a picture of 1280 x 720 instead of 18.
+
 libvpx's own test films (`vp90-2-*.webm` and others, 159 of profile 0) are too large to be
 here. They were decoded like libvpx after each step of the work.
 
