@@ -50,7 +50,8 @@ A translation has the same path below the folder of its language:
 
 Whoever changes an English page need not wait for translators. Its translations
 are older then: the window says so below the title, with a link to the English
-page, and `omg tools/help/translate.omg` lists them.
+page, `man` names the command that shows it, and `omg tools/help/translate.omg`
+lists them.
 
 The pages about commands stay in English. The translations were made by Claude; nobody who
 speaks one of the languages every day has read them yet.
@@ -67,8 +68,6 @@ then `de`, then `en`, page by page.
 
 ## Limits
 
-- `man` shows translated pages too, but calls the keys by their English names, and
-  does not say when a translation is old.
 - Pages in the format of roff (`man` on Linux) are not read.
 - Searching reads all pages that do not have the word in their title or
   first sentence. With 146 pages nobody notices.
