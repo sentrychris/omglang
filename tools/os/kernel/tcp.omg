@@ -176,7 +176,7 @@ alloc TI_TIMEOUTS       := 1824            # how often we heard nothing for too 
 
 alloc TK_WAITS_SINCE    := 1832            # the tick when we first sent again and got no answer
 alloc TK_ACKED          := 1840            # 1: called, but the program only wants to know with data
-alloc TK_PACE_NEXT      := 1848            # when the next segment may go out, in microseconds
+alloc TK_PACE_NEXT      := 1848            # when the next segments may go out, in microseconds
 alloc TK_ACK_HEARD      := 1856            # the tick when something was acknowledged last
 alloc TK_URGENT         := 1864            # tcp_urgent.omg: the urgent byte and what is known of it,
 alloc TK_URGENT_SEQ     := 1872            # its number,
@@ -194,7 +194,7 @@ alloc TK_FAST           := 2104            # how many may call with data: only k
 alloc TK_UNSENT         := 2112            # there is room only while less than that is not sent
 alloc TK_GOT_AT         := 2128            # when data came last, if the program wants to know
 alloc TK_ASK            := 2136            # who gets SIGURG (sigio.omg)
-alloc TK_RENO           := 2120            # 1: grow as before CUBIC (RFC 5681)
+alloc TK_WAY            := 2120            # how it finds its speed, WAY_* in tcp_rate.omg
 
 # Time stamps (tcp_stamps.omg). Behind SK_SAID_END, so that nobody inherits them.
 alloc TK_STAMPS         := 2144            # 1: every segment has one
@@ -204,6 +204,19 @@ alloc TK_STAMP_AT       := 2168            # and the tick when it came
 alloc TK_TOLD           := 2176            # RCV_NXT as the last segment said it
 alloc TK_AGAIN_AT       := 2184            # when something was sent again for the first time since
                                            # TK_UNDO, in milliseconds, 0: not yet
+
+# How fast it goes (tcp_speed.omg), and not faster than that (tcp_pace.omg).
+alloc TK_DELIVERED      := 2192            # how many bytes have arrived there, each time they did,
+alloc TK_DELIVERED_AT   := 2200            # and when the last of them did, in microseconds
+alloc TK_FIRST_SENT     := 2208            # when the last of those went out
+alloc TK_LIMITED_TO     := 2216            # up to that DELIVERED the program had too little, 0: not
+alloc TK_LOST           := 2224            # how many bytes were lost, each time they were
+alloc TI_RATE           := 2232            # the last speed found out, in bytes for each second,
+alloc TI_RATE_LIMITED   := 2240            # 1: the program had too little
+alloc TK_BBR            := 2248            # what BBR knows (tcp_bbr.omg), 0: another way
+alloc SK_PACED          := 2256            # among those that wait for less than a tick
+alloc TK_PACE_LEFT      := 2272            # so many bytes may still go before PACE_NEXT
+alloc TK_PACE_HELD      := 2280            # 1: it had to wait for that
 
 alloc TCP_SACKS         := 4
 
@@ -339,7 +352,7 @@ proc tcp_new() {
     }
     tk_set(sk, TK_TX_MOST, setting(Setting.tcp_tx + 8))
     tk_set(sk, TK_RX_MOST, setting(Setting.tcp_rx + 8))
-    tk_set(sk, TK_RENO, setting(Setting.reno))
+    tk_set(sk, TK_WAY, setting(Setting.way))
     tcp_unused(sk)
     return sk
 }
@@ -359,6 +372,8 @@ proc tcp_unused(sk) {
 proc tcp_destroy(sk) {
     tcp_rx_drop(sk)
     tcp_tx_drop(sk)
+    chain_out(sk, SK_PACED)
+    bbr_forget(sk)
     return sk_free(sk)
 }
 
@@ -413,6 +428,7 @@ proc tcp_time_wait(sk) {
 
 # Nobody holds it any more, and it is over but for stragglers.
 proc tcp_is_late(sk) {
+    bbr_forget(sk)
     queue_leave(sk, SK_QUEUE)
     queue_join(tcp_late, sk, SK_QUEUE)
     if __peek64(tcp_late + QU_COUNT) > __udiv(sk_most, TCP_LATE_SHARE) {
@@ -657,36 +673,6 @@ proc tcp_patience(sk) {
     return since == 0 ? ticks : max2(since + ticks - pit_ticks, 0)
 }
 
-# Whether the program wants less in a second than what has just gone out
-# (SO_MAX_PACING_RATE). The clock goes in ticks, so what fits in one goes at once. As on
-# Linux the first ten segments do not count.
-proc tcp_paces(sk) {
-    alloc limit := tk(sk, SK_SAID + SD_PACE) ^ -1
-    return limit != -1 and limit != 0 and tk(sk, TI_DATA_OUT) >= 10
-}
-
-proc tcp_too_fast(sk) {
-    if tcp_paces(sk) == 0 {
-        return 0
-    }
-    alloc tick := __udiv(1_000_000, pit_hz)
-    alloc early := tk(sk, TK_PACE_NEXT) - tcp_us()
-    if early <= tick {
-        return 0
-    }
-    tk_set(sk, TK_STALLED, 1)
-    tcp_look_at(sk, pit_ticks + __udiv(early, tick))
-    return 1
-}
-
-proc tcp_pace(sk, n) {
-    if tcp_paces(sk) == 0 {
-        return 0
-    }
-    alloc now := max2(tk(sk, TK_PACE_NEXT), tcp_us())
-    return tk_set(sk, TK_PACE_NEXT, now + __udiv(n * 1_000_000, tk(sk, SK_SAID + SD_PACE) ^ -1))
-}
-
 # Whether the state still lets data and the end of the stream out.
 proc tcp_can_send(st) {
     return st == TS_ESTABLISHED or st == TS_CLOSE_WAIT or st == TS_FIN_WAIT1 or st == TS_CLOSING or st == TS_LAST_ACK
@@ -785,6 +771,7 @@ proc tcp_output(sk) {
             alloc n := min2(min2(left, mss), max2(wnd, 0))
             alloc last := n == left and tk(sk, TK_FIN) != 0
             if last == 0 or n > 0 {
+                if tk(sk, TK_BBR) != 0 and tk(sk, TK_CWND) - pipe < min2(left, mss) { bbr_is_full(sk) }
                 if n == 0 or seg_room(sk) == 0 {
                     break
                 }
@@ -875,6 +862,7 @@ proc tcp_wait_longer(sk, st, tries) {
 # The other side has been silent for too long.
 proc tcp_on_timer(sk) {
     alloc st := tk(sk, TK_STATE)
+    speed_watch(sk)
     alloc tries := tk(sk, TK_RTX_TRIES) + 1
     tk_set(sk, TK_RTX_TRIES, tries)
     tk_set(sk, TI_TIMEOUTS, tk(sk, TI_TIMEOUTS) + 1)
@@ -1172,10 +1160,8 @@ proc tcp_on_ack(sk) {
         }
         return 1
     }
-    ta_now := tcp_us()
-    ta_delivered := 0
+    speed_begin(sk)
     ta_twice := 0
-    ta_rtt := 0
     if acked <= 0 {
         if acked == 0 and out > 0 {
             alloc dup := sg_len == 0 and wnd == old_wnd and (sg_flags & TF_FIN) == 0
@@ -1514,7 +1500,6 @@ proc tcp_open_established(sk) {
     tk_set(sk, TK_SHORT, tk(sk, TK_SND_UNA))
     tk_set(sk, TK_PUSH, tk(sk, TK_SND_UNA))
     tk_set(sk, TK_DATA_AT, pit_ticks - TCP_RTO_MAX - 1)     # none yet
-    tcp_rate_start(sk)
     tk_set(sk, TK_RTX_AT, 0)
     alloc tries := tk(sk, TK_RTX_TRIES)
     if tries == 0 {
@@ -1522,6 +1507,7 @@ proc tcp_open_established(sk) {
     } elif tries != TCP_TRIES_UNKNOWN {
         stamp_rtt(sk)
     }
+    tcp_rate_start(sk)
     tcp_fresh_rto(sk)
     if tcp_keeps(sk) { tcp_look_again(sk) }
     if tk(sk, TK_PARENT) != 0 {
@@ -2213,6 +2199,7 @@ proc stream_put(sk, space, data, len, ticks, more) {
                 r := NET_EPIPE
             } else {
                 alloc used := tk(sk, TK_TX_LEN)
+                speed_watch(sk)
                 r := min2(len, stream_room(sk))
                 if r < len { tk_set(sk, TK_TIGHT, 1) }
                 if r > 0 {
@@ -2556,6 +2543,8 @@ proc stream_leave(sk) {
     tcp_rx_drop(sk)
     tcp_tx_drop(sk)
     chain_out(sk, SK_CLOCK)
+    chain_out(sk, SK_PACED)
+    bbr_forget(sk)
     sk_forget_way(sk)
     alloc nodelay := tk(sk, TK_NODELAY)
     alloc cork := tk(sk, TK_CORK)

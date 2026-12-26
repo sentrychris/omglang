@@ -252,7 +252,10 @@ OMG-OS 2.0 compiles these bare-metal kernel modules into a single flat 64-bit bi
 | [`tools/os/kernel/tcp_memory.omg`](kernel/tcp_memory.omg) | The buffers of TCP: they grow with what a connection needs, up to 4 MiB, and are given back when it is silent |
 | [`tools/os/kernel/tcp_cookie.omg`](kernel/tcp_cookie.omg) | Calls that nobody has to remember (SYN cookies), when very many come at once |
 | [`tools/os/kernel/tcp_loss.omg`](kernel/tcp_loss.omg) | What TCP has lost: selective acknowledgements, loss detection by time (RACK) and a probe for the last segments of a row. NewReno for an other side without selective acknowledgements |
-| [`tools/os/kernel/tcp_rate.omg`](kernel/tcp_rate.omg) | How much TCP may have on its way at once: HyStart++ at first, CUBIC after a loss, and an even way down (PRR) |
+| [`tools/os/kernel/tcp_rate.omg`](kernel/tcp_rate.omg) | How much TCP may have on its way at once: HyStart++ at first, CUBIC or NewReno after a loss, and an even way down (PRR). Which of the ways a connection takes |
+| [`tools/os/kernel/tcp_pace.omg`](kernel/tcp_pace.omg) | How fast it may go out, for BBR and `SO_MAX_PACING_RATE`: a little at a time, with waits of less than a tick |
+| [`tools/os/kernel/tcp_speed.omg`](kernel/tcp_speed.omg) | How fast it arrives on the other side, measured with every acknowledgement |
+| [`tools/os/kernel/tcp_bbr.omg`](kernel/tcp_bbr.omg) | BBR, version 3: finds out how much the line takes and how long it is, and sends just that |
 | [`tools/os/kernel/tcp_info.omg`](kernel/tcp_info.omg) | What a program can ask about a connection (`TCP_INFO`) |
 | [`tools/os/kernel/tcp_stamps.omg`](kernel/tcp_stamps.omg) | Time stamps in segments: old ones are thrown away, and a repair that was not needed is taken back |
 | [`tools/os/kernel/tcp_urgent.omg`](kernel/tcp_urgent.omg) | Urgent data: `MSG_OOB`, `SIOCATMARK`, `SO_OOBINLINE`, `SIGURG` |
@@ -366,6 +369,14 @@ How many connections there can be is a question of memory: an eighth of it at mo
 
 Segments of TCP carry time stamps (RFC 7323) when the other side wants them too. What is older than a segment that has arrived already is thrown away, and when an answer was only late, TCP notices that nothing was lost and goes on as fast as before. Where the clock begins is different for each connection. `/proc/sys/net/ipv4/tcp_timestamps` turns them off, or with 2 leaves that out.
 
+How fast TCP sends is found out in one of three ways, and `/proc/sys/net/ipv4/tcp_congestion_control` or a program (`TCP_CONGESTION`) says which. `cubic`, the usual one, sends more and more until something gets lost, and `reno` does the same more slowly. `bbr` (version 3, from draft-ietf-ccwg-bbr-05) measures how much the line takes and how long a round trip is, and has only that much on its way. So it hardly slows down when something gets lost for another reason than a full queue, on radio for example, and does not fill the queues on the way, which others wait in too. Where more than 2 of 100 segments get lost it slows down as well. On simulated lines, with OMG OS in QEMU, 20 MB took this long (one to five runs, and what gets lost when makes a large difference to `cubic`):
+
+| Line | `cubic` | `bbr` |
+| ---- | ------- | ----- |
+| 100 Mbit/s, round trip 25 ms, 5 of 1,000 lost in each direction | 7 to 16 s | 2.4 to 3.2 s |
+| 50 Mbit/s, round trip 200 ms, 1 of 1,000 lost in each direction | 7 to 50 s | 5.7 to 6.1 s |
+| 5 Mbit/s, round trip 25 ms, nothing lost | 33.6 s, and 220 ms in the queue | 34.5 s, and 68 ms in the queue |
+
 Who may have which port follows the rules of Linux. Connections to different places can come from the same port, so there can be more of them than ports. What is left of a connection that has ended keeps its port for a minute, and a server that is started again within that time has to set `SO_REUSEADDR`, as OMG programs do by themselves. A new call to the same place can use such a port, when the time stamps of both show which segment belongs to which connection (`tcp_tw_reuse`).
 
 Not there yet: DHCPv6 and redirects from routers.
@@ -393,7 +404,7 @@ dns 2001:db8::53
 
 With an IPv6 address in the file the kernel makes up none, but keeps the one for this network. `ipv6 off` switches all of it off. A program that asks for a name gets an IPv6 address first when there is one and the machine has a way out for it.
 
-How the network behaves is in the files of `/proc/sys/net`, which have the names, the values and the limits that they have on Linux: how large the buffers of a socket may be, which ports are given away, how often and how long TCP tries again, which port is the first that everybody may listen on, whether anybody gets an answer to `ping`. Everybody can read them, and root can change them, with the `sysctl` of Linux or by hand; a change counts from then on and until the machine is switched off:
+How the network behaves is in the files of `/proc/sys/net`, which have the names, the values and the limits that they have on Linux: how large the buffers of a socket may be, which ports are given away, how often and how long TCP tries again, how it finds its speed, which port is the first that everybody may listen on, whether anybody gets an answer to `ping`. Everybody can read them, and root can change them, with the `sysctl` of Linux or by hand; a change counts from then on and until the machine is switched off:
 
 ```
 echo 1024 > /proc/sys/net/core/somaxconn
@@ -594,7 +605,7 @@ An option that is not here gives `ENOPROTOOPT`, so that a program knows it and c
 - Time limits (`SO_RCVTIMEO`, `SO_SNDTIMEO`), when a program is woken (`SO_RCVLOWAT`, `TCP_NOTSENT_LOWAT`), how much may wait (`SO_RCVBUF`, `SO_SNDBUF`, for root beyond the limit with the two that end in `FORCE`), what the end does (`SO_LINGER`, `TCP_LINGER2`), who may share a port (`SO_REUSEADDR`, `SO_REUSEPORT`).
 - One network card and no other: `SO_BINDTODEVICE`, `SO_BINDTOIFINDEX`, `IP_UNICAST_IF`, and only machines without a router in between: `SO_DONTROUTE`, `IP_MINTTL`. Addresses that this machine does not have: `IP_FREEBIND`, `IP_TRANSPARENT`. Ports: `IP_LOCAL_PORT_RANGE`, `IP_BIND_ADDRESS_NO_PORT`.
 - What comes with a datagram: when it came (`SO_TIMESTAMP` and its three relatives), to which address and card, through how many routers, with which type of service, how many were lost before it (`SO_RXQ_OVFL`), and why others were lost (`IP_RECVERR`).
-- TCP: `TCP_NODELAY`, `TCP_CORK`, `TCP_QUICKACK`, the times of `SO_KEEPALIVE`, `TCP_USER_TIMEOUT`, `TCP_SYNCNT`, `TCP_MAXSEG`, `TCP_WINDOW_CLAMP`, `TCP_DEFER_ACCEPT`, `TCP_INQ`, `TCP_CONGESTION` (`cubic` and `reno`), `SO_OOBINLINE` for urgent data (`MSG_OOB`, `SIOCATMARK`, `POLLPRI` and `SIGURG` are there too), and `SO_MAX_PACING_RATE`, which limits how many bytes go out in a second.
+- TCP: `TCP_NODELAY`, `TCP_CORK`, `TCP_QUICKACK`, the times of `SO_KEEPALIVE`, `TCP_USER_TIMEOUT`, `TCP_SYNCNT`, `TCP_MAXSEG`, `TCP_WINDOW_CLAMP`, `TCP_DEFER_ACCEPT`, `TCP_INQ`, `TCP_CONGESTION` (`cubic`, `reno` and `bbr`), `TCP_CC_INFO`, `SO_OOBINLINE` for urgent data (`MSG_OOB`, `SIOCATMARK`, `POLLPRI` and `SIGURG` are there too), and `SO_MAX_PACING_RATE`, which limits how many bytes go out in a second.
 - UDP: `UDP_CORK` and `MSG_MORE`, `UDP_SEGMENT`, and no checksum for those who want that.
 - Only kept: `SO_PRIORITY` (a card has no queue in which something could come first), `SO_MARK`, `SO_BUSY_POLL`, `SO_DEBUG`, `SO_PASSSEC`, `UDP_GRO` (every datagram is given as it came, which a program that asks for more has to expect anyway), and the options of TCP Fast Open: data goes out right after the connection is made, one round trip later than it could.
 - Not there: filters for TCP and between programs, larger programs in the kernel (eBPF), a ring for sending and several sockets that share the frames (`PACKET_TX_RING`, `PACKET_FANOUT`), times from the clock of a card (`SO_TIMESTAMPING`), `MSG_ZEROCOPY`, `SO_PEEK_OFF`, signatures of segments (`TCP_MD5SIG`, `TCP_AO`), moving a connection to another machine (`TCP_REPAIR`), options in the header of IPv4, IPsec, and groups only from certain senders.
@@ -867,7 +878,7 @@ tools/os/run-qemu.sh omgos.img -fw_cfg 'name=opt/omgos/cmdline,string=console=se
 | ------ | ------ |
 | `console=serial` | Every line on the console also goes to COM1, as `[TERM] ...` |
 | `selftest=full` | The boot self-test may write to the disk (it creates, copies, renames and deletes files, and uses the space of the last two if nothing is there), cuts the power to a small filesystem in memory at every one of its writes, sets the clock chip to other years for a moment, and starts seven tasks that break the rules to see that each is stopped |
-| `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8, and look up the names that arrive on UDP port 9 |
+| `net=echo` | For tests: send back what arrives on UDP and TCP port 7, call whoever asks for it on UDP port 8 (and send the way BBR does if they want that), and look up the names that arrive on UDP port 9 |
 | `net=deaf` | For tests: a network card that never interrupts |
 | `init=none` | `/bin/init` is not started, if there is one |
 | `terminal=root` | For tests: the console takes commands also while `/bin/init` runs. All of them are root's |

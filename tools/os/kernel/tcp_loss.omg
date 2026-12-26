@@ -20,13 +20,14 @@
 # everything from SND_UNA up to SND_NXT, but not the end of the stream.
 
 alloc SEG_SHIFT         := 9               # there is one for so many bytes of the buffer: 512
-alloc SEG_SIZE          := 40
+alloc SEG_SIZE          := 64
 
-alloc SG_SEQ            := 0
-alloc SG_END            := 8
-alloc SG_TIME           := 16              # when it was last sent, in microseconds
-alloc SG_FLAGS          := 24
-alloc SG_BEFORE         := 32              # when it was sent the time before that
+alloc SG_SEQ            := 0               # 4 bytes, and so has the end
+alloc SG_END            := 4
+alloc SG_TIME           := 8               # when it was last sent, in microseconds
+alloc SG_BEFORE         := 16              # when it was sent the time before that
+alloc SG_FLAGS          := 24              # 4 bytes
+                                           # from 28 to 63: tcp_speed.omg
 
 alloc SGF_SACKED        := 1               # it has arrived
 alloc SGF_LOST          := 2               # and has not been sent again since
@@ -44,7 +45,6 @@ alloc ta_now            := 0
 alloc ta_delivered      := 0               # bytes that it says have arrived
 alloc ta_twice          := 0               # 1: something arrived twice
 alloc ta_rtt            := 0               # the shortest round trip that it ends, 0: none
-
 
 proc tcp_us() {
     return __udiv(__rdtsc(), tsc_per_us)
@@ -71,25 +71,30 @@ proc seg_room(sk) {
 }
 
 proc seg_len(e) {
-    return seq_diff(__peek64(e + SG_END), __peek64(e + SG_SEQ))
+    return seq_diff(__peek32(e + SG_END), __peek32(e + SG_SEQ))
 }
 
 # SEG_FLAGGED counts the segments with any flag. While there is none, all of
 # them were sent once and in order, and nobody has to look at each. SEG_SACKED and
 # SEG_LOST count those with that flag, and SEG_GONE is how many bytes are in both.
 proc seg_flag(sk, e, set, clear) {
-    alloc old := __peek64(e + SG_FLAGS)
+    alloc old := __peek32(e + SG_FLAGS)
     alloc new := (old | set) & (-1 ^ clear)
     if new == old {
         return 0
     }
-    __poke64(e + SG_FLAGS, new)
+    __poke32(e + SG_FLAGS, new)
     tk_set(sk, TK_SEG_FLAGGED, tk(sk, TK_SEG_FLAGGED) + (new != 0) - (old != 0))
     tk_set(sk, TK_SEG_SACKED, tk(sk, TK_SEG_SACKED) + ((new & SGF_SACKED) != 0) - ((old & SGF_SACKED) != 0))
     tk_set(sk, TK_SEG_LOST, tk(sk, TK_SEG_LOST) + ((new & SGF_LOST) != 0) - ((old & SGF_LOST) != 0))
     alloc gone := ((new & (SGF_SACKED | SGF_LOST)) != 0) - ((old & (SGF_SACKED | SGF_LOST)) != 0)
     if gone != 0 {
         tk_set(sk, TK_SEG_GONE, tk(sk, TK_SEG_GONE) + gone * seg_len(e))
+    }
+    if (new & (-1 ^ old) & SGF_LOST) != 0 {
+        if tk(sk, TK_BBR) != 0 { bbr_note_loss(sk) }
+        tk_set(sk, TK_LOST, tk(sk, TK_LOST) + seg_len(e))
+        if tk(sk, TK_BBR) != 0 { bbr_lost(sk, e) }
     }
     return 0
 }
@@ -108,7 +113,7 @@ proc seg_find(sk, seq) {
     alloc to := tk(sk, TK_SEG_COUNT)
     loop from < to {
         alloc at := __lsr(from + to, 1)
-        if seq_diff(__peek64(seg_at(sk, at) + SG_SEQ), seq) < 0 {
+        if seq_diff(__peek32(seg_at(sk, at) + SG_SEQ), seq) < 0 {
             from := at + 1
         } else {
             to := at
@@ -120,15 +125,17 @@ proc seg_find(sk, seq) {
 # Remember a segment that has just been sent, from SND_NXT on.
 proc seg_add(sk, seq, len, flags) {
     alloc e := seg_at(sk, tk(sk, TK_SEG_COUNT))
-    __poke64(e + SG_SEQ, seq)
-    __poke64(e + SG_END, seq_add(seq, len))
-    tk_set(sk, TK_SENT_AT, tcp_us())
-    __poke64(e + SG_TIME, tk(sk, TK_SENT_AT))
+    __poke32(e + SG_SEQ, seq)
+    __poke32(e + SG_END, seq_add(seq, len))
+    alloc now := tcp_us()
+    tk_set(sk, TK_SENT_AT, now)
+    __poke64(e + SG_TIME, now)
     __poke64(e + SG_BEFORE, 0)
-    __poke64(e + SG_FLAGS, 0)
+    __poke32(e + SG_FLAGS, 0)
     seg_flag(sk, e, flags, 0)
+    if tk(sk, TK_SEG_COUNT) == 0 { speed_from(sk, now) }
     tk_set(sk, TK_SEG_COUNT, tk(sk, TK_SEG_COUNT) + 1)
-    return 0
+    return speed_note(sk, e)
 }
 
 # How many bytes are between here and there.
@@ -137,7 +144,7 @@ proc tcp_pipe(sk) {
     if n == 0 {
         return 0
     }
-    return seq_diff(__peek64(seg_at(sk, n - 1) + SG_END), __peek64(seg_at(sk, 0) + SG_SEQ)) - tk(sk, TK_SEG_GONE)
+    return seq_diff(__peek32(seg_at(sk, n - 1) + SG_END), __peek32(seg_at(sk, 0) + SG_SEQ)) - tk(sk, TK_SEG_GONE)
 }
 
 proc seg_flag_all(sk, clear) {
@@ -155,7 +162,7 @@ proc seg_flag_all(sk, clear) {
 
 # Send a segment once more. Returns 0 when the card has no room.
 proc tcp_send_again(sk, e) {
-    alloc end := __peek64(e + SG_END)
+    alloc end := __peek32(e + SG_END)
     alloc flags := TF_ACK
     if end == seq_add(tk(sk, TK_SND_UNA), tk(sk, TK_TX_LEN)) {
         flags := TF_ACK | TF_PSH
@@ -163,12 +170,14 @@ proc tcp_send_again(sk, e) {
             flags := flags | TF_FIN         # that was in it, or right behind it
         }
     }
-    if tcp_segment(sk, __peek64(e + SG_SEQ), seg_len(e), flags) == NET_ENOBUFS {
+    if tcp_segment(sk, __peek32(e + SG_SEQ), seg_len(e), flags) == NET_ENOBUFS {
         return 0
     }
     seg_flag(sk, e, SGF_AGAIN, SGF_LOST)
     __poke64(e + SG_BEFORE, __peek64(e + SG_TIME))
     __poke64(e + SG_TIME, tcp_us())
+    speed_note(sk, e)
+    tcp_pace(sk, seg_len(e))
     tcp_sent_again(sk)
     tk_set(sk, TK_PRR_OUT, tk(sk, TK_PRR_OUT) + seg_len(e))
     tk_set(sk, TK_RTT_SEQ, -1)              # an answer could be to either copy
@@ -187,14 +196,14 @@ proc tcp_send_lost(sk) {
     loop i < n and tk(sk, TK_SEG_LOST) > 0 {
         alloc e := seg_at(sk, i)
         i += 1
-        if (__peek64(e + SG_FLAGS) & SGF_LOST) == 0 {
+        if (__peek32(e + SG_FLAGS) & SGF_LOST) == 0 {
             continue
         }
         if pipe < 0 {
             pipe := tcp_pipe(sk)
         }
         alloc len := seg_len(e)
-        if tk(sk, TK_SND_WND) == 0 or (pipe > 0 and pipe + len > tk(sk, TK_CWND)) {
+        if tk(sk, TK_SND_WND) == 0 or (pipe > 0 and pipe + len > tk(sk, TK_CWND)) or tcp_too_fast(sk) {
             return 0
         }
         if tcp_send_again(sk, e) == 0 {
@@ -214,10 +223,11 @@ proc tcp_go_back(sk) {
     if tk(sk, TK_SACK_OK) != 0 and n > 0 {
         # If the oldest one had arrived, it would have been acknowledged. The
         # other side has thrown away what it had: it may do that.
-        keep := (__peek64(seg_at(sk, 0) + SG_FLAGS) & SGF_SACKED) == 0 and tk(sk, TK_SEG_SACKED) > 0
+        keep := (__peek32(seg_at(sk, 0) + SG_FLAGS) & SGF_SACKED) == 0 and tk(sk, TK_SEG_SACKED) > 0
     }
     if keep == 0 {
         # Start all over, in segments of the full size.
+        speed_all_lost(sk)
         seg_forget_all(sk)
         tk_set(sk, TK_SND_NXT, tk(sk, TK_SND_UNA))
         return 0
@@ -225,7 +235,7 @@ proc tcp_go_back(sk) {
     alloc i := 0
     loop i < n {
         alloc e := seg_at(sk, i)
-        if (__peek64(e + SG_FLAGS) & SGF_SACKED) == 0 {
+        if (__peek32(e + SG_FLAGS) & SGF_SACKED) == 0 {
             seg_flag(sk, e, SGF_LOST, 0)
         }
         i += 1
@@ -237,11 +247,12 @@ proc tcp_go_back(sk) {
 
 # A segment has arrived, as far as we know for the first time.
 proc seg_arrived(sk, e) {
-    alloc flags := __peek64(e + SG_FLAGS)
+    alloc flags := __peek32(e + SG_FLAGS)
     alloc time := __peek64(e + SG_TIME)
-    alloc end := __peek64(e + SG_END)
+    alloc end := __peek32(e + SG_END)
     alloc rtt := max2(ta_now - time, 1)
     ta_delivered += seg_len(e)
+    speed_take(sk, e)
     tally(AT_TCP + TcpCount.delivered)
     tk_set(sk, TI_DELIVERED, tk(sk, TI_DELIVERED) + 1)
     if (flags & SGF_AGAIN) != 0 and rtt < tk(sk, TK_MIN_RTT) {
@@ -281,17 +292,17 @@ proc seg_drop_acked(sk) {
     alloc una := tk(sk, TK_SND_UNA)
     loop tk(sk, TK_SEG_COUNT) > 0 {
         alloc e := seg_at(sk, 0)
-        if seq_diff(una, __peek64(e + SG_SEQ)) <= 0 {
+        if seq_diff(una, __peek32(e + SG_SEQ)) <= 0 {
             break
         }
-        if seq_diff(una, __peek64(e + SG_END)) < 0 {
-            if (__peek64(e + SG_FLAGS) & (SGF_SACKED | SGF_LOST)) != 0 {
-                tk_set(sk, TK_SEG_GONE, tk(sk, TK_SEG_GONE) - seq_diff(una, __peek64(e + SG_SEQ)))
+        if seq_diff(una, __peek32(e + SG_END)) < 0 {
+            if (__peek32(e + SG_FLAGS) & (SGF_SACKED | SGF_LOST)) != 0 {
+                tk_set(sk, TK_SEG_GONE, tk(sk, TK_SEG_GONE) - seq_diff(una, __peek32(e + SG_SEQ)))
             }
-            __poke64(e + SG_SEQ, una)       # a part of it
+            __poke32(e + SG_SEQ, una)       # a part of it
             break
         }
-        if (__peek64(e + SG_FLAGS) & SGF_SACKED) == 0 {
+        if (__peek32(e + SG_FLAGS) & SGF_SACKED) == 0 {
             seg_arrived(sk, e)
         }
         seg_flag(sk, e, 0, -1)
@@ -320,16 +331,16 @@ proc seg_take_sack(sk, from, to) {
     alloc i := seg_find(sk, from)
     loop i < n {
         alloc e := seg_at(sk, i)
-        if seq_diff(__peek64(e + SG_END), to) > 0 {
+        if seq_diff(__peek32(e + SG_END), to) > 0 {
             break
         }
-        if (__peek64(e + SG_FLAGS) & SGF_SACKED) == 0 {
+        if (__peek32(e + SG_FLAGS) & SGF_SACKED) == 0 {
             seg_arrived(sk, e)
             seg_flag(sk, e, SGF_SACKED, SGF_LOST)
         }
         i += 1
         if known != 0 {
-            if seq_diff(__peek64(e + SG_SEQ), __peek64(known)) >= 0 {
+            if seq_diff(__peek32(e + SG_SEQ), __peek64(known)) >= 0 {
                 # The one that lies across its end was not in it.
                 i := max2(i, seg_find(sk, __peek64(known + 8)) - 1)
                 known := 0
@@ -436,13 +447,13 @@ proc tcp_find_lost(sk) {
     alloc i := 0
     loop i < n {
         alloc e := seg_at(sk, i)
-        alloc flags := __peek64(e + SG_FLAGS)
+        alloc flags := __peek32(e + SG_FLAGS)
         alloc t := __peek64(e + SG_TIME)
         i += 1
         if (flags & (SGF_SACKED | SGF_LOST)) != 0 {
             continue
         }
-        if t > time or (t == time and seq_diff(__peek64(e + SG_END), end) >= 0) {
+        if t > time or (t == time and seq_diff(__peek32(e + SG_END), end) >= 0) {
             if tk(sk, TK_SEG_FLAGGED) == 0 {
                 break                       # and the others were sent later
             }
@@ -482,9 +493,10 @@ proc tcp_find_lost_reno(sk, acked) {
     alloc i := 1
     loop i < n {
         alloc e := seg_at(sk, i)
-        if (__peek64(e + SG_FLAGS) & (SGF_SACKED | SGF_LOST)) == 0 {
+        if (__peek32(e + SG_FLAGS) & (SGF_SACKED | SGF_LOST)) == 0 {
             seg_flag(sk, e, SGF_SACKED, 0)
             ta_delivered += seg_len(e)
+            speed_arrived(sk, seg_len(e))
             break
         }
         i += 1
@@ -506,7 +518,9 @@ proc tcp_after_ack(sk, acked, bytes, dup) {
         }
     }
     if tk(sk, TK_MODE) != TM_OPEN and seq_diff(una, tk(sk, TK_RECOVER)) >= 0 {
-        if tk(sk, TK_MODE) == TM_FAST {
+        if tk(sk, TK_BBR) != 0 {
+            bbr_repaired(sk)
+        } elif tk(sk, TK_MODE) == TM_FAST {
             tk_set(sk, TK_CWND, tk(sk, TK_SSTHRESH))
         }
         tk_set(sk, TK_MODE, TM_OPEN)
@@ -528,7 +542,10 @@ proc tcp_after_ack(sk, acked, bytes, dup) {
         tally(AT_TCP + (tk(sk, TK_SACK_OK) != 0 ? TcpCount.sack_recovery : TcpCount.reno_recovery))
         tcp_slow_down(sk, TM_FAST)
     }
-    if tk(sk, TK_MODE) == TM_FAST {
+    speed_find(sk)
+    if tk(sk, TK_BBR) != 0 {
+        bbr_on_ack(sk)
+    } elif tk(sk, TK_MODE) == TM_FAST {
         tcp_even_out(sk, first)
     } elif bytes > 0 {
         tcp_watch_rounds(sk)
@@ -539,9 +556,7 @@ proc tcp_after_ack(sk, acked, bytes, dup) {
 
 # LOSS_AT has come.
 proc tcp_on_loss_timer(sk) {
-    ta_now := tcp_us()
-    ta_delivered := 0
-    ta_rtt := 0
+    speed_begin(sk)
     tcp_after_ack(sk, 0, 0, 0)
     return tcp_output(sk)
 }
@@ -581,6 +596,7 @@ proc tcp_plan_probe(sk) {
 # PROBE_AT has come. Something new is best; it may go beyond the rate.
 proc tcp_probe(sk) {
     tk_set(sk, TK_PROBE_AT, 0)
+    speed_watch(sk)
     if tcp_may_probe(sk) == 0 {
         return 0
     }
@@ -623,6 +639,9 @@ proc tcp_probe_answer(sk, dup) {
         tk_set(sk, TK_PROBE_END, -1)
         if tk(sk, TK_MODE) == TM_OPEN {
             tally(AT_TCP + TcpCount.loss_probe_recovery)
+            if tk(sk, TK_BBR) != 0 {
+                return bbr_probe_lost(sk)
+            }
             tcp_slow_down(sk, TM_FAST)
             tk_set(sk, TK_CWND, tk(sk, TK_SSTHRESH))
             tk_set(sk, TK_MODE, TM_OPEN)

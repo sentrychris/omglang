@@ -11,10 +11,16 @@
 # Where one segment more for each round trip, as it was before CUBIC, is faster, that
 # holds. A program that has little to send does not make it grow.
 #
-# A program can choose what was usual before that (TCP_CONGESTION "reno", RFC 5681).
+# A program can choose what was usual before that (TCP_CONGESTION "reno", RFC 5681), or
+# BBR, which goes by the speed at which data arrives (tcp_bbr.omg).
 #
 # When it turns out that nothing was lost, because everything that was sent again
 # arrived twice, all goes back to what it was.
+
+alloc WAY_CUBIC         := 0               # TK_WAY
+alloc WAY_RENO          := 1
+alloc WAY_BBR           := 2
+alloc WAYS              := 3
 
 alloc RATE_FIRST        := 10              # segments
 alloc RATE_NO_LOSS      := 1 << 30         # SSTHRESH before the first loss
@@ -25,10 +31,49 @@ alloc ROUND_LATER_LEAST := 4_000           # so much longer is a sign, in micros
 alloc ROUND_LATER_MOST  := 16_000
 alloc ROUND_CAREFUL     := 5               # rounds with a quarter of the growth
 
+# What a program or /proc/sys calls it.
+proc way_name(way) {
+    return way == WAY_BBR ? "bbr" : (way == WAY_RENO ? "reno" : "cubic")
+}
+
+# The way with this name, or -1.
+proc way_find(name) {
+    alloc way := 0
+    loop way < WAYS {
+        if cstr_eq_omg(name, way_name(way)) { return way }
+        way += 1
+    }
+    return -1
+}
+
 proc tcp_rate_start(sk) {
     tk_set(sk, TK_CWND, RATE_FIRST * tk(sk, TK_MSS))
     tk_set(sk, TK_SSTHRESH, RATE_NO_LOSS)
-    return tk_set(sk, TK_ROUND_END, tk(sk, TK_SND_NXT))
+    tk_set(sk, TK_ROUND_END, tk(sk, TK_SND_NXT))
+    return tk(sk, TK_WAY) == WAY_BBR ? bbr_start(sk) : 0
+}
+
+# The program chooses another way. Under the lock.
+proc tcp_rate_way(sk, way) {
+    tk_set(sk, TK_WAY, way)
+    tk_set(sk, TK_CUBE_SINCE, 0)
+    bbr_forget(sk)
+    alloc st := tk(sk, TK_STATE)
+    return way == WAY_BBR and st >= TS_ESTABLISHED and st != TS_TIME_WAIT ? bbr_start(sk) : 0
+}
+
+# Without any limit how fast it would go now: what TCP_INFO says of it. As on Linux that is
+# twice what fits into a round trip at the start, and then a fifth more than that.
+proc tcp_rate_now(sk) {
+    alloc rate := pace_rate(sk)
+    alloc rtt := __lsr(tk(sk, TK_SRTT), 3)
+    if tk(sk, TK_BBR) != 0 or rtt == 0 {
+        return rate
+    }
+    alloc cwnd := tk(sk, TK_CWND)
+    alloc share := cwnd < __lsr(tk(sk, TK_SSTHRESH), 1) ? 200 : 120
+    alloc free := __udiv(max2(cwnd, tcp_pipe(sk)) * share * 10_000, rtt)
+    return rate == 0 ? free : min2(free, rate)
 }
 
 # === Down ===================================================================
@@ -47,10 +92,15 @@ proc tcp_slow_down(sk, mode) {
     tk_set(sk, TK_UNDO, tk(sk, TK_SND_UNA))
     tk_set(sk, TK_UNDO_COUNT, 0)
     tk_set(sk, TK_AGAIN_AT, 0)
+    if tk(sk, TK_BBR) != 0 {
+        bbr_repair(sk)
+        tk_set(sk, TK_RECOVER, tk(sk, TK_SND_MAX))
+        return tk_set(sk, TK_MODE, mode)
+    }
     # A loss below the last one: somebody else has come, who needs room.
     tk_set(sk, TK_TOP, cwnd < tk(sk, TK_TOP) ? __udiv(cwnd * 17, 20) : cwnd)
     tk_set(sk, TK_CUBE_SINCE, 0)
-    tk_set(sk, TK_SSTHRESH, max2(__udiv(flight * (tk(sk, TK_RENO) != 0 ? 5 : 7), 10), 2 * mss))
+    tk_set(sk, TK_SSTHRESH, max2(__udiv(flight * (tk(sk, TK_WAY) == WAY_RENO ? 5 : 7), 10), 2 * mss))
     tk_set(sk, TK_RECOVER, tk(sk, TK_SND_MAX))
     tk_set(sk, TK_MODE, mode)
     tk_set(sk, TK_PRR_FLIGHT, max2(flight, mss))
@@ -62,6 +112,7 @@ proc tcp_slow_down(sk, mode) {
 # Nothing was lost, it was only late: everything that was sent again has arrived twice, or
 # a time stamp shows it (tcp_stamps.omg). `how` is what counts it.
 proc tcp_undo(sk, how) {
+    if tk(sk, TK_BBR) != 0 { bbr_undo(sk) }
     tk_set(sk, TK_CWND, max2(tk(sk, TK_CWND), tk(sk, TK_OLD_CWND)))
     tk_set(sk, TK_SSTHRESH, max2(tk(sk, TK_SSTHRESH), tk(sk, TK_OLD_SSTHRESH)))
     tk_set(sk, TK_TOP, tk(sk, TK_OLD_TOP))
@@ -115,7 +166,7 @@ proc tcp_speed_up(sk, bytes, before) {
         if before + 3 * mss <= cwnd {
             return 0
         }
-        if tk(sk, TK_RENO) != 0 {
+        if tk(sk, TK_WAY) == WAY_RENO {
             cwnd += max2(__udiv(mss * min2(bytes, cwnd), cwnd), 1)
         } else {
             cwnd := tcp_cubic(sk, cwnd, bytes)
@@ -225,6 +276,9 @@ proc tcp_cubic(sk, cwnd, bytes) {
 # knows how much the line takes now, so begin with less (RFC 5681, 4.1): half for each
 # time that the long timer would have come. And CUBIC does not count the silence.
 proc tcp_after_silence(sk) {
+    if tk(sk, TK_BBR) != 0 {
+        return bbr_after_silence(sk)
+    }
     alloc idle := tcp_us() - tk(sk, TK_SENT_AT)
     if tk(sk, TK_SENT_AT) == 0 or idle <= 0 {
         return 0
