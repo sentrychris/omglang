@@ -1,6 +1,10 @@
 # sync, truncate, link, mkfifo, nice and renice, and what else needs the same
 # calls of the system: second names in ln, cp and tar, the time of the last
 # read, programs that become others.
+
+# When files were read and written. A system that does not keep when they were
+# read (OMG OS) says the moment of the last change for it, which is today.
+times() { stat -c '%x %y' "$@" | sed "s/^$(date -u +%Y)-[^ ]* [^ ]* [^ ]*/today/"; }
 t() { echo "\$ $*"; "$@"; echo "= $?"; }
 sizes() { stat -c '%n %s' "$@"; }
 same() { [ "$(stat -c '%d:%i' "$1")" = "$(stat -c '%d:%i' "$2")" ] && echo "$1 and $2 are one" || echo "$1 and $2 are two"; }
@@ -108,7 +112,7 @@ touch -h -d '2003-02-03 04:05:06' from/3
 t cp -a from to
 stat -c '%n %F %h %a' to/*
 same to/1 to/2
-stat -c '%x %y' to/1
+times to/1
 stat -c '%y' to/3
 t cp -r from to2
 stat -c '%n %F %h' to2/*
@@ -160,23 +164,23 @@ echo "-- touch"
 touch file
 t touch -a -d '2010-01-02 03:04:05' file
 t touch -m -d '2011-01-02 03:04:05' file
-stat -c '%x %y' file
+times file
 t touch -r file file2
-stat -c '%x %y' file2
+times file2
 t touch --time=access -t 201201020304.05 file2
-stat -c '%x %y' file2
+times file2
 t touch --time=mtime -t 201301020304 file2
-stat -c '%x %y' file2
+times file2
 t touch -am -d @5 file2
-stat -c '%x %y' file2
+times file2
 t touch --time=never file2
 ln -s file2 tofile
 t touch -h -d @7 tofile
-stat -c '%x %y' tofile file2
+times tofile file2
 t touch -h nosuch
 t touch -c nosuch
 ls nosuch
-ls -lu --time-style=+%Y file2 | cut -d' ' -f6
+ls -lu --time-style=+%Y file2 | cut -d' ' -f6 | sed "s/^$(date -u +%Y)$/today/"
 echo "-- nice"
 t nice
 t nice nice
