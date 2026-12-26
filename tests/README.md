@@ -86,7 +86,8 @@ has stopped a pull request at least once.
   for something that is drawn after the first time, before it clicks or types.
 - **The user is not root**, so files without the right to be read stay closed
   (`setpriv --reuid=65534 --regid=65534 --clear-groups` tries it), **and SIGPIPE is
-  ignored**, so `yes | head` complains.
+  ignored**, so `yes | head` complains. `tests/run.sh` takes that back; a suite that is
+  started without it has it still.
 - **Other fonts**, on ARM only DejaVu. What measures or draws text sets
   `OMG_FONTS=tools/draw/fonts`.
 - **Other versions of the usual tools.** Ubuntu 26.04 has `mkdir` and others written

@@ -17,6 +17,19 @@
 set -u
 cd "$(dirname "$0")/.."
 
+# GitHub's machines start programs with SIGPIPE ignored, and then the first
+# command of `sort | head` may complain that nobody reads any more, once in
+# many runs and in the middle of what a test compares. A shell cannot take
+# that back, but it can be started without it, as at a terminal.
+case "$(uname -s) $(trap -p PIPE)" in
+    "Linux trap"* | "Darwin trap"*)
+        if [ -z "${OMG_TEST_AGAIN:-}" ] && command -v perl > /dev/null; then
+            export OMG_TEST_AGAIN=1
+            exec perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' "$BASH" "$PWD/tests/run.sh" "$@"
+        fi
+        ;;
+esac
+
 # Suites that can run beside each other. They write only to their own
 # $TMPDIR_TEST and to files nobody else uses, and each listens on ports
 # of its own. The ones that take longest come first, so that they do not
