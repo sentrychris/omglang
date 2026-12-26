@@ -35,7 +35,9 @@ alloc dhcp_dns_ours     := 0               # the one that came with our address
 alloc dhcp_lease        := 0               # seconds, as are the next two
 alloc dhcp_t1           := 0
 alloc dhcp_t2           := 0
-alloc dhcp_expires      := 0               # timer tick
+alloc dhcp_expires      := 0               # when net_life says that
+alloc dhcp_had          := 0               # the address that we had last, 0: none
+alloc dhcp_look         := 0               # 1: ask whether our address is still right
 
 # Write one option of up to 4 bytes. Returns where the next one goes.
 proc dhcp_put(p, code, len, value) {
@@ -149,7 +151,7 @@ proc dhcp_wait(a, b, ticks) {
     alloc until := pit_ticks + ticks
     alloc type := 0
     __poke64(dhcp_sk + SK_BOUND, 1 << 62)
-    loop type == 0 and pit_ticks < until and cfg_changed() == 0 {
+    loop type == 0 and pit_ticks < until and cfg_changed() == 0 and dhcp_look == 0 {
         alloc n := udp_recv(dhcp_sk, dhcp_buf, DHCP_BUF, 0, min2(until - pit_ticks, 50))
         if n > 0 {
             type := dhcp_parse(n)
@@ -181,6 +183,7 @@ proc dhcp_bind() {
         dhcp_t2 := dhcp_t1 + __lsr((dhcp_lease - dhcp_t1) * 3, 2)
     }
     alloc fresh := dhcp_ip != net_ip
+    dhcp_had := dhcp_ip
     dhcp_dns_ours := dhcp_dns
     dhcp_apply(dhcp_ip, dhcp_mask, dhcp_router)
     if fresh {
@@ -209,13 +212,15 @@ proc dhcp_backoff(ticks) {
 }
 
 # Ask everybody for an address until somebody gives one, or the link is gone, or
-# /etc/network has changed.
+# /etc/network has changed. The one that we had last would be best: connections still
+# have it.
 proc dhcp_acquire() {
     alloc wait := 200
+    dhcp_look := 0
     loop addr_link_up() != 0 and cfg_changed() == 0 {
         addr_state := ADDR_ASKING
         dhcp_xid := rng_next() & 0xFFFFFFFF
-        dhcp_send(DHCP_DISCOVER, 0, 0, IP_BROADCAST, 0)
+        dhcp_send(DHCP_DISCOVER, dhcp_had, 0, IP_BROADCAST, 0)
         if dhcp_wait(DHCP_OFFER, 0, dhcp_backoff(wait)) == DHCP_OFFER and dhcp_usable() != 0 {
             alloc want := dhcp_ip
             alloc server := dhcp_server
@@ -224,6 +229,7 @@ proc dhcp_acquire() {
                 dhcp_send(DHCP_REQUEST, want, server, IP_BROADCAST, 0)
                 alloc type := dhcp_wait(DHCP_ACK, DHCP_NAK, dhcp_backoff(200))
                 if type == DHCP_NAK {
+                    dhcp_had := 0
                     break
                 }
                 if type == DHCP_ACK and dhcp_usable() != 0 and dhcp_ip == want {
@@ -232,6 +238,7 @@ proc dhcp_acquire() {
                         return 1
                     }
                     # The server does not know that somebody has set it by hand.
+                    dhcp_had := 0
                     dhcp_send(DHCP_DECLINE, want, server, IP_BROADCAST, 0)
                     say_taken(want)
                     if addr_wait(1000, 1) == 0 {
@@ -281,49 +288,76 @@ proc dhcp_stop(server) {
 
 # Keep the lease: ask its server from T1 on, and everybody from T2 on. Returns
 # when the address is no longer ours.
+# This may be another network than before (net_wake). Whoever looks after the addresses here
+# knows whether ours is right (RFC 2131, 3.2). Returns DHCP_ACK, DHCP_NAK, or 0 when nobody
+# says anything: then it stays ours for as long as it was granted.
+proc dhcp_confirm() {
+    dhcp_look := 0
+    loop net_cable() == 0 and addr_link_up() != 0 and cfg_changed() == 0 {
+        sched_sleep(5)                      # the card is still looking for the other side
+    }
+    alloc tries := 0
+    loop tries < 4 and addr_link_up() != 0 and cfg_changed() == 0 and dhcp_look == 0 {
+        dhcp_xid := rng_next() & 0xFFFFFFFF
+        dhcp_send(DHCP_REQUEST, net_ip, 0, IP_BROADCAST, 0)
+        alloc type := dhcp_wait(DHCP_ACK, DHCP_NAK, dhcp_backoff(100 << tries))
+        if type == DHCP_NAK or (type == DHCP_ACK and dhcp_usable() != 0 and dhcp_ip == net_ip) {
+            return type
+        }
+        tries += 1
+    }
+    return 0
+}
+
 proc dhcp_keep() {
     loop 1 {
-        alloc granted := pit_ticks
+        alloc granted := net_life()
         alloc rebind := granted + dhcp_t2 * pit_hz
         alloc expires := granted + dhcp_lease * pit_hz
         alloc server := dhcp_server
         dhcp_expires := expires
         alloc renew := granted + dhcp_t1 * pit_hz
-        loop pit_ticks < renew {
-            if addr_wait(renew - pit_ticks, 1) == 0 {
-                if dhcp_goes_on() == 0 {
-                    return dhcp_stop(server)
-                }
-            }
-        }
         alloc type := 0
         loop type != DHCP_ACK {
             if dhcp_goes_on() == 0 {
                 return dhcp_stop(server)
             }
-            if pit_ticks >= expires {
+            alloc now := net_life()
+            if now >= expires {
                 return addr_give_up("the lease ran out")
             }
+            if dhcp_look != 0 {
+                type := dhcp_confirm()
+                if type == DHCP_NAK {
+                    dhcp_had := 0
+                    return addr_give_up("this is another network")
+                }
+                continue
+            }
+            if now < renew {
+                addr_wait(renew - now, 1)
+                continue
+            }
             alloc to := server
-            if pit_ticks >= rebind {
+            if now >= rebind {
                 to := IP_BROADCAST
             }
             dhcp_xid := rng_next() & 0xFFFFFFFF
             dhcp_send(DHCP_REQUEST, 0, 0, to, net_ip)
             # Half of what is left, but not more often than every 10 seconds,
             # and not past the time when something else is due.
-            alloc left := __lsr(expires - pit_ticks, 1)
-            if pit_ticks < rebind {
-                left := __lsr(rebind - pit_ticks, 1)
+            alloc left := __lsr(expires - now, 1)
+            if now < rebind {
+                left := __lsr(rebind - now, 1)
             }
             if left < 1000 {
                 left := 1000
             }
-            if pit_ticks < rebind and left > rebind - pit_ticks {
-                left := rebind - pit_ticks
+            if now < rebind and left > rebind - now {
+                left := rebind - now
             }
-            if left > expires - pit_ticks {
-                left := expires - pit_ticks
+            if left > expires - now {
+                left := expires - now
             }
             alloc until := pit_ticks + left
             type := dhcp_wait(DHCP_ACK, DHCP_NAK, left)

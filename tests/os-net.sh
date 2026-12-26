@@ -108,7 +108,7 @@ osn_build=$("$OMG_NATIVE" --build tools/os/build_os.omg "$OSN_W/build_os" 2>&1 \
     && cp -r tools/os/kernel "$OSN_W/kernel" \
     && "$OSN_W/build_os" "$OSN_W/omgos" 2>&1)
 assert_contains "the disk image builds" "OMG-OS Image Build Complete" "$osn_build"
-for osn_peer_name in peer_ip peer_ip6 peer_frag peer_tcp peer_addr peer_fire peer_hear; do
+for osn_peer_name in peer_ip peer_ip6 peer_frag peer_tcp peer_rest peer_addr peer_fire peer_hear; do
     osn_build=$("$OMG_NATIVE" --build "tests/os-net/$osn_peer_name.omg" "$OSN_W/$osn_peer_name" 2>&1)
     assert_contains "the test network $osn_peer_name builds" "built:" "$osn_build"
 done
@@ -179,6 +179,7 @@ osn_later osn_peer peer_tcp virtio-net-pci,disable-modern=on "net=echo"
 # And cards of real computers: Realtek's with rings, Intel's for servers.
 osn_later osn_peer peer_ip rtl8139 "net=echo" small
 osn_later osn_peer peer_tcp igb "net=echo"
+osn_later osn_peer peer_rest e1000e "net=echo"
 
 # osn_cables: a machine with two cards. The cable is in the second, and later in the
 # first.
@@ -244,6 +245,7 @@ assert_contains "the adapter that is a program builds" "built:" "$osn_build"
 osn_later osn_peer peer_ip usb-net "net=echo net=rndis"
 osn_later osn_peer peer_tcp usb:ncm "net=echo"
 osn_later osn_peer peer_frag usb:maker "net=echo"
+osn_later osn_peer peer_rest usb:ncm "net=echo"
 osn_later osn_peer peer_ip usb:bad "net=echo"
 
 # osn_phone: a machine without a card gets its connection from a phone, whose own goes
@@ -835,6 +837,10 @@ osn_report peer_ip rtl8139
 
 section "OMG-OS: TCP with an Intel card for servers"
 osn_report peer_tcp igb
+
+section "OMG-OS: the network after a sleep of the computer"
+osn_report peer_rest e1000e
+osn_report peer_rest usb:ncm
 
 section "OMG-OS: network adapters on USB, against the same hostile networks"
 osn_report peer_ip usb-net
