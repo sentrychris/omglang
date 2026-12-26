@@ -1,0 +1,102 @@
+# Handing over: the language, its compiler and runtimes
+
+2026-12-26. For whoever continues `src/`, `std/`, `bin/` and `vscode/`. Read
+[changing-omg.md](../agents/changing-omg.md) and [toolchain.md](../agents/toolchain.md)
+first. This page has what they do not say.
+
+## Where things stand
+
+Everything that was begun is finished and in the repository. The last two pull
+requests brought:
+
+- Objects with shapes ([ADR 36](../adr/0036-objects-have-shapes.md)), short searches for
+  garbage, faster texts and lists, types written in `std/`.
+- `bin/` that anybody can build again byte for byte, and a check for it in CI
+  ([ADR 39](../adr/0039-binaries-anybody-can-check.md)).
+- Debug information for Windows (`--build --debug`).
+- Programs at another address each time ([ADR 40](../adr/0040-programs-anywhere-in-memory.md)).
+- `std/time` and `time_zone()`: dates and time zones.
+- Names of procs in executables for Linux, for gdb, perf and crash reports. `strip`
+  takes them out: 90 KB in `omg`, 4 KB in the smallest program.
+- Errors with kinds of their own: `raise("ConfigError", text)`, `except err: KeyError | IndexError`,
+  `raise()`, and tracebacks that keep where an error began
+  ([ADR 42](../adr/0042-errors-have-kinds.md)).
+
+## Next, in this order
+
+1. **Use kinds of errors in `std/`.** `json`, `bytes`, `csv` and `regex` raise a
+   RuntimeError with `panic(...)` for everything. A text that is wrong should be a
+   ValueError, an argument of the wrong type a TypeError, an offset outside an
+   IndexError. The other modules call `_omg_vm_value_error_handle("...")` and
+   `_omg_vm_type_error_handle("...")`, which `raise("ValueError", ...)` replaces. It was
+   tried: only `tests/conformance/stdlib_data` changes its stated answers. Look for programs
+   that cut `"RuntimeError: "` off a message before showing it.
+2. **Use `raise()` in the tools** where a handler tidies up and raises again:
+   `git grep -nE 'raise\((e|err)\)'`. In `src/` too, now that `bin/` knows it.
+3. Of the 1,800 `except` blocks in the repository nearly all take every error. Where one means a
+   missing key or a missing file, say so.
+4. Errors at run time name a line and no column. Fields of classes cannot have types
+   ([ADR 13](../adr/0013-optional-types.md)). `src/` has few types itself.
+5. Workers on Windows (`std/workers` works one after the other there). Compression, TLS and HTTP are
+   in `tools/lib`, not in `std/`.
+6. Speed: `rt_index` with a dict and a text, `length(self.x)`, `list_pop` and `has_key` in place,
+   growing in place for variables that closures share and for fields. Kernels for ARM
+   go through C.
+
+Smaller things that are known and not repaired:
+
+- `tcp_listen` on Windows lets two programs listen at one port.
+- `std/url` gives an IPv6 host with its brackets.
+- JavaScript says `Infinity` where the others say `inf` in the text of an error.
+- `omg FILE` does not give back a text or a byte list of 256 KiB and more that only the program's end
+  frees.
+- `pty_write` to a closed terminal raises in machine code and returns -1 through C.
+
+## What nobody has tried
+
+- Debug information for Windows: tried with gdb in Wine. The gdb on GitHub's
+  Windows has no Python, so its test is skipped there. Not tried in a debugger from Microsoft
+  (it is DWARF, not PDB).
+- Machine code for macOS and for Linux on ARM runs on GitHub's machines and in emulators, nowhere
+  else. There are no windows and no sound on macOS.
+- Windows itself is GitHub's Windows Server and Wine. No desktop version was tried by a test.
+
+## How mistakes were found
+
+The suites find less than these. Use them after every change to the compiler or a runtime.
+
+- **Random programs** ([tests/fuzz](../../tests/fuzz/README.md)). All ways to run a program share one
+  compiler, so only `reference.omg`, an interpreter of its own, can show that the compiler is
+  wrong. A change to what programs mean needs the same change there. After a new optimisation run
+  `fuzz programs --loops 12 --ways built,c` and add a mistake to `mistakes.omg` that it has to find.
+- **A runtime that watches its memory**: `tests/run.sh memory`. For the search for garbage make it
+  search far more often and run whole suites with that `omg`. Tests that limit memory or say
+  "leave no memory behind" fail with it and are no mistakes.
+- **Raw mode**: `tests/raw/check/random.omg`.
+- **OMG OS** loads what the ELF writer makes. A change there needs `ffi`, `apps`, `sanitize` and
+  `os-boot`: twice a mistake showed up only in one of them.
+- **Count instructions** (`valgrind --tool=callgrind`), time swings by a factor of 2.
+- **Other systems from Linux**: `qemu-aarch64 -s 70000000 -L /usr/aarch64-linux-gnu PROGRAM`, Wine
+  (two test runs at once disturb each other), and `tests/run.sh macos`, which runs programs for
+  macOS on Linux. Tests that read `/proc/self` fail in emulators.
+
+## Traps
+
+- `bin/` goes into the last commit of a pull request, built until its bytes repeat:
+  `scripts/build.sh` twice or three times, then `scripts/check-bin.sh --since origin/main`.
+- `src/` may use only what the `bin/omg` beside it knows. New syntax: build, commit
+  `bin/`, use it in the next pull request.
+- Two people changing `src/` at once cannot merge `bin/`. One at a time.
+- Suites use the `bin/` of their tree, the ones for OMG OS even when `OMG_NATIVE` is set. Test a
+  change on a copy of the tree.
+- One `omg` may compile several programs (`tools/os/build_os.omg`). State in a back end is emptied
+  for each, state of the parser in `compile_reset()`.
+- A variable in a register over a new intrinsic: tell `overwrites` in `homes.omg` what it destroys.
+- A new system call needs its number for ARM (`SYSCALLS` in `arm64.omg`) and a `mac_` proc in
+  `macos.omg`. A new builtin with arguments that may be left out needs a line in
+  `_omg_builtins_spare` of `omg_rt.js`.
+- `time_set` and `clock_adjust` change the clock of the machine. Try them only in a virtual one.
+- `omg` from before pull request 158 deletes from the root of the disk when `files.remove_tree`
+  gets an empty path. Never run the tests of `std/files` with one.
+- Nothing may put an address into the output of a back end, only distances.
+- CI's Linux machines differ by a factor of 2. A test counts silence, not total time.
