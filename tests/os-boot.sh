@@ -349,6 +349,10 @@ assert_contains "and with the service for batteries and lids" "12 files" "$osb_b
 "$OMG_NATIVE" --build --raw "$OSB_W/ustill.omg" "$OSB_W/ustill" >/dev/null 2>&1
 osb_build=$("$OSB_W/build_os" --add "$OSB_W/ustill=bin/init" "$OSB_W/still" 2>&1)
 assert_contains "and with one that has the computer rest" "11 files" "$osb_build"
+{ cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/urests.omg; } > "$OSB_W/urests.omg"
+"$OMG_NATIVE" --build --raw "$OSB_W/urests.omg" "$OSB_W/urests" >/dev/null 2>&1
+osb_build=$("$OSB_W/build_os" --add "$OSB_W/urests=bin/urests" --add "$OSB_W/ustorm=bin/ustorm" "$OSB_W/rests" 2>&1)
+assert_contains "and with one that does that in the middle of a storm" "12 files" "$osb_build"
 
 # And with a program that takes the place of /bin/init, for the one of osb_first.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/uinit.omg; } > "$OSB_W/uinit.omg"
@@ -3040,12 +3044,24 @@ osb_still() {
     osb_stop
 }
 
+# Again and again for a moment, while programs make random system calls.
+osb_rests() {
+    osb_start rests "$OSB_W/rests.img" -snapshot -M q35 -smp 3 -fw_cfg "name=opt/omgos/cmdline,string=console=serial"
+    osb_wait '^\[OMG-OS\] Desktop ready'
+    osb_type "urests 700 20"
+    osb_wait '^\[TERM\] rests over$'
+    osb_type "shutdown"
+    osb_gone || osb_stop
+}
+
 osb_part_rest() {
 section "OMG-OS: the computer at rest"
 
 local osb_names="still_pc still_usb" osb_title osb_used
-(osb_still still_pc -M pc -smp 3) &
+(osb_rests) &
 osb_pids=($!)
+(osb_still still_pc -M pc -smp 3) &
+osb_pids+=($!)
 (osb_still still_usb -M q35,pit=off -device qemu-xhci -device usb-kbd -device usb-mouse) &
 osb_pids+=($!)
 wait "${osb_pids[@]}"
@@ -3059,6 +3075,10 @@ for osb_m in $osb_names; do
     # While a program waits and the timer ticks, it is ten times as much.
     assert_eq "  the processor has next to nothing to do" "yes" "$([ "${osb_used:-999}" -lt 25 ] && echo yes || echo "$osb_used hundredths of 6 s")"
 done
+osb_log="$OSB_W/rests.log"
+assert_eq "it rests again and again in the middle of random system calls" $'storm over\nit has rested often enough\nrests that did not work = 0\nthe storm ended with = 0\nrests over' \
+    "$(osb_shown "urests 700 20" | grep -v '^round ')"
+assert_eq "and no fault was the kernel's" "" "$(grep '^\[FAULT\]\|^\[PANIC\]\|^BUG' "$osb_log")"
 }
 
 # === Network cards ==========================================================

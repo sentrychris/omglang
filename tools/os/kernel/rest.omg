@@ -10,7 +10,7 @@
 #
 #   rest              write everything to the disks and have all others stand still. EBUSY:
 #                     one of them did not, and they all go on
-#   go on             the end of that. It also comes when the program ends
+#   go on             the end of that. It also comes when the program ends or is stopped
 #   wake 60           a line "time" after so many seconds, 0: no more
 #
 # and what it can read meanwhile:
@@ -29,8 +29,11 @@
 # tables of a notebook do can take a while. For longer times it has "wake".
 
 alloc CHAN_REST        := 56              # everything goes on
+alloc CHAN_LEFT        := 57              # sys/clockd, for rest_left
 
 alloc rest_by          := 0               # the program that has the others stand still, or 0
+alloc rest_is          := 0               # 1: they do, and the screen is dark
+alloc rest_left        := 0               # 1: that program has been stopped meanwhile
 alloc rest_quiet       := 0               # the tick from which on the clocks may stand still
 alloc rest_state       := 0               # REST_CLOCKS, REST_TICKS
 alloc rest_alarm       := 0               # the TSC when "time" is due, or 0
@@ -120,17 +123,23 @@ proc rest_begin(p) {
     ser_nl()
     hal_irq_restore(flags)
     rest_quiet := pit_ticks + REST_FIRST
+    rest_is := 1
     return 0
 }
 
+# Another thread of the program may still be about to begin it: that is no rest yet.
 proc rest_end() {
-    alloc was := rest_by != 0
+    alloc flags := hal_irq_save()
+    alloc was := rest_is
+    rest_is := 0
+    hal_irq_restore(flags)
     if was {
         rest_quiet := REST_NOT_YET
         rest_light()
         net_wake(clock_rested - rest_before)
     }
-    alloc flags := ser_turn()
+    if rest_by != 0 and was == 0 { return 0 - EINVAL }
+    flags := ser_turn()
     if was {
         ser_puts("[OMG-OS] Going on after ")
         ser_dec((boot_ns() - rest_since) // 1_000_000_000)
@@ -147,6 +156,27 @@ proc rest_end() {
     sched_wake(CHAN_CONSOLE)
     hal_irq_restore(flags)
     return was ? 0 : 0 - EINVAL
+}
+
+# For the end of the program: this one waits.
+proc rest_over() {
+    loop rest_by != 0 and rest_is == 0 { sched_wait(CHAN_NONE, 1) }
+    return rest_by != 0 ? rest_end() : 0
+}
+
+# Somebody has stopped the program, or a debugger has: then nobody would ever say "go on".
+# It is on its way back to ring 3 and cannot wait for anything, so sys/clockd does that.
+proc rest_leave() {
+    rest_left := 1
+    return sched_wake(CHAN_LEFT)
+}
+
+proc rest_look() {
+    if rest_left != 0 and (rest_by == 0 or rest_is != 0) {
+        rest_left := 0
+        if rest_by != 0 { rest_end() }
+    }
+    return 0
 }
 
 # In how many seconds the program wants to hear of it.
@@ -254,20 +284,30 @@ proc rest_free(rows) {
 
 # === The Clocks =============================================================
 
+# The seconds of "wake" are over, or not yet: how long until then. With each tick, and
+# whenever the first core has nothing to do.
+proc rest_ring() {
+    if rest_alarm == 0 { return 0 }
+    alloc left := rest_alarm - __rdtsc()
+    if left > 0 { return left }
+    rest_alarm := 0
+    rest_time := 1
+    acpi_tell()
+    return 0
+}
+
 # What the first core does when it has nothing to do while programs stand still.
 proc rest_idle() {
     alloc flags := hal_irq_save()
+    # Asked once: it may be over a moment later, and the timer knows no time that is over.
+    alloc left := rest_state == 0 ? rest_ring() : 0
     if rest_state != 0 {
         # What has just come was late.
-    } elif rest_alarm != 0 and __rdtsc() - rest_alarm >= 0 {
-        rest_alarm := 0
-        rest_time := 1
-        acpi_tell()
     } elif pit_ticks >= rest_quiet and rest_may_stop() != 0 {
         clock_stop()
         if lapic_ticks == 0 { __outb(PIC1_DATA, __inb(PIC1_DATA) | 0x01) }
         if rest_alarm != 0 {
-            lapic_arm_oneshot(__udiv(rest_alarm - __rdtsc(), tsc_per_us) + 1)
+            lapic_arm_oneshot(__udiv(left, tsc_per_us) + 1)
         } else {
             lapic_write(LAPIC_LVT_TIMER, LVT_MASKED)
         }
