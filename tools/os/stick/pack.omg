@@ -1,0 +1,222 @@
+;;;omg
+
+# tools/os/stick/pack.omg
+#
+# Packs the disk of a system for a stick, into the file \OMGOS\SYSTEM.BIN that
+# ../efi/stick.omg reads: in pieces of 4 MiB, each by itself, in the format that is
+# unpacked fastest, the blocks of LZ4. A piece of zeros takes no room at all.
+#
+#     head      "OMGSTICK", 1 in 8 bytes, the size of the disk, the size of a piece and
+#               how many there are in 8 bytes each, and zeros up to 64
+#     rows      16 bytes for each piece: how many bytes it has here, how it is packed
+#               (0 zeros, 1 not at all, 2 LZ4), the CRC-32 of those bytes, and 0
+#     pieces    one behind the other, from byte 8192 on
+
+import "std/bytes" as bytes
+import "std/math" as math
+import "../../lib/sum32.omg" as sum32
+
+alloc MAGIC := "OMGSTICK"
+alloc PIECE := 4_194_304
+alloc HEAD := 8192
+alloc PIECES_MOST := 384                # MI_PIECES_MAX in ../kernel/guest.omg
+alloc ZEROS := 0
+alloc PLAIN := 1
+alloc LZ4 := 2
+
+alloc HASH_BITS := 16
+alloc LEAST := 4                        # what is found further back has so many bytes
+alloc FAR := 65_535                     # and is at most so far back
+alloc TAIL := 12                        # so near the end nothing is looked for
+alloc LAST := 5                         # and these bytes come as they are
+
+proc put(b, at, v, n) {
+    for i in 0..n { b[at + i] := (v >> (8 * i)) & 255 }
+    return none
+}
+
+# Whether b[from:to] is nothing but zeros.
+proc is_empty(b, from, to) {
+    alloc step := 4096
+    alloc none_there := bytes_repeat(0, step)
+    alloc at := from
+    loop at < to {
+        alloc end := math.min(at + step, to)
+        if end - at == step {
+            if b[at:end] != none_there { return false }
+        } elif b[at:end] != bytes_repeat(0, end - at) {
+            return false
+        }
+        at := end
+    }
+    return true
+}
+
+# One block of LZ4 with b[from:to], or none if it would be no smaller.
+proc block(b, from, to) {
+    alloc room := to - from
+    alloc out := bytes_repeat(0, room + 16)
+    alloc seen := list_repeat(-1, 1 << HASH_BITS)
+    alloc shift := 32 - HASH_BITS
+    alloc at := from                    # where we are,
+    alloc open := from                  # and from where on nothing has been written yet
+    alloc o := 0
+    alloc stop := to - TAIL
+    alloc misses := 0
+    loop at < stop {
+        alloc four := b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+        alloc h := ((four * 1_640_531_527) & 0xFFFFFFFF) >> shift
+        alloc was := seen[h]
+        seen[h] := at
+        if was < 0 or at - was > FAR or b[was] != b[at] or b[was + 1] != b[at + 1] or b[was + 2] != b[at + 2] or b[was + 3] != b[at + 3] {
+            # Where nothing is found for a while, there is likely nothing.
+            misses += 1
+            at += 1 + (misses >> 6)
+            continue
+        }
+        misses := 0
+        loop at > open and was > from and b[at - 1] == b[was - 1] {
+            at -= 1
+            was -= 1
+        }
+        alloc n := LEAST
+        alloc most := to - LAST - at
+        loop n < most and b[at + n] == b[was + n] { n += 1 }
+        alloc plain := at - open
+        if o + plain + plain // 255 + n // 255 + 16 > room { return none }
+        o := _literals(out, o, b, open, plain, math.min(n - LEAST, 15))
+        put(out, o, at - was, 2)
+        o += 2
+        if n - LEAST >= 15 { o := _more(out, o, n - LEAST - 15) }
+        at += n
+        open := at
+        if at < stop { seen[(((b[at - 2] | (b[at - 1] << 8) | (b[at] << 16) | (b[at + 1] << 24)) * 1_640_531_527) & 0xFFFFFFFF) >> shift] := at - 2 }
+    }
+    alloc plain := to - open
+    if o + plain + plain // 255 + 16 > room { return none }
+    o := _literals(out, o, b, open, plain, 0)
+    return out[:o]
+}
+
+# A length that does not fit into four bits goes on in bytes of 255, up to one that is less.
+proc _more(out, o, rest) {
+    loop rest >= 255 {
+        out[o] := 255
+        o += 1
+        rest -= 255
+    }
+    out[o] := rest
+    return o + 1
+}
+
+proc _literals(out, o, b, open, plain, low) {
+    out[o] := (math.min(plain, 15) << 4) | low
+    o += 1
+    if plain >= 15 { o := _more(out, o, plain - 15) }
+    bytes_copy(b, open, out, o, plain)
+    return o + plain
+}
+
+# One piece: {how, bytes}.
+proc piece(b, from, to) {
+    if is_empty(b, from, to) { return {how: ZEROS, bytes: to_bytes([])} }
+    alloc small := block(b, from, to)
+    if small == none { return {how: PLAIN, bytes: b[from:to]} }
+    return {how: LZ4, bytes: small}
+}
+
+# Packs the disk in file `from` into file `to`. Returns how many bytes that has.
+proc pack(from, to) {
+    alloc size := file_size(from)
+    alloc count := (size + PIECE - 1) // PIECE
+    if count > PIECES_MOST { raise(f"a disk for a stick can have {PIECES_MOST * PIECE // 1_048_576} MiB") }
+    alloc head := bytes_repeat(0, HEAD)
+    bytes_copy(string_bytes(MAGIC), 0, head, 0, 8)
+    for [at, v] in [[8, 1], [16, size], [24, PIECE], [32, count]] { put(head, at, v, 8) }
+    alloc h := file_open(from, "rb")
+    alloc out := file_open(to, "wb")
+    file_write(out, head)
+    alloc total := HEAD
+    for i in 0..count {
+        alloc b := file_read(h, PIECE)
+        if length(b) < PIECE { b := b + bytes_repeat(0, PIECE - length(b)) }
+        alloc p := piece(b, 0, PIECE)
+        put(head, 64 + i * 16, length(p.bytes), 4)
+        put(head, 68 + i * 16, p.how, 4)
+        put(head, 72 + i * 16, sum32.add(0, p.bytes, 0, length(p.bytes)), 4)
+        file_write(out, p.bytes)
+        total += length(p.bytes)
+    }
+    file_seek(out, 0)
+    file_write(out, head)
+    file_close(out)
+    file_close(h)
+    return total
+}
+
+# The disk again, for tests. An error is raised for anything that is not right.
+proc unpacked(file) {
+    alloc h := file_open(file, "rb")
+    alloc head := file_read(h, HEAD)
+    alloc eight := proc(at) {
+        alloc v := 0
+        for i in 0..8 { v := v | (head[at + i] << (8 * i)) }
+        return v
+    }
+    if length(head) != HEAD or bytes_to_string(head[:8]) != MAGIC { raise("this is not a packed disk") }
+    alloc each := eight(24)
+    alloc out := []
+    for i in 0..eight(32) {
+        alloc row := head[64 + i * 16:80 + i * 16]
+        alloc n := row[0] | (row[1] << 8) | (row[2] << 16) | (row[3] << 24)
+        alloc b := n > 0 ? file_read(h, n) : to_bytes([])
+        alloc sum := row[8] | (row[9] << 8) | (row[10] << 16) | (row[11] << 24)
+        alloc how := row[4] | (row[5] << 8) | (row[6] << 16) | (row[7] << 24)
+        if length(b) != n or sum32.add(0, b, 0, n) != sum or how > LZ4 or (how == ZEROS and n != 0) or (how == PLAIN and n != each) { raise(f"piece {i} is damaged") }
+        if how == ZEROS { b := bytes_repeat(0, each) }
+        if how == LZ4 { b := unblock(b, each) }
+        append(out, b)
+    }
+    file_close(h)
+    return bytes.concat(out)[:eight(16)]
+}
+
+# What ../efi/stick.omg does with a block, in the same order.
+proc unblock(b, room) {
+    alloc out := bytes_repeat(0, room)
+    alloc o := 0
+    alloc at := 0
+    alloc end := length(b)
+    alloc more := proc(n) {
+        loop true {
+            alloc v := b[at]
+            at += 1
+            n += v
+            if v != 255 { return n }
+        }
+    }
+    loop at < end {
+        alloc token := b[at]
+        at += 1
+        alloc n := token >> 4
+        if n == 15 { n := more(n) }
+        if n > end - at or n > room - o { raise("a piece is damaged") }
+        bytes_copy(b, at, out, o, n)
+        o += n
+        at += n
+        if at >= end { break }
+        alloc back := b[at] | (b[at + 1] << 8)
+        at += 2
+        n := (token & 15) + LEAST
+        if n == 19 { n := more(n) }
+        if back == 0 or back > o or n > room - o { raise("a piece is damaged") }
+        loop n > 0 {
+            alloc part := math.min(n, back)
+            bytes_copy(out, o - back, out, o, part)
+            o += part
+            n -= part
+        }
+    }
+    if o != room { raise("a piece is damaged") }
+    return out
+}
