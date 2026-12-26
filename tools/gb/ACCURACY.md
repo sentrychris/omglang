@@ -77,6 +77,17 @@ it writes to its save memory, next to those of mGBA 0.10.2 in the same tests:
 | Serial timing | 4 | 4 |
 | Others | 9 | 9 |
 
+Its seven video tests hold pictures of what a console draws. Ours were compared
+with them dot by dot, and so were mGBA's:
+
+| Test | Ours | mGBA |
+| ---- | ---- | ---- |
+| Basic Mode 3, Basic Mode 4, Degenerate OBJ transforms | the same | the same |
+| Layer toggle | the same | 1 line differs |
+| Layer toggle 2 | 8 dots of one line differ | 11 lines differ |
+| OAM Update Delay | the same | 2 lines differ |
+| Window offscreen reset | the same | the upper half differs |
+
 What is left in the timing group is the queue in front of the cartridge
 (prefetch): the time it saves is taken off the instruction that lets it run
 ahead, not off the ones that follow and find their code there.
@@ -144,7 +155,8 @@ A clock that shows a year before 2020 (Game Boy) or 2000 (GBA) is taken for
 one that was never set, and the game's clock then runs on from the saved time.
 
 Save states were made at odd moments, loaded into a fresh emulator and played
-on: no difference in 159 of 159 for the GBA, one in 354 for the Game Boy.
+on: no difference in 159 of 159 for the pictures of the GBA (its sound is not
+kept to the last bit), one in 354 for the Game Boy.
 
 ## Damaged files
 
@@ -199,10 +211,22 @@ one step of a colour in 31 is let pass, because ours rounds when it blends and
 mGBA cuts off. Every difference we looked into was mGBA's: with a mosaic it
 lets a colour run on into an empty tile, and it moves tiles that the edge of a
 window cuts. Maps and tiles that reach from the backgrounds' memory into the
-sprites' were left out. These are still pictures: registers that change from
-line to line are tested only by the games and by `tests/gb/verify_gba.omg`.
-One fault was found and mended: a sprite of 256 colours that starts at the
-last tile stopped the emulator.
+sprites' were left out. One fault was found and mended: a sprite of 256 colours
+that starts at the last tile stopped the emulator.
+
+Those are still pictures. In 2,000 more, DMA changes registers after every line:
+scrolling, turning, windows, blending, mosaic, palettes, BGCNT or DISPCNT. Ours
+is the same as the plain program in all 2,000. That says that both follow the
+same rules, not that the rules are right. Where these come from:
+
+- A background that is turned on shows two lines late, a window that never ends
+  stays open, and sprites are looked up one line ahead: from the pictures in
+  mGBA's suite, see above. mGBA 0.10.2 does it otherwise.
+- In the modes with a picture a background shows one line late, and a turned
+  background stays where it is while it does not show: from what other emulators
+  say about themselves. We have no picture of a console for these two.
+
+A register that changes in the middle of a line counts for the whole line.
 
 ## Not there
 
