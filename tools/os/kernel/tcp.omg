@@ -178,18 +178,23 @@ alloc TK_WAITS_SINCE    := 1832            # the tick when we first sent again a
 alloc TK_ACKED          := 1840            # 1: called, but the program only wants to know with data
 alloc TK_PACE_NEXT      := 1848            # when the next segment may go out, in microseconds
 alloc TK_ACK_HEARD      := 1856            # the tick when something was acknowledged last
+alloc TK_URGENT         := 1864            # tcp_urgent.omg: the urgent byte and what is known of it,
+alloc TK_URGENT_SEQ     := 1872            # its number,
+alloc TK_URGENT_TO      := 1880            # and in our own stream the number behind the last one,
+alloc TK_URGENT_OUT     := 1888            # if this is 1
 
 # What the program has set. More of it is in ip.omg, from SK_SAID on.
-alloc TK_SYN_TRIES      := 2024            # how often it calls again, 0: the usual
-alloc TK_LINGER2        := 2032            # seconds that the end of the other side is waited for
-alloc TK_DEFER          := 2040            # accept only with data, or after so many tries
-alloc TK_CLAMP          := 2048            # the most that we ever let the other side send
-alloc TK_MOST           := 2056            # the longest segments that it wants
-alloc TK_PATIENCE       := 2064            # milliseconds without an answer until it is over
-alloc TK_FAST           := 2072            # how many may call with data: only kept (RFC 7413)
-alloc TK_UNSENT         := 2080            # there is room only while less than that is not sent
-alloc TK_GOT_AT         := 2096            # when data came last, if the program wants to know
-alloc TK_RENO           := 2088            # 1: grow as before CUBIC (RFC 5681)
+alloc TK_SYN_TRIES      := 2056            # how often it calls again, 0: the usual
+alloc TK_LINGER2        := 2064            # seconds that the end of the other side is waited for
+alloc TK_DEFER          := 2072            # accept only with data, or after so many tries
+alloc TK_CLAMP          := 2080            # the most that we ever let the other side send
+alloc TK_MOST           := 2088            # the longest segments that it wants
+alloc TK_PATIENCE       := 2096            # milliseconds without an answer until it is over
+alloc TK_FAST           := 2104            # how many may call with data: only kept (RFC 7413)
+alloc TK_UNSENT         := 2112            # there is room only while less than that is not sent
+alloc TK_GOT_AT         := 2128            # when data came last, if the program wants to know
+alloc TK_ASK            := 2136            # who gets SIGURG (sigio.omg)
+alloc TK_RENO           := 2120            # 1: grow as before CUBIC (RFC 5681)
 
 alloc TCP_SACKS         := 4
 
@@ -214,6 +219,7 @@ alloc TF_SYN            := 2
 alloc TF_RST            := 4
 alloc TF_PSH            := 8
 alloc TF_ACK            := 16
+alloc TF_URG            := 32
 
 alloc TCP_HDR           := 20
 alloc TCP_RX_SCALE      := 7
@@ -262,6 +268,7 @@ alloc sg_seq            := 0
 alloc sg_ack            := 0
 alloc sg_flags          := 0
 alloc sg_window         := 0
+alloc sg_urgent         := 0
 alloc sg_data           := 0
 alloc sg_len            := 0
 alloc sg_mss            := 0
@@ -534,6 +541,7 @@ proc tcp_segment(sk, seq, len, flags) {
     __poke8(p + 12, hlen << 2)
     __poke8(p + 13, flags)
     __poke32(p + 16, 0)
+    if tk(sk, TK_URGENT_OUT) != 0 and (flags & (TF_SYN | TF_RST)) == 0 { tcp_urgent_say(sk, p, seq) }
     if len > 0 {
         alloc at := tk(sk, TK_TX_START) + seq_diff(seq, tk(sk, TK_SND_UNA))
         ring_get(tk(sk, TK_TX_BUF), tk(sk, TK_TX_SIZE), at, p + hlen, len)
@@ -712,7 +720,7 @@ proc tcp_send_new(sk, n, push, last) {
 # Minshall), unless the program asked for speed. And it is so when the program has said
 # that more is about to come, but then not for long.
 proc tcp_holds(sk, end) {
-    if seq_diff(tk(sk, TK_PUSH), end) >= 0 or seq_diff(tk(sk, TK_SND_MAX), tk(sk, TK_SND_NXT)) > 0 {
+    if tk(sk, TK_URGENT_OUT) != 0 or seq_diff(tk(sk, TK_PUSH), end) >= 0 or seq_diff(tk(sk, TK_SND_MAX), tk(sk, TK_SND_NXT)) > 0 {
         return 0                            # wanted at once, or on its way for the second time
     }
     if tk(sk, TK_MORE) != 0 or tk(sk, TK_CORK) != 0 {
@@ -1137,6 +1145,7 @@ proc tcp_on_ack(sk) {
     tk_set(sk, TI_ACKED, tk(sk, TI_ACKED) + acked)
     tk_set(sk, TK_ACK_HEARD, pit_ticks)
     tk_set(sk, TK_SND_UNA, sg_ack)
+    if tk(sk, TK_URGENT_OUT) != 0 and seq_diff(sg_ack, tk(sk, TK_URGENT_TO)) >= 0 { tk_set(sk, TK_URGENT_OUT, 0) }
     seg_drop_acked(sk)
     tk_set(sk, TK_TX_START, (tk(sk, TK_TX_START) + bytes) & (TCP_BUF_MOST - 1))
     tk_set(sk, TK_TX_LEN, tk(sk, TK_TX_LEN) - bytes)
@@ -1592,6 +1601,7 @@ proc tcp_input(src, dst, p, len) {
     sg_ack := get_be32(p + 8)
     sg_flags := __peek8(p + 13)
     sg_window := get_be16(p + 14)
+    sg_urgent := get_be16(p + 18)
     sg_data := p + hlen
     sg_len := len - hlen
     tcp_read_options(p + TCP_HDR, p + hlen)
@@ -1803,6 +1813,7 @@ proc tcp_on_segment(sk) {
             return tcp_end(sk, NET_ECONNRESET)
         }
         if st == TS_ESTABLISHED or st == TS_FIN_WAIT1 or st == TS_FIN_WAIT2 {
+            if (sg_flags & TF_URG) != 0 or tk(sk, TK_URGENT) == URGENT_COMES { tcp_urgent_take(sk) }
             tcp_on_data(sk)
         } else {
             tk_set(sk, TK_ACK_NOW, 1)
@@ -2031,7 +2042,8 @@ proc stream_send(sk, data, len, ticks) {
 # The same for memory of a program, or of the kernel when `space` is 0. NET_EFAULT says
 # that its first page is not there: whoever calls has to bring it (sock_bring). With a
 # `more` of 1 other data will follow at once, so that a part of a segment can wait for the
-# rest (stream_no_more). With 2 the program has said so (MSG_MORE).
+# rest (stream_no_more). With 2 the program has said so (MSG_MORE). With 4 besides, the
+# last byte is urgent.
 proc stream_put(sk, space, data, len, ticks, more) {
     alloc until := pit_ticks + ticks
     if len <= 0 {
@@ -2060,9 +2072,13 @@ proc stream_put(sk, space, data, len, ticks, more) {
                     r := ring_fill(tk(sk, TK_TX_BUF), tk(sk, TK_TX_SIZE), tk(sk, TK_TX_START) + used, space, data, r)
                     if r == 0 { r := NET_EFAULT }
                 }
-                tk_set(sk, TK_MORE, r < len ? 1 : more)
+                tk_set(sk, TK_MORE, r < len ? 1 : more & 3)
                 if r > 0 {
                     tk_set(sk, TK_TX_LEN, used + r)
+                    if (more & 4) != 0 {
+                        tk_set(sk, TK_URGENT_TO, seq_add(tk(sk, TK_SND_UNA), used + r))
+                        tk_set(sk, TK_URGENT_OUT, 1)
+                    }
                     tcp_output(sk)
                 }
             }
@@ -2111,7 +2127,7 @@ proc stream_has_room(sk) {
 # Whether as much has come in as the program wants to be woken for (SO_RCVLOWAT), or as
 # much as there will be before it reads some.
 proc stream_worth(sk) {
-    alloc have := tk(sk, TK_RX_LEN)
+    alloc have := tk(sk, TK_RX_LEN) - tcp_hole(sk)
     alloc least := tk(sk, SK_SAID + SD_LEAST)
     return have >= max2(least, 1) or (have > 0 and tcp_room(sk) <= tk(sk, TK_MSS))
 }
@@ -2144,7 +2160,7 @@ proc stream_no_more(sk) {
 
 # Whether a read would find more than `skip` bytes, or the end if there will be none.
 proc stream_has(sk, skip) {
-    return tk(sk, TK_RX_LEN) > skip
+    return tk(sk, TK_RX_LEN) - tcp_hole(sk) > skip
 }
 
 proc stream_ended(sk) {
@@ -2171,16 +2187,22 @@ proc stream_take(sk, space, buf, max, ticks, skip) {
         alloc r := 0
         alloc end := 0
         alloc st := tk(sk, TK_STATE)
+        alloc hole := tcp_hole(sk)
+        if hole != 0 and skip < 0 and max > 0 { tcp_urgent_past(sk) }       # it stays out of the stream
         alloc have := tk(sk, TK_RX_LEN)
+        if skip >= 0 {
+            skip += hole
+            hole := 0
+        }
         if skip >= 0 and have > skip {
-            r := min2(max, have - skip)
+            r := min2(max, min2(have - skip, tcp_urgent_after(sk, skip)))
             end := r == 0
             if (buf | space) != 0 and r > 0 {
                 r := ring_empty(tk(sk, TK_RX_BUF), tk(sk, TK_RX_SIZE), tk(sk, TK_RX_START) + skip, space, buf, r)
                 if r == 0 { r := NET_EFAULT }
             }
         } elif have > 0 and skip < 0 {
-            r := min2(max, have)
+            r := min2(max, min2(have, tcp_urgent_after(sk, 0)))
             end := r == 0
             if (buf | space) != 0 and r > 0 {
                 r := ring_empty(tk(sk, TK_RX_BUF), tk(sk, TK_RX_SIZE), tk(sk, TK_RX_START), space, buf, r)
@@ -2189,6 +2211,7 @@ proc stream_take(sk, space, buf, max, ticks, skip) {
             tk_set(sk, TK_RX_START, (tk(sk, TK_RX_START) + r) & (TCP_BUF_MOST - 1))
             tk_set(sk, TK_RX_LEN, have - r)
             if have == r { tcp_calm(sk) }
+            if tk(sk, TK_URGENT) != 0 and seq_diff(tcp_read_at(sk), tk(sk, TK_URGENT_SEQ)) > 0 { tk_set(sk, TK_URGENT, 0) }
             tcp_was_read(sk, r)
             # It has all been read, and so soon. Then an acknowledgement need not wait,
             # unless an answer is likely to follow.
@@ -2253,6 +2276,7 @@ proc stream_poll(sk) {
         if stream_worth(sk) or no_in {
             r := 1
         }
+        if (tk(sk, TK_URGENT) & URGENT_HERE) != 0 { r := r | POLL_URGENT }
         # Sending does not wait when it fails.
         if no_out {
             r := r | 4

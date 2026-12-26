@@ -141,7 +141,7 @@ proc sock_send_with(p, d, at, n, list, msg_flags, uaddr, addr_len, uctl, ctl_len
     if n < 0 {
         return 0 - EINVAL
     }
-    if (msg_flags & MSG_OOB) != 0 {
+    if (msg_flags & MSG_OOB) != 0 and (sock_is_local(d) or sock_is_stream(d) == 0) {
         return 0 - EOPNOTSUPP
     }
     alloc until := sock_until(d, msg_flags, 1)
@@ -234,7 +234,7 @@ proc send_pieces(p, d, at, n, list, msg_flags, until) {
     if size < 0 {
         return size
     }
-    alloc last := (msg_flags & MSG_MORE) != 0 ? 2 : 0
+    alloc last := ((msg_flags & MSG_MORE) != 0 ? 2 : 0) | ((msg_flags & MSG_OOB) != 0 ? 4 : 0)
     alloc total := 0
     alloc i := 0
     alloc r := 0
@@ -255,7 +255,7 @@ proc send_pieces(p, d, at, n, list, msg_flags, until) {
             break
         }
     }
-    if last == 0 { stream_no_more(sk) }
+    if (last & 2) == 0 { stream_no_more(sk) }
     if r == NET_EPIPE and total == 0 and (msg_flags & MSG_NOSIGNAL) == 0 {
         signal_no_reader(p)
     }
@@ -480,10 +480,10 @@ proc sock_recv_with(p, d, at, n, list, msg_flags, uaddr, ulen, umsg) {
     alloc stream := sock_is_local(d)
     if stream == 0 { stream := sock_is_stream(d) }
     if (msg_flags & MSG_OOB) != 0 {
-        if stream and sock_is_local(d) == 0 {
-            return 0 - EINVAL               # there never is any
+        if sock_is_local(d) {
+            return 0 - EOPNOTSUPP
         }
-        return 0 - EOPNOTSUPP
+        if stream { return recv_urgent(p, __peek64(d + FD_FILE), at, n, list, msg_flags, umsg) }
     }
     if (msg_flags & MSG_ERRQUEUE) != 0 and sock_is_local(d) == 0 {
         if stream {
@@ -611,6 +611,27 @@ proc recv_pieces(p, d, at, n, list, msg_flags, until) {
     return total
 }
 
+# The one urgent byte, or an error if there is none.
+proc recv_urgent(p, sk, at, n, list, msg_flags, umsg) {
+    alloc size := pieces_size(p, at, n, list)
+    if size < 0 {
+        return size
+    }
+    alloc v := stream_urgent(sk, (msg_flags & MSG_PEEK) != 0)
+    if v < 0 {
+        return v == 0 - ENODATA ? 0 : v
+    }
+    alloc mem := __peek64(p + P_BUF) + SOCK_DATA
+    __poke8(mem, v)
+    alloc r := 0
+    if size > 0 and (msg_flags & MSG_TRUNC) == 0 { r := pieces_copy(p, at, n, list, mem, 1, 1) }
+    if r == 0 and umsg != 0 {
+        r := controls_begin(p, umsg)
+        if r == 0 { r := controls_end(p, umsg, MSG_OOB | (size == 0 ? MSG_TRUNC : 0)) }
+    }
+    return r < 0 ? r : min2(size, 1)
+}
+
 # One piece, from TCP. `before` is how many bytes of the same call are in others, and with
 # `least` it need not wait any longer.
 proc recv_piece(p, sk, ubuf, n, msg_flags, until, before, least) {
@@ -620,6 +641,9 @@ proc recv_piece(p, sk, ubuf, n, msg_flags, until, before, least) {
         alloc seen := net_news(sk)
         alloc skip := -1
         if (msg_flags & MSG_PEEK) != 0 { skip := before + done }
+        if stream_stops(sk, before + done, skip >= 0) {
+            return done                     # the next one goes on behind the urgent byte
+        }
         alloc r := NET_EAGAIN
         if before + done == 0 or stream_has(sk, max2(skip, 0)) {
             r := stream_take(sk, drop ? 0 : __peek64(p + P_AS), drop ? 0 : ubuf + done, n - done, 0, skip)
