@@ -106,8 +106,9 @@ if [ "$(omg_default_target)" != c ]; then
     cyc_built() {
         local file="$1"
         shift
-        "$cyc_omg" --build "$file" "$CYC_W/one" >/dev/null 2>&1 && "$CYC_W/one" "$@"
+        "$cyc_omg" --build "$file" "$CYC_W/one" >/dev/null 2>&1 && (cd "$CYC_W/place" && "$CYC_W/one" "$@")
     }
+    corpus_place "$CYC_W/place"
     cyc_agrees "machine code" "$(echo tests/conformance/*.omg)" cyc_built
 fi
 

@@ -77,13 +77,14 @@ mem_one() {
     [ -f "$want" ] || return 0
     mkdir -p "$dir"
     "$MEM_W/right/$MEM_EXE" --build "$file" "$dir/built" >/dev/null 2>&1
-    "$dir/built" > "$dir/out" 2>&1 </dev/null
+    (cd "$MEM_W/place" && "$dir/built") > "$dir/out" 2>&1 </dev/null
     tr -d '\r' < "$dir/out" | cmp -s - "$want" ||
         { echo "$name: $(grep -a -B1 '^memory: ' "$dir/out" | head -c 300 | tr '\n' ' ')"; }
     rm -f "$dir/built" "$dir/built.exe"
 }
 export -f mem_one
 export MEM_W MEM_EXE
+corpus_place "$MEM_W/place"
 mem_bad="$(ls tests/conformance/*.omg | xargs -P "${OMG_TEST_JOBS:-$(nproc 2>/dev/null || echo 4)}" -I{} bash -c 'mem_one {}')"
 assert_eq "$(ls tests/conformance/*.expected | wc -l | tr -d ' ') programs of the language's tests, built" "" "$mem_bad"
 
