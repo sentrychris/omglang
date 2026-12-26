@@ -370,6 +370,13 @@ EXPECTED=$'2\n5\n[half, quarter]'
 assert_eq "its procs are there for the next import (run)" "$EXPECTED" "$("$OMG_NATIVE" "$UNREACHED" 2>&1)"
 assert_eq "its procs are there for the next import (VM)" "$EXPECTED" "$("$OMG_NATIVE" --vm "$UNREACHED" 2>&1)"
 
+section "Regression: an import with the name of a variable in the module"
+ALIKE="$REPO_ROOT/tests/regression/import_named_alike.omg"
+assert_eq "both are there (run)" "[45, 100, 45]" "$("$OMG_NATIVE" "$ALIKE" 2>&1)"
+assert_eq "both are there (VM)" "[45, 100, 45]" "$("$OMG_NATIVE" --vm "$ALIKE" 2>&1)"
+"$OMG_NATIVE" --emit-c "$ALIKE" "$TMPDIR_TEST/alike.c" >/dev/null 2>&1
+assert_eq "what nobody calls is left out" "add_up" "$(grep -o 'add_up\|nobody_calls_this' "$TMPDIR_TEST/alike.c" | sort -u)"
+
 # === Objects that are not like the ones before ============================
 # What a place in the program notes about an object holds only for those that
 # are like it. The conformance programs object_shapes and class_changes have each
