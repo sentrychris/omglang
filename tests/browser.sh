@@ -583,6 +583,17 @@ if [ "$(br fonts)" = "found" ]; then
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/older.html)"
     assert_eq "logins that a server asks for (Basic and Digest): who hears them, and when, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-logins.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/logins.html)"
+    assert_eq "pictures that scripts load, change, move and copy, and what is heard of them, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-images.txt)" \
+        "$(br_page --size 1292x762 --wait 20000 --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/images.html)"
+    assert_eq "which file of several is shown (srcset, sizes, picture), and how large, 300 times, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-choose-images.txt)" \
+        "$(br_page --size 1292x762 --wait 20000 --proxy 127.0.0.1:$BR_PORT "http://www.example.com/page/choose-images.html?1")"
+    assert_eq "which pictures are fetched for a page without scripts" "yes-1 yes-2 yes-3 yes-4 yes-5 yes-6" \
+        "$("$BR_W/browser" --no-js --size 1292x762 --dump --proxy 127.0.0.1:$BR_PORT http://www.example.com/heard > /dev/null 2>&1
+           "$BR_W/browser" --no-js --size 1292x762 --dump --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/plain-images.html > /dev/null 2>&1
+           "$BR_W/browser" --no-js --dump --proxy 127.0.0.1:$BR_PORT http://www.example.com/heard 2>&1 | tr -d '\r' | grep -o 'say/[a-z0-9-]*' | sed 's/say.//' | tr '\n' ' ' | sed 's/ $//')"
+    assert_eq "100 media queries and 3,000 made up at random: do they hold, and how are they written, as in Chromium" \
+        "$(tr -d '\r' < tests/browser/want/js-media.txt)" "$(br_page --size 1292x762 tests/browser/pages/js/media.html)"
     assert_eq "what forms send, byte for byte, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-sent.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/send/sent.html)"
     assert_eq "pages in six other encodings, their scripts, style sheets, links and forms, as in Chromium" \
