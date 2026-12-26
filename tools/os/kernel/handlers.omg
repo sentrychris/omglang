@@ -534,7 +534,7 @@ proc fault_signal(vec) {
     if vec == 0 or vec == 16 or vec == 19 {     # division, x87, SSE
         return SIGFPE
     }
-    if vec == 1 or vec == 3 {
+    if vec == VEC_DB or vec == 3 {
         return SIGTRAP
     }
     if vec == 6 {
@@ -564,8 +564,11 @@ proc fault_code(p, frame, vec, at) {
     if vec == 0 or vec == 17 {
         return 1                                # FPE_INTDIV, BUS_ADRALN
     }
-    if vec == 1 or vec == 6 {
-        return 2                                # TRAP_TRACE, ILL_ILLOPN
+    if vec == VEC_DB {
+        return debug_code(p, frame)
+    }
+    if vec == 6 {
+        return 2                                # ILL_ILLOPN
     }
     if vec == 16 or vec == 19 {
         # The first exception that is not masked, in the order that Linux has.
@@ -582,13 +585,24 @@ proc fault_code(p, frame, vec, at) {
     return SI_KERNEL
 }
 
-# A fault in ring 3: 1 when the program has a handler for it, which runs next. A
-# program that holds the signal back or ignores it is ended, as on Linux.
+# A fault in ring 3: 1 when the program has a handler for it, which runs next, or a
+# debugger that hears of it. A program that holds the signal back or ignores it is ended, as
+# on Linux.
 proc signal_of_fault(p, frame, cr2) {
     alloc vec := __peek64(frame + IFRAME_VEC)
     alloc sig := fault_signal_of(p, vec)
     if (caught_by(p) & (-1 ^ __peek64(p + P_BLOCKED)) & sig_bit(sig)) == 0 {
-        return 0
+        if tracer_of(p) == 0 {
+            return 0
+        }
+        # What it does about this signal does not count.
+        alloc all := __peek64(p + P_SIGNALS)
+        if ((ignored_by(p) | __peek64(p + P_BLOCKED)) & sig_bit(sig)) != 0 {
+            __poke64(signal_act(p, sig), 0)
+            __poke64(all + SIGNALS_IGNORED, ignored_by(p) & (-1 ^ sig_bit(sig)))
+            __poke64(all + SIGNALS_CAUGHT, caught_by(p) & (-1 ^ sig_bit(sig)))
+            __poke64(p + P_BLOCKED, __peek64(p + P_BLOCKED) & (-1 ^ sig_bit(sig)))
+        }
     }
     alloc at := __peek64(frame + IFRAME_RIP)
     if vec == VEC_PF { at := cr2 }
@@ -664,8 +678,9 @@ proc user_put_now(space, uva, src, n) {
 }
 
 # Let the program go on in its handler for `sig`. The result is that of
-# user_put_now; nothing has changed unless it is 1.
-proc handler_enter(p, frame, sig) {
+# user_put_now; nothing has changed unless it is 1. The signal is one that waits, or `info`
+# is its siginfo.
+proc handler_enter(p, frame, sig, info) {
     alloc act := signal_act(p, sig)
     alloc how := __peek64(act + ACT_FLAGS)
     alloc old := __peek64(frame + IFRAME_RSP)
@@ -723,7 +738,7 @@ proc handler_enter(p, frame, sig) {
     __poke64(regs + 176, __peek64(p + P_TRAP_AT))
     __poke64(buf + SF_FX_PLACE, fx)
     __poke64(buf + SF_MASK, mask)
-    siginfo_put(p, sig, buf + SF_INFO)
+    if info == 0 { siginfo_put(p, sig, buf + SF_INFO) } else { __memcpy(buf + SF_INFO, info, SIGINFO_SIZE) }
     alloc area := __peek64(p + P_FX)            # free while the program runs
     cpu_fxsave(area)
     __memset(area + FX_MAGIC, 0, 48)
@@ -740,7 +755,7 @@ proc handler_enter(p, frame, sig) {
         return done
     }
 
-    signal_taken(p, sig)
+    if info == 0 { signal_taken(p, sig) }
     __poke64(p + P_AGAIN, 0)
     __poke64(p + P_UNTIL, 0)
     __poke64(p + P_MASK_KEPT, 0)
@@ -868,6 +883,8 @@ proc signals_on_return(p, frame) {
         alloc sig := signal_next_for(p, -1 ^ __peek64(p + P_BLOCKED))
         if sig == 0 {
             more := 0
+        } elif tracer_of(p) != 0 {
+            return trace_signal(p, frame, sig)
         } elif (caught_by(p) & sig_bit(sig)) == 0 {
             # It was held back until now, and has the usual effect or none.
             signal_taken(p, sig)
@@ -879,14 +896,14 @@ proc signals_on_return(p, frame) {
                 proc_signal(p, sig)
             }
         } else {
-            alloc r := handler_enter(p, frame, sig)
+            alloc r := handler_enter(p, frame, sig, 0)
             if r == 0 { proc_end_by(p, SIGSEGV) }
             if r < 0 { more := 0 }
         }
     }
+    mask_put_back(p)                            # if a call has another one, it is over
     if __peek64(p + P_AGAIN) != 0 {
         # No handler ran, so the program does not see that anything was the matter.
-        mask_put_back(p)
         __poke64(frame + IFRAME_RAX, __peek64(p + P_AGAIN) - 1)
         __poke64(frame + IFRAME_RIP, __peek64(frame + IFRAME_RIP) - 2)
         __poke64(p + P_AGAIN, 0)

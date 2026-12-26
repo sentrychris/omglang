@@ -29,14 +29,20 @@ proc proc_stop(p, sig) {
     p := __peek64(p + P_LEAD)
     __poke64(p + P_STOPPED, sig)
     __poke64(p + P_NEWS, NEWS_STOPPED)
-    # Threads that wait in a system call go on doing that. The others come by
-    # proc_on_return, at the latest with the next tick.
+    # Threads that wait in a system call go on doing that, unless somebody looks into
+    # them, who is to hear of it. The others come by proc_on_return, at the latest with
+    # the next tick.
     alloc t := p
     loop t != 0 {
-        sched_poke(__peek64(t + P_SLOT))
+        if tracer_of(t) != 0 {
+            __poke64(t + P_CALLED, 1)
+            sched_wake_slot(__peek64(t + P_SLOT))
+        } else {
+            sched_poke(__peek64(t + P_SLOT))
+        }
         t := __peek64(t + P_NEXT_THREAD)
     }
-    parent_hears(p, 5, sig)                     # CLD_STOPPED
+    if is_traced_child(p) == 0 { parent_hears(p, 5, sig) }      # CLD_STOPPED
     return 1
 }
 
@@ -51,7 +57,14 @@ proc proc_continue(p) {
         if task_is_stopped(sched_slot_ptr(__peek64(t + P_SLOT))) != 0 { sched_wake_slot(__peek64(t + P_SLOT)) }
         t := __peek64(t + P_NEXT_THREAD)
     }
+    trace_continued(p)
     return parent_hears(p, 6, SIGCONT)          # CLD_CONTINUED
+}
+
+# Whether the parent of program c looks into it as well. Then it hears only as that what
+# stops it.
+proc is_traced_child(c) {
+    return __peek64(c + P_PARENT) != 0 and tracer_of(c) == __peek64(c + P_PARENT)
 }
 
 proc parent_hears(p, code, status) {
@@ -100,20 +113,40 @@ alloc WAIT_STOPPED     := 2
 alloc WAIT_ENDED       := 4
 alloc WAIT_CONTINUED   := 8
 alloc WAIT_LEAVE       := 0x1000000       # the next call may tell the same again
+alloc WAIT_MY_THREAD   := 0x20000000      # __WNOTHREAD: here every thread has the same children
+alloc WAIT_ALL         := 0x40000000      # __WALL: also those that would not send SIGCHLD,
+alloc WAIT_CLONES      := 0x80000000      # __WCLONE: only those. Here all do.
+alloc WAIT_KINDS       := 0xE0000000
+
+alloc wait_trace       := 0               # what wait_for_child has found, if it is no child
 
 # A child that has something to tell, 0 when there is none yet, or an error. It
-# is called with interrupts off, and they are off until its caller has looked.
+# is called with interrupts off, and they are off until its caller has looked. It can also
+# be a thread that p looks into (trace.omg): then the result is 1, and wait_trace has it.
 proc wait_for_child(p, pid, options) {
+    alloc clones := (options & (WAIT_CLONES | WAIT_ALL)) == WAIT_CLONES
     loop 1 {
+        alloc some := 0
+        wait_trace := 0
+        if traces != 0 {
+            alloc news := trace_news(p, pid, options)
+            if news > 1 or news < 0 {
+                wait_trace := news
+                return 1
+            }
+            some := news
+        }
         alloc c := proc_list
         if pid > 0 { c := proc_find(pid) }      # only this one: there may be a thousand
-        alloc some := 0
+        if clones { c := 0 }
         loop c != 0 {
             if wait_is_for(p, c, pid) != 0 {
                 some := 1
                 alloc news := __peek64(c + P_NEWS)
                 if __peek64(c + P_STATE) == P_ENDED {
                     if (options & WAIT_ENDED) != 0 { return c }
+                } elif is_traced_child(c) {
+                    news := 0
                 } elif news == NEWS_STOPPED and (options & WAIT_STOPPED) != 0 {
                     return c
                 } elif news == NEWS_CONTINUED and (options & WAIT_CONTINUED) != 0 {
@@ -159,7 +192,8 @@ proc wait_usage(c, at) {
 }
 
 proc sys_wait4(p, pid, ustatus, options, uusage) {
-    if (options & (-1 ^ (WAIT_NOT | WAIT_STOPPED | WAIT_CONTINUED))) != 0 {
+    options := options & 0xFFFFFFFF
+    if (options & (-1 ^ (WAIT_NOT | WAIT_STOPPED | WAIT_CONTINUED | WAIT_KINDS))) != 0 {
         return 0 - EINVAL
     }
     alloc buf := __peek64(p + P_BUF)
@@ -169,14 +203,25 @@ proc sys_wait4(p, pid, ustatus, options, uusage) {
         hal_irq_restore(flags)
         return c
     }
-    alloc status := __peek64(c + P_STATUS)
-    if __peek64(c + P_STATE) != P_ENDED {
-        status := 0xFFFF
-        if __peek64(c + P_NEWS) == NEWS_STOPPED { status := __peek64(c + P_STOPPED) << 8 | 0x7F }
+    alloc status := 0
+    alloc r := 0
+    alloc over := 0
+    if wait_trace != 0 {
+        status := trace_wait_status(wait_trace)
+        r := Trace(wait_trace).pid
+        __poke64(buf + 8, Trace(wait_trace).user)
+        __poke64(buf + 16, Trace(wait_trace).system)
+        trace_wait_take(wait_trace)
+    } else {
+        status := __peek64(c + P_STATUS)
+        if __peek64(c + P_STATE) != P_ENDED {
+            status := 0xFFFF
+            if __peek64(c + P_NEWS) == NEWS_STOPPED { status := __peek64(c + P_STOPPED) << 8 | 0x7F }
+        }
+        r := __peek64(c + P_PID)
+        wait_usage(c, buf + 8)
+        over := wait_take(p, c)
     }
-    alloc r := __peek64(c + P_PID)
-    wait_usage(c, buf + 8)
-    alloc over := wait_take(p, c)
     hal_irq_restore(flags)
     if over != 0 { proc_free(c) }
     alloc user := __peek64(buf + 8)
@@ -198,8 +243,9 @@ proc sys_wait4(p, pid, ustatus, options, uusage) {
 # waitid: the same, told as a struct siginfo. `which`: 0 any child, 1 a program,
 # 2 a group, 3 the program behind a descriptor (pidfd.omg).
 proc sys_waitid(p, which, id, uinfo, options, uusage) {
-    alloc known := WAIT_NOT | WAIT_STOPPED | WAIT_ENDED | WAIT_CONTINUED | WAIT_LEAVE
+    alloc known := WAIT_NOT | WAIT_STOPPED | WAIT_ENDED | WAIT_CONTINUED | WAIT_LEAVE | WAIT_KINDS
     id := to_int(id)
+    options := options & 0xFFFFFFFF
     if (options & (-1 ^ known)) != 0 or (options & (WAIT_STOPPED | WAIT_ENDED | WAIT_CONTINUED)) == 0 {
         return 0 - EINVAL
     }
@@ -226,7 +272,17 @@ proc sys_waitid(p, which, id, uinfo, options, uusage) {
         return c
     }
     alloc over := 0
-    if c != 0 {
+    if wait_trace != 0 {
+        alloc tr := Trace(wait_trace)
+        __poke32(buf, SIGCHLD)
+        __poke32(buf + 8, tr.thread != 0 ? CLD_TRAPPED : child_code(tr.status))
+        __poke32(buf + 16, tr.pid)
+        __poke32(buf + 20, tr.thread != 0 ? __peek64(tr.thread + P_UID) : 0)
+        __poke32(buf + 24, tr.thread != 0 ? tr.status : child_status(tr.status))
+        __poke64(buf + SIGINFO_SIZE, tr.user)
+        __poke64(buf + SIGINFO_SIZE + 8, tr.system)
+        if (options & WAIT_LEAVE) == 0 { trace_wait_take(tr) }
+    } elif c != 0 {
         alloc code := 6
         alloc status := SIGCONT
         if __peek64(c + P_STATE) == P_ENDED {

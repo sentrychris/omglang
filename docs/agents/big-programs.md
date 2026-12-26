@@ -422,13 +422,13 @@ raw-mode OMG kernel modules in `kernel/` (`hal.omg`, `klog.omg`,
 `igb.omg`, `realtek.omg`, `virtio_net.omg`, `card.omg`, `net.omg`, `ip.omg`, `sockets.omg`, `icmp.omg`, `ip6.omg`, `nd.omg`, `groups.omg`, `frag.omg`,
 `tcp.omg`, `tcp_memory.omg`, `tcp_cookie.omg`, `tcp_loss.omg`, `tcp_rate.omg`, `dns.omg`, `net_test.omg`, `dhcp.omg`,
 `netcfg.omg`, `firewall.omg`, `vt.omg`, `draw.omg`, `console.omg`,
-`net_cmds.omg`, `uvm.omg`, `usercopy.omg`, `maps.omg`, `proc.omg`, `limits.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
+`net_cmds.omg`, `uvm.omg`, `usercopy.omg`, `maps.omg`, `trace.omg`, `proc.omg`, `limits.omg`, `threads.omg`, `futex.omg`, `timers.omg`,
 `cputime.omg`, `users.omg`, `signal.omg`,
 `handlers.omg`, `locks.omg`, `jobs.omg`, `pipe.omg`, `fifo.omg`, `notify.omg`, `pty.omg`, `dev.omg`, `events.omg`,
 `screen.omg`, `sound.omg`, `text.omg`, `procfs.omg`, `procfd.omg`, `nettab.omg`, `listing.omg`, `local.omg`,
 `rights.omg`, `local_msg.omg`, `syscall.omg`, `epoll.omg`, `syssock.omg`, `sockmsg.omg`,
 `sockopt.omg`, `netif.omg`, `netlink.omg`, `linux.omg`, `linux_rest.omg`,
-`copying.omg`, `segments.omg`, `privileges.omg`, `pidfd.omg`, `sigio.omg`, `shares.omg`,
+`copying.omg`, `segments.omg`, `privileges.omg`, `pidfd.omg`, `ptrace.omg`, `sigio.omg`, `shares.omg`,
 `main.omg`) via
 `native-x64.generate_bare()`, formats a persistent
 OMGFS 3 partition with a few files on it, packs the same kernel

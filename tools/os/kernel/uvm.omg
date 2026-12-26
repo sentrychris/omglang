@@ -62,7 +62,9 @@ alloc AS_NO_CODE       := 256                     # MDWE_*: what prctl(PR_SET_MD
 alloc AS_HIDDEN        := 264                     # 1: pages may be there that it must not touch, see as_protect
 alloc AS_PAST          := 272                     # as_find_gap has been here: there is no gap before it
 alloc AS_GAP           := 280                     # of more than this
-alloc AS_SIZE          := 288
+alloc AS_AUX           := 288                     # what a C library is told at the start: aux_put
+alloc AS_AUX_LEN       := 296
+alloc AS_SIZE          := 304
 
 alloc MDWE_ON          := 1                       # nothing new can be run
 alloc MDWE_ONLY_HERE   := 2                       # that is not for its children
@@ -131,13 +133,13 @@ proc as_new() {
 # Another place for the memory, the heap and the stack of each program, and for each start of
 # it, so that whoever makes a program go wrong cannot know the addresses in it. These are as
 # many places as Linux has: 2^28 pages for the memory, 2^22 for the stack, 2^13 for the heap.
-# 0 without memory.
-proc as_shuffle(space) {
+# 0 without memory. With `fixed` it is always the first of each.
+proc as_shuffle(space, fixed) {
     alloc dice := kcalloc(24)
     if dice == 0 {
         return 0
     }
-    rng_bytes(dice, 24)
+    if fixed == 0 { rng_bytes(dice, 24) }
     __poke64(space + AS_LOW, USER_MMAP_BASE + (__peek64(dice) & 0xFFFFFFF) * PAGE_SIZE)
     __poke64(space + AS_TOP, USER_STACK_TOP - (__peek64(dice + 8) & 0x3FFFFF) * PAGE_SIZE)
     # How far behind the program the heap begins, until elf_load knows where that is.
@@ -481,28 +483,46 @@ proc as_page(space, va, how) {
         return map_page(space, page, how)
     }
     alloc pte := as_pte(space, page)
-    if pte != 0 {
-        alloc e := __peek64(pte)
-        if (e & PTE_P) != 0 {
-            if how == UVM_WRITE {
-                return as_own_page(space, page, pte, e)
+    alloc mem := 0
+    loop 1 {
+        if pte != 0 {
+            alloc e := __peek64(pte)
+            if (e & PTE_P) != 0 {
+                if mem != 0 { pmm_free_page(mem) }
+                if how == UVM_WRITE {
+                    return as_own_page(space, page, pte, e)
+                }
+                return phys_to_virt(e & PTE_ADDR_MASK)
             }
-            return phys_to_virt(e & PTE_ADDR_MASK)
+        }
+        if mem == 0 {
+            if pmm_free_pages < UVM_KEEP_FREE {
+                return uvm_why_not(1, 0)
+            }
+            mem := pmm_alloc_page()
+            if mem == 0 {
+                return uvm_why_not(1, 0)
+            }
+        }
+        # Another program that looks into this one can have been here before (ptrace.omg).
+        alloc flags := hal_irq_save()
+        pte := as_pte(space, page)
+        alloc there := 0
+        if pte != 0 { there := __peek64(pte) & PTE_P }
+        alloc made := 0
+        if there == 0 {
+            made := vmm_map(__peek64(space + AS_PML4), page, virt_to_phys(mem), area_bits(a))
+            if made != 0 { __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1) }
+        }
+        hal_irq_restore(flags)
+        if made != 0 {
+            return mem
+        }
+        if there == 0 {
+            pmm_free_page(mem)
+            return uvm_why_not(1, 0)
         }
     }
-    if pmm_free_pages < UVM_KEEP_FREE {
-        return uvm_why_not(1, 0)
-    }
-    alloc mem := pmm_alloc_page()
-    if mem == 0 {
-        return uvm_why_not(1, 0)
-    }
-    if vmm_map(__peek64(space + AS_PML4), page, virt_to_phys(mem), area_bits(a)) == 0 {
-        pmm_free_page(mem)
-        return uvm_why_not(1, 0)
-    }
-    __poke64(space + AS_PAGES, __peek64(space + AS_PAGES) + 1)
-    return mem
 }
 
 # The same where there are threads, for the page at `page`. Three can come here at
@@ -585,11 +605,7 @@ proc as_page_threads(space, page, how) {
             core_forget(virt_to_phys(tables))
             as_drop(space, old)
         }
-        if next == PAGE_CHANGING and can_wait != 0 {
-            if TaskLock(fs_lock).owner == sched_self() + 1 { kernel_panic("a program's memory is used while it changes") }
-            fs_enter()
-            fs_leave()
-        }
+        if next == PAGE_CHANGING and can_wait != 0 { maps_wait(space) }
         if next == PAGE_NEEDS_ONE {
             if pmm_free_pages >= UVM_KEEP_FREE { fresh := pmm_alloc_page() }
             if fresh == 0 { next := PAGE_NOT_NOW }
@@ -667,31 +683,42 @@ proc uvm_reclaim() {
 # A program may write to this page of its. If it shares the memory with another
 # one since a fork, it gets a copy.
 proc as_own_page(space, page, pte, e) {
-    alloc mem := phys_to_virt(e & PTE_ADDR_MASK)
-    if (e & PTE_W) != 0 {
-        return mem
-    }
-    alloc old := 0
-    if pmm_is_shared(mem) != 0 {
-        if pmm_free_pages < UVM_KEEP_FREE {
-            return uvm_why_not(1, 0)
+    alloc copy := 0
+    loop (e & PTE_W) == 0 {
+        alloc old := phys_to_virt(e & PTE_ADDR_MASK)
+        alloc mem := old
+        if pmm_is_shared(old) != 0 {
+            if copy == 0 {
+                if pmm_free_pages >= UVM_KEEP_FREE { copy := pmm_alloc_page() }
+                if copy == 0 {
+                    return uvm_why_not(1, 0)
+                }
+            }
+            __memcpy(copy, old, PAGE_SIZE)
+            mem := copy
         }
-        alloc copy := pmm_alloc_page()
-        if copy == 0 {
-            return uvm_why_not(1, 0)
+        # If another program that looks into this one has not given it a copy meanwhile.
+        alloc flags := hal_irq_save()
+        alloc now := __peek64(pte)
+        alloc same := ((now ^ e) & (PTE_ADDR_MASK | PTE_P | PTE_W)) == 0
+        if same {
+            __poke64(pte, ((now & (-1 ^ PTE_ADDR_MASK)) | virt_to_phys(mem) | PTE_W) & (-1 ^ PTE_FILE))
+            __invlpg(page)
         }
-        __memcpy(copy, mem, PAGE_SIZE)
-        e := (e & (-1 ^ PTE_ADDR_MASK)) | virt_to_phys(copy)
-        old := mem
-        mem := copy
+        hal_irq_restore(flags)
+        if same {
+            if mem != old {
+                as_forget(space)
+                as_drop(space, old)
+            } elif copy != 0 {
+                pmm_free_page(copy)
+            }
+            return mem
+        }
+        e := now
     }
-    __poke64(pte, (e | PTE_W) & (-1 ^ PTE_FILE))
-    __invlpg(page)
-    if old != 0 {
-        as_forget(space)
-        as_drop(space, old)
-    }
-    return mem
+    if copy != 0 { pmm_free_page(copy) }
+    return phys_to_virt(e & PTE_ADDR_MASK)
 }
 
 # A copy of the current program's address space, or 0 when there is no memory.
@@ -734,6 +761,8 @@ proc as_fork_now(space) {
     __poke64(made + AS_ARGS, __peek64(space + AS_ARGS))
     __poke64(made + AS_ARGS_LEN, __peek64(space + AS_ARGS_LEN))
     __poke64(made + AS_ENV_LEN, __peek64(space + AS_ENV_LEN))
+    __poke64(made + AS_AUX, __peek64(space + AS_AUX))
+    __poke64(made + AS_AUX_LEN, __peek64(space + AS_AUX_LEN))
     __poke64(made + AS_USER, __peek64(space + AS_USER))
     __poke64(made + AS_BRK_START, __peek64(space + AS_BRK_START))
     __poke64(made + AS_BRK, __peek64(space + AS_BRK))
@@ -1083,35 +1112,7 @@ proc uvm_copy(space, kptr, uva, n, how) {
     if usercopy_can(space) {
         return usercopy(kptr, uva, n, how)
     }
-    if __peek64(space + AS_FILES) != 0 {
-        return uvm_copy_maps(space, kptr, uva, n, how)
-    }
-    alloc done := 0
-    loop done < n {
-        alloc va := uva + done
-        alloc page := as_page(space, va, how)
-        if page == 0 {
-            if uvm_why(TASK_OOM) == 0 or uvm_reclaim() == 0 {
-                return 0
-            }
-            page := as_page(space, va, how)
-            if page == 0 {
-                return 0
-            }
-        }
-        alloc off := va & 4095
-        alloc part := PAGE_SIZE - off
-        if part > n - done {
-            part := n - done
-        }
-        if how == UVM_READ {
-            mem_copy(kptr + done, page + off, part)
-        } else {
-            mem_copy(page + off, kptr + done, part)
-        }
-        done += part
-    }
-    return 1
+    return uvm_copy_maps(space, kptr, uva, n, how)
 }
 
 proc copy_from_user(space, dst, uva, n) {
@@ -1125,25 +1126,21 @@ proc copy_to_user(space, uva, src, n) {
 # Copy a NUL-terminated string in. Returns its length, -1 when it is not
 # readable, or -2 when it does not fit in `max` bytes with its NUL.
 proc copy_cstr_from_user(space, dst, uva, max) {
-    if __peek64(space + AS_FILES) != 0 {
-        return copy_cstr_maps(space, dst, uva, max)
-    }
     alloc i := 0
-    alloc page := 0
     loop i < max {
         alloc va := uva + i
-        if page == 0 or (va & 4095) == 0 {
-            page := as_page(space, va, UVM_READ)
-            if page == 0 {
-                return -1
+        # Most are short: not a whole page for each.
+        alloc part := min2(256 - (va & 255), max - i)
+        if uvm_copy(space, dst + i, va, part, UVM_READ) == 0 {
+            return -1
+        }
+        alloc end := i + part
+        loop i < end {
+            if __peek8(dst + i) == 0 {
+                return i
             }
+            i += 1
         }
-        alloc ch := __peek8(page + (va & 4095))
-        __poke8(dst + i, ch)
-        if ch == 0 {
-            return i
-        }
-        i += 1
     }
     return -2
 }
