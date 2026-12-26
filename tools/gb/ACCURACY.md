@@ -133,6 +133,8 @@ on: no difference in 159 of 159 for the GBA, one in 354 for the Game Boy.
 `tests/gb/broken.omg` changes bytes of ROMs, saves and saved states, or cuts
 them short, and plays on. More than 25,000 such files, made from the games
 above, raise no error in either core; the three faults they found are mended.
+It also writes any value to any register and memory while a game runs: 3,600
+rounds without an error. `tests/run.sh gba` runs 60 rounds of all that.
 A saved state of the Game Boy carries a checksum and is refused when
 it does not fit.
 
@@ -152,8 +154,25 @@ emulator.
 the fast path of the processor with single steps. It needs no other emulator
 and is part of `tests/run.sh gba`.
 
+## Random screens for the GBA
+
+5,000 random screens (every background mode, sprites plain, turned and
+doubled, windows, mosaic, blending, odd values) were drawn by our core, by
+mGBA, and dot by dot by a plain program written from the description of the
+hardware. Ours is the same as the plain one in all 5,000, and mGBA in 3,959;
+one step of a colour in 31 is let pass, because ours rounds when it blends and
+mGBA cuts off. Every difference we looked into was mGBA's: with a mosaic it
+lets a colour run on into an empty tile, and it moves tiles that the edge of a
+window cuts. Maps and tiles that reach from the backgrounds' memory into the
+sprites' were left out. These are still pictures: registers that change from
+line to line are tested only by the games and by `tests/gb/verify_gba.omg`.
+One fault was found and mended: a sprite of 256 colours that starts at the
+last tile stopped the emulator.
+
 ## Not there
 
+- The GBA's limit of sprites on a line: all are drawn, where a console runs
+  out of time.
 - The link cable of the GBA, and four players on the Game Boy.
 - The Super Game Boy's borders and colours.
 - Infrared.
