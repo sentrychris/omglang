@@ -1,0 +1,116 @@
+;;;omg
+
+# tools/scan/lib/find.omg: scanners on this network, and on USB
+#
+#     for s in find.scanners() { emit f"{s.name}  {s.uri}" }
+#
+# On the network a scanner says by itself that it is there (DNS-SD, "_uscan._tcp"), and the
+# service of tools/names knows it. On USB it is behind the same cable as its printer, and the
+# service of tools/print/usb has a socket for each of these. Only asking tells whether there
+# is a scanner too.
+
+import "../../names/questions.omg" as questions
+import "../../print/lib/find.omg" as printers
+import "../../print/lib/ipp.omg" as ipp
+import "../../print/lib/known.omg" as names
+import "../../unix/lib/cmd.omg" as cmd
+import "escl.omg" as escl
+import "known.omg" as known
+import "std/json" as json
+import "std/list" as lists
+import "std/str" as str
+
+alloc PATIENCE := 6000                  # ms for one on USB to say whether it can scan
+
+# [{name, uri, place, id, usb, secure}], sorted by name. Raises when nobody can be asked,
+# but not when there is one on a cable.
+proc scanners() {
+    alloc out := on_usb()
+    alloc near := []
+    try { near := on_network() } except e { if length(out) == 0 { raise(cmd.why(e)) } }
+    for s in near {
+        # The same one in both ways: the cable is there for a reason.
+        if s.id == "" or length([q for q in out if q.usb and printers.same_id(s.id, q.id)]) == 0 { append(out, s) }
+    }
+    for s in out { if s.usb and length([q for q in out if q.name == s.name]) > 1 { s.name := names.free_name(out, s.name) } }
+    return lists.sort_by(out, proc(a, b) {
+        alloc [one, other] := [str.to_lower(a.name), str.to_lower(b.name)]
+        return one < other ? -1 : one > other ? 1 : 0
+    })
+}
+
+proc on_usb() {
+    alloc out := []
+    alloc files := []
+    try { files := read_dir(ipp.CABLES) } except e { return out }
+    alloc quiet := escl.st.quiet
+    escl.st.quiet := quiet < PATIENCE ? quiet : PATIENCE
+    for file in lists.sort(files) {
+        if not str.ends_with(file, ".json") { continue }
+        try {
+            alloc p := json.parse(read_file(f"{ipp.CABLES}/{file}"))
+            alloc s := escl.look(f"{escl.USB}{file[:-5]}/eSCL")
+            append(out, {name: p.name == "" ? s.name : p.name, uri: s.uri, place: p.place, id: s.id == "" ? p.id : s.id, usb: true, secure: false})
+        } except e { }                  # it cannot scan, or was pulled out just now
+    }
+    escl.st.quiet := quiet
+    return out
+}
+
+proc on_network() {
+    alloc out := []
+    for type in ["_uscan._tcp", "_uscans._tcp"] {
+        for s in questions.services(type, printers.st.port) {
+            if s.host == "" or s.port == 0 { continue }
+            alloc note := proc(key) { return has_key(s.notes, key) ? s.notes[key] : "" }
+            alloc secure := type == "_uscans._tcp"
+            # The same one in both ways: without TLS, because their certificates are signed by
+            # nobody.
+            if length([q for q in out if q.name == s.name]) == 0 {
+                append(out, {name: s.name, uri: address(secure, s.host, s.port, note("rs")), place: note("note"), id: note("uuid"), usb: false, secure: secure})
+            }
+        }
+    }
+    return out
+}
+proc address(secure, host, port, rest) {
+    # a name on the wire can end in a dot
+    loop str.ends_with(host, ".") { host := host[:length(host) - 1] }
+    loop str.starts_with(rest, "/") { rest := rest[1:] }
+    loop str.ends_with(rest, "/") { rest := rest[:length(rest) - 1] }
+    if length(str.split(host, ":")) > 2 and host[0] != "[" { host := f"[{host}]" }
+    return f"{secure ? escl.SECURE : escl.NETWORK}{host}{port == (secure ? 443 : 80) ? "" : f":{port}"}/{rest == "" ? "eSCL" : rest}"
+}
+
+# The scanner at an address: "192.168.1.20", or a whole one with escl:// in front. {name, uri};
+# raises with the reason when there is none.
+proc at(word) {
+    alloc uri := word
+    if not str.contains(word, "://") { uri := address(false, word, 80, "") }
+    return {name: escl.look(uri).name, uri: uri}
+}
+
+# {name, uri} of the one that is meant: a name, an address, or with none the usual one, or
+# the only one that there is. Raises when there is none.
+proc meant(name) {
+    if name == none {
+        name := known.usual()
+        if name == "" { name := none }
+    }
+    if name != none and str.contains(name, "://") { return {name: name, uri: name} }
+    alloc mine := known.all()
+    if name == none and length(mine) == 1 { return mine[0] }
+    if name != none and names.one(mine, name) != none { return names.one(mine, name) }
+    alloc near := []
+    alloc why := ""
+    try { near := names.others(mine, scanners()) } except e { why := cmd.why(e) }
+    alloc all := mine + near
+    if name != none {
+        alloc s := names.like(all, name)
+        if s != none { return s }
+        raise(f"there is no scanner {name}{length(all) == 0 ? "" : ", only " + list_join([s.name for s in all], ", ")}{why == "" ? "" : f" ({why})"}")
+    }
+    if length(all) == 1 { return all[0] }
+    if length(all) == 0 { raise(f"no scanner is found, neither on this network nor on USB{why == "" ? "" : f" ({why})"}") }
+    raise(f"there is more than one scanner: {list_join([s.name for s in all], ", ")}. Name one with -d, or choose one with: scanners default NAME")
+}
