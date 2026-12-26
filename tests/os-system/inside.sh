@@ -48,6 +48,15 @@ if [ -n "$again" ]; then
     printf '\120' | dd of=/dev/port bs=1 seek=767 conv=notrunc 2> /dev/null
     until_said 'button "Battery" = 80%'
     say battery
+    # Who sits at the computer may join a wireless network. It is there again after a rest.
+    until_said 'button "Wi-Fi"'
+    echo "a good password" | ada /bin/omg-wifi join Home > /check/wifi 2>&1
+    until_said 'button "Wi-Fi" = Home'
+    say joined
+    # this ends when the computer is awake again
+    omg-power sleep >> /check/wifi 2>&1
+    until_said 'button "Wi-Fi" = Home'
+    say "joined again"
     exit
 fi
 
