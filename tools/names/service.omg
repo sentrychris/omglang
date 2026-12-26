@@ -1,0 +1,318 @@
+;;;omg
+
+# tools/names/service.omg
+#
+# Finds the addresses behind names, for all programs on this computer. It knows
+# where to ask: this computer itself, all computers on the network for what ends
+# in ".local", and the name servers for the rest.
+#
+# Everything it needs from outside is in `world`, so that the tests can give it a
+# network and a clock of their own. Times are milliseconds, addresses bytes as in
+# address.omg.
+#
+#   now()                  a clock that nobody sets
+#   random(n)              n bytes that nobody can guess
+#   reply(who, data)       an answer to a program; empty: there is none
+#   ask(server, data, stream)
+#                          sends a question to a name server, as a packet or
+#                          over TCP: a token, or none when there is no way to it.
+#                          What comes back goes to from_server(token, ...)
+#   forget(token)          nobody waits for that any more
+#   group(data, family)    to all computers on the network: "4", "6" or "" for
+#                          both kinds of IP
+#   send(data, host, port) to one of them
+#   network()              {servers, addresses: [{address, bits}]} as they are now
+#   hosts()                {name: [addresses]}, names in small letters: the file
+#                          /etc/hosts
+#   host()                 what this computer is called
+#   visible()              whether others on the network can find it by its name
+#   say(text)              a line for the log
+#   show()                 something has changed that status() tells
+
+import "../lib/address.omg" as address
+import "message.omg" as message
+import "near.omg" as near
+import "servers.omg" as servers
+import "std/str" as str
+
+alloc LOOK := 3000                      # at the network and the files
+alloc OLD_ROOM := 512                   # what a program takes that does not say
+alloc SELF := [[127, 0, 0, 1], list_repeat(0, 15) + [1]]
+# No server has anything to say about these, and it is nobody's business who
+# looks for them (RFC 6761, RFC 7686).
+alloc NOWHERE := ["invalid", "onion"]
+
+class Service {
+    proc init(world) {
+        self.w := world
+        self.network := {servers: [], addresses: []}
+        self.host := ""
+        self.hosts := {}
+        self.near := near.Near(world, proc(job) { return self.found(job) })
+        self.servers := servers.Servers(world, proc(job, data) { return self.answered(job, data) })
+        self.looked := 0
+        self.look()
+    }
+
+    # --- how things are -------------------------------------------------------------
+
+    proc look() {
+        self.looked := self.w.now()
+        alloc before := [self.network, self.host]
+        self.network := self.w.network()
+        self.host := self.w.host()
+        self.hosts := self.w.hosts()
+        self.servers.use(self.network.servers)
+        alloc mine := self.w.visible() ? [a.address for a in self.network.addresses] : []
+        if self.near.set(str.split(self.host, ".")[0], mine) or before != [self.network, self.host] { self.w.show() }
+        return none
+    }
+
+    # Does what there is to do now. Returns when to be called again.
+    proc turn() {
+        alloc out := self.looked + LOOK
+        if self.w.now() >= out {
+            self.look()
+            out := self.looked + LOOK
+        }
+        for next in [self.near.turn(), self.servers.turn()] {
+            if next != none and next < out { out := next }
+        }
+        return out
+    }
+
+    proc leave() {
+        self.near.leave()
+        return none
+    }
+
+    # For other programs: tools/names/README.md.
+    proc status() {
+        return {
+            name: self.host, near: self.near.state == "known" ? self.near.host() : "", state: self.near.state,
+            servers: [address.text(s) for s in self.network.servers]
+        }
+    }
+
+    # --- from the network -----------------------------------------------------------
+
+    proc from_server(token, data) { return self.servers.heard(token, data) }
+
+    # Only from computers on this network. Others have no business here.
+    proc from_group(data, from, port, family) {
+        alloc b := address.read(from)
+        if b == none { return none }
+        alloc ours := length(b) == 16 and address.is_near(b)
+        for a in self.network.addresses { ours := ours or address.same_network(a.address, b, a.bits) }
+        if ours { self.near.heard(data, from, port, family) }
+        return none
+    }
+
+    # --- from programs --------------------------------------------------------------
+
+    # A question. `who` is a dict that the world understands; `who.stream` says
+    # that the answer can be of any length.
+    proc from_program(who, data) {
+        alloc ask := message.read(data)
+        if ask == none or (ask.flags & message.ANSWER) != 0 {
+            alloc out := to_bytes([])
+            if ask == none and length(data) >= message.HEAD and data[2] < 0x80 {
+                out := message.write({id: message.half(data, 0), flags: message.ANSWER | message.MALFORMED})
+            }
+            self.w.reply(who, out)
+            return none
+        }
+        alloc opt := none
+        for r in ask.more {
+            if r.kind == message.OPT { opt := r }
+        }
+        who.ask := ask
+        who.opt := opt
+        who.room := opt == none or opt.room < OLD_ROOM ? OLD_ROOM : opt.room
+        # The question as it was, with its large and small letters.
+        who.question := data[message.HEAD:length(ask.questions) == 1 ? message.name_at(data, message.HEAD)[1] + 4 : message.HEAD]
+        if (ask.flags & 0x7800) != 0 { return self.fail(who, message.UNKNOWN) }
+        if opt != none and (opt.ttl >> 16 & 255) != 0 { return self.fail(who, message.TOO_NEW) }
+        if length(ask.questions) != 1 { return self.fail(who, message.MALFORMED) }
+        alloc q := ask.questions[0]
+        # Lists of all names, and what is about one connection only.
+        if q.kind >= 249 and q.kind <= 254 { return self.fail(who, message.REFUSED) }
+        alloc name := message.low(q.name)
+        alloc own := self.own(name)
+        if own != none {
+            return self.tell(who, own.code, [r for r in own.records if r.kind == q.kind or q.kind == message.ANY], [])
+        }
+        if is_near(name) {
+            self.near.ask(q.name, q.kind, who)
+            return none
+        }
+        if message.parts(q.name) == none { return self.fail(who, message.MALFORMED) }
+        alloc key := self.servers.key(ask, opt)
+        alloc known := self.servers.find(key)
+        if known != none {
+            return self.give(who, known)
+        }
+        if not self.servers.ask(key, ask, opt, who) { return self.fail(who, message.FAILED) }
+        return none
+    }
+
+    # What this computer knows by itself about a name, or none when that is up
+    # to others: {code, records}.
+    proc own(name) {
+        alloc out := []
+        if message.is_below(name, "localhost") { return known(name, SELF) }
+        alloc host := message.low(self.host)
+        alloc short := str.split(host, ".")[0]
+        if has_key(self.hosts, name) { return known(name, self.hosts[name]) }
+        if name != "" and (name == host or name == short or (self.near.state == "known" and name == message.low(self.near.host()))) {
+            alloc mine := near.useful([a.address for a in self.network.addresses])
+            return known(name, length(mine) > 0 ? mine : SELF)
+        }
+        for end in NOWHERE {
+            if message.is_below(name, end) { return {code: message.NO_SUCH, records: []} }
+        }
+        alloc b := address.forwards(name)
+        if b != none {
+            alloc its := ""
+            for n, all in self.hosts {
+                if b in all and its == "" { its := n }
+            }
+            for a in self.network.addresses {
+                if a.address == b and its == "" { its := self.host }
+            }
+            if address.is_self(b) and its == "" { its := "localhost" }
+            if its != "" { return {code: message.FINE, records: [message.record(name, message.PTR, 0, message.name_data(its))]} }
+        }
+        return none
+    }
+
+    # Somebody on the network has answered, or nobody has.
+    proc found(job) {
+        alloc records := []
+        for kind in job.kind == message.ANY ? [message.A, message.AAAA, message.PTR, message.SRV, message.TXT] : [job.kind] {
+            records := records + self.near.find(job.name, kind)
+        }
+        alloc more := self.with(records)
+        alloc code := message.FINE
+        if length(records) == 0 and not self.near.is_there(message.low(job.name)) { code := message.NO_SUCH }
+        for who in job.who { self.tell(who, code, self.for_programs(records), self.for_programs(more)) }
+        return none
+    }
+
+    # An address that is good on one network only is of little use to a program,
+    # which does not know on which. So it gets those only when there are no
+    # others. It has to ask again soon: computers come and go.
+    proc for_programs(records) {
+        alloc out := []
+        for r in records {
+            alloc better := false
+            if r.kind == message.AAAA and address.is_near(r.data) {
+                for o in self.near.find(r.name, message.A) + self.near.find(r.name, message.AAAA) {
+                    better := better or not address.is_near(o.data)
+                }
+            }
+            if not better { append(out, {**r, only: false, ttl: r.ttl < near.TELLS ? r.ttl : near.TELLS}) }
+        }
+        return out
+    }
+
+    # What a program will want to know next: where the services in a list are.
+    proc with(records) {
+        alloc out := []
+        alloc names := []
+        for r in records {
+            if r.kind == message.PTR {
+                alloc name := message.name_in(r)
+                for kind in [message.SRV, message.TXT] { out := out + self.near.find(name, kind) }
+            }
+        }
+        for r in records + out {
+            if r.kind == message.SRV {
+                alloc name := message.low(message.name_in(r))
+                if not (name in names) { append(names, name) }
+            }
+        }
+        for name in names { out := out + self.near.find(name, message.A) + self.near.find(name, message.AAAA) }
+        return out
+    }
+
+    # A name server has answered, or none has.
+    proc answered(job, data) {
+        for who in job.who {
+            if data == none { self.fail(who, message.FAILED) } else { self.give(who, data) }
+        }
+        return none
+    }
+
+    # --- answers --------------------------------------------------------------------
+
+    # One that a server has given, with the number and the letters of this question.
+    proc give(who, data) {
+        alloc out := data[:]
+        message.set_half(out, 0, who.ask.id)
+        alloc flags := message.half(out, 2) & (0xFFFF ^ message.ASK_OTHERS)
+        message.set_half(out, 2, flags | who.ask.flags & message.ASK_OTHERS)
+        alloc size := length(who.question)
+        if message.half(out, 4) == 1 and message.name_at(out, message.HEAD)[1] + 4 - message.HEAD == size {
+            bytes_copy(who.question, 0, out, message.HEAD, size)
+        }
+        return self.fit(who, out, flags)
+    }
+
+    proc tell(who, code, records, more) {
+        alloc flags := message.ANSWER | message.OTHERS | who.ask.flags & 0x7800 | code & 15
+        # What is more than four bits long goes on in this record.
+        alloc opt := {name: "", kind: message.OPT, ttl: code >> 4 << 24, only: false, room: servers.ROOM, data: to_bytes([])}
+        alloc end := who.opt == none ? [] : [opt]
+        alloc m := {
+            id: who.ask.id, flags: flags | who.ask.flags & message.ASK_OTHERS, questions: who.ask.questions, answers: records,
+            more: more + end
+        }
+        alloc out := message.write(m)
+        # What was not asked for can be left out.
+        if not who.stream and length(out) > who.room and length(more) > 0 {
+            m.more := end
+            out := message.write(m)
+        }
+        return self.fit(who, out, flags)
+    }
+
+    proc fail(who, code) { return self.tell(who, code, [], []) }
+
+    # Too long for one packet: the program has to ask again over TCP.
+    proc fit(who, out, flags) {
+        if not who.stream and length(out) > who.room {
+            alloc cut := {
+                id: who.ask.id, flags: flags | message.CUT | who.ask.flags & message.ASK_OTHERS, questions: who.ask.questions
+            }
+            if who.opt != none {
+                cut.more := [{name: "", kind: message.OPT, ttl: 0, only: false, room: servers.ROOM, data: to_bytes([])}]
+            }
+            out := message.write(cut)
+        }
+        self.w.reply(who, out)
+        return none
+    }
+}
+
+# Whether the computers on the network have to be asked: for "printer.local",
+# for services such as "_ipp._tcp.local", and for the names of addresses that are
+# good on one network only. Names such as "mail.office.local" are for the name
+# servers: some firms call their network so.
+proc is_near(name) {
+    alloc b := address.forwards(name)
+    if b != none { return address.is_near(b) }
+    if not str.ends_with(name, ".local") { return false }
+    alloc parts := message.parts(name)
+    if parts == none { return false }
+    if length(parts) == 2 { return true }
+    for p in parts[:length(parts) - 1] {
+        if p == string_bytes("_tcp") or p == string_bytes("_udp") { return true }
+    }
+    return false
+}
+
+proc known(name, addresses) {
+    alloc records := [message.record(name, length(a) == 4 ? message.A : message.AAAA, 0, a) for a in addresses]
+    return {code: message.FINE, records: records}
+}

@@ -1,0 +1,756 @@
+;;;omg
+
+# tools/unix/lib/web.omg: HTTP and HTTPS for commands (curl, wget)
+#
+#     alloc q := web.question("GET", web.address("http://example.com/file"))
+#     append(q.headers, ["User-Agent", "..."])
+#     alloc a := web.ask(q)               # its first lines have arrived
+#     a.status, a.header("content-type"), a.raw
+#     web.each_piece(a, false, proc(b, from, to) { ... })
+#     a.done()
+#
+# What goes wrong is raised, and st.code then has the number that curl gives it.
+# Nothing is kept in memory whole: neither what is sent (parts can be files) nor
+# what arrives. The browser's net.omg is for pages, this is for files of any size.
+# TLS, its certificates and the lists of revoked ones are the browser's.
+
+import "../../browser/io.omg" as io
+import "../../browser/revoked.omg" as revoked
+import "../../browser/tls.omg" as tls
+import "../../browser/url.omg" as url
+import "../../lib/inflate.omg" as inflate
+import "../../lib/sum32.omg" as sum32
+import "cmd.omg" as cmd
+import "std/str" as str
+
+alloc PIECE := 65536
+alloc MOST_HEAD := 1_000_000            # of the first lines of an answer
+alloc MOVED := [301, 302, 303, 307, 308]
+alloc PORTS := {http: 80, https: 443}
+
+# What can go wrong, by curl's numbers.
+alloc BAD_ADDRESS := 3
+alloc NO_PROXY := 5
+alloc NO_HOST := 6
+alloc NO_CONNECTION := 7
+alloc STRANGE_ANSWER := 8
+alloc CUT_OFF := 18
+alloc TOO_LATE := 28
+alloc NO_TLS := 35
+alloc NO_ANSWER := 52
+alloc NOT_SENT := 55
+alloc NOT_READ := 56
+alloc NOT_TRUSTED := 60
+alloc NOT_UNPACKED := 61
+
+# Settings of the whole program:
+#   until     the moment (clock_ms) when everything has to be done, or none
+#   connect   how long a connection may take in ms, or -1
+#   quiet     how long nothing may come in ms, or -1
+#   note      proc(mark, text), told what happens, or none
+#   agent     how the program calls itself when it asks for lists of revoked certificates
+#   places    {"host:port": address}, to go there instead
+#   file      the name of a socket on this machine to use, or none
+alloc st := {
+    code: 0, until: none, connect: -1, quiet: -1, note: none, agent: "OMG", places: {}, file: none,
+    trusts: false, kept: none, opened: 0
+}
+
+proc stop(code, text) {
+    st.code := code
+    raise(text)
+}
+
+proc note(mark, text) {
+    if st.note != none { st.note(mark, text) }
+    return none
+}
+
+# The words of an error, without those of the language around them.
+proc why(e) { return cmd.why(e) }
+
+# What a server has written may be shown, but gives no orders to a terminal.
+proc shown(text) {
+    alloc out := ""
+    for c in text {
+        alloc n := ascii(c)
+        out := out + ((n < 32 and n != 9 and n != 10) or (n > 126 and n < 160) ? "?" : c)
+    }
+    return out
+}
+
+# === addresses ==============================================================
+
+# An address in its parts: {scheme, host, port, path, query, user, password}, where
+# user is none when nobody is named. Without a scheme it is http.
+proc address(text) {
+    for c in text {
+        if c <= " " or c == "\x7f" { stop(BAD_ADDRESS, "an address has no blanks in it") }
+    }
+    alloc at := str_find(text, "://")
+    alloc slash := str_find(text, "/")
+    if at < 0 or (slash >= 0 and slash < at) {
+        text := "http://" + text
+        at := 4
+    }
+    alloc scheme := str.to_lower(text[:at])
+    if not has_key(PORTS, scheme) { stop(1, f"{scheme}:// is not a kind of address that is known here, only http:// and https://") }
+    alloc p := url.parse(text)
+    if p == false { stop(BAD_ADDRESS, f"{text} is not an address") }
+    alloc out := {scheme: scheme, host: p.host, port: p.port == 0 ? PORTS[scheme] : p.port, path: p.path, query: p.query, user: none, password: ""}
+    # Who asks can stand in front of the host.
+    alloc place := text[at + 3:]
+    for end in ["/", "?", "#"] {
+        alloc cut := str_find(place, end)
+        if cut >= 0 { place := place[:cut] }
+    }
+    alloc sign := str.last_index_of(place, "@")
+    if sign >= 0 {
+        alloc who := place[:sign]
+        alloc colon := str_find(who, ":")
+        out.user := decoded(colon < 0 ? who : who[:colon])
+        out.password := colon < 0 ? "" : decoded(who[colon + 1:])
+    }
+    return out
+}
+
+proc decoded(text) { return bytes_to_string(url.unescape_bytes(text)) }
+
+proc plain_host(p) { return p.host[:1] == "[" ? p.host[1:length(p.host) - 1] : p.host }
+# As it stands in the header Host.
+proc place(p) { return p.port == PORTS[p.scheme] ? p.host : f"{p.host}:{p.port}" }
+proc origin(p) { return f"{p.scheme}://{p.host}:{p.port}" }
+proc text_of(p) { return f"{p.scheme}://{place(p)}{p.path}{p.query}" }
+
+# Where an answer sends us, seen from address p.
+proc led_to(p, where) {
+    alloc to := url.resolve(text_of(p), where)
+    if to == "" { stop(BAD_ADDRESS, f"the answer leads to {where}, which is no address") }
+    return address(url.without_frag(to))
+}
+
+# The name of the file that an address stands for, or "".
+proc file_name(p) {
+    alloc parts := str.split(p.path, "/")
+    return parts[length(parts) - 1]
+}
+
+# === proxies ================================================================
+
+# The proxy for address p as the environment names it, or none.
+proc usual_proxy(p) {
+    # HTTP_PROXY in capitals can be set by whoever asks a CGI program something.
+    alloc names := p.scheme == "http" ? ["http_proxy"] : ["https_proxy", "HTTPS_PROXY"]
+    for name in names + ["all_proxy", "ALL_PROXY"] {
+        alloc value := env_get(name)
+        if value != none and value != "" { return left_out(p, env_get("no_proxy") ?? env_get("NO_PROXY") ?? "") ? none : proxy(value) }
+    }
+    return none
+}
+
+# Does the list "localhost, .example.com" name the host of p?
+proc left_out(p, names) {
+    alloc host := plain_host(p)
+    for name in str.split(str.replace_all(names, " ", ","), ",") {
+        name := str.to_lower(name)
+        if name[:1] == "." { name := name[1:] }
+        if name == "" { continue }
+        if name == "*" or name == host or name == f"{host}:{p.port}" or str.ends_with(host, "." + name) { return true }
+    }
+    return false
+}
+
+proc proxy(text) {
+    if str_find(text, "://") >= 0 and str.to_lower(text[:7]) != "http://" { stop(NO_PROXY, f"{text}: only proxies that are asked by HTTP are known here") }
+    alloc p := address(text)
+    # Without a port curl means 1080.
+    if not str.contains(str.split(str.split(text, "//")[length(str.split(text, "//")) - 1], "@")[0], ":") and p.port == 80 { p.port := 1080 }
+    return p
+}
+
+proc basic(user, password) { return "Basic " + base64(string_bytes(user + ":" + password)) }
+
+proc base64(b) {
+    alloc letters := string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    alloc out := bytes_repeat(61, (length(b) + 2) // 3 * 4)
+    alloc to := 0
+    for i in 0..(length(b) + 2) // 3 {
+        alloc at := i * 3
+        alloc two := at + 1 < length(b)
+        alloc three := at + 2 < length(b)
+        alloc n := b[at] << 16 | (two ? b[at + 1] : 0) << 8 | (three ? b[at + 2] : 0)
+        out[to] := letters[n >> 18]
+        out[to + 1] := letters[n >> 12 & 63]
+        if two { out[to + 2] := letters[n >> 6 & 63] }
+        if three { out[to + 3] := letters[n & 63] }
+        to += 4
+    }
+    return bytes_to_string(out)
+}
+
+# === connections ============================================================
+
+# How long the next wait may take: -1 is for ever.
+proc patience(ms) {
+    if st.until == none { return ms }
+    alloc left := st.until - clock_ms()
+    if left <= 0 { too_late() }
+    return ms < 0 or left < ms ? left : ms
+}
+proc too_late() { stop(TOO_LATE, "it took longer than it may") }
+
+# While the browser's code talks, it asks now and then whether to go on.
+io.set_idle(proc() {
+    if st.until != none and clock_ms() >= st.until { io.stop() }
+})
+
+class Connection {
+    # `via` is the proxy or none.
+    proc init(p, via) {
+        self.tls := none
+        self.b := to_bytes([])
+        self.p := 0
+        self.fresh := true              # nothing has been asked on it yet
+        self.through := via != none and p.scheme == "http"
+        self.key := origin(p) + (via == none ? "" : " " + origin(via))
+        alloc goal := via ?? p
+        alloc host := plain_host(goal)
+        alloc key := f"{host}:{goal.port}"
+        if has_key(st.places, key) { host := st.places[key] }
+        if st.file != none { host := "unix:" + st.file }
+        alloc from := clock_ms()
+        try {
+            self.h := tcp_connect(host, goal.port, patience(st.connect))
+        } except e {
+            alloc text := why(e)
+            if str.contains(text, "resolve") { stop(via == none ? NO_HOST : NO_PROXY, f"there is no computer with the name {plain_host(goal)}") }
+            if st.until != none and clock_ms() >= st.until { too_late() }
+            if st.connect >= 0 and clock_ms() - from >= st.connect { stop(TOO_LATE, f"{host} port {goal.port} did not answer in time") }
+            stop(NO_CONNECTION, f"{host} port {goal.port}: {text}")
+        }
+        st.opened += 1
+        self.there := st.file == none ? tcp_peer(self.h) : st.file
+        note("*", f"Connected to {host} port {goal.port}")
+        if p.scheme == "https" {
+            try {
+                if via != none { self.pass(p, via) }
+                self.secure(p)
+            } except e {
+                tcp_close(self.h)
+                raise(why(e))
+            }
+        }
+    }
+
+    # Ask the proxy for a way to the host itself.
+    proc pass(p, via) {
+        alloc to := f"{p.host}:{p.port}"
+        alloc head := f"CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n"
+        if via.user != none { head := head + f"Proxy-Authorization: {basic(via.user, via.password)}\r\n" }
+        self.send(string_bytes(head + f"User-Agent: {st.agent}\r\nProxy-Connection: Keep-Alive\r\n\r\n"))
+        alloc a := Answer(self, "CONNECT")
+        if a.status // 100 != 2 { stop(NOT_READ, f"the proxy does not connect us with {to}: {a.status} {a.reason}") }
+        note("*", f"The proxy connects us with {to}")
+    }
+
+    proc secure(p) {
+        if not st.trusts {
+            # Besides the authorities on Mozilla's list, those of this machine.
+            st.trusts := true
+            if file_exists("/etc/ca.pem") { tls.add_ca_file("/etc/ca.pem") }
+        }
+        io.restart()
+        alloc host := plain_host(p)
+        alloc t := tls.connect(self.h, host)
+        if t == false {
+            if io.is_stopped() { too_late() }
+            alloc text := str.replace_all(tls.error(), "this browser", "this program")
+            stop(str.contains(text, "certificate") ? NOT_TRUSTED : NO_TLS, f"no secure connection to {host}: {text}")
+        }
+        alloc bad := revoked.look_up(t.ders, t.host, t.chain, t.proof, time_ms() // 1000, list_from)
+        if io.is_stopped() { too_late() }
+        if bad != "" { stop(NOT_TRUSTED, f"no secure connection to {host}: {str.replace_all(bad, "this browser", "this program")}") }
+        self.tls := t
+        note("*", f"Secured with {tls.info()}")
+    }
+
+    # Wait until something can be read, or written.
+    proc wait(reads, writes, ms) {
+        alloc r := tcp_poll(reads, writes, patience(ms))
+        if length(r[0]) + length(r[1]) == 0 {
+            patience(-1)
+            stop(TOO_LATE, "nothing came for too long")
+        }
+        return r
+    }
+
+    # Everything in the list of parts: bytes, or {h, size} for a file that is open, and
+    # with the size -1 until its end, in pieces that say how long they are.
+    # False when an answer came before all of it was sent.
+    proc send(b) { return self.send_piece(b) }
+    proc send_all(parts) {
+        for part in parts {
+            if not is_file(part) {
+                if not self.send_piece(part) { return false }
+                continue
+            }
+            alloc left := part.size
+            loop left != 0 {
+                alloc b := tcp_read(part.h, left < 0 or left > PIECE ? PIECE : left)
+                if length(b) == 0 { break }
+                if left > 0 { left -= length(b) }
+                if part.size < 0 { b := string_bytes(f"{hex_of(length(b))}\r\n") + b + to_bytes([13, 10]) }
+                if not self.send_piece(b) { return false }
+            }
+            if left > 0 { stop(NOT_SENT, "a file became shorter while it was sent") }
+            if part.size < 0 and not self.send_piece(string_bytes("0\r\n\r\n")) { return false }
+        }
+        return true
+    }
+    proc send_piece(b) {
+        alloc at := 0
+        try {
+            tcp_nonblocking(self.h, self.tls == none)
+            loop at < length(b) {
+                # Nobody may take what we say: then there is an answer already.
+                alloc r := self.wait([self.h], [self.h], st.quiet)
+                if length(r[1]) == 0 { return false }
+                if self.tls == none {
+                    at += tcp_write(self.h, b, at)
+                    continue
+                }
+                alloc end := at + 16384 < length(b) ? at + 16384 : length(b)
+                if tls.write(self.tls, b[at:end]) == false { stop(NOT_SENT, tls.error()) }
+                at := end
+            }
+        } except e {
+            if st.code != 0 { raise(why(e)) }
+            # The end of the connection, but the answer may be there.
+            return false
+        } finally {
+            tcp_nonblocking(self.h, false)
+        }
+        return true
+    }
+
+    # More bytes, or false at the end.
+    proc fill() {
+        alloc b := none
+        if self.tls != none {
+            # A piece of what was sent can be here already.
+            if length(self.tls.buf) == self.tls.bp { self.wait([self.h], [], st.quiet) }
+            io.restart()
+            b := tls.read(self.tls)
+            if b == false {
+                if io.is_stopped() { too_late() }
+                stop(NOT_READ, tls.error())
+            }
+        } else {
+            self.wait([self.h], [], st.quiet)
+            try {
+                b := tcp_read(self.h, PIECE)
+            } except e {
+                stop(NOT_READ, why(e))
+            }
+        }
+        if length(b) == 0 { return false }
+        self.b := self.p == length(self.b) ? b : self.b[self.p:] + b
+        self.p := 0
+        return true
+    }
+
+    # What has arrived, at most `most` bytes: empty at the end.
+    proc piece(most) {
+        if self.p == length(self.b) and not self.fill() { return to_bytes([]) }
+        alloc from := self.p
+        self.p := length(self.b) - from > most ? from + most : length(self.b)
+        return from == 0 and self.p == length(self.b) ? self.b : self.b[from:self.p]
+    }
+
+    # The bytes of a line with its end, or none when the connection ends before that.
+    proc line(most) {
+        alloc seen := 0
+        loop true {
+            for i in self.p + seen..length(self.b) {
+                if self.b[i] == 10 {
+                    alloc out := self.b[self.p:i + 1]
+                    self.p := i + 1
+                    return out
+                }
+            }
+            seen := length(self.b) - self.p
+            if seen > most { stop(NOT_READ, "the answer has a line without an end") }
+            if not self.fill() { return none }
+        }
+    }
+
+    proc close() {
+        if self.tls != none { tls.close(self.tls) }
+        try { tcp_close(self.h) } except e { }
+        return none
+    }
+}
+
+proc is_file(part) { return type_of(part) == 6 }
+
+proc hex_of(n) {
+    alloc out := ""
+    loop true {
+        out := "0123456789abcdef"[n & 15] + out
+        n := n >> 4
+        if n == 0 { return out }
+    }
+}
+
+# A list of revoked certificates, for the browser's revoked.omg: bytes, or false. It is
+# signed itself, so it comes over plain HTTP.
+proc list_from(text, ms, most) {
+    alloc had := {until: st.until, note: st.note, file: st.file}
+    alloc limit := clock_ms() + ms
+    try {
+        if st.until == none or limit < st.until { st.until := limit }
+        st.note := none
+        st.file := none
+        alloc p := address(text)
+        for hop in 0..4 {
+            if p.scheme != "http" { return false }
+            alloc q := question("GET", p)
+            append(q.headers, ["User-Agent", st.agent])
+            append(q.headers, ["Accept", "*/*"])
+            alloc a := answer_on(Connection(p, usual_proxy(p)), q, usual_proxy(p))
+            alloc where := a.header("location")
+            if a.status in MOVED and where != none {
+                a.connection.close()
+                p := led_to(p, where)
+                continue
+            }
+            alloc parts := []
+            alloc size := 0
+            if a.status == 200 { each_piece(a, false, proc(b, from, to) {
+                size += to - from
+                if size > most { raise("too long") }
+                append(parts, b[from:to])
+            }) }
+            a.connection.close()
+            return a.status == 200 ? cmd.join(parts) : false
+        }
+    } except e {
+        st.code := 0
+    } finally {
+        st.until := had.until
+        st.note := had.note
+        st.file := had.file
+    }
+    return false
+}
+
+# === questions and answers ==================================================
+
+# headers are [name, value]; body is none or a list of parts (see send_all), and `size` is
+# how long it is, -1 when nobody knows. `auth` is the value of the header, or none.
+proc question(method, p) {
+    return {method: method, p: p, headers: [], body: none, size: 0, auth: none, version: "1.1", via: usual_proxy(p)}
+}
+
+# Sends the question and reads the beginning of the answer. The connection from before
+# is used when it leads to the same place.
+proc ask(q) {
+    st.code := 0
+    if st.kept != none {
+        alloc c := st.kept
+        st.kept := none
+        if c.key == origin(q.p) + (q.via == none ? "" : " " + origin(q.via)) and q.body == none {
+            try {
+                note("*", "The connection from before is used again")
+                return answer_on(c, q, q.via)
+            } except e {
+                # The other side may have ended it in the meantime.
+                c.close()
+                if not (st.code in [NO_ANSWER, NOT_READ, NOT_SENT]) { raise(why(e)) }
+                st.code := 0
+            }
+        } else {
+            c.close()
+        }
+    }
+    alloc c := Connection(q.p, q.via)
+    try {
+        return answer_on(c, q, q.via)
+    } except e {
+        c.close()
+        raise(why(e))
+    }
+}
+
+proc answer_on(c, q, via) {
+    alloc p := q.p
+    alloc lines := [f"{q.method} {c.through ? text_of(p) : p.path + p.query} HTTP/{q.version}"]
+    alloc given := [str.to_lower(h[0]) for h in q.headers]
+    if not ("host" in given) { append(lines, f"Host: {place(p)}") }
+    if c.through and via.user != none and not ("proxy-authorization" in given) { append(lines, f"Proxy-Authorization: {basic(via.user, via.password)}") }
+    if q.auth != none and not ("authorization" in given) { append(lines, f"Authorization: {q.auth}") }
+    for [name, value] in q.headers {
+        # Without a value it is left out altogether.
+        if value != none { append(lines, value == "" ? f"{name}:" : f"{name}: {value}") }
+    }
+    if q.body != none {
+        if q.size < 0 { append(lines, "Transfer-Encoding: chunked") } elif not ("content-length" in given) { append(lines, f"Content-Length: {q.size}") }
+    }
+    for l in lines {
+        note(">", l)
+        for b in string_bytes(l) {
+            if b == 10 or b == 13 or b == 0 { stop(BAD_ADDRESS, "there is an end of line in what is to be sent") }
+        }
+    }
+    note(">", "")
+    c.fresh := false
+    alloc all := c.send(string_bytes(list_join(lines, "\r\n") + "\r\n\r\n"))
+    if all and q.body != none { all := c.send_all(q.body) }
+    alloc a := Answer(c, q.method)
+    if not all { a.keep := false }
+    a.sent := all and q.body != none ? q.size : 0
+    return a
+}
+
+class Answer {
+    proc init(c, method) {
+        self.connection := c
+        self.raw := []                  # its first lines as they came, those of 1xx answers too
+        self.sent := 0
+        self.size := 0                  # how many bytes of the body have been read
+        self.first := none              # when it began
+        loop true {
+            self.read_head(c)
+            # 1xx: the answer itself is still to come
+            if self.status // 100 != 1 or self.status == 101 { break }
+            if length(self.raw) > 1000 { stop(NOT_READ, "the answer does not begin") }
+        }
+        alloc chunked := self.header("transfer-encoding")
+        alloc close := str.to_lower(self.header("connection") ?? self.header("proxy-connection") ?? "")
+        self.keep := self.version == "1.1" ? close != "close" : close == "keep-alive"
+        self.chunks := false
+        self.left := -1                 # until the end of the connection
+        if method == "HEAD" or method == "CONNECT" or self.status in [204, 304] or self.status // 100 == 1 {
+            self.left := 0
+        } elif chunked != none {
+            if str.to_lower(str.trim(chunked)) != "chunked" { stop(61, f"the answer is packed in a way that is not known here: {chunked}") }
+            self.chunks := true
+            self.left := 0
+        } else {
+            alloc sizes := [h[1] for h in self.headers if str.to_lower(h[0]) == "content-length"]
+            for s in sizes {
+                if not cmd.digits(s) or length(s) > 18 or s != sizes[0] { stop(STRANGE_ANSWER, f"the answer says that it is {s} bytes long") }
+                self.left := int(s)
+            }
+        }
+        if self.left < 0 { self.keep := false }
+        # how long the body is, or would be, -1 when nobody says
+        self.length := self.chunks ? -1 : self.left
+        if method == "HEAD" {
+            alloc says := self.header("content-length") ?? ""
+            self.length := cmd.digits(says) and length(says) < 19 ? int(says) : -1
+        }
+        self.over := self.left == 0 and not self.chunks
+        # inside a body in chunks: whether the end of a chunk is still to be read
+        self.tail := false
+    }
+
+    proc read_head(c) {
+        alloc l := c.line(MOST_HEAD)
+        if self.first == none { self.first := clock_ms() }
+        if l == none { stop(c.p < length(c.b) ? STRANGE_ANSWER : NO_ANSWER, "there was no answer") }
+        alloc text := without_end(l)
+        alloc words := str.split(text, " ")
+        if length(words) < 2 or words[0][:5] != "HTTP/" or length(words[1]) != 3 or not cmd.digits(words[1]) {
+            stop(1, "what answered does not speak HTTP/1")
+        }
+        self.version := words[0][5:]
+        self.status := int(words[1])
+        self.reason := text[length(words[0]) + 5:]
+        self.headers := []
+        append(self.raw, l)
+        note("<", text)
+        alloc size := length(l)
+        loop true {
+            l := c.line(MOST_HEAD)
+            if l == none { stop(NOT_READ, "the answer ended in the middle of its first lines") }
+            size += length(l)
+            if size > MOST_HEAD { stop(NOT_READ, "the first lines of the answer are too long") }
+            append(self.raw, l)
+            text := without_end(l)
+            note("<", text)
+            if text == "" { return none }
+            alloc colon := str_find(text, ":")
+            if text[0] == " " or text[0] == "\t" {
+                # An old way to go on with the line before.
+                if length(self.headers) == 0 { stop(STRANGE_ANSWER, "the first lines of the answer make no sense") }
+                self.headers[length(self.headers) - 1][1] := self.headers[length(self.headers) - 1][1] + " " + str.trim(text)
+            } elif colon > 0 {
+                append(self.headers, [text[:colon], str.trim(text[colon + 1:])])
+            } else {
+                stop(STRANGE_ANSWER, "the first lines of the answer make no sense")
+            }
+        }
+    }
+
+    # The value of a header, its name in small letters, or none. Of several the last.
+    proc header(name) {
+        alloc out := none
+        for [n, value] in self.headers {
+            if str.to_lower(n) == name { out := value }
+        }
+        return out
+    }
+
+    # The next bytes of the body, empty at its end.
+    proc next() {
+        if self.over { return to_bytes([]) }
+        alloc c := self.connection
+        if self.chunks and self.left == 0 {
+            if self.tail and length(c.line(PIECE) ?? to_bytes([])) > 2 { stop(NOT_READ, "a piece of the answer is longer than it says") }
+            self.tail := true
+            alloc l := c.line(PIECE)
+            if l == none { self.cut() }
+            alloc digits := str.to_lower(str.trim(str.split(without_end(l), ";")[0]))
+            alloc n := 0
+            for d in digits {
+                alloc v := str_find("0123456789abcdef", d)
+                if v < 0 or length(digits) > 15 { stop(NOT_READ, "the answer does not say how long its next piece is") }
+                n := n * 16 + v
+            }
+            if digits == "" { stop(NOT_READ, "the answer does not say how long its next piece is") }
+            self.left := n
+            if n == 0 {
+                # more headers can follow
+                loop true {
+                    l := c.line(PIECE)
+                    if l == none { self.cut() }
+                    if without_end(l) == "" { break }
+                }
+                self.over := true
+                return to_bytes([])
+            }
+        }
+        alloc b := c.piece(self.left < 0 ? PIECE : self.left)
+        if length(b) == 0 {
+            if self.left < 0 {
+                self.over := true
+                return b
+            }
+            self.cut()
+        }
+        self.size += length(b)
+        if self.left > 0 { self.left -= length(b) }
+        if self.left == 0 and not self.chunks { self.over := true }
+        return b
+    }
+    proc cut() {
+        self.keep := false
+        stop(CUT_OFF, self.left > 0 ? f"the connection ended, {self.left} bytes are missing" : "the connection ended before all of it had come")
+    }
+
+    # When nothing more of it is wanted: the connection is kept for the next question if
+    # there is not much left on it.
+    proc done() {
+        if self.keep and not self.over and self.left < PIECE {
+            try {
+                alloc n := 0
+                loop not self.over and n < PIECE { n += length(self.next()) }
+            } except e {
+                self.keep := false
+            }
+            st.code := 0
+        }
+        if self.keep and self.over { st.kept := self.connection } else { self.connection.close() }
+        return none
+    }
+}
+
+proc without_end(l) {
+    alloc end := length(l)
+    loop end > 0 and (l[end - 1] == 10 or l[end - 1] == 13) { end -= 1 }
+    return bytes_to_string(l[:end])
+}
+
+# Calls take(bytes, from, to) with all of the body, a piece at a time. With `unpack` it
+# is unpacked when its header says that it is packed.
+proc each_piece(a, unpack, take) {
+    alloc how := unpack ? str.to_lower(a.header("content-encoding") ?? "") : ""
+    if how == "" or how == "identity" {
+        loop true {
+            alloc b := a.next()
+            if length(b) == 0 { return none }
+            take(b, 0, length(b))
+        }
+    }
+    if not (how in ["gzip", "x-gzip", "deflate"]) { stop(NOT_UNPACKED, f"the answer is packed with {how}, which is not known here") }
+    alloc b := to_bytes([])
+    loop length(b) < 18 {
+        alloc more := a.next()
+        if length(more) == 0 { break }
+        b := b + more
+    }
+    if length(b) == 0 { return none }
+    try {
+        unpack_from(a, b, how, take)
+    } except e {
+        if st.code != 0 { raise(why(e)) }
+        stop(NOT_UNPACKED, why(e))
+    }
+    # and whatever stands behind it
+    loop length(a.next()) > 0 { }
+    return none
+}
+
+proc unpack_from(a, b, how, take) {
+    alloc sum := 0
+    alloc size := 0
+    alloc end := none
+    alloc out := proc(x, from, to) {
+        sum := sum32.add(sum, x, from, to)
+        size += to - from
+        take(x, from, to)
+    }
+    if how == "deflate" {
+        # A zlib stream by the book, a bare one from some servers.
+        alloc wrapped := length(b) > 2 and (b[0] & 15) == 8 and (b[0] << 8 | b[1]) % 31 == 0
+        end := inflate.stream(b, wrapped ? 2 : 0, a.next, out)
+        if end == false { raise("the packed answer is damaged") }
+        return none
+    }
+    # The rest of a gzip head can have any length.
+    alloc have := proc(n) {
+        loop length(b) < n {
+            alloc more := a.next()
+            if length(more) == 0 { raise("the packed answer is damaged") }
+            b := b + more
+        }
+    }
+    have(10)
+    if b[0] != 0x1F or b[1] != 0x8B or b[2] != 8 { raise("the answer is not packed with gzip as it says") }
+    alloc flags := b[3]
+    alloc p := 10
+    if (flags & 4) != 0 {
+        have(p + 2)
+        p += 2 + (b[p] | b[p + 1] << 8)
+    }
+    for bit in [8, 16] {
+        if (flags & bit) == 0 { continue }
+        loop true {
+            have(p + 1)
+            p += 1
+            if b[p - 1] == 0 { break }
+        }
+    }
+    if (flags & 2) != 0 { p += 2 }
+    have(p + 1)
+    end := inflate.stream(b, p, a.next, out)
+    if end == false { raise("the packed answer is damaged") }
+    b := end[0]
+    p := end[1]
+    have(p + 8)
+    alloc says := b[p] | b[p + 1] << 8 | b[p + 2] << 16 | b[p + 3] << 24
+    alloc long := b[p + 4] | b[p + 5] << 8 | b[p + 6] << 16 | b[p + 7] << 24
+    if says != sum or long != (size & 0xFFFFFFFF) { raise("the packed answer is damaged") }
+    return none
+}
