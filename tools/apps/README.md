@@ -17,3 +17,4 @@ so they look and work alike.
 | [`space/`](space/README.md) | what takes room on a disk, and the bin |
 | [`pictures/`](pictures/README.md) | a picture viewer for PNG, JPEG, GIF and WebP files |
 | [`music/`](music/README.md) | a music player for MP3, FLAC, Ogg, Opus, M4A, WAV and AIFF files |
+| [`gameboy/`](gameboy/README.md) | plays games for the Game Boy, Game Boy Color and Game Boy Advance |
