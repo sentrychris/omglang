@@ -422,7 +422,7 @@ osn_alone() {
         -fw_cfg "name=opt/omgos/cmdline,string=console=serial" < "$run.mon" > "$run.qemu" 2>&1 &
     qemu=$!
     exec 8> "$run.mon"
-    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
     osn_type "ucounts"
     osn_wait "$run.log" '^\[TERM\] cnt done\|^\[TERM\] ucounts .* ended'
     osn_type "usettings"
@@ -473,7 +473,7 @@ osn_hear() {
         < "$run.mon" > "$run.qemu" 2>&1 &
     qemu=$!
     exec 8> "$run.mon"
-    osn_wait "$run.log" '^\[OMG-OS\] Desktop ready'
+    osn_wait "$run.log" '^\[OMG-OS\] Console ready'
     osn_type "uhear"
     wait "$peer"
     echo quit >&8 2>/dev/null
