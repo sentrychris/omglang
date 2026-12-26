@@ -5162,6 +5162,49 @@ static Value omg_builtin_time_ms(void) {
     return omg_int(omg_os_time_ms());
 }
 
+/* time_zone(): where this machine is, as the variable TZ would say it: a name
+ * (Europe/Berlin), a rule (CET-1CEST,M3.5.0,M10.5.0/3), or a colon and the
+ * file that has it. */
+#ifdef _WIN32
+/* A clock that is so many minutes behind UTC: "<+0530>-5:30". */
+static int omg_zone_clock(char *to, size_t room, long behind) {
+    long far_ = behind < 0 ? -behind : behind;
+    int n = snprintf(to, room, far_ % 60 ? "<%c%02ld%02ld>" : "<%c%02ld>", behind > 0 ? '-' : '+', far_ / 60, far_ % 60);
+    return n + snprintf(to + n, room - n, far_ % 60 ? "%s%ld:%02ld" : "%s%ld", behind < 0 ? "-" : "", far_ / 60, far_ % 60);
+}
+
+/* When it begins: ",M3.5.0/2", the last Sunday of March at two. */
+static int omg_zone_day(char *to, size_t room, const SYSTEMTIME *t) {
+    /* With a year it is one date. 23:59:59.999 is how some say midnight. */
+    int which = t->wYear ? (t->wDay - 1) / 7 + 1 : t->wDay;
+    int sec = t->wHour * 3600 + t->wMinute * 60 + t->wSecond + (t->wMilliseconds + 500) / 1000;
+    int n = snprintf(to, room, ",M%d.%d.%d/%d", t->wMonth, which, t->wDayOfWeek, sec / 3600);
+    if (sec % 3600) n += snprintf(to + n, room - n, ":%02d", sec / 60 % 60);
+    if (sec % 60) n += snprintf(to + n, room - n, ":%02d", sec % 60);
+    return n;
+}
+#endif
+
+static Value omg_builtin_time_zone(void) {
+#ifdef _WIN32
+    TIME_ZONE_INFORMATION z;
+    char out[256];
+    int n = 0, changes;
+    if (GetTimeZoneInformation(&z) == TIME_ZONE_ID_INVALID) return omg_str("UTC0");
+    changes = z.StandardDate.wMonth && z.DaylightDate.wMonth;
+    if (z.Bias + z.StandardBias == 0 && !changes) return omg_str("UTC0");
+    n = omg_zone_clock(out, sizeof out, z.Bias + z.StandardBias);
+    if (changes) {
+        n += omg_zone_clock(out + n, sizeof out - n, z.Bias + z.DaylightBias);
+        n += omg_zone_day(out + n, sizeof out - n, &z.DaylightDate);
+        n += omg_zone_day(out + n, sizeof out - n, &z.StandardDate);
+    }
+    return omg_str_n(out, (size_t)n);
+#else
+    return omg_str(":/etc/localtime");
+#endif
+}
+
 /* time_set(ms): set the clock of the machine, for time_ms and everybody
  * else. The system lets only an administrator do that. */
 static Value omg_builtin_time_set(Value ms_v) {
@@ -11705,6 +11748,7 @@ static Value omg_call_builtin(Value name, Value args) {
         if (strcmp(n, "stdin_read_bytes") == 0)  return omg_builtin_stdin_read_bytes();
         if (strcmp(n, "stdin_read_key") == 0)    return omg_builtin_stdin_read_key();
         if (strcmp(n, "time_ms") == 0)           return omg_builtin_time_ms();
+        if (strcmp(n, "time_zone") == 0)         return omg_builtin_time_zone();
         if (strcmp(n, "clock_ms") == 0)          return omg_builtin_clock_ms();
         if (strcmp(n, "time_us") == 0)           return omg_builtin_time_us();
         if (strcmp(n, "clock_us") == 0)          return omg_builtin_clock_us();
