@@ -1,0 +1,160 @@
+# tools/os/kernel/images.omg
+#
+# Which files the memory of a program came from (raw-mode x86-64).
+#
+# Memory that mmap has made of a file knows that file. The program itself and its dynamic
+# linker are read when it starts, and nothing of them is needed from the disk after that. But
+# debuggers, tools that measure, and programs that print where they crashed look for them in
+# /proc/N/maps, and in what a program leaves behind (coredump.omg). So their names stay, and
+# which parts of them went where: an Image for each of the two. Those that fork from the
+# program have the same ones.
+#
+# The areas have AREA_LOADED, so that something else that comes to these addresses later is
+# not taken for the file.
+
+alloc Image := __layout({
+    users: 8,                               # memories that have it, of the first one
+    next: 8,
+    name: 8,                                # its path, kept
+    node: 8,                                # and its number, see fs_node
+    count: 8, room: 8                       # its parts are behind this
+})
+
+alloc Part := __layout({
+    start: 8, end: 8,                       # these pages
+    off: 8,                                 # are what is there in the file,
+    writes: 8                               # and 1 if the program was to write to them
+})
+
+# File f is about to be loaded into `space`: at most n parts of it. Returns an Image, or 0. The
+# program runs without that, too.
+proc image_new(space, f, n) {
+    alloc im := Image(kcalloc(__sizeof(Image) + n * __sizeof(Part)))
+    alloc name := kmalloc(PATH_MAX)
+    if im == 0 or name == 0 {
+        kfree(im)
+        kfree(name)
+        return 0
+    }
+    fs_enter()
+    alloc len := of_path(f, name)
+    im.node := fs_node(__peek64(f + OF_VOL), max2(__peek64(f + OF_ENT), 0))
+    fs_leave()
+    if len >= 0 {
+        __poke8(name + min2(len, PATH_MAX - 1), 0)
+        im.name := path_keep(name)
+    }
+    kfree(name)
+    if im.name == 0 {
+        kfree(im)
+        return 0
+    }
+    im.users := 1
+    im.room := n
+    alloc first := Image(__peek64(space + AS_IMAGE))
+    if first != 0 { first.next := im } else { __poke64(space + AS_IMAGE, im) }
+    return im
+}
+
+proc image_add(im, start, end, off, writes) {
+    im := Image(im)
+    if im == 0 { return 0 }
+    if end <= start or im.count == im.room { return 0 }
+    alloc part := Part(im + __sizeof(Image) + im.count * __sizeof(Part))
+    part.start := start
+    part.end := end
+    part.off := off
+    part.writes := writes
+    im.count := im.count + 1
+    return 0
+}
+
+# One more memory has it.
+proc image_hold(im) {
+    if im == 0 { return 0 }
+    alloc flags := hal_irq_save()
+    alloc first := Image(im)
+    first.users := first.users + 1
+    hal_irq_restore(flags)
+    return im
+}
+
+proc image_drop(im) {
+    if im == 0 { return 0 }
+    alloc flags := hal_irq_save()
+    alloc first := Image(im)
+    alloc left := first.users - 1
+    first.users := left
+    hal_irq_restore(flags)
+    loop left == 0 and im != 0 {
+        alloc next := Image(im).next
+        kfree(Image(im).name)
+        kfree(im)
+        im := next
+    }
+    return 0
+}
+
+# Whether an area with AREA_LOADED that begins at `start` is still what is in the file.
+proc image_is_as_read(space, start) {
+    alloc im := Image(__peek64(space + AS_IMAGE))
+    loop im != 0 {
+        alloc i := 0
+        loop i < im.count {
+            alloc part := Part(im + __sizeof(Image) + i * __sizeof(Part))
+            if start >= part.start and start < part.end { return part.writes == 0 }
+            i += 1
+        }
+        im := Image(im.next)
+    }
+    return 0
+}
+
+# One line of /proc/N/maps, and what coredump.omg writes down. Most are an area as it is. One
+# with a program in it is several: with the parts of the file, and without.
+alloc Shown := __layout({
+    start: 8, end: 8, how: 8,
+    file: 8,                                # as AREA_FILE
+    off: 8,
+    node: 8,                                # with a file or a name: which one it is
+    name: 8, room: 8                        # the caller's: where the name of an Image goes, or ""
+})
+
+# The first one from `from` on, or 0 if there is none. Interrupts are off.
+proc shown_next(space, from, out) {
+    out := Shown(out)
+    alloc a := as_area_from(space, from)
+    if a == 0 { return 0 }
+    alloc start := max2(__peek64(a + AREA_START), from)
+    alloc end := __peek64(a + AREA_END)
+    alloc f := __peek64(a + AREA_FILE)
+    out.off := __peek64(a + AREA_OFF) + start - __peek64(a + AREA_START)
+    out.node := 0
+    out.file := f
+    out.how := __peek64(a + AREA_FLAGS)
+    __poke8(out.name, 0)
+    if f != 0 {
+        out.node := fs_node(__peek64(f + OF_VOL), max2(__peek64(f + OF_ENT), 0))
+    } elif (out.how & AREA_LOADED) != 0 {
+        alloc im := Image(__peek64(space + AS_IMAGE))
+        loop im != 0 {
+            alloc i := 0
+            loop i < im.count {
+                alloc part := Part(im + __sizeof(Image) + i * __sizeof(Part))
+                if part.start > start {
+                    end := min2(end, part.start)
+                } elif part.end > start {
+                    end := min2(end, part.end)
+                    out.off := part.off + start - part.start
+                    out.node := im.node
+                    cstr_copy(out.name, im.name, out.room)
+                }
+                i += 1
+            }
+            im := Image(im.next)
+        }
+    }
+    out.start := start
+    out.end := end
+    return 1
+}

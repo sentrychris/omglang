@@ -328,13 +328,13 @@ assert_contains "and with files in memory on it" "11 files" "$osb_build"
 
 # With those that have to print the same several times: see osb_same.
 osb_add=()
-for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uipc uatonce upinned uowntime; do
+for osb_p in uthreads uepoll ufine ucpu ushares ulocks urest unames ufds ufifo unotify ulimits userve uasync uclock ucopy uareas utrace useccomp uhunger uipc uatonce upinned uowntime udumps; do
     { cat tests/fixtures/os/rawlib.omg; tail -n +2 "tests/fixtures/os/$osb_p.omg"; } > "$OSB_W/$osb_p.omg"
     "$OMG_NATIVE" --build --raw "$OSB_W/$osb_p.omg" "$OSB_W/$osb_p" >/dev/null 2>&1
     osb_add+=(--add "$OSB_W/$osb_p=bin/$osb_p")
 done
 osb_build=$("$OSB_W/build_os" "${osb_add[@]}" "$OSB_W/same" 2>&1)
-assert_contains "and with threads, and calls that programs seldom make" "34 files" "$osb_build"
+assert_contains "and with threads, and calls that programs seldom make" "35 files" "$osb_build"
 
 # With one that looks after hardware, for that of osb_part_acpi.
 { cat tests/fixtures/os/rawlib.omg; tail -n +2 tests/fixtures/os/ufirmware.omg; } > "$OSB_W/ufirmware.omg"
@@ -2825,6 +2825,7 @@ osb_last() {
         uatonce) echo "at once done" ;;
         upinned) echo "pinned done" ;;
         uowntime) echo "own time done" ;;
+        udumps) echo "dumps done" ;;
         *) echo "the end" ;;
     esac
 }
@@ -2863,7 +2864,8 @@ osb_as_linux uthreads threads_one:2 threads_two:4 threads_four:6
 
 # Waiting for many files and for time, and how exactly, calls that programs seldom
 # make, locks on parts of files, files with several names or none, semaphores and messages
-# between programs, and what a program may use at most.
+# between programs, what a program may use at most, and what it leaves behind when a signal
+# ends it.
 osb_part_calls() {
 section "OMG-OS: epoll, timers, locks and names of files, messages, limits, and other calls"
 # Those that look how exact times are, and later the others: all at once is too much for
@@ -2909,6 +2911,9 @@ wait
 (osb_same owntime_one uowntime 2) &
 (osb_same owntime_two uowntime 2 -cpu max -smp 2) &
 wait
+(osb_same dumps_one udumps 2 -cpu max) &
+(osb_same dumps_four udumps 3 -M q35 -cpu max -smp 4) &
+wait
 local osb_p
 for osb_p in uepoll ufine ucpu ulocks urest unames ufds ufifo unotify ulimits userve uasync ucopy uareas utrace useccomp uipc uowntime; do
     (cd "$OSB_W" && timeout 20 "./$osb_p" > "$osb_p.linux" 2>&1)
@@ -2922,6 +2927,8 @@ cp tests/fixtures/os/uatonce.expected "$OSB_W/uatonce.linux"
 osb_as_linux uatonce atonce_one:1 atonce_two:1
 cp tests/fixtures/os/upinned.expected "$OSB_W/upinned.linux"
 osb_as_linux upinned pinned_one:2 pinned_four:3
+cp tests/fixtures/os/udumps.expected "$OSB_W/udumps.linux"
+osb_as_linux udumps dumps_one:2 dumps_four:3
 osb_as_linux uowntime owntime_one:2 owntime_two:2
 # nor this one, which uses up all of the memory.
 cp tests/fixtures/os/uhunger.expected "$OSB_W/uhunger.linux"

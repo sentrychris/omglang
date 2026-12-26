@@ -1,0 +1,911 @@
+# tools/os/kernel/coredump.omg
+#
+# What a program leaves behind that is ended by a signal (raw-mode x86-64): its memory and
+# the registers of its threads, as an ELF file that gdb opens. As on Linux, which it is
+# compared with.
+#
+#   /proc/sys/kernel/core_pattern     where that goes. A name such as core.%p, in the directory
+#                            that the program is in if there is no "/" in front, and only if
+#                            its RLIMIT_CORE allows a file of that size: usually it is 0. Or
+#                            "|/bin/program %P %s": this program is started as root, and reads
+#                            it from its standard input. None at all if it is empty.
+#   /proc/sys/kernel/core_uses_pid    1: a name without %p gets one
+#   /proc/sys/kernel/core_pipe_limit  how many such programs may run at a time. Unless it is 0,
+#                            the one that has crashed stays until they are done, so that they
+#                            can look at /proc/N
+#   /proc/sys/fs/suid_dumpable        what about programs that were somebody else before: 0
+#                            nothing, 1 the same as all others, 2 only root gets to see it.
+#                            Of those that said that nobody may look into them there is never
+#                            one (PR_SET_DUMPABLE)
+#   /proc/N/coredump_filter  which kinds of memory: DUMPS_*
+#
+# In a pattern: %% %p %P the program, %i %I its thread, %u %g its user and group, %d as in
+# suid_dumpable, %s the signal, %t the time in seconds, %h the name of the computer, %e the
+# thread's name, %f the program's, %E its path, %c its RLIMIT_CORE.
+#
+# The first of the threads that gets to its end (thread_exit) does the work, and the others
+# wait there, so nothing changes meanwhile. They have all kept their registers on their way
+# out of ring 3. Only SIGKILL cuts it short.
+#
+# There is none on disks that programs look after (fuse.omg): the kernel would have to wait
+# for them.
+
+alloc SIG_DUMPS        := 0x418004FC      # QUIT, ILL, TRAP, ABRT, BUS, FPE, SEGV, XCPU, XFSZ, SYS
+
+alloc DUMPS_OWN        := 1               # memory of its own,
+alloc DUMPS_OWN_SHARED := 2               # also if others have it, too,
+alloc DUMPS_FILES      := 4               # what it has not changed of files,
+alloc DUMPS_SHARED     := 8               # files that it shares with others,
+alloc DUMPS_HEADERS    := 16              # and the first page of a program or library
+alloc DUMPS_USUAL      := 0x33
+alloc DUMPS_KNOWN      := 0x1FF           # the others are about memory that there is not
+
+alloc DUMP_LEAST       := 4096            # what RLIMIT_CORE has to allow at least
+alloc DUMP_PIECE       := 0x10000         # so much is written at a time
+alloc DUMP_NAME        := 4096
+alloc PATTERN_MOST     := 128
+alloc STATUS_DUMPED    := 128             # WCOREDUMP: a bit in what wait says
+
+alloc NT_PRPSINFO      := 3
+alloc NT_AUXV          := 6
+alloc NT_FILE          := 0x46494C45
+alloc NT_SIGINFO       := 0x53494749
+
+alloc dump_pattern     := 0
+alloc dump_helpers     := 0               # how many programs read one now
+
+alloc Dump := __layout({
+    sig: 8,
+    tid: 8,                                 # the thread that had the signal
+    info: [8, 16],                          # its struct siginfo
+    kept: 8,                                # the registers of the threads: Kept
+    here: 8,                                # how many threads have come to their end
+    worker: 8,                              # the one that writes it,
+    over: 8,                                # and is done
+    # From here on only the worker uses it.
+    hidden: 8,                              # as in suid_dumpable
+    pipe: 8,
+    file: 8, open: 8,                       # the file, and the open file for it
+    limit: 8, written: 8,                   # its RLIMIT_CORE, and how much of that is used
+    holes: 8,                               # 1: zeros need not be written to the file
+    at: 8,
+    failed: 8,
+    piece: 8, filled: 8,
+    area: [8, 5]
+})
+
+alloc Kept := __layout({
+    next: 8,
+    thread: 8,
+    blocked: 8,
+    call: 8,                                # the system call that it was in, or -1
+    frame: [8, 22]
+})
+
+proc dumps_init() {
+    dump_pattern := kcalloc(PATTERN_MOST)
+    if dump_pattern == 0 { return 0 }
+    return cstr_copy_omg(dump_pattern, "core", PATTERN_MOST)
+}
+
+# === When a Program Ends ====================================================
+
+# As in suid_dumpable, for this program.
+proc dump_hidden(lead) {
+    alloc says := __peek64(lead + P_SAYS) & (SAYS_HIDDEN | SAYS_CHANGED)
+    if says == SAYS_HIDDEN { return 0 }
+    alloc space := __peek64(lead + P_AS)
+    return says == 0 and __peek64(space + AS_USER) == __peek64(lead + P_EUID) ? 1 : setting(Setting.dump_hidden)
+}
+
+proc dump_wanted(lead) {
+    if dump_pattern == 0 or __peek64(lead + P_AS) == 0 { return 0 }
+    alloc first := __peek8(dump_pattern)
+    alloc most := limit_of(lead, LIMIT_CORE)
+    alloc hidden := dump_hidden(lead)
+    if first == 0 or hidden == 0 { return 0 }
+    # A program that reads one has 1 there, or it would go on for ever if that crashes.
+    if first == 124 { return most != 1 }
+    return __ult(most, DUMP_LEAST) == 0 and (hidden != 2 or first == 47)
+}
+
+# The program of thread t is about to end by signal `sig`, which that thread had. Returns where
+# its siginfo goes (128 bytes), or 0 if nothing is to be left behind. Interrupts are off.
+proc dump_begin(t, sig) {
+    alloc lead := __peek64(t + P_LEAD)
+    if (SIG_DUMPS & sig_bit(sig)) == 0 or __peek64(lead + P_ENDING) != 0 or __peek64(lead + P_DUMP) != 0 {
+        return 0
+    }
+    if dump_wanted(lead) == 0 { return 0 }
+    # One of its threads is making another program of it, and the others end.
+    alloc other := lead
+    loop other != 0 {
+        if __peek64(other + P_KILL) != 0 { return 0 }
+        other := __peek64(other + P_NEXT_THREAD)
+    }
+    alloc dump := Dump(kcalloc(__sizeof(Dump)))
+    if dump == 0 { return 0 }
+    dump.sig := sig
+    dump.tid := __peek64(t + P_PID)
+    __poke64(lead + P_DUMP, dump)
+    return dump + Dump.info
+}
+
+# Program `lead` ends by this signal, which thread t had, or any if that is 0.
+proc signal_ends(lead, t, sig, code, pid, uid, status, value) {
+    alloc flags := hal_irq_save()
+    alloc at := dump_begin(t != 0 ? t : lead, sig)
+    if at != 0 { siginfo_of(at, sig, code, pid, uid, status, value) }
+    proc_end_by(lead, sig)
+    return hal_irq_restore(flags)
+}
+
+# The same for the current thread, whose registers are in `frame`, and at once: it does not
+# get back to ring 3. The caller ends it.
+proc dump_now(p, frame, sig, code, pid, uid, status, value) {
+    alloc flags := hal_irq_save()
+    alloc at := dump_begin(p, sig)
+    if at != 0 {
+        siginfo_of(at, sig, code, pid, uid, status, value)
+        dump_keep(p, frame)
+        proc_end_by(p, sig)
+    }
+    return hal_irq_restore(flags)
+}
+
+# Thread t does not get back to ring 3, where it had the registers in `frame`. Interrupts
+# are off.
+proc dump_keep(t, frame) {
+    alloc dump := Dump(__peek64(__peek64(t + P_LEAD) + P_DUMP))
+    if dump == 0 { return 0 }
+    alloc k := Kept(kmalloc(__sizeof(Kept)))
+    if k == 0 { return 0 }
+    k.thread := t
+    k.blocked := __peek64(t + P_BLOCKED)
+    k.call := -1
+    if __peek64(frame + IFRAME_VEC) == VEC_SYSCALL { k.call := __peek64(frame + IFRAME_ERR) }
+    __memcpy(k + Kept.frame, frame, IFRAME_SIZE)
+    # The one that had the signal is the first one. The others follow in any order.
+    alloc first := Kept(dump.kept)
+    if __peek64(t + P_PID) == dump.tid or first == 0 {
+        k.next := first
+        dump.kept := k
+    } else {
+        k.next := first.next
+        first.next := k
+    }
+    return 0
+}
+
+# A thread has begun to end, with interrupts on. The first one writes everything down, once all
+# have come here.
+proc dump_here(p) {
+    alloc lead := __peek64(p + P_LEAD)
+    alloc flags := hal_irq_save()
+    alloc dump := Dump(__peek64(lead + P_DUMP))
+    cpu_fxsave(__peek64(p + P_FX))
+    dump.here := dump.here + 1
+    sched_wake(dump)
+    if dump.worker != 0 {
+        loop dump.over == 0 { sched_wait(dump, -1) }
+        return hal_irq_restore(flags)
+    }
+    dump.worker := p
+    alloc killed := __peek64(p + P_KILL)
+    __poke64(p + P_KILL, 0)                     # from now on it is SIGKILL
+    __poke64(p + P_CALLED, 0)
+    __poke64(p + P_BLOCKED, -1)
+    loop dump.here < __peek64(lead + P_ACTIVE) and __peek64(p + P_KILL) == 0 { sched_wait(dump, -1) }
+    hal_irq_restore(flags)
+    alloc done := 0
+    if __peek64(p + P_KILL) == 0 { done := dump_write(p, dump) }
+    flags := hal_irq_save()
+    if __peek64(p + P_KILL) == 0 { __poke64(p + P_KILL, killed) }
+    if done != 0 { __poke64(lead + P_ENDING, ((__peek64(lead + P_ENDING) - 1) | STATUS_DUMPED) + 1) }
+    dump.over := 1
+    sched_wake(dump)
+    return hal_irq_restore(flags)
+}
+
+# A thread has begun to end that was not here: it was on its way before.
+proc dump_less(lead) {
+    alloc dump := __peek64(lead + P_DUMP)
+    return dump != 0 ? sched_wake(dump) : 0
+}
+
+# The last thread has ended.
+proc dump_free(lead) {
+    alloc dump := Dump(__peek64(lead + P_DUMP))
+    if dump == 0 { return 0 }
+    __poke64(lead + P_DUMP, 0)
+    alloc k := Kept(dump.kept)
+    loop k != 0 {
+        alloc next := k.next
+        kfree(k)
+        k := Kept(next)
+    }
+    return kfree(dump)
+}
+
+# === Where It Goes ==========================================================
+
+# The rest of a pattern up to its end, or to a space if `words`, put together at `out`, which
+# has room for `room` bytes. Returns where in the pattern it ends, or 0 if there is no room.
+proc dump_name(dump, at, words, out, room) {
+    dump := Dump(dump)
+    alloc p := dump.worker
+    alloc lead := __peek64(p + P_LEAD)
+    alloc t := text_new(256)
+    if t == 0 { return 0 }
+    alloc has_pid := 0
+    loop __peek8(at) != 0 and (words == 0 or __peek8(at) != 32) {
+        alloc c := __peek8(at)
+        at += 1
+        if c != 37 {
+            text_char(t, c)
+            continue
+        }
+        c := __peek8(at)
+        if c == 0 { break }                     # Linux forgets a % at the end, too
+        at += 1
+        if c == 37 { text_char(t, 37) }
+        if c == 112 or c == 80 {
+            text_dec(t, __peek64(lead + P_PID))
+            has_pid := 1
+        }
+        if c == 105 or c == 73 { text_dec(t, dump.tid) }
+        if c == 117 { text_dec(t, __peek64(p + P_UID)) }
+        if c == 103 { text_dec(t, __peek64(p + P_GID)) }
+        if c == 100 { text_dec(t, dump.hidden) }
+        if c == 115 { text_dec(t, dump.sig) }
+        if c == 116 { text_dec(t, time_seconds(time_now())) }
+        if c == 104 { dump_name_part(t, host_name()) }
+        if c == 99 {
+            if __peek64(limit_at(p, LIMIT_CORE)) == LIMIT_NONE { text_say(t, "18446744073709551615") } else { text_dec(t, limit_of(p, LIMIT_CORE)) }
+        }
+        alloc first := Kept(dump.kept)
+        if c == 101 { dump_name_part(t, (first != 0 ? first.thread : p) + P_NAME) }
+        if c == 102 { dump_name_part(t, path_leaf(__peek64(lead + P_PATH))) }
+        if c == 69 { dump_name_part(t, __peek64(lead + P_PATH)) }
+    }
+    if words == 0 and has_pid == 0 and setting(Setting.dump_with_pid) != 0 {
+        text_char(t, 46)
+        text_dec(t, __peek64(lead + P_PID))
+    }
+    text_char(t, 0)
+    alloc n := __peek64(t + T_LEN)
+    if __peek64(t + T_FAILED) != 0 or n > room { at := 0 } else { __memcpy(out, __peek64(t + T_BYTES), n) }
+    text_free(t)
+    return at
+}
+
+# A name in the pattern does not lead to another directory.
+proc dump_name_part(t, name) {
+    alloc n := cstr_len(name)
+    if n == 0 or cstr_eq_omg(name, ".") or cstr_eq_omg(name, "..") {
+        text_char(t, 33)
+        name += n > 0
+    }
+    loop __peek8(name) != 0 {
+        text_char(t, __peek8(name) == 47 ? 33 : __peek8(name))
+        name += 1
+    }
+    return 0
+}
+
+# For a while p is root, in the real root directory: `kept` has what it was. Nothing of it runs
+# any more, so nobody can use that.
+alloc DUMP_WAS         := P_IDS_END - P_UID
+
+proc dump_as_root(p, kept) {
+    __memcpy(kept, p + P_UID, DUMP_WAS)
+    __memcpy(kept + DUMP_WAS, p + P_CAPS, CAPS_SIZE)
+    __poke64(kept + DUMP_WAS + CAPS_SIZE, __peek64(p + P_ROOT))
+    __memset(p + P_UID, 0, DUMP_WAS)
+    __poke64(p + P_ROOT, 0)
+    return caps_new(p)
+}
+
+proc dump_as_before(p, kept) {
+    __memcpy(p + P_UID, kept, DUMP_WAS)
+    __memcpy(p + P_CAPS, kept + DUMP_WAS, CAPS_SIZE)
+    return __poke64(p + P_ROOT, __peek64(kept + DUMP_WAS + CAPS_SIZE))
+}
+
+# Open what the pattern says. Returns 1, or 0 if that does not work.
+proc dump_open(p, dump) {
+    dump := Dump(dump)
+    alloc lead := __peek64(p + P_LEAD)
+    alloc pattern := kmalloc(PATTERN_MOST)
+    alloc name := kcalloc(DUMP_NAME)
+    alloc kept := kmalloc(DUMP_WAS + CAPS_SIZE + 8)
+    alloc r := 0
+    if pattern != 0 and name != 0 and kept != 0 {
+        alloc flags := hal_irq_save()
+        __memcpy(pattern, dump_pattern, PATTERN_MOST)
+        hal_irq_restore(flags)
+        dump.hidden := dump_hidden(lead)
+        dump.limit := limit_of(p, LIMIT_CORE)
+        if dump_wanted(lead) == 0 {             # it has just been changed
+            r := 0
+        } elif __peek8(pattern) == 124 {
+            dump_as_root(p, kept)
+            r := dump_open_pipe(p, dump, pattern + 1, name)
+            dump_as_before(p, kept)
+        } elif dump_name(dump, pattern, 0, name, DUMP_NAME) != 0 {
+            if dump.hidden == 2 { dump_as_root(p, kept) }
+            r := dump_open_file(p, dump, name)
+            if dump.hidden == 2 { dump_as_before(p, kept) }
+        }
+    }
+    kfree(pattern)
+    kfree(name)
+    kfree(kept)
+    return r
+}
+
+# Into a new file, which only its user can read. One with this name goes, but not when root
+# writes there for somebody else.
+proc dump_open_file(p, dump, name) {
+    dump := Dump(dump)
+    alloc flags := O_RDWR | O_CREAT | O_NOFOLLOW | O_EXCL
+    alloc d := file_new(FD_NONE, flags, 0)
+    if d == 0 { return 0 }
+    fs_enter()
+    alloc ok := 0
+    if dump.hidden != 2 { fs_delete(__peek64(p + P_CWD), name) }
+    if sys_open_locked(p, d, name, flags, 0x180) == 0 and __peek64(d + FD_KIND) == FD_DISK {
+        alloc f := File(__peek64(d + FD_FILE))
+        alloc k := Kind(kind_of(f.vol))
+        alloc e := Ent(fs_ent(f.vol, f.ent))
+        # Some disks do not know about users, and would show it to all.
+        ok := e.user == files_uid(p) and (e.mode & 0x1FF) == 0x180 and k.through == 0
+        dump.file := f
+        dump.holes := k.written == 0
+    }
+    fs_leave()
+    if ok == 0 {
+        file_put(d)
+        return 0
+    }
+    dump.open := d
+    return 1
+}
+
+# To a program that reads it from descriptor 0, and has no others.
+proc dump_open_pipe(p, dump, pattern, name) {
+    dump := Dump(dump)
+    dump.limit := LIMIT_NONE
+    alloc most := setting(Setting.dump_readers)
+    if most != 0 and dump_helpers >= most {
+        ser_puts("[PROGRAM] too many crash at the same time: nothing is kept of one\n")
+        return 0
+    }
+    alloc a := args_new(DUMP_NAME + 64)
+    if a == 0 { return 0 }
+    alloc text := __peek64(a + ARGS_TEXT)
+    alloc used := 0
+    alloc count := 0
+    alloc at := pattern
+    loop at != 0 {
+        loop __peek8(at) == 32 { at += 1 }
+        if __peek8(at) == 0 { break }
+        at := dump_name(dump, at, 1, text + used, DUMP_NAME - used)
+        if at != 0 {
+            used += cstr_len(text + used) + 1
+            count += 1
+        }
+    }
+    alloc ok := 0
+    if at != 0 and count > 0 {
+        cstr_copy(name, text, DUMP_NAME)
+        alloc env := "PATH=/bin\x00HOME=/\x00"
+        __memcpy(text + used, omg_cstr(env), omg_slen(env))
+        __poke64(a + ARGS_USED, used + omg_slen(env))
+        __poke64(a + ARGS_COUNT, count)
+        __poke64(a + ARGS_ENV, 2)
+        ok := dump_start(dump, name, a)
+        if ok == 0 {
+            alloc flags := ser_turn()
+            ser_puts("[PROGRAM] what is left of one cannot be kept, because this cannot be started: ")
+            ser_puts_cstr(name)
+            ser_nl()
+            hal_irq_restore(flags)
+        }
+    }
+    args_free(a)
+    return ok
+}
+
+# Start the program at `path` with the arguments `a`. Returns 1, or 0 if that does not work.
+proc dump_start(dump, path, a) {
+    dump := Dump(dump)
+    alloc pipe := pipe_new()
+    if pipe == 0 { return 0 }
+    alloc d := file_new(FD_PIPE_READ, O_RDONLY, pipe)
+    alloc f := prog_open(FS_ROOT, path)
+    alloc q := 0
+    alloc frame := 0
+    if f >= 0 { q := proc_new(path) }
+    if q != 0 and d != 0 {
+        alloc space := proc_load(f, a, __peek64(q + P_PATH), q)
+        if space > 0 {
+            __poke64(q + P_AS, space)
+            frame := proc_take_task(q, path_leaf(path))
+        }
+    }
+    if f >= 0 { of_put(f) }
+    if frame == 0 {
+        if q != 0 { proc_discard(q) }
+        kfree(d)
+        pipe_drop(pipe)
+        return 0
+    }
+    frame_init(frame, __peek64(a + ARGS_START), __peek64(a + ARGS_SP))
+    fpu_area_clear(__peek64(q + P_FX))
+    # It has nothing from the program that has crashed, also not its place among the others.
+    alloc flags := hal_irq_save()
+    alloc slot := __peek64(q + P_SLOT)
+    turn_set_nice(slot, 0)
+    urgent_set(slot, POLICY_PLAIN, 0)
+    turn_set_cores(slot, 0)
+    dump_helpers += 1
+    hal_irq_restore(flags)
+    __poke64(q + P_UMASK, 0x12)             # 022
+    __poke64(q + P_CWD, fs_hold(FS_ROOT))
+    limit_put(q, LIMIT_CORE, 1, 1)
+    fd_set(q, 0, d, 0)
+    dump.pipe := pipe
+    proc_start(q)
+    return 1
+}
+
+# All of it is written. With core_pipe_limit the program stays until nobody reads any more.
+proc dump_close(p, dump) {
+    dump := Dump(dump)
+    alloc pipe := dump.pipe
+    if pipe != 0 {
+        alloc flags := hal_irq_save()
+        if setting(Setting.dump_readers) != 0 {
+            __poke64(pipe + PIPE_ENDS, __peek64(pipe + PIPE_ENDS) + 1)
+            pipe_close(pipe, FD_PIPE_WRITE)
+            loop __peek64(pipe + PIPE_READERS) != 0 and __peek64(p + P_KILL) == 0 { sched_wait(pipe, -1) }
+        }
+        dump_helpers -= 1
+        hal_irq_restore(flags)
+        return pipe_close(pipe, FD_PIPE_WRITE)
+    }
+    alloc f := dump.file
+    fs_enter()
+    if dump.failed == 0 and dump.at > __peek64(f + OF_LEN) { of_truncate(f, dump.at) }
+    fs_leave()
+    return file_put(dump.open)
+}
+
+# === Writing ================================================================
+
+proc dump_flush(dump) {
+    dump := Dump(dump)
+    alloc n := dump.filled
+    dump.filled := 0
+    if n == 0 or dump.failed != 0 { return 0 }
+    alloc p := dump.worker
+    alloc r := 0
+    if __peek64(p + P_KILL) != 0 {
+        r := 0
+    } elif dump.pipe != 0 {
+        r := pipe_put(p, dump.pipe, 1, 0, dump.piece, n, 0, 0)
+    } else {
+        r := of_write(dump.file, dump.at, dump.piece, n)
+    }
+    dump.failed := r != n
+    dump.at := dump.at + n
+    return 0
+}
+
+# Whether there may be n bytes more. As on Linux, what a file can do without does not count.
+proc dump_may(dump, n) {
+    dump := Dump(dump)
+    alloc written := dump.written + n
+    if __ult(dump.limit, written) != 0 {
+        dump_flush(dump)
+        dump.failed := 1
+    }
+    dump.written := written
+    return dump.failed == 0
+}
+
+# The n bytes at `from`, or zeros if that is 0.
+proc dump_put(dump, from, n) {
+    dump := Dump(dump)
+    alloc done := 0
+    if dump_may(dump, n) == 0 { return 0 }
+    loop done < n and dump.failed == 0 {
+        alloc part := min2(n - done, DUMP_PIECE - dump.filled)
+        alloc to := dump.piece + dump.filled
+        if from != 0 { __memcpy(to, from + done, part) } else { __memset(to, 0, part) }
+        dump.filled := dump.filled + part
+        done += part
+        if dump.filled == DUMP_PIECE { dump_flush(dump) }
+    }
+    return 0
+}
+
+# So many zeros, which a file can do without.
+proc dump_skip(dump, n) {
+    dump := Dump(dump)
+    if dump.holes == 0 { return dump_put(dump, 0, n) }
+    dump_flush(dump)
+    dump.at := dump.at + n
+    return 0
+}
+
+# Returns whether there is something. It can be less than all, if there was no room.
+proc dump_write(p, dump) {
+    dump := Dump(dump)
+    if dump_open(p, dump) == 0 { return 0 }
+    alloc notes := text_new(16384)
+    dump.piece := kmalloc(DUMP_PIECE)
+    alloc done := 0
+    if notes != 0 and dump.piece != 0 { done := dump_all(p, dump, notes) }
+    dump_flush(dump)
+    dump_close(p, dump)
+    text_free(notes)
+    kfree(dump.piece)
+    return done
+}
+
+# === The File ===============================================================
+
+# The headers, one of them for each area of memory; the notes; and the memory. Returns 0 if
+# there is too little memory to begin.
+proc dump_all(p, dump, notes) {
+    dump := Dump(dump)
+    alloc space := __peek64(p + P_AS)
+    alloc n := 0
+    alloc from := 0
+    loop dump_area(space, from, dump) != 0 {
+        n += 1
+        from := __peek64(dump + Dump.area + AREA_END)
+    }
+    alloc sizes := kmalloc(n * 8 + 8)
+    alloc head := kcalloc(64)
+    if sizes == 0 or head == 0 or dump_notes(p, dump, notes, n) == 0 {
+        kfree(sizes)
+        kfree(head)
+        return 0
+    }
+    __poke64(head, 0x0001_0102_464C_457F)       # ELF, 64 bits, little end first
+    __poke16(head + 16, 4)                      # ET_CORE
+    __poke16(head + 18, 62)                     # x86-64
+    __poke32(head + 20, 1)
+    __poke64(head + 32, 64)                     # where the next ones are, their size, how many
+    __poke16(head + 52, 64)
+    __poke16(head + 54, 56)
+    __poke16(head + 56, n + 1)
+    dump_put(dump, head, 64)
+    alloc at := 64 + (n + 1) * 56
+    alloc len := __peek64(notes + T_LEN)
+    dump_header(dump, head, 4, 0, at, 0, len, 0, 4)
+    at := (at + len + 4095) & (-4096)
+    alloc gap := at - (64 + (n + 1) * 56 + len)
+    from := 0
+    alloc i := 0
+    loop i < n and dump_area(space, from, dump) != 0 {
+        alloc start := __peek64(dump + Dump.area + AREA_START)
+        from := __peek64(dump + Dump.area + AREA_END)
+        alloc how := __peek64(dump + Dump.area + AREA_FLAGS)
+        alloc bits := 0
+        if (how & AREA_NONE) == 0 { bits := 4 | ((how & AREA_WRITE) != 0) * 2 | ((how & AREA_EXEC) != 0) }
+        alloc size := dump_size(p, dump)
+        __poke64(sizes + i * 8, size)
+        dump_header(dump, head, 1, bits, at, start, size, from - start, 4096)
+        at += size
+        i += 1
+    }
+    dump_put(dump, __peek64(notes + T_BYTES), len)
+    dump_skip(dump, gap)
+    from := 0
+    i := 0
+    loop i < n and dump.failed == 0 and dump_area(space, from, dump) != 0 {
+        from := __peek64(dump + Dump.area + AREA_END)
+        dump_memory(space, dump, __peek64(sizes + i * 8))
+        i += 1
+    }
+    kfree(sizes)
+    kfree(head)
+    return 1
+}
+
+# The first area of memory from `from` on, to dump.area. Returns 0 if there is none.
+proc dump_area(space, from, dump) {
+    alloc flags := hal_irq_save()
+    alloc a := as_area_from(space, from)
+    if a != 0 { __memcpy(dump + Dump.area, a, AREA_SIZE) }
+    hal_irq_restore(flags)
+    return a != 0
+}
+
+proc dump_header(dump, at, kind, bits, off, va, size, memory, align) {
+    __poke32(at, kind)
+    __poke32(at + 4, bits)
+    __poke64(at + 8, off)
+    __poke64(at + 16, va)
+    __poke64(at + 24, 0)
+    __poke64(at + 32, size)
+    __poke64(at + 40, memory)
+    __poke64(at + 48, align)
+    return dump_put(dump, at, 56)
+}
+
+# How much of the area in dump.area is to be in it.
+proc dump_size(p, dump) {
+    alloc a := dump + Dump.area
+    alloc space := __peek64(p + P_AS)
+    alloc wants := __peek64(__peek64(p + P_LEAD) + P_DUMPS)
+    alloc how := __peek64(a + AREA_FLAGS)
+    alloc start := __peek64(a + AREA_START)
+    alloc all := __peek64(a + AREA_END) - start
+    alloc f := __peek64(a + AREA_FILE)
+    if (how & AREA_NO_DUMP) != 0 { return 0 }
+    if (how & AREA_SHARED) != 0 and f != 0 {
+        return (wants & (__peek64(f + OF_ENT) < 0 ? DUMPS_OWN_SHARED : DUMPS_SHARED)) != 0 ? all : 0
+    }
+    alloc read := f != 0 or ((how & (AREA_LOADED | AREA_WRITE)) == AREA_LOADED and image_is_as_read(space, start))
+    if (wants & DUMPS_OWN) != 0 and (f != 0 or read == 0) and dump_next_page(space, start, start + all, f == 0 ? 0 : PTE_FILE) < start + all {
+        return all
+    }
+    if read == 0 { return 0 }
+    if (wants & DUMPS_FILES) != 0 { return all }
+    if (wants & DUMPS_HEADERS) != 0 and __peek64(a + AREA_OFF) == 0 and (how & AREA_NONE) == 0 {
+        alloc buf := __peek64(p + P_BUF)
+        if look_copy(space, buf, start, 4, LOOK_READ_ALL) == 4 {
+            if elf_magic(buf) != 0 { return 4096 }
+        }
+    }
+    return 0
+}
+
+# The first page in [va, end) that is there, and does not have one of the bits `but` in its
+# entry, or `end`.
+proc dump_next_page(space, va, end, but) {
+    alloc looked := 0
+    alloc flags := hal_irq_save()
+    loop va < end {
+        alloc t := __peek64(space + AS_PML4)
+        alloc level := 3
+        alloc e := __peek64(t + vmm_index(va, level) * 8)
+        loop level > 0 and (e & PTE_P) != 0 {
+            level -= 1
+            e := __peek64(phys_to_virt(e & PTE_ADDR_MASK) + vmm_index(va, level) * 8)
+        }
+        if (e & PTE_P) != 0 and (e & but) == 0 { break }
+        # Nothing in all that this entry is about, or this is not the one.
+        va := (va | ((1 << (12 + level * 9)) - 1)) + 1
+        looked += 1
+        if (looked & 1023) == 0 {
+            hal_irq_restore(flags)
+            flags := hal_irq_save()
+        }
+    }
+    hal_irq_restore(flags)
+    return min2(va, end)
+}
+
+# The first `size` bytes of the area in dump.area.
+proc dump_memory(space, dump, size) {
+    dump := Dump(dump)
+    alloc a := dump + Dump.area
+    alloc va := __peek64(a + AREA_START)
+    alloc end := va + size
+    alloc has_file := __peek64(a + AREA_FILE) != 0
+    loop va < end and dump.failed == 0 {
+        if has_file == 0 {
+            # What nobody has touched is zeros.
+            alloc next := dump_next_page(space, va, end, 0)
+            if next > va { dump_skip(dump, next - va) }
+            va := next
+            if va == end { break }
+        }
+        if dump_may(dump, 4096) == 0 { break }
+        alloc to := dump.piece + dump.filled
+        # This also has what is still in the file only. Behind its end there is nothing.
+        alloc got := look_copy(space, to, va, 4096, LOOK_READ_ALL)
+        if got < 4096 { __memset(to + got, 0, 4096 - got) }
+        dump.filled := dump.filled + 4096
+        if dump.filled == DUMP_PIECE { dump_flush(dump) }
+        va += 4096
+    }
+    return 0
+}
+
+# === The Notes ==============================================================
+
+# One more, of n bytes. Returns where these go, all zeros, or 0 if there is no memory.
+proc dump_note(t, omg_name, type, n) {
+    alloc size := 20 + ((n + 3) & (-4))
+    alloc at := text_room(t, size)
+    if at == 0 { return 0 }
+    __memset(at, 0, size)
+    __poke32(at, omg_slen(omg_name) + 1)
+    __poke32(at + 4, n)
+    __poke32(at + 8, type)
+    __memcpy(at + 12, omg_cstr(omg_name), omg_slen(omg_name))
+    __poke64(t + T_LEN, __peek64(t + T_LEN) + size)
+    return at + 20
+}
+
+# All of them, for a program with n areas of memory. Returns 0 if there is not enough memory.
+proc dump_notes(p, dump, t, n) {
+    dump := Dump(dump)
+    alloc lead := __peek64(p + P_LEAD)
+    alloc space := __peek64(p + P_AS)
+    alloc k := Kept(dump.kept)
+    if k != 0 { dump_note_registers(t, dump, k) }
+    dump_note_program(t, p, lead, k)
+    alloc at := dump_note(t, "CORE", NT_SIGINFO, 128)
+    if at != 0 { __memcpy(at, dump + Dump.info, 128) }
+    alloc len := __peek64(space + AS_AUX_LEN)
+    at := dump_note(t, "CORE", NT_AUXV, len)
+    if at != 0 { look_copy(space, at, __peek64(space + AS_AUX), len, LOOK_READ_ALL) }
+    dump_note_files(t, space)
+    if k != 0 {
+        dump_note_fpu(t, k)
+        k := Kept(k.next)
+    }
+    loop k != 0 {
+        dump_note_registers(t, dump, k)
+        dump_note_fpu(t, k)
+        k := Kept(k.next)
+    }
+    return __peek64(t + T_FAILED) == 0
+}
+
+# struct elf_prstatus
+proc dump_note_registers(t, dump, k) {
+    k := Kept(k)
+    alloc q := k.thread
+    alloc lead := __peek64(q + P_LEAD)
+    alloc at := dump_note(t, "CORE", NT_PRSTATUS, 336)
+    if at == 0 { return 0 }
+    alloc sig := Dump(dump).sig
+    __poke32(at, sig)
+    __poke16(at + 12, sig)
+    __poke64(at + 16, __peek64(q + P_PENDING))
+    __poke64(at + 24, k.blocked)
+    __poke32(at + 32, __peek64(q + P_PID))
+    __poke32(at + 36, pid_parent(lead))
+    __poke32(at + 40, __peek64(lead + P_GROUP))
+    __poke32(at + 44, __peek64(lead + P_SESSION))
+    dump_time(at + 48, thread_time(q, CPU_USER))
+    dump_time(at + 64, thread_time(q, CPU_SYSTEM))
+    dump_time(at + 80, __peek64(lead + P_CHILD_USER))
+    dump_time(at + 96, __peek64(lead + P_CHILD_SYSTEM))
+    alloc i := 0
+    loop i < PT_REGS {
+        alloc place := pt_place(i)
+        alloc value := 0
+        if place >= 0 { value := __peek64(k + Kept.frame + place) }
+        if i == PT_CALL { value := k.call }
+        if i == PT_CS { value := PT_CS_IS }
+        if i == PT_SS { value := PT_SS_IS }
+        if i == PT_FS_BASE { value := __peek64(sched_slot_ptr(__peek64(q + P_SLOT)) + TASK_FS) }
+        __poke64(at + 112 + i * 8, value)
+        i += 1
+    }
+    return __poke32(at + 328, 1)                # and there are those of the FPU
+}
+
+# struct timeval
+proc dump_time(at, ns) {
+    __poke64(at, ns // 1_000_000_000)
+    return __poke64(at + 8, ns % 1_000_000_000 // 1000)
+}
+
+proc dump_note_fpu(t, k) {
+    alloc q := Kept(k).thread
+    alloc at := dump_note(t, "CORE", NT_PRFPREG, 512)
+    if at != 0 { pt_get_fpu(q, at, 0) }
+    if fpu_parts == 0 { return 0 }
+    at := dump_note(t, "LINUX", NT_X86_XSTATE, fpu_size)
+    return at != 0 ? pt_get_fpu(q, at, 1) : 0
+}
+
+# struct elf_prpsinfo: the program, and the beginning of its command line.
+proc dump_note_program(t, p, lead, k) {
+    alloc at := dump_note(t, "CORE", NT_PRPSINFO, 136)
+    if at == 0 { return 0 }
+    __poke8(at + 1, 82)                         # R: it was running
+    __poke8(at + 3, __peek64(sched_slot_ptr(__peek64(p + P_SLOT)) + TASK_NICE))
+    __poke32(at + 16, __peek64(p + P_UID))
+    __poke32(at + 20, __peek64(p + P_GID))
+    __poke32(at + 24, __peek64(lead + P_PID))
+    __poke32(at + 28, pid_parent(lead))
+    __poke32(at + 32, __peek64(lead + P_GROUP))
+    __poke32(at + 36, __peek64(lead + P_SESSION))
+    cstr_copy(at + 40, (k != 0 ? Kept(k).thread : p) + P_NAME, 16)
+    alloc space := __peek64(p + P_AS)
+    alloc n := look_copy(space, at + 56, __peek64(space + AS_ARGS), min2(__peek64(space + AS_ARGS_LEN), 79), LOOK_READ_ALL)
+    loop n > 0 {
+        n -= 1
+        if __peek8(at + 56 + n) == 0 { __poke8(at + 56 + n, 32) }
+    }
+    return 0
+}
+
+# Which part of which file is where: how many, 4096, from, to and from which page on for each,
+# and their names.
+proc dump_note_files(t, space) {
+    alloc places := text_new(4096)
+    alloc names := text_new(4096)
+    alloc shown := Shown(kcalloc(__sizeof(Shown)))
+    alloc name := kmalloc(PATH_MAX)
+    alloc ok := places != 0 and names != 0 and shown != 0 and name != 0
+    if ok {
+        shown.name := name
+        shown.room := PATH_MAX
+    }
+    alloc count := 0
+    fs_enter()
+    loop ok {
+        alloc flags := hal_irq_save()
+        alloc more := shown_next(space, shown.end, shown)
+        hal_irq_restore(flags)
+        if more == 0 { break }
+        if shown.file == 0 and __peek8(name) == 0 { continue }
+        alloc at := text_room(places, 24)
+        if at != 0 {
+            __poke64(at, shown.start)
+            __poke64(at + 8, shown.end)
+            __poke64(at + 16, shown.off >> 12)
+            __poke64(places + T_LEN, __peek64(places + T_LEN) + 24)
+        }
+        text_bytes(names, name, shown_path(shown))
+        text_char(names, 0)
+        ok := __peek64(places + T_FAILED) == 0 and __peek64(names + T_FAILED) == 0
+        count += 1
+    }
+    fs_leave()
+    if ok and count > 0 {
+        alloc n := __peek64(places + T_LEN)
+        alloc at := dump_note(t, "CORE", NT_FILE, 16 + n + __peek64(names + T_LEN))
+        if at != 0 {
+            __poke64(at, count)
+            __poke64(at + 8, 4096)
+            __memcpy(at + 16, __peek64(places + T_BYTES), n)
+            __memcpy(at + 16 + n, __peek64(names + T_BYTES), __peek64(names + T_LEN))
+        }
+    }
+    if ok == 0 { __poke64(t + T_FAILED, 1) }
+    text_free(places)
+    text_free(names)
+    kfree(shown)
+    return kfree(name)
+}
+
+# === Its Files in /proc =====================================================
+
+# Program p writes to the coredump_filter of program `pid`.
+proc dumps_write(p, pid, ubuf, n) {
+    alloc buf := __peek64(p + P_BUF)
+    alloc take := min2(n, 31)
+    if copy_from_user(__peek64(p + P_AS), buf, ubuf, take) == 0 { return 0 - EFAULT }
+    __poke8(buf + take, 0)
+    if knob_number(buf, buf + 64) == 0 { return 0 - EINVAL }
+    alloc r := n
+    alloc flags := hal_irq_save()
+    alloc q := proc_find(pid)
+    if q == 0 { r := 0 - ESRCH } else { __poke64(q + P_DUMPS, __peek64(buf + 64) & DUMPS_KNOWN) }
+    hal_irq_restore(flags)
+    return r
+}
+
+# And to core_pattern: one line, of which as much counts as there is room for.
+proc dump_pattern_write(buf, n) {
+    alloc len := 0
+    loop len < n and len < PATTERN_MOST - 1 and __peek8(buf + len) != 10 and __peek8(buf + len) != 0 { len += 1 }
+    alloc flags := hal_irq_save()
+    __memset(dump_pattern, 0, PATTERN_MOST)
+    __memcpy(dump_pattern, buf, len)
+    return hal_irq_restore(flags)
+}
