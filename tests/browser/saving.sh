@@ -226,6 +226,24 @@ the keys of the browser are no leave for the page" "$(br_at_window trouble direc
     assert_eq "... which has asked for each only once" "POST localhost:$BR_PORT/say/form Origin=http://localhost:$BR_PORT Referer=http://localhost:$BR_PORT/page/trouble.html Content-Type=application/x-www-form-urlencoded <a=1>" "$(curl -s -m 5 "$BR_AT/heard" | grep '^[A-Z]* [^ ]*/say/\(form\|gone\)')"
     assert_eq "... and only what was asked for is there" "auto.txt back.txt both.txt child.bin form.html invoice.txt junk1.txt late.txt later.txt styled.txt" \
         "$(ls "$BR_W/user-trouble/home/Downloads" | tr '\n' ' ' | sed 's/ $//')"
+    curl -s -m 5 "$BR_AT/heard" >/dev/null 2>&1
+    assert_eq "a server that asks for a name and a password: a window for them" "a name and a password that are not right are asked for again
+with the right ones there is the page
+a window that the page opens knows them
+a private one does not
+whoever does not say gets what the server has for that
+and one can go somewhere else instead
+the mouse does as well" "$(br_at_window login direct)"
+    assert_eq "... which goes nowhere but to that server, where it asks" "1
+2
+2 anna:annaworl
+2 anna:annaword
+3 anna:annaword
+4
+5 anna:annaword
+6 anna:annaword
+7 anna:annaword
+7 Digest" "$( (curl -s -m 5 "$BR_AT/heard"; echo) | sed -n 's/^[A-Z]* [a-z0-9:]*\/say\/in\/\([0-9]\)/\1/p' | sed 's/Referer=[^ ]* *//; s/Authorization=//; s/Digest .*/Digest/' | while read -r n way word; do echo "$n${way:+ }$([ "$way" = Basic ] && echo "$word" | openssl base64 -d || echo "$way")"; done)"
     br_programs="$BR_W/user-opening/home/.local/share/applications"
     mkdir -p "$br_programs"
     printf '#!/bin/sh\necho "$1." >> "%s/user-opening/home/shown"\n' "$BR_W" > "$BR_W/viewer"

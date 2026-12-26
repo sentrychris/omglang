@@ -581,6 +581,8 @@ if [ "$(br fonts)" = "found" ]; then
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/addresses.html)"
     assert_eq "XMLHttpRequest: its events, its answers and its mistakes, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-older.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/older.html)"
+    assert_eq "logins that a server asks for (Basic and Digest): who hears them, and when, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-logins.txt)" \
+        "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/page/logins.html)"
     assert_eq "what forms send, byte for byte, as in Chromium" "$(tr -d '\r' < tests/browser/want/js-sent.txt)" \
         "$(br_page --proxy 127.0.0.1:$BR_PORT http://www.example.com/send/sent.html)"
     assert_eq "pages in six other encodings, their scripts, style sheets, links and forms, as in Chromium" \
