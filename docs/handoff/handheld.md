@@ -64,6 +64,9 @@ came late, sound that ran dry, clock and temperature; `-kernel.txt` what the ker
 `loaded in`. An empty file `omgos/measure-own` or `measure-linux` makes the next start with
 that system measure itself once.
 
+With the own kernel this log ends when the card is pulled out in a game, also after it is back.
+What is saved after that is on the card and whole.
+
 ## The hardware, and from where that is known
 
 - Allwinner H700 (nearly an H616), 4 Cortex-A53, 1 GiB, 640x480. There are two kinds of
