@@ -42,6 +42,7 @@ BESIDE=(
     unix
     tools
     http
+    zones
     db
     draw
     audio
