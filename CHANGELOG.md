@@ -11,6 +11,11 @@ larger changes are listed; the pull requests have the rest.
 - The file manager: a disk that is chosen with the arrow keys stays chosen
   when something is plugged in, and two seconds after the start. On Windows,
   closing a window whose helper is just ending is no error any more.
+- OMG OS: the file that MediaTek's chip for Wi-Fi needs comes with the system,
+  unchanged and with [its licence](tools/wifi/firmware/README.md), so nobody has
+  to look for it. Still nobody has tried a real adapter.
+- The licence of AV1's patents lies
+  [beside the decoder](tools/video/AV1-PATENTS.txt) and is on the disk of OMG OS.
 
 ## 0.2.0 (2026-12-26)
 

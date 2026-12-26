@@ -105,10 +105,14 @@ that comes out in QEMU.
   who wrote them. Until then: no logins that matter in the browser.
 - **Read the translations.** 18 languages, and no native speaker has read
   one of them. Nobody blind has used the screen reader.
-- **Say whether the licence text for AV1's patents goes beside the decoder.**
-  Its makers give their patents free of charge on that condition
-  ([Patents](10-video.md#patents)). H.265 is decided: the code is in the
-  repository and in no build ([ADR 43](adr/0043-h265-is-left-out-of-builds.md)).
+- **Ask pool.ntp.org for a name of its own for OMG OS**, or leave it at the
+  time server that it asks now ([network](handoff/network.md)). The other
+  questions about licences are decided: H.265 is in the repository and in no
+  build ([ADR 43](adr/0043-h265-is-left-out-of-builds.md)), the licence of
+  AV1's patents lies beside the decoder
+  ([Patents](10-video.md#patents)), and MediaTek's file for the Wi-Fi chip
+  comes with OMG OS, because
+  [its licence allows that](../tools/wifi/firmware/README.md).
 - **The key for updates**, as above, and any later version.
 
 ## What is not on `main`

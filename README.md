@@ -1554,7 +1554,16 @@ compares what is in `bin/` with its source on your computer.
 
 ## License
 
-MIT.
+[MIT](LICENSE), for all that was written for OMG. What comes from others is not under that
+licence, but under its own, which lies beside it: the fonts, words of some languages, test
+data, and [MediaTek's file for a Wi-Fi chip](tools/wifi/firmware/README.md)
+([its licence](tools/wifi/firmware/mt7601u-LICENSE.txt)).
+
+The AV1 decoder was written for OMG, but the MIT licence says nothing about the patents of
+those who made AV1. They let everybody use them under
+[a licence of theirs](tools/video/AV1-PATENTS.txt), whose text has to go with every program
+that has this decoder in it. [The video guide](docs/10-video.md#patents) says what is known
+about the other formats.
 
 Educational project, not intended for production use.
 

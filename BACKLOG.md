@@ -55,7 +55,7 @@ New decisions: 44.
 | K29 | **A review of its security by somebody else.** Passwords, the login service, `admin`, the checks on system calls, and all cryptography (TLS, SSH, SMB, WPA, LUKS2, packages) were attacked only by those who wrote them and by another thread of this project |
 | I9 | **Who signs updates.** The key of the project has to be made and kept by a person. With it, updates from the network and a job that makes them |
 | G47 | **Readers for 18 languages, and users of the screen reader.** No native speaker has read the translations, heard the voices or written with the input methods; nobody blind has used the reader, and no real Braille display was plugged in |
-| P1 | **Three licences to decide on.** Whether AOMedia's patent licence goes beside the AV1 decoder ([Patents](docs/10-video.md#patents)); whether the maker's file for the MT7601U comes with OMG OS (its licence allows it); and an application to pool.ntp.org for a name of its own ([network](docs/handoff/network.md)) |
+| P1 | **A name at pool.ntp.org.** Its time servers want an application from whoever gives out a system ([network](docs/handoff/network.md)). Until then OMG OS asks another server |
 
 ## Language
 
