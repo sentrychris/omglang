@@ -709,6 +709,26 @@ else
 fi
 
 
+# === Filters ================================================================
+section "OMG-OS: filters of sockets"
+
+# Filters of sockets, beside those of the system that this runs on.
+{
+    echo ';;;omg'
+    sed '/^# === Filters of Sockets/,$d' tools/os/kernel/bpf.omg
+    sed -n '/^proc get_be\(16\|32\)(/,/^}/p' tools/os/kernel/ip.omg
+    sed -n '/^proc to_int(/,/^}/p' tools/os/kernel/linux.omg
+    cat tests/os/bpf.omg
+} > "$OS_W/bpf.omg"
+bpf_out=$("$OMG_NATIVE" --build --raw --target linux-x64 "$OS_W/bpf.omg" "$OS_W/bpf" 2>&1)
+if [ "$(file_magic "$OS_W/bpf")" != 7f454c46 ]; then
+    fail "tests/os/bpf.omg builds" "$bpf_out"
+elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    pass "tests/os/bpf.omg builds (not run here)"
+else
+    assert_eq "filters of sockets do what Linux's do" "all the same" "$("$OS_W/bpf" 50000 1 2>&1)"
+fi
+
 # === The Clock ==============================================================
 section "OMG-OS: how fast the processor counts"
 
